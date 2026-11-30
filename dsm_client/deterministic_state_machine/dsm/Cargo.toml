@@ -89,7 +89,7 @@ constant_time_eq = "0.5.0"
 # Use RustCrypto alternatives instead
 # The offline anchor chip's Ed25519 witness (sigma^chip) only; scoped to
 # crypto::classical_verify. DSM's own protocol signatures remain SPHINCS+.
-ed25519-dalek = { version = "2.1", default-features = false, features = ["std"] }
+ed25519-dalek = { version = "3.0", default-features = false }
 # External-device attestation certificate-chain parsing (verify only). Already in the
 # dependency tree transitively; promoted to a direct dep for the island verifier.
 x509-parser = "0.18"

@@ -18,7 +18,7 @@ dsm-sphincs = { path = "../dsm-sphincs" }
 tropic01 = { git = "https://github.com/tropicsquare/libtropic-rs", rev = "0cacb5ed94e5df491bfbb39e8702cc47598f7d63" }
 x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"] }
 # Verifying a recorded sigma^chip: the chip hedges its signatures, so it cannot be compared.
-ed25519-dalek = { version = "2", default-features = false }
+ed25519-dalek = { version = "3.0", default-features = false }
 embedded-hal = "1.0"
 
 [features]
@@ -36,5 +36,5 @@ name = "secure_heap"
 required-features = ["model-stamp-key"]
 
 [dev-dependencies]
-ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+ed25519-dalek = { version = "3.0", default-features = false }
 prost = { version = "0.14", default-features = false, features = ["derive"] }
