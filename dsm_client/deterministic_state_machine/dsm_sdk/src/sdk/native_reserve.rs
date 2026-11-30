@@ -344,8 +344,21 @@ pub fn walk_reserve(
     network_id: &[u8],
     runtime: &tokio::runtime::Handle,
 ) -> Result<WalkStop, DsmError> {
+    walk_reserve_as(set, network_id, runtime, Checkpoint::Sealed)
+}
+
+/// [`walk_reserve`], for a wallet or for a read-only verifier
+/// ([`Checkpoint`]). A read-only verifier's walk establishes each generation
+/// the same way, from the same reads. It resumes no checkpoint, keeps none,
+/// and owes the network nothing afterwards: it publishes nothing.
+pub(crate) fn walk_reserve_as(
+    set: &StorageSet,
+    network_id: &[u8],
+    runtime: &tokio::runtime::Handle,
+    checkpoint: Checkpoint,
+) -> Result<WalkStop, DsmError> {
     let genesis = genesis_state(network_id)?;
-    let (mut lineage, _) = established_lineage(set, &genesis, None)?;
+    let (mut lineage, _) = established_lineage(set, &genesis, None, checkpoint)?;
     let start = *lineage.head();
     let from = *start.state();
     let (mut ahead, mut candidates) = tokio::task::block_in_place(|| {
@@ -424,7 +437,10 @@ pub fn walk_reserve(
         },
     )?;
     if lineage.head().head().generation() > from.generation() {
-        keep_checkpoint(&genesis, &lineage)?;
+        match checkpoint {
+            Checkpoint::Sealed => keep_checkpoint(&genesis, &lineage)?,
+            Checkpoint::Unkept => {}
+        }
     }
     // A checkpoint whose end the walk did not reproduce is discarded before
     // anything is owed (SoFi Amendment S23, step 4).
@@ -434,7 +450,12 @@ pub fn walk_reserve(
         settled.borne_out,
         settled.discarded
     );
-    owe_after_walk(set, from.generation(), &lineage, &candidates)?;
+    match checkpoint {
+        Checkpoint::Sealed => {
+            owe_after_walk(set, from.generation(), &lineage, &candidates)?;
+        }
+        Checkpoint::Unkept => {}
+    }
     Ok(stop)
 }
 
@@ -483,9 +504,10 @@ fn established_lineage(
     set: &StorageSet,
     genesis: &NativeReserveState,
     keep: Option<u64>,
+    checkpoint: Checkpoint,
 ) -> Result<(ReserveLineage, Option<Vec<u8>>), DsmError> {
     let members = crate::sdk::storage_set::as_ccb_members(set)?;
-    let mut lineage = match resumed(genesis)? {
+    let mut lineage = match resumed(genesis, checkpoint)? {
         Start::Checkpoint(lineage) => *lineage,
         Start::Genesis(why) => {
             log::info!("[reserve] the lineage is established from its genesis: {why}");
@@ -530,9 +552,35 @@ fn established_lineage(
     })
     .map_err(|e| storage_err("reserve memo", e))?;
     if lineage.head().head().generation() > start.generation() {
-        keep_checkpoint(genesis, &lineage)?;
+        match checkpoint {
+            Checkpoint::Sealed => keep_checkpoint(genesis, &lineage)?,
+            Checkpoint::Unkept => {}
+        }
     }
     Ok((lineage, kept))
+}
+
+/// What a load of the reserve lineage does with this device's sealed
+/// checkpoint (DSM Amendment A26).
+///
+/// The checkpoint is a wallet's own shortcut: a head its walks established,
+/// sealed under a key derived from its wallet seed, so a later load verifies
+/// only the releases after it. It is never what establishes a generation.
+/// A26: "Refused means verified again."
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Checkpoint {
+    /// A wallet: its checkpoint is resumed when Core takes it back under
+    /// this device's key, and kept again at the head a load reaches. Fails
+    /// closed while the wallet is locked, since no seal can be checked or
+    /// made.
+    Sealed,
+    /// A read-only verifier: no checkpoint is resumed and none is kept. It
+    /// holds no wallet seed, so it has no key to check a seal with or to
+    /// make one, and it trusts nothing at rest in place of one. Every load
+    /// starts at the genesis and establishes every generation again, each
+    /// release proven final from its own reads as in any load. What it gives
+    /// up is the shortcut, never a check.
+    Unkept,
 }
 
 /// Where a load of the reserve lineage starts (SA-75).
@@ -547,7 +595,17 @@ enum Start {
 /// The start of a load: the checkpoint kept for the reserve, when Core
 /// resumes it under this device's key. Fails closed while the wallet is
 /// locked, since no seal can be checked.
-fn resumed(genesis: &NativeReserveState) -> Result<Start, DsmError> {
+fn resumed(genesis: &NativeReserveState, kept: Checkpoint) -> Result<Start, DsmError> {
+    match kept {
+        Checkpoint::Sealed => {}
+        // Whatever the store holds under the checkpoint's name, a reader
+        // with no key to check its seal does not read it.
+        Checkpoint::Unkept => {
+            return Ok(Start::Genesis(
+                "a read-only verifier resumes no checkpoint".into(),
+            ))
+        }
+    }
     let Some(checkpoint) = memo::get_checkpoint(genesis.reserve_id())
         .map_err(|e| storage_err("reserve checkpoint", e))?
     else {
@@ -659,13 +717,14 @@ pub(crate) fn established_release_at(
     set: &StorageSet,
     genesis: &NativeReserveState,
     generation: u64,
+    checkpoint: Checkpoint,
 ) -> Result<Option<ReserveReleaseWin>, DsmError> {
     let Some(before) = generation.checked_sub(1) else {
         return Err(DsmError::invalid_operation(
             "generation 0 is the reserve's genesis state, never a release",
         ));
     };
-    let (lineage, kept) = established_lineage(set, genesis, Some(generation))?;
+    let (lineage, kept) = established_lineage(set, genesis, Some(generation), checkpoint)?;
     let chain = lineage.chain();
     let (Some(parent), Some(child), Some(envelope_bytes)) =
         (chain.head_at(before), chain.head_at(generation), kept)
@@ -756,20 +815,39 @@ pub fn release_at(
     reserve_id: &[u8; 32],
     generation: u64,
 ) -> Result<Option<ReserveReleaseWin>, DsmError> {
+    release_at_as(
+        set,
+        network_id,
+        runtime,
+        reserve_id,
+        generation,
+        Checkpoint::Sealed,
+    )
+}
+
+/// [`release_at`], for a wallet or for a read-only verifier ([`Checkpoint`]).
+pub(crate) fn release_at_as(
+    set: &StorageSet,
+    network_id: &[u8],
+    runtime: &tokio::runtime::Handle,
+    reserve_id: &[u8; 32],
+    generation: u64,
+    checkpoint: Checkpoint,
+) -> Result<Option<ReserveReleaseWin>, DsmError> {
     let genesis = genesis_state(network_id)?;
     if reserve_id != genesis.reserve_id() {
         return Err(DsmError::invalid_operation(
             "the named reserve is not this network's native reserve",
         ));
     }
-    if let Some(win) = established_release_at(set, &genesis, generation)? {
+    if let Some(win) = established_release_at(set, &genesis, generation, checkpoint)? {
         return Ok(Some(win));
     }
-    walk_reserve(set, network_id, runtime)?;
-    if let Some(win) = established_release_at(set, &genesis, generation)? {
+    walk_reserve_as(set, network_id, runtime, checkpoint)?;
+    if let Some(win) = established_release_at(set, &genesis, generation, checkpoint)? {
         return Ok(Some(win));
     }
-    read_back_release(set, &genesis, runtime, generation)
+    read_back_release(set, &genesis, runtime, generation, checkpoint)
 }
 
 /// A release this device's walks established whose memo row its checkpoint
@@ -783,13 +861,14 @@ fn read_back_release(
     genesis: &NativeReserveState,
     runtime: &tokio::runtime::Handle,
     generation: u64,
+    checkpoint: Checkpoint,
 ) -> Result<Option<ReserveReleaseWin>, DsmError> {
     let Some(before) = generation.checked_sub(1) else {
         return Err(DsmError::invalid_operation(
             "generation 0 is the reserve's genesis state, never a release",
         ));
     };
-    let (lineage, _) = established_lineage(set, genesis, None)?;
+    let (lineage, _) = established_lineage(set, genesis, None, checkpoint)?;
     let chain = lineage.chain();
     let (Some(parent), Some(child), Some(step)) = (
         chain.head_at(before),
