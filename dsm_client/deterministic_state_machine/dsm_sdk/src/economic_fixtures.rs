@@ -460,7 +460,6 @@ pub async fn foreign_walk(
             set: &set,
             runtime: handle,
             expected_network_id: NETWORK.to_vec(),
-            checkpoint: crate::sdk::native_reserve::Checkpoint::Sealed,
         };
         resolver.validated_peer_transition(&genesis, &devid, position)
     })

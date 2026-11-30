@@ -44,7 +44,6 @@ async fn validated_from(payer: &TestDevice, position: u64) -> Result<([u8; 32], 
             set: &set,
             runtime: handle,
             expected_network_id: crate::economic_fixtures::NETWORK.to_vec(),
-            checkpoint: crate::sdk::native_reserve::Checkpoint::Sealed,
         }
         .validated_peer_transition(&genesis, &devid, position)
         .map(|step| {

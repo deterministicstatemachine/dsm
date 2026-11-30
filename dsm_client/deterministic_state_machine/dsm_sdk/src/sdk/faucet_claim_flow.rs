@@ -137,7 +137,6 @@ pub async fn claim_era_faucet(core: &CoreSDK, network_id: &[u8]) -> Result<Claim
                 &set,
                 &reserve_genesis,
                 generation,
-                crate::sdk::native_reserve::Checkpoint::Sealed,
             )?
             .ok_or_else(|| {
                 storage_err(
