@@ -14,7 +14,10 @@ use super::{get_runtime, run_as_task};
 /// The wedge's shape: `a` waits for `lock`, which another thread releases
 /// 50 ms in; `b` is a nested blocking read of 300 ms, so the hand-off wake
 /// lands while `b`'s nested `block_on` is parked.
-fn the_wedge_shape() -> (impl std::future::Future<Output = ()> + Send + 'static, std::thread::JoinHandle<()>) {
+fn the_wedge_shape() -> (
+    impl std::future::Future<Output = ()> + Send + 'static,
+    std::thread::JoinHandle<()>,
+) {
     let lock = Arc::new(tokio::sync::Mutex::new(()));
     let held = lock
         .clone()
@@ -42,7 +45,10 @@ fn the_wedge_shape() -> (impl std::future::Future<Output = ()> + Send + 'static,
 
 /// `run`, on a thread of its own outside the runtime (as a host worker or an
 /// app's bridge thread calls the SDK), waited for up to `within`.
-fn run_within(within: Duration, run: impl FnOnce() + Send + 'static) -> Result<(), RecvTimeoutError> {
+fn run_within(
+    within: Duration,
+    run: impl FnOnce() + Send + 'static,
+) -> Result<(), RecvTimeoutError> {
     let (done, finished) = mpsc::channel();
     std::thread::spawn(move || {
         run();
@@ -73,7 +79,8 @@ fn a_wake_that_lands_during_a_nested_block_on_reaches_a_task() {
 fn the_same_future_under_block_on_from_outside_the_runtime_loses_the_wake() {
     let (future, releaser) = the_wedge_shape();
     assert_eq!(
-        run_within(Duration::from_secs(3), move || get_runtime().block_on(future)),
+        run_within(Duration::from_secs(3), move || get_runtime()
+            .block_on(future)),
         Err(RecvTimeoutError::Timeout),
         "Runtime::block_on from outside the runtime loses the wake a nested block_on takes"
     );
