@@ -18,7 +18,7 @@
 //! latest memoised generation. Nothing in the memo is ever read as a fact
 //! about a cell the walk has not read.
 
-use std::cell::RefCell;
+use std::sync::Mutex;
 use std::collections::{BTreeMap, HashMap};
 
 use dsm::economic::native_reserve::{
@@ -322,6 +322,18 @@ async fn read_named(
     Ok(ahead)
 }
 
+/// The reads held of the cells a reserve walk read final.
+fn held_finals(
+    finals: &Mutex<HashMap<[u8; 32], CellEvidence>>,
+) -> Result<std::sync::MutexGuard<'_, HashMap<[u8; 32], CellEvidence>>, DsmError> {
+    finals.lock().map_err(|e| {
+        storage_err(
+            "reserve walk",
+            format!("the reads held of final cells: {e}"),
+        )
+    })
+}
+
 /// Walk the reserve lineage from the head this device's walks established
 /// (or `R_0`) to wherever it stops, memoising every final release on the
 /// way. The walk starts from that head and stops at one (DSM Amendment A15).
@@ -348,61 +360,56 @@ pub fn walk_reserve(
     let (mut lineage, _) = established_lineage(set, &genesis, None)?;
     let start = *lineage.head();
     let from = *start.state();
-    let (mut ahead, mut candidates) = tokio::task::block_in_place(|| {
-        runtime.block_on(async {
-            let mut candidates = lineage_discovery::discover(
-                set,
-                LineageKind::Reserve,
-                from.reserve_id(),
-                from.generation(),
-            )
-            .await;
-            // A checkpoint names cells to read only for the segment that
-            // starts where this device's own walks stand (SA-69).
-            candidates.admit_checkpoints(start.head());
-            let ahead = read_named(set, &from, &candidates).await?;
-            Ok::<_, DsmError>((ahead, candidates))
-        })
+    let (mut ahead, mut candidates) = crate::runtime::wait_on(runtime, async {
+        let mut candidates = lineage_discovery::discover(
+            set,
+            LineageKind::Reserve,
+            from.reserve_id(),
+            from.generation(),
+        )
+        .await;
+        // A checkpoint names cells to read only for the segment that
+        // starts where this device's own walks stand (SA-69).
+        candidates.admit_checkpoints(start.head());
+        let ahead = read_named(set, &from, &candidates).await?;
+        Ok::<_, DsmError>((ahead, candidates))
     })?;
     let mut read_through = ahead.through;
     // The reads of each cell the walk read final, kept until the release
     // there is memoised with them.
-    let finals: RefCell<HashMap<[u8; 32], CellEvidence>> = RefCell::new(HashMap::new());
+    let finals: Mutex<HashMap<[u8; 32], CellEvidence>> = Mutex::new(HashMap::new());
     let stop = walk_lineage(
         start,
         RESERVE_WALK_BUDGET,
         |parent| {
-            tokio::task::block_in_place(|| {
-                runtime.block_on(async {
-                    let cell = successor_cell(set, parent)?;
-                    if let Some(evidence) = ahead.cells.remove(cell.routed().key()) {
-                        let read = resolve_successor(&cell, &evidence);
-                        if let SuccessorRead::Final { .. } = &read {
-                            crate::sdk::final_reads::keep_final_cell(cell.routed(), &evidence);
-                            finals.borrow_mut().insert(*cell.routed().key(), evidence);
-                            return Ok(read);
-                        }
-                    }
-                    let seats = NodeSeats::new(set)?;
-                    let evidence = read_successor_cell(&seats, &cell).await;
+            crate::runtime::wait_on(runtime, async {
+                let cell = successor_cell(set, parent)?;
+                if let Some(evidence) = ahead.cells.remove(cell.routed().key()) {
                     let read = resolve_successor(&cell, &evidence);
-                    // A final release means the walk is behind the head: the
-                    // cells after it are located and read together.
-                    if let SuccessorRead::Final { child, .. } = &read {
-                        finals.borrow_mut().insert(*cell.routed().key(), evidence);
-                        if child.generation() > read_through {
-                            read_ahead(set, child, RESERVE_LOOKAHEAD).await?;
-                            read_through = child.generation() + RESERVE_LOOKAHEAD as u64;
-                        }
+                    if let SuccessorRead::Final { .. } = &read {
+                        crate::sdk::final_reads::keep_final_cell(cell.routed(), &evidence);
+                        held_finals(&finals)?.insert(*cell.routed().key(), evidence);
+                        return Ok(read);
                     }
-                    Ok(read)
-                })
+                }
+                let seats = NodeSeats::new(set)?;
+                let evidence = read_successor_cell(&seats, &cell).await;
+                let read = resolve_successor(&cell, &evidence);
+                // A final release means the walk is behind the head: the
+                // cells after it are located and read together.
+                if let SuccessorRead::Final { child, .. } = &read {
+                    held_finals(&finals)?.insert(*cell.routed().key(), evidence);
+                    if child.generation() > read_through {
+                        read_ahead(set, child, RESERVE_LOOKAHEAD).await?;
+                        read_through = child.generation() + RESERVE_LOOKAHEAD as u64;
+                    }
+                }
+                Ok(read)
             })
         },
         |parent, release, child| {
             let cell = successor_cell(set, parent.state())?;
-            let reads = finals
-                .borrow_mut()
+            let reads = held_finals(&finals)?
                 .remove(cell.routed().key())
                 .ok_or_else(|| {
                     storage_err(
@@ -809,8 +816,7 @@ fn read_back_release(
     let parent_state = genesis
         .at_generation(before, parent_step)
         .map_err(|e| storage_err("reserve read-back", e))?;
-    let read =
-        tokio::task::block_in_place(|| runtime.block_on(read_successor(set, &parent_state)))?;
+    let read = crate::runtime::wait_on(runtime, read_successor(set, &parent_state))?;
     match read {
         SuccessorRead::Final { release, .. } => {
             if release_evidence_addr(&release.envelope_bytes) != *step {

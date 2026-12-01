@@ -194,12 +194,10 @@ impl LiveRegisterResolver<'_> {
         namespace: dsm::crypto::domain::TaggedHashDomain<'static>,
         addr: &[u8; 32],
     ) -> Result<Vec<u8>, PeerLineageFailure> {
-        tokio::task::block_in_place(|| {
-            self.runtime
-                .block_on(crate::sdk::storage_io::fetch_immutable(
-                    self.set, namespace, addr,
-                ))
-        })
+        crate::runtime::wait_on(
+            &self.runtime,
+            crate::sdk::storage_io::fetch_immutable(self.set, namespace, addr),
+        )
         .map_err(|e| incomplete("immutable fetch", e))?
         .ok_or_else(|| {
             PeerLineageFailure::Incomplete(format!(
@@ -259,14 +257,12 @@ impl LiveRegisterResolver<'_> {
         {
             wanted.push((TAG_DSM_ECONOMIC_SUCCESSOR_EVIDENCE, evidence_addr));
         }
-        let fetched = tokio::task::block_in_place(|| {
-            self.runtime
-                .block_on(futures::future::join_all(wanted.iter().map(
-                    |(namespace, addr)| {
-                        crate::sdk::storage_io::fetch_immutable(self.set, *namespace, addr)
-                    },
-                )))
-        });
+        let fetched = crate::runtime::wait_on(
+            &self.runtime,
+            futures::future::join_all(wanted.iter().map(|(namespace, addr)| {
+                crate::sdk::storage_io::fetch_immutable(self.set, *namespace, addr)
+            })),
+        );
         for (fetch, (namespace, addr)) in fetched.into_iter().zip(&wanted) {
             if let Err(e) = fetch {
                 log::debug!(
@@ -313,10 +309,10 @@ impl dsm::economic::peer_lineage::PeerEvidenceFetcher for LiveRegisterResolver<'
         device_id: &[u8; 32],
         position: u64,
     ) -> Result<Vec<Vec<u8>>, PeerLineageFailure> {
-        tokio::task::block_in_place(|| {
-            self.runtime
-                .block_on(register_key_values(self.set, genesis, device_id, position))
-        })
+        crate::runtime::wait_on(
+            &self.runtime,
+            register_key_values(self.set, genesis, device_id, position),
+        )
     }
 
     /// The seats' reads of a payer's origin cell (DSM Amendment A39),
@@ -326,10 +322,10 @@ impl dsm::economic::peer_lineage::PeerEvidenceFetcher for LiveRegisterResolver<'
         cell: &dsm::offline_origin::OriginCell,
     ) -> Result<CellEvidence, PeerLineageFailure> {
         let seats = NodeSeats::new(self.set).map_err(|e| incomplete("origin cell seats", e))?;
-        Ok(tokio::task::block_in_place(|| {
-            self.runtime
-                .block_on(read_cell(&seats, cell.routed(), &cell.keeps()))
-        }))
+        Ok(crate::runtime::wait_on(
+            &self.runtime,
+            read_cell(&seats, cell.routed(), &cell.keeps()),
+        ))
     }
 
     fn register_cell(&self, cell: &RootCell) -> Result<CellEvidence, PeerLineageFailure> {
@@ -343,10 +339,10 @@ impl dsm::economic::peer_lineage::PeerEvidenceFetcher for LiveRegisterResolver<'
             return Ok(kept);
         }
         let seats = NodeSeats::new(self.set).map_err(|e| incomplete("register seats", e))?;
-        let evidence = tokio::task::block_in_place(|| {
-            self.runtime
-                .block_on(read_cell(&seats, cell.routed(), &cell.keeps()))
-        });
+        let evidence = crate::runtime::wait_on(
+            &self.runtime,
+            read_cell(&seats, cell.routed(), &cell.keeps()),
+        );
         if matches!(
             read_root_cell(cell, &evidence),
             Ok(CellReading::Held {
@@ -998,9 +994,7 @@ pub(crate) fn anchored_policy_bytes(
 ) -> Result<Vec<u8>, PeerLineageFailure> {
     match held_policy_bytes(policy_commit)? {
         Some(bytes) => Ok(bytes),
-        None => tokio::task::block_in_place(|| {
-            runtime.block_on(fetched_policy_bytes(set, policy_commit))
-        }),
+        None => crate::runtime::wait_on(runtime, fetched_policy_bytes(set, policy_commit)),
     }
 }
 
