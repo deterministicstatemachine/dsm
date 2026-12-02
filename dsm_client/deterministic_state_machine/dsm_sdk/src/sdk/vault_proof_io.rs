@@ -442,12 +442,15 @@ pub(crate) async fn settled() -> Result<(), DsmError> {
                 // Every record up to it is published: none at or below it
                 // is owed any longer. Written here, by the caller, in the
                 // device's own store.
+                // A failure to write it is reported like any other, once every
+                // proof is joined.
                 Ok(Ok(Ok(()))) => {
-                    crate::storage::client_db::sofi_vault_head::proofs_published(
+                    match crate::storage::client_db::sofi_vault_head::proofs_published(
                         &key.0, generation,
-                    )
-                    .map_err(|e| storage("the proofs owed", e))?;
-                    None
+                    ) {
+                        Ok(()) => None,
+                        Err(e) => Some(storage("the proofs owed", e)),
+                    }
                 }
             };
             if let Some(e) = failed {
