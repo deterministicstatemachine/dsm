@@ -104,6 +104,14 @@ where
 {
     match gone {
         Some(gone) => crate::runtime::run_as_task_unless(call, gone),
+        // Waited for to its end, and refused like any call while too many
+        // calls their callers left are still running.
+        None if crate::runtime::left_running() >= crate::runtime::LEFT_RUNNING_AT_MOST => {
+            Err(format!(
+                "{} calls whose callers went away are still running; try again shortly",
+                crate::runtime::left_running()
+            ))
+        }
         None => crate::runtime::run_as_task(call),
     }
 }
