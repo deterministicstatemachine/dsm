@@ -922,6 +922,11 @@ pub async fn resolve_pending_position(
             ))
         }
     }
+    // Each vault generation this position makes is this device's trade, and
+    // its record is owed before the position is committed: a crash between
+    // the two then leaves the record owed, never a committed trade with no
+    // record owed (SoFi Amendment S36).
+    crate::sdk::vault_proof_io::owe(advanced.vault_generations())?;
     core.admit_resolved_sofi_position(
         &advanced,
         fulfillment_id,

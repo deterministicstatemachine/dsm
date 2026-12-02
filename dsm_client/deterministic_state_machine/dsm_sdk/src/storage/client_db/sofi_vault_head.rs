@@ -576,19 +576,24 @@ pub fn record_proven(
     Ok(replaced)
 }
 
-/// Keep that this device owes `vault_id`'s proof record at `generation`: its
-/// own trade made that generation (SoFi Amendment S36, "Who proves").
-pub fn owe_proof(vault_id: &D32, generation: u64) -> Result<()> {
-    let generation =
-        i64::try_from(generation).map_err(|e| anyhow!("generation {generation}: {e}"))?;
+/// Keep that this device owes the proof record of each `(vault, generation)`:
+/// its own trade made those generations (SoFi Amendment S36, "Who proves").
+/// One transaction: all are kept, or none.
+pub fn owe_proofs(owed: &[(D32, u64)]) -> Result<()> {
     let binding = get_connection()?;
-    let conn = binding
+    let mut conn = binding
         .lock()
         .map_err(|e| anyhow!("the vault head store: {e}"))?;
-    conn.execute(
-        "INSERT OR IGNORE INTO sofi_vault_proof_owed(vault_id, generation) VALUES (?1, ?2)",
-        params![vault_id.as_slice(), generation],
-    )?;
+    let tx = conn.transaction()?;
+    for (vault_id, generation) in owed {
+        let generation =
+            i64::try_from(*generation).map_err(|e| anyhow!("generation {generation}: {e}"))?;
+        tx.execute(
+            "INSERT OR IGNORE INTO sofi_vault_proof_owed(vault_id, generation) VALUES (?1, ?2)",
+            params![vault_id.as_slice(), generation],
+        )?;
+    }
+    tx.commit()?;
     Ok(())
 }
 

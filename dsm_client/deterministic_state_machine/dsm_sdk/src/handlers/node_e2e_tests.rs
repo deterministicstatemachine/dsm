@@ -5503,13 +5503,17 @@ async fn proven_generations(d: &TestDevice, vault_id: &[u8; 32]) -> Vec<u64> {
 /// SoFi Amendment S36, "Who proves", across a restart: the trader proves
 /// its trade's generation, and before its next trade waits for its earlier
 /// trades' records. B trades in the market; every member refuses the record
-/// while it is proven, so it is not published. The process ends: nothing it
-/// proved, started or established is kept in memory. B's next trade, in
-/// another vault, proves the record first, from the walk of the vault it is
-/// owed in, and nothing is owed after.
+/// while it is proven, so it is not published. While it cannot be, B's next
+/// trade is refused for it. The process ends: nothing it proved, started or
+/// established is kept in memory. B's next trade, in another vault, proves
+/// the record first, from the walk of the vault it is owed in, and nothing is
+/// owed after. Owing it again once it is published publishes nothing more,
+/// and publishing its bytes again changes nothing. A closes the other vault:
+/// a close has no record, and A owes none.
 ///
-/// MUTATION CONTROL: a trade that does not prove what this device owes
-/// (`prove_owed` not called from `trade`) leaves the record unpublished and
+/// MUTATION CONTROLS: a trade that does not prove what this device owes
+/// (`prove_owed` not called from `trade`) leaves the record unpublished; a
+/// trade that does not wait for what is owed is not refused for it; either
 /// turns this red.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
@@ -5552,6 +5556,17 @@ async fn a_record_its_trader_never_published_is_proven_before_its_next_trade_aft
         1,
         "B owes the record of its trade"
     );
+    // While no member takes it, B's next trade waits for it: refused.
+    p.nodes.refuse_object_writes(&members).await;
+    let r = invoke(&p.b, "sofi.trade", args(&trade_request(&p, &other, 5))).await;
+    p.nodes.accept_object_writes(&members).await;
+    let Some(why) = r.error_message.clone() else {
+        panic!("B's trade is refused while its earlier record is owed: {r:?}");
+    };
+    assert!(
+        why.contains("SoFi Amendment S36"),
+        "refused for the record it owes: {why}"
+    );
     // The process ends.
     crate::sdk::final_reads::forget_everything();
     crate::sdk::vault_proof_io::forget_everything();
@@ -5569,6 +5584,52 @@ async fn a_record_its_trader_never_published_is_proven_before_its_next_trade_aft
         crate::sdk::vault_proof_io::owed().expect("the proofs owed"),
         Vec::<([u8; 32], u64)>::new(),
         "nothing is owed once it is published"
+    );
+    // Republishing is idempotent. Owed again after a restart, the record is
+    // found published and nothing more is proven or published; its bytes put
+    // again are the same object.
+    let set = canonical_set(NETWORK).expect("the pinned set");
+    let published = crate::sdk::vault_proof_io::records_at(&set, &m.vault_id, 1)
+        .await
+        .expect("the records read");
+    assert_eq!(published.len(), 1, "one record at generation 1");
+    crate::storage::client_db::sofi_vault_head::owe_proofs(&[(m.vault_id, 1)]).expect("owed again");
+    crate::sdk::final_reads::forget_everything();
+    crate::sdk::vault_proof_io::forget_everything();
+    realized_trade(&p, &other, 5).await;
+    crate::sdk::vault_proof_io::settled()
+        .await
+        .expect("every proof is published");
+    crate::sdk::vault_proof_io::publish(&set, &published[0])
+        .await
+        .expect("the same record put again");
+    assert_eq!(
+        crate::sdk::vault_proof_io::records_at(&set, &m.vault_id, 1)
+            .await
+            .expect("the records read"),
+        published,
+        "still the one record at generation 1"
+    );
+    p.b.enter();
+    assert_eq!(
+        crate::sdk::vault_proof_io::owed().expect("the proofs owed"),
+        Vec::<([u8; 32], u64)>::new(),
+        "nothing is owed once it is found published"
+    );
+    // A close has no record (SoFi Amendment S36), and is never owed.
+    realized_through(
+        &p.a,
+        "sofi.close",
+        args(&generated::SofiCloseRequest {
+            vault_id: other.vault_id.to_vec(),
+        }),
+    )
+    .await;
+    p.a.enter();
+    assert_eq!(
+        crate::sdk::vault_proof_io::owed().expect("the proofs owed"),
+        Vec::<([u8; 32], u64)>::new(),
+        "A owes no record of its close"
     );
 }
 

@@ -308,10 +308,14 @@ pub(crate) fn established(
     if own != Some((*trader_genesis, *trader_device_id)) {
         return Ok(());
     }
-    // Owed until a record covers it, in this device's store: the process
-    // that proves it may end before it publishes (SoFi Amendment S36).
-    crate::storage::client_db::sofi_vault_head::owe_proof(post.vault_id(), post.generation())
-        .map_err(|e| storage("the proofs owed", e))?;
+    // A close or a release has no record (SoFi Amendment S36): Core gives
+    // only a step the vault proof proves a witness.
+    let Some(..) = post.proof_witness() else {
+        return Ok(());
+    };
+    // It is owed in this device's store until a record covers it: the trade
+    // that made it owed it before its position was committed ([`owe`]), and
+    // the process that proves it may end before it publishes.
     // A generation reaches here from its trader's walk and from the
     // position's commit: it is proven once.
     // One consumer per parent: this device's trade has one root at its
@@ -388,6 +392,48 @@ fn forget_started(key: &ProofKey) -> Result<(), DsmError> {
         .map_err(|e| storage("the proofs started", e))?
         .remove(key);
     Ok(())
+}
+
+/// Keep the generations among `posts` that a record proves as owed by this
+/// device, in one transaction: what a trade does before its position is
+/// committed, so no crash between the two leaves a committed trade with
+/// nothing owed for its record (SoFi Amendment S36). A close or a release
+/// has no record and is not owed.
+pub(crate) fn owe(posts: &[VaultPostState]) -> Result<(), DsmError> {
+    let owed: Vec<(D32, u64)> = posts
+        .iter()
+        .filter_map(|post| {
+            post.proof_witness()
+                .map(|_| (*post.vault_id(), post.generation()))
+        })
+        .collect();
+    crate::storage::client_db::sofi_vault_head::owe_proofs(&owed)
+        .map_err(|e| storage("the proofs owed", e))
+}
+
+/// Where a record Core verifies is published at `generation` of `genesis`'s
+/// vault, what this device owes there and below is no longer owed: its
+/// generation. `None` where none is published, and it stays owed.
+pub(crate) async fn published_owed(
+    set: &StorageSet,
+    genesis: &AcceptedVaultGenesis,
+    generation: u64,
+) -> Result<Option<u64>, DsmError> {
+    let read = &mut Read::default();
+    let Some(..) = proven_at(
+        set,
+        genesis.vault_id(),
+        genesis.genesis_root(),
+        generation,
+        read,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    sofi_vault_head::proofs_published(genesis.vault_id(), generation)
+        .map_err(|e| storage("the proofs owed", e))?;
+    Ok(Some(generation))
 }
 
 /// The vaults this device still owes a proof record of, with the newest
