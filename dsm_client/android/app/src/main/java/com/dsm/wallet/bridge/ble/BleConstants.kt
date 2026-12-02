@@ -12,11 +12,11 @@ object BleConstants {
     // the service has no identity or pairing characteristics; a link's peer is
     // learned only by the link handshake on TX_REQUEST / TX_RESPONSE (DSM
     // Amendment A27).
-    val DSM_SERVICE_UUID: UUID = UUID.fromString("8e7f1002-7c07-4f3f-9b32-7bf3ba6c2a01")
+    val DSM_SERVICE_UUID: UUID = UUID.fromString(com.dsm.wallet.BuildConfig.DSM_BLE_SERVICE_UUID)
 
     // Characteristic UUIDs
-    val TX_REQUEST_UUID: UUID = UUID.fromString("8e7f0002-7c07-4f3f-9b32-7bf3ba6c2a01")
-    val TX_RESPONSE_UUID: UUID = UUID.fromString("8e7f0003-7c07-4f3f-9b32-7bf3ba6c2a01")
+    val TX_REQUEST_UUID: UUID = UUID.fromString(com.dsm.wallet.BuildConfig.DSM_BLE_TX_REQUEST_UUID)
+    val TX_RESPONSE_UUID: UUID = UUID.fromString(com.dsm.wallet.BuildConfig.DSM_BLE_TX_RESPONSE_UUID)
 
     // This device's side of a link, as Rust names it across the JNI boundary.
     const val LINK_ROLE_CLIENT = 1
@@ -29,7 +29,7 @@ object BleConstants {
     // Company ID 0xFFFF = reserved for internal/experimental use (Bluetooth SIG).
     // 4-byte magic "DSM\x01" avoids false positives from other experimental advertisers.
     const val DSM_MANUFACTURER_ID = 0xFFFF
-    val DSM_MANUFACTURER_MAGIC = byteArrayOf(0x44, 0x53, 0x4D, 0x01)
+    val DSM_MANUFACTURER_MAGIC = byteArrayOf(0x44, 0x53, 0x4D, com.dsm.wallet.BuildConfig.DSM_BLE_MAGIC_LAST.toByte())
 
     // MTU settings — request Android max (517) to trigger DLE at the controller level.
     // Actual negotiated MTU may be lower; chunk size adapts dynamically.
