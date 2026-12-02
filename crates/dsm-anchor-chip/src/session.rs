@@ -29,11 +29,27 @@ use embedded_hal::spi::SpiDevice;
 use tropic01::keys::{SH0PRIV_PROD0, SH0PUB_PROD0};
 use tropic01::{
     ActiveSession, EccCurve, EccOrigin, Error as Fault, MCounterIndex, NoSession, StartupReq,
-    Tropic01, X25519Dalek,
+    Tropic01, X25519,
 };
-use x25519_dalek::{PublicKey, StaticSecret};
+use x25519_dalek::{PublicKey, SharedSecret, StaticSecret};
 
 use crate::Board;
+
+/// The session's X25519, on x25519-dalek 3. The driver's own (`tropic01::X25519Dalek`, behind its
+/// default `x25519-dalek` feature) is x25519-dalek 2 on curve25519-dalek 4, which would put a second
+/// curve beside ed25519-dalek's in the Secure image.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SessionX25519;
+
+impl X25519 for SessionX25519 {
+    type PublicKey = PublicKey;
+    type SharedSecret = SharedSecret;
+    type StaticSecret = StaticSecret;
+
+    fn diffie_hellman(&self, private_key: &StaticSecret, public_key: &PublicKey) -> SharedSecret {
+        private_key.diffie_hellman(public_key)
+    }
+}
 
 const COUNTER: MCounterIndex = MCounterIndex::Index0;
 /// The resident Ed25519 key's ECC slot (`σ^chip`).
@@ -456,7 +472,7 @@ impl<SPI: SpiDevice, CS: OutputPin, B: Board> ChipSession<SPI, CS, B> {
             (PublicKey::from(&own), own)
         };
         let ehpub = PublicKey::from(&eh);
-        chip.session_start(&X25519Dalek, shipub, shipriv, ehpub, eh, slot)
+        chip.session_start(&SessionX25519, shipub, shipriv, ehpub, eh, slot)
             .map_err(Box::new)
     }
 

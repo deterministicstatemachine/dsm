@@ -13,6 +13,10 @@ rustflags = [
   # verified image into SRAM before entry — flash is mutable after boot-time verification.
   "-C", "link-arg=-Tdsm-secure-sram.x",
   "-C", "target-cpu=cortex-m33",
+  # sha2 0.11 (ed25519-dalek 3's SHA-512) unrolls its software rounds by default: a 26 KB
+  # compress512 where sha2 0.10's loop was 9.5 KB. Its rolled backend keeps the Secure image under
+  # its stack; the SHA-512 it serves is one hash per sigma^chip check.
+  "--cfg", 'sha2_backend_soft="compact"',
 ]
 
 [target.riscv32imac-unknown-none-elf]
