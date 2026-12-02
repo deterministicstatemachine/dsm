@@ -175,9 +175,11 @@ impl Drop for ReadTurn {
     fn drop(&mut self) {
         // The gate goes once nobody else is waiting at it: the store holds
         // the object by then, or no member served it and the next reader
-        // asks afresh. Two holders are the map and this turn.
+        // asks afresh. Three holders are the map, this turn's `gate` and the
+        // guard it still holds (fields are dropped after this body); each
+        // reader waiting adds its own.
         let mut under_way = lock(&READS_UNDER_WAY);
-        if std::sync::Arc::strong_count(&self.gate) <= 2 {
+        if std::sync::Arc::strong_count(&self.gate) <= 3 {
             under_way.remove(&self.key);
         }
     }
@@ -287,6 +289,37 @@ pub(crate) fn forget_everything() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A turn nobody else waits on takes its gate with it when it ends; one
+    /// another reader waits at leaves the gate to that reader, whose own turn
+    /// then takes it. The map of reads under way holds only reads under way.
+    #[test]
+    fn a_gate_goes_with_the_last_turn_at_it() {
+        let runtime = crate::runtime::get_runtime();
+        let addr = [0x7A; 32];
+        let key = (ObjectStore::Served, addr);
+        let under_way = || lock(&READS_UNDER_WAY).contains_key(&key);
+
+        let turn = runtime.block_on(read_turn(ObjectStore::Served, &addr));
+        assert!(under_way());
+        drop(turn);
+        assert!(
+            !under_way(),
+            "a turn nobody waited on takes its gate with it"
+        );
+
+        let first = runtime.block_on(read_turn(ObjectStore::Served, &addr));
+        let waiting = runtime.spawn(async move { read_turn(ObjectStore::Served, &addr).await });
+        // The second reader is at the gate before the first lets go.
+        while std::sync::Arc::strong_count(&first.gate) < 5 {
+            std::thread::yield_now();
+        }
+        drop(first);
+        assert!(under_way(), "the gate stays for the reader waiting at it");
+        let second = runtime.block_on(waiting).expect("the second reader's turn");
+        drop(second);
+        assert!(!under_way(), "the last turn takes the gate with it");
+    }
 
     /// The earliest kept goes first once the budget is reached, and a value
     /// larger than the whole budget is never kept.

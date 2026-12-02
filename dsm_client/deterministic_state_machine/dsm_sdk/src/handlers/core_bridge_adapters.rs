@@ -45,8 +45,10 @@ impl dsm::core::bridge::AppRouter for CoreAppRouterAdapter {
         let handle = self.handle.clone();
 
         // Ensure no panic crosses the bridge.
+        // As a task (`runtime::run_as_task_on`): a `block_on` nested in the
+        // router's reads can then take no wake of this call's.
         catch_unwind(AssertUnwindSafe(move || {
-            handle.block_on(async move {
+            crate::runtime::run_as_task_on(&handle, async move {
                 let result = router.query(sdk_bridge::AppQuery { path, params }).await;
                 log::info!(
                     "[CORE_APP_ROUTER_ADAPTER] query result success={} error={:?} data_len={}",
@@ -62,6 +64,7 @@ impl dsm::core::bridge::AppRouter for CoreAppRouterAdapter {
                         .unwrap_or_else(|| "App router query failed".to_string()))
                 }
             })
+            .and_then(|answered| answered)
         }))
         .map_err(|_| "App router query panicked".to_string())?
     }
@@ -77,7 +80,7 @@ impl dsm::core::bridge::AppRouter for CoreAppRouterAdapter {
 
         // Ensure no panic crosses the bridge.
         catch_unwind(AssertUnwindSafe(move || {
-            handle.block_on(async move {
+            crate::runtime::run_as_task_on(&handle, async move {
                 let result = router.invoke(sdk_bridge::AppInvoke { method, args }).await;
                 if result.success {
                     Ok(result.data)
@@ -87,6 +90,7 @@ impl dsm::core::bridge::AppRouter for CoreAppRouterAdapter {
                         .unwrap_or_else(|| "App router invoke failed".to_string()))
                 }
             })
+            .and_then(|answered| answered)
         }))
         .map_err(|_| "App router invoke panicked".to_string())?
     }

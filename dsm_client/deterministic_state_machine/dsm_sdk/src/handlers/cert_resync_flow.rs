@@ -287,14 +287,14 @@ impl EkSteps for LiveEkSteps<'_> {
     }
 
     fn fetch(&self, addr: &[u8; 32]) -> Result<Vec<u8>, PeerLineageFailure> {
-        tokio::task::block_in_place(|| {
-            self.runtime
-                .block_on(crate::sdk::storage_io::fetch_immutable(
-                    self.set,
-                    dsm::common::domain_tags::TAG_DSM_EK_CERT_STEP,
-                    addr,
-                ))
-        })
+        crate::runtime::wait_on(
+            &self.runtime,
+            crate::sdk::storage_io::fetch_immutable(
+                self.set,
+                dsm::common::domain_tags::TAG_DSM_EK_CERT_STEP,
+                addr,
+            ),
+        )
         .map_err(|e| PeerLineageFailure::Incomplete(format!("EK step fetch: {e}")))?
         .ok_or_else(|| {
             PeerLineageFailure::Incomplete(format!(
