@@ -687,6 +687,35 @@ async fn vault_terms(set: &StorageSet, state: &VaultStateLeaf) -> Result<VaultTe
     VaultTerms::resolve(&evidence, state).map_err(|refusal| refuse(format!("{refusal:?}")))
 }
 
+/// Publish this device's trades' proof records before an operation that
+/// waits for them (SoFi Amendment S36): those this process is proving, then
+/// those still owed, an earlier process's included.
+async fn publish_owed(core: &CoreSDK, set: &StorageSet) -> Result<(), DsmError> {
+    crate::sdk::vault_proof_io::settled().await?;
+    prove_owed(core, set).await?;
+    crate::sdk::vault_proof_io::settled().await
+}
+
+/// [`publish_owed`], and refuse while one is still owed: what a trade or a
+/// close does before anything is written (SoFi Amendment S36).
+async fn wait_for_owed(core: &CoreSDK, set: &StorageSet) -> Result<(), DsmError> {
+    publish_owed(core, set).await?;
+    refuse_while_owed()
+}
+
+/// Refuse while a record of this device's earlier trade is owed (SoFi
+/// Amendment S36).
+fn refuse_while_owed() -> Result<(), DsmError> {
+    match crate::sdk::vault_proof_io::owed()?.first() {
+        Some((vault_id, generation)) => Err(refuse(format!(
+            "the record of this device's trade at generation {generation} of vault {} is not \
+             published yet; its next trade waits for it (SoFi Amendment S36)",
+            crate::util::text_id::encode_base32_crockford(vault_id)
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// Start again the proof of every record this device owes (SoFi Amendment
 /// S36, "Who proves"): its own trades whose records it has not seen
 /// published, the process that made them having ended first. Each such vault
@@ -722,9 +751,13 @@ async fn prove_owed(core: &CoreSDK, set: &StorageSet) -> Result<(), DsmError> {
                 continue;
             }
         };
-        if let Some(..) =
+        if let Some(published) =
             crate::sdk::vault_proof_io::published_owed(set, &genesis, generation).await?
         {
+            log::info!(
+                "[vault proof] the record owed at generation {published} of vault {} is published already",
+                crate::util::text_id::encode_base32_crockford(&vault_id)
+            );
             continue;
         }
         let chain =
@@ -1879,9 +1912,7 @@ pub async fn owned_vaults(core: &CoreSDK, set: &StorageSet) -> Result<Vec<OwnedV
     // This device's trades' proof records are published first, those an
     // earlier process left owed too: a walk of the vaults starts at each
     // one's newest record (SoFi Amendment S36).
-    crate::sdk::vault_proof_io::settled().await?;
-    prove_owed(core, set).await?;
-    crate::sdk::vault_proof_io::settled().await?;
+    publish_owed(core, set).await?;
     let accepted = &AcceptedGeneses::default();
     let standing = standing(core)?;
     let ctx = standing.context(set, accepted)?;
@@ -2720,6 +2751,11 @@ pub(crate) async fn prepare_fulfillment(
     let prepared = PreparedFulfillment { objects };
     prepared.fulfillment()?;
 
+    // SoFi Amendment S36: nothing is frozen or published while a record of
+    // this device's earlier trade is owed, and no commit that leaves one owed
+    // lands until this fulfillment is published.
+    let gate = crate::sdk::vault_proof_io::trade_gate().lock().await;
+    refuse_while_owed()?;
     // SA-71: frozen before anything is published.
     freeze_prepared(
         set,
@@ -2729,6 +2765,7 @@ pub(crate) async fn prepare_fulfillment(
     )?;
     // Stages 4 and 5.
     publish_gated(set, &verifier, &prepared).await?;
+    drop(gate);
     Ok(Prepared::Published(prepared))
 }
 
@@ -3026,18 +3063,12 @@ pub async fn trade(
     // ruling 2026-11-22): those this process is proving, then those still owed,
     // an earlier process's included. The trade's own record folds the newest
     // one, and a reader of the vault starts at it.
-    crate::sdk::vault_proof_io::settled().await?;
-    prove_owed(core, set).await?;
-    crate::sdk::vault_proof_io::settled().await?;
-    // The next trade waits for them: one still owed refuses it, and is
-    // proven again before the next.
-    if let Some((vault_id, generation)) = crate::sdk::vault_proof_io::owed()?.first() {
-        return Err(refuse(format!(
-            "the record of this device's trade at generation {generation} of vault {} is not \
-             published yet; its next trade waits for it (SoFi Amendment S36)",
-            crate::util::text_id::encode_base32_crockford(vault_id)
-        )));
-    }
+    // The next trade waits for them: one still owed refuses it here, before
+    // anything is written, and is proven again before the next. Its
+    // fulfillment waits again under the trade gate before it is frozen
+    // (`prepare_fulfillment`), so a trade that commits after this wait cannot
+    // let it through.
+    wait_for_owed(core, set).await?;
     // One memo for the whole operation: the check, the setups, the plan at
     // the heads and the settle each read a vault's genesis from it.
     let accepted = &AcceptedGeneses::default();
@@ -3103,6 +3134,10 @@ pub async fn close(
     set: &StorageSet,
     intent: &CloseIntent,
 ) -> Result<PositionOutcome, DsmError> {
+    // A close waits for this device's earlier trades' records as a trade does
+    // (SoFi Amendment S36): once they are published, a reader judges it as the one step
+    // after the newest record.
+    wait_for_owed(core, set).await?;
     let accepted = &AcceptedGeneses::default();
     {
         let standing = standing(core)?;

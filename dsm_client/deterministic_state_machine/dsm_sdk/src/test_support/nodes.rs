@@ -916,6 +916,43 @@ impl NodeSet {
         }
     }
 
+    /// Refuse every immutable object write under `namespace` at each named
+    /// member: its store raises on the insert and the member answers an
+    /// error. Objects under every other namespace, every read and every cell
+    /// write serve as before. [`Self::accept_object_writes`] lifts it.
+    pub async fn refuse_object_writes_under(&self, member_ids: &[String], namespace: &[u8]) {
+        for member_id in member_ids {
+            self.ddl(
+                member_id,
+                "CREATE TABLE IF NOT EXISTS refused_object_namespace (namespace BYTEA PRIMARY KEY);
+                 CREATE OR REPLACE FUNCTION refuse_object_write() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN
+                     IF EXISTS (SELECT 1 FROM refused_object_namespace WHERE namespace = NEW.namespace) THEN
+                         RAISE EXCEPTION 'the store refused the write';
+                     END IF;
+                     RETURN NEW;
+                 END $$;
+                 DROP TRIGGER IF EXISTS refuse_object_write ON immutable_objects;
+                 CREATE TRIGGER refuse_object_write BEFORE INSERT ON immutable_objects
+                     FOR EACH ROW EXECUTE FUNCTION refuse_object_write();",
+            )
+            .await;
+            let client = match self.node(member_id).state.db_pool.get().await {
+                Ok(client) => client,
+                Err(e) => panic!("node db connection: {e}"),
+            };
+            if let Err(e) = client
+                .execute(
+                    "INSERT INTO refused_object_namespace (namespace) VALUES ($1) ON CONFLICT DO NOTHING",
+                    &[&namespace.to_vec()],
+                )
+                .await
+            {
+                panic!("{member_id}: refuse a namespace: {e}");
+            }
+        }
+    }
+
     /// The named member's object store refuses its next object write and
     /// takes every one after it. The count is a sequence, which a refused
     /// write's rollback does not undo.

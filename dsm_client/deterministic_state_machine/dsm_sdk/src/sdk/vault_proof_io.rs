@@ -394,21 +394,14 @@ fn forget_started(key: &ProofKey) -> Result<(), DsmError> {
     Ok(())
 }
 
-/// Keep the generations among `posts` that a record proves as owed by this
-/// device, in one transaction: what a trade does before its position is
-/// committed, so no crash between the two leaves a committed trade with
-/// nothing owed for its record (SoFi Amendment S36). A close or a release
-/// has no record and is not owed.
-pub(crate) fn owe(posts: &[VaultPostState]) -> Result<(), DsmError> {
-    let owed: Vec<(D32, u64)> = posts
-        .iter()
-        .filter_map(|post| {
-            post.proof_witness()
-                .map(|_| (*post.vault_id(), post.generation()))
-        })
-        .collect();
-    crate::storage::client_db::sofi_vault_head::owe_proofs(&owed)
-        .map_err(|e| storage("the proofs owed", e))
+/// The one gate between this device's trades and the commits that leave
+/// their records owed (SoFi Amendment S36): a trade holds it from its wait
+/// for what is owed until its fulfillment is published, and a commit holds it
+/// while it keeps what it owes. No commit lands between a trade's wait and its
+/// publication, so no two trades both pass a wait made before either commits.
+pub(crate) fn trade_gate() -> &'static tokio::sync::Mutex<()> {
+    static GATE: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
 /// Where a record Core verifies is published at `generation` of `genesis`'s

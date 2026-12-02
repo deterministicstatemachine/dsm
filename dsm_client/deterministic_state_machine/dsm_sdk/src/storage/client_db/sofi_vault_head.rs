@@ -576,24 +576,21 @@ pub fn record_proven(
     Ok(replaced)
 }
 
-/// Keep that this device owes the proof record of each `(vault, generation)`:
-/// its own trade made those generations (SoFi Amendment S36, "Who proves").
-/// One transaction: all are kept, or none.
-pub fn owe_proofs(owed: &[(D32, u64)]) -> Result<()> {
-    let binding = get_connection()?;
-    let mut conn = binding
-        .lock()
-        .map_err(|e| anyhow!("the vault head store: {e}"))?;
-    let tx = conn.transaction()?;
-    for (vault_id, generation) in owed {
-        let generation =
-            i64::try_from(*generation).map_err(|e| anyhow!("generation {generation}: {e}"))?;
-        tx.execute(
-            "INSERT OR IGNORE INTO sofi_vault_proof_owed(vault_id, generation) VALUES (?1, ?2)",
-            params![vault_id.as_slice(), generation],
-        )?;
-    }
-    tx.commit()?;
+/// Keep that this device owes the proof record of `post`, through the
+/// caller's transaction: the admit that commits the trade which made it
+/// (SoFi Amendment S36, "Who proves"), so the position and what it owes are
+/// kept together or not at all. A close or a release has no record and is
+/// not owed.
+pub fn owe_proof_with_conn(tx: &Transaction<'_>, post: &VaultPostState) -> Result<()> {
+    let Some(..) = post.proof_witness() else {
+        return Ok(());
+    };
+    let generation = i64::try_from(post.generation())
+        .map_err(|e| anyhow!("generation {}: {e}", post.generation()))?;
+    tx.execute(
+        "INSERT OR IGNORE INTO sofi_vault_proof_owed(vault_id, generation) VALUES (?1, ?2)",
+        params![post.vault_id().as_slice(), generation],
+    )?;
     Ok(())
 }
 
