@@ -412,15 +412,21 @@ pub(crate) fn owe(posts: &[VaultPostState]) -> Result<(), DsmError> {
 }
 
 /// Where a record Core verifies is published at `generation` of `genesis`'s
-/// vault, what this device owes there and below is no longer owed: its
-/// generation. `None` where none is published, and it stays owed.
+/// vault, at the root this device established its trade's generation at,
+/// what this device owes there and below is no longer owed: its generation.
+/// `None` where none is, and it stays owed.
 pub(crate) async fn published_owed(
     set: &StorageSet,
     genesis: &AcceptedVaultGenesis,
     generation: u64,
 ) -> Result<Option<u64>, DsmError> {
+    let Some(own) = sofi_vault_head::root_at(genesis.vault_id(), generation)
+        .map_err(|e| storage("the proofs owed", e))?
+    else {
+        return Ok(None);
+    };
     let read = &mut Read::default();
-    let Some(..) = proven_at(
+    let Some((head, _)) = proven_at(
         set,
         genesis.vault_id(),
         genesis.genesis_root(),
@@ -431,6 +437,13 @@ pub(crate) async fn published_owed(
     else {
         return Ok(None);
     };
+    if *head.root() != own {
+        log::warn!(
+            "[vault proof] the record published at generation {generation} of vault {} is at another root than this device's trade: it stays owed",
+            crate::util::text_id::encode_base32_crockford(genesis.vault_id())
+        );
+        return Ok(None);
+    }
     sofi_vault_head::proofs_published(genesis.vault_id(), generation)
         .map_err(|e| storage("the proofs owed", e))?;
     Ok(Some(generation))

@@ -713,11 +713,13 @@ async fn prove_owed(core: &CoreSDK, set: &StorageSet) -> Result<(), DsmError> {
             .map_err(verifier_error)?
         {
             dsm::sofi::resolve::VaultGenesis::Accepted(genesis) => *genesis,
+            // It stays owed, and a trade is refused for it.
             other => {
-                return Err(storage(
-                    "vault proof",
-                    format!("the genesis of a vault this device owes a record of is not accepted: {other:?}"),
-                ))
+                log::warn!(
+                    "[vault proof] the record owed at generation {generation} of vault {}: its genesis is not accepted: {other:?}",
+                    crate::util::text_id::encode_base32_crockford(&vault_id)
+                );
+                continue;
             }
         };
         if let Some(..) =
