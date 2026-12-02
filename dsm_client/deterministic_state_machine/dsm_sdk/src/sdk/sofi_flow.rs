@@ -687,6 +687,36 @@ async fn vault_terms(set: &StorageSet, state: &VaultStateLeaf) -> Result<VaultTe
     VaultTerms::resolve(&evidence, state).map_err(|refusal| refuse(format!("{refusal:?}")))
 }
 
+/// Start again the proof of every record this device owes (SoFi Amendment
+/// S36, "Who proves"): its own trades whose records it has not seen
+/// published, the process that made them having ended first. Each such vault
+/// is walked from its newest record; the walk establishes the owed
+/// generations again, and this device's own are proven
+/// ([`crate::sdk::vault_proof_io::established`]). A walk that fails fails
+/// the operation, as a walk of the trade's own vaults does; one that stops
+/// short of the head is said, and its vault stays owed for the next.
+async fn prove_owed(core: &CoreSDK, set: &StorageSet) -> Result<(), DsmError> {
+    let owed = crate::sdk::vault_proof_io::owed()?;
+    if owed.is_empty() {
+        return Ok(());
+    }
+    let accepted = &AcceptedGeneses::default();
+    let standing = standing(core)?;
+    let ctx = standing.context(set, accepted)?;
+    let verifier = ctx.verifier();
+    for (vault_id, generation) in owed {
+        let chain =
+            tokio::task::block_in_place(|| verifier.chain(&vault_id)).map_err(verifier_error)?;
+        if let Some(why) = chain.not_complete() {
+            log::warn!(
+                "[vault proof] the record owed at generation {generation} of vault {}: the walk stopped short: {why}",
+                crate::util::text_id::encode_base32_crockford(&vault_id)
+            );
+        }
+    }
+    Ok(())
+}
+
 /// `vault_id` at its head, witnessed there: its newest proof record, Core
 /// verified, and the consumption that record's trade made, judged from its
 /// parent, with any generation after it (owner ruling 2026-11-22).
@@ -1824,8 +1854,10 @@ pub struct OwnedVault {
 /// whose head is not established is an error: the list would not be the
 /// owner's vaults as they stand.
 pub async fn owned_vaults(core: &CoreSDK, set: &StorageSet) -> Result<Vec<OwnedVault>, DsmError> {
-    // This device's trades' proof records are published first: a walk of
-    // the vaults starts at each one's newest record (SoFi Amendment S36).
+    // This device's trades' proof records are published first, those an
+    // earlier process left owed too: a walk of the vaults starts at each
+    // one's newest record (SoFi Amendment S36).
+    prove_owed(core, set).await?;
     crate::sdk::vault_proof_io::settled().await?;
     let accepted = &AcceptedGeneses::default();
     let standing = standing(core)?;
@@ -2968,8 +3000,9 @@ pub async fn trade(
     intent: &TradeIntent,
 ) -> Result<PositionOutcome, DsmError> {
     // This device's earlier trades' proof records are published first (owner
-    // ruling 2026-11-22): the trade's own record folds the newest one, and a
-    // reader of the vault starts at it.
+    // ruling 2026-11-22), those an earlier process left owed too: the trade's
+    // own record folds the newest one, and a reader of the vault starts at it.
+    prove_owed(core, set).await?;
     crate::sdk::vault_proof_io::settled().await?;
     // One memo for the whole operation: the check, the setups, the plan at
     // the heads and the settle each read a vault's genesis from it.

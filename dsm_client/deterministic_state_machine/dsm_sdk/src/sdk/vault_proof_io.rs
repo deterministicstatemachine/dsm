@@ -308,6 +308,10 @@ pub(crate) fn established(
     if own != Some((*trader_genesis, *trader_device_id)) {
         return Ok(());
     }
+    // Owed until a record covers it, in this device's store: the process
+    // that proves it may end before it publishes (SoFi Amendment S36).
+    crate::storage::client_db::sofi_vault_head::owe_proof(post.vault_id(), post.generation())
+        .map_err(|e| storage("the proofs owed", e))?;
     // A generation reaches here from its trader's walk and from the
     // position's commit: it is proven once.
     // One consumer per parent: this device's trade has one root at its
@@ -386,6 +390,14 @@ fn forget_started(key: &ProofKey) -> Result<(), DsmError> {
     Ok(())
 }
 
+/// The vaults this device still owes a proof record of, with the newest
+/// generation owed there: its own trades whose records it has not seen
+/// published, whichever process made them.
+pub(crate) fn owed() -> Result<Vec<(D32, u64)>, DsmError> {
+    crate::storage::client_db::sofi_vault_head::proofs_owed()
+        .map_err(|e| storage("the proofs owed", e))
+}
+
 /// Wait for every proof this process started to be published or refused:
 /// what a device that is about to stop, or a reader that needs the records
 /// its own trades leave, waits on.
@@ -427,7 +439,16 @@ pub(crate) async fn settled() -> Result<(), DsmError> {
                     log::warn!("[vault proof] generation {generation} not proven: {e}");
                     None
                 }
-                Ok(Ok(Ok(()))) => None,
+                // Every record up to it is published: none at or below it
+                // is owed any longer. Written here, by the caller, in the
+                // device's own store.
+                Ok(Ok(Ok(()))) => {
+                    crate::storage::client_db::sofi_vault_head::proofs_published(
+                        &key.0, generation,
+                    )
+                    .map_err(|e| storage("the proofs owed", e))?;
+                    None
+                }
             };
             if let Some(e) = failed {
                 forget_started(&key)?;

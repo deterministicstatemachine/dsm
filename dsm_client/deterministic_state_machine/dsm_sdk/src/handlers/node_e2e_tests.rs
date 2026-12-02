@@ -5500,6 +5500,78 @@ async fn proven_generations(d: &TestDevice, vault_id: &[u8; 32]) -> Vec<u64> {
     proven
 }
 
+/// SoFi Amendment S36, "Who proves", across a restart: the trader proves
+/// its trade's generation, and before its next trade waits for its earlier
+/// trades' records. B trades in the market; every member refuses the record
+/// while it is proven, so it is not published. The process ends: nothing it
+/// proved, started or established is kept in memory. B's next trade, in
+/// another vault, proves the record first, from the walk of the vault it is
+/// owed in, and nothing is owed after.
+///
+/// MUTATION CONTROL: a trade that does not prove what this device owes
+/// (`prove_owed` not called from `trade`) leaves the record unpublished and
+/// turns this red.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_record_its_trader_never_published_is_proven_before_its_next_trade_after_a_restart() {
+    let p = Pair::boot(500, 200).await;
+    let m = open_market(&p).await;
+    let other = {
+        let tkb = create_token(&p.a, "TKB", 10_000).await;
+        let vault_id = create_vault(&p.a, (m.era, 100), (tkb, 1_000)).await;
+        adopt(&p.b, &tkb).await;
+        set_up(&p.b, &vault_id).await;
+        Market {
+            vault_id,
+            era: m.era,
+            tkn: tkb,
+        }
+    };
+    let members: Vec<String> = p
+        .nodes
+        .nodes
+        .iter()
+        .map(|node| node.member_id.clone())
+        .collect();
+    realized_trade(&p, &m, 5).await;
+    p.nodes.refuse_object_writes(&members).await;
+    crate::sdk::vault_proof_io::settled()
+        .await
+        .expect("the proof ends, its record refused");
+    p.nodes.accept_object_writes(&members).await;
+    assert_eq!(
+        proven_generations(&p.b, &m.vault_id).await,
+        Vec::<u64>::new(),
+        "no member took the trade's record"
+    );
+    p.b.enter();
+    assert_eq!(
+        crate::sdk::vault_proof_io::owed()
+            .expect("the proofs owed")
+            .len(),
+        1,
+        "B owes the record of its trade"
+    );
+    // The process ends.
+    crate::sdk::final_reads::forget_everything();
+    crate::sdk::vault_proof_io::forget_everything();
+    realized_trade(&p, &other, 5).await;
+    crate::sdk::vault_proof_io::settled()
+        .await
+        .expect("every proof is published");
+    assert_eq!(
+        proven_generations(&p.b, &m.vault_id).await,
+        vec![1],
+        "B's next trade proved the record its earlier process left owed"
+    );
+    p.b.enter();
+    assert_eq!(
+        crate::sdk::vault_proof_io::owed().expect("the proofs owed"),
+        Vec::<([u8; 32], u64)>::new(),
+        "nothing is owed once it is published"
+    );
+}
+
 /// Owner ruling 2026-11-22, end to end: every trade leaves its vault's state
 /// and a proof of every step back to the genesis in one record, and a wallet
 /// that holds nothing of the vault starts at the newest one. After three
