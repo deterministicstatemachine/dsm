@@ -50,27 +50,20 @@ pub fn get_runtime() -> &'static Runtime {
 ///
 /// On a runtime worker the wait is marked blocking (`block_in_place`), as
 /// the callers did before, so the worker's other tasks move on. A panic in
-/// the future is raised here. Where the system gives no thread, it panics:
-/// there is no thread on which waiting is safe.
+/// the future is raised here. The thread is made as `std::thread::spawn`
+/// makes one, and fails as it does where the system gives none.
 pub fn wait_on<F>(runtime: &tokio::runtime::Handle, future: F) -> F::Output
 where
     F: std::future::Future + Send,
     F::Output: Send,
 {
     tokio::task::block_in_place(|| {
-        std::thread::scope(|scope| {
-            let made = std::thread::Builder::new()
-                .name("dsm-sdk-wait".into())
-                .spawn_scoped(scope, || runtime.block_on(future));
-            let waiting = match made {
-                Ok(waiting) => waiting,
-                Err(e) => panic!("no thread could be made to wait on the SDK runtime: {e}"),
-            };
-            match waiting.join() {
+        std::thread::scope(
+            |scope| match scope.spawn(|| runtime.block_on(future)).join() {
                 Ok(output) => output,
                 Err(panic) => std::panic::resume_unwind(panic),
-            }
-        })
+            },
+        )
     })
 }
 
