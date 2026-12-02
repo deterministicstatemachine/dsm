@@ -92,6 +92,12 @@ impl Drop for Ends {
         use std::sync::atomic::Ordering;
         if self.0.swap(DONE, Ordering::SeqCst) == LEFT {
             LEFT_RUNNING.fetch_sub(1, Ordering::SeqCst);
+            // How a call no caller waits for ended, said where it can be seen.
+            if std::thread::panicking() {
+                log::error!("[runtime] a call its caller left ended in a panic");
+            } else {
+                log::info!("[runtime] a call its caller left ran on to its end");
+            }
         }
     }
 }

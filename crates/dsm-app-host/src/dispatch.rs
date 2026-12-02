@@ -162,10 +162,14 @@ fn work(queue: &Mutex<mpsc::Receiver<Job>>, record: &Mutex<Option<Arc<Record>>>)
         let mut reply = job.reply;
         // A caller whose connection drops stops being waited for: this
         // worker goes back to the queue, and the call runs on to its end on
-        // the SDK's runtime, never cut off part way.
+        // the SDK's runtime, never cut off part way. A recorded call is
+        // always waited for, so its record holds what it did.
         let response = {
-            let gone = Box::pin(reply.closed());
-            dsm_sdk::ingress::dispatch_ingress_unless(job.call.request.clone(), Some(gone))
+            let gone: dsm_sdk::ingress::Gone<'_> = match &label {
+                Some(_) => None,
+                None => Some(Box::pin(reply.closed())),
+            };
+            dsm_sdk::ingress::dispatch_ingress_unless(job.call.request.clone(), gone)
         };
         if let Some(label) = label {
             let after = Snapshot::take();
