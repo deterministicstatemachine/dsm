@@ -984,7 +984,7 @@ pub(super) async fn realized_through(d: &TestDevice, route: &str, request: Vec<u
 
 /// B trades `amount_in` ERA in the market and the position resolves
 /// Realized. The position.
-async fn realized_trade(p: &Pair, m: &Market, amount_in: u64) -> u64 {
+pub(super) async fn realized_trade(p: &Pair, m: &Market, amount_in: u64) -> u64 {
     realized_through(&p.b, "sofi.trade", args(&trade_request(p, m, amount_in))).await
 }
 
@@ -1211,13 +1211,22 @@ async fn a_fulfillment_prepared_and_published_is_completed_never_signed_again() 
             amount_in: 10,
             min_amount_out: 1,
         };
+        // As `trade` does: the earlier trade's record is published first
+        // (SoFi Amendment S36).
+        crate::sdk::sofi_flow::wait_for_owed(core, &set)
+            .await
+            .expect("the earlier trade's record is published");
         let draft = draft_trade(core, &set, &intent, &standing, &verifying.verifier())
             .await
             .expect("a draft");
-        let Prepared::Published(prepared) = prepare_fulfillment(&set, &verifying, draft)
-            .await
-            .expect("prepared")
-        else {
+        let Prepared::Published(prepared) = prepare_fulfillment(
+            &set,
+            &verifying,
+            draft,
+            &crate::sdk::vault_proof_io::PositionTurn::take().await,
+        )
+        .await
+        .expect("prepared") else {
             panic!("the vault moved under a test that trades alone");
         };
         derive::fulfillment_id(&prepared.fulfillment().expect("its fulfillment").body)
@@ -5653,8 +5662,14 @@ async fn a_record_its_trader_never_published_is_proven_before_its_next_trade_aft
 
 /// SoFi Amendment S36 with two trades of one device started together: no
 /// member takes a record, so the first trade to commit leaves its record
-/// owed, and the other is refused, whether it reaches the admission before
-/// that commit (one admission is pending) or after it (a record is owed).
+/// owed. The second waits for the first's turn to end: the first answers
+/// with its own realized position, and the second is refused because that
+/// record is owed. Neither finishes the other's fulfillment in its place, so
+/// the trade that realized is never answered with an error.
+///
+/// MUTATION CONTROL: a turn released once the fulfillment is published (the
+/// earlier gate) lets the second request finish the first's fulfillment in
+/// its place, and both answer with an error; this turns red.
 /// The device's position advances by one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
@@ -5693,8 +5708,23 @@ async fn two_trades_started_together_never_both_pass_the_wait_for_owed_records()
         .await
         .expect("the proofs end, their records refused");
     p.nodes.accept_object_writes(&members).await;
-    // One request may finish the other's position in its place, so what was
-    // realized is read from the device, not from the answers.
+    let (realized, waited) = if first.success {
+        (&first, &second)
+    } else {
+        (&second, &first)
+    };
+    assert!(
+        realized.success,
+        "the trade that realizes answers with its position: {first:?} {second:?}"
+    );
+    assert!(
+        !waited.success
+            && waited
+                .error_message
+                .as_deref()
+                .is_some_and(|why| why.contains("SoFi Amendment S36")),
+        "the other trade waits for the first's record: {waited:?}"
+    );
     p.b.enter();
     assert_eq!(
         admitted_position(&p.b),
@@ -7060,6 +7090,7 @@ async fn one_resolution_asks_each_node_for_a_final_cell_or_an_object_once() {
         &p.b.router().core_sdk,
         &set,
         &dsm::sofi::resolve::AcceptedGeneses::default(),
+        &crate::sdk::vault_proof_io::PositionTurn::take().await,
     )
     .await
     .expect("the resolution");

@@ -692,10 +692,11 @@ fn short_id(id: &D32) -> String {
 /// `Pending` writes nothing and keeps the fence. An `Invalid` resolution is
 /// refused with its reason and keeps the fence too: the lineage is terminal
 /// there, and no root follows it.
-pub async fn resolve_pending_position(
+pub(crate) async fn resolve_pending_position(
     core: &CoreSDK,
     set: &StorageSet,
     accepted: &AcceptedGeneses,
+    _turn: &crate::sdk::vault_proof_io::PositionTurn,
 ) -> Result<Advanced, DsmError> {
     let (pending, fulfillment_id) = pending_fulfillment(core)?;
     let q = pending.economic_position;
@@ -923,9 +924,8 @@ pub async fn resolve_pending_position(
         }
     }
     // Each vault generation this position makes is this device's trade: the
-    // admit keeps its record owed in the transaction that commits it, under
-    // the gate a trade waits for owed records under (SoFi Amendment S36).
-    let gate = crate::sdk::vault_proof_io::trade_gate().lock().await;
+    // admit keeps its record owed in the transaction that commits it, inside
+    // the turn of the operation that answers for it (SoFi Amendment S36).
     core.admit_resolved_sofi_position(
         &advanced,
         fulfillment_id,
@@ -933,7 +933,6 @@ pub async fn resolve_pending_position(
         &leaves,
         &set.id(),
     )?;
-    drop(gate);
     // The position is committed: each vault generation it made is this
     // device's trade, proven and published on a thread of its own (SoFi
     // Amendment S36), never on the position's path.

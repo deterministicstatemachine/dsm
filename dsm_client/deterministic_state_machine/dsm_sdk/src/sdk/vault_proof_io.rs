@@ -394,14 +394,28 @@ fn forget_started(key: &ProofKey) -> Result<(), DsmError> {
     Ok(())
 }
 
-/// The one gate between this device's trades and the commits that leave
-/// their records owed (SoFi Amendment S36): a trade holds it from its wait
-/// for what is owed until its fulfillment is published, and a commit holds it
-/// while it keeps what it owes. No commit lands between a trade's wait and its
-/// publication, so no two trades both pass a wait made before either commits.
-pub(crate) fn trade_gate() -> &'static tokio::sync::Mutex<()> {
-    static GATE: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-    GATE.get_or_init(|| tokio::sync::Mutex::new(()))
+/// This device's one turn at a position (SoFi Amendment S36). A trade, a
+/// close, a release and a resolve each hold it for the whole operation, from
+/// before a trade's or a close's wait for what is owed until the answer, and
+/// the commit that leaves a record owed takes it as a parameter, so it lands
+/// only inside the turn of the operation it answers. A second operation waits for the first's answer: it never passes
+/// a wait made before the first commits, and never finishes the first's
+/// fulfillment in its place while the first is still finishing it.
+pub(crate) struct PositionTurn {
+    _held: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl PositionTurn {
+    /// Wait for this device's turn at a position.
+    pub(crate) async fn take() -> Self {
+        static TURN: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+        Self {
+            _held: TURN
+                .get_or_init(|| tokio::sync::Mutex::new(()))
+                .lock()
+                .await,
+        }
+    }
 }
 
 /// Where a record Core verifies is published at `generation` of `genesis`'s
