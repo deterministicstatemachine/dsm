@@ -46,6 +46,12 @@ fun promptForKeyPassword(alias: String): String? {
     return String(passwordChars).trim().ifEmpty { null }
 }
 
+// `-PdsmTestApp=test` builds a separate test wallet (com.dsm.wallet.test) that installs
+// beside the real one: its own data, keystore entries and providers (all per package),
+// its own name and icon, and its own Bluetooth service and advertisement, so it never
+// finds or links to the real wallet nearby.
+val dsmTestApp = (findProperty("dsmTestApp") as String?) == "test"
+
 plugins {
     id("com.android.application")
     kotlin("android")
@@ -78,6 +84,11 @@ android {
         targetSdk = 35
         versionCode = 5
         versionName = "0.1.1-beta.5"
+
+        buildConfigField("String", "DSM_BLE_SERVICE_UUID", "\"8e7f1002-7c07-4f3f-9b32-7bf3ba6c2a01\"")
+        buildConfigField("String", "DSM_BLE_TX_REQUEST_UUID", "\"8e7f0002-7c07-4f3f-9b32-7bf3ba6c2a01\"")
+        buildConfigField("String", "DSM_BLE_TX_RESPONSE_UUID", "\"8e7f0003-7c07-4f3f-9b32-7bf3ba6c2a01\"")
+        buildConfigField("int", "DSM_BLE_MAGIC_LAST", "0x01")
 
         // Instrumentation runner for androidTest
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -135,6 +146,14 @@ android {
         debug {
             // keep symbols default; avoid AGP version fragility here
             isMinifyEnabled = false
+            if (dsmTestApp) {
+                applicationIdSuffix = ".test"
+                versionNameSuffix = "-test"
+                buildConfigField("String", "DSM_BLE_SERVICE_UUID", "\"8e7f1002-7c07-4f3f-9b32-7bf3ba6c2a7e\"")
+                buildConfigField("String", "DSM_BLE_TX_REQUEST_UUID", "\"8e7f0002-7c07-4f3f-9b32-7bf3ba6c2a7e\"")
+                buildConfigField("String", "DSM_BLE_TX_RESPONSE_UUID", "\"8e7f0003-7c07-4f3f-9b32-7bf3ba6c2a7e\"")
+                buildConfigField("int", "DSM_BLE_MAGIC_LAST", "0x54")
+            }
         }
         release {
             isMinifyEnabled = true
@@ -212,6 +231,9 @@ android {
             proto {
                 srcDir("../../../proto")
             }
+        }
+        if (dsmTestApp) {
+            getByName("debug").res.srcDir("src/dsmtest/res")
         }
     }
 
