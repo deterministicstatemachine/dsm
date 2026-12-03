@@ -398,10 +398,13 @@ fn forget_started(key: &ProofKey) -> Result<(), DsmError> {
 /// close, a release and a resolve each hold it for the whole operation, from
 /// before a trade's or a close's wait for what is owed until the answer, and
 /// the commit that leaves a record owed takes it as a parameter, so it lands
-/// only inside the turn of the operation it answers. A second operation waits for the first's answer: it never passes
-/// a wait made before the first commits, and never finishes the first's
-/// fulfillment in its place while the first is still finishing it.
-pub(crate) struct PositionTurn {
+/// only inside the turn of the operation it answers. A second operation
+/// waits for the first's answer: it never passes a wait made before the first
+/// commits, and never finishes the first's fulfillment in its place while the
+/// first is still finishing it. The type is public because the owner-local
+/// admit (`sofi_advance::resolve_pending_position`) is; only this crate can
+/// take a turn.
+pub struct PositionTurn {
     _held: tokio::sync::MutexGuard<'static, ()>,
 }
 

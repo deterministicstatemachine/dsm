@@ -692,7 +692,7 @@ fn short_id(id: &D32) -> String {
 /// `Pending` writes nothing and keeps the fence. An `Invalid` resolution is
 /// refused with its reason and keeps the fence too: the lineage is terminal
 /// there, and no root follows it.
-pub(crate) async fn resolve_pending_position(
+pub async fn resolve_pending_position(
     core: &CoreSDK,
     set: &StorageSet,
     accepted: &AcceptedGeneses,
