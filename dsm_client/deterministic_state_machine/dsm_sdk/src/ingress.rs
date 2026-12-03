@@ -92,7 +92,23 @@ fn process_envelope_core(envelope_in: Envelope) -> Result<Envelope, pb::Error> {
     })
 }
 
-fn router_query_core(method: String, args: Vec<u8>) -> Result<Vec<u8>, pb::Error> {
+/// A caller's going away, for a call it may leave ([`dispatch_ingress_unless`]).
+pub type Gone<'a> = Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>>>;
+
+/// Run a router call as a task, waited for until it ends or, with `gone`,
+/// until the caller goes away (`runtime::run_as_task_unless`).
+fn run_router_call<F>(call: F, gone: Gone<'_>) -> Result<F::Output, String>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    match gone {
+        Some(gone) => crate::runtime::run_as_task_unless(call, gone),
+        None => crate::runtime::run_as_task(call),
+    }
+}
+
+fn router_query_core(method: String, args: Vec<u8>, gone: Gone<'_>) -> Result<Vec<u8>, pb::Error> {
     if method.is_empty() {
         return Err(ingress_error(
             ERROR_CODE_INVALID_INPUT,
@@ -113,7 +129,7 @@ fn router_query_core(method: String, args: Vec<u8>) -> Result<Vec<u8>, pb::Error
         path: method,
         params: args,
     };
-    let res = match crate::runtime::run_as_task(async move { router.query(q).await }) {
+    let res = match run_router_call(async move { router.query(q).await }, gone) {
         Ok(res) => res,
         Err(why) => {
             return Err(ingress_error(
@@ -134,7 +150,7 @@ fn router_query_core(method: String, args: Vec<u8>) -> Result<Vec<u8>, pb::Error
     }
 }
 
-fn router_invoke_core(method: String, args: Vec<u8>) -> Result<Vec<u8>, pb::Error> {
+fn router_invoke_core(method: String, args: Vec<u8>, gone: Gone<'_>) -> Result<Vec<u8>, pb::Error> {
     if method.is_empty() {
         return Err(ingress_error(
             ERROR_CODE_INVALID_INPUT,
@@ -152,7 +168,7 @@ fn router_invoke_core(method: String, args: Vec<u8>) -> Result<Vec<u8>, pb::Erro
         }
     };
     let invoke = crate::bridge::AppInvoke { method, args };
-    let res = match crate::runtime::run_as_task(async move { router.invoke(invoke).await }) {
+    let res = match run_router_call(async move { router.invoke(invoke).await }, gone) {
         Ok(res) => res,
         Err(why) => {
             return Err(ingress_error(
@@ -500,15 +516,26 @@ fn refuse_while_locked(request: &IngressRequest) -> Result<(), pb::Error> {
 }
 
 pub fn dispatch_ingress(request: IngressRequest) -> IngressResponse {
+    dispatch_ingress_unless(request, None)
+}
+
+/// [`dispatch_ingress`], for a caller that may go away before the answer:
+/// once `gone` resolves, a router query or invoke still running is no longer
+/// waited for and runs on to its own end (`runtime::run_as_task_unless`),
+/// and this answers that the caller went away. The thread calling is free
+/// at once; the call is never cut off part way.
+pub fn dispatch_ingress_unless(request: IngressRequest, gone: Gone<'_>) -> IngressResponse {
     if let Err(locked) = refuse_while_locked(&request) {
         return IngressResponse {
             result: Some(ingress_response::Result::Error(locked)),
         };
     }
     let result: Result<Vec<u8>, pb::Error> = match request.operation {
-        Some(ingress_request::Operation::RouterQuery(op)) => router_query_core(op.method, op.args),
+        Some(ingress_request::Operation::RouterQuery(op)) => {
+            router_query_core(op.method, op.args, gone)
+        }
         Some(ingress_request::Operation::RouterInvoke(op)) => {
-            router_invoke_core(op.method, op.args)
+            router_invoke_core(op.method, op.args, gone)
         }
         Some(ingress_request::Operation::Envelope(op)) => {
             if op.envelope_bytes.is_empty() {

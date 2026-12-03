@@ -696,6 +696,7 @@ pub async fn resolve_pending_position(
     core: &CoreSDK,
     set: &StorageSet,
     accepted: &AcceptedGeneses,
+    _turn: &crate::sdk::vault_proof_io::PositionTurn,
 ) -> Result<Advanced, DsmError> {
     let (pending, fulfillment_id) = pending_fulfillment(core)?;
     let q = pending.economic_position;
@@ -922,6 +923,9 @@ pub async fn resolve_pending_position(
             ))
         }
     }
+    // Each vault generation this position makes is this device's trade: the
+    // admit keeps its record owed in the transaction that commits it, inside
+    // the turn of the operation that answers for it (SoFi Amendment S36).
     core.admit_resolved_sofi_position(
         &advanced,
         fulfillment_id,

@@ -687,6 +687,91 @@ async fn vault_terms(set: &StorageSet, state: &VaultStateLeaf) -> Result<VaultTe
     VaultTerms::resolve(&evidence, state).map_err(|refusal| refuse(format!("{refusal:?}")))
 }
 
+/// Publish this device's trades' proof records before an operation that
+/// waits for them (SoFi Amendment S36): those this process is proving, then
+/// those still owed, an earlier process's included.
+async fn publish_owed(core: &CoreSDK, set: &StorageSet) -> Result<(), DsmError> {
+    crate::sdk::vault_proof_io::settled().await?;
+    prove_owed(core, set).await?;
+    crate::sdk::vault_proof_io::settled().await
+}
+
+/// [`publish_owed`], and refuse while one is still owed: what a trade, a
+/// close or a release does before anything is written (SoFi Amendment S36).
+pub(crate) async fn wait_for_owed(core: &CoreSDK, set: &StorageSet) -> Result<(), DsmError> {
+    publish_owed(core, set).await?;
+    refuse_while_owed()
+}
+
+/// Refuse while a record of this device's earlier trade is owed (SoFi
+/// Amendment S36).
+fn refuse_while_owed() -> Result<(), DsmError> {
+    match crate::sdk::vault_proof_io::owed()?.first() {
+        Some((vault_id, generation)) => Err(refuse(format!(
+            "the record of this device's trade at generation {generation} of vault {} is not \
+             published yet; its next trade waits for it (SoFi Amendment S36)",
+            crate::util::text_id::encode_base32_crockford(vault_id)
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Start again the proof of every record this device owes (SoFi Amendment
+/// S36, "Who proves"): its own trades whose records it has not seen
+/// published, the process that made them having ended first. Each such vault
+/// is walked from its newest record; the walk establishes the owed
+/// generations again, and this device's own are proven
+/// ([`crate::sdk::vault_proof_io::established`]). A walk that fails fails
+/// the operation, as a walk of the trade's own vaults does; one that stops
+/// short of the head is said, and its vault stays owed, which refuses the
+/// trade.
+async fn prove_owed(core: &CoreSDK, set: &StorageSet) -> Result<(), DsmError> {
+    let owed = crate::sdk::vault_proof_io::owed()?;
+    if owed.is_empty() {
+        return Ok(());
+    }
+    let accepted = &AcceptedGeneses::default();
+    let standing = standing(core)?;
+    let ctx = standing.context(set, accepted)?;
+    let verifier = ctx.verifier();
+    for (vault_id, generation) in owed {
+        // Published already (by this device before it stopped, or by the
+        // vault's next trader): nothing more is owed or proven. A walk would
+        // start at that record and establish nothing below it.
+        let genesis = match tokio::task::block_in_place(|| verifier.vault_genesis(&vault_id))
+            .map_err(verifier_error)?
+        {
+            dsm::sofi::resolve::VaultGenesis::Accepted(genesis) => *genesis,
+            // It stays owed, and a trade is refused for it.
+            other => {
+                log::warn!(
+                    "[vault proof] the record owed at generation {generation} of vault {}: its genesis is not accepted: {other:?}",
+                    crate::util::text_id::encode_base32_crockford(&vault_id)
+                );
+                continue;
+            }
+        };
+        if let Some(published) =
+            crate::sdk::vault_proof_io::published_owed(set, &genesis, generation).await?
+        {
+            log::info!(
+                "[vault proof] the record owed at generation {published} of vault {} is published already",
+                crate::util::text_id::encode_base32_crockford(&vault_id)
+            );
+            continue;
+        }
+        let chain =
+            tokio::task::block_in_place(|| verifier.chain(&vault_id)).map_err(verifier_error)?;
+        if let Some(why) = chain.not_complete() {
+            log::warn!(
+                "[vault proof] the record owed at generation {generation} of vault {}: the walk stopped short: {why}",
+                crate::util::text_id::encode_base32_crockford(&vault_id)
+            );
+        }
+    }
+    Ok(())
+}
+
 /// `vault_id` at its head, witnessed there: its newest proof record, Core
 /// verified, and the consumption that record's trade made, judged from its
 /// parent, with any generation after it (owner ruling 2026-11-22).
@@ -1824,9 +1909,10 @@ pub struct OwnedVault {
 /// whose head is not established is an error: the list would not be the
 /// owner's vaults as they stand.
 pub async fn owned_vaults(core: &CoreSDK, set: &StorageSet) -> Result<Vec<OwnedVault>, DsmError> {
-    // This device's trades' proof records are published first: a walk of
-    // the vaults starts at each one's newest record (SoFi Amendment S36).
-    crate::sdk::vault_proof_io::settled().await?;
+    // This device's trades' proof records are published first, those an
+    // earlier process left owed too: a walk of the vaults starts at each
+    // one's newest record (SoFi Amendment S36).
+    publish_owed(core, set).await?;
     let accepted = &AcceptedGeneses::default();
     let standing = standing(core)?;
     let ctx = standing.context(set, accepted)?;
@@ -2288,10 +2374,11 @@ async fn settle(
     core: &CoreSDK,
     set: &StorageSet,
     accepted: &AcceptedGeneses,
+    turn: &crate::sdk::vault_proof_io::PositionTurn,
 ) -> Result<PositionOutcome, DsmError> {
     let mut last = None;
     for round in 1..=RESOLVE_ROUNDS {
-        match resolve_pending_position(core, set, accepted).await? {
+        match resolve_pending_position(core, set, accepted, turn).await? {
             Advanced::Installed {
                 resolution,
                 validated,
@@ -2339,8 +2426,9 @@ pub(crate) async fn exercise_draft(
     ctx: &VerifierContext<'_>,
     draft: UncheckedDraft,
     accepted: &AcceptedGeneses,
+    turn: &crate::sdk::vault_proof_io::PositionTurn,
 ) -> Result<PositionOutcome, DsmError> {
-    match exercise_draft_at_head(core, set, ctx, draft, accepted).await? {
+    match exercise_draft_at_head(core, set, ctx, draft, accepted, turn).await? {
         Drafted::Position(outcome) => Ok(outcome),
         Drafted::HeadMoved(why) => Err(refuse(why)),
     }
@@ -2359,26 +2447,29 @@ pub(crate) enum Drafted {
 /// A fulfillment this device prepared against the same parent before, and
 /// stopped short of its transition, is completed in this draft's place, and
 /// no other is signed against that parent (SA-71); this call's draft is not
-/// made, and the caller is told so.
+/// made, and the caller is told so. Under the caller's turn that fulfillment
+/// is one an earlier operation left unfinished (a restart, or its resolution
+/// rounds exhausted), never one another request is still finishing.
 pub(crate) async fn exercise_draft_at_head(
     core: &CoreSDK,
     set: &StorageSet,
     ctx: &VerifierContext<'_>,
     draft: UncheckedDraft,
     accepted: &AcceptedGeneses,
+    turn: &crate::sdk::vault_proof_io::PositionTurn,
 ) -> Result<Drafted, DsmError> {
     let (position, parent) = (draft.precommit().position(), *draft.precommit().void_root());
     if let Some(prepared) = prepared_fulfillment(position, &parent)? {
         let id = derive::fulfillment_id(&prepared.fulfillment()?.body);
-        let outcome = finish_prepared(core, set, accepted, &prepared).await?;
+        let outcome = finish_prepared(core, set, accepted, &prepared, turn).await?;
         return Err(refuse(format!(
             "this device prepared fulfillment {} against this parent before; it was completed \
              in this request's place ({outcome:?}), and this request was not carried out",
             crate::util::text_id::encode_base32_crockford(&id[..5])
         )));
     }
-    match prepare_fulfillment(set, ctx, draft).await? {
-        Prepared::Published(prepared) => finish_prepared(core, set, accepted, &prepared)
+    match prepare_fulfillment(set, ctx, draft, turn).await? {
+        Prepared::Published(prepared) => finish_prepared(core, set, accepted, &prepared, turn)
             .await
             .map(Drafted::Position),
         Prepared::HeadMoved(why) => Ok(Drafted::HeadMoved(why)),
@@ -2607,6 +2698,7 @@ pub(crate) async fn prepare_fulfillment(
     set: &StorageSet,
     ctx: &VerifierContext<'_>,
     draft: UncheckedDraft,
+    _turn: &crate::sdk::vault_proof_io::PositionTurn,
 ) -> Result<Prepared, DsmError> {
     // Stage 3.
     let verifier = ctx.verifier();
@@ -2665,6 +2757,10 @@ pub(crate) async fn prepare_fulfillment(
     let prepared = PreparedFulfillment { objects };
     prepared.fulfillment()?;
 
+    // SoFi Amendment S36: nothing is frozen or published while a record of
+    // this device's earlier trade is owed. The caller's turn holds off every
+    // other commit until this operation has its answer.
+    refuse_while_owed()?;
     // SA-71: frozen before anything is published.
     freeze_prepared(
         set,
@@ -2762,6 +2858,7 @@ async fn finish_prepared(
     set: &StorageSet,
     accepted: &AcceptedGeneses,
     prepared: &PreparedFulfillment,
+    turn: &crate::sdk::vault_proof_io::PositionTurn,
 ) -> Result<PositionOutcome, DsmError> {
     let standing = standing(core)?;
     let ctx = standing.context(set, accepted)?;
@@ -2786,7 +2883,7 @@ async fn finish_prepared(
         },
     )
     .await?;
-    complete_and_settle(core, set, accepted).await
+    complete_and_settle(core, set, accepted, turn).await
 }
 
 /// Stages 7 to 10 for the pending position: the install and the exercise
@@ -2799,6 +2896,7 @@ async fn complete_and_settle(
     core: &CoreSDK,
     set: &StorageSet,
     accepted: &AcceptedGeneses,
+    turn: &crate::sdk::vault_proof_io::PositionTurn,
 ) -> Result<PositionOutcome, DsmError> {
     log::info!("[sofi] position: completing its fulfillment");
     if let Completion::NotTaken { position, why } =
@@ -2807,7 +2905,7 @@ async fn complete_and_settle(
         log::info!("[sofi] position {position}: stages 7 and 8 not taken by the network this pass: {why:?}");
     }
     log::info!("[sofi] position: settling");
-    settle(core, set, accepted).await
+    settle(core, set, accepted, turn).await
 }
 
 /// Amendment S16: the setup with each of `vault_ids` this device has none
@@ -2968,9 +3066,16 @@ pub async fn trade(
     intent: &TradeIntent,
 ) -> Result<PositionOutcome, DsmError> {
     // This device's earlier trades' proof records are published first (owner
-    // ruling 2026-11-22): the trade's own record folds the newest one, and a
-    // reader of the vault starts at it.
-    crate::sdk::vault_proof_io::settled().await?;
+    // ruling 2026-11-22): those this process is proving, then those still owed,
+    // an earlier process's included. The trade's own record folds the newest
+    // one, and a reader of the vault starts at it.
+    // The next trade waits for them: one still owed refuses it here, before
+    // anything is written, and is proven again before the next. The wait is
+    // made in this device's turn at a position, held until the trade has its
+    // answer, so no other operation commits between the wait and this
+    // trade's own commit.
+    let turn = &crate::sdk::vault_proof_io::PositionTurn::take().await;
+    wait_for_owed(core, set).await?;
     // One memo for the whole operation: the check, the setups, the plan at
     // the heads and the settle each read a vault's genesis from it.
     let accepted = &AcceptedGeneses::default();
@@ -3003,7 +3108,7 @@ pub async fn trade(
         let verifier = verifying.verifier();
         let draft = draft_trade(core, set, intent, &standing, &verifier).await?;
         log::info!("[sofi] trade: drafted");
-        match exercise_draft_at_head(core, set, &verifying, draft, accepted).await? {
+        match exercise_draft_at_head(core, set, &verifying, draft, accepted, turn).await? {
             Drafted::Position(outcome) => return Ok(outcome),
             Drafted::HeadMoved(why) => {
                 log::info!("[sofi] trade: re-planning ({round}/{TRADE_REPLANS}): {why}");
@@ -3036,6 +3141,11 @@ pub async fn close(
     set: &StorageSet,
     intent: &CloseIntent,
 ) -> Result<PositionOutcome, DsmError> {
+    // A close waits for this device's earlier trades' records as a trade does
+    // (SoFi Amendment S36): once they are published, a reader judges it as the one step
+    // after the newest record. It waits in this device's turn, as a trade does.
+    let turn = &crate::sdk::vault_proof_io::PositionTurn::take().await;
+    wait_for_owed(core, set).await?;
     let accepted = &AcceptedGeneses::default();
     {
         let standing = standing(core)?;
@@ -3098,7 +3208,7 @@ pub async fn close(
         &standing.local,
     )
     .map_err(refuse)?;
-    exercise_draft(core, set, &verifying, draft, accepted).await
+    exercise_draft(core, set, &verifying, draft, accepted, turn).await
 }
 
 // ── §33 Relaying ───────────────────────────────────────────────────────────
@@ -3172,7 +3282,8 @@ pub async fn relay(set: &StorageSet, intent: &RelayIntent) -> Result<Relayed, Ds
 /// `sofi.resolve`: finish this device's pending fulfillment from what storage
 /// holds — install and exercise, idempotently — and resolve it.
 pub async fn resolve(core: &CoreSDK, set: &StorageSet) -> Result<PositionOutcome, DsmError> {
-    complete_and_settle(core, set, &AcceptedGeneses::default()).await
+    let turn = &crate::sdk::vault_proof_io::PositionTurn::take().await;
+    complete_and_settle(core, set, &AcceptedGeneses::default(), turn).await
 }
 
 #[cfg(test)]
