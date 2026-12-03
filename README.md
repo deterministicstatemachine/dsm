@@ -29,7 +29,7 @@ This README is the map for release `v0.1.1-beta.5`. Every claim below carries on
 
 ## Apps plugged into DSM
 
-These apps are already plugged into DSM: [Irrefutable Labs' repositories](https://github.com/orgs/Irrefutable-Labs/repositories). The two games are demos, built to showcase DSM rather than as finished games; OpenBoxes for DSM is a working app; CBFpy for DSM is an experiment. Each keeps its own server and its own logic, has a DSM account of its own, and its users connect their DSM wallets to it. [The guide's page on them](https://deterministicstatemachine.github.io/dsm/apps.html) has more screenshots and how each one uses DSM.
+These apps are already plugged into DSM: [Irrefutable Labs' repositories](https://github.com/orgs/Irrefutable-Labs/repositories). The two games are demos, built to showcase DSM rather than as finished games; OpenBoxes for DSM is a working app; CBFpy for DSM is an experiment. The two games and OpenBoxes for DSM each keep their own server and their own logic, have a DSM account of their own, and let their users connect their DSM wallets; CBFpy for DSM runs DSM in-process, as a library, and connects to no wallet. [The guide's page on them](https://deterministicstatemachine.github.io/dsm/apps.html) has more screenshots and how each one uses DSM.
 
 <table>
 <tr>
@@ -42,7 +42,7 @@ These apps are already plugged into DSM: [Irrefutable Labs' repositories](https:
 </tr>
 <tr>
 <td width="290"><a href="https://github.com/Irrefutable-Labs/cbfpy-dsm/tree/main/dsm"><img src="guide/src/images/apps/cbfpy-console.webp" alt="CBFpy for DSM: the console, with every refused candidate and its reason" width="280"></a></td>
-<td><b><a href="https://github.com/Irrefutable-Labs/cbfpy-dsm/tree/main/dsm">CBFpy for DSM</a></b> (experimental): an AI with a body proposes its next step, and deterministic rules decide which proposal may become a real step on a DSM chain: it may not harm a protected animal, and anything it has not seen counts as occupied. Every step and every act is signed, and anyone can audit the chain from public keys alone. It runs in a simulated world and enforces the rules it is given; it does not understand ethics.</td>
+<td><b><a href="https://github.com/Irrefutable-Labs/cbfpy-dsm/tree/main/dsm">CBFpy for DSM</a></b> (experimental): a local AI runs a small care home's control system on the night shift (heating, doors, medication, the garden), and deterministic rules decide which act it proposes may become a real step on a DSM chain: it may not harm any animal bigger than a baby mouse, or any honeybee; anything it has not established counts as possibly affecting anyone; and when its data feeds fail, it changes nothing. Every candidate it puts forward is committed with its outcome, refused ones included, and anyone can audit the chain from public material alone. It runs against a simulated care home and enforces the rules and facts it is given; it does not understand ethics.</td>
 </tr>
 <tr>
 <td width="290"><a href="https://github.com/Irrefutable-Labs/sennite-factions"><img src="guide/src/images/apps/sennite.webp" alt="Sennite: Factions title screen" width="280"></a></td>
