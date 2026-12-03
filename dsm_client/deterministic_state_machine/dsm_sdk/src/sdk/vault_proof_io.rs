@@ -308,6 +308,14 @@ pub(crate) fn established(
     if own != Some((*trader_genesis, *trader_device_id)) {
         return Ok(());
     }
+    // A close or a release has no record (SoFi Amendment S36): Core gives
+    // only a step the vault proof proves a witness.
+    let Some(..) = post.proof_witness() else {
+        return Ok(());
+    };
+    // It is owed in this device's store until a record covers it: the trade
+    // that made it owed it before its position was committed ([`owe`]), and
+    // the process that proves it may end before it publishes.
     // A generation reaches here from its trader's walk and from the
     // position's commit: it is proven once.
     // One consumer per parent: this device's trade has one root at its
@@ -386,6 +394,79 @@ fn forget_started(key: &ProofKey) -> Result<(), DsmError> {
     Ok(())
 }
 
+/// This device's one turn at a position (SoFi Amendment S36). A trade, a
+/// close, a release and a resolve each hold it for the whole operation, from
+/// before a trade's or a close's wait for what is owed until the answer, and
+/// the commit that leaves a record owed takes it as a parameter, so it lands
+/// only inside the turn of the operation it answers. A second operation
+/// waits for the first's answer: it never passes a wait made before the first
+/// commits, and never finishes the first's fulfillment in its place while the
+/// first is still finishing it. The type is public because the owner-local
+/// admit (`sofi_advance::resolve_pending_position`) is; only this crate can
+/// take a turn.
+pub struct PositionTurn {
+    _held: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl PositionTurn {
+    /// Wait for this device's turn at a position.
+    pub(crate) async fn take() -> Self {
+        static TURN: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+        Self {
+            _held: TURN
+                .get_or_init(|| tokio::sync::Mutex::new(()))
+                .lock()
+                .await,
+        }
+    }
+}
+
+/// Where a record Core verifies is published at `generation` of `genesis`'s
+/// vault, at the root this device established its trade's generation at,
+/// what this device owes there and below is no longer owed: its generation.
+/// `None` where none is, and it stays owed.
+pub(crate) async fn published_owed(
+    set: &StorageSet,
+    genesis: &AcceptedVaultGenesis,
+    generation: u64,
+) -> Result<Option<u64>, DsmError> {
+    let Some(own) = sofi_vault_head::root_at(genesis.vault_id(), generation)
+        .map_err(|e| storage("the proofs owed", e))?
+    else {
+        return Ok(None);
+    };
+    let read = &mut Read::default();
+    let Some((head, _)) = proven_at(
+        set,
+        genesis.vault_id(),
+        genesis.genesis_root(),
+        generation,
+        read,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    if *head.root() != own {
+        log::warn!(
+            "[vault proof] the record published at generation {generation} of vault {} is at another root than this device's trade: it stays owed",
+            crate::util::text_id::encode_base32_crockford(genesis.vault_id())
+        );
+        return Ok(None);
+    }
+    sofi_vault_head::proofs_published(genesis.vault_id(), generation)
+        .map_err(|e| storage("the proofs owed", e))?;
+    Ok(Some(generation))
+}
+
+/// The vaults this device still owes a proof record of, with the newest
+/// generation owed there: its own trades whose records it has not seen
+/// published, whichever process made them.
+pub(crate) fn owed() -> Result<Vec<(D32, u64)>, DsmError> {
+    crate::storage::client_db::sofi_vault_head::proofs_owed()
+        .map_err(|e| storage("the proofs owed", e))
+}
+
 /// Wait for every proof this process started to be published or refused:
 /// what a device that is about to stop, or a reader that needs the records
 /// its own trades leave, waits on.
@@ -427,7 +508,19 @@ pub(crate) async fn settled() -> Result<(), DsmError> {
                     log::warn!("[vault proof] generation {generation} not proven: {e}");
                     None
                 }
-                Ok(Ok(Ok(()))) => None,
+                // Every record up to it is published: none at or below it
+                // is owed any longer. Written here, by the caller, in the
+                // device's own store.
+                // A failure to write it is reported like any other, once every
+                // proof is joined.
+                Ok(Ok(Ok(()))) => {
+                    match crate::storage::client_db::sofi_vault_head::proofs_published(
+                        &key.0, generation,
+                    ) {
+                        Ok(()) => None,
+                        Err(e) => Some(storage("the proofs owed", e)),
+                    }
+                }
             };
             if let Some(e) = failed {
                 forget_started(&key)?;

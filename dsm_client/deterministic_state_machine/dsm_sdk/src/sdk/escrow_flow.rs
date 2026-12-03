@@ -38,7 +38,7 @@ use crate::sdk::sofi_flow::{
     accept_cell_ahead, chain_past_withheld_pairs, context, exercise_draft, geneses_ahead, head_of,
     heads_in_turns, identity, own_setup_ref, publication_addr, refuse, relationship_base,
     require_stored, set_up_with, sign, standing, storage, trader_core, vault_at_head, vault_core,
-    PositionOutcome, Search, VaultAtHead, SIGNATURE_ALG,
+    wait_for_owed, PositionOutcome, Search, VaultAtHead, SIGNATURE_ALG,
 };
 use crate::sdk::sofi_publish::{publish, LOCATOR_BUDGET};
 use crate::sdk::sofi_reads::{verifier_error, LiveSofiReads, VerifierContext};
@@ -724,6 +724,11 @@ pub(crate) async fn exercise_release(
     vault_id: &D32,
     outcome: Vec<u8>,
 ) -> Result<PositionOutcome, DsmError> {
+    // A release retires its vault, so a reader judges it as the one step
+    // after the newest record: it waits for this device's earlier trades'
+    // records in this device's turn, as a close does (SoFi Amendment S36).
+    let turn = &crate::sdk::vault_proof_io::PositionTurn::take().await;
+    wait_for_owed(core, set).await?;
     let accepted = &AcceptedGeneses::default();
     set_up_with(core, set, &[*vault_id], accepted).await?;
     let standing = standing(core)?;
@@ -773,7 +778,7 @@ pub(crate) async fn exercise_release(
         &standing.local,
     )
     .map_err(refuse)?;
-    exercise_draft(core, set, &ctx, draft, accepted).await
+    exercise_draft(core, set, &ctx, draft, accepted, turn).await
 }
 
 // ── escrow.locked and escrow.vaults ─────────────────────────────────────────

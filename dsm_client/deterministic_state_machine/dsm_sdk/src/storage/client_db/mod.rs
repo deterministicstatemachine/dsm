@@ -660,6 +660,11 @@ fn get_database_path() -> Result<PathBuf> {
 /// tokens each contact has added, and `own_token_list`, the list this device
 /// last published, are new tables a database made at 49 takes at its next
 /// open. No version moves, so a wallet bound to a board opens as it is.
+///
+/// Still 49, additively (SoFi Amendment S36, "Who proves"):
+/// `sofi_vault_proof_owed`, the generations this device traded whose proof
+/// record it has not seen published, is a new table a database made at 49
+/// takes at its next open.
 pub const CLIENT_DB_SCHEMA_VERSION: i64 = 49;
 
 /// A 32-byte column, exactly. Any other length is a corrupt row and an error —
@@ -905,6 +910,16 @@ fn create_schema(conn: &Connection) -> Result<()> {
         DROP TABLE IF EXISTS sofi_vault_baseline;
         DROP TABLE IF EXISTS sofi_vault_owner_baseline;
         DROP TABLE IF EXISTS sofi_vault_history_published;
+        -- Still 49 (SoFi Amendment S36, "Who proves"): each generation
+        -- this device's own trade made and whose proof record it has not
+        -- seen published. Its trader proves it, and before its next trade
+        -- waits for it, after a restart too: the process that started a
+        -- proof may end before publishing it.
+        CREATE TABLE IF NOT EXISTS sofi_vault_proof_owed(
+            vault_id   BLOB NOT NULL CHECK (length(vault_id) = 32),
+            generation INTEGER NOT NULL CHECK (generation > 0),
+            PRIMARY KEY (vault_id, generation)
+        ) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS sofi_vault_quarantine(
             vault_id BLOB PRIMARY KEY CHECK (length(vault_id) = 32),
             why      TEXT NOT NULL
