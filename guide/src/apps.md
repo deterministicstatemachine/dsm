@@ -65,7 +65,7 @@ In the app:
 
 <figure class="term"><a href="images/apps/openboxes-books.webp"><img src="images/apps/openboxes-books.webp" alt="DSM and the books: a gap of 40 found by the reconciler and corrected by the owner, both findings signed"></a><figcaption>DSM and the books. A hand edit to the database added 40 boxes; the reconciler found the gap against DSM and signed it, and the owner corrected it forward with a new entry. Both findings stay.</figcaption></figure>
 
-It is in review as [pull request #1](https://github.com/Irrefutable-Labs/openboxes-dsm/pull/1) on [Irrefutable-Labs/openboxes-dsm](https://github.com/Irrefutable-Labs/openboxes-dsm). On 2026-11-11 its whole demo ran on DSM's current code, on the beta network, with terminal wallets standing in for the phones: all 13 steps passed, from the owner's claim and the sign-ins to the seat revoked, the carrier's hand-over, the count refused, the proof of 120 and the gap corrected. Its 253 unit tests and 26 integration tests pass. These screenshots are from that run.
+It was merged into [Irrefutable-Labs/openboxes-dsm](https://github.com/Irrefutable-Labs/openboxes-dsm) as [pull request #1](https://github.com/Irrefutable-Labs/openboxes-dsm/pull/1) on 2026-11-24. On 2026-11-11 its whole demo ran on DSM's code of that day, on the beta network, with terminal wallets standing in for the phones: all 13 steps passed, from the owner's claim and the sign-ins to the seat revoked, the carrier's hand-over, the count refused, the proof of 120 and the gap corrected. Its 253 unit tests and 26 integration tests pass. These screenshots are from that run.
 
 ## CBFpy for DSM
 
