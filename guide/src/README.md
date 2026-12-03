@@ -50,7 +50,7 @@ if (paid.fact === "received") {
 
 [Your app's own DSM account](account.md), [Make an offer, connect a wallet](connect.md), [Ask the wallet for things](requests.md) and [Shops, matches and contacts](advanced.md) each end with all of their commands as one script, and [Write it into your app](clients.md) has the whole app as one program, in JavaScript and in Python, to copy and run.
 
-Apps already plugged into DSM, two demo games, a warehouse system and a prototype AI with a body, are on [Apps plugged into DSM](apps.md), with screenshots of each.
+Apps already plugged into DSM, two demo games, a warehouse system and a prototype AI running a care home's controls, are on [Apps plugged into DSM](apps.md), with screenshots of each.
 
 ## What DSM is, for an app builder
 
