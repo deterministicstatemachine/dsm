@@ -381,14 +381,17 @@ impl<'a> LiveSofiReads<'a> {
         )
     }
 
-    fn block<T>(&self, fut: impl Future<Output = T>) -> T {
-        tokio::task::block_in_place(|| self.runtime.block_on(fut))
+    /// Wait for `fut` from the verifier's synchronous reads, on a thread
+    /// of its own (`runtime::wait_on`): never a second `block_on` on a thread
+    /// that is driving a future already.
+    fn block<T: Send>(&self, fut: impl Future<Output = T> + Send) -> T {
+        crate::runtime::wait_on(&self.runtime, fut)
     }
 
-    fn read<T>(
+    fn read<T: Send>(
         &self,
         what: &str,
-        fut: impl Future<Output = Result<T, DsmError>>,
+        fut: impl Future<Output = Result<T, DsmError>> + Send,
     ) -> Result<T, ReadFailure> {
         self.block(fut)
             .map_err(|e| ReadFailure(format!("{what}: {e}")))

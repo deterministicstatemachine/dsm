@@ -34,36 +34,71 @@ pub fn get_runtime() -> &'static Runtime {
     RUNTIME.get_or_init(build_runtime_or_abort)
 }
 
+/// Wait, from synchronous code, for `future` to finish on `runtime`.
+///
+/// The future is driven on a thread of its own, never on the calling
+/// thread. Synchronous code that waits on the network (Core's verifier
+/// reading through `SofiReads`, the register and reserve walks) is often
+/// itself reached from inside a future that some thread is driving with
+/// `block_on`. A second `block_on` on that same thread parks on the same
+/// thread parker, and a wake meant for the outer future that lands while it
+/// is parked is taken by it: the outer future is never polled again. Where
+/// that wake was the hand-off of a `tokio::sync::Mutex`, the lock stays held
+/// and every later reader waits too (2026-12-01: an account host's 16
+/// workers, wedged). Here the calling thread waits only on the other
+/// thread's end, which is no tokio park, so no wake of its own is taken.
+///
+/// On a runtime worker the wait is marked blocking (`block_in_place`), as
+/// the callers did before, so the worker's other tasks move on. A panic in
+/// the future is raised here. The thread is made as `std::thread::spawn`
+/// makes one, and fails as it does where the system gives none.
+pub fn wait_on<F>(runtime: &tokio::runtime::Handle, future: F) -> F::Output
+where
+    F: std::future::Future + Send,
+    F::Output: Send,
+{
+    tokio::task::block_in_place(|| {
+        std::thread::scope(
+            |scope| match scope.spawn(|| runtime.block_on(future)).join() {
+                Ok(output) => output,
+                Err(panic) => std::panic::resume_unwind(panic),
+            },
+        )
+    })
+}
+
+/// Run `future` to its end as a task on `runtime`, and wait for it from this
+/// thread, which must be outside the runtime. A task is woken through the
+/// runtime's scheduler, never through a thread's parker, so a `block_on`
+/// nested inside it cannot take its wake. A panic in the task is raised
+/// here; a task the runtime cancels (only when it shuts down) is an error.
+pub fn run_as_task_on<F>(runtime: &tokio::runtime::Handle, future: F) -> Result<F::Output, String>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    match runtime.block_on(runtime.spawn(future)) {
+        Ok(output) => Ok(output),
+        Err(failure) if failure.is_panic() => std::panic::resume_unwind(failure.into_panic()),
+        Err(failure) => Err(format!("the runtime cancelled the task: {failure}")),
+    }
+}
+
 /// Run `future` to its end as a task on the SDK runtime, and wait for it
-/// from this thread, which must be outside the runtime.
+/// from this thread, which must be outside the runtime: [`run_as_task_on`]
+/// on [`get_runtime`].
 ///
-/// Why a task and not `get_runtime().block_on(future)`: the SDK's reads
-/// nest `block_in_place(|| handle.block_on(..))` inside its futures.
-/// `Runtime::block_on`, called from a thread outside the runtime, polls
-/// `future` on that thread and parks on that thread's parker; a nested
-/// `block_on` on the same thread parks on the same parker. A wake meant for
-/// `future` that lands while the nested call is parked is taken by it, and
-/// `future` is never polled again. Where `future` was handed a
-/// `tokio::sync::Mutex` in that wake, the lock is held for good and every
-/// later reader of it waits too: on 2026-12-01 this left all 16 workers of
-/// an account host waiting with nothing to wake them. A task is woken through
-/// the runtime's scheduler, never through a thread's parker, so no nested
-/// call can take its wake. Here this thread only waits on the task's handle.
-///
-/// A task that panics panics here too, as the call did before. A task the
-/// runtime cancels (only when it is shutting down) is an error.
+/// Ingress runs router calls this way. Run by `get_runtime().block_on`
+/// instead, a router call is polled on the calling thread and parks on that
+/// thread's parker, so a `block_on` nested on the same thread could take its
+/// wake (2026-12-01: all 16 workers of an account host left waiting with
+/// nothing to wake them).
 pub fn run_as_task<F>(future: F) -> Result<F::Output, String>
 where
     F: std::future::Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    let runtime = get_runtime();
-    let task = runtime.spawn(future);
-    match runtime.block_on(task) {
-        Ok(output) => Ok(output),
-        Err(failure) if failure.is_panic() => std::panic::resume_unwind(failure.into_panic()),
-        Err(failure) => Err(format!("the SDK runtime cancelled the task: {failure}")),
-    }
+    run_as_task_on(get_runtime().handle(), future)
 }
 
 /// The most calls left running after their caller went away
