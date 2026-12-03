@@ -7,8 +7,12 @@ scripts:
   - `test_hashchain_binding_chain.sh`
   - `test_protocol_metrics_binding_chain.sh`
 
-Both anchor themselves via `SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)`
-and can be run from any working directory.
+Both name their files by paths relative to the repository root, so they run
+from there. They are out of date: most of the client files they check
+(`jni_bindings.rs`, `DsmWallet.kt`, `JsWalletBridge.kt`, `dsm-bridge.js`,
+`dsm-bridge.ts`, `useBridge.ts`, the HashChain, ProtocolMetrics and Home
+screens) no longer exist, so both fail as they stand. Nothing in CI or the
+Makefile runs them.
 
 For storage nodes:
 

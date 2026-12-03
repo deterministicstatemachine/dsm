@@ -8,7 +8,7 @@ The developer walkthrough ("Plug your app into DSM"), step by step, as scripted 
 | Your app's own DSM account | [ep3-account.tape](tapes/ep3-account.tape) |
 | Make an offer, connect a wallet | [ep4-connect.tape](tapes/ep4-connect.tape) |
 | Ask the wallet for things | [ep5-requests.tape](tapes/ep5-requests.tape) |
-| Trades, matches and duels (advanced) | [ep6-advanced.tape](tapes/ep6-advanced.tape) |
+| Shops, matches and contacts (advanced) | [ep6-advanced.tape](tapes/ep6-advanced.tape) |
 
 A tape is in VHS's tape format: each `Type` line is a command, run with the `Enter` after it. [check_tapes.py](check_tapes.py) checks them.
 

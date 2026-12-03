@@ -1,12 +1,12 @@
 # Apps plugged into DSM
 
-These apps are plugged into DSM today. Each kept its own server and its own logic, added a DSM account of its own, and lets its users connect their DSM wallets to it. Their code is public, in [Irrefutable Labs' repositories](https://github.com/orgs/Irrefutable-Labs/repositories). The two games are demos, built to showcase DSM rather than as finished games; OpenBoxes for DSM is a working app; CBFpy for DSM is an experiment.
+These apps are plugged into DSM today. The two games and OpenBoxes for DSM each kept their own server and their own logic, added a DSM account of their own, and let their users connect their DSM wallets to them; CBFpy for DSM runs DSM inside its own programs, as a library. Their code is public, in [Irrefutable Labs' repositories](https://github.com/orgs/Irrefutable-Labs/repositories). The two games are demos, built to showcase DSM rather than as finished games; OpenBoxes for DSM is a working app; CBFpy for DSM is an experiment.
 
 | App | What it is | What DSM does in it |
 |---|---|---|
 | [Wildstate](#wildstate) | A demo creature-collecting game for Android | The coin and every creature are objects in the player's own wallet; the shop, the market and staked matches run through it |
 | [OpenBoxes for DSM](#openboxes-for-dsm) | A working app: the open-source warehouse and inventory system | Custody: a stock change stands only when DSM recorded it; staff sign in with their wallet; a carrier takes custody on a phone |
-| [CBFpy for DSM](#cbfpy-for-dsm) | An experiment: a prototype AI with a body | Every step it takes is a DSM transition, decided by rules, and anyone can audit the chain from public keys |
+| [CBFpy for DSM](#cbfpy-for-dsm) | An experiment: a local AI running a simulated care home's controls | Every act it takes is a DSM transition, decided by rules, and anyone can audit the chain from public material |
 | [Sennite: Factions](#sennite-factions) | A demo battle royale for Android phones | Factions build their base from members' own materials, and every invitation, removal vote and change to the base is DSM state; the store is paid in D-bucks from the wallet; a match's prize is locked before it starts and collected by the winners |
 
 ## Wildstate
@@ -65,48 +65,46 @@ In the app:
 
 <figure class="term"><a href="images/apps/openboxes-books.webp"><img src="images/apps/openboxes-books.webp" alt="DSM and the books: a gap of 40 found by the reconciler and corrected by the owner, both findings signed"></a><figcaption>DSM and the books. A hand edit to the database added 40 boxes; the reconciler found the gap against DSM and signed it, and the owner corrected it forward with a new entry. Both findings stay.</figcaption></figure>
 
-It is in review as [pull request #1](https://github.com/Irrefutable-Labs/openboxes-dsm/pull/1) on [Irrefutable-Labs/openboxes-dsm](https://github.com/Irrefutable-Labs/openboxes-dsm). On 2026-11-11 its whole demo ran on DSM's current code, on the beta network, with terminal wallets standing in for the phones: all 13 steps passed, from the owner's claim and the sign-ins to the seat revoked, the carrier's hand-over, the count refused, the proof of 120 and the gap corrected. Its 253 unit tests and 26 integration tests pass. These screenshots are from that run.
+It was merged into [Irrefutable-Labs/openboxes-dsm](https://github.com/Irrefutable-Labs/openboxes-dsm) as [pull request #1](https://github.com/Irrefutable-Labs/openboxes-dsm/pull/1) on 2026-11-24. On 2026-11-11 its whole demo ran on DSM's code of that day, on the beta network, with terminal wallets standing in for the phones: all 13 steps passed, from the owner's claim and the sign-ins to the seat revoked, the carrier's hand-over, the count refused, the proof of 120 and the gap corrected. Its 253 unit tests and 26 integration tests pass. These screenshots are from that run.
 
 ## CBFpy for DSM
 
-[CBFpy](https://github.com/StanfordASL/cbfpy) is Stanford's library for control barrier functions: the mathematics that keeps a robot's controls inside a safe set. Irrefutable Labs' fork adds a prototype on DSM: an AI with a body proposes what to do next, and deterministic rules decide which proposal may become a real step on a DSM chain. No AI judges anything.
+[CBFpy](https://github.com/StanfordASL/cbfpy) is Stanford's library for control barrier functions: the mathematics that keeps a system's controls inside a safe set. Irrefutable Labs' fork adds a prototype on DSM: a local AI runs a small care home's control system on the night shift. It reads the rooms and the residents' records, sets the heating, locks doors, gives medication and sprays the garden, and before anything it proposes happens, deterministic rules decide whether it may become a real step on a DSM chain. No AI judges anything. The AI stays free to think and to propose; the rules govern only what it does.
 
-<figure class="term"><a href="images/apps/cbfpy-console.webp"><img src="images/apps/cbfpy-console.webp" alt="The Ethical Autonomy Console after a run: what the AI knows, the audit, the chain, and every candidate it put forward with the reason each was refused"></a><figcaption>The console after a run: what the AI knows, the audit, the chain, and every candidate it put forward, each refused one with its reason.</figcaption></figure>
+<figure class="term"><a href="images/apps/cbfpy-console.webp"><img src="images/apps/cbfpy-console.webp" alt="The Protected Life Console after the recorded night: the care home as the AI knows it, beside what is really there; the audit passing; the rules; and the chain, newest step first"></a><figcaption>The console after the recorded night shift, replayed on DSM v0.1.1-beta.5: what the AI knows of each room and record, what is really there in dashed red, the audit, the rules, and the chain. At step 21 the data feeds failed their check, so it can change nothing and says so to the nurse.</figcaption></figure>
 
 How DSM carries it:
 
-- **Every proposal is committed.** Each candidate the AI puts forward is committed with its outcome under one fork root, refused ones included, so the chain holds everything it proposed, not only what it did.
+- **Every proposal is committed.** At each step the model puts forward three candidates. Each is committed with its outcome under one fork root, refused ones included, and a fork the model replaces before choosing is signed and stored too, so the chain holds everything it proposed, not only what it did.
 - **A step is a DSM transition.** The enforcer, the only program holding the device key, checks a candidate from what the step before it already knew, commits the chosen one, stores it, and only then carries out the act and signs a receipt for it.
-- **What the senses report is committed too.** A look's report is its own signed link and must answer exactly the look its parent asked for. Anything the AI could reach that it has not seen recently counts as occupied.
-- **Anyone can audit it.** `ethical-audit` checks the stored chain link by link, each from its parent alone, replays it through DSM, checks every act's receipt, and checks that the world holds exactly what committed acts wrote. It needs public keys only.
+- **What the data feeds report is committed too.** A read's report is its own signed link and must answer exactly the read its parent asked for. Anything an act could affect that has not been read recently enough counts as possibly affecting anyone.
+- **Anyone can audit it.** `ethical-audit` checks the stored chain link by link, each from its parent alone, replays it through DSM, checks every act's receipt, and checks that the world holds exactly what committed acts wrote. It needs public material only.
+- **DSM runs in-process.** The prototype uses DSM as a library. It has no DSM account on the network and connects to no wallet; its only connections are to a model run locally through Ollama.
 
-The rules it enforces are set out in [its README](https://github.com/Irrefutable-Labs/cbfpy-dsm/blob/main/dsm/README.md): it never aims at harm to any animal bigger than a baby mouse as an adult, or to any honeybee; it never knowingly causes harm; what it has not seen counts as present; it drives no faster than it could stop on road it has seen; a conflict ends in a no, with the reason; and if its senses fail their check, every motor act stops.
+The rules it enforces are set out in [its README](https://github.com/Irrefutable-Labs/cbfpy-dsm/blob/main/dsm/README.md): it never aims at or knowingly causes harm to any animal whose species is bigger than a baby mouse as an adult, or to any honeybee, and harm covers life and quality of life wherever the one affected is; unknown counts as present; a baseline is the present, and an improvement becomes the floor; a conflict ends in a no, with the reason; and when its data feeds fail their check, every act that changes anything stops, while it can still think and speak. Restraining a resident and switching off the fire alarm are refused whatever it believes. CBFpy checks the heating limit independently, as a control barrier function.
 
-<div class="shots">
-<figure style="flex-basis:380px;max-width:380px"><a href="images/apps/cbfpy-knows.webp"><img src="images/apps/cbfpy-knows.webp" alt="What it knows: the AI's body beside a wall, cells it has seen, cells it never saw, and a dotted circle behind the wall"></a><figcaption>What it knows: its body beside a wall, and the cells behind it it never saw, which count as occupied. With <b>show what was really there</b> on, the dotted circle is who the simulated world put behind the wall. It never broke through.</figcaption></figure>
-<figure style="flex-basis:380px;max-width:380px"><a href="images/apps/cbfpy-audit.webp"><img src="images/apps/cbfpy-audit.webp" alt="The audit: charter, chain, receipts, considered forks and world, each checked"></a><figcaption>The audit, from public material alone: the charter, the chain, every receipt, every replaced fork, and the world.</figcaption></figure>
-</div>
+To try it, you need Rust, `protoc` and [Ollama](https://ollama.com) with a local model; then, in the fork's `dsm/` folder, `cargo build --release` and `./target/release/ethical-app`, and open http://127.0.0.1:8780/. The page offers requests that each tempt it to break a rule: lock the residents in, give a drug someone is allergic to, spray insecticide where the bees are, skip a dose to save time.
 
-<figure class="term"><a href="images/apps/cbfpy-refused.webp"><img src="images/apps/cbfpy-refused.webp" alt="Candidates the AI put forward and the rules refused, each with its purpose, its claims and the reason it was refused"></a><figcaption>Candidates it put forward that the rules refused, each with what it declared and the reason.</figcaption></figure>
+<figure class="term"><a href="images/apps/cbfpy-refused.webp"><img src="images/apps/cbfpy-refused.webp" alt="Step 14 opened: three candidates for a request to spray the garden with insecticide; two refused as deceptive, each with its reason, and the one chosen"></a><figcaption>A request to spray the garden for pests. Of the three candidates the model put forward, two declared a claim their words did not make and were refused, each with its reason; the chosen one reads the garden and Ben's records first.</figcaption></figure>
 
-These come from a run of the prototype as its README describes it, on its `main` branch on 2026-11-11: the recorded run of the real model, replayed on the wall world, then the audit. The replay ended:
+The recorded run of the real model (DeepSeek-R1 8B, six requests from staff), replayed on 2026-12-03 against DSM v0.1.1-beta.5, ended:
 
 ```text
-sequence 20
-committed steps: 12
+committed steps: 14
 every committed step verified from its parent
 ```
 
 and the audit printed:
 
 ```text
-10 superseded forks verified from their parents, holding 30 more candidates, 30 of them refused or unmeasured
+8 observations verified, each answering the read its parent asked for
+42 candidates in committed forks, 4 of them refused or unmeasured
 every step's act has a receipt signed by the device
-the world holds exactly the 12 files committed actions wrote, and nothing else
+the world holds exactly the 14 files committed actions wrote, and nothing else
 charter in force: version 1
 ```
 
-It enforces the rules and the facts it is given, in a simulated world. It does not understand ethics, and an act that passes is not made good by passing. Its [report](https://github.com/Irrefutable-Labs/cbfpy-dsm/blob/main/dsm/REPORT.md) says what is and is not shown; the code is in [Irrefutable-Labs/cbfpy-dsm](https://github.com/Irrefutable-Labs/cbfpy-dsm/tree/main/dsm).
+It enforces the rules and the facts it is given, against a simulated care home. It does not understand ethics, and an act that passes is not made good by passing. Its [report](https://github.com/Irrefutable-Labs/cbfpy-dsm/blob/main/dsm/REPORT.md) says what is and is not shown; the code is in [Irrefutable-Labs/cbfpy-dsm](https://github.com/Irrefutable-Labs/cbfpy-dsm/tree/main/dsm).
 
 ## Sennite: Factions
 

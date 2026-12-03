@@ -22,8 +22,9 @@ to real code lives in `tools/vertical_validation`:
   deterministic TLC-produced simulation trace into Rust 1:1, so the same report
   shows TLC, literal trace replay, and linked real-code enforcement together.
 - `tla-check`, `property-tests` and `implementation-traces` run in the
-  manually dispatched `formal-validation` CI job and in `make release-preflight`.
-  The guarded-kernel and dBTC configs and the TLAPS modules are run by hand.
+  manually dispatched `formal-validation` CI job; `make release-preflight` runs
+  `tla-check`. The guarded-kernel and dBTC configs and the TLAPS modules
+  (`cargo run -p dsm_vertical_validation -- proof-check`) are run by hand.
 
 Today the integration links `DSM.tla` configs, `DSM_Tripwire.tla`,
 `DSM_OfflineFinality.tla` and `DSM_NonInterference.tla` to
@@ -546,7 +547,13 @@ Modules and proofs in this tree that the sections above do not describe:
   trace `bilateral_full_offline_finality`), `DSM_WriteLock.tla` (the inbox write lock, DSM
   Amendments A34 and A37), `DSM_NonInterference.tla`, `DSM_dBTC_Abstract.tla`,
   `DSM_dBTC_Concrete.tla` and `DSM_dBTC_TrustReduction.tla` (the dBTC design being replaced),
-  `DSM_InitProof.tla` (TLAPS: the concrete `Init` refines `DSM_ProtocolCore!Init`).
+  `DSM_InitProof.tla` (TLAPS: the concrete `Init` refines `DSM_ProtocolCore!Init`),
+  `DSM_Abstract.tla` (TLAPS: the abstract layer `DSM.tla` should refine),
+  `DSM_ReceiptWriteSet.tla` (a receipt proves its step's whole write set, with its
+  `_RelationshipOnlyCheck` and `_OnePathRule` falsifications). `PROOF_CLAIMS.md` states
+  the scope of the TLAPS proof tiers.
+- **`DSM.tla` bounded profiles** run by `tla-check` beside `DSM_tiny.cfg`: `DSM_small.cfg`
+  and `DSM_system_bounded.cfg`.
 - **`DSM.tla` falsification configs:** `DSM_CrossingSettles`, `DSM_RecipientSkipsAdmission`,
   `DSM_RecipientSkipsAdmissionAndPin`, `DSM_SendBeforeEstablishment`, and the
   `DSM_BilateralLiveness_*` reachability configs.

@@ -12,29 +12,34 @@ with `cargo test --release --locked --lib`, as CI's `phone-anchor` job runs them
 
 ## Build flavors
 
-Default (read-only diagnostics only — cannot produce releases or touch hardware state):
+The Android build needs `cargo-ndk`, the `aarch64-linux-android` Rust target, `protoc` on `PATH`,
+and the NDK the app's Gradle build pins (`ndkVersion` in `dsm_client/android/app/build.gradle.kts`,
+27.0.12077973). `.cargo/config.toml` builds arm64 with the ARMv8 crypto extension (`+aes`), so the
+library does not run on a phone whose CPU lacks it.
+
+Default (no installs: the glue's one JNI export, `installAnchorTransport`, is left out, so the `.so`
+can neither pay nor receive offline):
 
 ```sh
 export ANDROID_NDK_HOME=~/Library/Android/sdk/ndk/27.0.12077973
-cargo ndk -t arm64-v8a build --release
+cargo ndk -t arm64-v8a --platform 23 build --release --locked
 ```
 
-Bench (adds `installAnchorTransport`: the board's appliance for paying and receiving offline, and the board setup):
+Bench (adds `installAnchorTransport`: the board's appliance for paying and receiving offline, and the
+board setup). CI's `phone-anchor` job builds this one:
 
 ```sh
-cargo ndk -t arm64-v8a build --release --features on_device_installs
+cargo ndk -t arm64-v8a --platform 23 build --release --locked --features on_device_installs
 ```
 
 ## Packaging
 
-The app's Gradle build packages a prebuilt `libdsm_sdk.so` from `jniLibs/`. This crate's cdylib
-links `dsm_sdk` statically, so its `.so` carries ALL of `dsm_sdk`'s JNI exports plus the glue's —
-rename it into place:
-
-```sh
-cp target/aarch64-linux-android/release/libdsm_android_anchor.so \
-   ../../dsm_client/android/app/src/main/jniLibs/arm64-v8a/libdsm_sdk.so
-```
+This crate's cdylib links `dsm_sdk` statically, so its `.so` carries ALL of `dsm_sdk`'s JNI exports
+plus the glue's. The app's Gradle build (`refreshDsmJniLibs`) takes it from
+`target/<triple>/release/` (or `debug/`), renames it `libdsm_sdk.so` and copies it into
+`dsm_client/android/app/src/main/jniLibs/<abi>/`; nothing needs copying by hand. Only when no
+cdylib has been built here does Gradle package the staged `libdsm_sdk.so` that `make android-libs`
+builds from `dsm_sdk` alone, which has none of the glue.
 
 ## Device setup order
 

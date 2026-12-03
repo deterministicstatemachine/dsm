@@ -105,7 +105,7 @@ Inside the case the Click lies **under** the Pico. Sheet 1 draws the two boards 
 
 ## 5. Firmware bring-up and self-test
 
-The firmware is two TrustZone images: the Secure monitor ([`crates/dsm-anchor-secure-monitor`](../../../crates/dsm-anchor-secure-monitor)), which holds the TROPIC01 session, the anchor and its R-memory record, and the Non-secure USB transport ([`crates/dsm-anchor-nonsecure-app`](../../../crates/dsm-anchor-nonsecure-app)), which the monitor's build embeds. Both are excluded from the host workspace (they build for thumbv8m only). In short:
+The firmware is two TrustZone images: the Secure monitor ([`crates/dsm-anchor-secure-monitor`](../../../crates/dsm-anchor-secure-monitor)), which holds the TROPIC01 session, the anchor and its R-memory record, and the Non-secure USB transport ([`crates/dsm-anchor-nonsecure-app`](../../../crates/dsm-anchor-nonsecure-app)), which the monitor's build embeds. Both are excluded from the host workspace (they build for thumbv8m only). Building them needs the `thumbv8m.main-none-eabihf` Rust target, `clang`, and `arm-none-eabi-ar` and `arm-none-eabi-objcopy` (`crates/dsm-anchor-secure-monitor/.cargo/config.toml`); loading them needs `picotool`. The bench tool, [`crates/dsm-anchor-bench`](../../../crates/dsm-anchor-bench), runs on the host and on Linux needs `libudev-dev`. In short:
 
 ```sh
 # The trial image: no OTP burned, no pairing key or access rule written; its install is a trial, cleared at the next boot.
