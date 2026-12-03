@@ -84,6 +84,23 @@ where
     }
 }
 
+/// Run `future` to its end as a task on the SDK runtime, and wait for it
+/// from this thread, which must be outside the runtime: [`run_as_task_on`]
+/// on [`get_runtime`].
+///
+/// Ingress runs router calls this way. Run by `get_runtime().block_on`
+/// instead, a router call is polled on the calling thread and parks on that
+/// thread's parker, so a `block_on` nested on the same thread could take its
+/// wake (2026-12-01: all 16 workers of an account host left waiting with
+/// nothing to wake them).
+pub fn run_as_task<F>(future: F) -> Result<F::Output, String>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    run_as_task_on(get_runtime().handle(), future)
+}
+
 #[cfg(test)]
 #[path = "runtime_tests.rs"]
 mod tests;

@@ -113,7 +113,15 @@ fn router_query_core(method: String, args: Vec<u8>) -> Result<Vec<u8>, pb::Error
         path: method,
         params: args,
     };
-    let res = crate::runtime::get_runtime().block_on(router.query(q));
+    let res = match crate::runtime::run_as_task(async move { router.query(q).await }) {
+        Ok(res) => res,
+        Err(why) => {
+            return Err(ingress_error(
+                ERROR_CODE_PROCESSING_FAILED,
+                format!("ingress: {why}"),
+            ))
+        }
+    };
 
     if res.success {
         Ok(res.data)
@@ -144,7 +152,15 @@ fn router_invoke_core(method: String, args: Vec<u8>) -> Result<Vec<u8>, pb::Erro
         }
     };
     let invoke = crate::bridge::AppInvoke { method, args };
-    let res = crate::runtime::get_runtime().block_on(router.invoke(invoke));
+    let res = match crate::runtime::run_as_task(async move { router.invoke(invoke).await }) {
+        Ok(res) => res,
+        Err(why) => {
+            return Err(ingress_error(
+                ERROR_CODE_PROCESSING_FAILED,
+                format!("ingress: {why}"),
+            ))
+        }
+    };
 
     if res.success {
         Ok(res.data)

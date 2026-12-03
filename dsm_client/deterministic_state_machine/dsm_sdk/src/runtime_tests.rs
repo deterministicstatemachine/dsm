@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! `wait_on` and `run_as_task_on` against the shape that wedged an account
+//! `wait_on`, `run_as_task` and `run_as_task_on` against the shape that wedged an account
 //! host on 2026-12-01: one branch of a future waits for a
 //! `tokio::sync::Mutex`, a sibling branch makes a synchronous read that waits
 //! on the runtime, and the lock is handed over while that read is waiting.
@@ -9,7 +9,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::{get_runtime, run_as_task_on, wait_on};
+use super::{get_runtime, run_as_task, run_as_task_on, wait_on};
 
 /// The wedge's shape: `a` waits for `lock`, which another thread releases
 /// 50 ms in; `b` is a synchronous read of 300 ms made the way `read` makes
@@ -99,7 +99,7 @@ fn a_future_run_as_a_task_with_a_nested_read_is_woken_too() {
         let (future, releaser) = the_wedge_shape(read_nested_on_the_same_thread);
         assert_eq!(
             run_within(Duration::from_secs(10), move || {
-                run_as_task_on(get_runtime().handle(), future).expect("the runtime is up");
+                run_as_task(future).expect("the runtime is up");
             }),
             Ok(()),
             "a task is woken through the scheduler, never through a thread's parker"
@@ -112,6 +112,7 @@ fn a_future_run_as_a_task_with_a_nested_read_is_woken_too() {
 fn wait_on_gives_back_the_futures_output() {
     assert_eq!(wait_on(get_runtime().handle(), async { 7 }), 7);
     assert_eq!(run_as_task_on(get_runtime().handle(), async { 8 }), Ok(8));
+    assert_eq!(run_as_task(async { 9 }), Ok(9));
 }
 
 #[test]
