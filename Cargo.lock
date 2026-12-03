@@ -558,7 +558,7 @@ dependencies = [
  "arrayvec",
  "cc",
  "cfg-if",
- "constant_time_eq 0.6.2",
+ "constant_time_eq",
  "cpufeatures 0.3.0",
  "zeroize",
 ]
@@ -848,12 +848,6 @@ dependencies = [
  "once_cell",
  "tiny-keccak",
 ]
-
-[[package]]
-name = "constant_time_eq"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a1ec0cfec728a79a5109075543131387f911cb4d07716436d7ae20533657a96"
 
 [[package]]
 name = "constant_time_eq"
@@ -1159,7 +1153,7 @@ dependencies = [
  "bytes",
  "chacha20poly1305",
  "clap",
- "constant_time_eq 0.5.0",
+ "constant_time_eq",
  "crc32fast",
  "derive_more",
  "dsm-anchor-core",
