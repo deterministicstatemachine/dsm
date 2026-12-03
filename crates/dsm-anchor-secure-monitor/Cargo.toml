@@ -30,7 +30,8 @@ embedded-alloc = "0.6"
 # σ^chip and σ^host: the chip session and bring-up, the same code the rehearsal runs on the model.
 dsm-anchor-chip = { path = "../dsm-anchor-chip" }
 # The TROPIC01 driver, pinned by commit: a firmware build is reproducible only if its driver is.
-tropic01 = { git = "https://github.com/tropicsquare/libtropic-rs", rev = "0cacb5ed94e5df491bfbb39e8702cc47598f7d63" }
+# Without its default `x25519-dalek` feature, as in dsm-anchor-chip: one curve25519-dalek in the image.
+tropic01 = { git = "https://github.com/tropicsquare/libtropic-rs", rev = "0cacb5ed94e5df491bfbb39e8702cc47598f7d63", default-features = false }
 embedded-hal = "1.0"
 embedded-hal-bus = "0.3"
 

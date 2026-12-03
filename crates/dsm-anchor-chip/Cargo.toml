@@ -15,8 +15,10 @@ name = "anchor_chip"
 dsm-anchor-core = { path = "../dsm-anchor-core" }
 dsm-sphincs = { path = "../dsm-sphincs" }
 # The TROPIC01 driver, pinned by commit: a firmware build is reproducible only if its driver is.
-tropic01 = { git = "https://github.com/tropicsquare/libtropic-rs", rev = "0cacb5ed94e5df491bfbb39e8702cc47598f7d63" }
-x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"] }
+# Without its default `x25519-dalek` feature: that one is x25519-dalek 2 on curve25519-dalek 4, a second
+# curve beside ed25519-dalek's in the Secure image. The session's X25519 is `session::SessionX25519`.
+tropic01 = { git = "https://github.com/tropicsquare/libtropic-rs", rev = "0cacb5ed94e5df491bfbb39e8702cc47598f7d63", default-features = false, features = ["keys"] }
+x25519-dalek = { version = "3.0", default-features = false, features = ["static_secrets", "zeroize"] }
 # Verifying a recorded sigma^chip: the chip hedges its signatures, so it cannot be compared.
 ed25519-dalek = { version = "3.0", default-features = false }
 embedded-hal = "1.0"
