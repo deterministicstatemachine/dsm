@@ -96,6 +96,9 @@ pub struct LiveSofiReads<'a> {
     /// This device's `(genesis, device_id)` when it verifies as a trader:
     /// the one identity its own admitted store answers for.
     own: Option<(D32, D32)>,
+    /// What a load of the native reserve does with this device's sealed
+    /// checkpoint: a wallet's, or a read-only verifier's, which keeps none.
+    checkpoint: crate::sdk::native_reserve::Checkpoint,
     /// What this context read and keeps for its life — one resolution, one
     /// quote, one walk — so the verifier's passes over the same cells and
     /// objects read each once ([`ReadOnce`]).
@@ -315,7 +318,12 @@ impl<'a> LiveSofiReads<'a> {
     }
 
     pub fn new(set: &'a StorageSet, own: Option<(D32, D32)>) -> Result<Self, DsmError> {
-        Self::keeping(set, own, &KeptReadings::default())
+        Self::keeping(
+            set,
+            own,
+            &KeptReadings::default(),
+            crate::sdk::native_reserve::Checkpoint::Sealed,
+        )
     }
 
     /// [`Self::new`], keeping its readings in `kept`, which the other
@@ -324,12 +332,14 @@ impl<'a> LiveSofiReads<'a> {
         set: &'a StorageSet,
         own: Option<(D32, D32)>,
         kept: &KeptReadings,
+        checkpoint: crate::sdk::native_reserve::Checkpoint,
     ) -> Result<Self, DsmError> {
         Ok(Self {
             set,
             runtime: tokio::runtime::Handle::current(),
             network: committed_network_id()?,
             own,
+            checkpoint,
             once: kept.once.clone(),
         })
     }
@@ -342,6 +352,7 @@ impl<'a> LiveSofiReads<'a> {
                 set: self.set,
                 runtime: self.runtime.clone(),
                 expected_network_id: self.network.clone(),
+                checkpoint: self.checkpoint,
             },
             once: &self.once,
         }
@@ -875,12 +886,46 @@ impl<'a> VerifierContext<'a> {
         kept: &KeptReadings,
     ) -> Result<Self, DsmError> {
         Ok(Self {
-            reads: LiveSofiReads::keeping(set, own, kept)?,
+            reads: LiveSofiReads::keeping(
+                set,
+                own,
+                kept,
+                crate::sdk::native_reserve::Checkpoint::Sealed,
+            )?,
             members: as_ccb_members(set)?,
             set_id: set.id(),
             network: committed_network_id()?,
             parent: parent.and_then(ResolvedParent::of),
             accepted: accepted.clone(),
+        })
+    }
+
+    /// A read-only verifier over `set`: no trader, no parent, and no wallet.
+    ///
+    /// It verifies what any context verifies, by the same checks: a vault's
+    /// genesis against its owner's validated creation, a chain one
+    /// Core-recomputed consumption at a time, another trader's lineage from
+    /// the storage nodes. What differs is what it keeps of the native
+    /// reserve. A wallet seals the head its walks established under a key
+    /// derived from its wallet seed (DSM Amendment A26). This context holds
+    /// no seed and needs none: it resumes no checkpoint, keeps none, and
+    /// establishes every generation of the reserve from its genesis on each
+    /// load ("Refused means verified again"). It reads no recovery phrase,
+    /// derives no key, signs nothing and publishes nothing. Its network is
+    /// the stored identity's, as every context's is.
+    pub fn read_only(set: &'a StorageSet) -> Result<Self, DsmError> {
+        Ok(Self {
+            reads: LiveSofiReads::keeping(
+                set,
+                None,
+                &KeptReadings::default(),
+                crate::sdk::native_reserve::Checkpoint::Unkept,
+            )?,
+            members: as_ccb_members(set)?,
+            set_id: set.id(),
+            network: committed_network_id()?,
+            parent: None,
+            accepted: AcceptedGeneses::default(),
         })
     }
 

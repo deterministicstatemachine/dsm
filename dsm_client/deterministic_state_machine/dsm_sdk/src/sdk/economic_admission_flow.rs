@@ -1723,6 +1723,7 @@ async fn finish_locked(
             set,
             runtime: tokio::runtime::Handle::current(),
             expected_network_id: network_id.to_vec(),
+            checkpoint: crate::sdk::native_reserve::Checkpoint::Sealed,
         };
         let advanced = advance_validated(
             validated,
@@ -2286,6 +2287,7 @@ pub(crate) async fn prevalidate_incoming_transfer_admission(
         set: &set,
         runtime: tokio::runtime::Handle::current(),
         expected_network_id: network_id.clone(),
+        checkpoint: crate::sdk::native_reserve::Checkpoint::Sealed,
     };
     let recorder = crate::sdk::economic_registers::RecordingResolver::new(&live);
     // DSM Amendment A36: the sender's step is validated from the state this
@@ -2866,6 +2868,7 @@ pub(crate) async fn verify_release_against_register(
         set: &set,
         runtime: tokio::runtime::Handle::current(),
         expected_network_id: network,
+        checkpoint: crate::sdk::native_reserve::Checkpoint::Sealed,
     };
     // The recipient's lineage is walked to the released position. Every cell
     // on the way is read at a leader computed from a root THIS verifier

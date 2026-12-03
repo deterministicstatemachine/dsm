@@ -8742,6 +8742,430 @@ async fn vault_head(
     head.state
 }
 
+/// What the read-only verifier tells a reader that is no party to `vault_id`,
+/// over nothing kept: Core's own answers, in the order a reader asks for
+/// them, and no judgement of them. With `locked`, the device entered is
+/// locked first, so no seed is in the process while it verifies.
+fn reader_reads(
+    set: &crate::sdk::storage_set::StorageSet,
+    vault_id: &[u8; 32],
+    locked: Wallet,
+) -> HeadRead {
+    use dsm::sofi::resolve::{SofiReads as _, VaultGenesis};
+    crate::sdk::final_reads::forget_everything();
+    match locked {
+        Wallet::Locked => {
+            crate::sdk::recovery_sdk::RecoverySDK::clear_wallet_seed_cache();
+            crate::sdk::native_reserve::checkpoint_key()
+                .expect_err("a locked wallet derives no checkpoint key");
+        }
+        Wallet::AsItIs => {}
+    }
+    let ctx = VerifierContext::read_only(set).expect("a read-only verifier over the set");
+    let verifier = ctx.verifier();
+    let genesis = match verifier.vault_genesis(vault_id) {
+        Ok(VaultGenesis::Accepted(genesis)) => genesis,
+        other => return HeadRead::NoGenesis(format!("{other:?}")),
+    };
+    let chain = match verifier.chain(vault_id) {
+        Ok(chain) => chain,
+        Err(failure) => return HeadRead::NoChain(failure.to_string()),
+    };
+    let Some((generation, root)) = chain.head() else {
+        return HeadRead::NoChain("the walk established no generation".into());
+    };
+    // The state at the head: the accepted genesis's own where nothing
+    // consumed it, else that of a proof record Core verifies back to the
+    // accepted genesis and whose root is the head. A record at another root
+    // says nothing of this one.
+    let state = if root == *genesis.genesis_root() {
+        Some(genesis.state().clone())
+    } else {
+        match verifier
+            .reads
+            .proof_record_candidates(&genesis, Some(&root))
+        {
+            Ok(records) => {
+                // As Core's own verifier takes a state from a record: the
+                // first whose proof Core verifies and whose root is this one.
+                let mut at_root = None;
+                for bytes in &records {
+                    if let Ok(head) = dsm::sofi::vault_proof::verify_record(
+                        bytes,
+                        vault_id,
+                        genesis.genesis_root(),
+                    ) {
+                        if *head.root() == root {
+                            at_root = Some(head.tree().state.clone());
+                            break;
+                        }
+                    }
+                }
+                at_root
+            }
+            Err(failure) => return HeadRead::NoChain(format!("its proof records: {failure}")),
+        }
+    };
+    HeadRead::Walked(Box::new(AtHead {
+        genesis: genesis.state().clone(),
+        generation,
+        stopped_short: chain.not_complete().map(str::to_string),
+        state,
+    }))
+}
+
+/// Whether [`reader_reads`] locks the wallet before it verifies.
+#[derive(Clone, Copy)]
+enum Wallet {
+    Locked,
+    AsItIs,
+}
+
+/// What [`reader_reads`] was told.
+#[derive(Debug)]
+enum HeadRead {
+    /// No genesis of the vault is accepted, and what Core said instead.
+    NoGenesis(String),
+    /// The chain, or the records at its head, could not be read.
+    NoChain(String),
+    Walked(Box<AtHead>),
+}
+
+/// A vault as far as a walk from its accepted genesis took a reader.
+#[derive(Debug, Clone)]
+struct AtHead {
+    /// The state its accepted genesis funded it with.
+    genesis: dsm::sofi::wire::VaultStateLeaf,
+    /// The last generation the walk established.
+    generation: u64,
+    /// Why the walk stopped before the vault's head, when it did.
+    stopped_short: Option<String>,
+    /// The state Core verified at that generation, when one is in hand.
+    state: Option<dsm::sofi::wire::VaultStateLeaf>,
+}
+
+impl HeadRead {
+    /// The vault at its head, where everything a reader needs before it may
+    /// call a vault open is established: an accepted genesis, a walk that
+    /// reached the head, and a verified state there that is active.
+    fn open(&self) -> Option<(&AtHead, &dsm::sofi::wire::VaultStateLeaf)> {
+        let HeadRead::Walked(at) = self else {
+            return None;
+        };
+        let state = at.state.as_ref()?;
+        (at.stopped_short.is_none()
+            && state.generation == at.generation
+            && state.status == dsm::sofi::wire::VAULT_STATUS_ACTIVE)
+            .then_some((at.as_ref(), state))
+    }
+}
+
+/// The market's reserves `(era, tkn)` as a vault state orders them.
+fn ordered(m: &Market, era: u64, tkn: u64) -> (u64, u64) {
+    if m.era < m.tkn {
+        (era, tkn)
+    } else {
+        (tkn, era)
+    }
+}
+
+/// The read-only verifier, with the wallet locked, establishes an open vault
+/// at its head: its genesis accepted as funded, its chain walked, and what
+/// it holds there verified from the proof record at that head.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_reader_with_no_wallet_reads_an_open_vault_at_its_head() {
+    let p = Pair::boot(500, 200).await;
+    let m = open_market(&p).await;
+    set_up(&p.a, &m.vault_id).await;
+    let set = canonical_set(NETWORK).expect("the pinned set");
+
+    let read = reader_reads(&set, &m.vault_id, Wallet::Locked);
+    let Some((at, state)) = read.open() else {
+        panic!("an untraded vault is established at its genesis: {read:?}");
+    };
+    assert_eq!(at.generation, 0);
+    assert_eq!(
+        (state.reserve_a, state.reserve_b),
+        ordered(&m, 100, 1_000),
+        "what its owner funded it with"
+    );
+
+    let out = dsm::dlv::route_commit::constant_product_output(10, 100, 1_000, 30)
+        .expect("the vault prices the trade");
+    realized_trade(&p, &m, 10).await;
+    crate::sdk::vault_proof_io::settled()
+        .await
+        .expect("the trade's proof is published");
+    let read = reader_reads(&set, &m.vault_id, Wallet::Locked);
+    let Some((at, state)) = read.open() else {
+        panic!("a traded vault is established at its head: {read:?}");
+    };
+    assert_eq!(at.generation, 1);
+    assert_eq!(
+        (at.genesis.reserve_a, at.genesis.reserve_b),
+        ordered(&m, 100, 1_000),
+        "its accepted genesis"
+    );
+    assert_eq!(
+        (state.reserve_a, state.reserve_b),
+        ordered(&m, 110, 1_000 - out),
+        "what it holds after the trade"
+    );
+}
+
+/// After its owner closes a vault, nothing the read-only verifier reports
+/// establishes it as open. The walk reaches the generation the close made.
+/// The newest proof record states the generation before it, and is not read
+/// as the state at the head.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_closed_vault_is_never_established_as_open() {
+    let p = Pair::boot(500, 200).await;
+    let m = open_market(&p).await;
+    set_up(&p.a, &m.vault_id).await;
+    realized_trade(&p, &m, 10).await;
+    crate::sdk::vault_proof_io::settled()
+        .await
+        .expect("the trade's proof is published");
+    let set = canonical_set(NETWORK).expect("the pinned set");
+    assert!(
+        reader_reads(&set, &m.vault_id, Wallet::AsItIs)
+            .open()
+            .is_some(),
+        "established open before its owner closes it"
+    );
+
+    realized_through(
+        &p.a,
+        "sofi.close",
+        args(&generated::SofiCloseRequest {
+            vault_id: m.vault_id.to_vec(),
+        }),
+    )
+    .await;
+    crate::sdk::vault_proof_io::settled()
+        .await
+        .expect("whatever proofs are owed are published");
+    let read = reader_reads(&set, &m.vault_id, Wallet::Locked);
+    assert!(
+        read.open().is_none(),
+        "a closed vault established as open: {read:?}"
+    );
+    let HeadRead::Walked(at) = &read else {
+        panic!("the closed vault's genesis and chain are still read: {read:?}");
+    };
+    assert_eq!(at.generation, 2, "the generation its close made");
+    // Where no record states the generation the close made, no state is
+    // offered for it: the state the trade's record proves is one generation
+    // old. Where one does, it is the retired state.
+    if let Some(state) = &at.state {
+        assert_eq!(state.status, dsm::sofi::wire::VAULT_STATUS_RETIRED);
+        assert_eq!((state.reserve_a, state.reserve_b), (0, 0));
+    }
+}
+
+/// A genesis published under a vault's locator that its owner never created
+/// funds nothing: no genesis of that vault is accepted. The bytes are well
+/// formed and name reserves; no creation of the owner's carried them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_genesis_its_owner_never_created_establishes_no_vault() {
+    use dsm::common::domain_tags::{
+        TAG_DSM_SOFI_VAULT_GENESIS_LOCATOR, TAG_DSM_SOFI_VAULT_GENESIS_OBJECT,
+        TAG_DSM_SOFI_VAULT_TOKEN_LOCATOR,
+    };
+    use dsm::sofi::resolve::VaultGenesis;
+
+    let p = Pair::boot(500, 200).await;
+    let era = era();
+    let tkn = create_token(&p.a, "TKN", 10_000).await;
+    let funded = create_vault(&p.a, (era, 100), (tkn, 1_000)).await;
+    let set = canonical_set(NETWORK).expect("the pinned set");
+    let client = SetClient::new(&set).expect("a client of the set");
+    let first = {
+        let ctx = VerifierContext::read_only(&set).expect("a read-only verifier");
+        match ctx.verifier().vault_genesis(&funded).expect("read") {
+            VaultGenesis::Accepted(accepted) => accepted.preimage().clone(),
+            other => panic!("the funded vault's genesis is accepted: {other:?}"),
+        }
+    };
+
+    // The same owner, the position after its last, and reserves nobody paid in.
+    let create_position = admitted_position(&p.a) + 1;
+    let unfunded = derive::vault_id(&p.a.genesis, &p.a.device_id, create_position);
+    let listed = dsm::sofi::wire::VaultGenesisPreimage {
+        create_position,
+        state: dsm::sofi::wire::VaultStateLeaf {
+            create_position,
+            ..first.state.clone()
+        },
+        ..first
+    }
+    .encode()
+    .expect("a genesis preimage");
+    assert_eq!(
+        client
+            .put_immutable(TAG_DSM_SOFI_VAULT_GENESIS_OBJECT, &listed)
+            .await,
+        5
+    );
+    let addr = dsm::storage_object::immutable_addr(TAG_DSM_SOFI_VAULT_GENESIS_OBJECT, &listed);
+    for (namespace, locator) in [
+        (
+            TAG_DSM_SOFI_VAULT_GENESIS_LOCATOR.source_bytes(),
+            derive::vault_genesis_locator(&unfunded),
+        ),
+        (
+            TAG_DSM_SOFI_VAULT_TOKEN_LOCATOR.source_bytes(),
+            derive::vault_token_locator(&tkn),
+        ),
+    ] {
+        assert_eq!(client.append_index(namespace, &locator, &addr).await, 5);
+    }
+
+    // It is discoverable: the token's index names it beside the funded one.
+    {
+        use dsm::sofi::resolve::SofiReads as _;
+        let ctx = VerifierContext::read_only(&set).expect("a read-only verifier");
+        let named = match ctx
+            .verifier()
+            .reads
+            .vault_token_candidates(&tkn)
+            .expect("the token's index")
+        {
+            dsm::sofi::storage::Discovered::Complete(found)
+            | dsm::sofi::storage::Discovered::Partial(found) => found,
+        };
+        assert!(named.contains(&funded) && named.contains(&unfunded));
+    }
+    let read = reader_reads(&set, &unfunded, Wallet::Locked);
+    let HeadRead::NoGenesis(told) = &read else {
+        panic!("a genesis nobody funded was accepted: {read:?}");
+    };
+    assert!(
+        told.contains("vault owner lineage"),
+        "not accepted on its owner's lineage, which holds no such creation: {told}"
+    );
+    assert!(
+        reader_reads(&set, &funded, Wallet::Locked).open().is_some(),
+        "the vault its owner did fund is established open"
+    );
+}
+
+/// A proof record that is missing, or older than the vault's head, is never
+/// the state at the head. Two trades, each with its record; the record of
+/// the second is then taken off every index. The newest record left is the
+/// first trade's own: it verifies, and it states the vault as it stood one
+/// trade ago. The walk still reaches the second trade's generation, and the
+/// first trade's state is not offered as what the vault holds there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_stale_proof_record_is_never_the_state_at_the_vaults_head() {
+    use dsm::common::domain_tags::{
+        TAG_DSM_SOFI_VAULT_PROOF_GENERATION_LOCATOR, TAG_DSM_SOFI_VAULT_PROOF_ROOT_LOCATOR,
+    };
+    let p = Pair::boot(500, 200).await;
+    let m = open_market(&p).await;
+    set_up(&p.a, &m.vault_id).await;
+    let set = canonical_set(NETWORK).expect("the pinned set");
+    let mut states = Vec::new();
+    let mut roots = Vec::new();
+    for generation in 1..=2u64 {
+        realized_trade(&p, &m, 10).await;
+        crate::sdk::vault_proof_io::settled()
+            .await
+            .expect("the trade's proof is published");
+        let read = reader_reads(&set, &m.vault_id, Wallet::AsItIs);
+        let Some((at, state)) = read.open() else {
+            panic!("established open after trade {generation}: {read:?}");
+        };
+        assert_eq!(at.generation, generation);
+        states.push(state.clone());
+        let ctx = VerifierContext::read_only(&set).expect("a read-only verifier");
+        let (_, root) = ctx
+            .verifier()
+            .chain(&m.vault_id)
+            .expect("the chain")
+            .head()
+            .expect("its head");
+        roots.push(root);
+    }
+    assert_ne!(states[0], states[1], "the second trade moved the vault");
+
+    // The second trade's record is no longer served under either index.
+    p.nodes
+        .erase_indexed(
+            TAG_DSM_SOFI_VAULT_PROOF_GENERATION_LOCATOR.source_bytes(),
+            &dsm::sofi::vault_proof::generation_locator(&m.vault_id, 2),
+        )
+        .await;
+    p.nodes
+        .erase_indexed(
+            TAG_DSM_SOFI_VAULT_PROOF_ROOT_LOCATOR.source_bytes(),
+            &dsm::sofi::vault_proof::root_locator(&m.vault_id, &roots[1]),
+        )
+        .await;
+    let read = reader_reads(&set, &m.vault_id, Wallet::Locked);
+    let HeadRead::Walked(at) = &read else {
+        panic!("the vault's genesis and chain are still read: {read:?}");
+    };
+    assert_eq!(at.generation, 2, "the walk still reaches the second trade");
+    assert_ne!(
+        at.state.as_ref(),
+        Some(&states[0]),
+        "the older record's state offered as the state at the head"
+    );
+    match &at.state {
+        Some(state) => assert_eq!(state, &states[1], "only the head's own state"),
+        None => assert!(read.open().is_none()),
+    }
+}
+
+/// With the storage set short of a quorum, nothing establishes a vault as
+/// open, though it was established open a moment before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_set_short_of_a_quorum_establishes_no_vault_as_open() {
+    let mut p = Pair::boot(500, 200).await;
+    let m = open_market(&p).await;
+    set_up(&p.a, &m.vault_id).await;
+    realized_trade(&p, &m, 10).await;
+    crate::sdk::vault_proof_io::settled()
+        .await
+        .expect("the trade's proof is published");
+    let set = canonical_set(NETWORK).expect("the pinned set");
+    assert!(reader_reads(&set, &m.vault_id, Wallet::AsItIs)
+        .open()
+        .is_some());
+
+    let down: Vec<String> = p
+        .nodes
+        .members()
+        .into_iter()
+        .map(|(member_id, ..)| member_id)
+        .take(3)
+        .collect();
+    p.nodes.take_down(&down).await;
+    let read = reader_reads(&set, &m.vault_id, Wallet::Locked);
+    assert!(
+        read.open().is_none(),
+        "a vault established open from two of five members: {read:?}"
+    );
+    match &read {
+        HeadRead::NoGenesis(why) | HeadRead::NoChain(why) => {
+            assert!(
+                why.contains("Read"),
+                "a failure to read, never a refusal: {why}"
+            )
+        }
+        HeadRead::Walked(at) => assert!(
+            at.stopped_short.is_some() || at.state.is_none(),
+            "a walk over two members neither reached a head nor found its state: {at:?}"
+        ),
+    }
+}
+
 /// MR-SOFI-0069, SoFi §36 and storage spec §3: a vault's storage set is
 /// frozen at its creation. A's vault is created over the pinned set; B
 /// trades through it twice and A closes it. At every head the vault's state
