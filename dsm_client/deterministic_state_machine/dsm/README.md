@@ -12,6 +12,18 @@ together, is in the root [README](../../../README.md); building apps that plug i
 - [Operations.md](Operations.md): the operations a device head advances by.
 - [CONTRIBUTING.md](CONTRIBUTING.md): working on this crate.
 
+## Build and test
+
+The crate is a member of the root workspace. Its build script compiles `proto/dsm_app.proto` with
+prost, so `protoc` must be on `PATH`. From the repository root, as CI runs it:
+
+```bash
+cargo test --locked -p dsm --release -- --nocapture --test-threads=1
+```
+
+Do not test with `--all-features`: it turns on `bitcoin-testnet-bypass`, which no production build
+may enable.
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](../../../LICENSE-APACHE) or

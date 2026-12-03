@@ -14,7 +14,7 @@ idle expiry.
 ## Components
 
 ```
-host GATT (Kotlin BleCoordinator / Swift)
+host GATT (Kotlin BleCoordinator on Android / Swift BleCoordinator on iOS)
     │  radio bytes
     ▼
 radio_link.rs                 // one link per peer address, for any host
@@ -36,6 +36,13 @@ bilateral_ble_handler.rs      // the offline step (below)
 
 beside them: pairing_orchestrator.rs (scan and advertising), owed_frame_driver.rs (re-sends owed frames)
 ```
+
+The other modules: `bilateral_session.rs` (the step's session types and store),
+`bilateral_envelope.rs` (building and reading the step's Envelope v3 messages), `frame_classify.rs`
+(which frame type an envelope carries), `peer_address.rs` (where a contact's device is over BLE),
+`android_ble_bridge.rs` (transport sessions for the Android host), and `anchor_accept.rs` (the
+receiver path's call into `dsm-anchor-core`). `radio_link.rs` is compiled, and the pairing loop
+runs, only with the SDK's `bluetooth` feature, which both the Android and the iOS builds turn on.
 
 ## The offline step
 

@@ -23,15 +23,16 @@ A storage node keeps bytes and hands them back. It:
   verifier checks (storage spec §1, §14).
 
 ```
-Client (Android / Web)
+Client (Android / iOS wallet, app host)
   │  HTTPS + protobuf
   ▼
 Storage Node (Rust / Axum)
-  ├── Keyed cells and indexes           (storage contract, Part II §12)
+  ├── Keyed cells and indexes           (§6, §7)
   ├── Backup slots, one per device      (§6 rule 7)
-  ├── Immutable content-addressed store (storage contract)
+  ├── Immutable content-addressed store (§5)
   ├── ByteCommits and the set-mate mirror (§14)
-  └── b0x inbox spool                   (§8)
+  ├── b0x inbox spool                   (§8)
+  └── Inbox doorbells, when configured  (push to FCM / APNs)
        │
        ▼
   PostgreSQL (per-node persistence)
@@ -46,7 +47,29 @@ set-mate's own CA.
 The environment config the app ships (`dsm_env_config.toml`) names the fleet
 it connects to, and the CA each member is known by.
 
-**Running a public node?** Follow [RUN_A_NODE.md](RUN_A_NODE.md).
+A node that is configured to push also sends one empty push to a phone when
+an entry lands on one of its spools, so a wallet off screen is woken instead of
+holding a connection: Firebase Cloud Messaging for Android, APNs for an iPhone.
+The push names no amount, sender, address or spool; the device reads and
+verifies its spools as before.
+See [PUSH_DOORBELL.md](deploy/operator/PUSH_DOORBELL.md).
+
+## The beta fleet
+
+The app talks to the beta fleet: five nodes, `dsm-node-1` to `dsm-node-5`, on
+OVHcloud Public Cloud (region BHS5), under the `dsm-testnet` network id. The
+client pins each member and its register incarnation in
+[`dsm/src/economic/register.rs`](../dsm_client/deterministic_state_machine/dsm/src/economic/register.rs)
+(`BETA_ROOT_REGISTER_MEMBERS`), and the app's bundled
+[`dsm_env_config.toml`](../dsm_client/frontend/public/dsm_env_config.toml)
+names their endpoints and CAs. A node you start yourself is not one of them: it
+serves only the clients whose env config names it.
+
+A public storage set, five independent operators each running one node on
+Google Cloud, has its own bring-up steps
+([OWNER_STEPS.md](deploy/operator/OWNER_STEPS.md)); it is not the set pinned
+above. **Running a public node?** Follow
+[RUN_A_NODE.md](RUN_A_NODE.md).
 
 ## Local Multi-Node Development (Optional)
 
@@ -54,8 +77,12 @@ For offline development or testing against local nodes (not required for normal 
 
 ### Prerequisites
 
-- Rust stable (`rustup`)
-- PostgreSQL installed and running
+- Rust through `rustup`: the repository pins its toolchain in
+  `rust-toolchain.toml` (1.98.0), and `rustup` installs it on first build
+- PostgreSQL installed and running, with `fsync=on` and `full_page_writes=on`
+  (the defaults); a node refuses a server without them. The guide's
+  [A storage set of your own](../guide/src/own-storage-set.md) shows the
+  install on macOS and Linux
 
 ### Setup and Run
 
@@ -73,10 +100,14 @@ make nodes-up
 make nodes-status
 ```
 
-Everything lives in `.dsm-dev/net/`: each node's config, certificate, its own
-CA, log and pid, and the client config wallets and app hosts use
-(`dsm_env_config.toml`, naming each member's CA as its `ca_cert`). Postgres is
-reached at `DSM_DEV_PG_URL` (default `postgresql://$USER@localhost:5432/postgres?sslmode=disable`).
+`make nodes-up` builds the storage node and `dsm-dev-net` in release, and
+serves the nodes on ports 8080 to 8084. Everything lives in `.dsm-dev/net/`:
+each node's config, certificate, its own CA, log and pid, and the client config
+wallets and app hosts use (`dsm_env_config.toml`, naming each member's CA as
+its `ca_cert`). Postgres is reached at `DSM_DEV_PG_URL`. The default is your
+login's role (`id -un`) on the local server: over the Debian/Ubuntu socket
+(`/var/run/postgresql`) where there is one, else
+`postgresql://<login>@localhost:5432/postgres?sslmode=disable`.
 
 ### Stop
 
@@ -103,10 +134,11 @@ data container (`xcrun simctl get_app_container booted com.dsm.wallet data`).
 ## API Endpoints
 
 Every route is protobuf or raw bytes; `/api/v2/health` answers plain `ok`.
+Every response carries the node's own `node.id` in `x-dsm-node-id`.
 
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
-| `/api/v2/health` | GET | Liveness |
+| `/api/v2/health` | GET | Liveness: `ok` when the database answers, `503` otherwise |
 | `/api/v2/cell/{key}` | POST, GET | Keep a value at an open cell (a cell one party owns is written through `/cells`, which carries its owner's proof); what is held at a key, in arrival order, a page at a time (`?from=<arrival index>`; each page names the next) |
 | `/api/v2/cells` | POST | Keep values at several keys in one transaction, each entry with its owner's proof where the cell is owned; an entry that fails the owner check is refused (403) |
 | `/api/v2/index/{locator}` | POST, GET | Append a content address; read the index in append order |
@@ -123,6 +155,8 @@ Every route is protobuf or raw bytes; `/api/v2/health` answers plain `ok`.
 | `/api/v2/b0x/submit` | POST | Append a write to an inbox spool; stored only when the key the inbox address is bound to granted and signed it (403 otherwise) |
 | `/api/v2/b0x/retrieve/{from_seq}` | GET | A spool's entries from a position |
 | `/api/v2/b0x/wait` | POST | Long-poll: held until one of the named spools has an entry at or after the position given for it, or the node's bound passes with none |
+| `/api/v2/b0x/doorbell` | POST | Put up a device's doorbell (`B0xDoorbell`) in place of the one its key had; served only by a node configured to push (`404` otherwise) |
+| `/api/v2/b0x/doorbell/remove` | POST | Take a doorbell down (`B0xDoorbellRemove`); likewise |
 
 ## Source Layout
 
@@ -132,11 +166,12 @@ src/
 ├── lib.rs             # AppState, NodeStorageSet, the served app (build_app)
 ├── set_client.rs      # the client a node reaches one set-mate with, pinned to that set-mate's own CA
 ├── liveness.rs        # transport liveness bounds on connections and request bodies
+├── push.rs            # the one outbound push: FCM and APNs senders
 ├── api/
 │   ├── backup.rs      # each device's one backup slot
 │   ├── cells.rs       # keyed cells and indexes
 │   ├── objects/       # immutable store, ByteCommits and mirror
-│   └── transport/     # b0x spool
+│   └── transport/     # b0x spool and inbox doorbells
 └── db/                # Postgres schema, durable writes, queries
 ```
 
@@ -150,11 +185,22 @@ set-mate to). Seven keys default when absent and are refused when of the wrong
 type: `network.max_connections` (256), `network.max_open_connections` (4096),
 `network.max_open_connections_per_peer` (128), `http.body_limit_bytes`
 (1,048,576), `http.request_timeout_secs` (60), `http.header_read_timeout_secs`
-(10) and `database.max_connections` (the pool's size; it must be more than the
-connections waits on spools may hold). The database connection requires TLS
+(10) and `database.max_connections` (32, the pool's size; it must be more than
+the connections waits on spools may hold). The database connection requires TLS
 unless its URL says
 `sslmode=disable`. It serves TLS only. See `config/production.toml`, and the
 configs `make nodes-up` writes to `.dsm-dev/net/`.
+
+The node also refuses to start on a Postgres server that does not report
+`fsync=on` and `full_page_writes=on`. `--verbose` logs at debug level;
+otherwise `RUST_LOG` sets the level.
+
+Push is optional. `[push.fcm]` (Android) and `[push.apns]` (iPhone) each turn
+on one service; with neither, the node rings no doorbell, answers the doorbell
+routes `404`, and devices keep their waits. A table that is present but
+incomplete, or that names a file the node cannot read, refuses startup. The
+keys are in `config/production.toml` and
+[PUSH_DOORBELL.md](deploy/operator/PUSH_DOORBELL.md).
 
 The database carries an explicit schema version: an empty database is created
 at the version this build serves (5), a database at that version must hold
@@ -165,10 +211,51 @@ is reprovisioned.
 
 ## Build
 
+The node is a member of the repository's Cargo workspace. From the repository
+root:
+
 ```bash
-cd dsm_storage_node
-cargo build --release
+cargo build --release --locked -p dsm_storage_node
 # Binary: target/release/storage_node
+```
+
+Each release also ships the binary for Linux x86_64 with its SHA-256, built by
+the release workflow under the pinned toolchain. For `v0.1.1-beta.5`:
+
+```bash
+curl -fsSLO https://github.com/deterministicstatemachine/dsm/releases/download/v0.1.1-beta.5/dsm_storage_node-0.1.1-beta.5-linux-x86_64
+curl -fsSLO https://github.com/deterministicstatemachine/dsm/releases/download/v0.1.1-beta.5/dsm_storage_node-0.1.1-beta.5-linux-x86_64.sha256
+sha256sum -c dsm_storage_node-0.1.1-beta.5-linux-x86_64.sha256
+```
+
+## Run
+
+A node needs its config, a TLS certificate and key, and a Postgres database:
+
+```bash
+target/release/storage_node --config node.toml
+```
+
+Start it first with no `[storage_set]`. On every start it logs
+`register incarnation for node <id>: <Base32-Crockford>`, the value its own
+database minted on first boot. A set is written into every member's config
+from those values (the two-phase bring-up in `config/production.toml`; the
+cloud scripts below do it). A node in no set serves the storage contract and
+mirrors no set-mate.
+
+The Docker image is built from the repository root with
+`docker build -f dsm_storage_node/Dockerfile.cloud -t dsm-storage-node:latest .`;
+`deploy/docker-compose.node.yml` runs it beside its own PostgreSQL.
+
+## Test
+
+The node's tests need a Postgres database, named by `DSM_TEST_DATABASE_URL`;
+without it they fail rather than skip. They share one database, so they run on
+one thread, as CI runs them:
+
+```bash
+DSM_TEST_DATABASE_URL='postgresql://<user>@127.0.0.1:5432/<db>?sslmode=disable' \
+  cargo test --locked -p dsm_storage_node --release -- --test-threads=1
 ```
 
 ## Cryptographic Stack
@@ -177,7 +264,7 @@ cargo build --release
 | --- | --- | --- |
 | Hashing | BLAKE3-256 | Domain-separated: addresses, running hashes, ByteCommits |
 | Signatures | SPHINCS+ (BLAKE3), verification only | The two write checks every node runs: a cell's owner proof (§6 rule 6) and an inbox write's grant and signature (§8) |
-| Transport | TLS (rustls) | The node's endpoint, and its client to each set-mate |
+| Transport | TLS (rustls) | The node's endpoint, its client to each set-mate, and, when push is configured, its client-certificate connections to Google and Apple |
 
 A storage node holds no protocol key, signs nothing and encrypts nothing. Spool
 payloads reach it already sealed by the sending device (ML-KEM-768 and
@@ -382,12 +469,15 @@ dsm_storage_node/
 ├── deploy/
 │   ├── provision_aws.sh          # Main deploy orchestrator (AWS)
 │   ├── provision_ovh.sh          # The beta fleet on OVHcloud (OpenStack)
+│   ├── provision_gcp.sh, reprovision_gcp.sh, teardown_gcp.sh   # The former GCP set
 │   ├── assemble_storage_set.sh   # Phase 2: collect incarnations, write the set, restart
+│   ├── verify_storage_set_alignment.sh   # Read-only: env config names vs. each node's certificate
 │   ├── generate_node_configs.sh   # Per-node TLS certs + configs (--ca-dir reuses a CA)
 │   ├── push_and_start.sh         # Docker build + push + start
 │   ├── check_nodes.sh            # Health check all nodes
 │   ├── teardown_aws.sh           # Destroy all AWS resources
 │   ├── docker-compose.node.yml   # Per-node compose file
+│   ├── operator/                 # Public-set operators (RUN_A_NODE.md) and push (PUSH_DOORBELL.md)
 │   └── nodes/                    # Generated bundles (gitignored)
 └── terraform/
     ├── aws/                      # 3 region providers + module calls
@@ -423,7 +513,7 @@ sleep 30 && bash deploy/check_nodes.sh <IPs>
 - SSH is key-based only, from the one `allowed_ssh_cidr` block (required, never 0.0.0.0/0)
 - Security groups and firewall rules allow only ports 8080 (API) and 22 (SSH)
 - Node instances carry `prevent_destroy` and keep their disks if deleted; AWS root volumes are encrypted and instance metadata takes IMDSv2 tokens only
-- PostgreSQL is internal-only (Docker bridge network), random 32-char password, written at mode 0600 and never printed
+- PostgreSQL is internal-only (Docker bridge network), with a random password of up to 32 characters, one per deployment, written at mode 0600 and never printed
 - No secrets are committed to the repository
 
 ## License

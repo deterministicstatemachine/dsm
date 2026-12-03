@@ -58,7 +58,14 @@ Your app stays what it is, in the language you already use. It gets its own DSM 
 - [BUILDING_APPS.md](BUILDING_APPS.md): the same path on one page.
 - The [TypeScript](clients/typescript/) and [Python](clients/python/) clients, and the [Connect starter](examples/connect-starter/): a page where you build an app from pieces, with the code under each.
 
-`make app-dev` gives your app its own account on the beta network, funded.
+To start, install DSM's tools from the release (Linux x86-64 and ARM64, macOS Apple silicon and Intel; Windows through WSL2). The script checks every download against the release's `SHA256SUMS` before it unpacks anything:
+
+```bash
+curl -fsSLO https://github.com/deterministicstatemachine/dsm/releases/download/v0.1.1-beta.5/install.sh
+sh install.sh
+```
+
+It installs `dsm-app-host`, `dsm-app`, `dsm-dev-wallet` and `dsm-connect-starter` into `~/.local/bin`, and the two clients' packages under `~/.local/share/dsm/clients`. Then, in your app's folder, `dsm-app up` gives your app its own account on the beta network, funded from the faucet. From a checkout of this repository, `make app-dev` does the same. You need Node.js 20 or later, and Python 3.10 or later for the Python client; no Rust and no protobuf compiler ([Set up your machine](https://deterministicstatemachine.github.io/dsm/setup.html)).
 
 ## Beta testers
 
@@ -69,7 +76,7 @@ The Android wallet is `dsm-wallet-v0.1.1-beta.5.apk` on the [`v0.1.1-beta.5` rel
 3. Enable **Install from unknown sources** if prompted.
 4. Open the file to install, then launch the DSM Wallet.
 
-To check the download, its SHA-256 is `3e7ac0d2e2c2978b5c7c13a5e2884ac9e4c50e151d1a493156ef0ce568d40c21`.
+To check the download, its SHA-256 is `28c7935845528bcf1a4f8ee867b43941a94a8553d8ab1502d08d1b9cf32182fe`.
 
 CI publishes the storage-node binary, the app-host binaries, the frontend bundle, and the SBOM; the APK is signed and uploaded by the maintainer.
 
@@ -113,6 +120,7 @@ dsm/
 ├── clients/            TypeScript and Python clients for an app's own DSM account
 ├── examples/connect-starter/   the Connect starter: build an app from pieces, with the code under each
 ├── guide/              the developer guide (mdBook), published at deterministicstatemachine.github.io/dsm
+├── research/leanvm/    leanVM fork with a BLAKE3 instruction and the vault step, for per-trade vault proofs (SoFi Amendment S36); its own workspace, which core depends on by path
 ├── crates/
 │   ├── dsm-app-host/             an app's own DSM account: the Connect relay a wallet reaches, and a local protobuf ingress   (member)
 │   ├── dsm-dev-net/              a developer's own storage set on one machine   (member)
@@ -130,6 +138,7 @@ dsm/
 │   └── hardware/offline-anchor/  the appliance's assembly blueprint: wiring, enclosure, 3D-printed case
 ├── tools/vertical_validation/    implementation traces, adversarial runs, KATs, formal report   (member)
 ├── tools/requirement_map/        the call graph and the seals that lock each requirement finding to it   (member)
+├── tools/storage_economics/      an offline commercial retention budget for storage operators; it enters no protocol decision, checked in CI
 ├── tla/                TLA+ specs and TLC configs
 ├── lean4/              Lean 4 proofs
 ├── proto/              dsm_app.proto, the only wire format
@@ -158,12 +167,14 @@ SoFi is an AMM market that runs on the participants' own devices. A liquidity pr
 1. `token.create` registers a token under a policy and adopts it for the creator; creation charges a fee in ERA (the builtin asset), read from `tokens.getFeeSchedule`. The supply entered at creation is the whole supply: nothing is minted afterwards. `token.burn` removes supply. `token.adoptionQr` and `tokens.addByAnchor` let another device adopt the token, and an adoption is permanent. **Adoption precedes receipt** is the rule the whole surface follows: a device is never credited a token it has not adopted.
 2. `faucet.claim` credits 100 ERA to a fresh account so it can pay fees.
 3. `sofi.createVault` creates a vault over two tokens with its reserves and its fee. Both reserves leave the owner's balances in one step. `sofi.vaults` lists the owner's vaults with their live reserves, fee, generation and status.
-4. `sofi.findRoute` finds the routes for a pair among the vaults the fleet holds and prices each at its vaults' current heads. A vault whose head cannot be established is left out, and the search says it was partial.
+4. `sofi.findRoute` finds the routes for a pair among the vaults the fleet holds. It ranks each candidate vault by its newest proof record, then walks to their heads and prices only the vaults of the route it tries (SoFi Amendment S37). A vault whose head cannot be established is left out, and the search says it was partial.
 5. `sofi.trade` and `sofi.route` carry a trade out through the vaults it names, in hop order, at most two hops (`ROUTE_MAX_LEGS`).
 6. `sofi.resolve` finishes this device's pending trade from what storage holds, and may be repeated. `sofi.relay` lets another device carry a trader's pending trade forward; it needs nothing from the trader.
 7. `sofi.close` is the owner's full close: both reserves return to the owner and the vault is retired.
 
 **Escrow vaults** (`escrow.*`, SoFi Amendment S21). An amount is locked under named outcomes, each naming who decides it and whom it pays. Once an outcome is decided, the vault is released by that verdict. A computed escrow is decided by a pinned program over a signed transcript instead of by signers; Wildstate's staked arena match is settled this way.
+
+Every trade also leaves its vault's state and a proof of the vault step (SoFi Amendment S36), proved on the trader's phone with the leanVM fork in [research/leanvm/](research/leanvm/); the [CHANGELOG](CHANGELOG.md)'s 0.1.1-beta.5 entry says what a reader of a vault checks.
 
 The objects a trade writes and the predicates Core checks before it accepts one are in [specs/SoFi_Settlement_Specification.md](specs/SoFi_Settlement_Specification.md).
 
@@ -292,7 +303,7 @@ On Windows use `.\scripts\dev.ps1` for the Rust workspace and frontend, and WSL2
 | Workflow | macOS | Linux | Windows |
 |---|---|---|---|
 | Rust core / SDK | yes | yes | yes |
-| Frontend | yes | yes | yes (Node.js 20+) |
+| Frontend | yes | yes | yes (Node.js 24, as `.nvmrc` pins) |
 | Local storage node | yes | yes | yes (PostgreSQL) |
 | Android APK build / install | yes | yes | WSL2 |
 | Anchor firmware (`crates/dsm-anchor-secure-monitor` + `crates/dsm-anchor-nonsecure-app`, TrustZone images) | yes | yes | WSL2 |
@@ -305,15 +316,15 @@ cargo test --locked --workspace --exclude dsm_storage_node --release -- --nocapt
 
 It runs in `--release` because the shipped profile is what is gated and the crypto property tests scale their case counts up outside debug. `cargo test --lib` is not a board: it never compiles the integration suites. Locally, run the targeted suites for the module you changed, mutation-test any gate you touched, and let CI run the rest.
 
-**CI shape.** A pull request runs only the layers its change touches: [ci/select_layers.py](ci/select_layers.py) maps each changed file through [ci/layers.toml](ci/layers.toml). A change to CI itself, or to a path the map does not know, runs everything; Markdown alone runs no layer. The jobs: `Rust gates` (fmt, clippy, the safety scan), `Rust tests` for `dsm` and `workspace-rest`, the `dsm_sdk` suite in eight shards, `Storage Node (Postgres)`, `Developer path` (an app on DSM, end to end), `Frontend`, `Android Unit Tests`, `Android Instrumented Tests`, `Embedded` (the firmware crates), `Lean 4 proofs`, `SBOM` and `Docker`; `Real-code guard`, `Acceptance lock` and `SPDX headers` run every time. A push to `main` runs the layers its own diff touches, never the whole set. `Conformance evidence` and `Formal Validation` run when CI is started by hand, and a release runs the board. CodeQL runs on every push and pull request; the guide is checked and published by its own workflow; Coverage and the code map run by hand. Workflows: [.github/workflows/](.github/workflows/).
+**CI shape.** A pull request runs only the layers its change touches: [ci/select_layers.py](ci/select_layers.py) maps each changed file through [ci/layers.toml](ci/layers.toml). A change to CI itself, or to a path the map does not know, runs everything; Markdown alone runs no layer. The jobs: `Rust gates` (fmt, clippy, the safety scan), `Rust tests` for `dsm` and `workspace-rest`, the `dsm_sdk` suite in up to eight shards, `Storage Node (Postgres)`, `Developer path` (an app on DSM, end to end), `Frontend`, `Android Unit Tests`, `Phone anchor glue`, `Android Instrumented Tests`, `Embedded` (the firmware crates), `Lean 4 proofs`, `SBOM` and `Docker`; `Real-code guard`, `Acceptance lock`, `SPDX headers` and `Commercial retention accounting` run every time. A push to `main` runs the layers its own diff touches, never the whole set. `Conformance evidence` and `Formal Validation` run when CI is started by hand, and a release runs the board. CodeQL runs on every push and pull request; the guide is checked and published by its own workflow; Coverage and the code map run by hand. Workflows: [.github/workflows/](.github/workflows/).
 
 **Repository rules.** One branch, one topic, descriptive names (`fix/`, `feat/`, `docs/`, `chore/`). No `TODO` markers. No legacy fallbacks beside new code. Every security gate ships with a mutation test that turns a named test red when the gate is removed. See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md) for reporting vulnerabilities privately.
 
 ## Documentation index
 
 - [The developer guide](https://deterministicstatemachine.github.io/dsm/) — plug your app into DSM, page by page, with screenshots and copy-paste commands; source in [guide/](guide/)
-- [Apps plugged into DSM](https://github.com/orgs/Irrefutable-Labs/repositories) — Wildstate, OpenBoxes for DSM, CBFpy for DSM
-- Where the code lives — core [dsm/src/](dsm_client/deterministic_state_machine/dsm/src/) (`core`, `bilateral`, `dlv`, `economic`, `ccb`, `vault`, `bitcoin`, `emissions`, `crypto`), SDK routes [dsm_sdk/src/handlers/](dsm_client/deterministic_state_machine/dsm_sdk/src/handlers/), storage node [dsm_storage_node/](dsm_storage_node/), appliance [crates/](crates/), Android [dsm_client/android/](dsm_client/android/), frontend [dsm_client/frontend/](dsm_client/frontend/)
+- [Apps plugged into DSM](https://deterministicstatemachine.github.io/dsm/apps.html) — Wildstate, OpenBoxes for DSM, CBFpy for DSM, Sennite: Factions; their code is in [Irrefutable Labs' repositories](https://github.com/orgs/Irrefutable-Labs/repositories)
+- Where the code lives — core [dsm/src/](dsm_client/deterministic_state_machine/dsm/src/) (`core`, `bilateral`, `sofi`, `dlv`, `economic`, `ccb`, `vault`, `bitcoin`, `emissions`, `crypto`), SDK routes [dsm_sdk/src/handlers/](dsm_client/deterministic_state_machine/dsm_sdk/src/handlers/), storage node [dsm_storage_node/](dsm_storage_node/), appliance [crates/](crates/), Android [dsm_client/android/](dsm_client/android/), frontend [dsm_client/frontend/](dsm_client/frontend/)
 - [Bench proofs](docs/bench-proofs/) — the silicon proof log
 - [Quickstart](QUICKSTART.md), [Plug your app into DSM](BUILDING_APPS.md), [Beta roadmap](BETA_ROADMAP.md), [Contributing](CONTRIBUTING.md), [Code of Conduct](CODE_OF_CONDUCT.md), [Security](SECURITY.md), [Support](SUPPORT.md), [Changelog](CHANGELOG.md)
 - [Proto schema](proto/dsm_app.proto) — the wire format

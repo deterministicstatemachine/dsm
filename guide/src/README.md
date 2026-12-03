@@ -48,9 +48,9 @@ if (paid.fact === "received") {
 }
 ```
 
-Each page ends with all of its commands as one script, and [Write it into your app](clients.md) has the whole app as one program, in JavaScript and in Python, to copy and run.
+[Your app's own DSM account](account.md), [Make an offer, connect a wallet](connect.md), [Ask the wallet for things](requests.md) and [Shops, matches and contacts](advanced.md) each end with all of their commands as one script, and [Write it into your app](clients.md) has the whole app as one program, in JavaScript and in Python, to copy and run.
 
-Apps already plugged into DSM, a game, a warehouse system and a prototype AI with a body, are on [Apps plugged into DSM](apps.md), with screenshots of each.
+Apps already plugged into DSM, two demo games, a warehouse system and a prototype AI with a body, are on [Apps plugged into DSM](apps.md), with screenshots of each.
 
 ## What DSM is, for an app builder
 
@@ -113,6 +113,7 @@ What this replaces, in cost: a hardware key per user and its replacements, SMS c
 ## What you need
 
 - macOS or Linux. On Windows, use WSL2.
+- Node.js 20 or later, Python 3.10 or later if you use the Python client, and `curl`. DSM's own tools come prebuilt from a release.
 - Outbound HTTPS. Nothing of the network runs on your machine: your app's account joins the beta network, the hosted storage set every wallet ships configured for.
 - No PostgreSQL and no storage node. You need those only if you later run [a storage set of your own](own-storage-set.md).
 
