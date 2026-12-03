@@ -66,6 +66,96 @@ where
     }
 }
 
+/// The most calls left running after their caller went away
+/// ([`run_as_task_unless`]) at once. Past it, no new call is taken until
+/// some end: a caller that leaves cannot pile up work without bound.
+pub const LEFT_RUNNING_AT_MOST: usize = 64;
+
+static LEFT_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many calls left running after their caller went away are running now.
+pub fn left_running() -> usize {
+    LEFT_RUNNING.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Where a call stands, for the count of calls left running.
+const RUNNING: u8 = 0;
+const LEFT: u8 = 1;
+const DONE: u8 = 2;
+
+/// Marks a call done when it is dropped, and takes it off the count of left
+/// calls where its caller had left it.
+struct Ends(std::sync::Arc<std::sync::atomic::AtomicU8>);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        if self.0.swap(DONE, Ordering::SeqCst) == LEFT {
+            LEFT_RUNNING.fetch_sub(1, Ordering::SeqCst);
+            // How a call no caller waits for ended, said where it can be seen.
+            if std::thread::panicking() {
+                log::error!("[runtime] a call its caller left ended in a panic");
+            } else {
+                log::info!("[runtime] a call its caller left ran on to its end");
+            }
+        }
+    }
+}
+
+/// [`run_as_task`], waited for only until `gone` (the caller went away)
+/// comes first. Then this thread stops waiting and the call is left to run
+/// on to its own end as the task it is: it is never cut off part way, so a
+/// call that changes state either completes or never began. Its reads are
+/// bounded by their own timeouts. While [`LEFT_RUNNING_AT_MOST`] left calls
+/// are still running, a new call is refused before it starts.
+pub fn run_as_task_unless<F, G>(future: F, gone: G) -> Result<F::Output, String>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+    G: std::future::Future<Output = ()>,
+{
+    use std::sync::atomic::{AtomicU8, Ordering};
+    if left_running() >= LEFT_RUNNING_AT_MOST {
+        return Err(format!(
+            "{} calls whose callers went away are still running; try again shortly",
+            left_running()
+        ));
+    }
+    let state = std::sync::Arc::new(AtomicU8::new(RUNNING));
+    let ends = state.clone();
+    let runtime = get_runtime();
+    let task = runtime.spawn(async move {
+        // However the call ends (its output, a panic, the runtime shutting
+        // down), a call its caller left is then taken off the count.
+        let _ends = Ends(ends);
+        future.await
+    });
+    let gone = std::pin::pin!(gone);
+    match runtime.block_on(futures::future::select(task, gone)) {
+        futures::future::Either::Left((Ok(output), _)) => Ok(output),
+        futures::future::Either::Left((Err(failure), _)) if failure.is_panic() => {
+            std::panic::resume_unwind(failure.into_panic())
+        }
+        futures::future::Either::Left((Err(failure), _)) => {
+            Err(format!("the SDK runtime cancelled the task: {failure}"))
+        }
+        futures::future::Either::Right(((), _running_on)) => {
+            // Counted before it is marked left, so the call's own
+            // decrement, whenever it comes, follows this increment; where
+            // the call ended first, the count is put back here.
+            LEFT_RUNNING.fetch_add(1, Ordering::SeqCst);
+            if let Err(ended) =
+                state.compare_exchange(RUNNING, LEFT, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                LEFT_RUNNING.fetch_sub(1, Ordering::SeqCst);
+                log::debug!("a call ended as its caller went away (state {ended})");
+            }
+            // Dropping the handle leaves the task running.
+            Err("the caller went away; the call runs on to its end".to_string())
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "runtime_tests.rs"]
 mod tests;
