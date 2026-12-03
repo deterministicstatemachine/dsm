@@ -1184,7 +1184,7 @@ dependencies = [
  "pbkdf2",
  "proptest",
  "prost 0.14.6",
- "prost-build 0.14.4",
+ "prost-build 0.14.6",
  "prost-types 0.14.6",
  "protoc-bin-vendored",
  "quickcheck",
@@ -1216,7 +1216,7 @@ dependencies = [
  "dsm-sphincs",
  "ed25519-dalek",
  "prost 0.14.6",
- "prost-build 0.14.4",
+ "prost-build 0.14.6",
  "protoc-bin-vendored",
 ]
 
@@ -1346,7 +1346,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "proptest",
  "prost 0.14.6",
- "prost-build 0.14.4",
+ "prost-build 0.14.6",
  "prost-types 0.14.6",
  "protoc-bin-vendored",
  "quickcheck",
@@ -3143,6 +3143,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "prettyplease"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bfe0f4c752e450fc2faf62654f1c134747922825d5b04ca717b8874f41a40c0"
+dependencies = [
+ "proc-macro2",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "proc-macro-crate"
 version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3212,7 +3222,7 @@ dependencies = [
  "multimap",
  "once_cell",
  "petgraph 0.7.1",
- "prettyplease",
+ "prettyplease 0.2.37",
  "prost 0.13.5",
  "prost-types 0.13.5",
  "regex",
@@ -3222,20 +3232,20 @@ dependencies = [
 
 [[package]]
 name = "prost-build"
-version = "0.14.4"
+version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03da047801ff44bb6a4d407d4860c05fd70bb81714e6b2f3812603d5b145b042"
+checksum = "b6e4d69d0fa3e7f6f9cf6b53a0e83e4fc99ba3586f65ce166cff30bd13bb4ad2"
 dependencies = [
  "heck",
  "itertools",
  "log",
  "multimap",
  "petgraph 0.8.3",
- "prettyplease",
+ "prettyplease 0.3.0",
  "prost 0.14.6",
  "prost-types 0.14.6",
  "regex",
- "syn 2.0.117",
+ "syn 3.0.10",
  "tempfile",
 ]
 
@@ -4666,7 +4676,7 @@ version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eac6f67be712d12f0b41328db3137e0d0757645d8904b4cb7d51cd9c2279e847"
 dependencies = [
- "prettyplease",
+ "prettyplease 0.2.37",
  "proc-macro2",
  "prost-build 0.13.5",
  "prost-types 0.13.5",
