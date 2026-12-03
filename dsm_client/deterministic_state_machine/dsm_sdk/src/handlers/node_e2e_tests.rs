@@ -4664,6 +4664,82 @@ async fn a_vault_keeps_the_name_its_owner_gave_it() {
     );
 }
 
+/// A quote needs no setup (`SofiFindRouteRequest`): a device is quoted a
+/// token it never adopted, both ways, and still is once a token it holds
+/// takes the same ticker, so that it could never adopt the other. The token's
+/// decimals come from its published policy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_quote_needs_no_adoption_even_when_its_ticker_is_taken() {
+    let p = Pair::boot(500, 200).await;
+    let era = era();
+    let tkn = create_token(&p.a, "TKN", 1_000_000).await;
+    create_vault(&p.a, (era, 50), (tkn, 5_000)).await;
+    let quote = |sold: [u8; 32], received: [u8; 32], entered: String| {
+        let p = &p;
+        async move {
+            let r = invoke(
+                &p.b,
+                "sofi.findRoute",
+                args(&generated::SofiFindRouteRequest {
+                    token_in_policy_commit: sold.to_vec(),
+                    token_out_policy_commit: received.to_vec(),
+                    amount_in_entered: entered,
+                }),
+            )
+            .await;
+            assert!(r.success, "sofi.findRoute: {:?}", r.error_message);
+            match payload(&r) {
+                Payload::SofiFindRouteResponse(r) => r,
+                other => panic!("sofi.findRoute answered {other:?}"),
+            }
+        }
+    };
+    let both_ways = || async {
+        let bought = quote(era, tkn, entered(&p.b, &era, 1)).await;
+        assert_eq!(bought.hops.len(), 1, "one vault, ERA for TKN");
+        assert!(bought.amount_out > 0);
+        assert_eq!(bought.amount_out_display, bought.amount_out.to_string());
+        assert_eq!(
+            bought.hops[0].amount_out_display,
+            bought.amount_out.to_string()
+        );
+        // 1,000 TKN into 5,000 TKN and 50 ERA base units comes out as 8.
+        let sold = quote(tkn, era, "1000".into()).await;
+        assert_eq!(sold.hops.len(), 1, "one vault, TKN for ERA");
+        assert_eq!(
+            sold.amount_in, 1_000,
+            "1000 TKN, read at the policy's 0 decimals"
+        );
+        assert_eq!(
+            sold.amount_out_display,
+            entered(&p.b, &era, sold.amount_out)
+        );
+    };
+
+    both_ways().await;
+
+    create_token(&p.b, "TKN", 1_000).await;
+    p.b.enter();
+    let refused =
+        p.b.router()
+            .invoke(crate::bridge::AppInvoke {
+                method: "tokens.addByAnchor".to_string(),
+                args: crate::util::text_id::encode_base32_crockford(&tkn).into_bytes(),
+            })
+            .await;
+    assert!(
+        !refused.success,
+        "b holds its own TKN, so a's cannot be adopted"
+    );
+    let why = refused.error_message.expect("a refusal says why");
+    assert!(
+        why.contains("TICKER_CONFLICT"),
+        "refused for its ticker: {why}"
+    );
+    both_ways().await;
+}
+
 /// Five equal vaults of one pair (owner direction, 2026-10-07): a small
 /// trade takes one vault alone — a split is within the routing tolerance —
 /// and the same trader is quoted the same vault again; a large trade, which a
