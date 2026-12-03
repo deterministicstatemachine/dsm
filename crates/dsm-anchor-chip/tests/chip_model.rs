@@ -11,7 +11,7 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anchor_chip::bring_up::{BringUpFailure, Measurement, ENROLL_H0};
-use anchor_chip::session::{Unfit, CHIP_KEY_SLOT};
+use anchor_chip::session::{SessionX25519, Unfit, CHIP_KEY_SLOT};
 use anchor_core::accept::verify_cert_frontier_and_sigs;
 use anchor_core::hash::{h, kdf};
 use anchor_core::proto::pb;
@@ -25,7 +25,7 @@ use support::{
     Served, SEALED,
 };
 use tropic01::keys::{SH0PRIV_PROD0, SH0PUB_PROD0};
-use tropic01::{ActiveSession, EccCurve, Error as Fault, MCounterIndex, Tropic01, X25519Dalek};
+use tropic01::{ActiveSession, EccCurve, Error as Fault, MCounterIndex, Tropic01};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 const RECIPIENT: [u8; 32] = [0x44; 32];
@@ -106,7 +106,7 @@ fn own_session(model: &ModelServer) -> Tropic01<ModelSpi, ModelCsn, ActiveSessio
     let own = own_pairing_key(&mut chip);
     let eh = ephemeral();
     match chip.session_start(
-        &X25519Dalek,
+        &SessionX25519,
         PublicKey::from(&own),
         own,
         PublicKey::from(&eh),
@@ -122,7 +122,7 @@ fn factory_session(model: &ModelServer) -> Tropic01<ModelSpi, ModelCsn, ActiveSe
     let chip = model.power_cycle();
     let eh = ephemeral();
     match chip.session_start(
-        &X25519Dalek,
+        &SessionX25519,
         PublicKey::from(SH0PUB_PROD0),
         StaticSecret::from(SH0PRIV_PROD0),
         PublicKey::from(&eh),
@@ -140,7 +140,7 @@ fn assert_birth_closed(model: &ModelServer) {
     let chip = model.power_cycle();
     let eh = ephemeral();
     match chip.session_start(
-        &X25519Dalek,
+        &SessionX25519,
         PublicKey::from(SH0PUB_PROD0),
         StaticSecret::from(SH0PRIV_PROD0),
         PublicKey::from(&eh),

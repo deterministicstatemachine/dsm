@@ -159,7 +159,18 @@ fn work(queue: &Mutex<mpsc::Receiver<Job>>, record: &Mutex<Option<Arc<Record>>>)
         };
         let before = Snapshot::take();
         let label = job.call.label.clone();
-        let response = dsm_sdk::ingress::dispatch_ingress(job.call.request.clone());
+        let mut reply = job.reply;
+        // A caller whose connection drops stops being waited for: this
+        // worker goes back to the queue, and the call runs on to its end on
+        // the SDK's runtime, never cut off part way. A recorded call is
+        // always waited for, so its record holds what it did.
+        let response = {
+            let gone: dsm_sdk::ingress::Gone<'_> = match &label {
+                Some(_) => None,
+                None => Some(Box::pin(reply.closed())),
+            };
+            dsm_sdk::ingress::dispatch_ingress_unless(job.call.request.clone(), gone)
+        };
         if let Some(label) = label {
             let after = Snapshot::take();
             match record.lock() {
@@ -173,7 +184,7 @@ fn work(queue: &Mutex<mpsc::Receiver<Job>>, record: &Mutex<Option<Arc<Record>>>)
         }
         // A caller that left (its connection dropped) is owed nothing more:
         // what the call did is in the record above.
-        if let Err(undelivered) = job.reply.send(Done { response }) {
+        if let Err(undelivered) = reply.send(Done { response }) {
             log::info!(
                 "[host] a caller left before its answer ({} bytes)",
                 undelivered.response.encoded_len()

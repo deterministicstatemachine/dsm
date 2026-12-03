@@ -9,7 +9,10 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::{get_runtime, run_as_task, run_as_task_on, wait_on};
+use super::{
+    get_runtime, left_running, run_as_task, run_as_task_on, run_as_task_unless, wait_on,
+    LEFT_RUNNING_AT_MOST,
+};
 
 /// The wedge's shape: `a` waits for `lock`, which another thread releases
 /// 50 ms in; `b` is a synchronous read of 300 ms made the way `read` makes
@@ -127,4 +130,149 @@ fn a_panic_in_a_task_is_raised_where_it_was_awaited() {
     let never: Result<(), String> =
         run_as_task_on(get_runtime().handle(), async { panic!("inside the task") });
     never.expect("a task that panics gives back nothing");
+}
+
+/// Wait until `count` reaches `wanted`, for at most `within`.
+fn until(
+    within: Duration,
+    what: &str,
+    wanted: usize,
+    count: impl Fn() -> usize,
+) -> Result<(), String> {
+    let started = std::time::Instant::now();
+    loop {
+        let now = count();
+        if now == wanted {
+            return Ok(());
+        }
+        if started.elapsed() > within {
+            return Err(format!("{what}: {now}, not {wanted}, after {within:?}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The calls this module leaves are counted from what was running before.
+static LEFT_CALLS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+fn a_call_whose_caller_goes_away_is_left_to_run_on_to_its_end() {
+    let _alone = LEFT_CALLS.lock().expect("one test of left calls at a time");
+    let before = left_running();
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let ended = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ends = ended.clone();
+    let call = async move {
+        released.await.expect("the test releases it");
+        ends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    };
+    // Made where it is waited on, inside the runtime.
+    let gone = async { tokio::time::sleep(Duration::from_millis(50)).await };
+    let answered = run_as_task_unless(call, gone);
+    assert_eq!(
+        answered,
+        Err("the caller went away; the call runs on to its end".to_string())
+    );
+    assert_eq!(
+        left_running(),
+        before + 1,
+        "a left call is counted while it runs"
+    );
+    assert_eq!(
+        ended.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "it was not cut off, and has not ended yet"
+    );
+    release
+        .send(())
+        .expect("the call is still there to release");
+    assert_eq!(
+        until(Duration::from_secs(5), "ended", 1, || ended
+            .load(std::sync::atomic::Ordering::SeqCst)),
+        Ok(()),
+        "it runs on to its end"
+    );
+    assert_eq!(
+        until(Duration::from_secs(5), "left running", before, left_running),
+        Ok(()),
+        "and is no longer counted once it ends"
+    );
+}
+
+#[test]
+fn a_call_that_ends_before_its_caller_goes_answers_and_is_not_counted() {
+    let _alone = LEFT_CALLS.lock().expect("one test of left calls at a time");
+    let before = left_running();
+    let never = std::future::pending::<()>();
+    assert_eq!(run_as_task_unless(async { 8 }, never), Ok(8));
+    assert_eq!(left_running(), before);
+}
+
+#[test]
+fn past_the_most_left_calls_a_new_call_is_refused_before_it_starts() {
+    let _alone = LEFT_CALLS.lock().expect("one test of left calls at a time");
+    let before = left_running();
+    let mut releases = Vec::new();
+    while left_running() < LEFT_RUNNING_AT_MOST {
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        releases.push(release);
+        let left = run_as_task_unless(
+            async move { released.await.expect("released") },
+            std::future::ready(()),
+        );
+        assert_eq!(
+            left,
+            Err("the caller went away; the call runs on to its end".to_string())
+        );
+    }
+    let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let starts = started.clone();
+    let refused = run_as_task_unless(
+        async move {
+            starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        },
+        std::future::pending(),
+    );
+    assert_eq!(
+        refused,
+        Err(format!("{LEFT_RUNNING_AT_MOST} calls whose callers went away are still running; try again shortly"))
+    );
+    assert_eq!(
+        started.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a refused call never starts"
+    );
+    for release in releases {
+        release.send(()).expect("still running");
+    }
+    assert_eq!(
+        until(Duration::from_secs(5), "left running", before, left_running),
+        Ok(()),
+        "each left call comes off the count as it ends"
+    );
+}
+
+#[test]
+fn a_left_call_that_panics_still_comes_off_the_count() {
+    let _alone = LEFT_CALLS.lock().expect("one test of left calls at a time");
+    let before = left_running();
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let left = run_as_task_unless(
+        async move {
+            released.await.expect("released");
+            panic!("a left call that panics");
+        },
+        std::future::ready(()),
+    );
+    assert_eq!(
+        left,
+        Err("the caller went away; the call runs on to its end".to_string())
+    );
+    assert_eq!(left_running(), before + 1);
+    release.send(()).expect("still running");
+    assert_eq!(
+        until(Duration::from_secs(5), "left running", before, left_running),
+        Ok(()),
+        "a panic ends it, and it comes off the count"
+    );
 }

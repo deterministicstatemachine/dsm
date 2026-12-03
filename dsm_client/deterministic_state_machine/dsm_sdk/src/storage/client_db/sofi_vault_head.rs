@@ -44,7 +44,7 @@ use dsm::sofi::resolve::{Contradicted, ReplacedRecord};
 use dsm::sofi::validation::VaultPostState;
 use dsm::sofi::wire::{VaultFrontierWitnessV1, VaultStateLeaf};
 
-use super::get_connection;
+use super::{column_32, get_connection};
 
 type D32 = [u8; 32];
 
@@ -574,6 +574,61 @@ pub fn record_proven(
     write(&tx, vault_id, generation, root, None, &leaves)?;
     tx.commit()?;
     Ok(replaced)
+}
+
+/// Keep that this device owes the proof record of `post`, through the
+/// caller's transaction: the admit that commits the trade which made it
+/// (SoFi Amendment S36, "Who proves"), so the position and what it owes are
+/// kept together or not at all. A close or a release has no record and is
+/// not owed.
+pub fn owe_proof_with_conn(tx: &Transaction<'_>, post: &VaultPostState) -> Result<()> {
+    let Some(..) = post.proof_witness() else {
+        return Ok(());
+    };
+    let generation = i64::try_from(post.generation())
+        .map_err(|e| anyhow!("generation {}: {e}", post.generation()))?;
+    tx.execute(
+        "INSERT OR IGNORE INTO sofi_vault_proof_owed(vault_id, generation) VALUES (?1, ?2)",
+        params![post.vault_id().as_slice(), generation],
+    )?;
+    Ok(())
+}
+
+/// `vault_id`'s records up to `generation` are published: nothing at or
+/// below it is owed any longer.
+pub fn proofs_published(vault_id: &D32, generation: u64) -> Result<()> {
+    let generation =
+        i64::try_from(generation).map_err(|e| anyhow!("generation {generation}: {e}"))?;
+    let binding = get_connection()?;
+    let conn = binding
+        .lock()
+        .map_err(|e| anyhow!("the vault head store: {e}"))?;
+    conn.execute(
+        "DELETE FROM sofi_vault_proof_owed WHERE vault_id = ?1 AND generation <= ?2",
+        params![vault_id.as_slice(), generation],
+    )?;
+    Ok(())
+}
+
+/// Every vault this device still owes a proof record of, with the newest
+/// generation it owes there.
+pub fn proofs_owed() -> Result<Vec<(D32, u64)>> {
+    let binding = get_connection()?;
+    let conn = binding
+        .lock()
+        .map_err(|e| anyhow!("the vault head store: {e}"))?;
+    let mut query = conn.prepare(
+        "SELECT vault_id, max(generation) FROM sofi_vault_proof_owed GROUP BY vault_id ORDER BY vault_id",
+    )?;
+    let rows = query.query_map([], |r| Ok((column_32(r, 0)?, r.get::<_, i64>(1)?)))?;
+    let mut owed = Vec::new();
+    for row in rows {
+        let (vault_id, generation) = row?;
+        let generation =
+            u64::try_from(generation).map_err(|e| anyhow!("owed generation {generation}: {e}"))?;
+        owed.push((vault_id, generation));
+    }
+    Ok(owed)
 }
 
 /// The highest generation this verifier established for `vault_id`.

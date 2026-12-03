@@ -505,6 +505,13 @@ impl CoreSDK {
                 {
                     log::warn!("[sofi admit] {replaced}");
                 }
+                // Each is this device's trade, and its record is owed from the
+                // commit that makes it (SoFi Amendment S36): a crash leaves
+                // both or neither.
+                crate::storage::client_db::sofi_vault_head::owe_proof_with_conn(&tx, post)
+                    .map_err(|e| {
+                        DsmError::storage(format!("admit owed proof: {e}"), None::<std::io::Error>)
+                    })?;
             }
             crate::storage::client_db::economic_admission::clear_pending_admission_with_conn(
                 &tx, &devid,

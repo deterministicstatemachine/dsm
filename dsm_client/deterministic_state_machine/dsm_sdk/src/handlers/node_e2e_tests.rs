@@ -984,7 +984,7 @@ pub(super) async fn realized_through(d: &TestDevice, route: &str, request: Vec<u
 
 /// B trades `amount_in` ERA in the market and the position resolves
 /// Realized. The position.
-async fn realized_trade(p: &Pair, m: &Market, amount_in: u64) -> u64 {
+pub(super) async fn realized_trade(p: &Pair, m: &Market, amount_in: u64) -> u64 {
     realized_through(&p.b, "sofi.trade", args(&trade_request(p, m, amount_in))).await
 }
 
@@ -1211,13 +1211,22 @@ async fn a_fulfillment_prepared_and_published_is_completed_never_signed_again() 
             amount_in: 10,
             min_amount_out: 1,
         };
+        // As `trade` does: the earlier trade's record is published first
+        // (SoFi Amendment S36).
+        crate::sdk::sofi_flow::wait_for_owed(core, &set)
+            .await
+            .expect("the earlier trade's record is published");
         let draft = draft_trade(core, &set, &intent, &standing, &verifying.verifier())
             .await
             .expect("a draft");
-        let Prepared::Published(prepared) = prepare_fulfillment(&set, &verifying, draft)
-            .await
-            .expect("prepared")
-        else {
+        let Prepared::Published(prepared) = prepare_fulfillment(
+            &set,
+            &verifying,
+            draft,
+            &crate::sdk::vault_proof_io::PositionTurn::take().await,
+        )
+        .await
+        .expect("prepared") else {
             panic!("the vault moved under a test that trades alone");
         };
         derive::fulfillment_id(&prepared.fulfillment().expect("its fulfillment").body)
@@ -5500,6 +5509,237 @@ async fn proven_generations(d: &TestDevice, vault_id: &[u8; 32]) -> Vec<u64> {
     proven
 }
 
+/// SoFi Amendment S36, "Who proves", across a restart: the trader proves
+/// its trade's generation, and before its next trade waits for its earlier
+/// trades' records. B trades in the market; every member refuses the record
+/// while it is proven, so it is not published. While it cannot be, B's next
+/// trade is refused for it. The process ends: nothing it proved, started or
+/// established is kept in memory. B's next trade, in another vault, proves
+/// the record first, from the walk of the vault it is owed in, and nothing is
+/// owed after. Owing it again once it is published publishes nothing more,
+/// and publishing its bytes again changes nothing. A closes the other vault:
+/// a close has no record, and A owes none.
+///
+/// MUTATION CONTROLS: a trade that does not prove what this device owes
+/// (`prove_owed` not called from `trade`) leaves the record unpublished; a
+/// trade that waits for what is owed neither before anything is written
+/// (`wait_for_owed`) nor under the trade gate before its fulfillment is frozen
+/// (`prepare_fulfillment`) is not refused for it; either turns this red. The
+/// wait under the gate alone still refuses it, before anything is frozen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_record_its_trader_never_published_is_proven_before_its_next_trade_after_a_restart() {
+    let p = Pair::boot(500, 200).await;
+    let m = open_market(&p).await;
+    let other = {
+        let tkb = create_token(&p.a, "TKB", 10_000).await;
+        let vault_id = create_vault(&p.a, (m.era, 100), (tkb, 1_000)).await;
+        adopt(&p.b, &tkb).await;
+        set_up(&p.b, &vault_id).await;
+        Market {
+            vault_id,
+            era: m.era,
+            tkn: tkb,
+        }
+    };
+    let members: Vec<String> = p
+        .nodes
+        .nodes
+        .iter()
+        .map(|node| node.member_id.clone())
+        .collect();
+    realized_trade(&p, &m, 5).await;
+    p.nodes.refuse_object_writes(&members).await;
+    crate::sdk::vault_proof_io::settled()
+        .await
+        .expect("the proof ends, its record refused");
+    p.nodes.accept_object_writes(&members).await;
+    assert_eq!(
+        proven_generations(&p.b, &m.vault_id).await,
+        Vec::<u64>::new(),
+        "no member took the trade's record"
+    );
+    p.b.enter();
+    assert_eq!(
+        crate::sdk::vault_proof_io::owed()
+            .expect("the proofs owed")
+            .len(),
+        1,
+        "B owes the record of its trade"
+    );
+    // While no member takes it, B's next trade waits for it: refused. Only the
+    // record is refused, so the trade's own writes are not what stops it.
+    p.nodes
+        .refuse_object_writes_under(
+            &members,
+            dsm::common::domain_tags::TAG_DSM_SOFI_VAULT_PROOF_RECORD.source_bytes(),
+        )
+        .await;
+    let r = invoke(&p.b, "sofi.trade", args(&trade_request(&p, &other, 5))).await;
+    p.nodes.accept_object_writes(&members).await;
+    let Some(why) = r.error_message.clone() else {
+        panic!("B's trade is refused while its earlier record is owed: {r:?}");
+    };
+    assert!(
+        why.contains("SoFi Amendment S36"),
+        "refused for the record it owes: {why}"
+    );
+    // The process ends.
+    crate::sdk::final_reads::forget_everything();
+    crate::sdk::vault_proof_io::forget_everything();
+    realized_trade(&p, &other, 5).await;
+    crate::sdk::vault_proof_io::settled()
+        .await
+        .expect("every proof is published");
+    assert_eq!(
+        proven_generations(&p.b, &m.vault_id).await,
+        vec![1],
+        "B's next trade proved the record its earlier process left owed"
+    );
+    p.b.enter();
+    assert_eq!(
+        crate::sdk::vault_proof_io::owed().expect("the proofs owed"),
+        Vec::<([u8; 32], u64)>::new(),
+        "nothing is owed once it is published"
+    );
+    // Republishing is idempotent. Owed again after a restart, the record is
+    // found published and nothing more is proven or published; its bytes put
+    // again are the same object.
+    let set = canonical_set(NETWORK).expect("the pinned set");
+    let published = crate::sdk::vault_proof_io::records_at(&set, &m.vault_id, 1)
+        .await
+        .expect("the records read");
+    assert_eq!(published.len(), 1, "one record at generation 1");
+    // A process that ends after the record is published and before it clears
+    // what it owed leaves the row behind.
+    {
+        let binding = crate::storage::client_db::get_connection().expect("the store");
+        let conn = binding.lock().expect("the store");
+        conn.execute(
+            "INSERT INTO sofi_vault_proof_owed(vault_id, generation) VALUES (?1, 1)",
+            rusqlite::params![m.vault_id.as_slice()],
+        )
+        .expect("owed again");
+    }
+    crate::sdk::final_reads::forget_everything();
+    crate::sdk::vault_proof_io::forget_everything();
+    realized_trade(&p, &other, 5).await;
+    crate::sdk::vault_proof_io::settled()
+        .await
+        .expect("every proof is published");
+    crate::sdk::vault_proof_io::publish(&set, &published[0])
+        .await
+        .expect("the same record put again");
+    assert_eq!(
+        crate::sdk::vault_proof_io::records_at(&set, &m.vault_id, 1)
+            .await
+            .expect("the records read"),
+        published,
+        "still the one record at generation 1"
+    );
+    p.b.enter();
+    assert_eq!(
+        crate::sdk::vault_proof_io::owed().expect("the proofs owed"),
+        Vec::<([u8; 32], u64)>::new(),
+        "nothing is owed once it is found published"
+    );
+    // A close has no record (SoFi Amendment S36), and is never owed.
+    realized_through(
+        &p.a,
+        "sofi.close",
+        args(&generated::SofiCloseRequest {
+            vault_id: other.vault_id.to_vec(),
+        }),
+    )
+    .await;
+    p.a.enter();
+    assert_eq!(
+        crate::sdk::vault_proof_io::owed().expect("the proofs owed"),
+        Vec::<([u8; 32], u64)>::new(),
+        "A owes no record of its close"
+    );
+}
+
+/// SoFi Amendment S36 with two trades of one device started together: no
+/// member takes a record, so the first trade to commit leaves its record
+/// owed. The second waits for the first's turn to end: the first answers
+/// with its own realized position, and the second is refused because that
+/// record is owed. Neither finishes the other's fulfillment in its place, so
+/// the trade that realized is never answered with an error.
+///
+/// MUTATION CONTROL: a turn released once the fulfillment is published (the
+/// earlier gate) lets the second request finish the first's fulfillment in
+/// its place, and both answer with an error; this turns red.
+/// The device's position advances by one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn two_trades_started_together_never_both_pass_the_wait_for_owed_records() {
+    let p = Pair::boot(500, 200).await;
+    let m = open_market(&p).await;
+    let other = {
+        let tkb = create_token(&p.a, "TKB", 10_000).await;
+        let vault_id = create_vault(&p.a, (m.era, 100), (tkb, 1_000)).await;
+        adopt(&p.b, &tkb).await;
+        set_up(&p.b, &vault_id).await;
+        Market {
+            vault_id,
+            era: m.era,
+            tkn: tkb,
+        }
+    };
+    let members: Vec<String> = p
+        .nodes
+        .nodes
+        .iter()
+        .map(|node| node.member_id.clone())
+        .collect();
+    p.nodes
+        .refuse_object_writes_under(
+            &members,
+            dsm::common::domain_tags::TAG_DSM_SOFI_VAULT_PROOF_RECORD.source_bytes(),
+        )
+        .await;
+    let before = admitted_position(&p.b);
+    let (first, second) = tokio::join!(
+        invoke(&p.b, "sofi.trade", args(&trade_request(&p, &m, 5))),
+        invoke(&p.b, "sofi.trade", args(&trade_request(&p, &other, 5))),
+    );
+    crate::sdk::vault_proof_io::settled()
+        .await
+        .expect("the proofs end, their records refused");
+    p.nodes.accept_object_writes(&members).await;
+    let (realized, waited) = if first.success {
+        (&first, &second)
+    } else {
+        (&second, &first)
+    };
+    assert!(
+        realized.success,
+        "the trade that realizes answers with its position: {first:?} {second:?}"
+    );
+    assert!(
+        !waited.success
+            && waited
+                .error_message
+                .as_deref()
+                .is_some_and(|why| why.contains("SoFi Amendment S36")),
+        "the other trade waits for the first's record: {waited:?}"
+    );
+    p.b.enter();
+    assert_eq!(
+        admitted_position(&p.b),
+        before + 1,
+        "one of the two trades realizes and the other is refused: {first:?} {second:?}"
+    );
+    assert_eq!(
+        crate::sdk::vault_proof_io::owed()
+            .expect("the proofs owed")
+            .len(),
+        1,
+        "B owes the record of its one trade"
+    );
+}
+
 /// Owner ruling 2026-11-22, end to end: every trade leaves its vault's state
 /// and a proof of every step back to the genesis in one record, and a wallet
 /// that holds nothing of the vault starts at the newest one. After three
@@ -6850,6 +7090,7 @@ async fn one_resolution_asks_each_node_for_a_final_cell_or_an_object_once() {
         &p.b.router().core_sdk,
         &set,
         &dsm::sofi::resolve::AcceptedGeneses::default(),
+        &crate::sdk::vault_proof_io::PositionTurn::take().await,
     )
     .await
     .expect("the resolution");
