@@ -182,6 +182,9 @@ pub struct LiveRegisterResolver<'a> {
     /// The network THIS verifier is validating against — the peer's
     /// committed network must match it (`resolve_for_trader`).
     pub expected_network_id: Vec<u8>,
+    /// What a load of the native reserve does with this device's sealed
+    /// checkpoint: a wallet's, or a read-only verifier's, which keeps none.
+    pub checkpoint: crate::sdk::native_reserve::Checkpoint,
 }
 
 fn incomplete(what: &str, e: impl core::fmt::Display) -> PeerLineageFailure {
@@ -283,12 +286,13 @@ impl LiveRegisterResolver<'_> {
         reserve_id: &[u8; 32],
         generation: u64,
     ) -> Result<ReserveReleaseWin, PeerLineageFailure> {
-        crate::sdk::native_reserve::release_at(
+        crate::sdk::native_reserve::release_at_as(
             self.set,
             &self.expected_network_id,
             &self.runtime,
             reserve_id,
             generation,
+            self.checkpoint,
         )
         .map_err(|e| incomplete("native reserve walk", e))?
         .ok_or_else(|| {
@@ -558,6 +562,7 @@ pub(crate) async fn walk_contact(genesis: [u8; 32], device_id: [u8; 32]) -> Resu
             set: &set,
             runtime,
             expected_network_id: network_id.clone(),
+            checkpoint: crate::sdk::native_reserve::Checkpoint::Sealed,
         };
         let sofi = crate::sdk::sofi_reads::VerifierContext::new(&set, None, None)
             .map_err(|e| format!("SoFi reads: {e}"))?;
@@ -670,6 +675,7 @@ pub(crate) async fn replay_own_register(
             set: &set,
             runtime,
             expected_network_id: network_id.clone(),
+            checkpoint: crate::sdk::native_reserve::Checkpoint::Sealed,
         };
         let sofi = crate::sdk::sofi_reads::VerifierContext::new(&set, None, None)
             .map_err(|e| format!("SoFi reads: {e}"))?;
@@ -759,6 +765,7 @@ async fn read_payer_offline_boundaries(
             set: &set,
             runtime,
             expected_network_id: network_id.clone(),
+            checkpoint: crate::sdk::native_reserve::Checkpoint::Sealed,
         };
         let sofi = crate::sdk::sofi_reads::VerifierContext::new(&set, None, None)
             .map_err(|e| PeerLineageFailure::Incomplete(format!("SoFi reads: {e}")))?;

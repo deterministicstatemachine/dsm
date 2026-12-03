@@ -3116,6 +3116,7 @@ pub async fn relay(set: &StorageSet, intent: &RelayIntent) -> Result<Relayed, Ds
         set,
         runtime: tokio::runtime::Handle::current(),
         expected_network_id: network.clone(),
+        checkpoint: crate::sdk::native_reserve::Checkpoint::Sealed,
     };
     let ctx = VerifierContext::new(set, None, None)?;
     let parent = resolve_peer(

@@ -1110,6 +1110,7 @@ async fn a_faucet_lineage_is_walkable_by_a_foreign_verifier() {
             set: &set,
             runtime: handle,
             expected_network_id: NETWORK.to_vec(),
+            checkpoint: crate::sdk::native_reserve::Checkpoint::Sealed,
         };
         resolver.validated_peer_transition(&genesis, &devid, 1)
     })
@@ -1126,6 +1127,121 @@ async fn a_faucet_lineage_is_walkable_by_a_foreign_verifier() {
         peer.verified_operation(),
         Some(dsm::types::operations::Operation::FaucetClaim { .. })
     ));
+}
+
+/// A read-only verifier walks the same lineage with the wallet locked. It
+/// holds no wallet seed, so it can neither check this device's checkpoint
+/// seal nor make one, and it needs neither (DSM Amendment A26: "Refused
+/// means verified again"). It establishes the root the wallet admitted, from
+/// the registers and the store alone. It resumes no checkpoint and keeps
+/// none. The wallet's own load keeps failing closed while it is locked.
+///
+/// MUTATION CONTROL: a read-only load that resumed the kept checkpoint, or
+/// kept one of its own, needs the seal key, and is refused here with the
+/// wallet locked: red.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_read_only_verifier_walks_a_faucet_lineage_with_the_wallet_locked() {
+    use crate::sdk::native_reserve::Checkpoint;
+    use client_db::native_reserve::get_checkpoint;
+    let d = Device::start(0xB9).await;
+    let outcome = claim_era_faucet(d.core(), NETWORK).await.expect("claim");
+    assert_eq!(outcome.economic_position, 1);
+    let head = d.core().device_head().expect("head");
+    let (genesis, devid) = (head.genesis_digest(), head.devid());
+    let (_, admitted_root) = client_db::economic_lineage::get_admitted_coordinate()
+        .expect("read admitted")
+        .expect("admitted");
+    let reserve_id = *reserve_genesis().reserve_id();
+    let sealed = get_checkpoint(&reserve_id)
+        .expect("the store")
+        .expect("the wallet kept a checkpoint when it claimed");
+
+    // The wallet is locked: from here on no seal can be checked or made.
+    crate::sdk::recovery_sdk::RecoverySDK::clear_wallet_seed_cache();
+    crate::sdk::native_reserve::checkpoint_key()
+        .expect_err("a locked wallet derives no checkpoint key");
+
+    // A foreign walk of the claimant's lineage from position 0, as a wallet
+    // loads the reserve or as a read-only verifier does.
+    let walk = |checkpoint: Checkpoint| {
+        let handle = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            use dsm::economic::provenance::ProvenanceResolver;
+            let set = canonical_set(NETWORK).expect("canonical set");
+            let resolver = crate::sdk::economic_registers::LiveRegisterResolver {
+                set: &set,
+                runtime: handle,
+                expected_network_id: NETWORK.to_vec(),
+                checkpoint,
+            };
+            resolver.validated_peer_transition(&genesis, &devid, 1)
+        })
+    };
+
+    // The wallet's own load cannot check the seal of the checkpoint it
+    // kept, and is refused.
+    let refused = walk(Checkpoint::Sealed)
+        .await
+        .expect("join")
+        .expect_err("a locked wallet's load of the reserve fails closed");
+    assert!(
+        format!("{refused:?}").contains("wallet locked"),
+        "refused because the wallet is locked: {refused:?}"
+    );
+
+    // The read-only verifier does not read that checkpoint. It establishes
+    // the root the wallet admitted, and leaves the checkpoint as it was.
+    let peer = walk(Checkpoint::Unkept)
+        .await
+        .expect("join")
+        .expect("a read-only verifier walks the lineage with the wallet locked");
+    assert_eq!(peer.validated_root().economic_position(), 1);
+    assert_eq!(
+        peer.validated_root().economic_root(),
+        admitted_root,
+        "the read-only walk and the wallet's admission agree byte-for-byte"
+    );
+    let after = get_checkpoint(&reserve_id)
+        .expect("the store")
+        .expect("the wallet's checkpoint is still kept");
+    assert_eq!(after.generation(), sealed.generation());
+    assert_eq!(after.steps(), sealed.steps());
+    assert_eq!(
+        after.seal(),
+        sealed.seal(),
+        "the wallet's checkpoint is neither resumed nor replaced"
+    );
+
+    // A device that kept nothing of the reserve: the read-only verifier
+    // establishes every generation from the storage nodes, and keeps no
+    // checkpoint of what it established.
+    forget_the_reserve();
+    let again = walk(Checkpoint::Unkept)
+        .await
+        .expect("join")
+        .expect("a read-only verifier establishes the reserve from storage alone");
+    assert_eq!(again.validated_root().economic_root(), admitted_root);
+    assert!(
+        get_checkpoint(&reserve_id).expect("the store").is_none(),
+        "a read-only verifier keeps no checkpoint"
+    );
+
+    // The wallet's load reaches the same head and is refused where it would
+    // seal it: a locked wallet keeps no checkpoint either, and says so.
+    forget_the_reserve();
+    let refused = walk(Checkpoint::Sealed)
+        .await
+        .expect("join")
+        .expect_err("a locked wallet's load of the reserve fails closed");
+    assert!(
+        format!("{refused:?}").contains("wallet locked"),
+        "refused because the wallet is locked: {refused:?}"
+    );
+    assert!(
+        get_checkpoint(&reserve_id).expect("the store").is_none(),
+        "nothing unsealed was kept"
+    );
 }
 
 // ── A device's first admission, held after its advance ────────────────────
@@ -1536,7 +1652,7 @@ fn set_memo_column(generation: u64, column: &str, bytes: &[u8]) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_memoised_release_past_a_gap_is_not_an_established_release() {
-    use crate::sdk::native_reserve::established_release_at;
+    use crate::sdk::native_reserve::{established_release_at, Checkpoint};
     let d = Device::start(0xAB).await;
     for _ in 0..5 {
         claim_era_faucet(d.core(), NETWORK).await.expect("a claim");
@@ -1544,7 +1660,7 @@ async fn a_memoised_release_past_a_gap_is_not_an_established_release() {
     assert_eq!(reserve_head().await.generation(), 5);
     let set = canonical_set(NETWORK).expect("canonical set");
     let genesis = reserve_genesis();
-    let whole = established_release_at(&set, &genesis, 3)
+    let whole = established_release_at(&set, &genesis, 3, Checkpoint::Sealed)
         .expect("the memo loads")
         .expect("generation 3 is on the chain");
     {
@@ -1560,17 +1676,17 @@ async fn a_memoised_release_past_a_gap_is_not_an_established_release() {
     // memo, and stops at the gap.
     forget_the_checkpoint();
     assert_eq!(
-        established_release_at(&set, &genesis, 3).expect("the memo loads"),
+        established_release_at(&set, &genesis, 3, Checkpoint::Sealed).expect("the memo loads"),
         Some(whole),
         "a release before the gap is answered with the chain's heads around it"
     );
     assert_eq!(
-        established_release_at(&set, &genesis, 5).expect("the memo loads"),
+        established_release_at(&set, &genesis, 5, Checkpoint::Sealed).expect("the memo loads"),
         None,
         "a release memoised past the gap is not established"
     );
     assert_eq!(
-        established_release_at(&set, &genesis, 4).expect("the memo loads"),
+        established_release_at(&set, &genesis, 4, Checkpoint::Sealed).expect("the memo loads"),
         None
     );
 }
@@ -1597,7 +1713,7 @@ async fn a_memoised_release_past_a_gap_is_not_an_established_release() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn the_reserve_head_is_a_sealed_checkpoint_and_a_load_verifies_only_after_it() {
-    use crate::sdk::native_reserve::established_release_at;
+    use crate::sdk::native_reserve::{established_release_at, Checkpoint};
     use client_db::native_reserve::{get_checkpoint, let_go_through, put_checkpoint};
     use dsm::economic::native_reserve::ReserveCheckpoint;
     let d = Device::start(0xAD).await;
@@ -1618,7 +1734,7 @@ async fn the_reserve_head_is_a_sealed_checkpoint_and_a_load_verifies_only_after_
         .expect("the store")
         .expect("a checkpoint after three claims");
     assert_eq!(kept.generation(), 3);
-    let honest = established_release_at(&set, &genesis, 3)
+    let honest = established_release_at(&set, &genesis, 3, Checkpoint::Sealed)
         .expect("the checkpoint resumes")
         .expect("generation 3 is established");
 
@@ -1626,7 +1742,8 @@ async fn the_reserve_head_is_a_sealed_checkpoint_and_a_load_verifies_only_after_
     let (_, reads) = memo_row(2);
     set_memo_column(2, "cell_reads", &[]);
     assert_eq!(
-        established_release_at(&set, &genesis, 3).expect("the checkpoint resumes"),
+        established_release_at(&set, &genesis, 3, Checkpoint::Sealed)
+            .expect("the checkpoint resumes"),
         Some(honest.clone()),
         "generation 2 is below the checkpoint, so its reads are not read"
     );
@@ -1639,7 +1756,7 @@ async fn the_reserve_head_is_a_sealed_checkpoint_and_a_load_verifies_only_after_
         &ReserveCheckpoint::from_parts(steps, *kept.seal()),
     )
     .expect("a bent checkpoint written into the store");
-    match established_release_at(&set, &genesis, 3) {
+    match established_release_at(&set, &genesis, 3, Checkpoint::Sealed) {
         Err(refused) => assert!(
             refused.to_string().contains("generation 2"),
             "the memo below the refused checkpoint is established again: {refused}"
@@ -1648,7 +1765,7 @@ async fn the_reserve_head_is_a_sealed_checkpoint_and_a_load_verifies_only_after_
     }
     set_memo_column(2, "cell_reads", &reads);
     assert_eq!(
-        established_release_at(&set, &genesis, 3).expect("the memo loads"),
+        established_release_at(&set, &genesis, 3, Checkpoint::Sealed).expect("the memo loads"),
         Some(honest.clone())
     );
     assert_eq!(
@@ -1661,7 +1778,7 @@ async fn the_reserve_head_is_a_sealed_checkpoint_and_a_load_verifies_only_after_
     // establishes the releases after it.
     put_checkpoint(&reserve_id, &first).expect("rolled back");
     assert_eq!(
-        established_release_at(&set, &genesis, 3).expect("the memo loads"),
+        established_release_at(&set, &genesis, 3, Checkpoint::Sealed).expect("the memo loads"),
         Some(honest.clone())
     );
     assert_eq!(get_checkpoint(&reserve_id).expect("the store"), Some(kept));
@@ -1674,7 +1791,8 @@ async fn the_reserve_head_is_a_sealed_checkpoint_and_a_load_verifies_only_after_
         "every release let go, as if each were another device's"
     );
     assert_eq!(
-        established_release_at(&set, &genesis, 3).expect("the checkpoint resumes"),
+        established_release_at(&set, &genesis, 3, Checkpoint::Sealed)
+            .expect("the checkpoint resumes"),
         None,
         "no row is kept for it"
     );
@@ -1766,7 +1884,7 @@ enum Corruption {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_forged_memo_row_is_refused_on_load_and_enters_no_chain() {
-    use crate::sdk::native_reserve::established_release_at;
+    use crate::sdk::native_reserve::{established_release_at, Checkpoint};
     use dsm::economic::native_reserve::SuccessorCell;
     use dsm::route_chain::CellEvidence;
     let d = Device::start(0xAC).await;
@@ -1776,7 +1894,7 @@ async fn a_forged_memo_row_is_refused_on_load_and_enters_no_chain() {
     assert_eq!(reserve_head().await.generation(), 3);
     let set = canonical_set(NETWORK).expect("canonical set");
     let genesis = reserve_genesis();
-    let honest = established_release_at(&set, &genesis, 3)
+    let honest = established_release_at(&set, &genesis, 3, Checkpoint::Sealed)
         .expect("the honest memo loads")
         .expect("generation 3 is on the chain");
 
@@ -1835,7 +1953,7 @@ async fn a_forged_memo_row_is_refused_on_load_and_enters_no_chain() {
                 .expect("the proof is gone");
             }
         }
-        match established_release_at(&set, &genesis, 3) {
+        match established_release_at(&set, &genesis, 3, Checkpoint::Sealed) {
             Err(refused) => assert!(
                 refused.to_string().contains("generation 2"),
                 "{what}: the refusal names the generation: {refused}"
@@ -1854,7 +1972,7 @@ async fn a_forged_memo_row_is_refused_on_load_and_enters_no_chain() {
         }
     }
     assert_eq!(
-        established_release_at(&set, &genesis, 3)
+        established_release_at(&set, &genesis, 3, Checkpoint::Sealed)
             .expect("the restored memo loads")
             .expect("generation 3 is on the chain"),
         honest

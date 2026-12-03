@@ -46,6 +46,7 @@ async fn verify(
             set: &set,
             runtime: handle,
             expected_network_id: NETWORK.to_vec(),
+            checkpoint: crate::sdk::native_reserve::Checkpoint::Sealed,
         }
         .validated_peer_transition(&genesis, &devid, position)
     })
