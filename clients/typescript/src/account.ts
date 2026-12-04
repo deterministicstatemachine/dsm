@@ -28,6 +28,10 @@ import {
   ConnectEscrowLockV1,
   ConnectEscrowReleaseV1,
   ConnectEscrowTermsV1,
+  ConnectVaultOpenV1,
+  ConnectVaultCloseV1,
+  ConnectEscrowDecideV1,
+  ConnectEscrowCollectV1,
   ConnectHoldingsV1,
   ConnectOfferRefV1,
   ConnectPayV1,
@@ -312,6 +316,26 @@ export class Account {
           }),
         };
       }
+      case "openVault":
+        return {
+          case: "vaultOpen",
+          value: new ConnectVaultOpenV1({
+            tokenAPolicyCommit: await this.objectId(a.a),
+            tokenBPolicyCommit: await this.objectId(a.b),
+            reserveAEntered: a.reserveA,
+            reserveBEntered: a.reserveB,
+            feeBps: a.feeBps,
+          }),
+        };
+      case "closeVault":
+        return { case: "vaultClose", value: new ConnectVaultCloseV1({ vaultId: a.vault }) };
+      case "decideEscrow":
+        return {
+          case: "escrowDecide",
+          value: new ConnectEscrowDecideV1({ vaultId: a.vault, outcome: new TextEncoder().encode(a.outcome) }),
+        };
+      case "collectEscrow":
+        return { case: "escrowCollect", value: new ConnectEscrowCollectV1({ vaultId: a.vault }) };
       case "contribute":
         return {
           case: "contribute",

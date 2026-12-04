@@ -221,6 +221,10 @@ fn waits(
         Request::Holdings { .. }
         | Request::EscrowLock(..)
         | Request::EscrowTerms(..)
+        | Request::VaultOpen(..)
+        | Request::VaultClose { .. }
+        | Request::EscrowDecide { .. }
+        | Request::EscrowCollect { .. }
         | Request::EscrowRelease { .. }
         | Request::Contribute(..)
         | Request::ContributionRelease { .. }
@@ -321,6 +325,10 @@ fn duel_belongs_to(session: &store::WalletSession, request: &Request) -> Result<
         | Request::Sign { .. }
         | Request::EscrowLock(..)
         | Request::EscrowTerms(..)
+        | Request::VaultOpen(..)
+        | Request::VaultClose { .. }
+        | Request::EscrowDecide { .. }
+        | Request::EscrowCollect { .. }
         | Request::EscrowRelease { .. }
         | Request::Contribute(..)
         | Request::ContributionRelease { .. }
@@ -1443,6 +1451,16 @@ impl AppRouterImpl {
             Request::EscrowTerms(..) => Executed::failed(
                 "escrow terms are locked only on the terms you approve on the escrow screen",
             ),
+            // No grant covers these (A43): they run only once the person
+            // approved them on the device, as their own screens run them.
+            Request::VaultOpen(open) => Box::pin(self.open_vault_asked(open)).await,
+            Request::VaultClose { vault_id } => Box::pin(self.close_vault_asked(vault_id)).await,
+            Request::EscrowDecide { vault_id, outcome } => {
+                Box::pin(self.decide_escrow_asked(vault_id, outcome)).await
+            }
+            Request::EscrowCollect { vault_id } => {
+                Box::pin(self.collect_escrow_asked(vault_id)).await
+            }
             Request::EscrowLock(lock) => match Box::pin(self.lock_stake(session, lock)).await {
                 Ok(locked) => Executed::carried_out(Some(
                     generated::app_response_body_v1::Result::EscrowLock(locked),
@@ -1799,6 +1817,190 @@ impl AppRouterImpl {
                 ),
             )),
             Err(e) => Executed::failed(e),
+        }
+    }
+
+    /// Open a liquidity vault of this wallet's own, as the person approved it
+    /// (DSM Amendment A43): `sofi.createVault`'s own steps, each reserve
+    /// parsed against its own token as this wallet holds it.
+    async fn open_vault_asked(&self, open: &crate::sdk::connect::grant::VaultOpen) -> Executed {
+        const ROUTE: &str = "sofi.createVault";
+        let built = (|| -> Result<_, String> {
+            let set = own_set()?;
+            let first = super::sofi_routes::entered(
+                &open.reserve_a_entered,
+                &open.token_a,
+                "reserve A",
+                ROUTE,
+            )?;
+            let second = super::sofi_routes::entered(
+                &open.reserve_b_entered,
+                &open.token_b,
+                "reserve B",
+                ROUTE,
+            )?;
+            if first == 0 || second == 0 {
+                return Err(format!("{ROUTE}: both reserves must be positive"));
+            }
+            // The pair a vault commits is ordered bytewise (SoFi §28).
+            let ((a, reserve_a), (b, reserve_b)) = if open.token_a < open.token_b {
+                ((open.token_a, first), (open.token_b, second))
+            } else {
+                ((open.token_b, second), (open.token_a, first))
+            };
+            Ok((
+                set,
+                crate::sdk::sofi_flow::CreateVaultIntent {
+                    token_a_policy_commit: a,
+                    token_b_policy_commit: b,
+                    reserve_a,
+                    reserve_b,
+                    fee_bps: open.fee_bps,
+                },
+            ))
+        })();
+        let (set, intent) = match built {
+            Ok(v) => v,
+            Err(e) => return Executed::failed(e),
+        };
+        match crate::sdk::sofi_flow::create_vault(&self.core_sdk, &set, &intent).await {
+            Ok(done) => Executed::carried_out(Some(
+                generated::app_response_body_v1::Result::VaultOpen(
+                    generated::ConnectVaultOpenResultV1 {
+                        vault_id: done.vault_id.to_vec(),
+                        position: done.position,
+                    },
+                ),
+            )),
+            Err(e) => Executed::failed(format!("{ROUTE}: {e}")),
+        }
+    }
+
+    /// Close a liquidity vault of this wallet's own, as the person approved it
+    /// (A43): `sofi.close`'s own step, which closes only a vault this wallet
+    /// owns.
+    async fn close_vault_asked(&self, vault_id: &[u8; 32]) -> Executed {
+        let set = match own_set() {
+            Ok(set) => set,
+            Err(e) => return Executed::failed(e),
+        };
+        let intent = crate::sdk::sofi_flow::CloseIntent {
+            vault_id: *vault_id,
+        };
+        match crate::sdk::sofi_flow::close(&self.core_sdk, &set, &intent).await {
+            Ok(done) => {
+                let result = Some(generated::app_response_body_v1::Result::VaultClose(
+                    generated::ConnectVaultStepResultV1 {
+                        vault_id: vault_id.to_vec(),
+                        position: done.position,
+                        state: position_state(done.state) as i32,
+                    },
+                ));
+                match done.state {
+                    crate::sdk::sofi_flow::PositionState::Realized => Executed::carried_out(result),
+                    other => Executed {
+                        outcome: generated::ConnectOutcome::Failed,
+                        reason: format!(
+                            "the close of {} at position {} did not realize: {other:?}",
+                            short(vault_id),
+                            done.position
+                        ),
+                        result,
+                    },
+                }
+            }
+            Err(e) => Executed::failed(format!("sofi.close: {e}")),
+        }
+    }
+
+    /// Decide an outcome of an escrow this wallet signs for, as the person
+    /// approved it (A43): `escrow.sign` puts this wallet's signature where the
+    /// outcome's other signers find it, then `escrow.adjudicate` writes the
+    /// verdict when every signature is in. Until then the answer says what
+    /// the cell holds and why no verdict is written yet.
+    async fn decide_escrow_asked(&self, vault_id: &[u8; 32], outcome: &str) -> Executed {
+        let set = match own_set() {
+            Ok(set) => set,
+            Err(e) => return Executed::failed(e),
+        };
+        let intent = crate::sdk::escrow_flow::OutcomeIntent {
+            vault_id: *vault_id,
+            outcome: outcome.as_bytes().to_vec(),
+        };
+        let signed =
+            match crate::sdk::escrow_flow::sign_outcome(&self.core_sdk, &set, &intent).await {
+                Ok(signed) => signed,
+                Err(e) => return Executed::failed(format!("escrow.sign: {e}")),
+            };
+        let (view, waiting) =
+            match crate::sdk::escrow_flow::adjudicate(&self.core_sdk, &set, &intent).await {
+                Ok(view) => (Some(view), String::new()),
+                Err(e) => (None, format!("your signature is in; {e}")),
+            };
+        let decided = match view {
+            Some(view) => {
+                use dsm::route_chain::ChainState;
+                let (state, held) = match view.held {
+                    None => (generated::EscrowVerdictState::None, Vec::new()),
+                    Some((held, ChainState::LeaderHeld)) => {
+                        (generated::EscrowVerdictState::LeaderHeld, held)
+                    }
+                    Some((held, ChainState::Preserved)) => {
+                        (generated::EscrowVerdictState::Preserved, held)
+                    }
+                    Some((held, ChainState::Final)) => (generated::EscrowVerdictState::Final, held),
+                };
+                generated::ConnectEscrowDecidedV1 {
+                    verdict_cell: view.verdict_cell.to_vec(),
+                    state: state as i32,
+                    outcome: held,
+                    waiting,
+                }
+            }
+            None => generated::ConnectEscrowDecidedV1 {
+                verdict_cell: signed.verdict_cell.to_vec(),
+                state: generated::EscrowVerdictState::None as i32,
+                outcome: Vec::new(),
+                waiting,
+            },
+        };
+        Executed::carried_out(Some(
+            generated::app_response_body_v1::Result::EscrowDecide(decided),
+        ))
+    }
+
+    /// Collect an escrow that pays this wallet, as the person approved it
+    /// (A43): `escrow.release`'s own step, which releases only on a final
+    /// verdict whose branch pays this wallet.
+    async fn collect_escrow_asked(&self, vault_id: &[u8; 32]) -> Executed {
+        let set = match own_set() {
+            Ok(set) => set,
+            Err(e) => return Executed::failed(e),
+        };
+        match crate::sdk::escrow_flow::release(&self.core_sdk, &set, vault_id).await {
+            Ok(done) => {
+                let released = vec![generated::ConnectEscrowReleasedV1 {
+                    vault_id: vault_id.to_vec(),
+                    position: done.position,
+                    state: position_state(done.state) as i32,
+                }];
+                let result = Some(generated::app_response_body_v1::Result::EscrowCollect(
+                    generated::ConnectEscrowReleaseResultV1 { released },
+                ));
+                match done.state {
+                    crate::sdk::sofi_flow::PositionState::Realized => Executed::carried_out(result),
+                    other => Executed {
+                        outcome: generated::ConnectOutcome::Failed,
+                        reason: format!(
+                            "the release of {} at position {} did not realize: {other:?}",
+                            short(vault_id),
+                            done.position
+                        ),
+                        result,
+                    },
+                }
+            }
+            Err(e) => Executed::failed(format!("escrow.release: {e}")),
         }
     }
 
@@ -2432,6 +2634,22 @@ impl AppRouterImpl {
                 }
                 _ => status.fact_detail = "no escrow the person approved answers it yet".into(),
             },
+            // The person asked for these on the application's page and
+            // approved them on the device (A43): the answer is the wallet's
+            // word, carried whole in answer_body. Read the vault from DSM.
+            Request::VaultOpen(..)
+            | Request::VaultClose { .. }
+            | Request::EscrowDecide { .. }
+            | Request::EscrowCollect { .. } => {
+                status.fact_detail = match &answer {
+                    Some(body) if body.outcome == generated::ConnectOutcome::CarriedOut as i32 => {
+                        "the wallet says the person approved this and it was done: a \
+                         notification; the vault and its verdict are read from DSM"
+                    }
+                    _ => "nothing the person approved answers it yet",
+                }
+                .into();
+            }
             Request::EscrowRelease { vault_ids } => {
                 self.release_fact(&session, req.seq, vault_ids, &mut status)
                     .await?
@@ -3064,6 +3282,10 @@ impl AppRouterImpl {
             Some(Intent::Contribute(k)) => Body::Contribute(k),
             Some(Intent::AppCellWrite(k)) => Body::AppCellWrite(k),
             Some(Intent::EscrowTerms(k)) => Body::EscrowTerms(k),
+            Some(Intent::VaultOpen(k)) => Body::VaultOpen(k),
+            Some(Intent::VaultClose(k)) => Body::VaultClose(k),
+            Some(Intent::EscrowDecide(k)) => Body::EscrowDecide(k),
+            Some(Intent::EscrowCollect(k)) => Body::EscrowCollect(k),
             Some(Intent::ContributionRelease(k)) => Body::ContributionRelease(k),
             Some(Intent::DuelSessionKey(k)) => Body::DuelSessionKey(k),
             Some(Intent::DuelLock(k)) => Body::DuelLock(k),

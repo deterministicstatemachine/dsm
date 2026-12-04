@@ -32211,6 +32211,357 @@ export class ConnectEscrowTermsV1 extends Message<ConnectEscrowTermsV1> {
 }
 
 /**
+ * Open a liquidity vault of the wallet's own: sofi.createVault.
+ *
+ * @generated from message dsm.ConnectVaultOpenV1
+ */
+export class ConnectVaultOpenV1 extends Message<ConnectVaultOpenV1> {
+  /**
+   * @generated from field: bytes token_a_policy_commit = 1;
+   */
+  tokenAPolicyCommit = new Uint8Array(0);
+
+  /**
+   * @generated from field: bytes token_b_policy_commit = 2;
+   */
+  tokenBPolicyCommit = new Uint8Array(0);
+
+  /**
+   * token units, as entered
+   *
+   * @generated from field: string reserve_a_entered = 3;
+   */
+  reserveAEntered = "";
+
+  /**
+   * token units, as entered
+   *
+   * @generated from field: string reserve_b_entered = 4;
+   */
+  reserveBEntered = "";
+
+  /**
+   * < 10000
+   *
+   * @generated from field: uint32 fee_bps = 5;
+   */
+  feeBps = 0;
+
+  constructor(data?: PartialMessage<ConnectVaultOpenV1>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "dsm.ConnectVaultOpenV1";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "token_a_policy_commit", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
+    { no: 2, name: "token_b_policy_commit", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
+    { no: 3, name: "reserve_a_entered", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 4, name: "reserve_b_entered", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 5, name: "fee_bps", kind: "scalar", T: 13 /* ScalarType.UINT32 */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ConnectVaultOpenV1 {
+    return new ConnectVaultOpenV1().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): ConnectVaultOpenV1 {
+    return new ConnectVaultOpenV1().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): ConnectVaultOpenV1 {
+    return new ConnectVaultOpenV1().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: ConnectVaultOpenV1 | PlainMessage<ConnectVaultOpenV1> | undefined, b: ConnectVaultOpenV1 | PlainMessage<ConnectVaultOpenV1> | undefined): boolean {
+    return proto3.util.equals(ConnectVaultOpenV1, a, b);
+  }
+}
+
+/**
+ * Close a liquidity vault of the wallet's own: sofi.close.
+ *
+ * @generated from message dsm.ConnectVaultCloseV1
+ */
+export class ConnectVaultCloseV1 extends Message<ConnectVaultCloseV1> {
+  /**
+   * @generated from field: bytes vault_id = 1;
+   */
+  vaultId = new Uint8Array(0);
+
+  constructor(data?: PartialMessage<ConnectVaultCloseV1>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "dsm.ConnectVaultCloseV1";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "vault_id", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ConnectVaultCloseV1 {
+    return new ConnectVaultCloseV1().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): ConnectVaultCloseV1 {
+    return new ConnectVaultCloseV1().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): ConnectVaultCloseV1 {
+    return new ConnectVaultCloseV1().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: ConnectVaultCloseV1 | PlainMessage<ConnectVaultCloseV1> | undefined, b: ConnectVaultCloseV1 | PlainMessage<ConnectVaultCloseV1> | undefined): boolean {
+    return proto3.util.equals(ConnectVaultCloseV1, a, b);
+  }
+}
+
+/**
+ * Decide an outcome of an escrow the wallet signs for: escrow.sign, then
+ * escrow.adjudicate, which writes the verdict once its signatures are all in.
+ *
+ * @generated from message dsm.ConnectEscrowDecideV1
+ */
+export class ConnectEscrowDecideV1 extends Message<ConnectEscrowDecideV1> {
+  /**
+   * @generated from field: bytes vault_id = 1;
+   */
+  vaultId = new Uint8Array(0);
+
+  /**
+   * 1..64
+   *
+   * @generated from field: bytes outcome = 2;
+   */
+  outcome = new Uint8Array(0);
+
+  constructor(data?: PartialMessage<ConnectEscrowDecideV1>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "dsm.ConnectEscrowDecideV1";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "vault_id", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
+    { no: 2, name: "outcome", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ConnectEscrowDecideV1 {
+    return new ConnectEscrowDecideV1().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): ConnectEscrowDecideV1 {
+    return new ConnectEscrowDecideV1().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): ConnectEscrowDecideV1 {
+    return new ConnectEscrowDecideV1().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: ConnectEscrowDecideV1 | PlainMessage<ConnectEscrowDecideV1> | undefined, b: ConnectEscrowDecideV1 | PlainMessage<ConnectEscrowDecideV1> | undefined): boolean {
+    return proto3.util.equals(ConnectEscrowDecideV1, a, b);
+  }
+}
+
+/**
+ * Collect an escrow that pays the wallet: escrow.release.
+ *
+ * @generated from message dsm.ConnectEscrowCollectV1
+ */
+export class ConnectEscrowCollectV1 extends Message<ConnectEscrowCollectV1> {
+  /**
+   * @generated from field: bytes vault_id = 1;
+   */
+  vaultId = new Uint8Array(0);
+
+  constructor(data?: PartialMessage<ConnectEscrowCollectV1>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "dsm.ConnectEscrowCollectV1";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "vault_id", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ConnectEscrowCollectV1 {
+    return new ConnectEscrowCollectV1().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): ConnectEscrowCollectV1 {
+    return new ConnectEscrowCollectV1().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): ConnectEscrowCollectV1 {
+    return new ConnectEscrowCollectV1().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: ConnectEscrowCollectV1 | PlainMessage<ConnectEscrowCollectV1> | undefined, b: ConnectEscrowCollectV1 | PlainMessage<ConnectEscrowCollectV1> | undefined): boolean {
+    return proto3.util.equals(ConnectEscrowCollectV1, a, b);
+  }
+}
+
+/**
+ * What the wallet says it did: a notification, never evidence. A reader finds
+ * each vault and verdict from DSM itself.
+ *
+ * @generated from message dsm.ConnectVaultOpenResultV1
+ */
+export class ConnectVaultOpenResultV1 extends Message<ConnectVaultOpenResultV1> {
+  /**
+   * @generated from field: bytes vault_id = 1;
+   */
+  vaultId = new Uint8Array(0);
+
+  /**
+   * @generated from field: uint64 position = 2;
+   */
+  position = protoInt64.zero;
+
+  constructor(data?: PartialMessage<ConnectVaultOpenResultV1>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "dsm.ConnectVaultOpenResultV1";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "vault_id", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
+    { no: 2, name: "position", kind: "scalar", T: 4 /* ScalarType.UINT64 */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ConnectVaultOpenResultV1 {
+    return new ConnectVaultOpenResultV1().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): ConnectVaultOpenResultV1 {
+    return new ConnectVaultOpenResultV1().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): ConnectVaultOpenResultV1 {
+    return new ConnectVaultOpenResultV1().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: ConnectVaultOpenResultV1 | PlainMessage<ConnectVaultOpenResultV1> | undefined, b: ConnectVaultOpenResultV1 | PlainMessage<ConnectVaultOpenResultV1> | undefined): boolean {
+    return proto3.util.equals(ConnectVaultOpenResultV1, a, b);
+  }
+}
+
+/**
+ * @generated from message dsm.ConnectVaultStepResultV1
+ */
+export class ConnectVaultStepResultV1 extends Message<ConnectVaultStepResultV1> {
+  /**
+   * @generated from field: bytes vault_id = 1;
+   */
+  vaultId = new Uint8Array(0);
+
+  /**
+   * @generated from field: uint64 position = 2;
+   */
+  position = protoInt64.zero;
+
+  /**
+   * @generated from field: dsm.SofiPositionState state = 3;
+   */
+  state = SofiPositionState.UNSPECIFIED;
+
+  constructor(data?: PartialMessage<ConnectVaultStepResultV1>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "dsm.ConnectVaultStepResultV1";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "vault_id", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
+    { no: 2, name: "position", kind: "scalar", T: 4 /* ScalarType.UINT64 */ },
+    { no: 3, name: "state", kind: "enum", T: proto3.getEnumType(SofiPositionState) },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ConnectVaultStepResultV1 {
+    return new ConnectVaultStepResultV1().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): ConnectVaultStepResultV1 {
+    return new ConnectVaultStepResultV1().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): ConnectVaultStepResultV1 {
+    return new ConnectVaultStepResultV1().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: ConnectVaultStepResultV1 | PlainMessage<ConnectVaultStepResultV1> | undefined, b: ConnectVaultStepResultV1 | PlainMessage<ConnectVaultStepResultV1> | undefined): boolean {
+    return proto3.util.equals(ConnectVaultStepResultV1, a, b);
+  }
+}
+
+/**
+ * @generated from message dsm.ConnectEscrowDecidedV1
+ */
+export class ConnectEscrowDecidedV1 extends Message<ConnectEscrowDecidedV1> {
+  /**
+   * @generated from field: bytes verdict_cell = 1;
+   */
+  verdictCell = new Uint8Array(0);
+
+  /**
+   * what the cell holds after this wallet's step
+   *
+   * @generated from field: dsm.EscrowVerdictState state = 2;
+   */
+  state = EscrowVerdictState.UNSPECIFIED;
+
+  /**
+   * the cell's verdict; empty with none
+   *
+   * @generated from field: bytes outcome = 3;
+   */
+  outcome = new Uint8Array(0);
+
+  /**
+   * why no verdict is written yet; empty when one is
+   *
+   * @generated from field: string waiting = 4;
+   */
+  waiting = "";
+
+  constructor(data?: PartialMessage<ConnectEscrowDecidedV1>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "dsm.ConnectEscrowDecidedV1";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "verdict_cell", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
+    { no: 2, name: "state", kind: "enum", T: proto3.getEnumType(EscrowVerdictState) },
+    { no: 3, name: "outcome", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
+    { no: 4, name: "waiting", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ConnectEscrowDecidedV1 {
+    return new ConnectEscrowDecidedV1().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): ConnectEscrowDecidedV1 {
+    return new ConnectEscrowDecidedV1().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): ConnectEscrowDecidedV1 {
+    return new ConnectEscrowDecidedV1().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: ConnectEscrowDecidedV1 | PlainMessage<ConnectEscrowDecidedV1> | undefined, b: ConnectEscrowDecidedV1 | PlainMessage<ConnectEscrowDecidedV1> | undefined): boolean {
+    return proto3.util.equals(ConnectEscrowDecidedV1, a, b);
+  }
+}
+
+/**
  * @generated from message dsm.ConnectAppCellWriteV1
  */
 export class ConnectAppCellWriteV1 extends Message<ConnectAppCellWriteV1> {
@@ -33242,6 +33593,30 @@ export class AppRequestBodyV1 extends Message<AppRequestBodyV1> {
      */
     value: ConnectEscrowTermsV1;
     case: "escrowTerms";
+  } | {
+    /**
+     * @generated from field: dsm.ConnectVaultOpenV1 vault_open = 30;
+     */
+    value: ConnectVaultOpenV1;
+    case: "vaultOpen";
+  } | {
+    /**
+     * @generated from field: dsm.ConnectVaultCloseV1 vault_close = 31;
+     */
+    value: ConnectVaultCloseV1;
+    case: "vaultClose";
+  } | {
+    /**
+     * @generated from field: dsm.ConnectEscrowDecideV1 escrow_decide = 32;
+     */
+    value: ConnectEscrowDecideV1;
+    case: "escrowDecide";
+  } | {
+    /**
+     * @generated from field: dsm.ConnectEscrowCollectV1 escrow_collect = 33;
+     */
+    value: ConnectEscrowCollectV1;
+    case: "escrowCollect";
   } | { case: undefined; value?: undefined } = { case: undefined };
 
   constructor(data?: PartialMessage<AppRequestBodyV1>) {
@@ -33274,6 +33649,10 @@ export class AppRequestBodyV1 extends Message<AppRequestBodyV1> {
     { no: 27, name: "contribution_release", kind: "message", T: ConnectContributionReleaseV1, oneof: "kind" },
     { no: 28, name: "app_cell_write", kind: "message", T: ConnectAppCellWriteV1, oneof: "kind" },
     { no: 29, name: "escrow_terms", kind: "message", T: ConnectEscrowTermsV1, oneof: "kind" },
+    { no: 30, name: "vault_open", kind: "message", T: ConnectVaultOpenV1, oneof: "kind" },
+    { no: 31, name: "vault_close", kind: "message", T: ConnectVaultCloseV1, oneof: "kind" },
+    { no: 32, name: "escrow_decide", kind: "message", T: ConnectEscrowDecideV1, oneof: "kind" },
+    { no: 33, name: "escrow_collect", kind: "message", T: ConnectEscrowCollectV1, oneof: "kind" },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): AppRequestBodyV1 {
@@ -34200,6 +34579,30 @@ export class AppResponseBodyV1 extends Message<AppResponseBodyV1> {
      */
     value: ConnectEscrowLockResultV1;
     case: "escrowTerms";
+  } | {
+    /**
+     * @generated from field: dsm.ConnectVaultOpenResultV1 vault_open = 26;
+     */
+    value: ConnectVaultOpenResultV1;
+    case: "vaultOpen";
+  } | {
+    /**
+     * @generated from field: dsm.ConnectVaultStepResultV1 vault_close = 27;
+     */
+    value: ConnectVaultStepResultV1;
+    case: "vaultClose";
+  } | {
+    /**
+     * @generated from field: dsm.ConnectEscrowDecidedV1 escrow_decide = 28;
+     */
+    value: ConnectEscrowDecidedV1;
+    case: "escrowDecide";
+  } | {
+    /**
+     * @generated from field: dsm.ConnectEscrowReleaseResultV1 escrow_collect = 29;
+     */
+    value: ConnectEscrowReleaseResultV1;
+    case: "escrowCollect";
   } | { case: undefined; value?: undefined } = { case: undefined };
 
   constructor(data?: PartialMessage<AppResponseBodyV1>) {
@@ -34230,6 +34633,10 @@ export class AppResponseBodyV1 extends Message<AppResponseBodyV1> {
     { no: 23, name: "contribution_release", kind: "message", T: ConnectEscrowReleaseResultV1, oneof: "result" },
     { no: 24, name: "app_cell_write", kind: "message", T: ConnectAppCellWriteResultV1, oneof: "result" },
     { no: 25, name: "escrow_terms", kind: "message", T: ConnectEscrowLockResultV1, oneof: "result" },
+    { no: 26, name: "vault_open", kind: "message", T: ConnectVaultOpenResultV1, oneof: "result" },
+    { no: 27, name: "vault_close", kind: "message", T: ConnectVaultStepResultV1, oneof: "result" },
+    { no: 28, name: "escrow_decide", kind: "message", T: ConnectEscrowDecidedV1, oneof: "result" },
+    { no: 29, name: "escrow_collect", kind: "message", T: ConnectEscrowReleaseResultV1, oneof: "result" },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): AppResponseBodyV1 {
@@ -35241,6 +35648,30 @@ export class ConnectAppRequestIntentV1 extends Message<ConnectAppRequestIntentV1
      */
     value: ConnectEscrowTermsV1;
     case: "escrowTerms";
+  } | {
+    /**
+     * @generated from field: dsm.ConnectVaultOpenV1 vault_open = 30;
+     */
+    value: ConnectVaultOpenV1;
+    case: "vaultOpen";
+  } | {
+    /**
+     * @generated from field: dsm.ConnectVaultCloseV1 vault_close = 31;
+     */
+    value: ConnectVaultCloseV1;
+    case: "vaultClose";
+  } | {
+    /**
+     * @generated from field: dsm.ConnectEscrowDecideV1 escrow_decide = 32;
+     */
+    value: ConnectEscrowDecideV1;
+    case: "escrowDecide";
+  } | {
+    /**
+     * @generated from field: dsm.ConnectEscrowCollectV1 escrow_collect = 33;
+     */
+    value: ConnectEscrowCollectV1;
+    case: "escrowCollect";
   } | { case: undefined; value?: undefined } = { case: undefined };
 
   constructor(data?: PartialMessage<ConnectAppRequestIntentV1>) {
@@ -35272,6 +35703,10 @@ export class ConnectAppRequestIntentV1 extends Message<ConnectAppRequestIntentV1
     { no: 27, name: "contribution_release", kind: "message", T: ConnectContributionReleaseV1, oneof: "kind" },
     { no: 28, name: "app_cell_write", kind: "message", T: ConnectAppCellWriteV1, oneof: "kind" },
     { no: 29, name: "escrow_terms", kind: "message", T: ConnectEscrowTermsV1, oneof: "kind" },
+    { no: 30, name: "vault_open", kind: "message", T: ConnectVaultOpenV1, oneof: "kind" },
+    { no: 31, name: "vault_close", kind: "message", T: ConnectVaultCloseV1, oneof: "kind" },
+    { no: 32, name: "escrow_decide", kind: "message", T: ConnectEscrowDecideV1, oneof: "kind" },
+    { no: 33, name: "escrow_collect", kind: "message", T: ConnectEscrowCollectV1, oneof: "kind" },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ConnectAppRequestIntentV1 {

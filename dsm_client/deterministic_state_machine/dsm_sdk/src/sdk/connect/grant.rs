@@ -628,6 +628,61 @@ pub enum Request {
     /// Escrow terms a person typed into the application's page (DSM Amendment
     /// A42): opened on the wallet's own escrow screen, and never in a grant.
     EscrowTerms(EscrowTerms),
+    /// Open a liquidity vault of the wallet's own (DSM Amendment A43): shown
+    /// whole, and never in a grant.
+    VaultOpen(VaultOpen),
+    /// Close a liquidity vault of the wallet's own (A43): never in a grant.
+    VaultClose { vault_id: [u8; 32] },
+    /// Decide an outcome of an escrow the wallet signs for (A43): never in a
+    /// grant.
+    EscrowDecide { vault_id: [u8; 32], outcome: String },
+    /// Collect an escrow that pays the wallet (A43): never in a grant.
+    EscrowCollect { vault_id: [u8; 32] },
+}
+
+/// A liquidity vault a person asked to open on an application's page (DSM
+/// Amendment A43), as entered: the wallet's own `sofi.createVault` parses each
+/// reserve against its token when the person approves it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultOpen {
+    pub token_a: [u8; 32],
+    pub token_b: [u8; 32],
+    pub reserve_a_entered: String,
+    pub reserve_b_entered: String,
+    pub fee_bps: u32,
+}
+
+/// An amount as a person entered it on an application's page, shown on the
+/// wallet's screen: digits with at most one point, and nothing else, so what
+/// is shown is what is parsed.
+fn amount_as_entered(amount: &str, what: &str) -> Result<String, String> {
+    let digits = amount.chars().filter(|c| c.is_ascii_digit()).count();
+    let points = amount.chars().filter(|&c| c == '.').count();
+    if amount.is_empty()
+        || amount.len() > MAX_AMOUNT_TEXT
+        || digits == 0
+        || points > 1
+        || digits + points != amount.chars().count()
+    {
+        return Err(format!(
+            "{what} is digits with at most one point, 1 to {MAX_AMOUNT_TEXT} characters"
+        ));
+    }
+    Ok(amount.to_string())
+}
+
+/// An escrow outcome's label as the wallet shows it: 1 to 64 bytes of text,
+/// with nothing a screen would hide or reorder.
+fn outcome_label(outcome: &[u8]) -> Result<String, String> {
+    if outcome.is_empty() || outcome.len() > MAX_OUTCOME_BYTES {
+        return Err(format!(
+            "an outcome's label is 1 to {MAX_OUTCOME_BYTES} bytes, not {}",
+            outcome.len()
+        ));
+    }
+    let text = std::str::from_utf8(outcome)
+        .map_err(|e| format!("an outcome's label is text: {e}"))?;
+    statement_to_sign(text).map_err(|e| format!("an outcome's label, read as words to show: {e}"))
 }
 
 /// The longest setup a duel lock carries.
@@ -873,6 +928,29 @@ pub fn request_from_wire(body: &generated::AppRequestBodyV1) -> Result<Request, 
         Some(Kind::Contribute(r)) => Ok(Request::Contribute(contribute_from_wire(r)?)),
         Some(Kind::AppCellWrite(r)) => Ok(Request::AppCellWrite(app_cell_write_from_wire(r)?)),
         Some(Kind::EscrowTerms(r)) => Ok(Request::EscrowTerms(escrow_terms_from_wire(r)?)),
+        Some(Kind::VaultOpen(r)) => {
+            let (token_a, token_b) = pair(&r.token_a_policy_commit, &r.token_b_policy_commit)?;
+            if r.fee_bps >= 10_000 {
+                return Err("a liquidity vault's fee is under 10000 basis points".into());
+            }
+            Ok(Request::VaultOpen(VaultOpen {
+                token_a,
+                token_b,
+                reserve_a_entered: amount_as_entered(&r.reserve_a_entered, "a reserve")?,
+                reserve_b_entered: amount_as_entered(&r.reserve_b_entered, "a reserve")?,
+                fee_bps: r.fee_bps,
+            }))
+        }
+        Some(Kind::VaultClose(r)) => Ok(Request::VaultClose {
+            vault_id: d32(&r.vault_id, "the liquidity vault")?,
+        }),
+        Some(Kind::EscrowDecide(r)) => Ok(Request::EscrowDecide {
+            vault_id: d32(&r.vault_id, "the escrow vault")?,
+            outcome: outcome_label(&r.outcome)?,
+        }),
+        Some(Kind::EscrowCollect(r)) => Ok(Request::EscrowCollect {
+            vault_id: d32(&r.vault_id, "the escrow vault")?,
+        }),
         Some(Kind::ContributionRelease(r)) => Ok(Request::ContributionRelease {
             vault_ids: vaults_named(&r.vault_ids, MAX_RELEASED_CONTRIBUTIONS)?,
         }),
@@ -981,6 +1059,14 @@ pub fn decide(
         Request::EscrowTerms(..) => Decision::Outside(
             "only you can lock an escrow, on terms you check and may change, so it always waits for you"
                 .into(),
+        ),
+        // The application is an input device for the wallet (DSM Amendment
+        // A43): no grant opens, closes, decides or collects anything.
+        Request::VaultOpen(..) | Request::VaultClose { .. } => Decision::Outside(
+            "only you can open or close a liquidity vault of yours, so it always waits for you".into(),
+        ),
+        Request::EscrowDecide { .. } | Request::EscrowCollect { .. } => Decision::Outside(
+            "only you can decide or collect an escrow, so it always waits for you".into(),
         ),
         Request::Contacts => match of_kind(ScopeKind::Contacts).next() {
             Some(..) => Decision::InScope { spend: None },
