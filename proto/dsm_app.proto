@@ -5414,6 +5414,21 @@ message ConnectContributionReleaseV1 {
   repeated bytes vault_ids = 1 [(dsm_fixed_len)=32]; // 1..8
 }
 
+// ---- Escrow terms a person typed into an application's page (DSM Amendment
+// A42). The application is an input device for the wallet: it carries what
+// the person entered, in the shape of EscrowLockRequest, and nothing more.
+// The wallet opens its own escrow screen filled in with these values; the
+// person sees and may change every term, signer and recipient there, and only
+// the person's approval on the device locks a stake, through the wallet's own
+// escrow.lock. It is never in a grant: every one waits on the device. ----
+
+message ConnectEscrowTermsV1 {
+  bytes                        external            = 1 [(dsm_max_len)=256]; // X, the agreed bytes as entered: 1..256
+  bytes                        token_policy_commit = 2 [(dsm_fixed_len)=32];
+  string                       amount_entered      = 3 [(dsm_max_len)=64];  // token units, as entered
+  repeated EscrowLockOutcomeV1 outcomes            = 4;                     // 1..16, as entered
+}
+
 // ---- Application cells (DSM Amendment A35): the wallet signs a write at a
 // cell the connected application names and stores it. The cell's key commits
 // the application's own genesis, which the wallet takes from the session and
@@ -5569,6 +5584,7 @@ message AppRequestBodyV1 {
     ConnectContributeV1          contribute           = 26;
     ConnectContributionReleaseV1 contribution_release = 27;
     ConnectAppCellWriteV1        app_cell_write       = 28;
+    ConnectEscrowTermsV1         escrow_terms         = 29;
   }
 }
 message AppRequestV1 {
@@ -5702,6 +5718,7 @@ message AppResponseBodyV1 {
     ConnectEscrowLockResultV1     contribute           = 22; // the contribution's vault and its verdict cell
     ConnectEscrowReleaseResultV1  contribution_release = 23;
     ConnectAppCellWriteResultV1   app_cell_write       = 24;
+    ConnectEscrowLockResultV1     escrow_terms         = 25; // the vault the person's approval locked, and its verdict cell
   }
 }
 message AppResponseV1 {
@@ -5770,6 +5787,9 @@ message ConnectPendingV1 {
   string summary      = 4; // the request as Rust renders it
   string reason       = 5; // why the grant does not cover it
   bool   approved     = 6; // the player approved it: a payment waiting for its relationship with the application to settle, carried out by the next sync
+  // An escrow-terms request (A42): the terms as the application carried them,
+  // for the wallet's own escrow screen to open with. Unset for any other.
+  EscrowLockRequest escrow_terms = 7;
 }
 message ConnectPendingListV1 {
   repeated ConnectPendingV1 pending = 1;
@@ -5783,6 +5803,11 @@ message ConnectRespondRequestV1 {
   bytes           session_id = 1 [(dsm_fixed_len)=32];
   uint64          seq        = 2;
   ConnectDecision decision   = 3;
+  // An escrow-terms request (A42) approved: the terms exactly as the person
+  // approved them on the wallet's escrow screen, changed or not. They are what
+  // escrow.lock locks; the request's own terms are never locked in their place.
+  // Required to approve that request, and refused with any other.
+  EscrowLockRequest escrow_terms = 4;
 }
 message ConnectSessionRefV1 {
   bytes session_id = 1 [(dsm_fixed_len)=32];
@@ -5834,6 +5859,7 @@ message ConnectAppRequestIntentV1 {
     ConnectContributeV1          contribute           = 26;
     ConnectContributionReleaseV1 contribution_release = 27;
     ConnectAppCellWriteV1        app_cell_write       = 28;
+    ConnectEscrowTermsV1         escrow_terms         = 29;
   }
 }
 message ConnectAppRequestsQueryV1 {
@@ -5899,6 +5925,10 @@ message ConnectAppStatusV1 {
   // occupant is final, the step the next cell's name commits.
   bytes                      app_cell            = 20 [(dsm_max_len)=32];
   bytes                      app_cell_step       = 21 [(dsm_max_len)=32];
+  // An escrow-terms request (A42): what the wallet's answer says the person's
+  // approval locked. A notification, never a fact: the terms are the person's,
+  // so this account has nothing to hold them to. Read the vault from DSM.
+  ConnectEscrowLockResultV1  escrow_terms        = 22;
 }
 
 // One envelope payload for every DSM Connect reply.

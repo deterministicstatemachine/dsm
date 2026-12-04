@@ -25,6 +25,12 @@
 //! builds the escrow terms itself from the match template
 //! (`sdk::connect::wager`); the request names no branch, signer or recipient.
 //!
+//! A connected application may also carry escrow terms a person typed into
+//! its page (DSM Amendment A42). The application is an input device for the
+//! wallet: the terms open the wallet's own escrow screen, the person sees and
+//! may change every term there, and only their approval on the device locks a
+//! stake, through `escrow.lock`, on the terms they approved. No grant covers it.
+//!
 //! The relay is transport, never evidence. A request inside its grant is
 //! carried out by the router's own production routes, exactly as the player
 //! would by hand; what the application learns from an answer is a
@@ -214,6 +220,7 @@ fn waits(
             .map(|why| format!("the relationship with the application is settling: {why}"))),
         Request::Holdings { .. }
         | Request::EscrowLock(..)
+        | Request::EscrowTerms(..)
         | Request::EscrowRelease { .. }
         | Request::Contribute(..)
         | Request::ContributionRelease { .. }
@@ -313,6 +320,7 @@ fn duel_belongs_to(session: &store::WalletSession, request: &Request) -> Result<
         | Request::Contacts
         | Request::Sign { .. }
         | Request::EscrowLock(..)
+        | Request::EscrowTerms(..)
         | Request::EscrowRelease { .. }
         | Request::Contribute(..)
         | Request::ContributionRelease { .. }
@@ -808,9 +816,32 @@ impl AppRouterImpl {
         let (request_body, request) = read_request(&held.request, &session)?;
         let summary = describe_request(&request);
         let name = session.display_name.clone();
-        let (outcome, line) = match generated::ConnectDecision::try_from(req.decision) {
+        let decision = generated::ConnectDecision::try_from(req.decision);
+        // Escrow terms (A42) are locked as the person approved them on the
+        // wallet's escrow screen, and only then: those terms come with the
+        // approval, and with nothing else.
+        let approved_terms = match (&request, decision, req.escrow_terms) {
+            (Request::EscrowTerms(..), Ok(generated::ConnectDecision::Approve), Some(terms)) => {
+                Some(terms)
+            }
+            (Request::EscrowTerms(..), Ok(generated::ConnectDecision::Approve), None) => {
+                return Err(format!(
+                    "{ROUTE}: escrow terms are approved with the terms you approved on the escrow screen"
+                ))
+            }
+            (_, _, Some(..)) => {
+                return Err(format!(
+                    "{ROUTE}: escrow terms come only with the approval of an escrow-terms request"
+                ))
+            }
+            (_, _, None) => None,
+        };
+        let (outcome, line) = match decision {
             Ok(generated::ConnectDecision::Approve) => {
-                match self.carry_out_approved(&session, &held).await? {
+                match self
+                    .carry_out_approved(&session, &held, approved_terms.as_ref())
+                    .await?
+                {
                     Approved::Done(generated::ConnectOutcome::CarriedOut, _) => (
                         generated::ConnectOutcome::CarriedOut,
                         format!("{name}: {summary}, carried out."),
@@ -920,14 +951,26 @@ impl AppRouterImpl {
     /// Carry out a request the player approved. A payment waits while the
     /// relationship with the application is catching up: the approval is
     /// kept, and the next sync carries it out. Called under [`PROCESSING`].
+    ///
+    /// Escrow terms (DSM Amendment A42) are locked on `approved_terms`, the
+    /// terms the person approved on the escrow screen, and an approval of them
+    /// is never kept: when they cannot be locked now, the request goes on
+    /// waiting for the person, who approves it again.
     async fn carry_out_approved(
         &self,
         session: &store::WalletSession,
         held: &store::PendingRow,
+        approved_terms: Option<&generated::EscrowLockRequest>,
     ) -> Result<Approved, String> {
         let (request_body, request) = read_request(&held.request, session)?;
         let seq = request_body.seq;
+        let terms = matches!(request, Request::EscrowTerms(..));
         let keep = |why: String| {
+            if terms {
+                return Err(format!(
+                    "the escrow is not locked yet, and still waits for you: {why}. Approve it again then"
+                ));
+            }
             store::approve_pending(&session.session_id, seq)
                 .map(|()| Approved::Waits(why))
                 .map_err(|e| e.to_string())
@@ -948,13 +991,32 @@ impl AppRouterImpl {
         }
         // Approved by hand, outside the grant: what it commits is bound to
         // it, and counts nothing against the grant.
-        let executed = crate::sdk::connect::operations::carrying_out(
-            session.session_id,
-            seq,
-            None,
-            Box::pin(self.execute(session, seq, &request)),
-        )
-        .await;
+        let executed = match (&request, approved_terms) {
+            (Request::EscrowTerms(..), Some(approved)) => {
+                crate::sdk::connect::operations::carrying_out(
+                    session.session_id,
+                    seq,
+                    None,
+                    Box::pin(self.lock_approved_terms(approved)),
+                )
+                .await
+            }
+            (Request::EscrowTerms(..), None) => {
+                return Err(
+                    "escrow terms are locked only on the terms you approve on the escrow screen"
+                        .into(),
+                )
+            }
+            _ => {
+                crate::sdk::connect::operations::carrying_out(
+                    session.session_id,
+                    seq,
+                    None,
+                    Box::pin(self.execute(session, seq, &request)),
+                )
+                .await
+            }
+        };
         let outcome = executed.outcome;
         let reason = executed.reason.clone();
         self.finish(
@@ -1020,7 +1082,7 @@ impl AppRouterImpl {
             let lock = session_lock(&session.session_id)?;
             let one = lock.lock().await;
             let current = connected(&session.session_id)?;
-            let approved = Box::pin(self.carry_out_approved(&current, &held)).await?;
+            let approved = Box::pin(self.carry_out_approved(&current, &held, None)).await?;
             drop(one);
             if let Approved::Waits(why) = approved {
                 return Err(format!("request {} is approved and waits: {why}", held.seq));
@@ -1375,6 +1437,12 @@ impl AppRouterImpl {
                 )),
                 Err(e) => Executed::failed(e),
             },
+            // No grant covers escrow terms (A42): they are locked only from the
+            // person's approval, on the terms they approved
+            // (`lock_approved_terms`).
+            Request::EscrowTerms(..) => Executed::failed(
+                "escrow terms are locked only on the terms you approve on the escrow screen",
+            ),
             Request::EscrowLock(lock) => match Box::pin(self.lock_stake(session, lock)).await {
                 Ok(locked) => Executed::carried_out(Some(
                     generated::app_response_body_v1::Result::EscrowLock(locked),
@@ -1708,6 +1776,30 @@ impl AppRouterImpl {
             external_commitment: created.external_commitment.to_vec(),
             position: created.position,
         })
+    }
+
+    /// Lock escrow terms the person approved on the wallet's escrow screen
+    /// (DSM Amendment A42), through `escrow.lock` exactly as the screen locks
+    /// them by hand. The application's terms are never what is locked: these
+    /// are, whatever the person changed.
+    async fn lock_approved_terms(&self, approved: &generated::EscrowLockRequest) -> Executed {
+        let set = match own_set() {
+            Ok(set) => set,
+            Err(e) => return Executed::failed(e),
+        };
+        match self.lock_escrow(approved, &set).await {
+            Ok(created) => Executed::carried_out(Some(
+                generated::app_response_body_v1::Result::EscrowTerms(
+                    generated::ConnectEscrowLockResultV1 {
+                        vault_id: created.vault_id.to_vec(),
+                        verdict_cell: created.verdict_cell.to_vec(),
+                        external_commitment: created.external_commitment.to_vec(),
+                        position: created.position,
+                    },
+                ),
+            )),
+            Err(e) => Executed::failed(e),
+        }
     }
 
     /// Write at a cell of the connected application's (DSM Amendment A35).
@@ -2324,6 +2416,22 @@ impl AppRouterImpl {
                     "whether the wallet holds the object shows when it proves what it owns".into();
             }
             Request::EscrowLock(lock) => self.lock_fact(&session, lock, &mut status).await?,
+            // The terms are the person's (A42): this account has nothing to
+            // hold them to, so the answer is shown as the wallet's word.
+            Request::EscrowTerms(..) => match &answer {
+                Some(generated::AppResponseBodyV1 {
+                    outcome,
+                    result: Some(generated::app_response_body_v1::Result::EscrowTerms(locked)),
+                    ..
+                }) if *outcome == generated::ConnectOutcome::CarriedOut as i32 => {
+                    status.escrow_terms = Some(locked.clone());
+                    status.fact_detail = "the wallet says the person locked this vault on terms \
+                                          they approved: a notification; the vault and its \
+                                          verdict cell are read from DSM"
+                        .into();
+                }
+                _ => status.fact_detail = "no escrow the person approved answers it yet".into(),
+            },
             Request::EscrowRelease { vault_ids } => {
                 self.release_fact(&session, req.seq, vault_ids, &mut status)
                     .await?
@@ -2955,6 +3063,7 @@ impl AppRouterImpl {
             Some(Intent::EscrowRelease(k)) => Body::EscrowRelease(k),
             Some(Intent::Contribute(k)) => Body::Contribute(k),
             Some(Intent::AppCellWrite(k)) => Body::AppCellWrite(k),
+            Some(Intent::EscrowTerms(k)) => Body::EscrowTerms(k),
             Some(Intent::ContributionRelease(k)) => Body::ContributionRelease(k),
             Some(Intent::DuelSessionKey(k)) => Body::DuelSessionKey(k),
             Some(Intent::DuelLock(k)) => Body::DuelLock(k),
@@ -3221,9 +3330,13 @@ fn pending_list() -> Result<generated::ConnectPendingListV1, String> {
         let Some(session) = store::session(&row.session_id).map_err(|e| e.to_string())? else {
             continue;
         };
-        let summary = match read_request(&row.request, &session) {
-            Ok((_, request)) => describe_request(&request),
-            Err(e) => format!("unreadable request: {e}"),
+        let (summary, escrow_terms) = match read_request(&row.request, &session) {
+            Ok((_, Request::EscrowTerms(terms))) => (
+                describe_request(&Request::EscrowTerms(terms.clone())),
+                Some(terms.to_lock_request()),
+            ),
+            Ok((_, request)) => (describe_request(&request), None),
+            Err(e) => (format!("unreadable request: {e}"), None),
         };
         pending.push(generated::ConnectPendingV1 {
             session_id: row.session_id.to_vec(),
@@ -3232,6 +3345,7 @@ fn pending_list() -> Result<generated::ConnectPendingListV1, String> {
             summary,
             reason: row.reason,
             approved: row.state == store::PendingState::Approved,
+            escrow_terms,
         });
     }
     Ok(generated::ConnectPendingListV1 { pending })

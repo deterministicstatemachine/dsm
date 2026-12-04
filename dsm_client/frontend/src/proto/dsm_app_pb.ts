@@ -32150,6 +32150,67 @@ export class ConnectContributionReleaseV1 extends Message<ConnectContributionRel
 }
 
 /**
+ * @generated from message dsm.ConnectEscrowTermsV1
+ */
+export class ConnectEscrowTermsV1 extends Message<ConnectEscrowTermsV1> {
+  /**
+   * X, the agreed bytes as entered: 1..256
+   *
+   * @generated from field: bytes external = 1;
+   */
+  external = new Uint8Array(0);
+
+  /**
+   * @generated from field: bytes token_policy_commit = 2;
+   */
+  tokenPolicyCommit = new Uint8Array(0);
+
+  /**
+   * token units, as entered
+   *
+   * @generated from field: string amount_entered = 3;
+   */
+  amountEntered = "";
+
+  /**
+   * 1..16, as entered
+   *
+   * @generated from field: repeated dsm.EscrowLockOutcomeV1 outcomes = 4;
+   */
+  outcomes: EscrowLockOutcomeV1[] = [];
+
+  constructor(data?: PartialMessage<ConnectEscrowTermsV1>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "dsm.ConnectEscrowTermsV1";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "external", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
+    { no: 2, name: "token_policy_commit", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
+    { no: 3, name: "amount_entered", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 4, name: "outcomes", kind: "message", T: EscrowLockOutcomeV1, repeated: true },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ConnectEscrowTermsV1 {
+    return new ConnectEscrowTermsV1().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): ConnectEscrowTermsV1 {
+    return new ConnectEscrowTermsV1().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): ConnectEscrowTermsV1 {
+    return new ConnectEscrowTermsV1().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: ConnectEscrowTermsV1 | PlainMessage<ConnectEscrowTermsV1> | undefined, b: ConnectEscrowTermsV1 | PlainMessage<ConnectEscrowTermsV1> | undefined): boolean {
+    return proto3.util.equals(ConnectEscrowTermsV1, a, b);
+  }
+}
+
+/**
  * @generated from message dsm.ConnectAppCellWriteV1
  */
 export class ConnectAppCellWriteV1 extends Message<ConnectAppCellWriteV1> {
@@ -33175,6 +33236,12 @@ export class AppRequestBodyV1 extends Message<AppRequestBodyV1> {
      */
     value: ConnectAppCellWriteV1;
     case: "appCellWrite";
+  } | {
+    /**
+     * @generated from field: dsm.ConnectEscrowTermsV1 escrow_terms = 29;
+     */
+    value: ConnectEscrowTermsV1;
+    case: "escrowTerms";
   } | { case: undefined; value?: undefined } = { case: undefined };
 
   constructor(data?: PartialMessage<AppRequestBodyV1>) {
@@ -33206,6 +33273,7 @@ export class AppRequestBodyV1 extends Message<AppRequestBodyV1> {
     { no: 26, name: "contribute", kind: "message", T: ConnectContributeV1, oneof: "kind" },
     { no: 27, name: "contribution_release", kind: "message", T: ConnectContributionReleaseV1, oneof: "kind" },
     { no: 28, name: "app_cell_write", kind: "message", T: ConnectAppCellWriteV1, oneof: "kind" },
+    { no: 29, name: "escrow_terms", kind: "message", T: ConnectEscrowTermsV1, oneof: "kind" },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): AppRequestBodyV1 {
@@ -34124,6 +34192,14 @@ export class AppResponseBodyV1 extends Message<AppResponseBodyV1> {
      */
     value: ConnectAppCellWriteResultV1;
     case: "appCellWrite";
+  } | {
+    /**
+     * the vault the person's approval locked, and its verdict cell
+     *
+     * @generated from field: dsm.ConnectEscrowLockResultV1 escrow_terms = 25;
+     */
+    value: ConnectEscrowLockResultV1;
+    case: "escrowTerms";
   } | { case: undefined; value?: undefined } = { case: undefined };
 
   constructor(data?: PartialMessage<AppResponseBodyV1>) {
@@ -34153,6 +34229,7 @@ export class AppResponseBodyV1 extends Message<AppResponseBodyV1> {
     { no: 22, name: "contribute", kind: "message", T: ConnectEscrowLockResultV1, oneof: "result" },
     { no: 23, name: "contribution_release", kind: "message", T: ConnectEscrowReleaseResultV1, oneof: "result" },
     { no: 24, name: "app_cell_write", kind: "message", T: ConnectAppCellWriteResultV1, oneof: "result" },
+    { no: 25, name: "escrow_terms", kind: "message", T: ConnectEscrowLockResultV1, oneof: "result" },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): AppResponseBodyV1 {
@@ -34638,6 +34715,14 @@ export class ConnectPendingV1 extends Message<ConnectPendingV1> {
    */
   approved = false;
 
+  /**
+   * An escrow-terms request (A42): the terms as the application carried them,
+   * for the wallet's own escrow screen to open with. Unset for any other.
+   *
+   * @generated from field: dsm.EscrowLockRequest escrow_terms = 7;
+   */
+  escrowTerms?: EscrowLockRequest;
+
   constructor(data?: PartialMessage<ConnectPendingV1>) {
     super();
     proto3.util.initPartial(data, this);
@@ -34652,6 +34737,7 @@ export class ConnectPendingV1 extends Message<ConnectPendingV1> {
     { no: 4, name: "summary", kind: "scalar", T: 9 /* ScalarType.STRING */ },
     { no: 5, name: "reason", kind: "scalar", T: 9 /* ScalarType.STRING */ },
     { no: 6, name: "approved", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
+    { no: 7, name: "escrow_terms", kind: "message", T: EscrowLockRequest },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ConnectPendingV1 {
@@ -34727,6 +34813,16 @@ export class ConnectRespondRequestV1 extends Message<ConnectRespondRequestV1> {
    */
   decision = ConnectDecision.UNSPECIFIED;
 
+  /**
+   * An escrow-terms request (A42) approved: the terms exactly as the person
+   * approved them on the wallet's escrow screen, changed or not. They are what
+   * escrow.lock locks; the request's own terms are never locked in their place.
+   * Required to approve that request, and refused with any other.
+   *
+   * @generated from field: dsm.EscrowLockRequest escrow_terms = 4;
+   */
+  escrowTerms?: EscrowLockRequest;
+
   constructor(data?: PartialMessage<ConnectRespondRequestV1>) {
     super();
     proto3.util.initPartial(data, this);
@@ -34738,6 +34834,7 @@ export class ConnectRespondRequestV1 extends Message<ConnectRespondRequestV1> {
     { no: 1, name: "session_id", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
     { no: 2, name: "seq", kind: "scalar", T: 4 /* ScalarType.UINT64 */ },
     { no: 3, name: "decision", kind: "enum", T: proto3.getEnumType(ConnectDecision) },
+    { no: 4, name: "escrow_terms", kind: "message", T: EscrowLockRequest },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ConnectRespondRequestV1 {
@@ -35138,6 +35235,12 @@ export class ConnectAppRequestIntentV1 extends Message<ConnectAppRequestIntentV1
      */
     value: ConnectAppCellWriteV1;
     case: "appCellWrite";
+  } | {
+    /**
+     * @generated from field: dsm.ConnectEscrowTermsV1 escrow_terms = 29;
+     */
+    value: ConnectEscrowTermsV1;
+    case: "escrowTerms";
   } | { case: undefined; value?: undefined } = { case: undefined };
 
   constructor(data?: PartialMessage<ConnectAppRequestIntentV1>) {
@@ -35168,6 +35271,7 @@ export class ConnectAppRequestIntentV1 extends Message<ConnectAppRequestIntentV1
     { no: 26, name: "contribute", kind: "message", T: ConnectContributeV1, oneof: "kind" },
     { no: 27, name: "contribution_release", kind: "message", T: ConnectContributionReleaseV1, oneof: "kind" },
     { no: 28, name: "app_cell_write", kind: "message", T: ConnectAppCellWriteV1, oneof: "kind" },
+    { no: 29, name: "escrow_terms", kind: "message", T: ConnectEscrowTermsV1, oneof: "kind" },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ConnectAppRequestIntentV1 {
@@ -35465,6 +35569,15 @@ export class ConnectAppStatusV1 extends Message<ConnectAppStatusV1> {
    */
   appCellStep = new Uint8Array(0);
 
+  /**
+   * An escrow-terms request (A42): what the wallet's answer says the person's
+   * approval locked. A notification, never a fact: the terms are the person's,
+   * so this account has nothing to hold them to. Read the vault from DSM.
+   *
+   * @generated from field: dsm.ConnectEscrowLockResultV1 escrow_terms = 22;
+   */
+  escrowTerms?: ConnectEscrowLockResultV1;
+
   constructor(data?: PartialMessage<ConnectAppStatusV1>) {
     super();
     proto3.util.initPartial(data, this);
@@ -35494,6 +35607,7 @@ export class ConnectAppStatusV1 extends Message<ConnectAppStatusV1> {
     { no: 19, name: "answer_signature", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
     { no: 20, name: "app_cell", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
     { no: 21, name: "app_cell_step", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
+    { no: 22, name: "escrow_terms", kind: "message", T: ConnectEscrowLockResultV1 },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ConnectAppStatusV1 {

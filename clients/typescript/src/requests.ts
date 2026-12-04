@@ -77,6 +77,18 @@ export interface Opponent {
 
 export type Side = "A" | "B";
 
+/** A device, by its 32-byte id or that id in Base32 Crockford. */
+export type DeviceRef = string | Uint8Array;
+
+/** One outcome of escrow terms: its label, who decides it and who it pays, by device. */
+export interface EscrowTermsOutcome {
+  /** 1 to 64 bytes; a string is sent as its UTF-8. */
+  outcome: string | Uint8Array;
+  /** 1 to 4 devices. */
+  decidedBy: DeviceRef[];
+  pays: DeviceRef;
+}
+
 export type Ask =
   | { kind: "send"; object: ObjectRef; amount: Amount; memo: string }
   | { kind: "owns"; objects: ObjectRef[] }
@@ -96,6 +108,13 @@ export type Ask =
       memo: string;
     }
   | { kind: "collect"; stakes: Uint8Array[] }
+  | {
+      kind: "escrowTerms";
+      agreed: Uint8Array;
+      object: ObjectRef;
+      amount: string;
+      outcomes: { outcome: Uint8Array; decidedBy: DeviceRef[]; pays: DeviceRef }[];
+    }
   | { kind: "contribute"; to: Uint8Array; object: ObjectRef; amount: Amount; memo: string }
   | { kind: "takeBack"; contributions: Uint8Array[] }
   | { kind: "write"; cell: Uint8Array; writers: Uint8Array[]; payload: Uint8Array }
@@ -167,6 +186,32 @@ export const ask = {
   /** Trade `amount` of `from` for at least `atLeast` of `to`, through this application's vaults. */
   trade(from: ObjectRef, to: ObjectRef, amount: Amount, atLeast: Amount): Ask {
     return { kind: "trade", from, to, amount, atLeast };
+  },
+  /**
+   * Escrow terms a person typed into this application (DSM Amendment A42).
+   * The application is an input device for the wallet: the terms open the
+   * wallet's own escrow screen, where the person sees and may change every
+   * term, signer and recipient, and only their approval on the device locks
+   * anything. Never in a grant. The result's `escrow` is the vault and verdict
+   * cell the wallet says it locked: a notification; read the escrow from DSM.
+   */
+  escrow(terms: {
+    /** The agreed text or bytes, 1 to 256 bytes; the vault keeps only its hash. */
+    agreed: string | Uint8Array;
+    object: ObjectRef;
+    /** In the object's own units, exactly as the person entered it: the wallet reads it. */
+    amount: string;
+    /** 1 to 16. */
+    outcomes: EscrowTermsOutcome[];
+  }): Ask {
+    const bytes = (v: string | Uint8Array) => (typeof v === "string" ? new TextEncoder().encode(v) : v);
+    return {
+      kind: "escrowTerms",
+      agreed: bytes(terms.agreed),
+      object: terms.object,
+      amount: terms.amount,
+      outcomes: terms.outcomes.map((o) => ({ outcome: bytes(o.outcome), decidedBy: o.decidedBy, pays: o.pays })),
+    };
   },
   /** Matches this application referees. */
   match: {

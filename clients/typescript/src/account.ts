@@ -27,6 +27,7 @@ import {
   ConnectContributionReleaseV1,
   ConnectEscrowLockV1,
   ConnectEscrowReleaseV1,
+  ConnectEscrowTermsV1,
   ConnectHoldingsV1,
   ConnectOfferRefV1,
   ConnectPayV1,
@@ -39,6 +40,8 @@ import {
   ConnectSessionRefV1,
   ConnectSignV1,
   ConnectSwapV1,
+  EscrowLockOutcomeV1,
+  EscrowLockRequest,
   EscrowOutcomeRequest,
   FaucetClaimRequest,
   OnlineTransferSmartRequest,
@@ -68,7 +71,7 @@ import {
   type Owned,
 } from "./objects.js";
 import { connectReply, payload } from "./replies.js";
-import type { Ask, Cap, Grant } from "./requests.js";
+import type { Ask, Cap, DeviceRef, Grant } from "./requests.js";
 import {
   connectionOf,
   pendingOf,
@@ -290,6 +293,25 @@ export class Account {
         };
       case "collect":
         return { case: "escrowRelease", value: new ConnectEscrowReleaseV1({ vaultIds: a.stakes }) };
+      case "escrowTerms": {
+        const device = (d: DeviceRef) => (typeof d === "string" ? decodeId(d, "a device") : d);
+        return {
+          case: "escrowTerms",
+          value: new ConnectEscrowTermsV1({
+            external: a.agreed,
+            tokenPolicyCommit: await this.objectId(a.object),
+            amountEntered: a.amount,
+            outcomes: a.outcomes.map(
+              (o) =>
+                new EscrowLockOutcomeV1({
+                  outcome: o.outcome,
+                  decidedBy: o.decidedBy.map(device),
+                  pays: device(o.pays),
+                }),
+            ),
+          }),
+        };
+      }
       case "contribute":
         return {
           case: "contribute",
@@ -658,13 +680,24 @@ export class WalletAccount extends Account {
     return connectReply(route, envelope, "pending").pending.map(pendingOf);
   }
 
-  /** Approve or decline a waiting request. */
-  async respond(connection: ConnectionRef, seq: bigint, decision: "approve" | "decline"): Promise<ConnectDecidedV1> {
+  /**
+   * Approve or decline a waiting request. Escrow terms (DSM Amendment A42) are
+   * approved with `terms`: the terms the player approved, changed or not,
+   * which are what the wallet locks. A pending escrow-terms request carries
+   * the application's as `raw.escrowTerms`.
+   */
+  async respond(
+    connection: ConnectionRef,
+    seq: bigint,
+    decision: "approve" | "decline",
+    terms?: EscrowLockRequest,
+  ): Promise<ConnectDecidedV1> {
     const route = "connect.respond";
     const request = new ConnectRespondRequestV1({
       sessionId: rawOf(connection, "the connection id"),
       seq,
       decision: decision === "approve" ? ConnectDecision.APPROVE : ConnectDecision.DECLINE,
+      escrowTerms: terms,
     });
     return connectReply(route, await this.ingress.call("invoke", route, request), "decided");
   }

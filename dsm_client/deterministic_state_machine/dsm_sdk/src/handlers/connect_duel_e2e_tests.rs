@@ -236,6 +236,7 @@ async fn approved_by_the_player(
                 session_id: sid.to_vec(),
                 seq,
                 decision: generated::ConnectDecision::Approve as i32,
+                escrow_terms: None,
             }),
         )
         .await,

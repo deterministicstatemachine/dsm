@@ -127,6 +127,12 @@ export interface Result {
   price?: { amountIn: bigint; amountOut: bigint; hops: number };
   /** fact "signed": the statement the wallet signed, and its signature over `raw.answerBody`. */
   signed?: { statement: string; signature: Uint8Array };
+  /**
+   * Escrow terms (DSM Amendment A42): the vault the wallet says the person's
+   * approval locked, and its verdict cell. The wallet's word, never a fact:
+   * the terms are the person's, so read the escrow itself from DSM.
+   */
+  escrow?: { vault: Uint8Array; cell: Uint8Array };
   raw: ConnectAppStatusV1;
 }
 
@@ -157,6 +163,9 @@ export function resultOf(ref: RequestRef, s: ConnectAppStatusV1): Result {
     result.price = { amountIn: s.quote.amountIn, amountOut: s.quote.amountOut, hops: s.quote.hops };
   }
   if (s.fact === ConnectFact.SIGNED) result.signed = { statement: s.signedStatement, signature: s.answerSignature };
+  if (s.escrowTerms !== undefined && s.escrowTerms.vaultId.length > 0) {
+    result.escrow = { vault: s.escrowTerms.vaultId, cell: s.escrowTerms.verdictCell };
+  }
   return result;
 }
 

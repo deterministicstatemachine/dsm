@@ -1182,6 +1182,7 @@ async fn a_signature_waits_for_its_holder_and_covers_the_words_shown() {
             session_id: session.to_vec(),
             seq,
             decision: decision as i32,
+            escrow_terms: None,
         })
     };
 
@@ -1337,6 +1338,7 @@ async fn a_payment_approved_by_hand_waits_while_the_relationship_settles() {
             session_id: session.to_vec(),
             seq: outside,
             decision: generated::ConnectDecision::Approve as i32,
+            escrow_terms: None,
         }),
     )
     .await;
@@ -1826,6 +1828,7 @@ async fn a_granted_payment_does_not_run_while_the_wallet_is_locked() {
             session_id: session.to_vec(),
             seq: outside,
             decision: generated::ConnectDecision::Approve as i32,
+            escrow_terms: None,
         }),
     )
     .await;
@@ -2224,6 +2227,7 @@ async fn declining_a_request_its_crashed_run_carried_out_records_it_carried_out(
                 session_id: session.to_vec(),
                 seq: outside,
                 decision: decision as i32,
+                escrow_terms: None,
             }),
         )
     };

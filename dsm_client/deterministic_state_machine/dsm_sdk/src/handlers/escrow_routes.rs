@@ -273,53 +273,61 @@ impl AppRouterImpl {
     /// `escrow.lock`: `escrow.create` with each outcome's signers and recipient
     /// named by device id, resolved by the SDK (`escrow_flow::branches_named`).
     async fn escrow_lock(&self, i: &AppInvoke, set: &StorageSet) -> AppResult {
-        const ROUTE: &str = "escrow.lock";
         let req: generated::EscrowLockRequest = match request(i) {
             Ok(r) => r,
             Err(e) => return err(e),
         };
-        let intent = match (|| -> Result<CreateEscrowIntent, String> {
-            let token = d32(&req.token_policy_commit, "token_policy_commit", ROUTE)?;
-            let amount = entered(&req.amount_entered, &token, "stake", ROUTE)?;
-            if amount == 0 {
-                return Err(format!("{ROUTE}: the stake must be positive"));
-            }
-            let outcomes = req
-                .outcomes
-                .iter()
-                .map(|o| {
-                    Ok(LockOutcome {
-                        outcome: o.outcome.clone(),
-                        decided_by: o
-                            .decided_by
-                            .iter()
-                            .map(|d| d32(d, "decided_by", ROUTE))
-                            .collect::<Result<Vec<_>, String>>()?,
-                        pays: d32(&o.pays, "pays", ROUTE)?,
-                    })
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            let branches = crate::sdk::escrow_flow::branches_named(&self.core_sdk, &outcomes)
-                .map_err(|e| format!("{ROUTE}: {e}"))?;
-            let counterpart = match req.counterpart_vault_id.as_slice() {
-                [] => None,
-                bytes => Some(d32(bytes, "counterpart_vault_id", ROUTE)?),
-            };
-            Ok(CreateEscrowIntent {
-                external: req.external.clone(),
-                token,
-                amount,
-                branches,
-                counterpart,
-            })
-        })() {
-            Ok(v) => v,
-            Err(e) => return err(e),
-        };
-        match crate::sdk::escrow_flow::create(&self.core_sdk, set, &intent).await {
+        match self.lock_escrow(&req, set).await {
             Ok(done) => created_response(done),
-            Err(e) => err(format!("{ROUTE}: {e}")),
+            Err(e) => err(e),
         }
+    }
+
+    /// What `escrow.lock` does with its request. A Connect escrow-terms
+    /// request (DSM Amendment A42) the person approved locks through this
+    /// too, on the terms they approved.
+    pub(crate) async fn lock_escrow(
+        &self,
+        req: &generated::EscrowLockRequest,
+        set: &StorageSet,
+    ) -> Result<EscrowCreated, String> {
+        const ROUTE: &str = "escrow.lock";
+        let token = d32(&req.token_policy_commit, "token_policy_commit", ROUTE)?;
+        let amount = entered(&req.amount_entered, &token, "stake", ROUTE)?;
+        if amount == 0 {
+            return Err(format!("{ROUTE}: the stake must be positive"));
+        }
+        let outcomes = req
+            .outcomes
+            .iter()
+            .map(|o| {
+                Ok(LockOutcome {
+                    outcome: o.outcome.clone(),
+                    decided_by: o
+                        .decided_by
+                        .iter()
+                        .map(|d| d32(d, "decided_by", ROUTE))
+                        .collect::<Result<Vec<_>, String>>()?,
+                    pays: d32(&o.pays, "pays", ROUTE)?,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let branches = crate::sdk::escrow_flow::branches_named(&self.core_sdk, &outcomes)
+            .map_err(|e| format!("{ROUTE}: {e}"))?;
+        let counterpart = match req.counterpart_vault_id.as_slice() {
+            [] => None,
+            bytes => Some(d32(bytes, "counterpart_vault_id", ROUTE)?),
+        };
+        let intent = CreateEscrowIntent {
+            external: req.external.clone(),
+            token,
+            amount,
+            branches,
+            counterpart,
+        };
+        crate::sdk::escrow_flow::create(&self.core_sdk, set, &intent)
+            .await
+            .map_err(|e| format!("{ROUTE}: {e}"))
     }
 
     fn outcome_intent(i: &AppInvoke, route: &str) -> Result<OutcomeIntent, String> {

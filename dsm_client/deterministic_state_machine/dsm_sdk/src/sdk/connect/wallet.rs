@@ -342,6 +342,14 @@ pub fn describe_request(request: &Request) -> String {
         },
         Request::Sign { statement } => format!("Sign this: \"{statement}\""),
         Request::Contacts => "Share your contacts' DSM IDs".to_string(),
+        // The amount is the application's text: it is shown on the escrow
+        // screen, where the wallet reads it, and not here.
+        Request::EscrowTerms(terms) => format!(
+            "Lock an escrow in {} with {} outcome{}: check every term on your escrow screen",
+            symbol_of(&terms.policy_commit, &none),
+            terms.outcomes.len(),
+            if terms.outcomes.len() == 1 { "" } else { "s" }
+        ),
     }
 }
 

@@ -378,6 +378,116 @@ pub struct Contribute {
     pub memo: String,
 }
 
+/// One outcome of escrow terms as a person typed them (DSM Amendment A42):
+/// its label, who decides it and who it pays, by device id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TermsOutcome {
+    pub outcome: Vec<u8>,
+    pub decided_by: Vec<[u8; 32]>,
+    pub pays: [u8; 32],
+}
+
+/// Escrow terms a person typed into an application's page (DSM Amendment
+/// A42), carried as entered: what the wallet's own escrow screen opens with.
+/// Nothing here is ever locked. Only the terms the person approves on the
+/// device are, through `escrow.lock`, whatever they changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EscrowTerms {
+    /// `X`, the agreed bytes as entered.
+    pub external: Vec<u8>,
+    pub policy_commit: [u8; 32],
+    /// In token units, as entered: the wallet parses it in its own screen.
+    pub amount_entered: String,
+    pub outcomes: Vec<TermsOutcome>,
+}
+
+/// The most outcomes escrow terms carry, as escrow terms hold them.
+pub const MAX_TERMS_OUTCOMES: usize = 16;
+
+/// The most parties that decide one outcome.
+pub const MAX_TERMS_DECIDERS: usize = 4;
+
+/// The longest outcome label.
+pub const MAX_OUTCOME_BYTES: usize = 64;
+
+/// The longest amount as entered.
+pub const MAX_AMOUNT_TEXT: usize = 64;
+
+/// Escrow terms read for their shape only: whether the wallet can lock them
+/// is decided by `escrow.lock` on the terms the person approves.
+fn escrow_terms_from_wire(r: &generated::ConnectEscrowTermsV1) -> Result<EscrowTerms, String> {
+    if r.external.is_empty() || r.external.len() > MAX_MATCH_BYTES {
+        return Err(format!(
+            "the agreed bytes of escrow terms are 1 to {MAX_MATCH_BYTES} bytes, not {}",
+            r.external.len()
+        ));
+    }
+    let amount = r.amount_entered.as_str();
+    if amount.is_empty() || amount.len() > MAX_AMOUNT_TEXT || amount.trim() != amount {
+        return Err(format!(
+            "an amount as entered is 1 to {MAX_AMOUNT_TEXT} characters, with no space around them"
+        ));
+    }
+    if r.outcomes.is_empty() || r.outcomes.len() > MAX_TERMS_OUTCOMES {
+        return Err(format!(
+            "escrow terms list 1 to {MAX_TERMS_OUTCOMES} outcomes, not {}",
+            r.outcomes.len()
+        ));
+    }
+    let mut outcomes = Vec::with_capacity(r.outcomes.len());
+    for o in &r.outcomes {
+        if o.outcome.is_empty() || o.outcome.len() > MAX_OUTCOME_BYTES {
+            return Err(format!(
+                "an outcome's label is 1 to {MAX_OUTCOME_BYTES} bytes, not {}",
+                o.outcome.len()
+            ));
+        }
+        if o.decided_by.is_empty() || o.decided_by.len() > MAX_TERMS_DECIDERS {
+            return Err(format!(
+                "an outcome is decided by 1 to {MAX_TERMS_DECIDERS} parties, not {}",
+                o.decided_by.len()
+            ));
+        }
+        outcomes.push(TermsOutcome {
+            outcome: o.outcome.clone(),
+            decided_by: o
+                .decided_by
+                .iter()
+                .map(|d| d32(d, "a party deciding an outcome"))
+                .collect::<Result<_, _>>()?,
+            pays: d32(&o.pays, "the party an outcome pays")?,
+        });
+    }
+    Ok(EscrowTerms {
+        external: r.external.clone(),
+        policy_commit: d32(&r.token_policy_commit, "the escrow's object")?,
+        amount_entered: amount.to_string(),
+        outcomes,
+    })
+}
+
+impl EscrowTerms {
+    /// The terms as `escrow.lock` takes them: what the wallet's escrow screen
+    /// opens with. They name no linked vault.
+    pub fn to_lock_request(&self) -> generated::EscrowLockRequest {
+        generated::EscrowLockRequest {
+            external: self.external.clone(),
+            token_policy_commit: self.policy_commit.to_vec(),
+            amount_entered: self.amount_entered.clone(),
+            outcomes: self
+                .outcomes
+                .iter()
+                .map(|o| generated::EscrowLockOutcomeV1 {
+                    outcome: o.outcome.clone(),
+                    decided_by: o.decided_by.iter().map(|d| d.to_vec()).collect(),
+                    pays: o.pays.to_vec(),
+                })
+                .collect(),
+            counterpart_vault_id: Vec::new(),
+        }
+    }
+}
+
 /// A write at a cell the application names (DSM Amendment A35). It names no
 /// application: the wallet writes only the connected application's cells.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -515,6 +625,9 @@ pub enum Request {
     Sign {
         statement: String,
     },
+    /// Escrow terms a person typed into the application's page (DSM Amendment
+    /// A42): opened on the wallet's own escrow screen, and never in a grant.
+    EscrowTerms(EscrowTerms),
 }
 
 /// The longest setup a duel lock carries.
@@ -759,6 +872,7 @@ pub fn request_from_wire(body: &generated::AppRequestBodyV1) -> Result<Request, 
         }),
         Some(Kind::Contribute(r)) => Ok(Request::Contribute(contribute_from_wire(r)?)),
         Some(Kind::AppCellWrite(r)) => Ok(Request::AppCellWrite(app_cell_write_from_wire(r)?)),
+        Some(Kind::EscrowTerms(r)) => Ok(Request::EscrowTerms(escrow_terms_from_wire(r)?)),
         Some(Kind::ContributionRelease(r)) => Ok(Request::ContributionRelease {
             vault_ids: vaults_named(&r.vault_ids, MAX_RELEASED_CONTRIBUTIONS)?,
         }),
@@ -862,6 +976,12 @@ pub fn decide(
         Request::Sign { .. } => {
             Decision::Outside("only you can sign this, so it always waits for you".into())
         }
+        // The application is an input device for the wallet (DSM Amendment
+        // A42): no grant locks anything on its terms.
+        Request::EscrowTerms(..) => Decision::Outside(
+            "only you can lock an escrow, on terms you check and may change, so it always waits for you"
+                .into(),
+        ),
         Request::Contacts => match of_kind(ScopeKind::Contacts).next() {
             Some(..) => Decision::InScope { spend: None },
             None => Decision::Outside("the grant does not let it see your contacts".into()),
