@@ -119,6 +119,7 @@ export type Ask =
   | { kind: "closeVault"; vault: Uint8Array }
   | { kind: "decideEscrow"; vault: Uint8Array; outcome: string }
   | { kind: "collectEscrow"; vault: Uint8Array }
+  | { kind: "addToken"; object: ObjectRef }
   | { kind: "contribute"; to: Uint8Array; object: ObjectRef; amount: Amount; memo: string }
   | { kind: "takeBack"; contributions: Uint8Array[] }
   | { kind: "write"; cell: Uint8Array; writers: Uint8Array[]; payload: Uint8Array }
@@ -238,6 +239,15 @@ export const ask = {
   /** Collect an escrow that pays the person (A43): waits for their approval. */
   collectEscrow(vault: Uint8Array): Ask {
     return { kind: "collectEscrow", vault };
+  },
+  /**
+   * Add a token to the person's wallet (DSM Amendment A44): any token, by its
+   * address. The wallet shows the whole address and runs its own
+   * tokens.addByAnchor only once the person approves it on the device. Never
+   * in a grant.
+   */
+  addToken(object: ObjectRef): Ask {
+    return { kind: "addToken", object };
   },
   /** Matches this application referees. */
   match: {

@@ -30,6 +30,7 @@ import {
   ConnectEscrowTermsV1,
   ConnectVaultOpenV1,
   ConnectVaultCloseV1,
+  ConnectTokenAddV1,
   ConnectEscrowDecideV1,
   ConnectEscrowCollectV1,
   ConnectHoldingsV1,
@@ -329,6 +330,8 @@ export class Account {
         };
       case "closeVault":
         return { case: "vaultClose", value: new ConnectVaultCloseV1({ vaultId: a.vault }) };
+      case "addToken":
+        return { case: "tokenAdd", value: new ConnectTokenAddV1({ anchor: await this.objectId(a.object) }) };
       case "decideEscrow":
         return {
           case: "escrowDecide",

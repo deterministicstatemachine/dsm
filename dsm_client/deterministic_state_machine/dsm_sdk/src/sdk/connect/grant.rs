@@ -645,6 +645,11 @@ pub enum Request {
     EscrowCollect {
         vault_id: [u8; 32],
     },
+    /// Add a token to the wallet by its anchor (DSM Amendment A44): never in
+    /// a grant.
+    TokenAdd {
+        anchor: [u8; 32],
+    },
 }
 
 /// A liquidity vault a person asked to open on an application's page (DSM
@@ -958,6 +963,9 @@ pub fn request_from_wire(body: &generated::AppRequestBodyV1) -> Result<Request, 
         Some(Kind::EscrowCollect(r)) => Ok(Request::EscrowCollect {
             vault_id: d32(&r.vault_id, "the escrow vault")?,
         }),
+        Some(Kind::TokenAdd(r)) => Ok(Request::TokenAdd {
+            anchor: d32(&r.anchor, "the token's anchor")?,
+        }),
         Some(Kind::ContributionRelease(r)) => Ok(Request::ContributionRelease {
             vault_ids: vaults_named(&r.vault_ids, MAX_RELEASED_CONTRIBUTIONS)?,
         }),
@@ -1074,6 +1082,11 @@ pub fn decide(
         ),
         Request::EscrowDecide { .. } | Request::EscrowCollect { .. } => Decision::Outside(
             "only you can decide or collect an escrow, so it always waits for you".into(),
+        ),
+        // Which tokens a wallet holds is the person's choice (DSM Amendment
+        // A44): no grant adds one.
+        Request::TokenAdd { .. } => Decision::Outside(
+            "only you choose which tokens your wallet holds, so it always waits for you".into(),
         ),
         Request::Contacts => match of_kind(ScopeKind::Contacts).next() {
             Some(..) => Decision::InScope { spend: None },

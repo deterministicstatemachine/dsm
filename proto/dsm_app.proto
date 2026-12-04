@@ -5458,6 +5458,11 @@ message ConnectEscrowDecideV1 {
 message ConnectEscrowCollectV1 {
   bytes vault_id = 1 [(dsm_fixed_len)=32];
 }
+// Add a token to the wallet, by its anchor (its policy commit): the wallet's
+// own tokens.addByAnchor, run only when the person approves it (A44).
+message ConnectTokenAddV1 {
+  bytes anchor = 1 [(dsm_fixed_len)=32];
+}
 
 // What the wallet says it did: a notification, never evidence. A reader finds
 // each vault and verdict from DSM itself.
@@ -5637,6 +5642,7 @@ message AppRequestBodyV1 {
     ConnectVaultCloseV1          vault_close          = 31;
     ConnectEscrowDecideV1        escrow_decide        = 32;
     ConnectEscrowCollectV1       escrow_collect       = 33;
+    ConnectTokenAddV1            token_add            = 34;
   }
 }
 message AppRequestV1 {
@@ -5920,6 +5926,7 @@ message ConnectAppRequestIntentV1 {
     ConnectVaultCloseV1          vault_close          = 31;
     ConnectEscrowDecideV1        escrow_decide        = 32;
     ConnectEscrowCollectV1       escrow_collect       = 33;
+    ConnectTokenAddV1            token_add            = 34;
   }
 }
 message ConnectAppRequestsQueryV1 {

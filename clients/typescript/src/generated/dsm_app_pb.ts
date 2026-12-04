@@ -32406,6 +32406,46 @@ export class ConnectEscrowCollectV1 extends Message<ConnectEscrowCollectV1> {
 }
 
 /**
+ * Add a token to the wallet, by its anchor (its policy commit): the wallet's
+ * own tokens.addByAnchor, run only when the person approves it (A44).
+ *
+ * @generated from message dsm.ConnectTokenAddV1
+ */
+export class ConnectTokenAddV1 extends Message<ConnectTokenAddV1> {
+  /**
+   * @generated from field: bytes anchor = 1;
+   */
+  anchor = new Uint8Array(0);
+
+  constructor(data?: PartialMessage<ConnectTokenAddV1>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "dsm.ConnectTokenAddV1";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "anchor", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ConnectTokenAddV1 {
+    return new ConnectTokenAddV1().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): ConnectTokenAddV1 {
+    return new ConnectTokenAddV1().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): ConnectTokenAddV1 {
+    return new ConnectTokenAddV1().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: ConnectTokenAddV1 | PlainMessage<ConnectTokenAddV1> | undefined, b: ConnectTokenAddV1 | PlainMessage<ConnectTokenAddV1> | undefined): boolean {
+    return proto3.util.equals(ConnectTokenAddV1, a, b);
+  }
+}
+
+/**
  * What the wallet says it did: a notification, never evidence. A reader finds
  * each vault and verdict from DSM itself.
  *
@@ -33617,6 +33657,12 @@ export class AppRequestBodyV1 extends Message<AppRequestBodyV1> {
      */
     value: ConnectEscrowCollectV1;
     case: "escrowCollect";
+  } | {
+    /**
+     * @generated from field: dsm.ConnectTokenAddV1 token_add = 34;
+     */
+    value: ConnectTokenAddV1;
+    case: "tokenAdd";
   } | { case: undefined; value?: undefined } = { case: undefined };
 
   constructor(data?: PartialMessage<AppRequestBodyV1>) {
@@ -33653,6 +33699,7 @@ export class AppRequestBodyV1 extends Message<AppRequestBodyV1> {
     { no: 31, name: "vault_close", kind: "message", T: ConnectVaultCloseV1, oneof: "kind" },
     { no: 32, name: "escrow_decide", kind: "message", T: ConnectEscrowDecideV1, oneof: "kind" },
     { no: 33, name: "escrow_collect", kind: "message", T: ConnectEscrowCollectV1, oneof: "kind" },
+    { no: 34, name: "token_add", kind: "message", T: ConnectTokenAddV1, oneof: "kind" },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): AppRequestBodyV1 {
@@ -35672,6 +35719,12 @@ export class ConnectAppRequestIntentV1 extends Message<ConnectAppRequestIntentV1
      */
     value: ConnectEscrowCollectV1;
     case: "escrowCollect";
+  } | {
+    /**
+     * @generated from field: dsm.ConnectTokenAddV1 token_add = 34;
+     */
+    value: ConnectTokenAddV1;
+    case: "tokenAdd";
   } | { case: undefined; value?: undefined } = { case: undefined };
 
   constructor(data?: PartialMessage<ConnectAppRequestIntentV1>) {
@@ -35707,6 +35760,7 @@ export class ConnectAppRequestIntentV1 extends Message<ConnectAppRequestIntentV1
     { no: 31, name: "vault_close", kind: "message", T: ConnectVaultCloseV1, oneof: "kind" },
     { no: 32, name: "escrow_decide", kind: "message", T: ConnectEscrowDecideV1, oneof: "kind" },
     { no: 33, name: "escrow_collect", kind: "message", T: ConnectEscrowCollectV1, oneof: "kind" },
+    { no: 34, name: "token_add", kind: "message", T: ConnectTokenAddV1, oneof: "kind" },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ConnectAppRequestIntentV1 {

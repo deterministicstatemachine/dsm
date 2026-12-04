@@ -269,6 +269,9 @@ pub fn describe_call(method: &str, args: &[u8]) -> String {
                 Some(pb::connect_app_request_intent_v1::Kind::EscrowCollect(k)) => {
                     format!("ask the wallet to collect escrow {}", short(&k.vault_id))
                 }
+                Some(pb::connect_app_request_intent_v1::Kind::TokenAdd(k)) => {
+                    format!("ask the wallet to add token {}", short(&k.anchor))
+                }
                 None => "an empty request".into(),
             },
             Err(e) => format!("make a request: unreadable arguments ({e})"),

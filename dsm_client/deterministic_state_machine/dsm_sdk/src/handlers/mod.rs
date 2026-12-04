@@ -43,6 +43,8 @@ mod connect_escrow_terms_e2e_tests;
 #[cfg(test)]
 mod connect_liquidity_e2e_tests;
 pub mod connect_routes;
+#[cfg(test)]
+mod connect_token_add_e2e_tests;
 pub mod contacts_routes;
 #[cfg(test)]
 mod counterfeit_acceptance_tests;
