@@ -244,6 +244,31 @@ pub fn describe_call(method: &str, args: &[u8]) -> String {
                         .collect::<Vec<_>>()
                         .join(", ")
                 ),
+                Some(pb::connect_app_request_intent_v1::Kind::EscrowTerms(k)) => format!(
+                    "ask the wallet to open its escrow screen with {} of {} and {} outcomes",
+                    k.amount_entered,
+                    short(&k.token_policy_commit),
+                    k.outcomes.len()
+                ),
+                Some(pb::connect_app_request_intent_v1::Kind::VaultOpen(k)) => format!(
+                    "ask the wallet to open a vault {}/{} with reserves {}/{} at {} bps",
+                    short(&k.token_a_policy_commit),
+                    short(&k.token_b_policy_commit),
+                    k.reserve_a_entered,
+                    k.reserve_b_entered,
+                    k.fee_bps
+                ),
+                Some(pb::connect_app_request_intent_v1::Kind::VaultClose(k)) => {
+                    format!("ask the wallet to close vault {}", short(&k.vault_id))
+                }
+                Some(pb::connect_app_request_intent_v1::Kind::EscrowDecide(k)) => format!(
+                    "ask the wallet to decide escrow {} as {:?}",
+                    short(&k.vault_id),
+                    String::from_utf8_lossy(&k.outcome)
+                ),
+                Some(pb::connect_app_request_intent_v1::Kind::EscrowCollect(k)) => {
+                    format!("ask the wallet to collect escrow {}", short(&k.vault_id))
+                }
                 None => "an empty request".into(),
             },
             Err(e) => format!("make a request: unreadable arguments ({e})"),
