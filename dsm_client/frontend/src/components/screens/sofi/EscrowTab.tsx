@@ -258,9 +258,9 @@ export default function EscrowTab({ tokenOptions, onMoved, asked }: Props): Reac
 
   // The lock form, filled in with a connected app's terms when it carried some.
   const [token, setToken] = useState(() => (asked === undefined ? '' : encodeBase32Crockford(asked.terms.token)));
-  const [amount, setAmount] = useState(() => asked?.terms.amountEntered ?? '');
+  const [amount, setAmount] = useState(() => (asked === undefined ? '' : asked.terms.amountEntered));
   const sentAgreement = useMemo(() => (asked === undefined ? undefined : sentOf(asked.terms.external)), [asked]);
-  const [agreement, setAgreement] = useState(() => sentAgreement?.text ?? '');
+  const [agreement, setAgreement] = useState(() => (sentAgreement === undefined ? '' : sentAgreement.text));
   const [rows, setRows] = useState<OutcomeRow[]>(() => (asked === undefined ? [newRow()] : rowsOf(asked.terms)));
   const [linked, setLinked] = useState('');
   const [created, setCreated] = useState<escrow.EscrowLocked | null>(null);
@@ -376,15 +376,15 @@ export default function EscrowTab({ tokenOptions, onMoved, asked }: Props): Reac
     const link = linked.trim() === '' ? [] : [`Linked to vault ${linked.trim()}.`];
     const lock = `Lock ${amount.trim()} ${ticker === undefined ? token : ticker} in an escrow vault?`;
     if (asked === undefined) return [lock, ...outcomes, ...link].join(' ');
-    let changed: string[];
+    let said: string;
     try {
-      changed = changesFrom(asked.terms, formTerms());
-    } catch {
-      changed = [];
+      const changed = changesFrom(asked.terms, formTerms());
+      said = changed.length === 0
+        ? `These are the terms ${asked.appName} sent, unchanged.`
+        : `You changed ${changed.join(', ')} from what ${asked.appName} sent.`;
+    } catch (e) {
+      said = `These terms could not be compared with what ${asked.appName} sent: ${messageOf(e)}.`;
     }
-    const said = changed.length === 0
-      ? `These are the terms ${asked.appName} sent, unchanged.`
-      : `You changed ${changed.join(', ')} from what ${asked.appName} sent.`;
     return [lock, ...outcomes, said].join(' ');
   };
 
