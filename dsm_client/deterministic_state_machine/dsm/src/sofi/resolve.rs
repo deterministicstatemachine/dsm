@@ -147,15 +147,6 @@ enum Next {
 /// starts at the genesis.
 const PROOF_RECORDS_TRIED: usize = 4;
 
-/// How a chain's extension ended.
-enum Extension {
-    /// It extended the chain as far as what it read establishes.
-    Extended,
-    /// The chain started at a proof record's parent, and the consumption of
-    /// that parent is not the record's step: the record establishes nothing.
-    ProofNotItsParentsConsumption(String),
-}
-
 struct Extending(D32);
 
 impl Extending {
@@ -2339,11 +2330,7 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
             Some(mut chain) => {
                 chain.resume();
                 if let Some(extending) = Extending::enter(vault_id, &chain) {
-                    if let Extension::ProofNotItsParentsConsumption(why) = self
-                        .extend_chain(&vault_id, &genesis, &mut chain, depth, until, &extending)?
-                    {
-                        return Err(VerifierFailure::Refused(why));
-                    }
+                    self.extend_chain(&vault_id, &genesis, &mut chain, depth, until, &extending)?;
                 }
                 chain
             }
@@ -2515,14 +2502,13 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
     /// `vault_id`'s chain from its newest proof record (owner ruling
     /// 2026-11-22), or with `until`, from the record whose root is `until`:
     /// Core verifies the record's one proof, back to the accepted `genesis`,
-    /// and checks that the record's trade consumed its parent. Where that
-    /// trade is the parent's last link, final at its first key over its own
-    /// objects (SoFi Amendment S34), the chain starts at the record's root;
-    /// otherwise it starts at the parent, and its first generation is the
-    /// consumption the walk judges there in full. A record whose trade is not
-    /// that consumption establishes nothing, and the next record found is
-    /// tried. Where no record stands, the chain starts at the accepted
-    /// genesis.
+    /// and checks that the record's trade consumed its parent: its parent's
+    /// last link, final at its first key over its own objects (SoFi
+    /// Amendment S34). The chain starts at the record's root. Where the last
+    /// link does not hold, the vault is not established. Where no record
+    /// stands, the genesis is the chain only while nothing consumed it; a
+    /// consumed genesis with no record is not established. A vault's history
+    /// is never walked in place of its proof (owner, 2026-12-04).
     fn proven_chain(
         &self,
         vault_id: &D32,
@@ -2573,64 +2559,60 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
             // objects as the last link (SoFi Amendment S34), none of them a
             // trader's lineage, so the chain starts at the record's root and
             // the reader holds the record's tree there. Where the last link
-            // does not hold, the chain starts at the parent and the walk
-            // judges the trade in full.
-            let mut chain =
-                match self.last_link(vault_id, head.r_prev(), head.generation(), head.root())? {
-                    Ok(()) => {
-                        if let Some(replaced) = self.reads.record_proven(&head)? {
-                            log::warn!("[sofi verifier] {replaced}");
-                            self.replaced
-                                .lock()
-                                .map_err(|e| {
-                                    VerifierFailure::Read(format!("the replaced records: {e}"))
-                                })?
-                                .push(replaced);
-                        }
-                        VaultChain::from_proof(&head)
-                    }
-                    Err(why) => {
-                        log::info!(
-                        "[sofi verifier] vault {}: the newest record's last link takes the full \
-                         check: {why}",
-                        short_id(vault_id)
-                    );
-                        VaultChain::from_proof_parent(&head)
-                    }
-                };
+            // does not hold, the vault is not established: no other path
+            // stands in for the proof (owner, 2026-12-04).
+            if let Err(why) =
+                self.last_link(vault_id, head.r_prev(), head.generation(), head.root())?
+            {
+                return Err(VerifierFailure::Read(format!(
+                    "vault {}: the last link of its proof record at generation {} does not \
+                     hold: {why}",
+                    short_id(vault_id),
+                    head.generation()
+                )));
+            }
+            if let Some(replaced) = self.reads.record_proven(&head)? {
+                log::warn!("[sofi verifier] {replaced}");
+                self.replaced
+                    .lock()
+                    .map_err(|e| VerifierFailure::Read(format!("the replaced records: {e}")))?
+                    .push(replaced);
+            }
+            let mut chain = VaultChain::from_proof(&head);
             let Some(extending) = Extending::enter(*vault_id, &chain) else {
                 continue;
             };
-            match self.extend_chain(vault_id, genesis, &mut chain, depth, until, &extending)? {
-                Extension::Extended => {}
-                Extension::ProofNotItsParentsConsumption(why) => {
-                    log::info!(
-                        "[sofi verifier] vault {}: a proof record passed over: {why}",
-                        short_id(vault_id)
-                    );
-                    continue;
-                }
-            }
-            // The walk stopped before it judged the record's own step: not
-            // decided yet, a network status the reader is told.
-            if chain.proven_next().is_some() && chain.not_complete().is_none() {
-                log::info!(
-                    "[sofi verifier] vault {}: a proof record passed over: its parent is not consumed",
-                    short_id(vault_id)
-                );
-                continue;
-            }
+            self.extend_chain(vault_id, genesis, &mut chain, depth, until, &extending)?;
             return Ok(chain);
         }
+        // No proof record stands. Every trade leaves one (SoFi Amendment
+        // S36), so the genesis is the head while nothing consumed it, and
+        // the owner's close, which leaves none, is the one consumption read
+        // from it. A genesis a trade consumed with no record is not
+        // established, and its history is never walked in its place (owner,
+        // 2026-12-04).
         let mut chain = VaultChain::from_genesis(genesis);
-        if let Some(extending) = Extending::enter(*vault_id, &chain) {
-            if let Extension::ProofNotItsParentsConsumption(why) =
-                self.extend_chain(vault_id, genesis, &mut chain, depth, until, &extending)?
-            {
-                return Err(VerifierFailure::Refused(why));
+        let Some(extending) = Extending::enter(*vault_id, &chain) else {
+            return Ok(chain);
+        };
+        let mut chains: BTreeMap<D32, VaultChain> = BTreeMap::new();
+        chains.insert(*vault_id, chain.clone());
+        match self.next_generation(vault_id, genesis.genesis_root(), &mut chains, depth)? {
+            Next::Head => Ok(chain),
+            Next::Generation(post) if post.state().status == super::wire::VAULT_STATUS_RETIRED => {
+                self.extend_chain(vault_id, genesis, &mut chain, depth, until, &extending)?;
+                Ok(chain)
+            }
+            Next::Generation(post) => Err(VerifierFailure::Read(format!(
+                "vault {}: traded at generation {}, and no proof record of it stands",
+                short_id(vault_id),
+                post.generation()
+            ))),
+            Next::NotYet(why) => {
+                chain.stop_short(why);
+                Ok(chain)
             }
         }
-        Ok(chain)
     }
 
     /// Extend `chain` from its head, one realized consumption at a time,
@@ -2649,7 +2631,7 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
         depth: usize,
         until: Option<&D32>,
         extending: &Extending,
-    ) -> Result<Extension, VerifierFailure> {
+    ) -> Result<(), VerifierFailure> {
         // What the resolver is told while this chain is being extended:
         // this vault's chain SO FAR, plus any sibling chain a multi-leg
         // consumption forced us to establish. The chain so far is not an
@@ -2682,16 +2664,6 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
                     break;
                 }
             };
-            // A chain from a proof record starts at the record's parent: its
-            // first generation must be the step the record proves.
-            if let Some((root, external_commitment)) = chain.proven_next() {
-                if *post.root() != root || *post.consumed_by() != external_commitment {
-                    return Ok(Extension::ProofNotItsParentsConsumption(format!(
-                        "the consumption of its parent at generation {} is another trade's",
-                        post.pre_generation()
-                    )));
-                }
-            }
             if let Some(replaced) = self.reads.record_generation(&post, genesis)? {
                 log::warn!("[sofi verifier] {replaced}");
                 self.replaced
@@ -2720,7 +2692,7 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
             }
             extending.advance(chain, &post);
         }
-        Ok(Extension::Extended)
+        Ok(())
     }
 
     /// The post state of the exercise that consumed `current`; or that

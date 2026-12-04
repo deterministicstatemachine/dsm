@@ -58,20 +58,27 @@ pub(crate) async fn publish(set: &StorageSet, bytes: &[u8]) -> Result<(), DsmErr
     if took == 0 {
         return Err(storage("publish", "no member took the record"));
     }
-    append_to_index(
+    // A record no member indexes is never found: its publication failed.
+    let by_generation = append_to_index(
         set,
         TAG_DSM_SOFI_VAULT_PROOF_GENERATION_LOCATOR.source_bytes(),
         &generation_locator(&vault_id, generation),
         &addr,
     )
     .await?;
-    append_to_index(
+    if by_generation == 0 {
+        return Err(storage("publish", "no member indexed the record by generation"));
+    }
+    let by_root = append_to_index(
         set,
         TAG_DSM_SOFI_VAULT_PROOF_ROOT_LOCATOR.source_bytes(),
         &root_locator(&vault_id, &root),
         &addr,
     )
     .await?;
+    if by_root == 0 {
+        return Err(storage("publish", "no member indexed the record by root"));
+    }
     log::info!(
         "[vault proof] published generation {generation} of vault {}",
         crate::util::text_id::encode_base32_crockford(&vault_id)
@@ -99,9 +106,16 @@ async fn records_under(
             },
         )
         .await?;
-    Ok(match found {
-        Discovered::Complete(records) | Discovered::Partial(records) => records,
-    })
+    // A scan that did not reach every member does not show what is not
+    // published: a record missing from it is not established absent, and
+    // the reader is told so rather than handed a shorter list.
+    match found {
+        Discovered::Complete(records) => Ok(records),
+        Discovered::Partial(..) => Err(storage(
+            "the proof record index",
+            "the scan did not reach every member",
+        )),
+    }
 }
 
 /// `vault_id`'s records at `generation`, unverified.

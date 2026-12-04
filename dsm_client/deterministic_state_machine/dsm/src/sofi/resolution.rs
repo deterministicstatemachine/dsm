@@ -194,10 +194,6 @@ pub struct VaultChain {
     /// what it read did not decide the generation after the last one. `None`
     /// when it stopped at the head, or where it was asked to.
     not_complete: Option<String>,
-    /// For a chain from a proof record (owner ruling 2026-11-22), until its
-    /// first generation is established: the root and `E` of the step the
-    /// record proves, which that generation must be.
-    proven_next: Option<([u8; 32], [u8; 32])>,
 }
 
 /// Why a post state does not extend a chain: it was not built on the chain's
@@ -229,7 +225,6 @@ impl VaultChain {
             base: 0,
             roots: vec![*genesis.genesis_root()],
             not_complete: None,
-            proven_next: None,
         }
     }
 
@@ -243,29 +238,7 @@ impl VaultChain {
             base: head.generation(),
             roots: vec![*head.root()],
             not_complete: None,
-            proven_next: None,
         }
-    }
-
-    /// The chain at a proof record's parent, for the full check of the
-    /// record's trade where its last link does not hold: Core verified the
-    /// record's proof, so the parent the proof's last step was built on is
-    /// established, and the chain's first generation must be that step. The
-    /// CI gate pins this constructor to its one caller, the chain walk's
-    /// start.
-    pub(crate) fn from_proof_parent(head: &super::vault_proof::ProvenVaultHead) -> Self {
-        Self {
-            base: head.generation() - 1,
-            roots: vec![*head.r_prev()],
-            not_complete: None,
-            proven_next: Some((*head.root(), *head.external_commitment())),
-        }
-    }
-
-    /// The root and `E` the chain's next generation must be, while the chain
-    /// stands at a proof record's parent.
-    pub fn proven_next(&self) -> Option<([u8; 32], [u8; 32])> {
-        self.proven_next
     }
 
     /// Extend the chain by the consumption `post` recomputes: `R*_{g+1}` is
@@ -284,7 +257,6 @@ impl VaultChain {
             });
         }
         self.roots.push(*post.root());
-        self.proven_next = None;
         Ok(())
     }
 
@@ -320,7 +292,6 @@ impl VaultChain {
             base: 0,
             roots,
             not_complete: None,
-            proven_next: None,
         }
     }
 

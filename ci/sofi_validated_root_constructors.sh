@@ -395,18 +395,13 @@ if [[ "$proof_callers" != "$expected_memo" ]]; then
   echo "       production callers found: ${proof_callers:-none}"
   exit 1
 fi
-parent_callers=""
-while IFS= read -r f; do
-  [[ -z "$f" ]] && continue
-  prod=$(python3 ci/production_text.py "$f")
-  grep -q 'VaultChain::from_proof_parent(' <<<"$prod" && parent_callers="$parent_callers$f"$'\n'
-done < <(grep -rln 'VaultChain::from_proof_parent(' "$core/dsm/src" "$core/dsm_sdk/src" dsm_storage_node/src 2>/dev/null | sort)
-parent_callers=${parent_callers%$'\n'}
-if [[ "$parent_callers" != "$expected_memo" ]]; then
-  echo "[FAIL] VaultChain::from_proof_parent must be called only from $expected_memo"
-  echo "       production callers found: ${parent_callers:-none}"
+# No chain starts below its proof record (owner, 2026-12-04): where the
+# record's last link does not hold, the vault is not established, and no
+# walk judges the record's trade in its place.
+if grep -rn 'from_proof_parent' "$core/dsm/src" "$core/dsm_sdk/src" dsm_storage_node/src 2>/dev/null; then
+  echo "[FAIL] a chain starts at a proof record's parent: a vault's history is never walked in place of its proof"
   exit 1
 fi
-echo "  ✓ one verification builds a proven head; one chain walk starts from it"
+echo "  ✓ one verification builds a proven head; one chain walk starts from it, never below it"
 
 echo "✓ raw envelope -> verified claim -> registered root: every arrow is opaque"

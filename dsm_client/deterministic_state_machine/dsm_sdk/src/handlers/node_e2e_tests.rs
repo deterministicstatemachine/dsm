@@ -8799,6 +8799,68 @@ async fn a_genesis_listed_ahead_of_the_owners_is_passed_over() {
     );
 }
 
+/// SoFi §28 and Amendment S38: a creation the device cannot fund
+/// publishes nothing. A asks for a vault with more of a token than it holds:
+/// refused, and no member holds a genesis under the vault's locator. A then
+/// creates the vault it can fund at the same position, and one genesis
+/// stands under it, so a refused creation leaves no second genesis beside
+/// the one that follows it (beta, 2026-12-04).
+///
+/// MUTATION CONTROL: the balance check in `create_vault_carrying` removed,
+/// the refused creation leaves its genesis under the locator: red.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_creation_the_device_cannot_fund_publishes_no_genesis() {
+    use dsm::common::domain_tags::TAG_DSM_SOFI_VAULT_GENESIS_LOCATOR;
+
+    let p = Pair::boot(500, 200).await;
+    let era = era();
+    let tkn = create_token(&p.a, "TKN", 10_000).await;
+    let set = canonical_set(NETWORK).expect("the pinned set");
+    let client = SetClient::new(&set).expect("a client of the set");
+    let position = admitted_position(&p.a) + 1;
+    let vault = derive::vault_id(&p.a.genesis, &p.a.device_id, position);
+    let geneses = || async {
+        let reads = client
+            .read_index(
+                TAG_DSM_SOFI_VAULT_GENESIS_LOCATOR.source_bytes(),
+                &derive::vault_genesis_locator(&vault),
+                16,
+            )
+            .await;
+        reads
+            .into_iter()
+            .map(|read| read.expect("every member answers").addrs().len())
+            .collect::<Vec<_>>()
+    };
+
+    let request = generated::SofiCreateVaultRequest {
+        token_a_policy_commit: era.to_vec(),
+        token_b_policy_commit: tkn.to_vec(),
+        reserve_a_entered: entered(&p.a, &era, 100),
+        reserve_b_entered: entered(&p.a, &tkn, 20_000),
+        fee_bps: 30,
+        label: String::new(),
+    };
+    let refused = invoke(&p.a, "sofi.createVault", args(&request)).await;
+    let Some(why) = refused.error_message.clone() else {
+        panic!("a creation past the balance is refused: {refused:?}");
+    };
+    assert!(why.contains("more than"), "refused for its reserve: {why}");
+    assert!(
+        geneses().await.iter().all(|n| *n == 0),
+        "no member holds a genesis of the refused creation"
+    );
+    assert_eq!(admitted_position(&p.a) + 1, position, "nothing was admitted");
+
+    let created = create_vault(&p.a, (era, 100), (tkn, 1_000)).await;
+    assert_eq!(created, vault, "the vault its creation position derives");
+    assert!(
+        geneses().await.iter().all(|n| *n == 1),
+        "one genesis stands under the vault's locator"
+    );
+}
+
 /// The vault `vault_id` at its head, as `d` walks it now.
 async fn vault_head(
     d: &TestDevice,

@@ -319,6 +319,26 @@ pub(crate) async fn create_vault_carrying(
     let (genesis, device_id) = identity(core)?;
     let validated = validated_root_or_activate(core)?;
     let create_position = next_position(validated.economic_position()).map_err(refuse)?;
+    // A creation the device cannot fund is refused before anything is
+    // published: a genesis put under the vault's locator stays there, and a
+    // creation refused at its debit left one behind beside the genesis of
+    // the retry that followed (beta, 2026-12-04).
+    let head = core
+        .device_head()
+        .ok_or_else(|| refuse("this device has no head to fund a vault from"))?;
+    for (token, reserve) in [
+        (&intent.token_a_policy_commit, intent.reserve_a),
+        (&intent.token_b_policy_commit, intent.reserve_b),
+    ] {
+        let held = head.balance(token);
+        if held < reserve {
+            return Err(refuse(format!(
+                "the vault's reserve of {reserve} of token {} is more than the {held} this \
+                 device holds",
+                crate::util::text_id::encode_base32_crockford(token)
+            )));
+        }
+    }
 
     let pair = MarketPolicy::beta_constant_product(
         intent.token_a_policy_commit,
@@ -1528,12 +1548,13 @@ impl Paired {
     }
 }
 
-/// A candidate vault as the first genesis published for it that names it
-/// states it, carried forward by its newest record that verifies back to that
-/// genesis's root: what a route search ranks its candidates by (SoFi
-/// Amendment S37). Nothing here is accepted, neither the genesis nor its
-/// owner. Never what a trade is priced at: the route the search takes is
-/// walked to its heads from its accepted genesis, and priced there.
+/// A candidate vault as a genesis published for it states it, carried
+/// forward by its newest record that verifies back to that genesis's root:
+/// what a route search ranks its candidates by (SoFi Amendment S37). Nothing
+/// here is accepted, neither the genesis nor its owner. Never what a trade
+/// is priced at: the route the search takes is walked to its heads from its
+/// accepted genesis, and priced there.
+#[derive(Clone)]
 struct Estimated {
     vault_id: D32,
     genesis_root: D32,
@@ -1561,49 +1582,92 @@ impl Estimated {
     }
 }
 
-/// `vault_id` as the first genesis published for it that names it states:
-/// one locator scan and its terms' objects; no record, no walk, no head and
-/// no owner lineage.
+/// `vault_id` as each genesis published for it that names it states, one
+/// per root, in the order the index names them: one locator scan and their
+/// terms' objects; no record, no walk, no head and no owner lineage. Anyone
+/// may publish under a vault's locator, and a creation refused after its
+/// genesis was published leaves that genesis there, so none is taken for
+/// the vault's start by its place in the index ([`estimated`]).
 async fn published(
     set: &StorageSet,
     verifier: &Verifier<'_, LiveSofiReads<'_>>,
     vault_id: &D32,
-) -> Result<Estimated, DsmError> {
+) -> Result<Vec<Estimated>, DsmError> {
     let found =
         match tokio::task::block_in_place(|| verifier.reads.vault_genesis_candidates(vault_id)) {
             Ok(Discovered::Complete(found) | Discovered::Partial(found)) => found,
             Err(failure) => return Err(storage("vault genesis", failure)),
         };
-    let Some(preimage) = found
+    let mut starts: Vec<Estimated> = Vec::new();
+    for preimage in found
         .iter()
         .map(|(preimage, _)| preimage)
-        .find(|preimage| preimage.vault_id() == *vault_id)
-    else {
+        .filter(|preimage| preimage.vault_id() == *vault_id)
+    {
+        let genesis_root = dsm::sofi::lineage::genesis_root(vault_id, &preimage.state)
+            .map_err(|e| refuse(format!("the published genesis: {e:?}")))?;
+        if starts.iter().any(|start| start.genesis_root == genesis_root) {
+            continue;
+        }
+        let terms = vault_terms(set, &preimage.state).await?;
+        starts.push(Estimated {
+            vault_id: *vault_id,
+            genesis_root,
+            state: preimage.state.clone(),
+            terms,
+        });
+    }
+    if starts.is_empty() {
         return Err(storage(
             "vault genesis",
             "no published genesis names this vault",
         ));
-    };
-    let genesis_root = dsm::sofi::lineage::genesis_root(vault_id, &preimage.state)
-        .map_err(|e| refuse(format!("the published genesis: {e:?}")))?;
-    let terms = vault_terms(set, &preimage.state).await?;
-    Ok(Estimated {
-        vault_id: *vault_id,
-        genesis_root,
-        state: preimage.state.clone(),
-        terms,
-    })
+    }
+    Ok(starts)
 }
 
-/// `genesis` carried forward to its vault's newest record that verifies back
-/// to its root: one record lookup and one proof check. Where no record
-/// verifies, the vault is ranked as its genesis states it.
-async fn estimated(set: &StorageSet, genesis: Estimated) -> Result<Estimated, DsmError> {
-    let Some(head) =
-        crate::sdk::vault_proof_io::newest_proven(set, &genesis.vault_id, &genesis.genesis_root)
+/// The vault carried forward to its newest record that verifies back to the
+/// root of one of its published `starts`: one record lookup and one proof
+/// check per start. A vault with no record published has never traded and
+/// is ranked as its one start states it. One whose records verify back to
+/// none of its starts, or with several starts and no record to decide
+/// between them, is not ranked, and the search names it.
+async fn estimated(set: &StorageSet, starts: Vec<Estimated>) -> Result<Estimated, DsmError> {
+    let mut found = None;
+    for start in &starts {
+        if let Some(head) =
+            crate::sdk::vault_proof_io::newest_proven(set, &start.vault_id, &start.genesis_root)
+                .await?
+        {
+            found = Some((start.clone(), head));
+            break;
+        }
+    }
+    let Some((genesis, head)) = found else {
+        let vault_id = starts[0].vault_id;
+        if !crate::sdk::vault_proof_io::records_at(set, &vault_id, 1)
             .await?
-    else {
-        return Ok(genesis);
+            .is_empty()
+        {
+            return Err(storage(
+                "vault proof",
+                format!(
+                    "records are published for it and none verifies back to any of its {} \
+                     published genesis(es)",
+                    starts.len()
+                ),
+            ));
+        }
+        if starts.len() > 1 {
+            return Err(storage(
+                "vault genesis",
+                format!(
+                    "{} geneses are published for it and no record decides between them",
+                    starts.len()
+                ),
+            ));
+        }
+        return Ok(starts.into_iter().next().expect("one start"));
     };
     let state = head.tree().state.clone();
     let terms = vault_terms(set, &state).await?;
@@ -1688,7 +1752,7 @@ pub async fn find_route(
             .map(|vault_id| published(set, &verifier, vault_id)),
     )
     .await;
-    let mut kept: BTreeMap<D32, Estimated> = BTreeMap::new();
+    let mut kept: BTreeMap<D32, Vec<Estimated>> = BTreeMap::new();
     for (vault_id, genesis) in unique.iter().zip(geneses) {
         match genesis {
             Ok(genesis) => {
@@ -1706,7 +1770,7 @@ pub async fn find_route(
     }
     let paired = |ids: &[D32]| -> Vec<Paired> {
         ids.iter()
-            .filter_map(|id| kept.get(id).and_then(Estimated::paired))
+            .flat_map(|id| kept.get(id).into_iter().flatten().filter_map(Estimated::paired))
             .collect()
     };
     let walked = route_legs(&paired(&firsts), &paired(&seconds), &token_in, &token_out);
@@ -1719,7 +1783,7 @@ pub async fn find_route(
     let estimates = futures::future::join_all(
         unique
             .iter()
-            .filter_map(|vault_id| kept.remove(vault_id).map(|genesis| estimated(set, genesis))),
+            .filter_map(|vault_id| kept.remove(vault_id).map(|starts| estimated(set, starts))),
     )
     .await;
     let mut unread = |vault_id: &D32, why: &DsmError, search: &mut Search| {
