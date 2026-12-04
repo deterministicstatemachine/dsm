@@ -5,7 +5,7 @@ export type { CallKind, IngressOptions } from "./ingress.js";
 export { Account, AppAccount, WalletAccount } from "./account.js";
 export type { ConnectionRef, Decision, Identity, IssueOptions, Offer, OfferOptions, Vault } from "./account.js";
 export { ask, grant, loginStatement } from "./requests.js";
-export type { Ask, Cap, Grant, Opponent, Side, SignedEntry } from "./requests.js";
+export type { Ask, Cap, DeviceRef, EscrowTermsOutcome, Grant, Opponent, Side, SignedEntry } from "./requests.js";
 export type { Amount, ObjectInfo, ObjectRef, Owned } from "./objects.js";
 export type { Connection, Fact, Outcome, Pending, Preview, RequestRef, Result } from "./results.js";
 export { encodeB32, decodeB32, decodeId } from "./b32.js";

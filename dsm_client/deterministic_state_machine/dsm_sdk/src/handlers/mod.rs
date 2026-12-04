@@ -38,6 +38,10 @@ mod connect_duel_e2e_tests;
 mod connect_e2e_tests;
 #[cfg(test)]
 mod connect_escrow_e2e_tests;
+#[cfg(test)]
+mod connect_escrow_terms_e2e_tests;
+#[cfg(test)]
+mod connect_liquidity_e2e_tests;
 pub mod connect_routes;
 pub mod contacts_routes;
 #[cfg(test)]

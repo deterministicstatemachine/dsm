@@ -77,6 +77,18 @@ export interface Opponent {
 
 export type Side = "A" | "B";
 
+/** A device, by its 32-byte id or that id in Base32 Crockford. */
+export type DeviceRef = string | Uint8Array;
+
+/** One outcome of escrow terms: its label, who decides it and who it pays, by device. */
+export interface EscrowTermsOutcome {
+  /** 1 to 64 bytes; a string is sent as its UTF-8. */
+  outcome: string | Uint8Array;
+  /** 1 to 4 devices. */
+  decidedBy: DeviceRef[];
+  pays: DeviceRef;
+}
+
 export type Ask =
   | { kind: "send"; object: ObjectRef; amount: Amount; memo: string }
   | { kind: "owns"; objects: ObjectRef[] }
@@ -96,6 +108,17 @@ export type Ask =
       memo: string;
     }
   | { kind: "collect"; stakes: Uint8Array[] }
+  | {
+      kind: "escrowTerms";
+      agreed: Uint8Array;
+      object: ObjectRef;
+      amount: string;
+      outcomes: { outcome: Uint8Array; decidedBy: DeviceRef[]; pays: DeviceRef }[];
+    }
+  | { kind: "openVault"; a: ObjectRef; reserveA: string; b: ObjectRef; reserveB: string; feeBps: number }
+  | { kind: "closeVault"; vault: Uint8Array }
+  | { kind: "decideEscrow"; vault: Uint8Array; outcome: string }
+  | { kind: "collectEscrow"; vault: Uint8Array }
   | { kind: "contribute"; to: Uint8Array; object: ObjectRef; amount: Amount; memo: string }
   | { kind: "takeBack"; contributions: Uint8Array[] }
   | { kind: "write"; cell: Uint8Array; writers: Uint8Array[]; payload: Uint8Array }
@@ -167,6 +190,54 @@ export const ask = {
   /** Trade `amount` of `from` for at least `atLeast` of `to`, through this application's vaults. */
   trade(from: ObjectRef, to: ObjectRef, amount: Amount, atLeast: Amount): Ask {
     return { kind: "trade", from, to, amount, atLeast };
+  },
+  /**
+   * Escrow terms a person typed into this application (DSM Amendment A42).
+   * The application is an input device for the wallet: the terms open the
+   * wallet's own escrow screen, where the person sees and may change every
+   * term, signer and recipient, and only their approval on the device locks
+   * anything. Never in a grant. The result's `escrow` is the vault and verdict
+   * cell the wallet says it locked: a notification; read the escrow from DSM.
+   */
+  escrow(terms: {
+    /** The agreed text or bytes, 1 to 256 bytes; the vault keeps only its hash. */
+    agreed: string | Uint8Array;
+    object: ObjectRef;
+    /** In the object's own units, exactly as the person entered it: the wallet reads it. */
+    amount: string;
+    /** 1 to 16. */
+    outcomes: EscrowTermsOutcome[];
+  }): Ask {
+    const bytes = (v: string | Uint8Array) => (typeof v === "string" ? new TextEncoder().encode(v) : v);
+    return {
+      kind: "escrowTerms",
+      agreed: bytes(terms.agreed),
+      object: terms.object,
+      amount: terms.amount,
+      outcomes: terms.outcomes.map((o) => ({ outcome: bytes(o.outcome), decidedBy: o.decidedBy, pays: o.pays })),
+    };
+  },
+  /**
+   * Open a liquidity vault of the person's own (DSM Amendment A43), with the
+   * two reserves exactly as they entered them, each in its own token's units,
+   * and a fee in hundredths of a percent. The wallet shows it whole and runs
+   * its own sofi.createVault only once the person approves it on the device.
+   * Never in a grant.
+   */
+  openVault(vault: { a: ObjectRef; reserveA: string; b: ObjectRef; reserveB: string; feeBps: number }): Ask {
+    return { kind: "openVault", ...vault };
+  },
+  /** Close a liquidity vault of the person's own (A43): waits for their approval. */
+  closeVault(vault: Uint8Array): Ask {
+    return { kind: "closeVault", vault };
+  },
+  /** Decide an outcome of an escrow the person signs for (A43): waits for their approval. */
+  decideEscrow(vault: Uint8Array, outcome: string): Ask {
+    return { kind: "decideEscrow", vault, outcome };
+  },
+  /** Collect an escrow that pays the person (A43): waits for their approval. */
+  collectEscrow(vault: Uint8Array): Ask {
+    return { kind: "collectEscrow", vault };
   },
   /** Matches this application referees. */
   match: {

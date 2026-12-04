@@ -342,6 +342,40 @@ pub fn describe_request(request: &Request) -> String {
         },
         Request::Sign { statement } => format!("Sign this: \"{statement}\""),
         Request::Contacts => "Share your contacts' DSM IDs".to_string(),
+        // The amount is the application's text: it is shown on the escrow
+        // screen, where the wallet reads it, and not here.
+        Request::EscrowTerms(terms) => format!(
+            "Lock an escrow in {} with {} outcome{}: check every term on your escrow screen",
+            symbol_of(&terms.policy_commit, &none),
+            terms.outcomes.len(),
+            if terms.outcomes.len() == 1 { "" } else { "s" }
+        ),
+        // A token is named by its ticker and its address's first characters:
+        // two tokens can share a ticker.
+        Request::VaultOpen(open) => {
+            let token = |t: &[u8; 32]| format!("{} {}", symbol_of(t, &none), short(t));
+            format!(
+                "Open a liquidity vault of yours with {} {} and {} {}, at a fee of {}.{:02}%",
+                open.reserve_a_entered,
+                token(&open.token_a),
+                open.reserve_b_entered,
+                token(&open.token_b),
+                open.fee_bps / 100,
+                open.fee_bps % 100
+            )
+        }
+        Request::VaultClose { vault_id } => format!(
+            "Close your liquidity vault {}: everything in it comes back to you",
+            short(vault_id)
+        ),
+        Request::EscrowDecide { vault_id, outcome } => format!(
+            "Decide escrow {} as \"{outcome}\"",
+            short(vault_id)
+        ),
+        Request::EscrowCollect { vault_id } => format!(
+            "Collect escrow {}: what it pays you comes to you",
+            short(vault_id)
+        ),
     }
 }
 

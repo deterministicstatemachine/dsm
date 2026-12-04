@@ -12,9 +12,15 @@
 // wallet is already connected to asks for no second connection: it opens what
 // that application has waiting, and once the player has decided it the wallet
 // steps back to the app that opened it (owner, 2026-11-19), as after a connect.
+// Escrow terms an app carried (DSM Amendment A42) open the wallet's own escrow
+// screen, filled in with them: the person checks and may change every term,
+// and only what they approve there is locked.
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as connect from '../../dsm/connect';
+import { useWallet } from '../../contexts/WalletContext';
+import type { TokenOption } from '../common/TokenSelect';
+import EscrowTab from './sofi/EscrowTab';
 import { onConnectLink, takeConnectLink } from '../../dsm/connectLink';
 import { returnToConnectCaller } from '../../dsm/WebViewBridge';
 import { bridgeEvents } from '../../bridge/bridgeEvents';
@@ -147,6 +153,16 @@ export default function AppsScreen(): React.JSX.Element {
   const [status, setStatus] = useState<Status | null>(null);
   const [sessions, setSessions] = useState<connect.Session[]>([]);
   const [waiting, setWaiting] = useState<connect.Pending[]>([]);
+  // An app's escrow terms, open on the escrow screen while the person checks them.
+  const [escrowFor, setEscrowFor] = useState<connect.Pending | null>(null);
+  const { balances, refreshBalances } = useWallet();
+  // The tokens the escrow screen offers, as SoFi offers them: held, by anchor.
+  const tokenOptions: TokenOption[] = useMemo(
+    () => balances
+      .filter((b) => !!b.policyAnchorB32)
+      .map((b) => ({ value: b.policyAnchorB32 as string, ticker: b.symbol, iconUrl: b.iconUrl, note: b.anchorFingerprint })),
+    [balances],
+  );
   const [code, setCode] = useState('');
   // The code a link from outside the wallet brought, while it is the one shown,
   // and the app Android recorded as having opened that link (null: it named none).
@@ -325,9 +341,9 @@ export default function AppsScreen(): React.JSX.Element {
         : `Checked ${synced.length} connected app${synced.length === 1 ? '' : 's'}.`;
     });
 
-  const onDecide = (p: connect.Pending, choice: 'approve' | 'decline') =>
-    run(choice === 'approve' ? 'Approving' : 'Declining', async () => {
-      const decided = await connect.respond(p.sessionId, p.seq, choice);
+  /** The person's decision on `p`, and what came of it in words. Escrow terms are approved with `terms`. */
+  const decide = async (p: connect.Pending, choice: 'approve' | 'decline', terms?: connect.EscrowTerms): Promise<string> => {
+      const decided = await connect.respond(p.sessionId, p.seq, choice, terms);
       if (decided.outcome === 'failed') throw new Error(decided.line);
       // The app that opened the wallet for this is where the player goes on,
       // once nothing else of that application's is left for them to decide.
@@ -341,7 +357,19 @@ export default function AppsScreen(): React.JSX.Element {
         }
       }
       return decided.line;
-    });
+  };
+
+  const onDecide = (p: connect.Pending, choice: 'approve' | 'decline') =>
+    run(choice === 'approve' ? 'Approving' : 'Declining', () => decide(p, choice));
+
+  /** Escrow terms decided on the escrow screen: it closes, and the Waiting list is read again. */
+  const decideEscrow = async (p: connect.Pending, choice: 'approve' | 'decline', terms?: connect.EscrowTerms): Promise<string> => {
+    const line = await decide(p, choice, terms);
+    setEscrowFor(null);
+    setStatus({ kind: 'success', text: line });
+    await refresh();
+    return line;
+  };
 
   const tabs: ReadonlyArray<{ id: AppsTab; label: string }> = [
     { id: 'apps', label: 'Apps' },
@@ -456,7 +484,27 @@ export default function AppsScreen(): React.JSX.Element {
           )}
         </div>
       )}
-      {tab === 'waiting' && (
+      {tab === 'waiting' && escrowFor !== null && escrowFor.escrowTerms !== undefined && (
+        <div className="waiting-tab" data-testid="connect-escrow-terms">
+          {/* Locking is irreversible: no other app's window may sit over it. */}
+          <ScreenGuard kind="confirm" />
+          <button type="button" className="sb-btn sb-btn--small" disabled={busy} onClick={() => setEscrowFor(null)}>
+            BACK TO WAITING
+          </button>
+          <EscrowTab
+            key={`${encodeBase32Crockford(escrowFor.sessionId)}:${escrowFor.seq.toString()}`}
+            tokenOptions={tokenOptions}
+            onMoved={refreshBalances}
+            asked={{
+              appName: escrowFor.displayName,
+              terms: escrowFor.escrowTerms,
+              onApprove: (terms) => decideEscrow(escrowFor, 'approve', terms),
+              onDecline: () => decideEscrow(escrowFor, 'decline'),
+            }}
+          />
+        </div>
+      )}
+      {tab === 'waiting' && escrowFor === null && (
         <div className="waiting-tab">
           {/* Each approval here is irreversible: no other app's window may sit over them. */}
           {waiting.length > 0 ? <ScreenGuard kind="confirm" /> : null}
@@ -476,7 +524,12 @@ export default function AppsScreen(): React.JSX.Element {
                   <button type="button" className="sb-btn" disabled={busy} onClick={() => onDecide(p, 'decline')}>
                     DECLINE
                   </button>
-                  {!p.approved && (
+                  {!p.approved && p.escrowTerms !== undefined && (
+                    <button type="button" className="sb-btn sb-btn--primary" disabled={busy} onClick={() => setEscrowFor(p)}>
+                      CHECK AND LOCK
+                    </button>
+                  )}
+                  {!p.approved && p.escrowTerms === undefined && (
                     <button type="button" className="sb-btn sb-btn--primary" disabled={busy} onClick={() => onDecide(p, 'approve')}>
                       APPROVE
                     </button>

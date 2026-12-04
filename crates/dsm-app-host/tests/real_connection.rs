@@ -1166,6 +1166,7 @@ async fn connect_over_the_real_relay() {
         session_id: session.to_vec(),
         seq: outside,
         decision: pb::ConnectDecision::Decline as i32,
+        escrow_terms: None,
     };
     match wallet
         .connect(Route::Invoke, "connect.respond", decline.encode_to_vec())
@@ -1313,6 +1314,7 @@ async fn connect_over_the_real_relay() {
         session_id: again.to_vec(),
         seq: waiting_then,
         decision: pb::ConnectDecision::Approve as i32,
+        escrow_terms: None,
     };
     let approved = wallet
         .connect(Route::Invoke, "connect.respond", approve.encode_to_vec())

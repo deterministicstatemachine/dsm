@@ -64,6 +64,19 @@ export interface Session {
   lastError: string;
 }
 
+/**
+ * Escrow terms an application carried (DSM Amendment A42), as the wallet's
+ * escrow screen opens with them. They are what the person typed into the
+ * application's page, and nothing is locked on them: the screen shows each
+ * term, the person may change any, and only what they approve is locked.
+ */
+export interface EscrowTerms {
+  external: Uint8Array;
+  token: Uint8Array;
+  amountEntered: string;
+  outcomes: { outcome: Uint8Array; decidedBy: Uint8Array[]; pays: Uint8Array }[];
+}
+
 /** A request outside its grant, waiting for the player. */
 export interface Pending {
   sessionId: Uint8Array;
@@ -73,6 +86,8 @@ export interface Pending {
   reason: string;
   /** Approved by the player: a payment waiting for its relationship with the app to settle. */
   approved: boolean;
+  /** An escrow-terms request: the terms the escrow screen opens with. */
+  escrowTerms?: EscrowTerms;
 }
 
 /** What became of the player's decision, as Rust renders it. */
@@ -170,13 +185,40 @@ export async function pending(): Promise<Pending[]> {
     summary: shown(p.summary),
     reason: shown(p.reason),
     approved: p.approved,
+    escrowTerms: p.escrowTerms === undefined ? undefined : {
+      external: p.escrowTerms.external,
+      token: p.escrowTerms.tokenPolicyCommit,
+      // The application's text: shown without hidden characters, and read by Rust.
+      amountEntered: shown(p.escrowTerms.amountEntered),
+      outcomes: p.escrowTerms.outcomes.map((o) => ({ outcome: o.outcome, decidedBy: o.decidedBy, pays: o.pays })),
+    },
   }));
 }
 
-/** connect.respond: the player's decision on a waiting request. */
-export async function respond(sessionId: Uint8Array, seq: bigint, choice: 'approve' | 'decline'): Promise<Decided> {
+/**
+ * connect.respond: the player's decision on a waiting request. Escrow terms
+ * are approved with `terms`, exactly as the player approved them on the
+ * escrow screen: those, never the application's, are what is locked.
+ */
+export async function respond(
+  sessionId: Uint8Array,
+  seq: bigint,
+  choice: 'approve' | 'decline',
+  terms?: EscrowTerms,
+): Promise<Decided> {
   const decision = choice === 'approve' ? pb.ConnectDecision.APPROVE : pb.ConnectDecision.DECLINE;
-  const r = await invoke('connect.respond', new pb.ConnectRespondRequestV1({ sessionId: new Uint8Array(sessionId), seq, decision }).toBinary());
+  const own = (b: Uint8Array) => new Uint8Array(b);
+  const escrowTerms = terms === undefined ? undefined : new pb.EscrowLockRequest({
+    external: own(terms.external),
+    tokenPolicyCommit: own(terms.token),
+    amountEntered: terms.amountEntered,
+    outcomes: terms.outcomes.map((o) => new pb.EscrowLockOutcomeV1({
+      outcome: own(o.outcome),
+      decidedBy: o.decidedBy.map(own),
+      pays: own(o.pays),
+    })),
+  });
+  const r = await invoke('connect.respond', new pb.ConnectRespondRequestV1({ sessionId: new Uint8Array(sessionId), seq, decision, escrowTerms }).toBinary());
   if (r.case !== 'decided') throw new Error(`connect.respond answered ${r.case ?? 'nothing'}`);
   const s = r.value.session;
   if (s === undefined) throw new Error('connect.respond answered no session');

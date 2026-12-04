@@ -9,9 +9,16 @@
 // by its name and its device's fingerprint, with any other party that goes by
 // the same name said to, and the stake is locked only from a review of who
 // decides and who is paid.
+//
+// A connected app may carry escrow terms a person typed into its page (DSM
+// Amendment A42). The app is an input device for this wallet, like a keyboard:
+// this same screen opens filled in with what it carried, the person sees and
+// may change every term, signer and recipient, and the stake is locked only
+// when they approve it here, on the terms they approved.
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import * as escrow from '../../../dsm/escrow';
+import type { EscrowTerms } from '../../../dsm/connect';
 import type { PositionResult } from '../../../dsm/sofi';
 import { decodeBase32Crockford, encodeBase32Crockford } from '../../../utils/textId';
 import { useContacts } from '../../../contexts/ContactsContext';
@@ -29,13 +36,34 @@ type Party = { id: string; label: string; fingerprint: string };
 /** This device's name among the parties. */
 const THIS_DEVICE = 'This device';
 
+/** What a party an app named is called when it is neither this device nor a contact. */
+const NOT_A_CONTACT = 'Not one of your contacts';
+
 /** A party as the form and the review name it: its name, then its device. */
 function partyName(p: Party): string {
   return `${p.label}, device ${p.fingerprint}`;
 }
 
-/** An outcome as the user fills it in. */
-type OutcomeRow = { key: number; label: string; decidedBy: string[]; pays: string };
+/**
+ * An outcome as the user fills it in. `sent` is the label's bytes as a
+ * connected app carried them, and how they were shown: while the label still
+ * reads so, those bytes are what is locked.
+ */
+type OutcomeRow = { key: number; label: string; decidedBy: string[]; pays: string; sent?: Sent };
+
+/** Bytes a connected app carried, and the text they were shown as. */
+type Sent = { text: string; bytes: Uint8Array };
+
+/** Escrow terms a connected app carried, waiting for the person here. */
+export type Asked = {
+  /** The app's name, as it gives it. */
+  appName: string;
+  terms: EscrowTerms;
+  /** Lock `terms`, exactly as the person approved them. Answers what was done. */
+  onApprove: (terms: EscrowTerms) => Promise<string>;
+  /** Decline the app's request: nothing is locked. */
+  onDecline: () => Promise<string>;
+};
 
 function messageOf(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -81,6 +109,55 @@ function releaseWords(r: PositionResult): string {
 
 let rowKeys = 0;
 const newRow = (): OutcomeRow => ({ key: rowKeys++, label: '', decidedBy: [], pays: '' });
+
+/**
+ * Bytes a connected app sent, as the form shows them: as text where they are
+ * text a screen shows whole, else in Base32, so no hidden or reordering
+ * character of the app's changes what the person reads.
+ */
+function sentOf(bytes: Uint8Array): Sent {
+  const text = outcomeText(bytes);
+  return { text: HIDDEN.test(text.replace(/[\n\t]/g, '')) ? encodeBase32Crockford(bytes) : text, bytes };
+}
+
+/** A character a screen shows as nothing or uses to reorder text. Line breaks and tabs are shown, so they are taken out first. */
+const HIDDEN = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u2800\u{1D159}]/u;
+
+/** The bytes a field stands for: what the app sent while it still reads as sent, else the text typed. */
+function bytesOf(text: string, sent: Sent | undefined): Uint8Array {
+  return sent !== undefined && sent.text === text ? sent.bytes : utf8.encode(text);
+}
+
+const sameBytes = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((x, i) => x === b[i]);
+
+/** The outcome rows a connected app's terms open with. */
+function rowsOf(terms: EscrowTerms): OutcomeRow[] {
+  return terms.outcomes.map((o) => {
+    const sent = sentOf(o.outcome);
+    return {
+      key: rowKeys++,
+      label: sent.text,
+      decidedBy: o.decidedBy.map((d) => encodeBase32Crockford(d)),
+      pays: encodeBase32Crockford(o.pays),
+      sent,
+    };
+  });
+}
+
+/** What the person changed from the terms the app sent, in words; empty when nothing. */
+function changesFrom(sent: EscrowTerms, mine: EscrowTerms): string[] {
+  const changed: string[] = [];
+  if (!sameBytes(sent.token, mine.token)) changed.push('the token');
+  if (sent.amountEntered !== mine.amountEntered) changed.push('the amount');
+  if (!sameBytes(sent.external, mine.external)) changed.push('the agreement');
+  const same = sent.outcomes.length === mine.outcomes.length && sent.outcomes.every((o, i) => {
+    const m = mine.outcomes[i];
+    return sameBytes(o.outcome, m.outcome) && sameBytes(o.pays, m.pays)
+      && o.decidedBy.length === m.decidedBy.length && o.decidedBy.every((d, j) => sameBytes(d, m.decidedBy[j]));
+  });
+  if (!same) changed.push('the outcomes');
+  return changed;
+}
 
 type CardProps = {
   vault: escrow.EscrowVault;
@@ -165,9 +242,11 @@ type Props = {
   tokenOptions: TokenOption[];
   /** After a stake moved: the wallet reads its balances again. */
   onMoved: () => Promise<void>;
+  /** Escrow terms a connected app carried: the form opens with them, and only the lock form is shown. */
+  asked?: Asked;
 };
 
-export default function EscrowTab({ tokenOptions, onMoved }: Props): React.JSX.Element {
+export default function EscrowTab({ tokenOptions, onMoved, asked }: Props): React.JSX.Element {
   const { contacts } = useContacts();
   const [me, setMe] = useState<escrow.EscrowParty | null>(null);
   const [mine, setMine] = useState<escrow.EscrowVault[] | null>(null);
@@ -177,11 +256,12 @@ export default function EscrowTab({ tokenOptions, onMoved }: Props): React.JSX.E
   const [busy, setBusy] = useState<string | null>(null);
   const [status, setStatus] = useState<Status | null>(null);
 
-  // The lock form.
-  const [token, setToken] = useState('');
-  const [amount, setAmount] = useState('');
-  const [agreement, setAgreement] = useState('');
-  const [rows, setRows] = useState<OutcomeRow[]>(() => [newRow()]);
+  // The lock form, filled in with a connected app's terms when it carried some.
+  const [token, setToken] = useState(() => (asked === undefined ? '' : encodeBase32Crockford(asked.terms.token)));
+  const [amount, setAmount] = useState(() => (asked === undefined ? '' : asked.terms.amountEntered));
+  const sentAgreement = useMemo(() => (asked === undefined ? undefined : sentOf(asked.terms.external)), [asked]);
+  const [agreement, setAgreement] = useState(() => (sentAgreement === undefined ? '' : sentAgreement.text));
+  const [rows, setRows] = useState<OutcomeRow[]>(() => (asked === undefined ? [newRow()] : rowsOf(asked.terms)));
   const [linked, setLinked] = useState('');
   const [created, setCreated] = useState<escrow.EscrowLocked | null>(null);
   const [cell, setCell] = useState('');
@@ -189,10 +269,19 @@ export default function EscrowTab({ tokenOptions, onMoved }: Props): React.JSX.E
   const [reviewing, setReviewing] = useState<string | null>(null);
 
   const myId = me === null ? null : encodeBase32Crockford(me.deviceId);
-  const parties: Party[] = useMemo(() => [
-    ...(myId === null ? [] : [{ id: myId, label: THIS_DEVICE, fingerprint: deviceFingerprint(myId) }]),
-    ...contacts.map((c) => ({ id: c.deviceId, label: c.alias, fingerprint: deviceFingerprint(c.deviceId) })),
-  ], [myId, contacts]);
+  const parties: Party[] = useMemo(() => {
+    const known: Party[] = [
+      ...(myId === null ? [] : [{ id: myId, label: THIS_DEVICE, fingerprint: deviceFingerprint(myId) }]),
+      ...contacts.map((c) => ({ id: c.deviceId, label: c.alias, fingerprint: deviceFingerprint(c.deviceId) })),
+    ];
+    // A device an app's terms name that is neither this one nor a contact is
+    // shown too, said to be so: the person sees every party the app named.
+    const named = asked === undefined ? [] : asked.terms.outcomes.flatMap((o) => [...o.decidedBy, o.pays]);
+    const strangers = [...new Set(named.map((d) => encodeBase32Crockford(d)))]
+      .filter((id) => !known.some((p) => p.id === id))
+      .map((id) => ({ id, label: NOT_A_CONTACT, fingerprint: deviceFingerprint(id) }));
+    return [...known, ...strangers];
+  }, [myId, contacts, asked]);
 
   /** The other parties that go by `p`'s name: contacts by alias or details, and this device by its own. */
   const namesakesOf = useCallback((p: Party): Party[] => {
@@ -285,10 +374,39 @@ export default function EscrowTab({ tokenOptions, onMoved }: Props): React.JSX.E
     const outcomes = rows.map((r, i) =>
       `Outcome ${i + 1}, "${r.label}": decided by ${r.decidedBy.map(partyWords).join(' and ')}; pays ${partyWords(r.pays)}.`);
     const link = linked.trim() === '' ? [] : [`Linked to vault ${linked.trim()}.`];
-    return [`Lock ${amount.trim()} ${ticker === undefined ? token : ticker} in an escrow vault?`, ...outcomes, ...link].join(' ');
+    const lock = `Lock ${amount.trim()} ${ticker === undefined ? token : ticker} in an escrow vault?`;
+    if (asked === undefined) return [lock, ...outcomes, ...link].join(' ');
+    let said: string;
+    try {
+      const changed = changesFrom(asked.terms, formTerms());
+      said = changed.length === 0
+        ? `These are the terms ${asked.appName} sent, unchanged.`
+        : `You changed ${changed.join(', ')} from what ${asked.appName} sent.`;
+    } catch (e) {
+      said = `These terms could not be compared with what ${asked.appName} sent: ${messageOf(e)}.`;
+    }
+    return [lock, ...outcomes, said].join(' ');
   };
 
+  const onDecline = () => {
+    if (asked !== undefined) run('Decline', asked.onDecline);
+  };
+  const heldToken = token === '' || tokenOptions.some((o) => o.value === token);
+
+  /** The terms as the form holds them now: what is locked. */
+  const formTerms = (): EscrowTerms => ({
+    external: bytesOf(agreement, sentAgreement),
+    token: idBytes('the token', token),
+    amountEntered: amount.trim(),
+    outcomes: rows.map((r) => ({
+      outcome: bytesOf(r.label, r.sent),
+      decidedBy: r.decidedBy.map((id) => idBytes('a party', id)),
+      pays: idBytes('the payee', r.pays),
+    })),
+  });
+
   const onLock = () => run('Lock stake', async () => {
+    if (asked !== undefined) return asked.onApprove(formTerms());
     const done = await escrow.lock({
       external: utf8.encode(agreement),
       token: idBytes('the token', token),
@@ -359,20 +477,31 @@ export default function EscrowTab({ tokenOptions, onMoved }: Props): React.JSX.E
     <div className="escrow-tab">
       {status && <Notice kind={status.kind} onClose={() => setStatus(null)}>{status.text}</Notice>}
 
-      <p className="sb-hint">
-        Lock a stake of one of your tokens in an escrow vault. Its terms list outcomes, and each names who decides
-        it and who it pays. The vault keeps the hash of the agreed text, never the text. Once an outcome is
-        decided, the party it pays releases the whole stake, once. An app that uses escrow tells you what to enter.
-      </p>
+      {asked === undefined ? (
+        <p className="sb-hint">
+          Lock a stake of one of your tokens in an escrow vault. Its terms list outcomes, and each names who decides
+          it and who it pays. The vault keeps the hash of the agreed text, never the text. Once an outcome is
+          decided, the party it pays releases the whole stake, once. An app that uses escrow tells you what to enter.
+        </p>
+      ) : (
+        <Notice kind="info">
+          <b>{asked.appName}</b> sent these escrow terms, as they were typed into it. Nothing is locked until you
+          approve here. Check every term: you can change any of them, and what you approve is what is locked.
+        </Notice>
+      )}
 
-      <section className="sb-card">
-        <div className="sb-card__title">Your escrow vaults</div>
-        {mine === null && <p className="sb-hint">Reading…</p>}
-        {mine !== null && mine.length === 0 && <p className="sb-hint">No escrow vaults yet.</p>}
-      </section>
-      {mine !== null && mine.map(card)}
+      {asked === undefined && (
+        <>
+          <section className="sb-card">
+            <div className="sb-card__title">Your escrow vaults</div>
+            {mine === null && <p className="sb-hint">Reading…</p>}
+            {mine !== null && mine.length === 0 && <p className="sb-hint">No escrow vaults yet.</p>}
+          </section>
+          {mine !== null && mine.map(card)}
+        </>
+      )}
 
-      {created && (
+      {asked === undefined && created && (
         <section className="sb-card sb-card--dark">
           <div className="sb-card__title">Escrow vault locked</div>
           <div className="sb-kv">
@@ -394,7 +523,12 @@ export default function EscrowTab({ tokenOptions, onMoved }: Props): React.JSX.E
       )}
 
       <section className="sb-card">
-        <div className="sb-card__title">Lock a stake</div>
+        <div className="sb-card__title">{asked === undefined ? 'Lock a stake' : `Escrow from ${asked.appName}`}</div>
+        {!heldToken && (
+          <Notice kind="error">
+            The token {asked?.appName ?? 'this'} named, {middleTruncate(token, 6, 4)}, is not one you hold. Choose one you hold, or decline.
+          </Notice>
+        )}
         <div className="sb-field">
           <label htmlFor="escrow-amount">Stake</label>
           <div className="sb-input-row">
@@ -450,6 +584,13 @@ export default function EscrowTab({ tokenOptions, onMoved }: Props): React.JSX.E
                 </label>
               ))}
             </div>
+            {/* A party the app named that the wallet does not know: escrow.lock names only this device and contacts. */}
+            {[...new Set([...r.decidedBy, r.pays])].filter((id) => parties.some((p) => p.id === id && p.label === NOT_A_CONTACT)).map((id) => (
+              <Notice key={`stranger-${id}`} kind="error">
+                Device {deviceFingerprint(id)} is not one of your contacts. An escrow names only this device and your
+                contacts: add it as a contact first, or choose another party.
+              </Notice>
+            ))}
             <div className="sb-field">
               <label htmlFor={`escrow-pays-${r.key}`}>Pays</label>
               <select
@@ -486,7 +627,7 @@ export default function EscrowTab({ tokenOptions, onMoved }: Props): React.JSX.E
           An outcome decided by more than one party is decided once each of them has signed it.
         </p>
 
-        <Disclosure summary="Link to another escrow vault" className="escrow-linked">
+        {asked === undefined && <Disclosure summary="Link to another escrow vault" className="escrow-linked">
           <div className="sb-field">
             <label htmlFor="escrow-linked">Linked vault id</label>
             <input
@@ -498,7 +639,7 @@ export default function EscrowTab({ tokenOptions, onMoved }: Props): React.JSX.E
             />
           </div>
           <p className="sb-hint sb-hint--tight">The stake is locked only once that vault is active on the same verdict cell.</p>
-        </Disclosure>
+        </Disclosure>}
 
         <button
           type="button"
@@ -508,6 +649,11 @@ export default function EscrowTab({ tokenOptions, onMoved }: Props): React.JSX.E
         >
           Lock stake
         </button>
+        {asked !== undefined && (
+          <button type="button" className="sb-btn sb-btn--block" style={{ marginTop: 8 }} onClick={onDecline} disabled={busy !== null}>
+            Decline
+          </button>
+        )}
       </section>
       <ConfirmModal
         visible={reviewing !== null}
@@ -517,7 +663,7 @@ export default function EscrowTab({ tokenOptions, onMoved }: Props): React.JSX.E
         onCancel={() => setReviewing(null)}
       />
 
-      <section className="sb-card">
+      {asked === undefined && <section className="sb-card">
         <div className="sb-card__title">Escrow vaults by verdict cell</div>
         <div className="sb-field">
           <label htmlFor="escrow-cell">Verdict cell</label>
@@ -533,8 +679,8 @@ export default function EscrowTab({ tokenOptions, onMoved }: Props): React.JSX.E
           Find
         </button>
         <p className="sb-hint sb-hint--tight">Lists every vault bound to the cell, whoever locked it, so the party an outcome pays can release it.</p>
-      </section>
-      {found !== null && found.map(card)}
+      </section>}
+      {asked === undefined && found !== null && found.map(card)}
     </div>
   );
 }

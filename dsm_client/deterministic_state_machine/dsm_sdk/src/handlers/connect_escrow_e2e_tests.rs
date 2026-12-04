@@ -29,7 +29,7 @@ use crate::test_support::two_device::{Pair, TestDevice};
 
 /// The game's account: a third device on the pair's nodes. It holds nothing;
 /// it asks, decides and checks.
-async fn game(p: &Pair) -> TestDevice {
+pub(super) async fn game(p: &Pair) -> TestDevice {
     let mut r = TestDevice::create("R", 0x0C);
     r.boot(&p.fleet).await;
     r
@@ -37,7 +37,7 @@ async fn game(p: &Pair) -> TestDevice {
 
 /// R's offer through `relay`: an escrow scope locking up to 30 ERA a time and
 /// 60 ERA in all. The code.
-async fn offer(r: &TestDevice, relay: &ForwardRelay) -> String {
+pub(super) async fn offer(r: &TestDevice, relay: &ForwardRelay) -> String {
     let made = invoke(
         r,
         "connect.app.offer",
@@ -69,7 +69,7 @@ async fn offer(r: &TestDevice, relay: &ForwardRelay) -> String {
 }
 
 /// `wallet` previews and approves R's code; R takes the accept. The session.
-async fn connect(
+pub(super) async fn connect(
     r: &TestDevice,
     wallet: &TestDevice,
     relay: &ForwardRelay,
@@ -141,7 +141,7 @@ async fn connect_shown(
 }
 
 /// `wallet`'s `connect.sync`; then R takes every answer the relay kept.
-async fn sync(wallet: &TestDevice, r: &TestDevice, relay: &ForwardRelay) -> String {
+pub(super) async fn sync(wallet: &TestDevice, r: &TestDevice, relay: &ForwardRelay) -> String {
     let Reply::Sessions(synced) = reply(&invoke(wallet, "connect.sync", Vec::new()).await) else {
         panic!("connect.sync answered another reply");
     };

@@ -4,6 +4,7 @@
 // `raw`, for anything these fields leave out.
 
 import {
+  AppResponseBodyV1,
   ConnectFact,
   ConnectOutcome,
   ConnectSessionStatus,
@@ -127,6 +128,26 @@ export interface Result {
   price?: { amountIn: bigint; amountOut: bigint; hops: number };
   /** fact "signed": the statement the wallet signed, and its signature over `raw.answerBody`. */
   signed?: { statement: string; signature: Uint8Array };
+  /**
+   * Escrow terms (DSM Amendment A42): the vault the wallet says the person's
+   * approval locked, and its verdict cell. The wallet's word, never a fact:
+   * the terms are the person's, so read the escrow itself from DSM.
+   */
+  escrow?: { vault: Uint8Array; cell: Uint8Array };
+  /**
+   * A liquidity or escrow step the person approved (DSM Amendment A43), as the
+   * wallet's signed answer says it went: the vault it opened, closed or
+   * collected, or what the escrow's verdict cell holds after deciding. The
+   * wallet's word, never a fact: read the vault and its verdict from DSM.
+   */
+  done?: {
+    vault?: Uint8Array;
+    position?: bigint;
+    cell?: Uint8Array;
+    verdict?: "none" | "leader_held" | "preserved" | "final";
+    outcome?: Uint8Array;
+    waiting?: string;
+  };
   raw: ConnectAppStatusV1;
 }
 
@@ -157,6 +178,34 @@ export function resultOf(ref: RequestRef, s: ConnectAppStatusV1): Result {
     result.price = { amountIn: s.quote.amountIn, amountOut: s.quote.amountOut, hops: s.quote.hops };
   }
   if (s.fact === ConnectFact.SIGNED) result.signed = { statement: s.signedStatement, signature: s.answerSignature };
+  if (s.escrowTerms !== undefined && s.escrowTerms.vaultId.length > 0) {
+    result.escrow = { vault: s.escrowTerms.vaultId, cell: s.escrowTerms.verdictCell };
+  }
+  if (s.answerBody.length > 0) {
+    const said = AppResponseBodyV1.fromBinary(s.answerBody).result;
+    const verdicts = ["none", "none", "leader_held", "preserved", "final"] as const;
+    switch (said.case) {
+      case "vaultOpen":
+        result.done = { vault: said.value.vaultId, position: said.value.position };
+        break;
+      case "vaultClose":
+        result.done = { vault: said.value.vaultId, position: said.value.position };
+        break;
+      case "escrowCollect": {
+        const one = said.value.released[0];
+        if (one !== undefined) result.done = { vault: one.vaultId, position: one.position };
+        break;
+      }
+      case "escrowDecide":
+        result.done = {
+          cell: said.value.verdictCell,
+          verdict: verdicts[said.value.state] ?? "none",
+          outcome: said.value.outcome.length > 0 ? said.value.outcome : undefined,
+          waiting: said.value.waiting || undefined,
+        };
+        break;
+    }
+  }
   return result;
 }
 
