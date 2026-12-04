@@ -90,7 +90,12 @@ async fn answered(
 ) -> Option<generated::app_response_body_v1::Result> {
     take_answers(r, relay).await;
     let s = status(r, sid, seq).await;
-    assert_eq!(outcome(&s), generated::ConnectOutcome::CarriedOut, "{}", s.reason);
+    assert_eq!(
+        outcome(&s),
+        generated::ConnectOutcome::CarriedOut,
+        "{}",
+        s.reason
+    );
     assert_eq!(
         s.fact,
         generated::ConnectFact::None as i32,
@@ -162,7 +167,11 @@ async fn a_vault_is_opened_and_closed_only_on_the_persons_approval() {
             short(&tkn)
         )
     );
-    assert!(held.reason.contains("only you can open or close"), "{}", held.reason);
+    assert!(
+        held.reason.contains("only you can open or close"),
+        "{}",
+        held.reason
+    );
     let declined = respond(&p.a, &sid, no, generated::ConnectDecision::Decline).await;
     assert_eq!(declined.outcome, generated::ConnectOutcome::Declined as i32);
     assert_eq!((balance(&p.a, &era), balance(&p.a, &tkn)), before);
@@ -185,7 +194,10 @@ async fn a_vault_is_opened_and_closed_only_on_the_persons_approval() {
     };
     let vaults = owned_vaults(&p.a).await;
     assert_eq!(vaults.len(), 1);
-    assert_eq!(vaults[0].vault_id, opened.vault_id, "the vault A's answer named");
+    assert_eq!(
+        vaults[0].vault_id, opened.vault_id,
+        "the vault A's answer named"
+    );
 
     // Close: waits, then the reserves come back.
     let vault_id: [u8; 32] = opened.vault_id.as_slice().try_into().expect("32 bytes");
@@ -279,7 +291,11 @@ async fn an_escrow_is_decided_and_collected_only_on_the_persons_approval() {
         held.summary,
         format!("Decide escrow {} as \"refund\"", short(&vault_id))
     );
-    assert!(held.reason.contains("only you can decide or collect"), "{}", held.reason);
+    assert!(
+        held.reason.contains("only you can decide or collect"),
+        "{}",
+        held.reason
+    );
     let decided = respond(&p.a, &sid, decide, generated::ConnectDecision::Approve).await;
     assert_eq!(
         decided.outcome,

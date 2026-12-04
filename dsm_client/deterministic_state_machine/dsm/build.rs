@@ -43,7 +43,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let descriptor_set = out_dir.join("dsm_app.fds");
+    // A connect reply's status is boxed: it carries the answer, its signature
+    // and each request's result, several times the size of any other reply.
     match prost_build::Config::new()
+        .boxed(".dsm.ConnectReplyV1.reply.status")
         .out_dir(&out_dir)
         .file_descriptor_set_path(&descriptor_set)
         .compile_protos(&[&proto_file], &[&proto_root, &vendored_include])
