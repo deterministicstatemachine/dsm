@@ -566,7 +566,7 @@ pub(super) async fn status(
     let Reply::Status(status) = reply(&checked) else {
         panic!("connect.app.status answered another reply");
     };
-    status
+    *status
 }
 
 pub(super) fn fact(s: &generated::ConnectAppStatusV1) -> generated::ConnectFact {

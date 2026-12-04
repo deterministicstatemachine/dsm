@@ -84,8 +84,8 @@ crates/dsm-anchor-core/tests/integration.rs	172	dsm_sphincs::CryptoFailure::Empt
 crates/dsm-anchor-core/tests/integration.rs	173	| dsm_sphincs::CryptoFailure::EmptyVerificationMessage,
 crates/dsm-anchor-core/tests/integration.rs	175	dsm_sphincs::Error::Crypto(dsm_sphincs::CryptoFailure::SignerSelfCheck) => {
 crates/dsm-anchor-core/tests/integration.rs	906	dsm_sphincs::signature_bytes(dsm_sphincs::SphincsVariant::SPX256f)
-crates/dsm-app-host/src/activity.rs	503	signature_bytes: dsm::crypto::sphincs::signature_bytes(
-crates/dsm-app-host/src/activity.rs	504	dsm::crypto::sphincs::SphincsVariant::SPX256f,
+crates/dsm-app-host/src/activity.rs	528	signature_bytes: dsm::crypto::sphincs::signature_bytes(
+crates/dsm-app-host/src/activity.rs	529	dsm::crypto::sphincs::SphincsVariant::SPX256f,
 crates/dsm-board-stamp/src/main.rs	40	use dsm_sphincs::SphincsVariant;
 crates/dsm-board-stamp/src/main.rs	44	const SCHEME: SphincsVariant = SphincsVariant::SPX128f;
 crates/dsm-board-stamp/src/main.rs	71	matches!(dsm_sphincs::verify(SCHEME, pk, message, sig), Ok(valid) if valid)
@@ -594,7 +594,7 @@ dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/bitcoin_tap_sdk.rs	2141	l
 dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/bitcoin_tap_sdk.rs	2145	.map_err(|e| DsmError::crypto("sphincs_sign", Some(e)))?;
 dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/computed_flow.rs	1034	match dsm::crypto::sphincs::sphincs_verify(session.public_key(), &statement, signature)? {
 dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/connect/contribution.rs	136	dsm::crypto::sphincs::generate_sphincs_keypair().expect("a SPHINCS+ key pair");
-dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/connect/grant.rs	1208	dsm::crypto::sphincs::generate_sphincs_keypair()
+dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/connect/grant.rs	1421	dsm::crypto::sphincs::generate_sphincs_keypair()
 dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/connect/pinned_tls.rs	488	let (_, sk) = dsm::crypto::sphincs::generate_sphincs_keypair().expect("a key");
 dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/connect/pinned_tls.rs	491	signature: dsm::crypto::sphincs::sphincs_sign(&sk, &body).expect("a signature"),
 dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/connect/signed.rs	19	dsm::crypto::sphincs::sphincs_sign(&sk, &statement(kind, body))

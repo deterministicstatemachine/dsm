@@ -30,7 +30,11 @@ use crate::test_support::two_device::{Pair, TestDevice};
 type Typed<'a> = (&'a [u8], Vec<[u8; 32]>, [u8; 32]);
 
 /// The terms the person typed into R's page: `amount` ERA, as entered.
-fn typed(external: &[u8], amount: &str, outcomes: Vec<Typed<'_>>) -> generated::ConnectEscrowTermsV1 {
+fn typed(
+    external: &[u8],
+    amount: &str,
+    outcomes: Vec<Typed<'_>>,
+) -> generated::ConnectEscrowTermsV1 {
     generated::ConnectEscrowTermsV1 {
         external: external.to_vec(),
         token_policy_commit: era().to_vec(),
@@ -126,7 +130,10 @@ async fn escrow_terms_wait_on_the_device_and_lock_only_what_the_person_approved(
     )
     .await;
     let why = refusal(&unreadable);
-    assert!(why.contains("escrow terms list 1 to 16 outcomes, not 0"), "{why}");
+    assert!(
+        why.contains("escrow terms list 1 to 16 outcomes, not 0"),
+        "{why}"
+    );
 
     let sent = typed(
         b"order 1042: 3 crates",
@@ -140,7 +147,12 @@ async fn escrow_terms_wait_on_the_device_and_lock_only_what_the_person_approved(
     assert_eq!(balance(&p.a, &era()), whole_era(100));
     let early = status(&r, &sid, asked).await;
     assert_eq!(outcome(&early), generated::ConnectOutcome::AwaitingApproval);
-    assert_eq!(fact(&early), generated::ConnectFact::None, "{}", early.fact_detail);
+    assert_eq!(
+        fact(&early),
+        generated::ConnectFact::None,
+        "{}",
+        early.fact_detail
+    );
     assert!(early.escrow_terms.is_none());
 
     // The escrow screen opens with exactly what was typed.
@@ -151,7 +163,11 @@ async fn escrow_terms_wait_on_the_device_and_lock_only_what_the_person_approved(
         held.summary,
         "Lock an escrow in ERA with 2 outcomes: check every term on your escrow screen"
     );
-    assert!(held.reason.contains("only you can lock an escrow"), "{}", held.reason);
+    assert!(
+        held.reason.contains("only you can lock an escrow"),
+        "{}",
+        held.reason
+    );
 
     // An approval without the terms the person approved locks nothing, and
     // terms come with nothing but such an approval.
@@ -170,8 +186,15 @@ async fn escrow_terms_wait_on_the_device_and_lock_only_what_the_person_approved(
     )
     .await;
     let why = refusal(&declined_with);
-    assert!(why.contains("escrow terms come only with the approval"), "{why}");
-    assert_eq!(waiting(&p.a).await.seq, asked, "it still waits for the person");
+    assert!(
+        why.contains("escrow terms come only with the approval"),
+        "{why}"
+    );
+    assert_eq!(
+        waiting(&p.a).await.seq,
+        asked,
+        "it still waits for the person"
+    );
     assert_eq!(balance(&p.a, &era()), whole_era(100));
 
     // The person locks 7 ERA, not 5, and has the refund decided by both.
@@ -207,12 +230,19 @@ async fn escrow_terms_wait_on_the_device_and_lock_only_what_the_person_approved(
         generated::ConnectFact::None,
         "the terms are the person's: the application establishes nothing from them"
     );
-    let said = answered.escrow_terms.expect("the vault and its verdict cell");
+    let said = answered
+        .escrow_terms
+        .expect("the vault and its verdict cell");
 
     // The vault A holds is the one it named, on the terms the person approved.
-    let Payload::EscrowVaultsResponse(mine_now) =
-        payload(&invoke(&p.a, "escrow.vaults", args(&generated::EscrowVaultsRequest {})).await)
-    else {
+    let Payload::EscrowVaultsResponse(mine_now) = payload(
+        &invoke(
+            &p.a,
+            "escrow.vaults",
+            args(&generated::EscrowVaultsRequest {}),
+        )
+        .await,
+    ) else {
         panic!("escrow.vaults answered another payload");
     };
     let vault = mine_now
@@ -236,16 +266,20 @@ async fn escrow_terms_wait_on_the_device_and_lock_only_what_the_person_approved(
     assert!(delivered.decided_by_this_device);
     let refund = outcome_of(b"refund");
     assert_eq!(refund.recipient_device_id, a.to_vec());
-    assert_eq!(refund.signers.len(), 2, "decided by both, as the person approved");
+    assert_eq!(
+        refund.signers.len(),
+        2,
+        "decided by both, as the person approved"
+    );
     assert!(refund.decided_by_this_device);
 
     // Declined, the same terms lock nothing.
     let again = request(&r, &relay, &sid, Kind::EscrowTerms(sent)).await;
     assert_eq!(sync(&p.a, &r, &relay).await, "");
     assert_eq!(waiting(&p.a).await.seq, again);
-    let Reply::Decided(no) = reply(
-        &respond(&p.a, &sid, again, generated::ConnectDecision::Decline, None).await,
-    ) else {
+    let Reply::Decided(no) =
+        reply(&respond(&p.a, &sid, again, generated::ConnectDecision::Decline, None).await)
+    else {
         panic!("connect.respond answered another reply");
     };
     assert_eq!(no.outcome, generated::ConnectOutcome::Declined as i32);

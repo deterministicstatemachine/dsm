@@ -999,32 +999,31 @@ impl AppRouterImpl {
         }
         // Approved by hand, outside the grant: what it commits is bound to
         // it, and counts nothing against the grant.
-        let executed = match (&request, approved_terms) {
-            (Request::EscrowTerms(..), Some(approved)) => {
-                crate::sdk::connect::operations::carrying_out(
-                    session.session_id,
-                    seq,
-                    None,
-                    Box::pin(self.lock_approved_terms(approved)),
-                )
-                .await
-            }
-            (Request::EscrowTerms(..), None) => {
-                return Err(
+        let executed =
+            match (&request, approved_terms) {
+                (Request::EscrowTerms(..), Some(approved)) => {
+                    crate::sdk::connect::operations::carrying_out(
+                        session.session_id,
+                        seq,
+                        None,
+                        Box::pin(self.lock_approved_terms(approved)),
+                    )
+                    .await
+                }
+                (Request::EscrowTerms(..), None) => return Err(
                     "escrow terms are locked only on the terms you approve on the escrow screen"
                         .into(),
-                )
-            }
-            _ => {
-                crate::sdk::connect::operations::carrying_out(
-                    session.session_id,
-                    seq,
-                    None,
-                    Box::pin(self.execute(session, seq, &request)),
-                )
-                .await
-            }
-        };
+                ),
+                _ => {
+                    crate::sdk::connect::operations::carrying_out(
+                        session.session_id,
+                        seq,
+                        None,
+                        Box::pin(self.execute(session, seq, &request)),
+                    )
+                    .await
+                }
+            };
         let outcome = executed.outcome;
         let reason = executed.reason.clone();
         self.finish(
@@ -1806,16 +1805,16 @@ impl AppRouterImpl {
             Err(e) => return Executed::failed(e),
         };
         match self.lock_escrow(approved, &set).await {
-            Ok(created) => Executed::carried_out(Some(
-                generated::app_response_body_v1::Result::EscrowTerms(
+            Ok(created) => {
+                Executed::carried_out(Some(generated::app_response_body_v1::Result::EscrowTerms(
                     generated::ConnectEscrowLockResultV1 {
                         vault_id: created.vault_id.to_vec(),
                         verdict_cell: created.verdict_cell.to_vec(),
                         external_commitment: created.external_commitment.to_vec(),
                         position: created.position,
                     },
-                ),
-            )),
+                )))
+            }
             Err(e) => Executed::failed(e),
         }
     }
@@ -1864,14 +1863,14 @@ impl AppRouterImpl {
             Err(e) => return Executed::failed(e),
         };
         match crate::sdk::sofi_flow::create_vault(&self.core_sdk, &set, &intent).await {
-            Ok(done) => Executed::carried_out(Some(
-                generated::app_response_body_v1::Result::VaultOpen(
+            Ok(done) => {
+                Executed::carried_out(Some(generated::app_response_body_v1::Result::VaultOpen(
                     generated::ConnectVaultOpenResultV1 {
                         vault_id: done.vault_id.to_vec(),
                         position: done.position,
                     },
-                ),
-            )),
+                )))
+            }
             Err(e) => Executed::failed(format!("{ROUTE}: {e}")),
         }
     }
@@ -1964,9 +1963,9 @@ impl AppRouterImpl {
                 waiting,
             },
         };
-        Executed::carried_out(Some(
-            generated::app_response_body_v1::Result::EscrowDecide(decided),
-        ))
+        Executed::carried_out(Some(generated::app_response_body_v1::Result::EscrowDecide(
+            decided,
+        )))
     }
 
     /// Collect an escrow that pays this wallet, as the person approved it
@@ -2679,7 +2678,7 @@ impl AppRouterImpl {
                     .await?
             }
         }
-        Ok(Reply::Status(status))
+        Ok(Reply::Status(Box::new(status)))
     }
 
     /// FACT_DUEL_LOCKED (SoFi Amendment S22), from the vaults bound to the

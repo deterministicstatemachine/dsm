@@ -368,10 +368,9 @@ pub fn describe_request(request: &Request) -> String {
             "Close your liquidity vault {}: everything in it comes back to you",
             short(vault_id)
         ),
-        Request::EscrowDecide { vault_id, outcome } => format!(
-            "Decide escrow {} as \"{outcome}\"",
-            short(vault_id)
-        ),
+        Request::EscrowDecide { vault_id, outcome } => {
+            format!("Decide escrow {} as \"{outcome}\"", short(vault_id))
+        }
         Request::EscrowCollect { vault_id } => format!(
             "Collect escrow {}: what it pays you comes to you",
             short(vault_id)

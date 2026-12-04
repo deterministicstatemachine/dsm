@@ -632,12 +632,19 @@ pub enum Request {
     /// whole, and never in a grant.
     VaultOpen(VaultOpen),
     /// Close a liquidity vault of the wallet's own (A43): never in a grant.
-    VaultClose { vault_id: [u8; 32] },
+    VaultClose {
+        vault_id: [u8; 32],
+    },
     /// Decide an outcome of an escrow the wallet signs for (A43): never in a
     /// grant.
-    EscrowDecide { vault_id: [u8; 32], outcome: String },
+    EscrowDecide {
+        vault_id: [u8; 32],
+        outcome: String,
+    },
     /// Collect an escrow that pays the wallet (A43): never in a grant.
-    EscrowCollect { vault_id: [u8; 32] },
+    EscrowCollect {
+        vault_id: [u8; 32],
+    },
 }
 
 /// A liquidity vault a person asked to open on an application's page (DSM
@@ -680,8 +687,8 @@ fn outcome_label(outcome: &[u8]) -> Result<String, String> {
             outcome.len()
         ));
     }
-    let text = std::str::from_utf8(outcome)
-        .map_err(|e| format!("an outcome's label is text: {e}"))?;
+    let text =
+        std::str::from_utf8(outcome).map_err(|e| format!("an outcome's label is text: {e}"))?;
     statement_to_sign(text).map_err(|e| format!("an outcome's label, read as words to show: {e}"))
 }
 
