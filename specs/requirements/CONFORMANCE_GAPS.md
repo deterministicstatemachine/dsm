@@ -7779,12 +7779,12 @@ Found on the developer storage set, 2026-11-17, by Sennite's shop suite (`test/r
 
 | Spec | Rows | Met | Partial | Missing | Violated | Not code | Deferred |
 |---|---|---|---|---|---|---|---|
-| DSM high-level (MR-DSM) | 396 | 265 | 48 | 16 | 0 | 40 | 27 |
+| DSM high-level (MR-DSM) | 399 | 268 | 48 | 16 | 0 | 40 | 27 |
 | SoFi (MR-SOFI) | 438 | 373 | 14 | 10 | 1 | 37 | 3 |
 | dBTC (MR-DBTC) | 135 | 0 | 0 | 0 | 0 | 0 | 135 |
 | Storage node (MR-STOR) | 161 | 80 | 13 | 40 | 0 | 18 | 10 |
 | Storage §14 lines added after the pin (STOR-014) | 11 | 11 | 0 | 0 | 0 | 0 | 0 |
-| **All** | **1141** | **729** | **75** | **66** | **1** | **95** | **175** |
+| **All** | **1144** | **732** | **75** | **66** | **1** | **95** | **175** |
 
 ## 8 Per-requirement results
 
@@ -8188,6 +8188,9 @@ Found on the developer storage set, 2026-11-17, by Sennite's shop suite (`test/r
 | MR-DSM-0399 | Met | `dsm_sdk::sdk::connect::grant::decide`; `dsm_sdk::sdk::connect::grant::request_from_wire` | `dsm_sdk::handlers::connect_liquidity_e2e_tests::a_vault_is_opened_and_closed_only_on_the_persons_approval`; `dsm_sdk::handlers::connect_liquidity_e2e_tests::an_escrow_is_decided_and_collected_only_on_the_persons_approval` | DSM Amendment A43 (owner, 2026-12-04). |
 | MR-DSM-0400 | Met | `dsm_sdk::handlers::connect_routes::open_vault_asked`; `dsm_sdk::handlers::connect_routes::close_vault_asked`; `dsm_sdk::handlers::connect_routes::decide_escrow_asked`; `dsm_sdk::handlers::connect_routes::collect_escrow_asked` | `dsm_sdk::handlers::connect_liquidity_e2e_tests::a_vault_is_opened_and_closed_only_on_the_persons_approval`; `dsm_sdk::handlers::connect_liquidity_e2e_tests::an_escrow_is_decided_and_collected_only_on_the_persons_approval` | DSM Amendment A43 (owner, 2026-12-04). |
 | MR-DSM-0401 | Met | `dsm_sdk::handlers::connect_routes::open_vault_asked`; `dsm_sdk::handlers::connect_routes::close_vault_asked`; `dsm_sdk::handlers::connect_routes::decide_escrow_asked`; `dsm_sdk::handlers::connect_routes::collect_escrow_asked` | `dsm_sdk::handlers::connect_liquidity_e2e_tests::a_vault_is_opened_and_closed_only_on_the_persons_approval`; `dsm_sdk::handlers::connect_liquidity_e2e_tests::an_escrow_is_decided_and_collected_only_on_the_persons_approval` | DSM Amendment A43 (owner, 2026-12-04). |
+| MR-DSM-0402 | Met | `dsm_sdk::sdk::connect::grant::request_from_wire` | `dsm_sdk::handlers::connect_token_add_e2e_tests::a_token_is_added_only_on_the_persons_approval_whoever_issued_it` | DSM Amendment A44 (owner, 2026-12-04). |
+| MR-DSM-0403 | Met | `dsm_sdk::sdk::connect::grant::decide`; `dsm_sdk::sdk::connect::grant::request_from_wire` | `dsm_sdk::handlers::connect_token_add_e2e_tests::a_token_is_added_only_on_the_persons_approval_whoever_issued_it`; `dsm_sdk::handlers::connect_e2e_tests::an_object_another_device_created_is_never_adopted_for_an_application` | DSM Amendment A44 (owner, 2026-12-04). |
+| MR-DSM-0404 | Met | `dsm_sdk::handlers::connect_routes::add_token_asked` | `dsm_sdk::handlers::connect_token_add_e2e_tests::a_token_is_added_only_on_the_persons_approval_whoever_issued_it` | DSM Amendment A44 (owner, 2026-12-04). |
 
 ### 8.2 SoFi settlement specification
 

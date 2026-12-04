@@ -14,10 +14,12 @@ Every extraction in this round is taken against exactly these bytes:
 
 | File | `git hash-object` | Lines |
 |---|---|---|
-| `specs/DSM_High_Level_Explainer.md` | `c4c6015050b7dc1fdacf65ab760fc75c08f27182` | 4570 |
+| `specs/DSM_High_Level_Explainer.md` | `560e21d64b7c147f54c09ed8ca4b3a1a7e292776` | 4578 |
 | `specs/SoFi_Settlement_Specification.md` | `b392892a7dde5f0f3cb8717cd50e6a7f7a57961b` | 3118 |
 | `specs/dBTC_Native_Specification.md` | `233a3e72a5b16a023af830f4c8ffaad4ba9391a8` | 2160 |
 | `specs/DSM_Storage_Node_Specification.md` | `7aef3c2ec4625e4beb23e8e98c3b6aeea3cb9064` | 654 |
+
+Explainer pin updated 2026-12-04 again, for a token added from an application's page (owner, 2026-12-04, of one-tap adding: "This all done, all in one PR too."): Amendment A44 adds the DSM Connect request `token_add`, which names one token by its anchor; no grant covers it, it waits for the person's approval in the wallet, and only the wallet's own `tokens.addByAnchor` runs on it, whoever issued the token. `accept_issued` under a grant is unchanged (SA-124). MR-DSM-0402 to MR-DSM-0404 added; every other row reads as written. The Explainer edit added eight lines after A43, before §73, so Explainer line citations from §73 on are off by eight more.
 
 Explainer pin updated 2026-12-04 for an application's page as an input device for the wallet (owner, 2026-12-04: "It's just a UI for your wallet that you connect through. That's what it's supposed to be.", "The site should never have control.", and "You have to approve it in the wallet, so what? That's what I want." and "Just remember, the authority does not live in the UI. It's all wallet."): Amendment A42 adds the DSM Connect request `escrow_terms`, which carries escrow terms a person typed into an application's page to the wallet's own escrow screen, and Amendment A43 adds `vault_open`, `vault_close`, `escrow_decide` and `escrow_collect`; none is ever in a grant, each waits for the person's approval in the wallet, and only the wallet's own steps run on it. MR-DSM-0393 to MR-DSM-0401 added; every other row reads as written. The Explainer edit added sixteen lines after A41, before §73, so Explainer line citations from §73 on are off by sixteen.
 
@@ -239,7 +241,7 @@ Reconciled on 2026-09-22 from two extractions: `claude-chat` (798 rows) and `cha
 | DSM_Storage_Node_Specification.md | 128 | 122 | 6 |
 | **Total** | **859** | **652** | **207** |
 
-Added afterwards by amendment (§7.1): DSM 126, SoFi 107, storage 33, for 1130 canonical requirements in all.
+Added afterwards by amendment (§7.1): DSM 129, SoFi 107, storage 33, for 1133 canonical requirements in all.
 
 Columns: **ID** is the canonical ID (`MR-<spec>-nnnn`, in document order). **Sources** are the extraction IDs merged into the row (`cc:` claude-chat, `gpt:` chatgpt); the first source locates the quote. **Flags** carry the findings in §8.7 that bear on the row.
 
@@ -643,6 +645,9 @@ Columns: **ID** is the canonical ID (`MR-<spec>-nnnn`, in document order). **Sou
 | MR-DSM-0399 | authority | explicit | No grant scope covers `vault_open`, `vault_close`, `escrow_decide` or `escrow_collect`: every one waits on the device, shown whole in one line (the tokens by ticker and address, the amounts as entered, the fee; the vault by its address; the outcome in quotes), and nothing runs on it while the wallet is locked. | amendment: DSM Amendment A43 (2026-12-04) | owner | none |
 | MR-DSM-0400 | obligation | explicit | Only the person's approval runs an Amendment A43 request, through the wallet's own steps: `vault_open` runs `sofi.createVault`'s steps, each reserve parsed against its token as the wallet holds it; `vault_close` runs `sofi.close`, which closes only a vault the wallet owns; `escrow_decide` runs `escrow.sign` and then `escrow.adjudicate`, which writes the verdict only once every signature of the outcome is in; `escrow_collect` runs `escrow.release`, which releases only on a final verdict whose branch pays the wallet. Declined, nothing moves, and each request's operations are bound to it, so it is never carried out twice. | amendment: DSM Amendment A43 (2026-12-04) | owner | none |
 | MR-DSM-0401 | prohibition | explicit | The wallet's answer to an Amendment A43 request (the vault it opened, closed or collected, or what the verdict cell holds after it decided and why no verdict is written yet) is a notification and never a fact: the application's account establishes nothing from it, and a reader finds each vault and verdict from DSM itself. Every vault's and escrow's validation and every route the wallet's own screens use are unchanged. | amendment: DSM Amendment A43 (2026-12-04) | owner | none |
+| MR-DSM-0402 | transition | explicit | The DSM Connect request `token_add` names one token by its anchor, its 32-byte policy commit. Its shape is checked before the application's account signs it and again by the wallet reading it. | amendment: DSM Amendment A44 (2026-12-04) | owner | none |
+| MR-DSM-0403 | authority | explicit | No grant scope covers `token_add`: every one waits on the device, shown in one line with the token's whole address, and nothing runs on it while the wallet is locked. `accept_issued` under a grant still takes only the application's own object (SA-124). | amendment: DSM Amendment A44 (2026-12-04) | owner | none |
+| MR-DSM-0404 | obligation | explicit | Only the person's approval of a `token_add` request adds anything: it runs the wallet's own `tokens.addByAnchor`, which fetches the token's policy, checks that it hashes to the anchor and adopts it, whoever issued it; declined, nothing is adopted, and the request's operations are bound to it, so it is never carried out twice. The wallet's answer, carried out with no result, is a notification and never a fact: whether the wallet holds any of the token shows when it proves what it owns. | amendment: DSM Amendment A44 (2026-12-04) | owner | none |
 
 ### 8.2 SoFi settlement specification
 

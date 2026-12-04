@@ -3900,6 +3900,14 @@ board up, not that it was never broken afterwards.
 > - **The answer.** The wallet answers with the vault it opened, closed or collected, or what the verdict cell holds after it decided and why no verdict is written yet. It is a notification, never a fact: the application's account establishes nothing from it, and a reader finds each vault and verdict from DSM itself.
 > - **What stays.** Every vault's and every escrow's validation, and every route the wallet's own screens use, are unchanged. The application holds no authority: it carries what a person typed, and the wallet decides.
 
+> **Amendment A44 (owner, 2026-12-04) — a token added from an application's page, approved in the wallet.** The index's page shows tokens a wallet may not hold yet, and a wallet receives only a token it has added (a send to a wallet that never adopted the token fails). DSM Connect's only request that adds a token was `accept_issued` (A11), which a grant runs and which takes only the application's own object (SA-124), so the page could only show the token's address for the wallet's scanner. Owner's words, 2026-12-04, of one-tap adding with the items left open: "This all done, all in one PR too." This extends A43 to one more step.
+>
+> - **The request.** `token_add` names one token by its anchor, its policy commit. Its shape is checked before the application's account signs it and again by the wallet reading it.
+> - **Never in a grant.** No scope covers it: which tokens a wallet holds is the person's choice, so every one waits on the device, shown in one line with the token's whole address, and nothing runs on it while the wallet is locked. `accept_issued` under a grant is unchanged and still takes only the application's own object.
+> - **Only the person's approval adds anything, through the wallet's own step.** An approved `token_add` runs `tokens.addByAnchor`, which fetches the token's policy, checks that it hashes to the anchor and adopts it, whoever issued it. Declined, nothing is adopted. Its operations are bound to the request as every Connect request's are, so it is never carried out twice.
+> - **The answer.** The wallet answers that it was carried out, with no result. It is a notification, never a fact: whether the wallet holds any of the token shows when it proves what it owns.
+> - **What stays.** Every token's policy and its validation, and the wallet's own add-token screen, are unchanged.
+
 <!-- spec-section: DSM-HL-073 -->
 ### 73 Conflict-Local Finality as a State Property
 DSM uses finality in a specific sense.

@@ -375,6 +375,12 @@ pub fn describe_request(request: &Request) -> String {
             "Collect escrow {}: what it pays you comes to you",
             short(vault_id)
         ),
+        // The whole address, so the person can compare it with the one the
+        // application's page shows: two tokens can share a ticker.
+        Request::TokenAdd { anchor } => format!(
+            "Add token {} to your wallet, so it can hold and receive it",
+            encode_base32_crockford(anchor)
+        ),
     }
 }
 

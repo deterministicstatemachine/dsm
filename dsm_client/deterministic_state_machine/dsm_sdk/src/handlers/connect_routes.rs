@@ -236,6 +236,7 @@ fn waits(
         // The other steps of a match admit no position: they sign, or write
         // a match's own cells.
         Request::AcceptIssued { .. }
+        | Request::TokenAdd { .. }
         | Request::Contacts
         | Request::Sign { .. }
         | Request::DuelSessionKey { .. }
@@ -317,6 +318,7 @@ fn duel_belongs_to(session: &store::WalletSession, request: &Request) -> Result<
         | Request::DuelSign { match_cell, .. }
         | Request::DuelSettle { match_cell, .. } => match_of_session(session, match_cell),
         Request::AcceptIssued { .. }
+        | Request::TokenAdd { .. }
         | Request::Pay { .. }
         | Request::Quote { .. }
         | Request::Swap { .. }
@@ -1454,6 +1456,7 @@ impl AppRouterImpl {
             // approved them on the device, as their own screens run them.
             Request::VaultOpen(open) => Box::pin(self.open_vault_asked(open)).await,
             Request::VaultClose { vault_id } => Box::pin(self.close_vault_asked(vault_id)).await,
+            Request::TokenAdd { anchor } => Box::pin(self.add_token_asked(anchor)).await,
             Request::EscrowDecide { vault_id, outcome } => {
                 Box::pin(self.decide_escrow_asked(vault_id, outcome)).await
             }
@@ -1966,6 +1969,23 @@ impl AppRouterImpl {
         Executed::carried_out(Some(generated::app_response_body_v1::Result::EscrowDecide(
             decided,
         )))
+    }
+
+    /// Add a token the person asked for on an application's page and approved
+    /// on the device (DSM Amendment A44): the wallet's own
+    /// `tokens.addByAnchor`, which fetches the token's policy, checks that it
+    /// hashes to the anchor and adopts it. Any creator's token: the person
+    /// chose it, where `accept_issued` under a grant takes only the
+    /// application's own (SA-124).
+    async fn add_token_asked(&self, anchor: &[u8; 32]) -> Executed {
+        if let Err(e) = Box::pin(self.root_anchor(anchor)).await {
+            return Executed::failed(format!("adding the token: {e}"));
+        }
+        match crate::storage::client_db::token_registry::get_token_by_policy_commit(anchor) {
+            Ok(Some(..)) => Executed::carried_out(None),
+            Ok(None) => Executed::failed("the token is not in the registry after adding it"),
+            Err(e) => Executed::failed(format!("the token registry: {e}")),
+        }
     }
 
     /// Collect an escrow that pays this wallet, as the person approved it
@@ -2615,6 +2635,18 @@ impl AppRouterImpl {
             Request::AcceptIssued { .. } => {
                 status.fact_detail =
                     "whether the wallet holds the object shows when it proves what it owns".into();
+            }
+            // The person approved it on the device (A44): whether the wallet
+            // holds the token shows when it proves what it owns.
+            Request::TokenAdd { .. } => {
+                status.fact_detail = match &answer {
+                    Some(body) if body.outcome == generated::ConnectOutcome::CarriedOut as i32 => {
+                        "the wallet says the person added this token: a notification; whether \
+                         it holds any shows when it proves what it owns"
+                    }
+                    _ => "nothing the person approved answers it yet",
+                }
+                .into();
             }
             Request::EscrowLock(lock) => self.lock_fact(&session, lock, &mut status).await?,
             // The terms are the person's (A42): this account has nothing to
@@ -3285,6 +3317,7 @@ impl AppRouterImpl {
             Some(Intent::VaultClose(k)) => Body::VaultClose(k),
             Some(Intent::EscrowDecide(k)) => Body::EscrowDecide(k),
             Some(Intent::EscrowCollect(k)) => Body::EscrowCollect(k),
+            Some(Intent::TokenAdd(k)) => Body::TokenAdd(k),
             Some(Intent::ContributionRelease(k)) => Body::ContributionRelease(k),
             Some(Intent::DuelSessionKey(k)) => Body::DuelSessionKey(k),
             Some(Intent::DuelLock(k)) => Body::DuelLock(k),
