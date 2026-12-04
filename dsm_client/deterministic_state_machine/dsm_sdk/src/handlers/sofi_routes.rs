@@ -202,53 +202,102 @@ impl AppRouterImpl {
             Ok(r) => r,
             Err(e) => return err(e),
         };
-        let intent = match (|| -> Result<FindRouteIntent, String> {
-            let token_in = d32(&req.token_in_policy_commit, "token_in_policy_commit", ROUTE)?;
-            let token_out = d32(
-                &req.token_out_policy_commit,
-                "token_out_policy_commit",
-                ROUTE,
-            )?;
-            if token_in == token_out {
-                return Err(format!("{ROUTE}: the two tokens must differ"));
-            }
-            let amount_in = entered(&req.amount_in_entered, &token_in, "amount in", ROUTE)?;
-            if amount_in == 0 {
-                return Err(format!("{ROUTE}: amount in must be positive"));
-            }
-            Ok(FindRouteIntent {
-                token_in_policy_commit: token_in,
-                token_out_policy_commit: token_out,
-                amount_in,
-            })
-        })() {
-            Ok(v) => v,
-            Err(e) => return err(e),
+        match self.find_route_answer(&req, set).await {
+            Ok(response) => pack_envelope_ok(generated::envelope::Payload::SofiFindRouteResponse(
+                response,
+            )),
+            Err(e) => err(format!("{ROUTE}: {e}")),
+        }
+    }
+
+    /// A token a route search names: its ticker and the decimals of its
+    /// committed policy. A token this device holds is read from its registry;
+    /// any other from its published policy, fetched and re-hashed to its
+    /// commit as adding a token does, and adopted nowhere. A route search is
+    /// a read: it needs a token's decimals, not its adoption, so one device
+    /// can be asked about every token, two of which may share a ticker.
+    async fn token_for_route(&self, commit: &[u8; 32]) -> Result<(String, u32), String> {
+        if dsm::core::token::token_state_manager::builtin_token_id_for_policy_commit(commit)
+            .is_some()
+        {
+            return token_of_commit(commit);
+        }
+        match crate::storage::client_db::token_registry::get_token_by_policy_commit(commit) {
+            Ok(Some(row)) => return Ok((row.ticker, row.decimals)),
+            Ok(None) => {}
+            Err(e) => return Err(format!("token registry unreadable: {e}")),
+        }
+        let policy = self.verified_policy(*commit).await.map_err(|e| {
+            format!(
+                "token {}: {e}",
+                crate::util::text_id::encode_base32_crockford(commit)
+            )
+        })?;
+        Ok((policy.ticker, policy.decimals))
+    }
+
+    async fn find_route_answer(
+        &self,
+        req: &generated::SofiFindRouteRequest,
+        set: &crate::sdk::storage_set::StorageSet,
+    ) -> Result<generated::SofiFindRouteResponse, String> {
+        let commit = |bytes: &[u8], what: &str| {
+            <[u8; 32]>::try_from(bytes).map_err(|e| format!("{what} must be 32 bytes: {e}"))
         };
-        let found = match crate::sdk::sofi_flow::find_route(&self.core_sdk, set, &intent).await {
-            Ok(found) => found,
-            Err(e) => return err(format!("{ROUTE}: {e}")),
+        let token_in = commit(&req.token_in_policy_commit, "token_in_policy_commit")?;
+        let token_out = commit(&req.token_out_policy_commit, "token_out_policy_commit")?;
+        if token_in == token_out {
+            return Err("the two tokens must differ".into());
+        }
+        // Each token's decimals, asked once: the two ends, then any middle
+        // token a chain crosses.
+        let mut decimals: std::collections::BTreeMap<[u8; 32], u32> = Default::default();
+        let (ticker_in, decimals_in) = self
+            .token_for_route(&token_in)
+            .await
+            .map_err(|e| format!("amount in: {e}"))?;
+        decimals.insert(token_in, decimals_in);
+        let amount_in = parse_display_amount_to_base_units(&req.amount_in_entered, decimals_in)
+            .map_err(|e| format!("amount in {:?} in {ticker_in}: {e}", req.amount_in_entered))?;
+        if amount_in == 0 {
+            return Err("amount in must be positive".into());
+        }
+        let (.., decimals_out) = self.token_for_route(&token_out).await?;
+        decimals.insert(token_out, decimals_out);
+        let intent = FindRouteIntent {
+            token_in_policy_commit: token_in,
+            token_out_policy_commit: token_out,
+            amount_in,
         };
-        let mut hops = Vec::with_capacity(found.hops.len());
-        for h in found.hops {
-            let (amount_in_display, amount_out_display) = match (
-                shown(h.amount_in, &h.token_in_policy_commit, ROUTE),
-                shown(h.amount_out, &h.token_out_policy_commit, ROUTE),
-            ) {
-                (Ok(a), Ok(b)) => (a, b),
-                (Err(e), _) | (_, Err(e)) => return err(e),
-            };
-            hops.push(generated::SofiHopV1 {
+        let found = crate::sdk::sofi_flow::find_route(&self.core_sdk, set, &intent)
+            .await
+            .map_err(|e| e.to_string())?;
+        for h in &found.hops {
+            for commit in [h.token_in_policy_commit, h.token_out_policy_commit] {
+                if let std::collections::btree_map::Entry::Vacant(unasked) = decimals.entry(commit)
+                {
+                    let (.., d) = self.token_for_route(&commit).await?;
+                    unasked.insert(d);
+                }
+            }
+        }
+        let shown = |amount: u64, token: &[u8; 32]| -> String {
+            format_base_units_for_display(amount, decimals[token])
+        };
+        let hops = found
+            .hops
+            .iter()
+            .map(|h| generated::SofiHopV1 {
                 vault_id: h.vault_id.to_vec(),
                 parent_root: h.parent_root.to_vec(),
                 token_in_policy_commit: h.token_in_policy_commit.to_vec(),
                 token_out_policy_commit: h.token_out_policy_commit.to_vec(),
                 amount_in: h.amount_in,
                 amount_out: h.amount_out,
-                amount_in_display,
-                amount_out_display,
-            });
-        }
+                amount_in_display: shown(h.amount_in, &h.token_in_policy_commit),
+                amount_out_display: shown(h.amount_out, &h.token_out_policy_commit),
+            })
+            .collect();
         let search = match found.search {
             Search::Complete => generated::SofiSearch::Complete,
             Search::Partial => generated::SofiSearch::Partial,
@@ -259,25 +308,16 @@ impl AppRouterImpl {
             ..Default::default()
         };
         if let Some(ends) = found.ends {
-            let (amount_in_display, amount_out_display) = match (
-                shown(ends.amount_in, &intent.token_in_policy_commit, ROUTE),
-                shown(ends.amount_out, &intent.token_out_policy_commit, ROUTE),
-            ) {
-                (Ok(a), Ok(b)) => (a, b),
-                (Err(e), _) | (_, Err(e)) => return err(e),
-            };
             response.shape = match ends.shape {
                 RouteShape::Chain => generated::SofiRouteShape::Chain,
                 RouteShape::Split => generated::SofiRouteShape::Split,
             } as i32;
             response.amount_in = ends.amount_in;
             response.amount_out = ends.amount_out;
-            response.amount_in_display = amount_in_display;
-            response.amount_out_display = amount_out_display;
+            response.amount_in_display = shown(ends.amount_in, &token_in);
+            response.amount_out_display = shown(ends.amount_out, &token_out);
         }
-        pack_envelope_ok(generated::envelope::Payload::SofiFindRouteResponse(
-            response,
-        ))
+        Ok(response)
     }
 
     async fn sofi_trade(
