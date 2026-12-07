@@ -1815,17 +1815,19 @@ async fn a_staged_payment_survives_a_failed_resume_and_a_restart_and_is_finalize
             Some(staged.candidate.embedded_parent),
             "{why}: the relationship stands on the candidate's parent"
         );
-        let binding = client_db::get_connection().expect("device db");
-        let conn = binding.lock().expect("the device db lock");
-        let rows: i64 = conn
-            .query_row(
+        // The lock is let go before `admitted_position`, which takes it.
+        let rows: i64 = {
+            let binding = client_db::get_connection().expect("device db");
+            let conn = binding.lock().expect("the device db lock");
+            conn.query_row(
                 "SELECT (SELECT COUNT(*) FROM sender_outbox)
                       + (SELECT COUNT(*) FROM sender_online_proposal)
                       + (SELECT COUNT(*) FROM pending_online_outbox)",
                 [],
                 |r| r.get(0),
             )
-            .expect("count the send's rows");
+            .expect("count the send's rows")
+        };
         assert_eq!(rows, 0, "{why}: no outbox row, proposal or gate exists");
         assert_eq!(admitted_position(), 1, "{why}: nothing admitted");
     };
