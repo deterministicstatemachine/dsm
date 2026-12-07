@@ -52,7 +52,7 @@ const NETWORK: &[u8] = b"dsm-testnet";
 /// The deployed fleet's limits (`dsm_storage_node/config/production.toml`).
 fn deployed_limits() -> AppLimits {
     AppLimits {
-        body_limit_bytes: 1_048_576,
+        body_limit_bytes: 2_097_152,
         concurrency_limit: 256,
         request_timeout: std::time::Duration::from_secs(60),
         wait_bound: dsm_storage_node::api::transport::b0x::MAX_WAIT,
@@ -850,7 +850,11 @@ impl NodeSet {
         key: &[u8; 32],
         value: &[u8],
     ) {
-        if let Err(e) = db::put_cell(self.node(member_id).pool(), namespace, key, value).await {
+        // A hostile member runs no check of its own as it appends.
+        let keeps_anything = |_: &[u8], _: &[u8; 32], _: Option<&[u8]>, _: &[u8]| Ok(());
+        if let Err(e) =
+            db::put_cell(self.node(member_id).pool(), namespace, key, value, &keeps_anything).await
+        {
             panic!("{member_id}: plant a cell value: {e}");
         }
     }
@@ -916,43 +920,6 @@ impl NodeSet {
         }
     }
 
-    /// Refuse every immutable object write under `namespace` at each named
-    /// member: its store raises on the insert and the member answers an
-    /// error. Objects under every other namespace, every read and every cell
-    /// write serve as before. [`Self::accept_object_writes`] lifts it.
-    pub async fn refuse_object_writes_under(&self, member_ids: &[String], namespace: &[u8]) {
-        for member_id in member_ids {
-            self.ddl(
-                member_id,
-                "CREATE TABLE IF NOT EXISTS refused_object_namespace (namespace BYTEA PRIMARY KEY);
-                 CREATE OR REPLACE FUNCTION refuse_object_write() RETURNS trigger LANGUAGE plpgsql AS $$
-                 BEGIN
-                     IF EXISTS (SELECT 1 FROM refused_object_namespace WHERE namespace = NEW.namespace) THEN
-                         RAISE EXCEPTION 'the store refused the write';
-                     END IF;
-                     RETURN NEW;
-                 END $$;
-                 DROP TRIGGER IF EXISTS refuse_object_write ON immutable_objects;
-                 CREATE TRIGGER refuse_object_write BEFORE INSERT ON immutable_objects
-                     FOR EACH ROW EXECUTE FUNCTION refuse_object_write();",
-            )
-            .await;
-            let client = match self.node(member_id).state.db_pool.get().await {
-                Ok(client) => client,
-                Err(e) => panic!("node db connection: {e}"),
-            };
-            if let Err(e) = client
-                .execute(
-                    "INSERT INTO refused_object_namespace (namespace) VALUES ($1) ON CONFLICT DO NOTHING",
-                    &[&namespace.to_vec()],
-                )
-                .await
-            {
-                panic!("{member_id}: refuse a namespace: {e}");
-            }
-        }
-    }
-
     /// The named member's object store refuses its next object write and
     /// takes every one after it. The count is a sequence, which a refused
     /// write's rollback does not undo.
@@ -973,6 +940,20 @@ impl NodeSet {
                  FOR EACH ROW EXECUTE FUNCTION refuse_object_write();",
         )
         .await;
+    }
+
+    /// Each named member loses the immutable object whose payload is
+    /// `payload`, after it answered that it took it: what a member that
+    /// answered untruly, or dropped the object later, serves from then on.
+    pub async fn lose_object(&self, member_ids: &[String], payload: &[u8]) {
+        let hex: String = payload.iter().map(|b| format!("{b:02x}")).collect();
+        for member_id in member_ids {
+            self.ddl(
+                member_id,
+                &format!("DELETE FROM immutable_objects WHERE payload = decode('{hex}', 'hex')"),
+            )
+            .await;
+        }
     }
 
     /// Each named member's object store takes writes again.

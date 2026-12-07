@@ -54,8 +54,8 @@ use crate::common::domain_tags::{
 use crate::crypto::blake3::dsm_domain_hasher;
 use crate::economic::claim_envelope::RegisteredEconomicClaim;
 use crate::route_chain::{
-    check_completion_proof, completion_proof, evaluate, CellError, CellEvidence, CellReading,
-    CompletionProof, Missing, ProofRefusal, RoutedCell,
+    completion_proof, evaluate, CellError, CellEvidence, CellReading, CompletionProof, Missing,
+    RoutedCell,
 };
 
 /// `K_root = H_dom(DSM/trader-economic-root-register-key/v1,
@@ -207,16 +207,6 @@ pub fn root_completion(
     evidence: &CellEvidence,
 ) -> Result<Option<(RegisteredEconomicClaim, CompletionProof)>, Missing> {
     completion_proof(&cell.cell, evidence, claim_at(cell))
-}
-
-/// Check a kept completion proof of a root cell against the reads in
-/// `evidence`: the claim it proves final.
-pub fn check_root_completion(
-    cell: &RootCell,
-    evidence: &CellEvidence,
-    proof: &CompletionProof,
-) -> Result<RegisteredEconomicClaim, ProofRefusal> {
-    check_completion_proof(&cell.cell, evidence, proof, claim_at(cell))
 }
 
 /// `s(q)` — the seed of a trader's position cells (Part II §7.2), consumed
@@ -413,55 +403,58 @@ impl std::error::Error for RegisterResolutionError {}
 ///
 /// Provisioned 2026-11-10 (UTC) on OVHcloud Public Cloud (BHS5, Beauharnois),
 /// the owner's own paid hosting, after the GCP set went down on 2026-11-07
-/// when its free credit ended, and reprovisioned on 2026-11-16 (UTC;
-/// 2026-11-15 ET) for storage node schema 4 and release 0.1.1-beta.4. Every
+/// when its free credit ended, reprovisioned on 2026-11-16 (UTC;
+/// 2026-11-15 ET) for storage node schema 4 and release 0.1.1-beta.4, and
+/// wiped and reprovisioned again on 2026-12-06 (UTC) for SoFi Amendment S40
+/// (owner, 2026-12-06: "We'll wipe it all out. I want it all wiped out, all
+/// the old stuff. We'll start over."). Every
 /// member's database was created empty and each minted a NEW incarnation on
 /// first boot; these are the values each logged at that boot, and the set id
-/// they derive (RDAWE9EY…) is the one every member logged. Their Base32-Crockford renderings are pinned in
+/// they derive (6J40CM0Q…) is the one every member logged. Their Base32-Crockford renderings are pinned in
 /// `beta_root_register_pins_render_to_the_logged_values`. Nothing from the
 /// GCP provisionings, the 2026-11-10 OVH one (set BE5WR3N1…) or the 2026-11-11
-/// one (set 1ANV2W9V…) carries over:
+/// one (set 1ANV2W9V…), or the 2026-11-16 one (set RDAWE9EY…) carries over:
 /// their incarnations and set ids are retired, and a claim made under them
 /// cannot validate here.
 const BETA_ROOT_REGISTER_MEMBERS: [PinnedMember; 5] = [
     (
         b"dsm-node-1",
         [
-            0x05, 0xED, 0xF4, 0x93, 0x4B, 0x42, 0x65, 0x6A, 0xC3, 0xA7, 0x31, 0x08, 0x0E, 0x75,
-            0xBB, 0x40, 0x7A, 0xC2, 0x60, 0x3A, 0xC0, 0x86, 0xF7, 0xBC, 0xD8, 0xAA, 0x21, 0xA6,
-            0xD9, 0x0E, 0xA8, 0x1A,
+            0x5A, 0x59, 0x06, 0x50, 0xD9, 0xF7, 0x81, 0x38, 0x6B, 0x13, 0x2B, 0x0B, 0x74, 0xDE,
+            0x77, 0x80, 0xEC, 0x65, 0x32, 0xCA, 0xFF, 0xBD, 0xFF, 0xFB, 0x50, 0x95, 0xEB, 0x22,
+            0x98, 0xCF, 0xF8, 0xC2,
         ],
     ),
     (
         b"dsm-node-2",
         [
-            0xBD, 0x1A, 0xA6, 0x98, 0x03, 0x57, 0x03, 0x2D, 0x0B, 0xDF, 0x49, 0x45, 0x55, 0xB3,
-            0xC0, 0x48, 0x92, 0x7A, 0x8B, 0x49, 0x92, 0xF0, 0xAB, 0x39, 0xB6, 0xC3, 0xAC, 0x32,
-            0xB8, 0x24, 0x33, 0xAE,
+            0x43, 0x46, 0xB9, 0x94, 0x53, 0xEA, 0x83, 0x92, 0x94, 0x32, 0x27, 0xDF, 0x9C, 0x78,
+            0xBC, 0x9C, 0x16, 0xDA, 0x38, 0xFF, 0x59, 0x22, 0x11, 0xCF, 0xF8, 0x7F, 0xC6, 0x10,
+            0x1F, 0x0D, 0xE6, 0x96,
         ],
     ),
     (
         b"dsm-node-3",
         [
-            0x6A, 0xFA, 0xCC, 0x17, 0x36, 0x2E, 0xC8, 0xAE, 0x5F, 0xFF, 0xC3, 0x64, 0x8E, 0xB9,
-            0xFF, 0xFF, 0x45, 0x29, 0x41, 0x6A, 0xAD, 0x40, 0x31, 0x84, 0x5D, 0xE3, 0xA8, 0x30,
-            0xAD, 0x7B, 0xC5, 0x01,
+            0x4D, 0x72, 0x79, 0x2B, 0xFD, 0x47, 0xAE, 0x58, 0x86, 0xDC, 0x14, 0x0A, 0xFF, 0x89,
+            0x5A, 0xC5, 0x4F, 0x25, 0xD8, 0xA7, 0x5E, 0xE3, 0x22, 0x10, 0x7B, 0x63, 0x80, 0x86,
+            0x07, 0xF0, 0xC5, 0x70,
         ],
     ),
     (
         b"dsm-node-4",
         [
-            0xAD, 0x5F, 0xAE, 0x1B, 0x88, 0x41, 0xA5, 0xA4, 0x4C, 0x47, 0xFA, 0x95, 0x73, 0x0B,
-            0x82, 0xAE, 0xEC, 0xB1, 0xE0, 0xD0, 0xBB, 0x27, 0x37, 0x6F, 0xC4, 0x7C, 0xD5, 0x0C,
-            0xF9, 0x8C, 0xB6, 0xD6,
+            0x95, 0xC3, 0xB4, 0xF8, 0xB2, 0xC7, 0x85, 0xDB, 0x30, 0xA6, 0x1C, 0x97, 0x59, 0x1F,
+            0xEB, 0xE7, 0xF3, 0xF8, 0xE8, 0x7F, 0x1B, 0xEB, 0x5F, 0xB2, 0x0D, 0x8F, 0x27, 0x9C,
+            0xD3, 0xF1, 0x67, 0x78,
         ],
     ),
     (
         b"dsm-node-5",
         [
-            0x1A, 0x57, 0xA3, 0xC7, 0xEA, 0x55, 0xCE, 0x73, 0xF4, 0xDE, 0xF6, 0xCB, 0x7B, 0x1D,
-            0xB5, 0x47, 0x28, 0xAD, 0xB9, 0xCC, 0x58, 0xB7, 0x50, 0x34, 0x5D, 0x1F, 0xDB, 0x89,
-            0x80, 0xA8, 0xB5, 0xC2,
+            0xEF, 0xB0, 0xCD, 0x57, 0x86, 0x36, 0x63, 0xFE, 0x71, 0xF7, 0x77, 0x6A, 0xF1, 0x43,
+            0xD8, 0xB3, 0xA9, 0xEC, 0xBE, 0xBB, 0x45, 0xA1, 0xE6, 0x90, 0x26, 0x9E, 0x23, 0x95,
+            0x41, 0xA9, 0xDD, 0x35,
         ],
     ),
 ];
@@ -637,7 +630,9 @@ impl RegisteredEconomicRoot {
 mod registered_root_construction_tests {
     use super::*;
     use crate::economic::claim::EconomicRootClaimBody;
-    use crate::economic::claim_envelope::device_fixture::{device, signed_by, signed_conditional};
+    use crate::economic::claim_envelope::device_fixture::{
+        conditional_claim, device, signed_by, signed_conditional,
+    };
     use crate::economic::claim_envelope::{decode_registered_economic_claim, sign_economic_root_claim};
     use crate::route_chain::fixtures::{committed_set, committed_set_id, Cell};
     use crate::route_chain::{ChainState, ROUTE_LEN};
@@ -730,13 +725,12 @@ mod registered_root_construction_tests {
     /// A root cell names what holds it, and the read carries the exact bytes
     /// that hold it: this key's claim, not the claim the leader took first,
     /// which names the next position's key. A conditional claim is named by
-    /// its derived body, which every reader recomputes from `(P, F)`; the
-    /// signed bytes are what the cell holds.
+    /// its derived body, which every reader recomputes from `(P, F)`; `F`
+    /// and `P` are what the cell holds (SoFi Amendment S40).
     #[test]
     fn a_held_root_cell_carries_the_exact_bytes_that_hold_it() {
         let d = device([0xA7; 32]).unwrap();
-        let claim = conditional(d.devid, 9);
-        let bytes = signed_conditional(claim, &d).unwrap();
+        let (bytes, claim) = conditional_claim(conditional(d.devid, 9), &d).unwrap();
         let cell = root_cell(&d.devid, 9);
         let elsewhere = signed_conditional(conditional(d.devid, 10), &d).unwrap();
         let mut seats = Cell::at(cell.routed());
@@ -824,7 +818,12 @@ mod registered_root_construction_tests {
         };
         assert_eq!(proven, decode_registered_economic_claim(&bytes).unwrap());
         assert_eq!(
-            check_root_completion(&cell, &seats.evidence(), &proof),
+            crate::route_chain::check_completion_proof(
+                &cell.cell,
+                &seats.evidence(),
+                &proof,
+                claim_at(&cell)
+            ),
             Ok(proven)
         );
     }

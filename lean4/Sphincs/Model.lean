@@ -321,6 +321,4 @@ def ekCertInput (pk : Bytes) (tip : Wire 32) := domainInput "DSM/ek-cert" (pk++t
 def devidInput (pk : Bytes) (att : Wire 32) := domainInput "DSM/devid" (pk++att.val)
 def identityBindingInput (device genesis : Wire 32) (kem : Bytes) :=
   domainInput "DSM/kyber-identity-binding" (device.val++genesis.val++kem)
-def resolutionClaimInput (claim : Bytes) (alg : Nat) (pk : Bytes) (att : Wire 32) :=
-  domainInput "DSM/sofi/resolution-claim-sign/v1" (claim++be 2 alg++be 4 pk.length++pk++att.val)
 end DSM.Sphincs

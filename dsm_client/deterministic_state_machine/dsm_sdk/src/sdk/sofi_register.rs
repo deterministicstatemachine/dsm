@@ -33,7 +33,7 @@ use dsm::sofi::conformance::{
 use dsm::sofi::derive;
 use dsm::sofi::publication::Publication;
 use dsm::sofi::registration::{PositionCells, Registration};
-use dsm::sofi::resolve::{Acquired, ExerciseObjects, SofiReads, Verifier};
+use dsm::sofi::resolve::{ExerciseObjects, SofiReads, Verifier};
 use dsm::sofi::wire::{
     SettlementPreimage, SofiWireError, TraderFulfillmentBody, TraderPrecommitBody, ValidationRef,
 };
@@ -54,7 +54,6 @@ fn storage_err(what: &str, e: impl core::fmt::Display) -> DsmError {
 #[derive(Debug, Clone, Copy)]
 pub struct InstallRequest<'a> {
     pub precommit: &'a TraderPrecommitBody,
-    pub precommit_signature: &'a [u8],
     pub preimage: &'a SettlementPreimage,
     pub fulfillment: &'a TraderFulfillmentBody,
     pub fulfillment_signature: &'a [u8],
@@ -70,7 +69,6 @@ impl<'a> InstallRequest<'a> {
     pub fn objects(&self) -> ExerciseObjects<'a> {
         ExerciseObjects {
             precommit: self.precommit,
-            precommit_signature: self.precommit_signature,
             preimage: self.preimage,
             fulfillment: self.fulfillment,
             fulfillment_signature: self.fulfillment_signature,
@@ -155,15 +153,12 @@ pub fn cells_of(
 }
 
 /// What the install wrote: the pair's cells, what the write produced at
-/// each route position — `K_ful(q)` first, then `K_root(q)` — and the
-/// trader's signed `C_q` it wrote at `K_root(q)`, which the exercise carries
-/// (SoFi Amendment S20). Registration is not among these: the verifier reads
-/// it from the cells.
+/// each route position — `K_ful(q)` first, then `K_root(q)`. Registration
+/// is not among these: the verifier reads it from the cells.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Installed {
     pub cells: PositionCells,
     pub reports: [WriteReport; 2],
-    pub resolution_claim: Vec<u8>,
 }
 
 /// Whether Core reads `fulfillment`'s position pair standing on it:
@@ -195,27 +190,20 @@ fn stands_on<R: SofiReads>(
     ))
 }
 
-/// Install `F` at its position: conformance first — over evidence the
-/// verifier acquires and decides — then the pair at the leader of `s(q)`
-/// and the same bytes at each later seat, continuing an earlier install of
-/// the same pair.
+/// Install `F` at its position: conformance first — decided over
+/// `evidence`, which the caller acquired once for the whole trade — then the
+/// pair at the leader of `s(q)` and the same bytes at each later seat,
+/// continuing an earlier install of the same pair.
 pub async fn install_fulfillment<R: SofiReads>(
     verifier: &Verifier<'_, R>,
     set: &StorageSet,
     request: &InstallRequest<'_>,
+    evidence: &dsm::sofi::conformance::ConformanceEvidence,
 ) -> Result<Installed, InstallError> {
-    let objects = request.objects();
-    let evidence = match verifier
-        .acquire_conformance_evidence(&objects)
-        .map_err(|e| InstallError::Storage(e.to_string()))?
-    {
-        Acquired::Complete(evidence) => evidence,
-        Acquired::Exhausted(missing) => return Err(InstallError::Unavailable(missing)),
-    };
     match fulfillment_conformance(
         request.fulfillment,
         request.fulfillment_signature,
-        &evidence,
+        evidence,
     ) {
         Ok(FulfillmentConformance::Valid) => {}
         Ok(FulfillmentConformance::Invalid(why)) => return Err(InstallError::NotConforming(why)),
@@ -227,18 +215,12 @@ pub async fn install_fulfillment<R: SofiReads>(
         signature: request.fulfillment_signature,
     }
     .object_bytes()?;
-    // C_q occupies K_root(q) only signed by this trader device, under the key
-    // and AttA that derive its device id (DSM Amendment A10, SoFi Amendment
-    // S20). The signer refuses a key that does not derive the device C_q
-    // names.
-    let (public_key, secret_key) = crate::sdk::signing_authority::current_keypair()?;
-    let att_a = crate::sdk::signing_authority::current_att_a()?;
-    let claim_bytes = dsm::sofi::signature::sign_resolution_claim(
-        derive::resolution_claim(request.precommit, request.fulfillment),
-        request.precommit.signature_alg(),
-        &public_key,
-        att_a,
-        &secret_key,
+    // K_root(q) holds F, signed, and the P it names (SoFi Amendment S40):
+    // F's one signature authorizes the claim, and C_q is derived from the
+    // two. Nothing more is signed.
+    let claim_bytes = dsm::sofi::wire::AuthorizedSofiResolutionClaim::new(
+        fulfillment_bytes.clone(),
+        request.precommit.encode(),
     )?
     .encode();
     let reports = write_recorded_position(set, &cells, &fulfillment_bytes, &claim_bytes).await?;
@@ -256,9 +238,5 @@ pub async fn install_fulfillment<R: SofiReads>(
         }
         AtLeader::Unanswered => return Err(InstallError::LeaderUnreached),
     }
-    Ok(Installed {
-        cells,
-        reports,
-        resolution_claim: claim_bytes,
-    })
+    Ok(Installed { cells, reports })
 }

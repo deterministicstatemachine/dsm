@@ -123,7 +123,7 @@ async fn put_part(
     if body.is_empty() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    if body.len() > dsm::route_chain::MAX_VALUE_LEN {
+    if body.len() > dsm::wallet_backup::MAX_SEALED_PART {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
     let slot = slot_of(&slot)?;

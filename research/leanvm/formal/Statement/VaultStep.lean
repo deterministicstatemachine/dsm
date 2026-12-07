@@ -94,8 +94,9 @@ def bigEndian (b : List UInt8) : ℕ := b.foldl (fun acc x ↦ 256 * acc + x.toN
 
 /-- **A run of consecutive steps of one vault**, as a node's statement carries it (`VaultChain`,
 `crates/claims/src/lib.rs`): the vault, the tree root the run starts from and the one it ends at,
-the last step's new generation, its external commitment, its attempt key, and the digest of what a release names
-(`op_digest`; zeros for a swap or a close). -/
+the last step's new generation, its external commitment, its attempt key, the digest of what a release names
+(`op_digest`; zeros for a swap or a close), and the commitment of the proof the last step extended (`parent`: that
+proof's statement digest; `rFirst` itself for a run that starts at its step, which extended no proof). -/
 structure VaultChain where
   vaultId : List UInt8
   rFirst : List UInt8
@@ -104,17 +105,19 @@ structure VaultChain where
   externalCommitment : List UInt8
   attemptKey : List UInt8
   opDigest : List UInt8
+  parent : List UInt8
 
-/-- The cells a statement absorbs for its vault chain, `14` (`VAULT_CELLS`): each 32-byte field's two
+/-- The cells a statement absorbs for its vault chain, `16` (`VAULT_CELLS`): each 32-byte field's two
 cells, the generation's 16 digits `d_k` as `Σ d_k g^(4k)`, the marker `1`, then the op digest's two
-cells; zeros without a chain (`vault_cells`, `crates/aggregation/src/statement.rs`). -/
+cells and the parent commitment's two; zeros without a chain (`vault_cells`,
+`crates/aggregation/src/statement.rs`). -/
 def vaultCells : Option VaultChain → List E
-  | none => List.replicate 14 0
+  | none => List.replicate 16 0
   | some v =>
     cells32 v.vaultId ++ cells32 v.rFirst ++ cells32 v.rLast ++ cells32 v.externalCommitment ++
       cells32 v.attemptKey ++
       [((List.range 16).map fun k ↦ intCell (v.generation / 16 ^ k % 16) * gpow (4 * k)).sum, intCell 1] ++
-      cells32 v.opDigest
+      cells32 v.opDigest ++ cells32 v.parent
 
 /-! ## The step's witness and its hints -/
 

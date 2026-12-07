@@ -982,6 +982,42 @@ pub fn genesis_accepted(
     )
 }
 
+/// A genesis this device accepted before, re-accepted from what it kept
+/// (SoFi Amendment S43): the exact preimage bytes, the owner's creation
+/// operation that the walk of the owner's lineage validated at
+/// `p_create`, and the token policy bytes acceptance read. The owner's
+/// lineage is not walked again: the device keeps that proven step, as a
+/// receiver keeps each payer's last proven state. Every other check of
+/// acceptance runs again over the kept bytes.
+pub fn kept_genesis_accepted(
+    network_id: &[u8],
+    preimage_bytes: &[u8],
+    owner: &KeptOwnerCreation,
+    token_policies: &std::collections::BTreeMap<D32, Vec<u8>>,
+) -> Result<AcceptedVaultGenesis, GenesisRefusal> {
+    creation_accepted(
+        network_id,
+        preimage_bytes,
+        &OwnerCreation {
+            genesis: &owner.genesis,
+            device_id: &owner.device_id,
+            position: owner.position,
+            operation: &owner.operation,
+        },
+        token_policies,
+    )
+}
+
+/// The owner's creation a device kept from the walk that validated it: the
+/// owner, its creation position and the operation it made there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptOwnerCreation {
+    pub genesis: D32,
+    pub device_id: D32,
+    pub position: u64,
+    pub operation: crate::types::operations::Operation,
+}
+
 /// The owner's validated transition, as far as acceptance reads it.
 struct OwnerCreation<'a> {
     genesis: &'a D32,
@@ -2753,6 +2789,61 @@ pub(crate) mod genesis_acceptance {
             Err(GenesisRefusal::Invalid(
                 GenesisInvalid::NotTheCreationTheOwnerMade
             ))
+        );
+    }
+
+    /// SoFi Amendment S43: a kept genesis is re-accepted over its own
+    /// bytes, and only the exact acceptance kept stands. One changed byte of
+    /// the preimage, another operation, or another creation position is
+    /// refused, never accepted; nothing kept stands in for evidence that
+    /// changed (the binding of owner, 2026-10-01, kept under the owner's
+    /// supersession of 2026-12-07: "There is no reason to repeatedly
+    /// establish an immutable historical fact, provided the retained
+    /// evidence remains valid.").
+    /// MUTATION CONTROL: `kept_genesis_accepted` taking the creation position
+    /// from the kept preimage's own claim, not from the kept creation, turns
+    /// the last refusal red: another position is accepted.
+    #[test]
+    fn a_kept_genesis_stands_only_on_its_own_unchanged_bytes() {
+        let c = valid();
+        let kept = KeptOwnerCreation {
+            genesis: G,
+            device_id: dev(),
+            position: P_CREATE,
+            operation: c.operation.clone(),
+        };
+        let accepted = kept_genesis_accepted(NETWORK, &c.preimage_bytes, &kept, &c.token_policies)
+            .expect("the kept genesis re-accepts");
+        assert_eq!(accepted, accept(&c).unwrap(), "the same acceptance as the walk's");
+
+        let mut changed = VaultGenesisPreimage::decode(&c.preimage_bytes).unwrap();
+        changed.state.reserve_a += 1;
+        assert_eq!(
+            kept_genesis_accepted(NETWORK, &changed.encode().unwrap(), &kept, &c.token_policies),
+            Err(GenesisRefusal::Invalid(GenesisInvalid::NotTheCreationTheOwnerMade))
+        );
+        let mut byte = c.preimage_bytes.clone();
+        let last = byte.len() - 1;
+        byte[last] ^= 1;
+        match kept_genesis_accepted(NETWORK, &byte, &kept, &c.token_policies) {
+            Err(GenesisRefusal::Invalid(..)) => {}
+            other => panic!("one changed byte is refused, not {other:?}"),
+        }
+        let other_op = KeptOwnerCreation {
+            operation: Operation::Noop,
+            ..kept.clone()
+        };
+        assert_eq!(
+            kept_genesis_accepted(NETWORK, &c.preimage_bytes, &other_op, &c.token_policies),
+            Err(GenesisRefusal::Invalid(GenesisInvalid::NotTheCreationTheOwnerMade))
+        );
+        let other_position = KeptOwnerCreation {
+            position: P_CREATE + 1,
+            ..kept
+        };
+        assert_eq!(
+            kept_genesis_accepted(NETWORK, &c.preimage_bytes, &other_position, &c.token_policies),
+            Err(GenesisRefusal::Invalid(GenesisInvalid::NotTheOwnersCreationPosition))
         );
     }
 

@@ -772,6 +772,7 @@ pub(crate) async fn wait_on_member(
     }
     .encoded_len();
     let url = format!("{}/api/v2/b0x/wait", endpoint.trim_end_matches('/'));
+    log::info!("[node request] POST {url} -> sent (inbox)");
     let resp = client
         .post(&url)
         .header("Content-Type", "application/protobuf")
@@ -1734,8 +1735,8 @@ impl B0xSDK {
     /// accepted shapes fit, but production must not cheerfully build an
     /// artifact the peer can never accept -- a 413 at submit time is a far
     /// worse place to learn this than a hard error here.
-    pub(crate) fn build_evidence_envelope(
-        &self,
+    pub(crate) fn evidence_envelope_of(
+        device_id: &str,
         recipient_device_id: &str,
         recipient_genesis_hash: &str,
         evidence_submission_id: &str,
@@ -1752,7 +1753,7 @@ impl B0xSDK {
             ));
         }
 
-        let self_device_bytes = crate::util::text_id::decode_base32_crockford(&self.device_id)
+        let self_device_bytes = crate::util::text_id::decode_base32_crockford(device_id)
             .ok_or_else(|| {
                 DsmError::invalid_parameter("build_evidence_envelope: device_id must be base32")
             })?;
@@ -1855,14 +1856,35 @@ impl B0xSDK {
         })
     }
 
-    fn build_envelope_for_submission(
+    /// [`Self::evidence_envelope_of`] for this device.
+    pub(crate) fn build_evidence_envelope(
         &self,
+        recipient_device_id: &str,
+        recipient_genesis_hash: &str,
+        evidence_submission_id: &str,
+        evidence_digest: &[u8; 32],
+        full_receipt_bytes: &[u8],
+    ) -> Result<BuiltEnvelope, DsmError> {
+        Self::evidence_envelope_of(
+            &self.device_id,
+            recipient_device_id,
+            recipient_genesis_hash,
+            evidence_submission_id,
+            evidence_digest,
+            full_receipt_bytes,
+        )
+    }
+
+    /// The transfer envelope `device_id` sends for `params`: the one builder
+    /// every send and its finalization use.
+    pub(crate) fn envelope_for_submission(
+        device_id: &str,
         params: &B0xSubmissionParams,
     ) -> Result<BuiltEnvelope, DsmError> {
         info!("🎯 submit_to_b0x_with_retry");
 
         // Enhanced input validation
-        self.validate_submission_params(params)?;
+        Self::validate_submission_params(params)?;
 
         // 2) Build Envelope v3 with the transfer request.
         //
@@ -1883,7 +1905,7 @@ impl B0xSDK {
                 ))
             })?
         };
-        let actor_device_bytes = crate::util::text_id::decode_base32_crockford(&self.device_id)
+        let actor_device_bytes = crate::util::text_id::decode_base32_crockford(device_id)
             .ok_or_else(|| {
                 DsmError::internal("device_id base32 decode failed", None::<std::io::Error>)
             })?;
@@ -1976,6 +1998,13 @@ impl B0xSDK {
             message_id_b32,
             to_device_id_bytes: to_device_id_bytes.to_vec(),
         })
+    }
+
+    fn build_envelope_for_submission(
+        &self,
+        params: &B0xSubmissionParams,
+    ) -> Result<BuiltEnvelope, DsmError> {
+        Self::envelope_for_submission(&self.device_id, params)
     }
 
     /// Build the exact canonical wire bytes without transmitting them.
@@ -2212,6 +2241,7 @@ impl B0xSDK {
         message_id_b32: &str,
     ) -> Result<(), Refused> {
         let url = format!("{}/api/v2/b0x/submit", endpoint);
+        log::info!("[node request] POST {url} -> sent (inbox)");
         let resp = self
             .client_for(endpoint)
             .map_err(Refused::Final)?
@@ -2283,7 +2313,7 @@ impl B0xSDK {
     }
 
     /// Validate submission parameters comprehensively
-    fn validate_submission_params(&self, params: &B0xSubmissionParams) -> Result<(), DsmError> {
+    fn validate_submission_params(params: &B0xSubmissionParams) -> Result<(), DsmError> {
         // Validate recipient device ID
         if params.recipient_device_id.is_empty() {
             return Err(DsmError::internal(
@@ -2492,6 +2522,7 @@ impl B0xSDK {
         while Self::reads_on(pages.len(), fetched) {
             let client = self.client_for(epc)?;
             let url = format!("{}/api/v2/b0x/retrieve/{}", epc, cursor);
+            log::info!("[node request] GET {url} -> sent (inbox)");
             let resp = client
                 .get(&url)
                 .header("Accept", "application/protobuf")

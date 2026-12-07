@@ -329,6 +329,15 @@ pub fn release_op_digest(verdict_cell: &D32, outcome: &[u8]) -> D32 {
     )
 }
 
+/// The op digest a step publishes: a release's [`release_op_digest`] of the verdict cell and the outcome it names,
+/// and zeros for a swap or a close, which name none.
+pub fn op_digest(release: Option<(&D32, &[u8])>) -> D32 {
+    match release {
+        Some((verdict_cell, outcome)) => release_op_digest(verdict_cell, outcome),
+        None => [0; 32],
+    }
+}
+
 /// The operation a step is (`SettlementBody`'s three branches): a swap hop, the owner's full close, or an escrow
 /// vault's release.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -498,6 +507,18 @@ pub struct Hop {
     pub amount_out: u64,
 }
 
+impl Hop {
+    /// The hop of a step that is no swap: a close or a release moves nothing through one, and the step reads none
+    /// of it.
+    pub fn none() -> Self {
+        Self {
+            in_is_a: false,
+            amount_in: 0,
+            amount_out: 0,
+        }
+    }
+}
+
 /// `swap_vault_post`: the state after the hop, or why not.
 pub fn swap_vault_post(state: &VaultStateLeaf, fee_bps: u32, hop: &Hop) -> Result<VaultStateLeaf, &'static str> {
     if state.status != VAULT_STATUS_ACTIVE {
@@ -600,6 +621,12 @@ pub fn step(w: &StepWitness, r_prev: &D32) -> Result<StepPublic, &'static str> {
         return Err("VaultIsNotActive");
     }
     let s = &w.state;
+    // 1. The vault's identity is the derivation of the origin owner's coordinates its state leaf carries, at
+    // every step: a swap's as a close's or a release's (`validate_close`, `validate_release`; Core's genesis
+    // acceptance for a swap).
+    if vault_id(&s.owner_genesis, &s.owner_device_id, s.create_position) != w.vault_id {
+        return Err("VaultIdIsNotTheOwnersDerivation");
+    }
     let post = match &w.kind {
         Kind::Swap | Kind::Close => {
             // A market's three policies (`Policies::resolve`): the market policy decodes only with a strictly ordered
@@ -619,22 +646,16 @@ pub fn step(w: &StepWitness, r_prev: &D32) -> Result<StepPublic, &'static str> {
             if w.kind == Kind::Swap {
                 swap_vault_post(s, w.fee_bps, &w.hop)?
             } else {
-                // `validate_close`: the origin owner, the owner's own vault id, everything out.
+                // `validate_close`: the origin owner, everything out.
                 if (w.trader_genesis, w.trader_device_id) != (s.owner_genesis, s.owner_device_id) {
                     return Err("NotTheVaultOwner");
-                }
-                if vault_id(&s.owner_genesis, &s.owner_device_id, s.create_position) != w.vault_id {
-                    return Err("VaultIdIsNotTheOwnersDerivation");
                 }
                 retire_vault_post(s)?
             }
         }
         Kind::Release(r) => {
-            // `validate_release`: the owner's own vault id, the whole held amount, escrow terms all three slots name,
-            // the cell they bind, and the named outcome's branch paying this trader.
-            if vault_id(&s.owner_genesis, &s.owner_device_id, s.create_position) != w.vault_id {
-                return Err("VaultIdIsNotTheOwnersDerivation");
-            }
+            // `validate_release`: the whole held amount, escrow terms all three slots name, the cell they bind,
+            // and the named outcome's branch paying this trader.
             if s.reserve_a == 0 || s.reserve_b != 0 {
                 return Err("ReleaseIsNotTheWholeAmount");
             }
@@ -700,10 +721,10 @@ pub fn statement_for(w: &StepWitness, r_prev: &D32, post: &VaultStateLeaf) -> Re
             generation: post.generation,
             external_commitment: w.external_commitment,
             attempt_key: successor_attempt_key(&w.vault_id, r_prev, w.attempt),
-            op_digest: match &w.kind {
-                Kind::Release(r) => release_op_digest(&r.verdict_cell, &r.outcome),
-                _ => [0; 32],
-            },
+            op_digest: op_digest(match &w.kind {
+                Kind::Release(r) => Some((&r.verdict_cell, r.outcome.as_slice())),
+                Kind::Swap | Kind::Close => None,
+            }),
         },
     ))
 }

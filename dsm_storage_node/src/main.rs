@@ -188,7 +188,7 @@ fn load_server_config(opts: &Opts) -> Result<ServerConfig> {
     let max_open_connections = optional_positive(&settings, "network.max_open_connections", 4096)?;
     let max_open_connections_per_peer =
         optional_positive(&settings, "network.max_open_connections_per_peer", 128)?;
-    let body_limit_bytes = optional_positive(&settings, "http.body_limit_bytes", 1_048_576)?;
+    let body_limit_bytes = optional_positive(&settings, "http.body_limit_bytes", 2_097_152)?;
     let request_timeout_secs = optional_positive(&settings, "http.request_timeout_secs", 60)?;
     let header_read_timeout_secs =
         optional_positive(&settings, "http.header_read_timeout_secs", 10)?;
@@ -633,7 +633,7 @@ url = "postgresql://127.0.0.1:5432/node"
         assert_eq!(whole.concurrency_limit, 256);
         assert_eq!(whole.max_open_connections, 4096);
         assert_eq!(whole.max_open_connections_per_peer, 128);
-        assert_eq!(whole.body_limit_bytes, 1_048_576);
+        assert_eq!(whole.body_limit_bytes, 2_097_152);
         assert_eq!(whole.request_timeout_secs, 60);
         assert_eq!(whole.header_read_timeout_secs, 10);
 

@@ -68,7 +68,7 @@ pub struct Relayed {
 async fn objects(
     set: &StorageSet,
     fulfillment_id: &D32,
-) -> Result<(Signed<TraderFulfillmentBody>, Signed<TraderPrecommitBody>), DsmError> {
+) -> Result<(Signed<TraderFulfillmentBody>, TraderPrecommitBody), DsmError> {
     let Resolved::Kept(fulfillment) = fetch_fulfillment(set, fulfillment_id).await? else {
         return Err(refuse(
             "the fulfillment is not Stored; there is nothing to relay",
@@ -83,25 +83,24 @@ async fn objects(
     Ok((fulfillment, precommit))
 }
 
-/// The trader's signed `C_q` of a position pair, exactly as signed (SoFi
-/// Amendment S20): the bytes `K_root(q)` holds when its claim is this
-/// fulfillment's, and otherwise the bytes the fulfillment's exercise carries.
-/// A relayer never authors it. `K_root(q)` held by another claim loses `F`
-/// there, so there is no pair to carry.
+/// The position pair of a fulfillment: `F` at `K_ful(q)`, and at `K_root(q)`
+/// `F` with the `P` it names (SoFi Amendment S40), whose `C_q` is derived
+/// from the two. A relayer signs nothing: `F`'s own signature is the
+/// authority, so any holder of `F` and `P` carries the pair. `K_root(q)` held
+/// by another claim loses `F` there, so there is no pair to carry.
 async fn carry_pair(
     set: &StorageSet,
     fulfillment: &Signed<TraderFulfillmentBody>,
-    precommit: &Signed<TraderPrecommitBody>,
-    carried: Option<&[u8]>,
+    precommit: &TraderPrecommitBody,
 ) -> Result<[WriteReport; 2], DsmError> {
-    let cells = cells_of(set, &precommit.body, &fulfillment.body)?;
+    let cells = cells_of(set, precommit, &fulfillment.body)?;
     let f_bytes = Publication::Fulfillment {
         body: &fulfillment.body,
         signature: &fulfillment.signature,
     }
     .object_bytes()
     .map_err(refuse)?;
-    let derived = dsm::sofi::derive::resolution_claim(&precommit.body, &fulfillment.body);
+    let derived = dsm::sofi::derive::resolution_claim(precommit, &fulfillment.body);
     let seats = NodeSeats::new(set)?;
     // A claim final at K_root holds it for good: kept once read final.
     let evidence = read_cell_kept(
@@ -111,35 +110,19 @@ async fn carry_pair(
         |evidence| root_claim_final(cells.root(), evidence),
     )
     .await;
-    let claim = match read_root_cell(cells.root(), &evidence) {
-        Ok(CellReading::Held {
-            object: RegisteredEconomicClaim::ConditionalSofi(held),
-            value,
-            ..
-        }) if held == derived => value,
-        Ok(CellReading::Held { .. }) => {
+    if let Ok(CellReading::Held { object: held, .. }) = read_root_cell(cells.root(), &evidence) {
+        if held != RegisteredEconomicClaim::ConditionalSofi(derived) {
             return Err(refuse(
                 "K_root(q) holds another claim: the fulfillment is lost at its position, and \
                  there is no pair to carry",
-            ))
+            ));
         }
-        Ok(CellReading::Open) => carried_claim(carried, "K_root(q) holds no claim yet")?,
-        Err(missing) => carried_claim(
-            carried,
-            &format!("K_root(q) is not decided yet ({missing:?})"),
-        )?,
-    };
+    }
+    let claim =
+        dsm::sofi::wire::AuthorizedSofiResolutionClaim::new(f_bytes.clone(), precommit.encode())
+            .map_err(refuse)?
+            .encode();
     write_recorded_position(set, &cells, &f_bytes, &claim).await
-}
-
-/// The signed `C_q` an exercise carries, or why there is none to carry.
-fn carried_claim(carried: Option<&[u8]>, why: &str) -> Result<Vec<u8>, DsmError> {
-    carried.map(<[u8]>::to_vec).ok_or_else(|| {
-        refuse(format!(
-            "{why}, and no exercise of this fulfillment is in hand to carry the trader's \
-             signed C_q: only the trader can sign it"
-        ))
-    })
 }
 
 /// Every leg key a fulfillment names: `K^(a_j)` of `v_j` at the parent `R_j`
@@ -147,7 +130,7 @@ fn carried_claim(carried: Option<&[u8]>, why: &str) -> Result<Vec<u8>, DsmError>
 fn leg_cells(
     set: &StorageSet,
     fulfillment: &Signed<TraderFulfillmentBody>,
-    precommit: &Signed<TraderPrecommitBody>,
+    precommit: &TraderPrecommitBody,
 ) -> Result<Vec<(D32, D32, u64, AttemptCell)>, DsmError> {
     let mut cells = Vec::new();
     for attempt in fulfillment.body.attempts() {
@@ -158,7 +141,6 @@ fn leg_cells(
         // whole relay left a leader-held copy unfinished and the vault's key
         // held for good (SA-86).
         let Some(leg) = precommit
-            .body
             .legs()
             .iter()
             .find(|l| l.vault_id == attempt.vault_id)
@@ -214,16 +196,16 @@ async fn held_exercise(
 fn rebuilt_exercise(
     set: &StorageSet,
     fulfillment: &Signed<TraderFulfillmentBody>,
-    precommit: &Signed<TraderPrecommitBody>,
+    precommit: &TraderPrecommitBody,
 ) -> Result<Option<Vec<u8>>, DsmError> {
     let ctx = VerifierContext::new(set, None, None)?;
     let verifier = ctx.verifier();
     let registration = match verifier
         .read_registration(
-            precommit.body.genesis(),
-            precommit.body.device_id(),
+            precommit.genesis(),
+            precommit.device_id(),
             fulfillment.body.position(),
-            precommit.body.void_root(),
+            precommit.void_root(),
         )
         .map_err(verifier_error)?
     {
@@ -241,7 +223,7 @@ fn rebuilt_exercise(
         return Ok(None);
     }
     match verifier
-        .rebuild_exercise(precommit, fulfillment, &registration)
+        .rebuild_exercise_for_its_keys(precommit, fulfillment)
         .map_err(verifier_error)?
     {
         Ok(exercise) => Ok(Some(exercise.bytes().to_vec())),
@@ -270,10 +252,13 @@ async fn carry_exercise(
             ));
         }
     }
+    let recognized = dsm::sofi::exercise::recognize_exercise(bytes)
+        .ok_or_else(|| refuse("the exercise found is not one operation's"))?;
     // Each leg's key is its own vault's cell on its own route: the legs are
     // carried at once, as `write_exercise` writes them, and reported in the
-    // order `F` names them.
-    futures::future::try_join_all(cells.into_iter().map(
+    // order `F` names them; the header cells follow once every key holds it
+    // at its leader.
+    let legs = futures::future::try_join_all(cells.into_iter().map(
         |(vault_id, parent_root, attempt, cell)| async move {
             let write = write_recorded(set, cell.routed(), &cell.keeps(), bytes).await?;
             Ok::<_, DsmError>(LegWrite {
@@ -285,7 +270,8 @@ async fn carry_exercise(
             })
         },
     ))
-    .await
+    .await?;
+    crate::sdk::sofi_exercise::with_headers(set, &recognized, bytes, legs).await
 }
 
 /// §33: complete a fulfillment whose hops are not all final, from nothing
@@ -307,14 +293,7 @@ pub async fn relay_fulfillment(
     let (fulfillment, precommit) = objects(set, fulfillment_id).await?;
     let cells = leg_cells(set, &fulfillment, &precommit)?;
     let held = held_exercise(set, &cells, &fulfillment).await?;
-    let pair = carry_pair(
-        set,
-        &fulfillment,
-        &precommit,
-        held.as_ref()
-            .map(|(exercise, _)| exercise.resolution_claim()),
-    )
-    .await?;
+    let pair = carry_pair(set, &fulfillment, &precommit).await?;
     let legs = match held {
         Some((_, bytes)) => carry_exercise(set, cells, &bytes).await?,
         None => match rebuilt_exercise(set, &fulfillment, &precommit)? {
@@ -359,8 +338,9 @@ pub async fn carry_held_exercise(
 /// `K^(attempt)` at `parent_root`, from that exercise's bytes alone (SoFi
 /// Amendment S20), and carry the exercise to every key its `F` names.
 ///
-/// Everything comes from the exercise: `F` in its envelope, the trader's
-/// signed `C_q`, and `P`, whose parent root routes the pair. Nothing is
+/// Everything comes from the exercise: `F` in its envelope, and `P`, whose
+/// parent root routes the pair and which, with `F`, is what `K_root(q)`
+/// holds (SoFi Amendment S40). Nothing is
 /// fetched from the trader or by content address, so a trader that wrote its
 /// exercise and withheld its pair — or never published `F` on its own —
 /// cannot keep the key held: any device that reads the key completes the
@@ -395,13 +375,7 @@ pub async fn relay_exercise(
     };
     let (fulfillment, precommit) = (exercise.fulfillment(), exercise.precommit());
     let cells = leg_cells(set, fulfillment, precommit)?;
-    let pair = carry_pair(
-        set,
-        fulfillment,
-        precommit,
-        Some(exercise.resolution_claim()),
-    )
-    .await?;
+    let pair = carry_pair(set, fulfillment, precommit).await?;
     let legs = carry_exercise(set, cells, bytes).await?;
     Ok(Relayed {
         fulfillment_id: dsm::sofi::derive::fulfillment_id(&fulfillment.body),

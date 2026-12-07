@@ -13,9 +13,13 @@ pub struct Fixture {
 /// A valid step from `seed`: the trader's relationship leaf already in the tree when `present`, `others` other
 /// traders' leaves beside it, and `attempt` the successor attempt.
 pub fn fixture(seed: u64, present: bool, others: usize, attempt: u64) -> Fixture {
+    fixture_from(seed, present, others, attempt, false)
+}
+
+/// [`fixture`], and with `origin` the step is the vault's first: from its generation 0, what a chain starts at.
+pub fn fixture_from(seed: u64, present: bool, others: usize, attempt: u64, origin: bool) -> Fixture {
     let mut rng = StdRng::seed_from_u64(seed);
     let mut d32 = || -> D32 { rng.random() };
-    let vault_id = d32();
     let (mut token_a, mut token_b) = (d32(), d32());
     if token_a > token_b {
         std::mem::swap(&mut token_a, &mut token_b);
@@ -32,11 +36,13 @@ pub fn fixture(seed: u64, present: bool, others: usize, attempt: u64) -> Fixture
         fee_policy: fee_policy_addr(fee_bps),
         release_policy: release_policy_addr(),
         storage_set_id,
-        generation: rng.random_range(0..1 << 20),
+        generation: rng.random_range(0..1 << 20) * u64::from(!origin),
         reserve_a: rng.random_range(1 << 40..1 << 60),
         reserve_b: rng.random_range(1 << 40..1 << 60),
         status: VAULT_STATUS_ACTIVE,
     };
+    // The vault's id is its owner's own derivation: what every step checks.
+    let vault_id = vault_id(&state.owner_genesis, &state.owner_device_id, state.create_position);
     let in_is_a = rng.random();
     let amount_in = rng.random_range(1 << 20..1 << 36);
     let (reserve_in, reserve_out) = if in_is_a {
@@ -97,7 +103,7 @@ pub fn fixture(seed: u64, present: bool, others: usize, attempt: u64) -> Fixture
 /// A vault's first trade, from `seed`: the tree holds the vault's state leaf alone and the trader has no leaf yet,
 /// so the tree after the step is the state leaf and the trader's new leaf, both rebuilt from their preimages.
 pub fn first_trade(seed: u64) -> Fixture {
-    fixture(seed, false, 0, 0)
+    fixture_from(seed, false, 0, 0, true)
 }
 
 /// `steps` consecutive valid steps of one vault from `seed`: each step's `R_prev` the one before's `R_next`, each a
@@ -105,12 +111,12 @@ pub fn first_trade(seed: u64) -> Fixture {
 pub fn chain(seed: u64, steps: usize) -> Vec<Fixture> {
     let mut rng = StdRng::seed_from_u64(seed);
     let d32 = |rng: &mut StdRng| -> D32 { rng.random() };
-    let vault_id = d32(&mut rng);
     let (mut token_a, mut token_b) = (d32(&mut rng), d32(&mut rng));
     if token_a > token_b {
         std::mem::swap(&mut token_a, &mut token_b);
     }
     let fee_bps = 30;
+    // The chain starts at the vault's origin, generation 0, and the vault's id is its owner's own derivation.
     let mut state = VaultStateLeaf {
         owner_genesis: d32(&mut rng),
         owner_device_id: d32(&mut rng),
@@ -119,11 +125,12 @@ pub fn chain(seed: u64, steps: usize) -> Vec<Fixture> {
         fee_policy: fee_policy_addr(fee_bps),
         release_policy: release_policy_addr(),
         storage_set_id: d32(&mut rng),
-        generation: rng.random_range(0..1 << 20),
+        generation: 0,
         reserve_a: rng.random_range(1 << 50..1 << 60),
         reserve_b: rng.random_range(1 << 50..1 << 60),
         status: VAULT_STATUS_ACTIVE,
     };
+    let vault_id = vault_id(&state.owner_genesis, &state.owner_device_id, state.create_position);
     let state_key = vault_state_key(&vault_id);
     let mut tree = Tree::new();
     tree.insert(state_key, vault_state_leaf_value(&state));
@@ -279,6 +286,11 @@ pub enum Terms {
 /// `seed`: the vault's own id, its state leaf and the trader's relationship leaf in a tree with `others` other
 /// traders' leaves.
 pub fn terminal(seed: u64, release: Option<Terms>, present: bool, others: usize) -> Fixture {
+    terminal_from(seed, release, present, others, false)
+}
+
+/// [`terminal`], and with `origin` the step is the vault's first: from its generation 0.
+pub fn terminal_from(seed: u64, release: Option<Terms>, present: bool, others: usize, origin: bool) -> Fixture {
     let mut rng = StdRng::seed_from_u64(seed);
     let d32 = |rng: &mut StdRng| -> D32 { rng.random() };
     let (owner_genesis, owner_device_id) = (d32(&mut rng), d32(&mut rng));
@@ -297,7 +309,7 @@ pub fn terminal(seed: u64, release: Option<Terms>, present: bool, others: usize)
         fee_policy: fee_policy_addr(fee_bps),
         release_policy: release_policy_addr(),
         storage_set_id: d32(&mut rng),
-        generation: rng.random_range(0..1 << 20),
+        generation: rng.random_range(0..1 << 20) * u64::from(!origin),
         reserve_a: rng.random_range(1 << 40..1 << 60),
         reserve_b: rng.random_range(1 << 40..1 << 60),
         status: VAULT_STATUS_ACTIVE,

@@ -8,16 +8,15 @@
 //!
 //! ## Two signatures, two stages
 //!
-//! An exercise is signed TWICE, by design: `m_P` over the precommit, and `m_F`
-//! over the fulfillment. They cannot be produced in one step — the canonical
-//! policy-fulfillment set and the attempt vector are fixed against a P that is
-//! already published and signed, which is the whole point of P being a
-//! standalone content-addressed object. So the API is staged:
+//! An exercise is signed ONCE (SoFi Amendment S40): `m_F` over the
+//! fulfillment. `F` names `P` by `PrecommitId(P)`, so its signature fixes `P`,
+//! and `C_q` is derived from the two. The API is still staged — the canonical
+//! policy-fulfillment set and the attempt vector are fixed against a `P`
+//! already built and checked, a standalone content-addressed object:
 //!
 //! ```text
-//! draft_trade / draft_route / draft_close  ->  PrecommitDraft (gives m_P)
-//!                    caller signs m_P
-//! build_fulfillment(draft, p_signature, attempts, att_a)  ->  Produced (gives m_F)
+//! draft_trade / draft_route / draft_close  ->  PrecommitDraft
+//! build_fulfillment(draft, attempts, att_a)  ->  Produced (gives m_F)
 //! ```
 //!
 //! ## What each operation's signature covers
@@ -50,8 +49,7 @@ use dsm::sofi::derive;
 use dsm::economic::lineage::ValidatedEconomicRoot;
 use dsm::economic::tree::EconomicSmt;
 use dsm::sofi::lineage::{setup_body, GenesisError, SetupBodyError, SetupNames};
-use dsm::sofi::publication::Signed;
-use dsm::sofi::signature::{verify_precommit, SignatureError, SigningPayload};
+use dsm::sofi::signature::SigningPayload;
 use dsm::sofi::validation::{realize_root, validate, Evidence, Invalid, Missing, Refusal};
 use dsm::sofi::wire::{
     AttemptEntry, DlvCore, DlvPolicyFulfillmentBody, OwnerAuthority, ParentClaimRef,
@@ -81,9 +79,6 @@ pub enum BuildError {
     /// stops — it never publishes, exercises or advances without a verdict.
     /// Nothing about the operation is wrong; what is missing is named.
     Incomplete(Missing),
-    /// `P` is not validly signed, so the fulfillment would name a precommit
-    /// storage refuses.
-    PrecommitSignature(SignatureError),
     /// A vault genesis a verifier would refuse — the market policy does not
     /// authenticate, or its pair is not canonical.
     Genesis(GenesisError),
@@ -121,11 +116,6 @@ impl core::fmt::Display for BuildError {
                 "the precommit's key, with this device's AttA, does not derive the device it \
                  names; the fulfillment would occupy no cell of it"
             ),
-            Self::PrecommitSignature(e) => write!(
-                f,
-                "the precommit is not validly signed ({e}): P is published and \
-                 signed before F may reference it"
-            ),
         }
     }
 }
@@ -156,7 +146,7 @@ impl From<FulfillmentConformanceError> for BuildError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToPublish {
     Setup(SofiSetupBody),
-    Precommit(Signed<TraderPrecommitBody>),
+    Precommit(TraderPrecommitBody),
     Preimage(SettlementPreimage),
     PolicyFulfillment(DlvPolicyFulfillmentBody),
     Fulfillment(TraderFulfillmentBody),
@@ -248,7 +238,8 @@ pub fn check_draft(
 }
 
 /// A precommit and its settlement preimage, built and checked, waiting for the
-/// trader to sign `m_P`.
+/// trader's fulfillment, whose one signature authorizes it (SoFi Amendment
+/// S40).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrecommitDraft {
     precommit: TraderPrecommitBody,
@@ -257,11 +248,6 @@ pub struct PrecommitDraft {
 }
 
 impl PrecommitDraft {
-    /// `m_P` — what the trader signs to make this precommit publishable.
-    pub fn precommit_signing_digest(&self) -> D32 {
-        derive::precommit_signing_digest(&self.precommit)
-    }
-
     /// `PrecommitId`, which `F` references and storage keys `P` by.
     pub fn precommit_id(&self) -> D32 {
         derive::precommit_id(&self.precommit)
@@ -661,7 +647,8 @@ pub fn draft_release(
     draft(settlement, ctx, vec![core], vec![leg], pre_balances)
 }
 
-/// Stage two: the exercise, against a `P` the trader has already signed.
+/// Stage two: the exercise, against a `P` the trader has built and checked;
+/// `F`'s signature is the trade's one signature (SoFi Amendment S40).
 ///
 /// `attempts` is chosen HERE, at exercise time, against then-live keys — that
 /// is why it is not part of the draft. The canonical policy-fulfillment set is
@@ -670,7 +657,6 @@ pub fn draft_release(
 /// something storage refuses at ingress.
 pub fn build_fulfillment(
     draft: &PrecommitDraft,
-    precommit_signature: Vec<u8>,
     attempts: &[(D32, u64)],
     claimant_att_a: D32,
 ) -> Result<Produced, BuildError> {
@@ -685,12 +671,6 @@ pub fn build_fulfillment(
     {
         return Err(BuildError::KeyIsNotTheDevices);
     }
-    // THE P SIGNATURE IS VERIFIED, NOT COUNTED. `F` names a `P` that storage
-    // will refuse unless `m_P` verifies under the key `P` commits, so a
-    // producer that only checked for non-empty bytes would hand the trader an
-    // exercise of a precommit nobody will accept — after the trader has
-    // already signed `m_F`, which is the irreversible half.
-    verify_precommit(precommit, &precommit_signature).map_err(BuildError::PrecommitSignature)?;
     let shadow_cores: Vec<D32> = draft
         .preimage
         .dlv_cores()
@@ -734,10 +714,7 @@ pub fn build_fulfillment(
     // Stages 4 and 5 (§31): P under PrecommitId, P(E) under L(E), every G_j
     // under its PolicyFulfillmentId; then F itself, once m_F is signed.
     let mut publish = vec![
-        ToPublish::Precommit(Signed {
-            body: precommit.clone(),
-            signature: precommit_signature,
-        }),
+        ToPublish::Precommit(precommit.clone()),
         ToPublish::Preimage(draft.preimage.clone()),
     ];
     publish.extend(

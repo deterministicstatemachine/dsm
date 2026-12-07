@@ -126,15 +126,24 @@ pub struct KeptReadings {
 #[derive(Default)]
 struct ReadOnce {
     cells: std::sync::Mutex<BTreeMap<CellId, CellEvidence>>,
+    /// Cells read ahead of the verification that asks for them
+    /// ([`LiveSofiReads::read_ahead`]): each the read that verification
+    /// makes of the cell, started early, and taken by its first ask.
+    ahead: std::sync::Mutex<BTreeMap<CellId, CellEvidence>>,
     objects: std::sync::Mutex<BTreeMap<D32, Option<Vec<u8>>>>,
     /// The peer walks' immutable objects, by namespace and identity: bytes a
     /// member served that re-hashed to their address.
     fetched: std::sync::Mutex<BTreeMap<(Vec<u8>, D32), Vec<u8>>>,
-    precommits: std::sync::Mutex<BTreeMap<D32, Resolved<Signed<TraderPrecommitBody>>>>,
+    precommits: std::sync::Mutex<BTreeMap<D32, Resolved<TraderPrecommitBody>>>,
     fulfillments: std::sync::Mutex<BTreeMap<D32, Resolved<Signed<TraderFulfillmentBody>>>>,
     preimages: std::sync::Mutex<BTreeMap<D32, Resolved<SettlementPreimage>>>,
     setups: std::sync::Mutex<BTreeMap<D32, Resolved<Vec<u8>>>>,
     geneses: std::sync::Mutex<BTreeMap<D32, Discovered<(VaultGenesisPreimage, Vec<u8>)>>>,
+    /// Each vault header's newest entry, as this operation read it once: the
+    /// one proof that stands for the vault's history. Every stage of the
+    /// operation takes the vault from this reading and never fetches it
+    /// again.
+    headers: std::sync::Mutex<BTreeMap<(CellId, u64), dsm::sofi::exercise::HeaderRead>>,
     /// Another trader's steps, roots and claims Core established during this
     /// operation, by trader and position: a vault walk asks the same trader's
     /// position for every exercise naming it, and its nested walks ask it
@@ -146,10 +155,6 @@ struct ReadOnce {
     peer_steps: std::sync::Mutex<BTreeMap<PeerAt, ValidatedPeerTransition>>,
     peer_roots: std::sync::Mutex<BTreeMap<PeerAt, (ValidatedEconomicRoot, ParentClaimRef)>>,
     peer_claims: std::sync::Mutex<BTreeMap<PeerAt, AcceptedClaim>>,
-    /// The finals this operation's verifiers checked against fresh reads
-    /// (SoFi Amendment S10): each final the operation relies on is read
-    /// fresh once, not once for every verifier its contexts build.
-    proven: dsm::sofi::resolve::ProvenFinals,
 }
 
 /// A trader's position: `(genesis, device_id, position)`.
@@ -395,6 +400,46 @@ impl<'a> LiveSofiReads<'a> {
     /// Wait for `fut` from the verifier's synchronous reads, on a thread
     /// of its own (`runtime::wait_on`): never a second `block_on` on a thread
     /// that is driving a future already.
+    /// Read `cells` from their seats at once, each by its own rule for what
+    /// it keeps, ahead of the verification that asks for them: the read
+    /// [`SofiReads::cell`] would make of each, started early and taken by its
+    /// first ask. For cells none of whose reads depends on another's answer,
+    /// so that none waits on another. A cell this process already holds
+    /// final is not read.
+    pub(crate) async fn read_ahead(
+        &self,
+        cells: &[(&RoutedCell, &(dyn Fn(&dsm::route_chain::RouteEntry) -> bool + Sync))],
+    ) -> Result<(), DsmError> {
+        let held = self
+            .once
+            .cells
+            .lock()
+            .map_err(|e| storage_err("read ahead", e))?
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        let wanted: Vec<_> = cells
+            .iter()
+            .filter(|(cell, _)| {
+                !held.contains(&cell_id(cell))
+                    && crate::sdk::final_reads::final_cell(cell).is_none()
+            })
+            .collect();
+        let seats = NodeSeats::new(self.set)?;
+        let reads =
+            futures::future::join_all(wanted.iter().map(|(cell, keep)| read_cell(&seats, cell, *keep)))
+                .await;
+        let mut ahead = self
+            .once
+            .ahead
+            .lock()
+            .map_err(|e| storage_err("read ahead", e))?;
+        for ((cell, _), read) in wanted.into_iter().zip(reads) {
+            ahead.insert(cell_id(cell), read);
+        }
+        Ok(())
+    }
+
     fn block<T: Send>(&self, fut: impl Future<Output = T> + Send) -> T {
         crate::runtime::wait_on(&self.runtime, fut)
     }
@@ -440,19 +485,21 @@ impl SofiReads for LiveSofiReads<'_> {
         if let Some(kept) = crate::sdk::final_reads::final_cell(cell) {
             return Ok(kept);
         }
-        self.fresh_cell(cell, keep)
-    }
-
-    fn fresh_cell(
-        &self,
-        cell: &RoutedCell,
-        keep: &(dyn Fn(&dsm::route_chain::RouteEntry) -> bool + Sync),
-    ) -> Result<CellEvidence, ReadFailure> {
+        // This cell's read, made ahead of this ask.
+        let ahead = self
+            .once
+            .ahead
+            .lock()
+            .map_err(|e| ReadFailure::from(Unkept(e.to_string())))?
+            .remove(&cell_id(cell));
+        if let Some(read) = ahead {
+            return Ok(read);
+        }
         let seats = NodeSeats::new(self.set).map_err(|e| ReadFailure(format!("seats: {e}")))?;
         Ok(self.block(read_cell(&seats, cell, keep)))
     }
 
-    fn precommit(&self, id: &D32) -> Result<Resolved<Signed<TraderPrecommitBody>>, ReadFailure> {
+    fn precommit(&self, id: &D32) -> Result<Resolved<TraderPrecommitBody>, ReadFailure> {
         read_once(
             &self.once.precommits,
             *id,
@@ -603,6 +650,23 @@ impl SofiReads for LiveSofiReads<'_> {
         self.peer_step(genesis, device_id, position)
     }
 
+    fn kept_genesis(
+        &self,
+        vault_id: &D32,
+    ) -> Result<Option<dsm::sofi::resolve::KeptGenesis>, ReadFailure> {
+        crate::storage::client_db::sofi_vault_genesis::kept(vault_id)
+            .map_err(|e| ReadFailure(format!("kept vault genesis: {e}")))
+    }
+
+    fn keep_genesis(
+        &self,
+        vault_id: &D32,
+        kept: &dsm::sofi::resolve::KeptGenesis,
+    ) -> Result<(), ReadFailure> {
+        crate::storage::client_db::sofi_vault_genesis::keep(vault_id, kept)
+            .map_err(|e| ReadFailure(format!("keep vault genesis: {e}")))
+    }
+
     fn vault_state_at(
         &self,
         vault_id: &D32,
@@ -612,15 +676,28 @@ impl SofiReads for LiveSofiReads<'_> {
             .map_err(|e| ReadFailure(format!("vault head: {e}")))
     }
 
-    fn proof_record_candidates(
+    fn header_cell(
         &self,
-        genesis: &dsm::sofi::lineage::AcceptedVaultGenesis,
-        root: Option<&D32>,
-    ) -> Result<Vec<Vec<u8>>, ReadFailure> {
-        self.read(
-            "vault proof records",
-            crate::sdk::vault_proof_io::candidates(self.set, genesis, root),
-        )
+        cell: &dsm::sofi::exercise::HeaderCell,
+        count: u64,
+    ) -> Result<dsm::sofi::exercise::HeaderRead, ReadFailure> {
+        // The leader's last `count` entries, read once for the operation:
+        // the read costs the same however many operations the vault has
+        // taken, and every stage of the operation takes it from here.
+        established_once(&self.once.headers, (cell_id(cell.routed()), count), || {
+            let seats = NodeSeats::new(self.set).map_err(|e| ReadFailure(format!("seats: {e}")))?;
+            let operations = self
+                .block(crate::sdk::route_seats::leader_entries(
+                    &seats,
+                    cell.routed(),
+                    count,
+                    &|entry: &[u8]| cell.operation(entry),
+                ))
+                .ok_or_else(|| {
+                    ReadFailure("the header cell's leader did not answer".to_string())
+                })?;
+            Ok(dsm::sofi::exercise::HeaderRead { operations })
+        })
     }
 
     fn trader_root_at(
@@ -714,13 +791,10 @@ impl SofiReads for LiveSofiReads<'_> {
     fn record_generation(
         &self,
         post: &VaultPostState,
-        genesis: &dsm::sofi::lineage::AcceptedVaultGenesis,
+        _genesis: &dsm::sofi::lineage::AcceptedVaultGenesis,
     ) -> Result<Option<dsm::sofi::resolve::ReplacedRecord>, ReadFailure> {
-        let replaced = sofi_vault_head::record_walked(post)
-            .map_err(|e| ReadFailure(format!("record generation: {e}")))?;
-        crate::sdk::vault_proof_io::established(self.set, genesis, post, self.own)
-            .map_err(|e| ReadFailure(format!("record generation: {e}")))?;
-        Ok(replaced)
+        sofi_vault_head::record_walked(post)
+            .map_err(|e| ReadFailure(format!("record generation: {e}")))
     }
 
     fn keep_completion(
@@ -757,29 +831,6 @@ impl SofiReads for LiveSofiReads<'_> {
                 None => KeptCompletion::None,
             },
         )
-    }
-
-    fn refute_completion(
-        &self,
-        cell: &RoutedCell,
-        proof: &CompletionProof,
-        why: &dsm::route_chain::ProofInvalid,
-    ) -> Result<(), ReadFailure> {
-        // A proof too malformed to have a completion digest is refuted by
-        // its shape, and recorded without one, the shape in its reason.
-        let (digest, reason) = match dsm::route_chain::completion_digest(cell, proof) {
-            Ok(digest) => (Some(digest), format!("{why:?}")),
-            Err(shape) => (
-                None,
-                format!("{why:?}; the proof has no completion digest: {shape:?}"),
-            ),
-        };
-        log::warn!(
-            "[sofi] fresh reads refuted the completion proof kept at a {} cell: {reason}",
-            String::from_utf8_lossy(cell.namespace())
-        );
-        completion_proofs::refute(cell, &proof.value, digest.as_ref(), &reason)
-            .map_err(|e| ReadFailure(format!("refute completion: {e}")))
     }
 
     fn kept_judgement(&self, key: &JudgedKey) -> Result<Option<KeptJudgement>, ReadFailure> {
@@ -952,7 +1003,6 @@ impl<'a> VerifierContext<'a> {
             self.accepted.clone(),
         )
         .with_programs(crate::sdk::outcome_programs::registry().clone())
-        .with_proven(self.reads.once.proven.clone())
     }
 }
 

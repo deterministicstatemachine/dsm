@@ -28,9 +28,7 @@ use crate::ccb::{
     EncumbranceSet, FeePolicy, GenesisParamsV3, MarketPolicy, ReleasePolicy,
     RootProgressionDelegation, StorageSetMembers, VaultStateV2,
 };
-use crate::common::domain_tags::{
-    TAG_DSM_SOFI_RESOLUTION_CLAIM_SIGN, TAG_DSM_SOFI_ROUTE_DIGEST, TAG_DSM_SOFI_ROUTE_LEG_SET,
-};
+use crate::common::domain_tags::{TAG_DSM_SOFI_ROUTE_DIGEST, TAG_DSM_SOFI_ROUTE_LEG_SET};
 use crate::crypto::blake3::dsm_domain_hasher;
 use crate::crypto::domain::TaggedHashDomain;
 use crate::economic::claim::{AdmissionSubstrate, EconomicAdmissionManifest, EconomicRootClaimBody};
@@ -56,8 +54,7 @@ use crate::shared_lineage::{
     TransitionBundleV1, EPOCH_GENERATIONS,
 };
 use crate::sofi::derive::{
-    dlv_core_digest, precommit_id, resolution_claim_signing_digest, route_digest,
-    route_leg_set_digest, trader_core_digest,
+    dlv_core_digest, precommit_id, route_digest, route_leg_set_digest, trader_core_digest,
 };
 use crate::sofi::wire::{
     AttemptEntry, ComputedBranch, ComputedEscrowTerms, ComputedTable, CoreEntry, DlvCore,
@@ -65,7 +62,7 @@ use crate::sofi::wire::{
     EscrowSigner, EscrowTerms, EscrowVerdict, FrontierRelationship, MatchSide, MatchStart,
     OutcomeTable, OwnerAuthority, ParentClaimRef, PrecommitLeg, PreEClosureIndex,
     RouteDigestPreimage, RouteLegEntry, RouteLegSet, SettlementBody, SettlementPreimage,
-    SideSignature, SignedHead, SignedSofiObject, SignedSofiResolutionClaim, StartReveals,
+    SideSignature, SignedHead, SignedSofiObject, AuthorizedSofiResolutionClaim, StartReveals,
     SofiExercise, SofiResolutionClaim, SofiSetupBody, StartBody, SwapHop, TraderCore,
     TraderFulfillmentBody, TraderPreBalance, TraderPrecommitBody, TraderRelationshipLeaf,
     TranscriptEntry, TranscriptOutcome, ValidationRef, VaultCreation, VaultFrontierWitnessV1,
@@ -778,16 +775,17 @@ fn every_class() -> Vec<Shown> {
     ));
     let c = resolution_claim();
     let c_bytes = c.encode();
-    let key_len = (key().len() as u32).to_be_bytes();
     all.push(shown(
         class::SOFI_RESOLUTION_CLAIM,
         SCHEMA_V1,
         c_bytes.clone(),
+        // Never held on its own (SoFi Amendment S40): derived from `F` and
+        // `P`, and taken as a register's id of the claim it holds.
         Read::Hashed {
-            taken: resolution_claim_signing_digest(&c, ALG, &key(), &b(0xA7)),
+            taken: crate::storage_cell::entry_digest(&c_bytes),
             over_bytes: h(
-                TAG_DSM_SOFI_RESOLUTION_CLAIM_SIGN,
-                &[&c_bytes, &ALG.to_be_bytes(), &key_len, &key(), &b(0xA7)],
+                crate::common::domain_tags::TAG_DSM_STORAGE_CELL_ENTRY_V1,
+                &[&c_bytes],
             ),
         },
     ));
@@ -1004,8 +1002,8 @@ fn every_class() -> Vec<Shown> {
     ));
     let signed = ok(
         SignedSofiObject::new(
-            class::SOFI_TRADER_PRECOMMIT_BODY,
-            &p.encode(),
+            class::SOFI_TRADER_FULFILLMENT_BODY,
+            &f.encode(),
             ALG,
             &signature(),
         ),
@@ -1019,18 +1017,18 @@ fn every_class() -> Vec<Shown> {
     ));
     let exercise = ok(
         SofiExercise::new(
-            f.encode(),
-            c_bytes.clone(),
+            signed.encode(),
             p.encode(),
             preimage_bytes,
             vec![policy_fulfillment.encode()],
+            vec![],
             vec![],
         ),
         "exercise",
     );
     all.push(shown(
         class::SOFI_EXERCISE,
-        SCHEMA_V1,
+        crate::sofi::wire::objects::SCHEMA_V3,
         exercise.encode(),
         Read::Parsed(|b| Ok(SofiExercise::decode(b).map_err(text)?.encode())),
     ));
@@ -1044,15 +1042,19 @@ fn every_class() -> Vec<Shown> {
         pre_balance.encode(),
         Read::Parsed(|b| Ok(TraderPreBalance::decode(b).map_err(text)?.encode())),
     ));
-    let signed_claim = ok(
-        SignedSofiResolutionClaim::new(c, ALG, &key(), b(0xA7), &signature()),
-        "signed resolution claim",
+    let authorized_claim = ok(
+        AuthorizedSofiResolutionClaim::new(signed.encode(), p.encode()),
+        "authorized resolution claim",
     );
     all.push(shown(
-        class::SOFI_SIGNED_RESOLUTION_CLAIM,
+        class::SOFI_AUTHORIZED_RESOLUTION_CLAIM,
         SCHEMA_V1,
-        signed_claim.encode(),
-        Read::Parsed(|b| Ok(SignedSofiResolutionClaim::decode(b).map_err(text)?.encode())),
+        authorized_claim.encode(),
+        Read::Parsed(|b| {
+            Ok(AuthorizedSofiResolutionClaim::decode(b)
+                .map_err(text)?
+                .encode())
+        }),
     ));
 
     // ── escrow family ───────────────────────────────────────────────────

@@ -1773,6 +1773,143 @@ async fn a_failed_finish_holds_the_outbox_and_resume_completes_the_same_admissio
     assert_eq!(p.b.era_balance(), 10, "B received the held transfer once");
 }
 
+/// DSM Amendment A45, finalization (owner, 2026-12-07: "finalization installs
+/// an already authorized state transition; it does not execute the operation
+/// again."). A payment whose admission cannot finish is staged: nothing is
+/// debited, no outbox row or proposal exists and nothing is spooled. A resume
+/// that fails, and a restart of the device's process, leave the staged
+/// payment, its pending admission and the balance exactly as they were. The
+/// resume that finds the position final installs the staged candidate once,
+/// debits once and writes the send deliverable in that one transaction; a
+/// second resume of the same admission changes nothing, and the recipient is
+/// credited once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_staged_payment_survives_a_failed_resume_and_a_restart_and_is_finalized_once() {
+    let mut p = Pair::boot(100, 0).await;
+    let rel = p.a.rel_key_with(&p.b);
+    let spooled_before = fleet_spool_count(&p).await;
+    let down = economic_fixtures::members_to_break_quorum();
+    p.nodes.take_down(&down).await;
+    let held = p.a.send(&p.b, 10).await;
+    let msg = crate::test_support::two_device::committed_send_message(&held);
+    assert!(p.a.admission_held(), "the payment's admission is held, got: {msg}");
+
+    // Staged, and nothing of it committed but its admission.
+    let staged_and_undebited = |p: &Pair, why: &str| {
+        assert_eq!(
+            p.a.era_balance(),
+            economic_fixtures::whole_era(100),
+            "{why}: nothing is debited before the position is final"
+        );
+        p.a.enter();
+        let core = p.a.router().core_sdk.clone();
+        let head = core.device_head().expect("head");
+        assert!(head.pending_economic_admission().is_some(), "{why}: still pending");
+        let staged = client_db::staged_advance::get(&head.devid())
+            .expect("read the staged payment")
+            .expect("the payment is staged");
+        assert_eq!(staged.economic_position, 2, "{why}: staged at position 2");
+        assert_eq!(
+            head.chain_tip(&rel),
+            Some(staged.candidate.embedded_parent),
+            "{why}: the relationship stands on the candidate's parent"
+        );
+        let binding = client_db::get_connection().expect("device db");
+        let conn = binding.lock().expect("the device db lock");
+        let rows: i64 = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM sender_outbox)
+                      + (SELECT COUNT(*) FROM sender_online_proposal)
+                      + (SELECT COUNT(*) FROM pending_online_outbox)",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count the send's rows");
+        assert_eq!(rows, 0, "{why}: no outbox row, proposal or gate exists");
+        assert_eq!(admitted_position(), 1, "{why}: nothing admitted");
+    };
+    staged_and_undebited(&p, "after the send");
+    assert_eq!(fleet_spool_count(&p).await, spooled_before, "nothing spooled");
+
+    // A resume while the position cannot be read final fails and changes
+    // nothing.
+    p.a.enter();
+    let core = p.a.router().core_sdk.clone();
+    let pending = core
+        .device_head()
+        .expect("head")
+        .pending_economic_admission()
+        .cloned()
+        .expect("the admission rides the head");
+    match resume_pending_admission(&core, NETWORK, pending.clone()).await {
+        Ok(_) => panic!("a resume without a quorum cannot finish"),
+        Err(e) => assert!(
+            !matches!(e, dsm::types::error::DsmError::InvalidOperation(_)),
+            "a missing quorum is held for resume, never proof the payment cannot land: {e}"
+        ),
+    }
+    staged_and_undebited(&p, "after a failed resume");
+
+    // The process restarts: everything is read back from disk.
+    p.a.start(&p.fleet);
+    staged_and_undebited(&p, "after a restart");
+    assert_eq!(fleet_spool_count(&p).await, spooled_before, "nothing spooled");
+
+    // The position is final once the fleet serves: the resume installs the
+    // candidate once, debits once and writes the send deliverable.
+    p.nodes.bring_up(&down).await;
+    p.a.enter();
+    let core = p.a.router().core_sdk.clone();
+    resume_pending_admission(&core, NETWORK, pending.clone())
+        .await
+        .expect("the resume finalizes the staged payment");
+    assert_eq!(
+        p.a.era_balance(),
+        economic_fixtures::whole_era(100) - 10,
+        "debited once, at admission"
+    );
+    p.a.enter();
+    let head = core.device_head().expect("head");
+    assert!(head.pending_economic_admission().is_none(), "the admission is finished");
+    assert_eq!(admitted_position(), 2, "admitted at position 2");
+    assert!(
+        client_db::staged_advance::get(&head.devid())
+            .expect("read the staged payment")
+            .is_none(),
+        "the staged payment is gone"
+    );
+    assert_eq!(
+        outbox_status(&rel),
+        client_db::OUTBOX_PENDING_SUBMIT,
+        "the send is written deliverable by the admission"
+    );
+    let installed_tip = head.chain_tip(&rel);
+
+    // The same admission resumed again finds it admitted: nothing moves.
+    resume_pending_admission(&core, NETWORK, pending)
+        .await
+        .expect("a second resume returns the admitted outcome");
+    assert_eq!(
+        p.a.era_balance(),
+        economic_fixtures::whole_era(100) - 10,
+        "a second resume debits nothing"
+    );
+    p.a.enter();
+    assert_eq!(core.device_head().expect("head").chain_tip(&rel), installed_tip);
+    assert_eq!(admitted_position(), 2);
+
+    let sent = p.a.sync().await;
+    assert!(sent.success, "{:?}", sent.errors);
+    assert!(fleet_spool_count(&p).await > spooled_before, "the send is delivered");
+    let applied = p.b.sync().await;
+    assert!(applied.success, "{:?}", applied.errors);
+    assert_eq!(p.b.era_balance(), 10, "B is credited once");
+    let finalized = p.a.sync().await;
+    assert!(finalized.success, "{:?}", finalized.errors);
+    assert_eq!(p.a.era_balance(), economic_fixtures::whole_era(100) - 10);
+}
+
 /// A vault genesis names the position of the creation that carries it: the
 /// successor of the predecessor the creation was built on. A creation built
 /// on a predecessor the device no longer stands on — here a held token

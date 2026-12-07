@@ -64,8 +64,10 @@ pub(super) const STATEMENT_HEADER: usize = 8 + VAULT_CELLS;
 
 /// Research build: the vault chain's cells in the statement header, after the DA digest: the vault, the first and
 /// last roots, the external commitment and the attempt key (two cells each, a value's little-endian limbs), the
-/// generation as one cell (`vault_step.py`'s `int_limb` of its digits), and 1 marking a chain; zeros for none.
-pub(super) const VAULT_CELLS: usize = 14;
+/// generation as one cell (`vault_step.py`'s `int_limb` of its digits), 1 marking a chain, the op digest, and the
+/// commitment of the proof the last step extended (the two cells of that proof's statement digest; zeros for a chain
+/// that starts at this step); zeros for none.
+pub(super) const VAULT_CELLS: usize = 16;
 
 pub(super) fn vault_cells(vault: &Option<claims::VaultChain>) -> Vec<F128> {
     let Some(v) = vault else {
@@ -87,7 +89,20 @@ pub(super) fn vault_cells(vault: &Option<claims::VaultChain>) -> Vec<F128> {
     .flatten()
     .chain([generation, F128::from(1u128)])
     .chain(cells(&v.op_digest))
+    .chain(cells(&v.parent))
     .collect()
+}
+
+/// A statement digest's two cells as the 32 bytes [`vault_step::program::cells`] reads back to them: each cell's two
+/// limbs, little-endian.
+pub(super) fn digest_bytes(digest: &[F128; 2]) -> [u8; 32] {
+    let mut out = [0; 32];
+    for (cell, bytes) in digest.iter().zip(out.chunks_exact_mut(16)) {
+        let [c0, c1] = cell.to_limbs();
+        bytes[..8].copy_from_slice(&c0.to_le_bytes());
+        bytes[8..].copy_from_slice(&c1.to_le_bytes());
+    }
+    out
 }
 
 /// A plain hash over cells: what the guest gets from `keccak_cells` over the same cells.

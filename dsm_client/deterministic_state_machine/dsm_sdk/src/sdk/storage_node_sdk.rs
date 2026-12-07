@@ -32,26 +32,6 @@ use crate::util::text_id::encode_base32_crockford;
 /// not.
 const SET_COPY_HEADER: &str = "x-dsm-set-copy";
 
-/// What a member said when asked whether it holds an object (§5 rule 7).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Holding {
-    /// It answered that it holds it.
-    Holds,
-    /// It answered, and not that it holds it: how.
-    Lacks(String),
-    /// It was not reached: why.
-    Unreached(String),
-}
-
-/// Whether a put asks the member to copy the object to its set-mates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Copying {
-    /// A put for the set: the member copies it to each set-mate (§5 rule 7).
-    ToTheSet,
-    /// A put at this member alone.
-    HereOnly,
-}
-
 // ── The HTTP client ─────────────────────────────────────────────────────────
 
 /// The CA material a storage client is built from: the resolved env-config
@@ -352,6 +332,11 @@ pub struct MemberClient {
     member_id: String,
     endpoint: String,
     client: reqwest::Client,
+    /// The member's register incarnation, for a client built from a set's
+    /// member: what it served is kept under it ([`SERVED`]), so a member
+    /// rebuilt under a new incarnation at the same endpoint reads nothing
+    /// kept from before. A client built without it keeps nothing.
+    incarnation: Option<[u8; 32]>,
 }
 
 /// `error` and every error under it, outermost first: a transport error's
@@ -368,6 +353,23 @@ fn with_causes(error: &dyn std::error::Error) -> String {
     text
 }
 
+/// What a request this device sends a storage member is, for its log line:
+/// its method and URL.
+fn described(request: &reqwest::RequestBuilder) -> String {
+    match request.try_clone().map(|clone| clone.build()) {
+        Some(Ok(built)) => format!("{} {}", built.method(), built.url()),
+        Some(Err(e)) => format!("(a request that does not build: {e})"),
+        None => "(a request with a streamed body)".to_string(),
+    }
+}
+
+/// Log one request this device sent a storage member and what came of it:
+/// every read and write a trade makes is counted from the device's own log,
+/// never inferred from the members' logs, which every client shares.
+fn log_request(what: &str, outcome: &str) {
+    log::info!("[node request] {what} -> {outcome}");
+}
+
 /// A member's answer: `Ok(Some)` for a `200`/`201` body read within `bound`
 /// ([`bounded_read`]), `Ok(None)` for `204` (the member answered with
 /// nothing), `Err` for anything else. A `404` is not an answer: no route of
@@ -377,18 +379,26 @@ fn with_causes(error: &dyn std::error::Error) -> String {
 /// verdict, and a fact that is not established is never read as its
 /// opposite). Nor is a body past its bound: it is refused whole.
 async fn answer(request: reqwest::RequestBuilder, bound: Bound) -> Result<Option<Vec<u8>>, String> {
-    let response = request
-        .send()
-        .await
-        .map_err(|e| format!("transport: {}", with_causes(&e)))?;
-    match response.status().as_u16() {
+    let what = described(&request);
+    let response = request.send().await.map_err(|e| {
+        let why = format!("transport: {}", with_causes(&e));
+        log_request(&what, &why);
+        why
+    })?;
+    let answered = match response.status().as_u16() {
         200 | 201 => bounded_read::read(response, bound)
             .await
             .map(Some)
             .map_err(|e| format!("reading the answer: {e}")),
         204 => Ok(None),
         status => Err(format!("answered HTTP {status}")),
+    };
+    match &answered {
+        Ok(Some(body)) => log_request(&what, &format!("{} bytes", body.len())),
+        Ok(None) => log_request(&what, "204, nothing"),
+        Err(why) => log_request(&what, why),
     }
+    answered
 }
 
 /// A member's answer to a write of a backup slot: its state after it.
@@ -413,6 +423,7 @@ fn slot_state_limit() -> usize {
 
 /// Send `request` and read a backup slot's state from a `200` or a `409`.
 async fn slot_answer(request: reqwest::RequestBuilder) -> Result<SlotAnswer, String> {
+    log_request(&described(&request), "sent (a backup slot)");
     let response = request
         .send()
         .await
@@ -544,7 +555,7 @@ impl CellPages {
     /// page holds, does not start where it was read from, runs its records
     /// out of step with its values, or names a next page anywhere but just
     /// past itself is not a page.
-    fn take(&mut self, from: u64, body: &[u8]) -> Result<(Vec<Vec<u8>>, u64), String> {
+    fn take(&mut self, from: u64, body: &[u8]) -> Result<CellPage, String> {
         for field in [1, 2] {
             bounded_read::at_most(body, field, MAX_CELL_PAGE_ENTRIES).map_err(|e| e.to_string())?;
         }
@@ -590,8 +601,41 @@ impl CellPages {
         if page.next != 0 && page.values.len() < MAX_CELL_PAGE_ENTRIES {
             self.short_page_bytes = Some(page.values.iter().map(Vec::len).sum());
         }
-        Ok((page.values, page.next))
+        Ok(CellPage {
+            values: page.values,
+            next: page.next,
+        })
     }
+}
+
+/// What a member served at one arrival index of a cell: its endpoint, id and
+/// register incarnation, the cell's namespace and key, and the index.
+type ServedAt = (String, String, [u8; 32], Vec<u8>, [u8; 32], u64);
+
+/// What members served at cells' arrival indexes in this process. A
+/// member's arrival log only
+/// grows (storage spec §6): what it served at an index is what it holds
+/// there, so an index is read from a member once, and a read asks the member
+/// only for what follows the indexes held here.
+#[derive(Default)]
+struct ServedEntries {
+    entries: std::collections::BTreeMap<ServedAt, Vec<u8>>,
+    bytes: usize,
+}
+
+static SERVED: std::sync::LazyLock<parking_lot::Mutex<ServedEntries>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(ServedEntries::default()));
+
+/// The value bytes [`SERVED`] holds before it starts again empty.
+const SERVED_BYTES: usize = 32 * 1024 * 1024;
+
+/// One checked page of a cell.
+struct CellPage {
+    /// The page's values, in arrival order.
+    values: Vec<Vec<u8>>,
+    /// The index the next page starts at; 0 when this page reaches the last
+    /// entry the member holds.
+    next: u64,
 }
 
 /// What a cell read hands its reader: each value the member holds there, in
@@ -673,7 +717,16 @@ impl MemberClient {
             member_id: member_id.to_string(),
             endpoint: endpoint.trim_end_matches('/').to_string(),
             client: member_client(member_id, endpoint)?,
+            incarnation: None,
         })
+    }
+
+    /// The set member `member`, as [`Self::new`] reaches it, keeping what it
+    /// serves under its register incarnation.
+    pub fn of(member: &crate::sdk::storage_set::StorageMember) -> Result<Self, DsmError> {
+        let mut client = Self::new(&member.member_id, &member.endpoint)?;
+        client.incarnation = Some(member.register_incarnation_id);
+        Ok(client)
     }
 
     pub fn member_id(&self) -> &str {
@@ -693,39 +746,24 @@ impl MemberClient {
         namespace: TaggedHashDomain<'_>,
         payload: &[u8],
     ) -> Result<(), String> {
-        self.put_object(namespace, payload, Copying::HereOnly).await
-    }
-
-    /// Put an immutable object for the whole set (§5 rule 7): the member
-    /// stores it and copies it to each of its set-mates before it answers.
-    /// What it says of the copies is not asked: the caller asks each member
-    /// whether it holds the object ([`MemberClient::holds_immutable`]).
-    pub async fn put_immutable_for_the_set(
-        &self,
-        namespace: TaggedHashDomain<'_>,
-        payload: &[u8],
-    ) -> Result<(), String> {
-        self.put_object(namespace, payload, Copying::ToTheSet).await
+        self.put_object(namespace, payload).await
     }
 
     async fn put_object(
         &self,
         namespace: TaggedHashDomain<'_>,
         payload: &[u8],
-        copying: Copying,
     ) -> Result<(), String> {
         let addr =
             encode_base32_crockford(&dsm::storage_object::immutable_addr(namespace, payload));
         // The member answers with the address it computed, in Base32.
         let addr_limit = Bound::Limit(addr.len());
-        let mut request = self
+        let request = self
             .client
             .post(format!("{}/api/v2/immutable/put", self.endpoint))
             .header("x-namespace", namespace_header(namespace.source_bytes())?)
-            .header("x-expected-addr", addr);
-        if copying == Copying::HereOnly {
-            request = request.header(SET_COPY_HEADER, "1");
-        }
+            .header("x-expected-addr", addr)
+            .header(SET_COPY_HEADER, "1");
         answer(request.body(payload.to_vec()), addr_limit)
             .await
             .map(|body| {
@@ -737,27 +775,6 @@ impl MemberClient {
             })
     }
 
-    /// What the member says of an object at `addr`, as it answers a `HEAD`
-    /// of the object: the status alone, no bytes. Untrusted, as every answer
-    /// is: it decides only where this device puts the object itself, and
-    /// `Stored` is read from the bytes (§5 rule 6).
-    pub async fn holds_immutable(&self, addr: &[u8; 32]) -> Holding {
-        let sent = self
-            .client
-            .head(format!(
-                "{}/api/v2/immutable/{}",
-                self.endpoint,
-                encode_base32_crockford(addr)
-            ))
-            .send()
-            .await;
-        match sent {
-            Ok(response) if response.status() == reqwest::StatusCode::OK => Holding::Holds,
-            Ok(response) => Holding::Lacks(format!("answered HTTP {}", response.status())),
-            Err(e) => Holding::Unreached(with_causes(&e)),
-        }
-    }
-
     /// The `(namespace, payload)` the member holds at `addr`, untrusted until
     /// the caller re-hashes it to `addr`.
     pub async fn get_immutable(&self, addr: &[u8; 32]) -> ObjectRead {
@@ -766,14 +783,27 @@ impl MemberClient {
             self.endpoint,
             encode_base32_crockford(addr)
         );
+        let read = self.immutable_at(&url).await;
+        let outcome = match &read {
+            ObjectRead::Bytes { payload, .. } => format!("{} bytes", payload.len()),
+            ObjectRead::Absent => "absent".to_string(),
+            ObjectRead::Unavailable => "unavailable".to_string(),
+        };
+        log_request(&format!("GET {url}"), &outcome);
+        read
+    }
+
+    /// The object at `url`, as [`Self::get_immutable`] reads it.
+    async fn immutable_at(&self, url: &str) -> ObjectRead {
         // A connection the member closed while this client was not answering
         // its pings (a process busy proving, a phone in the background) fails
         // the first request sent on it, before the member sees it; the client
         // opens a new connection for the next. A read changes nothing, so it
         // is asked again once, on that new connection.
-        let sent = match self.client.get(&url).send().await {
+        let sent = match self.client.get(url).send().await {
             Err(first) if first.is_request() || first.is_connect() => {
-                self.client.get(&url).send().await
+                log_request(&format!("GET {url}"), "a closed connection; asked again");
+                self.client.get(url).send().await
             }
             sent => sent,
         };
@@ -1073,7 +1103,7 @@ impl MemberClient {
                 self.endpoint,
                 encode_base32_crockford(slot)
             )),
-            Bound::Limit(dsm::route_chain::MAX_VALUE_LEN),
+            Bound::Limit(dsm::wallet_backup::MAX_SEALED_PART),
         )
         .await?;
         Ok(body.filter(|b| !b.is_empty()))
@@ -1116,9 +1146,46 @@ impl MemberClient {
     ) -> Result<Option<u64>, String> {
         tokio::time::timeout(deadline, self.cell_pages(namespace, key, from, take))
             .await
-            .map_err(|elapsed| {
-                format!("the cell's pages took longer than {deadline:?} ({elapsed})")
-            })?
+        .map_err(|elapsed| format!("the cell's pages took longer than {deadline:?} ({elapsed})"))?
+    }
+
+    /// What this member served at `index` of the cell, when it was read in
+    /// this process.
+    fn served(&self, namespace: &[u8], key: &[u8; 32], index: u64) -> Option<Vec<u8>> {
+        let at = (
+            self.endpoint.clone(),
+            self.member_id.clone(),
+            self.incarnation?,
+            namespace.to_vec(),
+            *key,
+            index,
+        );
+        SERVED.lock().entries.get(&at).cloned()
+    }
+
+    /// Keep what this member served on `page`, read from `from`.
+    fn keep_served(&self, namespace: &[u8], key: &[u8; 32], from: u64, page: &CellPage) {
+        let Some(incarnation) = self.incarnation else {
+            return;
+        };
+        let mut served = SERVED.lock();
+        for (index, value) in (from..).zip(&page.values) {
+            if served.bytes.saturating_add(value.len()) > SERVED_BYTES {
+                *served = ServedEntries::default();
+            }
+            let at = (
+                self.endpoint.clone(),
+                self.member_id.clone(),
+                incarnation,
+                namespace.to_vec(),
+                *key,
+                index,
+            );
+            if let Some(old) = served.entries.insert(at, value.clone()) {
+                served.bytes = served.bytes.saturating_sub(old.len());
+            }
+            served.bytes = served.bytes.saturating_add(value.len());
+        }
     }
 
     /// Read the cell page by page from arrival index `from`.
@@ -1134,6 +1201,13 @@ impl MemberClient {
         let mut pages = CellPages::default();
         let mut from = from.max(1);
         let mut last = from - 1;
+        // The indexes this member already served here are taken from what
+        // it served, and the member is asked only from the first after them.
+        while let Some(value) = self.served(namespace, key, from) {
+            take(value)?;
+            last = from;
+            from = from.saturating_add(1);
+        }
         loop {
             let request = self
                 .client
@@ -1146,12 +1220,13 @@ impl MemberClient {
             let Some(body) = answer(request, page_limit).await? else {
                 return Ok(None);
             };
-            let (values, next) = pages.take(from, &body)?;
-            last = last.saturating_add(values.len() as u64);
-            for value in values {
+            let page = pages.take(from, &body)?;
+            self.keep_served(namespace, key, from, &page);
+            last = last.saturating_add(page.values.len() as u64);
+            for value in page.values {
                 take(value)?;
             }
-            match next {
+            match page.next {
                 0 => return Ok(Some(last)),
                 next => from = next,
             }
@@ -1251,12 +1326,11 @@ impl MemberClient {
 
     /// The member's latest ByteCommit, as it states it (§14).
     pub async fn latest_bytecommit(&self) -> LatestByteCommitRead {
-        let response = match self
+        let request = self
             .client
-            .get(format!("{}/api/v2/bytecommit/latest", self.endpoint))
-            .send()
-            .await
-        {
+            .get(format!("{}/api/v2/bytecommit/latest", self.endpoint));
+        log_request(&described(&request), "sent (the latest ByteCommit)");
+        let response = match request.send().await {
             Ok(response) => response,
             Err(e) => {
                 return LatestByteCommitRead {
@@ -1316,7 +1390,7 @@ impl SetClient {
             members: set
                 .members()
                 .iter()
-                .map(|m| MemberClient::new(&m.member_id, &m.endpoint))
+                .map(MemberClient::of)
                 .collect::<Result<_, DsmError>>()?,
         })
     }
@@ -1336,78 +1410,10 @@ impl SetClient {
     // in member order: a phone pays one network latency for the set, not
     // one per member, and nothing a member answers changes.
 
-    /// Put an immutable object for the set. The members distribute it among
-    /// themselves (§5 rule 7): it goes to one member, which copies it to every
-    /// set-mate before answering. Then this device asks each other member
-    /// whether it holds the object, all at once, and puts it itself, marked
-    /// for that member alone, wherever one does not say so: no member's word
-    /// about another decides where the object goes. The member asked first
-    /// is the one the address picks, so writers spread over the set; one that
-    /// does not take it passes the put to the next. Returns how many members
-    /// took it, as their own answers say; `Stored` is Core's reading of the
-    /// members afterwards, never this count.
+    /// Put an immutable object at every member at once, this device's own
+    /// put at each, relying on no member's copying (SoFi Amendment S42).
+    /// Returns how many members took it, as their own answers say.
     pub async fn put_immutable(&self, namespace: TaggedHashDomain<'_>, payload: &[u8]) -> u32 {
-        let addr = dsm::storage_object::immutable_addr(namespace, payload);
-        let n = self.members.len();
-        let first = usize::from(addr[0]) % n.max(1);
-        let mut asked = Vec::new();
-        for member in self.members.iter().cycle().skip(first).take(n) {
-            match member.put_immutable_for_the_set(namespace, payload).await {
-                Ok(()) => return self.put_where_not_held(namespace, payload, member).await,
-                Err(e) => asked.push(format!("{}: {e}", member.member_id)),
-            }
-        }
-        log::warn!("immutable put: no member took it: {}", asked.join("; "));
-        0
-    }
-
-    /// After `took` took an object: ask every other member whether it holds
-    /// it, all at once, and put it at each that answers without saying it
-    /// does. A member that is not reached is not sent the object in the same
-    /// put: it would cost the wait again, and `Stored` needs three of five,
-    /// read back and repaired by the writer (§21). How many members took it:
-    /// `took`, those that hold it, and those this device's own put reached.
-    async fn put_where_not_held(
-        &self,
-        namespace: TaggedHashDomain<'_>,
-        payload: &[u8],
-        took: &MemberClient,
-    ) -> u32 {
-        let addr = dsm::storage_object::immutable_addr(namespace, payload);
-        let others: Vec<&MemberClient> = self
-            .members
-            .iter()
-            .filter(|m| m.member_id != took.member_id)
-            .collect();
-        let held = futures::future::join_all(others.iter().map(|m| m.holds_immutable(&addr))).await;
-        let mut holding = 1usize;
-        let mut missing = Vec::new();
-        let mut unreached = Vec::new();
-        for (member, answer) in others.into_iter().zip(held) {
-            match answer {
-                Holding::Holds => holding += 1,
-                Holding::Lacks(_) => missing.push(member),
-                Holding::Unreached(why) => unreached.push(format!("{}: {why}", member.member_id)),
-            }
-        }
-        if !unreached.is_empty() {
-            log::warn!(
-                "immutable put: members not reached: {}",
-                unreached.join("; ")
-            );
-        }
-        holding += self.put_at(namespace, payload, &missing).await;
-        holding as u32
-    }
-
-    /// Put an immutable object at every member, this device's own put at
-    /// each: the repair of an object whose read-back fell short (§21), which
-    /// does not rely on any member's copying. Returns how many took it.
-    pub async fn put_immutable_at_every_member(
-        &self,
-        namespace: TaggedHashDomain<'_>,
-        payload: &[u8],
-    ) -> u32 {
         let everyone: Vec<&MemberClient> = self.members.iter().collect();
         self.put_at(namespace, payload, &everyone).await as u32
     }
@@ -1448,18 +1454,14 @@ impl SetClient {
 
     /// The first bytes a member answers that re-hash to `addr` under the
     /// namespace they came with. The content address is the check: a member
-    /// can fail to serve an object, never substitute one, so whichever
-    /// member's bytes verify first are the object's bytes, and the answers
-    /// still on their way are not waited for. Every member is asked at once.
+    /// can fail to serve an object, never substitute one, so the first
+    /// member's bytes that verify are the object's bytes. Members are asked
+    /// one at a time, in member order, and the next only when the one asked
+    /// served no such bytes: an object one member serves is read once.
     /// `None` when no member holds such bytes.
     pub async fn fetch_verified(&self, addr: &[u8; 32]) -> Option<Vec<u8>> {
-        let mut answers: futures::stream::FuturesUnordered<_> = self
-            .members
-            .iter()
-            .map(|member| async move { (member, member.get_immutable(addr).await) })
-            .collect();
-        while let Some((member, read)) = futures::StreamExt::next(&mut answers).await {
-            let ObjectRead::Bytes { namespace, payload } = read else {
+        for member in &self.members {
+            let ObjectRead::Bytes { namespace, payload } = member.get_immutable(addr).await else {
                 continue;
             };
             let Ok(domain) = TaggedHashDomain::try_new(&namespace) else {
@@ -1734,7 +1736,7 @@ mod tests {
             );
             let took = super::SetClient::new(&relayed(&set).await)
                 .expect("a client")
-                .put_immutable_at_every_member(ns, b"put at every member through the relays")
+                .put_immutable(ns, b"put at every member through the relays")
                 .await;
             assert_eq!(
                 took as usize, everyone,
@@ -2158,6 +2160,7 @@ mod tests {
             member_id: member_id.to_string(),
             endpoint: format!("https://127.0.0.1:{}", addr.port()),
             client: build_member_client(&material, member_id).expect("the member's client"),
+            incarnation: None,
         };
         (member, handle)
     }
@@ -2630,7 +2633,8 @@ mod tests {
                 next: 0,
             }
         };
-        let over_bytes = page_of(vec![vec![0x76; 64 * 1024]; 8]);
+        // Values of 64 KiB past what a page holds, framing aside.
+        let over_bytes = page_of(vec![vec![0x76; 64 * 1024]; CELL_PAGE_VALUE_BYTES / (64 * 1024) + 2]);
         assert!(over_bytes.encoded_len() > super::cell_page_limit("dsm-node-1", NAMESPACE));
         // One more of the smallest entries than a page holds, well within a
         // page's bytes.
@@ -3061,8 +3065,11 @@ mod tests {
             .map(|i| format!("small {i}").into_bytes())
             .collect();
         held.extend((0..3u8).map(|i| vec![i; CELL_PAGE_VALUE_BYTES * 2 / 3]));
+        // The small values sixteen to a write, the large ones a write each: no
+        // write carries more than a request body holds.
+        let (small, large) = held.split_at(MAX_CELL_PAGE_ENTRIES + 20);
         for member in &client.members {
-            for chunk in held.chunks(16) {
+            for chunk in small.chunks(16).chain(large.chunks(1)) {
                 let entries: Vec<(Vec<u8>, [u8; 32], Vec<u8>)> = chunk
                     .iter()
                     .map(|value| (NAMESPACE.to_vec(), key, value.clone()))

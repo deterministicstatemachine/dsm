@@ -943,20 +943,13 @@ def swap_math(in_is_a, reserve_a, reserve_b, amount_in, amount_out, fee, nib, mt
     return
 
 
-def terminal_checks(rel, reserve_a, reserve_b, position, nib, v0, v1, g0, g1, dv0, dv1, og0, og1, od0, od1, ogp, odp, reserve_a2, reserve_b2):
-    # A close or a release (validate_close, validate_release): every reserve out; the vault id the owner's own
-    # derivation; a close by the origin owner; a release of the whole held amount, all of reserve a.
+def terminal_checks(rel, reserve_a, reserve_b, nib, g0, g1, dv0, dv1, og0, og1, od0, od1, reserve_a2, reserve_b2):
+    # A close or a release (validate_close, validate_release): every reserve out; a close by the origin owner; a
+    # release of the whole held amount, all of reserve a. The vault id is the owner's own derivation at every step
+    # (vs_step, 1).
     for k in unroll(0, 16):
         reserve_a2[GEN ** k] = 1
         reserve_b2[GEN ** k] = 1
-    vm = HeapBuf(200)
-    put_tag_vault_id(vm)
-    put_value(vm, len(TAG_VAULT_ID) + 1, ogp)
-    put_value(vm, len(TAG_VAULT_ID) + 33, odp)
-    put_u64_be(vm, len(TAG_VAULT_ID) + 65, position, nib)
-    vid = hash_msg(vm, len(TAG_VAULT_ID) + 73)
-    assert vid[0] == v0
-    assert vid[1] == v1
     if rel == 0:
         assert g0 == og0
         assert g1 == og1
@@ -1028,6 +1021,19 @@ def vs_step(out, hashed: Const):
     ct = HeapBuf(8)
     for c in unroll(0, 8):
         ct[GEN ** c] = c
+
+    # ---- 1: the vault's identity. v is the derivation of the origin owner's coordinates the state leaf carries,
+    # v = H(vault-id || G_o || DevID_o || u64be(p_create)), at every step: a swap's as a close's or a release's.
+    # The leaf carries them unchanged from one generation to the next (6), so a chain's first state names the
+    # identity every later one has.
+    vm = HeapBuf(200)
+    put_tag_vault_id(vm)
+    put_value(vm, len(TAG_VAULT_ID) + 1, ogp)
+    put_value(vm, len(TAG_VAULT_ID) + 33, odp)
+    put_u64_be(vm, len(TAG_VAULT_ID) + 65, position, nib)
+    vid = hash_msg(vm, len(TAG_VAULT_ID) + 73)
+    assert vid[0] == v0
+    assert vid[1] == v1
 
     # ---- 2: the pair is the market policy's, which decodes only strictly ordered (token_a < token_b) ----
     # Byte-wise big-endian: token_b = token_a + t + 1 for some t, over the digits in big-endian order.
@@ -1131,7 +1137,7 @@ def vs_step(out, hashed: Const):
     if term == 0:
         swap_math(in_is_a, reserve_a, reserve_b, amount_in, amount_out, fee, nib, mt, reserve_a2, reserve_b2)
     else:
-        terminal_checks(rel, reserve_a, reserve_b, position, nib, v0, v1, g0, g1, dv0, dv1, og0, og1, od0, od1, ogp, odp, reserve_a2, reserve_b2)
+        terminal_checks(rel, reserve_a, reserve_b, nib, g0, g1, dv0, dv1, og0, og1, od0, od1, reserve_a2, reserve_b2)
     generation2 = HeapBuf(16)
     zero1 = HeapBuf(1)
     zero1[1] = 1

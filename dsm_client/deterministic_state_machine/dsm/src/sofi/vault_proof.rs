@@ -26,7 +26,8 @@ use leanvm_isa::Prover as _;
 use leanvm_prover::StableProver;
 
 use crate::common::domain_tags::{
-    TAG_DSM_SOFI_VAULT_PROOF_GENERATION_LOCATOR, TAG_DSM_SOFI_VAULT_PROOF_ROOT_LOCATOR,
+    TAG_DSM_SOFI_VAULT_HEADER, TAG_DSM_SOFI_VAULT_PROOF_GENERATION_LOCATOR,
+    TAG_DSM_SOFI_VAULT_PROOF_ROOT_LOCATOR,
 };
 use crate::crypto::blake3::dsm_domain_hasher;
 
@@ -38,7 +39,7 @@ use super::wire::{VaultRelationshipLeaf, VaultStateLeaf};
 type D32 = [u8; 32];
 
 /// The record's encoding version.
-pub const RECORD_VERSION: u16 = 1;
+pub const RECORD_VERSION: u16 = 2;
 
 /// The proof's code rate, as its log: rate 1/2, what the phone measurements
 /// were taken at (2.3 to 3 s to prove, about 95 ms to verify, on an A16).
@@ -68,6 +69,58 @@ pub struct ProofRecord {
     pub claims: Vec<u8>,
     /// The proof (`AggregateProof::to_bytes`).
     pub proof: Vec<u8>,
+    /// The key of the relationship leaf the step wrote: the trader's, in
+    /// this vault's tree.
+    pub touched: D32,
+    /// The canonical bytes of the vault's state leaf at `r_prev`.
+    pub parent_state: Vec<u8>,
+    /// The canonical bytes of the leaf at `touched` at `r_prev`; `None` when
+    /// the tree held none there. With `parent_state` and the other leaves,
+    /// which the step did not write, they rebuild `r_prev`: a reader holds
+    /// the state the trade was priced on from the trade's own record, with
+    /// no record of the generation before.
+    pub parent_relationship: Option<Vec<u8>>,
+    /// Where the trade that made `r_prev` was written: the root it was built
+    /// on and its attempt, from which its key derives. `None` when `r_prev`
+    /// is the root the chain starts at. An address only: what is read there
+    /// is checked as any trade is, and a record that states another address
+    /// than its parent's leaves its own trade's parent unread.
+    pub parent_link: Option<(D32, u64)>,
+}
+
+/// The header of one generation of a vault: what a trade's record is the
+/// record of. Every field is fixed-width, so the commitment's preimage has
+/// one encoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VaultHeader {
+    pub vault_id: D32,
+    /// `R_{g−1}`: the root the trade was built on.
+    pub parent_root: D32,
+    /// `R_g`: the root after the trade.
+    pub root: D32,
+    /// `g`.
+    pub generation: u64,
+    /// The successor key the trade is written at:
+    /// `successor_attempt_key(v, R_{g−1}, a)`.
+    pub cell_key: D32,
+    /// `E`: the settlement the trade commits.
+    pub settlement: D32,
+}
+
+impl VaultHeader {
+    /// `H(DSM/sofi/vault-header/v1 ‖ v ‖ R_{g−1} ‖ R_g ‖ u64be(g) ‖ K ‖ E)`.
+    /// It names no byte of the proof or of the trade that carries it, so
+    /// neither depends on the other's encoding.
+    pub fn commitment(&self) -> D32 {
+        let mut hasher = dsm_domain_hasher(TAG_DSM_SOFI_VAULT_HEADER);
+        hasher.update(&self.vault_id);
+        hasher.update(&self.parent_root);
+        hasher.update(&self.root);
+        hasher.update(&self.generation.to_be_bytes());
+        hasher.update(&self.cell_key);
+        hasher.update(&self.settlement);
+        *hasher.finalize().as_bytes()
+    }
 }
 
 /// Why a record establishes nothing.
@@ -91,6 +144,9 @@ pub enum ProofRefused {
     ProofEncoding,
     /// The proof does not verify against the claims.
     ProofInvalid,
+    /// The leaves the record states for the parent do not rebuild its
+    /// parent root one generation below.
+    Parent(String),
 }
 
 impl core::fmt::Display for ProofRefused {
@@ -112,6 +168,7 @@ impl core::fmt::Display for ProofRefused {
             Self::LeafOrder => write!(f, "the vault proof record's leaves are not in order"),
             Self::ProofEncoding => write!(f, "the vault proof does not decode"),
             Self::ProofInvalid => write!(f, "the vault proof does not verify"),
+            Self::Parent(why) => write!(f, "the vault proof record's parent: {why}"),
         }
     }
 }
@@ -160,11 +217,35 @@ pub struct ProvenVaultHead {
     r_prev: D32,
     external_commitment: D32,
     tree: VaultTree,
+    parent_state: VaultStateLeaf,
+    attempt: u64,
+    parent_link: Option<(D32, u64)>,
+    parent_commitment: D32,
+    commitment: D32,
     claims: Vec<u8>,
     proof: Vec<u8>,
 }
 
 impl ProvenVaultHead {
+    /// The commitment of this record's proof: what the next step's proof
+    /// names as the proof it extends ([`CheckedRecord::commitment`]).
+    pub fn commitment(&self) -> &D32 {
+        &self.commitment
+    }
+    /// The commitment of the proof this record's step extended
+    /// ([`CheckedRecord::parent_commitment`]).
+    pub fn parent_commitment(&self) -> &D32 {
+        &self.parent_commitment
+    }
+    /// The attempt the proven step's trade was written at.
+    pub fn attempt(&self) -> u64 {
+        self.attempt
+    }
+    /// Where the trade that made [`Self::r_prev`] was written
+    /// ([`ProofRecord::parent_link`]).
+    pub fn parent_link(&self) -> Option<&(D32, u64)> {
+        self.parent_link.as_ref()
+    }
     pub fn vault_id(&self) -> &D32 {
         &self.vault_id
     }
@@ -185,6 +266,127 @@ impl ProvenVaultHead {
     /// The vault's whole tree at `root`.
     pub fn tree(&self) -> &VaultTree {
         &self.tree
+    }
+    /// The vault's state leaf at `r_prev`, which the record's own leaves
+    /// rebuild that root from: the state the proven step was priced on.
+    pub fn parent_state(&self) -> &VaultStateLeaf {
+        &self.parent_state
+    }
+}
+
+/// A record Core checked on its own bytes: its proof verifies against its
+/// claims, the claims state the header the record names, its leaves rebuild
+/// its root and its parent's leaves rebuild its parent root. What it leaves
+/// to its holder is where its chain starts ([`CheckedRecord::proven_from`])
+/// and whether its trade consumed its parent.
+#[derive(Debug, Clone)]
+pub struct CheckedRecord {
+    header: VaultHeader,
+    attempt: u64,
+    chain_start: D32,
+    tree: VaultTree,
+    parent_state: VaultStateLeaf,
+    parent_link: Option<(D32, u64)>,
+    parent_commitment: D32,
+    commitment: D32,
+    op_digest: D32,
+    claims: Vec<u8>,
+    proof: Vec<u8>,
+}
+
+/// Two checked records are one when their headers, attempts, chain starts,
+/// claims and proofs are: the tree and the parent state are functions of the
+/// leaves those commit.
+impl PartialEq for CheckedRecord {
+    fn eq(&self, other: &Self) -> bool {
+        self.header == other.header
+            && self.attempt == other.attempt
+            && self.chain_start == other.chain_start
+            && self.parent_link == other.parent_link
+            && self.claims == other.claims
+            && self.proof == other.proof
+    }
+}
+
+impl Eq for CheckedRecord {}
+
+impl CheckedRecord {
+    /// The header the proof's claims state.
+    pub fn header(&self) -> &VaultHeader {
+        &self.header
+    }
+    /// The attempt the header's cell key was derived at.
+    pub fn attempt(&self) -> u64 {
+        self.attempt
+    }
+    /// The root the proven chain starts at.
+    pub fn chain_start(&self) -> &D32 {
+        &self.chain_start
+    }
+    /// The vault's whole tree at the header's root.
+    pub fn tree(&self) -> &VaultTree {
+        &self.tree
+    }
+    /// The vault's state leaf at the header's parent root.
+    pub fn parent_state(&self) -> &VaultStateLeaf {
+        &self.parent_state
+    }
+    /// Where the trade that made the header's parent root was written
+    /// ([`ProofRecord::parent_link`]).
+    pub fn parent_link(&self) -> Option<&(D32, u64)> {
+        self.parent_link.as_ref()
+    }
+    /// The commitment of this record's proof: the digest of the statement
+    /// the proof is verified against, over its claims and the deferred claim
+    /// the proof carries (`AggregateProof::commitment`). The vault's state at
+    /// the header's root is accepted with exactly this proof, and only a
+    /// step whose proof names this commitment extends it.
+    pub fn commitment(&self) -> &D32 {
+        &self.commitment
+    }
+    /// The commitment of the proof this record's step extended, as the
+    /// proof's own claims state it: computed inside the step from the parent
+    /// proof it verified, never a value the prover supplies. The root the
+    /// chain starts at for a chain that starts at the header's parent root.
+    pub fn parent_commitment(&self) -> &D32 {
+        &self.parent_commitment
+    }
+    /// The op digest the proven step published: a release's digest of the
+    /// verdict cell and the outcome it named, zeros for a swap or a close
+    /// (`vault_step::reference::op_digest`).
+    pub fn op_digest(&self) -> &D32 {
+        &self.op_digest
+    }
+    /// This record as `vault_id`'s head, its chain starting at
+    /// `genesis_root`, the root of the genesis this verifier accepted.
+    pub fn proven_from(
+        self,
+        vault_id: &D32,
+        genesis_root: &D32,
+    ) -> Result<ProvenVaultHead, ProofRefused> {
+        if self.header.vault_id != *vault_id {
+            return Err(ProofRefused::OtherVault);
+        }
+        if self.chain_start != *genesis_root {
+            return Err(ProofRefused::ClaimsDisagree(
+                "the chain does not start at the accepted genesis",
+            ));
+        }
+        Ok(ProvenVaultHead {
+            vault_id: self.header.vault_id,
+            generation: self.header.generation,
+            root: self.header.root,
+            r_prev: self.header.parent_root,
+            external_commitment: self.header.settlement,
+            tree: self.tree,
+            parent_state: self.parent_state,
+            attempt: self.attempt,
+            parent_link: self.parent_link,
+            parent_commitment: self.parent_commitment,
+            commitment: self.commitment,
+            claims: self.claims,
+            proof: self.proof,
+        })
     }
 }
 
@@ -267,8 +469,9 @@ impl<'a> Reader<'a> {
 
 impl ProofRecord {
     /// The record's canonical bytes: the version, the five fixed fields, the
-    /// leaves, the claims and the proof, each variable part length-prefixed
-    /// (u32, big-endian).
+    /// leaves, the touched key, the parent's state leaf, the parent's leaf at
+    /// the touched key behind a presence byte (0 none, 1 one), the claims and
+    /// the proof, each variable part length-prefixed (u32, big-endian).
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.proof.len() + self.claims.len() + 1024);
         out.extend(RECORD_VERSION.to_be_bytes());
@@ -280,6 +483,23 @@ impl ProofRecord {
         out.extend((self.leaves.len() as u32).to_be_bytes());
         for leaf in &self.leaves {
             push_bytes(&mut out, leaf);
+        }
+        out.extend(self.touched);
+        push_bytes(&mut out, &self.parent_state);
+        match &self.parent_relationship {
+            None => out.push(0),
+            Some(leaf) => {
+                out.push(1);
+                push_bytes(&mut out, leaf);
+            }
+        }
+        match &self.parent_link {
+            None => out.push(0),
+            Some((root, attempt)) => {
+                out.push(1);
+                out.extend(root);
+                out.extend(attempt.to_be_bytes());
+            }
         }
         push_bytes(&mut out, &self.claims);
         push_bytes(&mut out, &self.proof);
@@ -310,6 +530,18 @@ impl ProofRecord {
         for _ in 0..count {
             leaves.push(r.bytes()?.to_vec());
         }
+        let touched = r.array()?;
+        let parent_state = r.bytes()?.to_vec();
+        let parent_relationship = match r.array::<1>()? {
+            [0] => None,
+            [1] => Some(r.bytes()?.to_vec()),
+            _ => return Err(ProofRefused::Encoding("parent leaf presence")),
+        };
+        let parent_link = match r.array::<1>()? {
+            [0] => None,
+            [1] => Some((r.array()?, r.u64()?)),
+            _ => return Err(ProofRefused::Encoding("parent link presence")),
+        };
         let claims = r.bytes()?.to_vec();
         let proof = r.bytes()?.to_vec();
         if !r.0.is_empty() {
@@ -324,6 +556,10 @@ impl ProofRecord {
             leaves,
             claims,
             proof,
+            touched,
+            parent_state,
+            parent_relationship,
+            parent_link,
         })
     }
 }
@@ -375,17 +611,11 @@ fn rows_of(vault_id: &D32, leaves: &[Vec<u8>]) -> Result<Vec<(D32, D32, Vec<u8>)
     Ok(rows)
 }
 
-/// Check `bytes` as `vault_id`'s record, its chain starting at
-/// `genesis_root`, the root of the genesis this verifier accepted.
-pub fn verify_record(
-    bytes: &[u8],
-    vault_id: &D32,
-    genesis_root: &D32,
-) -> Result<ProvenVaultHead, ProofRefused> {
+/// Check `bytes` as a record on its own: everything [`CheckedRecord`]
+/// states. The costly check, the proof, is last.
+pub fn check_record(bytes: &[u8]) -> Result<CheckedRecord, ProofRefused> {
     let record = ProofRecord::decode(bytes)?;
-    if record.vault_id != *vault_id {
-        return Err(ProofRefused::OtherVault);
-    }
+    let vault_id = &record.vault_id;
     let claims =
         AggregateClaims::from_bytes(&record.claims).ok_or(ProofRefused::Claims("do not decode"))?;
     if !claims.lean_xmss.is_empty()
@@ -397,6 +627,26 @@ pub fn verify_record(
     let chain = claims
         .vault
         .ok_or(ProofRefused::Claims("carry no vault chain"))?;
+    // The header the record names, and the header the claims state: the
+    // cell key recomputed here from the record's parent root and attempt,
+    // every other field the claims' own. One commitment, or the record is of
+    // another header than its proof.
+    let named = VaultHeader {
+        vault_id: record.vault_id,
+        parent_root: record.r_prev,
+        root: record.root,
+        generation: record.generation,
+        cell_key: derive::successor_attempt_key(vault_id, &record.r_prev, record.attempt),
+        settlement: chain.external_commitment,
+    };
+    let stated = VaultHeader {
+        vault_id: chain.vault_id,
+        parent_root: record.r_prev,
+        root: chain.r_last,
+        generation: chain.generation,
+        cell_key: chain.attempt_key,
+        settlement: chain.external_commitment,
+    };
     let agree = |ok: bool, what: &'static str| {
         if ok {
             Ok(())
@@ -404,39 +654,109 @@ pub fn verify_record(
             Err(ProofRefused::ClaimsDisagree(what))
         }
     };
-    agree(chain.vault_id == *vault_id, "vault")?;
-    agree(
-        chain.r_first == *genesis_root,
-        "the chain does not start at the accepted genesis",
-    )?;
-    agree(chain.r_last == record.root, "root")?;
-    agree(chain.generation == record.generation, "generation")?;
-    agree(
-        chain.attempt_key
-            == derive::successor_attempt_key(vault_id, &record.r_prev, record.attempt),
-        "attempt key",
-    )?;
+    agree(stated.vault_id == named.vault_id, "vault")?;
+    agree(stated.root == named.root, "root")?;
+    agree(stated.generation == named.generation, "generation")?;
+    agree(stated.cell_key == named.cell_key, "attempt key")?;
+    agree(stated.commitment() == named.commitment(), "header")?;
     let rows = rows_of(vault_id, &record.leaves)?;
     let tree = vault_tree_at(vault_id, &record.root, &rows).map_err(ProofRefused::Tree)?;
     agree(
         tree.state.generation == record.generation,
         "the state leaf's generation",
     )?;
+    let parent_state = parent_state_of(&record, &rows)?;
+    // A chain that starts at the record's parent has no trade below it to
+    // name, and any other names one.
+    agree(
+        record.parent_link.is_none() == (chain.r_first == record.r_prev),
+        "the parent link",
+    )?;
+    // A chain that starts at the record's parent extended no proof and names
+    // the root it starts at; any other names the proof it extended.
+    agree(
+        (chain.parent == chain.r_first) == (chain.r_first == record.r_prev),
+        "the parent proof's commitment",
+    )?;
     // The costly check last.
     let proof = AggregateProof::from_bytes(&record.proof).ok_or(ProofRefused::ProofEncoding)?;
     if !proof.verify(&claims) {
         return Err(ProofRefused::ProofInvalid);
     }
-    Ok(ProvenVaultHead {
-        vault_id: *vault_id,
-        generation: record.generation,
-        root: record.root,
-        r_prev: record.r_prev,
-        external_commitment: chain.external_commitment,
+    Ok(CheckedRecord {
+        header: named,
+        attempt: record.attempt,
+        chain_start: chain.r_first,
         tree,
+        parent_state,
+        parent_link: record.parent_link,
+        parent_commitment: chain.parent,
+        commitment: proof.commitment(&claims),
+        op_digest: chain.op_digest,
         claims: record.claims,
         proof: record.proof,
     })
+}
+
+/// The vault's state leaf at the record's parent root: the record's leaves
+/// with the two the step wrote put back to what the record states they were,
+/// refused unless they rebuild `r_prev` one generation below the record's.
+fn parent_state_of(
+    record: &ProofRecord,
+    rows: &[(D32, D32, Vec<u8>)],
+) -> Result<VaultStateLeaf, ProofRefused> {
+    let vault_id = &record.vault_id;
+    let state_key = derive::vault_state_key(vault_id);
+    if record.touched == state_key || !rows.iter().any(|(key, _, _)| *key == record.touched) {
+        return Err(ProofRefused::Parent(
+            "the touched key is no relationship leaf of the record".into(),
+        ));
+    }
+    let state = VaultStateLeaf::decode(&record.parent_state)
+        .map_err(|e| ProofRefused::Parent(format!("the state leaf does not decode: {e:?}")))?;
+    let state_value = derive::vault_state_leaf_value(&state)
+        .map_err(|e| ProofRefused::Parent(format!("the state leaf has no canonical bytes: {e}")))?;
+    let mut parent: Vec<(D32, D32, Vec<u8>)> = rows
+        .iter()
+        .filter(|(key, _, _)| *key != state_key && *key != record.touched)
+        .cloned()
+        .collect();
+    parent.push((state_key, state_value, record.parent_state.clone()));
+    if let Some(bytes) = &record.parent_relationship {
+        let leaf = VaultRelationshipLeaf::decode(bytes).map_err(|e| {
+            ProofRefused::Parent(format!("the relationship leaf does not decode: {e:?}"))
+        })?;
+        let key = derive::relationship_key(&leaf.trader_genesis, &leaf.trader_device_id, vault_id);
+        if key != record.touched {
+            return Err(ProofRefused::Parent(
+                "the relationship leaf is not at the touched key".into(),
+            ));
+        }
+        parent.push((
+            key,
+            derive::vault_relationship_leaf_value(&leaf),
+            bytes.clone(),
+        ));
+    }
+    let tree = vault_tree_at(vault_id, &record.r_prev, &parent).map_err(|e| {
+        ProofRefused::Parent(format!("the leaves do not rebuild the parent root: {e}"))
+    })?;
+    if tree.state.generation.checked_add(1) != Some(record.generation) {
+        return Err(ProofRefused::Parent(
+            "the parent is not one generation below".into(),
+        ));
+    }
+    Ok(tree.state)
+}
+
+/// Check `bytes` as `vault_id`'s record, its chain starting at
+/// `genesis_root`, the root of the genesis this verifier accepted.
+pub fn verify_record(
+    bytes: &[u8],
+    vault_id: &D32,
+    genesis_root: &D32,
+) -> Result<ProvenVaultHead, ProofRefused> {
+    check_record(bytes)?.proven_from(vault_id, genesis_root)
 }
 
 /// Prove the generation `post` and return its record: the step's checks,
@@ -458,6 +778,7 @@ pub fn prove_step(
     if tree.tree.root() != *post.pre_root() || tree.state.generation != post.pre_generation() {
         return Err(ProveRefused::TreeNotAtTheParent);
     }
+    let parent_link = prev.map(|prev| (prev.r_prev, prev.attempt));
     let children = match prev {
         Some(prev) => {
             if prev.vault_id != *post.vault_id()
@@ -476,6 +797,20 @@ pub fn prove_step(
         None if post.pre_generation() == 0 => Vec::new(),
         None => return Err(ProveRefused::NotTheParent),
     };
+    prove_onto(children, parent_link, tree, post, attempt, witness)
+}
+
+/// The record of the generation `post`, its step folded onto `children`:
+/// the one proof before it, or none for a chain that starts at `post`'s
+/// parent.
+fn prove_onto(
+    children: Vec<(AggregateClaims, AggregateProof)>,
+    parent_link: Option<(D32, u64)>,
+    tree: &VaultTree,
+    post: &VaultPostState,
+    attempt: u64,
+    witness: &vault_step::reference::StepWitness,
+) -> Result<ProofRecord, ProveRefused> {
     static INIT: Once = Once::new();
     INIT.call_once(StableProver::init);
     let step = VaultStep {
@@ -492,11 +827,18 @@ pub fn prove_step(
         Some(&step),
     )
     .map_err(|e| ProveRefused::Prover(format!("{e:?}")))?;
+    let (touched, leaf) = post.relationship().ok_or(ProveRefused::NotAProvableStep)?;
+    let parent_state = tree
+        .state
+        .encode()
+        .map_err(|e| ProveRefused::Leaf(e.to_string()))?;
+    let parent_relationship = tree
+        .relationships
+        .get(touched)
+        .map(VaultRelationshipLeaf::encode);
     let mut after = tree.clone();
     after.state = post.state().clone();
-    if let Some((key, leaf)) = post.relationship() {
-        after.relationships.insert(*key, *leaf);
-    }
+    after.relationships.insert(*touched, *leaf);
     Ok(ProofRecord {
         vault_id: *post.vault_id(),
         generation: post.generation(),
@@ -506,7 +848,67 @@ pub fn prove_step(
         leaves: leaves_of(&after)?,
         claims: claims.to_bytes(),
         proof: proof.to_bytes(),
+        touched: *touched,
+        parent_state,
+        parent_relationship,
+        parent_link,
     })
+}
+
+/// Where a leg's proof starts from: the vault at the leg's parent root, as
+/// the trader holds it.
+#[derive(Debug, Clone)]
+pub enum LegParent {
+    /// The parent root is the vault's accepted genesis root: its tree there
+    /// ([`genesis_tree`]).
+    Genesis(Box<VaultTree>),
+    /// The parent root is the root of a record Core verified from the
+    /// accepted genesis.
+    Proven(Box<ProvenVaultHead>),
+}
+
+/// The proof record of each leg of an operation, in `P`'s leg order: what its
+/// exercise carries (`sofi::exercise`). Proven from the operation's own
+/// objects before anything of it is written, so a swap, a close or a release
+/// exists only with the proof of the generation it makes.
+///
+/// `parent` hands over the vault `(vault id, parent root)` names, as this
+/// device holds it; a leg whose parent it does not hold is not proven.
+pub fn prove_legs(
+    precommit: &super::wire::TraderPrecommitBody,
+    fulfillment: &super::wire::TraderFulfillmentBody,
+    preimage: &super::wire::SettlementPreimage,
+    evidence: &super::validation::Evidence,
+    parent: &dyn Fn(&D32, &D32) -> Option<LegParent>,
+) -> Result<Vec<Vec<u8>>, ProveRefused> {
+    let posts = super::validation::vault_post_states(precommit, fulfillment, preimage, evidence)
+        .map_err(|why| ProveRefused::Prover(format!("the operation does not fold: {why:?}")))?;
+    let mut steps = Vec::with_capacity(precommit.legs().len());
+    for leg in precommit.legs() {
+        let post = posts
+            .iter()
+            .find(|post| *post.vault_id() == leg.vault_id && *post.pre_root() == leg.parent_root)
+            .ok_or(ProveRefused::NotAProvableStep)?;
+        steps.push((
+            parent(&leg.vault_id, &leg.parent_root).ok_or(ProveRefused::NotTheParent)?,
+            post,
+        ));
+    }
+    // Each leg's step needs nothing another leg proves, but the prover
+    // already spreads one proof over every core: two legs proven at once
+    // took no less time on a phone and held about 400 MB more (2026-12-07,
+    // a two-hop trade on a Galaxy A16). So the legs are proven one after
+    // another, every leg's parent found before the first is proven.
+    steps
+        .iter()
+        .map(|(parent, post)| {
+            match parent {
+                LegParent::Genesis(tree) => prove_step(None, tree, post),
+                LegParent::Proven(head) => prove_step(Some(&**head), head.tree(), post),
+            }
+            .map(|record| record.encode())
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -539,19 +941,20 @@ mod tests {
         )
         .expect("the fixture's step proves");
         let post = vs::swap_vault_post(&w.state, w.fee_bps, &w.hop).expect("the fixture's swap");
-        let state = VaultStateLeaf {
-            owner_genesis: post.owner_genesis,
-            owner_device_id: post.owner_device_id,
-            create_position: post.create_position,
-            market_policy: post.market_policy,
-            fee_policy: post.fee_policy,
-            release_policy: post.release_policy,
-            storage_set_id: post.storage_set_id,
-            generation: post.generation,
-            reserve_a: post.reserve_a,
-            reserve_b: post.reserve_b,
-            status: post.status,
+        let leaf_of = |s: &vs::VaultStateLeaf| VaultStateLeaf {
+            owner_genesis: s.owner_genesis,
+            owner_device_id: s.owner_device_id,
+            create_position: s.create_position,
+            market_policy: s.market_policy,
+            fee_policy: s.fee_policy,
+            release_policy: s.release_policy,
+            storage_set_id: s.storage_set_id,
+            generation: s.generation,
+            reserve_a: s.reserve_a,
+            reserve_b: s.reserve_b,
+            status: s.status,
         };
+        let state = leaf_of(&post);
         let relationship = VaultRelationshipLeaf {
             trader_genesis: w.trader_genesis,
             trader_device_id: w.trader_device_id,
@@ -569,6 +972,12 @@ mod tests {
             ],
             claims: claims.to_bytes(),
             proof: proof.to_bytes(),
+            touched: derive::relationship_key(&w.trader_genesis, &w.trader_device_id, &w.vault_id),
+            parent_state: leaf_of(&w.state).encode().expect("the pre state encodes"),
+            // The fixture's first trade: the trader had no leaf before it.
+            parent_relationship: None,
+            // Its chain starts at its parent: no trade below it.
+            parent_link: None,
         };
         (record, f.r_prev)
     }
@@ -586,6 +995,43 @@ mod tests {
             (record.generation, record.root, record.r_prev)
         );
         assert_eq!(head.tree().tree.root(), record.root);
+        assert_eq!(
+            head.parent_state().generation + 1,
+            record.generation,
+            "the state the step was priced on, one generation below"
+        );
+        // The header the record is of: recomputed from its own fields, it is
+        // the one the proof's claims state.
+        let checked = check_record(&record.encode()).expect("the honest record");
+        assert_eq!(
+            checked.header().commitment(),
+            VaultHeader {
+                vault_id,
+                parent_root: record.r_prev,
+                root: record.root,
+                generation: record.generation,
+                cell_key: derive::successor_attempt_key(&vault_id, &record.r_prev, record.attempt),
+                settlement: *head.external_commitment(),
+            }
+            .commitment()
+        );
+        assert_eq!(*checked.chain_start(), start);
+        // Its chain starts at its parent: it extended no proof and names the
+        // root it starts at. A record whose claims name anything else there
+        // is refused.
+        assert_eq!(*checked.parent_commitment(), start);
+        let mut renamed = AggregateClaims::from_bytes(&record.claims).expect("the claims decode");
+        let chain = renamed.vault.expect("the record's chain");
+        renamed.vault = Some(aggregation::VaultChain {
+            parent: *checked.commitment(),
+            ..chain
+        });
+        let mut changed = record.clone();
+        changed.claims = renamed.to_bytes();
+        assert!(matches!(
+            check_record(&changed.encode()),
+            Err(ProofRefused::ClaimsDisagree(..))
+        ));
 
         let refused = |changed: &ProofRecord, start: &D32| {
             verify_record(&changed.encode(), &vault_id, start).expect_err("refused")
@@ -623,6 +1069,27 @@ mod tests {
         let mut changed = record.clone();
         changed.leaves.reverse();
         assert!(matches!(refused(&changed, &start), ProofRefused::Tree(..)));
+        // A parent state that is not the one at the parent root, a parent
+        // leaf where the tree held none, and a touched key that is no leaf.
+        let mut changed = record.clone();
+        let at = changed.parent_state.len() - 1;
+        changed.parent_state[at] ^= 1;
+        assert!(matches!(
+            refused(&changed, &start),
+            ProofRefused::Parent(..)
+        ));
+        let mut changed = record.clone();
+        changed.parent_relationship = Some(record.leaves[1].clone());
+        assert!(matches!(
+            refused(&changed, &start),
+            ProofRefused::Parent(..)
+        ));
+        let mut changed = record.clone();
+        changed.touched[0] ^= 1;
+        assert!(matches!(
+            refused(&changed, &start),
+            ProofRefused::Parent(..)
+        ));
         // Another vault's record.
         assert_eq!(
             verify_record(&record.encode(), &[0xAB; 32], &start).expect_err("refused"),
@@ -644,6 +1111,126 @@ mod tests {
         ));
     }
 
+    /// Measurement, not a check: the proof's and the claims' bytes at each
+    /// of eight consecutive steps of one vault, each folded onto the one
+    /// before, with the time each took to prove and to verify here. What a
+    /// trade that carries its record adds to its bytes at any generation.
+    #[test]
+    fn recursive_step_sizes() {
+        static INIT: Once = Once::new();
+        INIT.call_once(StableProver::init);
+        let steps = vault_step::fixture::chain(11, 8);
+        let mut child: Vec<(AggregateClaims, AggregateProof)> = Vec::new();
+        for (i, f) in steps.iter().enumerate() {
+            let t = std::time::Instant::now();
+            let (claims, proof, _) = aggregation::aggregate_with_vault::<StableProver>(
+                &child,
+                Vec::new(),
+                Vec::new(),
+                None,
+                OutputClaims::All,
+                LOG_INV_RATE,
+                Some(&VaultStep {
+                    witness: f.witness.clone(),
+                    r_prev: f.r_prev,
+                }),
+            )
+            .expect("the chain's step proves");
+            let prove_ms = t.elapsed().as_millis();
+            let t = std::time::Instant::now();
+            assert!(proof.verify(&claims), "step {i} verifies");
+            let verify_ms = t.elapsed().as_millis();
+            println!(
+                "STEP-SIZE step={} proof_bytes={} claims_bytes={} prove_ms={prove_ms} verify_ms={verify_ms}",
+                i + 1,
+                proof.to_bytes().len(),
+                claims.to_bytes().len(),
+            );
+            child = vec![(claims, proof)];
+        }
+    }
+
+    /// One fixture step proven onto `child`, the proof it extends (none for
+    /// the step its chain starts at).
+    fn stepped(
+        child: &[(AggregateClaims, AggregateProof)],
+        f: &vault_step::fixture::Fixture,
+    ) -> (AggregateClaims, AggregateProof) {
+        static INIT: Once = Once::new();
+        INIT.call_once(StableProver::init);
+        let (claims, proof, _) = aggregation::aggregate_with_vault::<StableProver>(
+            child,
+            Vec::new(),
+            Vec::new(),
+            None,
+            OutputClaims::All,
+            LOG_INV_RATE,
+            Some(&VaultStep {
+                witness: f.witness.clone(),
+                r_prev: f.r_prev,
+            }),
+        )
+        .expect("the chain's step proves");
+        (claims, proof)
+    }
+
+    /// Each step's claims name the exact proof the step extended: the
+    /// commitment computed from that proof and its claims, not from its
+    /// roots. The step its chain starts at names the root it starts at. The
+    /// claims with any other parent do not verify: another byte, the
+    /// commitment of the proof two below, or the commitment of a valid proof
+    /// of another vault's chain.
+    #[test]
+    fn a_step_names_the_exact_proof_it_extended_and_no_other_verifies() {
+        let steps = vault_step::fixture::chain(11, 3);
+        let mut nodes: Vec<(AggregateClaims, AggregateProof)> = Vec::new();
+        for f in &steps {
+            let child: Vec<_> = nodes.last().cloned().into_iter().collect();
+            nodes.push(stepped(&child, f));
+        }
+        let other = vault_step::fixture::chain(12, 1);
+        let (other_claims, other_proof) = stepped(&[], &other[0]);
+        let other_commitment = other_proof.commitment(&other_claims);
+        let commitments: Vec<D32> = nodes
+            .iter()
+            .map(|(claims, proof)| proof.commitment(claims))
+            .collect();
+        for (i, (claims, proof)) in nodes.iter().enumerate() {
+            let chain = claims.vault.expect("the step's chain");
+            let extended = match i.checked_sub(1) {
+                Some(below) => commitments[below],
+                None => steps[0].r_prev,
+            };
+            assert_eq!(chain.parent, extended, "step {i} names what it extended");
+            assert!(proof.verify(claims), "step {i} verifies");
+            let renamed = |parent: D32| {
+                let mut claims = claims.clone();
+                claims.vault = Some(aggregation::VaultChain { parent, ..chain });
+                claims
+            };
+            let mut flipped = chain.parent;
+            flipped[9] ^= 1;
+            assert!(
+                !proof.verify(&renamed(flipped)),
+                "step {i}: a changed parent"
+            );
+            assert!(
+                !proof.verify(&renamed(other_commitment)),
+                "step {i}: another chain's proof as the parent"
+            );
+            if let Some(two_below) = i.checked_sub(2) {
+                assert!(
+                    !proof.verify(&renamed(commitments[two_below])),
+                    "step {i}: a stale proof as the parent"
+                );
+            }
+        }
+        // Two proofs of one chain never share a commitment: a commitment
+        // names one proof.
+        assert_ne!(commitments[0], commitments[1]);
+        assert_ne!(commitments[1], commitments[2]);
+    }
+
     /// A record's bytes decode to the record they encode, and a forged leaf
     /// count allocates nothing.
     #[test]
@@ -657,6 +1244,10 @@ mod tests {
             leaves: vec![vec![4; 10], vec![5; 20]],
             claims: vec![6; 7],
             proof: vec![7; 9],
+            touched: [8; 32],
+            parent_state: vec![9; 11],
+            parent_relationship: Some(vec![10; 5]),
+            parent_link: Some(([11; 32], 2)),
         };
         assert_eq!(ProofRecord::decode(&record.encode()), Ok(record.clone()));
         let mut bytes = record.encode();

@@ -776,12 +776,13 @@ async fn a_withdraw_before_the_start_voids_the_match_and_refunds_both() {
 }
 
 /// Audit SA-24, SoFi Amendment S22: a Release of a computed vault that names
-/// another cell than the vault's `K_match` is Invalid, so the key it lands
-/// at first is skipped, not held: no verdict ever holds at the cell it
-/// names for that vault. B, set up with A's vault, writes a Release of it
-/// on `b-wins` naming the match's start cell at the vault's first key after
-/// A voided the match. A's walk skips that key, and A collects its stake at
-/// the next one.
+/// another cell than the vault's `K_match` is Invalid, so it holds no key:
+/// no verdict ever holds at the cell it names for that vault. B, set up with
+/// A's vault, drafts a Release of it on `b-wins` naming the match's start
+/// cell after A voided the match. The vault step refuses to prove it for
+/// that one defect (SoFi Amendment S39: every operation carries its leg's
+/// record), so its exercise is nothing and B writes nothing; the vault's
+/// first key stays open, and A collects its stake there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_release_naming_another_cell_than_the_match_cell_holds_no_key() {
@@ -867,9 +868,6 @@ async fn a_release_naming_another_cell_than_the_match_cell_holds_no_key() {
     .expect("a release draft");
     let precommit = draft.precommit().clone();
     let preimage = draft.preimage().clone();
-    let precommit_signature =
-        crate::sdk::sofi_flow::sign(&derive::precommit_signing_digest(&precommit))
-            .expect("B signs P");
     let shadows: Vec<D32> = derive::canonical_legs(&preimage)
         .expect("the legs P(E) derives")
         .iter()
@@ -905,7 +903,6 @@ async fn a_release_naming_another_cell_than_the_match_cell_holds_no_key() {
     own.extend(draft.carried());
     let objects = ExerciseObjects {
         precommit: &precommit,
-        precommit_signature: &precommit_signature,
         preimage: &preimage,
         fulfillment: &fulfillment,
         fulfillment_signature: &fulfillment_signature,
@@ -918,25 +915,7 @@ async fn a_release_naming_another_cell_than_the_match_cell_holds_no_key() {
         Acquired::Complete(evidence) => evidence,
         Acquired::Exhausted(_) => panic!("B's objects are in hand, so none is missing"),
     };
-    let claim = {
-        let (pk, sk) = crate::sdk::signing_authority::current_keypair().expect("B's AK");
-        dsm::sofi::signature::sign_resolution_claim(
-            derive::resolution_claim(&precommit, &fulfillment),
-            fulfillment.signature_alg(),
-            &pk,
-            att_a,
-            &sk,
-        )
-        .expect("B signs its own C_q")
-        .encode()
-    };
-    let exercise = dsm::sofi::exercise::exercise_from_objects(&objects, &claim, &evidence)
-        .expect("B's exercise");
-    let recognized = dsm::sofi::exercise::recognize_exercise(&exercise.encode())
-        .expect("one operation's exercise");
-    // Nothing in its own bytes refutes it; the cell it names is its one
-    // defect, and RouteValidation names it.
-    assert_eq!(dsm::sofi::facts::refuted_in_hand(&recognized), None);
+    // The cell it names is its one defect, and RouteValidation names it.
     let route_evidence = match verifier
         .acquire_evidence(&precommit, &preimage, &own)
         .expect("acquire")
@@ -948,29 +927,25 @@ async fn a_release_naming_another_cell_than_the_match_cell_holds_no_key() {
         dsm::sofi::validation::validate(&precommit, &preimage, &route_evidence),
         Err(Refusal::Invalid(Invalid::VerdictCellIsNotTheTerms))
     );
-    let written = crate::sdk::sofi_exercise::write_exercise(&set, &exercise, &recognized)
-        .await
-        .expect("any party may write an exercise");
+    // A release changes the vault's authenticated state, so it exists only
+    // with the record of the generation it makes, and the vault step refuses
+    // that record for the same defect.
+    match crate::sdk::sofi_advance::leg_records(&verifier, &objects) {
+        Err(e) => assert!(
+            e.to_string().contains("VerdictCellIsNotTheTerms"),
+            "refused for another reason: {e}"
+        ),
+        Ok(_) => panic!("B's release naming another cell was proven"),
+    }
+    // Without its record the exercise is no exercise: it names no key.
+    let unproven = dsm::sofi::exercise::exercise_from_objects(&objects, &evidence, Vec::new())
+        .expect("the exercise's bytes");
     assert!(
-        written
-            .iter()
-            .all(|leg| leg.leader == crate::sdk::route_seats::AtLeader::Link),
-        "{written:?}"
-    );
-    let held = verifier
-        .read_attempt_cell(&a.vault_id, &vault.root, 0)
-        .expect("read")
-        .expect("decided");
-    assert_eq!(
-        held.fact(),
-        dsm::route_chain::CellFact::Held {
-            id: *recognized.external_commitment(),
-            state: dsm::route_chain::ChainState::Final,
-        },
-        "B's release holds the vault's first key, final"
+        dsm::sofi::exercise::recognize_exercise(&unproven.encode()).is_none(),
+        "an exercise carrying no record of its leg is recognized"
     );
 
-    // A's walk skips that key: the release can never realize.
+    // The vault's first key is open: the release holds nothing.
     p.a.enter();
     let standing_a = crate::sdk::sofi_flow::standing(&p.a.router().core_sdk).expect("A's standing");
     let ctx_a = standing_a
@@ -985,9 +960,9 @@ async fn a_release_naming_another_cell_than_the_match_cell_holds_no_key() {
         .walk_parent(&chains, &a.vault_id, &vault.root, 0, WALK_BUDGET)
         .expect("the walk");
     assert_eq!(walked.not_established, None);
-    assert_eq!(walked.outcome, WalkOutcome::Unresolved { attempt: 1 });
+    assert_eq!(walked.outcome, WalkOutcome::Unresolved { attempt: 0 });
 
-    // And A takes its stake back at the next key.
+    // And A takes its stake back at that key.
     collect(&p.a, &a.vault_id).await;
     assert_eq!(balance(&p.a, &era()), a_start);
 }

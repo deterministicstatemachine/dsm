@@ -14,13 +14,19 @@ use std::time::Duration;
 use dsm_storage_node::db;
 use prost::Message;
 
+
+/// The append check a member runs (`dsm::owned_cell::admit_cell_append`).
+fn admit(ns: &[u8], key: &[u8; 32], last: Option<&[u8]>, value: &[u8]) -> Result<(), String> {
+    dsm::owned_cell::admit_cell_append(ns, key, last, value).map_err(|why| why.to_string())
+}
+
 const NS: &[u8] = b"DSM/proof-tree-builds";
 const MEMBER: &[u8] = b"dsm-node-proofs";
 
 /// A store holding one cell at `key`, committed by cycle 1.
 async fn one_committed_cell(store: &str, key: [u8; 32]) -> Arc<db::DBPool> {
     let pool = common::fresh_store(store).await;
-    common::ok_or_panic(db::put_cell(&pool, NS, &key, b"held").await, "put");
+    common::ok_or_panic(db::put_cell(&pool, NS, &key, b"held", &admit).await, "put");
     let closed = common::ok_or_panic(
         db::close_cycle(&pool, &db::CommittedCells::default(), MEMBER).await,
         "close",

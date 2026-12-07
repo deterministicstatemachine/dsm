@@ -121,6 +121,24 @@ impl StateMachine {
         ds.advance(rel_key, counterparty_devid, operation, deltas, offline)
     }
 
+    /// The successor an admitted payment staged, installed once its
+    /// admission is final: see
+    /// [`crate::types::device_state::RealizedHead::install_admitted_candidate`].
+    /// Pure, as [`Self::prepare_advance_relationship`] is: the caller persists
+    /// the outcome, then commits it.
+    pub fn install_admitted_candidate(
+        &self,
+        registered: &crate::economic::register::RegisteredEconomicRoot,
+        successor: &crate::economic::successor_evidence::VerifiedDsmSuccessor,
+        candidate: &crate::types::device_state::RelationshipChainState,
+        deltas: &[crate::types::device_state::BalanceDelta],
+    ) -> Result<crate::types::device_state::AdvanceOutcome, DsmError> {
+        self.device_state
+            .as_ref()
+            .ok_or_else(|| DsmError::state_machine("install: no device head"))?
+            .install_admitted_candidate(registered, successor, candidate, deltas)
+    }
+
     /// Install a previously prepared AdvanceOutcome as the new device head.
     ///
     /// Pairs with `prepare_advance_relationship`. After this returns the

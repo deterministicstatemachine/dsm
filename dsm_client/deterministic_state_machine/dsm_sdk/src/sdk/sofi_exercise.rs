@@ -52,10 +52,171 @@ pub(crate) fn attempt_cell(
         .map_err(|e| err("attempt cell", format!("{e:?}")))
 }
 
+/// Point each of the operation's vaults' header cells at the operation
+/// `bytes` are, a swap, a close or a release: the address a reader finds a
+/// vault's newest state and proof at, and checks by the proof the operation
+/// carries. DSM settles the operation once, at its own keys; the header only
+/// points at it, so the pointer is put at the header cell's leader alone and
+/// nothing is read back. The leader keeps only an operation whose proof
+/// extends its last entry (SoFi Amendment S41), so an older operation never
+/// displaces a newer one there, whoever writes it, and the pointer is put
+/// without reading the leader first (SoFi Amendment S42). Only a put the
+/// leader did not take is followed by a read of its last entry: one already
+/// pointing at this generation of the vault or a newer one makes the
+/// pointer moot. The vaults whose header leader did not answer. The trader
+/// writes each owed pointer on its own ([`publish_owed_headers`]); this is
+/// every vault of one operation at once.
+#[cfg(test)]
+pub(crate) async fn write_headers(
+    set: &StorageSet,
+    recognized: &RecognizedExercise,
+    bytes: &[u8],
+) -> Result<Vec<D32>, DsmError> {
+    // Each vault's header is its own cell on its own route: all at once.
+    let pointed = futures::future::try_join_all(
+        recognized
+            .records()
+            .iter()
+            .map(|record| write_header(set, recognized, &record.header().vault_id, bytes)),
+    )
+    .await?;
+    Ok(recognized
+        .records()
+        .iter()
+        .zip(pointed)
+        .filter(|(_, header)| *header == Header::Owed)
+        .map(|(record, _)| record.header().vault_id)
+        .collect())
+}
+
+/// Where one vault's header stands after its pointer was put.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Header {
+    /// It points at the operation, or at a newer generation of the vault.
+    Points,
+    /// Its leader did not answer, or holds an older generation: still owed.
+    Owed,
+}
+
+/// [`write_headers`] for one of the operation's vaults, `vault_id`.
+async fn write_header(
+    set: &StorageSet,
+    recognized: &RecognizedExercise,
+    vault_id: &D32,
+    bytes: &[u8],
+) -> Result<Header, DsmError> {
+    let Some(record) = recognized
+        .records()
+        .iter()
+        .find(|record| record.header().vault_id == *vault_id)
+    else {
+        return Err(err("header", "the operation names no record of this vault"));
+    };
+    let generation = record.header().generation;
+    let members = crate::sdk::storage_set::as_ccb_members(set)?;
+    let seats = crate::sdk::route_seats::NodeSeats::new(set)?;
+    let cell =
+        dsm::sofi::exercise::HeaderCell::new(vault_id, record.chain_start(), &members, &set.id())
+            .map_err(|e| err("header cell", format!("{e:?}")))?;
+    if crate::sdk::route_seats::put_at_leader(set, cell.routed(), bytes).await? == AtLeader::Link {
+        return Ok(Header::Points);
+    }
+    // Not taken: refused as no extension of the leader's last entry, or
+    // not answered. Its last entry says which.
+    let Some(newest) = crate::sdk::route_seats::leader_entries(
+        &seats,
+        cell.routed(),
+        1,
+        &|entry: &[u8]| cell.operation(entry),
+    )
+    .await
+    else {
+        return Ok(Header::Owed);
+    };
+    let pointed = newest
+        .iter()
+        .flat_map(|operation| operation.records())
+        .filter(|held| held.header().vault_id == *vault_id)
+        .map(|held| held.header().generation)
+        .max();
+    Ok(match pointed {
+        Some(pointed) if pointed >= generation => Header::Points,
+        _ => Header::Owed,
+    })
+}
+
+/// Publish the header pointers this trader owes, each retried on its own:
+/// the operations they point at are settled and recorded already, so only
+/// the publication is asked again. A pointer the header's leader took, or
+/// one a newer generation there makes moot, is no longer owed. Each owed
+/// pointer is its own vault's header, written once; the vaults are written
+/// at once, and one vault's generations in order, since its leader keeps
+/// only an entry that extends its last.
+pub(crate) async fn publish_owed_headers(set: &StorageSet) -> Result<(), DsmError> {
+    let owed = crate::storage::client_db::sofi_vault_head::owed_headers()
+        .map_err(|e| err("owed headers", e))?;
+    let mut by_vault: std::collections::BTreeMap<D32, Vec<(u64, Vec<u8>)>> =
+        std::collections::BTreeMap::new();
+    for (vault_id, generation, operation) in owed {
+        by_vault
+            .entry(vault_id)
+            .or_default()
+            .push((generation, operation));
+    }
+    futures::future::try_join_all(by_vault.into_iter().map(|(vault_id, generations)| async move {
+        for (generation, operation) in generations {
+            let Some(recognized) = dsm::sofi::exercise::recognize_exercise(&operation) else {
+                return Err(err("owed header", "an owed operation that does not recognize"));
+            };
+            if write_header(set, &recognized, &vault_id, &operation).await? == Header::Owed {
+                log::info!(
+                    "[sofi header] vault generation {generation}: the header leader did not \
+                     answer; still owed"
+                );
+                continue;
+            }
+            crate::storage::client_db::sofi_vault_head::header_paid(&vault_id, generation)
+                .map_err(|e| err("owed headers", e))?;
+        }
+        Ok::<_, DsmError>(())
+    }))
+    .await?;
+    Ok(())
+}
+
+/// The leg writes `legs` of the operation `bytes` are, with its vaults'
+/// header cells pointed at it once every leg's key holds it at its leader:
+/// what a relay carrying another trader's exercise does, the trader having
+/// stopped before it published. The header is discovery only (SoFi
+/// Amendment S41): the pointers are owed here like the trader's own and
+/// published by [`publish_owed_headers`], so a header leader that does not
+/// answer leaves them owed, changes nothing of the legs, and never makes
+/// the relay carry the settlement again.
+pub(crate) async fn with_headers(
+    set: &StorageSet,
+    recognized: &RecognizedExercise,
+    bytes: &[u8],
+    legs: Vec<LegWrite>,
+) -> Result<Vec<LegWrite>, DsmError> {
+    if legs.iter().all(|leg| leg.leader == AtLeader::Link) {
+        for record in recognized.records() {
+            crate::storage::client_db::sofi_vault_head::owe_header(
+                &record.header().vault_id,
+                record.header().generation,
+                bytes,
+            )
+            .map_err(|e| err("owed header", e))?;
+        }
+        publish_owed_headers(set).await?;
+    }
+    Ok(legs)
+}
+
 /// Write `exercise` to every successor key its `F` names — `K^(a_j)` of
 /// `v_j` at the parent `R_j` its `P` names — along each cell's route,
-/// continuing an earlier write of the same bytes. The bytes are the same at
-/// every seat. Each leg's key is its own vault's cell on its own route, so
+/// continuing an earlier write of the same bytes. The trader points its
+/// vaults' header cells at it once it has settled ([`write_headers`]). The
+/// bytes are the same at every seat. Each leg's key is its own vault's cell on its own route, so
 /// the legs are written at once, and reported in the order `F` names them.
 pub async fn write_exercise(
     set: &StorageSet,
@@ -64,11 +225,10 @@ pub async fn write_exercise(
 ) -> Result<Vec<LegWrite>, DsmError> {
     let bytes = exercise.encode();
     let bytes = &bytes;
-    futures::future::try_join_all(recognized.fulfillment().body.attempts().iter().map(
+    let legs = futures::future::try_join_all(recognized.fulfillment().body.attempts().iter().map(
         |attempt| async move {
             let leg = recognized
                 .precommit()
-                .body
                 .legs()
                 .iter()
                 .find(|l| l.vault_id == attempt.vault_id)
@@ -84,5 +244,6 @@ pub async fn write_exercise(
             })
         },
     ))
-    .await
+    .await?;
+    Ok(legs)
 }

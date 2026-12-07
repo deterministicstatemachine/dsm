@@ -571,7 +571,7 @@ impl Evidence {
     /// A state the verifier has not fetched is Incomplete. A key it HAS
     /// fetched and found empty, or holding another leaf class, is Invalid:
     /// that is an observation about the vault, not a gap in what is held.
-    fn vault_state(&self, vault_id: &D32) -> Result<VaultStateLeaf, Refusal> {
+    pub(crate) fn vault_state(&self, vault_id: &D32) -> Result<VaultStateLeaf, Refusal> {
         let key = derive::vault_state_key(vault_id);
         match self.vault_leaf(vault_id, &key)? {
             VaultLeafPre::State(s) => Ok(s.clone()),
@@ -1151,12 +1151,13 @@ pub(crate) fn route_validation_short_of_lineage(
     }
 }
 
-/// The vault step's witness of one vault's swap generation (owner ruling
-/// 2026-11-22), from what `vault_post_states` already took. A close or a
-/// release retires the vault, so it is always the vault's last step: a reader
-/// judges it as the one step after the newest proof, and it carries no
-/// witness. `None` too unless the vault core writes exactly the state leaf
-/// and the trader's relationship leaf, the one shape the vault step proves.
+/// The vault step's witness of one vault's generation, from what
+/// `vault_post_states` already took: a swap's, a close's or a release's.
+/// Each changes the vault's authenticated state, so each is a step of the
+/// vault's recursive proof (owner, 2026-12-05: "If either modifies
+/// authenticated DLV state, it must advance the recursive proof."). `None`
+/// unless the vault core writes exactly the state leaf and the trader's
+/// relationship leaf, the one shape the vault step proves.
 fn step_witness(
     core: &DlvCore,
     pre_state: &VaultStateLeaf,
@@ -1168,29 +1169,85 @@ fn step_witness(
 ) -> Result<Option<vault_step::reference::StepWitness>, Refusal> {
     use vault_step::reference as vs;
     let vault_id = *core.vault_id();
-    let (SettlementBody::Swap { hops, .. }, BundleStep::Vault { attempt, .. }) = (settlement, step)
-    else {
+    let BundleStep::Vault { attempt, .. } = step else {
         return Ok(None);
     };
     let state_key = derive::vault_state_key(&vault_id);
     let rel_key =
         derive::relationship_key(core.trader_genesis(), core.trader_device_id(), &vault_id);
-    let (Some(state_entry), Some(rel_entry), Some(relationship_base), Some(hop)) = (
+    let (Some(state_entry), Some(rel_entry), Some(relationship_base)) = (
         entries.iter().find(|entry| entry.key == state_key),
         entries.iter().find(|entry| entry.key == rel_key),
         core.entries().iter().find_map(|entry| match entry {
             CoreEntry::Relationship { base, .. } => Some(*base),
             _ => None,
         }),
-        hops.iter().find(|hop| hop.vault_id == vault_id),
     ) else {
         return Ok(None);
     };
     if entries.len() != 2 {
         return Ok(None);
     }
-    let policies = Policies::resolve(evidence, pre_state)?;
-    let (token_a, token_b) = (*policies.market.token_a(), *policies.market.token_b());
+    let (token_a, token_b, fee_bps, hop, kind) = match settlement {
+        SettlementBody::Swap { hops, .. } => {
+            let Some(hop) = hops.iter().find(|hop| hop.vault_id == vault_id) else {
+                return Ok(None);
+            };
+            let policies = Policies::resolve(evidence, pre_state)?;
+            let (token_a, token_b) = (*policies.market.token_a(), *policies.market.token_b());
+            (
+                token_a,
+                token_b,
+                policies.fee.fee_bps(),
+                vs::Hop {
+                    in_is_a: hop.token_in == token_a,
+                    amount_in: hop.amount_in,
+                    amount_out: hop.amount_out,
+                },
+                vs::Kind::Swap,
+            )
+        }
+        SettlementBody::Close { .. } => {
+            let policies = Policies::resolve(evidence, pre_state)?;
+            (
+                *policies.market.token_a(),
+                *policies.market.token_b(),
+                policies.fee.fee_bps(),
+                vs::Hop::none(),
+                vs::Kind::Close,
+            )
+        }
+        SettlementBody::Release {
+            verdict_cell,
+            outcome,
+            ..
+        } => {
+            let terms = evidence.terms_bytes(&pre_state.market_policy)?.to_vec();
+            // An escrow vault names no market pair and no fee. The step
+            // takes a strictly ordered pair of 32-byte values all the same
+            // and reads nothing of a release from it: the owner's two
+            // coordinates, in order.
+            let (low, high) = if pre_state.owner_genesis < pre_state.owner_device_id {
+                (pre_state.owner_genesis, pre_state.owner_device_id)
+            } else {
+                (pre_state.owner_device_id, pre_state.owner_genesis)
+            };
+            if low == high {
+                return Ok(None);
+            }
+            (
+                low,
+                high,
+                0,
+                vs::Hop::none(),
+                vs::Kind::Release(vs::Release {
+                    terms,
+                    verdict_cell: *verdict_cell,
+                    outcome: outcome.clone(),
+                }),
+            )
+        }
+    };
     Ok(Some(vs::StepWitness {
         vault_id,
         state: vs::VaultStateLeaf {
@@ -1208,13 +1265,9 @@ fn step_witness(
         },
         token_a,
         token_b,
-        fee_bps: policies.fee.fee_bps(),
-        hop: vs::Hop {
-            in_is_a: hop.token_in == token_a,
-            amount_in: hop.amount_in,
-            amount_out: hop.amount_out,
-        },
-        kind: vs::Kind::Swap,
+        fee_bps,
+        hop,
+        kind,
         trader_genesis: *core.trader_genesis(),
         trader_device_id: *core.trader_device_id(),
         relationship_base,
@@ -2890,23 +2943,90 @@ pub(crate) mod fixtures {
     /// this and [`trader_keys`], as a genesis derives one (DSM Amendment A10).
     pub(crate) const TRADER_ATT_A: D32 = [0xA7; 32];
 
+    /// `F` and `P` as `K_root(q)` holds them (SoFi Amendment S40): `F`
+    /// signed under `sk`, the one signature of the trade.
+    pub(crate) fn held_claim_under(
+        p: &crate::sofi::wire::TraderPrecommitBody,
+        f: &crate::sofi::wire::TraderFulfillmentBody,
+        sk: &[u8],
+    ) -> Vec<u8> {
+        let signature = crate::crypto::sphincs::sphincs_sign(
+            sk,
+            &crate::sofi::derive::fulfillment_signing_digest(f),
+        )
+        .expect("the fixture signs F");
+        let f_bytes = crate::sofi::publication::Publication::Fulfillment {
+            body: f,
+            signature: &signature,
+        }
+        .object_bytes()
+        .expect("F encodes");
+        crate::sofi::wire::AuthorizedSofiResolutionClaim::new(f_bytes, p.encode())
+            .expect("F and P fit the cell")
+            .encode()
+    }
+
+    /// `F` and `P` as `K_root(q)` holds them, `F` signed by the fixture
+    /// trader.
+    pub(crate) fn held_claim(
+        p: &crate::sofi::wire::TraderPrecommitBody,
+        f: &crate::sofi::wire::TraderFulfillmentBody,
+    ) -> Vec<u8> {
+        held_claim_under(p, f, &trader_keys().1)
+    }
+
+    /// A position `position` of trader `(G, dev())` settled conditionally:
+    /// its `P` at `position - 1`, committing `pk`, with the given roots, and
+    /// the `F` at `position` naming it under `pk` and [`TRADER_ATT_A`].
+    pub(crate) fn conditional_position(
+        position: u64,
+        realize_root: D32,
+        void_root: D32,
+        pk: &[u8],
+    ) -> (
+        crate::sofi::wire::TraderPrecommitBody,
+        crate::sofi::wire::TraderFulfillmentBody,
+    ) {
+        let vault = [0x33; 32];
+        let p = crate::sofi::wire::TraderPrecommitBody::new(
+            G,
+            dev(),
+            position - 1,
+            crate::sofi::wire::ParentClaimRef::SingleRoot {
+                claim_ref: [0x30; 32],
+            },
+            [0x36; 32],
+            vec![crate::sofi::wire::PrecommitLeg {
+                vault_id: vault,
+                parent_root: [0x37; 32],
+                setup_ref: [0x38; 32],
+            }],
+            realize_root,
+            void_root,
+            [0x39; 32],
+            SIG_ALG,
+            pk,
+        )
+        .expect("the parent precommit");
+        let f = crate::sofi::wire::TraderFulfillmentBody::new(
+            crate::sofi::derive::precommit_id(&p),
+            vec![[0x32; 32]],
+            vec![crate::sofi::wire::AttemptEntry {
+                vault_id: vault,
+                attempt: 0,
+            }],
+            position,
+            SIG_ALG,
+            pk,
+            TRADER_ATT_A,
+        )
+        .expect("the parent fulfillment");
+        (p, f)
+    }
+
     /// The fixture trader's device id, `derive_devid(AK, AttA)` over
     /// [`trader_keys`] and [`TRADER_ATT_A`]: every claim the fixture trader
     /// signs names its own cells.
-    /// `claim` as `K_root(q)` holds it: signed by the fixture trader under its
-    /// key and [`TRADER_ATT_A`] (SoFi Amendment S20).
-    pub(crate) fn signed_c_q(claim: crate::sofi::wire::SofiResolutionClaim) -> Vec<u8> {
-        crate::sofi::signature::sign_resolution_claim(
-            claim,
-            SIG_ALG,
-            &trader_keys().0,
-            TRADER_ATT_A,
-            &trader_keys().1,
-        )
-        .expect("the fixture trader signs its own C_q")
-        .encode()
-    }
-
     pub(crate) fn dev() -> D32 {
         static DEV: std::sync::OnceLock<D32> = std::sync::OnceLock::new();
         *DEV.get_or_init(|| {
@@ -3121,7 +3241,7 @@ pub(crate) mod fixtures {
             fee_policy: policy_addr(crate::ccb::class::FEE_POLICY, &fee.encode()),
             release_policy: policy_addr(crate::ccb::class::RELEASE_POLICY, &release.encode()),
             storage_set_id: token(0x77),
-            generation: 3,
+            generation: 0,
             reserve_a,
             reserve_b,
             status,

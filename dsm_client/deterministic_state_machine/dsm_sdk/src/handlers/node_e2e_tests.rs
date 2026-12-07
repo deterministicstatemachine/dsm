@@ -23,8 +23,8 @@ use dsm::sofi::resolution::WalkOutcome;
 use dsm::sofi::storage::Resolved;
 use dsm::sofi::resolve::WALK_BUDGET;
 use dsm::sofi::wire::{
-    AttemptEntry, DlvPolicyFulfillmentBody, PrecommitLeg, SignedSofiResolutionClaim, SofiExercise,
-    TraderFulfillmentBody, TraderPrecommitBody,
+    AttemptEntry, DlvPolicyFulfillmentBody, PrecommitLeg, SofiExercise, TraderFulfillmentBody,
+    TraderPrecommitBody,
 };
 use dsm::types::proto as generated;
 use generated::envelope::Payload;
@@ -1033,6 +1033,43 @@ pub(super) fn member_name(member: &[u8]) -> String {
     String::from_utf8(member.to_vec()).expect("member ids are UTF-8")
 }
 
+/// The values every seat of `cell`'s route past its leader holds there, as
+/// each seat's entries decode: what a writer carried past the leader.
+pub(super) async fn values_past_the_leader(
+    set: &crate::sdk::storage_set::StorageSet,
+    cell: &dsm::route_chain::RoutedCell,
+) -> Vec<Vec<u8>> {
+    let client = SetClient::new(set).expect("a client of the set");
+    let held = client.held_at(cell.namespace(), cell.key()).await;
+    client
+        .members()
+        .iter()
+        .zip(held)
+        .filter(|(member, _)| member.member_id().as_bytes() != cell.route().leader())
+        .flat_map(|(member, values)| match values {
+            Some(values) => values,
+            None => panic!("member {} did not answer", member.member_id()),
+        })
+        .filter_map(|bytes| RouteEntry::decode(&bytes))
+        .map(|entry| entry.value)
+        .collect()
+}
+
+/// What a leader that runs no check serves: `value` kept as `cell`'s
+/// position-0 copy all the same. Nodes are untrusted, so what a key holds is
+/// Core's to decide from the bytes alone, whatever a member admits.
+async fn plant_at_leader(p: &Pair, cell: &dsm::route_chain::RoutedCell, value: &[u8]) {
+    let entry = dsm::route_chain::leader_copy(cell, value);
+    p.nodes
+        .plant_cell(
+            &member_name(cell.route().leader()),
+            &entry.namespace,
+            &entry.key,
+            &entry.encode(),
+        )
+        .await;
+}
+
 /// The head and the admitted economic root of `d` agree about what it holds
 /// of each token.
 pub(super) fn head_agrees_with_admitted_root(d: &TestDevice, tokens: &[[u8; 32]]) {
@@ -1211,15 +1248,10 @@ async fn a_fulfillment_prepared_and_published_is_completed_never_signed_again() 
             amount_in: 10,
             min_amount_out: 1,
         };
-        // As `trade` does: the earlier trade's record is published first
-        // (SoFi Amendment S36).
-        crate::sdk::sofi_flow::wait_for_owed(core, &set)
-            .await
-            .expect("the earlier trade's record is published");
         let draft = draft_trade(core, &set, &intent, &standing, &verifying.verifier())
             .await
             .expect("a draft");
-        let Prepared::Published(prepared) = prepare_fulfillment(
+        let Prepared::Published(prepared, _) = prepare_fulfillment(
             &set,
             &verifying,
             draft,
@@ -1322,14 +1354,18 @@ async fn a_key_whose_fulfillment_can_never_register_is_skipped_without_its_evide
         registration.registration()
     );
 
-    // The walk below judges the key afresh: nothing an earlier walk of this
-    // process judged stands in for it.
+    // The walk below runs cold: no judgement, no kept read and no read of
+    // this context stands in for anything it needs. Only what the skip
+    // itself stands on is read.
     crate::sdk::sofi_reads::forget_judgements();
+    crate::sdk::final_reads::forget_everything();
     for node in &p.nodes.nodes {
         node.forget_requests();
     }
     let chains = BTreeMap::from([(m.vault_id, chain)]);
-    let walked = verifier
+    let cold = VerifierContext::new(&set, Some(own), parents.as_ref()).expect("a cold verifier");
+    let walked = cold
+        .verifier()
         .walk_parent(&chains, &m.vault_id, &r0, 0, WALK_BUDGET)
         .expect("the walk");
     assert_eq!(walked.outcome, WalkOutcome::Unresolved { attempt: 1 });
@@ -1352,12 +1388,9 @@ async fn a_key_whose_fulfillment_can_never_register_is_skipped_without_its_evide
         *pair.root().routed().key(),
     ]
     .map(|key| format!("GET /api/v2/cell/{}", path(&key)));
-    let precommit = Publication::Precommit {
-        body: &exercise.precommit().body,
-        signature: &exercise.precommit().signature,
-    }
-    .address()
-    .expect("P's address");
+    let precommit = Publication::Precommit(exercise.precommit())
+        .address()
+        .expect("P's address");
     let precommit_read = format!("GET /api/v2/immutable/{}", path(&precommit));
     let mut indexes = std::collections::BTreeSet::new();
     for node in &p.nodes.nodes {
@@ -1370,7 +1403,7 @@ async fn a_key_whose_fulfillment_can_never_register_is_skipped_without_its_evide
                         || request == precommit_read
                         || request.contains("/api/v2/bytecommit/")
                         || request == "GET /api/v2/health",
-                    "{} was asked for more than the key, the pair and P: {request}",
+                    "{} was asked for more than the key, the pair and P: {request}; the key, the next key and the pair are {cells:?}",
                     node.member_id
                 );
             }
@@ -1454,8 +1487,8 @@ async fn a_skipped_key_is_judged_once_by_the_process() {
         "the open key is read again"
     );
     assert!(
-        kept.iter().any(|r| r.starts_with(&genesis_scan)),
-        "the vault's genesis is scanned, as every context scans it"
+        !kept.iter().any(|r| r.starts_with(&genesis_scan)),
+        "the vault's genesis is kept, never scanned again (SoFi Amendment S43)"
     );
 
     crate::sdk::sofi_reads::forget_judgements();
@@ -1502,9 +1535,10 @@ async fn a_consumed_key_is_judged_again_by_every_walk() {
 }
 
 /// B trades in `m` after its own claim of another fulfillment took its next
-/// position. B's writer finds that claim first at `K_root(q)`'s leader and
-/// puts nothing of the pair (MR-STOR-0134; SoFi §17.4), so the trade stops
-/// there; B then writes `F` and its exercise itself, past its own flow. B's
+/// position. B's writer puts its pair at the pair's leader, finds that claim
+/// first at `K_root(q)` there, and carries nothing of the pair further (SoFi
+/// §17.4, Amendment S44), so the trade stops there; B then writes `F` and its
+/// exercise itself, past its own flow. B's
 /// exercise holds the vault's first key finally, and its fulfillment can
 /// never register. The position, the root B admitted below it, and its
 /// position pair.
@@ -1541,7 +1575,7 @@ async fn trade_whose_position_is_taken(
     );
 
     // B trades: its writer finds the rival first at K_root(q)'s leader, and
-    // the pair, which goes there both or neither, is not put.
+    // the pair goes no further than that leader.
     let stopped = invoke(&p.b, "sofi.trade", args(&trade_request(p, m, 10))).await;
     assert!(!stopped.success, "the trade stops at its taken position");
     let why = stopped.error_message.clone().expect("a reason");
@@ -1556,10 +1590,34 @@ async fn trade_whose_position_is_taken(
         .read_registration(&p.b.genesis, &p.b.device_id, q, &root)
         .expect("read")
         .expect("decided");
+    // What is accepted is the authority, not what the leader stores (owner,
+    // 2026-12-07: "The raw storage representation is not the authority."):
+    // B's bytes may sit at the pair's leader behind the rival's claim, and
+    // B's fulfillment never registers at q all the same.
     assert!(
-        matches!(read.registration(), Registration::RootTaken { .. }),
-        "nothing of B's pair is at K_ful(q): {:?}",
+        matches!(
+            read.registration(),
+            Registration::RootTaken { .. } | Registration::NeverRegistered { .. }
+        ),
+        "B's fulfillment never registers at q: {:?}",
         read.registration()
+    );
+    assert!(
+        read.root_claim_final().is_none_or(|claim| claim == rival.as_slice()),
+        "the only claim final at K_root(q) is the rival's"
+    );
+    assert_eq!(admitted_position(&p.b), q - 1, "B admitted nothing at q");
+    // The losing writer carried none of its pair past the leader.
+    assert!(
+        values_past_the_leader(set, pair.fulfillment()).await.is_empty(),
+        "no seat past K_ful(q)'s leader holds anything of B's"
+    );
+    assert!(
+        values_past_the_leader(set, pair.root().routed())
+            .await
+            .iter()
+            .all(|value| *value == rival),
+        "past K_root(q)'s leader, the seats hold the rival's claim alone"
     );
 
     // Past its own flow, B writes F and its exercise itself.
@@ -1567,44 +1625,86 @@ async fn trade_whose_position_is_taken(
     (q, root, pair)
 }
 
-/// B's own signed claim at position `q` of a fulfillment other than any it
-/// trades with, over the root `root` it admitted below `q`: only B can sign
-/// a claim that occupies its `K_root(q)` (DSM Amendment A10, SoFi Amendment
-/// S20).
+/// What `K_root(q)` holds for `fulfillment`, signed as `signature`: `F` and
+/// the `P` it names (SoFi Amendment S40).
+fn held_claim(
+    precommit: &TraderPrecommitBody,
+    fulfillment: &TraderFulfillmentBody,
+    signature: &[u8],
+) -> Vec<u8> {
+    let f_bytes = Publication::Fulfillment {
+        body: fulfillment,
+        signature,
+    }
+    .object_bytes()
+    .expect("an F envelope");
+    dsm::sofi::wire::AuthorizedSofiResolutionClaim::new(f_bytes, precommit.encode())
+        .expect("F and P fit K_root")
+        .encode()
+}
+
+/// B's own claim at position `q` of a trade other than any it makes, over
+/// the root `root` it admitted below `q`: only B's signed `F` authorizes a
+/// claim that occupies its `K_root(q)` (DSM Amendment A10, SoFi Amendments
+/// S20 and S40).
 fn claim_of_another_fulfillment(p: &Pair, q: u64, root: &[u8; 32]) -> Vec<u8> {
     p.b.enter();
     let (pk, sk) = crate::sdk::signing_authority::current_keypair().expect("B's AK");
     let att_a = crate::sdk::signing_authority::current_att_a().expect("B's AttA");
-    dsm::sofi::signature::sign_resolution_claim(
-        dsm::sofi::wire::SofiResolutionClaim {
-            genesis: p.b.genesis,
-            device_id: p.b.device_id,
-            position: q,
-            fulfillment_id: [0x77; 32],
-            realize_root: [0x78; 32],
-            void_root: *root,
+    let alg = dsm::ccb::genesis::sigalg::SPHINCS_PLUS_SPX256F;
+    let vault = [0x74; 32];
+    let precommit = TraderPrecommitBody::new(
+        p.b.genesis,
+        p.b.device_id,
+        q - 1,
+        dsm::sofi::wire::ParentClaimRef::SingleRoot {
+            claim_ref: [0x76; 32],
         },
-        dsm::ccb::genesis::sigalg::SPHINCS_PLUS_SPX256F,
+        [0x75; 32],
+        vec![PrecommitLeg {
+            vault_id: vault,
+            parent_root: [0x73; 32],
+            setup_ref: [0x72; 32],
+        }],
+        [0x78; 32],
+        *root,
+        [0x71; 32],
+        alg,
+        &pk,
+    )
+    .expect("B's other P");
+    let fulfillment = TraderFulfillmentBody::new(
+        derive::precommit_id(&precommit),
+        vec![[0x77; 32]],
+        vec![AttemptEntry {
+            vault_id: vault,
+            attempt: 0,
+        }],
+        q,
+        alg,
         &pk,
         att_a,
-        &sk,
     )
-    .expect("B signs its own claim")
-    .encode()
+    .expect("B's other F");
+    let signature =
+        dsm::crypto::sphincs::sphincs_sign(&sk, &derive::fulfillment_signing_digest(&fulfillment))
+            .expect("B signs its own F");
+    held_claim(&precommit, &fulfillment, &signature)
 }
 
 /// What of B's position pair B writes itself.
 enum PairPart {
     /// `F` at `K_ful(q)`.
     Fulfillment,
-    /// B's signed `C_q` at `K_root(q)`.
+    /// B's `F` and `P` at `K_root(q)`.
     Claim,
     /// Nothing: B withholds its pair.
     Withheld,
 }
 
-/// `d`'s pending trade as storage holds it: its `F`, its signed `C_q` of its
-/// `P` and `F`, and the exercise built from the objects the trade published.
+/// `d`'s pending trade as storage holds it: its `F`, what `K_root(q)` holds
+/// for it (`F` and its `P`), and the exercise built from the objects the
+/// trade published.
 struct PendingTrade {
     fulfillment: dsm::sofi::publication::Signed<TraderFulfillmentBody>,
     claim: Vec<u8>,
@@ -1643,20 +1743,18 @@ async fn pending_trade(d: &TestDevice, set: &crate::sdk::storage_set::StorageSet
         Resolved::Kept(signed) => signed,
         other => panic!("P is stored under its id: {other:?}"),
     };
-    let preimage = match fetch_preimage(set, precommit.body.external_commitment())
+    let preimage = match fetch_preimage(set, precommit.external_commitment())
         .await
         .expect("read")
     {
         Resolved::Kept(preimage) => preimage,
         other => panic!("P(E) is stored under its locator: {other:?}"),
     };
-    let own_objects =
-        crate::sdk::sofi_advance::own_closure_objects(set, &precommit.body, &preimage)
-            .await
-            .expect("the trader's own closure objects");
+    let own_objects = crate::sdk::sofi_advance::own_closure_objects(set, &precommit, &preimage)
+        .await
+        .expect("the trader's own closure objects");
     let request = crate::sdk::sofi_register::InstallRequest {
-        precommit: &precommit.body,
-        precommit_signature: &precommit.signature,
+        precommit: &precommit,
         preimage: &preimage,
         fulfillment: &fulfillment.body,
         fulfillment_signature: &fulfillment.signature,
@@ -1675,21 +1773,11 @@ async fn pending_trade(d: &TestDevice, set: &crate::sdk::storage_set::StorageSet
         }
     };
     d.enter();
-    let claim = {
-        let (pk, sk) = crate::sdk::signing_authority::current_keypair().expect("the trader's AK");
-        let att_a = crate::sdk::signing_authority::current_att_a().expect("the trader's AttA");
-        dsm::sofi::signature::sign_resolution_claim(
-            derive::resolution_claim(&precommit.body, &fulfillment.body),
-            fulfillment.body.signature_alg(),
-            &pk,
-            att_a,
-            &sk,
-        )
-        .expect("the trader signs its C_q")
-        .encode()
-    };
+    let claim = held_claim(&precommit, &fulfillment.body, &fulfillment.signature);
+    let records = crate::sdk::sofi_advance::leg_records(&ctx.verifier(), &request.objects())
+        .expect("each leg's proof");
     let exercise =
-        dsm::sofi::exercise::exercise_from_objects(&request.objects(), &claim, &evidence)
+        dsm::sofi::exercise::exercise_from_objects(&request.objects(), &evidence, records)
             .expect("the trader's exercise");
     PendingTrade {
         fulfillment,
@@ -1771,16 +1859,22 @@ async fn write_past_its_own_flow(
 
 /// MR-STOR-0134, the economic admission's race for its root cell. B's own
 /// claim of another fulfillment is first at the leader of B's next root cell
-/// when B pays A. B's writer records the cell taken and puts nothing of its
-/// own claim anywhere on the route, and the payment reports the position
-/// held by that claim: lost, never a leader to retry. The Send screen is
-/// answered once the debit is committed (owner, 2026-11-21: "Admission after
-/// answering"), so the report is the send's history row, marked failed with
-/// the reason once its admission, run beside the answer, finds the position
-/// held.
+/// when B pays A. B's writer finds the cell taken at its leader and carries
+/// nothing of its own claim past it, and the payment reports the position
+/// held by that claim: lost, never a leader to retry. The lost payment is
+/// accepted nowhere: it registers nothing, moves no balance and advances
+/// neither chain (owner, 2026-12-07: "The raw storage representation is not
+/// the authority."). The payment's step was staged, never committed: the
+/// debit commits only once the position is final (owner, 2026-12-07: "the
+/// debit becomes committed only when the existing DSM settlement conditions
+/// authorize it"), and the lost position discards it and releases the
+/// admission ("The failed admission must be released so subsequent payments
+/// can proceed"). The report is the send's history row, marked failed with
+/// the reason. B's next payment is held by nothing of the lost one: it runs
+/// to its own admission, which B's own claim, conditional on a fulfillment
+/// that never resolves, still answers at q, and it too moves nothing.
 /// MUTATION CONTROL: reading another claim first at the leader as an open
-/// cell puts B's claim at the leader and carries it along the route; this
-/// turns red.
+/// cell carries B's claim along the route; this turns red.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_payment_at_a_position_another_claim_holds_is_lost_and_puts_nothing() {
@@ -1808,9 +1902,7 @@ async fn a_payment_at_a_position_another_claim_holds_is_lost_and_puts_nothing() 
         rival_write.leader(),
         crate::sdk::route_seats::AtLeader::Link
     );
-    let client = SetClient::new(&set).expect("a client of the set");
-    let root_cell = pair.root().routed();
-    let before = client.held_at(root_cell.namespace(), root_cell.key()).await;
+    let a_position = admitted_position(&p.a);
 
     let sent = p.b.send(&p.a, 5).await;
     assert!(sent.success, "{:?}", sent.error_message);
@@ -1818,10 +1910,12 @@ async fn a_payment_at_a_position_another_claim_holds_is_lost_and_puts_nothing() 
         p.b.failed_send_reason()
             .expect("the payment lands at no position, and its row says so");
     assert!(why.contains(&format!("position {q} is held by")), "{why}");
-    assert_eq!(
-        client.held_at(root_cell.namespace(), root_cell.key()).await,
-        before,
-        "B's claim is put at no member of its root cell's route"
+    assert!(
+        values_past_the_leader(&set, pair.root().routed())
+            .await
+            .iter()
+            .all(|value| *value == rival),
+        "B's claim goes no further than its root cell's leader"
     );
     let a_sync = p.a.sync().await;
     assert!(a_sync.success, "{:?}", a_sync.errors);
@@ -1830,6 +1924,40 @@ async fn a_payment_at_a_position_another_claim_holds_is_lost_and_puts_nothing() 
         crate::economic_fixtures::whole_era(500),
         "nothing of a payment that cannot land reaches the payee"
     );
+    assert_eq!(
+        p.b.era_balance(),
+        crate::economic_fixtures::whole_era(200),
+        "the payer keeps what a payment that cannot land would have moved"
+    );
+    assert_eq!(admitted_position(&p.b), q - 1, "B admitted nothing at q");
+    assert_eq!(admitted_position(&p.a), a_position, "A admitted nothing");
+
+    // The lost payment is released: B holds no admission and no staged
+    // step, and its next payment is held by nothing of it.
+    assert!(!p.b.admission_held(), "the lost admission is released");
+    p.b.enter();
+    let b_devid = p.b.router().core_sdk.device_head().expect("B's head").devid();
+    assert!(
+        crate::storage::client_db::staged_advance::get(&b_devid)
+            .expect("read the staged step")
+            .is_none(),
+        "the lost payment's step is discarded"
+    );
+    let again = p.b.send(&p.a, 5).await;
+    assert!(again.success, "{:?}", again.error_message);
+    // Its admission ran and found q held; it too is released. The two
+    // payments share their parent, so one history row reports both.
+    let why =
+        p.b.failed_send_reason()
+            .expect("the next payment lands at no position either, and its row says so");
+    assert!(why.contains(&format!("position {q} is held by")), "{why}");
+    assert!(!p.b.admission_held(), "the next payment's admission is released too");
+    let a_sync = p.a.sync().await;
+    assert!(a_sync.success, "{:?}", a_sync.errors);
+    assert_eq!(p.a.era_balance(), crate::economic_fixtures::whole_era(500));
+    assert_eq!(p.b.era_balance(), crate::economic_fixtures::whole_era(200));
+    assert_eq!(admitted_position(&p.b), q - 1);
+    assert_eq!(admitted_position(&p.a), a_position);
 }
 
 /// A trader who has traded can still pay (P15-9). B's history holds a SoFi
@@ -2106,18 +2234,20 @@ async fn resolving_another_traders_position_reads_only_that_position() {
 
 /// B's own exercise re-aimed at the vault's next generation: `P` names the
 /// next parent root, `F` names `attempt` there, the witnesses derive from the
-/// re-aimed `P`, and `sign` signs both new bodies' digests. Signed by B, every
-/// signature verifies, so it is one operation's exercise signed by the trader
-/// it names; and its own bytes refute it, because `P`'s legs are no longer
-/// the legs its `P(E)` derives (conformance item 7).
+/// re-aimed `P`, and `sign` signs the new `F`'s digest, the one signature
+/// (SoFi Amendment S40). Signed by B, it verifies; and its own bytes refute it, because `P`'s legs are no
+/// longer the legs its `P(E)` derives (conformance item 7). `records` gives
+/// the proof of the step it names, where one can be made (SoFi Amendment
+/// S39).
 fn reaimed(
     honest: &RecognizedExercise,
     vault_id: &[u8; 32],
     parent_root: &[u8; 32],
     attempt: u64,
     sign: &dyn Fn([u8; 32]) -> Vec<u8>,
+    records: &dyn Fn(&dsm::sofi::resolve::ExerciseObjects<'_>) -> Vec<Vec<u8>>,
 ) -> SofiExercise {
-    let p = &honest.precommit().body;
+    let p = &honest.precommit();
     let legs: Vec<PrecommitLeg> = p
         .legs()
         .iter()
@@ -2187,23 +2317,15 @@ fn reaimed(
     )
     .expect("a well-formed F");
     let fulfillment_signature = sign(derive::fulfillment_signing_digest(&fulfillment));
-    let precommit_signature = sign(derive::precommit_signing_digest(&precommit));
-    // The claim of the re-aimed pair, signed as `C_q` is (SoFi Amendment S20).
-    let claim = derive::resolution_claim(&precommit, &fulfillment);
-    let claim_signature = sign(derive::resolution_claim_signing_digest(
-        &claim,
-        fulfillment.signature_alg(),
-        fulfillment.claimant_public_key(),
-        fulfillment.claimant_att_a(),
-    ));
-    let signed_claim = SignedSofiResolutionClaim::new(
-        claim,
-        fulfillment.signature_alg(),
-        fulfillment.claimant_public_key(),
-        *fulfillment.claimant_att_a(),
-        &claim_signature,
-    )
-    .expect("a signed C_q");
+    // The proof of the step the re-aimed pair names (SoFi Amendment S39):
+    // an exercise that carries none is nothing at a key.
+    let records = records(&dsm::sofi::resolve::ExerciseObjects {
+        precommit: &precommit,
+        preimage: honest.preimage(),
+        fulfillment: &fulfillment,
+        fulfillment_signature: &fulfillment_signature,
+        own_objects: &BTreeMap::new(),
+    });
     SofiExercise::new(
         Publication::Fulfillment {
             body: &fulfillment,
@@ -2211,202 +2333,137 @@ fn reaimed(
         }
         .object_bytes()
         .expect("an F envelope"),
-        signed_claim.encode(),
-        Publication::Precommit {
-            body: &precommit,
-            signature: &precommit_signature,
-        }
-        .object_bytes()
-        .expect("a P envelope"),
+        precommit.encode(),
         honest.preimage().encode().expect("P(E) bytes"),
         witnesses
             .iter()
             .map(DlvPolicyFulfillmentBody::encode)
             .collect(),
         honest.closure().to_vec(),
+        records,
     )
     .expect("an exercise")
 }
 
-/// MR-DSM-0041, SoFi §23–§24: an attempt key held final by an exercise its
-/// own bytes refute is skipped on those bytes alone. The walk reads the key
-/// to find the exercise and nothing else about it — no registration, no
-/// object, no other cell — and the next trade against the vault takes the
-/// next key.
-///
-/// The exercise is B's own, re-aimed at the vault's next generation and
-/// signed again by B ([`reaimed`]); nothing of it is registered or published
-/// anywhere, so any read about it would find nothing to establish, and the
-/// nodes' request logs show that none was made.
+/// SoFi Amendment S39, §17.5: an exercise that carries no proof of the step
+/// it names is nothing at a vault's key, and no proof can be made of a step
+/// its own `P(E)` does not derive. B's own exercise, re-aimed at the vault's
+/// next generation and signed again by B ([`reaimed`]), is refused by the
+/// prover; written with no proof along the whole route of that generation's
+/// first key, it leaves the key open, the walk there finds nothing held, and
+/// B's next trade takes attempt 0 and realizes at the reserves B's first
+/// trade left.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
-async fn a_key_held_by_an_exercise_its_own_bytes_refute_is_skipped_on_those_bytes_alone() {
+async fn an_exercise_no_proof_can_be_made_for_holds_no_key() {
     let p = Pair::boot(500, 200).await;
     let m = open_market(&p).await;
     realized_trade(&p, &m, 10).await;
     let out1 = dsm::dlv::route_commit::constant_product_output(10, 100, 1_000, 30)
         .expect("the vault prices the trade");
     let set = canonical_set(NETWORK).expect("the pinned set");
-
-    // The vault's chain as B established it: the genesis root and the
-    // generation B's trade produced.
     let (own, parents) = standing_of(&p.b);
     let ctx = VerifierContext::new(&set, Some(own), parents.as_ref()).expect("a verifier");
     let verifier = ctx.verifier();
     let chain = verifier.chain(&m.vault_id).expect("the vault's chain");
     assert_eq!(head_generation(&chain), 1, "genesis and one consumption");
     let (r0, r1) = (genesis_root_of(&verifier, &m.vault_id), head_root(&chain));
-
-    // B's exercise, read back from the key it consumed, and re-aimed.
     let honest = verifier
         .read_attempt_cell(&m.vault_id, &r0, 0)
         .expect("read")
         .expect("decided")
         .into_exercise()
         .expect("B's exercise holds the key it consumed");
+
     p.b.enter();
     let secret_key = crate::sdk::signing_authority::current_secret_key().expect("B's signing key");
-    let hostile = reaimed(&honest, &m.vault_id, &r1, 0, &|digest| {
-        dsm::crypto::sphincs::sphincs_sign(&secret_key, &digest).expect("B signs")
-    });
-    let recognized = recognize_exercise(&hostile.encode())
-        .expect("the re-aimed bytes are one operation's exercise");
-    let refuted = conformance_invalid_in_hand(
-        recognized.precommit(),
-        &recognized.fulfillment().body,
-        &recognized.fulfillment().signature,
-        recognized.preimage(),
-        recognized.closure(),
+    let asked = std::cell::RefCell::new(Vec::new());
+    let hostile = reaimed(
+        &honest,
+        &m.vault_id,
+        &r1,
+        0,
+        &|digest| dsm::crypto::sphincs::sphincs_sign(&secret_key, &digest).expect("B signs"),
+        &|objects| {
+            // The prover is asked for the step's proof and what it answers is
+            // kept; the exercise carries none.
+            asked.borrow_mut().push(
+                crate::sdk::sofi_advance::leg_records(&verifier, objects)
+                    .map(|records| records.len())
+                    .map_err(|why| why.to_string()),
+            );
+            Vec::new()
+        },
     );
     assert!(
         matches!(
-            refuted,
-            Some(FulfillmentConformanceError::LegsDoNotMatchPreimage)
+            asked.borrow().as_slice(),
+            [Err(why)] if why.contains("not a step the vault proof proves")
         ),
-        "P's legs are not the legs its P(E) derives: {refuted:?}"
+        "no proof is made of a step its P(E) does not derive: {:?}",
+        asked.borrow()
     );
-    let writes = write_exercise(&set, &hostile, &recognized)
-        .await
-        .expect("any party may write an exercise");
+    let refuted = conformance_invalid_in_hand(
+        &honest.precommit().clone(),
+        &honest.fulfillment().body,
+        &honest.fulfillment().signature,
+        honest.preimage(),
+        honest.closure(),
+    );
+    assert_eq!(
+        refuted, None,
+        "B's own exercise is refuted by nothing in hand"
+    );
     assert!(
-        writes
-            .iter()
-            .all(|w| w.leader == crate::sdk::route_seats::AtLeader::Link),
-        "{writes:?}"
+        recognize_exercise(&hostile.encode()).is_none(),
+        "an exercise with no proof of its step is not recognized"
     );
-    let held = verifier
+    let cell = attempt_cell(&set, &m.vault_id, &r1, 0).expect("the first key at R1");
+    let write = crate::sdk::route_seats::write_recorded(
+        &set,
+        cell.routed(),
+        &cell.keeps(),
+        &hostile.encode(),
+    )
+    .await
+    .expect("the write is answered");
+    assert_eq!(
+        write.leader(),
+        crate::sdk::route_seats::AtLeader::Unanswered,
+        "the key's leader keeps no write the DLV does not (owner, 2026-12-05: \"it shouldn't be \
+         able to write unless it checks out\")"
+    );
+    // A leader that runs no check keeps it all the same.
+    plant_at_leader(&p, cell.routed(), &hostile.encode()).await;
+    let read = verifier
         .read_attempt_cell(&m.vault_id, &r1, 0)
         .expect("read")
         .expect("decided");
-    assert_eq!(
-        held.fact(),
-        CellFact::Held {
-            id: *recognized.external_commitment(),
-            state: ChainState::Final,
-        },
-        "the re-aimed exercise holds the next generation's first key, final"
-    );
+    assert_eq!(read.fact(), CellFact::Open, "it holds nothing");
 
-    // The walk at the next generation, by a verifier that has read nothing
-    // yet — this one keeps the held key's final reads, and so does this
-    // process for every later verifier, so what it kept is forgotten — with
-    // every node's request log cleared: what the walk reads, the nodes are
-    // asked.
+    // A verifier that has read nothing yet walks the next generation and
+    // finds its first key unheld.
     crate::sdk::final_reads::forget_everything();
     let walking = VerifierContext::new(&set, Some(own), parents.as_ref()).expect("a verifier");
-    for node in &p.nodes.nodes {
-        node.forget_requests();
-    }
     let chains = BTreeMap::from([(m.vault_id, chain)]);
     let walked = walking
         .verifier()
         .walk_parent(&chains, &m.vault_id, &r1, 0, WALK_BUDGET)
         .expect("the walk");
-    assert_eq!(walked.outcome, WalkOutcome::Unresolved { attempt: 1 });
-    assert_eq!(walked.not_established, None);
+    assert_eq!(walked.outcome, WalkOutcome::Unresolved { attempt: 0 });
     assert!(walked.consumed.is_none());
 
-    // The nodes were asked for the two attempt keys and the ByteCommit
-    // material that decides them, and for nothing else: no registration
-    // cell, no index, no object.
-    let cell_read = |attempt: u64| {
-        let cell = attempt_cell(&set, &m.vault_id, &r1, attempt).expect("the attempt key");
-        format!(
-            "GET /api/v2/cell/{}",
-            crate::util::text_id::encode_base32_crockford(cell.routed().key())
-        )
-    };
-    let (k0, k1) = (cell_read(0), cell_read(1));
-    let mut cells_read = Vec::new();
-    for node in &p.nodes.nodes {
-        for request in node.requests() {
-            if request.starts_with("GET /api/v2/cell/") {
-                assert!(
-                    request == k0 || request == k1,
-                    "{} was asked for another cell: {request}",
-                    node.member_id
-                );
-                cells_read.push(request);
-            } else {
-                assert!(
-                    request.contains("/api/v2/bytecommit/") || request == "GET /api/v2/health",
-                    "{} was asked for more than a cell's chain: {request}",
-                    node.member_id
-                );
-            }
-        }
-    }
-    assert!(cells_read.contains(&k0), "the held key was read");
-    assert!(cells_read.contains(&k1), "the next key was read");
-
-    // A later verifier in this process starts from the held key's kept
-    // final reads: the walk comes out the same, the held key is read once
-    // more, afresh, for the check of the completion proof it is relied on
-    // through (SoFi Amendment S10; owner ruling 2026-10-24), and the open next
-    // key is read again, since it may have been written.
-    for node in &p.nodes.nodes {
-        node.forget_requests();
-    }
-    let later = VerifierContext::new(&set, Some(own), parents.as_ref()).expect("a verifier");
-    let again = later
-        .verifier()
-        .walk_parent(&chains, &m.vault_id, &r1, 0, WALK_BUDGET)
-        .expect("the walk again");
-    assert_eq!(again.outcome, walked.outcome);
-    let asked_again: Vec<String> = p
-        .nodes
-        .nodes
-        .iter()
-        .flat_map(|node| node.requests())
-        .collect();
-    assert!(
-        asked_again.contains(&k0),
-        "the held key was read afresh for its proof's check"
-    );
-    for node in &p.nodes.nodes {
-        let held = node.requests().iter().filter(|r| **r == k0).count();
-        assert!(
-            held <= 1,
-            "{} was asked for the held key {held} times",
-            node.member_id
-        );
-    }
-    assert!(
-        asked_again.contains(&k1),
-        "the open next key was read again"
-    );
-
-    // The next trade takes the next key, and the vault prices it at the
-    // reserves B's first trade left.
+    // The next trade takes that key, and the vault prices it at the reserves
+    // B's first trade left.
     let q2 = realized_trade(&p, &m, 10).await;
     let next = verifier
-        .read_attempt_cell(&m.vault_id, &r1, 1)
+        .read_attempt_cell(&m.vault_id, &r1, 0)
         .expect("read")
         .expect("decided")
         .into_exercise()
-        .expect("B's second exercise holds the next key");
+        .expect("B's second exercise holds the first key at R1");
     assert_eq!(next.fulfillment().body.position(), q2);
-    assert_eq!(next.fulfillment().body.attempts()[0].attempt, 1);
+    assert_eq!(next.fulfillment().body.attempts()[0].attempt, 0);
     let out2 = dsm::dlv::route_commit::constant_product_output(10, 110, 1_000 - out1, 30)
         .expect("the vault prices the second trade");
     assert_eq!(
@@ -2415,6 +2472,53 @@ async fn a_key_held_by_an_exercise_its_own_bytes_refute_is_skipped_on_those_byte
     );
     assert_eq!(balance(&p.b, &m.tkn), out1 + out2);
     head_agrees_with_admitted_root(&p.b, &[m.era, m.tkn]);
+}
+
+/// SoFi Amendments S41 and S43: the header pointer is put first, with no
+/// read of the leader. After B's two trades the vault's header points at
+/// generation 2. Generation 1's pointer put again is not taken, since the
+/// leader keeps only an extension of its last entry; the read that follows
+/// finds generation 2 there, so the pointer is moot, not owed, and a reader
+/// that reads the vault cold still finds generation 2.
+/// MUTATION CONTROL: dropping the read after a put not taken leaves the
+/// pointer owed, and the first assertion turns red.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn an_older_header_pointer_put_again_is_moot_and_never_displaces_the_newer() {
+    let p = Pair::boot(500, 200).await;
+    let m = open_market(&p).await;
+    realized_trade(&p, &m, 10).await;
+    realized_trade(&p, &m, 10).await;
+    let set = canonical_set(NETWORK).expect("the pinned set");
+    let (own, parents) = standing_of(&p.b);
+    let ctx = VerifierContext::new(&set, Some(own), parents.as_ref()).expect("a verifier");
+    let verifier = ctx.verifier();
+    let chain = verifier.chain(&m.vault_id).expect("the vault's chain");
+    assert_eq!(head_generation(&chain), 2, "genesis and two consumptions");
+    let first = verifier
+        .read_attempt_cell(&m.vault_id, &genesis_root_of(&verifier, &m.vault_id), 0)
+        .expect("read")
+        .expect("decided");
+    let bytes = first.value().expect("B's first exercise holds the key").to_vec();
+    let recognized = recognize_exercise(&bytes).expect("B's first exercise recognizes");
+
+    let unanswered = crate::sdk::sofi_exercise::write_headers(&set, &recognized, &bytes)
+        .await
+        .expect("the header write");
+    assert_eq!(
+        unanswered,
+        Vec::<[u8; 32]>::new(),
+        "generation 1's pointer is moot, not owed"
+    );
+
+    crate::sdk::final_reads::forget_everything();
+    let (own, parents) = standing_of(&p.b);
+    let cold = VerifierContext::new(&set, Some(own), parents.as_ref()).expect("a verifier");
+    assert_eq!(
+        head_generation(&cold.verifier().chain(&m.vault_id).expect("the vault's chain")),
+        2,
+        "the header still points at generation 2"
+    );
 }
 
 /// SoFi §17.5 and §9, storage spec §9 rule 3: bytes shaped like an exercise
@@ -2443,7 +2547,9 @@ async fn an_unsigned_exercise_at_a_successor_key_takes_nothing() {
         .into_exercise()
         .expect("B's exercise holds the key it consumed");
 
-    let unsigned = reaimed(&honest, &m.vault_id, &r1, 0, &|_| vec![0x77; 8]);
+    let unsigned = reaimed(&honest, &m.vault_id, &r1, 0, &|_| vec![0x77; 8], &|_| {
+        Vec::new()
+    });
     assert!(recognize_exercise(&unsigned.encode()).is_none());
     let cell = attempt_cell(&set, &m.vault_id, &r1, 0).expect("the first key at R1");
     let write = crate::sdk::route_seats::write_recorded(
@@ -2453,8 +2559,15 @@ async fn an_unsigned_exercise_at_a_successor_key_takes_nothing() {
         &unsigned.encode(),
     )
     .await
-    .expect("the nodes keep whatever they are given");
-    assert_eq!(write.leader(), crate::sdk::route_seats::AtLeader::Link);
+    .expect("the write is answered");
+    assert_eq!(
+        write.leader(),
+        crate::sdk::route_seats::AtLeader::Unanswered,
+        "the key's leader keeps no write the DLV does not (owner, 2026-12-05: \"it shouldn't be \
+         able to write unless it checks out\")"
+    );
+    // A leader that runs no check keeps it all the same.
+    plant_at_leader(&p, cell.routed(), &unsigned.encode()).await;
     let read = verifier
         .read_attempt_cell(&m.vault_id, &r1, 0)
         .expect("read")
@@ -2476,22 +2589,19 @@ async fn an_unsigned_exercise_at_a_successor_key_takes_nothing() {
     head_agrees_with_admitted_root(&p.b, &[m.era, m.tkn]);
 }
 
-/// Pre-audit item 12, SoFi §23.6 and §20.2 item 5: junk at more of a vault's
-/// attempt keys than one walk examines is walked past, and a trade past it
-/// realizes. Exercises refuted by their own bytes are written final at
-/// `K^(0)` through `K^(16)` of the vault's next generation: one key more than
-/// [`WALK_BUDGET`], so a walk that stops where its budget ends never reaches
-/// the open key, and `K^(16)`, the key a fulfillment at `K^(17)` must find
-/// final, lies past the budget too. B's next trade takes `K^(17)` and
-/// realizes, and the vault's owner, walking the chain afresh, reaches the
-/// generation that trade made.
+/// Pre-audit item 12, SoFi Amendment S39: junk at more of a vault's attempt
+/// keys than one walk examines holds none of them. B's own exercise re-aimed
+/// ([`reaimed`]), which no proof can be made for, is written along the whole
+/// route of `K^(0)` through `K^(16)` of the vault's next generation: one key
+/// more than [`WALK_BUDGET`]. Every one of those keys reads open, B's next
+/// trade takes `K^(0)` and realizes, and the vault's owner, reading the vault
+/// afresh, reaches the generation that trade made.
 ///
-/// The junk is B's own exercise re-aimed ([`reaimed`]): writing it takes one
-/// signed exercise per key and no economic value, so any identity can write
-/// it with its own key.
+/// Writing the junk takes one signed exercise per key and no economic value,
+/// so any identity can write it with its own key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
-async fn junk_at_more_attempt_keys_than_one_walk_examines_is_walked_past() {
+async fn junk_at_more_attempt_keys_than_one_walk_examines_holds_none_of_them() {
     let p = Pair::boot(500, 200).await;
     let m = open_market(&p).await;
     realized_trade(&p, &m, 10).await;
@@ -2515,45 +2625,49 @@ async fn junk_at_more_attempt_keys_than_one_walk_examines_is_walked_past() {
     let secret_key = crate::sdk::signing_authority::current_secret_key().expect("B's signing key");
     let junk_keys = u64::try_from(WALK_BUDGET).expect("the walk budget is small") + 1;
     for attempt in 0..junk_keys {
-        let junk = reaimed(&honest, &m.vault_id, &r1, attempt, &|digest| {
-            dsm::crypto::sphincs::sphincs_sign(&secret_key, &digest).expect("B signs")
-        });
-        let recognized =
-            recognize_exercise(&junk.encode()).expect("the junk is one operation's exercise");
-        let writes = write_exercise(&set, &junk, &recognized)
-            .await
-            .expect("any party may write an exercise");
-        assert!(
-            writes
-                .iter()
-                .all(|w| w.leader == crate::sdk::route_seats::AtLeader::Link),
-            "{writes:?}"
+        let junk = reaimed(
+            &honest,
+            &m.vault_id,
+            &r1,
+            attempt,
+            &|digest| dsm::crypto::sphincs::sphincs_sign(&secret_key, &digest).expect("B signs"),
+            &|_| Vec::new(),
         );
+        assert!(recognize_exercise(&junk.encode()).is_none());
+        let cell = attempt_cell(&set, &m.vault_id, &r1, attempt).expect("the attempt key");
+        let write = crate::sdk::route_seats::write_recorded(
+            &set,
+            cell.routed(),
+            &cell.keeps(),
+            &junk.encode(),
+        )
+        .await
+        .expect("the write is answered");
+        assert_eq!(
+            write.leader(),
+            crate::sdk::route_seats::AtLeader::Unanswered,
+            "the key's leader keeps no write the DLV does not (owner, 2026-12-05: \"it shouldn't be \
+             able to write unless it checks out\")"
+        );
+        // A leader that runs no check keeps it all the same.
+        plant_at_leader(&p, cell.routed(), &junk.encode()).await;
     }
-    let last = verifier
-        .read_attempt_cell(&m.vault_id, &r1, junk_keys - 1)
-        .expect("read")
-        .expect("decided");
-    assert!(
-        matches!(
-            last.fact(),
-            CellFact::Held {
-                state: ChainState::Final,
-                ..
-            }
-        ),
-        "junk is final at the last key before the open one: {:?}",
-        last.fact()
-    );
+    for attempt in [0, junk_keys - 1] {
+        let read = verifier
+            .read_attempt_cell(&m.vault_id, &r1, attempt)
+            .expect("read")
+            .expect("decided");
+        assert_eq!(read.fact(), CellFact::Open, "junk holds nothing");
+    }
 
-    // B's next trade walks past every junk key and takes the first open one.
+    // B's next trade takes the first key: nothing stands in front of it.
     let q2 = realized_trade(&p, &m, 10).await;
     let next = verifier
-        .read_attempt_cell(&m.vault_id, &r1, junk_keys)
+        .read_attempt_cell(&m.vault_id, &r1, 0)
         .expect("read")
         .expect("decided")
         .into_exercise()
-        .expect("B's exercise holds the first key past the junk");
+        .expect("B's exercise holds the first key at R1");
     assert_eq!(next.fulfillment().body.position(), q2);
     let out2 = dsm::dlv::route_commit::constant_product_output(10, 110, 1_000 - out1, 30)
         .expect("the vault prices the second trade");
@@ -2564,23 +2678,14 @@ async fn junk_at_more_attempt_keys_than_one_walk_examines_is_walked_past() {
     assert_eq!(balance(&p.b, &m.tkn), out1 + out2);
     head_agrees_with_admitted_root(&p.b, &[m.era, m.tkn]);
 
-    // The vault's owner walks the chain afresh, past the junk, from the
-    // vault's newest proof record (SoFi Amendment S36): the trades' records
-    // are published first.
-    crate::sdk::vault_proof_io::settled()
-        .await
-        .expect("the trades' proofs are published");
+    // The vault's owner reads the vault afresh and reaches B's second trade.
     let (own_a, parents_a) = standing_of(&p.a);
     let owner = VerifierContext::new(&set, Some(own_a), parents_a.as_ref()).expect("a verifier");
     let walked = owner
         .verifier()
         .chain(&m.vault_id)
         .expect("the owner's chain");
-    assert_eq!(
-        head_generation(&walked),
-        2,
-        "genesis, B's first trade, and B's trade past the junk"
-    );
+    assert_eq!(head_generation(&walked), 2, "genesis and B's two trades");
 }
 
 /// Pre-audit item 12, SoFi §17.5: an exercise carries one object for each
@@ -2640,7 +2745,7 @@ async fn an_exercise_carrying_other_bytes_than_its_closure_holds_no_key() {
         Resolved::Kept(signed) => signed,
         other => panic!("P is stored under its id: {other:?}"),
     };
-    let preimage = match fetch_preimage(&set, precommit.body.external_commitment())
+    let preimage = match fetch_preimage(&set, precommit.external_commitment())
         .await
         .expect("read")
     {
@@ -2649,7 +2754,6 @@ async fn an_exercise_carrying_other_bytes_than_its_closure_holds_no_key() {
     };
     let canonical = derive::canonical_legs(&preimage).expect("P(E) derives its legs");
     let shadows: Vec<[u8; 32]> = precommit
-        .body
         .legs()
         .iter()
         .map(|leg| {
@@ -2661,25 +2765,22 @@ async fn an_exercise_carrying_other_bytes_than_its_closure_holds_no_key() {
         })
         .collect();
     let witnesses =
-        derive_policy_fulfillments(&precommit.body, &shadows).expect("the canonical witnesses");
+        derive_policy_fulfillments(&precommit, &shadows).expect("the canonical witnesses");
     let references = preimage.settlement().closure().refs().len();
     assert!(references > 0, "the closure has objects to replace");
-    // B's own signed C_q of the pair: what K_root(q) holds, signed again by B
-    // (SPHINCS+ signing here is deterministic, so the bytes are the same).
-    let signed_claim = {
-        p.b.enter();
-        let (pk, sk) = crate::sdk::signing_authority::current_keypair().expect("B's AK");
-        let att_a = crate::sdk::signing_authority::current_att_a().expect("B's AttA");
-        dsm::sofi::signature::sign_resolution_claim(
-            derive::resolution_claim(&precommit.body, &fulfillment.body),
-            fulfillment.body.signature_alg(),
-            &pk,
-            att_a,
-            &sk,
-        )
-        .expect("B signs its own C_q")
-        .encode()
-    };
+    // The proof of B's own step: the copy differs from B's exercise in its
+    // closure bytes alone.
+    let records = crate::sdk::sofi_advance::leg_records(
+        &verifier,
+        &dsm::sofi::resolve::ExerciseObjects {
+            precommit: &precommit,
+            preimage: &preimage,
+            fulfillment: &fulfillment.body,
+            fulfillment_signature: &fulfillment.signature,
+            own_objects: &BTreeMap::new(),
+        },
+    )
+    .expect("the proof of B's step");
     let other_bytes = SofiExercise::new(
         Publication::Fulfillment {
             body: &fulfillment.body,
@@ -2687,19 +2788,14 @@ async fn an_exercise_carrying_other_bytes_than_its_closure_holds_no_key() {
         }
         .object_bytes()
         .expect("an F envelope"),
-        signed_claim,
-        Publication::Precommit {
-            body: &precommit.body,
-            signature: &precommit.signature,
-        }
-        .object_bytes()
-        .expect("a P envelope"),
+        precommit.encode(),
         preimage.encode().expect("P(E) bytes"),
         witnesses
             .iter()
             .map(DlvPolicyFulfillmentBody::encode)
             .collect(),
         vec![b"not the object its reference names".to_vec(); references],
+        records,
     )
     .expect("an exercise's shape")
     .encode();
@@ -2714,8 +2810,16 @@ async fn an_exercise_carrying_other_bytes_than_its_closure_holds_no_key() {
         &other_bytes,
     )
     .await
-    .expect("the nodes keep whatever they are given");
-    assert_eq!(write.leader(), crate::sdk::route_seats::AtLeader::Link);
+    .expect("the write is answered");
+    assert_eq!(
+        write.leader(),
+        crate::sdk::route_seats::AtLeader::Unanswered,
+        "the key's leader keeps no write the DLV does not (owner, 2026-12-05: \"it shouldn't be \
+         able to write unless it checks out\")"
+    );
+    // A leader that runs no check keeps it all the same: B's own exercise
+    // must take the key after it.
+    plant_at_leader(&p, attempt.routed(), &other_bytes).await;
 
     // B's own exercise lands after it, holds the key, and realizes.
     assert!(matches!(complete(&p).await, Completion::Written(..)));
@@ -2816,20 +2920,18 @@ async fn an_exercise_whose_trader_withholds_its_pair_is_registered_from_its_own_
         Resolved::Kept(signed) => signed,
         other => panic!("P is stored under its id: {other:?}"),
     };
-    let preimage = match fetch_preimage(&set, precommit.body.external_commitment())
+    let preimage = match fetch_preimage(&set, precommit.external_commitment())
         .await
         .expect("read")
     {
         Resolved::Kept(preimage) => preimage,
         other => panic!("P(E) is stored under its locator: {other:?}"),
     };
-    let own_objects =
-        crate::sdk::sofi_advance::own_closure_objects(&set, &precommit.body, &preimage)
-            .await
-            .expect("B's own closure objects");
+    let own_objects = crate::sdk::sofi_advance::own_closure_objects(&set, &precommit, &preimage)
+        .await
+        .expect("B's own closure objects");
     let request = crate::sdk::sofi_register::InstallRequest {
-        precommit: &precommit.body,
-        precommit_signature: &precommit.signature,
+        precommit: &precommit,
         preimage: &preimage,
         fulfillment: &fulfillment.body,
         fulfillment_signature: &fulfillment.signature,
@@ -2845,21 +2947,10 @@ async fn an_exercise_whose_trader_withholds_its_pair_is_registered_from_its_own_
             panic!("the conformance evidence is published, and some of it was not found")
         }
     };
-    let claim = {
-        let (pk, sk) = crate::sdk::signing_authority::current_keypair().expect("B's AK");
-        let att_a = crate::sdk::signing_authority::current_att_a().expect("B's AttA");
-        dsm::sofi::signature::sign_resolution_claim(
-            derive::resolution_claim(&precommit.body, &fulfillment.body),
-            fulfillment.body.signature_alg(),
-            &pk,
-            att_a,
-            &sk,
-        )
-        .expect("B signs its own C_q")
-        .encode()
-    };
+    let records = crate::sdk::sofi_advance::leg_records(&ctx.verifier(), &request.objects())
+        .expect("each leg's proof");
     let exercise =
-        dsm::sofi::exercise::exercise_from_objects(&request.objects(), &claim, &evidence)
+        dsm::sofi::exercise::exercise_from_objects(&request.objects(), &evidence, records)
             .expect("B's exercise");
     let recognized = recognize_exercise(&exercise.encode()).expect("it is B's exercise");
     let legs = write_exercise(&set, &exercise, &recognized)
@@ -2897,22 +2988,27 @@ async fn an_exercise_whose_trader_withholds_its_pair_is_registered_from_its_own_
     );
     assert_eq!(walked, WalkOutcome::Unresolved { attempt: 0 });
 
-    // A signs a claim of its own for B's pair: it is not the trader's, so no
+    // A signs an F of its own naming B's P: it is not the trader's, so no
     // member keeps it at K_root(q) (DSM Amendment A41: the trader authorizes,
     // anyone delivers) and it occupies nothing.
     let substitute = {
         let (pk, sk) = crate::sdk::signing_authority::current_keypair().expect("A's AK");
         let att_a = crate::sdk::signing_authority::current_att_a().expect("A's AttA");
-        let claim = derive::resolution_claim(&precommit.body, &fulfillment.body);
-        let alg = fulfillment.body.signature_alg();
-        let signature = dsm::crypto::sphincs::sphincs_sign(
-            &sk,
-            &derive::resolution_claim_signing_digest(&claim, alg, &pk, &att_a),
+        let theirs = &fulfillment.body;
+        let ours = TraderFulfillmentBody::new(
+            *theirs.precommit_id(),
+            theirs.policy_fulfillment_set().to_vec(),
+            theirs.attempts().to_vec(),
+            theirs.position(),
+            theirs.signature_alg(),
+            &pk,
+            att_a,
         )
-        .expect("A signs");
-        SignedSofiResolutionClaim::new(claim, alg, &pk, att_a, &signature)
-            .expect("a claim's shape")
-            .encode()
+        .expect("an F's shape");
+        let signature =
+            dsm::crypto::sphincs::sphincs_sign(&sk, &derive::fulfillment_signing_digest(&ours))
+                .expect("A signs");
+        held_claim(&precommit, &ours, &signature)
     };
     let written = crate::sdk::route_seats::write_recorded(
         &set,
@@ -2962,9 +3058,6 @@ async fn an_exercise_whose_trader_withholds_its_pair_is_registered_from_its_own_
     // was built on, and B settles over a chain to its leg's parent instead
     // (found 2026-11-25: settled over the chain to the head, B's position
     // stayed StorageNotFinal for good wherever the record landed first).
-    crate::sdk::vault_proof_io::settled()
-        .await
-        .expect("every proof the trades started is published");
     let out = dsm::dlv::route_commit::constant_product_output(10, 100, 1_000, 30)
         .expect("the vault prices the trade");
     assert_eq!(
@@ -3060,7 +3153,7 @@ async fn a_withheld_preimage_leaves_an_exercise_unbuilt_and_nothing_decided() {
         lineage_reads: std::sync::atomic::AtomicUsize::new(0),
         lineage_invalid: None,
     };
-    let withheld = reads_withholding(Some(*precommit.body.external_commitment()));
+    let withheld = reads_withholding(Some(*precommit.external_commitment()));
     let in_hand = reads_withholding(None);
     let withholding_verifier = dsm::sofi::resolve::Verifier::new(
         &withheld,
@@ -3078,28 +3171,15 @@ async fn a_withheld_preimage_leaves_an_exercise_unbuilt_and_nothing_decided() {
         None,
         dsm::sofi::resolve::AcceptedGeneses::default(),
     );
-    let registration = match verifier
-        .read_registration(
-            precommit.body.genesis(),
-            precommit.body.device_id(),
-            fulfillment.body.position(),
-            precommit.body.void_root(),
-        )
-        .expect("read")
-    {
-        Ok(registration) => registration,
-        Err(missing) => panic!("B's pair is decided: {missing:?}"),
-    };
-
     match withholding_verifier
-        .rebuild_exercise(&precommit, &fulfillment, &registration)
+        .rebuild_exercise(&precommit, &fulfillment)
         .expect("read")
     {
         Err(dsm::sofi::resolve::RebuildMissing::Preimage) => {}
         other => panic!("with P(E) withheld, the rebuild waits on P(E): {other:?}"),
     }
     match verifier
-        .rebuild_exercise(&precommit, &fulfillment, &registration)
+        .rebuild_exercise(&precommit, &fulfillment)
         .expect("read")
     {
         Ok(exercise) => assert_eq!(
@@ -3281,7 +3361,7 @@ async fn a_relay_rebuilds_an_exercise_no_key_holds_from_public_objects() {
     };
     assert_eq!(
         (
-            held.precommit().body.device_id(),
+            held.precommit().device_id(),
             held.fulfillment().body.position()
         ),
         (&p.b.device_id, q),
@@ -3365,7 +3445,7 @@ async fn an_exercise_naming_a_vault_its_precommit_has_no_leg_for_does_not_freeze
         Resolved::Kept(signed) => signed,
         other => panic!("P is stored under its id: {other:?}"),
     };
-    let preimage = match fetch_preimage(&set, precommit.body.external_commitment())
+    let preimage = match fetch_preimage(&set, precommit.external_commitment())
         .await
         .expect("read")
     {
@@ -3396,13 +3476,11 @@ async fn an_exercise_naming_a_vault_its_precommit_has_no_leg_for_does_not_freeze
     let bent_signature =
         dsm::crypto::sphincs::sphincs_sign(&sk, &derive::fulfillment_signing_digest(&bent))
             .expect("B signs it");
-    let own_objects =
-        crate::sdk::sofi_advance::own_closure_objects(&set, &precommit.body, &preimage)
-            .await
-            .expect("B's own closure objects");
+    let own_objects = crate::sdk::sofi_advance::own_closure_objects(&set, &precommit, &preimage)
+        .await
+        .expect("B's own closure objects");
     let request = crate::sdk::sofi_register::InstallRequest {
-        precommit: &precommit.body,
-        precommit_signature: &precommit.signature,
+        precommit: &precommit,
         preimage: &preimage,
         fulfillment: &bent,
         fulfillment_signature: &bent_signature,
@@ -3418,17 +3496,10 @@ async fn an_exercise_naming_a_vault_its_precommit_has_no_leg_for_does_not_freeze
             panic!("the conformance evidence is published, and some of it was not found")
         }
     };
-    let claim = dsm::sofi::signature::sign_resolution_claim(
-        derive::resolution_claim(&precommit.body, &bent),
-        bent.signature_alg(),
-        &pk,
-        att_a,
-        &sk,
-    )
-    .expect("B signs its C_q")
-    .encode();
+    let records = crate::sdk::sofi_advance::leg_records(&ctx.verifier(), &request.objects())
+        .expect("each leg's proof");
     let exercise =
-        dsm::sofi::exercise::exercise_from_objects(&request.objects(), &claim, &evidence)
+        dsm::sofi::exercise::exercise_from_objects(&request.objects(), &evidence, records)
             .expect("B's exercise");
     recognize_exercise(&exercise.encode()).expect("Core recognizes it");
 
@@ -3667,26 +3738,25 @@ async fn a_held_key_whose_pair_is_registered_is_carried_to_final_before_the_walk
     );
 }
 
-/// SoFi Amendment S20 (12j), Amendment S15: a position whose root cell
-/// holds a claim naming its fulfillment but with another body than the one
-/// its `P` and `F` derive resolves Invalid for the trader's lineage, read by
-/// any peer walking that lineage, and the vault agrees: the key the
-/// exercise holds is skipped, never consumed.
+/// SoFi Amendment S40, where S20 (12j) had a root cell naming its fulfillment
+/// under another body resolve Invalid for the lineage: under S40 that pair
+/// cannot be held at all. `K_root(q)` holds `F` and the `P` its `I_P` fixes,
+/// and `C_q` is derived from them, so another body needs another `P`, which
+/// `F` does not name.
 ///
 /// B trades with its pair's leader refusing the pair, then writes its pair
-/// itself: `F` at `K_ful(q)` and, at `K_root(q)`, a claim B signs naming `F`
-/// with another `R_realize`. The pair registers, being matched by `F`'s id;
-/// only the body tells it apart. A, checking B's step at `q` (DSM Amendment
-/// A14), gets Invalid, with the body check's own reason. B's own
-/// device resolves `q` Invalid too (pre-audit 12k, the owner's 2026-10-01
-/// ruling: "same bytes => same terminal verdict for local and peer
-/// resolution"); before 12k it answered `RetriesExhausted` for good. B's
-/// exercise then holds the vault's first key, and A's walk of the vault
-/// passes over it. Mutations: the body check removed from `peer_position`;
-/// the misbodied pair read as merely lost by the trader's own ladder.
+/// itself with, at `K_root(q)`, its own signed `F` followed by a `P` that
+/// differs from the one `F` names only in `R_realize`. No member keeps
+/// either cell of it, and a peer reads no registration at `q`. B's honest
+/// pair then registers at the same position, and B's own resolution of `q`
+/// is not Invalid: the attempt changed nothing.
+///
+/// MUTATION CONTROL: dropping `F.precommit_id = PrecommitId(P)` from
+/// `sofi::signature::authorize` lets the leader take the pair; this turns red
+/// (2026-12-06, restored).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
-async fn a_root_cell_naming_the_fulfillment_with_another_body_is_invalid_for_the_lineage() {
+async fn a_root_cell_naming_the_fulfillment_under_another_precommit_is_kept_by_no_member() {
     let p = Pair::boot(500, 200).await;
     let m = open_market(&p).await;
     let set = canonical_set(NETWORK).expect("the pinned set");
@@ -3713,7 +3783,7 @@ async fn a_root_cell_naming_the_fulfillment_with_another_body_is_invalid_for_the
     assert_eq!(position_of(&r, "sofi.trade"), (q, exhausted));
     p.nodes.accept_cell_writes(&pair_leader).await;
 
-    // B writes its pair with a claim naming its F under another body.
+    // B's F and P as storage holds them.
     p.b.enter();
     let head = p.b.router().core_sdk.device_head().expect("B's head");
     let fulfillment_id = match head
@@ -3736,46 +3806,81 @@ async fn a_root_cell_naming_the_fulfillment_with_another_body_is_invalid_for_the
         .await
         .expect("read")
     {
-        Resolved::Kept(signed) => signed,
+        Resolved::Kept(body) => body,
         other => panic!("P is stored under its id: {other:?}"),
     };
-    let derived = derive::resolution_claim(&precommit.body, &fulfillment.body);
-    let other_body = dsm::sofi::wire::SofiResolutionClaim {
-        realize_root: [0x5E; 32],
-        ..derived
-    };
-    assert_eq!(other_body.fulfillment_id, fulfillment_id);
-    assert_ne!(other_body, derived);
-    let claim = {
-        let (pk, sk) = crate::sdk::signing_authority::current_keypair().expect("B's AK");
-        let att_a = crate::sdk::signing_authority::current_att_a().expect("B's AttA");
-        dsm::sofi::signature::sign_resolution_claim(
-            other_body,
-            fulfillment.body.signature_alg(),
-            &pk,
-            att_a,
-            &sk,
-        )
-        .expect("B signs its own claim")
-        .encode()
-    };
+    // The same P but for R_realize: another body, and not the P F names.
+    let other = TraderPrecommitBody::new(
+        *precommit.genesis(),
+        *precommit.device_id(),
+        precommit.position(),
+        *precommit.parent_claim_ref(),
+        *precommit.external_commitment(),
+        precommit.legs().to_vec(),
+        [0x5E; 32],
+        *precommit.void_root(),
+        *precommit.storage_set_id(),
+        precommit.signature_alg(),
+        precommit.claimant_public_key(),
+    )
+    .expect("another P");
+    assert_ne!(
+        derive::resolution_claim(&other, &fulfillment.body),
+        derive::resolution_claim(&precommit, &fulfillment.body)
+    );
+    assert_ne!(
+        derive::precommit_id(&other),
+        *fulfillment.body.precommit_id()
+    );
+    let misbodied = held_claim(&other, &fulfillment.body, &fulfillment.signature);
     let f_bytes = Publication::Fulfillment {
         body: &fulfillment.body,
         signature: &fulfillment.signature,
     }
     .object_bytes()
     .expect("F's envelope");
-    let written = crate::sdk::route_seats::write_recorded_position(&set, &pair, &f_bytes, &claim)
-        .await
-        .expect("the pair is written along its route");
-    assert_eq!(
-        crate::sdk::route_seats::pair_at_leader(&written),
-        crate::sdk::route_seats::AtLeader::Link
-    );
+    if let Ok(written) =
+        crate::sdk::route_seats::write_recorded_position(&set, &pair, &f_bytes, &misbodied).await
+    {
+        assert_ne!(
+            crate::sdk::route_seats::pair_at_leader(&written),
+            crate::sdk::route_seats::AtLeader::Link,
+            "the leader took a pair whose root cell names F under another P"
+        );
+    }
+    let client = SetClient::new(&set).expect("a client of the set");
+    for (cell, bytes) in [
+        (pair.root().routed(), &misbodied),
+        (pair.fulfillment(), &f_bytes),
+    ] {
+        let held = client.held_at(cell.namespace(), cell.key()).await;
+        assert!(
+            held.iter()
+                .flatten()
+                .all(|values| !values.iter().any(|value| value == bytes)),
+            "a member keeps part of the pair: {held:?}"
+        );
+    }
 
-    // The pair registers: it is matched by F's id.
+    // A peer reads no registration at q.
     p.a.enter();
     let (own_a, parents_a) = standing_of(&p.a);
+    let ctx = VerifierContext::new(&set, Some(own_a), parents_a.as_ref()).expect("a verifier");
+    if let Ok(read) = ctx
+        .verifier()
+        .read_registration(&p.b.genesis, &p.b.device_id, q, &root)
+        .expect("read")
+    {
+        assert!(
+            !matches!(read.registration(), Registration::Registered(_)),
+            "{:?}",
+            read.registration()
+        );
+    }
+
+    // B's honest pair registers at q, and B's verdict is not Invalid.
+    assert!(matches!(complete(&p).await, Completion::Written(..)));
+    p.a.enter();
     let ctx = VerifierContext::new(&set, Some(own_a), parents_a.as_ref()).expect("a verifier");
     let registration = ctx
         .verifier()
@@ -3787,49 +3892,7 @@ async fn a_root_cell_naming_the_fulfillment_with_another_body_is_invalid_for_the
         "{:?}",
         registration.registration()
     );
-
-    // A peer walking B's lineage to q: Invalid, by the body check.
-    let live = crate::sdk::sofi_reads::LiveSofiReads::new(&set, None).expect("live reads");
-    let walked =
-        dsm::sofi::resolve::SofiReads::trader_root_at(&live, &p.b.genesis, &p.b.device_id, q);
-    assert!(
-        matches!(
-            &walked,
-            Err(dsm::economic::provenance::PeerLineageFailure::Invalid(why))
-                if why.contains("not the claim its P and F derive")
-        ),
-        "{walked:?}"
-    );
-
-    // B's own resolution agrees with every peer's: Invalid.
-    assert!(matches!(complete(&p).await, Completion::Written(..)));
-    assert_eq!(
-        resolve(&p).await,
-        (q, invalid),
-        "B's own device reads the same verdict its peers do"
-    );
-
-    // B's exercise holds the vault's first key, and the vault passes over it:
-    // its F is lost at q (Amendment S14), so it consumes nothing.
-    p.a.enter();
-    let ctx = VerifierContext::new(&set, Some(own_a), parents_a.as_ref()).expect("a verifier");
-    let verifier = ctx.verifier();
-    let chain = verifier.chain(&m.vault_id).expect("the vault's chain");
-    let r0 = genesis_root_of(&verifier, &m.vault_id);
-    assert!(
-        verifier
-            .read_attempt_cell(&m.vault_id, &r0, 0)
-            .expect("read")
-            .expect("decided")
-            .exercise()
-            .is_some(),
-        "B's exercise holds the vault's first key"
-    );
-    let chains = BTreeMap::from([(m.vault_id, chain)]);
-    let walked = verifier
-        .walk_parent(&chains, &m.vault_id, &r0, 0, WALK_BUDGET)
-        .expect("the walk");
-    assert_eq!(walked.outcome, WalkOutcome::Unresolved { attempt: 1 });
+    assert_ne!(resolve(&p).await, (q, invalid));
 }
 
 /// A fulfillment B signs for position `q`, naming `precommit_id`, as the
@@ -3944,7 +4007,7 @@ async fn nothing_but_the_leaders_first_fulfillment_decides_k_ful() {
     else {
         panic!("B's precommit is published");
     };
-    let ours = &own_precommit.body;
+    let ours = &own_precommit;
     let lone = TraderPrecommitBody::new(
         *ours.genesis(),
         *ours.device_id(),
@@ -3960,16 +4023,9 @@ async fn nothing_but_the_leaders_first_fulfillment_decides_k_ful() {
     )
     .expect("a well-formed P");
     p.b.enter();
-    let secret_key = crate::sdk::signing_authority::current_secret_key().expect("B's signing key");
-    let lone_signature =
-        dsm::crypto::sphincs::sphincs_sign(&secret_key, &derive::precommit_signing_digest(&lone))
-            .expect("B signs");
-    let lone_bytes = Publication::Precommit {
-        body: &lone,
-        signature: &lone_signature,
-    }
-    .object_bytes()
-    .expect("a P envelope");
+    let lone_bytes = Publication::Precommit(&lone)
+        .object_bytes()
+        .expect("a P envelope");
     let unreadable = derive::precommit_id(&lone);
     not_leading
         .put_immutable(TAG_DSM_SOFI_PRECOMMIT_OBJECT, &lone_bytes)
@@ -4235,18 +4291,9 @@ async fn a_position_reads_the_same_before_and_after_a_precommit_is_published() {
 
     let before = read_position_and_key(&p, &set, q, &root, &m.vault_id, &r0);
     p.b.enter();
-    let p_sig =
-        dsm::crypto::sphincs::sphincs_sign(&secret_key, &derive::precommit_signing_digest(&p_a))
-            .expect("B signs P_a");
-    crate::sdk::sofi_publish::publish(
-        &set,
-        &Publication::Precommit {
-            body: &p_a,
-            signature: &p_sig,
-        },
-    )
-    .await
-    .expect("P_a is published");
+    crate::sdk::sofi_publish::publish(&set, &Publication::Precommit(&p_a))
+        .await
+        .expect("P_a is published");
     let after = read_position_and_key(&p, &set, q, &root, &m.vault_id, &r0);
 
     assert_eq!(
@@ -4405,15 +4452,17 @@ async fn a_trade_cut_short_by_a_refused_write_is_the_network_status_until_it_lan
     );
 }
 
-/// MR-STOR-0134, stage 8's race for a leg key. B's and A's trades are built
-/// on one head, and both are cut short at the vault's first key, its leader
-/// refusing it. Then, as B's own completion writes its exercise there, A's
-/// exercise lands first at that key's leader. B's leg is taken there: B's
-/// completion is written with the leg recorded taken, for the ladder to read,
-/// and not left as a stage the network did not take; and nothing of B's
-/// exercise goes past that key's leader.
-/// MUTATION CONTROL: counting a taken leg as one whose leader did not answer
-/// leaves B's completion not taken; this turns red.
+/// MR-STOR-0134, stage 8's race for a leg key, under SoFi Amendment S44.
+/// B's and A's trades are built on one head, and both are cut short at the
+/// vault's first key, its leader refusing it. Then A's exercise lands first
+/// at that key's leader, just before B's put there. B's put lands behind it,
+/// and the leader's log decides the key taken: B's completion is written
+/// with the leg taken, and B carries nothing further. Copies of B's exercise
+/// are then put at every later seat, as anyone may put there, each carrying
+/// the record B's put got at the leader, which is no leader link. A carries
+/// its own exercise past the leader, and the key is final for A's exercise,
+/// never B's: Core counts none of B's copies at the later seats, though they
+/// are there first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_leg_key_another_exercise_gets_to_first_is_taken_and_the_stage_completes() {
@@ -4471,6 +4520,7 @@ async fn a_leg_key_another_exercise_gets_to_first_is_taken_and_the_stage_complet
         ),
     );
 
+    let b_exercise = pending_trade(&p.b, &set).await.exercise.encode();
     let completed = match complete(&p).await {
         Completion::Written(completed) => completed,
         other => panic!("B's completion is written: {other:?}"),
@@ -4484,23 +4534,93 @@ async fn a_leg_key_another_exercise_gets_to_first_is_taken_and_the_stage_complet
         .iter()
         .find(|leg| leg.vault_id == m.vault_id)
         .expect("the vault's leg");
-    assert_eq!(leg.leader, crate::sdk::route_seats::AtLeader::Taken);
+    assert_eq!(
+        leg.leader,
+        crate::sdk::route_seats::AtLeader::Taken,
+        "B's put lands behind A's exercise, and the leader's log decides it"
+    );
+    assert!(
+        values_past_the_leader(&set, attempt.routed())
+            .await
+            .iter()
+            .all(|value| *value != b_exercise),
+        "B carries nothing of its exercise past the leader"
+    );
+
+    // B's exercise at every later seat, first there, each copy carrying the
+    // record B's put got at the leader, second there behind A's.
+    let routed = attempt.routed();
+    let init = dsm::storage_cell::running_hash_init(routed.namespace(), routed.key());
+    let after_a = dsm::storage_cell::running_hash_next(
+        &init,
+        &dsm::storage_cell::entry_digest(&entry.encode()),
+    );
+    let b_at_leader = dsm::route_chain::leader_copy(routed, &b_exercise);
+    let b_record = dsm::route_chain::ChainSlot::Link(dsm::storage_cell::ArrivalRecord {
+        member_id: routed.route().leader().to_vec(),
+        namespace: routed.namespace().to_vec(),
+        key: *routed.key(),
+        index: 2,
+        running_hash: dsm::storage_cell::running_hash_next(
+            &after_a,
+            &dsm::storage_cell::entry_digest(&b_at_leader.encode()),
+        ),
+    });
     let client = SetClient::new(&set).expect("a client of the set");
-    let held = client
-        .held_at(attempt.routed().namespace(), attempt.routed().key())
-        .await;
-    let past_the_leader =
-        client.members().iter().zip(&held).filter(|(member, _)| {
-            member.member_id().as_bytes() != attempt.routed().route().leader()
-        });
-    for (member, values) in past_the_leader {
-        assert_eq!(
-            values.as_ref().expect("every member answers"),
-            &Vec::<Vec<u8>>::new(),
-            "{} holds a copy at the key",
-            member.member_id()
-        );
+    for position in 1..routed.route().seats().len() {
+        let copy = b_at_leader
+            .after_leader(position, b_record.clone(), routed.route())
+            .expect("B's copy for the position");
+        let seat = routed.route().seat(position).expect("a later seat");
+        client
+            .member(seat)
+            .expect("the seat is a member")
+            .put_cells(&[(copy.namespace.clone(), copy.key, copy.encode())])
+            .await
+            .expect("anyone may put at a seat");
     }
+
+    // A carries its exercise past the leader, where B's copies already are.
+    p.a.enter();
+    match complete_pending_fulfillment(
+        &p.a.router().core_sdk,
+        &set,
+        &dsm::sofi::resolve::AcceptedGeneses::default(),
+    )
+    .await
+    .expect("A's completion")
+    {
+        Completion::Written(..) => {}
+        other => panic!("A's completion is written: {other:?}"),
+    }
+    let (own, parents) = standing_of(&p.b);
+    let ctx = VerifierContext::new(&set, Some(own), parents.as_ref()).expect("a verifier");
+    let held = ctx
+        .verifier()
+        .read_attempt_cell(
+            &m.vault_id,
+            &genesis_root_of(&ctx.verifier(), &m.vault_id),
+            0,
+        )
+        .expect("read")
+        .expect("the key is decided");
+    assert_eq!(
+        held.value(),
+        Some(rival.as_slice()),
+        "A's exercise holds the key"
+    );
+    assert_ne!(held.value(), Some(b_exercise.as_slice()));
+    assert!(
+        matches!(
+            held.fact(),
+            CellFact::Held {
+                state: ChainState::Final,
+                ..
+            }
+        ),
+        "final for A's exercise, B's copies counted for nothing: {:?}",
+        held.fact()
+    );
 }
 
 /// Two trades built on one head, and the slower loses the key (phones,
@@ -4617,9 +4737,6 @@ async fn a_trade_that_loses_its_key_to_another_resolves_void_and_the_next_realiz
     realized_trade(&p, &m, 10).await;
     // A reader starts at the vault's newest proof record (SoFi Amendment
     // S36): the trades' records are published first.
-    crate::sdk::vault_proof_io::settled()
-        .await
-        .expect("the trades' proofs are published");
     forget_the_vault(&p.a, &m.vault_id);
     let (own_a, parents_a) = standing_of(&p.a);
     let ctx = VerifierContext::new(&set, Some(own_a), parents_a.as_ref()).expect("a verifier");
@@ -4858,9 +4975,6 @@ async fn a_quote_walks_only_the_route_it_takes() {
     };
     let one = create_vault(&p.a, (era, 50), (tkn, 5_000)).await;
     realized_through(&p.a, "sofi.trade", traded(one)).await;
-    crate::sdk::vault_proof_io::settled()
-        .await
-        .expect("the trade's record is published");
     for node in &p.nodes.nodes {
         node.forget_requests();
     }
@@ -4877,9 +4991,6 @@ async fn a_quote_walks_only_the_route_it_takes() {
         let vault_id = create_vault(&p.a, (era, 50), (tkn, 5_000)).await;
         realized_through(&p.a, "sofi.trade", traded(vault_id)).await;
     }
-    crate::sdk::vault_proof_io::settled()
-        .await
-        .expect("the trades' records are published");
     for node in &p.nodes.nodes {
         node.forget_requests();
     }
@@ -4899,6 +5010,33 @@ async fn a_quote_walks_only_the_route_it_takes() {
         per_vault * 2 < with_one,
         "each vault the quote did not take asked {per_vault} requests, not well below \
          the {with_one} of the quote that walked one vault to its head"
+    );
+
+    // SoFi Amendment S44: a vault whose genesis B accepted and kept is quoted
+    // from that genesis, re-accepted from its bytes; its locator is not
+    // scanned again.
+    for node in &p.nodes.nodes {
+        node.forget_requests();
+    }
+    let (route, _) = found(&invoke(&p.b, "sofi.findRoute", args(&request)).await);
+    assert_eq!(route[0].vault_id, one.to_vec());
+    let locator = crate::util::text_id::encode_base32_crockford(
+        &dsm::sofi::derive::vault_genesis_locator(&one),
+    );
+    let scans: usize = p
+        .nodes
+        .nodes
+        .iter()
+        .map(|node| {
+            node.requests()
+                .iter()
+                .filter(|request| request.contains(&locator))
+                .count()
+        })
+        .sum();
+    assert_eq!(
+        scans, 0,
+        "the kept genesis of the vault quoted is stood on, its locator not scanned"
     );
 }
 
@@ -5136,18 +5274,14 @@ async fn a_fulfillment_that_does_not_conform_is_never_published() {
     let (public_key, secret_key) =
         crate::sdk::signing_authority::current_keypair().expect("B's key");
     let att_a = crate::sdk::signing_authority::current_att_a().expect("B's AttA");
-    let precommit_signature =
-        dsm::crypto::sphincs::sphincs_sign(&secret_key, &checked.precommit_signing_digest())
-            .expect("B signs P");
     let attempts: Vec<_> = checked
         .precommit()
         .legs()
         .iter()
         .map(|leg| (leg.vault_id, 0))
         .collect();
-    let produced =
-        crate::sdk::sofi_sdk::build_fulfillment(&checked, precommit_signature, &attempts, att_a)
-            .expect("the producer builds F");
+    let produced = crate::sdk::sofi_sdk::build_fulfillment(&checked, &attempts, att_a)
+        .expect("the producer builds F");
     let built = produced
         .publish
         .iter()
@@ -5194,10 +5328,7 @@ async fn a_fulfillment_that_does_not_conform_is_never_published() {
                     body: &skipping,
                     signature: &signature,
                 },
-                ToPublish::Precommit(signed) => Publication::Precommit {
-                    body: &signed.body,
-                    signature: &signed.signature,
-                },
+                ToPublish::Precommit(body) => Publication::Precommit(body),
                 ToPublish::Preimage(preimage) => Publication::Preimage(preimage),
                 ToPublish::PolicyFulfillment(body) => Publication::PolicyFulfillment(body),
                 ToPublish::PreBalance(balance) => Publication::TraderPreBalance(balance),
@@ -5416,9 +5547,6 @@ async fn a_forged_vault_record_changes_nothing_a_walk_establishes_and_gives_way_
     for _ in 0..3 {
         realized_trade(&p, &m, 5).await;
     }
-    crate::sdk::vault_proof_io::settled()
-        .await
-        .expect("every trade's proof is published");
     let set = canonical_set(NETWORK).expect("the pinned set");
     let walk = || async {
         let (own, parents) = standing_of(&p.a);
@@ -5559,270 +5687,34 @@ fn genesis_at(d: &TestDevice, vault_id: &[u8; 32]) -> dsm::sofi::lineage::Accept
     }
 }
 
-/// The generations of `vault_id` with a published proof record Core
-/// verifies, from 1 up to the first without one.
+/// The generation of `vault_id`'s record in its header leader's last entry,
+/// the vault's newest state, as Core verifies it from the accepted genesis.
 async fn proven_generations(d: &TestDevice, vault_id: &[u8; 32]) -> Vec<u64> {
     let genesis = genesis_at(d, vault_id);
+    let (own, parents) = standing_of(d);
     let set = canonical_set(NETWORK).expect("the pinned set");
-    let mut proven = Vec::new();
-    for generation in 1.. {
-        let records = crate::sdk::vault_proof_io::records_at(&set, vault_id, generation)
-            .await
-            .expect("the records read");
-        let verified =
-            records.iter().find_map(|bytes| {
-                match dsm::sofi::vault_proof::verify_record(bytes, vault_id, genesis.genesis_root())
-                {
-                    Ok(head) => Some(head.generation()),
-                    Err(..) => None,
-                }
-            });
-        match verified {
-            Some(at) => proven.push(at),
-            None => return proven,
-        }
-    }
+    let ctx = VerifierContext::new(&set, Some(own), parents.as_ref()).expect("a verifier");
+    let mut proven: Vec<u64> = ctx
+        .verifier()
+        .header_records(vault_id, genesis.genesis_root())
+        .expect("the header cell read")
+        .iter()
+        .filter(|record| record.chain_start() == genesis.genesis_root())
+        .map(|record| record.header().generation)
+        .collect();
+    proven.sort_unstable();
+    proven.dedup();
     proven
-}
-
-/// SoFi Amendment S36, "Who proves", across a restart: the trader proves
-/// its trade's generation, and before its next trade waits for its earlier
-/// trades' records. B trades in the market; every member refuses the record
-/// while it is proven, so it is not published. While it cannot be, B's next
-/// trade is refused for it. The process ends: nothing it proved, started or
-/// established is kept in memory. B's next trade, in another vault, proves
-/// the record first, from the walk of the vault it is owed in, and nothing is
-/// owed after. Owing it again once it is published publishes nothing more,
-/// and publishing its bytes again changes nothing. A closes the other vault:
-/// a close has no record, and A owes none.
-///
-/// MUTATION CONTROLS: a trade that does not prove what this device owes
-/// (`prove_owed` not called from `trade`) leaves the record unpublished; a
-/// trade that waits for what is owed neither before anything is written
-/// (`wait_for_owed`) nor under the trade gate before its fulfillment is frozen
-/// (`prepare_fulfillment`) is not refused for it; either turns this red. The
-/// wait under the gate alone still refuses it, before anything is frozen.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
-async fn a_record_its_trader_never_published_is_proven_before_its_next_trade_after_a_restart() {
-    let p = Pair::boot(500, 200).await;
-    let m = open_market(&p).await;
-    let other = {
-        let tkb = create_token(&p.a, "TKB", 10_000).await;
-        let vault_id = create_vault(&p.a, (m.era, 100), (tkb, 1_000)).await;
-        adopt(&p.b, &tkb).await;
-        set_up(&p.b, &vault_id).await;
-        Market {
-            vault_id,
-            era: m.era,
-            tkn: tkb,
-        }
-    };
-    let members: Vec<String> = p
-        .nodes
-        .nodes
-        .iter()
-        .map(|node| node.member_id.clone())
-        .collect();
-    realized_trade(&p, &m, 5).await;
-    p.nodes.refuse_object_writes(&members).await;
-    crate::sdk::vault_proof_io::settled()
-        .await
-        .expect("the proof ends, its record refused");
-    p.nodes.accept_object_writes(&members).await;
-    assert_eq!(
-        proven_generations(&p.b, &m.vault_id).await,
-        Vec::<u64>::new(),
-        "no member took the trade's record"
-    );
-    p.b.enter();
-    assert_eq!(
-        crate::sdk::vault_proof_io::owed()
-            .expect("the proofs owed")
-            .len(),
-        1,
-        "B owes the record of its trade"
-    );
-    // While no member takes it, B's next trade waits for it: refused. Only the
-    // record is refused, so the trade's own writes are not what stops it.
-    p.nodes
-        .refuse_object_writes_under(
-            &members,
-            dsm::common::domain_tags::TAG_DSM_SOFI_VAULT_PROOF_RECORD.source_bytes(),
-        )
-        .await;
-    let r = invoke(&p.b, "sofi.trade", args(&trade_request(&p, &other, 5))).await;
-    p.nodes.accept_object_writes(&members).await;
-    let Some(why) = r.error_message.clone() else {
-        panic!("B's trade is refused while its earlier record is owed: {r:?}");
-    };
-    assert!(
-        why.contains("SoFi Amendment S36"),
-        "refused for the record it owes: {why}"
-    );
-    // The process ends.
-    crate::sdk::final_reads::forget_everything();
-    crate::sdk::vault_proof_io::forget_everything();
-    realized_trade(&p, &other, 5).await;
-    crate::sdk::vault_proof_io::settled()
-        .await
-        .expect("every proof is published");
-    assert_eq!(
-        proven_generations(&p.b, &m.vault_id).await,
-        vec![1],
-        "B's next trade proved the record its earlier process left owed"
-    );
-    p.b.enter();
-    assert_eq!(
-        crate::sdk::vault_proof_io::owed().expect("the proofs owed"),
-        Vec::<([u8; 32], u64)>::new(),
-        "nothing is owed once it is published"
-    );
-    // Republishing is idempotent. Owed again after a restart, the record is
-    // found published and nothing more is proven or published; its bytes put
-    // again are the same object.
-    let set = canonical_set(NETWORK).expect("the pinned set");
-    let published = crate::sdk::vault_proof_io::records_at(&set, &m.vault_id, 1)
-        .await
-        .expect("the records read");
-    assert_eq!(published.len(), 1, "one record at generation 1");
-    // A process that ends after the record is published and before it clears
-    // what it owed leaves the row behind.
-    {
-        let binding = crate::storage::client_db::get_connection().expect("the store");
-        let conn = binding.lock().expect("the store");
-        conn.execute(
-            "INSERT INTO sofi_vault_proof_owed(vault_id, generation) VALUES (?1, 1)",
-            rusqlite::params![m.vault_id.as_slice()],
-        )
-        .expect("owed again");
-    }
-    crate::sdk::final_reads::forget_everything();
-    crate::sdk::vault_proof_io::forget_everything();
-    realized_trade(&p, &other, 5).await;
-    crate::sdk::vault_proof_io::settled()
-        .await
-        .expect("every proof is published");
-    crate::sdk::vault_proof_io::publish(&set, &published[0])
-        .await
-        .expect("the same record put again");
-    assert_eq!(
-        crate::sdk::vault_proof_io::records_at(&set, &m.vault_id, 1)
-            .await
-            .expect("the records read"),
-        published,
-        "still the one record at generation 1"
-    );
-    p.b.enter();
-    assert_eq!(
-        crate::sdk::vault_proof_io::owed().expect("the proofs owed"),
-        Vec::<([u8; 32], u64)>::new(),
-        "nothing is owed once it is found published"
-    );
-    // A close has no record (SoFi Amendment S36), and is never owed.
-    realized_through(
-        &p.a,
-        "sofi.close",
-        args(&generated::SofiCloseRequest {
-            vault_id: other.vault_id.to_vec(),
-        }),
-    )
-    .await;
-    p.a.enter();
-    assert_eq!(
-        crate::sdk::vault_proof_io::owed().expect("the proofs owed"),
-        Vec::<([u8; 32], u64)>::new(),
-        "A owes no record of its close"
-    );
-}
-
-/// SoFi Amendment S36 with two trades of one device started together: no
-/// member takes a record, so the first trade to commit leaves its record
-/// owed. The second waits for the first's turn to end: the first answers
-/// with its own realized position, and the second is refused because that
-/// record is owed. Neither finishes the other's fulfillment in its place, so
-/// the trade that realized is never answered with an error.
-///
-/// MUTATION CONTROL: a turn released once the fulfillment is published (the
-/// earlier gate) lets the second request finish the first's fulfillment in
-/// its place, and both answer with an error; this turns red.
-/// The device's position advances by one.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
-async fn two_trades_started_together_never_both_pass_the_wait_for_owed_records() {
-    let p = Pair::boot(500, 200).await;
-    let m = open_market(&p).await;
-    let other = {
-        let tkb = create_token(&p.a, "TKB", 10_000).await;
-        let vault_id = create_vault(&p.a, (m.era, 100), (tkb, 1_000)).await;
-        adopt(&p.b, &tkb).await;
-        set_up(&p.b, &vault_id).await;
-        Market {
-            vault_id,
-            era: m.era,
-            tkn: tkb,
-        }
-    };
-    let members: Vec<String> = p
-        .nodes
-        .nodes
-        .iter()
-        .map(|node| node.member_id.clone())
-        .collect();
-    p.nodes
-        .refuse_object_writes_under(
-            &members,
-            dsm::common::domain_tags::TAG_DSM_SOFI_VAULT_PROOF_RECORD.source_bytes(),
-        )
-        .await;
-    let before = admitted_position(&p.b);
-    let (first, second) = tokio::join!(
-        invoke(&p.b, "sofi.trade", args(&trade_request(&p, &m, 5))),
-        invoke(&p.b, "sofi.trade", args(&trade_request(&p, &other, 5))),
-    );
-    crate::sdk::vault_proof_io::settled()
-        .await
-        .expect("the proofs end, their records refused");
-    p.nodes.accept_object_writes(&members).await;
-    let (realized, waited) = if first.success {
-        (&first, &second)
-    } else {
-        (&second, &first)
-    };
-    assert!(
-        realized.success,
-        "the trade that realizes answers with its position: {first:?} {second:?}"
-    );
-    assert!(
-        !waited.success
-            && waited
-                .error_message
-                .as_deref()
-                .is_some_and(|why| why.contains("SoFi Amendment S36")),
-        "the other trade waits for the first's record: {waited:?}"
-    );
-    p.b.enter();
-    assert_eq!(
-        admitted_position(&p.b),
-        before + 1,
-        "one of the two trades realizes and the other is refused: {first:?} {second:?}"
-    );
-    assert_eq!(
-        crate::sdk::vault_proof_io::owed()
-            .expect("the proofs owed")
-            .len(),
-        1,
-        "B owes the record of its one trade"
-    );
 }
 
 /// Owner ruling 2026-11-22, end to end: every trade leaves its vault's state
 /// and a proof of every step back to the genesis in one record, and a wallet
 /// that holds nothing of the vault starts at the newest one. After three
 /// trades, each trade's generation has a record Core verifies. B forgets the
-/// vault: the record at generation 3 verifies and its trade is its parent's
-/// last link, read from the trade's own objects (SoFi Amendment S34), so B's
-/// chain starts at that record's root; nothing below it is read or recorded. B then trades from it, the position
+/// vault: the header leader's last entry, the record at generation 3, is read
+/// once, and its recursive proof stands for every step below it, so B's chain
+/// starts at that record's root; nothing below it is read, checked again or
+/// recorded. B then trades from it, the position
 /// realizes, B is credited, generation 4 gets its record, and A's chain and
 /// B's agree.
 ///
@@ -5837,13 +5729,10 @@ async fn a_wallet_that_holds_nothing_starts_at_the_newest_proof_and_trades() {
     for _ in 0..3 {
         realized_trade(&p, &m, 5).await;
     }
-    crate::sdk::vault_proof_io::settled()
-        .await
-        .expect("every trade's proof is published");
     assert_eq!(
         proven_generations(&p.b, &m.vault_id).await,
-        vec![1, 2, 3],
-        "each trade left a record Core verifies"
+        vec![3],
+        "the header leader's last entry is the third trade's record"
     );
 
     forget_the_vault(&p.b, &m.vault_id);
@@ -5851,7 +5740,7 @@ async fn a_wallet_that_holds_nothing_starts_at_the_newest_proof_and_trades() {
     assert_eq!(
         (chain.base(), chain.head().map(|h| h.0)),
         (3, Some(3)),
-        "B's chain starts at the newest record, its trade the parent's last link"
+        "B's chain starts at the newest record, its proof standing for the history"
     );
     let rows = crate::storage::client_db::sofi_vault_head::recorded_generations(&m.vault_id)
         .expect("B's record");
@@ -5864,12 +5753,9 @@ async fn a_wallet_that_holds_nothing_starts_at_the_newest_proof_and_trades() {
     let tkn_before = balance(&p.b, &m.tkn);
     realized_trade(&p, &m, 5).await;
     assert!(balance(&p.b, &m.tkn) > tkn_before, "B is credited");
-    crate::sdk::vault_proof_io::settled()
-        .await
-        .expect("the trade's proof is published");
     assert_eq!(
         proven_generations(&p.b, &m.vault_id).await,
-        vec![1, 2, 3, 4],
+        vec![4],
         "the trade from the record left the next record"
     );
     let chain = chain_at_b(&p, &m);
@@ -5910,9 +5796,6 @@ async fn a_reader_that_never_traded_reads_the_head_without_the_history() {
             realized_trade(&p, &m, 5).await;
             trades += 1;
         }
-        crate::sdk::vault_proof_io::settled()
-            .await
-            .expect("every trade's proof is published");
         forget_the_vault(&c, &m.vault_id);
         c.enter();
         {
@@ -5952,16 +5835,15 @@ async fn a_reader_that_never_traded_reads_the_head_without_the_history() {
     );
 }
 
-/// MR-DSM-0331, the audit decision on the generation budget: a walk that
-/// cannot read what follows a generation ends as "not complete yet", never
-/// as a shorter chain read as the head. After two trades, B's verifier
-/// accepts the vault's genesis, then forgets every read it kept, and three
-/// of the five members go down: no cell of the vault reads final. B's walk
-/// stops at the genesis and says it is not complete. With every member back
-/// up, the vault's head read from that chain is the network status "not
-/// complete yet", not the genesis.
-/// MUTATION CONTROL: `head_of` reading the head of a chain that is not
-/// complete (`not_complete_read_as_head`) turns this red.
+/// MR-DSM-0331 under SoFi Amendments S36 and S40: a vault's chain is read
+/// from its newest record alone, the header leader's last entry, whose
+/// recursive proof stands for the vault's whole history. After two trades,
+/// with every member down but the header's leader, B's chain stands at the
+/// second generation: no cell of the vault is read. With only the header's
+/// leader down, B's chain is a read that failed, never the genesis read as
+/// the vault's head.
+/// MUTATION CONTROL: `newest_head` answering "no record" for a header it
+/// could not read turns the second half red.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_walk_that_cannot_read_what_follows_is_not_complete_and_never_the_head() {
@@ -5972,43 +5854,62 @@ async fn a_walk_that_cannot_read_what_follows_is_not_complete_and_never_the_head
     }
     let (own, parents) = standing_of(&p.b);
     let set = canonical_set(NETWORK).expect("the pinned set");
+    let members = crate::sdk::storage_set::as_ccb_members(&set).expect("the set's members");
+    let accepted = |ctx: &VerifierContext<'_>| {
+        assert!(
+            matches!(
+                ctx.verifier()
+                    .vault_genesis(&m.vault_id)
+                    .expect("the genesis read"),
+                dsm::sofi::resolve::VaultGenesis::Accepted(..)
+            ),
+            "B accepts the vault's genesis"
+        );
+    };
     let ctx = VerifierContext::new(&set, Some(own), parents.as_ref()).expect("a verifier");
-    let verifier = ctx.verifier();
-    assert!(
-        matches!(
-            verifier
-                .vault_genesis(&m.vault_id)
-                .expect("the genesis read"),
-            dsm::sofi::resolve::VaultGenesis::Accepted(..)
-        ),
-        "B accepts the vault's genesis"
-    );
-    crate::sdk::final_reads::forget_everything();
-    let everyone: Vec<String> = p.nodes.members().into_iter().map(|(id, ..)| id).collect();
-    let down = everyone[..3].to_vec();
-    p.nodes.take_down(&down).await;
+    accepted(&ctx);
+    let header = dsm::sofi::exercise::HeaderCell::new(
+        &m.vault_id,
+        &genesis_root_of(&ctx.verifier(), &m.vault_id),
+        &members,
+        &set.id(),
+    )
+    .expect("the vault's header cell");
+    let leader = member_name(header.routed().route().leader());
+    let others: Vec<String> = p
+        .nodes
+        .members()
+        .into_iter()
+        .map(|(id, ..)| id)
+        .filter(|id| *id != leader)
+        .collect();
 
-    let chain = verifier
+    crate::sdk::final_reads::forget_everything();
+    p.nodes.take_down(&others).await;
+    let chain = ctx
+        .verifier()
         .chain(&m.vault_id)
-        .expect("a walk that reads too little is no error");
+        .expect("the header's leader answers");
     assert_eq!(
         chain.head().map(|h| h.0),
-        Some(0),
-        "the walk stands at the genesis"
+        Some(2),
+        "the chain stands at the newest record, from its leader alone"
     );
-    let Some(why) = chain.not_complete() else {
-        panic!("a walk that could not read past the genesis says it is complete");
-    };
-    log::info!("[sofi chain] not complete: {why}");
-    p.nodes.bring_up(&down).await;
-    let Err(head) = crate::sdk::sofi_flow::head_of(&set, &verifier, &m.vault_id, chain).await
-    else {
-        panic!("the head of a walk that is not complete was read as the vault's head");
-    };
-    assert!(
-        head.to_string().contains("not complete yet"),
-        "the head is the network status: {head}"
-    );
+    p.nodes.bring_up(&others).await;
+
+    let ctx = VerifierContext::new(&set, Some(own), parents.as_ref()).expect("a verifier");
+    accepted(&ctx);
+    crate::sdk::final_reads::forget_everything();
+    p.nodes.take_down(std::slice::from_ref(&leader)).await;
+    let read = ctx.verifier().chain(&m.vault_id);
+    p.nodes.bring_up(std::slice::from_ref(&leader)).await;
+    match read {
+        Err(why) => println!("the chain is not read: {why:?}"),
+        Ok(chain) => panic!(
+            "a header its leader did not answer for was read as a chain at {:?}",
+            chain.head().map(|h| h.0)
+        ),
+    }
 }
 
 /// The market policy an accepted genesis commits; a test's vault is a market.
@@ -6762,9 +6663,7 @@ impl dsm::sofi::resolve::SofiReads for CountingReads<'_> {
         &self,
         id: &[u8; 32],
     ) -> Result<
-        dsm::sofi::storage::Resolved<
-            dsm::sofi::publication::Signed<dsm::sofi::wire::TraderPrecommitBody>,
-        >,
+        dsm::sofi::storage::Resolved<dsm::sofi::wire::TraderPrecommitBody>,
         dsm::sofi::resolve::ReadFailure,
     > {
         self.live.precommit(id)
@@ -6860,12 +6759,12 @@ impl dsm::sofi::resolve::SofiReads for CountingReads<'_> {
     ) -> Result<Option<dsm::sofi::wire::VaultStateLeaf>, dsm::sofi::resolve::ReadFailure> {
         self.live.vault_state_at(vault_id, root)
     }
-    fn proof_record_candidates(
+    fn header_cell(
         &self,
-        genesis: &dsm::sofi::lineage::AcceptedVaultGenesis,
-        root: Option<&[u8; 32]>,
-    ) -> Result<Vec<Vec<u8>>, dsm::sofi::resolve::ReadFailure> {
-        self.live.proof_record_candidates(genesis, root)
+        cell: &dsm::sofi::exercise::HeaderCell,
+        count: u64,
+    ) -> Result<dsm::sofi::exercise::HeaderRead, dsm::sofi::resolve::ReadFailure> {
+        self.live.header_cell(cell, count)
     }
     fn trader_root_at(
         &self,
@@ -6932,21 +6831,6 @@ impl dsm::sofi::resolve::SofiReads for CountingReads<'_> {
     ) -> Result<dsm::sofi::resolve::KeptCompletion, dsm::sofi::resolve::ReadFailure> {
         self.live.kept_completion(cell, value)
     }
-    fn fresh_cell(
-        &self,
-        cell: &dsm::route_chain::RoutedCell,
-        keep: &(dyn Fn(&dsm::route_chain::RouteEntry) -> bool + Sync),
-    ) -> Result<dsm::route_chain::CellEvidence, dsm::sofi::resolve::ReadFailure> {
-        self.live.fresh_cell(cell, keep)
-    }
-    fn refute_completion(
-        &self,
-        cell: &dsm::route_chain::RoutedCell,
-        proof: &dsm::route_chain::CompletionProof,
-        why: &dsm::route_chain::ProofInvalid,
-    ) -> Result<(), dsm::sofi::resolve::ReadFailure> {
-        self.live.refute_completion(cell, proof, why)
-    }
     fn kept_judgement(
         &self,
         key: &dsm::sofi::resolve::JudgedKey,
@@ -6960,14 +6844,28 @@ impl dsm::sofi::resolve::SofiReads for CountingReads<'_> {
     ) -> Result<(), dsm::sofi::resolve::ReadFailure> {
         self.live.keep_judgement(key, judgement)
     }
+    fn kept_genesis(
+        &self,
+        vault_id: &[u8; 32],
+    ) -> Result<Option<dsm::sofi::resolve::KeptGenesis>, dsm::sofi::resolve::ReadFailure> {
+        self.live.kept_genesis(vault_id)
+    }
+    fn keep_genesis(
+        &self,
+        vault_id: &[u8; 32],
+        kept: &dsm::sofi::resolve::KeptGenesis,
+    ) -> Result<(), dsm::sofi::resolve::ReadFailure> {
+        self.live.keep_genesis(vault_id, kept)
+    }
 }
 
 /// A quote's verifiers read a vault's genesis from the network once. The
 /// rig's quote took minutes because each of a request's verifiers read the
 /// genesis again: a scan of its locator and a walk of its owner's lineage
 /// every time. B accepts A's vault's genesis twice, walks its chain, and
-/// asks for its genesis once more; the owner's lineage is walked once, and
-/// the locator is read each time.
+/// asks for its genesis once more; the owner's lineage is walked once and
+/// the locator scanned once: a vault has one accepted genesis (SoFi
+/// Amendment S43).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_request_reads_each_vaults_genesis_once() {
@@ -7008,18 +6906,18 @@ async fn a_request_reads_each_vaults_genesis_once() {
     ));
     assert_eq!(
         reads.counts(),
-        (1, 4),
-        "one walk of the owner's lineage; the genesis locator read each time it was asked"
+        (1, 1),
+        "one walk of the owner's lineage and one scan of the genesis locator"
     );
 }
 
-/// One operation's verifiers share the vault geneses it accepted, and a new
-/// operation's do not. On the rig a trade built three contexts — the check,
-/// the plan at the heads, the settle — and each walked both vault owners'
-/// lineages from activation: two minutes of a four-and-a-half-minute trade.
-/// Two verifiers sharing one operation's memo walk the owner's lineage once
-/// and read the genesis locator each time; a verifier of a new operation
-/// walks it again.
+/// A vault genesis this device accepted is kept (SoFi Amendment S43). On
+/// the rig a trade built three contexts — the check, the plan at the heads,
+/// the settle — and each walked both vault owners' lineages from
+/// activation: two minutes of a four-and-a-half-minute trade. Two verifiers
+/// sharing one operation's memo walk the owner's lineage once and scan the
+/// genesis locator once; a verifier of a new operation, with an empty memo,
+/// re-accepts the kept genesis and does neither.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn an_operations_verifiers_share_the_geneses_it_accepted() {
@@ -7059,16 +6957,16 @@ async fn an_operations_verifiers_share_the_geneses_it_accepted() {
     assert!(accepted_by(&verifier(&operation)), "the settle");
     assert_eq!(
         reads.counts(),
-        (1, 2),
-        "one operation: the owner's lineage walked once, the locator read twice"
+        (1, 1),
+        "one operation: the owner's lineage walked once, the locator scanned once"
     );
     assert!(accepted_by(&verifier(
         &dsm::sofi::resolve::AcceptedGeneses::default()
     )));
     assert_eq!(
         reads.counts(),
-        (2, 3),
-        "a new operation walks the owner's lineage again"
+        (1, 1),
+        "a new operation stands on the kept genesis: no walk and no scan"
     );
 }
 
@@ -7207,9 +7105,6 @@ async fn one_resolution_asks_each_node_for_a_final_cell_or_an_object_once() {
     // nothing yet finds it. A reader starts at a vault's newest proof
     // record (SoFi Amendment S36): the position's own records are published
     // first.
-    crate::sdk::vault_proof_io::settled()
-        .await
-        .expect("the position's proofs are published");
     let (own, parents) = standing_of(&p.b);
     let reading = VerifierContext::new(&set, Some(own), parents.as_ref()).expect("a verifier");
     let verifier = reading.verifier();
@@ -7354,66 +7249,23 @@ fn kept_value(cell: &dsm::route_chain::RoutedCell) -> Vec<u8> {
     .expect("B keeps the proof's value")
 }
 
-/// Why B's fresh reads refuted its kept proof at `cell`, if they did.
-fn refuted_at(cell: &dsm::route_chain::RoutedCell) -> Option<String> {
-    crate::storage::client_db::completion_proofs::refuted(cell, &kept_value(cell))
-        .expect("B's refutations")
-}
-
-/// B's kept proof at `cell` with the running hash of its last link changed:
-/// a record no seat ever returned there.
-fn corrupt_last_link(cell: &dsm::route_chain::RoutedCell) {
-    let slots = kept_slots(cell);
-    let last = slots.len() - 1;
-    let mut slot = generated::ChainSlotV1::decode(slots[last].as_slice()).expect("a kept slot");
-    let Some(generated::chain_slot_v1::Kind::Link(record)) = slot.kind.as_mut() else {
-        panic!("a completion proof ends with a link");
-    };
-    record.running_hash[0] ^= 0x01;
-    let conn = crate::storage::client_db::get_connection().expect("B's database");
-    let conn = conn.lock().expect("B's database lock");
-    let changed = conn
-        .execute(
-            "UPDATE completion_proof_slot SET slot = ?1
-              WHERE namespace = ?2 AND cell_key = ?3 AND seed = ?4 AND committed_set_id = ?5
-                AND position = ?6",
-            rusqlite::params![
-                slot.encode_to_vec(),
-                cell.namespace(),
-                cell.key().as_slice(),
-                cell.seed().as_slice(),
-                cell.committed_set_id().as_slice(),
-                i64::try_from(last).expect("a position")
-            ],
-        )
-        .expect("the kept slot is changed");
-    assert_eq!(changed, 1, "one kept slot changed");
-}
-
-/// SoFi Amendment S10 and the owner's ruling (2026-10-24): a final value a
-/// DLV unlock relies on is relied on only through its kept completion proof,
-/// checked against fresh reads of the seats, never against the reads it was
-/// built from or any kept since. Failure to establish validity is not proof
-/// of invalidity.
+/// SoFi Amendment S42 (owner, 2026-12-06, superseding the S10 ruling of
+/// 2026-10-24): a final value is relied on from the authenticated reads that
+/// showed it final, and nothing is read again for it. A final value holds its
+/// cell for good (§9; `DSMRouteChain.final_stable`), so a fresh read could
+/// only show the same value final again, or fail for want of seats.
 ///
 /// B trades. In the process B then runs, a verifier relies on the vault key
-/// the trade consumed: the proof holds over fresh reads, and those reads are
-/// kept. With every member down, a later verifier still finds the key final
-/// in the reads kept, and the fresh reads show nothing: the key is not
-/// established, and the kept proof stands, neither refuted nor replaced. With
-/// the members back the key is relied on again. Once B's kept proof names a
-/// link no seat returned, fresh reads refute it: the key is not established
-/// through it, the refutation is recorded, and a later verifier still does
-/// not rely on it. None of it moves B's trade: its position and its balances
-/// stand.
-/// MUTATION CONTROL: checking the kept proof against the reads that showed
-/// the key final rather than fresh ones relies on the key with every member
-/// down and turns this red; reading a refutation as not yet shown leaves
-/// nothing recorded and turns this red; reading a missing fresh read as a
-/// refutation records one with every member down and turns this red.
+/// the trade consumed, and keeps the proof with the reads that showed it.
+/// With every member down, a later verifier still relies on the key: the
+/// reads kept establish it, and no seat is asked. A proof recorded refuted
+/// before S42 stays refuted: the key is not relied on through it. None of it
+/// moves B's trade: its position and its balances stand.
+/// MUTATION CONTROL: reading the cell fresh before relying on a kept final,
+/// as S10 did, finds no member up and turns this red.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
-async fn a_final_vault_key_is_relied_on_only_through_a_proof_fresh_reads_hold() {
+async fn a_final_vault_key_is_relied_on_from_the_reads_that_showed_it_final() {
     let mut p = Pair::boot(500, 200).await;
     let m = open_market(&p).await;
     realized_trade(&p, &m, 10).await;
@@ -7440,7 +7292,7 @@ async fn a_final_vault_key_is_relied_on_only_through_a_proof_fresh_reads_hold() 
                 ..
             })
         ),
-        "the key B's trade consumed is relied on through a proof fresh reads hold: {relied:?}"
+        "the key B's trade consumed is relied on: {relied:?}"
     );
     let kept = kept_slots(cell.routed());
     assert_ne!(
@@ -7456,45 +7308,25 @@ async fn a_final_vault_key_is_relied_on_only_through_a_proof_fresh_reads_hold() 
         .map(|(member, ..)| member)
         .collect();
     p.nodes.take_down(&members).await;
-    let unread = consumed_key_reading(&p, &set, &m.vault_id, &root);
-    assert!(
-        matches!(&unread, Err(missing) if *missing != dsm::route_chain::Missing::CompletionRefuted),
-        "with every member down the key is not established: {unread:?}"
-    );
-    assert_eq!(
-        refuted_at(cell.routed()),
-        None,
-        "nothing is refuted for want of reads"
-    );
-    assert_eq!(kept_slots(cell.routed()), kept, "the kept proof stands");
-    p.nodes.bring_up(&members).await;
     assert_eq!(
         consumed_key_reading(&p, &set, &m.vault_id, &root),
         relied,
-        "with the members back the key is relied on again"
+        "with every member down the key is relied on from the reads kept"
     );
+    assert_eq!(kept_slots(cell.routed()), kept, "the kept proof stands");
+    p.nodes.bring_up(&members).await;
 
-    corrupt_last_link(cell.routed());
-    let corrupted = kept_slots(cell.routed());
-    assert_eq!(
-        consumed_key_reading(&p, &set, &m.vault_id, &root),
-        Err(dsm::route_chain::Missing::CompletionRefuted),
-        "fresh reads refute a proof naming a link no seat returned"
-    );
-    assert_ne!(
-        refuted_at(cell.routed()),
+    crate::storage::client_db::completion_proofs::refute(
+        cell.routed(),
+        &kept_value(cell.routed()),
         None,
-        "the refutation is recorded"
-    );
+        "refuted by fresh reads before SoFi Amendment S42",
+    )
+    .expect("a refutation recorded");
     assert_eq!(
         consumed_key_reading(&p, &set, &m.vault_id, &root),
         Err(dsm::route_chain::Missing::CompletionRefuted),
-        "a later verifier does not rely on the refuted proof"
-    );
-    assert_eq!(
-        kept_slots(cell.routed()),
-        corrupted,
-        "the refuted proof is not replaced"
+        "a proof refuted before S42 stays refuted"
     );
     assert_eq!(
         (
@@ -7971,7 +7803,7 @@ async fn a_tombstone_is_taken_in_under_the_authority_the_device_anchored() {
 /// P's P(E).
 type PendingObjects = (
     dsm::sofi::publication::Signed<TraderFulfillmentBody>,
-    dsm::sofi::publication::Signed<TraderPrecommitBody>,
+    TraderPrecommitBody,
     dsm::sofi::wire::SettlementPreimage,
 );
 
@@ -8009,7 +7841,7 @@ async fn pending_objects_of(
         Resolved::Kept(signed) => signed,
         other => panic!("P is stored under its id: {other:?}"),
     };
-    let preimage = match fetch_preimage(set, precommit.body.external_commitment())
+    let preimage = match fetch_preimage(set, precommit.external_commitment())
         .await
         .expect("read")
     {
@@ -8073,12 +7905,9 @@ async fn a_precommit_first_at_its_root_cell_takes_nothing_from_the_position() {
     let root_cell = pair.root().routed();
 
     let (.., precommit, _) = pending_objects_of(&p.b, &set).await;
-    let p_bytes = Publication::Precommit {
-        body: &precommit.body,
-        signature: &precommit.signature,
-    }
-    .object_bytes()
-    .expect("P's envelope");
+    let p_bytes = Publication::Precommit(&precommit)
+        .object_bytes()
+        .expect("P's envelope");
     assert!(
         dsm::economic::register::root_claim_naming(&p_bytes, root_cell.key()).is_none(),
         "P names no root cell"
@@ -8493,7 +8322,7 @@ async fn a_conditional_parent_claim_is_an_own_closure_object_only_once_final() {
     };
     trade_held_at_its_pair(&p, &m, &set).await;
     let (.., precommit, preimage) = pending_objects_of(&p.b, &set).await;
-    let parent = precommit.body.parent_reference();
+    let parent = precommit.parent_reference();
     assert!(
         matches!(
             parent,
@@ -8511,7 +8340,7 @@ async fn a_conditional_parent_claim_is_an_own_closure_object_only_once_final() {
     crate::sdk::final_reads::forget_everything();
     p.nodes.take_down(&down).await;
     p.b.enter();
-    let short = crate::sdk::sofi_advance::own_closure_objects(&set, &precommit.body, &preimage)
+    let short = crate::sdk::sofi_advance::own_closure_objects(&set, &precommit, &preimage)
         .await
         .expect("B's own closure objects");
     p.nodes.bring_up(&down).await;
@@ -8522,7 +8351,7 @@ async fn a_conditional_parent_claim_is_an_own_closure_object_only_once_final() {
     );
 
     p.b.enter();
-    let full = crate::sdk::sofi_advance::own_closure_objects(&set, &precommit.body, &preimage)
+    let full = crate::sdk::sofi_advance::own_closure_objects(&set, &precommit, &preimage)
         .await
         .expect("B's own closure objects");
     let bytes = full
@@ -8577,24 +8406,37 @@ async fn a_fulfillment_that_does_not_conform_is_not_installed() {
         &derive::fulfillment_signing_digest(&skipping),
     )
     .expect("B signs it");
-    let own_objects =
-        crate::sdk::sofi_advance::own_closure_objects(&set, &precommit.body, &preimage)
-            .await
-            .expect("B's own closure objects");
+    let own_objects = crate::sdk::sofi_advance::own_closure_objects(&set, &precommit, &preimage)
+        .await
+        .expect("B's own closure objects");
     let request = crate::sdk::sofi_register::InstallRequest {
-        precommit: &precommit.body,
-        precommit_signature: &precommit.signature,
+        precommit: &precommit,
         preimage: &preimage,
         fulfillment: &skipping,
         fulfillment_signature: &signature,
         own_objects: &own_objects,
     };
-    let cells = crate::sdk::sofi_register::cells_of(&set, &precommit.body, &skipping)
+    let cells = crate::sdk::sofi_register::cells_of(&set, &precommit, &skipping)
         .expect("the cells of F's position");
     let (own, parents) = standing_of(&p.b);
     let ctx = VerifierContext::new(&set, Some(own), parents.as_ref()).expect("a verifier");
-    let installed =
-        crate::sdk::sofi_register::install_fulfillment(&ctx.verifier(), &set, &request).await;
+    let evidence = match ctx
+        .verifier()
+        .acquire_conformance_evidence(&request.objects())
+        .expect("evidence acquired")
+    {
+        dsm::sofi::resolve::Acquired::Complete(evidence) => evidence,
+        dsm::sofi::resolve::Acquired::Exhausted(missing) => {
+            panic!("evidence missing: {missing:?}")
+        }
+    };
+    let installed = crate::sdk::sofi_register::install_fulfillment(
+        &ctx.verifier(),
+        &set,
+        &request,
+        &evidence,
+    )
+    .await;
     assert!(
         matches!(
             installed,
@@ -8674,12 +8516,9 @@ async fn an_object_damaged_at_its_members_is_never_read_as_other_bytes() {
         Resolved::Kept(signed) => signed,
         other => panic!("P is stored under its id: {other:?}"),
     };
-    let stored = Publication::Precommit {
-        body: &precommit.body,
-        signature: &precommit.signature,
-    }
-    .object_bytes()
-    .expect("P's envelope");
+    let stored = Publication::Precommit(&precommit)
+        .object_bytes()
+        .expect("P's envelope");
     let addr = dsm::storage_object::immutable_addr(TAG_DSM_SOFI_PRECOMMIT_OBJECT, &stored);
     let mut damaged = stored.clone();
     let last = damaged.len() - 1;
@@ -8851,7 +8690,11 @@ async fn a_creation_the_device_cannot_fund_publishes_no_genesis() {
         geneses().await.iter().all(|n| *n == 0),
         "no member holds a genesis of the refused creation"
     );
-    assert_eq!(admitted_position(&p.a) + 1, position, "nothing was admitted");
+    assert_eq!(
+        admitted_position(&p.a) + 1,
+        position,
+        "nothing was admitted"
+    );
 
     let created = create_vault(&p.a, (era, 100), (tkn, 1_000)).await;
     assert_eq!(created, vault, "the vault its creation position derives");
@@ -8869,9 +8712,6 @@ async fn vault_head(
 ) -> dsm::sofi::wire::VaultStateLeaf {
     // The trades' proof records are published first: the walk starts at the
     // vault's newest record (SoFi Amendment S36).
-    crate::sdk::vault_proof_io::settled()
-        .await
-        .expect("the trades' proofs are published");
     let (own, parents) = standing_of(d);
     let ctx = VerifierContext::new(set, Some(own), parents.as_ref()).expect("a verifier");
     let (head, ..) = crate::sdk::sofi_flow::vault_at_head(set, &ctx.verifier(), vault_id)
@@ -8889,7 +8729,7 @@ fn reader_reads(
     vault_id: &[u8; 32],
     locked: Wallet,
 ) -> HeadRead {
-    use dsm::sofi::resolve::{SofiReads as _, VaultGenesis};
+    use dsm::sofi::resolve::VaultGenesis;
     crate::sdk::final_reads::forget_everything();
     match locked {
         Wallet::Locked => {
@@ -8919,29 +8759,14 @@ fn reader_reads(
     let state = if root == *genesis.genesis_root() {
         Some(genesis.state().clone())
     } else {
-        match verifier
-            .reads
-            .proof_record_candidates(&genesis, Some(&root))
-        {
-            Ok(records) => {
-                // As Core's own verifier takes a state from a record: the
-                // first whose proof Core verifies and whose root is this one.
-                let mut at_root = None;
-                for bytes in &records {
-                    if let Ok(head) = dsm::sofi::vault_proof::verify_record(
-                        bytes,
-                        vault_id,
-                        genesis.genesis_root(),
-                    ) {
-                        if *head.root() == root {
-                            at_root = Some(head.tree().state.clone());
-                            break;
-                        }
-                    }
-                }
-                at_root
-            }
-            Err(failure) => return HeadRead::NoChain(format!("its proof records: {failure}")),
+        match verifier.header_records(vault_id, genesis.genesis_root()) {
+            Ok(records) => records
+                .iter()
+                .find(|record| {
+                    record.header().root == root && record.chain_start() == genesis.genesis_root()
+                })
+                .map(|record| record.tree().state.clone()),
+            Err(failure) => return HeadRead::NoChain(format!("its header cell: {failure}")),
         }
     };
     HeadRead::Walked(Box::new(AtHead {
@@ -9032,9 +8857,6 @@ async fn a_reader_with_no_wallet_reads_an_open_vault_at_its_head() {
     let out = dsm::dlv::route_commit::constant_product_output(10, 100, 1_000, 30)
         .expect("the vault prices the trade");
     realized_trade(&p, &m, 10).await;
-    crate::sdk::vault_proof_io::settled()
-        .await
-        .expect("the trade's proof is published");
     let read = reader_reads(&set, &m.vault_id, Wallet::Locked);
     let Some((at, state)) = read.open() else {
         panic!("a traded vault is established at its head: {read:?}");
@@ -9063,9 +8885,6 @@ async fn a_closed_vault_is_never_established_as_open() {
     let m = open_market(&p).await;
     set_up(&p.a, &m.vault_id).await;
     realized_trade(&p, &m, 10).await;
-    crate::sdk::vault_proof_io::settled()
-        .await
-        .expect("the trade's proof is published");
     let set = canonical_set(NETWORK).expect("the pinned set");
     assert!(
         reader_reads(&set, &m.vault_id, Wallet::AsItIs)
@@ -9082,9 +8901,6 @@ async fn a_closed_vault_is_never_established_as_open() {
         }),
     )
     .await;
-    crate::sdk::vault_proof_io::settled()
-        .await
-        .expect("whatever proofs are owed are published");
     let read = reader_reads(&set, &m.vault_id, Wallet::Locked);
     assert!(
         read.open().is_none(),
@@ -9211,9 +9027,6 @@ async fn a_stale_proof_record_is_never_the_state_at_the_vaults_head() {
     let mut roots = Vec::new();
     for generation in 1..=2u64 {
         realized_trade(&p, &m, 10).await;
-        crate::sdk::vault_proof_io::settled()
-            .await
-            .expect("the trade's proof is published");
         let read = reader_reads(&set, &m.vault_id, Wallet::AsItIs);
         let Some((at, state)) = read.open() else {
             panic!("established open after trade {generation}: {read:?}");
@@ -9260,46 +9073,79 @@ async fn a_stale_proof_record_is_never_the_state_at_the_vaults_head() {
     }
 }
 
-/// With the storage set short of a quorum, nothing establishes a vault as
-/// open, though it was established open a moment before.
+/// MR-DSM-0331 under SoFi Amendments S42 and S43: a reader that accepted a
+/// vault's genesis keeps it, and establishes the vault from the header
+/// leader's last entry, whose proof Core verifies back to that genesis. With
+/// three other members down, the reader establishes exactly the generation
+/// and state it established with every member up. With the leader and two
+/// others down, though the vault was established open a moment before and
+/// its genesis is kept, nothing establishes it as open: no other member's
+/// copy stands in for the leader's, and the failure is a read that failed,
+/// never a refusal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
-async fn a_set_short_of_a_quorum_establishes_no_vault_as_open() {
+async fn a_vault_is_established_open_only_through_its_header_leader() {
     let mut p = Pair::boot(500, 200).await;
     let m = open_market(&p).await;
     set_up(&p.a, &m.vault_id).await;
     realized_trade(&p, &m, 10).await;
-    crate::sdk::vault_proof_io::settled()
-        .await
-        .expect("the trade's proof is published");
     let set = canonical_set(NETWORK).expect("the pinned set");
-    assert!(reader_reads(&set, &m.vault_id, Wallet::AsItIs)
-        .open()
-        .is_some());
+    let every = reader_reads(&set, &m.vault_id, Wallet::AsItIs);
+    let Some((head, state)) = every.open() else {
+        panic!("open with every member up: {every:?}");
+    };
+    let (generation, state) = (head.generation, state.clone());
 
-    let down: Vec<String> = p
+    let leader = {
+        let members = crate::sdk::storage_set::as_ccb_members(&set).expect("the set's members");
+        let ctx = VerifierContext::read_only(&set).expect("a read-only verifier over the set");
+        let header = dsm::sofi::exercise::HeaderCell::new(
+            &m.vault_id,
+            &genesis_root_of(&ctx.verifier(), &m.vault_id),
+            &members,
+            &set.id(),
+        )
+        .expect("the vault's header cell");
+        member_name(header.routed().route().leader())
+    };
+    let others: Vec<String> = p
         .nodes
         .members()
         .into_iter()
         .map(|(member_id, ..)| member_id)
-        .take(3)
+        .filter(|member_id| *member_id != leader)
+        .collect();
+
+    p.nodes.take_down(&others[..3]).await;
+    let read = reader_reads(&set, &m.vault_id, Wallet::Locked);
+    let Some((at, at_state)) = read.open() else {
+        panic!("the header leader alone establishes the vault: {read:?}");
+    };
+    assert_eq!(at.generation, generation, "the generation every member gave");
+    assert_eq!(at_state, &state, "the state every member gave");
+    p.nodes.bring_up(&others[..3]).await;
+
+    let down: Vec<String> = std::iter::once(leader)
+        .chain(others[..2].iter().cloned())
         .collect();
     p.nodes.take_down(&down).await;
     let read = reader_reads(&set, &m.vault_id, Wallet::Locked);
     assert!(
         read.open().is_none(),
-        "a vault established open from two of five members: {read:?}"
+        "a vault established open without its header leader: {read:?}"
     );
     match &read {
-        HeadRead::NoGenesis(why) | HeadRead::NoChain(why) => {
-            assert!(
-                why.contains("Read"),
-                "a failure to read, never a refusal: {why}"
-            )
-        }
+        HeadRead::NoGenesis(why) => assert!(
+            why.contains("Read("),
+            "a failure to read, never a refusal: {why}"
+        ),
+        HeadRead::NoChain(why) => assert!(
+            why.starts_with("read: "),
+            "a failure to read, never a refusal: {why}"
+        ),
         HeadRead::Walked(at) => assert!(
             at.stopped_short.is_some() || at.state.is_none(),
-            "a walk over two members neither reached a head nor found its state: {at:?}"
+            "a walk without the header leader neither reached a head nor found its state: {at:?}"
         ),
     }
 }
@@ -9576,9 +9422,6 @@ async fn a_two_hop_trade_is_judged_after_its_other_vault_moved_on() {
     }
     // FIRST's newest record is published, so a reader's chain of FIRST
     // starts at it, above FIRST's genesis.
-    crate::sdk::vault_proof_io::settled()
-        .await
-        .expect("every proof the trades started is published");
 
     // SECOND's record of B's trade never landed: every member loses its
     // index entries, and this process forgets what it read under them. A

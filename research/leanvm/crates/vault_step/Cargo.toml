@@ -14,3 +14,7 @@ primitives = { package = "stable_primitives", path = "../stable_prover/primitive
 isa.workspace = true
 verifier.workspace = true
 zkdsl_compiler.workspace = true
+
+[dev-dependencies]
+# The scheme DSM's devices sign with: the reference in src/spx.rs and the program are tested against it.
+dsm-sphincs = { path = "../../../../crates/dsm-sphincs" }

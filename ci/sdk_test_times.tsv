@@ -11,7 +11,6 @@ bluetooth::android_ble_bridge::tests::test_connection_failed_clears_state	0.0
 bluetooth::android_ble_bridge::tests::test_defer_response_until_identity	0.3
 bluetooth::android_ble_bridge::tests::test_device_connections	0.0
 bluetooth::android_ble_bridge::tests::test_handle_ble_event_bytes_device_found	0.0
-bluetooth::android_ble_bridge::tests::test_initiate_bilateral_roundtrip_proto_only	0.3
 bluetooth::android_ble_bridge::tests::test_pending_commands_queue_growth_bounded	0.0
 bluetooth::android_ble_bridge::tests::test_start_discovery_and_advertise_proto_only	0.0
 bluetooth::bilateral_ble_handler::tests::a_commit_ack_for_a_session_this_device_is_not_committing_finalizes_nothing	0.1
@@ -984,15 +983,15 @@ sdk::recovery_sdk::tests::off_a_device_an_unlock_leaves_no_secret_at_rest	0.1
 sdk::recovery_sdk::tests::test_rollup_operations_via_sdk	0.0
 sdk::route_seats::tests::a_byte_commit_of_another_member_or_cycle_gives_none	0.0
 sdk::route_seats::tests::a_cell_read_asks_for_every_seats_committed_state_at_once	1.2
-sdk::route_seats::tests::a_pair_whose_other_cell_is_taken_puts_neither_at_the_leader	0.6
+sdk::route_seats::tests::a_pair_whose_other_cell_is_taken_carries_neither_past_the_leader	0.6
 sdk::route_seats::tests::a_positions_two_cells_go_to_each_seat_in_one_put	1.1
 sdk::route_seats::tests::a_recorded_position_is_never_written_again	0.9
 sdk::route_seats::tests::a_seat_lying_about_its_record_is_recorded_empty_and_the_value_is_final	0.9
 sdk::route_seats::tests::a_seat_that_does_not_answer_is_recorded_empty_in_its_place	0.5
 sdk::route_seats::tests::a_settled_cell_is_read_without_closing_a_cycle	1.0
 sdk::route_seats::tests::a_value_another_holds_first_at_the_leader_is_recorded_taken	0.9
-sdk::route_seats::tests::a_value_that_gets_first_between_the_read_and_the_put_takes_the_write	0.7
-sdk::route_seats::tests::a_value_the_leader_already_holds_is_not_written_there_again	1.2
+sdk::route_seats::tests::a_value_that_gets_first_just_before_the_put_takes_the_write	0.7
+sdk::route_seats::tests::a_value_written_again_keeps_the_record_of_its_first_copy	1.2
 sdk::route_seats::tests::a_write_between_the_read_and_the_close_leaves_the_value_final	0.9
 sdk::route_seats::tests::junk_past_any_budget_at_the_leader_blocks_no_read	2.3
 sdk::route_seats::tests::mirrors_that_agree_give_the_byte_commit	0.0

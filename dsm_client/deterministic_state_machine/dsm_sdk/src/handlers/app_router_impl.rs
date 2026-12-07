@@ -74,19 +74,21 @@ pub(crate) enum OnlineSent {
     /// Nothing was committed: no debit, nothing to deliver. Answered as a
     /// refusal.
     NotDebited(AppResult),
-    /// The debit is committed and the transfer delivered.
+    /// The payment is admitted, its debit committed, and the transfer
+    /// delivered.
     Delivered(AppResult),
-    /// The debit is committed and the transfer not delivered yet, for `why`:
-    /// its admission is held, its outbox row was not marked, or its delivery
-    /// is unknown. It stands and completes on its own: the sync finishes a
-    /// held admission and the reconciliation sweep drives the outbox row
-    /// (§16.6). Answered as the committed send it is, never as a refusal.
+    /// The payment stands and is not delivered yet, for `why`: its admission
+    /// is pending (its step staged, the debit not yet committed), its outbox
+    /// row was not marked, or its delivery is unknown. It completes on its
+    /// own: the sync finishes a pending admission, committing the debit, and
+    /// the reconciliation sweep drives the outbox row (§16.6). Answered as the
+    /// standing send it is, never as a refusal.
     Undelivered { answer: AppResult, why: String },
-    /// The debit is committed on this device and can never complete, for
-    /// `why`: its admission cannot land (its position is held by another
-    /// claim, a copy of this wallet having sent from it first), or the advance
-    /// left no admission to finish. Answered as an error that says so: the
-    /// payment will not happen.
+    /// The payment can never complete, for `why`: its admission cannot land
+    /// (its position is held by another claim, a copy of this wallet having
+    /// sent from it first), so its staged step is discarded and nothing is
+    /// debited (owner, 2026-12-07), or the advance left no admission to
+    /// finish. Answered as an error that says so: the payment will not happen.
     Stranded { answer: AppResult, why: String },
 }
 
@@ -160,26 +162,6 @@ pub(crate) struct PendingEkMaterial {
     pub(crate) is_init: bool,
     pub(crate) expected_prev: Option<Vec<u8>>,
     pub(crate) is_first_ek_step: bool,
-}
-
-/// Everything an online send determines before anything becomes deliverable.
-///
-/// Produced by the synchronous builder that runs between the pure advance
-/// preparation and the durable write, then committed — in full — inside the same
-/// SQLite transaction as the canonical advance. No partial combination of these
-/// is a valid state.
-struct OnlineSendArtifacts {
-    sender_proposal: crate::storage::client_db::SenderOnlineProposal,
-    outbox_record: crate::storage::client_db::SenderOutboxRecord,
-    /// Deterministic in the receipt commitment; equals the node message id.
-    submission_id: String,
-    /// Per-step EK material captured during signing, written with the bundle.
-    ek_material: PendingEkMaterial,
-    /// Canonical receipt bytes, retained for the acceptance-reply path.
-    receipt_canonical_bytes: Vec<u8>,
-    /// ADR 0003: every OTHER frozen artifact this send will emit, already
-    /// encoded. Persisted in the SAME transaction as everything above.
-    extra_artifacts: Vec<crate::storage::client_db::SenderOutboxArtifact>,
 }
 
 impl AppRouterImpl {
@@ -503,7 +485,9 @@ impl AppRouterImpl {
     }
 
     /// [`Self::send_online`] for the Send screen, answered as the route answers
-    /// it: once the debit is committed, with the delivery running beside it.
+    /// it: once the payment's step is staged with its pending admission, with
+    /// the admission (which commits the debit) and the delivery running beside
+    /// it.
     pub(crate) async fn process_online_transfer_logic(
         &self,
         intent: OnlineSendIntent,
@@ -1269,72 +1253,39 @@ impl AppRouterImpl {
         let mut accepted_admission: Option<dsm::economic::admission::PendingEconomicAdmission> =
             None;
 
-        // §16.6 CRITICAL: Use UNSIGNED canonical bytes for tip computation.
-        // signed_op.to_bytes() includes the SPHINCS+ signature, which the receiver cannot
-        // know at σ-derivation time. signing_bytes was built from signing_op with
-        // signature: Vec::new() — the same unsigned preimage used by the receiver when it
-        // calls compute_precommit on the cleared operation. Both sides now hash identical bytes.
-        let op_bytes_for_tip = signing_bytes.clone();
-
-        // Execute local state update using the pre-built signed Operation directly.
-        // This bypasses execute_signed_transfer which would reconstruct a different
-        // Operation (empty nonce, different Balance) causing signature verification failure.
-        // Returns the display State view plus the AdvanceOutcome whose
-        // transition drives the receipt build below.
-
         // Canonical C_pre and the symmetric h_{n+1} take the ONE transition
-        // entropy — Core's derivation inside the prepared advance (Part VII
-        // step 3, §39.3) — over h_n and the payload bytes. They are therefore
-        // computed inside `build_online_send_artifacts`, from the outcome, not
-        // here: nothing exists to hash before Core has prepared the step. The
-        // transfer nonce stays in the operation bytes (§39.4). The receiver
-        // reads the entropy off the signed receipt (canonical field 21) and
-        // recomputes both hashes.
-        let op_bytes = op_bytes_for_tip;
-
-        // The receipt is built from the AdvanceOutcome of the canonical §2.2
-        // Per-Device SMT advance: its transition carries every leaf the step
-        // wrote, each with its path against the step's pre-root, over the
-        // A-side (asymmetric) chain tip that now sits in DeviceState.smt. The
-        // symmetric `new_chain_tip` is still used downstream for
-        // contacts.chain_tip + b0x addressing.
-        // §16.6 defect zero: EK material captured during signing, written later
-        // inside the single pre-submit transaction (see PendingEkMaterial).
+        // entropy over h_n and the UNSIGNED operation bytes (the preimage the
+        // receiver hashes, §16.6); they are computed when the payment is
+        // finalized, from the installed candidate
+        // (`payment_finalization::finalized_send`).
         // =====================================================================
-        // GAP 1 — STAGED PAYLOAD.
+        // THE STAGED PAYMENT (DSM Amendment A45; owner, 2026-12-07: "The
+        // original signed successor commitment must remain unchanged. Only
+        // receipt construction and EK signing move to finalization.").
         //
-        // Everything the send must decide BEFORE anything is deliverable now runs
-        // inside `build_online_send_artifacts`: receipt construction and
-        // self-verification, per-step EK signing, final envelope construction, and
-        // the proposal / gate / pending-head / outbox material.
-        //
-        // It runs AFTER the pure `prepare_advance_relationship` and BEFORE the
-        // durable write, so a failure here has nothing to unwind — that is why all
-        // 18 rollback branches below collapsed into plain `Err`. The canonical
-        // advance and this whole bundle then commit in ONE transaction, so the
-        // debit can never exist without its lifecycle record.
+        // `stage_send` runs AFTER the pure `prepare_advance_relationship` and
+        // BEFORE the durable write. It builds the economic admission from the
+        // exact prepared successor and records what the send needs to be built
+        // when that admission is final; the receipt, its per-step EK
+        // signature, the proposal, the outbox row and the sealed envelopes are
+        // built then, from the candidate as Core installs it, and committed in
+        // the admit transaction (`payment_finalization::finalized_send`).
+        // Everything that would refuse that build and does not depend on the
+        // head it is installed on is checked here, so a payment that becomes
+        // final is one whose send can be built.
         //
         // DEADLOCK: this closure runs while `core_sdk`'s `state_machine`
         // parking_lot mutex is HELD and that mutex is NOT reentrant. Nothing here
         // may call into `CoreSDK` — a re-lock hangs silently, with no panic and no
         // error. DB reads are fine: the connection mutex is taken later.
         // =====================================================================
-        let build_online_send_artifacts = |advance_outcome: &dsm::types::device_state::AdvanceOutcome|
-         -> Result<OnlineSendArtifacts, dsm::types::error::DsmError> {
-            let transition_entropy = advance_outcome.transition_entropy();
-            let receipt_sigma = dsm::core::bilateral_transaction_manager::compute_precommit(
-                &chain_tip_arr,
-                &op_bytes,
-                &transition_entropy,
-            )?;
-            let new_chain_tip = dsm::core::bilateral_transaction_manager::compute_successor_tip(
-                &chain_tip_arr,
-                &op_bytes,
-                &transition_entropy,
-                &receipt_sigma,
-            );
+        let stage_send = |advance_outcome: &dsm::types::device_state::AdvanceOutcome|
+         -> Result<
+            (crate::storage::client_db::staged_advance::StagedSend, [u8; 32]),
+            dsm::types::error::DsmError,
+        > {
             // The economic admission is built FIRST, from the exact prepared
-            // successor — the wire locators below are OUTPUTS of this build
+            // successor — the wire locators are OUTPUTS of this build
             // (correction C), never predictions beside it.
             let econ_parts = crate::sdk::economic_admission_flow::build_dsm_admission(
                 &econ_genesis,
@@ -1354,352 +1305,32 @@ impl AppRouterImpl {
                 )
             })?;
             *admission_parts.borrow_mut() = Some(econ_parts);
-            #[allow(unused_assignments)]
-            let mut pending_ek_material: Option<PendingEkMaterial> = None;
-            let (receipt_commit_bytes, receipt_canonical_bytes) = {
-                // The receipt proves the step's write set (an online transfer
-                // writes the relationship leaf only), built from the advance
-                // with this device's own Device Tree root (R_G).
-                let local_device_tree_commitment =
-                    crate::sdk::app_state::AppState::get_device_tree_commitment().ok_or_else(
-                        || {
-                            dsm::types::error::DsmError::invalid_operation(
-                                "wallet.send: this device holds no Device Tree commitment",
-                            )
-                        },
-                    )?;
-                let rc_canonical = crate::sdk::receipts::build_bilateral_receipt(
-                    from_device_id,
-                    to_device_id,
-                    advance_outcome,
-                    None,
-                    &local_device_tree_commitment,
-                )?;
-
-                // §4.2 + §11.1 Non-repudiation: Sender answers the receipt
-                // challenge as sig_a using a freshly-derived per-step ephemeral
-                // SPHINCS+ key (§11.1).
-                // The cert chain anchors the per-step EK back to the device's AK_pk;
-                // the receipt response is verified against the EK_pk_a carried in
-                // the envelope (proto field 16). Verifiers don't need the wallet's
-                // long-term identity key out-of-band — sig_a verifies against
-                // receipt.ek_pk_a, which is authorized via receipt.ek_cert_a.
-                //
-                // The receipt challenge is signed by a per-step EK derived from
-                // canonical C_pre and fresh Kyber k_step material (keyed under Smaster).
-                let (rc, ek_material) =
-                    self.sign_receipt_as_sender(&rc_canonical, receipt_sigma)?;
-                pending_ek_material = Some(ek_material);
-
-                log::info!(
-                    "[wallet.send] §4.2 canonical advance + receipt self-verified + sig_a embedded: smt_key={:?}.. pre_root={:?}.. post_root={:?}.. receipt_len={}",
-                    &smt_key[..4],
-                    &advance_outcome.parent_r_a[..4],
-                    &advance_outcome.child_r_a[..4],
-                    rc.len(),
-                );
-                (rc, rc_canonical)
-            };
-
-            // =====================================================================
-            // §16.6 CANONICAL SENDER PROPOSAL (proposal authority) — ONE persisted
-            // record written BEFORE any wire work. Its canonical pair comes from
-            // the SIGNED artifact itself; its projection pair is the symmetric
-            // routing lineage snapshotted at preparation. Every downstream
-            // consumer (gate, wire entry, ACK finalization, rollback) reads THIS
-            // record — `contacts.chain_tip` is never reread past this point.
-            // =====================================================================
-            let sender_proposal = {
-                let parsed = match dsm::types::receipt_types::StitchedReceiptV2::from_canonical_protobuf(
-                    &receipt_commit_bytes,
-                ) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        return Err(dsm::types::error::DsmError::invalid_operation(format!(
-                            "wallet.send: signed artifact reparse for proposal failed: {e}"
-                        )));
-                    }
-                };
-                let proposal_commitment = match parsed.compute_commitment() {
-                    Ok(c) => c,
-                    Err(e) => {
-                        return Err(dsm::types::error::DsmError::invalid_operation(format!(
-                            "wallet.send: proposal commitment failed: {e}"
-                        )));
-                    }
-                };
-                let operation_digest =
-                    crate::storage::client_db::canonical_apply_operation_digest(&op_bytes);
-                crate::storage::client_db::SenderOnlineProposal {
-                    relationship_key: smt_key,
-                    canonical_parent: parsed.parent_tip,
-                    canonical_child: parsed.child_tip,
-                    projection_parent: chain_tip_arr,
-                    projection_target: new_chain_tip,
-                    commitment: proposal_commitment,
-                    operation_digest,
-                    nonce_hash: crate::storage::codecs::hash_blake3_bytes(&nonce),
-                    message_id: None,
-                    tx_id: signed_tx.id.to_string(),
-                    counterparty_device_id: to_device_id,
-                    amount: intent.amount,
-                    token_id: token_id.clone(),
-                    status: crate::storage::client_db::PROPOSAL_PROPOSED.to_string(),
-                }
-            };
-            // =====================================================================
-            // §16.6 DEFECT ZERO — ATOMIC PRE-SUBMIT COMMIT.
-            //
-            // Everything the transfer needs locally lands in ONE transaction BEFORE
-            // a single byte goes to the network: proposal, pending online gate,
-            // pending Local EK head (CAS'd against the pre-signing snapshot), and
-            // the durable outbox row carrying the exact submission inputs.
-            //
-            // Failing here is safe and rolls back freely — nothing has been sent.
-            // Succeeding here makes the transfer FORWARD-ONLY: from this point a
-            // quorum may accept the message at any moment, so no later failure may
-            // unwind the debit.
-            // =====================================================================
-            let ek_material = match pending_ek_material.take() {
-                Some(m) => m,
-                None => {
-                    return Err(dsm::types::error::DsmError::invalid_operation(
-                        "wallet.send: per-step EK material missing before durable commit"
-                    ));
-                }
-            };
-
-            let submission_id =
-                dsm::crypto::spool_address::submission_id(&sender_proposal.commitment);
-
-            let mut outbox_record = crate::storage::client_db::SenderOutboxRecord {
-                relationship_key: sender_proposal.relationship_key,
-                canonical_parent: sender_proposal.canonical_parent,
-                proposal_nonce: sender_proposal.nonce_hash,
-                canonical_child: sender_proposal.canonical_child,
-                commitment: sender_proposal.commitment,
-                projection_parent: sender_proposal.projection_parent,
-                projection_target: sender_proposal.projection_target,
-                routing_address: String::new(), // bound below, before submission
-                submission_id: submission_id.clone(),
-                envelope_bytes: Vec::new(), // bound below, before submission
-                local_expected_prev: ek_material.expected_prev.clone(),
-                is_first_ek_step: ek_material.is_first_ek_step,
-                // HELD: the row is not deliverable until the admission
-                // reaches ECON_ADMITTED, which promotes it atomically
-                // (correction A). Neither the foreground path nor the sweep
-                // can emit bytes for a held row.
-                status: crate::storage::client_db::OUTBOX_ECONOMIC_ADMISSION_PENDING.to_string(),
-                message_ids: None,
-            };
-
-            // =====================================================================
-            // B0X SUBMISSION (deliver to recipient's inbox)
-            // ATOMIC: If b0x fails, rollback the local balance deduction.
-            // Use the CANONICAL signature so receiver verification succeeds.
-            // =====================================================================
-            // The empty-endpoints case is UNREACHABLE here: `fetch_quorum_device_identity`
-            // rejects an empty endpoint list and this handler returns long before the
-            // advance. The old `if !storage_endpoints.is_empty()` wrapper was therefore
-            // dead, and — worse — it made the DURABLE COMMIT conditional. Flattened so
-            // the commit is unconditional.
-            log::info!("[wallet.send] Submitting to b0x with canonical signature");
-            log::info!("[wallet.send] Submitting to b0x with canonical signature");
-
-            // Build Operation for b0x submission
-            let transfer_op = signing_op.with_signature(canonical_signature.clone());
-
-            // Reuse the genesis already resolved FAIL-CLOSED at the top of this
-            // handler. Re-fetching here used to fall back to `vec![0u8; 32]`, which
-            // would freeze an all-zero sender genesis into the durable envelope
-            // bytes — unverifiable by the recipient and impossible to correct after
-            // the outbox commits. It was also the last happy-path `.await` in the
-            // block that must become a synchronous builder.
-            let sender_genesis_b32 =
-                crate::util::text_id::encode_base32_crockford(&local_genesis_for_routing);
-
-            // Recipient genesis hash comes from the primed contact record that also
-            // defines the canonical relationship tip used for routing.
-            let recipient_genesis_raw: [u8; 32] = match contact_record
-                .genesis_hash
-                .as_slice()
-                .try_into()
-            {
-                Ok(genesis) => genesis,
-                Err(_) => {
-                    return Err(dsm::types::error::DsmError::invalid_operation(
-                        "wallet.send: recipient contact has invalid genesis hash for rotated b0x routing"
-                    ));
-                }
-            };
-            let recipient_genesis_b32 =
-                crate::util::text_id::encode_base32_crockford(&recipient_genesis_raw);
-            // Retained for the evidence artifact: `recipient_genesis_b32` is moved
-            // into the transfer params below.
-            let recipient_genesis_b32_for_evidence = recipient_genesis_b32.clone();
-
-            // §16.4: Compute the tip-scoped b0x routing address.
-            // The address is a single base32(32) digest over domain-separated
-            // genesis/device/tip components, and the recipient derives the same
-            // routing key during storage.sync polling.
+            let recipient_genesis_raw = to_genesis;
             if recipient_genesis_raw == [0u8; 32] {
                 return Err(dsm::types::error::DsmError::invalid_operation(
                     "wallet.send: recipient genesis is required for rotated b0x routing"
                     ));
             }
-
-            // DIAGNOSTIC: Log the exact inputs used for b0x address computation so
-            // receiver-side inbox.pull logs can be compared for address mismatch debugging.
-            log::info!(
-                "[wallet.send] §16.4 b0x address inputs: recipient_genesis={}.. recipient_device={}.. chain_tip={}.. (tip_is_zero={})",
-                crate::util::text_id::encode_base32_crockford(&recipient_genesis_raw).get(..8).unwrap_or("?"),
-                crate::util::text_id::encode_base32_crockford(&to_device_id).get(..8).unwrap_or("?"),
-                crate::util::text_id::encode_base32_crockford(&chain_tip_arr).get(..8).unwrap_or("?"),
-                chain_tip_arr == [0u8; 32],
-            );
-
-            // DSM Amendment A34: the relationship's first inbox, or the route
-            // bound to the recipient's lock this device holds the grant of.
-            let routing_address = crate::sdk::spool_write::counterparty_inbox_address(
-                &to_device_id,
+            crate::sdk::payment_finalization::check_send_builds(
+                advance_outcome,
+                from_device_id,
+                to_device_id,
                 &recipient_genesis_raw,
                 &chain_tip_arr,
             )?;
-            log::info!(
-                "[wallet.send] §16.4 Computed rotated b0x routing address: {}",
-                &routing_address[..16.min(routing_address.len())]
-            );
-
-            // ADR 0003: content address of the A-side evidence artifact, over the
-            // EXACT wire bytes the receiver will verify signatures against --
-            // never `compute_commitment()`, which hard-zeroes fields 12-20 and
-            // would let a substituted-signature object satisfy the reference.
-            let evidence_digest = dsm::crypto::spool_address::ArtifactRole::EvidenceA.content_digest(&receipt_commit_bytes);
-
-            let b0x_params = crate::sdk::b0x_sdk::B0xSubmissionParams {
-                // Deterministic, derived from the receipt commitment: known
-                // before the local commit and identical on every retry, so a
-                // resend collapses onto the same node spool row.
-                submission_id: submission_id.clone(),
-                recipient_device_id: to_device_id_str.clone(),
-                recipient_genesis_hash: recipient_genesis_b32,
-                transaction: transfer_op,
-                signature: canonical_signature.clone(),
-                sender_genesis_hash: sender_genesis_b32,
-                routing_address: routing_address.clone(),
-                canonical_operation_bytes: signing_bytes.clone(),
-                // OUTPUTS of the built admission (correction C).
-                sender_economic_position: econ_target_position,
-                sender_debit_mutation_index: econ_debit_index,
-                transfer_terms: transfer_terms.to_bytes(),
-            };
-
-            // ============================================================
-            // §16.6 DEFECT ZERO — DURABILITY BEFORE DELIVERABILITY.
-            //
-            // The submission inputs are now fully determined, so freeze them
-            // into the outbox row and commit proposal + gate + pending EK head
-            // + outbox in ONE transaction. Only after this returns Ok may a
-            // network call happen.
-            //
-            // A failure here is free: nothing has been sent, so the normal
-            // rollback applies. After it succeeds, rollback is FORBIDDEN.
-            // ============================================================
-            outbox_record.routing_address = routing_address.clone();
-
-            // Build the FINAL canonical envelope (no transmission) so the exact
-            // wire bytes — not a recipe for rebuilding them — are what gets
-            // frozen durably. A later retry replays these verbatim, so retry
-            // identity survives any future change to envelope construction.
-            let sender_b32_for_build =
-                crate::util::text_id::encode_base32_crockford(&from_device_id);
-            let evidence_builder = match crate::sdk::b0x_sdk::B0xSDK::new(
-                sender_b32_for_build,
-                self.core_sdk.clone(),
-                storage_endpoints.clone(),
-            ) {
-                Ok(b) => b,
-                Err(e) => {
-                    return Err(dsm::types::error::DsmError::invalid_operation(format!(
-                        "wallet.send: envelope builder init failed (nothing sent): {e}"
-                    )));
-                }
-            };
-
-            // ADR 0003 construction order, deliberately rigid:
-            //   full_receipt_bytes -> digest -> evidence id
-            //     -> TransferEnvelope(field10="", field12=digest)
-            //     -> ReceiptEvidenceEnvelope(full bytes, digest)
-            //     -> freeze BOTH exact encodings
-            //     -> one 2a transaction persists both or neither
-            // The persistence layer receives FINAL byte vectors, never anything
-            // it could re-encode later: a rebuild is how a retry stops being the
-            // same logical send.
-            let (envelope_bytes, ..) =
-                match evidence_builder.build_envelope_bytes(&b0x_params) {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        return Err(dsm::types::error::DsmError::invalid_operation(format!(
-                            "wallet.send: envelope build failed (nothing sent): {e}"
-                        )));
-                    }
-                };
-            // DSM Amendment A7: each spool payload is sealed for the recipient
-            // once, here, before it is frozen; delivery submits the kept seal.
-            if let Err(e) =
-                crate::sdk::b0x_sdk::seal_for(&to_device_id, &submission_id, &envelope_bytes)
-            {
-                return Err(dsm::types::error::DsmError::invalid_operation(format!(
-                    "wallet.send: sealing the transfer failed (nothing sent): {e}"
-                )));
-            }
-            outbox_record.envelope_bytes = envelope_bytes.clone();
-
-            let evidence_submission_id =
-                dsm::crypto::spool_address::artifact_submission_id(&evidence_digest);
-            let evidence_envelope = match evidence_builder.build_evidence_envelope(
-                &to_device_id_str,
-                &recipient_genesis_b32_for_evidence,
-                &evidence_submission_id,
-                &evidence_digest,
-                &receipt_commit_bytes,
-            ) {
-                Ok(built) => built,
-                Err(e) => {
-                    return Err(dsm::types::error::DsmError::invalid_operation(format!(
-                        "wallet.send: evidence envelope build failed (nothing sent): {e}"
-                    )));
-                }
-            };
-
-            if let Err(e) = crate::sdk::b0x_sdk::seal_for(
-                &to_device_id,
-                &evidence_submission_id,
-                &evidence_envelope.bytes,
-            ) {
-                return Err(dsm::types::error::DsmError::invalid_operation(format!(
-                    "wallet.send: sealing the evidence failed (nothing sent): {e}"
-                )));
-            }
-            let evidence_artifact = crate::storage::client_db::SenderOutboxArtifact {
-                relationship_key: sender_proposal.relationship_key,
-                canonical_parent: sender_proposal.canonical_parent,
-                proposal_nonce: sender_proposal.nonce_hash,
-                role: dsm::crypto::spool_address::ArtifactRole::EvidenceA,
-                submission_id: evidence_submission_id,
-                envelope_bytes: evidence_envelope.bytes,
-                content_digest: evidence_digest,
-                routing_address: None,
-            };
-
-            Ok(OnlineSendArtifacts {
-                sender_proposal,
-                outbox_record,
-                submission_id,
-                ek_material,
-                receipt_canonical_bytes,
-                extra_artifacts: vec![evidence_artifact],
-            })
+            Ok((
+                crate::storage::client_db::staged_advance::StagedSend {
+                    projection_parent: chain_tip_arr,
+                    nonce: nonce.clone(),
+                    transfer_terms: transfer_terms.to_bytes(),
+                    tx_id: signed_tx.id.to_string(),
+                    token_id: token_id.clone(),
+                    debit_mutation_index: econ_debit_index,
+                    sender_genesis: local_genesis_for_routing,
+                    recipient_genesis: to_genesis,
+                },
+                advance_outcome.new_chain_state.embedded_parent,
+            ))
         };
 
         // =====================================================================
@@ -1726,32 +1357,40 @@ impl AppRouterImpl {
                 Ok((parts.coords, parts.artifacts.clone()))
             }),
             accepted_out: &mut accepted_admission,
+            // The debit commits only once the position is final (owner,
+            // 2026-12-07); a lost position discards the step.
+            commit: crate::sdk::core_sdk::AdmissionCommit::WhenFinal,
         };
-        let (new_state, artifacts) = match self.wallet.send_transfer_op_staged_with_admission(
+        let (new_state, staged) = match self.wallet.send_transfer_op_staged_with_admission(
             signed_op,
             &transfer_terms,
             &signed_tx,
-            build_online_send_artifacts,
-            |tx, _outcome, artifacts: &OnlineSendArtifacts| {
-                // ONE implementation, shared with the non-transactional wrapper the
-                // tests use — so the tests exercise production's actual writes.
-                crate::storage::client_db::commit_send_prerequisites_with_conn(
-                    tx,
-                    &artifacts.sender_proposal,
-                    &artifacts.outbox_record,
-                    &artifacts.submission_id,
-                    &artifacts.ek_material.ek_pk,
-                    &artifacts.ek_material.ek_sk,
-                    &artifacts.ek_material.at_rest_key,
-                    artifacts.ek_material.is_init,
-                    &artifacts.extra_artifacts,
-                )
-                .map_err(|e| {
+            stage_send,
+            |tx,
+             _outcome,
+             (send, canonical_parent): &(
+                crate::storage::client_db::staged_advance::StagedSend,
+                [u8; 32],
+            )| {
+                let staging = |what: &str, e: anyhow::Error| {
                     dsm::types::error::DsmError::internal(
-                        format!("durable send bundle write failed: {e}"),
+                        format!("staging the send: {what}: {e}"),
                         None::<std::io::Error>,
                     )
-                })?;
+                };
+                crate::storage::client_db::send_can_finalize_with_conn(
+                    tx,
+                    &smt_key,
+                    canonical_parent,
+                    &to_device_id,
+                )
+                .map_err(|e| staging("its precondition", e))?;
+                crate::storage::client_db::staged_advance::put_send_with_conn(
+                    tx,
+                    &from_device_id,
+                    send,
+                )
+                .map_err(|e| staging("its inputs", e))?;
                 Ok(())
             },
             Some(admission_plan),
@@ -1769,18 +1408,11 @@ impl AppRouterImpl {
             }
         };
 
-        let OnlineSendArtifacts {
-            sender_proposal,
-            outbox_record,
-            submission_id,
-            receipt_canonical_bytes,
-            extra_artifacts,
-            ..
-        } = artifacts;
-        // ── The debit is committed but HELD (correction A): finish the
-        // admission — publish, register, validate, admit — and only the
-        // terminal admission transaction promotes the outbox row to
-        // deliverable. A failure here leaves everything resumable and
+        let (_, canonical_parent) = staged;
+        // ── The step is STAGED and its send HELD (correction A; owner,
+        // 2026-12-07): finish the admission — publish, register, validate,
+        // admit — and only the terminal admission transaction commits the
+        // debit and promotes the outbox row to deliverable. A failure here leaves everything resumable and
         // NOTHING delivered.
         let pending_admission = match accepted_admission {
             Some(p) => p,
@@ -1796,14 +1428,12 @@ impl AppRouterImpl {
         let delivery = CommittedDelivery {
             core_sdk: self.core_sdk.clone(),
             wallet: self.wallet.clone(),
-            outbox_record,
-            extra_artifacts,
+            relationship_key: smt_key,
+            canonical_parent,
+            proposal_nonce: crate::storage::codecs::hash_blake3_bytes(&nonce),
             storage_endpoints,
             from_device_id,
-            sender_proposal,
-            submission_id,
             signed_tx_id: signed_tx.id.clone(),
-            receipt_canonical_bytes,
             token_id: token_id.clone(),
             state_hash: new_state.hash.to_vec(),
             chain_tip_arr,
@@ -1820,17 +1450,20 @@ impl AppRouterImpl {
         match wait {
             DeliveryWait::Awaited => delivery.deliver().await,
             DeliveryWait::InBackground => {
-                // The debit is committed with its pending admission (owner,
-                // 2026-11-21: "Admission after answering"). The Send screen is
-                // answered now; the admission (publish, validate, register,
-                // read back final) and then the delivery run beside it, in
-                // that order, so nothing reaches the recipient before the
-                // debit is admitted. An admission held for resume is the
+                // The step is staged with its pending admission (owner,
+                // 2026-11-21: "Admission after answering"; 2026-12-07: the
+                // debit commits only once the position is final). The Send
+                // screen is answered now, with the balance as committed; the
+                // admission (publish, validate, register, read back final,
+                // and the admit that commits the debit) and then the delivery
+                // run beside it, in that order, so nothing reaches the
+                // recipient before the debit is admitted. An admission held for resume is the
                 // sync's and a delivery left unfinished is the reconciliation
                 // sweep's, as they always were (§16.6). An admission that can
                 // never land (a copy of this wallet spent from the position
-                // first) fails here, after the screen said sent, and the
-                // payment is never delivered. On the rig phones the admission
+                // first) fails here, after the screen said sent: its step is
+                // discarded, nothing is debited, and the payment is never
+                // delivered. On the rig phones the admission
                 // and the delivery were ~2.6 s and ~1 s of the send.
                 let answer = committed_answer(
                     &self.wallet,
@@ -1880,171 +1513,12 @@ impl AppRouterImpl {
         rc_canonical: &[u8],
         c_pre: [u8; 32],
     ) -> Result<(Vec<u8>, PendingEkMaterial), dsm::types::error::DsmError> {
-        // Assigned exactly where signing succeeds; every other path returns.
-        let pending_ek_material: Option<PendingEkMaterial>;
-        let rc = match dsm::types::receipt_types::StitchedReceiptV2::from_canonical_protobuf(
-            rc_canonical,
-        ) {
-            Ok(mut receipt) => match receipt.compute_commitment() {
-                Ok(commitment) => {
-                    // Resolve the chain-head at-rest key (s0-rooted, re-derived from the
-                    // unlocked wallet) + root AK keypair. The per-step EK seed +
-                    // ML-KEM coins re-derive Smaster inside `sign_receipt_with_per_step_ek`.
-                    let at_rest_key = match crate::init::current_chain_head_at_rest_key() {
-                        Ok(k) => k,
-                        Err(e) => {
-                            return Err(dsm::types::error::DsmError::invalid_operation(format!(
-                                "wallet.send: chain-head key unavailable for cert chain (wallet locked?): {e}"
-                            )));
-                        }
-                    };
-                    let (ak_pk, ak_sk) = match self.wallet.ak_keypair_for_cert_chain() {
-                        Ok(kp) => kp,
-                        Err(e) => {
-                            // The canonical advance has ALREADY happened at this
-                            // point, so bailing out without unwinding it would
-                            // strand a debit and leave the relationship's modal
-                            // lock held (blocking every later send). Every
-                            // neighbouring arm rolls back; this one used to just
-                            // return.
-                            return Err(dsm::types::error::DsmError::invalid_operation(format!(
-                                "wallet.send: AK keypair unavailable for cert chain: {e}"
-                            )));
-                        }
-                    };
-
-                    // §16.6 defect zero: snapshot the committed Local cert head
-                    // BEFORE signing. Signing must run outside the durable
-                    // transaction (it reads cert heads through its own
-                    // connection), so this snapshot is what the later CAS
-                    // compares against to detect the acceptance finalizer moving
-                    // the head underneath us.
-                    //
-                    // Compute relationship_key for chain head lookup.
-                    let rel_key = dsm::core::bilateral_transaction_manager::compute_smt_key(
-                        &receipt.devid_a,
-                        &receipt.devid_b,
-                    );
-                    let local_head_before_signing =
-                        crate::storage::client_db::load_cert_chain_head_pubkey(
-                            &rel_key,
-                            crate::storage::client_db::CertChainSide::Local,
-                        )
-                        .ok()
-                        .flatten();
-
-                    // Per-step Kyber per whitepaper §11: encapsulate
-                    // against the recipient's Kyber pubkey to derive
-                    // `k_step`. Pull the pubkey from the contact record;
-                    // fail-closed if missing (no root path — contact
-                    // must be re-established with peer Kyber pubkey to
-                    // enable per-step EK signing).
-                    let recipient_kyber_pk =
-                        match crate::storage::client_db::get_contact_by_device_id(&receipt.devid_b)
-                        {
-                            Ok(Some(c)) if !c.kyber_public_key.is_empty() => c.kyber_public_key,
-                            Ok(Some(_)) => {
-                                return Err(dsm::types::error::DsmError::invalid_operation(
-                                    "wallet.send: recipient contact missing Kyber public key — \
-                                 re-establish contact to upgrade for per-step EK signing\
-                                 ",
-                                ));
-                            }
-                            _ => {
-                                return Err(dsm::types::error::DsmError::invalid_operation(
-                                    "wallet.send: recipient contact lookup failed",
-                                ));
-                            }
-                        };
-
-                    // Sign with per-step EK (whitepaper §11.1 cert chain).
-                    let signing_inputs = crate::sdk::receipts::PerStepSigningInputs {
-                        commitment: &commitment,
-                        h_n: receipt.parent_tip,
-                        c_pre,
-                        devid_sender: receipt.devid_a,
-                        relationship_key: rel_key,
-                        root_ak_keypair: Some((&ak_pk, &ak_sk)),
-                        recipient_kyber_pk: &recipient_kyber_pk,
-                        // §11.1 Item 7: bind the per-step EK response
-                        // to the receipt commitment for this online
-                        // wallet.send transition.
-                        session_binding: &commitment,
-                    };
-                    match crate::sdk::receipts::sign_receipt_with_per_step_ek(&signing_inputs) {
-                        Ok(out) => {
-                            log::info!(
-                                "[wallet.send] §11.1 per-step EK sign: used_root_ak={}",
-                                out.used_root_ak,
-                            );
-
-                            // Stamp per-step artifacts on the receipt.
-                            receipt.set_ek_pk_a(out.ek_pk.clone());
-                            receipt.set_ek_cert_a(out.ek_cert);
-                            receipt.add_sig_a(out.sig);
-
-                            // §11.1 lockstep: do NOT advance the committed Local
-                            // chain head at sign time. STASH the new EK head as
-                            // pending, keyed by this receipt commitment. It is
-                            // promoted into `cert_chain_heads` only once the
-                            // receiver's acceptance ACK is observed (storage.sync
-                            // sweep), and dropped if the transfer fails. This keeps
-                            // the sender's committed head unchanged for a transfer
-                            // that is never accepted, so a failed/timed-out attempt
-                            // cannot run the chain ahead of the receiver.
-                            // §16.6 defect zero: the pending head is NOT written
-                            // here. It is committed in ONE transaction with the
-                            // proposal, the gate, and the durable outbox row —
-                            // before anything is submitted — so a local failure can
-                            // never strand a deliverable message against a
-                            // rolled-back debit. Carry the material forward, plus
-                            // the pre-signing head snapshot that guards the CAS.
-                            pending_ek_material = Some(PendingEkMaterial {
-                                ek_pk: out.ek_pk.clone(),
-                                ek_sk: out.ek_sk.clone(),
-                                at_rest_key,
-                                is_init: out.used_root_ak,
-                                expected_prev: local_head_before_signing.clone(),
-                                is_first_ek_step: out.used_root_ak,
-                            });
-
-                            match receipt.to_full_protobuf() {
-                                Ok(full_bytes) => full_bytes,
-                                Err(e) => {
-                                    return Err(dsm::types::error::DsmError::invalid_operation(
-                                        format!(
-                                            "wallet.send: receipt full serialization failed: {e}"
-                                        ),
-                                    ));
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            return Err(dsm::types::error::DsmError::invalid_operation(format!(
-                                "wallet.send: per-step EK signing failed: {e}"
-                            )));
-                        }
-                    }
-                }
-                Err(e) => {
-                    return Err(dsm::types::error::DsmError::invalid_operation(format!(
-                        "wallet.send: receipt commitment hash failed: {e}"
-                    )));
-                }
-            },
-            Err(e) => {
-                return Err(dsm::types::error::DsmError::invalid_operation(format!(
-                    "wallet.send: receipt deserialization for signing failed: {e}"
-                )));
-            }
-        };
-
-        let ek_material = pending_ek_material.ok_or_else(|| {
-            dsm::types::error::DsmError::invalid_operation(
-                "per-step EK material missing after signing",
-            )
+        let (ak_pk, ak_sk) = self.wallet.ak_keypair_for_cert_chain().map_err(|e| {
+            dsm::types::error::DsmError::invalid_operation(format!(
+                "wallet.send: AK keypair unavailable for cert chain: {e}"
+            ))
         })?;
-        Ok((rc, ek_material))
+        crate::sdk::payment_finalization::sign_receipt_as_sender(&ak_pk, &ak_sk, rc_canonical, c_pre)
     }
 
     /// Publish this device's list of the tokens it has added, now that it
@@ -2357,14 +1831,14 @@ pub(crate) static DELIVERIES_SETTLED: once_cell::sync::Lazy<tokio::sync::Notify>
 struct CommittedDelivery {
     core_sdk: Arc<CoreSDK>,
     wallet: Arc<WalletSDK>,
-    outbox_record: crate::storage::client_db::SenderOutboxRecord,
-    extra_artifacts: Vec<crate::storage::client_db::SenderOutboxArtifact>,
+    /// The outbox row's key, known when the payment was staged; the row and
+    /// its artifacts are written by the admission that finalizes it.
+    relationship_key: [u8; 32],
+    canonical_parent: [u8; 32],
+    proposal_nonce: [u8; 32],
     storage_endpoints: Vec<String>,
     from_device_id: [u8; 32],
-    sender_proposal: crate::storage::client_db::SenderOnlineProposal,
-    submission_id: String,
     signed_tx_id: String,
-    receipt_canonical_bytes: Vec<u8>,
     token_id: String,
     state_hash: Vec<u8>,
     chain_tip_arr: [u8; 32],
@@ -2395,14 +1869,12 @@ impl CommittedDelivery {
         let CommittedDelivery {
             core_sdk,
             wallet,
-            outbox_record,
-            extra_artifacts,
+            relationship_key,
+            canonical_parent,
+            proposal_nonce,
             storage_endpoints,
             from_device_id,
-            sender_proposal,
-            submission_id,
             signed_tx_id,
-            receipt_canonical_bytes,
             token_id,
             state_hash,
             chain_tip_arr,
@@ -2457,6 +1929,43 @@ impl CommittedDelivery {
                 ),
             };
         }
+        // The admission that finalized the payment wrote its outbox row and
+        // artifacts, deliverable, in the transaction that debited it.
+        let outbox_record = match crate::storage::client_db::get_sender_outbox(
+            &relationship_key,
+            &canonical_parent,
+            &proposal_nonce,
+        ) {
+            Ok(Some(row)) => row,
+            Ok(None) => {
+                return stranded_send(
+                    "its admission finished but its outbox row is not there".to_string(),
+                )
+            }
+            Err(e) => {
+                return undelivered_send(
+                    &wallet,
+                    &token_id,
+                    &state_hash,
+                    format!("its outbox row could not be read; the sweep sends it: {e}"),
+                )
+            }
+        };
+        let extra_artifacts = match crate::storage::client_db::load_sender_outbox_artifacts(
+            &relationship_key,
+            &canonical_parent,
+            &proposal_nonce,
+        ) {
+            Ok(a) => a,
+            Err(e) => {
+                return undelivered_send(
+                    &wallet,
+                    &token_id,
+                    &state_hash,
+                    format!("its outbox artifacts could not be read; the sweep sends them: {e}"),
+                )
+            }
+        };
         let mut b0x_succeeded = false;
         let mut b0x_message_id: Option<String> = None;
 
@@ -2528,9 +2037,9 @@ impl CommittedDelivery {
                         // `proposed` so a late completion can never drag a
                         // step that already finalized back to `submitted`.
                         match crate::storage::client_db::mark_sender_proposal_submitted_if_proposed(
-                            &sender_proposal.relationship_key,
-                            &sender_proposal.canonical_parent,
-                            &submission_id,
+                            &outbox_record.relationship_key,
+                            &outbox_record.canonical_parent,
+                            &outbox_record.submission_id,
                         ) {
                             Ok(true) => {}
                             Ok(false) => log::info!(
@@ -2543,15 +2052,6 @@ impl CommittedDelivery {
                         // Wake our own inbox poller so we pick up the recipient's
                         // ACK faster — reduces tip-drift on subsequent sends.
                         crate::sdk::inbox_poller::resume_poller();
-                        // Record network success for connectivity monitoring
-                        // Backfill the receipt into the local transaction record
-                        // so the sender's history shows "Verified" instead of "N/A".
-                        if let Err(e) = crate::storage::client_db::update_transaction_proof_data(
-                            &signed_tx_id,
-                            &receipt_canonical_bytes,
-                        ) {
-                            log::warn!("[wallet.send] Failed to persist receipt locally: {}", e);
-                        }
                     }
                     Err(e) => {
                         // Record network failure for connectivity monitoring
@@ -2697,8 +2197,8 @@ impl CommittedDelivery {
     }
 }
 
-/// The answer to a send whose debit is committed: an `OnlineTransferResponse`
-/// naming the committed state, delivered or not.
+/// The answer to a standing send: an `OnlineTransferResponse` naming its
+/// step, delivered or not, and the balance as committed.
 fn committed_answer(
     wallet: &WalletSDK,
     token_id: &str,
@@ -2729,12 +2229,9 @@ fn committed_answer(
 
 /// A committed send that can never complete, for `why`.
 fn stranded_send(why: String) -> OnlineSent {
-    log::error!("[wallet.send] the debit is committed and cannot complete: {why}");
+    log::error!("[wallet.send] the payment cannot complete: {why}");
     OnlineSent::Stranded {
-        answer: err(format!(
-            "wallet.send: the debit is committed on this device and this payment cannot \
-             complete: {why}"
-        )),
+        answer: err(format!("wallet.send: this payment cannot complete: {why}")),
         why,
     }
 }
@@ -2746,13 +2243,13 @@ fn undelivered_send(
     state_hash: &[u8],
     why: String,
 ) -> OnlineSent {
-    log::warn!("[wallet.send] the debit is committed and not delivered yet: {why}");
+    log::warn!("[wallet.send] the payment stands and is not delivered yet: {why}");
     OnlineSent::Undelivered {
         answer: committed_answer(
             wallet,
             token_id,
             state_hash,
-            format!("Sent: {why}. The debit stands; do not resend."),
+            format!("Sent: {why}. The payment stands; do not resend."),
         ),
         why,
     }

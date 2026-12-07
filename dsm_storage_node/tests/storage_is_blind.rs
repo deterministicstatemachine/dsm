@@ -34,7 +34,7 @@ const WRITE_CHECK: &[&str] = &["verify_spool_write"];
 /// runs before it keeps a cell write (owner ruling, 2026-11-19: a cell one
 /// party pays for is theirs), which checks the write's proof against the
 /// address it names and signs nothing. Nothing that makes a lock or a proof.
-const CELL_WRITE_CHECK: &[&str] = &["admit_cell_write"];
+const CELL_WRITE_CHECK: &[&str] = &["admit_cell_write", "admit_cell_append"];
 
 /// The items of Core's wallet backup a node may name: the one check every
 /// node runs before it takes a start at a device's backup slot (DSM Amendment

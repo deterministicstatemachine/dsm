@@ -42,6 +42,20 @@ pub fn put_frozen_root_claim(
     Ok(())
 }
 
+/// A lost position's frozen root claim, discarded with its admission inside
+/// the caller's transaction: the next admission at the position signs its
+/// own.
+pub fn discard_frozen_root_claim_with_conn(
+    conn: &rusqlite::Connection,
+    economic_position: u64,
+) -> Result<()> {
+    conn.execute(
+        "DELETE FROM economic_root_claim_local WHERE economic_position = ?1",
+        params![i64::try_from(economic_position).map_err(|e| anyhow!("position overflow: {e}"))?],
+    )?;
+    Ok(())
+}
+
 /// The frozen root-claim envelope for one position, exact bytes.
 pub fn get_frozen_root_claim(economic_position: u64) -> Result<Option<([u8; 32], Vec<u8>)>> {
     let binding = get_connection()?;

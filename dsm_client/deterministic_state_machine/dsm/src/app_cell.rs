@@ -34,8 +34,8 @@ use crate::common::domain_tags::{
 use crate::crypto::blake3::dsm_domain_hasher;
 use crate::crypto::domain::TaggedHashDomain;
 use crate::route_chain::{
-    check_completion_proof, completion_proof, evaluate, CellError, CellEvidence, CellFact,
-    CellReading, ChainState, CompletionProof, Missing, ProofRefusal, RoutedCell,
+    completion_proof, evaluate, CellError, CellEvidence, CellFact, CellReading, ChainState,
+    CompletionProof, Missing, RoutedCell,
 };
 
 type D32 = [u8; 32];
@@ -674,17 +674,6 @@ pub fn completion(
     completion_proof(&cell.cell, evidence, held_write(read))
 }
 
-/// Check a kept completion proof of the write `read` found at the cell
-/// against the reads in `evidence`: the write it proves final.
-pub fn check_completion(
-    cell: &AppCell,
-    read: &AppCellRead,
-    evidence: &CellEvidence,
-    proof: &CompletionProof,
-) -> Result<AppCellWrite, ProofRefusal> {
-    check_completion_proof(&cell.cell, evidence, proof, held_write(read))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1184,9 +1173,14 @@ mod tests {
             .expect("a final chain has a proof");
         assert_eq!(proved.payload(), b"place watchtower");
         assert_eq!(
-            check_completion(&cell, &read, &evidence, &proof)
-                .expect("the proof holds")
-                .payload(),
+            crate::route_chain::check_completion_proof(
+                &cell.cell,
+                &evidence,
+                &proof,
+                held_write(&read)
+            )
+            .expect("the proof holds")
+            .payload(),
             b"place watchtower"
         );
     }

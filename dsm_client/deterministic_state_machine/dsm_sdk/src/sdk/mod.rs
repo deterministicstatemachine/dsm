@@ -32,6 +32,7 @@ pub mod faucet_claim_flow;
 pub mod native_reserve;
 pub mod origin_cell_flow; // offline origin cells (DSM Amendment A39)
 pub mod outcome_programs;
+pub mod payment_finalization; // an admitted payment installed once (DSM Amendment A45)
 pub mod runtime_config;
 pub mod sdk_context;
 pub mod wallet_backup_flow; // a wallet's sealed backups (DSM Amendment A40)

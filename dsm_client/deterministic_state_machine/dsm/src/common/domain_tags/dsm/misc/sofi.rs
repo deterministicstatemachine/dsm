@@ -50,9 +50,6 @@ pub const TAG_DSM_SOFI_SETUP_SIGN: TaggedHashDomain<'static> =
 /// `PrecommitId = H(tag ‖ CCB(TraderPrecommitBody))`.
 pub const TAG_DSM_SOFI_TRADER_PRECOMMIT_ID: TaggedHashDomain<'static> =
     crate::tagged_domain!(b"DSM/sofi/trader-precommit-id/v1");
-/// `m_P = H(tag ‖ CCB(TraderPrecommitBody))`.
-pub const TAG_DSM_SOFI_TRADER_PRECOMMIT_SIGN: TaggedHashDomain<'static> =
-    crate::tagged_domain!(b"DSM/sofi/trader-precommit-sign/v1");
 /// `PolicyFulfillmentId_j = H(tag ‖ CCB(DlvPolicyFulfillmentBody_j))`. A
 /// deterministic witness identity, never an issuer signature domain.
 pub const TAG_DSM_SOFI_DLV_POLICY_FULFILLMENT: TaggedHashDomain<'static> =
@@ -66,11 +63,9 @@ pub const TAG_DSM_SOFI_FULFILLMENT_ID: TaggedHashDomain<'static> =
 /// `m_F = H(tag ‖ CCB(TraderFulfillmentBody))`.
 pub const TAG_DSM_SOFI_FULFILLMENT_SIGN: TaggedHashDomain<'static> =
     crate::tagged_domain!(b"DSM/sofi/fulfillment-sign/v1");
-/// `m_C = H(tag ‖ CCB(C_q) ‖ u16be(alg) ‖ u32be(|key|) ‖ key ‖ AttA)` — what
-/// the trader signs to make `C_q` an occupant of `K_root(q)` (SoFi Amendment
-/// S20).
-pub const TAG_DSM_SOFI_RESOLUTION_CLAIM_SIGN: TaggedHashDomain<'static> =
-    crate::tagged_domain!(b"DSM/sofi/resolution-claim-sign/v1");
+// `m_P` (`DSM/sofi/trader-precommit-sign/v1`) and `m_C`
+// (`DSM/sofi/resolution-claim-sign/v1`) are retired with SoFi Amendment S40:
+// `F`'s signature is the trade's one signature.
 
 // ── Successor attempts and route outcome (F6, F7) ──────────────────────────
 
@@ -154,6 +149,22 @@ pub const TAG_DSM_SOFI_VAULT_PROOF_GENERATION_LOCATOR: TaggedHashDomain<'static>
 /// root is `R` are indexed. Discovery only, as above.
 pub const TAG_DSM_SOFI_VAULT_PROOF_ROOT_LOCATOR: TaggedHashDomain<'static> =
     crate::tagged_domain!(b"DSM/sofi/vault-proof-root-locator/v1");
+/// `H(tag ‖ v ‖ R_{g−1} ‖ R_g ‖ u64be(g) ‖ K ‖ E)` — the header of one
+/// generation of vault `v`: its parent root, its root, its generation, the
+/// successor key its trade is written at, and the trade's settlement
+/// commitment. A trade's proof record is the record of exactly this header.
+pub const TAG_DSM_SOFI_VAULT_HEADER: TaggedHashDomain<'static> =
+    crate::tagged_domain!(b"DSM/sofi/vault-header/v1");
+/// `H(tag ‖ v)` — the key of vault `v`'s header cell, and the namespace of
+/// that cell: the one address, derived from the vault id alone, at which
+/// every trade of the vault is written with its proof record. A trade
+/// consumes its parent only once it is final here as well as at its
+/// successor key.
+pub const TAG_DSM_SOFI_VAULT_HEADER_CELL: TaggedHashDomain<'static> =
+    crate::tagged_domain!(b"DSM/sofi/vault-header-cell/v1");
+/// `H(tag ‖ v)` — the route seed of vault `v`'s header cell.
+pub const TAG_DSM_SOFI_VAULT_HEADER_SEED: TaggedHashDomain<'static> =
+    crate::tagged_domain!(b"DSM/sofi/vault-header-seed/v1");
 
 // ── Immutable-store namespaces of the published protocol objects (Part II
 //    §10, rebuild step R8). One per kind: the namespace is part of the
@@ -218,12 +229,10 @@ pub(crate) const SOFI_TAGS: &[TaggedHashDomain<'static>] = &[
     TAG_DSM_SOFI_SETUP_REF,
     TAG_DSM_SOFI_SETUP_SIGN,
     TAG_DSM_SOFI_TRADER_PRECOMMIT_ID,
-    TAG_DSM_SOFI_TRADER_PRECOMMIT_SIGN,
     TAG_DSM_SOFI_DLV_POLICY_FULFILLMENT,
     TAG_DSM_SOFI_FULFILLMENT,
     TAG_DSM_SOFI_FULFILLMENT_ID,
     TAG_DSM_SOFI_FULFILLMENT_SIGN,
-    TAG_DSM_SOFI_RESOLUTION_CLAIM_SIGN,
     TAG_DSM_SOFI_SUCC_CELL_V2,
     TAG_DSM_SOFI_SUCC_ATTEMPT,
     TAG_DSM_SOFI_STORAGE_SEED_V4,
@@ -243,6 +252,9 @@ pub(crate) const SOFI_TAGS: &[TaggedHashDomain<'static>] = &[
     TAG_DSM_SOFI_VAULT_PROOF_RECORD,
     TAG_DSM_SOFI_VAULT_PROOF_GENERATION_LOCATOR,
     TAG_DSM_SOFI_VAULT_PROOF_ROOT_LOCATOR,
+    TAG_DSM_SOFI_VAULT_HEADER,
+    TAG_DSM_SOFI_VAULT_HEADER_CELL,
+    TAG_DSM_SOFI_VAULT_HEADER_SEED,
     TAG_DSM_SOFI_SETUP_OBJECT,
     TAG_DSM_SOFI_PRECOMMIT_OBJECT,
     TAG_DSM_SOFI_PREIMAGE_OBJECT,

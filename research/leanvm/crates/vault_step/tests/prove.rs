@@ -387,6 +387,13 @@ fn terminal_lies_are_refused() {
     bad.state.create_position += 1;
     let post = retire_vault_post(&bad.state).unwrap();
     lie("close of a vault the owner did not derive", bad, post);
+    // A swap of a vault whose id is not the derivation of the owner coordinates its state leaf names: the identity
+    // is checked at every step, not only where the vault retires.
+    let s = fixture(3, true, 2, 0);
+    let mut bad = s.witness.clone();
+    bad.state.create_position += 1;
+    let post = swap_vault_post(&bad.state, bad.fee_bps, &bad.hop).unwrap();
+    lie("swap of a vault the owner did not derive", bad, post);
     // A release to a trader the named branch does not pay; naming another branch's outcome; a partial release; terms
     // other than the ones the slots name; the computed kind's another recipient.
     for terms in [Terms::Signed { branches: 3 }, Terms::Computed] {
@@ -429,5 +436,5 @@ fn terminal_lies_are_refused() {
     let traced = seen.iter().filter(|r| matches!(r, Refusal::Verifier)).count();
     eprintln!("VERIFIER REFUSED {traced} of {} terminal lies", seen.len());
     assert_eq!(traced, seen.len());
-    assert_eq!(seen.len(), 11);
+    assert_eq!(seen.len(), 12);
 }

@@ -326,7 +326,7 @@ pub fn aggregate_with_vault<P: Prover>(
         Some(VaultStep { witness, r_prev }) => {
             hints.push("vs_on", vec![bit(true)]);
             let public = vault_step::reference::step(witness, r_prev)
-                .map_err(|_| AggregateError::InvalidInput("the vault step is not a valid step"))?;
+                .map_err(AggregateError::InvalidInput)?;
             let (streams, _) = vault_step::program::hints(witness, r_prev, &public);
             for (name, entries) in streams {
                 for entry in entries {
@@ -334,7 +334,20 @@ pub fn aggregate_with_vault<P: Prover>(
                 }
             }
             let prev = children.first().and_then(|(claims, _)| claims.vault);
+            // A chain starts at the vault's origin: the step that extends no proof makes generation 1.
+            if prev.is_none() && public.generation != 1 {
+                return Err(AggregateError::InvalidInput(
+                    "a vault chain starts at the vault's generation 0",
+                ));
+            }
             hints.push("vs_chained", vec![bit(prev.is_some())]);
+            // The commitment of the proof this step extends: the statement the guest rebuilds for the first child
+            // and verifies it against. A step that extends no proof extends the root its chain starts at, and
+            // names that root.
+            let parent = match (prev, children.first()) {
+                (Some(_), Some((claims, proof))) => proof.commitment(claims),
+                _ => public.r_prev,
+            };
             Some(claims::VaultChain {
                 vault_id: public.vault_id,
                 r_first: prev.map_or(public.r_prev, |p| p.r_first),
@@ -343,6 +356,7 @@ pub fn aggregate_with_vault<P: Prover>(
                 external_commitment: public.external_commitment,
                 attempt_key: public.attempt_key,
                 op_digest: public.op_digest,
+                parent,
             })
         }
     };

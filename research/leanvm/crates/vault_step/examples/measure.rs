@@ -1,0 +1,112 @@
+//! Proving cost of one program on the machine this runs on: `measure <spx|step|fact|hpn> [runs] [bytes]`.
+//!
+//! `spx` is one SPX256f signature check (`guests/spx256f.py`) over a real `dsm-sphincs` signature; `step` is the bare
+//! vault step (`guests/vault_step.py`), the figure earlier measurements are in; `fact` is one storage fact opened
+//! under a ByteCommit (`guests/fact_open.py`), Core's pinned vector; `hpn` is the hash of a proof's bytes
+//! (`guests/hpn.py`) over `bytes` bytes, 266,240 unless given. One program a process, so the peak resident memory
+//! printed at the end is that program's.
+use dsm_sphincs::{SphincsVariant, generate_keypair_from_seed, sphincs_sign};
+use isa::Program;
+use lean_vm_core::cpu::{prove, verify};
+use primitives::field::F128;
+use std::time::Instant;
+use vault_step::program::Witness;
+
+/// `struct rusage` up to `ru_maxrss`, the same on 64-bit Linux, Android and macOS.
+#[repr(C)]
+struct RUsage {
+    times: [i64; 4],
+    max_rss: i64,
+    rest: [i64; 13],
+}
+
+unsafe extern "C" {
+    fn getrusage(who: i32, usage: *mut RUsage) -> i32;
+}
+
+/// The process's peak resident memory, in bytes (the kernel reports bytes on macOS, kilobytes elsewhere).
+fn peak_rss() -> u64 {
+    let mut usage = RUsage {
+        times: [0; 4],
+        max_rss: 0,
+        rest: [0; 13],
+    };
+    // SAFETY: `usage` is a writable `struct rusage`; RUSAGE_SELF is 0.
+    let failed = unsafe { getrusage(0, &mut usage) } != 0;
+    assert!(!failed, "getrusage");
+    let unit = if cfg!(target_os = "macos") { 1 } else { 1024 };
+    usage.max_rss as u64 * unit
+}
+
+fn spx() -> (Program, Witness, [F128; 2]) {
+    let kp = generate_keypair_from_seed(SphincsVariant::SPX256f, &[1u8; 32]).expect("a key pair");
+    let m: [u8; 32] = std::array::from_fn(|i| 31u8.wrapping_add(7 * i as u8));
+    let sig = sphincs_sign(&kp.secret_key, &m).expect("a signature");
+    let pk: [u8; 64] = kp.public_key.clone().try_into().expect("64 bytes");
+    assert!(vault_step::spx::verifies(&pk, &m, &sig));
+    let (witness, public) = vault_step::spx::hints(&pk, &m, &sig);
+    (vault_step::spx::program(), witness, public)
+}
+
+fn step() -> (Program, Witness, [F128; 2]) {
+    let f = vault_step::fixture::fixture(1, true, 3, 0);
+    let (witness, public) = vault_step::program::hints(&f.witness, &f.r_prev, &f.public);
+    (vault_step::program::program(), witness, public)
+}
+
+fn fact() -> (Program, Witness, [F128; 2]) {
+    let f = vault_step::fact::vector();
+    assert!(f.holds());
+    let (witness, public) = vault_step::fact::hints(&f);
+    (
+        vault_step::fact::program(&f.namespace, f.commit.member_id.len()),
+        witness,
+        public,
+    )
+}
+
+/// The hash of `len` bytes: the cost does not depend on what they are.
+fn hpn(len: usize) -> (Program, Witness, [F128; 2]) {
+    let bytes: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(7)).collect();
+    let (witness, public) = vault_step::hpn::hints(&bytes);
+    (vault_step::hpn::program(len), witness, public)
+}
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let which = args.next().unwrap_or_else(|| "spx".to_string());
+    let runs: usize = args.next().map_or(3, |n| n.parse().expect("a run count"));
+    let bytes: usize = args.next().map_or(266_240, |n| n.parse().expect("a byte count"));
+    let t = Instant::now();
+    let (program, witness, public) = match which.as_str() {
+        "spx" => spx(),
+        "step" => step(),
+        "fact" => fact(),
+        "hpn" => hpn(bytes),
+        other => panic!("measure <spx|step|fact|hpn> [runs] [bytes], got `{other}`"),
+    };
+    println!(
+        "{which}: threads={} code={} setup_ms={:.0}",
+        std::thread::available_parallelism().map_or(0, usize::from),
+        program.prog.len(),
+        t.elapsed().as_secs_f64() * 1e3
+    );
+    for run in 0..runs {
+        let t = Instant::now();
+        let (proof, stats) = prove(&program, &witness, public, 1).expect("proves");
+        let prove_ms = t.elapsed().as_secs_f64() * 1e3;
+        let t = Instant::now();
+        verify(&program, &public, &proof).expect("verifies");
+        let verify_ms = t.elapsed().as_secs_f64() * 1e3;
+        println!(
+            "{which} run {run}: prove_ms={prove_ms:.0} verify_ms={verify_ms:.1} proof_bytes={} cycles={} rows={:?} \
+             memory_cells={} committed={}",
+            proof.to_bytes().len(),
+            stats.cycles,
+            stats.table_heights,
+            stats.memory_used,
+            stats.total_committed,
+        );
+    }
+    println!("{which}: peak_rss_mb={:.0}", peak_rss() as f64 / (1024.0 * 1024.0));
+}

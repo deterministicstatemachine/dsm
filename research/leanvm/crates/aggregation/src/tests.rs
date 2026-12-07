@@ -900,6 +900,13 @@ fn vault_steps_chain() {
         assert_eq!(chain.r_first, steps[0].r_prev, "node {i} carries the first root");
         assert_eq!(chain.r_last, steps[i].public.r_next, "node {i} ends at its step's root");
         assert_eq!(chain.generation, steps[i].public.generation);
+        // The chain names the exact proof its step extended: the commitment of the node below, computed from
+        // that node's own proof and claims; the root the chain starts at for the node that extended no proof.
+        let parent = match i.checked_sub(1) {
+            Some(below) => nodes[below].1.commitment(&nodes[below].0),
+            None => steps[0].r_prev,
+        };
+        assert_eq!(chain.parent, parent, "node {i} names the proof it extended");
         assert!(proof.verify(claims), "node {i} verifies");
         // Its claims' byte form (the sidecar's wire) carries the chain: the decoded claims verify, the proof too.
         let wire = AggregateClaims::from_bytes(&claims.to_bytes()).expect("claims decode");
@@ -912,6 +919,7 @@ fn vault_steps_chain() {
             |c: &mut VaultChain| c.r_last[31] ^= 1,
             |c: &mut VaultChain| c.generation += 1,
             |c: &mut VaultChain| c.vault_id[5] ^= 1,
+            |c: &mut VaultChain| c.parent[7] ^= 1,
         ] {
             let mut other = claims.clone();
             forge(other.vault.as_mut().unwrap());
@@ -946,6 +954,17 @@ fn vault_steps_chain() {
     let err =
         aggregate_with_vault::<StableProver>(&[child], vec![], vec![], None, OutputClaims::All, 1, Some(&foreign));
     assert_eq!(err.err(), Some(AggregateError::ProvingFailed), "another vault's step");
+    // A chain that starts past the vault's origin: a step from generation 1 that extends no proof.
+    let late = VaultStep {
+        witness: steps[1].witness.clone(),
+        r_prev: steps[1].r_prev,
+    };
+    let err = aggregate_with_vault::<StableProver>(&[], vec![], vec![], None, OutputClaims::All, 1, Some(&late));
+    assert_eq!(
+        err.err(),
+        Some(AggregateError::InvalidInput("a vault chain starts at the vault's generation 0")),
+        "a chain that does not start at the origin"
+    );
 }
 
 /// Measurement, not a check (research build): the per-trade node, one vault step proven in the VM plus the node of
@@ -1136,11 +1155,12 @@ fn write_lean_vault_vectors() {
         op_digest: vault_step::fixture::terminal(5, Some(vault_step::fixture::Terms::Computed), true, 1)
             .public
             .op_digest,
+        parent: f.public.digest(),
     };
     writeln!(
         out,
         "def chain : VaultChain where\n  vaultId := hexBytes \"{}\"\n  rFirst := hexBytes \"{}\"\n  rLast := hexBytes \"{}\"\n  \
-         generation := {}\n  externalCommitment := hexBytes \"{}\"\n  attemptKey := hexBytes \"{}\"\n  opDigest := hexBytes \"{}\"\n\n\
+         generation := {}\n  externalCommitment := hexBytes \"{}\"\n  attemptKey := hexBytes \"{}\"\n  opDigest := hexBytes \"{}\"\n  parent := hexBytes \"{}\"\n\n\
          #guard (vaultCells (some chain)).map limbs == hexCells \"{}\"\n#guard (vaultCells none).map limbs == hexCells \"{}\"\n\n\
          end LeanVM.Vault.Vectors\n",
         hex(&chain.vault_id),
@@ -1150,6 +1170,7 @@ fn write_lean_vault_vectors() {
         hex(&chain.external_commitment),
         hex(&chain.attempt_key),
         hex(&chain.op_digest),
+        hex(&chain.parent),
         cells_hex(&super::statement::vault_cells(&Some(chain))),
         cells_hex(&super::statement::vault_cells(&None)),
     )
@@ -1162,12 +1183,12 @@ fn write_lean_vault_vectors() {
 /// op digest. Every node verifies, from its bytes too.
 #[test]
 fn vault_routes_closes_and_releases() {
-    use vault_step::fixture::{Terms, fixture, terminal};
+    use vault_step::fixture::{Terms, fixture_from, terminal_from};
     use vault_step::reference::*;
     StableProver::init();
     // The route: hop 1 in vault A, hop 2 in vault B, chained (B's input A's output), under one E.
-    let a = fixture(21, true, 2, 0);
-    let mut b = fixture(22, false, 1, 0);
+    let a = fixture_from(21, true, 2, 0, true);
+    let mut b = fixture_from(22, false, 1, 0, true);
     let e = a.witness.external_commitment;
     b.witness.external_commitment = e;
     b.witness.hop.amount_in = a.witness.hop.amount_out;
@@ -1198,7 +1219,7 @@ fn vault_routes_closes_and_releases() {
         (Some(Terms::Signed { branches: 16 }), 32),
         (Some(Terms::Computed), 33),
     ] {
-        let f = terminal(seed, release, false, 2);
+        let f = terminal_from(seed, release, false, 2, true);
         let (claims, proof, _) = vault_nodes(std::slice::from_ref(&f)).remove(0);
         let chain = claims.vault.expect("a vault chain");
         assert_eq!(chain.op_digest, f.public.op_digest);

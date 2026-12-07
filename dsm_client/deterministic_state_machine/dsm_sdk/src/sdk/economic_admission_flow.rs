@@ -1795,10 +1795,19 @@ async fn finish_locked(
                 ),
                 Err(conditional) => conditional.to_string(),
             };
-            return Err(DsmError::invalid_operation(format!(
+            let why = format!(
                 "position {} is held by {taken_by}: this admission cannot land there",
                 pending.economic_position
-            )));
+            );
+            // Lost, which Core read final at the cell: a staged payment is
+            // discarded with its admission, and the payer's head, which never
+            // carried its step, stands as it was (owner, 2026-12-07).
+            if let Some(tx_id) = core.discard_staged_payment(&pending)? {
+                if let Err(e) = crate::storage::client_db::record_send_cannot_complete(&tx_id, &why) {
+                    log::warn!("[economic admission] the lost payment's history row: {e}");
+                }
+            }
+            return Err(DsmError::invalid_operation(why));
         }
         crate::sdk::economic_registers::RootClaimSettlement::Pending(why) => {
             let what = match at_leader {
@@ -1873,11 +1882,7 @@ async fn finish_locked(
     // The position and root are the registered claim's, which the verifier
     // accepted before it was registered and which is final at its cell.
     core.admit_economic_position(
-        dsm::economic::lineage::AdmittedEconomicPosition::SingleRoot {
-            economic_position: registered.economic_position(),
-            economic_root: registered.post_economic_root(),
-            claim_ref: registered.claim_ref(),
-        },
+        &registered,
         &operation_digest,
         &leaves,
         &set.id(),

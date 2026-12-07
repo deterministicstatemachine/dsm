@@ -241,6 +241,20 @@ impl VaultChain {
         }
     }
 
+    /// The chain at the root a proof record was built on (owner, 2026-12-06:
+    /// "It doesn't need to read them because it's in the proof."): the
+    /// record's recursive proof verified its parent's proof, and with it the
+    /// vault's whole history to that root. The chain names that root alone;
+    /// whether the record's own step is the vault's next generation is not
+    /// this chain's to say.
+    pub(crate) fn from_proven_parent(head: &super::vault_proof::ProvenVaultHead) -> Self {
+        Self {
+            base: head.generation().saturating_sub(1),
+            roots: vec![*head.r_prev()],
+            not_complete: None,
+        }
+    }
+
     /// Extend the chain by the consumption `post` recomputes: `R*_{g+1}` is
     /// the post root of the exercise that consumed `R*_g`, and only a post
     /// state built on the chain's head extends it.
@@ -268,17 +282,7 @@ impl VaultChain {
         self.not_complete.as_deref()
     }
 
-    /// The walk stopped here because what it read does not decide the next
-    /// generation yet.
-    pub(crate) fn stop_short(&mut self, why: String) {
-        self.not_complete = Some(why);
-    }
 
-    /// A walk resumes this chain from its head: whatever stopped the walk
-    /// before is read again.
-    pub(crate) fn resume(&mut self) {
-        self.not_complete = None;
-    }
 
     /// The generation the chain starts at.
     pub fn base(&self) -> u64 {
@@ -459,7 +463,8 @@ pub struct RouteFacts<'legs> {
 pub struct GroundRouteFacts<'legs> {
     pub(crate) external_commitment: [u8; 32],
     pub(crate) pair: PairStanding,
-    pub(crate) parent: ParentPosition,
+    /// The trader parent, when it was read: only the skip on it needs it.
+    pub(crate) parent: Option<ParentPosition>,
     pub(crate) parent_pre_root: [u8; 32],
     /// A Release's standing at its verdict cell: the cell's raw read and the
     /// verdict's own bytes, no validation evidence (SoFi §19.9, arm (v)).
@@ -850,7 +855,11 @@ pub fn skip_without_evidence(
     }
     let reason = if ground.legs.iter().any(|l| l.parent_consumed_elsewhere) {
         SkipReason::RejectedFinalRoute(ImpossibleArm::ParentConsumedElsewhere)
-    } else if trader_parent_impossible(&ground.parent, &ground.parent_pre_root) {
+    } else if ground
+        .parent
+        .as_ref()
+        .is_some_and(|parent| trader_parent_impossible(parent, &ground.parent_pre_root))
+    {
         SkipReason::RejectedFinalRoute(ImpossibleArm::TraderParentImpossible)
     } else if ground.verdict.lost() {
         SkipReason::RejectedFinalRoute(ImpossibleArm::VerdictOnAnotherOutcome)
@@ -1795,7 +1804,7 @@ mod tests {
         GroundRouteFacts {
             external_commitment: facts.external_commitment,
             pair: facts.pair,
-            parent: facts.parent,
+            parent: Some(facts.parent),
             parent_pre_root: facts.parent_pre_root,
             verdict: facts.verdict,
             legs: facts.legs,

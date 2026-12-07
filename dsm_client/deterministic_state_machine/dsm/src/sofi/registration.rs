@@ -26,8 +26,8 @@
 use crate::economic::claim_envelope::RegisteredEconomicClaim;
 use crate::economic::register::{position_seed, read_root_cell, RootCell};
 use crate::route_chain::{
-    check_completion_proof, completion_proof, evaluate, CellError, CellEvidence, CellReading,
-    ChainState, CompletionProof, Missing, ProofRefusal, RoutedCell,
+    completion_proof, evaluate, CellError, CellEvidence, CellReading, ChainState, CompletionProof,
+    Missing, RoutedCell,
 };
 use super::derive;
 use super::publication::{recognize_fulfillment, Signed};
@@ -349,16 +349,6 @@ pub fn fulfillment_completion(
     completion_proof(&cells.fulfillment, evidence, fulfillment_at(cells))
 }
 
-/// Check a kept completion proof of `K_ful(q)` against the reads in
-/// `evidence`: the fulfillment it proves final.
-pub fn check_fulfillment_completion(
-    cells: &PositionCells,
-    evidence: &CellEvidence,
-    proof: &CompletionProof,
-) -> Result<Signed<TraderFulfillmentBody>, ProofRefusal> {
-    check_completion_proof(&cells.fulfillment, evidence, proof, fulfillment_at(cells))
-}
-
 /// Derive `FulfillmentRegistered(q)` from the route-chain evidence of the
 /// two position cells: `K_ful(q)` over [`names_fulfillment_key`], `K_root(q)`
 /// over the register reader's rule
@@ -445,10 +435,10 @@ mod tests {
     use super::*;
     use crate::ccb::sigalg::SPHINCS_PLUS_SPX256F as ALG;
     use crate::sofi::publication::Publication;
-    use crate::sofi::validation::fixtures::{signed_c_q, swap_fixture_n, trader_keys, dev, G};
+    use crate::sofi::validation::fixtures::{held_claim, swap_fixture_n, trader_keys, dev, G};
     use crate::route_chain::fixtures::{committed_set, committed_set_id, Cell};
     use crate::route_chain::ROUTE_LEN;
-    use crate::sofi::wire::{AttemptEntry, SofiResolutionClaim};
+    use crate::sofi::wire::AttemptEntry;
 
     /// The trader's key, as every fixture `P` commits it.
     fn key() -> &'static [u8] {
@@ -665,7 +655,7 @@ mod tests {
             Err(CellWriteRefusal::WrongAddress),
             "the trader's F in an entry naming another namespace"
         );
-        let claim = signed_c_q(derive::resolution_claim(&p, &f));
+        let claim = held_claim(&p, &f);
         assert!(
             refused(admit(entry_at(ns, k, claim, 0), &g)),
             "C_q at K_ful"
@@ -806,7 +796,7 @@ mod tests {
             &committed_set_id(),
         )
         .expect("the committed set");
-        let claim = signed_c_q(derive::resolution_claim(&p, &f));
+        let claim = held_claim(&p, &f);
         let mut ful = Cell::at(cells.fulfillment());
         ful.write(&unsigned, ROUTE_LEN - 1, &[]);
         ful.write(&envelope(&f), ROUTE_LEN - 1, &[]);
@@ -848,8 +838,13 @@ mod tests {
             panic!("a final fulfillment has a completion proof")
         };
         assert_eq!(proven.body, f);
-        let checked = check_fulfillment_completion(&cells, &seats.evidence(), &proof)
-            .expect("the kept proof checks");
+        let checked = crate::route_chain::check_completion_proof(
+            &cells.fulfillment,
+            &seats.evidence(),
+            &proof,
+            fulfillment_at(&cells),
+        )
+        .expect("the kept proof checks");
         assert_eq!(checked.body, f);
     }
 
@@ -866,9 +861,9 @@ mod tests {
         let q = p.position() + 1;
         let f = fulfillment(&p, q);
         let bytes = envelope(&f);
-        let claim = signed_c_q(derive::resolution_claim(&p, &f));
+        let claim = held_claim(&p, &f);
         let rival = rival_of(&p, &f);
-        let other_claim = signed_c_q(derive::resolution_claim(&p, &rival));
+        let other_claim = held_claim(&p, &rival);
         let cells = cells_at(q);
         let written = |at: &RoutedCell, value: &[u8], last: usize| {
             let mut c = Cell::at(at);
@@ -956,8 +951,10 @@ mod tests {
     /// the pair is final on it and on exactly `derive(P, F)`. Lost, for good,
     /// when another fulfillment holds `K_ful(q)`'s leader link in any state —
     /// leader-held alone is enough (§23.1) — or when `K_root(q)`'s leader link
-    /// is held by a claim other than `derive(P, F)`: another fulfillment's,
-    /// or one naming this `F` whose body is not `F`'s. Pending otherwise.
+    /// is held by a claim other than `derive(P, F)`: another fulfillment's.
+    /// Pending otherwise. A claim naming this `F` whose body is not `F`'s
+    /// cannot be held under S40: `K_root(q)` holds `F` and the `P` its
+    /// `I_P` fixes, and `C_q` is derived from them.
     #[test]
     fn a_fulfillment_is_lost_to_any_other_leader_and_to_any_claim_not_its_own() {
         let p = swap_fixture_n(2).precommit;
@@ -965,16 +962,15 @@ mod tests {
         let f = fulfillment(&p, q);
         let rival = rival_of(&p, &f);
         let cells = cells_at(q);
-        let own_claim = derive::resolution_claim(&p, &f);
-        let at = |ful: Option<(&TraderFulfillmentBody, usize)>,
-                  root: Option<(SofiResolutionClaim, usize)>| {
+        let own_claim = held_claim(&p, &f);
+        let at = |ful: Option<(&TraderFulfillmentBody, usize)>, root: Option<(&[u8], usize)>| {
             let mut ful_cell = Cell::at(cells.fulfillment());
             if let Some((body, last)) = ful {
                 ful_cell.write(&envelope(body), last, &[]);
             }
             let mut root_cell = Cell::at(cells.root().routed());
             if let Some((claim, last)) = root {
-                root_cell.write(&signed_c_q(claim), last, &[]);
+                root_cell.write(claim, last, &[]);
             }
             fulfillment_registered(&cells, &ful_cell.evidence(), &root_cell.evidence())
                 .expect("both leaders read")
@@ -983,13 +979,13 @@ mod tests {
         let standing =
             |read: &RegistrationRead, body: &TraderFulfillmentBody| read.standing_of(&p, body);
 
-        let registered = at(Some((&f, last)), Some((own_claim, last)));
+        let registered = at(Some((&f, last)), Some((&own_claim, last)));
         assert_eq!(standing(&registered, &f), PairStanding::Registered);
         assert_eq!(standing(&registered, &rival), PairStanding::Lost);
 
         // The rival holds K_ful(q)'s leader link, only leader-held, and
         // K_root(q) holds F's own claim: F can never be final behind it.
-        let behind = at(Some((&rival, 0)), Some((own_claim, last)));
+        let behind = at(Some((&rival, 0)), Some((&own_claim, last)));
         assert_eq!(standing(&behind, &f), PairStanding::Lost);
         assert_eq!(standing(&behind, &rival), PairStanding::Lost);
 
@@ -997,28 +993,9 @@ mod tests {
         assert_eq!(standing(&held, &f), PairStanding::Pending);
         assert_eq!(standing(&held, &rival), PairStanding::Lost);
 
-        let root_only = at(None, Some((own_claim, last)));
+        let root_only = at(None, Some((&own_claim, last)));
         assert_eq!(standing(&root_only, &f), PairStanding::Pending);
         assert_eq!(standing(&root_only, &rival), PairStanding::Lost);
-
-        // A claim naming F's id, with a body that is not derive(P, F): the
-        // pair matches by id, and where P is in hand F is misbodied (lost,
-        // and the position Invalid for the lineage, SoFi Amendment S20; 12k).
-        let forged = SofiResolutionClaim {
-            realize_root: [0xBD; 32],
-            ..own_claim
-        };
-        let mismatched = at(Some((&f, last)), Some((forged, last)));
-        assert!(matches!(
-            mismatched.registration(),
-            Registration::Registered(signed) if signed.body == f
-        ));
-        assert_eq!(standing(&mismatched, &f), PairStanding::Misbodied);
-        assert!(standing(&mismatched, &f).is_lost());
-        // Not final yet, the same claim already loses F, and the lineage
-        // waits for the pair to settle before it reads the verdict.
-        let settling = at(Some((&f, last)), Some((forged, 0)));
-        assert_eq!(standing(&settling, &f), PairStanding::Lost);
 
         let nothing = at(None, None);
         assert_eq!(standing(&nothing, &f), PairStanding::Pending);
@@ -1165,8 +1142,8 @@ mod tests {
         let f = fulfillment(&p, q);
         let f_bytes = envelope(&f);
         let rival = rival_of(&p, &f);
-        let c = signed_c_q(derive::resolution_claim(&p, &f));
-        let s_claim = signed_c_q(derive::resolution_claim(&p, &rival));
+        let c = held_claim(&p, &f);
+        let s_claim = held_claim(&p, &rival);
         let c_id = crate::storage_cell::entry_digest(&derive::resolution_claim(&p, &f).encode());
         let s_id =
             crate::storage_cell::entry_digest(&derive::resolution_claim(&p, &rival).encode());

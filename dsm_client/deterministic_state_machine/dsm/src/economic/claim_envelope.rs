@@ -92,11 +92,14 @@ pub enum ClaimEnvelopeError {
     /// The key and `AttA` the claim carries do not derive the device it
     /// names: `derive_devid(key, AttA) != trader_devid` (DSM Amendment A10).
     KeyIsNotTheNamedDevices,
-    /// A conditional claim with no signature. `C_q` occupies `K_root(q)` only
-    /// as the trader-signed `0x0062` object (SoFi Amendment S20).
+    /// A bare conditional claim. `C_q` occupies `K_root(q)` only as the `F`
+    /// and `P` it derives from (`0x007A`, SoFi Amendment S40).
     UnsignedConditionalClaim,
-    /// The signed `C_q` does not prove authority for the cell it names.
-    ConditionalClaim(crate::sofi::signature::SignatureError),
+    /// `C_q` signed on its own (`0x0062`, retired by SoFi Amendment S40): `F`
+    /// is the trade's one authorization, and this is nothing anywhere.
+    RetiredSignedConditionalClaim,
+    /// The `F` and `P` held do not authorize `C_q` for the cell.
+    ConditionalClaim(crate::sofi::signature::AuthorizedClaimRefusal),
     /// SPHINCS+ signing failed.
     SignFailed(String),
     /// The body could not be re-encoded to check the signing digest.
@@ -119,6 +122,10 @@ impl core::fmt::Display for ClaimEnvelopeError {
             Self::UnsignedConditionalClaim => write!(
                 f,
                 "an unsigned conditional claim proves no authority for the cell it names"
+            ),
+            Self::RetiredSignedConditionalClaim => write!(
+                f,
+                "a separately signed conditional claim is retired (SoFi Amendment S40)"
             ),
             Self::ConditionalClaim(e) => write!(f, "conditional claim: {e}"),
             Self::SignFailed(e) => write!(f, "economic root claim sign failed: {e}"),
@@ -367,11 +374,20 @@ pub fn registered_claim_coordinates(
 ) -> Result<([u8; 32], [u8; 32], u64), ClaimEnvelopeError> {
     let leading_class =
         (cell_bytes.len() >= 2).then(|| u16::from_be_bytes([cell_bytes[0], cell_bytes[1]]));
-    if leading_class == Some(class::SOFI_SIGNED_RESOLUTION_CLAIM) {
-        let signed = crate::sofi::wire::SignedSofiResolutionClaim::decode(cell_bytes)
+    if leading_class == Some(class::SOFI_AUTHORIZED_RESOLUTION_CLAIM) {
+        let held = crate::sofi::wire::AuthorizedSofiResolutionClaim::decode(cell_bytes)
             .map_err(ClaimEnvelopeError::Body)?;
-        let claim = signed.claim();
-        return Ok((claim.genesis, claim.device_id, claim.position));
+        let (_, precommit) = crate::sofi::publication::recognize_precommit(held.precommit())
+            .map_err(ClaimEnvelopeError::Body)?;
+        let fulfillment = crate::sofi::wire::SignedSofiObject::decode(held.fulfillment())
+            .map_err(ClaimEnvelopeError::Body)?;
+        let fulfillment = crate::sofi::wire::TraderFulfillmentBody::decode(fulfillment.body_ccb())
+            .map_err(ClaimEnvelopeError::Body)?;
+        return Ok((
+            *precommit.genesis(),
+            *precommit.device_id(),
+            fulfillment.position(),
+        ));
     }
     let env = generated::EconomicRootClaimV1::decode(cell_bytes)
         .map_err(|e| ClaimEnvelopeError::Envelope(e.to_string()))?;
@@ -393,10 +409,11 @@ pub fn registered_claim_coordinates(
 /// other, because "whichever parses" is not a canonical rule.
 ///
 /// Both arms prove authority from the bytes in hand (DSM Amendment A10). The
-/// conditional arm is the trader-signed `C_q` (SoFi Amendment S20): its
-/// signature and its key's derivation of the named device are checked, and
-/// the body it yields is the derived claim every reader compares. A bare,
-/// unsigned `C_q` is refused by name.
+/// conditional arm is `F` and the `P` it names (SoFi Amendment S40): `F`'s
+/// one signature, its key's derivation of `P`'s device and `P`'s identity
+/// are checked, and the body it yields is `C_q = derive(P, F)`, the claim
+/// every reader compares. A bare `C_q`, and a `C_q` signed on its own, are
+/// refused by name.
 pub fn decode_registered_economic_claim(
     cell_bytes: &[u8],
 ) -> Result<RegisteredEconomicClaim, ClaimEnvelopeError> {
@@ -408,12 +425,13 @@ pub fn decode_registered_economic_claim(
     if leading_class == Some(class::SOFI_RESOLUTION_CLAIM) {
         return Err(ClaimEnvelopeError::UnsignedConditionalClaim);
     }
-    if leading_class == Some(class::SOFI_SIGNED_RESOLUTION_CLAIM) {
-        let signed = crate::sofi::wire::SignedSofiResolutionClaim::decode(cell_bytes)
-            .map_err(ClaimEnvelopeError::Body)?;
-        crate::sofi::signature::verify_resolution_claim(&signed)
+    if leading_class == Some(crate::ccb::burned_class::SOFI_SIGNED_RESOLUTION_CLAIM) {
+        return Err(ClaimEnvelopeError::RetiredSignedConditionalClaim);
+    }
+    if leading_class == Some(class::SOFI_AUTHORIZED_RESOLUTION_CLAIM) {
+        let authorized = crate::sofi::signature::authorized_resolution_claim(cell_bytes)
             .map_err(ClaimEnvelopeError::ConditionalClaim)?;
-        return Ok(RegisteredEconomicClaim::ConditionalSofi(*signed.claim()));
+        return Ok(RegisteredEconomicClaim::ConditionalSofi(authorized.claim));
     }
     decode_and_verify_economic_root_claim(cell_bytes).map(RegisteredEconomicClaim::SingleRoot)
 }
@@ -424,7 +442,10 @@ pub fn decode_registered_economic_claim(
 #[cfg(test)]
 pub(crate) mod device_fixture {
     use crate::ccb::genesis::sigalg::SPHINCS_PLUS_SPX256F as ALG;
-    use crate::sofi::wire::{SignedSofiResolutionClaim, SofiResolutionClaim};
+    use crate::sofi::wire::{
+        AttemptEntry, AuthorizedSofiResolutionClaim, ParentClaimRef, PrecommitLeg,
+        SofiResolutionClaim, TraderFulfillmentBody, TraderPrecommitBody,
+    };
     use crate::types::error::DsmError;
 
     pub(crate) struct Device {
@@ -445,32 +466,114 @@ pub(crate) mod device_fixture {
         })
     }
 
-    /// `C_q` as `K_root(q)` holds it, signed by the device it names.
-    pub(crate) fn signed_conditional(
-        claim: SofiResolutionClaim,
-        d: &Device,
-    ) -> Result<Vec<u8>, DsmError> {
-        Ok(
-            crate::sofi::signature::sign_resolution_claim(claim, ALG, &d.pk, d.att_a, &d.sk)?
-                .encode(),
+    /// The trade of `shape`'s trader at `shape.position` under `signer`'s
+    /// key and `att_a`: its `P` at the position before, naming `shape`'s
+    /// genesis, device and roots, and the `F` naming that `P`. Its
+    /// `fulfillment_id` is `F`'s own; the shape's is not read.
+    pub(crate) fn trade(
+        shape: &SofiResolutionClaim,
+        signer: &Device,
+        att_a: [u8; 32],
+    ) -> Result<(TraderPrecommitBody, TraderFulfillmentBody), DsmError> {
+        let wire = |e: crate::sofi::wire::SofiWireError| DsmError::invalid_operation(e.to_string());
+        let vault = [0x33; 32];
+        let p = TraderPrecommitBody::new(
+            shape.genesis,
+            shape.device_id,
+            shape.position - 1,
+            ParentClaimRef::SingleRoot {
+                claim_ref: [0x30; 32],
+            },
+            [0x36; 32],
+            vec![PrecommitLeg {
+                vault_id: vault,
+                parent_root: [0x37; 32],
+                setup_ref: [0x38; 32],
+            }],
+            shape.realize_root,
+            shape.void_root,
+            [0x39; 32],
+            ALG,
+            &signer.pk,
         )
+        .map_err(wire)?;
+        let f = TraderFulfillmentBody::new(
+            crate::sofi::derive::precommit_id(&p),
+            vec![[0x32; 32]],
+            vec![AttemptEntry {
+                vault_id: vault,
+                attempt: 0,
+            }],
+            shape.position,
+            ALG,
+            &signer.pk,
+            att_a,
+        )
+        .map_err(wire)?;
+        Ok((p, f))
     }
 
-    /// `claim` signed under `signer`'s key and the given `AttA`, whatever
-    /// device it names: the object a squatter would try to place.
+    /// `F` and `P` as `K_root(q)` holds them, `F` under `signature`.
+    pub(crate) fn held_under_signature(
+        p: &TraderPrecommitBody,
+        f: &TraderFulfillmentBody,
+        signature: &[u8],
+    ) -> Result<Vec<u8>, DsmError> {
+        let wire = |e: crate::sofi::wire::SofiWireError| DsmError::invalid_operation(e.to_string());
+        let f_bytes = crate::sofi::publication::Publication::Fulfillment { body: f, signature }
+            .object_bytes()
+            .map_err(wire)?;
+        Ok(AuthorizedSofiResolutionClaim::new(f_bytes, p.encode())
+            .map_err(wire)?
+            .encode())
+    }
+
+    /// `F` and `P` as `K_root(q)` holds them, `F` signed under `sk`, the
+    /// trade's one signature (SoFi Amendment S40).
+    pub(crate) fn held(
+        p: &TraderPrecommitBody,
+        f: &TraderFulfillmentBody,
+        sk: &[u8],
+    ) -> Result<Vec<u8>, DsmError> {
+        let signature = crate::crypto::sphincs::sphincs_sign(
+            sk,
+            &crate::sofi::derive::fulfillment_signing_digest(f),
+        )?;
+        held_under_signature(p, f, &signature)
+    }
+
+    /// What `K_root(q)` holds for `shape`'s trade by the device it names,
+    /// and the `C_q` derived from it.
+    pub(crate) fn conditional_claim(
+        shape: SofiResolutionClaim,
+        d: &Device,
+    ) -> Result<(Vec<u8>, SofiResolutionClaim), DsmError> {
+        let (p, f) = trade(&shape, d, d.att_a)?;
+        Ok((
+            held(&p, &f, &d.sk)?,
+            crate::sofi::derive::resolution_claim(&p, &f),
+        ))
+    }
+
+    /// What `K_root(q)` holds for `shape`'s trade, signed by the device it
+    /// names.
+    pub(crate) fn signed_conditional(
+        shape: SofiResolutionClaim,
+        d: &Device,
+    ) -> Result<Vec<u8>, DsmError> {
+        Ok(conditional_claim(shape, d)?.0)
+    }
+
+    /// A trade naming `shape`'s device, its `P` committing `signer`'s key
+    /// and its `F` signed under that key and the given `AttA`: the object a
+    /// squatter would try to place.
     pub(crate) fn signed_by(
-        claim: SofiResolutionClaim,
+        shape: SofiResolutionClaim,
         signer: &Device,
         att_a: [u8; 32],
     ) -> Result<Vec<u8>, DsmError> {
-        let digest =
-            crate::sofi::derive::resolution_claim_signing_digest(&claim, ALG, &signer.pk, &att_a);
-        let signature = crate::crypto::sphincs::sphincs_sign(&signer.sk, &digest)?;
-        Ok(
-            SignedSofiResolutionClaim::new(claim, ALG, &signer.pk, att_a, &signature)
-                .map_err(|e| DsmError::invalid_operation(e.to_string()))?
-                .encode(),
-        )
+        let (p, f) = trade(&shape, signer, att_a)?;
+        held(&p, &f, &signer.sk)
     }
 }
 
@@ -483,6 +586,8 @@ mod tests {
     use crate::sofi::wire::SofiResolutionClaim;
 
     use super::device_fixture::{device, Device};
+    use crate::sofi::publication::FulfillmentRefusal;
+    use crate::sofi::signature::AuthorizedClaimRefusal;
 
     fn conditional(device_id: [u8; 32]) -> SofiResolutionClaim {
         SofiResolutionClaim {
@@ -495,9 +600,24 @@ mod tests {
         }
     }
 
-    /// `C_q` signed by the device it names, as `K_root(q)` holds it.
+    /// What `K_root(q)` holds for the trade of the device it names (SoFi
+    /// Amendment S40).
     fn signed_conditional(d: &Device) -> Vec<u8> {
         super::device_fixture::signed_conditional(conditional(d.devid), d).unwrap()
+    }
+
+    /// The `C_q` derived from what [`signed_conditional`] holds.
+    fn derived(d: &Device) -> SofiResolutionClaim {
+        super::device_fixture::conditional_claim(conditional(d.devid), d)
+            .unwrap()
+            .1
+    }
+
+    /// The refusal of an `F` whose key does not derive the device `P` names.
+    fn not_the_named_device() -> Result<RegisteredEconomicClaim, ClaimEnvelopeError> {
+        Err(ClaimEnvelopeError::ConditionalClaim(
+            AuthorizedClaimRefusal::Fulfillment(FulfillmentRefusal::NotThisCell),
+        ))
     }
 
     fn conditional_signed_by(
@@ -530,14 +650,14 @@ mod tests {
 
     /// A conditional cell decodes AS a conditional claim — by class, not by
     /// "whichever decoder happens to parse" — and yields the derived `C_q`
-    /// its trader signed.
+    /// derived from its trader's `F` and `P` (SoFi Amendment S40).
     #[test]
     fn a_conditional_cell_decodes_by_class() {
         let d = device([0xA7; 32]).unwrap();
         let decoded = decode_registered_economic_claim(&signed_conditional(&d)).unwrap();
         assert_eq!(
             decoded,
-            RegisteredEconomicClaim::ConditionalSofi(conditional(d.devid)),
+            RegisteredEconomicClaim::ConditionalSofi(derived(&d)),
             "the cell holds C_q and says so"
         );
         assert_eq!(decoded.economic_position(), 7);
@@ -563,9 +683,28 @@ mod tests {
         .is_none());
     }
 
-    /// A `C_q` naming the victim's device, signed under another device's key
-    /// — with that device's own `AttA`, or with the victim's — does not derive
-    /// the victim's device id, so it names no cell.
+    /// SoFi Amendment S40: a `C_q` signed on its own is a burned class. A
+    /// cell holding one names nothing and is refused by name, whatever
+    /// follows the class.
+    #[test]
+    fn a_separately_signed_conditional_claim_is_retired() {
+        let d = device([0xA7; 32]).unwrap();
+        let mut retired = crate::ccb::burned_class::SOFI_SIGNED_RESOLUTION_CLAIM
+            .to_be_bytes()
+            .to_vec();
+        retired.extend_from_slice(&signed_conditional(&d)[2..]);
+        assert_eq!(
+            decode_registered_economic_claim(&retired),
+            Err(ClaimEnvelopeError::RetiredSignedConditionalClaim)
+        );
+        let k_root =
+            crate::economic::register::economic_root_register_key(&[0x11; 32], &d.devid, 7);
+        assert!(crate::economic::register::root_claim_naming(&retired, &k_root).is_none());
+    }
+
+    /// A trade naming the victim's device, its `F` signed under another
+    /// device's key — with that device's own `AttA`, or with the victim's —
+    /// does not derive the victim's device id, so it names no cell.
     #[test]
     fn a_conditional_claim_signed_by_another_device_names_no_cell() {
         let victim = device([0xA7; 32]).unwrap();
@@ -576,29 +715,10 @@ mod tests {
             let squat = conditional_signed_by(conditional(victim.devid), &squatter, att_a);
             assert_eq!(
                 decode_registered_economic_claim(&squat),
-                Err(ClaimEnvelopeError::ConditionalClaim(
-                    crate::sofi::signature::SignatureError::NotTheNamedDevice {
-                        what: "SofiResolutionClaim"
-                    }
-                ))
+                not_the_named_device()
             );
             assert!(crate::economic::register::root_claim_naming(&squat, &k_root).is_none());
         }
-        // The producer refuses to sign it at all.
-        let refused = crate::sofi::signature::sign_resolution_claim(
-            conditional(victim.devid),
-            ALG,
-            &squatter.pk,
-            squatter.att_a,
-            &squatter.sk,
-        )
-        .expect_err("the producer refuses a key that does not derive the named device");
-        assert!(
-            refused
-                .to_string()
-                .contains("does not derive the device it names"),
-            "{refused}"
-        );
         // And the victim's own C_q names the cell.
         assert!(crate::economic::register::root_claim_naming(
             &signed_conditional(&victim),
@@ -707,18 +827,22 @@ mod tests {
             decode_and_verify_economic_root_claim(&squat),
             Err(ClaimEnvelopeError::KeyIsNotTheNamedDevices)
         );
-        let squat = broken(conditional_signed_by(
-            conditional(victim.devid),
-            &squatter,
-            victim.att_a,
-        ));
+        // The conditional framing ends with `P`: the broken signature is
+        // `F`'s, inside it.
+        let (p, f) =
+            super::device_fixture::trade(&conditional(victim.devid), &squatter, victim.att_a)
+                .unwrap();
+        let mut signature = crate::crypto::sphincs::sphincs_sign(
+            &squatter.sk,
+            &crate::sofi::derive::fulfillment_signing_digest(&f),
+        )
+        .unwrap();
+        let last = signature.len() - 1;
+        signature[last] ^= 0x01;
+        let squat = super::device_fixture::held_under_signature(&p, &f, &signature).unwrap();
         assert_eq!(
             decode_registered_economic_claim(&squat),
-            Err(ClaimEnvelopeError::ConditionalClaim(
-                crate::sofi::signature::SignatureError::NotTheNamedDevice {
-                    what: "SofiResolutionClaim"
-                }
-            ))
+            not_the_named_device()
         );
         // Under the victim's own key the same broken signature is what
         // refuses it.
@@ -742,19 +866,23 @@ mod tests {
     #[test]
     fn a_conditional_claim_refuses_to_supply_a_root() {
         let d = device([0xA7; 32]).unwrap();
-        let claim = conditional(d.devid);
+        let claim = derived(&d);
         let decoded = decode_registered_economic_claim(&signed_conditional(&d)).unwrap();
         let refusal = decoded.single_root().expect_err("no root is selected");
         assert_eq!(
             refusal,
             ClaimIsConditional {
                 economic_position: 7,
-                fulfillment_id: [0xF1; 32],
+                fulfillment_id: claim.fulfillment_id,
             }
         );
         // The message names the fulfillment and NEITHER root.
         let rendered = refusal.to_string();
-        assert!(rendered.contains(&crate::utils::text_id::encode_base32_crockford(&[0xF1; 32])));
+        assert!(
+            rendered.contains(&crate::utils::text_id::encode_base32_crockford(
+                &claim.fulfillment_id
+            ))
+        );
         for root in [claim.realize_root, claim.void_root] {
             assert!(
                 !rendered.contains(&crate::utils::text_id::encode_base32_crockford(&root)),
@@ -828,7 +956,7 @@ mod tests {
         // It cannot be read as either conditional class, structurally.
         for conditional_class in [
             class::SOFI_RESOLUTION_CLAIM,
-            class::SOFI_SIGNED_RESOLUTION_CLAIM,
+            class::SOFI_AUTHORIZED_RESOLUTION_CLAIM,
         ] {
             assert_ne!(
                 u16::from_be_bytes([envelope[0], envelope[1]]),
@@ -864,7 +992,7 @@ mod tests {
         assert!(decode_registered_economic_claim(&tampered).is_err());
     }
 
-    /// Bytes that are neither a canonical signed `C_q` nor a canonical
+    /// Bytes that are neither a canonical held `F` and `P` nor a canonical
     /// single-root envelope are refused, and a truncated conditional claim
     /// does not fall through to the proto decoder: class dispatch commits to
     /// one reading.
@@ -875,8 +1003,9 @@ mod tests {
         let mut truncated = signed_conditional(&d);
         truncated.pop();
         match decode_registered_economic_claim(&truncated) {
-            Err(ClaimEnvelopeError::Body(_)) => {}
-            other => panic!("a truncated C_q must fail AS a C_q, got {other:?}"),
+            Err(ClaimEnvelopeError::ConditionalClaim(AuthorizedClaimRefusal::DoesNotDecode(_))) => {
+            }
+            other => panic!("a truncated claim must fail AS a conditional claim, got {other:?}"),
         }
         // Trailing bytes are not tolerated either — a write-once cell holds
         // exactly one canonical value.

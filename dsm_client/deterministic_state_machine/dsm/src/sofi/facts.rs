@@ -88,9 +88,9 @@ pub fn refuted_in_hand(exercise: &RecognizedExercise) -> Option<InHandRefutation
     {
         return Some(bind(RefutedInHand::Conformance));
     }
-    route_invalid_in_hand(&exercise.precommit().body, exercise.preimage())?;
+    route_invalid_in_hand(exercise.precommit(), exercise.preimage())?;
     Some(bind(RefutedInHand::Route {
-        legs: exercise.precommit().body.legs().len(),
+        legs: exercise.precommit().legs().len(),
     }))
 }
 
@@ -264,7 +264,9 @@ pub struct GroundReads<'a> {
 pub struct GroundFacts {
     pub(crate) external_commitment: D32,
     pub(crate) pair: PairStanding,
-    pub(crate) parent: ParentPosition,
+    /// The trader parent, when it was read: `None` decides every skip that
+    /// does not need it, and none that does.
+    pub(crate) parent: Option<ParentPosition>,
     pub(crate) parent_pre_root: D32,
     /// A Release's standing at its verdict cell (SoFi Amendment S21).
     pub(crate) verdict: VerdictFact,
@@ -407,7 +409,7 @@ impl Established {
                 "the refutation is of another exercise",
             ));
         }
-        if !registration.is_of(&exercise.precommit().body, &exercise.fulfillment().body) {
+        if !registration.is_of(exercise.precommit(), &exercise.fulfillment().body) {
             return Err(NotEstablished::NotThisExercise(
                 "the registration read is of another position",
             ));
@@ -416,8 +418,7 @@ impl Established {
             fulfillment_id: refutation.fulfillment_id,
             external_commitment: refutation.external_commitment,
             refuted: refutation.refuted,
-            pair: registration
-                .standing_of(&exercise.precommit().body, &exercise.fulfillment().body),
+            pair: registration.standing_of(exercise.precommit(), &exercise.fulfillment().body),
         }))
     }
 
@@ -463,7 +464,7 @@ fn permanently_resolved(cell: &CellFact, e: &D32) -> bool {
 /// walk over the earlier keys of that leg's chain.
 pub fn establish(reads: &ExerciseReads<'_>) -> Result<EstablishedFacts, NotEstablished> {
     let exercise = reads.exercise;
-    let precommit = &exercise.precommit().body;
+    let precommit = exercise.precommit();
     let fulfillment = &exercise.fulfillment().body;
     let ground = establish_ground(&GroundReads {
         exercise,
@@ -475,7 +476,7 @@ pub fn establish(reads: &ExerciseReads<'_>) -> Result<EstablishedFacts, NotEstab
     let e = ground.external_commitment;
 
     // FulfillmentConformance over the evidence, recomputed here (R7).
-    if reads.conformance.precommit.body != *precommit
+    if reads.conformance.precommit != *precommit
         || reads.conformance.preimage != *exercise.preimage()
     {
         return Err(NotEstablished::NotThisExercise(
@@ -526,7 +527,11 @@ pub fn establish(reads: &ExerciseReads<'_>) -> Result<EstablishedFacts, NotEstab
         external_commitment: e,
         pair: ground.pair,
         conformance,
-        parent: ground.parent,
+        parent: ground
+            .parent
+            .ok_or(NotEstablished::ParentUnresolved {
+                parent: *precommit.parent_claim_ref(),
+            })?,
         parent_pre_root: ground.parent_pre_root,
         validation,
         storage_resolved,
@@ -580,7 +585,7 @@ fn parent_position(
 /// rules [`establish`] applies, which builds its facts on these.
 pub fn establish_ground(reads: &GroundReads<'_>) -> Result<GroundFacts, NotEstablished> {
     let exercise = reads.exercise;
-    let precommit = &exercise.precommit().body;
+    let precommit = exercise.precommit();
     let (pair, parent) = pair_and_parent(exercise, reads.registration, reads.parent)?;
 
     // Every leg of P at the attempt F fixed for it. The attempts cover the
@@ -616,6 +621,8 @@ pub fn establish_ground(reads: &GroundReads<'_>) -> Result<GroundFacts, NotEstab
 pub struct KeyGroundReads<'a> {
     pub exercise: &'a RecognizedExercise,
     pub registration: &'a RegistrationRead,
+    /// This verifier's resolution of `p`, when it was read. `None`: the skips
+    /// that stand without the trader parent are decided, and that one is not.
     pub parent: Option<TraderAtParent>,
     /// The leg of `P` at the walked key.
     pub key: LegReads<'a>,
@@ -636,7 +643,7 @@ pub struct KeyGroundReads<'a> {
 /// key.
 pub fn establish_key_ground(reads: &KeyGroundReads<'_>) -> Result<GroundFacts, NotEstablished> {
     let exercise = reads.exercise;
-    let precommit = &exercise.precommit().body;
+    let precommit = exercise.precommit();
     let (pair, parent) = pair_and_parent(exercise, reads.registration, reads.parent)?;
     let leg = precommit
         .legs()
@@ -661,13 +668,14 @@ pub fn establish_key_ground(reads: &KeyGroundReads<'_>) -> Result<GroundFacts, N
 }
 
 /// Where this exercise's `F` stands at its pair, and the trader parent `P`
-/// names as this verifier established it.
+/// names as this verifier established it, when `resolved` holds the read of
+/// it. A read that does not place the trader at `p` is not established.
 fn pair_and_parent(
     exercise: &RecognizedExercise,
     registration: &RegistrationRead,
     resolved: Option<TraderAtParent>,
-) -> Result<(PairStanding, ParentPosition), NotEstablished> {
-    let precommit = &exercise.precommit().body;
+) -> Result<(PairStanding, Option<ParentPosition>), NotEstablished> {
+    let precommit = exercise.precommit();
     let fulfillment = &exercise.fulfillment().body;
     if !registration.is_of(precommit, fulfillment) {
         return Err(NotEstablished::NotThisExercise(
@@ -687,8 +695,13 @@ fn pair_and_parent(
     // Amendment A14; SoFi Amendment S15). A claim `P` carries is never
     // its own authority (§6.62).
     let named = *precommit.parent_claim_ref();
-    let parent = parent_position(named, precommit.position(), resolved)
-        .ok_or(NotEstablished::ParentUnresolved { parent: named })?;
+    let parent = match resolved {
+        None => None,
+        Some(held) => Some(
+            parent_position(named, precommit.position(), Some(held))
+                .ok_or(NotEstablished::ParentUnresolved { parent: named })?,
+        ),
+    };
     Ok((pair, parent))
 }
 
@@ -832,6 +845,8 @@ pub enum NotTheLastLink {
     Route(String),
     /// The exercise recomputes no state of this vault on this root.
     NoState,
+    /// The exercise carries no proof record of this vault.
+    NoRecord,
     /// The exercise recomputes another generation or root than the record
     /// holds.
     AnotherRoot,
@@ -859,7 +874,7 @@ pub fn last_link_holds(
     root: &D32,
 ) -> Result<(), NotTheLastLink> {
     let exercise = reads.exercise;
-    let precommit = &exercise.precommit().body;
+    let precommit = exercise.precommit();
     let fulfillment = &exercise.fulfillment().body;
     let final_on_exercise = CellFact::Held {
         id: *exercise.external_commitment(),
@@ -894,7 +909,7 @@ pub fn last_link_holds(
     if !verdict_fact(exercise, reads.verdict).is_ok_and(VerdictFact::permits_consumption) {
         return Err(NotTheLastLink::Verdict);
     }
-    if reads.conformance.precommit.body != *precommit
+    if reads.conformance.precommit != *precommit
         || reads.conformance.preimage != *exercise.preimage()
     {
         return Err(NotTheLastLink::Conformance(
@@ -919,9 +934,19 @@ pub fn last_link_holds(
         .iter()
         .find(|post| post.vault_id() == vault_id && post.pre_root() == parent_root)
         .ok_or(NotTheLastLink::NoState)?;
+    // The record the exercise itself carries is the record of what Core's
+    // fold builds: one header, or the trade proves another step than it
+    // takes.
+    let record = exercise
+        .record_of(vault_id)
+        .ok_or(NotTheLastLink::NoRecord)?;
+    let header = record.header();
     if Some(post.pre_generation()) == generation.checked_sub(1)
         && post.generation() == generation
         && post.root() == root
+        && header.parent_root == *parent_root
+        && header.generation == generation
+        && header.root == *root
     {
         Ok(())
     } else {
@@ -942,12 +967,12 @@ mod tests {
     use crate::sofi::publication::Publication;
     use crate::sofi::registration::{fulfillment_registered, PositionCells};
     use crate::sofi::resolution::{
-        classify_attempt, consumed_route, resolve_position, trader_parent_impossible, walk,
-        AttemptClass, Incomplete, KeyFacts, Resolution,
+        classify_attempt, resolve_position, trader_parent_impossible, walk, AttemptClass,
+        Incomplete, KeyFacts, Resolution,
     };
-    use crate::sofi::validation::fixtures::{swap_fixture_n, Fixture};
+    use crate::sofi::validation::fixtures::{held_claim, swap_fixture_n, Fixture};
     use crate::sofi::validation::trader_credits;
-    use crate::sofi::wire::{SofiResolutionClaim, TraderFulfillmentBody, TraderPrecommitBody};
+    use crate::sofi::wire::{TraderFulfillmentBody, TraderPrecommitBody};
     use crate::types::device_state::DeviceState;
 
     const OTHER_ROOT: D32 = [0x77; 32];
@@ -979,7 +1004,7 @@ mod tests {
         fn legs(&self) -> Vec<LegReads<'_>> {
             self.cells
                 .iter()
-                .zip(self.exercise.precommit().body.legs())
+                .zip(self.exercise.precommit().legs())
                 .map(|(cell, leg)| LegReads {
                     cell,
                     chain: self.chains.get(&leg.vault_id),
@@ -1003,14 +1028,14 @@ mod tests {
     }
 
     /// The pair of `f`'s position, routed by `parent_root`, with the envelope
-    /// final at `K_ful(q)` and `root_holds` final at `K_root(q)`, which is
-    /// left open when there is none.
+    /// final at `K_ful(q)` and `root_holds`, the bytes `K_root(q)` holds,
+    /// final there, which is left open when there are none.
     fn registration_read(
         p: &TraderPrecommitBody,
         f: &TraderFulfillmentBody,
         signature: &[u8],
         parent_root: &D32,
-        root_holds: Option<SofiResolutionClaim>,
+        root_holds: Option<Vec<u8>>,
     ) -> RegistrationRead {
         let cells = PositionCells::new(
             p.genesis(),
@@ -1027,12 +1052,8 @@ mod tests {
         let mut ful = Cell::at(cells.fulfillment());
         ful.write(&envelope, ROUTE_LEN - 1, &[]);
         let mut root = Cell::at(cells.root().routed());
-        if let Some(claim) = root_holds {
-            root.write(
-                &crate::sofi::validation::fixtures::signed_c_q(claim),
-                ROUTE_LEN - 1,
-                &[],
-            );
+        if let Some(held) = root_holds {
+            root.write(&held, ROUTE_LEN - 1, &[]);
         }
         fulfillment_registered(&cells, &ful.evidence(), &root.evidence()).unwrap()
     }
@@ -1093,10 +1114,7 @@ mod tests {
             &built.fulfillment,
             &exercise.fulfillment().signature,
             built.precommit.void_root(),
-            Some(derive::resolution_claim(
-                &built.precommit,
-                &built.fulfillment,
-            )),
+            Some(held_claim(&built.precommit, &built.fulfillment)),
         );
         let cells = built
             .precommit
@@ -1172,7 +1190,7 @@ mod tests {
     fn a_consumed_route_is_established_from_its_reads_and_installs_the_realize_root() {
         let (fx, r) = reads(1, &[0]);
         let facts = r.establish(&r.legs()).expect("every read decides");
-        let p = &r.exercise.precommit().body;
+        let p = &r.exercise.precommit();
         let f = &r.exercise.fulfillment().body;
         assert_eq!(facts.fulfillment_id, derive::fulfillment_id(f));
         assert_eq!(facts.external_commitment(), p.external_commitment());
@@ -1243,7 +1261,7 @@ mod tests {
     #[test]
     fn reads_of_another_position_or_key_establish_nothing() {
         let (_, r) = reads(1, &[0]);
-        let p = &r.exercise.precommit().body;
+        let p = &r.exercise.precommit();
         let f = &r.exercise.fulfillment().body;
         let legs = r.legs();
 
@@ -1254,7 +1272,7 @@ mod tests {
                 f,
                 &r.exercise.fulfillment().signature,
                 &OTHER_ROOT,
-                Some(derive::resolution_claim(p, f)),
+                Some(held_claim(p, f)),
             ),
             ..reads_like(&r)
         };
@@ -1319,7 +1337,7 @@ mod tests {
     #[test]
     fn a_parent_claim_the_trader_does_not_hold_at_p_never_realizes() {
         let (_, mut r) = reads(1, &[0]);
-        let held = held_parent(&r.exercise.precommit().body);
+        let held = held_parent(&r.exercise.precommit());
         r.parent = Some(TraderAtParent::Held(ResolvedParent {
             named: ParentClaimRef::SingleRoot {
                 claim_ref: OTHER_CLAIM,
@@ -1345,7 +1363,7 @@ mod tests {
     #[test]
     fn a_parent_at_another_root_than_the_trader_holds_never_realizes() {
         let (_, mut r) = reads(1, &[0]);
-        let held = held_parent(&r.exercise.precommit().body);
+        let held = held_parent(&r.exercise.precommit());
         r.parent = Some(TraderAtParent::Held(ResolvedParent {
             selected_root: OTHER_ROOT,
             ..held
@@ -1374,7 +1392,7 @@ mod tests {
         assert_eq!(
             r.establish(&r.legs()).err(),
             Some(NotEstablished::ParentUnresolved {
-                parent: *r.exercise.precommit().body.parent_claim_ref()
+                parent: *r.exercise.precommit().parent_claim_ref()
             })
         );
     }
@@ -1477,44 +1495,11 @@ mod tests {
         );
     }
 
-    /// Pre-audit 12k, SoFi Amendment S20 (owner ruling, 2026-10-01: "same
-    /// bytes => same terminal verdict for local and peer resolution"): a pair
-    /// final on `F` whose root cell names `F` under another body than
-    /// `derive(P, F)` is misbodied. The trader's own ladder resolves the
-    /// position Invalid, as a peer's walk does, and the vault's key is
-    /// skipped, never consumed. On the old code the ladder read the pair as
-    /// not registered and waited for good.
-    #[test]
-    fn a_pair_final_on_its_fulfillment_under_another_body_resolves_invalid() {
-        let (_, mut r) = reads(1, &[0]);
-        let p = r.exercise.precommit().body.clone();
-        let f = r.exercise.fulfillment().body.clone();
-        let forged = SofiResolutionClaim {
-            realize_root: [0xBD; 32],
-            ..derive::resolution_claim(&p, &f)
-        };
-        r.registration = registration_read(
-            &p,
-            &f,
-            &r.exercise.fulfillment().signature,
-            p.void_root(),
-            Some(forged),
-        );
-        let facts = r.establish(&r.legs()).expect("every read decides");
-        assert_eq!(facts.pair, PairStanding::Misbodied);
-        assert_eq!(
-            resolve_position(&facts.route_facts()),
-            Ok(Resolution::Invalid),
-            "the lineage's verdict is the peers'"
-        );
-        assert!(!consumed_route(&facts.route_facts()));
-        let (class, ..) = classify_attempt(&facts.route_facts(), &facts.legs[0]);
-        assert_eq!(
-            class,
-            AttemptClass::Skipped,
-            "the vault's key is passed over"
-        );
-    }
+    // Pre-audit 12k (SoFi Amendment S20), a pair final on `F` whose root
+    // cell names `F` under another body than `derive(P, F)`, cannot be held
+    // under SoFi Amendment S40: `K_root(q)` holds `F` and the `P` its `I_P`
+    // fixes, and `C_q` is derived from them. The refusal of every other body
+    // is `signature::tests::any_change_to_p_f_or_the_held_bytes_is_refused`.
 
     /// Registration is read from the pair, never assumed: with `C_q` not
     /// final at `K_root(q)` the position is unregistered, the ladder stops
@@ -1522,7 +1507,7 @@ mod tests {
     #[test]
     fn an_unregistered_position_is_not_resolved() {
         let (_, mut r) = reads(1, &[0]);
-        let p = &r.exercise.precommit().body;
+        let p = &r.exercise.precommit();
         let f = &r.exercise.fulfillment().body;
         r.registration = registration_read(
             p,
@@ -1555,7 +1540,7 @@ mod tests {
     #[test]
     fn a_parent_the_chain_refutes_is_orphaned_without_validation_evidence() {
         let (fx, mut r) = reads(1, &[0]);
-        let leg = r.exercise.precommit().body.legs()[0];
+        let leg = r.exercise.precommit().legs()[0];
         r.chains
             .insert(leg.vault_id, chain_naming(&fx, &leg.vault_id, OTHER_ROOT));
         let state = match fx
@@ -1610,7 +1595,7 @@ mod tests {
     #[test]
     fn a_parent_the_chain_refutes_voids_and_one_it_has_not_placed_waits() {
         let (fx, mut r) = reads(1, &[0]);
-        let vault_id = r.exercise.precommit().body.legs()[0].vault_id;
+        let vault_id = r.exercise.precommit().legs()[0].vault_id;
         r.chains
             .insert(vault_id, chain_naming(&fx, &vault_id, OTHER_ROOT));
         let refuted = r.establish(&r.legs()).expect("every read decides");
@@ -1634,7 +1619,7 @@ mod tests {
     #[test]
     fn an_open_leg_keeps_the_position_unresolved() {
         let (_, mut r) = reads(1, &[0]);
-        let leg = r.exercise.precommit().body.legs()[0];
+        let leg = r.exercise.precommit().legs()[0];
         r.cells = vec![cell_read(&leg.vault_id, &leg.parent_root, 0, None)];
         let facts = r.establish(&r.legs()).expect("every read decides");
         assert_eq!(facts.legs[0].cell, CellFact::Open);
@@ -1657,12 +1642,20 @@ mod tests {
     #[test]
     fn a_key_whose_pair_is_lost_is_dead_before_the_other_legs_are_read() {
         let (_, mut r) = reads(2, &[0, 1]);
-        let precommit = r.exercise.precommit().body.clone();
+        let precommit = r.exercise.precommit().clone();
         let fulfillment = r.exercise.fulfillment().body.clone();
-        let another = SofiResolutionClaim {
-            fulfillment_id: OTHER_CLAIM,
-            ..derive::resolution_claim(&precommit, &fulfillment)
-        };
+        // Another F of the trader's, naming the same P, holds K_root(q).
+        let rival = TraderFulfillmentBody::new(
+            derive::precommit_id(&precommit),
+            vec![OTHER_CLAIM],
+            fulfillment.attempts().to_vec(),
+            fulfillment.position(),
+            fulfillment.signature_alg(),
+            fulfillment.claimant_public_key(),
+            *fulfillment.claimant_att_a(),
+        )
+        .expect("the rival fulfillment");
+        let another = held_claim(&precommit, &rival);
         r.registration = registration_read(
             &precommit,
             &fulfillment,
@@ -1730,10 +1723,7 @@ mod tests {
                 &built.fulfillment,
                 &exercise.fulfillment().signature,
                 built.precommit.void_root(),
-                Some(derive::resolution_claim(
-                    &built.precommit,
-                    &built.fulfillment,
-                )),
+                Some(held_claim(&built.precommit, &built.fulfillment)),
             ),
             conformance: conformance_evidence(&fx, &exercise, prior),
             evidence: fx.evidence.clone(),
@@ -1817,7 +1807,7 @@ mod tests {
     #[test]
     fn a_refuted_position_is_bound_to_its_exercise_and_its_registration() {
         let (_, r) = reads(1, &[0]);
-        let p = &r.exercise.precommit().body;
+        let p = &r.exercise.precommit();
         let f = &r.exercise.fulfillment().body;
         let refutation = InHandRefutation {
             external_commitment: *p.external_commitment(),
@@ -1845,7 +1835,7 @@ mod tests {
             f,
             &r.exercise.fulfillment().signature,
             &OTHER_ROOT,
-            Some(derive::resolution_claim(p, f)),
+            Some(held_claim(p, f)),
         );
         assert!(matches!(
             Established::refuted(&r.exercise, &refutation, &elsewhere),
@@ -1902,7 +1892,7 @@ mod tests {
     /// `r`'s first leg.
     fn link_of(r: &Reads) -> (D32, D32, u64, D32) {
         let posts = vault_post_states(
-            &r.exercise.precommit().body,
+            &r.exercise.precommit(),
             &r.exercise.fulfillment().body,
             r.exercise.preimage(),
             &r.evidence,
@@ -1948,11 +1938,7 @@ mod tests {
             r.evidence.setup_lineages.clear();
             assert!(
                 matches!(
-                    route_validation(
-                        &r.exercise.precommit().body,
-                        r.exercise.preimage(),
-                        &r.evidence
-                    ),
+                    route_validation(&r.exercise.precommit(), r.exercise.preimage(), &r.evidence),
                     Err(Missing::AcceptedClaim { .. })
                 ),
                 "the full validation needs the lineage"
@@ -1997,7 +1983,7 @@ mod tests {
     fn a_leg_not_final_on_the_exercise_at_its_first_key_is_no_last_link() {
         let (.., mut r) = reads(1, &[0]);
         let link = link_of(&r);
-        let leg = r.exercise.precommit().body.legs()[0];
+        let leg = r.exercise.precommit().legs()[0];
         let at = AttemptCell::new(
             &leg.vault_id,
             &leg.parent_root,
@@ -2023,7 +2009,7 @@ mod tests {
 
         let (.., mut two) = reads(2, &[0, 0]);
         let link = link_of(&two);
-        let other = two.exercise.precommit().body.legs()[1];
+        let other = two.exercise.precommit().legs()[1];
         two.cells[1] = cell_read(&other.vault_id, &other.parent_root, 0, None);
         assert_eq!(
             last_link_over(&two, &link),
@@ -2046,7 +2032,7 @@ mod tests {
     fn a_position_pair_not_final_on_its_fulfillment_is_no_last_link() {
         let (.., mut r) = reads(1, &[0]);
         let link = link_of(&r);
-        let p = r.exercise.precommit().body.clone();
+        let p = r.exercise.precommit().clone();
         let f = r.exercise.fulfillment().clone();
         r.registration = registration_read(&p, &f.body, &f.signature, p.void_root(), None);
         assert_eq!(
@@ -2058,7 +2044,7 @@ mod tests {
             &f.body,
             &f.signature,
             &OTHER_ROOT,
-            Some(derive::resolution_claim(&p, &f.body)),
+            Some(held_claim(&p, &f.body)),
         );
         assert_eq!(
             last_link_over(&r, &link),

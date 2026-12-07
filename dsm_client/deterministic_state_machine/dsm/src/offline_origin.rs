@@ -37,8 +37,8 @@ use crate::crypto::blake3::dsm_domain_hasher;
 use crate::crypto::domain::TaggedHashDomain;
 use crate::economic::offline_boundary::BoundaryAnchor;
 use crate::route_chain::{
-    check_completion_proof, completion_proof, evaluate, CellError, CellEvidence, CellFact,
-    CellReading, ChainState, CompletionProof, Missing, ProofRefusal, RoutedCell,
+    completion_proof, evaluate, CellError, CellEvidence, CellFact, CellReading, ChainState,
+    CompletionProof, Missing, RoutedCell,
 };
 use crate::types::error::DsmError;
 use crate::types::offline_chain::{
@@ -573,17 +573,6 @@ pub fn completion(
     evidence: &CellEvidence,
 ) -> Result<Option<(OriginStep, CompletionProof)>, Missing> {
     completion_proof(&cell.cell, evidence, held_step(read))
-}
-
-/// Check a kept completion proof of the step `read` found at the cell against
-/// the reads in `evidence`: the step it proves final.
-pub fn check_completion(
-    cell: &OriginCell,
-    read: &OriginRead,
-    evidence: &CellEvidence,
-    proof: &CompletionProof,
-) -> Result<OriginStep, ProofRefusal> {
-    check_completion_proof(&cell.cell, evidence, proof, held_step(read))
 }
 
 // ── settling without the payer ─────────────────────────────────────────────

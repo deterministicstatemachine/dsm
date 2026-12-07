@@ -100,9 +100,12 @@
 //! Amendment S20) · 3 `precommit` var bytes (a `0x005C` envelope over `P`) ·
 //! 4 `preimage` var bytes (`0x0059`) · 5 `witnesses` `seq<var bytes>` of
 //! `0x0038`, `1..=CANONICAL_MAX_LEGS`, in P's leg order · 6 `closure`
-//! `seq<var bytes>`, `0..=MAX_CLOSURE_REFS`, in `𝒞_E^pre` reference order.
-//! The whole object is bounded by `MAX_EXERCISE_BYTES`, a member's cell value
-//! cap.
+//! `seq<var bytes>`, `0..=MAX_CLOSURE_REFS`, in `𝒞_E^pre` reference order · 7
+//! `records` `seq<var bytes>`, `0..=CANONICAL_MAX_LEGS`, each at most
+//! `MAX_EXERCISE_RECORD_BYTES`: a swap's proof record of each leg's new
+//! generation, in P's leg order (`sofi::vault_proof`); none for a close or a
+//! release. Schema 2. The whole object is bounded by `MAX_EXERCISE_BYTES`, a
+//! member's cell value cap.
 //!
 //! `0x004D TraderRelationshipLeaf` (the `R_econ` leaf state, at `k_{T,v}`):
 //! 1 `vault_id` digest32 · 2 `leaf` digest32 (`hʲ`).
@@ -261,7 +264,19 @@ pub const MAX_CLOSURE_REFS: usize = 64;
 /// two-leg beta preimage that is about 269 KB (a two-leg route measured
 /// 218,735 bytes before `C_q`), inside this bound with room for seven more
 /// core entries.
-pub const MAX_EXERCISE_BYTES: usize = 320 * 1024;
+///
+/// Each leg of a swap adds its proof record
+/// ([`MAX_EXERCISE_RECORD_BYTES`]), and beta's routes have at most
+/// [`ROUTE_MAX_LEGS`] legs.
+pub const MAX_EXERCISE_BYTES: usize = 320 * 1024 + ROUTE_MAX_LEGS * MAX_EXERCISE_RECORD_BYTES;
+/// The largest proof record an exercise carries for one leg. Measured
+/// 2026-12-04 over eight consecutive steps of one vault at rate 1/2
+/// (`vault_proof::tests::recursive_step_sizes`): the proof is 258,128 to
+/// 265,716 bytes at every step, the first included, and its claims 218. The
+/// rest of a record is the vault's leaves, 230 bytes of state and about 100
+/// per trader that ever traded with it. 384 KiB leaves about 120 KiB of
+/// leaves beside the proof.
+pub const MAX_EXERCISE_RECORD_BYTES: usize = 384 * 1024;
 /// Canonical encoded bytes of one referenced object (transport excluded).
 pub const MAX_CLOSURE_OBJECT_BYTES: usize = 256 * 1024;
 /// Authorization envelopes one candidate may require.

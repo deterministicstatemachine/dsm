@@ -241,8 +241,8 @@ pub mod class {
     /// body is the same object, not a second one.
     pub const SOFI_SIGNED_OBJECT: u16 = 0x005C;
     /// The exercise (Section 17.5, rebuild step R11): the value written to
-    /// every successor key of a route — the signed envelope of `F`, the
-    /// signed envelope of `P`, `P(E)`, every `G_j` in leg order, and every
+    /// every successor key of a route — the signed envelope of `F`, `P`'s
+    /// canonical body (SoFi Amendment S40), `P(E)`, every `G_j` in leg order, and every
     /// object `𝒞_E^pre` references. It proves itself from its own bytes and
     /// state the reader already holds, and names its own attempt, so it
     /// cannot count at another key. `0x005D` is the native-reserve credit
@@ -259,10 +259,6 @@ pub mod class {
     /// `𝒞_E^pre` and accepted only because it hashes to the leaf the core
     /// states.
     pub const SOFI_TRADER_PRE_BALANCE: u16 = 0x0061;
-    /// `0x0062` — `C_q` as it occupies `K_root(q)`: the derived claim and the
-    /// trader's signature over it, under a key the claim's own `AttA` binds
-    /// to its `DevID` (DSM Amendment A10, SoFi Amendment S20).
-    pub const SOFI_SIGNED_RESOLUTION_CLAIM: u16 = 0x0062;
     /// `0x0063` — an escrow vault's terms (SoFi Amendment S21): the held
     /// token, the external commitment `Y`, and the branches, each an outcome,
     /// the exact signer set that decides it, and the identity it pays. The
@@ -333,6 +329,12 @@ pub mod class {
     /// device. It occupies the cell of the root the boundary starts from only
     /// when the boundary folds there and its board signed it.
     pub const OFFLINE_ORIGIN_DEPARTURE: u16 = 0x0079;
+    /// `0x007A` — what occupies `K_root(q)` (SoFi Amendment S40): the
+    /// trader's signed `F` and the canonical `P` it names. `C_q` is
+    /// `derive::resolution_claim(P, F)`, derived from these bytes; the one
+    /// signature is `F`'s, which fixes `P` by `PrecommitId` and, under a key
+    /// whose `AttA` derives the device, proves authority for the cell.
+    pub const SOFI_AUTHORIZED_RESOLUTION_CLAIM: u16 = 0x007A;
 }
 
 /// Discriminants **allocated but not encodable** — see [`class`] for the ones
@@ -485,8 +487,14 @@ pub mod burned_class {
     pub const ALLOCATION_BUNDLE: u16 = 0x0016;
     pub const DSM_SUCCESSOR_EVIDENCE: u16 = 0x0031;
     pub const MARKET_TERMS: u16 = 0x0033;
+    /// `C_q` signed on its own (SoFi Amendment S20). Amendment S40 makes
+    /// `F`'s signature the one authorization of a trade, and `K_root(q)`
+    /// holds `F` and `P` (`0x007A`); a separately signed `C_q` is nothing
+    /// anywhere.
+    pub const SOFI_SIGNED_RESOLUTION_CLAIM: u16 = 0x0062;
 
     pub const ALL: &[u16] = &[
+        SOFI_SIGNED_RESOLUTION_CLAIM,
         STORAGE_MEMBER_ID,
         EXTERNAL_COMMITMENT_BODY,
         ROUTE_SET,
@@ -574,6 +582,12 @@ pub mod schema {
         (super::class::ESCROW_TRANSCRIPT_OUTCOME, 1),
         (super::class::ESCROW_EQUIVOCATION_PROOF, 1),
         (super::class::ESCROW_MATCH_START, 1),
+        // Schema 2 of the exercise carried `P` in a signed envelope and the
+        // trader's separately signed `C_q`. Schema 3 (SoFi Amendment S40)
+        // carries `P`'s canonical body and no `C_q`: `F`'s signature is the
+        // one authorization, and `K_root(q)`'s value is derived from `F`
+        // and `P`.
+        (super::class::SOFI_EXERCISE, 2),
         // Schema 1 had no arm for an offline unload's credit, so an unload
         // could not be witnessed at all. Schema 2 adds `0x0075`; the source
         // sequence of schema 1 bytes is not that of schema 2.
