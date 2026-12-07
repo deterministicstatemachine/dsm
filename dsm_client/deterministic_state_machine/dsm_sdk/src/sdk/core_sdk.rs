@@ -572,7 +572,7 @@ impl CoreSDK {
                     tx,
                     &send.sender_proposal,
                     &send.outbox_record,
-                    &send.submission_id,
+                    &send.gate_id,
                     &send.ek_material.ek_pk,
                     &send.ek_material.ek_sk,
                     &send.ek_material.at_rest_key,
@@ -589,6 +589,16 @@ impl CoreSDK {
                 )
                 .map_err(|e| {
                     DsmError::storage(format!("admit the payment's receipt: {e}"), None::<std::io::Error>)
+                })?;
+                // The receipt's message id, bound once to the intent the gate
+                // was armed under: the delivery this debit authorizes.
+                crate::storage::client_db::staged_advance::bind_payment_message_with_conn(
+                    tx,
+                    &send.gate_id,
+                    &send.submission_id,
+                )
+                .map_err(|e| {
+                    DsmError::storage(format!("admit the payment's intent: {e}"), None::<std::io::Error>)
                 })?;
             }
             crate::storage::client_db::economic_lineage::record_admitted_with_conn(
@@ -1070,6 +1080,13 @@ impl CoreSDK {
             .map_err(|e| storage("the frozen root claim", e.to_string()))?;
             crate::storage::client_db::staged_advance::delete_with_conn(&tx, &devid)
                 .map_err(|e| storage("the staged payment", e.to_string()))?;
+            crate::storage::client_db::release_staged_gate_with_conn(
+                &tx,
+                &crate::sdk::payment_finalization::recipient_of(&staged)?,
+                &staged.send.projection_parent,
+                &staged.send.projection_target,
+            )
+            .map_err(|e| storage("the send gate", e.to_string()))?;
             update_bcr_device_head_with_conn(&tx, &unfenced)
                 .map_err(|e| storage("the head", e.to_string()))?;
             tx.commit().map_err(|e| storage("commit", e.to_string()))?;

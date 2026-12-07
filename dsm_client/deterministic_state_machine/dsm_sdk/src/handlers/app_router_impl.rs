@@ -1318,9 +1318,25 @@ impl AppRouterImpl {
                 &recipient_genesis_raw,
                 &chain_tip_arr,
             )?;
+            // The send gate's target, from what staging holds: the
+            // relationship's routing tip, the unsigned operation and the one
+            // transition entropy the candidate carries.
+            let transition_entropy = advance_outcome.transition_entropy();
+            let gate_sigma = dsm::core::bilateral_transaction_manager::compute_precommit(
+                &chain_tip_arr,
+                &signing_bytes,
+                &transition_entropy,
+            )?;
+            let projection_target = dsm::core::bilateral_transaction_manager::compute_successor_tip(
+                &chain_tip_arr,
+                &signing_bytes,
+                &transition_entropy,
+                &gate_sigma,
+            );
             Ok((
                 crate::storage::client_db::staged_advance::StagedSend {
                     projection_parent: chain_tip_arr,
+                    projection_target,
                     nonce: nonce.clone(),
                     transfer_terms: transfer_terms.to_bytes(),
                     tx_id: signed_tx.id.to_string(),
@@ -1385,6 +1401,25 @@ impl AppRouterImpl {
                     &to_device_id,
                 )
                 .map_err(|e| staging("its precondition", e))?;
+                // The payment's intent id: from this device, its next payment
+                // sequence and the operation, before any receipt exists.
+                let intent_id =
+                    crate::storage::client_db::staged_advance::record_payment_intent_with_conn(
+                        tx,
+                        &from_device_id,
+                        &admission_op_digest,
+                    )
+                    .map_err(|e| staging("its payment intent", e))?;
+                // The relationship's send gate, armed now under the intent:
+                // the send it guards is written when the position is final.
+                crate::storage::client_db::record_pending_online_transition_with_conn(
+                    tx,
+                    &to_device_id,
+                    &intent_id,
+                    &send.projection_parent,
+                    &send.projection_target,
+                )
+                .map_err(|e| staging("its send gate", e))?;
                 crate::storage::client_db::staged_advance::put_send_with_conn(
                     tx,
                     &from_device_id,

@@ -107,6 +107,30 @@ async fn fleet_spool_count(p: &Pair) -> usize {
     count
 }
 
+fn outbox_submission_id(rel: &[u8; 32]) -> String {
+    let binding = client_db::get_connection().expect("device db");
+    let conn = binding.lock().expect("the device db lock");
+    conn.query_row(
+        "SELECT submission_id FROM sender_outbox WHERE relationship_key = ?1",
+        rusqlite::params![rel.as_slice()],
+        |r| r.get(0),
+    )
+    .expect("the outbox row")
+}
+
+/// Every payment intent on the entered device: (intent id, bound message id).
+fn payment_intents() -> Vec<(String, Option<String>)> {
+    let binding = client_db::get_connection().expect("device db");
+    let conn = binding.lock().expect("the device db lock");
+    let mut stmt = conn
+        .prepare("SELECT intent_id, message_id FROM payment_intents ORDER BY sequence")
+        .expect("prepare");
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .expect("query the payment intents");
+    rows.collect::<Result<Vec<_>, _>>().expect("read the payment intents")
+}
+
 fn outbox_status(rel: &[u8; 32]) -> String {
     let binding = client_db::get_connection().expect("device db");
     let conn = binding.lock().unwrap_or_else(|e| e.into_inner());
@@ -1776,7 +1800,8 @@ async fn a_failed_finish_holds_the_outbox_and_resume_completes_the_same_admissio
 /// DSM Amendment A45, finalization (owner, 2026-12-07: "finalization installs
 /// an already authorized state transition; it does not execute the operation
 /// again."). A payment whose admission cannot finish is staged: nothing is
-/// debited, no outbox row or proposal exists and nothing is spooled. A resume
+/// debited, no outbox row or proposal exists, its relationship's send gate is
+/// armed under an id staging derives, and nothing is spooled. A resume
 /// that fails, and a restart of the device's process, leave the staged
 /// payment, its pending admission and the balance exactly as they were. The
 /// resume that finds the position final installs the staged candidate once,
@@ -1821,14 +1846,30 @@ async fn a_staged_payment_survives_a_failed_resume_and_a_restart_and_is_finalize
             let conn = binding.lock().expect("the device db lock");
             conn.query_row(
                 "SELECT (SELECT COUNT(*) FROM sender_outbox)
-                      + (SELECT COUNT(*) FROM sender_online_proposal)
-                      + (SELECT COUNT(*) FROM pending_online_outbox)",
+                      + (SELECT COUNT(*) FROM sender_online_proposal)",
                 [],
                 |r| r.get(0),
             )
             .expect("count the send's rows")
         };
-        assert_eq!(rows, 0, "{why}: no outbox row, proposal or gate exists");
+        assert_eq!(rows, 0, "{why}: no outbox row or proposal exists");
+        let gate = client_db::get_pending_online_outbox(&p.b.device_id)
+            .expect("read the send gate")
+            .expect("the relationship's send gate is armed from staging");
+        assert_eq!(
+            (gate.parent_tip.as_slice(), gate.next_tip.as_slice(), gate.message_id.as_str()),
+            (
+                staged.send.projection_parent.as_slice(),
+                staged.send.projection_target.as_slice(),
+                staged.payment_intent_id.as_str()
+            ),
+            "{why}: the gate is armed under the staged payment's intent"
+        );
+        assert_eq!(
+            payment_intents(),
+            vec![(staged.payment_intent_id.clone(), None)],
+            "{why}: one intent, no message id bound before admission"
+        );
         assert_eq!(admitted_position(), 1, "{why}: nothing admitted");
     };
     staged_and_undebited(&p, "after the send");
@@ -1887,6 +1928,13 @@ async fn a_staged_payment_survives_a_failed_resume_and_a_restart_and_is_finalize
         "the send is written deliverable by the admission"
     );
     let installed_tip = head.chain_tip(&rel);
+    let bound = payment_intents();
+    assert_eq!(bound.len(), 1, "one intent");
+    assert_eq!(
+        bound[0].1.as_deref(),
+        Some(outbox_submission_id(&rel).as_str()),
+        "the receipt's message id is bound to the intent at admission"
+    );
 
     // The same admission resumed again finds it admitted: nothing moves.
     resume_pending_admission(&core, NETWORK, pending)
@@ -1900,6 +1948,7 @@ async fn a_staged_payment_survives_a_failed_resume_and_a_restart_and_is_finalize
     p.a.enter();
     assert_eq!(core.device_head().expect("head").chain_tip(&rel), installed_tip);
     assert_eq!(admitted_position(), 2);
+    assert_eq!(payment_intents(), bound, "the intent is bound once");
 
     let sent = p.a.sync().await;
     assert!(sent.success, "{:?}", sent.errors);

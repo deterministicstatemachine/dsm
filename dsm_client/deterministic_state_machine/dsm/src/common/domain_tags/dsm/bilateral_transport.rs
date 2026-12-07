@@ -19,6 +19,11 @@ pub const TAG_DSM_B0X_CERTRESYNC_MESSAGE_ID: TaggedHashDomain<'static> =
 /// The content digest a reader keeps one copy of a spool message by.
 pub const TAG_DSM_B0X_ENVELOPE_CONTENT: TaggedHashDomain<'static> =
     crate::tagged_domain!(b"DSM/b0x-envelope-content");
+/// A payment's intent id (DSM Amendment A45): over the sender's device id, its
+/// persisted payment sequence and the canonical operation digest. It names the
+/// relationship's send gate from staging, before any receipt exists.
+pub const TAG_DSM_PAYMENT_INTENT_ID: TaggedHashDomain<'static> =
+    crate::tagged_domain!(b"DSM/payment-intent-id/v1");
 /// The spool message id a transfer goes under, from its receipt commitment.
 pub const TAG_DSM_B0X_SUBMISSION_ID: TaggedHashDomain<'static> =
     crate::tagged_domain!(b"DSM/b0x-submission-id/v1");
@@ -76,6 +81,7 @@ pub(super) const TAGS: &[TaggedHashDomain<'static>] = &[
     TAG_DSM_B0X_CERTRESYNC_MESSAGE_ID,
     TAG_DSM_B0X_ENVELOPE_CONTENT,
     TAG_DSM_B0X_SUBMISSION_ID,
+    TAG_DSM_PAYMENT_INTENT_ID,
     TAG_DSM_B0X_ARTIFACT_SUBMISSION_ID,
     TAG_DSM_B0X_UNILATERAL,
     TAG_DSM_BILATERAL_COMMIT,

@@ -29,6 +29,8 @@ pub(crate) struct OnlineSendArtifacts {
     pub(crate) outbox_record: crate::storage::client_db::SenderOutboxRecord,
     /// Deterministic in the receipt commitment; equals the node message id.
     pub(crate) submission_id: String,
+    /// The id the relationship's send gate was recorded under at staging.
+    pub(crate) gate_id: String,
     /// Per-step EK material captured during signing, written with the bundle.
     pub(crate) ek_material: PendingEkMaterial,
     /// Canonical receipt bytes, kept on the send's history row.
@@ -68,6 +70,11 @@ fn payment_of(staged: &StagedPayment) -> Result<Payment<'_>, DsmError> {
             other.get_operation_type()
         ))),
     }
+}
+
+/// The device a staged payment pays.
+pub(crate) fn recipient_of(staged: &StagedPayment) -> Result<[u8; 32], DsmError> {
+    Ok(payment_of(staged)?.to_device_id)
 }
 
 /// The checks a staged payment's send must pass at finalization that do not
@@ -143,6 +150,12 @@ pub(crate) fn finalized_send(
         &transition_entropy,
         &receipt_sigma,
     );
+    if new_chain_tip != send.projection_target {
+        return Err(invalid(
+            "wallet.send: the installed step does not reach the target its gate was staged with"
+                .into(),
+        ));
+    }
 
     // The receipt proves the install: the relationship leaf over the head as
     // it stood, with this device's own Device Tree root (R_G).
@@ -283,6 +296,7 @@ pub(crate) fn finalized_send(
         sender_proposal,
         outbox_record,
         submission_id,
+        gate_id: staged.payment_intent_id.clone(),
         ek_material,
         receipt_canonical_bytes,
         extra_artifacts: vec![evidence_artifact],

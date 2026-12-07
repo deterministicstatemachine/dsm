@@ -28,6 +28,8 @@ use super::get_connection;
 pub struct StagedPayment {
     pub economic_position: u64,
     pub operation_digest: [u8; 32],
+    /// The payment's intent id, which names its send gate.
+    pub payment_intent_id: String,
     /// The successor the admission accepted, exactly as Core prepared it.
     pub candidate: RelationshipChainState,
     pub deltas: Vec<BalanceDelta>,
@@ -40,6 +42,10 @@ pub struct StagedPayment {
 pub struct StagedSend {
     /// The relationship's symmetric routing tip the send was prepared at.
     pub projection_parent: [u8; 32],
+    /// The routing tip the send moves it to: its gate's target, derived at
+    /// staging from the parent, the unsigned operation and the transition
+    /// entropy.
+    pub projection_target: [u8; 32],
     /// The transfer nonce its terms carry.
     pub nonce: Vec<u8>,
     /// The transfer's terms, exact bytes (`TransferTerms::to_bytes`).
@@ -52,6 +58,84 @@ pub struct StagedSend {
     pub debit_mutation_index: u32,
     pub sender_genesis: [u8; 32],
     pub recipient_genesis: [u8; 32],
+}
+
+/// A payment's intent id (DSM Amendment A45): domain-separated BLAKE3 over
+/// the sender's device id, its payment sequence and the canonical operation
+/// digest. It exists from staging, is the same after a restart and on every
+/// retry, and names the relationship's send gate until the receipt's message
+/// id is bound to it at admission.
+pub fn payment_intent_id(device_id: &[u8; 32], sequence: u64, operation_digest: &[u8; 32]) -> String {
+    let mut preimage = Vec::with_capacity(32 + 8 + 32);
+    preimage.extend_from_slice(device_id);
+    preimage.extend_from_slice(&sequence.to_le_bytes());
+    preimage.extend_from_slice(operation_digest);
+    crate::util::text_id::encode_base32_crockford(&dsm::crypto::blake3::domain_hash_bytes(
+        dsm::common::domain_tags::TAG_DSM_PAYMENT_INTENT_ID,
+        &preimage,
+    ))
+}
+
+/// Record the next payment intent of `device_id` for `operation_digest`, inside
+/// the staging transaction: its sequence is one past the device's last, so no
+/// two of its payments share an intent id. Returns the intent id.
+pub fn record_payment_intent_with_conn(
+    conn: &Connection,
+    device_id: &[u8; 32],
+    operation_digest: &[u8; 32],
+) -> Result<String> {
+    let last: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(sequence), 0) FROM payment_intents WHERE device_id = ?1",
+        params![device_id.as_slice()],
+        |r| r.get(0),
+    )?;
+    let sequence = u64::try_from(last).map_err(|e| anyhow!("payment sequence: {e}"))? + 1;
+    let intent_id = payment_intent_id(device_id, sequence, operation_digest);
+    conn.execute(
+        "INSERT INTO payment_intents (intent_id, device_id, sequence, operation_digest)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            intent_id,
+            device_id.as_slice(),
+            i64::try_from(sequence).map_err(|e| anyhow!("payment sequence: {e}"))?,
+            operation_digest.as_slice(),
+        ],
+    )?;
+    conn.execute(
+        "UPDATE staged_advances SET payment_intent_id = ?2
+          WHERE device_id = ?1 AND operation_digest = ?3 AND payment_intent_id IS NULL",
+        params![device_id.as_slice(), intent_id, operation_digest.as_slice()],
+    )
+    .map_err(|e| anyhow!("{e}"))
+    .and_then(|changed| match changed {
+        1 => Ok(()),
+        n => Err(anyhow!("{n} staged payments for this intent, not one")),
+    })?;
+    Ok(intent_id)
+}
+
+/// Bind the receipt's message id to the payment's intent, inside the admit
+/// transaction: the delivery the debit authorizes is this one, once.
+pub fn bind_payment_message_with_conn(conn: &Connection, intent_id: &str, message_id: &str) -> Result<()> {
+    let bound = conn.execute(
+        "UPDATE payment_intents SET message_id = ?2 WHERE intent_id = ?1 AND message_id IS NULL",
+        params![intent_id, message_id],
+    )?;
+    if bound != 1 {
+        return Err(anyhow!("the payment intent {intent_id} is not open to a message id"));
+    }
+    Ok(())
+}
+
+/// Whether a staged payment holds the send gate `parent` → `target`: its send
+/// is written when its position is final, so the gate is not an orphan.
+pub fn holds_gate_with_conn(conn: &Connection, parent: &[u8; 32], target: &[u8; 32]) -> Result<bool> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM staged_advances WHERE projection_parent = ?1 AND projection_target = ?2",
+        params![parent.as_slice(), target.as_slice()],
+        |r| r.get(0),
+    )?;
+    Ok(n != 0)
 }
 
 const DELTA_LEN: usize = 32 + 1 + 8;
@@ -129,7 +213,7 @@ pub fn put_send_with_conn(conn: &Connection, device_id: &[u8; 32], send: &Staged
         "UPDATE staged_advances
             SET projection_parent = ?2, nonce = ?3, transfer_terms = ?4, tx_id = ?5,
                 token_id = ?6, debit_mutation_index = ?7, sender_genesis = ?8,
-                recipient_genesis = ?9
+                recipient_genesis = ?9, projection_target = ?10
           WHERE device_id = ?1 AND tx_id IS NULL",
         params![
             device_id.as_slice(),
@@ -141,6 +225,7 @@ pub fn put_send_with_conn(conn: &Connection, device_id: &[u8; 32], send: &Staged
             i64::from(send.debit_mutation_index),
             send.sender_genesis.as_slice(),
             send.recipient_genesis.as_slice(),
+            send.projection_target.as_slice(),
         ],
     )?;
     if changed != 1 {
@@ -162,6 +247,8 @@ type Row = (
     i64,
     Vec<u8>,
     Vec<u8>,
+    Vec<u8>,
+    String,
 );
 
 pub fn get_with_conn(conn: &Connection, device_id: &[u8; 32]) -> Result<Option<StagedPayment>> {
@@ -169,7 +256,7 @@ pub fn get_with_conn(conn: &Connection, device_id: &[u8; 32]) -> Result<Option<S
         .query_row(
             "SELECT economic_position, operation_digest, candidate, deltas, projection_parent,
                     nonce, transfer_terms, tx_id, token_id, debit_mutation_index,
-                    sender_genesis, recipient_genesis
+                    sender_genesis, recipient_genesis, projection_target, payment_intent_id
                FROM staged_advances WHERE device_id = ?1",
             params![device_id.as_slice()],
             |r| {
@@ -186,6 +273,8 @@ pub fn get_with_conn(conn: &Connection, device_id: &[u8; 32]) -> Result<Option<S
                     r.get(9)?,
                     r.get(10)?,
                     r.get(11)?,
+                    r.get(12)?,
+                    r.get(13)?,
                 ))
             },
         )
@@ -204,6 +293,8 @@ pub fn get_with_conn(conn: &Connection, device_id: &[u8; 32]) -> Result<Option<S
             debit_index,
             sender_genesis,
             recipient_genesis,
+            projection_target,
+            payment_intent_id,
         )| {
             let (candidate, _) = super::bcr::decode_rel_chain_state(&candidate)
                 .map_err(|e| anyhow!("staged candidate: {e}"))?;
@@ -211,10 +302,12 @@ pub fn get_with_conn(conn: &Connection, device_id: &[u8; 32]) -> Result<Option<S
                 economic_position: u64::try_from(position)
                     .map_err(|e| anyhow!("position: {e}"))?,
                 operation_digest: digest32(digest, "operation digest")?,
+                payment_intent_id,
                 candidate,
                 deltas: decode_deltas(&deltas)?,
                 send: StagedSend {
                     projection_parent: digest32(projection_parent, "projection parent")?,
+                    projection_target: digest32(projection_target, "projection target")?,
                     nonce,
                     transfer_terms,
                     tx_id,

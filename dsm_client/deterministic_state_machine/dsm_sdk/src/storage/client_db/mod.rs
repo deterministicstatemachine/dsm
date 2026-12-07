@@ -2040,7 +2040,22 @@ fn create_schema(conn: &Connection) -> Result<()> {
             token_id             TEXT,
             debit_mutation_index INTEGER,
             sender_genesis       BLOB,               -- 32B
-            recipient_genesis    BLOB                -- 32B
+            recipient_genesis    BLOB,               -- 32B
+            projection_target    BLOB,               -- 32B: the send gate's target
+            payment_intent_id    TEXT                -- payment_intents.intent_id
+        );
+
+        -- Each payment's intent (DSM Amendment A45): its id exists from
+        -- staging and names the relationship's send gate; the receipt's
+        -- message id is bound to it once, at admission. Rows are kept, so a
+        -- device's payment sequence never repeats.
+        CREATE TABLE IF NOT EXISTS payment_intents(
+            intent_id            TEXT PRIMARY KEY,
+            device_id            BLOB NOT NULL,      -- 32B
+            sequence             INTEGER NOT NULL,
+            operation_digest     BLOB NOT NULL,      -- 32B
+            message_id           TEXT,
+            UNIQUE(device_id, sequence)
         );
 
         -- The economic admission in flight, if any. AT MOST ONE per device:

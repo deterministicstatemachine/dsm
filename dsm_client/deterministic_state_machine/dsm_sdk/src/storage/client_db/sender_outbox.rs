@@ -1089,6 +1089,35 @@ pub fn send_can_finalize_with_conn(
     Ok(())
 }
 
+/// The send gate of a staged payment whose position was lost, released inside
+/// the caller's transaction (DSM Amendment A45): the gate goes and the
+/// contact's own tip, which the gate set to the staged step's target, returns
+/// to the relationship's committed tip, the gate's parent.
+pub fn release_staged_gate_with_conn(
+    conn: &Connection,
+    counterparty_device_id: &[u8; 32],
+    parent: &[u8; 32],
+    target: &[u8; 32],
+) -> Result<()> {
+    if !super::online_outbox::clear_pending_online_outbox_if_matches_with_conn(
+        conn,
+        counterparty_device_id,
+        parent,
+        target,
+    )? {
+        return Err(anyhow!("the staged payment's gate to its counterparty is not the one it recorded"));
+    }
+    let reset = conn.execute(
+        "UPDATE contacts SET local_bilateral_chain_tip = chain_tip
+          WHERE device_id = ?1 AND chain_tip = ?2 AND local_bilateral_chain_tip = ?3",
+        params![counterparty_device_id.as_slice(), parent.as_slice(), target.as_slice()],
+    )?;
+    if reset != 1 {
+        return Err(anyhow!("the staged payment's counterparty tips are not its gate's parent and target"));
+    }
+    Ok(())
+}
+
 /// Recovery sweep: a held row with NO pending admission means the admission
 /// reached its terminal state but the same-transaction promotion did not run
 /// (possible only across schema evolution or a defensive re-check) — promote.

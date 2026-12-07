@@ -243,7 +243,7 @@ mod tests {
     // and `m_C`'s domains.
     // +3 with a vault's header (SoFi Amendment S39): the header, its cell and
     // its seed.
-    const EXPECTED_TAG_COUNT: usize = 460;
+    const EXPECTED_TAG_COUNT: usize = 461;
 
     /// Scan the crate source for every declared domain-tag constant.
     ///
