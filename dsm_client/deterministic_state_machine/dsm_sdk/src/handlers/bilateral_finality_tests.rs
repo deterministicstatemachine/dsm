@@ -1482,46 +1482,59 @@ struct FrozenSend {
     parent: [u8; 32],
 }
 
-/// The latest send `device` froze for `rel`, opened with `recipient`'s key
-/// where the frozen bytes are sealed to it.
-fn frozen_send(device: &TestDevice, recipient: &TestDevice, rel: &[u8; 32]) -> FrozenSend {
+/// What a copy of `device` running other software can post (DSM Amendment
+/// A45): the transfer and evidence halves of its staged payment, built and
+/// signed with the device's own keys by the SDK's one producer
+/// (`payment_finalization::finalized_send`) over the step its head takes,
+/// without the admission the wallet waits for. The wallet itself builds them
+/// only once its position is final; a copy's position is lost, so its wallet
+/// never does. Opened with `recipient`'s key.
+fn forged_send(device: &TestDevice, recipient: &TestDevice) -> FrozenSend {
     device.enter();
-    let (envelope, route, message_id, parent, evidence_envelope, evidence_id) = {
-        let binding = cdb::get_connection().expect("conn");
-        let conn = binding.lock().expect("the store lock");
-        let (envelope, route, message_id, parent, nonce): (
-            Vec<u8>,
-            String,
-            String,
-            Vec<u8>,
-            Vec<u8>,
-        ) = conn
-            .query_row(
-                "SELECT envelope_bytes, routing_address, submission_id, canonical_parent, \
-                 proposal_nonce FROM sender_outbox WHERE relationship_key = ?1 \
-                 ORDER BY rowid DESC LIMIT 1",
-                rusqlite::params![rel.as_slice()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-            )
-            .expect("the frozen send");
-        let (evidence_envelope, evidence_id): (Vec<u8>, String) = conn
-            .query_row(
-                "SELECT envelope_bytes, submission_id FROM sender_outbox_artifacts \
-                 WHERE relationship_key = ?1 AND canonical_parent = ?2 AND proposal_nonce = ?3 \
-                 AND role = 'evidence_a'",
-                rusqlite::params![rel.as_slice(), parent, nonce],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .expect("its frozen evidence half");
-        (
-            envelope,
-            route,
-            message_id,
-            parent,
-            evidence_envelope,
-            evidence_id,
+    let head = device.router().core_sdk.device_head().expect("the copy's head");
+    let devid = head.devid();
+    let staged = cdb::staged_advance::get(&devid)
+        .expect("read the copy's staged payment")
+        .expect("the copy's payment is staged");
+    let step = head
+        .with_pending_economic_admission(None)
+        .advance(
+            staged.candidate.rel_key,
+            staged.candidate.counterparty_devid,
+            staged.candidate.operation.clone(),
+            &staged.deltas,
+            None,
         )
-    };
+        .expect("the copy's software takes the staged step");
+    let send = crate::sdk::payment_finalization::finalized_send(&step, &staged, devid)
+        .expect("and builds and signs its send");
+    let evidence = send
+        .extra_artifacts
+        .iter()
+        .find(|a| a.role == dsm::crypto::spool_address::ArtifactRole::EvidenceA)
+        .expect("the send's evidence half");
+    opened(
+        recipient,
+        &send.outbox_record.envelope_bytes,
+        send.outbox_record.routing_address.clone(),
+        send.outbox_record.submission_id.clone(),
+        send.outbox_record.canonical_parent,
+        &evidence.envelope_bytes,
+        evidence.submission_id.clone(),
+    )
+}
+
+/// A send's frozen transfer and evidence envelopes, opened with `recipient`'s
+/// key where they are sealed to it.
+fn opened(
+    recipient: &TestDevice,
+    envelope: &[u8],
+    route: String,
+    message_id: String,
+    parent: [u8; 32],
+    evidence_envelope: &[u8],
+    evidence_id: String,
+) -> FrozenSend {
     recipient.enter();
     let body = |bytes: &[u8]| -> Vec<u8> {
         let outer = dsm::envelope::from_canonical_bytes(bytes).expect("a frozen envelope");
@@ -1546,16 +1559,16 @@ fn frozen_send(device: &TestDevice, recipient: &TestDevice, rel: &[u8; 32]) -> F
             })
             .expect("an invoke with its request")
     };
-    let receipt = generated::ReceiptEvidenceA::decode(body(&evidence_envelope).as_slice())
+    let receipt = generated::ReceiptEvidenceA::decode(body(evidence_envelope).as_slice())
         .expect("the evidence half")
         .full_receipt_bytes;
     FrozenSend {
-        transfer: body(&envelope),
+        transfer: body(envelope),
         route,
         message_id,
         receipt,
         evidence_id,
-        parent: <[u8; 32]>::try_from(parent.as_slice()).expect("a 32-byte parent"),
+        parent,
     }
 }
 
@@ -1570,7 +1583,7 @@ fn frozen_send(device: &TestDevice, recipient: &TestDevice, rel: &[u8; 32]) -> F
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_second_transfer_from_the_same_parent_never_applies_beside_a_crossing() {
-    let p = Pair::boot(1_000, 1_000).await;
+    let mut p = Pair::boot(1_000, 1_000).await;
     let rel = p.a.rel_key_with(&p.b);
     let before = (p.a.era_balance(), p.b.era_balance());
     let mut copy = p.a.backed_up_into("A_COPY");
@@ -1583,10 +1596,38 @@ async fn a_second_transfer_from_the_same_parent_never_applies_beside_a_crossing(
     copy.boot(&p.fleet).await;
     let members = crate::economic_fixtures::canonical_member_ids();
     p.nodes.fail_spools(&members).await;
+    // The copy's payment is staged and its admission held (DSM Amendment
+    // A45): the fleet is below quorum while it sends.
+    let down = crate::economic_fixtures::members_to_break_quorum();
+    p.nodes.take_down(&down).await;
     let forked = copy.send(&p.b, 4).await;
+    let fork = forged_send(&copy, &p.b);
+    p.nodes.bring_up(&down).await;
     p.nodes.restore_spools(&members).await;
-    // The Send screen is answered once the debit is committed; the admission
-    // run beside it finds the position held and marks the send's row.
+    // The copy's own admission finds the position held: its payment is
+    // discarded, and the send's row says why.
+    copy.enter();
+    let pending = copy
+        .router()
+        .core_sdk
+        .device_head()
+        .expect("the copy's head")
+        .pending_economic_admission()
+        .cloned()
+        .expect("the copy's admission is held");
+    let lost = crate::sdk::economic_admission_flow::resume_pending_admission(
+        &copy.router().core_sdk,
+        crate::economic_fixtures::NETWORK,
+        pending,
+    )
+    .await;
+    match lost {
+        Ok(_) => panic!("the copy's admission cannot land"),
+        Err(e) => assert!(
+            e.to_string().contains("held by"),
+            "the copy's admission finds its position held: {e}"
+        ),
+    }
     let stopped = copy.failed_send_reason();
     assert!(
         stopped
@@ -1595,7 +1636,6 @@ async fn a_second_transfer_from_the_same_parent_never_applies_beside_a_crossing(
         "the copy's admission finds A's position held: {stopped:?} (answered {:?})",
         forked.error_message
     );
-    let fork = frozen_send(&copy, &p.b, &rel);
     let a_b32 = crate::util::text_id::encode_base32_crockford(&p.a.device_id);
     p.b.enter();
     let transfer = crate::handlers::recipient_dispatch::ingest_transfer_half(
@@ -1672,7 +1712,7 @@ async fn a_second_transfer_from_the_same_parent_never_applies_beside_a_crossing(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_lone_transfer_half_from_a_copy_holds_nothing() {
-    let p = Pair::boot(1_000, 1_000).await;
+    let mut p = Pair::boot(1_000, 1_000).await;
     let rel = p.a.rel_key_with(&p.b);
     let before = (p.a.era_balance(), p.b.era_balance());
     let mut copy = p.a.backed_up_into("A_COPY");
@@ -1682,10 +1722,38 @@ async fn a_lone_transfer_half_from_a_copy_holds_nothing() {
     copy.boot(&p.fleet).await;
     let members = crate::economic_fixtures::canonical_member_ids();
     p.nodes.fail_spools(&members).await;
+    // The copy's payment is staged and its admission held (DSM Amendment
+    // A45): the fleet is below quorum while it sends.
+    let down = crate::economic_fixtures::members_to_break_quorum();
+    p.nodes.take_down(&down).await;
     let forked = copy.send(&p.b, 4).await;
+    let fork = forged_send(&copy, &p.b);
+    p.nodes.bring_up(&down).await;
     p.nodes.restore_spools(&members).await;
-    // The Send screen is answered once the debit is committed; the admission
-    // run beside it finds the position held and marks the send's row.
+    // The copy's own admission finds the position held: its payment is
+    // discarded, and the send's row says why.
+    copy.enter();
+    let pending = copy
+        .router()
+        .core_sdk
+        .device_head()
+        .expect("the copy's head")
+        .pending_economic_admission()
+        .cloned()
+        .expect("the copy's admission is held");
+    let lost = crate::sdk::economic_admission_flow::resume_pending_admission(
+        &copy.router().core_sdk,
+        crate::economic_fixtures::NETWORK,
+        pending,
+    )
+    .await;
+    match lost {
+        Ok(_) => panic!("the copy's admission cannot land"),
+        Err(e) => assert!(
+            e.to_string().contains("held by"),
+            "the copy's admission finds its position held: {e}"
+        ),
+    }
     let stopped = copy.failed_send_reason();
     assert!(
         stopped
@@ -1694,7 +1762,6 @@ async fn a_lone_transfer_half_from_a_copy_holds_nothing() {
         "the copy's admission finds A's position held: {stopped:?} (answered {:?})",
         forked.error_message
     );
-    let fork = frozen_send(&copy, &p.b, &rel);
     let a_b32 = crate::util::text_id::encode_base32_crockford(&p.a.device_id);
     p.b.enter();
     let transfer = crate::handlers::recipient_dispatch::ingest_transfer_half(

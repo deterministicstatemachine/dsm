@@ -7,11 +7,13 @@
 //!
 //! After every step:
 //! - a send answers as committed exactly when it armed the sender's gate
-//!   toward the recipient, i.e. debited it, delivered or not; any other
-//!   answer is a refusal and armed nothing;
+//!   toward the recipient, delivered or not; any other answer is a refusal
+//!   and armed nothing. Under DSM Amendment A45 the send is staged then and
+//!   debited at its admission;
 //! - no device holds less than it started with less what it sent, nor more
-//!   than that plus what was sent to it, and the devices together never hold
-//!   more than they started with: no value is created.
+//!   than that plus what was sent to it plus the debit of its one payment
+//!   staged and not yet admitted, and the devices together never hold more
+//!   than they started with: no value is created.
 //!
 //! At rest (every member serving, rounds of syncs until a round moves
 //! nothing):
@@ -220,6 +222,28 @@ impl Mesh {
         self.outage = outage;
     }
 
+    /// The ERA debit of device `d`'s payment staged and not yet admitted,
+    /// if it has one (DSM Amendment A45): answered and counted as sent, it is
+    /// not on the balance until its admission.
+    fn staged_debit(&self, d: usize) -> u64 {
+        let device = &self.devices[d];
+        device.enter();
+        let devid = device.router().core_sdk.device_head().expect("a head").devid();
+        let era = dsm::core::token::builtin_policy_commit_for_token("ERA").expect("ERA policy");
+        match cdb::staged_advance::get(&devid).expect("read the staged payment") {
+            Some(staged) => staged
+                .deltas
+                .iter()
+                .filter(|delta| {
+                    delta.policy_commit == era
+                        && delta.direction == dsm::types::device_state::BalanceDirection::Debit
+                })
+                .map(|delta| delta.amount)
+                .sum(),
+            None => 0,
+        }
+    }
+
     fn held(&self) -> Vec<u64> {
         self.devices.iter().map(TestDevice::era_balance).collect()
     }
@@ -229,7 +253,8 @@ impl Mesh {
         let held = self.held();
         for (i, now) in held.iter().enumerate() {
             let floor = i128::from(self.initial[i]) - i128::from(self.sent[i]);
-            let ceiling = floor + i128::from(self.received[i]);
+            let ceiling =
+                floor + i128::from(self.received[i]) + i128::from(self.staged_debit(i));
             let now = i128::from(*now);
             assert!(
                 now >= floor,

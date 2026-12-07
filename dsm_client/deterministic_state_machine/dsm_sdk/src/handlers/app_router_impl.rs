@@ -1496,7 +1496,7 @@ impl AppRouterImpl {
                 // sync's and a delivery left unfinished is the reconciliation
                 // sweep's, as they always were (§16.6). An admission that can
                 // never land (a copy of this wallet spent from the position
-                // first) fails here, after the screen said sent: its step is
+                // first) fails here, after the screen said staged: its step is
                 // discarded, nothing is debited, and the payment is never
                 // delivered. On the rig phones the admission
                 // and the delivery were ~2.6 s and ~1 s of the send.
@@ -1504,7 +1504,9 @@ impl AppRouterImpl {
                     &self.wallet,
                     &token_id,
                     &new_state.hash,
-                    "Sent. Delivering to the recipient.".to_string(),
+                    // Staged, not sent (owner, 2026-12-07: "The payment has
+                    // been staged, not committed or delivered.").
+                    "Payment staged. It is debited and delivered once admitted.".to_string(),
                 );
                 BACKGROUND_DELIVERIES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 tokio::spawn(async move {

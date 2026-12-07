@@ -1852,11 +1852,12 @@ async fn a_granted_payment_does_not_run_while_the_wallet_is_locked() {
     assert_eq!(balance(&p.b, &wild), 50 - 15 - 3);
 }
 
-/// A payment whose debit committed counts against its grant whatever became
-/// of its delivery (SA-19). With the fleet below quorum the send commits the
-/// debit and holds its admission for resume, so nothing is delivered yet;
-/// the debit stands, and the grant's lifetime total is charged for it
-/// as for any payment carried out.
+/// A payment made counts against its grant whatever became of its delivery
+/// (SA-19). With the fleet below quorum the send is staged and its admission
+/// held for resume (DSM Amendment A45), so nothing is debited or delivered
+/// yet; the grant's lifetime total is charged for it as for any payment
+/// carried out. Its admission then debits it once, and the grant is not
+/// charged again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_committed_payment_counts_against_the_grant_whatever_its_delivery() {
@@ -1887,7 +1888,7 @@ async fn a_committed_payment_counts_against_the_grant_whatever_its_delivery() {
     p.nodes.bring_up(&down).await;
     reply(&synced);
 
-    assert_eq!(balance(&p.b, &wild), 10, "the committed debit stands");
+    assert_eq!(balance(&p.b, &wild), 20, "staged: nothing is debited before admission");
     let entry = wallet_log(&p.b, &session, pay).await;
     assert_eq!(
         generated::ConnectOutcome::try_from(entry.outcome),
@@ -1898,8 +1899,8 @@ async fn a_committed_payment_counts_against_the_grant_whatever_its_delivery() {
     assert!(
         entry
             .detail
-            .contains("its delivery is still being carried forward"),
-        "the payment was committed, not delivered: {}",
+            .contains("staged; it is carried forward until it is admitted and delivered"),
+        "the payment was staged, not delivered: {}",
         entry.detail
     );
     p.b.enter();
@@ -1907,8 +1908,17 @@ async fn a_committed_payment_counts_against_the_grant_whatever_its_delivery() {
     assert_eq!(
         spent,
         vec![(wild, 10)],
-        "the committed debit counts against the grant"
+        "the staged payment counts against the grant"
     );
+
+    // The fleet serves: B's own sync finishes the held admission, which
+    // debits once; the grant is charged once.
+    let synced = p.b.sync().await;
+    assert!(synced.success, "{:?}", synced.errors);
+    assert_eq!(balance(&p.b, &wild), 10, "the admission debits the payment once");
+    p.b.enter();
+    let spent = crate::storage::client_db::connect::spent_all(&session).expect("the grant's spend");
+    assert_eq!(spent, vec![(wild, 10)], "the grant is charged once");
 }
 
 /// DSM Amendment A11, MR-DSM-0292: a grant's spending is bounded by its

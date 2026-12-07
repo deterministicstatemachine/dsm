@@ -202,14 +202,15 @@ async fn listed(d: &TestDevice, ticker: &str) -> u64 {
     }
 }
 
-/// The Send screen is answered once the debit is committed, and its economic
+/// The Send screen is answered once the payment is staged, and its economic
 /// admission and then its delivery run beside it (owner, 2026-11-21:
 /// "Admission after answering"; on the rig phones they were ~2.6 s and ~1 s of
-/// the send). The transfer still reaches the recipient, whole, once they
-/// finish.
+/// the send). Under DSM Amendment A45 (owner, 2026-12-07) the answer says the
+/// payment is staged and carries the balance undebited; the admission debits
+/// once, and the transfer still reaches the recipient, whole, once.
 /// MUTATION CONTROL: the Send route awaiting its delivery
 /// (`DeliveryWait::Awaited` in `process_online_transfer_logic`) turns this red
-/// at "answered once committed".
+/// at "answered once staged".
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn the_send_screen_is_answered_at_commit_and_the_transfer_still_arrives() {
@@ -235,21 +236,33 @@ async fn the_send_screen_is_answered_at_commit_and_the_transfer_still_arrives() 
     match payload(&answered) {
         Payload::OnlineTransferResponse(r) => {
             assert_eq!(
-                r.message, "Sent. Delivering to the recipient.",
-                "answered once committed"
+                r.message, "Payment staged. It is debited and delivered once admitted.",
+                "answered once staged"
             );
             assert_eq!(
                 r.new_balance,
-                Some(crate::economic_fixtures::whole_era(100) - 10),
-                "the debit is committed when the screen is answered"
+                Some(crate::economic_fixtures::whole_era(100)),
+                "the screen is answered before admission, with nothing debited"
             );
         }
         other => panic!("wallet.sendSmart answered {other:?}"),
     }
     crate::test_support::two_device::background_deliveries_settled().await;
+    assert_eq!(
+        p.a.era_balance(),
+        crate::economic_fixtures::whole_era(100) - 10,
+        "the admission debits A once"
+    );
     let b_sync = p.b.sync().await;
     assert!(b_sync.success, "{:?}", b_sync.errors);
     assert_eq!(p.b.era_balance(), 10, "B takes the transfer");
+    // Exactly once: later syncs on both sides move nothing.
+    let a_sync = p.a.sync().await;
+    assert!(a_sync.success, "{:?}", a_sync.errors);
+    let b_sync = p.b.sync().await;
+    assert!(b_sync.success, "{:?}", b_sync.errors);
+    assert_eq!(p.a.era_balance(), crate::economic_fixtures::whole_era(100) - 10);
+    assert_eq!(p.b.era_balance(), 10);
 }
 
 /// DSM Amendment A7: a transfer arrives, and no node ever held anything but

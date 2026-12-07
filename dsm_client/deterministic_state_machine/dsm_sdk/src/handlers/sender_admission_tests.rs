@@ -107,6 +107,98 @@ async fn fleet_spool_count(p: &Pair) -> usize {
     count
 }
 
+/// A payment staged and not admitted (DSM Amendment A45; owner, 2026-12-07:
+/// "Before admission: The balance remains 10000. A durable payment intent and
+/// deterministic send gate exist, but no outbox row, proposal or authorized
+/// transfer exists."): A's balance is `undebited`, its admission is pending
+/// over the staged candidate, the one payment intent has no message id bound,
+/// B's relationship gate is armed under it, and no outbox row, proposal or
+/// spooled transfer exists.
+async fn assert_staged_not_admitted(
+    p: &Pair,
+    rel: &[u8; 32],
+    undebited: u64,
+    spooled_before: usize,
+    why: &str,
+) {
+    assert_eq!(p.a.era_balance(), undebited, "{why}: nothing is debited before admission");
+    p.a.enter();
+    let head = p.a.router().core_sdk.device_head().expect("head");
+    assert!(head.pending_economic_admission().is_some(), "{why}: the admission is pending");
+    let staged = client_db::staged_advance::get(&head.devid())
+        .expect("read the staged payment")
+        .expect("the payment is staged");
+    assert_eq!(
+        head.chain_tip(rel),
+        Some(staged.candidate.embedded_parent),
+        "{why}: the relationship stands on the candidate's parent"
+    );
+    assert_eq!(
+        admitted_position(),
+        staged.economic_position - 1,
+        "{why}: nothing admitted at the staged position"
+    );
+    assert_eq!(
+        payment_intents(),
+        vec![(staged.payment_intent_id.clone(), None)],
+        "{why}: one durable payment intent, no message id bound"
+    );
+    let gate = client_db::get_pending_online_outbox(&p.b.device_id)
+        .expect("read the send gate")
+        .expect("the relationship's send gate is armed");
+    assert_eq!(
+        (gate.parent_tip.as_slice(), gate.next_tip.as_slice(), gate.message_id.as_str()),
+        (
+            staged.send.projection_parent.as_slice(),
+            staged.send.projection_target.as_slice(),
+            staged.payment_intent_id.as_str()
+        ),
+        "{why}: the gate is armed under the payment intent"
+    );
+    // The lock is let go before anything else takes it.
+    let rows: i64 = {
+        let binding = client_db::get_connection().expect("device db");
+        let conn = binding.lock().expect("the device db lock");
+        conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM sender_outbox)
+                  + (SELECT COUNT(*) FROM sender_online_proposal)",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count the send's rows")
+    };
+    assert_eq!(rows, 0, "{why}: no outbox row or proposal exists");
+    assert_eq!(fleet_spool_count(p).await, spooled_before, "{why}: no transfer is spooled");
+}
+
+/// A payment admitted (DSM Amendment A45): the debit, the receipt's message id
+/// bound to the payment intent and the deliverable outbox row, written in the
+/// one admit transaction, are all there, and nothing is pending or staged.
+fn assert_admitted(p: &Pair, rel: &[u8; 32], debited: u64, position: u64, why: &str) {
+    assert_eq!(p.a.era_balance(), debited, "{why}: debited once, at admission");
+    p.a.enter();
+    let head = p.a.router().core_sdk.device_head().expect("head");
+    assert!(head.pending_economic_admission().is_none(), "{why}: the admission is finished");
+    assert!(
+        client_db::staged_advance::get(&head.devid())
+            .expect("read the staged payment")
+            .is_none(),
+        "{why}: nothing is staged"
+    );
+    assert_eq!(admitted_position(), position, "{why}: admitted at position {position}");
+    assert_ne!(
+        outbox_status(rel),
+        client_db::OUTBOX_ECONOMIC_ADMISSION_PENDING,
+        "{why}: the outbox row is written deliverable"
+    );
+    let intents = payment_intents();
+    assert_eq!(
+        intents.last().and_then(|(_, m)| m.as_deref()),
+        Some(outbox_submission_id(rel).as_str()),
+        "{why}: the receipt's message id is bound to the payment intent"
+    );
+}
+
 fn outbox_submission_id(rel: &[u8; 32]) -> String {
     let binding = client_db::get_connection().expect("device db");
     let conn = binding.lock().expect("the device db lock");
@@ -1703,11 +1795,13 @@ async fn a_stale_resume_returns_the_admitted_outcome_and_leaves_a_newer_admissio
     p.nodes.bring_up(&down).await;
 }
 
-/// Correction A end to end: a send whose admission CANNOT finish (the fleet
-/// below quorum) commits the debit forward-only, HOLDS the outbox row, and
-/// emits ZERO transfer bytes — even when the resubmit sweep runs in the held
-/// window. Recovery then completes the SAME admission from the frozen
-/// artifacts, promotes the row, and the transfer delivers.
+/// Correction A end to end, under DSM Amendment A45 (owner, 2026-12-07): a
+/// send whose admission CANNOT finish (the fleet below quorum) is staged: no
+/// debit, its payment intent and send gate durable, no outbox row, proposal
+/// or transfer, and ZERO transfer bytes — even when the resubmit sweep runs
+/// in the held window. Recovery then completes the SAME admission from the
+/// frozen artifacts, debiting, binding the receipt to the intent and writing
+/// the row deliverable together, and the transfer delivers once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_failed_finish_holds_the_outbox_and_resume_completes_the_same_admission() {
@@ -1723,13 +1817,16 @@ async fn a_failed_finish_holds_the_outbox_and_resume_completes_the_same_admissio
     let msg = crate::test_support::two_device::committed_send_message(&held);
     assert!(
         p.a.admission_held(),
-        "the committed send's admission is held, got: {msg}"
+        "the staged send's admission is held, got: {msg}"
     );
-    assert_eq!(
-        p.a.era_balance(),
-        economic_fixtures::whole_era(100) - 10,
-        "forward-only: the committed debit stands"
-    );
+    assert_staged_not_admitted(
+        &p,
+        &rel,
+        economic_fixtures::whole_era(100),
+        spooled_before,
+        "staged, before admission",
+    )
+    .await;
     assert_eq!(
         fleet_spool_count(&p).await,
         spooled_before,
@@ -1737,10 +1834,6 @@ async fn a_failed_finish_holds_the_outbox_and_resume_completes_the_same_admissio
     );
 
     p.a.enter();
-    assert_eq!(
-        outbox_status(&rel),
-        client_db::OUTBOX_ECONOMIC_ADMISSION_PENDING
-    );
     let core = p.a.router().core_sdk.clone();
     let pending = core
         .device_head()
@@ -1759,11 +1852,19 @@ async fn a_failed_finish_holds_the_outbox_and_resume_completes_the_same_admissio
         spooled_before,
         "the sweep in the held window emits ZERO transfer bytes"
     );
+    assert_staged_not_admitted(
+        &p,
+        &rel,
+        economic_fixtures::whole_era(100),
+        spooled_before,
+        "after the sweep in the held window",
+    )
+    .await;
 
     // Recovery: the fleet serves again; finish the SAME admission from frozen
     // state.
     p.nodes.bring_up(&down).await;
-    resume_pending_admission(&core, NETWORK, pending)
+    resume_pending_admission(&core, NETWORK, pending.clone())
         .await
         .expect("resume completes the same admission");
     p.a.enter();
@@ -1784,6 +1885,25 @@ async fn a_failed_finish_holds_the_outbox_and_resume_completes_the_same_admissio
         client_db::OUTBOX_ECONOMIC_ADMISSION_PENDING,
         "the terminal admission promoted the held row"
     );
+    assert_admitted(
+        &p,
+        &rel,
+        economic_fixtures::whole_era(100) - 10,
+        2,
+        "after the resume",
+    );
+    let bound = payment_intents();
+    resume_pending_admission(&core, NETWORK, pending)
+        .await
+        .expect("a second resume returns the admitted outcome");
+    assert_admitted(
+        &p,
+        &rel,
+        economic_fixtures::whole_era(100) - 10,
+        2,
+        "after a second resume",
+    );
+    assert_eq!(payment_intents(), bound, "a second resume binds nothing again");
 
     // And the promoted row now DELIVERS.
     let resent = p.a.sync().await;
@@ -1795,6 +1915,21 @@ async fn a_failed_finish_holds_the_outbox_and_resume_completes_the_same_admissio
     let applied = p.b.sync().await;
     assert!(applied.success, "{:?}", applied.errors);
     assert_eq!(p.b.era_balance(), 10, "B received the held transfer once");
+
+    // Exactly once across a restart and syncs on both sides.
+    p.a.start(&p.fleet);
+    let again = p.a.sync().await;
+    assert!(again.success, "{:?}", again.errors);
+    let again = p.b.sync().await;
+    assert!(again.success, "{:?}", again.errors);
+    assert_eq!(
+        p.a.era_balance(),
+        economic_fixtures::whole_era(100) - 10,
+        "a restart and later syncs debit nothing more"
+    );
+    assert_eq!(p.b.era_balance(), 10, "and credit nothing more");
+    p.a.enter();
+    assert_eq!(admitted_position(), 2, "A admitted once");
 }
 
 /// DSM Amendment A45, finalization (owner, 2026-12-07: "finalization installs
@@ -2051,4 +2186,88 @@ async fn a_creation_built_on_a_predecessor_the_device_no_longer_stands_on_is_ref
         other => panic!("sofi.createVault answered {other:?}"),
     }
     assert_eq!(admitted_position(), 3);
+}
+
+/// DSM Amendment A45 (owner, 2026-12-07: "Concurrent sends: Staged payments
+/// must not permit overspending or conflicting admissions."). A's committed
+/// balance does not count a staged debit, so what stops a second payment is
+/// that a device has at most one admission pending: a send while one is
+/// staged first resumes it, and Core refuses a second admission while one
+/// is pending.
+///
+/// With the fleet below quorum, A (100.00 ERA) stages 60.00. A second send of
+/// 60.00, which with the first would overspend, is refused and leaves the
+/// first staged exactly as it was, with one payment intent; so are two such
+/// sends at once. Once the fleet serves, a send of 60.00 finishes the first
+/// payment's admission and is refused for the 40.00 left. Two sends of 30.00
+/// at once then admit exactly one. Every payment is debited and credited
+/// exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_staged_payment_lets_no_concurrent_send_overspend_or_admit_twice() {
+    let mut p = Pair::boot(100, 0).await;
+    let rel = p.a.rel_key_with(&p.b);
+    let full = economic_fixtures::whole_era(100);
+    let sixty = economic_fixtures::whole_era(60);
+    let thirty = economic_fixtures::whole_era(30);
+    let spooled_before = fleet_spool_count(&p).await;
+    let down = economic_fixtures::members_to_break_quorum();
+    p.nodes.take_down(&down).await;
+
+    let first = p.a.send(&p.b, sixty).await;
+    let msg = crate::test_support::two_device::committed_send_message(&first);
+    assert!(p.a.admission_held(), "the first payment is staged, got: {msg}");
+    assert_staged_not_admitted(&p, &rel, full, spooled_before, "the first payment staged").await;
+
+    let second = p.a.send(&p.b, sixty).await;
+    assert!(
+        !second.success,
+        "a send that would overspend the staged payment is refused"
+    );
+    assert_staged_not_admitted(&p, &rel, full, spooled_before, "after the refused second send")
+        .await;
+
+    let (x, y) = tokio::join!(p.a.send(&p.b, sixty), p.a.send(&p.b, sixty));
+    assert!(
+        !x.success && !y.success,
+        "neither of two concurrent sends gets past the staged payment"
+    );
+    assert_staged_not_admitted(&p, &rel, full, spooled_before, "after two concurrent sends")
+        .await;
+
+    // The fleet serves: the next send finishes the staged admission first,
+    // then finds 40.00, not 100.00, to pay 60.00 from.
+    p.nodes.bring_up(&down).await;
+    let third = p.a.send(&p.b, sixty).await;
+    assert!(!third.success, "60.00 cannot be paid from the 40.00 left");
+    assert_admitted(&p, &rel, full - sixty, 2, "the staged payment, admitted by the next send");
+    assert_eq!(payment_intents().len(), 1, "the refused sends left no payment intent");
+
+    let sent = p.a.sync().await;
+    assert!(sent.success, "{:?}", sent.errors);
+    let applied = p.b.sync().await;
+    assert!(applied.success, "{:?}", applied.errors);
+    assert_eq!(p.b.era_balance(), sixty, "B is credited the staged payment once");
+    let finalized = p.a.sync().await;
+    assert!(finalized.success, "{:?}", finalized.errors);
+
+    // Two sends at once from the 40.00 left: one admission, never two.
+    let (x, y) = tokio::join!(p.a.send(&p.b, thirty), p.a.send(&p.b, thirty));
+    assert_eq!(
+        usize::from(x.success) + usize::from(y.success),
+        1,
+        "exactly one of two concurrent sends is admitted: {:?} / {:?}",
+        x.error_message,
+        y.error_message
+    );
+    for _ in 0..2 {
+        let sent = p.a.sync().await;
+        assert!(sent.success, "{:?}", sent.errors);
+        let applied = p.b.sync().await;
+        assert!(applied.success, "{:?}", applied.errors);
+    }
+    assert_eq!(p.a.era_balance(), full - sixty - thirty, "A is debited each admitted payment once");
+    assert_eq!(p.b.era_balance(), sixty + thirty, "B is credited each admitted payment once");
+    assert!(!p.a.admission_held(), "nothing is left pending");
+    assert_eq!(admitted_position(), 3, "two admissions, no more");
 }
