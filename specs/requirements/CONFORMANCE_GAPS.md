@@ -7781,12 +7781,12 @@ Found on the developer storage set, 2026-11-17, by Sennite's shop suite (`test/r
 
 | Spec | Rows | Met | Partial | Missing | Violated | Not code | Deferred |
 |---|---|---|---|---|---|---|---|
-| DSM high-level (MR-DSM) | 403 | 271 | 49 | 16 | 0 | 40 | 27 |
+| DSM high-level (MR-DSM) | 404 | 272 | 49 | 16 | 0 | 40 | 27 |
 | SoFi (MR-SOFI) | 473 | 398 | 18 | 10 | 1 | 43 | 3 |
 | dBTC (MR-DBTC) | 135 | 0 | 0 | 0 | 0 | 0 | 135 |
 | Storage node (MR-STOR) | 163 | 80 | 13 | 40 | 0 | 20 | 10 |
 | Storage §14 lines added after the pin (STOR-014) | 11 | 11 | 0 | 0 | 0 | 0 | 0 |
-| **All** | **1185** | **760** | **80** | **66** | **1** | **103** | **175** |
+| **All** | **1186** | **761** | **80** | **66** | **1** | **103** | **175** |
 
 ## 8 Per-requirement results
 
@@ -8197,6 +8197,7 @@ Found on the developer storage set, 2026-11-17, by Sennite's shop suite (`test/r
 | MR-DSM-0406 | Met | `dsm_sdk::sdk::core_sdk::CoreSDK::discard_staged_payment`; `dsm_sdk::storage::client_db::economic_lineage::discard_frozen_root_claim_with_conn`; `dsm_sdk::sdk::economic_admission_flow::finish_locked` | `dsm_sdk::handlers::node_e2e_tests::a_payment_at_a_position_another_claim_holds_is_lost_and_puts_nothing` | DSM Amendment A45 (owner, 2026-12-07). The test's payer keeps 200 ERA, the payee 500, neither admits a position, and the payer's next payment is held by nothing of the lost one; it runs to its own admission, which the payer's own claim, conditional on a fulfillment that never resolves, still answers at the same position. |
 | MR-DSM-0407 | Met | `dsm_sdk::sdk::economic_admission_flow::finish_locked` | `dsm_sdk::handlers::bilateral_finality_tests::held_admissions::a_senders_held_admission_is_finished_by_its_own_sync`; `dsm_sdk::handlers::node_e2e_tests::a_payment_at_a_position_another_claim_holds_is_lost_and_puts_nothing` | DSM Amendment A45 (owner, 2026-12-07). Only the lost settlement discards; a pending one leaves the step staged and the admission held for its sync. |
 | MR-DSM-0408 | Partial | `dsm_sdk::sdk::core_sdk::CoreSDK::execute_on_relationship_inner` (refuses a step on the relationship whose tip is the staged candidate's parent); `dsm_sdk::sdk::core_sdk::CoreSDK::restore_from_backup`; `dsm_sdk::storage::client_db::sender_outbox::send_can_finalize_with_conn` | `dsm::types::device_state::tests::an_admitted_payment_is_installed_once_from_the_parent_it_was_staged_on` (another relationship's step between staging and install is kept) | DSM Amendment A45 (owner, 2026-12-07). `dsm_sdk::handlers::sender_admission_tests::a_staged_payment_lets_no_concurrent_send_overspend_or_admit_twice` drives sends on the staged relationship while a payment is staged: each is refused and the staged payment is left as it was. Gap: no SDK test drives a step on another relationship while a payment is staged. |
+| MR-DSM-0409 | Met | `dsm_sdk::sdk::core_sdk::CoreSDK::admitted_advance` (a burn's step commits when final, from its operation); `dsm::types::device_state::DeviceState::install_admitted_candidate`; `dsm_sdk::sdk::core_sdk::CoreSDK::admit`; `dsm_sdk::sdk::core_sdk::CoreSDK::discard_staged_payment`; `dsm_sdk::storage::client_db::staged_advance` | `dsm_sdk::handlers::sender_admission_tests::a_burn_is_debited_only_once_its_position_is_final`; `dsm_sdk::handlers::sender_admission_tests::an_admitted_burn_advances_the_lineage_and_is_foreign_walkable`; `dsm_sdk::handlers::sender_admission_tests::token_routes_admit_create_and_burn_end_to_end` | DSM Amendment A45 (owner, 2026-12-07: "The token burn code needs updating."). With the fleet below quorum the burn is not reported burned, debits nothing and stays staged through a restart, sending nothing; the resume debits once and a second resume changes nothing. |
 
 ### 8.2 SoFi settlement specification
 

@@ -140,7 +140,7 @@ async fn assert_staged_not_admitted(
     );
     assert_eq!(
         payment_intents(),
-        vec![(staged.payment_intent_id.clone(), None)],
+        vec![(staged.transfer().expect("a staged payment's intent").payment_intent_id.clone(), None)],
         "{why}: one durable payment intent, no message id bound"
     );
     let gate = client_db::get_pending_online_outbox(&p.b.device_id)
@@ -149,9 +149,9 @@ async fn assert_staged_not_admitted(
     assert_eq!(
         (gate.parent_tip.as_slice(), gate.next_tip.as_slice(), gate.message_id.as_str()),
         (
-            staged.send.projection_parent.as_slice(),
-            staged.send.projection_target.as_slice(),
-            staged.payment_intent_id.as_str()
+            staged.transfer().expect("a staged payment's send").send.projection_parent.as_slice(),
+            staged.transfer().expect("a staged payment's send").send.projection_target.as_slice(),
+            staged.transfer().expect("a staged payment's intent").payment_intent_id.as_str()
         ),
         "{why}: the gate is armed under the payment intent"
     );
@@ -1994,15 +1994,15 @@ async fn a_staged_payment_survives_a_failed_resume_and_a_restart_and_is_finalize
         assert_eq!(
             (gate.parent_tip.as_slice(), gate.next_tip.as_slice(), gate.message_id.as_str()),
             (
-                staged.send.projection_parent.as_slice(),
-                staged.send.projection_target.as_slice(),
-                staged.payment_intent_id.as_str()
+                staged.transfer().expect("a staged payment's send").send.projection_parent.as_slice(),
+                staged.transfer().expect("a staged payment's send").send.projection_target.as_slice(),
+                staged.transfer().expect("a staged payment's intent").payment_intent_id.as_str()
             ),
             "{why}: the gate is armed under the staged payment's intent"
         );
         assert_eq!(
             payment_intents(),
-            vec![(staged.payment_intent_id.clone(), None)],
+            vec![(staged.transfer().expect("a staged payment's intent").payment_intent_id.clone(), None)],
             "{why}: one intent, no message id bound before admission"
         );
         assert_eq!(admitted_position(), 1, "{why}: nothing admitted");
@@ -2270,4 +2270,80 @@ async fn a_staged_payment_lets_no_concurrent_send_overspend_or_admit_twice() {
     assert_eq!(p.b.era_balance(), sixty + thirty, "B is credited each admitted payment once");
     assert!(!p.a.admission_held(), "nothing is left pending");
     assert_eq!(admitted_position(), 3, "two admissions, no more");
+}
+
+/// DSM Amendment A45, a burn (owner, 2026-12-07: "The token burn code needs
+/// updating"): its debit commits only when its position is final. With the
+/// fleet below quorum the burn's step is staged with its pending admission:
+/// the route does not report it burned, nothing is debited, and the staged
+/// step is the burn and sends nothing (no payment intent, no gate). A
+/// restart leaves it so. The resume that finds the position final installs
+/// it once and debits once; a second resume changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_burn_is_debited_only_once_its_position_is_final() {
+    let mut p = Pair::boot(100, 0).await;
+    let full = economic_fixtures::whole_era(100);
+    let down = economic_fixtures::members_to_break_quorum();
+    p.nodes.take_down(&down).await;
+    p.a.enter();
+    let held = p.a.invoke("token.burn", &burn_request("ERA", 40)).await;
+    assert!(
+        !held.success,
+        "a burn whose admission cannot finish is not reported burned"
+    );
+
+    let staged_not_debited = |p: &Pair, why: &str| {
+        assert_eq!(p.a.era_balance(), full, "{why}: nothing is debited before admission");
+        p.a.enter();
+        let head = p.a.router().core_sdk.device_head().expect("head");
+        assert!(head.pending_economic_admission().is_some(), "{why}: the admission is pending");
+        let staged = client_db::staged_advance::get(&head.devid())
+            .expect("read the staged step")
+            .expect("the burn is staged");
+        assert!(
+            matches!(
+                staged.candidate.operation,
+                dsm::types::operations::Operation::Burn { .. }
+            ),
+            "{why}: the staged step is the burn"
+        );
+        assert!(staged.transfer.is_none(), "{why}: a burn sends nothing");
+        assert_eq!(payment_intents(), Vec::new(), "{why}: no payment intent");
+        assert_eq!(admitted_position(), 1, "{why}: nothing admitted");
+    };
+    staged_not_debited(&p, "after the burn");
+    p.a.start(&p.fleet);
+    staged_not_debited(&p, "after a restart");
+
+    p.nodes.bring_up(&down).await;
+    p.a.enter();
+    let core = p.a.router().core_sdk.clone();
+    let pending = core
+        .device_head()
+        .expect("head")
+        .pending_economic_admission()
+        .cloned()
+        .expect("the burn's admission rides the head");
+    resume_pending_admission(&core, NETWORK, pending.clone())
+        .await
+        .expect("the resume admits the burn");
+    let burned = |p: &Pair, why: &str| {
+        assert_eq!(p.a.era_balance(), full - 40, "{why}: debited once, at admission");
+        p.a.enter();
+        let head = p.a.router().core_sdk.device_head().expect("head");
+        assert!(head.pending_economic_admission().is_none(), "{why}: the admission is finished");
+        assert!(
+            client_db::staged_advance::get(&head.devid())
+                .expect("read the staged step")
+                .is_none(),
+            "{why}: nothing is staged"
+        );
+        assert_eq!(admitted_position(), 2, "{why}: admitted at position 2");
+    };
+    burned(&p, "after the resume");
+    resume_pending_admission(&core, NETWORK, pending)
+        .await
+        .expect("a second resume returns the admitted outcome");
+    burned(&p, "after a second resume");
 }

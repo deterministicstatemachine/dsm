@@ -172,7 +172,7 @@ impl RealizedHead {
             .advance(rel_key, counterparty_devid, operation, deltas, offline)
     }
 
-    /// An admitted payment's staged successor installed once: see
+    /// An admitted payment's or burn's staged successor installed once: see
     /// [`DeviceState::install_admitted_candidate`].
     pub fn install_admitted_candidate(
         &self,
@@ -2097,14 +2097,17 @@ impl DeviceState {
                 "the candidate is not the successor the admission accepted",
             ));
         }
-        // An online payment as `advance` prepares one: no offline move, no
-        // leaf beside the relationship's, nothing signed onto it yet.
-        if !matches!(candidate.operation, Operation::Transfer { .. })
-            || candidate.encapsulated_entropy.is_some()
+        // An online payment, or a burn on the device's own relationship, as
+        // `advance` prepares one (DSM Amendment A45): no offline move, no leaf
+        // beside the relationship's, nothing signed onto it yet.
+        if !matches!(
+            candidate.operation,
+            Operation::Transfer { .. } | Operation::Burn { .. }
+        ) || candidate.encapsulated_entropy.is_some()
             || candidate.entity_sig.is_some()
             || candidate.counterparty_sig.is_some()
         {
-            return Err(refused("only a staged online payment is installed"));
+            return Err(refused("only a staged online payment or burn is installed"));
         }
         let rel_key = candidate.rel_key;
         let counterparty_devid = candidate.counterparty_devid;

@@ -129,7 +129,10 @@ pub(crate) fn finalized_send(
     from_device_id: [u8; 32],
 ) -> Result<OnlineSendArtifacts, DsmError> {
     let payment = payment_of(staged)?;
-    let send = &staged.send;
+    let transfer = staged
+        .transfer()
+        .map_err(|e| invalid(format!("wallet.send: {e}")))?;
+    let send = &transfer.send;
     let to_device_id = payment.to_device_id;
     if installed.new_chain_state.compute_chain_tip() != staged.candidate.compute_chain_tip() {
         return Err(invalid(
@@ -296,7 +299,7 @@ pub(crate) fn finalized_send(
         sender_proposal,
         outbox_record,
         submission_id,
-        gate_id: staged.payment_intent_id.clone(),
+        gate_id: transfer.payment_intent_id.clone(),
         ek_material,
         receipt_canonical_bytes,
         extra_artifacts: vec![evidence_artifact],

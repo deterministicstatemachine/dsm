@@ -23,18 +23,37 @@ use dsm::types::device_state::{BalanceDelta, BalanceDirection, RelationshipChain
 
 use super::get_connection;
 
-/// One staged payment.
+/// One staged debit: an online payment, or a burn (DSM Amendment A45).
 #[derive(Clone, Debug)]
 pub struct StagedPayment {
     pub economic_position: u64,
     pub operation_digest: [u8; 32],
-    /// The payment's intent id, which names its send gate.
-    pub payment_intent_id: String,
     /// The successor the admission accepted, exactly as Core prepared it.
     pub candidate: RelationshipChainState,
     pub deltas: Vec<BalanceDelta>,
-    /// What the payment's receipt and send are built from at finalization.
+    /// A payment's send, built at finalization, and its intent; `None` for a
+    /// step that sends nothing (a burn). Which it is follows from the
+    /// candidate's own operation, never from the caller.
+    pub transfer: Option<StagedTransfer>,
+}
+
+/// What a staged payment's send is built from, and the intent its gate is
+/// armed under.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedTransfer {
     pub send: StagedSend,
+    /// The payment's intent id, which names its send gate.
+    pub payment_intent_id: String,
+}
+
+impl StagedPayment {
+    /// The staged payment's send and intent: a staged step that sends
+    /// nothing has none.
+    pub fn transfer(&self) -> Result<&StagedTransfer> {
+        self.transfer
+            .as_ref()
+            .ok_or_else(|| anyhow!("the staged step at position {} sends nothing", self.economic_position))
+    }
 }
 
 /// The inputs of a staged payment's send that its candidate does not carry.
@@ -181,9 +200,11 @@ fn digest32(v: Vec<u8>, what: &str) -> Result<[u8; 32]> {
 }
 
 /// Stage the candidate an admission accepted and the deltas it moves,
-/// inside the caller's transaction. The send's inputs follow in the same
-/// transaction ([`put_send_with_conn`]); a row without them does not read
-/// back, so the stager reads it back before it commits.
+/// inside the caller's transaction. A payment's send inputs and intent
+/// follow in the same transaction ([`put_send_with_conn`],
+/// [`record_payment_intent_with_conn`]); a payment's row without them does
+/// not read back, so the stager reads it back before it commits. A burn
+/// stages its candidate alone.
 pub fn put_candidate_with_conn(
     conn: &Connection,
     device_id: &[u8; 32],
@@ -239,17 +260,24 @@ type Row = (
     Vec<u8>,
     Vec<u8>,
     Vec<u8>,
-    Vec<u8>,
-    Vec<u8>,
-    Vec<u8>,
-    String,
-    String,
-    i64,
-    Vec<u8>,
-    Vec<u8>,
-    Vec<u8>,
-    String,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+    Option<String>,
 );
+
+/// Whether a staged step's own operation sends: a transfer does, a burn does
+/// not.
+enum Sends {
+    Transfer,
+    Nothing,
+}
 
 pub fn get_with_conn(conn: &Connection, device_id: &[u8; 32]) -> Result<Option<StagedPayment>> {
     let row: Option<Row> = conn
@@ -298,25 +326,65 @@ pub fn get_with_conn(conn: &Connection, device_id: &[u8; 32]) -> Result<Option<S
         )| {
             let (candidate, _) = super::bcr::decode_rel_chain_state(&candidate)
                 .map_err(|e| anyhow!("staged candidate: {e}"))?;
+            let sends = match candidate.operation {
+                dsm::types::operations::Operation::Transfer { .. } => Sends::Transfer,
+                _ => Sends::Nothing,
+            };
+            let transfer = match (
+                sends,
+                projection_parent,
+                nonce,
+                transfer_terms,
+                tx_id,
+                token_id,
+                debit_index,
+                sender_genesis,
+                recipient_genesis,
+                projection_target,
+                payment_intent_id,
+            ) {
+                (
+                    Sends::Transfer,
+                    Some(projection_parent),
+                    Some(nonce),
+                    Some(transfer_terms),
+                    Some(tx_id),
+                    Some(token_id),
+                    Some(debit_index),
+                    Some(sender_genesis),
+                    Some(recipient_genesis),
+                    Some(projection_target),
+                    Some(payment_intent_id),
+                ) => Some(StagedTransfer {
+                    send: StagedSend {
+                        projection_parent: digest32(projection_parent, "projection parent")?,
+                        projection_target: digest32(projection_target, "projection target")?,
+                        nonce,
+                        transfer_terms,
+                        tx_id,
+                        token_id,
+                        debit_mutation_index: u32::try_from(debit_index)
+                            .map_err(|e| anyhow!("debit mutation index: {e}"))?,
+                        sender_genesis: digest32(sender_genesis, "sender genesis")?,
+                        recipient_genesis: digest32(recipient_genesis, "recipient genesis")?,
+                    },
+                    payment_intent_id,
+                }),
+                (Sends::Nothing, None, None, None, None, None, None, None, None, None, None) => None,
+                (Sends::Transfer, ..) => {
+                    return Err(anyhow!("a staged payment without its send inputs and intent"))
+                }
+                (Sends::Nothing, ..) => {
+                    return Err(anyhow!("a staged step that sends nothing carries send inputs"))
+                }
+            };
             Ok(StagedPayment {
                 economic_position: u64::try_from(position)
                     .map_err(|e| anyhow!("position: {e}"))?,
                 operation_digest: digest32(digest, "operation digest")?,
-                payment_intent_id,
                 candidate,
                 deltas: decode_deltas(&deltas)?,
-                send: StagedSend {
-                    projection_parent: digest32(projection_parent, "projection parent")?,
-                    projection_target: digest32(projection_target, "projection target")?,
-                    nonce,
-                    transfer_terms,
-                    tx_id,
-                    token_id,
-                    debit_mutation_index: u32::try_from(debit_index)
-                        .map_err(|e| anyhow!("debit mutation index: {e}"))?,
-                    sender_genesis: digest32(sender_genesis, "sender genesis")?,
-                    recipient_genesis: digest32(recipient_genesis, "recipient genesis")?,
-                },
+                transfer,
             })
         },
     )

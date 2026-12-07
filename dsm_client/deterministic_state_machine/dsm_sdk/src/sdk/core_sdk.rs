@@ -199,17 +199,18 @@ pub struct AdmissionPlan<'a> {
 pub enum AdmissionCommit {
     /// With the admission's pending row, as one local acceptance: the head
     /// carries the advance while the admission is finished (a faucet claim,
-    /// a burn, a token's creation).
+    /// a token's creation).
     WithAdvance,
     /// Only once the admission's position is final, in the admit transaction
-    /// (an online payment, DSM Amendment A45; owner, 2026-12-07: "the debit
-    /// becomes committed only when the existing DSM settlement conditions
-    /// authorize it"). Until then the payment is staged
+    /// (an online payment and a burn, DSM Amendment A45; owner, 2026-12-07:
+    /// "the debit becomes committed only when the existing DSM settlement
+    /// conditions authorize it"). Until then the step is staged
     /// (`client_db::staged_advance`): the successor Core prepared, which the
-    /// admission accepted, is kept with its deltas and its send's inputs; the
-    /// head carries the admission and moves no balance or chain. Admit
-    /// installs that candidate once (`install_admitted_candidate`) and builds
-    /// its receipt and send; a lost position discards it with its admission.
+    /// admission accepted, is kept with its deltas and, for a payment, its
+    /// send's inputs; the head carries the admission and moves no balance or
+    /// chain. Admit installs that candidate once (`install_admitted_candidate`)
+    /// and, for a payment, builds its receipt and send; a lost position
+    /// discards it with its admission.
     WhenFinal,
 }
 
@@ -331,6 +332,14 @@ impl CoreSDK {
     > {
         let dev_id = self.device_info.device_id;
         let rel_key = dsm::core::bilateral_transaction_manager::compute_smt_key(&dev_id, &dev_id);
+        // When the step commits follows from the operation itself, never the
+        // caller: a burn's debit is staged and installed only once its
+        // position is final (DSM Amendment A45); every other self-loop step
+        // commits with its pending admission.
+        let commit = match operation {
+            dsm::types::operations::Operation::Burn { .. } => AdmissionCommit::WhenFinal,
+            _ => AdmissionCommit::WithAdvance,
+        };
         let mut accepted_out = None;
         let plan = AdmissionPlan {
             prepared,
@@ -339,7 +348,7 @@ impl CoreSDK {
                 build(&o.new_chain_state)
             }),
             accepted_out: &mut accepted_out,
-            commit: AdmissionCommit::WithAdvance,
+            commit,
         };
         let (_state, outcome) = self.execute_on_relationship_inner(
             rel_key,
@@ -537,13 +546,18 @@ impl CoreSDK {
                     &staged.candidate,
                     &staged.deltas,
                 )?;
-                let send =
-                    crate::sdk::payment_finalization::finalized_send(&installed, &staged, devid)?;
-                Some((
-                    installed.with_pending_economic_admission(None),
-                    send,
-                    staged.send.tx_id,
-                ))
+                // A payment's send is built from the install; a burn sends
+                // nothing.
+                let send = match &staged.transfer {
+                    Some(transfer) => Some((
+                        crate::sdk::payment_finalization::finalized_send(
+                            &installed, &staged, devid,
+                        )?,
+                        transfer.send.tx_id.clone(),
+                    )),
+                    None => None,
+                };
+                Some((installed.with_pending_economic_admission(None), send))
             }
             None => None,
         };
@@ -564,10 +578,12 @@ impl CoreSDK {
         // and the resume finalizes it afresh: nothing signed here exists
         // outside this transaction.
         let write = |tx: &rusqlite::Transaction<'_>| -> Result<(), DsmError> {
-            if let Some((_, send, tx_id)) = &finalized {
+            if finalized.is_some() {
                 crate::storage::client_db::staged_advance::delete_with_conn(tx, &devid).map_err(
                     |e| DsmError::storage(format!("admit staged payment: {e}"), None::<std::io::Error>),
                 )?;
+            }
+            if let Some((_, Some((send, tx_id)))) = &finalized {
                 crate::storage::client_db::commit_send_prerequisites_with_conn(
                     tx,
                     &send.sender_proposal,
@@ -1030,8 +1046,9 @@ impl CoreSDK {
     /// send was never built, so nothing of it is undone: in ONE transaction
     /// the admission's pending row, its frozen root claim for the position
     /// and the staged payment go, and the head stops carrying the admission.
-    /// Answers the payment's wallet transaction id, or `None` when no payment
-    /// is staged (an admission that is no payment).
+    /// Answers the payment's wallet transaction id, or `None` when nothing is
+    /// staged (an admission that is no payment) or the staged step sends
+    /// nothing (a burn).
     pub(crate) fn discard_staged_payment(
         &self,
         pending: &dsm::economic::admission::PendingEconomicAdmission,
@@ -1080,20 +1097,23 @@ impl CoreSDK {
             .map_err(|e| storage("the frozen root claim", e.to_string()))?;
             crate::storage::client_db::staged_advance::delete_with_conn(&tx, &devid)
                 .map_err(|e| storage("the staged payment", e.to_string()))?;
-            crate::storage::client_db::release_staged_gate_with_conn(
-                &tx,
-                &crate::sdk::payment_finalization::recipient_of(&staged)?,
-                &staged.send.projection_parent,
-                &staged.send.projection_target,
-            )
-            .map_err(|e| storage("the send gate", e.to_string()))?;
+            // A payment's send gate goes with it; a burn armed none.
+            if let Some(transfer) = &staged.transfer {
+                crate::storage::client_db::release_staged_gate_with_conn(
+                    &tx,
+                    &crate::sdk::payment_finalization::recipient_of(&staged)?,
+                    &transfer.send.projection_parent,
+                    &transfer.send.projection_target,
+                )
+                .map_err(|e| storage("the send gate", e.to_string()))?;
+            }
             update_bcr_device_head_with_conn(&tx, &unfenced)
                 .map_err(|e| storage("the head", e.to_string()))?;
             tx.commit().map_err(|e| storage("commit", e.to_string()))?;
         }
         sm.set_device_head(unfenced.clone());
         Self::reproject_committed_head(&unfenced);
-        Ok(Some(staged.send.tx_id))
+        Ok(staged.transfer.map(|transfer| transfer.send.tx_id))
     }
 
     /// Inside the transaction that makes a local acceptance durable: re-assert
