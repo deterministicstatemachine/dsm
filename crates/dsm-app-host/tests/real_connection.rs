@@ -1050,8 +1050,9 @@ async fn connect_over_the_real_relay() {
     .await;
 
     // A second swap, now that the vault has moved: the wallet starts at the
-    // vault's newest proof record, its own first swap's (SoFi Amendment
-    // S36), and its trade leaves the next record.
+    // vault's newest proof record, its own first swap's, and its trade
+    // carries the next record (SoFi Amendment S36: the proof is made before
+    // the swap is written, so nothing is published after it).
     let era_before = wallet.holds("ERA").await;
     let again = ask(
         &game,
@@ -1072,17 +1073,32 @@ async fn connect_over_the_real_relay() {
         swapped.reason
     );
     assert_eq!(wallet.holds("ERA").await, era_before - 100);
-    let wallet_ref = &wallet;
+    // The record the second swap carried is the vault's newest, Core
+    // verified: the game reads its vault at generation 2 from it.
     until(
-        "the second swap's proof record is published",
+        "the second swap's proof record is the vault's head",
         || async move {
-            if wallet_ref
-                .logged()
-                .contains("published generation 2 of vault")
+            match game_ref
+                .call(
+                    Route::Invoke,
+                    "sofi.vaults",
+                    pb::SofiVaultsRequest {}.encode_to_vec(),
+                )
+                .await?
             {
-                Ok(())
-            } else {
-                Err("the wallet has not published generation 2's record yet".to_string())
+                Payload::SofiVaultsResponse(owned) => {
+                    let ours = owned
+                        .vaults
+                        .iter()
+                        .find(|v| v.vault_id == vault.to_vec())
+                        .ok_or_else(|| "the game's vault is not listed".to_string())?;
+                    if ours.generation >= 2 {
+                        Ok(())
+                    } else {
+                        Err(format!("the vault is at generation {}", ours.generation))
+                    }
+                }
+                other => Err(format!("sofi.vaults answered {other:?}")),
             }
         },
     )

@@ -1111,10 +1111,11 @@ mod tests {
         ));
     }
 
-    /// Measurement, not a check: the proof's and the claims' bytes at each
-    /// of eight consecutive steps of one vault, each folded onto the one
-    /// before, with the time each took to prove and to verify here. What a
-    /// trade that carries its record adds to its bytes at any generation.
+    /// Measurement: the proof's and the claims' bytes at each of eight
+    /// consecutive steps of one vault, each folded onto the one before, and
+    /// each verifying. What a trade that carries its record adds to its bytes
+    /// at any generation. Core reads no clock, so timing is measured outside
+    /// it.
     #[test]
     fn recursive_step_sizes() {
         static INIT: Once = Once::new();
@@ -1122,7 +1123,6 @@ mod tests {
         let steps = vault_step::fixture::chain(11, 8);
         let mut child: Vec<(AggregateClaims, AggregateProof)> = Vec::new();
         for (i, f) in steps.iter().enumerate() {
-            let t = std::time::Instant::now();
             let (claims, proof, _) = aggregation::aggregate_with_vault::<StableProver>(
                 &child,
                 Vec::new(),
@@ -1136,12 +1136,9 @@ mod tests {
                 }),
             )
             .expect("the chain's step proves");
-            let prove_ms = t.elapsed().as_millis();
-            let t = std::time::Instant::now();
             assert!(proof.verify(&claims), "step {i} verifies");
-            let verify_ms = t.elapsed().as_millis();
             println!(
-                "STEP-SIZE step={} proof_bytes={} claims_bytes={} prove_ms={prove_ms} verify_ms={verify_ms}",
+                "STEP-SIZE step={} proof_bytes={} claims_bytes={}",
                 i + 1,
                 proof.to_bytes().len(),
                 claims.to_bytes().len(),

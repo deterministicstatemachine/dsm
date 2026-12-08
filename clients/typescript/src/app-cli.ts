@@ -65,7 +65,7 @@ const USAGE =
       "       owns <connection> <object> | accept <connection> <object> | login <connection> | contacts <connection> |\n" +
       "       vault <a> <reserve-a> <b> <reserve-b> | vaults | price <connection> <from> <to> <amount> |\n" +
       "       trade <connection> <from> <to> <amount> [percent] | stake <connection> <opponent> <match> <object> <amount> <A|B> [against] |\n" +
-      "       decide <stake> <A|B|void> | collect <connection> <stake>... | result <connection> <seq> | activity [after] | help";
+      "       decide <stake> <A|B|void> | collect <connection> <stake>... | result <connection> <seq> | wait <connection> <seq> | activity [after] | help";
 
 function usage(): never {
   console.error(USAGE);
@@ -280,6 +280,11 @@ async function main(args: string[]): Promise<void> {
     }
     case "result":
       show(await app.result({ connection: (await app.connection(arg(args, 1))).id, seq: BigInt(arg(args, 2)) }));
+      return;
+    case "wait":
+      // Until the request settles: its fact established, or a declined or
+      // failed answer. A vault operation is answered once its proof is made.
+      show(await app.wait({ connection: (await app.connection(arg(args, 1))).id, seq: BigInt(arg(args, 2)) }));
       return;
     case "activity": {
       const after = args[1] === undefined ? 0n : BigInt(args[1]);

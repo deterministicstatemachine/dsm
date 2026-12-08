@@ -72,6 +72,7 @@ The wallet answers a connection's requests in order: a request that waits for th
 | `decide <stake> <A\|B\|void>` | decide a match: who the stakes pay |
 | `collect <connection> <stake>...` | ask the winner's wallet to collect the stakes |
 | `result <connection> <seq>` | what became of a request |
+| `wait <connection> <seq>` | wait until a request settles (its fact established, or declined or failed), then show it as `result` does; a trade or stake is answered once its proof is made |
 | `activity [after]` | what calls and wallets did to this account |
 
 ## The terminal wallets
