@@ -346,56 +346,83 @@ async fn install_pair(
 pub(crate) fn leg_records<R: dsm::sofi::resolve::SofiReads + ?Sized>(
     verifier: &dsm::sofi::resolve::Verifier<'_, R>,
     objects: &dsm::sofi::resolve::ExerciseObjects<'_>,
-) -> Result<Vec<Vec<u8>>, DsmError> {
+) -> Result<dsm::sofi::vault_proof::LegRecords, DsmError> {
     verifier
         .leg_records(objects)
         .map_err(verifier_error)?
         .map_err(|why| refuse(format!("the exercise's proof: {why}; nothing written")))
 }
 
-/// One set of leg proofs is made at a time in this process. A set a stage
-/// that failed left running is finished before the next starts, so two are
-/// never in memory together: one proof holds about 600 MB on a Galaxy A16
-/// while it is made.
+/// One trade's proof is made at a time in this process. One a stage that
+/// failed left running is finished before the next starts, so two are never
+/// in memory together: a one-vault trade's proof holds about 600 MB on a
+/// Galaxy A16 while it is made, a route's about 850 MB.
 static PROVING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// The proof record of each leg of a fulfillment, being made on a thread of
-/// its own. Everything the proofs read is read before they start
+/// The record of each leg of a fulfillment and the one proof of them all
+/// (SoFi Amendment S45), being made on a thread of its own. Everything the
+/// proof reads is read before it starts
 /// ([`dsm::sofi::resolve::Verifier::leg_steps`]), so the stages between the
 /// start and the exercise (publishing `F`, the transition, the registration
-/// pair) run while they are made, and the exercise waits only for what is
-/// left of them. The proofs and the records are the same ones stage 8 made
-/// when it made them itself.
+/// pair) run while it is made, and the exercise waits only for what is left
+/// of it. The proof and the records are the same ones stage 8 makes when it
+/// makes them itself.
 pub(crate) struct LegProofs(
     tokio::task::JoinHandle<
-        Result<Result<Vec<Vec<u8>>, dsm::sofi::vault_proof::ProveRefused>, tokio::task::JoinError>,
+        Result<
+            Result<dsm::sofi::vault_proof::LegRecords, dsm::sofi::vault_proof::ProveRefused>,
+            tokio::task::JoinError,
+        >,
     >,
 );
 
 impl LegProofs {
-    /// Start the proofs of `objects`' legs, each from the vault at the leg's
+    /// Start the proof of `objects`' legs, each from the vault at the leg's
     /// parent root as `verifier` established it. The inner `Err` says why
-    /// they are not started: nothing is proven then.
+    /// it is not started: nothing is proven then.
     pub(crate) fn start<R: dsm::sofi::resolve::SofiReads + ?Sized>(
         verifier: &dsm::sofi::resolve::Verifier<'_, R>,
         objects: &dsm::sofi::resolve::ExerciseObjects<'_>,
     ) -> Result<Result<Self, dsm::sofi::resolve::LegProofMissing>, DsmError> {
-        let steps = match verifier.leg_steps(objects).map_err(verifier_error)? {
-            Ok(steps) => steps,
-            Err(why) => return Ok(Err(why)),
-        };
-        Ok(Ok(Self(tokio::spawn(async move {
+        Ok(verifier
+            .leg_steps(objects)
+            .map_err(verifier_error)?
+            .map(Self::proving))
+    }
+
+    /// [`Self::start`] for a producer, over `validated`, the evidence its
+    /// draft was checked on, and `fulfillment`, the body it built on that
+    /// draft: started before `F` is signed, frozen, published or found to
+    /// conform, since the proof reads none of that. A fulfillment that is
+    /// then not published leaves a proof nothing carries.
+    pub(crate) fn start_over<R: dsm::sofi::resolve::SofiReads + ?Sized>(
+        verifier: &dsm::sofi::resolve::Verifier<'_, R>,
+        precommit: &dsm::sofi::wire::TraderPrecommitBody,
+        preimage: &dsm::sofi::wire::SettlementPreimage,
+        fulfillment: &dsm::sofi::wire::TraderFulfillmentBody,
+        validated: &dsm::sofi::validation::Evidence,
+    ) -> Result<Result<Self, dsm::sofi::resolve::LegProofMissing>, DsmError> {
+        Ok(verifier
+            .leg_steps_over(precommit, preimage, fulfillment, validated)
+            .map_err(verifier_error)?
+            .map(Self::proving))
+    }
+
+    /// `steps`, being proven on a thread of their own, one set at a time in
+    /// the process.
+    fn proving(steps: dsm::sofi::vault_proof::LegSteps) -> Self {
+        Self(tokio::spawn(async move {
             let one = PROVING.lock().await;
             tokio::task::spawn_blocking(move || {
                 let _one = one;
                 steps.prove()
             })
             .await
-        }))))
+        }))
     }
 
-    /// The records, once every leg is proven.
-    async fn records(self) -> Result<Vec<Vec<u8>>, DsmError> {
+    /// The records and their proof, once it is made.
+    async fn records(self) -> Result<dsm::sofi::vault_proof::LegRecords, DsmError> {
         match self.0.await {
             Ok(Ok(Ok(records))) => Ok(records),
             Ok(Ok(Err(why))) => Err(refuse(format!(

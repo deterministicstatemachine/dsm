@@ -1334,6 +1334,32 @@ fn row_to_leaf(r: &tokio_postgres::Row) -> Result<CellLeaf> {
     ))
 }
 
+/// Where `(namespace, key)` ends at this node, read as of one moment: the
+/// cycle of the node's latest ByteCommit (0 when it has closed none: cycles
+/// count from 1); the arrival index of the cell's last entry that ByteCommit
+/// commits (0 when it commits none: an entry is stamped with its cycle where
+/// the cycle closes); and the arrival index of the cell's last entry (0 when
+/// it holds none).
+pub async fn cell_ends(pool: &Pool, namespace: &[u8], key: &[u8]) -> Result<(u64, u64, u64)> {
+    let client = pool.get().await?;
+    let row = client
+        .query_one(
+            "SELECT (SELECT COALESCE(MAX(cycle_index), 0) FROM own_bytecommits),
+                    (SELECT COALESCE(MAX(arrival_index), 0) FROM cells
+                      WHERE namespace = $1 AND cell_key = $2
+                        AND committed_cycle IS NOT NULL),
+                    (SELECT COALESCE(MAX(arrival_index), 0) FROM cells
+                      WHERE namespace = $1 AND cell_key = $2)",
+            &[&namespace, &key],
+        )
+        .await?;
+    Ok((
+        u64::try_from(row.get::<_, i64>(0))?,
+        u64::try_from(row.get::<_, i64>(1))?,
+        u64::try_from(row.get::<_, i64>(2))?,
+    ))
+}
+
 /// This node's ByteCommit for `cycle`, or its latest when `cycle` is `None`.
 pub async fn get_own_bytecommit(
     pool: &Pool,

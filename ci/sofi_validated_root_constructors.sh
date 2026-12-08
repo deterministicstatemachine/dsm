@@ -373,10 +373,11 @@ if [[ "$literals" -ne 1 ]]; then
   echo "[FAIL] ProvenVaultHead is stated $literals times in $proof; exactly one construction earns it"
   exit 1
 fi
-# A swap carries its record (SoFi Amendment S39): the record is verified once,
-# where the swap is recognized (`check_record`, the one place that builds a
-# `CheckedRecord`), and becomes a head only through `CheckedRecord::proven_from`,
-# which checks the vault and the accepted genesis root.
+# A swap carries its records and their one proof (SoFi Amendments S39 and
+# S45): they are verified once, where the swap is recognized (`check_records`,
+# the one place that builds a `CheckedRecord`, after the proof verified), and a
+# record becomes a head only through `CheckedRecord::proven_from`, which checks
+# the vault and the accepted genesis root.
 if ! awk '/^    pub fn proven_from\(/{f=1} f&&/Ok\(ProvenVaultHead \{/{found=1} f&&/^    \}/{exit} END{exit !found}' "$proof"; then
   echo "[FAIL] the one ProvenVaultHead literal is not inside CheckedRecord::proven_from"
   exit 1
@@ -386,8 +387,8 @@ if [[ "$checked" -ne 1 ]]; then
   echo "[FAIL] CheckedRecord is stated $checked times in $proof; exactly one construction earns it"
   exit 1
 fi
-if ! awk '/^pub fn check_record\(/{f=1} f&&/Ok\(CheckedRecord \{/{found=1} f&&/^\}/{exit} END{exit !found}' "$proof"; then
-  echo "[FAIL] the one CheckedRecord literal is not inside check_record"
+if ! awk '/^pub fn check_records\(/{f=1} f&&/aggregate\.verify\(&claims\)/{verified=1} f&&verified&&/CheckedRecord \{/{found=1} f&&/^\}/{exit} END{exit !found}' "$proof"; then
+  echo "[FAIL] the one CheckedRecord literal is not inside check_records, after its proof is verified"
   exit 1
 fi
 others=$(grep -rln 'ProvenVaultHead {' "$core/dsm/src" "$core/dsm_sdk/src" dsm_storage_node/src 2>/dev/null | grep -v "sofi/vault_proof.rs" || true)

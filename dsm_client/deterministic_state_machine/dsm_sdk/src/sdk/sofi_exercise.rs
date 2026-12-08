@@ -232,6 +232,12 @@ pub async fn write_exercise(
 ) -> Result<Vec<LegWrite>, DsmError> {
     let bytes = exercise.encode();
     let bytes = &bytes;
+    // The same bytes go to every key and every seat, and again to each
+    // header's leader: they leave this device once, and each write names
+    // them (`crate::sdk::value_parts`).
+    crate::sdk::route_seats::NodeSeats::new(set)?
+        .put_value_parts(bytes)
+        .await;
     let legs = futures::future::try_join_all(recognized.fulfillment().body.attempts().iter().map(
         |attempt| async move {
             let leg = recognized

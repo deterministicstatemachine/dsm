@@ -56,21 +56,24 @@ pub fn aggregate<P: Prover>(
         blobs,
         output,
         log_inv_rate,
-        None,
+        &[],
     )
 }
 
 /// Research build: one SoFi vault step a node proves, from the tree root `r_prev`.
 ///
-/// When the node's first child carries a vault chain, the step extends it: the guest checks the child's vault is
-/// this step's and its last root is this step's `R_prev`, and the node publishes the child's first root. Otherwise
-/// the node's chain starts at this step. A step that does not extend its child's chain fails to prove.
+/// When one of the node's children carries a chain of this step's vault that ends at this step's `R_prev`, the step
+/// extends it: the guest checks that child's chain is this vault's and its last root is this step's `R_prev`, and
+/// the node publishes that chain's first root. Otherwise the node's chain starts at this step, which must then make
+/// the vault's generation 1.
 pub struct VaultStep {
     pub witness: vault_step::reference::StepWitness,
     pub r_prev: [u8; 32],
 }
 
-/// [`aggregate`], and, with `vault`, one vault step proven in the same node (research build).
+/// [`aggregate`], and, with `vault`, the vault steps proven in the same node (research build): at most
+/// [`claims::VAULT_SLOTS`], a route's one step in each of its vaults, each extending its own vault's chain. The node
+/// publishes one chain a step, in the steps' order.
 pub fn aggregate_with_vault<P: Prover>(
     children: &[(AggregateClaims, AggregateProof)],
     mut raw_lean_xmss: Vec<(LeanXmssPublicKey, lean_xmss::Message, LeanXmssSignature)>,
@@ -78,7 +81,7 @@ pub fn aggregate_with_vault<P: Prover>(
     blobs: Option<&lean_da::BlobMatrix>,
     output: OutputClaims,
     log_inv_rate: usize,
-    vault: Option<&VaultStep>,
+    vault: &[VaultStep],
 ) -> Result<(AggregateClaims, AggregateProof, Stats), AggregateError> {
     // Two proofs at once would share the pool and hold both proofs' memory.
     static PROVING: Mutex<()> = Mutex::new(());
@@ -93,6 +96,11 @@ pub fn aggregate_with_vault<P: Prover>(
     }
     if children.len() > MAX_RECURSIONS {
         return Err(AggregateError::InvalidInput("more than MAX_RECURSIONS children"));
+    }
+    if vault.len() > claims::VAULT_SLOTS {
+        return Err(AggregateError::InvalidInput(
+            "more vault steps than a statement has slots",
+        ));
     }
     // The published root and the guest's slot for it: a child's, or `children.len()` for the node's own, its blobs'
     // or none.
@@ -127,7 +135,7 @@ pub fn aggregate_with_vault<P: Prover>(
     if cover.lean_xmss.signers.is_empty()
         && cover.lean_sphincs.signers.is_empty()
         && da_root.is_none()
-        && vault.is_none()
+        && vault.is_empty()
     {
         return Err(AggregateError::InvalidInput("nothing to publish"));
     }
@@ -267,7 +275,7 @@ pub fn aggregate_with_vault<P: Prover>(
         hints.push("flock_matrix", vec![from_scalar(summaries[i].flock.matrix)]);
         let child_da = verifier::da::digest(claims.da_commitment);
         hints.push("child_da", hash_to_scalars(&child_da).to_vec());
-        hints.push("child_vault", vault_cells(&claims.vault));
+        hints.push("child_vault", vault_cells(&claims.vaults));
         hints.extend(verified?);
     }
     drop(_span);
@@ -316,55 +324,71 @@ pub fn aggregate_with_vault<P: Prover>(
         }
     }
     hints.push("da_pick", vec![count(da_pick)]);
-    // Research build: the vault step, extending the first child's chain when it carries one.
+    // Research build: the vault steps, one slot each in their order, each extending the chain of its vault that one
+    // of the children carries to the step's parent root.
     let bit = |b: bool| F128::from(u128::from(b));
-    let vault_chain = match vault {
-        None => {
-            hints.push("vs_on", vec![bit(false)]);
-            None
-        }
-        Some(VaultStep { witness, r_prev }) => {
-            hints.push("vs_on", vec![bit(true)]);
-            let public = vault_step::reference::step(witness, r_prev).map_err(AggregateError::InvalidInput)?;
-            let (streams, _) = vault_step::program::hints(witness, r_prev, &public);
-            for (name, entries) in streams {
-                for entry in entries {
-                    hints.push(&name, entry);
-                }
+    hints.push(
+        "vs_on",
+        (0..claims::VAULT_SLOTS).map(|slot| bit(slot < vault.len())).collect(),
+    );
+    let mut vault_chains = Vec::with_capacity(vault.len());
+    for VaultStep { witness, r_prev } in vault {
+        let public = vault_step::reference::step(witness, r_prev).map_err(AggregateError::InvalidInput)?;
+        let (streams, _) = vault_step::program::hints(witness, r_prev, &public);
+        for (name, entries) in streams {
+            for entry in entries {
+                hints.push(&name, entry);
             }
-            let prev = children.first().and_then(|(claims, _)| claims.vault);
-            // A chain starts at the vault's origin: the step that extends no proof makes generation 1.
-            if prev.is_none() && public.generation != 1 {
-                return Err(AggregateError::InvalidInput(
-                    "a vault chain starts at the vault's generation 0",
-                ));
-            }
-            hints.push("vs_chained", vec![bit(prev.is_some())]);
-            // The commitment of the proof this step extends: the statement the guest rebuilds for the first child
-            // and verifies it against. A step that extends no proof extends the root its chain starts at, and
-            // names that root.
-            let parent = match (prev, children.first()) {
-                (Some(_), Some((claims, proof))) => proof.commitment(claims),
-                _ => public.r_prev,
-            };
-            Some(claims::VaultChain {
-                vault_id: public.vault_id,
-                r_first: prev.map_or(public.r_prev, |p| p.r_first),
-                r_last: public.r_next,
-                generation: public.generation,
-                external_commitment: public.external_commitment,
-                attempt_key: public.attempt_key,
-                op_digest: public.op_digest,
-                parent,
-            })
         }
-    };
+        // The chain the step extends: a child's, of this vault, that ends where the step starts. The child and the
+        // slot of its statement the chain is in.
+        let prev = children.iter().enumerate().find_map(|(child, (claims, proof))| {
+            let slot = claims
+                .vaults
+                .iter()
+                .position(|chain| chain.vault_id == public.vault_id && chain.r_last == public.r_prev)?;
+            Some((child, slot, claims.vaults[slot], proof.commitment(claims)))
+        });
+        #[cfg(test)]
+        let prev = match super::hints::EXTENDS.take() {
+            Some((child, slot)) => {
+                let (claims, proof) = &children[child];
+                // A slot that holds no chain is zeros in the child's statement.
+                let chain = claims.vaults.get(slot).copied().unwrap_or_default();
+                Some((child, slot, chain, proof.commitment(claims)))
+            }
+            None => prev,
+        };
+        // A chain starts at the vault's origin: the step that extends no proof makes generation 1.
+        if prev.is_none() && public.generation != 1 {
+            return Err(AggregateError::InvalidInput(
+                "a vault chain starts at the vault's generation 0",
+            ));
+        }
+        hints.push("vs_chained", vec![bit(prev.is_some())]);
+        if let Some((child, slot, _, _)) = prev {
+            hints.push("vs_extends", vec![count(child), count(slot)]);
+        }
+        vault_chains.push(claims::VaultChain {
+            vault_id: public.vault_id,
+            r_first: prev.map_or(public.r_prev, |(_, _, chain, _)| chain.r_first),
+            r_last: public.r_next,
+            generation: public.generation,
+            external_commitment: public.external_commitment,
+            attempt_key: public.attempt_key,
+            op_digest: public.op_digest,
+            // The commitment of the proof this step extends: the statement the guest rebuilds for that child and
+            // verifies it against. A step that extends no proof extends the root its chain starts at, and names
+            // that root.
+            parent: prev.map_or(public.r_prev, |(_, _, _, commitment)| commitment),
+        });
+    }
 
     let claims = AggregateClaims {
         lean_xmss: cover.lean_xmss.signers,
         lean_sphincs: cover.lean_sphincs.signers,
         da_commitment: da_root,
-        vault: vault_chain,
+        vaults: vault_chains,
     };
     #[cfg(test)]
     if let Some(forge) = FORGE.with(|forge| forge.borrow_mut().take()) {

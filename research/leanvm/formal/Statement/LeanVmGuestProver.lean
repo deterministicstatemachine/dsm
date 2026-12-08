@@ -498,15 +498,26 @@ def batchPushes (h : BatchingHints) : List (String × Entry) :=
       h.matrixMessages.flatMap Guest.Batch.sumcheckRoundCells),
     ("mat_stars_hint", [h.finalMatrixValues.1, h.finalMatrixValues.2])]
 
-/-- Research build: the vault step's pushes, after the DA digest's pick: whether the node proves a
-step (`vs_on`), then the step's hints (`Vault.stepPushes`) and whether it extends its first child's
-chain (`vs_chained`) (`aggregate_with_vault`, `node.rs`). -/
+/-- Research build: the chain a step extends: the first child, and the first slot of its statement,
+whose chain is the step's vault's and ends at the root the step starts from (`aggregate_with_vault`,
+`node.rs`). -/
+def extendedChain (children : List Child) (step : Vault.StepWitness) : Option (ℕ × ℕ) :=
+  children.zipIdx.findSome? fun (c, child) ↦
+    (c.statement.vaults.findIdx? fun chain ↦
+      chain.vaultId == step.vaultId && chain.rLast == step.rPrev).map fun slot ↦ (child, slot)
+
+/-- Research build: the vault steps' pushes, after the DA digest's pick: which of the statement's
+slots hold a step (`vs_on`, a bit for each of `Vault.vaultSlots`), then for each step, in order, its
+hints (`Vault.stepPushes`), whether it extends a child's chain (`vs_chained`), and, when it does, that
+child and the slot of its statement the chain is in (`vs_extends`) (`aggregate_with_vault`, `node.rs`). -/
 def vaultPushes (w : NodeWitness) : List (String × Entry) :=
-  match w.vault with
-  | none => [("vs_on", [Vault.bitCell false])]
-  | some step =>
-    ("vs_on", [Vault.bitCell true]) :: Vault.stepPushes step ++
-      [("vs_chained", [Vault.bitCell (w.children.head?.bind (·.statement.vault)).isSome])]
+  ("vs_on", (List.range Vault.vaultSlots).map fun slot ↦ Vault.bitCell (decide (slot < w.vault.length))) ::
+    w.vault.flatMap fun step ↦
+      Vault.stepPushes step ++
+        match extendedChain w.children step with
+        | none => [("vs_chained", [Vault.bitCell false])]
+        | some (child, slot) =>
+          [("vs_chained", [Vault.bitCell true]), ("vs_extends", [count child, count slot])]
 
 /-- The DA digest the node publishes, as the slot of `da_digests` it picks (`da_pick`): its own
 (`n`, the children's count) when it checks a matrix or publishes zeros, else the first child whose
@@ -519,9 +530,9 @@ def daPick (s : NodeStatement) (w : NodeWitness) : ℕ :=
 sizes (`meta`) and seed (`fs_seed`), the claim lists (`claims`) and the
 duplicates (`dup_claims`), each raw signature's slot (`raw_index`, `sp_raw_index`) and hints, each
 child's sizes (`child_meta`), slots, carried claims (`child_defer`), Flock matrix part
-(`flock_matrix`), DA digest (`child_da`), vault chain (`child_vault`) and hints, the batching's
+(`flock_matrix`), DA digest (`child_da`), vault chains (`child_vault`) and hints, the batching's
 hints or a leaf's deferred values (`leaf_defer`), the blob matrix's hints, the DA digest's pick,
-and the vault step's pushes (research build). -/
+and the vault steps' pushes (research build). -/
 def honestPushes (bytecode : List K) (seed : Digest) (s : NodeStatement) (w : NodeWitness) :
     List (String × Entry) :=
   let rawX := w.xmssSignatures
@@ -546,7 +557,7 @@ def honestPushes (bytecode : List K) (seed : Digest) (s : NodeStatement) (w : No
       childSlotPushes xs ++ childSlotPushes ss ++
       [("child_defer", c.statement.deferredClaim.cells ++ c.statement.matrixClaim.cells),
         ("flock_matrix", [c.flockMatrix]), ("child_da", digestCells c.statement.claims.daDigest),
-        ("child_vault", Vault.vaultCells c.statement.vault)] ++
+        ("child_vault", Vault.vaultCells c.statement.vaults)] ++
       childHints bytecode seed c) ++
   (if w.children = [] then
       [("leaf_defer", [s.deferredClaim.bytecodeValue, s.matrixClaim.a, s.matrixClaim.b])]

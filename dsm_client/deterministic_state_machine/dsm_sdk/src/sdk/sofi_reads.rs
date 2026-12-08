@@ -155,6 +155,46 @@ struct ReadOnce {
     peer_steps: std::sync::Mutex<BTreeMap<PeerAt, ValidatedPeerTransition>>,
     peer_roots: std::sync::Mutex<BTreeMap<PeerAt, (ValidatedEconomicRoot, ParentClaimRef)>>,
     peer_claims: std::sync::Mutex<BTreeMap<PeerAt, AcceptedClaim>>,
+    /// The live attempt the walk at a vault's parent found for a draft, by
+    /// vault and parent root, until the fulfillment built on that draft
+    /// takes it: the draft's walk read the attempt key, and it is not read
+    /// a second time to name the attempt. Whether the attempt holds its key
+    /// is decided where the exercise is written, at the key's leader.
+    live_attempts: std::sync::Mutex<BTreeMap<(D32, D32), u64>>,
+}
+
+impl ReadOnce {
+    /// Keep `attempt` as the live attempt of `vault_id` at `parent_root`.
+    fn keep_live_attempt(
+        &self,
+        vault_id: &D32,
+        parent_root: &D32,
+        attempt: u64,
+    ) -> Result<(), DsmError> {
+        self.live_attempts
+            .lock()
+            .map_err(|e| {
+                DsmError::storage(format!("the readings kept: {e}"), None::<std::io::Error>)
+            })?
+            .insert((*vault_id, *parent_root), attempt);
+        Ok(())
+    }
+
+    /// The live attempt kept for `vault_id` at `parent_root`, removed: it is
+    /// handed to one fulfillment and to no other.
+    fn take_live_attempt(
+        &self,
+        vault_id: &D32,
+        parent_root: &D32,
+    ) -> Result<Option<u64>, DsmError> {
+        Ok(self
+            .live_attempts
+            .lock()
+            .map_err(|e| {
+                DsmError::storage(format!("the readings kept: {e}"), None::<std::io::Error>)
+            })?
+            .remove(&(*vault_id, *parent_root)))
+    }
 }
 
 /// A trader's position: `(genesis, device_id, position)`.
@@ -320,6 +360,27 @@ impl<'a> LiveSofiReads<'a> {
     /// This device's `(genesis, device_id)` when it verifies as a trader.
     pub(crate) fn own(&self) -> Option<(D32, D32)> {
         self.own
+    }
+
+    /// Keep `attempt`, the live attempt a draft's walk at `parent_root` of
+    /// `vault_id` found, for the fulfillment built on that draft.
+    pub(crate) fn keep_live_attempt(
+        &self,
+        vault_id: &D32,
+        parent_root: &D32,
+        attempt: u64,
+    ) -> Result<(), DsmError> {
+        self.once.keep_live_attempt(vault_id, parent_root, attempt)
+    }
+
+    /// The live attempt a draft's walk at `parent_root` of `vault_id` kept,
+    /// taken: it names one fulfillment's attempt, once.
+    pub(crate) fn take_live_attempt(
+        &self,
+        vault_id: &D32,
+        parent_root: &D32,
+    ) -> Result<Option<u64>, DsmError> {
+        self.once.take_live_attempt(vault_id, parent_root)
     }
 
     pub fn new(set: &'a StorageSet, own: Option<(D32, D32)>) -> Result<Self, DsmError> {
@@ -1019,6 +1080,37 @@ mod tests {
     use crate::sdk::storage_node_sdk::SetClient;
     use dsm::crypto::domain::TaggedHashDomain;
     use dsm::sofi::resolve::VaultGenesis;
+
+    /// SoFi Amendment S45: the live attempt a draft's walk found is handed
+    /// to the fulfillment built on that draft once, for that vault and that
+    /// parent root and no other, so a second fulfillment walks the keys
+    /// itself.
+    #[test]
+    fn a_kept_live_attempt_is_taken_once_for_its_own_vault_and_parent() {
+        let once = ReadOnce::default();
+        let (vault, other_vault) = ([0x11u8; 32], [0x12u8; 32]);
+        let (parent, other_parent) = ([0x21u8; 32], [0x22u8; 32]);
+        once.keep_live_attempt(&vault, &parent, 3).expect("kept");
+        assert_eq!(
+            once.take_live_attempt(&other_vault, &parent).expect("read"),
+            None,
+            "another vault at the same root"
+        );
+        assert_eq!(
+            once.take_live_attempt(&vault, &other_parent).expect("read"),
+            None,
+            "the same vault at another root"
+        );
+        assert_eq!(
+            once.take_live_attempt(&vault, &parent).expect("read"),
+            Some(3)
+        );
+        assert_eq!(
+            once.take_live_attempt(&vault, &parent).expect("read"),
+            None,
+            "taken once"
+        );
+    }
 
     /// MR-STOR-0021 (storage §4): a candidate under a vault's genesis locator
     /// whose bytes no member holds may be the genesis, so the scan is a

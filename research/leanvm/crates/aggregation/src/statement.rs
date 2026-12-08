@@ -60,19 +60,27 @@ pub(super) fn lean_sphincs_claim_cells((pk, message): &LeanSphincsClaim) -> [F12
 /// Fed to the guest as `STMT_HEADER`, which pins where its deferred cells start;
 /// the header cells themselves are written out again there, and only the
 /// end-to-end statement check holds the two spellings together.
-pub(super) const STATEMENT_HEADER: usize = 8 + VAULT_CELLS;
+pub(super) const STATEMENT_HEADER: usize = 8 + claims::VAULT_SLOTS * VAULT_CELLS;
 
-/// Research build: the vault chain's cells in the statement header, after the DA digest: the vault, the first and
+/// Research build: one vault chain's cells in the statement header. The header carries [`claims::VAULT_SLOTS`] of
+/// them after the DA digest, a slot for each step the node proves, in the steps' order, the slots past the last
+/// chain zeros. A slot's cells: the vault, the first and
 /// last roots, the external commitment and the attempt key (two cells each, a value's little-endian limbs), the
 /// generation as one cell (`vault_step.py`'s `int_limb` of its digits), 1 marking a chain, the op digest, and the
 /// commitment of the proof the last step extended (the two cells of that proof's statement digest; zeros for a chain
 /// that starts at this step); zeros for none.
 pub(super) const VAULT_CELLS: usize = 16;
 
-pub(super) fn vault_cells(vault: &Option<claims::VaultChain>) -> Vec<F128> {
-    let Some(v) = vault else {
-        return vec![F128::from(0u128); VAULT_CELLS];
-    };
+/// Every slot's cells, the chains' then zeros. A statement has no cell for a chain past [`claims::VAULT_SLOTS`]:
+/// claims that list more are no node's (`proof::is_sorted` refuses them before anything is hashed, and
+/// [`claims::AggregateClaims::from_bytes`] decodes none).
+pub(super) fn vault_cells(vaults: &[claims::VaultChain]) -> Vec<F128> {
+    let mut cells: Vec<F128> = vaults.iter().take(claims::VAULT_SLOTS).flat_map(chain_cells).collect();
+    cells.resize(claims::VAULT_SLOTS * VAULT_CELLS, F128::from(0u128));
+    cells
+}
+
+fn chain_cells(v: &claims::VaultChain) -> Vec<F128> {
     use vault_step::program::cells;
     let generation = (0..16).fold(F128::from(0u128), |acc, k| {
         let digit = (v.generation >> (4 * k)) & 15;
@@ -132,7 +140,7 @@ pub(super) fn statement_digest(claims: &AggregateClaims, defer: &DeferredClaim) 
         header
             .into_iter()
             .flatten()
-            .chain(vault_cells(&claims.vault))
+            .chain(vault_cells(&claims.vaults))
             .chain(defer.cells()),
     )
 }

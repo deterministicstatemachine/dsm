@@ -21,7 +21,7 @@ use dsm::sofi::registration::PositionCells;
 use dsm::storage_cell::{ArrivalRecord, ByteCommit, CellCommitProof};
 use dsm::types::error::DsmError;
 
-use crate::sdk::storage_node_sdk::{CellFold, MemberClient, SetClient};
+use crate::sdk::storage_node_sdk::{CellFold, Folded, MemberClient, SetClient};
 use crate::sdk::storage_set::StorageSet;
 
 /// One value for one cell, with the proof its cell's check needs:
@@ -48,8 +48,11 @@ pub trait RouteSeats: Send + Sync {
     /// Read what `member` holds at the cell from arrival index `from`, and
     /// hand each value to `take` in arrival order as it is read. The arrival
     /// index of the last value the member holds as far as it was read
-    /// (`from - 1` when none); `None` when the member did not answer every
-    /// page, or `take` stopped the read.
+    /// (`from - 1` when none), with where the cell ends as it stated it on
+    /// the read's last page ([`Folded`]): the cycle of its latest
+    /// ByteCommit, the cell's last entry that commits, and the cell's last
+    /// entry. `None` when the member did not answer every page, or `take`
+    /// stopped the read.
     fn fold_values(
         &self,
         member: &[u8],
@@ -57,19 +60,13 @@ pub trait RouteSeats: Send + Sync {
         key: &[u8; 32],
         from: u64,
         take: &mut CellFold<'_>,
-    ) -> impl core::future::Future<Output = Option<u64>> + Send;
+    ) -> impl core::future::Future<Output = Option<Folded>> + Send;
 
     /// Ask `member` to close a ByteCommit cycle over what arrived since its
     /// last one, and return the cycle of its latest ByteCommit. Only the
     /// cycle number is taken from the member; the ByteCommit a verifier uses
     /// comes from a mirror (§14). `None` when it has none or did not answer.
     fn close(&self, member: &[u8]) -> impl core::future::Future<Output = Option<u64>> + Send;
-
-    /// The cycle of `member`'s latest ByteCommit as it states it, closing
-    /// none. Only the cycle number is taken from the member, as with
-    /// [`Self::close`]. `None` when it has none or did not answer.
-    fn latest_cycle(&self, member: &[u8])
-        -> impl core::future::Future<Output = Option<u64>> + Send;
 
     /// Ask `member` to fetch its set-mates' new ByteCommits into its mirror.
     fn sync_mirror(&self, member: &[u8]) -> impl core::future::Future<Output = ()> + Send;
@@ -1024,10 +1021,24 @@ fn fold_within(
 async fn fold_seat<S: RouteSeats>(
     seats: &S,
     seat: &[u8],
-    mut log: HeldLog,
+    log: HeldLog,
     keep: &(dyn Fn(&RouteEntry) -> bool + Sync),
     window: Option<&ReadWindow>,
 ) -> Option<HeldLog> {
+    fold_seat_as_stated(seats, seat, log, keep, window)
+        .await
+        .map(|(log, ..)| log)
+}
+
+/// [`fold_seat`], with what the seat stated on the read's last page: the
+/// cycle of its latest ByteCommit, and the cell's last entry that commits.
+async fn fold_seat_as_stated<S: RouteSeats>(
+    seats: &S,
+    seat: &[u8],
+    mut log: HeldLog,
+    keep: &(dyn Fn(&RouteEntry) -> bool + Sync),
+    window: Option<&ReadWindow>,
+) -> Option<(HeldLog, Folded)> {
     let (namespace, key) = (log.namespace().to_vec(), *log.key());
     let from = log.count().saturating_add(1);
     // What the log already holds was taken from `window` by the fold before
@@ -1040,7 +1051,7 @@ async fn fold_seat<S: RouteSeats>(
             .await
     };
     match held {
-        Some(held) if held == log.count() => Some(log),
+        Some(stated) if stated.last == log.count() => Some((log, stated)),
         Some(..) | None => {
             // The log is not a read of the seat and is dropped: what it took
             // from the window is free again.
@@ -1101,18 +1112,24 @@ pub async fn read_cell<S: RouteSeats>(
     read_cell_in(seats, cell, keep, None).await
 }
 
+/// An arrival index past every entry a cell can hold: a member's store
+/// counts arrivals in a signed 64-bit integer. A page read from it is empty
+/// and states where the cell ends.
+const PAST_EVERY_ENTRY: u64 = i64::MAX as u64;
+
 /// The entries among the leader of `cell`'s last `count` that `recognize`
 /// recognizes: what a reader that holds nothing of a vault finds the vault's
 /// newest operations with (SoFi Amendment S39).
 ///
-/// The read starts `count` entries before the last entry the leader's
-/// latest ByteCommit commits there, which its own proof names, and never at
-/// the leader's first entry unless the cell holds no more than that: what
-/// it costs does not grow with how many entries the cell has taken. At most
-/// `count` recognized entries are held, the last to arrive, and nothing
-/// before them is ever read. Nothing read here is checked against a
-/// commitment: the entries are candidates, each checked by whoever asked
-/// for them. `None` when the leader did not answer.
+/// The read starts `count` entries before the last entry the leader holds
+/// there, which the leader states on a page read from past the cell's end
+/// ([`PAST_EVERY_ENTRY`]), and never at the leader's first entry unless the
+/// cell holds no more than that: what it costs does not grow with how many
+/// entries the cell has taken, and a cell that holds nothing costs that one
+/// request. At most `count` recognized entries are held, the last to
+/// arrive, and nothing before them is ever read. Nothing read here is
+/// checked against a commitment: the entries are candidates, each checked
+/// by whoever asked for them. `None` when the leader did not answer.
 pub async fn leader_entries<S: RouteSeats, T: Send>(
     seats: &S,
     cell: &RoutedCell,
@@ -1139,9 +1156,18 @@ pub async fn leader_entries<S: RouteSeats, T: Send>(
     };
     let first = match &own {
         Some((index, ..)) => *index,
-        None => committed_at_the_end(seats, leader, namespace, key)
-            .await
-            .map_or(0, |proof| proof.index.saturating_sub(count)),
+        None => {
+            let mut nothing = |_: Vec<u8>| Ok(());
+            let end = seats
+                .fold_values(leader, namespace, key, PAST_EVERY_ENTRY, &mut nothing)
+                .await?
+                .end;
+            // A cell the leader holds nothing at has no last entries.
+            if end == 0 {
+                return Some(Vec::new());
+            }
+            end.saturating_sub(count)
+        }
     }
     .saturating_add(1);
     let mut held: std::collections::VecDeque<T> = std::collections::VecDeque::new();
@@ -1169,28 +1195,6 @@ pub async fn leader_entries<S: RouteSeats, T: Send>(
             .await?;
     }
     Some(held.into_iter().collect())
-}
-
-/// `seat`'s proof for the cell under its latest ByteCommit: the last entry
-/// it commits there, by index and running hash. A seat that has closed no
-/// cycle over the cell is asked to close one.
-async fn committed_at_the_end<S: RouteSeats>(
-    seats: &S,
-    seat: &[u8],
-    namespace: &[u8],
-    key: &[u8; 32],
-) -> Option<CellCommitProof> {
-    let committed = match seats.latest_cycle(seat).await {
-        Some(cycle) => seats.proof(seat, namespace, key, cycle).await,
-        None => None,
-    };
-    match committed {
-        Some(proof) => Some(proof),
-        None => match seats.close(seat).await {
-            Some(cycle) => seats.proof(seat, namespace, key, cycle).await,
-            None => None,
-        },
-    }
 }
 
 /// [`read_cell`], as one of reads made together within `window`.
@@ -1349,7 +1353,8 @@ async fn read_cell_in<S: RouteSeats>(
     let short = crate::util::text_id::encode_base32_crockford(&key[..5]);
     // Every seat is asked at once, and the answers stay in route order: a
     // seat that does not answer costs one timeout, not one per seat. The
-    // cycle each seat last closed is asked for in the same round.
+    // cycle each seat last closed, and what it commits of the cell, come
+    // with its answer, in no request of their own.
     // The leader's log is folded first: what a later seat keeps is decided by
     // the value first at the leader. A later seat folded without the leader's
     // log is not a read of it.
@@ -1359,16 +1364,10 @@ async fn read_cell_in<S: RouteSeats>(
         Some(bytes) => started_from(namespace, key, &bytes, keep_at(0), window),
         None => Some(HeldLog::new(namespace, key)),
     };
-    let (leader_log, latest): (Option<HeldLog>, Vec<Option<u64>>) = futures::future::join(
-        async {
-            match leader_begun {
-                Some(begun) => fold_seat(seats, route.leader(), begun, keep_at(0), window).await,
-                None => None,
-            }
-        },
-        futures::future::join_all(route.seats().iter().map(|seat| seats.latest_cycle(seat))),
-    )
-    .await;
+    let leader_read = match leader_begun {
+        Some(begun) => fold_seat_as_stated(seats, route.leader(), begun, keep_at(0), window).await,
+        None => None,
+    };
     let later_begun: Vec<HeldLog> = (1..route.seats().len())
         .map(|position| {
             match own_first_at(cell, position)
@@ -1380,7 +1379,7 @@ async fn read_cell_in<S: RouteSeats>(
             }
         })
         .collect();
-    let later_logs: Vec<Option<HeldLog>> = if leader_log.is_some() {
+    let later_reads: Vec<Option<(HeldLog, Folded)>> = if leader_read.is_some() {
         futures::future::join_all(
             route
                 .seats()
@@ -1388,14 +1387,24 @@ async fn read_cell_in<S: RouteSeats>(
                 .skip(1)
                 .zip(later_begun)
                 .enumerate()
-                .map(|(at, (seat, begun))| fold_seat(seats, seat, begun, keep_at(at + 1), window)),
+                .map(|(at, (seat, begun))| {
+                    fold_seat_as_stated(seats, seat, begun, keep_at(at + 1), window)
+                }),
         )
         .await
     } else {
         route.seats().iter().skip(1).map(|_| None).collect()
     };
     let first_folded = first_value.first();
-    let logs: Vec<Option<HeldLog>> = std::iter::once(leader_log).chain(later_logs).collect();
+    // Each seat's log, and what it stated with it: a seat that gave no log
+    // stated nothing.
+    let (logs, stated): (Vec<Option<HeldLog>>, Vec<Option<Folded>>) = std::iter::once(leader_read)
+        .chain(later_reads)
+        .map(|read| match read {
+            Some((log, stated)) => (Some(log), Some(stated)),
+            None => (None, None),
+        })
+        .unzip();
     log::info!(
         "route read {short}: values from {} of {} seats",
         logs.iter().filter(|v| v.is_some()).count(),
@@ -1407,16 +1416,25 @@ async fn read_cell_in<S: RouteSeats>(
     // A settled cell: every seat that holds anything already closed a cycle
     // committing everything it holds there. Closing another cycle would
     // commit the same entries at the same running hashes, so the committed
-    // state at the cycles already closed is the read.
+    // state at the cycles already closed is the read. A seat states with its
+    // log whether its latest cycle commits the log's last entry: where one
+    // holding seat states it does not, no proof at that cycle shows the
+    // cell settled, and none is asked for. The statement decides only which
+    // cycle is asked: what a cycle commits is taken from the seat's proof
+    // under the ByteCommit a mirror holds.
     let held_cycles: Vec<Option<u64>> = logs
         .iter()
-        .zip(&latest)
-        .map(|(log, cycle)| if holds(log) { *cycle } else { None })
+        .zip(&stated)
+        .map(|(log, stated)| match stated {
+            Some(stated) if holds(log) => stated.closed,
+            Some(..) | None => None,
+        })
         .collect();
-    let every_holder_closed = logs
-        .iter()
-        .zip(&held_cycles)
-        .all(|(log, cycle)| !holds(log) || cycle.is_some());
+    let every_holder_closed = logs.iter().zip(&stated).all(|(log, stated)| {
+        !holds(log)
+            || stated
+                .is_some_and(|stated| stated.closed.is_some() && stated.committed == stated.last)
+    });
     if every_holder_closed {
         let committed = committed_state(seats, route, &members, &held_cycles, namespace, key).await;
         let evidence = seat_evidence(logs.clone(), committed);
@@ -1730,6 +1748,14 @@ impl NodeSeats {
         })
     }
 
+    /// Put at the set, once, what of `value` its members do not hold yet,
+    /// ahead of the cell writes that carry it: each of those names the
+    /// bytes and sends them to no seat again
+    /// ([`SetClient::put_value_parts`]).
+    pub(crate) async fn put_value_parts(&self, value: &[u8]) {
+        self.set.put_value_parts(value).await
+    }
+
     /// `mirror`'s answer for `member`'s ByteCommit at `cycle`, asked now.
     async fn read_mirrored(
         &self,
@@ -1785,7 +1811,7 @@ impl RouteSeats for NodeSeats {
         key: &[u8; 32],
         from: u64,
         take: &mut CellFold<'_>,
-    ) -> Option<u64> {
+    ) -> Option<Folded> {
         // A seat outside the set is asked nothing: it gives no answer.
         let client = self.set.member(member)?;
         client.fold_cell(namespace, key, from, take).await
@@ -1793,25 +1819,6 @@ impl RouteSeats for NodeSeats {
 
     async fn close(&self, member: &[u8]) -> Option<u64> {
         self.member(member).ok()?.close_cycle().await
-    }
-
-    async fn latest_cycle(&self, member: &[u8]) -> Option<u64> {
-        use crate::sdk::storage_node_sdk::LatestByteCommit;
-        let client = match self.member(member) {
-            Ok(client) => client,
-            Err(e) => {
-                log::warn!("latest cycle: {e}");
-                return None;
-            }
-        };
-        match client.latest_bytecommit().await.answer {
-            LatestByteCommit::Stated(commit) => Some(commit.cycle_index),
-            LatestByteCommit::NoCycle => None,
-            LatestByteCommit::Unanswered(why) => {
-                log::info!("latest cycle at {}: {why}", String::from_utf8_lossy(member));
-                None
-            }
-        }
     }
 
     async fn sync_mirror(&self, member: &[u8]) {
@@ -2164,7 +2171,7 @@ mod tests {
             seats.fold_values(seat, namespace, key, 1, &mut take).await
         };
         assert_eq!(
-            held.expect("the seat answers"),
+            held.expect("the seat answers").last,
             values.len() as u64,
             "the read names the index of the last value it handed over"
         );
@@ -2401,7 +2408,7 @@ mod tests {
             key: &[u8; 32],
             from: u64,
             take: &mut CellFold<'_>,
-        ) -> Option<u64> {
+        ) -> Option<Folded> {
             self.seats
                 .fold_values(member, namespace, key, from, take)
                 .await
@@ -2409,10 +2416,6 @@ mod tests {
 
         async fn close(&self, member: &[u8]) -> Option<u64> {
             self.seats.close(member).await
-        }
-
-        async fn latest_cycle(&self, member: &[u8]) -> Option<u64> {
-            self.seats.latest_cycle(member).await
         }
 
         async fn sync_mirror(&self, member: &[u8]) {
@@ -2747,6 +2750,8 @@ mod tests {
         asked: std::sync::atomic::AtomicUsize,
         /// Cycles the read asked a seat to close.
         closed: std::sync::atomic::AtomicUsize,
+        /// Committed-state requests made before the first cycle was closed.
+        asked_before_a_close: std::sync::atomic::AtomicUsize,
     }
 
     impl Watched<'_> {
@@ -2784,20 +2789,19 @@ mod tests {
             key: &[u8; 32],
             from: u64,
             take: &mut CellFold<'_>,
-        ) -> Option<u64> {
+        ) -> Option<Folded> {
             self.seats
                 .fold_values(member, namespace, key, from, take)
                 .await
         }
 
         async fn close(&self, member: &[u8]) -> Option<u64> {
-            self.closed
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            use std::sync::atomic::Ordering::SeqCst;
+            if self.closed.fetch_add(1, SeqCst) == 0 {
+                self.asked_before_a_close
+                    .store(self.asked.load(SeqCst), SeqCst);
+            }
             self.seats.close(member).await
-        }
-
-        async fn latest_cycle(&self, member: &[u8]) -> Option<u64> {
-            self.seats.latest_cycle(member).await
         }
 
         async fn sync_mirror(&self, member: &[u8]) {
@@ -2865,7 +2869,7 @@ mod tests {
             key: &[u8; 32],
             from: u64,
             take: &mut CellFold<'_>,
-        ) -> Option<u64> {
+        ) -> Option<Folded> {
             self.seats
                 .fold_values(member, namespace, key, from, take)
                 .await
@@ -2873,10 +2877,6 @@ mod tests {
 
         async fn close(&self, member: &[u8]) -> Option<u64> {
             self.seats.close(member).await
-        }
-
-        async fn latest_cycle(&self, member: &[u8]) -> Option<u64> {
-            self.seats.latest_cycle(member).await
         }
 
         async fn sync_mirror(&self, member: &[u8]) {
@@ -2991,6 +2991,7 @@ mod tests {
             most_at_once: AtomicUsize::new(0),
             asked: AtomicUsize::new(0),
             closed: AtomicUsize::new(0),
+            asked_before_a_close: AtomicUsize::new(0),
         };
         let evidence = read_cell(&watched, &cell, &keeps_v(&cell)).await;
         let asked = watched.asked.load(SeqCst);
@@ -3121,6 +3122,7 @@ mod tests {
             most_at_once: AtomicUsize::new(0),
             asked: AtomicUsize::new(0),
             closed: AtomicUsize::new(0),
+            asked_before_a_close: AtomicUsize::new(0),
         };
         let reads_final = |evidence: &CellEvidence| {
             matches!(
@@ -3170,9 +3172,132 @@ mod tests {
             moved.closed.load(SeqCst) > 0,
             "the leader holds an entry no cycle commits: the read closes cycles"
         );
+        assert_eq!(
+            moved.asked_before_a_close.load(SeqCst),
+            0,
+            "the leader's page states the entry past its committed one: \
+             no proof is asked at the older cycle first"
+        );
         assert!(
             reads_final(&evidence),
             "V's chain is still Final once the later entry is committed"
+        );
+    }
+
+    /// The real seats, with where each read of a seat's log started.
+    struct Counting<'a> {
+        seats: &'a NodeSeats,
+        read_from: std::sync::Mutex<Vec<u64>>,
+    }
+
+    impl RouteSeats for Counting<'_> {
+        fn members(&self) -> Vec<Vec<u8>> {
+            self.seats.members()
+        }
+
+        async fn put_entries(
+            &self,
+            member: &[u8],
+            entries: &[CellPut],
+        ) -> Result<Vec<ArrivalRecord>, String> {
+            self.seats.put_entries(member, entries).await
+        }
+
+        async fn fold_values(
+            &self,
+            member: &[u8],
+            namespace: &[u8],
+            key: &[u8; 32],
+            from: u64,
+            take: &mut CellFold<'_>,
+        ) -> Option<Folded> {
+            self.read_from.lock().expect("the reads").push(from);
+            self.seats
+                .fold_values(member, namespace, key, from, take)
+                .await
+        }
+
+        async fn close(&self, member: &[u8]) -> Option<u64> {
+            self.seats.close(member).await
+        }
+
+        async fn sync_mirror(&self, member: &[u8]) {
+            self.seats.sync_mirror(member).await
+        }
+
+        async fn mirrored(
+            &self,
+            mirror: &[u8],
+            member: &[u8],
+            cycle: u64,
+        ) -> Option<Vec<ByteCommit>> {
+            self.seats.mirrored(mirror, member, cycle).await
+        }
+
+        async fn proof(
+            &self,
+            member: &[u8],
+            namespace: &[u8],
+            key: &[u8; 32],
+            cycle: u64,
+        ) -> Option<CellCommitProof> {
+            self.seats.proof(member, namespace, key, cycle).await
+        }
+    }
+
+    /// The leader's last entries are found from the end its page states
+    /// (storage spec §6 rule 2, SoFi Amendment S45): a cell that holds
+    /// nothing costs one request, and the last three of five entries are
+    /// read without the two before them.
+    /// On the storage node's own code, on Postgres.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn the_leaders_last_entries_are_read_from_the_end_its_page_states() {
+        let (_nodes, _config, set, cell) = pinned(0x3b).await;
+        let seats = NodeSeats::new(&set).expect("seats");
+        let counting = || Counting {
+            seats: &seats,
+            read_from: std::sync::Mutex::new(Vec::new()),
+        };
+        let whole = |bytes: &[u8]| Some(bytes.to_vec());
+
+        let empty = counting();
+        assert_eq!(
+            leader_entries(&empty, &cell, 3, &whole).await,
+            Some(Vec::new()),
+            "a cell the leader holds nothing at has no last entries"
+        );
+        assert_eq!(
+            *empty.read_from.lock().expect("the reads"),
+            vec![PAST_EVERY_ENTRY],
+            "one request, from past every entry"
+        );
+
+        let leader = cell.route().leader().to_vec();
+        for n in 1u8..=5 {
+            seats
+                .put_entries(
+                    &leader,
+                    &[(
+                        cell.namespace().to_vec(),
+                        *cell.key(),
+                        vec![n; 8],
+                        Vec::new(),
+                    )],
+                )
+                .await
+                .expect("the leader takes the entry");
+        }
+        let held = counting();
+        assert_eq!(
+            leader_entries(&held, &cell, 3, &whole).await,
+            Some(vec![vec![3u8; 8], vec![4u8; 8], vec![5u8; 8]]),
+            "the last three entries, in arrival order"
+        );
+        assert_eq!(
+            *held.read_from.lock().expect("the reads"),
+            vec![PAST_EVERY_ENTRY, 3],
+            "the end, then the read from the third entry: the first two are never read"
         );
     }
 
@@ -3204,7 +3329,7 @@ mod tests {
             key: &[u8; 32],
             from: u64,
             take: &mut CellFold<'_>,
-        ) -> Option<u64> {
+        ) -> Option<Folded> {
             self.seats
                 .fold_values(member, namespace, key, from, take)
                 .await
@@ -3222,10 +3347,6 @@ mod tests {
                 .await
                 .expect("the seat takes the write");
             self.seats.close(member).await
-        }
-
-        async fn latest_cycle(&self, member: &[u8]) -> Option<u64> {
-            self.seats.latest_cycle(member).await
         }
 
         async fn sync_mirror(&self, member: &[u8]) {

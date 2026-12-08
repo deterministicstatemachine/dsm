@@ -10,8 +10,8 @@ use crate::economic::tree::ECONOMIC_SMT_HEIGHT;
 
 use super::{
     SofiWireError, CANONICAL_MAX_LEGS, MAX_CLOSURE_REFS, MAX_CORE_ENTRIES, MAX_EXERCISE_BYTES,
-    MAX_EXERCISE_RECORD_BYTES, MAX_SETTLEMENT_PREIMAGE_BYTES, ROUTE_MIN_LEGS, VAULT_STATUS_ACTIVE,
-    VAULT_STATUS_RETIRED,
+    MAX_EXERCISE_PROOF_BYTES, MAX_EXERCISE_RECORD_BYTES, MAX_SETTLEMENT_PREIMAGE_BYTES,
+    ROUTE_MIN_LEGS, VAULT_STATUS_ACTIVE, VAULT_STATUS_RETIRED,
 };
 
 /// Every v8 object ships at schema 1.
@@ -20,9 +20,11 @@ pub const SCHEMA_V1: u16 = 1;
 /// S33): `ComputedEscrowTerms`, `TranscriptOutcome`, `EquivocationProof` and
 /// `MatchStart`. Their schema 1 is retired.
 pub const SCHEMA_V2: u16 = 2;
-/// The exercise without a separately signed `C_q` and with `P` bare (SoFi
-/// Amendment S40). Its schema 2 is retired.
-pub const SCHEMA_V3: u16 = 3;
+/// The exercise's schema since it carries one proof for all its legs'
+/// records (SoFi Amendment S45). Its schema 3 (no separately signed `C_q`,
+/// `P` bare, a proof in each record; SoFi Amendment S40) is retired, as its
+/// schema 2 was.
+pub const SCHEMA_V4: u16 = 4;
 
 type D32 = [u8; 32];
 
@@ -879,6 +881,7 @@ pub struct SofiExercise {
     witnesses: Vec<Vec<u8>>,
     closure: Vec<Vec<u8>>,
     records: Vec<Vec<u8>>,
+    proof: Vec<u8>,
 }
 
 const MAX_EXERCISE_PART_BYTES: usize = MAX_SETTLEMENT_PREIMAGE_BYTES + MAX_SIGNATURE_BYTES;
@@ -896,6 +899,7 @@ impl SofiExercise {
         witnesses: Vec<Vec<u8>>,
         closure: Vec<Vec<u8>>,
         records: Vec<Vec<u8>>,
+        proof: Vec<u8>,
     ) -> Result<Self, SofiWireError> {
         for (field, bytes) in [
             ("fulfillment", &fulfillment),
@@ -922,6 +926,22 @@ impl SofiExercise {
                 });
             }
         }
+        // One proof for all the records, and none without a record.
+        if proof.is_empty() != records.is_empty() {
+            return Err(SofiWireError::Cardinality {
+                field: "proof of the records",
+                min: records.len().min(1),
+                max: records.len().min(1),
+                got: proof.len().min(1),
+            });
+        }
+        if proof.len() > MAX_EXERCISE_PROOF_BYTES {
+            return Err(SofiWireError::ObjectTooLarge {
+                field: "proof",
+                bytes: proof.len(),
+                max: MAX_EXERCISE_PROOF_BYTES,
+            });
+        }
         for (field, list) in [("witness", &witnesses), ("closure object", &closure)] {
             for bytes in list {
                 if bytes.is_empty() || bytes.len() > MAX_EXERCISE_PART_BYTES {
@@ -940,6 +960,7 @@ impl SofiExercise {
             witnesses,
             closure,
             records,
+            proof,
         };
         let total = v.encode().len();
         if total > MAX_EXERCISE_BYTES {
@@ -972,15 +993,20 @@ impl SofiExercise {
         &self.closure
     }
 
-    /// The proof record of each leg's new generation, in `P`'s leg order;
-    /// none for a close or a release.
+    /// The record of each leg's new generation, in `P`'s leg order.
     pub fn records(&self) -> &[Vec<u8>] {
         &self.records
     }
 
+    /// The one proof of every record's step (`vault_proof::ExerciseProof`):
+    /// empty exactly when the exercise carries no record.
+    pub fn proof(&self) -> &[u8] {
+        &self.proof
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        push_env_at(&mut out, class::SOFI_EXERCISE, SCHEMA_V3);
+        push_env_at(&mut out, class::SOFI_EXERCISE, SCHEMA_V4);
         push_part(&mut out, &self.fulfillment);
         push_part(&mut out, &self.precommit);
         push_part(&mut out, &self.preimage);
@@ -996,6 +1022,7 @@ impl SofiExercise {
         for r in &self.records {
             push_part(&mut out, r);
         }
+        push_part(&mut out, &self.proof);
         out
     }
 
@@ -1007,7 +1034,7 @@ impl SofiExercise {
             )));
         }
         let mut c = Cursor { b: bytes, i: 0 };
-        c.envelope(class::SOFI_EXERCISE, SCHEMA_V3)?;
+        c.envelope(class::SOFI_EXERCISE, SCHEMA_V4)?;
         let fulfillment = read_var_bytes(&mut c, MAX_EXERCISE_PART_BYTES)?;
         let precommit = read_var_bytes(&mut c, MAX_EXERCISE_PART_BYTES)?;
         let preimage = read_var_bytes(&mut c, MAX_EXERCISE_PART_BYTES)?;
@@ -1026,6 +1053,18 @@ impl SofiExercise {
         for _ in 0..k {
             records.push(read_var_bytes(&mut c, MAX_EXERCISE_RECORD_BYTES)?);
         }
+        let proof_len = c.u32()? as usize;
+        if proof_len > MAX_EXERCISE_PROOF_BYTES {
+            return Err(DecodeError::Invalid(format!(
+                "a proof of {proof_len} bytes exceeds {MAX_EXERCISE_PROOF_BYTES}"
+            )));
+        }
+        let proof = c.take(proof_len)?.to_vec();
+        if proof.is_empty() != records.is_empty() {
+            return Err(DecodeError::Invalid(
+                "an exercise carries one proof with its records and none without".into(),
+            ));
+        }
         let v = Self {
             fulfillment,
             precommit,
@@ -1033,6 +1072,7 @@ impl SofiExercise {
             witnesses,
             closure,
             records,
+            proof,
         };
         finish(&c, v)
     }

@@ -62,6 +62,13 @@ thread_local! {
     pub(super) static FORGE: std::cell::RefCell<Option<Forgery>> = const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The child and the slot of its statement the next vault step this thread aggregates says it extends, whatever
+    /// chain is there: what a prover that lies about its parent hints.
+    pub(super) static EXTENDS: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+}
+
 /// The `hint_witness` streams of a run: each a name and its entries, in the order the guest pops them.
 #[derive(Default)]
 pub(super) struct Hints(pub(super) Vec<(String, Vec<Vec<F128>>)>);

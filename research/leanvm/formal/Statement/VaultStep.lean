@@ -107,17 +107,25 @@ structure VaultChain where
   opDigest : List UInt8
   parent : List UInt8
 
-/-- The cells a statement absorbs for its vault chain, `16` (`VAULT_CELLS`): each 32-byte field's two
-cells, the generation's 16 digits `d_k` as `Σ d_k g^(4k)`, the marker `1`, then the op digest's two
-cells and the parent commitment's two; zeros without a chain (`vault_cells`,
-`crates/aggregation/src/statement.rs`). -/
-def vaultCells : Option VaultChain → List E
-  | none => List.replicate 16 0
-  | some v =>
-    cells32 v.vaultId ++ cells32 v.rFirst ++ cells32 v.rLast ++ cells32 v.externalCommitment ++
-      cells32 v.attemptKey ++
-      [((List.range 16).map fun k ↦ intCell (v.generation / 16 ^ k % 16) * gpow (4 * k)).sum, intCell 1] ++
-      cells32 v.opDigest ++ cells32 v.parent
+/-- The vault chains one statement carries, and the vault steps one node proves: a route's legs
+(`VAULT_SLOTS`, `crates/claims/src/lib.rs`). -/
+def vaultSlots : ℕ := 2
+
+/-- One chain's cells, `16` (`VAULT_CELLS`): each 32-byte field's two cells, the generation's 16
+digits `d_k` as `Σ d_k g^(4k)`, the marker `1`, then the op digest's two cells and the parent
+commitment's two (`chain_cells`, `crates/aggregation/src/statement.rs`). -/
+def chainCells (v : VaultChain) : List E :=
+  cells32 v.vaultId ++ cells32 v.rFirst ++ cells32 v.rLast ++ cells32 v.externalCommitment ++
+    cells32 v.attemptKey ++
+    [((List.range 16).map fun k ↦ intCell (v.generation / 16 ^ k % 16) * gpow (4 * k)).sum, intCell 1] ++
+    cells32 v.opDigest ++ cells32 v.parent
+
+/-- The cells a statement absorbs for its vault chains, `16` for each of its `vaultSlots` slots: each
+chain's cells, in the order of the node's steps, then zeros for the slots past the last chain
+(`vault_cells`, `crates/aggregation/src/statement.rs`). -/
+def vaultCells (chains : List VaultChain) : List E :=
+  let held := (chains.take vaultSlots).flatMap chainCells
+  held ++ List.replicate (16 * vaultSlots - held.length) 0
 
 /-! ## The step's witness and its hints -/
 

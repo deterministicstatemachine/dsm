@@ -1023,12 +1023,13 @@ fn every_class() -> Vec<Shown> {
             vec![policy_fulfillment.encode()],
             vec![],
             vec![],
+            vec![],
         ),
         "exercise",
     );
     all.push(shown(
         class::SOFI_EXERCISE,
-        crate::sofi::wire::objects::SCHEMA_V3,
+        crate::sofi::wire::objects::SCHEMA_V4,
         exercise.encode(),
         Read::Parsed(|b| Ok(SofiExercise::decode(b).map_err(text)?.encode())),
     ));

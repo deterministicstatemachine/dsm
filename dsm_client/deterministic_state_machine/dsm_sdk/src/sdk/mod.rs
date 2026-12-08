@@ -75,6 +75,7 @@ pub mod sofi_sdk;
 pub mod tls_transport_sdk;
 pub mod token_sdk;
 pub mod token_state;
+pub(crate) mod value_parts;
 pub mod vault_proof_io;
 // Storage-node clients
 pub mod device_directory;

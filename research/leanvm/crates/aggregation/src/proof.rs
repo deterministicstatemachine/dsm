@@ -39,9 +39,12 @@ pub(super) fn decode(bytes: &[u8]) -> Option<(Vec<F128>, &[u8])> {
     Some((point, proof))
 }
 
-/// Whether each list is strictly sorted, so that no claim counts twice.
+/// Whether each list is strictly sorted, so that no claim counts twice, and the vault chains are no more than a
+/// statement has slots for, so that every chain listed is one the statement states.
 pub(super) fn is_sorted(claims: &AggregateClaims) -> bool {
-    claims.lean_xmss.windows(2).all(|w| w[0] < w[1]) && claims.lean_sphincs.windows(2).all(|w| w[0] < w[1])
+    claims.lean_xmss.windows(2).all(|w| w[0] < w[1])
+        && claims.lean_sphincs.windows(2).all(|w| w[0] < w[1])
+        && claims.vaults.len() <= claims::VAULT_SLOTS
 }
 
 impl AggregateProof {
@@ -69,14 +72,15 @@ impl AggregateProof {
 
     /// The commitment of this proof with `claims`: the digest of the statement it is verified against, over the
     /// claims and the deferred claim this proof carries. What a vault step that extends this proof publishes as its
-    /// chain's `parent` ([`claims::VaultChain`]), computed there from the same two inputs.
+    /// chain's `parent` ([`claims::VaultChain`]), computed there from the same two inputs. Of claims this proof
+    /// verifies against ([`Self::verify`]): the commitment of any other claims is of no proof.
     pub fn commitment(&self, claims: &AggregateClaims) -> [u8; 32] {
         let defer = DeferredClaim::recompute(self.bytecode_point.clone(), self.matrix_point.clone());
         digest_bytes(&statement_digest(claims, &defer))
     }
 
-    /// Whether this proves `claims`: the lists are sorted, the deferred claim holds, and the stark
-    /// proof is valid.
+    /// Whether this proves `claims`: the lists are sorted, the vault chains fit the statement, the deferred claim
+    /// holds, and the stark proof is valid.
     pub fn verify(&self, claims: &AggregateClaims) -> bool {
         // The cheap check first: the rest evaluates the bytecode at a point the sender chose.
         if !is_sorted(claims) {

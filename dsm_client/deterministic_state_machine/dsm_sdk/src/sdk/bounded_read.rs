@@ -377,6 +377,9 @@ mod tests {
             values: vec![vec![0x76]; 3],
             records: vec![proto::ArrivalRecordV1::default(); 2],
             next: 0,
+            closed_cycle: 0,
+            committed_index: 0,
+            last_index: 0,
         };
         let counts = element_counts(&cell.encode_to_vec()).expect("counts");
         assert_eq!(counts.into_iter().collect::<Vec<_>>(), vec![(1, 3), (2, 2)]);
@@ -409,6 +412,9 @@ mod tests {
             values: vec![vec![0x76; 10]],
             records: Vec::new(),
             next: 0,
+            closed_cycle: 0,
+            committed_index: 0,
+            last_index: 0,
         }
         .encode_to_vec();
         cut.truncate(5);
@@ -445,6 +451,9 @@ mod tests {
             values: vec![Vec::new(); 400],
             records: Vec::new(),
             next: 0,
+            closed_cycle: 0,
+            committed_index: 0,
+            last_index: 0,
         }
         .encode_to_vec();
         assert!(empties.len() <= BUDGET.bytes);
@@ -456,6 +465,9 @@ mod tests {
             values: vec![vec![0x76; 98]; 8],
             records: Vec::new(),
             next: 0,
+            closed_cycle: 0,
+            committed_index: 0,
+            last_index: 0,
         }
         .encode_to_vec();
         assert!(carried.len() <= BUDGET.bytes);

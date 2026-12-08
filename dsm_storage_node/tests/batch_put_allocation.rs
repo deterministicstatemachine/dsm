@@ -59,6 +59,7 @@ fn batch(entries: u64) -> Vec<u8> {
                     key,
                     value: b"v".to_vec(),
                     owner_proof: Vec::new(),
+                    parts: Vec::new(),
                 }
             })
             .collect(),

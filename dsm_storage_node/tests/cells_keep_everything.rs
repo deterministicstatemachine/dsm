@@ -129,6 +129,7 @@ async fn put_batch(app: &Router, entries: Vec<(Vec<u8>, [u8; 32], Vec<u8>)>) -> 
                 key: key.to_vec(),
                 value,
                 owner_proof: Vec::new(),
+                parts: Vec::new(),
             })
             .collect(),
     };
@@ -530,4 +531,175 @@ async fn a_cell_is_read_a_page_at_a_time() {
             "{query}"
         );
     }
+}
+
+/// One put of a batch whose value is given in parts.
+async fn put_in_parts(
+    app: &Router,
+    key: [u8; 32],
+    value: Vec<u8>,
+    parts: Vec<dsm::types::proto::CellValuePartV1>,
+) -> (StatusCode, Vec<u8>) {
+    let batch = dsm::types::proto::CellPutsV1 {
+        entries: vec![dsm::types::proto::CellPutV1 {
+            namespace: NS.as_bytes().to_vec(),
+            key: key.to_vec(),
+            value,
+            owner_proof: Vec::new(),
+            parts,
+        }],
+    };
+    common::call(app, "POST", "/api/v2/cells", &[], batch.encode_to_vec()).await
+}
+
+fn sent(bytes: &[u8]) -> dsm::types::proto::CellValuePartV1 {
+    dsm::types::proto::CellValuePartV1 {
+        bytes: bytes.to_vec(),
+        held: Vec::new(),
+    }
+}
+
+fn named(addr: [u8; 32]) -> dsm::types::proto::CellValuePartV1 {
+    dsm::types::proto::CellValuePartV1 {
+        bytes: Vec::new(),
+        held: addr.to_vec(),
+    }
+}
+
+/// A value in parts (storage spec §6 rule 8): the member keeps the parts'
+/// bytes one after another, and its arrival record and every get are those
+/// of that value sent whole.
+#[tokio::test]
+async fn a_value_put_in_parts_is_kept_as_the_value_sent_whole() {
+    let app = member("cells_a_value_put_in_parts").await;
+    let shared = vec![0x5a; 9000];
+    let addr = held(&app, &shared).await;
+    let raw_key = [0x81u8; 32];
+    let whole: Vec<u8> = [b"head".as_slice(), &shared, b"tail"].concat();
+
+    let (status, body) = put_in_parts(
+        &app,
+        raw_key,
+        Vec::new(),
+        vec![sent(b"head"), named(addr), sent(b"tail")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let records = dsm::types::proto::ArrivalRecordsV1::decode(body.as_slice()).expect("records");
+    let record = dsm::storage_cell::ArrivalRecord::from_proto(&records.records[0]).expect("record");
+    let replay = dsm::storage_cell::replay(NS.as_bytes(), &raw_key, std::slice::from_ref(&whole));
+    assert_eq!(
+        (record.index, record.running_hash),
+        replay[0],
+        "the record is the one of the value sent whole"
+    );
+
+    let (status, values) = get(&app, &key(0x81)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(values, vec![whole], "the cell holds the whole value");
+}
+
+/// A part the member does not hold is a `424` with nothing kept, and the
+/// same write is taken once the member holds the object. A put that gives
+/// both a value and parts, or a part that is both or neither, is refused.
+#[tokio::test]
+async fn a_part_the_member_does_not_hold_keeps_nothing_and_answers_424() {
+    let app = member("cells_a_part_not_held").await;
+    let shared = vec![0x33; 5000];
+    let addr = dsm::storage_object::immutable_addr(
+        dsm::crypto::domain::TaggedHashDomain::try_new(NS.as_bytes()).expect("namespace"),
+        &shared,
+    );
+    let raw_key = [0x82u8; 32];
+    let parts = vec![sent(b"a"), named(addr)];
+
+    let (status, _) = put_in_parts(&app, raw_key, Vec::new(), parts.clone()).await;
+    assert_eq!(status, StatusCode::FAILED_DEPENDENCY);
+    let (_, values) = get(&app, &key(0x82)).await;
+    assert!(values.is_empty(), "nothing of the batch is kept");
+
+    assert_eq!(held(&app, &shared).await, addr);
+    let (status, _) = put_in_parts(&app, raw_key, Vec::new(), parts.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, values) = get(&app, &key(0x82)).await;
+    assert_eq!(values, vec![[b"a".as_slice(), &shared].concat()]);
+
+    let (status, _) = put_in_parts(&app, raw_key, b"value".to_vec(), parts).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "a value and parts");
+    let both = dsm::types::proto::CellValuePartV1 {
+        bytes: b"b".to_vec(),
+        held: addr.to_vec(),
+    };
+    let (status, _) = put_in_parts(&app, raw_key, Vec::new(), vec![both]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "a part that is both");
+    let neither = dsm::types::proto::CellValuePartV1 {
+        bytes: Vec::new(),
+        held: Vec::new(),
+    };
+    let (status, _) = put_in_parts(&app, raw_key, Vec::new(), vec![neither]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "a part that is neither");
+    let (_, values) = get(&app, &key(0x82)).await;
+    assert_eq!(values.len(), 1, "a refused put keeps nothing");
+}
+
+/// What a page states of where its cell ends: the member's latest closed
+/// cycle, the cell's last entry it commits and the last entry held.
+async fn ends(app: &Router, key: &str, query: &str) -> (usize, u64, u64, u64) {
+    let (status, body) = common::call(
+        app,
+        "GET",
+        &format!("/api/v2/cell/{key}{query}"),
+        &[("x-namespace", NS)],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let page = dsm::types::proto::CellValuesV1::decode(body.as_slice()).expect("CellValuesV1");
+    (
+        page.values.len(),
+        page.closed_cycle,
+        page.committed_index,
+        page.last_index,
+    )
+}
+
+/// A page states where its cell ends (storage spec §6 rule 2): nothing
+/// closed and nothing committed before the first close; after a close, the
+/// cycle and the last entry it commits; an entry that arrives after it is
+/// held and not yet committed; and a page read from past the last entry is
+/// empty and states the same.
+#[tokio::test]
+async fn a_page_states_where_its_cell_ends() {
+    let app = member("cells_a_page_states_where_its_cell_ends").await;
+    let k = key(0x83);
+    assert_eq!(ends(&app, &k, "").await, (0, 0, 0, 0), "an empty cell");
+
+    for value in [b"one".as_slice(), b"two"] {
+        assert_eq!(put(&app, Some(NS), &k, value).await, StatusCode::OK);
+    }
+    assert_eq!(ends(&app, &k, "").await, (2, 0, 0, 2), "held, none closed");
+
+    let (status, _) = common::call(&app, "POST", "/api/v2/bytecommit/close", &[], Vec::new()).await;
+    assert!(status.is_success(), "the cycle closes: {status}");
+    assert_eq!(
+        ends(&app, &k, "").await,
+        (2, 1, 2, 2),
+        "closed and committed"
+    );
+
+    assert_eq!(put(&app, Some(NS), &k, b"three").await, StatusCode::OK);
+    assert_eq!(
+        ends(&app, &k, "").await,
+        (3, 1, 2, 3),
+        "one entry past the committed one"
+    );
+    assert_eq!(
+        ends(&app, &k, "?from=9").await,
+        (0, 1, 2, 3),
+        "a page from past the last entry states the same"
+    );
+
+    // Another cell of the same member: the cycle is the member's, the
+    // indexes the cell's own.
+    assert_eq!(ends(&app, &key(0x84), "").await, (0, 1, 0, 0));
 }

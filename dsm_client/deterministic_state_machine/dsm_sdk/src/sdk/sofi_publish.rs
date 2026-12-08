@@ -89,6 +89,11 @@ pub async fn publish(set: &StorageSet, object: &Publication<'_>) -> Result<Publi
         return Ok(published);
     }
     let (addr, took) = put_immutable(set, object.namespace(), &bytes).await?;
+    // A cell value that holds this object names it and does not send its
+    // bytes again; a member that did not take it is given it then.
+    if took > 0 {
+        crate::sdk::value_parts::remember(object.namespace(), &bytes);
+    }
     // Each locator is an index of its own: the appends go at once, and are
     // reported in the order the object names its locators.
     let addr_ref = &addr;

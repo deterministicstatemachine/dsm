@@ -46,6 +46,10 @@ use crate::crypto::domain::TaggedHashDomain;
 /// a longer answer before holding it.
 pub const MAX_IMMUTABLE_PAYLOAD_BYTES: usize = 1024 * 1024;
 
+/// The most parts one cell value is put in (storage spec §6, a value in
+/// parts): a member refuses a put that names more.
+pub const MAX_CELL_VALUE_PARTS: usize = 16;
+
 /// The most entries one index read answers with (§7): a member pages the
 /// addresses under a locator, in append order, this many at a time.
 pub const MAX_INDEX_PAGE: usize = 256;

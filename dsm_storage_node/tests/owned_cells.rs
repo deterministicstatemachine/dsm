@@ -56,6 +56,7 @@ async fn put_one(
             key: key.to_vec(),
             value: value.to_vec(),
             owner_proof: proof.to_vec(),
+            parts: Vec::new(),
         }],
     };
     let req = ok(

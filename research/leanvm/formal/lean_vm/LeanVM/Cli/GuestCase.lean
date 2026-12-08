@@ -94,7 +94,7 @@ def statementR : R NodeStatement := do
   let matrix ← matrixR
   -- Research build: these nodes prove no vault step.
   expect "vault"; expect "none"
-  return ⟨⟨xmss, sphincs, da⟩, defer, matrix, none⟩
+  return ⟨⟨xmss, sphincs, da⟩, defer, matrix, []⟩
 
 def childR : R Child := do
   expect "child"
@@ -197,7 +197,7 @@ def caseR : R Case := do
     return (n, ← many (many eR))
   expect "end"
   return ⟨name, seed, logMemory, publicInput, statement,
-    ⟨children, xmss, sphincs, da, hints, none⟩, streams⟩
+    ⟨children, xmss, sphincs, da, hints, []⟩, streams⟩
 
 def readCase (path : System.FilePath) : IO Case := do
   let text ← IO.FS.readFile path
