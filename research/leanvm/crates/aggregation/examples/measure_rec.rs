@@ -9,6 +9,8 @@
 //! - `one` to `five`: the same with that many children (`one` is the step with its parent's proof alone, today's
 //!   per-trade node); `leaf`: a first step, which verifies no proof. What a child costs, in cycles and in memory, is
 //!   the difference between these.
+//! - `route`: a two-hop trade's one node: a step in each of two vaults, each extending its own vault's proof (two
+//!   children, each a step that extended a first step).
 //! - `fold`: a node that verifies one child of its own kind and does nothing else: it passes on the one value its
 //!   statement carries (a data root; this program has no smaller state to pass). The child is itself such a node
 //!   over such a node. The fixed cost a chain fold pays before its own work.
@@ -115,17 +117,14 @@ fn step_of(f: &Fixture) -> VaultStep {
     }
 }
 
-/// One node: `children` verified in the run, and `step` proven in it.
-fn node(
-    children: &[Node],
-    step: Option<&VaultStep>,
-) -> Result<(AggregateClaims, AggregateProof, Stats), AggregateError> {
-    aggregate_with_vault::<StableProver>(children, vec![], vec![], None, OutputClaims::All, 1, step)
+/// One node: `children` verified in the run, and `steps` proven in it.
+fn node(children: &[Node], steps: &[VaultStep]) -> Result<(AggregateClaims, AggregateProof, Stats), AggregateError> {
+    aggregate_with_vault::<StableProver>(children, vec![], vec![], None, OutputClaims::All, 1, steps)
 }
 
 /// A node made for a child: it must prove and verify. Its size goes to standard error.
-fn child(what: &str, children: &[Node], step: Option<&VaultStep>) -> Node {
-    let (claims, proof, stats) = node(children, step).unwrap_or_else(|e| panic!("{what}: {e}"));
+fn child(what: &str, children: &[Node], steps: &[VaultStep]) -> Node {
+    let (claims, proof, stats) = node(children, steps).unwrap_or_else(|e| panic!("{what}: {e}"));
     assert!(proof.verify(&claims), "{what} does not verify");
     eprintln!(
         "child {what}: children={} cycles={} rows={:?} committed={} proof_bytes={}",
@@ -146,7 +145,7 @@ fn other_vaults(n: usize) -> Vec<Node> {
             child(
                 &format!("first step of vault {seed}"),
                 &[],
-                Some(&step_of(&chain(seed, 1)[0])),
+                &[step_of(&chain(seed, 1)[0])],
             )
         })
         .collect()
@@ -158,7 +157,7 @@ fn data_leaf() -> Node {
         std::array::from_fn(|i| (i as u128 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835));
     let matrix = lean_da::BlobMatrix::build(&[blob]).expect("one blob");
     let (claims, proof, stats) =
-        aggregate_with_vault::<StableProver>(&[], vec![], vec![], Some(&matrix), OutputClaims::All, 1, None)
+        aggregate_with_vault::<StableProver>(&[], vec![], vec![], Some(&matrix), OutputClaims::All, 1, &[])
             .expect("the data leaf");
     assert!(proof.verify(&claims), "the data leaf does not verify");
     eprintln!(
@@ -185,31 +184,40 @@ fn children_of(which: &str) -> Vec<Node> {
         (_, Some(0)) => vec![],
         (_, Some(n)) => {
             let others: Vec<Node> = other_vaults(n - 1);
-            let first = child("step 0", &[], Some(&step_of(&steps[0])));
+            let first = child("step 0", &[], &[step_of(&steps[0])]);
             let mut below = vec![first];
             below.extend(others.iter().cloned());
             // The parent: a step with as many children of its own, the kind of node the measured one is.
-            let parent = child(&format!("step 1 with {n} children"), &below, Some(&step_of(&steps[1])));
+            let parent = child(&format!("step 1 with {n} children"), &below, &[step_of(&steps[1])]);
             let mut all = vec![parent];
             all.extend(others);
             all
         }
         ("fold", _) => {
             let leaf = data_leaf();
-            let first = child("fold over the data leaf", &[leaf], None);
-            vec![child("fold over a fold", &[first], None)]
+            let first = child("fold over the data leaf", &[leaf], &[]);
+            vec![child("fold over a fold", &[first], &[])]
         }
+        ("route", _) => [VAULT, OTHERS[0]]
+            .into_iter()
+            .map(|vault| {
+                let steps = chain(vault, 3);
+                let first = child(&format!("vault {vault} step 0"), &[], &[step_of(&steps[0])]);
+                child(&format!("vault {vault} step 1"), &[first], &[step_of(&steps[1])])
+            })
+            .collect(),
         (other, _) => panic!("no children for `{other}`"),
     }
 }
 
-/// The step the measured node of `which` proves, if it proves one.
-fn step_for(which: &str) -> Option<VaultStep> {
+/// The steps the measured node of `which` proves, if it proves any.
+fn steps_for(which: &str) -> Vec<VaultStep> {
     let steps = chain(VAULT, 3);
-    match count_of(which) {
-        Some(0) => Some(step_of(&steps[0])),
-        Some(_) => Some(step_of(&steps[2])),
-        None => None,
+    match (which, count_of(which)) {
+        (_, Some(0)) => vec![step_of(&steps[0])],
+        (_, Some(_)) => vec![step_of(&steps[2])],
+        ("route", None) => vec![step_of(&steps[2]), step_of(&chain(OTHERS[0], 3)[2])],
+        (_, None) => vec![],
     }
 }
 
@@ -256,11 +264,11 @@ fn measure(which: &str, runs: usize, threads: usize, file: Option<&str>) {
     let children = children_for(which, file);
     assert_eq!(
         Some(children.len()),
-        count_of(which).or(Some(1)),
+        count_of(which).or(Some(if which == "route" { 2 } else { 1 })),
         "the children are not those of `{which}`"
     );
     let children_ms = t.elapsed().as_secs_f64() * 1e3;
-    let step = step_for(which);
+    let steps = steps_for(which);
     let t = Instant::now();
     StableProver::init();
     let code = aggregation::unified_guest().prog.len();
@@ -277,7 +285,7 @@ fn measure(which: &str, runs: usize, threads: usize, file: Option<&str>) {
     for run in 0..runs {
         prep_ms();
         let t = Instant::now();
-        let (claims, proof, stats) = node(&children, step.as_ref()).expect("proves");
+        let (claims, proof, stats) = node(&children, &steps).expect("proves");
         let prove_ms = t.elapsed().as_secs_f64() * 1e3;
         let prep = prep_ms();
         let t = Instant::now();
@@ -297,8 +305,8 @@ fn measure(which: &str, runs: usize, threads: usize, file: Option<&str>) {
 }
 
 /// A node that must not prove: what refused it.
-fn refused(what: &str, children: &[Node], step: Option<&VaultStep>) {
-    match node(children, step) {
+fn refused(what: &str, children: &[Node], steps: &[VaultStep]) {
+    match node(children, steps) {
         Ok(_) => panic!("{what}: a node proved"),
         Err(e) => println!("REFUSED {what}: {e}"),
     }
@@ -316,21 +324,21 @@ fn check() {
     StableProver::init();
     for which in ["six", "fold"] {
         let children = children_of(which);
-        let step = step_for(which);
-        let (claims, proof, _) = node(&children, step.as_ref()).expect("the honest node proves");
+        let steps = steps_for(which);
+        let (claims, proof, _) = node(&children, &steps).expect("the honest node proves");
         assert!(proof.verify(&claims), "the honest node does not verify");
         println!("PROVED {which}: {} children, verifies", children.len());
         // A child offered with a statement its proof was not made for.
         let at = children.len() - 1;
         let mut unbound = children.clone();
         match which {
-            "six" => unbound[at].0.vault.as_mut().expect("a chain").op_digest[0] ^= 1,
+            "six" => unbound[at].0.vaults[0].op_digest[0] ^= 1,
             _ => unbound[at].0.da_commitment.as_mut().expect("a root")[0] ^= 1,
         }
         refused(
             &format!("{which}: child {at} with a statement that is not its proof's"),
             &unbound,
-            step.as_ref(),
+            &steps,
         );
         // A child whose proof was altered.
         match altered(&children[at].1) {
@@ -338,11 +346,7 @@ fn check() {
             Some(bad) => {
                 let mut forged = children.clone();
                 forged[at].1 = bad;
-                refused(
-                    &format!("{which}: child {at} with an altered proof"),
-                    &forged,
-                    step.as_ref(),
-                );
+                refused(&format!("{which}: child {at} with an altered proof"), &forged, &steps);
             }
         }
     }
@@ -364,7 +368,7 @@ fn main() {
             std::io::stdout().write_all(&out).expect("standard output");
         }
         "check" => check(),
-        which if which == "fold" || count_of(which).is_some() => {
+        which if which == "fold" || which == "route" || count_of(which).is_some() => {
             let runs: usize = args.next().map_or(3, |n| n.parse().expect("a run count"));
             let threads: usize = args.next().map_or(0, |n| n.parse().expect("a thread count"));
             let file = args.next();

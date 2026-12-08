@@ -53,6 +53,8 @@ const MAX_NAMESPACE_BYTES: usize = 128;
 const MAX_CELL_VALUE_BYTES: usize = dsm::route_chain::MAX_ENTRY_BYTES;
 /// Keys one batch put may take in one transaction. A position is two.
 const MAX_BATCH_ENTRIES: usize = 16;
+/// Parts one value may be put in ([`entry_value`]).
+const MAX_VALUE_PARTS: usize = dsm::storage_object::MAX_CELL_VALUE_PARTS;
 /// [`dsm::storage_object::MAX_INDEX_PAGE`], as the query's integer.
 const MAX_INDEX_PAGE: i64 = dsm::storage_object::MAX_INDEX_PAGE as i64;
 
@@ -229,6 +231,60 @@ pub fn decode_batch(body: &[u8]) -> Result<dsm::types::proto::CellPutsV1, Status
     })
 }
 
+/// The value a batch entry puts: `value` as sent, or, sent in parts, the
+/// parts' bytes one after another (storage spec §6). A part names its bytes
+/// by the address of an immutable object this member holds, so a writer
+/// sends bytes that several values share once, and the members copy the
+/// object to one another. The address is the object's own, so the bytes are
+/// exactly the ones the writer named, and the value kept is the value it
+/// would have sent whole: everything after this reads that value alone. A
+/// part this member does not hold is a `424` with nothing kept; the writer
+/// puts the object here and writes again.
+async fn entry_value(
+    state: &AppState,
+    value: Vec<u8>,
+    parts: Vec<dsm::types::proto::CellValuePartV1>,
+) -> Result<Vec<u8>, StatusCode> {
+    if parts.is_empty() {
+        return Ok(value);
+    }
+    if !value.is_empty() || parts.len() > MAX_VALUE_PARTS {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut whole = Vec::new();
+    for part in parts {
+        // Exactly one of the two: bytes sent here, or an object named.
+        if part.bytes.is_empty() == part.held.is_empty() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let bytes = if part.held.is_empty() {
+            part.bytes
+        } else {
+            let addr: [u8; 32] = part.held.as_slice().try_into().map_err(|e| {
+                log::info!("cells put: a held part's address is not 32 bytes: {e}");
+                StatusCode::BAD_REQUEST
+            })?;
+            let addr_b32 = text_id::encode_base32_crockford(&addr);
+            match crate::db::get_immutable_object(&state.db_pool, &addr_b32).await {
+                Ok(Some((_, payload))) => payload,
+                Ok(None) => {
+                    log::info!("cells put: the part at {addr_b32} is not held here");
+                    return Err(StatusCode::FAILED_DEPENDENCY);
+                }
+                Err(e) => {
+                    log::error!("cells put: reading the part at {addr_b32} failed: {e}");
+                    return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                }
+            }
+        };
+        if whole.len() + bytes.len() > MAX_CELL_VALUE_BYTES {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        whole.extend_from_slice(&bytes);
+    }
+    Ok(whole)
+}
+
 /// Keep every entry's body at its key, after anything already there, in ONE
 /// local transaction: all of them or none of them. The shape of each entry
 /// is checked before anything is written, so a malformed batch is a `400`
@@ -239,11 +295,17 @@ async fn put_cells(
 ) -> Result<Response, StatusCode> {
     let batch = decode_batch(body.as_ref())?;
     let mut entries = Vec::with_capacity(batch.entries.len());
-    for entry in batch.entries {
-        if entry.value.is_empty() {
+    for mut entry in batch.entries {
+        let value = entry_value(
+            &state,
+            std::mem::take(&mut entry.value),
+            std::mem::take(&mut entry.parts),
+        )
+        .await?;
+        if value.is_empty() {
             return Err(StatusCode::BAD_REQUEST);
         }
-        if entry.value.len() > MAX_CELL_VALUE_BYTES {
+        if value.len() > MAX_CELL_VALUE_BYTES {
             return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }
         let key: [u8; 32] = entry.key.as_slice().try_into().map_err(|e| {
@@ -251,8 +313,8 @@ async fn put_cells(
             StatusCode::BAD_REQUEST
         })?;
         let ns = namespace_bytes(entry.namespace)?;
-        admit(&ns, &key, &entry.value, &entry.owner_proof)?;
-        entries.push((ns, entry.key, entry.value));
+        admit(&ns, &key, &value, &entry.owner_proof)?;
+        entries.push((ns, entry.key, value));
     }
     let written = crate::db::put_cells(&state.db_pool, &entries, &admit_append)
         .await
@@ -316,10 +378,24 @@ async fn get_cell(
             log::error!("cell get: DB read failed: {e}");
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
+    // Where the cell ends go with the page, so a reader asks for none of it
+    // in a request of its own (storage spec §6): the cycle of this member's
+    // latest ByteCommit, the cell's last entry it commits, and the cell's
+    // last entry.
+    let (closed_cycle, committed_index, last_index) =
+        crate::db::cell_ends(&state.db_pool, &ns, &key)
+            .await
+            .map_err(|e| {
+                log::error!("cell get: where the cell ends was not read: {e}");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
     let mut page = dsm::types::proto::CellValuesV1 {
         values: Vec::with_capacity(held.entries.len()),
         records: Vec::with_capacity(held.entries.len()),
         next: held.next,
+        closed_cycle,
+        committed_index,
+        last_index,
     };
     for (value, index, running_hash) in held.entries {
         page.values.push(value);

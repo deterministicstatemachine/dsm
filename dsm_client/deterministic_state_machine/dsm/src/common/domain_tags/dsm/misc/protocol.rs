@@ -58,6 +58,12 @@ pub const TAG_DSM_VAULT_STATE_ANCHOR_V3: TaggedHashDomain<'static> =
 /// Req 15.2's idempotence meaningful rather than accidental.
 pub const TAG_DSM_STORAGE_OBJECT: TaggedHashDomain<'static> =
     crate::tagged_domain!(b"DSM/storage-object");
+/// The namespace of a part of a cell value put in the immutable store ahead
+/// of the cell writes that carry it (storage spec §6, a value in parts): a
+/// writer puts the bytes once, the members copy them to one another, and
+/// each write of a value that holds those bytes names them by address.
+pub const TAG_DSM_STORAGE_CELL_VALUE_PART_V1: TaggedHashDomain<'static> =
+    crate::tagged_domain!(b"DSM/storage/cell-value-part/v1");
 /// Keyed-cell entry digest `d_i = H_dom(tag, v_i)` (storage spec §14,
 /// keyed-cell commitment formats).
 pub const TAG_DSM_STORAGE_CELL_ENTRY_V1: TaggedHashDomain<'static> =

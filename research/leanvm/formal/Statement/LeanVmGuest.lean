@@ -101,8 +101,9 @@ structure NodeStatement where
   deferredClaim : DeferredBytecodeClaim
   /-- Research build: the claim on Flock's BLAKE3 matrices it defers to its parent. -/
   matrixClaim : DeferredMatrixClaim
-  /-- Research build: the vault chain its step extends, if it proves one (`AggregateClaims::vault`). -/
-  vault : Option Vault.VaultChain
+  /-- Research build: the vault chain each of its steps extends, in the steps' order: none for a node
+  without a vault step, at most `Vault.vaultSlots` (`AggregateClaims::vaults`). -/
+  vaults : List Vault.VaultChain
 
 /-! ## The statement's digest
 
@@ -146,14 +147,14 @@ def daClaimDigest (claim : DaClaim) : Digest :=
 def zeroDigest : Digest := Vector.replicate 4 0
 
 /-- The bytes `statementDigest seed statement` hashes: the seed, the leanXMSS and leanSPHINCS
-claims' digests, the DA digest, the vault chain's cells (research build), then the deferred
+claims' digests, the DA digest, the vault chains' cells (research build), then the deferred
 claims' cells, the bytecode's then the matrices', each cell as its two lanes. Each list's digest
 binds its length through Keccak's padding. -/
 def statementPreimage (seed : Digest) (statement : NodeStatement) : List UInt8 :=
   digestBytes seed ++ digestBytes (claimListDigest xmssPublicKeyBytes statement.claims.xmss) ++
     digestBytes (claimListDigest Sphincs.PublicKey.toBytes statement.claims.sphincs) ++
     digestBytes statement.claims.daDigest ++
-    (Vault.vaultCells statement.vault).flatMap E.toBytes ++
+    (Vault.vaultCells statement.vaults).flatMap E.toBytes ++
     (statement.deferredClaim.cells ++ statement.matrixClaim.cells).flatMap E.toBytes
 
 /-- **The statement's digest under `seed`**, a node's public input (`statement_digest`,
@@ -208,8 +209,9 @@ structure NodeWitness where
   daMatrix : Option (DaClaim × Da.MatrixWitness)
   /-- The prover's part of the batching of the children's deferred claims. -/
   batchingHints : BatchingHints
-  /-- Research build: the vault step the node proves, if any (`aggregate_with_vault`'s `vault`). -/
-  vault : Option Vault.StepWitness
+  /-- Research build: the vault steps the node proves, a route's one step in each of its vaults, at
+  most `Vault.vaultSlots` (`aggregate_with_vault`'s `vault`). -/
+  vault : List Vault.StepWitness
 
 /-- The deferred claim has the shape of the bytecode `bytecode`: a point of `log₂` of its length
 (`bytecode_vars`, `crates/aggregation/src/deferred.rs`; `BYTECODE_VARS`, `lean_ethereum.py`). -/

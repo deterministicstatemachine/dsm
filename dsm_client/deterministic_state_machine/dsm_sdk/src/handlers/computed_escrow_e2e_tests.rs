@@ -938,8 +938,12 @@ async fn a_release_naming_another_cell_than_the_match_cell_holds_no_key() {
         Ok(_) => panic!("B's release naming another cell was proven"),
     }
     // Without its record the exercise is no exercise: it names no key.
-    let unproven = dsm::sofi::exercise::exercise_from_objects(&objects, &evidence, Vec::new())
-        .expect("the exercise's bytes");
+    let unproven = dsm::sofi::exercise::exercise_from_objects(
+        &objects,
+        &evidence,
+        dsm::sofi::vault_proof::LegRecords::default(),
+    )
+    .expect("the exercise's bytes");
     assert!(
         dsm::sofi::exercise::recognize_exercise(&unproven.encode()).is_none(),
         "an exercise carrying no record of its leg is recognized"

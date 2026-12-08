@@ -5047,6 +5047,19 @@ message CellValuesV1 {
   // The arrival index the next page starts at; 0 when this page reaches the
   // last entry the member holds.
   uint64 next = 3;
+  // The cycle of the member's latest ByteCommit when it read the page (storage
+  // spec §14); 0 when it has closed none. Only the number: a reader takes the
+  // ByteCommit itself from a mirror.
+  uint64 closed_cycle = 4;
+  // The arrival index of the cell's last entry that ByteCommit commits; 0
+  // when it commits none. Only the number: a reader takes the entry from the
+  // member's proof under that ByteCommit.
+  uint64 committed_index = 5;
+  // The arrival index of the last entry the member holds at the cell when it
+  // read the page; 0 when it holds none. A page read from past it is empty
+  // and still states it, so a reader finds a cell's last entries without
+  // reading the ones before them.
+  uint64 last_index = 6;
 }
 
 // Arrival record of one keyed-cell entry (storage spec §6, §14): the member,
@@ -5174,6 +5187,20 @@ message CellPutV1 {
   bytes key         = 2 [(dsm_fixed_len)=32];
   bytes value       = 3 [(dsm_max_len)=1118208];
   bytes owner_proof = 4 [(dsm_max_len)=65800];
+  // The value in parts, in order, when the writer names bytes the member
+  // already holds in place of sending them: `value` is empty then, and the
+  // value is the parts' bytes one after another. The member keeps exactly
+  // the value it would have kept had it been sent whole.
+  repeated CellValuePartV1 parts = 5;
+}
+
+// One part of a cell value: `bytes` sent here, or `held`, the address of an
+// immutable object whose payload is the part. Exactly one is set. A member
+// that does not hold `held` keeps nothing of the batch and answers 424; the
+// writer puts the object there and writes again.
+message CellValuePartV1 {
+  bytes bytes = 1 [(dsm_max_len)=1118208];
+  bytes held  = 2 [(dsm_fixed_len)=32];
 }
 
 // The owner's proof for a write to a cell it owns: the cell's route, the

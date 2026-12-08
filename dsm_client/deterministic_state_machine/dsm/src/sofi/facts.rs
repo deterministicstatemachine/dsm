@@ -1701,31 +1701,71 @@ mod tests {
         assert_eq!(position.pair, PairStanding::Pending);
     }
 
-    /// Audit SA-48: an exercise of a three-hop route holding its keys final
-    /// is refuted by its own bytes, whatever else holds, and each of those
-    /// keys is skipped with nothing read about it: this release does not run
-    /// the route (`ROUTE_MAX_LEGS`, SoFi §19.4 rule 2, §31 stage 9), so the
-    /// route never holds a vault's key.
+    /// Audit SA-48: a three-hop route never holds a vault's key: this
+    /// release does not run the route (`ROUTE_MAX_LEGS`, SoFi §19.4 rule 2,
+    /// §31 stage 9). One proof holds at most `ROUTE_MAX_LEGS` steps (SoFi
+    /// Amendment S45), so bytes carrying the route carry a proof of fewer
+    /// legs than it has: they are no exercise, no member admits them at a
+    /// leg's key, and a cell holding them reads open. Rebuilt from its
+    /// published objects, where it carries no record, the operation is
+    /// refuted by its own bytes, and a key final on its `E` is skipped with
+    /// nothing read about it.
     #[test]
     fn a_route_past_the_beta_hop_cap_is_refuted_at_every_key_it_holds() {
-        let (_, r) = reads(3, &[0, 0, 0]);
-        let refutation = refuted_in_hand(&r.exercise).expect("refuted by its own bytes");
-        assert_eq!(refutation.refuted(), RefutedInHand::Route { legs: 3 });
-        for cell in &r.cells {
+        use crate::sofi::exercise::{attempt_write_occupying, recognize_rebuilt, DlvWriteRefusal};
+        let fx = swap_fixture_n(3);
+        let built = build_exercise(&fx, &[0, 0, 0]);
+        let carried = built.exercise.encode();
+        assert!(
+            recognize_exercise(&carried).is_none(),
+            "no proof holds three legs, so the bytes are no exercise"
+        );
+        for leg in built.precommit.legs() {
+            let key = derive::successor_attempt_key(&leg.vault_id, &leg.parent_root, 0);
             assert_eq!(
-                crate::sofi::resolution::skip_in_hand(
-                    refutation.refuted(),
-                    &cell.fact(),
-                    refutation.external_commitment()
-                ),
-                (
-                    AttemptClass::Skipped,
-                    Some(crate::sofi::resolution::SkipReason::RejectedFinalRoute(
-                        crate::sofi::resolution::ImpossibleArm::ValidationInvalid
-                    ))
-                )
+                attempt_write_occupying(&carried, &key).err(),
+                Some(DlvWriteRefusal::NotAnExercise),
+                "a member admits the route at a leg's key"
+            );
+            assert_eq!(
+                cell_read(&leg.vault_id, &leg.parent_root, 0, Some(&carried)).fact(),
+                CellFact::Open,
+                "the route holds a leg's key"
             );
         }
+
+        let x = &built.exercise;
+        let objects = crate::sofi::wire::SofiExercise::new(
+            x.fulfillment().to_vec(),
+            x.precommit().to_vec(),
+            x.preimage().to_vec(),
+            x.witnesses().to_vec(),
+            x.closure().to_vec(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap()
+        .encode();
+        let rebuilt = recognize_rebuilt(&objects).expect("the route's objects rebuild");
+        let refutation = refuted_in_hand(&rebuilt).expect("refuted by its own bytes");
+        assert_eq!(refutation.refuted(), RefutedInHand::Route { legs: 3 });
+        let final_on_e = CellFact::Held {
+            id: *refutation.external_commitment(),
+            state: ChainState::Final,
+        };
+        assert_eq!(
+            crate::sofi::resolution::skip_in_hand(
+                refutation.refuted(),
+                &final_on_e,
+                refutation.external_commitment()
+            ),
+            (
+                AttemptClass::Skipped,
+                Some(crate::sofi::resolution::SkipReason::RejectedFinalRoute(
+                    crate::sofi::resolution::ImpossibleArm::ValidationInvalid
+                ))
+            )
+        );
         // Two hops are run: the same fixture at the cap is not refuted.
         let (_, two) = reads(2, &[0, 0]);
         assert_eq!(refuted_in_hand(&two.exercise), None);

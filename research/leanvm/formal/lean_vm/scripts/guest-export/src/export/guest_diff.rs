@@ -88,7 +88,7 @@ impl Out {
     /// `NodeStatement`: the claims, the DA digest (`verifier::da::digest`), the deferred claims, and the vault chain
     /// (none: these nodes prove no vault step).
     fn statement(&mut self, claims: &AggregateClaims, defer: &DeferredClaim) {
-        assert!(claims.vault.is_none(), "a guest_diff node proves no vault step");
+        assert!(claims.vaults.is_empty(), "a guest_diff node proves no vault step");
         self.tag("xmss");
         self.n(claims.lean_xmss.len());
         for (pk, m) in &claims.lean_xmss {

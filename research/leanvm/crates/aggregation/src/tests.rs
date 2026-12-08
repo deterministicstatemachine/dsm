@@ -475,7 +475,7 @@ fn a_node_passes_on_one_childs_da_root() {
             lean_xmss: children[0].0.lean_xmss.clone(),
             lean_sphincs: vec![],
             da_commitment,
-            vault: None,
+            vaults: vec![],
         });
         let node = aggregate(
             &children,
@@ -881,8 +881,16 @@ fn vault_nodes(steps: &[vault_step::fixture::Fixture]) -> Vec<(AggregateClaims, 
             r_prev: f.r_prev,
         };
         nodes.push(
-            aggregate_with_vault::<StableProver>(&children, vec![], vec![], None, OutputClaims::All, 1, Some(&step))
-                .expect("a vault node"),
+            aggregate_with_vault::<StableProver>(
+                &children,
+                vec![],
+                vec![],
+                None,
+                OutputClaims::All,
+                1,
+                std::slice::from_ref(&step),
+            )
+            .expect("a vault node"),
         );
     }
     nodes
@@ -896,7 +904,8 @@ fn vault_steps_chain() {
     let steps = vault_step::fixture::chain(11, 3);
     let nodes = vault_nodes(&steps);
     for (i, (claims, proof, _)) in nodes.iter().enumerate() {
-        let chain = claims.vault.expect("a vault chain");
+        assert_eq!(claims.vaults.len(), 1, "node {i} proves one step");
+        let chain = claims.vaults[0];
         assert_eq!(chain.r_first, steps[0].r_prev, "node {i} carries the first root");
         assert_eq!(chain.r_last, steps[i].public.r_next, "node {i} ends at its step's root");
         assert_eq!(chain.generation, steps[i].public.generation);
@@ -922,46 +931,80 @@ fn vault_steps_chain() {
             |c: &mut VaultChain| c.parent[7] ^= 1,
         ] {
             let mut other = claims.clone();
-            forge(other.vault.as_mut().unwrap());
+            forge(&mut other.vaults[0]);
             assert!(!proof.verify(&other), "node {i} verified another chain");
         }
         let mut none = claims.clone();
-        none.vault = None;
+        none.vaults.clear();
         assert!(!proof.verify(&none), "node {i} verified without its chain");
+        // Nor is its chain the second slot's, or one of two.
+        let mut twice = claims.clone();
+        twice.vaults.push(chain);
+        assert!(!proof.verify(&twice), "node {i} verified with its chain in both slots");
+        let mut more = claims.clone();
+        more.vaults = vec![chain; claims::VAULT_SLOTS + 1];
+        assert!(!proof.verify(&more), "node {i} verified with more chains than slots");
     }
-    // Step 2 straight onto the node of step 0: its R_prev is not that chain's last root.
+    // Step 2 straight onto the node of step 0: its R_prev is not that chain's last root. The node's own search finds
+    // no chain for it to extend, and a prover that hints that chain anyway is refused in the VM.
     let child = (nodes[0].0.clone(), nodes[0].1.clone());
     let skip = VaultStep {
         witness: steps[2].witness.clone(),
         r_prev: steps[2].r_prev,
     };
-    let err = aggregate_with_vault::<StableProver>(
-        &[child.clone()],
-        vec![],
-        vec![],
-        None,
-        OutputClaims::All,
-        1,
-        Some(&skip),
+    let onto = |children: &[(AggregateClaims, AggregateProof)], step: &VaultStep, extends: Option<(usize, usize)>| {
+        super::hints::EXTENDS.set(extends);
+        aggregate_with_vault::<StableProver>(
+            children,
+            vec![],
+            vec![],
+            None,
+            OutputClaims::All,
+            1,
+            std::slice::from_ref(step),
+        )
+        .map(|(claims, _, _)| claims)
+    };
+    assert_eq!(
+        onto(std::slice::from_ref(&child), &skip, None).err(),
+        Some(AggregateError::InvalidInput(
+            "a vault chain starts at the vault's generation 0"
+        )),
+        "a step that skips one extends nothing"
     );
-    assert_eq!(err.err(), Some(AggregateError::ProvingFailed), "a step that skips one");
+    assert_eq!(
+        onto(std::slice::from_ref(&child), &skip, Some((0, 0))).err(),
+        Some(AggregateError::ProvingFailed),
+        "a step that skips one, hinted onto the chain"
+    );
+    // The chain's slot is the first: the second holds none to extend.
+    let next = VaultStep {
+        witness: steps[1].witness.clone(),
+        r_prev: steps[1].r_prev,
+    };
+    assert_eq!(
+        onto(std::slice::from_ref(&child), &next, Some((0, 1))).err(),
+        Some(AggregateError::ProvingFailed),
+        "a step hinted onto a slot without a chain"
+    );
     // Another vault's step onto this chain.
     let other = vault_step::fixture::chain(12, 1);
     let foreign = VaultStep {
         witness: other[0].witness.clone(),
         r_prev: other[0].r_prev,
     };
-    let err =
-        aggregate_with_vault::<StableProver>(&[child], vec![], vec![], None, OutputClaims::All, 1, Some(&foreign));
-    assert_eq!(err.err(), Some(AggregateError::ProvingFailed), "another vault's step");
+    assert_eq!(
+        onto(std::slice::from_ref(&child), &foreign, Some((0, 0))).err(),
+        Some(AggregateError::ProvingFailed),
+        "another vault's step"
+    );
     // A chain that starts past the vault's origin: a step from generation 1 that extends no proof.
     let late = VaultStep {
         witness: steps[1].witness.clone(),
         r_prev: steps[1].r_prev,
     };
-    let err = aggregate_with_vault::<StableProver>(&[], vec![], vec![], None, OutputClaims::All, 1, Some(&late));
     assert_eq!(
-        err.err(),
+        onto(&[], &late, None).err(),
         Some(AggregateError::InvalidInput(
             "a vault chain starts at the vault's generation 0"
         )),
@@ -994,7 +1037,7 @@ fn vault_bench() {
             None,
             OutputClaims::All,
             1,
-            Some(&step),
+            std::slice::from_ref(&step),
         )
         .expect("node");
         times.push(t.elapsed().as_secs_f64() * 1e3);
@@ -1163,7 +1206,8 @@ fn write_lean_vault_vectors() {
         out,
         "def chain : VaultChain where\n  vaultId := hexBytes \"{}\"\n  rFirst := hexBytes \"{}\"\n  rLast := hexBytes \"{}\"\n  \
          generation := {}\n  externalCommitment := hexBytes \"{}\"\n  attemptKey := hexBytes \"{}\"\n  opDigest := hexBytes \"{}\"\n  parent := hexBytes \"{}\"\n\n\
-         #guard (vaultCells (some chain)).map limbs == hexCells \"{}\"\n#guard (vaultCells none).map limbs == hexCells \"{}\"\n\n\
+         #guard (vaultCells [chain]).map limbs == hexCells \"{}\"\n#guard (vaultCells []).map limbs == hexCells \"{}\"\n\
+         #guard (vaultCells [chain, chain]).map limbs == hexCells \"{}\"\n\n\
          end LeanVM.Vault.Vectors\n",
         hex(&chain.vault_id),
         hex(&chain.r_first),
@@ -1173,8 +1217,9 @@ fn write_lean_vault_vectors() {
         hex(&chain.attempt_key),
         hex(&chain.op_digest),
         hex(&chain.parent),
-        cells_hex(&super::statement::vault_cells(&Some(chain))),
-        cells_hex(&super::statement::vault_cells(&None)),
+        cells_hex(&super::statement::vault_cells(&[chain])),
+        cells_hex(&super::statement::vault_cells(&[])),
+        cells_hex(&super::statement::vault_cells(&[chain, chain])),
     )
     .unwrap();
     std::fs::write(&path, out).unwrap();
@@ -1208,12 +1253,12 @@ fn vault_routes_closes_and_releases() {
         .map(|f| vault_nodes(std::slice::from_ref(f)).remove(0))
         .collect();
     for (f, (claims, proof, _)) in route.iter().zip(&nodes) {
-        let chain = claims.vault.expect("a vault chain");
+        let chain = claims.vaults[0];
         assert_eq!(chain.vault_id, f.witness.vault_id);
         assert_eq!(chain.external_commitment, e, "both hops under one E");
         assert!(proof.verify(claims));
     }
-    assert_ne!(nodes[0].0.vault.unwrap().vault_id, nodes[1].0.vault.unwrap().vault_id);
+    assert_ne!(nodes[0].0.vaults[0].vault_id, nodes[1].0.vaults[0].vault_id);
 
     // A close and the largest signed release, each a node's step.
     for (release, seed) in [
@@ -1223,7 +1268,7 @@ fn vault_routes_closes_and_releases() {
     ] {
         let f = terminal_from(seed, release, false, 2, true);
         let (claims, proof, _) = vault_nodes(std::slice::from_ref(&f)).remove(0);
-        let chain = claims.vault.expect("a vault chain");
+        let chain = claims.vaults[0];
         assert_eq!(chain.op_digest, f.public.op_digest);
         assert_eq!(chain.op_digest == [0; 32], release.is_none());
         assert!(proof.verify(&claims));
@@ -1231,7 +1276,85 @@ fn vault_routes_closes_and_releases() {
         assert!(AggregateProof::from_bytes(&proof.to_bytes()).unwrap().verify(&wire));
         // Another op digest is another statement.
         let mut other = claims.clone();
-        other.vault.as_mut().unwrap().op_digest[0] ^= 1;
+        other.vaults[0].op_digest[0] ^= 1;
         assert!(!proof.verify(&other));
     }
+}
+
+/// Research build: a route is one node. It proves a step in each of its two vaults, each extending its own vault's
+/// chain in its own child, and publishes both chains in the steps' order; a later step of either vault extends the
+/// route's node from the slot its vault's chain is in, and from no other.
+#[test]
+fn a_route_is_one_node_with_a_step_in_each_vault() {
+    StableProver::init();
+    let a = vault_step::fixture::chain(41, 3);
+    let b = vault_step::fixture::chain(42, 2);
+    let step_of = |f: &vault_step::fixture::Fixture| VaultStep {
+        witness: f.witness.clone(),
+        r_prev: f.r_prev,
+    };
+    let node = |children: &[(AggregateClaims, AggregateProof)], steps: &[VaultStep]| {
+        aggregate_with_vault::<StableProver>(children, vec![], vec![], None, OutputClaims::All, 1, steps)
+            .map(|(claims, proof, _)| (claims, proof))
+    };
+    // Vault A's first step alone; vault B at its origin.
+    let a1 = node(&[], &[step_of(&a[0])]).expect("A's first step");
+    // The route: A's second step onto A's node, B's first from its origin.
+    let route = node(std::slice::from_ref(&a1), &[step_of(&a[1]), step_of(&b[0])]).expect("the route's node");
+    let (claims, proof) = &route;
+    assert!(proof.verify(claims), "the route's node verifies");
+    assert_eq!(claims.vaults.len(), 2);
+    let (in_a, in_b) = (claims.vaults[0], claims.vaults[1]);
+    assert_eq!(
+        (in_a.vault_id, in_a.r_first, in_a.r_last, in_a.generation),
+        (a[1].public.vault_id, a[0].r_prev, a[1].public.r_next, 2)
+    );
+    assert_eq!(
+        in_a.parent,
+        a1.1.commitment(&a1.0),
+        "A's step names the proof it extended"
+    );
+    assert_eq!(
+        (in_b.vault_id, in_b.r_first, in_b.r_last, in_b.generation),
+        (b[0].public.vault_id, b[0].r_prev, b[0].public.r_next, 1)
+    );
+    assert_eq!(in_b.parent, b[0].r_prev, "B's chain starts at its step");
+    let wire = AggregateClaims::from_bytes(&claims.to_bytes()).expect("claims decode");
+    assert!(AggregateProof::from_bytes(&proof.to_bytes()).unwrap().verify(&wire));
+    // The statement binds both chains, each in its slot.
+    for vaults in [vec![in_b, in_a], vec![in_a], vec![in_b], vec![in_a, in_a], vec![]] {
+        let mut other = claims.clone();
+        other.vaults = vaults;
+        assert!(!proof.verify(&other), "the route's node verified other chains");
+    }
+    // Each vault goes on from the route's node, from its own slot.
+    let a3 = node(std::slice::from_ref(&route), &[step_of(&a[2])]).expect("A's next step");
+    assert!(a3.1.verify(&a3.0));
+    assert_eq!(a3.0.vaults[0].parent, proof.commitment(claims));
+    assert_eq!(a3.0.vaults[0].r_first, a[0].r_prev);
+    let b2 = node(std::slice::from_ref(&route), &[step_of(&b[1])]).expect("B's next step");
+    assert!(b2.1.verify(&b2.0));
+    assert_eq!(b2.0.vaults[0].parent, proof.commitment(claims));
+    assert_eq!((b2.0.vaults[0].r_first, b2.0.vaults[0].generation), (b[0].r_prev, 2));
+    // B's next step hinted onto A's slot of the route's node is refused in the VM.
+    super::hints::EXTENDS.set(Some((0, 0)));
+    assert_eq!(
+        node(std::slice::from_ref(&route), &[step_of(&b[1])]).err(),
+        Some(AggregateError::ProvingFailed),
+        "a step hinted onto another vault's slot"
+    );
+    // A second route, both steps onto the first: one child, a slot each.
+    let again = node(std::slice::from_ref(&route), &[step_of(&b[1]), step_of(&a[2])]).expect("a second route");
+    assert!(again.1.verify(&again.0));
+    assert_eq!(
+        again.0.vaults.iter().map(|chain| chain.vault_id).collect::<Vec<_>>(),
+        [b[1].public.vault_id, a[2].public.vault_id]
+    );
+    // More steps than slots are no node.
+    assert_eq!(
+        node(&[], &[step_of(&a[0]), step_of(&b[0]), step_of(&a[0])]).err(),
+        Some(AggregateError::InvalidInput(
+            "more vault steps than a statement has slots"
+        ))
+    );
 }

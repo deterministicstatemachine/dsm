@@ -379,6 +379,17 @@ fn log_request(what: &str, outcome: &str) {
 /// verdict, and a fact that is not established is never read as its
 /// opposite). Nor is a body past its bound: it is refused whole.
 async fn answer(request: reqwest::RequestBuilder, bound: Bound) -> Result<Option<Vec<u8>>, String> {
+    answered(request, bound)
+        .await?
+        .map_err(|status| format!("answered HTTP {status}"))
+}
+
+/// [`answer`], with a status that is no success handed back as the status:
+/// for a caller that acts on one.
+async fn answered(
+    request: reqwest::RequestBuilder,
+    bound: Bound,
+) -> Result<Result<Option<Vec<u8>>, u16>, String> {
     let what = described(&request);
     let response = request.send().await.map_err(|e| {
         let why = format!("transport: {}", with_causes(&e));
@@ -388,17 +399,32 @@ async fn answer(request: reqwest::RequestBuilder, bound: Bound) -> Result<Option
     let answered = match response.status().as_u16() {
         200 | 201 => bounded_read::read(response, bound)
             .await
-            .map(Some)
+            .map(|body| Ok(Some(body)))
             .map_err(|e| format!("reading the answer: {e}")),
-        204 => Ok(None),
-        status => Err(format!("answered HTTP {status}")),
+        204 => Ok(Ok(None)),
+        status => Ok(Err(status)),
     };
     match &answered {
-        Ok(Some(body)) => log_request(&what, &format!("{} bytes", body.len())),
-        Ok(None) => log_request(&what, "204, nothing"),
+        Ok(Ok(Some(body))) => log_request(&what, &format!("{} bytes", body.len())),
+        Ok(Ok(None)) => log_request(&what, "204, nothing"),
+        Ok(Err(status)) => log_request(&what, &format!("answered HTTP {status}")),
         Err(why) => log_request(&what, why),
     }
     answered
+}
+
+/// `424`: a member's answer to a cell write that names a part it does not
+/// hold (storage spec §6, a value in parts).
+const PART_NOT_HELD: u16 = 424;
+
+/// Whether a member that takes an object copies it to its set-mates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Copies {
+    /// It keeps the object and copies it to no one: this device puts at
+    /// each member itself, and each member's own answer says it holds it.
+    None,
+    /// It copies the object to every set-mate before it answers.
+    ToItsSetMates,
 }
 
 /// A member's answer to a write of a backup slot: its state after it.
@@ -497,7 +523,9 @@ fn cell_proof_limit() -> usize {
 /// The most one page of a cell read from `member_id` under `namespace`
 /// holds (§6): [`CELL_PAGE_VALUE_BYTES`] of values over at most
 /// [`MAX_CELL_PAGE_ENTRIES`] entries, each with its arrival record at the
-/// largest index, and the next page's index.
+/// largest index, the next page's index, and where the cell ends: the
+/// member's latest cycle, the cell's last entry it commits, and its last
+/// entry.
 fn cell_page_limit(member_id: &str, namespace: &[u8]) -> usize {
     use prost::encoding::encoded_len_varint;
     let record = proto::ArrivalRecordV1 {
@@ -511,10 +539,12 @@ fn cell_page_limit(member_id: &str, namespace: &[u8]) -> usize {
     // A value's field key and length, at the largest length a value has.
     let value_framing = 1 + encoded_len_varint(CELL_PAGE_VALUE_BYTES as u64);
     let record_framing = 1 + encoded_len_varint(record as u64);
+    // `next`, `closed_cycle`, `committed_index` and `last_index`: a field
+    // key and the largest number each.
+    let number = 1 + encoded_len_varint(u64::MAX);
     CELL_PAGE_VALUE_BYTES
         + MAX_CELL_PAGE_ENTRIES * (value_framing + record_framing + record)
-        + 1
-        + encoded_len_varint(u64::MAX)
+        + 4 * number
 }
 
 // A cell holds every value anyone put at it (§6). Each page of it is bounded
@@ -604,6 +634,9 @@ impl CellPages {
         Ok(CellPage {
             values: page.values,
             next: page.next,
+            closed: (page.closed_cycle != 0).then_some(page.closed_cycle),
+            committed: page.committed_index,
+            end: page.last_index,
         })
     }
 }
@@ -636,6 +669,38 @@ struct CellPage {
     /// The index the next page starts at; 0 when this page reaches the last
     /// entry the member holds.
     next: u64,
+    /// The cycle of the member's latest ByteCommit when it read the page, as
+    /// it states it; `None` when it has closed none.
+    closed: Option<u64>,
+    /// The arrival index of the cell's last entry that ByteCommit commits,
+    /// as the member states it; 0 when it commits none.
+    committed: u64,
+    /// The arrival index of the last entry the member holds at the cell, as
+    /// it states it; 0 when it holds none.
+    end: u64,
+}
+
+/// What a read of a member's cell came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Folded {
+    /// The arrival index of the last value the member holds as far as it
+    /// was read (`from - 1` when it holds none from there).
+    pub last: u64,
+    /// The cycle of the member's latest ByteCommit when it answered its last
+    /// page, as the member states it (§14); `None` when it has closed none.
+    /// Only the number is the member's: the ByteCommit a verifier uses comes
+    /// from a mirror.
+    pub closed: Option<u64>,
+    /// The arrival index of the cell's last entry that ByteCommit commits,
+    /// as the member states it; 0 when it commits none. It says only whether
+    /// asking for the member's proof at that cycle can show everything read:
+    /// what a cycle commits is taken from the proof.
+    pub committed: u64,
+    /// The arrival index of the last entry the member holds at the cell, as
+    /// it states it on that page; 0 when it holds none. A read from past the
+    /// cell's end hands over nothing and still carries it: where a reader
+    /// that wants a cell's last entries starts.
+    pub end: u64,
 }
 
 /// What a cell read hands its reader: each value the member holds there, in
@@ -746,13 +811,28 @@ impl MemberClient {
         namespace: TaggedHashDomain<'_>,
         payload: &[u8],
     ) -> Result<(), String> {
-        self.put_object(namespace, payload).await
+        self.put_object(namespace, payload, Copies::None).await
+    }
+
+    /// Put an immutable object at this member for the whole set: the member
+    /// stores it and copies it to each of its set-mates before it answers
+    /// (§5 rule 7). The bytes leave this device once. Nothing rests on the
+    /// copies: a set-mate that did not get one says so when a write names
+    /// the object, and is given it ([`Self::put_cells_proven`]).
+    pub async fn put_immutable_for_the_set(
+        &self,
+        namespace: TaggedHashDomain<'_>,
+        payload: &[u8],
+    ) -> Result<(), String> {
+        self.put_object(namespace, payload, Copies::ToItsSetMates)
+            .await
     }
 
     async fn put_object(
         &self,
         namespace: TaggedHashDomain<'_>,
         payload: &[u8],
+        copies: Copies,
     ) -> Result<(), String> {
         let addr =
             encode_base32_crockford(&dsm::storage_object::immutable_addr(namespace, payload));
@@ -762,8 +842,11 @@ impl MemberClient {
             .client
             .post(format!("{}/api/v2/immutable/put", self.endpoint))
             .header("x-namespace", namespace_header(namespace.source_bytes())?)
-            .header("x-expected-addr", addr)
-            .header(SET_COPY_HEADER, "1");
+            .header("x-expected-addr", addr);
+        let request = match copies {
+            Copies::None => request.header(SET_COPY_HEADER, "1"),
+            Copies::ToItsSetMates => request,
+        };
         answer(request.body(payload.to_vec()), addr_limit)
             .await
             .map(|body| {
@@ -973,18 +1056,35 @@ impl MemberClient {
 
     /// Put entries as [`Self::put_cells`] does, each with the owner's proof a
     /// cell one party owns needs (`dsm::owned_cell`; empty for an open cell).
+    ///
+    /// A value that holds bytes this device already put at the set names
+    /// them and does not send them again ([`crate::sdk::value_parts`]); the
+    /// member keeps the same value. A member that does not hold a part it is
+    /// named keeps nothing and says so: it is given each named object, and
+    /// the same entries are put once more.
     pub async fn put_cells_proven(
         &self,
         entries: &[(Vec<u8>, [u8; 32], Vec<u8>, Vec<u8>)],
     ) -> Result<Vec<ArrivalRecord>, String> {
+        let mut named: Vec<crate::sdk::value_parts::Held> = Vec::new();
         let batch = proto::CellPutsV1 {
             entries: entries
                 .iter()
-                .map(|(namespace, key, value, owner_proof)| proto::CellPutV1 {
-                    namespace: namespace.clone(),
-                    key: key.to_vec(),
-                    value: value.clone(),
-                    owner_proof: owner_proof.clone(),
+                .map(|(namespace, key, value, owner_proof)| {
+                    let (value, parts) = match crate::sdk::value_parts::in_parts(value) {
+                        Some((parts, names)) => {
+                            named.extend(names);
+                            (Vec::new(), parts)
+                        }
+                        None => (value.clone(), Vec::new()),
+                    };
+                    proto::CellPutV1 {
+                        namespace: namespace.clone(),
+                        key: key.to_vec(),
+                        value,
+                        owner_proof: owner_proof.clone(),
+                        parts,
+                    }
                 })
                 .collect(),
         };
@@ -1003,13 +1103,29 @@ impl MemberClient {
                 .collect(),
         }
         .encoded_len();
-        let body = answer(
-            self.client
-                .post(format!("{}/api/v2/cells", self.endpoint))
-                .body(batch.encode_to_vec()),
-            Bound::Limit(records_limit),
-        )
-        .await?
+        let put = || {
+            answered(
+                self.client
+                    .post(format!("{}/api/v2/cells", self.endpoint))
+                    .body(batch.encode_to_vec()),
+                Bound::Limit(records_limit),
+            )
+        };
+        let body = match put().await? {
+            Ok(body) => body,
+            Err(PART_NOT_HELD) if !named.is_empty() => {
+                for held in &named {
+                    let namespace = TaggedHashDomain::try_new(&held.namespace)
+                        .map_err(|e| format!("cells put: a named object's namespace: {e:?}"))?;
+                    self.put_object(namespace, &held.bytes, Copies::None)
+                        .await?;
+                }
+                put()
+                    .await?
+                    .map_err(|status| format!("answered HTTP {status}"))?
+            }
+            Err(status) => return Err(format!("answered HTTP {status}")),
+        }
         .ok_or("cells put: answered with no arrival records")?;
         let page = proto::ArrivalRecordsV1::decode(body.as_slice())
             .map_err(|e| format!("cells put: {e}"))?;
@@ -1111,9 +1227,8 @@ impl MemberClient {
 
     /// Read the member's cell page by page (§6), from arrival index `from`,
     /// and hand each value to `take` in arrival order as its page arrives.
-    /// The arrival index of the last value the member holds as far as it was
-    /// read (`from - 1` when it holds none from there), once it answered
-    /// every page within [`CELL_READ_DEADLINE`]; `None` when it did not, or
+    /// What the read came to ([`Folded`]), once the member answered every
+    /// page within [`CELL_READ_DEADLINE`]; `None` when it did not, or
     /// answered one that is not a page, or `take` stopped the read.
     pub async fn fold_cell(
         &self,
@@ -1121,7 +1236,7 @@ impl MemberClient {
         key: &[u8; 32],
         from: u64,
         take: &mut CellFold<'_>,
-    ) -> Option<u64> {
+    ) -> Option<Folded> {
         match self
             .fold_cell_within(namespace, key, from, take, CELL_READ_DEADLINE)
             .await
@@ -1143,7 +1258,7 @@ impl MemberClient {
         from: u64,
         take: &mut CellFold<'_>,
         deadline: std::time::Duration,
-    ) -> Result<Option<u64>, String> {
+    ) -> Result<Option<Folded>, String> {
         tokio::time::timeout(deadline, self.cell_pages(namespace, key, from, take))
             .await
             .map_err(|elapsed| {
@@ -1197,7 +1312,7 @@ impl MemberClient {
         key: &[u8; 32],
         from: u64,
         take: &mut CellFold<'_>,
-    ) -> Result<Option<u64>, String> {
+    ) -> Result<Option<Folded>, String> {
         let header = namespace_header(namespace)?;
         let page_limit = Bound::Limit(cell_page_limit(&self.member_id, namespace));
         let mut pages = CellPages::default();
@@ -1225,11 +1340,25 @@ impl MemberClient {
             let page = pages.take(from, &body)?;
             self.keep_served(namespace, key, from, &page);
             last = last.saturating_add(page.values.len() as u64);
-            for value in page.values {
+            let CellPage {
+                values,
+                next,
+                closed,
+                committed,
+                end,
+            } = page;
+            for value in values {
                 take(value)?;
             }
-            match page.next {
-                0 => return Ok(Some(last)),
+            match next {
+                0 => {
+                    return Ok(Some(Folded {
+                        last,
+                        closed,
+                        committed,
+                        end,
+                    }))
+                }
                 next => from = next,
             }
         }
@@ -1413,11 +1542,47 @@ impl SetClient {
     // one per member, and nothing a member answers changes.
 
     /// Put an immutable object at every member at once, this device's own
-    /// put at each, relying on no member's copying (SoFi Amendment S42).
+    /// put at each, relying on no member's copying (SoFi Amendment S43).
     /// Returns how many members took it, as their own answers say.
     pub async fn put_immutable(&self, namespace: TaggedHashDomain<'_>, payload: &[u8]) -> u32 {
         let everyone: Vec<&MemberClient> = self.members.iter().collect();
         self.put_at(namespace, payload, &everyone).await as u32
+    }
+
+    /// Put at the set, once, every run of `value` its members are not known
+    /// to hold yet, ahead of the cell writes that carry `value`: all at
+    /// once, each as [`Self::put_value_part`] puts it. A run that is an
+    /// object this device already put (a published object, an earlier
+    /// part) is not sent again.
+    pub async fn put_value_parts(&self, value: &[u8]) {
+        futures::future::join_all(
+            crate::sdk::value_parts::not_yet_named(value)
+                .into_iter()
+                .map(|run| self.put_value_part(&value[run])),
+        )
+        .await;
+    }
+
+    /// Put `bytes` at the set once, as a part of cell values to come: the
+    /// first member that answers takes the object and copies it to its
+    /// set-mates, and it is remembered, so every cell write that holds the
+    /// bytes names them ([`crate::sdk::value_parts`]). With no member taking
+    /// it nothing is remembered, and the values are sent whole.
+    pub async fn put_value_part(&self, bytes: &[u8]) {
+        use dsm::common::domain_tags::TAG_DSM_STORAGE_CELL_VALUE_PART_V1 as PART;
+        for member in &self.members {
+            match member.put_immutable_for_the_set(PART, bytes).await {
+                Ok(()) => {
+                    crate::sdk::value_parts::remember(PART, bytes);
+                    return;
+                }
+                Err(e) => log::warn!(
+                    "value part: {} did not take {} bytes: {e}",
+                    member.member_id,
+                    bytes.len()
+                ),
+            }
+        }
     }
 
     /// Put an object at each of `members` alone, all at once: how many took
@@ -2633,6 +2798,9 @@ mod tests {
                     .collect(),
                 values,
                 next: 0,
+                closed_cycle: 0,
+                committed_index: 0,
+                last_index: 0,
             }
         };
         // Values of 64 KiB past what a page holds, framing aside.
@@ -2651,6 +2819,9 @@ mod tests {
             values: vec![value.clone()],
             records: vec![record],
             next: 0,
+            closed_cycle: 0,
+            committed_index: 0,
+            last_index: 0,
         };
         let (set, _served) = set_of(
             &ca,
@@ -2716,6 +2887,9 @@ mod tests {
             values,
             records,
             next,
+            closed_cycle: 0,
+            committed_index: 0,
+            last_index: 0,
         }
     }
 
@@ -2787,7 +2961,7 @@ mod tests {
             .expect("the read ends")
         };
         assert_eq!(
-            read,
+            read.map(|read| read.last),
             Some(JUNK as u64 + 1),
             "every entry the member holds is read"
         );
@@ -2813,6 +2987,9 @@ mod tests {
                 values: vec![value],
                 records: vec![record],
                 next: from,
+                closed_cycle: 0,
+                committed_index: 0,
+                last_index: 0,
             }
         };
         let elsewhere = move |from: u64| {
@@ -2821,12 +2998,18 @@ mod tests {
                 values: vec![value],
                 records: vec![record],
                 next: 0,
+                closed_cycle: 0,
+                committed_index: 0,
+                last_index: 0,
             }
         };
         let empty_but_more = |from: u64| proto::CellValuesV1 {
             values: Vec::new(),
             records: Vec::new(),
             next: from + 1,
+            closed_cycle: 0,
+            committed_index: 0,
+            last_index: 0,
         };
         let (set, _served) = set_of(
             &ca,
@@ -2881,6 +3064,9 @@ mod tests {
                     ..record
                 }],
                 next: from + 1,
+                closed_cycle: 0,
+                committed_index: 0,
+                last_index: 0,
             }
         };
         let (set, _served) = set_of(

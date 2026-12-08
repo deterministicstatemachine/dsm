@@ -54,7 +54,7 @@ mod statement;
 #[cfg(test)]
 mod tests;
 
-pub use claims::{AggregateClaims, LeanSphincsClaim, LeanXmssClaim, OutputClaims, VaultChain};
+pub use claims::{AggregateClaims, LeanSphincsClaim, LeanXmssClaim, OutputClaims, VAULT_SLOTS, VaultChain};
 pub use error::AggregateError;
 pub use guest::unified_guest;
 pub use node::{VaultStep, aggregate, aggregate_with_vault};

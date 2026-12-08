@@ -243,7 +243,9 @@ mod tests {
     // and `m_C`'s domains.
     // +3 with a vault's header (SoFi Amendment S39): the header, its cell and
     // its seed.
-    const EXPECTED_TAG_COUNT: usize = 461;
+    // +1 with a value in parts (storage spec §6 rule 8, SoFi Amendment S45):
+    // the address a shared run of a cell's value is kept at.
+    const EXPECTED_TAG_COUNT: usize = 462;
 
     /// Scan the crate source for every declared domain-tag constant.
     ///

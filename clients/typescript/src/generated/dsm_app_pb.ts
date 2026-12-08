@@ -29814,6 +29814,34 @@ export class CellValuesV1 extends Message<CellValuesV1> {
    */
   next = protoInt64.zero;
 
+  /**
+   * The cycle of the member's latest ByteCommit when it read the page (storage
+   * spec §14); 0 when it has closed none. Only the number: a reader takes the
+   * ByteCommit itself from a mirror.
+   *
+   * @generated from field: uint64 closed_cycle = 4;
+   */
+  closedCycle = protoInt64.zero;
+
+  /**
+   * The arrival index of the cell's last entry that ByteCommit commits; 0
+   * when it commits none. Only the number: a reader takes the entry from the
+   * member's proof under that ByteCommit.
+   *
+   * @generated from field: uint64 committed_index = 5;
+   */
+  committedIndex = protoInt64.zero;
+
+  /**
+   * The arrival index of the last entry the member holds at the cell when it
+   * read the page; 0 when it holds none. A page read from past it is empty
+   * and still states it, so a reader finds a cell's last entries without
+   * reading the ones before them.
+   *
+   * @generated from field: uint64 last_index = 6;
+   */
+  lastIndex = protoInt64.zero;
+
   constructor(data?: PartialMessage<CellValuesV1>) {
     super();
     proto3.util.initPartial(data, this);
@@ -29825,6 +29853,9 @@ export class CellValuesV1 extends Message<CellValuesV1> {
     { no: 1, name: "values", kind: "scalar", T: 12 /* ScalarType.BYTES */, repeated: true },
     { no: 2, name: "records", kind: "message", T: ArrivalRecordV1, repeated: true },
     { no: 3, name: "next", kind: "scalar", T: 4 /* ScalarType.UINT64 */ },
+    { no: 4, name: "closed_cycle", kind: "scalar", T: 4 /* ScalarType.UINT64 */ },
+    { no: 5, name: "committed_index", kind: "scalar", T: 4 /* ScalarType.UINT64 */ },
+    { no: 6, name: "last_index", kind: "scalar", T: 4 /* ScalarType.UINT64 */ },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): CellValuesV1 {
@@ -30655,6 +30686,16 @@ export class CellPutV1 extends Message<CellPutV1> {
    */
   ownerProof = new Uint8Array(0);
 
+  /**
+   * The value in parts, in order, when the writer names bytes the member
+   * already holds in place of sending them: `value` is empty then, and the
+   * value is the parts' bytes one after another. The member keeps exactly
+   * the value it would have kept had it been sent whole.
+   *
+   * @generated from field: repeated dsm.CellValuePartV1 parts = 5;
+   */
+  parts: CellValuePartV1[] = [];
+
   constructor(data?: PartialMessage<CellPutV1>) {
     super();
     proto3.util.initPartial(data, this);
@@ -30667,6 +30708,7 @@ export class CellPutV1 extends Message<CellPutV1> {
     { no: 2, name: "key", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
     { no: 3, name: "value", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
     { no: 4, name: "owner_proof", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
+    { no: 5, name: "parts", kind: "message", T: CellValuePartV1, repeated: true },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): CellPutV1 {
@@ -30683,6 +30725,54 @@ export class CellPutV1 extends Message<CellPutV1> {
 
   static equals(a: CellPutV1 | PlainMessage<CellPutV1> | undefined, b: CellPutV1 | PlainMessage<CellPutV1> | undefined): boolean {
     return proto3.util.equals(CellPutV1, a, b);
+  }
+}
+
+/**
+ * One part of a cell value: `bytes` sent here, or `held`, the address of an
+ * immutable object whose payload is the part. Exactly one is set. A member
+ * that does not hold `held` keeps nothing of the batch and answers 424; the
+ * writer puts the object there and writes again.
+ *
+ * @generated from message dsm.CellValuePartV1
+ */
+export class CellValuePartV1 extends Message<CellValuePartV1> {
+  /**
+   * @generated from field: bytes bytes = 1;
+   */
+  bytes = new Uint8Array(0);
+
+  /**
+   * @generated from field: bytes held = 2;
+   */
+  held = new Uint8Array(0);
+
+  constructor(data?: PartialMessage<CellValuePartV1>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "dsm.CellValuePartV1";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "bytes", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
+    { no: 2, name: "held", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): CellValuePartV1 {
+    return new CellValuePartV1().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): CellValuePartV1 {
+    return new CellValuePartV1().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): CellValuePartV1 {
+    return new CellValuePartV1().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: CellValuePartV1 | PlainMessage<CellValuePartV1> | undefined, b: CellValuePartV1 | PlainMessage<CellValuePartV1> | undefined): boolean {
+    return proto3.util.equals(CellValuePartV1, a, b);
   }
 }
 

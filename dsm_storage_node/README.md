@@ -139,8 +139,8 @@ Every response carries the node's own `node.id` in `x-dsm-node-id`.
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
 | `/api/v2/health` | GET | Liveness: `ok` when the database answers, `503` otherwise |
-| `/api/v2/cell/{key}` | POST, GET | Keep a value at an open cell (a cell one party owns is written through `/cells`, which carries its owner's proof); what is held at a key, in arrival order, a page at a time (`?from=<arrival index>`; each page names the next) |
-| `/api/v2/cells` | POST | Keep values at several keys in one transaction, each entry with its owner's proof where the cell is owned; an entry that fails the owner check is refused (403) |
+| `/api/v2/cell/{key}` | POST, GET | Keep a value at an open cell (a cell one party owns is written through `/cells`, which carries its owner's proof); what is held at a key, in arrival order, a page at a time (`?from=<arrival index>`; each page names the next, and states where the cell ends: this node's latest closed cycle, the cell's last entry that cycle commits, and the last entry held) |
+| `/api/v2/cells` | POST | Keep values at several keys in one transaction, each entry with its owner's proof where the cell is owned; an entry that fails the owner check is refused (403). A value may be given in parts, each bytes or the address of an object this node holds; a part it does not hold keeps nothing (424) |
 | `/api/v2/index/{locator}` | POST, GET | Append a content address; read the index in append order |
 | `/api/v2/backup/{slot}` | POST, GET | Start a write of a device's backup slot (`BackupSlotStartV1`, signed by its cell lock; `409` when the generation is not higher than one taken); the slot's state (`BackupSlotV1`) |
 | `/api/v2/backup/{slot}/{generation}/{part}` | POST, GET | One sealed part, taken only as the digest the start names; a part of the whole backup (empty body when not held) |

@@ -22,9 +22,15 @@ pub struct AggregateClaims {
     pub lean_sphincs: Vec<LeanSphincsClaim>,
     /// `None` for no blobs.
     pub da_commitment: Option<[u8; 32]>,
-    /// Research build: the vault chain this node's step extends, `None` for a node without a vault step.
-    pub vault: Option<VaultChain>,
+    /// Research build: the vault chain each of this node's steps extends, in the steps' order: none for a node
+    /// without a vault step, one for a trade of one vault, [`VAULT_SLOTS`] for a route, which is one node with a step
+    /// in each of its vaults.
+    pub vaults: Vec<VaultChain>,
 }
+
+/// Research build: the most vault steps one node proves, and so the vault chains one statement carries: a route's
+/// legs (DSM's `ROUTE_MAX_LEGS`).
+pub const VAULT_SLOTS: usize = 2;
 
 /// Research build: a run of consecutive steps of one SoFi vault, as a reader sees it: the vault, the tree root the
 /// run starts from and the one it ends at, the last step's new generation, its external commitment, its attempt key,
@@ -99,12 +105,9 @@ impl AggregateClaims {
                 out.extend(root);
             }
         }
-        match &self.vault {
-            None => out.push(0),
-            Some(v) => {
-                out.push(1);
-                out.extend(v.to_bytes());
-            }
+        out.push(self.vaults.len() as u8);
+        for chain in &self.vaults {
+            out.extend(chain.to_bytes());
         }
         out
     }
@@ -121,16 +124,19 @@ impl AggregateClaims {
             }
             _ => return None,
         };
-        let vault = match rest.split_first()? {
-            (0, []) => None,
-            (1, rest) => Some(VaultChain::from_bytes(rest.try_into().ok()?)),
-            _ => return None,
-        };
+        let (&count, rest) = rest.split_first()?;
+        if usize::from(count) > VAULT_SLOTS {
+            return None;
+        }
+        let (chains, rest) = rest.as_chunks::<{ VaultChain::BYTES }>();
+        if chains.len() != usize::from(count) || !rest.is_empty() {
+            return None;
+        }
         Some(Self {
             lean_xmss,
             lean_sphincs,
             da_commitment,
-            vault,
+            vaults: chains.iter().map(VaultChain::from_bytes).collect(),
         })
     }
 }
@@ -193,15 +199,21 @@ mod tests {
             op_digest: [7; 32],
             parent: [8; 32],
         };
-        for (da_commitment, vault) in [
-            (None, None),
-            (Some([9; 32]), None),
-            (None, Some(vault)),
-            (Some([9; 32]), Some(vault)),
+        let other = VaultChain {
+            vault_id: [4; 32],
+            ..vault
+        };
+        for (da_commitment, vaults) in [
+            (None, vec![]),
+            (Some([9; 32]), vec![]),
+            (None, vec![vault]),
+            (Some([9; 32]), vec![vault]),
+            (None, vec![vault, other]),
+            (Some([9; 32]), vec![vault, other]),
         ] {
             let claims = AggregateClaims {
                 da_commitment,
-                vault,
+                vaults: vaults.clone(),
                 ..AggregateClaims::default()
             };
             let bytes = claims.to_bytes();
@@ -210,8 +222,11 @@ mod tests {
             assert_eq!(AggregateClaims::from_bytes(&[&bytes[..], &[0]].concat()), None);
             assert_eq!(AggregateClaims::from_bytes(&bytes[..bytes.len() - 1]), None);
             let mut flag = bytes.clone();
-            let at = bytes.len() - 1 - vault.map_or(0, |_| VaultChain::BYTES);
-            flag[at] = 2;
+            let at = bytes.len() - 1 - vaults.len() * VaultChain::BYTES;
+            flag[at] = VAULT_SLOTS as u8 + 1;
+            assert_eq!(AggregateClaims::from_bytes(&flag), None);
+            // A count that is not the chains that follow.
+            flag[at] = (vaults.len() as u8 + 1) % (VAULT_SLOTS as u8 + 1);
             assert_eq!(AggregateClaims::from_bytes(&flag), None);
         }
         // The vault's fields at their offsets.

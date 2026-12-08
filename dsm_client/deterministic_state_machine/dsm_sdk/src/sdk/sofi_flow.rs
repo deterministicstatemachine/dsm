@@ -53,7 +53,7 @@ use crate::sdk::economic_admission_flow::{
 use crate::sdk::economic_registers::{resolve_peer, LiveRegisterResolver};
 use crate::sdk::sofi_advance::{
     complete_fulfillment, complete_pending_fulfillment, fulfill, own_closure_objects,
-    own_parent_claim, resolve_pending_position, Advanced, Completion, FulfillRequest,
+    own_parent_claim, resolve_pending_position, Advanced, Completion, FulfillRequest, LegProofs,
 };
 use crate::sdk::sofi_reads::{
     local_leaves_of_validated, verifier_error, KeptReadings, LiveSofiReads, VerifierContext,
@@ -2253,6 +2253,13 @@ fn pair_standing(
 /// pair the walk meets registered first, or why the vault moved under the
 /// draft (`Err`). A registration can consume the parent: the walk run again
 /// then says the head moved.
+///
+/// A draft made at the head its own walk reached
+/// ([`chain_past_withheld_pairs`]) already walked this parent and read its
+/// attempt key: the attempt that walk found is the one named, and the key is
+/// not read again. An exercise that takes the key after the walk is met
+/// where the exercise is written, at the key's leader, as one that takes it
+/// after this would be.
 async fn live_attempt(
     set: &StorageSet,
     verifier: &Verifier<'_, LiveSofiReads<'_>>,
@@ -2260,6 +2267,9 @@ async fn live_attempt(
     vault_id: &D32,
     parent_root: &D32,
 ) -> Result<Result<u64, String>, DsmError> {
+    if let Some(attempt) = verifier.reads.take_live_attempt(vault_id, parent_root)? {
+        return Ok(Ok(attempt));
+    }
     // Each round registers a pair the walk met at one of the keys it
     // examines, at most ATTEMPT_ADVANCE + 1 of them.
     for _ in 0..=ATTEMPT_ADVANCE {
@@ -2299,10 +2309,13 @@ pub(crate) async fn chain_past_withheld_pairs(
             .and_then(VaultChain::head)
             .ok_or_else(|| refuse("no head of this vault is established"))?;
         match walk_for_attempt(set, verifier, &chains, vault_id, &head).await? {
-            Walked::Live(..) => {
+            // The head's live attempt, kept for the fulfillment drafted
+            // here: it names it without walking the head again.
+            Walked::Live(attempt) => {
+                verifier.reads.keep_live_attempt(vault_id, &head, attempt)?;
                 return chains
                     .remove(vault_id)
-                    .ok_or_else(|| refuse("the vault's chain is not in hand"))
+                    .ok_or_else(|| refuse("the vault's chain is not in hand"));
             }
             // The head the chain named was consumed while it was walked:
             // the chain stands at the record the consuming exercise carries.
@@ -2698,10 +2711,13 @@ pub(crate) enum Prepared {
 /// What the gate established for a published fulfillment, in hand for the
 /// stages after it: the trader's own closure objects, and the evidence `F`'s
 /// conformance was decided Valid on. The install decides over the same
-/// evidence and the exercise carries it, so it is acquired once.
+/// evidence and the exercise carries it, so it is acquired once. And the
+/// legs' proofs, started when the conformance was decided: the exercise
+/// carries their records.
 pub(crate) struct Gated {
     own_objects: BTreeMap<dsm::sofi::wire::ValidationRef, Vec<u8>>,
     evidence: dsm::sofi::conformance::ConformanceEvidence,
+    proofs: Option<LegProofs>,
 }
 
 /// The fulfillment this device prepared on position `position` at root
@@ -2893,6 +2909,33 @@ pub(crate) async fn prepare_fulfillment(
     }
     let att_a = crate::sdk::signing_authority::current_att_a()?;
     let produced = build_fulfillment(&checked, &attempts, att_a).map_err(refuse)?;
+    // The legs' proof starts here, on a thread of its own, over the evidence
+    // the draft was just checked on: it reads nothing of `F`'s signature,
+    // of what is published or of `F`'s conformance, so it is made while
+    // those are, and the exercise waits only for what is left of it. Where
+    // it cannot start yet, the gate starts it once `F` conforms, and says
+    // why.
+    let proofs = match produced.publish.iter().find_map(|item| match item {
+        ToPublish::Fulfillment(body) => Some(body),
+        _ => None,
+    }) {
+        Some(fulfillment) => match LegProofs::start_over(
+            &verifier,
+            checked.precommit(),
+            checked.preimage(),
+            fulfillment,
+            &evidence,
+        )? {
+            Ok(started) => Some(started),
+            Err(why) => {
+                log::info!(
+                    "[sofi] position: its proofs are not started ahead of its signature: {why}"
+                );
+                None
+            }
+        },
+        None => None,
+    };
     let fulfillment_signature = sign(produced.signs.bytes())?;
     let objects = produced
         .publish
@@ -2923,7 +2966,7 @@ pub(crate) async fn prepare_fulfillment(
         &prepared,
     )?;
     // Stages 4 and 5.
-    let gated = publish_gated(set, &verifier, &prepared).await?;
+    let gated = publish_gated(set, &verifier, &prepared, proofs).await?;
     Ok(Prepared::Published(prepared, Box::new(gated)))
 }
 
@@ -2934,10 +2977,14 @@ pub(crate) async fn prepare_fulfillment(
 /// Valid, released from where it was withheld and read back Stored. An
 /// Invalid `F` is refused with nothing of it put and the head unmoved;
 /// evidence not yet in hand is the network's status, and `F` stays withheld.
+///
+/// `started` is the legs' proof where the caller started it when it built
+/// `F`; with none, it is started here once `F` conforms.
 async fn publish_gated<R: SofiReads>(
     set: &StorageSet,
     verifier: &Verifier<'_, R>,
     prepared: &PreparedFulfillment,
+    started: Option<LegProofs>,
 ) -> Result<Gated, DsmError> {
     let ahead: Vec<Publication<'_>> = prepared
         .objects
@@ -2989,6 +3036,24 @@ async fn publish_gated<R: SofiReads>(
             ))
         }
     }
+    // The legs' proof, where the caller did not start it when it built `F`
+    // (a fulfillment completed after a restart), starts here, on a thread of
+    // its own, and is made while `F` is published, the position advances
+    // and the pair is registered: the exercise waits only for what is left
+    // of it. It is the proof stage 8 makes; where it cannot start yet,
+    // stage 8 starts it and says why it is not made.
+    let proofs = match started {
+        Some(started) => Some(started),
+        None => match LegProofs::start(verifier, &objects)? {
+            Ok(started) => Some(started),
+            Err(why) => {
+                log::info!(
+                    "[sofi] position: its proofs are not started ahead of the exercise: {why}"
+                );
+                None
+            }
+        },
+    };
     let publication = Publication::Fulfillment {
         body: &fulfillment.body,
         signature: &fulfillment.signature,
@@ -3003,6 +3068,7 @@ async fn publish_gated<R: SofiReads>(
     Ok(Gated {
         own_objects,
         evidence,
+        proofs,
     })
 }
 
@@ -3023,24 +3089,29 @@ async fn finish_prepared(
         None => {
             let standing = standing(core)?;
             let ctx = standing.context(set, accepted)?;
-            publish_gated(set, &ctx.verifier(), prepared).await?
+            publish_gated(set, &ctx.verifier(), prepared, None).await?
         }
     };
     let precommit = prepared.precommit()?;
     let preimage = prepared.preimage()?;
     let fulfillment = prepared.fulfillment()?;
+    let Gated {
+        own_objects,
+        evidence,
+        proofs,
+    } = gated;
     let request = FulfillRequest {
         precommit,
         preimage,
         fulfillment: &fulfillment.body,
         fulfillment_signature: &fulfillment.signature,
-        own_objects: &gated.own_objects,
+        own_objects: &own_objects,
     };
     // Stage 6: the transition. The position is durable and fenced from here.
     fulfill(core, set, &request).await?;
     log::info!("[sofi] position: completing its fulfillment");
     if let Completion::NotTaken { position, why } =
-        complete_fulfillment(core, set, accepted, &request, &gated.evidence).await?
+        complete_fulfillment(core, set, accepted, &request, &evidence, proofs).await?
     {
         log::info!("[sofi] position {position}: stages 7 and 8 not taken by the network this pass: {why:?}");
     }

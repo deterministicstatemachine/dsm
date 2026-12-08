@@ -111,7 +111,7 @@ pub fn file() -> File {
         },
     };
     let seed = fs_seed();
-    let claims = AggregateClaims { lean_xmss: xmss_typed, lean_sphincs: sphincs_typed, da_commitment: Some(root), vault: None };
+    let claims = AggregateClaims { lean_xmss: xmss_typed, lean_sphincs: sphincs_typed, da_commitment: Some(root), vaults: vec![] };
     let statement = statement_digest(&claims, &defer);
 
     // Two children with true claims on the stacked bytecode: each one's public input and fresh claim.

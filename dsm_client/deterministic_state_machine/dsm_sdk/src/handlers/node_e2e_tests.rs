@@ -2284,7 +2284,9 @@ fn reaimed(
     parent_root: &[u8; 32],
     attempt: u64,
     sign: &dyn Fn([u8; 32]) -> Vec<u8>,
-    records: &dyn Fn(&dsm::sofi::resolve::ExerciseObjects<'_>) -> Vec<Vec<u8>>,
+    records: &dyn Fn(
+        &dsm::sofi::resolve::ExerciseObjects<'_>,
+    ) -> dsm::sofi::vault_proof::LegRecords,
 ) -> SofiExercise {
     let p = &honest.precommit();
     let legs: Vec<PrecommitLeg> = p
@@ -2379,7 +2381,8 @@ fn reaimed(
             .map(DlvPolicyFulfillmentBody::encode)
             .collect(),
         honest.closure().to_vec(),
-        records,
+        records.records,
+        records.proof,
     )
     .expect("an exercise")
 }
@@ -2428,10 +2431,10 @@ async fn an_exercise_no_proof_can_be_made_for_holds_no_key() {
             // kept; the exercise carries none.
             asked.borrow_mut().push(
                 crate::sdk::sofi_advance::leg_records(&verifier, objects)
-                    .map(|records| records.len())
+                    .map(|records| records.records.len())
                     .map_err(|why| why.to_string()),
             );
-            Vec::new()
+            dsm::sofi::vault_proof::LegRecords::default()
         },
     );
     assert!(
@@ -2595,7 +2598,7 @@ async fn an_unsigned_exercise_at_a_successor_key_takes_nothing() {
         .expect("B's exercise holds the key it consumed");
 
     let unsigned = reaimed(&honest, &m.vault_id, &r1, 0, &|_| vec![0x77; 8], &|_| {
-        Vec::new()
+        dsm::sofi::vault_proof::LegRecords::default()
     });
     assert!(recognize_exercise(&unsigned.encode()).is_none());
     let cell = attempt_cell(&set, &m.vault_id, &r1, 0).expect("the first key at R1");
@@ -2678,7 +2681,7 @@ async fn junk_at_more_attempt_keys_than_one_walk_examines_holds_none_of_them() {
             &r1,
             attempt,
             &|digest| dsm::crypto::sphincs::sphincs_sign(&secret_key, &digest).expect("B signs"),
-            &|_| Vec::new(),
+            &|_| dsm::sofi::vault_proof::LegRecords::default(),
         );
         assert!(recognize_exercise(&junk.encode()).is_none());
         let cell = attempt_cell(&set, &m.vault_id, &r1, attempt).expect("the attempt key");
@@ -2842,7 +2845,8 @@ async fn an_exercise_carrying_other_bytes_than_its_closure_holds_no_key() {
             .map(DlvPolicyFulfillmentBody::encode)
             .collect(),
         vec![b"not the object its reference names".to_vec(); references],
-        records,
+        records.records,
+        records.proof,
     )
     .expect("an exercise's shape")
     .encode();

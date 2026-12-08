@@ -687,7 +687,7 @@ pub struct Verifier<'a, R: SofiReads + ?Sized> {
     heads: std::sync::Mutex<BTreeMap<D32, Option<super::vault_proof::ProvenVaultHead>>>,
 }
 
-/// Why the proof records of a swap's legs are not made
+/// Why the records of a swap's legs and their proof are not made
 /// ([`Verifier::leg_records`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LegProofMissing {
@@ -954,6 +954,33 @@ struct WalkedKey<'a> {
 
 fn short_id(id: &D32) -> String {
     crate::utils::text_id::encode_base32_crockford(id)
+}
+
+/// Each leg's parent, by `(vault id, parent root)`.
+type LegParents = Vec<((D32, D32), super::vault_proof::LegParent)>;
+
+/// The step of each leg of `precommit`, over `validated`, each from its
+/// parent among `parents`.
+fn steps_from(
+    precommit: &TraderPrecommitBody,
+    fulfillment: &TraderFulfillmentBody,
+    preimage: &SettlementPreimage,
+    validated: &Evidence,
+    parents: &LegParents,
+) -> Result<super::vault_proof::LegSteps, LegProofMissing> {
+    super::vault_proof::leg_steps(
+        precommit,
+        fulfillment,
+        preimage,
+        validated,
+        &|vault_id, root| {
+            parents
+                .iter()
+                .find(|(at, _)| *at == (*vault_id, *root))
+                .map(|(_, parent)| parent.clone())
+        },
+    )
+    .map_err(|e| LegProofMissing::NotProven(e.to_string()))
 }
 
 impl<R: SofiReads + ?Sized> Verifier<'_, R> {
@@ -1744,16 +1771,81 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
         self.rebuild(precommit, fulfillment, Rebuilt::ForItsKeys)
     }
 
-    /// The proof record of each leg of the swap `objects` are, in `P`'s leg
-    /// order: each extended from the proof accepted with the vault's state
-    /// at the leg's parent root, as this verifier established it from the
-    /// accepted genesis. The inner `Err` says why they are not made.
+    /// The record of each leg of the swap `objects` are, in `P`'s leg
+    /// order, and the one proof of them all: each leg's step extended from
+    /// the proof accepted with the vault's state at the leg's parent root,
+    /// as this verifier established it from the accepted genesis. The inner
+    /// `Err` says why they are not made.
     pub fn leg_records(
         &self,
         objects: &ExerciseObjects<'_>,
-    ) -> Result<Result<Vec<Vec<u8>>, LegProofMissing>, VerifierFailure> {
-        let mut parents = Vec::with_capacity(objects.precommit.legs().len());
-        for leg in objects.precommit.legs() {
+    ) -> Result<Result<super::vault_proof::LegRecords, LegProofMissing>, VerifierFailure> {
+        Ok(match self.leg_steps(objects)? {
+            Ok(steps) => steps
+                .prove()
+                .map_err(|e| LegProofMissing::NotProven(e.to_string())),
+            Err(why) => Err(why),
+        })
+    }
+
+    /// The step of each leg of the swap `objects` are, each with the vault
+    /// at its parent root as this verifier established it from the accepted
+    /// genesis: everything [`Self::leg_records`] reads, with nothing proven
+    /// yet. What it returns borrows nothing and reads nothing more, so it
+    /// may be proven while the operation's other stages run.
+    pub fn leg_steps(
+        &self,
+        objects: &ExerciseObjects<'_>,
+    ) -> Result<Result<super::vault_proof::LegSteps, LegProofMissing>, VerifierFailure> {
+        let parents = match self.leg_parents(objects.precommit)? {
+            Ok(parents) => parents,
+            Err(why) => return Ok(Err(why)),
+        };
+        let validated = match self.acquire_evidence(
+            objects.precommit,
+            objects.preimage,
+            objects.own_objects,
+        )? {
+            Acquired::Complete(validated) => validated,
+            Acquired::Exhausted(missing) => return Ok(Err(LegProofMissing::Evidence(missing))),
+        };
+        Ok(steps_from(
+            objects.precommit,
+            objects.fulfillment,
+            objects.preimage,
+            &validated,
+            &parents,
+        ))
+    }
+
+    /// [`Self::leg_steps`] over `validated`, the evidence the route `P` and
+    /// `P(E)` name was validated on, in the caller's hand: nothing of it is
+    /// acquired again. A producer has it from the moment its draft is
+    /// checked, before `F` is signed or anything is published, and `F`'s
+    /// body from the moment it is built, so its proof is made while it
+    /// signs, publishes and decides `F`'s conformance. The steps are the
+    /// ones [`Self::leg_steps`] returns for the same objects.
+    pub fn leg_steps_over(
+        &self,
+        precommit: &TraderPrecommitBody,
+        preimage: &SettlementPreimage,
+        fulfillment: &TraderFulfillmentBody,
+        validated: &Evidence,
+    ) -> Result<Result<super::vault_proof::LegSteps, LegProofMissing>, VerifierFailure> {
+        Ok(match self.leg_parents(precommit)? {
+            Ok(parents) => steps_from(precommit, fulfillment, preimage, validated, &parents),
+            Err(why) => Err(why),
+        })
+    }
+
+    /// The vault each leg of `precommit` is proven from, by vault and parent
+    /// root ([`Self::leg_parent`]).
+    fn leg_parents(
+        &self,
+        precommit: &TraderPrecommitBody,
+    ) -> Result<Result<LegParents, LegProofMissing>, VerifierFailure> {
+        let mut parents = Vec::with_capacity(precommit.legs().len());
+        for leg in precommit.legs() {
             match self.leg_parent(&leg.vault_id, &leg.parent_root)? {
                 Some(parent) => parents.push(((leg.vault_id, leg.parent_root), parent)),
                 None => {
@@ -1763,27 +1855,7 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
                 }
             }
         }
-        let validated = match self.acquire_evidence(
-            objects.precommit,
-            objects.preimage,
-            objects.own_objects,
-        )? {
-            Acquired::Complete(validated) => validated,
-            Acquired::Exhausted(missing) => return Ok(Err(LegProofMissing::Evidence(missing))),
-        };
-        Ok(super::vault_proof::prove_legs(
-            objects.precommit,
-            objects.fulfillment,
-            objects.preimage,
-            &validated,
-            &|vault_id, root| {
-                parents
-                    .iter()
-                    .find(|(at, _)| *at == (*vault_id, *root))
-                    .map(|(_, parent)| parent.clone())
-            },
-        )
-        .map_err(|e| LegProofMissing::NotProven(e.to_string())))
+        Ok(Ok(parents))
     }
 
     fn rebuild(
@@ -1809,16 +1881,16 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
             Acquired::Exhausted(missing) => return Ok(Err(RebuildMissing::Evidence(missing))),
         };
         // Rebuilt as the position's objects, it is no vault's trade: it
-        // carries no proof record, is read from no key and consumes nothing
-        // (SoFi Amendment S36). Rebuilt for its keys, it carries the proof
-        // of each leg, made here: what holds a key is recognized from the
-        // key's own bytes, records and all.
+        // carries no record and no proof, is read from no key and consumes
+        // nothing (SoFi Amendment S36). Rebuilt for its keys, it carries
+        // each leg's record and their one proof, made here: what holds a key
+        // is recognized from the key's own bytes, records and all.
         let records = match rebuilt {
             Rebuilt::ForItsKeys => match self.leg_records(&objects)? {
                 Ok(records) => records,
                 Err(why) => return Ok(Err(RebuildMissing::Proof(why.to_string()))),
             },
-            Rebuilt::Objects => Vec::new(),
+            Rebuilt::Objects => super::vault_proof::LegRecords::default(),
         };
         let exercise = match super::exercise::exercise_from_objects(&objects, &evidence, records) {
             Ok(exercise) => exercise,

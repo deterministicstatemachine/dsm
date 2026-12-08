@@ -31,7 +31,7 @@ use crate::route_chain::{
 use super::conformance::closure_object_verifies;
 use super::derive;
 use super::publication::{recognize_policy_fulfillment, Publication, Signed};
-use super::vault_proof::{check_record, CheckedRecord, VaultHeader};
+use super::vault_proof::{check_records, CheckedRecord, LegRecords, VaultHeader};
 use super::signature::authorize;
 use super::wire::{
     AuthorizedSofiResolutionClaim, DlvPolicyFulfillmentBody, SettlementBody, SettlementPreimage,
@@ -45,8 +45,9 @@ type D32 = [u8; 32];
 /// so the pair is what `K_root(q)` holds (SoFi Amendment S40), `P(E)` recomputes
 /// `P`'s `E`, the witnesses are the set `F` commits, the closure carries
 /// one object per reference in `𝒞_E^pre`, and a swap carries, for each leg
-/// of `P`, a proof record Core verified whose header is the leg's own: its
-/// vault, its parent root, the key `F`'s attempt derives there, and `E`.
+/// of `P`, a record whose header is the leg's own (its vault, its parent
+/// root, the key `F`'s attempt derives there, and `E`), all of them records
+/// of the exercise's one proof, which Core verified (SoFi Amendment S45).
 /// [`recognize_exercise`] is its only
 /// constructor and the fields are read-only, so every one of these bindings
 /// holds for every value of the type.
@@ -151,15 +152,16 @@ impl std::error::Error for ExerciseBuildError {}
 /// The exercise of a position, from its objects: `F` in its envelope, `P`
 /// bare (SoFi Amendment S40), `P(E)`, the canonical witnesses derived from `P` and the
 /// shadows `P(E)` commits, every closure object in reference order from
-/// the evidence its conformance is decided on, and `records`, a swap's proof
-/// record of each leg in `P`'s leg order (`vault_proof::prove_legs`), none
-/// for a close or a release. A function of public objects
+/// the evidence its conformance is decided on, and `records`, the record of
+/// each leg in `P`'s leg order with the one proof of them all
+/// (`vault_proof::LegSteps::prove`), neither for an exercise rebuilt from
+/// published objects alone. A function of public objects
 /// (SoFi Amendment S25): whoever builds it — the trader writing its legs, or
 /// a verifier whose key another exercise holds — builds the same exercise.
 pub fn exercise_from_objects(
     objects: &super::resolve::ExerciseObjects<'_>,
     evidence: &super::conformance::ConformanceEvidence,
-    records: Vec<Vec<u8>>,
+    records: LegRecords,
 ) -> Result<SofiExercise, ExerciseBuildError> {
     let wire = |e: &dyn core::fmt::Display| ExerciseBuildError::Wire(e.to_string());
     let canonical = derive::canonical_legs(objects.preimage)
@@ -205,7 +207,8 @@ pub fn exercise_from_objects(
         objects.preimage.encode().map_err(|e| wire(&e))?,
         witnesses,
         closure,
-        records,
+        records.records,
+        records.proof,
     )
     .map_err(|e| wire(&e))
 }
@@ -215,7 +218,48 @@ pub fn exercise_from_objects(
 /// swap without the verified proof record of every leg is not one: this is
 /// what every read of a vault's key recognizes with.
 pub fn recognize_exercise(bytes: &[u8]) -> Option<RecognizedExercise> {
-    recognize(bytes, Records::Carried)
+    if let Some(recognized) = recognized_before(bytes) {
+        return Some(recognized);
+    }
+    let recognized = recognize(bytes, Records::Carried)?;
+    keep_recognized(bytes, &recognized);
+    Some(recognized)
+}
+
+/// The exercises this process recognized last, each with its exact bytes.
+/// Recognition is a function of the bytes alone, and one operation reads the
+/// same exercise at every key it names: a trader's own swap was recognized
+/// when it was built, when its first key was read back, once for each leg,
+/// and once for each header pointer, every time verifying each leg's proof
+/// and `F`'s signature again (about 0.4 s a time on a Galaxy A16, measured
+/// 2026-12-08). Bytes that compare equal to bytes already recognized are the
+/// same exercise, so the objects recognized then are handed back. Only
+/// recognized bytes are kept, matched whole, never by a digest: bytes that
+/// differ anywhere are recognized from scratch.
+static RECOGNIZED: parking_lot::Mutex<Vec<(Vec<u8>, RecognizedExercise)>> =
+    parking_lot::Mutex::new(Vec::new());
+
+/// How many recognized exercises are kept: an operation's own, and the
+/// newest operation of each vault a quote or a walk reads beside it. An
+/// exercise is under a megabyte.
+const RECOGNIZED_KEPT: usize = 16;
+
+fn recognized_before(bytes: &[u8]) -> Option<RecognizedExercise> {
+    let kept = RECOGNIZED.lock();
+    kept.iter()
+        .find(|(held, _)| held.as_slice() == bytes)
+        .map(|(_, recognized)| recognized.clone())
+}
+
+fn keep_recognized(bytes: &[u8], recognized: &RecognizedExercise) {
+    let mut kept = RECOGNIZED.lock();
+    if kept.iter().any(|(held, _)| held.as_slice() == bytes) {
+        return;
+    }
+    if kept.len() == RECOGNIZED_KEPT {
+        kept.remove(0);
+    }
+    kept.push((bytes.to_vec(), recognized.clone()));
 }
 
 /// The objects of a position a verifier rebuilt from what is published
@@ -307,16 +351,17 @@ fn recognize(bytes: &[u8], carried: Records) -> Option<RecognizedExercise> {
             return None;
         }
     }
-    // An exercise carries the proof record of each leg's new generation: a
+    // An exercise carries the record of each leg's new generation, a
     // swap's, a close's or a release's, since each changes the vault's
-    // authenticated state. Each is the record of the header this exercise's
-    // own objects name: the leg's vault and parent root from `P`, the key
-    // `F`'s attempt derives there, `E` as `P(E)` recomputes it, and the op
-    // digest the settlement names (a release's verdict cell and outcome;
-    // none for a swap or a close). The root and the generation are the
-    // record's, held to Core's own fold where the consumption is judged.
-    // Nothing of the header is a hash of these bytes or of the proof, so
-    // neither commits the other.
+    // authenticated state, and the one proof of them all (SoFi Amendment
+    // S45). Each is the record of the header this exercise's own objects
+    // name: the leg's vault and parent root from `P`, the key `F`'s attempt
+    // derives there, `E` as `P(E)` recomputes it, and the op digest the
+    // settlement names (a release's verdict cell and outcome; none for a
+    // swap or a close). The root and the generation are the record's, held
+    // to Core's own fold where the consumption is judged. Nothing of the
+    // header is a hash of these bytes or of the proof, so neither commits
+    // the other.
     let records = if carried == Records::None {
         if !exercise.records().is_empty() {
             return None;
@@ -334,23 +379,21 @@ fn recognize(bytes: &[u8], carried: Records) -> Option<RecognizedExercise> {
             } => Some((verdict_cell, outcome.as_slice())),
             SettlementBody::Swap { .. } | SettlementBody::Close { .. } => None,
         });
-        let mut records = Vec::with_capacity(exercise.records().len());
-        for (leg, bytes) in precommit.legs().iter().zip(exercise.records()) {
+        // The proof is verified once, for every leg's record.
+        let records = match check_records(exercise.records(), exercise.proof()) {
+            Ok(records) => records,
+            Err(why) => {
+                log::info!("[sofi exercise] not an exercise: its records are refused: {why}");
+                return None;
+            }
+        };
+        for (leg, record) in precommit.legs().iter().zip(&records) {
             let attempt = fulfillment
                 .body
                 .attempts()
                 .iter()
                 .find(|a| a.vault_id == leg.vault_id)?
                 .attempt;
-            let record = match check_record(bytes) {
-                Ok(record) => record,
-                Err(why) => {
-                    log::info!(
-                        "[sofi exercise] not an exercise: its record of a leg is refused: {why}"
-                    );
-                    return None;
-                }
-            };
             let named = VaultHeader {
                 vault_id: leg.vault_id,
                 parent_root: leg.parent_root,
@@ -364,7 +407,6 @@ fn recognize(bytes: &[u8], carried: Records) -> Option<RecognizedExercise> {
             {
                 return None;
             }
-            records.push(record);
         }
         records
     };
@@ -788,19 +830,24 @@ pub(crate) mod fixtures {
         crate::crypto::sphincs::sphincs_sign(&trader_keys().1, &digest).unwrap()
     }
 
-    /// The proof record of each leg of the fixture's operation under `fb`,
-    /// in `P`'s leg order: a swap's, a close's or a release's, each the
-    /// first step of a chain that starts at the fixture vault's own root. A
-    /// record is proven once per header and kept: the fixtures build the
-    /// same operation many times.
-    pub(crate) fn records(f: &Fixture, fb: &TraderFulfillmentBody) -> Vec<Vec<u8>> {
+    /// The record of each leg of the fixture's operation under `fb`, in
+    /// `P`'s leg order, and the one proof of them all: a swap's, a close's or
+    /// a release's, each leg the first step of a chain that starts at the
+    /// fixture vault's own root. An operation is proven once per set of
+    /// headers and kept: the fixtures build the same operation many times.
+    pub(crate) fn records(
+        f: &Fixture,
+        fb: &TraderFulfillmentBody,
+    ) -> crate::sofi::vault_proof::LegRecords {
         use crate::sofi::validation::vault_post_states;
+        use crate::sofi::vault_proof::LegRecords;
         use crate::sofi::wire::{CoreEntry, VaultRelationshipLeaf};
         use std::collections::BTreeMap;
         use std::sync::{Mutex, OnceLock};
-        static PROVEN: OnceLock<Mutex<BTreeMap<D32, Vec<u8>>>> = OnceLock::new();
+        static PROVEN: OnceLock<Mutex<BTreeMap<Vec<D32>, LegRecords>>> = OnceLock::new();
         let posts = vault_post_states(&f.precommit, fb, &f.preimage, &f.evidence).unwrap();
-        f.precommit
+        let legs: Vec<_> = f
+            .precommit
             .legs()
             .iter()
             .map(|leg| {
@@ -827,13 +874,20 @@ pub(crate) mod fixtures {
                     settlement: *f.precommit.external_commitment(),
                 }
                 .commitment();
-                let proven = PROVEN.get_or_init(|| Mutex::new(BTreeMap::new()));
-                if let Some(record) = proven.lock().unwrap().get(&header) {
-                    return record.clone();
-                }
-                // The fixture vault's tree at the leg's parent: its state
-                // leaf and the trader's relationship leaf, as the core's
-                // own entries state them.
+                (leg, post, header)
+            })
+            .collect();
+        let headers: Vec<D32> = legs.iter().map(|(_, _, header)| *header).collect();
+        let proven = PROVEN.get_or_init(|| Mutex::new(BTreeMap::new()));
+        if let Some(records) = proven.lock().unwrap().get(&headers) {
+            return records.clone();
+        }
+        // Each fixture vault's tree at its leg's parent: its state leaf and
+        // the trader's relationship leaf, as the core's own entries state
+        // them.
+        let trees: Vec<_> = legs
+            .iter()
+            .map(|(leg, _, _)| {
                 let core = f
                     .preimage
                     .dlv_cores()
@@ -860,16 +914,30 @@ pub(crate) mod fixtures {
                         ));
                     }
                 }
-                let tree =
-                    crate::sofi::frontier::vault_tree_at(&leg.vault_id, &leg.parent_root, &rows)
-                        .unwrap();
-                let record = crate::sofi::vault_proof::prove_step(None, &tree, post)
+                crate::sofi::frontier::vault_tree_at(&leg.vault_id, &leg.parent_root, &rows)
                     .unwrap()
-                    .encode();
-                proven.lock().unwrap().insert(header, record.clone());
-                record
             })
-            .collect()
+            .collect();
+        let steps: Vec<_> = legs
+            .iter()
+            .zip(&trees)
+            .map(|((_, post, _), tree)| (None, tree, *post))
+            .collect();
+        // One proof holds at most `ROUTE_MAX_LEGS` steps (SoFi Amendment
+        // S45), so a route past the cap has no proof of its own: whoever
+        // writes one can only carry a proof of fewer steps. The fixture's is
+        // the proof of its first `ROUTE_MAX_LEGS` legs beside the record of
+        // every leg. A route within the cap is proven whole.
+        let mut records = LegRecords::default();
+        for part in steps.chunks(crate::sofi::wire::ROUTE_MAX_LEGS) {
+            let proven = crate::sofi::vault_proof::prove_steps(part).unwrap();
+            records.records.extend(proven.records);
+            if records.proof.is_empty() {
+                records.proof = proven.proof;
+            }
+        }
+        proven.lock().unwrap().insert(headers, records.clone());
+        records
     }
 
     /// An exercise with the precommit and fulfillment body it carries.
@@ -919,6 +987,7 @@ pub(crate) mod fixtures {
             crate::sofi::validation::fixtures::TRADER_ATT_A,
         )
         .unwrap();
+        let carried = records(f, &fb);
         let x = SofiExercise::new(
             Publication::Fulfillment {
                 body: &fb,
@@ -935,7 +1004,8 @@ pub(crate) mod fixtures {
             // 𝒞_E^pre references the parent P names and the trader's
             // balances before the trade; the exercise carries them.
             f.closure_in_order(),
-            records(f, &fb),
+            carried.records,
+            carried.proof,
         )
         .unwrap();
         Built {
@@ -975,6 +1045,29 @@ mod tests {
         assert_eq!(r.preimage, f.preimage);
         assert_eq!(r.external_commitment, *p.external_commitment());
         assert_eq!(r.witnesses.len(), 2);
+    }
+
+    /// Bytes recognized once are recognized again as the same objects, and
+    /// only those bytes: with the honest exercise already recognized, the
+    /// same bytes with one byte changed, or cut short, are still nothing.
+    #[test]
+    fn bytes_recognized_before_are_the_same_exercise_and_changed_bytes_are_nothing() {
+        let f = swap_fixture_n(2);
+        let Built { exercise: x, .. } = exercise(&f, &[0, 1]);
+        let bytes = x.encode();
+        let first = recognize_exercise(&bytes).unwrap();
+        assert_eq!(recognize_exercise(&bytes).unwrap(), first);
+        for at in [0, bytes.len() / 4, bytes.len() / 2, bytes.len() - 1] {
+            let mut changed = bytes.clone();
+            changed[at] ^= 1;
+            assert!(recognized_before(&changed).is_none());
+            assert!(recognize_exercise(&changed).is_none(), "byte {at} changed");
+        }
+        let cut = &bytes[..bytes.len() - 1];
+        assert!(recognized_before(cut).is_none());
+        assert!(recognize_exercise(cut).is_none());
+        // The honest bytes are still the exercise they were.
+        assert_eq!(recognize_exercise(&bytes).unwrap(), first);
     }
 
     /// P1: an exercise names exactly the keys its F and P name. The same
@@ -1019,6 +1112,7 @@ mod tests {
             x.witnesses().to_vec(),
             x.closure().to_vec(),
             x.records().to_vec(),
+            x.proof().to_vec(),
         )
         .unwrap();
         assert!(recognize_exercise(&bent.encode()).is_none());
@@ -1030,6 +1124,7 @@ mod tests {
             x.witnesses().to_vec(),
             x.closure().to_vec(),
             x.records().to_vec(),
+            x.proof().to_vec(),
         )
         .unwrap();
         assert!(recognize_exercise(&bent.encode()).is_none());
@@ -1043,6 +1138,7 @@ mod tests {
             ws,
             x.closure().to_vec(),
             x.records().to_vec(),
+            x.proof().to_vec(),
         )
         .unwrap();
         assert!(recognize_exercise(&bent.encode()).is_none());
@@ -1060,6 +1156,7 @@ mod tests {
             ws,
             x.closure().to_vec(),
             x.records().to_vec(),
+            x.proof().to_vec(),
         )
         .unwrap();
         assert!(recognize_exercise(&bent.encode()).is_none());
@@ -1090,6 +1187,7 @@ mod tests {
                 honest.exercise.witnesses().to_vec(),
                 honest.exercise.closure().to_vec(),
                 honest.exercise.records().to_vec(),
+                honest.exercise.proof().to_vec(),
             )
             .unwrap()
             .encode()
@@ -1221,6 +1319,7 @@ mod tests {
             x.witnesses().to_vec(),
             x.closure().to_vec(),
             x.records().to_vec(),
+            x.proof().to_vec(),
         )
         .unwrap();
         assert!(recognize_exercise(&bent.encode()).is_none());
@@ -1302,6 +1401,7 @@ mod tests {
             built.exercise.witnesses().to_vec(),
             built.exercise.closure().to_vec(),
             built.exercise.records().to_vec(),
+            built.exercise.proof().to_vec(),
         )
         .unwrap()
         .encode();
@@ -1400,9 +1500,10 @@ mod tests {
         let bytes = built.exercise.encode();
         let leg = &built.precommit.legs()[0];
         let e = *built.precommit.external_commitment();
-        let record = super::fixtures::records(&f, &built.fulfillment)
-            .iter()
-            .map(|record| crate::sofi::vault_proof::check_record(record).expect("the record"))
+        let carried = super::fixtures::records(&f, &built.fulfillment);
+        let record = crate::sofi::vault_proof::check_records(&carried.records, &carried.proof)
+            .expect("the records")
+            .into_iter()
             .find(|record| record.header().vault_id == leg.vault_id)
             .expect("the leg's record");
         let named = *record.parent_commitment();
@@ -1563,6 +1664,7 @@ mod tests {
         witnesses: Vec<Vec<u8>>,
         closure: Vec<Vec<u8>>,
         records: Vec<Vec<u8>>,
+        proof: Vec<u8>,
     ) -> Vec<u8> {
         SofiExercise::new(
             Publication::Fulfillment {
@@ -1576,6 +1678,7 @@ mod tests {
             witnesses,
             closure,
             records,
+            proof,
         )
         .unwrap()
         .encode()
@@ -1630,6 +1733,7 @@ mod tests {
                 x.witnesses().to_vec(),
                 x.closure().to_vec(),
                 x.records().to_vec(),
+                x.proof().to_vec(),
             )
         };
         assert!(
@@ -1691,6 +1795,7 @@ mod tests {
                 .collect(),
             x.closure().to_vec(),
             x.records().to_vec(),
+            x.proof().to_vec(),
         );
         assert!(recognize_exercise(&bytes).is_none());
     }
@@ -1729,6 +1834,7 @@ mod tests {
                 .collect(),
             other.closure_in_order(),
             x.records().to_vec(),
+            x.proof().to_vec(),
         );
         assert!(recognize_exercise(&bytes).is_none());
     }
@@ -1753,6 +1859,7 @@ mod tests {
             witnesses,
             x.closure().to_vec(),
             x.records().to_vec(),
+            x.proof().to_vec(),
         );
         assert!(recognize_exercise(&bytes).is_none());
     }
@@ -1779,6 +1886,7 @@ mod tests {
             x.witnesses().to_vec(),
             closure,
             x.records().to_vec(),
+            x.proof().to_vec(),
         );
         assert!(recognize_exercise(&bytes).is_none());
     }
@@ -1805,6 +1913,7 @@ mod tests {
             x.witnesses().to_vec(),
             closure,
             x.records().to_vec(),
+            x.proof().to_vec(),
         );
         assert!(recognize_exercise(&bytes).is_none());
     }

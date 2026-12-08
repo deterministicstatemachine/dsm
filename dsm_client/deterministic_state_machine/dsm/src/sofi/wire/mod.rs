@@ -102,10 +102,12 @@
 //! `0x0038`, `1..=CANONICAL_MAX_LEGS`, in P's leg order · 6 `closure`
 //! `seq<var bytes>`, `0..=MAX_CLOSURE_REFS`, in `𝒞_E^pre` reference order · 7
 //! `records` `seq<var bytes>`, `0..=CANONICAL_MAX_LEGS`, each at most
-//! `MAX_EXERCISE_RECORD_BYTES`: a swap's proof record of each leg's new
-//! generation, in P's leg order (`sofi::vault_proof`); none for a close or a
-//! release. Schema 2. The whole object is bounded by `MAX_EXERCISE_BYTES`, a
-//! member's cell value cap.
+//! `MAX_EXERCISE_RECORD_BYTES`: the record of each leg's new generation, in
+//! P's leg order (`sofi::vault_proof`) · 8 `proof` var bytes, at most
+//! `MAX_EXERCISE_PROOF_BYTES`: the one proof of every record's step
+//! (`vault_proof::ExerciseProof`, SoFi Amendment S45), empty exactly when there
+//! is no record. Schema 4. The whole object is bounded by
+//! `MAX_EXERCISE_BYTES`, a member's cell value cap.
 //!
 //! `0x004D TraderRelationshipLeaf` (the `R_econ` leaf state, at `k_{T,v}`):
 //! 1 `vault_id` digest32 · 2 `leaf` digest32 (`hʲ`).
@@ -265,18 +267,23 @@ pub const MAX_CLOSURE_REFS: usize = 64;
 /// 218,735 bytes before `C_q`), inside this bound with room for seven more
 /// core entries.
 ///
-/// Each leg of a swap adds its proof record
+/// An exercise adds the one proof of its legs' steps
+/// ([`MAX_EXERCISE_PROOF_BYTES`]) and each leg's record
 /// ([`MAX_EXERCISE_RECORD_BYTES`]), and beta's routes have at most
 /// [`ROUTE_MAX_LEGS`] legs.
-pub const MAX_EXERCISE_BYTES: usize = 320 * 1024 + ROUTE_MAX_LEGS * MAX_EXERCISE_RECORD_BYTES;
-/// The largest proof record an exercise carries for one leg. Measured
-/// 2026-12-04 over eight consecutive steps of one vault at rate 1/2
-/// (`vault_proof::tests::recursive_step_sizes`): the proof is 258,128 to
-/// 265,716 bytes at every step, the first included, and its claims 218. The
-/// rest of a record is the vault's leaves, 230 bytes of state and about 100
-/// per trader that ever traded with it. 384 KiB leaves about 120 KiB of
-/// leaves beside the proof.
-pub const MAX_EXERCISE_RECORD_BYTES: usize = 384 * 1024;
+pub const MAX_EXERCISE_BYTES: usize =
+    320 * 1024 + MAX_EXERCISE_PROOF_BYTES + ROUTE_MAX_LEGS * MAX_EXERCISE_RECORD_BYTES;
+/// The largest proof an exercise carries: one proof of every leg's step
+/// (SoFi Amendment S45). Measured at rate 1/2 on a Galaxy A16: a step that
+/// extends one proof is 258,128 to 265,716 bytes at every generation
+/// (2026-12-04, `vault_proof::tests::recursive_step_sizes`), and a node that
+/// verifies two proofs 301,920 (2026-12-08), which is what a two-leg route's
+/// proof does. Its claims are a few hundred bytes.
+pub const MAX_EXERCISE_PROOF_BYTES: usize = 512 * 1024;
+/// The largest record an exercise carries for one leg: the vault's leaves,
+/// 230 bytes of state and about 100 per trader that ever traded with it,
+/// and the leaves of its parent that the step wrote.
+pub const MAX_EXERCISE_RECORD_BYTES: usize = 128 * 1024;
 /// Canonical encoded bytes of one referenced object (transport excluded).
 pub const MAX_CLOSURE_OBJECT_BYTES: usize = 256 * 1024;
 /// Authorization envelopes one candidate may require.

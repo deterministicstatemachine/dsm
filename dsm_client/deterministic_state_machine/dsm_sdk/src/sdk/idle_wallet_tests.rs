@@ -193,3 +193,114 @@ async fn only_a_change_the_activity_mark_reads_wakes_the_backup_loop() {
         "a step recorded in a table the mark reads did not wake the backup loop"
     );
 }
+
+/// A backup gives way to an operation, and only that way round: while an
+/// operation holds its turn or waits for one, the backup's wait for the
+/// answer does not end; it ends once every operation has answered; and an
+/// operation that asks while the backup waits gets its turn without waiting
+/// for the backup, which takes no turn of its own. An operation that stops
+/// waiting for its turn is no longer waited for.
+/// MUTATION CONTROL: `answered` returning at once, or taking the turn it
+/// waits for, turns this red.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_backup_waits_for_every_operation_and_no_operation_waits_for_a_backup() {
+    use crate::sdk::vault_proof_io::PositionTurn;
+    let _hold = inbox_poller::hold_off_for_two_device_harness().await;
+    wallet_backup_flow::stop_for_test();
+    assert!(!PositionTurn::held());
+    tokio::time::timeout(Duration::from_secs(1), PositionTurn::answered())
+        .await
+        .expect("with no operation the backup does not wait");
+
+    let begun = wallet_backup_flow::operations_begun();
+    let first = PositionTurn::take().await;
+    assert_eq!(wallet_backup_flow::operations_begun(), begun + 1);
+    assert!(PositionTurn::held());
+    let backup = tokio::spawn(PositionTurn::answered());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !backup.is_finished(),
+        "the backup went on under an operation"
+    );
+
+    // A second operation asks while the backup waits: it gets the turn the
+    // first gives back, ahead of the backup, and the backup waits for it too.
+    let second = tokio::spawn(async {
+        let turn = PositionTurn::take().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(turn);
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !backup.is_finished(),
+        "the backup went on between two operations"
+    );
+    tokio::time::timeout(Duration::from_secs(5), second)
+        .await
+        .expect("the second operation did not wait for the backup")
+        .expect("the second operation");
+    tokio::time::timeout(Duration::from_secs(5), backup)
+        .await
+        .expect("the backup goes on once every operation has answered")
+        .expect("the backup's wait");
+    assert!(!PositionTurn::held());
+
+    // An operation that stops waiting for its turn is not waited for.
+    let held = PositionTurn::take().await;
+    let stopped = tokio::spawn(async {
+        let _turn = PositionTurn::take().await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    stopped.abort();
+    let ended = stopped
+        .await
+        .expect_err("the operation that was stopped got its turn");
+    assert!(ended.is_cancelled(), "the stopped operation: {ended}");
+    drop(held);
+    assert!(!PositionTurn::held());
+}
+
+/// After an operation the backup waits until none has begun for a window
+/// (`AFTER_AN_OPERATION` in the loop; owner, 2026-12-08): another operation
+/// inside the window starts it again, so a run of trades is backed up once,
+/// when it is over. With no operation since the last look there is no
+/// window. The window here is four seconds, on the test's own clock.
+/// MUTATION CONTROL: `operations_over` returning at once, or not starting
+/// the window again at an operation, turns this red.
+#[tokio::test]
+#[serial_test::serial]
+async fn the_backup_waits_out_the_window_after_the_last_operation() {
+    let _hold = inbox_poller::hold_off_for_two_device_harness().await;
+    wallet_backup_flow::stop_for_test();
+    let window = Duration::from_secs(4);
+
+    let mut seen = wallet_backup_flow::operations_begun();
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        wallet_backup_flow::operations_over(&mut seen, window),
+    )
+    .await
+    .expect("no operation, no window");
+
+    wallet_backup_flow::operation_begins();
+    let waiting = tokio::spawn(async move {
+        wallet_backup_flow::operations_over(&mut seen, window).await;
+    });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!waiting.is_finished(), "the window ended early");
+    // Another operation, half way through the window: it starts again, so
+    // three seconds on, a second past the first window's end, it still runs.
+    wallet_backup_flow::operation_begins();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        !waiting.is_finished(),
+        "an operation inside the window did not start it again"
+    );
+    tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("the window ends when no operation has begun for its length")
+        .expect("the wait");
+}
