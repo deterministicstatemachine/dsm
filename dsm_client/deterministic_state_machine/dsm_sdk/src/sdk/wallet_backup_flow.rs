@@ -13,7 +13,11 @@
 //! once the transaction's rows have landed ([`SETTLE`]); another transaction
 //! that comes while one is being written cancels it (owner, 2026-11-19: "If
 //! another transaction comes through, it should interrupt it and cancel it"),
-//! and the backup after that one is taken instead. The loop learns the wallet
+//! and the backup after that one is taken instead. A trade, a close, a
+//! release or a resolve is never held by a backup: one that begins cancels a
+//! backup being written, no backup starts while one runs, and the next backup
+//! waits until none has begun for [`AFTER_AN_OPERATION`] (owner, 2026-12-08),
+//! so a run of trades is backed up once, when it is over. The loop learns the wallet
 //! moved from the database itself: a change to a row of the tables the
 //! activity mark reads ([`MARK_READS`]) wakes it, and a wallet that does not
 //! move wakes nothing. Nothing is read on a timer.
@@ -37,6 +41,14 @@ type D32 = [u8; 32];
 /// A transaction writes several rows: it is backed up once none has landed for
 /// this long, so one transaction is one backup.
 pub const SETTLE: Duration = Duration::from_millis(1500);
+
+/// After a trade, a close, a release or a resolve, the backup waits until no
+/// other has begun and no row has landed for this long (owner, 2026-12-08:
+/// "it should be pausing until the trade's done and have a window of a
+/// cooldown or something before it tries again (to make sure there are no
+/// more trades)"): a run of trades is backed up once, when it is over. A
+/// backup asked for by hand is not held by it.
+pub const AFTER_AN_OPERATION: Duration = Duration::from_secs(60);
 
 /// The first wait before a backup that could not be written is tried again,
 /// the wallet still; it doubles each time, to [`RETRY_AT_MOST`].
@@ -839,6 +851,39 @@ pub fn row_changed(table: &str) {
     }
 }
 
+/// An operation asked for its turn at a position (a trade, a close, a
+/// release, a resolve): a backup being written is cancelled at once, before
+/// the operation has changed any row, and the loop is woken to write it
+/// again after the operation's answer.
+pub(crate) fn operation_begins() {
+    OPERATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    MOVED.notify_one();
+    MOVED_UNDER_A_WRITE.notify_waiters();
+}
+
+/// How many operations have asked for their turn in this process.
+static OPERATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many operations have asked for their turn in this process.
+pub(crate) fn operations_begun() -> u64 {
+    OPERATIONS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Wait out `window` after an operation ([`AFTER_AN_OPERATION`] in the
+/// loop), when one has begun since `seen`: every operation that begins and
+/// every row that lands starts the window again.
+pub(crate) async fn operations_over(seen: &mut u64, window: Duration) {
+    while operations_begun() != *seen {
+        *seen = operations_begun();
+        loop {
+            tokio::select! {
+                () = MOVED.notified() => *seen = operations_begun(),
+                () = tokio::time::sleep(window) => break,
+            }
+        }
+    }
+}
+
 /// What moving looks like from outside: the device head, the admitted register
 /// position and the in-flight steps. A step changes it the moment it lands.
 pub fn activity_mark() -> Result<D32, DsmError> {
@@ -882,6 +927,11 @@ pub async fn back_up_now(set: &StorageSet, mark: D32) -> Result<Attempt, DsmErro
     let moved = MOVED_UNDER_A_WRITE.notified();
     tokio::pin!(moved);
     moved.as_mut().enable();
+    // An operation that took its turn before this attempt listened for it
+    // cancels the attempt the same way.
+    if crate::sdk::vault_proof_io::PositionTurn::held() {
+        return Ok(Attempt::Cancelled);
+    }
     let keys = keys()?;
     let lock = slot_lock(own_device()?)?;
     let body = match snapshot()? {
@@ -1011,10 +1061,12 @@ async fn run() {
     }
     let mut backed_up: Option<D32> = None;
     let mut retry = RETRY_FIRST;
+    let mut operations = operations_begun();
     // A process starts as a move does: its first look comes once the wallet
     // has settled.
     loop {
         settled().await;
+        operations_over(&mut operations, AFTER_AN_OPERATION).await;
         if !after_every_transaction() {
             // Backed up by hand: the loop only waits for the next move, and
             // looks again then, in case its owner changed the setting.
@@ -1061,6 +1113,12 @@ async fn look(backed_up: &mut Option<D32>) -> Look {
             return Look::TryAgain;
         }
     }
+    // An operation still in its turn has writes of its own going out (a
+    // trade's header pointers follow its admit): the backup's upload waits
+    // for the operation's answer, and an operation that begins while it is
+    // written cancels it ([`operation_begins`]), so a backup never shares
+    // the uplink with an operation.
+    crate::sdk::vault_proof_io::PositionTurn::answered().await;
     match back_up_as_it_stands().await {
         Ok((mark, Attempt::Written(n))) => {
             *backed_up = Some(mark);

@@ -215,7 +215,48 @@ pub fn exercise_from_objects(
 /// swap without the verified proof record of every leg is not one: this is
 /// what every read of a vault's key recognizes with.
 pub fn recognize_exercise(bytes: &[u8]) -> Option<RecognizedExercise> {
-    recognize(bytes, Records::Carried)
+    if let Some(recognized) = recognized_before(bytes) {
+        return Some(recognized);
+    }
+    let recognized = recognize(bytes, Records::Carried)?;
+    keep_recognized(bytes, &recognized);
+    Some(recognized)
+}
+
+/// The exercises this process recognized last, each with its exact bytes.
+/// Recognition is a function of the bytes alone, and one operation reads the
+/// same exercise at every key it names: a trader's own swap was recognized
+/// when it was built, when its first key was read back, once for each leg,
+/// and once for each header pointer, every time verifying each leg's proof
+/// and `F`'s signature again (about 0.4 s a time on a Galaxy A16, measured
+/// 2026-12-08). Bytes that compare equal to bytes already recognized are the
+/// same exercise, so the objects recognized then are handed back. Only
+/// recognized bytes are kept, matched whole, never by a digest: bytes that
+/// differ anywhere are recognized from scratch.
+static RECOGNIZED: parking_lot::Mutex<Vec<(Vec<u8>, RecognizedExercise)>> =
+    parking_lot::Mutex::new(Vec::new());
+
+/// How many recognized exercises are kept: an operation's own, and the
+/// newest operation of each vault a quote or a walk reads beside it. An
+/// exercise is under a megabyte.
+const RECOGNIZED_KEPT: usize = 16;
+
+fn recognized_before(bytes: &[u8]) -> Option<RecognizedExercise> {
+    let kept = RECOGNIZED.lock();
+    kept.iter()
+        .find(|(held, _)| held.as_slice() == bytes)
+        .map(|(_, recognized)| recognized.clone())
+}
+
+fn keep_recognized(bytes: &[u8], recognized: &RecognizedExercise) {
+    let mut kept = RECOGNIZED.lock();
+    if kept.iter().any(|(held, _)| held.as_slice() == bytes) {
+        return;
+    }
+    if kept.len() == RECOGNIZED_KEPT {
+        kept.remove(0);
+    }
+    kept.push((bytes.to_vec(), recognized.clone()));
 }
 
 /// The objects of a position a verifier rebuilt from what is published
@@ -975,6 +1016,29 @@ mod tests {
         assert_eq!(r.preimage, f.preimage);
         assert_eq!(r.external_commitment, *p.external_commitment());
         assert_eq!(r.witnesses.len(), 2);
+    }
+
+    /// Bytes recognized once are recognized again as the same objects, and
+    /// only those bytes: with the honest exercise already recognized, the
+    /// same bytes with one byte changed, or cut short, are still nothing.
+    #[test]
+    fn bytes_recognized_before_are_the_same_exercise_and_changed_bytes_are_nothing() {
+        let f = swap_fixture_n(2);
+        let Built { exercise: x, .. } = exercise(&f, &[0, 1]);
+        let bytes = x.encode();
+        let first = recognize_exercise(&bytes).unwrap();
+        assert_eq!(recognize_exercise(&bytes).unwrap(), first);
+        for at in [0, bytes.len() / 4, bytes.len() / 2, bytes.len() - 1] {
+            let mut changed = bytes.clone();
+            changed[at] ^= 1;
+            assert!(recognized_before(&changed).is_none());
+            assert!(recognize_exercise(&changed).is_none(), "byte {at} changed");
+        }
+        let cut = &bytes[..bytes.len() - 1];
+        assert!(recognized_before(cut).is_none());
+        assert!(recognize_exercise(cut).is_none());
+        // The honest bytes are still the exercise they were.
+        assert_eq!(recognize_exercise(&bytes).unwrap(), first);
     }
 
     /// P1: an exercise names exactly the keys its F and P name. The same
