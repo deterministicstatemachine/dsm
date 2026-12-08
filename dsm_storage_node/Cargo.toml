@@ -46,7 +46,7 @@ reqwest = { version = "0.12.28", default-features = false, features = ["rustls-t
 
 # Database (PostgreSQL)
 tokio-postgres = { version = "0.7.17", default-features = false, features = ["runtime"] }
-deadpool-postgres = "0.14.1"
+deadpool-postgres = "0.15.0"
 tokio-postgres-rustls = "0.14"
 webpki-roots = "1.0.7"
 
