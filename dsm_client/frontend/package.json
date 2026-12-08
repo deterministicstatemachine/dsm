@@ -60,7 +60,7 @@
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
-    "@babel/core": "8.1.4",
+    "@babel/core": "8.1.5",
     "@bufbuild/protobuf": "^1.7.2",
     "@bufbuild/protoc-gen-es": "1.10.1",
     "@testing-library/jest-dom": "^8.0.0",
