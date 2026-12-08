@@ -1630,7 +1630,13 @@ async fn estimated(
                 ),
             ));
         }
-        return Ok(starts.into_iter().next().expect("one start"));
+        return match starts.into_iter().next() {
+            Some(start) => Ok(start),
+            None => Err(storage(
+                "vault genesis",
+                "no published genesis names this vault",
+            )),
+        };
     };
     let state = record.tree().state.clone();
     let terms = vault_terms(set, &state).await?;

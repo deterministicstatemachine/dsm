@@ -177,11 +177,6 @@ pub struct RegistrationRead {
     /// conditional claim (SoFi Amendment S20). `None` while the leader holds
     /// no claim.
     root_claim: Option<D32>,
-    /// The exact bytes final at `K_root(q)`: the trader's signed `C_q` when
-    /// the position is registered, which a position's exercise carries and a
-    /// verifier rebuilding it takes from here (SoFi Amendment S25). `None`
-    /// while no claim is final there.
-    root_claim_final: Option<Vec<u8>>,
 }
 
 impl RegistrationRead {
@@ -191,11 +186,6 @@ impl RegistrationRead {
 
     pub fn into_registration(self) -> Registration {
         self.registration
-    }
-
-    /// The exact bytes final at `K_root(q)`, if a claim is final there.
-    pub fn root_claim_final(&self) -> Option<&[u8]> {
-        self.root_claim_final.as_deref()
     }
 
     /// Whether this read is of the position `fulfillment` claims for
@@ -362,14 +352,9 @@ pub fn fulfillment_registered(
     root_evidence: &CellEvidence,
 ) -> Result<RegistrationRead, Missing> {
     let root = read_root_cell(&cells.root, root_evidence)?;
-    let (root_claim, root_claim_final) = match &root {
-        CellReading::Held {
-            id, value, state, ..
-        } => (
-            Some(*id),
-            matches!(state, ChainState::Final).then(|| value.clone()),
-        ),
-        CellReading::Open => (None, None),
+    let root_claim = match &root {
+        CellReading::Held { id, .. } => Some(*id),
+        CellReading::Open => None,
     };
     let registration = match evaluate(
         &cells.fulfillment,
@@ -412,7 +397,6 @@ pub fn fulfillment_registered(
         parent_root: cells.parent_root,
         registration,
         root_claim,
-        root_claim_final,
     })
 }
 

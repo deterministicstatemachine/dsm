@@ -53,7 +53,6 @@ type D32 = [u8; 32];
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecognizedExercise {
     fulfillment: Signed<TraderFulfillmentBody>,
-    resolution_claim: Vec<u8>,
     precommit: TraderPrecommitBody,
     preimage: SettlementPreimage,
     witnesses: Vec<DlvPolicyFulfillmentBody>,
@@ -86,13 +85,6 @@ impl RecognizedExercise {
     /// `F`, signed.
     pub fn fulfillment(&self) -> &Signed<TraderFulfillmentBody> {
         &self.fulfillment
-    }
-
-    /// What a relayer writes at `K_root(q)`: this exercise's `F` and `P`
-    /// (`0x007A`, SoFi Amendment S40). The claim it holds is
-    /// `derive::resolution_claim(P, F)`.
-    pub fn resolution_claim(&self) -> &[u8] {
-        &self.resolution_claim
     }
 
     /// `P`.
@@ -262,11 +254,13 @@ fn recognize(bytes: &[u8], carried: Records) -> Option<RecognizedExercise> {
     let pid = derive::precommit_id(&authorized.precommit);
     let fulfillment = authorized.fulfillment;
     let precommit = authorized.precommit;
-    let resolution_claim = match AuthorizedSofiResolutionClaim::new(
+    // The exercise's F and P are the value a relayer writes at `K_root(q)`
+    // (`0x007A`, SoFi Amendment S40).
+    match AuthorizedSofiResolutionClaim::new(
         exercise.fulfillment().to_vec(),
         exercise.precommit().to_vec(),
     ) {
-        Ok(held) => held.encode(),
+        Ok(..) => {}
         Err(why) => {
             log::info!("[sofi exercise] not an exercise: its F and P are no K_root value: {why}");
             return None;
@@ -376,7 +370,6 @@ fn recognize(bytes: &[u8], carried: Records) -> Option<RecognizedExercise> {
     };
     Some(RecognizedExercise {
         fulfillment,
-        resolution_claim,
         precommit,
         preimage,
         witnesses,
@@ -631,27 +624,8 @@ impl HeaderCell {
         })
     }
 
-    pub fn vault_id(&self) -> &D32 {
-        &self.vault_id
-    }
-
-    pub fn genesis_root(&self) -> &D32 {
-        &self.genesis_root
-    }
-
     pub fn routed(&self) -> &RoutedCell {
         &self.cell
-    }
-
-    /// What a writer of the exercise `e` names counts at this cell: the
-    /// copies of that exercise alone.
-    pub fn keeps_of<'c>(
-        &'c self,
-        e: &'c D32,
-    ) -> impl Fn(&crate::route_chain::RouteEntry) -> bool + Sync + 'c {
-        crate::route_chain::recognized_copies(&self.cell, move |bytes| {
-            header_exercise_of(self, e)(bytes).is_some()
-        })
     }
 
     /// `entry`, the bytes a seat holds at this cell, as an operation of
@@ -681,18 +655,6 @@ fn header_exercise(bytes: &[u8], vault_id: &D32, genesis_root: &D32) -> Option<R
         x.record_of(vault_id)
             .is_some_and(|record| record.chain_start() == genesis_root)
     })
-}
-
-/// The recognizer of a header cell for the one exercise `e` names.
-fn header_exercise_of<'c>(
-    cell: &'c HeaderCell,
-    e: &'c D32,
-) -> impl Fn(&[u8]) -> Option<(D32, RecognizedExercise)> + 'c {
-    move |bytes| {
-        header_exercise(bytes, &cell.vault_id, &cell.genesis_root)
-            .filter(|x| x.external_commitment == *e)
-            .map(|x| (x.external_commitment, x))
-    }
 }
 
 // ── the DLV's admission at its own cells ───────────────────────────────────
@@ -1201,22 +1163,22 @@ mod tests {
         let (p, fb) = (&honest.precommit, &honest.fulfillment);
         let x = &honest.exercise;
         let own = derive::resolution_claim(p, fb);
-        let recognized = recognize_exercise(&x.encode()).unwrap();
-        assert_eq!(
-            recognized.resolution_claim(),
+        assert!(
+            recognize_exercise(&x.encode()).is_some(),
+            "the exercise recognizes"
+        );
+        // The value a relayer carries is the exercise's own F and P.
+        let held =
             AuthorizedSofiResolutionClaim::new(x.fulfillment().to_vec(), x.precommit().to_vec())
                 .unwrap()
-                .encode()
-                .as_slice(),
-            "the value a relayer carries is the exercise's own F and P"
-        );
+                .encode();
         let k_root = crate::economic::register::economic_root_register_key(
             &own.genesis,
             &own.device_id,
             own.position,
         );
         assert_eq!(
-            crate::economic::register::root_claim_naming(recognized.resolution_claim(), &k_root),
+            crate::economic::register::root_claim_naming(&held, &k_root),
             Some(crate::economic::claim_envelope::RegisteredEconomicClaim::ConditionalSofi(own))
         );
         // Another fulfillment of this P is another claim: K_root(q) holds

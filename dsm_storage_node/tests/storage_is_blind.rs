@@ -40,9 +40,9 @@ const CELL_WRITE_CHECK: &[&str] = &["admit_cell_write", "admit_cell_append"];
 /// node runs before it takes a start at a device's backup slot (DSM Amendment
 /// A40; owner, 2026-11-23: "it needs the key to do such a thing"), which
 /// checks the start's signature against the slot it names and signs nothing;
-/// the digest a part is taken by; and the bound on a backup's parts. Nothing
-/// that seals, opens or signs.
-const BACKUP_SLOT_CHECK: &[&str] = &["admit_start", "part_digest", "MAX_PARTS"];
+/// the digest a part is taken by; and the bounds on a backup's parts (their
+/// count and a sealed part's size). Nothing that seals, opens or signs.
+const BACKUP_SLOT_CHECK: &[&str] = &["admit_start", "part_digest", "MAX_PARTS", "MAX_SEALED_PART"];
 
 /// The doorbell's name (owner, 2026-11-23: the node signals the phone when
 /// something is ready): the hash a node keeps in place of a device's doorbell

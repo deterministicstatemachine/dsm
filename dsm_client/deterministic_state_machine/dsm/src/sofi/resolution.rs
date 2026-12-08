@@ -196,27 +196,6 @@ pub struct VaultChain {
     not_complete: Option<String>,
 }
 
-/// Why a post state does not extend a chain: it was not built on the chain's
-/// head. A chain grows one realized consumption at a time, from its head.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NotTheHead {
-    pub head: Option<(u64, [u8; 32])>,
-    pub pre_generation: u64,
-    pub pre_root: [u8; 32],
-}
-
-impl core::fmt::Display for NotTheHead {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(
-            f,
-            "the post state was built on generation {} of the vault, which is not the \
-             chain's head {:?}",
-            self.pre_generation,
-            self.head.map(|(g, ..)| g)
-        )
-    }
-}
-
 impl VaultChain {
     /// The chain at its start: `R*_0`, the root of the genesis this verifier
     /// accepted (SoFi §19.8; §30 step 1).
@@ -253,25 +232,6 @@ impl VaultChain {
             roots: vec![*head.r_prev()],
             not_complete: None,
         }
-    }
-
-    /// Extend the chain by the consumption `post` recomputes: `R*_{g+1}` is
-    /// the post root of the exercise that consumed `R*_g`, and only a post
-    /// state built on the chain's head extends it.
-    pub fn extend(&mut self, post: &super::validation::VaultPostState) -> Result<(), NotTheHead> {
-        let head = self.head();
-        let at_head = head.is_some_and(|(generation, root)| {
-            generation == post.pre_generation() && root == *post.pre_root()
-        });
-        if !at_head || post.generation() != post.pre_generation() + 1 {
-            return Err(NotTheHead {
-                head,
-                pre_generation: post.pre_generation(),
-                pre_root: *post.pre_root(),
-            });
-        }
-        self.roots.push(*post.root());
-        Ok(())
     }
 
     /// Why the walk that built this chain did not reach the vault's head,

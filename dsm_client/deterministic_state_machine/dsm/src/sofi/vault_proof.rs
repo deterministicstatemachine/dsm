@@ -11,13 +11,13 @@
 //! reader checks the newest record's one proof, back to the vault's accepted
 //! genesis, and the one consumption it names, never the vault's history.
 //!
-//! What a record establishes, [`verify_record`] checks: the claims name this
+//! What a record establishes, [`check_record`] checks: the claims name this
 //! vault, its accepted genesis root as the chain's first root, and the
 //! record's root as its last; the attempt key is the one the record's parent
 //! root and attempt derive; the leaves rebuild the record's root; the proof
-//! verifies against the claims. That the record's trade consumed its parent
-//! is checked by the chain walk from the parent (`resolve`): the one step a
-//! reader judges.
+//! verifies against the claims. [`CheckedRecord::proven_from`] then takes it
+//! as the vault's head from the genesis a reader accepted. A record travels
+//! in the trade it proves (SoFi Amendment S36).
 
 use std::sync::Once;
 
@@ -25,10 +25,7 @@ use aggregation::{AggregateClaims, AggregateProof, OutputClaims, VaultStep};
 use leanvm_isa::Prover as _;
 use leanvm_prover::StableProver;
 
-use crate::common::domain_tags::{
-    TAG_DSM_SOFI_VAULT_HEADER, TAG_DSM_SOFI_VAULT_PROOF_GENERATION_LOCATOR,
-    TAG_DSM_SOFI_VAULT_PROOF_ROOT_LOCATOR,
-};
+use crate::common::domain_tags::TAG_DSM_SOFI_VAULT_HEADER;
 use crate::crypto::blake3::dsm_domain_hasher;
 
 use super::derive;
@@ -215,11 +212,8 @@ pub struct ProvenVaultHead {
     generation: u64,
     root: D32,
     r_prev: D32,
-    external_commitment: D32,
     tree: VaultTree,
-    parent_state: VaultStateLeaf,
     attempt: u64,
-    parent_link: Option<(D32, u64)>,
     parent_commitment: D32,
     commitment: D32,
     claims: Vec<u8>,
@@ -237,15 +231,6 @@ impl ProvenVaultHead {
     pub fn parent_commitment(&self) -> &D32 {
         &self.parent_commitment
     }
-    /// The attempt the proven step's trade was written at.
-    pub fn attempt(&self) -> u64 {
-        self.attempt
-    }
-    /// Where the trade that made [`Self::r_prev`] was written
-    /// ([`ProofRecord::parent_link`]).
-    pub fn parent_link(&self) -> Option<&(D32, u64)> {
-        self.parent_link.as_ref()
-    }
     pub fn vault_id(&self) -> &D32 {
         &self.vault_id
     }
@@ -259,18 +244,9 @@ impl ProvenVaultHead {
     pub fn r_prev(&self) -> &D32 {
         &self.r_prev
     }
-    /// `E` of the proven step's trade.
-    pub fn external_commitment(&self) -> &D32 {
-        &self.external_commitment
-    }
     /// The vault's whole tree at `root`.
     pub fn tree(&self) -> &VaultTree {
         &self.tree
-    }
-    /// The vault's state leaf at `r_prev`, which the record's own leaves
-    /// rebuild that root from: the state the proven step was priced on.
-    pub fn parent_state(&self) -> &VaultStateLeaf {
-        &self.parent_state
     }
 }
 
@@ -315,10 +291,6 @@ impl CheckedRecord {
     pub fn header(&self) -> &VaultHeader {
         &self.header
     }
-    /// The attempt the header's cell key was derived at.
-    pub fn attempt(&self) -> u64 {
-        self.attempt
-    }
     /// The root the proven chain starts at.
     pub fn chain_start(&self) -> &D32 {
         &self.chain_start
@@ -330,11 +302,6 @@ impl CheckedRecord {
     /// The vault's state leaf at the header's parent root.
     pub fn parent_state(&self) -> &VaultStateLeaf {
         &self.parent_state
-    }
-    /// Where the trade that made the header's parent root was written
-    /// ([`ProofRecord::parent_link`]).
-    pub fn parent_link(&self) -> Option<&(D32, u64)> {
-        self.parent_link.as_ref()
     }
     /// The commitment of this record's proof: the digest of the statement
     /// the proof is verified against, over its claims and the deferred claim
@@ -377,43 +344,14 @@ impl CheckedRecord {
             generation: self.header.generation,
             root: self.header.root,
             r_prev: self.header.parent_root,
-            external_commitment: self.header.settlement,
             tree: self.tree,
-            parent_state: self.parent_state,
             attempt: self.attempt,
-            parent_link: self.parent_link,
             parent_commitment: self.parent_commitment,
             commitment: self.commitment,
             claims: self.claims,
             proof: self.proof,
         })
     }
-}
-
-// ── where records are found ─────────────────────────────────────────────────
-
-/// `H(vault-proof-generation-locator ‖ v ‖ u64be(g))`: where `vault_id`'s
-/// records at `generation` are indexed.
-pub fn generation_locator(vault_id: &D32, generation: u64) -> D32 {
-    let mut hasher = dsm_domain_hasher(TAG_DSM_SOFI_VAULT_PROOF_GENERATION_LOCATOR);
-    hasher.update(vault_id);
-    hasher.update(&generation.to_be_bytes());
-    *hasher.finalize().as_bytes()
-}
-
-/// `H(vault-proof-root-locator ‖ v ‖ R)`: where `vault_id`'s records whose
-/// root is `root` are indexed.
-pub fn root_locator(vault_id: &D32, root: &D32) -> D32 {
-    let mut hasher = dsm_domain_hasher(TAG_DSM_SOFI_VAULT_PROOF_ROOT_LOCATOR);
-    hasher.update(vault_id);
-    hasher.update(root);
-    *hasher.finalize().as_bytes()
-}
-
-/// The vault, generation and root a record's bytes name, decoded and nothing
-/// else: what recognizes a record under its locators. Discovery only.
-pub fn record_names(bytes: &[u8]) -> Result<(D32, u64, D32), ProofRefused> {
-    ProofRecord::decode(bytes).map(|record| (record.vault_id, record.generation, record.root))
 }
 
 /// The vault's tree at its accepted genesis: the state leaf alone (SoFi
@@ -749,16 +687,6 @@ fn parent_state_of(
     Ok(tree.state)
 }
 
-/// Check `bytes` as `vault_id`'s record, its chain starting at
-/// `genesis_root`, the root of the genesis this verifier accepted.
-pub fn verify_record(
-    bytes: &[u8],
-    vault_id: &D32,
-    genesis_root: &D32,
-) -> Result<ProvenVaultHead, ProofRefused> {
-    check_record(bytes)?.proven_from(vault_id, genesis_root)
-}
-
 /// Prove the generation `post` and return its record: the step's checks,
 /// folded onto `prev`'s proof when the step is past the genesis. `tree` is
 /// the vault's whole tree at `post`'s parent root. Takes a few seconds on a
@@ -920,6 +848,16 @@ mod tests {
     use super::*;
     use vault_step::reference as vs;
 
+    /// `bytes` checked as `vault_id`'s record and taken as its head from
+    /// `genesis_root`: what a reader of the record does.
+    fn verify_record(
+        bytes: &[u8],
+        vault_id: &D32,
+        genesis_root: &D32,
+    ) -> Result<ProvenVaultHead, ProofRefused> {
+        check_record(bytes)?.proven_from(vault_id, genesis_root)
+    }
+
     /// One proven swap of a vault whose tree holds its state leaf alone, the
     /// trader's leaf absent: the record, and the root its chain starts at.
     fn proven() -> (ProofRecord, D32) {
@@ -995,14 +933,14 @@ mod tests {
             (record.generation, record.root, record.r_prev)
         );
         assert_eq!(head.tree().tree.root(), record.root);
-        assert_eq!(
-            head.parent_state().generation + 1,
-            record.generation,
-            "the state the step was priced on, one generation below"
-        );
         // The header the record is of: recomputed from its own fields, it is
         // the one the proof's claims state.
         let checked = check_record(&record.encode()).expect("the honest record");
+        assert_eq!(
+            checked.parent_state().generation + 1,
+            record.generation,
+            "the state the step was priced on, one generation below"
+        );
         assert_eq!(
             checked.header().commitment(),
             VaultHeader {
@@ -1011,7 +949,7 @@ mod tests {
                 root: record.root,
                 generation: record.generation,
                 cell_key: derive::successor_attempt_key(&vault_id, &record.r_prev, record.attempt),
-                settlement: *head.external_commitment(),
+                settlement: checked.header().settlement,
             }
             .commitment()
         );

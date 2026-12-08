@@ -104,14 +104,6 @@ pub const WALK_BUDGET: usize = 16;
 /// complete.
 pub const CHAIN_DEPTH: usize = 2;
 
-/// How far the chain walk recurses into OTHER vaults' chains. A multi-leg
-/// route can only have consumed this vault's root if every leg's parent was
-/// canonical, so establishing this chain can require establishing a
-/// sibling's. Beta routes are two hops, so two levels cover them; past this
-/// depth a sibling is unestablished, which stops this chain rather than
-/// guessing at it.
-pub const SIBLING_DEPTH: usize = 2;
-
 /// Acquisition rounds before the evidence is `Exhausted`.
 pub const ACQUIRE_ROUNDS: usize = 3;
 

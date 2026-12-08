@@ -1132,25 +1132,6 @@ pub(crate) fn vault_post_states(
     Ok(out)
 }
 
-/// [`route_validation`] short of the trader's lineage (SoFi Amendments S34,
-/// S36): every check it makes, except that a setup's `claim_ref` is the claim
-/// the trader's lineage accepted. What a proof record's last link is held to,
-/// so a reader's cost does not grow with that lineage. Core's own: it establishes
-/// no generation and reaches no other layer, and a position is resolved only
-/// through [`route_validation`].
-pub(crate) fn route_validation_short_of_lineage(
-    precommit: &TraderPrecommitBody,
-    preimage: &SettlementPreimage,
-    evidence: &Evidence,
-) -> Result<Validation, Missing> {
-    match validate_each_setup(precommit, preimage, evidence, |p, leg, held| {
-        setup_signed(p, leg, held).map(drop)
-    }) {
-        Ok(()) => Ok(Validation::Valid),
-        Err(r) => r.validation(),
-    }
-}
-
 /// The vault step's witness of one vault's generation, from what
 /// `vault_post_states` already took: a swap's, a close's or a release's.
 /// Each changes the vault's authenticated state, so each is a step of the

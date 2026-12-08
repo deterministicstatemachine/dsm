@@ -1615,10 +1615,20 @@ async fn trade_whose_position_is_taken(
         "B's fulfillment never registers at q: {:?}",
         read.registration()
     );
-    assert!(
-        read.root_claim_final().is_none_or(|claim| claim == rival.as_slice()),
-        "the only claim final at K_root(q) is the rival's"
-    );
+    // Core's reading of K_root(q) from every seat: a claim final there is
+    // the rival's and no other.
+    let seats = crate::sdk::route_seats::NodeSeats::new(set).expect("the set's seats");
+    let evidence =
+        crate::sdk::route_seats::read_cell(&seats, pair.root().routed(), &pair.root().keeps())
+            .await;
+    match dsm::economic::register::read_root_cell(pair.root(), &evidence).expect("decided") {
+        dsm::route_chain::CellReading::Held {
+            value,
+            state: dsm::route_chain::ChainState::Final,
+            ..
+        } => assert_eq!(value, rival, "the only claim final at K_root(q) is the rival's"),
+        dsm::route_chain::CellReading::Held { .. } | dsm::route_chain::CellReading::Open => {}
+    }
     assert_eq!(admitted_position(&p.b), q - 1, "B admitted nothing at q");
     // The losing writer carried none of its pair past the leader.
     assert!(
@@ -7161,22 +7171,6 @@ async fn one_resolution_asks_each_node_for_a_final_cell_or_an_object_once() {
             })
         })
         .collect();
-    // A vault's proof-record locators are discovery too (SoFi Amendment
-    // S36): a newer record may land under one at any time, so each walk of
-    // the vault reads them afresh.
-    let probes: std::collections::BTreeSet<String> = probes
-        .into_iter()
-        .chain([one, two].into_iter().flat_map(|vault_id| {
-            (0..=64u64).map(move |generation| {
-                format!(
-                    "GET /api/v2/index/{}",
-                    crate::util::text_id::encode_base32_crockford(
-                        &dsm::sofi::vault_proof::generation_locator(&vault_id, generation)
-                    )
-                )
-            })
-        }))
-        .collect();
     // A final cell is read, then read afresh for its proof's check.
     let allowed = |request: &str| {
         if request.starts_with("GET /api/v2/cell/") {
@@ -9029,9 +9023,6 @@ async fn a_genesis_its_owner_never_created_establishes_no_vault() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_stale_proof_record_is_never_the_state_at_the_vaults_head() {
-    use dsm::common::domain_tags::{
-        TAG_DSM_SOFI_VAULT_PROOF_GENERATION_LOCATOR, TAG_DSM_SOFI_VAULT_PROOF_ROOT_LOCATOR,
-    };
     let p = Pair::boot(500, 200).await;
     let m = open_market(&p).await;
     set_up(&p.a, &m.vault_id).await;
@@ -9057,19 +9048,8 @@ async fn a_stale_proof_record_is_never_the_state_at_the_vaults_head() {
     }
     assert_ne!(states[0], states[1], "the second trade moved the vault");
 
-    // The second trade's record is no longer served under either index.
-    p.nodes
-        .erase_indexed(
-            TAG_DSM_SOFI_VAULT_PROOF_GENERATION_LOCATOR.source_bytes(),
-            &dsm::sofi::vault_proof::generation_locator(&m.vault_id, 2),
-        )
-        .await;
-    p.nodes
-        .erase_indexed(
-            TAG_DSM_SOFI_VAULT_PROOF_ROOT_LOCATOR.source_bytes(),
-            &dsm::sofi::vault_proof::root_locator(&m.vault_id, &roots[1]),
-        )
-        .await;
+    // The second trade's record travels in the trade (SoFi Amendment S36):
+    // no index serves it, and a reader reaches it all the same.
     let read = reader_reads(&set, &m.vault_id, Wallet::Locked);
     let HeadRead::Walked(at) = &read else {
         panic!("the vault's genesis and chain are still read: {read:?}");
@@ -9436,16 +9416,8 @@ async fn a_two_hop_trade_is_judged_after_its_other_vault_moved_on() {
     // FIRST's newest record is published, so a reader's chain of FIRST
     // starts at it, above FIRST's genesis.
 
-    // SECOND's record of B's trade never landed: every member loses its
-    // index entries, and this process forgets what it read under them. A
-    // reader then establishes SECOND's first generation by judging B's trade
-    // in full, through FIRST's chain up to FIRST's genesis.
-    p.nodes
-        .erase_indexed(
-            dsm::common::domain_tags::TAG_DSM_SOFI_VAULT_PROOF_GENERATION_LOCATOR.source_bytes(),
-            &dsm::sofi::vault_proof::generation_locator(&second, 1),
-        )
-        .await;
+    // This process forgets everything it read. A reader then establishes
+    // SECOND's first generation afresh, from the record B's trade carries.
     crate::sdk::final_reads::forget_everything();
     realized_through(
         &p.a,
