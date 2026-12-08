@@ -45,6 +45,8 @@
 //   dsm-app decide <stake> <A|B|void>            decide a match: who the stakes pay
 //   dsm-app collect <connection> <stake>...      ask the winner's wallet to collect the stakes
 //   dsm-app result <connection> <seq>            what became of a request
+//   dsm-app wait <connection> <seq> [answered]   until a request settles; with [answered], until the wallet
+//                                                answers (a trade has no fact here: it shows in `vaults`)
 //   dsm-app activity [after]                     what calls and wallets did to this account
 //   dsm-app help                                 this list
 //
@@ -65,7 +67,7 @@ const USAGE =
       "       owns <connection> <object> | accept <connection> <object> | login <connection> | contacts <connection> |\n" +
       "       vault <a> <reserve-a> <b> <reserve-b> | vaults | price <connection> <from> <to> <amount> |\n" +
       "       trade <connection> <from> <to> <amount> [percent] | stake <connection> <opponent> <match> <object> <amount> <A|B> [against] |\n" +
-      "       decide <stake> <A|B|void> | collect <connection> <stake>... | result <connection> <seq> | wait <connection> <seq> | activity [after] | help";
+      "       decide <stake> <A|B|void> | collect <connection> <stake>... | result <connection> <seq> | wait <connection> <seq> [answered] | activity [after] | help";
 
 function usage(): never {
   console.error(USAGE);
@@ -281,11 +283,16 @@ async function main(args: string[]): Promise<void> {
     case "result":
       show(await app.result({ connection: (await app.connection(arg(args, 1))).id, seq: BigInt(arg(args, 2)) }));
       return;
-    case "wait":
+    case "wait": {
       // Until the request settles: its fact established, or a declined or
-      // failed answer. A vault operation is answered once its proof is made.
-      show(await app.wait({ connection: (await app.connection(arg(args, 1))).id, seq: BigInt(arg(args, 2)) }));
+      // failed answer. A trade establishes no fact here (it shows through
+      // this account's own vault), so `answered` waits for the wallet's
+      // answer instead, which follows the trade's proof.
+      if (args[3] !== undefined && args[3] !== "answered") throw new Error(`wait: "${args[3]}" is not "answered"`);
+      const until = args[3] === "answered" ? "answered" : undefined;
+      show(await app.wait({ connection: (await app.connection(arg(args, 1))).id, seq: BigInt(arg(args, 2)) }, { until }));
       return;
+    }
     case "activity": {
       const after = args[1] === undefined ? 0n : BigInt(args[1]);
       const activity = await app.ingress.activity(after);

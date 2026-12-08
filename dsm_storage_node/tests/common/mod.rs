@@ -34,7 +34,7 @@ impl google_push::GooglePush {
     /// From now on Firebase refuses the access token it last handed out, as
     /// it refuses one that has expired.
     pub fn expire_access(&self) {
-        if let Some(access) = google_push::held(&self.seen.access).clone() {
+        if let Some(access) = google_push::held(&self.seen.access).last().cloned() {
             google_push::held(&self.seen.refused).insert(access);
         }
     }

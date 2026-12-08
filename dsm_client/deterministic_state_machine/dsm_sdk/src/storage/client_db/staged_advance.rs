@@ -50,9 +50,12 @@ impl StagedPayment {
     /// The staged payment's send and intent: a staged step that sends
     /// nothing has none.
     pub fn transfer(&self) -> Result<&StagedTransfer> {
-        self.transfer
-            .as_ref()
-            .ok_or_else(|| anyhow!("the staged step at position {} sends nothing", self.economic_position))
+        self.transfer.as_ref().ok_or_else(|| {
+            anyhow!(
+                "the staged step at position {} sends nothing",
+                self.economic_position
+            )
+        })
     }
 }
 
@@ -84,7 +87,11 @@ pub struct StagedSend {
 /// digest. It exists from staging, is the same after a restart and on every
 /// retry, and names the relationship's send gate until the receipt's message
 /// id is bound to it at admission.
-pub fn payment_intent_id(device_id: &[u8; 32], sequence: u64, operation_digest: &[u8; 32]) -> String {
+pub fn payment_intent_id(
+    device_id: &[u8; 32],
+    sequence: u64,
+    operation_digest: &[u8; 32],
+) -> String {
     let mut preimage = Vec::with_capacity(32 + 8 + 32);
     preimage.extend_from_slice(device_id);
     preimage.extend_from_slice(&sequence.to_le_bytes());
@@ -135,20 +142,30 @@ pub fn record_payment_intent_with_conn(
 
 /// Bind the receipt's message id to the payment's intent, inside the admit
 /// transaction: the delivery the debit authorizes is this one, once.
-pub fn bind_payment_message_with_conn(conn: &Connection, intent_id: &str, message_id: &str) -> Result<()> {
+pub fn bind_payment_message_with_conn(
+    conn: &Connection,
+    intent_id: &str,
+    message_id: &str,
+) -> Result<()> {
     let bound = conn.execute(
         "UPDATE payment_intents SET message_id = ?2 WHERE intent_id = ?1 AND message_id IS NULL",
         params![intent_id, message_id],
     )?;
     if bound != 1 {
-        return Err(anyhow!("the payment intent {intent_id} is not open to a message id"));
+        return Err(anyhow!(
+            "the payment intent {intent_id} is not open to a message id"
+        ));
     }
     Ok(())
 }
 
 /// Whether a staged payment holds the send gate `parent` → `target`: its send
 /// is written when its position is final, so the gate is not an orphan.
-pub fn holds_gate_with_conn(conn: &Connection, parent: &[u8; 32], target: &[u8; 32]) -> Result<bool> {
+pub fn holds_gate_with_conn(
+    conn: &Connection,
+    parent: &[u8; 32],
+    target: &[u8; 32],
+) -> Result<bool> {
     let n: i64 = conn.query_row(
         "SELECT COUNT(*) FROM staged_advances WHERE projection_parent = ?1 AND projection_target = ?2",
         params![parent.as_slice(), target.as_slice()],
@@ -229,7 +246,11 @@ pub fn put_candidate_with_conn(
 }
 
 /// The staged payment's send inputs, inside the transaction that stages it.
-pub fn put_send_with_conn(conn: &Connection, device_id: &[u8; 32], send: &StagedSend) -> Result<()> {
+pub fn put_send_with_conn(
+    conn: &Connection,
+    device_id: &[u8; 32],
+    send: &StagedSend,
+) -> Result<()> {
     let changed = conn.execute(
         "UPDATE staged_advances
             SET projection_parent = ?2, nonce = ?3, transfer_terms = ?4, tx_id = ?5,
@@ -370,17 +391,22 @@ pub fn get_with_conn(conn: &Connection, device_id: &[u8; 32]) -> Result<Option<S
                     },
                     payment_intent_id,
                 }),
-                (Sends::Nothing, None, None, None, None, None, None, None, None, None, None) => None,
+                (Sends::Nothing, None, None, None, None, None, None, None, None, None, None) => {
+                    None
+                }
                 (Sends::Transfer, ..) => {
-                    return Err(anyhow!("a staged payment without its send inputs and intent"))
+                    return Err(anyhow!(
+                        "a staged payment without its send inputs and intent"
+                    ))
                 }
                 (Sends::Nothing, ..) => {
-                    return Err(anyhow!("a staged step that sends nothing carries send inputs"))
+                    return Err(anyhow!(
+                        "a staged step that sends nothing carries send inputs"
+                    ))
                 }
             };
             Ok(StagedPayment {
-                economic_position: u64::try_from(position)
-                    .map_err(|e| anyhow!("position: {e}"))?,
+                economic_position: u64::try_from(position).map_err(|e| anyhow!("position: {e}"))?,
                 operation_digest: digest32(digest, "operation digest")?,
                 candidate,
                 deltas: decode_deltas(&deltas)?,
@@ -393,9 +419,7 @@ pub fn get_with_conn(conn: &Connection, device_id: &[u8; 32]) -> Result<Option<S
 
 pub fn get(device_id: &[u8; 32]) -> Result<Option<StagedPayment>> {
     let binding = get_connection()?;
-    let conn = binding
-        .lock()
-        .map_err(|e| anyhow!("the store lock: {e}"))?;
+    let conn = binding.lock().map_err(|e| anyhow!("the store lock: {e}"))?;
     get_with_conn(&conn, device_id)
 }
 
@@ -425,7 +449,10 @@ mod tests {
                 amount: u64::MAX,
             },
         ];
-        assert_eq!(decode_deltas(&encode_deltas(&deltas)).expect("decodes"), deltas);
+        assert_eq!(
+            decode_deltas(&encode_deltas(&deltas)).expect("decodes"),
+            deltas
+        );
         match decode_deltas(&[0; DELTA_LEN + 1]) {
             Err(e) => assert_eq!(e.to_string(), "staged deltas are not whole deltas"),
             Ok(got) => panic!("a partial delta decoded: {got:?}"),

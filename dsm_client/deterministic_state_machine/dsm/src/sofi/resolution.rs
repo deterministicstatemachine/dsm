@@ -242,8 +242,6 @@ impl VaultChain {
         self.not_complete.as_deref()
     }
 
-
-
     /// The generation the chain starts at.
     pub fn base(&self) -> u64 {
         self.base

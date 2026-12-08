@@ -45,7 +45,7 @@ Enter
 Wait
 Sleep 3s
 Hide
-Type `make -s app ARGS="wait $S 4" >/dev/null`
+Type `make -s app ARGS="wait $S 4 answered" >/dev/null`
 Enter
 Wait
 Show

@@ -156,11 +156,17 @@ async fn a_database_at_4_is_brought_up_in_place_keeping_every_cell() {
     let (pool, admin, schema) = isolated_schema(0x55).await;
     db::init_db(&pool).await.expect("created");
     let key = [0x3C; 32];
-    let record = db::put_cell(&pool, b"DSM/test/kept", &key, b"a board account's cell", &|ns, k, l, v| {
-        dsm::owned_cell::admit_cell_append(ns, k, l, v).map_err(|why| why.to_string())
-    })
-        .await
-        .expect("a cell");
+    let record = db::put_cell(
+        &pool,
+        b"DSM/test/kept",
+        &key,
+        b"a board account's cell",
+        &|ns, k, l, v| {
+            dsm::owned_cell::admit_cell_append(ns, k, l, v).map_err(|why| why.to_string())
+        },
+    )
+    .await
+    .expect("a cell");
     as_version_4(&pool).await;
     db::init_db(&pool).await.expect("brought up in place");
     let client = pool.get().await.expect("connection");

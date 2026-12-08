@@ -42,9 +42,15 @@ fn the_reference_is_dsm_sphincs() {
     for seed in [1u8, 2, 9] {
         let (pk, m, sig) = signed(seed);
         assert!(sphincs_verify(&pk, &m, &sig).expect("verify runs"));
-        assert!(verifies(&pk, &m, &sig), "the reference refuses a signature dsm-sphincs accepts");
+        assert!(
+            verifies(&pk, &m, &sig),
+            "the reference refuses a signature dsm-sphincs accepts"
+        );
         let both_refuse = |what: &str, pk: &[u8; PK_BYTES], m: &[u8; 32], sig: &[u8]| {
-            assert!(!sphincs_verify(pk, m, sig).expect("verify runs"), "{what}: dsm-sphincs accepts");
+            assert!(
+                !sphincs_verify(pk, m, sig).expect("verify runs"),
+                "{what}: dsm-sphincs accepts"
+            );
             assert!(!verifies(pk, m, sig), "{what}: the reference accepts");
         };
         for (what, at) in places() {
@@ -156,5 +162,10 @@ fn what_does_not_verify_is_refused() {
     let v = &mut stream(&mut rand, "sx_r")[0];
     v[0] = v[0] + F128::from(2u128);
     refused(&p, "another R over the honest walk", &rand, public_ok);
-    refused(&p, "the statement of another message", &honest, spx::public(&pk, &other));
+    refused(
+        &p,
+        "the statement of another message",
+        &honest,
+        spx::public(&pk, &other),
+    );
 }

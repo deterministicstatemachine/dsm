@@ -1888,7 +1888,11 @@ async fn a_committed_payment_counts_against_the_grant_whatever_its_delivery() {
     p.nodes.bring_up(&down).await;
     reply(&synced);
 
-    assert_eq!(balance(&p.b, &wild), 20, "staged: nothing is debited before admission");
+    assert_eq!(
+        balance(&p.b, &wild),
+        20,
+        "staged: nothing is debited before admission"
+    );
     let entry = wallet_log(&p.b, &session, pay).await;
     assert_eq!(
         generated::ConnectOutcome::try_from(entry.outcome),
@@ -1915,7 +1919,11 @@ async fn a_committed_payment_counts_against_the_grant_whatever_its_delivery() {
     // debits once; the grant is charged once.
     let synced = p.b.sync().await;
     assert!(synced.success, "{:?}", synced.errors);
-    assert_eq!(balance(&p.b, &wild), 10, "the admission debits the payment once");
+    assert_eq!(
+        balance(&p.b, &wild),
+        10,
+        "the admission debits the payment once"
+    );
     p.b.enter();
     let spent = crate::storage::client_db::connect::spent_all(&session).expect("the grant's spend");
     assert_eq!(spent, vec![(wild, 10)], "the grant is charged once");

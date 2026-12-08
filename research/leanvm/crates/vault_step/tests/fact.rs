@@ -37,7 +37,10 @@ const CORE: [(&str, &str); 8] = [
         "leaf value",
         "5f5d4056aa7d770eb8cd6bd8cf418b76b399c6948c9a559907a8050fa4f882d8",
     ),
-    ("root", "e3547a4c20d7d7e89f28418835fb53d2e978225bebac9d52eb09697fe455ab7c"),
+    (
+        "root",
+        "e3547a4c20d7d7e89f28418835fb53d2e978225bebac9d52eb09697fe455ab7c",
+    ),
     (
         "bytecommit digest",
         "4d81ebe1ac6b4a52bf519f8f697df02e2187cfa2004cc0300715e27d3b2e22b5",
@@ -135,7 +138,12 @@ fn another_cell_and_member_open() {
     let before = fact::running_hash_init(&namespace, &key);
     let running_hash = fact::running_hash_next(&before, &fact::entry_digest(&entry));
     let leaves: Vec<_> = (0u8..9)
-        .map(|i| (fact::leaf_key(&namespace, &[i; 32]), fact::leaf_value(3, &[i ^ 0x5A; 32])))
+        .map(|i| {
+            (
+                fact::leaf_key(&namespace, &[i; 32]),
+                fact::leaf_value(3, &[i ^ 0x5A; 32]),
+            )
+        })
         .chain([(fact::leaf_key(&namespace, &key), fact::leaf_value(1, &running_hash))])
         .collect();
     let (root, siblings) = fact::tree(&leaves, &fact::leaf_key(&namespace, &key));
@@ -183,7 +191,11 @@ fn what_is_not_committed_is_refused() {
         lie(&mut g);
         assert!(!g.holds());
         let (witness, own) = hints(&g);
-        assert_ne!(own, fact::public(&g), "{what}: the opening states the ByteCommit it does not reach");
+        assert_ne!(
+            own,
+            fact::public(&g),
+            "{what}: the opening states the ByteCommit it does not reach"
+        );
         refused(&p, what, &witness, fact::public(&g));
     }
     // The ByteCommit's own fields: an opening under another cycle, member, size or parent is an opening under

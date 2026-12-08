@@ -994,7 +994,11 @@ pub fn header_paid(vault_id: &D32, generation: u64) -> Result<()> {
     header_paid_with_conn(&conn, vault_id, generation)
 }
 
-fn header_paid_with_conn(conn: &rusqlite::Connection, vault_id: &D32, generation: u64) -> Result<()> {
+fn header_paid_with_conn(
+    conn: &rusqlite::Connection,
+    vault_id: &D32,
+    generation: u64,
+) -> Result<()> {
     conn.execute(
         "DELETE FROM sofi_header_owed WHERE vault_id = ?1 AND generation = ?2",
         params![vault_id.as_slice(), i64::try_from(generation)?],

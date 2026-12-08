@@ -28,7 +28,6 @@
 use super::test_store::{fresh_pool, test_pool, unique_key};
 use crate::db;
 
-
 /// The append check a member runs (`dsm::owned_cell::admit_cell_append`).
 fn admit(ns: &[u8], key: &[u8; 32], last: Option<&[u8]>, value: &[u8]) -> Result<(), String> {
     dsm::owned_cell::admit_cell_append(ns, key, last, value).map_err(|why| why.to_string())
@@ -68,7 +67,8 @@ async fn a_batch_put_lands_every_key_or_none() {
         &[
             (NS.to_vec(), k1.to_vec(), b"half one".to_vec()),
             (NS.to_vec(), k2.to_vec(), b"half two".to_vec()),
-        ], &admit,
+        ],
+        &admit,
     )
     .await
     .expect("a batch is a put");
@@ -88,7 +88,8 @@ async fn a_batch_put_lands_every_key_or_none() {
         &[
             (NS.to_vec(), k3.to_vec(), b"would be held".to_vec()),
             (Vec::new(), k4.to_vec(), b"names no cell".to_vec()),
-        ], &admit,
+        ],
+        &admit,
     )
     .await;
     assert!(
@@ -214,7 +215,9 @@ async fn held_values_and_index_entries_survive_reopening_the_store() {
     {
         let pool = test_pool();
         db::init_db(&pool).await.expect("init");
-        db::put_cell(&pool, NS, &key, b"kept", &admit).await.expect("put");
+        db::put_cell(&pool, NS, &key, b"kept", &admit)
+            .await
+            .expect("put");
         db::append_index(&pool, &locator, &[0xB1; 32])
             .await
             .expect("append");
@@ -257,13 +260,16 @@ async fn arrival_records_match_the_verifiers_replay() {
 async fn a_batch_put_returns_each_entrys_record() {
     let pool = fresh_pool().await;
     let (k1, k2) = (unique_key(0x39), unique_key(0x3A));
-    db::put_cell(&pool, NS, &k1, b"before", &admit).await.expect("put");
+    db::put_cell(&pool, NS, &k1, b"before", &admit)
+        .await
+        .expect("put");
     let records = db::put_cells(
         &pool,
         &[
             (NS.to_vec(), k1.to_vec(), b"a".to_vec()),
             (NS.to_vec(), k2.to_vec(), b"b".to_vec()),
-        ], &admit,
+        ],
+        &admit,
     )
     .await
     .expect("batch");
@@ -288,7 +294,9 @@ async fn concurrent_writers_get_consecutive_arrival_indexes() {
     for i in 0..16u8 {
         let pool = pool.clone();
         handles.push(tokio::spawn(async move {
-            db::put_cell(&pool, NS, &key, &[i; 40], &admit).await.expect("put")
+            db::put_cell(&pool, NS, &key, &[i; 40], &admit)
+                .await
+                .expect("put")
         }));
     }
     let mut indexes = Vec::new();
@@ -317,7 +325,9 @@ async fn bytecommits_close_link_and_prove_on_this_backend() {
         .await
         .expect("flush");
 
-    let r1 = db::put_cell(&pool, NS, &key, b"one", &admit).await.expect("put");
+    let r1 = db::put_cell(&pool, NS, &key, b"one", &admit)
+        .await
+        .expect("put");
     let c1 = db::close_cycle(&pool, &closing, member)
         .await
         .expect("close")
@@ -407,7 +417,8 @@ async fn opposite_order_batches_over_the_same_keys_all_complete() {
                 &[
                     (NS.to_vec(), a.to_vec(), vec![i; 8]),
                     (NS.to_vec(), b.to_vec(), vec![i; 8]),
-                ], &admit,
+                ],
+                &admit,
             )
             .await
         }));
@@ -615,7 +626,9 @@ async fn a_kept_tree_answers_only_for_the_byte_commit_it_was_kept_for() {
     db::init_db(&pool).await.expect("init");
     let key = unique_key(0x41);
     let a = db::CommittedCells::default();
-    db::put_cell(&pool, NS, &key, b"before", &admit).await.expect("put");
+    db::put_cell(&pool, NS, &key, b"before", &admit)
+        .await
+        .expect("put");
     let first = close_and_check(&pool, &a, b"dsm-node-reset").await;
     assert!(proof_bytes(&pool, &a, NS, &key, 1).await.is_some());
 
@@ -625,7 +638,9 @@ async fn a_kept_tree_answers_only_for_the_byte_commit_it_was_kept_for() {
         .batch_execute("DELETE FROM own_bytecommits; DELETE FROM cells;")
         .await
         .expect("reprovision");
-    db::put_cell(&pool, NS, &key, b"after", &admit).await.expect("put");
+    db::put_cell(&pool, NS, &key, b"after", &admit)
+        .await
+        .expect("put");
     let b = db::CommittedCells::default();
     let second = close_and_check(&pool, &b, b"dsm-node-reset").await;
     assert_eq!(second.cycle_index, first.cycle_index);
@@ -636,7 +651,9 @@ async fn a_kept_tree_answers_only_for_the_byte_commit_it_was_kept_for() {
         proof_bytes(&pool, &db::CommittedCells::default(), NS, &key, 1).await,
         "the tree kept for the first cycle 1 does not answer for the second"
     );
-    db::put_cell(&pool, NS, &key, b"later", &admit).await.expect("put");
+    db::put_cell(&pool, NS, &key, b"later", &admit)
+        .await
+        .expect("put");
     close_and_check(&pool, &a, b"dsm-node-reset").await;
     super::schema_properties::drop_schema(&admin, &schema).await;
 }

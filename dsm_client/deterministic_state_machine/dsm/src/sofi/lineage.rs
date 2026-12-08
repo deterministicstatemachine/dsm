@@ -2814,13 +2814,24 @@ pub(crate) mod genesis_acceptance {
         };
         let accepted = kept_genesis_accepted(NETWORK, &c.preimage_bytes, &kept, &c.token_policies)
             .expect("the kept genesis re-accepts");
-        assert_eq!(accepted, accept(&c).unwrap(), "the same acceptance as the walk's");
+        assert_eq!(
+            accepted,
+            accept(&c).unwrap(),
+            "the same acceptance as the walk's"
+        );
 
         let mut changed = VaultGenesisPreimage::decode(&c.preimage_bytes).unwrap();
         changed.state.reserve_a += 1;
         assert_eq!(
-            kept_genesis_accepted(NETWORK, &changed.encode().unwrap(), &kept, &c.token_policies),
-            Err(GenesisRefusal::Invalid(GenesisInvalid::NotTheCreationTheOwnerMade))
+            kept_genesis_accepted(
+                NETWORK,
+                &changed.encode().unwrap(),
+                &kept,
+                &c.token_policies
+            ),
+            Err(GenesisRefusal::Invalid(
+                GenesisInvalid::NotTheCreationTheOwnerMade
+            ))
         );
         let mut byte = c.preimage_bytes.clone();
         let last = byte.len() - 1;
@@ -2835,15 +2846,24 @@ pub(crate) mod genesis_acceptance {
         };
         assert_eq!(
             kept_genesis_accepted(NETWORK, &c.preimage_bytes, &other_op, &c.token_policies),
-            Err(GenesisRefusal::Invalid(GenesisInvalid::NotTheCreationTheOwnerMade))
+            Err(GenesisRefusal::Invalid(
+                GenesisInvalid::NotTheCreationTheOwnerMade
+            ))
         );
         let other_position = KeptOwnerCreation {
             position: P_CREATE + 1,
             ..kept
         };
         assert_eq!(
-            kept_genesis_accepted(NETWORK, &c.preimage_bytes, &other_position, &c.token_policies),
-            Err(GenesisRefusal::Invalid(GenesisInvalid::NotTheOwnersCreationPosition))
+            kept_genesis_accepted(
+                NETWORK,
+                &c.preimage_bytes,
+                &other_position,
+                &c.token_policies
+            ),
+            Err(GenesisRefusal::Invalid(
+                GenesisInvalid::NotTheOwnersCreationPosition
+            ))
         );
     }
 

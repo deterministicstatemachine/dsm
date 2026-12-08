@@ -67,8 +67,7 @@ pub fn kept(vault_id: &D32) -> Result<Option<KeptGenesis>> {
         owner: KeptOwnerCreation {
             genesis: digest32(genesis, "the owner's genesis")?,
             device_id: digest32(device_id, "the owner's device id")?,
-            position: u64::try_from(position)
-                .map_err(|e| anyhow!("the creation position: {e}"))?,
+            position: u64::try_from(position).map_err(|e| anyhow!("the creation position: {e}"))?,
             operation: Operation::from_bytes(&operation)
                 .map_err(|e| anyhow!("the owner's creation operation: {e}"))?,
         },

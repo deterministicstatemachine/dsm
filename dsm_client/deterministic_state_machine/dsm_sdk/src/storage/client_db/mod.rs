@@ -47,6 +47,8 @@ pub mod offline_receipts;
 pub mod offline_spends;
 mod online_outbox;
 pub mod own_directory_entry;
+pub mod own_leader_entry; // the last entry this device put at a cell's leader alone
+pub mod own_publication; // the objects this device published Stored, by locator
 mod projection_repair;
 pub mod publication;
 pub mod recipient_receipt_fold;
@@ -58,10 +60,8 @@ pub mod route_writes;
 pub mod sender_outbox;
 pub mod sender_proposal;
 pub mod sofi_vault_genesis; // the vault geneses this device accepted
-pub mod staged_advance; // a payment's step, staged until its position is final
-pub mod own_leader_entry; // the last entry this device put at a cell's leader alone
-pub mod own_publication; // the objects this device published Stored, by locator
 pub mod sofi_vault_head; // the vault head and evidence store
+pub mod staged_advance; // a payment's step, staged until its position is final
 pub mod storage_sync_runs;
 pub mod token_registry;
 mod tokens;

@@ -1927,11 +1927,9 @@ impl DeviceState {
         operation: &Operation,
         counterparty_devid: &[u8; 32],
     ) -> Result<RelationshipLifecycle, DsmError> {
-        let current = self
-            .tips
-            .get(rel_key)
-            .map(|t| t.lifecycle)
-            .ok_or_else(|| DsmError::invalid_operation("advance: the relationship's tip is not held"))?;
+        let current = self.tips.get(rel_key).map(|t| t.lifecycle).ok_or_else(|| {
+            DsmError::invalid_operation("advance: the relationship's tip is not held")
+        })?;
         next_lifecycle(current, operation, &self.devid, counterparty_devid)
             .map_err(|e| DsmError::invalid_operation(format!("advance: {e}")))
     }
@@ -2138,7 +2136,8 @@ impl DeviceState {
         }
         self.refuse_zero_effect(&candidate.operation)?;
         validate_conservation(&self.devid, &candidate.operation, deltas, None)?;
-        let lifecycle = self.lifecycle_after(&rel_key, &candidate.operation, &counterparty_devid)?;
+        let lifecycle =
+            self.lifecycle_after(&rel_key, &candidate.operation, &counterparty_devid)?;
         let new_balances = self.balances_after(&candidate.operation, deltas)?;
         let parent_r_a = *self.smt.root();
         let mut new_smt = self.smt.clone();
@@ -2998,8 +2997,8 @@ pub(crate) mod tests {
             dsm_operation_digest, AcceptedAdmissionCoords, AcceptedSubstrateCoords,
             PendingAdmissionKind, PendingEconomicAdmission,
         };
-        let d = crate::economic::claim_envelope::device_fixture::device([0xA7; 32])
-            .expect("a device");
+        let d =
+            crate::economic::claim_envelope::device_fixture::device([0xA7; 32]).expect("a device");
         let genesis = [0x11; 32];
         let (bob, carol) = (devid(0xB2), devid(0xC2));
         let token = pc(0x42);
@@ -3119,7 +3118,13 @@ pub(crate) mod tests {
             .new_chain_state;
         for (head, claim, candidate, deltas, why) in [
             (&moved, &registered, &other, debit(31), "not the successor"),
-            (&moved, &claim_at(3), &candidate, debit(30), "registered root claim"),
+            (
+                &moved,
+                &claim_at(3),
+                &candidate,
+                debit(30),
+                "registered root claim",
+            ),
             (
                 &base.with_pending_economic_admission(Some(prepared)),
                 &registered,
@@ -3142,7 +3147,10 @@ pub(crate) mod tests {
         let stranded = bob_moved
             .install_admitted_candidate(&registered, &successor, &candidate, &debit(30))
             .expect_err("the relationship moved");
-        assert!(stranded.to_string().contains("not the candidate's parent"), "{stranded}");
+        assert!(
+            stranded.to_string().contains("not the candidate's parent"),
+            "{stranded}"
+        );
 
         // Installed once, on the head as it stands.
         let installed = moved
@@ -3153,7 +3161,10 @@ pub(crate) mod tests {
         assert_eq!(installed.parent_r_a, *moved.smt.root());
         let head = installed.new_device_state.into_head();
         assert_eq!(head.balance(&token), 70, "the debit lands once");
-        assert_eq!(head.chain_tip(&bob_key), Some(candidate.compute_chain_tip()));
+        assert_eq!(
+            head.chain_tip(&bob_key),
+            Some(candidate.compute_chain_tip())
+        );
         assert_eq!(
             head.chain_tip(&carol_key),
             moved.chain_tip(&carol_key),
@@ -3167,7 +3178,10 @@ pub(crate) mod tests {
         let again = head
             .install_admitted_candidate(&registered, &successor, &candidate, &debit(30))
             .expect_err("a second install");
-        assert!(again.to_string().contains("not the candidate's parent"), "{again}");
+        assert!(
+            again.to_string().contains("not the candidate's parent"),
+            "{again}"
+        );
     }
 
     /// MR-DSM-0020, MR-DSM-0102, MR-DSM-0245, MR-DSM-0095: no global order

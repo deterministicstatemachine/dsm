@@ -126,7 +126,10 @@ pub async fn publish(set: &StorageSet, object: &Publication<'_>) -> Result<Publi
         PUBLISHED
             .lock()
             .map_err(|e| wire_err(format!("the published objects: {e}")))?
-            .insert((crate::sdk::route_seats::reached_at(set), addr), published.clone());
+            .insert(
+                (crate::sdk::route_seats::reached_at(set), addr),
+                published.clone(),
+            );
     }
     Ok(published)
 }
@@ -193,7 +196,10 @@ async fn fetch<T>(
 ) -> Result<Resolved<T>, DsmError> {
     // An object this device published `Stored` under the locator, whose
     // identity its bytes re-derive as the locator, is the object.
-    if let Some(own) = own_published(index_namespace, locator, &recognize)?.into_iter().next() {
+    if let Some(own) = own_published(index_namespace, locator, &recognize)?
+        .into_iter()
+        .next()
+    {
         return Ok(Resolved::Kept(own));
     }
     resolve_locator(set, index_namespace, locator, LOCATOR_BUDGET, recognize).await

@@ -14,7 +14,6 @@ use std::time::Duration;
 use dsm_storage_node::db;
 use prost::Message;
 
-
 /// The append check a member runs (`dsm::owned_cell::admit_cell_append`).
 fn admit(ns: &[u8], key: &[u8; 32], last: Option<&[u8]>, value: &[u8]) -> Result<(), String> {
     dsm::owned_cell::admit_cell_append(ns, key, last, value).map_err(|why| why.to_string())

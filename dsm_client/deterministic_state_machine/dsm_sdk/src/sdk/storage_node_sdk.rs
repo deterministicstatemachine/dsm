@@ -1146,7 +1146,9 @@ impl MemberClient {
     ) -> Result<Option<u64>, String> {
         tokio::time::timeout(deadline, self.cell_pages(namespace, key, from, take))
             .await
-        .map_err(|elapsed| format!("the cell's pages took longer than {deadline:?} ({elapsed})"))?
+            .map_err(|elapsed| {
+                format!("the cell's pages took longer than {deadline:?} ({elapsed})")
+            })?
     }
 
     /// What this member served at `index` of the cell, when it was read in
@@ -2634,7 +2636,10 @@ mod tests {
             }
         };
         // Values of 64 KiB past what a page holds, framing aside.
-        let over_bytes = page_of(vec![vec![0x76; 64 * 1024]; CELL_PAGE_VALUE_BYTES / (64 * 1024) + 2]);
+        let over_bytes = page_of(vec![
+            vec![0x76; 64 * 1024];
+            CELL_PAGE_VALUE_BYTES / (64 * 1024) + 2
+        ]);
         assert!(over_bytes.encoded_len() > super::cell_page_limit("dsm-node-1", NAMESPACE));
         // One more of the smallest entries than a page holds, well within a
         // page's bytes.

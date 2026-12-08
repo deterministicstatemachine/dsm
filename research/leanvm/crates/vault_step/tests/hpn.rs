@@ -57,7 +57,11 @@ fn other_bytes_are_refused() {
     let p = program(len);
     let (honest, statement) = hints(&b);
     // The hash of other bytes, in each kind of place: the first chunk, a whole chunk, the last chunk.
-    for (what, at) in [("the first chunk", 10), ("a whole chunk", 2500), ("the last chunk", 4090)] {
+    for (what, at) in [
+        ("the first chunk", 10),
+        ("a whole chunk", 2500),
+        ("the last chunk", 4090),
+    ] {
         let mut other = b.clone();
         other[at] ^= 0x40;
         refused(&p, &format!("another byte in {what}"), &honest, public(&other));

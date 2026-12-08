@@ -1491,7 +1491,11 @@ struct FrozenSend {
 /// never does. Opened with `recipient`'s key.
 fn forged_send(device: &TestDevice, recipient: &TestDevice) -> FrozenSend {
     device.enter();
-    let head = device.router().core_sdk.device_head().expect("the copy's head");
+    let head = device
+        .router()
+        .core_sdk
+        .device_head()
+        .expect("the copy's head");
     let devid = head.devid();
     let staged = cdb::staged_advance::get(&devid)
         .expect("read the copy's staged payment")

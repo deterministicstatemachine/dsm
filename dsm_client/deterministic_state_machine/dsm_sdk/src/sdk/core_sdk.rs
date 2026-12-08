@@ -580,7 +580,12 @@ impl CoreSDK {
         let write = |tx: &rusqlite::Transaction<'_>| -> Result<(), DsmError> {
             if finalized.is_some() {
                 crate::storage::client_db::staged_advance::delete_with_conn(tx, &devid).map_err(
-                    |e| DsmError::storage(format!("admit staged payment: {e}"), None::<std::io::Error>),
+                    |e| {
+                        DsmError::storage(
+                            format!("admit staged payment: {e}"),
+                            None::<std::io::Error>,
+                        )
+                    },
                 )?;
             }
             if let Some((_, Some((send, tx_id)))) = &finalized {
@@ -596,7 +601,10 @@ impl CoreSDK {
                     &send.extra_artifacts,
                 )
                 .map_err(|e| {
-                    DsmError::storage(format!("admit the payment's send: {e}"), None::<std::io::Error>)
+                    DsmError::storage(
+                        format!("admit the payment's send: {e}"),
+                        None::<std::io::Error>,
+                    )
                 })?;
                 crate::storage::client_db::update_transaction_proof_data_with_conn(
                     tx,
@@ -604,7 +612,10 @@ impl CoreSDK {
                     &send.receipt_canonical_bytes,
                 )
                 .map_err(|e| {
-                    DsmError::storage(format!("admit the payment's receipt: {e}"), None::<std::io::Error>)
+                    DsmError::storage(
+                        format!("admit the payment's receipt: {e}"),
+                        None::<std::io::Error>,
+                    )
                 })?;
                 // The receipt's message id, bound once to the intent the gate
                 // was armed under: the delivery this debit authorizes.
@@ -614,7 +625,10 @@ impl CoreSDK {
                     &send.submission_id,
                 )
                 .map_err(|e| {
-                    DsmError::storage(format!("admit the payment's intent: {e}"), None::<std::io::Error>)
+                    DsmError::storage(
+                        format!("admit the payment's intent: {e}"),
+                        None::<std::io::Error>,
+                    )
                 })?;
             }
             crate::storage::client_db::economic_lineage::record_admitted_with_conn(
@@ -655,11 +669,11 @@ impl CoreSDK {
             // atomically with ECON_ADMITTED.
             crate::storage::client_db::recipient_receipt_fold::promote_held_replies_with_conn(tx)
                 .map_err(|e| {
-                    DsmError::storage(
-                        format!("admit promote replies: {e}"),
-                        None::<std::io::Error>,
-                    )
-                })?;
+                DsmError::storage(
+                    format!("admit promote replies: {e}"),
+                    None::<std::io::Error>,
+                )
+            })?;
             // Post-admission artifacts (the RELEASE object): frozen in THIS
             // transaction and no earlier — the sweep may only ever publish a
             // release whose admission is terminal.
@@ -681,11 +695,15 @@ impl CoreSDK {
         match &finalized {
             Some((outcome, ..)) => Self::dual_write_advance_outcome_with_extra(
                 outcome,
-                Some(&|tx: &rusqlite::Transaction<'_>, _: &dsm::types::device_state::AdvanceOutcome| write(tx)),
+                Some(&|tx: &rusqlite::Transaction<'_>,
+                       _: &dsm::types::device_state::AdvanceOutcome| {
+                    write(tx)
+                }),
             )?,
             None => {
-                let binding = get_connection()
-                    .map_err(|e| DsmError::storage(format!("admit: {e}"), None::<std::io::Error>))?;
+                let binding = get_connection().map_err(|e| {
+                    DsmError::storage(format!("admit: {e}"), None::<std::io::Error>)
+                })?;
                 let mut conn = binding.lock().unwrap_or_else(|p| p.into_inner());
                 let tx = conn.transaction().map_err(|e| {
                     DsmError::storage(format!("admit tx: {e}"), None::<std::io::Error>)
@@ -1070,7 +1088,9 @@ impl CoreSDK {
         };
         // As at admit: the head carries this admission, by its position and
         // operation (its lifecycle moves forward in its row, not the head).
-        let carried = head.pending_economic_admission().map(|p| (p.economic_position, p.operation_digest));
+        let carried = head
+            .pending_economic_admission()
+            .map(|p| (p.economic_position, p.operation_digest));
         let this = (pending.economic_position, pending.operation_digest);
         if carried != Some(this) || (staged.economic_position, staged.operation_digest) != this {
             return Err(DsmError::invalid_operation(
@@ -2386,12 +2406,12 @@ impl CoreSDK {
                     Self::reproject_committed_head(&outcome.new_device_state);
                 })
             }
-            (None, _) => Self::dual_write_advance_outcome_with_extra(&outcome, in_tx_extra).map(
-                |()| {
+            (None, _) => {
+                Self::dual_write_advance_outcome_with_extra(&outcome, in_tx_extra).map(|()| {
                     sm.commit_advance(&outcome);
                     Self::reproject_committed_head(&outcome.new_device_state);
-                },
-            ),
+                })
+            }
         };
         if let Err(e) = commit_result {
             if accepted.is_some() {
@@ -2401,9 +2421,10 @@ impl CoreSDK {
         }
 
         let balances_head = match commit_mode {
-            AdmissionCommit::WhenFinal => sm.device_head().cloned().ok_or_else(|| {
-                DsmError::state_machine("advance: no device head after staging")
-            })?,
+            AdmissionCommit::WhenFinal => sm
+                .device_head()
+                .cloned()
+                .ok_or_else(|| DsmError::state_machine("advance: no device head after staging"))?,
             AdmissionCommit::WithAdvance => outcome.new_device_state.clone(),
         };
         // Build a compatibility State view from the outcome for callers that

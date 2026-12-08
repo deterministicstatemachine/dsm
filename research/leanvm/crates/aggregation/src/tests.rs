@@ -962,7 +962,9 @@ fn vault_steps_chain() {
     let err = aggregate_with_vault::<StableProver>(&[], vec![], vec![], None, OutputClaims::All, 1, Some(&late));
     assert_eq!(
         err.err(),
-        Some(AggregateError::InvalidInput("a vault chain starts at the vault's generation 0")),
+        Some(AggregateError::InvalidInput(
+            "a vault chain starts at the vault's generation 0"
+        )),
         "a chain that does not start at the origin"
     );
 }

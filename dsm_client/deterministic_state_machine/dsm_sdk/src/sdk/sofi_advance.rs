@@ -365,14 +365,20 @@ async fn exercise_legs(
 ) -> Result<Result<Vec<LegWrite>, NotTaken>, DsmError> {
     let install = install_request(request);
     let objects = install.objects();
-    let records = match ctx.verifier().leg_records(&objects).map_err(verifier_error)? {
+    let records = match ctx
+        .verifier()
+        .leg_records(&objects)
+        .map_err(verifier_error)?
+    {
         Ok(records) => records,
         Err(
             why @ (dsm::sofi::resolve::LegProofMissing::ParentNotEstablished { .. }
             | dsm::sofi::resolve::LegProofMissing::Evidence(..)),
         ) => return Ok(Err(NotTaken::LegProofNotInHand(why.to_string()))),
         Err(why @ dsm::sofi::resolve::LegProofMissing::NotProven(..)) => {
-            return Err(refuse(format!("the exercise's proof: {why}; nothing written")))
+            return Err(refuse(format!(
+                "the exercise's proof: {why}; nothing written"
+            )))
         }
     };
     let exercise = dsm::sofi::exercise::exercise_from_objects(&objects, evidence, records)

@@ -1233,7 +1233,7 @@ mod tests {
         let f_sig = sphincs_sign(sk, &derive::fulfillment_signing_digest(&fulfillment)).unwrap();
         let vault = vault_id_of(0);
         let evidence = ConformanceEvidence {
-            precommit: precommit,
+            precommit,
             preimage: f.preimage.clone(),
             closure,
             setups: BTreeMap::from([(setup_ref_for(vault), setup_envelope_for(vault))]),

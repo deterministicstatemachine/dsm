@@ -53,8 +53,7 @@ use crate::sdk::economic_admission_flow::{
 use crate::sdk::economic_registers::{resolve_peer, LiveRegisterResolver};
 use crate::sdk::sofi_advance::{
     complete_fulfillment, complete_pending_fulfillment, fulfill, own_closure_objects,
-    own_parent_claim,
-    resolve_pending_position, Advanced, Completion, FulfillRequest,
+    own_parent_claim, resolve_pending_position, Advanced, Completion, FulfillRequest,
 };
 use crate::sdk::sofi_reads::{
     local_leaves_of_validated, verifier_error, KeptReadings, LiveSofiReads, VerifierContext,
@@ -1692,19 +1691,20 @@ pub async fn find_route(
     let mut unreached: Vec<String> = Vec::new();
     // Candidates from each token's index, none accepted: a vault is accepted
     // only when a route through it is tried (SoFi Amendment S37).
-    let indexed =
-        |scan: Result<Discovered<D32>, String>, search: &mut Search, unreached: &mut Vec<String>| match scan {
-            Ok(Discovered::Complete(found)) => found,
-            Ok(Discovered::Partial(found)) => {
-                *search = Search::Partial;
-                found
-            }
-            Err(why) => {
-                unreached.push(format!("the vault token index: {why}"));
-                *search = Search::Partial;
-                Vec::new()
-            }
-        };
+    let indexed = |scan: Result<Discovered<D32>, String>,
+                   search: &mut Search,
+                   unreached: &mut Vec<String>| match scan {
+        Ok(Discovered::Complete(found)) => found,
+        Ok(Discovered::Partial(found)) => {
+            *search = Search::Partial;
+            found
+        }
+        Err(why) => {
+            unreached.push(format!("the vault token index: {why}"));
+            *search = Search::Partial;
+            Vec::new()
+        }
+    };
     // The two indexes are scanned at once: neither needs the other.
     let mut scans = at_once(&[token_in, token_out], |token| {
         token_candidates(&verifier, token)
@@ -1725,9 +1725,12 @@ pub async fn find_route(
     // Each candidate's tokens, from the genesis published for it; then only
     // the vaults a route can use are ranked by their records.
     let found = at_once(&unique, |vault_id| published_geneses(&verifier, vault_id));
-    let geneses = futures::future::join_all(unique.iter().zip(found).map(
-        |(vault_id, found)| async move { published(set, vault_id, found?).await },
-    ))
+    let geneses = futures::future::join_all(
+        unique
+            .iter()
+            .zip(found)
+            .map(|(vault_id, found)| async move { published(set, vault_id, found?).await }),
+    )
     .await;
     let mut kept: BTreeMap<D32, Vec<Estimated>> = BTreeMap::new();
     for (vault_id, genesis) in unique.iter().zip(geneses) {
@@ -1767,9 +1770,12 @@ pub async fn find_route(
         .filter_map(|vault_id| kept.remove(vault_id))
         .collect();
     let records = at_once(&chosen, |starts| newest_records(&verifier, starts));
-    let estimates = futures::future::join_all(chosen.into_iter().zip(records).map(
-        |(starts, records)| async move { estimated(set, starts, records?).await },
-    ))
+    let estimates = futures::future::join_all(
+        chosen
+            .into_iter()
+            .zip(records)
+            .map(|(starts, records)| async move { estimated(set, starts, records?).await }),
+    )
     .await;
     let mut unread = |vault_id: &D32, why: &DsmError, search: &mut Search| {
         unreached.push(format!(
@@ -1861,7 +1867,11 @@ pub async fn find_route(
         // partial; one refused, or never published, is no vault, whatever
         // was published under the index for it.
         let mut needed: Vec<D32> = Vec::new();
-        let fresh: Vec<D32> = ids.iter().filter(|id| tried.insert(**id)).copied().collect();
+        let fresh: Vec<D32> = ids
+            .iter()
+            .filter(|id| tried.insert(**id))
+            .copied()
+            .collect();
         let accepted = at_once(&fresh, |vault_id| verifier.vault_genesis(vault_id));
         for (vault_id, genesis) in fresh.iter().zip(accepted) {
             match genesis {

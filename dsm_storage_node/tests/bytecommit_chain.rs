@@ -17,7 +17,6 @@ use dsm_storage_node::{db, AppState, NodeStorageSet};
 use prost::Message;
 use tower::ServiceExt;
 
-
 /// The append check a member runs (`dsm::owned_cell::admit_cell_append`).
 fn admit(ns: &[u8], key: &[u8; 32], last: Option<&[u8]>, value: &[u8]) -> Result<(), String> {
     dsm::owned_cell::admit_cell_append(ns, key, last, value).map_err(|why| why.to_string())
@@ -684,9 +683,15 @@ async fn a_member_inflated_past_one_sync_is_mirrored_at_its_newest_cycles_at_onc
     let cycles = backfill + NEWEST_CYCLES + 300;
     let mut commits = Vec::new();
     for t in 1..=cycles {
-        db::put_cell(&sa.db_pool, NS.as_bytes(), &[0x5A; 32], &t.to_be_bytes(), &admit)
-            .await
-            .unwrap();
+        db::put_cell(
+            &sa.db_pool,
+            NS.as_bytes(),
+            &[0x5A; 32],
+            &t.to_be_bytes(),
+            &admit,
+        )
+        .await
+        .unwrap();
         let commit = db::close_cycle(&sa.db_pool, &sa.committed, b"dsm-node-a")
             .await
             .unwrap()

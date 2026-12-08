@@ -133,9 +133,7 @@ pub fn tree(leaves: &[(D32, D32)], key: &D32) -> (D32, Vec<D32>) {
     let mut siblings = Vec::with_capacity(DEPTH);
     let mut on_path: Vec<(D32, D32)> = leaves.to_vec();
     for depth in 0..DEPTH {
-        let (same, other): (Vec<_>, Vec<_>) = on_path
-            .iter()
-            .partition(|(k, _)| bit(k, depth) == bit(key, depth));
+        let (same, other): (Vec<_>, Vec<_>) = on_path.iter().partition(|(k, _)| bit(k, depth) == bit(key, depth));
         siblings.push(subtree(&other, depth + 1, &defaults));
         on_path = same;
     }

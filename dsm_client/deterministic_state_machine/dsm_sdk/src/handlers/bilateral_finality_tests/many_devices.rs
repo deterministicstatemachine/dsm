@@ -228,7 +228,12 @@ impl Mesh {
     fn staged_debit(&self, d: usize) -> u64 {
         let device = &self.devices[d];
         device.enter();
-        let devid = device.router().core_sdk.device_head().expect("a head").devid();
+        let devid = device
+            .router()
+            .core_sdk
+            .device_head()
+            .expect("a head")
+            .devid();
         let era = dsm::core::token::builtin_policy_commit_for_token("ERA").expect("ERA policy");
         match cdb::staged_advance::get(&devid).expect("read the staged payment") {
             Some(staged) => staged
@@ -253,8 +258,7 @@ impl Mesh {
         let held = self.held();
         for (i, now) in held.iter().enumerate() {
             let floor = i128::from(self.initial[i]) - i128::from(self.sent[i]);
-            let ceiling =
-                floor + i128::from(self.received[i]) + i128::from(self.staged_debit(i));
+            let ceiling = floor + i128::from(self.received[i]) + i128::from(self.staged_debit(i));
             let now = i128::from(*now);
             assert!(
                 now >= floor,

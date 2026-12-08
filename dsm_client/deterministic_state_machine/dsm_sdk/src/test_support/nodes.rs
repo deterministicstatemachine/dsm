@@ -852,8 +852,14 @@ impl NodeSet {
     ) {
         // A hostile member runs no check of its own as it appends.
         let keeps_anything = |_: &[u8], _: &[u8; 32], _: Option<&[u8]>, _: &[u8]| Ok(());
-        if let Err(e) =
-            db::put_cell(self.node(member_id).pool(), namespace, key, value, &keeps_anything).await
+        if let Err(e) = db::put_cell(
+            self.node(member_id).pool(),
+            namespace,
+            key,
+            value,
+            &keeps_anything,
+        )
+        .await
         {
             panic!("{member_id}: plant a cell value: {e}");
         }

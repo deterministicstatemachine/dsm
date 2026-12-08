@@ -138,12 +138,9 @@ pub fn ownership(namespace: &[u8]) -> CellOwnership {
         CellOwnership::OfflineOrigin
     } else if namespace == crate::app_cell::namespace() {
         CellOwnership::Application
-    } else if namespace
-        == crate::common::domain_tags::TAG_DSM_SOFI_SUCC_CELL_V2.source_bytes()
-    {
+    } else if namespace == crate::common::domain_tags::TAG_DSM_SOFI_SUCC_CELL_V2.source_bytes() {
         CellOwnership::VaultAttempt
-    } else if namespace
-        == crate::common::domain_tags::TAG_DSM_SOFI_VAULT_HEADER_CELL.source_bytes()
+    } else if namespace == crate::common::domain_tags::TAG_DSM_SOFI_VAULT_HEADER_CELL.source_bytes()
     {
         CellOwnership::VaultHeader
     } else if owned_namespaces().contains(&namespace) {

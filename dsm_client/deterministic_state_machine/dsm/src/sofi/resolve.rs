@@ -58,8 +58,7 @@ use super::facts::{
 use super::lineage::{
     advance_own_replayed, advance_peer_resolved, AdvanceError, PeerResolvedAdvance,
     ResolvedAdvance, genesis_accepted, kept_genesis_accepted, AcceptedVaultGenesis,
-    KeptOwnerCreation, GenesisInvalid, GenesisMissing,
-    GenesisRefusal,
+    KeptOwnerCreation, GenesisInvalid, GenesisMissing, GenesisRefusal,
 };
 use super::publication::{recognize_setup, Signed};
 use super::registration::{
@@ -709,7 +708,9 @@ impl core::fmt::Display for LegProofMissing {
                 "vault {} is not established at the leg's parent root",
                 short_id(vault_id)
             ),
-            Self::Evidence(missing) => write!(f, "the route's evidence is not in hand: {missing:?}"),
+            Self::Evidence(missing) => {
+                write!(f, "the route's evidence is not in hand: {missing:?}")
+            }
             Self::NotProven(why) => write!(f, "{why}"),
         }
     }
@@ -2175,14 +2176,15 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
             return Ok(VaultGenesis::Accepted(Box::new(accepted.clone())));
         }
         if let Some(kept) = self.reads.kept_genesis(vault_id)? {
-            let accepted = self
-                .kept_accepted(vault_id, &kept)
-                .map_err(|why| {
-                    VerifierFailure::Refused(format!(
-                        "vault genesis: what this device kept does not accept: {why}"
-                    ))
-                })?;
-            memo()?.insert((*vault_id, genesis_evidence(&kept.preimage)), accepted.clone());
+            let accepted = self.kept_accepted(vault_id, &kept).map_err(|why| {
+                VerifierFailure::Refused(format!(
+                    "vault genesis: what this device kept does not accept: {why}"
+                ))
+            })?;
+            memo()?.insert(
+                (*vault_id, genesis_evidence(&kept.preimage)),
+                accepted.clone(),
+            );
             return Ok(VaultGenesis::Accepted(Box::new(accepted)));
         }
         // A candidate the scan could not establish may be the owner's
@@ -3641,7 +3643,10 @@ mod tests {
         let (vault, other) = ([0x5A; 32], [0x5B; 32]);
         let mut memo = BTreeMap::new();
         memo.insert((vault, genesis_evidence(b"the genesis bytes")), "verdict");
-        memo.insert(([0x5C; 32], genesis_evidence(b"another")), "another vault's");
+        memo.insert(
+            ([0x5C; 32], genesis_evidence(b"another")),
+            "another vault's",
+        );
         assert_eq!(accepted_for(&memo, &vault), Some(&"verdict"));
         assert_eq!(accepted_for(&memo, &other), None);
     }

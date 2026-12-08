@@ -1105,15 +1105,23 @@ pub fn release_staged_gate_with_conn(
         parent,
         target,
     )? {
-        return Err(anyhow!("the staged payment's gate to its counterparty is not the one it recorded"));
+        return Err(anyhow!(
+            "the staged payment's gate to its counterparty is not the one it recorded"
+        ));
     }
     let reset = conn.execute(
         "UPDATE contacts SET local_bilateral_chain_tip = chain_tip
           WHERE device_id = ?1 AND chain_tip = ?2 AND local_bilateral_chain_tip = ?3",
-        params![counterparty_device_id.as_slice(), parent.as_slice(), target.as_slice()],
+        params![
+            counterparty_device_id.as_slice(),
+            parent.as_slice(),
+            target.as_slice()
+        ],
     )?;
     if reset != 1 {
-        return Err(anyhow!("the staged payment's counterparty tips are not its gate's parent and target"));
+        return Err(anyhow!(
+            "the staged payment's counterparty tips are not its gate's parent and target"
+        ));
     }
     Ok(())
 }

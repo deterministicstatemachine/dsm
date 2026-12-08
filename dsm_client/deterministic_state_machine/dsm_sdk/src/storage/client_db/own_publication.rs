@@ -28,7 +28,12 @@ pub fn at(index_namespace: &[u8], locator: &[u8; 32]) -> Result<Vec<Vec<u8>>> {
 }
 
 /// Keep `object`, at `addr`, under `(index_namespace, locator)`.
-pub fn keep(index_namespace: &[u8], locator: &[u8; 32], addr: &[u8; 32], object: &[u8]) -> Result<()> {
+pub fn keep(
+    index_namespace: &[u8],
+    locator: &[u8; 32],
+    addr: &[u8; 32],
+    object: &[u8],
+) -> Result<()> {
     let binding = get_connection()?;
     let conn = binding
         .lock()

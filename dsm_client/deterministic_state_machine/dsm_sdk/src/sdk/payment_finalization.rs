@@ -105,7 +105,11 @@ pub(crate) fn check_send_builds(
             ))
         }
         Ok(None) => return Err(invalid("wallet.send: the recipient is no contact".into())),
-        Err(e) => return Err(invalid(format!("wallet.send: recipient contact lookup failed: {e}"))),
+        Err(e) => {
+            return Err(invalid(format!(
+                "wallet.send: recipient contact lookup failed: {e}"
+            )))
+        }
     }
     let tree = crate::sdk::app_state::AppState::get_device_tree_commitment().ok_or_else(|| {
         invalid("wallet.send: this device holds no Device Tree commitment".into())
@@ -140,7 +144,11 @@ pub(crate) fn finalized_send(
         ));
     }
     // The signed operation without its signature: the preimage both sides hash.
-    let signing_bytes = staged.candidate.operation.with_signature(Vec::new()).to_bytes();
+    let signing_bytes = staged
+        .candidate
+        .operation
+        .with_signature(Vec::new())
+        .to_bytes();
     let transition_entropy = installed.transition_entropy();
     let receipt_sigma = dsm::core::bilateral_transaction_manager::compute_precommit(
         &send.projection_parent,
@@ -180,11 +188,14 @@ pub(crate) fn finalized_send(
     // §16.6 CANONICAL SENDER PROPOSAL: its canonical pair comes from the
     // signed artifact itself, its projection pair is the symmetric routing
     // lineage snapshotted when the payment was staged.
-    let parsed =
-        dsm::types::receipt_types::StitchedReceiptV2::from_canonical_protobuf(&receipt_commit_bytes)
-            .map_err(|e| {
-                invalid(format!("wallet.send: signed artifact reparse for proposal failed: {e}"))
-            })?;
+    let parsed = dsm::types::receipt_types::StitchedReceiptV2::from_canonical_protobuf(
+        &receipt_commit_bytes,
+    )
+    .map_err(|e| {
+        invalid(format!(
+            "wallet.send: signed artifact reparse for proposal failed: {e}"
+        ))
+    })?;
     let commitment = parsed
         .compute_commitment()
         .map_err(|e| invalid(format!("wallet.send: proposal commitment failed: {e}")))?;
@@ -216,7 +227,8 @@ pub(crate) fn finalized_send(
         &send.projection_parent,
     )?;
     let to_device_id_str = crate::util::text_id::encode_base32_crockford(&to_device_id);
-    let recipient_genesis_b32 = crate::util::text_id::encode_base32_crockford(&send.recipient_genesis);
+    let recipient_genesis_b32 =
+        crate::util::text_id::encode_base32_crockford(&send.recipient_genesis);
     let from_b32 = crate::util::text_id::encode_base32_crockford(&from_device_id);
     let b0x_params = crate::sdk::b0x_sdk::B0xSubmissionParams {
         // Deterministic, derived from the receipt commitment: identical on
@@ -236,9 +248,15 @@ pub(crate) fn finalized_send(
     // The FINAL canonical envelope, frozen as exact wire bytes and sealed for
     // the recipient once, here (DSM Amendment A7).
     let envelope = crate::sdk::b0x_sdk::B0xSDK::envelope_for_submission(&from_b32, &b0x_params)
-        .map_err(|e| invalid(format!("wallet.send: envelope build failed (nothing sent): {e}")))?;
+        .map_err(|e| {
+            invalid(format!(
+                "wallet.send: envelope build failed (nothing sent): {e}"
+            ))
+        })?;
     crate::sdk::b0x_sdk::seal_for(&to_device_id, &submission_id, &envelope.bytes).map_err(|e| {
-        invalid(format!("wallet.send: sealing the transfer failed (nothing sent): {e}"))
+        invalid(format!(
+            "wallet.send: sealing the transfer failed (nothing sent): {e}"
+        ))
     })?;
     let outbox_record = crate::storage::client_db::SenderOutboxRecord {
         relationship_key: sender_proposal.relationship_key,
@@ -263,7 +281,8 @@ pub(crate) fn finalized_send(
     // wire bytes the receiver verifies signatures against.
     let evidence_digest =
         dsm::crypto::spool_address::ArtifactRole::EvidenceA.content_digest(&receipt_commit_bytes);
-    let evidence_submission_id = dsm::crypto::spool_address::artifact_submission_id(&evidence_digest);
+    let evidence_submission_id =
+        dsm::crypto::spool_address::artifact_submission_id(&evidence_digest);
     let evidence = crate::sdk::b0x_sdk::B0xSDK::evidence_envelope_of(
         &from_b32,
         &to_device_id_str,
@@ -273,11 +292,16 @@ pub(crate) fn finalized_send(
         &receipt_commit_bytes,
     )
     .map_err(|e| {
-        invalid(format!("wallet.send: evidence envelope build failed (nothing sent): {e}"))
+        invalid(format!(
+            "wallet.send: evidence envelope build failed (nothing sent): {e}"
+        ))
     })?;
-    crate::sdk::b0x_sdk::seal_for(&to_device_id, &evidence_submission_id, &evidence.bytes).map_err(
-        |e| invalid(format!("wallet.send: sealing the evidence failed (nothing sent): {e}")),
-    )?;
+    crate::sdk::b0x_sdk::seal_for(&to_device_id, &evidence_submission_id, &evidence.bytes)
+        .map_err(|e| {
+            invalid(format!(
+                "wallet.send: sealing the evidence failed (nothing sent): {e}"
+            ))
+        })?;
     let evidence_artifact = crate::storage::client_db::SenderOutboxArtifact {
         relationship_key: sender_proposal.relationship_key,
         canonical_parent: sender_proposal.canonical_parent,
@@ -322,7 +346,9 @@ pub(crate) fn sign_receipt_as_sender(
     let mut receipt =
         dsm::types::receipt_types::StitchedReceiptV2::from_canonical_protobuf(rc_canonical)
             .map_err(|e| {
-                invalid(format!("wallet.send: receipt deserialization for signing failed: {e}"))
+                invalid(format!(
+                    "wallet.send: receipt deserialization for signing failed: {e}"
+                ))
             })?;
     let commitment = receipt
         .compute_commitment()
@@ -339,8 +365,10 @@ pub(crate) fn sign_receipt_as_sender(
     // signing. Signing runs outside the durable transaction, so this snapshot
     // is what the later CAS compares against to detect the acceptance
     // finalizer moving the head underneath it.
-    let rel_key =
-        dsm::core::bilateral_transaction_manager::compute_smt_key(&receipt.devid_a, &receipt.devid_b);
+    let rel_key = dsm::core::bilateral_transaction_manager::compute_smt_key(
+        &receipt.devid_a,
+        &receipt.devid_b,
+    );
     let local_head_before_signing = crate::storage::client_db::load_cert_chain_head_pubkey(
         &rel_key,
         crate::storage::client_db::CertChainSide::Local,
@@ -349,19 +377,20 @@ pub(crate) fn sign_receipt_as_sender(
     // Per-step Kyber per whitepaper §11: encapsulate against the recipient's
     // Kyber key to derive `k_step`, from the contact record; fail closed if it
     // is missing.
-    let recipient_kyber_pk = match crate::storage::client_db::get_contact_by_device_id(
-        &receipt.devid_b,
-    ) {
-        Ok(Some(c)) if !c.kyber_public_key.is_empty() => c.kyber_public_key,
-        Ok(Some(_)) => {
-            return Err(invalid(
+    let recipient_kyber_pk =
+        match crate::storage::client_db::get_contact_by_device_id(&receipt.devid_b) {
+            Ok(Some(c)) if !c.kyber_public_key.is_empty() => c.kyber_public_key,
+            Ok(Some(_)) => return Err(invalid(
                 "wallet.send: recipient contact missing Kyber public key — re-establish contact \
                  to upgrade for per-step EK signing"
                     .into(),
-            ))
-        }
-        _ => return Err(invalid("wallet.send: recipient contact lookup failed".into())),
-    };
+            )),
+            _ => {
+                return Err(invalid(
+                    "wallet.send: recipient contact lookup failed".into(),
+                ))
+            }
+        };
     let signing_inputs = crate::sdk::receipts::PerStepSigningInputs {
         commitment: &commitment,
         h_n: receipt.parent_tip,
@@ -395,8 +424,10 @@ pub(crate) fn sign_receipt_as_sender(
         expected_prev: local_head_before_signing,
         is_first_ek_step: out.used_root_ak,
     };
-    let full = receipt
-        .to_full_protobuf()
-        .map_err(|e| invalid(format!("wallet.send: receipt full serialization failed: {e}")))?;
+    let full = receipt.to_full_protobuf().map_err(|e| {
+        invalid(format!(
+            "wallet.send: receipt full serialization failed: {e}"
+        ))
+    })?;
     Ok((full, ek_material))
 }

@@ -296,8 +296,7 @@ pub fn placeholders() -> BTreeMap<String, String> {
 }
 
 pub fn program() -> Program {
-    let ast =
-        zkdsl_compiler::parse_with_replacements(SOURCE, &placeholders()).expect("the SPX256f program parses");
+    let ast = zkdsl_compiler::parse_with_replacements(SOURCE, &placeholders()).expect("the SPX256f program parses");
     Program::from(zkdsl_compiler::compile(&ast))
 }
 
@@ -406,7 +405,10 @@ mod tests {
         );
         // T_k over 35 roots and T_len over 67 chain tips: 18 and 34 blocks.
         for n in [1152, 2176] {
-            assert_eq!(keyed_blocks(&key, &msg[..n]), *blake3::keyed_hash(&key, &msg[..n]).as_bytes());
+            assert_eq!(
+                keyed_blocks(&key, &msg[..n]),
+                *blake3::keyed_hash(&key, &msg[..n]).as_bytes()
+            );
         }
         // H_msg over a 32-byte message: two blocks under the context's key; the digest's first 32 bytes are the
         // second compression's chaining value.
@@ -414,7 +416,10 @@ mod tests {
         let cv = compress(&hctx, &block(&msg[..64]), 0, 64, 1 | 64);
         let pk: [u8; 64] = msg[32..96].try_into().unwrap();
         let digest = h_msg(&d32(&msg[..32]), &pk, &msg[96..128]);
-        assert_eq!(out(compress(&cv, &block(&msg[64..128]), 0, 64, 2 | 8 | 64)), digest[..32]);
+        assert_eq!(
+            out(compress(&cv, &block(&msg[64..128]), 0, 64, 2 | 8 | 64)),
+            digest[..32]
+        );
         // The public input: the plain hash of 96 bytes.
         let cv = compress(&IV, &block(&msg[..64]), 0, 64, 1);
         assert_eq!(

@@ -1253,7 +1253,10 @@ impl<'k> FirstValue<'k> {
 /// write is recorded: anyone may put at any seat, so a seat's first entry is
 /// known only from the seat's own answer.
 fn own_first_at(cell: &RoutedCell, position: usize) -> Option<Vec<u8>> {
-    let writes = match crate::storage::client_db::route_writes::writes_at(cell.namespace(), cell.key()) {
+    let writes = match crate::storage::client_db::route_writes::writes_at(
+        cell.namespace(),
+        cell.key(),
+    ) {
         Ok(writes) => writes,
         Err(e) => {
             log::info!("route read: this device's writes at the cell are not known ({e}); the leader is read");
@@ -1278,7 +1281,8 @@ fn own_first_at(cell: &RoutedCell, position: usize) -> Option<Vec<u8>> {
                 .after_leader(position, leader_link.clone(), cell.route())?
                 .encode(),
         };
-        let first = dsm::storage_cell::running_hash_next(&init, &dsm::storage_cell::entry_digest(&bytes));
+        let first =
+            dsm::storage_cell::running_hash_next(&init, &dsm::storage_cell::entry_digest(&bytes));
         (link.index == 1
             && link.running_hash == first
             && Some(link.member_id.as_slice()) == cell.route().seat(position))
@@ -1377,9 +1381,15 @@ async fn read_cell_in<S: RouteSeats>(
         })
         .collect();
     let later_logs: Vec<Option<HeldLog>> = if leader_log.is_some() {
-        futures::future::join_all(route.seats().iter().skip(1).zip(later_begun).enumerate().map(
-            |(at, (seat, begun))| fold_seat(seats, seat, begun, keep_at(at + 1), window),
-        ))
+        futures::future::join_all(
+            route
+                .seats()
+                .iter()
+                .skip(1)
+                .zip(later_begun)
+                .enumerate()
+                .map(|(at, (seat, begun))| fold_seat(seats, seat, begun, keep_at(at + 1), window)),
+        )
         .await
     } else {
         route.seats().iter().skip(1).map(|_| None).collect()
@@ -3066,8 +3076,9 @@ mod tests {
             "the reader takes the planted bytes as known"
         );
 
-        let keeps_both =
-            dsm::route_chain::recognized_copies(&cell, |bytes: &[u8]| bytes == b"V" || bytes == b"W");
+        let keeps_both = dsm::route_chain::recognized_copies(&cell, |bytes: &[u8]| {
+            bytes == b"V" || bytes == b"W"
+        });
         let evidence = read_cell(&seats, &cell, &keeps_both).await;
         let reading = dsm::route_chain::evaluate(&cell, &evidence, |bytes: &[u8]| {
             (bytes == b"V" || bytes == b"W")

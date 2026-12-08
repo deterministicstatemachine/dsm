@@ -41,10 +41,7 @@ use super::resolution::{
     AttemptWalk, GroundRouteFacts, LegFacts, ParentPosition, ParentStatus, RefutedInHand,
     RouteFacts, VaultChain, VerdictFact,
 };
-use super::validation::{
-    route_invalid_in_hand, route_validation, vault_post_states,
-    Evidence, Missing,
-};
+use super::validation::{route_invalid_in_hand, route_validation, vault_post_states, Evidence, Missing};
 use super::wire::{ParentClaimRef, SettlementBody, SettlementPreimage};
 
 type D32 = [u8; 32];
@@ -527,11 +524,9 @@ pub fn establish(reads: &ExerciseReads<'_>) -> Result<EstablishedFacts, NotEstab
         external_commitment: e,
         pair: ground.pair,
         conformance,
-        parent: ground
-            .parent
-            .ok_or(NotEstablished::ParentUnresolved {
-                parent: *precommit.parent_claim_ref(),
-            })?,
+        parent: ground.parent.ok_or(NotEstablished::ParentUnresolved {
+            parent: *precommit.parent_claim_ref(),
+        })?,
         parent_pre_root: ground.parent_pre_root,
         validation,
         storage_resolved,
@@ -1187,7 +1182,7 @@ mod tests {
     #[test]
     fn a_parent_claim_the_trader_does_not_hold_at_p_never_realizes() {
         let (_, mut r) = reads(1, &[0]);
-        let held = held_parent(&r.exercise.precommit());
+        let held = held_parent(r.exercise.precommit());
         r.parent = Some(TraderAtParent::Held(ResolvedParent {
             named: ParentClaimRef::SingleRoot {
                 claim_ref: OTHER_CLAIM,
@@ -1213,7 +1208,7 @@ mod tests {
     #[test]
     fn a_parent_at_another_root_than_the_trader_holds_never_realizes() {
         let (_, mut r) = reads(1, &[0]);
-        let held = held_parent(&r.exercise.precommit());
+        let held = held_parent(r.exercise.precommit());
         r.parent = Some(TraderAtParent::Held(ResolvedParent {
             selected_root: OTHER_ROOT,
             ..held

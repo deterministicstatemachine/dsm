@@ -894,8 +894,7 @@ pub async fn pool_share(admin: &DBPool, databases: &[String]) -> anyhow::Result<
 /// `(namespace, key, the value it holds last at the key, the value)`. The
 /// store runs it and keeps nothing it refuses; what it checks is Core's.
 pub type AppendCheck<'a> =
-    &'a (dyn Fn(&[u8], &[u8; 32], Option<&[u8]>, &[u8]) -> std::result::Result<(), String>
-             + Sync);
+    &'a (dyn Fn(&[u8], &[u8; 32], Option<&[u8]>, &[u8]) -> std::result::Result<(), String> + Sync);
 
 /// An append its check refused: why. Nothing of its write was kept.
 #[derive(Debug)]

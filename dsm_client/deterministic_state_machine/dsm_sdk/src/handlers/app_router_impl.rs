@@ -1279,9 +1279,11 @@ impl AppRouterImpl {
         // may call into `CoreSDK` — a re-lock hangs silently, with no panic and no
         // error. DB reads are fine: the connection mutex is taken later.
         // =====================================================================
-        let stage_send = |advance_outcome: &dsm::types::device_state::AdvanceOutcome|
-         -> Result<
-            (crate::storage::client_db::staged_advance::StagedSend, [u8; 32]),
+        let stage_send = |advance_outcome: &dsm::types::device_state::AdvanceOutcome| -> Result<
+            (
+                crate::storage::client_db::staged_advance::StagedSend,
+                [u8; 32],
+            ),
             dsm::types::error::DsmError,
         > {
             // The economic admission is built FIRST, from the exact prepared
@@ -1308,8 +1310,8 @@ impl AppRouterImpl {
             let recipient_genesis_raw = to_genesis;
             if recipient_genesis_raw == [0u8; 32] {
                 return Err(dsm::types::error::DsmError::invalid_operation(
-                    "wallet.send: recipient genesis is required for rotated b0x routing"
-                    ));
+                    "wallet.send: recipient genesis is required for rotated b0x routing",
+                ));
             }
             crate::sdk::payment_finalization::check_send_builds(
                 advance_outcome,
@@ -1555,7 +1557,12 @@ impl AppRouterImpl {
                 "wallet.send: AK keypair unavailable for cert chain: {e}"
             ))
         })?;
-        crate::sdk::payment_finalization::sign_receipt_as_sender(&ak_pk, &ak_sk, rc_canonical, c_pre)
+        crate::sdk::payment_finalization::sign_receipt_as_sender(
+            &ak_pk,
+            &ak_sk,
+            rc_canonical,
+            c_pre,
+        )
     }
 
     /// Publish this device's list of the tokens it has added, now that it

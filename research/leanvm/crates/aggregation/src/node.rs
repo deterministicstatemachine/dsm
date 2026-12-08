@@ -325,8 +325,7 @@ pub fn aggregate_with_vault<P: Prover>(
         }
         Some(VaultStep { witness, r_prev }) => {
             hints.push("vs_on", vec![bit(true)]);
-            let public = vault_step::reference::step(witness, r_prev)
-                .map_err(AggregateError::InvalidInput)?;
+            let public = vault_step::reference::step(witness, r_prev).map_err(AggregateError::InvalidInput)?;
             let (streams, _) = vault_step::program::hints(witness, r_prev, &public);
             for (name, entries) in streams {
                 for entry in entries {

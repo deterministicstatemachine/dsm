@@ -408,7 +408,10 @@ impl<'a> LiveSofiReads<'a> {
     /// final is not read.
     pub(crate) async fn read_ahead(
         &self,
-        cells: &[(&RoutedCell, &(dyn Fn(&dsm::route_chain::RouteEntry) -> bool + Sync))],
+        cells: &[(
+            &RoutedCell,
+            &(dyn Fn(&dsm::route_chain::RouteEntry) -> bool + Sync),
+        )],
     ) -> Result<(), DsmError> {
         let held = self
             .once
@@ -426,9 +429,12 @@ impl<'a> LiveSofiReads<'a> {
             })
             .collect();
         let seats = NodeSeats::new(self.set)?;
-        let reads =
-            futures::future::join_all(wanted.iter().map(|(cell, keep)| read_cell(&seats, cell, *keep)))
-                .await;
+        let reads = futures::future::join_all(
+            wanted
+                .iter()
+                .map(|(cell, keep)| read_cell(&seats, cell, *keep)),
+        )
+        .await;
         let mut ahead = self
             .once
             .ahead

@@ -123,13 +123,11 @@ async fn write_header(
     }
     // Not taken: refused as no extension of the leader's last entry, or
     // not answered. Its last entry says which.
-    let Some(newest) = crate::sdk::route_seats::leader_entries(
-        &seats,
-        cell.routed(),
-        1,
-        &|entry: &[u8]| cell.operation(entry),
-    )
-    .await
+    let Some(newest) =
+        crate::sdk::route_seats::leader_entries(&seats, cell.routed(), 1, &|entry: &[u8]| {
+            cell.operation(entry)
+        })
+        .await
     else {
         return Ok(Header::Owed);
     };
@@ -163,23 +161,32 @@ pub(crate) async fn publish_owed_headers(set: &StorageSet) -> Result<(), DsmErro
             .or_default()
             .push((generation, operation));
     }
-    futures::future::try_join_all(by_vault.into_iter().map(|(vault_id, generations)| async move {
-        for (generation, operation) in generations {
-            let Some(recognized) = dsm::sofi::exercise::recognize_exercise(&operation) else {
-                return Err(err("owed header", "an owed operation that does not recognize"));
-            };
-            if write_header(set, &recognized, &vault_id, &operation).await? == Header::Owed {
-                log::info!(
+    futures::future::try_join_all(
+        by_vault
+            .into_iter()
+            .map(|(vault_id, generations)| async move {
+                for (generation, operation) in generations {
+                    let Some(recognized) = dsm::sofi::exercise::recognize_exercise(&operation)
+                    else {
+                        return Err(err(
+                            "owed header",
+                            "an owed operation that does not recognize",
+                        ));
+                    };
+                    if write_header(set, &recognized, &vault_id, &operation).await? == Header::Owed
+                    {
+                        log::info!(
                     "[sofi header] vault generation {generation}: the header leader did not \
                      answer; still owed"
                 );
-                continue;
-            }
-            crate::storage::client_db::sofi_vault_head::header_paid(&vault_id, generation)
-                .map_err(|e| err("owed headers", e))?;
-        }
-        Ok::<_, DsmError>(())
-    }))
+                        continue;
+                    }
+                    crate::storage::client_db::sofi_vault_head::header_paid(&vault_id, generation)
+                        .map_err(|e| err("owed headers", e))?;
+                }
+                Ok::<_, DsmError>(())
+            }),
+    )
     .await?;
     Ok(())
 }

@@ -496,7 +496,9 @@ mod tests {
         // Two members' stores fail: three take it, and three hold it.
         fleet.nodes().refuse_object_writes(&ids[..2]).await;
         let three = b"an object three members take".to_vec();
-        let (addr, took) = put_immutable(&set, NAMESPACE, &three).await.expect("the put");
+        let (addr, took) = put_immutable(&set, NAMESPACE, &three)
+            .await
+            .expect("the put");
         assert_eq!(took, 3, "three members took it, as their answers say");
         assert_eq!(
             read_stored_bytes(&set, &addr).await.expect("read"),
@@ -519,7 +521,9 @@ mod tests {
         // two members hold it, and no reader finds it Stored.
         fleet.nodes().refuse_object_writes(&ids[2..3]).await;
         let lied = b"an object two members claim untruly".to_vec();
-        let (addr, took) = put_immutable(&set, NAMESPACE, &lied).await.expect("the put");
+        let (addr, took) = put_immutable(&set, NAMESPACE, &lied)
+            .await
+            .expect("the put");
         assert_eq!(took, 4, "four members answered that they took it");
         fleet.nodes().lose_object(&ids[..2], &lied).await;
         assert_eq!(

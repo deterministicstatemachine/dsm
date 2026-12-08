@@ -1803,7 +1803,8 @@ async fn finish_locked(
             // discarded with its admission, and the payer's head, which never
             // carried its step, stands as it was (owner, 2026-12-07).
             if let Some(tx_id) = core.discard_staged_payment(&pending)? {
-                if let Err(e) = crate::storage::client_db::record_send_cannot_complete(&tx_id, &why) {
+                if let Err(e) = crate::storage::client_db::record_send_cannot_complete(&tx_id, &why)
+                {
                     log::warn!("[economic admission] the lost payment's history row: {e}");
                 }
             }

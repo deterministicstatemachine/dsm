@@ -121,10 +121,17 @@ async fn assert_staged_not_admitted(
     spooled_before: usize,
     why: &str,
 ) {
-    assert_eq!(p.a.era_balance(), undebited, "{why}: nothing is debited before admission");
+    assert_eq!(
+        p.a.era_balance(),
+        undebited,
+        "{why}: nothing is debited before admission"
+    );
     p.a.enter();
     let head = p.a.router().core_sdk.device_head().expect("head");
-    assert!(head.pending_economic_admission().is_some(), "{why}: the admission is pending");
+    assert!(
+        head.pending_economic_admission().is_some(),
+        "{why}: the admission is pending"
+    );
     let staged = client_db::staged_advance::get(&head.devid())
         .expect("read the staged payment")
         .expect("the payment is staged");
@@ -140,18 +147,43 @@ async fn assert_staged_not_admitted(
     );
     assert_eq!(
         payment_intents(),
-        vec![(staged.transfer().expect("a staged payment's intent").payment_intent_id.clone(), None)],
+        vec![(
+            staged
+                .transfer()
+                .expect("a staged payment's intent")
+                .payment_intent_id
+                .clone(),
+            None
+        )],
         "{why}: one durable payment intent, no message id bound"
     );
     let gate = client_db::get_pending_online_outbox(&p.b.device_id)
         .expect("read the send gate")
         .expect("the relationship's send gate is armed");
     assert_eq!(
-        (gate.parent_tip.as_slice(), gate.next_tip.as_slice(), gate.message_id.as_str()),
         (
-            staged.transfer().expect("a staged payment's send").send.projection_parent.as_slice(),
-            staged.transfer().expect("a staged payment's send").send.projection_target.as_slice(),
-            staged.transfer().expect("a staged payment's intent").payment_intent_id.as_str()
+            gate.parent_tip.as_slice(),
+            gate.next_tip.as_slice(),
+            gate.message_id.as_str()
+        ),
+        (
+            staged
+                .transfer()
+                .expect("a staged payment's send")
+                .send
+                .projection_parent
+                .as_slice(),
+            staged
+                .transfer()
+                .expect("a staged payment's send")
+                .send
+                .projection_target
+                .as_slice(),
+            staged
+                .transfer()
+                .expect("a staged payment's intent")
+                .payment_intent_id
+                .as_str()
         ),
         "{why}: the gate is armed under the payment intent"
     );
@@ -168,24 +200,39 @@ async fn assert_staged_not_admitted(
         .expect("count the send's rows")
     };
     assert_eq!(rows, 0, "{why}: no outbox row or proposal exists");
-    assert_eq!(fleet_spool_count(p).await, spooled_before, "{why}: no transfer is spooled");
+    assert_eq!(
+        fleet_spool_count(p).await,
+        spooled_before,
+        "{why}: no transfer is spooled"
+    );
 }
 
 /// A payment admitted (DSM Amendment A45): the debit, the receipt's message id
 /// bound to the payment intent and the deliverable outbox row, written in the
 /// one admit transaction, are all there, and nothing is pending or staged.
 fn assert_admitted(p: &Pair, rel: &[u8; 32], debited: u64, position: u64, why: &str) {
-    assert_eq!(p.a.era_balance(), debited, "{why}: debited once, at admission");
+    assert_eq!(
+        p.a.era_balance(),
+        debited,
+        "{why}: debited once, at admission"
+    );
     p.a.enter();
     let head = p.a.router().core_sdk.device_head().expect("head");
-    assert!(head.pending_economic_admission().is_none(), "{why}: the admission is finished");
+    assert!(
+        head.pending_economic_admission().is_none(),
+        "{why}: the admission is finished"
+    );
     assert!(
         client_db::staged_advance::get(&head.devid())
             .expect("read the staged payment")
             .is_none(),
         "{why}: nothing is staged"
     );
-    assert_eq!(admitted_position(), position, "{why}: admitted at position {position}");
+    assert_eq!(
+        admitted_position(),
+        position,
+        "{why}: admitted at position {position}"
+    );
     assert_ne!(
         outbox_status(rel),
         client_db::OUTBOX_ECONOMIC_ADMISSION_PENDING,
@@ -220,7 +267,8 @@ fn payment_intents() -> Vec<(String, Option<String>)> {
     let rows = stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
         .expect("query the payment intents");
-    rows.collect::<Result<Vec<_>, _>>().expect("read the payment intents")
+    rows.collect::<Result<Vec<_>, _>>()
+        .expect("read the payment intents")
 }
 
 fn outbox_status(rel: &[u8; 32]) -> String {
@@ -1903,7 +1951,11 @@ async fn a_failed_finish_holds_the_outbox_and_resume_completes_the_same_admissio
         2,
         "after a second resume",
     );
-    assert_eq!(payment_intents(), bound, "a second resume binds nothing again");
+    assert_eq!(
+        payment_intents(),
+        bound,
+        "a second resume binds nothing again"
+    );
 
     // And the promoted row now DELIVERS.
     let resent = p.a.sync().await;
@@ -1953,7 +2005,10 @@ async fn a_staged_payment_survives_a_failed_resume_and_a_restart_and_is_finalize
     p.nodes.take_down(&down).await;
     let held = p.a.send(&p.b, 10).await;
     let msg = crate::test_support::two_device::committed_send_message(&held);
-    assert!(p.a.admission_held(), "the payment's admission is held, got: {msg}");
+    assert!(
+        p.a.admission_held(),
+        "the payment's admission is held, got: {msg}"
+    );
 
     // Staged, and nothing of it committed but its admission.
     let staged_and_undebited = |p: &Pair, why: &str| {
@@ -1965,7 +2020,10 @@ async fn a_staged_payment_survives_a_failed_resume_and_a_restart_and_is_finalize
         p.a.enter();
         let core = p.a.router().core_sdk.clone();
         let head = core.device_head().expect("head");
-        assert!(head.pending_economic_admission().is_some(), "{why}: still pending");
+        assert!(
+            head.pending_economic_admission().is_some(),
+            "{why}: still pending"
+        );
         let staged = client_db::staged_advance::get(&head.devid())
             .expect("read the staged payment")
             .expect("the payment is staged");
@@ -1992,23 +2050,52 @@ async fn a_staged_payment_survives_a_failed_resume_and_a_restart_and_is_finalize
             .expect("read the send gate")
             .expect("the relationship's send gate is armed from staging");
         assert_eq!(
-            (gate.parent_tip.as_slice(), gate.next_tip.as_slice(), gate.message_id.as_str()),
             (
-                staged.transfer().expect("a staged payment's send").send.projection_parent.as_slice(),
-                staged.transfer().expect("a staged payment's send").send.projection_target.as_slice(),
-                staged.transfer().expect("a staged payment's intent").payment_intent_id.as_str()
+                gate.parent_tip.as_slice(),
+                gate.next_tip.as_slice(),
+                gate.message_id.as_str()
+            ),
+            (
+                staged
+                    .transfer()
+                    .expect("a staged payment's send")
+                    .send
+                    .projection_parent
+                    .as_slice(),
+                staged
+                    .transfer()
+                    .expect("a staged payment's send")
+                    .send
+                    .projection_target
+                    .as_slice(),
+                staged
+                    .transfer()
+                    .expect("a staged payment's intent")
+                    .payment_intent_id
+                    .as_str()
             ),
             "{why}: the gate is armed under the staged payment's intent"
         );
         assert_eq!(
             payment_intents(),
-            vec![(staged.transfer().expect("a staged payment's intent").payment_intent_id.clone(), None)],
+            vec![(
+                staged
+                    .transfer()
+                    .expect("a staged payment's intent")
+                    .payment_intent_id
+                    .clone(),
+                None
+            )],
             "{why}: one intent, no message id bound before admission"
         );
         assert_eq!(admitted_position(), 1, "{why}: nothing admitted");
     };
     staged_and_undebited(&p, "after the send");
-    assert_eq!(fleet_spool_count(&p).await, spooled_before, "nothing spooled");
+    assert_eq!(
+        fleet_spool_count(&p).await,
+        spooled_before,
+        "nothing spooled"
+    );
 
     // A resume while the position cannot be read final fails and changes
     // nothing.
@@ -2032,7 +2119,11 @@ async fn a_staged_payment_survives_a_failed_resume_and_a_restart_and_is_finalize
     // The process restarts: everything is read back from disk.
     p.a.start(&p.fleet);
     staged_and_undebited(&p, "after a restart");
-    assert_eq!(fleet_spool_count(&p).await, spooled_before, "nothing spooled");
+    assert_eq!(
+        fleet_spool_count(&p).await,
+        spooled_before,
+        "nothing spooled"
+    );
 
     // The position is final once the fleet serves: the resume installs the
     // candidate once, debits once and writes the send deliverable.
@@ -2049,7 +2140,10 @@ async fn a_staged_payment_survives_a_failed_resume_and_a_restart_and_is_finalize
     );
     p.a.enter();
     let head = core.device_head().expect("head");
-    assert!(head.pending_economic_admission().is_none(), "the admission is finished");
+    assert!(
+        head.pending_economic_admission().is_none(),
+        "the admission is finished"
+    );
     assert_eq!(admitted_position(), 2, "admitted at position 2");
     assert!(
         client_db::staged_advance::get(&head.devid())
@@ -2081,13 +2175,19 @@ async fn a_staged_payment_survives_a_failed_resume_and_a_restart_and_is_finalize
         "a second resume debits nothing"
     );
     p.a.enter();
-    assert_eq!(core.device_head().expect("head").chain_tip(&rel), installed_tip);
+    assert_eq!(
+        core.device_head().expect("head").chain_tip(&rel),
+        installed_tip
+    );
     assert_eq!(admitted_position(), 2);
     assert_eq!(payment_intents(), bound, "the intent is bound once");
 
     let sent = p.a.sync().await;
     assert!(sent.success, "{:?}", sent.errors);
-    assert!(fleet_spool_count(&p).await > spooled_before, "the send is delivered");
+    assert!(
+        fleet_spool_count(&p).await > spooled_before,
+        "the send is delivered"
+    );
     let applied = p.b.sync().await;
     assert!(applied.success, "{:?}", applied.errors);
     assert_eq!(p.b.era_balance(), 10, "B is credited once");
@@ -2216,7 +2316,10 @@ async fn a_staged_payment_lets_no_concurrent_send_overspend_or_admit_twice() {
 
     let first = p.a.send(&p.b, sixty).await;
     let msg = crate::test_support::two_device::committed_send_message(&first);
-    assert!(p.a.admission_held(), "the first payment is staged, got: {msg}");
+    assert!(
+        p.a.admission_held(),
+        "the first payment is staged, got: {msg}"
+    );
     assert_staged_not_admitted(&p, &rel, full, spooled_before, "the first payment staged").await;
 
     let second = p.a.send(&p.b, sixty).await;
@@ -2224,30 +2327,49 @@ async fn a_staged_payment_lets_no_concurrent_send_overspend_or_admit_twice() {
         !second.success,
         "a send that would overspend the staged payment is refused"
     );
-    assert_staged_not_admitted(&p, &rel, full, spooled_before, "after the refused second send")
-        .await;
+    assert_staged_not_admitted(
+        &p,
+        &rel,
+        full,
+        spooled_before,
+        "after the refused second send",
+    )
+    .await;
 
     let (x, y) = tokio::join!(p.a.send(&p.b, sixty), p.a.send(&p.b, sixty));
     assert!(
         !x.success && !y.success,
         "neither of two concurrent sends gets past the staged payment"
     );
-    assert_staged_not_admitted(&p, &rel, full, spooled_before, "after two concurrent sends")
-        .await;
+    assert_staged_not_admitted(&p, &rel, full, spooled_before, "after two concurrent sends").await;
 
     // The fleet serves: the next send finishes the staged admission first,
     // then finds 40.00, not 100.00, to pay 60.00 from.
     p.nodes.bring_up(&down).await;
     let third = p.a.send(&p.b, sixty).await;
     assert!(!third.success, "60.00 cannot be paid from the 40.00 left");
-    assert_admitted(&p, &rel, full - sixty, 2, "the staged payment, admitted by the next send");
-    assert_eq!(payment_intents().len(), 1, "the refused sends left no payment intent");
+    assert_admitted(
+        &p,
+        &rel,
+        full - sixty,
+        2,
+        "the staged payment, admitted by the next send",
+    );
+    assert_eq!(
+        payment_intents().len(),
+        1,
+        "the refused sends left no payment intent"
+    );
 
     let sent = p.a.sync().await;
     assert!(sent.success, "{:?}", sent.errors);
     let applied = p.b.sync().await;
     assert!(applied.success, "{:?}", applied.errors);
-    assert_eq!(p.b.era_balance(), sixty, "B is credited the staged payment once");
+    assert_eq!(
+        p.b.era_balance(),
+        sixty,
+        "B is credited the staged payment once"
+    );
     let finalized = p.a.sync().await;
     assert!(finalized.success, "{:?}", finalized.errors);
 
@@ -2266,8 +2388,16 @@ async fn a_staged_payment_lets_no_concurrent_send_overspend_or_admit_twice() {
         let applied = p.b.sync().await;
         assert!(applied.success, "{:?}", applied.errors);
     }
-    assert_eq!(p.a.era_balance(), full - sixty - thirty, "A is debited each admitted payment once");
-    assert_eq!(p.b.era_balance(), sixty + thirty, "B is credited each admitted payment once");
+    assert_eq!(
+        p.a.era_balance(),
+        full - sixty - thirty,
+        "A is debited each admitted payment once"
+    );
+    assert_eq!(
+        p.b.era_balance(),
+        sixty + thirty,
+        "B is credited each admitted payment once"
+    );
     assert!(!p.a.admission_held(), "nothing is left pending");
     assert_eq!(admitted_position(), 3, "two admissions, no more");
 }
@@ -2294,10 +2424,17 @@ async fn a_burn_is_debited_only_once_its_position_is_final() {
     );
 
     let staged_not_debited = |p: &Pair, why: &str| {
-        assert_eq!(p.a.era_balance(), full, "{why}: nothing is debited before admission");
+        assert_eq!(
+            p.a.era_balance(),
+            full,
+            "{why}: nothing is debited before admission"
+        );
         p.a.enter();
         let head = p.a.router().core_sdk.device_head().expect("head");
-        assert!(head.pending_economic_admission().is_some(), "{why}: the admission is pending");
+        assert!(
+            head.pending_economic_admission().is_some(),
+            "{why}: the admission is pending"
+        );
         let staged = client_db::staged_advance::get(&head.devid())
             .expect("read the staged step")
             .expect("the burn is staged");
@@ -2329,10 +2466,17 @@ async fn a_burn_is_debited_only_once_its_position_is_final() {
         .await
         .expect("the resume admits the burn");
     let burned = |p: &Pair, why: &str| {
-        assert_eq!(p.a.era_balance(), full - 40, "{why}: debited once, at admission");
+        assert_eq!(
+            p.a.era_balance(),
+            full - 40,
+            "{why}: debited once, at admission"
+        );
         p.a.enter();
         let head = p.a.router().core_sdk.device_head().expect("head");
-        assert!(head.pending_economic_admission().is_none(), "{why}: the admission is finished");
+        assert!(
+            head.pending_economic_admission().is_none(),
+            "{why}: the admission is finished"
+        );
         assert!(
             client_db::staged_advance::get(&head.devid())
                 .expect("read the staged step")

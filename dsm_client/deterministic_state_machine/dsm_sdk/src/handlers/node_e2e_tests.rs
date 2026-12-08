@@ -261,7 +261,10 @@ async fn the_send_screen_is_answered_at_commit_and_the_transfer_still_arrives() 
     assert!(a_sync.success, "{:?}", a_sync.errors);
     let b_sync = p.b.sync().await;
     assert!(b_sync.success, "{:?}", b_sync.errors);
-    assert_eq!(p.a.era_balance(), crate::economic_fixtures::whole_era(100) - 10);
+    assert_eq!(
+        p.a.era_balance(),
+        crate::economic_fixtures::whole_era(100) - 10
+    );
     assert_eq!(p.b.era_balance(), 10);
 }
 
@@ -1626,13 +1629,18 @@ async fn trade_whose_position_is_taken(
             value,
             state: dsm::route_chain::ChainState::Final,
             ..
-        } => assert_eq!(value, rival, "the only claim final at K_root(q) is the rival's"),
+        } => assert_eq!(
+            value, rival,
+            "the only claim final at K_root(q) is the rival's"
+        ),
         dsm::route_chain::CellReading::Held { .. } | dsm::route_chain::CellReading::Open => {}
     }
     assert_eq!(admitted_position(&p.b), q - 1, "B admitted nothing at q");
     // The losing writer carried none of its pair past the leader.
     assert!(
-        values_past_the_leader(set, pair.fulfillment()).await.is_empty(),
+        values_past_the_leader(set, pair.fulfillment())
+            .await
+            .is_empty(),
         "no seat past K_ful(q)'s leader holds anything of B's"
     );
     assert!(
@@ -1959,7 +1967,12 @@ async fn a_payment_at_a_position_another_claim_holds_is_lost_and_puts_nothing() 
     // step, and its next payment is held by nothing of it.
     assert!(!p.b.admission_held(), "the lost admission is released");
     p.b.enter();
-    let b_devid = p.b.router().core_sdk.device_head().expect("B's head").devid();
+    let b_devid =
+        p.b.router()
+            .core_sdk
+            .device_head()
+            .expect("B's head")
+            .devid();
     assert!(
         crate::storage::client_db::staged_advance::get(&b_devid)
             .expect("read the staged step")
@@ -1974,7 +1987,10 @@ async fn a_payment_at_a_position_another_claim_holds_is_lost_and_puts_nothing() 
         p.b.failed_send_reason()
             .expect("the next payment lands at no position either, and its row says so");
     assert!(why.contains(&format!("position {q} is held by")), "{why}");
-    assert!(!p.b.admission_held(), "the next payment's admission is released too");
+    assert!(
+        !p.b.admission_held(),
+        "the next payment's admission is released too"
+    );
     let a_sync = p.a.sync().await;
     assert!(a_sync.success, "{:?}", a_sync.errors);
     assert_eq!(p.a.era_balance(), crate::economic_fixtures::whole_era(500));
@@ -2522,7 +2538,10 @@ async fn an_older_header_pointer_put_again_is_moot_and_never_displaces_the_newer
         .read_attempt_cell(&m.vault_id, &genesis_root_of(&verifier, &m.vault_id), 0)
         .expect("read")
         .expect("decided");
-    let bytes = first.value().expect("B's first exercise holds the key").to_vec();
+    let bytes = first
+        .value()
+        .expect("B's first exercise holds the key")
+        .to_vec();
     let recognized = recognize_exercise(&bytes).expect("B's first exercise recognizes");
 
     let unanswered = crate::sdk::sofi_exercise::write_headers(&set, &recognized, &bytes)
@@ -2538,7 +2557,12 @@ async fn an_older_header_pointer_put_again_is_moot_and_never_displaces_the_newer
     let (own, parents) = standing_of(&p.b);
     let cold = VerifierContext::new(&set, Some(own), parents.as_ref()).expect("a verifier");
     assert_eq!(
-        head_generation(&cold.verifier().chain(&m.vault_id).expect("the vault's chain")),
+        head_generation(
+            &cold
+                .verifier()
+                .chain(&m.vault_id)
+                .expect("the vault's chain")
+        ),
         2,
         "the header still points at generation 2"
     );
@@ -8437,13 +8461,9 @@ async fn a_fulfillment_that_does_not_conform_is_not_installed() {
             panic!("evidence missing: {missing:?}")
         }
     };
-    let installed = crate::sdk::sofi_register::install_fulfillment(
-        &ctx.verifier(),
-        &set,
-        &request,
-        &evidence,
-    )
-    .await;
+    let installed =
+        crate::sdk::sofi_register::install_fulfillment(&ctx.verifier(), &set, &request, &evidence)
+            .await;
     assert!(
         matches!(
             installed,
@@ -9114,7 +9134,10 @@ async fn a_vault_is_established_open_only_through_its_header_leader() {
     let Some((at, at_state)) = read.open() else {
         panic!("the header leader alone establishes the vault: {read:?}");
     };
-    assert_eq!(at.generation, generation, "the generation every member gave");
+    assert_eq!(
+        at.generation, generation,
+        "the generation every member gave"
+    );
     assert_eq!(at_state, &state, "the state every member gave");
     p.nodes.bring_up(&others[..3]).await;
 

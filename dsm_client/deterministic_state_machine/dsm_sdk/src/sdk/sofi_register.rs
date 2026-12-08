@@ -200,11 +200,7 @@ pub async fn install_fulfillment<R: SofiReads>(
     request: &InstallRequest<'_>,
     evidence: &dsm::sofi::conformance::ConformanceEvidence,
 ) -> Result<Installed, InstallError> {
-    match fulfillment_conformance(
-        request.fulfillment,
-        request.fulfillment_signature,
-        evidence,
-    ) {
+    match fulfillment_conformance(request.fulfillment, request.fulfillment_signature, evidence) {
         Ok(FulfillmentConformance::Valid) => {}
         Ok(FulfillmentConformance::Invalid(why)) => return Err(InstallError::NotConforming(why)),
         Err(what) => return Err(InstallError::Unavailable(vec![what])),
