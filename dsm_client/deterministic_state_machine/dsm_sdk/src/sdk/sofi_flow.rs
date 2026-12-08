@@ -53,7 +53,7 @@ use crate::sdk::economic_admission_flow::{
 use crate::sdk::economic_registers::{resolve_peer, LiveRegisterResolver};
 use crate::sdk::sofi_advance::{
     complete_fulfillment, complete_pending_fulfillment, fulfill, own_closure_objects,
-    own_parent_claim, resolve_pending_position, Advanced, Completion, FulfillRequest,
+    own_parent_claim, resolve_pending_position, Advanced, Completion, FulfillRequest, LegProofs,
 };
 use crate::sdk::sofi_reads::{
     local_leaves_of_validated, verifier_error, KeptReadings, LiveSofiReads, VerifierContext,
@@ -2698,10 +2698,13 @@ pub(crate) enum Prepared {
 /// What the gate established for a published fulfillment, in hand for the
 /// stages after it: the trader's own closure objects, and the evidence `F`'s
 /// conformance was decided Valid on. The install decides over the same
-/// evidence and the exercise carries it, so it is acquired once.
+/// evidence and the exercise carries it, so it is acquired once. And the
+/// legs' proofs, started when the conformance was decided: the exercise
+/// carries their records.
 pub(crate) struct Gated {
     own_objects: BTreeMap<dsm::sofi::wire::ValidationRef, Vec<u8>>,
     evidence: dsm::sofi::conformance::ConformanceEvidence,
+    proofs: Option<LegProofs>,
 }
 
 /// The fulfillment this device prepared on position `position` at root
@@ -2989,6 +2992,18 @@ async fn publish_gated<R: SofiReads>(
             ))
         }
     }
+    // The legs' proofs start here, on a thread of their own, and are made
+    // while `F` is published, the position advances and the pair is
+    // registered: the exercise waits only for what is left of them. They
+    // are the proofs stage 8 makes; where they cannot start yet, stage 8
+    // starts them and says why they are not made.
+    let proofs = match LegProofs::start(verifier, &objects)? {
+        Ok(started) => Some(started),
+        Err(why) => {
+            log::info!("[sofi] position: its proofs are not started ahead of the exercise: {why}");
+            None
+        }
+    };
     let publication = Publication::Fulfillment {
         body: &fulfillment.body,
         signature: &fulfillment.signature,
@@ -3003,6 +3018,7 @@ async fn publish_gated<R: SofiReads>(
     Ok(Gated {
         own_objects,
         evidence,
+        proofs,
     })
 }
 
@@ -3029,18 +3045,23 @@ async fn finish_prepared(
     let precommit = prepared.precommit()?;
     let preimage = prepared.preimage()?;
     let fulfillment = prepared.fulfillment()?;
+    let Gated {
+        own_objects,
+        evidence,
+        proofs,
+    } = gated;
     let request = FulfillRequest {
         precommit,
         preimage,
         fulfillment: &fulfillment.body,
         fulfillment_signature: &fulfillment.signature,
-        own_objects: &gated.own_objects,
+        own_objects: &own_objects,
     };
     // Stage 6: the transition. The position is durable and fenced from here.
     fulfill(core, set, &request).await?;
     log::info!("[sofi] position: completing its fulfillment");
     if let Completion::NotTaken { position, why } =
-        complete_fulfillment(core, set, accepted, &request, &gated.evidence).await?
+        complete_fulfillment(core, set, accepted, &request, &evidence, proofs).await?
     {
         log::info!("[sofi] position {position}: stages 7 and 8 not taken by the network this pass: {why:?}");
     }

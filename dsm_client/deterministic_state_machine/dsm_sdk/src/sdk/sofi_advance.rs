@@ -353,34 +353,90 @@ pub(crate) fn leg_records<R: dsm::sofi::resolve::SofiReads + ?Sized>(
         .map_err(|why| refuse(format!("the exercise's proof: {why}; nothing written")))
 }
 
+/// One set of leg proofs is made at a time in this process. A set a stage
+/// that failed left running is finished before the next starts, so two are
+/// never in memory together: one proof holds about 600 MB on a Galaxy A16
+/// while it is made.
+static PROVING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The proof record of each leg of a fulfillment, being made on a thread of
+/// its own. Everything the proofs read is read before they start
+/// ([`dsm::sofi::resolve::Verifier::leg_steps`]), so the stages between the
+/// start and the exercise (publishing `F`, the transition, the registration
+/// pair) run while they are made, and the exercise waits only for what is
+/// left of them. The proofs and the records are the same ones stage 8 made
+/// when it made them itself.
+pub(crate) struct LegProofs(
+    tokio::task::JoinHandle<
+        Result<Result<Vec<Vec<u8>>, dsm::sofi::vault_proof::ProveRefused>, tokio::task::JoinError>,
+    >,
+);
+
+impl LegProofs {
+    /// Start the proofs of `objects`' legs, each from the vault at the leg's
+    /// parent root as `verifier` established it. The inner `Err` says why
+    /// they are not started: nothing is proven then.
+    pub(crate) fn start<R: dsm::sofi::resolve::SofiReads + ?Sized>(
+        verifier: &dsm::sofi::resolve::Verifier<'_, R>,
+        objects: &dsm::sofi::resolve::ExerciseObjects<'_>,
+    ) -> Result<Result<Self, dsm::sofi::resolve::LegProofMissing>, DsmError> {
+        let steps = match verifier.leg_steps(objects).map_err(verifier_error)? {
+            Ok(steps) => steps,
+            Err(why) => return Ok(Err(why)),
+        };
+        Ok(Ok(Self(tokio::spawn(async move {
+            let one = PROVING.lock().await;
+            tokio::task::spawn_blocking(move || {
+                let _one = one;
+                steps.prove()
+            })
+            .await
+        }))))
+    }
+
+    /// The records, once every leg is proven.
+    async fn records(self) -> Result<Vec<Vec<u8>>, DsmError> {
+        match self.0.await {
+            Ok(Ok(Ok(records))) => Ok(records),
+            Ok(Ok(Err(why))) => Err(refuse(format!(
+                "the exercise's proof: {why}; nothing written"
+            ))),
+            Ok(Err(stopped)) | Err(stopped) => Err(storage("the exercise's proof", stopped)),
+        }
+    }
+}
+
 /// Stage 8: the exercise, built over `evidence`, the evidence its
 /// conformance was decided on, and carrying `F` and `P`, what the install
 /// wrote at `K_root`, at every leg's key (R11, SoFi Amendment S40). Written
-/// when the leader of every leg's key answered with its link.
+/// when the leader of every leg's key answered with its link. `proofs` are
+/// the legs' proofs when they were started ahead of this stage; with none,
+/// they are started here.
 async fn exercise_legs(
     ctx: &VerifierContext<'_>,
     set: &StorageSet,
     request: &FulfillRequest<'_>,
     evidence: &dsm::sofi::conformance::ConformanceEvidence,
+    proofs: Option<LegProofs>,
 ) -> Result<Result<Vec<LegWrite>, NotTaken>, DsmError> {
     let install = install_request(request);
     let objects = install.objects();
-    let records = match ctx
-        .verifier()
-        .leg_records(&objects)
-        .map_err(verifier_error)?
-    {
-        Ok(records) => records,
-        Err(
-            why @ (dsm::sofi::resolve::LegProofMissing::ParentNotEstablished { .. }
-            | dsm::sofi::resolve::LegProofMissing::Evidence(..)),
-        ) => return Ok(Err(NotTaken::LegProofNotInHand(why.to_string()))),
-        Err(why @ dsm::sofi::resolve::LegProofMissing::NotProven(..)) => {
-            return Err(refuse(format!(
-                "the exercise's proof: {why}; nothing written"
-            )))
-        }
+    let proofs = match proofs {
+        Some(started) => started,
+        None => match LegProofs::start(&ctx.verifier(), &objects)? {
+            Ok(started) => started,
+            Err(
+                why @ (dsm::sofi::resolve::LegProofMissing::ParentNotEstablished { .. }
+                | dsm::sofi::resolve::LegProofMissing::Evidence(..)),
+            ) => return Ok(Err(NotTaken::LegProofNotInHand(why.to_string()))),
+            Err(why @ dsm::sofi::resolve::LegProofMissing::NotProven(..)) => {
+                return Err(refuse(format!(
+                    "the exercise's proof: {why}; nothing written"
+                )))
+            }
+        },
     };
+    let records = proofs.records().await?;
     let exercise = dsm::sofi::exercise::exercise_from_objects(&objects, evidence, records)
         .map_err(|e| refuse(format!("the exercise: {e}")))?;
     let recognized = dsm::sofi::exercise::recognize_exercise(&exercise.encode())
@@ -608,7 +664,16 @@ pub async fn complete_pending_fulfillment(
         Acquired::Complete(evidence) => evidence,
         Acquired::Exhausted(missing) => return not_taken(NotTaken::Evidence(missing)),
     };
-    write_pair_and_exercise(&ctx, set, &request, &evidence, position, fulfillment_id).await
+    write_pair_and_exercise(
+        &ctx,
+        set,
+        &request,
+        &evidence,
+        None,
+        position,
+        fulfillment_id,
+    )
+    .await
 }
 
 /// Stages 7 and 8 for the position this device just advanced, from what it
@@ -621,6 +686,7 @@ pub(crate) async fn complete_fulfillment(
     accepted: &AcceptedGeneses,
     request: &FulfillRequest<'_>,
     evidence: &dsm::sofi::conformance::ConformanceEvidence,
+    proofs: Option<LegProofs>,
 ) -> Result<Completion, DsmError> {
     let (position, fulfillment_id, standing) = pending_fenced(core)?;
     if derive::fulfillment_id(request.fulfillment) != fulfillment_id {
@@ -629,7 +695,16 @@ pub(crate) async fn complete_fulfillment(
         ));
     }
     let ctx = standing.context(set, accepted)?;
-    write_pair_and_exercise(&ctx, set, request, evidence, position, fulfillment_id).await
+    write_pair_and_exercise(
+        &ctx,
+        set,
+        request,
+        evidence,
+        proofs,
+        position,
+        fulfillment_id,
+    )
+    .await
 }
 
 /// The pending position, its fulfillment and this device's standing as its
@@ -657,6 +732,7 @@ async fn write_pair_and_exercise(
     set: &StorageSet,
     request: &FulfillRequest<'_>,
     evidence: &dsm::sofi::conformance::ConformanceEvidence,
+    proofs: Option<LegProofs>,
     position: u64,
     fulfillment_id: D32,
 ) -> Result<Completion, DsmError> {
@@ -665,7 +741,7 @@ async fn write_pair_and_exercise(
         Ok(installed) => installed,
         Err(why) => return not_taken(why),
     };
-    let exercise = match exercise_legs(ctx, set, request, evidence).await? {
+    let exercise = match exercise_legs(ctx, set, request, evidence, proofs).await? {
         Ok(exercise) => exercise,
         Err(why) => return not_taken(why),
     };

@@ -152,7 +152,7 @@ impl std::error::Error for ExerciseBuildError {}
 /// bare (SoFi Amendment S40), `P(E)`, the canonical witnesses derived from `P` and the
 /// shadows `P(E)` commits, every closure object in reference order from
 /// the evidence its conformance is decided on, and `records`, a swap's proof
-/// record of each leg in `P`'s leg order (`vault_proof::prove_legs`), none
+/// record of each leg in `P`'s leg order (`vault_proof::LegSteps::prove`), none
 /// for a close or a release. A function of public objects
 /// (SoFi Amendment S25): whoever builds it — the trader writing its legs, or
 /// a verifier whose key another exercise holds — builds the same exercise.

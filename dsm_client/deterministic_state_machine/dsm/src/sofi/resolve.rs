@@ -1752,6 +1752,23 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
         &self,
         objects: &ExerciseObjects<'_>,
     ) -> Result<Result<Vec<Vec<u8>>, LegProofMissing>, VerifierFailure> {
+        Ok(match self.leg_steps(objects)? {
+            Ok(steps) => steps
+                .prove()
+                .map_err(|e| LegProofMissing::NotProven(e.to_string())),
+            Err(why) => Err(why),
+        })
+    }
+
+    /// The step of each leg of the swap `objects` are, each with the vault
+    /// at its parent root as this verifier established it from the accepted
+    /// genesis: everything [`Self::leg_records`] reads, with nothing proven
+    /// yet. What it returns borrows nothing and reads nothing more, so it
+    /// may be proven while the operation's other stages run.
+    pub fn leg_steps(
+        &self,
+        objects: &ExerciseObjects<'_>,
+    ) -> Result<Result<super::vault_proof::LegSteps, LegProofMissing>, VerifierFailure> {
         let mut parents = Vec::with_capacity(objects.precommit.legs().len());
         for leg in objects.precommit.legs() {
             match self.leg_parent(&leg.vault_id, &leg.parent_root)? {
@@ -1771,7 +1788,7 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
             Acquired::Complete(validated) => validated,
             Acquired::Exhausted(missing) => return Ok(Err(LegProofMissing::Evidence(missing))),
         };
-        Ok(super::vault_proof::prove_legs(
+        Ok(super::vault_proof::leg_steps(
             objects.precommit,
             objects.fulfillment,
             objects.preimage,

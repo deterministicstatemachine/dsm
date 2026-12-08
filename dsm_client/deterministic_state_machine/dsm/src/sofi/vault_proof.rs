@@ -795,20 +795,29 @@ pub enum LegParent {
     Proven(Box<ProvenVaultHead>),
 }
 
-/// The proof record of each leg of an operation, in `P`'s leg order: what its
-/// exercise carries (`sofi::exercise`). Proven from the operation's own
-/// objects before anything of it is written, so a swap, a close or a release
-/// exists only with the proof of the generation it makes.
+/// Every leg's step of an operation, in `P`'s leg order, with the vault it
+/// starts from: all a proof of each needs, and nothing borrowed. Proving
+/// reads nothing more, so the holder may prove on a thread of its own while
+/// the operation's other stages run ([`LegSteps::prove`]).
+#[derive(Debug, Clone)]
+pub struct LegSteps(Vec<(LegParent, super::validation::VaultPostState)>);
+
+/// The step of each leg of an operation, in `P`'s leg order, each with its
+/// parent found: what [`LegSteps::prove`] makes the proof records of, the
+/// records the operation's exercise carries (`sofi::exercise`). They come
+/// from the operation's own objects before anything of it is written, so a
+/// swap, a close or a release exists only with the proof of the generation
+/// it makes. Nothing is proven here.
 ///
 /// `parent` hands over the vault `(vault id, parent root)` names, as this
 /// device holds it; a leg whose parent it does not hold is not proven.
-pub fn prove_legs(
+pub fn leg_steps(
     precommit: &super::wire::TraderPrecommitBody,
     fulfillment: &super::wire::TraderFulfillmentBody,
     preimage: &super::wire::SettlementPreimage,
     evidence: &super::validation::Evidence,
     parent: &dyn Fn(&D32, &D32) -> Option<LegParent>,
-) -> Result<Vec<Vec<u8>>, ProveRefused> {
+) -> Result<LegSteps, ProveRefused> {
     let posts = super::validation::vault_post_states(precommit, fulfillment, preimage, evidence)
         .map_err(|why| ProveRefused::Prover(format!("the operation does not fold: {why:?}")))?;
     let mut steps = Vec::with_capacity(precommit.legs().len());
@@ -819,24 +828,32 @@ pub fn prove_legs(
             .ok_or(ProveRefused::NotAProvableStep)?;
         steps.push((
             parent(&leg.vault_id, &leg.parent_root).ok_or(ProveRefused::NotTheParent)?,
-            post,
+            post.clone(),
         ));
     }
-    // Each leg's step needs nothing another leg proves, but the prover
-    // already spreads one proof over every core: two legs proven at once
-    // took no less time on a phone and held about 400 MB more (2026-12-07,
-    // a two-hop trade on a Galaxy A16). So the legs are proven one after
-    // another, every leg's parent found before the first is proven.
-    steps
-        .iter()
-        .map(|(parent, post)| {
-            match parent {
-                LegParent::Genesis(tree) => prove_step(None, tree, post),
-                LegParent::Proven(head) => prove_step(Some(&**head), head.tree(), post),
-            }
-            .map(|record| record.encode())
-        })
-        .collect()
+    Ok(LegSteps(steps))
+}
+
+impl LegSteps {
+    /// The proof record of each step, in the legs' order.
+    ///
+    /// Each leg's step needs nothing another leg proves, but the prover
+    /// already spreads one proof over every core: two legs proven at once
+    /// took no less time on a phone and held about 400 MB more (2026-12-07,
+    /// a two-hop trade on a Galaxy A16). So the legs are proven one after
+    /// another, every leg's parent found before the first is proven.
+    pub fn prove(&self) -> Result<Vec<Vec<u8>>, ProveRefused> {
+        self.0
+            .iter()
+            .map(|(parent, post)| {
+                match parent {
+                    LegParent::Genesis(tree) => prove_step(None, tree, post),
+                    LegParent::Proven(head) => prove_step(Some(&**head), head.tree(), post),
+                }
+                .map(|record| record.encode())
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
