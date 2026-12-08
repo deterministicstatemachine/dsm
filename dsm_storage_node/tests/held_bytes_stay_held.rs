@@ -31,18 +31,37 @@ struct Held {
 }
 
 impl Held {
-    /// Every read of what is held, in order: the member's answers.
+    /// The cell's page as the member answers it, and the cycle of the
+    /// member's latest ByteCommit that the page states (storage spec §6 rule
+    /// 2). That one number is the member's, not the cell's: it moves with
+    /// every cycle the member closes. The page is returned without it, every
+    /// other byte as answered, and the number beside it.
+    async fn cell_page(&self, app: &Router) -> ((StatusCode, Vec<u8>), u64) {
+        let (status, bytes) = call(
+            app,
+            "GET",
+            &format!("/api/v2/cell/{}", self.cell),
+            &[("x-namespace", NS)],
+            Vec::new(),
+        )
+        .await;
+        if status != StatusCode::OK {
+            return ((status, bytes), 0);
+        }
+        let mut page = common::ok_or_panic(
+            dsm::types::proto::CellValuesV1::decode(bytes.as_slice()),
+            "a cell page",
+        );
+        let closed_cycle = std::mem::take(&mut page.closed_cycle);
+        ((status, page.encode_to_vec()), closed_cycle)
+    }
+
+    /// Every read of what is held, in order: the member's answers. The cell's
+    /// page is the one [`Self::cell_page`] returns.
     async fn reads(&self, app: &Router) -> Vec<(StatusCode, Vec<u8>)> {
         let ns = [("x-namespace", NS)];
         vec![
-            call(
-                app,
-                "GET",
-                &format!("/api/v2/cell/{}", self.cell),
-                &ns,
-                Vec::new(),
-            )
-            .await,
+            self.cell_page(app).await.0,
             call(
                 app,
                 "GET",
@@ -196,6 +215,16 @@ async fn keeps_everything() {
         values.values,
         vec![b"the first value".to_vec(), b"the second value".to_vec()]
     );
+    assert_eq!(
+        (values.committed_index, values.last_index),
+        (2, 2),
+        "the page states the cell's two entries, both committed"
+    );
+    assert_eq!(
+        held.cell_page(&app).await.1,
+        1,
+        "the page states the one cycle the member has closed"
+    );
 
     for n in 0..3u8 {
         let other = text_id::encode_base32_crockford(&[0x50 + n; 32]);
@@ -210,6 +239,11 @@ async fn keeps_everything() {
         held.reads(&app).await,
         before,
         "later cycles removed or changed what was held"
+    );
+    assert_eq!(
+        held.cell_page(&app).await.1,
+        4,
+        "the page states the member's latest cycle, and nothing else of it moved"
     );
 
     for path in held.paths() {
@@ -245,5 +279,10 @@ async fn keeps_everything() {
         held.reads(&restarted).await,
         before,
         "the restarted member does not answer what it held"
+    );
+    assert_eq!(
+        held.cell_page(&restarted).await.1,
+        4,
+        "the restarted member states the cycle it had closed"
     );
 }

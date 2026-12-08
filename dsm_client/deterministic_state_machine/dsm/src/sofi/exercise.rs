@@ -923,7 +923,19 @@ pub(crate) mod fixtures {
             .zip(&trees)
             .map(|((_, post, _), tree)| (None, tree, *post))
             .collect();
-        let records = crate::sofi::vault_proof::prove_steps(&steps).unwrap();
+        // One proof holds at most `ROUTE_MAX_LEGS` steps (SoFi Amendment
+        // S45), so a route past the cap has no proof of its own: whoever
+        // writes one can only carry a proof of fewer steps. The fixture's is
+        // the proof of its first `ROUTE_MAX_LEGS` legs beside the record of
+        // every leg. A route within the cap is proven whole.
+        let mut records = LegRecords::default();
+        for part in steps.chunks(crate::sofi::wire::ROUTE_MAX_LEGS) {
+            let proven = crate::sofi::vault_proof::prove_steps(part).unwrap();
+            records.records.extend(proven.records);
+            if records.proof.is_empty() {
+                records.proof = proven.proof;
+            }
+        }
         proven.lock().unwrap().insert(headers, records.clone());
         records
     }
