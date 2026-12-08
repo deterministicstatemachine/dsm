@@ -5,10 +5,11 @@
 # The fleet was provisioned 2026-11-10 on OVHcloud Public Cloud (Beauharnois,
 # the owner's own hosting) after the GCP set went down, and reprovisioned on
 # 2026-11-11 (UTC) for the storage node's schema 3 (DSM Amendment A34's write
-# lock), and again on 2026-11-16 (UTC; 2026-11-15 ET) for schema 4 and release
-# 0.1.1-beta.5: every database was wiped, every member minted a new register
+# lock), on 2026-11-16 (UTC; 2026-11-15 ET) for schema 4 and release
+# 0.1.1-beta.5, and again on 2026-12-06 (UTC) for SoFi Amendment S40 (owner,
+# 2026-12-06: "We'll wipe it all out."): every database was wiped, every member minted a new register
 # incarnation into its fresh one, and the committed set id every member logs is
-#   RDAWE9EY5YBPZ6RCK8K43ET3GVX44QSWS7DTGZKYJNX8N976ZAJ0
+#   6J40CM0QYXGTMYVX6RMHPWKQV2YXQTTN3A8XKR9TKQW61TYN4GC0
 # which is the id core pins (dsm::economic::register), so this list must stay
 # exactly the pinned pairs: `dsm_sdk::sdk::storage_set::tests::
 # the_bundled_env_config_resolves_the_pinned_beta_set` refuses anything else.
@@ -37,7 +38,7 @@ mempool_api_url = "https://mempool.space"
 [[nodes]]
 name = "dsm-node-1"
 endpoint = "https://148.113.157.16:8080"
-register_incarnation = "0QPZ94TB89JPNGX76440WXDV81XC4R1TR23FFF6RN8GTDP8EN0D0"
+register_incarnation = "B9CGCM6SYY0KGTRK5C5Q9QKQG3P6ACPAZYYZZYTGJQNJ566FZ310"
 ca_cert = """
 -----BEGIN CERTIFICATE-----
 MIIFSTCCAzGgAwIBAgIUOeBVAVMR2zmh4EtFCeJYmocSQ68wDQYJKoZIhvcNAQEL
@@ -75,7 +76,7 @@ z5YOPTWcM5j1FJxV0w==
 [[nodes]]
 name = "dsm-node-2"
 endpoint = "https://167.114.146.179:8080"
-register_incarnation = "QMDAD603AW1JT2YZ952NBCY09297N2T9JBRAPEDPREP35E146EQ0"
+register_incarnation = "8D3BK52KXA1S551J4ZFSRY5WKGBDME7ZB4H13KZRFZ3107RDWTB0"
 ca_cert = """
 -----BEGIN CERTIFICATE-----
 MIIFSTCCAzGgAwIBAgIUOeBVAVMR2zmh4EtFCeJYmocSQ68wDQYJKoZIhvcNAQEL
@@ -113,7 +114,7 @@ z5YOPTWcM5j1FJxV0w==
 [[nodes]]
 name = "dsm-node-3"
 endpoint = "https://167.114.146.40:8080"
-register_incarnation = "DBXCR5SP5V4AWQZZRDJ8XEFZZX2JJGBANN03312XWEM31BBVRM0G"
+register_incarnation = "9NS7JAZX8YQ5H1PW2G5FZ2ATRN7JBP57BVHJ443VCE08C1ZGRNR0"
 ca_cert = """
 -----BEGIN CERTIFICATE-----
 MIIFSTCCAzGgAwIBAgIUOeBVAVMR2zmh4EtFCeJYmocSQ68wDQYJKoZIhvcNAQEL
@@ -151,7 +152,7 @@ z5YOPTWcM5j1FJxV0w==
 [[nodes]]
 name = "dsm-node-4"
 endpoint = "https://148.113.157.129:8080"
-register_incarnation = "NNFTW6W886JT8K27ZAAQ62W2NVPB3R6GQCKKEVY4FKAGSYCCPVB0"
+register_incarnation = "JQ1V9Y5JRY2XPC563JBNJ7ZBWZSZHT3Z3FNNZCGDHWKSSMZHCXW0"
 ca_cert = """
 -----BEGIN CERTIFICATE-----
 MIIFSTCCAzGgAwIBAgIUOeBVAVMR2zmh4EtFCeJYmocSQ68wDQYJKoZIhvcNAQEL
@@ -189,7 +190,7 @@ z5YOPTWcM5j1FJxV0w==
 [[nodes]]
 name = "dsm-node-5"
 endpoint = "https://167.114.146.6:8080"
-register_incarnation = "39BT7HZAAQ777X6YYV5QP7DN8WMAVEECB2VN0D2X3ZDRK058PQ10"
+register_incarnation = "XYRCTNW66SHZWWFQEXNF2GYRPEMYSFNV8PGYD416KRHSAGD9VMTG"
 ca_cert = """
 -----BEGIN CERTIFICATE-----
 MIIFSTCCAzGgAwIBAgIUOeBVAVMR2zmh4EtFCeJYmocSQ68wDQYJKoZIhvcNAQEL

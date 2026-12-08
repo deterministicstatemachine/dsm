@@ -3,8 +3,8 @@
 //! Route chains over the members of a committed storage set (storage spec
 //! §9, §14).
 //!
-//! A writer puts a value at a cell's seats in route order, leader first, and
-//! carries the chain built so far to each later seat. A verifier reads every
+//! A writer puts a value at a cell's leader first, and then at every later
+//! seat at once, each copy carrying the leader's record (SoFi Amendment S42). A verifier reads every
 //! seat's entries, each seat's committed state as the other members' mirrors
 //! hold it, and each later seat's own mirror of the leader, and hands that
 //! evidence to Core (`dsm::route_chain::evaluate`).
@@ -15,6 +15,8 @@
 use dsm::route_chain::{
     CellEvidence, ChainSlot, CommittedAt, HeldLog, Route, RouteEntry, RoutedCell, SeatEvidence,
 };
+use std::collections::BTreeMap;
+
 use dsm::sofi::registration::PositionCells;
 use dsm::storage_cell::{ArrivalRecord, ByteCommit, CellCommitProof};
 use dsm::types::error::DsmError;
@@ -130,20 +132,6 @@ impl WriteReport {
             Some(ChainSlot::NoResponse) | None => AtLeader::Unanswered,
         }
     }
-
-    /// Whether every position of `route` is recorded — as a link or an empty
-    /// — with fewer links than finality needs. Every position of such a chain
-    /// is closed (§9 rule 5), so it can never become final; a new chain of
-    /// the same value, from its leader link, can.
-    fn closed_short(&self, route: &Route) -> bool {
-        self.slots.len() >= route.seats().len()
-            && self
-                .slots
-                .iter()
-                .filter(|slot| matches!(slot, ChainSlot::Link(..)))
-                .count()
-                < dsm::route_chain::FINAL_LINKS
-    }
 }
 
 /// What a position pair's write got at the leader of `s(q)` (SoFi §17.4):
@@ -242,45 +230,41 @@ fn entry_at_leader(cell: &RoutedCell, value: &[u8]) -> RouteEntry {
 /// One value for one cell, with the cell's rule for what can count there.
 type LeaderWrite<'w> = (&'w RoutedCell, Recognized<'w>, &'w [u8]);
 
-/// Read what the leader holds for each of `cells`, asked at once and taken
-/// in the cells' order. `None` when the leader did not answer for one.
-async fn read_leaders<S: RouteSeats>(
+/// The slot one value's put at the leader gives it, from the record the
+/// leader returned. The value's copy first in the leader's log, arrival 1,
+/// is its leader link: nothing came before it, so nothing else can be first
+/// there, and nothing is read. Otherwise entries came before it, and the
+/// cell's rule decides from the leader's log which is first ([`read_leader`]):
+/// another recognized value is a taken empty carrying its record, and the
+/// value's own first copy is its link. `None` when that log was not read.
+async fn decide_at_leader<S: RouteSeats>(
     seats: &S,
-    cells: &[LeaderWrite<'_>],
-) -> Option<Vec<Option<ChainSlot>>> {
-    // The leader's log of each cell is its own read, and none waits on
-    // another.
-    let held = futures::future::join_all(
-        cells
-            .iter()
-            .map(|&(cell, recognized, value)| read_leader(seats, cell, recognized, value)),
-    )
-    .await;
-    held.into_iter()
-        .map(|held| match held {
-            LeaderLog::Decided(slot) => Some(Some(slot)),
-            LeaderLog::Open => Some(None),
-            LeaderLog::Unread => None,
-        })
-        .collect()
+    (cell, recognized, value): LeaderWrite<'_>,
+    returned: ArrivalRecord,
+) -> Option<ChainSlot> {
+    if returned.index == 1 {
+        return Some(ChainSlot::Link(returned));
+    }
+    match read_leader(seats, cell, recognized, value).await {
+        LeaderLog::Decided(slot) => Some(slot),
+        LeaderLog::Open | LeaderLog::Unread => None,
+    }
 }
 
 /// Write `N` values that share `route`, the leader first (§9 route chains,
 /// rule 1). Position 0 is always the leader and everything waits for it: the
 /// leader's record for each value is the first link, and every later copy
-/// carries it. So the leader's log is read first, by each cell's rule for
-/// what can count there:
+/// carries it. So the values go to the leader first, together, in one
+/// transaction, and nothing is read before they do:
 ///
-/// - another value first at a cell's leader decides that cell for it. The
-///   write records a taken empty with that value's record and stops (§9
-///   rule 5), and the values written together go to the leader both or
-///   neither (SoFi §17.4), so nothing is put;
-/// - a value the leader already holds keeps the record of its FIRST copy —
-///   writing it again would add a copy whose record no chain begins with;
-/// - the values it does not hold are put there together, in one
-///   transaction, and each is decided again from the leader's log, not from
-///   the record the put returned: another value may have got there first
-///   between the read and the put.
+/// - each value's slot is decided from the record the leader returned
+///   ([`decide_at_leader`]): its copy first in the leader's log is its link,
+///   with nothing read; a copy after other entries is decided by the cell's
+///   rule from that log, the same rule whichever way the copy got there:
+///   another value first is a taken empty (§9 rule 5), and a value the leader
+///   already held keeps the record of its FIRST copy;
+/// - a cell decided for another value stops the write, every value with it
+///   (SoFi §17.4): nothing goes to a later seat, and nothing is recorded.
 ///
 /// When the leader does not answer, the write stops: a later copy would have
 /// no leader record to carry.
@@ -303,68 +287,50 @@ async fn from_leader_proven<S: RouteSeats, const N: usize>(
     proofs: &[Vec<u8>; N],
     record: &mut Recorder<'_, N>,
 ) -> Result<[WriteReport; N], DsmError> {
-    let Some(mut slots) = read_leaders(seats, &cells).await else {
-        log::warn!("route write: the leader did not answer; the write waits for it");
-        return Ok(leader_unanswered());
-    };
-    let missing: Vec<usize> = (0..N).filter(|&i| slots[i].is_none()).collect();
-    let taken = slots
+    let leaders = cells.map(|(cell, _, value)| entry_at_leader(cell, value));
+    let batch: Vec<CellPut> = leaders
         .iter()
-        .any(|slot| matches!(slot, Some(ChainSlot::Taken(..))));
-    if !taken && !missing.is_empty() {
-        let put: Vec<LeaderWrite<'_>> = missing.iter().map(|&i| cells[i]).collect();
-        let batch: Vec<CellPut> = missing
-            .iter()
-            .map(|&i| {
-                let (cell, _, value) = cells[i];
-                let entry = entry_at_leader(cell, value);
-                (
-                    entry.namespace.clone(),
-                    entry.key,
-                    entry.encode(),
-                    proofs[i].clone(),
-                )
-            })
-            .collect();
-        let returned = match seats.put_entries(route.leader(), &batch).await {
-            Ok(records) => records,
-            Err(e) => {
-                log::warn!("route write: the leader did not answer: {e}; the write waits for it");
-                return Ok(leader_unanswered());
-            }
-        };
-        log::info!("route write: the leader took {} values", returned.len());
-        let Some(after) = read_leaders(seats, &put).await else {
+        .zip(proofs)
+        .map(|(entry, proof)| {
+            (
+                entry.namespace.clone(),
+                entry.key,
+                entry.encode(),
+                proof.clone(),
+            )
+        })
+        .collect();
+    let returned = match seats.put_entries(route.leader(), &batch).await {
+        Ok(records) if records.len() == N => records,
+        Ok(records) => {
             log::warn!(
-                "route write: the leader's log was not read after the put; the write waits for it"
+                "route write: the leader returned {} records for {N} values; the write waits \
+                 for it",
+                records.len()
             );
             return Ok(leader_unanswered());
-        };
-        for (n, (&i, decided)) in missing.iter().zip(after).enumerate() {
-            let Some(decided) = decided else {
-                log::warn!("route write: the leader's log does not hold the value it took");
-                return Ok(leader_unanswered());
-            };
-            if let ChainSlot::Link(link) = &decided {
-                if returned.get(n) != Some(link) {
-                    log::warn!(
-                        "route write: the leader returned a record its log does not give; the \
-                         log's record is the leader link"
-                    );
-                }
-            }
-            slots[i] = Some(decided);
         }
-    }
-    let mut entries = cells.map(|(cell, _, value)| entry_at_leader(cell, value));
+        Err(e) => {
+            log::warn!("route write: the leader did not answer: {e}; the write waits for it");
+            return Ok(leader_unanswered());
+        }
+    };
+    // Each value's slot is its own decision, and none waits on another.
+    let slots = futures::future::join_all(
+        cells
+            .iter()
+            .zip(returned)
+            .map(|(&write, record)| decide_at_leader(seats, write, record)),
+    )
+    .await;
     let mut reports = [(); N].map(|()| WriteReport { slots: Vec::new() });
-    for ((entry, report), slot) in entries.iter_mut().zip(&mut reports).zip(slots) {
-        let Some(slot) = slot else {
-            continue;
-        };
-        report.slots.push(slot.clone());
-        if let Some(next) = entry.next(slot, route) {
-            *entry = next;
+    for (report, slot) in reports.iter_mut().zip(slots) {
+        match slot {
+            Some(slot) => report.slots.push(slot),
+            None => {
+                log::warn!("route write: the leader's log was not read; the write waits for it");
+                return Ok(leader_unanswered());
+            }
         }
     }
     // A cell decided for another value stops the write, and is not recorded:
@@ -377,126 +343,103 @@ async fn from_leader_proven<S: RouteSeats, const N: usize>(
         return Ok(reports);
     }
     record(&reports)?;
-    write_along(seats, route, entries, proofs, reports, record).await
+    write_along(seats, route, &leaders, proofs, reports, record).await
 }
 
-/// Carry `N` entries that share `route` from the position they are at to the
-/// end of the route. At each seat every entry's copy goes in one
-/// transaction, carrying that entry's chain so far — the leader's record
-/// first — and the link the seat returns goes into the next copy at once,
-/// without waiting for a ByteCommit. A seat after the leader that does not
-/// answer is recorded as no response and the write goes on (§9 rule 5); once
-/// a later position is recorded, that seat is closed for this chain.
+/// Carry `N` values that share `route`, each holding its leader link, to every
+/// later seat at once (SoFi Amendment S42). Each copy carries its value's
+/// leader link and nothing else, so no seat's copy waits for another's
+/// answer: the later positions that hold no link yet are put together, every
+/// value's copy at a seat in one transaction, and each seat's answer fills
+/// its own position. A seat that does not answer is recorded as no response
+/// (§9 rule 5), and a later write puts there again.
 ///
-/// No seat after the leader is ever recorded taken. A taken empty there would
-/// show another value's valid chain at that seat, and a valid chain begins
-/// with the cell's leader link, which one value at most holds (§9 finality
-/// 2). A write gets here only with its leader link: its value was first
-/// recognized at the leader, so no other value's chain is valid anywhere on
-/// the route; or its value is nothing the cell recognizes, and no slot of its
-/// chain is ever read. And a later seat holding another value's copies never
-/// keeps this value's copy from being a link there (§9 rule 4 asks no seat
-/// but the leader which value came first).
+/// The record a seat returns is recorded as it came and never read back.
+/// Whether it is a link is Core's to decide, from that seat's own log and
+/// ByteCommit, when the cell is read; a seat that returned a record its log
+/// does not give makes only its own copy no link, since no other copy
+/// carries it. The write ends when every seat has answered or not.
 async fn write_along<S: RouteSeats, const N: usize>(
     seats: &S,
     route: &Route,
-    mut entries: [RouteEntry; N],
+    leaders: &[RouteEntry; N],
     proofs: &[Vec<u8>; N],
     mut reports: [WriteReport; N],
     record: &mut Recorder<'_, N>,
 ) -> Result<[WriteReport; N], DsmError> {
-    let Some(start) = entries.first().map(|entry| entry.position) else {
-        return Ok(reports);
-    };
-    for (position, seat) in route.seats().iter().enumerate().skip(start) {
-        let batch: Vec<CellPut> = entries
-            .iter()
-            .zip(proofs)
-            .map(|(e, proof)| (e.namespace.clone(), e.key, e.encode(), proof.clone()))
-            .collect();
-        let slots: Vec<ChainSlot> = match seats.put_entries(seat, &batch).await {
+    let open: Vec<usize> = (1..route.seats().len())
+        .filter(|&position| {
+            reports
+                .iter()
+                .any(|report| !matches!(report.slots.get(position), Some(ChainSlot::Link(..))))
+        })
+        .collect();
+    let mut batches = Vec::with_capacity(open.len());
+    for &position in &open {
+        let mut batch: Vec<CellPut> = Vec::with_capacity(N);
+        for ((leader, report), proof) in leaders.iter().zip(&reports).zip(proofs) {
+            let Some(leader_link) = report.slots.first().cloned() else {
+                return Ok(reports);
+            };
+            let Some(copy) = leader.after_leader(position, leader_link, route) else {
+                return Ok(reports);
+            };
+            batch.push((
+                copy.namespace.clone(),
+                copy.key,
+                copy.encode(),
+                proof.clone(),
+            ));
+        }
+        batches.push((position, batch));
+    }
+    let answers = futures::future::join_all(batches.iter().map(|(position, batch)| async move {
+        let Some(seat) = route.seat(*position) else {
+            return Vec::new();
+        };
+        match seats.put_entries(seat, batch).await {
+            Ok(records) if records.len() == batch.len() => {
+                log::info!("route write: the seat at position {position} took the copies");
+                records.into_iter().map(ChainSlot::Link).collect()
+            }
             Ok(records) => {
-                log::info!("route write: the seat at position {position} took the chain");
-                borne_out(seats, seat, &batch, records).await
+                log::warn!(
+                    "route write: the seat at position {position} returned {} records for {} \
+                     copies",
+                    records.len(),
+                    batch.len()
+                );
+                Vec::new()
             }
             Err(e) => {
                 log::warn!("route write: the seat at position {position} did not answer: {e}");
-                vec![ChainSlot::NoResponse; N]
-            }
-        };
-        for ((entry, report), slot) in entries.iter_mut().zip(&mut reports).zip(slots) {
-            report.slots.push(slot.clone());
-            if let Some(next) = entry.next(slot, route) {
-                *entry = next;
+                Vec::new()
             }
         }
-        record(&reports)?;
+    }))
+    .await;
+    for ((position, _), answer) in batches.iter().zip(answers) {
+        for (i, report) in reports.iter_mut().enumerate() {
+            if matches!(report.slots.get(*position), Some(ChainSlot::Link(..))) {
+                continue;
+            }
+            if report.slots.len() <= *position {
+                report.slots.resize(*position + 1, ChainSlot::NoResponse);
+            }
+            report.slots[*position] = match answer.get(i) {
+                Some(link) => link.clone(),
+                None => ChainSlot::NoResponse,
+            };
+        }
     }
+    record(&reports)?;
     Ok(reports)
 }
 
-/// The slots a seat's answer to `batch` earns: each record it returned that
-/// its own arrival log bears out, as a link; any other as an empty. A record
-/// is carried into every later copy, and Core counts a later link only when
-/// every link its copy carries is valid, so one seat returning a record its
-/// log does not give made every later link of the chain invalid, and the
-/// value never final (SA-98). An empty proves nothing and invalidates
-/// nothing (§9 rule 5).
-async fn borne_out<S: RouteSeats>(
-    seats: &S,
-    seat: &[u8],
-    batch: &[CellPut],
-    records: Vec<ArrivalRecord>,
-) -> Vec<ChainSlot> {
-    // Each copy is the writer's own encoding of an entry, which decodes to
-    // it; the seat's log is read keeping that copy and nothing else.
-    let copies: Vec<Option<RouteEntry>> = batch
-        .iter()
-        .map(|(_, _, copy, _)| RouteEntry::decode(copy))
-        .collect();
-    let logs = futures::future::join_all(batch.iter().zip(&copies).map(
-        |((namespace, key, _, _), copy)| async move {
-            let copy = copy.as_ref()?;
-            let keep = dsm::route_chain::copies_of(copy);
-            fold_seat(seats, seat, HeldLog::new(namespace, key), &keep, None).await
-        },
-    ))
-    .await;
-    batch
-        .iter()
-        .zip(copies.iter().zip(logs))
-        .zip(
-            records
-                .into_iter()
-                .map(Some)
-                .chain(std::iter::repeat_with(|| None)),
-        )
-        .map(|((_, (copy, log)), record)| {
-            let given = copy
-                .as_ref()
-                .zip(log)
-                .and_then(|(copy, log)| dsm::route_chain::copy_record(seat, copy, &log));
-            match (record, given) {
-                (Some(record), Some(given)) if record == given => ChainSlot::Link(record),
-                (record, given) => {
-                    log::warn!(
-                        "route write: the seat's record is not the one its log gives \
-                         (returned {}, borne out {}); recorded empty",
-                        record.is_some(),
-                        given.is_some()
-                    );
-                    ChainSlot::NoResponse
-                }
-            }
-        })
-        .collect()
-}
-
-/// Continue a write that holds its leader link from the position after the
-/// last one it reached (§9 route chains, rule 8: any party may continue a
-/// chain along the REMAINING route). The chain moves strictly in route order:
-/// a position already recorded, as a link or as no response, is closed for
-/// this chain and is never written again. A write without its leader link is
+/// Continue a write that holds its leader link (§9 route chains, rule 8: any
+/// party may continue a value's write along its route): every later
+/// position that holds no link yet is put again, each copy carrying the
+/// leader link (SoFi Amendment S42). A write without its leader link is
 /// returned as it is: only the flow that made it can take it to the leader.
 #[cfg(test)]
 async fn continue_write<S: RouteSeats>(
@@ -519,24 +462,19 @@ async fn continue_write_proven<S: RouteSeats>(
     report: WriteReport,
     record: &mut Recorder<'_, 1>,
 ) -> Result<WriteReport, DsmError> {
-    let route = cell.route();
-    let position = report.slots.len();
-    let Some(seat) = route.seat(position) else {
-        return Ok(report);
-    };
     if report.leader() != AtLeader::Link {
         return Ok(report);
     }
-    let entry = RouteEntry {
-        namespace: cell.namespace().to_vec(),
-        key: *cell.key(),
-        value: value.to_vec(),
-        seat: seat.to_vec(),
-        position,
-        chain: report.slots.clone(),
-    };
-    let [continued] =
-        write_along(seats, route, [entry], &[proof.to_vec()], [report], record).await?;
+    let leader = entry_at_leader(cell, value);
+    let [continued] = write_along(
+        seats,
+        cell.route(),
+        &[leader],
+        &[proof.to_vec()],
+        [report],
+        record,
+    )
+    .await?;
     Ok(continued)
 }
 
@@ -605,12 +543,10 @@ fn record(
 }
 
 /// Write `value` at `cell` over the members of `set`, recording its progress
-/// after every seat. A recorded write that has its leader link continues
-/// from the position after the last one it reached. A write with no leader
-/// link yet, or whose recorded chain closed every position short of three
-/// links, starts at the leader: the leader's record of the value's first
-/// copy begins a new chain, and one chain of the value with three links is
-/// final (§9: any party can complete it). At the leader, `recognized` — the
+/// after the leader and after the later seats. A recorded write that has its
+/// leader link continues at every later position that holds no link yet
+/// (SoFi Amendment S42). A write with no leader link yet starts at the
+/// leader. At the leader, `recognized` — the
 /// cell's rule for what can count there — decides whether another value is
 /// first, and the write is then taken there ([`AtLeader::Taken`]).
 pub async fn write_recorded(
@@ -639,14 +575,10 @@ pub async fn write_recorded_proven(
     };
     if let Some(write) = recorded(cell, value)? {
         let report = WriteReport { slots: write.slots };
-        if report.leader() == AtLeader::Link && !report.closed_short(cell.route()) {
+        if report.leader() == AtLeader::Link {
             return continue_write_proven(&seats, cell, value, proof, report, &mut recorder).await;
         }
-        log::info!(
-            "route write: the recorded chain ({} slot) cannot finish; a new chain from the \
-             leader",
-            report.slots.len()
-        );
+        log::info!("route write: the recorded write has no leader link; writing at the leader");
     }
     let [report] = from_leader_proven(
         &seats,
@@ -659,13 +591,61 @@ pub async fn write_recorded_proven(
     Ok(report)
 }
 
+/// Put `value` at `cell`'s leader alone, as its position-0 copy, and read
+/// nothing back: for a cell where no reader evaluates a route chain, whose
+/// entries a reader checks by what they carry (a vault's header cell, which
+/// points at an operation DSM settled at its own keys and carries its proof).
+/// [`AtLeader::Link`] when the leader returned the copy's arrival record,
+/// [`AtLeader::Unanswered`] when it did not.
+pub async fn put_at_leader(
+    set: &StorageSet,
+    cell: &RoutedCell,
+    value: &[u8],
+) -> Result<AtLeader, DsmError> {
+    let seats = NodeSeats::new(set)?;
+    let leader = cell.route().leader();
+    let copy = entry_at_leader(cell, value).encode();
+    let put = (cell.namespace().to_vec(), *cell.key(), copy, Vec::new());
+    Ok(match seats.put_entries(leader, &[put]).await {
+        Ok(records) if records.len() == 1 => {
+            // Where the leader took the copy: a later read of the leader's
+            // last entry that the leader's ByteCommit names here takes these
+            // bytes and does not read them ([`leader_entries`]).
+            if let Some(record) = records.first() {
+                crate::storage::client_db::own_leader_entry::keep(
+                    cell,
+                    record.index,
+                    &record.running_hash,
+                    &entry_at_leader(cell, value).encode(),
+                )
+                .map_err(|e| {
+                    DsmError::storage(format!("own leader entry: {e}"), None::<std::io::Error>)
+                })?;
+            }
+            AtLeader::Link
+        }
+        Ok(records) => {
+            log::warn!(
+                "leader put: {} records for one entry; the leader did not take it",
+                records.len()
+            );
+            AtLeader::Unanswered
+        }
+        Err(e) => {
+            log::warn!("leader put: the leader did not answer: {e}");
+            AtLeader::Unanswered
+        }
+    })
+}
+
 /// Write a trader's position pair, `F` at `K_ful(q)` and `C_q` at
-/// `K_root(q)`, each along its own chain on the one route both share (SoFi
-/// §17.4). At the leader both go in one transaction, both or neither, each
-/// cell read by its own rule for what can count there; a recorded pair that
-/// has both leader links and open positions continues, each cell from the
-/// position after the last one it reached; otherwise both start at the
-/// leader, as new chains from the leader's records. Another value first at
+/// `K_root(q)`, on the one route both share (SoFi §17.4). At the leader both
+/// go in one transaction, both or neither, each cell read by its own rule
+/// for what can count there, and at each later seat both copies go in one
+/// transaction, every later seat at once (SoFi Amendment S42). A recorded
+/// pair that has both leader links continues each cell at its later
+/// positions that hold no link; otherwise both start at the leader. Another
+/// value first at
 /// either cell's leader takes the position ([`pair_at_leader`]).
 pub async fn write_recorded_position(
     set: &StorageSet,
@@ -684,7 +664,7 @@ pub async fn write_recorded_position(
         let report = WriteReport {
             slots: slots.to_vec(),
         };
-        report.leader() == AtLeader::Link && !report.closed_short(ful_cell.route())
+        report.leader() == AtLeader::Link
     };
     match (ful, root) {
         (Some(ful), Some(root)) if continuable(&ful.slots) && continuable(&root.slots) => {
@@ -696,10 +676,9 @@ pub async fn write_recorded_position(
                 let [report] = reports;
                 record(root_cell, claim, &[], report)
             };
-            // Two cells, each continued seat by seat along its own chain;
-            // neither chain carries anything of the other, so they move at
-            // once, and both run to their end before either's error is
-            // returned.
+            // Two cells, each continued at its own open positions; neither
+            // carries anything of the other, so they move at once, and both
+            // run to their end before either's error is returned.
             let (ful, root) = futures::future::join(
                 continue_write_proven(
                     &seats,
@@ -1006,6 +985,38 @@ impl ReadWindow {
     }
 }
 
+/// Fold `value`, the seat's next entry, into `log`, keeping what `keep`
+/// keeps, within [`HELD_LOG_BUDGET`] and what is left of `window`; `taken`
+/// counts what this fold took from the window.
+fn fold_within(
+    log: &mut HeldLog,
+    value: &[u8],
+    keep: &(dyn Fn(&RouteEntry) -> bool + Sync),
+    window: Option<&ReadWindow>,
+    taken: &mut usize,
+) -> Result<(), String> {
+    let before = log.kept_bytes();
+    log.fold(value, keep);
+    if log.kept_bytes() > HELD_LOG_BUDGET {
+        return Err(format!(
+            "the seat's copies of the cell hold {} bytes, past this device's \
+             {HELD_LOG_BUDGET}-byte budget for one seat's log",
+            log.kept_bytes()
+        ));
+    }
+    if let Some(window) = window {
+        let added = log.kept_bytes().saturating_sub(before);
+        window.take(added).map_err(|left| {
+            format!(
+                "the seat's copies of the cell pass the {left} bytes left of the reads made \
+                 with it"
+            )
+        })?;
+        *taken = taken.saturating_add(added);
+    }
+    Ok(())
+}
+
 /// Fold `seat`'s log into `log` from the entry after the last one it holds,
 /// keeping what `keep` keeps. `None` when the seat did not answer every
 /// page, or what was kept passed [`HELD_LOG_BUDGET`] or what is left of
@@ -1023,28 +1034,7 @@ async fn fold_seat<S: RouteSeats>(
     // this one; what this fold keeps is taken as it is kept.
     let mut taken = log.kept_bytes();
     let held = {
-        let mut take = |value: Vec<u8>| {
-            let before = log.kept_bytes();
-            log.fold(&value, keep);
-            if log.kept_bytes() > HELD_LOG_BUDGET {
-                return Err(format!(
-                    "the seat's copies of the cell hold {} bytes, past this device's \
-                     {HELD_LOG_BUDGET}-byte budget for one seat's log",
-                    log.kept_bytes()
-                ));
-            }
-            if let Some(window) = window {
-                let added = log.kept_bytes().saturating_sub(before);
-                window.take(added).map_err(|left| {
-                    format!(
-                        "the seat's copies of the cell pass the {left} bytes left of the \
-                         reads made with it"
-                    )
-                })?;
-                taken = taken.saturating_add(added);
-            }
-            Ok(())
-        };
+        let mut take = |value: Vec<u8>| fold_within(&mut log, &value, keep, window, &mut taken);
         seats
             .fold_values(seat, &namespace, &key, from, &mut take)
             .await
@@ -1111,6 +1101,98 @@ pub async fn read_cell<S: RouteSeats>(
     read_cell_in(seats, cell, keep, None).await
 }
 
+/// The entries among the leader of `cell`'s last `count` that `recognize`
+/// recognizes: what a reader that holds nothing of a vault finds the vault's
+/// newest operations with (SoFi Amendment S39).
+///
+/// The read starts `count` entries before the last entry the leader's
+/// latest ByteCommit commits there, which its own proof names, and never at
+/// the leader's first entry unless the cell holds no more than that: what
+/// it costs does not grow with how many entries the cell has taken. At most
+/// `count` recognized entries are held, the last to arrive, and nothing
+/// before them is ever read. Nothing read here is checked against a
+/// commitment: the entries are candidates, each checked by whoever asked
+/// for them. `None` when the leader did not answer.
+pub async fn leader_entries<S: RouteSeats, T: Send>(
+    seats: &S,
+    cell: &RoutedCell,
+    count: u64,
+    recognize: &(dyn Fn(&[u8]) -> Option<T> + Sync),
+) -> Option<Vec<T>> {
+    let (leader, namespace, key) = (cell.route().leader(), cell.namespace(), cell.key());
+    // Where this device put the cell's last entry it knows of at the leader,
+    // as the leader answered that put: the read starts after it, with its
+    // bytes this device's own. The leader is trusted for nothing more here
+    // than when it serves its log: what it holds is a candidate either way,
+    // checked by what it carries, and a leader that answered the put
+    // untruly leaves this device drafting on a head the key's fork
+    // exclusion refuses, as withholding its log would.
+    let own = match count {
+        1 => match crate::storage::client_db::own_leader_entry::get(cell) {
+            Ok(own) => own,
+            Err(e) => {
+                log::warn!("leader entries: this device's own last entry is not read: {e}");
+                return None;
+            }
+        },
+        _ => None,
+    };
+    let first = match &own {
+        Some((index, ..)) => *index,
+        None => committed_at_the_end(seats, leader, namespace, key)
+            .await
+            .map_or(0, |proof| proof.index.saturating_sub(count)),
+    }
+    .saturating_add(1);
+    let mut held: std::collections::VecDeque<T> = std::collections::VecDeque::new();
+    // How many entries are held: never more than `count`.
+    let mut kept = 0u64;
+    if let Some(entry) = own.as_ref().and_then(|(.., bytes)| recognize(bytes)) {
+        held.push_back(entry);
+        kept = 1;
+    }
+    {
+        let mut take = |value: Vec<u8>| {
+            if let Some(entry) = recognize(&value) {
+                held.push_back(entry);
+                if kept == count {
+                    // The oldest held gives way to the newest.
+                    held.pop_front();
+                } else {
+                    kept = kept.saturating_add(1);
+                }
+            }
+            Ok(())
+        };
+        seats
+            .fold_values(leader, namespace, key, first, &mut take)
+            .await?;
+    }
+    Some(held.into_iter().collect())
+}
+
+/// `seat`'s proof for the cell under its latest ByteCommit: the last entry
+/// it commits there, by index and running hash. A seat that has closed no
+/// cycle over the cell is asked to close one.
+async fn committed_at_the_end<S: RouteSeats>(
+    seats: &S,
+    seat: &[u8],
+    namespace: &[u8],
+    key: &[u8; 32],
+) -> Option<CellCommitProof> {
+    let committed = match seats.latest_cycle(seat).await {
+        Some(cycle) => seats.proof(seat, namespace, key, cycle).await,
+        None => None,
+    };
+    match committed {
+        Some(proof) => Some(proof),
+        None => match seats.close(seat).await {
+            Some(cycle) => seats.proof(seat, namespace, key, cycle).await,
+            None => None,
+        },
+    }
+}
+
 /// [`read_cell`], as one of reads made together within `window`.
 pub(crate) async fn read_cell_within<S: RouteSeats>(
     seats: &S,
@@ -1164,6 +1246,81 @@ impl<'k> FirstValue<'k> {
     }
 }
 
+/// The entry this device wrote at `cell`'s seat at `position` that the seat
+/// answered it took as its first: the bytes that seat holds first, which the
+/// device need not read. At the leader, the value's leader copy; at a later
+/// seat, its copy carrying the value's leader link. `None` where no such
+/// write is recorded: anyone may put at any seat, so a seat's first entry is
+/// known only from the seat's own answer.
+fn own_first_at(cell: &RoutedCell, position: usize) -> Option<Vec<u8>> {
+    let writes = match crate::storage::client_db::route_writes::writes_at(
+        cell.namespace(),
+        cell.key(),
+    ) {
+        Ok(writes) => writes,
+        Err(e) => {
+            log::info!("route read: this device's writes at the cell are not known ({e}); the leader is read");
+            return None;
+        }
+    };
+    let init = dsm::storage_cell::running_hash_init(cell.namespace(), cell.key());
+    writes.iter().find_map(|write| {
+        if write.seed != *cell.seed() || write.storage_set_id != *cell.committed_set_id() {
+            return None;
+        }
+        let leader_link @ ChainSlot::Link(..) = write.slots.first()? else {
+            return None;
+        };
+        let ChainSlot::Link(link) = write.slots.get(position)? else {
+            return None;
+        };
+        let entry = entry_at_leader(cell, &write.value);
+        let bytes = match position {
+            0 => entry.encode(),
+            _ => entry
+                .after_leader(position, leader_link.clone(), cell.route())?
+                .encode(),
+        };
+        let first =
+            dsm::storage_cell::running_hash_next(&init, &dsm::storage_cell::entry_digest(&bytes));
+        (link.index == 1
+            && link.running_hash == first
+            && Some(link.member_id.as_slice()) == cell.route().seat(position))
+        .then_some(bytes)
+    })
+}
+
+/// A seat's log started from `bytes`, the entry the seat must hold first,
+/// kept as its fold keeps it. `None` where keeping it passes this device's
+/// budget.
+fn started_from(
+    namespace: &[u8],
+    key: &[u8; 32],
+    bytes: &[u8],
+    keep: &(dyn Fn(&RouteEntry) -> bool + Sync),
+    window: Option<&ReadWindow>,
+) -> Option<HeldLog> {
+    let mut log = HeldLog::new(namespace, key);
+    let mut taken = 0usize;
+    match fold_within(&mut log, bytes, keep, window, &mut taken) {
+        Ok(()) => Some(log),
+        Err(why) => {
+            log::info!("route read: the known first entry is not kept ({why})");
+            None
+        }
+    }
+}
+
+/// What a verifier reads at a cell. Each seat's log starts from the bytes
+/// the seat holds first, where they are known without reading them: the
+/// copy this device wrote at that seat, where the seat answered that it took
+/// it first ([`own_first_at`]). Anyone may put at any seat, so no seat's
+/// first entry is inferred from another's: a seat this device did not write
+/// first is read from its first entry. Each seat is read only past those bytes, and
+/// its ByteCommit decides whether it holds them: a log that does not fold to
+/// the running hash its ByteCommit commits makes no link
+/// ([`dsm::route_chain::evaluate`]), and nothing is read again. The
+/// leader's first value is read once, only by a reader that did not write it.
 async fn read_cell_in<S: RouteSeats>(
     seats: &S,
     cell: &RoutedCell,
@@ -1196,29 +1353,43 @@ async fn read_cell_in<S: RouteSeats>(
     // The leader's log is folded first: what a later seat keeps is decided by
     // the value first at the leader. A later seat folded without the leader's
     // log is not a read of it.
+    // The leader's log: from the entry this device wrote there where it is
+    // known, which a log past this device's budget holds no read of.
+    let leader_begun = match own_first_at(cell, 0) {
+        Some(bytes) => started_from(namespace, key, &bytes, keep_at(0), window),
+        None => Some(HeldLog::new(namespace, key)),
+    };
     let (leader_log, latest): (Option<HeldLog>, Vec<Option<u64>>) = futures::future::join(
-        fold_seat(
-            seats,
-            route.leader(),
-            HeldLog::new(namespace, key),
-            keep_at(0),
-            window,
-        ),
+        async {
+            match leader_begun {
+                Some(begun) => fold_seat(seats, route.leader(), begun, keep_at(0), window).await,
+                None => None,
+            }
+        },
         futures::future::join_all(route.seats().iter().map(|seat| seats.latest_cycle(seat))),
     )
     .await;
+    let later_begun: Vec<HeldLog> = (1..route.seats().len())
+        .map(|position| {
+            match own_first_at(cell, position)
+                .and_then(|bytes| started_from(namespace, key, &bytes, keep_at(position), window))
+            {
+                Some(begun) => begun,
+                // No copy known: the seat is read from its first entry.
+                None => HeldLog::new(namespace, key),
+            }
+        })
+        .collect();
     let later_logs: Vec<Option<HeldLog>> = if leader_log.is_some() {
-        futures::future::join_all(route.seats().iter().enumerate().skip(1).map(
-            |(position, seat)| {
-                fold_seat(
-                    seats,
-                    seat,
-                    HeldLog::new(namespace, key),
-                    keep_at(position),
-                    window,
-                )
-            },
-        ))
+        futures::future::join_all(
+            route
+                .seats()
+                .iter()
+                .skip(1)
+                .zip(later_begun)
+                .enumerate()
+                .map(|(at, (seat, begun))| fold_seat(seats, seat, begun, keep_at(at + 1), window)),
+        )
         .await
     } else {
         route.seats().iter().skip(1).map(|_| None).collect()
@@ -1427,16 +1598,157 @@ async fn committed_state<S: RouteSeats>(
     .await
 }
 
+/// The ByteCommits a mirror answered for a member at a cycle, by mirror,
+/// member and cycle.
+type MirroredAt = (Vec<u8>, Vec<u8>, u64);
+
+/// Members' proofs for cells, by member, namespace, key and cycle, as this
+/// process read them: a proof against a closed cycle's ByteCommit never
+/// changes.
+type ProofAt = ([u8; 32], Vec<u8>, Vec<u8>, [u8; 32], u64);
+static PROOFS: std::sync::LazyLock<parking_lot::Mutex<BTreeMap<ProofAt, CellCommitProof>>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(BTreeMap::new()));
+
+/// The mirror answers the running operations read, by set (as
+/// [`reached_at`] names it), mirror, member and cycle, and how many
+/// operations are running. An operation asks each mirror once for a member's
+/// cycle; when the last running operation ends they are dropped, so the next
+/// operation asks again and sees a second ByteCommit a mirror came to hold.
+#[derive(Default)]
+struct OperationMirrors {
+    running: usize,
+    kept: BTreeMap<([u8; 32], Vec<u8>, Vec<u8>, u64), Vec<ByteCommit>>,
+}
+
+static OPERATION_MIRRORS: std::sync::LazyLock<parking_lot::Mutex<OperationMirrors>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(OperationMirrors::default()));
+
+/// One operation running: while any is, the mirror answers it reads are
+/// kept for the operations running ([`OperationMirrors`]).
+pub struct OperationReads(());
+
+impl OperationReads {
+    pub fn begin() -> Self {
+        OPERATION_MIRRORS.lock().running += 1;
+        Self(())
+    }
+}
+
+impl Drop for OperationReads {
+    fn drop(&mut self) {
+        let mut mirrors = OPERATION_MIRRORS.lock();
+        mirrors.running = mirrors.running.saturating_sub(1);
+        if mirrors.running == 0 {
+            mirrors.kept.clear();
+        }
+    }
+}
+
+/// Reads in flight, by what they ask: a read asked again while the same
+/// one is in flight takes that read's answer, never a second request. The
+/// answer is the one read made now, at the same moment, so nothing is kept
+/// past it: once it lands, the entry is gone, and a later read is asked
+/// afresh under the rules of what it reads.
+type InFlight<K, V> = parking_lot::Mutex<BTreeMap<K, std::sync::Arc<tokio::sync::OnceCell<V>>>>;
+
+/// `read`'s answer, or the answer of the same read already in flight.
+async fn once_in_flight<K: Ord + Clone, V: Clone>(
+    flights: &InFlight<K, V>,
+    at: K,
+    read: impl std::future::Future<Output = V>,
+) -> V {
+    let flight = std::sync::Arc::clone(flights.lock().entry(at.clone()).or_default());
+    let answer = flight.get_or_init(|| read).await.clone();
+    let mut flights = flights.lock();
+    if flights
+        .get(&at)
+        .is_some_and(|landed| std::sync::Arc::ptr_eq(landed, &flight))
+    {
+        flights.remove(&at);
+    }
+    answer
+}
+
+/// Mirror reads in flight: `(reached, mirror, member, cycle)`.
+static MIRRORS_IN_FLIGHT: std::sync::LazyLock<
+    InFlight<([u8; 32], Vec<u8>, Vec<u8>, u64), Option<Vec<ByteCommit>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Proof reads in flight, keyed as [`PROOFS`] keeps them.
+static PROOFS_IN_FLIGHT: std::sync::LazyLock<InFlight<ProofAt, Option<CellCommitProof>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// How many readings a store of them keeps before it starts again empty.
+const KEPT_READINGS: usize = 8192;
+
+fn kept<K: Ord, V: Clone>(store: &parking_lot::Mutex<BTreeMap<K, V>>, at: &K) -> Option<V> {
+    store.lock().get(at).cloned()
+}
+
+fn keep<K: Ord, V>(store: &parking_lot::Mutex<BTreeMap<K, V>>, at: K, value: V) {
+    let mut kept = store.lock();
+    if kept.len() >= KEPT_READINGS {
+        kept.clear();
+    }
+    kept.insert(at, value);
+}
+
+/// The set's id and each member's id and endpoint, hashed: the readings this
+/// process keeps for a set are kept under it.
+pub(crate) fn reached_at(set: &StorageSet) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"DSM/route-seats/reached");
+    hash.update(&set.id());
+    for member in set.members() {
+        for part in [member.member_id.as_bytes(), member.endpoint.as_bytes()] {
+            hash.update(&(part.len() as u64).to_le_bytes());
+            hash.update(part);
+        }
+    }
+    *hash.finalize().as_bytes()
+}
+
 /// The members of a committed set, reached at the endpoints the set names.
 pub struct NodeSeats {
     set: SetClient,
+    /// The committed set's id with each member's endpoint: what the kept
+    /// readings are kept under, so members reached elsewhere, whose cycles
+    /// may have started again, read nothing kept from the members before.
+    reached: [u8; 32],
+    /// What each mirror answered here, kept for this reader's own reads
+    /// only: a mirror that later holds a second ByteCommit for the same
+    /// cycle shows it to the next reader.
+    mirrored: parking_lot::Mutex<BTreeMap<MirroredAt, Vec<ByteCommit>>>,
 }
 
 impl NodeSeats {
     pub fn new(set: &StorageSet) -> Result<Self, DsmError> {
         Ok(Self {
             set: SetClient::new(set)?,
+            reached: reached_at(set),
+            mirrored: parking_lot::Mutex::new(BTreeMap::new()),
         })
+    }
+
+    /// `mirror`'s answer for `member`'s ByteCommit at `cycle`, asked now.
+    async fn read_mirrored(
+        &self,
+        mirror: &[u8],
+        member: &[u8],
+        cycle: u64,
+    ) -> Option<Vec<ByteCommit>> {
+        self.member(mirror).ok()?.mirrored(member, cycle).await
+    }
+
+    /// `member`'s proof for the cell at `cycle`, asked now.
+    async fn read_proof(
+        &self,
+        member: &[u8],
+        namespace: &[u8],
+        key: &[u8; 32],
+        cycle: u64,
+    ) -> Option<CellCommitProof> {
+        self.member(member).ok()?.proof(namespace, key, cycle).await
     }
 
     fn member(&self, member: &[u8]) -> Result<&MemberClient, String> {
@@ -1513,7 +1825,38 @@ impl RouteSeats for NodeSeats {
     }
 
     async fn mirrored(&self, mirror: &[u8], member: &[u8], cycle: u64) -> Option<Vec<ByteCommit>> {
-        self.member(mirror).ok()?.mirrored(member, cycle).await
+        // An operation asks each mirror once for a member's cycle, and a
+        // reader outside any operation once for itself.
+        let operation = (self.reached, mirror.to_vec(), member.to_vec(), cycle);
+        {
+            let mirrors = OPERATION_MIRRORS.lock();
+            if let Some(kept) = mirrors.kept.get(&operation) {
+                return Some(kept.clone());
+            }
+        }
+        let at = (mirror.to_vec(), member.to_vec(), cycle);
+        if let Some(kept) = kept(&self.mirrored, &at) {
+            return Some(kept);
+        }
+        let held = once_in_flight(
+            &MIRRORS_IN_FLIGHT,
+            operation.clone(),
+            self.read_mirrored(mirror, member, cycle),
+        )
+        .await?;
+        if !held.is_empty() {
+            let mut mirrors = OPERATION_MIRRORS.lock();
+            if mirrors.running > 0 {
+                if mirrors.kept.len() >= KEPT_READINGS {
+                    mirrors.kept.clear();
+                }
+                mirrors.kept.insert(operation, held.clone());
+            } else {
+                drop(mirrors);
+                keep(&self.mirrored, at, held.clone());
+            }
+        }
+        Some(held)
     }
 
     async fn proof(
@@ -1523,7 +1866,26 @@ impl RouteSeats for NodeSeats {
         key: &[u8; 32],
         cycle: u64,
     ) -> Option<CellCommitProof> {
-        self.member(member).ok()?.proof(namespace, key, cycle).await
+        // A member's proof for a cell against its ByteCommit at a cycle is
+        // that cycle's for good: read once in this process and kept.
+        let at = (
+            self.reached,
+            member.to_vec(),
+            namespace.to_vec(),
+            *key,
+            cycle,
+        );
+        if let Some(kept) = kept(&PROOFS, &at) {
+            return Some(kept);
+        }
+        let proof = once_in_flight(
+            &PROOFS_IN_FLIGHT,
+            at.clone(),
+            self.read_proof(member, namespace, key, cycle),
+        )
+        .await?;
+        keep(&PROOFS, at, proof.clone());
+        Some(proof)
     }
 }
 
@@ -1570,13 +1932,17 @@ mod tests {
         assert_eq!(agreed(m, 3, &[vec![commit(m, 4, 1)]]), None);
     }
 
-    /// A value the leader already holds keeps its first copy: writing it again
-    /// beside a value the leader lacks puts only the new one there, and the
-    /// held value's leader record is the one it already had. On the storage
-    /// node's own code, on Postgres.
+    /// A value the leader already holds keeps its first copy's record: written
+    /// again beside a value the leader lacks, both go to the leader in one
+    /// put, the member keeping every value it is given (storage spec §6), and
+    /// the held value's leader link is still the record of its first copy,
+    /// decided from the leader's log, never the record of the copy the put
+    /// added. On the storage node's own code, on Postgres.
+    /// MUTATION CONTROL: taking the record the put returned as the held
+    /// value's link gives A the record of its second copy; this turns red.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[serial_test::serial]
-    async fn a_value_the_leader_already_holds_is_not_written_there_again() {
+    async fn a_value_written_again_keeps_the_record_of_its_first_copy() {
         let _fleet = crate::test_support::one_device::Fleet::start();
         let set = crate::sdk::storage_set::canonical_set(crate::economic_fixtures::NETWORK)
             .expect("the pinned set");
@@ -1629,8 +1995,17 @@ mod tests {
             let (namespace, key) = (cell.namespace().to_vec(), *cell.key());
             async move { values_at(seats, &leader, &namespace, &key).await }
         };
-        assert_eq!(at_leader(&a).await.len(), 1, "A has one copy at the leader");
+        assert_eq!(
+            at_leader(&a).await.len(),
+            2,
+            "the leader keeps the second copy of A behind its first"
+        );
         assert_eq!(at_leader(&b).await.len(), 1, "B has one copy at the leader");
+        assert!(
+            matches!(first.slots.first(), Some(ChainSlot::Link(link)) if link.index == 1),
+            "A's first copy is the first entry at the leader: {:?}",
+            first.slots
+        );
         assert_eq!(
             again.slots.first(),
             first.slots.first(),
@@ -1865,6 +2240,29 @@ mod tests {
         }
     }
 
+    /// The leader's log at `cell`: each value with the arrival record its
+    /// index and running hash give it there.
+    async fn leader_log(seats: &NodeSeats, cell: &RoutedCell) -> Vec<(Vec<u8>, ArrivalRecord)> {
+        let leader = cell.route().leader();
+        let mut running = dsm::storage_cell::running_hash_init(cell.namespace(), cell.key());
+        let mut log = Vec::new();
+        for (index, value) in (1u64..).zip(held(seats, leader, cell).await) {
+            running = dsm::storage_cell::running_hash_next(
+                &running,
+                &dsm::storage_cell::entry_digest(&value),
+            );
+            let record = ArrivalRecord {
+                member_id: leader.to_vec(),
+                namespace: cell.namespace().to_vec(),
+                key: *cell.key(),
+                index,
+                running_hash: running,
+            };
+            log.push((value, record));
+        }
+        log
+    }
+
     /// Whether any seat of `cell` holds a copy of `value`.
     async fn copies_of_anywhere(seats: &NodeSeats, cell: &RoutedCell, value: &[u8]) -> Vec<usize> {
         let mut at = Vec::new();
@@ -1884,13 +2282,13 @@ mod tests {
     /// Storage spec §9 route chains, rule 5 (MR-STOR-0134): where another
     /// value is first at the leader, the writer records a taken empty
     /// carrying the record the leader gave that value's copy, and stops.
-    /// Nothing of its own value is put at the leader or carried to a later
-    /// seat, and the write is not recorded for anything to continue. Junk
+    /// Its own value's copy, put at the leader after the other's, goes to no
+    /// later seat, the write is not recorded for anything to continue, and
+    /// Core reads the cell held by the value first there, V nowhere. Junk
     /// ahead of both blocks nothing. On the storage node's own code, on
     /// Postgres.
-    /// MUTATION CONTROL: reading another value first at the leader as an open
-    /// cell puts V at the leader and carries it along the route; this turns
-    /// red.
+    /// MUTATION CONTROL: taking the record the put returned as V's link
+    /// carries V along the route; this turns red.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[serial_test::serial]
     async fn a_value_another_holds_first_at_the_leader_is_recorded_taken() {
@@ -1932,14 +2330,26 @@ mod tests {
         );
         assert_eq!(
             copies_of_anywhere(&seats, &cell, b"V").await,
-            Vec::<usize>::new(),
-            "no seat holds a copy of V"
+            vec![0],
+            "V's copy is at the leader, behind W's, and at no later seat"
         );
         assert_eq!(
             crate::storage::client_db::route_writes::get_write(cell.namespace(), cell.key(), b"V")
                 .expect("read the record"),
             None,
             "a taken write is not recorded"
+        );
+        let evidence = read_cell(&seats, &cell, &rule).await;
+        let reading = dsm::route_chain::evaluate(&cell, &evidence, |bytes: &[u8]| {
+            (bytes == b"V" || bytes == b"W")
+                .then(|| (dsm::storage_cell::entry_digest(bytes), bytes.to_vec()))
+        });
+        assert!(
+            matches!(
+                &reading,
+                Ok(dsm::route_chain::CellReading::Held { object, .. }) if object.as_slice() == b"W"
+            ),
+            "W holds the cell, V's copy behind it counts for nothing: {reading:?}"
         );
     }
 
@@ -2029,17 +2439,22 @@ mod tests {
         }
     }
 
-    /// MR-STOR-0134: the writer decides the leader from the leader's log after
-    /// its put, not from the record the put returned. W lands at the leader
-    /// between the writer's read, which found the cell open, and its put of
-    /// V; the leader returns V's own record, and its log shows W first. The
-    /// write is recorded taken with W's record and goes no further than the
-    /// leader. On the storage node's own code, on Postgres.
-    /// MUTATION CONTROL: taking the record the put returned as V's leader
-    /// link records a link and carries V along the route; this turns red.
+    /// SoFi Amendment S44: the writer reads nothing before its put. W lands
+    /// at the leader just before the put of V, so the leader returns V's
+    /// record at arrival 2: something came first, and the writer decides
+    /// from the leader's log that W is first there. V's write is a taken
+    /// empty carrying W's record and goes no further. A writer that carries
+    /// V along anyway, with the record its put returned, puts copies that
+    /// carry a record that is not the leader link, so none counts: Core reads
+    /// the cell held by W, the value first at the leader, and V nowhere. A
+    /// lost race costs the loser its copies and decides nothing. On the
+    /// storage node's own code, on Postgres.
+    /// MUTATION CONTROL: taking the record the put returned as V's link
+    /// makes V's write a link; counting a later copy whatever leader record
+    /// it carries reads V's copies as links. Either turns this red.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[serial_test::serial]
-    async fn a_value_that_gets_first_between_the_read_and_the_put_takes_the_write() {
+    async fn a_value_that_gets_first_just_before_the_put_takes_the_write() {
         let (_nodes, _config, set, cell) = pinned(0x3B).await;
         let seats = NodeSeats::new(&set).expect("seats");
         let rival = dsm::route_chain::leader_copy(&cell, b"W");
@@ -2072,24 +2487,76 @@ mod tests {
             .expect("the race record")
             .clone()
             .expect("W got to the leader first");
-        assert_eq!(report.slots, vec![ChainSlot::Taken(w_record)]);
+        assert_eq!(
+            report.slots,
+            vec![ChainSlot::Taken(w_record.clone())],
+            "V's write is taken, with W's leader record"
+        );
         assert_eq!(
             copies_of_anywhere(&seats, &cell, b"V").await,
             vec![0],
-            "V is at the leader, put after W, and at no later seat"
+            "V's copy went no further than the leader"
+        );
+        // A writer that ignores the leader's log carries V along with the
+        // record its put returned, as a dishonest writer may.
+        let v_copy = dsm::route_chain::leader_copy(&cell, b"V");
+        let mut v_record = None;
+        for (value, record) in leader_log(&seats, &cell).await {
+            if value == v_copy.encode() && v_record.is_none() {
+                v_record = Some(record);
+            }
+        }
+        let v_record = v_record.expect("V's copy at the leader");
+        assert_ne!(v_record, w_record);
+        let mut quiet_along = |_: &[WriteReport; 1]| Ok(());
+        let [carried] = write_along(
+            &seats,
+            cell.route(),
+            &[v_copy],
+            &[Vec::new()],
+            [WriteReport {
+                slots: vec![ChainSlot::Link(v_record)],
+            }],
+            &mut quiet_along,
+        )
+        .await
+        .expect("V carried along");
+        assert_eq!(carried.slots.len(), cell.route().seats().len());
+        assert_eq!(
+            copies_of_anywhere(&seats, &cell, b"V").await,
+            (0..cell.route().seats().len()).collect::<Vec<_>>(),
+            "V's copies went to every seat"
+        );
+        let evidence = read_cell(&seats, &cell, &rule).await;
+        let reading = dsm::route_chain::evaluate(&cell, &evidence, |bytes: &[u8]| {
+            (bytes == b"V" || bytes == b"W")
+                .then(|| (dsm::storage_cell::entry_digest(bytes), bytes.to_vec()))
+        });
+        assert!(
+            matches!(
+                &reading,
+                Ok(dsm::route_chain::CellReading::Held {
+                    object,
+                    state: dsm::route_chain::ChainState::LeaderHeld,
+                    ..
+                }) if object.as_slice() == b"W"
+            ),
+            "W holds the cell, with no later link of V's counted: {reading:?}"
         );
     }
 
-    /// SoFi §17.4 with storage spec §9 rule 5 (MR-STOR-0134): values written
-    /// together at one leader go there both or neither. With another value
-    /// first at the leader of `a`, the pair's write records `a` taken and
-    /// puts nothing: `b`'s value is not put at the leader either, and the
-    /// pair reads taken. On the storage node's own code, on Postgres.
-    /// MUTATION CONTROL: putting the open cell's value beside the taken one
-    /// puts B at the leader; this turns red.
+    /// SoFi §17.4 with storage spec §9 rule 5 (MR-STOR-0134, SoFi Amendment
+    /// S44): values written together at one leader go there in one put, and
+    /// on past it both or neither. With another value first at the leader of
+    /// `a`, the pair reads taken and the write stops at the leader: neither
+    /// value goes to a later seat, nothing is recorded, X holds `a`, and `b`
+    /// is held at its leader alone, never final. On the storage node's own
+    /// code, on Postgres.
+    /// MUTATION CONTROL: carrying the open cell's value along beside the
+    /// taken one puts B at the later seats; this turns red.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[serial_test::serial]
-    async fn a_pair_whose_other_cell_is_taken_puts_neither_at_the_leader() {
+    async fn a_pair_whose_other_cell_is_taken_carries_neither_past_the_leader() {
         let (_nodes, _config, set, _cell) = pinned(0x3C).await;
         let members = crate::sdk::storage_set::as_ccb_members(&set).expect("members");
         let cell = |key: u8| {
@@ -2135,18 +2602,35 @@ mod tests {
         assert_eq!(pair_at_leader(&reports), AtLeader::Taken);
         assert_eq!(reports[0].slots, vec![ChainSlot::Taken(x_link)]);
         assert_eq!(
-            reports[1].slots,
-            Vec::<ChainSlot>::new(),
-            "b is not written"
+            reports[1].slots.len(),
+            1,
+            "b goes no further than the leader"
         );
+        assert_eq!(copies_of_anywhere(&seats, &a, b"A").await, vec![0]);
         assert_eq!(
-            held(&seats, b.route().leader(), &b).await,
-            Vec::<Vec<u8>>::new(),
-            "B is not at the leader"
+            copies_of_anywhere(&seats, &b, b"B").await,
+            vec![0],
+            "B is at no later seat"
         );
-        assert_eq!(
-            copies_of_anywhere(&seats, &a, b"A").await,
-            Vec::<usize>::new()
+        let objects = |bytes: &[u8]| {
+            (bytes == b"A" || bytes == b"B" || bytes == b"X")
+                .then(|| (dsm::storage_cell::entry_digest(bytes), bytes.to_vec()))
+        };
+        let at_a = dsm::route_chain::evaluate(&a, &read_cell(&seats, &a, &keeps_a).await, objects);
+        assert!(
+            matches!(&at_a, Ok(dsm::route_chain::CellReading::Held { object, .. }) if object.as_slice() == b"X"),
+            "X holds a: {at_a:?}"
+        );
+        let at_b = dsm::route_chain::evaluate(&b, &read_cell(&seats, &b, &keeps_b).await, objects);
+        assert!(
+            !matches!(
+                &at_b,
+                Ok(dsm::route_chain::CellReading::Held {
+                    state: dsm::route_chain::ChainState::Final,
+                    ..
+                })
+            ),
+            "B is not final at b: {at_b:?}"
         );
     }
 
@@ -2154,8 +2638,8 @@ mod tests {
     /// empties are appended strictly in route order, and at a seat that does
     /// not answer the writer records an empty and goes on. With the seat at
     /// position 2 down, the write records links at 0 and 1, an empty at 2 and
-    /// links at 3 and 4, and the copies at 3 and 4 carry exactly the slots
-    /// before them, the empty in its place.
+    /// links at 3 and 4, and every later copy carries the leader link and
+    /// nothing else (SoFi Amendment S42).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[serial_test::serial]
     async fn a_seat_that_does_not_answer_is_recorded_empty_in_its_place() {
@@ -2186,87 +2670,72 @@ mod tests {
                 report.slots[position]
             );
         }
-        for position in [3, 4] {
+        for position in [1, 3, 4] {
             let copies = held(&seats, &route.seats()[position], &cell).await;
             assert_eq!(copies.len(), 1, "one copy at position {position}");
             let entry = RouteEntry::decode(&copies[0]).expect("a route entry");
             assert_eq!(
                 entry.chain,
-                report.slots[..position].to_vec(),
-                "the copy at position {position} does not carry the chain before it"
+                report.slots[..1].to_vec(),
+                "the copy at position {position} carries the leader link alone"
             );
         }
     }
 
-    /// Storage spec §9, closed positions (MR-STOR-0152): once a later
-    /// position is recorded, every earlier position is closed for that chain
-    /// and is never written again. A write records an empty at position 2 and
-    /// stops there, as a writer whose progress record fails. The seat comes
-    /// back, and the write continues from the record it kept: positions 3 and
-    /// 4 are written, and the seat at position 2 never is.
+    /// SoFi Amendment S42: no copy carries another later seat's answer, so a
+    /// position that did not answer is open for good. A write records an
+    /// empty at position 2, as a writer whose seat was down; the seat comes
+    /// back, and the write continues from the record it kept: position 2 is
+    /// written and is a link, and the positions that hold links are not
+    /// written again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[serial_test::serial]
-    async fn a_recorded_position_is_never_written_again() {
+    async fn a_position_that_did_not_answer_is_written_when_the_write_continues() {
         let (mut nodes, _config, set, cell) = pinned(0x33).await;
         let seats = NodeSeats::new(&set).expect("seats");
         let route = cell.route();
         let closed = member_id(&route.seats()[2]);
         nodes.take_down(std::slice::from_ref(&closed)).await;
 
-        let mut kept: Option<WriteReport> = None;
-        let mut stop_after_position_two = |reports: &[WriteReport; 1]| {
-            let [report] = reports;
-            kept = Some(report.clone());
-            match report.slots.len() {
-                3 => Err(DsmError::storage(
-                    "the progress record failed after position 2".to_string(),
-                    None::<std::io::Error>,
-                )),
-                _ => Ok(()),
-            }
-        };
-        let stopped = from_leader(
+        let mut quiet = |_: &[WriteReport; 1]| Ok(());
+        let [report] = from_leader(
             &seats,
             route,
             [(&cell, &keeps_v(&cell), b"V".as_slice())],
-            &mut stop_after_position_two,
+            &mut quiet,
         )
-        .await;
-        match stopped {
-            Err(e) => assert!(
-                e.to_string()
-                    .contains("the progress record failed after position 2"),
-                "the write stopped for another reason: {e}"
-            ),
-            Ok(reports) => panic!("the write went on past its failed record: {reports:?}"),
-        }
-        let report = kept.expect("the write recorded its progress");
-        assert_eq!(report.slots.len(), 3);
+        .await
+        .expect("a report");
         assert_eq!(report.slots[2], ChainSlot::NoResponse);
 
         nodes.bring_up(&[closed]).await;
-        let mut quiet = |_: &[WriteReport; 1]| Ok(());
-        let continued = continue_write(&seats, &cell, b"V", report, &mut quiet)
+        let continued = continue_write(&seats, &cell, b"V", report.clone(), &mut quiet)
             .await
             .expect("the write continues");
         assert_eq!(continued.slots.len(), route.seats().len());
-        assert_eq!(
-            continued.slots[2],
-            ChainSlot::NoResponse,
-            "position 2 stays empty"
-        );
-        assert_eq!(
-            held(&seats, &route.seats()[2], &cell).await,
-            Vec::<Vec<u8>>::new(),
-            "the closed position 2 was written"
-        );
-        for position in [3, 4] {
+        for position in 0..route.seats().len() {
             assert!(
                 matches!(continued.slots[position], ChainSlot::Link(..)),
                 "position {position}: {:?}",
                 continued.slots[position]
             );
         }
+        for position in [1, 3, 4] {
+            assert_eq!(
+                continued.slots[position], report.slots[position],
+                "position {position} kept the link it had"
+            );
+            assert_eq!(
+                held(&seats, &route.seats()[position], &cell).await.len(),
+                1,
+                "position {position} was not written again"
+            );
+        }
+        assert_eq!(
+            held(&seats, &route.seats()[2], &cell).await.len(),
+            1,
+            "position 2 holds the copy the continued write put there"
+        );
     }
 
     /// The real seats, with the committed-state requests a read makes (every
@@ -2434,16 +2903,18 @@ mod tests {
         }
     }
 
-    /// SA-98. A seat that takes the chain and returns a record its own log
-    /// does not give is recorded empty in its place, and the chain goes on:
-    /// with the seat at position 1 lying, the value written still reads
-    /// Final. Carried as a link, the lie made every later link invalid.
-    /// MUTATION CONTROL: carrying every record a seat returns as a link, as
-    /// the writer did, leaves the value short of final and turns this red.
-    /// On the storage node's own code, on Postgres.
+    /// SA-98, under SoFi Amendment S42. A seat that takes its copy and
+    /// returns a record its own log does not give is recorded as it answered,
+    /// never read back, and the value still reads Final: no other copy
+    /// carries that record, so the lie costs only the liar's own link. Under
+    /// the chained rule, carrying the lie made every later link invalid; the
+    /// read-back that guarded against it has nothing left to guard.
+    /// MUTATION CONTROL: carrying each later seat's record into the copies
+    /// after it, as the chained writer did, leaves the value short of final
+    /// and turns this red. On the storage node's own code, on Postgres.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[serial_test::serial]
-    async fn a_seat_lying_about_its_record_is_recorded_empty_and_the_value_is_final() {
+    async fn a_seat_lying_about_its_record_costs_only_its_own_link() {
         use dsm::route_chain::{CellReading, ChainState};
         let (_nodes, _config, set, cell) = pinned(0x36).await;
         let seats = NodeSeats::new(&set).expect("seats");
@@ -2460,10 +2931,9 @@ mod tests {
         )
         .await
         .expect("a report");
-        assert_eq!(
-            written.slots[1],
-            ChainSlot::NoResponse,
-            "{:?}",
+        assert!(
+            matches!(written.slots[1], ChainSlot::Link(..)),
+            "the liar's answer is recorded as it came: {:?}",
             written.slots
         );
 
@@ -2546,6 +3016,80 @@ mod tests {
                 })
             ),
             "the value written to every seat reads Final: {reading:?}"
+        );
+    }
+
+    /// SoFi Amendment S44: a reader starts each seat's log from the bytes it
+    /// must hold first, where it knows them, and the seat's ByteCommit decides
+    /// whether it holds them. W is first at the leader; this device's store is
+    /// made to claim that the leader answered V as its first entry, as a
+    /// corrupted or planted record would. No seat commits V there, so no
+    /// seat's log is read from it: V is never final, whatever the store
+    /// claims. On the storage node's own code, on Postgres.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn bytes_no_byte_commit_commits_are_no_seat_whatever_this_device_recorded() {
+        use dsm::route_chain::CellReading;
+
+        crate::economic_fixtures::use_test_storage_dir();
+        crate::storage::client_db::reset_database_for_tests();
+        let (_nodes, _config, set, cell) = pinned(0x35).await;
+        let seats = NodeSeats::new(&set).expect("seats");
+        let keeps_w = dsm::route_chain::recognized_copies(&cell, |bytes: &[u8]| bytes == b"W");
+        let mut quiet = |_: &[WriteReport; 1]| Ok(());
+        let [written] = from_leader(
+            &seats,
+            cell.route(),
+            [(&cell, &keeps_w, b"W".as_slice())],
+            &mut quiet,
+        )
+        .await
+        .expect("a report");
+        assert!(matches!(written.slots.first(), Some(ChainSlot::Link(..))));
+
+        // The planted record: V the leader's first entry, its record
+        // consistent with V's own bytes.
+        let init = dsm::storage_cell::running_hash_init(cell.namespace(), cell.key());
+        let planted = ArrivalRecord {
+            member_id: cell.route().leader().to_vec(),
+            namespace: cell.namespace().to_vec(),
+            key: *cell.key(),
+            index: 1,
+            running_hash: dsm::storage_cell::running_hash_next(
+                &init,
+                &dsm::storage_cell::entry_digest(&entry_at_leader(&cell, b"V").encode()),
+            ),
+        };
+        crate::storage::client_db::route_writes::record_write(
+            cell.namespace(),
+            cell.key(),
+            b"V",
+            &[],
+            cell.seed(),
+            cell.committed_set_id(),
+            &[ChainSlot::Link(planted)],
+        )
+        .expect("the record planted");
+        assert_eq!(
+            own_first_at(&cell, 0),
+            Some(entry_at_leader(&cell, b"V").encode()),
+            "the reader takes the planted bytes as known"
+        );
+
+        let keeps_both = dsm::route_chain::recognized_copies(&cell, |bytes: &[u8]| {
+            bytes == b"V" || bytes == b"W"
+        });
+        let evidence = read_cell(&seats, &cell, &keeps_both).await;
+        let reading = dsm::route_chain::evaluate(&cell, &evidence, |bytes: &[u8]| {
+            (bytes == b"V" || bytes == b"W")
+                .then(|| (dsm::storage_cell::entry_digest(bytes), bytes.to_vec()))
+        });
+        assert!(
+            !matches!(
+                &reading,
+                Ok(CellReading::Held { value, .. }) if value.as_slice() == b"V"
+            ),
+            "V, which no seat commits, is held by no reading: {reading:?}"
         );
     }
 

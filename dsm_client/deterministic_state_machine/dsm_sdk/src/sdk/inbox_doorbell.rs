@@ -302,6 +302,7 @@ pub(crate) async fn put_up_at(
         service: doorbell.service.into(),
     };
     let url = format!("{}/api/v2/b0x/doorbell", endpoint.trim_end_matches('/'));
+    log::info!("[node request] POST {url} -> sent (doorbell)");
     let answer = client
         .post(&url)
         .header("Content-Type", "application/protobuf")

@@ -1039,6 +1039,93 @@ pub fn promote_held_outbox_rows_with_conn(conn: &Connection) -> Result<usize> {
     Ok(n)
 }
 
+/// Whether a payment staged on `(relationship_key, canonical_parent)` can have
+/// its send committed when its position is final (DSM Amendment A45), read
+/// inside the staging transaction. Its send prerequisites are committed only
+/// at admission, by [`commit_send_prerequisites_with_conn`]; this refuses, at
+/// staging, everything that would refuse them then. While the payment is
+/// staged no other step originates on the relationship, so nothing here can
+/// change before it is final.
+pub fn send_can_finalize_with_conn(
+    conn: &Connection,
+    relationship_key: &[u8; 32],
+    canonical_parent: &[u8; 32],
+    counterparty_device_id: &[u8; 32],
+) -> Result<()> {
+    if super::recipient_receipt_fold::relationship_awaits_peer_finalization_with_conn(
+        conn,
+        relationship_key,
+    )? {
+        return Err(anyhow!(
+            "send staging: an inbound acceptance on this relationship still awaits the peer's \
+             finality certificate — originating is refused (finality barrier)"
+        ));
+    }
+    let gates: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pending_online_outbox WHERE counterparty_device_id = ?1",
+        params![counterparty_device_id.as_slice()],
+        |r| r.get(0),
+    )?;
+    if gates != 0 {
+        return Err(anyhow!(
+            "send staging: an earlier send to this counterparty is still in flight"
+        ));
+    }
+    let live: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sender_online_proposal
+          WHERE relationship_key = ?1 AND canonical_parent = ?2 AND status != ?3",
+        params![
+            relationship_key.as_slice(),
+            canonical_parent.as_slice(),
+            super::sender_proposal::PROPOSAL_ROLLED_BACK
+        ],
+        |r| r.get(0),
+    )?;
+    if live != 0 {
+        return Err(anyhow!(
+            "send staging: a sender proposal already consumed this relationship's step"
+        ));
+    }
+    Ok(())
+}
+
+/// The send gate of a staged payment whose position was lost, released inside
+/// the caller's transaction (DSM Amendment A45): the gate goes and the
+/// contact's own tip, which the gate set to the staged step's target, returns
+/// to the relationship's committed tip, the gate's parent.
+pub fn release_staged_gate_with_conn(
+    conn: &Connection,
+    counterparty_device_id: &[u8; 32],
+    parent: &[u8; 32],
+    target: &[u8; 32],
+) -> Result<()> {
+    if !super::online_outbox::clear_pending_online_outbox_if_matches_with_conn(
+        conn,
+        counterparty_device_id,
+        parent,
+        target,
+    )? {
+        return Err(anyhow!(
+            "the staged payment's gate to its counterparty is not the one it recorded"
+        ));
+    }
+    let reset = conn.execute(
+        "UPDATE contacts SET local_bilateral_chain_tip = chain_tip
+          WHERE device_id = ?1 AND chain_tip = ?2 AND local_bilateral_chain_tip = ?3",
+        params![
+            counterparty_device_id.as_slice(),
+            parent.as_slice(),
+            target.as_slice()
+        ],
+    )?;
+    if reset != 1 {
+        return Err(anyhow!(
+            "the staged payment's counterparty tips are not its gate's parent and target"
+        ));
+    }
+    Ok(())
+}
+
 /// Recovery sweep: a held row with NO pending admission means the admission
 /// reached its terminal state but the same-transaction promotion did not run
 /// (possible only across schema evolution or a defensive re-check) — promote.

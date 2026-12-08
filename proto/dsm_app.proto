@@ -5041,7 +5041,7 @@ message BleConnectionFailed {
 // the first of them. An empty page read from index 1 is an asserted absence.
 // The member decodes none of the values.
 message CellValuesV1 {
-  repeated bytes values = 1 [(dsm_max_len)=327680];
+  repeated bytes values = 1 [(dsm_max_len)=1118208];
   // One arrival record per value, in the same order (storage spec §14).
   repeated ArrivalRecordV1 records = 2;
   // The arrival index the next page starts at; 0 when this page reaches the
@@ -5072,7 +5072,7 @@ message ArrivalRecordsV1 {
 message RouteEntryV1 {
   bytes  namespace      = 1 [(dsm_max_len)=128];
   bytes  key            = 2 [(dsm_fixed_len)=32];
-  bytes  value          = 3 [(dsm_max_len)=327680];
+  bytes  value          = 3 [(dsm_max_len)=1114112];
   bytes  seat_member_id = 4 [(dsm_max_len)=128]; // the seat at `position`, as the set commits it
   uint32 position       = 5;                     // 0 = the leader, up to 4
   repeated ChainSlotV1 chain = 6;                // one slot per earlier position, in route order
@@ -5137,7 +5137,7 @@ message KeptHeldLogV1 {
   uint64 count = 1;                              // entries folded
   bytes  head  = 2 [(dsm_fixed_len)=32];         // running hash after the last
   repeated KeptRunningHashV1 marks = 3;          // running hashes a ByteCommit's proof asked for
-  repeated bytes values = 4 [(dsm_max_len)=327680];
+  repeated bytes values = 4 [(dsm_max_len)=1118208];
   repeated KeptHeldCopyV1 copies = 5;            // in arrival order
 }
 
@@ -5172,7 +5172,7 @@ message KeptCommittedV1 {
 message CellPutV1 {
   bytes namespace   = 1 [(dsm_max_len)=128];
   bytes key         = 2 [(dsm_fixed_len)=32];
-  bytes value       = 3 [(dsm_max_len)=327680];
+  bytes value       = 3 [(dsm_max_len)=1118208];
   bytes owner_proof = 4 [(dsm_max_len)=65800];
 }
 

@@ -2892,6 +2892,13 @@ mod tests {
             void_root: [0xB9; 32],
             ..conditional_claim(position - 1)
         };
+        // The parent's F, whose id its derived claim names (SoFi Amendment
+        // S40).
+        let parent_id =
+            crate::economic::claim_envelope::device_fixture::conditional_claim(parent, peer())
+                .expect("the parent's trade")
+                .1
+                .fulfillment_id;
         let held = peer_c_q(SofiResolutionClaim {
             void_root: [0xA9; 32],
             ..conditional_claim(position)
@@ -2917,7 +2924,7 @@ mod tests {
         assert_eq!(
             at.parent.accepted,
             Some(ParentClaimRef::Conditional {
-                fulfillment_id: [0xF9; 32]
+                fulfillment_id: parent_id
             })
         );
         assert_eq!(
@@ -2966,6 +2973,13 @@ mod tests {
             void_root: [0xB9; 32],
             ..conditional_claim(position - 1)
         };
+        // The parent's F, whose id its derived claim names (SoFi Amendment
+        // S40).
+        let parent_id =
+            crate::economic::claim_envelope::device_fixture::conditional_claim(parent, peer())
+                .expect("the parent's trade")
+                .1
+                .fulfillment_id;
         let held = peer_c_q(SofiResolutionClaim {
             void_root: [0xA9; 32],
             ..conditional_claim(position)
@@ -2989,7 +3003,7 @@ mod tests {
         assert_eq!(
             at.parent.accepted,
             Some(ParentClaimRef::Conditional {
-                fulfillment_id: [0xF9; 32]
+                fulfillment_id: parent_id
             })
         );
     }

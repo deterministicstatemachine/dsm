@@ -45,7 +45,7 @@ Enter
 Wait
 Sleep 3s
 Hide
-Type "sleep 6"
+Type `make -s app ARGS="wait $S 4 answered" >/dev/null`
 Enter
 Wait
 Show
@@ -79,7 +79,7 @@ Type `make app ARGS="stake $S $S2 'match 1' ERA 1.00 A"`
 Enter
 Wait
 Hide
-Type "sleep 6"
+Type `make -s app ARGS="wait $S 5" >/dev/null`
 Enter
 Wait
 Show
@@ -94,7 +94,7 @@ Type `make app ARGS="stake $S2 $S 'match 1' ERA 1.00 B $A"`
 Enter
 Wait
 Hide
-Type "sleep 6"
+Type `make -s app ARGS="wait $S2 1" >/dev/null`
 Enter
 Wait
 Show
@@ -113,7 +113,7 @@ Type `make app ARGS="collect $S $A $B"`
 Enter
 Wait
 Hide
-Type "sleep 6"
+Type `make -s app ARGS="wait $S 6" >/dev/null`
 Enter
 Wait
 Show

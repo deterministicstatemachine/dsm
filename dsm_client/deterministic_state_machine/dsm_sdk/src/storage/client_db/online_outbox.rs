@@ -475,7 +475,8 @@ pub fn clear_stale_pending_online_gate(counterparty_device_id: &[u8]) -> Result<
         rusqlite::params_from_iter(bound),
         |row| row.get(0),
     )?;
-    if unsettled > 0 {
+    if unsettled > 0 || super::staged_advance::holds_gate_with_conn(&tx, &gate_parent, &gate_next)?
+    {
         return Ok(StaleGateOutcome::StillPending);
     }
 

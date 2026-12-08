@@ -686,21 +686,26 @@ async fn both_staked(p: &Pair, r: &TestDevice, relay: &ForwardRelay) -> Staked {
     }
 }
 
-/// The read a walk of `vault`'s chain makes at its head, entered as R: the
-/// first attempt key of the root its head stands on. It is open while the
-/// vault is Active, so every walk to the head reads it again.
+/// The read a walk of `vault`'s chain makes for its head, entered as R: its
+/// header cell, whose leader's last entry is the vault's newest record (SoFi
+/// Amendments S36 and S40). Every walk to the head reads it.
 fn head_read(set: &crate::sdk::storage_set::StorageSet, vault: &[u8]) -> String {
     let vault: [u8; 32] = vault.try_into().expect("a vault id");
     let ctx = crate::sdk::sofi_reads::VerifierContext::new(set, None, None).expect("a verifier");
-    let verifier = ctx.verifier();
-    let chain = verifier.chain(&vault).expect("the vault's chain");
-    let (.., head) = chain.head().expect("an accepted vault has a head");
-    let key = verifier
-        .attempt_cell(&vault, &head, 0)
-        .expect("the head's first key");
+    let dsm::sofi::resolve::VaultGenesis::Accepted(genesis) = ctx
+        .verifier()
+        .vault_genesis(&vault)
+        .expect("the genesis read")
+    else {
+        panic!("the vault's genesis is accepted");
+    };
+    let members = crate::sdk::storage_set::as_ccb_members(set).expect("the set's members");
+    let header =
+        dsm::sofi::exercise::HeaderCell::new(&vault, genesis.genesis_root(), &members, &set.id())
+            .expect("the vault's header cell");
     format!(
         "GET /api/v2/cell/{}",
-        crate::util::text_id::encode_base32_crockford(key.routed().key())
+        crate::util::text_id::encode_base32_crockford(header.routed().key())
     )
 }
 

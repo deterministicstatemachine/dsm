@@ -6,7 +6,8 @@
 //! is owed to the storage set it was frozen FOR until that set holds it as
 //! `Stored` (storage spec §5 rule 6). This sweep — run at cold boot, on every
 //! `storage.sync` pass, and by an admission before it registers — puts the
-//! exact frozen bytes to every member of that set and reads them back. It
+//! exact frozen bytes to every member of that set at once, and takes three
+//! members' answers that they took them as `Stored` (SoFi Amendment S44). It
 //! resolves the row's frozen `storage_set_id` through the local catalog and,
 //! if that fails, leaves the row pending: it never substitutes another set.
 //! It never signs, never rebuilds from a later head, and knows nothing about
@@ -18,8 +19,8 @@ use crate::storage::client_db::frozen_publication_artifact as fpa;
 /// Bounded work per pass so a large backlog cannot starve the rest of a sync.
 pub(crate) const ARTIFACT_REPUBLISH_ROWS_PER_POLL: u32 = 8;
 
-/// Put up to [`ARTIFACT_REPUBLISH_ROWS_PER_POLL`] unpublished artifacts and
-/// read them back. Returns how many were established `Stored` in this pass.
+/// Put up to [`ARTIFACT_REPUBLISH_ROWS_PER_POLL`] unpublished artifacts at
+/// every member. Returns how many were established `Stored` in this pass.
 /// A row that is not yet `Stored` records why on the row and never aborts the
 /// pass.
 pub(crate) async fn republish_unpublished_artifacts() -> Result<u32, String> {
@@ -35,7 +36,7 @@ pub(crate) async fn republish_unpublished_artifacts() -> Result<u32, String> {
 /// main pass bounds.
 pub(crate) const LINEAGE_OBJECTS_PER_POLL: u32 = 64;
 
-/// Put the shared-lineage objects this device owes and read them back, then
+/// Put the shared-lineage objects this device owes at every member, then
 /// make the epoch-index appends owed for those `Stored`. Returns how many
 /// objects were established `Stored` and appends made. A row not yet done
 /// records why and stays owed.
@@ -88,7 +89,7 @@ pub(crate) async fn publish_lineage_debt() -> Result<u32, String> {
 }
 
 /// Put every unpublished artifact frozen in the same advance as the one at
-/// `object_key` (an admission's manifest: its evidence) and read each back.
+/// `object_key` (an admission's manifest: its evidence) at every member.
 /// The sweep takes the oldest rows first, so an admission behind a backlog
 /// would wait passes for its own evidence; this publishes that evidence by
 /// key, whatever is older. Returns how many were established `Stored`.
@@ -110,9 +111,12 @@ pub(crate) async fn continue_route_writes() -> Result<u32, String> {
         .map_err(|e| format!("route-chain writes not continued: {e}"))
 }
 
-/// Put `payload` for `set` and read it back, repairing at every member once
-/// if the read-back falls short: whether `Stored` then holds for exactly
-/// these bytes.
+/// Put `payload` at every member of `set` at once: whether three members
+/// answered that they took it, which the producer takes as `Stored` (SoFi
+/// Amendment S42, extended to every frozen artifact by S44). Nothing is read
+/// back: every reader decides `Stored` from the members' bytes (storage spec
+/// §5 rule 6), so a member whose answer is untrue costs availability only. A
+/// row short of three stays owed, and the next pass puts it again.
 async fn put_and_confirm(
     set: &StorageSet,
     namespace: dsm::crypto::domain::TaggedHashDomain<'_>,
@@ -129,10 +133,7 @@ async fn put_and_confirm(
         "[artifact republish] {took}/{} members took the object",
         set.len()
     );
-    let stored = crate::sdk::storage_io::read_back_or_repair(set, namespace, payload)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(stored.as_deref() == Some(payload))
+    Ok(took as usize >= dsm::sofi::wire::STORAGE_FINALITY_COUNT)
 }
 
 /// Whether `Stored` holds for exactly `payload` at `addr`, read from the
@@ -160,7 +161,7 @@ enum Published {
     NoSet,
     /// The row's key is not an object address.
     NotAnAddress,
-    /// Put and read back: whether `Stored` holds for exactly its bytes.
+    /// Put at every member: whether three of them took it.
     Put(Result<bool, String>),
 }
 
@@ -172,8 +173,8 @@ async fn republish_rows(rows: Vec<fpa::FrozenArtifact>) -> Result<u32, String> {
     let catalog = StorageSetCatalog::from_env_config()
         .map_err(|e| format!("storage-set catalog unavailable: {e}"))?;
     let mut stored = 0u32;
-    // Each row is an object of its own: every row's put and read-back runs at
-    // once, and each row's state is recorded in row order after.
+    // Each row is an object of its own: every row's put runs at once, and
+    // each row's state is recorded in row order after.
     let catalog = &catalog;
     let published = futures::future::join_all(rows.iter().map(|row| async move {
         // THE SET IS THE ROW'S, NOT OURS. An id the catalog cannot re-derive

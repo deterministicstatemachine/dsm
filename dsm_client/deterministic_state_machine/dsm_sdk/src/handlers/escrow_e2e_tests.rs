@@ -19,8 +19,8 @@ use serial_test::serial;
 
 use super::node_e2e_tests::{
     admitted_position, adopt, args, balance, create_non_transferable_token, create_token, entered,
-    era, head_agrees_with_admitted_root, history_rows, invoke, open_market, payload,
-    pending_position, position_of, realized_through, realized_trade, rows_on_the_nodes,
+    era, head_agrees_with_admitted_root, history_rows, invoke, payload, pending_position,
+    position_of, realized_through, rows_on_the_nodes,
 };
 use crate::bridge::AppResult;
 use crate::economic_fixtures::{whole_era, NETWORK};
@@ -731,67 +731,6 @@ async fn a_joint_cancel_and_a_referee_result_cannot_both_settle() {
     realized_through(&p.b, "escrow.release", release_request(&m.b_vault)).await;
     assert_eq!(balance(&p.a, &m.era), whole_era(100));
     assert_eq!(balance(&p.b, &m.era), whole_era(100));
-}
-
-/// SoFi Amendment S36: a release retires its vault, so a reader judges it as
-/// the one step after the newest record, and it waits for its releaser's
-/// earlier trades' records as a close does. B trades while no member takes a
-/// record, so its record stays owed; once the members take records again,
-/// B's release publishes that record first and is realized, and nothing is
-/// owed after it.
-///
-/// MUTATION CONTROL: a release that does not wait for what is owed (no
-/// `wait_for_owed` in `exercise_release`) is refused because the record is
-/// still owed; this turns red.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
-async fn a_release_after_a_trade_publishes_the_trade_record_first() {
-    let p = Pair::boot(100, 100).await;
-    let r = referee(&p).await;
-    let m = open_match(&p, &r, b"match 5b: A v B, 25 ERA each, referee R").await;
-    let signed = invoke(&p.a, "escrow.sign", outcome_request(&m.a_vault, b"cancel")).await;
-    assert!(signed.success, "{signed:?}");
-    final_on(
-        &verdict_of(
-            &adjudicate(&p.b, &m.b_vault, b"cancel").await,
-            "escrow.adjudicate",
-        ),
-        &m,
-        b"cancel",
-    );
-    let market = open_market(&p).await;
-    let members: Vec<String> = p
-        .nodes
-        .nodes
-        .iter()
-        .map(|node| node.member_id.clone())
-        .collect();
-    p.nodes
-        .refuse_object_writes_under(
-            &members,
-            dsm::common::domain_tags::TAG_DSM_SOFI_VAULT_PROOF_RECORD.source_bytes(),
-        )
-        .await;
-    realized_trade(&p, &market, 5).await;
-    crate::sdk::vault_proof_io::settled()
-        .await
-        .expect("the proof ends, its record refused");
-    p.b.enter();
-    assert_eq!(
-        crate::sdk::vault_proof_io::owed()
-            .expect("the proofs owed")
-            .len(),
-        1,
-        "B owes the record of its trade"
-    );
-    p.nodes.accept_object_writes(&members).await;
-    realized_through(&p.b, "escrow.release", release_request(&m.b_vault)).await;
-    p.b.enter();
-    assert_eq!(
-        crate::sdk::vault_proof_io::owed().expect("the proofs owed"),
-        Vec::<([u8; 32], u64)>::new(),
-        "the release published B's record first"
-    );
 }
 
 /// DSM §60, MR-DSM-0185: three parties, two chains, one commitment. Alice

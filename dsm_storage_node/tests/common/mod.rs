@@ -34,7 +34,7 @@ impl google_push::GooglePush {
     /// From now on Firebase refuses the access token it last handed out, as
     /// it refuses one that has expired.
     pub fn expire_access(&self) {
-        if let Some(access) = google_push::held(&self.seen.access).clone() {
+        if let Some(access) = google_push::held(&self.seen.access).last().cloned() {
             google_push::held(&self.seen.refused).insert(access);
         }
     }
@@ -295,7 +295,7 @@ pub fn served(state: std::sync::Arc<dsm_storage_node::AppState>) -> axum::Router
     dsm_storage_node::build_app(
         state,
         dsm_storage_node::AppLimits {
-            body_limit_bytes: 1_048_576,
+            body_limit_bytes: 2_097_152,
             concurrency_limit: 256,
             request_timeout: std::time::Duration::from_secs(60),
             wait_bound: dsm_storage_node::api::transport::b0x::MAX_WAIT,

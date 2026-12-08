@@ -11,6 +11,11 @@
 //! | `SofiVaultCreate` | the operation's canonical unsigned bytes | the owner's device key |
 //! | `EscrowVaultCreate` | the operation's canonical unsigned bytes | the owner's device key |
 //!
+//! A trade has one trader signature, `F`'s (SoFi Amendment S40). `P` carries
+//! none: `F` fixes it by `PrecommitId(P)`. `C_q` carries none: it is
+//! `derive::resolution_claim(P, F)`, and `K_root(q)` holds `F` and `P`
+//! ([`authorized_resolution_claim`]).
+//!
 //! A setup and a fulfillment sign their PROTOCOL OBJECT, not the operation
 //! that carries it, and they do not additionally carry a generic operation
 //! signature. That is not a detail of local bookkeeping: the same `F` reaches
@@ -38,8 +43,9 @@
 //! encoding; the binding comes from outside it.
 
 use super::derive;
+use super::publication::{fulfillment_naming, recognize_precommit, FulfillmentRefusal, Signed};
 use super::wire::{
-    SignedSofiResolutionClaim, SofiResolutionClaim, SofiSetupBody, TraderFulfillmentBody,
+    AuthorizedSofiResolutionClaim, SofiResolutionClaim, SofiSetupBody, TraderFulfillmentBody,
     TraderPrecommitBody,
 };
 use crate::ccb::genesis::sigalg;
@@ -201,90 +207,90 @@ pub fn verify_fulfillment(
     )
 }
 
-/// `C_q` proves its own authority for `K_root(q)` (DSM Amendment A10, SoFi
-/// Amendment S20): its signature verifies under the key it carries, over a
-/// digest that commits that key and the carried `AttA`, and the key with that
-/// `AttA` derives the device the claim names. Decided from the bytes in hand;
-/// nothing is fetched. The derivation, a hash, is checked before the
-/// signature, so a claim under any other key costs no verification.
-pub fn verify_resolution_claim(signed: &SignedSofiResolutionClaim) -> Result<(), SignatureError> {
-    if crate::core::identity::genesis_v2::derive_devid(
-        signed.claimant_public_key(),
-        signed.claimant_att_a(),
-    ) != signed.claim().device_id
-    {
-        return Err(SignatureError::NotTheNamedDevice {
-            what: "SofiResolutionClaim",
-        });
-    }
-    verify_bytes(
-        "SofiResolutionClaim",
-        signed.signature_alg(),
-        signed.claimant_public_key(),
-        &derive::resolution_claim_signing_digest(
-            signed.claim(),
-            signed.signature_alg(),
-            signed.claimant_public_key(),
-            signed.claimant_att_a(),
-        ),
-        signed.signature(),
-    )
+/// What `K_root(q)` holds, recognized (SoFi Amendment S40): `C_q`, and the
+/// `F` and `P` it is derived from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizedClaim {
+    pub claim: SofiResolutionClaim,
+    pub fulfillment: Signed<TraderFulfillmentBody>,
+    pub precommit: TraderPrecommitBody,
 }
 
-/// Sign `C_q` as the trader device it names. Refused when the key and `AttA`
-/// do not derive that device, so no producer emits a claim that recognition
-/// would refuse.
-pub fn sign_resolution_claim(
-    claim: SofiResolutionClaim,
-    signature_alg: u16,
-    claimant_public_key: &[u8],
-    claimant_att_a: [u8; 32],
-    claimant_secret_key: &[u8],
-) -> Result<SignedSofiResolutionClaim, crate::types::error::DsmError> {
-    if crate::core::identity::genesis_v2::derive_devid(claimant_public_key, &claimant_att_a)
-        != claim.device_id
-    {
-        return Err(SignatureError::NotTheNamedDevice {
-            what: "SofiResolutionClaim",
+/// Why bytes are no `C_q` authorized by its `F` (SoFi Amendment S40).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthorizedClaimRefusal {
+    /// The bytes are not a `0x007A` object: why.
+    DoesNotDecode(String),
+    /// The `P` carried is not a canonical precommit body: why.
+    PrecommitDoesNotDecode(String),
+    /// The `F` carried is not the trader's signed `F` for that `P`: why. It
+    /// names another `P`, is signed under another key than `P` commits, its
+    /// key with its `AttA` derives another device than `P` names, or its
+    /// signature does not verify.
+    Fulfillment(FulfillmentRefusal),
+}
+
+impl core::fmt::Display for AuthorizedClaimRefusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::DoesNotDecode(why) => write!(f, "no authorized resolution claim: {why}"),
+            Self::PrecommitDoesNotDecode(why) => {
+                write!(f, "the precommit carried does not decode: {why}")
+            }
+            Self::Fulfillment(why) => {
+                write!(
+                    f,
+                    "the fulfillment carried is not the trader's for its precommit: {why}"
+                )
+            }
         }
-        .into());
     }
-    let digest = derive::resolution_claim_signing_digest(
-        &claim,
-        signature_alg,
-        claimant_public_key,
-        &claimant_att_a,
-    );
-    let signature = crate::crypto::sphincs::sphincs_sign(claimant_secret_key, &digest)?;
-    SignedSofiResolutionClaim::new(
-        claim,
-        signature_alg,
-        claimant_public_key,
-        claimant_att_a,
-        &signature,
-    )
-    .map_err(|e| crate::types::error::DsmError::invalid_operation(e.to_string()))
 }
 
-/// `m_P` — a precommit signs its own body (F2 stage 1).
+impl std::error::Error for AuthorizedClaimRefusal {}
+
+/// `C_q` proves its authority for `K_root(q)` through `F`, the trade's one
+/// signature (DSM Amendment A10, SoFi Amendments S20 and S40). From the bytes
+/// alone, nothing fetched (see [`authorize`]).
+pub fn authorized_resolution_claim(
+    bytes: &[u8],
+) -> Result<AuthorizedClaim, AuthorizedClaimRefusal> {
+    let held = AuthorizedSofiResolutionClaim::decode(bytes)
+        .map_err(|e| AuthorizedClaimRefusal::DoesNotDecode(e.to_string()))?;
+    authorize(held.fulfillment(), held.precommit())
+}
+
+/// `F`'s envelope and `P`'s body as one trade's authorization (SoFi Amendment
+/// S40), the same rule wherever the two are read together:
 ///
-/// Verified under the key `P` itself commits, which is the right and complete
-/// check HERE: this answers "did the holder of the key this `P` was built for
-/// actually sign it", which is what a producer and an ingress both need
-/// before they treat `P` as published. Binding that key to the trader's
-/// identity is a different question with a different answer — the exact
-/// parent claim at `p` — and it is checked where that claim is in hand.
-pub fn verify_precommit(
-    body: &TraderPrecommitBody,
-    signature: &[u8],
-) -> Result<(), SignatureError> {
-    verify_bytes(
-        "TraderPrecommit",
-        body.signature_alg(),
-        body.claimant_public_key(),
-        &derive::precommit_signing_digest(body),
-        signature,
-    )
+/// - `F` names this `P`: `F.precommit_id = PrecommitId(P)`, so `F`'s
+///   signature fixes `P`;
+/// - `F` is signed under the key `P` commits, so a setup verified against
+///   `P`'s key is verified against the trader's;
+/// - that key with `F`'s `AttA` derives the device `P` names;
+/// - `F` verifies under that key (`m_F`). The hashes are checked first, so
+///   nothing but the trader's own pair costs a signature check.
+///
+/// `C_q` is then `derive::resolution_claim(P, F)`, never read and never
+/// signed on its own.
+pub fn authorize(
+    fulfillment: &[u8],
+    precommit: &[u8],
+) -> Result<AuthorizedClaim, AuthorizedClaimRefusal> {
+    let (pid, precommit) = recognize_precommit(precommit)
+        .map_err(|e| AuthorizedClaimRefusal::PrecommitDoesNotDecode(e.to_string()))?;
+    let fulfillment = fulfillment_naming(fulfillment, |body| {
+        *body.precommit_id() == pid
+            && body.signature_alg() == precommit.signature_alg()
+            && body.claimant_public_key() == precommit.claimant_public_key()
+            && super::registration::fulfillment_proves_the_device(body, precommit.device_id())
+    })
+    .map_err(AuthorizedClaimRefusal::Fulfillment)?;
+    Ok(AuthorizedClaim {
+        claim: derive::resolution_claim(&precommit, &fulfillment.body),
+        fulfillment,
+        precommit,
+    })
 }
 
 /// Verify whichever SoFi operation this is, by its own rule.
@@ -602,32 +608,11 @@ mod tests {
         );
     }
 
-    fn precommit_body(key: &[u8]) -> TraderPrecommitBody {
-        TraderPrecommitBody::new(
-            G,
-            DEV,
-            POS,
-            crate::sofi::wire::ParentClaimRef::SingleRoot { claim_ref: d(0x66) },
-            d(0x0E),
-            vec![PrecommitLeg {
-                vault_id: d(0xC1),
-                parent_root: d(0x62),
-                setup_ref: d(0x55),
-            }],
-            d(0xA1),
-            d(0x61),
-            d(0x77),
-            ALG,
-            key,
-        )
-        .unwrap()
-    }
-
-    fn signed_precommit(pk: &[u8], sk: &[u8]) -> crate::sofi::wire::SignedSofiObject {
-        let body = precommit_body(pk);
-        let sig = sphincs_sign(sk, &derive::precommit_signing_digest(&body)).unwrap();
+    fn signed_setup(pk: &[u8], sk: &[u8]) -> crate::sofi::wire::SignedSofiObject {
+        let body = setup_body(pk);
+        let sig = sphincs_sign(sk, &derive::setup_signing_digest(&body)).unwrap();
         crate::sofi::wire::SignedSofiObject::new(
-            crate::ccb::class::SOFI_TRADER_PRECOMMIT_BODY,
+            crate::ccb::class::SOFI_SETUP_BODY,
             &body.encode(),
             ALG,
             &sig,
@@ -661,24 +646,28 @@ mod tests {
             Err(crate::sofi::wire::SofiWireError::UnsupportedSignedBodyClass { .. })
         ));
         // A hostile one that arrives on the wire decodes, and is no object.
-        let mut bytes = signed_precommit(&pk, &sk).encode();
+        let mut bytes = signed_setup(&pk, &sk).encode();
         bytes[4..6]
             .copy_from_slice(&crate::ccb::class::SOFI_DLV_POLICY_FULFILLMENT_BODY.to_be_bytes());
         crate::sofi::wire::SignedSofiObject::decode(&bytes)
             .expect("a hostile envelope decodes so it can be named");
-        assert!(crate::sofi::publication::recognize_precommit(&bytes).is_none());
+        assert!(matches!(
+            crate::sofi::publication::recognize_precommit(&bytes),
+            Err(crate::ccb::decode::DecodeError::WrongClass { .. })
+        ));
         assert!(crate::sofi::publication::recognize_fulfillment(&bytes).is_none());
         assert!(crate::sofi::publication::recognize_setup(&bytes).is_none());
     }
 
-    /// `m_P` verifies under the key `P` commits — that is the question a
-    /// producer and an ingress ask before treating `P` as published.
-    #[test]
-    fn a_precommit_signs_its_own_digest() {
-        let (pk, sk) = keys();
-        let precommit = TraderPrecommitBody::new(
+    const ATT_A: D32 = [0xA7; 32];
+
+    /// One trade's `P` and `F`, `F` signed under `pk` with `ATT_A`, the
+    /// device `P` names the one that key and `AttA` derive.
+    fn trade(pk: &[u8], sk: &[u8]) -> (TraderPrecommitBody, TraderFulfillmentBody, Vec<u8>) {
+        let device = crate::core::identity::genesis_v2::derive_devid(pk, &ATT_A);
+        let p = TraderPrecommitBody::new(
             G,
-            DEV,
+            device,
             POS,
             crate::sofi::wire::ParentClaimRef::SingleRoot { claim_ref: d(0x66) },
             d(0x0E),
@@ -691,17 +680,202 @@ mod tests {
             d(0x61),
             d(0x77),
             ALG,
+            pk,
+        )
+        .unwrap();
+        let f = fulfilling(&p, pk);
+        let signature = sphincs_sign(sk, &derive::fulfillment_signing_digest(&f)).unwrap();
+        (p, f, signature)
+    }
+
+    fn fulfilling(p: &TraderPrecommitBody, pk: &[u8]) -> TraderFulfillmentBody {
+        TraderFulfillmentBody::new(
+            derive::precommit_id(p),
+            vec![d(0x71)],
+            vec![AttemptEntry {
+                vault_id: d(0xC1),
+                attempt: 0,
+            }],
+            POS + 1,
+            ALG,
+            pk,
+            ATT_A,
+        )
+        .unwrap()
+    }
+
+    fn envelope(f: &TraderFulfillmentBody, signature: &[u8]) -> Vec<u8> {
+        crate::sofi::publication::Publication::Fulfillment { body: f, signature }
+            .object_bytes()
+            .unwrap()
+    }
+
+    /// SoFi Amendment S40: `F`'s one signature covers what `m_P`, `m_F` and
+    /// `C_q`'s own signature covered. `P` is fixed by `PrecommitId(P)` in
+    /// `F`, `C_q` is `derive::resolution_claim(P, F)`, and the key with `F`'s
+    /// `AttA` derives `P`'s device. The pair is authorized and yields exactly
+    /// that `C_q`, from the bytes alone, the same through `K_root(q)`'s
+    /// object as through the two parts.
+    #[test]
+    fn one_signature_authorizes_p_f_and_c_q() {
+        let (pk, sk) = keys();
+        let (p, f, signature) = trade(&pk, &sk);
+        let authorized = authorize(&envelope(&f, &signature), &p.encode()).unwrap();
+        assert_eq!(authorized.precommit, p);
+        assert_eq!(authorized.fulfillment.body, f);
+        assert_eq!(authorized.claim, derive::resolution_claim(&p, &f));
+        assert_eq!(authorized.claim.device_id, *p.device_id());
+        assert_eq!(authorized.claim.fulfillment_id, derive::fulfillment_id(&f));
+        let held = AuthorizedSofiResolutionClaim::new(envelope(&f, &signature), p.encode())
+            .unwrap()
+            .encode();
+        assert_eq!(authorized_resolution_claim(&held), Ok(authorized));
+    }
+
+    /// Under the one signature, every change to `P`, to `F`, or to what
+    /// `K_root(q)` holds is refused: nothing the three signatures covered is
+    /// left uncovered.
+    #[test]
+    fn any_change_to_p_f_or_the_held_bytes_is_refused() {
+        let (pk, sk) = keys();
+        let (p, f, signature) = trade(&pk, &sk);
+        let f_bytes = envelope(&f, &signature);
+        let not_named = |got: Result<AuthorizedClaim, AuthorizedClaimRefusal>, what: &str| {
+            assert!(
+                matches!(
+                    got,
+                    Err(AuthorizedClaimRefusal::Fulfillment(
+                        crate::sofi::publication::FulfillmentRefusal::NotThisCell
+                    ))
+                ),
+                "{what}: {got:?}"
+            );
+        };
+        // P changed in any field: another PrecommitId, which F does not name.
+        let other_roots = TraderPrecommitBody::new(
+            *p.genesis(),
+            *p.device_id(),
+            p.position(),
+            *p.parent_claim_ref(),
+            *p.external_commitment(),
+            p.legs().to_vec(),
+            d(0xEE),
+            *p.void_root(),
+            *p.storage_set_id(),
+            ALG,
             &pk,
         )
         .unwrap();
-        let signature = sphincs_sign(&sk, &derive::precommit_signing_digest(&precommit)).unwrap();
-        assert_eq!(verify_precommit(&precommit, &signature), Ok(()));
-        assert_eq!(
-            verify_precommit(&precommit, &[0xAB; 49_856]),
-            Err(SignatureError::DoesNotVerify {
-                what: "TraderPrecommit"
-            })
+        not_named(
+            authorize(&f_bytes, &other_roots.encode()),
+            "another realize root",
         );
+        let other_e = TraderPrecommitBody::new(
+            *p.genesis(),
+            *p.device_id(),
+            p.position(),
+            *p.parent_claim_ref(),
+            d(0x0F),
+            p.legs().to_vec(),
+            *p.realize_root(),
+            *p.void_root(),
+            *p.storage_set_id(),
+            ALG,
+            &pk,
+        )
+        .unwrap();
+        not_named(authorize(&f_bytes, &other_e.encode()), "another E");
+        // P under another key than F is signed under, though F names it.
+        let (other_pk, other_sk) = keys();
+        let foreign_key = TraderPrecommitBody::new(
+            *p.genesis(),
+            *p.device_id(),
+            p.position(),
+            *p.parent_claim_ref(),
+            *p.external_commitment(),
+            p.legs().to_vec(),
+            *p.realize_root(),
+            *p.void_root(),
+            *p.storage_set_id(),
+            ALG,
+            &other_pk,
+        )
+        .unwrap();
+        let f_naming_it = fulfilling(&foreign_key, &pk);
+        let sig = sphincs_sign(&sk, &derive::fulfillment_signing_digest(&f_naming_it)).unwrap();
+        not_named(
+            authorize(&envelope(&f_naming_it, &sig), &foreign_key.encode()),
+            "P committing another key",
+        );
+        // F signed by another device for this P: its key does not derive P's
+        // device, though it names P and P commits that key.
+        let (q, g, g_sig) = trade(&other_pk, &other_sk);
+        let stolen = TraderPrecommitBody::new(
+            *p.genesis(),
+            *p.device_id(),
+            q.position(),
+            *q.parent_claim_ref(),
+            *q.external_commitment(),
+            q.legs().to_vec(),
+            *q.realize_root(),
+            *q.void_root(),
+            *q.storage_set_id(),
+            ALG,
+            &other_pk,
+        )
+        .unwrap();
+        let g_naming = fulfilling(&stolen, &other_pk);
+        let g_naming_sig =
+            sphincs_sign(&other_sk, &derive::fulfillment_signing_digest(&g_naming)).unwrap();
+        not_named(
+            authorize(&envelope(&g_naming, &g_naming_sig), &stolen.encode()),
+            "F of another device",
+        );
+        assert_eq!(
+            authorize(&envelope(&g, &g_sig), &q.encode()).map(|a| a.claim.device_id),
+            Ok(*q.device_id()),
+            "that device's own trade is its own"
+        );
+        // F changed after signing: its signature no longer verifies.
+        let bumped = TraderFulfillmentBody::new(
+            *f.precommit_id(),
+            vec![d(0x72)],
+            f.attempts().to_vec(),
+            f.position(),
+            ALG,
+            &pk,
+            ATT_A,
+        )
+        .unwrap();
+        assert!(matches!(
+            authorize(&envelope(&bumped, &signature), &p.encode()),
+            Err(AuthorizedClaimRefusal::Fulfillment(
+                crate::sofi::publication::FulfillmentRefusal::SignatureDoesNotVerify(_)
+            ))
+        ));
+        // The held bytes changed: a flipped signature byte, or P's bytes cut.
+        let mut flipped = f_bytes.clone();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 0x01;
+        assert!(matches!(
+            authorize(&flipped, &p.encode()),
+            Err(AuthorizedClaimRefusal::Fulfillment(
+                crate::sofi::publication::FulfillmentRefusal::SignatureDoesNotVerify(_)
+            ))
+        ));
+        let cut = p.encode();
+        assert!(matches!(
+            authorize(&f_bytes, &cut[..cut.len() - 1]),
+            Err(AuthorizedClaimRefusal::PrecommitDoesNotDecode(_))
+        ));
+        let mut held = AuthorizedSofiResolutionClaim::new(f_bytes, p.encode())
+            .unwrap()
+            .encode();
+        held.push(0);
+        assert!(matches!(
+            authorized_resolution_claim(&held),
+            Err(AuthorizedClaimRefusal::DoesNotDecode(_))
+        ));
     }
 
     /// A non-SoFi operation has no rule here and is refused rather than passed.

@@ -1837,6 +1837,7 @@ impl AppRouterImpl {
                                     Ok((built.parts.coords, built.parts.artifacts.clone()))
                                 }),
                                 accepted_out: &mut accepted_admission,
+                                commit: crate::sdk::core_sdk::AdmissionCommit::WithAdvance,
                             }),
                         )
                         .map_err(|e| format!("apply failed: {e}"))

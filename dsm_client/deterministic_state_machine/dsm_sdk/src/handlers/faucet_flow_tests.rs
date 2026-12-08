@@ -297,16 +297,18 @@ fn payout_release(r0: &NativeReserveState, seed: u8) -> (Vec<u8>, [u8; 32]) {
 /// generation 1 at once, and the winner's release is first at the leader of
 /// the reserve's first successor cell when the loser's reaches the faucet's
 /// writer. The writer records the cell taken, with the winner's leader
-/// record, and puts nothing of the losing release on any member. A claim
-/// then walks to the moved head and takes the generation after.
+/// record, and carries nothing of the losing release past the leader. The
+/// losing release is accepted nowhere: generation 1 is the winner's, and a
+/// claim then walks to the moved head and takes the generation after
+/// (owner, 2026-12-07: "The raw storage representation is not the
+/// authority.").
 /// MUTATION CONTROL: reading another release first at the leader as an open
-/// cell puts the losing release at the leader and carries it along the
-/// route; this turns red.
+/// cell carries the losing release along the route; this turns red.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_release_beaten_to_the_reserve_leader_is_recorded_taken() {
     use crate::sdk::route_seats::AtLeader;
-    use dsm::route_chain::{ChainSlot, RouteEntry};
+    use dsm::route_chain::ChainSlot;
     let d = Device::start(0xA9).await;
     let set = canonical_set(NETWORK).expect("canonical set");
     let r0 = reserve_genesis();
@@ -326,20 +328,13 @@ async fn a_release_beaten_to_the_reserve_leader_is_recorded_taken() {
     assert_eq!(lost.slots, vec![ChainSlot::Taken(winner_link)]);
     let cell =
         SuccessorCell::of(&r0, &as_ccb_members(&set).expect("members")).expect("successor cell");
-    let held = crate::sdk::storage_node_sdk::SetClient::new(&set)
-        .expect("a client of the set")
-        .held_at(cell.routed().namespace(), cell.routed().key())
-        .await;
-    for (member, values) in held.iter().enumerate() {
-        let values = values.as_ref().expect("every member answers");
-        assert!(
-            values
-                .iter()
-                .filter_map(|bytes| RouteEntry::decode(bytes))
-                .all(|entry| entry.value != loser),
-            "member {member} holds the losing release"
-        );
-    }
+    assert!(
+        crate::handlers::node_e2e_tests::values_past_the_leader(&set, cell.routed())
+            .await
+            .iter()
+            .all(|value| *value != loser),
+        "no seat past the leader holds the losing release"
+    );
     assert_eq!(recipient_of(&release_at(1).await), winner_devid);
 
     let outcome = claim_era_faucet(d.core(), NETWORK)
@@ -354,14 +349,15 @@ async fn a_release_beaten_to_the_reserve_leader_is_recorded_taken() {
 /// walk, which found the cell open, and its write. The claim's write is taken
 /// there. The claim does not stop on it as on a leader that did not answer:
 /// it walks again, carries the other release's chain, which reached only the
-/// leader, to finality, and takes generation 2. Nothing of its own release
-/// for generation 1 is carried past that cell's leader.
+/// leader, to finality, and takes generation 2. Its own put at that leader
+/// lands behind the other release, and the leader's log decides the cell
+/// taken (SoFi Amendment S44): the losing release goes no further, and
+/// generation 1 is the other release's.
 /// MUTATION CONTROL: answering the taken write as an unreachable leader fails
 /// the claim; this turns red.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_release_landing_between_the_walk_and_the_write_moves_the_claim_on() {
-    use dsm::route_chain::RouteEntry;
     let d = Device::start(0xAA).await;
     let set = canonical_set(NETWORK).expect("canonical set");
     let r0 = reserve_genesis();
@@ -390,26 +386,14 @@ async fn a_release_landing_between_the_walk_and_the_write_moves_the_claim_on() {
     assert_eq!(outcome.tokens_received, whole_era(100));
     assert_eq!(recipient_of(&release_at(1).await), rival_devid);
     assert_eq!(recipient_of(&release_at(2).await), d.identity.device_id);
-    let client = crate::sdk::storage_node_sdk::SetClient::new(&set).expect("a client of the set");
-    let held = client
-        .held_at(cell.routed().namespace(), cell.routed().key())
-        .await;
-    let past_the_leader = client
-        .members()
-        .iter()
-        .zip(&held)
-        .filter(|(member, _)| member.member_id().as_bytes() != route.leader());
-    for (member, values) in past_the_leader {
-        let values = values.as_ref().expect("every member answers");
-        assert!(
-            values
-                .iter()
-                .filter_map(|bytes| RouteEntry::decode(bytes))
-                .all(|entry| entry.value == rival),
-            "{} holds a generation-1 release other than the one that won",
-            member.member_id()
-        );
-    }
+    // The losing release went no further than the leader.
+    assert!(
+        crate::handlers::node_e2e_tests::values_past_the_leader(&set, cell.routed())
+            .await
+            .iter()
+            .all(|value| *value == rival),
+        "past the leader, the seats hold the other release alone"
+    );
 }
 
 /// The route claims for the device that makes the request, and for no other:

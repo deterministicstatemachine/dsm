@@ -373,8 +373,21 @@ if [[ "$literals" -ne 1 ]]; then
   echo "[FAIL] ProvenVaultHead is stated $literals times in $proof; exactly one construction earns it"
   exit 1
 fi
-if ! awk '/^pub fn verify_record\(/{f=1} f&&/Ok\(ProvenVaultHead \{/{found=1} f&&/^\}/{exit} END{exit !found}' "$proof"; then
-  echo "[FAIL] the one ProvenVaultHead literal is not inside verify_record"
+# A swap carries its record (SoFi Amendment S39): the record is verified once,
+# where the swap is recognized (`check_record`, the one place that builds a
+# `CheckedRecord`), and becomes a head only through `CheckedRecord::proven_from`,
+# which checks the vault and the accepted genesis root.
+if ! awk '/^    pub fn proven_from\(/{f=1} f&&/Ok\(ProvenVaultHead \{/{found=1} f&&/^    \}/{exit} END{exit !found}' "$proof"; then
+  echo "[FAIL] the one ProvenVaultHead literal is not inside CheckedRecord::proven_from"
+  exit 1
+fi
+checked=$(grep -E 'CheckedRecord \{' <<<"$prod" | grep -vE '^(pub struct|impl) |-> &?CheckedRecord \{' | wc -l | tr -d ' ')
+if [[ "$checked" -ne 1 ]]; then
+  echo "[FAIL] CheckedRecord is stated $checked times in $proof; exactly one construction earns it"
+  exit 1
+fi
+if ! awk '/^pub fn check_record\(/{f=1} f&&/Ok\(CheckedRecord \{/{found=1} f&&/^\}/{exit} END{exit !found}' "$proof"; then
+  echo "[FAIL] the one CheckedRecord literal is not inside check_record"
   exit 1
 fi
 others=$(grep -rln 'ProvenVaultHead {' "$core/dsm/src" "$core/dsm_sdk/src" dsm_storage_node/src 2>/dev/null | grep -v "sofi/vault_proof.rs" || true)
@@ -395,18 +408,29 @@ if [[ "$proof_callers" != "$expected_memo" ]]; then
   echo "       production callers found: ${proof_callers:-none}"
   exit 1
 fi
-parent_callers=""
+# A chain comes from one proof in hand and never from the vault's history
+# (owner, 2026-12-06: "The recursive proof is supposed to replace historical
+# traversal, not supplement it." and "It doesn't need to read them because
+# it's in the proof."). A record names its own root and the root it was built
+# on (VaultChain::from_proven_parent, called only where one proof is in hand);
+# no earlier trade's record is read, no last link is checked, and no chain is
+# walked forward from the genesis or from a record.
+pp_callers=""
 while IFS= read -r f; do
   [[ -z "$f" ]] && continue
   prod=$(python3 ci/production_text.py "$f")
-  grep -q 'VaultChain::from_proof_parent(' <<<"$prod" && parent_callers="$parent_callers$f"$'\n'
-done < <(grep -rln 'VaultChain::from_proof_parent(' "$core/dsm/src" "$core/dsm_sdk/src" dsm_storage_node/src 2>/dev/null | sort)
-parent_callers=${parent_callers%$'\n'}
-if [[ "$parent_callers" != "$expected_memo" ]]; then
-  echo "[FAIL] VaultChain::from_proof_parent must be called only from $expected_memo"
-  echo "       production callers found: ${parent_callers:-none}"
+  grep -q 'VaultChain::from_proven_parent(' <<<"$prod" && pp_callers="$pp_callers$f"$'\n'
+done < <(grep -rln 'VaultChain::from_proven_parent(' "$core/dsm/src" "$core/dsm_sdk/src" dsm_storage_node/src 2>/dev/null | sort)
+pp_callers=${pp_callers%$'\n'}
+if [[ -n "$pp_callers" && "$pp_callers" != "$expected_memo" ]]; then
+  echo "[FAIL] VaultChain::from_proven_parent must be called only from $expected_memo"
+  echo "       production callers found: $pp_callers"
   exit 1
 fi
-echo "  ✓ one verification builds a proven head; one chain walk starts from it"
+if grep -rnE 'fn (last_link|standing_start|extend_chain|next_generation|chain_from|proven_at_root)\(|HEADER_LAST|made_at' "$core/dsm/src/sofi/resolve.rs"; then
+  echo "[FAIL] the resolver walks a vault's history: a chain comes from one proof in hand"
+  exit 1
+fi
+echo "  ✓ one verification builds a proven head; a chain comes from one proof in hand, never from history"
 
 echo "✓ raw envelope -> verified claim -> registered root: every arrow is opaque"

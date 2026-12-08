@@ -21,9 +21,8 @@ use crate::sdk::final_reads::PassedOver;
 use crate::sdk::storage_node_sdk::{IndexRead, SetClient};
 use crate::sdk::storage_set::StorageSet;
 
-/// Put an immutable object for `set` (§5 rule 7). Returns its
-/// address and how many members took it; whether it is `Stored` is read back
-/// ([`read_stored_bytes`]), never inferred from this count.
+/// Put an immutable object for `set` (§5 rule 7). Returns its address and
+/// how many members took it, as their answers say.
 pub(crate) async fn put_immutable(
     set: &StorageSet,
     namespace: TaggedHashDomain<'_>,
@@ -88,10 +87,12 @@ pub(crate) async fn read_stored_bytes(
     })
 }
 
-/// A writer's read-back of an object it put for `set`: the bytes `Stored`
-/// holds for at its address, read from the members. When they are not exactly
-/// `payload`, the writer puts it at every member itself, relying on no
-/// member's copying, and reads again (§5 rule 7, §21).
+/// A writer's read-back of an object it put for `set`, for the publishers
+/// outside a trade (authored objects, artifact republish, token terms): the
+/// bytes `Stored` holds for at its address, read from the members. When they
+/// are not exactly `payload`, the writer puts it at every member itself,
+/// relying on no member's copying, and reads again (§5 rule 7, §21). A trade publishes without it (SoFi Amendment
+/// S42).
 pub(crate) async fn read_back_or_repair(
     set: &StorageSet,
     namespace: TaggedHashDomain<'_>,
@@ -102,9 +103,7 @@ pub(crate) async fn read_back_or_repair(
     if first.as_deref() == Some(payload) {
         return Ok(first);
     }
-    let took = SetClient::new(set)?
-        .put_immutable_at_every_member(namespace, payload)
-        .await;
+    let took = SetClient::new(set)?.put_immutable(namespace, payload).await;
     log::debug!(
         "immutable put: short of Stored, repaired at {took}/{} members",
         set.len()
@@ -116,7 +115,7 @@ pub(crate) async fn read_back_or_repair(
 /// read them `Stored`, which never changes what they are (§5: an address is
 /// its bytes, and there is no overwrite path), and read from the members
 /// otherwise. Bytes not `Stored` are not kept, and are read again when asked
-/// for. A publisher reading its own object back does not use this.
+/// for.
 pub(crate) async fn read_stored_bytes_kept(
     set: &StorageSet,
     addr: &[u8; 32],
@@ -335,6 +334,27 @@ pub async fn resolve_locator<T>(
     budget: usize,
     recognize: impl Fn(&[u8]) -> Option<([u8; 32], T)>,
 ) -> Result<Resolved<T>, DsmError> {
+    // The object under an identity locator is the first candidate, in
+    // examination order, whose `Stored` bytes recognize to the locator.
+    // What earlier scans kept is examined first, and anything appended
+    // since comes after it: when the kept candidates already hold that
+    // object, a read of the index could only add candidates behind it, so
+    // the index is not read again.
+    let at = (set.id(), index_namespace.to_vec(), *locator);
+    if let Some(passed) = crate::sdk::final_reads::passed_over(&at) {
+        if !passed.kept.is_empty() {
+            let judged = judged_candidates(set, &passed.kept, budget).await?;
+            if let Resolved::Kept(object) = dsm::sofi::storage::keep_verifying(
+                locator,
+                &judged,
+                dsm::sofi::storage::Coverage::Partial,
+                budget,
+                &recognize,
+            ) {
+                return Ok(Resolved::Kept(object));
+            }
+        }
+    }
     let read = read_locator(set, index_namespace, locator, budget).await?;
     let IndexCandidates::Candidates { addrs, coverage } = &read.candidates else {
         return Ok(Resolved::Unavailable);
@@ -443,6 +463,75 @@ mod tests {
             asked_for(&fleet, &addr) >= 3,
             "a publisher's read-back asks the members"
         );
+    }
+
+    /// The put answers are what `Stored` needs (SoFi Amendment S42; owner,
+    /// 2026-12-07: "Restore parallel immutable object publication and test
+    /// whether the acknowledgments satisfy the required storage
+    /// guarantees."). Every member is put at once. Three members taking it is
+    /// three members holding it: a reader that reads it cold finds it
+    /// `Stored`. Two taking it is short, and the reader finds it unavailable.
+    /// A member whose acknowledgement is untrue counts toward the writer's
+    /// three, and the reader then finds the object unavailable: the cost is
+    /// availability, and no reader accepts bytes that are not `Stored`. A
+    /// read-back would not change that: a member can drop an object after
+    /// any read-back. A member whose own store drops a write unseen does not
+    /// answer that it took it: it reads its row back before it answers.
+    /// MUTATION CONTROL: counting a member that refused (`put_at` adding
+    /// every answer) turns the first assertion red, 5 where 3 took it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn three_acknowledgements_are_three_members_holding_the_object() {
+        let fleet = Fleet::start();
+        crate::sdk::final_reads::forget_everything();
+        let set = canonical_set(NETWORK).expect("the pinned set");
+        let ids: Vec<String> = fleet
+            .nodes()
+            .nodes
+            .iter()
+            .map(|node| node.member_id.clone())
+            .collect();
+        assert_eq!(ids.len(), 5, "the pinned set has five members");
+
+        // Two members' stores fail: three take it, and three hold it.
+        fleet.nodes().refuse_object_writes(&ids[..2]).await;
+        let three = b"an object three members take".to_vec();
+        let (addr, took) = put_immutable(&set, NAMESPACE, &three)
+            .await
+            .expect("the put");
+        assert_eq!(took, 3, "three members took it, as their answers say");
+        assert_eq!(
+            read_stored_bytes(&set, &addr).await.expect("read"),
+            Some(three),
+            "a cold reader finds it Stored"
+        );
+
+        // Three fail: two take it, and it is not Stored for anyone.
+        fleet.nodes().refuse_object_writes(&ids[..3]).await;
+        let two = b"an object two members take".to_vec();
+        let (addr, took) = put_immutable(&set, NAMESPACE, &two).await.expect("the put");
+        assert_eq!(took, 2, "two members took it");
+        assert_eq!(read_stored_bytes(&set, &addr).await.expect("read"), None);
+        fleet.nodes().accept_object_writes(&ids).await;
+
+        // A member whose store drops a write unseen answers that it did not
+        // take it: the member reads its own row back before it answers.
+        // Two members whose answers are untrue are two that took the object
+        // and lost it afterwards. With one refusing, four answers say taken,
+        // two members hold it, and no reader finds it Stored.
+        fleet.nodes().refuse_object_writes(&ids[2..3]).await;
+        let lied = b"an object two members claim untruly".to_vec();
+        let (addr, took) = put_immutable(&set, NAMESPACE, &lied)
+            .await
+            .expect("the put");
+        assert_eq!(took, 4, "four members answered that they took it");
+        fleet.nodes().lose_object(&ids[..2], &lied).await;
+        assert_eq!(
+            read_stored_bytes(&set, &addr).await.expect("read"),
+            None,
+            "the reader accepts nothing short of Stored"
+        );
+        fleet.nodes().accept_object_writes(&ids).await;
     }
 
     /// Readers that ask for one object together ask the members once between
@@ -820,12 +909,14 @@ mod tests {
         assert_eq!(holders(&set, &at).await, vec![3]);
     }
 
-    /// A set-mate that does not take its copy is found without the object
-    /// when the writer asks, and the writer's own put there is taken: every
-    /// member holds it. On the storage node's own code, on Postgres.
+    /// SoFi Amendment S43: the writer puts at every member once, each put
+    /// marked as a copy. A set-mate that refuses its one put is not asked
+    /// again, and no member copies to it: the put counts the four members
+    /// that took the object, and they are exactly the members that hold it.
+    /// A cold read finds it. On the storage node's own code, on Postgres.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[serial_test::serial]
-    async fn a_copy_a_set_mate_did_not_take_is_put_there_by_the_writer() {
+    async fn a_copy_a_set_mate_did_not_take_is_counted_out_and_not_put_again() {
         let fleet = Fleet::start();
         crate::sdk::final_reads::forget_everything();
         let set = canonical_set(NETWORK).expect("the pinned set");
@@ -838,10 +929,16 @@ mod tests {
             .await
             .expect("the put");
         fleet.nodes().accept_object_writes(&[member]).await;
-        assert_eq!(took as usize, set.len(), "every member took it");
+        assert_eq!(took as usize, set.len() - 1, "four members took it");
         assert_eq!(
             holders(&set, &addr).await,
-            (0..set.len()).collect::<Vec<_>>()
+            (0..set.len()).filter(|i| *i != missed).collect::<Vec<_>>(),
+            "the members that took it hold it, and only they"
+        );
+        crate::sdk::final_reads::forget_everything();
+        assert_eq!(
+            read_stored_bytes(&set, &addr).await.expect("the read"),
+            Some(payload)
         );
     }
 

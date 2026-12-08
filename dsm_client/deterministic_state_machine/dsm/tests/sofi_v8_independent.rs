@@ -511,10 +511,6 @@ fn derivations_match_the_independent_hasher_and_the_frozen_golden_digests() {
         cf(&pid),
         "P463KWR66VB4KQNWNS9X95G04813QBKHPY3G5YQHX756S276DJXG"
     );
-    assert_eq!(
-        d::precommit_signing_digest(&p),
-        indep::h("DSM/sofi/trader-precommit-sign/v1", &[&p.encode()])
-    );
 
     let f = conforming_fulfillment(&p);
     let fid = d::fulfillment_id(&f);
@@ -1075,8 +1071,9 @@ fn bounds_are_the_ruled_values() {
 /// envelope(class, schema) ‖ body_class ‖ len(body) ‖ body ‖ alg ‖ len(sig) ‖ sig.
 ///
 /// The vector also pins the property the envelope exists to NOT have: the
-/// object's identity is `precommit_id` over the BODY, so these envelope bytes
-/// appear nowhere in it.
+/// object's identity is `fulfillment_id` over the BODY, so these envelope
+/// bytes appear nowhere in it. The body is an `F`: since SoFi Amendment S40
+/// `P` is published bare and no envelope carries one.
 #[test]
 fn the_signed_envelope_matches_the_independent_encoder() {
     use dsm::ccb::class;
@@ -1103,11 +1100,24 @@ fn the_signed_envelope_matches_the_independent_encoder() {
         &[0x33; 64],
     )
     .expect("a well-formed precommit body");
-    let body_bytes = body.encode();
+    let fulfillment = dsm::sofi::wire::TraderFulfillmentBody::new(
+        dsm::sofi::derive::precommit_id(&body),
+        vec![[0x57; 32]],
+        vec![dsm::sofi::wire::AttemptEntry {
+            vault_id: [0xC1; 32],
+            attempt: 0,
+        }],
+        6,
+        dsm::ccb::sigalg::SPHINCS_PLUS_SPX256F,
+        &[0x33; 64],
+        [0x2A; 32],
+    )
+    .expect("a well-formed fulfillment body");
+    let body_bytes = fulfillment.encode();
     let signature = vec![0x44u8; 49_856];
 
     let produced = dsm::sofi::wire::SignedSofiObject::new(
-        class::SOFI_TRADER_PRECOMMIT_BODY,
+        class::SOFI_TRADER_FULFILLMENT_BODY,
         &body_bytes,
         dsm::ccb::sigalg::SPHINCS_PLUS_SPX256F,
         &signature,
@@ -1117,7 +1127,7 @@ fn the_signed_envelope_matches_the_independent_encoder() {
 
     let expected = [
         indep::env(class::SOFI_SIGNED_OBJECT),
-        indep::u16be(class::SOFI_TRADER_PRECOMMIT_BODY),
+        indep::u16be(class::SOFI_TRADER_FULFILLMENT_BODY),
         indep::u32be(body_bytes.len() as u32),
         body_bytes.clone(),
         indep::u16be(dsm::ccb::sigalg::SPHINCS_PLUS_SPX256F),
@@ -1128,11 +1138,11 @@ fn the_signed_envelope_matches_the_independent_encoder() {
     assert_eq!(produced, expected, "the envelope layout is frozen here");
 
     // IDENTITY IS THE BODY. The envelope bytes are not in it.
-    let id = dsm::sofi::derive::precommit_id(&body);
+    let id = dsm::sofi::derive::fulfillment_id(&fulfillment);
     assert_eq!(
         id,
-        dsm::sofi::derive::precommit_id(
-            &dsm::sofi::wire::TraderPrecommitBody::decode(&body_bytes).unwrap()
+        dsm::sofi::derive::fulfillment_id(
+            &dsm::sofi::wire::TraderFulfillmentBody::decode(&body_bytes).unwrap()
         )
     );
     assert!(

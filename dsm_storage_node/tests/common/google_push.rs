@@ -4,8 +4,9 @@
 //! client certificate from the CA it trusts), the service account's access
 //! token, and Firebase's `messages:send`. Each checks what Google checks of
 //! the node's request — the certificate chain in the subject token is the one
-//! the connection presented, each bearer token is the one handed out — and
-//! keeps every push it takes. The node reaches it through its own outbound
+//! the connection presented, each bearer token is one it handed out — and
+//! keeps every push it takes. Like Google, it takes every token it handed
+//! out, not only the newest: each node that shares it holds its own. The node reaches it through its own outbound
 //! client, configured as an operator configures it ([`GooglePush::config`]),
 //! with the endpoints and the CA pointed here.
 //!
@@ -43,8 +44,10 @@ pub(super) struct Seen {
     /// The DER of the client certificate the node was issued.
     leaf: Vec<u8>,
     pub(super) exchanges: Mutex<u32>,
-    federated: Mutex<Option<String>>,
-    pub(super) access: Mutex<Option<String>>,
+    /// Every federated token handed out.
+    federated: Mutex<HashSet<String>>,
+    /// Every access token handed out, in order.
+    pub(super) access: Mutex<Vec<String>>,
     /// Access tokens Firebase now refuses (`401`).
     pub(super) refused: Mutex<HashSet<String>>,
     /// Push tokens that are no app's (`404`).
@@ -183,8 +186,8 @@ impl GooglePush {
         let seen = Arc::new(Seen {
             leaf,
             exchanges: Mutex::new(0),
-            federated: Mutex::new(None),
-            access: Mutex::new(None),
+            federated: Mutex::new(HashSet::new()),
+            access: Mutex::new(Vec::new()),
             refused: Mutex::new(HashSet::new()),
             gone: Mutex::new(HashSet::new()),
             pushes: Mutex::new(Vec::new()),
@@ -412,7 +415,7 @@ async fn token_exchange(
         *exchanges
     };
     let federated = format!("federated-{exchanges}");
-    *held(&seen.federated) = Some(federated.clone());
+    held(&seen.federated).insert(federated.clone());
     json(
         StatusCode::OK,
         StsAnswer {
@@ -425,7 +428,7 @@ async fn token_exchange(
 }
 
 /// `POST /v1/projects/-/serviceAccounts/{account}:generateAccessToken`: the
-/// service account's access token, for the federated token last handed out.
+/// service account's access token, for a federated token handed out.
 async fn service_account_token(
     State(seen): State<Arc<Seen>>,
     Path(call): Path<String>,
@@ -435,8 +438,8 @@ async fn service_account_token(
     if call != format!("{SERVICE_ACCOUNT}:generateAccessToken") {
         return refused(StatusCode::NOT_FOUND, "no such service account call");
     }
-    let federated = held(&seen.federated).clone();
-    if federated.is_none() || bearer(&headers) != federated {
+    let handed_out = bearer(&headers).is_some_and(|token| held(&seen.federated).contains(&token));
+    if !handed_out {
         return refused(
             StatusCode::UNAUTHORIZED,
             "not the federated token handed out",
@@ -452,7 +455,7 @@ async fn service_account_token(
         _ => return refused(StatusCode::BAD_REQUEST, "not the cloud-platform scope"),
     }
     let access = format!("access-{}", held(&seen.exchanges));
-    *held(&seen.access) = Some(access.clone());
+    held(&seen.access).push(access.clone());
     json(
         StatusCode::OK,
         IamAnswer {
@@ -462,8 +465,8 @@ async fn service_account_token(
     )
 }
 
-/// `POST /v1/projects/{project}/messages:send`: one push, taken under the
-/// access token last handed out unless it is refused now.
+/// `POST /v1/projects/{project}/messages:send`: one push, taken under an
+/// access token handed out unless it is refused now.
 async fn messages_send(
     State(seen): State<Arc<Seen>>,
     Path((project, call)): Path<(String, String)>,
@@ -473,14 +476,10 @@ async fn messages_send(
     if project != PROJECT || call != "messages:send" {
         return refused(StatusCode::NOT_FOUND, "no such project call");
     }
-    let access = held(&seen.access).clone();
-    let presented = bearer(&headers);
-    if access.is_none()
-        || presented != access
-        || presented
-            .as_ref()
-            .is_some_and(|token| held(&seen.refused).contains(token))
-    {
+    let live = bearer(&headers).is_some_and(|token| {
+        held(&seen.access).contains(&token) && !held(&seen.refused).contains(&token)
+    });
+    if !live {
         return refused(StatusCode::UNAUTHORIZED, "not a live access token");
     }
     let Ok(request) = serde_json::from_slice::<serde_json::Value>(&body) else {

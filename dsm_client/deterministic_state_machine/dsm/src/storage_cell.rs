@@ -646,6 +646,75 @@ mod tests {
         assert!(proof.verifies(&c, &ns, &keys[17]));
     }
 
+    /// The vector the proof program's fact opening is tested against
+    /// (`research/leanvm/crates/vault_step/src/fact.rs`): the second entry of
+    /// one cell, committed beside two other cells under one ByteCommit. The
+    /// program must reach these bytes from the same inputs, so a hash it
+    /// computes differently from this module fails there.
+    #[test]
+    fn the_fact_opening_vector_is_pinned() {
+        fn bytes(first: u8, count: usize) -> Vec<u8> {
+            std::iter::successors(Some(first), |b| Some(b.wrapping_mul(7).wrapping_add(13)))
+                .take(count)
+                .collect()
+        }
+        fn hex(b: &[u8]) -> String {
+            b.iter().map(|x| format!("{x:02x}")).collect()
+        }
+        let ns = b"DSM/example-ns".to_vec();
+        let key: [u8; 32] = bytes(0x40, 32).try_into().expect("32 bytes");
+        let entry = bytes(5, 390);
+        let run = replay(&ns, &key, &[bytes(1, 120), entry.clone()]);
+        let (index, running_hash) = run[1];
+        let (key_b, key_c) = ([0x11u8; 32], [0xE2u8; 32]);
+        let (run_b, run_c) = ([0x33u8; 32], [0x44u8; 32]);
+        let tree = cell_tree([
+            (ns.as_slice(), &key, index, &running_hash),
+            (ns.as_slice(), &key_b, 1, &run_b),
+            (ns.as_slice(), &key_c, 9, &run_c),
+        ]);
+        let c = ByteCommit {
+            member_id: b"dsm-node-1".to_vec(),
+            cycle_index: 5,
+            smt_root: *tree.root(),
+            bytes_used: 123_456,
+            parent_digest: [0x77; 32],
+        };
+        let proof =
+            CellCommitProof::from_tree(&tree, &ns, &key, index, running_hash).expect("proof");
+        assert!(proof.verifies(&c, &ns, &key));
+        let mut path = blake3::Hasher::new();
+        for sibling in &proof.smt_proof.siblings {
+            path.update(sibling);
+        }
+        let got = [
+            ("entry digest", hex(&entry_digest(&entry))),
+            ("running hash before", hex(&run[0].1)),
+            ("running hash", hex(&running_hash)),
+            ("leaf key", hex(&leaf_key(&ns, &key))),
+            ("leaf value", hex(&leaf_value(index, &running_hash))),
+            ("root", hex(tree.root())),
+            ("bytecommit digest", hex(&c.digest())),
+            (
+                "siblings, hashed in path order",
+                hex(path.finalize().as_bytes()),
+            ),
+        ];
+        let pinned = [
+            "36f82fa1a5e16f7aafae6430037851246005b75c63c81854c26a5b06a4c1a457",
+            "c5b4a278a493d6da9fdb9f4303c8f3fa086e0923b6e5823cc519670a68a80f39",
+            "d78ea0d5b2a74fee295d629da5b462fff837f295cc37aa9f694285dd6deb1025",
+            "37ab48782ee3a660f4da4b387f0e2d74509db4bbe9d8046c45faf59ddb5b293c",
+            "5f5d4056aa7d770eb8cd6bd8cf418b76b399c6948c9a559907a8050fa4f882d8",
+            "e3547a4c20d7d7e89f28418835fb53d2e978225bebac9d52eb09697fe455ab7c",
+            "4d81ebe1ac6b4a52bf519f8f697df02e2187cfa2004cc0300715e27d3b2e22b5",
+            "14a82ea1b36ca60074adb57f53c98a2a38b1e4bdda8027f1ff554167687925ee",
+        ];
+        for ((what, value), want) in got.iter().zip(pinned) {
+            assert_eq!(value, want, "{what}");
+        }
+    }
+
     #[test]
     fn an_empty_member_id_or_cycle_zero_is_refused() {
         let mut p = commit(b"m", 1, [0u8; 32], [0u8; 32]).to_proto();

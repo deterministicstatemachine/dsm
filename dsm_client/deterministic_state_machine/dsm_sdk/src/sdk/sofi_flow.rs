@@ -52,8 +52,8 @@ use crate::sdk::economic_admission_flow::{
 };
 use crate::sdk::economic_registers::{resolve_peer, LiveRegisterResolver};
 use crate::sdk::sofi_advance::{
-    complete_pending_fulfillment, fulfill, own_closure_objects, own_parent_claim,
-    resolve_pending_position, Advanced, Completion, FulfillRequest,
+    complete_fulfillment, complete_pending_fulfillment, fulfill, own_closure_objects,
+    own_parent_claim, resolve_pending_position, Advanced, Completion, FulfillRequest,
 };
 use crate::sdk::sofi_reads::{
     local_leaves_of_validated, verifier_error, KeptReadings, LiveSofiReads, VerifierContext,
@@ -319,6 +319,26 @@ pub(crate) async fn create_vault_carrying(
     let (genesis, device_id) = identity(core)?;
     let validated = validated_root_or_activate(core)?;
     let create_position = next_position(validated.economic_position()).map_err(refuse)?;
+    // A creation the device cannot fund is refused before anything is
+    // published: a genesis put under the vault's locator stays there, and a
+    // creation refused at its debit left one behind beside the genesis of
+    // the retry that followed (beta, 2026-12-04).
+    let head = core
+        .device_head()
+        .ok_or_else(|| refuse("this device has no head to fund a vault from"))?;
+    for (token, reserve) in [
+        (&intent.token_a_policy_commit, intent.reserve_a),
+        (&intent.token_b_policy_commit, intent.reserve_b),
+    ] {
+        let held = head.balance(token);
+        if held < reserve {
+            return Err(refuse(format!(
+                "the vault's reserve of {reserve} of token {} is more than the {held} this \
+                 device holds",
+                crate::util::text_id::encode_base32_crockford(token)
+            )));
+        }
+    }
 
     let pair = MarketPolicy::beta_constant_product(
         intent.token_a_policy_commit,
@@ -687,91 +707,6 @@ async fn vault_terms(set: &StorageSet, state: &VaultStateLeaf) -> Result<VaultTe
     VaultTerms::resolve(&evidence, state).map_err(|refusal| refuse(format!("{refusal:?}")))
 }
 
-/// Publish this device's trades' proof records before an operation that
-/// waits for them (SoFi Amendment S36): those this process is proving, then
-/// those still owed, an earlier process's included.
-async fn publish_owed(core: &CoreSDK, set: &StorageSet) -> Result<(), DsmError> {
-    crate::sdk::vault_proof_io::settled().await?;
-    prove_owed(core, set).await?;
-    crate::sdk::vault_proof_io::settled().await
-}
-
-/// [`publish_owed`], and refuse while one is still owed: what a trade, a
-/// close or a release does before anything is written (SoFi Amendment S36).
-pub(crate) async fn wait_for_owed(core: &CoreSDK, set: &StorageSet) -> Result<(), DsmError> {
-    publish_owed(core, set).await?;
-    refuse_while_owed()
-}
-
-/// Refuse while a record of this device's earlier trade is owed (SoFi
-/// Amendment S36).
-fn refuse_while_owed() -> Result<(), DsmError> {
-    match crate::sdk::vault_proof_io::owed()?.first() {
-        Some((vault_id, generation)) => Err(refuse(format!(
-            "the record of this device's trade at generation {generation} of vault {} is not \
-             published yet; its next trade waits for it (SoFi Amendment S36)",
-            crate::util::text_id::encode_base32_crockford(vault_id)
-        ))),
-        None => Ok(()),
-    }
-}
-
-/// Start again the proof of every record this device owes (SoFi Amendment
-/// S36, "Who proves"): its own trades whose records it has not seen
-/// published, the process that made them having ended first. Each such vault
-/// is walked from its newest record; the walk establishes the owed
-/// generations again, and this device's own are proven
-/// ([`crate::sdk::vault_proof_io::established`]). A walk that fails fails
-/// the operation, as a walk of the trade's own vaults does; one that stops
-/// short of the head is said, and its vault stays owed, which refuses the
-/// trade.
-async fn prove_owed(core: &CoreSDK, set: &StorageSet) -> Result<(), DsmError> {
-    let owed = crate::sdk::vault_proof_io::owed()?;
-    if owed.is_empty() {
-        return Ok(());
-    }
-    let accepted = &AcceptedGeneses::default();
-    let standing = standing(core)?;
-    let ctx = standing.context(set, accepted)?;
-    let verifier = ctx.verifier();
-    for (vault_id, generation) in owed {
-        // Published already (by this device before it stopped, or by the
-        // vault's next trader): nothing more is owed or proven. A walk would
-        // start at that record and establish nothing below it.
-        let genesis = match tokio::task::block_in_place(|| verifier.vault_genesis(&vault_id))
-            .map_err(verifier_error)?
-        {
-            dsm::sofi::resolve::VaultGenesis::Accepted(genesis) => *genesis,
-            // It stays owed, and a trade is refused for it.
-            other => {
-                log::warn!(
-                    "[vault proof] the record owed at generation {generation} of vault {}: its genesis is not accepted: {other:?}",
-                    crate::util::text_id::encode_base32_crockford(&vault_id)
-                );
-                continue;
-            }
-        };
-        if let Some(published) =
-            crate::sdk::vault_proof_io::published_owed(set, &genesis, generation).await?
-        {
-            log::info!(
-                "[vault proof] the record owed at generation {published} of vault {} is published already",
-                crate::util::text_id::encode_base32_crockford(&vault_id)
-            );
-            continue;
-        }
-        let chain =
-            tokio::task::block_in_place(|| verifier.chain(&vault_id)).map_err(verifier_error)?;
-        if let Some(why) = chain.not_complete() {
-            log::warn!(
-                "[vault proof] the record owed at generation {generation} of vault {}: the walk stopped short: {why}",
-                crate::util::text_id::encode_base32_crockford(&vault_id)
-            );
-        }
-    }
-    Ok(())
-}
-
 /// `vault_id` at its head, witnessed there: its newest proof record, Core
 /// verified, and the consumption that record's trade made, judged from its
 /// parent, with any generation after it (owner ruling 2026-11-22).
@@ -814,19 +749,26 @@ async fn chains_at_once(
     verifier: &Verifier<'_, LiveSofiReads<'_>>,
     vault_ids: &[D32],
 ) -> Vec<Result<VaultChain, DsmError>> {
+    at_once(vault_ids, |vault_id| {
+        verifier.chain(vault_id).map_err(verifier_error)
+    })
+}
+
+/// `call` on each of `items` at once, in the order given: each on a thread
+/// of its own, for calls that block on their reads, so each read blocks only
+/// its own item. A call that panicked panics here, as it would have in line.
+fn at_once<T: Sync, R: Send>(items: &[T], call: impl Fn(&T) -> R + Sync) -> Vec<R> {
     tokio::task::block_in_place(|| {
         std::thread::scope(|scope| {
-            let walks: Vec<_> = vault_ids
+            let call = &call;
+            let calls: Vec<_> = items
                 .iter()
-                .map(|vault_id| {
-                    scope.spawn(move || verifier.chain(vault_id).map_err(verifier_error))
-                })
+                .map(|item| scope.spawn(move || call(item)))
                 .collect();
-            // A walk that panicked panics here, as it would have in line.
-            walks
+            calls
                 .into_iter()
-                .map(|walk| match walk.join() {
-                    Ok(chain) => chain,
+                .map(|call| match call.join() {
+                    Ok(answer) => answer,
                     Err(panic) => std::panic::resume_unwind(panic),
                 })
                 .collect()
@@ -1528,12 +1470,13 @@ impl Paired {
     }
 }
 
-/// A candidate vault as the first genesis published for it that names it
-/// states it, carried forward by its newest record that verifies back to that
-/// genesis's root: what a route search ranks its candidates by (SoFi
-/// Amendment S37). Nothing here is accepted, neither the genesis nor its
-/// owner. Never what a trade is priced at: the route the search takes is
-/// walked to its heads from its accepted genesis, and priced there.
+/// A candidate vault as a genesis published for it states it, carried
+/// forward by its newest record that verifies back to that genesis's root:
+/// what a route search ranks its candidates by (SoFi Amendment S37). Nothing
+/// here is accepted, neither the genesis nor its owner. Never what a trade
+/// is priced at: the route the search takes is walked to its heads from its
+/// accepted genesis, and priced there.
+#[derive(Clone)]
 struct Estimated {
     vault_id: D32,
     genesis_root: D32,
@@ -1561,56 +1504,145 @@ impl Estimated {
     }
 }
 
-/// `vault_id` as the first genesis published for it that names it states:
-/// one locator scan and its terms' objects; no record, no walk, no head and
-/// no owner lineage.
-async fn published(
-    set: &StorageSet,
+/// The geneses `vault_id` starts from, in the order the index names them.
+/// One this device accepted and kept is the vault's one genesis (SoFi
+/// Amendment S43), stood on with no scan, as every verifier stands on it.
+/// Otherwise each genesis published under its locator that names it: one
+/// scan, no walk and no owner lineage. Anyone may publish under a vault's
+/// locator, and a creation refused after its genesis was published leaves
+/// that genesis there, so none is taken for the vault's start by its place
+/// in the index ([`estimated`]).
+fn published_geneses(
     verifier: &Verifier<'_, LiveSofiReads<'_>>,
     vault_id: &D32,
-) -> Result<Estimated, DsmError> {
-    let found =
-        match tokio::task::block_in_place(|| verifier.reads.vault_genesis_candidates(vault_id)) {
-            Ok(Discovered::Complete(found) | Discovered::Partial(found)) => found,
-            Err(failure) => return Err(storage("vault genesis", failure)),
+) -> Result<Vec<dsm::sofi::wire::VaultGenesisPreimage>, DsmError> {
+    if verifier
+        .reads
+        .kept_genesis(vault_id)
+        .map_err(|failure| storage("vault genesis", failure))?
+        .is_some()
+    {
+        return match verifier.vault_genesis(vault_id).map_err(verifier_error)? {
+            VaultGenesis::Accepted(genesis) => Ok(vec![genesis.preimage().clone()]),
+            other => Err(refuse(format!("the genesis this device kept: {other:?}"))),
         };
-    let Some(preimage) = found
-        .iter()
-        .map(|(preimage, _)| preimage)
-        .find(|preimage| preimage.vault_id() == *vault_id)
-    else {
+    }
+    match verifier.reads.vault_genesis_candidates(vault_id) {
+        Ok(Discovered::Complete(found) | Discovered::Partial(found)) => Ok(found
+            .into_iter()
+            .map(|(preimage, _)| preimage)
+            .filter(|preimage| preimage.vault_id() == *vault_id)
+            .collect()),
+        Err(failure) => Err(storage("vault genesis", failure)),
+    }
+}
+
+/// `vault_id` as each of its `geneses` states it, one per root
+/// ([`published_geneses`]), with their terms' objects; no record, no walk
+/// and no head.
+async fn published(
+    set: &StorageSet,
+    vault_id: &D32,
+    geneses: Vec<dsm::sofi::wire::VaultGenesisPreimage>,
+) -> Result<Vec<Estimated>, DsmError> {
+    let mut starts: Vec<Estimated> = Vec::new();
+    for preimage in &geneses {
+        let genesis_root = dsm::sofi::lineage::genesis_root(vault_id, &preimage.state)
+            .map_err(|e| refuse(format!("the published genesis: {e:?}")))?;
+        if starts
+            .iter()
+            .any(|start| start.genesis_root == genesis_root)
+        {
+            continue;
+        }
+        let terms = vault_terms(set, &preimage.state).await?;
+        starts.push(Estimated {
+            vault_id: *vault_id,
+            genesis_root,
+            state: preimage.state.clone(),
+            terms,
+        });
+    }
+    if starts.is_empty() {
         return Err(storage(
             "vault genesis",
             "no published genesis names this vault",
         ));
-    };
-    let genesis_root = dsm::sofi::lineage::genesis_root(vault_id, &preimage.state)
-        .map_err(|e| refuse(format!("the published genesis: {e:?}")))?;
-    let terms = vault_terms(set, &preimage.state).await?;
-    Ok(Estimated {
-        vault_id: *vault_id,
-        genesis_root,
-        state: preimage.state.clone(),
-        terms,
-    })
+    }
+    Ok(starts)
 }
 
-/// `genesis` carried forward to its vault's newest record that verifies back
-/// to its root: one record lookup and one proof check. Where no record
-/// verifies, the vault is ranked as its genesis states it.
-async fn estimated(set: &StorageSet, genesis: Estimated) -> Result<Estimated, DsmError> {
-    let Some(head) =
-        crate::sdk::vault_proof_io::newest_proven(set, &genesis.vault_id, &genesis.genesis_root)
-            .await?
-    else {
-        return Ok(genesis);
+/// The swap records at the header cell of each of a vault's `starts`, newest
+/// first: one read of each cell ([`estimated`]).
+fn newest_records(
+    verifier: &Verifier<'_, LiveSofiReads<'_>>,
+    starts: &[Estimated],
+) -> Result<Vec<dsm::sofi::vault_proof::CheckedRecord>, DsmError> {
+    let mut records = Vec::new();
+    for start in starts {
+        records.extend(
+            verifier
+                .header_records(&start.vault_id, &start.genesis_root)
+                .map_err(verifier_error)?,
+        );
+    }
+    Ok(records)
+}
+
+/// The vault carried forward to the newest swap at its header cell whose
+/// record starts at the root of one of its published `starts`: one read of
+/// that cell (SoFi Amendment S36). A vault with no swap there has never
+/// traded and is ranked as its one start states it. One whose swaps start at
+/// none of its starts, or with several starts and no swap to decide between
+/// them, is not ranked, and the search names it.
+async fn estimated(
+    set: &StorageSet,
+    starts: Vec<Estimated>,
+    records: Vec<dsm::sofi::vault_proof::CheckedRecord>,
+) -> Result<Estimated, DsmError> {
+    let found = records
+        .iter()
+        .filter_map(|record| {
+            starts
+                .iter()
+                .find(|start| start.genesis_root == *record.chain_start())
+                .map(|start| (start, record))
+        })
+        .max_by_key(|(_, record)| record.header().generation);
+    let Some((genesis, record)) = found else {
+        if !records.is_empty() {
+            return Err(storage(
+                "vault proof",
+                format!(
+                    "swaps are at its header cell and none starts at any of its {} published \
+                     genesis(es)",
+                    starts.len()
+                ),
+            ));
+        }
+        if starts.len() > 1 {
+            return Err(storage(
+                "vault genesis",
+                format!(
+                    "{} geneses are published for it and no swap decides between them",
+                    starts.len()
+                ),
+            ));
+        }
+        return match starts.into_iter().next() {
+            Some(start) => Ok(start),
+            None => Err(storage(
+                "vault genesis",
+                "no published genesis names this vault",
+            )),
+        };
     };
-    let state = head.tree().state.clone();
+    let state = record.tree().state.clone();
     let terms = vault_terms(set, &state).await?;
     Ok(Estimated {
         state,
         terms,
-        ..genesis
+        ..genesis.clone()
     })
 }
 
@@ -1622,7 +1654,9 @@ fn token_candidates(
     verifier: &Verifier<'_, LiveSofiReads<'_>>,
     token: &D32,
 ) -> Result<Discovered<D32>, String> {
-    tokio::task::block_in_place(|| verifier.reads.vault_token_candidates(token))
+    verifier
+        .reads
+        .vault_token_candidates(token)
         .map_err(|failure| format!("{failure}"))
 }
 
@@ -1657,23 +1691,31 @@ pub async fn find_route(
     let mut unreached: Vec<String> = Vec::new();
     // Candidates from each token's index, none accepted: a vault is accepted
     // only when a route through it is tried (SoFi Amendment S37).
-    let indexed =
-        |token: &D32, search: &mut Search, unreached: &mut Vec<String>| match token_candidates(
-            &verifier, token,
-        ) {
-            Ok(Discovered::Complete(found)) => found,
-            Ok(Discovered::Partial(found)) => {
-                *search = Search::Partial;
-                found
-            }
-            Err(why) => {
-                unreached.push(format!("the vault token index: {why}"));
-                *search = Search::Partial;
-                Vec::new()
-            }
-        };
-    let firsts = indexed(&token_in, &mut search, &mut unreached);
-    let seconds = indexed(&token_out, &mut search, &mut unreached);
+    let indexed = |scan: Result<Discovered<D32>, String>,
+                   search: &mut Search,
+                   unreached: &mut Vec<String>| match scan {
+        Ok(Discovered::Complete(found)) => found,
+        Ok(Discovered::Partial(found)) => {
+            *search = Search::Partial;
+            found
+        }
+        Err(why) => {
+            unreached.push(format!("the vault token index: {why}"));
+            *search = Search::Partial;
+            Vec::new()
+        }
+    };
+    // The two indexes are scanned at once: neither needs the other.
+    let mut scans = at_once(&[token_in, token_out], |token| {
+        token_candidates(&verifier, token)
+    })
+    .into_iter();
+    let mut next_scan = || match scans.next() {
+        Some(scan) => scan,
+        None => Err("the scan was not made".to_string()),
+    };
+    let firsts = indexed(next_scan(), &mut search, &mut unreached);
+    let seconds = indexed(next_scan(), &mut search, &mut unreached);
     let mut unique: Vec<D32> = Vec::with_capacity(firsts.len() + seconds.len());
     for vault_id in firsts.iter().chain(&seconds) {
         if !unique.contains(vault_id) {
@@ -1682,13 +1724,15 @@ pub async fn find_route(
     }
     // Each candidate's tokens, from the genesis published for it; then only
     // the vaults a route can use are ranked by their records.
+    let found = at_once(&unique, |vault_id| published_geneses(&verifier, vault_id));
     let geneses = futures::future::join_all(
         unique
             .iter()
-            .map(|vault_id| published(set, &verifier, vault_id)),
+            .zip(found)
+            .map(|(vault_id, found)| async move { published(set, vault_id, found?).await }),
     )
     .await;
-    let mut kept: BTreeMap<D32, Estimated> = BTreeMap::new();
+    let mut kept: BTreeMap<D32, Vec<Estimated>> = BTreeMap::new();
     for (vault_id, genesis) in unique.iter().zip(geneses) {
         match genesis {
             Ok(genesis) => {
@@ -1706,7 +1750,12 @@ pub async fn find_route(
     }
     let paired = |ids: &[D32]| -> Vec<Paired> {
         ids.iter()
-            .filter_map(|id| kept.get(id).and_then(Estimated::paired))
+            .flat_map(|id| {
+                kept.get(id)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Estimated::paired)
+            })
             .collect()
     };
     let walked = route_legs(&paired(&firsts), &paired(&seconds), &token_in, &token_out);
@@ -1716,10 +1765,16 @@ pub async fn find_route(
             unique.push(*vault_id);
         }
     }
+    let chosen: Vec<Vec<Estimated>> = unique
+        .iter()
+        .filter_map(|vault_id| kept.remove(vault_id))
+        .collect();
+    let records = at_once(&chosen, |starts| newest_records(&verifier, starts));
     let estimates = futures::future::join_all(
-        unique
-            .iter()
-            .filter_map(|vault_id| kept.remove(vault_id).map(|genesis| estimated(set, genesis))),
+        chosen
+            .into_iter()
+            .zip(records)
+            .map(|(starts, records)| async move { estimated(set, starts, records?).await }),
     )
     .await;
     let mut unread = |vault_id: &D32, why: &DsmError, search: &mut Search| {
@@ -1812,8 +1867,14 @@ pub async fn find_route(
         // partial; one refused, or never published, is no vault, whatever
         // was published under the index for it.
         let mut needed: Vec<D32> = Vec::new();
-        for vault_id in ids.iter().filter(|id| tried.insert(**id)) {
-            match tokio::task::block_in_place(|| verifier.vault_genesis(vault_id)) {
+        let fresh: Vec<D32> = ids
+            .iter()
+            .filter(|id| tried.insert(**id))
+            .copied()
+            .collect();
+        let accepted = at_once(&fresh, |vault_id| verifier.vault_genesis(vault_id));
+        for (vault_id, genesis) in fresh.iter().zip(accepted) {
+            match genesis {
                 Ok(VaultGenesis::Accepted(..)) => needed.push(*vault_id),
                 Ok(VaultGenesis::OwnerUnresolved(why)) => {
                     unread(vault_id, &storage("vault genesis", why), &mut search)
@@ -1909,10 +1970,6 @@ pub struct OwnedVault {
 /// whose head is not established is an error: the list would not be the
 /// owner's vaults as they stand.
 pub async fn owned_vaults(core: &CoreSDK, set: &StorageSet) -> Result<Vec<OwnedVault>, DsmError> {
-    // This device's trades' proof records are published first, those an
-    // earlier process left owed too: a walk of the vaults starts at each
-    // one's newest record (SoFi Amendment S36).
-    publish_owed(core, set).await?;
     let accepted = &AcceptedGeneses::default();
     let standing = standing(core)?;
     let ctx = standing.context(set, accepted)?;
@@ -1949,20 +2006,22 @@ pub(crate) async fn own_setup_ref(
     device_id: &D32,
     vault_id: &D32,
 ) -> Result<D32, DsmError> {
+    // The setups this device published `Stored` with the vault are its own
+    // to name: the one it admitted is found among them without a scan.
+    let own = crate::sdk::sofi_publish::own_published(
+        dsm::common::domain_tags::TAG_DSM_SOFI_REL_INDEX.source_bytes(),
+        &derive::relationship_index_key(genesis, device_id, vault_id),
+        &dsm::sofi::publication::recognize_setup_by_relationship,
+    )?;
+    if let Some(setup_ref) = admitted_setup(&own)? {
+        return Ok(setup_ref);
+    }
     let (setups, complete) = match fetch_setup_for(set, genesis, device_id, vault_id).await? {
         Discovered::Complete(setups) => (setups, true),
         Discovered::Partial(setups) => (setups, false),
     };
-    for signed in setups {
-        let admitted_at = next_position(signed.body.position()).map_err(refuse)?;
-        if let Some(AdmittedEconomicPosition::SingleRoot { economic_root, .. }) =
-            economic_lineage::get_admitted_at(admitted_at)
-                .map_err(|e| storage("admitted history", e))?
-        {
-            if economic_root == *signed.body.setup_root() {
-                return Ok(derive::setup_ref(&signed.body));
-            }
-        }
+    if let Some(setup_ref) = admitted_setup(&setups)? {
+        return Ok(setup_ref);
     }
     // A setup the scan could not establish may be the one this device
     // admitted: only a complete scan says it is not published.
@@ -1976,6 +2035,24 @@ pub(crate) async fn own_setup_ref(
             "the relationship index scan did not establish every candidate",
         ))
     }
+}
+
+/// The reference of the setup among `setups` that this device admitted: the
+/// one whose root is the economic root its admitted history holds at the
+/// position after the setup's.
+fn admitted_setup(setups: &[Signed<SofiSetupBody>]) -> Result<Option<D32>, DsmError> {
+    for signed in setups {
+        let admitted_at = next_position(signed.body.position()).map_err(refuse)?;
+        if let Some(AdmittedEconomicPosition::SingleRoot { economic_root, .. }) =
+            economic_lineage::get_admitted_at(admitted_at)
+                .map_err(|e| storage("admitted history", e))?
+        {
+            if economic_root == *signed.body.setup_root() {
+                return Ok(Some(derive::setup_ref(&signed.body)));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// How many times a trade is planned again when the vault moves under its
@@ -1992,10 +2069,13 @@ enum Walked {
     /// found taken by another claim at its leader, or the exercise of an
     /// already decided pair was carried to its keys. The walk is run again.
     Registered,
-    /// The vault moved under the draft: its parent was consumed, or every
-    /// nearby key is held by an exercise still in flight. Nothing is
-    /// published; the trade re-plans at the vault's new head.
+    /// The vault moved under the draft: every nearby key is held by an
+    /// exercise still in flight. Nothing is published; the trade re-plans at
+    /// the vault's new head.
     Moved(String),
+    /// The parent was consumed at this attempt: the vault's head moved past
+    /// it, to the record the consuming exercise carries.
+    Consumed(u64),
 }
 
 /// The walk at `parent_root` of `vault_id` (§31 stage 6): its first
@@ -2027,11 +2107,7 @@ async fn walk_for_attempt(
                     .continue_walk(chains, walked, WALK_BUDGET)
                     .map_err(verifier_error)?
             }
-            WalkOutcome::Consumed { attempt } => {
-                return Ok(Walked::Moved(format!(
-                    "the vault's parent was consumed at attempt {attempt}: its head moved"
-                )))
-            }
+            WalkOutcome::Consumed { attempt } => return Ok(Walked::Consumed(attempt)),
             WalkOutcome::CounterExhausted { attempt } => {
                 return Err(refuse(format!(
                     "the attempt counter is exhausted at {attempt}"
@@ -2151,7 +2227,7 @@ fn pair_standing(
     exercise: &dsm::sofi::exercise::RecognizedExercise,
     attempt: u64,
 ) -> Result<Option<PairStanding>, DsmError> {
-    let (precommit, fulfillment) = (&exercise.precommit().body, &exercise.fulfillment().body);
+    let (precommit, fulfillment) = (exercise.precommit(), &exercise.fulfillment().body);
     let standing = match verifier
         .read_registration(
             precommit.genesis(),
@@ -2190,6 +2266,11 @@ async fn live_attempt(
         match walk_for_attempt(set, verifier, chains, vault_id, parent_root).await? {
             Walked::Live(attempt) => return Ok(Ok(attempt)),
             Walked::Moved(why) => return Ok(Err(why)),
+            Walked::Consumed(attempt) => {
+                return Ok(Err(format!(
+                    "the vault's parent was consumed at attempt {attempt}: its head moved"
+                )))
+            }
             Walked::Registered => {
                 chains.insert(*vault_id, verifier.chain(vault_id).map_err(verifier_error)?);
             }
@@ -2224,7 +2305,17 @@ pub(crate) async fn chain_past_withheld_pairs(
                     .ok_or_else(|| refuse("the vault's chain is not in hand"))
             }
             // The head the chain named was consumed while it was walked:
-            // the chain is walked again, from where it stands.
+            // the chain stands at the record the consuming exercise carries.
+            Walked::Consumed(attempt) => {
+                let past = match verifier
+                    .chain_past(vault_id, &head, attempt)
+                    .map_err(verifier_error)?
+                {
+                    Some(past) => past,
+                    None => verifier.chain(vault_id).map_err(verifier_error)?,
+                };
+                chains.insert(*vault_id, past);
+            }
             Walked::Moved(..) | Walked::Registered => {
                 chains.insert(*vault_id, verifier.chain(vault_id).map_err(verifier_error)?);
             }
@@ -2461,7 +2552,7 @@ pub(crate) async fn exercise_draft_at_head(
     let (position, parent) = (draft.precommit().position(), *draft.precommit().void_root());
     if let Some(prepared) = prepared_fulfillment(position, &parent)? {
         let id = derive::fulfillment_id(&prepared.fulfillment()?.body);
-        let outcome = finish_prepared(core, set, accepted, &prepared, turn).await?;
+        let outcome = finish_prepared(core, set, accepted, &prepared, None, turn).await?;
         return Err(refuse(format!(
             "this device prepared fulfillment {} against this parent before; it was completed \
              in this request's place ({outcome:?}), and this request was not carried out",
@@ -2469,9 +2560,11 @@ pub(crate) async fn exercise_draft_at_head(
         )));
     }
     match prepare_fulfillment(set, ctx, draft, turn).await? {
-        Prepared::Published(prepared) => finish_prepared(core, set, accepted, &prepared, turn)
-            .await
-            .map(Drafted::Position),
+        Prepared::Published(prepared, gated) => {
+            finish_prepared(core, set, accepted, &prepared, Some(*gated), turn)
+                .await
+                .map(Drafted::Position)
+        }
         Prepared::HeadMoved(why) => Ok(Drafted::HeadMoved(why)),
     }
 }
@@ -2487,7 +2580,7 @@ pub(crate) fn prepared_purpose(position: u64) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PreparedObject {
     Setup(Signed<SofiSetupBody>),
-    Precommit(Signed<TraderPrecommitBody>),
+    Precommit(TraderPrecommitBody),
     Preimage(SettlementPreimage),
     PolicyFulfillment(DlvPolicyFulfillmentBody),
     Fulfillment(Signed<TraderFulfillmentBody>),
@@ -2501,10 +2594,7 @@ impl PreparedObject {
                 body: &signed.body,
                 signature: &signed.signature,
             },
-            Self::Precommit(signed) => Publication::Precommit {
-                body: &signed.body,
-                signature: &signed.signature,
-            },
+            Self::Precommit(body) => Publication::Precommit(body),
             Self::Preimage(preimage) => Publication::Preimage(preimage),
             Self::PolicyFulfillment(body) => Publication::PolicyFulfillment(body),
             Self::Fulfillment(signed) => Publication::Fulfillment {
@@ -2532,8 +2622,8 @@ impl PreparedObject {
                 .ok_or_else(unread)
         } else if ns == tags::TAG_DSM_SOFI_PRECOMMIT_OBJECT.source_bytes() {
             recognized::recognize_precommit(bytes)
-                .map(|(.., s)| Self::Precommit(s))
-                .ok_or_else(unread)
+                .map(|(.., p)| Self::Precommit(p))
+                .map_err(|why| format!("{}: {why}", unread()))
         } else if ns == tags::TAG_DSM_SOFI_PREIMAGE_OBJECT.source_bytes() {
             recognized::recognize_preimage(bytes)
                 .map(|(.., p)| Self::Preimage(p))
@@ -2579,7 +2669,7 @@ impl PreparedFulfillment {
             ))),
         }
     }
-    fn precommit(&self) -> Result<&Signed<TraderPrecommitBody>, DsmError> {
+    fn precommit(&self) -> Result<&TraderPrecommitBody, DsmError> {
         self.one("precommit", |o| match o {
             PreparedObject::Precommit(s) => Some(s),
             _ => None,
@@ -2601,8 +2691,17 @@ impl PreparedFulfillment {
 
 /// What preparing a draft came to.
 pub(crate) enum Prepared {
-    Published(PreparedFulfillment),
+    Published(PreparedFulfillment, Box<Gated>),
     HeadMoved(String),
+}
+
+/// What the gate established for a published fulfillment, in hand for the
+/// stages after it: the trader's own closure objects, and the evidence `F`'s
+/// conformance was decided Valid on. The install decides over the same
+/// evidence and the exercise carries it, so it is acquired once.
+pub(crate) struct Gated {
+    own_objects: BTreeMap<dsm::sofi::wire::ValidationRef, Vec<u8>>,
+    evidence: dsm::sofi::conformance::ConformanceEvidence,
 }
 
 /// The fulfillment this device prepared on position `position` at root
@@ -2635,9 +2734,9 @@ pub(crate) fn prepared_fulfillment(
     }
     let prepared = PreparedFulfillment { objects };
     let precommit = prepared.precommit()?;
-    if precommit.body.void_root() != parent
-        || precommit.body.position() != position
-        || prepared.fulfillment()?.body.precommit_id() != &derive::precommit_id(&precommit.body)
+    if precommit.void_root() != parent
+        || precommit.position() != position
+        || prepared.fulfillment()?.body.precommit_id() != &derive::precommit_id(precommit)
     {
         return Err(refuse(
             "the prepared fulfillment is not one fulfillment of a precommit on this parent: this \
@@ -2646,6 +2745,67 @@ pub(crate) fn prepared_fulfillment(
     }
     prepared.preimage()?;
     Ok(Some(prepared))
+}
+
+/// The successor keys the fulfillment this device prepared on position
+/// `position` at root `parent` names, one `(vault, leg parent root,
+/// attempt)` per leg in `F`'s order, if it froze one: read from its frozen
+/// precommit and fulfillment alone, `F` naming that precommit. Anything else
+/// is state this device cannot reconcile, and is refused.
+pub(crate) fn prepared_attempts(
+    position: u64,
+    parent: &D32,
+) -> Result<Option<Vec<(D32, D32, u64)>>, DsmError> {
+    use dsm::common::domain_tags as tags;
+    let rows = crate::storage::client_db::frozen_publication_artifact::list_with_purpose_and_root(
+        &prepared_purpose(position),
+        parent,
+    )
+    .map_err(|e| storage("prepared fulfillment", e))?;
+    let mut objects = Vec::with_capacity(2);
+    for row in &rows {
+        let Some((namespace, ..)) =
+            crate::storage::client_db::frozen_publication_artifact::parse_immutable_object_key(
+                &row.object_key,
+            )
+        else {
+            return Err(refuse(format!("{} is no object address", row.object_key)));
+        };
+        let ns = namespace.source_bytes();
+        if ns == tags::TAG_DSM_SOFI_PRECOMMIT_OBJECT.source_bytes()
+            || ns == tags::TAG_DSM_SOFI_FULFILLMENT_OBJECT.source_bytes()
+        {
+            objects.push(
+                PreparedObject::recognize(&row.object_key, &row.payload)
+                    .map_err(|why| refuse(format!("a prepared fulfillment's object: {why}")))?,
+            );
+        }
+    }
+    if objects.is_empty() {
+        return Ok(None);
+    }
+    let prepared = PreparedFulfillment { objects };
+    let (precommit, fulfillment) = (prepared.precommit()?, prepared.fulfillment()?);
+    if precommit.void_root() != parent
+        || precommit.position() != position
+        || fulfillment.body.precommit_id() != &derive::precommit_id(precommit)
+    {
+        return Err(refuse(
+            "the prepared fulfillment is not one fulfillment of a precommit on this parent",
+        ));
+    }
+    let mut attempts = Vec::with_capacity(fulfillment.body.attempts().len());
+    for attempt in fulfillment.body.attempts() {
+        let Some(leg) = precommit
+            .legs()
+            .iter()
+            .find(|leg| leg.vault_id == attempt.vault_id)
+        else {
+            return Err(refuse("F names an attempt for a vault P has no leg for"));
+        };
+        attempts.push((leg.vault_id, leg.parent_root, attempt.attempt));
+    }
+    Ok(Some(attempts))
 }
 
 /// Freeze every object of `prepared`, bound to `parent`, in one transaction,
@@ -2715,7 +2875,6 @@ pub(crate) async fn prepare_fulfillment(
         }
     };
     let checked = check_draft(draft, &evidence).map_err(refuse)?;
-    let precommit_signature = sign(&checked.precommit_signing_digest())?;
 
     // Stage 6: each leg's live attempt, from the walk at its parent.
     let mut chains = BTreeMap::new();
@@ -2733,8 +2892,7 @@ pub(crate) async fn prepare_fulfillment(
         }
     }
     let att_a = crate::sdk::signing_authority::current_att_a()?;
-    let produced = build_fulfillment(&checked, precommit_signature.clone(), &attempts, att_a)
-        .map_err(refuse)?;
+    let produced = build_fulfillment(&checked, &attempts, att_a).map_err(refuse)?;
     let fulfillment_signature = sign(produced.signs.bytes())?;
     let objects = produced
         .publish
@@ -2744,7 +2902,7 @@ pub(crate) async fn prepare_fulfillment(
                 body: body.clone(),
                 signature: fulfillment_signature.clone(),
             }),
-            ToPublish::Precommit(signed) => PreparedObject::Precommit(signed.clone()),
+            ToPublish::Precommit(body) => PreparedObject::Precommit(body.clone()),
             ToPublish::Preimage(preimage) => PreparedObject::Preimage(preimage.clone()),
             ToPublish::PolicyFulfillment(body) => PreparedObject::PolicyFulfillment(*body),
             ToPublish::Fulfillment(body) => PreparedObject::Fulfillment(Signed {
@@ -2757,10 +2915,6 @@ pub(crate) async fn prepare_fulfillment(
     let prepared = PreparedFulfillment { objects };
     prepared.fulfillment()?;
 
-    // SoFi Amendment S36: nothing is frozen or published while a record of
-    // this device's earlier trade is owed. The caller's turn holds off every
-    // other commit until this operation has its answer.
-    refuse_while_owed()?;
     // SA-71: frozen before anything is published.
     freeze_prepared(
         set,
@@ -2769,8 +2923,8 @@ pub(crate) async fn prepare_fulfillment(
         &prepared,
     )?;
     // Stages 4 and 5.
-    publish_gated(set, &verifier, &prepared).await?;
-    Ok(Prepared::Published(prepared))
+    let gated = publish_gated(set, &verifier, &prepared).await?;
+    Ok(Prepared::Published(prepared, Box::new(gated)))
 }
 
 /// Publish `prepared` in the order SoFi's producer rule fixes (L1738: "A
@@ -2784,7 +2938,7 @@ async fn publish_gated<R: SofiReads>(
     set: &StorageSet,
     verifier: &Verifier<'_, R>,
     prepared: &PreparedFulfillment,
-) -> Result<(), DsmError> {
+) -> Result<Gated, DsmError> {
     let ahead: Vec<Publication<'_>> = prepared
         .objects
         .iter()
@@ -2797,10 +2951,9 @@ async fn publish_gated<R: SofiReads>(
     let precommit = prepared.precommit()?;
     let preimage = prepared.preimage()?;
     let fulfillment = prepared.fulfillment()?;
-    let own_objects = own_closure_objects(set, &precommit.body, preimage).await?;
+    let own_objects = own_closure_objects(set, precommit, preimage).await?;
     let objects = ExerciseObjects {
-        precommit: &precommit.body,
-        precommit_signature: &precommit.signature,
+        precommit,
         preimage,
         fulfillment: &fulfillment.body,
         fulfillment_signature: &fulfillment.signature,
@@ -2846,44 +2999,53 @@ async fn publish_gated<R: SofiReads>(
     let key = crate::sdk::economic_registers::immutable_object_key(publication.namespace(), &bytes);
     crate::storage::client_db::frozen_publication_artifact::release_withheld(&key)
         .map_err(|e| storage("prepared fulfillment", e))?;
-    require_stored("fulfillment", &publish(set, &publication).await?)
+    require_stored("fulfillment", &publish(set, &publication).await?)?;
+    Ok(Gated {
+        own_objects,
+        evidence,
+    })
 }
 
-/// Stages 6 to 10 for a prepared fulfillment: published again (a device
-/// that stopped may not have finished publishing), `F` only once its
-/// conformance is Valid, then the transition, the install and the exercise,
-/// and the resolution rounds.
+/// Stages 6 to 10 for a prepared fulfillment: published and gated first
+/// when `gated` is `None` (a device that stopped before its transition may
+/// not have finished publishing), then the transition, the install and the
+/// exercise from what is in hand, and the resolution rounds.
 async fn finish_prepared(
     core: &CoreSDK,
     set: &StorageSet,
     accepted: &AcceptedGeneses,
     prepared: &PreparedFulfillment,
+    gated: Option<Gated>,
     turn: &crate::sdk::vault_proof_io::PositionTurn,
 ) -> Result<PositionOutcome, DsmError> {
-    let standing = standing(core)?;
-    let ctx = standing.context(set, accepted)?;
-    publish_gated(set, &ctx.verifier(), prepared).await?;
+    let gated = match gated {
+        Some(gated) => gated,
+        None => {
+            let standing = standing(core)?;
+            let ctx = standing.context(set, accepted)?;
+            publish_gated(set, &ctx.verifier(), prepared).await?
+        }
+    };
     let precommit = prepared.precommit()?;
     let preimage = prepared.preimage()?;
     let fulfillment = prepared.fulfillment()?;
-    // Stage 6: the transition. The closure objects only this trader holds
-    // exactly — the parent claim P names — come from its own durable state.
-    // The position is durable and fenced from here.
-    let own_objects = own_closure_objects(set, &precommit.body, preimage).await?;
-    fulfill(
-        core,
-        set,
-        &FulfillRequest {
-            precommit: &precommit.body,
-            precommit_signature: &precommit.signature,
-            preimage,
-            fulfillment: &fulfillment.body,
-            fulfillment_signature: &fulfillment.signature,
-            own_objects: &own_objects,
-        },
-    )
-    .await?;
-    complete_and_settle(core, set, accepted, turn).await
+    let request = FulfillRequest {
+        precommit,
+        preimage,
+        fulfillment: &fulfillment.body,
+        fulfillment_signature: &fulfillment.signature,
+        own_objects: &gated.own_objects,
+    };
+    // Stage 6: the transition. The position is durable and fenced from here.
+    fulfill(core, set, &request).await?;
+    log::info!("[sofi] position: completing its fulfillment");
+    if let Completion::NotTaken { position, why } =
+        complete_fulfillment(core, set, accepted, &request, &gated.evidence).await?
+    {
+        log::info!("[sofi] position {position}: stages 7 and 8 not taken by the network this pass: {why:?}");
+    }
+    log::info!("[sofi] position: settling");
+    settle(core, set, accepted, turn).await
 }
 
 /// Stages 7 to 10 for the pending position: the install and the exercise
@@ -3065,17 +3227,10 @@ pub async fn trade(
     set: &StorageSet,
     intent: &TradeIntent,
 ) -> Result<PositionOutcome, DsmError> {
-    // This device's earlier trades' proof records are published first (owner
-    // ruling 2026-11-22): those this process is proving, then those still owed,
-    // an earlier process's included. The trade's own record folds the newest
-    // one, and a reader of the vault starts at it.
-    // The next trade waits for them: one still owed refuses it here, before
-    // anything is written, and is proven again before the next. The wait is
-    // made in this device's turn at a position, held until the trade has its
-    // answer, so no other operation commits between the wait and this
-    // trade's own commit.
+    // The trade is made in this device's turn at a position, held until it
+    // has its answer. Its proof is made from the proof accepted with each
+    // vault's state before the swap is written (SoFi Amendment S36).
     let turn = &crate::sdk::vault_proof_io::PositionTurn::take().await;
-    wait_for_owed(core, set).await?;
     // One memo for the whole operation: the check, the setups, the plan at
     // the heads and the settle each read a vault's genesis from it.
     let accepted = &AcceptedGeneses::default();
@@ -3141,11 +3296,8 @@ pub async fn close(
     set: &StorageSet,
     intent: &CloseIntent,
 ) -> Result<PositionOutcome, DsmError> {
-    // A close waits for this device's earlier trades' records as a trade does
-    // (SoFi Amendment S36): once they are published, a reader judges it as the one step
-    // after the newest record. It waits in this device's turn, as a trade does.
+    // A close is made in this device's turn at a position, as a trade is.
     let turn = &crate::sdk::vault_proof_io::PositionTurn::take().await;
-    wait_for_owed(core, set).await?;
     let accepted = &AcceptedGeneses::default();
     {
         let standing = standing(core)?;

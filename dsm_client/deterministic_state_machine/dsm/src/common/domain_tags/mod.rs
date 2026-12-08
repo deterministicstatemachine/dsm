@@ -239,7 +239,11 @@ mod tests {
     // +2 for the inbox doorbell (owner, 2026-11-23: the node signals the
     // phone when something is ready): a device's per-node doorbell key and
     // the hash a node names a doorbell by.
-    const EXPECTED_TAG_COUNT: usize = 459;
+    // -2 with one trader signature per trade (SoFi Amendment S40): `m_P`'s
+    // and `m_C`'s domains.
+    // +3 with a vault's header (SoFi Amendment S39): the header, its cell and
+    // its seed.
+    const EXPECTED_TAG_COUNT: usize = 461;
 
     /// Scan the crate source for every declared domain-tag constant.
     ///
@@ -375,6 +379,8 @@ mod tests {
             "DSM/sofi/route-outcome/v2",
             "DSM/wallet-backup/v1",
             "DSM/wallet-backup/seed/v1",
+            "DSM/sofi/trader-precommit-sign/v1",
+            "DSM/sofi/resolution-claim-sign/v1",
         ];
         for tag in all_tags() {
             assert!(

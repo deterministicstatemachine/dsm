@@ -172,6 +172,19 @@ impl RealizedHead {
             .advance(rel_key, counterparty_devid, operation, deltas, offline)
     }
 
+    /// An admitted payment's or burn's staged successor installed once: see
+    /// [`DeviceState::install_admitted_candidate`].
+    pub fn install_admitted_candidate(
+        &self,
+        registered: &crate::economic::register::RegisteredEconomicRoot,
+        successor: &crate::economic::successor_evidence::VerifiedDsmSuccessor,
+        candidate: &RelationshipChainState,
+        deltas: &[BalanceDelta],
+    ) -> Result<AdvanceOutcome, DsmError> {
+        self.0
+            .install_admitted_candidate(registered, successor, candidate, deltas)
+    }
+
     /// The relationship with `counterparty_devid` established at its `h_0`:
     /// see [`DeviceState::establish_relationship`].
     pub fn establish_relationship(
@@ -1618,17 +1631,7 @@ impl DeviceState {
         // Where the relationship stands after this step (Amendment A33):
         // value moves only on an established relationship, an establishment
         // opens one, a termination ends one for good.
-        let lifecycle = {
-            let current = self
-                .tips
-                .get(&rel_key)
-                .map(|t| t.lifecycle)
-                .ok_or_else(|| {
-                    DsmError::invalid_operation("advance: the relationship's tip is not held")
-                })?;
-            next_lifecycle(current, &operation, &self.devid, &counterparty_devid)
-                .map_err(|e| DsmError::invalid_operation(format!("advance: {e}")))?
-        };
+        let lifecycle = self.lifecycle_after(&rel_key, &operation, &counterparty_devid)?;
 
         // §9.5 + balance conservation (token-policy doctrine §4; code
         // correspondence: lean4 DSMOfflineFinality.lean commit_conservation /
@@ -1787,54 +1790,10 @@ impl DeviceState {
             }
         };
 
-        // ADOPTION GATE. A credit of a non-builtin token is accepted only if
-        // this device's PRE-state already commits the token's adoption leaf —
-        // the authenticated fact that its public policy was installed here
-        // before any value under it arrived. This is what keeps receipt
-        // verifiable offline: nothing about the token is fetched at acceptance
-        // time. The creator adopts in the same advance that creates (the leaf
-        // is written below, from the signed operation); every other device
-        // adopts through `AdoptToken` first. A settlement path that roots the
-        // token on the receiver's behalf does not satisfy this, by design.
-        for d in deltas {
-            if d.direction == BalanceDirection::Credit
-                && !self.has_adopted(&d.policy_commit)
-                && !matches!(
-                    &operation,
-                    Operation::CreateToken { policy_commit, .. } if *policy_commit == d.policy_commit
-                )
-            {
-                return Err(DsmError::invalid_operation(format!(
-                    "advance: refusing to credit token {} — this device has not adopted its \
-                     policy; adoption (ADD TOKEN) must precede receipt so the policy is \
-                     verifiable from local state",
-                    crate::utils::text_id::encode_base32_crockford(&d.policy_commit)
-                )));
-            }
-        }
-
-        // Apply deltas to a working copy. Failures leave self untouched. (For an offline-bearer
-        // spend, `deltas` is empty — conservation enforced above — so the online balance is
-        // untouched here; the value moved via the allocation debit instead.)
-        let mut new_balances = self.balances.clone();
-        for d in deltas {
-            let cur = new_balances.get(&d.policy_commit).copied().unwrap_or(0);
-            let next = match d.direction {
-                BalanceDirection::Credit => cur.checked_add(d.amount).ok_or_else(|| {
-                    DsmError::invalid_operation("advance: balance overflow on credit")
-                })?,
-                BalanceDirection::Debit => cur.checked_sub(d.amount).ok_or_else(|| {
-                    DsmError::invalid_operation(
-                        "advance: balance underflow on debit (insufficient funds)",
-                    )
-                })?,
-            };
-            if next == 0 {
-                new_balances.remove(&d.policy_commit);
-            } else {
-                new_balances.insert(d.policy_commit, next);
-            }
-        }
+        // (For an offline-bearer spend, `deltas` is empty — conservation
+        // enforced above — so the online balance is untouched here; the value
+        // moved via the allocation debit instead.)
+        let new_balances = self.balances_after(&operation, deltas)?;
 
         // Every non-relationship leaf this advance writes. ONE vector, consumed
         // by every batch arm and by the `extra_leaves` replay, so no arm can
@@ -1921,26 +1880,7 @@ impl DeviceState {
         // (including a restored `Unknown`) is advanced — `Yes` is never downgraded and a
         // restored `Unknown` only becomes `Yes` (never `No`) since earlier history is
         // unproven.
-        let mut new_tips = self.tips.clone();
-        let prior_vc = self
-            .tips
-            .get(&rel_key)
-            .map(|t| t.value_capability)
-            .unwrap_or(ValueCapability::No);
-        let value_capability = prior_vc.advance(new_chain_state.operation.is_value_bearing());
-        new_tips.insert(
-            rel_key,
-            RelChainTip {
-                chain_tip: child_chain_tip,
-                counterparty_devid,
-                // Retain only the entropy: the next advance's sole input from
-                // this tip. The state that produced it is not kept — its
-                // digest is `child_chain_tip`, already committed to the SMT.
-                tip_entropy: new_chain_state.entropy.clone(),
-                value_capability,
-                lifecycle,
-            },
-        );
+        let new_tips = self.tips_after(&new_chain_state, lifecycle);
 
         let mut new_extra_leaves = self.extra_leaves.clone();
         // Adoption leaves replay through `extra_leaves` too, or a reloaded
@@ -1974,6 +1914,252 @@ impl DeviceState {
             parent_r_a,
             child_r_a,
             offline_state_proofs,
+            transition_entropy,
+        })
+    }
+
+    /// Where the relationship under `rel_key` stands after `operation`
+    /// (Amendment A33): value moves only on an established relationship, an
+    /// establishment opens one, a termination ends one for good.
+    fn lifecycle_after(
+        &self,
+        rel_key: &[u8; 32],
+        operation: &Operation,
+        counterparty_devid: &[u8; 32],
+    ) -> Result<RelationshipLifecycle, DsmError> {
+        let current = self.tips.get(rel_key).map(|t| t.lifecycle).ok_or_else(|| {
+            DsmError::invalid_operation("advance: the relationship's tip is not held")
+        })?;
+        next_lifecycle(current, operation, &self.devid, counterparty_devid)
+            .map_err(|e| DsmError::invalid_operation(format!("advance: {e}")))
+    }
+
+    /// The online balances after `deltas`, which conservation has bound to
+    /// `operation`, on a working copy: a failure leaves `self` untouched.
+    ///
+    /// ADOPTION GATE. A credit of a non-builtin token is accepted only if
+    /// this device's PRE-state already commits the token's adoption leaf —
+    /// the authenticated fact that its public policy was installed here
+    /// before any value under it arrived. This is what keeps receipt
+    /// verifiable offline: nothing about the token is fetched at acceptance
+    /// time. The creator adopts in the same advance that creates (the leaf
+    /// is written from the signed operation); every other device adopts
+    /// through `AdoptToken` first. A settlement path that roots the token on
+    /// the receiver's behalf does not satisfy this, by design.
+    fn balances_after(
+        &self,
+        operation: &Operation,
+        deltas: &[BalanceDelta],
+    ) -> Result<BTreeMap<[u8; 32], u64>, DsmError> {
+        for d in deltas {
+            if d.direction == BalanceDirection::Credit
+                && !self.has_adopted(&d.policy_commit)
+                && !matches!(
+                    operation,
+                    Operation::CreateToken { policy_commit, .. } if *policy_commit == d.policy_commit
+                )
+            {
+                return Err(DsmError::invalid_operation(format!(
+                    "advance: refusing to credit token {} — this device has not adopted its \
+                     policy; adoption (ADD TOKEN) must precede receipt so the policy is \
+                     verifiable from local state",
+                    crate::utils::text_id::encode_base32_crockford(&d.policy_commit)
+                )));
+            }
+        }
+        let mut new_balances = self.balances.clone();
+        for d in deltas {
+            let cur = new_balances.get(&d.policy_commit).copied().unwrap_or(0);
+            let next = match d.direction {
+                BalanceDirection::Credit => cur.checked_add(d.amount).ok_or_else(|| {
+                    DsmError::invalid_operation("advance: balance overflow on credit")
+                })?,
+                BalanceDirection::Debit => cur.checked_sub(d.amount).ok_or_else(|| {
+                    DsmError::invalid_operation(
+                        "advance: balance underflow on debit (insufficient funds)",
+                    )
+                })?,
+            };
+            if next == 0 {
+                new_balances.remove(&d.policy_commit);
+            } else {
+                new_balances.insert(d.policy_commit, next);
+            }
+        }
+        Ok(new_balances)
+    }
+
+    /// The tip cache after `chain_state` on its relationship.
+    /// `value_capability` is sticky-monotone: a missing prior means we are
+    /// witnessing this relationship's birth, so we start from `No` (proven
+    /// non-value until a value op is seen); an existing prior (including a
+    /// restored `Unknown`) is advanced — `Yes` is never downgraded and a
+    /// restored `Unknown` only becomes `Yes` (never `No`) since earlier
+    /// history is unproven.
+    fn tips_after(
+        &self,
+        chain_state: &RelationshipChainState,
+        lifecycle: RelationshipLifecycle,
+    ) -> BTreeMap<[u8; 32], RelChainTip> {
+        let mut new_tips = self.tips.clone();
+        let prior_vc = self
+            .tips
+            .get(&chain_state.rel_key)
+            .map(|t| t.value_capability)
+            .unwrap_or(ValueCapability::No);
+        new_tips.insert(
+            chain_state.rel_key,
+            RelChainTip {
+                chain_tip: chain_state.compute_chain_tip(),
+                counterparty_devid: chain_state.counterparty_devid,
+                // Retain only the entropy: the next advance's sole input from
+                // this tip. The state that produced it is not kept — its
+                // digest is the chain tip, already committed to the SMT.
+                tip_entropy: chain_state.entropy.clone(),
+                value_capability: prior_vc.advance(chain_state.operation.is_value_bearing()),
+                lifecycle,
+            },
+        );
+        new_tips
+    }
+
+    /// The online payment an admission authorized, installed once its
+    /// position is final (DSM Amendment A45; owner, 2026-12-07:
+    /// "finalization installs an already authorized state transition; it
+    /// does not execute the operation again").
+    ///
+    /// [`Self::advance`] prepared the payment's successor when the payment
+    /// was staged, and the admission accepted exactly that successor: its
+    /// `(embedded_parent, C_dsm+)`, which the device signed as successor
+    /// evidence. Nothing here derives another successor. `candidate` is the
+    /// staged one, held to that evidence (`successor`, verified under the
+    /// device's AK, whose `C_dsm+` commits every field of the candidate) and
+    /// to the root claim registered final at the admission's position
+    /// (`registered`, verified under its own key), and both must be the
+    /// admission this head carries. The step is then applied once: the
+    /// relationship's leaf, its tip and the debit. Every other relationship,
+    /// offline account and leaf stands as this head holds it, so steps taken
+    /// while the admission was pending are kept.
+    ///
+    /// The fence is neither consulted nor changed: this is the operation the
+    /// fencing admission authorized, applied to the head that still carries
+    /// that admission, which the caller clears with it. It applies exactly
+    /// once: it needs the relationship's tip to be the candidate's parent,
+    /// and moves it past.
+    pub(crate) fn install_admitted_candidate(
+        &self,
+        registered: &crate::economic::register::RegisteredEconomicRoot,
+        successor: &crate::economic::successor_evidence::VerifiedDsmSuccessor,
+        candidate: &RelationshipChainState,
+        deltas: &[BalanceDelta],
+    ) -> Result<AdvanceOutcome, DsmError> {
+        let refused = |why: &str| DsmError::invalid_operation(format!("install: {why}"));
+        let pending = self
+            .pending_economic_admission
+            .as_ref()
+            .ok_or_else(|| refused("the head carries no admission"))?;
+        if !pending.state.is_fencing() {
+            return Err(refused("the head's admission was never accepted"));
+        }
+        let coords = pending.accepted_coords().map_err(refused)?;
+        // The claim final at the position is this head's admission's.
+        if registered.trader_genesis() != self.genesis_digest()
+            || registered.trader_devid() != self.devid
+            || registered.economic_position() != pending.economic_position
+            || registered.post_economic_root() != coords.post_economic_root
+            || registered.admission_manifest_addr() != coords.admission_manifest_addr
+        {
+            return Err(refused(
+                "the registered root claim is not the admission this head carries",
+            ));
+        }
+        // The successor it accepted is the one the device signed.
+        if successor.evidence_addr() != coords.accepted_substrate_addr
+            || coords.substrate.successor()
+                != Some((successor.embedded_parent(), successor.c_dsm_plus()))
+            || successor.operation_digest() != pending.operation_digest
+        {
+            return Err(refused(
+                "the successor evidence is not the one the admission accepted",
+            ));
+        }
+        // And the candidate is that successor: its commitment is the signed
+        // `C_dsm+`, over every field of it.
+        let child_chain_tip = candidate.compute_chain_tip();
+        if child_chain_tip != successor.c_dsm_plus()
+            || candidate.embedded_parent != successor.embedded_parent()
+            || crate::economic::admission::dsm_operation_digest(&candidate.operation.to_bytes())
+                != pending.operation_digest
+        {
+            return Err(refused(
+                "the candidate is not the successor the admission accepted",
+            ));
+        }
+        // An online payment, or a burn on the device's own relationship, as
+        // `advance` prepares one (DSM Amendment A45): no offline move, no leaf
+        // beside the relationship's, nothing signed onto it yet.
+        if !matches!(
+            candidate.operation,
+            Operation::Transfer { .. } | Operation::Burn { .. }
+        ) || candidate.encapsulated_entropy.is_some()
+            || candidate.entity_sig.is_some()
+            || candidate.counterparty_sig.is_some()
+        {
+            return Err(refused("only a staged online payment or burn is installed"));
+        }
+        let rel_key = candidate.rel_key;
+        let counterparty_devid = candidate.counterparty_devid;
+        if rel_key
+            != crate::core::bilateral_transaction_manager::compute_smt_key(
+                &self.devid,
+                &counterparty_devid,
+            )
+        {
+            return Err(refused(
+                "the relationship key is not the one this device and the counterparty derive",
+            ));
+        }
+        // Exactly once, from the parent it was prepared on: the relationship
+        // still stands where the candidate leaves it, and its entropy is the
+        // one that parent derives for this operation.
+        if self.chain_tip(&rel_key) != Some(candidate.embedded_parent) {
+            return Err(refused(
+                "the relationship's tip is not the candidate's parent: it is installed already, \
+                 or the relationship moved under it",
+            ));
+        }
+        let transition_entropy = self.derive_transition_entropy(&rel_key, &candidate.operation);
+        if candidate.entropy.as_slice() != transition_entropy.as_slice() {
+            return Err(refused(
+                "the candidate's entropy is not the one its parent derives",
+            ));
+        }
+        self.refuse_zero_effect(&candidate.operation)?;
+        validate_conservation(&self.devid, &candidate.operation, deltas, None)?;
+        let lifecycle =
+            self.lifecycle_after(&rel_key, &candidate.operation, &counterparty_devid)?;
+        let new_balances = self.balances_after(&candidate.operation, deltas)?;
+        let parent_r_a = *self.smt.root();
+        let mut new_smt = self.smt.clone();
+        let transition = crate::types::step_transition::StepTransition::apply(
+            &mut new_smt,
+            &[(rel_key, child_chain_tip)],
+            None,
+        )?;
+        let child_r_a = transition.post_root();
+        let new_device_state = Self {
+            smt: new_smt,
+            balances: new_balances,
+            tips: self.tips_after(candidate, lifecycle),
+            ..self.clone()
+        };
+        Ok(AdvanceOutcome {
+            new_device_state: RealizedHead::of(new_device_state),
+            new_chain_state: candidate.clone(),
+            transition,
+            parent_r_a,
+            child_r_a,
+            offline_state_proofs: None,
             transition_entropy,
         })
     }
@@ -2789,6 +2975,213 @@ pub(crate) mod tests {
         );
         dev.advance(bob_key, bob, op(), &[], None)
             .expect("bob's own leaf");
+    }
+
+    /// DSM Amendment A45 (owner, 2026-12-07: "finalization installs an
+    /// already authorized state transition; it does not execute the
+    /// operation again"). A payment's successor is prepared once, at staging,
+    /// and its admission accepts exactly it. Once the position is final the
+    /// candidate is installed on the head as it then stands: the debit and
+    /// the relationship's step land once, a step another relationship took
+    /// while the admission was pending is kept, and a second install is
+    /// refused. A candidate the admission did not accept, a head whose
+    /// admission is still `Prepared`, a claim for another position and a
+    /// relationship that moved under the candidate are all refused.
+    ///
+    /// MUTATION CONTROL: dropping the tip check lets the second install
+    /// debit again; dropping the successor check installs another payment.
+    #[test]
+    fn an_admitted_payment_is_installed_once_from_the_parent_it_was_staged_on() {
+        use crate::core::bilateral_transaction_manager::compute_smt_key;
+        use crate::economic::admission::{
+            dsm_operation_digest, AcceptedAdmissionCoords, AcceptedSubstrateCoords,
+            PendingAdmissionKind, PendingEconomicAdmission,
+        };
+        let d =
+            crate::economic::claim_envelope::device_fixture::device([0xA7; 32]).expect("a device");
+        let genesis = [0x11; 32];
+        let (bob, carol) = (devid(0xB2), devid(0xC2));
+        let token = pc(0x42);
+        let mut base = DeviceState::new(genesis, d.devid, d.pk.clone())
+            .relationship_established_by_fixture(bob)
+            .expect("establish bob")
+            .relationship_established_by_fixture(carol)
+            .expect("establish carol");
+        base.balances.insert(token, 100);
+        let (bob_key, carol_key) = (
+            compute_smt_key(&d.devid, &bob),
+            compute_smt_key(&d.devid, &carol),
+        );
+        let payment = |amount: u64| Operation::Transfer {
+            to_device_id: bob.to_vec(),
+            to_genesis: [0x6E; 32],
+            amount: bal(amount),
+            policy_commit: token,
+            token_policy: Vec::new(),
+            terms_commitment: crate::types::operations::TransferTerms {
+                token_id: b"ERA".to_vec(),
+                nonce: vec![0x11; 32],
+                mode: crate::types::operations::TransactionMode::Bilateral,
+                memo: String::new(),
+                salt: vec![0x5A; 32],
+            }
+            .commitment(),
+            signature: Vec::new(),
+            authority_policy: None,
+        };
+        let debit = |amount: u64| {
+            [BalanceDelta {
+                policy_commit: token,
+                direction: BalanceDirection::Debit,
+                amount,
+            }]
+        };
+
+        // Staged: the successor is prepared, and the head takes none of it.
+        let staged = base
+            .advance(bob_key, bob, payment(30), &debit(30), None)
+            .expect("the payment prepares");
+        let candidate = staged.new_chain_state.clone();
+        // The device signs that successor, and its admission accepts it.
+        let evidence = crate::economic::successor_evidence::sign_dsm_successor_evidence(
+            &candidate.rel_key,
+            &candidate.embedded_parent,
+            &bob,
+            &candidate.operation.to_bytes(),
+            &candidate.entropy,
+            None,
+            &genesis,
+            &d.devid,
+            &d.sk,
+        )
+        .expect("successor evidence");
+        let successor = crate::economic::successor_evidence::verify_dsm_successor_evidence(
+            &evidence, &genesis, &d.devid, &d.pk,
+        )
+        .expect("the evidence verifies");
+        let (post_root, manifest) = ([0xC0; 32], [0xD0; 32]);
+        let prepared = PendingEconomicAdmission::prepared(
+            PendingAdmissionKind::DsmBacked,
+            2,
+            [0x0E; 32],
+            dsm_operation_digest(&payment(30).to_bytes()),
+        );
+        let accepted = prepared
+            .clone()
+            .into_locally_accepted(AcceptedAdmissionCoords {
+                post_economic_root: post_root,
+                accepted_substrate_addr: successor.evidence_addr(),
+                admission_manifest_addr: manifest,
+                substrate: AcceptedSubstrateCoords::Successor {
+                    c_dsm_plus: successor.c_dsm_plus(),
+                    embedded_parent: successor.embedded_parent(),
+                },
+            })
+            .expect("accepted");
+        let fenced = base.with_pending_economic_admission(Some(accepted));
+        // While it is pending, another relationship takes a step.
+        let moved = fenced
+            .advance(carol_key, carol, op(), &[], None)
+            .expect("an unrelated step while the admission is pending")
+            .new_device_state
+            .into_head();
+        // The claim final at the position.
+        let claim_at = |position: u64| {
+            let body = crate::economic::claim::EconomicRootClaimBody::new(
+                genesis,
+                d.devid,
+                position,
+                post_root,
+                manifest,
+                [0x77; 32],
+                crate::ccb::genesis::sigalg::SPHINCS_PLUS_SPX256F,
+                &d.pk,
+                d.att_a,
+            )
+            .expect("claim body");
+            let envelope = crate::economic::claim_envelope::sign_economic_root_claim(&body, &d.sk)
+                .expect("signed claim");
+            crate::economic::register::RegisteredEconomicRoot::from_verified_single_root(
+                crate::economic::claim_envelope::decode_registered_economic_claim(&envelope)
+                    .expect("decodes")
+                    .single_root()
+                    .expect("single root"),
+            )
+        };
+        let registered = claim_at(2);
+
+        // Refused: a candidate the admission did not accept, a claim for
+        // another position, a head whose admission is only Prepared.
+        let other = base
+            .advance(bob_key, bob, payment(31), &debit(31), None)
+            .expect("another payment prepares")
+            .new_chain_state;
+        for (head, claim, candidate, deltas, why) in [
+            (&moved, &registered, &other, debit(31), "not the successor"),
+            (
+                &moved,
+                &claim_at(3),
+                &candidate,
+                debit(30),
+                "registered root claim",
+            ),
+            (
+                &base.with_pending_economic_admission(Some(prepared)),
+                &registered,
+                &candidate,
+                debit(30),
+                "never accepted",
+            ),
+        ] {
+            let refused = head
+                .install_admitted_candidate(claim, &successor, candidate, &deltas)
+                .expect_err(why);
+            assert!(refused.to_string().contains(why), "{refused}");
+        }
+        // Refused: the relationship moved under the candidate.
+        let bob_moved = moved
+            .advance(bob_key, bob, op(), &[], None)
+            .expect("a step on the payment's own relationship")
+            .new_device_state
+            .into_head();
+        let stranded = bob_moved
+            .install_admitted_candidate(&registered, &successor, &candidate, &debit(30))
+            .expect_err("the relationship moved");
+        assert!(
+            stranded.to_string().contains("not the candidate's parent"),
+            "{stranded}"
+        );
+
+        // Installed once, on the head as it stands.
+        let installed = moved
+            .install_admitted_candidate(&registered, &successor, &candidate, &debit(30))
+            .expect("the admitted payment installs");
+        assert_eq!(installed.transition_entropy(), staged.transition_entropy());
+        assert_eq!(installed.relationship_pair(), staged.relationship_pair());
+        assert_eq!(installed.parent_r_a, *moved.smt.root());
+        let head = installed.new_device_state.into_head();
+        assert_eq!(head.balance(&token), 70, "the debit lands once");
+        assert_eq!(
+            head.chain_tip(&bob_key),
+            Some(candidate.compute_chain_tip())
+        );
+        assert_eq!(
+            head.chain_tip(&carol_key),
+            moved.chain_tip(&carol_key),
+            "the step taken while the admission was pending is kept"
+        );
+        assert_eq!(
+            head.pending_economic_admission(),
+            moved.pending_economic_admission(),
+            "the admission is the caller's to clear, with the install"
+        );
+        let again = head
+            .install_admitted_candidate(&registered, &successor, &candidate, &debit(30))
+            .expect_err("a second install");
+        assert!(
+            again.to_string().contains("not the candidate's parent"),
+            "{again}"
+        );
     }
 
     /// MR-DSM-0020, MR-DSM-0102, MR-DSM-0245, MR-DSM-0095: no global order

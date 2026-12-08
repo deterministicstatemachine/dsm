@@ -25,8 +25,8 @@ use std::collections::BTreeMap;
 
 use crate::route_chain::{CellFact, ChainState};
 use super::derive::{self, policy_fulfillment_id, precommit_id};
-use super::publication::{recognize_setup, Signed};
-use super::signature::{verify_fulfillment, verify_precommit, SignatureError};
+use super::publication::recognize_setup;
+use super::signature::{verify_fulfillment, SignatureError};
 use super::wire::{
     ParentClaimRef, next_position, DlvPolicyFulfillmentBody, SettlementPreimage, SofiWireError,
     TraderFulfillmentBody, TraderPrecommitBody, ValidationRef,
@@ -163,10 +163,6 @@ pub enum ConformanceMissing {
     /// The referenced P was not fetched, or the fetched object is not the P
     /// that `F.precommit_id` names.
     Precommit,
-    /// The fetched copy of P carries a signature that does not verify. Another
-    /// envelope over the same body may exist: equality of precommits is
-    /// equality of `PrecommitId`, which ignores the signature.
-    PrecommitSignature,
     /// `P(E)` was not fetched, or the fetched preimage does not recompute the
     /// `E` that P commits.
     Preimage,
@@ -201,9 +197,6 @@ impl FulfillmentConformance {
     }
 }
 
-/// The exact `P` a fulfillment names, in the envelope a verifier fetched.
-pub type PrecommitEnvelope = Signed<TraderPrecommitBody>;
-
 /// Everything `FulfillmentConformance(F)` consumes, complete: objects that
 /// were `Stored` and cells as Core resolved them, nothing defaulted (G2). The
 /// acquisition layer builds this only once every item is in hand and every
@@ -212,8 +205,9 @@ pub type PrecommitEnvelope = Signed<TraderPrecommitBody>;
 /// predicate is not evaluated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConformanceEvidence {
-    /// Item 1: the P that `F.precommit_id` names, in a fetched envelope.
-    pub precommit: PrecommitEnvelope,
+    /// Item 1: the P that `F.precommit_id` names, fetched bare: `F`'s
+    /// signature fixes it (SoFi Amendment S40).
+    pub precommit: TraderPrecommitBody,
     /// Items 3, 7 and 8: `P(E)`, fetched under `L(E)`.
     pub preimage: SettlementPreimage,
     /// Item 8: the bytes fetched for each reference of `𝒞_E^pre` — `Stored`
@@ -493,9 +487,10 @@ pub(crate) fn closure_object_verifies(reference: &ValidationRef, bytes: &[u8]) -
             device_id,
             position,
             fulfillment_id,
-            // The conditional claim as `K_root(p)` holds it: the trader-signed
-            // `C_q`, recognized with its key bound to the device it names (DSM
-            // Amendment A10, SoFi Amendment S20).
+            // The conditional claim as `K_root(p)` holds it: the trader's
+            // signed `F` and the `P` it names, `C_q` derived from them, with
+            // `F`'s key bound to the device `P` names (DSM Amendment A10, SoFi
+            // Amendments S20 and S40).
         } => matches!(
             crate::economic::claim_envelope::decode_registered_economic_claim(bytes),
             Ok(crate::economic::claim_envelope::RegisteredEconomicClaim::ConditionalSofi(c))
@@ -559,19 +554,14 @@ pub fn fulfillment_conformance(
         }),
     );
 
-    // Item 1: the exact referenced P, available and verifying. A fetched
-    // object that is not the P F names, or a copy whose envelope does not
-    // verify, establishes nothing about P.
-    let fetched = &evidence.precommit;
-    if precommit_id(&fetched.body) != *fulfillment.precommit_id() {
+    // Item 1: the exact referenced P. F's signature covers its id (SoFi
+    // Amendment S40), so a fetched object that is not the P F names
+    // establishes nothing about P, and the one that is needs nothing more.
+    let precommit = &evidence.precommit;
+    if precommit_id(precommit) != *fulfillment.precommit_id() {
         items.missing(1, ConformanceMissing::Precommit);
         return items.fold();
     }
-    if verify_precommit(&fetched.body, &fetched.signature).is_err() {
-        items.missing(1, ConformanceMissing::PrecommitSignature);
-        return items.fold();
-    }
-    let precommit = &fetched.body;
 
     items.note(1, successor_position(precommit, fulfillment));
     items.outcome(1, parent_binds_the_key(precommit, evidence));
@@ -736,7 +726,7 @@ pub fn fulfillment_conformance(
 /// dominates whatever is missing, so an item that needs a fetch — a setup,
 /// an earlier attempt key — never hides a refusal and never makes one.
 pub fn conformance_invalid_in_hand(
-    precommit: &PrecommitEnvelope,
+    precommit: &TraderPrecommitBody,
     fulfillment: &TraderFulfillmentBody,
     fulfillment_signature: &[u8],
     preimage: &SettlementPreimage,
@@ -776,11 +766,11 @@ mod tests {
     use crate::sofi::validation::fixtures::{
         policies, policy_addr, setup_body_for, setup_envelope_for, setup_ref_for,
         swap_fixture_with, swap_fixture_with_setups, trader_keys, vault_id_of, dev, G, P_POS,
-        SETUP_POS, SIG_ALG, signed_c_q,
+        SETUP_POS, SIG_ALG, conditional_position, held_claim, held_claim_under,
     };
     use crate::sofi::wire::{
-        AttemptEntry, PreEClosureIndex, PrecommitLeg, SofiResolutionClaim, SofiSetupBody,
-        MAX_AUTH_ENVELOPES, MAX_CLOSURE_OBJECT_BYTES, MAX_VALIDATION_FETCH_BYTES,
+        AttemptEntry, PreEClosureIndex, PrecommitLeg, SofiSetupBody, MAX_AUTH_ENVELOPES,
+        MAX_CLOSURE_OBJECT_BYTES, MAX_VALIDATION_FETCH_BYTES,
     };
 
     fn token(byte: u8) -> D32 {
@@ -797,10 +787,10 @@ mod tests {
 
     /// The whole operation, signed once: two legs, the trader's setups whose
     /// ρ the legs carry, a closure naming one object of every reference kind,
-    /// P and F signed under the trader's key.
+    /// and F signed under the trader's key, which P commits (SoFi Amendment
+    /// S40: F's is the one signature).
     struct Rig {
         precommit: TraderPrecommitBody,
-        precommit_sig: Vec<u8>,
         preimage: SettlementPreimage,
         e: D32,
         fulfillment: TraderFulfillmentBody,
@@ -842,10 +832,6 @@ mod tests {
             pk(),
         )
         .unwrap()
-    }
-
-    fn sign_p(p: &TraderPrecommitBody) -> Vec<u8> {
-        sphincs_sign(sk(), &derive::precommit_signing_digest(p)).unwrap()
     }
 
     fn sign_f(f: &TraderFulfillmentBody) -> Vec<u8> {
@@ -918,14 +904,8 @@ mod tests {
             .collect();
         let (market, _, _) = policies(0);
         let market_bytes = market.encode();
-        let claim = SofiResolutionClaim {
-            genesis: G,
-            device_id: dev(),
-            position: 3,
-            fulfillment_id: token(0x42),
-            realize_root: token(0x43),
-            void_root: token(0x44),
-        };
+        let (claim_p, claim_f) =
+            conditional_position(3, token(0x43), token(0x44), &trader_keys().0);
         let closure: BTreeMap<ValidationRef, Vec<u8>> = BTreeMap::from([
             (
                 ValidationRef::ContentAddr {
@@ -939,9 +919,9 @@ mod tests {
                     genesis: G,
                     device_id: dev(),
                     position: 3,
-                    fulfillment_id: token(0x42),
+                    fulfillment_id: derive::fulfillment_id(&claim_f),
                 },
-                signed_c_q(claim),
+                held_claim(&claim_p, &claim_f),
             ),
             (
                 ValidationRef::Setup {
@@ -958,7 +938,6 @@ mod tests {
         let mut closure = closure;
         closure.extend(f.closure_objects());
         let precommit = f.precommit;
-        let precommit_sig = sign_p(&precommit);
         let e = derive::recompute_e(&f.preimage).unwrap();
         // Leg order is vault order; the second leg exercises attempt 1.
         let attempts: Vec<AttemptEntry> = precommit
@@ -974,7 +953,6 @@ mod tests {
         let fulfillment_sig = sign_f(&fulfillment);
         Rig {
             precommit,
-            precommit_sig,
             preimage: f.preimage,
             e,
             fulfillment,
@@ -994,10 +972,7 @@ mod tests {
     fn everything(r: &Rig) -> ConformanceEvidence {
         let second = r.precommit.legs()[1].vault_id;
         ConformanceEvidence {
-            precommit: PrecommitEnvelope {
-                body: r.precommit.clone(),
-                signature: r.precommit_sig.clone(),
-            },
+            precommit: r.precommit.clone(),
             preimage: r.preimage.clone(),
             closure: r.closure.clone(),
             setups: r.setups.iter().cloned().collect(),
@@ -1139,32 +1114,16 @@ mod tests {
     }
 
     #[test]
-    fn item_1_the_referenced_p_verifies_and_q_is_its_successor() {
+    fn item_1_the_referenced_p_is_the_one_f_names_and_q_is_its_successor() {
         let r = rig();
         // Not the P F names: a different leg set gives a different
-        // PrecommitId. That is nothing about P, not a refusal.
+        // PrecommitId. That is nothing about P, not a refusal. The P F names
+        // needs nothing more: F's signature fixes it (SoFi Amendment S40).
         let mut ev = everything(r);
         let mut legs = r.precommit.legs().to_vec();
         legs[0].parent_root = token(0x99);
-        ev.precommit = PrecommitEnvelope {
-            body: rebuild(&r.precommit, legs),
-            signature: r.precommit_sig.clone(),
-        };
+        ev.precommit = rebuild(&r.precommit, legs);
         assert_eq!(conformance(r, &ev), Err(ConformanceMissing::Precommit));
-        // The right P in a copy whose envelope does not verify: another
-        // envelope may, so this is missing, not invalid.
-        let mut ev = everything(r);
-        ev.precommit.signature = r.fulfillment_sig.clone();
-        assert_eq!(
-            conformance(r, &ev),
-            Err(ConformanceMissing::PrecommitSignature)
-        );
-        let mut ev = everything(r);
-        ev.precommit.signature.clear();
-        assert_eq!(
-            conformance(r, &ev),
-            Err(ConformanceMissing::PrecommitSignature)
-        );
         // q ≠ p + 1 is a fact about F.
         let f = fulfillment_with(
             r,
@@ -1262,7 +1221,6 @@ mod tests {
             pk,
         )
         .unwrap();
-        let p_sig = sphincs_sign(sk, &derive::precommit_signing_digest(&precommit)).unwrap();
         let attempts: Vec<AttemptEntry> = precommit
             .legs()
             .iter()
@@ -1275,10 +1233,7 @@ mod tests {
         let f_sig = sphincs_sign(sk, &derive::fulfillment_signing_digest(&fulfillment)).unwrap();
         let vault = vault_id_of(0);
         let evidence = ConformanceEvidence {
-            precommit: PrecommitEnvelope {
-                body: precommit,
-                signature: p_sig,
-            },
+            precommit,
             preimage: f.preimage.clone(),
             closure,
             setups: BTreeMap::from([(setup_ref_for(vault), setup_envelope_for(vault))]),
@@ -1405,52 +1360,36 @@ mod tests {
         );
     }
 
-    /// The parent `F` at `P_POS` under `pk`, and the conditional claim `C_p`
-    /// its position installed.
+    /// The parent `F` at `position` under `pk`, the reference P makes to the
+    /// conditional claim at `P_POS`, and that claim as `K_root` holds it: the
+    /// parent's own `F`, signed under `sk`, and the `P` it names (SoFi
+    /// Amendment S40).
     fn conditional_parent(
         position: u64,
         pk: &[u8],
+        sk: &[u8],
     ) -> (TraderFulfillmentBody, ValidationRef, Vec<u8>) {
-        let parent = TraderFulfillmentBody::new(
-            token(0x31),
-            vec![token(0x32)],
-            vec![AttemptEntry {
-                vault_id: token(0x33),
-                attempt: 0,
-            }],
-            position,
-            SIG_ALG,
-            pk,
-            crate::sofi::validation::fixtures::TRADER_ATT_A,
-        )
-        .unwrap();
-        let fulfillment_id = derive::fulfillment_id(&parent);
-        let claim = SofiResolutionClaim {
-            genesis: G,
-            device_id: dev(),
-            position: P_POS,
-            fulfillment_id,
-            realize_root: token(0x34),
-            void_root: token(0x35),
-        };
+        let (p, parent) = conditional_position(position, token(0x34), token(0x35), pk);
         let reference = ValidationRef::ConditionalClaim {
             genesis: G,
             device_id: dev(),
             position: P_POS,
-            fulfillment_id,
+            fulfillment_id: derive::fulfillment_id(&parent),
         };
-        (parent, reference, signed_c_q(claim))
+        let held = held_claim_under(&p, &parent, sk);
+        (parent, reference, held)
     }
 
-    /// P conformance rule 8 for a conditional parent: `C_p` is signed by the
-    /// trader device (SoFi Amendment S20), and P's key is the key of the `F`
+    /// P conformance rule 8 for a conditional parent: `C_p` is held as the
+    /// parent's signed `F` and its `P` (SoFi Amendment S40), and P's key
+    /// is the key of the `F`
     /// whose id P names — in hand, or the
     /// item is missing; another key, or an `F` at another position, does not
     /// conform. An `F` that is not the one P names binds nothing, whatever
     /// key it carries.
     #[test]
     fn a_conditional_parent_binds_p_to_the_key_of_the_f_that_installed_it() {
-        let (other_pk, _) = generate_sphincs_keypair().unwrap();
+        let (other_pk, other_sk) = generate_sphincs_keypair().unwrap();
         let case = |named: &TraderFulfillmentBody,
                     in_hand: Option<&TraderFulfillmentBody>,
                     reference,
@@ -1464,7 +1403,7 @@ mod tests {
             fulfillment_conformance(&fb, &f_sig, &ev)
         };
 
-        let (ours, reference, claim) = conditional_parent(P_POS, pk());
+        let (ours, reference, claim) = conditional_parent(P_POS, pk(), sk());
         assert_eq!(
             case(&ours, Some(&ours), reference, claim.clone()),
             Ok(FulfillmentConformance::Valid)
@@ -1475,7 +1414,7 @@ mod tests {
                 fulfillment_id: derive::fulfillment_id(&ours)
             })
         );
-        let (theirs, reference, claim) = conditional_parent(P_POS, &other_pk);
+        let (theirs, reference, claim) = conditional_parent(P_POS, &other_pk, &other_sk);
         assert_eq!(
             case(&theirs, Some(&theirs), reference, claim.clone()),
             invalid(FulfillmentConformanceError::KeyIsNotTheParentClaimants)
@@ -1497,7 +1436,7 @@ mod tests {
                 fulfillment_id: derive::fulfillment_id(&theirs)
             })
         );
-        let (elsewhere, reference, claim) = conditional_parent(P_POS + 1, pk());
+        let (elsewhere, reference, claim) = conditional_parent(P_POS + 1, pk(), sk());
         assert_eq!(
             case(&elsewhere, Some(&elsewhere), reference, claim),
             invalid(FulfillmentConformanceError::ParentClaimIsAnotherPosition)
@@ -1522,10 +1461,7 @@ mod tests {
     #[test]
     fn what_the_exercise_decides_alone_is_decided_before_any_read() {
         let r = rig();
-        let envelope = PrecommitEnvelope {
-            body: r.precommit.clone(),
-            signature: r.precommit_sig.clone(),
-        };
+        let envelope = r.precommit.clone();
         assert_eq!(
             conformance_invalid_in_hand(
                 &envelope,
@@ -1565,7 +1501,11 @@ mod tests {
             invalid(FulfillmentConformanceError::FulfillmentUnsigned)
         );
         assert_eq!(
-            fulfillment_conformance(&r.fulfillment, &r.precommit_sig, &ev),
+            fulfillment_conformance(
+                &r.fulfillment,
+                &sphincs_sign(sk(), &precommit_id(&r.precommit)).unwrap(),
+                &ev
+            ),
             invalid(FulfillmentConformanceError::FulfillmentDoesNotVerify)
         );
         // Signed, and verifying, under a key that is not the one P committed.
@@ -1737,10 +1677,7 @@ mod tests {
             let p = bent.precommit;
             let f = fulfillment_of(&p, &bent.preimage, r.fulfillment.attempts().to_vec());
             let mut ev = everything(r);
-            ev.precommit = PrecommitEnvelope {
-                signature: sign_p(&p),
-                body: p,
-            };
+            ev.precommit = p;
             ev.preimage = bent.preimage;
             ev.setups = bent.evidence.setups;
             (rho, fulfillment_conformance(&f, &sign_f(&f), &ev))
@@ -1776,10 +1713,7 @@ mod tests {
         let p = rebuild(&r.precommit, legs);
         let f = fulfillment_of(&p, &r.preimage, r.fulfillment.attempts().to_vec());
         let mut ev = everything(r);
-        ev.precommit = PrecommitEnvelope {
-            signature: sign_p(&p),
-            body: p,
-        };
+        ev.precommit = p;
         assert_eq!(
             fulfillment_conformance(&f, &sign_f(&f), &ev),
             invalid(FulfillmentConformanceError::LegsDoNotMatchPreimage)
@@ -1817,10 +1751,7 @@ mod tests {
         let p = bent.precommit;
         let f = fulfillment_of(&p, &bent.preimage, r.fulfillment.attempts().to_vec());
         let mut ev = everything(r);
-        ev.precommit = PrecommitEnvelope {
-            signature: sign_p(&p),
-            body: p,
-        };
+        ev.precommit = p;
         ev.preimage = bent.preimage;
         ev.closure.insert(
             ValidationRef::ContentAddr {
@@ -1848,10 +1779,7 @@ mod tests {
         let mut legs = r.precommit.legs().to_vec();
         legs[0].parent_root = token(0x99);
         let mut another_p = everything(r);
-        another_p.precommit = PrecommitEnvelope {
-            body: rebuild(&r.precommit, legs),
-            signature: r.precommit_sig.clone(),
-        };
+        another_p.precommit = rebuild(&r.precommit, legs);
         // Unsigned F and not its P in hand: item 2 refuses over item 1.
         assert_eq!(
             fulfillment_conformance(&r.fulfillment, &[], &another_p),

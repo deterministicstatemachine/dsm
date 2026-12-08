@@ -105,6 +105,18 @@ pub enum CellOwnership {
     /// Nothing of an offline step between boards changes: members take part
     /// only when a step is published for settling.
     OfflineOrigin,
+    /// A DLV's successor key `K^(a)(v, R)`. The cell is the DLV's (owner,
+    /// 2026-12-05: "it shouldn't be able to write unless it checks out"): a
+    /// write is kept only when its value is a route entry for this cell
+    /// carrying an exercise that recognizes, its signatures and every leg's
+    /// proof verifying, with a leg at exactly this key.
+    VaultAttempt,
+    /// A DLV's header cell `K_hdr(v, R_0)`: a write is kept only when its
+    /// value is a route entry for this cell carrying an exercise that
+    /// recognizes, with a record of the vault whose chain starts at `R_0`;
+    /// and at the leader, only when that record's proof extends the proof of
+    /// the leader's last entry ([`admit_cell_append`]).
+    VaultHeader,
 }
 
 /// The namespaces of owned cells.
@@ -126,6 +138,11 @@ pub fn ownership(namespace: &[u8]) -> CellOwnership {
         CellOwnership::OfflineOrigin
     } else if namespace == crate::app_cell::namespace() {
         CellOwnership::Application
+    } else if namespace == crate::common::domain_tags::TAG_DSM_SOFI_SUCC_CELL_V2.source_bytes() {
+        CellOwnership::VaultAttempt
+    } else if namespace == crate::common::domain_tags::TAG_DSM_SOFI_VAULT_HEADER_CELL.source_bytes()
+    {
+        CellOwnership::VaultHeader
     } else if owned_namespaces().contains(&namespace) {
         CellOwnership::Owned
     } else {
@@ -260,6 +277,8 @@ pub enum CellWriteRefusal {
     /// `F` that, with the genesis it carries, names this cell and verifies
     /// under its own key: why.
     FulfillmentNotAuthorized(String),
+    /// A DLV's cell: the write is no exercise the DLV keeps there: why.
+    ExerciseNotAuthorized(String),
     /// The proof's key did not sign this write.
     Signature,
     /// The signature could not be checked.
@@ -301,6 +320,9 @@ impl core::fmt::Display for CellWriteRefusal {
                 f,
                 "the fulfillment cell write carries no F its trader signed for this cell: {why}"
             ),
+            Self::ExerciseNotAuthorized(why) => {
+                write!(f, "the DLV does not keep this write: {why}")
+            }
             Self::Signature => write!(f, "the proof's key did not sign this write"),
             Self::Crypto(why) => write!(f, "the signature could not be checked: {why}"),
             Self::Retired => write!(f, "no member keeps a write in this namespace any more"),
@@ -456,6 +478,18 @@ pub fn admit_cell_write(
                 Err(why) => Err(CellWriteRefusal::WriteNotAuthorized(format!("{why:?}"))),
             }
         }
+        CellOwnership::VaultAttempt => {
+            let entry = delivered_entry(namespace, key, value, proof)?;
+            crate::sofi::exercise::attempt_write_occupying(&entry.value, key)
+                .map(drop)
+                .map_err(|why| CellWriteRefusal::ExerciseNotAuthorized(why.to_string()))
+        }
+        CellOwnership::VaultHeader => {
+            let entry = delivered_entry(namespace, key, value, proof)?;
+            crate::sofi::exercise::header_write_occupying(&entry.value, key)
+                .map(drop)
+                .map_err(|why| CellWriteRefusal::ExerciseNotAuthorized(why.to_string()))
+        }
         CellOwnership::Directory => {
             if proof.is_empty() {
                 return Err(CellWriteRefusal::NoProof);
@@ -477,6 +511,34 @@ pub fn admit_cell_write(
             signed_by(&write.ak_public_key, &target, &write.write_signature)
         }
     }
+}
+
+/// The check a member runs as it appends `value` at `key` in `namespace`,
+/// holding the cell's lock, with `last`, the value it holds last at the key
+/// (`None` for none): the order a DLV's header keeps at its leader
+/// ([`crate::sofi::exercise::header_extends`]). Every other cell keeps its
+/// values in arrival order and checks nothing here. Run after
+/// [`admit_cell_write`] admitted `value`.
+pub fn admit_cell_append(
+    namespace: &[u8],
+    key: &[u8; 32],
+    last: Option<&[u8]>,
+    value: &[u8],
+) -> Result<(), CellWriteRefusal> {
+    if ownership(namespace) != CellOwnership::VaultHeader {
+        return Ok(());
+    }
+    let entry = entry_naming(namespace, key, value)?;
+    let last = last
+        .and_then(crate::route_chain::RouteEntry::decode)
+        .filter(|l| l.namespace == namespace && l.key == *key);
+    crate::sofi::exercise::header_extends(
+        &entry.value,
+        key,
+        entry.position,
+        last.as_ref().map(|l| l.value.as_slice()),
+    )
+    .map_err(|why| CellWriteRefusal::ExerciseNotAuthorized(why.to_string()))
 }
 
 #[cfg(test)]
@@ -737,8 +799,10 @@ mod tests {
     /// refused at the cell the changed claim names; so is the trader's own
     /// key under another AttA, a claim delivered at another device's or
     /// genesis's register, and the trader's claim in an entry of another
-    /// namespace. Both claim kinds: the single-root envelope and the signed
-    /// `C_q`.
+    /// namespace. Both claim kinds: the single-root envelope and the trade
+    /// `K_root(q)` holds, `F` signed once and the `P` it names (SoFi
+    /// Amendment S40), each of whose fields is changed with `F`'s signature
+    /// kept.
     /// MUTATION CONTROL: dropping the claim check in `admit_cell_write`
     /// keeps every altered claim and turns this red; dropping only the
     /// namespace half of the delivered entry's comparison keeps the entry of
@@ -750,7 +814,7 @@ mod tests {
         use crate::economic::claim_envelope::device_fixture::device;
         use crate::economic::claim_envelope::sign_economic_root_claim;
         use crate::economic::register::{economic_root_namespace, economic_root_register_key};
-        use crate::sofi::wire::{SignedSofiResolutionClaim, SofiResolutionClaim};
+        use crate::sofi::wire::{SofiResolutionClaim, TraderFulfillmentBody, TraderPrecommitBody};
         use crate::types::proto as generated;
         use prost::Message;
         let ns = economic_root_namespace();
@@ -876,8 +940,9 @@ mod tests {
             "the trader's claim in an entry of another namespace"
         );
 
-        // The signed C_q.
-        let c_q = SofiResolutionClaim {
+        // The trade K_root(q) holds: F, signed once, and the P it names.
+        use crate::economic::claim_envelope::device_fixture::{held_under_signature, trade};
+        let shape = SofiResolutionClaim {
             genesis,
             device_id: trader.devid,
             position: 7,
@@ -885,73 +950,72 @@ mod tests {
             realize_root: [0xA1; 32],
             void_root: [0xB1; 32],
         };
-        let digest = crate::sofi::derive::resolution_claim_signing_digest(
-            &c_q,
-            ALG,
-            &trader.pk,
-            &trader.att_a,
-        );
-        let c_q_signature =
-            crate::crypto::sphincs::sphincs_sign(&trader.sk, &digest).expect("signs");
-        let sealed = |claim: SofiResolutionClaim, pk: &[u8], att_a: [u8; 32]| {
-            SignedSofiResolutionClaim::new(claim, ALG, pk, att_a, &c_q_signature)
-                .expect("a claim's shape")
-                .encode()
-        };
-        assert_eq!(
+        let (p, f) = trade(&shape, &trader, trader.att_a).expect("the trade");
+        let f_signature = crate::crypto::sphincs::sphincs_sign(
+            &trader.sk,
+            &crate::sofi::derive::fulfillment_signing_digest(&f),
+        )
+        .expect("signs");
+        let held_at = |p: &TraderPrecommitBody, f: &TraderFulfillmentBody, signature: &[u8]| {
             admit_at(
-                &genesis,
-                &trader.devid,
-                7,
-                sealed(c_q, &trader.pk, trader.att_a)
-            ),
-            Ok(())
-        );
-        let altered: [Alteration<SofiResolutionClaim>; 6] = [
+                p.genesis(),
+                p.device_id(),
+                f.position(),
+                held_under_signature(p, f, signature).expect("a trade's shape"),
+            )
+        };
+        assert_eq!(held_at(&p, &f, &f_signature), Ok(()));
+        // P's fields: another P is not the one F names.
+        let altered: [Alteration<SofiResolutionClaim>; 4] = [
             ("genesis", |c| c.genesis = [0x12; 32]),
             ("device id", |c| c.device_id = [0xD1; 32]),
-            ("position", |c| c.position = 8),
-            ("fulfillment id", |c| c.fulfillment_id = [0xF2; 32]),
             ("realize root", |c| c.realize_root = [0xA2; 32]),
             ("void root", |c| c.void_root = [0xB2; 32]),
         ];
         for (field, alter) in altered {
-            let mut c = c_q;
+            let mut c = shape;
             alter(&mut c);
+            let (other_p, _) = trade(&c, &trader, trader.att_a).expect("the altered trade");
             assert!(
-                refused(admit_at(
-                    &c.genesis,
-                    &c.device_id,
-                    c.position,
-                    sealed(c, &trader.pk, trader.att_a)
-                )),
-                "a C_q with its {field} changed after signing"
+                refused(held_at(&other_p, &f, &f_signature)),
+                "a P with its {field} changed after F was signed"
             );
         }
+        // F's fields, its signature kept.
+        let f_with = |position: u64, set: Vec<[u8; 32]>, pk: &[u8], att_a: [u8; 32]| {
+            TraderFulfillmentBody::new(
+                *f.precommit_id(),
+                set,
+                f.attempts().to_vec(),
+                position,
+                ALG,
+                pk,
+                att_a,
+            )
+            .expect("an F's shape")
+        };
+        let set = f.policy_fulfillment_set().to_vec();
+        let altered_f = [
+            ("position", f_with(8, set.clone(), &trader.pk, trader.att_a)),
+            (
+                "policy set",
+                f_with(7, vec![[0x3A; 32]], &trader.pk, trader.att_a),
+            ),
+            ("AK", f_with(7, set.clone(), &other.pk, trader.att_a)),
+            ("AttA", f_with(7, set, &trader.pk, other.att_a)),
+        ];
+        for (field, other_f) in altered_f {
+            assert!(
+                refused(held_at(&p, &other_f, &f_signature)),
+                "an F with its {field} changed after signing"
+            );
+        }
+        let mut flipped = f_signature.clone();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 0x01;
         assert!(
-            refused(admit_at(
-                &genesis,
-                &trader.devid,
-                7,
-                sealed(c_q, &other.pk, trader.att_a)
-            )),
-            "a C_q naming another AK"
-        );
-        assert!(
-            refused(admit_at(
-                &genesis,
-                &trader.devid,
-                7,
-                sealed(c_q, &trader.pk, other.att_a)
-            )),
-            "a C_q naming another AttA"
-        );
-        let mut tampered = sealed(c_q, &trader.pk, trader.att_a);
-        let last = tampered.len() - 1;
-        tampered[last] ^= 0x01;
-        assert!(
-            refused(admit_at(&genesis, &trader.devid, 7, tampered)),
-            "a C_q with a flipped signature byte"
+            refused(held_at(&p, &f, &flipped)),
+            "an F with a flipped signature byte"
         );
     }
 

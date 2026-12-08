@@ -29,6 +29,11 @@ pub struct AggregateClaims {
 /// Research build: a run of consecutive steps of one SoFi vault, as a reader sees it: the vault, the tree root the
 /// run starts from and the one it ends at, the last step's new generation, its external commitment, its attempt key,
 /// and, when it is a release, the digest of the verdict cell and outcome it names (zeros otherwise).
+///
+/// `parent` is the commitment of the proof the last step extended: that proof's public statement digest, which the
+/// step recomputes from the proof's own claims and deferred claim before it verifies the proof against it. It binds
+/// everything the parent proof states, its own `parent` included, so a chain is one sequence of proofs and no other
+/// with the same roots. `r_first` when the chain starts at this step, which extended no proof.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VaultChain {
     pub vault_id: [u8; 32],
@@ -38,6 +43,7 @@ pub struct VaultChain {
     pub external_commitment: [u8; 32],
     pub attempt_key: [u8; 32],
     pub op_digest: [u8; 32],
+    pub parent: [u8; 32],
 }
 
 /// Which covered claims an aggregation proves.
@@ -131,13 +137,13 @@ impl AggregateClaims {
 
 impl VaultChain {
     /// The byte length of [`Self::to_bytes`].
-    pub const BYTES: usize = 6 * 32 + 8;
+    pub const BYTES: usize = 7 * 32 + 8;
 
-    /// The vault, the first root, the last root, the generation (`u64`), the external commitment, the attempt key and
-    /// the op digest.
+    /// The vault, the first root, the last root, the generation (`u64`), the external commitment, the attempt key,
+    /// the op digest and the parent proof's commitment.
     pub fn to_bytes(&self) -> [u8; Self::BYTES] {
         let mut out = [0; Self::BYTES];
-        let parts: [&[u8]; 7] = [
+        let parts: [&[u8]; 8] = [
             &self.vault_id,
             &self.r_first,
             &self.r_last,
@@ -145,6 +151,7 @@ impl VaultChain {
             &self.external_commitment,
             &self.attempt_key,
             &self.op_digest,
+            &self.parent,
         ];
         let mut at = 0;
         for part in parts {
@@ -165,6 +172,7 @@ impl VaultChain {
             external_commitment: d32(104),
             attempt_key: d32(136),
             op_digest: d32(168),
+            parent: d32(200),
         }
     }
 }
@@ -183,6 +191,7 @@ mod tests {
             external_commitment: [5; 32],
             attempt_key: [6; 32],
             op_digest: [7; 32],
+            parent: [8; 32],
         };
         for (da_commitment, vault) in [
             (None, None),

@@ -890,20 +890,39 @@ pub async fn pool_share(admin: &DBPool, databases: &[String]) -> anyhow::Result<
 
 // ── keyed cells and indexes: bytes in, bytes out ───────────────────────────
 
+/// The check a member runs as it appends a value, holding the cell's lock:
+/// `(namespace, key, the value it holds last at the key, the value)`. The
+/// store runs it and keeps nothing it refuses; what it checks is Core's.
+pub type AppendCheck<'a> =
+    &'a (dyn Fn(&[u8], &[u8; 32], Option<&[u8]>, &[u8]) -> std::result::Result<(), String> + Sync);
+
+/// An append its check refused: why. Nothing of its write was kept.
+#[derive(Debug)]
+pub struct AppendRefused(pub String);
+
+impl std::fmt::Display for AppendRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the append was refused: {}", self.0)
+    }
+}
+
+impl std::error::Error for AppendRefused {}
+
 /// Keep `value` for `(namespace, key)`, after anything already held there,
 /// and return its arrival record's `(index, running hash)` (storage spec
-/// §6, §14). Nothing is compared and nothing is refused. The write is
+/// §6, §14), once `check` admits it after the value held last. The write is
 /// durable before it is acknowledged.
 pub async fn put_cell(
     pool: &Pool,
     namespace: &[u8],
     key: &[u8],
     value: &[u8],
+    check: AppendCheck<'_>,
 ) -> Result<(u64, [u8; 32])> {
     let mut client = pool.get().await?;
     let tx = begin_durable_write(&mut client).await?;
     lock_cells(&tx, [(namespace, key)]).await?;
-    let record = append_cell_entry(&tx, namespace, key, value).await?;
+    let record = append_cell_entry(&tx, namespace, key, value, check).await?;
     tx.commit().await?;
     Ok(record)
 }
@@ -916,6 +935,7 @@ pub async fn put_cell(
 pub async fn put_cells(
     pool: &Pool,
     entries: &[(Vec<u8>, Vec<u8>, Vec<u8>)],
+    check: AppendCheck<'_>,
 ) -> Result<Vec<(u64, [u8; 32])>> {
     if entries
         .iter()
@@ -934,7 +954,7 @@ pub async fn put_cells(
     .await?;
     let mut records = Vec::with_capacity(entries.len());
     for (namespace, key, value) in entries {
-        records.push(append_cell_entry(&tx, namespace, key, value).await?);
+        records.push(append_cell_entry(&tx, namespace, key, value, check).await?);
     }
     tx.commit().await?;
     Ok(records)
@@ -975,18 +995,22 @@ async fn append_cell_entry(
     namespace: &[u8],
     key: &[u8],
     value: &[u8],
+    check: AppendCheck<'_>,
 ) -> Result<(u64, [u8; 32])> {
     let key32: [u8; 32] = key
         .try_into()
         .map_err(|_| anyhow::anyhow!("cell key is not 32 bytes"))?;
     let last = tx
         .query_opt(
-            "SELECT arrival_index, running_hash FROM cells
+            "SELECT arrival_index, running_hash, value FROM cells
              WHERE namespace = $1 AND cell_key = $2
              ORDER BY arrival_index DESC LIMIT 1",
             &[&namespace, &key],
         )
         .await?;
+    let last_value: Option<Vec<u8>> = last.as_ref().map(|row| row.get(2));
+    check(namespace, &key32, last_value.as_deref(), value)
+        .map_err(|why| anyhow::Error::new(AppendRefused(why)))?;
     let (prev_index, prev_hash) = match last {
         Some(row) => {
             let i: i64 = row.get(0);

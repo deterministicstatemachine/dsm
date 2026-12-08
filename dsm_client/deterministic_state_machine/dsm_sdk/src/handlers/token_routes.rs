@@ -1687,12 +1687,15 @@ impl AppRouterImpl {
         // which runs before the durable write — no pre-check can be more
         // authoritative than that, so the error is surfaced verbatim.
         //
-        // 3.5b: the burn is an ADMITTED economic debit — the fence-coupled
-        // advance, evidence publication, registration and validation all run
-        // before this route reports success. An unadmitted local burn would
-        // leave the validated R_econ value intact for an adversarial
-        // producer while the units disappear locally.
-        let outcome = match crate::sdk::economic_admission_flow::admitted_self_loop_operation(
+        // 3.5b: the burn is an ADMITTED economic debit — evidence
+        // publication, registration and validation all run before this route
+        // reports success. Under DSM Amendment A45 its step is staged with
+        // the pending admission and installed, debiting once, only in the
+        // admit transaction: a burn whose position is lost, or not yet final,
+        // debits nothing. An unadmitted local burn would leave the validated
+        // R_econ value intact for an adversarial producer while the units
+        // disappear locally.
+        if let Err(e) = crate::sdk::economic_admission_flow::admitted_self_loop_operation(
             &self.core_sdk,
             op,
             &deltas,
@@ -1703,18 +1706,15 @@ impl AppRouterImpl {
         )
         .await
         {
-            Ok((o, ..)) => o,
-            Err(e) => return err(format!("token.burn: {e}")),
+            return err(format!("token.burn: {e}"));
+        }
+        // The balance is the installed head's, as the admission left it.
+        let head = match self.core_sdk.device_head() {
+            Some(head) => head,
+            None => return err("token.burn: no device head after the admission".to_string()),
         };
-
-        let new_balance = outcome.new_device_state.balance(&policy_commit);
-        self.write_token_projection(
-            &dev_id,
-            &req.token_id,
-            &policy_commit,
-            &outcome,
-            new_balance,
-        );
+        let new_balance = head.balance(&policy_commit);
+        self.write_token_projection(&dev_id, &req.token_id, &policy_commit, &head, new_balance);
 
         pack_envelope_ok(generated::envelope::Payload::TokenBurnResponse(
             generated::TokenBurnResponse {
@@ -1734,7 +1734,7 @@ impl AppRouterImpl {
         dev_id: &[u8; 32],
         token_id: &str,
         policy_commit: &[u8; 32],
-        outcome: &dsm::types::device_state::AdvanceOutcome,
+        head: &dsm::types::device_state::RealizedHead,
         balance: u64,
     ) {
         let device_txt = crate::util::text_id::encode_base32_crockford(dev_id);
@@ -1744,7 +1744,7 @@ impl AppRouterImpl {
                     &device_txt,
                     token_id,
                     policy_commit,
-                    &outcome.new_device_state,
+                    head,
                     balance,
                     locked,
                 )

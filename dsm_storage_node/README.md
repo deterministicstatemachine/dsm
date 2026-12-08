@@ -184,7 +184,7 @@ and `ca_cert` (the CA that member's operator holds, which mirror sync pins that
 set-mate to). Seven keys default when absent and are refused when of the wrong
 type: `network.max_connections` (256), `network.max_open_connections` (4096),
 `network.max_open_connections_per_peer` (128), `http.body_limit_bytes`
-(1,048,576), `http.request_timeout_secs` (60), `http.header_read_timeout_secs`
+(2,097,152), `http.request_timeout_secs` (60), `http.header_read_timeout_secs`
 (10) and `database.max_connections` (32, the pool's size; it must be more than
 the connections waits on spools may hold). The database connection requires TLS
 unless its URL says

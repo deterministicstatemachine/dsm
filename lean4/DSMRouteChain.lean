@@ -5,8 +5,11 @@
   members hold x") the successor-cell and reserve models used (G15).
 
     - ROUTE         a cell's route is r0..r4 over the committed set; r0 is the
-                    leader. A writer writes leader first, and every copy after
-                    the leader carries the chain so far.
+                    leader. A writer writes leader first, then every later seat
+                    at once, each copy carrying the leader's record and nothing
+                    else (SoFi Amendment S42). The model counts the later seats
+                    holding a copy of x, in no order, so it states that rule
+                    exactly; nothing here needed a chain between later seats.
     - LEADER LINK   valid for the first value that reached the leader, and for
                     no other: every later copy carries the leader's record, so a
                     loser's copies are links of nothing.

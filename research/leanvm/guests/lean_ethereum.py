@@ -390,9 +390,12 @@ FLOCK_SKIP_GRIND_BITS = FLOCK_SKIP_GRIND_BITS_PLACEHOLDER
 FLOCK_ROUND_GRIND_BITS = FLOCK_ROUND_GRIND_BITS_PLACEHOLDER
 FLOCK_ALPHA_GRIND_BITS = FLOCK_ALPHA_GRIND_BITS_PLACEHOLDER
 # Research build: a node may prove one SoFi vault step (guests/vault_step.py, spliced in after these). Its statement
-# carries VS_CELLS vault-chain cells (statement.rs `vault_cells`): v, R_first, R_last, E, K, the generation, a 1, and
-# the last step's op digest (a release's; zeros otherwise).
-VS_CELLS = 14
+# carries VS_CELLS vault-chain cells (statement.rs `vault_cells`): v, R_first, R_last, E, K, the generation, a 1,
+# the last step's op digest (a release's; zeros otherwise), and the commitment of the proof the step extended: the two
+# words of that proof's statement digest as this node rebuilt it (R_first for a chain that starts here). The step
+# itself writes the first VS_STEP_CELLS of them.
+VS_CELLS = 16
+VS_STEP_CELLS = 14
 B3_IV0 = B3_IV0_PLACEHOLDER
 B3_IV1 = B3_IV1_PLACEHOLDER
 
@@ -5171,7 +5174,7 @@ def main():
     assert vs_on * vs_on == vs_on
     if vs_on == 1:
         vs_step(vs_out, 0)
-        for i in unroll(0, VS_CELLS):
+        for i in unroll(0, VS_STEP_CELLS):
             if const(i // 2 != 1):
                 own_vault[GEN ** i] = vs_out[GEN ** i]
         chained = hint_witness("vs_chained")
@@ -5186,9 +5189,18 @@ def main():
             assert prev[GEN ** 5] == vs_out[GEN ** 3]
             own_vault[GEN ** 2] = prev[GEN ** 2]
             own_vault[GEN ** 3] = prev[GEN ** 3]
+            # The parent proof's commitment: the statement digest rebuilt above from the first child's own claims
+            # and deferred claim, the one that child's proof was verified against.
+            own_vault[GEN ** 14] = child_pi[1]
+            own_vault[GEN ** 15] = child_pi[GEN]
         else:
+            # A chain starts at the vault's origin: its first step makes generation 1, from the generation-0
+            # state whose owner coordinates derive v (vs_step, 1).
+            assert vs_out[GEN ** 10] == 1
             own_vault[GEN ** 2] = vs_out[GEN ** 2]
             own_vault[GEN ** 3] = vs_out[GEN ** 3]
+            own_vault[GEN ** 14] = vs_out[GEN ** 2]
+            own_vault[GEN ** 15] = vs_out[GEN ** 3]
     else:
         for i in unroll(0, VS_CELLS):
             own_vault[GEN ** i] = 0

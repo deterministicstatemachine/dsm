@@ -39,6 +39,8 @@ use crate::sdk::sofi_sdk::{Produced, ToPublish};
 use crate::sdk::storage_io::{append_to_index, put_immutable, resolve_locator, resolve_locator_all};
 use crate::sdk::storage_set::StorageSet;
 
+use std::collections::BTreeMap;
+
 type D32 = [u8; 32];
 
 fn wire_err(e: impl core::fmt::Display) -> DsmError {
@@ -57,11 +59,36 @@ pub struct Published {
     pub indexed: Vec<(Locator, u32)>,
 }
 
+/// What this process published and read back `Stored`, with every locator
+/// taken, by storage set and address. An address is its bytes and `Stored`
+/// never ends (§5: there is no overwrite path), so publishing the same object
+/// again in the same process puts, indexes and reads nothing: the first
+/// publication is the fact. A process that stopped before it finished holds
+/// nothing here and publishes again.
+static PUBLISHED: std::sync::LazyLock<std::sync::Mutex<BTreeMap<(D32, D32), Published>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeMap::new()));
+
+fn published_before(set: &StorageSet, addr: &D32) -> Result<Option<Published>, DsmError> {
+    Ok(PUBLISHED
+        .lock()
+        .map_err(|e| wire_err(format!("the published objects: {e}")))?
+        .get(&(crate::sdk::route_seats::reached_at(set), *addr))
+        .cloned())
+}
+
 /// Put `object` at every member, index it under every locator of its kind,
-/// and read `Stored` back.
+/// once per process for each object. `stored` is three members' answers that
+/// they took it (SoFi Amendment S42): nothing is read back. A reader decides
+/// `Stored` for itself from what members serve; a member that answered and
+/// does not serve makes the object unavailable, which no read-back could
+/// prevent, and never makes anything else accepted.
 pub async fn publish(set: &StorageSet, object: &Publication<'_>) -> Result<Published, DsmError> {
     let bytes = object.object_bytes().map_err(wire_err)?;
-    let (addr, ..) = put_immutable(set, object.namespace(), &bytes).await?;
+    let addr = dsm::storage_object::immutable_addr(object.namespace(), &bytes);
+    if let Some(published) = published_before(set, &addr)? {
+        return Ok(published);
+    }
+    let (addr, took) = put_immutable(set, object.namespace(), &bytes).await?;
     // Each locator is an index of its own: the appends go at once, and are
     // reported in the order the object names its locators.
     let addr_ref = &addr;
@@ -75,16 +102,36 @@ pub async fn publish(set: &StorageSet, object: &Publication<'_>) -> Result<Publi
             },
         ))
         .await?;
-    // The fact, from the members' answers — never from the fanout; a short
-    // read-back is repaired at every member first (§21).
-    let stored = crate::sdk::storage_io::read_back_or_repair(set, object.namespace(), &bytes)
-        .await?
-        .is_some();
-    Ok(Published {
+    let stored = took as usize >= dsm::sofi::wire::STORAGE_FINALITY_COUNT;
+    let published = Published {
         addr,
         stored,
         indexed,
-    })
+    };
+    // Stored, every locator taken: the object is its bytes for every
+    // later reader in this process, which takes it from here and fetches
+    // nothing.
+    if published.stored && published.indexed.iter().all(|(_, took)| *took > 0) {
+        for (locator, _) in &published.indexed {
+            crate::storage::client_db::own_publication::keep(
+                locator.index_namespace,
+                &locator.locator,
+                &addr,
+                &bytes,
+            )
+            .map_err(|e| wire_err(format!("own publication: {e}")))?;
+        }
+        crate::sdk::final_reads::keep_stored_object(&addr, &bytes);
+        crate::sdk::final_reads::keep_object(object.namespace(), &addr, &bytes);
+        PUBLISHED
+            .lock()
+            .map_err(|e| wire_err(format!("the published objects: {e}")))?
+            .insert(
+                (crate::sdk::route_seats::reached_at(set), addr),
+                published.clone(),
+            );
+    }
+    Ok(published)
 }
 
 /// Publish everything a produced operation hands back. `operation_signature`
@@ -129,10 +176,7 @@ pub fn produced_publications<'a>(
                 body,
                 signature: operation_signature,
             },
-            ToPublish::Precommit(signed) => Publication::Precommit {
-                body: &signed.body,
-                signature: &signed.signature,
-            },
+            ToPublish::Precommit(body) => Publication::Precommit(body),
             ToPublish::Preimage(preimage) => Publication::Preimage(preimage),
             ToPublish::PolicyFulfillment(body) => Publication::PolicyFulfillment(body),
             ToPublish::Fulfillment(body) => Publication::Fulfillment {
@@ -150,7 +194,32 @@ async fn fetch<T>(
     locator: &D32,
     recognize: impl Fn(&[u8]) -> Option<(D32, T)>,
 ) -> Result<Resolved<T>, DsmError> {
+    // An object this device published `Stored` under the locator, whose
+    // identity its bytes re-derive as the locator, is the object.
+    if let Some(own) = own_published(index_namespace, locator, &recognize)?
+        .into_iter()
+        .next()
+    {
+        return Ok(Resolved::Kept(own));
+    }
     resolve_locator(set, index_namespace, locator, LOCATOR_BUDGET, recognize).await
+}
+
+/// What this device published `Stored` under `(index_namespace, locator)`
+/// that `recognize` recognizes as naming the locator.
+pub(crate) fn own_published<T>(
+    index_namespace: &[u8],
+    locator: &D32,
+    recognize: &impl Fn(&[u8]) -> Option<(D32, T)>,
+) -> Result<Vec<T>, DsmError> {
+    let objects = crate::storage::client_db::own_publication::at(index_namespace, locator)
+        .map_err(|e| wire_err(format!("own publications: {e}")))?;
+    Ok(objects
+        .iter()
+        .filter_map(|bytes| recognize(bytes))
+        .filter(|(identity, _)| identity == locator)
+        .map(|(_, object)| object)
+        .collect())
 }
 
 /// The setup at `ρ`: `Kept` once its envelope is `Stored` and re-derives `ρ`.
@@ -214,14 +283,26 @@ pub async fn fetch_setup_for(
 pub async fn fetch_precommit(
     set: &StorageSet,
     precommit_id: &D32,
-) -> Result<Resolved<Signed<TraderPrecommitBody>>, DsmError> {
+) -> Result<Resolved<TraderPrecommitBody>, DsmError> {
     fetch(
         set,
         TAG_DSM_SOFI_TRADER_PRECOMMIT_ID.source_bytes(),
         precommit_id,
-        recognize_precommit,
+        precommit_at,
     )
     .await
+}
+
+/// `P` as storage holds it, bare (SoFi Amendment S40), with its id. Bytes
+/// that are not a canonical `P` are not this locator's object.
+fn precommit_at(bytes: &[u8]) -> Option<(D32, TraderPrecommitBody)> {
+    match recognize_precommit(bytes) {
+        Ok(found) => Some(found),
+        Err(why) => {
+            log::info!("[sofi fetch] not a precommit: {why}");
+            None
+        }
+    }
 }
 
 /// `P(E)` by `E`: the one preimage under `L(E)` that recomputes `E`.
@@ -264,4 +345,56 @@ pub async fn fetch_fulfillment(
         recognize_fulfillment,
     )
     .await
+}
+
+#[cfg(test)]
+mod own_publication_tests {
+    //! What this device published is answered from what it kept only when
+    //! the kept bytes re-derive the locator they are asked for (SoFi
+    //! Amendment S44): bytes kept under another identity's locator are never
+    //! the object.
+
+    use super::*;
+
+    /// An object's identity, derived from its bytes alone.
+    fn identity(bytes: &[u8]) -> Option<(D32, Vec<u8>)> {
+        Some((dsm::storage_cell::entry_digest(bytes), bytes.to_vec()))
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_kept_object_is_answered_only_under_the_identity_its_bytes_derive() {
+        crate::economic_fixtures::use_test_storage_dir();
+        crate::storage::client_db::reset_database_for_tests();
+        let namespace = TAG_DSM_SOFI_SETUP_REF.source_bytes();
+        let object = b"the object this device published".to_vec();
+        let its_locator = dsm::storage_cell::entry_digest(&object);
+        crate::storage::client_db::own_publication::keep(
+            namespace,
+            &its_locator,
+            &its_locator,
+            &object,
+        )
+        .expect("kept");
+        // Bytes planted under another object's locator: kept here, but they
+        // derive their own identity, not the one asked for.
+        let other_locator = dsm::storage_cell::entry_digest(b"another object");
+        let planted = b"planted under another identity".to_vec();
+        crate::storage::client_db::own_publication::keep(
+            namespace,
+            &other_locator,
+            &dsm::storage_cell::entry_digest(&planted),
+            &planted,
+        )
+        .expect("kept");
+        assert_eq!(
+            own_published(namespace, &its_locator, &identity).expect("read"),
+            vec![object]
+        );
+        assert_eq!(
+            own_published(namespace, &other_locator, &identity).expect("read"),
+            Vec::<Vec<u8>>::new(),
+            "bytes that derive another identity are not the object at this locator"
+        );
+    }
 }

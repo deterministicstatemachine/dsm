@@ -26,12 +26,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::ccb::StorageSetMembers;
 use crate::economic::lineage::{AcceptedClaim, ValidatedEconomicRoot};
 use crate::economic::provenance::{PeerLineageFailure, ValidatedPeerTransition};
-use crate::economic::register::{check_root_completion, root_completion};
+use crate::economic::register::{root_completion};
 use crate::economic::state::EconomicLeafState;
 use crate::economic::tree::EconomicSmt;
 use crate::route_chain::{
-    completion_digest, CellEvidence, CellFact, ChainState, CompletionProof, Missing as CellMissing,
-    ProofInvalid, ProofRefusal, RouteEntry, RoutedCell,
+    CellEvidence, CellFact, ChainState, CompletionProof, Missing as CellMissing, RoutedCell,
 };
 
 use super::conformance::{
@@ -40,41 +39,38 @@ use super::conformance::{
 };
 use super::derive;
 use super::computed::{
-    check_match_completion, check_start_completion, match_completion, match_resolution,
-    start_completion, start_resolution, ComputedCellRead, ComputedCells, MatchUnread,
-    ProgramRegistry,
+    match_completion, match_resolution, start_completion, start_resolution, ComputedCellRead,
+    ComputedCells, MatchUnread, ProgramRegistry,
 };
 use super::escrow::{
-    check_verdict_completion, verdict_completion, verdict_resolution, EscrowCellRead, UnboundCell,
-    VerdictCell, VerdictCellRead,
+    verdict_completion, verdict_resolution, EscrowCellRead, UnboundCell, VerdictCell,
+    VerdictCellRead,
 };
 use super::exercise::{
-    attempt_completion, check_attempt_completion, attempt_resolution, AttemptCell, AttemptCellRead,
+    attempt_completion, attempt_resolution, AttemptCell, AttemptCellRead, HeaderCell, HeaderRead,
     RecognizedExercise,
 };
 use super::facts::{
-    establish, establish_ground, establish_key_ground, last_link_holds, refuted_in_hand,
-    Established, EstablishedFacts, ExerciseReads, GroundFacts, GroundReads, InHandRefutation,
-    KeyGroundReads, LastLinkReads, LegReads, NotEstablished, ResolvedParent, TraderAtParent,
+    establish, establish_ground, establish_key_ground, refuted_in_hand, Established,
+    EstablishedFacts, ExerciseReads, GroundFacts, GroundReads, InHandRefutation, KeyGroundReads,
+    LegReads, NotEstablished, ResolvedParent, TraderAtParent,
 };
 use super::lineage::{
     advance_own_replayed, advance_peer_resolved, AdvanceError, PeerResolvedAdvance,
-    ResolvedAdvance, genesis_accepted, AcceptedVaultGenesis, GenesisInvalid, GenesisMissing,
-    GenesisRefusal,
+    ResolvedAdvance, genesis_accepted, kept_genesis_accepted, AcceptedVaultGenesis,
+    KeptOwnerCreation, GenesisInvalid, GenesisMissing, GenesisRefusal,
 };
 use super::publication::{recognize_setup, Signed};
 use super::registration::{
-    check_fulfillment_completion, fulfillment_completion, fulfillment_registered, PositionCells,
-    Registration, RegistrationRead,
+    fulfillment_completion, fulfillment_registered, PositionCells, Registration, RegistrationRead,
 };
 use super::resolution::{
     skip_without_evidence, walk, AttemptClass, AttemptWalk, KeyFacts, VaultChain, WalkOutcome,
 };
 use super::storage::{Discovered, Resolved};
 use super::validation::{
-    route_validation, route_validation_short_of_lineage, setup_lineage, vault_leaves_from_core,
-    vault_post_states, Evidence, EvidenceNeeds, Missing, SetupLineage, VaultLeafPre,
-    VaultPostState,
+    route_validation, setup_lineage, vault_leaves_from_core, Evidence, EvidenceNeeds, Missing,
+    SetupLineage, VaultLeafPre, VaultPostState,
 };
 use super::wire::{
     CoreEntry, DlvCore, ParentClaimRef, SettlementBody, SettlementPreimage, SofiResolutionClaim,
@@ -92,6 +88,8 @@ type ReadLineages<'a> = dyn Fn(&BTreeMap<D32, Vec<u8>>) -> BTreeMap<u64, SetupLi
 
 /// The pre values of one vault's leaves, by `(vault_id, key)`.
 pub type VaultLeaves = BTreeMap<(D32, D32), VaultLeafPre>;
+/// An accepted vault genesis and the token policies read to accept it.
+type GenesisWithPolicies = (AcceptedVaultGenesis, BTreeMap<D32, Vec<u8>>);
 
 /// Keys one walk examines before it hands back a cursor (Section 23.6): a
 /// budget only, never a verdict — resuming at the cursor lands the same
@@ -105,112 +103,15 @@ pub const WALK_BUDGET: usize = 16;
 /// complete.
 pub const CHAIN_DEPTH: usize = 2;
 
-/// How far the chain walk recurses into OTHER vaults' chains. A multi-leg
-/// route can only have consumed this vault's root if every leg's parent was
-/// canonical, so establishing this chain can require establishing a
-/// sibling's. Beta routes are two hops, so two levels cover them; past this
-/// depth a sibling is unestablished, which stops this chain rather than
-/// guessing at it.
-pub const SIBLING_DEPTH: usize = 2;
-
 /// Acquisition rounds before the evidence is `Exhausted`.
 pub const ACQUIRE_ROUNDS: usize = 3;
 
-std::thread_local! {
-    /// The vaults whose chains this thread is extending now, each with the
-    /// chain the extension has established so far ([`Extending`]).
-    static EXTENDING: std::cell::RefCell<BTreeMap<D32, VaultChain>> =
-        const { std::cell::RefCell::new(BTreeMap::new()) };
-}
-
-/// What a walk of a chain's head found after it.
-enum Next {
-    /// The post state of the exercise that consumed the head.
-    Generation(Box<VaultPostState>),
-    /// Nothing established consumed the head: the first key the walk did
-    /// not skip is open, or holds an exercise whose facts are established
-    /// and do not decide it yet.
-    Head,
-    /// What was read does not decide what follows the head yet, and why: a
-    /// network status, never a verdict.
-    NotYet(String),
-}
-
-/// This thread extends `vault`'s chain while the value lives. A chain's
-/// extension judges each consumption, and a judgement reaches other
-/// traders' lineages, which can ask for this vault's chain again on the
-/// same thread: that request is answered with the chain the running
-/// extension has established so far, from the same start, one realized
-/// consumption at a time — never by a second extension of it, and never
-/// from what this device recorded of the vault (MR-DSM-0331).
-/// How many proof records of a vault a walk tries, newest first, before it
-/// starts at the genesis.
-const PROOF_RECORDS_TRIED: usize = 4;
-
-/// How a chain's extension ended.
-enum Extension {
-    /// It extended the chain as far as what it read establishes.
-    Extended,
-    /// The chain started at a proof record's parent, and the consumption of
-    /// that parent is not the record's step: the record establishes nothing.
-    ProofNotItsParentsConsumption(String),
-}
-
-struct Extending(D32);
-
-impl Extending {
-    /// `None` when this thread is extending `vault`'s chain already. The
-    /// guard is built only when this entry marked the vault: a guard built
-    /// for a refused entry would unmark the vault when dropped, while the
-    /// extension that marked it is still running.
-    fn enter(vault: D32, start: &VaultChain) -> Option<Self> {
-        EXTENDING.with(|extending| match extending.borrow_mut().entry(vault) {
-            std::collections::btree_map::Entry::Occupied(..) => None,
-            std::collections::btree_map::Entry::Vacant(slot) => {
-                slot.insert(start.clone());
-                Some(Self(vault))
-            }
-        })
-    }
-
-    /// The chain the extension of `vault` running on this thread has
-    /// established so far, if one is running.
-    fn so_far(vault: &D32) -> Option<VaultChain> {
-        EXTENDING.with(|extending| extending.borrow().get(vault).cloned())
-    }
-
-    /// The extension established one more generation, `post`, and `chain`
-    /// is the chain it extends now: what a request for this vault's chain on
-    /// this thread is answered with. The chain kept here is extended by
-    /// `post` in place, one generation at a time; only one that `post` does
-    /// not extend is replaced by `chain` whole.
-    fn advance(&self, chain: &VaultChain, post: &VaultPostState) {
-        EXTENDING.with(|extending| {
-            if let Some(so_far) = extending.borrow_mut().get_mut(&self.0) {
-                match so_far.extend(post) {
-                    Ok(()) => {}
-                    Err(..) => so_far.clone_from(chain),
-                }
-            }
-        });
-    }
-}
-
-/// Where a walk that consumed nothing stopped: at the head when every key
-/// it read is decided as far as the facts go, and not complete yet when
-/// what it read did not establish them.
-fn stopped_at(walked: Walked) -> Next {
-    match walked.not_established {
-        None => Next::Head,
-        Some(why) => Next::NotYet(format!("{why:?}")),
-    }
-}
-
-impl Drop for Extending {
-    fn drop(&mut self) {
-        EXTENDING.with(|extending| extending.borrow_mut().remove(&self.0));
-    }
-}
+/// The one entry a reader reads to have a vault's newest state: the header
+/// leader's last. The DLV's header keeps an entry at its leader only when
+/// its record's proof extends the last one's (`exercise::header_extends`),
+/// so that entry is the vault's newest state and its proof, and nothing
+/// further back is read or checked.
+const HEADER_NEWEST: u64 = 1;
 
 /// A read that could not be made: a member did not answer, a local store
 /// failed. A network status, never a verdict, and never a fact about the
@@ -311,9 +212,9 @@ pub trait SofiReads {
         cell: &RoutedCell,
         keep: &(dyn Fn(&crate::route_chain::RouteEntry) -> bool + Sync),
     ) -> Result<CellEvidence, ReadFailure>;
-    /// `P` by `PrecommitId`: the one stored envelope under the id whose body
-    /// re-derives it (R8).
-    fn precommit(&self, id: &D32) -> Result<Resolved<Signed<TraderPrecommitBody>>, ReadFailure>;
+    /// `P` by `PrecommitId`: the one stored body under the id that re-derives
+    /// it (R8).
+    fn precommit(&self, id: &D32) -> Result<Resolved<TraderPrecommitBody>, ReadFailure>;
     /// `F` by `FulfillmentId`.
     fn fulfillment(&self, id: &D32)
         -> Result<Resolved<Signed<TraderFulfillmentBody>>, ReadFailure>;
@@ -351,6 +252,15 @@ pub trait SofiReads {
     /// [`Verifier::vaults_of_cell`] accepts each genesis and checks its terms
     /// derive the cell before it is a vault bound to it.
     fn escrow_cell_candidates(&self, verdict_cell: &D32) -> Result<Discovered<D32>, ReadFailure>;
+    /// The genesis of vault `vault_id` this device accepted before, kept
+    /// durably (SoFi Amendment S43); `None` when it kept none.
+    fn kept_genesis(&self, _vault_id: &D32) -> Result<Option<KeptGenesis>, ReadFailure> {
+        Ok(None)
+    }
+    /// Keep the genesis of `vault_id` this device just accepted, durably.
+    fn keep_genesis(&self, _vault_id: &D32, _kept: &KeptGenesis) -> Result<(), ReadFailure> {
+        Ok(())
+    }
     /// The owner's transition at its creation position, validated by the
     /// peer lineage walk.
     fn vault_owner(
@@ -377,16 +287,15 @@ pub trait SofiReads {
         namespace: TaggedHashDomain<'static>,
         inner: &D32,
     ) -> Result<Option<Vec<u8>>, ReadFailure>;
-    /// The bytes of `vault_id`'s per-trade proof records this reader finds
-    /// (owner ruling 2026-11-22), newest generation first; with `root`, the
-    /// records whose root is `root`. Discovery only: a record stands only as
-    /// Core verifies its proof and the walk from its parent finds its trade
-    /// consumed that parent.
-    fn proof_record_candidates(
-        &self,
-        genesis: &AcceptedVaultGenesis,
-        root: Option<&D32>,
-    ) -> Result<Vec<Vec<u8>>, ReadFailure>;
+    /// The operations of a vault at its header cell (`HeaderCell::operation`)
+    /// among the last `count` entries its leader holds, read from the leader
+    /// now and never from anything kept. The read never starts at the
+    /// leader's first entry unless the cell holds no more than it asks for,
+    /// and nothing before those entries is read, so what it costs does not
+    /// grow with how many operations the vault has taken. Discovery only:
+    /// nothing read is checked against a commitment, and each operation is
+    /// checked as any is, by its proof and at its own key.
+    fn header_cell(&self, cell: &HeaderCell, count: u64) -> Result<HeaderRead, ReadFailure>;
     /// The root trader `(genesis, device_id)`'s lineage selected AT
     /// `position`, and the reference a later `P` names it by: the step there
     /// validated from its own parent (DSM Amendment A14; SoFi Amendment S15),
@@ -410,8 +319,8 @@ pub trait SofiReads {
         device_id: &D32,
         position: u64,
     ) -> Result<AcceptedClaim, PeerLineageFailure>;
-    /// Record the vault's state at a proof record Core verified and whose
-    /// trade is its parent's last link (SoFi Amendment S36): the record's
+    /// Record the vault's state at a proof record Core verified, whose
+    /// recursive proof stands for every step below it (SoFi Amendment S36): the record's
     /// root at its generation and the whole tree it carries, what a chain
     /// starting there witnesses itself from. The record follows Core: what it
     /// held at that generation that contradicts the record is replaced, with
@@ -443,29 +352,13 @@ pub trait SofiReads {
         proof: &CompletionProof,
     ) -> Result<(), ReadFailure>;
     /// What this device keeps for `value` at `cell` (storage spec §9 rule
-    /// 11): its completion proof, the record that fresh reads refuted it, or
-    /// nothing.
+    /// 11): its completion proof, the record that fresh reads refuted it
+    /// before SoFi Amendment S42, or nothing.
     fn kept_completion(
         &self,
         cell: &RoutedCell,
         value: &[u8],
     ) -> Result<KeptCompletion, ReadFailure>;
-    /// `cell` read from its seats now, never from anything kept: the fresh,
-    /// independent reads a kept completion proof is checked against before a
-    /// final value is relied on (SoFi Amendment S10; owner ruling 2026-10-24).
-    fn fresh_cell(
-        &self,
-        cell: &RoutedCell,
-        keep: &(dyn Fn(&crate::route_chain::RouteEntry) -> bool + Sync),
-    ) -> Result<CellEvidence, ReadFailure>;
-    /// Record that fresh reads refuted `proof` at `cell`, and why: the value
-    /// it names is never relied on through it again.
-    fn refute_completion(
-        &self,
-        cell: &RoutedCell,
-        proof: &CompletionProof,
-        why: &ProofInvalid,
-    ) -> Result<(), ReadFailure>;
     /// The judgement an earlier walk kept for `key` ([`Self::keep_judgement`]),
     /// or `None`.
     fn kept_judgement(&self, key: &JudgedKey) -> Result<Option<KeptJudgement>, ReadFailure>;
@@ -486,26 +379,9 @@ pub enum KeptCompletion {
     None,
     /// The completion proof kept when the value was first relied on.
     Kept(CompletionProof),
-    /// Fresh reads refuted the proof kept for the value.
+    /// Fresh reads refuted the proof kept for the value, recorded before
+    /// SoFi Amendment S42 ended the fresh re-read; it stays refuted.
     Refuted,
-}
-
-/// A final value this verification relied on: the routed cell and the
-/// completion digest of the proof its fresh reads checked.
-type ProvenKey = (Vec<u8>, D32, D32, D32, D32);
-
-/// The finals one operation's verifications have checked against fresh
-/// reads, so a cell relied on again in the same operation is read fresh
-/// once. A final value holds its cell for good; a new operation checks
-/// afresh. Shared by the verifiers its caller hands it to
-/// ([`Verifier::with_proven`]); a verifier given none keeps its own.
-#[derive(Clone, Default)]
-pub struct ProvenFinals(std::sync::Arc<std::sync::Mutex<BTreeSet<ProvenKey>>>);
-
-impl ProvenFinals {
-    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, BTreeSet<ProvenKey>>> {
-        self.0.lock()
-    }
 }
 
 /// An attempt key as a walk judged it: the pinned set its cell is routed
@@ -719,8 +595,6 @@ pub enum Acquired<T, M> {
 pub enum RebuildMissing {
     /// `P(E)` is not established under its locator.
     Preimage,
-    /// No claim is final at `K_root(q)`.
-    ResolutionClaim,
     /// What conformance reads is not in hand.
     Evidence(Vec<ConformanceMissing>),
     /// The objects do not build an exercise.
@@ -728,12 +602,26 @@ pub enum RebuildMissing {
     /// The built exercise does not recognize: its objects are not one
     /// operation's.
     Unrecognized,
+    /// A leg's step is not proven: its vault is not established at the
+    /// leg's parent root, the route's evidence is not in hand, or the step
+    /// does not prove.
+    Proof(String),
+}
+
+/// What an exercise is rebuilt for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rebuilt {
+    /// The position's objects, to establish its facts: no proof record, and
+    /// never what a key holds.
+    Objects,
+    /// The swap itself, to carry to the keys its `F` names: each leg's step
+    /// proven from the proof accepted at the leg's parent root.
+    ForItsKeys,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct ExerciseObjects<'a> {
     pub precommit: &'a TraderPrecommitBody,
-    pub precommit_signature: &'a [u8],
     pub preimage: &'a SettlementPreimage,
     pub fulfillment: &'a TraderFulfillmentBody,
     pub fulfillment_signature: &'a [u8],
@@ -772,21 +660,60 @@ pub struct Verifier<'a, R: SofiReads + ?Sized> {
     programs: ProgramRegistry,
     /// The finals this verifier's operation checked against fresh reads
     /// ([`Verifier::rely_on_final`]).
-    proven: ProvenFinals,
     /// What this verifier's walks replaced in this device's record of a
     /// vault ([`Verifier::replaced_records`]).
     replaced: std::sync::Mutex<Vec<ReplacedRecord>>,
     /// Each vault's state at a proof record's root, Core verified, by vault
-    /// and root: what a newer record's last link reads at its parent when
-    /// this device holds nothing of the vault. Held for the verification
+    /// and root: the state a trade carried in hand was priced on, at its
+    /// parent, when this device holds nothing of the vault. Held for the verification
     /// alone; never recorded as a generation this device holds.
     proven_states: std::sync::Mutex<BTreeMap<(D32, D32), VaultStateLeaf>>,
-    /// Each vault's chain as this verifier's walks established it, for this
-    /// operation: where its next walk of the vault resumes. A chain only
-    /// grows, so one established earlier in the operation is a start no
-    /// later walk needs to establish again; it lives as long as the
-    /// verifier, and nothing outside Core puts one here.
-    walked: std::sync::Mutex<BTreeMap<D32, VaultChain>>,
+    /// The proof record each exercise this verifier read carries, Core
+    /// checked, by vault and the root it proves: a trade's record is read
+    /// from the trade, never found by search.
+    carried: std::sync::Mutex<BTreeMap<(D32, D32), super::vault_proof::CheckedRecord>>,
+    /// The commitment of the proof accepted with a vault's state at a root,
+    /// by vault and root (`CheckedRecord::commitment`): the genesis root at the
+    /// accepted genesis, which no proof made; a record's own at the root this
+    /// verifier established with it. A swap is recognized at a key of that
+    /// root only when its proof names this commitment
+    /// (`AttemptCell::extending`).
+    accepted_proofs: std::sync::Mutex<BTreeMap<(D32, D32), D32>>,
+    /// Each vault's newest proof record, from its header leader's last entry,
+    /// as this verifier read it once for the operation: `None` for a header
+    /// that holds no operation yet. Read once and never again: every chain
+    /// this verifier gives for the vault comes from this proof or from a
+    /// record already in hand.
+    heads: std::sync::Mutex<BTreeMap<D32, Option<super::vault_proof::ProvenVaultHead>>>,
+}
+
+/// Why the proof records of a swap's legs are not made
+/// ([`Verifier::leg_records`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LegProofMissing {
+    /// This verifier does not establish the vault at the leg's parent root:
+    /// the record that proves it there is not in hand.
+    ParentNotEstablished { vault_id: D32 },
+    /// The route's evidence is not in hand after the acquisition rounds.
+    Evidence(Vec<Missing>),
+    /// The step does not prove: why.
+    NotProven(String),
+}
+
+impl core::fmt::Display for LegProofMissing {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::ParentNotEstablished { vault_id } => write!(
+                f,
+                "vault {} is not established at the leg's parent root",
+                short_id(vault_id)
+            ),
+            Self::Evidence(missing) => {
+                write!(f, "the route's evidence is not in hand: {missing:?}")
+            }
+            Self::NotProven(why) => write!(f, "{why}"),
+        }
+    }
 }
 
 /// Vault geneses one operation accepted from the network, keyed by the vault
@@ -795,6 +722,18 @@ pub struct Verifier<'a, R: SofiReads + ?Sized> {
 /// ([`Verifier::new`]). A verdict is reused only for those bytes.
 pub type AcceptedGeneses =
     std::sync::Arc<std::sync::Mutex<BTreeMap<(D32, D32), AcceptedVaultGenesis>>>;
+
+/// What a device keeps of a vault genesis it accepted (SoFi Amendment S43):
+/// the exact preimage bytes, the owner's creation operation the walk of the
+/// owner's lineage validated, and the token policy bytes acceptance read.
+/// Re-accepted from these by [`kept_genesis_accepted`]; the owner's lineage
+/// is not walked again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptGenesis {
+    pub preimage: Vec<u8>,
+    pub owner: KeptOwnerCreation,
+    pub token_policies: BTreeMap<D32, Vec<u8>>,
+}
 
 /// The evidence a genesis verdict is bound to: the immutable address of the
 /// exact preimage bytes, which acceptance requires to equal the bytes the
@@ -806,16 +745,11 @@ fn genesis_evidence(bytes: &[u8]) -> D32 {
     )
 }
 
-/// What this operation already accepted for `vault_id`, among the bytes the
-/// locator scan just read: a verdict keyed by those exact bytes, or nothing.
-fn remembered<'m, 'c, T>(
-    memo: &'m BTreeMap<(D32, D32), T>,
-    vault_id: &D32,
-    candidates: impl IntoIterator<Item = &'c [u8]>,
-) -> Option<&'m T> {
-    candidates
-        .into_iter()
-        .find_map(|bytes| memo.get(&(*vault_id, genesis_evidence(bytes))))
+/// The genesis already accepted for `vault_id`: a vault has one.
+fn accepted_for<'m, T>(memo: &'m BTreeMap<(D32, D32), T>, vault_id: &D32) -> Option<&'m T> {
+    memo.iter()
+        .find(|((vault, ..), ..)| vault == vault_id)
+        .map(|(.., accepted)| accepted)
 }
 
 impl<'a, R: SofiReads + ?Sized> Verifier<'a, R> {
@@ -838,10 +772,11 @@ impl<'a, R: SofiReads + ?Sized> Verifier<'a, R> {
             parent,
             accepted,
             programs: ProgramRegistry::new(),
-            proven: ProvenFinals::default(),
             replaced: std::sync::Mutex::new(Vec::new()),
             proven_states: std::sync::Mutex::new(BTreeMap::new()),
-            walked: std::sync::Mutex::new(BTreeMap::new()),
+            carried: std::sync::Mutex::new(BTreeMap::new()),
+            accepted_proofs: std::sync::Mutex::new(BTreeMap::new()),
+            heads: std::sync::Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -860,14 +795,6 @@ impl<'a, R: SofiReads + ?Sized> Verifier<'a, R> {
     /// party sends adds a program.
     pub fn with_programs(mut self, programs: ProgramRegistry) -> Self {
         self.programs = programs;
-        self
-    }
-
-    /// This verifier, standing on the finals `proven` holds: the ones its
-    /// operation's other verifiers checked against fresh reads. What it
-    /// checks is added there for them.
-    pub fn with_proven(mut self, proven: ProvenFinals) -> Self {
-        self.proven = proven;
         self
     }
 }
@@ -1039,8 +966,46 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
         parent_root: &D32,
         attempt: u64,
     ) -> Result<AttemptCell, VerifierFailure> {
-        AttemptCell::new(vault_id, parent_root, attempt, self.members, &self.set_id)
-            .map_err(|e| VerifierFailure::Refused(format!("attempt cell: {e:?}")))
+        let accepted = self
+            .accepted_proofs
+            .lock()
+            .map_err(|e| VerifierFailure::Read(format!("the accepted proofs: {e}")))?
+            .get(&(*vault_id, *parent_root))
+            .copied();
+        self.attempt_cell_extending(vault_id, parent_root, attempt, accepted.as_ref())
+    }
+
+    /// `K^(attempt)` of `vault_id` at `parent_root` for a reader that holds
+    /// `parent`, the commitment of the proof accepted at `parent_root`
+    /// (`AttemptCell::extending`), or holds none.
+    fn attempt_cell_extending(
+        &self,
+        vault_id: &D32,
+        parent_root: &D32,
+        attempt: u64,
+        parent: Option<&D32>,
+    ) -> Result<AttemptCell, VerifierFailure> {
+        let cell = AttemptCell::new(vault_id, parent_root, attempt, self.members, &self.set_id)
+            .map_err(|e| VerifierFailure::Refused(format!("attempt cell: {e:?}")))?;
+        Ok(match parent {
+            Some(parent) => cell.extending(parent),
+            None => cell,
+        })
+    }
+
+    /// Hold `commitment` as the proof accepted with `vault_id`'s state at
+    /// `root`.
+    fn accept_proof(
+        &self,
+        vault_id: &D32,
+        root: &D32,
+        commitment: &D32,
+    ) -> Result<(), VerifierFailure> {
+        self.accepted_proofs
+            .lock()
+            .map_err(|e| VerifierFailure::Read(format!("the accepted proofs: {e}")))?
+            .insert((*vault_id, *root), *commitment);
+        Ok(())
     }
 
     /// The two cells of trader `(genesis, device_id)`'s position `position`,
@@ -1070,73 +1035,28 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
             .map_err(|e| VerifierFailure::Refused(format!("verdict cell: {e:?}")))
     }
 
-    /// Rely on the value final at `cell` (SoFi Amendment S10; owner ruling
-    /// 2026-10-24). `built` is the completion proof of the value from the
-    /// reads `evidence` that showed it final. The proof relied on is the one
-    /// kept for the value, or `built`, kept now when nothing is. It is checked
-    /// by `check` against the cell read fresh from its seats, never against
-    /// the reads it was built from:
-    ///
-    /// - the proof holds over the fresh reads: the value is relied on, and the
-    ///   proof is kept with those reads;
-    /// - the fresh reads do not show it yet: the inner `Err`, a network
-    ///   status. Nothing is decided and the kept proof stands;
-    /// - the fresh reads show it is not a proof of the value: the refutation
-    ///   is recorded, and the value is never relied on through that proof.
-    ///   That too is the inner `Err`: failing to establish a value final is
-    ///   not proof that anything relying on it is invalid.
+    /// Rely on the value final at `cell` (SoFi Amendments S10 and S42).
+    /// `built` is the completion proof Core built from `evidence`, the reads
+    /// that showed the value final: authenticated reads of every seat, each
+    /// link committed by its seat's ByteCommit as the mirrors hold it. A
+    /// final value holds its cell for good (§9; `DSMRouteChain.final_stable`),
+    /// so those reads establish it, and nothing is read again: the reads are
+    /// kept, with the proof already kept for the value or, when none is,
+    /// with `built`. A proof refuted before Amendment S42 stays refuted: the
+    /// value is never relied on through it, the inner `Err`.
     fn rely_on_final(
         &self,
         cell: &RoutedCell,
-        keep: &(dyn Fn(&RouteEntry) -> bool + Sync),
         evidence: &CellEvidence,
         built: CompletionProof,
-        check: impl Fn(&CellEvidence, &CompletionProof) -> Result<(), ProofRefusal>,
     ) -> Result<Result<(), CellMissing>, VerifierFailure> {
         let proof = match self.reads.kept_completion(cell, &built.value)? {
             KeptCompletion::Refuted => return Ok(Err(CellMissing::CompletionRefuted)),
             KeptCompletion::Kept(kept) => kept,
-            KeptCompletion::None => {
-                self.reads.keep_completion(cell, evidence, &built)?;
-                built
-            }
+            KeptCompletion::None => built,
         };
-        let refute = |why: ProofInvalid| -> Result<Result<(), CellMissing>, VerifierFailure> {
-            self.reads.refute_completion(cell, &proof, &why)?;
-            Ok(Err(CellMissing::CompletionRefuted))
-        };
-        let digest = match completion_digest(cell, &proof) {
-            Ok(digest) => digest,
-            Err(why) => return refute(why),
-        };
-        let key = (
-            cell.namespace().to_vec(),
-            *cell.key(),
-            *cell.seed(),
-            *cell.committed_set_id(),
-            digest,
-        );
-        let proven = |what: &str| {
-            let failure = |e: &dyn core::fmt::Display| {
-                VerifierFailure::Read(format!("{what}: the proven finals: {e}"))
-            };
-            self.proven.lock().map_err(|e| failure(&e))
-        };
-        if proven("rely on a final")?.contains(&key) {
-            return Ok(Ok(()));
-        }
-        let fresh = self.reads.fresh_cell(cell, keep)?;
-        match check(&fresh, &proof) {
-            Ok(()) => {
-                // Kept with the fresh reads that hold it: those reads answer
-                // for the cell again, and the proof is checked afresh each time.
-                self.reads.keep_completion(cell, &fresh, &proof)?;
-                proven("rely on a final")?.insert(key);
-                Ok(Ok(()))
-            }
-            Err(ProofRefusal::Missing(missing)) => Ok(Err(missing)),
-            Err(ProofRefusal::Invalid(why)) => refute(why),
-        }
+        self.reads.keep_completion(cell, evidence, &proof)?;
+        Ok(Ok(()))
     }
 
     // ── reads ───────────────────────────────────────────────────────────
@@ -1171,11 +1091,7 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
                         "verdict completion: a final verdict has no completion proof".to_string(),
                     )
                 })?;
-            if let Err(missing) =
-                self.rely_on_final(cell.routed(), &cell.keeps(), &evidence, proof, |ev, p| {
-                    check_verdict_completion(&cell, &read, ev, p).map(drop)
-                })?
-            {
+            if let Err(missing) = self.rely_on_final(cell.routed(), &evidence, proof)? {
                 return Ok(Err(missing));
             }
         }
@@ -1214,11 +1130,7 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
                             .to_string(),
                     )
                 })?;
-            if let Err(missing) =
-                self.rely_on_final(cell.routed(), &cell.keeps(), &evidence, proof, |ev, p| {
-                    crate::app_cell::check_completion(&cell, &read, ev, p).map(drop)
-                })?
-            {
+            if let Err(missing) = self.rely_on_final(cell.routed(), &evidence, proof)? {
                 return Ok(Err(missing));
             }
         }
@@ -1262,11 +1174,7 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
                         "origin cell completion: a final step has no completion proof".to_string(),
                     )
                 })?;
-            if let Err(missing) =
-                self.rely_on_final(cell.routed(), &cell.keeps(), &evidence, proof, |ev, p| {
-                    crate::offline_origin::check_completion(&cell, &read, ev, p).map(drop)
-                })?
-            {
+            if let Err(missing) = self.rely_on_final(cell.routed(), &evidence, proof)? {
                 return Ok(Err(missing));
             }
         }
@@ -1311,13 +1219,9 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
                             .to_string(),
                     )
                 })?;
-            if let Err(missing) = self.rely_on_final(
-                cells.start_routed(),
-                &cells.keeps_start(),
-                &start_evidence,
-                proof,
-                |ev, p| check_start_completion(&cells, &start, ev, p).map(drop),
-            )? {
+            if let Err(missing) =
+                self.rely_on_final(cells.start_routed(), &start_evidence, proof)?
+            {
                 return Ok(Err(NotEstablished::StartCell {
                     start_cell: *cells.start_key(),
                     missing,
@@ -1361,13 +1265,7 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
                                 .to_string(),
                         )
                     })?;
-                if let Err(missing) = self.rely_on_final(
-                    cells.match_routed(),
-                    &cells.keeps_match(&self.programs),
-                    &evidence,
-                    proof,
-                    |ev, p| check_match_completion(&cells, &read, ev, p).map(drop),
-                )? {
+                if let Err(missing) = self.rely_on_final(cells.match_routed(), &evidence, proof)? {
                     return Ok(Err(NotEstablished::VerdictCell {
                         verdict_cell: *cells.match_key(),
                         missing,
@@ -1439,6 +1337,14 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
         attempt: u64,
     ) -> Result<Result<AttemptCellRead, CellMissing>, VerifierFailure> {
         let cell = self.attempt_cell(vault_id, parent_root, attempt)?;
+        self.read_cell_at(&cell)
+    }
+
+    fn read_cell_at(
+        &self,
+        cell: &AttemptCell,
+    ) -> Result<Result<AttemptCellRead, CellMissing>, VerifierFailure> {
+        let cell = cell.clone();
         let evidence = self.reads.cell(cell.routed(), &cell.keeps())?;
         let read = match attempt_resolution(&cell, &evidence) {
             Ok(read) => read,
@@ -1458,15 +1364,138 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
                         "attempt completion: a final exercise has no completion proof".to_string(),
                     )
                 })?;
-            if let Err(missing) =
-                self.rely_on_final(cell.routed(), &cell.keeps(), &evidence, proof, |ev, p| {
-                    check_attempt_completion(&cell, ev, p).map(drop)
-                })?
-            {
+            if let Err(missing) = self.rely_on_final(cell.routed(), &evidence, proof)? {
                 return Ok(Err(missing));
             }
         }
+        if let Some(exercise) = read.exercise() {
+            self.note_records(exercise)?;
+        }
         Ok(Ok(read))
+    }
+
+    /// Hold what the records `exercise` carries state, each one Core checked
+    /// when it recognized the exercise: the vault's state at the record's
+    /// parent root and at its root, both rebuilt to those roots from the
+    /// record's leaves; the record by its root; and where the trade that
+    /// made its parent root was written.
+    fn note_records(&self, exercise: &RecognizedExercise) -> Result<(), VerifierFailure> {
+        let poisoned =
+            |e: &dyn core::fmt::Display| VerifierFailure::Read(format!("the carried records: {e}"));
+        for record in exercise.records() {
+            let header = record.header();
+            {
+                let mut states = self.proven_states.lock().map_err(|e| poisoned(&e))?;
+                states.insert(
+                    (header.vault_id, header.parent_root),
+                    record.parent_state().clone(),
+                );
+                states.insert((header.vault_id, header.root), record.tree().state.clone());
+            }
+            self.carried
+                .lock()
+                .map_err(|e| poisoned(&e))?
+                .insert((header.vault_id, header.root), record.clone());
+        }
+        Ok(())
+    }
+
+    /// The record that proves `vault_id` at `root`: one an exercise this
+    /// verifier already read carries, its proof checked once when the
+    /// exercise was recognized. Nothing is read for it: the recursive proof
+    /// stands for the vault's whole history, and no earlier trade's record is
+    /// ever fetched. `None` where no record in hand has `root`.
+    fn record_at_root(
+        &self,
+        vault_id: &D32,
+        genesis: &AcceptedVaultGenesis,
+        root: &D32,
+    ) -> Result<Option<super::vault_proof::ProvenVaultHead>, VerifierFailure> {
+        let record = self
+            .carried
+            .lock()
+            .map_err(|e| VerifierFailure::Read(format!("the carried records: {e}")))?
+            .get(&(*vault_id, *root))
+            .cloned();
+        record
+            .map(|record| self.proven(vault_id, genesis, record))
+            .transpose()
+    }
+
+    /// A record in hand built on `root`: its proof establishes `root` as the
+    /// vault's proven state below it. `None` where no record in hand was
+    /// built on `root`.
+    fn record_on_parent(
+        &self,
+        vault_id: &D32,
+        genesis: &AcceptedVaultGenesis,
+        root: &D32,
+    ) -> Result<Option<super::vault_proof::ProvenVaultHead>, VerifierFailure> {
+        let record = self
+            .carried
+            .lock()
+            .map_err(|e| VerifierFailure::Read(format!("the carried records: {e}")))?
+            .iter()
+            .find(|((vault, _), record)| vault == vault_id && record.header().parent_root == *root)
+            .map(|(_, record)| record)
+            .cloned();
+        record
+            .map(|record| self.proven(vault_id, genesis, record))
+            .transpose()
+    }
+
+    /// `record` as `vault_id`'s proven head from the accepted `genesis`. A
+    /// record whose chain starts elsewhere is refused: it is no record of
+    /// this vault's chain.
+    fn proven(
+        &self,
+        vault_id: &D32,
+        genesis: &AcceptedVaultGenesis,
+        record: super::vault_proof::CheckedRecord,
+    ) -> Result<super::vault_proof::ProvenVaultHead, VerifierFailure> {
+        record
+            .proven_from(vault_id, genesis.genesis_root())
+            .map_err(|why| {
+                VerifierFailure::Refused(format!(
+                    "vault {}: a record's chain: {why:?}",
+                    short_id(vault_id)
+                ))
+            })
+    }
+
+    /// `vault_id`'s newest proof record: the header leader's last entry
+    /// (SoFi Amendment S40), read once by this verifier and kept for the
+    /// operation. The DLV keeps an entry there only when its proof extends
+    /// the entry before it, so this one proof is the vault's newest state
+    /// and its whole history; nothing behind it is read. `None` while the
+    /// header holds no operation.
+    fn newest_head(
+        &self,
+        vault_id: &D32,
+        genesis: &AcceptedVaultGenesis,
+    ) -> Result<Option<super::vault_proof::ProvenVaultHead>, VerifierFailure> {
+        let poisoned =
+            |e: &dyn core::fmt::Display| VerifierFailure::Read(format!("the newest heads: {e}"));
+        if let Some(head) = self.heads.lock().map_err(|e| poisoned(&e))?.get(vault_id) {
+            return Ok(head.clone());
+        }
+        let cell = HeaderCell::new(vault_id, genesis.genesis_root(), self.members, &self.set_id)
+            .map_err(|e| VerifierFailure::Refused(format!("header cell: {e:?}")))?;
+        let read = self.reads.header_cell(&cell, HEADER_NEWEST)?;
+        let mut head = None;
+        for exercise in read.operations.iter().rev() {
+            self.note_records(exercise)?;
+            if head.is_none() {
+                if let Some(record) = exercise.record_of(vault_id) {
+                    head = Some(self.proven(vault_id, genesis, record.clone())?);
+                }
+            }
+        }
+        self.heads
+            .lock()
+            .map_err(|e| poisoned(&e))?
+            .insert(*vault_id, head.clone());
+        Ok(head)
     }
 
     /// `FulfillmentRegistered` at position `position` of trader `(genesis,
@@ -1508,13 +1537,9 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
                         "fulfillment completion: a final value has no proof".to_string(),
                     )
                 })?;
-            if let Err(missing) = self.rely_on_final(
-                cells.fulfillment(),
-                &cells.keeps_fulfillment(),
-                &ful_evidence,
-                ful_proof,
-                |ev, p| check_fulfillment_completion(&cells, ev, p).map(drop),
-            )? {
+            if let Err(missing) =
+                self.rely_on_final(cells.fulfillment(), &ful_evidence, ful_proof)?
+            {
                 return Ok(Err(missing));
             }
             let (.., root_proof) = root_completion(cells.root(), &root_evidence)
@@ -1526,13 +1551,9 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
                         "root claim completion: a final value has no proof".to_string(),
                     )
                 })?;
-            if let Err(missing) = self.rely_on_final(
-                cells.root().routed(),
-                &cells.root().keeps(),
-                &root_evidence,
-                root_proof,
-                |ev, p| check_root_completion(cells.root(), ev, p).map(drop),
-            )? {
+            if let Err(missing) =
+                self.rely_on_final(cells.root().routed(), &root_evidence, root_proof)?
+            {
                 return Ok(Err(missing));
             }
         }
@@ -1685,10 +1706,7 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
             ParentClaimRef::SingleRoot { .. } => None,
         };
         Ok(ConformanceEvidence {
-            precommit: Signed {
-                body: objects.precommit.clone(),
-                signature: objects.precommit_signature.to_vec(),
-            },
+            precommit: objects.precommit.clone(),
             preimage: objects.preimage.clone(),
             closure,
             setups,
@@ -1699,29 +1717,88 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
 
     /// A position's exercise, rebuilt from its public objects (SoFi
     /// Amendment S25): `P` and `F` as the registration and the store hold
-    /// them, `P(E)` under its locator, the `C_q` final at `K_root(q)`, and the
-    /// closure every verifier acquires — nothing carried by the trader. What
+    /// them, `P(E)` under its locator, and the closure every verifier
+    /// acquires — nothing carried by the trader. What
     /// the ladder then decides over it is what it decides over the exercise in
     /// hand, so a position whose key another exercise holds resolves for
     /// anyone, Void or Invalid alike. Anything not yet in hand is `Err`: the
     /// position waits, and nothing is decided.
     pub fn rebuild_exercise(
         &self,
-        precommit: &Signed<TraderPrecommitBody>,
+        precommit: &TraderPrecommitBody,
         fulfillment: &Signed<TraderFulfillmentBody>,
-        registration: &RegistrationRead,
     ) -> Result<Result<RecognizedExercise, RebuildMissing>, VerifierFailure> {
-        let preimage = match self.reads.preimage(precommit.body.external_commitment())? {
+        self.rebuild(precommit, fulfillment, Rebuilt::Objects)
+    }
+
+    /// [`Self::rebuild_exercise`] as the swap a relay carries to the keys its
+    /// `F` names (SoFi Amendment S39): each leg's step is proven here, from
+    /// the proof accepted with the vault at the leg's parent root, since a
+    /// key recognizes a swap only with its proof. Any party that holds the
+    /// vault there proves the same step. A close or a release proves none.
+    pub fn rebuild_exercise_for_its_keys(
+        &self,
+        precommit: &TraderPrecommitBody,
+        fulfillment: &Signed<TraderFulfillmentBody>,
+    ) -> Result<Result<RecognizedExercise, RebuildMissing>, VerifierFailure> {
+        self.rebuild(precommit, fulfillment, Rebuilt::ForItsKeys)
+    }
+
+    /// The proof record of each leg of the swap `objects` are, in `P`'s leg
+    /// order: each extended from the proof accepted with the vault's state
+    /// at the leg's parent root, as this verifier established it from the
+    /// accepted genesis. The inner `Err` says why they are not made.
+    pub fn leg_records(
+        &self,
+        objects: &ExerciseObjects<'_>,
+    ) -> Result<Result<Vec<Vec<u8>>, LegProofMissing>, VerifierFailure> {
+        let mut parents = Vec::with_capacity(objects.precommit.legs().len());
+        for leg in objects.precommit.legs() {
+            match self.leg_parent(&leg.vault_id, &leg.parent_root)? {
+                Some(parent) => parents.push(((leg.vault_id, leg.parent_root), parent)),
+                None => {
+                    return Ok(Err(LegProofMissing::ParentNotEstablished {
+                        vault_id: leg.vault_id,
+                    }))
+                }
+            }
+        }
+        let validated = match self.acquire_evidence(
+            objects.precommit,
+            objects.preimage,
+            objects.own_objects,
+        )? {
+            Acquired::Complete(validated) => validated,
+            Acquired::Exhausted(missing) => return Ok(Err(LegProofMissing::Evidence(missing))),
+        };
+        Ok(super::vault_proof::prove_legs(
+            objects.precommit,
+            objects.fulfillment,
+            objects.preimage,
+            &validated,
+            &|vault_id, root| {
+                parents
+                    .iter()
+                    .find(|(at, _)| *at == (*vault_id, *root))
+                    .map(|(_, parent)| parent.clone())
+            },
+        )
+        .map_err(|e| LegProofMissing::NotProven(e.to_string())))
+    }
+
+    fn rebuild(
+        &self,
+        precommit: &TraderPrecommitBody,
+        fulfillment: &Signed<TraderFulfillmentBody>,
+        rebuilt: Rebuilt,
+    ) -> Result<Result<RecognizedExercise, RebuildMissing>, VerifierFailure> {
+        let preimage = match self.reads.preimage(precommit.external_commitment())? {
             Resolved::Kept(preimage) => preimage,
             Resolved::None | Resolved::Unavailable => return Ok(Err(RebuildMissing::Preimage)),
         };
-        let Some(resolution_claim) = registration.root_claim_final() else {
-            return Ok(Err(RebuildMissing::ResolutionClaim));
-        };
         let carried = BTreeMap::new();
         let objects = ExerciseObjects {
-            precommit: &precommit.body,
-            precommit_signature: &precommit.signature,
+            precommit,
             preimage: &preimage,
             fulfillment: &fulfillment.body,
             fulfillment_signature: &fulfillment.signature,
@@ -1731,13 +1808,28 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
             Acquired::Complete(evidence) => evidence,
             Acquired::Exhausted(missing) => return Ok(Err(RebuildMissing::Evidence(missing))),
         };
-        let exercise =
-            match super::exercise::exercise_from_objects(&objects, resolution_claim, &evidence) {
-                Ok(exercise) => exercise,
-                Err(why) => return Ok(Err(RebuildMissing::Build(why))),
-            };
-        Ok(super::exercise::recognize_exercise(&exercise.encode())
-            .ok_or(RebuildMissing::Unrecognized))
+        // Rebuilt as the position's objects, it is no vault's trade: it
+        // carries no proof record, is read from no key and consumes nothing
+        // (SoFi Amendment S36). Rebuilt for its keys, it carries the proof
+        // of each leg, made here: what holds a key is recognized from the
+        // key's own bytes, records and all.
+        let records = match rebuilt {
+            Rebuilt::ForItsKeys => match self.leg_records(&objects)? {
+                Ok(records) => records,
+                Err(why) => return Ok(Err(RebuildMissing::Proof(why.to_string()))),
+            },
+            Rebuilt::Objects => Vec::new(),
+        };
+        let exercise = match super::exercise::exercise_from_objects(&objects, &evidence, records) {
+            Ok(exercise) => exercise,
+            Err(why) => return Ok(Err(RebuildMissing::Build(why))),
+        };
+        let bytes = exercise.encode();
+        Ok(match rebuilt {
+            Rebuilt::Objects => super::exercise::recognize_rebuilt(&bytes),
+            Rebuilt::ForItsKeys => super::exercise::recognize_exercise(&bytes),
+        }
+        .ok_or(RebuildMissing::Unrecognized))
     }
 
     /// Acquire what `FulfillmentConformance(F)` reads, and ask the predicate
@@ -1768,24 +1860,6 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
             }
         }
         Ok(Acquired::Exhausted(missing))
-    }
-
-    /// What a proof record's last link is validated over (SoFi Amendments
-    /// S34, S36): the evidence of [`Self::acquire_evidence`] with no trader's
-    /// lineage read.
-    fn acquire_last_link_evidence(
-        &self,
-        precommit: &TraderPrecommitBody,
-        preimage: &SettlementPreimage,
-        carried: &BTreeMap<ValidationRef, Vec<u8>>,
-    ) -> Result<Acquired<Evidence, Missing>, VerifierFailure> {
-        self.acquire_rounds(
-            precommit,
-            preimage,
-            carried,
-            &|_| BTreeMap::new(),
-            route_validation_short_of_lineage,
-        )
     }
 
     /// Acquire everything `P` and `P(E)` need, from storage and the objects
@@ -2037,35 +2111,18 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
         Ok(Some(state))
     }
 
-    /// `vault_id`'s state at `root` from a proof record whose root is
-    /// `root`, Core verified back to the accepted `genesis`, held for this
-    /// verification; `None` where no such record verifies.
+    /// `vault_id`'s state at `root` from the record of the trade that made
+    /// `root`, Core verified back to the accepted `genesis`; `None` where
+    /// this verifier reads no such record.
     fn recorded_state(
         &self,
         vault_id: &D32,
         genesis: &AcceptedVaultGenesis,
         root: &D32,
     ) -> Result<Option<VaultStateLeaf>, VerifierFailure> {
-        for bytes in self
-            .reads
-            .proof_record_candidates(genesis, Some(root))?
-            .iter()
-            .take(PROOF_RECORDS_TRIED)
-        {
-            if let Ok(head) =
-                super::vault_proof::verify_record(bytes, vault_id, genesis.genesis_root())
-            {
-                if head.root() == root {
-                    let state = head.tree().state.clone();
-                    self.proven_states
-                        .lock()
-                        .map_err(|e| VerifierFailure::Read(format!("the proven states: {e}")))?
-                        .insert((*vault_id, *root), state.clone());
-                    return Ok(Some(state));
-                }
-            }
-        }
-        Ok(None)
+        Ok(self
+            .record_at_root(vault_id, genesis, root)?
+            .map(|head| head.tree().state.clone()))
     }
 
     /// The state leaf a vault core states at its pre-root, read from the
@@ -2111,19 +2168,32 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
                 VerifierFailure::Read(format!("vault genesis: the accepted geneses: {e}"))
             })
         };
+        // A vault has one accepted genesis: the bytes the owner's one
+        // creation at `p_create` carried, which `v` names (SoFi Amendment
+        // S43). Once accepted it is stood on, by this operation and, kept,
+        // by every later one: no scan and no walk of the owner's lineage.
+        if let Some(accepted) = accepted_for(&*memo()?, vault_id) {
+            return Ok(VaultGenesis::Accepted(Box::new(accepted.clone())));
+        }
+        if let Some(kept) = self.reads.kept_genesis(vault_id)? {
+            let accepted = self.kept_accepted(vault_id, &kept).map_err(|why| {
+                VerifierFailure::Refused(format!(
+                    "vault genesis: what this device kept does not accept: {why}"
+                ))
+            })?;
+            memo()?.insert(
+                (*vault_id, genesis_evidence(&kept.preimage)),
+                accepted.clone(),
+            );
+            return Ok(VaultGenesis::Accepted(Box::new(accepted)));
+        }
         // A candidate the scan could not establish may be the owner's
         // genesis, so only a complete scan says it is not published
-        // (storage §4). The scan is read every time; what this operation
-        // reuses is only the walk that bound those exact bytes to the
-        // owner's creation.
+        // (storage §4).
         let (candidates, complete) = match self.reads.vault_genesis_candidates(vault_id)? {
             Discovered::Complete(candidates) => (candidates, true),
             Discovered::Partial(candidates) => (candidates, false),
         };
-        let scanned = candidates.iter().map(|(.., bytes)| bytes.as_slice());
-        if let Some(accepted) = remembered(&*memo()?, vault_id, scanned) {
-            return Ok(VaultGenesis::Accepted(Box::new(accepted.clone())));
-        }
         let not_published = || {
             if complete {
                 Ok(VaultGenesis::NotPublished)
@@ -2155,7 +2225,22 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
         let mut refused = None;
         for (.., bytes) in &candidates {
             match self.accept_with_policies(bytes, &owner)? {
-                Ok(accepted) => {
+                Ok((accepted, token_policies)) => {
+                    if let Some(operation) = owner.verified_operation() {
+                        self.reads.keep_genesis(
+                            vault_id,
+                            &KeptGenesis {
+                                preimage: bytes.clone(),
+                                owner: KeptOwnerCreation {
+                                    genesis: *owner.peer_genesis(),
+                                    device_id: *owner.peer_devid(),
+                                    position: owner.validated_root().economic_position(),
+                                    operation: operation.clone(),
+                                },
+                                token_policies,
+                            },
+                        )?;
+                    }
                     memo()?.insert((*vault_id, genesis_evidence(bytes)), accepted.clone());
                     return Ok(VaultGenesis::Accepted(Box::new(accepted)));
                 }
@@ -2167,6 +2252,27 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
             Some(why) => Ok(VaultGenesis::Refused(format!("{why:?}"))),
             None => not_published(),
         }
+    }
+
+    /// `kept` re-accepted for `vault_id` over its own bytes, or why not.
+    /// Only an acceptance is kept, so bytes that do not accept to `vault_id`
+    /// are this device's own store contradicting itself: a refusal.
+    fn kept_accepted(
+        &self,
+        vault_id: &D32,
+        kept: &KeptGenesis,
+    ) -> Result<AcceptedVaultGenesis, String> {
+        let accepted = kept_genesis_accepted(
+            self.network_id,
+            &kept.preimage,
+            &kept.owner,
+            &kept.token_policies,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        if accepted.vault_id() != vault_id {
+            return Err("it accepts to another vault".to_string());
+        }
+        Ok(accepted)
     }
 
     /// SoFi Amendment S21: the escrow vaults bound to `verdict_cell`, found
@@ -2237,11 +2343,11 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
         &self,
         bytes: &[u8],
         owner: &ValidatedPeerTransition,
-    ) -> Result<Result<AcceptedVaultGenesis, GenesisInvalid>, VerifierFailure> {
+    ) -> Result<Result<GenesisWithPolicies, GenesisInvalid>, VerifierFailure> {
         let mut policies = BTreeMap::new();
         loop {
             match genesis_accepted(self.network_id, bytes, owner, &policies) {
-                Ok(accepted) => return Ok(Ok(accepted)),
+                Ok(accepted) => return Ok(Ok((accepted, policies))),
                 Err(GenesisRefusal::Invalid(why)) => return Ok(Err(why)),
                 Err(GenesisRefusal::Missing(GenesisMissing::TokenPolicy { commit })) => {
                     if policies.contains_key(&commit) {
@@ -2261,33 +2367,124 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
 
     // ── the chain (§30, R14) ─────────────────────────────────────────────
 
-    /// The canonical chain of `vault_id`, extended as far as what the
-    /// committed set holds establishes it, recording each generation it
-    /// establishes.
-    ///
-    /// The chain starts at the owner baseline this device adopted (SoFi
-    /// Amendment S24), authenticated again now, or where there is none at
-    /// the accepted genesis (§30 step 1; MR-DSM-0331), and grows by one
-    /// consumption at a time: the exercise the walk classifies `Consumed` at
-    /// the head, and the post state `vault_post_states` recomputes from it.
-    /// What this device recorded of the vault establishes nothing here.
+    /// The chain of `vault_id` at its newest proof record, the header
+    /// leader's last entry, or at the accepted genesis while the header holds
+    /// none ([`Self::proven_chain`]). The record's recursive proof stands for
+    /// the vault's whole history: no earlier trade is read. What this device
+    /// recorded of the vault establishes nothing here.
     pub fn chain(&self, vault_id: &D32) -> Result<VaultChain, VerifierFailure> {
-        self.chain_to_depth(*vault_id, SIBLING_DEPTH, None)
+        self.proven_chain(*vault_id, None)
     }
 
-    /// `vault_id`'s canonical chain, extended only until it names `root`:
-    /// what resolving a position whose leg was built on `root` needs, and no
-    /// further. A position's facts never depend on the generations after the
-    /// parent its leg names, and walking past them could meet an exercise
-    /// whose own parent is the position being resolved.
+    /// The verified record of `vault_id`'s chain from `genesis_root` in the
+    /// header leader's last entry, the vault's newest state: what a
+    /// search ranks a vault by before it establishes it. Nothing here is
+    /// accepted: a record stands only as the vault's chain establishes it.
+    pub fn header_records(
+        &self,
+        vault_id: &D32,
+        genesis_root: &D32,
+    ) -> Result<Vec<super::vault_proof::CheckedRecord>, VerifierFailure> {
+        let cell = HeaderCell::new(vault_id, genesis_root, self.members, &self.set_id)
+            .map_err(|e| VerifierFailure::Refused(format!("header cell: {e:?}")))?;
+        let read = self.reads.header_cell(&cell, HEADER_NEWEST)?;
+        Ok(read
+            .operations
+            .iter()
+            .rev()
+            .filter_map(|exercise| exercise.record_of(vault_id).cloned())
+            .collect())
+    }
+
+    /// What a swap on `vault_id` at `root` is proven from: the vault there
+    /// with the proof accepted with it, as this verifier established it from
+    /// the accepted genesis. `None` where the vault is not established at
+    /// `root`: nothing is proven on a root this verifier does not hold.
+    pub fn leg_parent(
+        &self,
+        vault_id: &D32,
+        root: &D32,
+    ) -> Result<Option<super::vault_proof::LegParent>, VerifierFailure> {
+        use super::vault_proof::LegParent;
+        let VaultGenesis::Accepted(genesis) = self.vault_genesis(vault_id)? else {
+            return Ok(None);
+        };
+        if root == genesis.genesis_root() {
+            return super::vault_proof::genesis_tree(&genesis)
+                .map(|tree| Some(LegParent::Genesis(Box::new(tree))))
+                .map_err(|e| VerifierFailure::Refused(format!("the genesis tree: {e}")));
+        }
+        if !self.chain_until(vault_id, root)?.names(root) {
+            return Ok(None);
+        }
+        Ok(self
+            .record_at_root(vault_id, &genesis, root)?
+            .map(|head| LegParent::Proven(Box::new(head))))
+    }
+
+    /// `vault_id`'s chain past `parent_root`, where the exercise final at
+    /// its key `K^(attempt)` there consumed it: the record that exercise
+    /// carries for the vault, built on `parent_root`, is the chain's head.
+    /// It is the proof the vault's header points at once the pointer is
+    /// written, so nothing is read for it but the key, which the walk that
+    /// found it consumed read final and kept (SoFi Amendment S42). `None`
+    /// where the key is not final, or its exercise carries no record of the
+    /// vault built on `parent_root` (a close, SoFi Amendment S36).
+    pub fn chain_past(
+        &self,
+        vault_id: &D32,
+        parent_root: &D32,
+        attempt: u64,
+    ) -> Result<Option<VaultChain>, VerifierFailure> {
+        let VaultGenesis::Accepted(genesis) = self.vault_genesis(vault_id)? else {
+            return Ok(None);
+        };
+        let Ok(read) = self.read_attempt_cell(vault_id, parent_root, attempt)? else {
+            return Ok(None);
+        };
+        if !matches!(
+            read.fact(),
+            CellFact::Held {
+                state: ChainState::Final,
+                ..
+            }
+        ) {
+            return Ok(None);
+        }
+        let Some(record) = read
+            .exercise()
+            .and_then(|exercise| exercise.record_of(vault_id))
+            .filter(|record| record.header().parent_root == *parent_root)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let head = self.proven(vault_id, &genesis, record)?;
+        self.chain_at(vault_id, &head, None).map(Some)
+    }
+
+    /// `vault_id`'s chain as far as it names `root`: what resolving a
+    /// position whose leg was built on `root` needs.
     pub fn chain_until(&self, vault_id: &D32, root: &D32) -> Result<VaultChain, VerifierFailure> {
-        self.chain_to_depth(*vault_id, SIBLING_DEPTH, Some(root))
+        self.proven_chain(*vault_id, Some(root))
     }
 
-    fn chain_to_depth(
+    /// `vault_id`'s chain from one proof in hand, never from its history. The
+    /// recursive proof of a record verifies its own step together with every
+    /// step before it, so the record establishes its root and the root it was
+    /// built on, and nothing under it is read or checked again:
+    ///
+    /// - asked for `root`, a record this verifier already holds whose root is
+    ///   `root`, or that was built on `root`;
+    /// - otherwise the vault's newest record, the header leader's last entry,
+    ///   read once ([`Self::newest_head`]);
+    /// - with no record at the header, the accepted genesis.
+    ///
+    /// A root none of these names is not established by this chain. Nothing
+    /// is searched for it, and no earlier trade is fetched.
+    fn proven_chain(
         &self,
         vault_id: D32,
-        depth: usize,
         until: Option<&D32>,
     ) -> Result<VaultChain, VerifierFailure> {
         let genesis = match self.vault_genesis(&vault_id)? {
@@ -2304,526 +2501,50 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
                 )))
             }
         };
-        // Extending a chain judges each consumption, and a judgement can ask
-        // for a root of this same vault: the parent of a position some
-        // trader's lineage holds. On this thread that chain is being
-        // extended already, so the root asked for is one the chain so far
-        // names — and extending it again would ask again, without end.
-        if let Some(so_far) = Extending::so_far(&vault_id) {
-            // A root below where the chain so far starts, the parent of an
-            // earlier position of a trader this extension judges: the proof
-            // record at that root answers it, its trade checked as its
-            // parent's last link (SoFi Amendments S34, S36), never by
-            // extending this vault's chain again.
-            if let Some(root) = until.filter(|root| !so_far.names(root)) {
-                if let Some(at_root) = self.proven_at_root(&vault_id, &genesis, root)? {
-                    return Ok(at_root);
-                }
-            }
-            return Ok(so_far);
+        // No proof made the genesis: a swap on it names the genesis root as
+        // what it extended.
+        self.accept_proof(&vault_id, genesis.genesis_root(), genesis.genesis_root())?;
+        if until == Some(genesis.genesis_root()) {
+            return Ok(VaultChain::from_genesis(&genesis));
         }
-        let walked =
-            |e: &dyn core::fmt::Display| VerifierFailure::Read(format!("the walked chains: {e}"));
-        // A chain this verifier established earlier in the operation is
-        // resumed where it stood, when it reaches what is asked: every
-        // chain past the genesis starts at a proof record's parent, and a
-        // root below that is the record's own to prove.
-        let resumed = self
-            .walked
-            .lock()
-            .map_err(|e| walked(&e))?
-            .get(&vault_id)
-            .cloned()
-            .filter(|chain| until.is_none_or(|root| chain.base() == 0 || chain.names(root)));
-        let chain = match resumed {
-            Some(mut chain) => {
-                chain.resume();
-                if let Some(extending) = Extending::enter(vault_id, &chain) {
-                    if let Extension::ProofNotItsParentsConsumption(why) = self
-                        .extend_chain(&vault_id, &genesis, &mut chain, depth, until, &extending)?
-                    {
-                        return Err(VerifierFailure::Refused(why));
-                    }
-                }
-                chain
+        if let Some(root) = until {
+            if let Some(head) = self.record_at_root(&vault_id, &genesis, root)? {
+                return self.chain_at(&vault_id, &head, until);
             }
-            None => self.proven_chain(&vault_id, &genesis, depth, until)?,
-        };
-        let mut kept = self.walked.lock().map_err(|e| walked(&e))?;
-        match kept.get(&vault_id) {
-            Some(longer) if longer.head() >= chain.head() => {}
-            Some(..) | None => {
-                kept.insert(vault_id, chain.clone());
+            if let Some(head) = self.record_on_parent(&vault_id, &genesis, root)? {
+                return self.chain_at(&vault_id, &head, until);
             }
         }
-        Ok(chain)
+        match self.newest_head(&vault_id, &genesis)? {
+            Some(head) => self.chain_at(&vault_id, &head, until),
+            // A header that holds no operation is a vault no trade has
+            // recorded: its genesis. A trade from it is decided at its key.
+            None => Ok(VaultChain::from_genesis(&genesis)),
+        }
     }
 
-    /// Whether the exercise holding `parent`'s first key is a proof record's
-    /// last link at `generation`: [`last_link_holds`] over what is read here,
-    /// none of it a trader's lineage or another vault's chain. The inner `Err`
-    /// is why it is not, which decides nothing.
-    fn last_link(
+    /// The chain one proven record gives: at `until` when the record was
+    /// built on it, the proof's parent with the commitment the proof names
+    /// there; otherwise at the record's own root, accepted with its proof.
+    fn chain_at(
         &self,
         vault_id: &D32,
-        parent: &D32,
-        generation: u64,
-        root: &D32,
-    ) -> Result<Result<(), String>, VerifierFailure> {
-        let first = match self.read_attempt_cell(vault_id, parent, 0)? {
-            Ok(read) => read,
-            Err(missing) => return Ok(Err(format!("its first key: {missing:?}"))),
-        };
-        let Some(exercise) = first.exercise() else {
-            return Ok(Err("nothing holds its first key".into()));
-        };
-        // Refuted by its own bytes: nothing it names is read.
-        if let Some(refutation) = refuted_in_hand(exercise) {
-            return Ok(Err(format!("{:?}", refutation.refuted())));
-        }
-        let precommit = &exercise.precommit().body;
-        let fulfillment = &exercise.fulfillment().body;
-        let mut cells = Vec::with_capacity(precommit.legs().len());
-        for leg in precommit.legs() {
-            if leg.vault_id == *vault_id && leg.parent_root == *parent {
-                cells.push(first.clone());
-                continue;
-            }
-            match self.read_attempt_cell(&leg.vault_id, &leg.parent_root, 0)? {
-                Ok(read) => cells.push(read),
-                Err(missing) => return Ok(Err(format!("another leg's first key: {missing:?}"))),
-            }
-        }
-        let registration = match self.read_registration(
-            precommit.genesis(),
-            precommit.device_id(),
-            fulfillment.position(),
-            precommit.void_root(),
-        )? {
-            Ok(registration) => registration,
-            Err(missing) => return Ok(Err(format!("its position pair: {missing:?}"))),
-        };
-        let verdict = match exercise.preimage().settlement() {
-            SettlementBody::Release {
-                vault_id,
-                verdict_cell,
-                ..
-            } => match self.read_release_cells(vault_id, verdict_cell)? {
-                Ok(read) => Some(read),
-                Err(why) => return Ok(Err(format!("its verdict cell: {why:?}"))),
-            },
-            SettlementBody::Swap { .. } | SettlementBody::Close { .. } => None,
-        };
-        let own = exercise.closure_objects();
-        let objects = ExerciseObjects {
-            precommit,
-            precommit_signature: &exercise.precommit().signature,
-            preimage: exercise.preimage(),
-            fulfillment,
-            fulfillment_signature: &exercise.fulfillment().signature,
-            own_objects: &own,
-        };
-        let conformance = match self.acquire_conformance_evidence(&objects)? {
-            Acquired::Complete(evidence) => evidence,
-            Acquired::Exhausted(missing) => {
-                return Ok(Err(format!("its conformance evidence: {missing:?}")))
-            }
-        };
-        let evidence =
-            match self.acquire_last_link_evidence(precommit, exercise.preimage(), &own)? {
-                Acquired::Complete(evidence) => evidence,
-                Acquired::Exhausted(missing) => {
-                    return Ok(Err(format!("its route evidence: {missing:?}")))
-                }
-            };
-        Ok(last_link_holds(
-            &LastLinkReads {
-                exercise,
-                registration: &registration,
-                cells: &cells,
-                conformance: &conformance,
-                evidence: &evidence,
-                verdict: verdict.as_ref(),
-            },
-            vault_id,
-            parent,
-            generation,
-            root,
-        )
-        .map_err(|why| format!("{why:?}")))
-    }
-
-    /// `vault_id`'s chain at `root` from the proof record whose root is
-    /// `root`, when one verifies and its trade is its parent's last link:
-    /// the record's state recorded, and the chain holding `root` alone.
-    /// `None` where no such record stands.
-    fn proven_at_root(
-        &self,
-        vault_id: &D32,
-        genesis: &AcceptedVaultGenesis,
-        root: &D32,
-    ) -> Result<Option<VaultChain>, VerifierFailure> {
-        // The genesis root is the accepted genesis's own: no record proves
-        // a step to it, and the chain there is the genesis, as the chain at
-        // any other root is the one its record starts.
-        if root == genesis.genesis_root() {
-            return Ok(Some(VaultChain::from_genesis(genesis)));
-        }
-        for bytes in self
-            .reads
-            .proof_record_candidates(genesis, Some(root))?
-            .iter()
-            .take(PROOF_RECORDS_TRIED)
-        {
-            let head =
-                match super::vault_proof::verify_record(bytes, vault_id, genesis.genesis_root()) {
-                    Ok(head) if head.root() == root => head,
-                    Ok(..) => continue,
-                    Err(why) => {
-                        log::info!(
-                            "[sofi verifier] vault {}: a proof record passed over: {why}",
-                            short_id(vault_id)
-                        );
-                        continue;
-                    }
-                };
-            match self.last_link(vault_id, head.r_prev(), head.generation(), head.root())? {
-                Ok(()) => {
-                    if let Some(replaced) = self.reads.record_proven(&head)? {
-                        log::warn!("[sofi verifier] {replaced}");
-                        self.replaced
-                            .lock()
-                            .map_err(|e| {
-                                VerifierFailure::Read(format!("the replaced records: {e}"))
-                            })?
-                            .push(replaced);
-                    }
-                    return Ok(Some(VaultChain::from_proof(&head)));
-                }
-                Err(why) => {
-                    log::info!(
-                        "[sofi verifier] vault {}: a record's last link does not hold: {why}",
-                        short_id(vault_id)
-                    );
-                    continue;
-                }
-            }
-        }
-        Ok(None)
-    }
-
-    /// `vault_id`'s chain from its newest proof record (owner ruling
-    /// 2026-11-22), or with `until`, from the record whose root is `until`:
-    /// Core verifies the record's one proof, back to the accepted `genesis`,
-    /// and checks that the record's trade consumed its parent. Where that
-    /// trade is the parent's last link, final at its first key over its own
-    /// objects (SoFi Amendment S34), the chain starts at the record's root;
-    /// otherwise it starts at the parent, and its first generation is the
-    /// consumption the walk judges there in full. A record whose trade is not
-    /// that consumption establishes nothing, and the next record found is
-    /// tried. Where no record stands, the chain starts at the accepted
-    /// genesis.
-    fn proven_chain(
-        &self,
-        vault_id: &D32,
-        genesis: &AcceptedVaultGenesis,
-        depth: usize,
+        head: &super::vault_proof::ProvenVaultHead,
         until: Option<&D32>,
     ) -> Result<VaultChain, VerifierFailure> {
-        // A chain asked for until the genesis root is the accepted genesis:
-        // no record proves a step to it, and every record starts above it,
-        // so the chain from the newest record never names it. Started there,
-        // the first leg ever taken from this vault, one leg of a two-hop
-        // exercise, was Unavailable to every reader once the vault had a
-        // newer record, and the other vault's next key stayed held (rig,
-        // 2026-11-24).
-        if until == Some(genesis.genesis_root()) {
-            return Ok(VaultChain::from_genesis(genesis));
+        if until == Some(head.r_prev()) {
+            self.accept_proof(vault_id, head.r_prev(), head.parent_commitment())?;
+            return Ok(VaultChain::from_proven_parent(head));
         }
-        let candidates = self.reads.proof_record_candidates(genesis, until)?;
-        for bytes in candidates.iter().take(PROOF_RECORDS_TRIED) {
-            let head =
-                match super::vault_proof::verify_record(bytes, vault_id, genesis.genesis_root()) {
-                    Ok(head) => head,
-                    Err(why) => {
-                        log::info!(
-                            "[sofi verifier] vault {}: a proof record passed over: {why}",
-                            short_id(vault_id)
-                        );
-                        continue;
-                    }
-                };
-            // The last link reads the vault's state at the parent: the
-            // record whose root is the parent holds it, Core verified, and
-            // this verification holds it for that read alone.
-            for parent in &candidates {
-                if let Ok(below) =
-                    super::vault_proof::verify_record(parent, vault_id, genesis.genesis_root())
-                {
-                    if below.root() == head.r_prev() {
-                        self.proven_states
-                            .lock()
-                            .map_err(|e| VerifierFailure::Read(format!("the proven states: {e}")))?
-                            .insert((*vault_id, *below.root()), below.tree().state.clone());
-                        break;
-                    }
-                }
-            }
-            // The record's trade consumed its parent: read from its own
-            // objects as the last link (SoFi Amendment S34), none of them a
-            // trader's lineage, so the chain starts at the record's root and
-            // the reader holds the record's tree there. Where the last link
-            // does not hold, the chain starts at the parent and the walk
-            // judges the trade in full.
-            let mut chain =
-                match self.last_link(vault_id, head.r_prev(), head.generation(), head.root())? {
-                    Ok(()) => {
-                        if let Some(replaced) = self.reads.record_proven(&head)? {
-                            log::warn!("[sofi verifier] {replaced}");
-                            self.replaced
-                                .lock()
-                                .map_err(|e| {
-                                    VerifierFailure::Read(format!("the replaced records: {e}"))
-                                })?
-                                .push(replaced);
-                        }
-                        VaultChain::from_proof(&head)
-                    }
-                    Err(why) => {
-                        log::info!(
-                        "[sofi verifier] vault {}: the newest record's last link takes the full \
-                         check: {why}",
-                        short_id(vault_id)
-                    );
-                        VaultChain::from_proof_parent(&head)
-                    }
-                };
-            let Some(extending) = Extending::enter(*vault_id, &chain) else {
-                continue;
-            };
-            match self.extend_chain(vault_id, genesis, &mut chain, depth, until, &extending)? {
-                Extension::Extended => {}
-                Extension::ProofNotItsParentsConsumption(why) => {
-                    log::info!(
-                        "[sofi verifier] vault {}: a proof record passed over: {why}",
-                        short_id(vault_id)
-                    );
-                    continue;
-                }
-            }
-            // The walk stopped before it judged the record's own step: not
-            // decided yet, a network status the reader is told.
-            if chain.proven_next().is_some() && chain.not_complete().is_none() {
-                log::info!(
-                    "[sofi verifier] vault {}: a proof record passed over: its parent is not consumed",
-                    short_id(vault_id)
-                );
-                continue;
-            }
-            return Ok(chain);
+        self.accept_proof(vault_id, head.root(), head.commitment())?;
+        if let Some(replaced) = self.reads.record_proven(head)? {
+            log::warn!("[sofi verifier] {replaced}");
+            self.replaced
+                .lock()
+                .map_err(|e| VerifierFailure::Read(format!("the replaced records: {e}")))?
+                .push(replaced);
         }
-        let mut chain = VaultChain::from_genesis(genesis);
-        if let Some(extending) = Extending::enter(*vault_id, &chain) {
-            if let Extension::ProofNotItsParentsConsumption(why) =
-                self.extend_chain(vault_id, genesis, &mut chain, depth, until, &extending)?
-            {
-                return Err(VerifierFailure::Refused(why));
-            }
-        }
-        Ok(chain)
-    }
-
-    /// Extend `chain` from its head, one realized consumption at a time,
-    /// recording each generation, until it names `until`, or until nothing
-    /// established consumed its head: every successor of the chain's start
-    /// (MR-DSM-0331), however many. Every walk starts at the genesis or the
-    /// baseline, so a cap on generations per call would be a cap on how far
-    /// past its start any chain reaches. Where what was read does not decide
-    /// the next generation, the chain says so (`VaultChain::not_complete`):
-    /// it is never a shorter chain read as the head.
-    fn extend_chain(
-        &self,
-        vault_id: &D32,
-        genesis: &AcceptedVaultGenesis,
-        chain: &mut VaultChain,
-        depth: usize,
-        until: Option<&D32>,
-        extending: &Extending,
-    ) -> Result<Extension, VerifierFailure> {
-        // What the resolver is told while this chain is being extended:
-        // this vault's chain SO FAR, plus any sibling chain a multi-leg
-        // consumption forced us to establish. The chain so far is not an
-        // assumption — it is the induction, from a genesis nobody
-        // resolved through one realized consumption per step.
-        let mut chains: BTreeMap<D32, VaultChain> = BTreeMap::new();
-        chains.insert(*vault_id, chain.clone());
-        loop {
-            if until.is_some_and(|root| chain.names(root)) {
-                break;
-            }
-            // The chain is non-empty here, but say so in the type rather
-            // than in a panic: an empty chain means nothing was
-            // established, which is a stop, never a crash.
-            let Some((.., current)) = chain.head() else {
-                break;
-            };
-            let post = match self.next_generation(vault_id, &current, &mut chains, depth)? {
-                Next::Generation(post) => *post,
-                Next::Head => break,
-                Next::NotYet(why) => {
-                    log::info!(
-                        "[sofi chain] vault {}: not complete yet past generation {}: {why}",
-                        short_id(vault_id),
-                        chain
-                            .head()
-                            .map_or(chain.base(), |(generation, _)| generation)
-                    );
-                    chain.stop_short(why);
-                    break;
-                }
-            };
-            // A chain from a proof record starts at the record's parent: its
-            // first generation must be the step the record proves.
-            if let Some((root, external_commitment)) = chain.proven_next() {
-                if *post.root() != root || *post.consumed_by() != external_commitment {
-                    return Ok(Extension::ProofNotItsParentsConsumption(format!(
-                        "the consumption of its parent at generation {} is another trade's",
-                        post.pre_generation()
-                    )));
-                }
-            }
-            if let Some(replaced) = self.reads.record_generation(&post, genesis)? {
-                log::warn!("[sofi verifier] {replaced}");
-                self.replaced
-                    .lock()
-                    .map_err(|e| VerifierFailure::Read(format!("the replaced records: {e}")))?
-                    .push(replaced);
-            }
-            log::info!(
-                "[sofi verifier] vault {}: generation {} established",
-                short_id(vault_id),
-                post.generation()
-            );
-            chain.extend(&post).map_err(|e| {
-                VerifierFailure::Refused(format!(
-                    "chain: the consumption does not extend the chain: {e}"
-                ))
-            })?;
-            // What the resolver and a nested request read follow the chain
-            // one generation at a time, each extended in place: a walk of N
-            // generations copies no chain N times.
-            match chains.get_mut(vault_id).map(|so_far| so_far.extend(&post)) {
-                Some(Ok(())) => {}
-                Some(Err(..)) | None => {
-                    chains.insert(*vault_id, chain.clone());
-                }
-            }
-            extending.advance(chain, &post);
-        }
-        Ok(Extension::Extended)
-    }
-
-    /// The post state of the exercise that consumed `current`; or that
-    /// nothing established consumed it, so `current` is the head; or why
-    /// what was read does not decide that yet. Neither stop refutes
-    /// anything.
-    fn next_generation(
-        &self,
-        vault_id: &D32,
-        current: &D32,
-        chains: &mut BTreeMap<D32, VaultChain>,
-        depth: usize,
-    ) -> Result<Next, VerifierFailure> {
-        // Two passes at most. The first can stall because a SIBLING leg's
-        // parent is not established yet, which is not a fact about this
-        // vault; the second runs once those chains have been walked.
-        for pass in 0..2 {
-            let mut walked = self.walk_chain(
-                &*chains,
-                *vault_id,
-                *current,
-                0,
-                WALK_BUDGET,
-                CHAIN_DEPTH,
-                BTreeMap::new(),
-            )?;
-            // The budget chunks the walk and never ends it (§23.6): however
-            // many keys junk holds, the walk resumes past them.
-            while let WalkOutcome::Continue { .. } = walked.outcome {
-                walked = self.continue_walk(&*chains, walked, WALK_BUDGET)?;
-            }
-            match walked.outcome {
-                WalkOutcome::Consumed { .. } => {
-                    let Some(exercise) = walked.consumed else {
-                        return Ok(Next::NotYet(
-                            "the exercise that consumed the head is not in hand".to_string(),
-                        ));
-                    };
-                    return Ok(match self.post_state_of(vault_id, current, &exercise)? {
-                        Ok(post) => Next::Generation(Box::new(post)),
-                        Err(why) => Next::NotYet(why),
-                    });
-                }
-                WalkOutcome::Unresolved { attempt } if pass == 0 && depth > 0 => {
-                    let in_hand = walked.unresolved_reading();
-                    if !self
-                        .establish_siblings(vault_id, current, attempt, in_hand, chains, depth)?
-                    {
-                        return Ok(stopped_at(walked));
-                    }
-                }
-                WalkOutcome::Unresolved { .. }
-                | WalkOutcome::CounterExhausted { .. }
-                | WalkOutcome::Continue { .. } => return Ok(stopped_at(walked)),
-            }
-        }
-        Ok(Next::NotYet(
-            "the walk did not settle in two passes".to_string(),
-        ))
-    }
-
-    /// Recompute what `exercise` did to this vault. The post root is the
-    /// fold's, over the pre state the evidence holds — never the value the
-    /// producer wrote into `V°`, which is what `vault_post_states` checks.
-    /// Where it cannot be recomputed yet, why.
-    fn post_state_of(
-        &self,
-        vault_id: &D32,
-        current: &D32,
-        exercise: &RecognizedExercise,
-    ) -> Result<Result<VaultPostState, String>, VerifierFailure> {
-        let precommit = &exercise.precommit().body;
-        let evidence = match self.acquire_evidence(
-            precommit,
-            exercise.preimage(),
-            &exercise.closure_objects(),
-        )? {
-            Acquired::Complete(evidence) => evidence,
-            Acquired::Exhausted(missing) => {
-                return Ok(Err(format!(
-                    "a consumption's evidence is not in hand: {missing:?}"
-                )))
-            }
-        };
-        // The evidence this verifier holds may not let it recompute the
-        // consumption. The chain then stops; nothing is refuted.
-        match vault_post_states(
-            precommit,
-            &exercise.fulfillment().body,
-            exercise.preimage(),
-            &evidence,
-        ) {
-            Ok(posts) => Ok(posts
-                .into_iter()
-                .find(|p| p.vault_id() == vault_id && p.pre_root() == current)
-                .ok_or_else(|| {
-                    "the consumption recomputes no state of this vault on the head's root"
-                        .to_string()
-                })),
-            Err(refusal) => Ok(Err(format!(
-                "the consumption is not recomputable: {refusal:?}"
-            ))),
-        }
+        Ok(VaultChain::from_proof(head))
     }
 
     /// Establish the parents of the OTHER legs of whatever sits at this key,
@@ -2837,7 +2558,6 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
         attempt: u64,
         in_hand: Option<&AttemptCellRead>,
         chains: &mut BTreeMap<D32, VaultChain>,
-        depth: usize,
     ) -> Result<bool, VerifierFailure> {
         // The walk that stopped here read the key: its reading is what holds
         // the key now, as this pass knows it. Only a key the walk could not
@@ -2856,7 +2576,7 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
             return Ok(false);
         };
         let mut learned = false;
-        for leg in exercise.precommit().body.legs() {
+        for leg in exercise.precommit().legs() {
             if leg.vault_id == *vault_id {
                 continue;
             }
@@ -2890,7 +2610,7 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
             // repeating would read the same cells and stall the same way.
             // The chain is handed over either way — the resolver, not this
             // loop, decides what it means.
-            let sibling = self.chain_to_depth(leg.vault_id, depth - 1, Some(&leg.parent_root))?;
+            let sibling = self.proven_chain(leg.vault_id, Some(&leg.parent_root))?;
             log::info!(
                 "[sofi chain] sibling vault {} for parent {}: chain from generation {} to {:?}, names it: {}, stopped: {:?}",
                 short_id(&leg.vault_id),
@@ -2971,7 +2691,6 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
         &self,
         chains: &BTreeMap<D32, VaultChain>,
         precommit: &TraderPrecommitBody,
-        depth: usize,
     ) -> Result<BTreeMap<D32, VaultChain>, VerifierFailure> {
         let mut at = chains.clone();
         for leg in precommit.legs() {
@@ -2979,7 +2698,7 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
                 .get(&leg.vault_id)
                 .is_none_or(|chain| chain.base() == 0 || chain.names(&leg.parent_root));
             if !decides {
-                let chain = self.chain_to_depth(leg.vault_id, depth, Some(&leg.parent_root))?;
+                let chain = self.proven_chain(leg.vault_id, Some(&leg.parent_root))?;
                 at.insert(leg.vault_id, chain);
             }
         }
@@ -3006,15 +2725,14 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
             );
             return Ok(Established::refuted(recognized, &refutation, registration));
         }
-        let at_parents =
-            self.chains_at_parents(chains, &recognized.precommit().body, CHAIN_DEPTH)?;
+        let at_parents = self.chains_at_parents(chains, recognized.precommit())?;
         let chains = &at_parents;
         let read =
             match self.read_legs(chains, recognized, None, CHAIN_DEPTH, Some(registration))? {
                 Ok(read) => read,
                 Err(why) => return Ok(Err(why)),
             };
-        let legs = read.legs(&recognized.precommit().body, chains);
+        let legs = read.legs(recognized.precommit(), chains);
         Ok(self
             .complete_facts(recognized, &read, &legs)?
             .map(|facts| Established::Facts(Box::new(facts))))
@@ -3149,8 +2867,8 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
         // read. Another leg's liveness can need walks past `depth`, and a key
         // held by an exercise whose pair was lost stayed unclassified for good
         // behind them (SA-83).
-        let precommit = &exercise.precommit().body;
-        let at_parents = self.chains_at_parents(chains, precommit, depth)?;
+        let precommit = exercise.precommit();
+        let at_parents = self.chains_at_parents(chains, precommit)?;
         let chains = &at_parents;
         let registration = match self.read_registration(
             precommit.genesis(),
@@ -3178,10 +2896,16 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
             key.read.parent_root(),
             chains.get(key.read.vault_id()),
         )?;
-        let key_ground = match establish_key_ground(&KeyGroundReads {
+        // The trader parent is the one-hop check of the trader's step (DSM
+        // Amendment A14), and only one skip stands on it. Every other skip
+        // stands on DSM finality alone: a pair lost at `K_ful(q)` registers
+        // no other `F` there, ever, whatever `p` holds. So the key is judged
+        // first without the parent, and the parent is read only for a key no
+        // other fact skips.
+        let key_reads = |parent| KeyGroundReads {
             exercise,
             registration: &registration,
-            parent: self.parent_for(exercise),
+            parent,
             key: LegReads {
                 cell: key.read,
                 chain: chains.get(key.read.vault_id()),
@@ -3189,19 +2913,32 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
                 parent_state: key_state.as_ref(),
             },
             verdict: verdict.as_ref(),
-        }) {
-            Ok(ground) => ground,
-            Err(why) => return Ok(Err(why)),
         };
-        if dead_at(&key_ground, key) {
-            return Ok(Ok(Known::Ground(Box::new(key_ground))));
+        match establish_key_ground(&key_reads(None)) {
+            Ok(ground) if dead_at(&ground, key) => {
+                return Ok(Ok(Known::Ground(Box::new(ground))));
+            }
+            Ok(..) => {}
+            Err(why) => return Ok(Err(why)),
+        }
+        let Some(parent) = self.parent_for(exercise) else {
+            return Ok(Err(NotEstablished::ParentUnresolved {
+                parent: *precommit.parent_claim_ref(),
+            }));
+        };
+        match establish_key_ground(&key_reads(Some(parent))) {
+            Ok(ground) if dead_at(&ground, key) => {
+                return Ok(Ok(Known::Ground(Box::new(ground))));
+            }
+            Ok(..) => {}
+            Err(why) => return Ok(Err(why)),
         }
 
         let read = match self.read_legs(chains, exercise, Some(key), depth, Some(&registration))? {
             Ok(read) => read,
             Err(why) => return Ok(Err(why)),
         };
-        let legs = read.legs(&exercise.precommit().body, chains);
+        let legs = read.legs(exercise.precommit(), chains);
 
         // A cell that is dead on the facts needing no validation evidence is
         // skipped here, before any of that evidence is acquired, so evidence
@@ -3209,7 +2946,7 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
         let ground = match establish_ground(&GroundReads {
             exercise,
             registration: &read.registration,
-            parent: self.parent_for(exercise),
+            parent: Some(parent),
             legs: &legs,
             verdict: read.verdict.as_ref(),
         }) {
@@ -3237,7 +2974,7 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
         depth: usize,
         registration: Option<&RegistrationRead>,
     ) -> Result<Result<LegsRead, NotEstablished>, VerifierFailure> {
-        let precommit = &exercise.precommit().body;
+        let precommit = exercise.precommit();
         let fulfillment = &exercise.fulfillment().body;
 
         // Registration from the position pair (R10). The pair decides for
@@ -3367,7 +3104,6 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
                                         stalled,
                                         chunk.unresolved_reading(),
                                         &mut more,
-                                        depth,
                                     )? {
                                         break chunk;
                                     }
@@ -3380,7 +3116,7 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
                             let on = match chunk.unresolved_reading() {
                                 Some(read) => match read.exercise() {
                                     Some(held) => {
-                                        let p = &held.precommit().body;
+                                        let p = held.precommit();
                                         format!(
                                             "{:?}, exercised by device {} at its position {}",
                                             read.fact(),
@@ -3479,7 +3215,7 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
         read: &LegsRead,
         legs: &[LegReads<'_>],
     ) -> Result<Result<EstablishedFacts, NotEstablished>, VerifierFailure> {
-        let precommit = &exercise.precommit().body;
+        let precommit = exercise.precommit();
         let fulfillment = &exercise.fulfillment().body;
 
         // What FulfillmentConformance reads (R7), the exercise supplying the
@@ -3487,7 +3223,6 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
         let own = exercise.closure_objects();
         let objects = ExerciseObjects {
             precommit,
-            precommit_signature: &exercise.precommit().signature,
             preimage: exercise.preimage(),
             fulfillment,
             fulfillment_signature: &exercise.fulfillment().signature,
@@ -3532,7 +3267,7 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
     /// position: the facts then report the parent unresolved, and nothing is
     /// refuted.
     fn parent_for(&self, exercise: &RecognizedExercise) -> Option<TraderAtParent> {
-        let precommit = &exercise.precommit().body;
+        let precommit = exercise.precommit();
         let position = precommit.position();
         if let Some(own) = self.parent {
             if own.named == *precommit.parent_claim_ref() && own.economic_position == position {
@@ -3754,19 +3489,18 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
                 )))
             }
         };
-        let signed_precommit = match self
+        let precommit = match self
             .reads
             .precommit(fulfillment.body.precommit_id())
             .map_err(|e| read(e.into()))?
         {
-            Resolved::Kept(signed) => signed,
+            Resolved::Kept(precommit) => precommit,
             Resolved::None | Resolved::Unavailable => {
                 return Err(Incomplete(format!(
                     "position {q}: the precommit the fulfillment names is not in hand"
                 )))
             }
         };
-        let precommit = signed_precommit.body.clone();
         // `held` counts only as the claim (P, F) derive (Amendment S15).
         // Registration pairs the cells by `FulfillmentId(F)` from their bytes
         // alone (Amendment S20), so the body is compared here, where `P` is in
@@ -3815,7 +3549,7 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
             // the ladder decides over it exactly as over the exercise in hand
             // (SoFi Amendment S25).
             Some(..) | None => match self
-                .rebuild_exercise(&signed_precommit, &fulfillment, &registration)
+                .rebuild_exercise(&precommit, &fulfillment)
                 .map_err(read)?
             {
                 Ok(rebuilt) => rebuilt,
@@ -3900,78 +3634,21 @@ fn advance_failure(q: u64, e: AdvanceError) -> PeerLineageFailure {
 mod tests {
     use super::*;
 
-    /// An extension stays marked while it runs, however many entries for
-    /// the same vault are refused inside it. A refused entry that unmarked the
-    /// vault let a third, nested one extend the chain the first was extending:
-    /// a walk of a trader whose positions each resolve through this vault
-    /// asked for the chain again without end, until the stack overflowed
-    /// (`node_e2e_tests::a_reader_at_a_baseline_proves_roots_below_it_from_the_vaults_history`
-    /// when peers were walked). A nested request reads the chain the running
-    /// extension established so far, and nothing once it ends.
-    /// The chain kept for nested requests follows the extension one
-    /// generation at a time, extended in place (the node tests that walk a
-    /// trader's positions through the vault stand on that); one the
-    /// generation does not extend is replaced by the extension's chain whole.
-    /// MUTATION CONTROL: building the guard for a refused entry
-    /// (`Entry::Occupied(..) => Some(Self(vault))`) turns this red.
-    #[test]
-    fn a_refused_entry_leaves_the_running_extension_marked() {
-        use crate::sofi::lineage::genesis_acceptance::{accept, valid};
-        let vault = [0x5E; 32];
-        let start = VaultChain::default();
-        let running = Extending::enter(vault, &start).expect("the first entry marks the vault");
-        for nested in 1..=3 {
-            assert!(
-                Extending::enter(vault, &start).is_none(),
-                "nested entry {nested}: the vault's chain is being extended"
-            );
-        }
-        assert_eq!(Extending::so_far(&vault), Some(start));
-        let f = crate::sofi::validation::fixtures::swap_fixture_n(1);
-        let post = vault_post_states(&f.precommit, &f.fulfillment(), &f.preimage, &f.evidence)
-            .expect("the fixture's post states")
-            .remove(0);
-        let genesis = accept(&valid()).expect("the fixture's genesis is accepted");
-        let extended = VaultChain::from_genesis(&genesis);
-        running.advance(&extended, &post);
-        assert_eq!(
-            Extending::so_far(&vault),
-            Some(extended),
-            "a generation the kept chain is not at replaces it with the extension's chain"
-        );
-        drop(running);
-        assert_eq!(Extending::so_far(&vault), None);
-        assert!(
-            Extending::enter(vault, &VaultChain::default()).is_some(),
-            "once the extension ends, the vault can be extended again"
-        );
-    }
-
     /// SoFi Amendment S16: another trader's conditional parent resolves only
     /// to the position `P` names, held by the fulfillment `P` names.
-    /// A genesis verdict this operation reached is reused only for the
-    /// exact bytes it bound to the owner's creation: the same bytes under the
-    /// same vault find it; one changed byte, or the same bytes under another
-    /// vault, find nothing, and are verified afresh.
+    /// SoFi Amendment S43: a vault has one accepted genesis, found by the
+    /// vault alone; another vault finds nothing.
     #[test]
-    fn a_genesis_verdict_is_reused_only_for_the_bytes_it_bound() {
+    fn an_accepted_genesis_is_found_by_its_vault() {
         let (vault, other) = ([0x5A; 32], [0x5B; 32]);
-        let accepted = b"the exact genesis preimage bytes".to_vec();
-        let mut changed = accepted.clone();
-        changed[0] ^= 1;
         let mut memo = BTreeMap::new();
-        memo.insert((vault, genesis_evidence(&accepted)), "verdict");
-        assert_eq!(
-            remembered(&memo, &vault, [accepted.as_slice()]),
-            Some(&"verdict")
+        memo.insert((vault, genesis_evidence(b"the genesis bytes")), "verdict");
+        memo.insert(
+            ([0x5C; 32], genesis_evidence(b"another")),
+            "another vault's",
         );
-        assert_eq!(
-            remembered(&memo, &vault, [changed.as_slice(), accepted.as_slice()]),
-            Some(&"verdict"),
-            "found among other candidates"
-        );
-        assert_eq!(remembered(&memo, &vault, [changed.as_slice()]), None);
-        assert_eq!(remembered(&memo, &other, [accepted.as_slice()]), None);
+        assert_eq!(accepted_for(&memo, &vault), Some(&"verdict"));
+        assert_eq!(accepted_for(&memo, &other), None);
     }
 
     /// Pre-audit 12f, SoFi Amendment S13: the walk's verdict reaches the

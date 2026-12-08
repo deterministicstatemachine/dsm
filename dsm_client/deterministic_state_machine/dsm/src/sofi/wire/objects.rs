@@ -10,7 +10,8 @@ use crate::economic::tree::ECONOMIC_SMT_HEIGHT;
 
 use super::{
     SofiWireError, CANONICAL_MAX_LEGS, MAX_CLOSURE_REFS, MAX_CORE_ENTRIES, MAX_EXERCISE_BYTES,
-    MAX_SETTLEMENT_PREIMAGE_BYTES, ROUTE_MIN_LEGS, VAULT_STATUS_ACTIVE, VAULT_STATUS_RETIRED,
+    MAX_EXERCISE_RECORD_BYTES, MAX_SETTLEMENT_PREIMAGE_BYTES, ROUTE_MIN_LEGS, VAULT_STATUS_ACTIVE,
+    VAULT_STATUS_RETIRED,
 };
 
 /// Every v8 object ships at schema 1.
@@ -19,6 +20,9 @@ pub const SCHEMA_V1: u16 = 1;
 /// S33): `ComputedEscrowTerms`, `TranscriptOutcome`, `EquivocationProof` and
 /// `MatchStart`. Their schema 1 is retired.
 pub const SCHEMA_V2: u16 = 2;
+/// The exercise without a separately signed `C_q` and with `P` bare (SoFi
+/// Amendment S40). Its schema 2 is retired.
+pub const SCHEMA_V3: u16 = 3;
 
 type D32 = [u8; 32];
 
@@ -640,116 +644,70 @@ impl SofiResolutionClaim {
     }
 }
 
-// ── 0x0062 SignedSofiResolutionClaim ───────────────────────────────────────
+// ── 0x007A AuthorizedSofiResolutionClaim ───────────────────────────────────
 
-/// `C_q` as it occupies `K_root(q)` (DSM Amendment A10, SoFi Amendment S20):
-/// the derived claim, the key and `AttA` it is signed under, and the
-/// signature.
+/// What occupies `K_root(q)` (SoFi Amendment S40): the trader's signed `F`,
+/// in the envelope its signature travels in, and the canonical `P` it names.
 ///
-/// The claim is still derived: `C_q` is `derive::resolution_claim(P, F)`, and
-/// every comparison is of that body. The signature is how the claim proves
-/// its own authority for the cell, because an object that can occupy a root
-/// position must prove authority for that position. Recognition
-/// (`sofi::signature::verify_resolution_claim`) requires the signature to
-/// verify and `derive_devid(key, AttA)` to be the device the claim names. This
-/// type is the wire form only; holding one proves nothing.
+/// `F`'s signature is the one authorization of the trade. It fixes `P`,
+/// because `F` carries `PrecommitId(P)`, and `C_q` is
+/// `derive::resolution_claim(P, F)`, a function of the two. Recognition
+/// (`sofi::signature::authorized_resolution_claim`) derives `C_q` from these
+/// bytes alone. This type is the wire form only; holding one proves nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SignedSofiResolutionClaim {
-    claim: SofiResolutionClaim,
-    signature_alg: u16,
-    claimant_public_key: Vec<u8>,
-    claimant_att_a: D32,
-    signature: Vec<u8>,
+pub struct AuthorizedSofiResolutionClaim {
+    fulfillment: Vec<u8>,
+    precommit: Vec<u8>,
 }
 
-impl SignedSofiResolutionClaim {
-    /// Refuses an undeclared algorithm, a key of the wrong width and an empty
-    /// or oversized signature. It does not verify anything.
-    pub fn new(
-        claim: SofiResolutionClaim,
-        signature_alg: u16,
-        claimant_public_key: &[u8],
-        claimant_att_a: D32,
-        signature: &[u8],
-    ) -> Result<Self, SofiWireError> {
-        check_key(signature_alg, claimant_public_key)?;
-        if signature.is_empty() || signature.len() > MAX_SIGNATURE_BYTES {
-            return Err(SofiWireError::ObjectTooLarge {
-                field: "signature",
-                bytes: signature.len(),
-                max: MAX_SIGNATURE_BYTES,
-            });
+impl AuthorizedSofiResolutionClaim {
+    /// Bounds the two parts. It does not recognize either.
+    pub fn new(fulfillment: Vec<u8>, precommit: Vec<u8>) -> Result<Self, SofiWireError> {
+        for (field, bytes) in [("fulfillment", &fulfillment), ("precommit", &precommit)] {
+            if bytes.is_empty() || bytes.len() > MAX_EXERCISE_PART_BYTES {
+                return Err(SofiWireError::ObjectTooLarge {
+                    field,
+                    bytes: bytes.len(),
+                    max: MAX_EXERCISE_PART_BYTES,
+                });
+            }
         }
         Ok(Self {
-            claim,
-            signature_alg,
-            claimant_public_key: claimant_public_key.to_vec(),
-            claimant_att_a,
-            signature: signature.to_vec(),
+            fulfillment,
+            precommit,
         })
     }
 
-    /// The derived claim this signs.
-    pub fn claim(&self) -> &SofiResolutionClaim {
-        &self.claim
+    /// `F`'s signed envelope.
+    pub fn fulfillment(&self) -> &[u8] {
+        &self.fulfillment
     }
 
-    pub fn signature_alg(&self) -> u16 {
-        self.signature_alg
-    }
-
-    pub fn claimant_public_key(&self) -> &[u8] {
-        &self.claimant_public_key
-    }
-
-    pub fn claimant_att_a(&self) -> &D32 {
-        &self.claimant_att_a
-    }
-
-    pub fn signature(&self) -> &[u8] {
-        &self.signature
+    /// `P`'s canonical body.
+    pub fn precommit(&self) -> &[u8] {
+        &self.precommit
     }
 
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        push_env(&mut out, class::SOFI_SIGNED_RESOLUTION_CLAIM);
-        push_digest32(&mut out, &self.claim.genesis);
-        push_digest32(&mut out, &self.claim.device_id);
-        push_u64(&mut out, self.claim.position);
-        push_digest32(&mut out, &self.claim.fulfillment_id);
-        push_digest32(&mut out, &self.claim.realize_root);
-        push_digest32(&mut out, &self.claim.void_root);
-        push_key(&mut out, self.signature_alg, &self.claimant_public_key);
-        push_digest32(&mut out, &self.claimant_att_a);
-        // `new` and `decode` bound the signature to MAX_SIGNATURE_BYTES, so
-        // its length fits the u32 prefix.
-        push_u32(&mut out, self.signature.len() as u32);
-        out.extend_from_slice(&self.signature);
+        push_env(&mut out, class::SOFI_AUTHORIZED_RESOLUTION_CLAIM);
+        push_part(&mut out, &self.fulfillment);
+        push_part(&mut out, &self.precommit);
         out
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let mut c = Cursor { b: bytes, i: 0 };
-        c.envelope(class::SOFI_SIGNED_RESOLUTION_CLAIM, SCHEMA_V1)?;
-        let claim = SofiResolutionClaim {
-            genesis: c.digest32()?,
-            device_id: c.digest32()?,
-            position: c.u64()?,
-            fulfillment_id: c.digest32()?,
-            realize_root: c.digest32()?,
-            void_root: c.digest32()?,
-        };
-        let (signature_alg, claimant_public_key) = read_key(&mut c)?;
-        let claimant_att_a = c.digest32()?;
-        let signature = read_var_bytes(&mut c, MAX_SIGNATURE_BYTES)?;
-        let v = Self {
-            claim,
-            signature_alg,
-            claimant_public_key,
-            claimant_att_a,
-            signature,
-        };
-        finish(&c, v)
+        c.envelope(class::SOFI_AUTHORIZED_RESOLUTION_CLAIM, SCHEMA_V1)?;
+        let fulfillment = read_var_bytes(&mut c, MAX_EXERCISE_PART_BYTES)?;
+        let precommit = read_var_bytes(&mut c, MAX_EXERCISE_PART_BYTES)?;
+        finish(
+            &c,
+            Self {
+                fulfillment,
+                precommit,
+            },
+        )
     }
 }
 
@@ -762,15 +720,18 @@ const MAX_SIGNATURE_BYTES: usize = 64 * 1024;
 /// The transport envelope for a canonical SoFi body plus the trader's
 /// signature over it.
 ///
-/// **It authenticates a body; it never redefines one.** `P` is `P` because of
-/// its canonical `TraderPrecommitBody`, and `PrecommitId` is derived from that
-/// body — not from these bytes. Two valid signature encodings over one body
+/// It carries a setup or an `F`; `P` carries no signature of its own (SoFi
+/// Amendment S40) and is published as its canonical body.
+///
+/// **It authenticates a body; it never redefines one.** `F` is `F` because of
+/// its canonical `TraderFulfillmentBody`, and `FulfillmentId` is derived from
+/// that body — not from these bytes. Two valid signature encodings over one body
 /// are the same protocol object at the same identity, which is what lets an
 /// honest relayer republish without racing the trader into a conflict.
 ///
 /// **`body_class` is not a dispatch hint.** It is checked against the class
 /// the inner canonical bytes actually carry, and the signing preimage is
-/// rederived from the DECODED object — see `publication::recognize_precommit`
+/// rederived from the DECODED object — see `publication::recognize_fulfillment`
 /// and its siblings, which is where the class-specific rules live. The
 /// envelope is generic; the verification deliberately is not.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -795,9 +756,7 @@ impl SignedSofiObject {
     ) -> Result<Self, SofiWireError> {
         if !matches!(
             body_class,
-            class::SOFI_SETUP_BODY
-                | class::SOFI_TRADER_PRECOMMIT_BODY
-                | class::SOFI_TRADER_FULFILLMENT_BODY
+            class::SOFI_SETUP_BODY | class::SOFI_TRADER_FULFILLMENT_BODY
         ) {
             return Err(SofiWireError::UnsupportedSignedBodyClass { body_class });
         }
@@ -905,21 +864,21 @@ fn push_part(out: &mut Vec<u8>, part: &[u8]) {
 
 /// The exercise: the value written to every successor key of a route
 /// (Section 17.5). Everything a reader needs to classify it is inside — `F`
-/// and `P` in the envelopes their signatures travel in, `P(E)`, the witnesses
-/// and the closure objects — and everything is bound to `F` by hashed
-/// preimages. It names its own attempt through `F` and its own parents
-/// through `P`, so it cannot count at another key. It also carries the
-/// trader's signed `C_q` (SoFi Amendment S20), so whatever holds a vault key
-/// carries everything needed to register its own `F`: no relayer can sign
-/// `C_q`, and a trader that withholds its pair cannot hold the key forever.
+/// in the envelope its signature travels in, `P`'s canonical body, `P(E)`,
+/// the witnesses and the closure objects — and everything is bound to `F` by
+/// hashed preimages. It names its own attempt through `F` and its own parents
+/// through `P`, so it cannot count at another key. `F` and `P` are exactly
+/// what `K_root(q)` holds (SoFi Amendment S40), so whatever holds a vault key
+/// carries everything needed to register its own `F`, and a trader that
+/// withholds its pair cannot hold the key forever.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SofiExercise {
     fulfillment: Vec<u8>,
-    resolution_claim: Vec<u8>,
     precommit: Vec<u8>,
     preimage: Vec<u8>,
     witnesses: Vec<Vec<u8>>,
     closure: Vec<Vec<u8>>,
+    records: Vec<Vec<u8>>,
 }
 
 const MAX_EXERCISE_PART_BYTES: usize = MAX_SETTLEMENT_PREIMAGE_BYTES + MAX_SIGNATURE_BYTES;
@@ -932,15 +891,14 @@ impl SofiExercise {
     /// not construction.
     pub fn new(
         fulfillment: Vec<u8>,
-        resolution_claim: Vec<u8>,
         precommit: Vec<u8>,
         preimage: Vec<u8>,
         witnesses: Vec<Vec<u8>>,
         closure: Vec<Vec<u8>>,
+        records: Vec<Vec<u8>>,
     ) -> Result<Self, SofiWireError> {
         for (field, bytes) in [
             ("fulfillment", &fulfillment),
-            ("resolution claim", &resolution_claim),
             ("precommit", &precommit),
             ("preimage", &preimage),
         ] {
@@ -954,6 +912,16 @@ impl SofiExercise {
         }
         check_count("witnesses", 1, CANONICAL_MAX_LEGS, witnesses.len())?;
         check_count("closure objects", 0, MAX_CLOSURE_REFS, closure.len())?;
+        check_count("records", 0, CANONICAL_MAX_LEGS, records.len())?;
+        for bytes in &records {
+            if bytes.is_empty() || bytes.len() > MAX_EXERCISE_RECORD_BYTES {
+                return Err(SofiWireError::ObjectTooLarge {
+                    field: "record",
+                    bytes: bytes.len(),
+                    max: MAX_EXERCISE_RECORD_BYTES,
+                });
+            }
+        }
         for (field, list) in [("witness", &witnesses), ("closure object", &closure)] {
             for bytes in list {
                 if bytes.is_empty() || bytes.len() > MAX_EXERCISE_PART_BYTES {
@@ -967,11 +935,11 @@ impl SofiExercise {
         }
         let v = Self {
             fulfillment,
-            resolution_claim,
             precommit,
             preimage,
             witnesses,
             closure,
+            records,
         };
         let total = v.encode().len();
         if total > MAX_EXERCISE_BYTES {
@@ -986,11 +954,6 @@ impl SofiExercise {
 
     pub fn fulfillment(&self) -> &[u8] {
         &self.fulfillment
-    }
-
-    /// The trader's signed `C_q`, as `K_root(q)` takes it (class `0x0062`).
-    pub fn resolution_claim(&self) -> &[u8] {
-        &self.resolution_claim
     }
 
     pub fn precommit(&self) -> &[u8] {
@@ -1009,11 +972,16 @@ impl SofiExercise {
         &self.closure
     }
 
+    /// The proof record of each leg's new generation, in `P`'s leg order;
+    /// none for a close or a release.
+    pub fn records(&self) -> &[Vec<u8>] {
+        &self.records
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        push_env(&mut out, class::SOFI_EXERCISE);
+        push_env_at(&mut out, class::SOFI_EXERCISE, SCHEMA_V3);
         push_part(&mut out, &self.fulfillment);
-        push_part(&mut out, &self.resolution_claim);
         push_part(&mut out, &self.precommit);
         push_part(&mut out, &self.preimage);
         push_u32(&mut out, self.witnesses.len() as u32);
@@ -1023,6 +991,10 @@ impl SofiExercise {
         push_u32(&mut out, self.closure.len() as u32);
         for o in &self.closure {
             push_part(&mut out, o);
+        }
+        push_u32(&mut out, self.records.len() as u32);
+        for r in &self.records {
+            push_part(&mut out, r);
         }
         out
     }
@@ -1035,9 +1007,8 @@ impl SofiExercise {
             )));
         }
         let mut c = Cursor { b: bytes, i: 0 };
-        c.envelope(class::SOFI_EXERCISE, SCHEMA_V1)?;
+        c.envelope(class::SOFI_EXERCISE, SCHEMA_V3)?;
         let fulfillment = read_var_bytes(&mut c, MAX_EXERCISE_PART_BYTES)?;
-        let resolution_claim = read_var_bytes(&mut c, MAX_EXERCISE_PART_BYTES)?;
         let precommit = read_var_bytes(&mut c, MAX_EXERCISE_PART_BYTES)?;
         let preimage = read_var_bytes(&mut c, MAX_EXERCISE_PART_BYTES)?;
         let n = read_count(&mut c, "witnesses", 1, CANONICAL_MAX_LEGS)?;
@@ -1050,13 +1021,18 @@ impl SofiExercise {
         for _ in 0..m {
             closure.push(read_var_bytes(&mut c, MAX_EXERCISE_PART_BYTES)?);
         }
+        let k = read_count(&mut c, "records", 0, CANONICAL_MAX_LEGS)?;
+        let mut records = Vec::with_capacity(k);
+        for _ in 0..k {
+            records.push(read_var_bytes(&mut c, MAX_EXERCISE_RECORD_BYTES)?);
+        }
         let v = Self {
             fulfillment,
-            resolution_claim,
             precommit,
             preimage,
             witnesses,
             closure,
+            records,
         };
         finish(&c, v)
     }

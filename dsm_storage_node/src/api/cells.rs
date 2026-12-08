@@ -134,6 +134,29 @@ fn admit(namespace: &[u8], key: &[u8; 32], value: &[u8], proof: &[u8]) -> Result
     })
 }
 
+/// The check every member runs as it appends a value, holding the cell's
+/// lock, against the value it holds last there: the order a DLV's header
+/// keeps at its leader (`dsm::owned_cell::admit_cell_append`).
+fn admit_append(
+    namespace: &[u8],
+    key: &[u8; 32],
+    last: Option<&[u8]>,
+    value: &[u8],
+) -> Result<(), String> {
+    dsm::owned_cell::admit_cell_append(namespace, key, last, value).map_err(|why| why.to_string())
+}
+
+/// A store error as the put's answer: `403` for an append its check
+/// refused, `500` for anything else.
+fn put_failed(what: &str, e: anyhow::Error) -> StatusCode {
+    if let Some(refused) = e.downcast_ref::<crate::db::AppendRefused>() {
+        log::info!("{what}: refused: {refused}");
+        return StatusCode::FORBIDDEN;
+    }
+    log::error!("{what}: DB write failed: {e}");
+    StatusCode::INTERNAL_SERVER_ERROR
+}
+
 /// Keep the body at the key, after anything already there, and answer with
 /// the entry's arrival record.
 async fn put_cell(
@@ -157,12 +180,10 @@ async fn put_cell(
         StatusCode::BAD_REQUEST
     })?;
     admit(&ns, &cell, body.as_ref(), &[])?;
-    let (index, running_hash) = crate::db::put_cell(&state.db_pool, &ns, &key, body.as_ref())
-        .await
-        .map_err(|e| {
-            log::error!("cell put: DB write failed: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
+    let (index, running_hash) =
+        crate::db::put_cell(&state.db_pool, &ns, &key, body.as_ref(), &admit_append)
+            .await
+            .map_err(|e| put_failed("cell put", e))?;
     let record = arrival_record(&state, ns, &key, index, running_hash)?;
     Ok(octets(record.to_proto().encode_to_vec()))
 }
@@ -233,12 +254,9 @@ async fn put_cells(
         admit(&ns, &key, &entry.value, &entry.owner_proof)?;
         entries.push((ns, entry.key, entry.value));
     }
-    let written = crate::db::put_cells(&state.db_pool, &entries)
+    let written = crate::db::put_cells(&state.db_pool, &entries, &admit_append)
         .await
-        .map_err(|e| {
-            log::error!("cells put: DB write failed: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
+        .map_err(|e| put_failed("cells put", e))?;
     let mut records = Vec::with_capacity(written.len());
     for ((ns, key, _), (index, running_hash)) in entries.into_iter().zip(written) {
         records.push(arrival_record(&state, ns, &key, index, running_hash)?.to_proto());

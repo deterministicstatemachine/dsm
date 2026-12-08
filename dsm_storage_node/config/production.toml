@@ -106,6 +106,6 @@ key_path  = "/certs/node.key"
 url = "__DATABASE_URL__"
 
 [http]
-body_limit_bytes = 1048576    # 1 MiB
+body_limit_bytes = 2097152    # 2 MiB: one cell entry at its largest is 1,118,208 bytes
 request_timeout_secs = 60       # one request, waiting for a slot included; answered 408 after
 header_read_timeout_secs = 10   # a connection that has not sent a request's headers by then is closed

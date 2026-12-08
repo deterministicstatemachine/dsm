@@ -170,6 +170,32 @@ pub fn get_write(
     .transpose()
 }
 
+/// Every value this device recorded writing at `(namespace, cell_key)`.
+pub fn writes_at(namespace: &[u8], cell_key: &[u8; 32]) -> Result<Vec<RecordedWrite>> {
+    let values: Vec<Vec<u8>> = {
+        let binding = get_connection()?;
+        let conn = match binding.lock() {
+            Ok(conn) => conn,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut stmt = conn.prepare(
+            "SELECT value FROM route_chain_write WHERE namespace = ?1 AND cell_key = ?2
+              ORDER BY rowid ASC",
+        )?;
+        let rows = stmt.query_map(params![namespace, cell_key.as_slice()], |r| {
+            r.get::<_, Vec<u8>>(0)
+        })?;
+        rows.collect::<std::result::Result<_, _>>()?
+    };
+    let mut out = Vec::with_capacity(values.len());
+    for value in values {
+        if let Some(write) = get_write(namespace, cell_key, &value)? {
+            out.push(write);
+        }
+    }
+    Ok(out)
+}
+
 /// Up to `limit` recorded writes that have not reached the end of their
 /// route: fewer slots than `route_len` positions.
 pub fn open_writes(route_len: usize, limit: u32) -> Result<Vec<RecordedWrite>> {

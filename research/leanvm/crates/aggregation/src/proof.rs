@@ -2,7 +2,7 @@
 
 use super::deferred::{DeferredClaim, MATRIX_VARS, bytecode_vars};
 use super::guest::unified_guest;
-use super::statement::statement_digest;
+use super::statement::{digest_bytes, statement_digest};
 use claims::AggregateClaims;
 use lean_vm_core::cpu::public_input_bytes;
 use primitives::field::F128;
@@ -65,6 +65,14 @@ impl AggregateProof {
             matrix_point,
             proof,
         })
+    }
+
+    /// The commitment of this proof with `claims`: the digest of the statement it is verified against, over the
+    /// claims and the deferred claim this proof carries. What a vault step that extends this proof publishes as its
+    /// chain's `parent` ([`claims::VaultChain`]), computed there from the same two inputs.
+    pub fn commitment(&self, claims: &AggregateClaims) -> [u8; 32] {
+        let defer = DeferredClaim::recompute(self.bytecode_point.clone(), self.matrix_point.clone());
+        digest_bytes(&statement_digest(claims, &defer))
     }
 
     /// Whether this proves `claims`: the lists are sorted, the deferred claim holds, and the stark

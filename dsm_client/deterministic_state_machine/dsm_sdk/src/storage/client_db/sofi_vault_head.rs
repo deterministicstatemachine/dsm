@@ -44,7 +44,7 @@ use dsm::sofi::resolve::{Contradicted, ReplacedRecord};
 use dsm::sofi::validation::VaultPostState;
 use dsm::sofi::wire::{VaultFrontierWitnessV1, VaultStateLeaf};
 
-use super::{column_32, get_connection};
+use super::get_connection;
 
 type D32 = [u8; 32];
 
@@ -576,61 +576,6 @@ pub fn record_proven(
     Ok(replaced)
 }
 
-/// Keep that this device owes the proof record of `post`, through the
-/// caller's transaction: the admit that commits the trade which made it
-/// (SoFi Amendment S36, "Who proves"), so the position and what it owes are
-/// kept together or not at all. A close or a release has no record and is
-/// not owed.
-pub fn owe_proof_with_conn(tx: &Transaction<'_>, post: &VaultPostState) -> Result<()> {
-    let Some(..) = post.proof_witness() else {
-        return Ok(());
-    };
-    let generation = i64::try_from(post.generation())
-        .map_err(|e| anyhow!("generation {}: {e}", post.generation()))?;
-    tx.execute(
-        "INSERT OR IGNORE INTO sofi_vault_proof_owed(vault_id, generation) VALUES (?1, ?2)",
-        params![post.vault_id().as_slice(), generation],
-    )?;
-    Ok(())
-}
-
-/// `vault_id`'s records up to `generation` are published: nothing at or
-/// below it is owed any longer.
-pub fn proofs_published(vault_id: &D32, generation: u64) -> Result<()> {
-    let generation =
-        i64::try_from(generation).map_err(|e| anyhow!("generation {generation}: {e}"))?;
-    let binding = get_connection()?;
-    let conn = binding
-        .lock()
-        .map_err(|e| anyhow!("the vault head store: {e}"))?;
-    conn.execute(
-        "DELETE FROM sofi_vault_proof_owed WHERE vault_id = ?1 AND generation <= ?2",
-        params![vault_id.as_slice(), generation],
-    )?;
-    Ok(())
-}
-
-/// Every vault this device still owes a proof record of, with the newest
-/// generation it owes there.
-pub fn proofs_owed() -> Result<Vec<(D32, u64)>> {
-    let binding = get_connection()?;
-    let conn = binding
-        .lock()
-        .map_err(|e| anyhow!("the vault head store: {e}"))?;
-    let mut query = conn.prepare(
-        "SELECT vault_id, max(generation) FROM sofi_vault_proof_owed GROUP BY vault_id ORDER BY vault_id",
-    )?;
-    let rows = query.query_map([], |r| Ok((column_32(r, 0)?, r.get::<_, i64>(1)?)))?;
-    let mut owed = Vec::new();
-    for row in rows {
-        let (vault_id, generation) = row?;
-        let generation =
-            u64::try_from(generation).map_err(|e| anyhow!("owed generation {generation}: {e}"))?;
-        owed.push((vault_id, generation));
-    }
-    Ok(owed)
-}
-
 /// The highest generation this verifier established for `vault_id`.
 pub fn head(vault_id: &D32) -> Result<Option<VaultHead>> {
     let binding = get_connection()?;
@@ -980,6 +925,87 @@ pub fn label(vault_id: &D32) -> Result<Option<String>> {
         .optional()?)
 }
 
+/// Owe the pointer at `vault_id`'s header cell to the operation `operation`
+/// is, which made the vault's `generation`: written before the position is
+/// admitted, kept until the header cell's leader takes it.
+pub fn owe_header(vault_id: &D32, generation: u64, operation: &[u8]) -> Result<()> {
+    let binding = get_connection()?;
+    let conn = binding
+        .lock()
+        .map_err(|e| anyhow!("vault head: the store is poisoned: {e}"))?;
+    owe_header_with_conn(&conn, vault_id, generation, operation)
+}
+
+fn owe_header_with_conn(
+    conn: &rusqlite::Connection,
+    vault_id: &D32,
+    generation: u64,
+    operation: &[u8],
+) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO sofi_header_owed (vault_id, generation, operation) \
+         VALUES (?1, ?2, ?3)",
+        params![vault_id.as_slice(), i64::try_from(generation)?, operation],
+    )?;
+    Ok(())
+}
+
+/// The header pointers this trader owes: `(vault, generation, operation)`,
+/// oldest generation first.
+pub fn owed_headers() -> Result<Vec<(D32, u64, Vec<u8>)>> {
+    let binding = get_connection()?;
+    let conn = binding
+        .lock()
+        .map_err(|e| anyhow!("vault head: the store is poisoned: {e}"))?;
+    owed_headers_with_conn(&conn)
+}
+
+fn owed_headers_with_conn(conn: &rusqlite::Connection) -> Result<Vec<(D32, u64, Vec<u8>)>> {
+    let mut stmt = conn.prepare(
+        "SELECT vault_id, generation, operation FROM sofi_header_owed \
+         ORDER BY vault_id, generation",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, Vec<u8>>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, Vec<u8>>(2)?,
+        ))
+    })?;
+    let mut owed = Vec::new();
+    for row in rows {
+        let (vault, generation, operation) = row?;
+        owed.push((
+            digest32(vault, "an owed header's vault")?,
+            u64::try_from(generation)?,
+            operation,
+        ));
+    }
+    Ok(owed)
+}
+
+/// The pointer at `vault_id`'s header cell to its `generation` is no longer
+/// owed: the leader took it, or holds a newer generation.
+pub fn header_paid(vault_id: &D32, generation: u64) -> Result<()> {
+    let binding = get_connection()?;
+    let conn = binding
+        .lock()
+        .map_err(|e| anyhow!("vault head: the store is poisoned: {e}"))?;
+    header_paid_with_conn(&conn, vault_id, generation)
+}
+
+fn header_paid_with_conn(
+    conn: &rusqlite::Connection,
+    vault_id: &D32,
+    generation: u64,
+) -> Result<()> {
+    conn.execute(
+        "DELETE FROM sofi_header_owed WHERE vault_id = ?1 AND generation = ?2",
+        params![vault_id.as_slice(), i64::try_from(generation)?],
+    )?;
+    Ok(())
+}
+
 /// Why `vault_id` is quarantined for this device, if it is.
 pub fn quarantined(vault_id: &D32) -> Result<Option<String>> {
     let binding = get_connection()?;
@@ -1045,6 +1071,37 @@ mod tests {
     const E1: D32 = [0xE1; 32];
     const E2: D32 = [0xE2; 32];
     const OTHER: D32 = [0x77; 32];
+
+    /// A header pointer is owed until it is paid, once per generation: the
+    /// same pointer owed again is one row, the owed pointers are listed
+    /// oldest generation first, and paying one generation leaves the others
+    /// owed (SoFi Amendment S41). A realized trade is persisted and its
+    /// pointer owed whatever the header cell's leader does.
+    /// MUTATION CONTROL: paying by vault alone, or owing a second row for the
+    /// same generation, turns this red.
+    #[test]
+    fn a_header_pointer_is_owed_until_its_generation_is_paid() {
+        let conn = db();
+        owe_header_with_conn(&conn, &V, 2, b"second").unwrap();
+        owe_header_with_conn(&conn, &V, 1, b"first").unwrap();
+        owe_header_with_conn(&conn, &V, 1, b"first").unwrap();
+        owe_header_with_conn(&conn, &OTHER, 1, b"other").unwrap();
+        let owed = owed_headers_with_conn(&conn).unwrap();
+        assert_eq!(
+            owed,
+            vec![
+                (V, 1, b"first".to_vec()),
+                (V, 2, b"second".to_vec()),
+                (OTHER, 1, b"other".to_vec()),
+            ]
+        );
+        header_paid_with_conn(&conn, &V, 1).unwrap();
+        let owed = owed_headers_with_conn(&conn).unwrap();
+        assert_eq!(
+            owed,
+            vec![(V, 2, b"second".to_vec()), (OTHER, 1, b"other".to_vec())]
+        );
+    }
 
     /// A recorded generation is written once by these writers: the same root
     /// and link again is idempotent; a different root, or a different link,

@@ -123,7 +123,7 @@ A storage fact is either established from the reads in hand or not established, 
 4. Replaying identical bytes re-acknowledges. Different bytes at the same address are reported as corruption.
 5. On read, the node recomputes the address before serving. The client re-hashes regardless.
 6. `Stored(o)` holds when three members of `S` return the exact bytes of `o`.
-7. **The members distribute an object among themselves (owner, 2026-11-15).** A writer puts an object at one member. That member, holding it, puts it at each set-mate before it answers, at the endpoint its own configuration names for that set-mate, marked as a set-mate's copy, each copy bounded in time and in how many are in flight to one set-mate; a set-mate takes the copy by the same address check as any put (rule 2) and passes it on to no one. A put marked as a copy is stored at that member alone, whoever sends it. The writer then asks each other member whether it holds the object, by the status of a `HEAD` of its address, and puts the object itself, marked for that member alone, wherever a member answers without saying that it does; a member not reached is not sent the object in the same put. No member's word about another decides where the object goes. Nothing here decides `Stored`: it is read from the members' bytes (rule 6), and a read-back that falls short is repaired by the writer's own put at every member (§21). This is state synchronisation (§1 rule 5): the member decides nothing, and the copy is checked by its hash alone. Owner direction, asked whether the nodes could replicate so a writer need not write to every one: "Is there not a way that the storage nodes can replicate, and it doesn't need to write to all of them?", then "Yes, build it", "You can still implement the first part that we discussed", "The nodes handling the distribution".
+7. **Every member is written at once (SoFi Amendment S43; owner, 2026-12-07, superseding the direction of 2026-11-15).** A writer puts an object at every member at the same time, each put marked as a set-mate's copy, so each member stores it alone and passes it on to no one. A member takes the copy by the same address check as any put (rule 2), and answers that it took it only once it has stored it. For a trade's objects, the producer takes three members' answers as `Stored` (SoFi Amendment S42). Every reader still decides `Stored` from the members' bytes (rule 6), so a member whose answer is untrue costs availability only. A put not marked as a copy is still stored and copied to each set-mate before the member answers, at the endpoint its own configuration names, each copy bounded in time and in copies in flight. This is state synchronisation (§1 rule 5): the member decides nothing, and a copy is checked by its hash alone.
 
 <!-- spec-section: STOR-006 -->
 ### 6 Keyed cells
@@ -179,51 +179,51 @@ An inbox's route is as rule 1 above says. The relationship's first inbox is the 
 
 **Rule — route chains (Owner decision, 2026-09-22)**
 
-1. A writer writes a value `x` to the route's seats in route order, leader first. Each copy after the leader carries the chain built so far. The chain is built live, as the write goes; it is never reconstructed afterwards from copies.
-2. A **link** at seat `ri` is the arrival record that seat returned for `x` (§6). It names the cell, the seat and its route position `i`, and it commits the previous link.
+1. A writer writes a value `x` to the leader first. Once the leader has returned its record, the writer writes `x` to every later seat at once. Each copy after the leader carries the leader's slot and nothing else (SoFi Amendment S42; before it, each copy carried the chain built so far, and such a copy counts by its first slot).
+2. A **link** at seat `ri` is the arrival record that seat returned for `x` (§6). It names the cell, the seat and its route position `i`. A later link commits the leader link its copy carries.
 3. The **leader link** is valid only if `x` is the first recognized object naming `K` in the leader's arrival log. Bytes that are not a recognized object naming `K` never count, so junk written to the leader blocks nothing.
-4. A later link is valid only if the entry it records carries a valid chain beginning with the leader link, its position is higher than every earlier link's, and its seat's own mirror of the leader's ByteCommits (§14) covers the leader link.
-5. Where a seat yields no link, the writer records an **empty** for that position, so the route never shortens or reorders. An empty is either **taken** (another value's valid chain is already first at that seat, provable from that seat's arrival record) or **no response** (recorded, and proving nothing, because nobody can prove that a seat failed). An empty never counts as a link.
+4. A later link is valid only if all of these hold: the entry it records is the cell's copy at that position of the value holding the leader link; the first slot the entry carries is the leader link; its seat's ByteCommit commits it; and its seat's own mirror of the leader's ByteCommits (§14) covers the leader link. Nothing else the entry carries counts. A seat counts once, by its first such link in arrival order (SoFi Amendment S42).
+5. Where a seat yields no link, the writer records an **empty** for that position. An empty is either **taken** (another value's valid chain is already first at that seat, provable from that seat's arrival record) or **no response** (recorded, and proving nothing, because nobody can prove that a seat failed). An empty never counts as a link.
 6. A node verifies nothing about a chain. It stores the bytes it receives, in arrival order, and returns their arrival record. Verifiers evaluate chains.
-7. Links are carried forward at once; the writer does not wait for ByteCommits between seats. A link becomes verifiable when the ByteCommit that commits its arrival record has closed (§14).
-8. Normal operation writes to all five seats. Any party MAY continue a chain along the remaining route.
+7. The writer waits for no ByteCommit, and for no later seat. A link becomes verifiable when the ByteCommit that commits its arrival record has closed (§14).
+8. Normal operation writes to all five seats. Any party MAY write the value's copy, carrying the leader link, at any later position that holds no link of it (SoFi Amendment S42).
 
 **Rule — finality (Owner decision, 2026-09-22; replaces "first at the leader and held by two other members"; applied to SoFi §8 as Amendment S4 and to DSM §3, §9, §11, §63 and §80 as Amendment A6)**
 
 - `LeaderHeld(K, x) ⇔ x has a valid leader link at K`.
-- `Preserved(K, x) ⇔ x's chain has a valid leader link and at least one further valid link`.
-- `Final(K, x) ⇔ x's chain has a valid leader link and at least two further valid links`.
+- `Preserved(K, x) ⇔ x has a valid leader link and a valid link at at least one later position`.
+- `Final(K, x) ⇔ x has a valid leader link and valid links at at least two later positions` (SoFi Amendment S42).
 
-1. Core evaluates these from raw reads and the carried chain. No node evaluates them.
+1. Core evaluates these from raw reads and the leader link each copy carries. No node evaluates them.
 2. At most one value has a valid leader link at a cell, so at most one value is preserved or final.
 3. A receiver relies only on `Final`. A preserved value is not final and is never spendable; preservation matters only for loss (§12.6). Stopping a chain at two links gains a writer nothing, and any party can complete it.
 4. If the leader is unreachable, the cell waits. No other member stands in.
-5. Three links are not a quorum and do not vote. They are three positions of one route: the leader fixes the order, and the two later links carry the proof of that order to seats that survive the leader.
+5. Three links are not a quorum and do not vote. They are three positions of one route: the leader fixes the order, and the two later links carry the leader link to seats that survive the leader.
 
-**Rule — the leader first, one chain in route order, and the completion proof (Owner decision, 2026-09-23)**
+**Rule — the leader first, every later seat at once, and the completion proof (Owner decision, 2026-09-23; SoFi Amendment S42, 2026-12-06)**
 
 Positions are numbered 0 to 4 in route order. Position 0 is always the leader.
 
 *The leader first*
 
-1. A write begins at the leader. Nothing is written to a later seat until the leader has returned its arrival record for the value, because that record is the leader link and every later copy carries it.
-2. A writer whose leader stored the value but whose answer was lost recovers the leader link from the leader's arrival log: it is the record of the value's first position-0 copy. The writer never writes the value to the leader a second time, because a second copy's record is not the leader link and no chain built on it counts.
-3. The only race is for the leader link. The value that holds it has the cell and no other value ever can. Nobody races it for the later seats; its writer only has to finish.
+1. A write begins at the leader. Nothing is written to a later seat until the leader has returned its arrival record for the value, because every later copy carries that record. The writer puts at the leader first and reads nothing before it; an answer that is the cell's first arrival is the leader link, and only another answer is followed by one read of the leader's log (SoFi Amendment S44).
+2. A writer whose put was not the cell's first arrival, or whose answer was lost, takes the leader link from the leader's arrival log: it is the record of the value's first position-0 copy. A second copy's record is never the leader link, and no chain is built on it.
+3. The only race is for the leader link. The value that holds it has the cell and no other value ever can. Nobody races it for the later seats; its writer only has to finish. A value that lost the leader between the writer's read and its put sends later copies carrying a record that is not the leader link, and none of them counts.
 
-*One chain, in route order*
+*Every later seat at once (SoFi Amendment S42)*
 
-4. Links and empties are appended strictly in route order. While the writer is at a position it may retry that seat, or record an empty and advance to the next position.
-5. Once a later position is recorded, every earlier position is closed for that chain and is never written again.
-6. A writer that records empties at positions 1 and 2 needs links at both 3 and 4. If either fails, the value stays short of `Final`, and the writer cannot go back to a closed position to recover.
-7. `Final(K, x)` holds when one chain of `x` has three links: the leader link and two further links, at any two of positions 1 to 4.
+4. The copies for positions 1 to 4 are put at the same time, and each seat's answer fills its own position. A seat's answer is recorded as it came and never read back: no other copy carries it, so a false answer costs only that seat's link.
+5. No position is closed. A continued write puts every later position that holds no link of the value yet.
+6. A seat that stays down leaves its position empty; the value needs links at two of the other later positions.
+7. `Final(K, x)` holds when `x` has the leader link and two further links, at any two of positions 1 to 4.
 
 *The completion proof*
 
-8. The **completion proof** of `x` at `K` is `x` itself and the prefix of one chain of `x`, from position 0 through the chain's third link: for every position in that range, in route order, either the link recorded there or an empty. A seat passed over appears as the empty in its place.
+8. The **completion proof** of `x` at `K` is `x` itself and one slot per position from 0 through the second later link: the leader link, the two lowest later positions holding a link of `x` (each by its first link in arrival order), and an empty at every other position in that range.
 9. A completion proof is checked online. The verifier reads the seats itself and accepts the proof only if:
    - `x` is the value holding the leader link at `K`;
    - every link in it is valid under the route-chain rules above;
-   - the copy that holds the third link carries exactly the proof's earlier positions.
+   - each link's copy carries the leader link first, and nothing else it carries counts (SoFi Amendment S42).
 
    The proof carries no seat logs.
 10. The **completion digest** is computed from the proof's fields, never from a transport encoding:
@@ -580,7 +580,7 @@ No safety property, and no party's liveness other than the owner's own, may depe
 
 **Rule (Adopted: October 2025 spec §11)**
 
-1. After a prune or an exit, any client MAY restore missing replicas of immutable objects. Acceptance is by hash only, so a client's repair is equivalent to an operator's. A writer whose read-back of an object falls short after the members' copying (§5 rule 7) repairs it the same way, with its own put at every member.
+1. After a prune or an exit, any client MAY restore missing replicas of immutable objects. Acceptance is by hash only, so a client's repair is equivalent to an operator's. A publisher outside a trade whose read-back of an object falls short repairs it the same way, with its own put at every member again (§5 rule 7).
 2. Keyed-cell arrival order is not repairable by clients. It moves only by handover (§12.5). If it is lost, the cell is resolved by §12.6.
 
 ---

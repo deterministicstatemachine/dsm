@@ -4,10 +4,12 @@
 //! which namespace and locators, and how a reader recognizes it.
 //!
 //! Five kinds of protocol object are published as their exact canonical
-//! bytes: the setup, `P`, `P(E)`, every `G_j`, and `F`. The three that carry a
-//! trader signature travel in a [`SignedSofiObject`] envelope, because the
-//! signature is what a verifier checks and the body alone does not carry it;
-//! `P(E)` and `G_j` have no issuer signature and are published bare. Each
+//! bytes: the setup, `P`, `P(E)`, every `G_j`, and `F`. The two that carry a
+//! trader signature, the setup and `F`, travel in a [`SignedSofiObject`]
+//! envelope, because the signature is what a verifier checks and the body
+//! alone does not carry it; `P`, `P(E)` and `G_j` have no signature of their
+//! own and are published bare. `P` is fixed by `F`, whose signature covers
+//! `PrecommitId(P)` (SoFi Amendment S40). Each
 //! kind has its own immutable-store namespace, so the address binds the kind,
 //! and is indexed under the locator Part II §11 assigns to it: `ρ` (and the
 //! relationship index key) for a setup, `PrecommitId`, `L(E)`,
@@ -45,7 +47,7 @@ use crate::storage_object::immutable_addr;
 
 use super::derive;
 use super::escrow;
-use super::signature::{verify_fulfillment, verify_precommit, verify_setup};
+use super::signature::{verify_fulfillment, verify_setup};
 use super::wire::{
     ComputedEscrowTerms, DlvPolicyFulfillmentBody, EscrowTerms, EscrowVerdict, SettlementPreimage,
     SignedSofiObject, SofiSetupBody, SofiWireError, TraderFulfillmentBody, TraderPreBalance,
@@ -96,11 +98,8 @@ pub enum Publication<'a> {
         body: &'a SofiSetupBody,
         signature: &'a [u8],
     },
-    /// `P`, in its envelope with the signature over `m_P`.
-    Precommit {
-        body: &'a TraderPrecommitBody,
-        signature: &'a [u8],
-    },
+    /// `P`, bare: `F`'s signature fixes it (SoFi Amendment S40).
+    Precommit(&'a TraderPrecommitBody),
     /// `P(E)`, bare.
     Preimage(&'a SettlementPreimage),
     /// `G_j`, bare: it has no issuer signature.
@@ -179,12 +178,7 @@ impl Publication<'_> {
                 body.signature_alg(),
                 signature,
             ),
-            Self::Precommit { body, signature } => envelope(
-                class::SOFI_TRADER_PRECOMMIT_BODY,
-                &body.encode(),
-                body.signature_alg(),
-                signature,
-            ),
+            Self::Precommit(body) => Ok(body.encode()),
             Self::Preimage(preimage) => preimage.encode(),
             Self::PolicyFulfillment(body) => Ok(body.encode()),
             Self::Fulfillment { body, signature } => envelope(
@@ -208,7 +202,7 @@ impl Publication<'_> {
     pub fn namespace(&self) -> TaggedHashDomain<'static> {
         match self {
             Self::Setup { .. } => TAG_DSM_SOFI_SETUP_OBJECT,
-            Self::Precommit { .. } => TAG_DSM_SOFI_PRECOMMIT_OBJECT,
+            Self::Precommit(_) => TAG_DSM_SOFI_PRECOMMIT_OBJECT,
             Self::Preimage(_) => TAG_DSM_SOFI_PREIMAGE_OBJECT,
             Self::PolicyFulfillment(_) => TAG_DSM_SOFI_POLICY_FULFILLMENT_OBJECT,
             Self::Fulfillment { .. } => TAG_DSM_SOFI_FULFILLMENT_OBJECT,
@@ -255,7 +249,7 @@ impl Publication<'_> {
                     ),
                 },
             ],
-            Self::Precommit { body, .. } => vec![Locator {
+            Self::Precommit(body) => vec![Locator {
                 index_namespace: TAG_DSM_SOFI_TRADER_PRECOMMIT_ID.source_bytes(),
                 locator: derive::precommit_id(body),
             }],
@@ -411,16 +405,14 @@ pub fn recognize_setup_by_relationship(bytes: &[u8]) -> Option<(D32, Signed<Sofi
     Some((key, signed))
 }
 
-/// A precommit envelope; the identity is `PrecommitId` over the body.
-pub fn recognize_precommit(bytes: &[u8]) -> Option<(D32, Signed<TraderPrecommitBody>)> {
-    let signed = signed_body(
-        bytes,
-        class::SOFI_TRADER_PRECOMMIT_BODY,
-        |b| TraderPrecommitBody::decode(b).ok(),
-        TraderPrecommitBody::signature_alg,
-        |body, sig| verify_precommit(body, sig).is_ok(),
-    )?;
-    Some((derive::precommit_id(&signed.body), signed))
+/// `P`, bare; the identity is `PrecommitId` over the body. It carries no
+/// signature (SoFi Amendment S40): what authorizes it is an `F` naming that
+/// identity, checked wherever `P` meets `F`.
+pub fn recognize_precommit(
+    bytes: &[u8],
+) -> Result<(D32, TraderPrecommitBody), crate::ccb::decode::DecodeError> {
+    let body = TraderPrecommitBody::decode(bytes)?;
+    Ok((derive::precommit_id(&body), body))
 }
 
 /// `P(E)`; the identity is `L(E)` over the `E` the bytes recompute.
@@ -568,7 +560,9 @@ mod tests {
     /// computed over its canonical body, never its envelope. Each recognizer
     /// names a setup, a precommit and a fulfillment by the identity its body
     /// derives; an envelope over the same body whose signature differs is
-    /// not recognized at all, so no envelope can name another object.
+    /// not recognized at all, so no envelope can name another object. `P` is
+    /// published bare (SoFi Amendment S40), and `P` in a signed envelope is
+    /// no precommit: the envelope carries no `P` at all.
     /// MUTATION CONTROL: deriving a recognized identity over the envelope
     /// bytes turns this red.
     #[test]
@@ -578,7 +572,6 @@ mod tests {
         let p = f.precommit.clone();
         let fb = fulfillment(&p);
         let setup_sig = signed(derive::setup_signing_digest(&s));
-        let p_sig = signed(derive::precommit_signing_digest(&p));
         let f_sig = signed(derive::fulfillment_signing_digest(&fb));
         let bytes = |publication: Publication<'_>| publication.object_bytes().unwrap();
         let flipped = |signature: &[u8]| {
@@ -594,12 +587,8 @@ mod tests {
             panic!("the setup is recognized");
         };
         assert_eq!(setup_id, derive::setup_ref(&s));
-        let Some((precommit_id, _)) = recognize_precommit(&bytes(Publication::Precommit {
-            body: &p,
-            signature: &p_sig,
-        })) else {
-            panic!("the precommit is recognized");
-        };
+        let (precommit_id, _) = recognize_precommit(&bytes(Publication::Precommit(&p)))
+            .expect("the precommit is recognized");
         assert_eq!(precommit_id, derive::precommit_id(&p));
         let Some((fulfillment_id, _)) = recognize_fulfillment(&bytes(Publication::Fulfillment {
             body: &fb,
@@ -614,11 +603,18 @@ mod tests {
             signature: &flipped(&setup_sig),
         }))
         .is_none());
-        assert!(recognize_precommit(&bytes(Publication::Precommit {
-            body: &p,
-            signature: &flipped(&p_sig),
-        }))
-        .is_none());
+        assert_eq!(
+            SignedSofiObject::new(
+                class::SOFI_TRADER_PRECOMMIT_BODY,
+                &p.encode(),
+                ALG,
+                &signed(derive::fulfillment_signing_digest(&fb)),
+            ),
+            Err(SofiWireError::UnsupportedSignedBodyClass {
+                body_class: class::SOFI_TRADER_PRECOMMIT_BODY
+            }),
+            "no producer puts P in a signed envelope"
+        );
         assert!(recognize_fulfillment(&bytes(Publication::Fulfillment {
             body: &fb,
             signature: &flipped(&f_sig),
@@ -651,12 +647,14 @@ mod tests {
         assert_eq!(locs[1].locator, rel);
         assert_eq!(rel, derive::relationship_index_key(&G, &dev(), &d(0x0A)));
 
-        let p_pub = Publication::Precommit {
-            body: &p,
-            signature: &signed(derive::precommit_signing_digest(&p)),
-        };
+        let p_pub = Publication::Precommit(&p);
+        assert_eq!(
+            p_pub.object_bytes().unwrap(),
+            p.encode(),
+            "P is published bare"
+        );
         let (pid, got) = recognize_precommit(&p_pub.object_bytes().unwrap()).unwrap();
-        assert_eq!(got.body, p);
+        assert_eq!(got, p);
         assert_eq!(p_pub.locators().unwrap()[0].locator, pid);
         assert_eq!(pid, derive::precommit_id(&p));
 
@@ -696,10 +694,7 @@ mod tests {
                 body: &s,
                 signature: &signed(derive::setup_signing_digest(&s)),
             },
-            Publication::Precommit {
-                body: &p,
-                signature: &signed(derive::precommit_signing_digest(&p)),
-            },
+            Publication::Precommit(&p),
             Publication::Preimage(&f.preimage),
             Publication::PolicyFulfillment(&g),
             Publication::Fulfillment {
@@ -723,7 +718,7 @@ mod tests {
             // Every other recognizer refuses these bytes.
             let recognized = [
                 recognize_setup(&bytes).is_some(),
-                recognize_precommit(&bytes).is_some(),
+                recognize_precommit(&bytes).map(|(id, _)| id) == Ok(derive::precommit_id(&p)),
                 recognize_preimage(&bytes).is_some(),
                 recognize_policy_fulfillment(&bytes).is_some(),
                 recognize_fulfillment(&bytes).is_some(),

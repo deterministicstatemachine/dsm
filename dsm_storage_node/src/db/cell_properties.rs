@@ -28,6 +28,11 @@
 use super::test_store::{fresh_pool, test_pool, unique_key};
 use crate::db;
 
+/// The append check a member runs (`dsm::owned_cell::admit_cell_append`).
+fn admit(ns: &[u8], key: &[u8; 32], last: Option<&[u8]>, value: &[u8]) -> Result<(), String> {
+    dsm::owned_cell::admit_cell_append(ns, key, last, value).map_err(|why| why.to_string())
+}
+
 const NS: &[u8] = b"DSM/cell-properties";
 
 #[tokio::test]
@@ -35,7 +40,7 @@ async fn every_value_put_at_a_key_is_held_in_arrival_order() {
     let pool = fresh_pool().await;
     let key = unique_key(0x30);
     for v in [b"one".as_slice(), b"two", b"one"] {
-        db::put_cell(&pool, NS, &key, v)
+        db::put_cell(&pool, NS, &key, v, &admit)
             .await
             .expect("put never refuses");
     }
@@ -54,7 +59,7 @@ async fn every_value_put_at_a_key_is_held_in_arrival_order() {
 async fn a_batch_put_lands_every_key_or_none() {
     let pool = fresh_pool().await;
     let (k1, k2) = (unique_key(0x35), unique_key(0x36));
-    db::put_cell(&pool, NS, &k1, b"already here")
+    db::put_cell(&pool, NS, &k1, b"already here", &admit)
         .await
         .expect("put");
     db::put_cells(
@@ -63,6 +68,7 @@ async fn a_batch_put_lands_every_key_or_none() {
             (NS.to_vec(), k1.to_vec(), b"half one".to_vec()),
             (NS.to_vec(), k2.to_vec(), b"half two".to_vec()),
         ],
+        &admit,
     )
     .await
     .expect("a batch is a put");
@@ -83,6 +89,7 @@ async fn a_batch_put_lands_every_key_or_none() {
             (NS.to_vec(), k3.to_vec(), b"would be held".to_vec()),
             (Vec::new(), k4.to_vec(), b"names no cell".to_vec()),
         ],
+        &admit,
     )
     .await;
     assert!(
@@ -112,10 +119,10 @@ async fn a_key_nothing_was_put_under_reads_as_an_empty_list() {
 async fn a_namespace_scopes_the_key() {
     let pool = fresh_pool().await;
     let key = unique_key(0x32);
-    db::put_cell(&pool, b"DSM/ns-a", &key, b"in-a")
+    db::put_cell(&pool, b"DSM/ns-a", &key, b"in-a", &admit)
         .await
         .expect("put");
-    db::put_cell(&pool, b"DSM/ns-b", &key, b"in-b")
+    db::put_cell(&pool, b"DSM/ns-b", &key, b"in-b", &admit)
         .await
         .expect("put");
     assert_eq!(
@@ -181,7 +188,7 @@ async fn concurrent_writers_on_one_key_lose_nothing() {
     for i in 0..16u8 {
         let pool = pool.clone();
         handles.push(tokio::spawn(async move {
-            db::put_cell(&pool, NS, &key, &[i; 40])
+            db::put_cell(&pool, NS, &key, &[i; 40], &admit)
                 .await
                 .expect("put never refuses");
         }));
@@ -208,7 +215,9 @@ async fn held_values_and_index_entries_survive_reopening_the_store() {
     {
         let pool = test_pool();
         db::init_db(&pool).await.expect("init");
-        db::put_cell(&pool, NS, &key, b"kept").await.expect("put");
+        db::put_cell(&pool, NS, &key, b"kept", &admit)
+            .await
+            .expect("put");
         db::append_index(&pool, &locator, &[0xB1; 32])
             .await
             .expect("append");
@@ -232,7 +241,7 @@ async fn arrival_records_match_the_verifiers_replay() {
     let key = unique_key(0x38);
     let mut returned = Vec::new();
     for v in [b"one".as_slice(), b"two", b"two"] {
-        returned.push(db::put_cell(&pool, NS, &key, v).await.expect("put"));
+        returned.push(db::put_cell(&pool, NS, &key, v, &admit).await.expect("put"));
     }
     let entries = db::get_cell_entries(&pool, NS, &key).await.expect("read");
     let values: Vec<Vec<u8>> = entries.iter().map(|(v, _, _)| v.clone()).collect();
@@ -251,13 +260,16 @@ async fn arrival_records_match_the_verifiers_replay() {
 async fn a_batch_put_returns_each_entrys_record() {
     let pool = fresh_pool().await;
     let (k1, k2) = (unique_key(0x39), unique_key(0x3A));
-    db::put_cell(&pool, NS, &k1, b"before").await.expect("put");
+    db::put_cell(&pool, NS, &k1, b"before", &admit)
+        .await
+        .expect("put");
     let records = db::put_cells(
         &pool,
         &[
             (NS.to_vec(), k1.to_vec(), b"a".to_vec()),
             (NS.to_vec(), k2.to_vec(), b"b".to_vec()),
         ],
+        &admit,
     )
     .await
     .expect("batch");
@@ -282,7 +294,9 @@ async fn concurrent_writers_get_consecutive_arrival_indexes() {
     for i in 0..16u8 {
         let pool = pool.clone();
         handles.push(tokio::spawn(async move {
-            db::put_cell(&pool, NS, &key, &[i; 40]).await.expect("put")
+            db::put_cell(&pool, NS, &key, &[i; 40], &admit)
+                .await
+                .expect("put")
         }));
     }
     let mut indexes = Vec::new();
@@ -311,7 +325,9 @@ async fn bytecommits_close_link_and_prove_on_this_backend() {
         .await
         .expect("flush");
 
-    let r1 = db::put_cell(&pool, NS, &key, b"one").await.expect("put");
+    let r1 = db::put_cell(&pool, NS, &key, b"one", &admit)
+        .await
+        .expect("put");
     let c1 = db::close_cycle(&pool, &closing, member)
         .await
         .expect("close")
@@ -402,6 +418,7 @@ async fn opposite_order_batches_over_the_same_keys_all_complete() {
                     (NS.to_vec(), a.to_vec(), vec![i; 8]),
                     (NS.to_vec(), b.to_vec(), vec![i; 8]),
                 ],
+                &admit,
             )
             .await
         }));
@@ -522,22 +539,22 @@ async fn a_kept_leaf_set_closes_and_proves_exactly_what_a_full_rebuild_does() {
     for round in 0..6usize {
         if round == 0 {
             for (i, k) in keys.iter().enumerate() {
-                db::put_cell(&pool, NS, k, &vec![i as u8; 10 + i])
+                db::put_cell(&pool, NS, k, &vec![i as u8; 10 + i], &admit)
                     .await
                     .expect("put");
             }
         } else {
             for (i, k) in keys.iter().enumerate().filter(|(i, _)| i % 5 == round % 5) {
-                db::put_cell(&pool, NS, k, &vec![round as u8; round * 7 + i])
+                db::put_cell(&pool, NS, k, &vec![round as u8; round * 7 + i], &admit)
                     .await
                     .expect("overwrite");
             }
             for v in [b"first of two".as_slice(), b"second of two"] {
-                db::put_cell(&pool, NS, &keys[round], v)
+                db::put_cell(&pool, NS, &keys[round], v, &admit)
                     .await
                     .expect("twice");
             }
-            db::put_cell(&pool, OTHER, &keys[round], b"other namespace")
+            db::put_cell(&pool, OTHER, &keys[round], b"other namespace", &admit)
                 .await
                 .expect("put");
             db::insert_immutable_object_if_absent(
@@ -589,7 +606,7 @@ async fn a_closer_reads_the_store_again_when_another_closed_since() {
     // finds the other's cycles.
     for (round, node) in [&a, &a, &b, &a, &b, &b, &a].into_iter().enumerate() {
         for k in keys.iter().skip(round % 3).step_by(2) {
-            db::put_cell(&pool, NS, k, format!("round {round}").as_bytes())
+            db::put_cell(&pool, NS, k, format!("round {round}").as_bytes(), &admit)
                 .await
                 .expect("put");
         }
@@ -609,7 +626,9 @@ async fn a_kept_tree_answers_only_for_the_byte_commit_it_was_kept_for() {
     db::init_db(&pool).await.expect("init");
     let key = unique_key(0x41);
     let a = db::CommittedCells::default();
-    db::put_cell(&pool, NS, &key, b"before").await.expect("put");
+    db::put_cell(&pool, NS, &key, b"before", &admit)
+        .await
+        .expect("put");
     let first = close_and_check(&pool, &a, b"dsm-node-reset").await;
     assert!(proof_bytes(&pool, &a, NS, &key, 1).await.is_some());
 
@@ -619,7 +638,9 @@ async fn a_kept_tree_answers_only_for_the_byte_commit_it_was_kept_for() {
         .batch_execute("DELETE FROM own_bytecommits; DELETE FROM cells;")
         .await
         .expect("reprovision");
-    db::put_cell(&pool, NS, &key, b"after").await.expect("put");
+    db::put_cell(&pool, NS, &key, b"after", &admit)
+        .await
+        .expect("put");
     let b = db::CommittedCells::default();
     let second = close_and_check(&pool, &b, b"dsm-node-reset").await;
     assert_eq!(second.cycle_index, first.cycle_index);
@@ -630,7 +651,9 @@ async fn a_kept_tree_answers_only_for_the_byte_commit_it_was_kept_for() {
         proof_bytes(&pool, &db::CommittedCells::default(), NS, &key, 1).await,
         "the tree kept for the first cycle 1 does not answer for the second"
     );
-    db::put_cell(&pool, NS, &key, b"later").await.expect("put");
+    db::put_cell(&pool, NS, &key, b"later", &admit)
+        .await
+        .expect("put");
     close_and_check(&pool, &a, b"dsm-node-reset").await;
     super::schema_properties::drop_schema(&admin, &schema).await;
 }
@@ -651,11 +674,11 @@ async fn a_close_whose_caller_goes_away_keeps_the_leaf_set_it_held() {
     db::init_db(&pool).await.expect("init");
     let node = Arc::new(db::CommittedCells::default());
     let member = b"dsm-node-cancelled";
-    db::put_cell(&pool, NS, &unique_key(0x42), b"first")
+    db::put_cell(&pool, NS, &unique_key(0x42), b"first", &admit)
         .await
         .expect("put");
     let first = close_and_check(&pool, &node, member).await;
-    db::put_cell(&pool, NS, &unique_key(0x42), b"second")
+    db::put_cell(&pool, NS, &unique_key(0x42), b"second", &admit)
         .await
         .expect("put");
 

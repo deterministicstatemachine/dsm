@@ -47,6 +47,8 @@ pub mod offline_receipts;
 pub mod offline_spends;
 mod online_outbox;
 pub mod own_directory_entry;
+pub mod own_leader_entry; // the last entry this device put at a cell's leader alone
+pub mod own_publication; // the objects this device published Stored, by locator
 mod projection_repair;
 pub mod publication;
 pub mod recipient_receipt_fold;
@@ -57,7 +59,9 @@ pub mod relationship_write_authorization;
 pub mod route_writes;
 pub mod sender_outbox;
 pub mod sender_proposal;
+pub mod sofi_vault_genesis; // the vault geneses this device accepted
 pub mod sofi_vault_head; // the vault head and evidence store
+pub mod staged_advance; // a payment's step, staged until its position is final
 pub mod storage_sync_runs;
 pub mod token_registry;
 mod tokens;
@@ -529,7 +533,8 @@ fn get_database_path() -> Result<PathBuf> {
 ///
 /// 29: `sofi_vault_witness` and `sofi_vault_quarantine`, created on open; no
 /// existing table changes. The same for `sofi_vault_label`, an account's own
-/// names for its vaults. The owner baseline tables 29 also made
+/// names for its vaults, and `sofi_header_owed`, the header pointers a
+/// trader owes for operations it settled. The owner baseline tables 29 also made
 /// (`sofi_vault_baseline`, `sofi_vault_owner_baseline`,
 /// `sofi_vault_history_published`) are dropped on open: a vault's state is
 /// read from its proof records (owner ruling 2026-11-22).
@@ -904,6 +909,50 @@ fn create_schema(conn: &Connection) -> Result<()> {
             vault_id BLOB PRIMARY KEY CHECK (length(vault_id) = 32),
             label    TEXT NOT NULL
         ) WITHOUT ROWID;
+        -- SoFi Amendment S43: each vault genesis this device accepted, kept
+        -- with the owner's creation the walk of the owner's lineage
+        -- validated and the token policy bytes acceptance read. A later
+        -- operation re-accepts it from these bytes; the owner's lineage is
+        -- not walked again and the genesis locator is not scanned.
+        CREATE TABLE IF NOT EXISTS sofi_vault_genesis(
+            vault_id        BLOB PRIMARY KEY CHECK (length(vault_id) = 32),
+            preimage        BLOB NOT NULL,
+            owner_genesis   BLOB NOT NULL CHECK (length(owner_genesis) = 32),
+            owner_device_id BLOB NOT NULL CHECK (length(owner_device_id) = 32),
+            create_position INTEGER NOT NULL CHECK (create_position >= 0),
+            owner_operation BLOB NOT NULL
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS sofi_vault_genesis_policy(
+            vault_id      BLOB NOT NULL CHECK (length(vault_id) = 32),
+            policy_commit BLOB NOT NULL CHECK (length(policy_commit) = 32),
+            policy        BLOB NOT NULL,
+            PRIMARY KEY (vault_id, policy_commit)
+        ) WITHOUT ROWID;
+        -- SoFi Amendment S44: the last entry this device put at a cell's
+        -- leader alone (a vault's header cell), with the arrival index and
+        -- running hash the leader answered for it. A later read of the
+        -- leader's last entry starts after it and takes these bytes.
+        CREATE TABLE IF NOT EXISTS own_leader_entry(
+            namespace    BLOB NOT NULL,
+            cell_key     BLOB NOT NULL CHECK (length(cell_key) = 32),
+            seed         BLOB NOT NULL CHECK (length(seed) = 32),
+            set_id       BLOB NOT NULL CHECK (length(set_id) = 32),
+            arrival      INTEGER NOT NULL CHECK (arrival >= 1),
+            running_hash BLOB NOT NULL CHECK (length(running_hash) = 32),
+            entry        BLOB NOT NULL,
+            PRIMARY KEY (namespace, cell_key, seed, set_id)
+        ) WITHOUT ROWID;
+        -- SoFi Amendment S44: each object this device published that its put
+        -- answers showed Stored and every locator took, under each locator.
+        -- A locator naming the object's own identity is answered from here;
+        -- this device does not scan for what it published.
+        CREATE TABLE IF NOT EXISTS own_publication(
+            index_namespace BLOB NOT NULL,
+            locator         BLOB NOT NULL CHECK (length(locator) = 32),
+            addr            BLOB NOT NULL CHECK (length(addr) = 32),
+            object          BLOB NOT NULL,
+            PRIMARY KEY (index_namespace, locator, addr)
+        ) WITHOUT ROWID;
         -- The owner baselines and published histories (SoFi Amendments S24,
         -- S26) are gone: a vault's state is read from its proof records
         -- (owner ruling 2026-11-22).
@@ -918,6 +967,16 @@ fn create_schema(conn: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS sofi_vault_proof_owed(
             vault_id   BLOB NOT NULL CHECK (length(vault_id) = 32),
             generation INTEGER NOT NULL CHECK (generation > 0),
+            PRIMARY KEY (vault_id, generation)
+        ) WITHOUT ROWID;
+        -- A header pointer this trader owes: an operation it settled and
+        -- recorded, whose vault's header cell has not taken the pointer to it
+        -- yet. Written before the position is admitted; only the publication
+        -- is retried, never the settlement.
+        CREATE TABLE IF NOT EXISTS sofi_header_owed(
+            vault_id   BLOB NOT NULL CHECK (length(vault_id) = 32),
+            generation INTEGER NOT NULL CHECK (generation > 0),
+            operation  BLOB NOT NULL,
             PRIMARY KEY (vault_id, generation)
         ) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS sofi_vault_quarantine(
@@ -1959,6 +2018,44 @@ fn create_schema(conn: &Connection) -> Result<()> {
             device_id   BLOB PRIMARY KEY,      -- 32B
             smt_root    BLOB NOT NULL,         -- 32B (r_A — stored for sanity check)
             head_bytes  BLOB NOT NULL         -- canonical DeviceState bytes
+        );
+
+        -- A payment staged until its economic position is final (DSM
+        -- Amendment A45; owner, 2026-12-07). The head does not carry it: the
+        -- candidate its admission accepted is installed in the admit
+        -- transaction, its receipt and send built there, or the row is
+        -- discarded with its admission when the position is lost.
+        CREATE TABLE IF NOT EXISTS staged_advances(
+            device_id            BLOB PRIMARY KEY,   -- 32B
+            economic_position    INTEGER NOT NULL,
+            operation_digest     BLOB NOT NULL,      -- 32B
+            candidate            BLOB NOT NULL,      -- encode_rel_chain_state
+            deltas               BLOB NOT NULL,      -- 41B each
+            -- The send's inputs, written in the staging transaction after
+            -- the candidate; a row without them does not read back.
+            projection_parent    BLOB,               -- 32B
+            nonce                BLOB,
+            transfer_terms       BLOB,               -- TransferTerms::to_bytes
+            tx_id                TEXT,
+            token_id             TEXT,
+            debit_mutation_index INTEGER,
+            sender_genesis       BLOB,               -- 32B
+            recipient_genesis    BLOB,               -- 32B
+            projection_target    BLOB,               -- 32B: the send gate's target
+            payment_intent_id    TEXT                -- payment_intents.intent_id
+        );
+
+        -- Each payment's intent (DSM Amendment A45): its id exists from
+        -- staging and names the relationship's send gate; the receipt's
+        -- message id is bound to it once, at admission. Rows are kept, so a
+        -- device's payment sequence never repeats.
+        CREATE TABLE IF NOT EXISTS payment_intents(
+            intent_id            TEXT PRIMARY KEY,
+            device_id            BLOB NOT NULL,      -- 32B
+            sequence             INTEGER NOT NULL,
+            operation_digest     BLOB NOT NULL,      -- 32B
+            message_id           TEXT,
+            UNIQUE(device_id, sequence)
         );
 
         -- The economic admission in flight, if any. AT MOST ONE per device:

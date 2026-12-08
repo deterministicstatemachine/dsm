@@ -194,31 +194,6 @@ pub struct VaultChain {
     /// what it read did not decide the generation after the last one. `None`
     /// when it stopped at the head, or where it was asked to.
     not_complete: Option<String>,
-    /// For a chain from a proof record (owner ruling 2026-11-22), until its
-    /// first generation is established: the root and `E` of the step the
-    /// record proves, which that generation must be.
-    proven_next: Option<([u8; 32], [u8; 32])>,
-}
-
-/// Why a post state does not extend a chain: it was not built on the chain's
-/// head. A chain grows one realized consumption at a time, from its head.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NotTheHead {
-    pub head: Option<(u64, [u8; 32])>,
-    pub pre_generation: u64,
-    pub pre_root: [u8; 32],
-}
-
-impl core::fmt::Display for NotTheHead {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(
-            f,
-            "the post state was built on generation {} of the vault, which is not the \
-             chain's head {:?}",
-            self.pre_generation,
-            self.head.map(|(g, ..)| g)
-        )
-    }
 }
 
 impl VaultChain {
@@ -229,7 +204,6 @@ impl VaultChain {
             base: 0,
             roots: vec![*genesis.genesis_root()],
             not_complete: None,
-            proven_next: None,
         }
     }
 
@@ -243,49 +217,21 @@ impl VaultChain {
             base: head.generation(),
             roots: vec![*head.root()],
             not_complete: None,
-            proven_next: None,
         }
     }
 
-    /// The chain at a proof record's parent, for the full check of the
-    /// record's trade where its last link does not hold: Core verified the
-    /// record's proof, so the parent the proof's last step was built on is
-    /// established, and the chain's first generation must be that step. The
-    /// CI gate pins this constructor to its one caller, the chain walk's
-    /// start.
-    pub(crate) fn from_proof_parent(head: &super::vault_proof::ProvenVaultHead) -> Self {
+    /// The chain at the root a proof record was built on (owner, 2026-12-06:
+    /// "It doesn't need to read them because it's in the proof."): the
+    /// record's recursive proof verified its parent's proof, and with it the
+    /// vault's whole history to that root. The chain names that root alone;
+    /// whether the record's own step is the vault's next generation is not
+    /// this chain's to say.
+    pub(crate) fn from_proven_parent(head: &super::vault_proof::ProvenVaultHead) -> Self {
         Self {
-            base: head.generation() - 1,
+            base: head.generation().saturating_sub(1),
             roots: vec![*head.r_prev()],
             not_complete: None,
-            proven_next: Some((*head.root(), *head.external_commitment())),
         }
-    }
-
-    /// The root and `E` the chain's next generation must be, while the chain
-    /// stands at a proof record's parent.
-    pub fn proven_next(&self) -> Option<([u8; 32], [u8; 32])> {
-        self.proven_next
-    }
-
-    /// Extend the chain by the consumption `post` recomputes: `R*_{g+1}` is
-    /// the post root of the exercise that consumed `R*_g`, and only a post
-    /// state built on the chain's head extends it.
-    pub fn extend(&mut self, post: &super::validation::VaultPostState) -> Result<(), NotTheHead> {
-        let head = self.head();
-        let at_head = head.is_some_and(|(generation, root)| {
-            generation == post.pre_generation() && root == *post.pre_root()
-        });
-        if !at_head || post.generation() != post.pre_generation() + 1 {
-            return Err(NotTheHead {
-                head,
-                pre_generation: post.pre_generation(),
-                pre_root: *post.pre_root(),
-            });
-        }
-        self.roots.push(*post.root());
-        self.proven_next = None;
-        Ok(())
     }
 
     /// Why the walk that built this chain did not reach the vault's head,
@@ -294,18 +240,6 @@ impl VaultChain {
     /// "not complete yet": a network status, never a verdict.
     pub fn not_complete(&self) -> Option<&str> {
         self.not_complete.as_deref()
-    }
-
-    /// The walk stopped here because what it read does not decide the next
-    /// generation yet.
-    pub(crate) fn stop_short(&mut self, why: String) {
-        self.not_complete = Some(why);
-    }
-
-    /// A walk resumes this chain from its head: whatever stopped the walk
-    /// before is read again.
-    pub(crate) fn resume(&mut self) {
-        self.not_complete = None;
     }
 
     /// The generation the chain starts at.
@@ -320,7 +254,6 @@ impl VaultChain {
             base: 0,
             roots,
             not_complete: None,
-            proven_next: None,
         }
     }
 
@@ -488,7 +421,8 @@ pub struct RouteFacts<'legs> {
 pub struct GroundRouteFacts<'legs> {
     pub(crate) external_commitment: [u8; 32],
     pub(crate) pair: PairStanding,
-    pub(crate) parent: ParentPosition,
+    /// The trader parent, when it was read: only the skip on it needs it.
+    pub(crate) parent: Option<ParentPosition>,
     pub(crate) parent_pre_root: [u8; 32],
     /// A Release's standing at its verdict cell: the cell's raw read and the
     /// verdict's own bytes, no validation evidence (SoFi §19.9, arm (v)).
@@ -879,7 +813,11 @@ pub fn skip_without_evidence(
     }
     let reason = if ground.legs.iter().any(|l| l.parent_consumed_elsewhere) {
         SkipReason::RejectedFinalRoute(ImpossibleArm::ParentConsumedElsewhere)
-    } else if trader_parent_impossible(&ground.parent, &ground.parent_pre_root) {
+    } else if ground
+        .parent
+        .as_ref()
+        .is_some_and(|parent| trader_parent_impossible(parent, &ground.parent_pre_root))
+    {
         SkipReason::RejectedFinalRoute(ImpossibleArm::TraderParentImpossible)
     } else if ground.verdict.lost() {
         SkipReason::RejectedFinalRoute(ImpossibleArm::VerdictOnAnotherOutcome)
@@ -1824,7 +1762,7 @@ mod tests {
         GroundRouteFacts {
             external_commitment: facts.external_commitment,
             pair: facts.pair,
-            parent: facts.parent,
+            parent: Some(facts.parent),
             parent_pre_root: facts.parent_pre_root,
             verdict: facts.verdict,
             legs: facts.legs,

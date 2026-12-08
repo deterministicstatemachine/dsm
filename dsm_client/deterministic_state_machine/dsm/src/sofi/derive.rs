@@ -14,12 +14,12 @@ use crate::common::domain_tags::{
     TAG_DSM_SOFI_ATOMIC_EXT_MULTIVAULT_V5, TAG_DSM_SOFI_ATOMIC_EXT_V4, TAG_DSM_SOFI_DLV_CORE_V3,
     TAG_DSM_SOFI_DLV_POLICY_FULFILLMENT, TAG_DSM_SOFI_FULFILLMENT, TAG_DSM_SOFI_FULFILLMENT_ID,
     TAG_DSM_SOFI_FULFILLMENT_SIGN, TAG_DSM_SOFI_PREIMAGE_LOCATOR, TAG_DSM_SOFI_REL_GENESIS,
-    TAG_DSM_SOFI_RESOLUTION_CLAIM_SIGN, TAG_DSM_SOFI_REL_INDEX, TAG_DSM_SOFI_REL_KEY,
-    TAG_DSM_SOFI_REL_LEAF, TAG_DSM_SOFI_ROUTE_LEG_SET, TAG_DSM_SOFI_SETTLEMENT_CORE_V3,
-    TAG_DSM_SOFI_SETUP_ID, TAG_DSM_SOFI_SETUP_REF, TAG_DSM_SOFI_SETUP_SIGN,
-    TAG_DSM_SOFI_VAULT_CREATION_KEY, TAG_DSM_SOFI_STORAGE_SEED_V4, TAG_DSM_SOFI_SUCC_ATTEMPT,
-    TAG_DSM_SOFI_SUCC_CELL_V2, TAG_DSM_SOFI_TRADER_CORE_V3, TAG_DSM_SOFI_TRADER_PRECOMMIT_ID,
-    TAG_DSM_SOFI_ROUTE_DIGEST, TAG_DSM_SOFI_TRADER_PRECOMMIT_SIGN,
+    TAG_DSM_SOFI_REL_INDEX, TAG_DSM_SOFI_REL_KEY, TAG_DSM_SOFI_REL_LEAF,
+    TAG_DSM_SOFI_ROUTE_LEG_SET, TAG_DSM_SOFI_SETTLEMENT_CORE_V3, TAG_DSM_SOFI_SETUP_ID,
+    TAG_DSM_SOFI_SETUP_REF, TAG_DSM_SOFI_SETUP_SIGN, TAG_DSM_SOFI_VAULT_CREATION_KEY,
+    TAG_DSM_SOFI_STORAGE_SEED_V4, TAG_DSM_SOFI_SUCC_ATTEMPT, TAG_DSM_SOFI_VAULT_HEADER_CELL,
+    TAG_DSM_SOFI_VAULT_HEADER_SEED, TAG_DSM_SOFI_SUCC_CELL_V2, TAG_DSM_SOFI_TRADER_CORE_V3,
+    TAG_DSM_SOFI_TRADER_PRECOMMIT_ID, TAG_DSM_SOFI_ROUTE_DIGEST,
     TAG_DSM_SOFI_VAULT_GENESIS_LOCATOR, TAG_DSM_SOFI_VAULT_ID, TAG_DSM_SOFI_VAULT_TOKEN_LOCATOR,
     TAG_DSM_SOFI_TRADER_PRE_BALANCE_OBJECT, TAG_DSM_SOFI_VAULT_LEAF_STATE,
     TAG_DSM_SOFI_VAULT_STATE_KEY,
@@ -188,11 +188,6 @@ pub fn precommit_id(body: &TraderPrecommitBody) -> D32 {
     h(TAG_DSM_SOFI_TRADER_PRECOMMIT_ID, &[&body.encode()])
 }
 
-/// `m_P = H(trader-precommit-sign/v1 ‖ CCB(P))`.
-pub fn precommit_signing_digest(body: &TraderPrecommitBody) -> D32 {
-    h(TAG_DSM_SOFI_TRADER_PRECOMMIT_SIGN, &[&body.encode()])
-}
-
 /// `PolicyFulfillmentId_j = H(dlv-policy-fulfillment/v1 ‖ CCB(G_j))`.
 pub fn policy_fulfillment_id(body: &DlvPolicyFulfillmentBody) -> D32 {
     h(TAG_DSM_SOFI_DLV_POLICY_FULFILLMENT, &[&body.encode()])
@@ -233,30 +228,6 @@ pub fn resolution_claim(
     }
 }
 
-/// `m_C = H(resolution-claim-sign/v1 ‖ CCB(C_q) ‖ u16be(alg) ‖ u32be(|key|) ‖
-/// key ‖ AttA)` — what the trader signs so `C_q` can occupy `K_root(q)`
-/// (SoFi Amendment S20). The key and `AttA` are inside the digest, so a
-/// signature cannot be moved to a claim presenting another binding.
-pub fn resolution_claim_signing_digest(
-    claim: &SofiResolutionClaim,
-    signature_alg: u16,
-    claimant_public_key: &[u8],
-    claimant_att_a: &D32,
-) -> D32 {
-    // A declared algorithm fixes the key width far below u32::MAX.
-    let key_len = claimant_public_key.len() as u32;
-    h(
-        TAG_DSM_SOFI_RESOLUTION_CLAIM_SIGN,
-        &[
-            &claim.encode(),
-            &signature_alg.to_be_bytes(),
-            &key_len.to_be_bytes(),
-            claimant_public_key,
-            claimant_att_a,
-        ],
-    )
-}
-
 // ── successor attempts and routing seed ────────────────────────────────────
 
 /// `K^(0) = H(succ-cell/v2 ‖ v ‖ R_n)`.
@@ -272,6 +243,20 @@ pub fn successor_attempt_key(vault_id: &D32, parent_root: &D32, attempt: u64) ->
         return base;
     }
     h(TAG_DSM_SOFI_SUCC_ATTEMPT, &[&base, &attempt.to_be_bytes()])
+}
+
+/// `K_hdr(v, R_0) = H(vault-header-cell/v1 ‖ v ‖ R_0)`: the key of the
+/// vault's header cell, derived from the vault id and the genesis root its
+/// chain starts at. The vault id does not bind the genesis, so a chain that
+/// starts at any other root has another header cell, and the DLV's header
+/// admits only a record whose chain starts at the root its key names.
+pub fn vault_header_key(vault_id: &D32, genesis_root: &D32) -> D32 {
+    h(TAG_DSM_SOFI_VAULT_HEADER_CELL, &[vault_id, genesis_root])
+}
+
+/// `H(vault-header-seed/v1 ‖ v)`: the route seed of the vault's header cell.
+pub fn vault_header_seed(vault_id: &D32) -> D32 {
+    h(TAG_DSM_SOFI_VAULT_HEADER_SEED, &[vault_id])
 }
 
 /// `s_{v,n} = H(storage-seed/v4 ‖ v ‖ R_n)`.

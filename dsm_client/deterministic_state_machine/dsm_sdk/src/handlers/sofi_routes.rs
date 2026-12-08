@@ -107,6 +107,16 @@ impl AppRouterImpl {
             Ok(s) => s,
             Err(e) => return err(format!("{}: no pinned storage set: {e}", i.method)),
         };
+        // Every SoFi call is one operation: each mirror is asked once for a
+        // member's cycle while it runs.
+        let _operation = crate::sdk::route_seats::OperationReads::begin();
+        // Header pointers owed for operations this trader settled are
+        // published first. A header leader that does not answer leaves its
+        // pointer owed and stops nothing; an error is this device's own
+        // store or set.
+        if let Err(e) = crate::sdk::sofi_exercise::publish_owed_headers(&set).await {
+            return err(format!("{}: owed header pointers: {e}", i.method));
+        }
         match i.method.as_str() {
             "sofi.createVault" => self.sofi_create_vault(&i, &set).await,
             "sofi.findRoute" => self.sofi_find_route(&i, &set).await,

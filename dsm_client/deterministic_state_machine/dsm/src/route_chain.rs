@@ -3,11 +3,13 @@
 //! Route chains — storage spec §9, DSM Amendment A6, SoFi Amendment S4.
 //!
 //! A cell's route is `R(K) = FisherYates(s, S) = [r0, r1, r2, r3, r4]` over the
-//! committed set; `r0` is the leader. A writer writes a value to the seats in
-//! route order, leader first, and every copy after the leader carries the
-//! chain built so far. A link is the arrival record a seat returned for the
-//! value; each entry's bytes carry the earlier links, so each link commits the
-//! ones before it.
+//! committed set; `r0` is the leader. A writer writes a value to the leader
+//! first, and then to every later seat at once, each copy after the leader
+//! carrying the leader's record for the value. A link is the arrival record a
+//! seat returned for the value; a later link commits the leader link its copy
+//! carries, and nothing about the other later seats. Copies written before
+//! this (SoFi Amendment S42) carry every earlier position's slot; only their
+//! first slot, the leader link, counts.
 //!
 //! ```text
 //! LeaderHeld(K, x) ⇔ x has a valid leader link at K
@@ -50,8 +52,11 @@ pub const MAX_NAMESPACE_LEN: usize = 128;
 pub const MAX_MEMBER_ID_LEN: usize = 128;
 
 /// Largest value a route entry may carry (the proto bound): the largest
-/// object a cell holds, such as a SoFi exercise (`MAX_EXERCISE_BYTES`).
-pub const MAX_VALUE_LEN: usize = 327_680;
+/// object a cell holds, a SoFi exercise with the proof record of each of
+/// its legs (`sofi::wire::MAX_EXERCISE_BYTES`, which states the measured
+/// sizes it is built from).
+pub const MAX_VALUE_LEN: usize = 1_114_112;
+const _: () = assert!(MAX_VALUE_LEN == crate::sofi::wire::MAX_EXERCISE_BYTES);
 
 /// A bound on everything an entry adds around its value: the cell, the seat,
 /// the position, and up to four chain slots, each an arrival record with
@@ -245,8 +250,10 @@ impl ChainSlot {
 }
 
 /// What a writer puts at one seat: the cell, the value, which seat and route
-/// position this copy is for, and the chain collected at the earlier
-/// positions, one slot per position in route order.
+/// position this copy is for, and what it carries of the earlier positions:
+/// nothing at the leader, and the leader's slot at every later position. A
+/// copy written before SoFi Amendment S42 carries one slot per earlier
+/// position instead, the leader's first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteEntry {
     pub namespace: Vec<u8>,
@@ -270,8 +277,30 @@ impl RouteEntry {
         }
     }
 
+    /// The copy of this leader entry for route `position`, carrying
+    /// `leader`, the leader's slot for the value. Every later copy carries
+    /// the same slot and nothing else, so no copy waits for another seat
+    /// than the leader (SoFi Amendment S42). `None` for the leader's own
+    /// position or past the route.
+    pub fn after_leader(&self, position: usize, leader: ChainSlot, route: &Route) -> Option<Self> {
+        if position == 0 {
+            return None;
+        }
+        Some(Self {
+            namespace: self.namespace.clone(),
+            key: self.key,
+            value: self.value.clone(),
+            seat: route.seat(position)?.to_vec(),
+            position,
+            chain: vec![leader],
+        })
+    }
+
     /// The entry for the next position, carrying this entry's chain plus the
-    /// slot this position produced. `None` past the last position.
+    /// slot this position produced: a copy as written before SoFi Amendment
+    /// S42, which every later copy still carried whole. `None` past the last
+    /// position.
+    #[cfg(test)]
     pub fn next(&self, slot: ChainSlot, route: &Route) -> Option<Self> {
         let position = self.position + 1;
         let seat = route.seat(position)?.to_vec();
@@ -299,7 +328,8 @@ impl RouteEntry {
     }
 
     /// The exact bytes written to the seat. The seat's arrival record digests
-    /// these bytes, so the link it returns commits the whole chain before it.
+    /// these bytes, so the link it returns commits the leader link the copy
+    /// carries.
     pub fn encode(&self) -> Vec<u8> {
         use prost::Message;
         self.to_proto().encode_to_vec()
@@ -307,8 +337,9 @@ impl RouteEntry {
 
     /// Decode bytes read from a seat. `None` unless the bytes are the one
     /// canonical encoding of a well-formed entry: bounded fields, a position
-    /// on the route, exactly one slot per earlier position, and every carried
-    /// record naming this cell. Canonical means re-encoding reproduces the
+    /// on the route, no slot at the leader, and after it either the leader's
+    /// slot alone or one slot per earlier position (a copy written before
+    /// SoFi Amendment S42), and every carried record naming this cell. Canonical means re-encoding reproduces the
     /// bytes exactly, so no reordered, duplicated or unknown field decodes,
     /// and one entry has one byte string. Whether the entry fits a particular
     /// route is [`RouteEntry::fits`].
@@ -327,7 +358,8 @@ impl RouteEntry {
             return None;
         }
         let position = usize::try_from(p.position).ok()?;
-        if position >= ROUTE_LEN || p.chain.len() != position {
+        let carried = p.chain.len();
+        if position >= ROUTE_LEN || !(carried == position || (position > 0 && carried == 1)) {
             return None;
         }
         let key: [u8; 32] = p.key.as_slice().try_into().ok()?;
@@ -1183,25 +1215,12 @@ where
     }))
 }
 
-/// One valid link after the leader: the position it holds, the record its
-/// seat returned, and the chain its copy carries for the earlier positions.
+/// One valid link after the leader: the position it holds and the record
+/// its seat returned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Link {
     position: usize,
     record: ArrivalRecord,
-    chain: Vec<ChainSlot>,
-}
-
-impl Link {
-    /// The links of the one chain this link ends: itself and every link it
-    /// carries, the leader link included.
-    fn chain_links(&self) -> usize {
-        1 + self
-            .chain
-            .iter()
-            .filter(|slot| matches!(slot, ChainSlot::Link(..)))
-            .count()
-    }
 }
 
 /// Whether the seat at `position` has seen the leader link: its own mirror
@@ -1213,23 +1232,22 @@ fn leader_seen_at<T>(cell: &RoutedCell, seat: &SeatEvidence, leader: &LeaderLink
     })
 }
 
-/// Every valid link of the value holding `leader`, in route order and, at
-/// each seat, in arrival order. A copy at position `i` is a link only when:
+/// The first valid link of the value holding `leader` at each later route
+/// position that has one, in route order. A copy at position `i` is a link
+/// only when:
 ///
 /// - it is this cell's position-`i` copy of the same value;
-/// - its carried chain begins with the leader link;
-/// - every link it carries is itself a valid link whose own copy carries
-///   exactly the positions before it, so that together they are ONE chain;
+/// - the first slot it carries is the leader link;
 /// - its seat's ByteCommit commits its record;
 /// - its seat's own mirror of the leader's ByteCommits covers the leader link.
+///
+/// Nothing else a copy carries counts (SoFi Amendment S42). Each link stands
+/// on the leader link and its own seat's commitments alone, so whatever a
+/// seat answers decides only whether its own copy is a link. A
+/// seat counts once, by its first link in arrival order.
 fn valid_links<T>(cell: &RoutedCell, ev: &CellEvidence, leader: &LeaderLink<'_, T>) -> Vec<Link> {
     let leader_slot = ChainSlot::Link(leader.record.clone());
     let mut links: Vec<Link> = Vec::new();
-    // Each valid link by its position and its record's index: a seat gives
-    // every arrival its own index, so a carried link is found at once rather
-    // than by a scan of every link before it (SA-137).
-    let mut at_index: std::collections::HashMap<(usize, u64), usize> =
-        std::collections::HashMap::new();
     for (position, seat_id) in cell.route.seats().iter().enumerate().skip(1) {
         let Some(seat) = ev.seats.get(position) else {
             continue;
@@ -1241,41 +1259,16 @@ fn valid_links<T>(cell: &RoutedCell, ev: &CellEvidence, leader: &LeaderLink<'_, 
             continue;
         }
         let log = SeatLog::of(seat_id, log);
-        for (entry, at) in log.copies(cell, position) {
+        let first = log.copies(cell, position).find_map(|(entry, at)| {
             if entry.value != leader.value || entry.chain.first() != Some(&leader_slot) {
-                continue;
-            }
-            // An empty is never a link (§9 rule 5): it neither counts nor
-            // invalidates. Every carried link must be a valid link whose own
-            // copy carried exactly the positions before it.
-            let one_chain =
-                entry
-                    .chain
-                    .iter()
-                    .enumerate()
-                    .skip(1)
-                    .all(|(earlier, slot)| match slot {
-                        ChainSlot::Link(record) => at_index
-                            .get(&(earlier, record.index))
-                            .and_then(|&n| links.get(n))
-                            .is_some_and(|link| {
-                                link.record == *record
-                                    && link.chain.as_slice() == &entry.chain[..earlier]
-                            }),
-                        ChainSlot::Taken(..) | ChainSlot::NoResponse => true,
-                    });
-            if !one_chain {
-                continue;
+                return None;
             }
             let record = log.record(at);
-            if log.commits(&record, seat.committed.as_ref()) {
-                at_index.insert((position, record.index), links.len());
-                links.push(Link {
-                    position,
-                    record,
-                    chain: entry.chain,
-                });
-            }
+            log.commits(&record, seat.committed.as_ref())
+                .then_some(record)
+        });
+        if let Some(record) = first {
+            links.push(Link { position, record });
         }
     }
     links
@@ -1291,7 +1284,8 @@ fn valid_links<T>(cell: &RoutedCell, ev: &CellEvidence, leader: &LeaderLink<'_, 
 /// recognized value in the leader's arrival log, once the leader's
 /// ByteCommit commits its record. Its state is the number of links of its
 /// longest chain ([`valid_links`]): the leader link alone is `LeaderHeld`,
-/// one further link `Preserved`, two or more `Final` (§9 rule 7).
+/// one further link `Preserved`, two or more `Final` (§9 rule 7), each at
+/// its own route position (SoFi Amendment S42).
 pub fn evaluate<T, F>(
     cell: &RoutedCell,
     ev: &CellEvidence,
@@ -1303,21 +1297,19 @@ where
     let Some(leader) = leader_link(cell, ev, recognize)? else {
         return Ok(CellReading::Open);
     };
-    let longest = valid_links(cell, ev, &leader)
-        .iter()
-        .map(Link::chain_links)
-        .fold(1, usize::max);
+    let further = valid_links(cell, ev, &leader).len();
     Ok(CellReading::Held {
         object: leader.object,
         id: leader.id,
         value: leader.value,
-        state: ChainState::with_further_links(longest - 1),
+        state: ChainState::with_further_links(further),
     })
 }
 
-/// A completion proof (storage spec §9): the value it proves final, and the
-/// prefix of one chain of that value from position 0 through the chain's
-/// third link, each position a link or an empty, in route order.
+/// A completion proof (storage spec §9): the value it proves final, and one
+/// slot per route position from 0 through the second later link: the leader
+/// link first, two later links, and an empty at every other position, in
+/// route order (SoFi Amendment S42).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompletionProof {
     pub value: Vec<u8>,
@@ -1366,10 +1358,9 @@ impl CompletionProof {
 }
 
 /// The completion proof of the value holding `cell`, built from the reads in
-/// `ev`, with what `recognize` made of the value; `None` while no chain of
-/// it has three links. Of the chains that do, the proof is the one whose
-/// third link is at the lowest position, earliest in that seat's arrival
-/// order.
+/// `ev`, with what `recognize` made of the value; `None` while it has fewer
+/// than two later links. The proof names the two lowest later positions
+/// holding a link, each by its first link in that seat's arrival order.
 pub fn completion_proof<T, F>(
     cell: &RoutedCell,
     ev: &CellEvidence,
@@ -1381,28 +1372,30 @@ where
     let Some(leader) = leader_link(cell, ev, recognize)? else {
         return Ok(None);
     };
-    let third = valid_links(cell, ev, &leader)
-        .into_iter()
-        .find(|link| link.chain_links() == FINAL_LINKS);
-    Ok(third.map(|link| {
-        let mut slots = link.chain;
-        slots.push(ChainSlot::Link(link.record));
-        (
-            leader.object,
-            CompletionProof {
-                value: leader.value,
-                slots,
-            },
-        )
-    }))
+    let links = valid_links(cell, ev, &leader);
+    let Some(last) = links.get(FINAL_LINKS - 2).map(|link| link.position) else {
+        return Ok(None);
+    };
+    let mut slots = vec![ChainSlot::NoResponse; last + 1];
+    slots[0] = ChainSlot::Link(leader.record.clone());
+    for link in links.into_iter().take(FINAL_LINKS - 1) {
+        slots[link.position] = ChainSlot::Link(link.record);
+    }
+    Ok(Some((
+        leader.object,
+        CompletionProof {
+            value: leader.value,
+            slots,
+        },
+    )))
 }
 
 /// Check a completion proof against the reads in `ev` (storage spec §9, the
 /// completion proof). The proof is accepted only if its first link is the
 /// cell's leader link, and at every later position that holds a link the
-/// seat returned that record for a copy of the same value that carries
-/// exactly the proof's earlier positions, is committed by the seat's
-/// ByteCommit, and was made after the seat saw the leader link. Returns what
+/// seat returned that record for a copy of the same value whose first slot
+/// is the leader link, is committed by the seat's ByteCommit, and was made
+/// after the seat saw the leader link (SoFi Amendment S42). Returns what
 /// `recognize` made of the value.
 pub fn check_completion_proof<T, F>(
     cell: &RoutedCell,
@@ -1448,7 +1441,7 @@ where
         let log = SeatLog::of(seat_id, log);
         let returned_here = log.copies(cell, position).any(|(entry, at)| {
             entry.value == leader.value
-                && entry.chain.as_slice() == &proof.slots[..position]
+                && entry.chain.first() == proof.slots.first()
                 && log.record(at) == *record
         });
         if !returned_here {
@@ -1614,11 +1607,38 @@ pub(crate) mod fixtures {
             )
         }
 
-        /// Write `value` along the route through position `last`, leader
-        /// first, each copy carrying the chain built so far. A position in
-        /// `silent` does not answer: nothing is stored there and the chain
-        /// records no response.
+        /// Write `value` through position `last` as a writer does (SoFi
+        /// Amendment S42): the leader first, then every later position, each
+        /// copy carrying the leader's slot. A position in `silent` does not
+        /// answer: nothing is stored there, and a silent leader leaves the
+        /// later copies carrying no response.
         pub(crate) fn write(&mut self, value: &[u8], last: usize, silent: &[usize]) {
+            let leader = RouteEntry::at_leader(
+                self.namespace.clone(),
+                self.key,
+                value.to_vec(),
+                &self.route,
+            );
+            let leader_slot = if silent.contains(&0) {
+                ChainSlot::NoResponse
+            } else {
+                ChainSlot::Link(self.put(0, leader.encode()))
+            };
+            for position in 1..=last {
+                if silent.contains(&position) {
+                    continue;
+                }
+                let copy = leader
+                    .after_leader(position, leader_slot.clone(), &self.route)
+                    .expect("a later route position");
+                self.put(position, copy.encode());
+            }
+        }
+
+        /// Write `value` through position `last` as a writer did before SoFi
+        /// Amendment S42: each copy carrying the chain built so far, one slot
+        /// per earlier position. A position in `silent` does not answer.
+        pub(crate) fn write_chained(&mut self, value: &[u8], last: usize, silent: &[usize]) {
             let mut entry = RouteEntry::at_leader(
                 self.namespace.clone(),
                 self.key,
@@ -1648,24 +1668,23 @@ pub(crate) mod fixtures {
             )
         }
 
-        /// Carry the chain of `value`, whose leader copy is the leader's
-        /// `leader_index`-th value, through position `last`: any party may
-        /// continue a chain along the rest of its route (§9 rule 8).
+        /// Write the later copies of `value`, whose leader copy is the
+        /// leader's `leader_index`-th value, through position `last`, each
+        /// carrying that leader link: any party may continue a value's write
+        /// along its route (§9 rule 8).
         pub(crate) fn continue_chain(&mut self, value: &[u8], leader_index: usize, last: usize) {
             let leader_link = ChainSlot::Link(self.record_at(0, leader_index));
-            let mut entry = RouteEntry::at_leader(
+            let leader = RouteEntry::at_leader(
                 self.namespace.clone(),
                 self.key,
                 value.to_vec(),
                 &self.route,
-            )
-            .next(leader_link, &self.route)
-            .expect("position 1");
+            );
             for position in 1..=last {
-                let slot = ChainSlot::Link(self.put(position, entry.encode()));
-                if position < last {
-                    entry = entry.next(slot, &self.route).expect("a route position");
-                }
+                let copy = leader
+                    .after_leader(position, leader_link.clone(), &self.route)
+                    .expect("a later route position");
+                self.put(position, copy.encode());
             }
         }
 
@@ -2259,17 +2278,54 @@ mod tests {
     }
 
     /// Rules 4 and 7: a later link needs its own seat's ByteCommit, and a
-    /// copy that carries a link which is not valid is not a link either.
+    /// seat without one costs only its own link (SoFi Amendment S42): no
+    /// other copy carries it.
     #[test]
-    fn a_later_link_needs_its_own_byte_commit_and_valid_carried_links() {
+    fn a_later_link_needs_its_own_byte_commit() {
         let mut c = cell();
         c.write(b"ok-x", ROUTE_LEN - 1, &[]);
         let mut ev = c.evidence();
         ev.seats[1].committed = None;
         assert_eq!(
             evaluate(&c.routed(), &ev, recognize_ok),
-            held(ChainState::LeaderHeld, b"ok-x"),
-            "every later copy carries the uncommitted link at position 1"
+            held(ChainState::Final, b"ok-x"),
+            "positions 2, 3 and 4 hold links of their own"
+        );
+        for seat in 1..ROUTE_LEN - 1 {
+            ev.seats[seat].committed = None;
+        }
+        assert_eq!(
+            evaluate(&c.routed(), &ev, recognize_ok),
+            held(ChainState::Preserved, b"ok-x"),
+            "only position 4 is committed"
+        );
+    }
+
+    /// A copy written before SoFi Amendment S42 carries one slot per earlier
+    /// position. It still decodes, and counts by the leader link it carries
+    /// first: a value final under the chained rule is final under this one.
+    #[test]
+    fn a_copy_carrying_the_whole_chain_still_counts() {
+        let mut c = cell();
+        c.write_chained(b"ok-x", 2, &[]);
+        assert_eq!(
+            evaluate(&c.routed(), &c.evidence(), recognize_ok),
+            held(ChainState::Final, b"ok-x")
+        );
+        let Ok(Some((_, proof))) = completion_proof(&c.routed(), &c.evidence(), recognize_ok)
+        else {
+            panic!("a final value has a completion proof")
+        };
+        assert_eq!(
+            check_completion_proof(&c.routed(), &c.evidence(), &proof, recognize_ok),
+            Ok(b"ok-x".to_vec())
+        );
+        let mut ev = c.evidence();
+        ev.seats[1].committed = None;
+        assert_eq!(
+            evaluate(&c.routed(), &ev, recognize_ok),
+            held(ChainState::Preserved, b"ok-x"),
+            "seat 2's copy still counts, though the link it carries at 1 does not"
         );
     }
 
@@ -2425,45 +2481,44 @@ mod tests {
         c.put(position, entry.encode())
     }
 
-    /// Rule 7: `Final` is three links of ONE chain. Links at three positions
-    /// that belong to two chains are two chains of two.
+    /// Rule 7 (SoFi Amendment S42): `Final` is the leader link and links at
+    /// two later positions, each standing on the leader link alone. What a
+    /// copy carries after the leader link counts for nothing: a link at 2
+    /// written as if 1 were empty, beside the link at 1, is final.
     #[test]
-    fn only_links_of_one_chain_count_toward_final() {
+    fn links_at_two_later_positions_are_final() {
         let mut c = cell();
         c.write(b"ok-x", 1, &[]);
         let leader = ChainSlot::Link(c.record_at(0, 1));
         put_copy(&mut c, b"ok-x", 2, vec![leader, ChainSlot::NoResponse]);
         assert_eq!(
             evaluate(&c.routed(), &c.evidence(), recognize_ok),
-            held(ChainState::Preserved, b"ok-x"),
-            "positions 1 and 2 each hold a link, on two different chains"
+            held(ChainState::Final, b"ok-x"),
+            "positions 1 and 2 each hold a link on the leader link"
         );
     }
 
-    /// A copy whose carried links do not form one chain with it — here it
-    /// claims a link at position 1 while the link it carries at position 2
-    /// was made with position 1 empty — is not a link at all.
+    /// A seat counts once, however many copies it holds, and a copy's
+    /// later slots are never read: one carrying a record no seat gave still
+    /// counts by its leader link, and adds nothing at the position it names.
     #[test]
-    fn a_copy_whose_carried_links_are_not_one_chain_does_not_count() {
+    fn a_seat_counts_once_and_carried_later_slots_count_for_nothing() {
         let mut c = cell();
         c.write(b"ok-x", 1, &[]);
         let leader = ChainSlot::Link(c.record_at(0, 1));
-        let first = ChainSlot::Link(c.record_at(1, 1));
-        let second = put_copy(
-            &mut c,
-            b"ok-x",
-            2,
-            vec![leader.clone(), ChainSlot::NoResponse],
-        );
-        put_copy(
-            &mut c,
-            b"ok-x",
-            3,
-            vec![leader, first, ChainSlot::Link(second)],
-        );
+        let mut forged = c.record_at(1, 1);
+        forged.index += 5;
+        put_copy(&mut c, b"ok-x", 1, vec![leader.clone()]);
         assert_eq!(
             evaluate(&c.routed(), &c.evidence(), recognize_ok),
-            held(ChainState::Preserved, b"ok-x")
+            held(ChainState::Preserved, b"ok-x"),
+            "two copies at position 1 are one link"
+        );
+        put_copy(&mut c, b"ok-x", 2, vec![leader, ChainSlot::Link(forged)]);
+        assert_eq!(
+            evaluate(&c.routed(), &c.evidence(), recognize_ok),
+            held(ChainState::Final, b"ok-x"),
+            "position 2 counts by its leader link; the record it carries is never read"
         );
     }
 
@@ -2605,8 +2660,8 @@ mod tests {
             invalid(ProofInvalid::NoSuchLink { position: 2 })
         );
 
-        // A proof whose earlier positions are not the ones the copy at its
-        // link carried: seat 2's copy carried a link at position 1.
+        // Any two later positions holding links make a proof, whatever the
+        // positions between them hold (SoFi Amendment S42).
         let mut longer = cell();
         longer.write(b"ok-x", 3, &[]);
         let rechained = CompletionProof {
@@ -2625,7 +2680,7 @@ mod tests {
                 &rechained,
                 recognize_ok
             ),
-            invalid(ProofInvalid::NoSuchLink { position: 2 })
+            Ok(b"ok-x".to_vec())
         );
 
         let mut ev = c.evidence();

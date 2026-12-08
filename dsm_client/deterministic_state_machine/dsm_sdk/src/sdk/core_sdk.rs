@@ -190,6 +190,28 @@ pub struct AdmissionPlan<'a> {
     >,
     /// Receives the accepted (post-`Prepared`) admission on success.
     pub accepted_out: &'a mut Option<dsm::economic::admission::PendingEconomicAdmission>,
+    /// When the advance this admission rides commits.
+    pub commit: AdmissionCommit,
+}
+
+/// When the advance an admission rides commits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmissionCommit {
+    /// With the admission's pending row, as one local acceptance: the head
+    /// carries the advance while the admission is finished (a faucet claim,
+    /// a token's creation).
+    WithAdvance,
+    /// Only once the admission's position is final, in the admit transaction
+    /// (an online payment and a burn, DSM Amendment A45; owner, 2026-12-07:
+    /// "the debit becomes committed only when the existing DSM settlement
+    /// conditions authorize it"). Until then the step is staged
+    /// (`client_db::staged_advance`): the successor Core prepared, which the
+    /// admission accepted, is kept with its deltas and, for a payment, its
+    /// send's inputs; the head carries the admission and moves no balance or
+    /// chain. Admit installs that candidate once (`install_admitted_candidate`)
+    /// and, for a payment, builds its receipt and send; a lost position
+    /// discards it with its admission.
+    WhenFinal,
 }
 
 impl CoreSDK {
@@ -310,6 +332,14 @@ impl CoreSDK {
     > {
         let dev_id = self.device_info.device_id;
         let rel_key = dsm::core::bilateral_transaction_manager::compute_smt_key(&dev_id, &dev_id);
+        // When the step commits follows from the operation itself, never the
+        // caller: a burn's debit is staged and installed only once its
+        // position is final (DSM Amendment A45); every other self-loop step
+        // commits with its pending admission.
+        let commit = match operation {
+            dsm::types::operations::Operation::Burn { .. } => AdmissionCommit::WhenFinal,
+            _ => AdmissionCommit::WithAdvance,
+        };
         let mut accepted_out = None;
         let plan = AdmissionPlan {
             prepared,
@@ -318,6 +348,7 @@ impl CoreSDK {
                 build(&o.new_chain_state)
             }),
             accepted_out: &mut accepted_out,
+            commit,
         };
         let (_state, outcome) = self.execute_on_relationship_inner(
             rel_key,
@@ -368,33 +399,27 @@ impl CoreSDK {
     ///
     /// For every admission but a resolved SoFi position, whose balances move
     /// at resolution: see [`Self::admit_resolved_sofi_position`].
+    ///
+    /// The position and root are those of `registered`, the root claim the
+    /// verifier accepted before it was registered and which is final at its
+    /// cell. A staged payment is installed against that claim.
     pub(crate) fn admit_economic_position(
         &self,
-        admitted: dsm::economic::lineage::AdmittedEconomicPosition,
+        registered: &dsm::economic::register::RegisteredEconomicRoot,
         operation_digest: &[u8; 32],
         leaves: &[([u8; 32], [u8; 32], Vec<u8>)],
         storage_set_id: &[u8; 32],
         post_admit_artifacts: &[(String, Vec<u8>, &'static str)],
     ) -> Result<(), DsmError> {
-        let economic_root = match &admitted {
-            dsm::economic::lineage::AdmittedEconomicPosition::SingleRoot {
-                economic_root, ..
-            } => *economic_root,
-            dsm::economic::lineage::AdmittedEconomicPosition::ResolvedSofi { .. } => {
-                return Err(DsmError::invalid_operation(
-                    "admit: a resolved SoFi position moves the balances its resolution \
-                     selected, and is admitted with them",
-                ))
-            }
-            dsm::economic::lineage::AdmittedEconomicPosition::UnresolvedSofi { .. } => {
-                return Err(DsmError::invalid_operation(
-                    "admit: a conditional position that has selected no root is not terminal",
-                ))
-            }
+        let admitted = dsm::economic::lineage::AdmittedEconomicPosition::SingleRoot {
+            economic_position: registered.economic_position(),
+            economic_root: registered.post_economic_root(),
+            claim_ref: registered.claim_ref(),
         };
         self.admit(
+            Some(registered),
             &admitted,
-            economic_root,
+            registered.post_economic_root(),
             operation_digest,
             leaves,
             storage_set_id,
@@ -427,6 +452,7 @@ impl CoreSDK {
             claim_ref: advanced.claim.claim_ref(),
         };
         self.admit(
+            None,
             &admitted,
             advanced.root.economic_root(),
             operation_digest,
@@ -441,6 +467,8 @@ impl CoreSDK {
     #[allow(clippy::too_many_arguments)]
     fn admit(
         &self,
+        // The root claim final at the position, for an admission that has one.
+        registered: Option<&dsm::economic::register::RegisteredEconomicRoot>,
         admitted: &dsm::economic::lineage::AdmittedEconomicPosition,
         // The root the position holds, which the post-admit artifacts bind to.
         economic_root: [u8; 32],
@@ -475,27 +503,143 @@ impl CoreSDK {
                 )))
             }
         }
-        let unfenced = match resolved {
-            Some(balances) => head.with_resolved_position(balances)?,
+        // A staged payment is installed here and no earlier (DSM Amendment
+        // A45; owner, 2026-12-07: "finalization installs an already
+        // authorized state transition; it does not execute the operation
+        // again"). Core installs the candidate the admission accepted, held to
+        // the successor evidence the device signed and to the claim final at
+        // the position, on the head as it now stands; the payment's receipt,
+        // its EK signature and its send are built from that install.
+        let staged = crate::storage::client_db::staged_advance::get(&devid).map_err(|e| {
+            DsmError::storage(format!("admit staged payment: {e}"), None::<std::io::Error>)
+        })?;
+        let finalized = match staged {
+            Some(staged) => {
+                if staged.economic_position != economic_position
+                    || &staged.operation_digest != operation_digest
+                {
+                    return Err(DsmError::invalid_operation(
+                        "admit: the staged payment is another admission's",
+                    ));
+                }
+                let registered = registered.ok_or_else(|| {
+                    DsmError::invalid_operation(
+                        "admit: a staged payment is installed only against the root claim final \
+                         at its position",
+                    )
+                })?;
+                let coords = *head
+                    .pending_economic_admission()
+                    .ok_or_else(|| DsmError::invalid_operation("admit: no admission on the head"))?
+                    .accepted_coords()
+                    .map_err(DsmError::invalid_operation)?;
+                let successor = crate::sdk::economic_admission_flow::verified_frozen_successor(
+                    &coords,
+                    operation_digest,
+                    &head.genesis_digest(),
+                    &devid,
+                    &crate::sdk::signing_authority::current_public_key()?,
+                )?;
+                let installed = sm.install_admitted_candidate(
+                    registered,
+                    &successor,
+                    &staged.candidate,
+                    &staged.deltas,
+                )?;
+                // A payment's send is built from the install; a burn sends
+                // nothing.
+                let send = match &staged.transfer {
+                    Some(transfer) => Some((
+                        crate::sdk::payment_finalization::finalized_send(
+                            &installed, &staged, devid,
+                        )?,
+                        transfer.send.tx_id.clone(),
+                    )),
+                    None => None,
+                };
+                Some((installed.with_pending_economic_admission(None), send))
+            }
+            None => None,
+        };
+        let base = match &finalized {
+            Some((installed, ..)) => installed.new_device_state.clone(),
             None => head,
+        };
+        let unfenced = match resolved {
+            Some(balances) => base.with_resolved_position(balances)?,
+            None => base,
         }
         .with_pending_economic_admission(None);
-        {
-            let binding = get_connection()
-                .map_err(|e| DsmError::storage(format!("admit: {e}"), None::<std::io::Error>))?;
-            let mut conn = binding.lock().unwrap_or_else(|p| p.into_inner());
-            let tx = conn
-                .transaction()
-                .map_err(|e| DsmError::storage(format!("admit tx: {e}"), None::<std::io::Error>))?;
+        // Everything the admission makes durable, in one transaction: with a
+        // staged payment, the install's own transaction (its chain state, its
+        // head, its connected request) and the payment's whole send bundle,
+        // so the payment, its send and its admission land together or not at
+        // all. A crash before the commit leaves the payment staged as it was,
+        // and the resume finalizes it afresh: nothing signed here exists
+        // outside this transaction.
+        let write = |tx: &rusqlite::Transaction<'_>| -> Result<(), DsmError> {
+            if finalized.is_some() {
+                crate::storage::client_db::staged_advance::delete_with_conn(tx, &devid).map_err(
+                    |e| {
+                        DsmError::storage(
+                            format!("admit staged payment: {e}"),
+                            None::<std::io::Error>,
+                        )
+                    },
+                )?;
+            }
+            if let Some((_, Some((send, tx_id)))) = &finalized {
+                crate::storage::client_db::commit_send_prerequisites_with_conn(
+                    tx,
+                    &send.sender_proposal,
+                    &send.outbox_record,
+                    &send.gate_id,
+                    &send.ek_material.ek_pk,
+                    &send.ek_material.ek_sk,
+                    &send.ek_material.at_rest_key,
+                    send.ek_material.is_init,
+                    &send.extra_artifacts,
+                )
+                .map_err(|e| {
+                    DsmError::storage(
+                        format!("admit the payment's send: {e}"),
+                        None::<std::io::Error>,
+                    )
+                })?;
+                crate::storage::client_db::update_transaction_proof_data_with_conn(
+                    tx,
+                    tx_id,
+                    &send.receipt_canonical_bytes,
+                )
+                .map_err(|e| {
+                    DsmError::storage(
+                        format!("admit the payment's receipt: {e}"),
+                        None::<std::io::Error>,
+                    )
+                })?;
+                // The receipt's message id, bound once to the intent the gate
+                // was armed under: the delivery this debit authorizes.
+                crate::storage::client_db::staged_advance::bind_payment_message_with_conn(
+                    tx,
+                    &send.gate_id,
+                    &send.submission_id,
+                )
+                .map_err(|e| {
+                    DsmError::storage(
+                        format!("admit the payment's intent: {e}"),
+                        None::<std::io::Error>,
+                    )
+                })?;
+            }
             crate::storage::client_db::economic_lineage::record_admitted_with_conn(
-                &tx, admitted, leaves,
+                tx, admitted, leaves,
             )
             .map_err(|e| DsmError::storage(format!("admit record: {e}"), None::<std::io::Error>))?;
             // The record follows what Core's advance selected (MR-DSM-0331):
             // a contradicting record is replaced, and named.
             for post in vault_heads {
                 if let Some(replaced) =
-                    crate::storage::client_db::sofi_vault_head::record_resolved_with_conn(&tx, post)
+                    crate::storage::client_db::sofi_vault_head::record_resolved_with_conn(tx, post)
                         .map_err(|e| {
                             DsmError::storage(
                                 format!("admit vault head: {e}"),
@@ -505,24 +649,17 @@ impl CoreSDK {
                 {
                     log::warn!("[sofi admit] {replaced}");
                 }
-                // Each is this device's trade, and its record is owed from the
-                // commit that makes it (SoFi Amendment S36): a crash leaves
-                // both or neither.
-                crate::storage::client_db::sofi_vault_head::owe_proof_with_conn(&tx, post)
-                    .map_err(|e| {
-                        DsmError::storage(format!("admit owed proof: {e}"), None::<std::io::Error>)
-                    })?;
             }
             crate::storage::client_db::economic_admission::clear_pending_admission_with_conn(
-                &tx, &devid,
+                tx, &devid,
             )
             .map_err(|e| DsmError::storage(format!("admit clear: {e}"), None::<std::io::Error>))?;
-            update_bcr_device_head_with_conn(&tx, &unfenced).map_err(|e| {
+            update_bcr_device_head_with_conn(tx, &unfenced).map_err(|e| {
                 DsmError::storage(format!("admit head: {e}"), None::<std::io::Error>)
             })?;
             // A held sender-outbox row becomes deliverable in THIS transaction
             // and no earlier: ECON_ADMITTED atomically releases the outbox.
-            crate::storage::client_db::sender_outbox::promote_held_outbox_rows_with_conn(&tx)
+            crate::storage::client_db::sender_outbox::promote_held_outbox_rows_with_conn(tx)
                 .map_err(|e| {
                     DsmError::storage(format!("admit promote: {e}"), None::<std::io::Error>)
                 })?;
@@ -530,19 +667,19 @@ impl CoreSDK {
             // address): the sender may only ever finalize on a release whose
             // admission is terminal, so the reply becomes deliverable
             // atomically with ECON_ADMITTED.
-            crate::storage::client_db::recipient_receipt_fold::promote_held_replies_with_conn(&tx)
+            crate::storage::client_db::recipient_receipt_fold::promote_held_replies_with_conn(tx)
                 .map_err(|e| {
-                    DsmError::storage(
-                        format!("admit promote replies: {e}"),
-                        None::<std::io::Error>,
-                    )
-                })?;
+                DsmError::storage(
+                    format!("admit promote replies: {e}"),
+                    None::<std::io::Error>,
+                )
+            })?;
             // Post-admission artifacts (the RELEASE object): frozen in THIS
             // transaction and no earlier — the sweep may only ever publish a
             // release whose admission is terminal.
             for (key, payload, purpose) in post_admit_artifacts {
                 crate::storage::client_db::frozen_publication_artifact::freeze_artifact_with_conn(
-                    &tx,
+                    tx,
                     storage_set_id,
                     key,
                     payload,
@@ -553,12 +690,35 @@ impl CoreSDK {
                     DsmError::storage(format!("admit freeze {key}: {e}"), None::<std::io::Error>)
                 })?;
             }
-            tx.commit().map_err(|e| {
-                DsmError::storage(format!("admit commit: {e}"), None::<std::io::Error>)
-            })?;
+            Ok(())
+        };
+        match &finalized {
+            Some((outcome, ..)) => Self::dual_write_advance_outcome_with_extra(
+                outcome,
+                Some(&|tx: &rusqlite::Transaction<'_>,
+                       _: &dsm::types::device_state::AdvanceOutcome| {
+                    write(tx)
+                }),
+            )?,
+            None => {
+                let binding = get_connection().map_err(|e| {
+                    DsmError::storage(format!("admit: {e}"), None::<std::io::Error>)
+                })?;
+                let mut conn = binding.lock().unwrap_or_else(|p| p.into_inner());
+                let tx = conn.transaction().map_err(|e| {
+                    DsmError::storage(format!("admit tx: {e}"), None::<std::io::Error>)
+                })?;
+                write(&tx)?;
+                tx.commit().map_err(|e| {
+                    DsmError::storage(format!("admit commit: {e}"), None::<std::io::Error>)
+                })?;
+            }
         }
         // The head in memory is the head just made durable.
-        sm.set_device_head(unfenced);
+        sm.set_device_head(unfenced.clone());
+        if finalized.is_some() {
+            Self::reproject_committed_head(&unfenced);
+        }
         Ok(())
     }
 
@@ -669,6 +829,14 @@ impl CoreSDK {
         let current = sm.device_head().cloned().ok_or_else(|| {
             DsmError::storage("restore: no head".to_string(), None::<std::io::Error>)
         })?;
+        // A head carrying an admission in flight (a staged payment's, among
+        // them) is not replaced under it.
+        if let Some(pending) = current.pending_economic_admission() {
+            return Err(DsmError::invalid_operation(format!(
+                "restore: this wallet's admission at {} is in flight",
+                pending.economic_position
+            )));
+        }
         let head = crate::sdk::wallet_backup_flow::head_of(body, &current.devid())?;
         if head.genesis_digest() != current.genesis_digest() || head.devid() != current.devid() {
             return Err(DsmError::invalid_operation(
@@ -815,6 +983,157 @@ impl CoreSDK {
                 Ok(())
             }),
         )
+    }
+
+    /// A payment staged with its admission, in ONE transaction: the
+    /// admission's pending row and frozen evidence, the head carrying the
+    /// admission (its balances and chain tips as they were), the candidate
+    /// the admission accepted with its deltas, and the caller's writer, which
+    /// adds the send's inputs. The staged payment is read back before the
+    /// commit: one that could not be finalized is never staged. The head in
+    /// memory then carries the admission and nothing of the payment.
+    fn stage_with_pending_admission(
+        sm: &mut StateMachine,
+        outcome: &dsm::types::device_state::AdvanceOutcome,
+        pending: &dsm::economic::admission::PendingEconomicAdmission,
+        artifacts: &[(String, Vec<u8>, &'static str)],
+        storage_set_id: &[u8; 32],
+        deltas: &[dsm::types::device_state::BalanceDelta],
+        also: Option<
+            &dyn Fn(
+                &rusqlite::Transaction<'_>,
+                &dsm::types::device_state::AdvanceOutcome,
+            ) -> Result<(), DsmError>,
+        >,
+    ) -> Result<(), DsmError> {
+        use crate::storage::client_db::{get_connection, update_bcr_device_head_with_conn};
+        let fenced = sm
+            .device_head()
+            .cloned()
+            .ok_or_else(|| DsmError::state_machine("stage: no device head"))?
+            .with_pending_economic_admission(Some(pending.clone()));
+        let devid = fenced.devid();
+        let storage = |what: &str, e: String| {
+            DsmError::storage(format!("stage: {what}: {e}"), None::<std::io::Error>)
+        };
+        {
+            let binding = get_connection().map_err(|e| storage("db", e.to_string()))?;
+            let mut conn = binding
+                .lock()
+                .map_err(|poisoned| storage("db", poisoned.to_string()))?;
+            let tx = conn
+                .transaction()
+                .map_err(|e| storage("tx", e.to_string()))?;
+            Self::make_admission_durable_in_tx(
+                &tx,
+                &devid,
+                pending,
+                artifacts,
+                storage_set_id,
+                // The prepared successor's root: unique to this payment, so
+                // its evidence is grouped with nothing else's.
+                &outcome.new_device_state.root(),
+            )?;
+            update_bcr_device_head_with_conn(&tx, &fenced)
+                .map_err(|e| storage("the head", e.to_string()))?;
+            crate::storage::client_db::staged_advance::put_candidate_with_conn(
+                &tx,
+                &devid,
+                pending.economic_position,
+                &pending.operation_digest,
+                &outcome.new_chain_state,
+                deltas,
+            )
+            .map_err(|e| storage("the staged candidate", e.to_string()))?;
+            if let Some(also) = also {
+                also(&tx, outcome)?;
+            }
+            crate::storage::client_db::staged_advance::get_with_conn(&tx, &devid)
+                .map_err(|e| storage("the staged payment", e.to_string()))?
+                .ok_or_else(|| storage("the staged payment", "not written".to_string()))?;
+            tx.commit().map_err(|e| storage("commit", e.to_string()))?;
+        }
+        sm.set_device_head(fenced);
+        Ok(())
+    }
+
+    /// A staged payment whose position was lost, discarded (owner,
+    /// 2026-12-07: "A definitively lost payment must leave the payer's
+    /// balance unchanged ... and release the failed admission so later
+    /// payments can proceed"). The head never carried the payment and its
+    /// send was never built, so nothing of it is undone: in ONE transaction
+    /// the admission's pending row, its frozen root claim for the position
+    /// and the staged payment go, and the head stops carrying the admission.
+    /// Answers the payment's wallet transaction id, or `None` when nothing is
+    /// staged (an admission that is no payment) or the staged step sends
+    /// nothing (a burn).
+    pub(crate) fn discard_staged_payment(
+        &self,
+        pending: &dsm::economic::admission::PendingEconomicAdmission,
+    ) -> Result<Option<String>, DsmError> {
+        use crate::storage::client_db::{get_connection, update_bcr_device_head_with_conn};
+        let storage = |what: &str, e: String| {
+            DsmError::storage(format!("discard: {what}: {e}"), None::<std::io::Error>)
+        };
+        let mut sm = self.state_machine.lock();
+        let head = sm
+            .device_head()
+            .cloned()
+            .ok_or_else(|| DsmError::state_machine("discard: no device head"))?;
+        let devid = head.devid();
+        let Some(staged) = crate::storage::client_db::staged_advance::get(&devid)
+            .map_err(|e| storage("the staged payment", e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        // As at admit: the head carries this admission, by its position and
+        // operation (its lifecycle moves forward in its row, not the head).
+        let carried = head
+            .pending_economic_admission()
+            .map(|p| (p.economic_position, p.operation_digest));
+        let this = (pending.economic_position, pending.operation_digest);
+        if carried != Some(this) || (staged.economic_position, staged.operation_digest) != this {
+            return Err(DsmError::invalid_operation(
+                "discard: the head and the staged payment are not this admission's",
+            ));
+        }
+        let unfenced = head.with_pending_economic_admission(None);
+        {
+            let binding = get_connection().map_err(|e| storage("db", e.to_string()))?;
+            let mut conn = binding
+                .lock()
+                .map_err(|poisoned| storage("db", poisoned.to_string()))?;
+            let tx = conn
+                .transaction()
+                .map_err(|e| storage("tx", e.to_string()))?;
+            crate::storage::client_db::economic_admission::clear_pending_admission_with_conn(
+                &tx, &devid,
+            )
+            .map_err(|e| storage("the pending admission", e.to_string()))?;
+            crate::storage::client_db::economic_lineage::discard_frozen_root_claim_with_conn(
+                &tx,
+                pending.economic_position,
+            )
+            .map_err(|e| storage("the frozen root claim", e.to_string()))?;
+            crate::storage::client_db::staged_advance::delete_with_conn(&tx, &devid)
+                .map_err(|e| storage("the staged payment", e.to_string()))?;
+            // A payment's send gate goes with it; a burn armed none.
+            if let Some(transfer) = &staged.transfer {
+                crate::storage::client_db::release_staged_gate_with_conn(
+                    &tx,
+                    &crate::sdk::payment_finalization::recipient_of(&staged)?,
+                    &transfer.send.projection_parent,
+                    &transfer.send.projection_target,
+                )
+                .map_err(|e| storage("the send gate", e.to_string()))?;
+            }
+            update_bcr_device_head_with_conn(&tx, &unfenced)
+                .map_err(|e| storage("the head", e.to_string()))?;
+            tx.commit().map_err(|e| storage("commit", e.to_string()))?;
+        }
+        sm.set_device_head(unfenced.clone());
+        Self::reproject_committed_head(&unfenced);
+        Ok(staged.transfer.map(|transfer| transfer.send.tx_id))
     }
 
     /// Inside the transaction that makes a local acceptance durable: re-assert
@@ -1885,6 +2204,29 @@ impl CoreSDK {
         if let Some(reason) = value_egress_refusal(&operation) {
             return Err(DsmError::invalid_operation(reason));
         }
+        // A staged payment's relationship takes no other step until its
+        // candidate is installed or discarded (DSM Amendment A45): the
+        // candidate extends the relationship's tip as it was staged, and an
+        // admission final at its position must be installable. The head says
+        // which relationship that is: an accepted successor whose parent is
+        // still a relationship's tip is one not installed yet. Every other
+        // relationship steps as it did.
+        if let Some(head) = sm.device_head() {
+            if let Some(pending) = head.pending_economic_admission() {
+                if let Ok(coords) = pending.accepted_coords() {
+                    if let Some((parent, _)) = coords.substrate.successor() {
+                        if head.chain_tip(&rel_key) == Some(parent) {
+                            return Err(DsmError::invalid_operation(format!(
+                                "advance: the payment at economic position {} is staged on this \
+                                 relationship until its position is final or lost — this step \
+                                 waits for it",
+                                pending.economic_position
+                            )));
+                        }
+                    }
+                }
+            }
+        }
 
         // Enforce the token's committed policy on the operation that will
         // advance state, under the lock: registration alone gates nothing.
@@ -1950,6 +2292,15 @@ impl CoreSDK {
         if let Some(plan) = &admission {
             sm.attach_pending_economic_admission(Some(plan.prepared.clone()));
         }
+        let commit_mode = match &admission {
+            Some(plan) => plan.commit,
+            None => AdmissionCommit::WithAdvance,
+        };
+        // A staged payment keeps its deltas beside its candidate.
+        let staged_deltas = match commit_mode {
+            AdmissionCommit::WhenFinal => Some(deltas.to_vec()),
+            AdmissionCommit::WithAdvance => None,
+        };
         // Whether this advance attached an admission of its own: only that is
         // rolled off on an error. An advance with no plan can run while the
         // head carries another one's admission (a SoFi fulfillment, an online
@@ -2027,17 +2378,40 @@ impl CoreSDK {
                 return Err(e);
             }
         };
-        let commit_result = match &accepted {
-            // The caller's in-tx writer (send prerequisites / token registry /
-            // canonical apply) COMPOSES with the admission commit via `also`.
-            Some((accepted, set_id)) => Self::commit_advance_with_pending_admission_and_artifacts(
+        let commit_result = match (&accepted, staged_deltas) {
+            // A payment: the admission is made pending and the candidate
+            // staged; the head moves no balance or chain until the position
+            // is final.
+            (Some((accepted, set_id)), Some(deltas)) => Self::stage_with_pending_admission(
+                &mut sm,
                 &outcome,
                 accepted,
                 &artifacts,
                 set_id,
+                &deltas,
                 in_tx_extra,
             ),
-            None => Self::dual_write_advance_outcome_with_extra(&outcome, in_tx_extra),
+            // The caller's in-tx writer (send prerequisites / token registry /
+            // canonical apply) COMPOSES with the admission commit via `also`.
+            (Some((accepted, set_id)), None) => {
+                Self::commit_advance_with_pending_admission_and_artifacts(
+                    &outcome,
+                    accepted,
+                    &artifacts,
+                    set_id,
+                    in_tx_extra,
+                )
+                .map(|()| {
+                    sm.commit_advance(&outcome);
+                    Self::reproject_committed_head(&outcome.new_device_state);
+                })
+            }
+            (None, _) => {
+                Self::dual_write_advance_outcome_with_extra(&outcome, in_tx_extra).map(|()| {
+                    sm.commit_advance(&outcome);
+                    Self::reproject_committed_head(&outcome.new_device_state);
+                })
+            }
         };
         if let Err(e) = commit_result {
             if accepted.is_some() {
@@ -2045,9 +2419,14 @@ impl CoreSDK {
             }
             return Err(e);
         }
-        sm.commit_advance(&outcome);
-        Self::reproject_committed_head(&outcome.new_device_state);
 
+        let balances_head = match commit_mode {
+            AdmissionCommit::WhenFinal => sm
+                .device_head()
+                .cloned()
+                .ok_or_else(|| DsmError::state_machine("advance: no device head after staging"))?,
+            AdmissionCommit::WithAdvance => outcome.new_device_state.clone(),
+        };
         // Build a compatibility State view from the outcome for callers that
         // still read State fields. This is a derived view, not the source of
         // truth — DeviceState IS the truth.
@@ -2068,8 +2447,10 @@ impl CoreSDK {
             // through the SAME shared helper the state machine's projection
             // uses, so the two views cannot drift. An unnameable balance is
             // omitted rather than surfaced under a `{prefix}|?` placeholder.
+            // A staged payment's balances are the head's, which its step has
+            // not moved: the debit is the admit's, once the position is final.
             let public_key = outcome.new_device_state.public_key();
-            for (pc, val) in outcome.new_device_state.balances_snapshot() {
+            for (pc, val) in balances_head.balances_snapshot() {
                 let Some(key) = dsm::core::token::canonical_balance_key_for_commit(pc, public_key)
                 else {
                     continue;

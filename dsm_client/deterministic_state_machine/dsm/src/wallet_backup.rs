@@ -67,9 +67,14 @@ const TAG_LEN: usize = 16;
 /// the count of parts.
 const HEADER_LEN: usize = 8 + 4 + 4;
 
-/// The most one part carries, so a sealed part is no larger than one cell
-/// value at its largest (`route_chain::MAX_VALUE_LEN`).
-pub const MAX_PART: usize = crate::route_chain::MAX_VALUE_LEN - NONCE_LEN - TAG_LEN - HEADER_LEN;
+/// The largest sealed part a slot takes. A slot's own bound: it was one cell
+/// value at its largest until a cell's value grew to hold a trade with its
+/// proof records (2026-12-04), and a backup's parts did not grow with it.
+pub const MAX_SEALED_PART: usize = 327_680;
+
+/// The most one part carries, so a sealed part is no larger than
+/// [`MAX_SEALED_PART`].
+pub const MAX_PART: usize = MAX_SEALED_PART - NONCE_LEN - TAG_LEN - HEADER_LEN;
 
 /// The most parts one backup has: a backup is at most this many times
 /// [`MAX_PART`].
@@ -491,8 +496,8 @@ mod tests {
             .expect("a full part");
         assert_eq!(
             full.len(),
-            crate::route_chain::MAX_VALUE_LEN,
-            "one cell value at its largest"
+            MAX_SEALED_PART,
+            "one sealed part at its largest"
         );
         let over = k
             .seal(&slot, 5, 0, 1, &vec![0xAB; MAX_PART + 1])

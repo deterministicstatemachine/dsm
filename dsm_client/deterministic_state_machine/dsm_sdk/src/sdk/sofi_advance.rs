@@ -55,7 +55,7 @@ use crate::sdk::economic_admission_flow::validated_root_or_activate;
 use crate::sdk::route_seats::{read_cell_kept, root_claim_final, AtLeader, NodeSeats};
 use crate::sdk::sofi_exercise::{write_exercise, LegWrite};
 use crate::sdk::sofi_publish::{fetch_fulfillment, fetch_precommit, fetch_preimage};
-use crate::sdk::sofi_reads::{verifier_error, VerifierContext};
+use crate::sdk::sofi_reads::{verifier_error, LiveSofiReads, VerifierContext};
 use crate::sdk::sofi_register::{
     install_fulfillment, position_cells, InstallError, InstallRequest, Installed,
 };
@@ -73,13 +73,12 @@ fn storage(what: &str, e: impl std::fmt::Display) -> DsmError {
     DsmError::storage(format!("sofi advance: {what}: {e}"), None::<std::io::Error>)
 }
 
-/// What the trader holds once `build_fulfillment` returned and `m_P` and
-/// `m_F` are signed: the objects `publish_produced` published, and the exact
+/// What the trader holds once `build_fulfillment` returned and `m_F`, the
+/// trade's one signature (SoFi Amendment S40), is signed: the objects `publish_produced` published, and the exact
 /// bytes it alone holds for the closure references that are its own.
 #[derive(Debug, Clone, Copy)]
 pub struct FulfillRequest<'a> {
     pub precommit: &'a TraderPrecommitBody,
-    pub precommit_signature: &'a [u8],
     pub preimage: &'a SettlementPreimage,
     pub fulfillment: &'a TraderFulfillmentBody,
     pub fulfillment_signature: &'a [u8],
@@ -133,6 +132,10 @@ pub enum NotTaken {
     /// The leader of a leg's key did not answer with the exercise's link, at
     /// these vaults.
     LegLeaderUnreached(Vec<D32>),
+    /// The proof the exercise carries is not made this pass: the record of
+    /// a leg's parent, or the route's evidence, is not in hand. A key the
+    /// position lost needs no exercise; the ladder reads it so.
+    LegProofNotInHand(String),
 }
 
 /// The acceptance coordinates of a fulfillment's admission: what the durable
@@ -231,12 +234,9 @@ pub async fn fulfill(
     }
     .address()
     .map_err(refuse)?;
-    let precommit_addr = Publication::Precommit {
-        body: precommit,
-        signature: request.precommit_signature,
-    }
-    .address()
-    .map_err(refuse)?;
+    let precommit_addr = Publication::Precommit(precommit)
+        .address()
+        .map_err(refuse)?;
     let predecessor_root = validated.economic_root();
     // The transition: no balance delta — the claim it installs is
     // conditional, and the root a resolution selects enters through
@@ -268,7 +268,6 @@ pub async fn fulfill(
 fn install_request<'a>(request: &FulfillRequest<'a>) -> InstallRequest<'a> {
     InstallRequest {
         precommit: request.precommit,
-        precommit_signature: request.precommit_signature,
         preimage: request.preimage,
         fulfillment: request.fulfillment,
         fulfillment_signature: request.fulfillment_signature,
@@ -328,35 +327,62 @@ async fn install_pair(
     ctx: &VerifierContext<'_>,
     set: &StorageSet,
     request: &FulfillRequest<'_>,
+    evidence: &dsm::sofi::conformance::ConformanceEvidence,
 ) -> Result<Result<Installed, NotTaken>, DsmError> {
-    match install_fulfillment(&ctx.verifier(), set, &install_request(request)).await {
+    match install_fulfillment(&ctx.verifier(), set, &install_request(request), evidence).await {
         Ok(installed) => Ok(Ok(installed)),
         Err(e) => install_failure(e).map(Err),
     }
 }
 
-/// Stage 8: the exercise, built over the evidence its conformance was
-/// decided on and carrying the signed `C_q` the install wrote, at every
-/// leg's key (R11). Written when the leader of every leg's key answered with
-/// its link.
+/// The proof record of each leg of a swap, in `P`'s leg order: each
+/// extended from the proof accepted with the vault's state at the leg's
+/// parent root, as `verifier` established it from the accepted genesis,
+/// before anything of the trade is written. The exercise carries them, and
+/// there is no trade without them (SoFi Amendment S36): a swap, a close or a
+/// release, each of which changes the vault's authenticated state. The
+/// trade's own stage 8 reads why they are not made ([`exercise_legs`]).
+#[cfg(test)]
+pub(crate) fn leg_records<R: dsm::sofi::resolve::SofiReads + ?Sized>(
+    verifier: &dsm::sofi::resolve::Verifier<'_, R>,
+    objects: &dsm::sofi::resolve::ExerciseObjects<'_>,
+) -> Result<Vec<Vec<u8>>, DsmError> {
+    verifier
+        .leg_records(objects)
+        .map_err(verifier_error)?
+        .map_err(|why| refuse(format!("the exercise's proof: {why}; nothing written")))
+}
+
+/// Stage 8: the exercise, built over `evidence`, the evidence its
+/// conformance was decided on, and carrying `F` and `P`, what the install
+/// wrote at `K_root`, at every leg's key (R11, SoFi Amendment S40). Written
+/// when the leader of every leg's key answered with its link.
 async fn exercise_legs(
     ctx: &VerifierContext<'_>,
     set: &StorageSet,
     request: &FulfillRequest<'_>,
-    resolution_claim: &[u8],
+    evidence: &dsm::sofi::conformance::ConformanceEvidence,
 ) -> Result<Result<Vec<LegWrite>, NotTaken>, DsmError> {
     let install = install_request(request);
-    let evidence = match ctx
+    let objects = install.objects();
+    let records = match ctx
         .verifier()
-        .acquire_conformance_evidence(&install.objects())
+        .leg_records(&objects)
         .map_err(verifier_error)?
     {
-        Acquired::Complete(evidence) => evidence,
-        Acquired::Exhausted(missing) => return Ok(Err(NotTaken::Evidence(missing))),
+        Ok(records) => records,
+        Err(
+            why @ (dsm::sofi::resolve::LegProofMissing::ParentNotEstablished { .. }
+            | dsm::sofi::resolve::LegProofMissing::Evidence(..)),
+        ) => return Ok(Err(NotTaken::LegProofNotInHand(why.to_string()))),
+        Err(why @ dsm::sofi::resolve::LegProofMissing::NotProven(..)) => {
+            return Err(refuse(format!(
+                "the exercise's proof: {why}; nothing written"
+            )))
+        }
     };
-    let exercise =
-        dsm::sofi::exercise::exercise_from_objects(&install.objects(), resolution_claim, &evidence)
-            .map_err(|e| refuse(format!("the exercise: {e}")))?;
+    let exercise = dsm::sofi::exercise::exercise_from_objects(&objects, evidence, records)
+        .map_err(|e| refuse(format!("the exercise: {e}")))?;
     let recognized = dsm::sofi::exercise::recognize_exercise(&exercise.encode())
         .ok_or_else(|| refuse("the exercise built here does not recognize"))?;
     let writes = write_exercise(set, &exercise, &recognized).await?;
@@ -509,7 +535,7 @@ async fn pending_objects(
     Result<
         (
             dsm::sofi::publication::Signed<TraderFulfillmentBody>,
-            dsm::sofi::publication::Signed<TraderPrecommitBody>,
+            TraderPrecommitBody,
             SettlementPreimage,
         ),
         &'static str,
@@ -530,7 +556,7 @@ async fn pending_objects(
         Resolved::Unavailable => return Ok(Err("precommit")),
         Resolved::None => return Err(refuse("the pending fulfillment's P is not Stored")),
     };
-    let preimage = match fetch_preimage(set, precommit.body.external_commitment()).await? {
+    let preimage = match fetch_preimage(set, precommit.external_commitment()).await? {
         Resolved::Kept(preimage) => preimage,
         Resolved::Unavailable => return Ok(Err("preimage")),
         Resolved::None => return Err(refuse("the pending fulfillment's P(E) is not Stored")),
@@ -559,37 +585,87 @@ pub async fn complete_pending_fulfillment(
     set: &StorageSet,
     accepted: &AcceptedGeneses,
 ) -> Result<Completion, DsmError> {
-    let (pending, fulfillment_id) = pending_fulfillment(core)?;
-    let position = pending.economic_position;
+    let (position, fulfillment_id, standing) = pending_fenced(core)?;
     let not_taken = |why: NotTaken| Ok(Completion::NotTaken { position, why });
     let (fulfillment, precommit, preimage) = match pending_objects(set, &fulfillment_id).await? {
         Ok(objects) => objects,
         Err(what) => return not_taken(NotTaken::Unavailable(what)),
     };
-    let own = own_closure_objects(set, &precommit.body, &preimage).await?;
+    let own = own_closure_objects(set, &precommit, &preimage).await?;
     let request = FulfillRequest {
-        precommit: &precommit.body,
-        precommit_signature: &precommit.signature,
+        precommit: &precommit,
         preimage: &preimage,
         fulfillment: &fulfillment.body,
         fulfillment_signature: &fulfillment.signature,
         own_objects: &own,
     };
+    let ctx = standing.context(set, accepted)?;
+    let evidence = match ctx
+        .verifier()
+        .acquire_conformance_evidence(&install_request(&request).objects())
+        .map_err(verifier_error)?
+    {
+        Acquired::Complete(evidence) => evidence,
+        Acquired::Exhausted(missing) => return not_taken(NotTaken::Evidence(missing)),
+    };
+    write_pair_and_exercise(&ctx, set, &request, &evidence, position, fulfillment_id).await
+}
+
+/// Stages 7 and 8 for the position this device just advanced, from what it
+/// holds in hand: the objects it published and the evidence their
+/// conformance was decided on before `F` was published. Nothing of them is
+/// read again. `request` must be the pending position's own fulfillment.
+pub(crate) async fn complete_fulfillment(
+    core: &CoreSDK,
+    set: &StorageSet,
+    accepted: &AcceptedGeneses,
+    request: &FulfillRequest<'_>,
+    evidence: &dsm::sofi::conformance::ConformanceEvidence,
+) -> Result<Completion, DsmError> {
+    let (position, fulfillment_id, standing) = pending_fenced(core)?;
+    if derive::fulfillment_id(request.fulfillment) != fulfillment_id {
+        return Err(refuse(
+            "the fulfillment in hand is not the pending position's",
+        ));
+    }
+    let ctx = standing.context(set, accepted)?;
+    write_pair_and_exercise(&ctx, set, request, evidence, position, fulfillment_id).await
+}
+
+/// The pending position, its fulfillment and this device's standing as its
+/// verifier, behind THE FENCE: the pending position stands on the root its
+/// resolved predecessor selected, or it is not finished.
+fn pending_fenced(core: &CoreSDK) -> Result<(u64, D32, OwnStanding), DsmError> {
+    let (pending, fulfillment_id) = pending_fulfillment(core)?;
     let admitted = economic_lineage::get_admitted()
         .map_err(|e| storage("load admitted", e))?
         .ok_or_else(|| refuse("no admitted predecessor for the pending position"))?;
-    // THE FENCE, again on the path that finishes the descendant at q: the
-    // pending position stands on the root its resolved predecessor selected,
-    // or it is not finished.
     descendant_fence(admitted.predecessor_claim(), &pending.pre_economic_root)
         .map_err(|e| refuse(e.to_string()))?;
-    let standing = OwnStanding::of(core, admitted)?;
-    let ctx = standing.context(set, accepted)?;
-    let installed = match install_pair(&ctx, set, &request).await? {
+    Ok((
+        pending.economic_position,
+        fulfillment_id,
+        OwnStanding::of(core, admitted)?,
+    ))
+}
+
+/// The install and the exercise over `evidence`, the evidence `F`'s
+/// conformance is decided on: the install decides it, and the exercise
+/// carries it.
+async fn write_pair_and_exercise(
+    ctx: &VerifierContext<'_>,
+    set: &StorageSet,
+    request: &FulfillRequest<'_>,
+    evidence: &dsm::sofi::conformance::ConformanceEvidence,
+    position: u64,
+    fulfillment_id: D32,
+) -> Result<Completion, DsmError> {
+    let not_taken = |why: NotTaken| Ok(Completion::NotTaken { position, why });
+    let installed = match install_pair(ctx, set, request, evidence).await? {
         Ok(installed) => installed,
         Err(why) => return not_taken(why),
     };
-    let exercise = match exercise_legs(&ctx, set, &request, &installed.resolution_claim).await? {
+    let exercise = match exercise_legs(ctx, set, request, evidence).await? {
         Ok(exercise) => exercise,
         Err(why) => return not_taken(why),
     };
@@ -683,6 +759,48 @@ fn short_id(id: &D32) -> String {
     crate::util::text_id::encode_base32_crockford(&id[..5])
 }
 
+/// The cells this device's pending position at `q` settles on, read ahead
+/// of the verification that asks for each in turn: the pair at
+/// `K_ful(q)` and `K_root(q)`, and every leg's successor key the fulfillment
+/// names. Each is its own cell on its own route, and none of their reads
+/// depends on another's answer: the device prepared the fulfillment and its
+/// precommit itself, frozen against the position `built_on` it is built on
+/// and the root there, so it knows every key before it reads any. Without a
+/// prepared fulfillment the verification reads each cell when it asks.
+async fn read_position_ahead(
+    verifier: &dsm::sofi::resolve::Verifier<'_, LiveSofiReads<'_>>,
+    set: &StorageSet,
+    (built_on, q): (u64, u64),
+    parent_root: &D32,
+    (genesis, device_id): &(D32, D32),
+) -> Result<(), DsmError> {
+    let Some(attempts) = crate::sdk::sofi_flow::prepared_attempts(built_on, parent_root)? else {
+        return Ok(());
+    };
+    let pair = crate::sdk::sofi_register::position_cells(set, genesis, device_id, q, parent_root)?;
+    let mut legs = Vec::with_capacity(attempts.len());
+    for (vault_id, leg_parent, attempt) in &attempts {
+        legs.push(crate::sdk::sofi_exercise::attempt_cell(
+            set, vault_id, leg_parent, *attempt,
+        )?);
+    }
+    type Keep<'k> = &'k (dyn Fn(&dsm::route_chain::RouteEntry) -> bool + Sync);
+    let keeps_fulfillment = pair.keeps_fulfillment();
+    let keeps_root = pair.root().keeps();
+    let leg_keeps: Vec<_> = legs.iter().map(|leg| leg.keeps()).collect();
+    // The first read closes each seat's cycle over every entry the position
+    // wrote; the rest then read committed state, at once.
+    let first: [(&dsm::route_chain::RoutedCell, Keep<'_>); 1] =
+        [(pair.fulfillment(), &keeps_fulfillment)];
+    verifier.reads.read_ahead(&first).await?;
+    let mut rest: Vec<(&dsm::route_chain::RoutedCell, Keep<'_>)> =
+        vec![(pair.root().routed(), &keeps_root)];
+    for (leg, keeps) in legs.iter().zip(&leg_keeps) {
+        rest.push((leg.routed(), keeps));
+    }
+    verifier.reads.read_ahead(&rest).await
+}
+
 /// Stages 9 and 10 of §31: resolve the device's pending position from raw
 /// reads (R12) and, once it is decided, advance the validated lineage through
 /// `advance_resolved` and make it durable in the one admit transaction —
@@ -730,6 +848,14 @@ pub async fn resolve_pending_position(
     let standing = OwnStanding::of(core, admitted)?;
     let ctx = standing.context(set, accepted)?;
     let verifier = ctx.verifier();
+    read_position_ahead(
+        &verifier,
+        set,
+        (validated.economic_position(), q),
+        &validated.economic_root(),
+        &(genesis, device_id),
+    )
+    .await?;
     let registration = match verifier
         .read_registration(&genesis, &device_id, q, &validated.economic_root())
         .map_err(verifier_error)?
@@ -765,7 +891,7 @@ pub async fn resolve_pending_position(
     log::info!("[sofi settle] position {q}: its registration read");
     // Through the verifier's reads: the walks below read the same precommit,
     // and this resolution fetches it once.
-    let signed_precommit = match verifier
+    let precommit = match verifier
         .reads
         .precommit(fulfillment.body.precommit_id())
         .map_err(|e| storage("precommit", e))?
@@ -773,7 +899,6 @@ pub async fn resolve_pending_position(
         Resolved::Kept(precommit) => precommit,
         Resolved::None | Resolved::Unavailable => return not_yet(NotResolved::PrecommitNotStored),
     };
-    let precommit = signed_precommit.body.clone();
     log::info!("[sofi settle] position {q}: its precommit fetched");
 
     // The exercise, read back from the first leg's cell: the object the
@@ -805,7 +930,7 @@ pub async fn resolve_pending_position(
             // Amendment S25); the ladder then reads the key held by the
             // other, and decides as it would with the exercise in hand.
             Some(..) => match verifier
-                .rebuild_exercise(&signed_precommit, &fulfillment, &registration)
+                .rebuild_exercise(&precommit, &fulfillment)
                 .map_err(verifier_error)?
             {
                 Ok(rebuilt) => rebuilt,
@@ -923,9 +1048,24 @@ pub async fn resolve_pending_position(
             ))
         }
     }
-    // Each vault generation this position makes is this device's trade: the
-    // admit keeps its record owed in the transaction that commits it, inside
-    // the turn of the operation that answers for it (SoFi Amendment S36).
+    // Settled and realized: each of its vaults' header cells is owed a
+    // pointer to the operation, which carries the proof a reader checks it
+    // by. Owed before the position is admitted, published after; a header
+    // leader that does not answer leaves the pointer owed, and only the
+    // publication is retried.
+    if realized.is_some() {
+        for record in exercise.records() {
+            crate::storage::client_db::sofi_vault_head::owe_header(
+                &record.header().vault_id,
+                record.header().generation,
+                exercise.bytes(),
+            )
+            .map_err(|e| storage("owed header", e))?;
+        }
+    }
+    // Each vault generation this position makes is this device's trade, and
+    // its proof went out inside the exercise (SoFi Amendment S36): the admit
+    // commits inside the turn of the operation that answers for it.
     core.admit_resolved_sofi_position(
         &advanced,
         fulfillment_id,
@@ -933,31 +1073,11 @@ pub async fn resolve_pending_position(
         &leaves,
         &set.id(),
     )?;
-    // The position is committed: each vault generation it made is this
-    // device's trade, proven and published on a thread of its own (SoFi
-    // Amendment S36), never on the position's path.
-    for post in advanced.vault_generations() {
-        match verifier
-            .vault_genesis(post.vault_id())
-            .map_err(verifier_error)?
-        {
-            dsm::sofi::resolve::VaultGenesis::Accepted(vault_genesis) => {
-                crate::sdk::vault_proof_io::established(
-                    set,
-                    &vault_genesis,
-                    post,
-                    Some((genesis, device_id)),
-                )?;
-            }
-            other => {
-                return Err(storage(
-                    "vault proof",
-                    format!(
-                        "the genesis of a vault this trade advanced is not accepted: {other:?}"
-                    ),
-                ))
-            }
-        }
+    // The position is admitted: the pointers are published now. A leader
+    // that does not answer leaves its pointer owed, which is no error; an
+    // error here is this device's own store or set, after the admit.
+    if realized.is_some() {
+        crate::sdk::sofi_exercise::publish_owed_headers(set).await?;
     }
     // A realized route is the event the wallet shows: its history row, and
     // the projection of every token it moved rebuilt from the installed

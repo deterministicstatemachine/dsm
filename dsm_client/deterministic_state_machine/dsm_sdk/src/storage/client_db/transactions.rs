@@ -231,8 +231,8 @@ pub const HISTORY_STATUS_FAILED: &str = "failed";
 pub const HISTORY_FAILURE_KEY: &str = "failure";
 
 /// Mark the history row of the send `tx_id` as one that can never complete,
-/// for `why`: its debit is committed on this device and nothing was, or will
-/// be, delivered. The Send screen is answered before a send's admission is
+/// for `why`: its position was lost, so its staged step was discarded and
+/// nothing of it was, or will be, debited or delivered. The Send screen is answered before a send's admission is
 /// finished, so the row is where a send that then cannot land says so.
 pub fn record_send_cannot_complete(tx_id: &str, why: &str) -> Result<()> {
     let mut row = get_transaction(tx_id)?
@@ -264,6 +264,20 @@ pub fn update_transaction_proof_data(tx_id: &str, proof_data: &[u8]) -> Result<(
             proof_data.len()
         );
     }
+    Ok(())
+}
+
+/// [`update_transaction_proof_data`] inside the caller's transaction: the
+/// receipt of a payment finalized at its admission (DSM Amendment A45).
+pub fn update_transaction_proof_data_with_conn(
+    conn: &rusqlite::Connection,
+    tx_id: &str,
+    proof_data: &[u8],
+) -> Result<()> {
+    conn.execute(
+        "UPDATE transactions SET proof_data = ?1 WHERE tx_id = ?2 AND (proof_data IS NULL OR length(proof_data) = 0)",
+        params![proof_data, tx_id],
+    )?;
     Ok(())
 }
 

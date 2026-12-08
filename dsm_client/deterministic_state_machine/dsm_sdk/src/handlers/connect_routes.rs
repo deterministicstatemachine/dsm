@@ -116,12 +116,15 @@ impl Executed {
         }
     }
 
-    /// A payment whose debit is committed and whose delivery is not yet
-    /// done: it was made, and the sweep carries it forward.
+    /// A payment staged, or admitted and not yet delivered (DSM Amendment
+    /// A45): it was made and counts against its grant, and it is carried
+    /// forward until it is admitted and delivered.
     fn paid_undelivered(why: impl std::fmt::Display) -> Self {
         Self {
             outcome: generated::ConnectOutcome::CarriedOut,
-            reason: format!("sent; its delivery is still being carried forward: {why}"),
+            reason: format!(
+                "staged; it is carried forward until it is admitted and delivered: {why}"
+            ),
             result: None,
         }
     }

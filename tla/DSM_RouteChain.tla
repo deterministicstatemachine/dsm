@@ -3,10 +3,10 @@
 \* A6; SoFi Amendment S4; dsm/src/route_chain.rs).
 \*
 \* A cell's route is R(K) = [r0, r1, r2, r3, r4] over the committed set; r0 is
-\* the leader. A writer writes a value to the seats in route order, leader
-\* first, and every copy after the leader carries the chain built so far: the
-\* leader's arrival record and each later seat's. A seat that does not answer
-\* is passed over (a NoResponse slot); the chain continues at the next seat.
+\* the leader. A writer writes a value to the leader first, and then to the
+\* later seats in any order, all at once (SoFi Amendment S42); every copy
+\* after the leader carries the leader's arrival record and nothing else. A
+\* seat that does not answer holds nothing, and may be written again.
 \*
 \*   LeaderHeld(x) == x is the first value that reached the leader
 \*   Preserved(x)  == LeaderHeld(x) /\ at least one further valid link
@@ -96,19 +96,20 @@ WriteLeader(x) ==
     /\ last' = [last EXCEPT ![x] = 1]
     /\ UNCHANGED <<copies, lost>>
 
-\* The writer extends x's chain to route position i, past any seats that did
-\* not answer. The copy carries the leader's record, which is a valid leader
-\* link only for the first arrival; a loser's copy carries an invalid one, so
-\* it is written but counts for nothing (it is not a FurtherLink of a valid
-\* chain unless the mutation counts it).
+\* The writer puts x's copy at later route position i, in any order once the
+\* leader holds x (SoFi Amendment S42). The copy carries the leader's
+\* record, which is a valid leader link only for the first arrival; a
+\* loser's copy carries an invalid one, so it is written but counts for
+\* nothing (it is not a FurtherLink of a valid chain unless the mutation
+\* counts it). `last` keeps the highest position written.
 Extend(x, i) ==
     /\ last[x] >= 1
-    /\ i > last[x]
+    /\ x \notin copies[i]
     /\ i \in 2..5
     /\ Route[i] \notin lost
     /\ (LeaderLink(x) \/ Mutation = "CountWithoutLeader")
     /\ copies' = [copies EXCEPT ![i] = @ \cup {x}]
-    /\ last' = [last EXCEPT ![x] = i]
+    /\ last' = [last EXCEPT ![x] = IF i > @ THEN i ELSE @]
     /\ UNCHANGED <<arrivals, lost>>
 
 \* A seat is lost (at most two, the loss bound of §12.6).
