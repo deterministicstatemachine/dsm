@@ -174,7 +174,7 @@ base64 = "0.22" # Google's push endpoints, served by the tests, read the certifi
 dsm_sdk = { path = ".", features = ["test-utils"] }
 # Parses the JNI sources for the structural test that every export runs its
 # work inside the unwind guard (the exports compile only for Android).
-syn = { version = "2", features = ["full", "visit"] }
+syn = { version = "3", features = ["full", "visit"] }
 # The software TROPIC01's resident key in the host test appliance
 # (`test_support::appliance`): the chip signs sigma^chip with Ed25519, which the
 # receiver verifies through `dsm::crypto::classical_verify`. Tests only.
