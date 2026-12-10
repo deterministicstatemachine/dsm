@@ -7,9 +7,14 @@ use primitives::field::F128;
 use std::collections::BTreeMap;
 use vault_step::econ::vector_fields;
 use vault_step::econ_final::{Reading, vector_reading};
-use vault_step::econ_final_program::{hints, program, statement, witness as witness_of};
+use vault_step::econ::{debit_step, vector_steps};
+use vault_step::econ_final_program::{Slot, carry, hints, program, slot, statement, witness as witness_of};
+use vault_step::econ_program::debit_statement;
+use vault_step::reference::{D32, h};
 use vault_step::program::Witness;
 
+const STEPS: &[u8] =
+    include_bytes!("../../../../../dsm_client/deterministic_state_machine/dsm/tests/vectors/economic_debit_step.bin");
 const VECTOR: &[u8] =
     include_bytes!("../../../../../dsm_client/deterministic_state_machine/dsm/tests/vectors/economic_root_cell_final.bin");
 
@@ -25,11 +30,64 @@ fn with(witness: &Witness, stream: &str, entry: usize, change: impl Fn(&mut Vec<
     w
 }
 
+/// The step slot a node states for Core's transfer at `q` (2 or 3): the step program's fields. The parent carry's
+/// four (claim and proof before, anchors, parent) are stand-in digests: the merge copies them and checks none.
+fn step_at(q: &str) -> Slot {
+    let fields = vector_fields(STEPS).expect("the step vector's fields");
+    let steps = vector_steps(&fields).expect("the vector's two steps");
+    let i = steps.iter().position(|s| format!("q{}", s.position_prev + 1) == q).expect("a step at q");
+    let step = debit_step(&steps[i]).expect("Core's step");
+    let (prev, root_prev) = (steps[i].position_prev, steps[i].root_prev);
+    let parent = |what: &str| h(b"test/parent-carry", &[what.as_bytes(), q.as_bytes()]);
+    let digests: [D32; 16] = [
+        step.claim.storage_set_id,
+        step.claim.genesis,
+        step.claim.device,
+        root_prev,
+        step.witness.root,
+        parent("claim"),
+        parent("proof"),
+        step.successor.operation_digest,
+        step.manifest.witness_addr,
+        parent("anchors"),
+        step.manifest.addr,
+        step.manifest.authority_position,
+        parent("digest"),
+        [0; 32],
+        [0; 32],
+        debit_statement(&step, prev, &root_prev),
+    ];
+    slot(2, prev + 1, &digests)
+}
+
+/// A stand-in for the statement digest the node rebuilt for the step child.
+fn step_digest(q: &str) -> D32 {
+    h(b"test/step-digest", &[q.as_bytes()])
+}
+
+fn merged(q: &str, pair: [usize; 2]) -> (Reading, Slot, Witness, [F128; 2]) {
+    let r = at(q, pair);
+    let step = step_at(q);
+    let (w, public) = hints(&r, &step, &step_digest(q));
+    (r, step, w, public)
+}
+
 #[test]
-fn the_finality_program_proves_cores_final_reading() {
+fn the_carry_names_the_step_the_claim_and_its_finality() {
+    let (r, step, _, _) = merged("q2", [1, 2]);
+    let fin = vault_step::econ_final::reading(&r).expect("Final");
+    let c = carry(&step, &step_digest("q2"), &fin);
+    assert_eq!(c[0], F128::from(3u128));
+    assert_eq!(c[1..20], step[1..20]);
+    assert_eq!(c[22..28], step[22..28]);
+    assert_eq!(c[30..32], vault_step::program::cells(&fin.claim.entry_digest));
+}
+
+#[test]
+fn the_merge_proves_a_carry_from_cores_final_reading() {
     let p = program();
     for (q, pair) in [("q2", [1, 2]), ("q3", [2, 4])] {
-        let (witness, public) = hints(&at(q, pair));
+        let (_, _, witness, public) = merged(q, pair);
         let t = std::time::Instant::now();
         let (proof, stats) = match prove(&p, &witness, public, 1) {
             Ok(x) => x,
@@ -39,7 +97,7 @@ fn the_finality_program_proves_cores_final_reading() {
         let t = std::time::Instant::now();
         verify(&p, &public, &proof).expect("verifies");
         eprintln!(
-            "ECON-FINAL {q} cycles={} prove_ms={prove_ms:.0} verify_ms={:.1} rows={:?} code={} memory={}",
+            "ECON-MERGE {q} cycles={} prove_ms={prove_ms:.0} verify_ms={:.1} rows={:?} code={} memory={}",
             stats.cycles,
             t.elapsed().as_secs_f64() * 1e3,
             stats.table_heights,
@@ -50,18 +108,30 @@ fn the_finality_program_proves_cores_final_reading() {
 }
 
 #[test]
-fn the_finality_program_refuses_what_core_does_not_read_final() {
+fn the_merge_refuses_what_core_does_not_read_final_or_the_step_does_not_name() {
     let p = program();
-    let r = at("q2", [1, 2]);
-    let (witness, public) = hints(&r);
-    // The controlled fork: Core's Final evidence for position 2's claim, read as the successor of another parent
-    // root, with every hint an honest prover gives for that root. Its route puts other members at the seats, so the
-    // run states ByteCommits that are not the ones Core read: it cannot prove the statement naming them.
-    let mut fork = r.clone();
-    fork.parent_root = at("q3", [1, 2]).parent_root;
-    let real = vault_step::econ_final::reading(&r).expect("Core reads position 2 Final");
-    let expected = statement(&real.set_id, &fork.parent_root, &real.claim_id, &real.anchors);
-    refused(&p, "a reading under another parent's route", &witness_of(&fork), expected);
+    let (r, step, witness, public) = merged("q2", [1, 2]);
+    let fin = vault_step::econ_final::reading(&r).expect("Final");
+    let digest = step_digest("q2");
+    // The controlled fork: Core's Final evidence for position 2's claim, merged with a step from another parent
+    // root (every other field the same), with every hint an honest prover gives. That root's route puts other
+    // members at the seats, so the run cannot state the ByteCommits Core read: no carry naming them.
+    let mut fork = step;
+    let other = at("q3", [1, 2]).parent_root;
+    fork[8..10].copy_from_slice(&vault_step::program::cells(&other));
+    let mut forked_reading = r.clone();
+    forked_reading.parent_root = other;
+    refused(&p, "a step from another parent root", &witness_of(&forked_reading, &fork, &digest), statement(&carry(&fork, &digest, &fin)));
+    // A step offered as what the claim names: another root after, manifest, position, register, device, genesis.
+    for (what, at) in [("root", 10), ("manifest", 22), ("position", 1), ("network", 2), ("device", 6), ("genesis", 4)] {
+        let mut other = step;
+        other[at] = other[at] + F128::new(1, 0);
+        let w = with(&witness, "ef_step", 0, |e| e[at] = other[at]);
+        refused(&p, &format!("a step naming another {what} than the claim"), &w, statement(&carry(&other, &digest, &fin)));
+    }
+    // A carry offered as the step.
+    let w = with(&witness, "ef_step", 0, |e| e[0] = F128::from(3u128));
+    refused(&p, "a carry offered as the step", &w, public);
     // A claim byte the hashes read as a whole cell.
     let w = with(&witness, "ef_words", 0, |e| e[1000] = e[1000] + F128::new(1, 0));
     refused(&p, "a changed signature word", &w, public);

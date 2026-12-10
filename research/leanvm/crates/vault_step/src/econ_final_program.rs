@@ -10,6 +10,12 @@ use std::collections::BTreeMap;
 
 pub const SOURCE: &str = include_str!("../../../guests/econ_final.py");
 const TAG_DEVID: &[u8] = b"DSM/devid";
+/// What a carry still owes: the step's owed statement, and the claimant's signature of the claim's signing digest
+/// under the claim's key. A research tag of this build.
+pub const TAG_OWED: &[u8] = b"DSM/economic-proof/carry-owed/v1";
+/// The cells of an economic statement (the node's slot): the mark, the position, sixteen digests of two cells.
+pub const SLOT_CELLS: usize = 34;
+pub type Slot = [F128; SLOT_CELLS];
 const TAG_RUN_INIT: &[u8] = b"DSM/storage/cell-run-init/v1";
 /// The claim's length the program is written for: a single-root claim with a SPHINCS+-256f signature.
 pub const CLAIM_BYTES: usize = 50_137;
@@ -64,6 +70,8 @@ pub fn placeholders() -> BTreeMap<String, String> {
         ("EF_TAG_DEVID_PLACEHOLDER", list(tagged(TAG_DEVID))),
         ("EF_TAG_RUN_INIT_PLACEHOLDER", list(tagged(TAG_RUN_INIT))),
         ("EF_TAG_ANCHORS_PLACEHOLDER", list(tagged(TAG_ANCHORS))),
+        ("EF_TAG_SIGN_PLACEHOLDER", list(tagged(crate::econ::TAG_ROOT_CLAIM_SIGN))),
+        ("EF_TAG_OWED_PLACEHOLDER", list(tagged(TAG_OWED))),
         ("EF_ROUTE_PLACEHOLDER", list(route)),
     ] {
         p.insert(k.to_string(), v);
@@ -76,13 +84,54 @@ pub fn program() -> Program {
     Program::from(zkdsl_compiler::compile(&ast))
 }
 
-/// The statement: BLAKE3(set id || parent root || claim id || anchors).
-pub fn statement(set_id: &D32, parent_root: &D32, claim_id: &D32, anchors: &D32) -> [F128; 2] {
-    let mut h = blake3::Hasher::new();
-    for v in [set_id, parent_root, claim_id, anchors] {
-        h.update(v);
+/// The position as the node's statement holds it: its sixteen hex digits, the k-th times g^(4k).
+pub fn position_cell(position: u64) -> F128 {
+    (0..16).fold(F128::new(0, 0), |acc, k| {
+        acc + F128::from(u128::from((position >> (4 * k)) & 15)) * gp(4 * k)
+    })
+}
+
+/// A slot's cells: the mark, the position, then the sixteen digests in the node's order (network, genesis, device,
+/// root before, root, claim before, proof before, operation, witness, anchors, manifest, authority, parent, proof,
+/// claim, owed).
+pub fn slot(mark: u8, position: u64, digests: &[D32; 16]) -> Slot {
+    let mut out = [F128::new(0, 0); SLOT_CELLS];
+    out[0] = F128::from(u128::from(mark));
+    out[1] = position_cell(position);
+    for (i, d) in digests.iter().enumerate() {
+        out[2 + 2 * i..4 + 2 * i].copy_from_slice(&cells(d));
     }
-    cells(h.finalize().as_bytes())
+    out
+}
+
+fn cell_bytes(c: F128) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    b[..8].copy_from_slice(&c.c0.to_le_bytes());
+    b[8..].copy_from_slice(&c.c1.to_le_bytes());
+    b
+}
+
+fn digest_at(s: &Slot, at: usize) -> D32 {
+    [cell_bytes(s[at]), cell_bytes(s[at + 1])].concat().try_into().expect("32 bytes")
+}
+
+/// The carry the merge makes of a step slot whose statement digest is `step_digest`, with the claim Final at its
+/// cell: kind 3, the step's fields, the anchors, the step's digest as its proof, the claim id, and what stays owed.
+pub fn carry(step: &Slot, step_digest: &D32, fin: &econ_final::Finality) -> Slot {
+    let owed = crate::reference::h(TAG_OWED, &[&digest_at(step, 32), &fin.claim.sign_digest, &fin.claim.key]);
+    let mut out = *step;
+    out[0] = F128::from(3u128);
+    out[20..22].copy_from_slice(&cells(&fin.anchors));
+    out[28..30].copy_from_slice(&cells(step_digest));
+    out[30..32].copy_from_slice(&cells(&fin.claim_id));
+    out[32..34].copy_from_slice(&cells(&owed));
+    out
+}
+
+/// The standalone program's statement: BLAKE3 of the carry's 34 cells.
+pub fn statement(carry: &Slot) -> [F128; 2] {
+    let bytes: Vec<u8> = carry.iter().flat_map(|c| cell_bytes(*c)).collect();
+    cells(blake3::hash(&bytes).as_bytes())
 }
 
 /// The streams the program pops, each in the order it pops them.
@@ -134,17 +183,22 @@ fn siblings(s: &mut Streams, siblings: &[D32]) {
     }
 }
 
-/// The hints for a reading Core reads Final, and the statement it proves (the reference decides both).
-pub fn hints(r: &Reading) -> (Witness, [F128; 2]) {
+/// The hints for merging `step` (statement digest `step_digest`) with a reading Core reads Final, and the carry's
+/// statement (the reference decides both). The step's root before is the reading's parent root.
+pub fn hints(r: &Reading, step: &Slot, step_digest: &D32) -> (Witness, [F128; 2]) {
     let fin = econ_final::reading(r).expect("a reading Core reads Final");
-    (witness(r), statement(&fin.set_id, &r.parent_root, &fin.claim_id, &fin.anchors))
+    assert_eq!(digest_at(step, 8), r.parent_root, "the step's root before is the reading's parent root");
+    (witness(r, step, step_digest), statement(&carry(step, step_digest, &fin)))
 }
 
 /// The hint streams an honest prover gives for a reading, whether or not Core reads it Final.
-pub fn witness(r: &Reading) -> Witness {
+pub fn witness(r: &Reading, step: &Slot, step_digest: &D32) -> Witness {
     assert_eq!(r.claim.len(), CLAIM_BYTES, "the claim length the program is written for");
     assert!(r.members.iter().all(|(id, _)| id.len() == MEMBER_LEN), "the member length the program is written for");
     let mut s = Streams::default();
+    s.push("ef_step", step.to_vec());
+    s.push("ef_step_digest", cells(step_digest).to_vec());
+    let parent_root = digest_at(step, 8);
     for (id, inc) in &r.members {
         s.one("ef_member", part(id));
         s.push("ef_incarnation", cells(inc).to_vec());
@@ -152,9 +206,8 @@ pub fn witness(r: &Reading) -> Witness {
     for c in r.claim[..PREFIX].chunks(16) {
         s.one("ef_bytes", part(c));
     }
-    s.push("ef_parent_root", cells(&r.parent_root).to_vec());
     // The draws: each is g^j and g^t with the sum (bounds 5, 3) or last byte (4, 2) = t (i + 1) + j.
-    let seed = econ_final::position_seed(&r.genesis, &r.device, r.position, &r.parent_root);
+    let seed = econ_final::position_seed(&r.genesis, &r.device, r.position, &parent_root);
     for i in (1..ROUTE_LEN as u64).rev() {
         let out = crate::reference::h(TAG_FY_PRF, &[&seed, &(i as u32).to_be_bytes(), &0u32.to_be_bytes()]);
         let sum: u64 = out[..8].iter().map(|&b| u64::from(b)).sum();
