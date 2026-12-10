@@ -54,10 +54,13 @@ mod statement;
 #[cfg(test)]
 mod tests;
 
-pub use claims::{AggregateClaims, LeanSphincsClaim, LeanXmssClaim, OutputClaims, VAULT_SLOTS, VaultChain};
+pub use claims::{
+    AggregateClaims, EconomicChain, EconomicClaims, GuestVersion, LeanSphincsClaim, LeanXmssClaim, OutputClaims,
+    VAULT_SLOTS, VaultChain,
+};
 pub use error::AggregateError;
-pub use guest::unified_guest;
-pub use node::{VaultStep, aggregate, aggregate_with_vault};
+pub use guest::{guest_of, unified_guest};
+pub use node::{VaultStep, aggregate, aggregate_economic, aggregate_with_vault};
 pub use proof::AggregateProof;
 
 /// The maximum number of child proofs one [`aggregate`] call can take.

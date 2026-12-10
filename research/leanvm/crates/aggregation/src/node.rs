@@ -9,13 +9,16 @@ use super::deferred::{
     bytecode_sums,
 };
 use super::error::AggregateError;
-use super::guest::{fs_seed, unified_guest};
+use super::guest::{fs_seed, guest_of};
 #[cfg(test)]
 use super::hints::FORGE;
 use super::hints::{Hints, lean_sphincs_hints, lean_xmss_hints};
 use super::proof::{AggregateProof, is_sorted};
-use super::statement::{lean_sphincs_claim_cells, lean_xmss_claim_cells, list_split, statement_digest, vault_cells};
-use super::{AggregateClaims, MAX_LOG_INV_RATE, MAX_RECURSIONS, MIN_LOG_INV_RATE, OutputClaims};
+use super::statement::{lean_sphincs_claim_cells, lean_xmss_claim_cells, list_split, slot_cells, statement_digest};
+use super::{
+    AggregateClaims, EconomicChain, EconomicClaims, GuestVersion, MAX_LOG_INV_RATE, MAX_RECURSIONS, MIN_LOG_INV_RATE,
+    OutputClaims,
+};
 use fiat_shamir_prover::merkle::hash_to_scalars;
 use isa::{Prover, Stats};
 use lean_da::CELLS_PER_ROW;
@@ -76,13 +79,82 @@ pub struct VaultStep {
 /// publishes one chain a step, in the steps' order.
 pub fn aggregate_with_vault<P: Prover>(
     children: &[(AggregateClaims, AggregateProof)],
+    raw_lean_xmss: Vec<(LeanXmssPublicKey, lean_xmss::Message, LeanXmssSignature)>,
+    raw_lean_sphincs: Vec<(LeanSphincsPublicKey, lean_sphincs::Message, LeanSphincsSignature)>,
+    blobs: Option<&lean_da::BlobMatrix>,
+    output: OutputClaims,
+    log_inv_rate: usize,
+    vault: &[VaultStep],
+) -> Result<(AggregateClaims, AggregateProof, Stats), AggregateError> {
+    let economic = vec![None; children.len()];
+    let (claims, proof, stats) = aggregate_node::<P>(
+        GuestVersion::V1,
+        children,
+        &economic,
+        raw_lean_xmss,
+        raw_lean_sphincs,
+        blobs,
+        output,
+        log_inv_rate,
+        vault,
+    )?;
+    Ok((claims.claims, proof, stats))
+}
+
+/// Research build: [`aggregate_with_vault`] on the second program, whose statement carries one economic chain after
+/// its vault chains. Its children are proofs of the second program, each with its claims.
+///
+/// No step program fills the economic slot yet: every node this makes states no economic chain, whatever its
+/// children state.
+pub fn aggregate_economic<P: Prover>(
+    children: &[(EconomicClaims, AggregateProof)],
+    raw_lean_xmss: Vec<(LeanXmssPublicKey, lean_xmss::Message, LeanXmssSignature)>,
+    raw_lean_sphincs: Vec<(LeanSphincsPublicKey, lean_sphincs::Message, LeanSphincsSignature)>,
+    blobs: Option<&lean_da::BlobMatrix>,
+    output: OutputClaims,
+    log_inv_rate: usize,
+    vault: &[VaultStep],
+) -> Result<(EconomicClaims, AggregateProof, Stats), AggregateError> {
+    let (first, economic): (Vec<_>, Vec<_>) = children
+        .iter()
+        .map(|(claims, proof)| ((claims.claims.clone(), proof.clone()), claims.economic))
+        .unzip();
+    aggregate_node::<P>(
+        GuestVersion::V2,
+        &first,
+        &economic,
+        raw_lean_xmss,
+        raw_lean_sphincs,
+        blobs,
+        output,
+        log_inv_rate,
+        vault,
+    )
+}
+
+/// One node of the program of `version`. `child_economic` is each child's economic chain, in the children's order:
+/// none of them under the first program, whose statement has no cell for one.
+#[allow(clippy::too_many_arguments)]
+fn aggregate_node<P: Prover>(
+    version: GuestVersion,
+    children: &[(AggregateClaims, AggregateProof)],
+    child_economic: &[Option<EconomicChain>],
     mut raw_lean_xmss: Vec<(LeanXmssPublicKey, lean_xmss::Message, LeanXmssSignature)>,
     mut raw_lean_sphincs: Vec<(LeanSphincsPublicKey, lean_sphincs::Message, LeanSphincsSignature)>,
     blobs: Option<&lean_da::BlobMatrix>,
     output: OutputClaims,
     log_inv_rate: usize,
     vault: &[VaultStep],
-) -> Result<(AggregateClaims, AggregateProof, Stats), AggregateError> {
+) -> Result<(EconomicClaims, AggregateProof, Stats), AggregateError> {
+    assert_eq!(children.len(), child_economic.len());
+    // A proof decoded for the other program carries that program's point.
+    if children
+        .iter()
+        .any(|(_, proof)| proof.bytecode_point.len() != super::deferred::bytecode_vars(version))
+    {
+        return Err(AggregateError::InvalidChild);
+    }
+    assert!(version == GuestVersion::V2 || child_economic.iter().all(Option::is_none));
     // Two proofs at once would share the pool and hold both proofs' memory.
     static PROVING: Mutex<()> = Mutex::new(());
     let _proving = PROVING.lock().unwrap_or_else(PoisonError::into_inner);
@@ -144,7 +216,7 @@ pub fn aggregate_with_vault<P: Prover>(
     // builds the guest's witness from, and fails only on a proof it cannot walk.
     let _span = tracing::info_span!("Replay children").entered();
     let carried_points: Vec<Vec<F128>> = children.iter().map(|(_, proof)| proof.bytecode_point.clone()).collect();
-    let carried_sums = bytecode_sums::<P>(&carried_points);
+    let carried_sums = bytecode_sums::<P>(version, &carried_points);
     let carried_matrix: Vec<DeferredMatrixClaim> = P::map_collect(children.len(), |i| {
         DeferredMatrixClaim::recompute(children[i].1.matrix_point.clone())
     });
@@ -160,12 +232,13 @@ pub fn aggregate_with_vault<P: Prover>(
     let public_inputs: Vec<[F128; 2]> = children
         .iter()
         .zip(&carried)
-        .map(|((claims, _), defer)| statement_digest(claims, defer))
+        .zip(child_economic)
+        .map(|(((claims, _), defer), economic)| statement_digest(version, claims, economic.as_ref(), defer))
         .collect();
     // One single-threaded replay per worker: nothing inside dispatches.
     let summaries = P::map_collect(children.len(), |i| {
         let pi = public_input_bytes(&public_inputs[i]);
-        verifier::replay_unchecked(unified_guest().bytecode(), &pi, &children[i].1.proof)
+        verifier::replay_unchecked(guest_of(version).bytecode(), &pi, &children[i].1.proof)
     });
     let summaries: Vec<verifier::Summary> = summaries
         .into_iter()
@@ -188,7 +261,7 @@ pub fn aggregate_with_vault<P: Prover>(
             count(usize::from(blobs.is_some())),
         ],
     );
-    hints.push("fs_seed", fs_seed().to_vec());
+    hints.push("fs_seed", fs_seed(version).to_vec());
     // Both lists in the guest's order, leanXMSS first: each one's split, its declared claims, then its duplicates.
     let lean_xmss_cells: Vec<[F128; 4]> = cover.lean_xmss.signers.iter().map(lean_xmss_claim_cells).collect();
     let lean_sphincs_cells: Vec<[F128; 4]> = cover
@@ -241,8 +314,8 @@ pub fn aggregate_with_vault<P: Prover>(
         .iter()
         .map(|summary| summary.bytecode_point.iter().copied().map(from_scalar).collect())
         .collect();
-    let fresh_sums = bytecode_sums::<P>(&fresh_points);
-    let kbc = unified_guest().prog.len().trailing_zeros() as usize;
+    let fresh_sums = bytecode_sums::<P>(version, &fresh_points);
+    let kbc = guest_of(version).prog.len().trailing_zeros() as usize;
     // Each child's witness is its own, one child per worker: nothing inside dispatches.
     let verified = P::map_collect(children.len(), |i| gen_verify(kbc, &children[i].1.proof, &summaries[i]));
     for (i, ((claims, _), verified)) in children.iter().zip(verified).enumerate() {
@@ -275,13 +348,16 @@ pub fn aggregate_with_vault<P: Prover>(
         hints.push("flock_matrix", vec![from_scalar(summaries[i].flock.matrix)]);
         let child_da = verifier::da::digest(claims.da_commitment);
         hints.push("child_da", hash_to_scalars(&child_da).to_vec());
-        hints.push("child_vault", vault_cells(&claims.vaults));
+        hints.push(
+            "child_vault",
+            slot_cells(version, &claims.vaults, child_economic[i].as_ref()),
+        );
         hints.extend(verified?);
     }
     drop(_span);
 
     let defer = if children.is_empty() {
-        let leaf = DeferredClaim::leaf();
+        let leaf = DeferredClaim::leaf(version);
         hints.push(
             "leaf_defer",
             vec![leaf.bytecode.bytecode_value, leaf.matrix.a, leaf.matrix.b],
@@ -302,8 +378,14 @@ pub fn aggregate_with_vault<P: Prover>(
             .zip(carried_sums)
             .flat_map(|(fresh, carried)| [fresh, carried]);
         let fresh_flock: Vec<FreshFlockClaim> = summaries.iter().map(|s| FreshFlockClaim::of(&s.flock)).collect();
-        let (batch_hints, reduced) =
-            aggregate_deferred_claims::<P>(&public_inputs, &claims, sums.collect(), &fresh_flock, &carried_matrix);
+        let (batch_hints, reduced) = aggregate_deferred_claims::<P>(
+            version,
+            &public_inputs,
+            &claims,
+            sums.collect(),
+            &fresh_flock,
+            &carried_matrix,
+        );
         hints.extend(batch_hints);
         reduced
     };
@@ -347,7 +429,8 @@ pub fn aggregate_with_vault<P: Prover>(
                 .vaults
                 .iter()
                 .position(|chain| chain.vault_id == public.vault_id && chain.r_last == public.r_prev)?;
-            Some((child, slot, claims.vaults[slot], proof.commitment(claims)))
+            let commitment = proof.commitment_of(version, claims, child_economic[child].as_ref());
+            Some((child, slot, claims.vaults[slot], commitment))
         });
         #[cfg(test)]
         let prev = match super::hints::EXTENDS.take() {
@@ -355,7 +438,8 @@ pub fn aggregate_with_vault<P: Prover>(
                 let (claims, proof) = &children[child];
                 // A slot that holds no chain is zeros in the child's statement.
                 let chain = claims.vaults.get(slot).copied().unwrap_or_default();
-                Some((child, slot, chain, proof.commitment(claims)))
+                let commitment = proof.commitment_of(version, claims, child_economic[child].as_ref());
+                Some((child, slot, chain, commitment))
             }
             None => prev,
         };
@@ -394,11 +478,22 @@ pub fn aggregate_with_vault<P: Prover>(
     if let Some(forge) = FORGE.with(|forge| forge.borrow_mut().take()) {
         forge(&mut hints);
     }
-    let public_input = statement_digest(&claims, &defer).map(|x| to_scalar(&x));
-    let (proof, stats) = P::prove(unified_guest(), &hints.witness(), public_input, log_inv_rate).map_err(|error| {
-        tracing::debug!(%error, "proving failed");
-        AggregateError::ProvingFailed
-    })?;
+    // No step program fills the economic slot: the node states no economic chain.
+    let claims = EconomicClaims { claims, economic: None };
+    #[cfg(test)]
+    let stated = EconomicClaims {
+        economic: super::hints::STATES.take(),
+        ..claims.clone()
+    };
+    #[cfg(test)]
+    let claims = if stated.economic.is_some() { stated } else { claims };
+    let public_input =
+        statement_digest(version, &claims.claims, claims.economic.as_ref(), &defer).map(|x| to_scalar(&x));
+    let (proof, stats) =
+        P::prove(guest_of(version), &hints.witness(), public_input, log_inv_rate).map_err(|error| {
+            tracing::debug!(%error, "proving failed");
+            AggregateError::ProvingFailed
+        })?;
     let proof = AggregateProof {
         bytecode_point: defer.bytecode.bytecode_point,
         matrix_point: defer.matrix.point,

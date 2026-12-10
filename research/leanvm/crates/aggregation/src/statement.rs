@@ -4,6 +4,7 @@ use super::cells::{cell_bytes, count, pack_16_bytes};
 use super::deferred::DeferredClaim;
 use super::guest::fs_seed;
 use super::{AggregateClaims, LeanSphincsClaim, LeanXmssClaim};
+use claims::{EconomicChain, GuestVersion};
 use fiat_shamir_prover::merkle::hash_to_scalars;
 use primitives::field::F128;
 
@@ -60,7 +61,13 @@ pub(super) fn lean_sphincs_claim_cells((pk, message): &LeanSphincsClaim) -> [F12
 /// Fed to the guest as `STMT_HEADER`, which pins where its deferred cells start;
 /// the header cells themselves are written out again there, and only the
 /// end-to-end statement check holds the two spellings together.
-pub(super) const STATEMENT_HEADER: usize = 8 + claims::VAULT_SLOTS * VAULT_CELLS;
+pub(super) fn statement_header(version: GuestVersion) -> usize {
+    8 + claims::VAULT_SLOTS * VAULT_CELLS
+        + match version {
+            GuestVersion::V1 => 0,
+            GuestVersion::V2 => ECON_CELLS,
+        }
+}
 
 /// Research build: one vault chain's cells in the statement header. The header carries [`claims::VAULT_SLOTS`] of
 /// them after the DA digest, a slot for each step the node proves, in the steps' order, the slots past the last
@@ -80,12 +87,68 @@ pub(super) fn vault_cells(vaults: &[claims::VaultChain]) -> Vec<F128> {
     cells
 }
 
+/// Research build: the economic chain's cells in the second program's statement header, after the vault slots; zeros
+/// for none. A chain's cells: the network, the genesis and the device (two cells each, a value's little-endian
+/// limbs), the position as one cell (`vault_step.py`'s `int_limb` of its digits), 2 marking an economic chain (a
+/// vault chain's mark is 1), then two cells each for the root before, the root, the reference of the claim before,
+/// the commitment of the proof before, the operation digest, the mutation commitment, the anchors' digest, the
+/// digest of the signatures owed, the commitment and the claim this chain's head is final at, and one cell that is 1
+/// once it is final.
+pub(super) const ECON_CELLS: usize = 29;
+
+fn econ_cells(e: &EconomicChain) -> Vec<F128> {
+    use vault_step::program::cells;
+    [cells(&e.network), cells(&e.genesis), cells(&e.device)]
+        .into_iter()
+        .flatten()
+        .chain([digits_cell(e.position), F128::from(2u128)])
+        .chain(
+            [
+                &e.root_prev,
+                &e.root,
+                &e.claim_prev,
+                &e.proof_prev,
+                &e.op_digest,
+                &e.mutations,
+                &e.anchors,
+                &e.owed,
+                &e.commitment,
+                &e.claim,
+            ]
+            .into_iter()
+            .flat_map(cells),
+        )
+        .chain([F128::from(u128::from(e.is_final))])
+        .collect()
+}
+
+/// Every chain slot's cells of a statement of `version`, in the statement's order: the vault slots, then, in the
+/// second program, the economic slot. What a node is hinted of each child (`child_vault`) and hashes of itself.
+pub(super) fn slot_cells(
+    version: GuestVersion,
+    vaults: &[claims::VaultChain],
+    economic: Option<&EconomicChain>,
+) -> Vec<F128> {
+    let mut cells = vault_cells(vaults);
+    if version == GuestVersion::V2 {
+        let at = cells.len();
+        cells.extend(economic.map(econ_cells).unwrap_or_default());
+        cells.resize(at + ECON_CELLS, F128::from(0u128));
+    }
+    cells
+}
+
+/// A `u64` as the one cell `vault_step.py`'s `int_limb` makes of its sixteen hex digits.
+fn digits_cell(value: u64) -> F128 {
+    (0..16).fold(F128::from(0u128), |acc, k| {
+        let digit = (value >> (4 * k)) & 15;
+        acc + F128::from(u128::from(digit)) * F128::from(primitives::field::g_pow(4 * k))
+    })
+}
+
 fn chain_cells(v: &claims::VaultChain) -> Vec<F128> {
     use vault_step::program::cells;
-    let generation = (0..16).fold(F128::from(0u128), |acc, k| {
-        let digit = (v.generation >> (4 * k)) & 15;
-        acc + F128::from(u128::from(digit)) * F128::from(primitives::field::g_pow(4 * k))
-    });
+    let generation = digits_cell(v.generation);
     [
         cells(&v.vault_id),
         cells(&v.r_first),
@@ -129,9 +192,17 @@ fn cell_hash(cells: impl IntoIterator<Item = F128>) -> [F128; 2] {
 /// preimage from every other use of the hash here. The header cells, then the
 /// deferred cells, each hashed as its two lanes. Each claim list's digest binds its
 /// own length through the hash's padding, so the pair binds both lists whole.
-pub(super) fn statement_digest(claims: &AggregateClaims, defer: &DeferredClaim) -> [F128; 2] {
+///
+/// `economic` is the second program's economic chain; the first program's statement has no cells for one, and a
+/// chain given with it is not stated (`proof::fits` refuses it before anything is hashed).
+pub(super) fn statement_digest(
+    version: GuestVersion,
+    claims: &AggregateClaims,
+    economic: Option<&EconomicChain>,
+    defer: &DeferredClaim,
+) -> [F128; 2] {
     let header: [[F128; 2]; 4] = [
-        fs_seed(),
+        fs_seed(version),
         claim_list_digest(claims.lean_xmss.iter().map(lean_xmss_claim_cells)),
         claim_list_digest(claims.lean_sphincs.iter().map(lean_sphincs_claim_cells)),
         hash_to_scalars(&verifier::da::digest(claims.da_commitment)),
@@ -140,7 +211,7 @@ pub(super) fn statement_digest(claims: &AggregateClaims, defer: &DeferredClaim) 
         header
             .into_iter()
             .flatten()
-            .chain(vault_cells(&claims.vaults))
+            .chain(slot_cells(version, &claims.vaults, economic))
             .chain(defer.cells()),
     )
 }

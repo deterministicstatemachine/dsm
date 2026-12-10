@@ -1,9 +1,9 @@
 //! The aggregate, its wire format and its native verification.
 
 use super::deferred::{DeferredClaim, MATRIX_VARS, bytecode_vars};
-use super::guest::unified_guest;
+use super::guest::guest_of;
 use super::statement::{digest_bytes, statement_digest};
-use claims::AggregateClaims;
+use claims::{AggregateClaims, EconomicChain, EconomicClaims, GuestVersion};
 use lean_vm_core::cpu::public_input_bytes;
 use primitives::field::F128;
 
@@ -57,11 +57,17 @@ impl AggregateProof {
 
     /// Decode a proof, `None` if the bytes are not one. This does not verify: call [`Self::verify`].
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        Self::from_bytes_of(GuestVersion::V1, bytes)
+    }
+
+    /// [`Self::from_bytes`], for a proof of the program of `version`: the two programs' deferred points differ in
+    /// length when their bytecodes differ in size.
+    pub fn from_bytes_of(version: GuestVersion, bytes: &[u8]) -> Option<Self> {
         let (mut bytecode_point, proof) = decode(bytes)?;
-        if bytecode_point.len() != bytecode_vars() + MATRIX_VARS {
+        if bytecode_point.len() != bytecode_vars(version) + MATRIX_VARS {
             return None;
         }
-        let matrix_point = bytecode_point.split_off(bytecode_vars());
+        let matrix_point = bytecode_point.split_off(bytecode_vars(version));
         let proof = verifier::Proof::from_bytes(proof)?;
         Some(Self {
             bytecode_point,
@@ -75,20 +81,53 @@ impl AggregateProof {
     /// chain's `parent` ([`claims::VaultChain`]), computed there from the same two inputs. Of claims this proof
     /// verifies against ([`Self::verify`]): the commitment of any other claims is of no proof.
     pub fn commitment(&self, claims: &AggregateClaims) -> [u8; 32] {
-        let defer = DeferredClaim::recompute(self.bytecode_point.clone(), self.matrix_point.clone());
-        digest_bytes(&statement_digest(claims, &defer))
+        self.commitment_of(GuestVersion::V1, claims, None)
+    }
+
+    /// [`Self::commitment`], of a proof of the second program with its claims.
+    pub fn commitment_economic(&self, claims: &EconomicClaims) -> [u8; 32] {
+        self.commitment_of(GuestVersion::V2, &claims.claims, claims.economic.as_ref())
+    }
+
+    pub(super) fn commitment_of(
+        &self,
+        version: GuestVersion,
+        claims: &AggregateClaims,
+        economic: Option<&EconomicChain>,
+    ) -> [u8; 32] {
+        let defer = DeferredClaim::recompute(version, self.bytecode_point.clone(), self.matrix_point.clone());
+        digest_bytes(&statement_digest(version, claims, economic, &defer))
     }
 
     /// Whether this proves `claims`: the lists are sorted, the vault chains fit the statement, the deferred claim
     /// holds, and the stark proof is valid.
     pub fn verify(&self, claims: &AggregateClaims) -> bool {
-        // The cheap check first: the rest evaluates the bytecode at a point the sender chose.
-        if !is_sorted(claims) {
+        self.verify_of(GuestVersion::V1, claims, None)
+    }
+
+    /// Whether this is a proof of the second program that proves `claims`, their economic chain included. A proof of
+    /// the first program proves none of them, and [`Self::verify`] is false of every proof of the second.
+    pub fn verify_economic(&self, claims: &EconomicClaims) -> bool {
+        self.verify_of(GuestVersion::V2, &claims.claims, claims.economic.as_ref())
+    }
+
+    pub(super) fn verify_of(
+        &self,
+        version: GuestVersion,
+        claims: &AggregateClaims,
+        economic: Option<&EconomicChain>,
+    ) -> bool {
+        // The cheap checks first: the rest evaluates the bytecode at a point the sender chose. A proof decoded for
+        // one program has that program's point, and the other's statement has no cell for an economic chain.
+        if !is_sorted(claims)
+            || (version == GuestVersion::V1 && economic.is_some())
+            || self.bytecode_point.len() != bytecode_vars(version)
+        {
             return false;
         }
-        let defer = DeferredClaim::recompute(self.bytecode_point.clone(), self.matrix_point.clone());
-        let pi = statement_digest(claims, &defer);
-        let verdict = verifier::verify_execution(unified_guest().bytecode(), &public_input_bytes(&pi), &self.proof);
+        let defer = DeferredClaim::recompute(version, self.bytecode_point.clone(), self.matrix_point.clone());
+        let pi = statement_digest(version, claims, economic, &defer);
+        let verdict = verifier::verify_execution(guest_of(version).bytecode(), &public_input_bytes(&pi), &self.proof);
         if let Err(error) = &verdict {
             tracing::debug!(%error, "the proof does not verify");
         }

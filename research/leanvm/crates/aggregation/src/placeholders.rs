@@ -8,8 +8,9 @@ use super::child::{
 use super::claim_pool::{ClaimSite, claim_pool, coord_difference, coord_kind, coord_scale, push_coord_terms};
 use super::deferred::{BATCH_LAM_GRIND_BITS, RECURSION_AGG_LABEL};
 use super::hints::{DIGIT_GROUP, LX_DIGIT_GROUP, LX_WINDOW};
-use super::statement::{BIG_GROUPS, CLAIM_GROUP, STATEMENT_HEADER};
+use super::statement::{BIG_GROUPS, CLAIM_GROUP, statement_header};
 use super::{MAX_LOG_INV_RATE, MIN_LOG_INV_RATE};
+use claims::GuestVersion;
 use fiat_shamir_prover::merkle::hash_to_scalars;
 use fiat_shamir_prover::{FiatShamirState, RATE_SCALARS, grinding_bits};
 use lean_da::{CELLS_PER_ROW, DA_MAX_ROWS, LOG_BLOB_SYMBOLS, LOG_CELL_SYMBOLS, LOG_CODEWORD_SYMBOLS};
@@ -192,13 +193,13 @@ fn poly_factors(mut p: u64) -> Vec<u64> {
 
 /// The recursion program's placeholder map depends on table structure and bytecode
 /// size, so one compiled guest serves every proof layout.
-pub(super) fn placeholder_map(kbc: usize) -> BTreeMap<String, String> {
+pub(super) fn placeholder_map(version: GuestVersion, kbc: usize) -> BTreeMap<String, String> {
     // Only block and coordinate structure is used here; stand-in sizes let us derive it before the guest's
     // bytecode exists.
     let layout = layout_of(kbc, 20, [1 << 10; N_TABLES]);
     let sides = [layout.push, layout.pull, layout.count];
     let mut ph = Placeholders::default();
-    constants(&mut ph);
+    constants(&mut ph, version);
     let (pool, coord_claims) = claim_pool(&sides, kbc);
     bus_placeholders(&mut ph, &sides, kbc, &coord_claims);
     claim_placeholders(&mut ph, &pool, kbc);
@@ -224,7 +225,7 @@ pub(super) fn placeholder_map(kbc: usize) -> BTreeMap<String, String> {
 /// The placeholders that do not depend on the bytecode: copies of the protocol's, the schemes' and this crate's
 /// constants, and the grinds, each `grinding_bits` of its challenge's numerator as the prover takes it (zero bits is
 /// no nonce).
-fn constants(ph: &mut Placeholders) {
+fn constants(ph: &mut Placeholders, version: GuestVersion) {
     use lean_sphincs::internals as sp;
     use lean_xmss::internals as lx;
     use verifier::N_BUS_TREES;
@@ -337,7 +338,7 @@ fn constants(ph: &mut Placeholders) {
         ("PCS_MIN_MU", &verifier::MIN_STACKED_LOG),
         ("LIG_N_RATES", &(MAX_LOG_INV_RATE - MIN_LOG_INV_RATE + 1)),
         ("LOG2_BYTECODE_COLS", &BUS_BITS),
-        ("STMT_HEADER", &STATEMENT_HEADER),
+        ("STMT_HEADER", &statement_header(version)),
         // LeanDA (`doc/leanvm` §sec:leanda).
         ("LOG_BLOB_SYMBOLS", &LOG_BLOB_SYMBOLS),
         ("LOG_CELL_SYMBOLS", &LOG_CELL_SYMBOLS),

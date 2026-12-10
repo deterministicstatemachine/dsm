@@ -92,10 +92,10 @@ fn assert_forgery_rejected(
 
 /// The guest's helpers under a `main` of their own, compiled at the bytecode size `2^kbc`.
 fn guest_snippet(main: &str, kbc: usize) -> Program {
-    let (helpers, _) = guest_source().split_once("\ndef main():").unwrap();
+    let (helpers, _) = guest_source(GuestVersion::V1).split_once("\ndef main():").unwrap();
     let source = format!("{helpers}\ndef main():\n{main}");
     Program::from(compile(
-        &parse_with_replacements(&source, &placeholder_map(kbc)).unwrap(),
+        &parse_with_replacements(&source, &placeholder_map(GuestVersion::V1, kbc)).unwrap(),
     ))
 }
 
@@ -122,7 +122,7 @@ fn the_wire_layout_is_pinned() {
 /// the size being the fixed point.
 #[test]
 fn guest_compiles_reproducibly() {
-    let (one, two) = (compile_guest(20), compile_guest(20));
+    let (one, two) = (compile_guest(GuestVersion::V1, 20), compile_guest(GuestVersion::V1, 20));
     assert_eq!(
         format!("{:?}", one.prog),
         format!("{:?}", two.prog),
@@ -130,6 +130,23 @@ fn guest_compiles_reproducibly() {
              so the compiler is reading a hash seed"
     );
 }
+
+/// The program every proof made so far was made with. A proof is checked against a statement that leads with this
+/// digest, so a change to it, by a change to the guest's source, its constants or the compiler, leaves every
+/// earlier proof unverifiable. The economic programs are added as another program beside this one; this value
+/// changes only with a change to what earlier proofs are checked against, said as such.
+#[test]
+fn the_first_program_is_the_one_earlier_proofs_were_made_with() {
+    let iv: String = unified_guest()
+        .bytecode()
+        .fiat_shamir_iv()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(iv, FIRST_PROGRAM_IV);
+}
+
+const FIRST_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";
 
 /// The guest builds a leanXMSS address as its type's cell plus `lo`,
 /// `hi · 2^32` and `step · 2^61` in the low lane, and the top layer's flag, which
@@ -289,8 +306,12 @@ fn forged_flock_hints_are_rejected() {
         );
     }
     // The child's own Flock words, as the guest reads them off its proof stream: each tampered one is refused.
-    let defer = super::deferred::DeferredClaim::recompute(child.1.bytecode_point.clone(), child.1.matrix_point.clone());
-    let pi = super::statement::statement_digest(&child.0, &defer);
+    let defer = super::deferred::DeferredClaim::recompute(
+        GuestVersion::V1,
+        child.1.bytecode_point.clone(),
+        child.1.matrix_point.clone(),
+    );
+    let pi = super::statement::statement_digest(GuestVersion::V1, &child.0, None, &defer);
     let summary = verifier::verify_execution(
         unified_guest().bytecode(),
         &lean_vm_core::cpu::public_input_bytes(&pi),
@@ -814,17 +835,23 @@ fn aggregate_three_levels() {
 #[test]
 fn bytecode_values_are_the_bytecode_evaluation() {
     let mut rng = StdRng::seed_from_u64(11);
-    let limbs = (0..bytecode_vars()).map(|_| rand::Rng::random::<(u64, u64)>(&mut rng));
+    let limbs = (0..bytecode_vars(GuestVersion::V1)).map(|_| rand::Rng::random::<(u64, u64)>(&mut rng));
     let points = [
         limbs.map(|(c0, c1)| F128::new(c0, c1)).collect(),
-        DeferredBytecodeClaim::leaf().bytecode_point,
+        DeferredBytecodeClaim::leaf(GuestVersion::V1).bytecode_point,
     ];
     StableProver::init();
-    for (sums, point) in bytecode_sums::<StableProver>(&points).iter().zip(&points) {
+    for (sums, point) in bytecode_sums::<StableProver>(GuestVersion::V1, &points)
+        .iter()
+        .zip(&points)
+    {
         let scalars: Vec<_> = point.iter().map(to_scalar).collect();
         let value = from_scalar(unified_guest().bytecode().evaluate(&scalars).unwrap());
         assert_eq!(bytecode_value(sums, point), value);
-        assert_eq!(DeferredBytecodeClaim::recompute(point.clone()).bytecode_value, value);
+        assert_eq!(
+            DeferredBytecodeClaim::recompute(GuestVersion::V1, point.clone()).bytecode_value,
+            value
+        );
     }
 }
 
@@ -1356,5 +1383,98 @@ fn a_route_is_one_node_with_a_step_in_each_vault() {
         Some(AggregateError::InvalidInput(
             "more vault steps than a statement has slots"
         ))
+    );
+}
+
+/// Research build: the second program. A vault chain proves and verifies under it as under the first; a proof of one
+/// program is no proof of the other and no child of the other's node; and no node of the second states an economic
+/// chain, in its claims or in the statement its run publishes.
+#[test]
+fn the_second_program_carries_an_economic_slot_no_node_fills() {
+    StableProver::init();
+    let (v1, v2) = (GuestVersion::V1, GuestVersion::V2);
+    assert_ne!(
+        guest_of(v1).bytecode().fiat_shamir_iv(),
+        guest_of(v2).bytecode().fiat_shamir_iv(),
+        "the two programs are one"
+    );
+    let steps = vault_step::fixture::chain(11, 2);
+    let step_of = |f: &vault_step::fixture::Fixture| VaultStep {
+        witness: f.witness.clone(),
+        r_prev: f.r_prev,
+    };
+    let node = |children: &[(EconomicClaims, AggregateProof)], step: &VaultStep| {
+        aggregate_economic::<StableProver>(
+            children,
+            vec![],
+            vec![],
+            None,
+            OutputClaims::All,
+            1,
+            std::slice::from_ref(step),
+        )
+        .map(|(claims, proof, _)| (claims, proof))
+    };
+    let chain = EconomicChain {
+        position: 1,
+        root: [7; 32],
+        ..EconomicChain::default()
+    };
+    let mut nodes: Vec<(EconomicClaims, AggregateProof)> = Vec::new();
+    for (i, f) in steps.iter().enumerate() {
+        let children: Vec<_> = nodes.last().cloned().into_iter().collect();
+        let (claims, proof) = node(&children, &step_of(f)).expect("a node of the second program");
+        assert_eq!(claims.economic, None, "node {i} states an economic chain");
+        assert_eq!(claims.claims.vaults.len(), 1);
+        assert_eq!(claims.claims.vaults[0].r_last, f.public.r_next);
+        assert!(proof.verify_economic(&claims), "node {i} verifies");
+        // Its statement binds the economic slot: the proof is of no claims that state a chain there.
+        for economic in [EconomicChain::default(), chain] {
+            let stated = EconomicClaims {
+                economic: Some(economic),
+                ..claims.clone()
+            };
+            assert!(!proof.verify_economic(&stated), "node {i} verified an economic chain");
+        }
+        // It is no proof of the first program.
+        assert!(
+            !proof.verify(&claims.claims),
+            "node {i} verified as the first program's"
+        );
+        let wire = AggregateProof::from_bytes_of(v2, &proof.to_bytes()).expect("the proof decodes");
+        let claims_wire = EconomicClaims::from_bytes(&claims.to_bytes()).expect("the claims decode");
+        assert!(wire.verify_economic(&claims_wire), "node {i} verifies from its bytes");
+        nodes.push((claims, proof));
+    }
+    assert_eq!(
+        nodes[1].0.claims.vaults[0].parent,
+        nodes[0].1.commitment_economic(&nodes[0].0),
+        "the chain names the proof it extended, as the second program states it"
+    );
+    // A prover that publishes a statement with a chain in the slot its run wrote zeros to.
+    super::hints::STATES.set(Some(chain));
+    assert_eq!(
+        node(&[], &step_of(&steps[0])).err(),
+        Some(AggregateError::ProvingFailed),
+        "a node stated an economic chain"
+    );
+    // A proof of the first program: no proof of the second, and no child of the second's node.
+    let (first_claims, first_proof, _) = vault_nodes(&steps[..1]).remove(0);
+    assert!(first_proof.verify(&first_claims));
+    let as_second = EconomicClaims {
+        claims: first_claims,
+        economic: None,
+    };
+    assert!(
+        !first_proof.verify_economic(&as_second),
+        "the first program's proof verified as the second's"
+    );
+    let mixed = node(&[(as_second, first_proof)], &step_of(&steps[1])).err();
+    assert!(
+        matches!(
+            mixed,
+            Some(AggregateError::InvalidChild | AggregateError::ProvingFailed)
+        ),
+        "a node of the second program took a proof of the first: {mixed:?}"
     );
 }
