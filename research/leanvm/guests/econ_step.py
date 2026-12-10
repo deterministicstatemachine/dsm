@@ -67,7 +67,9 @@ def es_put_le32(m, at: Const, v: Const):
     return
 
 
-def es_debit():
+def es_debit(out):
+    # The step's cells in `out`: the genesis and the device, the root before and after (two cells each), the
+    # position before and after (`int_limb`), the statement digest, the authority position (two cells each).
     nib = nib_table()
     bt = bit_table()
     node_m = HeapBuf(4)
@@ -277,13 +279,31 @@ def es_debit():
     put_value(st, 488, tgp)
     put_u64_be(st, 520, amount, nib)
     statement = hash_msg(st, 528)
-    return statement
+    out[GEN ** 0] = g0
+    out[GEN ** 1] = g1
+    out[GEN ** 2] = dv0
+    out[GEN ** 3] = dv1
+    out[GEN ** 4] = rp0
+    out[GEN ** 5] = rp1
+    out[GEN ** 6] = rn0
+    out[GEN ** 7] = rn1
+    out[GEN ** 8] = int_limb(position, nib, 16)
+    out[GEN ** 9] = int_limb(position2, nib, 16)
+    out[GEN ** 10] = statement[0]
+    out[GEN ** 11] = statement[1]
+    out[GEN ** 12] = ap0
+    out[GEN ** 13] = ap1
+    return
 
+
+
+# ---- main ----
 
 def main():
     # The standalone step: its BLAKE3 statement digest is the public input.
-    s = es_debit()
+    out = HeapBuf(14)
+    es_debit(out)
     public = GEN ** 0
-    public[1] = s[0]
-    public[GEN] = s[1]
+    public[1] = out[GEN ** 10]
+    public[GEN] = out[GEN ** 11]
     return

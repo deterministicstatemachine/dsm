@@ -823,3 +823,46 @@ pub fn debit_step<'a>(i: &StepInputs<'a>) -> Checked<DebitStep<'a>> {
     }
     Ok(step)
 }
+
+/// A vector's fields, as `dsm/tests/economic_admission_lifecycle.rs` writes them: each a name's length, the name, a
+/// length as four big-endian bytes, the bytes. `None` for bytes that are not that.
+pub fn vector_fields(mut rest: &[u8]) -> Option<std::collections::BTreeMap<&str, &[u8]>> {
+    let mut fields = std::collections::BTreeMap::new();
+    while let Some((&n, after)) = rest.split_first() {
+        let (name, after) = after.split_at_checked(n as usize)?;
+        let (len, after) = after.split_first_chunk::<4>()?;
+        let (value, after) = after.split_at_checked(u32::from_be_bytes(*len) as usize)?;
+        fields.insert(std::str::from_utf8(name).ok()?, value);
+        rest = after;
+    }
+    Some(fields)
+}
+
+/// The vector's two consecutive steps, at positions 2 and 3, as a peer reads them: the second from the state the
+/// first leaves.
+pub fn vector_steps<'a>(fields: &std::collections::BTreeMap<&str, &'a [u8]>) -> Option<[StepInputs<'a>; 2]> {
+    let d = |name: &str| -> Option<D32> { fields.get(name)?.to_vec().try_into().ok() };
+    let first = StepInputs {
+        network: fields.get("network")?,
+        storage_set_id: d("storage_set_id")?,
+        genesis: d("genesis")?,
+        device: d("device")?,
+        position_prev: u64::from_be_bytes(fields.get("position_prev")?.to_vec().try_into().ok()?),
+        root_prev: d("root_prev")?,
+        claim: fields.get("claim")?,
+        manifest: fields.get("manifest")?,
+        witness: fields.get("witness")?,
+        successor: fields.get("successor")?,
+        authority: fields.get("authority")?,
+    };
+    let next = StepInputs {
+        position_prev: first.position_prev + 1,
+        root_prev: d("root")?,
+        claim: fields.get("next_claim")?,
+        manifest: fields.get("next_manifest")?,
+        witness: fields.get("next_witness")?,
+        successor: fields.get("next_successor")?,
+        ..first
+    };
+    Some([first, next])
+}

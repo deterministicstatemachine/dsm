@@ -187,3 +187,36 @@ fn the_balance_leaf_folds_to_both_roots() {
     // A removed leaf is the absent leaf, not a hash of zero.
     assert_eq!(balance_leaf(&key, &w.policy_commit, 0), [0; 32]);
 }
+
+/// Core's second step, at position 3, follows the first: the reference accepts it from the state the first leaves
+/// and derives Core's values for it.
+#[test]
+fn the_second_step_follows_the_first() {
+    let f = vector_fields(VECTOR).expect("the vector's container");
+    let [a, b] = vector_steps(&f).expect("two steps");
+    let first = debit_step(&a).expect("Core validated the first");
+    let second = debit_step(&b).expect("Core validated the second");
+    assert_eq!(second.witness.root_prev, first.witness.root);
+    assert_eq!(second.claim.position, 3);
+    for (name, value) in [
+        ("next_root", second.claim.root),
+        ("next_claim_ref", second.claim.claim_ref),
+        ("next_manifest_addr", second.manifest.addr),
+        ("next_operation_digest", second.successor.operation_digest),
+        (
+            "next_cleared_operation_digest",
+            second.successor.cleared_operation_digest,
+        ),
+        ("next_substrate_sign_digest", second.successor.sign_digest),
+    ] {
+        assert_eq!(value[..], *f[name], "{name}");
+    }
+    // The second step from the state before the first is refused.
+    assert!(
+        debit_step(&StepInputs {
+            root_prev: a.root_prev,
+            ..b
+        })
+        .is_err()
+    );
+}

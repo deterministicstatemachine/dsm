@@ -29,9 +29,22 @@ pub fn source() -> String {
     let vault_defs = &vault_rest[..vault_rest
         .find("def length_split(")
         .expect("the vault program's lengths")];
-    let (econ_head, econ_body) = ECON_SOURCE.split_once("# ---- body ----").expect("the step's body");
-    let econ_head = econ_head.replace("from snark_lib import *\n", "");
-    format!("{vault_head}{econ_head}\n{tables}{vault_defs}\n{econ_body}")
+    let (econ_head, econ_defs, econ_main) = econ_parts();
+    format!("{vault_head}{econ_head}\n{tables}{vault_defs}\n{econ_defs}{econ_main}")
+}
+
+/// The step program's three parts: its constants (without the import), its functions, its standalone `main`.
+pub fn econ_parts() -> (String, &'static str, &'static str) {
+    let (head, rest) = ECON_SOURCE.split_once("# ---- body ----").expect("the step's body");
+    let (defs, main) = rest.split_once("# ---- main ----").expect("the step's main");
+    (head.replace("from snark_lib import *\n", ""), defs, main)
+}
+
+/// The step program's own constants, without the vault program's: what the node program adds for it.
+pub fn es_placeholders() -> BTreeMap<String, String> {
+    let all = econ_placeholders();
+    let vault = placeholders();
+    all.into_iter().filter(|(k, _)| !vault.contains_key(k)).collect()
 }
 
 /// The byte offsets the program writes at are fixed by the tags' lengths.
