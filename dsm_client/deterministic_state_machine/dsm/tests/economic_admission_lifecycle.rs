@@ -1927,3 +1927,256 @@ fn an_offline_debit_funds_only_an_unload_and_only_once_recorded() {
         Err(ProvenanceError::SourceNotRecordedAsConsumed { .. })
     ));
 }
+
+// ── Amendment A46: one payer step, a transfer debit, as fixed bytes ─────────
+//
+// The proof of a register step (research/leanvm, `vault_step::econ`) states
+// what this file's `advance_validated` and the constructors before it check.
+// Its reference is pinned to the bytes below: a faucet claim at position 1,
+// then a signed transfer at position 2, each object as a peer reads it, and
+// every digest Core derives on the way. Keys come from a seed and signing is
+// deterministic, so the bytes do not change unless an encoding does.
+
+const DEBIT_STEP_VECTOR: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/vectors/economic_debit_step.bin"
+);
+
+/// The vector's container: each field its name's length, its name, its length
+/// as four big-endian bytes, its bytes.
+fn put(out: &mut Vec<u8>, name: &str, bytes: &[u8]) {
+    out.push(u8::try_from(name.len()).expect("a short name"));
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(&u32::try_from(bytes.len()).expect("fits").to_be_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn debit_step_vector() -> Vec<u8> {
+    use dsm::common::domain_tags::TAG_DSM_ECONOMIC_TRANSITION_WITNESS_OBJ;
+    use dsm::core::identity::directory::DirectoryEntry;
+    use dsm::economic::admission::{dsm_economic_operation_id, dsm_operation_digest};
+    use dsm::economic::authority_evidence::{authority_evidence_addr, verify_authority_evidence};
+    use dsm::economic::claim::EconomicRootClaimBody;
+    use dsm::economic::claim_envelope::{decode_registered_economic_claim, sign_economic_root_claim};
+    use dsm::economic::decode::{decode_admission_manifest, decode_transition_witness};
+    use dsm::economic::native_reserve::ERA_FAUCET_PAYOUT;
+    use dsm::economic::successor_evidence::substrate_signing_digest;
+    use dsm::storage_object::immutable_inner;
+
+    const SENT: u64 = 0x0A0B;
+    let (pk, sk) = trader().clone();
+    let era = dsm::core::token::token_state_manager::era_policy_commit();
+
+    // Position 1: the faucet claim, validated from the activation root.
+    let fx = faucet_fixture(1);
+    let first_manifest = manifest_for(&fx.op, &fx.witness);
+    let first = run(
+        &fx,
+        &registered_for(&first_manifest, 1, fx.post_root),
+        &first_manifest,
+        &fx.witness,
+        &accepted_for(&fx.op),
+    )
+    .expect("position 1 validates");
+
+    // Position 2: a transfer the trader signs, as a sender's software does.
+    let unsigned = Operation::Transfer {
+        to_device_id: vec![0x33; 32],
+        to_genesis: [0x6E; 32],
+        amount: Balance::amount(SENT),
+        policy_commit: era,
+        token_policy: dsm::core::token::era_policy::era_policy_bytes().to_vec(),
+        terms_commitment: dsm::types::operations::TransferTerms {
+            token_id: b"ERA".to_vec(),
+            nonce: vec![7; 32],
+            mode: TransactionMode::Unilateral,
+            memo: String::new(),
+            salt: vec![0x5A; 32],
+        }
+        .commitment(),
+        signature: Vec::new(),
+        authority_policy: None,
+    };
+    let canonical = unsigned.to_bytes();
+    let op = Operation::decode_and_bind_signed(
+        &canonical,
+        &dsm::crypto::sphincs::sphincs_sign(&sk, &canonical).expect("signs"),
+        &pk,
+    )
+    .expect("the signature binds");
+    let op_bytes = op.to_bytes();
+
+    let before = bal(era, ERA_FAUCET_PAYOUT);
+    let after = bal(era, ERA_FAUCET_PAYOUT - SENT);
+    let key = before.leaf_key(&g(), dev());
+    let mut tree = EconomicSmt::new();
+    tree.insert(key, before.leaf_value().expect("encodable"));
+    assert_eq!(tree.root(), fx.post_root);
+    let mutation = EconomicLeafMutation::new(
+        Some(before),
+        Some(after.clone()),
+        tree.siblings(&key).to_vec(),
+    )
+    .expect("well-formed");
+    tree.insert(key, after.leaf_value().expect("encodable"));
+    let post_root = tree.root();
+
+    let successor = successor_evidence(&op, &ENTROPY);
+    let c_plus = c_dsm_plus(&op);
+    let operation_id = dsm_economic_operation_id(&g(), dev(), &c_plus);
+    let operation_digest = dsm_operation_digest(&op_bytes);
+    let witness = EconomicTransitionWitness::new(
+        fx.post_root,
+        post_root,
+        operation_id,
+        operation_digest,
+        vec![mutation],
+        Vec::new(),
+    )
+    .expect("a witness");
+    let witness_bytes = witness.encode().expect("encodable");
+    let witness_addr = immutable_inner(TAG_DSM_ECONOMIC_TRANSITION_WITNESS_OBJ, &witness_bytes);
+
+    let entry = DirectoryEntry::decode(&holder().directory_entry).expect("the directory entry");
+    let authority = entry.body.authority_evidence.clone();
+    let authority_position = entry.body.authority_position;
+    let manifest = EconomicAdmissionManifest::new(
+        authority_position,
+        witness_addr,
+        authority_evidence_addr(&authority),
+        AdmissionSubstrate::DsmSuccessor {
+            evidence_addr: successor_evidence_addr(&successor),
+        },
+        witness.derived_provenance_index(),
+    )
+    .expect("a manifest");
+    let manifest_bytes = manifest.encode().expect("encodable");
+    let body = EconomicRootClaimBody::new(
+        g(),
+        *dev(),
+        2,
+        post_root,
+        manifest.addr().expect("addressable"),
+        canonical_set_id(),
+        dsm::ccb::genesis::sigalg::SPHINCS_PLUS_SPX256F,
+        &pk,
+        atta(),
+    )
+    .expect("a claim body");
+    let claim = sign_economic_root_claim(&body, &sk).expect("sign");
+
+    // What a peer does with these bytes, then the step itself.
+    let facts = verify_authority_evidence(&authority, &g(), dev(), &authority_position)
+        .expect("the authority evidence proves the key");
+    assert_eq!(facts.proven_ak, pk);
+    assert_eq!(facts.network_id, b"dsm-testnet");
+    let verified = decode_registered_economic_claim(&claim).expect("decodes");
+    let registered = RegisteredEconomicRoot::from_verified_single_root(
+        verified.single_root().expect("a single-root claim"),
+    );
+    assert_eq!(
+        decode_admission_manifest(&manifest_bytes).expect("decodes"),
+        manifest
+    );
+    let read_witness = decode_transition_witness(&witness_bytes).expect("decodes");
+    let advanced = advance_validated(
+        &first.root,
+        &registered,
+        &manifest,
+        &read_witness,
+        &accepted_over(&successor),
+        &OneTicket {
+            envelope: fx.envelope.clone(),
+        },
+        &g(),
+        dev(),
+        b"dsm-testnet",
+        &facts.proven_ak,
+    )
+    .expect("position 2 validates");
+    assert_eq!(advanced.root.economic_position(), 2);
+    assert_eq!(advanced.root.economic_root(), post_root);
+    assert!(advanced.funded.is_empty());
+
+    let mut out = Vec::new();
+    put(&mut out, "network", b"dsm-testnet");
+    put(&mut out, "genesis", &g());
+    put(&mut out, "device", dev());
+    put(&mut out, "storage_set_id", &canonical_set_id());
+    put(&mut out, "position_prev", &1u64.to_be_bytes());
+    put(&mut out, "root_prev", &fx.post_root);
+    put(&mut out, "claim", &claim);
+    put(&mut out, "manifest", &manifest_bytes);
+    put(&mut out, "witness", &witness_bytes);
+    put(&mut out, "successor", &successor);
+    put(&mut out, "authority", &authority);
+    // What Core derived from them.
+    put(&mut out, "root", &post_root);
+    put(&mut out, "claim_ref", &registered.claim_ref());
+    put(
+        &mut out,
+        "claim_entry_digest",
+        &dsm::storage_cell::entry_digest(&claim),
+    );
+    put(
+        &mut out,
+        "claim_sign_digest",
+        &body.signing_digest().expect("signable"),
+    );
+    put(
+        &mut out,
+        "manifest_addr",
+        &manifest.addr().expect("addressable"),
+    );
+    put(&mut out, "witness_addr", &witness_addr);
+    put(
+        &mut out,
+        "authority_addr",
+        &authority_evidence_addr(&authority),
+    );
+    put(&mut out, "authority_position", &authority_position);
+    put(
+        &mut out,
+        "successor_addr",
+        &successor_evidence_addr(&successor),
+    );
+    put(&mut out, "operation_digest", &operation_digest);
+    put(
+        &mut out,
+        "cleared_operation_digest",
+        &dsm_operation_digest(&op.with_cleared_signature().to_bytes()),
+    );
+    put(&mut out, "c_dsm_plus", &c_plus);
+    put(&mut out, "operation_id", &operation_id);
+    put(
+        &mut out,
+        "substrate_sign_digest",
+        &substrate_signing_digest(&g(), dev(), &c_plus, &operation_digest),
+    );
+    put(&mut out, "ak", &pk);
+    put(&mut out, "policy_commit", &era);
+    put(&mut out, "amount", &SENT.to_be_bytes());
+    put(&mut out, "to_device", &[0x33; 32]);
+    put(&mut out, "to_genesis", &[0x6E; 32]);
+    out
+}
+
+#[test]
+fn a_transfer_debit_step_is_the_vector_the_step_proof_is_pinned_to() {
+    let made = debit_step_vector();
+    let found = match std::fs::read(DEBIT_STEP_VECTOR) {
+        Ok(kept) if kept == made => return,
+        Ok(kept) => format!("holds {} other bytes", kept.len()),
+        Err(e) => format!("cannot be read ({e})"),
+    };
+    // The bytes as this build makes them, beside the build's other test
+    // output, for whoever changed an encoding to compare and to keep.
+    let fresh = concat!(env!("CARGO_TARGET_TMPDIR"), "/economic_debit_step.bin");
+    std::fs::write(fresh, &made).expect("the build's test directory is writable");
+    panic!(
+        "tests/vectors/economic_debit_step.bin {found}: an encoding or a derivation \
+         moved, and the step proof's reference (research/leanvm, vault_step::econ) \
+         moves with it. This build's {} bytes are in {fresh}",
+        made.len()
+    );
+}
