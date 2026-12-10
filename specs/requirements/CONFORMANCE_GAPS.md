@@ -7781,12 +7781,12 @@ Found on the developer storage set, 2026-11-17, by Sennite's shop suite (`test/r
 
 | Spec | Rows | Met | Partial | Missing | Violated | Not code | Deferred |
 |---|---|---|---|---|---|---|---|
-| DSM high-level (MR-DSM) | 404 | 272 | 49 | 16 | 0 | 40 | 27 |
-| SoFi (MR-SOFI) | 480 | 405 | 18 | 10 | 1 | 43 | 3 |
+| DSM high-level (MR-DSM) | 417 | 272 | 49 | 28 | 0 | 41 | 27 |
+| SoFi (MR-SOFI) | 485 | 405 | 18 | 14 | 1 | 44 | 3 |
 | dBTC (MR-DBTC) | 135 | 0 | 0 | 0 | 0 | 0 | 135 |
 | Storage node (MR-STOR) | 165 | 82 | 13 | 40 | 0 | 20 | 10 |
 | Storage §14 lines added after the pin (STOR-014) | 11 | 11 | 0 | 0 | 0 | 0 | 0 |
-| **All** | **1195** | **770** | **80** | **66** | **1** | **103** | **175** |
+| **All** | **1213** | **770** | **80** | **82** | **1** | **105** | **175** |
 
 ## 8 Per-requirement results
 
@@ -8198,6 +8198,19 @@ Found on the developer storage set, 2026-11-17, by Sennite's shop suite (`test/r
 | MR-DSM-0407 | Met | `dsm_sdk::sdk::economic_admission_flow::finish_locked` | `dsm_sdk::handlers::bilateral_finality_tests::held_admissions::a_senders_held_admission_is_finished_by_its_own_sync`; `dsm_sdk::handlers::node_e2e_tests::a_payment_at_a_position_another_claim_holds_is_lost_and_puts_nothing` | DSM Amendment A45 (owner, 2026-12-07). Only the lost settlement discards; a pending one leaves the step staged and the admission held for its sync. |
 | MR-DSM-0408 | Partial | `dsm_sdk::sdk::core_sdk::CoreSDK::execute_on_relationship_inner` (refuses a step on the relationship whose tip is the staged candidate's parent); `dsm_sdk::sdk::core_sdk::CoreSDK::restore_from_backup`; `dsm_sdk::storage::client_db::sender_outbox::send_can_finalize_with_conn` | `dsm::types::device_state::tests::an_admitted_payment_is_installed_once_from_the_parent_it_was_staged_on` (another relationship's step between staging and install is kept) | DSM Amendment A45 (owner, 2026-12-07). `dsm_sdk::handlers::sender_admission_tests::a_staged_payment_lets_no_concurrent_send_overspend_or_admit_twice` drives sends on the staged relationship while a payment is staged: each is refused and the staged payment is left as it was. Gap: no SDK test drives a step on another relationship while a payment is staged. |
 | MR-DSM-0409 | Met | `dsm_sdk::sdk::core_sdk::CoreSDK::admitted_advance` (a burn's step commits when final, from its operation); `dsm::types::device_state::DeviceState::install_admitted_candidate`; `dsm_sdk::sdk::core_sdk::CoreSDK::admit`; `dsm_sdk::sdk::core_sdk::CoreSDK::discard_staged_payment`; `dsm_sdk::storage::client_db::staged_advance` | `dsm_sdk::handlers::sender_admission_tests::a_burn_is_debited_only_once_its_position_is_final`; `dsm_sdk::handlers::sender_admission_tests::an_admitted_burn_advances_the_lineage_and_is_foreign_walkable`; `dsm_sdk::handlers::sender_admission_tests::token_routes_admit_create_and_burn_end_to_end` | DSM Amendment A45 (owner, 2026-12-07: "The token burn code needs updating."). With the fleet below quorum the burn is not reported burned, debits nothing and stays staged through a restart, sending nothing; the resume debits once and a second resume changes nothing. |
+| MR-DSM-0410 | Not code | — | — | A statement of force (DSM Amendment A46, owner 2026-12-10): adopted, not in force; A36 is the acceptance rule and the acceptance lock is unchanged. |
+| MR-DSM-0411 | Missing | — | — | Adopted with DSM Amendment A46 (owner, 2026-12-10). The offline modules use no proof or storage read today, and no named test fails if one starts to; the guard that does is the first work under A46. |
+| MR-DSM-0412 | Missing | — | — | Adopted, not in force (DSM Amendment A46, owner 2026-12-10). Nothing is built: Amendment A36's walk is the acceptance rule until the cutover the owner names. |
+| MR-DSM-0413 | Missing | — | — | Adopted, not in force (DSM Amendment A46, owner 2026-12-10). Nothing is built: Amendment A36's walk is the acceptance rule until the cutover the owner names. |
+| MR-DSM-0414 | Missing | — | — | Adopted, not in force (DSM Amendment A46, owner 2026-12-10). Nothing is built: Amendment A36's walk is the acceptance rule until the cutover the owner names. |
+| MR-DSM-0415 | Missing | — | — | Adopted, not in force (DSM Amendment A46, owner 2026-12-10). Nothing is built: Amendment A36's walk is the acceptance rule until the cutover the owner names. |
+| MR-DSM-0416 | Missing | — | — | Adopted, not in force (DSM Amendment A46, owner 2026-12-10). Nothing is built: Amendment A36's walk is the acceptance rule until the cutover the owner names. |
+| MR-DSM-0417 | Missing | — | — | Adopted, not in force (DSM Amendment A46, owner 2026-12-10). Nothing is built: Amendment A36's walk is the acceptance rule until the cutover the owner names. |
+| MR-DSM-0418 | Missing | — | — | Adopted, not in force (DSM Amendment A46, owner 2026-12-10). Nothing is built: Amendment A36's walk is the acceptance rule until the cutover the owner names. |
+| MR-DSM-0419 | Missing | — | — | Adopted, not in force (DSM Amendment A46, owner 2026-12-10). Nothing is built: Amendment A36's walk is the acceptance rule until the cutover the owner names. |
+| MR-DSM-0420 | Missing | — | — | Adopted, not in force (DSM Amendment A46, owner 2026-12-10). Nothing is built: Amendment A36's walk is the acceptance rule until the cutover the owner names. |
+| MR-DSM-0421 | Missing | — | — | Cutover gate of DSM Amendment A46 (owner, 2026-12-10). No model, proof or measurement exists yet. |
+| MR-DSM-0422 | Missing | — | — | Cutover gate of DSM Amendment A46 (owner, 2026-12-10). No model, proof or measurement exists yet. |
 
 ### 8.2 SoFi settlement specification
 
@@ -8683,6 +8696,11 @@ Found on the developer storage set, 2026-11-17, by Sennite's shop suite (`test/r
 | MR-SOFI-0478 | Met | `dsm_sdk::sdk::route_seats::read_cell_in`; `dsm_sdk::sdk::route_seats::fold_seat_as_stated`; `dsm_sdk::sdk::route_seats::leader_entries`; `dsm_sdk::sdk::storage_node_sdk::Folded` | `dsm_sdk::sdk::route_seats::tests::a_settled_cell_is_read_without_closing_a_cycle`; `dsm_sdk::sdk::route_seats::tests::the_leaders_last_entries_are_read_from_the_end_its_page_states`; `dsm_sdk::sdk::route_seats::tests::bytes_no_byte_commit_commits_are_no_seat_whatever_this_device_recorded`; `dsm_storage_node::cells_keep_everything::a_page_states_where_its_cell_ends` | Added 2026-12-08 (SoFi Amendment S45). The seats trait has no latest-cycle request any more. A seat that states an entry past its committed one is asked no proof before its cycle is closed. What a page states is checked by nothing here and relied on for nothing: every link is still decided by Core's `evaluate` from the seat's proof under a mirrored ByteCommit. |
 | MR-SOFI-0479 | Met | `dsm_sdk::sdk::sofi_flow::live_attempt`; `dsm_sdk::sdk::sofi_flow::chain_past_withheld_pairs`; `dsm_sdk::sdk::sofi_reads::LiveSofiReads::take_live_attempt` | `dsm_sdk::sdk::sofi_reads::tests::a_kept_live_attempt_is_taken_once_for_its_own_vault_and_parent`; `dsm_sdk::handlers::node_e2e_tests::a_leg_key_another_exercise_gets_to_first_is_taken_and_the_stage_completes`; `dsm_sdk::handlers::node_e2e_tests::every_sofi_route_reaches_its_producer` | Added 2026-12-08 (SoFi Amendment S45). An attempt another exercise took between the walk and the write is found at the key's leader, as before. |
 | MR-SOFI-0480 | Met | `dsm_sdk::sdk::value_parts`; `dsm_sdk::sdk::storage_node_sdk::SetClient::put_value_parts`; `dsm_sdk::sdk::sofi_exercise` | `dsm_sdk::sdk::value_parts::tests::a_value_in_parts_is_the_same_value_and_sends_the_named_bytes_once`; `dsm_sdk::sdk::value_parts::tests::a_value_that_holds_no_remembered_object_is_sent_whole`; `dsm_storage_node::cells_keep_everything::a_value_put_in_parts_is_kept_as_the_value_sent_whole` | Added 2026-12-08 (SoFi Amendment S45). See MR-STOR-0165 for the member's half. |
+| MR-SOFI-0481 | Not code | — | — | A statement of force (SoFi Amendment S46, owner 2026-12-10): adopted, in force with DSM Amendment A46's cutover. |
+| MR-SOFI-0482 | Missing | — | — | Adopted, not in force (SoFi Amendment S46, owner 2026-12-10). Nothing is built: Amendments S39, S43 and S45 read as written until the cutover. |
+| MR-SOFI-0483 | Missing | — | — | Adopted, not in force (SoFi Amendment S46, owner 2026-12-10). Nothing is built: Amendments S39, S43 and S45 read as written until the cutover. |
+| MR-SOFI-0484 | Missing | — | — | Adopted, not in force (SoFi Amendment S46, owner 2026-12-10). Nothing is built: Amendments S39, S43 and S45 read as written until the cutover. |
+| MR-SOFI-0485 | Missing | — | — | Adopted, not in force (SoFi Amendment S46, owner 2026-12-10). Nothing is built: Amendments S39, S43 and S45 read as written until the cutover. |
 
 ### 8.3 dBTC native specification
 
