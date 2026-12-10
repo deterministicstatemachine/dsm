@@ -1387,10 +1387,10 @@ fn a_route_is_one_node_with_a_step_in_each_vault() {
 }
 
 /// Research build: the second program. A vault chain proves and verifies under it as under the first; a proof of one
-/// program is no proof of the other and no child of the other's node; and no node of the second states an economic
-/// chain, in its claims or in the statement its run publishes.
+/// program is no proof of the other and no child of the other's node; and a node of the second with no economic step
+/// states no economic chain, in its claims or in the statement its run publishes.
 #[test]
-fn the_second_program_carries_an_economic_slot_no_node_fills() {
+fn the_second_program_states_no_economic_chain_without_a_step() {
     StableProver::init();
     let (v1, v2) = (GuestVersion::V1, GuestVersion::V2);
     assert_ne!(
@@ -1412,12 +1412,13 @@ fn the_second_program_carries_an_economic_slot_no_node_fills() {
             OutputClaims::All,
             1,
             std::slice::from_ref(step),
+            None,
         )
         .map(|(claims, proof, _)| (claims, proof))
     };
     let chain = EconomicChain {
-        position: 1,
-        root: [7; 32],
+        position_last: 1,
+        root_last: [7; 32],
         ..EconomicChain::default()
     };
     let mut nodes: Vec<(EconomicClaims, AggregateProof)> = Vec::new();
@@ -1476,5 +1477,148 @@ fn the_second_program_carries_an_economic_slot_no_node_fills() {
             Some(AggregateError::InvalidChild | AggregateError::ProvingFailed)
         ),
         "a node of the second program took a proof of the first: {mixed:?}"
+    );
+}
+
+/// Core's two transfer steps (`dsm/tests/vectors/economic_debit_step.bin`, positions 2 and 3).
+const ECONOMIC_VECTOR: &[u8] =
+    include_bytes!("../../../../../dsm_client/deterministic_state_machine/dsm/tests/vectors/economic_debit_step.bin");
+
+/// Research build: the economic chain is the vault chain's construction. A node proves Core's step at position 2 and
+/// states a chain that starts there; the next node verifies that proof as its child, proves the step at 3 from the
+/// state the child's chain ends at, and states the chain from the child's start, naming the child's proof as its
+/// parent. A chain stated otherwise, or a step hinted onto a chain it does not continue, does not prove.
+#[test]
+fn the_economic_step_extends_its_parent_proof_as_a_vault_step_does() {
+    StableProver::init();
+    let fields = vault_step::econ::vector_fields(ECONOMIC_VECTOR).expect("the vector");
+    let [a, b] = vault_step::econ::vector_steps(&fields).expect("two steps");
+    let first = EconomicStep {
+        step: vault_step::econ::debit_step(&a).expect("Core's step at 2"),
+        position_prev: a.position_prev,
+        root_prev: a.root_prev,
+    };
+    let second = EconomicStep {
+        step: vault_step::econ::debit_step(&b).expect("Core's step at 3"),
+        position_prev: b.position_prev,
+        root_prev: b.root_prev,
+    };
+    let node = |children: &[(EconomicClaims, AggregateProof)], step: &EconomicStep<'_>| {
+        let t = std::time::Instant::now();
+        let made =
+            aggregate_economic::<StableProver>(children, vec![], vec![], None, OutputClaims::All, 1, &[], Some(step));
+        if let Ok((_, _, stats)) = &made {
+            eprintln!(
+                "ECON-NODE children={} cycles={} prove_ms={:.0}",
+                children.len(),
+                stats.cycles,
+                t.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        made.map(|(claims, proof, _)| (claims, proof))
+    };
+
+    // The chain starts at the step at 2.
+    let start = node(&[], &first).expect("the step at 2");
+    let chain = start.0.economic.expect("a chain");
+    assert_eq!((chain.position_first, chain.position_last), (1, 2));
+    assert_eq!(
+        (chain.root_first, chain.root_last),
+        (a.root_prev, first.step.witness.root)
+    );
+    assert_eq!(
+        chain.parent, a.root_prev,
+        "a chain that starts at its step names the root it starts from"
+    );
+    assert_eq!(chain.authority, first.step.manifest.authority_position);
+    assert!(start.1.verify_economic(&start.0));
+
+    // The step at 3 extends it.
+    let children = [start.clone()];
+    let next = node(&children, &second).expect("the step at 3");
+    let chain = next.0.economic.expect("a chain");
+    assert_eq!((chain.position_first, chain.position_last), (1, 3));
+    assert_eq!(
+        (chain.root_first, chain.root_last),
+        (a.root_prev, second.step.witness.root)
+    );
+    assert_eq!(
+        chain.parent,
+        start.1.commitment_economic(&start.0),
+        "the chain names the proof it extended"
+    );
+    assert!(next.1.verify_economic(&next.0));
+    let wire = AggregateProof::from_bytes_of(GuestVersion::V2, &next.1.to_bytes()).expect("decodes");
+    assert!(wire.verify_economic(&EconomicClaims::from_bytes(&next.0.to_bytes()).expect("decodes")));
+    // Any other chain is no statement of this proof.
+    for lie in [
+        EconomicChain {
+            position_first: 0,
+            ..chain
+        },
+        EconomicChain {
+            root_first: [0; 32],
+            ..chain
+        },
+        EconomicChain {
+            parent: a.root_prev,
+            ..chain
+        },
+        EconomicChain {
+            root_last: a.root_prev,
+            ..chain
+        },
+        EconomicChain {
+            position_last: 4,
+            ..chain
+        },
+    ] {
+        assert!(!next.1.verify_economic(&EconomicClaims {
+            economic: Some(lie),
+            ..next.0.clone()
+        }));
+    }
+
+    // A prover that publishes a chain its run did not write.
+    super::hints::STATES.set(Some(EconomicChain {
+        position_first: 0,
+        ..chain
+    }));
+    assert_eq!(
+        node(&children, &second).err(),
+        Some(AggregateError::ProvingFailed),
+        "a chain from position 0"
+    );
+    super::hints::STATES.set(Some(EconomicChain {
+        parent: [0; 32],
+        ..chain
+    }));
+    assert_eq!(
+        node(&children, &second).err(),
+        Some(AggregateError::ProvingFailed),
+        "another parent"
+    );
+    // The step at 2 again, hinted onto the child's chain, which ends at 2, not at 1.
+    FORGE.with(|forge| {
+        *forge.borrow_mut() = Some(Box::new(|hints: &mut Hints| {
+            *hints.entry_mut("ec_chained", 0) = vec![F128::from(1u128)];
+            hints.push("ec_extends", vec![F128::from(primitives::field::g_pow(0))]);
+        }))
+    });
+    assert_eq!(
+        node(&children, &first).err(),
+        Some(AggregateError::ProvingFailed),
+        "a step onto a chain it does not continue"
+    );
+    // The step at 3 claiming no parent while stating the child's start: the run writes its own start.
+    FORGE.with(|forge| {
+        *forge.borrow_mut() = Some(Box::new(|hints: &mut Hints| {
+            *hints.entry_mut("ec_chained", 0) = vec![F128::from(0u128)];
+        }))
+    });
+    assert_eq!(
+        node(&children, &second).err(),
+        Some(AggregateError::ProvingFailed),
+        "a parent dropped from the run"
     );
 }

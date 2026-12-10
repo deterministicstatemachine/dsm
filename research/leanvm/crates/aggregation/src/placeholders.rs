@@ -219,6 +219,11 @@ pub(super) fn placeholder_map(version: GuestVersion, kbc: usize) -> BTreeMap<Str
     for (k, v) in vault_step::program::placeholders() {
         map.entry(k).or_insert(v);
     }
+    if version == GuestVersion::V2 {
+        for (k, v) in vault_step::econ_program::es_placeholders() {
+            map.entry(k).or_insert(v);
+        }
+    }
     map
 }
 

@@ -74,6 +74,14 @@ pub struct VaultStep {
     pub r_prev: [u8; 32],
 }
 
+/// Research build: one step of a device's economic register for the second program's economic slot, a payer's
+/// transfer as `vault_step::econ::debit_step` accepts it, with the state it starts from.
+pub struct EconomicStep<'a> {
+    pub step: vault_step::econ::DebitStep<'a>,
+    pub position_prev: u64,
+    pub root_prev: [u8; 32],
+}
+
 /// [`aggregate`], and, with `vault`, the vault steps proven in the same node (research build): at most
 /// [`claims::VAULT_SLOTS`], a route's one step in each of its vaults, each extending its own vault's chain. The node
 /// publishes one chain a step, in the steps' order.
@@ -97,6 +105,7 @@ pub fn aggregate_with_vault<P: Prover>(
         output,
         log_inv_rate,
         vault,
+        None,
     )?;
     Ok((claims.claims, proof, stats))
 }
@@ -104,8 +113,9 @@ pub fn aggregate_with_vault<P: Prover>(
 /// Research build: [`aggregate_with_vault`] on the second program, whose statement carries one economic chain after
 /// its vault chains. Its children are proofs of the second program, each with its claims.
 ///
-/// No step program fills the economic slot yet: every node this makes states no economic chain, whatever its
-/// children state.
+/// With `economic`, the node proves that step in its economic slot, extending the chain of the child that ends where
+/// the step starts, if one does; without it, the node states no economic chain.
+#[allow(clippy::too_many_arguments)]
 pub fn aggregate_economic<P: Prover>(
     children: &[(EconomicClaims, AggregateProof)],
     raw_lean_xmss: Vec<(LeanXmssPublicKey, lean_xmss::Message, LeanXmssSignature)>,
@@ -114,6 +124,7 @@ pub fn aggregate_economic<P: Prover>(
     output: OutputClaims,
     log_inv_rate: usize,
     vault: &[VaultStep],
+    economic_step: Option<&EconomicStep<'_>>,
 ) -> Result<(EconomicClaims, AggregateProof, Stats), AggregateError> {
     let (first, economic): (Vec<_>, Vec<_>) = children
         .iter()
@@ -129,6 +140,7 @@ pub fn aggregate_economic<P: Prover>(
         output,
         log_inv_rate,
         vault,
+        economic_step,
     )
 }
 
@@ -145,8 +157,10 @@ fn aggregate_node<P: Prover>(
     output: OutputClaims,
     log_inv_rate: usize,
     vault: &[VaultStep],
+    economic_step: Option<&EconomicStep<'_>>,
 ) -> Result<(EconomicClaims, AggregateProof, Stats), AggregateError> {
     assert_eq!(children.len(), child_economic.len());
+    assert!(version == GuestVersion::V2 || economic_step.is_none());
     // A proof decoded for the other program carries that program's point.
     if children
         .iter()
@@ -208,6 +222,7 @@ fn aggregate_node<P: Prover>(
         && cover.lean_sphincs.signers.is_empty()
         && da_root.is_none()
         && vault.is_empty()
+        && economic_step.is_none()
     {
         return Err(AggregateError::InvalidInput("nothing to publish"));
     }
@@ -468,6 +483,51 @@ fn aggregate_node<P: Prover>(
         });
     }
 
+    // Research build: the economic step, extending the chain of the device that one of the children carries to the
+    // step's state before, under the same authority.
+    let mut economic = None;
+    if version == GuestVersion::V2 {
+        hints.push("ec_on", vec![bit(economic_step.is_some())]);
+    }
+    if let Some(EconomicStep {
+        step,
+        position_prev,
+        root_prev,
+    }) = economic_step
+    {
+        let (streams, _) = vault_step::econ_program::econ_hints(step, *position_prev, root_prev);
+        for (name, entries) in streams {
+            for entry in entries {
+                hints.push(&name, entry);
+            }
+        }
+        let authority = step.manifest.authority_position;
+        let prev = children.iter().enumerate().find_map(|(child, (claims, proof))| {
+            let chain = child_economic[child].as_ref()?;
+            let extends = chain.genesis == step.claim.genesis
+                && chain.device == step.claim.device
+                && chain.root_last == *root_prev
+                && chain.position_last == *position_prev
+                && chain.authority == authority;
+            extends.then(|| (child, *chain, proof.commitment_of(version, claims, Some(chain))))
+        });
+        hints.push("ec_chained", vec![bit(prev.is_some())]);
+        if let Some((child, _, _)) = prev {
+            hints.push("ec_extends", vec![count(child)]);
+        }
+        economic = Some(EconomicChain {
+            genesis: step.claim.genesis,
+            device: step.claim.device,
+            root_first: prev.map_or(*root_prev, |(_, chain, _)| chain.root_first),
+            root_last: step.witness.root,
+            position_first: prev.map_or(*position_prev, |(_, chain, _)| chain.position_first),
+            position_last: position_prev + 1,
+            step: vault_step::econ_program::debit_statement(step, *position_prev, root_prev),
+            authority,
+            parent: prev.map_or(*root_prev, |(_, _, commitment)| commitment),
+        });
+    }
+
     let claims = AggregateClaims {
         lean_xmss: cover.lean_xmss.signers,
         lean_sphincs: cover.lean_sphincs.signers,
@@ -478,8 +538,7 @@ fn aggregate_node<P: Prover>(
     if let Some(forge) = FORGE.with(|forge| forge.borrow_mut().take()) {
         forge(&mut hints);
     }
-    // No step program fills the economic slot: the node states no economic chain.
-    let claims = EconomicClaims { claims, economic: None };
+    let claims = EconomicClaims { claims, economic };
     #[cfg(test)]
     let stated = EconomicClaims {
         economic: super::hints::STATES.take(),

@@ -88,38 +88,29 @@ pub(super) fn vault_cells(vaults: &[claims::VaultChain]) -> Vec<F128> {
 }
 
 /// Research build: the economic chain's cells in the second program's statement header, after the vault slots; zeros
-/// for none. A chain's cells: the network, the genesis and the device (two cells each, a value's little-endian
-/// limbs), the position as one cell (`vault_step.py`'s `int_limb` of its digits), 2 marking an economic chain (a
-/// vault chain's mark is 1), then two cells each for the root before, the root, the reference of the claim before,
-/// the commitment of the proof before, the operation digest, the mutation commitment, the anchors' digest, the
-/// digest of the signatures owed, the commitment and the claim this chain's head is final at, and one cell that is 1
-/// once it is final.
-pub(super) const ECON_CELLS: usize = 29;
+/// for none. A chain's cells, as a vault chain's: the genesis, the device, the first and last roots (two cells each, a
+/// value's little-endian limbs), the first and last positions (one cell each, `vault_step.py`'s `int_limb` of its
+/// digits), 2 marking an economic chain (a vault chain's mark is 1), then two cells each for the last step's statement
+/// digest, the authority position and the parent.
+pub(super) const ECON_CELLS: usize = 17;
 
 fn econ_cells(e: &EconomicChain) -> Vec<F128> {
     use vault_step::program::cells;
-    [cells(&e.network), cells(&e.genesis), cells(&e.device)]
-        .into_iter()
-        .flatten()
-        .chain([digits_cell(e.position), F128::from(2u128)])
-        .chain(
-            [
-                &e.root_prev,
-                &e.root,
-                &e.claim_prev,
-                &e.proof_prev,
-                &e.op_digest,
-                &e.mutations,
-                &e.anchors,
-                &e.owed,
-                &e.commitment,
-                &e.claim,
-            ]
-            .into_iter()
-            .flat_map(cells),
-        )
-        .chain([F128::from(u128::from(e.is_final))])
-        .collect()
+    [
+        cells(&e.genesis),
+        cells(&e.device),
+        cells(&e.root_first),
+        cells(&e.root_last),
+    ]
+    .into_iter()
+    .flatten()
+    .chain([
+        digits_cell(e.position_first),
+        digits_cell(e.position_last),
+        F128::from(2u128),
+    ])
+    .chain([&e.step, &e.authority, &e.parent].into_iter().flat_map(cells))
+    .collect()
 }
 
 /// Every chain slot's cells of a statement of `version`, in the statement's order: the vault slots, then, in the

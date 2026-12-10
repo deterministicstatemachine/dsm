@@ -34,21 +34,20 @@ pub(super) fn guest_source(version: GuestVersion) -> &'static str {
 /// A node writes its own economic slot, and until a step program fills it the slot is zeros: no node of this program
 /// states an economic chain.
 fn second_source(first: &str) -> String {
+    let (econ_consts, econ_defs, _) = vault_step::econ_program::econ_parts();
     let patches = [
         (
             "VS_ALL = VS_SLOTS * VS_CELLS\n".to_string(),
-            format!("EC_CELLS = {ECON_CELLS}\nEC_OFF = VS_SLOTS * VS_CELLS\nVS_ALL = EC_OFF + EC_CELLS\n"),
+            format!("EC_CELLS = {ECON_CELLS}\nEC_OFF = VS_SLOTS * VS_CELLS\nVS_ALL = EC_OFF + EC_CELLS\n{econ_consts}"),
+        ),
+        ("\ndef main():".to_string(), format!("{econ_defs}\n\ndef main():")),
+        (
+            "    vs_outs = HeapBuf(VS_ALL)\n".to_string(),
+            "    vs_outs = HeapBuf(VS_ALL)\n    ec_out = HeapBuf(14)\n".to_string(),
         ),
         (
             "    own_0, own_1 = statement_digest(".to_string(),
-            concat!(
-                "    # ---- the economic slot ----\n",
-                "    own_econ = own_vault * GEN ** EC_OFF\n",
-                "    for i in unroll(0, EC_CELLS):\n",
-                "        own_econ[GEN ** i] = 0\n",
-                "    own_0, own_1 = statement_digest(",
-            )
-            .to_string(),
+            format!("{ECON_SLOT}    own_0, own_1 = statement_digest("),
         ),
     ];
     let mut source = first.to_string();
@@ -62,6 +61,57 @@ fn second_source(first: &str) -> String {
     }
     source
 }
+
+/// The node's economic slot, as its vault slots: a slot with a step holds the step's chain, extending a child's
+/// chain when it says so. That chain must be the same device's, end at the step's root and position before, and be
+/// under the same authority; the node then publishes that chain's first root and position, and the commitment of the
+/// child's proof, the statement digest this node rebuilt for the child and verified the child against. A chain that
+/// extends no proof starts at the step, and names its root before as its parent.
+const ECON_SLOT: &str = r#"    # ---- the economic slot ----
+    own_econ = own_vault * GEN ** EC_OFF
+    ec_on = hint_witness("ec_on")
+    assert ec_on * ec_on == ec_on
+    if ec_on == 1:
+        es_debit(ec_out)
+        for i in unroll(0, 4):
+            own_econ[GEN ** i] = ec_out[GEN ** i]
+        own_econ[GEN ** 6] = ec_out[GEN ** 6]
+        own_econ[GEN ** 7] = ec_out[GEN ** 7]
+        own_econ[GEN ** 9] = ec_out[GEN ** 9]
+        own_econ[GEN ** 10] = 2
+        for i in unroll(0, 4):
+            own_econ[GEN ** (11 + i)] = ec_out[GEN ** (10 + i)]
+        ec_chained = hint_witness("ec_chained")
+        assert ec_chained * ec_chained == ec_chained
+        if ec_chained == 1:
+            ec_xc = hint_witness("ec_extends")
+            assert n_children_g != 1
+            assert log(ec_xc) < log(n_children_g)
+            ec_prev = child_vaults * ec_xc ** VS_ALL * GEN ** EC_OFF
+            assert ec_prev[GEN ** 10] == 2
+            for i in unroll(0, 4):
+                assert ec_prev[GEN ** i] == ec_out[GEN ** i]
+            assert ec_prev[GEN ** 6] == ec_out[GEN ** 4]
+            assert ec_prev[GEN ** 7] == ec_out[GEN ** 5]
+            assert ec_prev[GEN ** 9] == ec_out[GEN ** 8]
+            assert ec_prev[GEN ** 13] == ec_out[GEN ** 12]
+            assert ec_prev[GEN ** 14] == ec_out[GEN ** 13]
+            own_econ[GEN ** 4] = ec_prev[GEN ** 4]
+            own_econ[GEN ** 5] = ec_prev[GEN ** 5]
+            own_econ[GEN ** 8] = ec_prev[GEN ** 8]
+            ec_pi = ec_xc * ec_xc
+            own_econ[GEN ** 15] = child_pi[ec_pi]
+            own_econ[GEN ** 16] = child_pi[ec_pi * GEN]
+        else:
+            own_econ[GEN ** 4] = ec_out[GEN ** 4]
+            own_econ[GEN ** 5] = ec_out[GEN ** 5]
+            own_econ[GEN ** 8] = ec_out[GEN ** 8]
+            own_econ[GEN ** 15] = ec_out[GEN ** 4]
+            own_econ[GEN ** 16] = ec_out[GEN ** 5]
+    else:
+        for i in unroll(0, EC_CELLS):
+            own_econ[GEN ** i] = 0
+"#;
 
 fn first_source() -> String {
     {
