@@ -119,6 +119,22 @@ fn the_leaf_is_removed_exactly_when_the_balance_reaches_zero() {
     let t = &step.successor;
     step.successor.cleared_operation_digest =
         cleared_transfer_digest(&t.to_device, &t.to_genesis, t.amount, t.locked, &t.terms_commitment);
+    let t = &step.successor;
+    step.successor.operation_digest = transfer_digest(
+        &t.to_device,
+        &t.to_genesis,
+        t.amount,
+        t.locked,
+        &t.terms_commitment,
+        &t.operation_signature,
+    );
+    // What the device's key signs hashes the operation digest.
+    step.successor.sign_digest = substrate_sign_digest(
+        &step.claim.genesis,
+        &step.claim.device,
+        &step.successor.c_dsm_plus,
+        &step.successor.operation_digest,
+    );
     let key = balance_key(&step.claim.genesis, &step.claim.device, &step.witness.policy_commit);
     step.witness.root = root_from_path(
         &key,
@@ -134,4 +150,32 @@ fn the_leaf_is_removed_exactly_when_the_balance_reaches_zero() {
 #[test]
 fn no_position_follows_the_last() {
     lie("the position after u64::MAX", |_, q, _| *q = u64::MAX);
+}
+
+/// The operation digest is hashed in the program from the operation's bytes: any other signature byte, in the words
+/// hinted as cells or in the two edges hinted as digits, is another digest, and the statement Core's step names does
+/// not prove. A digit out of range is no byte.
+#[test]
+fn the_operation_digest_is_the_hash_of_the_operation_carried() {
+    use primitives::field::F128;
+    let p = econ_program();
+    let (step, q, r) = cores_step();
+    let (witness, public) = econ_hints(&step, q, &r);
+    let mut w = witness.clone();
+    let word = &mut common::stream(&mut w, "es_sig")[0][1557];
+    *word = *word + F128::from(1u128 << 70);
+    common::refused(&p, "a signature word changed", &w, public);
+    for (entry, at) in [(0, 0), (0, 11), (1, 19)] {
+        let mut w = witness.clone();
+        let digit = &mut common::stream(&mut w, "es_edge")[entry][at];
+        *digit = if *digit == F128::from(1u128) {
+            F128::from(primitives::field::g_pow(1))
+        } else {
+            F128::from(1u128)
+        };
+        common::refused(&p, &format!("edge {entry} digit {at} changed"), &w, public);
+    }
+    let mut w = witness.clone();
+    common::stream(&mut w, "es_edge")[1][0] = F128::from(primitives::field::g_pow(16));
+    common::refused(&p, "an edge digit of 16", &w, public);
 }

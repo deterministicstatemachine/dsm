@@ -11,7 +11,7 @@ use crate::econ::{
     DebitStep, ERA_POLICY, TAG_ADMISSION_MANIFEST, TAG_BALANCE_KEY, TAG_LEAF_STATE, TAG_OPERATION_DIGEST,
     TAG_SUBSTRATE_SIGN,
 };
-use crate::program::{byte_list, cells, digits_u128, placeholders};
+use crate::program::{byte_list, cells, digits_u128, gp, placeholders};
 use crate::reference::{D32, h};
 use isa::Program;
 use primitives::field::F128;
@@ -132,7 +132,6 @@ pub fn econ_hints(step: &DebitStep<'_>, position_prev: u64, root_prev: &D32) -> 
         &step.claim.device,
         root_prev,
         &s.c_dsm_plus,
-        &s.operation_digest,
         &s.to_device,
         &s.to_genesis,
         &s.terms_commitment,
@@ -150,6 +149,25 @@ pub fn econ_hints(step: &DebitStep<'_>, position_prev: u64, root_prev: &D32) -> 
     put("es_gone", vec![bit(w.after == 0)]);
     put("es_side", vec![bit(s.to_device[..16] != step.claim.device[..16])]);
     put("es_path", w.siblings.iter().flat_map(cells).collect());
+    // The operation digest's message from byte 250: the signature, its first 6 and last 10 bytes as digits, the
+    // 16-byte words between as cells.
+    let sig = &s.operation_signature;
+    let nibbles = |bytes: &[u8]| -> Vec<F128> {
+        bytes
+            .iter()
+            .flat_map(|b| [gp(u64::from(b & 15)), gp(u64::from(b >> 4))])
+            .collect()
+    };
+    let words = &sig[6..sig.len() - 10];
+    put("es_edge", nibbles(&sig[..6]));
+    put(
+        "es_sig",
+        words
+            .chunks_exact(16)
+            .map(|w| F128::from(u128::from_le_bytes(w.try_into().expect("16 bytes"))))
+            .collect(),
+    );
+    put("es_edge", nibbles(&sig[sig.len() - 10..]));
     let witness = streams.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
     (witness, cells(&debit_statement(step, position_prev, root_prev)))
 }

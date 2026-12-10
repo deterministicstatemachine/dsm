@@ -385,6 +385,16 @@ pub struct Successor {
     pub sign_digest: D32,
     /// `successor_evidence_addr`.
     pub addr: D32,
+    /// The operation's own signature, which the operation digest hashes.
+    pub operation_signature: Vec<u8>,
+}
+
+/// The length of the operation's own signature the step program hashes: one SPHINCS+-256f signature.
+pub const OPERATION_SIGNATURE_LEN: usize = 49_856;
+
+/// `substrate_signing_digest`: what the device's key signs for its successor.
+pub fn substrate_sign_digest(genesis: &D32, device: &D32, c_dsm_plus: &D32, operation_digest: &D32) -> D32 {
+    h(TAG_SUBSTRATE_SIGN, &[genesis, device, c_dsm_plus, operation_digest])
 }
 
 /// The digest of a transfer of the native token with its signature empty, from its fields: `Operation::to_bytes` of
@@ -396,6 +406,18 @@ pub fn cleared_transfer_digest(
     locked: u64,
     terms_commitment: &D32,
 ) -> D32 {
+    transfer_digest(to_device, to_genesis, amount, locked, terms_commitment, &[])
+}
+
+/// The digest of that transfer carrying `signature`: the operation digest the step program hashes in one pass.
+pub fn transfer_digest(
+    to_device: &D32,
+    to_genesis: &D32,
+    amount: u64,
+    locked: u64,
+    terms_commitment: &D32,
+    signature: &[u8],
+) -> D32 {
     let commit = h(TAG_POLICY, &[&ERA_POLICY]);
     let mut op = vec![OP_TRANSFER];
     for field in [
@@ -405,7 +427,7 @@ pub fn cleared_transfer_digest(
         &commit,
         terms_commitment,
         &ERA_POLICY,
-        &[],
+        signature,
     ] {
         op.extend((field.len() as u32).to_le_bytes());
         op.extend(field);
@@ -454,7 +476,11 @@ pub fn successor<'a>(evidence: &'a [u8], genesis: &D32, device: &D32) -> Checked
     let terms_commitment = d32(c.bytes_le()?, c.what)?;
     let token_policy = c.bytes_le()?;
     let cleared_len = operation.len() - c.bytes.len();
-    let _signature_of_the_operation = c.bytes_le()?;
+    let operation_signature = c.bytes_le()?;
+    require(
+        operation_signature.len() == OPERATION_SIGNATURE_LEN,
+        "an operation signature of another length has no reference here",
+    )?;
     require(
         c.bytes.is_empty(),
         "a transfer with an authority policy has no reference here",
@@ -482,7 +508,19 @@ pub fn successor<'a>(evidence: &'a [u8], genesis: &D32, device: &D32) -> Checked
         cleared_operation_digest == cleared_transfer_digest(&to_device, &to_genesis, amount, locked, &terms_commitment),
         "the operation is not the transfer its fields encode",
     )?;
-    let sign_digest = h(TAG_SUBSTRATE_SIGN, &[genesis, device, &c_dsm_plus, &operation_digest]);
+    require(
+        operation_digest
+            == transfer_digest(
+                &to_device,
+                &to_genesis,
+                amount,
+                locked,
+                &terms_commitment,
+                operation_signature,
+            ),
+        "the operation is not the transfer its fields encode",
+    )?;
+    let sign_digest = substrate_sign_digest(genesis, device, &c_dsm_plus, &operation_digest);
     let successor = Successor {
         to_device,
         to_genesis,
@@ -495,6 +533,7 @@ pub fn successor<'a>(evidence: &'a [u8], genesis: &D32, device: &D32) -> Checked
         c_dsm_plus,
         sign_digest,
         addr: h(TAG_SUCCESSOR_EVIDENCE, &[evidence]),
+        operation_signature: operation_signature.to_vec(),
     };
     Ok((successor, signature))
 }

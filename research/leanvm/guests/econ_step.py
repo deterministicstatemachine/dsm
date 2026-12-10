@@ -11,9 +11,11 @@
 # - the balance leaf before folds to the root before, and the leaf after, over the same siblings, to the root;
 # - the manifest's address over the authority position and the three evidence addresses;
 # - the digest the device's key signs for its successor.
-# What it takes as given, and names in its statement for another proof or a native check to hold: the operation's
-# digest and the relationship commitment C (both hash the signed operation), the address of the successor evidence,
-# the authority position and the address of its evidence, and the address of the witness.
+# - the operation's digest, in one pass over the operation's bytes: the cleared operation's, its signature's length
+#   and its signature.
+# What it takes as given, and names in its statement for another proof or a native check to hold: the relationship
+# commitment C, the address of the successor evidence, the authority position and the address of its evidence, and
+# the address of the witness.
 #
 # It is compiled with vault_step.py's value, integer and hashing routines (crates/vault_step/src/econ_program.rs).
 from snark_lib import *
@@ -31,6 +33,13 @@ ES_COMMIT = ES_COMMIT_PLACEHOLDER
 ES_ENV_BALANCE = [0, 31, 0, 1]
 ES_ENV_MANIFEST = [0, 28, 0, 1]
 ES_OP_TRANSFER = 39
+# The operation's own signature: one SPHINCS+-256f signature, 49,856 bytes. The operation digest hashes the cleared
+# operation's first 246 bytes, its length (u32le) and it: 50,106 bytes, 49 chunks, the last of 15 blocks, 58 bytes in
+# its last. Bytes 250 to 256 of the message and its last 10 are hinted as digits; the 3,115 16-byte words between, which
+# nothing but this hash reads, as cells: any cell is the 16 bytes it holds.
+ES_OP_SIG_LEN = 49856
+ES_OP_CELLS = 3132
+ES_OP_WORDS = 3115
 
 # ---- body ----
 
@@ -67,6 +76,193 @@ def es_put_le32(m, at: Const, v: Const):
     return
 
 
+def es_hash(m, n: Const):
+    # BLAKE3 of the n bytes whose nibble patterns m holds, n <= 1024: hash_msg's one chunk, its full blocks in a loop
+    # (the program stays short), the last block read only up to byte n.
+    cb = HeapBuf(34)
+    cb[1] = B3_IV0
+    cb[GEN] = B3_IV1
+    for jg in mul_range(1, GEN ** ((n - 1) // 64)):
+        pb = m * pow2k(jg, 7)
+        mc = StackBuf(4)
+        for c in unroll(0, 4):
+            lo = 0
+            hi = 0
+            for k in unroll(0, 16):
+                lo = lo + pb[GEN ** (32 * c + k)] * GEN ** (4 * k)
+                hi = hi + pb[GEN ** (32 * c + 16 + k)] * GEN ** (4 * k)
+            mc[c] = lo + Y_TOWER * hi
+        fl = HeapBuf(1)
+        if jg == 1:
+            fl[1] = 1
+        else:
+            fl[1] = 0
+        j2 = jg * jg
+        cv = StackBuf(2)
+        cv[0] = cb[j2]
+        cv[1] = cb[j2 * GEN]
+        md = StackBuf(1)
+        md[0] = (64 + fl[1] * TWO_32) * Y_TOWER
+        nxt = StackBuf(2)
+        blake3(mc[0:2], mc[2:4], cv, md[0], nxt)
+        cb[j2 * GEN ** 2] = nxt[0]
+        cb[j2 * GEN ** 3] = nxt[1]
+    blk = (n - 1) // 64
+    mc = StackBuf(4)
+    for c in unroll(0, 4):
+        lo = 0
+        hi = 0
+        for k in unroll(0, 16):
+            if const((2 * (64 * blk + 16 * c) + k) // (2 * n) == 0):
+                lo = lo + m[GEN ** (2 * (64 * blk + 16 * c) + k)] * GEN ** (4 * k)
+            if const((2 * (64 * blk + 16 * c) + k + 16) // (2 * n) == 0):
+                hi = hi + m[GEN ** (2 * (64 * blk + 16 * c) + k + 16)] * GEN ** (4 * k)
+        mc[c] = lo + Y_TOWER * hi
+    cv = StackBuf(2)
+    cv[0] = cb[GEN ** (2 * blk)]
+    cv[1] = cb[GEN ** (2 * blk + 1)]
+    out = StackBuf(2)
+    if const(blk == 0):
+        blake3(mc[0:2], mc[2:4], cv, const((n + 11 * TWO_32) * Y_TOWER), out)
+    else:
+        blake3(mc[0:2], mc[2:4], cv, const((n - 64 * blk + 10 * TWO_32) * Y_TOWER), out)
+    return out
+
+
+def es_cell(p):
+    # The cell of the 16 bytes whose 32 nibble patterns p holds.
+    lo = 0
+    hi = 0
+    for k in unroll(0, 16):
+        lo = lo + p[GEN ** k] * GEN ** (4 * k)
+        hi = hi + p[GEN ** (16 + k)] * GEN ** (4 * k)
+    return lo + Y_TOWER * hi
+
+
+def es_edge(p, at: Const, n: Const, nib):
+    # n bytes of the stream `es_edge` as nibble patterns at byte `at` of p: 2n digits, each range-checked.
+    d = HeapBuf(GEN ** (2 * n))
+    hint_witness(d[0 : 2 * n], "es_edge")
+    for k in unroll(0, 2 * n):
+        dk = d[GEN ** k]
+        assert log(dk) < 16
+        p[GEN ** (2 * at + k)] = nib[dk]
+    return
+
+
+def es_op_chunk(oc, cg, nbk, last_len, ct, ch):
+    # Chunk c (cg = g^c) of the operation's message, 64 cells from cell 64 c, nbk = g^(its blocks), its last block
+    # last_len bytes long; its chaining value to ch at 2c.
+    pc = oc * pow2k(cg, 6)
+    cb = HeapBuf(34)
+    cb[1] = B3_IV0
+    cb[GEN] = B3_IV1
+    for jg in mul_range(1, nbk):
+        pb = pc * pow2k(jg, 2)
+        mc = StackBuf(4)
+        mc[0] = pb[1]
+        mc[1] = pb[GEN]
+        mc[2] = pb[GEN ** 2]
+        mc[3] = pb[GEN ** 3]
+        fl = HeapBuf(3)
+        if jg == 1:
+            fl[1] = 1
+        else:
+            fl[1] = 0
+        if jg * GEN == nbk:
+            fl[GEN] = 2
+            fl[GEN ** 2] = last_len
+        else:
+            fl[GEN] = 0
+            fl[GEN ** 2] = 64
+        j2 = jg * jg
+        cv = StackBuf(2)
+        cv[0] = cb[j2]
+        cv[1] = cb[j2 * GEN]
+        md = StackBuf(1)
+        md[0] = (fl[GEN ** 2] + (fl[1] + fl[GEN]) * TWO_32) * Y_TOWER + ct[cg]
+        nxt = StackBuf(2)
+        blake3(mc[0:2], mc[2:4], cv, md[0], nxt)
+        cb[j2 * GEN ** 2] = nxt[0]
+        cb[j2 * GEN ** 3] = nxt[1]
+    c2 = cg * cg
+    k2 = nbk * nbk
+    ch[c2] = cb[k2]
+    ch[c2 * GEN] = cb[k2 * GEN]
+    return
+
+
+def es_parent(l0, l1, r0, r1, root: Const):
+    # A BLAKE3 parent node over two chaining values, flagged the root at the top (vault_step.py's `parent`).
+    m = StackBuf(4)
+    m[0] = l0
+    m[1] = l1
+    m[2] = r0
+    m[3] = r1
+    cv = StackBuf(2)
+    cv[0] = B3_IV0
+    cv[1] = B3_IV1
+    o = StackBuf(2)
+    if const(root == 1):
+        blake3(m[0:2], m[2:4], cv, const((64 + 12 * TWO_32) * Y_TOWER), o)
+    else:
+        blake3(m[0:2], m[2:4], cv, const((64 + 4 * TWO_32) * Y_TOWER), o)
+    return o
+
+
+def es_subtree(ch, base: Const, k: Const):
+    # The BLAKE3 parent over the 2^k chunk values from chunk `base` (k <= 5), not the root. Level l of the tree sits
+    # at cell 2 (2^(k+1) - 2^(k-l+1)) of one buffer.
+    lv = StackBuf(128)
+    for i in unroll(0, 2 ** (k + 1)):
+        lv[i] = ch[GEN ** (2 * base + i)]
+    for l in unroll(0, k):
+        for i in unroll(0, 2 ** (k - l - 1)):
+            o = es_parent(lv[2 * (2 ** (k + 1) - 2 ** (k - l + 1)) + 4 * i], lv[2 * (2 ** (k + 1) - 2 ** (k - l + 1)) + 4 * i + 1], lv[2 * (2 ** (k + 1) - 2 ** (k - l + 1)) + 4 * i + 2], lv[2 * (2 ** (k + 1) - 2 ** (k - l + 1)) + 4 * i + 3], 0)
+            lv[2 * (2 ** (k + 1) - 2 ** (k - l)) + 2 * i] = o[0]
+            lv[2 * (2 ** (k + 1) - 2 ** (k - l)) + 2 * i + 1] = o[1]
+    t = StackBuf(2)
+    t[0] = lv[2 * (2 ** (k + 1) - 2)]
+    t[1] = lv[2 * (2 ** (k + 1) - 2) + 1]
+    return t
+
+
+def es_operation_digest(om, nib):
+    # The operation digest: BLAKE3 of the cleared operation's first 246 bytes (om, from the tag on), the signature's
+    # length and the signature. Returns its two cells.
+    ct = HeapBuf(49)
+    for c in unroll(0, 49):
+        ct[GEN ** c] = c
+    oc = HeapBuf(ES_OP_CELLS)
+    for i in unroll(0, 15):
+        oc[GEN ** i] = es_cell(om * GEN ** (32 * i))
+    # Cell 15: bytes 240 to 246 of om, u32le(ES_OP_SIG_LEN), the signature's first 6 bytes.
+    e = HeapBuf(32)
+    for k in unroll(0, 12):
+        e[GEN ** k] = om[GEN ** (480 + k)]
+    for k in unroll(0, 8):
+        e[GEN ** (12 + k)] = const((ES_OP_SIG_LEN // 16 ** k) % 16)
+    es_edge(e, 10, 6, nib)
+    oc[GEN ** 15] = es_cell(e)
+    hint_witness(oc[16 : 16 + ES_OP_WORDS], "es_sig")
+    # The last cell: the signature's last 10 bytes, then BLAKE3's zero padding.
+    t = HeapBuf(32)
+    es_edge(t, 0, 10, nib)
+    for k in unroll(20, 32):
+        t[GEN ** k] = 0
+    oc[GEN ** (ES_OP_CELLS - 1)] = es_cell(t)
+    ch = HeapBuf(98)
+    for cg in mul_range(1, GEN ** 48):
+        es_op_chunk(oc, cg, GEN ** 16, 64, ct, ch)
+    es_op_chunk(oc, GEN ** 48, GEN ** 15, 58, ct, ch)
+    # 49 chunks: the first 32, then 16, then the last.
+    a = es_subtree(ch, 0, 5)
+    b = es_subtree(ch, 32, 4)
+    r = es_parent(b[0], b[1], ch[GEN ** 96], ch[GEN ** 97], 0)
+    od = es_parent(a[0], a[1], r[0], r[1], 1)
+    return od
+
+
 def es_debit(out):
     # The step's cells in `out`: the genesis and the device, the root before and after (two cells each), the
     # position before and after (`int_limb`), the statement digest, the authority position (two cells each).
@@ -83,7 +279,6 @@ def es_debit(out):
     dv0, dv1, dvp, dvd = es_value(nib)  # the device
     rp0, rp1, rpp, rpd = es_value(nib)  # the root before
     cp0, cp1, cpp, cpd = es_value(nib)  # the relationship commitment C
-    od0, od1, odp, odd = es_value(nib)  # the operation's digest
     td0, td1, tdp, tdd = es_value(nib)  # the recipient's device
     tg0, tg1, tgp, tgd = es_value(nib)  # the recipient's genesis
     tm0, tm1, tmp, tmd = es_value(nib)  # the transfer's terms commitment
@@ -143,8 +338,10 @@ def es_debit(out):
         om[GEN ** (412 + 2 * i)] = const(ES_POLICY[i] % 16)
         om[GEN ** (413 + 2 * i)] = const(ES_POLICY[i] // 16)
     es_put_le32(om, 246, 0)
-    cleared = hash_msg(om, 250)
+    cleared = es_hash(om, 250)
     clp, cld = value_nibbles(cleared[0], cleared[1], nib)
+    od = es_operation_digest(om, nib)
+    odp, odd = value_nibbles(od[0], od[1], nib)
 
     # ---- the balance leaf: its key, and its value before and after ----
     km = HeapBuf(248)
@@ -158,7 +355,7 @@ def es_debit(out):
     for i in unroll(0, 32):
         km[GEN ** (184 + 2 * i)] = const(ES_COMMIT[i] % 16)
         km[GEN ** (185 + 2 * i)] = const(ES_COMMIT[i] // 16)
-    key = hash_msg(km, 124)
+    key = es_hash(km, 124)
     kp, kd = value_nibbles(key[0], key[1], nib)
     lm = HeapBuf(142)
     lm2 = HeapBuf(142)
@@ -183,8 +380,8 @@ def es_debit(out):
         lm2[GEN ** (63 + 2 * i)] = const(ES_COMMIT[i] // 16)
     put_u64_be(lm, 63, before, nib)
     put_u64_be(lm2, 63, after, nib)
-    value_pre = hash_msg(lm, 71)
-    value_post = hash_msg(lm2, 71)
+    value_pre = es_hash(lm, 71)
+    value_post = es_hash(lm2, 71)
 
     # ---- the tree: the leaf before against the root before; the same siblings give the root ----
     rb = HeapBuf(256)
@@ -237,7 +434,7 @@ def es_debit(out):
     put_value(mm, 136, sap)
     for i in unroll(336, 346):
         mm[GEN ** i] = 0  # no offline boundary, and an empty provenance index
-    manifest = hash_msg(mm, 173)
+    manifest = es_hash(mm, 173)
     mfp, mfd = value_nibbles(manifest[0], manifest[1], nib)
 
     # ---- what the device's key signs for its successor ----
@@ -251,7 +448,7 @@ def es_debit(out):
     put_value(sm, 63, dvp)
     put_value(sm, 95, cpp)
     put_value(sm, 127, odp)
-    signed = hash_msg(sm, 159)
+    signed = es_hash(sm, 159)
     sgp, sgd = value_nibbles(signed[0], signed[1], nib)
 
     # ---- the statement ----
@@ -278,7 +475,7 @@ def es_debit(out):
     put_value(st, 456, tdp)
     put_value(st, 488, tgp)
     put_u64_be(st, 520, amount, nib)
-    statement = hash_msg(st, 528)
+    statement = es_hash(st, 528)
     out[GEN ** 0] = g0
     out[GEN ** 1] = g1
     out[GEN ** 2] = dv0
