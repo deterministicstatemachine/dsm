@@ -6678,6 +6678,7 @@ rust-zero-id	dsm_client/deterministic_state_machine/dsm/tests/device_tree_root_l
 rust-zero-id	dsm_client/deterministic_state_machine/dsm/tests/device_tree_root_lifecycle_test.rs	aadfcf4f80d2f5d0
 rust-zero-id	dsm_client/deterministic_state_machine/dsm/tests/economic_provenance_semantics.rs	367b21210d1de853
 rust-zero-id	dsm_client/deterministic_state_machine/dsm/tests/economic_provenance_wire.rs	367b21210d1de853
+rust-zero-id	dsm_client/deterministic_state_machine/dsm/tests/economic_root_cell_vector.rs	c8b1968fd2e8ee50
 rust-zero-id	dsm_client/deterministic_state_machine/dsm/tests/economic_root_primitives.rs	5d90293368b7306d
 rust-zero-id	dsm_client/deterministic_state_machine/dsm/tests/economic_root_primitives.rs	5d90293368b7306d
 rust-zero-id	dsm_client/deterministic_state_machine/dsm/tests/economic_root_primitives.rs	5d90293368b7306d
