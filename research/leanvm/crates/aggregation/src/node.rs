@@ -16,7 +16,7 @@ use super::hints::{Hints, lean_sphincs_hints, lean_xmss_hints};
 use super::proof::{AggregateProof, is_sorted};
 use super::statement::{lean_sphincs_claim_cells, lean_xmss_claim_cells, list_split, slot_cells, statement_digest};
 use super::{
-    AggregateClaims, EconomicChain, EconomicClaims, GuestVersion, MAX_LOG_INV_RATE, MAX_RECURSIONS, MIN_LOG_INV_RATE,
+    AggregateClaims, EconomicClaims, EconomicKind, EconomicStatement, GuestVersion, MAX_LOG_INV_RATE, MAX_RECURSIONS, MIN_LOG_INV_RATE,
     OutputClaims,
 };
 use fiat_shamir_prover::merkle::hash_to_scalars;
@@ -110,11 +110,11 @@ pub fn aggregate_with_vault<P: Prover>(
     Ok((claims.claims, proof, stats))
 }
 
-/// Research build: [`aggregate_with_vault`] on the second program, whose statement carries one economic chain after
-/// its vault chains. Its children are proofs of the second program, each with its claims.
+/// Research build: [`aggregate_with_vault`] on the second program, whose statement carries one economic statement
+/// after its vault chains. Its children are proofs of the second program, each with its claims.
 ///
-/// With `economic`, the node proves that step in its economic slot, extending the chain of the child that ends where
-/// the step starts, if one does; without it, the node states no economic chain.
+/// With `economic_step`, the node proves that step in its economic slot: the first from the activation root, or one
+/// extending the carry among the children that ends where the step starts; without it, the node states none.
 #[allow(clippy::too_many_arguments)]
 pub fn aggregate_economic<P: Prover>(
     children: &[(EconomicClaims, AggregateProof)],
@@ -144,13 +144,13 @@ pub fn aggregate_economic<P: Prover>(
     )
 }
 
-/// One node of the program of `version`. `child_economic` is each child's economic chain, in the children's order:
+/// One node of the program of `version`. `child_economic` is each child's economic statement, in the children's order:
 /// none of them under the first program, whose statement has no cell for one.
 #[allow(clippy::too_many_arguments)]
 fn aggregate_node<P: Prover>(
     version: GuestVersion,
     children: &[(AggregateClaims, AggregateProof)],
-    child_economic: &[Option<EconomicChain>],
+    child_economic: &[Option<EconomicStatement>],
     mut raw_lean_xmss: Vec<(LeanXmssPublicKey, lean_xmss::Message, LeanXmssSignature)>,
     mut raw_lean_sphincs: Vec<(LeanSphincsPublicKey, lean_sphincs::Message, LeanSphincsSignature)>,
     blobs: Option<&lean_da::BlobMatrix>,
@@ -483,8 +483,10 @@ fn aggregate_node<P: Prover>(
         });
     }
 
-    // Research build: the economic step, extending the chain of the device that one of the children carries to the
-    // step's state before, under the same authority.
+    // Research build: the economic step (DSM Amendment A46, not in force). The first step, from the activation root
+    // at position 0, names A46's `c_0`; every other extends the carry one of the children is, of the same register at
+    // the step's position and root before, under the same authority. A step is never a parent: the program reads
+    // the child's mark and takes only a carry's. Without such a child the run is refused.
     let mut economic = None;
     if version == GuestVersion::V2 {
         hints.push("ec_on", vec![bit(economic_step.is_some())]);
@@ -501,30 +503,54 @@ fn aggregate_node<P: Prover>(
                 hints.push(&name, entry);
             }
         }
+        let network = step.claim.storage_set_id;
         let authority = step.manifest.authority_position;
-        let prev = children.iter().enumerate().find_map(|(child, (claims, proof))| {
-            let chain = child_economic[child].as_ref()?;
-            let extends = chain.genesis == step.claim.genesis
-                && chain.device == step.claim.device
-                && chain.root_last == *root_prev
-                && chain.position_last == *position_prev
-                && chain.authority == authority;
-            extends.then(|| (child, *chain, proof.commitment_of(version, claims, Some(chain))))
+        let first = *position_prev == 0;
+        let parent = (!first).then(|| {
+            children.iter().enumerate().find_map(|(child, (claims, proof))| {
+                let carry = child_economic[child].as_ref()?;
+                let extends = carry.kind == EconomicKind::Carry
+                    && carry.network == network
+                    && carry.genesis == step.claim.genesis
+                    && carry.device == step.claim.device
+                    && carry.root == *root_prev
+                    && carry.position == *position_prev
+                    && carry.authority == authority;
+                extends.then(|| (child, *carry, proof.commitment_of(version, claims, Some(carry))))
+            })
         });
-        hints.push("ec_chained", vec![bit(prev.is_some())]);
-        if let Some((child, _, _)) = prev {
-            hints.push("ec_extends", vec![count(child)]);
-        }
-        economic = Some(EconomicChain {
+        let c0 = vault_step::econ::activation_commitment(&network, &step.claim.genesis, &step.claim.device);
+        let (claim_prev, proof_prev, anchors, parent_digest) = match parent {
+            None => ([0; 32], c0, [0; 32], c0),
+            Some(None) => {
+                // No carry to extend: the program is told the first child, which is none, and refuses the run.
+                hints.push("ec_extends", vec![count(0)]);
+                ([0; 32], [0; 32], [0; 32], [0; 32])
+            }
+            Some(Some((child, carry, commitment))) => {
+                hints.push("ec_extends", vec![count(child)]);
+                (carry.claim, carry.proof, carry.anchors, commitment)
+            }
+        };
+        economic = Some(EconomicStatement {
+            kind: EconomicKind::Step,
+            network,
             genesis: step.claim.genesis,
             device: step.claim.device,
-            root_first: prev.map_or(*root_prev, |(_, chain, _)| chain.root_first),
-            root_last: step.witness.root,
-            position_first: prev.map_or(*position_prev, |(_, chain, _)| chain.position_first),
-            position_last: position_prev + 1,
-            step: vault_step::econ_program::debit_statement(step, *position_prev, root_prev),
+            position: position_prev + 1,
+            root_prev: *root_prev,
+            root: step.witness.root,
+            claim_prev,
+            proof_prev,
+            operation: step.successor.operation_digest,
+            witness: step.manifest.witness_addr,
+            anchors,
+            manifest: step.manifest.addr,
             authority,
-            parent: prev.map_or(*root_prev, |(_, _, commitment)| commitment),
+            parent: parent_digest,
+            proof: [0; 32],
+            claim: [0; 32],
+            owed: vault_step::econ_program::debit_statement(step, *position_prev, root_prev),
         });
     }
 

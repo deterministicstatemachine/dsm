@@ -73,7 +73,7 @@ thread_local! {
 thread_local! {
     /// The economic chain the next node this thread aggregates says its statement carries, whatever its run wrote
     /// to the slot: what a prover that claims a register it did not prove puts in its public input.
-    pub(super) static STATES: std::cell::Cell<Option<claims::EconomicChain>> = const { std::cell::Cell::new(None) };
+    pub(super) static STATES: std::cell::Cell<Option<claims::EconomicStatement>> = const { std::cell::Cell::new(None) };
 }
 
 /// The `hint_witness` streams of a run: each a name and its entries, in the order the guest pops them.

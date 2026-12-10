@@ -55,7 +55,7 @@ mod statement;
 mod tests;
 
 pub use claims::{
-    AggregateClaims, EconomicChain, EconomicClaims, GuestVersion, LeanSphincsClaim, LeanXmssClaim, OutputClaims,
+    AggregateClaims, EconomicClaims, EconomicKind, EconomicStatement, GuestVersion, LeanSphincsClaim, LeanXmssClaim, OutputClaims,
     VAULT_SLOTS, VaultChain,
 };
 pub use error::AggregateError;

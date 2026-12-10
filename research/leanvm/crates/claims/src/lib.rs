@@ -55,40 +55,81 @@ pub struct VaultChain {
 /// Research build: which program a proof is of. A proof verifies against a statement that leads with its program's
 /// digest, so a proof of one program is no proof of the other, and a node verifies children of its own program only.
 ///
-/// `V1` is the program of every vault proof made so far. `V2` adds one economic chain to a statement.
+/// `V1` is the program of every vault proof made so far. `V2` adds one economic statement to a statement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GuestVersion {
     V1,
     V2,
 }
 
-/// Research build: one device's economic register over a run of steps, as the second program states it, the way a
-/// [`VaultChain`] states a vault's: the device (its genesis and its id), the root and position the chain starts from
-/// and the root and position its last step leaves, the statement digest of that last step (`econ_step.py`), the
-/// authority position the chain's steps are under, and `parent`: the commitment of the proof the last step extended,
-/// or, for a chain that starts at this step, the root it starts from.
+/// Research build: what a proof of the second program states of one position of a device's economic register
+/// (DSM Amendment A46, not in force). A **step** proves the step from `root_prev` to `root` and the bundle's
+/// relations; a **carry** (the finality merge, made after the claim is registered) verifies that step's proof,
+/// establishes the claim's signature and its finality at its cell, and states the same fields with `proof` and
+/// `claim` filled. Only a carry is ever a parent or a credit's source.
 ///
-/// A chain states where it starts. A reader takes a chain as the device's register only when it starts at the
-/// activation root at position 0.
+/// A46's statement `z_q = (N, G, DevID, q, ρ_{q−1}, ρ_q, a_{q−1}, c_{q−1}, o_q, w_q, H(b_q), ν)` is here field for
+/// field: `network`, `genesis`, `device`, `position`, `root_prev`, `root`, `claim_prev`, `proof_prev`, `operation`,
+/// `witness`, `anchors`, and ν is the program, bound by the statement digest's environment seed. Added: `manifest`
+/// (the admission manifest's address, which commits the bundle), `authority` (the authority position), `parent`
+/// (the statement digest of the parent carry, or A46's `c_0` at activation), the kind, and in a carry `proof`
+/// (`c_q`, the step proof's statement digest, what the claim names) and `claim` (`a_q`, the claim's reference).
+/// `owed` is A46's owed set: in a step, the digest of the facts it takes as given (the successor evidence's
+/// relations and the signatures over it), which the carry discharges; zero in a carry, which owes nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct EconomicChain {
+pub struct EconomicStatement {
+    pub kind: EconomicKind,
+    pub network: [u8; 32],
     pub genesis: [u8; 32],
     pub device: [u8; 32],
-    pub root_first: [u8; 32],
-    pub root_last: [u8; 32],
-    pub position_first: u64,
-    pub position_last: u64,
-    pub step: [u8; 32],
+    pub position: u64,
+    pub root_prev: [u8; 32],
+    pub root: [u8; 32],
+    pub claim_prev: [u8; 32],
+    pub proof_prev: [u8; 32],
+    pub operation: [u8; 32],
+    pub witness: [u8; 32],
+    pub anchors: [u8; 32],
+    pub manifest: [u8; 32],
     pub authority: [u8; 32],
     pub parent: [u8; 32],
+    pub proof: [u8; 32],
+    pub claim: [u8; 32],
+    pub owed: [u8; 32],
+}
+
+/// A step, not yet final, or a carry, the step's claim final at its cell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EconomicKind {
+    #[default]
+    Step,
+    Carry,
+}
+
+impl EconomicKind {
+    /// The statement's mark cell: a vault chain's is 1, an economic step's 2, a carry's 3.
+    pub fn mark(self) -> u8 {
+        match self {
+            Self::Step => 2,
+            Self::Carry => 3,
+        }
+    }
+
+    fn from_mark(mark: u8) -> Option<Self> {
+        match mark {
+            2 => Some(Self::Step),
+            3 => Some(Self::Carry),
+            _ => None,
+        }
+    }
 }
 
 /// Research build: the claims of a proof of the second program: the first program's, and at most one economic
-/// chain.
+/// statement.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EconomicClaims {
     pub claims: AggregateClaims,
-    pub economic: Option<EconomicChain>,
+    pub economic: Option<EconomicStatement>,
 }
 
 /// Which covered claims an aggregation proves.
@@ -222,45 +263,71 @@ impl VaultChain {
     }
 }
 
-impl EconomicChain {
+impl EconomicStatement {
     /// The byte length of [`Self::to_bytes`].
-    pub const BYTES: usize = 7 * 32 + 16;
+    pub const BYTES: usize = 1 + 16 * 32 + 8;
 
-    /// The genesis, the device, the first and last roots, the first and last positions (`u64`, little-endian), the
-    /// step, the authority and the parent.
+    /// The digests, in the statement's order.
+    pub fn digests(&self) -> [&[u8; 32]; 16] {
+        [
+            &self.network,
+            &self.genesis,
+            &self.device,
+            &self.root_prev,
+            &self.root,
+            &self.claim_prev,
+            &self.proof_prev,
+            &self.operation,
+            &self.witness,
+            &self.anchors,
+            &self.manifest,
+            &self.authority,
+            &self.parent,
+            &self.proof,
+            &self.claim,
+            &self.owed,
+        ]
+    }
+
+    /// The kind's mark, the sixteen digests in [`Self::digests`]' order, then the position (`u64`, little-endian).
     pub fn to_bytes(&self) -> [u8; Self::BYTES] {
         let mut out = Vec::with_capacity(Self::BYTES);
-        for field in [&self.genesis, &self.device, &self.root_first, &self.root_last] {
+        out.push(self.kind.mark());
+        for field in self.digests() {
             out.extend(field);
         }
-        out.extend(self.position_first.to_le_bytes());
-        out.extend(self.position_last.to_le_bytes());
-        for field in [&self.step, &self.authority, &self.parent] {
-            out.extend(field);
-        }
+        out.extend(self.position.to_le_bytes());
         out.try_into().expect("the fields' lengths")
     }
 
-    /// Reads [`Self::to_bytes`] back.
-    pub fn from_bytes(bytes: &[u8; Self::BYTES]) -> Self {
-        let d32 = |at: usize| -> [u8; 32] { bytes[at..at + 32].try_into().unwrap() };
-        let u64_at = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
-        Self {
-            genesis: d32(0),
-            device: d32(32),
-            root_first: d32(64),
-            root_last: d32(96),
-            position_first: u64_at(128),
-            position_last: u64_at(136),
-            step: d32(144),
-            authority: d32(176),
-            parent: d32(208),
-        }
+    /// Reads [`Self::to_bytes`] back; `None` for a mark that is no kind's.
+    pub fn from_bytes(bytes: &[u8; Self::BYTES]) -> Option<Self> {
+        let d32 = |i: usize| -> [u8; 32] { bytes[1 + 32 * i..33 + 32 * i].try_into().expect("32 bytes") };
+        Some(Self {
+            kind: EconomicKind::from_mark(bytes[0])?,
+            network: d32(0),
+            genesis: d32(1),
+            device: d32(2),
+            root_prev: d32(3),
+            root: d32(4),
+            claim_prev: d32(5),
+            proof_prev: d32(6),
+            operation: d32(7),
+            witness: d32(8),
+            anchors: d32(9),
+            manifest: d32(10),
+            authority: d32(11),
+            parent: d32(12),
+            proof: d32(13),
+            claim: d32(14),
+            owed: d32(15),
+            position: u64::from_le_bytes(bytes[1 + 16 * 32..].try_into().expect("8 bytes")),
+        })
     }
 }
 
 impl EconomicClaims {
-    /// The first program's claims' bytes behind their length (`u32`, little-endian), then 0 for no economic chain or
+    /// The first program's claims' bytes behind their length (`u32`, little-endian), then 0 for no economic statement or
     /// 1 and the chain's bytes.
     pub fn to_bytes(&self) -> Vec<u8> {
         let claims = self.claims.to_bytes();
@@ -283,7 +350,7 @@ impl EconomicClaims {
         let claims = AggregateClaims::from_bytes(claims)?;
         let economic = match rest.split_first()? {
             (0, []) => None,
-            (1, chain) => Some(EconomicChain::from_bytes(chain.try_into().ok()?)),
+            (1, statement) => Some(EconomicStatement::from_bytes(statement.try_into().ok()?)?),
             _ => return None,
         };
         Some(Self { claims, economic })
@@ -296,29 +363,45 @@ mod tests {
 
     #[test]
     fn economic_claims_round_trip_and_are_canonical() {
-        let mut chain = EconomicChain {
-            position_first: 0x0102_0304_0506_0708,
-            position_last: 0x1112_1314_1516_1718,
-            ..EconomicChain::default()
+        let mut chain = EconomicStatement {
+            kind: EconomicKind::Carry,
+            position: 0x0102_0304_0506_0708,
+            ..EconomicStatement::default()
         };
         // Each field its own bytes, so a field read at another's offset shows.
         let mut fill = 1u8;
         for field in [
+            &mut chain.network,
             &mut chain.genesis,
             &mut chain.device,
-            &mut chain.root_first,
-            &mut chain.root_last,
-            &mut chain.step,
+            &mut chain.root_prev,
+            &mut chain.root,
+            &mut chain.claim_prev,
+            &mut chain.proof_prev,
+            &mut chain.operation,
+            &mut chain.witness,
+            &mut chain.anchors,
+            &mut chain.manifest,
             &mut chain.authority,
             &mut chain.parent,
+            &mut chain.proof,
+            &mut chain.claim,
+            &mut chain.owed,
         ] {
             *field = [fill; 32];
             fill += 1;
         }
         let bytes = chain.to_bytes();
-        assert_eq!(bytes[128..136], [8, 7, 6, 5, 4, 3, 2, 1]);
-        assert_eq!(bytes[144..176], [5; 32]);
-        assert_eq!(EconomicChain::from_bytes(&bytes), chain);
+        assert_eq!(bytes[0], 3);
+        assert_eq!(bytes[1 + 16 * 32..], [8, 7, 6, 5, 4, 3, 2, 1]);
+        assert_eq!(bytes[1 + 13 * 32..1 + 14 * 32], [14; 32]);
+        assert_eq!(EconomicStatement::from_bytes(&bytes), Some(chain));
+        // A mark that is no kind's is no statement.
+        for mark in [0, 1, 4] {
+            let mut other = bytes;
+            other[0] = mark;
+            assert_eq!(EconomicStatement::from_bytes(&other), None);
+        }
         for economic in [None, Some(chain)] {
             let claims = EconomicClaims {
                 claims: AggregateClaims {

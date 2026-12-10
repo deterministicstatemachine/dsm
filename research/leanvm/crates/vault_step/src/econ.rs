@@ -42,6 +42,8 @@ pub const TAG_DELEGATION_SENTINEL: &[u8] = b"DSM/devtree-delegation/genesis-sent
 pub const TAG_TRANSITION_SENTINEL: &[u8] = b"DSM/devtree-transition/genesis-sentinel/v1";
 pub const TAG_DEV_LEAF: &[u8] = b"DSM/dev-leaf";
 pub const TAG_DEV_MERKLE: &[u8] = b"DSM/dev-merkle";
+/// DSM Amendment A46 (not in force): the tag of the activation commitment `c_0`.
+pub const TAG_ACTIVATION: &[u8] = b"DSM/economic-proof/activation/v1";
 
 // ── ccb ─────────────────────────────────────────────────────────────────────
 
@@ -350,6 +352,17 @@ pub fn balance_leaf(key: &D32, policy_commit: &D32, amount: u64) -> D32 {
     state.extend(policy_commit);
     state.extend(amount.to_be_bytes());
     econ_leaf(key, &h(TAG_LEAF_STATE, &[&state]))
+}
+
+/// `tree::empty_economic_root`: the empty tree's root, the activation root `ρ_0`.
+pub fn empty_root() -> D32 {
+    (0..HEIGHT).fold(ABSENT_LEAF, |node, _| econ_node(&node, &node))
+}
+
+/// DSM Amendment A46 (not in force): `c_0 = H(DSM/economic-proof/activation/v1 ‖ N ‖ G ‖ DevID ‖ ρ_0)`, what the
+/// first position's proof names in place of a parent's commitment.
+pub fn activation_commitment(network: &D32, genesis: &D32, device: &D32) -> D32 {
+    h(TAG_ACTIVATION, &[network, genesis, device, &empty_root()])
 }
 
 /// `tree::root_from_path`: the root over `leaf` at `key`, its siblings deepest first.

@@ -179,3 +179,34 @@ fn the_operation_digest_is_the_hash_of_the_operation_carried() {
     common::stream(&mut w, "es_edge")[1][0] = F128::from(primitives::field::g_pow(16));
     common::refused(&p, "an edge digit of 16", &w, public);
 }
+
+/// The first step is the one from the activation root at position 0 (DSM Amendment A46): a step stated as the first
+/// from any other position or any other root does not prove.
+#[test]
+fn only_a_step_from_the_activation_root_at_position_0_is_the_first() {
+    use primitives::field::F128;
+    let p = econ_program();
+    // From position 0, but from Core's root before, which holds a balance: no first step.
+    lie("the first step from a root that is not the activation root", |_, q, _| *q = 0);
+    // Core's step, from position 1, told it is the first.
+    let (step, q, r) = cores_step();
+    let (mut witness, public) = econ_hints(&step, q, &r);
+    common::stream(&mut witness, "es_act")[0] = vec![F128::from(1u128)];
+    common::refused(&p, "a step from position 1 stated as the first", &witness, public);
+}
+
+/// A46's `c_0` as the reference computes it: over the network, the device and the empty tree's root, which is Core's.
+#[test]
+fn the_activation_root_is_the_empty_trees() {
+    let mut node = [0u8; 32];
+    for _ in 0..256 {
+        node = vault_step::reference::h(b"DSM/economic-smt-node/v1", &[&node, &node]);
+    }
+    assert_eq!(empty_root(), node);
+    let (step, _, _) = cores_step();
+    let c = &step.claim;
+    assert_eq!(
+        activation_commitment(&c.storage_set_id, &c.genesis, &c.device),
+        vault_step::reference::h(TAG_ACTIVATION, &[&c.storage_set_id, &c.genesis, &c.device, &node])
+    );
+}

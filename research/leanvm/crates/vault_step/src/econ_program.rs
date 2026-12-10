@@ -8,8 +8,8 @@
 //! authority_position ‖ authority_addr ‖ witness_addr ‖ to_device ‖ to_genesis ‖ u64_be(amount))`.
 
 use crate::econ::{
-    DebitStep, ERA_POLICY, TAG_ADMISSION_MANIFEST, TAG_BALANCE_KEY, TAG_LEAF_STATE, TAG_OPERATION_DIGEST,
-    TAG_SUBSTRATE_SIGN,
+    DebitStep, ERA_POLICY, TAG_ACTIVATION, TAG_ADMISSION_MANIFEST, TAG_BALANCE_KEY, TAG_LEAF_STATE,
+    TAG_OPERATION_DIGEST, TAG_SUBSTRATE_SIGN,
 };
 use crate::program::{byte_list, cells, digits_u128, gp, placeholders};
 use crate::reference::{D32, h};
@@ -56,6 +56,7 @@ fn layout_holds() {
         (TAG_ADMISSION_MANIFEST, 34),
         (TAG_SUBSTRATE_SIGN, 30),
         (TAG_DEBIT_STATEMENT, 31),
+        (TAG_ACTIVATION, 32),
     ] {
         assert_eq!(tag.len(), len, "{}", String::from_utf8_lossy(tag));
     }
@@ -71,6 +72,8 @@ pub fn econ_placeholders() -> BTreeMap<String, String> {
         ("ES_TAG_MANIFEST_PLACEHOLDER", byte_list(TAG_ADMISSION_MANIFEST)),
         ("ES_TAG_SUBSTRATE_PLACEHOLDER", byte_list(TAG_SUBSTRATE_SIGN)),
         ("ES_TAG_STATEMENT_PLACEHOLDER", byte_list(TAG_DEBIT_STATEMENT)),
+        ("ES_TAG_ACTIVATION_PLACEHOLDER", byte_list(TAG_ACTIVATION)),
+        ("ES_EMPTY_ROOT_PLACEHOLDER", byte_list(&crate::econ::empty_root())),
         ("ES_POLICY_PLACEHOLDER", byte_list(&ERA_POLICY)),
         (
             "ES_COMMIT_PLACEHOLDER",
@@ -120,7 +123,8 @@ pub fn debit_statement(step: &DebitStep<'_>, position_prev: u64, root_prev: &D32
 
 pub type Witness = Vec<(String, Vec<Vec<F128>>)>;
 
-/// A step's hint streams, in the order the program pops them, and its public input.
+/// A step's hint streams, in the order the program pops them, and its public input. The network A46 names is the
+/// register's storage set, the one the claim names; a step from position 0 is the first, from the activation root.
 pub fn econ_hints(step: &DebitStep<'_>, position_prev: u64, root_prev: &D32) -> (Witness, [F128; 2]) {
     let s = &step.successor;
     let m = &step.manifest;
@@ -139,6 +143,7 @@ pub fn econ_hints(step: &DebitStep<'_>, position_prev: u64, root_prev: &D32) -> 
         &m.authority_addr,
         &m.successor_addr,
         &m.witness_addr,
+        &step.claim.storage_set_id,
     ] {
         put("es_value", cells(value).to_vec());
     }
@@ -148,6 +153,7 @@ pub fn econ_hints(step: &DebitStep<'_>, position_prev: u64, root_prev: &D32) -> 
     let bit = |b: bool| F128::from(u128::from(b));
     put("es_gone", vec![bit(w.after == 0)]);
     put("es_side", vec![bit(s.to_device[..16] != step.claim.device[..16])]);
+    put("es_act", vec![bit(position_prev == 0)]);
     put("es_path", w.siblings.iter().flat_map(cells).collect());
     // The operation digest's message from byte 250: the signature, its first 6 and last 10 bytes as digits, the
     // 16-byte words between as cells.

@@ -1416,10 +1416,10 @@ fn the_second_program_states_no_economic_chain_without_a_step() {
         )
         .map(|(claims, proof, _)| (claims, proof))
     };
-    let chain = EconomicChain {
-        position_last: 1,
-        root_last: [7; 32],
-        ..EconomicChain::default()
+    let chain = EconomicStatement {
+        position: 1,
+        root: [7; 32],
+        ..EconomicStatement::default()
     };
     let mut nodes: Vec<(EconomicClaims, AggregateProof)> = Vec::new();
     for (i, f) in steps.iter().enumerate() {
@@ -1430,7 +1430,7 @@ fn the_second_program_states_no_economic_chain_without_a_step() {
         assert_eq!(claims.claims.vaults[0].r_last, f.public.r_next);
         assert!(proof.verify_economic(&claims), "node {i} verifies");
         // Its statement binds the economic slot: the proof is of no claims that state a chain there.
-        for economic in [EconomicChain::default(), chain] {
+        for economic in [EconomicStatement::default(), chain] {
             let stated = EconomicClaims {
                 economic: Some(economic),
                 ..claims.clone()
@@ -1484,141 +1484,57 @@ fn the_second_program_states_no_economic_chain_without_a_step() {
 const ECONOMIC_VECTOR: &[u8] =
     include_bytes!("../../../../../dsm_client/deterministic_state_machine/dsm/tests/vectors/economic_debit_step.bin");
 
-/// Research build: the economic chain is the vault chain's construction. A node proves Core's step at position 2 and
-/// states a chain that starts there; the next node verifies that proof as its child, proves the step at 3 from the
-/// state the child's chain ends at, and states the chain from the child's start, naming the child's proof as its
-/// parent. A chain stated otherwise, or a step hinted onto a chain it does not continue, does not prove.
+/// Research build (DSM Amendment A46, not in force): a step is the first, from the activation root at position 0, or
+/// it extends a carry. Core's step at 2 has neither: with no child it does not prove, nor when told it is the first,
+/// nor when told to extend a child that is none, nor when it states a parent its run did not write. The positive
+/// case needs a carry, which only the finality merge makes; it is tested with the merge.
 #[test]
-fn the_economic_step_extends_its_parent_proof_as_a_vault_step_does() {
+fn an_economic_step_extends_only_a_carry_or_the_activation_root() {
     StableProver::init();
     let fields = vault_step::econ::vector_fields(ECONOMIC_VECTOR).expect("the vector");
-    let [a, b] = vault_step::econ::vector_steps(&fields).expect("two steps");
+    let [a, _] = vault_step::econ::vector_steps(&fields).expect("two steps");
     let first = EconomicStep {
         step: vault_step::econ::debit_step(&a).expect("Core's step at 2"),
         position_prev: a.position_prev,
         root_prev: a.root_prev,
     };
-    let second = EconomicStep {
-        step: vault_step::econ::debit_step(&b).expect("Core's step at 3"),
-        position_prev: b.position_prev,
-        root_prev: b.root_prev,
-    };
     let node = |children: &[(EconomicClaims, AggregateProof)], step: &EconomicStep<'_>| {
-        let t = std::time::Instant::now();
-        let made =
-            aggregate_economic::<StableProver>(children, vec![], vec![], None, OutputClaims::All, 1, &[], Some(step));
-        if let Ok((_, _, stats)) = &made {
-            eprintln!(
-                "ECON-NODE children={} cycles={} prove_ms={:.0}",
-                children.len(),
-                stats.cycles,
-                t.elapsed().as_secs_f64() * 1e3
-            );
-        }
-        made.map(|(claims, proof, _)| (claims, proof))
+        aggregate_economic::<StableProver>(children, vec![], vec![], None, OutputClaims::All, 1, &[], Some(step))
+            .map(|(claims, proof, _)| (claims, proof))
     };
-
-    // The chain starts at the step at 2.
-    let start = node(&[], &first).expect("the step at 2");
-    let chain = start.0.economic.expect("a chain");
-    assert_eq!((chain.position_first, chain.position_last), (1, 2));
     assert_eq!(
-        (chain.root_first, chain.root_last),
-        (a.root_prev, first.step.witness.root)
-    );
-    assert_eq!(
-        chain.parent, a.root_prev,
-        "a chain that starts at its step names the root it starts from"
-    );
-    assert_eq!(chain.authority, first.step.manifest.authority_position);
-    assert!(start.1.verify_economic(&start.0));
-
-    // The step at 3 extends it.
-    let children = [start.clone()];
-    let next = node(&children, &second).expect("the step at 3");
-    let chain = next.0.economic.expect("a chain");
-    assert_eq!((chain.position_first, chain.position_last), (1, 3));
-    assert_eq!(
-        (chain.root_first, chain.root_last),
-        (a.root_prev, second.step.witness.root)
-    );
-    assert_eq!(
-        chain.parent,
-        start.1.commitment_economic(&start.0),
-        "the chain names the proof it extended"
-    );
-    assert!(next.1.verify_economic(&next.0));
-    let wire = AggregateProof::from_bytes_of(GuestVersion::V2, &next.1.to_bytes()).expect("decodes");
-    assert!(wire.verify_economic(&EconomicClaims::from_bytes(&next.0.to_bytes()).expect("decodes")));
-    // Any other chain is no statement of this proof.
-    for lie in [
-        EconomicChain {
-            position_first: 0,
-            ..chain
-        },
-        EconomicChain {
-            root_first: [0; 32],
-            ..chain
-        },
-        EconomicChain {
-            parent: a.root_prev,
-            ..chain
-        },
-        EconomicChain {
-            root_last: a.root_prev,
-            ..chain
-        },
-        EconomicChain {
-            position_last: 4,
-            ..chain
-        },
-    ] {
-        assert!(!next.1.verify_economic(&EconomicClaims {
-            economic: Some(lie),
-            ..next.0.clone()
-        }));
-    }
-
-    // A prover that publishes a chain its run did not write.
-    super::hints::STATES.set(Some(EconomicChain {
-        position_first: 0,
-        ..chain
-    }));
-    assert_eq!(
-        node(&children, &second).err(),
+        node(&[], &first).err(),
         Some(AggregateError::ProvingFailed),
-        "a chain from position 0"
+        "a step at 2 with no carry before it"
     );
-    super::hints::STATES.set(Some(EconomicChain {
-        parent: [0; 32],
-        ..chain
-    }));
-    assert_eq!(
-        node(&children, &second).err(),
-        Some(AggregateError::ProvingFailed),
-        "another parent"
-    );
-    // The step at 2 again, hinted onto the child's chain, which ends at 2, not at 1.
     FORGE.with(|forge| {
         *forge.borrow_mut() = Some(Box::new(|hints: &mut Hints| {
-            *hints.entry_mut("ec_chained", 0) = vec![F128::from(1u128)];
-            hints.push("ec_extends", vec![F128::from(primitives::field::g_pow(0))]);
+            *hints.entry_mut("es_act", 0) = vec![F128::from(1u128)];
         }))
     });
     assert_eq!(
-        node(&children, &first).err(),
+        node(&[], &first).err(),
         Some(AggregateError::ProvingFailed),
-        "a step onto a chain it does not continue"
+        "a step at 2 told it is the first"
     );
-    // The step at 3 claiming no parent while stating the child's start: the run writes its own start.
-    FORGE.with(|forge| {
-        *forge.borrow_mut() = Some(Box::new(|hints: &mut Hints| {
-            *hints.entry_mut("ec_chained", 0) = vec![F128::from(0u128)];
-        }))
-    });
+    // Stated as the first, naming A46's c_0, by a prover whose run had no carry to extend.
+    let c = &first.step.claim;
+    let c0 = vault_step::econ::activation_commitment(&c.storage_set_id, &c.genesis, &c.device);
+    super::hints::STATES.set(Some(EconomicStatement {
+        kind: EconomicKind::Step,
+        network: c.storage_set_id,
+        genesis: c.genesis,
+        device: c.device,
+        position: 2,
+        root_prev: a.root_prev,
+        root: first.step.witness.root,
+        proof_prev: c0,
+        parent: c0,
+        ..EconomicStatement::default()
+    }));
     assert_eq!(
-        node(&children, &second).err(),
+        node(&[], &first).err(),
         Some(AggregateError::ProvingFailed),
-        "a parent dropped from the run"
+        "a step at 2 stating the activation as its parent"
     );
 }

@@ -43,7 +43,7 @@ fn second_source(first: &str) -> String {
         ("\ndef main():".to_string(), format!("{econ_defs}\n\ndef main():")),
         (
             "    vs_outs = HeapBuf(VS_ALL)\n".to_string(),
-            "    vs_outs = HeapBuf(VS_ALL)\n    ec_out = HeapBuf(14)\n".to_string(),
+            "    vs_outs = HeapBuf(VS_ALL)\n    ec_out = HeapBuf(25)\n".to_string(),
         ),
         (
             "    own_0, own_1 = statement_digest(".to_string(),
@@ -62,52 +62,73 @@ fn second_source(first: &str) -> String {
     source
 }
 
-/// The node's economic slot, as its vault slots: a slot with a step holds the step's chain, extending a child's
-/// chain when it says so. That chain must be the same device's, end at the step's root and position before, and be
-/// under the same authority; the node then publishes that chain's first root and position, and the commitment of the
-/// child's proof, the statement digest this node rebuilt for the child and verified the child against. A chain that
-/// extends no proof starts at the step, and names its root before as its parent.
+/// The node's economic slot (DSM Amendment A46, not in force). A slot with a step holds the step's statement, kind 2.
+/// The step is either the first, from the activation root at position 0, and names A46's `c_0` as its parent and as
+/// the commitment before it; or it extends a child that is a **carry** (kind 3) of the same network, genesis and
+/// device, at the step's position before and root before, under the same authority, owing nothing. It then takes the
+/// carry's claim, proof commitment and anchors as the ones before it and names the statement digest this node rebuilt
+/// for that child, and verified it against, as its parent. A child stated as a step is never taken. The cells, two a
+/// digest after the mark and the position: 2 network, 4 genesis, 6 device, 8 root before, 10 root, 12 claim before,
+/// 14 proof before, 16 operation, 18 witness, 20 anchors, 22 manifest, 24 authority, 26 parent, 28 proof, 30 claim,
+/// 32 owed.
 const ECON_SLOT: &str = r#"    # ---- the economic slot ----
     own_econ = own_vault * GEN ** EC_OFF
     ec_on = hint_witness("ec_on")
     assert ec_on * ec_on == ec_on
     if ec_on == 1:
         es_debit(ec_out)
-        for i in unroll(0, 4):
-            own_econ[GEN ** i] = ec_out[GEN ** i]
-        own_econ[GEN ** 6] = ec_out[GEN ** 6]
-        own_econ[GEN ** 7] = ec_out[GEN ** 7]
-        own_econ[GEN ** 9] = ec_out[GEN ** 9]
-        own_econ[GEN ** 10] = 2
-        for i in unroll(0, 4):
-            own_econ[GEN ** (11 + i)] = ec_out[GEN ** (10 + i)]
-        ec_chained = hint_witness("ec_chained")
-        assert ec_chained * ec_chained == ec_chained
-        if ec_chained == 1:
+        own_econ[GEN ** 0] = 2
+        own_econ[GEN ** 1] = ec_out[GEN ** 9]
+        own_econ[GEN ** 2] = ec_out[GEN ** 20]
+        own_econ[GEN ** 3] = ec_out[GEN ** 21]
+        for i in unroll(0, 8):
+            own_econ[GEN ** (4 + i)] = ec_out[GEN ** i]
+        own_econ[GEN ** 16] = ec_out[GEN ** 14]
+        own_econ[GEN ** 17] = ec_out[GEN ** 15]
+        own_econ[GEN ** 18] = ec_out[GEN ** 16]
+        own_econ[GEN ** 19] = ec_out[GEN ** 17]
+        own_econ[GEN ** 22] = ec_out[GEN ** 18]
+        own_econ[GEN ** 23] = ec_out[GEN ** 19]
+        own_econ[GEN ** 24] = ec_out[GEN ** 12]
+        own_econ[GEN ** 25] = ec_out[GEN ** 13]
+        for i in unroll(28, 32):
+            own_econ[GEN ** i] = 0
+        own_econ[GEN ** 32] = ec_out[GEN ** 10]
+        own_econ[GEN ** 33] = ec_out[GEN ** 11]
+        ec_act = ec_out[GEN ** 24]
+        if ec_act == 1:
+            own_econ[GEN ** 12] = 0
+            own_econ[GEN ** 13] = 0
+            own_econ[GEN ** 14] = ec_out[GEN ** 22]
+            own_econ[GEN ** 15] = ec_out[GEN ** 23]
+            own_econ[GEN ** 20] = 0
+            own_econ[GEN ** 21] = 0
+            own_econ[GEN ** 26] = ec_out[GEN ** 22]
+            own_econ[GEN ** 27] = ec_out[GEN ** 23]
+        else:
             ec_xc = hint_witness("ec_extends")
             assert n_children_g != 1
             assert log(ec_xc) < log(n_children_g)
             ec_prev = child_vaults * ec_xc ** VS_ALL * GEN ** EC_OFF
-            assert ec_prev[GEN ** 10] == 2
-            for i in unroll(0, 4):
-                assert ec_prev[GEN ** i] == ec_out[GEN ** i]
-            assert ec_prev[GEN ** 6] == ec_out[GEN ** 4]
-            assert ec_prev[GEN ** 7] == ec_out[GEN ** 5]
-            assert ec_prev[GEN ** 9] == ec_out[GEN ** 8]
-            assert ec_prev[GEN ** 13] == ec_out[GEN ** 12]
-            assert ec_prev[GEN ** 14] == ec_out[GEN ** 13]
-            own_econ[GEN ** 4] = ec_prev[GEN ** 4]
-            own_econ[GEN ** 5] = ec_prev[GEN ** 5]
-            own_econ[GEN ** 8] = ec_prev[GEN ** 8]
+            assert ec_prev[GEN ** 0] == 3
+            assert ec_prev[GEN ** 1] == ec_out[GEN ** 8]
+            for i in unroll(2, 8):
+                assert ec_prev[GEN ** i] == own_econ[GEN ** i]
+            assert ec_prev[GEN ** 10] == ec_out[GEN ** 4]
+            assert ec_prev[GEN ** 11] == ec_out[GEN ** 5]
+            assert ec_prev[GEN ** 24] == ec_out[GEN ** 12]
+            assert ec_prev[GEN ** 25] == ec_out[GEN ** 13]
+            assert ec_prev[GEN ** 32] == 0
+            assert ec_prev[GEN ** 33] == 0
+            own_econ[GEN ** 12] = ec_prev[GEN ** 30]
+            own_econ[GEN ** 13] = ec_prev[GEN ** 31]
+            own_econ[GEN ** 14] = ec_prev[GEN ** 28]
+            own_econ[GEN ** 15] = ec_prev[GEN ** 29]
+            own_econ[GEN ** 20] = ec_prev[GEN ** 20]
+            own_econ[GEN ** 21] = ec_prev[GEN ** 21]
             ec_pi = ec_xc * ec_xc
-            own_econ[GEN ** 15] = child_pi[ec_pi]
-            own_econ[GEN ** 16] = child_pi[ec_pi * GEN]
-        else:
-            own_econ[GEN ** 4] = ec_out[GEN ** 4]
-            own_econ[GEN ** 5] = ec_out[GEN ** 5]
-            own_econ[GEN ** 8] = ec_out[GEN ** 8]
-            own_econ[GEN ** 15] = ec_out[GEN ** 4]
-            own_econ[GEN ** 16] = ec_out[GEN ** 5]
+            own_econ[GEN ** 26] = child_pi[ec_pi]
+            own_econ[GEN ** 27] = child_pi[ec_pi * GEN]
     else:
         for i in unroll(0, EC_CELLS):
             own_econ[GEN ** i] = 0

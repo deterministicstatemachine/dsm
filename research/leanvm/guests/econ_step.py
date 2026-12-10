@@ -26,6 +26,9 @@ ES_TAG_LEAF_STATE = ES_TAG_LEAF_STATE_PLACEHOLDER
 ES_TAG_MANIFEST = ES_TAG_MANIFEST_PLACEHOLDER
 ES_TAG_SUBSTRATE = ES_TAG_SUBSTRATE_PLACEHOLDER
 ES_TAG_STATEMENT = ES_TAG_STATEMENT_PLACEHOLDER
+ES_TAG_ACTIVATION = ES_TAG_ACTIVATION_PLACEHOLDER
+# The economic register's activation root, the empty tree's, as a byte list.
+ES_EMPTY_ROOT = ES_EMPTY_ROOT_PLACEHOLDER
 # The native token's policy and its commitment, as byte lists.
 ES_POLICY = ES_POLICY_PLACEHOLDER
 ES_COMMIT = ES_COMMIT_PLACEHOLDER
@@ -264,8 +267,11 @@ def es_operation_digest(om, nib):
 
 
 def es_debit(out):
-    # The step's cells in `out`: the genesis and the device, the root before and after (two cells each), the
-    # position before and after (`int_limb`), the statement digest, the authority position (two cells each).
+    # The step's cells in `out`, two cells a value: 0 the genesis, 2 the device, 4 the root before, 6 the root after,
+    # 8 and 9 the position before and after (`int_limb`), 10 what the step owes (its digest of the facts it takes as
+    # given), 12 the authority position, 14 the operation digest, 16 the witness's address, 18 the manifest's
+    # address, 20 the network, 22 A46's activation commitment c_0 over the network, the device and the root before,
+    # 24 1 when the step is the first, from the activation root at position 0.
     nib = nib_table()
     bt = bit_table()
     node_m = HeapBuf(4)
@@ -286,6 +292,7 @@ def es_debit(out):
     aa0, aa1, aap, aad = es_value(nib)  # the authority evidence's address
     sa0, sa1, sap, sad = es_value(nib)  # the successor evidence's address
     wa0, wa1, wap, wad = es_value(nib)  # the witness's address
+    nw0, nw1, nwp, nwd = es_value(nib)  # the network: the register's storage set
     position = es_digits(16)  # the position before
     amount = es_digits(16)
     locked = es_digits(16)
@@ -294,6 +301,13 @@ def es_debit(out):
     assert gone * gone == gone
     side = hint_witness("es_side")  # which half of the recipient differs from the device
     assert side * side == side
+    act = hint_witness("es_act")  # the first step, from the activation root at position 0
+    assert act * act == act
+    if act == 1:
+        assert gval(position, 16) == 1
+        for i in unroll(0, 32):
+            assert rpp[GEN ** (2 * i)] == const(ES_EMPTY_ROOT[i] % 16)
+            assert rpp[GEN ** (2 * i + 1)] == const(ES_EMPTY_ROOT[i] // 16)
 
     # ---- the write set: a pure debit of exactly the operation's amount ----
     assert gval(amount, 16) != 1
@@ -476,6 +490,19 @@ def es_debit(out):
     put_value(st, 488, tgp)
     put_u64_be(st, 520, amount, nib)
     statement = es_hash(st, 528)
+
+    # ---- A46's activation commitment: c_0 = H(DSM/economic-proof/activation/v1 ‖ N ‖ G ‖ DevID ‖ ρ_0) ----
+    am = HeapBuf(322)
+    for i in unroll(0, len(ES_TAG_ACTIVATION)):
+        am[GEN ** (2 * i)] = const(ES_TAG_ACTIVATION[i] % 16)
+        am[GEN ** (2 * i + 1)] = const(ES_TAG_ACTIVATION[i] // 16)
+    am[GEN ** 64] = 0
+    am[GEN ** 65] = 0
+    put_value(am, 33, nwp)
+    put_value(am, 65, gp)
+    put_value(am, 97, dvp)
+    put_value(am, 129, rpp)
+    c0 = es_hash(am, 161)
     out[GEN ** 0] = g0
     out[GEN ** 1] = g1
     out[GEN ** 2] = dv0
@@ -490,6 +517,17 @@ def es_debit(out):
     out[GEN ** 11] = statement[1]
     out[GEN ** 12] = ap0
     out[GEN ** 13] = ap1
+    out[GEN ** 14] = od[0]
+    out[GEN ** 15] = od[1]
+    out[GEN ** 16] = wa0
+    out[GEN ** 17] = wa1
+    out[GEN ** 18] = manifest[0]
+    out[GEN ** 19] = manifest[1]
+    out[GEN ** 20] = nw0
+    out[GEN ** 21] = nw1
+    out[GEN ** 22] = c0[0]
+    out[GEN ** 23] = c0[1]
+    out[GEN ** 24] = act
     return
 
 
@@ -498,7 +536,7 @@ def es_debit(out):
 
 def main():
     # The standalone step: its BLAKE3 statement digest is the public input.
-    out = HeapBuf(14)
+    out = HeapBuf(25)
     es_debit(out)
     public = GEN ** 0
     public[1] = out[GEN ** 10]

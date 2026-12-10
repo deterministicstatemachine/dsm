@@ -4,7 +4,7 @@ use super::cells::{cell_bytes, count, pack_16_bytes};
 use super::deferred::DeferredClaim;
 use super::guest::fs_seed;
 use super::{AggregateClaims, LeanSphincsClaim, LeanXmssClaim};
-use claims::{EconomicChain, GuestVersion};
+use claims::{EconomicStatement, GuestVersion};
 use fiat_shamir_prover::merkle::hash_to_scalars;
 use primitives::field::F128;
 
@@ -87,30 +87,18 @@ pub(super) fn vault_cells(vaults: &[claims::VaultChain]) -> Vec<F128> {
     cells
 }
 
-/// Research build: the economic chain's cells in the second program's statement header, after the vault slots; zeros
-/// for none. A chain's cells, as a vault chain's: the genesis, the device, the first and last roots (two cells each, a
-/// value's little-endian limbs), the first and last positions (one cell each, `vault_step.py`'s `int_limb` of its
-/// digits), 2 marking an economic chain (a vault chain's mark is 1), then two cells each for the last step's statement
-/// digest, the authority position and the parent.
-pub(super) const ECON_CELLS: usize = 17;
+/// Research build: the economic statement's cells in the second program's statement header, after the vault slots;
+/// zeros for none. The kind's mark (2 a step, 3 a carry; a vault chain's is 1), the position (one cell,
+/// `vault_step.py`'s `int_limb` of its digits), then two cells each (a value's little-endian limbs) for the sixteen
+/// digests in [`claims::EconomicStatement::digests`]' order.
+pub(super) const ECON_CELLS: usize = 2 + 16 * 2;
 
-fn econ_cells(e: &EconomicChain) -> Vec<F128> {
+fn econ_cells(e: &EconomicStatement) -> Vec<F128> {
     use vault_step::program::cells;
-    [
-        cells(&e.genesis),
-        cells(&e.device),
-        cells(&e.root_first),
-        cells(&e.root_last),
-    ]
-    .into_iter()
-    .flatten()
-    .chain([
-        digits_cell(e.position_first),
-        digits_cell(e.position_last),
-        F128::from(2u128),
-    ])
-    .chain([&e.step, &e.authority, &e.parent].into_iter().flat_map(cells))
-    .collect()
+    [F128::from(u128::from(e.kind.mark())), digits_cell(e.position)]
+        .into_iter()
+        .chain(e.digests().into_iter().flat_map(cells))
+        .collect()
 }
 
 /// Every chain slot's cells of a statement of `version`, in the statement's order: the vault slots, then, in the
@@ -118,7 +106,7 @@ fn econ_cells(e: &EconomicChain) -> Vec<F128> {
 pub(super) fn slot_cells(
     version: GuestVersion,
     vaults: &[claims::VaultChain],
-    economic: Option<&EconomicChain>,
+    economic: Option<&EconomicStatement>,
 ) -> Vec<F128> {
     let mut cells = vault_cells(vaults);
     if version == GuestVersion::V2 {
@@ -184,12 +172,12 @@ fn cell_hash(cells: impl IntoIterator<Item = F128>) -> [F128; 2] {
 /// deferred cells, each hashed as its two lanes. Each claim list's digest binds its
 /// own length through the hash's padding, so the pair binds both lists whole.
 ///
-/// `economic` is the second program's economic chain; the first program's statement has no cells for one, and a
-/// chain given with it is not stated (`proof::fits` refuses it before anything is hashed).
+/// `economic` is the second program's economic statement; the first program's statement has no cells for one, and
+/// one given with it is not stated (`proof::fits` refuses it before anything is hashed).
 pub(super) fn statement_digest(
     version: GuestVersion,
     claims: &AggregateClaims,
-    economic: Option<&EconomicChain>,
+    economic: Option<&EconomicStatement>,
     defer: &DeferredClaim,
 ) -> [F128; 2] {
     let header: [[F128; 2]; 4] = [

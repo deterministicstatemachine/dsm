@@ -3,7 +3,7 @@
 use super::deferred::{DeferredClaim, MATRIX_VARS, bytecode_vars};
 use super::guest::guest_of;
 use super::statement::{digest_bytes, statement_digest};
-use claims::{AggregateClaims, EconomicChain, EconomicClaims, GuestVersion};
+use claims::{AggregateClaims, EconomicStatement, EconomicClaims, GuestVersion};
 use lean_vm_core::cpu::public_input_bytes;
 use primitives::field::F128;
 
@@ -93,7 +93,7 @@ impl AggregateProof {
         &self,
         version: GuestVersion,
         claims: &AggregateClaims,
-        economic: Option<&EconomicChain>,
+        economic: Option<&EconomicStatement>,
     ) -> [u8; 32] {
         let defer = DeferredClaim::recompute(version, self.bytecode_point.clone(), self.matrix_point.clone());
         digest_bytes(&statement_digest(version, claims, economic, &defer))
@@ -115,7 +115,7 @@ impl AggregateProof {
         &self,
         version: GuestVersion,
         claims: &AggregateClaims,
-        economic: Option<&EconomicChain>,
+        economic: Option<&EconomicStatement>,
     ) -> bool {
         // The cheap checks first: the rest evaluates the bytecode at a point the sender chose. A proof decoded for
         // one program has that program's point, and the other's statement has no cell for an economic chain.

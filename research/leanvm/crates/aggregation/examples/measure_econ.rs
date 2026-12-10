@@ -7,6 +7,9 @@
 //! - `step`: the step at 3 with the step-2 proof as its child: the node verifies the parent proof, extends its chain
 //!   and proves the new step. What every payment after the first costs.
 //!
+//! Since the step extends only a carry (DSM Amendment A46, research build), neither mode proves until the finality
+//! merge makes carries; this measures again once it does.
+//!
 //! The child is proven in a process of its own (`measure_econ children`, its bytes on standard output), or read from
 //! `children-file`, so the peak resident memory printed at the end is the measured node's alone.
 use aggregation::{AggregateProof, EconomicClaims, EconomicStep, GuestVersion, OutputClaims, aggregate_economic};
@@ -126,13 +129,12 @@ fn measure(which: &str, runs: usize, threads: usize, file: Option<&str>) {
         let chain = claims.economic.expect("a chain");
         println!(
             "{which} run {run}: prove_ms={prove_ms:.0} verify_ms={verify_ms:.1} proof_bytes={} cycles={} rows={:?} \
-             committed={} chain={}..{}",
+             committed={} position={}",
             proof.to_bytes().len(),
             stats.cycles,
             stats.table_heights,
             stats.total_committed,
-            chain.position_first,
-            chain.position_last,
+            chain.position,
         );
     }
     println!("{which}: peak_rss_mb={:.0}", peak_rss() as f64 / (1024.0 * 1024.0));
