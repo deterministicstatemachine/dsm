@@ -82,6 +82,13 @@ pub struct EconomicStep<'a> {
     pub root_prev: [u8; 32],
 }
 
+/// Research build: the finality merge for the second program's economic slot: the storage evidence Core reads Final
+/// for the claim at one position of a register (`vault_step::econ_final::Reading`). The node merges it with the child
+/// stated as that position's step, and states the carry.
+pub struct EconomicMerge {
+    pub reading: vault_step::econ_final::Reading,
+}
+
 /// [`aggregate`], and, with `vault`, the vault steps proven in the same node (research build): at most
 /// [`claims::VAULT_SLOTS`], a route's one step in each of its vaults, each extending its own vault's chain. The node
 /// publishes one chain a step, in the steps' order.
@@ -105,6 +112,7 @@ pub fn aggregate_with_vault<P: Prover>(
         output,
         log_inv_rate,
         vault,
+        None,
         None,
     )?;
     Ok((claims.claims, proof, stats))
@@ -141,6 +149,33 @@ pub fn aggregate_economic<P: Prover>(
         log_inv_rate,
         vault,
         economic_step,
+        None,
+    )
+}
+
+/// Research build: a node of the second program that merges its child stated as a step with the claim Final at that
+/// step's position, and states the carry ([`EconomicMerge`]).
+pub fn aggregate_economic_merge<P: Prover>(
+    children: &[(EconomicClaims, AggregateProof)],
+    log_inv_rate: usize,
+    merge: &EconomicMerge,
+) -> Result<(EconomicClaims, AggregateProof, Stats), AggregateError> {
+    let (first, economic): (Vec<_>, Vec<_>) = children
+        .iter()
+        .map(|(claims, proof)| ((claims.claims.clone(), proof.clone()), claims.economic))
+        .unzip();
+    aggregate_node::<P>(
+        GuestVersion::V2,
+        &first,
+        &economic,
+        vec![],
+        vec![],
+        None,
+        OutputClaims::All,
+        log_inv_rate,
+        &[],
+        None,
+        Some(merge),
     )
 }
 
@@ -158,8 +193,11 @@ fn aggregate_node<P: Prover>(
     log_inv_rate: usize,
     vault: &[VaultStep],
     economic_step: Option<&EconomicStep<'_>>,
+    economic_merge: Option<&EconomicMerge>,
 ) -> Result<(EconomicClaims, AggregateProof, Stats), AggregateError> {
     assert_eq!(children.len(), child_economic.len());
+    assert!(version == GuestVersion::V2 || economic_merge.is_none());
+    assert!(economic_step.is_none() || economic_merge.is_none());
     assert!(version == GuestVersion::V2 || economic_step.is_none());
     // A proof decoded for the other program carries that program's point.
     if children
@@ -223,6 +261,7 @@ fn aggregate_node<P: Prover>(
         && da_root.is_none()
         && vault.is_empty()
         && economic_step.is_none()
+        && economic_merge.is_none()
     {
         return Err(AggregateError::InvalidInput("nothing to publish"));
     }
@@ -483,13 +522,53 @@ fn aggregate_node<P: Prover>(
         });
     }
 
+    let mut economic = None;
     // Research build: the economic step (DSM Amendment A46, not in force). The first step, from the activation root
     // at position 0, names A46's `c_0`; every other extends the carry one of the children is, of the same register at
     // the step's position and root before, under the same authority. A step is never a parent: the program reads
     // the child's mark and takes only a carry's. Without such a child the run is refused.
-    let mut economic = None;
     if version == GuestVersion::V2 {
         hints.push("ec_on", vec![bit(economic_step.is_some())]);
+        hints.push("ec_merge", vec![bit(economic_merge.is_some())]);
+    }
+    // Research build: the finality merge. The child stated as a step is merged (else the first child with a
+    // statement, which the program refuses unless it is a step); its fields name the claim, its root before seeds
+    // the route, and the digest this node rebuilt for it is the carry's proof.
+    if let Some(EconomicMerge { reading }) = economic_merge {
+        use vault_step::econ_final_program as ef;
+        if children.is_empty() {
+            return Err(AggregateError::InvalidInput("a merge needs a child stated as a step"));
+        }
+        // Without a step child the first child is offered, its statement or none (zeros), and the program refuses.
+        let chosen = match child_economic.iter().position(|e| e.is_some_and(|e| e.kind == EconomicKind::Step)) {
+            Some(child) => child,
+            None => 0,
+        };
+        let step = match child_economic[chosen] {
+            Some(statement) => statement,
+            None => EconomicStatement::default(),
+        };
+        let commitment = children[chosen].1.commitment_of(version, &children[chosen].0, child_economic[chosen].as_ref());
+        let fin = vault_step::econ_final::reading(reading)
+            .map_err(|_| AggregateError::InvalidInput("Core does not read the claim Final"))?;
+        hints.push("ec_merges", vec![count(chosen)]);
+        let slot = ef::slot_of(step.kind.mark(), step.position, step.digests());
+        for (name, entries) in ef::witness(reading, &slot, &commitment) {
+            if name == "ef_step" || name == "ef_step_digest" {
+                continue;
+            }
+            for entry in entries {
+                hints.push(&name, entry);
+            }
+        }
+        economic = Some(EconomicStatement {
+            kind: EconomicKind::Carry,
+            anchors: fin.anchors,
+            proof: commitment,
+            claim: fin.claim_id,
+            owed: ef::carry_owed(&step.owed, &fin),
+            ..step
+        });
     }
     if let Some(EconomicStep {
         step,
@@ -577,6 +656,8 @@ fn aggregate_node<P: Prover>(
     let (proof, stats) =
         P::prove(guest_of(version), &hints.witness(), public_input, log_inv_rate).map_err(|error| {
             tracing::debug!(%error, "proving failed");
+            #[cfg(test)]
+            eprintln!("NODE proving failed: {}", &error.to_string()[..error.to_string().len().min(200)]);
             AggregateError::ProvingFailed
         })?;
     let proof = AggregateProof {

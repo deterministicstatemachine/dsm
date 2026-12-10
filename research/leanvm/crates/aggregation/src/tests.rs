@@ -1538,3 +1538,64 @@ fn an_economic_step_extends_only_a_carry_or_the_activation_root() {
         "a step at 2 stating the activation as its parent"
     );
 }
+
+/// Core's final root cells (`dsm/tests/vectors/economic_root_cell_final.bin`, positions 2 and 3).
+const ROOT_CELL_VECTOR: &[u8] = include_bytes!(
+    "../../../../../dsm_client/deterministic_state_machine/dsm/tests/vectors/economic_root_cell_final.bin"
+);
+
+/// Research build: the finality merge in the node. It takes only a child stated as a step: offered a child that states
+/// no economic chain, with Core's Final evidence for position 2, the program refuses, and a carry stated for it does
+/// not verify. The positive case needs a step child, and a step at 2 needs a carry at 1, which Core's vector makes by
+/// a faucet credit (not built): the merge's positive relation is proven standalone (`vault_step` `econ_final_prove`).
+#[test]
+fn the_merge_takes_only_a_step_child() {
+    StableProver::init();
+    eprintln!("NODE-V2 code={}", guest_of(GuestVersion::V2).prog.len());
+    let fields = vault_step::econ::vector_fields(ROOT_CELL_VECTOR).expect("the vector");
+    let reading = vault_step::econ_final::vector_reading(&fields, "q2", [1, 2]).expect("Core's reading at 2");
+    let merge = EconomicMerge { reading };
+    assert!(
+        matches!(aggregate_economic_merge::<StableProver>(&[], 1, &merge).err(), Some(AggregateError::InvalidInput(_))),
+        "a merge with no child"
+    );
+    let steps = vault_step::fixture::chain(11, 1);
+    let vault = VaultStep {
+        witness: steps[0].witness.clone(),
+        r_prev: steps[0].r_prev,
+    };
+    // What the merge's code costs a node that does not merge: the same vault node under the first program (2^19,
+    // untouched) and the second (with the merge), three times each, after one warm-up.
+    for _ in 0..2 {
+        let mut first = vec![];
+        let mut second = vec![];
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            aggregate_with_vault::<StableProver>(&[], vec![], vec![], None, OutputClaims::All, 1, std::slice::from_ref(&vault))
+                .expect("a vault node of the first program");
+            first.push(t.elapsed().as_millis());
+            let t = std::time::Instant::now();
+            aggregate_economic::<StableProver>(&[], vec![], vec![], None, OutputClaims::All, 1, std::slice::from_ref(&vault), None)
+                .expect("a vault node of the second program");
+            second.push(t.elapsed().as_millis());
+        }
+        eprintln!(
+            "NODE-COST vault node ms: first program {first:?} (code {}), second {second:?} (code {})",
+            unified_guest().prog.len(),
+            guest_of(GuestVersion::V2).prog.len()
+        );
+    }
+    let (claims, proof, stats) =
+        aggregate_economic::<StableProver>(&[], vec![], vec![], None, OutputClaims::All, 1, std::slice::from_ref(&vault), None)
+            .expect("a vault node of the second program");
+    eprintln!("NODE-COST second program vault node: cycles={} proof={} B", stats.cycles, proof.to_bytes().len());
+    assert_eq!(claims.economic, None);
+    let t = std::time::Instant::now();
+    assert_eq!(
+        aggregate_economic_merge::<StableProver>(&[(claims, proof)], 1, &merge).err(),
+        Some(AggregateError::ProvingFailed),
+        "a merge of a child that states no step"
+    );
+    eprintln!("NODE-V2 refused merge in {:.1} s", t.elapsed().as_secs_f64());
+}
+

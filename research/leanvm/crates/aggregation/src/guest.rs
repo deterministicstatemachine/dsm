@@ -35,12 +35,15 @@ pub(super) fn guest_source(version: GuestVersion) -> &'static str {
 /// states an economic chain.
 fn second_source(first: &str) -> String {
     let (econ_consts, econ_defs, _) = vault_step::econ_program::econ_parts();
+    let (merge_consts, merge_defs) = vault_step::econ_final_program::parts();
     let patches = [
         (
             "VS_ALL = VS_SLOTS * VS_CELLS\n".to_string(),
             format!("EC_CELLS = {ECON_CELLS}\nEC_OFF = VS_SLOTS * VS_CELLS\nVS_ALL = EC_OFF + EC_CELLS\n{econ_consts}"),
         ),
-        ("\ndef main():".to_string(), format!("{econ_defs}\n\ndef main():")),
+        // The merge's constants after the vault program's, whose `TWO_32` they use.
+        ("TWO_32 = 4294967296\n".to_string(), format!("TWO_32 = 4294967296\n{merge_consts}")),
+        ("\ndef main():".to_string(), format!("{econ_defs}\n{merge_defs}\n\ndef main():")),
         (
             "    vs_outs = HeapBuf(VS_ALL)\n".to_string(),
             "    vs_outs = HeapBuf(VS_ALL)\n    ec_out = HeapBuf(25)\n".to_string(),
@@ -71,67 +74,83 @@ fn second_source(first: &str) -> String {
 /// digest after the mark and the position: 2 network, 4 genesis, 6 device, 8 root before, 10 root, 12 claim before,
 /// 14 proof before, 16 operation, 18 witness, 20 anchors, 22 manifest, 24 authority, 26 parent, 28 proof, 30 claim,
 /// 32 owed.
+///
+/// A slot with a merge holds a **carry** (kind 3): the node verified a child stated as a step, and the claim its
+/// fields name is Final at its storage cell under the route that step's root before seeds (`ef_carry`). The carry
+/// is the step's fields, with the anchors of that finality, the digest this node rebuilt for the step child as its
+/// proof, the claim's entry digest as its claim, and as owed the step's owed with the claim's signature.
 const ECON_SLOT: &str = r#"    # ---- the economic slot ----
     own_econ = own_vault * GEN ** EC_OFF
     ec_on = hint_witness("ec_on")
     assert ec_on * ec_on == ec_on
-    if ec_on == 1:
-        es_debit(ec_out)
-        own_econ[GEN ** 0] = 2
-        own_econ[GEN ** 1] = ec_out[GEN ** 9]
-        own_econ[GEN ** 2] = ec_out[GEN ** 20]
-        own_econ[GEN ** 3] = ec_out[GEN ** 21]
-        for i in unroll(0, 8):
-            own_econ[GEN ** (4 + i)] = ec_out[GEN ** i]
-        own_econ[GEN ** 16] = ec_out[GEN ** 14]
-        own_econ[GEN ** 17] = ec_out[GEN ** 15]
-        own_econ[GEN ** 18] = ec_out[GEN ** 16]
-        own_econ[GEN ** 19] = ec_out[GEN ** 17]
-        own_econ[GEN ** 22] = ec_out[GEN ** 18]
-        own_econ[GEN ** 23] = ec_out[GEN ** 19]
-        own_econ[GEN ** 24] = ec_out[GEN ** 12]
-        own_econ[GEN ** 25] = ec_out[GEN ** 13]
-        for i in unroll(28, 32):
-            own_econ[GEN ** i] = 0
-        own_econ[GEN ** 32] = ec_out[GEN ** 10]
-        own_econ[GEN ** 33] = ec_out[GEN ** 11]
-        ec_act = ec_out[GEN ** 24]
-        if ec_act == 1:
-            own_econ[GEN ** 12] = 0
-            own_econ[GEN ** 13] = 0
-            own_econ[GEN ** 14] = ec_out[GEN ** 22]
-            own_econ[GEN ** 15] = ec_out[GEN ** 23]
-            own_econ[GEN ** 20] = 0
-            own_econ[GEN ** 21] = 0
-            own_econ[GEN ** 26] = ec_out[GEN ** 22]
-            own_econ[GEN ** 27] = ec_out[GEN ** 23]
-        else:
-            ec_xc = hint_witness("ec_extends")
-            assert n_children_g != 1
-            assert log(ec_xc) < log(n_children_g)
-            ec_prev = child_vaults * ec_xc ** VS_ALL * GEN ** EC_OFF
-            assert ec_prev[GEN ** 0] == 3
-            assert ec_prev[GEN ** 1] == ec_out[GEN ** 8]
-            for i in unroll(2, 8):
-                assert ec_prev[GEN ** i] == own_econ[GEN ** i]
-            assert ec_prev[GEN ** 10] == ec_out[GEN ** 4]
-            assert ec_prev[GEN ** 11] == ec_out[GEN ** 5]
-            assert ec_prev[GEN ** 24] == ec_out[GEN ** 12]
-            assert ec_prev[GEN ** 25] == ec_out[GEN ** 13]
-            assert ec_prev[GEN ** 32] == 0
-            assert ec_prev[GEN ** 33] == 0
-            own_econ[GEN ** 12] = ec_prev[GEN ** 30]
-            own_econ[GEN ** 13] = ec_prev[GEN ** 31]
-            own_econ[GEN ** 14] = ec_prev[GEN ** 28]
-            own_econ[GEN ** 15] = ec_prev[GEN ** 29]
-            own_econ[GEN ** 20] = ec_prev[GEN ** 20]
-            own_econ[GEN ** 21] = ec_prev[GEN ** 21]
-            ec_pi = ec_xc * ec_xc
-            own_econ[GEN ** 26] = child_pi[ec_pi]
-            own_econ[GEN ** 27] = child_pi[ec_pi * GEN]
+    ec_merge = hint_witness("ec_merge")
+    assert ec_merge * ec_merge == ec_merge
+    assert ec_on * ec_merge == 0
+    if ec_merge == 1:
+        ec_xm = hint_witness("ec_merges")
+        assert n_children_g != 1
+        assert log(ec_xm) < log(n_children_g)
+        ec_st = child_vaults * ec_xm ** VS_ALL * GEN ** EC_OFF
+        ec_mi = ec_xm * ec_xm
+        ef_carry(fo_table(), ec_st, child_pi[ec_mi], child_pi[ec_mi * GEN], own_econ)
     else:
-        for i in unroll(0, EC_CELLS):
-            own_econ[GEN ** i] = 0
+        if ec_on == 1:
+            es_debit(ec_out)
+            own_econ[GEN ** 0] = 2
+            own_econ[GEN ** 1] = ec_out[GEN ** 9]
+            own_econ[GEN ** 2] = ec_out[GEN ** 20]
+            own_econ[GEN ** 3] = ec_out[GEN ** 21]
+            for i in unroll(0, 8):
+                own_econ[GEN ** (4 + i)] = ec_out[GEN ** i]
+            own_econ[GEN ** 16] = ec_out[GEN ** 14]
+            own_econ[GEN ** 17] = ec_out[GEN ** 15]
+            own_econ[GEN ** 18] = ec_out[GEN ** 16]
+            own_econ[GEN ** 19] = ec_out[GEN ** 17]
+            own_econ[GEN ** 22] = ec_out[GEN ** 18]
+            own_econ[GEN ** 23] = ec_out[GEN ** 19]
+            own_econ[GEN ** 24] = ec_out[GEN ** 12]
+            own_econ[GEN ** 25] = ec_out[GEN ** 13]
+            for i in unroll(28, 32):
+                own_econ[GEN ** i] = 0
+            own_econ[GEN ** 32] = ec_out[GEN ** 10]
+            own_econ[GEN ** 33] = ec_out[GEN ** 11]
+            ec_act = ec_out[GEN ** 24]
+            if ec_act == 1:
+                own_econ[GEN ** 12] = 0
+                own_econ[GEN ** 13] = 0
+                own_econ[GEN ** 14] = ec_out[GEN ** 22]
+                own_econ[GEN ** 15] = ec_out[GEN ** 23]
+                own_econ[GEN ** 20] = 0
+                own_econ[GEN ** 21] = 0
+                own_econ[GEN ** 26] = ec_out[GEN ** 22]
+                own_econ[GEN ** 27] = ec_out[GEN ** 23]
+            else:
+                ec_xc = hint_witness("ec_extends")
+                assert n_children_g != 1
+                assert log(ec_xc) < log(n_children_g)
+                ec_prev = child_vaults * ec_xc ** VS_ALL * GEN ** EC_OFF
+                assert ec_prev[GEN ** 0] == 3
+                assert ec_prev[GEN ** 1] == ec_out[GEN ** 8]
+                for i in unroll(2, 8):
+                    assert ec_prev[GEN ** i] == own_econ[GEN ** i]
+                assert ec_prev[GEN ** 10] == ec_out[GEN ** 4]
+                assert ec_prev[GEN ** 11] == ec_out[GEN ** 5]
+                assert ec_prev[GEN ** 24] == ec_out[GEN ** 12]
+                assert ec_prev[GEN ** 25] == ec_out[GEN ** 13]
+                assert ec_prev[GEN ** 32] == 0
+                assert ec_prev[GEN ** 33] == 0
+                own_econ[GEN ** 12] = ec_prev[GEN ** 30]
+                own_econ[GEN ** 13] = ec_prev[GEN ** 31]
+                own_econ[GEN ** 14] = ec_prev[GEN ** 28]
+                own_econ[GEN ** 15] = ec_prev[GEN ** 29]
+                own_econ[GEN ** 20] = ec_prev[GEN ** 20]
+                own_econ[GEN ** 21] = ec_prev[GEN ** 21]
+                ec_pi = ec_xc * ec_xc
+                own_econ[GEN ** 26] = child_pi[ec_pi]
+                own_econ[GEN ** 27] = child_pi[ec_pi * GEN]
+        else:
+            for i in unroll(0, EC_CELLS):
+                own_econ[GEN ** i] = 0
 "#;
 
 fn first_source() -> String {

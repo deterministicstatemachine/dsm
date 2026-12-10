@@ -60,7 +60,7 @@ pub use claims::{
 };
 pub use error::AggregateError;
 pub use guest::{guest_of, unified_guest};
-pub use node::{EconomicStep, VaultStep, aggregate, aggregate_economic, aggregate_with_vault};
+pub use node::{EconomicMerge, EconomicStep, VaultStep, aggregate, aggregate_economic, aggregate_economic_merge, aggregate_with_vault};
 pub use proof::AggregateProof;
 
 /// The maximum number of child proofs one [`aggregate`] call can take.

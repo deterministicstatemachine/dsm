@@ -58,6 +58,29 @@ pub fn source() -> String {
     format!("{fact_consts}\n{consts}\n{functions}{fact_defs}\n{own}{defs}")
 }
 
+/// The merge's constants and functions for the node program: the fact-opening program's and this one's, without the
+/// constants the node already defines and without the standalone main.
+pub fn parts() -> (String, String) {
+    let all = source();
+    let functions = "# ======================================================================== fact opening: functions";
+    let (consts, defs) = all.split_once(functions).expect("the functions");
+    let shared = ["from snark_lib", "Y_TOWER =", "TWO_32 =", "B3_IV0 =", "B3_IV1 ="];
+    let consts: String =
+        consts.lines().filter(|l| !shared.iter().any(|x| l.starts_with(x))).map(|l| format!("{l}\n")).collect();
+    let (defs, _) = defs.split_once("\ndef main():").expect("the standalone main");
+    (consts, format!("{functions}{defs}"))
+}
+
+/// A statement's slot from its mark, position and sixteen digests (the node's `EconomicStatement`).
+pub fn slot_of(mark: u8, position: u64, digests: [&D32; 16]) -> Slot {
+    slot(mark, position, &digests.map(|d| *d))
+}
+
+/// What a carry owes after merging a step that owed `step_owed` with a claim Final at its cell.
+pub fn carry_owed(step_owed: &D32, fin: &econ_final::Finality) -> D32 {
+    crate::reference::h(TAG_OWED, &[step_owed, &fin.claim.sign_digest, &fin.claim.key])
+}
+
 pub fn placeholders() -> BTreeMap<String, String> {
     let mut p = fact::placeholders(NAMESPACE, MEMBER_LEN);
     let route: Vec<usize> = (0..120).flat_map(route_of_code).collect();
@@ -118,7 +141,7 @@ fn digest_at(s: &Slot, at: usize) -> D32 {
 /// The carry the merge makes of a step slot whose statement digest is `step_digest`, with the claim Final at its
 /// cell: kind 3, the step's fields, the anchors, the step's digest as its proof, the claim id, and what stays owed.
 pub fn carry(step: &Slot, step_digest: &D32, fin: &econ_final::Finality) -> Slot {
-    let owed = crate::reference::h(TAG_OWED, &[&digest_at(step, 32), &fin.claim.sign_digest, &fin.claim.key]);
+    let owed = carry_owed(&digest_at(step, 32), fin);
     let mut out = *step;
     out[0] = F128::from(3u128);
     out[20..22].copy_from_slice(&cells(&fin.anchors));
