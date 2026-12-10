@@ -78,7 +78,7 @@ pub fn program() -> Program {
     Program::from(zkdsl_compiler::compile(&ast))
 }
 
-pub(crate) fn gp(e: u64) -> F128 {
+pub fn gp(e: u64) -> F128 {
     F128::from(g_pow(e as usize))
 }
 

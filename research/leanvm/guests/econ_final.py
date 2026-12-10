@@ -1,0 +1,645 @@
+# Core's Final reading of an economic root cell (economic::register::read_root_cell), as econ_final.rs states it.
+#
+# This file is appended to fact_open.py's functions (its table, byte placement, tree level and hash of a short
+# message); the program is the two together. What it proves, for the claim it hashes and the parent root it is given:
+#   - the claim decodes as a single-root claim naming the cell: its fixed fields, its device id H(DSM/devid, pk, att);
+#   - the cell key K = H(root-key tag, G, DevID, q) and the route: s = H(position-seed tag, G, DevID, q, rho_prev), four
+#     Fisher-Yates draws at counter 0 over the pinned set, whose id the program computes from the members it is given;
+#   - the leader's first entry at the cell is the claim's position-0 copy, committed by the leader's ByteCommit;
+#   - two later route positions each hold the copy carrying the leader's record, committed by their own seat's
+#     ByteCommit, and each seat's view of the leader's ByteCommit (the leader's own, or another of its cycles) commits
+#     the leader's record;
+#   - every ByteCommit is at cycle 1 with the zero parent, or follows its member's previous one.
+# Published: BLAKE3(set id || rho_prev || claim id || anchors), the anchors H(anchors tag, the five ByteCommit
+# digests). The claimant's signature, part of recognition, is owed: the merge requires it.
+#
+# Layout. The claim is 50,137 bytes: 3 header bytes, a 274-byte body, 4 header bytes, a 49,856-byte signature.
+#   claim id  I = tag(26) || claim                       50,163 bytes, 49 chunks
+#   a copy    E = tag(26) || head(80) || claim || tail    the head ends the value's length, so the claim sits at the same
+#                                                         16-byte phase in I and E: E cell k+5 is I cell k from cell 2
+# The claim's first 294 bytes are hinted byte by byte (the fields are read there); the next 49,840 as whole cells,
+# which only the hashes read; its last 3 bytes byte by byte, where they share a cell with the padding or the tail.
+# Every copy's first 49 chunks are the same bytes, hashed once.
+
+EF_TAG_ENTRY = EF_TAG_ENTRY_PLACEHOLDER
+EF_TAG_ROOT_KEY = EF_TAG_ROOT_KEY_PLACEHOLDER
+EF_TAG_SEED = EF_TAG_SEED_PLACEHOLDER
+EF_TAG_FY = EF_TAG_FY_PLACEHOLDER
+EF_TAG_SET = EF_TAG_SET_PLACEHOLDER
+EF_TAG_DEVID = EF_TAG_DEVID_PLACEHOLDER
+EF_TAG_RUN_INIT = EF_TAG_RUN_INIT_PLACEHOLDER
+EF_TAG_ANCHORS = EF_TAG_ANCHORS_PLACEHOLDER
+# Route position p of the draw code c is member EF_ROUTE[5 c + p] of the sorted set.
+EF_ROUTE = EF_ROUTE_PLACEHOLDER
+EF_CLAIM_LEN = 50137
+EF_PREFIX = 294
+EF_WORDS = 3115
+# The claim's fixed bytes: its header, the body's envelope, the algorithm and key length, the signature's header.
+EF_FIXED_AT = [0, 1, 2, 3, 4, 5, 6, 175, 176, 177, 178, 179, 180, 277, 278, 279, 280]
+EF_FIXED = [10, 146, 2, 0, 27, 0, 2, 0, 2, 0, 0, 0, 64, 18, 192, 133, 3]
+EF_INDEX_ONE = 72057594037927936
+
+
+# ======================================================================== finality: functions
+
+def ef_bytes(tab, m, at: Const, n: Const):
+    # n hinted bytes (stream ef_bytes, in cells of up to 16) as patterns at byte `at` of m.
+    for c in unroll(0, (n + 15) // 16):
+        v = hint_witness("ef_bytes")
+        if const((16 * c + 15) // n == 0):
+            fo_put_bytes(tab, m, at + 16 * c, v, 16)
+        else:
+            fo_put_bytes(tab, m, at + 16 * c, v, n - 16 * c)
+    return
+
+
+def ef_pow2k(x, k: Const):
+    # x^(2^k).
+    y = x
+    for i in unroll(0, k):
+        y = y * y
+    return y
+
+
+def ef_copy(dst, at: Const, src, from_: Const, n: Const):
+    for k in unroll(0, n):
+        dst[GEN ** (at + k)] = src[GEN ** (from_ + k)]
+    return
+
+
+def ef_cell(m, at: Const):
+    # The cell of the 16 bytes whose patterns m holds from byte `at`.
+    lo = 0
+    hi = 0
+    for k in unroll(0, 8):
+        lo = lo + m[GEN ** (at + k)] * GEN ** (8 * k)
+        hi = hi + m[GEN ** (at + 8 + k)] * GEN ** (8 * k)
+    return lo + Y_TOWER * hi
+
+
+def ef_same32(m, at: Const, d0, d1):
+    # The 32 bytes at `at` of m are the value (d0, d1).
+    a = ef_cell(m, at)
+    b = ef_cell(m, at + 16)
+    assert a == d0
+    assert b == d1
+    return
+
+
+def ef_nonzero(x):
+    # x is not zero: its inverse is hinted.
+    w = hint_witness("ef_inv")
+    assert x * w == 1
+    return
+
+
+def ef_chunk(pc, ctr, nbk, last_len):
+    # The chaining value of one BLAKE3 chunk of nbk = g^(blocks) blocks, the cells from pc, its last block last_len
+    # bytes long, its counter ctr; not the root.
+    cb = HeapBuf(34)
+    cb[1] = B3_IV0
+    cb[GEN] = B3_IV1
+    for jg in mul_range(1, nbk):
+        pb = pc * ef_pow2k(jg, 2)
+        mc = StackBuf(4)
+        mc[0] = pb[1]
+        mc[1] = pb[GEN]
+        mc[2] = pb[GEN ** 2]
+        mc[3] = pb[GEN ** 3]
+        fl = HeapBuf(3)
+        if jg == 1:
+            fl[1] = 1
+        else:
+            fl[1] = 0
+        if jg * GEN == nbk:
+            fl[GEN] = 2
+            fl[GEN ** 2] = last_len
+        else:
+            fl[GEN] = 0
+            fl[GEN ** 2] = 64
+        j2 = jg * jg
+        cv = StackBuf(2)
+        cv[0] = cb[j2]
+        cv[1] = cb[j2 * GEN]
+        md = StackBuf(1)
+        md[0] = (fl[GEN ** 2] + (fl[1] + fl[GEN]) * TWO_32) * Y_TOWER + ctr
+        nxt = StackBuf(2)
+        blake3(mc[0:2], mc[2:4], cv, md[0], nxt)
+        cb[j2 * GEN ** 2] = nxt[0]
+        cb[j2 * GEN ** 3] = nxt[1]
+    k2 = nbk * nbk
+    o = StackBuf(2)
+    o[0] = cb[k2]
+    o[1] = cb[k2 * GEN]
+    return o
+
+
+def ef_parent(l0, l1, r0, r1, root: Const):
+    m = StackBuf(4)
+    m[0] = l0
+    m[1] = l1
+    m[2] = r0
+    m[3] = r1
+    cv = StackBuf(2)
+    cv[0] = B3_IV0
+    cv[1] = B3_IV1
+    o = StackBuf(2)
+    if const(root == 1):
+        blake3(m[0:2], m[2:4], cv, const((64 + 12 * TWO_32) * Y_TOWER), o)
+    else:
+        blake3(m[0:2], m[2:4], cv, const((64 + 4 * TWO_32) * Y_TOWER), o)
+    return o
+
+
+def ef_subtree(ch, base: Const, k: Const):
+    # The BLAKE3 parent over the 2^k chunk values from chunk `base`, not the root.
+    lv = StackBuf(128)
+    for i in unroll(0, 2 ** (k + 1)):
+        lv[i] = ch[GEN ** (2 * base + i)]
+    for l in unroll(0, k):
+        for i in unroll(0, 2 ** (k - l - 1)):
+            o = ef_parent(lv[2 * (2 ** (k + 1) - 2 ** (k - l + 1)) + 4 * i], lv[2 * (2 ** (k + 1) - 2 ** (k - l + 1)) + 4 * i + 1], lv[2 * (2 ** (k + 1) - 2 ** (k - l + 1)) + 4 * i + 2], lv[2 * (2 ** (k + 1) - 2 ** (k - l + 1)) + 4 * i + 3], 0)
+            lv[2 * (2 ** (k + 1) - 2 ** (k - l)) + 2 * i] = o[0]
+            lv[2 * (2 ** (k + 1) - 2 ** (k - l)) + 2 * i + 1] = o[1]
+    t = StackBuf(2)
+    t[0] = lv[2 * (2 ** (k + 1) - 2)]
+    t[1] = lv[2 * (2 ** (k + 1) - 2) + 1]
+    return t
+
+
+def ef_run(b0, b1, d0, d1):
+    # h = H(DSM/storage/cell-run/v1, before || digest), fact_open's arrangement.
+    iv = [B3_IV0, B3_IV1]
+    zz = [0, 0]
+    ba = fo_limbs(b0)
+    bb = fo_limbs(b1)
+    da = fo_limbs(d0)
+    db = fo_limbs(d1)
+    r = StackBuf(4)
+    r[0] = FO_RUN_C0
+    r[1] = FO_RUN_C1 + Y_TOWER * ba[0]
+    r[2] = ba[1] + Y_TOWER * bb[0]
+    r[3] = bb[1] + Y_TOWER * da[0]
+    rt = StackBuf(2)
+    blake3(r[0:2], r[2:4], iv, FO_MD_64_START, rt)
+    r2 = [da[1] + Y_TOWER * db[0], db[1]]
+    h = StackBuf(2)
+    blake3(r2, zz, rt, FO_MD_24_END, h)
+    return h
+
+
+def ef_leaf(tab, ix, h0, h1):
+    # Leaf(H(DSM/storage/cell-leaf/v1, u64be(index) || h)), the index's big-endian bytes the cell ix's low limb.
+    iv = [B3_IV0, B3_IV1]
+    zz = [0, 0]
+    ha = fo_limbs(h0)
+    hc = fo_limbs(h1)
+    lm = [FO_LEAF_C0, FO_LEAF_C1, 0, 0]
+    x = [ix + Y_TOWER * ha[0], ha[1] + Y_TOWER * hc[0]]
+    y = [hc[1], 0]
+    lt = StackBuf(2)
+    blake3(lm[0:2], lm[2:4], iv, FO_MD_64_START, lt, x=x, y=y)
+    lv = StackBuf(2)
+    blake3(zz, zz, lt, FO_MD_1_END, lv, w=y)
+    la, lb, lc = fo_split(tab, lv[0], lv[1])
+    sl = [FO_SMT_LEAF_C0 + la * FO_AT13, lb, lc, 0]
+    n0 = StackBuf(2)
+    blake3(sl[0:2], sl[2:4], iv, FO_MD_45_ONLY, n0)
+    return n0
+
+
+def ef_fold(tab, a0, a1, kb):
+    # The 256 levels over the cell's leaf key, deepest first (fact_open's order); siblings from stream fo_sibling.
+    for j in unroll(0, 128):
+        a0, a1 = fo_level(tab, a0, a1, kb[GEN ** (128 + 8 * (15 - j // 8) + j % 8)])
+    for j in unroll(0, 128):
+        a0, a1 = fo_level(tab, a0, a1, kb[GEN ** (8 * (15 - j // 8) + j % 8)])
+    o = StackBuf(2)
+    o[0] = a0
+    o[1] = a1
+    return o
+
+
+def ef_cycle(tab, m, at: Const):
+    # A cycle index hinted (stream ef_cycle) as its 8 big-endian bytes at `at` of m; returns g^cycle.
+    v = hint_witness("ef_cycle")
+    d = StackBuf(8)
+    hint_windows_exponent(d, v, 0, 8, 8, 0)
+    lo = 0
+    g = 1
+    for k in unroll(0, 8):
+        dk = d[k]
+        assert log(dk) < 256
+        pk = tab[dk]
+        m[GEN ** (at + k)] = pk
+        lo = lo + pk * GEN ** (8 * k)
+        g = g * ef_pow2k(dk, 8 * (7 - k))
+    assert lo == v
+    return g
+
+
+def ef_digest(tab, mp, root0, root1):
+    # A ByteCommit's digest (storage_cell::ByteCommit::digest) for the member whose patterns mp holds, with this
+    # root, and its chain link: at cycle 1 the zero parent, else a parent ByteCommit of the same member one cycle
+    # before, whose digest is the parent digest (flag in stream ef_first).
+    mc = HeapBuf(128)
+    pm = HeapBuf(128)
+    for k in unroll(0, len(FO_TAG_COMMIT)):
+        mc[GEN ** (0 + k)] = FO_TAG_COMMIT[k]
+    mc[GEN ** len(FO_TAG_COMMIT)] = 0
+    mc[GEN ** (len(FO_TAG_COMMIT) + 1)] = FO_MEMBER_LEN
+    ef_copy(mc, len(FO_TAG_COMMIT) + 2, mp, 0, FO_MEMBER_LEN)
+    gc = ef_cycle(tab, mc, len(FO_TAG_COMMIT) + 2 + FO_MEMBER_LEN)
+    fo_put32(tab, mc, len(FO_TAG_COMMIT) + 10 + FO_MEMBER_LEN, root0, root1)
+    bu = hint_witness("ef_used")
+    fo_put_bytes(tab, mc, len(FO_TAG_COMMIT) + 42 + FO_MEMBER_LEN, bu, 8)
+    pd = StackBuf(2)
+    hint_witness(pd, "ef_parent")
+    fo_put32(tab, mc, len(FO_TAG_COMMIT) + 50 + FO_MEMBER_LEN, pd[0], pd[1])
+    x0, x1 = fo_hash(mc, len(FO_TAG_COMMIT) + 82 + FO_MEMBER_LEN)
+    first = hint_witness("ef_first")
+    if first == 1:
+        assert gc == GEN
+        assert pd[0] == 0
+        assert pd[1] == 0
+    else:
+        assert first == 0
+        for k in unroll(0, len(FO_TAG_COMMIT)):
+            pm[GEN ** (0 + k)] = FO_TAG_COMMIT[k]
+        pm[GEN ** len(FO_TAG_COMMIT)] = 0
+        pm[GEN ** (len(FO_TAG_COMMIT) + 1)] = FO_MEMBER_LEN
+        ef_copy(pm, len(FO_TAG_COMMIT) + 2, mp, 0, FO_MEMBER_LEN)
+        gp = ef_cycle(tab, pm, len(FO_TAG_COMMIT) + 2 + FO_MEMBER_LEN)
+        ef_nonzero(gp + 1)
+        ef_nonzero(gc + 1)
+        assert gc == gp * GEN
+        pr = StackBuf(2)
+        hint_witness(pr, "ef_parent")
+        fo_put32(tab, pm, len(FO_TAG_COMMIT) + 10 + FO_MEMBER_LEN, pr[0], pr[1])
+        pu = hint_witness("ef_used")
+        fo_put_bytes(tab, pm, len(FO_TAG_COMMIT) + 42 + FO_MEMBER_LEN, pu, 8)
+        pp = StackBuf(2)
+        hint_witness(pp, "ef_parent")
+        fo_put32(tab, pm, len(FO_TAG_COMMIT) + 50 + FO_MEMBER_LEN, pp[0], pp[1])
+        y0, y1 = fo_hash(pm, len(FO_TAG_COMMIT) + 82 + FO_MEMBER_LEN)
+        assert y0 == pd[0]
+        assert y1 == pd[1]
+    o = StackBuf(2)
+    o[0] = x0
+    o[1] = x1
+    return o
+
+
+def ef_draw(tab, s0, s1, i: Const):
+    # Fisher-Yates draw i (bound i + 1) at counter 0: g^j for j = w mod (i + 1), w the first 8 bytes of
+    # H(fy-prf tag, s || u32be(i) || u32be(0)), big-endian. 256 is 1 mod 5 and mod 3, so w mod 5 and w mod 3 are the
+    # byte sum's; 4 and 2 divide 256, so w mod 4 and w mod 2 are its last byte's. For bounds 5 and 3 a word below
+    # 2^64 mod (i + 1) = 1, the word 0, is rejected: refused here.
+    m = HeapBuf(64)
+    for k in unroll(0, len(EF_TAG_FY)):
+        m[GEN ** (0 + k)] = EF_TAG_FY[k]
+    fo_put32(tab, m, len(EF_TAG_FY), s0, s1)
+    m[GEN ** (len(EF_TAG_FY) + 32 + 0)] = 0
+    m[GEN ** (len(EF_TAG_FY) + 32 + 1)] = 0
+    m[GEN ** (len(EF_TAG_FY) + 32 + 2)] = 0
+    m[GEN ** (len(EF_TAG_FY) + 32 + 3)] = i
+    m[GEN ** (len(EF_TAG_FY) + 32 + 4)] = 0
+    m[GEN ** (len(EF_TAG_FY) + 32 + 5)] = 0
+    m[GEN ** (len(EF_TAG_FY) + 32 + 6)] = 0
+    m[GEN ** (len(EF_TAG_FY) + 32 + 7)] = 0
+    w0, w1 = fo_hash(m, len(EF_TAG_FY) + 40)
+    l = fo_limbs(w0)
+    d = StackBuf(8)
+    hint_windows_exponent(d, l[0], 0, 8, 8, 0)
+    lo = 0
+    sm = 1
+    for k in unroll(0, 8):
+        dk = d[k]
+        assert log(dk) < 256
+        lo = lo + tab[dk] * GEN ** (8 * k)
+        sm = sm * dk
+    assert lo == l[0]
+    jt = StackBuf(2)
+    hint_witness(jt, "ef_draw")
+    j = jt[0]
+    t = jt[1]
+    if const(i == 4):
+        ef_nonzero(sm + 1)
+        assert log(j) < 5
+        assert log(t) < 512
+        assert sm == ef_pow2k(t, 2) * t * j
+    if const(i == 3):
+        assert log(j) < 4
+        assert log(t) < 64
+        assert d[7] == ef_pow2k(t, 2) * j
+    if const(i == 2):
+        ef_nonzero(sm + 1)
+        assert log(j) < 3
+        assert log(t) < 1024
+        assert sm == t * t * t * j
+    if const(i == 1):
+        assert log(j) < 2
+        assert log(t) < 128
+        assert d[7] == t * t * j
+    return j
+
+
+# ======================================================================== finality: main
+
+def main():
+    sm = HeapBuf(256)
+    mp = HeapBuf(80)
+    cm = HeapBuf(EF_PREFIX)
+    dm = HeapBuf(128)
+    km = HeapBuf(128)
+    lkm = HeapBuf(128)
+    kb = HeapBuf(256)
+    im = HeapBuf(128)
+    sd = HeapBuf(160)
+    rt = HeapBuf(600)
+    ep = HeapBuf(400)
+    eb = HeapBuf(3141)
+    tl = HeapBuf(16)
+    ip = HeapBuf(32)
+    ct = HeapBuf(50)
+    ich = HeapBuf(98)
+    i0 = HeapBuf(64)
+    i48 = HeapBuf(64)
+    ech = HeapBuf(98)
+    lt = HeapBuf(16)
+    l49 = HeapBuf(8)
+    am = HeapBuf(256)
+    tps = HeapBuf(320)
+    s49s = HeapBuf(32)
+    vws = HeapBuf(4)
+    tab = fo_table()
+    iv = [B3_IV0, B3_IV1]
+
+    # ---- the pinned set: five members (ids of FO_MEMBER_LEN bytes, patterns in mp at stride 16) and their
+    # incarnations; its id. A list that is not the set's ascending order hashes to another id.
+    for k in unroll(0, len(EF_TAG_SET)):
+        sm[GEN ** (0 + k)] = EF_TAG_SET[k]
+    sm[GEN ** (len(EF_TAG_SET) + 0)] = 0
+    sm[GEN ** (len(EF_TAG_SET) + 1)] = 2
+    sm[GEN ** (len(EF_TAG_SET) + 2)] = 0
+    sm[GEN ** (len(EF_TAG_SET) + 3)] = 3
+    sm[GEN ** (len(EF_TAG_SET) + 4)] = 0
+    sm[GEN ** (len(EF_TAG_SET) + 5)] = 0
+    sm[GEN ** (len(EF_TAG_SET) + 6)] = 0
+    sm[GEN ** (len(EF_TAG_SET) + 7)] = 5
+    for i in unroll(0, 5):
+        at = len(EF_TAG_SET) + 8 + i * (4 + FO_MEMBER_LEN + 32)
+        sm[GEN ** (at + 0)] = 0
+        sm[GEN ** (at + 1)] = 0
+        sm[GEN ** (at + 2)] = 0
+        sm[GEN ** (at + 3)] = FO_MEMBER_LEN
+        mv = hint_witness("ef_member")
+        fo_put_bytes(tab, sm, at + 4, mv, FO_MEMBER_LEN)
+        ef_copy(mp, 16 * i, sm, at + 4, FO_MEMBER_LEN)
+        inc = StackBuf(2)
+        hint_witness(inc, "ef_incarnation")
+        fo_put32(tab, sm, at + 4 + FO_MEMBER_LEN, inc[0], inc[1])
+    set0, set1 = fo_hash(sm, len(EF_TAG_SET) + 8 + 5 * (4 + FO_MEMBER_LEN + 32))
+
+    # ---- the claim's first 294 bytes, byte by byte; its fixed bytes; its device id.
+    ef_bytes(tab, cm, 0, EF_PREFIX)
+    for f in unroll(0, len(EF_FIXED)):
+        assert cm[GEN ** EF_FIXED_AT[f]] == EF_FIXED[f]
+    for k in unroll(0, len(EF_TAG_DEVID)):
+        dm[GEN ** (0 + k)] = EF_TAG_DEVID[k]
+    ef_copy(dm, len(EF_TAG_DEVID), cm, 181, 96)
+    dv0, dv1 = fo_hash(dm, len(EF_TAG_DEVID) + 96)
+    ef_same32(cm, 39, dv0, dv1)
+
+    # ---- the cell: K = H(root-key tag, G || DevID || q), with G, DevID and q the claim's own.
+    for k in unroll(0, len(EF_TAG_ROOT_KEY)):
+        km[GEN ** (0 + k)] = EF_TAG_ROOT_KEY[k]
+    ef_copy(km, len(EF_TAG_ROOT_KEY), cm, 7, 72)
+    k0, k1 = fo_hash(km, len(EF_TAG_ROOT_KEY) + 72)
+    for k in unroll(0, len(FO_TAG_LEAF_KEY)):
+        lkm[GEN ** (0 + k)] = FO_TAG_LEAF_KEY[k]
+    for k in unroll(0, len(FO_NS)):
+        lkm[GEN ** (len(FO_TAG_LEAF_KEY) + k)] = FO_NS[k]
+    fo_put32(tab, lkm, len(FO_TAG_LEAF_KEY) + len(FO_NS), k0, k1)
+    lk0, lk1 = fo_hash(lkm, len(FO_TAG_LEAF_KEY) + len(FO_NS) + 32)
+    kb0 = fo_bits128(lk0)
+    kb1 = fo_bits128(lk1)
+    for i in unroll(0, 128):
+        kb[GEN ** i] = kb0[i]
+        kb[GEN ** (128 + i)] = kb1[i]
+    for k in unroll(0, len(EF_TAG_RUN_INIT)):
+        im[GEN ** (0 + k)] = EF_TAG_RUN_INIT[k]
+    for k in unroll(0, len(FO_NS)):
+        im[GEN ** (len(EF_TAG_RUN_INIT) + k)] = FO_NS[k]
+    fo_put32(tab, im, len(EF_TAG_RUN_INIT) + len(FO_NS), k0, k1)
+    h00, h01 = fo_hash(im, len(EF_TAG_RUN_INIT) + len(FO_NS) + 32)
+
+    # ---- the route: the seed from the parent root, four draws, the permutation they make.
+    pr = StackBuf(2)
+    hint_witness(pr, "ef_parent_root")
+    for k in unroll(0, len(EF_TAG_SEED)):
+        sd[GEN ** (0 + k)] = EF_TAG_SEED[k]
+    ef_copy(sd, len(EF_TAG_SEED), cm, 7, 72)
+    fo_put32(tab, sd, len(EF_TAG_SEED) + 72, pr[0], pr[1])
+    s0, s1 = fo_hash(sd, len(EF_TAG_SEED) + 104)
+    j4 = ef_draw(tab, s0, s1, 4)
+    j3 = ef_draw(tab, s0, s1, 3)
+    j2 = ef_draw(tab, s0, s1, 2)
+    j1 = ef_draw(tab, s0, s1, 1)
+    code = ef_pow2k(j4, 4) * ef_pow2k(j4, 3) * ef_pow2k(j3, 2) * j3 * j3 * j2 * j2 * j1
+    for c in unroll(0, 600):
+        rt[GEN ** c] = GEN ** EF_ROUTE[c]
+    c5 = ef_pow2k(code, 2) * code
+    # The leader's patterns, and the two later positions with theirs.
+    ml = mp * ef_pow2k(rt[c5], 4)
+    ps = StackBuf(2)
+    hint_witness(ps, "ef_positions")
+    pa = ps[0]
+    pb = ps[1]
+    da = hint_witness("ef_gap")
+    db = hint_witness("ef_gap")
+    assert log(da) < 4
+    assert pa == da * GEN
+    assert log(db) < 3
+    assert pb == pa * db * GEN
+    assert log(pb) < 5
+
+    # ---- the claim's cells. eb holds a copy's cells 0 .. 3139: the tag, the head, the claim to its last 3 bytes.
+    for k in unroll(0, len(EF_TAG_ENTRY)):
+        ep[GEN ** (0 + k)] = EF_TAG_ENTRY[k]
+    ep[GEN ** (26 + 0)] = 10
+    ep[GEN ** (26 + 1)] = 40
+    for k in unroll(0, len(FO_NS)):
+        ep[GEN ** (28 + k)] = FO_NS[k]
+    ep[GEN ** (68 + 0)] = 18
+    ep[GEN ** (68 + 1)] = 32
+    fo_put32(tab, ep, 70, k0, k1)
+    ep[GEN ** (102 + 0)] = 26
+    ep[GEN ** (102 + 1)] = 217
+    ep[GEN ** (102 + 2)] = 135
+    ep[GEN ** (102 + 3)] = 3
+    ef_copy(ep, 106, cm, 0, EF_PREFIX)
+    for c in unroll(0, 25):
+        eb[GEN ** c] = ef_cell(ep, 16 * c)
+    hint_witness(eb[25 : 25 + EF_WORDS], "ef_words")
+    ef_bytes(tab, tl, 0, 3)
+
+    # ---- the claim's id: I's 49 chunks. Chunk 0 and chunk 48 are assembled; chunks 1 .. 47 are eb from cell 5.
+    for k in unroll(0, len(EF_TAG_ENTRY)):
+        ip[GEN ** (0 + k)] = EF_TAG_ENTRY[k]
+    ef_copy(ip, 26, cm, 0, 6)
+    for c in unroll(0, 50):
+        ct[GEN ** c] = c
+    i0[1] = ef_cell(ip, 0)
+    i0[GEN] = ef_cell(ip, 16)
+    for c in unroll(2, 64):
+        i0[GEN ** c] = eb[GEN ** (c + 5)]
+    o = ef_chunk(i0, 0, GEN ** 16, 64)
+    ich[1] = o[0]
+    ich[GEN] = o[1]
+    ib = eb * GEN ** 5
+    for cg in mul_range(GEN, GEN ** 48):
+        o = ef_chunk(ib * ef_pow2k(cg, 6), ct[cg], GEN ** 16, 64)
+        c2 = cg * cg
+        ich[c2] = o[0]
+        ich[c2 * GEN] = o[1]
+    for c in unroll(0, 63):
+        i48[GEN ** c] = eb[GEN ** (3077 + c)]
+    for k in unroll(3, 16):
+        tl[GEN ** k] = 0
+    i48[GEN ** 63] = ef_cell(tl, 0)
+    o = ef_chunk(i48, 48, GEN ** 16, 51)
+    ich[GEN ** 96] = o[0]
+    ich[GEN ** 97] = o[1]
+    ia = ef_subtree(ich, 0, 5)
+    ibt = ef_subtree(ich, 32, 4)
+    ir = ef_parent(ibt[0], ibt[1], ich[GEN ** 96], ich[GEN ** 97], 0)
+    cid = ef_parent(ia[0], ia[1], ir[0], ir[1], 1)
+
+    # ---- every copy's first 49 chunks, once.
+    for cg in mul_range(1, GEN ** 49):
+        o = ef_chunk(eb * ef_pow2k(cg, 6), ct[cg], GEN ** 16, 64)
+        c2 = cg * cg
+        ech[c2] = o[0]
+        ech[c2 * GEN] = o[1]
+    ea = ef_subtree(ech, 0, 5)
+    ebt = ef_subtree(ech, 32, 4)
+
+    # ---- the leader's copy: its chunk 49 is cells 3136 .. 3139, then the claim's last 3 bytes and its seat field.
+    ef_copy(lt, 0, tl, 0, 3)
+    lt[GEN ** (3 + 0)] = 34
+    lt[GEN ** (3 + 1)] = FO_MEMBER_LEN
+    ef_copy(lt, 5, ml, 0, FO_MEMBER_LEN)
+    lt[GEN ** (5 + FO_MEMBER_LEN + 0)] = 0
+    for c in unroll(0, 4):
+        l49[GEN ** c] = eb[GEN ** (3136 + c)]
+    l49[GEN ** 4] = ef_cell(lt, 0)
+    for c in unroll(5, 8):
+        l49[GEN ** c] = 0
+    o = ef_chunk(l49, 49, GEN ** 2, 15)
+    x = ef_parent(ech[GEN ** 96], ech[GEN ** 97], o[0], o[1], 0)
+    r = ef_parent(ebt[0], ebt[1], x[0], x[1], 0)
+    d = ef_parent(ea[0], ea[1], r[0], r[1], 1)
+    h1 = ef_run(h00, h01, d[0], d[1])
+    hl = ef_leaf(tab, EF_INDEX_ONE, h1[0], h1[1])
+    rl = ef_fold(tab, hl[0], hl[1], kb)
+    xl = ef_digest(tab, ml, rl[0], rl[1])
+
+    # ---- the anchors' message: the leader's ByteCommit, then each later seat's own and its view of the leader's.
+    for k in unroll(0, len(EF_TAG_ANCHORS)):
+        am[GEN ** (0 + k)] = EF_TAG_ANCHORS[k]
+    fo_put32(tab, am, len(EF_TAG_ANCHORS), xl[0], xl[1])
+
+    # ---- the two later copies.
+    for s in unroll(0, 2):
+        if const(s == 0):
+            p = pa
+        else:
+            p = pb
+        mpp = mp * ef_pow2k(rt[c5 * p], 4)
+        tp = tps * GEN ** (160 * s)
+        ef_copy(tp, 0, tl, 0, 3)
+        tp[GEN ** (3 + 0)] = 34
+        tp[GEN ** (3 + 1)] = FO_MEMBER_LEN
+        ef_copy(tp, 5, mpp, 0, FO_MEMBER_LEN)
+        tp[GEN ** (5 + FO_MEMBER_LEN + 0)] = 40
+        tp[GEN ** (6 + FO_MEMBER_LEN)] = tab[p]
+        tp[GEN ** (7 + FO_MEMBER_LEN + 0)] = 50
+        tp[GEN ** (7 + FO_MEMBER_LEN + 1)] = 126
+        tp[GEN ** (7 + FO_MEMBER_LEN + 2)] = 10
+        tp[GEN ** (7 + FO_MEMBER_LEN + 3)] = 124
+        tp[GEN ** (7 + FO_MEMBER_LEN + 4)] = 10
+        tp[GEN ** (7 + FO_MEMBER_LEN + 5)] = FO_MEMBER_LEN
+        ef_copy(tp, 13 + FO_MEMBER_LEN, ml, 0, FO_MEMBER_LEN)
+        tp[GEN ** (13 + 2 * FO_MEMBER_LEN + 0)] = 18
+        tp[GEN ** (13 + 2 * FO_MEMBER_LEN + 1)] = 40
+        for k in unroll(0, len(FO_NS)):
+            tp[GEN ** (15 + 2 * FO_MEMBER_LEN + k)] = FO_NS[k]
+        tp[GEN ** (55 + 2 * FO_MEMBER_LEN + 0)] = 26
+        tp[GEN ** (55 + 2 * FO_MEMBER_LEN + 1)] = 32
+        fo_put32(tab, tp, 57 + 2 * FO_MEMBER_LEN, k0, k1)
+        tp[GEN ** (89 + 2 * FO_MEMBER_LEN + 0)] = 32
+        tp[GEN ** (89 + 2 * FO_MEMBER_LEN + 1)] = 1
+        tp[GEN ** (89 + 2 * FO_MEMBER_LEN + 2)] = 42
+        tp[GEN ** (89 + 2 * FO_MEMBER_LEN + 3)] = 32
+        fo_put32(tab, tp, 93 + 2 * FO_MEMBER_LEN, h1[0], h1[1])
+        for k in unroll(125 + 2 * FO_MEMBER_LEN, 160):
+            tp[GEN ** k] = 0
+        s49 = s49s * GEN ** (16 * s)
+        for c in unroll(0, 4):
+            s49[GEN ** c] = eb[GEN ** (3136 + c)]
+        for c in unroll(0, 10):
+            s49[GEN ** (4 + c)] = ef_cell(tp, 16 * c)
+        for c in unroll(14, 16):
+            s49[GEN ** c] = 0
+        o = ef_chunk(s49, 49, GEN ** 4, 17)
+        x = ef_parent(ech[GEN ** 96], ech[GEN ** 97], o[0], o[1], 0)
+        r = ef_parent(ebt[0], ebt[1], x[0], x[1], 0)
+        d = ef_parent(ea[0], ea[1], r[0], r[1], 1)
+        # Its index at the seat: 1 after the cell's initial hash, or a later index after a hinted running hash.
+        ix = hint_witness("ef_index")
+        assert_in_k(ix, ix)
+        bf = StackBuf(2)
+        hint_witness(bf, "ef_before")
+        one = hint_witness("ef_first")
+        if one == 1:
+            assert ix == EF_INDEX_ONE
+            assert bf[0] == h00
+            assert bf[1] == h01
+        else:
+            assert one == 0
+            ef_nonzero(ix + EF_INDEX_ONE)
+            ef_nonzero(ix)
+        hs = ef_run(bf[0], bf[1], d[0], d[1])
+        lf = ef_leaf(tab, ix, hs[0], hs[1])
+        rs = ef_fold(tab, lf[0], lf[1], kb)
+        xs = ef_digest(tab, mpp, rs[0], rs[1])
+        fo_put32(tab, am, len(EF_TAG_ANCHORS) + 32 + 64 * s, xs[0], xs[1])
+        # Its view of the leader: the leader's own ByteCommit, or another of the leader's opening the same leaf.
+        own = hint_witness("ef_first")
+        vw = vws * GEN ** (2 * s)
+        if own == 1:
+            vw[1] = xl[0]
+            vw[GEN] = xl[1]
+        else:
+            assert own == 0
+            rv = ef_fold(tab, hl[0], hl[1], kb)
+            xv = ef_digest(tab, ml, rv[0], rv[1])
+            vw[1] = xv[0]
+            vw[GEN] = xv[1]
+        fo_put32(tab, am, len(EF_TAG_ANCHORS) + 64 + 64 * s, vw[1], vw[GEN])
+    an0, an1 = fo_hash(am, len(EF_TAG_ANCHORS) + 160)
+
+    # ---- the statement: set id, parent root, claim id, anchors.
+    sa = [set0, set1]
+    sb = [pr[0], pr[1]]
+    st = StackBuf(2)
+    blake3(sa, sb, iv, FO_MD_64_START, st)
+    sc = [cid[0], cid[1]]
+    se = [an0, an1]
+    so = StackBuf(2)
+    blake3(sc, se, st, FO_MD_64_END, so)
+    pub = GEN ** 0
+    pub[1] = so[0]
+    pub[GEN] = so[1]
+    return
