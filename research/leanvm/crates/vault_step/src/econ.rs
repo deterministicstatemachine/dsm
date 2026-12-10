@@ -371,7 +371,10 @@ pub struct Successor {
     pub to_device: D32,
     pub to_genesis: D32,
     pub amount: u64,
+    /// The amount's second half, which Core carries and does not read.
+    pub locked: u64,
     pub policy_commit: D32,
+    pub terms_commitment: D32,
     /// `dsm_operation_digest` of the operation's bytes as carried, its own signature among them.
     pub operation_digest: D32,
     /// `dsm_operation_digest` of `with_cleared_signature().to_bytes()`: what a payee compares.
@@ -382,6 +385,32 @@ pub struct Successor {
     pub sign_digest: D32,
     /// `successor_evidence_addr`.
     pub addr: D32,
+}
+
+/// The digest of a transfer of the native token with its signature empty, from its fields: `Operation::to_bytes` of
+/// `Transfer` with `authority_policy` None, under the operation digest's tag. The step program builds the same bytes.
+pub fn cleared_transfer_digest(
+    to_device: &D32,
+    to_genesis: &D32,
+    amount: u64,
+    locked: u64,
+    terms_commitment: &D32,
+) -> D32 {
+    let commit = h(TAG_POLICY, &[&ERA_POLICY]);
+    let mut op = vec![OP_TRANSFER];
+    for field in [
+        &to_device[..],
+        &to_genesis[..],
+        &[amount.to_le_bytes(), locked.to_le_bytes()].concat(),
+        &commit,
+        terms_commitment,
+        &ERA_POLICY,
+        &[],
+    ] {
+        op.extend((field.len() as u32).to_le_bytes());
+        op.extend(field);
+    }
+    h(TAG_OPERATION_DIGEST, &[&op])
 }
 
 /// `verify_dsm_successor_evidence` over a transfer, without its signature check: the signature of `sign_digest` is
@@ -422,7 +451,7 @@ pub fn successor<'a>(evidence: &'a [u8], genesis: &D32, device: &D32) -> Checked
     let to_genesis = d32(c.bytes_le()?, c.what)?;
     let amount: [u8; 16] = c.bytes_le()?.try_into().map_err(|_| Refused(c.what))?;
     let policy_commit = d32(c.bytes_le()?, c.what)?;
-    let _terms_commitment = d32(c.bytes_le()?, c.what)?;
+    let terms_commitment = d32(c.bytes_le()?, c.what)?;
     let token_policy = c.bytes_le()?;
     let cleared_len = operation.len() - c.bytes.len();
     let _signature_of_the_operation = c.bytes_le()?;
@@ -430,7 +459,8 @@ pub fn successor<'a>(evidence: &'a [u8], genesis: &D32, device: &D32) -> Checked
         c.bytes.is_empty(),
         "a transfer with an authority policy has no reference here",
     )?;
-    let amount = u64::from_le_bytes(amount[..8].try_into().map_err(|_| Refused(c.what))?);
+    let half = |b: &[u8]| b.try_into().map(u64::from_le_bytes).map_err(|_| Refused(c.what));
+    let (amount, locked) = (half(&amount[..8])?, half(&amount[8..])?);
 
     // `moved_token_policy`: the policy carried is the token's, parses, and lets the token move.
     require(
@@ -448,12 +478,18 @@ pub fn successor<'a>(evidence: &'a [u8], genesis: &D32, device: &D32) -> Checked
 
     let operation_digest = h(TAG_OPERATION_DIGEST, &[operation]);
     let cleared_operation_digest = h(TAG_OPERATION_DIGEST, &[&operation[..cleared_len], &[0; 4]]);
+    require(
+        cleared_operation_digest == cleared_transfer_digest(&to_device, &to_genesis, amount, locked, &terms_commitment),
+        "the operation is not the transfer its fields encode",
+    )?;
     let sign_digest = h(TAG_SUBSTRATE_SIGN, &[genesis, device, &c_dsm_plus, &operation_digest]);
     let successor = Successor {
         to_device,
         to_genesis,
         amount,
+        locked,
         policy_commit,
+        terms_commitment,
         operation_digest,
         cleared_operation_digest,
         c_dsm_plus,
