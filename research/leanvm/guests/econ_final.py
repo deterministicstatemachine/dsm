@@ -78,6 +78,13 @@ SU_AT_IS = SU_AT_IS_PLACEHOLDER
 SU_AL_AT = SU_AL_AT_PLACEHOLDER
 SU_AL_IS = SU_AL_IS_PLACEHOLDER
 SU_TAG_OP = SU_TAG_OP_PLACEHOLDER
+SF_H_AT = SF_H_AT_PLACEHOLDER
+SF_H_IS = SF_H_IS_PLACEHOLDER
+SF_T_AT = SF_T_AT_PLACEHOLDER
+SF_T_IS = SF_T_IS_PLACEHOLDER
+SF_TAG_TIP = SF_TAG_TIP_PLACEHOLDER
+FX_KFSUCC0 = FX_KFSUCC0_PLACEHOLDER
+FX_KFSUCC1 = FX_KFSUCC1_PLACEHOLDER
 FX_KAUTH0 = FX_KAUTH0_PLACEHOLDER
 FX_KAUTH1 = FX_KAUTH1_PLACEHOLDER
 FX_NET0 = FX_NET0_PLACEHOLDER
@@ -1255,10 +1262,92 @@ def fx_successor():
     return f
 
 
+def fx_faucet_successor():
+    # Research build: the fact F_succ of a faucet claim's successor evidence: from the one copy of its bytes, its
+    # address, the relationship chain tip (Core's successor(): equal to the C it carries) and the operation digest,
+    # the operation FaucetClaim(the network's reserve, generation) by the template; the generation stated. The
+    # device's signature is read only by the address: its 3,115 whole cells as they are hinted.
+    tab = fo_table()
+    dh = HeapBuf(272)
+    dt = HeapBuf(16)
+    hh = HeapBuf(272)
+    ht = HeapBuf(16)
+    hint_witness(dh[0:272], "sf_head")
+    hint_witness(dt[0:16], "sf_tail")
+    fx_bytes(tab, dh, hh, 272)
+    fx_bytes(tab, dt, ht, 16)
+    for i in unroll(0, len(SF_H_AT)):
+        assert hh[GEN ** SF_H_AT[i]] == SF_H_IS[i]
+    for i in unroll(0, len(SF_T_AT)):
+        assert ht[GEN ** SF_T_AT[i]] == SF_T_IS[i]
+    # The address: 39 + 50,077 bytes, 49 chunks.
+    ad = HeapBuf(3136)
+    for i in unroll(0, 17):
+        ad[GEN ** i] = ef_cell(hh, 16 * i)
+    hint_witness(ad[17:3132], "sf_sig")
+    ad[GEN ** 3132] = ef_cell(ht, 0)
+    for i in unroll(3133, 3136):
+        ad[GEN ** i] = 0
+    ch = HeapBuf(98)
+    ct = HeapBuf(49)
+    for c in unroll(0, 49):
+        ct[GEN ** c] = c
+    fx_chunks(ad, ch, ct, 48, 16, 4)
+    oa = fx_tree(ch, 0, 5)
+    ob = fx_tree(ch, 32, 4)
+    oc_ = fx_parent(ob[0], ob[1], ch[GEN ** 96], ch[GEN ** 97], 0)
+    addr = fx_parent(oa[0], oa[1], oc_[0], oc_[1], 1)
+    # The chain tip over the fields, from the same bytes: equal to C.
+    tm = HeapBuf(212)
+    for i in unroll(0, 30):
+        tm[GEN ** i] = SF_TAG_TIP[i]
+    ef_copy(tm, 30, hh, 41, 32)
+    ef_copy(tm, 62, hh, 75, 32)
+    ef_copy(tm, 94, hh, 109, 32)
+    tm[GEN ** 126] = 45
+    for i in unroll(127, 130):
+        tm[GEN ** i] = 0
+    ef_copy(tm, 130, hh, 143, 45)
+    tm[GEN ** 175] = 32
+    for i in unroll(176, 179):
+        tm[GEN ** i] = 0
+    ef_copy(tm, 179, hh, 190, 32)
+    tm[GEN ** 211] = 0
+    t0, t1 = fo_hash(tm, 212)
+    ef_same32(hh, 224, t0, t1)
+    # The operation digest, once.
+    om = HeapBuf(82)
+    for i in unroll(0, 37):
+        om[GEN ** i] = SU_TAG_OP[i]
+    ef_copy(om, 37, hh, 143, 45)
+    d0, d1 = fo_hash(om, 82)
+    # The generation, big-endian in 32 bytes.
+    gb = HeapBuf(32)
+    for k in unroll(0, 8):
+        gb[GEN ** k] = hh[GEN ** (187 - k)]
+    for k in unroll(8, 32):
+        gb[GEN ** k] = 0
+    fub = HeapBuf(12)
+    fub[1] = FX_KFSUCC0
+    fub[GEN] = FX_KFSUCC1
+    fub[GEN ** 2] = addr[0]
+    fub[GEN ** 3] = addr[1]
+    fub[GEN ** 4] = t0
+    fub[GEN ** 5] = t1
+    fub[GEN ** 6] = d0
+    fub[GEN ** 7] = d1
+    fub[GEN ** 8] = ef_cell(gb, 0)
+    fub[GEN ** 9] = ef_cell(gb, 16)
+    fub[GEN ** 10] = 0
+    fub[GEN ** 11] = 0
+    f = ef_chunk(fub, 0, GEN ** 3, 32, 10)
+    return f
+
+
 def fx_facts(cv, ncg, own, stride: Const, off: Const):
     # A facts node: the lists of up to FX_KIDS facts children (each child's facts hinted and replayed from the empty
     # list to the digest it states), then up to FX_SPX signatures it verifies; it states the list of them all.
-    lb = HeapBuf(2 * (FX_KIDS + FX_SPX) + 6)
+    lb = HeapBuf(2 * (FX_KIDS + FX_SPX) + 8)
     rbs = HeapBuf(FX_KIDS * 2 * (FX_MAX + 1))
     cbs = HeapBuf(FX_KIDS * 2 * (FX_MAX + 1))
     sb = HeapBuf(FX_SPX * 8)
@@ -1346,10 +1435,21 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
     else:
         lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 4)] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 2)]
         lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 5)] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 3)]
+    # A faucet claim's successor evidence's fact, after it.
+    fs_on = hint_witness("fx_fsucc_on")
+    assert fs_on * fs_on == fs_on
+    if fs_on == 1:
+        ff = fx_faucet_successor()
+        q0, q1 = fx_append(lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 4)], lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 5)], ff[0], ff[1])
+        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 6)] = q0
+        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 7)] = q1
+    else:
+        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 6)] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 4)]
+        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 7)] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 5)]
     own[GEN ** 0] = 4
     own[GEN ** 1] = 0
-    own[GEN ** 2] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 4)]
-    own[GEN ** 3] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 5)]
+    own[GEN ** 2] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 6)]
+    own[GEN ** 3] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 7)]
     for i in unroll(4, 34):
         own[GEN ** i] = 0
     return

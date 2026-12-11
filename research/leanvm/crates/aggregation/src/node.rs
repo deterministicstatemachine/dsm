@@ -102,6 +102,8 @@ pub struct EconomicFacts {
     /// Successor evidence whose fact the node states after it: hashed to its address, its chain tip and operation
     /// digests computed in the program.
     pub successor: Option<Vec<u8>>,
+    /// A faucet claim's successor evidence, its fact after the successor's.
+    pub faucet_successor: Option<Vec<u8>>,
 }
 
 /// Research build: a discharge node: the carry among its children, whose owed list is the list its facts child
@@ -632,6 +634,18 @@ fn aggregate_node<P: Prover>(
                 }
             }
             all.push(vault_step::econ_final_program::successor_fact_unchecked(evidence));
+        }
+        hints.push("fx_fsucc_on", vec![bit(facts.faucet_successor.is_some())]);
+        if let Some(evidence) = &facts.faucet_successor {
+            if evidence.len() != vault_step::econ_final_program::FAUCET_SUCCESSOR_BYTES {
+                return Err(AggregateError::InvalidInput("faucet successor evidence of another layout than the program's"));
+            }
+            for (name, entries) in vault_step::econ_final_program::faucet_successor_hints(evidence) {
+                for entry in entries {
+                    hints.push(&name, entry);
+                }
+            }
+            all.push(vault_step::econ_final_program::faucet_successor_fact_unchecked(evidence));
         }
         economic = Some(EconomicStatement {
             kind: EconomicKind::Facts,

@@ -9,6 +9,7 @@ pub const TAG_LIST: &[u8] = b"DSM/economic-proof/facts/v1";
 pub const TAG_SPX: &[u8] = b"DSM/economic-proof/fact/spx256f/v1";
 pub const TAG_AUTHORITY: &[u8] = b"DSM/economic-proof/fact/authority/v1";
 pub const TAG_SUCCESSOR: &[u8] = b"DSM/economic-proof/fact/successor/v1";
+pub const TAG_FAUCET_SUCCESSOR: &[u8] = b"DSM/economic-proof/fact/faucet-successor/v1";
 pub const TAG_NETWORK: &[u8] = b"DSM/economic-proof/network/v1";
 /// The network the merge is built for (Core's vectors'): an authority fact names it by `network(NETWORK)`.
 pub const NETWORK: &[u8] = b"dsm-testnet";
@@ -68,4 +69,13 @@ pub fn authority(
 /// of digest `od` and cleared digest `cleared`. The evidence names no genesis or device: the step's own fields do.
 pub fn successor(addr: &D32, c: &D32, od: &D32, cleared: &D32) -> D32 {
     b3(&[&h(TAG_SUCCESSOR, &[]), addr, c, od, cleared])
+}
+
+/// Research build: the successor evidence at `addr` carries the relationship commitment `c` its fields hash to, and
+/// the faucet claim of the network's reserve at `generation`, whose operation digest is `od`. The generation, the one
+/// field of the operation that varies, is stated so the claim's descriptor is compared to it, not re-hashed.
+pub fn faucet_successor(addr: &D32, c: &D32, od: &D32, generation: u64) -> D32 {
+    let mut g = [0u8; 32];
+    g[..8].copy_from_slice(&generation.to_be_bytes());
+    b3(&[&h(TAG_FAUCET_SUCCESSOR, &[]), addr, c, od, &g])
 }

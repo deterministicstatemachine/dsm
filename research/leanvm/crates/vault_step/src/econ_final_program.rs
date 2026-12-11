@@ -447,8 +447,98 @@ pub fn successor_fact_of(evidence: &[u8], genesis: &D32, device: &D32) -> Option
     Some(crate::facts::successor(&s.addr, &s.c_dsm_plus, &s.operation_digest, &s.cleared_operation_digest))
 }
 
+/// Research build: the successor evidence of a faucet claim the facts node opens: Core's encoding of
+/// `FaucetClaim(era_reserve_id(network), generation)`, 32 bytes of entropy, no encapsulated part, and the device's
+/// SPX256f signature.
+pub const FAUCET_SUCCESSOR_BYTES: usize = 50_077;
+
+/// The address's message of a faucet claim's successor evidence, as Core's constants fix it, padded to whole cells.
+pub fn faucet_successor_template() -> Vec<Option<u8>> {
+    use crate::econ::*;
+    let free = |n: usize| vec![None; n];
+    let fixed = |b: &[u8]| b.iter().map(|&x| Some(x)).collect::<Vec<_>>();
+    let op = [
+        fixed(&[OP_FAUCET_CLAIM]),
+        fixed(&32u32.to_le_bytes()),
+        fixed(&era_reserve_id(crate::facts::NETWORK)),
+        free(8),
+    ]
+    .concat();
+    let field = |number: u8, body: Vec<Option<u8>>| -> Vec<Option<u8>> {
+        [fixed(&[number << 3 | 2]), fixed(&varint(body.len())), body].concat()
+    };
+    let evidence = [
+        field(1, free(32)),
+        field(2, free(32)),
+        field(3, free(32)),
+        field(4, op),
+        field(5, free(32)),
+        field(7, free(32)),
+        field(8, free(crate::spx::SIG_BYTES)),
+    ]
+    .concat();
+    assert_eq!(evidence.len(), FAUCET_SUCCESSOR_BYTES, "the evidence length the program is written for");
+    let mut m = [fixed(TAG_SUCCESSOR_EVIDENCE), fixed(&[0]), evidence].concat();
+    m.resize(m.len().next_multiple_of(16), Some(0));
+    assert_eq!(m.len(), 3133 * 16);
+    m
+}
+
+/// The pattern regions of that message the facts node takes as bytes: (first byte, length, stream).
+const FAUCET_SUCCESSOR_REGIONS: [(usize, usize, &str); 2] = [(0, 272, "sf_head"), (50_112, 16, "sf_tail")];
+
+/// What the facts node pops to open a faucet claim's successor evidence.
+pub fn faucet_successor_hints(evidence: &[u8]) -> Witness {
+    assert_eq!(evidence.len(), FAUCET_SUCCESSOR_BYTES, "the evidence length the program is written for");
+    let mut m = [crate::econ::TAG_SUCCESSOR_EVIDENCE, &[0], evidence].concat();
+    m.resize(m.len().next_multiple_of(16), 0);
+    let mut s = Streams::default();
+    for (at, n, name) in FAUCET_SUCCESSOR_REGIONS {
+        s.push(name, m[at..at + n].iter().map(|&b| gp(u64::from(b))).collect());
+    }
+    s.push("sf_sig", m[16 * 17..16 * 3132].chunks(16).map(cell).collect());
+    s.witness()
+}
+
+/// The fact the facts node states for a faucet claim's successor evidence, from its bytes without Core's checks.
+pub fn faucet_successor_fact_unchecked(evidence: &[u8]) -> D32 {
+    use crate::econ::*;
+    use crate::reference::h;
+    let op = &evidence[104..149];
+    let generation = u64::from_le_bytes(op[37..45].try_into().expect("8 bytes"));
+    let c: D32 = evidence[185..217].try_into().expect("32 bytes");
+    crate::facts::faucet_successor(
+        &h(TAG_SUCCESSOR_EVIDENCE, &[evidence]),
+        &c,
+        &h(TAG_OPERATION_DIGEST, &[op]),
+        generation,
+    )
+}
+
+/// The fact for a faucet claim's successor evidence Core accepts: `None` when Core refuses it.
+pub fn faucet_successor_fact_of(evidence: &[u8], genesis: &D32, device: &D32) -> Option<D32> {
+    if evidence.len() != FAUCET_SUCCESSOR_BYTES {
+        return None;
+    }
+    let (s, _) = crate::econ::faucet_successor(evidence, genesis, device).ok()?;
+    require_reserve(&s)?;
+    Some(crate::facts::faucet_successor(&s.addr, &s.c_dsm_plus, &s.operation_digest, s.generation))
+}
+
+/// The faucet claim names the network's reserve (`verify_credit_source`'s canonical-id rule).
+fn require_reserve(s: &crate::econ::FaucetSuccessor) -> Option<()> {
+    (s.reserve_id == crate::econ::era_reserve_id(crate::facts::NETWORK)).then_some(())
+}
+
 pub fn placeholders() -> BTreeMap<String, String> {
     let mut p = fact::placeholders(NAMESPACE, MEMBER_LEN);
+    let fs = faucet_successor_template();
+    for ((at, n, _), name) in FAUCET_SUCCESSOR_REGIONS.into_iter().zip(["H", "T"]) {
+        let fixed: Vec<(usize, u8)> = (0..n).filter_map(|i| fs[at + i].map(|b| (i, b))).collect();
+        p.insert(format!("SF_{name}_AT_PLACEHOLDER"), list(fixed.iter().map(|(i, _)| *i)));
+        p.insert(format!("SF_{name}_IS_PLACEHOLDER"), list(fixed.iter().map(|(_, b)| *b)));
+    }
+    p.insert("SF_TAG_TIP_PLACEHOLDER".to_string(), list(tagged(crate::econ::TAG_CHAIN_TIP)));
     let su = successor_templates();
     for ((which, at, n, _), name) in SUCCESSOR_REGIONS.into_iter().zip(["OH", "OT", "TH", "TT", "AH", "AT", "AL"]) {
         let fixed: Vec<(usize, u8)> = (0..n).filter_map(|i| su[which][at + i].map(|b| (i, b))).collect();
@@ -493,6 +583,7 @@ pub fn placeholders() -> BTreeMap<String, String> {
     let [k0, k1] = cells(&crate::reference::h(crate::facts::TAG_SPX, &[]));
     let [a0, a1] = cells(&crate::reference::h(crate::facts::TAG_AUTHORITY, &[]));
     let [u0, u1] = cells(&crate::reference::h(crate::facts::TAG_SUCCESSOR, &[]));
+    let [f0, f1] = cells(&crate::reference::h(crate::facts::TAG_FAUCET_SUCCESSOR, &[]));
     let [n0, n1] = cells(&crate::facts::network(crate::facts::NETWORK));
     p.insert("EF_TAG_DEBIT_PLACEHOLDER".to_string(), list(tagged(crate::econ_program::TAG_DEBIT_STATEMENT)));
     for (k, v) in [
@@ -504,6 +595,8 @@ pub fn placeholders() -> BTreeMap<String, String> {
         ("FX_KAUTH1", a1),
         ("FX_KSUCC0", u0),
         ("FX_KSUCC1", u1),
+        ("FX_KFSUCC0", f0),
+        ("FX_KFSUCC1", f1),
         ("FX_NET0", n0),
         ("FX_NET1", n1),
     ] {
