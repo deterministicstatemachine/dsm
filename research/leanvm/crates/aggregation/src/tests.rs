@@ -1977,6 +1977,33 @@ fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfe
     );
     assert_eq!(step2.0.economic.expect("step 2").parent, k1.1.commitment_economic(&k1.0), "the step names K_1");
     let reading = vault_step::econ_final::vector_reading(&cells, "q2", [1, 2]).expect("Core's reading at 2");
+
+    // Predecessor binding: a step names its predecessor by the pre-root its witness carries and the position it
+    // extends, as Core's advance_validated does (lineage.rs 1074-1085); the claim names neither. Core's step at 3,
+    // whose witness extends position 2's root, offered as extending K_1, is refused.
+    let [_, b3] = vault_step::econ::vector_steps(&fields).expect("two steps");
+    let at3 = vault_step::econ::debit_step(&b3).expect("Core's step at 3");
+    assert!(
+        economic(std::slice::from_ref(&k1), EconomicStep { step: EconomicStepKind::Debit(at3), position_prev: 1, root_prev: a.root_prev }).is_err(),
+        "a step whose witness names another pre-root than K_1's root, offered as extending K_1"
+    );
+    // Fork exclusion: Core's other transfer at 2 from position 1 (the vector's fork) is a valid successor of the same
+    // predecessor. Its step proves, extending the same K_1. Core's reading of the cell at 2, routed from K_1's root,
+    // holds the first claim, so the fork's merge is refused: it never becomes a carry, a parent or a source.
+    let fork_inputs = vault_step::econ::vector_fork(&fields).expect("the fork");
+    let fork = vault_step::econ::debit_step(&fork_inputs).expect("Core validates the fork from position 1");
+    assert_ne!(fork.witness.root, debit.witness.root, "the fork leaves another root");
+    let fork_step = timed(
+        "step 2' (the fork)",
+        economic(std::slice::from_ref(&k1), EconomicStep { step: EconomicStepKind::Debit(fork.clone()), position_prev: 1, root_prev: a.root_prev }),
+    );
+    assert_eq!(fork_step.0.economic.expect("the fork's step").parent, k1.1.commitment_economic(&k1.0), "the fork names K_1 too");
+    assert_eq!(
+        work(&[fork_step], EconomicWork::Merge(&EconomicMerge { reading: reading.clone(), owed: vault_step::econ_final_program::Owed::of(&fork) })).err(),
+        Some(AggregateError::ProvingFailed),
+        "the fork's merge against Core's Final reading of the cell at 2"
+    );
+
     let owed = vault_step::econ_final_program::Owed::of(&debit);
     let carry2 = timed("merge 2", work(&[step2], EconomicWork::Merge(&EconomicMerge { reading, owed })));
     let c2 = carry2.0.economic.expect("the carry");
@@ -1989,5 +2016,9 @@ fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfe
     let k2 = timed("discharge 2", work(&[carry2, b2], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })));
     let s2 = k2.0.economic.expect("K_2");
     assert_eq!((s2.kind, s2.position, s2.root, s2.owed), (EconomicKind::Carry, 2, debit.witness.root, [0; 32]));
+    // K_2 names the exact claim K_1 holds Final (its entry digest) and K_1's proof: the predecessor's identity is
+    // carried by the proofs, though Core's claim names neither.
+    assert_eq!((s2.claim_prev, s2.proof_prev), (s1.claim, s1.proof), "K_2 names K_1's claim and proof");
+    assert_eq!(s1.claim, vault_step::econ_final::reading(&vault_step::econ_final::vector_reading(&cells, "q1", [1, 2]).expect("q1")).expect("Final").claim_id, "K_1's claim is the one Core reads Final at 1");
     eprintln!("PROGRESSION position 2 in {:.1} s", t.elapsed().as_secs_f64());
 }

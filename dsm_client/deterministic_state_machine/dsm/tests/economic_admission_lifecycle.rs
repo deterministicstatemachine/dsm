@@ -2107,11 +2107,23 @@ fn debit_step_vector() -> Vec<u8> {
 
     let mut previous = first.root;
     let mut balance = ERA_FAUCET_PAYOUT;
-    // The second step's fields carry the prefix `next_`.
+    // Position 1's state, from which the fork below also extends.
+    let (fork_tree, fork_previous, fork_balance) = (tree.clone(), previous, balance);
+    // The second step's fields carry the prefix `next_`. The last, prefixed
+    // `fork_`, is another transfer the same device signs at position 2 from
+    // position 1's state: a second valid successor of the same predecessor,
+    // which Core validates as it validates the first. Only one of the two can
+    // be the claim its root cell holds.
     for (position, prefix, sent, to, nonce) in [
         (2u64, "", 0x0A0Bu64, 0x33u8, 7u8),
         (3, "next_", 0x0105, 0x44, 8),
+        (2, "fork_", 0x0777, 0x55, 9),
     ] {
+        if prefix == "fork_" {
+            tree = fork_tree.clone();
+            previous = fork_previous;
+            balance = fork_balance;
+        }
         let unsigned = Operation::Transfer {
             to_device_id: vec![to; 32],
             to_genesis: [0x6E; 32],

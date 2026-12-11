@@ -944,6 +944,19 @@ pub fn vector_steps<'a>(fields: &std::collections::BTreeMap<&str, &'a [u8]>) -> 
     Some([first, next])
 }
 
+/// The vector's fork: another transfer the same device signs at position 2 from position 1's state, which Core
+/// validates from the same predecessor as the step at 2 (`fork_*`).
+pub fn vector_fork<'a>(fields: &std::collections::BTreeMap<&str, &'a [u8]>) -> Option<StepInputs<'a>> {
+    let [first, _] = vector_steps(fields)?;
+    Some(StepInputs {
+        claim: fields.get("fork_claim")?,
+        manifest: fields.get("fork_manifest")?,
+        witness: fields.get("fork_witness")?,
+        successor: fields.get("fork_successor")?,
+        ..first
+    })
+}
+
 // ── Position 1: the faucet claim from the activation root ───────────────────
 //
 // `advance_validated` from `activate(EconomicActivationSnapshot::fresh())` on a `FaucetClaim`, with
