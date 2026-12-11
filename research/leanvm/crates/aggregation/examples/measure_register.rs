@@ -49,6 +49,95 @@ fn peak_mb() -> f64 {
     (usage.max_rss as u64 * unit) as f64 / (1024.0 * 1024.0)
 }
 
+/// The heap this process holds, and its high-water mark since `mark` last lowered it: what each allocation adds,
+/// counted on the system allocator.
+mod heap {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    pub static LIVE: AtomicUsize = AtomicUsize::new(0);
+    pub static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+    pub struct Counting;
+
+    // SAFETY: every call is the system allocator's, with its own arguments; the counters only observe.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            let p = unsafe { System.alloc(l) };
+            if !p.is_null() {
+                PEAK.fetch_max(LIVE.fetch_add(l.size(), Relaxed) + l.size(), Relaxed);
+            }
+            p
+        }
+        unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+            let p = unsafe { System.alloc_zeroed(l) };
+            if !p.is_null() {
+                PEAK.fetch_max(LIVE.fetch_add(l.size(), Relaxed) + l.size(), Relaxed);
+            }
+            p
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            unsafe { System.dealloc(p, l) };
+            LIVE.fetch_sub(l.size(), Relaxed);
+        }
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
+            let q = unsafe { System.realloc(p, l, new) };
+            if !q.is_null() {
+                if new > l.size() {
+                    PEAK.fetch_max(LIVE.fetch_add(new - l.size(), Relaxed) + new - l.size(), Relaxed);
+                } else {
+                    LIVE.fetch_sub(l.size() - new, Relaxed);
+                }
+            }
+            q
+        }
+    }
+
+    pub fn mib(b: usize) -> f64 {
+        b as f64 / (1024.0 * 1024.0)
+    }
+
+    /// With `MEMPROF=1`: each prover stage's heap at entry, its peak and at exit, nested as the spans are.
+    pub struct Stages {
+        stack: std::sync::Mutex<Vec<(usize, usize, std::time::Instant)>>,
+    }
+
+    impl Stages {
+        pub fn install() {
+            use tracing_subscriber::layer::SubscriberExt;
+            let s = tracing_subscriber::registry().with(Stages { stack: std::sync::Mutex::new(Vec::new()) });
+            tracing::subscriber::set_global_default(s).expect("one subscriber");
+        }
+    }
+
+    impl<S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>> tracing_subscriber::Layer<S> for Stages {
+        fn on_enter(&self, _: &tracing::span::Id, _: tracing_subscriber::layer::Context<'_, S>) {
+            let mut st = self.stack.lock().expect("stack");
+            st.push((PEAK.load(Relaxed), LIVE.load(Relaxed), std::time::Instant::now()));
+            PEAK.store(LIVE.load(Relaxed), Relaxed);
+        }
+        fn on_exit(&self, id: &tracing::span::Id, cx: tracing_subscriber::layer::Context<'_, S>) {
+            let mut st = self.stack.lock().expect("stack");
+            let (outer, entry, t) = st.pop().expect("entered");
+            let peak = PEAK.load(Relaxed);
+            let name = cx.span(id).map(|s| s.name()).expect("a span");
+            eprintln!(
+                "MEM {:depth$}{name}: at entry {:.0}, peak {:.0}, at exit {:.0} MiB, {:.0} ms",
+                "",
+                mib(entry),
+                mib(peak),
+                mib(LIVE.load(Relaxed)),
+                t.elapsed().as_secs_f64() * 1e3,
+                depth = 2 * st.len()
+            );
+            PEAK.store(outer.max(peak), Relaxed);
+        }
+    }
+}
+
+#[global_allocator]
+static ALLOC: heap::Counting = heap::Counting;
+
 type Node = (EconomicClaims, AggregateProof);
 type D32 = [u8; 32];
 
@@ -125,9 +214,13 @@ fn save_cells(path: &str, cells: &BTreeMap<&str, &[u8]>, q: u64) {
 type Made = Result<(EconomicClaims, AggregateProof, isa::Stats), aggregation::AggregateError>;
 
 fn timed(what: &str, make: impl FnOnce() -> Made) -> Node {
+    use std::sync::atomic::Ordering::Relaxed;
+    let before = heap::LIVE.load(Relaxed);
+    heap::PEAK.store(before, Relaxed);
     let t = Instant::now();
     let (claims, proof, stats) = make().unwrap_or_else(|e| panic!("{what}: {e:?}"));
     let prove = t.elapsed();
+    println!("{what}: heap before {:.0} MiB, peak while proving {:.0} MiB", heap::mib(before), heap::mib(heap::PEAK.load(Relaxed)));
     let t = Instant::now();
     assert!(proof.verify_economic(&claims), "{what} verifies");
     println!(
@@ -217,6 +310,9 @@ fn faucet(fields: &BTreeMap<&str, &[u8]>) -> Node {
 }
 
 fn threads(arg: Option<&String>) {
+    if std::env::var_os("MEMPROF").is_some() {
+        heap::Stages::install();
+    }
     if let Some(t) = arg {
         StableProver::set_num_threads(t.parse().expect("threads"));
     }
@@ -224,7 +320,12 @@ fn threads(arg: Option<&String>) {
     // The program is compiled once per process, on first use: here, so that no proof's time includes it.
     let t = Instant::now();
     let code = aggregation::guest_of(GuestVersion::V2).prog.len();
-    println!("setup: program of {code} instructions compiled in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+    println!(
+        "setup: program of {code} instructions compiled in {:.0} ms; heap {:.0} MiB, its peak {:.0} MiB",
+        t.elapsed().as_secs_f64() * 1e3,
+        heap::mib(heap::LIVE.load(std::sync::atomic::Ordering::Relaxed)),
+        heap::mib(heap::PEAK.load(std::sync::atomic::Ordering::Relaxed))
+    );
 }
 
 fn main() {
@@ -409,6 +510,22 @@ fn main() {
             assert_eq!((s.kind, s.position, s.owed), (EconomicKind::Carry, q, [0; 32]), "K_q owes nothing");
             println!("payment {q}: six proofs in {:.0} ms, peak_mb={:.0}", t.elapsed().as_secs_f64() * 1e3, peak_mb());
             save_node(&format!("{dir}/k{q}.node"), &head);
+        }
+        Some("progmem") => {
+            threads(None);
+            let p = aggregation::guest_of(GuestVersion::V2);
+            let mib = |b: usize| b as f64 / (1024.0 * 1024.0);
+            let hint_vecs: usize = p.hints.values().map(|v| v.capacity() * std::mem::size_of::<isa::RHint>()).sum();
+            let names: usize = p.hints.values().flatten().map(|h| match h {
+                isa::RHint::WitnessStack { name, .. } | isa::RHint::WitnessHeap { name, .. } => name.capacity(),
+                _ => 0,
+            }).sum();
+            println!("ops {} x {} B = {:.1} MiB", p.prog.len(), std::mem::size_of::<isa::Op>(), mib(p.prog.capacity() * std::mem::size_of::<isa::Op>()));
+            println!("hints: {} pcs, map {:.1} MiB, vecs {:.1} MiB, names {:.1} MiB", p.hints.len(), mib(p.hints.capacity() * (4 + 24)), mib(hint_vecs), mib(names));
+            println!("src_lines {:.1} MiB, fn_ranges {}", mib(p.src_lines.capacity() * 4), p.fn_ranges.len());
+            println!("stacked bytecode {:.1} MiB", mib(p.stacked_bytecode().len() * 8));
+            let zero_cols: Vec<usize> = p.stacked_bytecode().chunks(p.prog.len()).enumerate().filter(|(_, c)| c.iter().all(|&w| w == 0)).map(|(i, _)| i).collect();
+            println!("all-zero bytecode columns: {zero_cols:?}");
         }
         Some("accept") => {
             let [_, dir, q, rest @ ..] = &args[..] else { panic!("{usage}") };

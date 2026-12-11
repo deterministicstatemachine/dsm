@@ -7,11 +7,10 @@ use claims::GuestVersion;
 use fiat_shamir_prover::{FiatShamirState, RATE_SCALARS, Sequential, grinding_bits};
 use isa::Prover;
 use lean_vm_core::cpu::{from_scalar, to_scalar};
-use primitives::field::F128;
+use primitives::field::{F64, F128, F128Unreduced};
 use verifier::layout::BUS_BITS;
 // `eq` tables on the calling thread: the batch runs under either prover, some of it in its pool's tasks.
 use primitives::multilinear::{eq_table_serial as eq_table, interp};
-use std::ops::Range;
 
 pub(super) const RECURSION_AGG_LABEL: &[u8] = b"leanvm/recursion-aggregation/v1";
 
@@ -50,7 +49,7 @@ impl DeferredBytecodeClaim {
         // Every leaf defers the all-zeros point, where the bytecode polynomial is just its table's first entry: a
         // leaf is the aggregate people verify most, and the general path is a pass over the whole table.
         let bytecode_value = if bytecode_point.iter().all(|x| *x == F128::ZERO) {
-            F128::new(guest_of(version).stacked_bytecode()[0], 0)
+            F128::new(guest_of(version).bytecode_slots(0)[0], 0)
         } else {
             let scalars: Vec<_> = bytecode_point.iter().map(to_scalar).collect();
             from_scalar(
@@ -200,31 +199,6 @@ impl DeferredClaim {
     }
 }
 
-/// The rows of [`BLOCK`] entries of the stacked bytecode that hold its populated slots: every other row is
-/// structurally zero.
-fn bytecode_rows(version: GuestVersion) -> Range<usize> {
-    static FIRST: std::sync::OnceLock<Range<usize>> = std::sync::OnceLock::new();
-    static SECOND: std::sync::OnceLock<Range<usize>> = std::sync::OnceLock::new();
-    let rows = match version {
-        GuestVersion::V1 => &FIRST,
-        GuestVersion::V2 => &SECOND,
-    };
-    rows.get_or_init(|| {
-        let rows = guest_of(version).stacked_bytecode().as_chunks::<BLOCK>().0;
-        let per_slot = rows.len() >> BUS_BITS;
-        assert!(
-            per_slot.is_multiple_of(8),
-            "a slot is whole groups of rows, as `Prover::combine_rows` may require"
-        );
-        let live = |s: &usize| rows[s * per_slot..(s + 1) * per_slot].iter().flatten().any(|&v| v != 0);
-        let slots = || 0..1 << BUS_BITS;
-        let start = slots().find(live).expect("the bytecode is not all zero");
-        let end = slots().rfind(live).expect("the bytecode is not all zero") + 1;
-        start * per_slot..end * per_slot
-    })
-    .clone()
-}
-
 /// Low row variables of the stacked bytecode, which the batch binds first.
 const BLOCK_VARS: usize = 10;
 const BLOCK: usize = 1 << BLOCK_VARS;
@@ -235,22 +209,74 @@ const BLOCK: usize = 1 << BLOCK_VARS;
 /// on these, and a point's value is read off its own ([`bytecode_value`]).
 pub(super) fn bytecode_sums<P: Prover>(version: GuestVersion, points: &[Vec<F128>]) -> Vec<Vec<F128>> {
     let _span = tracing::info_span!("Bytecode sums").entered();
-    let (table, live) = (guest_of(version).stacked_bytecode(), bytecode_rows(version));
+    let program = guest_of(version);
     points
         .iter()
         .map(|point| {
-            // A leaf's claim weighs the first row alone.
+            // A leaf's claim weighs the first row alone: the stacked bytecode's entry `i` is slot `i / n` of
+            // instruction `i mod n`.
             if point.iter().all(|&x| x == F128::ZERO) {
-                return table[..BLOCK].iter().map(|&w| F128::new(w, 0)).collect();
+                let n = program.prog.len();
+                return (0..BLOCK).map(|i| F128::new(program.bytecode_slots(i % n)[i / n], 0)).collect();
             }
-            let eq: Vec<_> = eq_table(&point[BLOCK_VARS..])[live.clone()]
-                .iter()
-                .map(to_scalar)
-                .collect();
-            let sums = P::combine_rows(&table[live.start * BLOCK..live.end * BLOCK], &eq);
-            sums.into_iter().map(from_scalar).collect()
+            live_combine::<P>(version, &eq_table(&point[BLOCK_VARS..]))
         })
         .collect()
+}
+
+/// Instructions per task of [`live_combine`]: a task's sums are one row of [`BLOCK`].
+const GROUP: usize = 16;
+
+/// `Σ_r weights[r]·row_r`, over the rows of [`BLOCK`] entries of the stacked bytecode that hold its live slots, row
+/// `r = s·per_slot + b` being slot `s` of instructions `b·BLOCK..(b + 1)·BLOCK`. Each instruction's tuple is read
+/// once ([`isa::Program::bytecode_slots`]); the table itself is never built.
+fn live_combine<P: Prover>(version: GuestVersion, weights: &[F128]) -> Vec<F128> {
+    let program = guest_of(version);
+    let per_slot = program.prog.len() / BLOCK;
+    let slots = program.live_slots();
+    let parts = P::map_collect(per_slot.div_ceil(GROUP), |g| {
+        let mut sums = vec![F128Unreduced::ZERO; BLOCK];
+        for b in g * GROUP..((g + 1) * GROUP).min(per_slot) {
+            let w: Vec<F128> = slots.clone().map(|s| weights[s * per_slot + b]).collect();
+            for (l, sum) in sums.iter_mut().enumerate() {
+                let tuple = program.bytecode_slots(b * BLOCK + l);
+                for (w, s) in w.iter().zip(slots.clone()) {
+                    *sum ^= w.mul_base_unreduced(F64(tuple[s]));
+                }
+            }
+        }
+        sums
+    });
+    let mut total = vec![F128Unreduced::ZERO; BLOCK];
+    for part in parts {
+        total.iter_mut().zip(part).for_each(|(t, p)| *t ^= p);
+    }
+    total.into_iter().map(|t| t.reduce()).collect()
+}
+
+/// Each row of [`BLOCK`] entries of the stacked bytecode against `low`, `Σ_l low[l]·row_r[l]`, zero outside the
+/// live slots' rows: each instruction's tuple read once, as in [`live_combine`].
+fn live_dots<P: Prover>(version: GuestVersion, low: &[F128]) -> Vec<F128> {
+    let program = guest_of(version);
+    let per_slot = program.prog.len() / BLOCK;
+    let slots = program.live_slots();
+    let dots = P::map_collect(per_slot, |b| {
+        let mut dots = vec![F128Unreduced::ZERO; slots.len()];
+        for (l, w) in low.iter().enumerate() {
+            let tuple = program.bytecode_slots(b * BLOCK + l);
+            for (dot, s) in dots.iter_mut().zip(slots.clone()) {
+                *dot ^= w.mul_base_unreduced(F64(tuple[s]));
+            }
+        }
+        dots
+    });
+    let mut rows = vec![F128::ZERO; per_slot << BUS_BITS];
+    for (b, dots) in dots.into_iter().enumerate() {
+        for (dot, s) in dots.into_iter().zip(slots.clone()) {
+            rows[s * per_slot + b] = dot.reduce();
+        }
+    }
+    rows
 }
 
 /// The stacked bytecode at `point`, from its [`bytecode_sums`].
@@ -265,7 +291,7 @@ pub(super) fn bytecode_value(sums: &[F128], point: &[F128]) -> F128 {
 /// Variables of a bytecode claim's point: the log row count plus the stacking
 /// selectors.
 pub(super) fn bytecode_vars(version: GuestVersion) -> usize {
-    guest_of(version).stacked_bytecode().len().trailing_zeros() as usize
+    (guest_of(version).prog.len() << BUS_BITS).trailing_zeros() as usize
 }
 
 fn fold_lsb(table: &mut Vec<F128>, challenge: F128) {
@@ -402,13 +428,7 @@ pub(super) fn aggregate_deferred_claims<P: Prover>(
     }
     // The rest: every row against the low challenges, zero outside the populated ones, and each claim's `eq` on
     // the rows, scaled by what its low rows left.
-    let (table, live) = (guest_of(version).stacked_bytecode(), bytecode_rows(version));
-    let mut rows = vec![F128::ZERO; table.len() / BLOCK];
-    let low_eq: Vec<_> = eq_table(&challenges).iter().map(to_scalar).collect();
-    let dots = P::dot_rows(&table[live.start * BLOCK..live.end * BLOCK], &low_eq);
-    for (row, dot) in rows[live].iter_mut().zip(dots) {
-        *row = from_scalar(dot);
-    }
+    let mut rows = live_dots::<P>(version, &eq_table(&challenges));
     let mut weights = vec![F128::ZERO; rows.len()];
     for (c, low_weight) in claims.iter().zip(&low_weights) {
         for (weight, eq) in weights.iter_mut().zip(eq_table(&c.bytecode_point[BLOCK_VARS..])) {

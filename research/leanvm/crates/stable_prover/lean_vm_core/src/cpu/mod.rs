@@ -225,7 +225,9 @@ fn prove_execution(
         let l = &w.layout;
         let cols = w.columns();
         let bus = crate::stage!("Prove bus", || {
-            leaf::prove_balance([&l.push, &l.pull, &l.count], &cols, program.stacked_bytecode(), &mut ps)
+            let slots = |pc: usize| program.bytecode_slots(pc);
+            let public = leaf::BytecodeRows { rows: program.prog.len(), slots: &slots };
+            leaf::prove_balance([&l.push, &l.pull, &l.count], &cols, public, &mut ps)
         });
         let table_claims = crate::stage!("Prove constraints", || {
             ps.grind(fiat_shamir::grinding_bits(n_xi_powers() as u128 - 1));

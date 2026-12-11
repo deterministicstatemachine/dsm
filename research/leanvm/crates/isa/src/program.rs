@@ -14,13 +14,17 @@ const OPCODE_SLOT: usize = 3;
 const _: () = assert!(OPCODE_SLOT + 1 + BYTECODE_OPERANDS <= 1 << BUS_BITS);
 
 /// A compiled program and its stacked bytecode.
+///
+/// The stacked bytecode is not kept: it is `2^BUS_BITS` words an instruction (128 MiB at `2^20` instructions), all
+/// of them a function of the instruction, so a prover reads an instruction's tuple from it ([`Self::bytecode_slots`])
+/// and builds the whole table only where it needs it ([`Self::stacked_bytecode`]).
 #[derive(Debug)]
 pub struct Program {
     compiled: CompiledProgram,
-    /// Bus coordinate `s` of every instruction at `s * prog.len()`, for `s < 2^BUS_BITS`.
-    stacked_bytecode: Vec<u64>,
-    /// `stacked_bytecode` prepared for the verifier.
+    /// The stacked bytecode prepared for the verifier.
     bytecode: verifier::Bytecode,
+    /// The slots from the first to the last that hold a nonzero word.
+    live_slots: std::ops::Range<usize>,
 }
 
 /// # Panics
@@ -30,18 +34,45 @@ impl From<CompiledProgram> for Program {
     fn from(compiled: CompiledProgram) -> Self {
         let n = compiled.prog.len();
         assert!(n.is_power_of_two(), "the bytecode must be a power of two long, not {n}");
-        let mut stacked = vec![0; n << BUS_BITS];
-        for (pc, op) in compiled.prog.iter().enumerate() {
-            for (i, word) in encode(op).into_iter().enumerate() {
-                stacked[(OPCODE_SLOT + i) * n + pc] = word;
-            }
-        }
+        let stacked = stack(&compiled.prog);
+        let live = |s: &usize| stacked[s * n..(s + 1) * n].iter().any(|&w| w != 0);
+        let start = (0..1 << BUS_BITS).find(live).expect("an instruction has an opcode");
+        let end = (0..1 << BUS_BITS).rfind(live).expect("an instruction has an opcode") + 1;
+        let bytecode = verifier::Bytecode::new(&stacked).expect("encode gives the encoding of a program");
         Self {
             compiled,
-            bytecode: verifier::Bytecode::new(&stacked).expect("encode gives the encoding of a program"),
-            stacked_bytecode: stacked,
+            bytecode,
+            live_slots: start..end,
         }
     }
+}
+
+/// Bus coordinate `s` of every instruction at `s * prog.len()`, for `s < 2^BUS_BITS`: each thread encodes a run of
+/// instructions once and writes its words into every slot.
+fn stack(prog: &[Op]) -> Vec<u64> {
+    let n = prog.len();
+    let mut stacked = vec![0; n << BUS_BITS];
+    let threads = std::thread::available_parallelism().map_or(1, usize::from).min(n.div_ceil(1 << 12)).max(1);
+    let run = n.div_ceil(threads);
+    // Thread t's runs: its share of each operand slot's column.
+    let mut runs: Vec<Vec<&mut [u64]>> = (0..threads).map(|_| Vec::with_capacity(1 + BYTECODE_OPERANDS)).collect();
+    for column in stacked.chunks_mut(n).skip(OPCODE_SLOT).take(1 + BYTECODE_OPERANDS) {
+        for (t, part) in column.chunks_mut(run).enumerate() {
+            runs[t].push(part);
+        }
+    }
+    std::thread::scope(|scope| {
+        for (ops, mut columns) in prog.chunks(run).zip(runs) {
+            scope.spawn(move || {
+                for (k, op) in ops.iter().enumerate() {
+                    for (column, word) in columns.iter_mut().zip(encode(op)) {
+                        column[k] = word;
+                    }
+                }
+            });
+        }
+    });
+    stacked
 }
 
 impl Deref for Program {
@@ -53,12 +84,25 @@ impl Deref for Program {
 }
 
 impl Program {
-    /// The stacked bytecode (§sec:e2e-bc).
-    pub fn stacked_bytecode(&self) -> &[u64] {
-        &self.stacked_bytecode
+    /// The stacked bytecode (§sec:e2e-bc), built from the instructions on each call.
+    pub fn stacked_bytecode(&self) -> Vec<u64> {
+        stack(&self.compiled.prog)
     }
 
-    /// [`Self::stacked_bytecode`] prepared for the verifier, with its Fiat-Shamir IV.
+    /// Instruction `pc`'s column of the stacked bytecode: `stacked_bytecode()[s * prog.len() + pc]` at slot `s`.
+    #[inline]
+    pub fn bytecode_slots(&self, pc: usize) -> [u64; 1 << BUS_BITS] {
+        let mut slots = [0; 1 << BUS_BITS];
+        slots[OPCODE_SLOT..OPCODE_SLOT + 1 + BYTECODE_OPERANDS].copy_from_slice(&encode(&self.compiled.prog[pc]));
+        slots
+    }
+
+    /// The slots of the stacked bytecode from its first nonzero one to its last.
+    pub fn live_slots(&self) -> std::ops::Range<usize> {
+        self.live_slots.clone()
+    }
+
+    /// The stacked bytecode prepared for the verifier, with its Fiat-Shamir IV.
     pub fn bytecode(&self) -> &verifier::Bytecode {
         &self.bytecode
     }

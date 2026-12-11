@@ -355,3 +355,74 @@ cryptographic obligation relaxed.
   - 2.0–2.3 s less than the split with a join (20.6 s);
   - 3.0–4.0 s more than the one-node layout (14.3–15.4 s), whose facts proof needs 1.63 GB.
 - **History.** The two positions are equal within noise, in every proof and at the receiver.
+
+## 9. Prover memory under 10⁹ bytes (2026-12-11)
+
+The owner set the gate at exactly 1,000,000,000 bytes, which is 953.7 MiB, aiming for 900 MiB. The six-proof layout
+stays. The task was to cut allocations and buffer lifetimes, with no change to the cryptographic obligations, Core
+or the proof structure.
+
+**Where the memory went.**
+- `measure_register` counts every heap allocation and reports each prover stage's heap at entry, at its peak and
+  at exit, with `MEMPROF=1`.
+- Profile of N3 at position 2, on the Mac with eight threads (heap):
+
+  | Held | MiB |
+  |---|---|
+  | The compiled program, resident before any proof | 203 |
+  | of which the stacked bytecode table (16 slots × 2^20 words; slots 0–2 all zero) | 128 |
+  | of which instructions, hints, line table, the verifier's bytecode | 75 |
+  | Peak: the BLAKE3 (Flock) reduction, its three folded tables plus the first fold's scratch | 1,019 |
+  | Second peak: the bus GKR, its leaves and levels | 992 |
+
+**Two changes.**
+1. **The stacked bytecode is no longer kept** (`isa::Program`).
+   - Every word of it is a function of one instruction. So the prover reads an instruction's tuple when it needs
+     it (`bytecode_slots`), in three places:
+     - the bus leaves, eight rows at a time;
+     - the bytecode's share, an eq sum over the instructions;
+     - the node's deferred bytecode claims, in one accumulating pass each.
+   - The whole table is built only at the program's construction, for its Fiat-Shamir IV and the verifier's form,
+     and is then dropped.
+   - Resident heap before a proof: 76 MiB, was 204.
+2. **The BLAKE3 tables are stored one fold later on ARM** (`flock::zerocheck::PAIR_PASSES`, 0 → 1 without GFNI).
+   - The first two rounds are folded straight from the packed bits, as x86 with GFNI already did. The tables are
+     then stored at a quarter of the size.
+   - The round messages are the same, so the transcript is the same.
+   - The stage's peak, before change 1 is counted: 803 MiB, was 1,019.
+
+**Proofs unchanged.**
+- The prover is deterministic. All twelve proofs (step, merge, S, N2, N3 and discharge, at positions 2 and 489),
+  re-proved after the changes, are byte-identical to the proofs before them.
+- Tests: `isa`, the stable prover (lib and integration), Flock (44, its round paths checked against naive
+  references), `vault_step` (69), and the aggregation filters of §5. The latter include the progression and the
+  bytecode-evaluation test, which runs the deferred passes at nonzero points.
+- The experimental prover does not compile, before or after these changes: it has no BLAKE3 instruction. Its one
+  call site was updated to the new signature.
+
+**A16 (RFGYB0PQ8XK), positions 2 and 489.**
+- Peaks are `getrusage` RSS in MiB; in bytes, × 1.048576 × 10⁶.
+- The new binary also carries the counting allocator, so its times include that overhead.
+
+| | position 2 | position 489 |
+|---|---|---|
+| step | 3.05 s, 712 MiB | 3.10 s, 712 MiB |
+| merge | 2.66 s, 560 MiB | 2.71 s, 561 MiB |
+| facts S | 2.57 s, 720 MiB | 2.52 s, 720 MiB |
+| facts N2 | 3.31 s, 798 MiB | 3.22 s, 798 MiB |
+| facts N3 | 3.49 s, **871 MiB** (9.13 × 10⁸ B) | 3.27 s, 798 MiB |
+| discharge | 3.31 s, 723 MiB | 3.31 s, 723 MiB |
+| receiver `accept_head` | 89.7–90.3 ms, 298 MiB | 89.9–90.3 ms, 298 MiB |
+| **payment, one process, six proofs** | **18.84 s, 18.90 s; peak 875 MiB** (9.17 × 10⁸ B) | **18.62 s, 18.72 s; peak 802 MiB** |
+| the same, previous binary, alternated | 18.66 s, 18.74 s; peak 1,009 MiB | 18.48 s, 18.45 s; peak 973 MiB |
+
+**Against the gate.**
+- **Memory.**
+  - Every proof and the whole one-process payment are under 10⁹ bytes, and under the 900 MiB aim.
+  - The largest is 875 MiB, which is 9.17 × 10⁸ bytes: 78 MiB of headroom to the gate.
+- **Time.**
+  - Every proof is under 4 s. The largest is N3 at position 2, at 3.49 s.
+  - The payment takes 0.15–0.27 s longer than with the previous binary, measured alternately: about 1%.
+  - A first version built the table for the deferred claims instead of accumulating. It cost 0.9 s a payment, and
+    was replaced.
+- **History.** Unchanged: the two positions agree within noise, and the receiver reads one cell.

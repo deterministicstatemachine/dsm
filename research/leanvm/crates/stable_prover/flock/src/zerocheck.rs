@@ -50,8 +50,10 @@ const N_INNER: usize = 7; // 3 small + 4 medium fixed-constant eq dimensions
 /// - A pass re-reads the three bit tables, `3 * 2^m` bits.
 /// - Storing at level `t` writes three F128 tables, `3 * 192 * 2^(m - 6 - t)` bits, then reads them back.
 /// - With GFNI a pass is bandwidth-bound, so storing pays once the tables are well below the bits: level 4, after two passes.
-/// - The byte-table fold is compute-bound, its tables growing with the level, so a pass costs more than the stored tables' traffic: store at once.
-const PAIR_PASSES: usize = if bit_fold::GFNI { 2 } else { 0 };
+/// - The byte-table fold is compute-bound, its tables growing with the level, so a pass costs more than the stored tables' traffic.
+///   It still takes one pass: stored at level 0 the three tables and the first fold's scratch are 288 MiB at a 2^22-row
+///   BLAKE3 table, the peak of a phone's proof, and at level 2 a quarter of that, at no measured cost on the A16.
+const PAIR_PASSES: usize = if bit_fold::GFNI { 2 } else { 1 };
 
 /// Build the equality coordinates that remain after the univariate skip.
 fn equality_tail(m: usize, mut sample_vec: impl FnMut(usize) -> Vec<F128>) -> Vec<F128> {

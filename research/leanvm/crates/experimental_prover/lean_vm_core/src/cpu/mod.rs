@@ -258,7 +258,7 @@ pub fn prove(
                 &l.pull,
                 &l.count,
                 &cols,
-                program.stacked_bytecode(),
+                &program.stacked_bytecode(),
                 &owners,
                 &spans,
                 &mut ps,

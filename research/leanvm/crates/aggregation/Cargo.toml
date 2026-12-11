@@ -34,3 +34,5 @@ signers-cache = ["dep:rand"]
 
 [dev-dependencies]
 rand.workspace = true
+# measure_register's memory report: the heap a prover stage holds at its peak.
+tracing-subscriber.workspace = true
