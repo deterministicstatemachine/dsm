@@ -248,7 +248,8 @@ node cross 16,384 rows.
 
 What the figures show:
 - **Before this work,** with the compile excluded, a payment's four proofs took about 17.3 s.
-- **With the split,** every proof is within 4 s and 1 GB. Payment proving takes 6 s longer than with one facts
+- **With the split,** every proof is within 4 s and 1 GiB (peaks are MiB from `getrusage`; B's 970 MiB is
+  1.02 × 10⁹ bytes, see §8). Payment proving takes 6 s longer than with one facts
   node, because each join verifies its children. Running S beside A and B would cut that, but needs 1.8 GB at once.
 - **History.** The step and merge take the claim's bytes, not its finality, so all of a payment's proofs can run
   while the claim is being registered.
@@ -261,3 +262,96 @@ verification ran at its clean 88–89 ms.
 
 **The faucet.** It shares `fx_chunks`, so its release leaf fell from 2,844,217 to 2,282,118 cycles without any
 faucet work. It has not been run on a phone again.
+
+## 8. No join proof, one compile, one process (2026-12-11)
+
+The owner chose the split and asked for three things: optimize the joining proofs, compile the program once, and
+overlap proving with claim registration. Keep the layout deterministic. No runtime fallback, no Core change, no
+cryptographic obligation relaxed.
+
+**The discharge against the 4 s gate.**
+- The 4.2 s figure was the discharge from the one-node layout (494,739 cycles), which ran 3.3–4.2 s.
+- The split's discharge, five runs at each position: 3.16–3.24 s, all ten under 4 s.
+- In the phone's slow stretches (§7) every proof ran up to 5.7 s. Those stretches are outside the gate's figures.
+
+**The join removed, not optimized.**
+- The join (492,395 cycles) was almost all the verification of its two children. On the Mac, `DBG_PROF`:
+  opening queries 131,456; level residual 42,176; Keccak layers 38,764; Merkle paths 20,045. That is recursion
+  verifier work, and none of it repeats.
+- The join existed only because of order. A transfer owed `[S2, S1, F_succ]`, and a facts node lists its child's
+  facts before its own. So the successor's fact, proven alone, could only come in through a node that takes two
+  children.
+- A transfer now owes `[F_succ, S2, S1]`. That is the same three facts, in the order its facts proofs make them.
+  Where the authority is owed, its three facts still come first. The faucet's order is unchanged.
+  - The change is in the merge program (`guests/econ_final.py`) and its Rust reference (`owed_facts`).
+  - The facts and discharge programs are unchanged.
+
+  | Proof | Proves | Cycles |
+  |---|---|---|
+  | S | `[F_succ]` | 449,273 |
+  | N2 | S's list, and S2 | 370,732 |
+  | N3 | N2's list, and S1 | 371,511 |
+  | discharge | carry + N3, unchanged | 489,903 |
+
+- **Before this:** one signature and the successor in one node, to save a proof, measured 4.26–4.28 s and
+  1,107 MiB on the A16. That is over both gates, so it is not used.
+- **Tested (progression):**
+  - N3 discharges to K_2.
+  - The discharge refuses N2's list (short of S1).
+  - It refuses S's list alone.
+  - It refuses the same three facts in the one-node order (signatures first).
+  - The earlier refusals all still pass: K_1's missing, extra, reordered and substituted facts, and authority
+    inheritance.
+  - `vault_step` (69 tests) and the aggregation filters of §5 pass. Three asserts on the old order were updated
+    to the new one.
+
+**Compiled once.**
+- `guest_of` searched for the program's size starting at 2^19. The program is 2^20, so every process compiled it
+  twice.
+- The search now starts at 2^20.
+  - A16: 3.65 s, was 6.5 s.
+  - Mac: 0.76 s, was 1.27 s (0.50 s compile, 0.26 s bytecode commitment).
+- `measure_register payment` proves a payer's six proofs in one process after one compile.
+- **A shipped precompiled program** would save the 3.65 s. `isa`'s `CompiledProgram` (ops, hints, frames) has no
+  serialization yet. This is an option, not built.
+
+**Overlap with registration.**
+- None of the six proofs waits for the claim to be Final:
+  - the step, S, N2 and N3 need only the payer's evidence;
+  - the merge needs the claim's bytes;
+  - the discharge needs the two proofs before it.
+- Finality is read once, by the receiver (`accept_head`).
+- So a payer can prove the whole payment while the claim registers. Running that overlap in the wallet is SDK
+  work, which is the cutover (P6) and not authorized. Here it is measured as sequential proving.
+
+**Positions 2 and 489 on the A16 (RFGYB0PQ8XK).**
+- The chain was re-proved with the new merge program: K_2 … K_488 in 544 s on the Mac.
+- Stages ran one process each, 2 then 489 back to back, then the one-process payment twice at each position.
+- Every verification ran at 88–90 ms (S, 58 ms).
+- Peaks are MiB from `getrusage`.
+
+| | position 2 | position 489 |
+|---|---|---|
+| step | 3.04 s, 816 MiB | 3.08 s, 816 MiB |
+| merge | 2.59 s, 664 MiB | 2.67 s, 664 MiB |
+| facts S | 2.58 s, 824 MiB | 2.54 s, 824 MiB |
+| facts N2 | 3.31 s, 970 MiB | 3.19 s, 970 MiB |
+| facts N3 | 3.45 s, 1,006 MiB | 3.25 s, 970 MiB |
+| discharge | 3.28 s, 827 MiB | 3.23 s, 827 MiB |
+| receiver `accept_head` | 90.2–91.7 ms, 298 MiB | 89.3–90.2 ms, 298 MiB |
+| **payment, one process, six proofs** | **18.64 s, 18.61 s** (peak 1,008 MiB) | **18.34 s, 18.37 s** (peak 973 MiB) |
+| program compile, once | 3.65 s | 3.65 s |
+
+**Against the gates.**
+- **Time.** Every proof is under 4 s. The largest is N3 at position 2, at 3.45 s.
+- **Memory.** It depends on what "1 GB" means:
+  - Every proof is under 1 GiB (1,024 MiB).
+  - Against 10⁹ bytes, N2 and N3 are over: N2's 970 MiB is 1.02 × 10⁹ bytes, and N3's 1,006 MiB at position 2
+    is 1.05 × 10⁹. This was also true of B in §7.
+  - N3 at position 2 is heavier than at 489. Its proof is 300,768 bytes against 290,256: a table of that
+    instance pads to the next height.
+  - If the gate is 10⁹ bytes, the signature nodes are over it. That is reported as missed.
+- **Payment.** 18.3–18.6 s in sequence, with the compile done once before it:
+  - 2.0–2.3 s less than the split with a join (20.6 s);
+  - 3.0–4.0 s more than the one-node layout (14.3–15.4 s), whose facts proof needs 1.63 GB.
+- **History.** The two positions are equal within noise, in every proof and at the receiver.
