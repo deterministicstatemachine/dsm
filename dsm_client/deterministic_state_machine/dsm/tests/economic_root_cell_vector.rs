@@ -31,7 +31,14 @@
 //!   (ascending member id), from which `storage_set_id` and the route derive.
 //! - `genesis`, `device`: the trader.
 //!
-//! Per position `q` in {1, 2, 3}, every name prefixed `q{q}_`:
+//! The same cell at 2 is written a second time, prefixed `q2f_`, with the
+//! debit vector's fork (`fork_claim`): the device's other transfer at 2 from
+//! position 1's root. Core's reader reads that evidence Final for the fork.
+//! Neither write at 2 involved a storage node, and both read Final: the
+//! bytes alone do not say which one the seats hold. A reader learns that by
+//! fetching the seats itself (storage spec §9 rule 9, §14 rule 5).
+//!
+//! Per position `q` in {1, 2, 3}, and for the fork, every name prefixed `q{q}_` (`q2f_`):
 //!
 //! - `position`; `parent_root`, the root validated at `q - 1`.
 //! - `claim`: the claim envelope, the value written to the cell.
@@ -285,7 +292,15 @@ fn root_cell_vector() -> Result<Vec<u8>, String> {
     let mut parent_root = activate(EconomicActivationSnapshot::fresh())
         .map_err(|e| format!("{e:?}"))?
         .economic_root();
-    for (position, debit_prefix) in [(1u64, "first_"), (2, ""), (3, "next_")] {
+    // `q2f`: the debit vector's fork, the device's other transfer at 2 from position 1's root, written to the
+    // same cell the same way by this test. No storage node took part in either of the two writes at 2: Core's
+    // reader reads each evidence set Final for its own claim. What tells them apart in production is the reader
+    // fetching the seats itself (storage spec §9 rule 9, §14 rule 5), not anything in the bytes.
+    let mut root_at_1 = parent_root;
+    for (position, debit_prefix, name) in [(1u64, "first_", "q1"), (2, "", "q2"), (3, "next_", "q3"), (2, "fork_", "q2f")] {
+        if name == "q2f" {
+            parent_root = root_at_1;
+        }
         if position == 2 {
             assert_eq!(parent_root, digest32(field(&debit, "root_prev")?, "root_prev")?);
         }
@@ -324,7 +339,7 @@ fn root_cell_vector() -> Result<Vec<u8>, String> {
         };
 
         let routed = cell.routed();
-        let q = |name: &str| format!("q{position}_{name}");
+        let q = |field: &str| format!("{name}_{field}");
         put(&mut out, &q("position"), &position.to_be_bytes())?;
         put(&mut out, &q("parent_root"), &parent_root)?;
         put(&mut out, &q("claim"), claim)?;
@@ -356,6 +371,9 @@ fn root_cell_vector() -> Result<Vec<u8>, String> {
         }
         put(&mut out, &q("held_id"), &held_id)?;
         put(&mut out, &q("state"), b"Final")?;
+        if position == 1 {
+            root_at_1 = root;
+        }
         parent_root = root;
     }
     Ok(out)

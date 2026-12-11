@@ -1999,10 +1999,21 @@ fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfe
     );
     assert_eq!(fork_step.0.economic.expect("the fork's step").parent, k1.1.commitment_economic(&k1.0), "the fork names K_1 too");
     assert_eq!(
-        work(&[fork_step], EconomicWork::Merge(&EconomicMerge { reading: reading.clone(), owed: vault_step::econ_final_program::Owed::of(&fork) })).err(),
+        work(&[fork_step.clone()], EconomicWork::Merge(&EconomicMerge { reading: reading.clone(), owed: vault_step::econ_final_program::Owed::of(&fork) })).err(),
         Some(AggregateError::ProvingFailed),
         "the fork's merge against Core's Final reading of the cell at 2"
     );
+    // The limitation, shown: the vector's `q2f` is the same cell at 2 (same key, seed and route), written with the
+    // fork by a test, with no storage node, and Core's reader reads it Final. The merge is given that evidence and
+    // proves a carry at 2 for the fork. Nothing in the bytes distinguishes it from the cell the seats hold; only a
+    // reader fetching the seats itself does. So a carry attests Core's reading of the evidence its prover chose.
+    let fabricated = vault_step::econ_final::vector_reading(&cells, "q2f", [1, 2]).expect("the fork's cell, as a test wrote it");
+    let k2_fork = timed(
+        "merge 2' (the fork, on evidence no seat holds)",
+        work(&[fork_step], EconomicWork::Merge(&EconomicMerge { reading: fabricated, owed: vault_step::econ_final_program::Owed::of(&fork) })),
+    );
+    let s2f = k2_fork.0.economic.expect("the fork's carry");
+    assert_eq!((s2f.kind, s2f.position, s2f.root), (EconomicKind::Carry, 2, fork.witness.root), "a carry at 2 for the fork");
 
     let owed = vault_step::econ_final_program::Owed::of(&debit);
     let carry2 = timed("merge 2", work(&[step2], EconomicWork::Merge(&EconomicMerge { reading, owed })));
