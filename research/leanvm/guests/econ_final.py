@@ -33,6 +33,7 @@ EF_TAG_SIGN = EF_TAG_SIGN_PLACEHOLDER
 # The step's owed statement's tag (31 bytes and its zero byte), the facts' kind keys and the network's name hash,
 # two cells each: the program is built for one network.
 EF_TAG_DEBIT = EF_TAG_DEBIT_PLACEHOLDER
+EF_TAG_FAUCET = EF_TAG_FAUCET_PLACEHOLDER
 FX_KSUCC0 = FX_KSUCC0_PLACEHOLDER
 FX_KSUCC1 = FX_KSUCC1_PLACEHOLDER
 # Facts (crates/vault_step/src/facts.rs): the empty list's digest and the SPX fact's key, two cells each; a 64-byte
@@ -452,6 +453,9 @@ def ef_carry(tab, step, sd0, sd1, carry):
     fab = HeapBuf(28)
     fsb = HeapBuf(32)
     fub = HeapBuf(12)
+    fm = HeapBuf(465)
+    frb = HeapBuf(24)
+    fsr = HeapBuf(16)
     oh = HeapBuf(2)
     ov = HeapBuf(16)
     au = HeapBuf(12)
@@ -734,33 +738,13 @@ def ef_carry(tab, step, sd0, sd1, carry):
     sg0, sg1 = fo_hash(sgm, len(EF_TAG_SIGN) + 274)
     # The step's owed statement, opened: Core's fields, the hinted ones bound by the hash equal to the step's cell.
     # ov: C, the substrate signing digest, the successor's address, the authority evidence's address, the witness's
-    # address, the cleared digest, the recipient's device and genesis (two cells each).
+    # address (two cells each); then a transfer's cleared digest, recipient device and genesis, or a faucet claim's
+    # release address, release signing digest and entry signing digest. The kind is the statement's tag's.
     hint_witness(ov[0:16], "ef_owed")
-    for k in unroll(0, 32):
-        om[GEN ** k] = EF_TAG_DEBIT[k]
-    fo_put32(tab, om, 32, step[GEN ** 4], step[GEN ** 5])
-    fo_put32(tab, om, 64, step[GEN ** 6], step[GEN ** 7])
-    ef_copy(om, 96, cm, 71, 8)
-    fo_put32(tab, om, 104, step[GEN ** 8], step[GEN ** 9])
-    fo_put32(tab, om, 136, step[GEN ** 10], step[GEN ** 11])
-    fo_put32(tab, om, 168, step[GEN ** 22], step[GEN ** 23])
-    fo_put32(tab, om, 200, step[GEN ** 16], step[GEN ** 17])
-    fo_put32(tab, om, 232, ov[GEN ** 10], ov[GEN ** 11])
-    fo_put32(tab, om, 264, ov[1], ov[GEN])
-    fo_put32(tab, om, 296, ov[GEN ** 2], ov[GEN ** 3])
-    fo_put32(tab, om, 328, ov[GEN ** 4], ov[GEN ** 5])
-    fo_put32(tab, om, 360, step[GEN ** 24], step[GEN ** 25])
-    fo_put32(tab, om, 392, ov[GEN ** 6], ov[GEN ** 7])
     assert ov[GEN ** 8] == step[GEN ** 18]
     assert ov[GEN ** 9] == step[GEN ** 19]
-    fo_put32(tab, om, 424, step[GEN ** 18], step[GEN ** 19])
-    fo_put32(tab, om, 456, ov[GEN ** 12], ov[GEN ** 13])
-    fo_put32(tab, om, 488, ov[GEN ** 14], ov[GEN ** 15])
-    amt = hint_witness("ef_amount")
-    fo_put_bytes(tab, om, 520, amt, 8)
-    st0, st1 = fo_hash(om, 528)
-    assert st0 == step[GEN ** 32]
-    assert st1 == step[GEN ** 33]
+    kind = hint_witness("ef_kind")
+    assert kind * kind == kind
     # The claim's key, as cells; the authority's root key, delegated key and the two signing digests, hinted (au)
     # and bound by the authority fact.
     hint_witness(au[0:12], "ef_authority")
@@ -804,42 +788,164 @@ def ef_carry(tab, step, sd0, sd1, carry):
     f2 = ef_chunk(fsb * GEN ** 8, 0, GEN ** 2, 64, 10)
     f3 = ef_chunk(fsb * GEN ** 16, 0, GEN ** 2, 64, 10)
     f4 = ef_chunk(fsb * GEN ** 24, 0, GEN ** 2, 64, 10)
-    # F_succ: the evidence at the successor address carries C, the step's operation digest and its cleared digest.
-    fub[1] = FX_KSUCC0
-    fub[GEN] = FX_KSUCC1
-    fub[GEN ** 2] = ov[GEN ** 4]
-    fub[GEN ** 3] = ov[GEN ** 5]
-    fub[GEN ** 4] = ov[1]
-    fub[GEN ** 5] = ov[GEN]
-    fub[GEN ** 6] = step[GEN ** 16]
-    fub[GEN ** 7] = step[GEN ** 17]
-    fub[GEN ** 8] = ov[GEN ** 10]
-    fub[GEN ** 9] = ov[GEN ** 11]
-    fub[GEN ** 10] = 0
-    fub[GEN ** 11] = 0
-    f5 = ef_chunk(fub, 0, GEN ** 3, 32, 10)
-    # The list. The authority is proven once per authority fact: when the parent carry's (the step's cells 20-21)
-    # is this one, the same evidence at the same address proved this key for this register, and its three facts
-    # are not owed again. Otherwise they are listed first.
+    # The authority is proven once per authority fact: when the parent carry's (the step's cells 20-21) is this one,
+    # the same evidence at the same address proved this key for this register, and its three facts are not owed
+    # again. Otherwise they are listed first.
     inh = hint_witness("ef_inherit")
     assert inh * inh == inh
-    if inh == 1:
-        assert fa[0] == step[GEN ** 20]
-        assert fa[1] == step[GEN ** 21]
-        b0, b1 = fx_append(FX_L0_0, FX_L0_1, f3[0], f3[1])
-        b0, b1 = fx_append(b0, b1, f4[0], f4[1])
-        b0, b1 = fx_append(b0, b1, f5[0], f5[1])
-        oh[1] = b0
-        oh[GEN] = b1
+    if kind == 1:
+        # A faucet claim's statement (es_faucet).
+        for k in unroll(0, 33):
+            fm[GEN ** k] = EF_TAG_FAUCET[k]
+        fo_put32(tab, fm, 33, step[GEN ** 4], step[GEN ** 5])
+        fo_put32(tab, fm, 65, step[GEN ** 6], step[GEN ** 7])
+        ef_copy(fm, 97, cm, 71, 8)
+        fo_put32(tab, fm, 105, step[GEN ** 8], step[GEN ** 9])
+        fo_put32(tab, fm, 137, step[GEN ** 10], step[GEN ** 11])
+        fo_put32(tab, fm, 169, step[GEN ** 22], step[GEN ** 23])
+        fo_put32(tab, fm, 201, step[GEN ** 16], step[GEN ** 17])
+        fo_put32(tab, fm, 233, ov[1], ov[GEN])
+        fo_put32(tab, fm, 265, ov[GEN ** 2], ov[GEN ** 3])
+        fo_put32(tab, fm, 297, ov[GEN ** 4], ov[GEN ** 5])
+        fo_put32(tab, fm, 329, step[GEN ** 24], step[GEN ** 25])
+        fo_put32(tab, fm, 361, ov[GEN ** 6], ov[GEN ** 7])
+        fo_put32(tab, fm, 393, step[GEN ** 18], step[GEN ** 19])
+        gen = hint_witness("ef_generation")
+        fo_put_bytes(tab, fm, 425, gen, 8)
+        fo_put32(tab, fm, 433, ov[GEN ** 10], ov[GEN ** 11])
+        fs0, fs1 = fo_hash(fm, 465)
+        assert fs0 == step[GEN ** 32]
+        assert fs1 == step[GEN ** 33]
+        # F_succ of a faucet claim: the evidence at the successor address carries C and the step's operation digest,
+        # the faucet claim of the network's reserve at the generation the step names.
+        fub[1] = FX_KFSUCC0
+        fub[GEN] = FX_KFSUCC1
+        fub[GEN ** 2] = ov[GEN ** 4]
+        fub[GEN ** 3] = ov[GEN ** 5]
+        fub[GEN ** 4] = ov[1]
+        fub[GEN ** 5] = ov[GEN]
+        fub[GEN ** 6] = step[GEN ** 16]
+        fub[GEN ** 7] = step[GEN ** 17]
+        fub[GEN ** 8] = gen
+        fub[GEN ** 9] = 0
+        fub[GEN ** 10] = 0
+        fub[GEN ** 11] = 0
+        f5 = ef_chunk(fub, 0, GEN ** 3, 32, 10)
+        # F_rel: the release at the address the step names releases the payout to this register at this position
+        # for its operation, its claimant the claim's key, its entry's authority evidence the step's authority
+        # evidence at the step's authority position (Core's own case for proving it once); its two signing digests.
+        frb[1] = FX_KREL0
+        frb[GEN] = FX_KREL1
+        frb[GEN ** 2] = ov[GEN ** 10]
+        frb[GEN ** 3] = ov[GEN ** 11]
+        for i in unroll(4, 8):
+            frb[GEN ** i] = step[GEN ** i]
+        frb[GEN ** 8] = step[GEN ** 16]
+        frb[GEN ** 9] = step[GEN ** 17]
+        frb[GEN ** 10] = step[GEN ** 2]
+        frb[GEN ** 11] = step[GEN ** 3]
+        for k in unroll(0, 4):
+            frb[GEN ** (12 + k)] = ky[k]
+        frb[GEN ** 16] = ov[GEN ** 6]
+        frb[GEN ** 17] = ov[GEN ** 7]
+        frb[GEN ** 18] = step[GEN ** 24]
+        frb[GEN ** 19] = step[GEN ** 25]
+        frb[GEN ** 20] = ov[GEN ** 12]
+        frb[GEN ** 21] = ov[GEN ** 13]
+        frb[GEN ** 22] = ov[GEN ** 14]
+        frb[GEN ** 23] = ov[GEN ** 15]
+        f6 = ef_chunk(frb, 0, GEN ** 6, 64, 10)
+        # The claimant's key signed the release and the entry.
+        for f in unroll(0, 2):
+            fsr[GEN ** (8 * f)] = FX_KSPX0
+            fsr[GEN ** (8 * f + 1)] = FX_KSPX1
+            for k in unroll(0, 4):
+                fsr[GEN ** (8 * f + 2 + k)] = ky[k]
+        fsr[GEN ** 6] = ov[GEN ** 12]
+        fsr[GEN ** 7] = ov[GEN ** 13]
+        fsr[GEN ** 14] = ov[GEN ** 14]
+        fsr[GEN ** 15] = ov[GEN ** 15]
+        f7 = ef_chunk(fsr, 0, GEN ** 2, 64, 10)
+        f8 = ef_chunk(fsr * GEN ** 8, 0, GEN ** 2, 64, 10)
+        if inh == 1:
+            assert fa[0] == step[GEN ** 20]
+            assert fa[1] == step[GEN ** 21]
+            b0, b1 = fx_append(FX_L0_0, FX_L0_1, f3[0], f3[1])
+            b0, b1 = fx_append(b0, b1, f4[0], f4[1])
+            b0, b1 = fx_append(b0, b1, f5[0], f5[1])
+            b0, b1 = fx_append(b0, b1, f6[0], f6[1])
+            b0, b1 = fx_append(b0, b1, f7[0], f7[1])
+            b0, b1 = fx_append(b0, b1, f8[0], f8[1])
+            oh[1] = b0
+            oh[GEN] = b1
+        else:
+            a0, a1 = fx_append(FX_L0_0, FX_L0_1, fa[0], fa[1])
+            a0, a1 = fx_append(a0, a1, f1[0], f1[1])
+            a0, a1 = fx_append(a0, a1, f2[0], f2[1])
+            a0, a1 = fx_append(a0, a1, f3[0], f3[1])
+            a0, a1 = fx_append(a0, a1, f4[0], f4[1])
+            a0, a1 = fx_append(a0, a1, f5[0], f5[1])
+            a0, a1 = fx_append(a0, a1, f6[0], f6[1])
+            a0, a1 = fx_append(a0, a1, f7[0], f7[1])
+            a0, a1 = fx_append(a0, a1, f8[0], f8[1])
+            oh[1] = a0
+            oh[GEN] = a1
     else:
-        a0, a1 = fx_append(FX_L0_0, FX_L0_1, fa[0], fa[1])
-        a0, a1 = fx_append(a0, a1, f1[0], f1[1])
-        a0, a1 = fx_append(a0, a1, f2[0], f2[1])
-        a0, a1 = fx_append(a0, a1, f3[0], f3[1])
-        a0, a1 = fx_append(a0, a1, f4[0], f4[1])
-        a0, a1 = fx_append(a0, a1, f5[0], f5[1])
-        oh[1] = a0
-        oh[GEN] = a1
+        for k in unroll(0, 32):
+            om[GEN ** k] = EF_TAG_DEBIT[k]
+        fo_put32(tab, om, 32, step[GEN ** 4], step[GEN ** 5])
+        fo_put32(tab, om, 64, step[GEN ** 6], step[GEN ** 7])
+        ef_copy(om, 96, cm, 71, 8)
+        fo_put32(tab, om, 104, step[GEN ** 8], step[GEN ** 9])
+        fo_put32(tab, om, 136, step[GEN ** 10], step[GEN ** 11])
+        fo_put32(tab, om, 168, step[GEN ** 22], step[GEN ** 23])
+        fo_put32(tab, om, 200, step[GEN ** 16], step[GEN ** 17])
+        fo_put32(tab, om, 232, ov[GEN ** 10], ov[GEN ** 11])
+        fo_put32(tab, om, 264, ov[1], ov[GEN])
+        fo_put32(tab, om, 296, ov[GEN ** 2], ov[GEN ** 3])
+        fo_put32(tab, om, 328, ov[GEN ** 4], ov[GEN ** 5])
+        fo_put32(tab, om, 360, step[GEN ** 24], step[GEN ** 25])
+        fo_put32(tab, om, 392, ov[GEN ** 6], ov[GEN ** 7])
+        fo_put32(tab, om, 424, step[GEN ** 18], step[GEN ** 19])
+        fo_put32(tab, om, 456, ov[GEN ** 12], ov[GEN ** 13])
+        fo_put32(tab, om, 488, ov[GEN ** 14], ov[GEN ** 15])
+        amt = hint_witness("ef_amount")
+        fo_put_bytes(tab, om, 520, amt, 8)
+        st0, st1 = fo_hash(om, 528)
+        assert st0 == step[GEN ** 32]
+        assert st1 == step[GEN ** 33]
+        # F_succ: the evidence at the successor address carries C, the step's operation digest and its cleared
+        # digest.
+        fub[1] = FX_KSUCC0
+        fub[GEN] = FX_KSUCC1
+        fub[GEN ** 2] = ov[GEN ** 4]
+        fub[GEN ** 3] = ov[GEN ** 5]
+        fub[GEN ** 4] = ov[1]
+        fub[GEN ** 5] = ov[GEN]
+        fub[GEN ** 6] = step[GEN ** 16]
+        fub[GEN ** 7] = step[GEN ** 17]
+        fub[GEN ** 8] = ov[GEN ** 10]
+        fub[GEN ** 9] = ov[GEN ** 11]
+        fub[GEN ** 10] = 0
+        fub[GEN ** 11] = 0
+        f5 = ef_chunk(fub, 0, GEN ** 3, 32, 10)
+        if inh == 1:
+            assert fa[0] == step[GEN ** 20]
+            assert fa[1] == step[GEN ** 21]
+            b0, b1 = fx_append(FX_L0_0, FX_L0_1, f3[0], f3[1])
+            b0, b1 = fx_append(b0, b1, f4[0], f4[1])
+            b0, b1 = fx_append(b0, b1, f5[0], f5[1])
+            oh[1] = b0
+            oh[GEN] = b1
+        else:
+            a0, a1 = fx_append(FX_L0_0, FX_L0_1, fa[0], fa[1])
+            a0, a1 = fx_append(a0, a1, f1[0], f1[1])
+            a0, a1 = fx_append(a0, a1, f2[0], f2[1])
+            a0, a1 = fx_append(a0, a1, f3[0], f3[1])
+            a0, a1 = fx_append(a0, a1, f4[0], f4[1])
+            a0, a1 = fx_append(a0, a1, f5[0], f5[1])
+            oh[1] = a0
+            oh[GEN] = a1
     ow0 = oh[1]
     ow1 = oh[GEN]
 

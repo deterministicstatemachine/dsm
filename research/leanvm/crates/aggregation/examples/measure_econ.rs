@@ -12,7 +12,7 @@
 //!
 //! The child is proven in a process of its own (`measure_econ children`, its bytes on standard output), or read from
 //! `children-file`, so the peak resident memory printed at the end is the measured node's alone.
-use aggregation::{AggregateProof, EconomicClaims, EconomicStep, GuestVersion, OutputClaims, aggregate_economic};
+use aggregation::{AggregateProof, EconomicClaims, EconomicStep, EconomicStepKind, GuestVersion, OutputClaims, aggregate_economic};
 use isa::Prover;
 use lean_vm_core::StableProver;
 use std::io::Write;
@@ -54,7 +54,7 @@ fn steps() -> [StepInputs<'static>; 2] {
 
 fn economic(i: &StepInputs<'static>) -> EconomicStep<'static> {
     EconomicStep {
-        step: debit_step(i).expect("Core's step"),
+        step: EconomicStepKind::Debit(debit_step(i).expect("Core's step")),
         position_prev: i.position_prev,
         root_prev: i.root_prev,
     }

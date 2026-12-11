@@ -77,9 +77,43 @@ pub struct VaultStep {
 /// Research build: one step of a device's economic register for the second program's economic slot, a payer's
 /// transfer as `vault_step::econ::debit_step` accepts it, with the state it starts from.
 pub struct EconomicStep<'a> {
-    pub step: vault_step::econ::DebitStep<'a>,
+    pub step: EconomicStepKind<'a>,
     pub position_prev: u64,
     pub root_prev: [u8; 32],
+}
+
+/// The kinds of step the program proves: a transfer the device pays, or (research build) the faucet claim at
+/// position 1.
+pub enum EconomicStepKind<'a> {
+    Debit(vault_step::econ::DebitStep<'a>),
+    Faucet(vault_step::econ::FaucetStep<'a>),
+}
+
+impl EconomicStepKind<'_> {
+    fn claim(&self) -> &vault_step::econ::Claim {
+        match self {
+            Self::Debit(s) => &s.claim,
+            Self::Faucet(s) => &s.claim,
+        }
+    }
+    fn manifest(&self) -> &vault_step::econ::Manifest {
+        match self {
+            Self::Debit(s) => &s.manifest,
+            Self::Faucet(s) => &s.manifest,
+        }
+    }
+    fn root(&self) -> [u8; 32] {
+        match self {
+            Self::Debit(s) => s.witness.root,
+            Self::Faucet(s) => s.witness.root,
+        }
+    }
+    fn operation_digest(&self) -> [u8; 32] {
+        match self {
+            Self::Debit(s) => s.successor.operation_digest,
+            Self::Faucet(s) => s.successor.operation_digest,
+        }
+    }
 }
 
 /// Research build: the finality merge for the second program's economic slot: the storage evidence Core reads Final
@@ -727,28 +761,34 @@ fn aggregate_node<P: Prover>(
         root_prev,
     }) = economic_step
     {
-        let (streams, _) = vault_step::econ_program::econ_hints(step, *position_prev, root_prev);
+        let (streams, statement) = match step {
+            EconomicStepKind::Debit(d) => (
+                vault_step::econ_program::econ_hints(d, *position_prev, root_prev).0,
+                vault_step::econ_program::debit_statement(d, *position_prev, root_prev),
+            ),
+            EconomicStepKind::Faucet(f) => (vault_step::econ_program::faucet_hints(f).0, vault_step::econ_program::faucet_statement(f)),
+        };
         for (name, entries) in streams {
             for entry in entries {
                 hints.push(&name, entry);
             }
         }
-        let network = step.claim.storage_set_id;
-        let authority = step.manifest.authority_position;
+        let network = step.claim().storage_set_id;
+        let authority = step.manifest().authority_position;
         let first = *position_prev == 0;
         let parent = (!first).then(|| {
             children.iter().enumerate().find_map(|(child, (claims, proof))| {
                 let carry = child_economic[child].as_ref()?;
                 let extends = carry.kind == EconomicKind::Carry
                     && carry.network == network
-                    && carry.genesis == step.claim.genesis
-                    && carry.device == step.claim.device
+                    && carry.genesis == step.claim().genesis
+                    && carry.device == step.claim().device
                     && carry.root == *root_prev
                     && carry.position == *position_prev;
                 extends.then(|| (child, *carry, proof.commitment_of(version, claims, Some(carry))))
             })
         });
-        let c0 = vault_step::econ::activation_commitment(&network, &step.claim.genesis, &step.claim.device);
+        let c0 = vault_step::econ::activation_commitment(&network, &step.claim().genesis, &step.claim().device);
         // A step names its parent carry's authority fact where a carry names its anchors: the merge owes the
         // authority's facts again only when the step's differs.
         let (claim_prev, proof_prev, anchors, parent_digest) = match parent {
@@ -766,22 +806,22 @@ fn aggregate_node<P: Prover>(
         economic = Some(EconomicStatement {
             kind: EconomicKind::Step,
             network,
-            genesis: step.claim.genesis,
-            device: step.claim.device,
+            genesis: step.claim().genesis,
+            device: step.claim().device,
             position: position_prev + 1,
             root_prev: *root_prev,
-            root: step.witness.root,
+            root: step.root(),
             claim_prev,
             proof_prev,
-            operation: step.successor.operation_digest,
-            witness: step.manifest.witness_addr,
+            operation: step.operation_digest(),
+            witness: step.manifest().witness_addr,
             anchors,
-            manifest: step.manifest.addr,
+            manifest: step.manifest().addr,
             authority,
             parent: parent_digest,
             proof: [0; 32],
             claim: [0; 32],
-            owed: vault_step::econ_program::debit_statement(step, *position_prev, root_prev),
+            owed: statement,
         });
     }
 

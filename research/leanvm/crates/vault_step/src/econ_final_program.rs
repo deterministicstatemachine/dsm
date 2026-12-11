@@ -97,9 +97,49 @@ pub struct Owed {
     pub delegated_key: [u8; crate::spx::PK_BYTES],
     pub delegation_sign_digest: D32,
     pub transition_sign_digest: D32,
+    /// Research build: a faucet claim's, in place of a transfer's cleared digest, recipient and amount.
+    pub faucet: Option<FaucetOwed>,
+}
+
+/// What a faucet claim's statement and owed facts name beyond a transfer's common fields: the release funding it, the
+/// digests its claimant signed, and the reserve's generation it claims.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FaucetOwed {
+    pub release_addr: D32,
+    pub release_sign_digest: D32,
+    pub entry_sign_digest: D32,
+    pub generation: u64,
 }
 
 impl Owed {
+    /// A faucet claim's (position 1, its entry's authority the step's, as `faucet_step_unsigned` requires for no
+    /// second authority).
+    pub fn of_faucet(step: &crate::econ::FaucetStep<'_>) -> Self {
+        let s = &step.successor;
+        let a = &step.authority;
+        Self {
+            c_dsm_plus: s.c_dsm_plus,
+            sign_digest: s.sign_digest,
+            successor_addr: s.addr,
+            authority_addr: step.manifest.authority_addr,
+            witness_addr: step.manifest.witness_addr,
+            cleared: [0; 32],
+            to_device: [0; 32],
+            to_genesis: [0; 32],
+            amount: 0,
+            root_key: a.root_key,
+            delegated_key: a.delegated_key,
+            delegation_sign_digest: a.delegation_sign_digest,
+            transition_sign_digest: a.transition_sign_digest,
+            faucet: Some(FaucetOwed {
+                release_addr: step.release.addr,
+                release_sign_digest: step.release.sign_digest,
+                entry_sign_digest: step.release.entry.sign_digest,
+                generation: step.witness.source.generation,
+            }),
+        }
+    }
+
     pub fn of(step: &crate::econ::DebitStep<'_>) -> Self {
         let s = &step.successor;
         let a = &step.authority;
@@ -117,6 +157,7 @@ impl Owed {
             delegated_key: a.delegated_key,
             delegation_sign_digest: a.delegation_sign_digest,
             transition_sign_digest: a.transition_sign_digest,
+            faucet: None,
         }
     }
 }
@@ -157,11 +198,27 @@ pub fn owed_facts(step: &Slot, owed: &Owed, fin: &econ_final::Finality) -> Vec<D
             fx::spx(&owed.delegated_key, &owed.transition_sign_digest),
         ]);
     }
-    facts.extend([
-        fx::spx(key, &owed.sign_digest),
-        fx::spx(key, &fin.claim.sign_digest),
-        fx::successor(&owed.successor_addr, &owed.c_dsm_plus, &digest_at(step, 16), &owed.cleared),
-    ]);
+    facts.extend([fx::spx(key, &owed.sign_digest), fx::spx(key, &fin.claim.sign_digest)]);
+    match &owed.faucet {
+        None => facts.push(fx::successor(&owed.successor_addr, &owed.c_dsm_plus, &digest_at(step, 16), &owed.cleared)),
+        Some(f) => facts.extend([
+            fx::faucet_successor(&owed.successor_addr, &owed.c_dsm_plus, &digest_at(step, 16), f.generation),
+            fx::release(&fx::Release {
+                addr: f.release_addr,
+                genesis: digest_at(step, 4),
+                device: digest_at(step, 6),
+                operation_digest: digest_at(step, 16),
+                storage_set_id: digest_at(step, 2),
+                key: *key,
+                entry_evidence_addr: owed.authority_addr,
+                entry_authority_position: digest_at(step, 24),
+                sign_digest: f.release_sign_digest,
+                entry_sign_digest: f.entry_sign_digest,
+            }),
+            fx::spx(key, &f.release_sign_digest),
+            fx::spx(key, &f.entry_sign_digest),
+        ]),
+    }
     facts
 }
 
@@ -763,6 +820,7 @@ pub fn placeholders() -> BTreeMap<String, String> {
     let [r0, r1] = cells(&crate::reference::h(crate::facts::TAG_RELEASE_FACT, &[]));
     let [n0, n1] = cells(&crate::facts::network(crate::facts::NETWORK));
     p.insert("EF_TAG_DEBIT_PLACEHOLDER".to_string(), list(tagged(crate::econ_program::TAG_DEBIT_STATEMENT)));
+    p.insert("EF_TAG_FAUCET_PLACEHOLDER".to_string(), list(tagged(crate::econ_program::TAG_FAUCET_STATEMENT)));
     for (k, v) in [
         ("FX_L0_0", l0),
         ("FX_L0_1", l1),
@@ -907,23 +965,21 @@ pub fn witness(r: &Reading, step: &Slot, step_digest: &D32, owed: &Owed) -> Witn
     let mut s = Streams::default();
     s.push("ef_step", step.to_vec());
     s.push("ef_step_digest", cells(step_digest).to_vec());
-    s.push(
-        "ef_owed",
-        [
-            &owed.c_dsm_plus,
-            &owed.sign_digest,
-            &owed.successor_addr,
-            &owed.authority_addr,
-            &owed.witness_addr,
-            &owed.cleared,
-            &owed.to_device,
-            &owed.to_genesis,
-        ]
-        .into_iter()
-        .flat_map(cells)
-        .collect(),
-    );
-    s.one("ef_amount", part(&owed.amount.to_be_bytes()));
+    let common = [&owed.c_dsm_plus, &owed.sign_digest, &owed.successor_addr, &owed.authority_addr, &owed.witness_addr];
+    match &owed.faucet {
+        None => {
+            let rest = [&owed.cleared, &owed.to_device, &owed.to_genesis];
+            s.push("ef_owed", common.into_iter().chain(rest).flat_map(cells).collect());
+            s.one("ef_kind", F128::from(0u128));
+            s.one("ef_amount", part(&owed.amount.to_be_bytes()));
+        }
+        Some(f) => {
+            let rest = [&f.release_addr, &f.release_sign_digest, &f.entry_sign_digest];
+            s.push("ef_owed", common.into_iter().chain(rest).flat_map(cells).collect());
+            s.one("ef_kind", F128::from(1u128));
+            s.one("ef_generation", part(&f.generation.to_be_bytes()));
+        }
+    }
     let key_cells = |k: &[u8; crate::spx::PK_BYTES]| -> Vec<F128> { k.chunks(16).map(part).collect() };
     s.push(
         "ef_authority",

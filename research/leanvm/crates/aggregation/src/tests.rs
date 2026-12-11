@@ -1494,7 +1494,7 @@ fn an_economic_step_extends_only_a_carry_or_the_activation_root() {
     let fields = vault_step::econ::vector_fields(ECONOMIC_VECTOR).expect("the vector");
     let [a, _] = vault_step::econ::vector_steps(&fields).expect("two steps");
     let first = EconomicStep {
-        step: vault_step::econ::debit_step(&a).expect("Core's step at 2"),
+        step: EconomicStepKind::Debit(vault_step::econ::debit_step(&a).expect("Core's step at 2")),
         position_prev: a.position_prev,
         root_prev: a.root_prev,
     };
@@ -1518,7 +1518,8 @@ fn an_economic_step_extends_only_a_carry_or_the_activation_root() {
         "a step at 2 told it is the first"
     );
     // Stated as the first, naming A46's c_0, by a prover whose run had no carry to extend.
-    let c = &first.step.claim;
+    let EconomicStepKind::Debit(core) = &first.step else { unreachable!("a debit") };
+    let c = &core.claim;
     let c0 = vault_step::econ::activation_commitment(&c.storage_set_id, &c.genesis, &c.device);
     super::hints::STATES.set(Some(EconomicStatement {
         kind: EconomicKind::Step,
@@ -1527,7 +1528,7 @@ fn an_economic_step_extends_only_a_carry_or_the_activation_root() {
         device: c.device,
         position: 2,
         root_prev: a.root_prev,
-        root: first.step.witness.root,
+        root: core.witness.root,
         proof_prev: c0,
         parent: c0,
         ..EconomicStatement::default()
@@ -1546,8 +1547,8 @@ const ROOT_CELL_VECTOR: &[u8] = include_bytes!(
 
 /// Research build: the finality merge in the node. It takes only a child stated as a step: offered a child that states
 /// no economic chain, with Core's Final evidence for position 2, the program refuses, and a carry stated for it does
-/// not verify. The positive case needs a step child, and a step at 2 needs a carry at 1, which Core's vector makes by
-/// a faucet credit (not built): the merge's positive relation is proven standalone (`vault_step` `econ_final_prove`).
+/// not verify. The positive case, a step child at 1 and at 2, is in
+/// `cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfer`.
 #[test]
 fn the_merge_takes_only_a_step_child() {
     StableProver::init();
@@ -1860,4 +1861,133 @@ fn a_release_leaf_proves_cores_release() {
     let mut e = envelope.clone();
     e.copy_within(102_018..102_082, 102_084);
     assert_eq!(node(e).err(), Some(AggregateError::ProvingFailed), "a cell lock equal to the first-inbox lock");
+}
+
+/// Research build: the recursive progression on Core's own evidence. Position 1 is Core's faucet claim from the
+/// activation root: its step proof, the merge of Core's Final reading of its cell, the facts it owes proven (the
+/// authority, its two signatures, the device's successor and claim signatures, the faucet successor, the release
+/// and its two signatures), the discharge: the carry K_1. Position 2 is Core's transfer, a step extending K_1 alone,
+/// its merge, its facts (the authority inherited), its discharge: K_2. A discharge takes exactly the list the carry
+/// owes: a list missing facts, extra, reordered or with another fact in place of one is refused.
+#[test]
+fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfer() {
+    StableProver::init();
+    let fields = vault_step::econ::vector_fields(ECONOMIC_VECTOR).expect("the vector");
+    let cells = vault_step::econ::vector_fields(ROOT_CELL_VECTOR).expect("the root-cell vector");
+    let (first, release) = vault_step::econ::vector_first(&fields).expect("position 1");
+    let faucet = vault_step::econ::faucet_step(&first, release).expect("Core's faucet claim");
+    let [a, _] = vault_step::econ::vector_steps(&fields).expect("two steps");
+    let debit = vault_step::econ::debit_step(&a).expect("Core's step at 2");
+    let timed = |what: &str, out: Result<(EconomicClaims, AggregateProof, isa::Stats), AggregateError>| {
+        let (claims, proof, stats) = match out {
+            Ok(x) => x,
+            Err(e) => panic!("{what}: {e:?}"),
+        };
+        eprintln!("PROGRESSION {what}: cycles={} proof={} B", stats.cycles, proof.to_bytes().len());
+        assert!(proof.verify_economic(&claims), "{what} verifies");
+        (claims, proof)
+    };
+    let economic = |children: &[(EconomicClaims, AggregateProof)], step: EconomicStep<'_>| {
+        aggregate_economic::<StableProver>(children, vec![], vec![], None, OutputClaims::All, 1, &[], Some(&step))
+    };
+    let work = |children: &[(EconomicClaims, AggregateProof)], w: EconomicWork<'_>| {
+        aggregate_economic_work::<StableProver>(children, 1, w)
+    };
+    let facts = |kids, signatures: Vec<&vault_step::econ::Signed<'_>>| EconomicFacts {
+        kids,
+        signatures: signatures.into_iter().map(|s| (s.key, s.message, s.signature.to_vec())).collect(),
+        authority: None,
+        successor: None,
+        faucet_successor: None,
+        release: None,
+    };
+    let list_of = |n: &(EconomicClaims, AggregateProof)| n.0.economic.expect("a statement").network;
+
+    // ---- position 1: the faucet claim ----
+    let t = std::time::Instant::now();
+    let step1 = timed(
+        "step 1 (faucet)",
+        economic(&[], EconomicStep { step: EconomicStepKind::Faucet(faucet.clone()), position_prev: 0, root_prev: first.root_prev }),
+    );
+    let reading = vault_step::econ_final::vector_reading(&cells, "q1", [1, 2]).expect("Core's reading at 1");
+    let owed = vault_step::econ_final_program::Owed::of_faucet(&faucet);
+    let carry1 = timed("merge 1", work(&[step1], EconomicWork::Merge(&EconomicMerge { reading, owed })));
+    let c1 = carry1.0.economic.expect("the carry");
+    assert_eq!((c1.kind, c1.position, c1.root), (EconomicKind::Carry, 1, faucet.witness.root));
+
+    let o = &faucet.owed;
+    let fx = |s: &vault_step::econ::Signed<'_>| vault_step::facts::spx(&s.key, &s.message);
+    let leaf_a = timed("authority leaf", work(&[], EconomicWork::Facts(&EconomicFacts { authority: Some(first.authority.to_vec()), ..facts(vec![], vec![]) })));
+    let fa = list_of(&leaf_a);
+    let fa_fact = vault_step::econ_final_program::authority_fact_of(first.authority).expect("Core's authority");
+    assert_eq!(fa, vault_step::facts::list(&[fa_fact]));
+    let n1 = timed("authority signatures", work(&[leaf_a], EconomicWork::Facts(&facts(vec![(0, vec![fa_fact])], vec![&o[1], &o[2]]))));
+    let l1 = vec![fa_fact, fx(&o[1]), fx(&o[2])];
+    let succ = vault_step::econ_final_program::faucet_successor_fact_unchecked(first.successor);
+    let b = timed(
+        "device signatures and faucet successor",
+        work(&[], EconomicWork::Facts(&EconomicFacts { faucet_successor: Some(first.successor.to_vec()), ..facts(vec![], vec![&o[3], &o[0]]) })),
+    );
+    let l2 = vec![fx(&o[3]), fx(&o[0]), succ];
+    let rel = vault_step::econ_final_program::release_fact_unchecked(release);
+    let r = timed("release leaf", work(&[], EconomicWork::Facts(&EconomicFacts { release: Some(release.to_vec()), ..facts(vec![], vec![]) })));
+    let c = timed("release signatures", work(&[r], EconomicWork::Facts(&facts(vec![(0, vec![rel])], vec![&o[4], &o[5]]))));
+    let l3 = vec![rel, fx(&o[4]), fx(&o[5])];
+    let n2 = timed("facts 1-6", work(&[n1.clone(), b.clone()], EconomicWork::Facts(&facts(vec![(0, l1.clone()), (1, l2.clone())], vec![]))));
+    let l12 = [l1.clone(), l2.clone()].concat();
+    let all = timed("facts 1-9", work(&[n2.clone(), c.clone()], EconomicWork::Facts(&facts(vec![(0, l12.clone()), (1, l3.clone())], vec![]))));
+    assert_eq!(list_of(&all), c1.owed, "the facts proven are the list the carry owes");
+
+    // Exact discharge: missing, extra, reordered, substituted.
+    let refused = |what: &str, facts_node: &(EconomicClaims, AggregateProof)| {
+        assert_eq!(
+            work(&[carry1.clone(), facts_node.clone()], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })).err(),
+            Some(AggregateError::ProvingFailed),
+            "{what}"
+        );
+    };
+    refused("six of the nine owed facts", &n2);
+    let reordered = timed("facts reordered", work(&[c.clone(), n2.clone()], EconomicWork::Facts(&facts(vec![(0, l3.clone()), (1, l12.clone())], vec![]))));
+    refused("the nine owed facts in another order", &reordered);
+    let one = timed("authority leaf again", work(&[], EconomicWork::Facts(&EconomicFacts { authority: Some(first.authority.to_vec()), ..facts(vec![], vec![]) })));
+    let l3x = [l3.clone(), vec![fa_fact]].concat();
+    let c_more = timed("facts 7-9 and one more", work(&[c.clone(), one], EconomicWork::Facts(&facts(vec![(0, l3.clone()), (1, vec![fa_fact])], vec![]))));
+    let extra = timed("facts with one more", work(&[n2.clone(), c_more], EconomicWork::Facts(&facts(vec![(0, l12.clone()), (1, l3x)], vec![]))));
+    refused("the nine owed facts and one more", &extra);
+    let other = timed(
+        "another successor's facts",
+        work(&[], EconomicWork::Facts(&EconomicFacts { successor: Some(a.successor.to_vec()), ..facts(vec![], vec![&o[3], &o[0]]) })),
+    );
+    let l2x = vec![fx(&o[3]), fx(&o[0]), vault_step::econ_final_program::successor_fact_unchecked(a.successor)];
+    let n2x = timed("facts 1-6, another successor", work(&[n1, other], EconomicWork::Facts(&facts(vec![(0, l1.clone()), (1, l2x.clone())], vec![]))));
+    let allx = timed("facts 1-9, another successor", work(&[n2x, c.clone()], EconomicWork::Facts(&facts(vec![(0, [l1.clone(), l2x].concat()), (1, l3.clone())], vec![]))));
+    refused("another fact in place of the faucet successor's", &allx);
+
+    let k1 = timed("discharge 1", work(&[carry1.clone(), all], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })));
+    let s1 = k1.0.economic.expect("K_1");
+    assert_eq!((s1.kind, s1.position, s1.root, s1.owed), (EconomicKind::Carry, 1, faucet.witness.root, [0; 32]));
+    eprintln!("PROGRESSION position 1 in {:.1} s", t.elapsed().as_secs_f64());
+
+    // ---- position 2: the transfer, extending K_1 alone ----
+    let t = std::time::Instant::now();
+    assert_eq!(a.root_prev, faucet.witness.root, "Core's step at 2 extends position 1's root");
+    let step2 = timed(
+        "step 2 (transfer)",
+        economic(std::slice::from_ref(&k1), EconomicStep { step: EconomicStepKind::Debit(debit.clone()), position_prev: 1, root_prev: a.root_prev }),
+    );
+    assert_eq!(step2.0.economic.expect("step 2").parent, k1.1.commitment_economic(&k1.0), "the step names K_1");
+    let reading = vault_step::econ_final::vector_reading(&cells, "q2", [1, 2]).expect("Core's reading at 2");
+    let owed = vault_step::econ_final_program::Owed::of(&debit);
+    let carry2 = timed("merge 2", work(&[step2], EconomicWork::Merge(&EconomicMerge { reading, owed })));
+    let c2 = carry2.0.economic.expect("the carry");
+    let d = &debit.owed;
+    let b2 = timed(
+        "device signatures and successor",
+        work(&[], EconomicWork::Facts(&EconomicFacts { successor: Some(a.successor.to_vec()), ..facts(vec![], vec![&d[3], &d[0]]) })),
+    );
+    assert_eq!(list_of(&b2), c2.owed, "the authority inherited: the device's two signatures and the successor");
+    let k2 = timed("discharge 2", work(&[carry2, b2], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })));
+    let s2 = k2.0.economic.expect("K_2");
+    assert_eq!((s2.kind, s2.position, s2.root, s2.owed), (EconomicKind::Carry, 2, debit.witness.root, [0; 32]));
+    eprintln!("PROGRESSION position 2 in {:.1} s", t.elapsed().as_secs_f64());
 }
