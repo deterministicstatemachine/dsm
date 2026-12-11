@@ -1932,7 +1932,8 @@ fn an_offline_debit_funds_only_an_unload_and_only_once_recorded() {
 //
 // The proof of a register step (research/leanvm, `vault_step::econ`) states
 // what this file's `advance_validated` and the constructors before it check.
-// Its reference is pinned to the bytes below: a faucet claim at position 1,
+// Its reference is pinned to the bytes below: a faucet claim at position 1
+// (its fields prefixed `first_`, with the reserve release that funds it),
 // then signed transfers at positions 2 and 3 (the second's fields prefixed
 // `next_`), each object as a peer reads it, and every digest Core derives on
 // the way. Keys come from a seed and signing is
@@ -1968,20 +1969,7 @@ fn debit_step_vector() -> Vec<u8> {
     let (pk, sk) = trader().clone();
     let era = dsm::core::token::token_state_manager::era_policy_commit();
 
-    // Position 1: the faucet claim, validated from the activation root.
     let fx = faucet_fixture(1);
-    let first_manifest = manifest_for(&fx.op, &fx.witness);
-    let first = run(
-        &fx,
-        &registered_for(&first_manifest, 1, fx.post_root),
-        &first_manifest,
-        &fx.witness,
-        &accepted_for(&fx.op),
-    )
-    .expect("position 1 validates");
-
-    // Positions 2 and 3: transfers the trader signs, as a sender's software
-    // does, each validated from the state the one before it left.
     let ticket = OneTicket {
         envelope: fx.envelope.clone(),
     };
@@ -1992,6 +1980,75 @@ fn debit_step_vector() -> Vec<u8> {
         .expect("the authority evidence proves the key");
     assert_eq!(facts.proven_ak, pk);
     assert_eq!(facts.network_id, b"dsm-testnet");
+
+    // Position 1: the faucet claim, every object as the claimant's software
+    // makes it, validated from the activation root.
+    let first_successor = successor_evidence(&fx.op, &ENTROPY);
+    let first_c_plus = c_dsm_plus(&fx.op);
+    let first_witness_bytes = fx.witness.encode().expect("encodable");
+    let first_witness_addr =
+        immutable_inner(TAG_DSM_ECONOMIC_TRANSITION_WITNESS_OBJ, &first_witness_bytes);
+    let first_manifest = EconomicAdmissionManifest::new(
+        authority_position,
+        first_witness_addr,
+        authority_evidence_addr(&authority),
+        AdmissionSubstrate::DsmSuccessor {
+            evidence_addr: successor_evidence_addr(&first_successor),
+        },
+        fx.witness.derived_provenance_index(),
+    )
+    .expect("a manifest");
+    let first_manifest_bytes = first_manifest.encode().expect("encodable");
+    let first_body = EconomicRootClaimBody::new(
+        g(),
+        *dev(),
+        1,
+        fx.post_root,
+        first_manifest.addr().expect("addressable"),
+        canonical_set_id(),
+        dsm::ccb::genesis::sigalg::SPHINCS_PLUS_SPX256F,
+        &pk,
+        atta(),
+    )
+    .expect("a claim body");
+    let first_claim = sign_economic_root_claim(&first_body, &sk).expect("sign");
+    let first_registered = RegisteredEconomicRoot::from_verified_single_root(
+        decode_registered_economic_claim(&first_claim)
+            .expect("decodes")
+            .single_root()
+            .expect("a single-root claim"),
+    );
+    assert_eq!(
+        decode_admission_manifest(&first_manifest_bytes).expect("decodes"),
+        first_manifest
+    );
+    let first = advance_validated(
+        &activate(EconomicActivationSnapshot::fresh()).expect("fresh"),
+        &first_registered,
+        &first_manifest,
+        &decode_transition_witness(&first_witness_bytes).expect("decodes"),
+        &accepted_over(&first_successor),
+        &ticket,
+        &g(),
+        dev(),
+        b"dsm-testnet",
+        &facts.proven_ak,
+    )
+    .expect("position 1 validates");
+    assert_eq!(first.root.economic_position(), 1);
+    assert_eq!(first.root.economic_root(), fx.post_root);
+    assert_eq!(first.funded.len(), 1);
+    // The reserve the release succeeds, and the state it installs.
+    let mut reserve = dsm::economic::native_reserve::ReserveLineage::from_genesis(&reserve_genesis())
+        .expect("R_0");
+    let reserve_root = reserve
+        .establish(&fx.envelope)
+        .expect("generation 1 succeeds R_0")
+        .state()
+        .root();
+
+    // Positions 2 and 3: transfers the trader signs, as a sender's software
+    // does, each validated from the state the one before it left.
     let mut tree = EconomicSmt::new();
     let key = bal(era, ERA_FAUCET_PAYOUT).leaf_key(&g(), dev());
     tree.insert(
@@ -2008,6 +2065,45 @@ fn debit_step_vector() -> Vec<u8> {
     put(&mut out, "position_prev", &1u64.to_be_bytes());
     put(&mut out, "root_prev", &fx.post_root);
     put(&mut out, "authority", &authority);
+    {
+        let mut put = |name: &str, bytes: &[u8]| put(&mut out, &format!("first_{name}"), bytes);
+        put("claim", &first_claim);
+        put("manifest", &first_manifest_bytes);
+        put("witness", &first_witness_bytes);
+        put("successor", &first_successor);
+        put("release", &fx.envelope);
+        put("root", &fx.post_root);
+        put("claim_ref", &first_registered.claim_ref());
+        put("claim_entry_digest", &dsm::storage_cell::entry_digest(&first_claim));
+        put(
+            "claim_sign_digest",
+            &first_body.signing_digest().expect("signable"),
+        );
+        put("manifest_addr", &first_manifest.addr().expect("addressable"));
+        put("witness_addr", &first_witness_addr);
+        put("successor_addr", &successor_evidence_addr(&first_successor));
+        put("operation", &fx.op.to_bytes());
+        put("operation_digest", &dsm_operation_digest(&fx.op.to_bytes()));
+        put("c_dsm_plus", &first_c_plus);
+        put("operation_id", &dsm_economic_operation_id(&g(), dev(), &first_c_plus));
+        put(
+            "substrate_sign_digest",
+            &substrate_signing_digest(
+                &g(),
+                dev(),
+                &first_c_plus,
+                &dsm_operation_digest(&fx.op.to_bytes()),
+            ),
+        );
+        put(
+            "release_addr",
+            &dsm::economic::native_reserve::release_evidence_addr(&fx.envelope),
+        );
+        put("reserve_id", reserve_genesis().reserve_id());
+        put("reserve_root_prev", &reserve_genesis().root());
+        put("reserve_root", &reserve_root);
+        put("amount", &ERA_FAUCET_PAYOUT.to_be_bytes());
+    }
 
     let mut previous = first.root;
     let mut balance = ERA_FAUCET_PAYOUT;
