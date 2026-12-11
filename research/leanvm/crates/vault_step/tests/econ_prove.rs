@@ -7,7 +7,7 @@ use lean_vm_core::cpu::{prove, verify};
 use std::collections::BTreeMap;
 use vault_step::econ::*;
 use vault_step::econ_program::*;
-use vault_step::reference::D32;
+use vault_step::reference::{D32, h};
 
 const VECTOR: &[u8] =
     include_bytes!("../../../../../dsm_client/deterministic_state_machine/dsm/tests/vectors/economic_debit_step.bin");
@@ -141,10 +141,55 @@ fn the_leaf_is_removed_exactly_when_the_balance_reaches_zero() {
         balance_leaf(&key, &step.witness.policy_commit, 0),
         &step.witness.siblings,
     );
+    // The witness the step names is this one: its bytes (one balance fewer) hashed, and the manifest naming it.
+    step.witness.operation_digest = step.successor.operation_digest;
+    renamed(&mut step);
     let (mut witness, public) = econ_hints(&step, q, &r);
     common::run(&p, &witness, public).expect("spending the whole balance proves");
     common::stream(&mut witness, "es_gone")[0] = vec![F128::from(0u128)];
     common::refused(&p, "nothing left and the leaf kept", &witness, public);
+}
+
+/// Names the step's witness by its bytes' address, and the manifest by its own.
+fn renamed(step: &mut DebitStep<'static>) {
+    step.witness.addr = h(TAG_TRANSITION_WITNESS, &[&witness_bytes(&step.witness)]);
+    let m = &mut step.manifest;
+    m.witness_addr = step.witness.addr;
+    m.addr = h(
+        TAG_ADMISSION_MANIFEST,
+        &[&manifest_bytes(&m.authority_position, &m.witness_addr, &m.authority_addr, &m.successor_addr)],
+    );
+}
+
+#[test]
+fn cores_witness_and_manifest_bytes_are_rebuilt() {
+    let f = fields();
+    let (step, _, _) = cores_step();
+    assert_eq!(witness_bytes(&step.witness), f["witness"]);
+    let m = &step.manifest;
+    assert_eq!(manifest_bytes(&m.authority_position, &m.witness_addr, &m.authority_addr, &m.successor_addr), f["manifest"]);
+}
+
+/// The step hashes the witness it uses: a manifest naming any other witness, by another address, is refused, though
+/// the step's roots, path and balances are Core's.
+#[test]
+fn the_witness_named_is_the_one_the_step_uses() {
+    lie("the manifest naming another witness", |s, _, _| {
+        s.manifest.witness_addr[0] ^= 1;
+        let m = &mut s.manifest;
+        m.addr = h(
+            TAG_ADMISSION_MANIFEST,
+            &[&manifest_bytes(&m.authority_position, &m.witness_addr, &m.authority_addr, &m.successor_addr)],
+        );
+    });
+    lie("a witness whose operation id is another", |s, _, _| {
+        s.witness.operation_id[0] ^= 1;
+        renamed(s);
+    });
+    lie("a witness whose operation digest is another", |s, _, _| {
+        s.witness.operation_digest[0] ^= 1;
+        renamed(s);
+    });
 }
 
 #[test]

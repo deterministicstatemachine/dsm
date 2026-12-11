@@ -27,6 +27,14 @@ ES_TAG_MANIFEST = ES_TAG_MANIFEST_PLACEHOLDER
 ES_TAG_SUBSTRATE = ES_TAG_SUBSTRATE_PLACEHOLDER
 ES_TAG_STATEMENT = ES_TAG_STATEMENT_PLACEHOLDER
 ES_TAG_ACTIVATION = ES_TAG_ACTIVATION_PLACEHOLDER
+ES_TAG_OPID = ES_TAG_OPID_PLACEHOLDER
+ES_TAG_WITNESS = ES_TAG_WITNESS_PLACEHOLDER
+# The transition witness's envelope (0x001D v2), and what follows its four digests up to the balance before: one
+# mutation (u32be), the mutation's envelope (0x001E v1), its shape (a balance mutation from a balance).
+ES_W_ENV = ES_W_ENV_PLACEHOLDER
+ES_W_MID = ES_W_MID_PLACEHOLDER
+# x^(-8t) for t < 8, entry t: a limb's bytes from t on, moved to its start.
+ES_XINV = ES_XINV_PLACEHOLDER
 # The economic register's activation root, the empty tree's, as a byte list.
 ES_EMPTY_ROOT = ES_EMPTY_ROOT_PLACEHOLDER
 # The native token's policy and its commitment, as byte lists.
@@ -45,6 +53,76 @@ ES_OP_CELLS = 3132
 ES_OP_WORDS = 3115
 
 # ---- body ----
+
+
+def es_byte_table():
+    # T[g^b] = b as a bit pattern, b < 256.
+    t = HeapBuf(256)
+    for b in unroll(0, 256):
+        t[GEN ** b] = b
+    return t
+
+
+@inline
+def es_half(tab, h, t: Const):
+    # The 16 bytes of the cell h, each hinted in the exponent and below 256, rebuilding it. Returned as two pieces:
+    # its first t bytes (t < 8) where they begin, and its last 16 - t bytes where they fall at the start of a cell
+    # (bytes t..8 at 0, bytes 8..8+t at 8-t, bytes 8+t..16 in the high limb at 0). Each limb's first t bytes (a, c)
+    # are its partial sums; the rest (b, d) is (h + a + Y c) x^(-8t): x^(8t) is in the 64-bit subfield, so it acts
+    # on each limb alone.
+    d = StackBuf(16)
+    hint_windows_exponent(d, h, 0, 8, 16, 0)
+    lo = 0
+    hi = 0
+    a = 0
+    c = 0
+    for k in unroll(0, 8):
+        dl = d[k]
+        dh = d[8 + k]
+        assert log(dl) < 256
+        assert log(dh) < 256
+        lo = lo + tab[dl] * GEN ** (8 * k)
+        hi = hi + tab[dh] * GEN ** (8 * k)
+        if const(k == t - 1):
+            a = lo
+            c = hi
+    assert lo + Y_TOWER * hi == h
+    r = (h + a + Y_TOWER * c) * ES_XINV[t] + c * GEN ** (8 * (8 - t))
+    return a, r
+
+
+def es_witness(wm, path, hb: Const):
+    # BLAKE3 of the transition witness's message (its tag, the zero byte, then its bytes): the first hb bytes as
+    # nibble patterns in wm (zero to the end of their last cell), then the 256 siblings from the path's 512 cells,
+    # then the credit count's four zero bytes. The siblings begin at byte hb % 16 of a cell, so each half's first
+    # 16 - hb % 16 bytes end a cell and the rest begin the next. hb + 8,196 bytes: 8 chunks, then hb + 4 bytes.
+    tab = es_byte_table()
+    oc = HeapBuf(532)
+    pa = HeapBuf(512)
+    pr = HeapBuf(512)
+    ch = HeapBuf(18)
+    ct = HeapBuf(9)
+    for c in unroll(0, 9):
+        ct[GEN ** c] = c
+    for i in unroll(0, hb // 16):
+        oc[GEN ** i] = es_cell(wm * GEN ** (32 * i))
+    for xi in mul_range(1, GEN ** 512):
+        a, r = es_half(tab, path[xi], 16 - hb % 16)
+        pa[xi] = a
+        pr[xi] = r
+    ob = oc * GEN ** (hb // 16)
+    ob[1] = es_cell(wm * GEN ** (32 * (hb // 16))) + Y_TOWER * GEN ** (8 * (hb % 16 - 8)) * pa[1]
+    for xi in mul_range(1, GEN ** 511):
+        ob[xi * GEN] = pr[xi] + Y_TOWER * GEN ** (8 * (hb % 16 - 8)) * pa[xi * GEN]
+    ob[GEN ** 512] = pr[GEN ** 511]
+    for i in unroll(hb // 16 + 513, 532):
+        oc[GEN ** i] = 0
+    for cg in mul_range(1, GEN ** 8):
+        es_op_chunk(oc, cg, GEN ** 16, 64, ct, ch)
+    es_op_chunk(oc, GEN ** 8, GEN ** ((hb + 67) // 64), const(hb + 4 - 64 * ((hb + 3) // 64)), ct, ch)
+    a8 = es_subtree(ch, 0, 3)
+    w = es_parent(a8[0], a8[1], ch[GEN ** 16], ch[GEN ** 17], 1)
+    return w
 
 def es_value(nib):
     # The next 32-byte value of the stream `es_value`: its two cells, then its nibbles.
@@ -429,6 +507,69 @@ def es_debit(out):
     rn0 = q[GEN ** 512]
     rn1 = q[GEN ** 513]
     rnp, rnd = value_nibbles(rn0, rn1, nib)
+
+    # ---- the transition witness: its bytes hashed to the address the step names ----
+    # The operation id: H(DSM/economic-operation-id/dsm/v2 ‖ G ‖ DevID ‖ C).
+    im = HeapBuf(258)
+    for i in unroll(0, 32):
+        im[GEN ** (2 * i)] = const(ES_TAG_OPID[i] % 16)
+        im[GEN ** (2 * i + 1)] = const(ES_TAG_OPID[i] // 16)
+    im[GEN ** 64] = 0
+    im[GEN ** 65] = 0
+    put_value(im, 33, gp)
+    put_value(im, 65, dvp)
+    put_value(im, 97, cpp)
+    oid = es_hash(im, 129)
+    oip, oidd = value_nibbles(oid[0], oid[1], nib)
+    # Its first bytes: the tag, the envelope, the roots before and after, the operation id and digest, one balance
+    # mutation from the native token's balance before; then the balance after unless the leaf is removed.
+    wm = HeapBuf(544)
+    for i in unroll(0, 34):
+        wm[GEN ** (2 * i)] = const(ES_TAG_WITNESS[i] % 16)
+        wm[GEN ** (2 * i + 1)] = const(ES_TAG_WITNESS[i] // 16)
+    wm[GEN ** 68] = 0
+    wm[GEN ** 69] = 0
+    for i in unroll(0, 4):
+        wm[GEN ** (70 + 2 * i)] = const(ES_W_ENV[i] % 16)
+        wm[GEN ** (71 + 2 * i)] = const(ES_W_ENV[i] // 16)
+    put_value(wm, 39, rpp)
+    put_value(wm, 71, rnp)
+    put_value(wm, 103, oip)
+    put_value(wm, 135, odp)
+    for i in unroll(0, 9):
+        wm[GEN ** (334 + 2 * i)] = const(ES_W_MID[i] % 16)
+        wm[GEN ** (335 + 2 * i)] = const(ES_W_MID[i] // 16)
+    for i in unroll(0, 4):
+        wm[GEN ** (352 + 2 * i)] = const(ES_ENV_BALANCE[i] % 16)
+        wm[GEN ** (353 + 2 * i)] = const(ES_ENV_BALANCE[i] // 16)
+    for i in unroll(0, 32):
+        wm[GEN ** (360 + 2 * i)] = const(ES_COMMIT[i] % 16)
+        wm[GEN ** (361 + 2 * i)] = const(ES_COMMIT[i] // 16)
+    put_u64_be(wm, 212, before, nib)
+    wh = HeapBuf(2)
+    if gone == 1:
+        for i in unroll(440, 448):
+            wm[GEN ** i] = 0
+        wg = es_witness(wm, path, 221)
+        wh[1] = wg[0]
+        wh[GEN] = wg[1]
+    else:
+        wm[GEN ** 440] = 1
+        wm[GEN ** 441] = 0
+        for i in unroll(0, 4):
+            wm[GEN ** (442 + 2 * i)] = const(ES_ENV_BALANCE[i] % 16)
+            wm[GEN ** (443 + 2 * i)] = const(ES_ENV_BALANCE[i] // 16)
+        for i in unroll(0, 32):
+            wm[GEN ** (450 + 2 * i)] = const(ES_COMMIT[i] % 16)
+            wm[GEN ** (451 + 2 * i)] = const(ES_COMMIT[i] // 16)
+        put_u64_be(wm, 257, after, nib)
+        for i in unroll(530, 544):
+            wm[GEN ** i] = 0
+        wk = es_witness(wm, path, 265)
+        wh[1] = wk[0]
+        wh[GEN] = wk[1]
+    assert wh[1] == wa0
+    assert wh[GEN] == wa1
 
     # ---- the manifest's address: the authority position, the witness, the authority evidence, the successor ----
     mm = HeapBuf(346)

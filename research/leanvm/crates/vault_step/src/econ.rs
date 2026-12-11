@@ -275,6 +275,13 @@ pub fn manifest(bytes: &[u8]) -> Checked<Manifest> {
     })
 }
 
+/// A manifest's bytes, as `manifest` decodes them: what a test that changes an address rebuilds.
+pub fn manifest_bytes(authority_position: &D32, witness_addr: &D32, authority_addr: &D32, successor_addr: &D32) -> Vec<u8> {
+    let mut b = [CLASS_MANIFEST.to_be_bytes(), 1u16.to_be_bytes()].concat();
+    b.extend([&authority_position[..], witness_addr, authority_addr, &[1], successor_addr, &[0], &[0; 4]].concat());
+    b
+}
+
 // ── economic/witness.rs, economic/mutation.rs, economic/state.rs ────────────
 
 /// `EconomicTransitionWitness` of one balance mutation: the asset, the amount before, the amount after (zero when
@@ -334,6 +341,24 @@ pub fn witness(bytes: &[u8]) -> Checked<Witness> {
         siblings,
         addr: h(TAG_TRANSITION_WITNESS, &[bytes]),
     })
+}
+
+/// A witness's bytes, as `witness` decodes them.
+pub fn witness_bytes(w: &Witness) -> Vec<u8> {
+    let balance = |amount: u64| [&CLASS_BALANCE.to_be_bytes()[..], &1u16.to_be_bytes(), &w.policy_commit, &amount.to_be_bytes()].concat();
+    let mut b = [CLASS_WITNESS.to_be_bytes(), 2u16.to_be_bytes()].concat();
+    b.extend([&w.root_prev[..], &w.root, &w.operation_id, &w.operation_digest, &1u32.to_be_bytes()].concat());
+    b.extend([&CLASS_MUTATION.to_be_bytes()[..], &1u16.to_be_bytes(), &[1]].concat());
+    b.extend(balance(w.before));
+    if w.after == 0 {
+        b.push(0);
+    } else {
+        b.push(1);
+        b.extend(balance(w.after));
+    }
+    w.siblings.iter().for_each(|s| b.extend(s));
+    b.extend(0u32.to_be_bytes());
+    b
 }
 
 /// `keys::balance_key`.

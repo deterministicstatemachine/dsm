@@ -8,10 +8,10 @@
 //! authority_position ‖ authority_addr ‖ witness_addr ‖ to_device ‖ to_genesis ‖ u64_be(amount))`.
 
 use crate::econ::{
-    DebitStep, ERA_POLICY, TAG_ACTIVATION, TAG_ADMISSION_MANIFEST, TAG_BALANCE_KEY, TAG_LEAF_STATE,
-    TAG_OPERATION_DIGEST, TAG_SUBSTRATE_SIGN,
+    CLASS_MUTATION, CLASS_WITNESS, DebitStep, ERA_POLICY, TAG_ACTIVATION, TAG_ADMISSION_MANIFEST, TAG_BALANCE_KEY,
+    TAG_LEAF_STATE, TAG_OPERATION_DIGEST, TAG_OPERATION_ID, TAG_SUBSTRATE_SIGN, TAG_TRANSITION_WITNESS,
 };
-use crate::program::{byte_list, cells, digits_u128, gp, placeholders};
+use crate::program::{byte_list, cells, digits_u128, gp, literal, placeholders};
 use crate::reference::{D32, h};
 use isa::Program;
 use primitives::field::F128;
@@ -57,8 +57,13 @@ fn layout_holds() {
         (TAG_SUBSTRATE_SIGN, 30),
         (TAG_DEBIT_STATEMENT, 31),
         (TAG_ACTIVATION, 32),
+        (TAG_OPERATION_ID, 32),
+        (TAG_TRANSITION_WITNESS, 34),
     ] {
         assert_eq!(tag.len(), len, "{}", String::from_utf8_lossy(tag));
+    }
+    for t in 0..8 {
+        assert_eq!(gp(8 * t).inv() * gp(8 * t), F128::from(1u128), "x^(-8t) is x^(8t)'s inverse");
     }
 }
 
@@ -75,6 +80,17 @@ pub fn econ_placeholders() -> BTreeMap<String, String> {
         ("ES_TAG_ACTIVATION_PLACEHOLDER", byte_list(TAG_ACTIVATION)),
         ("ES_EMPTY_ROOT_PLACEHOLDER", byte_list(&crate::econ::empty_root())),
         ("ES_POLICY_PLACEHOLDER", byte_list(&ERA_POLICY)),
+        ("ES_TAG_OPID_PLACEHOLDER", byte_list(TAG_OPERATION_ID)),
+        (
+            "ES_XINV_PLACEHOLDER",
+            format!("[{}]", (0..8).map(|t| literal(gp(8 * t).inv())).collect::<Vec<_>>().join(", ")),
+        ),
+        ("ES_TAG_WITNESS_PLACEHOLDER", byte_list(TAG_TRANSITION_WITNESS)),
+        ("ES_W_ENV_PLACEHOLDER", byte_list(&[CLASS_WITNESS.to_be_bytes(), 2u16.to_be_bytes()].concat())),
+        (
+            "ES_W_MID_PLACEHOLDER",
+            byte_list(&[&1u32.to_be_bytes()[..], &CLASS_MUTATION.to_be_bytes(), &1u16.to_be_bytes(), &[1]].concat()),
+        ),
         (
             "ES_COMMIT_PLACEHOLDER",
             byte_list(&h(crate::econ::TAG_POLICY, &[&ERA_POLICY])),
