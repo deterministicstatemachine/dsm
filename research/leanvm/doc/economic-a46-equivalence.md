@@ -111,3 +111,65 @@ is a change to Core.
 - **Refused by the merge:** a claim of another position, and a claim naming another root, manifest, position,
   network, device or genesis.
 - **Refused by the discharge:** a list missing facts, extra, reordered, or with a fact substituted.
+
+## 6. Positions 2 and 489 on the A16 (2026-12-11)
+
+**The register.** Core's own:
+- Its debit-vector builder, run with `DSM_REGISTER_POSITIONS=489`, gives the faucet claim at 1, the two pinned
+  transfers at 2 and 3, and a transfer of 1 at each position from 4 to 489.
+- Every step passed `advance_validated`. The pinned vectors are unchanged (asserted).
+
+**The chain.** On the Mac, `measure_register chain` proved K_1 and then K_2 … K_488: 487 transfers in 508 s.
+
+**Inputs on the phone.** For position q the phone holds only three things:
+- the parent carry `k{q−1}.node`;
+- position q's own step, in `step{q}.in`;
+- position q's cell, in `cells{q}.in`.
+
+Nothing of any earlier position is on the phone.
+
+**How it was run.** RFGYB0PQ8XK (SM-A165M, 8 cores, 3.7 GB):
+- build: `target-cpu=cortex-a76`, 8 threads;
+- each stage in its own process, so its peak memory is its own;
+- two runs a stage; both are given.
+
+| | position 2 | position 489 |
+|---|---|---|
+| step (verifies the parent carry) | 418,609 cycles, 2.96 / 3.23 s, 816 MB | 418,594 cycles, 3.45 / 3.49 s, 816 MB |
+| merge (after registration) | 340,622 cycles, 2.71 / 2.71 s, 664 MB | 340,618 cycles, 2.88 / 2.94 s, 665 MB |
+| facts (two device signatures, successor evidence) | 1,106,524 cycles, 17.9 / 16.1 s, 1,946 / 1,969 MB | 1,106,342 cycles, 16.4 / 16.6 s, 1,968 / 1,969 MB |
+| discharge | 500,557 cycles, 3.34 / 3.56 s, 827 MB | 500,548 cycles, 3.69 / 3.58 s, 827 MB |
+| head proof size | 286,112 B | 286,048 B |
+| a node's verification | 63–93 ms | 64–90 ms |
+| **receiver: `accept_head`** (verify the head, read its cell) | **90.3–90.9 ms** (first of five 90.5), 299 MB | **90.6–91.5 ms** (first of five 94.7), 298 MB |
+| receiver's storage reads | one cell, q2: the leader's opening and two later seats'. No other position | one cell, q489: the same. No other position |
+| payer's storage reads | none: the parent carry and its own step | none: the same |
+
+- **Cycles.** The step's cycles differ by 15 between the two positions. The two transfers' own bytes differ: the
+  amount (0x0A0B against 1) and the nonce. No input depends on the position's history.
+- **Second phone.** Position 2 on RF8Y90PX5GN gave the same figures within 5%: step 3.0–3.3 s, merge 2.7 s, facts
+  17.5 s at 1.9 GB, discharge 3.7 s, receiver 90 ms.
+
+**Against A46's gates**
+
+| Gate | Result |
+|---|---|
+| Head verification the same at 2 and 489 | **Met.** 90.3–90.9 ms against 90.6–91.5 ms, with one cell's reads each and no earlier position read. It is a fixed program over a fixed-size statement, with one proof and one cell |
+| A payment's proofs ≤ 4 s | **Missed by the facts node:** 16–18 s. The step, merge and discharge are each within 4 s. In sequence the four proofs take 25–27 s, of which the merge waits for registration |
+| A16 ≤ 1 GB | **Missed by the facts node:** 1.95–1.97 GB. The others are 664–827 MB |
+
+**The faucet issuance, apart.**
+- Mac: position 1's ten proofs in 4.3 s. The release leaf, at 2,844,217 cycles, is 0.93 s of that, and the process
+  peaks at 6.0 GB.
+- A16 (RF8Y90PX5GN): the first five proofs were measured:
+
+  | Faucet proof | A16 |
+  |---|---|
+  | step | 8.0 s (first in process, with setup) |
+  | merge | 2.5 s |
+  | authority leaf | 1.3 s |
+  | authority signatures | 6.0 s |
+  | device signatures and successor | 4.0 s |
+
+  Then the phone left the network and came back without ADB, which fits a reboot. The release leaf is the likely
+  cause. **Not completed on the A16, and not run again on a phone.**
