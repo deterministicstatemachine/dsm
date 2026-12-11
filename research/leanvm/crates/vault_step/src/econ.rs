@@ -943,3 +943,568 @@ pub fn vector_steps<'a>(fields: &std::collections::BTreeMap<&str, &'a [u8]>) -> 
     };
     Some([first, next])
 }
+
+// ── Position 1: the faucet claim from the activation root ───────────────────
+//
+// `advance_validated` from `activate(EconomicActivationSnapshot::fresh())` on a `FaucetClaim`, with
+// `verify_operation_write_set`'s faucet arm (`write_set.rs` 506, 1464-1487) and `verify_credit_source`'s native
+// reserve arm (`provenance.rs` 1190-1302), on the bytes of the vector's `first_*` fields. What this port does not
+// check, because Core decides it by reading storage and a proof states it once elsewhere: that the release is the
+// one established at the reserve's cell (`native_reserve_release`, provenance.rs 1210). It covers generation 1,
+// whose parent is the reserve's genesis `R_0`: a later generation's parent is the reserve's own carry, with no
+// reference here.
+
+pub const TAG_RESERVE_ID: &[u8] = b"DSM/native-reserve-id/v1";
+pub const TAG_RESERVE_GENESIS_STEP: &[u8] = b"DSM/native-reserve-genesis-step/v1";
+pub const TAG_RESERVE_STATE: &[u8] = b"DSM/native-reserve-state/v2";
+pub const TAG_RELEASE_SIGN: &[u8] = b"DSM/native-reserve-release-sign/v1";
+pub const TAG_RELEASE: &[u8] = b"DSM/native-reserve-release/v1";
+pub const TAG_STORAGE_OBJECT: &[u8] = b"DSM/storage-object";
+pub const TAG_DIRECTORY_ENTRY: &[u8] = b"DSM/device-directory-entry/v1";
+/// `ERA_FAUCET_PAYOUT`: what one faucet claim releases.
+pub const ERA_FAUCET_PAYOUT: u64 = 10_000;
+/// ERA's committed genesis supply (`era_policy().genesis_supply`), the reserve's at `R_0`.
+pub const RESERVE_GENESIS_SUPPLY: u64 = 8_000_000_000_000;
+pub const OP_FAUCET_CLAIM: u8 = 31;
+/// `CreditSource::NativeReserveRelease`'s envelope.
+pub const CLASS_RESERVE_RELEASE_SOURCE: u16 = 0x005D;
+/// `directory.rs`: the Kyber key's length; the AK's, the first-inbox lock's and the cell lock's are 64.
+pub const KYBER_KEY_BYTES: usize = 1184;
+pub const LOCK_KEY_BYTES: usize = 64;
+const MAX_DIRECTORY_ENTRY_BYTES: usize = 262_144;
+
+/// `immutable_addr`: `H(DSM/storage-object ‖ 0 ‖ N ‖ H(N ‖ 0 ‖ P))`.
+pub fn immutable_addr(namespace: &[u8], payload: &[u8]) -> D32 {
+    h(TAG_STORAGE_OBJECT, &[namespace, &h(namespace, &[payload])])
+}
+
+/// `era_reserve_id`: the network's one reserve.
+pub fn era_reserve_id(network: &[u8]) -> D32 {
+    h(TAG_RESERVE_ID, &[network, &h(TAG_POLICY, &[&ERA_POLICY])])
+}
+
+/// `NativeReserveState`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReserveState {
+    pub reserve_id: D32,
+    pub policy_commit: D32,
+    pub remaining: u64,
+    pub generation: u64,
+    pub storage_set_id: D32,
+    pub predecessor: D32,
+}
+
+impl ReserveState {
+    /// `NativeReserveState::genesis`: `R_0` of the network's reserve under its pinned set.
+    pub fn genesis(network: &[u8], storage_set_id: &D32) -> Self {
+        let reserve_id = era_reserve_id(network);
+        Self {
+            reserve_id,
+            policy_commit: h(TAG_POLICY, &[&ERA_POLICY]),
+            remaining: RESERVE_GENESIS_SUPPLY,
+            generation: 0,
+            storage_set_id: *storage_set_id,
+            predecessor: h(TAG_RESERVE_GENESIS_STEP, &[&reserve_id]),
+        }
+    }
+    /// `NativeReserveState::root`.
+    pub fn root(&self) -> D32 {
+        h(
+            TAG_RESERVE_STATE,
+            &[
+                &self.reserve_id,
+                &self.policy_commit,
+                &self.remaining.to_be_bytes(),
+                &self.generation.to_be_bytes(),
+                &self.storage_set_id,
+                &self.predecessor,
+            ],
+        )
+    }
+}
+
+/// A protobuf field as `prost` writes it: a length-delimited value or a varint.
+enum Pb<'a> {
+    Bytes(&'a [u8]),
+    Int(u64),
+}
+
+fn varint(bytes: &[u8], what: &'static str) -> Checked<(u64, usize)> {
+    let mut value = 0u64;
+    for (i, &byte) in bytes.iter().enumerate().take(10) {
+        value |= u64::from(byte & 0x7F) << (7 * i);
+        if byte & 0x80 == 0 {
+            // Minimal: a varint of more than one byte ends in a nonzero byte.
+            require(byte != 0 || i == 0, what)?;
+            return Ok((value, i + 1));
+        }
+    }
+    Err(Refused(what))
+}
+
+/// The fields of a proto3 message as `prost` writes it: ascending numbers below 16, each once, minimal varints, and
+/// no field at its default (an empty value or a zero). Core decodes and re-encodes a release and a directory entry
+/// and refuses bytes that differ, so every message it accepts is in this form; absent fields are their defaults.
+fn proto3<'a>(mut bytes: &'a [u8], ints: &[u8], highest: u8, what: &'static str) -> Checked<Vec<(u8, Pb<'a>)>> {
+    let mut fields: Vec<(u8, Pb<'a>)> = Vec::new();
+    while !bytes.is_empty() {
+        let (tag, n) = varint(bytes, what)?;
+        let number = u8::try_from(tag >> 3).map_err(|_| Refused(what))?;
+        require(number != 0 && number <= highest, what)?;
+        require(fields.last().is_none_or(|(last, _)| number > *last), what)?;
+        bytes = &bytes[n..];
+        let int = ints.contains(&number);
+        require(tag & 7 == if int { 0 } else { 2 }, what)?;
+        let (value, n) = varint(bytes, what)?;
+        if int {
+            require(value != 0, what)?;
+            fields.push((number, Pb::Int(value)));
+            bytes = &bytes[n..];
+        } else {
+            let length = usize::try_from(value).map_err(|_| Refused(what))?;
+            let (v, rest) = bytes[n..].split_at_checked(length).ok_or(Refused(what))?;
+            require(!v.is_empty(), what)?;
+            fields.push((number, Pb::Bytes(v)));
+            bytes = rest;
+        }
+    }
+    Ok(fields)
+}
+
+/// A `bytes` field: absent is proto3's default, the empty value.
+fn pb_bytes<'a>(fields: &[(u8, Pb<'a>)], number: u8) -> &'a [u8] {
+    for (n, v) in fields {
+        if let (true, Pb::Bytes(b)) = (*n == number, v) {
+            return b;
+        }
+    }
+    &[]
+}
+
+/// A varint field: absent is proto3's default, zero.
+fn pb_int(fields: &[(u8, Pb<'_>)], number: u8) -> u64 {
+    for (n, v) in fields {
+        if let (true, Pb::Int(i)) = (*n == number, v) {
+            return *i;
+        }
+    }
+    0
+}
+
+/// `DirectoryEntry` as `claimant_entitled` reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub genesis: D32,
+    pub device: D32,
+    pub key: [u8; spx::PK_BYTES],
+    pub att_a: D32,
+    pub counter: u64,
+    pub authority_position: D32,
+    /// `signing_digest`: what the AK signs.
+    pub sign_digest: D32,
+}
+
+/// `NativeReserveReleaseBody`, a faucet claimant's, with what `decode_and_verify_release` derives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Release {
+    pub reserve_id: D32,
+    pub parent_root: D32,
+    pub generation: u64,
+    pub amount: u64,
+    pub recipient_genesis: D32,
+    pub recipient_device: D32,
+    pub recipient_position: u64,
+    pub recipient_operation_digest: D32,
+    pub storage_set_id: D32,
+    pub claimant_key: [u8; spx::PK_BYTES],
+    pub claimant_att_a: D32,
+    pub entry: Entry,
+    /// `signing_digest`: what the claimant signs.
+    pub sign_digest: D32,
+    /// `release_evidence_addr`.
+    pub addr: D32,
+}
+
+/// The release's parts a proof rests on beyond its fields: the entry's authority evidence, the entry's signature and
+/// the release's.
+pub struct ReleaseParts<'a> {
+    pub entry_evidence: &'a [u8],
+    pub entry_signature: &'a [u8],
+    pub signature: &'a [u8],
+}
+
+/// `decode_and_verify_release` without its signature check, and `DirectoryEntry::decode` of the claimant's entry.
+pub fn release(envelope: &[u8]) -> Checked<(Release, ReleaseParts<'_>)> {
+    const WHAT: &str = "native reserve release malformed";
+    let env = proto3(envelope, &[], 2, WHAT)?;
+    let (body, signature) = (pb_bytes(&env, 1), pb_bytes(&env, 2));
+    require(!body.is_empty(), WHAT)?;
+    require(!signature.is_empty() && signature.len() <= MAX_KEY_OR_SIG_BYTES, WHAT)?;
+    let b = proto3(body, &[3, 4, 7], 10, WHAT)?;
+    // The source, a oneof whose one member is the faucet claimant (field 10).
+    let claimant = proto3(pb_bytes(&b, 10), &[], 3, WHAT)?;
+    let key = pb_bytes(&claimant, 1);
+    let entry_bytes = pb_bytes(&claimant, 3);
+    require(!key.is_empty() && key.len() <= MAX_KEY_OR_SIG_BYTES, WHAT)?;
+    require(!entry_bytes.is_empty() && entry_bytes.len() <= MAX_DIRECTORY_ENTRY_BYTES, WHAT)?;
+    let claimant_key: [u8; spx::PK_BYTES] =
+        key.try_into().map_err(|_| Refused("a claimant key of another length has no reference here"))?;
+
+    // The claimant's directory entry (`DirectoryEntry::decode`): its fields as `claimant_entitled` reads them.
+    const ENTRY: &str = "the release's claimant directory entry is malformed";
+    let e = proto3(entry_bytes, &[], 2, ENTRY)?;
+    let (entry_body, entry_signature) = (pb_bytes(&e, 1), pb_bytes(&e, 2));
+    let eb = proto3(entry_body, &[6], 10, ENTRY)?;
+    let entry = Entry {
+        genesis: d32(pb_bytes(&eb, 1), ENTRY)?,
+        device: d32(pb_bytes(&eb, 2), ENTRY)?,
+        key: pb_bytes(&eb, 3).try_into().map_err(|_| Refused("carries a key of the wrong length"))?,
+        att_a: d32(pb_bytes(&eb, 4), ENTRY)?,
+        counter: pb_int(&eb, 6),
+        authority_position: d32(pb_bytes(&eb, 7), ENTRY)?,
+        sign_digest: h(TAG_DIRECTORY_ENTRY, &[entry_body]),
+    };
+    // `DirectoryEntry::verify`'s lengths, and its three keys distinct.
+    let (kyber, inbox, lock) = (pb_bytes(&eb, 5), pb_bytes(&eb, 9), pb_bytes(&eb, 10));
+    require(
+        kyber.len() == KYBER_KEY_BYTES
+            && inbox.len() == LOCK_KEY_BYTES
+            && lock.len() == LOCK_KEY_BYTES
+            && inbox != entry.key
+            && lock != entry.key
+            && lock != inbox,
+        "carries a key of the wrong length",
+    )?;
+    let parts = ReleaseParts {
+        entry_evidence: pb_bytes(&eb, 8),
+        entry_signature,
+        signature,
+    };
+    let release = Release {
+        reserve_id: d32(pb_bytes(&b, 1), WHAT)?,
+        parent_root: d32(pb_bytes(&b, 2), WHAT)?,
+        generation: pb_int(&b, 3),
+        amount: pb_int(&b, 4),
+        recipient_genesis: d32(pb_bytes(&b, 5), WHAT)?,
+        recipient_device: d32(pb_bytes(&b, 6), WHAT)?,
+        recipient_position: pb_int(&b, 7),
+        recipient_operation_digest: d32(pb_bytes(&b, 8), WHAT)?,
+        storage_set_id: d32(pb_bytes(&b, 9), WHAT)?,
+        claimant_key,
+        claimant_att_a: d32(pb_bytes(&claimant, 2), WHAT)?,
+        entry,
+        sign_digest: h(TAG_RELEASE_SIGN, &[body]),
+        addr: immutable_addr(TAG_RELEASE, envelope),
+    };
+    Ok((release, parts))
+}
+
+/// `release_constructible` from `parent`, the claimant's entitlement (`claimant_entitled`) but the entry's evidence
+/// and signature, which the caller owes: the state the release installs.
+pub fn release_succeeds(parent: &ReserveState, r: &Release) -> Checked<ReserveState> {
+    require(r.reserve_id == parent.reserve_id, "release names another reserve")?;
+    require(r.parent_root == parent.root(), "release does not succeed this reserve state")?;
+    require(
+        r.generation == parent.generation.wrapping_add(1) && r.generation != 0,
+        "release generation is not the parent's successor",
+    )?;
+    require(r.storage_set_id == parent.storage_set_id, "release names a foreign storage set")?;
+    require(r.amount != 0, "release of zero")?;
+    require(r.amount <= parent.remaining, "release exceeds what remains")?;
+    require(
+        h(TAG_DEVID, &[&r.claimant_key, &r.claimant_att_a]) == r.recipient_device,
+        "release signed by a key that is not the recipient device's",
+    )?;
+    let e = &r.entry;
+    require(
+        e.genesis == r.recipient_genesis
+            && e.device == r.recipient_device
+            && e.key == r.claimant_key
+            && e.att_a == r.claimant_att_a,
+        "the claimant's entry does not name the release's recipient and key",
+    )?;
+    require(h(TAG_DEVID, &[&e.key, &e.att_a]) == e.device, "names an AK its device id does not commit")?;
+    require(r.amount == ERA_FAUCET_PAYOUT, "release of another amount than the faucet's")?;
+    Ok(ReserveState {
+        remaining: parent.remaining - r.amount,
+        generation: r.generation,
+        predecessor: r.addr,
+        ..*parent
+    })
+}
+
+/// `CreditSource::NativeReserveRelease`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReleaseSource {
+    pub credit_mutation_index: u32,
+    pub reserve_id: D32,
+    pub generation: u64,
+    pub release_addr: D32,
+}
+
+/// `EconomicTransitionWitness` of a faucet claim: one balance credited from absent, funded by one release.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FaucetWitness {
+    pub root_prev: D32,
+    pub root: D32,
+    pub operation_id: D32,
+    pub operation_digest: D32,
+    pub policy_commit: D32,
+    pub amount: u64,
+    pub siblings: Vec<D32>,
+    pub source: ReleaseSource,
+    pub addr: D32,
+}
+
+/// `decode_transition_witness` for a faucet claim's write set (`verify_operation_write_set`, write_set.rs 1464-1487):
+/// one mutation, a balance from absent, and one reserve-release source funding it.
+pub fn faucet_witness(bytes: &[u8]) -> Checked<FaucetWitness> {
+    const WHAT: &str = "the witness does not decode";
+    let mut c = Cursor::new(bytes, WHAT);
+    c.envelope(CLASS_WITNESS, 2)?;
+    let (root_prev, root, operation_id, operation_digest) = (c.digest()?, c.digest()?, c.digest()?, c.digest()?);
+    require(c.u32()? == 1, "a faucet claim is exactly one balance credit")?;
+    c.envelope(CLASS_MUTATION, 1)?;
+    require(c.u8()? == 0, "a faucet claim's credit is from an absent leaf here")?;
+    require(c.u8()? == 1, WHAT)?;
+    let (policy_commit, amount) = balance(&mut c)?;
+    let siblings = (0..HEIGHT).map(|_| c.digest()).collect::<Checked<Vec<D32>>>()?;
+    require(c.u32()? == 1, "exactly one credit source")?;
+    c.envelope(CLASS_RESERVE_RELEASE_SOURCE, 1)?;
+    let source = ReleaseSource {
+        credit_mutation_index: c.u32()?,
+        reserve_id: c.digest()?,
+        generation: c.u64()?,
+        release_addr: c.digest()?,
+    };
+    c.end()?;
+    Ok(FaucetWitness {
+        root_prev,
+        root,
+        operation_id,
+        operation_digest,
+        policy_commit,
+        amount,
+        siblings,
+        source,
+        addr: h(TAG_TRANSITION_WITNESS, &[bytes]),
+    })
+}
+
+/// `decode_admission_manifest` for a manifest whose provenance index names one release: what a faucet claim's names.
+pub fn faucet_manifest(bytes: &[u8]) -> Checked<(Manifest, D32)> {
+    let mut c = Cursor::new(bytes, "the manifest does not decode");
+    c.envelope(CLASS_MANIFEST, 1)?;
+    let (authority_position, witness_addr, authority_addr) = (c.digest()?, c.digest()?, c.digest()?);
+    require(c.u8()? == 1, "SubstrateKindMismatch")?;
+    let successor_addr = c.digest()?;
+    require(c.u8()? == 0, "the manifest names two substrates")?;
+    require(c.u32()? == 1, "ManifestProvenanceIndexMismatch")?;
+    let indexed = c.digest()?;
+    c.end()?;
+    let m = Manifest {
+        authority_position,
+        witness_addr,
+        authority_addr,
+        successor_addr,
+        addr: h(TAG_ADMISSION_MANIFEST, &[bytes]),
+    };
+    Ok((m, indexed))
+}
+
+/// The faucet claim the successor evidence carries, and what `verify_dsm_successor_evidence` derives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FaucetSuccessor {
+    pub reserve_id: D32,
+    pub generation: u64,
+    pub operation_digest: D32,
+    pub c_dsm_plus: D32,
+    pub sign_digest: D32,
+    pub addr: D32,
+}
+
+/// `verify_dsm_successor_evidence` over a faucet claim, without its signature check (owed).
+pub fn faucet_successor<'a>(evidence: &'a [u8], genesis: &D32, device: &D32) -> Checked<(FaucetSuccessor, &'a [u8])> {
+    const WHAT: &str = "the successor evidence does not decode";
+    let fields = proto_fields(evidence, &[], WHAT)?;
+    known(&fields, 8, WHAT)?;
+    let rel_key = d32(proto_bytes(&fields, 1, WHAT)?, WHAT)?;
+    let embedded_parent = d32(proto_bytes(&fields, 2, WHAT)?, WHAT)?;
+    let counterparty = d32(proto_bytes(&fields, 3, WHAT)?, WHAT)?;
+    let operation = proto_bytes(&fields, 4, WHAT)?;
+    let entropy = proto_bytes(&fields, 5, WHAT)?;
+    require(fields.iter().all(|(n, _)| *n != 6), "an encapsulated part has no reference here")?;
+    let c_dsm_plus = d32(proto_bytes(&fields, 7, WHAT)?, WHAT)?;
+    let signature = proto_bytes(&fields, 8, WHAT)?;
+    require(entropy.len() <= 65_535, WHAT)?;
+    let length = |bytes: &[u8]| (bytes.len() as u32).to_le_bytes();
+    let tip = h(
+        TAG_CHAIN_TIP,
+        &[&rel_key, &embedded_parent, &counterparty, &length(operation), operation, &length(entropy), entropy, &[0]],
+    );
+    require(tip == c_dsm_plus, "CommitmentMismatch")?;
+    let mut c = Cursor::new(operation, "the operation does not decode as a faucet claim");
+    require(c.u8()? == OP_FAUCET_CLAIM, "the operation is not a faucet claim")?;
+    let reserve_id = d32(c.bytes_le()?, c.what)?;
+    let generation = u64::from_le_bytes(c.array()?);
+    c.end()?;
+    let operation_digest = h(TAG_OPERATION_DIGEST, &[operation]);
+    Ok((
+        FaucetSuccessor {
+            reserve_id,
+            generation,
+            operation_digest,
+            c_dsm_plus,
+            sign_digest: substrate_sign_digest(genesis, device, &c_dsm_plus, &operation_digest),
+            addr: h(TAG_SUCCESSOR_EVIDENCE, &[evidence]),
+        },
+        signature,
+    ))
+}
+
+/// A faucet claim at position 1 every check but its signatures and the release's finality holds of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FaucetStep<'a> {
+    pub claim: Claim,
+    pub manifest: Manifest,
+    pub witness: FaucetWitness,
+    pub successor: FaucetSuccessor,
+    pub authority: Authority,
+    pub release: Release,
+    /// The reserve state the release installs.
+    pub reserve: ReserveState,
+    /// The entry's authority evidence, when it is not the manifest's: proven on its own, its two signatures owed.
+    pub entry_authority: Option<Authority>,
+    /// Owed, in Core's order: the claim's, the delegation's, the transition's, the successor's, the release's, the
+    /// entry's, then the entry authority's two when it is its own.
+    pub owed: Vec<Signed<'a>>,
+}
+
+/// Every check of a peer on a faucet claim at position 1 but its signatures and the release's finality: the
+/// activation root, `advance_validated`, the faucet write set and the reserve release's provenance.
+pub fn faucet_step_unsigned<'a>(i: &StepInputs<'a>, release_bytes: &'a [u8]) -> Checked<FaucetStep<'a>> {
+    require(i.position_prev == 0 && i.root_prev == empty_root(), "not the activation state")?;
+    let (claim, claim_signature) = claim(i.claim)?;
+    let (manifest, indexed) = faucet_manifest(i.manifest)?;
+    require(manifest.addr == claim.manifest_addr, "ManifestAddrMismatch")?;
+    let (authority, [delegation_signature, transition_signature]) =
+        authority(i.authority, &i.genesis, &i.device, &manifest.authority_position)?;
+    require(authority.addr == manifest.authority_addr, "the authority evidence is not at the manifest's address")?;
+    require(authority.network == i.network, "RegisterNotResolvable")?;
+    require(claim.storage_set_id == i.storage_set_id, "the claim names another register")?;
+    require(claim.key == authority.key, "the claim's key is not the proven key")?;
+    let witness = faucet_witness(i.witness)?;
+    require(witness.addr == manifest.witness_addr, "the witness is not at the manifest's address")?;
+    let (successor, successor_signature) = faucet_successor(i.successor, &i.genesis, &i.device)?;
+
+    // advance_validated.
+    require(claim.genesis == i.genesis && claim.device == i.device, "RegisteredClaimNamesAnotherTrader")?;
+    require(witness.root_prev == i.root_prev, "PreRootIsNotThePredecessor")?;
+    require(claim.position == 1, "PositionIsNotSuccessor")?;
+    require(claim.root == witness.root, "RegisteredRootDiffersFromWitness")?;
+    require(successor.operation_digest == witness.operation_digest, "OperationDigestMismatch")?;
+    require(manifest.successor_addr == successor.addr, "SubstrateEvidenceMismatch")?;
+    require(
+        h(TAG_OPERATION_ID, &[&i.genesis, &i.device, &successor.c_dsm_plus]) == witness.operation_id,
+        "EconomicOperationIdMismatch",
+    )?;
+    // The faucet's write set: one balance credit of exactly the payout of ERA, funded by the one source.
+    require(
+        witness.policy_commit == h(TAG_POLICY, &[&ERA_POLICY]) && witness.amount == ERA_FAUCET_PAYOUT,
+        "a faucet claim credits exactly the payout of ERA",
+    )?;
+    let s = &witness.source;
+    require(s.credit_mutation_index == 0, "reserve release does not fund the balance credit")?;
+    require(
+        s.reserve_id == successor.reserve_id && s.generation == successor.generation,
+        "reserve release names a different generation than the operation",
+    )?;
+    require(indexed == s.release_addr, "ManifestProvenanceIndexMismatch")?;
+    let key = balance_key(&i.genesis, &i.device, &witness.policy_commit);
+    require(
+        root_from_path(&key, ABSENT_LEAF, &witness.siblings) == witness.root_prev,
+        "PreStateNotInRoot",
+    )?;
+    require(
+        root_from_path(&key, balance_leaf(&key, &witness.policy_commit, witness.amount), &witness.siblings) == witness.root,
+        "PostRootMismatch",
+    )?;
+
+    // verify_credit_source, the native reserve arm.
+    require(s.reserve_id == era_reserve_id(i.network), "NotTheCanonicalReserve")?;
+    require(s.generation != 0, "GenerationIsGenesis")?;
+    require(s.generation == 1, "a generation past 1 rests on the reserve's carry, with no reference here")?;
+    let (release, parts) = release(release_bytes)?;
+    let reserve = release_succeeds(&ReserveState::genesis(i.network, &i.storage_set_id), &release)?;
+    require(release.reserve_id == s.reserve_id && release.generation == s.generation, "release names different coordinates")?;
+    require(
+        release.recipient_genesis == i.genesis && release.recipient_device == i.device && release.claimant_key == authority.key,
+        "ReleaseRecipientMismatch",
+    )?;
+    require(
+        release.recipient_position == claim.position && release.recipient_operation_digest == witness.operation_digest,
+        "ReleaseBindingMismatch",
+    )?;
+    require(release.addr == s.release_addr, "ReleaseEvidenceAddrMismatch")?;
+    require(release.amount == witness.amount, "AmountMismatch")?;
+
+    // The entry's evidence (`DirectoryEntry::verify`): the manifest's, already proven, or its own.
+    let entry_authority = if parts.entry_evidence == i.authority && release.entry.authority_position == manifest.authority_position {
+        None
+    } else {
+        let (a, sigs) = self::authority(parts.entry_evidence, &release.entry.genesis, &release.entry.device, &release.entry.authority_position)?;
+        require(a.key == release.entry.key, "the evidence proves another key than the entry's AK")?;
+        Some((a, sigs))
+    };
+    let signed = |key, message, signature| Signed { key, message, signature };
+    let mut owed = vec![
+        signed(claim.key, claim.sign_digest, claim_signature),
+        signed(authority.root_key, authority.delegation_sign_digest, delegation_signature),
+        signed(authority.delegated_key, authority.transition_sign_digest, transition_signature),
+        signed(authority.key, successor.sign_digest, successor_signature),
+        signed(release.claimant_key, release.sign_digest, parts.signature),
+        signed(release.entry.key, release.entry.sign_digest, parts.entry_signature),
+    ];
+    if let Some((a, [d, t])) = &entry_authority {
+        owed.push(signed(a.root_key, a.delegation_sign_digest, d));
+        owed.push(signed(a.delegated_key, a.transition_sign_digest, t));
+    }
+    Ok(FaucetStep {
+        claim,
+        manifest,
+        witness,
+        successor,
+        authority,
+        release,
+        reserve,
+        entry_authority: entry_authority.map(|(a, _)| a),
+        owed,
+    })
+}
+
+/// The faucet claim as a peer decides it, but the release's finality: `faucet_step_unsigned`, and each owed signature
+/// verifies.
+pub fn faucet_step<'a>(i: &StepInputs<'a>, release_bytes: &'a [u8]) -> Checked<FaucetStep<'a>> {
+    let step = faucet_step_unsigned(i, release_bytes)?;
+    for owed in &step.owed {
+        require(spx::verifies(&owed.key, &owed.message, owed.signature), "SignatureInvalid")?;
+    }
+    Ok(step)
+}
+
+/// The vector's position 1, as a peer reads it from the activation state, and the release envelope.
+pub fn vector_first<'a>(fields: &std::collections::BTreeMap<&str, &'a [u8]>) -> Option<(StepInputs<'a>, &'a [u8])> {
+    let [step, _] = vector_steps(fields)?;
+    Some((
+        StepInputs {
+            position_prev: 0,
+            root_prev: empty_root(),
+            claim: fields.get("first_claim")?,
+            manifest: fields.get("first_manifest")?,
+            witness: fields.get("first_witness")?,
+            successor: fields.get("first_successor")?,
+            ..step
+        },
+        fields.get("first_release")?,
+    ))
+}
