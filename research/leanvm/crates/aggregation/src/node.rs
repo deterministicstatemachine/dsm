@@ -99,6 +99,9 @@ pub struct EconomicFacts {
     pub signatures: Vec<([u8; vault_step::spx::PK_BYTES], [u8; 32], Vec<u8>)>,
     /// Authority evidence whose fact the node states last: hashed to its address and opened in the program.
     pub authority: Option<Vec<u8>>,
+    /// Successor evidence whose fact the node states after it: hashed to its address, its chain tip and operation
+    /// digests computed in the program.
+    pub successor: Option<Vec<u8>>,
 }
 
 /// Research build: a discharge node: the carry among its children, whose owed list is the list its facts child
@@ -617,6 +620,18 @@ fn aggregate_node<P: Prover>(
                 }
             }
             all.push(vault_step::econ_final_program::authority_fact_unchecked(evidence));
+        }
+        hints.push("fx_succ_on", vec![bit(facts.successor.is_some())]);
+        if let Some(evidence) = &facts.successor {
+            if evidence.len() != vault_step::econ_final_program::SUCCESSOR_BYTES {
+                return Err(AggregateError::InvalidInput("successor evidence of another layout than the program's"));
+            }
+            for (name, entries) in vault_step::econ_final_program::successor_hints(evidence) {
+                for entry in entries {
+                    hints.push(&name, entry);
+                }
+            }
+            all.push(vault_step::econ_final_program::successor_fact_unchecked(evidence));
         }
         economic = Some(EconomicStatement {
             kind: EconomicKind::Facts,

@@ -197,32 +197,19 @@ fn no_position_follows_the_last() {
     lie("the position after u64::MAX", |_, q, _| *q = u64::MAX);
 }
 
-/// The operation digest is hashed in the program from the operation's bytes: any other signature byte, in the words
-/// hinted as cells or in the two edges hinted as digits, is another digest, and the statement Core's step names does
-/// not prove. A digit out of range is no byte.
+/// The step does not hash the operation: the successor evidence's own proof does, once, and states the digest in the
+/// fact the merge owes with the cleared digest this program computes from the transfer's fields. The digest the step
+/// is given is the one its witness and its signed digest name: given another, the witness's bytes hash to another
+/// address than the manifest's, and the step does not prove.
 #[test]
-fn the_operation_digest_is_the_hash_of_the_operation_carried() {
+fn the_operation_digest_is_the_one_the_witness_names() {
     use primitives::field::F128;
     let p = econ_program();
     let (step, q, r) = cores_step();
-    let (witness, public) = econ_hints(&step, q, &r);
-    let mut w = witness.clone();
-    let word = &mut common::stream(&mut w, "es_sig")[0][1557];
-    *word = *word + F128::from(1u128 << 70);
-    common::refused(&p, "a signature word changed", &w, public);
-    for (entry, at) in [(0, 0), (0, 11), (1, 19)] {
-        let mut w = witness.clone();
-        let digit = &mut common::stream(&mut w, "es_edge")[entry][at];
-        *digit = if *digit == F128::from(1u128) {
-            F128::from(primitives::field::g_pow(1))
-        } else {
-            F128::from(1u128)
-        };
-        common::refused(&p, &format!("edge {entry} digit {at} changed"), &w, public);
-    }
-    let mut w = witness.clone();
-    common::stream(&mut w, "es_edge")[1][0] = F128::from(primitives::field::g_pow(16));
-    common::refused(&p, "an edge digit of 16", &w, public);
+    let (mut witness, public) = econ_hints(&step, q, &r);
+    let od = &mut common::stream(&mut witness, "es_value")[12][0];
+    *od = *od + F128::from(1u128);
+    common::refused(&p, "another operation digest than the witness's", &witness, public);
 }
 
 /// The first step is the one from the activation root at position 0 (DSM Amendment A46): a step stated as the first

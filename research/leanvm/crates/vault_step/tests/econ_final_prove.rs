@@ -227,3 +227,27 @@ fn the_authority_leaf_states_the_fact_the_merge_owes() {
     let (step, owed) = step_at("q2");
     assert_eq!(fact, authority_fact(&step, &owed, &fin));
 }
+
+
+/// The fact the facts node states of Core's successor evidence is the one the merge owes for Core's step.
+#[test]
+fn the_successor_leaf_states_the_fact_the_merge_owes() {
+    use vault_step::econ_final_program::{successor_fact_of, successor_fact_unchecked, successor_templates};
+    let fields = vector_fields(STEPS).expect("the step vector's fields");
+    let evidence = fields["successor"];
+    let g: D32 = fields["genesis"].try_into().expect("G");
+    let d: D32 = fields["device"].try_into().expect("DevID");
+    let fact = successor_fact_of(evidence, &g, &d).expect("Core accepts its evidence");
+    assert_eq!(fact, successor_fact_unchecked(evidence));
+    let [_, _, addr] = successor_templates();
+    let message = [vault_step::econ::TAG_SUCCESSOR_EVIDENCE, &[0], evidence].concat();
+    for (i, t) in addr.iter().enumerate() {
+        if let Some(b) = t {
+            assert_eq!(message.get(i).copied().unwrap_or(0), *b, "message byte {i}");
+        }
+    }
+    let r = at("q2", [1, 2]);
+    let fin = vault_step::econ_final::reading(&r).expect("Final");
+    let (step, owed) = step_at("q2");
+    assert_eq!(Some(&fact), owed_facts(&step, &owed, &fin).last());
+}

@@ -64,8 +64,8 @@ pub fn authority(
     b3(&[&h(TAG_AUTHORITY, &[]), addr, g, d, position, network, key, root_key, delegated_key, dd, td])
 }
 
-/// The successor evidence at `addr`, for genesis `g` and device `d`, carries the relationship commitment `c` and
-/// operation digest `od`.
-pub fn successor(addr: &D32, g: &D32, d: &D32, c: &D32, od: &D32) -> D32 {
-    b3(&[&h(TAG_SUCCESSOR, &[]), addr, g, d, c, od])
+/// The successor evidence at `addr` carries the relationship commitment `c` its fields hash to, and an operation
+/// of digest `od` and cleared digest `cleared`. The evidence names no genesis or device: the step's own fields do.
+pub fn successor(addr: &D32, c: &D32, od: &D32, cleared: &D32) -> D32 {
+    b3(&[&h(TAG_SUCCESSOR, &[]), addr, c, od, cleared])
 }

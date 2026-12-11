@@ -11,11 +11,11 @@
 # - the balance leaf before folds to the root before, and the leaf after, over the same siblings, to the root;
 # - the manifest's address over the authority position and the three evidence addresses;
 # - the digest the device's key signs for its successor.
-# - the operation's digest, in one pass over the operation's bytes: the cleared operation's, its signature's length
-#   and its signature.
-# What it takes as given, and names in its statement for another proof or a native check to hold: the relationship
-# commitment C, the address of the successor evidence, the authority position and the address of its evidence, and
-# the address of the witness.
+# - the transition witness's bytes, hashed to the address the step names.
+# What it takes as given, and names in its statement for another proof to hold: the relationship commitment C and
+# the operation digest, which the successor evidence's own proof computes from the one copy of its bytes (with the
+# cleared digest this program computes, the binding to the transfer's fields), the address of the successor evidence,
+# and the authority position and the address of its evidence.
 #
 # It is compiled with vault_step.py's value, integer and hashing routines (crates/vault_step/src/econ_program.rs).
 from snark_lib import *
@@ -44,13 +44,6 @@ ES_COMMIT = ES_COMMIT_PLACEHOLDER
 ES_ENV_BALANCE = [0, 31, 0, 1]
 ES_ENV_MANIFEST = [0, 28, 0, 1]
 ES_OP_TRANSFER = 39
-# The operation's own signature: one SPHINCS+-256f signature, 49,856 bytes. The operation digest hashes the cleared
-# operation's first 246 bytes, its length (u32le) and it: 50,106 bytes, 49 chunks, the last of 15 blocks, 58 bytes in
-# its last. Bytes 250 to 256 of the message and its last 10 are hinted as digits; the 3,115 16-byte words between, which
-# nothing but this hash reads, as cells: any cell is the 16 bytes it holds.
-ES_OP_SIG_LEN = 49856
-ES_OP_CELLS = 3132
-ES_OP_WORDS = 3115
 
 # ---- body ----
 
@@ -220,17 +213,6 @@ def es_cell(p):
     return lo + Y_TOWER * hi
 
 
-def es_edge(p, at: Const, n: Const, nib):
-    # n bytes of the stream `es_edge` as nibble patterns at byte `at` of p: 2n digits, each range-checked.
-    d = HeapBuf(GEN ** (2 * n))
-    hint_witness(d[0 : 2 * n], "es_edge")
-    for k in unroll(0, 2 * n):
-        dk = d[GEN ** k]
-        assert log(dk) < 16
-        p[GEN ** (2 * at + k)] = nib[dk]
-    return
-
-
 def es_op_chunk(oc, cg, nbk, last_len, ct, ch):
     # Chunk c (cg = g^c) of the operation's message, 64 cells from cell 64 c, nbk = g^(its blocks), its last block
     # last_len bytes long; its chaining value to ch at 2c.
@@ -308,42 +290,6 @@ def es_subtree(ch, base: Const, k: Const):
     return t
 
 
-def es_operation_digest(om, nib):
-    # The operation digest: BLAKE3 of the cleared operation's first 246 bytes (om, from the tag on), the signature's
-    # length and the signature. Returns its two cells.
-    ct = HeapBuf(49)
-    for c in unroll(0, 49):
-        ct[GEN ** c] = c
-    oc = HeapBuf(ES_OP_CELLS)
-    for i in unroll(0, 15):
-        oc[GEN ** i] = es_cell(om * GEN ** (32 * i))
-    # Cell 15: bytes 240 to 246 of om, u32le(ES_OP_SIG_LEN), the signature's first 6 bytes.
-    e = HeapBuf(32)
-    for k in unroll(0, 12):
-        e[GEN ** k] = om[GEN ** (480 + k)]
-    for k in unroll(0, 8):
-        e[GEN ** (12 + k)] = const((ES_OP_SIG_LEN // 16 ** k) % 16)
-    es_edge(e, 10, 6, nib)
-    oc[GEN ** 15] = es_cell(e)
-    hint_witness(oc[16 : 16 + ES_OP_WORDS], "es_sig")
-    # The last cell: the signature's last 10 bytes, then BLAKE3's zero padding.
-    t = HeapBuf(32)
-    es_edge(t, 0, 10, nib)
-    for k in unroll(20, 32):
-        t[GEN ** k] = 0
-    oc[GEN ** (ES_OP_CELLS - 1)] = es_cell(t)
-    ch = HeapBuf(98)
-    for cg in mul_range(1, GEN ** 48):
-        es_op_chunk(oc, cg, GEN ** 16, 64, ct, ch)
-    es_op_chunk(oc, GEN ** 48, GEN ** 15, 58, ct, ch)
-    # 49 chunks: the first 32, then 16, then the last.
-    a = es_subtree(ch, 0, 5)
-    b = es_subtree(ch, 32, 4)
-    r = es_parent(b[0], b[1], ch[GEN ** 96], ch[GEN ** 97], 0)
-    od = es_parent(a[0], a[1], r[0], r[1], 1)
-    return od
-
-
 def es_debit(out):
     # The step's cells in `out`, two cells a value: 0 the genesis, 2 the device, 4 the root before, 6 the root after,
     # 8 and 9 the position before and after (`int_limb`), 10 what the step owes (its digest of the facts it takes as
@@ -371,6 +317,7 @@ def es_debit(out):
     sa0, sa1, sap, sad = es_value(nib)  # the successor evidence's address
     wa0, wa1, wap, wad = es_value(nib)  # the witness's address
     nw0, nw1, nwp, nwd = es_value(nib)  # the network: the register's storage set
+    od0, od1, odp, odd = es_value(nib)  # the operation digest, owed: the successor evidence's proof computes it
     position = es_digits(16)  # the position before
     amount = es_digits(16)
     locked = es_digits(16)
@@ -432,8 +379,6 @@ def es_debit(out):
     es_put_le32(om, 246, 0)
     cleared = es_hash(om, 250)
     clp, cld = value_nibbles(cleared[0], cleared[1], nib)
-    od = es_operation_digest(om, nib)
-    odp, odd = value_nibbles(od[0], od[1], nib)
 
     # ---- the balance leaf: its key, and its value before and after ----
     km = HeapBuf(248)
@@ -658,8 +603,8 @@ def es_debit(out):
     out[GEN ** 11] = statement[1]
     out[GEN ** 12] = ap0
     out[GEN ** 13] = ap1
-    out[GEN ** 14] = od[0]
-    out[GEN ** 15] = od[1]
+    out[GEN ** 14] = od0
+    out[GEN ** 15] = od1
     out[GEN ** 16] = wa0
     out[GEN ** 17] = wa1
     out[GEN ** 18] = manifest[0]
