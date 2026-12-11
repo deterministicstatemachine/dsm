@@ -4,7 +4,7 @@
 //!
 //! The proof of a register step (research/leanvm) states Core's storage
 //! finality predicate for an economic root claim. Its reference is pinned to
-//! the bytes this test writes: the claims of positions 2 and 3 of
+//! the bytes this test writes: the claims of positions 1, 2 and 3 of
 //! `economic_debit_step.bin`, each written to all five seats of its root
 //! cell as a writer writes it (the leader first, every later copy carrying
 //! the leader's link, SoFi Amendment S42), each seat closing a ByteCommit at
@@ -14,8 +14,8 @@
 //! derived, nothing is random, so the bytes do not change unless an encoding
 //! or a derivation does.
 //!
-//! The debit vector holds no claim for position 1 (only its root,
-//! `root_prev`), so the cells here are those of positions 2 and 3.
+//! Position 1 is the debit vector's faucet claim (`first_claim`) from the
+//! activation root; positions 2 and 3 are its two debits.
 //!
 //! ## The vector
 //!
@@ -31,7 +31,7 @@
 //!   (ascending member id), from which `storage_set_id` and the route derive.
 //! - `genesis`, `device`: the trader.
 //!
-//! Per position `q` in {2, 3}, every name prefixed `q{q}_`:
+//! Per position `q` in {1, 2, 3}, every name prefixed `q{q}_`:
 //!
 //! - `position`; `parent_root`, the root validated at `q - 1`.
 //! - `claim`: the claim envelope, the value written to the cell.
@@ -60,6 +60,7 @@
 
 use dsm::ccb::StorageSetMembers;
 use dsm::economic::claim_envelope::decode_registered_economic_claim;
+use dsm::economic::lineage::{activate, EconomicActivationSnapshot};
 use dsm::economic::register::{
     pinned_root_register_members, read_root_cell, resolve_root_register_profile,
     RegisteredEconomicRoot, RootCell, BETA_NETWORK_ID,
@@ -279,9 +280,15 @@ fn root_cell_vector() -> Result<Vec<u8>, String> {
     put(&mut out, "genesis", &genesis)?;
     put(&mut out, "device", &device)?;
 
-    // Position 2's parent is position 1's root; position 3's is position 2's.
-    let mut parent_root = digest32(field(&debit, "root_prev")?, "root_prev")?;
-    for (position, debit_prefix) in [(2u64, ""), (3, "next_")] {
+    // Position 1's parent is the activation root; each later position's is
+    // the root before it, so position 2's is the debit vector's `root_prev`.
+    let mut parent_root = activate(EconomicActivationSnapshot::fresh())
+        .map_err(|e| format!("{e:?}"))?
+        .economic_root();
+    for (position, debit_prefix) in [(1u64, "first_"), (2, ""), (3, "next_")] {
+        if position == 2 {
+            assert_eq!(parent_root, digest32(field(&debit, "root_prev")?, "root_prev")?);
+        }
         let claim = field(&debit, &format!("{debit_prefix}claim"))?;
         let root = digest32(field(&debit, &format!("{debit_prefix}root"))?, "root")?;
         let decoded = decode_registered_economic_claim(claim).map_err(|e| format!("{e:?}"))?;
