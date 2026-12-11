@@ -84,7 +84,9 @@ fn the_carry_names_the_step_and_the_claim() {
     let fields = vector_fields(STEPS).expect("the step vector's fields");
     let core = debit_step(&vector_steps(&fields).expect("two steps")[0]).expect("Core's step at 2");
     let spx = |i: usize| vault_step::facts::spx(&core.owed[i].key, &core.owed[i].message);
-    assert_eq!(owed_facts(&step, &owed, &fin)[1..5], [spx(1), spx(2), spx(3), spx(0)]);
+    // The authority's fact and its two signatures, then the transfer's own: the successor's fact, then S2 and S1.
+    let owes = owed_facts(&step, &owed, &fin);
+    assert_eq!((owes.len(), &owes[1..3], &owes[4..6]), (6, &[spx(1), spx(2)][..], &[spx(3), spx(0)][..]));
     assert_eq!(c[0], F128::from(3u128));
     assert_eq!(c[1..20], step[1..20]);
     assert_eq!(c[22..24], step[22..24]);
@@ -173,7 +175,7 @@ fn the_authority_is_proven_once_and_inherited_while_it_stays() {
     let spx = |i: usize| vault_step::facts::spx(&core.owed[i].key, &core.owed[i].message);
     let owes = owed_facts(&step, &owed, &fin);
     assert_eq!(owes.len(), 3);
-    assert_eq!(owes[..2], [spx(3), spx(0)]);
+    assert_eq!(owes[1..], [spx(3), spx(0)], "the successor's fact, then the device's two signatures");
     let c = carry(&step, &step_digest("q3"), &owed, &fin);
     assert_eq!(c[24..26], vault_step::program::cells(&fact), "the carry names the fact for the next step");
     let (witness, public) = hints(&r, &step, &step_digest("q3"), &owed);
@@ -232,5 +234,6 @@ fn the_successor_leaf_states_the_fact_the_merge_owes() {
     }
     let (_, fin) = claim_at("q2");
     let (step, owed) = step_at("q2");
-    assert_eq!(Some(&fact), owed_facts(&step, &owed, &fin).last());
+    // After the authority's three facts, the transfer's first.
+    assert_eq!(Some(&fact), owed_facts(&step, &owed, &fin).get(3));
 }

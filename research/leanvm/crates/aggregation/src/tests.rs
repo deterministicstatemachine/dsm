@@ -1990,12 +1990,15 @@ fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfe
     let carry2_kept = carry2.clone();
     let c2 = carry2.0.economic.expect("the carry");
     let d = &debit.owed;
-    let b2 = timed(
-        "device signatures and successor",
-        work(&[], EconomicWork::Facts(&EconomicFacts { successor: Some(a.successor.to_vec()), ..facts(vec![], vec![&d[3], &d[0]]) })),
-    );
-    assert_eq!(list_of(&b2), c2.owed, "the authority inherited: the device's two signatures and the successor");
-    let k2 = timed("discharge 2", work(&[carry2, b2], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })));
+    // The transfer's facts, one obligation a proof: S proves [F_succ], N2 takes S's list and proves S2, N3 takes N2's
+    // and proves S1. The list N3 states is the one the carry owes, and the unchanged discharge takes it.
+    let fx = |s: &vault_step::econ::Signed<'_>| vault_step::facts::spx(&s.key, &s.message);
+    let succ2 = vault_step::econ_final_program::successor_fact_unchecked(a.successor);
+    let fs2 = timed("facts S: successor", work(&[], EconomicWork::Facts(&EconomicFacts { successor: Some(a.successor.to_vec()), ..facts(vec![], vec![]) })));
+    let fn2 = timed("facts N2: S's list and S2", work(&[fs2.clone()], EconomicWork::Facts(&facts(vec![(0, vec![succ2])], vec![&d[3]]))));
+    let fn3 = timed("facts N3: N2's list and S1", work(&[fn2.clone()], EconomicWork::Facts(&facts(vec![(0, vec![succ2, fx(&d[3])])], vec![&d[0]]))));
+    assert_eq!(list_of(&fn3), c2.owed, "the authority inherited: the successor's fact and the device's two signatures");
+    let k2 = timed("discharge 2", work(&[carry2.clone(), fn3], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })));
     let s2 = k2.0.economic.expect("K_2");
     assert_eq!((s2.kind, s2.position, s2.root, s2.owed), (EconomicKind::Carry, 2, debit.witness.root, [0; 32]));
     // K_2 names the exact claim K_1 holds Final (its entry digest) and K_1's proof: the predecessor's identity is
@@ -2003,26 +2006,22 @@ fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfe
     assert_eq!((s2.claim_prev, s2.proof_prev), (s1.claim, s1.proof), "K_2 names K_1's claim and proof");
     eprintln!("PROGRESSION position 2 in {:.1} s", t.elapsed().as_secs_f64());
 
-    // The same facts proven one obligation a proof and joined by facts nodes: [S2] from A, [S2, S1] from B (A's list
-    // and its own signature), [F_succ] from S, and the join of B's and S's lists. The unchanged discharge takes the
-    // join to the same K_2; a join of B's list alone, which owes the successor still, is refused.
-    let fx = |s: &vault_step::econ::Signed<'_>| vault_step::facts::spx(&s.key, &s.message);
-    let succ2 = vault_step::econ_final_program::successor_fact_unchecked(a.successor);
-    let fa2 = timed("split: S2", work(&[], EconomicWork::Facts(&facts(vec![], vec![&d[3]]))));
-    let fb2 = timed("split: S2 and S1", work(&[fa2], EconomicWork::Facts(&facts(vec![(0, vec![fx(&d[3])])], vec![&d[0]]))));
-    let fs2 = timed("split: successor", work(&[], EconomicWork::Facts(&EconomicFacts { successor: Some(a.successor.to_vec()), ..facts(vec![], vec![]) })));
-    let join = timed(
-        "split: join",
-        work(&[fb2.clone(), fs2], EconomicWork::Facts(&facts(vec![(0, vec![fx(&d[3]), fx(&d[0])]), (1, vec![succ2])], vec![]))),
+    // Exact discharge of a transfer's facts: a list short of S1 (N2's), the three facts in the order of one facts
+    // node (signatures before the successor's), and the successor's fact alone are each refused.
+    let refused2 = |what: &str, facts_node: &(EconomicClaims, AggregateProof)| {
+        assert_eq!(
+            work(&[carry2.clone(), facts_node.clone()], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })).err(),
+            Some(AggregateError::ProvingFailed),
+            "{what}"
+        );
+    };
+    refused2("the successor's fact and S2, short of S1", &fn2);
+    refused2("the successor's fact alone", &fs2);
+    let one_node = timed(
+        "facts in one node",
+        work(&[], EconomicWork::Facts(&EconomicFacts { successor: Some(a.successor.to_vec()), ..facts(vec![], vec![&d[3], &d[0]]) })),
     );
-    assert_eq!(list_of(&join), c2.owed, "the join states the list the carry owes");
-    let k2_split = timed("discharge 2 from the join", work(&[carry2_kept.clone(), join], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })));
-    assert_eq!(k2_split.0.economic, k2.0.economic, "the same K_2 statement as from one facts node");
-    assert_eq!(
-        work(&[carry2_kept.clone(), fb2], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })).err(),
-        Some(AggregateError::ProvingFailed),
-        "a facts node that does not prove the successor's fact"
-    );
+    refused2("the same three facts in another order", &one_node);
 
     // ---- the receiving endpoint: the head it is given, checked by Core's reading of the head's cell ----
     // The reads are the vector's: each position's cell as Core's writer writes it, which Core's own reader reads

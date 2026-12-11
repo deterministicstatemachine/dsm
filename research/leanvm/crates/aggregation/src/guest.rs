@@ -214,7 +214,7 @@ pub fn guest_of(version: GuestVersion) -> &'static Program {
     };
     guest.get_or_init(|| {
         // A guess at the guest's own size: right, it compiles once; wrong, one more round.
-        let mut guess = 19;
+        let mut guess = 20;
         for _ in 0..8 {
             let guest = compile_guest(version, guess);
             let actual = guest.prog.len().trailing_zeros() as usize;

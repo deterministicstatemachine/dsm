@@ -189,10 +189,14 @@ pub fn owed_facts(step: &Slot, owed: &Owed, claim: &Claim) -> Vec<D32> {
             fx::spx(&owed.delegated_key, &owed.transition_sign_digest),
         ]);
     }
-    facts.extend([fx::spx(key, &owed.sign_digest), fx::spx(key, &claim.sign_digest)]);
+    let device = [fx::spx(key, &owed.sign_digest), fx::spx(key, &claim.sign_digest)];
     match &owed.faucet {
-        None => facts.push(fx::successor(&owed.successor_addr, &owed.c_dsm_plus, &digest_at(step, 16), &owed.cleared)),
-        Some(f) => facts.extend([
+        // A transfer's: F_succ first, then the device's two signatures, the order its facts proofs make them in.
+        None => {
+            facts.push(fx::successor(&owed.successor_addr, &owed.c_dsm_plus, &digest_at(step, 16), &owed.cleared));
+            facts.extend(device);
+        }
+        Some(f) => facts.extend(device.into_iter().chain([
             fx::faucet_successor(&owed.successor_addr, &owed.c_dsm_plus, &digest_at(step, 16), f.generation),
             fx::release(&fx::Release {
                 addr: f.release_addr,
@@ -208,7 +212,7 @@ pub fn owed_facts(step: &Slot, owed: &Owed, claim: &Claim) -> Vec<D32> {
             }),
             fx::spx(key, &f.release_sign_digest),
             fx::spx(key, &f.entry_sign_digest),
-        ]),
+        ])),
     }
     facts
 }

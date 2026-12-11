@@ -532,21 +532,24 @@ def ef_carry(tab, step, sd0, sd1, carry):
         fub[GEN ** 10] = 0
         fub[GEN ** 11] = 0
         f5 = ef_chunk(fub, 0, GEN ** 3, 32, 10)
+        # A transfer's own facts in the order its facts proofs make them: F_succ, then the device's two signatures.
+        # A facts node lists its child's facts before its own, so the successor's fact, the costly one, is proven
+        # first, alone, and each signature in a node of its own that takes the list before it.
         if inh == 1:
             assert fa[0] == step[GEN ** 20]
             assert fa[1] == step[GEN ** 21]
-            b0, b1 = fx_append(FX_L0_0, FX_L0_1, f3[0], f3[1])
+            b0, b1 = fx_append(FX_L0_0, FX_L0_1, f5[0], f5[1])
+            b0, b1 = fx_append(b0, b1, f3[0], f3[1])
             b0, b1 = fx_append(b0, b1, f4[0], f4[1])
-            b0, b1 = fx_append(b0, b1, f5[0], f5[1])
             oh[1] = b0
             oh[GEN] = b1
         else:
             a0, a1 = fx_append(FX_L0_0, FX_L0_1, fa[0], fa[1])
             a0, a1 = fx_append(a0, a1, f1[0], f1[1])
             a0, a1 = fx_append(a0, a1, f2[0], f2[1])
+            a0, a1 = fx_append(a0, a1, f5[0], f5[1])
             a0, a1 = fx_append(a0, a1, f3[0], f3[1])
             a0, a1 = fx_append(a0, a1, f4[0], f4[1])
-            a0, a1 = fx_append(a0, a1, f5[0], f5[1])
             oh[1] = a0
             oh[GEN] = a1
     ow0 = oh[1]
