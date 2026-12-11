@@ -42,6 +42,7 @@ mod child;
 mod claim_pool;
 mod coverage;
 mod deferred;
+pub mod endpoint;
 mod error;
 mod guest;
 mod hints;

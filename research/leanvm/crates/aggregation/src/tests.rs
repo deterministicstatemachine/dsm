@@ -1985,7 +1985,9 @@ fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfe
         "a step whose witness names another pre-root than K_1's root, offered as extending K_1"
     );
     let owed = vault_step::econ_final_program::Owed::of(&debit);
+    let step2_kept = step2.clone();
     let carry2 = timed("merge 2", work(&[step2], EconomicWork::Merge(&EconomicMerge { claim: a.claim.to_vec(), owed })));
+    let carry2_kept = carry2.clone();
     let c2 = carry2.0.economic.expect("the carry");
     let d = &debit.owed;
     let b2 = timed(
@@ -2005,6 +2007,16 @@ fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfe
     // The reads are the vector's: each position's cell as Core's writer writes it, which Core's own reader reads
     // Final (dsm/tests/economic_root_cell_vector.rs). An endpoint reads the seats itself; nothing before the head is
     // read, whatever the position.
+    use crate::endpoint::{HeadRefused, accept_head};
+    let reads = |q: &str| vault_step::econ_final::vector_reading(&cells, q, [1, 2]).expect("the cell's reads");
+    let t = std::time::Instant::now();
+    let fin = accept_head(&k2.0, &k2.1, &reads("q2")).expect("the endpoint accepts K_2");
+    eprintln!("PROGRESSION endpoint at 2 (verify K_2, read its cell): {} us", t.elapsed().as_micros());
+    assert_eq!(fin.claim_id, s2.claim);
+    accept_head(&k1.0, &k1.1, &reads("q1")).expect("the endpoint accepts K_1");
+    assert_eq!(accept_head(&carry2_kept.0, &carry2_kept.1, &reads("q2")).err(), Some(HeadRefused::Owes), "a carry still owing facts");
+    assert_eq!(accept_head(&step2_kept.0, &step2_kept.1, &reads("q2")).err(), Some(HeadRefused::NotACarry), "a step proof");
+    assert!(matches!(accept_head(&k2.0, &k1.1, &reads("q2")).err(), Some(HeadRefused::ProofInvalid)), "another proof than the head's");
     let head = |s: &EconomicStatement| vault_step::econ_final::Head {
         storage_set_id: s.network,
         genesis: s.genesis,
@@ -2013,12 +2025,7 @@ fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfe
         root_prev: s.root_prev,
         claim_id: s.claim,
     };
-    let reads = |q: &str| vault_step::econ_final::vector_reading(&cells, q, [1, 2]).expect("the cell's reads");
-    let t = std::time::Instant::now();
-    let fin = vault_step::econ_final::head_accepted(&head(&s2), &reads("q2")).expect("the endpoint accepts K_2's head");
-    eprintln!("PROGRESSION endpoint head check at 2: {} us", t.elapsed().as_micros());
-    assert_eq!(fin.claim_id, s2.claim);
-    vault_step::econ_final::head_accepted(&head(&s1), &reads("q1")).expect("the endpoint accepts K_1's head");
+    // The cell check alone, on heads the proof did not make.
     // A head is accepted only on its own cell, and only for the claim that cell holds.
     assert!(vault_step::econ_final::head_accepted(&head(&s2), &reads("q3")).is_err(), "reads of another position's cell");
     assert!(
