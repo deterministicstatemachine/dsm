@@ -64,9 +64,10 @@ pub enum GuestVersion {
 
 /// Research build: what a proof of the second program states of one position of a device's economic register
 /// (DSM Amendment A46, not in force). A **step** proves the step from `root_prev` to `root` and the bundle's
-/// relations; a **carry** (the finality merge, made after the claim is registered) verifies that step's proof,
-/// establishes the claim's signature and its finality at its cell, and states the same fields with `proof` and
-/// `claim` filled. Only a carry is ever a parent or a credit's source.
+/// relations; a **carry** (the merge, made after the claim is registered) verifies that step's proof, binds the
+/// claim to the step and owes its signature, and states the same fields with `proof` and `claim` filled. No proof
+/// takes storage evidence: which claim DSM accepted at a head is the receiving endpoint's own reading of the head's
+/// cell (the vault model). Only a carry is ever a parent or a credit's source.
 ///
 /// A46's statement `z_q = (N, G, DevID, q, ρ_{q−1}, ρ_q, a_{q−1}, c_{q−1}, o_q, w_q, H(b_q), ν)` is here field for
 /// field: `network`, `genesis`, `device`, `position`, `root_prev`, `root`, `claim_prev`, `proof_prev`, `operation`,
@@ -91,7 +92,8 @@ pub struct EconomicStatement {
     pub proof_prev: [u8; 32],
     pub operation: [u8; 32],
     pub witness: [u8; 32],
-    /// A carry's finality anchors; in a step, its parent carry's authority fact (zero at the first step).
+    /// Zero in a carry (it names no storage evidence); in a step, its parent carry's authority fact (zero at the
+    /// first step).
     pub anchors: [u8; 32],
     pub manifest: [u8; 32],
     /// A step's authority position; a carry's authority fact (`vault_step::facts::authority`), proven once per
@@ -103,7 +105,7 @@ pub struct EconomicStatement {
     pub owed: [u8; 32],
 }
 
-/// A step, not yet final, or a carry, the step's claim final at its cell; or facts, a list of verified facts a carry
+/// A step, its claim not yet registered, or a carry, the step with the claim registered for it; or facts, a list of verified facts a carry
 /// may owe (its digest in `network`, every other field zero).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EconomicKind {

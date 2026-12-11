@@ -1,4 +1,9 @@
-//! Core's Final reading of an economic root cell, as the finality program proves it.
+//! Core's Final reading of an economic root cell, as the receiving endpoint reads the head it is given.
+//!
+//! No proof states this reading: the recursive proof proves the validity of a register's progression, and which claim
+//! DSM accepted at the head is the endpoint's own reading of the head's cell, from the seats it reads itself, under
+//! DSM's existing rules (the vault model, SoFi Amendments S39 and S41). The merge names the claim registered for the
+//! step; [`head_accepted`] is the endpoint's check that the cell holds that claim Final.
 //!
 //! Core reads a root cell with `economic::register::read_root_cell`, which is `route_chain::evaluate` over the
 //! recognizer `claim_at` (a registered claim that decodes, verifies and names the cell's key). The value holding the
@@ -28,8 +33,6 @@ pub const TAG_POSITION_SEED: &[u8] = b"DSM/economic/position-seed/v1";
 pub const TAG_ROOT_KEY: &[u8] = b"DSM/trader-economic-root-register-key/v1";
 pub const TAG_FY_PRF: &[u8] = b"DSM/sofi/fy-prf/v1";
 pub const TAG_STORAGE_SET: &[u8] = b"DSM/storage-set";
-/// The anchors a carry names: the ByteCommits its finality reading stood on, in a fixed order.
-pub const TAG_ANCHORS: &[u8] = b"DSM/economic-proof/finality-anchors/v1";
 /// The economic root register's namespace at a member: the key domain's own bytes.
 pub const NAMESPACE: &[u8] = TAG_ROOT_KEY;
 pub const ROUTE_LEN: usize = 5;
@@ -192,7 +195,7 @@ pub struct Later {
     pub leader_seen: Opening,
 }
 
-/// What the finality program is given for one position.
+/// The reads an endpoint holds of one position's cell: the pinned set, and what each seat it read returned.
 #[derive(Clone, Debug)]
 pub struct Reading {
     /// The pinned set, ascending by member id.
@@ -215,9 +218,6 @@ pub struct Finality {
     pub key: D32,
     /// The claim's id at the cell: its entry digest, `a_q`.
     pub claim_id: D32,
-    /// `H(anchors tag, the five ByteCommit digests)`: the leader's, then each later seat's own and its view of the
-    /// leader's, in route-position order.
-    pub anchors: D32,
     pub claim: econ::Claim,
     /// Owed: the claimant's signature of `claim.sign_digest` under `claim.key`.
     pub signature: Vec<u8>,
@@ -262,19 +262,42 @@ pub fn reading(r: &Reading) -> Checked<Finality> {
         )?;
         l.committed.commits(&key, &at)?;
     }
-    let digests: Vec<D32> = [&r.leader, &r.later[0].committed, &r.later[0].leader_seen, &r.later[1].committed, &r.later[1].leader_seen]
-        .iter()
-        .map(|o| o.commit.digest())
-        .collect();
-    let parts: Vec<&[u8]> = digests.iter().map(|d| d.as_slice()).collect();
     Ok(Finality {
         set_id: set_id(&r.members),
         key,
         claim_id: claim.entry_digest,
-        anchors: h(TAG_ANCHORS, &parts),
         claim,
         signature: signature.to_vec(),
     })
+}
+
+/// What a receiving endpoint is given of a register's head: the carry's register, position, the root it extends and
+/// the claim it names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Head {
+    pub storage_set_id: D32,
+    pub genesis: D32,
+    pub device: D32,
+    pub position: u64,
+    /// ρ_{q−1}: the root the head's step extends, which seeds the head cell's route.
+    pub root_prev: D32,
+    /// `a_q`: the entry digest of the claim the carry names.
+    pub claim_id: D32,
+}
+
+/// The endpoint's check of a head, under DSM's existing rule: Core's reading of the head's cell `K_root(G, DevID, q)`,
+/// on the route `ρ_{q−1}` seeds over the pinned set, from the seats the endpoint read itself, holds the claim the
+/// carry names, Final. One cell, read now: nothing before the head is read.
+pub fn head_accepted(head: &Head, reads: &Reading) -> Checked<Finality> {
+    require(
+        (reads.genesis, reads.device, reads.position, reads.parent_root)
+            == (head.genesis, head.device, head.position, head.root_prev),
+        "the reads are not of the head's cell",
+    )?;
+    let fin = reading(reads)?;
+    require(fin.set_id == head.storage_set_id, "the set read is not the register's pinned set")?;
+    require(fin.claim_id == head.claim_id, "the cell holds another claim than the carry names")?;
+    Ok(fin)
 }
 
 /// The vector's reading at `q` ("q2" or "q3"), with the two later seats at `positions`.

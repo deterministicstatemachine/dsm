@@ -1545,20 +1545,17 @@ const ROOT_CELL_VECTOR: &[u8] = include_bytes!(
     "../../../../../dsm_client/deterministic_state_machine/dsm/tests/vectors/economic_root_cell_final.bin"
 );
 
-/// Research build: the finality merge in the node. It takes only a child stated as a step: offered a child that states
-/// no economic chain, with Core's Final evidence for position 2, the program refuses, and a carry stated for it does
-/// not verify. The positive case, a step child at 1 and at 2, is in
+/// Research build: the merge in the node. It takes only a child stated as a step: offered a child that states no
+/// economic chain, with Core's claim for position 2, the program refuses, and a carry stated for it does not verify. The positive case, a step child at 1 and at 2, is in
 /// `cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfer`.
 #[test]
 fn the_merge_takes_only_a_step_child() {
     StableProver::init();
     eprintln!("NODE-V2 code={}", guest_of(GuestVersion::V2).prog.len());
-    let fields = vault_step::econ::vector_fields(ROOT_CELL_VECTOR).expect("the vector");
-    let reading = vault_step::econ_final::vector_reading(&fields, "q2", [1, 2]).expect("Core's reading at 2");
     let steps_fields = vault_step::econ::vector_fields(ECONOMIC_VECTOR).expect("the step vector");
     let [a, _] = vault_step::econ::vector_steps(&steps_fields).expect("two steps");
     let owed = vault_step::econ_final_program::Owed::of(&vault_step::econ::debit_step(&a).expect("Core's step at 2"));
-    let merge = EconomicMerge { reading, owed };
+    let merge = EconomicMerge { claim: a.claim.to_vec(), owed };
     assert!(
         matches!(aggregate_economic_merge::<StableProver>(&[], 1, &merge).err(), Some(AggregateError::InvalidInput(_))),
         "a merge with no child"
@@ -1863,12 +1860,14 @@ fn a_release_leaf_proves_cores_release() {
     assert_eq!(node(e).err(), Some(AggregateError::ProvingFailed), "a cell lock equal to the first-inbox lock");
 }
 
-/// Research build: the recursive progression on Core's own evidence. Position 1 is Core's faucet claim from the
-/// activation root: its step proof, the merge of Core's Final reading of its cell, the facts it owes proven (the
+/// Research build: the recursive progression on Core's own evidence, on the vault model. Position 1 is Core's faucet
+/// claim from the activation root: its step proof, the merge of the claim registered for it, the facts it owes proven (the
 /// authority, its two signatures, the device's successor and claim signatures, the faucet successor, the release
 /// and its two signatures), the discharge: the carry K_1. Position 2 is Core's transfer, a step extending K_1 alone,
 /// its merge, its facts (the authority inherited), its discharge: K_2. A discharge takes exactly the list the carry
-/// owes: a list missing facts, extra, reordered or with another fact in place of one is refused.
+/// owes: a list missing facts, extra, reordered or with another fact in place of one is refused. No proof takes
+/// storage evidence: the receiving endpoint checks the head it is given with Core's reading of the head's cell alone
+/// (`head_accepted`), and reads nothing before it.
 #[test]
 fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfer() {
     StableProver::init();
@@ -1909,9 +1908,8 @@ fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfe
         "step 1 (faucet)",
         economic(&[], EconomicStep { step: EconomicStepKind::Faucet(faucet.clone()), position_prev: 0, root_prev: first.root_prev }),
     );
-    let reading = vault_step::econ_final::vector_reading(&cells, "q1", [1, 2]).expect("Core's reading at 1");
     let owed = vault_step::econ_final_program::Owed::of_faucet(&faucet);
-    let carry1 = timed("merge 1", work(&[step1], EconomicWork::Merge(&EconomicMerge { reading, owed })));
+    let carry1 = timed("merge 1", work(&[step1], EconomicWork::Merge(&EconomicMerge { claim: first.claim.to_vec(), owed })));
     let c1 = carry1.0.economic.expect("the carry");
     assert_eq!((c1.kind, c1.position, c1.root), (EconomicKind::Carry, 1, faucet.witness.root));
 
@@ -1976,7 +1974,6 @@ fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfe
         economic(std::slice::from_ref(&k1), EconomicStep { step: EconomicStepKind::Debit(debit.clone()), position_prev: 1, root_prev: a.root_prev }),
     );
     assert_eq!(step2.0.economic.expect("step 2").parent, k1.1.commitment_economic(&k1.0), "the step names K_1");
-    let reading = vault_step::econ_final::vector_reading(&cells, "q2", [1, 2]).expect("Core's reading at 2");
 
     // Predecessor binding: a step names its predecessor by the pre-root its witness carries and the position it
     // extends, as Core's advance_validated does (lineage.rs 1074-1085); the claim names neither. Core's step at 3,
@@ -1987,36 +1984,8 @@ fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfe
         economic(std::slice::from_ref(&k1), EconomicStep { step: EconomicStepKind::Debit(at3), position_prev: 1, root_prev: a.root_prev }).is_err(),
         "a step whose witness names another pre-root than K_1's root, offered as extending K_1"
     );
-    // Fork exclusion: Core's other transfer at 2 from position 1 (the vector's fork) is a valid successor of the same
-    // predecessor. Its step proves, extending the same K_1. Core's reading of the cell at 2, routed from K_1's root,
-    // holds the first claim, so the fork's merge is refused: it never becomes a carry, a parent or a source.
-    let fork_inputs = vault_step::econ::vector_fork(&fields).expect("the fork");
-    let fork = vault_step::econ::debit_step(&fork_inputs).expect("Core validates the fork from position 1");
-    assert_ne!(fork.witness.root, debit.witness.root, "the fork leaves another root");
-    let fork_step = timed(
-        "step 2' (the fork)",
-        economic(std::slice::from_ref(&k1), EconomicStep { step: EconomicStepKind::Debit(fork.clone()), position_prev: 1, root_prev: a.root_prev }),
-    );
-    assert_eq!(fork_step.0.economic.expect("the fork's step").parent, k1.1.commitment_economic(&k1.0), "the fork names K_1 too");
-    assert_eq!(
-        work(&[fork_step.clone()], EconomicWork::Merge(&EconomicMerge { reading: reading.clone(), owed: vault_step::econ_final_program::Owed::of(&fork) })).err(),
-        Some(AggregateError::ProvingFailed),
-        "the fork's merge against Core's Final reading of the cell at 2"
-    );
-    // The limitation, shown: the vector's `q2f` is the same cell at 2 (same key, seed and route), written with the
-    // fork by a test, with no storage node, and Core's reader reads it Final. The merge is given that evidence and
-    // proves a carry at 2 for the fork. Nothing in the bytes distinguishes it from the cell the seats hold; only a
-    // reader fetching the seats itself does. So a carry attests Core's reading of the evidence its prover chose.
-    let fabricated = vault_step::econ_final::vector_reading(&cells, "q2f", [1, 2]).expect("the fork's cell, as a test wrote it");
-    let k2_fork = timed(
-        "merge 2' (the fork, on evidence no seat holds)",
-        work(&[fork_step], EconomicWork::Merge(&EconomicMerge { reading: fabricated, owed: vault_step::econ_final_program::Owed::of(&fork) })),
-    );
-    let s2f = k2_fork.0.economic.expect("the fork's carry");
-    assert_eq!((s2f.kind, s2f.position, s2f.root), (EconomicKind::Carry, 2, fork.witness.root), "a carry at 2 for the fork");
-
     let owed = vault_step::econ_final_program::Owed::of(&debit);
-    let carry2 = timed("merge 2", work(&[step2], EconomicWork::Merge(&EconomicMerge { reading, owed })));
+    let carry2 = timed("merge 2", work(&[step2], EconomicWork::Merge(&EconomicMerge { claim: a.claim.to_vec(), owed })));
     let c2 = carry2.0.economic.expect("the carry");
     let d = &debit.owed;
     let b2 = timed(
@@ -2030,6 +1999,34 @@ fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfe
     // K_2 names the exact claim K_1 holds Final (its entry digest) and K_1's proof: the predecessor's identity is
     // carried by the proofs, though Core's claim names neither.
     assert_eq!((s2.claim_prev, s2.proof_prev), (s1.claim, s1.proof), "K_2 names K_1's claim and proof");
-    assert_eq!(s1.claim, vault_step::econ_final::reading(&vault_step::econ_final::vector_reading(&cells, "q1", [1, 2]).expect("q1")).expect("Final").claim_id, "K_1's claim is the one Core reads Final at 1");
     eprintln!("PROGRESSION position 2 in {:.1} s", t.elapsed().as_secs_f64());
+
+    // ---- the receiving endpoint: the head it is given, checked by Core's reading of the head's cell ----
+    // The reads are the vector's: each position's cell as Core's writer writes it, which Core's own reader reads
+    // Final (dsm/tests/economic_root_cell_vector.rs). An endpoint reads the seats itself; nothing before the head is
+    // read, whatever the position.
+    let head = |s: &EconomicStatement| vault_step::econ_final::Head {
+        storage_set_id: s.network,
+        genesis: s.genesis,
+        device: s.device,
+        position: s.position,
+        root_prev: s.root_prev,
+        claim_id: s.claim,
+    };
+    let reads = |q: &str| vault_step::econ_final::vector_reading(&cells, q, [1, 2]).expect("the cell's reads");
+    let t = std::time::Instant::now();
+    let fin = vault_step::econ_final::head_accepted(&head(&s2), &reads("q2")).expect("the endpoint accepts K_2's head");
+    eprintln!("PROGRESSION endpoint head check at 2: {} us", t.elapsed().as_micros());
+    assert_eq!(fin.claim_id, s2.claim);
+    vault_step::econ_final::head_accepted(&head(&s1), &reads("q1")).expect("the endpoint accepts K_1's head");
+    // A head is accepted only on its own cell, and only for the claim that cell holds.
+    assert!(vault_step::econ_final::head_accepted(&head(&s2), &reads("q3")).is_err(), "reads of another position's cell");
+    assert!(
+        vault_step::econ_final::head_accepted(&vault_step::econ_final::Head { claim_id: s1.claim, ..head(&s2) }, &reads("q2")).is_err(),
+        "a head naming another claim than its cell holds"
+    );
+    assert!(
+        vault_step::econ_final::head_accepted(&vault_step::econ_final::Head { root_prev: s2.root, ..head(&s2) }, &reads("q2")).is_err(),
+        "a head extending another root than the cell's route is seeded from"
+    );
 }

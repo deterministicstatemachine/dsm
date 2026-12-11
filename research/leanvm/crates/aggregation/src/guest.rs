@@ -69,16 +69,17 @@ fn second_source(first: &str) -> String {
 /// The step is either the first, from the activation root at position 0, and names A46's `c_0` as its parent and as
 /// the commitment before it; or it extends a child that is a **carry** (kind 3) of the same network, genesis and
 /// device, at the step's position before and root before, under the same authority, owing nothing. It then takes the
-/// carry's claim, proof commitment and anchors as the ones before it and names the statement digest this node rebuilt
+/// carry's claim and proof commitment as the ones before it, its authority fact, and names the statement digest this node rebuilt
 /// for that child, and verified it against, as its parent. A child stated as a step is never taken. The cells, two a
 /// digest after the mark and the position: 2 network, 4 genesis, 6 device, 8 root before, 10 root, 12 claim before,
-/// 14 proof before, 16 operation, 18 witness, 20 anchors, 22 manifest, 24 authority, 26 parent, 28 proof, 30 claim,
+/// 14 proof before, 16 operation, 18 witness, 20 (a step: its parent's authority fact; a carry: zero), 22 manifest, 24 authority, 26 parent, 28 proof, 30 claim,
 /// 32 owed.
 ///
-/// A slot with a merge holds a **carry** (kind 3): the node verified a child stated as a step, and the claim its
-/// fields name is Final at its storage cell under the route that step's root before seeds (`ef_carry`). The carry
-/// is the step's fields, with the anchors of that finality, the digest this node rebuilt for the step child as its
-/// proof, the claim's entry digest as its claim, and as owed the step's owed with the claim's signature.
+/// A slot with a merge holds a **carry** (kind 3): the node verified a child stated as a step, and the registered
+/// claim names that step's fields (`ef_carry`). It takes no storage evidence: which claim DSM accepted is the
+/// receiving endpoint's reading of the head's cell. The carry is the step's fields, cell 20 zero, the digest this node
+/// rebuilt for the step child as its proof, the claim's entry digest as its claim, and as owed the step's owed with
+/// the claim's signature.
 const ECON_SLOT: &str = r#"    # ---- the economic slot ----
     own_econ = own_vault * GEN ** EC_OFF
     ec_on = hint_witness("ec_on")

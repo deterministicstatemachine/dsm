@@ -116,11 +116,13 @@ impl EconomicStepKind<'_> {
     }
 }
 
-/// Research build: the finality merge for the second program's economic slot: the storage evidence Core reads Final
-/// for the claim at one position of a register (`vault_step::econ_final::Reading`). The node merges it with the child
-/// stated as that position's step, and states the carry.
+/// Research build: the merge for the second program's economic slot: the claim registered for one position of a
+/// register. The node merges it with the child stated as that position's step, and states the carry. It takes no
+/// storage evidence: which claim DSM accepted is the receiving endpoint's own reading of the head
+/// (`vault_step::econ_final::head_accepted`).
 pub struct EconomicMerge {
-    pub reading: vault_step::econ_final::Reading,
+    /// The claim envelope, as registered.
+    pub claim: Vec<u8>,
     /// The step's owed statement's other fields and its authority values, which the merge opens and lists.
     pub owed: vault_step::econ_final_program::Owed,
 }
@@ -715,10 +717,10 @@ fn aggregate_node<P: Prover>(
             ..carry
         });
     }
-    // Research build: the finality merge. The child stated as a step is merged (else the first child with a
-    // statement, which the program refuses unless it is a step); its fields name the claim, its root before seeds
-    // the route, and the digest this node rebuilt for it is the carry's proof.
-    if let Some(EconomicMerge { reading, owed }) = economic_merge {
+    // Research build: the merge. The child stated as a step is merged (else the first child with a statement, which
+    // the program refuses unless it is a step); its fields name the claim, and the digest this node rebuilt for it is
+    // the carry's proof.
+    if let Some(EconomicMerge { claim, owed }) = economic_merge {
         use vault_step::econ_final_program as ef;
         if children.is_empty() {
             return Err(AggregateError::InvalidInput("a merge needs a child stated as a step"));
@@ -733,11 +735,11 @@ fn aggregate_node<P: Prover>(
             None => EconomicStatement::default(),
         };
         let commitment = children[chosen].1.commitment_of(version, &children[chosen].0, child_economic[chosen].as_ref());
-        let fin = vault_step::econ_final::reading(reading)
-            .map_err(|_| AggregateError::InvalidInput("Core does not read the claim Final"))?;
+        let (decoded, _) = vault_step::econ::claim(claim)
+            .map_err(|_| AggregateError::InvalidInput("the claim does not decode"))?;
         hints.push("ec_merges", vec![count(chosen)]);
         let slot = ef::slot_of(step.kind.mark(), step.position, step.digests());
-        for (name, entries) in ef::witness(reading, &slot, &commitment, owed) {
+        for (name, entries) in ef::witness(claim, &slot, &commitment, owed) {
             if name == "ef_step" || name == "ef_step_digest" {
                 continue;
             }
@@ -747,11 +749,11 @@ fn aggregate_node<P: Prover>(
         }
         economic = Some(EconomicStatement {
             kind: EconomicKind::Carry,
-            anchors: fin.anchors,
-            authority: ef::authority_fact(&slot, owed, &fin),
+            anchors: [0; 32],
+            authority: ef::authority_fact(&slot, owed, &decoded),
             proof: commitment,
-            claim: fin.claim_id,
-            owed: ef::carry_owed(&slot, owed, &fin),
+            claim: decoded.entry_digest,
+            owed: ef::carry_owed(&slot, owed, &decoded),
             ..step
         });
     }
@@ -789,7 +791,7 @@ fn aggregate_node<P: Prover>(
             })
         });
         let c0 = vault_step::econ::activation_commitment(&network, &step.claim().genesis, &step.claim().device);
-        // A step names its parent carry's authority fact where a carry names its anchors: the merge owes the
+        // A step names its parent carry's authority fact in cell 20 (zero in a carry): the merge owes the
         // authority's facts again only when the step's differs.
         let (claim_prev, proof_prev, anchors, parent_digest) = match parent {
             None => ([0; 32], c0, [0; 32], c0),

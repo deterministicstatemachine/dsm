@@ -1,13 +1,12 @@
-//! The finality program proves Core's Final reading of the vector's root cells, and nothing else.
+//! The merge program proves a carry from Core's step and the claim registered for it, and nothing else: it takes no
+//! storage evidence (which claim DSM accepted is the receiving endpoint's reading of the head's cell).
 mod common;
 
 use common::refused;
 use lean_vm_core::cpu::{prove, verify};
 use primitives::field::F128;
-use std::collections::BTreeMap;
 use vault_step::econ::vector_fields;
-use vault_step::econ_final::{Reading, vector_reading};
-use vault_step::econ::{debit_step, vector_steps};
+use vault_step::econ::{Claim, debit_step, vector_steps};
 use vault_step::econ_final_program::{
     Owed, Slot, authority_fact, carry, hints, owed_facts, program, slot, statement, witness as witness_of,
 };
@@ -17,12 +16,14 @@ use vault_step::program::Witness;
 
 const STEPS: &[u8] =
     include_bytes!("../../../../../dsm_client/deterministic_state_machine/dsm/tests/vectors/economic_debit_step.bin");
-const VECTOR: &[u8] =
-    include_bytes!("../../../../../dsm_client/deterministic_state_machine/dsm/tests/vectors/economic_root_cell_final.bin");
-
-fn at(q: &str, pair: [usize; 2]) -> Reading {
-    let fields: BTreeMap<&str, &[u8]> = vector_fields(VECTOR).expect("the vector's fields");
-    vector_reading(&fields, q, pair).expect("the vector's reading")
+/// The claim Core registered for its transfer at `q` (2 or 3), as bytes and decoded.
+fn claim_at(q: &str) -> (Vec<u8>, Claim) {
+    let fields = vector_fields(STEPS).expect("the step vector's fields");
+    let steps = vector_steps(&fields).expect("the vector's two steps");
+    let i = steps.iter().position(|s| format!("q{}", s.position_prev + 1) == q).expect("a step at q");
+    let bytes = steps[i].claim.to_vec();
+    let (claim, _) = vault_step::econ::claim(&bytes).expect("a single-root claim");
+    (bytes, claim)
 }
 
 fn with(witness: &Witness, stream: &str, entry: usize, change: impl Fn(&mut Vec<F128>)) -> Witness {
@@ -33,7 +34,7 @@ fn with(witness: &Witness, stream: &str, entry: usize, change: impl Fn(&mut Vec<
 }
 
 /// The step slot a node states for Core's transfer at `q` (2 or 3): the step program's fields. The parent carry's
-/// four (claim and proof before, anchors, parent) are stand-in digests: the merge copies them and checks none.
+/// four (claim and proof before, authority fact, parent) are stand-in digests: the merge copies them and checks none.
 fn step_at(q: &str) -> (Slot, Owed) {
     let fields = vector_fields(STEPS).expect("the step vector's fields");
     let steps = vector_steps(&fields).expect("the vector's two steps");
@@ -67,17 +68,17 @@ fn step_digest(q: &str) -> D32 {
     h(b"test/step-digest", &[q.as_bytes()])
 }
 
-fn merged(q: &str, pair: [usize; 2]) -> (Reading, Slot, Owed, Witness, [F128; 2]) {
-    let r = at(q, pair);
+fn merged(q: &str) -> (Vec<u8>, Slot, Owed, Witness, [F128; 2]) {
+    let (claim, _) = claim_at(q);
     let (step, owed) = step_at(q);
-    let (w, public) = hints(&r, &step, &step_digest(q), &owed);
-    (r, step, owed, w, public)
+    let (w, public) = hints(&claim, &step, &step_digest(q), &owed);
+    (claim, step, owed, w, public)
 }
 
 #[test]
-fn the_carry_names_the_step_the_claim_and_its_finality() {
-    let (r, step, owed, _, _) = merged("q2", [1, 2]);
-    let fin = vault_step::econ_final::reading(&r).expect("Final");
+fn the_carry_names_the_step_and_the_claim() {
+    let (_, step, owed, _, _) = merged("q2");
+    let (_, fin) = claim_at("q2");
     let c = carry(&step, &step_digest("q2"), &owed, &fin);
     // The signatures the carry owes are Core's four for the step, the facts a facts node proves of them.
     let fields = vector_fields(STEPS).expect("the step vector's fields");
@@ -90,14 +91,15 @@ fn the_carry_names_the_step_the_claim_and_its_finality() {
     assert_eq!(c[24..26], vault_step::program::cells(&authority_fact(&step, &owed, &fin)), "the authority fact");
     assert_eq!(c[26..28], step[26..28]);
     assert_eq!(owed_facts(&step, &owed, &fin)[0], authority_fact(&step, &owed, &fin), "owed: the parent names another");
-    assert_eq!(c[30..32], vault_step::program::cells(&fin.claim.entry_digest));
+    assert_eq!(c[20..22], [F128::new(0, 0); 2], "no storage evidence");
+    assert_eq!(c[30..32], vault_step::program::cells(&fin.entry_digest));
 }
 
 #[test]
-fn the_merge_proves_a_carry_from_cores_final_reading() {
+fn the_merge_proves_a_carry_from_cores_claim() {
     let p = program();
-    for (q, pair) in [("q2", [1, 2]), ("q3", [2, 4])] {
-        let (_, _, _, witness, public) = merged(q, pair);
+    for q in ["q2", "q3"] {
+        let (_, _, _, witness, public) = merged(q);
         let t = std::time::Instant::now();
         let (proof, stats) = match prove(&p, &witness, public, 1) {
             Ok(x) => x,
@@ -118,24 +120,18 @@ fn the_merge_proves_a_carry_from_cores_final_reading() {
 }
 
 #[test]
-fn the_merge_refuses_what_core_does_not_read_final_or_the_step_does_not_name() {
+fn the_merge_refuses_a_claim_that_does_not_name_the_step() {
     let p = program();
-    let (r, step, owed, witness, public) = merged("q2", [1, 2]);
-    let fin = vault_step::econ_final::reading(&r).expect("Final");
+    let (_, step, owed, witness, public) = merged("q2");
+    let (_, fin) = claim_at("q2");
     let digest = step_digest("q2");
-    // The controlled fork: Core's Final evidence for position 2's claim, merged with a step from another parent
-    // root (every other field the same), with every hint an honest prover gives. That root's route puts other
-    // members at the seats, so the run cannot state the ByteCommits Core read: no carry naming them.
-    let mut fork = step;
-    let other = at("q3", [1, 2]).parent_root;
-    fork[8..10].copy_from_slice(&vault_step::program::cells(&other));
-    let mut forked_reading = r.clone();
-    forked_reading.parent_root = other;
+    // Core's claim at 3 offered for the step at 2.
+    let (other_claim, other) = claim_at("q3");
     refused(
         &p,
-        "a step from another parent root",
-        &witness_of(&forked_reading, &fork, &digest, &owed),
-        statement(&carry(&fork, &digest, &owed, &fin)),
+        "the claim of another position",
+        &witness_of(&other_claim, &step, &digest, &owed),
+        statement(&carry(&step, &digest, &owed, &other)),
     );
     // A step offered as what the claim names: another root after, manifest, position, register, device, genesis.
     for (what, at) in [("root", 10), ("manifest", 22), ("position", 1), ("network", 2), ("device", 6), ("genesis", 4)] {
@@ -159,16 +155,6 @@ fn the_merge_refuses_what_core_does_not_read_final_or_the_step_does_not_name() {
     // A claim field byte.
     let w = with(&witness, "ef_bytes", 3, |e| e[0] = e[0] + F128::new(1, 0));
     refused(&p, "a changed claim field", &w, public);
-    // One seat twice.
-    let w = with(&witness, "ef_gap", 1, |e| e[0] = vault_step::program::gp(0));
-    let w = with(&w, "ef_positions", 0, |e| e[1] = e[0]);
-    refused(&p, "one seat counted twice", &w, public);
-    // A later seat's ByteCommit sibling.
-    let w = with(&witness, "fo_sibling", 256 + 7, |e| e[1] = e[1] + F128::new(1, 0));
-    refused(&p, "a later seat's opening that does not fold to its ByteCommit", &w, public);
-    // A draw remainder.
-    let w = with(&witness, "ef_draw", 0, |e| e[0] = e[0] * vault_step::program::gp(1));
-    refused(&p, "a draw that is not the word's remainder", &w, public);
 }
 
 /// The authority is proven once per authority fact. A step whose parent carry names this step's authority fact
@@ -178,8 +164,7 @@ fn the_merge_refuses_what_core_does_not_read_final_or_the_step_does_not_name() {
 #[test]
 fn the_authority_is_proven_once_and_inherited_while_it_stays() {
     let p = program();
-    let r = at("q3", [2, 4]);
-    let fin = vault_step::econ_final::reading(&r).expect("Final");
+    let (r, fin) = claim_at("q3");
     let (mut step, owed) = step_at("q3");
     let fact = authority_fact(&step, &owed, &fin);
     step[20..22].copy_from_slice(&vault_step::program::cells(&fact));
@@ -222,8 +207,7 @@ fn the_authority_leaf_states_the_fact_the_merge_owes() {
     }
     let fact = authority_fact_of(evidence).expect("Core accepts its evidence");
     assert_eq!(fact, authority_fact_unchecked(evidence));
-    let r = at("q2", [1, 2]);
-    let fin = vault_step::econ_final::reading(&r).expect("Final");
+    let (_, fin) = claim_at("q2");
     let (step, owed) = step_at("q2");
     assert_eq!(fact, authority_fact(&step, &owed, &fin));
 }
@@ -246,8 +230,7 @@ fn the_successor_leaf_states_the_fact_the_merge_owes() {
             assert_eq!(message.get(i).copied().unwrap_or(0), *b, "message byte {i}");
         }
     }
-    let r = at("q2", [1, 2]);
-    let fin = vault_step::econ_final::reading(&r).expect("Final");
+    let (_, fin) = claim_at("q2");
     let (step, owed) = step_at("q2");
     assert_eq!(Some(&fact), owed_facts(&step, &owed, &fin).last());
 }
