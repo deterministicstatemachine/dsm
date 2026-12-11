@@ -173,3 +173,91 @@ Nothing of any earlier position is on the phone.
 
   Then the phone left the network and came back without ADB, which fits a reboot. The release leaf is the likely
   cause. **Not completed on the A16, and not run again on a phone.**
+
+## 7. The facts proof optimized, and split by obligation (2026-12-11)
+
+**Correction to §6.** The facts figures there (16–18 s) included compiling the program, 6.5 s once per process on
+the A16, because the facts stage loads no child before its timer. The step, merge and discharge figures excluded
+it. Measured with the compile outside the timer, the facts proof before this work took 7.97–8.05 s at 1.97 GB.
+`measure_register` now compiles before any timer.
+
+**Profile.** Each obligation was proven alone (`measure_register profile`, `DBG_PROF=1`). Of the transfer facts
+node's 1,106,524 cycles, the successor evidence took 878,728 and each device signature about 114,000. Within the
+successor's:
+
+| Successor-evidence work | cycles | note |
+|---|---|---|
+| BLAKE3 block loop | 201,100 | 64 cycles per block around one `blake3` instruction: a heap allocation, two branches and address arithmetic per block |
+| Assembling the tip's and the evidence's cells | 155,702 | Two loops of 25 cycles a cell, for one multiply-add each |
+| The cut (`fx_unit`) | 417,411 | 134 cycles a cell |
+
+The three hashes over the operation are Core's three relations: the evidence address, the chain tip and the
+operation digest. None repeats another, and no other proof hashes the operation.
+
+**Changes, `guests/econ_final.py` only:**
+- `fx_chunk16`: a whole chunk's 16 blocks unrolled, with constant flags and its cells read once.
+- The successor's cut and the two cell-assembly loops fused into one loop, six cells an iteration.
+
+The cut itself, about 110 cycles a cell, is near its floor: 128 bits in 12 range-checked windows.
+
+| Transfer facts, A16, compile excluded | cycles | prove | peak |
+|---|---|---|---|
+| before | 1,106,524 | 7.97–8.05 s | 1.97 GB |
+| after, one node | 677,069 | 4.66–5.27 s | 1.63 GB |
+| successor alone | 449,273 | 2.59–2.76 s | 824 MB |
+| one signature alone | 133,904 | 2.14–2.23 s | 841–847 MB |
+| two signatures | 248,091 | 3.24–3.64 s | 1.42 GB |
+
+Memory follows the BLAKE3 table's padded height. Each signature adds about 10,000 rows, so two signatures in one
+node cross 16,384 rows.
+
+**Split along the obligations, for the unchanged discharge.**
+- **The owed list** is `[S2, S1, F_succ]`. The facts node already takes child lists plus its own signatures, so no
+  program change is needed:
+
+  | Node | Proves |
+  |---|---|
+  | A | `[S2]` |
+  | B | A's list and S1 |
+  | S | `[F_succ]` |
+  | join | B's list and S's |
+
+- **The discharge is unchanged.**
+- **Tested:** in the progression, the join discharges to the identical K_2 statement, and a facts list missing
+  `F_succ` is refused. The earlier refusals (missing, extra, reordered or substituted facts, and authority
+  inheritance) still pass.
+
+**Positions 2 and 489, one clean paired pass.**
+- Phone: RFGYB0PQ8XK. The chain was re-proved with the new program: K_2 … K_488 in 401 s on the Mac.
+- Every stage ran in its own process, 2 then 489 back to back. Every node's verification was 88–89 ms throughout.
+
+| | position 2 | position 489 |
+|---|---|---|
+| step | 3.22 s, 816 MB | 3.36 s, 816 MB |
+| merge | 2.71 s, 664 MB | 2.61 s, 665 MB |
+| **one facts node** | 5.27 s, 1,631 MB | 5.00 s, 1,631 MB |
+| discharge (from it) | 4.19 s, 827 MB | 3.31 s, 826 MB |
+| **split: A** | 2.22 s, 841 MB | 2.23 s, 847 MB |
+| **split: B** | 3.35 s, 969 MB | 3.47 s, 970 MB |
+| **split: S** | 2.74 s, 824 MB | 2.59 s, 824 MB |
+| **split: join** | 3.08 s, 826 MB | 3.08 s, 825 MB |
+| discharge (from the join) | 3.28 s, 827 MB | 3.23 s, 827 MB |
+| receiver `accept_head` | 89.8–95.2 ms | 90.0–91.2 ms |
+| **payment proving, in sequence, one facts node** | **15.4 s** (largest proof 5.27 s, 1.63 GB) | **14.3 s** (5.00 s, 1.63 GB) |
+| **payment proving, in sequence, split** | **20.6 s** (largest 3.35 s, 969 MB) | **20.6 s** (3.47 s, 970 MB) |
+
+What the figures show:
+- **Before this work,** with the compile excluded, a payment's four proofs took about 17.3 s.
+- **With the split,** every proof is within 4 s and 1 GB. Payment proving takes 6 s longer than with one facts
+  node, because each join verifies its children. Running S beside A and B would cut that, but needs 1.8 GB at once.
+- **History.** The step and merge take the claim's bytes, not its finality, so all of a payment's proofs can run
+  while the claim is being registered.
+- **Not counted above:** the 6.5 s program compile, once per process.
+
+**Measurement conditions.** On both A16s `system_server` used about two-thirds of a core throughout. In stretches
+the phone ran every stage 1.5–2× slower, verification included, at both positions alike. The earlier paired runs
+taken in those stretches showed 2 and 489 equal within noise. The table above is the pass in which every
+verification ran at its clean 88–89 ms.
+
+**The faucet.** It shares `fx_chunks`, so its release leaf fell from 2,844,217 to 2,282,118 cycles without any
+faucet work. It has not been run on a phone again.
