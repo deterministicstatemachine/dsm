@@ -1,6 +1,9 @@
 //! Research build: position 1, the faucet claim from the activation root, as `econ::faucet_step` ports Core's checks,
 //! held to the bytes and digests Core's own test made (`economic_debit_step.bin`, the `first_*` fields).
 
+mod common;
+
+use lean_vm_core::cpu::{prove, verify};
 use std::collections::BTreeMap;
 use vault_step::econ::*;
 use vault_step::reference::D32;
@@ -104,4 +107,44 @@ fn the_owed_signatures_are_the_ones_core_checks() {
     let last = changed.len() - 1;
     changed[last] ^= 1;
     assert!(faucet_step_unsigned(&i, &changed).is_err(), "another release than the witness names");
+}
+
+/// The step program proves Core's faucet claim from the activation root and states what the reference states.
+#[test]
+fn the_step_program_proves_cores_faucet_claim() {
+    use vault_step::econ_program::{econ_program, faucet_hints};
+    let f = fields();
+    let (i, release) = vector_first(&f).expect("position 1");
+    let step = faucet_step_unsigned(&i, release).ok().expect("Core's faucet claim");
+    let p = econ_program();
+    let (witness, public) = faucet_hints(&step);
+    let t = std::time::Instant::now();
+    let (proof, stats) = match prove(&p, &witness, public, 1) {
+        Ok(x) => x,
+        Err(e) => panic!("proving failed: {e:?}"),
+    };
+    eprintln!(
+        "FAUCET-STEP cycles={} prove_ms={:.0} rows={:?} code={}",
+        stats.cycles,
+        t.elapsed().as_secs_f64() * 1e3,
+        stats.table_heights,
+        p.prog.len()
+    );
+    verify(&p, &public, &proof).expect("verifies");
+    // Changed hints: another generation, another release, another root before; each refused.
+    for (what, stream, entry) in [("another release", "es_value", 10), ("another C", "es_value", 3)] {
+        let mut w = witness.clone();
+        let v = &mut common::stream(&mut w, stream)[entry][0];
+        *v = *v + primitives::field::F128::from(1u128);
+        common::refused(&p, what, &w, public);
+    }
+    // The digits are the position before (0) and the generation (1): each given the other's.
+    let mut w = witness.clone();
+    let digits = common::stream(&mut w, "es_digits");
+    digits[1] = digits[0].clone();
+    common::refused(&p, "generation 0", &w, public);
+    let mut w = witness.clone();
+    let digits = common::stream(&mut w, "es_digits");
+    digits[0] = digits[1].clone();
+    common::refused(&p, "from position 1", &w, public);
 }

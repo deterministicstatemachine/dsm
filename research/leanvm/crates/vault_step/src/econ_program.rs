@@ -7,7 +7,7 @@
 //! operation_digest ‖ cleared_operation_digest ‖ C_dsm+ ‖ substrate_sign_digest ‖ successor_addr ‖
 //! authority_position ‖ authority_addr ‖ witness_addr ‖ to_device ‖ to_genesis ‖ u64_be(amount))`.
 
-use crate::econ::{
+use crate::econ::{FaucetStep, 
     CLASS_MUTATION, CLASS_WITNESS, DebitStep, ERA_POLICY, TAG_ACTIVATION, TAG_ADMISSION_MANIFEST, TAG_BALANCE_KEY,
     TAG_LEAF_STATE, TAG_OPERATION_DIGEST, TAG_OPERATION_ID, TAG_SUBSTRATE_SIGN, TAG_TRANSITION_WITNESS,
 };
@@ -19,6 +19,8 @@ use std::collections::BTreeMap;
 
 pub const ECON_SOURCE: &str = include_str!("../../../guests/econ_step.py");
 pub const TAG_DEBIT_STATEMENT: &[u8] = b"DSM/economic-debit-statement/v1";
+/// Research build: what the program states of a faucet claim at position 1.
+pub const TAG_FAUCET_STATEMENT: &[u8] = b"DSM/economic-faucet-statement/v1";
 
 /// The program's source: the vault program's constants, the step's, the vault program's routines up to its
 /// variable-length hashing, then the step.
@@ -56,6 +58,7 @@ fn layout_holds() {
         (TAG_ADMISSION_MANIFEST, 34),
         (TAG_SUBSTRATE_SIGN, 30),
         (TAG_DEBIT_STATEMENT, 31),
+        (TAG_FAUCET_STATEMENT, 32),
         (TAG_ACTIVATION, 32),
         (TAG_OPERATION_ID, 32),
         (TAG_TRANSITION_WITNESS, 34),
@@ -91,6 +94,13 @@ pub fn econ_placeholders() -> BTreeMap<String, String> {
             "ES_W_MID_PLACEHOLDER",
             byte_list(&[&1u32.to_be_bytes()[..], &CLASS_MUTATION.to_be_bytes(), &1u16.to_be_bytes(), &[1]].concat()),
         ),
+        ("ES_TAG_FAUCET_PLACEHOLDER", byte_list(TAG_FAUCET_STATEMENT)),
+        (
+            "ES_W_MID_CREDIT_PLACEHOLDER",
+            byte_list(&[&1u32.to_be_bytes()[..], &CLASS_MUTATION.to_be_bytes(), &1u16.to_be_bytes(), &[0, 1]].concat()),
+        ),
+        ("ES_RESERVE_ID_PLACEHOLDER", byte_list(&crate::econ::era_reserve_id(crate::facts::NETWORK))),
+        ("ES_PAYOUT_PLACEHOLDER", byte_list(&crate::econ::ERA_FAUCET_PAYOUT.to_be_bytes())),
         (
             "ES_COMMIT_PLACEHOLDER",
             byte_list(&h(crate::econ::TAG_POLICY, &[&ERA_POLICY])),
@@ -147,6 +157,7 @@ pub fn econ_hints(step: &DebitStep<'_>, position_prev: u64, root_prev: &D32) -> 
     let w = &step.witness;
     let mut streams: BTreeMap<&str, Vec<Vec<F128>>> = BTreeMap::new();
     let mut put = |name: &'static str, v: Vec<F128>| streams.entry(name).or_default().push(v);
+    put("es_kind", vec![F128::from(0u128)]);
     for value in [
         &step.claim.genesis,
         &step.claim.device,
@@ -174,4 +185,58 @@ pub fn econ_hints(step: &DebitStep<'_>, position_prev: u64, root_prev: &D32) -> 
     put("es_path", w.siblings.iter().flat_map(cells).collect());
     let witness = streams.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
     (witness, cells(&debit_statement(step, position_prev, root_prev)))
+}
+
+/// Research build: what the program states of the faucet claim at position 1.
+pub fn faucet_statement(step: &FaucetStep<'_>) -> D32 {
+    let (s, m) = (&step.successor, &step.manifest);
+    h(
+        TAG_FAUCET_STATEMENT,
+        &[
+            &step.claim.genesis,
+            &step.claim.device,
+            &1u64.to_be_bytes(),
+            &crate::econ::empty_root(),
+            &step.witness.root,
+            &m.addr,
+            &s.operation_digest,
+            &s.c_dsm_plus,
+            &s.sign_digest,
+            &m.successor_addr,
+            &m.authority_position,
+            &m.authority_addr,
+            &m.witness_addr,
+            &step.witness.source.generation.to_be_bytes(),
+            &step.witness.source.release_addr,
+        ],
+    )
+}
+
+/// Research build: the faucet claim's hint streams and public input.
+pub fn faucet_hints(step: &FaucetStep<'_>) -> (Witness, [F128; 2]) {
+    let (s, m, w) = (&step.successor, &step.manifest, &step.witness);
+    let mut streams: BTreeMap<&str, Vec<Vec<F128>>> = BTreeMap::new();
+    let mut put = |name: &'static str, v: Vec<F128>| streams.entry(name).or_default().push(v);
+    put("es_kind", vec![F128::from(1u128)]);
+    for value in [
+        &step.claim.genesis,
+        &step.claim.device,
+        &crate::econ::empty_root(),
+        &s.c_dsm_plus,
+        &m.authority_position,
+        &m.authority_addr,
+        &m.successor_addr,
+        &m.witness_addr,
+        &step.claim.storage_set_id,
+        &s.operation_digest,
+        &w.source.release_addr,
+    ] {
+        put("es_value", cells(value).to_vec());
+    }
+    for v in [0, w.source.generation] {
+        put("es_digits", digits_u128(u128::from(v), 16));
+    }
+    put("es_path", w.siblings.iter().flat_map(cells).collect());
+    let witness = streams.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    (witness, cells(&faucet_statement(step)))
 }
