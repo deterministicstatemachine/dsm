@@ -141,16 +141,14 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
                     assert ec_prev[GEN ** i] == own_econ[GEN ** i]
                 assert ec_prev[GEN ** 10] == ec_out[GEN ** 4]
                 assert ec_prev[GEN ** 11] == ec_out[GEN ** 5]
-                assert ec_prev[GEN ** 24] == ec_out[GEN ** 12]
-                assert ec_prev[GEN ** 25] == ec_out[GEN ** 13]
                 assert ec_prev[GEN ** 32] == 0
                 assert ec_prev[GEN ** 33] == 0
                 own_econ[GEN ** 12] = ec_prev[GEN ** 30]
                 own_econ[GEN ** 13] = ec_prev[GEN ** 31]
                 own_econ[GEN ** 14] = ec_prev[GEN ** 28]
                 own_econ[GEN ** 15] = ec_prev[GEN ** 29]
-                own_econ[GEN ** 20] = ec_prev[GEN ** 20]
-                own_econ[GEN ** 21] = ec_prev[GEN ** 21]
+                own_econ[GEN ** 20] = ec_prev[GEN ** 24]
+                own_econ[GEN ** 21] = ec_prev[GEN ** 25]
                 ec_pi = ec_xc * ec_xc
                 own_econ[GEN ** 26] = child_pi[ec_pi]
                 own_econ[GEN ** 27] = child_pi[ec_pi * GEN]

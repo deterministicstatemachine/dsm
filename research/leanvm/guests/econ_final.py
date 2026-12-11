@@ -398,6 +398,7 @@ def ef_carry(tab, step, sd0, sd1, carry):
     fab = HeapBuf(28)
     fsb = HeapBuf(32)
     fub = HeapBuf(12)
+    oh = HeapBuf(2)
     ov = HeapBuf(16)
     au = HeapBuf(12)
     # The step it merges: a step, never a carry.
@@ -761,13 +762,30 @@ def ef_carry(tab, step, sd0, sd1, carry):
     fub[GEN ** 10] = step[GEN ** 16]
     fub[GEN ** 11] = step[GEN ** 17]
     f5 = ef_chunk(fub, 0, GEN ** 3, 64, 10)
-    # The list.
-    a0, a1 = fx_append(FX_L0_0, FX_L0_1, fa[0], fa[1])
-    a0, a1 = fx_append(a0, a1, f1[0], f1[1])
-    a0, a1 = fx_append(a0, a1, f2[0], f2[1])
-    a0, a1 = fx_append(a0, a1, f3[0], f3[1])
-    a0, a1 = fx_append(a0, a1, f4[0], f4[1])
-    ow0, ow1 = fx_append(a0, a1, f5[0], f5[1])
+    # The list. The authority is proven once per authority fact: when the parent carry's (the step's cells 20-21)
+    # is this one, the same evidence at the same address proved this key for this register, and its three facts
+    # are not owed again. Otherwise they are listed first.
+    inh = hint_witness("ef_inherit")
+    assert inh * inh == inh
+    if inh == 1:
+        assert fa[0] == step[GEN ** 20]
+        assert fa[1] == step[GEN ** 21]
+        b0, b1 = fx_append(FX_L0_0, FX_L0_1, f3[0], f3[1])
+        b0, b1 = fx_append(b0, b1, f4[0], f4[1])
+        b0, b1 = fx_append(b0, b1, f5[0], f5[1])
+        oh[1] = b0
+        oh[GEN] = b1
+    else:
+        a0, a1 = fx_append(FX_L0_0, FX_L0_1, fa[0], fa[1])
+        a0, a1 = fx_append(a0, a1, f1[0], f1[1])
+        a0, a1 = fx_append(a0, a1, f2[0], f2[1])
+        a0, a1 = fx_append(a0, a1, f3[0], f3[1])
+        a0, a1 = fx_append(a0, a1, f4[0], f4[1])
+        a0, a1 = fx_append(a0, a1, f5[0], f5[1])
+        oh[1] = a0
+        oh[GEN] = a1
+    ow0 = oh[1]
+    ow1 = oh[GEN]
 
     # ---- the carry: the step's statement, its own digest as the proof, the claim Final at its cell, the anchors.
     carry[1] = 3
@@ -775,8 +793,12 @@ def ef_carry(tab, step, sd0, sd1, carry):
         carry[GEN ** i] = step[GEN ** i]
     carry[GEN ** 20] = an0
     carry[GEN ** 21] = an1
-    for i in unroll(22, 28):
+    for i in unroll(22, 24):
         carry[GEN ** i] = step[GEN ** i]
+    carry[GEN ** 24] = fa[0]
+    carry[GEN ** 25] = fa[1]
+    carry[GEN ** 26] = step[GEN ** 26]
+    carry[GEN ** 27] = step[GEN ** 27]
     carry[GEN ** 28] = sd0
     carry[GEN ** 29] = sd1
     carry[GEN ** 30] = cid[0]

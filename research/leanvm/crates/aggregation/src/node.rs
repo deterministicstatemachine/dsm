@@ -563,7 +563,7 @@ fn aggregate_node<P: Prover>(
     let mut economic = None;
     // Research build: the economic step (DSM Amendment A46, not in force). The first step, from the activation root
     // at position 0, names A46's `c_0`; every other extends the carry one of the children is, of the same register at
-    // the step's position and root before, under the same authority. A step is never a parent: the program reads
+    // the step's position and root before, whatever its authority. A step is never a parent: the program reads
     // the child's mark and takes only a carry's. Without such a child the run is refused.
     if version == GuestVersion::V2 {
         hints.push("ec_on", vec![bit(economic_step.is_some())]);
@@ -657,6 +657,7 @@ fn aggregate_node<P: Prover>(
         economic = Some(EconomicStatement {
             kind: EconomicKind::Carry,
             anchors: fin.anchors,
+            authority: ef::authority_fact(&slot, owed, &fin),
             proof: commitment,
             claim: fin.claim_id,
             owed: ef::carry_owed(&slot, owed, &fin),
@@ -686,12 +687,13 @@ fn aggregate_node<P: Prover>(
                     && carry.genesis == step.claim.genesis
                     && carry.device == step.claim.device
                     && carry.root == *root_prev
-                    && carry.position == *position_prev
-                    && carry.authority == authority;
+                    && carry.position == *position_prev;
                 extends.then(|| (child, *carry, proof.commitment_of(version, claims, Some(carry))))
             })
         });
         let c0 = vault_step::econ::activation_commitment(&network, &step.claim.genesis, &step.claim.device);
+        // A step names its parent carry's authority fact where a carry names its anchors: the merge owes the
+        // authority's facts again only when the step's differs.
         let (claim_prev, proof_prev, anchors, parent_digest) = match parent {
             None => ([0; 32], c0, [0; 32], c0),
             Some(None) => {
@@ -701,7 +703,7 @@ fn aggregate_node<P: Prover>(
             }
             Some(Some((child, carry, commitment))) => {
                 hints.push("ec_extends", vec![count(child)]);
-                (carry.claim, carry.proof, carry.anchors, commitment)
+                (carry.claim, carry.proof, carry.authority, commitment)
             }
         };
         economic = Some(EconomicStatement {

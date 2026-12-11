@@ -70,12 +70,14 @@ pub enum GuestVersion {
 ///
 /// A46's statement `z_q = (N, G, DevID, q, ρ_{q−1}, ρ_q, a_{q−1}, c_{q−1}, o_q, w_q, H(b_q), ν)` is here field for
 /// field: `network`, `genesis`, `device`, `position`, `root_prev`, `root`, `claim_prev`, `proof_prev`, `operation`,
-/// `witness`, `anchors`, and ν is the program, bound by the statement digest's environment seed. Added: `manifest`
-/// (the admission manifest's address, which commits the bundle), `authority` (the authority position), `parent`
+/// `witness`, `anchors` (a carry's; a step holds its parent carry's authority fact there), and ν is the program,
+/// bound by the statement digest's environment seed. Added: `manifest` (the admission manifest's address, which
+/// commits the bundle), `authority` (a step's authority position, a carry's authority fact), `parent`
 /// (the statement digest of the parent carry, or A46's `c_0` at activation), the kind, and in a carry `proof`
 /// (`c_q`, the step proof's statement digest, what the claim names) and `claim` (`a_q`, the claim's reference).
 /// `owed` is A46's owed set: in a step, the digest of the facts it takes as given (the successor evidence's
-/// relations and the signatures over it), which the carry discharges; zero in a carry, which owes nothing.
+/// relations and the signatures over it); in a carry, the digest of the list of facts it owes, zero once a
+/// discharge node has proven them. Only a carry owing nothing is extended.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EconomicStatement {
     pub kind: EconomicKind,
@@ -89,8 +91,11 @@ pub struct EconomicStatement {
     pub proof_prev: [u8; 32],
     pub operation: [u8; 32],
     pub witness: [u8; 32],
+    /// A carry's finality anchors; in a step, its parent carry's authority fact (zero at the first step).
     pub anchors: [u8; 32],
     pub manifest: [u8; 32],
+    /// A step's authority position; a carry's authority fact (`vault_step::facts::authority`), proven once per
+    /// change of authority and inherited while it stays.
     pub authority: [u8; 32],
     pub parent: [u8; 32],
     pub proof: [u8; 32],

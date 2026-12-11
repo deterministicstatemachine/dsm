@@ -121,31 +121,49 @@ impl Owed {
     }
 }
 
-/// The facts a carry owes, in the merge's order: the authority evidence, the delegation and transition signatures,
-/// the device's successor signature, the claim's signature, the successor evidence. `key` is the claim's.
-pub fn owed_facts(step: &Slot, owed: &Owed, fin: &econ_final::Finality) -> [D32; 6] {
+/// The authority fact of the step's authority evidence for the claim's key: what the carry names as its authority.
+pub fn authority_fact(step: &Slot, owed: &Owed, fin: &econ_final::Finality) -> D32 {
+    use crate::facts as fx;
+    fx::authority(
+        &owed.authority_addr,
+        &digest_at(step, 4),
+        &digest_at(step, 6),
+        &digest_at(step, 24),
+        &fx::network(fx::NETWORK),
+        &fin.claim.key,
+        &owed.root_key,
+        &owed.delegated_key,
+        &owed.delegation_sign_digest,
+        &owed.transition_sign_digest,
+    )
+}
+
+/// Whether the step inherits its authority: its parent carry's authority fact (the step's cells 20-21) is this one.
+pub fn inherits(step: &Slot, owed: &Owed, fin: &econ_final::Finality) -> bool {
+    digest_at(step, 20) == authority_fact(step, owed, fin)
+}
+
+/// The facts a carry owes, in the merge's order: the authority fact and the delegation and transition signatures
+/// unless the step inherits them, then the device's successor signature, the claim's signature, the successor
+/// evidence. `key` is the claim's.
+pub fn owed_facts(step: &Slot, owed: &Owed, fin: &econ_final::Finality) -> Vec<D32> {
     use crate::facts as fx;
     let (g, d) = (digest_at(step, 4), digest_at(step, 6));
     let key = &fin.claim.key;
-    [
-        fx::authority(
-            &owed.authority_addr,
-            &g,
-            &d,
-            &digest_at(step, 24),
-            &fx::network(fx::NETWORK),
-            key,
-            &owed.root_key,
-            &owed.delegated_key,
-            &owed.delegation_sign_digest,
-            &owed.transition_sign_digest,
-        ),
-        fx::spx(&owed.root_key, &owed.delegation_sign_digest),
-        fx::spx(&owed.delegated_key, &owed.transition_sign_digest),
+    let mut facts = Vec::with_capacity(6);
+    if !inherits(step, owed, fin) {
+        facts.extend([
+            authority_fact(step, owed, fin),
+            fx::spx(&owed.root_key, &owed.delegation_sign_digest),
+            fx::spx(&owed.delegated_key, &owed.transition_sign_digest),
+        ]);
+    }
+    facts.extend([
         fx::spx(key, &owed.sign_digest),
         fx::spx(key, &fin.claim.sign_digest),
         fx::successor(&owed.successor_addr, &g, &d, &owed.c_dsm_plus, &digest_at(step, 16)),
-    ]
+    ]);
+    facts
 }
 
 /// What a carry owes: the digest of [`owed_facts`].
@@ -235,13 +253,14 @@ fn digest_at(s: &Slot, at: usize) -> D32 {
 /// The carry the merge makes of a step slot whose statement digest is `step_digest`, with the claim Final at its
 /// cell: kind 3, the step's fields, the anchors, the step's digest as its proof, the claim id, and what stays owed.
 pub fn carry(step: &Slot, step_digest: &D32, owed: &Owed, fin: &econ_final::Finality) -> Slot {
-    let owed = carry_owed(step, owed, fin);
+    let owes = carry_owed(step, owed, fin);
     let mut out = *step;
     out[0] = F128::from(3u128);
     out[20..22].copy_from_slice(&cells(&fin.anchors));
+    out[24..26].copy_from_slice(&cells(&authority_fact(step, owed, fin)));
     out[28..30].copy_from_slice(&cells(step_digest));
     out[30..32].copy_from_slice(&cells(&fin.claim_id));
-    out[32..34].copy_from_slice(&cells(&owed));
+    out[32..34].copy_from_slice(&cells(&owes));
     out
 }
 
@@ -343,6 +362,11 @@ pub fn witness(r: &Reading, step: &Slot, step_digest: &D32, owed: &Owed) -> Witn
         ]
         .concat(),
     );
+    let inherit = match econ_final::reading(r) {
+        Ok(fin) => inherits(step, owed, &fin),
+        Err(_) => false,
+    };
+    s.one("ef_inherit", F128::from(u128::from(inherit)));
     let parent_root = digest_at(step, 8);
     for (id, inc) in &r.members {
         s.one("ef_member", part(id));

@@ -8,7 +8,9 @@ use std::collections::BTreeMap;
 use vault_step::econ::vector_fields;
 use vault_step::econ_final::{Reading, vector_reading};
 use vault_step::econ::{debit_step, vector_steps};
-use vault_step::econ_final_program::{Owed, Slot, carry, hints, owed_facts, program, slot, statement, witness as witness_of};
+use vault_step::econ_final_program::{
+    Owed, Slot, authority_fact, carry, hints, owed_facts, program, slot, statement, witness as witness_of,
+};
 use vault_step::econ_program::debit_statement;
 use vault_step::reference::{D32, h};
 use vault_step::program::Witness;
@@ -84,7 +86,10 @@ fn the_carry_names_the_step_the_claim_and_its_finality() {
     assert_eq!(owed_facts(&step, &owed, &fin)[1..5], [spx(1), spx(2), spx(3), spx(0)]);
     assert_eq!(c[0], F128::from(3u128));
     assert_eq!(c[1..20], step[1..20]);
-    assert_eq!(c[22..28], step[22..28]);
+    assert_eq!(c[22..24], step[22..24]);
+    assert_eq!(c[24..26], vault_step::program::cells(&authority_fact(&step, &owed, &fin)), "the authority fact");
+    assert_eq!(c[26..28], step[26..28]);
+    assert_eq!(owed_facts(&step, &owed, &fin)[0], authority_fact(&step, &owed, &fin), "owed: the parent names another");
     assert_eq!(c[30..32], vault_step::program::cells(&fin.claim.entry_digest));
 }
 
@@ -164,4 +169,39 @@ fn the_merge_refuses_what_core_does_not_read_final_or_the_step_does_not_name() {
     // A draw remainder.
     let w = with(&witness, "ef_draw", 0, |e| e[0] = e[0] * vault_step::program::gp(1));
     refused(&p, "a draw that is not the word's remainder", &w, public);
+}
+
+/// The authority is proven once per authority fact. A step whose parent carry names this step's authority fact
+/// (Core's two steps share one authority evidence) owes only its own two signatures and its successor evidence, and
+/// the merge proves it; the carry names the same fact for the next step. Told to inherit from a parent that names
+/// another authority, the merge is refused.
+#[test]
+fn the_authority_is_proven_once_and_inherited_while_it_stays() {
+    let p = program();
+    let r = at("q3", [2, 4]);
+    let fin = vault_step::econ_final::reading(&r).expect("Final");
+    let (mut step, owed) = step_at("q3");
+    let fact = authority_fact(&step, &owed, &fin);
+    step[20..22].copy_from_slice(&vault_step::program::cells(&fact));
+    let fields = vector_fields(STEPS).expect("the step vector's fields");
+    let core = debit_step(&vector_steps(&fields).expect("two steps")[1]).expect("Core's step at 3");
+    let spx = |i: usize| vault_step::facts::spx(&core.owed[i].key, &core.owed[i].message);
+    let owes = owed_facts(&step, &owed, &fin);
+    assert_eq!(owes.len(), 3);
+    assert_eq!(owes[..2], [spx(3), spx(0)]);
+    let c = carry(&step, &step_digest("q3"), &owed, &fin);
+    assert_eq!(c[24..26], vault_step::program::cells(&fact), "the carry names the fact for the next step");
+    let (witness, public) = hints(&r, &step, &step_digest("q3"), &owed);
+    let (proof, stats) = match prove(&p, &witness, public, 1) {
+        Ok(x) => x,
+        Err(e) => panic!("proving failed: {e:?}"),
+    };
+    verify(&p, &public, &proof).expect("verifies");
+    eprintln!("ECON-MERGE inherited cycles={}", stats.cycles);
+    // Another parent authority, the merge told to inherit, stating the carry that owes three facts.
+    let (other, _) = step_at("q3");
+    let w = with(&witness_of(&r, &other, &step_digest("q3"), &owed), "ef_inherit", 0, |e| e[0] = F128::from(1u128));
+    let mut stated = carry(&step, &step_digest("q3"), &owed, &fin);
+    stated[20..22].copy_from_slice(&other[20..22]);
+    refused(&p, "inheriting another parent's authority", &w, statement(&stated));
 }
