@@ -55,7 +55,14 @@ pub fn source() -> String {
     let (fact_defs, _) = rest.split_once(main).expect("the fact-opening program's main");
     let own = "# ======================================================================== finality: functions";
     let (consts, defs) = SOURCE.split_once(own).expect("the finality program's functions");
-    format!("{fact_consts}\n{consts}\n{functions}{fact_defs}\n{own}{defs}")
+    let sx_functions = "# ======================================================================== spx256f: functions";
+    let sx_main = "# ======================================================================== spx256f: main";
+    let (sx_consts, sx_rest) = crate::spx::SOURCE.split_once(sx_functions).expect("the SPX256f program's functions");
+    let (sx_defs, _) = sx_rest.split_once(sx_main).expect("the SPX256f program's main");
+    let shared = ["from snark_lib", "Y_TOWER =", "TWO_32 =", "B3_IV0 =", "B3_IV1 ="];
+    let sx_consts: String =
+        sx_consts.lines().filter(|l| !shared.iter().any(|x| l.starts_with(x))).map(|l| format!("{l}\n")).collect();
+    format!("{fact_consts}\n{consts}\n{sx_consts}\n{functions}{fact_defs}\n{sx_functions}{sx_defs}\n{own}{defs}")
 }
 
 /// The merge's constants and functions for the node program: the fact-opening program's and this one's, without the
@@ -98,6 +105,14 @@ pub fn placeholders() -> BTreeMap<String, String> {
         ("EF_ROUTE_PLACEHOLDER", list(route)),
     ] {
         p.insert(k.to_string(), v);
+    }
+    let [l0, l1] = cells(&crate::facts::empty());
+    let [k0, k1] = cells(&crate::reference::h(crate::facts::TAG_SPX, &[]));
+    for (k, v) in [("FX_L0_0", l0), ("FX_L0_1", l1), ("FX_KSPX0", k0), ("FX_KSPX1", k1)] {
+        p.insert(format!("{k}_PLACEHOLDER"), crate::program::literal(v));
+    }
+    for (k, v) in crate::spx::placeholders() {
+        p.entry(k).or_insert(v);
     }
     p
 }

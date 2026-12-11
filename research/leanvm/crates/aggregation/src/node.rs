@@ -89,6 +89,29 @@ pub struct EconomicMerge {
     pub reading: vault_step::econ_final::Reading,
 }
 
+/// Research build: a facts node for the second program's economic slot. It replays each facts child's list (the
+/// child's index and its facts, at most two children) and appends a fact for each signature it verifies (at most two,
+/// DSM SPX256f), and states the list.
+pub struct EconomicFacts {
+    pub kids: Vec<(usize, Vec<[u8; 32]>)>,
+    pub signatures: Vec<([u8; vault_step::spx::PK_BYTES], [u8; 32], Vec<u8>)>,
+}
+
+/// Research build: a discharge node: the carry among its children, whose owed list is the list its facts child
+/// states, owing nothing.
+pub struct EconomicDischarge {
+    pub carry: usize,
+    pub facts: usize,
+}
+
+/// Research build: the second program's economic work other than a step.
+#[derive(Clone, Copy)]
+pub enum EconomicWork<'a> {
+    Merge(&'a EconomicMerge),
+    Facts(&'a EconomicFacts),
+    Discharge(&'a EconomicDischarge),
+}
+
 /// [`aggregate`], and, with `vault`, the vault steps proven in the same node (research build): at most
 /// [`claims::VAULT_SLOTS`], a route's one step in each of its vaults, each extending its own vault's chain. The node
 /// publishes one chain a step, in the steps' order.
@@ -160,6 +183,15 @@ pub fn aggregate_economic_merge<P: Prover>(
     log_inv_rate: usize,
     merge: &EconomicMerge,
 ) -> Result<(EconomicClaims, AggregateProof, Stats), AggregateError> {
+    aggregate_economic_work::<P>(children, log_inv_rate, EconomicWork::Merge(merge))
+}
+
+/// Research build: a node of the second program doing one piece of [`EconomicWork`].
+pub fn aggregate_economic_work<P: Prover>(
+    children: &[(EconomicClaims, AggregateProof)],
+    log_inv_rate: usize,
+    work: EconomicWork<'_>,
+) -> Result<(EconomicClaims, AggregateProof, Stats), AggregateError> {
     let (first, economic): (Vec<_>, Vec<_>) = children
         .iter()
         .map(|(claims, proof)| ((claims.claims.clone(), proof.clone()), claims.economic))
@@ -175,7 +207,7 @@ pub fn aggregate_economic_merge<P: Prover>(
         log_inv_rate,
         &[],
         None,
-        Some(merge),
+        Some(work),
     )
 }
 
@@ -193,11 +225,15 @@ fn aggregate_node<P: Prover>(
     log_inv_rate: usize,
     vault: &[VaultStep],
     economic_step: Option<&EconomicStep<'_>>,
-    economic_merge: Option<&EconomicMerge>,
+    economic_work: Option<EconomicWork<'_>>,
 ) -> Result<(EconomicClaims, AggregateProof, Stats), AggregateError> {
+    let economic_merge = match economic_work {
+        Some(EconomicWork::Merge(merge)) => Some(merge),
+        _ => None,
+    };
     assert_eq!(children.len(), child_economic.len());
-    assert!(version == GuestVersion::V2 || economic_merge.is_none());
-    assert!(economic_step.is_none() || economic_merge.is_none());
+    assert!(version == GuestVersion::V2 || economic_work.is_none());
+    assert!(economic_step.is_none() || economic_work.is_none());
     assert!(version == GuestVersion::V2 || economic_step.is_none());
     // A proof decoded for the other program carries that program's point.
     if children
@@ -261,7 +297,7 @@ fn aggregate_node<P: Prover>(
         && da_root.is_none()
         && vault.is_empty()
         && economic_step.is_none()
-        && economic_merge.is_none()
+        && economic_work.is_none()
     {
         return Err(AggregateError::InvalidInput("nothing to publish"));
     }
@@ -530,6 +566,61 @@ fn aggregate_node<P: Prover>(
     if version == GuestVersion::V2 {
         hints.push("ec_on", vec![bit(economic_step.is_some())]);
         hints.push("ec_merge", vec![bit(economic_merge.is_some())]);
+        hints.push("ec_facts", vec![bit(matches!(economic_work, Some(EconomicWork::Facts(_))))]);
+        hints.push("ec_discharge", vec![bit(matches!(economic_work, Some(EconomicWork::Discharge(_))))]);
+    }
+    // Research build: a facts node. Its children's lists first, in the order given, then its own signatures.
+    if let Some(EconomicWork::Facts(facts)) = economic_work {
+        use vault_step::facts as fx;
+        const KIDS: usize = 2;
+        const SPX: usize = 2;
+        const MAX: usize = 8;
+        if facts.kids.len() > KIDS || facts.signatures.len() > SPX || facts.kids.iter().any(|(_, l)| l.len() > MAX) {
+            return Err(AggregateError::InvalidInput("more facts than a facts node takes"));
+        }
+        let mut all = Vec::new();
+        for c in 0..KIDS {
+            hints.push("fx_kid_on", vec![bit(c < facts.kids.len())]);
+            if let Some((child, list)) = facts.kids.get(c) {
+                hints.push("fx_kid", vec![count(*child)]);
+                hints.push("fx_count", vec![count(list.len())]);
+                for f in list {
+                    hints.push("fx_fact", vault_step::program::cells(f).to_vec());
+                }
+                all.extend_from_slice(list);
+            }
+        }
+        for s in 0..SPX {
+            hints.push("fx_spx_on", vec![bit(s < facts.signatures.len())]);
+            if let Some((pk, m, sig)) = facts.signatures.get(s) {
+                let (streams, _) = vault_step::spx::hints(pk, m, sig);
+                for (name, entries) in streams {
+                    for entry in entries {
+                        hints.push(&name, entry);
+                    }
+                }
+                all.push(fx::spx(pk, m));
+            }
+        }
+        economic = Some(EconomicStatement {
+            kind: EconomicKind::Facts,
+            network: fx::list(&all),
+            ..EconomicStatement::default()
+        });
+    }
+    // Research build: a discharge node: the carry child, owing nothing, when the facts child proves what it owes.
+    if let Some(EconomicWork::Discharge(d)) = economic_work {
+        hints.push("dc_carry", vec![count(d.carry)]);
+        hints.push("dc_facts", vec![count(d.facts)]);
+        let carry = child_economic
+            .get(d.carry)
+            .copied()
+            .flatten()
+            .ok_or(AggregateError::InvalidInput("a discharge needs a carry child"))?;
+        economic = Some(EconomicStatement {
+            owed: [0; 32],
+            ..carry
+        });
     }
     // Research build: the finality merge. The child stated as a step is merged (else the first child with a
     // statement, which the program refuses unless it is a step); its fields name the claim, its root before seeds

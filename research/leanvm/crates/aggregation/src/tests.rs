@@ -1599,3 +1599,71 @@ fn the_merge_takes_only_a_step_child() {
     eprintln!("NODE-V2 refused merge in {:.1} s", t.elapsed().as_secs_f64());
 }
 
+
+/// Research build: facts nodes. Leaves verify Core's own signatures from its step at 2 (the delegation by the genesis
+/// root key and the transition by the delegated key; the device's successor signature and its claim signature), a
+/// node above them states the four facts in order, and each states exactly the list it proved. Refused: a signature
+/// changed by a byte, a child's list replayed with another fact, and a child that is not a facts proof.
+#[test]
+fn facts_nodes_prove_cores_signatures_and_concatenate() {
+    StableProver::init();
+    let fields = vault_step::econ::vector_fields(ECONOMIC_VECTOR).expect("the vector");
+    let [a, _] = vault_step::econ::vector_steps(&fields).expect("two steps");
+    let step = vault_step::econ::debit_step(&a).expect("Core's step at 2");
+    let sig = |i: usize| (step.owed[i].key, step.owed[i].message, step.owed[i].signature.to_vec());
+    let fact = |i: usize| vault_step::facts::spx(&step.owed[i].key, &step.owed[i].message);
+    let node = |children: &[(EconomicClaims, AggregateProof)], facts: EconomicFacts| {
+        let t = std::time::Instant::now();
+        let out = aggregate_economic_work::<StableProver>(children, 1, EconomicWork::Facts(&facts));
+        if let Ok((_, _, stats)) = &out {
+            eprintln!("FACTS node: {} ms, cycles={}", t.elapsed().as_millis(), stats.cycles);
+        }
+        out.map(|(claims, proof, _)| (claims, proof))
+    };
+    let authority = node(&[], EconomicFacts { kids: vec![], signatures: vec![sig(1), sig(2)] }).expect("the authority's two");
+    let device = node(&[], EconomicFacts { kids: vec![], signatures: vec![sig(3), sig(0)] }).expect("the device's two");
+    let list = |facts: &[[u8; 32]]| vault_step::facts::list(facts);
+    assert_eq!(authority.0.economic.map(|e| (e.kind, e.network)), Some((EconomicKind::Facts, list(&[fact(1), fact(2)]))));
+    let both = node(
+        &[authority.clone(), device.clone()],
+        EconomicFacts { kids: vec![(0, vec![fact(1), fact(2)]), (1, vec![fact(3), fact(0)])], signatures: vec![] },
+    )
+    .expect("the four, in order");
+    assert_eq!(both.0.economic.map(|e| e.network), Some(list(&[fact(1), fact(2), fact(3), fact(0)])));
+    assert!(both.1.verify_economic(&both.0), "the facts node verifies");
+
+    let mut forged = sig(3);
+    forged.2[100] ^= 1;
+    assert_eq!(
+        node(&[], EconomicFacts { kids: vec![], signatures: vec![forged] }).err(),
+        Some(AggregateError::ProvingFailed),
+        "a signature changed by a byte"
+    );
+    assert_eq!(
+        node(&[authority.clone()], EconomicFacts { kids: vec![(0, vec![fact(1), fact(3)])], signatures: vec![] }).err(),
+        Some(AggregateError::ProvingFailed),
+        "a child's list replayed with another fact"
+    );
+    let steps = vault_step::fixture::chain(11, 1);
+    let vault = VaultStep { witness: steps[0].witness.clone(), r_prev: steps[0].r_prev };
+    let not_facts =
+        aggregate_economic::<StableProver>(&[], vec![], vec![], None, OutputClaims::All, 1, std::slice::from_ref(&vault), None)
+            .map(|(claims, proof, _)| (claims, proof))
+            .expect("a vault node");
+    assert_eq!(
+        node(&[not_facts.clone()], EconomicFacts { kids: vec![(0, vec![])], signatures: vec![] }).err(),
+        Some(AggregateError::ProvingFailed),
+        "a child that is not a facts proof"
+    );
+    // A discharge takes only a carry: offered the facts proof as the carry, it does not prove.
+    assert_eq!(
+        aggregate_economic_work::<StableProver>(
+            &[authority.clone(), device],
+            1,
+            EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 }),
+        )
+        .err(),
+        Some(AggregateError::ProvingFailed),
+        "a facts proof discharged as a carry"
+    );
+}

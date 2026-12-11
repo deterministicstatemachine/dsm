@@ -86,6 +86,12 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
     ec_merge = hint_witness("ec_merge")
     assert ec_merge * ec_merge == ec_merge
     assert ec_on * ec_merge == 0
+    ec_facts = hint_witness("ec_facts")
+    assert ec_facts * ec_facts == ec_facts
+    ec_disch = hint_witness("ec_discharge")
+    assert ec_disch * ec_disch == ec_disch
+    assert (ec_on + ec_merge) * ec_facts == 0
+    assert (ec_on + ec_merge + ec_facts) * ec_disch == 0
     if ec_merge == 1:
         ec_xm = hint_witness("ec_merges")
         assert n_children_g != 1
@@ -149,8 +155,14 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
                 own_econ[GEN ** 26] = child_pi[ec_pi]
                 own_econ[GEN ** 27] = child_pi[ec_pi * GEN]
         else:
-            for i in unroll(0, EC_CELLS):
-                own_econ[GEN ** i] = 0
+            if ec_facts == 1:
+                fx_facts(child_vaults, n_children_g, own_econ, VS_ALL, EC_OFF)
+            else:
+                if ec_disch == 1:
+                    fx_discharge(child_vaults, n_children_g, own_econ, VS_ALL, EC_OFF)
+                else:
+                    for i in unroll(0, EC_CELLS):
+                        own_econ[GEN ** i] = 0
 "#;
 
 fn first_source() -> String {

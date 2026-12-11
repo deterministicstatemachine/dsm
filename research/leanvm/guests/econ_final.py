@@ -31,6 +31,17 @@ EF_TAG_RUN_INIT = EF_TAG_RUN_INIT_PLACEHOLDER
 EF_TAG_ANCHORS = EF_TAG_ANCHORS_PLACEHOLDER
 EF_TAG_SIGN = EF_TAG_SIGN_PLACEHOLDER
 EF_TAG_OWED = EF_TAG_OWED_PLACEHOLDER
+# Facts (crates/vault_step/src/facts.rs): the empty list's digest and the SPX fact's key, two cells each; a 64-byte
+# message hashed alone (CHUNK_START | CHUNK_END | ROOT); a facts node's own signatures and facts children, and the
+# most facts a child's list replays.
+FX_L0_0 = FX_L0_0_PLACEHOLDER
+FX_L0_1 = FX_L0_1_PLACEHOLDER
+FX_KSPX0 = FX_KSPX0_PLACEHOLDER
+FX_KSPX1 = FX_KSPX1_PLACEHOLDER
+FX_MD_64 = (64 + 11 * TWO_32) * Y_TOWER
+FX_SPX = 2
+FX_KIDS = 2
+FX_MAX = 8
 # Route position p of the draw code c is member EF_ROUTE[5 c + p] of the sorted set.
 EF_ROUTE = EF_ROUTE_PLACEHOLDER
 EF_CLAIM_LEN = 50137
@@ -674,6 +685,116 @@ def ef_carry(tab, step, sd0, sd1, carry):
     carry[GEN ** 31] = cid[1]
     carry[GEN ** 32] = ow0
     carry[GEN ** 33] = ow1
+    return
+
+
+# ======================================================================== facts
+
+def fx_append(l0, l1, f0, f1):
+    # A list's digest after appending the fact (f0, f1): BLAKE3 of the 64 bytes L || f.
+    iv = [B3_IV0, B3_IV1]
+    a = [l0, l1]
+    b = [f0, f1]
+    o = StackBuf(2)
+    blake3(a, b, iv, FX_MD_64, o)
+    return o[0], o[1]
+
+
+def fx_facts(cv, ncg, own, stride: Const, off: Const):
+    # A facts node: the lists of up to FX_KIDS facts children (each child's facts hinted and replayed from the empty
+    # list to the digest it states), then up to FX_SPX signatures it verifies; it states the list of them all.
+    lb = HeapBuf(2 * (FX_KIDS + FX_SPX) + 2)
+    rbs = HeapBuf(FX_KIDS * 2 * (FX_MAX + 1))
+    cbs = HeapBuf(FX_KIDS * 2 * (FX_MAX + 1))
+    sb = HeapBuf(FX_SPX * 8)
+    lb[1] = FX_L0_0
+    lb[GEN] = FX_L0_1
+    for c in unroll(0, FX_KIDS):
+        on = hint_witness("fx_kid_on")
+        assert on * on == on
+        rb = rbs * GEN ** (c * 2 * (FX_MAX + 1))
+        cb = cbs * GEN ** (c * 2 * (FX_MAX + 1))
+        if on == 1:
+            xc = hint_witness("fx_kid")
+            assert ncg != 1
+            assert log(xc) < log(ncg)
+            kid = cv * xc ** stride * GEN ** off
+            assert kid[GEN ** 0] == 4
+            nk = hint_witness("fx_count")
+            assert log(nk) < FX_MAX + 1
+            rb[1] = FX_L0_0
+            rb[GEN] = FX_L0_1
+            cb[1] = lb[GEN ** (2 * c)]
+            cb[GEN] = lb[GEN ** (2 * c + 1)]
+            for jg in mul_range(1, nk):
+                f = StackBuf(2)
+                hint_witness(f, "fx_fact")
+                j2 = jg * jg
+                r0, r1 = fx_append(rb[j2], rb[j2 * GEN], f[0], f[1])
+                rb[j2 * GEN ** 2] = r0
+                rb[j2 * GEN ** 3] = r1
+                c0, c1 = fx_append(cb[j2], cb[j2 * GEN], f[0], f[1])
+                cb[j2 * GEN ** 2] = c0
+                cb[j2 * GEN ** 3] = c1
+            k2 = nk * nk
+            assert rb[k2] == kid[GEN ** 2]
+            assert rb[k2 * GEN] == kid[GEN ** 3]
+            lb[GEN ** (2 * c + 2)] = cb[k2]
+            lb[GEN ** (2 * c + 3)] = cb[k2 * GEN]
+        else:
+            lb[GEN ** (2 * c + 2)] = lb[GEN ** (2 * c)]
+            lb[GEN ** (2 * c + 3)] = lb[GEN ** (2 * c + 1)]
+    tab = sx_tables()
+    for s in unroll(0, FX_SPX):
+        on = hint_witness("fx_spx_on")
+        assert on * on == on
+        at = 2 * (FX_KIDS + s)
+        if on == 1:
+            pk = StackBuf(4)
+            hint_witness(pk, "sx_pk")
+            m = StackBuf(2)
+            hint_witness(m, "sx_msg")
+            sx_verify(tab, pk[0], pk[1], pk[2], pk[3], m[0], m[1])
+            b = sb * GEN ** (8 * s)
+            b[1] = FX_KSPX0
+            b[GEN] = FX_KSPX1
+            for k in unroll(0, 4):
+                b[GEN ** (2 + k)] = pk[k]
+            b[GEN ** 6] = m[0]
+            b[GEN ** 7] = m[1]
+            o = ef_chunk(b, 0, GEN ** 2, 64, 10)
+            n0, n1 = fx_append(lb[GEN ** at], lb[GEN ** (at + 1)], o[0], o[1])
+            lb[GEN ** (at + 2)] = n0
+            lb[GEN ** (at + 3)] = n1
+        else:
+            lb[GEN ** (at + 2)] = lb[GEN ** at]
+            lb[GEN ** (at + 3)] = lb[GEN ** (at + 1)]
+    own[GEN ** 0] = 4
+    own[GEN ** 1] = 0
+    own[GEN ** 2] = lb[GEN ** (2 * (FX_KIDS + FX_SPX))]
+    own[GEN ** 3] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 1)]
+    for i in unroll(4, 34):
+        own[GEN ** i] = 0
+    return
+
+
+def fx_discharge(cv, ncg, own, stride: Const, off: Const):
+    # A carry child and a facts child whose list is exactly what the carry owes: the carry, owing nothing.
+    xc = hint_witness("dc_carry")
+    xf = hint_witness("dc_facts")
+    assert ncg != 1
+    assert log(xc) < log(ncg)
+    assert log(xf) < log(ncg)
+    car = cv * xc ** stride * GEN ** off
+    fac = cv * xf ** stride * GEN ** off
+    assert car[GEN ** 0] == 3
+    assert fac[GEN ** 0] == 4
+    assert fac[GEN ** 2] == car[GEN ** 32]
+    assert fac[GEN ** 3] == car[GEN ** 33]
+    for i in unroll(0, 32):
+        own[GEN ** i] = car[GEN ** i]
+    own[GEN ** 32] = 0
+    own[GEN ** 33] = 0
     return
 
 

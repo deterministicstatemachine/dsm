@@ -98,20 +98,23 @@ pub struct EconomicStatement {
     pub owed: [u8; 32],
 }
 
-/// A step, not yet final, or a carry, the step's claim final at its cell.
+/// A step, not yet final, or a carry, the step's claim final at its cell; or facts, a list of verified facts a carry
+/// may owe (its digest in `network`, every other field zero).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EconomicKind {
     #[default]
     Step,
     Carry,
+    Facts,
 }
 
 impl EconomicKind {
-    /// The statement's mark cell: a vault chain's is 1, an economic step's 2, a carry's 3.
+    /// The statement's mark cell: a vault chain's is 1, an economic step's 2, a carry's 3, a facts list's 4.
     pub fn mark(self) -> u8 {
         match self {
             Self::Step => 2,
             Self::Carry => 3,
+            Self::Facts => 4,
         }
     }
 
@@ -119,6 +122,7 @@ impl EconomicKind {
         match mark {
             2 => Some(Self::Step),
             3 => Some(Self::Carry),
+            4 => Some(Self::Facts),
             _ => None,
         }
     }
