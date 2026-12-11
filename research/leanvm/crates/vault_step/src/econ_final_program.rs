@@ -171,8 +171,175 @@ pub fn carry_owed(step: &Slot, owed: &Owed, fin: &econ_final::Finality) -> D32 {
     crate::facts::list(&owed_facts(step, owed, fin))
 }
 
+/// The authority evidence the facts node opens: Core's encoding (`dsm/src/economic/authority.rs`) of one delegation
+/// and one transition, the device alone in its tree, on [`crate::facts::NETWORK`], with SPX256f signatures.
+pub const AUTHORITY_BYTES: usize = 100_294;
+/// Where the three structure regions of its message (tag, zero byte, the evidence) begin, and their lengths.
+pub const AUTHORITY_REGIONS: [(usize, usize); 3] = [(0, 368), (50_208, 160), (100_208, 128)];
+
+fn varint(mut v: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(b);
+            return out;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+/// The evidence's message as Core's constants fix it: `Some` where a byte is the encoding's, `None` where it is the
+/// device's (keys, nonce, version, roots, signatures) or a value the program checks by hash. Its length is the
+/// message's, padded to whole cells with zeros.
+pub fn authority_template() -> Vec<Option<u8>> {
+    use crate::econ::*;
+    let free = |n: usize| vec![None; n];
+    let fixed = |b: &[u8]| b.iter().map(|&x| Some(x)).collect::<Vec<_>>();
+    let sig = crate::spx::SIG_BYTES;
+    let spx_key_head = [&SPX256F.to_be_bytes()[..], &(crate::spx::PK_BYTES as u32).to_be_bytes()].concat();
+    let network = crate::facts::NETWORK;
+    let params: Vec<Option<u8>> = [
+        fixed(&[CLASS_GENESIS_PARAMS.to_be_bytes(), 1u16.to_be_bytes()].concat()),
+        free(32),
+        fixed(&(network.len() as u32).to_be_bytes()),
+        fixed(network),
+        free(4),
+        fixed(&spx_key_head),
+        free(crate::spx::PK_BYTES),
+    ]
+    .concat();
+    let delegation: Vec<Option<u8>> = [
+        fixed(&[CLASS_DELEGATION.to_be_bytes(), 1u16.to_be_bytes()].concat()),
+        free(32),
+        fixed(&[ROLE_ROOT_PROGRESSION.0.to_be_bytes(), ROLE_ROOT_PROGRESSION.1.to_be_bytes()].concat()),
+        fixed(&spx_key_head),
+        free(crate::spx::PK_BYTES),
+        fixed(&0u64.to_be_bytes()),
+        fixed(&crate::reference::h(TAG_DELEGATION_SENTINEL, &[])),
+        fixed(&crate::reference::h(TAG_TRANSITION_SENTINEL, &[])),
+    ]
+    .concat();
+    let transition: Vec<Option<u8>> = [
+        fixed(&[CLASS_TRANSITION.to_be_bytes(), 1u16.to_be_bytes()].concat()),
+        free(32),
+        fixed(&crate::reference::h(TAG_TRANSITION_SENTINEL, &[])),
+        free(32),
+        free(8),
+        free(32),
+    ]
+    .concat();
+    let field = |number: u8, body: Vec<Option<u8>>| -> Vec<Option<u8>> {
+        [fixed(&[number << 3 | 2]), fixed(&varint(body.len())), body].concat()
+    };
+    let signed = |object: Vec<Option<u8>>| [field(1, object), field(2, free(sig))].concat();
+    let inclusion = [fixed(&[0; 4]), free(1), fixed(&[0; 4])].concat();
+    let evidence = [
+        field(1, params),
+        field(2, signed(delegation)),
+        field(3, signed(transition)),
+        field(4, inclusion),
+        field(5, free(crate::spx::PK_BYTES)),
+        field(6, free(32)),
+    ]
+    .concat();
+    assert_eq!(evidence.len(), AUTHORITY_BYTES, "the evidence length the program is written for");
+    let mut m = [fixed(TAG_AUTHORITY_EVIDENCE), fixed(&[0]), evidence].concat();
+    m.resize(m.len().next_multiple_of(16), Some(0));
+    m
+}
+
+/// The authority evidence's message, its tag, zero byte and bytes, padded to whole cells.
+fn authority_message(evidence: &[u8]) -> Vec<u8> {
+    let mut m = [crate::econ::TAG_AUTHORITY_EVIDENCE, &[0], evidence].concat();
+    m.resize(m.len().next_multiple_of(16), 0);
+    m
+}
+
+/// What the facts node pops to open authority evidence: its three regions' bytes (in the exponent) and the two
+/// signatures' cells.
+pub fn authority_hints(evidence: &[u8]) -> Witness {
+    assert_eq!(evidence.len(), AUTHORITY_BYTES, "the evidence length the program is written for");
+    let m = authority_message(evidence);
+    let mut s = Streams::default();
+    for ((at, n), name) in AUTHORITY_REGIONS.into_iter().zip(["au_a", "au_b", "au_c"]) {
+        s.push(name, m[at..at + n].iter().map(|&b| gp(u64::from(b))).collect());
+    }
+    let cells_of = |from: usize, to: usize| -> Vec<F128> { m[16 * from..16 * to].chunks(16).map(cell).collect() };
+    s.push("au_sig", cells_of(23, 3138));
+    s.push("au_sig", cells_of(3148, 6263));
+    s.witness()
+}
+
+/// The fact the facts node states for authority evidence, computed from its bytes without Core's checks: what a
+/// forged run states, for a refusal test.
+pub fn authority_fact_unchecked(evidence: &[u8]) -> D32 {
+    use crate::econ::*;
+    use crate::reference::h;
+    let at = |a: usize, n: usize| &evidence[a..a + n];
+    let key = |a: usize| -> [u8; crate::spx::PK_BYTES] { at(a, crate::spx::PK_BYTES).try_into().expect("a key") };
+    let (params, delegation, transition) = (at(2, 125), at(134, 182), at(50_183, 140));
+    crate::facts::authority(
+        &h(TAG_AUTHORITY_EVIDENCE, &[evidence]),
+        &h(TAG_GENESIS, &[params]),
+        &h(TAG_DEVID, &[at(100_196, 64), at(100_262, 32)]),
+        &h(TAG_TRANSITION, &[transition]),
+        &crate::facts::network(crate::facts::NETWORK),
+        &key(100_196),
+        &key(63),
+        &key(180),
+        &h(TAG_DELEGATION_SIGN, &[delegation]),
+        &h(TAG_TRANSITION_SIGN, &[transition]),
+    )
+}
+
+/// The fact for authority evidence Core accepts for its own genesis, device and position: `None` when Core refuses.
+pub fn authority_fact_of(evidence: &[u8]) -> Option<D32> {
+    use crate::econ::*;
+    use crate::reference::h;
+    if evidence.len() != AUTHORITY_BYTES {
+        return None;
+    }
+    let genesis = h(TAG_GENESIS, &[&evidence[2..127]]);
+    let device = h(TAG_DEVID, &[&evidence[100_196..100_260], &evidence[100_262..100_294]]);
+    let position = h(TAG_TRANSITION, &[&evidence[50_183..50_323]]);
+    let (a, _) = authority(evidence, &genesis, &device, &position).ok()?;
+    (a.network == crate::facts::NETWORK).then_some(())?;
+    Some(crate::facts::authority(
+        &a.addr,
+        &genesis,
+        &device,
+        &position,
+        &crate::facts::network(&a.network),
+        &a.key,
+        &a.root_key,
+        &a.delegated_key,
+        &a.delegation_sign_digest,
+        &a.transition_sign_digest,
+    ))
+}
+
 pub fn placeholders() -> BTreeMap<String, String> {
     let mut p = fact::placeholders(NAMESPACE, MEMBER_LEN);
+    let template = authority_template();
+    for ((at, n), name) in AUTHORITY_REGIONS.into_iter().zip(["A", "B", "C"]) {
+        let fixed: Vec<(usize, u8)> =
+            (0..n).filter_map(|i| template[at + i].map(|b| (i, b))).collect();
+        p.insert(format!("AU_{name}_AT_PLACEHOLDER"), list(fixed.iter().map(|(i, _)| *i)));
+        p.insert(format!("AU_{name}_IS_PLACEHOLDER"), list(fixed.iter().map(|(_, b)| *b)));
+    }
+    for (k, tag) in [
+        ("AU_TAG_GEN", crate::econ::TAG_GENESIS),
+        ("AU_TAG_DLG", crate::econ::TAG_DELEGATION),
+        ("AU_TAG_DLGS", crate::econ::TAG_DELEGATION_SIGN),
+        ("AU_TAG_TRN", crate::econ::TAG_TRANSITION),
+        ("AU_TAG_TRNS", crate::econ::TAG_TRANSITION_SIGN),
+        ("AU_TAG_DEVID", crate::econ::TAG_DEVID),
+        ("AU_TAG_LEAF", crate::econ::TAG_DEV_LEAF),
+    ] {
+        p.insert(format!("{k}_PLACEHOLDER"), list(tagged(tag)));
+    }
     let route: Vec<usize> = (0..120).flat_map(route_of_code).collect();
     for (k, v) in [
         ("EF_TAG_ENTRY_PLACEHOLDER", list(tagged(crate::econ::TAG_CELL_ENTRY))),

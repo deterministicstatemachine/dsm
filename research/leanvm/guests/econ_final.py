@@ -33,12 +33,8 @@ EF_TAG_SIGN = EF_TAG_SIGN_PLACEHOLDER
 # The step's owed statement's tag (31 bytes and its zero byte), the facts' kind keys and the network's name hash,
 # two cells each: the program is built for one network.
 EF_TAG_DEBIT = EF_TAG_DEBIT_PLACEHOLDER
-FX_KAUTH0 = FX_KAUTH0_PLACEHOLDER
-FX_KAUTH1 = FX_KAUTH1_PLACEHOLDER
 FX_KSUCC0 = FX_KSUCC0_PLACEHOLDER
 FX_KSUCC1 = FX_KSUCC1_PLACEHOLDER
-FX_NET0 = FX_NET0_PLACEHOLDER
-FX_NET1 = FX_NET1_PLACEHOLDER
 # Facts (crates/vault_step/src/facts.rs): the empty list's digest and the SPX fact's key, two cells each; a 64-byte
 # message hashed alone (CHUNK_START | CHUNK_END | ROOT); a facts node's own signatures and facts children, and the
 # most facts a child's list replays.
@@ -50,6 +46,27 @@ FX_MD_64 = (64 + 11 * TWO_32) * Y_TOWER
 FX_SPX = 2
 FX_KIDS = 2
 FX_MAX = 8
+# The authority evidence (Core's verify_authority_evidence: one delegation, one transition, the device alone in its
+# tree, the program's network), its message being its tag, the zero byte and its 100,294 bytes. Its structure is in
+# three regions, from message bytes 0, 50,208 and 100,208 (368, 160 and 128 bytes); the two signatures between them
+# only the address hashes. AU_*_AT and AU_*_IS: where a region's bytes are Core's constants, and those constants.
+AU_A_AT = AU_A_AT_PLACEHOLDER
+AU_A_IS = AU_A_IS_PLACEHOLDER
+AU_B_AT = AU_B_AT_PLACEHOLDER
+AU_B_IS = AU_B_IS_PLACEHOLDER
+AU_C_AT = AU_C_AT_PLACEHOLDER
+AU_C_IS = AU_C_IS_PLACEHOLDER
+AU_TAG_GEN = AU_TAG_GEN_PLACEHOLDER
+AU_TAG_DLG = AU_TAG_DLG_PLACEHOLDER
+AU_TAG_DLGS = AU_TAG_DLGS_PLACEHOLDER
+AU_TAG_TRN = AU_TAG_TRN_PLACEHOLDER
+AU_TAG_TRNS = AU_TAG_TRNS_PLACEHOLDER
+AU_TAG_DEVID = AU_TAG_DEVID_PLACEHOLDER
+AU_TAG_LEAF = AU_TAG_LEAF_PLACEHOLDER
+FX_KAUTH0 = FX_KAUTH0_PLACEHOLDER
+FX_KAUTH1 = FX_KAUTH1_PLACEHOLDER
+FX_NET0 = FX_NET0_PLACEHOLDER
+FX_NET1 = FX_NET1_PLACEHOLDER
 # Route position p of the draw code c is member EF_ROUTE[5 c + p] of the sorted set.
 EF_ROUTE = EF_ROUTE_PLACEHOLDER
 EF_CLAIM_LEN = 50137
@@ -820,10 +837,179 @@ def fx_append(l0, l1, f0, f1):
     return o[0], o[1]
 
 
+def fx_parent(l0, l1, r0, r1, root: Const):
+    # A BLAKE3 parent node over two chaining values, flagged the root at the top.
+    m = StackBuf(4)
+    m[0] = l0
+    m[1] = l1
+    m[2] = r0
+    m[3] = r1
+    cv = StackBuf(2)
+    cv[0] = B3_IV0
+    cv[1] = B3_IV1
+    o = StackBuf(2)
+    if const(root == 1):
+        blake3(m[0:2], m[2:4], cv, const((64 + 12 * TWO_32) * Y_TOWER), o)
+    else:
+        blake3(m[0:2], m[2:4], cv, const((64 + 4 * TWO_32) * Y_TOWER), o)
+    return o
+
+
+def fx_tree(ch, base: Const):
+    # The BLAKE3 parent over the 32 chunk values from chunk `base`, not the root; level l at cell 2 (64 - 2^(6-l)).
+    lv = StackBuf(126)
+    for i in unroll(0, 64):
+        lv[i] = ch[GEN ** (2 * base + i)]
+    for l in unroll(0, 5):
+        for i in unroll(0, 2 ** (4 - l)):
+            o = fx_parent(lv[2 * (64 - 2 ** (6 - l)) + 4 * i], lv[2 * (64 - 2 ** (6 - l)) + 4 * i + 1], lv[2 * (64 - 2 ** (6 - l)) + 4 * i + 2], lv[2 * (64 - 2 ** (6 - l)) + 4 * i + 3], 0)
+            lv[2 * (64 - 2 ** (5 - l)) + 2 * i] = o[0]
+            lv[2 * (64 - 2 ** (5 - l)) + 2 * i + 1] = o[1]
+    t = StackBuf(2)
+    t[0] = lv[124]
+    t[1] = lv[125]
+    return t
+
+
+def fx_authority():
+    # The fact F_auth of the authority evidence at its address: its bytes hashed (the address), its structure
+    # Core's, and what verify_authority_evidence checks of it: the genesis its parameters recompute to (P0), the
+    # delegation and transition bound to it, chained from the sentinels, the transition to the delegation (P1, P2),
+    # the position the transition is (P3), the device id of the key and AttA, alone in the tree the transition
+    # installs (P5, P4). Its two signatures are owed as facts by the merge, over the digests it states.
+    tab = fo_table()
+    da = HeapBuf(368)
+    db = HeapBuf(160)
+    dc = HeapBuf(128)
+    ea = HeapBuf(368)
+    eb = HeapBuf(160)
+    ec = HeapBuf(128)
+    oc = HeapBuf(6272)
+    ch = HeapBuf(196)
+    ct = HeapBuf(98)
+    gm = HeapBuf(140)
+    dm = HeapBuf(205)
+    dsm = HeapBuf(210)
+    tm = HeapBuf(163)
+    tsm = HeapBuf(168)
+    im = HeapBuf(106)
+    lm = HeapBuf(45)
+    fab = HeapBuf(28)
+    hint_witness(da[0:368], "au_a")
+    hint_witness(db[0:160], "au_b")
+    hint_witness(dc[0:128], "au_c")
+    for xi in mul_range(1, GEN ** 368):
+        v = da[xi]
+        assert log(v) < 256
+        ea[xi] = tab[v]
+    for xi in mul_range(1, GEN ** 160):
+        v = db[xi]
+        assert log(v) < 256
+        eb[xi] = tab[v]
+    for xi in mul_range(1, GEN ** 128):
+        v = dc[xi]
+        assert log(v) < 256
+        ec[xi] = tab[v]
+    for i in unroll(0, len(AU_A_AT)):
+        assert ea[GEN ** AU_A_AT[i]] == AU_A_IS[i]
+    for i in unroll(0, len(AU_B_AT)):
+        assert eb[GEN ** AU_B_AT[i]] == AU_B_IS[i]
+    for i in unroll(0, len(AU_C_AT)):
+        assert ec[GEN ** AU_C_AT[i]] == AU_C_IS[i]
+    # The inclusion proof's direction byte, with no siblings: 0 or 1.
+    fl = ec[GEN ** 16]
+    assert fl * fl == fl
+    # P0: the genesis.
+    for i in unroll(0, 15):
+        gm[GEN ** i] = AU_TAG_GEN[i]
+    ef_copy(gm, 15, ea, 37, 125)
+    g0, g1 = fo_hash(gm, 140)
+    # P1, P2: the delegation's and the transition's genesis; the transition names the delegation's digest.
+    ef_same32(ea, 173, g0, g1)
+    ef_same32(eb, 14, g0, g1)
+    for i in unroll(0, 23):
+        dm[GEN ** i] = AU_TAG_DLG[i]
+        tm[GEN ** i] = AU_TAG_TRN[i]
+    for i in unroll(0, 28):
+        dsm[GEN ** i] = AU_TAG_DLGS[i]
+        tsm[GEN ** i] = AU_TAG_TRNS[i]
+    ef_copy(dm, 23, ea, 169, 182)
+    ef_copy(dsm, 28, ea, 169, 182)
+    ef_copy(tm, 23, eb, 10, 140)
+    ef_copy(tsm, 28, eb, 10, 140)
+    l0, l1 = fo_hash(dm, 205)
+    ef_same32(eb, 118, l0, l1)
+    dd0, dd1 = fo_hash(dsm, 210)
+    # P3: the position is the transition's digest.
+    ps0, ps1 = fo_hash(tm, 163)
+    td0, td1 = fo_hash(tsm, 168)
+    # P5, P4: the device id of the key and AttA is the tree's one leaf, the root the transition installs.
+    for i in unroll(0, 10):
+        im[GEN ** i] = AU_TAG_DEVID[i]
+    ef_copy(im, 10, ec, 23, 64)
+    ef_copy(im, 74, ec, 89, 32)
+    dv0, dv1 = fo_hash(im, 106)
+    for i in unroll(0, 13):
+        lm[GEN ** i] = AU_TAG_LEAF[i]
+    fo_put32(tab, lm, 13, dv0, dv1)
+    lf0, lf1 = fo_hash(lm, 45)
+    ef_same32(eb, 78, lf0, lf1)
+    # The address: the regions' cells, the signatures' hinted (only this hash reads them), 98 chunks.
+    for i in unroll(0, 23):
+        oc[GEN ** i] = ef_cell(ea, 16 * i)
+    hint_witness(oc[23:3138], "au_sig")
+    for i in unroll(0, 10):
+        oc[GEN ** (3138 + i)] = ef_cell(eb, 16 * i)
+    hint_witness(oc[3148:6263], "au_sig")
+    for i in unroll(0, 8):
+        oc[GEN ** (6263 + i)] = ef_cell(ec, 16 * i)
+    oc[GEN ** 6271] = 0
+    for c in unroll(0, 98):
+        ct[GEN ** c] = c
+    for cg in mul_range(1, GEN ** 97):
+        o = ef_chunk(oc * ef_pow2k(cg, 6), ct[cg], GEN ** 16, 64, 2)
+        c2 = cg * cg
+        ch[c2] = o[0]
+        ch[c2 * GEN] = o[1]
+    o = ef_chunk(oc * GEN ** (64 * 97), 97, GEN ** 16, 41, 2)
+    ch[GEN ** 194] = o[0]
+    ch[GEN ** 195] = o[1]
+    ta = fx_tree(ch, 0)
+    tb = fx_tree(ch, 32)
+    tc = fx_tree(ch, 64)
+    s64 = fx_parent(ta[0], ta[1], tb[0], tb[1], 0)
+    s2 = fx_parent(ch[GEN ** 192], ch[GEN ** 193], ch[GEN ** 194], ch[GEN ** 195], 0)
+    s34 = fx_parent(tc[0], tc[1], s2[0], s2[1], 0)
+    ad = fx_parent(s64[0], s64[1], s34[0], s34[1], 1)
+    # F_auth, as the merge computes it.
+    fab[1] = FX_KAUTH0
+    fab[GEN] = FX_KAUTH1
+    fab[GEN ** 2] = ad[0]
+    fab[GEN ** 3] = ad[1]
+    fab[GEN ** 4] = g0
+    fab[GEN ** 5] = g1
+    fab[GEN ** 6] = dv0
+    fab[GEN ** 7] = dv1
+    fab[GEN ** 8] = ps0
+    fab[GEN ** 9] = ps1
+    fab[GEN ** 10] = FX_NET0
+    fab[GEN ** 11] = FX_NET1
+    for k in unroll(0, 4):
+        fab[GEN ** (12 + k)] = ef_cell(ec, 23 + 16 * k)
+        fab[GEN ** (16 + k)] = ef_cell(ea, 98 + 16 * k)
+        fab[GEN ** (20 + k)] = ef_cell(ea, 215 + 16 * k)
+    fab[GEN ** 24] = dd0
+    fab[GEN ** 25] = dd1
+    fab[GEN ** 26] = td0
+    fab[GEN ** 27] = td1
+    f = ef_chunk(fab, 0, GEN ** 7, 64, 10)
+    return f
+
+
 def fx_facts(cv, ncg, own, stride: Const, off: Const):
     # A facts node: the lists of up to FX_KIDS facts children (each child's facts hinted and replayed from the empty
     # list to the digest it states), then up to FX_SPX signatures it verifies; it states the list of them all.
-    lb = HeapBuf(2 * (FX_KIDS + FX_SPX) + 2)
+    lb = HeapBuf(2 * (FX_KIDS + FX_SPX) + 4)
     rbs = HeapBuf(FX_KIDS * 2 * (FX_MAX + 1))
     cbs = HeapBuf(FX_KIDS * 2 * (FX_MAX + 1))
     sb = HeapBuf(FX_SPX * 8)
@@ -889,10 +1075,21 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
         else:
             lb[GEN ** (at + 2)] = lb[GEN ** at]
             lb[GEN ** (at + 3)] = lb[GEN ** (at + 1)]
+    # The authority evidence's fact, last.
+    au = hint_witness("fx_auth_on")
+    assert au * au == au
+    if au == 1:
+        fa = fx_authority()
+        a0, a1 = fx_append(lb[GEN ** (2 * (FX_KIDS + FX_SPX))], lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 1)], fa[0], fa[1])
+        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 2)] = a0
+        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 3)] = a1
+    else:
+        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 2)] = lb[GEN ** (2 * (FX_KIDS + FX_SPX))]
+        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 3)] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 1)]
     own[GEN ** 0] = 4
     own[GEN ** 1] = 0
-    own[GEN ** 2] = lb[GEN ** (2 * (FX_KIDS + FX_SPX))]
-    own[GEN ** 3] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 1)]
+    own[GEN ** 2] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 2)]
+    own[GEN ** 3] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 3)]
     for i in unroll(4, 34):
         own[GEN ** i] = 0
     return

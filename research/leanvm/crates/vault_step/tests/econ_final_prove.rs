@@ -205,3 +205,25 @@ fn the_authority_is_proven_once_and_inherited_while_it_stays() {
     stated[20..22].copy_from_slice(&other[20..22]);
     refused(&p, "inheriting another parent's authority", &w, statement(&stated));
 }
+
+/// Core's authority evidence fits the template the facts node checks it against, byte for byte where the template
+/// fixes it, and the fact the facts node states of it is the one the merge owes for Core's step.
+#[test]
+fn the_authority_leaf_states_the_fact_the_merge_owes() {
+    use vault_step::econ_final_program::{authority_fact_of, authority_fact_unchecked, authority_template};
+    let fields = vector_fields(STEPS).expect("the step vector's fields");
+    let evidence = fields["authority"];
+    let template = authority_template();
+    let message = [vault_step::econ::TAG_AUTHORITY_EVIDENCE, &[0], evidence].concat();
+    for (i, t) in template.iter().enumerate() {
+        if let Some(b) = t {
+            assert_eq!(message.get(i).copied().unwrap_or(0), *b, "message byte {i}");
+        }
+    }
+    let fact = authority_fact_of(evidence).expect("Core accepts its evidence");
+    assert_eq!(fact, authority_fact_unchecked(evidence));
+    let r = at("q2", [1, 2]);
+    let fin = vault_step::econ_final::reading(&r).expect("Final");
+    let (step, owed) = step_at("q2");
+    assert_eq!(fact, authority_fact(&step, &owed, &fin));
+}

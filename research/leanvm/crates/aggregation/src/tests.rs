@@ -1623,13 +1623,13 @@ fn facts_nodes_prove_cores_signatures_and_concatenate() {
         }
         out.map(|(claims, proof, _)| (claims, proof))
     };
-    let authority = node(&[], EconomicFacts { kids: vec![], signatures: vec![sig(1), sig(2)] }).expect("the authority's two");
-    let device = node(&[], EconomicFacts { kids: vec![], signatures: vec![sig(3), sig(0)] }).expect("the device's two");
+    let authority = node(&[], EconomicFacts { kids: vec![], signatures: vec![sig(1), sig(2)], authority: None }).expect("the authority's two");
+    let device = node(&[], EconomicFacts { kids: vec![], signatures: vec![sig(3), sig(0)], authority: None }).expect("the device's two");
     let list = |facts: &[[u8; 32]]| vault_step::facts::list(facts);
     assert_eq!(authority.0.economic.map(|e| (e.kind, e.network)), Some((EconomicKind::Facts, list(&[fact(1), fact(2)]))));
     let both = node(
         &[authority.clone(), device.clone()],
-        EconomicFacts { kids: vec![(0, vec![fact(1), fact(2)]), (1, vec![fact(3), fact(0)])], signatures: vec![] },
+        EconomicFacts { kids: vec![(0, vec![fact(1), fact(2)]), (1, vec![fact(3), fact(0)])], signatures: vec![], authority: None },
     )
     .expect("the four, in order");
     assert_eq!(both.0.economic.map(|e| e.network), Some(list(&[fact(1), fact(2), fact(3), fact(0)])));
@@ -1638,12 +1638,12 @@ fn facts_nodes_prove_cores_signatures_and_concatenate() {
     let mut forged = sig(3);
     forged.2[100] ^= 1;
     assert_eq!(
-        node(&[], EconomicFacts { kids: vec![], signatures: vec![forged] }).err(),
+        node(&[], EconomicFacts { kids: vec![], signatures: vec![forged], authority: None }).err(),
         Some(AggregateError::ProvingFailed),
         "a signature changed by a byte"
     );
     assert_eq!(
-        node(&[authority.clone()], EconomicFacts { kids: vec![(0, vec![fact(1), fact(3)])], signatures: vec![] }).err(),
+        node(&[authority.clone()], EconomicFacts { kids: vec![(0, vec![fact(1), fact(3)])], signatures: vec![], authority: None }).err(),
         Some(AggregateError::ProvingFailed),
         "a child's list replayed with another fact"
     );
@@ -1654,7 +1654,7 @@ fn facts_nodes_prove_cores_signatures_and_concatenate() {
             .map(|(claims, proof, _)| (claims, proof))
             .expect("a vault node");
     assert_eq!(
-        node(&[not_facts.clone()], EconomicFacts { kids: vec![(0, vec![])], signatures: vec![] }).err(),
+        node(&[not_facts.clone()], EconomicFacts { kids: vec![(0, vec![])], signatures: vec![], authority: None }).err(),
         Some(AggregateError::ProvingFailed),
         "a child that is not a facts proof"
     );
@@ -1669,4 +1669,47 @@ fn facts_nodes_prove_cores_signatures_and_concatenate() {
         Some(AggregateError::ProvingFailed),
         "a facts proof discharged as a carry"
     );
+}
+
+/// Research build: a facts node opens Core's authority evidence (100,294 bytes) and states its fact, the one the
+/// merge owes for Core's step: the evidence hashed to its address, its structure Core's, P0 to P5 checked. Changed
+/// where Core's checks read it, each stating the fact of the changed bytes, it does not prove.
+#[test]
+fn an_authority_leaf_proves_cores_evidence() {
+    StableProver::init();
+    let fields = vault_step::econ::vector_fields(ECONOMIC_VECTOR).expect("the vector");
+    let evidence = fields["authority"].to_vec();
+    let fact = vault_step::econ_final_program::authority_fact_of(&evidence).expect("Core accepts its evidence");
+    let node = |evidence: Vec<u8>| {
+        let t = std::time::Instant::now();
+        let facts = EconomicFacts { kids: vec![], signatures: vec![], authority: Some(evidence) };
+        let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts));
+        if let Ok((_, proof, stats)) = &out {
+            eprintln!(
+                "AUTHORITY leaf: {} ms, cycles={}, proof={} B",
+                t.elapsed().as_millis(),
+                stats.cycles,
+                proof.to_bytes().len()
+            );
+        }
+        out.map(|(claims, proof, _)| (claims, proof))
+    };
+    let (claims, proof) = node(evidence.clone()).expect("Core's evidence");
+    assert_eq!(claims.economic.map(|e| e.network), Some(vault_step::facts::list(&[fact])));
+    assert!(proof.verify_economic(&claims), "the authority leaf verifies");
+    let changed = |what: &str, at: usize, to: u8| {
+        let mut e = evidence.clone();
+        e[at] = to;
+        assert_ne!(e, evidence);
+        assert_eq!(node(e).err(), Some(AggregateError::ProvingFailed), "{what}");
+    };
+    changed("another role than root progression", 134 + 36 + 1, 2);
+    changed("a delegation number other than 0", 134 + 46 + 64 + 7, 1);
+    changed("the delegation's genesis", 134 + 4, evidence[134 + 4] ^ 1);
+    changed("the transition's genesis", 50_183 + 4, evidence[50_183 + 4] ^ 1);
+    changed("a transition naming another delegation", 50_183 + 108, evidence[50_183 + 108] ^ 1);
+    changed("another tree root than the device's leaf", 50_183 + 68, evidence[50_183 + 68] ^ 1);
+    changed("another network", 2 + 4 + 32 + 4, b'x');
+    changed("an inclusion direction byte of 2", 100_185 + 4, 2);
+    changed("an inclusion of one sibling", 100_185, 1);
 }
