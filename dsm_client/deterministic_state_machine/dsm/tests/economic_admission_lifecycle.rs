@@ -1954,6 +1954,12 @@ fn put(out: &mut Vec<u8>, name: &str, bytes: &[u8]) {
 }
 
 fn debit_step_vector() -> Vec<u8> {
+    register_vector(3)
+}
+
+/// The debit vector's register through position `last`: the faucet claim at 1, the two pinned transfers at 2 and 3,
+/// and from 4 on a transfer of 1 a position, its fields prefixed `p{q}_`. Through 3 it is the pinned vector.
+fn register_vector(last: u64) -> Vec<u8> {
     use dsm::common::domain_tags::TAG_DSM_ECONOMIC_TRANSITION_WITNESS_OBJ;
     use dsm::core::identity::directory::DirectoryEntry;
     use dsm::economic::admission::{dsm_economic_operation_id, dsm_operation_digest};
@@ -2108,10 +2114,13 @@ fn debit_step_vector() -> Vec<u8> {
     let mut previous = first.root;
     let mut balance = ERA_FAUCET_PAYOUT;
     // The second step's fields carry the prefix `next_`.
-    for (position, prefix, sent, to, nonce) in [
-        (2u64, "", 0x0A0Bu64, 0x33u8, 7u8),
-        (3, "next_", 0x0105, 0x44, 8),
-    ] {
+    let mut steps: Vec<(u64, String, u64, u8, Vec<u8>)> =
+        vec![(2, String::new(), 0x0A0B, 0x33, vec![7; 32]), (3, "next_".to_string(), 0x0105, 0x44, vec![8; 32])];
+    for q in 4..=last {
+        steps.push((q, format!("p{q}_"), 1, 0x44, [[0x4E; 24].as_slice(), &q.to_be_bytes()].concat()));
+    }
+    steps.truncate(usize::try_from(last.saturating_sub(1)).expect("a position count"));
+    for (position, prefix, sent, to, nonce) in steps {
         let unsigned = Operation::Transfer {
             to_device_id: vec![to; 32],
             to_genesis: [0x6E; 32],
@@ -2120,7 +2129,7 @@ fn debit_step_vector() -> Vec<u8> {
             token_policy: dsm::core::token::era_policy::era_policy_bytes().to_vec(),
             terms_commitment: dsm::types::operations::TransferTerms {
                 token_id: b"ERA".to_vec(),
-                nonce: vec![nonce; 32],
+                nonce,
                 mode: TransactionMode::Unilateral,
                 memo: String::new(),
                 salt: vec![0x5A; 32],
@@ -2259,6 +2268,23 @@ fn debit_step_vector() -> Vec<u8> {
         put("to_genesis", &[0x6E; 32]);
     }
     out
+}
+
+/// A longer register is the pinned vector and more: its first bytes are the pinned vector's. With
+/// `DSM_REGISTER_POSITIONS=n` set, the register through position `n` is written beside the build's other test output,
+/// for the research benchmark (research/leanvm, `measure_econ`); it is never kept in the tree.
+#[test]
+fn a_longer_register_extends_the_pinned_vector() {
+    let pinned = debit_step_vector();
+    let longer = register_vector(5);
+    assert_eq!(&longer[..pinned.len()], pinned.as_slice(), "positions 1 to 3 as pinned");
+    assert!(longer.len() > pinned.len(), "positions 4 and 5 follow");
+    if let Ok(n) = std::env::var("DSM_REGISTER_POSITIONS") {
+        let n: u64 = n.parse().expect("DSM_REGISTER_POSITIONS is a position");
+        let path = format!("{}/economic_register_{n}.bin", env!("CARGO_TARGET_TMPDIR"));
+        std::fs::write(&path, register_vector(n)).expect("the build's test directory is writable");
+        eprintln!("the register through position {n} is in {path}");
+    }
 }
 
 #[test]

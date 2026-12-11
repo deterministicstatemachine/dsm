@@ -249,7 +249,23 @@ fn put_commit(out: &mut Vec<u8>, prefix: &str, commit: &ByteCommit) -> Result<()
 fn root_cell_vector() -> Result<Vec<u8>, String> {
     let debit = std::fs::read(DEBIT_STEP_VECTOR)
         .map_err(|e| format!("tests/vectors/economic_debit_step.bin cannot be read ({e})"))?;
-    let debit = fields(&debit)?;
+    cells_vector(&debit, &[1, 2, 3])
+}
+
+/// The debit vector's field prefix for position `q`.
+fn prefix_of(q: u64) -> String {
+    match q {
+        1 => "first_".to_string(),
+        2 => String::new(),
+        3 => "next_".to_string(),
+        _ => format!("p{q}_"),
+    }
+}
+
+/// The cells of `positions` of a register vector (the debit vector, or a longer register with the same fields),
+/// each written as a writer writes it and read Final by Core's reader, under the names `q{q}_`.
+fn cells_vector(debit: &[u8], positions: &[u64]) -> Result<Vec<u8>, String> {
+    let debit = fields(debit)?;
     let network = field(&debit, "network")?;
     if network != BETA_NETWORK_ID {
         return Err(format!("the debit vector is for network {network:?}"));
@@ -282,10 +298,15 @@ fn root_cell_vector() -> Result<Vec<u8>, String> {
 
     // Position 1's parent is the activation root; each later position's is
     // the root before it, so position 2's is the debit vector's `root_prev`.
-    let mut parent_root = activate(EconomicActivationSnapshot::fresh())
+    let activation = activate(EconomicActivationSnapshot::fresh())
         .map_err(|e| format!("{e:?}"))?
         .economic_root();
-    for (position, debit_prefix) in [(1u64, "first_"), (2, ""), (3, "next_")] {
+    for &position in positions {
+        let debit_prefix = prefix_of(position);
+        let parent_root = match position {
+            1 => activation,
+            q => digest32(field(&debit, &format!("{}root", prefix_of(q - 1)))?, "the root before")?,
+        };
         if position == 2 {
             assert_eq!(parent_root, digest32(field(&debit, "root_prev")?, "root_prev")?);
         }
@@ -356,9 +377,31 @@ fn root_cell_vector() -> Result<Vec<u8>, String> {
         }
         put(&mut out, &q("held_id"), &held_id)?;
         put(&mut out, &q("state"), b"Final")?;
-        parent_root = root;
     }
     Ok(out)
+}
+
+/// A position's cell does not depend on which other positions are written beside it. With
+/// `DSM_REGISTER_POSITIONS=n` set, the cells of positions 2 and `n` of the longer register
+/// (`economic_admission_lifecycle`'s `a_longer_register_extends_the_pinned_vector`) are written beside the build's
+/// other test output, for the research benchmark; they are never kept in the tree.
+#[test]
+fn a_cell_is_written_alone_as_beside_others() -> Result<(), String> {
+    let debit = std::fs::read(DEBIT_STEP_VECTOR).map_err(|e| format!("{e}"))?;
+    let all = fields(&cells_vector(&debit, &[1, 2, 3])?)?;
+    let alone = fields(&cells_vector(&debit, &[3])?)?;
+    for (name, bytes) in alone.iter().filter(|(n, _)| n.starts_with("q3_")) {
+        assert_eq!(field(&all, name)?, bytes.as_slice(), "{name}");
+    }
+    if let Ok(n) = std::env::var("DSM_REGISTER_POSITIONS") {
+        let n: u64 = n.parse().map_err(|e| format!("DSM_REGISTER_POSITIONS: {e}"))?;
+        let register = format!("{}/economic_register_{n}.bin", env!("CARGO_TARGET_TMPDIR"));
+        let bytes = std::fs::read(&register).map_err(|e| format!("{register}: {e}"))?;
+        let path = format!("{}/economic_register_{n}_cells.bin", env!("CARGO_TARGET_TMPDIR"));
+        std::fs::write(&path, cells_vector(&bytes, &[2, n])?).map_err(|e| format!("{path}: {e}"))?;
+        eprintln!("the cells of positions 2 and {n} are in {path}");
+    }
+    Ok(())
 }
 
 #[test]

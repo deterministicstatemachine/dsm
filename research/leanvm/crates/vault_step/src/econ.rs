@@ -915,6 +915,33 @@ pub fn vector_fields(mut rest: &[u8]) -> Option<std::collections::BTreeMap<&str,
     Some(fields)
 }
 
+/// The step at position `q` (2 or more) of a register vector, from the root position q − 1 leaves: the debit
+/// vector's steps at 2 and 3, and from 4 on a longer register's (Core's `a_longer_register_extends_the_pinned_vector`),
+/// whose fields are prefixed `p{q}_`.
+pub fn vector_step_at<'a>(fields: &std::collections::BTreeMap<&str, &'a [u8]>, q: u64) -> Option<StepInputs<'a>> {
+    let prefix = |q: u64| match q {
+        1 => "first_".to_string(),
+        2 => String::new(),
+        3 => "next_".to_string(),
+        _ => format!("p{q}_"),
+    };
+    if q < 2 {
+        return None;
+    }
+    let [first, _] = vector_steps(fields)?;
+    let p = prefix(q);
+    let get = |name: &str| fields.get(format!("{p}{name}").as_str()).copied();
+    Some(StepInputs {
+        position_prev: q - 1,
+        root_prev: fields.get(format!("{}root", prefix(q - 1)).as_str())?.to_vec().try_into().ok()?,
+        claim: get("claim")?,
+        manifest: get("manifest")?,
+        witness: get("witness")?,
+        successor: get("successor")?,
+        ..first
+    })
+}
+
 /// The vector's two consecutive steps, at positions 2 and 3, as a peer reads them: the second from the state the
 /// first leaves.
 pub fn vector_steps<'a>(fields: &std::collections::BTreeMap<&str, &'a [u8]>) -> Option<[StepInputs<'a>; 2]> {
