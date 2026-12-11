@@ -630,11 +630,43 @@ def fx_bytes(tab, d, e, n: Const):
     return
 
 
+def fx_chunk16(pc, ctr):
+    # The chaining value of one whole BLAKE3 chunk (16 blocks of 64 bytes), the cells from pc, its counter ctr; not
+    # the root. ef_chunk's value for 16 blocks, its flags constant: CHUNK_START on the first block, CHUNK_END on the
+    # last. Its 64 cells are read once, and no block allocates or branches.
+    m = StackBuf(64)
+    for k in unroll(0, 64):
+        m[k] = pc[GEN ** k]
+    cv = StackBuf(34)
+    cv[0] = B3_IV0
+    cv[1] = B3_IV1
+    blake3(m[0:2], m[2:4], cv[0:2], const((64 + TWO_32) * Y_TOWER) + ctr, cv[2:4])
+    blake3(m[4:6], m[6:8], cv[2:4], const(64 * Y_TOWER) + ctr, cv[4:6])
+    blake3(m[8:10], m[10:12], cv[4:6], const(64 * Y_TOWER) + ctr, cv[6:8])
+    blake3(m[12:14], m[14:16], cv[6:8], const(64 * Y_TOWER) + ctr, cv[8:10])
+    blake3(m[16:18], m[18:20], cv[8:10], const(64 * Y_TOWER) + ctr, cv[10:12])
+    blake3(m[20:22], m[22:24], cv[10:12], const(64 * Y_TOWER) + ctr, cv[12:14])
+    blake3(m[24:26], m[26:28], cv[12:14], const(64 * Y_TOWER) + ctr, cv[14:16])
+    blake3(m[28:30], m[30:32], cv[14:16], const(64 * Y_TOWER) + ctr, cv[16:18])
+    blake3(m[32:34], m[34:36], cv[16:18], const(64 * Y_TOWER) + ctr, cv[18:20])
+    blake3(m[36:38], m[38:40], cv[18:20], const(64 * Y_TOWER) + ctr, cv[20:22])
+    blake3(m[40:42], m[42:44], cv[20:22], const(64 * Y_TOWER) + ctr, cv[22:24])
+    blake3(m[44:46], m[46:48], cv[22:24], const(64 * Y_TOWER) + ctr, cv[24:26])
+    blake3(m[48:50], m[50:52], cv[24:26], const(64 * Y_TOWER) + ctr, cv[26:28])
+    blake3(m[52:54], m[54:56], cv[26:28], const(64 * Y_TOWER) + ctr, cv[28:30])
+    blake3(m[56:58], m[58:60], cv[28:30], const(64 * Y_TOWER) + ctr, cv[30:32])
+    blake3(m[60:62], m[62:64], cv[30:32], const((64 + 2 * TWO_32) * Y_TOWER) + ctr, cv[32:34])
+    o = StackBuf(2)
+    o[0] = cv[32]
+    o[1] = cv[33]
+    return o
+
+
 def fx_chunks(oc, ch, ct, nfull: Const, last_blocks: Const, last_len: Const):
     # The chaining values of a message's chunks: nfull whole ones, then one of last_blocks blocks, its last
     # last_len bytes long.
     for cg in mul_range(1, GEN ** nfull):
-        o = ef_chunk(oc * ef_pow2k(cg, 6), ct[cg], GEN ** 16, 64, 2)
+        o = fx_chunk16(oc * ef_pow2k(cg, 6), ct[cg])
         c2 = cg * cg
         ch[c2] = o[0]
         ch[c2 * GEN] = o[1]
@@ -853,10 +885,8 @@ def fx_successor():
     od = HeapBuf(3132)
     tp = HeapBuf(3140)
     ad = HeapBuf(6260)
-    up0 = HeapBuf(3115)
-    ur3 = HeapBuf(3115)
-    uq4 = HeapBuf(3115)
-    ur4 = HeapBuf(3115)
+    lr3 = HeapBuf(520)
+    lr4 = HeapBuf(520)
     cm = HeapBuf(250)
     ch = HeapBuf(196)
     ch2 = HeapBuf(100)
@@ -904,20 +934,51 @@ def fx_successor():
         assert th[GEN ** (62 + i)] == ah[GEN ** (75 + i)]
         assert th[GEN ** (94 + i)] == ah[GEN ** (109 + i)]
         assert tt[GEN ** (27 + i)] == at_[GEN ** (24 + i)]
-    # The signature's whole cells of the digest's message, cut once.
+    # The signature's whole cells of the digest's message, each cut once (fx_unit), and as each is cut the tip's
+    # cell and the evidence's cell that end with its first bytes are written: the tip's cell i is unit i's bytes
+    # 3-16 and unit i+1's first 3, the evidence's unit i's bytes 4-16 and unit i+1's first 4. Six units an
+    # iteration; only the last unit's two remainders pass to the next iteration, through lr3 and lr4.
     hint_witness(od[16:3131], "su_unit")
     ub = od * GEN ** 16
-    for xi in mul_range(1, GEN ** 3115):
-        p0, r3, q4, r4 = fx_unit(tab, ub[xi])
-        up0[xi] = p0
-        ur3[xi] = r3
-        uq4[xi] = q4
-        ur4[xi] = r4
+    tb = tp * GEN ** 22
+    abb = ad * GEN ** 23
+    p0_0, r3_0, q4_0, r4_0 = fx_unit(tab, ub[1])
+    lr3[1] = r3_0
+    lr4[1] = r4_0
+    ub1 = ub * GEN
+    for xi in mul_range(1, GEN ** 519):
+        x2 = xi * xi
+        x6 = x2 * x2 * x2
+        bp = ub1 * x6
+        tq = tb * x6
+        aq = abb * x6
+        pr3 = lr3[xi]
+        pr4 = lr4[xi]
+        p0_0, r3_0, q4_0, r4_0 = fx_unit(tab, bp[1])
+        tq[1] = pr3 + Y_TOWER * GEN ** 40 * p0_0
+        aq[1] = pr4 + Y_TOWER * GEN ** 32 * q4_0
+        p0_1, r3_1, q4_1, r4_1 = fx_unit(tab, bp[GEN])
+        tq[GEN] = r3_0 + Y_TOWER * GEN ** 40 * p0_1
+        aq[GEN] = r4_0 + Y_TOWER * GEN ** 32 * q4_1
+        p0_2, r3_2, q4_2, r4_2 = fx_unit(tab, bp[GEN ** 2])
+        tq[GEN ** 2] = r3_1 + Y_TOWER * GEN ** 40 * p0_2
+        aq[GEN ** 2] = r4_1 + Y_TOWER * GEN ** 32 * q4_2
+        p0_3, r3_3, q4_3, r4_3 = fx_unit(tab, bp[GEN ** 3])
+        tq[GEN ** 3] = r3_2 + Y_TOWER * GEN ** 40 * p0_3
+        aq[GEN ** 3] = r4_2 + Y_TOWER * GEN ** 32 * q4_3
+        p0_4, r3_4, q4_4, r4_4 = fx_unit(tab, bp[GEN ** 4])
+        tq[GEN ** 4] = r3_3 + Y_TOWER * GEN ** 40 * p0_4
+        aq[GEN ** 4] = r4_3 + Y_TOWER * GEN ** 32 * q4_4
+        p0_5, r3_5, q4_5, r4_5 = fx_unit(tab, bp[GEN ** 5])
+        tq[GEN ** 5] = r3_4 + Y_TOWER * GEN ** 40 * p0_5
+        aq[GEN ** 5] = r4_4 + Y_TOWER * GEN ** 32 * q4_5
+        lr3[xi * GEN] = r3_5
+        lr4[xi * GEN] = r4_5
     # Where the heads and tails meet the pieces.
-    assert fx_value(th, 349, 3) == up0[1]
-    assert fx_value(ah, 364, 4) == uq4[1]
-    assert fx_value(tt, 0, 13) == ur3[GEN ** 3114]
-    assert fx_value(at_, 0, 12) == ur4[GEN ** 3114]
+    assert fx_value(th, 349, 3) == p0_0
+    assert fx_value(ah, 364, 4) == q4_0
+    assert fx_value(tt, 0, 13) == lr3[GEN ** 519]
+    assert fx_value(at_, 0, 12) == lr4[GEN ** 519]
     # The digest's message: 37 + 50,069 bytes, 49 chunks.
     for i in unroll(0, 16):
         od[GEN ** i] = ef_cell(oh, 16 * i)
@@ -932,9 +993,6 @@ def fx_successor():
     # The tip's message: 30 + 96 + 4 + 50,069 + 4 + 32 + 1 bytes, 50 chunks.
     for i in unroll(0, 22):
         tp[GEN ** i] = ef_cell(th, 16 * i)
-    tb = tp * GEN ** 22
-    for xi in mul_range(1, GEN ** 3114):
-        tb[xi] = ur3[xi] + Y_TOWER * GEN ** 40 * up0[xi * GEN]
     for i in unroll(0, 4):
         tp[GEN ** (3136 + i)] = ef_cell(tt, 16 * i)
     fx_chunks(tp, ch2, ct, 49, 1, 60)
@@ -947,9 +1005,6 @@ def fx_successor():
     # The evidence's message: 39 + 100,103 bytes, 98 chunks.
     for i in unroll(0, 23):
         ad[GEN ** i] = ef_cell(ah, 16 * i)
-    abb = ad * GEN ** 23
-    for xi in mul_range(1, GEN ** 3114):
-        abb[xi] = ur4[xi] + Y_TOWER * GEN ** 32 * uq4[xi * GEN]
     for i in unroll(0, 6):
         ad[GEN ** (3137 + i)] = ef_cell(at_, 16 * i)
     hint_witness(ad[3143:6258], "su_s2")

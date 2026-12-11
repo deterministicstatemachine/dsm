@@ -2003,6 +2003,27 @@ fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfe
     assert_eq!((s2.claim_prev, s2.proof_prev), (s1.claim, s1.proof), "K_2 names K_1's claim and proof");
     eprintln!("PROGRESSION position 2 in {:.1} s", t.elapsed().as_secs_f64());
 
+    // The same facts proven one obligation a proof and joined by facts nodes: [S2] from A, [S2, S1] from B (A's list
+    // and its own signature), [F_succ] from S, and the join of B's and S's lists. The unchanged discharge takes the
+    // join to the same K_2; a join of B's list alone, which owes the successor still, is refused.
+    let fx = |s: &vault_step::econ::Signed<'_>| vault_step::facts::spx(&s.key, &s.message);
+    let succ2 = vault_step::econ_final_program::successor_fact_unchecked(a.successor);
+    let fa2 = timed("split: S2", work(&[], EconomicWork::Facts(&facts(vec![], vec![&d[3]]))));
+    let fb2 = timed("split: S2 and S1", work(&[fa2], EconomicWork::Facts(&facts(vec![(0, vec![fx(&d[3])])], vec![&d[0]]))));
+    let fs2 = timed("split: successor", work(&[], EconomicWork::Facts(&EconomicFacts { successor: Some(a.successor.to_vec()), ..facts(vec![], vec![]) })));
+    let join = timed(
+        "split: join",
+        work(&[fb2.clone(), fs2], EconomicWork::Facts(&facts(vec![(0, vec![fx(&d[3]), fx(&d[0])]), (1, vec![succ2])], vec![]))),
+    );
+    assert_eq!(list_of(&join), c2.owed, "the join states the list the carry owes");
+    let k2_split = timed("discharge 2 from the join", work(&[carry2_kept.clone(), join], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })));
+    assert_eq!(k2_split.0.economic, k2.0.economic, "the same K_2 statement as from one facts node");
+    assert_eq!(
+        work(&[carry2_kept.clone(), fb2], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })).err(),
+        Some(AggregateError::ProvingFailed),
+        "a facts node that does not prove the successor's fact"
+    );
+
     // ---- the receiving endpoint: the head it is given, checked by Core's reading of the head's cell ----
     // The reads are the vector's: each position's cell as Core's writer writes it, which Core's own reader reads
     // Final (dsm/tests/economic_root_cell_vector.rs). An endpoint reads the seats itself; nothing before the head is

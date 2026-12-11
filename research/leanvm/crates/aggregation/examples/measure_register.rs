@@ -221,6 +221,10 @@ fn threads(arg: Option<&String>) {
         StableProver::set_num_threads(t.parse().expect("threads"));
     }
     StableProver::init();
+    // The program is compiled once per process, on first use: here, so that no proof's time includes it.
+    let t = Instant::now();
+    let code = aggregation::guest_of(GuestVersion::V2).prog.len();
+    println!("setup: program of {code} instructions compiled in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
 }
 
 fn main() {
@@ -301,10 +305,91 @@ fn main() {
             };
             save_node(&format!("{dir}/{name}.node"), &made);
         }
+        Some("profile") => {
+            // Each obligation of a transfer's facts node alone, then together: `profile <dir> <q> <which> [threads]`,
+            // which = successor | sig1 | sig2 | all | none.
+            let [_, dir, q, which, rest @ ..] = &args[..] else { panic!("{usage}") };
+            threads(rest.first());
+            let q: u64 = q.parse().expect("q");
+            let step_bytes = read(&format!("{dir}/step{q}.in"));
+            let step_fields = vector_fields(&step_bytes).expect("the step");
+            let i = load_step(&step_fields);
+            let debit = debit_step(&i).expect("Core's step");
+            let d = &debit.owed;
+            let sigs: Vec<&vault_step::econ::Signed<'_>> = match which.as_str() {
+                "sig1" => vec![&d[3]],
+                "sig2" | "all" => vec![&d[3], &d[0]],
+                _ => vec![],
+            };
+            let facts = EconomicFacts {
+                kids: vec![],
+                signatures: sigs.into_iter().map(|s| (s.key, s.message, s.signature.to_vec())).collect(),
+                authority: None,
+                successor: matches!(which.as_str(), "successor" | "all").then(|| i.successor.to_vec()),
+                faucet_successor: None,
+                release: None,
+            };
+            let t = Instant::now();
+            let (claims, proof, stats) = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts)).expect("proves");
+            let prove = t.elapsed();
+            assert!(proof.verify_economic(&claims), "verifies");
+            println!(
+                "profile {which}: cycles={} prove_ms={:.0} rows={:?} committed={} memory_used={} proof_bytes={} peak_mb={:.0}",
+                stats.cycles,
+                prove.as_secs_f64() * 1e3,
+                stats.table_heights,
+                stats.total_committed,
+                stats.memory_used,
+                proof.to_bytes().len(),
+                peak_mb()
+            );
+        }
+        Some("split") => {
+            // The facts a transfer owes, [S2 (d3), S1 (d0), F_succ], proven one obligation a proof and joined by facts
+            // nodes, for the unchanged discharge: `split <dir> <q> <part> [threads]`. Parts: `a` = [d3]; `b` = A's
+            // list and d0 = [d3, d0]; `s` = [F_succ]; `join` = B's list and S's = [d3, d0, F_succ] (to f{q}); `join_s`
+            // = B's list and the successor proven in the same node (to f{q}).
+            let [_, dir, q, part, rest @ ..] = &args[..] else { panic!("{usage}") };
+            threads(rest.first());
+            let q: u64 = q.parse().expect("q");
+            let step_bytes = read(&format!("{dir}/step{q}.in"));
+            let step_fields = vector_fields(&step_bytes).expect("the step");
+            let i = load_step(&step_fields);
+            let debit = debit_step(&i).expect("Core's step");
+            let d = &debit.owed;
+            let fx = |s: &vault_step::econ::Signed<'_>| vault_step::facts::spx(&s.key, &s.message);
+            let succ = vault_step::econ_final_program::successor_fact_unchecked(i.successor);
+            let node = |name: &str| load_node(&format!("{dir}/{name}.node"));
+            let sig = |s: &vault_step::econ::Signed<'_>| (s.key, s.message, s.signature.to_vec());
+            let none = EconomicFacts { kids: vec![], signatures: vec![], authority: None, successor: None, faucet_successor: None, release: None };
+            let (kids, facts, out): (Vec<Node>, EconomicFacts, String) = match part.as_str() {
+                "a" => (vec![], EconomicFacts { signatures: vec![sig(&d[3])], ..none }, format!("fa{q}")),
+                "b" => (vec![node(&format!("fa{q}"))], EconomicFacts { kids: vec![(0, vec![fx(&d[3])])], signatures: vec![sig(&d[0])], ..none }, format!("fb{q}")),
+                "s" => (vec![], EconomicFacts { successor: Some(i.successor.to_vec()), ..none }, format!("fs{q}")),
+                "join" => (
+                    vec![node(&format!("fb{q}")), node(&format!("fs{q}"))],
+                    EconomicFacts { kids: vec![(0, vec![fx(&d[3]), fx(&d[0])]), (1, vec![succ])], ..none },
+                    format!("f{q}"),
+                ),
+                "join_s" => (
+                    vec![node(&format!("fb{q}"))],
+                    EconomicFacts { kids: vec![(0, vec![fx(&d[3]), fx(&d[0])])], successor: Some(i.successor.to_vec()), ..none },
+                    format!("f{q}"),
+                ),
+                _ => panic!("{usage}"),
+            };
+            let made = timed(&format!("split {part} {q}"), || aggregate_economic_work::<StableProver>(&kids, 1, EconomicWork::Facts(&facts)));
+            println!("split {part} {q}: peak_mb={:.0}", peak_mb());
+            if matches!(part.as_str(), "join" | "join_s") {
+                let carry = made.0.economic.expect("a facts statement");
+                assert_eq!(carry.network, vault_step::facts::list(&[fx(&d[3]), fx(&d[0]), succ]), "the list the carry owes");
+            }
+            save_node(&format!("{dir}/{out}.node"), &made);
+        }
         Some("accept") => {
             let [_, dir, q, rest @ ..] = &args[..] else { panic!("{usage}") };
             let runs: usize = rest.first().map_or(Ok(5), |r| r.parse()).expect("runs");
-            StableProver::init();
+            threads(None);
             let q: u64 = q.parse().expect("q");
             let head = load_node(&format!("{dir}/k{q}.node"));
             let cell_bytes = read(&format!("{dir}/cells{q}.in"));
