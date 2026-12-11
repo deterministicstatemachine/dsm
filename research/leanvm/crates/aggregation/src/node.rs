@@ -87,6 +87,8 @@ pub struct EconomicStep<'a> {
 /// stated as that position's step, and states the carry.
 pub struct EconomicMerge {
     pub reading: vault_step::econ_final::Reading,
+    /// The step's owed statement's other fields and its authority values, which the merge opens and lists.
+    pub owed: vault_step::econ_final_program::Owed,
 }
 
 /// Research build: a facts node for the second program's economic slot. It replays each facts child's list (the
@@ -625,7 +627,7 @@ fn aggregate_node<P: Prover>(
     // Research build: the finality merge. The child stated as a step is merged (else the first child with a
     // statement, which the program refuses unless it is a step); its fields name the claim, its root before seeds
     // the route, and the digest this node rebuilt for it is the carry's proof.
-    if let Some(EconomicMerge { reading }) = economic_merge {
+    if let Some(EconomicMerge { reading, owed }) = economic_merge {
         use vault_step::econ_final_program as ef;
         if children.is_empty() {
             return Err(AggregateError::InvalidInput("a merge needs a child stated as a step"));
@@ -644,7 +646,7 @@ fn aggregate_node<P: Prover>(
             .map_err(|_| AggregateError::InvalidInput("Core does not read the claim Final"))?;
         hints.push("ec_merges", vec![count(chosen)]);
         let slot = ef::slot_of(step.kind.mark(), step.position, step.digests());
-        for (name, entries) in ef::witness(reading, &slot, &commitment) {
+        for (name, entries) in ef::witness(reading, &slot, &commitment, owed) {
             if name == "ef_step" || name == "ef_step_digest" {
                 continue;
             }
@@ -657,7 +659,7 @@ fn aggregate_node<P: Prover>(
             anchors: fin.anchors,
             proof: commitment,
             claim: fin.claim_id,
-            owed: ef::carry_owed(&step.owed, &fin),
+            owed: ef::carry_owed(&slot, owed, &fin),
             ..step
         });
     }

@@ -10,9 +10,6 @@ use std::collections::BTreeMap;
 
 pub const SOURCE: &str = include_str!("../../../guests/econ_final.py");
 const TAG_DEVID: &[u8] = b"DSM/devid";
-/// What a carry still owes: the step's owed statement, and the claimant's signature of the claim's signing digest
-/// under the claim's key. A research tag of this build.
-pub const TAG_OWED: &[u8] = b"DSM/economic-proof/carry-owed/v1";
 /// The cells of an economic statement (the node's slot): the mark, the position, sixteen digests of two cells.
 pub const SLOT_CELLS: usize = 34;
 pub type Slot = [F128; SLOT_CELLS];
@@ -83,9 +80,77 @@ pub fn slot_of(mark: u8, position: u64, digests: [&D32; 16]) -> Slot {
     slot(mark, position, &digests.map(|d| *d))
 }
 
-/// What a carry owes after merging a step that owed `step_owed` with a claim Final at its cell.
-pub fn carry_owed(step_owed: &D32, fin: &econ_final::Finality) -> D32 {
-    crate::reference::h(TAG_OWED, &[step_owed, &fin.claim.sign_digest, &fin.claim.key])
+/// What a step's owed statement holds besides the step's own cells (Core's `debit_statement` fields), and the
+/// authority values its authority fact names: what the merge is hinted to open the statement and list the facts.
+#[derive(Clone, Debug)]
+pub struct Owed {
+    pub c_dsm_plus: D32,
+    pub sign_digest: D32,
+    pub successor_addr: D32,
+    pub authority_addr: D32,
+    pub witness_addr: D32,
+    pub cleared: D32,
+    pub to_device: D32,
+    pub to_genesis: D32,
+    pub amount: u64,
+    pub root_key: [u8; crate::spx::PK_BYTES],
+    pub delegated_key: [u8; crate::spx::PK_BYTES],
+    pub delegation_sign_digest: D32,
+    pub transition_sign_digest: D32,
+}
+
+impl Owed {
+    pub fn of(step: &crate::econ::DebitStep<'_>) -> Self {
+        let s = &step.successor;
+        let a = &step.authority;
+        Self {
+            c_dsm_plus: s.c_dsm_plus,
+            sign_digest: s.sign_digest,
+            successor_addr: s.addr,
+            authority_addr: step.manifest.authority_addr,
+            witness_addr: step.manifest.witness_addr,
+            cleared: s.cleared_operation_digest,
+            to_device: s.to_device,
+            to_genesis: s.to_genesis,
+            amount: s.amount,
+            root_key: a.root_key,
+            delegated_key: a.delegated_key,
+            delegation_sign_digest: a.delegation_sign_digest,
+            transition_sign_digest: a.transition_sign_digest,
+        }
+    }
+}
+
+/// The facts a carry owes, in the merge's order: the authority evidence, the delegation and transition signatures,
+/// the device's successor signature, the claim's signature, the successor evidence. `key` is the claim's.
+pub fn owed_facts(step: &Slot, owed: &Owed, fin: &econ_final::Finality) -> [D32; 6] {
+    use crate::facts as fx;
+    let (g, d) = (digest_at(step, 4), digest_at(step, 6));
+    let key = &fin.claim.key;
+    [
+        fx::authority(
+            &owed.authority_addr,
+            &g,
+            &d,
+            &digest_at(step, 24),
+            &fx::network(fx::NETWORK),
+            key,
+            &owed.root_key,
+            &owed.delegated_key,
+            &owed.delegation_sign_digest,
+            &owed.transition_sign_digest,
+        ),
+        fx::spx(&owed.root_key, &owed.delegation_sign_digest),
+        fx::spx(&owed.delegated_key, &owed.transition_sign_digest),
+        fx::spx(key, &owed.sign_digest),
+        fx::spx(key, &fin.claim.sign_digest),
+        fx::successor(&owed.successor_addr, &g, &d, &owed.c_dsm_plus, &digest_at(step, 16)),
+    ]
+}
+
+/// What a carry owes: the digest of [`owed_facts`].
+pub fn carry_owed(step: &Slot, owed: &Owed, fin: &econ_final::Finality) -> D32 {
+    crate::facts::list(&owed_facts(step, owed, fin))
 }
 
 pub fn placeholders() -> BTreeMap<String, String> {
@@ -101,14 +166,28 @@ pub fn placeholders() -> BTreeMap<String, String> {
         ("EF_TAG_RUN_INIT_PLACEHOLDER", list(tagged(TAG_RUN_INIT))),
         ("EF_TAG_ANCHORS_PLACEHOLDER", list(tagged(TAG_ANCHORS))),
         ("EF_TAG_SIGN_PLACEHOLDER", list(tagged(crate::econ::TAG_ROOT_CLAIM_SIGN))),
-        ("EF_TAG_OWED_PLACEHOLDER", list(tagged(TAG_OWED))),
         ("EF_ROUTE_PLACEHOLDER", list(route)),
     ] {
         p.insert(k.to_string(), v);
     }
     let [l0, l1] = cells(&crate::facts::empty());
     let [k0, k1] = cells(&crate::reference::h(crate::facts::TAG_SPX, &[]));
-    for (k, v) in [("FX_L0_0", l0), ("FX_L0_1", l1), ("FX_KSPX0", k0), ("FX_KSPX1", k1)] {
+    let [a0, a1] = cells(&crate::reference::h(crate::facts::TAG_AUTHORITY, &[]));
+    let [u0, u1] = cells(&crate::reference::h(crate::facts::TAG_SUCCESSOR, &[]));
+    let [n0, n1] = cells(&crate::facts::network(crate::facts::NETWORK));
+    p.insert("EF_TAG_DEBIT_PLACEHOLDER".to_string(), list(tagged(crate::econ_program::TAG_DEBIT_STATEMENT)));
+    for (k, v) in [
+        ("FX_L0_0", l0),
+        ("FX_L0_1", l1),
+        ("FX_KSPX0", k0),
+        ("FX_KSPX1", k1),
+        ("FX_KAUTH0", a0),
+        ("FX_KAUTH1", a1),
+        ("FX_KSUCC0", u0),
+        ("FX_KSUCC1", u1),
+        ("FX_NET0", n0),
+        ("FX_NET1", n1),
+    ] {
         p.insert(format!("{k}_PLACEHOLDER"), crate::program::literal(v));
     }
     for (k, v) in crate::spx::placeholders() {
@@ -155,8 +234,8 @@ fn digest_at(s: &Slot, at: usize) -> D32 {
 
 /// The carry the merge makes of a step slot whose statement digest is `step_digest`, with the claim Final at its
 /// cell: kind 3, the step's fields, the anchors, the step's digest as its proof, the claim id, and what stays owed.
-pub fn carry(step: &Slot, step_digest: &D32, fin: &econ_final::Finality) -> Slot {
-    let owed = carry_owed(&digest_at(step, 32), fin);
+pub fn carry(step: &Slot, step_digest: &D32, owed: &Owed, fin: &econ_final::Finality) -> Slot {
+    let owed = carry_owed(step, owed, fin);
     let mut out = *step;
     out[0] = F128::from(3u128);
     out[20..22].copy_from_slice(&cells(&fin.anchors));
@@ -223,19 +302,47 @@ fn siblings(s: &mut Streams, siblings: &[D32]) {
 
 /// The hints for merging `step` (statement digest `step_digest`) with a reading Core reads Final, and the carry's
 /// statement (the reference decides both). The step's root before is the reading's parent root.
-pub fn hints(r: &Reading, step: &Slot, step_digest: &D32) -> (Witness, [F128; 2]) {
+pub fn hints(r: &Reading, step: &Slot, step_digest: &D32, owed: &Owed) -> (Witness, [F128; 2]) {
     let fin = econ_final::reading(r).expect("a reading Core reads Final");
     assert_eq!(digest_at(step, 8), r.parent_root, "the step's root before is the reading's parent root");
-    (witness(r, step, step_digest), statement(&carry(step, step_digest, &fin)))
+    (witness(r, step, step_digest, owed), statement(&carry(step, step_digest, owed, &fin)))
 }
 
 /// The hint streams an honest prover gives for a reading, whether or not Core reads it Final.
-pub fn witness(r: &Reading, step: &Slot, step_digest: &D32) -> Witness {
+pub fn witness(r: &Reading, step: &Slot, step_digest: &D32, owed: &Owed) -> Witness {
     assert_eq!(r.claim.len(), CLAIM_BYTES, "the claim length the program is written for");
     assert!(r.members.iter().all(|(id, _)| id.len() == MEMBER_LEN), "the member length the program is written for");
     let mut s = Streams::default();
     s.push("ef_step", step.to_vec());
     s.push("ef_step_digest", cells(step_digest).to_vec());
+    s.push(
+        "ef_owed",
+        [
+            &owed.c_dsm_plus,
+            &owed.sign_digest,
+            &owed.successor_addr,
+            &owed.authority_addr,
+            &owed.witness_addr,
+            &owed.cleared,
+            &owed.to_device,
+            &owed.to_genesis,
+        ]
+        .into_iter()
+        .flat_map(cells)
+        .collect(),
+    );
+    s.one("ef_amount", part(&owed.amount.to_be_bytes()));
+    let key_cells = |k: &[u8; crate::spx::PK_BYTES]| -> Vec<F128> { k.chunks(16).map(part).collect() };
+    s.push(
+        "ef_authority",
+        [
+            key_cells(&owed.root_key),
+            key_cells(&owed.delegated_key),
+            cells(&owed.delegation_sign_digest).to_vec(),
+            cells(&owed.transition_sign_digest).to_vec(),
+        ]
+        .concat(),
+    );
     let parent_root = digest_at(step, 8);
     for (id, inc) in &r.members {
         s.one("ef_member", part(id));

@@ -9,6 +9,14 @@ pub const TAG_LIST: &[u8] = b"DSM/economic-proof/facts/v1";
 pub const TAG_SPX: &[u8] = b"DSM/economic-proof/fact/spx256f/v1";
 pub const TAG_AUTHORITY: &[u8] = b"DSM/economic-proof/fact/authority/v1";
 pub const TAG_SUCCESSOR: &[u8] = b"DSM/economic-proof/fact/successor/v1";
+pub const TAG_NETWORK: &[u8] = b"DSM/economic-proof/network/v1";
+/// The network the merge is built for (Core's vectors'): an authority fact names it by `network(NETWORK)`.
+pub const NETWORK: &[u8] = b"dsm-testnet";
+
+/// A network's name as an authority fact names it.
+pub fn network(name: &[u8]) -> D32 {
+    h(TAG_NETWORK, &[name])
+}
 
 fn b3(parts: &[&[u8]]) -> D32 {
     let mut hasher = blake3::Hasher::new();

@@ -30,7 +30,15 @@ EF_TAG_DEVID = EF_TAG_DEVID_PLACEHOLDER
 EF_TAG_RUN_INIT = EF_TAG_RUN_INIT_PLACEHOLDER
 EF_TAG_ANCHORS = EF_TAG_ANCHORS_PLACEHOLDER
 EF_TAG_SIGN = EF_TAG_SIGN_PLACEHOLDER
-EF_TAG_OWED = EF_TAG_OWED_PLACEHOLDER
+# The step's owed statement's tag (31 bytes and its zero byte), the facts' kind keys and the network's name hash,
+# two cells each: the program is built for one network.
+EF_TAG_DEBIT = EF_TAG_DEBIT_PLACEHOLDER
+FX_KAUTH0 = FX_KAUTH0_PLACEHOLDER
+FX_KAUTH1 = FX_KAUTH1_PLACEHOLDER
+FX_KSUCC0 = FX_KSUCC0_PLACEHOLDER
+FX_KSUCC1 = FX_KSUCC1_PLACEHOLDER
+FX_NET0 = FX_NET0_PLACEHOLDER
+FX_NET1 = FX_NET1_PLACEHOLDER
 # Facts (crates/vault_step/src/facts.rs): the empty list's digest and the SPX fact's key, two cells each; a 64-byte
 # message hashed alone (CHUNK_START | CHUNK_END | ROOT); a facts node's own signatures and facts children, and the
 # most facts a child's list replays.
@@ -386,7 +394,12 @@ def ef_carry(tab, step, sd0, sd1, carry):
     s49s = HeapBuf(32)
     vws = HeapBuf(4)
     sgm = HeapBuf(320)
-    om = HeapBuf(192)
+    om = HeapBuf(544)
+    fab = HeapBuf(28)
+    fsb = HeapBuf(32)
+    fub = HeapBuf(12)
+    ov = HeapBuf(16)
+    au = HeapBuf(12)
     # The step it merges: a step, never a carry.
     assert step[GEN ** 0] == 2
 
@@ -659,17 +672,102 @@ def ef_carry(tab, step, sd0, sd1, carry):
         fo_put32(tab, am, len(EF_TAG_ANCHORS) + 64 + 64 * s, vw[1], vw[GEN])
     an0, an1 = fo_hash(am, len(EF_TAG_ANCHORS) + 160)
 
-    # ---- what stays owed: the step's own, and the claimant's signature of the claim's body under its key.
+    # ---- what stays owed, as a list of facts. The claimant's signing digest of the claim's body:
     for k in unroll(0, len(EF_TAG_SIGN)):
         sgm[GEN ** k] = EF_TAG_SIGN[k]
     ef_copy(sgm, len(EF_TAG_SIGN), cm, 3, 274)
     sg0, sg1 = fo_hash(sgm, len(EF_TAG_SIGN) + 274)
-    for k in unroll(0, len(EF_TAG_OWED)):
-        om[GEN ** k] = EF_TAG_OWED[k]
-    fo_put32(tab, om, len(EF_TAG_OWED), step[GEN ** 32], step[GEN ** 33])
-    fo_put32(tab, om, len(EF_TAG_OWED) + 32, sg0, sg1)
-    ef_copy(om, len(EF_TAG_OWED) + 64, cm, 181, 64)
-    ow0, ow1 = fo_hash(om, len(EF_TAG_OWED) + 128)
+    # The step's owed statement, opened: Core's fields, the hinted ones bound by the hash equal to the step's cell.
+    # ov: C, the substrate signing digest, the successor's address, the authority evidence's address, the witness's
+    # address, the cleared digest, the recipient's device and genesis (two cells each).
+    hint_witness(ov[0:16], "ef_owed")
+    for k in unroll(0, 32):
+        om[GEN ** k] = EF_TAG_DEBIT[k]
+    fo_put32(tab, om, 32, step[GEN ** 4], step[GEN ** 5])
+    fo_put32(tab, om, 64, step[GEN ** 6], step[GEN ** 7])
+    ef_copy(om, 96, cm, 71, 8)
+    fo_put32(tab, om, 104, step[GEN ** 8], step[GEN ** 9])
+    fo_put32(tab, om, 136, step[GEN ** 10], step[GEN ** 11])
+    fo_put32(tab, om, 168, step[GEN ** 22], step[GEN ** 23])
+    fo_put32(tab, om, 200, step[GEN ** 16], step[GEN ** 17])
+    fo_put32(tab, om, 232, ov[GEN ** 10], ov[GEN ** 11])
+    fo_put32(tab, om, 264, ov[1], ov[GEN])
+    fo_put32(tab, om, 296, ov[GEN ** 2], ov[GEN ** 3])
+    fo_put32(tab, om, 328, ov[GEN ** 4], ov[GEN ** 5])
+    fo_put32(tab, om, 360, step[GEN ** 24], step[GEN ** 25])
+    fo_put32(tab, om, 392, ov[GEN ** 6], ov[GEN ** 7])
+    assert ov[GEN ** 8] == step[GEN ** 18]
+    assert ov[GEN ** 9] == step[GEN ** 19]
+    fo_put32(tab, om, 424, step[GEN ** 18], step[GEN ** 19])
+    fo_put32(tab, om, 456, ov[GEN ** 12], ov[GEN ** 13])
+    fo_put32(tab, om, 488, ov[GEN ** 14], ov[GEN ** 15])
+    amt = hint_witness("ef_amount")
+    fo_put_bytes(tab, om, 520, amt, 8)
+    st0, st1 = fo_hash(om, 528)
+    assert st0 == step[GEN ** 32]
+    assert st1 == step[GEN ** 33]
+    # The claim's key, as cells; the authority's root key, delegated key and the two signing digests, hinted (au)
+    # and bound by the authority fact.
+    hint_witness(au[0:12], "ef_authority")
+    ky = StackBuf(4)
+    for k in unroll(0, 4):
+        ky[k] = ef_cell(cm, 181 + 16 * k)
+    # F_auth: the evidence at the authority address proves the claim's key for G, DevID at the authority position.
+    fab[1] = FX_KAUTH0
+    fab[GEN] = FX_KAUTH1
+    fab[GEN ** 2] = ov[GEN ** 6]
+    fab[GEN ** 3] = ov[GEN ** 7]
+    for i in unroll(4, 8):
+        fab[GEN ** i] = step[GEN ** i]
+    fab[GEN ** 8] = step[GEN ** 24]
+    fab[GEN ** 9] = step[GEN ** 25]
+    fab[GEN ** 10] = FX_NET0
+    fab[GEN ** 11] = FX_NET1
+    for k in unroll(0, 4):
+        fab[GEN ** (12 + k)] = ky[k]
+    for k in unroll(0, 12):
+        fab[GEN ** (16 + k)] = au[GEN ** k]
+    fa = ef_chunk(fab, 0, GEN ** 7, 64, 10)
+    # F_spx: the root key's delegation, the delegated key's transition, the device's successor, the claim.
+    for k in unroll(0, 4):
+        fsb[GEN ** (2 + k)] = au[GEN ** k]
+        fsb[GEN ** (10 + k)] = au[GEN ** (4 + k)]
+        fsb[GEN ** (18 + k)] = ky[k]
+        fsb[GEN ** (26 + k)] = ky[k]
+    fsb[GEN ** 6] = au[GEN ** 8]
+    fsb[GEN ** 7] = au[GEN ** 9]
+    fsb[GEN ** 14] = au[GEN ** 10]
+    fsb[GEN ** 15] = au[GEN ** 11]
+    fsb[GEN ** 22] = ov[GEN ** 2]
+    fsb[GEN ** 23] = ov[GEN ** 3]
+    fsb[GEN ** 30] = sg0
+    fsb[GEN ** 31] = sg1
+    for f in unroll(0, 4):
+        fsb[GEN ** (8 * f)] = FX_KSPX0
+        fsb[GEN ** (8 * f + 1)] = FX_KSPX1
+    f1 = ef_chunk(fsb, 0, GEN ** 2, 64, 10)
+    f2 = ef_chunk(fsb * GEN ** 8, 0, GEN ** 2, 64, 10)
+    f3 = ef_chunk(fsb * GEN ** 16, 0, GEN ** 2, 64, 10)
+    f4 = ef_chunk(fsb * GEN ** 24, 0, GEN ** 2, 64, 10)
+    # F_succ: the evidence at the successor address carries C and the step's operation digest.
+    fub[1] = FX_KSUCC0
+    fub[GEN] = FX_KSUCC1
+    fub[GEN ** 2] = ov[GEN ** 4]
+    fub[GEN ** 3] = ov[GEN ** 5]
+    for i in unroll(4, 8):
+        fub[GEN ** i] = step[GEN ** i]
+    fub[GEN ** 8] = ov[1]
+    fub[GEN ** 9] = ov[GEN]
+    fub[GEN ** 10] = step[GEN ** 16]
+    fub[GEN ** 11] = step[GEN ** 17]
+    f5 = ef_chunk(fub, 0, GEN ** 3, 64, 10)
+    # The list.
+    a0, a1 = fx_append(FX_L0_0, FX_L0_1, fa[0], fa[1])
+    a0, a1 = fx_append(a0, a1, f1[0], f1[1])
+    a0, a1 = fx_append(a0, a1, f2[0], f2[1])
+    a0, a1 = fx_append(a0, a1, f3[0], f3[1])
+    a0, a1 = fx_append(a0, a1, f4[0], f4[1])
+    ow0, ow1 = fx_append(a0, a1, f5[0], f5[1])
 
     # ---- the carry: the step's statement, its own digest as the proof, the claim Final at its cell, the anchors.
     carry[1] = 3

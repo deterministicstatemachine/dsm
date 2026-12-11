@@ -1554,7 +1554,10 @@ fn the_merge_takes_only_a_step_child() {
     eprintln!("NODE-V2 code={}", guest_of(GuestVersion::V2).prog.len());
     let fields = vault_step::econ::vector_fields(ROOT_CELL_VECTOR).expect("the vector");
     let reading = vault_step::econ_final::vector_reading(&fields, "q2", [1, 2]).expect("Core's reading at 2");
-    let merge = EconomicMerge { reading };
+    let steps_fields = vault_step::econ::vector_fields(ECONOMIC_VECTOR).expect("the step vector");
+    let [a, _] = vault_step::econ::vector_steps(&steps_fields).expect("two steps");
+    let owed = vault_step::econ_final_program::Owed::of(&vault_step::econ::debit_step(&a).expect("Core's step at 2"));
+    let merge = EconomicMerge { reading, owed };
     assert!(
         matches!(aggregate_economic_merge::<StableProver>(&[], 1, &merge).err(), Some(AggregateError::InvalidInput(_))),
         "a merge with no child"

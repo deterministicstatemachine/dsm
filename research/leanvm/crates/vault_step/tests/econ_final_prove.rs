@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use vault_step::econ::vector_fields;
 use vault_step::econ_final::{Reading, vector_reading};
 use vault_step::econ::{debit_step, vector_steps};
-use vault_step::econ_final_program::{Slot, carry, hints, program, slot, statement, witness as witness_of};
+use vault_step::econ_final_program::{Owed, Slot, carry, hints, owed_facts, program, slot, statement, witness as witness_of};
 use vault_step::econ_program::debit_statement;
 use vault_step::reference::{D32, h};
 use vault_step::program::Witness;
@@ -32,7 +32,7 @@ fn with(witness: &Witness, stream: &str, entry: usize, change: impl Fn(&mut Vec<
 
 /// The step slot a node states for Core's transfer at `q` (2 or 3): the step program's fields. The parent carry's
 /// four (claim and proof before, anchors, parent) are stand-in digests: the merge copies them and checks none.
-fn step_at(q: &str) -> Slot {
+fn step_at(q: &str) -> (Slot, Owed) {
     let fields = vector_fields(STEPS).expect("the step vector's fields");
     let steps = vector_steps(&fields).expect("the vector's two steps");
     let i = steps.iter().position(|s| format!("q{}", s.position_prev + 1) == q).expect("a step at q");
@@ -57,7 +57,7 @@ fn step_at(q: &str) -> Slot {
         [0; 32],
         debit_statement(&step, prev, &root_prev),
     ];
-    slot(2, prev + 1, &digests)
+    (slot(2, prev + 1, &digests), Owed::of(&step))
 }
 
 /// A stand-in for the statement digest the node rebuilt for the step child.
@@ -65,18 +65,23 @@ fn step_digest(q: &str) -> D32 {
     h(b"test/step-digest", &[q.as_bytes()])
 }
 
-fn merged(q: &str, pair: [usize; 2]) -> (Reading, Slot, Witness, [F128; 2]) {
+fn merged(q: &str, pair: [usize; 2]) -> (Reading, Slot, Owed, Witness, [F128; 2]) {
     let r = at(q, pair);
-    let step = step_at(q);
-    let (w, public) = hints(&r, &step, &step_digest(q));
-    (r, step, w, public)
+    let (step, owed) = step_at(q);
+    let (w, public) = hints(&r, &step, &step_digest(q), &owed);
+    (r, step, owed, w, public)
 }
 
 #[test]
 fn the_carry_names_the_step_the_claim_and_its_finality() {
-    let (r, step, _, _) = merged("q2", [1, 2]);
+    let (r, step, owed, _, _) = merged("q2", [1, 2]);
     let fin = vault_step::econ_final::reading(&r).expect("Final");
-    let c = carry(&step, &step_digest("q2"), &fin);
+    let c = carry(&step, &step_digest("q2"), &owed, &fin);
+    // The signatures the carry owes are Core's four for the step, the facts a facts node proves of them.
+    let fields = vector_fields(STEPS).expect("the step vector's fields");
+    let core = debit_step(&vector_steps(&fields).expect("two steps")[0]).expect("Core's step at 2");
+    let spx = |i: usize| vault_step::facts::spx(&core.owed[i].key, &core.owed[i].message);
+    assert_eq!(owed_facts(&step, &owed, &fin)[1..5], [spx(1), spx(2), spx(3), spx(0)]);
     assert_eq!(c[0], F128::from(3u128));
     assert_eq!(c[1..20], step[1..20]);
     assert_eq!(c[22..28], step[22..28]);
@@ -87,7 +92,7 @@ fn the_carry_names_the_step_the_claim_and_its_finality() {
 fn the_merge_proves_a_carry_from_cores_final_reading() {
     let p = program();
     for (q, pair) in [("q2", [1, 2]), ("q3", [2, 4])] {
-        let (_, _, witness, public) = merged(q, pair);
+        let (_, _, _, witness, public) = merged(q, pair);
         let t = std::time::Instant::now();
         let (proof, stats) = match prove(&p, &witness, public, 1) {
             Ok(x) => x,
@@ -110,7 +115,7 @@ fn the_merge_proves_a_carry_from_cores_final_reading() {
 #[test]
 fn the_merge_refuses_what_core_does_not_read_final_or_the_step_does_not_name() {
     let p = program();
-    let (r, step, witness, public) = merged("q2", [1, 2]);
+    let (r, step, owed, witness, public) = merged("q2", [1, 2]);
     let fin = vault_step::econ_final::reading(&r).expect("Final");
     let digest = step_digest("q2");
     // The controlled fork: Core's Final evidence for position 2's claim, merged with a step from another parent
@@ -121,14 +126,25 @@ fn the_merge_refuses_what_core_does_not_read_final_or_the_step_does_not_name() {
     fork[8..10].copy_from_slice(&vault_step::program::cells(&other));
     let mut forked_reading = r.clone();
     forked_reading.parent_root = other;
-    refused(&p, "a step from another parent root", &witness_of(&forked_reading, &fork, &digest), statement(&carry(&fork, &digest, &fin)));
+    refused(
+        &p,
+        "a step from another parent root",
+        &witness_of(&forked_reading, &fork, &digest, &owed),
+        statement(&carry(&fork, &digest, &owed, &fin)),
+    );
     // A step offered as what the claim names: another root after, manifest, position, register, device, genesis.
     for (what, at) in [("root", 10), ("manifest", 22), ("position", 1), ("network", 2), ("device", 6), ("genesis", 4)] {
         let mut other = step;
         other[at] = other[at] + F128::new(1, 0);
         let w = with(&witness, "ef_step", 0, |e| e[at] = other[at]);
-        refused(&p, &format!("a step naming another {what} than the claim"), &w, statement(&carry(&other, &digest, &fin)));
+        refused(&p, &format!("a step naming another {what} than the claim"), &w, statement(&carry(&other, &digest, &owed, &fin)));
     }
+    // The step's owed statement opened with another C.
+    let w = with(&witness, "ef_owed", 0, |e| e[0] = e[0] + F128::new(1, 0));
+    refused(&p, "an owed statement opened with another C", &w, public);
+    // Another root key than the authority evidence's, stating the carry the real key makes.
+    let w = with(&witness, "ef_authority", 0, |e| e[0] = e[0] + F128::new(1, 0));
+    refused(&p, "another root key", &w, public);
     // A carry offered as the step.
     let w = with(&witness, "ef_step", 0, |e| e[0] = F128::from(3u128));
     refused(&p, "a carry offered as the step", &w, public);
