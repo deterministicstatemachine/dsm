@@ -530,8 +530,184 @@ fn require_reserve(s: &crate::econ::FaucetSuccessor) -> Option<()> {
     (s.reserve_id == crate::econ::era_reserve_id(crate::facts::NETWORK)).then_some(())
 }
 
+/// Research build: the reserve release a facts node opens at position 1: Core's encoding of a faucet claimant's
+/// release (`NativeReserveReleaseEnvelope`) of the network's reserve at generation 1, the payout of ERA, to position
+/// 1, its claimant's directory entry carrying authority evidence of the length the program is written for.
+pub const RELEASE_BYTES: usize = 201_868;
+/// The release's message for its address, `H(DSM/native-reserve-release/v1 || 0 || envelope)`, in cells: its first
+/// byte is the envelope's at 30.
+const RL_CELLS: usize = 12_619;
+
+/// The release's address message as Core's encoding fixes it (`None` where it varies), padded to whole cells.
+pub fn release_template() -> Vec<Option<u8>> {
+    use crate::econ::*;
+    let free = |n: usize| vec![None; n];
+    let fixed = |b: &[u8]| b.iter().map(|&x| Some(x)).collect::<Vec<_>>();
+    let field = |number: u8, body: Vec<Option<u8>>| -> Vec<Option<u8>> {
+        [fixed(&[number << 3 | 2]), fixed(&varint(body.len())), body].concat()
+    };
+    let int = |number: u8, v: usize| -> Vec<Option<u8>> { [fixed(&[number << 3]), fixed(&varint(v))].concat() };
+    let entry_body = [
+        field(1, free(32)),
+        field(2, free(32)),
+        field(3, free(crate::spx::PK_BYTES)),
+        field(4, free(32)),
+        field(5, free(KYBER_KEY_BYTES)),
+        int(6, 1),
+        field(7, free(32)),
+        field(8, free(AUTHORITY_EVIDENCE_BYTES)),
+        field(9, free(LOCK_KEY_BYTES)),
+        field(10, free(LOCK_KEY_BYTES)),
+    ]
+    .concat();
+    let entry = [field(1, entry_body), field(2, free(crate::spx::SIG_BYTES))].concat();
+    let claimant = [field(1, free(crate::spx::PK_BYTES)), field(2, free(32)), field(3, entry)].concat();
+    let body = [
+        field(1, fixed(&era_reserve_id(crate::facts::NETWORK))),
+        field(2, free(32)),
+        int(3, 1),
+        int(4, ERA_FAUCET_PAYOUT as usize),
+        field(5, free(32)),
+        field(6, free(32)),
+        int(7, 1),
+        field(8, free(32)),
+        field(9, free(32)),
+        field(10, claimant),
+    ]
+    .concat();
+    let envelope = [field(1, body), field(2, free(crate::spx::SIG_BYTES))].concat();
+    assert_eq!(envelope.len(), RELEASE_BYTES, "the release length the program is written for");
+    let mut m = [fixed(TAG_RELEASE), fixed(&[0]), envelope].concat();
+    m.resize(RL_CELLS * 16, Some(0));
+    m
+}
+
+/// The authority evidence's length the programs are written for (the vector's).
+pub const AUTHORITY_EVIDENCE_BYTES: usize = 100_294;
+
+/// The byte windows of the release's address message the facts node takes as bytes: (first byte, length, stream).
+/// The first holds every field before the entry's evidence; the second the evidence's end, the two lock keys and the
+/// entry signature's header; the third the body's end and the release signature's header; the fourth the end.
+pub const RELEASE_WINDOWS: [(usize, usize, &str); 4] =
+    [(0, 1776, "rl_w1"), (102_016, 192, "rl_w2"), (152_016, 32, "rl_w3"), (201_888, 16, "rl_w4")];
+
+/// The cell ranges of that message hinted as cells, between the windows.
+const RELEASE_CELLS: [(usize, usize); 3] = [(111, 6376), (6388, 9501), (9503, 12_618)];
+
+fn release_message(envelope: &[u8]) -> Vec<u8> {
+    let mut m = [crate::econ::TAG_RELEASE, &[0], envelope].concat();
+    m.resize(RL_CELLS * 16, 0);
+    m
+}
+
+/// The two 64-byte keys differ: the first of their four cells that differs, as four bits, and the inverse of the two
+/// cells' difference there. Equal keys get the first cell and no inverse (zero): a lie the program refuses.
+fn differ(a: &[u8], b: &[u8]) -> (Vec<F128>, F128) {
+    let zero = F128::from(0u128);
+    let (j, inv) = match (0..4).find(|&j| a[16 * j..16 * j + 16] != b[16 * j..16 * j + 16]) {
+        Some(j) => (j, (cell(&a[16 * j..16 * j + 16]) + cell(&b[16 * j..16 * j + 16])).inv()),
+        None => (0, zero),
+    };
+    let bits = (0..4).map(|k| F128::from(u128::from(k == j))).collect();
+    (bits, inv)
+}
+
+/// What the facts node pops to open a reserve release.
+pub fn release_hints(envelope: &[u8]) -> Witness {
+    assert_eq!(envelope.len(), RELEASE_BYTES, "the release length the program is written for");
+    let m = release_message(envelope);
+    let mut s = Streams::default();
+    for (at, n, name) in RELEASE_WINDOWS {
+        s.push(name, m[at..at + n].iter().map(|&b| gp(u64::from(b))).collect());
+    }
+    for (a, b) in RELEASE_CELLS {
+        s.push("rl_cells", m[16 * a..16 * b].chunks(16).map(cell).collect());
+    }
+    // The keys of the entry: the AK, the first-inbox lock, the cell lock; Core's three distinct.
+    let (ak, inbox, lock) = (&envelope[397..461], &envelope[102_018..102_082], &envelope[102_084..102_148]);
+    for (a, b) in [(inbox, ak), (lock, ak), (lock, inbox)] {
+        let (bits, inv) = differ(a, b);
+        s.push("rl_sel", bits);
+        s.push("rl_inv", vec![inv]);
+    }
+    s.witness()
+}
+
+/// The fact the facts node states for a release, from its bytes without Core's checks.
+pub fn release_fact_unchecked(envelope: &[u8]) -> D32 {
+    use crate::econ::*;
+    use crate::reference::h;
+    let d = |at: usize| -> D32 { envelope[at..at + 32].try_into().expect("32 bytes") };
+    let key: [u8; crate::spx::PK_BYTES] = envelope[221..285].try_into().expect("the key");
+    crate::facts::release(&crate::facts::Release {
+        addr: immutable_addr(TAG_RELEASE, envelope),
+        genesis: d(79),
+        device: d(113),
+        operation_digest: d(149),
+        storage_set_id: d(183),
+        key,
+        entry_evidence_addr: h(TAG_AUTHORITY_EVIDENCE, &[&envelope[1722..1722 + AUTHORITY_EVIDENCE_BYTES]]),
+        entry_authority_position: d(1686),
+        sign_digest: h(TAG_RELEASE_SIGN, &[&envelope[4..152_008]]),
+        entry_sign_digest: h(TAG_DIRECTORY_ENTRY, &[&envelope[327..102_148]]),
+    })
+}
+
+/// The fact for a release Core's checks accept from `R_0` of the network's reserve under `storage_set_id`, every
+/// check but the signatures (owed) and the entry's authority (owed as its fact): `None` when Core refuses it.
+pub fn release_fact_of(envelope: &[u8], storage_set_id: &D32) -> Option<D32> {
+    use crate::econ::*;
+    if envelope.len() != RELEASE_BYTES {
+        return None;
+    }
+    let (r, parts) = release(envelope).ok()?;
+    release_succeeds(&ReserveState::genesis(crate::facts::NETWORK, storage_set_id), &r).ok()?;
+    (r.generation == 1 && r.recipient_position == 1 && parts.entry_evidence.len() == AUTHORITY_EVIDENCE_BYTES).then_some(())?;
+    Some(crate::facts::release(&crate::facts::Release {
+        addr: r.addr,
+        genesis: r.recipient_genesis,
+        device: r.recipient_device,
+        operation_digest: r.recipient_operation_digest,
+        storage_set_id: r.storage_set_id,
+        key: r.claimant_key,
+        entry_evidence_addr: crate::reference::h(TAG_AUTHORITY_EVIDENCE, &[parts.entry_evidence]),
+        entry_authority_position: r.entry.authority_position,
+        sign_digest: r.sign_digest,
+        entry_sign_digest: r.entry.sign_digest,
+    }))
+}
+
 pub fn placeholders() -> BTreeMap<String, String> {
     let mut p = fact::placeholders(NAMESPACE, MEMBER_LEN);
+    let rt = release_template();
+    for ((at, n, _), name) in RELEASE_WINDOWS.into_iter().zip(["W1", "W2", "W3", "W4"]) {
+        let fixed: Vec<(usize, u8)> = (0..n).filter_map(|i| rt[at + i].map(|b| (i, b))).collect();
+        p.insert(format!("RL_{name}_AT_PLACEHOLDER"), list(fixed.iter().map(|(i, _)| *i)));
+        p.insert(format!("RL_{name}_IS_PLACEHOLDER"), list(fixed.iter().map(|(_, b)| *b)));
+    }
+    {
+        use crate::econ::*;
+        p.insert("RL_TAG_B_PLACEHOLDER".to_string(), list(tagged(TAG_RELEASE_SIGN)));
+        p.insert("RL_TAG_C_PLACEHOLDER".to_string(), list(tagged(TAG_DIRECTORY_ENTRY)));
+        p.insert("RL_TAG_D_PLACEHOLDER".to_string(), list(tagged(TAG_AUTHORITY_EVIDENCE)));
+        p.insert("RL_TAG_OUT_PLACEHOLDER".to_string(), list([TAG_STORAGE_OBJECT, &[0], TAG_RELEASE].concat()));
+        // R_0 of the network's reserve, its storage set (at 101 of the message) free.
+        let r0 = ReserveState::genesis(crate::facts::NETWORK, &[0; 32]);
+        let msg = [
+            &tagged(TAG_RESERVE_STATE)[..],
+            &r0.reserve_id,
+            &r0.policy_commit,
+            &r0.remaining.to_be_bytes(),
+            &r0.generation.to_be_bytes(),
+            &[0; 32],
+            &r0.predecessor,
+        ]
+        .concat();
+        assert_eq!(msg.len(), 172);
+        let at_set = msg.len() - 64;
+        assert_eq!(at_set, 108);
+        p.insert("RL_R0_PLACEHOLDER".to_string(), list(msg));
+    }
     let fs = faucet_successor_template();
     for ((at, n, _), name) in FAUCET_SUCCESSOR_REGIONS.into_iter().zip(["H", "T"]) {
         let fixed: Vec<(usize, u8)> = (0..n).filter_map(|i| fs[at + i].map(|b| (i, b))).collect();
@@ -584,6 +760,7 @@ pub fn placeholders() -> BTreeMap<String, String> {
     let [a0, a1] = cells(&crate::reference::h(crate::facts::TAG_AUTHORITY, &[]));
     let [u0, u1] = cells(&crate::reference::h(crate::facts::TAG_SUCCESSOR, &[]));
     let [f0, f1] = cells(&crate::reference::h(crate::facts::TAG_FAUCET_SUCCESSOR, &[]));
+    let [r0, r1] = cells(&crate::reference::h(crate::facts::TAG_RELEASE_FACT, &[]));
     let [n0, n1] = cells(&crate::facts::network(crate::facts::NETWORK));
     p.insert("EF_TAG_DEBIT_PLACEHOLDER".to_string(), list(tagged(crate::econ_program::TAG_DEBIT_STATEMENT)));
     for (k, v) in [
@@ -597,6 +774,8 @@ pub fn placeholders() -> BTreeMap<String, String> {
         ("FX_KSUCC1", u1),
         ("FX_KFSUCC0", f0),
         ("FX_KFSUCC1", f1),
+        ("FX_KREL0", r0),
+        ("FX_KREL1", r1),
         ("FX_NET0", n0),
         ("FX_NET1", n1),
     ] {

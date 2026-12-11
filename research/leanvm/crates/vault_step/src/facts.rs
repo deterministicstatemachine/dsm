@@ -10,6 +10,7 @@ pub const TAG_SPX: &[u8] = b"DSM/economic-proof/fact/spx256f/v1";
 pub const TAG_AUTHORITY: &[u8] = b"DSM/economic-proof/fact/authority/v1";
 pub const TAG_SUCCESSOR: &[u8] = b"DSM/economic-proof/fact/successor/v1";
 pub const TAG_FAUCET_SUCCESSOR: &[u8] = b"DSM/economic-proof/fact/faucet-successor/v1";
+pub const TAG_RELEASE_FACT: &[u8] = b"DSM/economic-proof/fact/reserve-release/v1";
 pub const TAG_NETWORK: &[u8] = b"DSM/economic-proof/network/v1";
 /// The network the merge is built for (Core's vectors'): an authority fact names it by `network(NETWORK)`.
 pub const NETWORK: &[u8] = b"dsm-testnet";
@@ -78,4 +79,39 @@ pub fn faucet_successor(addr: &D32, c: &D32, od: &D32, generation: u64) -> D32 {
     let mut g = [0u8; 32];
     g[..8].copy_from_slice(&generation.to_be_bytes());
     b3(&[&h(TAG_FAUCET_SUCCESSOR, &[]), addr, c, od, &g])
+}
+
+/// Research build: what a reserve release's fact states. The release at `addr` releases the payout of ERA, at
+/// generation 1 from `R_0` of the network's reserve under `storage_set_id`, to (`genesis`, `device`) at position 1
+/// for the operation of digest `operation_digest`, its claimant `key` (the device's: its device id is `key` and the
+/// AttA the release carries), whose directory entry names that key, the device, and the authority evidence at
+/// `entry_evidence_addr` for `entry_authority_position`. The key signs `sign_digest` (the release) and
+/// `entry_sign_digest` (the entry): owed.
+pub struct Release {
+    pub addr: D32,
+    pub genesis: D32,
+    pub device: D32,
+    pub operation_digest: D32,
+    pub storage_set_id: D32,
+    pub key: [u8; PK_BYTES],
+    pub entry_evidence_addr: D32,
+    pub entry_authority_position: D32,
+    pub sign_digest: D32,
+    pub entry_sign_digest: D32,
+}
+
+pub fn release(r: &Release) -> D32 {
+    b3(&[
+        &h(TAG_RELEASE_FACT, &[]),
+        &r.addr,
+        &r.genesis,
+        &r.device,
+        &r.operation_digest,
+        &r.storage_set_id,
+        &r.key,
+        &r.entry_evidence_addr,
+        &r.entry_authority_position,
+        &r.sign_digest,
+        &r.entry_sign_digest,
+    ])
 }

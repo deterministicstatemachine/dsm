@@ -104,6 +104,8 @@ pub struct EconomicFacts {
     pub successor: Option<Vec<u8>>,
     /// A faucet claim's successor evidence, its fact after the successor's.
     pub faucet_successor: Option<Vec<u8>>,
+    /// A faucet claimant's reserve release, its fact after the faucet successor's.
+    pub release: Option<Vec<u8>>,
 }
 
 /// Research build: a discharge node: the carry among its children, whose owed list is the list its facts child
@@ -646,6 +648,18 @@ fn aggregate_node<P: Prover>(
                 }
             }
             all.push(vault_step::econ_final_program::faucet_successor_fact_unchecked(evidence));
+        }
+        hints.push("fx_rel_on", vec![bit(facts.release.is_some())]);
+        if let Some(envelope) = &facts.release {
+            if envelope.len() != vault_step::econ_final_program::RELEASE_BYTES {
+                return Err(AggregateError::InvalidInput("a release of another layout than the program's"));
+            }
+            for (name, entries) in vault_step::econ_final_program::release_hints(envelope) {
+                for entry in entries {
+                    hints.push(&name, entry);
+                }
+            }
+            all.push(vault_step::econ_final_program::release_fact_unchecked(envelope));
         }
         economic = Some(EconomicStatement {
             kind: EconomicKind::Facts,

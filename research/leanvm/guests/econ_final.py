@@ -85,6 +85,21 @@ SF_T_IS = SF_T_IS_PLACEHOLDER
 SF_TAG_TIP = SF_TAG_TIP_PLACEHOLDER
 FX_KFSUCC0 = FX_KFSUCC0_PLACEHOLDER
 FX_KFSUCC1 = FX_KFSUCC1_PLACEHOLDER
+RL_W1_AT = RL_W1_AT_PLACEHOLDER
+RL_W1_IS = RL_W1_IS_PLACEHOLDER
+RL_W2_AT = RL_W2_AT_PLACEHOLDER
+RL_W2_IS = RL_W2_IS_PLACEHOLDER
+RL_W3_AT = RL_W3_AT_PLACEHOLDER
+RL_W3_IS = RL_W3_IS_PLACEHOLDER
+RL_W4_AT = RL_W4_AT_PLACEHOLDER
+RL_W4_IS = RL_W4_IS_PLACEHOLDER
+RL_TAG_B = RL_TAG_B_PLACEHOLDER
+RL_TAG_C = RL_TAG_C_PLACEHOLDER
+RL_TAG_D = RL_TAG_D_PLACEHOLDER
+RL_TAG_OUT = RL_TAG_OUT_PLACEHOLDER
+RL_R0 = RL_R0_PLACEHOLDER
+FX_KREL0 = FX_KREL0_PLACEHOLDER
+FX_KREL1 = FX_KREL1_PLACEHOLDER
 FX_KAUTH0 = FX_KAUTH0_PLACEHOLDER
 FX_KAUTH1 = FX_KAUTH1_PLACEHOLDER
 FX_NET0 = FX_NET0_PLACEHOLDER
@@ -1344,10 +1359,333 @@ def fx_faucet_successor():
     return f
 
 
+@inline
+def fx_cut(tab, u):
+    # The 16 bytes of the cell u (a cell of the release's address message) in six pieces, cut where the other three
+    # messages' cells and limbs begin: at 5 and 13 (the evidence address's), at 7 and 15 (the two signing digests'),
+    # and at 8, between the limbs. Pieces: bytes 0-5, 5-7, 7-8, 8-13, 13-15, 15-16, each range-checked once in 12-bit
+    # or 8-bit windows and rebuilding u. Returned: bytes 7-15 moved to 0 (x); byte 15 (p5); bytes 0-7 moved to 1
+    # (wv); bytes 5-8 and 8-13 moved to 0, then 13-16 moved to 0 in the high limb (f); bytes 0-5 moved to 3 (v).
+    w = StackBuf(14)
+    hint_windows_exponent(w, u, 0, 12, 2, 0)
+    hint_windows_exponent(w, u, 24, 8, 5, 2)
+    hint_windows_exponent(w, u, 64, 12, 2, 7)
+    hint_windows_exponent(w, u, 88, 8, 5, 9)
+    w0 = w[0]
+    w1 = w[1]
+    w2 = w[2]
+    w3 = w[3]
+    w4 = w[4]
+    w5 = w[5]
+    w6 = w[6]
+    w7 = w[7]
+    w8 = w[8]
+    w9 = w[9]
+    w10 = w[10]
+    w11 = w[11]
+    w12 = w[12]
+    w13 = w[13]
+    assert log(w0) < 4096
+    assert log(w1) < 4096
+    assert log(w2) < 256
+    assert log(w3) < 256
+    assert log(w4) < 256
+    assert log(w5) < 256
+    assert log(w6) < 256
+    assert log(w7) < 4096
+    assert log(w8) < 4096
+    assert log(w9) < 256
+    assert log(w10) < 256
+    assert log(w11) < 256
+    assert log(w12) < 256
+    assert log(w13) < 256
+    p0 = tab[w0] + tab[w1] * GEN ** 12 + tab[w2] * GEN ** 24 + tab[w3] * GEN ** 32
+    p1 = tab[w4] + tab[w5] * GEN ** 8
+    p2 = tab[w6]
+    p3 = tab[w7] + tab[w8] * GEN ** 12 + tab[w9] * GEN ** 24 + tab[w10] * GEN ** 32
+    p4 = tab[w11] + tab[w12] * GEN ** 8
+    p5 = tab[w13]
+    assert p0 + p1 * GEN ** 40 + p2 * GEN ** 56 + Y_TOWER * (p3 + p4 * GEN ** 40 + p5 * GEN ** 56) == u
+    x = p2 + p3 * GEN ** 8 + p4 * GEN ** 48
+    wv = p0 * GEN ** 8 + p1 * GEN ** 48
+    f = p1 + p2 * GEN ** 16 + p3 * GEN ** 24 + Y_TOWER * (p4 + p5 * GEN ** 16)
+    v = p0 * GEN ** 24
+    return x, p5, wv, f, v
+
+
+def fx_differ(a0, a1, a2, a3, b0, b1, b2, b3):
+    # The 64-byte values (a0..a3) and (b0..b3) differ: in the cell the hinted bits name, its difference inverted.
+    s = StackBuf(4)
+    hint_witness(s[0:4], "rl_sel")
+    for k in unroll(0, 4):
+        assert s[k] * s[k] == s[k]
+    assert s[0] + s[1] + s[2] + s[3] == 1
+    t = s[0] * (a0 + b0) + s[1] * (a1 + b1) + s[2] * (a2 + b2) + s[3] * (a3 + b3)
+    iv = hint_witness("rl_inv")
+    assert t * iv == 1
+    return
+
+
+def fx_release():
+    # Research build: the fact F_rel of a faucet claimant's reserve release at its address. From one copy of its
+    # 201,868 bytes, as the cells of its address's message: that address, the digest the claimant signs (the body),
+    # the digest the entry's AK signs (the entry's body) and the entry's authority evidence's address. The cells
+    # the other three messages read are cut once into pieces (fx_cut) that make all three; the release's signature,
+    # which only the address reads, is not cut. The fields as Core's encoding places them, by the template: the
+    # network's reserve, generation 1, the payout, position 1, a counter of 1, the lengths. Checked as
+    # release_constructible and claimant_entitled check them from R_0 of the reserve under the set it names: the
+    # parent root R_0, the claimant's device id the recipient's, the entry naming the recipient and the claimant's
+    # key and AttA, the entry's three keys distinct. Its two signatures are owed, and the entry's authority evidence.
+    tab = fo_table()
+    d1 = HeapBuf(1776)
+    d2 = HeapBuf(192)
+    d3 = HeapBuf(32)
+    d4 = HeapBuf(16)
+    w1e = HeapBuf(1776)
+    w2e = HeapBuf(192)
+    w3e = HeapBuf(32)
+    w4e = HeapBuf(16)
+    u = HeapBuf(12672)
+    xb = HeapBuf(9500)
+    pb = HeapBuf(9500)
+    wb = HeapBuf(9500)
+    fb = HeapBuf(9500)
+    vb = HeapBuf(9500)
+    bm = HeapBuf(9536)
+    cm = HeapBuf(6400)
+    dm = HeapBuf(6272)
+    cha = HeapBuf(396)
+    chb = HeapBuf(298)
+    chc = HeapBuf(200)
+    chd = HeapBuf(196)
+    ct = HeapBuf(198)
+    hbb = HeapBuf(48)
+    hbc = HeapBuf(32)
+    hbd = HeapBuf(48)
+    hlb = HeapBuf(16)
+    hlc = HeapBuf(16)
+    hld = HeapBuf(16)
+    om = HeapBuf(80)
+    im = HeapBuf(106)
+    r0m = HeapBuf(172)
+    fab = HeapBuf(24)
+    hint_witness(d1[0:1776], "rl_w1")
+    hint_witness(d2[0:192], "rl_w2")
+    hint_witness(d3[0:32], "rl_w3")
+    hint_witness(d4[0:16], "rl_w4")
+    fx_bytes(tab, d1, w1e, 1776)
+    fx_bytes(tab, d2, w2e, 192)
+    fx_bytes(tab, d3, w3e, 32)
+    fx_bytes(tab, d4, w4e, 16)
+    for i in unroll(0, len(RL_W1_AT)):
+        assert w1e[GEN ** RL_W1_AT[i]] == RL_W1_IS[i]
+    for i in unroll(0, len(RL_W2_AT)):
+        assert w2e[GEN ** RL_W2_AT[i]] == RL_W2_IS[i]
+    for i in unroll(0, len(RL_W3_AT)):
+        assert w3e[GEN ** RL_W3_AT[i]] == RL_W3_IS[i]
+    for i in unroll(0, len(RL_W4_AT)):
+        assert w4e[GEN ** RL_W4_AT[i]] == RL_W4_IS[i]
+    # The address's message: the windows' cells, and the cells between them hinted.
+    for i in unroll(0, 111):
+        u[GEN ** i] = ef_cell(w1e, 16 * i)
+    hint_witness(u[111:6376], "rl_cells")
+    for i in unroll(0, 12):
+        u[GEN ** (6376 + i)] = ef_cell(w2e, 16 * i)
+    hint_witness(u[6388:9501], "rl_cells")
+    u[GEN ** 9501] = ef_cell(w3e, 0)
+    u[GEN ** 9502] = ef_cell(w3e, 16)
+    hint_witness(u[9503:12618], "rl_cells")
+    u[GEN ** 12618] = ef_cell(w4e, 0)
+    for i in unroll(12619, 12672):
+        u[GEN ** i] = 0
+    # Cells 2 to 9501, cut once.
+    ub = u * GEN ** 2
+    for xi in mul_range(1, GEN ** 9500):
+        x, p5, wv, f, v = fx_cut(tab, ub[xi])
+        xb[xi] = x
+        pb[xi] = p5
+        wb[xi] = wv
+        fb[xi] = f
+        vb[xi] = v
+    # The body's signing message: 35 + 152,004 bytes, 149 chunks; its byte b is the address message's b - 1.
+    for i in unroll(0, 35):
+        hbb[GEN ** i] = RL_TAG_B[i]
+    for i in unroll(35, 48):
+        hbb[GEN ** i] = w1e[GEN ** (i - 1)]
+    for i in unroll(0, 3):
+        bm[GEN ** i] = ef_cell(hbb, 16 * i)
+    bb = bm * GEN ** 3
+    for xi in mul_range(1, GEN ** 9499):
+        bb[xi] = pb[xi] + wb[xi * GEN] + Y_TOWER * xb[xi * GEN]
+    for i in unroll(0, 7):
+        hlb[GEN ** i] = w3e[GEN ** (15 + i)]
+    for i in unroll(7, 16):
+        hlb[GEN ** i] = 0
+    bm[GEN ** 9502] = ef_cell(hlb, 0)
+    for i in unroll(9503, 9536):
+        bm[GEN ** i] = 0
+    # The entry's signing message: 30 + 101,821 bytes, 100 chunks; its byte c is the address message's c + 327.
+    for i in unroll(0, 30):
+        hbc[GEN ** i] = RL_TAG_C[i]
+    hbc[GEN ** 30] = w1e[GEN ** 357]
+    hbc[GEN ** 31] = w1e[GEN ** 358]
+    cm[GEN ** 0] = ef_cell(hbc, 0)
+    cm[GEN ** 1] = ef_cell(hbc, 16)
+    cb = cm * GEN ** 2
+    x20 = xb * GEN ** 20
+    p20 = pb * GEN ** 20
+    w20 = wb * GEN ** 20
+    for xi in mul_range(1, GEN ** 6363):
+        cb[xi] = x20[xi] + Y_TOWER * (p20[xi] + w20[xi * GEN])
+    for i in unroll(0, 11):
+        hlc[GEN ** i] = w2e[GEN ** (151 + i)]
+    for i in unroll(11, 16):
+        hlc[GEN ** i] = 0
+    cm[GEN ** 6365] = ef_cell(hlc, 0)
+    for i in unroll(6366, 6400):
+        cm[GEN ** i] = 0
+    # The entry's evidence's address message: 35 + 100,294 bytes, 98 chunks; its byte d is the address message's
+    # d + 1,717.
+    for i in unroll(0, 35):
+        hbd[GEN ** i] = RL_TAG_D[i]
+    for i in unroll(35, 48):
+        hbd[GEN ** i] = w1e[GEN ** (i + 1717)]
+    for i in unroll(0, 3):
+        dm[GEN ** i] = ef_cell(hbd, 16 * i)
+    db = dm * GEN ** 3
+    f108 = fb * GEN ** 108
+    v108 = vb * GEN ** 108
+    for xi in mul_range(1, GEN ** 6267):
+        db[xi] = f108[xi] + Y_TOWER * v108[xi * GEN]
+    for i in unroll(0, 9):
+        hld[GEN ** i] = w2e[GEN ** (21 + i)]
+    for i in unroll(9, 16):
+        hld[GEN ** i] = 0
+    dm[GEN ** 6270] = ef_cell(hld, 0)
+    dm[GEN ** 6271] = 0
+    # The four hashes.
+    for c in unroll(0, 198):
+        ct[GEN ** c] = c
+    fx_chunks(u, cha, ct, 197, 3, 42)
+    fx_chunks(bm, chb, ct, 148, 8, 39)
+    fx_chunks(cm, chc, ct, 99, 8, 27)
+    fx_chunks(dm, chd, ct, 97, 16, 41)
+    a0 = fx_tree(cha, 0, 5)
+    a1 = fx_tree(cha, 32, 5)
+    a2 = fx_tree(cha, 64, 5)
+    a3 = fx_tree(cha, 96, 5)
+    a4 = fx_tree(cha, 128, 5)
+    a5 = fx_tree(cha, 160, 5)
+    a6 = fx_tree(cha, 192, 2)
+    a7 = fx_tree(cha, 196, 1)
+    a01 = fx_parent(a0[0], a0[1], a1[0], a1[1], 0)
+    a23 = fx_parent(a2[0], a2[1], a3[0], a3[1], 0)
+    a03 = fx_parent(a01[0], a01[1], a23[0], a23[1], 0)
+    a45 = fx_parent(a4[0], a4[1], a5[0], a5[1], 0)
+    a67 = fx_parent(a6[0], a6[1], a7[0], a7[1], 0)
+    a47 = fx_parent(a45[0], a45[1], a67[0], a67[1], 0)
+    inner = fx_parent(a03[0], a03[1], a47[0], a47[1], 1)
+    b0 = fx_tree(chb, 0, 5)
+    b1 = fx_tree(chb, 32, 5)
+    b2 = fx_tree(chb, 64, 5)
+    b3 = fx_tree(chb, 96, 5)
+    b4 = fx_tree(chb, 128, 4)
+    b5 = fx_tree(chb, 144, 2)
+    b01 = fx_parent(b0[0], b0[1], b1[0], b1[1], 0)
+    b23 = fx_parent(b2[0], b2[1], b3[0], b3[1], 0)
+    b03 = fx_parent(b01[0], b01[1], b23[0], b23[1], 0)
+    b56 = fx_parent(b5[0], b5[1], chb[GEN ** 296], chb[GEN ** 297], 0)
+    b46 = fx_parent(b4[0], b4[1], b56[0], b56[1], 0)
+    rsd = fx_parent(b03[0], b03[1], b46[0], b46[1], 1)
+    c0 = fx_tree(chc, 0, 5)
+    c1 = fx_tree(chc, 32, 5)
+    c2 = fx_tree(chc, 64, 5)
+    c3 = fx_tree(chc, 96, 2)
+    c01 = fx_parent(c0[0], c0[1], c1[0], c1[1], 0)
+    c23 = fx_parent(c2[0], c2[1], c3[0], c3[1], 0)
+    esd = fx_parent(c01[0], c01[1], c23[0], c23[1], 1)
+    e0 = fx_tree(chd, 0, 5)
+    e1 = fx_tree(chd, 32, 5)
+    e2 = fx_tree(chd, 64, 5)
+    e01 = fx_parent(e0[0], e0[1], e1[0], e1[1], 0)
+    e3 = fx_parent(chd[GEN ** 192], chd[GEN ** 193], chd[GEN ** 194], chd[GEN ** 195], 0)
+    e23 = fx_parent(e2[0], e2[1], e3[0], e3[1], 0)
+    eaddr = fx_parent(e01[0], e01[1], e23[0], e23[1], 1)
+    # The release's address: immutable_addr over the namespace and that digest.
+    for i in unroll(0, 48):
+        om[GEN ** i] = RL_TAG_OUT[i]
+    fo_put32(tab, om, 48, inner[0], inner[1])
+    ad0, ad1 = fo_hash(om, 80)
+    # release_constructible from R_0 of the reserve under the set the release names.
+    for i in unroll(0, 108):
+        r0m[GEN ** i] = RL_R0[i]
+    ef_copy(r0m, 108, w1e, 213, 32)
+    for i in unroll(140, 172):
+        r0m[GEN ** i] = RL_R0[i]
+    q0, q1 = fo_hash(r0m, 172)
+    ef_same32(w1e, 70, q0, q1)
+    # The claimant's device id is the recipient's; the entry names the recipient, the key and the AttA.
+    for i in unroll(0, 10):
+        im[GEN ** i] = AU_TAG_DEVID[i]
+    ef_copy(im, 10, w1e, 251, 64)
+    ef_copy(im, 74, w1e, 317, 32)
+    dv0, dv1 = fo_hash(im, 106)
+    ef_same32(w1e, 143, dv0, dv1)
+    for i in unroll(0, 32):
+        assert w1e[GEN ** (359 + i)] == w1e[GEN ** (109 + i)]
+        assert w1e[GEN ** (393 + i)] == w1e[GEN ** (143 + i)]
+        assert w1e[GEN ** (493 + i)] == w1e[GEN ** (317 + i)]
+    for i in unroll(0, 64):
+        assert w1e[GEN ** (427 + i)] == w1e[GEN ** (251 + i)]
+    # The entry's three keys distinct: the first-inbox lock and the cell lock from the AK, and from each other.
+    k0 = ef_cell(w1e, 427)
+    k1 = ef_cell(w1e, 443)
+    k2 = ef_cell(w1e, 459)
+    k3 = ef_cell(w1e, 475)
+    i0 = ef_cell(w2e, 32)
+    i1 = ef_cell(w2e, 48)
+    i2 = ef_cell(w2e, 64)
+    i3 = ef_cell(w2e, 80)
+    l0 = ef_cell(w2e, 98)
+    l1 = ef_cell(w2e, 114)
+    l2 = ef_cell(w2e, 130)
+    l3 = ef_cell(w2e, 146)
+    fx_differ(i0, i1, i2, i3, k0, k1, k2, k3)
+    fx_differ(l0, l1, l2, l3, k0, k1, k2, k3)
+    fx_differ(l0, l1, l2, l3, i0, i1, i2, i3)
+    # F_rel.
+    fab[1] = FX_KREL0
+    fab[GEN] = FX_KREL1
+    fab[GEN ** 2] = ad0
+    fab[GEN ** 3] = ad1
+    fab[GEN ** 4] = ef_cell(w1e, 109)
+    fab[GEN ** 5] = ef_cell(w1e, 125)
+    fab[GEN ** 6] = ef_cell(w1e, 143)
+    fab[GEN ** 7] = ef_cell(w1e, 159)
+    fab[GEN ** 8] = ef_cell(w1e, 179)
+    fab[GEN ** 9] = ef_cell(w1e, 195)
+    fab[GEN ** 10] = ef_cell(w1e, 213)
+    fab[GEN ** 11] = ef_cell(w1e, 229)
+    fab[GEN ** 12] = k0
+    fab[GEN ** 13] = k1
+    fab[GEN ** 14] = k2
+    fab[GEN ** 15] = k3
+    fab[GEN ** 16] = eaddr[0]
+    fab[GEN ** 17] = eaddr[1]
+    fab[GEN ** 18] = ef_cell(w1e, 1716)
+    fab[GEN ** 19] = ef_cell(w1e, 1732)
+    fab[GEN ** 20] = rsd[0]
+    fab[GEN ** 21] = rsd[1]
+    fab[GEN ** 22] = esd[0]
+    fab[GEN ** 23] = esd[1]
+    f = ef_chunk(fab, 0, GEN ** 6, 64, 10)
+    return f
+
+
 def fx_facts(cv, ncg, own, stride: Const, off: Const):
     # A facts node: the lists of up to FX_KIDS facts children (each child's facts hinted and replayed from the empty
     # list to the digest it states), then up to FX_SPX signatures it verifies; it states the list of them all.
-    lb = HeapBuf(2 * (FX_KIDS + FX_SPX) + 8)
+    lb = HeapBuf(2 * (FX_KIDS + FX_SPX) + 10)
     rbs = HeapBuf(FX_KIDS * 2 * (FX_MAX + 1))
     cbs = HeapBuf(FX_KIDS * 2 * (FX_MAX + 1))
     sb = HeapBuf(FX_SPX * 8)
@@ -1446,10 +1784,21 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
     else:
         lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 6)] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 4)]
         lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 7)] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 5)]
+    # A reserve release's fact, after it.
+    rl_on = hint_witness("fx_rel_on")
+    assert rl_on * rl_on == rl_on
+    if rl_on == 1:
+        fr = fx_release()
+        q0, q1 = fx_append(lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 6)], lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 7)], fr[0], fr[1])
+        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 8)] = q0
+        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 9)] = q1
+    else:
+        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 8)] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 6)]
+        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 9)] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 7)]
     own[GEN ** 0] = 4
     own[GEN ** 1] = 0
-    own[GEN ** 2] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 6)]
-    own[GEN ** 3] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 7)]
+    own[GEN ** 2] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 8)]
+    own[GEN ** 3] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 9)]
     for i in unroll(4, 34):
         own[GEN ** i] = 0
     return

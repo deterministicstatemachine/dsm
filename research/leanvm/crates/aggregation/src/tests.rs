@@ -1623,13 +1623,13 @@ fn facts_nodes_prove_cores_signatures_and_concatenate() {
         }
         out.map(|(claims, proof, _)| (claims, proof))
     };
-    let authority = node(&[], EconomicFacts { kids: vec![], signatures: vec![sig(1), sig(2)], authority: None, successor: None, faucet_successor: None }).expect("the authority's two");
-    let device = node(&[], EconomicFacts { kids: vec![], signatures: vec![sig(3), sig(0)], authority: None, successor: None, faucet_successor: None }).expect("the device's two");
+    let authority = node(&[], EconomicFacts { kids: vec![], signatures: vec![sig(1), sig(2)], authority: None, successor: None, faucet_successor: None, release: None }).expect("the authority's two");
+    let device = node(&[], EconomicFacts { kids: vec![], signatures: vec![sig(3), sig(0)], authority: None, successor: None, faucet_successor: None, release: None }).expect("the device's two");
     let list = |facts: &[[u8; 32]]| vault_step::facts::list(facts);
     assert_eq!(authority.0.economic.map(|e| (e.kind, e.network)), Some((EconomicKind::Facts, list(&[fact(1), fact(2)]))));
     let both = node(
         &[authority.clone(), device.clone()],
-        EconomicFacts { kids: vec![(0, vec![fact(1), fact(2)]), (1, vec![fact(3), fact(0)])], signatures: vec![], authority: None, successor: None, faucet_successor: None },
+        EconomicFacts { kids: vec![(0, vec![fact(1), fact(2)]), (1, vec![fact(3), fact(0)])], signatures: vec![], authority: None, successor: None, faucet_successor: None, release: None },
     )
     .expect("the four, in order");
     assert_eq!(both.0.economic.map(|e| e.network), Some(list(&[fact(1), fact(2), fact(3), fact(0)])));
@@ -1638,12 +1638,12 @@ fn facts_nodes_prove_cores_signatures_and_concatenate() {
     let mut forged = sig(3);
     forged.2[100] ^= 1;
     assert_eq!(
-        node(&[], EconomicFacts { kids: vec![], signatures: vec![forged], authority: None, successor: None, faucet_successor: None }).err(),
+        node(&[], EconomicFacts { kids: vec![], signatures: vec![forged], authority: None, successor: None, faucet_successor: None, release: None }).err(),
         Some(AggregateError::ProvingFailed),
         "a signature changed by a byte"
     );
     assert_eq!(
-        node(&[authority.clone()], EconomicFacts { kids: vec![(0, vec![fact(1), fact(3)])], signatures: vec![], authority: None, successor: None, faucet_successor: None }).err(),
+        node(&[authority.clone()], EconomicFacts { kids: vec![(0, vec![fact(1), fact(3)])], signatures: vec![], authority: None, successor: None, faucet_successor: None, release: None }).err(),
         Some(AggregateError::ProvingFailed),
         "a child's list replayed with another fact"
     );
@@ -1654,7 +1654,7 @@ fn facts_nodes_prove_cores_signatures_and_concatenate() {
             .map(|(claims, proof, _)| (claims, proof))
             .expect("a vault node");
     assert_eq!(
-        node(&[not_facts.clone()], EconomicFacts { kids: vec![(0, vec![])], signatures: vec![], authority: None, successor: None, faucet_successor: None }).err(),
+        node(&[not_facts.clone()], EconomicFacts { kids: vec![(0, vec![])], signatures: vec![], authority: None, successor: None, faucet_successor: None, release: None }).err(),
         Some(AggregateError::ProvingFailed),
         "a child that is not a facts proof"
     );
@@ -1682,7 +1682,7 @@ fn an_authority_leaf_proves_cores_evidence() {
     let fact = vault_step::econ_final_program::authority_fact_of(&evidence).expect("Core accepts its evidence");
     let node = |evidence: Vec<u8>| {
         let t = std::time::Instant::now();
-        let facts = EconomicFacts { kids: vec![], signatures: vec![], authority: Some(evidence), successor: None, faucet_successor: None };
+        let facts = EconomicFacts { kids: vec![], signatures: vec![], authority: Some(evidence), successor: None, faucet_successor: None, release: None };
         let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts));
         if let Ok((_, proof, stats)) = &out {
             eprintln!(
@@ -1729,7 +1729,7 @@ fn a_successor_leaf_proves_cores_evidence() {
     assert_eq!(fact, vault_step::econ_final_program::successor_fact_unchecked(&evidence));
     let node = |evidence: Vec<u8>| {
         let t = std::time::Instant::now();
-        let facts = EconomicFacts { kids: vec![], signatures: vec![], authority: None, successor: Some(evidence), faucet_successor: None };
+        let facts = EconomicFacts { kids: vec![], signatures: vec![], authority: None, successor: Some(evidence), faucet_successor: None, release: None };
         let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts));
         if let Ok((_, proof, stats)) = &out {
             eprintln!(
@@ -1777,6 +1777,7 @@ fn a_faucet_successor_leaf_proves_cores_evidence() {
             authority: None,
             successor: None,
             faucet_successor: Some(evidence),
+            release: None,
         };
         let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts));
         if let Ok((_, proof, stats)) = &out {
@@ -1803,4 +1804,60 @@ fn a_faucet_successor_leaf_proves_cores_evidence() {
     changed("another entropy", 151 + 5);
     changed("another reserve", 104 + 5 + 3);
     changed("an operation that is not a faucet claim", 104);
+}
+
+/// Research build: a facts node opens Core's reserve release of position 1 (201,868 bytes) and states its fact:
+/// its address, its signing digest, its entry's and the entry's evidence address, each hashed once from the one
+/// copy of its bytes, and its fields as Core checks them from R_0. Changed where Core reads it, it does not prove.
+#[test]
+fn a_release_leaf_proves_cores_release() {
+    StableProver::init();
+    let fields = vault_step::econ::vector_fields(ECONOMIC_VECTOR).expect("the vector");
+    let envelope = fields["first_release"].to_vec();
+    let set: [u8; 32] = fields["storage_set_id"].try_into().expect("the set");
+    let fact = vault_step::econ_final_program::release_fact_of(&envelope, &set).expect("Core accepts it");
+    assert_eq!(fact, vault_step::econ_final_program::release_fact_unchecked(&envelope));
+    let node = |envelope: Vec<u8>| {
+        let t = std::time::Instant::now();
+        let facts = EconomicFacts {
+            kids: vec![],
+            signatures: vec![],
+            authority: None,
+            successor: None,
+            faucet_successor: None,
+            release: Some(envelope),
+        };
+        let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts));
+        if let Ok((_, proof, stats)) = &out {
+            eprintln!(
+                "RELEASE leaf: {} ms, cycles={}, proof={} B, rows={:?}",
+                t.elapsed().as_millis(),
+                stats.cycles,
+                proof.to_bytes().len(),
+                stats.table_heights
+            );
+        }
+        out.map(|(claims, proof, _)| (claims, proof))
+    };
+    let (claims, proof) = node(envelope.clone()).expect("Core's release");
+    assert_eq!(claims.economic.map(|e| e.network), Some(vault_step::facts::list(&[fact])));
+    assert!(proof.verify_economic(&claims), "the release leaf verifies");
+    let changed = |what: &str, at: usize| {
+        let mut e = envelope.clone();
+        e[at] ^= 1;
+        assert_eq!(node(e).err(), Some(AggregateError::ProvingFailed), "{what}");
+    };
+    changed("another reserve", 6);
+    changed("another parent root than R_0", 40);
+    changed("another generation", 73);
+    changed("another amount", 75);
+    changed("another position", 146);
+    changed("another recipient device than the claimant's", 113);
+    changed("an entry naming another genesis", 329);
+    changed("an entry naming another key", 397);
+    changed("an entry naming another AttA", 463);
+    changed("a counter of another value", 1683);
+    let mut e = envelope.clone();
+    e.copy_within(102_018..102_082, 102_084);
+    assert_eq!(node(e).err(), Some(AggregateError::ProvingFailed), "a cell lock equal to the first-inbox lock");
 }
