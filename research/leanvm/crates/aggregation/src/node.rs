@@ -168,6 +168,9 @@ pub struct EconomicFacts {
     /// Research build: a credit's source, the child that is the payer's carry owing nothing; its fact after the
     /// release's.
     pub source: Option<usize>,
+    /// Research build: an acceptance bundle's fact, last: the child that is a run of the bundle's segments from its
+    /// first byte to its last.
+    pub acceptance: Option<usize>,
 }
 
 /// Research build: a discharge node: the carry among its children, whose owed list is the list its facts child
@@ -177,12 +180,29 @@ pub struct EconomicDischarge {
     pub facts: usize,
 }
 
+/// Research build: one segment of an acceptance bundle (`vault_step::bundle_seg_program`): the decode as Core
+/// decodes the bundle over the segment's bytes, from the digest of the state the previous segment ended at (or the
+/// bundle's start) to the digest of the state it ends at or, the last, the acceptance fact.
+pub struct EconomicSegment<'a> {
+    pub bundle: &'a [u8],
+    pub plan: &'a vault_step::bundle_seg_program::Plan,
+    pub index: usize,
+}
+
+/// Research build: two runs of a bundle's segments, the first ending where the second starts, as one run.
+pub struct EconomicJoin {
+    pub first: usize,
+    pub second: usize,
+}
+
 /// Research build: the second program's economic work other than a step.
 #[derive(Clone, Copy)]
 pub enum EconomicWork<'a> {
     Merge(&'a EconomicMerge),
     Facts(&'a EconomicFacts),
     Discharge(&'a EconomicDischarge),
+    Segment(&'a EconomicSegment<'a>),
+    Join(&'a EconomicJoin),
 }
 
 /// [`aggregate`], and, with `vault`, the vault steps proven in the same node (research build): at most
@@ -641,6 +661,55 @@ fn aggregate_node<P: Prover>(
         hints.push("ec_merge", vec![bit(economic_merge.is_some())]);
         hints.push("ec_facts", vec![bit(matches!(economic_work, Some(EconomicWork::Facts(_))))]);
         hints.push("ec_discharge", vec![bit(matches!(economic_work, Some(EconomicWork::Discharge(_))))]);
+        hints.push("ec_seg", vec![bit(matches!(economic_work, Some(EconomicWork::Segment(_))))]);
+        hints.push("ec_join", vec![bit(matches!(economic_work, Some(EconomicWork::Join(_))))]);
+    }
+    // Research build: a bundle segment, and a join of two runs of segments.
+    if let Some(EconomicWork::Segment(seg)) = economic_work {
+        let plan = seg.plan;
+        if seg.index >= plan.segments.len() {
+            return Err(AggregateError::InvalidInput("a segment the plan does not have"));
+        }
+        let mut w = vault_step::bundle_seg_program::Streams::default();
+        plan.hints(seg.bundle, seg.index, &mut w);
+        for (name, entries) in w.into_entries() {
+            for entry in entries {
+                hints.push(&name, entry);
+            }
+        }
+        let (din, dout) = plan.digests(seg.index);
+        let mut flags = [0u8; 32];
+        flags[0] = u8::from(seg.index == 0);
+        flags[16] = u8::from(seg.index + 1 == plan.segments.len());
+        economic = Some(EconomicStatement {
+            kind: EconomicKind::Bundle,
+            network: din,
+            genesis: dout,
+            device: flags,
+            ..EconomicStatement::default()
+        });
+    }
+    if let Some(EconomicWork::Join(j)) = economic_work {
+        let run = |c: usize| {
+            child_economic
+                .get(c)
+                .copied()
+                .flatten()
+                .ok_or(AggregateError::InvalidInput("a join names a child with an economic statement"))
+        };
+        let (x, y) = (run(j.first)?, run(j.second)?);
+        hints.push("bj_first", vec![count(j.first)]);
+        hints.push("bj_second", vec![count(j.second)]);
+        let mut flags = [0u8; 32];
+        flags[0] = x.device[0];
+        flags[16] = y.device[16];
+        economic = Some(EconomicStatement {
+            kind: EconomicKind::Bundle,
+            network: x.network,
+            genesis: y.genesis,
+            device: flags,
+            ..EconomicStatement::default()
+        });
     }
     // Research build: a facts node. Its children's lists first, in the order given, then its own signatures.
     if let Some(EconomicWork::Facts(facts)) = economic_work {
@@ -740,6 +809,16 @@ fn aggregate_node<P: Prover>(
                 &carry.authority,
                 &carry.keys,
             ));
+        }
+        hints.push("fx_acc_on", vec![bit(facts.acceptance.is_some())]);
+        if let Some(child) = facts.acceptance {
+            let run = child_economic
+                .get(child)
+                .copied()
+                .flatten()
+                .ok_or(AggregateError::InvalidInput("an acceptance fact names a child with an economic statement"))?;
+            hints.push("fx_acc", vec![count(child)]);
+            all.push(run.genesis);
         }
         economic = Some(EconomicStatement {
             kind: EconomicKind::Facts,

@@ -295,7 +295,7 @@ fn facts_node(i: &StepInputs<'_>) -> Result<(EconomicClaims, AggregateProof, isa
     let fx = |s: &vault_step::econ::Signed<'_>| vault_step::facts::spx(&s.key, &s.message);
     let succ = vault_step::econ_final_program::successor_fact_unchecked(i.successor);
     let sig = |s: &vault_step::econ::Signed<'_>| vec![(s.key, s.message, s.signature.to_vec())];
-    let none = || EconomicFacts { kids: vec![], signatures: vec![], authority: None, successor: None, faucet_successor: None, release: None, source: None };
+    let none = || EconomicFacts { kids: vec![], signatures: vec![], authority: None, successor: None, faucet_successor: None, release: None, source: None, acceptance: None };
     let work = |kids: &[Node], f: &EconomicFacts| aggregate_economic_work::<StableProver>(kids, 1, EconomicWork::Facts(f));
     let (c, p, _) = work(&[], &EconomicFacts { successor: Some(i.successor.to_vec()), ..none() })?;
     let (c, p, _) = work(&[(c, p)], &EconomicFacts { kids: vec![(0, vec![succ])], signatures: sig(&d[3]), ..none() })?;
@@ -320,6 +320,7 @@ fn faucet(fields: &BTreeMap<&str, &[u8]>) -> Node {
         faucet_successor: None,
         release: None,
         source: None,
+        acceptance: None,
     };
     let step = EconomicStep { step: EconomicStepKind::Faucet(faucet.clone()), position_prev: 0, root_prev: first.root_prev };
     let step1 = timed(
@@ -483,6 +484,7 @@ fn main() {
                 faucet_successor: None,
                 release: None,
                 source: None,
+                acceptance: None,
             };
             let t = Instant::now();
             let (claims, proof, stats) = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts)).expect("proves");
@@ -515,7 +517,7 @@ fn main() {
             let succ = vault_step::econ_final_program::successor_fact_unchecked(i.successor);
             let node = |name: &str| load_node(&format!("{dir}/{name}.node"));
             let sig = |s: &vault_step::econ::Signed<'_>| (s.key, s.message, s.signature.to_vec());
-            let none = EconomicFacts { kids: vec![], signatures: vec![], authority: None, successor: None, faucet_successor: None, release: None, source: None };
+            let none = EconomicFacts { kids: vec![], signatures: vec![], authority: None, successor: None, faucet_successor: None, release: None, source: None, acceptance: None };
             let (kids, facts, out): (Vec<Node>, EconomicFacts, String) = match part.as_str() {
                 "s" => (vec![], EconomicFacts { successor: Some(i.successor.to_vec()), ..none }, format!("fs{q}")),
                 "n2" => (vec![node(&format!("fs{q}"))], EconomicFacts { kids: vec![(0, vec![succ])], signatures: vec![sig(&d[3])], ..none }, format!("fn{q}")),
@@ -551,7 +553,7 @@ fn main() {
             let fx = |s: &vault_step::econ::Signed<'_>| vault_step::facts::spx(&s.key, &s.message);
             let succ = vault_step::econ_final_program::successor_fact_unchecked(i.successor);
             let sig = |s: &vault_step::econ::Signed<'_>| vec![(s.key, s.message, s.signature.to_vec())];
-            let none = || EconomicFacts { kids: vec![], signatures: vec![], authority: None, successor: None, faucet_successor: None, release: None, source: None };
+            let none = || EconomicFacts { kids: vec![], signatures: vec![], authority: None, successor: None, faucet_successor: None, release: None, source: None, acceptance: None };
             let facts = |kids: &[Node], f: &EconomicFacts| aggregate_economic_work::<StableProver>(kids, 1, EconomicWork::Facts(f));
             let t = Instant::now();
             let step = timed(&format!("payment {q} step"), || step_node(&parent, &i));

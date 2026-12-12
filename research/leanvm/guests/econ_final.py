@@ -1593,7 +1593,7 @@ def fx_release():
 def fx_facts(cv, ncg, own, stride: Const, off: Const):
     # A facts node: the lists of up to FX_KIDS facts children (each child's facts hinted and replayed from the empty
     # list to the digest it states), then up to FX_SPX signatures it verifies; it states the list of them all.
-    lb = HeapBuf(2 * (FX_KIDS + FX_SPX) + 12)
+    lb = HeapBuf(2 * (FX_KIDS + FX_SPX) + 14)
     so = HeapBuf(16)
     rbs = HeapBuf(FX_KIDS * 2 * (FX_MAX + 1))
     cbs = HeapBuf(FX_KIDS * 2 * (FX_MAX + 1))
@@ -1735,10 +1735,28 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
     else:
         lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 10)] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 8)]
         lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 11)] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 9)]
+    # Research build: an acceptance bundle's fact, last: a child that is a run of the bundle's segments from its
+    # first byte to its last (bundle_seg.py), whose end is the acceptance fact.
+    ac_on = hint_witness("fx_acc_on")
+    assert ac_on * ac_on == ac_on
+    if ac_on == 1:
+        xa = hint_witness("fx_acc")
+        assert ncg != 1
+        assert log(xa) < log(ncg)
+        bk = cv * xa ** stride * GEN ** off
+        assert bk[GEN ** 0] == 5
+        assert bk[GEN ** 6] == 1
+        assert bk[GEN ** 7] == 1
+        q0, q1 = fx_append(lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 10)], lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 11)], bk[GEN ** 4], bk[GEN ** 5])
+        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 12)] = q0
+        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 13)] = q1
+    else:
+        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 12)] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 10)]
+        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 13)] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 11)]
     own[GEN ** 0] = 4
     own[GEN ** 1] = 0
-    own[GEN ** 2] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 10)]
-    own[GEN ** 3] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 11)]
+    own[GEN ** 2] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 12)]
+    own[GEN ** 3] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 13)]
     for i in unroll(4, 38):
         own[GEN ** i] = 0
     return

@@ -36,14 +36,15 @@ pub(super) fn guest_source(version: GuestVersion) -> &'static str {
 fn second_source(first: &str) -> String {
     let (econ_consts, econ_defs, _) = vault_step::econ_program::econ_parts();
     let (merge_consts, merge_defs) = vault_step::econ_final_program::parts();
+    let (bundle_consts, bundle_defs) = vault_step::bundle_seg_program::parts();
     let patches = [
         (
             "VS_ALL = VS_SLOTS * VS_CELLS\n".to_string(),
             format!("EC_CELLS = {ECON_CELLS}\nEC_OFF = VS_SLOTS * VS_CELLS\nVS_ALL = EC_OFF + EC_CELLS\n{econ_consts}"),
         ),
         // The merge's constants after the vault program's, whose `TWO_32` they use.
-        ("TWO_32 = 4294967296\n".to_string(), format!("TWO_32 = 4294967296\n{merge_consts}")),
-        ("\ndef main():".to_string(), format!("{econ_defs}\n{merge_defs}\n\ndef main():")),
+        ("TWO_32 = 4294967296\n".to_string(), format!("TWO_32 = 4294967296\n{merge_consts}{bundle_consts}")),
+        ("\ndef main():".to_string(), format!("{econ_defs}\n{merge_defs}\n{bundle_defs}\n\ndef main():")),
         (
             "    vs_outs = HeapBuf(VS_ALL)\n".to_string(),
             "    vs_outs = HeapBuf(VS_ALL)\n    ec_out = HeapBuf(29)\n".to_string(),
@@ -95,6 +96,12 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
     assert ec_disch * ec_disch == ec_disch
     assert (ec_on + ec_merge) * ec_facts == 0
     assert (ec_on + ec_merge + ec_facts) * ec_disch == 0
+    ec_seg = hint_witness("ec_seg")
+    assert ec_seg * ec_seg == ec_seg
+    ec_join = hint_witness("ec_join")
+    assert ec_join * ec_join == ec_join
+    assert ec_seg * ec_join == 0
+    assert (ec_on + ec_merge + ec_facts + ec_disch) * (ec_seg + ec_join) == 0
     if ec_merge == 1:
         ec_xm = hint_witness("ec_merges")
         assert n_children_g != 1
@@ -172,8 +179,46 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
                 if ec_disch == 1:
                     fx_discharge(child_vaults, n_children_g, own_econ, VS_ALL, EC_OFF)
                 else:
-                    for i in unroll(0, EC_CELLS):
-                        own_econ[GEN ** i] = 0
+                    if ec_seg == 1:
+                        bs_f, bs_l, bs_i0, bs_i1, bs_o0, bs_o1 = bs_segment()
+                        own_econ[GEN ** 0] = 5
+                        own_econ[GEN ** 1] = 0
+                        own_econ[GEN ** 2] = bs_i0
+                        own_econ[GEN ** 3] = bs_i1
+                        own_econ[GEN ** 4] = bs_o0
+                        own_econ[GEN ** 5] = bs_o1
+                        own_econ[GEN ** 6] = bs_f
+                        own_econ[GEN ** 7] = bs_l
+                        for i in unroll(8, EC_CELLS):
+                            own_econ[GEN ** i] = 0
+                    else:
+                        if ec_join == 1:
+                            bj_a = hint_witness("bj_first")
+                            bj_b = hint_witness("bj_second")
+                            assert n_children_g != 1
+                            assert log(bj_a) < log(n_children_g)
+                            assert log(bj_b) < log(n_children_g)
+                            bj_x = child_vaults * bj_a ** VS_ALL * GEN ** EC_OFF
+                            bj_y = child_vaults * bj_b ** VS_ALL * GEN ** EC_OFF
+                            assert bj_x[GEN ** 0] == 5
+                            assert bj_y[GEN ** 0] == 5
+                            assert bj_x[GEN ** 7] == 0
+                            assert bj_y[GEN ** 6] == 0
+                            assert bj_x[GEN ** 4] == bj_y[GEN ** 2]
+                            assert bj_x[GEN ** 5] == bj_y[GEN ** 3]
+                            own_econ[GEN ** 0] = 5
+                            own_econ[GEN ** 1] = 0
+                            own_econ[GEN ** 2] = bj_x[GEN ** 2]
+                            own_econ[GEN ** 3] = bj_x[GEN ** 3]
+                            own_econ[GEN ** 4] = bj_y[GEN ** 4]
+                            own_econ[GEN ** 5] = bj_y[GEN ** 5]
+                            own_econ[GEN ** 6] = bj_x[GEN ** 6]
+                            own_econ[GEN ** 7] = bj_y[GEN ** 7]
+                            for i in unroll(8, EC_CELLS):
+                                own_econ[GEN ** i] = 0
+                        else:
+                            for i in unroll(0, EC_CELLS):
+                                own_econ[GEN ** i] = 0
 "#;
 
 fn first_source() -> String {

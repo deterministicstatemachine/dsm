@@ -124,15 +124,21 @@ pub enum EconomicKind {
     Step,
     Carry,
     Facts,
+    /// Research build: a run of an acceptance bundle's segments (`guests/bundle_seg.py`): `network` the digest of the
+    /// state it starts from, `genesis` the digest of the state it ends at or, ending the bundle, the acceptance fact,
+    /// `device` byte 0 whether it starts the bundle and byte 16 whether it ends it.
+    Bundle,
 }
 
 impl EconomicKind {
-    /// The statement's mark cell: a vault chain's is 1, an economic step's 2, a carry's 3, a facts list's 4.
+    /// The statement's mark cell: a vault chain's is 1, an economic step's 2, a carry's 3, a facts list's 4, a run of
+    /// bundle segments 5.
     pub fn mark(self) -> u8 {
         match self {
             Self::Step => 2,
             Self::Carry => 3,
             Self::Facts => 4,
+            Self::Bundle => 5,
         }
     }
 
@@ -141,6 +147,7 @@ impl EconomicKind {
             2 => Some(Self::Step),
             3 => Some(Self::Carry),
             4 => Some(Self::Facts),
+            5 => Some(Self::Bundle),
             _ => None,
         }
     }

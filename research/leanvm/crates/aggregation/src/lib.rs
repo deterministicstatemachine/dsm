@@ -61,7 +61,7 @@ pub use claims::{
 };
 pub use error::AggregateError;
 pub use guest::{guest_of, unified_guest};
-pub use node::{EconomicDischarge, EconomicFacts, EconomicMerge, EconomicStep, EconomicStepKind, EconomicWork, aggregate_economic_work, VaultStep, aggregate, aggregate_economic, aggregate_economic_merge, aggregate_with_vault};
+pub use node::{EconomicDischarge, EconomicFacts, EconomicJoin, EconomicMerge, EconomicSegment, EconomicStep, EconomicStepKind, EconomicWork, aggregate_economic_work, VaultStep, aggregate, aggregate_economic, aggregate_economic_merge, aggregate_with_vault};
 pub use proof::AggregateProof;
 
 /// The maximum number of child proofs one [`aggregate`] call can take.

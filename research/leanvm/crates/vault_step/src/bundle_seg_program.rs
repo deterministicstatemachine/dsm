@@ -183,6 +183,11 @@ impl Streams {
     pub fn witness(self) -> Witness {
         self.0.into_iter().collect()
     }
+
+    /// Each stream's entries, by name.
+    pub fn into_entries(self) -> BTreeMap<String, Vec<Vec<F128>>> {
+        self.0
+    }
 }
 
 /// The program's coordinates: bundle byte j is byte 32 + j of M (the address's tag and its zero byte first).
@@ -511,5 +516,84 @@ pub fn segment_hints(b: &[u8], from: &State, steps: &[(State, Op)], x1: u64, fir
     }
     for (s, op) in steps {
         step_hints(&arms, b, s, *op, w);
+    }
+}
+
+/// The program's constants and functions for another program to take in: its constants without the ones every
+/// program shares (the BLAKE3 IV, `Y_TOWER`, `TWO_32`), and its functions up to its `main`.
+pub fn parts() -> (String, String) {
+    let at = SOURCE.find("\ndef ").expect("the functions");
+    let (consts, rest) = SOURCE.split_at(at);
+    let shared = ["from snark_lib", "Y_TOWER =", "TWO_32 =", "B3_IV0 =", "B3_IV1 ="];
+    let consts: String = consts.lines().filter(|l| !shared.iter().any(|x| l.starts_with(x))).map(|l| format!("{l}\n")).collect();
+    let main = rest.find(MAIN).expect("the main marker");
+    (consts, rest[..main].to_string())
+}
+
+/// The program's placeholders without the BLAKE3 IV's (another program's).
+pub fn own_placeholders() -> BTreeMap<String, String> {
+    placeholders().into_iter().filter(|(k, _)| !k.starts_with("B3_IV")).collect()
+}
+
+/// A segment: the state it starts from, its steps, and where it ends (a bundle offset).
+#[derive(Clone, Debug)]
+pub struct Segment {
+    pub from: State,
+    pub steps: Vec<(State, Op)>,
+    pub x1: u64,
+}
+
+/// A bundle's segments and its acceptance fact.
+#[derive(Clone, Debug)]
+pub struct Plan {
+    pub segments: Vec<Segment>,
+    pub fact: crate::credit_facts::AcceptanceFact,
+}
+
+impl Plan {
+    /// The bundle cut near the bundle offsets `cuts` (a run is cut exactly there, a field at the first boundary
+    /// after); `None` when the reference refuses the bundle.
+    pub fn new(b: &[u8], cuts: &[u64]) -> Option<Plan> {
+        let next_cut = |p: u64| cuts.iter().copied().find(|&c| c > p);
+        let (trace, last, fact) = crate::bundle_stream::trace_until(b, &|p| next_cut(p).map(|c| c - p));
+        let fact = fact.ok()?;
+        let mut segments: Vec<Segment> = Vec::new();
+        let mut cur: Option<Segment> = None;
+        for (s, op) in trace {
+            let start_new = match &cur {
+                None => true,
+                Some(seg) => cuts.iter().any(|&c| c > seg.from.p && c <= s.p),
+            };
+            if start_new {
+                if let Some(mut seg) = cur.take() {
+                    seg.x1 = s.p;
+                    segments.push(seg);
+                }
+                cur = Some(Segment { from: s.clone(), steps: Vec::new(), x1: 0 });
+            }
+            if let Some(seg) = cur.as_mut() {
+                seg.steps.push((s, op));
+            }
+        }
+        let mut seg = cur?;
+        seg.x1 = last.p;
+        segments.push(seg);
+        Some(Plan { segments, fact })
+    }
+
+    /// Segment `k`'s statement: the digest it starts from, the digest it ends at or (the last) the acceptance fact.
+    pub fn digests(&self, k: usize) -> (D32, D32) {
+        let din = state_digest(&self.segments[k].from);
+        let dout = match self.segments.get(k + 1) {
+            Some(next) => state_digest(&next.from),
+            None => self.fact.digest(),
+        };
+        (din, dout)
+    }
+
+    /// Segment `k`'s hints.
+    pub fn hints(&self, b: &[u8], k: usize, w: &mut Streams) {
+        let seg = &self.segments[k];
+        segment_hints(b, &seg.from, &seg.steps, seg.x1, k == 0, k + 1 == self.segments.len(), w);
     }
 }

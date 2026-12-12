@@ -1621,13 +1621,13 @@ fn facts_nodes_prove_cores_signatures_and_concatenate() {
         }
         out.map(|(claims, proof, _)| (claims, proof))
     };
-    let authority = node(&[], EconomicFacts { kids: vec![], signatures: vec![sig(1), sig(2)], authority: None, successor: None, faucet_successor: None, release: None, source: None }).expect("the authority's two");
-    let device = node(&[], EconomicFacts { kids: vec![], signatures: vec![sig(3), sig(0)], authority: None, successor: None, faucet_successor: None, release: None, source: None }).expect("the device's two");
+    let authority = node(&[], EconomicFacts { kids: vec![], signatures: vec![sig(1), sig(2)], authority: None, successor: None, faucet_successor: None, release: None, source: None, acceptance: None }).expect("the authority's two");
+    let device = node(&[], EconomicFacts { kids: vec![], signatures: vec![sig(3), sig(0)], authority: None, successor: None, faucet_successor: None, release: None, source: None, acceptance: None }).expect("the device's two");
     let list = |facts: &[[u8; 32]]| vault_step::facts::list(facts);
     assert_eq!(authority.0.economic.map(|e| (e.kind, e.network)), Some((EconomicKind::Facts, list(&[fact(1), fact(2)]))));
     let both = node(
         &[authority.clone(), device.clone()],
-        EconomicFacts { kids: vec![(0, vec![fact(1), fact(2)]), (1, vec![fact(3), fact(0)])], signatures: vec![], authority: None, successor: None, faucet_successor: None, release: None, source: None },
+        EconomicFacts { kids: vec![(0, vec![fact(1), fact(2)]), (1, vec![fact(3), fact(0)])], signatures: vec![], authority: None, successor: None, faucet_successor: None, release: None, source: None, acceptance: None },
     )
     .expect("the four, in order");
     assert_eq!(both.0.economic.map(|e| e.network), Some(list(&[fact(1), fact(2), fact(3), fact(0)])));
@@ -1636,12 +1636,12 @@ fn facts_nodes_prove_cores_signatures_and_concatenate() {
     let mut forged = sig(3);
     forged.2[100] ^= 1;
     assert_eq!(
-        node(&[], EconomicFacts { kids: vec![], signatures: vec![forged], authority: None, successor: None, faucet_successor: None, release: None, source: None }).err(),
+        node(&[], EconomicFacts { kids: vec![], signatures: vec![forged], authority: None, successor: None, faucet_successor: None, release: None, source: None, acceptance: None }).err(),
         Some(AggregateError::ProvingFailed),
         "a signature changed by a byte"
     );
     assert_eq!(
-        node(&[authority.clone()], EconomicFacts { kids: vec![(0, vec![fact(1), fact(3)])], signatures: vec![], authority: None, successor: None, faucet_successor: None, release: None, source: None }).err(),
+        node(&[authority.clone()], EconomicFacts { kids: vec![(0, vec![fact(1), fact(3)])], signatures: vec![], authority: None, successor: None, faucet_successor: None, release: None, source: None, acceptance: None }).err(),
         Some(AggregateError::ProvingFailed),
         "a child's list replayed with another fact"
     );
@@ -1652,7 +1652,7 @@ fn facts_nodes_prove_cores_signatures_and_concatenate() {
             .map(|(claims, proof, _)| (claims, proof))
             .expect("a vault node");
     assert_eq!(
-        node(&[not_facts.clone()], EconomicFacts { kids: vec![(0, vec![])], signatures: vec![], authority: None, successor: None, faucet_successor: None, release: None, source: None }).err(),
+        node(&[not_facts.clone()], EconomicFacts { kids: vec![(0, vec![])], signatures: vec![], authority: None, successor: None, faucet_successor: None, release: None, source: None, acceptance: None }).err(),
         Some(AggregateError::ProvingFailed),
         "a child that is not a facts proof"
     );
@@ -1680,7 +1680,7 @@ fn an_authority_leaf_proves_cores_evidence() {
     let fact = vault_step::econ_final_program::authority_fact_of(&evidence).expect("Core accepts its evidence");
     let node = |evidence: Vec<u8>| {
         let t = std::time::Instant::now();
-        let facts = EconomicFacts { kids: vec![], signatures: vec![], authority: Some(evidence), successor: None, faucet_successor: None, release: None, source: None };
+        let facts = EconomicFacts { kids: vec![], signatures: vec![], authority: Some(evidence), successor: None, faucet_successor: None, release: None, source: None, acceptance: None };
         let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts));
         if let Ok((_, proof, stats)) = &out {
             eprintln!(
@@ -1727,7 +1727,7 @@ fn a_successor_leaf_proves_cores_evidence() {
     assert_eq!(fact, vault_step::econ_final_program::successor_fact_unchecked(&evidence));
     let node = |evidence: Vec<u8>| {
         let t = std::time::Instant::now();
-        let facts = EconomicFacts { kids: vec![], signatures: vec![], authority: None, successor: Some(evidence), faucet_successor: None, release: None, source: None };
+        let facts = EconomicFacts { kids: vec![], signatures: vec![], authority: None, successor: Some(evidence), faucet_successor: None, release: None, source: None, acceptance: None };
         let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts));
         if let Ok((_, proof, stats)) = &out {
             eprintln!(
@@ -1777,6 +1777,7 @@ fn a_faucet_successor_leaf_proves_cores_evidence() {
             faucet_successor: Some(evidence),
             release: None,
             source: None,
+            acceptance: None,
         };
         let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts));
         if let Ok((_, proof, stats)) = &out {
@@ -1826,6 +1827,7 @@ fn a_release_leaf_proves_cores_release() {
             faucet_successor: None,
             release: Some(envelope),
             source: None,
+            acceptance: None,
         };
         let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts));
         if let Ok((_, proof, stats)) = &out {
@@ -1902,6 +1904,7 @@ fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfe
         faucet_successor: None,
         release: None,
         source: None,
+        acceptance: None,
     };
     let list_of = |n: &(EconomicClaims, AggregateProof)| n.0.economic.expect("a statement").network;
 
@@ -2209,4 +2212,71 @@ fn a_payees_credit_is_a_step_in_the_node() {
         Some(AggregateError::ProvingFailed),
         "a merge naming another payer position than the step's part"
     );
+}
+
+#[test]
+fn the_node_program_size() {
+    for v in [GuestVersion::V1, GuestVersion::V2] {
+        let c = crate::guest::compile_guest(v, 20);
+        eprintln!("{v:?}: {} instructions (padded {})", c.code_len(), c.prog.len());
+    }
+    // The bundle program's placeholders are its own in the second program: none is another program's name.
+    let map = placeholder_map(GuestVersion::V2, 20);
+    for (k, v) in vault_step::bundle_seg_program::own_placeholders() {
+        assert_eq!(map.get(&k), Some(&v), "{k}");
+    }
+}
+
+/// Research build: Core's acceptance bundle proven in segments (`guests/bundle_seg.py`), joined into one run from its
+/// first byte to its last, and its acceptance fact stated by a facts node: the fact the reference states.
+#[test]
+fn the_acceptance_bundle_in_segments_states_its_fact() {
+    let fields = vault_step::econ::vector_fields(ECONOMIC_CREDIT_VECTOR).expect("the vector");
+    let n = (0..20)
+        .find(|i| fields.get(format!("obj{i}_ns").as_str()) == Some(&&b"DSM/peer-transfer-acceptance/v1"[..]))
+        .expect("the bundle");
+    let bundle = fields[format!("obj{n}_bytes").as_str()].to_vec();
+    let len = bundle.len() as u64;
+    let plan = vault_step::bundle_seg_program::Plan::new(&bundle, &[len / 2]).expect("the reference accepts");
+    assert_eq!(plan.segments.len(), 2);
+    let timed = |what: &str, out: Result<(EconomicClaims, AggregateProof, isa::Stats), AggregateError>| {
+        let t = std::time::Instant::now();
+        let (claims, proof, stats) = match out {
+            Ok(x) => x,
+            Err(e) => panic!("{what}: {e:?}"),
+        };
+        assert!(proof.verify_economic(&claims), "{what} verifies");
+        eprintln!("BUNDLE {what}: cycles={} proof={} B, verified in {:.0} ms", stats.cycles, proof.to_bytes().len(), t.elapsed().as_secs_f64() * 1e3);
+        (claims, proof)
+    };
+    let work = |children: &[(EconomicClaims, AggregateProof)], w: EconomicWork<'_>| {
+        let t = std::time::Instant::now();
+        let out = aggregate_economic_work::<StableProver>(children, 1, w);
+        eprintln!("BUNDLE proved in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+        out
+    };
+    let seg = |index| EconomicSegment { bundle: &bundle, plan: &plan, index };
+    let (s0, s1) = (seg(0), seg(1));
+    let a = timed("segment 0", work(&[], EconomicWork::Segment(&s0)));
+    let b = timed("segment 1", work(&[], EconomicWork::Segment(&s1)));
+    let whole = timed("join", work(&[a.clone(), b.clone()], EconomicWork::Join(&EconomicJoin { first: 0, second: 1 })));
+    let st = whole.0.economic.expect("a statement");
+    assert_eq!(st.kind, EconomicKind::Bundle);
+    assert_eq!(st.genesis, plan.fact.digest(), "the run ends at the reference's acceptance fact");
+    assert_eq!((st.device[0], st.device[16]), (1, 1), "from the bundle's first byte to its last");
+    let none = EconomicFacts { kids: vec![], signatures: vec![], authority: None, successor: None, faucet_successor: None, release: None, source: None, acceptance: None };
+    let fact = timed("facts: the acceptance fact", work(std::slice::from_ref(&whole), EconomicWork::Facts(&EconomicFacts { acceptance: Some(0), ..none })));
+    assert_eq!(fact.0.economic.expect("a list").network, vault_step::facts::list(&[plan.fact.digest()]));
+    // Refused: the runs joined the other way round, a run joined with itself, and a run that is not the whole bundle
+    // offered as its fact.
+    for (what, children, j) in [
+        ("the other way round", vec![a.clone(), b.clone()], EconomicJoin { first: 1, second: 0 }),
+        ("a run with itself", vec![a.clone()], EconomicJoin { first: 0, second: 0 }),
+    ] {
+        assert_eq!(work(&children, EconomicWork::Join(&j)).err(), Some(AggregateError::ProvingFailed), "{what}");
+    }
+    for part in [&a, &b] {
+        let none = EconomicFacts { kids: vec![], signatures: vec![], authority: None, successor: None, faucet_successor: None, release: None, source: None, acceptance: Some(0) };
+        assert_eq!(work(std::slice::from_ref(part), EconomicWork::Facts(&none)).err(), Some(AggregateError::ProvingFailed), "a part as the whole");
+    }
 }
