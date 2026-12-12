@@ -211,7 +211,7 @@ pub(super) fn placeholder_map(version: GuestVersion, kbc: usize) -> BTreeMap<Str
     assert!(bus_grinding_bits(bus_min_mu) > 0 && bus_min_mu > 2);
     ph.set("BUS_MIN_MU", bus_min_mu);
     field_placeholders(&mut ph);
-    opening_placeholders(&mut ph, kbc);
+    opening_placeholders(&mut ph, kbc, max_log_inv_rate(version));
     bytecode_placeholders(&mut ph, &sides, kbc);
     da_placeholders(&mut ph);
     signature_placeholders(&mut ph);
@@ -234,6 +234,16 @@ pub(super) fn placeholder_map(version: GuestVersion, kbc: usize) -> BTreeMap<Str
         }
     }
     map
+}
+
+/// The highest rate a node of `version` proves at, and the highest its recursive verifier takes a child at: the
+/// first program's every rate; the second's the least alone, the rate every economic node is proven at, so its
+/// verifier holds the opening tables of that rate only and refuses a child of any other.
+pub(crate) fn max_log_inv_rate(version: GuestVersion) -> usize {
+    match version {
+        GuestVersion::V1 => MAX_LOG_INV_RATE,
+        GuestVersion::V2 => MIN_LOG_INV_RATE,
+    }
 }
 
 /// The placeholders that do not depend on the bytecode: copies of the protocol's, the schemes' and this crate's
@@ -350,7 +360,7 @@ fn constants(ph: &mut Placeholders, version: GuestVersion) {
         // The stacked opening and the statement.
         ("N_COLUMN_LOGS", &(verifier::MAX_STACKED_LOG + 1)),
         ("PCS_MIN_MU", &verifier::MIN_STACKED_LOG),
-        ("LIG_N_RATES", &(MAX_LOG_INV_RATE - MIN_LOG_INV_RATE + 1)),
+        ("LIG_N_RATES", &(max_log_inv_rate(version) - MIN_LOG_INV_RATE + 1)),
         ("LOG2_BYTECODE_COLS", &BUS_BITS),
         ("STMT_HEADER", &statement_header(version)),
         // LeanDA (`doc/leanvm` §sec:leanda).
@@ -725,12 +735,12 @@ impl OpeningShape {
 
 /// The stacked opening's candidate tables, one per committed size and rate: every size the native verifier accepts of
 /// an execution of the guest's bytecode, `min_execution_stacked_log(kbc)..=MAX_STACKED_LOG`.
-fn opening_placeholders(ph: &mut Placeholders, kbc: usize) {
+fn opening_placeholders(ph: &mut Placeholders, kbc: usize, max_rate: usize) {
     let (minm, maxm) = (verifier::min_execution_stacked_log(kbc), verifier::MAX_STACKED_LOG);
     let n_log_sizes = maxm - minm + 1;
     // The guest's rate selector is `g^rate / g`.
     const _: () = assert!(MIN_LOG_INV_RATE == 1);
-    let cands: Vec<OpeningShape> = (MIN_LOG_INV_RATE..=MAX_LOG_INV_RATE)
+    let cands: Vec<OpeningShape> = (MIN_LOG_INV_RATE..=max_rate)
         .flat_map(|r| (minm..=maxm).map(move |m| OpeningShape::new(m, r)))
         .collect();
     let maxlev = cands.iter().map(OpeningShape::levels).max().unwrap();

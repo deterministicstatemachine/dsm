@@ -1480,6 +1480,26 @@ fn the_second_program_states_no_economic_chain_without_a_step() {
     );
 }
 
+/// Research build: the second program verifies no raw signature and checks no blob matrix (`second_source` pins their
+/// counts to none and leaves their code out), and it proves at the least rate alone, the one its recursive verifier
+/// takes a child at: a node offered a raw signature, a raw leanSPHINCS signature or another rate is refused.
+#[test]
+fn the_second_program_takes_no_raw_signature_and_one_rate() {
+    StableProver::init();
+    let xmss = get_signers::<StableProver>(1);
+    let sphincs = get_lean_sphincs_signers::<StableProver>(1);
+    let node = |x: Vec<LeanXmssSigner>, s: Vec<LeanSphincsSigner>, rate: usize| {
+        aggregate_economic::<StableProver>(&[], x, s, None, OutputClaims::All, rate, &[], None).map(|_| ())
+    };
+    assert!(node(xmss, vec![], 1).is_err(), "a raw leanXMSS signature in the second program");
+    assert!(node(vec![], sphincs, 1).is_err(), "a raw leanSPHINCS signature in the second program");
+    assert!(
+        matches!(node(vec![], vec![], 2), Err(AggregateError::InvalidInput(_))),
+        "the second program at rate 2"
+    );
+    assert_eq!(super::placeholders::max_log_inv_rate(GuestVersion::V1), crate::MAX_LOG_INV_RATE);
+}
+
 /// Core's two transfer steps (`dsm/tests/vectors/economic_debit_step.bin`, positions 2 and 3).
 const ECONOMIC_VECTOR: &[u8] =
     include_bytes!("../../../../../dsm_client/deterministic_state_machine/dsm/tests/vectors/economic_debit_step.bin");

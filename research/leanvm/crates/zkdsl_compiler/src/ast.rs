@@ -298,6 +298,116 @@ pub struct Ast {
     pub const_arrays: Vec<(String, Vec<F128>)>,
 }
 
+impl Ast {
+    /// The program less every function `main` never calls, directly or through another function it keeps. A call is
+    /// counted wherever it is written, in a branch decided while compiling too, so what is kept is a superset of what
+    /// can run; what is dropped has no call site in the program, so no path reaches it. Its use is a program built by
+    /// patching another's source, where code the patch took out of `main` would otherwise still be lowered.
+    pub fn without_unreachable(&self) -> Ast {
+        let defs: HashSet<&str> = self.funcs.iter().map(|f| f.name.as_str()).collect();
+        let mut reached: HashSet<&str> = HashSet::from(["main"]);
+        let mut todo: Vec<&str> = vec!["main"];
+        while let Some(name) = todo.pop() {
+            let mut called = Vec::new();
+            for f in self.funcs.iter().filter(|f| f.name == name) {
+                f.body.iter().for_each(|s| calls_stmt(s, &mut called));
+            }
+            for c in called {
+                if defs.contains(c) && reached.insert(c) {
+                    todo.push(c);
+                }
+            }
+        }
+        Ast {
+            funcs: self.funcs.iter().filter(|f| reached.contains(f.name.as_str())).cloned().collect(),
+            const_arrays: self.const_arrays.clone(),
+        }
+    }
+}
+
+fn calls_expr<'a>(e: &'a Expr, out: &mut Vec<&'a str>) {
+    match e {
+        Expr::Call(name, args) => {
+            out.push(name.as_str());
+            args.iter().for_each(|a| calls_expr(a, out));
+        }
+        Expr::ListLit(args) => args.iter().for_each(|a| calls_expr(a, out)),
+        Expr::GenPow(a) | Expr::HeapBufDyn(a) => calls_expr(a, out),
+        Expr::Pow(a, b)
+        | Expr::Add(a, b)
+        | Expr::Mul(a, b)
+        | Expr::Sub(a, b)
+        | Expr::Div(a, b)
+        | Expr::Mod(a, b)
+        | Expr::FieldDiv(a, b)
+        | Expr::Index(a, b) => {
+            calls_expr(a, out);
+            calls_expr(b, out);
+        }
+        Expr::Slice(a, b, c) | Expr::ListComp(a, _, b, c) => {
+            calls_expr(a, out);
+            calls_expr(b, out);
+            calls_expr(c, out);
+        }
+        Expr::Lit(_) | Expr::Gen | Expr::GPow(_) | Expr::Var(_) | Expr::HeapBuf(_) | Expr::StackBuf(_) => {}
+    }
+}
+
+fn calls_stmt<'a>(s: &'a Stmt, out: &mut Vec<&'a str>) {
+    match &s.kind {
+        StmtKind::Let(_, e) | StmtKind::HintWitness { dest: e, .. } | StmtKind::Print { value: e, .. } => {
+            calls_expr(e, out)
+        }
+        StmtKind::LetTuple(_, name, args) | StmtKind::Call(name, args) => {
+            out.push(name.as_str());
+            args.iter().for_each(|a| calls_expr(a, out));
+        }
+        StmtKind::CallIfNe(a, b, name, args) => {
+            out.push(name.as_str());
+            calls_expr(a, out);
+            calls_expr(b, out);
+            args.iter().for_each(|a| calls_expr(a, out));
+        }
+        StmtKind::AssertEq(a, b) | StmtKind::AssertNe(a, b) => {
+            calls_expr(a, out);
+            calls_expr(b, out);
+        }
+        StmtKind::AssertLt(e, bound) => {
+            calls_expr(e, out);
+            if let LtBound::Runtime(b) = bound {
+                calls_expr(b, out);
+            }
+        }
+        StmtKind::LetHintWitness { .. } => {}
+        StmtKind::If { lhs, rhs, then, els, .. } => {
+            calls_expr(lhs, out);
+            calls_expr(rhs, out);
+            then.iter().chain(els).for_each(|s| calls_stmt(s, out));
+        }
+        StmtKind::Match { targets, x, arms } => {
+            calls_expr(x, out);
+            targets.iter().chain(arms).for_each(|e| calls_expr(e, out));
+        }
+        StmtKind::Store(a, b, c) => {
+            calls_expr(a, out);
+            calls_expr(b, out);
+            calls_expr(c, out);
+        }
+        StmtKind::For { hi, body, .. } => {
+            if let ForBound::Runtime(b) = hi {
+                calls_expr(b, out);
+            }
+            body.iter().for_each(|s| calls_stmt(s, out));
+        }
+        StmtKind::Unroll { lo, hi, body, .. } => {
+            calls_expr(lo, out);
+            calls_expr(hi, out);
+            body.iter().for_each(|s| calls_stmt(s, out));
+        }
+        StmtKind::Return(es) => es.iter().for_each(|e| calls_expr(e, out)),
+    }
+}
+
 // Free-variable analysis: pure AST, no lowering state. Its one consumer is the
 // `for` desugaring, which needs the names a loop body reads from outside itself.
 

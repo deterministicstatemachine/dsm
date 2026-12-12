@@ -59,6 +59,10 @@ fn second_source(first: &str) -> String {
             "    own_0, own_1 = statement_digest(".to_string(),
             format!("{ECON_SLOT}    own_0, own_1 = statement_digest("),
         ),
+        // No node of this program verifies a raw signature or checks a blob matrix: every economic node is built with
+        // neither (`aggregate_economic*`), so the counts are pinned to none and the code that would read them is not
+        // in the program. A claim this program states is then covered by a child of this program only.
+        (RAW_AND_DA.to_string(), NO_RAW_NO_DA.to_string()),
     ];
     let mut source = first.to_string();
     for (at, with) in patches {
@@ -71,6 +75,59 @@ fn second_source(first: &str) -> String {
     }
     source
 }
+
+/// The first program's raw signature loops and its data availability check, as its source has them.
+const RAW_AND_DA: &str = "    # byte_bits[g^v] = v, read at a hinted byte's exponent (sp_from_bytes, da_verify).
+    byte_bits = HeapBuf(SP_BYTE_VALUES)
+    for v in unroll(0, SP_BYTE_VALUES):
+        byte_bits[GEN ** v] = v
+    # The chain indices a leanXMSS chain step hashes after its value, those no other
+    # cell holds (`walk`), set once here and carried through the signature loop.
+    lx_tags = StackBuf(LX_N_TAGS)
+    for i in unroll(1, LX_V):
+        if const(LX_TAG_SLOT[i] != 0):
+            lx_tags[LX_TAG_SLOT[i] - 1] = i
+    for xi in mul_range(1, n_raw_x_g):
+        idx = hint_witness(\"raw_index\")
+        # The runtime bound is small by `assert_gpow(n_total_g)` above (its log below
+        # the memory size). Without it this degenerates to what DEREF alone gives and an
+        # index could reach past `cover`, which is the whole bijection. The bound is the
+        # leanXMSS region, so a raw leanXMSS signature covers no leanSPHINCS claim.
+        assert log(idx) < log(lx_slots_g)
+        cover[idx] = xi
+        verify_lean_xmss(lx_table * (idx ** 4), lx_tags)
+    for xj in mul_range(1, n_raw_s_g):
+        off_hint = hint_witness(\"sp_raw_index\")
+        assert log(off_hint) < log(lean_sphincs_slots_g)
+        sp_cover[off_hint] = n_raw_x_g * xj
+        verify_sig_lean_sphincs(lean_sphincs_table * (off_hint ** 4), byte_bits)
+
+    # ---- data availability ----
+    # One DA digest per child, read off its statement below, then the node's own:
+    # H(root, challenge) of its blob matrix, or zeros without blobs.
+    da_digests = HeapBuf(da_digests_size)
+    own_da = da_digests * n_children_g ** 2
+    if n_direct_da_g == GEN:
+        root_0, root_1, z = da_verify(byte_bits)
+        keccak([root_0, root_1], [z, 0], own_da[0:2])
+    else:
+        own_da[1] = 0
+        own_da[GEN] = 0
+";
+
+/// The second program's: no raw signature and no blob matrix, its own DA digest zeros.
+const NO_RAW_NO_DA: &str = "    # No raw signature and no blob matrix in this program (`second_source`).
+    assert n_raw_x_g == 1
+    assert n_raw_s_g == 1
+    assert n_direct_da_g == 1
+
+    # ---- data availability ----
+    # One DA digest per child, read off its statement below, then the node's own: zeros.
+    da_digests = HeapBuf(da_digests_size)
+    own_da = da_digests * n_children_g ** 2
+    own_da[1] = 0
+    own_da[GEN] = 0
+";
 
 /// The node's economic slot (DSM Amendment A46, not in force). A slot with a step holds the step's statement, kind 2.
 /// The step is either the first, from the activation root at position 0, and names A46's `c_0` as its parent and as
@@ -324,10 +381,14 @@ pub(super) fn compile_guest(version: GuestVersion, kbc: usize) -> CompiledProgra
         let dump: String = replacements.iter().map(|(k, v)| format!("{k} = {v}\n")).collect();
         std::fs::write(&path, dump).expect("write DBG_PLACEHOLDERS");
     }
-    let guest = compile(
-        &parse_with_replacements(guest_source(version), &replacements)
-            .expect("the repository aggregation guest must parse"),
-    );
+    let ast = parse_with_replacements(guest_source(version), &replacements)
+        .expect("the repository aggregation guest must parse");
+    // The second program's patches take code out of `main` (`second_source`); the functions only it called go too.
+    // The first program is compiled as it always was.
+    let guest = match version {
+        GuestVersion::V1 => compile(&ast),
+        GuestVersion::V2 => compile(&ast.without_unreachable()),
+    };
     // `DBG_DISASM=path`: dump the guest's disassembly, to read alongside a
     // `DBG_PROF_DUMP` per-pc profile. Function boundaries lead the dump, so the
     // pc a failed guest check reports can be resolved to a source function

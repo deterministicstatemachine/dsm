@@ -16,7 +16,7 @@ use super::hints::{Hints, lean_sphincs_hints, lean_xmss_hints};
 use super::proof::{AggregateProof, is_sorted};
 use super::statement::{lean_sphincs_claim_cells, lean_xmss_claim_cells, list_split, slot_cells, statement_digest};
 use super::{
-    AggregateClaims, EconomicClaims, EconomicKind, EconomicStatement, GuestVersion, MAX_LOG_INV_RATE, MAX_RECURSIONS, MIN_LOG_INV_RATE,
+    AggregateClaims, EconomicClaims, EconomicKind, EconomicStatement, GuestVersion, MAX_RECURSIONS, MIN_LOG_INV_RATE,
     OutputClaims,
 };
 use fiat_shamir_prover::merkle::hash_to_scalars;
@@ -35,8 +35,8 @@ use std::sync::{Mutex, PoisonError};
 /// - `raw_lean_xmss`, `raw_lean_sphincs`: `(public_key, message, signature)`, in any order.
 /// - `blobs`: the encoded blobs, if any ([`lean_da::BlobMatrix`]).
 /// - `output`: which covered claims the proof attests.
-/// - `log_inv_rate`: the code rate's log, in [`MIN_LOG_INV_RATE`]..=[`MAX_LOG_INV_RATE`];
-///   higher gives smaller proof size but slower proving time.
+/// - `log_inv_rate`: the code rate's log, in [`MIN_LOG_INV_RATE`]..=[`crate::MAX_LOG_INV_RATE`] for the first program
+///   and [`MIN_LOG_INV_RATE`] alone for the second; higher gives smaller proof size but slower proving time.
 ///
 /// Calls run one at a time: a second waits for the first.
 ///
@@ -360,7 +360,7 @@ fn aggregate_node<P: Prover>(
         OutputClaims::Only(claims) => Some(claims),
     };
     // Proving checks the rate too, but only after the witness is built.
-    if !(MIN_LOG_INV_RATE..=MAX_LOG_INV_RATE).contains(&log_inv_rate) {
+    if !(MIN_LOG_INV_RATE..=super::placeholders::max_log_inv_rate(version)).contains(&log_inv_rate) {
         return Err(AggregateError::InvalidInput("log_inv_rate out of range"));
     }
     if children.len() > MAX_RECURSIONS {

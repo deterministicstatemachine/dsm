@@ -23,4 +23,5 @@ mod stack_bits;
 mod stack_buf;
 mod statements;
 mod transcript_helpers;
+mod unreachable;
 mod vm_proofs;
