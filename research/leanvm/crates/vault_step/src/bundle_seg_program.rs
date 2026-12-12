@@ -127,6 +127,8 @@ pub fn placeholders() -> BTreeMap<String, String> {
         ("BS_DEF_PLACEHOLDER", cell_list(&def)),
         ("BS_FACT0_PLACEHOLDER", literal(fact[0])),
         ("BS_FACT1_PLACEHOLDER", literal(fact[1])),
+        ("BS_ADDR0_PLACEHOLDER", cell_list(&stream_cells(&Stream::tagged(crate::acceptance::TAG_PEER_TRANSFER_ACCEPTANCE)))),
+        ("BS_COM0_PLACEHOLDER", cell_list(&stream_cells(&Stream::tagged(crate::acceptance::TAG_RECEIPT_COMMIT)))),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))
@@ -444,5 +446,70 @@ pub fn arm_hints(arms: &Arms, b: &[u8], s: &State, arm: u32, w: &mut Streams) {
             let ghc = cells(&gh);
             w.push("bs_gpop", vec![F128::new(gn, 0), ghc[0], ghc[1]]);
         }
+    }
+}
+
+fn cell_bytes(c: F128) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    b[..8].copy_from_slice(&c.c0.to_le_bytes());
+    b[8..].copy_from_slice(&c.c1.to_le_bytes());
+    b
+}
+
+/// The state's digest as a segment states it: BLAKE3 of the state's cells (its stream pointers zero), its three
+/// streams, the address's stream and the values given ahead, 256 cells.
+pub fn state_digest(s: &State) -> D32 {
+    let (mut c, streams) = state_cells(s);
+    for i in [10, 11, 12] {
+        c[i] = F128::new(0, 0);
+    }
+    for st in streams {
+        c.extend(st);
+    }
+    c.extend(stream_cells(&s.addr));
+    c.extend(ahead_cells(&s.ahead));
+    debug_assert_eq!(c.len(), 256);
+    let bytes: Vec<u8> = c.into_iter().flat_map(cell_bytes).collect();
+    *blake3::hash(&bytes).as_bytes()
+}
+
+/// One segment's hints: the decode's steps `steps` from the state `from` (the bundle's start when `first`), over M's
+/// bytes up to `x1` (a bundle offset), `last` when it ends the bundle.
+pub fn segment_hints(b: &[u8], from: &State, steps: &[(State, Op)], x1: u64, first: bool, last: bool, w: &mut Streams) {
+    let arms = Arms::new();
+    let one = |x: bool| F128::new(u64::from(x), 0);
+    let (p0, p1) = (M_OFF + from.p, M_OFF + x1);
+    // From the cell before the first byte's: realigning a range reads the cell before it.
+    let c0 = p0 / 16 - 1;
+    let mut m = vec![0u8; M_OFF as usize];
+    m.extend_from_slice(b);
+    let hi = (p1.div_ceil(16) + 8).min(m.len().div_ceil(16) as u64 + 8);
+    let mut cs = byte_cells(&m);
+    cs.resize(hi as usize, F128::new(0, 0));
+    let mut cs = cs[c0 as usize..].to_vec();
+    let nch = cs.len().div_ceil(16);
+    cs.resize(nch * 16, F128::new(0, 0));
+    w.push("bs_ahead", ahead_cells(&from.ahead));
+    w.push("bs_first", vec![one(first)]);
+    w.push("bs_last", vec![one(last)]);
+    w.push("bs_x1", vec![gp(p1)]);
+    w.push("bs_c0", vec![gp(c0)]);
+    w.push("bs_nch", vec![gp(nch as u64)]);
+    w.push("bs_steps", vec![gp(steps.len() as u64)]);
+    for ch in cs.chunks(16) {
+        w.push("bs_src", ch.to_vec());
+    }
+    if first {
+        w.push("bs_len", vec![gp(b.len() as u64)]);
+    } else {
+        let (c, streams) = state_cells(from);
+        w.push("bs_s0", c);
+        for (name, st) in ["bs_c0s", "bs_c1s", "bs_c2s"].iter().zip(streams) {
+            w.push(name, st);
+        }
+        w.push("bs_ads", stream_cells(&from.addr));
+    }
+    for (s, op) in steps {
+        step_hints(&arms, b, s, *op, w);
     }
 }

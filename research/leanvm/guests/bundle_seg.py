@@ -76,7 +76,9 @@ K_EK0 = 256
 K_AH = 320
 K_BYTES = 352
 K_DEF = 512
-BS_KB = 1024
+K_ADDR0 = 448
+K_COM0 = 1024
+BS_KB = 1088
 # A request group's chain: one block, 64 bytes, CHUNK_START | CHUNK_END | ROOT.
 BS_MD_GROUP = (64 + 11 * TWO_32) * Y_TOWER
 BS_NCF = BS_NCF_PLACEHOLDER
@@ -123,6 +125,11 @@ BS_BYTES = BS_BYTES_PLACEHOLDER
 BS_DEF = BS_DEF_PLACEHOLDER
 BS_FACT0 = BS_FACT0_PLACEHOLDER
 BS_FACT1 = BS_FACT1_PLACEHOLDER
+BS_ADDR0 = BS_ADDR0_PLACEHOLDER
+BS_COM0 = BS_COM0_PLACEHOLDER
+# The state's digest: the state's cells (its stream pointers zero), its three streams, the address's stream and the
+# values given ahead, 256 cells.
+BS_DW = 256
 
 
 # ======================================================================== bundle segments: functions
@@ -627,6 +634,8 @@ def bs_consts(tab):
         kb[GEN ** (K_OP0 + i)] = BS_OP0[i]
         kb[GEN ** (K_OPT0 + i)] = BS_OPT0[i]
         kb[GEN ** (K_EK0 + i)] = BS_EK0[i]
+        kb[GEN ** (K_ADDR0 + i)] = BS_ADDR0[i]
+        kb[GEN ** (K_COM0 + i)] = BS_COM0[i]
     ah = StackBuf(14)
     hint_witness(ah, "bs_ahead")
     # K_AH: 0, A's key (4), 0, B's key (4), A's flag, A's prior (2), B's flag, B's prior (2), 0.
@@ -1389,6 +1398,240 @@ def bs_steps(tab, src, kb, sts, n):
         assert log(op) < BS_NARMS
         done = match(log(op), range(0, BS_A_END), lambda k: bs_cf(tab, src, kb, s, t, k), range(BS_A_END, BS_A_RUN), lambda k: bs_end(tab, src, kb, s, t, k - BS_A_END), range(BS_A_RUN, BS_A_REQ), lambda k: bs_runarm(tab, src, kb, s, t, k - BS_A_RUN), range(BS_A_REQ, BS_NARMS), lambda k: bs_req(tab, src, kb, s, t, k - BS_A_REQ))
     return 1
+
+
+
+def bs_hash(tab, kb, buf, n):
+    # BLAKE3 of the n cells (g^(16 n) bytes) at buf[1..], buf[0] a zero cell: two cells.
+    st = bs_absorb(tab, kb * GEN ** K_OP0, buf, GEN ** 16, n)
+    d = bs_final(tab, st)
+    return d[0], d[1]
+
+
+def bs_digest(tab, kb, s, ad):
+    # The state's digest (BS_DW cells): s's cells, its streams after them, the address's stream ad, the values given
+    # ahead.
+    b = HeapBuf(BS_DW + 2)
+    b[1] = 0
+    for i in unroll(0, BS_USED):
+        if const(i == C_CPTR):
+            b[GEN ** (1 + i)] = 0
+        elif const(i == C_SPTR):
+            b[GEN ** (1 + i)] = 0
+        elif const(i == C_XPTR):
+            b[GEN ** (1 + i)] = 0
+        else:
+            b[GEN ** (1 + i)] = s[GEN ** i]
+    cp = s[GEN ** C_CPTR]
+    sp = s[GEN ** C_SPTR]
+    xp = s[GEN ** C_XPTR]
+    for i in unroll(0, BS_SW):
+        b[GEN ** (1 + BS_USED + i)] = cp[GEN ** i]
+        b[GEN ** (1 + BS_USED + BS_SW + i)] = sp[GEN ** i]
+        b[GEN ** (1 + BS_USED + 2 * BS_SW + i)] = xp[GEN ** i]
+        b[GEN ** (1 + BS_USED + 3 * BS_SW + i)] = ad[GEN ** i]
+    for i in unroll(0, 4):
+        b[GEN ** (1 + BS_USED + 4 * BS_SW + i)] = kb[GEN ** (K_AH + 1 + i)]
+        b[GEN ** (1 + BS_USED + 4 * BS_SW + 4 + i)] = kb[GEN ** (K_AH + 6 + i)]
+    for i in unroll(0, 6):
+        b[GEN ** (1 + BS_USED + 4 * BS_SW + 8 + i)] = kb[GEN ** (K_AH + 10 + i)]
+    b[GEN ** (BS_DW + 1)] = 0
+    d0, d1 = bs_hash(tab, kb, b, GEN ** (16 * BS_DW))
+    return d0, d1
+
+
+def bs_start(kb, s, len):
+    # The state before the bundle's first byte (M byte 32), the bundle len bytes long (g^len).
+    for i in unroll(0, BS_USED):
+        if const(i == C_P):
+            s[GEN ** i] = GEN ** 32
+        elif const(i == C_RUN):
+            s[GEN ** i] = 1
+        elif const(i == C_KIND):
+            s[GEN ** i] = 1
+        elif const(i == C_CFROM):
+            s[GEN ** i] = 1
+        elif const(i == C_LVL):
+            s[GEN ** i] = 1
+        elif const(i == C_GL):
+            s[GEN ** i] = 1
+        elif const(i == C_CPTR):
+            s[GEN ** i] = kb * GEN ** K_COM0
+        elif const(i == C_SPTR):
+            s[GEN ** i] = kb * GEN ** K_ZS
+        elif const(i == C_XPTR):
+            s[GEN ** i] = kb * GEN ** K_ZS
+        elif const(i == C_HAVE):
+            s[GEN ** i] = 1
+        elif const(i == BS_FR):
+            s[GEN ** i] = GEN ** 32 * len
+        elif const(i == BS_FR + 1):
+            s[GEN ** i] = 1
+        elif const(i == BS_FR + 2):
+            s[GEN ** i] = 1
+        else:
+            s[GEN ** i] = 0
+    return
+
+
+def bs_fact(tab, kb, s, ad):
+    # The bundle read to its end: Core's decode holds, and the acceptance fact (credit_facts::AcceptanceFact::digest).
+    b = HeapBuf(52)
+    assert s[GEN ** C_RUN] == 1
+    assert s[GEN ** C_LVL] == 1
+    assert s[1] == s[GEN ** BS_FR]
+    assert s[GEN ** (BS_FR + 2)] == GEN ** 3
+    assert s[GEN ** C_HAVE] == GEN ** 9
+    af = kb[GEN ** (K_AH + 10)]
+    bf = kb[GEN ** (K_AH + 13)]
+    assert s[GEN ** (BS_GR + G_APR)] == af
+    assert s[GEN ** (BS_GR + G_BPR)] == bf
+    a = bs_final(tab, ad)
+    b[1] = 0
+    b[GEN] = BS_FACT0
+    b[GEN ** 2] = BS_FACT1
+    b[GEN ** 3] = a[0]
+    b[GEN ** 4] = a[1]
+    # cleared, operation, request_sig, devid A, devid B, child tip, parent tip, commitment
+    for i in unroll(0, 4):
+        b[GEN ** (5 + i)] = s[GEN ** (BS_GR + G_OP + i)]
+    b[GEN ** 9] = s[GEN ** (BS_GR + G_RS)]
+    b[GEN ** 10] = s[GEN ** (BS_GR + G_RS + 1)]
+    b[GEN ** 11] = s[GEN ** (BS_GR + G_DEVA)]
+    b[GEN ** 12] = s[GEN ** (BS_GR + G_DEVA + 1)]
+    b[GEN ** 13] = s[GEN ** (BS_GR + G_DEVB)]
+    b[GEN ** 14] = s[GEN ** (BS_GR + G_DEVB + 1)]
+    b[GEN ** 15] = s[GEN ** (BS_GR + G_CT)]
+    b[GEN ** 16] = s[GEN ** (BS_GR + G_CT + 1)]
+    b[GEN ** 17] = s[GEN ** (BS_GR + G_PT)]
+    b[GEN ** 18] = s[GEN ** (BS_GR + G_PT + 1)]
+    b[GEN ** 19] = s[GEN ** (BS_GR + G_CM)]
+    b[GEN ** 20] = s[GEN ** (BS_GR + G_CM + 1)]
+    # the keys
+    for i in unroll(0, 4):
+        b[GEN ** (21 + i)] = kb[GEN ** (K_AH + 1 + i)]
+        b[GEN ** (25 + i)] = kb[GEN ** (K_AH + 6 + i)]
+    # cert A, SIG A, cert B, SIG B (their digests), B's parent, B's child
+    b[GEN ** 29] = s[GEN ** (BS_GR + G_CA)]
+    b[GEN ** 30] = s[GEN ** (BS_GR + G_CA + 1)]
+    b[GEN ** 31] = s[GEN ** (BS_GR + G_SA)]
+    b[GEN ** 32] = s[GEN ** (BS_GR + G_SA + 1)]
+    b[GEN ** 33] = s[GEN ** (BS_GR + G_CB)]
+    b[GEN ** 34] = s[GEN ** (BS_GR + G_CB + 1)]
+    b[GEN ** 35] = s[GEN ** (BS_GR + G_SB)]
+    b[GEN ** 36] = s[GEN ** (BS_GR + G_SB + 1)]
+    b[GEN ** 37] = s[GEN ** (BS_GR + G_BP)]
+    b[GEN ** 38] = s[GEN ** (BS_GR + G_BP + 1)]
+    b[GEN ** 39] = s[GEN ** (BS_GR + G_BC)]
+    b[GEN ** 40] = s[GEN ** (BS_GR + G_BC + 1)]
+    # the flags (byte 0 A's prior, byte 1 B's), the priors (zero when absent), the new EK steps' addresses
+    b[GEN ** 41] = af + bf * GEN ** 8
+    b[GEN ** 42] = 0
+    b[GEN ** 43] = kb[GEN ** (K_AH + 11)]
+    b[GEN ** 44] = kb[GEN ** (K_AH + 12)]
+    b[GEN ** 45] = kb[GEN ** (K_AH + 14)]
+    b[GEN ** 46] = kb[GEN ** (K_AH + 15)]
+    b[GEN ** 47] = s[GEN ** (BS_GR + G_CA + 2)]
+    b[GEN ** 48] = s[GEN ** (BS_GR + G_CA + 3)]
+    b[GEN ** 49] = s[GEN ** (BS_GR + G_CB + 2)]
+    b[GEN ** 50] = s[GEN ** (BS_GR + G_CB + 3)]
+    b[GEN ** 51] = 0
+    f0, f1 = bs_hash(tab, kb, b, GEN ** 800)
+    return f0, f1
+
+
+def bs_segment():
+    # One segment proof's work: the decode from the state the previous segment's digest names (or the bundle's start)
+    # over M's bytes [p, x1), the address's stream taking them. Answers whether it is the first, whether the last,
+    # the digest it starts from, and the digest it ends at or, the last, the acceptance fact.
+    fi = hint_witness("bs_first")
+    la = hint_witness("bs_last")
+    x1 = hint_witness("bs_x1")
+    c0 = hint_witness("bs_c0")
+    nch = hint_witness("bs_nch")
+    n = hint_witness("bs_steps")
+    assert fi * fi == fi
+    assert la * la == la
+    assert log(nch) < 4096
+    assert log(n) < 65536
+    q2 = nch * nch
+    q4 = q2 * q2
+    q8 = q4 * q4
+    buf = HeapBuf(q8 * q8)
+    n2 = n * n
+    n4 = n2 * n2
+    n8 = n4 * n4
+    n16 = n8 * n8
+    n32 = n16 * n16
+    n64 = n32 * n32
+    sts = HeapBuf(n64 * n64 * GEN ** BS_STW)
+    fs = HeapBuf(BS_USED)
+    raw = HeapBuf(BS_USED)
+    s0c = HeapBuf(BS_SW)
+    s1c = HeapBuf(BS_SW)
+    s2c = HeapBuf(BS_SW)
+    s3c = HeapBuf(BS_SW)
+    io = StackBuf(2)
+    oo = StackBuf(2)
+    tab = bs_table()
+    kb = bs_consts(tab)
+    for cg in mul_range(1, nch):
+        g2 = cg * cg
+        g4 = g2 * g2
+        g8 = g4 * g4
+        g16 = g8 * g8
+        hint_witness(buf[g16 : g16 + 16], "bs_src")
+    src = buf / c0
+    if fi == 1:
+        ln = hint_witness("bs_len")
+        assert log(ln) < 1048576
+        bs_start(kb, sts, ln)
+        io[0] = kb * GEN ** K_ADDR0
+    else:
+        hint_witness(raw[0:BS_USED], "bs_s0")
+        hint_witness(s0c[0:BS_SW], "bs_c0s")
+        hint_witness(s1c[0:BS_SW], "bs_c1s")
+        hint_witness(s2c[0:BS_SW], "bs_c2s")
+        hint_witness(s3c[0:BS_SW], "bs_ads")
+        for i in unroll(0, BS_USED):
+            if const(i == C_CPTR):
+                sts[GEN ** i] = s0c
+            elif const(i == C_SPTR):
+                sts[GEN ** i] = s1c
+            elif const(i == C_XPTR):
+                sts[GEN ** i] = s2c
+            else:
+                sts[GEN ** i] = raw[GEN ** i]
+        io[0] = s3c
+    ad0 = io[0]
+    i0, i1 = bs_digest(tab, kb, sts, ad0)
+    # The segment's bytes: from where the state stands to x1, the address taking them; the decode's steps to x1.
+    p0 = sts[1]
+    assert x1 != p0
+    le = bs_le(p0, x1)
+    ad1 = bs_absorb(tab, ad0, src, p0, x1 / p0)
+    done = bs_steps(tab, src, kb, sts, n)
+    f = sts * n64 * n64
+    assert f[1] == x1
+    # A committed stretch open at the end is taken up to it, and goes on from there.
+    cp = bs_coff(tab, src, f, x1)
+    for i in unroll(0, BS_USED):
+        if const(i == C_CPTR):
+            fs[GEN ** i] = cp
+        elif const(i == C_CFROM):
+            con = f[GEN ** C_CON]
+            fs[GEN ** i] = 1 + con * (x1 + 1)
+        else:
+            fs[GEN ** i] = f[GEN ** i]
+    if la == 1:
+        a0, a1 = bs_fact(tab, kb, fs, ad1)
+        oo[0] = a0
+        oo[1] = a1
+    else:
+        o0, o1 = bs_digest(tab, kb, fs, ad1)
+        oo[0] = o0
+        oo[1] = o1
+    return fi, la, i0, i1, oo[0], oo[1]
 
 
 # ================================================================== main

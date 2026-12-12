@@ -289,3 +289,15 @@ fn a_bundle_the_reference_accepts_the_program_decodes_to_its_state() {
     }
     eprintln!("{n} accepted bundles decoded to the reference's state");
 }
+
+#[test]
+fn program_size() {
+    let at = DECODE_MAIN.find("    f = sts * n64 * n64").expect("the comparison");
+    let main = format!("{}    return\n", &DECODE_MAIN[..at]);
+    let src = vault_step::bundle_seg_program::SOURCE;
+    let m = "# ================================================================== main\n";
+    let cut = src.find(m).expect("main") + m.len();
+    let source = format!("{}\n{main}", &src[..cut]);
+    let ast = zkdsl_compiler::parse_with_replacements(&source, &vault_step::bundle_seg_program::placeholders()).expect("parses");
+    eprintln!("the decode program: {} instructions", zkdsl_compiler::compile(&ast).prog.len());
+}
