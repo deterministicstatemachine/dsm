@@ -174,6 +174,16 @@ pub struct EconomicFacts {
     /// Research build: an acceptance bundle's fact, last: the child that is a run of the bundle's segments from its
     /// first byte to its last.
     pub acceptance: Option<usize>,
+    /// Research build (an experiment): the node checks no child for its acceptance fact or its source fact; it takes
+    /// them as given and states them ([`EconomicKind::OpenFacts`]). `acceptance` and `source` are then `None`.
+    pub given: Option<GivenFacts>,
+}
+
+/// Research build (an experiment): the facts an open facts node takes as given.
+#[derive(Clone, Copy)]
+pub struct GivenFacts {
+    pub acceptance: Option<[u8; 32]>,
+    pub source: Option<[u8; 32]>,
 }
 
 /// Research build: a discharge node: the carry among its children, whose owed list is the list its facts child
@@ -758,7 +768,19 @@ fn aggregate_node<P: Prover>(
                 all.extend_from_slice(list);
             }
         }
-        hints.push("fx_acc_on", vec![bit(facts.acceptance.is_some())]);
+        let given = match facts.given {
+            Some(g) => g,
+            None => GivenFacts { acceptance: None, source: None },
+        };
+        if facts.given.is_some() && (facts.acceptance.is_some() || facts.source.is_some()) {
+            return Err(AggregateError::InvalidInput("an open facts node reads no child for its given facts"));
+        }
+        hints.push("fx_open", vec![bit(facts.given.is_some())]);
+        hints.push("fx_acc_on", vec![bit(facts.acceptance.is_some() || given.acceptance.is_some())]);
+        if let Some(f) = given.acceptance {
+            hints.push("fx_acc_fact", vault_step::program::cells(&f).to_vec());
+            all.push(f);
+        }
         if let Some(child) = facts.acceptance {
             let run = child_economic
                 .get(child)
@@ -829,7 +851,11 @@ fn aggregate_node<P: Prover>(
             }
             all.push(vault_step::econ_final_program::release_fact_unchecked(envelope));
         }
-        hints.push("fx_src_on", vec![bit(facts.source.is_some())]);
+        hints.push("fx_src_on", vec![bit(facts.source.is_some() || given.source.is_some())]);
+        if let Some(f) = given.source {
+            hints.push("fx_src_fact", vault_step::program::cells(&f).to_vec());
+            all.push(f);
+        }
         if let Some(child) = facts.source {
             let carry = child_economic
                 .get(child)
@@ -847,10 +873,25 @@ fn aggregate_node<P: Prover>(
                 &carry.keys,
             ));
         }
-        economic = Some(EconomicStatement {
-            kind: EconomicKind::Facts,
-            network: vault_step::facts::list(&all),
-            ..EconomicStatement::default()
+        economic = Some(match facts.given {
+            Some(g) => EconomicStatement {
+                kind: EconomicKind::OpenFacts,
+                network: vault_step::facts::list(&all),
+                genesis: match g.acceptance {
+                    Some(f) => f,
+                    None => [0; 32],
+                },
+                device: match g.source {
+                    Some(f) => f,
+                    None => [0; 32],
+                },
+                ..EconomicStatement::default()
+            },
+            None => EconomicStatement {
+                kind: EconomicKind::Facts,
+                network: vault_step::facts::list(&all),
+                ..EconomicStatement::default()
+            },
         });
     }
     // Research build: a discharge node: the carry child, owing nothing, when the facts child proves what it owes.

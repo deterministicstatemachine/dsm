@@ -16,7 +16,7 @@
 //! Each proof's time excludes the program's compile, done once per process before any timer.
 use aggregation::{
     AggregateError, AggregateProof, EconomicClaims, EconomicDischarge, EconomicFacts, EconomicJoin, EconomicKind,
-    EconomicMerge, EconomicSegment, EconomicStep, EconomicStepKind, EconomicWork, GuestVersion, OutputClaims,
+    EconomicMerge, EconomicSegment, EconomicStep, EconomicStepKind, EconomicWork, GivenFacts, GuestVersion, OutputClaims,
     aggregate_economic, aggregate_economic_work,
 };
 use isa::Prover;
@@ -266,7 +266,7 @@ fn entry_of(head: &Node) -> vault_step::history::Entry {
 }
 
 fn facts(kids: Vec<(usize, Vec<D32>)>) -> EconomicFacts {
-    EconomicFacts { kids, authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, acceptance: None }
+    EconomicFacts { kids, authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, acceptance: None, given: None }
 }
 
 /// The facts a merge leaves owed after the list its step started (the authority's unless inherited, then the
@@ -485,6 +485,23 @@ fn run_stage(cr: &Credit<'_>, what: &str, files: &Files<'_>, parent: Option<&Nod
             }
         }
         "discharge" => timed(&tag, || work(&[get(held, "merge"), get(held, "facts")], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 }))),
+        // Research build (an experiment): facts with no children, its acceptance and source facts given (the run's and
+        // the payer carry's, as the closed node reads them), for measuring the node's own work alone.
+        "ofacts" => {
+            let succ = Some((cr.successor.clone(), c.authority.key, credit_sign_digest(c)));
+            let n = cr.plan.segments.len();
+            let run = if first(cr) { get(held, "fa") } else if n == 1 { get(held, "seg0") } else { get(held, &format!("join{}", n - 1)) };
+            let r = run.0.economic.expect("a statement");
+            let p = payer_carry.0.economic.expect("a carry");
+            let source = vault_step::credit_facts::source(&p.network, &p.genesis, &p.device, p.position, &p.anchors, &p.authority, &p.keys);
+            let given = if first(cr) {
+                // A first credit's facts take fa's list as their prefix; measured on the steady credit only.
+                panic!("ofacts measures the steady credit")
+            } else {
+                GivenFacts { acceptance: Some(r.genesis), source: Some(source) }
+            };
+            timed(&tag, || work(&[], EconomicWork::Facts(&EconomicFacts { credit_successor: succ, given: Some(given), ..facts(vec![]) })))
+        }
         other => panic!("stage {other}"),
     };
     held.insert(what.to_string(), node.clone());

@@ -1707,23 +1707,38 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
             lb[GEN ** (2 * c + 3)] = lb[GEN ** (2 * c + 1)]
     tab = sx_tables()
     bt = bs_tables5()
+    # Research build (an experiment): an open facts node takes the acceptance fact and the source fact as given and
+    # states them (kind 6), so that the node verifying the run and the payer's carry asserts them; it checks no child.
+    op = hint_witness("fx_open")
+    assert op * op == op
+    ins = StackBuf(4)
     # Research build: an acceptance bundle's fact, first after the children's lists (a credit's owed list has it
     # before its authority, successor and source, so one node can state them all): a child that is a run of the bundle's segments from its
     # first byte to its last (bundle_seg.py), whose end is the acceptance fact.
     ac_on = hint_witness("fx_acc_on")
     assert ac_on * ac_on == ac_on
     if ac_on == 1:
-        xa = hint_witness("fx_acc")
-        assert ncg != 1
-        assert log(xa) < log(ncg)
-        bk = cv * xa ** stride * GEN ** off
-        assert bk[GEN ** 0] == 5
-        assert bk[GEN ** 6] == 1
-        assert bk[GEN ** 7] == 1
-        q0, q1 = fx_append(lb[GEN ** (2 * FX_KIDS)], lb[GEN ** (2 * FX_KIDS + 1)], bk[GEN ** 4], bk[GEN ** 5])
+        af = StackBuf(2)
+        if op == 1:
+            hint_witness(af, "fx_acc_fact")
+        else:
+            xa = hint_witness("fx_acc")
+            assert ncg != 1
+            assert log(xa) < log(ncg)
+            bk = cv * xa ** stride * GEN ** off
+            assert bk[GEN ** 0] == 5
+            assert bk[GEN ** 6] == 1
+            assert bk[GEN ** 7] == 1
+            af[0] = bk[GEN ** 4]
+            af[1] = bk[GEN ** 5]
+        ins[0] = af[0]
+        ins[1] = af[1]
+        q0, q1 = fx_append(lb[GEN ** (2 * FX_KIDS)], lb[GEN ** (2 * FX_KIDS + 1)], af[0], af[1])
         lb[GEN ** (2 * FX_KIDS + 2)] = q0
         lb[GEN ** (2 * FX_KIDS + 3)] = q1
     else:
+        ins[0] = 0
+        ins[1] = 0
         lb[GEN ** (2 * FX_KIDS + 2)] = lb[GEN ** (2 * FX_KIDS)]
         lb[GEN ** (2 * FX_KIDS + 3)] = lb[GEN ** (2 * FX_KIDS + 1)]
     # The authority evidence's fact, after it.
@@ -1790,39 +1805,61 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
     so_on = hint_witness("fx_src_on")
     assert so_on * so_on == so_on
     if so_on == 1:
-        xs = hint_witness("fx_src")
-        assert ncg != 1
-        assert log(xs) < log(ncg)
-        car = cv * xs ** stride * GEN ** off
-        assert car[GEN ** 0] == 3
-        assert car[GEN ** 32] == 0
-        assert car[GEN ** 33] == 0
-        so[1] = FX_KSRC0
-        so[GEN] = FX_KSRC1
-        for i in unroll(2, 8):
-            so[GEN ** i] = car[GEN ** i]
-        so[GEN ** 8] = car[GEN ** 1]
-        so[GEN ** 9] = 0
-        so[GEN ** 10] = car[GEN ** 20]
-        so[GEN ** 11] = car[GEN ** 21]
-        so[GEN ** 12] = car[GEN ** 24]
-        so[GEN ** 13] = car[GEN ** 25]
-        so[GEN ** 14] = car[GEN ** 36]
-        so[GEN ** 15] = car[GEN ** 37]
-        fq = ef_chunk(so, 0, GEN ** 4, 64, 10)
-        q0, q1 = fx_append(lb[GEN ** (2 * FX_KIDS + 10)], lb[GEN ** (2 * FX_KIDS + 11)], fq[0], fq[1])
+        sf = StackBuf(2)
+        if op == 1:
+            hint_witness(sf, "fx_src_fact")
+        else:
+            xs = hint_witness("fx_src")
+            assert ncg != 1
+            assert log(xs) < log(ncg)
+            car = cv * xs ** stride * GEN ** off
+            fq = fx_source_fact(car, so)
+            sf[0] = fq[0]
+            sf[1] = fq[1]
+        ins[2] = sf[0]
+        ins[3] = sf[1]
+        q0, q1 = fx_append(lb[GEN ** (2 * FX_KIDS + 10)], lb[GEN ** (2 * FX_KIDS + 11)], sf[0], sf[1])
         lb[GEN ** (2 * FX_KIDS + 12)] = q0
         lb[GEN ** (2 * FX_KIDS + 13)] = q1
     else:
+        ins[2] = 0
+        ins[3] = 0
         lb[GEN ** (2 * FX_KIDS + 12)] = lb[GEN ** (2 * FX_KIDS + 10)]
         lb[GEN ** (2 * FX_KIDS + 13)] = lb[GEN ** (2 * FX_KIDS + 11)]
-    own[GEN ** 0] = 4
+    own[GEN ** 0] = 4 + 2 * op
     own[GEN ** 1] = 0
     own[GEN ** 2] = lb[GEN ** (2 * FX_KIDS + 12)]
     own[GEN ** 3] = lb[GEN ** (2 * FX_KIDS + 13)]
-    for i in unroll(4, 38):
+    # An open node's given facts; zero in a closed one.
+    own[GEN ** 4] = ins[0] * op
+    own[GEN ** 5] = ins[1] * op
+    own[GEN ** 6] = ins[2] * op
+    own[GEN ** 7] = ins[3] * op
+    for i in unroll(8, 38):
         own[GEN ** i] = 0
     return
+
+
+def fx_source_fact(car, so):
+    # A credit's source fact: of a carry child owing nothing (discharged), whose cells name the payer's network,
+    # genesis, device, position, terms, authority fact and keys.
+    assert car[GEN ** 0] == 3
+    assert car[GEN ** 32] == 0
+    assert car[GEN ** 33] == 0
+    so[1] = FX_KSRC0
+    so[GEN] = FX_KSRC1
+    for i in unroll(2, 8):
+        so[GEN ** i] = car[GEN ** i]
+    so[GEN ** 8] = car[GEN ** 1]
+    so[GEN ** 9] = 0
+    so[GEN ** 10] = car[GEN ** 20]
+    so[GEN ** 11] = car[GEN ** 21]
+    so[GEN ** 12] = car[GEN ** 24]
+    so[GEN ** 13] = car[GEN ** 25]
+    so[GEN ** 14] = car[GEN ** 36]
+    so[GEN ** 15] = car[GEN ** 37]
+    fq = ef_chunk(so, 0, GEN ** 4, 64, 10)
+    return fq
 
 
 def fx_discharge(cv, ncg, own, stride: Const, off: Const):

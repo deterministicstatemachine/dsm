@@ -128,6 +128,11 @@ pub enum EconomicKind {
     /// state it starts from, `genesis` the digest of the state it ends at or, ending the bundle, the acceptance fact,
     /// `device` byte 0 whether it starts the bundle and byte 16 whether it ends it.
     Bundle,
+    /// Research build (an experiment): a facts list whose acceptance fact and source fact are given, not read from
+    /// children it verified: `network` the list's digest, `genesis` the acceptance fact it took, `device` the source
+    /// fact it took (zero for none). Never discharged as it is: the node verifying the run and the payer's carry
+    /// asserts the two.
+    OpenFacts,
 }
 
 impl EconomicKind {
@@ -139,6 +144,7 @@ impl EconomicKind {
             Self::Carry => 3,
             Self::Facts => 4,
             Self::Bundle => 5,
+            Self::OpenFacts => 6,
         }
     }
 
@@ -148,6 +154,7 @@ impl EconomicKind {
             3 => Some(Self::Carry),
             4 => Some(Self::Facts),
             5 => Some(Self::Bundle),
+            6 => Some(Self::OpenFacts),
             _ => None,
         }
     }
