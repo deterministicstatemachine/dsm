@@ -350,3 +350,48 @@ fn the_split_check_is_cores_check() {
         assert!(!split(acc, &op_cleared, &child, &pair), "{what}: the split accepts");
     }
 }
+
+/// The EK sync: each relationship's ESTABLISH step taken in once, from the AK (its prior absent), its certificate
+/// verified, appended at the count; the keys after are the tree's. A step under the other device's AK, a changed
+/// certificate byte, siblings of another count, and a prior the keys do not hold are refused.
+#[test]
+fn the_ek_sync_takes_each_step_in_once_from_its_predecessor() {
+    use vault_step::credit_facts::{Keys as CreditKeys, Opened, SyncStep, ek_sync_step};
+    use vault_step::ek::KeyTree;
+    let f = vector_fields(CREDIT).expect("the vector's fields");
+    let c = case(&f);
+    let mut tree = KeyTree::default();
+    for (_, bytes) in &c.steps {
+        let s = ek::step(bytes).expect("an EK step");
+        let (signer, ak) = signer_by_ak(&c)(&s);
+        let counterparty = if signer == c.a.0 { c.b.0 } else { c.a.0 };
+        let other_ak = if signer == c.a.0 { c.b.1 } else { c.a.1 };
+        let (e, n) = (tree.commitment(), tree.count());
+        fn step(signer: D32, ak: [u8; spx::PK_BYTES], bytes: &[u8], append: Vec<D32>) -> SyncStep<'_> {
+            SyncStep { bytes, signer, ak, opened: None, append }
+        }
+        let after = ek_sync_step(&e, n, &counterparty, &step(signer, ak, bytes, tree.siblings(n))).expect("taken in");
+        assert!(ek_sync_step(&e, n, &counterparty, &step(signer, other_ak, bytes, tree.siblings(n))).is_err(), "under the other AK");
+        let mut changed = bytes.to_vec();
+        changed[2000] ^= 1;
+        assert!(ek_sync_step(&e, n, &counterparty, &step(signer, ak, &changed, tree.siblings(n))).is_err(), "a changed certificate");
+        if n > 0 {
+            assert!(ek_sync_step(&e, n, &counterparty, &step(signer, ak, bytes, tree.siblings(n - 1))).is_err(), "another count's siblings");
+        }
+        // Opened when the step names no prior: refused (a first step is checked under the AK).
+        let opened = Opened { keys: CreditKeys::Own, count: n, index: 0, key: ak, siblings: tree.siblings(0) };
+        let with_opening = SyncStep { opened: Some(opened), ..step(signer, ak, bytes, tree.siblings(n)) };
+        assert!(ek_sync_step(&e, n, &counterparty, &with_opening).is_err(), "an opening for a first step");
+        tree.append(&signer, &c.rel, &s.addr, &s.ek_pk);
+        assert_eq!(after, tree.commitment(), "the sync's keys are the tree's");
+    }
+    // A step naming a prior the keys do not hold.
+    let s0 = ek::step(c.steps[0].1).expect("a step");
+    let (signer, ak) = signer_by_ak(&c)(&s0);
+    let counterparty = if signer == c.a.0 { c.b.0 } else { c.a.0 };
+    let named = acceptance::step_bytes(&s0.ek_pk, s0.cert, &s0.h_n, Some(&[8; 32]));
+    let (index, key) = tree.find(&signer, &c.rel, &s0.addr).expect("taken in");
+    let opened = Opened { keys: CreditKeys::Own, count: tree.count(), index, key, siblings: tree.siblings(index) };
+    let s = SyncStep { bytes: &named, signer, ak, opened: Some(opened), append: tree.siblings(tree.count()) };
+    assert!(ek_sync_step(&tree.commitment(), tree.count(), &counterparty, &s).is_err(), "a prior the keys do not hold");
+}

@@ -270,3 +270,42 @@ pub fn signatures_hold(a: &Acceptance<'_>, f: &AcceptanceFact, sender_ak: &[u8; 
         && bound(a.sig_b, &f.sig_b)
         && spx::verifies(&f.ek_pk_b, &b_target(&f.commitment, &f.b_parent, &f.b_child), a.sig_b)
 }
+
+// ------------------------------------------------------------------------------------------------- EK sync
+
+pub const TAG_EK_SYNC_FACT: &[u8] = b"DSM/economic-proof/fact/ek-sync/v1";
+
+/// One EK step taken in outside a credit (a relationship's ESTABLISH or TERMINATE step, A33), as one facts node
+/// proves it: the step's bytes hash to its address and decode as Core decodes them; its predecessor is the key
+/// opened in the keys as they stand (or the signer's AK when it names none); its certificate, whose bytes are the
+/// step's own, verifies under that key over `ek_pk ‖ h_n`; and the step's key is appended at the count. The
+/// verifications are Core's walk's (`resolve_expected_prev_pk`), made once here instead of at each acceptance.
+pub struct SyncStep<'a> {
+    pub bytes: &'a [u8],
+    pub signer: D32,
+    pub ak: [u8; PK_BYTES],
+    pub opened: Option<Opened>,
+    pub append: Vec<D32>,
+}
+
+/// The keys after one step is taken in, on the relationship of `signer` and `counterparty`.
+pub fn ek_sync_step(e: &D32, count: u64, counterparty: &D32, s: &SyncStep<'_>) -> Checked<D32> {
+    let st = ek::step(s.bytes)?;
+    let relationship = ek::relationship(&s.signer, counterparty);
+    let state = KeyState { own: e, own_count: count, payer: e };
+    let opened = s.opened.as_ref().map(|o| Opened { keys: Keys::Own, count, ..o.clone() });
+    let prev = predecessor(&state, &s.signer, &relationship, &s.ak, st.prior.as_ref(), opened.as_ref())?;
+    require(
+        spx::verifies(&prev, &cert_hash(&st.ek_pk, &st.h_n), st.cert),
+        "the EK step's certificate does not verify under its predecessor",
+    )?;
+    key_appended(e, count, &key_leaf(&s.signer, &relationship, &st.addr, &st.ek_pk), &s.append)
+}
+
+/// The sync fact: the step at `addr`, signed by `signer` (AK `ak`) on its relationship with `counterparty`, taken
+/// into the keys `e` at `count`, gives `after`.
+pub fn ek_sync_fact(signer: &D32, ak: &[u8; PK_BYTES], counterparty: &D32, addr: &D32, e: &D32, count: u64, after: &D32) -> D32 {
+    let mut n = [0u8; 32];
+    n[..8].copy_from_slice(&count.to_be_bytes());
+    b3(&[&h(TAG_EK_SYNC_FACT, &[]), signer, ak, counterparty, addr, e, &n, after])
+}
