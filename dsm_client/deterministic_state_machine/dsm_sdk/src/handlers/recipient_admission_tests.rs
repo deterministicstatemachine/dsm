@@ -486,3 +486,108 @@ async fn an_outage_holds_the_transfer_cleanly_and_it_recovers() {
         "the credit admitted"
     );
 }
+
+/// The credit vector the step proof's credit arm is pinned to
+/// (`research/leanvm`): A pays B through the production route, then a
+/// verifier that keeps no state of either validates B's credit at its
+/// position 1 with Core's own step check, at the recording fetch boundary.
+/// Every immutable object that check read lands in the vector, exact bytes by
+/// exact address, beside each position's claim as its device froze it: A's
+/// faucet claim (1) and debit (2), B's credit (1). The cells themselves are
+/// derived from the claims the way `economic_root_cell_vector.rs` derives
+/// them, so they are not recorded here.
+///
+/// Fields (each its name's length, the name, four big-endian length bytes,
+/// the bytes): `network`; `a_genesis`, `a_device`, `b_genesis`, `b_device`;
+/// `a_claim_1`, `a_claim_2`, `b_claim_1` and their roots `a_root_1`,
+/// `a_root_2`, `b_root_1`; `objects`, the count; and per object `i`,
+/// `obj{i}_ns` (the namespace tag), `obj{i}_addr`, `obj{i}_bytes`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_credit_vector_is_what_cores_check_of_the_credit_reads() {
+    let p = Pair::boot(100, 0).await;
+    let sent = p.a.send(&p.b, 10).await;
+    assert!(sent.success, "{:?}", sent.error_message);
+    let b_sync = p.b.sync().await;
+    assert!(b_sync.success, "{:?}", b_sync.errors);
+    assert_eq!(p.b.era_balance(), 10, "credited once");
+
+    let claim_at = |d: &TestDevice, q: u64| {
+        d.enter();
+        let (_, envelope) = client_db::economic_lineage::get_frozen_root_claim(q)
+            .unwrap()
+            .expect("the device froze its claim at the position");
+        let root = match client_db::economic_lineage::get_admitted_at(q)
+            .unwrap()
+            .expect("the position is admitted")
+        {
+            dsm::economic::lineage::AdmittedEconomicPosition::SingleRoot { economic_root, .. } => {
+                economic_root
+            }
+            other => panic!("a transfer's position is single-root: {other:?}"),
+        };
+        (envelope, root)
+    };
+    let (a1, a_root_1) = claim_at(&p.a, 1);
+    let (a2, a_root_2) = claim_at(&p.a, 2);
+    let (b1, b_root_1) = claim_at(&p.b, 1);
+
+    // A keeps no state of B: its check walks B from the activation root, and
+    // B's credit walks its source, A's debit at 2, the same way.
+    p.a.enter();
+    let (b_genesis, b_device) = (p.b.genesis, p.b.device_id);
+    let handle = tokio::runtime::Handle::current();
+    let (validated, recorded) = tokio::task::spawn_blocking(move || {
+        let set = crate::sdk::storage_set::canonical_set(crate::economic_fixtures::NETWORK)
+            .expect("canonical set");
+        let live = crate::sdk::economic_registers::LiveRegisterResolver {
+            set: &set,
+            runtime: handle,
+            expected_network_id: crate::economic_fixtures::NETWORK.to_vec(),
+            checkpoint: crate::sdk::native_reserve::Checkpoint::Sealed,
+        };
+        let recorder = crate::sdk::economic_registers::RecordingResolver::new(&live);
+        let sofi = crate::sdk::sofi_reads::VerifierContext::new(&set, None, None)
+            .expect("SoFi reads");
+        let validated = recorder
+            .validated_peer_step(&b_genesis, &b_device, 1, &sofi.peer_position_resolver())
+            .expect("Core's check accepts B's credit");
+        (validated, recorder.recorded.into_inner())
+    })
+    .await
+    .expect("join");
+    let witness = validated.witness();
+    assert_eq!(witness.mutations.len(), 2, "the consumed source and the balance");
+    assert_eq!(witness.credit_sources.len(), 1, "one source");
+    assert_eq!(&witness.post_economic_root, &b_root_1, "the root B admitted");
+
+    let mut out = Vec::new();
+    let mut put = |name: &str, bytes: &[u8]| {
+        out.push(u8::try_from(name.len()).expect("a short name"));
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&u32::try_from(bytes.len()).expect("a field under 4 GiB").to_be_bytes());
+        out.extend_from_slice(bytes);
+    };
+    put("network", crate::economic_fixtures::NETWORK);
+    put("a_genesis", &p.a.genesis);
+    put("a_device", &p.a.device_id);
+    put("b_genesis", &b_genesis);
+    put("b_device", &b_device);
+    put("a_claim_1", &a1);
+    put("a_claim_2", &a2);
+    put("b_claim_1", &b1);
+    put("a_root_1", &a_root_1);
+    put("a_root_2", &a_root_2);
+    put("b_root_1", &b_root_1);
+    put("objects", &(recorded.len() as u64).to_be_bytes());
+    for (i, (ns, addr, bytes)) in recorded.iter().enumerate() {
+        put(&format!("obj{i}_ns"), ns.source_bytes());
+        put(&format!("obj{i}_addr"), addr);
+        put(&format!("obj{i}_bytes"), bytes);
+    }
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/tmp");
+    std::fs::create_dir_all(dir).expect("the vector's directory");
+    let path = format!("{dir}/economic_credit.bin");
+    std::fs::write(&path, &out).expect("the vector written");
+    eprintln!("credit vector: {} objects, {} bytes at {path}", recorded.len(), out.len());
+}
