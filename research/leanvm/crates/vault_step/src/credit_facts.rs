@@ -40,9 +40,14 @@ fn b3(parts: &[&[u8]]) -> D32 {
     *hasher.finalize().as_bytes()
 }
 
+/// The tag of a signature's bytes as a fact names them (research). With its zero byte it is 26 bytes, so the
+/// signature sits at offset 10 of a cell, as a certificate does in Core's EK step message (offset 90): the bundle's
+/// program realigns a certificate once for both hashes.
+pub const TAG_SIG_BYTES: &[u8] = b"DSM/research/sig-bytes/v1";
+
 /// A signature's bytes, as a fact names them.
 pub fn signature_digest(sig: &[u8]) -> D32 {
-    *blake3::hash(sig).as_bytes()
+    h(TAG_SIG_BYTES, &[sig])
 }
 
 /// `pk`'s signature whose bytes hash to `sig` verifies over the 32-byte message `m`.

@@ -97,8 +97,9 @@ fn parent(l: &[u32; 8], r: &[u32; 8], root: bool) -> [u32; 8] {
     compress(&IV, &block, 0, 64, PARENT | if root { ROOT } else { 0 })
 }
 
-/// Subtree slots: enough for 2^12 chunks (4 MiB), more than a bundle's three parts of at most 256 KiB each.
-pub const SLOTS: usize = 12;
+/// Subtree slots: enough for 2^10 - 1 chunks (just under 1 MiB), more than a bundle's tag and three parts of at most
+/// 256 KiB each.
+pub const SLOTS: usize = 10;
 
 /// A BLAKE3 hash in progress. A block is compressed only once a byte follows it, and a chunk is pushed only once
 /// its last block is compressed; slot `l` holds the subtree of 2^l chunks that bit `l` of `chunks` names.

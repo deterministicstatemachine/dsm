@@ -1,5 +1,6 @@
 pub mod acceptance;
 pub mod bundle_stream;
+pub mod bundle_seg_program;
 pub mod credit_facts;
 pub mod econ;
 pub mod ek;
