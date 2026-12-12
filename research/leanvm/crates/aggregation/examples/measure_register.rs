@@ -290,7 +290,7 @@ fn load_history(path: &str) -> Vec<[u8; 32]> {
 
 /// The facts node with no work in it.
 fn no_facts() -> EconomicFacts {
-    EconomicFacts { kids: vec![], authority: None, successor: None, faucet_successor: None, release: None, source: None, acceptance: None }
+    EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, acceptance: None }
 }
 
 /// A transfer's facts when its authority is inherited, [F_succ], in one proof: the successor leaf, which verifies the
@@ -319,7 +319,7 @@ fn faucet(fields: &BTreeMap<&str, &[u8]>) -> Node {
         kids,
         authority: None,
         successor: None,
-        faucet_successor: None,
+        credit_successor: None, faucet_successor: None,
         release: None,
         source: None,
         acceptance: None,

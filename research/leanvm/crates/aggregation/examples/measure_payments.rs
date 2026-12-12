@@ -1,0 +1,516 @@
+//! Research build: repeated payments both ways, every proof of every position made, from DSM Core's own vector
+//! (`economic_credit_repeated.bin`: A pays B 10, B pays A 4, A pays B 3, B pays A 2 through the production route;
+//! every object in it passed Core's checks), measured on the machine this runs on.
+//!
+//! - `chain <vector> <dir> [threads]`: proves both registers from activation in payment order (A's faucet claim at 1,
+//!   A's debit at 2, B's credit at 1, B's debit at 2, A's credit at 3, ...) and writes into `dir` what each device
+//!   holds and nothing else: every carry `k{a|b}{q}.node`, each register's history witness for its next merge
+//!   `h{a|b}{q}.in`, and its EK keys after each position `e{a|b}{q}.in`.
+//! - `credit <vector> <dir> <k> <stage|all> [threads]`: payment k's credit (1-4), from the payee's parent carry, the
+//!   payer's carry, the payee's history witness and its keys, as `chain` wrote them, and no other position's bytes:
+//!   one stage in a process of its own (its peak memory its own), or `all` in one process. Stages: `step`,
+//!   `merge`, `sync0` `sync1` (the first credit only), `seg0`.. (the acceptance bundle, one signature or certificate
+//!   a segment), `join1`.., `facc`, `auth` (a register's first step), `csucc`, `src` (the payer's carry as the
+//!   source), `fold1`.. (the facts lists joined two at a time), `discharge`, then `receive`: verifying the carry the credit made, as its receiver does.
+//!
+//! Each proof's time excludes the program's compile, done once per process before any timer.
+use aggregation::{
+    AggregateError, AggregateProof, EconomicClaims, EconomicDischarge, EconomicFacts, EconomicJoin, EconomicKind,
+    EconomicMerge, EconomicSegment, EconomicStep, EconomicStepKind, EconomicWork, GuestVersion, OutputClaims,
+    aggregate_economic, aggregate_economic_work,
+};
+use isa::Prover;
+use lean_vm_core::StableProver;
+use std::collections::BTreeMap;
+use std::time::Instant;
+use vault_step::econ::{StepInputs, debit_step, vector_fields};
+use vault_step::econ_final_program::{Owed, owed_facts, slot_of};
+use vault_step::econ_program::{
+    CreditInputs, KeyBook, Payment, REPEATED_PAYMENTS, Side, SyncInputs, credit_sign_digest, credit_syncs,
+    vector_credit, vector_debit, vector_faucet,
+};
+
+type Node = (EconomicClaims, AggregateProof);
+type Made = Result<(EconomicClaims, AggregateProof, isa::Stats), AggregateError>;
+type D32 = [u8; 32];
+
+#[repr(C)]
+struct RUsage {
+    times: [i64; 4],
+    max_rss: i64,
+    rest: [i64; 13],
+}
+
+unsafe extern "C" {
+    fn getrusage(who: i32, usage: *mut RUsage) -> i32;
+}
+
+fn peak_mb() -> f64 {
+    let mut usage = RUsage { times: [0; 4], max_rss: 0, rest: [0; 13] };
+    // SAFETY: `usage` is a writable `struct rusage`; RUSAGE_SELF is 0.
+    let failed = unsafe { getrusage(0, &mut usage) } != 0;
+    assert!(!failed, "getrusage");
+    let unit = if cfg!(target_os = "macos") { 1 } else { 1024 };
+    (usage.max_rss as u64 * unit) as f64 / (1024.0 * 1024.0)
+}
+
+/// Every proof made, in order: (what, prove seconds, cycles).
+static LOG: std::sync::Mutex<Vec<(String, f64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+fn timed(what: &str, make: impl FnOnce() -> Made) -> Node {
+    let t = Instant::now();
+    let (claims, proof, stats) = make().unwrap_or_else(|e| panic!("{what}: {e:?}"));
+    let prove = t.elapsed().as_secs_f64();
+    let t = Instant::now();
+    assert!(proof.verify_economic(&claims), "{what} verifies");
+    println!(
+        "{what}: cycles={} prove_ms={:.0} verify_ms={:.1} proof_bytes={} peak_mb={:.0}",
+        stats.cycles,
+        prove * 1e3,
+        t.elapsed().as_secs_f64() * 1e3,
+        proof.to_bytes().len(),
+        peak_mb()
+    );
+    LOG.lock().expect("the log").push((what.to_string(), prove, stats.cycles as u64));
+    (claims, proof)
+}
+
+fn work(kids: &[Node], w: EconomicWork<'_>) -> Made {
+    aggregate_economic_work::<StableProver>(kids, 1, w)
+}
+
+fn read(path: &str) -> Vec<u8> {
+    std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+fn put(out: &mut Vec<u8>, name: &str, bytes: &[u8]) {
+    out.push(u8::try_from(name.len()).expect("a short name"));
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(&u32::try_from(bytes.len()).expect("under 4 GiB").to_be_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn save_node(path: &str, (claims, proof): &Node) {
+    let mut out = Vec::new();
+    put(&mut out, "claims", &claims.to_bytes());
+    put(&mut out, "proof", &proof.to_bytes());
+    std::fs::write(path, out).unwrap_or_else(|e| panic!("{path}: {e}"));
+}
+
+fn load_node(path: &str) -> Node {
+    let bytes = read(path);
+    let f = vector_fields(&bytes).expect("a node file");
+    let claims = EconomicClaims::from_bytes(f["claims"]).expect("claims decode");
+    let proof = AggregateProof::from_bytes_of(GuestVersion::V2, f["proof"]).expect("a proof decodes");
+    (claims, proof)
+}
+
+fn save_history(path: &str, siblings: &[D32]) {
+    std::fs::write(path, siblings.concat()).unwrap_or_else(|e| panic!("{path}: {e}"));
+}
+
+fn load_history(path: &str) -> Vec<D32> {
+    let bytes = read(path);
+    assert_eq!(bytes.len(), 32 * vault_step::history::DEPTH, "{path}: 32 siblings");
+    bytes.chunks(32).map(|c| c.try_into().expect("32 bytes")).collect()
+}
+
+fn save_keys(path: &str, tree: &vault_step::ek::KeyTree) {
+    let out: Vec<u8> = tree.entries().iter().flat_map(|(s, r, a, k)| [&s[..], &r[..], &a[..], &k[..]].concat()).collect();
+    std::fs::write(path, out).unwrap_or_else(|e| panic!("{path}: {e}"));
+}
+
+fn load_keys(path: &str) -> vault_step::ek::KeyTree {
+    let bytes = read(path);
+    let n = 96 + vault_step::spx::PK_BYTES;
+    assert_eq!(bytes.len() % n, 0, "{path}: whole entries");
+    let entries: Vec<_> = bytes
+        .chunks(n)
+        .map(|e| {
+            let d = |i: usize| -> D32 { e[32 * i..32 * i + 32].try_into().expect("32 bytes") };
+            (d(0), d(1), d(2), e[96..].try_into().expect("a key"))
+        })
+        .collect();
+    vault_step::ek::KeyTree::of_entries(&entries)
+}
+
+fn name(side: Side) -> &'static str {
+    if side == Side::A { "a" } else { "b" }
+}
+
+/// The history entry a carry's statement names.
+fn entry_of(head: &Node) -> vault_step::history::Entry {
+    let s = head.0.economic.expect("a carry");
+    vault_step::history::Entry { network: s.network, genesis: s.genesis, device: s.device, position: s.position, claim: s.claim, root: s.root }
+}
+
+fn facts(kids: Vec<(usize, Vec<D32>)>) -> EconomicFacts {
+    EconomicFacts { kids, authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, acceptance: None }
+}
+
+/// The facts a merge leaves owed after the list its step started (the authority's unless inherited, then the
+/// successor's, and a credit's source), for the step `step` and the claim `claim`.
+fn rest_owed(step: &Node, owed: &Owed, claim: &[u8]) -> Vec<D32> {
+    let s = step.0.economic.expect("a step");
+    let slot = slot_of(EconomicKind::Step.mark(), s.position, s.digests());
+    let (fin, _) = vault_step::econ::claim(claim).expect("the claim");
+    owed_facts(&slot, owed, &fin)
+}
+
+// ── Position 1, the faucet claim ─────────────────────────────────────────────
+
+fn faucet(f: &BTreeMap<&str, &[u8]>, side: Side) -> Node {
+    let (first, release) = vector_faucet(f, side).expect("the faucet claim");
+    let faucet = vault_step::econ::faucet_step(&first, release).expect("Core's faucet claim");
+    let step = EconomicStep { step: EconomicStepKind::Faucet(faucet.clone()), position_prev: 0, root_prev: first.root_prev };
+    let s = name(side);
+    let step1 = timed(&format!("{s}1 faucet step"), || aggregate_economic::<StableProver>(&[], vec![], vec![], None, OutputClaims::All, 1, &[], Some(&step)));
+    let owed = Owed::of_faucet(&faucet);
+    let history = vault_step::history::Fixed::default().siblings(1);
+    let carry = timed(&format!("{s}1 faucet merge"), || work(&[step1], EconomicWork::Merge(&EconomicMerge { claim: first.claim.to_vec(), owed, history })));
+    let o = &faucet.owed;
+    let fa = vault_step::econ_final_program::authority_fact_of(first.authority).expect("Core's authority");
+    let succ = vault_step::econ_final_program::faucet_successor_fact_unchecked(first.successor, &o[3].key, &o[3].message);
+    let rel = vault_step::econ_final_program::release_fact_unchecked(release);
+    let leaf_a = timed(&format!("{s}1 authority leaf"), || work(&[], EconomicWork::Facts(&EconomicFacts { authority: Some(first.authority.to_vec()), ..facts(vec![]) })));
+    let leaf_s = timed(&format!("{s}1 faucet successor leaf"), || {
+        work(&[], EconomicWork::Facts(&EconomicFacts { faucet_successor: Some((first.successor.to_vec(), o[3].key, o[3].message)), ..facts(vec![]) }))
+    });
+    let leaf_r = timed(&format!("{s}1 release leaf"), || work(&[], EconomicWork::Facts(&EconomicFacts { release: Some(release.to_vec()), ..facts(vec![]) })));
+    let n2 = timed(&format!("{s}1 facts 1-2"), || work(&[leaf_a, leaf_s], EconomicWork::Facts(&facts(vec![(0, vec![fa]), (1, vec![succ])]))));
+    let all = timed(&format!("{s}1 facts 1-3"), || work(&[n2, leaf_r], EconomicWork::Facts(&facts(vec![(0, vec![fa, succ]), (1, vec![rel])]))));
+    timed(&format!("{s}1 discharge"), || work(&[carry, all], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })))
+}
+
+// ── A debit ──────────────────────────────────────────────────────────────────
+
+fn debit(i: &StepInputs<'_>, side: Side, parent: &Node, history: &[D32]) -> Node {
+    let s = format!("{}{}", name(side), i.position_prev + 1);
+    let d = debit_step(i).expect("Core's debit");
+    let step = EconomicStep { step: EconomicStepKind::Debit(d.clone()), position_prev: i.position_prev, root_prev: i.root_prev };
+    let step_node = timed(&format!("{s} debit step"), || {
+        aggregate_economic::<StableProver>(std::slice::from_ref(parent), vec![], vec![], None, OutputClaims::All, 1, &[], Some(&step))
+    });
+    let owed = Owed::of(&d);
+    let rest = rest_owed(&step_node, &owed, i.claim);
+    let carry = timed(&format!("{s} debit merge"), || {
+        work(std::slice::from_ref(&step_node), EconomicWork::Merge(&EconomicMerge { claim: i.claim.to_vec(), owed, history: history.to_vec() }))
+    });
+    let s2 = &d.owed[3];
+    let fs = vault_step::econ_final_program::successor_fact_unchecked(i.successor, &s2.key, &s2.message);
+    let succ = timed(&format!("{s} successor leaf"), || work(&[], EconomicWork::Facts(&EconomicFacts { successor: Some((i.successor.to_vec(), s2.key, s2.message)), ..facts(vec![]) })));
+    let all = if rest.len() == 2 {
+        let fa = vault_step::econ_final_program::authority_fact_of(i.authority).expect("Core's authority");
+        assert_eq!(rest, vec![fa, fs], "{s}: the facts the merge owes");
+        let auth = timed(&format!("{s} authority leaf"), || work(&[], EconomicWork::Facts(&EconomicFacts { authority: Some(i.authority.to_vec()), ..facts(vec![]) })));
+        timed(&format!("{s} facts"), || work(&[auth, succ], EconomicWork::Facts(&facts(vec![(0, vec![fa]), (1, vec![fs])]))))
+    } else {
+        assert_eq!(rest, vec![fs], "{s}: the facts the merge owes");
+        succ
+    };
+    timed(&format!("{s} discharge"), || work(&[carry, all], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })))
+}
+
+// ── A credit, stage by stage ─────────────────────────────────────────────────
+
+/// Everything payment `pay`'s credit is proven from: the payer's debit, the credit's inputs, the key-sync inputs,
+/// the bundle and its segments, the facts each proof states.
+struct Credit<'a> {
+    pay: Payment,
+    c: CreditInputs<'a>,
+    syncs: Vec<SyncInputs>,
+    bundle: Vec<u8>,
+    plan: vault_step::bundle_seg_program::Plan,
+    successor: Vec<u8>,
+    authority: Vec<u8>,
+}
+
+fn credit_inputs<'a>(f: &BTreeMap<&str, &'a [u8]>, pay: &Payment, payer: &'a vault_step::econ::DebitStep<'a>, book: &mut KeyBook) -> Credit<'a> {
+    let side = pay.payer.other();
+    let own = book.of(side).clone();
+    let c = vector_credit(f, pay, payer, book).expect("the credit's inputs");
+    let syncs = credit_syncs(f, &c, &own).expect("the credit's key syncs");
+    let object = |ns: &str, addr: &D32| vault_step::econ_program::credit_vector_object(f, ns, addr).expect("an object Core read").to_vec();
+    let bundle = object("DSM/peer-transfer-acceptance/v1", &c.acceptance_addr);
+    let signers = c.keys.fact.signers();
+    let n = bundle.len() as u64;
+    // One signature or certificate a segment, the request's signature with its operation, the bundle's tail with the
+    // last certificate.
+    let cuts: Vec<u64> = {
+        use vault_step::bundle_stream::{Op, RunKind, trace_until};
+        let (trace, _, _) = trace_until(&bundle, &signers, &|_| None);
+        trace
+            .iter()
+            .filter_map(|(st, op)| match op {
+                Op::Run { take, end: true } if !matches!(st.kind, RunKind::Plain | RunKind::RequestSig) => Some(st.p + take),
+                _ => None,
+            })
+            .filter(|&c| c + 4096 < n)
+            .collect()
+    };
+    let plan = vault_step::bundle_seg_program::Plan::new(&bundle, &signers, &cuts).expect("the reference accepts the bundle");
+    let successor = object("DSM/economic-dsm-successor-evidence/v1", &c.manifest.successor_addr);
+    let authority = object("DSM/economic-authority-evidence/v1", &c.manifest.authority_addr);
+    Credit { pay: *pay, c, syncs, bundle, plan, successor, authority }
+}
+
+/// Where a credit's stages read and write their proofs.
+struct Files<'d> {
+    dir: &'d str,
+    k: usize,
+}
+
+impl Files<'_> {
+    fn stage(&self, what: &str) -> String {
+        format!("{}/p{}_{what}.node", self.dir, self.k)
+    }
+}
+
+/// The facts leaves of the credit's owed list, in the merge's order, each its stage and its fact: the key syncs
+/// (the first credit only), the acceptance fact, the authority (a register's first step), the credit successor, the
+/// payer's carry as the source.
+fn leaves(cr: &Credit<'_>, payer_carry: &Node) -> Vec<(String, D32)> {
+    let c = &cr.c;
+    let mut out: Vec<(String, D32)> =
+        cr.syncs.iter().enumerate().map(|(i, s)| (format!("sync{i}"), s.fact().expect("the sync fact"))).collect();
+    out.push(("facc".to_string(), c.keys.fact.digest()));
+    if auth_needed(cr) {
+        out.push(("auth".to_string(), vault_step::econ_final_program::authority_fact_of(&cr.authority).expect("Core's authority")));
+    }
+    let fcs = vault_step::econ_final_program::credit_successor_fact_unchecked(&cr.successor, &c.authority.key, &credit_sign_digest(c));
+    out.push(("csucc".to_string(), fcs));
+    let p = payer_carry.0.economic.expect("the payer's carry");
+    out.push(("src".to_string(), vault_step::credit_facts::source(&p.network, &p.genesis, &p.device, p.position, &p.anchors, &p.authority, &p.keys)));
+    out
+}
+
+/// The credit's stages in order: the step and merge, the segments and their joins, each facts leaf, the folds of the
+/// leaves' lists into one (a facts node takes two children), the discharge.
+fn stages(cr: &Credit<'_>, payer_carry: &Node) -> Vec<String> {
+    let mut out = vec!["step".to_string(), "merge".to_string()];
+    out.extend((0..cr.syncs.len()).map(|i| format!("sync{i}")));
+    out.extend((0..cr.plan.segments.len()).map(|i| format!("seg{i}")));
+    out.extend((1..cr.plan.segments.len()).map(|i| format!("join{i}")));
+    let l = leaves(cr, payer_carry);
+    out.extend(l.iter().map(|(n, _)| n.clone()).filter(|n| !n.starts_with("sync")));
+    out.extend((1..l.len()).map(|i| format!("fold{i}")));
+    out.push("discharge".to_string());
+    out
+}
+
+/// Runs stage `what` of the credit, its children loaded from `files` (or `held`, in one process) and its proof
+/// saved.
+fn run_stage(cr: &Credit<'_>, what: &str, files: &Files<'_>, parent: Option<&Node>, payer_carry: &Node, history: &[D32], held: &mut BTreeMap<String, Node>) -> Node {
+    let get = |held: &BTreeMap<String, Node>, k: &str| held.get(k).cloned().unwrap_or_else(|| load_node(&files.stage(k)));
+    let c = &cr.c;
+    let tag = format!("p{} {}{} {what}", files.k, name(cr.pay.payer.other()), cr.pay.credit_at);
+    let node = match what {
+        "step" => {
+            let step = EconomicStep { step: EconomicStepKind::Credit(c.clone()), position_prev: c.position_prev, root_prev: c.root_prev };
+            let kids: Vec<Node> = parent.into_iter().cloned().collect();
+            timed(&tag, || aggregate_economic::<StableProver>(&kids, vec![], vec![], None, OutputClaims::All, 1, &[], Some(&step)))
+        }
+        "merge" => {
+            let owed = Owed::of_credit(c).expect("the credit's owed values");
+            let merge = EconomicMerge { claim: c_claim_bytes(c).to_vec(), owed, history: history.to_vec() };
+            timed(&tag, || work(&[get(held, "step")], EconomicWork::Merge(&merge)))
+        }
+        s if s.starts_with("sync") => {
+            let i: usize = s[4..].parse().expect("a sync index");
+            timed(&tag, || work(&[], EconomicWork::Sync(&cr.syncs[i])))
+        }
+        s if s.starts_with("seg") => {
+            let i: usize = s[3..].parse().expect("a segment index");
+            let seg = EconomicSegment { bundle: &cr.bundle, plan: &cr.plan, index: i };
+            timed(&tag, || work(&[], EconomicWork::Segment(&seg)))
+        }
+        s if s.starts_with("join") => {
+            let i: usize = s[4..].parse().expect("a join index");
+            let run = if i == 1 { get(held, "seg0") } else { get(held, &format!("join{}", i - 1)) };
+            timed(&tag, || work(&[run, get(held, &format!("seg{i}"))], EconomicWork::Join(&EconomicJoin { first: 0, second: 1 })))
+        }
+        "facc" => {
+            let n = cr.plan.segments.len();
+            let run = if n == 1 { get(held, "seg0") } else { get(held, &format!("join{}", n - 1)) };
+            timed(&tag, || work(&[run], EconomicWork::Facts(&EconomicFacts { acceptance: Some(0), ..facts(vec![]) })))
+        }
+        "auth" => timed(&tag, || work(&[], EconomicWork::Facts(&EconomicFacts { authority: Some(cr.authority.clone()), ..facts(vec![]) }))),
+        "csucc" => {
+            let s = (cr.successor.clone(), c.authority.key, credit_sign_digest(c));
+            timed(&tag, || work(&[], EconomicWork::Facts(&EconomicFacts { credit_successor: Some(s), ..facts(vec![]) })))
+        }
+        "src" => timed(&tag, || work(std::slice::from_ref(payer_carry), EconomicWork::Facts(&EconomicFacts { source: Some(0), ..facts(vec![]) }))),
+        f if f.starts_with("fold") => {
+            let i: usize = f[4..].parse().expect("a fold index");
+            let l = leaves(cr, payer_carry);
+            let run = if i == 1 { get(held, &l[0].0) } else { get(held, &format!("fold{}", i - 1)) };
+            let before: Vec<D32> = l[..i].iter().map(|(_, d)| *d).collect();
+            let lists = vec![(0, before), (1, vec![l[i].1])];
+            timed(&tag, || work(&[run, get(held, &l[i].0)], EconomicWork::Facts(&facts(lists))))
+        }
+        "discharge" => timed(&tag, || work(&[get(held, "merge"), get(held, &format!("fold{}", leaves(cr, payer_carry).len() - 1))], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 }))),
+        other => panic!("stage {other}"),
+    };
+    held.insert(what.to_string(), node.clone());
+    node
+}
+
+/// Whether the credit's merge owes its register's authority fact (a register's first step proves its authority;
+/// a later one inherits it from its parent carry).
+fn auth_needed(cr: &Credit<'_>) -> bool {
+    cr.c.position_prev == 0
+}
+
+fn c_claim_bytes<'a>(c: &CreditInputs<'a>) -> &'a [u8] {
+    CLAIMS.with(|m| *m.borrow().get(&(c.genesis, c.position_prev + 1)).expect("the credit's claim"))
+}
+
+thread_local! {
+    /// Each register's claims by (genesis, position), as the vector holds them.
+    static CLAIMS: std::cell::RefCell<BTreeMap<(D32, u64), &'static [u8]>> = const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+
+fn credit_all(cr: &Credit<'_>, files: &Files<'_>, parent: Option<&Node>, payer_carry: &Node, history: &[D32]) -> Node {
+    let mut held = BTreeMap::new();
+    let t = Instant::now();
+    let all = stages(cr, payer_carry);
+    for what in &all {
+        run_stage(cr, what, files, parent, payer_carry, history, &mut held);
+    }
+    let k = held.remove("discharge").expect("the credit's carry");
+    println!(
+        "payment {} credit ({}{}): {} proofs in {:.2} s, peak {:.0} MB",
+        files.k,
+        name(cr.pay.payer.other()),
+        cr.pay.credit_at,
+        all.len(),
+        t.elapsed().as_secs_f64(),
+        peak_mb()
+    );
+    k
+}
+
+fn register_claims(f: &BTreeMap<&str, &'static [u8]>) {
+    CLAIMS.with(|m| {
+        let mut m = m.borrow_mut();
+        for side in [Side::A, Side::B] {
+            let g: D32 = f[format!("{}_genesis", name(side)).as_str()].try_into().expect("32 bytes");
+            for q in 1.. {
+                let Some(bytes) = f.get(format!("{}_claim_{q}", name(side)).as_str()) else { break };
+                m.insert((g, q), *bytes);
+            }
+        }
+    });
+}
+
+fn threads(arg: Option<&String>) {
+    if let Some(t) = arg {
+        StableProver::set_num_threads(t.parse().expect("threads"));
+    }
+    StableProver::init();
+    let t = Instant::now();
+    let code = aggregation::guest_of(GuestVersion::V2).prog.len();
+    println!("setup: program of {code} instructions compiled in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+}
+
+fn leak(path: &str) -> &'static [u8] {
+    Box::leak(read(path).into_boxed_slice())
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("chain") => {
+            let (vector, dir) = (leak(&args[1]), args[2].as_str());
+            threads(args.get(3));
+            let f = vector_fields(vector).expect("the vector");
+            register_claims(&f);
+            std::fs::create_dir_all(dir).expect("the directory");
+            let t = Instant::now();
+            let mut carries: BTreeMap<(&str, u64), Node> = BTreeMap::new();
+            let mut hist: BTreeMap<&str, vault_step::history::Fixed> = BTreeMap::new();
+            let mut book = KeyBook::default();
+            let keep = |carries: &mut BTreeMap<(&str, u64), Node>, hist: &mut BTreeMap<&str, vault_step::history::Fixed>, side: Side, q: u64, k: Node, book: &KeyBook| {
+                let s = name(side);
+                save_node(&format!("{dir}/k{s}{q}.node"), &k);
+                let h = hist.entry(s).or_default();
+                h.append(&entry_of(&k));
+                save_history(&format!("{dir}/h{s}{}.in", q + 1), &h.siblings(q + 1));
+                save_keys(&format!("{dir}/e{s}{q}.in"), book.of(side));
+                carries.insert((s, q), k);
+            };
+            let k = faucet(&f, Side::A);
+            keep(&mut carries, &mut hist, Side::A, 1, k, &book);
+            save_history(&format!("{dir}/hb1.in"), &vault_step::history::Fixed::default().siblings(1));
+            save_keys(&format!("{dir}/eb0.in"), book.of(Side::B));
+            let debits: Vec<_> = REPEATED_PAYMENTS.iter().map(|p| vector_debit(&f, p.payer, p.debit_at).expect("the debit's inputs")).collect();
+            let steps: Vec<_> = debits.iter().map(|i| debit_step(i).expect("Core's debit")).collect();
+            for (k, (pay, i)) in REPEATED_PAYMENTS.iter().zip(&debits).enumerate() {
+                let (ps, qs) = (name(pay.payer), name(pay.payer.other()));
+                let parent = carries[&(ps, pay.debit_at - 1)].clone();
+                let h = hist[ps].siblings(pay.debit_at);
+                let kd = debit(i, pay.payer, &parent, &h);
+                keep(&mut carries, &mut hist, pay.payer, pay.debit_at, kd, &book);
+                let cr = credit_inputs(&f, pay, &steps[k], &mut book);
+                let files = Files { dir, k: k + 1 };
+                let parent = (pay.credit_at > 1).then(|| carries[&(qs, pay.credit_at - 1)].clone());
+                let h = hist.get(qs).map_or_else(|| vault_step::history::Fixed::default().siblings(1), |h| h.siblings(pay.credit_at));
+                let kc = credit_all(&cr, &files, parent.as_ref(), &carries[&(ps, pay.debit_at)], &h);
+                keep(&mut carries, &mut hist, pay.payer.other(), pay.credit_at, kc, &book);
+            }
+            println!("chain: both registers, 9 positions, in {:.1} s", t.elapsed().as_secs_f64());
+            let log = LOG.lock().expect("the log");
+            let worst = log.iter().map(|(_, s, _)| *s).fold(0.0, f64::max);
+            println!("chain: {} proofs, longest {:.2} s, peak {:.0} MB", log.len(), worst, peak_mb());
+        }
+        Some("credit") => {
+            let (vector, dir) = (leak(&args[1]), args[2].as_str());
+            let k: usize = args[3].parse().expect("a payment, 1-4");
+            let stage = args[4].as_str();
+            threads(args.get(5));
+            let f = vector_fields(vector).expect("the vector");
+            register_claims(&f);
+            let pay = REPEATED_PAYMENTS[k - 1];
+            let (ps, qs) = (name(pay.payer), name(pay.payer.other()));
+            let files = Files { dir, k };
+            if stage == "receive" {
+                let path = format!("{dir}/k{qs}{}.node", pay.credit_at);
+                let (claims, proof) = load_node(&path);
+                let s = claims.economic.expect("a statement");
+                assert_eq!((s.kind, s.position, s.owed), (EconomicKind::Carry, pay.credit_at, [0u8; 32]), "a carry owing nothing");
+                for run in 0..5 {
+                    let t = Instant::now();
+                    assert!(proof.verify_economic(&claims), "the carry verifies");
+                    println!("receive {qs}{} run {run}: verify_ms={:.1}", pay.credit_at, t.elapsed().as_secs_f64() * 1e3);
+                }
+                println!("receive: peak {:.0} MB", peak_mb());
+                return;
+            }
+            // What the payee holds: its parent carry, its history witness and its keys; and the payer's carry.
+            let mut book = KeyBook::default();
+            let own = load_keys(&format!("{dir}/e{qs}{}.in", pay.credit_at - 1));
+            let payer_keys = load_keys(&format!("{dir}/e{ps}{}.in", pay.debit_at));
+            if pay.payer == Side::A {
+                book.a = payer_keys;
+                book.b = own;
+            } else {
+                book.b = payer_keys;
+                book.a = own;
+            }
+            let i = vector_debit(&f, pay.payer, pay.debit_at).expect("the payer's debit inputs");
+            let payer_step = debit_step(&i).expect("Core's debit");
+            let cr = credit_inputs(&f, &pay, &payer_step, &mut book);
+            let parent = (pay.credit_at > 1).then(|| load_node(&format!("{dir}/k{qs}{}.node", pay.credit_at - 1)));
+            let payer_carry = load_node(&format!("{dir}/k{ps}{}.node", pay.debit_at));
+            let h = load_history(&format!("{dir}/h{qs}{}.in", pay.credit_at));
+            if stage == "all" {
+                credit_all(&cr, &files, parent.as_ref(), &payer_carry, &h);
+            } else {
+                let node = run_stage(&cr, stage, &files, parent.as_ref(), &payer_carry, &h, &mut BTreeMap::new());
+                save_node(&files.stage(stage), &node);
+                println!("{stage}: peak {:.0} MB", peak_mb());
+            }
+        }
+        _ => panic!("chain <vector> <dir> [threads] | credit <vector> <dir> <k> <stage|all> [threads]"),
+    }
+}

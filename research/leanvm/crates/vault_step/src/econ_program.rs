@@ -309,6 +309,7 @@ pub fn faucet_hints(step: &FaucetStep<'_>) -> (Witness, [F128; 2]) {
 
 /// What a credit's step is made of: the device's register before, its successor's C, its manifest (the acceptance
 /// evidence its one provenance entry), its witness, and the payer's debit step whose carry holds the payer's terms.
+#[derive(Clone)]
 pub struct CreditInputs<'a> {
     pub genesis: D32,
     pub device: D32,
@@ -664,6 +665,289 @@ pub fn credit_vector_inputs<'a>(f: &BTreeMap<&str, &'a [u8]>, payer: &'a DebitSt
         keys,
         authority: b_authority,
     })
+}
+
+// ── The repeated payments vector (`economic_credit_repeated.bin`) ───────────
+
+/// A side of a two-device vector: its fields are named `a_…` or `b_…`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    A,
+    B,
+}
+
+impl Side {
+    fn name(self) -> &'static str {
+        match self {
+            Side::A => "a",
+            Side::B => "b",
+        }
+    }
+
+    pub fn other(self) -> Side {
+        match self {
+            Side::A => Side::B,
+            Side::B => Side::A,
+        }
+    }
+}
+
+/// One payment of a two-device vector: the payer's side, the position of its debit, and the position of the
+/// payee's credit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Payment {
+    pub payer: Side,
+    pub debit_at: u64,
+    pub credit_at: u64,
+}
+
+/// The repeated vector's payments, in order: A pays B 10, B pays A 4, A pays B 3, B pays A 2.
+pub const REPEATED_PAYMENTS: [Payment; 4] = [
+    Payment { payer: Side::A, debit_at: 2, credit_at: 1 },
+    Payment { payer: Side::B, debit_at: 2, credit_at: 3 },
+    Payment { payer: Side::A, debit_at: 4, credit_at: 3 },
+    Payment { payer: Side::B, debit_at: 4, credit_at: 5 },
+];
+
+fn side_d32(f: &BTreeMap<&str, &[u8]>, side: Side, what: &str) -> Result<D32, crate::econ::Refused> {
+    f.get(format!("{}_{what}", side.name()).as_str())
+        .and_then(|b| <D32>::try_from(*b).ok())
+        .ok_or(crate::econ::Refused("the vector has no such value"))
+}
+
+/// The root of `side`'s register after position `q`: the activation root at 0.
+pub fn vector_root(f: &BTreeMap<&str, &[u8]>, side: Side, q: u64) -> Result<D32, crate::econ::Refused> {
+    if q == 0 { Ok(crate::econ::empty_root()) } else { side_d32(f, side, &format!("root_{q}")) }
+}
+
+fn side_claim<'a>(f: &BTreeMap<&str, &'a [u8]>, side: Side, q: u64) -> Result<&'a [u8], crate::econ::Refused> {
+    f.get(format!("{}_claim_{q}", side.name()).as_str()).copied().ok_or(crate::econ::Refused("the vector has no such claim"))
+}
+
+/// `side`'s debit at `q`, as the debit reference reads it, from its register after `q - 1`.
+pub fn vector_debit<'a>(f: &BTreeMap<&str, &'a [u8]>, side: Side, q: u64) -> Result<crate::econ::StepInputs<'a>, crate::econ::Refused> {
+    let claim_bytes = side_claim(f, side, q)?;
+    let (claim, _) = crate::econ::claim(claim_bytes)?;
+    let manifest_bytes = credit_vector_object(f, NS_MANIFEST, &claim.manifest_addr)?;
+    let m = crate::econ::manifest(manifest_bytes)?;
+    Ok(crate::econ::StepInputs {
+        network: f.get("network").copied().ok_or(crate::econ::Refused("network"))?,
+        storage_set_id: claim.storage_set_id,
+        genesis: side_d32(f, side, "genesis")?,
+        device: side_d32(f, side, "device")?,
+        position_prev: q - 1,
+        root_prev: vector_root(f, side, q - 1)?,
+        claim: claim_bytes,
+        manifest: manifest_bytes,
+        witness: credit_vector_object(f, NS_WITNESS, &m.witness_addr)?,
+        successor: credit_vector_object(f, NS_SUCCESSOR, &m.successor_addr)?,
+        authority: credit_vector_object(f, NS_AUTHORITY, &m.authority_addr)?,
+    })
+}
+
+/// Each register's EK keys as its credits leave them (a debit keeps its parent's). Every key is taken in once: a
+/// relationship's ESTABLISH steps by the first credit whose bundle stands on them, each credit's two new steps by
+/// that credit; a later credit opens its predecessors in the keys that already hold them, its own or its payer's.
+#[derive(Clone, Debug, Default)]
+pub struct KeyBook {
+    pub a: crate::ek::KeyTree,
+    pub b: crate::ek::KeyTree,
+}
+
+impl KeyBook {
+    pub fn of(&self, side: Side) -> &crate::ek::KeyTree {
+        match side {
+            Side::A => &self.a,
+            Side::B => &self.b,
+        }
+    }
+
+    fn set(&mut self, side: Side, tree: crate::ek::KeyTree) {
+        match side {
+            Side::A => self.a = tree,
+            Side::B => self.b = tree,
+        }
+    }
+}
+
+/// The EK step at `addr` among the vector's objects, if it is there.
+fn vector_ek_step<'a>(f: &BTreeMap<&str, &'a [u8]>, addr: &D32) -> Option<&'a [u8]> {
+    credit_vector_object(f, "DSM/ek-cert-step/v1", addr).ok()
+}
+
+/// A credit's keys from the keys its register holds (`own`) and its payer's carry holds (`payer_keys`): each
+/// predecessor the bundle names is opened where it already is, own keys first; one held by neither is a
+/// relationship's first step, taken in from its bytes (its certificate under its signer's AK) before the openings.
+#[allow(clippy::too_many_arguments)]
+pub fn credit_keys_from(
+    f: &BTreeMap<&str, &[u8]>,
+    acceptance_addr: &D32,
+    own: &crate::ek::KeyTree,
+    payer_keys: &crate::ek::KeyTree,
+    payer_device: &D32,
+    payer_ak: &[u8; crate::spx::PK_BYTES],
+    device: &D32,
+    ak: &[u8; crate::spx::PK_BYTES],
+) -> Result<(crate::credit_facts::CreditKeys, crate::ek::KeyTree), crate::econ::Refused> {
+    use crate::credit_facts::{AcceptanceFact, Appends, CreditKeys, Keys, Opened, Signers, Sync};
+    const WHAT: &str = "a predecessor the bundle names is no key the registers hold or take in";
+    let bundle = credit_vector_object(f, "DSM/peer-transfer-acceptance/v1", acceptance_addr)?;
+    let acc = crate::acceptance::acceptance(bundle)?;
+    let rel = crate::ek::relationship(payer_device, device);
+    let mut tree = own.clone();
+    let own_before = tree.commitment();
+    let mut syncs = Vec::new();
+    for (payer, prior) in [(true, acc.a_prior), (false, acc.b_prior)] {
+        let Some(addr) = prior else { continue };
+        let signer = if payer { payer_device } else { device };
+        if tree.find(signer, &rel, &addr).is_some() || payer_keys.find(signer, &rel, &addr).is_some() {
+            continue;
+        }
+        let bytes = vector_ek_step(f, &addr).ok_or(crate::econ::Refused(WHAT))?;
+        let s = crate::ek::step(bytes)?;
+        let signer_ak = if payer { payer_ak } else { ak };
+        if s.prior.is_some() || !crate::spx::verifies(signer_ak, &crate::ek::cert_hash(&s.ek_pk, &s.h_n), s.cert) {
+            return Err(crate::econ::Refused(WHAT));
+        }
+        tree.append(signer, &rel, &s.addr, &s.ek_pk);
+        syncs.push(Sync { payer, addr: s.addr, after: tree.commitment() });
+    }
+    let count = tree.count();
+    let open = |signer: &D32, prior: Option<D32>| -> Result<Option<Opened>, crate::econ::Refused> {
+        let Some(p) = prior else { return Ok(None) };
+        if let Some((index, key)) = tree.find(signer, &rel, &p) {
+            return Ok(Some(Opened { keys: Keys::Own, count, index, key, siblings: tree.siblings(index) }));
+        }
+        let (index, key) = payer_keys.find(signer, &rel, &p).ok_or(crate::econ::Refused(WHAT))?;
+        Ok(Some(Opened { keys: Keys::Payer, count: payer_keys.count(), index, key, siblings: payer_keys.siblings(index) }))
+    };
+    let open_a = open(payer_device, acc.a_prior)?;
+    let open_b = open(device, acc.b_prior)?;
+    let key = |o: &Option<Opened>, ak: &[u8; crate::spx::PK_BYTES]| o.as_ref().map_or(*ak, |o| o.key);
+    let signers = Signers { sender_ak: *payer_ak, prev_a: key(&open_a, payer_ak), prev_b: key(&open_b, ak) };
+    let fact = AcceptanceFact::of(&acc, &signers);
+    let a = tree.siblings(count);
+    let mut grown = tree.clone();
+    grown.append(payer_device, &rel, &fact.a_step, &fact.ek_pk_a);
+    let b = grown.siblings(count + 1);
+    grown.append(device, &rel, &fact.b_step, &fact.ek_pk_b);
+    let keys = CreditKeys {
+        fact,
+        ak_a: *payer_ak,
+        ak_b: *ak,
+        own: own_before,
+        payer: payer_keys.commitment(),
+        syncs,
+        count,
+        open_a,
+        open_b,
+        appends: Appends { a, b },
+    };
+    Ok((keys, grown))
+}
+
+/// The payee's credit of payment `pay` and its program inputs, from the payer's debit `payer`, with the keys
+/// `book` holds; `book` then holds the payee's keys after the credit.
+pub fn vector_credit<'a>(
+    f: &BTreeMap<&str, &'a [u8]>,
+    pay: &Payment,
+    payer: &'a DebitStep<'a>,
+    book: &mut KeyBook,
+) -> Result<CreditInputs<'a>, crate::econ::Refused> {
+    let side = pay.payer.other();
+    let claim_bytes = side_claim(f, side, pay.credit_at)?;
+    let (claim, _) = crate::econ::claim(claim_bytes)?;
+    let (manifest, acceptance_addr) = crate::econ::faucet_manifest(credit_vector_object(f, NS_MANIFEST, &claim.manifest_addr)?)?;
+    let witness = crate::econ::credit_witness(credit_vector_object(f, NS_WITNESS, &manifest.witness_addr)?)?;
+    let c_dsm_plus = crate::econ::successor_commitment(credit_vector_object(f, NS_SUCCESSOR, &manifest.successor_addr)?)?;
+    let (genesis, device) = (side_d32(f, side, "genesis")?, side_d32(f, side, "device")?);
+    let (authority, _) = crate::econ::authority(
+        credit_vector_object(f, NS_AUTHORITY, &manifest.authority_addr)?,
+        &genesis,
+        &device,
+        &manifest.authority_position,
+    )?;
+    let (keys, after) = credit_keys_from(
+        f,
+        &acceptance_addr,
+        book.of(side),
+        book.of(pay.payer),
+        &payer.claim.device,
+        &payer.authority.key,
+        &device,
+        &authority.key,
+    )?;
+    book.set(side, after);
+    Ok(CreditInputs {
+        genesis,
+        device,
+        storage_set_id: claim.storage_set_id,
+        position_prev: pay.credit_at - 1,
+        root_prev: vector_root(f, side, pay.credit_at - 1)?,
+        c_dsm_plus,
+        manifest,
+        acceptance_addr,
+        witness,
+        amount: payer.successor.amount,
+        payer,
+        payer_position_prev: pay.debit_at - 1,
+        payer_root_prev: vector_root(f, pay.payer, pay.debit_at - 1)?,
+        keys,
+        authority,
+    })
+}
+
+/// `side`'s faucet claim at position 1 and its reserve release, as the faucet reference reads them.
+pub fn vector_faucet<'a>(f: &BTreeMap<&str, &'a [u8]>, side: Side) -> Result<(crate::econ::StepInputs<'a>, &'a [u8]), crate::econ::Refused> {
+    let claim_bytes = side_claim(f, side, 1)?;
+    let (claim, _) = crate::econ::claim(claim_bytes)?;
+    let manifest_bytes = credit_vector_object(f, NS_MANIFEST, &claim.manifest_addr)?;
+    let (m, release_addr) = crate::econ::faucet_manifest(manifest_bytes)?;
+    let inputs = crate::econ::StepInputs {
+        network: f.get("network").copied().ok_or(crate::econ::Refused("network"))?,
+        storage_set_id: claim.storage_set_id,
+        genesis: side_d32(f, side, "genesis")?,
+        device: side_d32(f, side, "device")?,
+        position_prev: 0,
+        root_prev: crate::econ::empty_root(),
+        claim: claim_bytes,
+        manifest: manifest_bytes,
+        witness: credit_vector_object(f, NS_WITNESS, &m.witness_addr)?,
+        successor: credit_vector_object(f, NS_SUCCESSOR, &m.successor_addr)?,
+        authority: credit_vector_object(f, NS_AUTHORITY, &m.authority_addr)?,
+    };
+    Ok((inputs, credit_vector_object(f, "DSM/native-reserve-release/v1", &release_addr)?))
+}
+
+/// The key-sync nodes' inputs for the steps credit `c` takes in before its openings (a relationship's ESTABLISH
+/// steps, each from the keys the one before left), the register's keys before the credit being `own`.
+pub fn credit_syncs(f: &BTreeMap<&str, &[u8]>, c: &CreditInputs<'_>, own: &crate::ek::KeyTree) -> Result<Vec<SyncInputs>, crate::econ::Refused> {
+    const WHAT: &str = "a step the credit takes in is not in the vector";
+    let payer_device = c.witness.source.peer_devid;
+    let rel = crate::ek::relationship(&payer_device, &c.device);
+    let mut tree = own.clone();
+    let mut out = Vec::new();
+    for s in &c.keys.syncs {
+        let bytes = vector_ek_step(f, &s.addr).ok_or(crate::econ::Refused(WHAT))?;
+        let st = crate::ek::step(bytes)?;
+        let (signer, ak, counterparty) =
+            if s.payer { (payer_device, c.keys.ak_a, c.device) } else { (c.device, c.keys.ak_b, payer_device) };
+        out.push(SyncInputs {
+            bytes: bytes.to_vec(),
+            signer,
+            ak,
+            counterparty,
+            e: tree.commitment(),
+            count: tree.count(),
+            opened: None,
+            append: tree.siblings(tree.count()),
+        });
+        tree.append(&signer, &rel, &st.addr, &st.ek_pk);
+        if tree.commitment() != s.after {
+            return Err(crate::econ::Refused("the keys after a step are not the credit's"));
+        }
+    }
+    Ok(out)
 }
 
 // ── A key-sync node's inputs (`guests/ek_sync.py`) ──────────────────────────

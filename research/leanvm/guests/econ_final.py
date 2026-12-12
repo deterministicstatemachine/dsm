@@ -997,12 +997,14 @@ def fx_value(m, at: Const, n: Const):
     return lo + Y_TOWER * hi
 
 
-def fx_successor(stab, bt, t: Const):
+def fx_successor(stab, bt, t: Const, cr):
     # The fact F_succ of the successor evidence at its address: its bytes hashed (the address), the relationship
     # chain tip over its fields equal to the C it carries (Core's successor()), the operation's digest and its
     # cleared digest, the operation a native transfer of Core's encoding with a 49,856-byte signature and t bytes
     # after it: none, or the 74 of an OnlineChecked authority policy (its tag, mode 0, its two ids; the templates fix
-    # all but the ids), which the cleared digest keeps after the emptied signature. The
+    # all but the ids), which the cleared digest keeps after the emptied signature. With cr 1 the evidence is a
+    # credit's (the payee's own successor), and the fact is the credit's: it also names the embedded parent (field 2,
+    # bytes 62-93 of the tip's message), the parent the acceptance's countersign names. The
     # operation's signature is read by three hashes at three alignments: its 3,115 whole cells of the digest's
     # message are cut once into pieces (fx_unit) that make all three. The device's signature after it, read by the
     # address, is verified in those bytes under the key and over the signing digest the fact names.
@@ -1032,6 +1034,7 @@ def fx_successor(stab, bt, t: Const):
     ch3 = HeapBuf(196)
     ct = HeapBuf(98)
     fub = HeapBuf(16)
+    fcr = HeapBuf(20)
     hint_witness(doh[0:256], "su_od_head")
     hint_witness(dot[0:(((25 + t) // 16) * 16)], "su_od_tail")
     hint_witness(dth[0:352], "su_tip_head")
@@ -1203,22 +1206,45 @@ def fx_successor(stab, bt, t: Const):
     if const(t != 0):
         ef_copy(cm, 250, ot, 10, t)
     cl0, cl1 = fo_hash(cm, 250 + t)
-    # F_succ.
-    fub[1] = FX_KSUCC0
-    fub[GEN] = FX_KSUCC1
-    fub[GEN ** 2] = addr[0]
-    fub[GEN ** 3] = addr[1]
-    fub[GEN ** 4] = tip[0]
-    fub[GEN ** 5] = tip[1]
-    fub[GEN ** 6] = dg[0]
-    fub[GEN ** 7] = dg[1]
-    fub[GEN ** 8] = cl0
-    fub[GEN ** 9] = cl1
-    # The device's signature: the key and the digest it signs, as the fact names them (the merge requires the claim's
-    # key and the step's substrate signing digest).
-    hint_witness(fub[10:16], "su_signer")
-    fx_spx_in(stab, bt, fub[GEN ** 10], fub[GEN ** 11], fub[GEN ** 12], fub[GEN ** 13], fub[GEN ** 14], fub[GEN ** 15], ad, (SU_S2_AT + t) // 16, (SU_S2_AT + t) % 16)
-    f = ef_chunk(fub, 0, GEN ** 4, 64, 10)
+    # F_succ, or a credit's. The device's signature: the key and the digest it signs, as the fact names them (the
+    # merge requires the claim's key and the step's substrate signing digest).
+    f = StackBuf(2)
+    if cr == 1:
+        fcr[1] = FX_KCSUCC0
+        fcr[GEN] = FX_KCSUCC1
+        fcr[GEN ** 2] = addr[0]
+        fcr[GEN ** 3] = addr[1]
+        fcr[GEN ** 4] = tip[0]
+        fcr[GEN ** 5] = tip[1]
+        fcr[GEN ** 6] = dg[0]
+        fcr[GEN ** 7] = dg[1]
+        fcr[GEN ** 8] = cl0
+        fcr[GEN ** 9] = cl1
+        fcr[GEN ** 10] = ef_cell(th, 62)
+        fcr[GEN ** 11] = ef_cell(th, 78)
+        hint_witness(fcr[12:18], "su_signer")
+        fcr[GEN ** 18] = 0
+        fcr[GEN ** 19] = 0
+        fx_spx_in(stab, bt, fcr[GEN ** 12], fcr[GEN ** 13], fcr[GEN ** 14], fcr[GEN ** 15], fcr[GEN ** 16], fcr[GEN ** 17], ad, (SU_S2_AT + t) // 16, (SU_S2_AT + t) % 16)
+        fc = ef_chunk(fcr, 0, GEN ** 5, 32, 10)
+        f[0] = fc[0]
+        f[1] = fc[1]
+    else:
+        fub[1] = FX_KSUCC0
+        fub[GEN] = FX_KSUCC1
+        fub[GEN ** 2] = addr[0]
+        fub[GEN ** 3] = addr[1]
+        fub[GEN ** 4] = tip[0]
+        fub[GEN ** 5] = tip[1]
+        fub[GEN ** 6] = dg[0]
+        fub[GEN ** 7] = dg[1]
+        fub[GEN ** 8] = cl0
+        fub[GEN ** 9] = cl1
+        hint_witness(fub[10:16], "su_signer")
+        fx_spx_in(stab, bt, fub[GEN ** 10], fub[GEN ** 11], fub[GEN ** 12], fub[GEN ** 13], fub[GEN ** 14], fub[GEN ** 15], ad, (SU_S2_AT + t) // 16, (SU_S2_AT + t) % 16)
+        fs_ = ef_chunk(fub, 0, GEN ** 4, 64, 10)
+        f[0] = fs_[0]
+        f[1] = fs_[1]
     return f
 
 
@@ -1693,16 +1719,20 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
     su = hint_witness("fx_succ_on")
     assert su * su == su
     if su == 1:
-        # Its operation with no authority policy, or with an OnlineChecked one (74 bytes after the signature).
+        # Its operation with no authority policy, or with an OnlineChecked one (74 bytes after the signature); a
+        # credit's own successor (its fact naming the embedded parent) has none, as Core's credit path takes none.
         stl = hint_witness("fx_succ_tail")
         assert stl * stl == stl
+        scr = hint_witness("fx_succ_credit")
+        assert scr * scr == scr
         fs = StackBuf(2)
         if stl == 1:
-            f74 = fx_successor(tab, bt, 74)
+            assert scr == 0
+            f74 = fx_successor(tab, bt, 74, 0)
             fs[0] = f74[0]
             fs[1] = f74[1]
         else:
-            f0 = fx_successor(tab, bt, 0)
+            f0 = fx_successor(tab, bt, 0, scr)
             fs[0] = f0[0]
             fs[1] = f0[1]
         s0, s1 = fx_append(lb[GEN ** (2 * FX_KIDS + 2)], lb[GEN ** (2 * FX_KIDS + 3)], fs[0], fs[1])

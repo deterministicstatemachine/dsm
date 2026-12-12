@@ -689,6 +689,47 @@ pub fn successor_fact_unchecked(evidence: &[u8], key: &[u8; crate::spx::PK_BYTES
     )
 }
 
+/// The fact the facts node states for a credit's own successor evidence: as [`successor_fact_unchecked`], also
+/// naming the evidence's embedded parent (its field 2).
+pub fn credit_successor_fact_unchecked(evidence: &[u8], key: &[u8; crate::spx::PK_BYTES], signed: &D32) -> D32 {
+    use crate::econ::*;
+    use crate::reference::h;
+    let t = successor_tail(evidence).expect("the evidence length the program is written for");
+    let ([digest, tip, _], [nd, nt, _]) = successor_messages(evidence);
+    let op = &evidence[106..106 + OP_BYTES + t];
+    let cleared = h(TAG_OPERATION_DIGEST, &[&op[..209], &[0; 4], &op[OP_BYTES..]]);
+    let unpad = |m: &[u8], n: usize| *blake3::hash(&m[..n]).as_bytes();
+    let parent: D32 = evidence[36..68].try_into().expect("32 bytes");
+    crate::facts::credit_successor(
+        &h(TAG_SUCCESSOR_EVIDENCE, &[evidence]),
+        &unpad(&tip, nt),
+        &unpad(&digest, nd),
+        &cleared,
+        &parent,
+        key,
+        signed,
+    )
+}
+
+/// The credit's successor fact for the payee's own successor evidence, as the credit relies on it: the chain tip over
+/// its fields (its embedded parent among them) is the C it carries, its operation has no authority policy (Core's
+/// credit path takes none), and the device's signature in it, by `key`, is over the substrate signing digest of
+/// (`genesis`, `device`, C, the operation's digest). `None` when any fails.
+pub fn credit_successor_fact_of(evidence: &[u8], genesis: &D32, device: &D32, key: &[u8; crate::spx::PK_BYTES]) -> Option<D32> {
+    use crate::econ::*;
+    use crate::reference::h;
+    if successor_tail(evidence)? != 0 {
+        return None;
+    }
+    let (parent, c) = crate::econ::successor_pair(evidence).ok()?;
+    let op = &evidence[106..106 + OP_BYTES];
+    let od = h(TAG_OPERATION_DIGEST, &[op]);
+    let signed = h(TAG_SUBSTRATE_SIGN, &[genesis, device, &c, &od]);
+    crate::spx::verifies(key, &signed, at_sig(evidence, SUCCESSOR_SIG_AT)).then_some(())?;
+    let cleared = h(TAG_OPERATION_DIGEST, &[&op[..209], &[0; 4]]);
+    Some(crate::facts::credit_successor(&h(TAG_SUCCESSOR_EVIDENCE, &[evidence]), &c, &od, &cleared, &parent, key, &signed))
+}
+
 /// The fact for successor evidence Core accepts for the register `genesis`, `device` whose authority key is `key`:
 /// `None` when Core refuses.
 pub fn successor_fact_of(evidence: &[u8], genesis: &D32, device: &D32, key: &[u8; crate::spx::PK_BYTES]) -> Option<D32> {

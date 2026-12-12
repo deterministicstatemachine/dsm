@@ -266,6 +266,23 @@ impl KeyTree {
         self.index.get(&(*signer, *relationship, *addr)).copied()
     }
 
+    /// The entries taken in, in order: (signer, relationship, step address, key). What a device keeps of its keys.
+    pub fn entries(&self) -> Vec<(D32, D32, D32, [u8; spx::PK_BYTES])> {
+        let mut out: Vec<(u64, (D32, D32, D32, [u8; spx::PK_BYTES]))> =
+            self.index.iter().map(|((s, r, a), (i, k))| (*i, (*s, *r, *a, *k))).collect();
+        out.sort_by_key(|(i, _)| *i);
+        out.into_iter().map(|(_, e)| e).collect()
+    }
+
+    /// The tree of `entries`, taken in in order.
+    pub fn of_entries(entries: &[(D32, D32, D32, [u8; spx::PK_BYTES])]) -> KeyTree {
+        let mut tree = KeyTree::default();
+        for (s, r, a, k) in entries {
+            tree.append(s, r, a, k);
+        }
+        tree
+    }
+
     /// Take a key in at the count: what [`Keys::take`] admits, here recorded in the committed tree.
     pub fn append(&mut self, signer: &D32, relationship: &D32, addr: &D32, key: &[u8; spx::PK_BYTES]) {
         let at = self.count();

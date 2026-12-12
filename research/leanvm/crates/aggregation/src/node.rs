@@ -161,6 +161,9 @@ pub struct EconomicFacts {
     /// Successor evidence whose fact the node states after it: hashed to its address, its chain tip and operation
     /// digests computed in the program, its device's signature verified in it under the key over the digest given.
     pub successor: Option<(Vec<u8>, [u8; vault_step::spx::PK_BYTES], [u8; 32])>,
+    /// Research build: a credit's own successor evidence (the payee's), opened as `successor` is, its fact the
+    /// credit's: it also names the evidence's embedded parent. At most one of the two is given.
+    pub credit_successor: Option<(Vec<u8>, [u8; vault_step::spx::PK_BYTES], [u8; 32])>,
     /// A faucet claim's successor evidence (with its signer's key and signed digest), its fact after the successor's.
     pub faucet_successor: Option<(Vec<u8>, [u8; vault_step::spx::PK_BYTES], [u8; 32])>,
     /// A faucet claimant's reserve release, its fact after the faucet successor's.
@@ -766,18 +769,30 @@ fn aggregate_node<P: Prover>(
             }
             all.push(vault_step::econ_final_program::authority_fact_unchecked(evidence));
         }
-        hints.push("fx_succ_on", vec![bit(facts.successor.is_some())]);
-        if let Some((evidence, key, signed)) = &facts.successor {
+        if facts.successor.is_some() && facts.credit_successor.is_some() {
+            return Err(AggregateError::InvalidInput("a successor and a credit's successor in one node"));
+        }
+        let opened = facts.successor.as_ref().map(|s| (s, false)).or(facts.credit_successor.as_ref().map(|s| (s, true)));
+        hints.push("fx_succ_on", vec![bit(opened.is_some())]);
+        if let Some(((evidence, key, signed), credit)) = opened {
             let Some(tail) = vault_step::econ_final_program::successor_tail(evidence) else {
                 return Err(AggregateError::InvalidInput("successor evidence of another layout than the program's"));
             };
+            if credit && tail != 0 {
+                return Err(AggregateError::InvalidInput("a credit's successor with an authority policy"));
+            }
             hints.push("fx_succ_tail", vec![bit(tail != 0)]);
+            hints.push("fx_succ_credit", vec![bit(credit)]);
             for (name, entries) in vault_step::econ_final_program::successor_hints(evidence, key, signed) {
                 for entry in entries {
                     hints.push(&name, entry);
                 }
             }
-            all.push(vault_step::econ_final_program::successor_fact_unchecked(evidence, key, signed));
+            all.push(if credit {
+                vault_step::econ_final_program::credit_successor_fact_unchecked(evidence, key, signed)
+            } else {
+                vault_step::econ_final_program::successor_fact_unchecked(evidence, key, signed)
+            });
         }
         hints.push("fx_fsucc_on", vec![bit(facts.faucet_successor.is_some())]);
         if let Some((evidence, key, signed)) = &facts.faucet_successor {
