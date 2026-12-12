@@ -465,7 +465,8 @@ pub struct Party<'k> {
     pub ak: &'k [u8; spx::PK_BYTES],
 }
 
-/// Core's acceptance check over a decoded bundle, each EK predecessor from `keys`:
+/// Core's acceptance check over a decoded bundle, each EK predecessor from `keys` under its signer and the two
+/// devices' relationship:
 /// - SIG A verifies under A's AK over the exact validated debit operation;
 /// - the receipt names A and B and the debit successor's tip;
 /// - `ek_cert_a` verifies under A's predecessor key over `ek_pk_a ‖ parent tip`, and `sig_a` under `ek_pk_a`;
@@ -484,14 +485,15 @@ pub fn check(
     require(spx::verifies(sender.ak, a.operation, a.request_sig), "SIG A does not verify under the sender's AK")?;
     require(a.devid_a == sender.device && a.devid_b == recipient.device, "the receipt names other parties")?;
     require(a.child_tip == *expected_sender_child, "the receipt is for another step than the debit's successor")?;
-    let prev_a = keys.expected(&sender.device, sender.ak, a.a_prior.as_ref())?;
+    let relationship = ek::relationship(&sender.device, &recipient.device);
+    let prev_a = keys.expected(&sender.device, &relationship, sender.ak, a.a_prior.as_ref())?;
     require(
         spx::verifies(prev_a, &ek::cert_hash(&a.ek_pk_a, &a.parent_tip), a.ek_cert_a),
         "ek_cert_a does not verify under the sender's predecessor key",
     )?;
     require(spx::verifies(&a.ek_pk_a, &a_target(&a.commitment), a.sig_a), "sig_a does not verify")?;
     require((a.b_parent, a.b_child) == *expected_b_pair, "the countersign's pair is not B's accepted successor pair")?;
-    let prev_b = keys.expected(&recipient.device, recipient.ak, a.b_prior.as_ref())?;
+    let prev_b = keys.expected(&recipient.device, &relationship, recipient.ak, a.b_prior.as_ref())?;
     require(
         spx::verifies(prev_b, &ek::cert_hash(&a.ek_pk_b, &a.parent_tip), a.ek_cert_b),
         "ek_cert_b does not verify under the recipient's predecessor key",

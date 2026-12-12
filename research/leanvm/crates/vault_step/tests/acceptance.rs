@@ -40,6 +40,7 @@ struct Case<'a> {
     a_cleared_digest: D32,
     a_child: D32,
     b_pair: (D32, D32),
+    rel: D32,
 }
 
 fn case<'a>(f: &BTreeMap<&str, &'a [u8]>) -> Case<'a> {
@@ -75,6 +76,7 @@ fn case<'a>(f: &BTreeMap<&str, &'a [u8]>) -> Case<'a> {
         a_cleared_digest: debit.successor.cleared_operation_digest,
         a_child: debit.successor.c_dsm_plus,
         b_pair,
+        rel: ek::relationship(&payer.device, &b_device),
     }
 }
 
@@ -88,9 +90,9 @@ fn keys(c: &Case<'_>, signer_of: impl Fn(&ek::Step<'_>) -> (D32, [u8; spx::PK_BY
         let mut i = 0;
         while i < left.len() {
             let (signer, ak) = signer_of(&left[i]);
-            let ready = left[i].prior.is_none_or(|p| keys.get(&signer, &p).is_some());
+            let ready = left[i].prior.is_none_or(|p| keys.get(&signer, &c.rel, &p).is_some());
             if ready {
-                keys.take(&signer, &ak, &left[i]).expect("the step's certificate verifies under its predecessor");
+                keys.take(&signer, &c.rel, &ak, &left[i]).expect("the step's certificate verifies under its predecessor");
                 left.remove(i);
             } else {
                 i += 1;
@@ -137,8 +139,9 @@ fn cores_acceptance_holds_from_authenticated_keys() {
     let mut keys = keys;
     for (signer, ak, bytes) in [(c.a.0, c.a.1, &a_next), (c.b.0, c.b.1, &b_next)] {
         let s = ek::step(bytes).expect("the new step decodes");
-        keys.take(&signer, &ak, &s).expect("the new step is taken in from its predecessor");
-        assert_eq!(keys.get(&signer, &s.addr), Some(&s.ek_pk));
+        keys.take(&signer, &c.rel, &ak, &s).expect("the new step is taken in from its predecessor");
+        assert_eq!(keys.get(&signer, &c.rel, &s.addr), Some(&s.ek_pk));
+        assert_eq!(keys.get(&signer, &[5; 32], &s.addr), None, "bound to its relationship");
     }
 }
 
@@ -158,7 +161,18 @@ fn a_predecessor_never_authenticated_is_refused() {
     let s = ek::step(bytes).expect("an EK step");
     let orphan = acceptance::step_bytes(&s.ek_pk, s.cert, &s.h_n, Some(&[7; 32]));
     let orphan = ek::step(&orphan).expect("decodes");
-    assert!(Keys::default().take(&c.a.0, &c.a.1, &orphan).is_err());
+    assert!(Keys::default().take(&c.a.0, &c.rel, &c.a.1, &orphan).is_err());
+    // A predecessor authenticated on another relationship does not serve this one.
+    let mut elsewhere = Keys::default();
+    let first = ek::step(c.steps[0].1).expect("an EK step");
+    let (signer, ak) = signer_by_ak(&c)(&first);
+    elsewhere.take(&signer, &[5; 32], &ak, &first).expect("taken in on another relationship");
+    let next = acceptance::step_bytes(&s.ek_pk, s.cert, &s.h_n, Some(&first.addr));
+    let next = ek::step(&next).expect("decodes");
+    assert_eq!(
+        elsewhere.expected(&signer, &c.rel, &ak, next.prior.as_ref()),
+        Err(vault_step::econ::Refused("the EK predecessor is not an authenticated key"))
+    );
 }
 
 #[test]
@@ -170,8 +184,8 @@ fn a_step_is_taken_in_once_and_only_under_its_own_signer() {
         let s = ek::step(bytes).expect("an EK step");
         let (signer, ak) = signer_by_ak(&c)(&s);
         let other = if signer == c.a.0 { c.b } else { c.a };
-        assert!(keys.clone().take(&signer, &ak, &s).is_err(), "never twice");
-        assert!(Keys::default().take(&other.0, &other.1, &s).is_err(), "not under the other device's AK");
+        assert!(keys.clone().take(&signer, &c.rel, &ak, &s).is_err(), "never twice");
+        assert!(Keys::default().take(&other.0, &c.rel, &other.1, &s).is_err(), "not under the other device's AK");
     }
 }
 
@@ -231,9 +245,9 @@ fn the_committed_key_tree_opens_and_appends_as_the_set_admits() {
         let s = ek::step(bytes).expect("an EK step");
         let (signer, _) = signer_by_ak(&c)(&s);
         let (e, n) = (tree.commitment(), tree.count());
-        let leaf = key_leaf(&signer, &s.addr, &s.ek_pk);
+        let leaf = key_leaf(&signer, &c.rel, &s.addr, &s.ek_pk);
         let after = key_appended(&e, n, &leaf, &tree.siblings(n)).expect("appended at the count");
-        tree.append(&signer, &s.addr, &s.ek_pk);
+        tree.append(&signer, &c.rel, &s.addr, &s.ek_pk);
         assert_eq!(after, tree.commitment(), "the append the program makes is the tree's");
         // A filled leaf cannot be written again: the siblings at an old index fold the old leaf, not the empty one.
         assert!(key_appended(&tree.commitment(), n, &leaf, &tree.siblings(n)).is_err());
@@ -241,11 +255,12 @@ fn the_committed_key_tree_opens_and_appends_as_the_set_admits() {
     for (_, bytes) in &c.steps {
         let s = ek::step(bytes).expect("an EK step");
         let (signer, _) = signer_by_ak(&c)(&s);
-        let (i, key) = tree.find(&signer, &s.addr).expect("taken in");
-        let leaf = key_leaf(&signer, &s.addr, &key);
+        let (i, key) = tree.find(&signer, &c.rel, &s.addr).expect("taken in");
+        let leaf = key_leaf(&signer, &c.rel, &s.addr, &key);
         assert!(key_holds(&tree.commitment(), tree.count(), i, &leaf, &tree.siblings(i)));
         let other = if signer == c.a.0 { c.b.0 } else { c.a.0 };
-        assert!(!key_holds(&tree.commitment(), tree.count(), i, &key_leaf(&other, &s.addr, &key), &tree.siblings(i)));
+        assert!(!key_holds(&tree.commitment(), tree.count(), i, &key_leaf(&other, &c.rel, &s.addr, &key), &tree.siblings(i)));
+        assert!(!key_holds(&tree.commitment(), tree.count(), i, &key_leaf(&signer, &[5; 32], &s.addr, &key), &tree.siblings(i)));
         assert!(!key_holds(&tree.commitment(), tree.count() + 1, i, &leaf, &tree.siblings(i)), "bound to the count");
     }
 }

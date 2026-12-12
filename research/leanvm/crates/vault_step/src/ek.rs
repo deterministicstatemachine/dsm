@@ -7,8 +7,10 @@
 //! first step.
 //!
 //! Core finds a predecessor key by a held record or by fetching back to the AK. Here the keys a register
-//! has authenticated are a set, `addr → key` per signer, and a step is taken in only from a predecessor
-//! already in the set (or from the AK at a first step), once, forward. Nothing is fetched behind the set.
+//! has authenticated are a set, each key bound to its signer device, its relationship and the step that
+//! certified it (`(signer, relationship, step address) → key`), and a step is taken in only from a predecessor
+//! already in the set under the same signer and relationship (or from the AK at a first step), once, forward.
+//! Nothing is fetched behind the set, and nothing is searched: a predecessor is named by its address.
 
 use crate::econ::Refused;
 use crate::reference::{h, D32};
@@ -16,6 +18,13 @@ use crate::spx;
 
 pub const TAG_EK_CERT: &[u8] = b"DSM/ek-cert";
 pub const TAG_EK_CERT_STEP: &[u8] = b"DSM/ek-cert-step/v1";
+pub const TAG_SMT_KEY: &[u8] = b"DSM/smt-key";
+
+/// `compute_smt_key`: the relationship of two devices, the lower id first.
+pub fn relationship(a: &D32, b: &D32) -> D32 {
+    let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+    h(TAG_SMT_KEY, &[lo, hi])
+}
 
 type Checked<T> = Result<T, Refused>;
 
@@ -145,40 +154,48 @@ pub fn step(bytes: &[u8]) -> Checked<Step<'_>> {
     Ok(Step { addr: step_addr(bytes), ek_pk, cert, h_n, prior })
 }
 
-/// The keys a register has authenticated, per signer: `(signer, addr) → key`, insert-only. A step's key
-/// enters only when its predecessor's key is already here (or is the signer's AK at a first step) and the
-/// certificate verifies under it.
+/// The keys a register has authenticated: `(signer, relationship, addr) → key`, insert-only. A step's key enters
+/// only when its predecessor's key is already here under the same signer and relationship (or is the signer's AK at
+/// a first step) and the certificate verifies under it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Keys {
-    entries: std::collections::BTreeMap<(D32, D32), [u8; spx::PK_BYTES]>,
+    entries: std::collections::BTreeMap<(D32, D32, D32), [u8; spx::PK_BYTES]>,
 }
 
 impl Keys {
-    /// The key certified by `signer`'s step at `addr`, when it is authenticated.
-    pub fn get(&self, signer: &D32, addr: &D32) -> Option<&[u8; spx::PK_BYTES]> {
-        self.entries.get(&(*signer, *addr))
+    /// The key certified by `signer`'s step at `addr` on `relationship`, when it is authenticated.
+    pub fn get(&self, signer: &D32, relationship: &D32, addr: &D32) -> Option<&[u8; spx::PK_BYTES]> {
+        self.entries.get(&(*signer, *relationship, *addr))
     }
 
     /// The key a step of `signer` whose predecessor is `prior` must be certified by: the AK at a first
     /// step, else the predecessor's authenticated key. A predecessor not in the set is refused: it is
     /// never fetched.
-    pub fn expected<'s>(&'s self, signer: &D32, ak: &'s [u8; spx::PK_BYTES], prior: Option<&D32>) -> Checked<&'s [u8; spx::PK_BYTES]> {
+    pub fn expected<'s>(
+        &'s self,
+        signer: &D32,
+        relationship: &D32,
+        ak: &'s [u8; spx::PK_BYTES],
+        prior: Option<&D32>,
+    ) -> Checked<&'s [u8; spx::PK_BYTES]> {
         match prior {
             None => Ok(ak),
-            Some(addr) => self.get(signer, addr).ok_or(Refused("the EK predecessor is not an authenticated key")),
+            Some(addr) => {
+                self.get(signer, relationship, addr).ok_or(Refused("the EK predecessor is not an authenticated key"))
+            }
         }
     }
 
     /// Take `signer`'s step in, once: its certificate verifies under the expected key over the step's own
     /// key and `h_n`. A step already in the set is refused (it is never taken in twice).
-    pub fn take(&mut self, signer: &D32, ak: &[u8; spx::PK_BYTES], s: &Step<'_>) -> Checked<()> {
-        require(self.get(signer, &s.addr).is_none(), "the EK step is already authenticated")?;
-        let expected = self.expected(signer, ak, s.prior.as_ref())?;
+    pub fn take(&mut self, signer: &D32, relationship: &D32, ak: &[u8; spx::PK_BYTES], s: &Step<'_>) -> Checked<()> {
+        require(self.get(signer, relationship, &s.addr).is_none(), "the EK step is already authenticated")?;
+        let expected = self.expected(signer, relationship, ak, s.prior.as_ref())?;
         require(
             spx::verifies(expected, &cert_hash(&s.ek_pk, &s.h_n), s.cert),
             "the EK step's certificate does not verify under its predecessor key",
         )?;
-        self.entries.insert((*signer, s.addr), s.ek_pk);
+        self.entries.insert((*signer, *relationship, s.addr), s.ek_pk);
         Ok(())
     }
 }
@@ -188,15 +205,16 @@ impl Keys {
 /// A research tag: with its zero byte one cell. The protocol's own is chosen with the specs.
 pub const TAG_KEY_LEAF: &[u8; 15] = b"RESEARCH/EKEY/0";
 
-/// A key entry's leaf: BLAKE3(tag ‖ 0 ‖ signer ‖ step address ‖ key), 144 bytes, one chunk. The signer and the
-/// step's address together name the step in the signer's chain; the step's own certificate bound its key to its
-/// `h_n`.
-pub fn key_leaf(signer: &D32, addr: &D32, key: &[u8; spx::PK_BYTES]) -> D32 {
-    let mut m = [0u8; 144];
+/// A key entry's leaf: BLAKE3(tag ‖ 0 ‖ signer ‖ relationship ‖ step address ‖ key), 176 bytes, one chunk. The
+/// signer, its relationship and the step's address name the step in the signer's chain on that relationship; the
+/// step's own certificate bound its key to its `h_n`.
+pub fn key_leaf(signer: &D32, relationship: &D32, addr: &D32, key: &[u8; spx::PK_BYTES]) -> D32 {
+    let mut m = [0u8; 176];
     m[..15].copy_from_slice(TAG_KEY_LEAF);
     m[16..48].copy_from_slice(signer);
-    m[48..80].copy_from_slice(addr);
-    m[80..144].copy_from_slice(key);
+    m[48..80].copy_from_slice(relationship);
+    m[80..112].copy_from_slice(addr);
+    m[112..176].copy_from_slice(key);
     *blake3::hash(&m).as_bytes()
 }
 
@@ -207,7 +225,7 @@ pub fn key_leaf(signer: &D32, addr: &D32, key: &[u8; spx::PK_BYTES]) -> D32 {
 #[derive(Clone, Debug, Default)]
 pub struct KeyTree {
     leaves: Vec<D32>,
-    index: std::collections::BTreeMap<(D32, D32), (u64, [u8; spx::PK_BYTES])>,
+    index: std::collections::BTreeMap<(D32, D32, D32), (u64, [u8; spx::PK_BYTES])>,
 }
 
 /// The node at height `l`, index `i`, of the tree over `leaves` (the empty leaf past them).
@@ -240,16 +258,17 @@ impl KeyTree {
         (0..crate::history::DEPTH).map(|l| tree_node(&self.leaves, l, (i >> l) ^ 1)).collect()
     }
 
-    /// The entry of `signer`'s step at `addr`: its index and key.
-    pub fn find(&self, signer: &D32, addr: &D32) -> Option<(u64, [u8; spx::PK_BYTES])> {
-        self.index.get(&(*signer, *addr)).copied()
+    /// The entry of `signer`'s step at `addr` on `relationship`: its index and key. (What the prover keeps beside
+    /// the tree to give each opening its index; a proof opens by index and siblings, never by search.)
+    pub fn find(&self, signer: &D32, relationship: &D32, addr: &D32) -> Option<(u64, [u8; spx::PK_BYTES])> {
+        self.index.get(&(*signer, *relationship, *addr)).copied()
     }
 
     /// Take a key in at the count: what [`Keys::take`] admits, here recorded in the committed tree.
-    pub fn append(&mut self, signer: &D32, addr: &D32, key: &[u8; spx::PK_BYTES]) {
+    pub fn append(&mut self, signer: &D32, relationship: &D32, addr: &D32, key: &[u8; spx::PK_BYTES]) {
         let at = self.count();
-        self.index.entry((*signer, *addr)).or_insert((at, *key));
-        self.leaves.push(key_leaf(signer, addr, key));
+        self.index.entry((*signer, *relationship, *addr)).or_insert((at, *key));
+        self.leaves.push(key_leaf(signer, relationship, addr, key));
     }
 }
 
