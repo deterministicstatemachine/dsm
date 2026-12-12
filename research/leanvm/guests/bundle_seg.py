@@ -229,7 +229,7 @@ def bs_piece(tab, u, start: Const, nbits: Const):
 @inline
 def bs_piece5(tab5, u, start: Const, nbits: Const):
     # bs_piece over bs_tables5: the same windows, each range-checked as there, the window i read from T_i, which
-    # holds its pattern at bit 12 i.
+    # holds its pattern at bit 12 i. A window past bit 36 (a piece of 56 bits) is read from T_3 and shifted.
     w = StackBuf(6)
     if const(nbits // 12 != 0):
         hint_windows_exponent(w, u, start, 12, nbits // 12, 0)
@@ -239,14 +239,20 @@ def bs_piece5(tab5, u, start: Const, nbits: Const):
     for i in unroll(0, nbits // 12):
         wi = w[i]
         assert log(wi) < 4096
-        acc = acc + tab5[wi * GEN ** (4096 * i)]
+        if const(i // 4 == 0):
+            acc = acc + tab5[wi * GEN ** (4096 * i)]
+        else:
+            acc = acc + tab5[wi * GEN ** 12288] * GEN ** (12 * (i - 3))
     if const(nbits % 12 != 0):
         wl = w[nbits // 12]
         if const(nbits % 12 == 4):
             assert log(wl) < 16
         if const(nbits % 12 == 8):
             assert log(wl) < 256
-        acc = acc + tab5[wl * GEN ** (4096 * (nbits // 12))]
+        if const(nbits // 48 == 0):
+            acc = acc + tab5[wl * GEN ** (4096 * (nbits // 12))]
+        else:
+            acc = acc + tab5[wl * GEN ** 12288] * GEN ** (12 * (nbits // 12 - 3))
     return acc
 
 
@@ -350,11 +356,8 @@ def bs_realign_g(tab, src, dst, jn, jq, s: Const, g: Const):
             b = bs_limbs(src[jg * GEN])
             dst[jg] = a[1] + Y_TOWER * b[0]
     if const(s % 8 != 0):
-        # k in 2..6: pieces of at most 48 bits, windows in T_0..T_3. k = 1 or 7: bs_rk, on T_0 alone.
-        if const((s % 8 - 1) * (7 - s % 8) != 0):
-            bs_rkg(tab, src, dst, jq, s % 8, s // 8, g)
-        else:
-            bs_rk(tab, src, dst, jn, s % 8, s // 8)
+        # Windows in T_0..T_3 (bs_piece5x).
+        bs_rkg(tab, src, dst, jq, s % 8, s // 8, g)
     return 1
 
 
@@ -396,6 +399,53 @@ def bs_limb3(tab, u, base: Const, k: Const, kc: Const):
     if const(kc == 0):
         z0 = bs_piece(tab, u, base, 48)
         z1 = bs_piece(tab, u, base + 48, 16)
+        r[0] = 0
+        r[1] = z0 + z1 * GEN ** 48
+        r[2] = z0
+        r[3] = z1
+        r[4] = z0 + z1 * GEN ** 48
+    return r[0], r[1], r[2], r[3], r[4]
+
+
+@inline
+def bs_limb3_5(tab5, u, base: Const, k: Const, kc: Const):
+    # bs_limb3 over bs_tables5 (tab5): the same pieces and range checks, window i of a piece read from T_i.
+    # One limb of the cell u (its bits from `base`) in pieces at the two byte boundaries a certificate needs, k (its
+    # signature's alignment) and k' = (k + 6) mod 8 (its EK step's stream, 10 bytes past a cell): the limb's bytes
+    # below k and from k on (sl, sh), below k' and from k' on (el, eh), each from bit 0, and the limb they rebuild.
+    # Every byte is range-checked once, in the pieces; both alignments are sums of them. kc: 3 when k >= 3, else k.
+    r = StackBuf(5)
+    if const(kc == 3):
+        p0 = bs_piece5(tab5, u, base, 8 * (k - 2))
+        p1 = bs_piece5(tab5, u, base + 8 * (k - 2), 16)
+        p2 = bs_piece5(tab5, u, base + 8 * k, 64 - 8 * k)
+        sl = p0 + p1 * GEN ** (8 * (k - 2))
+        r[0] = sl
+        r[1] = p2
+        r[2] = p0
+        r[3] = p1 + p2 * GEN ** 16
+        r[4] = sl + p2 * GEN ** (8 * k)
+    if const(kc == 1):
+        q0 = bs_piece5(tab5, u, base, 8)
+        q1 = bs_piece5(tab5, u, base + 8, 48)
+        q2 = bs_piece5(tab5, u, base + 56, 8)
+        el = q0 + q1 * GEN ** 8
+        r[0] = q0
+        r[1] = q1 + q2 * GEN ** 48
+        r[2] = el
+        r[3] = q2
+        r[4] = el + q2 * GEN ** 56
+    if const(kc == 2):
+        w0 = bs_piece5(tab5, u, base, 16)
+        w1 = bs_piece5(tab5, u, base + 16, 48)
+        r[0] = w0
+        r[1] = w1
+        r[2] = 0
+        r[3] = w0 + w1 * GEN ** 16
+        r[4] = w0 + w1 * GEN ** 16
+    if const(kc == 0):
+        z0 = bs_piece5(tab5, u, base, 48)
+        z1 = bs_piece5(tab5, u, base + 48, 16)
         r[0] = 0
         r[1] = z0 + z1 * GEN ** 48
         r[2] = z0
@@ -466,6 +516,93 @@ def bs_rk2(tab, src, dst, d2, jn, k: Const, high: Const, kc: Const, sh: Const):
     return 1
 
 
+def bs_rk2g(tab, src, dst, d2, jn, jq, k: Const, high: Const, kc: Const, sh: Const, g: Const):
+    # bs_rk2 over bs_tables5 (tab), g cells an iteration, jn = g^(g Q), jq = g^Q: the same pieces, sums and
+    # checks per cell (bs_limb3_5); what bs_rk2 carries in u1, u2, v1, v2 passes between iterations in cu1, cu2,
+    # cv1, cv2, so the loop's own work (frame, counter, carried values, pointers) is paid once for g cells.
+    cs = GEN ** (64 - 8 * k)
+    ce = GEN ** (64 - 8 * ((k + 6) % 8))
+    cu1 = HeapBuf(jq * GEN)
+    cu2 = HeapBuf(jq * GEN)
+    cv1 = HeapBuf(jq * GEN)
+    cv2 = HeapBuf(jq * GEN)
+    sp = HeapBuf(jq * GEN)
+    dp = HeapBuf(jq * GEN)
+    ep = HeapBuf(jq * GEN)
+    sla, sha, ela, eha, la = bs_limb3_5(tab, src[1], 0, k, kc)
+    slb, shb, elb, ehb, lb = bs_limb3_5(tab, src[1], 64, k, kc)
+    assert la + Y_TOWER * lb == src[1]
+    cu1[1] = sha + cs * slb
+    cu2[1] = shb
+    if const(sh == 1):
+        cv1[1] = ehb
+        cv2[1] = 0
+        d2[1] = Y_TOWER * (eha + ce * elb)
+    if const(sh == 2):
+        cv1[1] = ehb
+        cv2[1] = 0
+        d2[1] = Y_TOWER * (eha + ce * elb)
+    if const(sh == 3):
+        cv1[1] = eha + ce * elb
+        cv2[1] = ehb
+    if const(sh == 0):
+        cv1[1] = eha + ce * elb
+        cv2[1] = ehb
+        d2[1] = Y_TOWER * (ce * ela)
+    sp[1] = src
+    dp[1] = dst
+    ep[1] = d2
+    for xi in mul_range(1, jq):
+        sb = sp[xi]
+        db = dp[xi]
+        eb = ep[xi]
+        x1 = cu1[xi]
+        x2 = cu2[xi]
+        y1 = cv1[xi]
+        y2 = cv2[xi]
+        for w in unroll(0, g):
+            u = sb[GEN ** (w + 1)]
+            sla1, sha1, ela1, eha1, la1 = bs_limb3_5(tab, u, 0, k, kc)
+            slb1, shb1, elb1, ehb1, lb1 = bs_limb3_5(tab, u, 64, k, kc)
+            assert la1 + Y_TOWER * lb1 == u
+            if const(high == 0):
+                db[GEN ** w] = x1 + Y_TOWER * (x2 + cs * sla1)
+            else:
+                db[GEN ** w] = x2 + cs * sla1 + Y_TOWER * (sha1 + cs * slb1)
+            x1 = sha1 + cs * slb1
+            x2 = shb1
+            if const(sh == 1):
+                eb[GEN ** (w + 1)] = y1 + ce * ela1 + Y_TOWER * (eha1 + ce * elb1)
+                y1 = ehb1
+            if const(sh == 2):
+                eb[GEN ** (w + 1)] = y1 + ce * ela1 + Y_TOWER * (eha1 + ce * elb1)
+                y1 = ehb1
+            if const(sh == 3):
+                eb[GEN ** w] = y1 + Y_TOWER * (y2 + ce * ela1)
+                y1 = eha1 + ce * elb1
+                y2 = ehb1
+            if const(sh == 0):
+                eb[GEN ** (w + 1)] = y1 + Y_TOWER * (y2 + ce * ela1)
+                y1 = eha1 + ce * elb1
+                y2 = ehb1
+        cu1[xi * GEN] = x1
+        cu2[xi * GEN] = x2
+        cv1[xi * GEN] = y1
+        cv2[xi * GEN] = y2
+        sp[xi * GEN] = sb * GEN ** g
+        dp[xi * GEN] = db * GEN ** g
+        ep[xi * GEN] = eb * GEN ** g
+    if const(sh == 3):
+        d2[jn] = cv1[jq] + Y_TOWER * cv2[jq]
+    return 1
+
+
+def bs_rk2gs(tab, src, dst, d2, jn, jq, s: Const, g: Const):
+    # bs_rk2s for bs_rk2g.
+    done = bs_rk2g(tab, src, dst, d2, jn, jq, s % 8, s // 8, (s % 8) * (1 - (s % 8 + 5) // 8) + 3 * ((s % 8 + 5) // 8), 2 * (s // 8) + (s % 8 + 6) // 8, g)
+    return 1
+
+
 def bs_rk2s(tab, src, dst, d2, jn, s: Const):
     # kc = min(s % 8, 3); sh = 2 * (s // 8) + (1 when s % 8 >= 2).
     done = bs_rk2(tab, src, dst, d2, jn, s % 8, s // 8, (s % 8) * (1 - (s % 8 + 5) // 8) + 3 * ((s % 8 + 5) // 8), 2 * (s // 8) + (s % 8 + 6) // 8)
@@ -487,7 +624,7 @@ def bs_take2(tab, src, x):
     jn = GEN ** 3116
     o = HeapBuf(jn)
     o2 = HeapBuf(jn * GEN)
-    done = match(log(sg), range(0, 16), lambda s: bs_rk2s(tab, src * cg, o, o2, jn, s))
+    done = match(log(sg), range(0, 16), lambda s: bs_rk2gs(tab, src * cg, o, o2, jn, GEN ** 164, s, 19))
     return o, o2
 
 
@@ -548,6 +685,62 @@ def bs_merge(tab, a, b, tg):
     return b + v
 
 
+def bs_realign_ro(tab, src, dst, jn, s: Const):
+    # For a reader only: the cells of bs_realign. At s 0 they are src's own cells, so src is returned and nothing is
+    # copied; otherwise dst, realigned.
+    r = StackBuf(1)
+    if const(s == 0):
+        r[0] = src
+    else:
+        bs_realign(tab, src, dst, jn, s)
+        r[0] = dst
+    return r[0]
+
+
+def bs_take_ro(tab, src, x, ln, rho):
+    # bs_take for a reader that only reads the cells (the stream's feed): the same checks, and at a whole-cell offset
+    # the source cells themselves rather than a copy of them.
+    xp = x / rho
+    ds = StackBuf(1)
+    hint_decompose_digits_exponent(ds, xp, 20, 1, 4, 0)
+    sg = ds[0]
+    dc = StackBuf(1)
+    hint_decompose_digits_exponent(dc, xp, 20, 1, 16, 4)
+    cg = dc[0]
+    assert log(sg) < 16
+    assert log(cg) < 65536
+    assert bs_p16(cg) * sg == xp
+    u1 = rho * ln / GEN
+    dj = StackBuf(1)
+    hint_decompose_digits_exponent(dj, u1, 20, 1, 16, 4)
+    jm = dj[0]
+    assert log(jm) < 65536
+    em = u1 / bs_p16(jm)
+    assert log(em) < 16
+    jn = jm * GEN
+    o = HeapBuf(jn)
+    oc = match(log(sg), range(0, 16), lambda s: bs_realign_ro(tab, src * cg, o, jn, s))
+    return oc, jn, em
+
+
+def bs_take_sig(tab, src, x):
+    # bs_take of a whole SPX256f signature at x (49,856 bytes, rho 0: 3,116 cells) over bs_tables5 (tab), realigned
+    # 19 cells an iteration (bs_realign_g). The same checks as bs_take, whose cell count is fixed here.
+    ds = StackBuf(1)
+    hint_decompose_digits_exponent(ds, x, 20, 1, 4, 0)
+    sg = ds[0]
+    dc = StackBuf(1)
+    hint_decompose_digits_exponent(dc, x, 20, 1, 16, 4)
+    cg = dc[0]
+    assert log(sg) < 16
+    assert log(cg) < 65536
+    assert bs_p16(cg) * sg == x
+    jn = GEN ** 3116
+    o = HeapBuf(jn)
+    done = match(log(sg), range(0, 16), lambda s: bs_realign_g(tab, src * cg, o, jn, GEN ** 164, s, 19))
+    return o
+
+
 def bs_take(tab, src, x, ln, rho):
     # The bytes [x - rho, x + L) of the cells src as cells from byte x - rho (ln = g^L, L >= 1, rho < 16 the bytes of
     # the partial cell of a stream they go to): o, its count g^J, and g^(e - 1), e the bytes of the range its last
@@ -575,6 +768,32 @@ def bs_take(tab, src, x, ln, rho):
     o = HeapBuf(jn)
     done = match(log(sg), range(0, 16), lambda s: bs_realign(tab, src * cg, o, jn, s))
     return o, jn, em
+
+
+def bs_copy16(dst, src, n):
+    # dst[j] = src[j] for g^j < n, N = 16 Q + R cells: Q iterations of 16 (the loop's frame and counter paid once
+    # for 16 cells), then R single cells.
+    dq = StackBuf(1)
+    hint_decompose_digits_exponent(dq, n, 20, 1, 16, 4)
+    qg = dq[0]
+    dr = StackBuf(1)
+    hint_decompose_digits_exponent(dr, n, 20, 1, 4, 0)
+    rg = dr[0]
+    assert log(qg) < 65536
+    assert log(rg) < 16
+    base = bs_p16(qg)
+    assert base * rg == n
+    for xi in mul_range(1, qg):
+        x16 = bs_p16(xi)
+        sb = src * x16
+        db = dst * x16
+        for u in unroll(0, 16):
+            db[GEN ** u] = sb[GEN ** u]
+    sr = src * base
+    dt = dst * base
+    for jg in mul_range(1, rg):
+        dt[jg] = sr[jg]
+    return 1
 
 
 def bs_feed(tab, st, o, jn, em, ln, rho):
@@ -628,8 +847,7 @@ def bs_feed(tab, st, o, jn, em, ln, rho):
         ar[1] = bs_merge(tab, pbc, bs_merge(tab, o[1], 0, em * GEN), rho)
     else:
         ar[1] = bs_merge(tab, pbc, o[1], rho)
-        for jg in mul_range(GEN, jm):
-            ar[jg] = o[jg]
+        bs_copy16(ar * GEN, o * GEN, jm / GEN)
         ar[jm] = bs_merge(tab, o[jm], 0, em * GEN)
     az = ar * jn
     zg = bs_p4(nb1) / (rc * jn)
@@ -745,7 +963,7 @@ def bs_absorb(tab, st, src, x, ln):
     hint_decompose_digits_exponent(dr, r, 7, 1, 4, 0)
     rho = dr[0]
     assert log(rho) < 16
-    o, jn, em = bs_take(tab, src, x, ln, rho)
+    o, jn, em = bs_take_ro(tab, src, x, ln, rho)
     ns = bs_feed(tab, st, o, jn, em, ln, rho)
     return ns
 
@@ -1431,7 +1649,7 @@ def bs_sig(tab, src, kb, x, k: Const, m: Const):
     # very cells the address's stream hashes, into the cells the check writes the signature it verifies to, under the
     # key at kb cell k over the message at kb cell m.
     stab = sx_tables()
-    o, jn, em = bs_take(tab, src, x, GEN ** 49856, 1)
+    o = bs_take_sig(tab, src, x)
     sx_verify(stab, kb[GEN ** k], kb[GEN ** (k + 1)], kb[GEN ** (k + 2)], kb[GEN ** (k + 3)], kb[GEN ** m], kb[GEN ** (m + 1)], o / GEN)
     return
 
@@ -1448,7 +1666,7 @@ def bs_rqsig(tab, src, kb, sg, op):
     # SIG A at sg verified in place under the payer's AK over the whole operation at op (213 bytes, 14 cells, the last
     # cut after its 5 bytes): X = R || PK.seed || PK.root || operation, five blocks, its last 53 bytes long.
     stab = sx_tables()
-    o, jn, em = bs_take(tab, src, sg, GEN ** 49856, 1)
+    o = bs_take_sig(tab, src, sg)
     m, mn, me = bs_take(tab, src, op, GEN ** 213, 1)
     xc = HeapBuf(20)
     for i in unroll(0, 13):
@@ -1855,7 +2073,7 @@ def bs_segment():
     s3c = HeapBuf(BS_SW)
     io = StackBuf(2)
     oo = StackBuf(2)
-    tab = bs_table()
+    tab = bs_tables5()
     kb = bs_consts(tab)
     for cg in mul_range(1, nch):
         g2 = cg * cg
