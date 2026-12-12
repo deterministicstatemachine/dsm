@@ -398,5 +398,5 @@ fn the_vector_credits_acceptance_part_holds() {
     let part = vault_step::econ_program::credit_part(&c).expect("the acceptance part holds");
     assert_eq!(c.keys.syncs.len(), 2, "two ESTABLISH steps taken in");
     assert!(c.keys.open_a.is_some() && c.keys.open_b.is_some(), "each predecessor is an ESTABLISH step, opened");
-    assert_eq!(part.digest, c.keys.stated(&c.witness.source.peer_devid, &c.device), "what the program states");
+    assert_eq!(part.digest, c.keys.stated(&vault_step::econ_program::payer_carry(&c), &c.device), "what the program states");
 }

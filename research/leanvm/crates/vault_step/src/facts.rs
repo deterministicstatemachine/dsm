@@ -11,6 +11,7 @@ pub const TAG_AUTHORITY: &[u8] = b"DSM/economic-proof/fact/authority/v1";
 pub const TAG_SUCCESSOR: &[u8] = b"DSM/economic-proof/fact/successor/v1";
 pub const TAG_FAUCET_SUCCESSOR: &[u8] = b"DSM/economic-proof/fact/faucet-successor/v1";
 pub const TAG_RELEASE_FACT: &[u8] = b"DSM/economic-proof/fact/reserve-release/v1";
+pub const TAG_CREDIT_SUCCESSOR: &[u8] = b"DSM/economic-proof/fact/credit-successor/v1";
 pub const TAG_NETWORK: &[u8] = b"DSM/economic-proof/network/v1";
 /// The network the merge is built for (Core's vectors'): an authority fact names it by `network(NETWORK)`.
 pub const NETWORK: &[u8] = b"dsm-testnet";
@@ -70,6 +71,13 @@ pub fn authority(
 /// of digest `od` and cleared digest `cleared`. The evidence names no genesis or device: the step's own fields do.
 pub fn successor(addr: &D32, c: &D32, od: &D32, cleared: &D32) -> D32 {
     b3(&[&h(TAG_SUCCESSOR, &[]), addr, c, od, cleared])
+}
+
+/// Research build: a credit's successor evidence at `addr` carries the relationship commitment `c` its fields hash to,
+/// over the embedded parent `parent` (the pair the acceptance's countersign names is `(parent, c)`), and an operation of
+/// digest `od` and cleared digest `cleared` (the payer's transfer, the one the credit's write set is of).
+pub fn credit_successor(addr: &D32, c: &D32, od: &D32, cleared: &D32, parent: &D32) -> D32 {
+    b3(&[&h(TAG_CREDIT_SUCCESSOR, &[]), addr, c, od, cleared, parent])
 }
 
 /// Research build: the successor evidence at `addr` carries the relationship commitment `c` its fields hash to, and

@@ -324,12 +324,20 @@ pub struct CreditInputs<'a> {
     pub payer_root_prev: D32,
     /// The acceptance's part: the steps taken in first, the EK openings and appends (`credit_facts`).
     pub keys: crate::credit_facts::CreditKeys,
+    /// The register's authority, as its authority evidence proves it (what the merge's authority fact names).
+    pub authority: crate::econ::Authority,
 }
 
 /// The credit's acceptance part, as the step proves it.
 pub fn credit_part(c: &CreditInputs<'_>) -> Result<crate::credit_facts::CreditPart, crate::econ::Refused> {
     let s = &c.payer.successor;
-    c.keys.part(&c.witness.source.peer_devid, &c.device, &s.cleared_operation_digest, &s.c_dsm_plus, &c.c_dsm_plus)
+    c.keys.part(&payer_carry(c), &c.device, &s.cleared_operation_digest, &s.c_dsm_plus, &c.c_dsm_plus)
+}
+
+/// The payer's register at its debit, as the credit's source names it.
+pub fn payer_carry(c: &CreditInputs<'_>) -> crate::credit_facts::PayerCarry {
+    let src = &c.witness.source;
+    crate::credit_facts::PayerCarry { genesis: src.peer_genesis, device: src.peer_devid, position: src.peer_position }
 }
 
 /// The device's signing digest for its successor (`substrate_sign_digest`).
@@ -361,7 +369,7 @@ pub fn credit_statement(c: &CreditInputs<'_>) -> D32 {
             &s.c_dsm_plus,
             &c.acceptance_addr,
             &c.amount.to_be_bytes(),
-            &c.keys.stated(&c.witness.source.peer_devid, &c.device),
+            &c.keys.stated(&payer_carry(c), &c.device),
         ],
     )
 }
@@ -649,5 +657,6 @@ pub fn credit_vector_inputs<'a>(f: &BTreeMap<&str, &'a [u8]>, payer: &'a DebitSt
         payer_position_prev: 1,
         payer_root_prev: vector_d32(f, "a_root_1")?,
         keys,
+        authority: b_authority,
     })
 }

@@ -1515,7 +1515,7 @@ def es_credit(out):
 
     # ---- the acceptance part: the steps taken in, each EK predecessor, the two new steps, the owed facts ----
     ek = es_keys(out)
-    ka0, ka1, ke0, ke1 = es_credit_keys(ek[0], ek[1], nib, bt, pd0, pd1, pdp, pdd, dv0, dv1, dvp, dvd, ac0, ac1, t40, t41, t50, t51, cp0, cp1, cpp)
+    ka0, ka1, ke0, ke1 = es_credit_keys(ek[0], ek[1], nib, bt, pg0, pg1, qa, pd0, pd1, pdp, pdd, dv0, dv1, dvp, dvd, ac0, ac1, t40, t41, t50, t51, cp0, cp1, cpp)
     kap, kad = value_nibbles(ka0, ka1, nib)
 
     # ---- the statement ----
@@ -1828,12 +1828,13 @@ def ek_order(r1, r2):
     return
 
 
-def es_credit_keys(ek0, ek1, nib, bt, pd0, pd1, pdp, pdd, dv0, dv1, dvp, dvd, ac0, ac1, t40, t41, t50, t51, cp0, cp1, cpp):
+def es_credit_keys(ek0, ek1, nib, bt, pg0, pg1, qa, pd0, pd1, pdp, pdd, dv0, dv1, dvp, dvd, ac0, ac1, t40, t41, t50, t51, cp0, cp1, cpp):
     # The credit's acceptance part (credit_facts::CreditKeys::part). From the acceptance fact's values (hinted, owed
     # as the acceptance fact) and the register's keys before (ek): the steps taken in first, each owed as a sync
     # fact; each side's EK predecessor (its AK at the relationship's first step, else opened); the two new steps
     # appended; the five signature facts. Returns the digest the statement names (over the owed list it starts, the
-    # payer's keys, both AKs and B's successor's embedded parent) and the keys after.
+    # payer's keys, both AKs, B's successor's embedded parent, and the payer's genesis, device and position, which
+    # name its carry) and the keys after.
     v = HeapBuf(44)
     rm = HeapBuf(152)
     eb = HeapBuf(34)
@@ -1843,7 +1844,8 @@ def es_credit_keys(ek0, ek1, nib, bt, pd0, pd1, pdp, pdd, dv0, dv1, dvp, dvd, ac
     fa = HeapBuf(50)
     tm = HeapBuf(178)
     bm = HeapBuf(246)
-    kp = HeapBuf(14)
+    kp = HeapBuf(20)
+    qb = HeapBuf(32)
     hint_witness(v[0:44], "ek_vals")
     ak_a = v
     ak_b = v * GEN ** 4
@@ -1983,7 +1985,16 @@ def es_credit_keys(ek0, ek1, nib, bt, pd0, pd1, pdp, pdd, dv0, dv1, dvp, dvd, ac
         kp[GEN ** (8 + i)] = ak_b[GEN ** i]
     kp[GEN ** 12] = bpar[1]
     kp[GEN ** 13] = bpar[GEN]
-    k0, k1 = ek_hcells(kp, 14)
+    kp[GEN ** 14] = pg0
+    kp[GEN ** 15] = pg1
+    kp[GEN ** 16] = pd0
+    kp[GEN ** 17] = pd1
+    put_u64_be(qb, 0, qa, nib)
+    for i in unroll(16, 32):
+        qb[GEN ** i] = 0
+    kp[GEN ** 18] = es_cell(qb)
+    kp[GEN ** 19] = 0
+    k0, k1 = ek_hcells(kp, 20)
     return k0, k1, e0, e1
 
 

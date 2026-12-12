@@ -345,8 +345,8 @@ pub struct CreditKeys {
 }
 
 /// The credit's acceptance part: the owed list it starts (sync facts, the acceptance fact, five signature facts),
-/// the keys after, and the digest the step's statement names, over the list, the payer's keys, both AKs and B's
-/// successor's embedded parent.
+/// the keys after, and the digest the step's statement names, over the list, the payer's keys, both AKs, B's
+/// successor's embedded parent and the payer's genesis, device and position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CreditPart {
     pub list: D32,
@@ -367,13 +367,16 @@ impl CreditKeys {
         (facts, e)
     }
 
-    fn digest(&self, list: &D32) -> D32 {
-        b3(&[list, &self.payer, &self.ak_a, &self.ak_b, &self.fact.b_parent])
+    fn digest(&self, list: &D32, payer: &PayerCarry) -> D32 {
+        let mut q = [0u8; 32];
+        q[..8].copy_from_slice(&payer.position.to_be_bytes());
+        b3(&[list, &self.payer, &self.ak_a, &self.ak_b, &self.fact.b_parent, &payer.genesis, &payer.device, &q])
     }
 
     /// The step's part of Core's check (`obligations`) after the syncs, from the payer's device, the register's
     /// device, the payer's cleared operation and successor tip, and the register's own successor's C.
-    pub fn part(&self, payer_device: &D32, device: &D32, cleared: &D32, payer_child: &D32, own_c: &D32) -> Checked<CreditPart> {
+    pub fn part(&self, payer: &PayerCarry, device: &D32, cleared: &D32, payer_child: &D32, own_c: &D32) -> Checked<CreditPart> {
+        let payer_device = &payer.device;
         let (mut facts, e) = self.sync_facts(payer_device, device);
         let state = KeyState { own: &e, own_count: self.count, payer: &self.payer };
         let ob = obligations(
@@ -391,16 +394,24 @@ impl CreditKeys {
         facts.push(self.fact.digest());
         facts.extend(ob.signatures);
         let list = crate::facts::list(&facts);
-        Ok(CreditPart { list, keys_after: ob.keys_after, digest: self.digest(&list) })
+        Ok(CreditPart { list, keys_after: ob.keys_after, digest: self.digest(&list, payer) })
     }
 
     /// What the step states of these values, checked or not (what a run over them would state if it held): the
     /// digest over the owed list. A harness's lies are refused by the program, not here.
-    pub fn stated(&self, payer_device: &D32, device: &D32) -> D32 {
-        let (mut facts, _) = self.sync_facts(payer_device, device);
+    pub fn stated(&self, payer: &PayerCarry, device: &D32) -> D32 {
+        let (mut facts, _) = self.sync_facts(&payer.device, device);
         let key = |o: &Option<Opened>, ak: &[u8; PK_BYTES]| o.as_ref().map_or(*ak, |o| o.key);
         facts.push(self.fact.digest());
         facts.extend(signature_facts(&self.fact, &self.ak_a, &key(&self.open_a, &self.ak_a), &key(&self.open_b, &self.ak_b)));
-        self.digest(&crate::facts::list(&facts))
+        self.digest(&crate::facts::list(&facts), payer)
     }
+}
+
+/// The payer's register at its debit's position: what names the carry the source fact is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PayerCarry {
+    pub genesis: D32,
+    pub device: D32,
+    pub position: u64,
 }

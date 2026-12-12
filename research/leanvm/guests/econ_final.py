@@ -29,6 +29,13 @@ EF_TAG_SIGN = EF_TAG_SIGN_PLACEHOLDER
 # two cells each: the program is built for one network.
 EF_TAG_DEBIT = EF_TAG_DEBIT_PLACEHOLDER
 EF_TAG_FAUCET = EF_TAG_FAUCET_PLACEHOLDER
+# Research build: a credit's statement's tag (32 bytes and its zero byte), a credit's successor fact's and the source
+# fact's kind keys.
+EF_TAG_CREDIT = EF_TAG_CREDIT_PLACEHOLDER
+FX_KCSUCC0 = FX_KCSUCC0_PLACEHOLDER
+FX_KCSUCC1 = FX_KCSUCC1_PLACEHOLDER
+FX_KSRC0 = FX_KSRC0_PLACEHOLDER
+FX_KSRC1 = FX_KSRC1_PLACEHOLDER
 FX_KSUCC0 = FX_KSUCC0_PLACEHOLDER
 FX_KSUCC1 = FX_KSUCC1_PLACEHOLDER
 # Facts (crates/vault_step/src/facts.rs): the empty list's digest and the SPX fact's key, two cells each; a 64-byte
@@ -253,6 +260,13 @@ def ef_carry(tab, step, sd0, sd1, carry):
     oh = HeapBuf(2)
     ov = HeapBuf(16)
     au = HeapBuf(12)
+    crm = HeapBuf(600)
+    crv = HeapBuf(10)
+    kpv = HeapBuf(20)
+    aav = HeapBuf(16)
+    fpa = HeapBuf(28)
+    fso = HeapBuf(16)
+    fcs = HeapBuf(12)
     # The step it merges: a step, never a carry.
     assert step[GEN ** 0] == 2
 
@@ -348,6 +362,9 @@ def ef_carry(tab, step, sd0, sd1, carry):
     assert ov[GEN ** 9] == step[GEN ** 19]
     kind = hint_witness("ef_kind")
     assert kind * kind == kind
+    credit = hint_witness("ef_credit")
+    assert credit * credit == credit
+    assert credit * kind == 0
     # The claim's key, as cells; the authority's root key, delegated key and the two signing digests, hinted (au)
     # and bound by the authority fact.
     hint_witness(au[0:12], "ef_authority")
@@ -494,64 +511,169 @@ def ef_carry(tab, step, sd0, sd1, carry):
             oh[1] = a0
             oh[GEN] = a1
     else:
-        for k in unroll(0, 32):
-            om[GEN ** k] = EF_TAG_DEBIT[k]
-        fo_put32(tab, om, 32, step[GEN ** 4], step[GEN ** 5])
-        fo_put32(tab, om, 64, step[GEN ** 6], step[GEN ** 7])
-        ef_copy(om, 96, cm, 71, 8)
-        fo_put32(tab, om, 104, step[GEN ** 8], step[GEN ** 9])
-        fo_put32(tab, om, 136, step[GEN ** 10], step[GEN ** 11])
-        fo_put32(tab, om, 168, step[GEN ** 22], step[GEN ** 23])
-        fo_put32(tab, om, 200, step[GEN ** 16], step[GEN ** 17])
-        fo_put32(tab, om, 232, ov[GEN ** 10], ov[GEN ** 11])
-        fo_put32(tab, om, 264, ov[1], ov[GEN])
-        fo_put32(tab, om, 296, ov[GEN ** 2], ov[GEN ** 3])
-        fo_put32(tab, om, 328, ov[GEN ** 4], ov[GEN ** 5])
-        fo_put32(tab, om, 360, step[GEN ** 24], step[GEN ** 25])
-        fo_put32(tab, om, 392, ov[GEN ** 6], ov[GEN ** 7])
-        fo_put32(tab, om, 424, step[GEN ** 18], step[GEN ** 19])
-        fo_put32(tab, om, 456, ov[GEN ** 12], ov[GEN ** 13])
-        fo_put32(tab, om, 488, ov[GEN ** 14], ov[GEN ** 15])
-        amt = hint_witness("ef_amount")
-        fo_put_bytes(tab, om, 520, amt, 8)
-        st0, st1 = fo_hash(om, 528)
-        assert st0 == step[GEN ** 32]
-        assert st1 == step[GEN ** 33]
-        # F_succ: the evidence at the successor address carries C, the step's operation digest and its cleared
-        # digest.
-        fub[1] = FX_KSUCC0
-        fub[GEN] = FX_KSUCC1
-        fub[GEN ** 2] = ov[GEN ** 4]
-        fub[GEN ** 3] = ov[GEN ** 5]
-        fub[GEN ** 4] = ov[1]
-        fub[GEN ** 5] = ov[GEN]
-        fub[GEN ** 6] = step[GEN ** 16]
-        fub[GEN ** 7] = step[GEN ** 17]
-        fub[GEN ** 8] = ov[GEN ** 10]
-        fub[GEN ** 9] = ov[GEN ** 11]
-        fub[GEN ** 10] = 0
-        fub[GEN ** 11] = 0
-        f5 = ef_chunk(fub, 0, GEN ** 3, 32, 10)
-        # A transfer's own facts in the order its facts proofs make them: F_succ, then the device's two signatures.
-        # A facts node lists its child's facts before its own, so the successor's fact, the costly one, is proven
-        # first, alone, and each signature in a node of its own that takes the list before it.
-        if inh == 1:
-            assert fa[0] == step[GEN ** 20]
-            assert fa[1] == step[GEN ** 21]
-            b0, b1 = fx_append(FX_L0_0, FX_L0_1, f5[0], f5[1])
-            b0, b1 = fx_append(b0, b1, f3[0], f3[1])
-            b0, b1 = fx_append(b0, b1, f4[0], f4[1])
-            oh[1] = b0
-            oh[GEN] = b1
+        if credit == 1:
+            # A credit's statement (es_credit): the common fields, then the payer's terms, cleared digest and C, the
+            # acceptance evidence's address, the amount and the acceptance part, hinted and bound by the hash.
+            hint_witness(crv[0:10], "ef_credit_owed")
+            for k in unroll(0, 33):
+                crm[GEN ** k] = EF_TAG_CREDIT[k]
+            fo_put32(tab, crm, 33, step[GEN ** 4], step[GEN ** 5])
+            fo_put32(tab, crm, 65, step[GEN ** 6], step[GEN ** 7])
+            ef_copy(crm, 97, cm, 71, 8)
+            fo_put32(tab, crm, 105, step[GEN ** 8], step[GEN ** 9])
+            fo_put32(tab, crm, 137, step[GEN ** 10], step[GEN ** 11])
+            fo_put32(tab, crm, 169, step[GEN ** 22], step[GEN ** 23])
+            fo_put32(tab, crm, 201, step[GEN ** 16], step[GEN ** 17])
+            fo_put32(tab, crm, 233, ov[1], ov[GEN])
+            fo_put32(tab, crm, 265, ov[GEN ** 2], ov[GEN ** 3])
+            fo_put32(tab, crm, 297, ov[GEN ** 4], ov[GEN ** 5])
+            fo_put32(tab, crm, 329, step[GEN ** 24], step[GEN ** 25])
+            fo_put32(tab, crm, 361, ov[GEN ** 6], ov[GEN ** 7])
+            fo_put32(tab, crm, 393, step[GEN ** 18], step[GEN ** 19])
+            for f in unroll(0, 4):
+                fo_put32(tab, crm, 425 + 32 * f, crv[GEN ** (2 * f)], crv[GEN ** (2 * f + 1)])
+            amt = hint_witness("ef_amount")
+            fo_put_bytes(tab, crm, 553, amt, 8)
+            fo_put32(tab, crm, 561, crv[GEN ** 8], crv[GEN ** 9])
+            cs0, cs1 = fo_hash(crm, 593)
+            assert cs0 == step[GEN ** 32]
+            assert cs1 == step[GEN ** 33]
+            # The acceptance part, opened: the owed list the step started, the payer's keys, both AKs, B's
+            # successor's embedded parent, the payer's genesis, device and position. B's AK is the claim's key, the
+            # key this register's authority fact proves.
+            hint_witness(kpv[0:20], "ef_credit_part")
+            kh = ef_chunk(kpv, 0, GEN ** 5, 64, 10)
+            assert kh[0] == crv[GEN ** 8]
+            assert kh[1] == crv[GEN ** 9]
+            for k in unroll(0, 4):
+                assert kpv[GEN ** (8 + k)] == ky[k]
+            # The payer's authority fact, for its AK (the payer's carry names it, cells 24-25).
+            hint_witness(aav[0:16], "ef_payer_authority")
+            fpa[1] = FX_KAUTH0
+            fpa[GEN] = FX_KAUTH1
+            fpa[GEN ** 2] = aav[1]
+            fpa[GEN ** 3] = aav[GEN]
+            for i in unroll(0, 4):
+                fpa[GEN ** (4 + i)] = kpv[GEN ** (14 + i)]
+            fpa[GEN ** 8] = aav[GEN ** 2]
+            fpa[GEN ** 9] = aav[GEN ** 3]
+            fpa[GEN ** 10] = FX_NET0
+            fpa[GEN ** 11] = FX_NET1
+            for i in unroll(0, 4):
+                fpa[GEN ** (12 + i)] = kpv[GEN ** (4 + i)]
+            for i in unroll(0, 12):
+                fpa[GEN ** (16 + i)] = aav[GEN ** (4 + i)]
+            pa = ef_chunk(fpa, 0, GEN ** 7, 64, 10)
+            # F_src: the payer's carry at its debit, owing nothing, on this network, holding these terms, this
+            # authority fact and these keys.
+            fso[1] = FX_KSRC0
+            fso[GEN] = FX_KSRC1
+            fso[GEN ** 2] = step[GEN ** 2]
+            fso[GEN ** 3] = step[GEN ** 3]
+            for i in unroll(0, 6):
+                fso[GEN ** (4 + i)] = kpv[GEN ** (14 + i)]
+            fso[GEN ** 10] = crv[1]
+            fso[GEN ** 11] = crv[GEN]
+            fso[GEN ** 12] = pa[0]
+            fso[GEN ** 13] = pa[1]
+            fso[GEN ** 14] = kpv[GEN ** 2]
+            fso[GEN ** 15] = kpv[GEN ** 3]
+            fsr_ = ef_chunk(fso, 0, GEN ** 4, 64, 10)
+            # F_succ of a credit: the evidence at the successor address carries C over B's embedded parent, the
+            # step's operation digest and the payer's cleared digest.
+            fcs[1] = FX_KCSUCC0
+            fcs[GEN] = FX_KCSUCC1
+            fcs[GEN ** 2] = ov[GEN ** 4]
+            fcs[GEN ** 3] = ov[GEN ** 5]
+            fcs[GEN ** 4] = ov[1]
+            fcs[GEN ** 5] = ov[GEN]
+            fcs[GEN ** 6] = step[GEN ** 16]
+            fcs[GEN ** 7] = step[GEN ** 17]
+            fcs[GEN ** 8] = crv[GEN ** 2]
+            fcs[GEN ** 9] = crv[GEN ** 3]
+            fcs[GEN ** 10] = kpv[GEN ** 12]
+            fcs[GEN ** 11] = kpv[GEN ** 13]
+            fc = ef_chunk(fcs, 0, GEN ** 3, 64, 10)
+            # After the list the step started: the authority's facts unless inherited, F_succ, the device's two
+            # signatures, F_src.
+            if inh == 1:
+                assert fa[0] == step[GEN ** 20]
+                assert fa[1] == step[GEN ** 21]
+                b0, b1 = fx_append(kpv[1], kpv[GEN], fc[0], fc[1])
+                b0, b1 = fx_append(b0, b1, f3[0], f3[1])
+                b0, b1 = fx_append(b0, b1, f4[0], f4[1])
+                b0, b1 = fx_append(b0, b1, fsr_[0], fsr_[1])
+                oh[1] = b0
+                oh[GEN] = b1
+            else:
+                a0, a1 = fx_append(kpv[1], kpv[GEN], fa[0], fa[1])
+                a0, a1 = fx_append(a0, a1, f1[0], f1[1])
+                a0, a1 = fx_append(a0, a1, f2[0], f2[1])
+                a0, a1 = fx_append(a0, a1, fc[0], fc[1])
+                a0, a1 = fx_append(a0, a1, f3[0], f3[1])
+                a0, a1 = fx_append(a0, a1, f4[0], f4[1])
+                a0, a1 = fx_append(a0, a1, fsr_[0], fsr_[1])
+                oh[1] = a0
+                oh[GEN] = a1
         else:
-            a0, a1 = fx_append(FX_L0_0, FX_L0_1, fa[0], fa[1])
-            a0, a1 = fx_append(a0, a1, f1[0], f1[1])
-            a0, a1 = fx_append(a0, a1, f2[0], f2[1])
-            a0, a1 = fx_append(a0, a1, f5[0], f5[1])
-            a0, a1 = fx_append(a0, a1, f3[0], f3[1])
-            a0, a1 = fx_append(a0, a1, f4[0], f4[1])
-            oh[1] = a0
-            oh[GEN] = a1
+            for k in unroll(0, 32):
+                om[GEN ** k] = EF_TAG_DEBIT[k]
+            fo_put32(tab, om, 32, step[GEN ** 4], step[GEN ** 5])
+            fo_put32(tab, om, 64, step[GEN ** 6], step[GEN ** 7])
+            ef_copy(om, 96, cm, 71, 8)
+            fo_put32(tab, om, 104, step[GEN ** 8], step[GEN ** 9])
+            fo_put32(tab, om, 136, step[GEN ** 10], step[GEN ** 11])
+            fo_put32(tab, om, 168, step[GEN ** 22], step[GEN ** 23])
+            fo_put32(tab, om, 200, step[GEN ** 16], step[GEN ** 17])
+            fo_put32(tab, om, 232, ov[GEN ** 10], ov[GEN ** 11])
+            fo_put32(tab, om, 264, ov[1], ov[GEN])
+            fo_put32(tab, om, 296, ov[GEN ** 2], ov[GEN ** 3])
+            fo_put32(tab, om, 328, ov[GEN ** 4], ov[GEN ** 5])
+            fo_put32(tab, om, 360, step[GEN ** 24], step[GEN ** 25])
+            fo_put32(tab, om, 392, ov[GEN ** 6], ov[GEN ** 7])
+            fo_put32(tab, om, 424, step[GEN ** 18], step[GEN ** 19])
+            fo_put32(tab, om, 456, ov[GEN ** 12], ov[GEN ** 13])
+            fo_put32(tab, om, 488, ov[GEN ** 14], ov[GEN ** 15])
+            amt = hint_witness("ef_amount")
+            fo_put_bytes(tab, om, 520, amt, 8)
+            st0, st1 = fo_hash(om, 528)
+            assert st0 == step[GEN ** 32]
+            assert st1 == step[GEN ** 33]
+            # F_succ: the evidence at the successor address carries C, the step's operation digest and its cleared
+            # digest.
+            fub[1] = FX_KSUCC0
+            fub[GEN] = FX_KSUCC1
+            fub[GEN ** 2] = ov[GEN ** 4]
+            fub[GEN ** 3] = ov[GEN ** 5]
+            fub[GEN ** 4] = ov[1]
+            fub[GEN ** 5] = ov[GEN]
+            fub[GEN ** 6] = step[GEN ** 16]
+            fub[GEN ** 7] = step[GEN ** 17]
+            fub[GEN ** 8] = ov[GEN ** 10]
+            fub[GEN ** 9] = ov[GEN ** 11]
+            fub[GEN ** 10] = 0
+            fub[GEN ** 11] = 0
+            f5 = ef_chunk(fub, 0, GEN ** 3, 32, 10)
+            # A transfer's own facts in the order its facts proofs make them: F_succ, then the device's two signatures.
+            # A facts node lists its child's facts before its own, so the successor's fact, the costly one, is proven
+            # first, alone, and each signature in a node of its own that takes the list before it.
+            if inh == 1:
+                assert fa[0] == step[GEN ** 20]
+                assert fa[1] == step[GEN ** 21]
+                b0, b1 = fx_append(FX_L0_0, FX_L0_1, f5[0], f5[1])
+                b0, b1 = fx_append(b0, b1, f3[0], f3[1])
+                b0, b1 = fx_append(b0, b1, f4[0], f4[1])
+                oh[1] = b0
+                oh[GEN] = b1
+            else:
+                a0, a1 = fx_append(FX_L0_0, FX_L0_1, fa[0], fa[1])
+                a0, a1 = fx_append(a0, a1, f1[0], f1[1])
+                a0, a1 = fx_append(a0, a1, f2[0], f2[1])
+                a0, a1 = fx_append(a0, a1, f5[0], f5[1])
+                a0, a1 = fx_append(a0, a1, f3[0], f3[1])
+                a0, a1 = fx_append(a0, a1, f4[0], f4[1])
+                oh[1] = a0
+                oh[GEN] = a1
     ow0 = oh[1]
     ow1 = oh[GEN]
 
