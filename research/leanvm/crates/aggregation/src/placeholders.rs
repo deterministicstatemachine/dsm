@@ -229,6 +229,9 @@ pub(super) fn placeholder_map(version: GuestVersion, kbc: usize) -> BTreeMap<Str
         for (k, v) in vault_step::bundle_seg_program::own_placeholders() {
             map.entry(k).or_insert(v);
         }
+        for (k, v) in vault_step::bundle_seg_program::ek_sync_placeholders() {
+            map.entry(k).or_insert(v);
+        }
     }
     map
 }

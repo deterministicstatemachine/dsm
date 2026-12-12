@@ -370,6 +370,7 @@ pub fn message_program(len: usize) -> Program {
     let main = format!(
         r#"{defs}
 def main():
+    so = HeapBuf(3118)
     tab = sx_tables()
     pk = StackBuf(4)
     hint_witness(pk, "sx_pk")
@@ -380,7 +381,7 @@ def main():
         xc[GEN ** (6 + k)] = mm[k]
     for k in unroll({mcells}, {xcells} - 6):
         xc[GEN ** (6 + k)] = 0
-    sx_verify_x(tab, pk[0], pk[1], pk[2], pk[3], xc, {nblk}, {last})
+    sx_verify_x(tab, pk[0], pk[1], pk[2], pk[3], xc, so, {nblk}, {last})
     y = StackBuf({ycells})
     for k in unroll(0, 4):
         y[k] = pk[k]
@@ -543,4 +544,30 @@ mod tests {
         assert_eq!(last[1], 160 + 20 * 55 + 10);
         assert!(last.iter().all(|&at| at >= 160 + 20 * 52));
     }
+}
+
+/// A program that checks one signature over a 32-byte message and that the signature cells the check wrote out are
+/// the hinted cells `sx_expect` (3,116 of them): the cells the check verified are the signature's bytes.
+pub fn written_program() -> Program {
+    let functions = "# ======================================================================== spx256f: main";
+    let (defs, _) = SOURCE.split_once(functions).expect("the SPX256f program's main");
+    let main = format!(
+        r#"{defs}
+def main():
+    so = HeapBuf(3118)
+    ex = HeapBuf(3116)
+    tab = sx_tables()
+    pk = StackBuf(4)
+    hint_witness(pk, "sx_pk")
+    m = StackBuf(2)
+    hint_witness(m, "sx_msg")
+    sx_verify(tab, pk[0], pk[1], pk[2], pk[3], m[0], m[1], so)
+    hint_witness(ex[0:3116], "sx_expect")
+    for xk in mul_range(1, GEN ** 3116):
+        assert so[xk * GEN] == ex[xk]
+    return
+"#
+    );
+    let ast = zkdsl_compiler::parse_with_replacements(&main, &placeholders()).expect("the program parses");
+    Program::from(zkdsl_compiler::compile(&ast))
 }

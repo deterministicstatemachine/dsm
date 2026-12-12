@@ -660,3 +660,140 @@ pub fn credit_vector_inputs<'a>(f: &BTreeMap<&str, &'a [u8]>, payer: &'a DebitSt
         authority: b_authority,
     })
 }
+
+// ── A key-sync node's inputs (`guests/ek_sync.py`) ──────────────────────────
+
+/// One EK step taken into a register's keys outside a credit (a relationship's ESTABLISH step): its bytes, its
+/// signer, the signer's AK, the other device of the relationship, the keys before and their count, the predecessor's
+/// opening when the step names a prior (its index, key and siblings), and the siblings of the empty leaf at the count.
+#[derive(Clone, Debug)]
+pub struct SyncInputs {
+    pub bytes: Vec<u8>,
+    pub signer: D32,
+    pub ak: [u8; crate::spx::PK_BYTES],
+    pub counterparty: D32,
+    pub e: D32,
+    pub count: u64,
+    pub opened: Option<(u64, [u8; crate::spx::PK_BYTES], Vec<D32>)>,
+    pub append: Vec<D32>,
+}
+
+impl SyncInputs {
+    /// The sync fact the node states, when the reference takes the step in (`credit_facts::ek_sync_step`).
+    pub fn fact(&self) -> Result<D32, crate::econ::Refused> {
+        use crate::credit_facts::{Keys, Opened, SyncStep, ek_sync_fact, ek_sync_step};
+        let opened = self.opened.as_ref().map(|(index, key, siblings)| Opened {
+            keys: Keys::Own,
+            count: self.count,
+            index: *index,
+            key: *key,
+            siblings: siblings.clone(),
+        });
+        let step = SyncStep { bytes: &self.bytes, signer: self.signer, ak: self.ak, opened, append: self.append.clone() };
+        let after = ek_sync_step(&self.e, self.count, &self.counterparty, &step)?;
+        let addr = crate::ek::step_addr(&self.bytes);
+        Ok(ek_sync_fact(&self.signer, &self.ak, &self.counterparty, &addr, &self.e, &after))
+    }
+
+    /// The node's hint streams, in the order `ek_take` pops them. The step must decode (its key, h_n and prior are
+    /// read from it); the certificate is hinted as it is, so one that does not verify fails the run.
+    pub fn hints(&self) -> Result<Witness, crate::econ::Refused> {
+        let st = crate::ek::step(&self.bytes)?;
+        let key_cells = |k: &[u8; crate::spx::PK_BYTES]| -> Vec<F128> {
+            [cells(&<D32>::try_from(&k[..32]).expect("32")), cells(&<D32>::try_from(&k[32..]).expect("32"))].concat()
+        };
+        let mut streams: BTreeMap<String, Vec<Vec<F128>>> = BTreeMap::new();
+        let mut put = |name: &str, v: Vec<F128>| streams.entry(name.to_string()).or_default().push(v);
+        let bit = |b: bool| vec![F128::from(u128::from(b))];
+        let mut vals = Vec::new();
+        vals.extend(cells(&self.signer));
+        vals.extend(cells(&self.counterparty));
+        vals.extend(key_cells(&self.ak));
+        vals.extend(cells(&self.e));
+        vals.extend(key_cells(&st.ek_pk));
+        vals.extend(cells(&st.h_n));
+        vals.extend(cells(&st.prior.unwrap_or_default()));
+        put("ekt_vals", vals);
+        put("ekt_has", bit(st.prior.is_some()));
+        let lower = self.signer < self.counterparty;
+        put("ekt_lo", bit(lower));
+        let (lo, hi) = if lower { (&self.signer, &self.counterparty) } else { (&self.counterparty, &self.signer) };
+        put("ek_meet", meet(lo, hi));
+        let prev = match &self.opened {
+            Some((index, key, siblings)) => {
+                put("ek_where", bit(false));
+                put("ek_key", key_cells(key));
+                put("ek_bits", bits32(*index));
+                put("ek_bits", bits32(self.count));
+                put("ek_sib", siblings.iter().flat_map(cells).collect());
+                *key
+            }
+            None => self.ak,
+        };
+        let m = crate::ek::cert_hash(&st.ek_pk, &st.h_n);
+        let (sx, _) = crate::spx::hints(&prev, &m, st.cert);
+        for (name, entries) in sx {
+            if name == "sx_pk" || name == "sx_msg" {
+                continue;
+            }
+            for e in entries {
+                put(&name, e);
+            }
+        }
+        put("ek_bits", bits32(self.count));
+        put("ekt_sib", self.append.iter().flat_map(cells).collect());
+        Ok(streams.into_iter().collect())
+    }
+}
+
+/// The credit vector's ESTABLISH steps as key-sync inputs, in the order its credit takes them in (the payer's, then
+/// the payee's), each from the keys the one before left.
+pub fn credit_vector_syncs(
+    f: &BTreeMap<&str, &[u8]>,
+    payer_device: &D32,
+    payer_ak: &[u8; crate::spx::PK_BYTES],
+    device: &D32,
+    ak: &[u8; crate::spx::PK_BYTES],
+) -> Result<Vec<SyncInputs>, crate::econ::Refused> {
+    const WHAT: &str = "the vector's EK steps do not stand on its AKs";
+    let rel = crate::ek::relationship(payer_device, device);
+    let n = f.get("objects").and_then(|b| <[u8; 8]>::try_from(*b).ok()).map(u64::from_be_bytes).ok_or(crate::econ::Refused(WHAT))?;
+    let mut steps = Vec::new();
+    for i in 0..n {
+        if f.get(format!("obj{i}_ns").as_str()) == Some(&&b"DSM/ek-cert-step/v1"[..]) {
+            let bytes = f.get(format!("obj{i}_bytes").as_str()).copied().ok_or(crate::econ::Refused(WHAT))?;
+            let s = crate::ek::step(bytes)?;
+            let payer = crate::spx::verifies(payer_ak, &crate::ek::cert_hash(&s.ek_pk, &s.h_n), s.cert);
+            if !payer && !crate::spx::verifies(ak, &crate::ek::cert_hash(&s.ek_pk, &s.h_n), s.cert) {
+                return Err(crate::econ::Refused(WHAT));
+            }
+            steps.push((payer, bytes));
+        }
+    }
+    steps.sort_by_key(|(payer, _)| !*payer);
+    let mut tree = crate::ek::KeyTree::default();
+    let mut out = Vec::new();
+    for (payer, bytes) in steps {
+        let s = crate::ek::step(bytes)?;
+        let (signer, signer_ak, counterparty) = if payer { (payer_device, payer_ak, device) } else { (device, ak, payer_device) };
+        let opened = match s.prior {
+            None => None,
+            Some(p) => {
+                let (index, key) = tree.find(signer, &rel, &p).ok_or(crate::econ::Refused(WHAT))?;
+                Some((index, key, tree.siblings(index)))
+            }
+        };
+        out.push(SyncInputs {
+            bytes: bytes.to_vec(),
+            signer: *signer,
+            ak: *signer_ak,
+            counterparty: *counterparty,
+            e: tree.commitment(),
+            count: tree.count(),
+            opened,
+            append: tree.siblings(tree.count()),
+        });
+        tree.append(signer, &rel, &s.addr, &s.ek_pk);
+    }
+    Ok(out)
+}

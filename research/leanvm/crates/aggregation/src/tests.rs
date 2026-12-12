@@ -2280,3 +2280,125 @@ fn the_acceptance_bundle_in_segments_states_its_fact() {
         assert_eq!(work(std::slice::from_ref(part), EconomicWork::Facts(&none)).err(), Some(AggregateError::ProvingFailed), "a part as the whole");
     }
 }
+
+/// The key-sync node takes each of Core's ESTABLISH steps (A's, then B's, each its relationship's first, under its
+/// AK) into the keys once and states the reference's sync fact; then a later step, signed by the first step's EK and
+/// naming it as its prior, opened in the keys. What the reference refuses the node does not prove.
+#[test]
+fn the_key_sync_node_takes_each_step_in_once() {
+    use vault_step::econ_program::SyncInputs;
+    StableProver::init();
+    let f = vault_step::econ::vector_fields(ECONOMIC_CREDIT_VECTOR).expect("the credit vector");
+    let a = vault_step::econ_program::credit_vector_payer(&f).expect("A's debit at 2");
+    let payer = vault_step::econ::debit_step_unsigned(&a).expect("A's debit");
+    let c = vault_step::econ_program::credit_vector_inputs(&f, &payer).expect("B's credit at 1");
+    let (pd, dv) = (c.witness.source.peer_devid, c.device);
+    let syncs = vault_step::econ_program::credit_vector_syncs(&f, &pd, &c.keys.ak_a, &dv, &c.keys.ak_b).expect("the steps");
+    assert_eq!(syncs.len(), 2);
+    let prove = |what: &str, s: &SyncInputs| {
+        let t = std::time::Instant::now();
+        let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Sync(s));
+        let ms = t.elapsed().as_millis();
+        out.map(|(claims, proof, stats)| {
+            let t = std::time::Instant::now();
+            assert!(proof.verify_economic(&claims), "{what} verifies");
+            eprintln!(
+                "KEY-SYNC {what}: cycles={} prove_ms={ms} verify_ms={:.1} proof={} B",
+                stats.cycles,
+                t.elapsed().as_secs_f64() * 1e3,
+                proof.to_bytes().len()
+            );
+            claims
+        })
+    };
+    let refused = |what: &str, s: &SyncInputs| {
+        assert!(s.fact().is_err(), "{what}: the reference takes it in");
+        assert_eq!(
+            aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Sync(s)).err(),
+            Some(AggregateError::ProvingFailed),
+            "{what}: the node proves it"
+        );
+    };
+    for (i, s) in syncs.iter().enumerate() {
+        let claims = match prove(&format!("ESTABLISH step {i}"), s) {
+            Ok(x) => x,
+            Err(e) => panic!("ESTABLISH step {i}: {e:?}"),
+        };
+        let st = claims.economic.expect("a statement");
+        let fact = s.fact().expect("the reference takes it in");
+        assert_eq!((st.kind, st.network), (EconomicKind::Facts, vault_step::facts::list(&[fact])));
+        // The fact is the credit's: the sync the credit step owes for this step.
+        assert_eq!(c.keys.syncs[i].addr, vault_step::ek::step_addr(&s.bytes));
+        let other_ak = if s.signer == pd { c.keys.ak_b } else { c.keys.ak_a };
+        refused("under the other AK", &SyncInputs { ak: other_ak, ..s.clone() });
+        let mut changed = s.clone();
+        changed.bytes[2000] ^= 1;
+        refused("a changed certificate byte", &changed);
+        let mut last = s.clone();
+        let n = last.bytes.len();
+        last.bytes[n - 1] ^= 1;
+        refused("a changed h_n byte", &last);
+        refused("the siblings of another count", &SyncInputs { append: syncs[1 - i].append.clone(), ..s.clone() });
+        refused("other keys before", &SyncInputs { e: syncs[1 - i].e, count: syncs[1 - i].count, ..s.clone() });
+        // An opening for a first step: the reference refuses the input; the node reads no opening for a step that
+        // names no prior (it checks it under the AK), so the one statement it can reach is this step's own fact
+        // above, never the one asked for here.
+        refused(
+            "an opening for a first step",
+            &SyncInputs { opened: Some((0, s.ak, syncs[1].append.clone())), ..s.clone() },
+        );
+    }
+
+    // A later step on a relationship of test keys: its first step under a test AK, then a step signed by the first
+    // step's EK naming it as its prior.
+    use dsm_sphincs::{SphincsVariant, generate_keypair_from_seed, sphincs_sign};
+    let key = |seed: u8| generate_keypair_from_seed(SphincsVariant::SPX256f, &[seed; 32]).expect("a test key pair");
+    let pk = |k: &dsm_sphincs::SphincsKeyPair| -> [u8; vault_step::spx::PK_BYTES] { k.public_key.clone().try_into().expect("64 bytes") };
+    let (ak, ek1, ek2) = (key(41), key(42), key(43));
+    let (signer, counterparty) = ([0x31; 32], [0x07; 32]);
+    let rel = vault_step::ek::relationship(&signer, &counterparty);
+    let (h1, h2) = ([0x51; 32], [0x52; 32]);
+    let cert1 = sphincs_sign(&ak.secret_key, &vault_step::ek::cert_hash(&pk(&ek1), &h1)).expect("a signature");
+    let first = vault_step::acceptance::step_bytes(&pk(&ek1), &cert1, &h1, None);
+    let a1 = vault_step::ek::step_addr(&first);
+    let cert2 = sphincs_sign(&ek1.secret_key, &vault_step::ek::cert_hash(&pk(&ek2), &h2)).expect("a signature");
+    let later = vault_step::acceptance::step_bytes(&pk(&ek2), &cert2, &h2, Some(&a1));
+    let mut tree = vault_step::ek::KeyTree::default();
+    let s1 = SyncInputs {
+        bytes: first,
+        signer,
+        ak: pk(&ak),
+        counterparty,
+        e: tree.commitment(),
+        count: 0,
+        opened: None,
+        append: tree.siblings(0),
+    };
+    if let Err(e) = prove("a first step of test keys", &s1) {
+        panic!("a first step of test keys: {e:?}");
+    }
+    tree.append(&signer, &rel, &a1, &pk(&ek1));
+    assert_eq!(s1.fact().expect("taken in"), vault_step::credit_facts::ek_sync_fact(&signer, &pk(&ak), &counterparty, &a1, &s1.e, &tree.commitment()));
+    let (index, held) = tree.find(&signer, &rel, &a1).expect("held");
+    let s2 = SyncInputs {
+        bytes: later.clone(),
+        signer,
+        ak: pk(&ak),
+        counterparty,
+        e: tree.commitment(),
+        count: tree.count(),
+        opened: Some((index, held, tree.siblings(index))),
+        append: tree.siblings(tree.count()),
+    };
+    let claims = match prove("a later step, its predecessor opened", &s2) {
+        Ok(x) => x,
+        Err(e) => panic!("a later step: {e:?}"),
+    };
+    let st = claims.economic.expect("a statement");
+    assert_eq!(st.network, vault_step::facts::list(&[s2.fact().expect("taken in")]));
+    refused("a later step with no opening", &SyncInputs { opened: None, ..s2.clone() });
+    refused("a later step opened at another key", &SyncInputs { opened: Some((index, pk(&ak), tree.siblings(index))), ..s2.clone() });
+    refused("a later step under another relationship", &SyncInputs { counterparty: [0x08; 32], ..s2.clone() });
+    let elsewhere = vault_step::acceptance::step_bytes(&pk(&ek2), &cert2, &h2, Some(&[9; 32]));
+    refused("a later step naming a prior the keys do not hold", &SyncInputs { bytes: elsewhere, ..s2.clone() });
+}

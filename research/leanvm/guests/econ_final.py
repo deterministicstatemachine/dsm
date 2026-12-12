@@ -1598,6 +1598,7 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
     rbs = HeapBuf(FX_KIDS * 2 * (FX_MAX + 1))
     cbs = HeapBuf(FX_KIDS * 2 * (FX_MAX + 1))
     sb = HeapBuf(FX_SPX * 8)
+    sgo = HeapBuf(FX_SPX * 3118)
     lb[1] = FX_L0_0
     lb[GEN] = FX_L0_1
     for c in unroll(0, FX_KIDS):
@@ -1645,7 +1646,7 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
             hint_witness(pk, "sx_pk")
             m = StackBuf(2)
             hint_witness(m, "sx_msg")
-            sx_verify(tab, pk[0], pk[1], pk[2], pk[3], m[0], m[1])
+            sx_verify(tab, pk[0], pk[1], pk[2], pk[3], m[0], m[1], sgo * GEN ** (3118 * s))
             b = sb * GEN ** (8 * s)
             b[1] = FX_KSPX0
             b[GEN] = FX_KSPX1

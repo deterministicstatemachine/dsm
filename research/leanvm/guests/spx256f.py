@@ -383,9 +383,10 @@ def sx_dbit(db0, db1, db2, db3, q: Const):
 # ------------------------------------------------------------------ the tweakable hash
 
 @inline
-def sx_node(n0, n1, bit, a0, a1, key, zz, out, at: Const):
+def sx_node(n0, n1, bit, a0, a1, key, zz, out, at: Const, sp):
     # H under the address (a0, a1) of the node (n0, n1) and its hinted sibling, into out[at:at + 2]. The two children
     # are hinted in order and the node is checked to be the one `bit` names: the left one at 0, the right one at 1.
+    # The sibling, the signature's bytes there, is written at sp.
     kids = StackBuf(4)
     hint_witness(kids, "sx_kids")
     chk = StackBuf(2)
@@ -393,6 +394,8 @@ def sx_node(n0, n1, bit, a0, a1, key, zz, out, at: Const):
     chk[0] = bit * (kids[0] + kids[2])
     chk[1] = n1 + kids[1]
     chk[1] = bit * (kids[1] + kids[3])
+    sp[1] = kids[0] + kids[2] + n0
+    sp[GEN] = kids[1] + kids[3] + n1
     ad = [a0, a1]
     t = StackBuf(2)
     blake3(ad, kids[0:2], key, SX_MD_H0, t)
@@ -424,7 +427,7 @@ def sx_tl(buf, key, n: Const):
 # ------------------------------------------------------------------ FORS
 
 @inline
-def sx_fors_tree(db0, db1, db2, db3, a0, a1f, key, zz, roots, c: Const):
+def sx_fors_tree(db0, db1, db2, db3, a0, a1f, key, zz, roots, so, c: Const):
     # FORS tree c: its revealed value hashed to a leaf, then nine levels to the root, into roots[2 + 2 c]. The leaf's
     # index in the tree is nine bits of the digest, most significant first from bit 9 c (bit p of the digest's first
     # 40 bytes, most significant first, is bit 8 (p // 8) + 7 - p % 8). iv[z] is that index shifted right z places.
@@ -439,6 +442,8 @@ def sx_fors_tree(db0, db1, db2, db3, a0, a1f, key, zz, roots, c: Const):
     nodes = StackBuf(20)
     sk = StackBuf(2)
     hint_witness(sk, "sx_fors_sk")
+    so[GEN ** (3 + 20 * c)] = sk[0]
+    so[GEN ** (4 + 20 * c)] = sk[1]
     low = iv[0] + top * GEN ** 8
     ad = [a0, a1f + const(2 * c * SX_W7H) + top * SX_W7H + low * SX_W7]
     blake3(ad, sk, key, SX_MD_F, nodes[0:2])
@@ -450,7 +455,7 @@ def sx_fors_tree(db0, db1, db2, db3, a0, a1f, key, zz, roots, c: Const):
         if const(z == 9):
             a1 = a1f + const(z * SX_W6 + ((c * 2 ** (9 - z)) % 256) * SX_W7 + (c // 2 ** (z - 1)) * SX_W7H)
         bit = sx_dbit(db0, db1, db2, db3, 8 * ((9 * c + 9 - z) // 8) + 7 - (9 * c + 9 - z) % 8)
-        sx_node(nodes[2 * z - 2], nodes[2 * z - 1], bit, a0, a1, key, zz, nodes, 2 * z)
+        sx_node(nodes[2 * z - 2], nodes[2 * z - 1], bit, a0, a1, key, zz, nodes, 2 * z, so * GEN ** (3 + 20 * c + 2 * z))
     roots[2 + 2 * c] = nodes[18]
     roots[3 + 2 * c] = nodes[19]
     return
@@ -470,7 +475,7 @@ def sx_chain(a0, a1, v0, v1, k0, k1, k: Const):
     return val[0], val[1]
 
 
-def sx_layer(tab, a0, k0, k1, v0, v1, b0, b1, b2, b3):
+def sx_layer(tab, a0, k0, k1, v0, v1, b0, b1, b2, b3, sl):
     # One layer: the WOTS+ key pair at leaf b3 b2 b1 b0 of the tree a0 names signs the value (v0, v1); returned, that
     # tree's root. The value's 64 base-16 digits and its checksum's three each say where a chain starts.
     d = HeapBuf(64)
@@ -517,6 +522,8 @@ def sx_layer(tab, a0, k0, k1, v0, v1, b0, b1, b2, b3):
     for i in unroll(0, SX_LEN):
         sg = StackBuf(2)
         hint_witness(sg, "sx_wots")
+        sl[GEN ** (2 * i)] = sg[0]
+        sl[GEN ** (2 * i + 1)] = sg[1]
         if const(i // 64 == 0):
             dg = d[GEN ** (i + 1 - 2 * (i % 2))]
         else:
@@ -530,24 +537,27 @@ def sx_layer(tab, a0, k0, k1, v0, v1, b0, b1, b2, b3):
     t2 = const(2 * SX_TYPE + 2 * SX_W6) + u2 * SX_W7
     t3 = const(2 * SX_TYPE + 3 * SX_W6) + u3 * SX_W7
     t4 = const(2 * SX_TYPE + 4 * SX_W6)
-    sx_node(wpk[0], wpk[1], b0, a0, t1, key, zz, path, 0)
-    sx_node(path[0], path[1], b1, a0, t2, key, zz, path, 2)
-    sx_node(path[2], path[3], b2, a0, t3, key, zz, path, 4)
-    sx_node(path[4], path[5], b3, a0, t4, key, zz, path, 6)
+    sx_node(wpk[0], wpk[1], b0, a0, t1, key, zz, path, 0, sl * GEN ** 134)
+    sx_node(path[0], path[1], b1, a0, t2, key, zz, path, 2, sl * GEN ** 136)
+    sx_node(path[2], path[3], b2, a0, t3, key, zz, path, 4, sl * GEN ** 138)
+    sx_node(path[4], path[5], b3, a0, t4, key, zz, path, 6, sl * GEN ** 140)
     return path[6], path[7]
 
 
-def sx_verify(tab, s0, s1, p0, p1, m0, m1):
+def sx_verify(tab, s0, s1, p0, p1, m0, m1, so):
     # FIPS 205 Algorithm 20 over the 32-byte message (m0, m1): the hinted signature is the key (PK.seed (s0, s1),
-    # PK.root (p0, p1))'s signature of it, or the run does not complete.
+    # PK.root (p0, p1))'s signature of it, or the run does not complete. The signature's 3,116 cells are written to
+    # so[1..3117] as they are read (so[0] and so[3117] the caller's zeros), so its bytes are byte 16 on of so.
     r = StackBuf(2)
     hint_witness(r, "sx_r")
+    so[GEN] = r[0]
+    so[GEN ** 2] = r[1]
     d0, d1, d2, w12 = sx_hmsg(tab, r[0], r[1], s0, s1, p0, p1, m0, m1)
-    sx_verify_digest(tab, p0, p1, s0, s1, d0, d1, d2, w12)
+    sx_verify_digest(tab, p0, p1, s0, s1, d0, d1, d2, w12, so)
     return
 
 
-def sx_verify_x(tab, s0, s1, p0, p1, xc, nblk: Const, last_len: Const):
+def sx_verify_x(tab, s0, s1, p0, p1, xc, so, nblk: Const, last_len: Const):
     # FIPS 205 Algorithm 20 over the whole message M, the cells of X = R || PK.seed || PK.root || M from xc: the
     # caller has placed M's cells from cell 6, zero past its bytes; R, hinted, and the key are placed here. The hinted
     # signature is the key's signature of M, or the run does not complete.
@@ -555,16 +565,18 @@ def sx_verify_x(tab, s0, s1, p0, p1, xc, nblk: Const, last_len: Const):
     hint_witness(r, "sx_r")
     xc[1] = r[0]
     xc[GEN] = r[1]
+    so[GEN] = r[0]
+    so[GEN ** 2] = r[1]
     xc[GEN ** 2] = s0
     xc[GEN ** 3] = s1
     xc[GEN ** 4] = p0
     xc[GEN ** 5] = p1
     d0, d1, d2, w12 = sx_hmsg_x(tab, xc, nblk, last_len)
-    sx_verify_digest(tab, p0, p1, s0, s1, d0, d1, d2, w12)
+    sx_verify_digest(tab, p0, p1, s0, s1, d0, d1, d2, w12, so)
     return
 
 
-def sx_verify_digest(tab, p0, p1, s0, s1, d0, d1, d2, w12):
+def sx_verify_digest(tab, p0, p1, s0, s1, d0, d1, d2, w12, so):
     # The rest of Algorithm 20 from H_msg's digest: FORS and the hypertree end at PK.root.
     db0 = sx_bits128(d0)
     db1 = sx_bits128(d1)
@@ -596,7 +608,7 @@ def sx_verify_digest(tab, p0, p1, s0, s1, d0, d1, d2, w12):
     roots[0] = a0s[0]
     roots[1] = kp56 + const(4 * SX_TYPE)
     for c in unroll(0, SX_K):
-        sx_fors_tree(db0, db1, db2, db3, a0s[0], a1f, key, zz, roots, c)
+        sx_fors_tree(db0, db1, db2, db3, a0s[0], a1f, key, zz, roots, so, c)
     fpk = sx_tl(roots, key, 18)
     # The hypertree: layer 0 signs the FORS key at the digest's leaf, each later layer the root below it at the leaf
     # the tree index's digit j - 1 names.
@@ -607,7 +619,7 @@ def sx_verify_digest(tab, p0, p1, s0, s1, d0, d1, d2, w12):
             lq = 384
         else:
             lq = 8 * (47 - (j - 1) // 2) + 4 * ((j - 1) % 2)
-        n0, n1 = sx_layer(tab, a0s[j], key[0], key[1], n0, n1, sx_dbit(db0, db1, db2, db3, lq), sx_dbit(db0, db1, db2, db3, lq + 1), sx_dbit(db0, db1, db2, db3, lq + 2), sx_dbit(db0, db1, db2, db3, lq + 3))
+        n0, n1 = sx_layer(tab, a0s[j], key[0], key[1], n0, n1, sx_dbit(db0, db1, db2, db3, lq), sx_dbit(db0, db1, db2, db3, lq + 1), sx_dbit(db0, db1, db2, db3, lq + 2), sx_dbit(db0, db1, db2, db3, lq + 3), so * GEN ** (703 + 142 * j))
     assert n0 == p0
     assert n1 == p1
     return
@@ -618,12 +630,13 @@ def sx_verify_digest(tab, p0, p1, s0, s1, d0, d1, d2, w12):
 def main():
     # One signature: the key and the message are hinted, and the public input is BLAKE3 of PK.seed, PK.root and the
     # message, so a proof says which key signed which message.
+    so = HeapBuf(3118)
     tab = sx_tables()
     pk = StackBuf(4)
     hint_witness(pk, "sx_pk")
     m = StackBuf(2)
     hint_witness(m, "sx_msg")
-    sx_verify(tab, pk[0], pk[1], pk[2], pk[3], m[0], m[1])
+    sx_verify(tab, pk[0], pk[1], pk[2], pk[3], m[0], m[1], so)
     iv = [B3_IV0, B3_IV1]
     zz = [0, 0]
     t = StackBuf(2)

@@ -37,14 +37,15 @@ fn second_source(first: &str) -> String {
     let (econ_consts, econ_defs, _) = vault_step::econ_program::econ_parts();
     let (merge_consts, merge_defs) = vault_step::econ_final_program::parts();
     let (bundle_consts, bundle_defs) = vault_step::bundle_seg_program::parts();
+    let (sync_consts, sync_defs) = vault_step::bundle_seg_program::ek_sync_parts();
     let patches = [
         (
             "VS_ALL = VS_SLOTS * VS_CELLS\n".to_string(),
             format!("EC_CELLS = {ECON_CELLS}\nEC_OFF = VS_SLOTS * VS_CELLS\nVS_ALL = EC_OFF + EC_CELLS\n{econ_consts}"),
         ),
         // The merge's constants after the vault program's, whose `TWO_32` they use.
-        ("TWO_32 = 4294967296\n".to_string(), format!("TWO_32 = 4294967296\n{merge_consts}{bundle_consts}")),
-        ("\ndef main():".to_string(), format!("{econ_defs}\n{merge_defs}\n{bundle_defs}\n\ndef main():")),
+        ("TWO_32 = 4294967296\n".to_string(), format!("TWO_32 = 4294967296\n{merge_consts}{bundle_consts}{sync_consts}")),
+        ("\ndef main():".to_string(), format!("{econ_defs}\n{merge_defs}\n{bundle_defs}\n{sync_defs}\n\ndef main():")),
         (
             "    vs_outs = HeapBuf(VS_ALL)\n".to_string(),
             "    vs_outs = HeapBuf(VS_ALL)\n    ec_out = HeapBuf(29)\n".to_string(),
@@ -102,6 +103,9 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
     assert ec_join * ec_join == ec_join
     assert ec_seg * ec_join == 0
     assert (ec_on + ec_merge + ec_facts + ec_disch) * (ec_seg + ec_join) == 0
+    ec_sync = hint_witness("ec_sync")
+    assert ec_sync * ec_sync == ec_sync
+    assert (ec_on + ec_merge + ec_facts + ec_disch + ec_seg + ec_join) * ec_sync == 0
     if ec_merge == 1:
         ec_xm = hint_witness("ec_merges")
         assert n_children_g != 1
@@ -217,8 +221,18 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
                             for i in unroll(8, EC_CELLS):
                                 own_econ[GEN ** i] = 0
                         else:
-                            for i in unroll(0, EC_CELLS):
-                                own_econ[GEN ** i] = 0
+                            if ec_sync == 1:
+                                ks0, ks1 = ek_take()
+                                kl0, kl1 = fx_append(FX_L0_0, FX_L0_1, ks0, ks1)
+                                own_econ[GEN ** 0] = 4
+                                own_econ[GEN ** 1] = 0
+                                own_econ[GEN ** 2] = kl0
+                                own_econ[GEN ** 3] = kl1
+                                for i in unroll(4, EC_CELLS):
+                                    own_econ[GEN ** i] = 0
+                            else:
+                                for i in unroll(0, EC_CELLS):
+                                    own_econ[GEN ** i] = 0
 "#;
 
 fn first_source() -> String {

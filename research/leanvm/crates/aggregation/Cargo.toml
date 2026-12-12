@@ -34,5 +34,7 @@ signers-cache = ["dep:rand"]
 
 [dev-dependencies]
 rand.workspace = true
+# The key-sync node's test signs a relationship's later EK step with test keys.
+dsm-sphincs = { path = "../../../../crates/dsm-sphincs" }
 # measure_register's memory report: the heap a prover stage holds at its peak.
 tracing-subscriber.workspace = true

@@ -203,6 +203,9 @@ pub enum EconomicWork<'a> {
     Discharge(&'a EconomicDischarge),
     Segment(&'a EconomicSegment<'a>),
     Join(&'a EconomicJoin),
+    /// Research build: one EK step made outside a credit (a relationship's ESTABLISH step) taken into a register's
+    /// keys once (`guests/ek_sync.py`); the node states its sync fact as a facts list.
+    Sync(&'a vault_step::econ_program::SyncInputs),
 }
 
 /// [`aggregate`], and, with `vault`, the vault steps proven in the same node (research build): at most
@@ -663,6 +666,27 @@ fn aggregate_node<P: Prover>(
         hints.push("ec_discharge", vec![bit(matches!(economic_work, Some(EconomicWork::Discharge(_))))]);
         hints.push("ec_seg", vec![bit(matches!(economic_work, Some(EconomicWork::Segment(_))))]);
         hints.push("ec_join", vec![bit(matches!(economic_work, Some(EconomicWork::Join(_))))]);
+        hints.push("ec_sync", vec![bit(matches!(economic_work, Some(EconomicWork::Sync(_))))]);
+    }
+    // Research build: a key-sync node.
+    if let Some(EconomicWork::Sync(sync)) = economic_work {
+        let streams = sync.hints().map_err(|_| AggregateError::InvalidInput("an EK step that does not decode"))?;
+        for (name, entries) in streams {
+            for entry in entries {
+                hints.push(&name, entry);
+            }
+        }
+        // The fact the run states if it completes: over the keys the reference computes, or, refused there, over the
+        // keys before (the run then fails).
+        let fact = match sync.fact() {
+            Ok(f) => f,
+            Err(_) => vault_step::credit_facts::ek_sync_fact(&sync.signer, &sync.ak, &sync.counterparty, &vault_step::ek::step_addr(&sync.bytes), &sync.e, &sync.e),
+        };
+        economic = Some(EconomicStatement {
+            kind: EconomicKind::Facts,
+            network: vault_step::facts::list(&[fact]),
+            ..EconomicStatement::default()
+        });
     }
     // Research build: a bundle segment, and a join of two runs of segments.
     if let Some(EconomicWork::Segment(seg)) = economic_work {

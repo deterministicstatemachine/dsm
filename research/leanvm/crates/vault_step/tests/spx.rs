@@ -169,3 +169,28 @@ fn what_does_not_verify_is_refused() {
         spx::public(&pk, &other),
     );
 }
+
+/// The check writes out the signature it verified, cell for cell: R, each FORS tree's secret value and path, each
+/// layer's WOTS+ values and path, in the signature's own order. Expecting another byte anywhere is refused.
+#[test]
+fn the_check_writes_out_the_signature_it_verified() {
+    let p = spx::written_program();
+    let (pk, m, sig) = signed(4);
+    let (witness, _) = hints(&pk, &m, &sig);
+    let cells: Vec<F128> = spx::message_cells(&sig);
+    assert_eq!(cells.len(), 3116);
+    let with = |expect: Vec<F128>| {
+        let mut w = witness.clone();
+        w.push(("sx_expect".to_string(), vec![expect]));
+        lean_vm_core::cpu::execute(&p, &w, [F128::new(0, 0); 2]).map(|e| e.cycles)
+    };
+    match with(cells.clone()) {
+        Ok(c) => eprintln!("the signature written out: {c} cycles"),
+        Err(e) => panic!("{e:?}"),
+    }
+    for (what, at) in places() {
+        let mut other = sig.clone();
+        other[at] ^= 1;
+        assert!(with(spx::message_cells(&other)).is_err(), "{what}: another byte expected and taken");
+    }
+}
