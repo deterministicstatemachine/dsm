@@ -240,6 +240,139 @@ def bs_rk(tab, src, dst, jn, k: Const, high: Const):
     return
 
 
+@inline
+def bs_limb3(tab, u, base: Const, k: Const, kc: Const):
+    # One limb of the cell u (its bits from `base`) in pieces at the two byte boundaries a certificate needs, k (its
+    # signature's alignment) and k' = (k + 6) mod 8 (its EK step's stream, 10 bytes past a cell): the limb's bytes
+    # below k and from k on (sl, sh), below k' and from k' on (el, eh), each from bit 0, and the limb they rebuild.
+    # Every byte is range-checked once, in the pieces; both alignments are sums of them. kc: 3 when k >= 3, else k.
+    r = StackBuf(5)
+    if const(kc == 3):
+        p0 = bs_piece(tab, u, base, 8 * (k - 2))
+        p1 = bs_piece(tab, u, base + 8 * (k - 2), 16)
+        p2 = bs_piece(tab, u, base + 8 * k, 64 - 8 * k)
+        sl = p0 + p1 * GEN ** (8 * (k - 2))
+        r[0] = sl
+        r[1] = p2
+        r[2] = p0
+        r[3] = p1 + p2 * GEN ** 16
+        r[4] = sl + p2 * GEN ** (8 * k)
+    if const(kc == 1):
+        q0 = bs_piece(tab, u, base, 8)
+        q1 = bs_piece(tab, u, base + 8, 48)
+        q2 = bs_piece(tab, u, base + 56, 8)
+        el = q0 + q1 * GEN ** 8
+        r[0] = q0
+        r[1] = q1 + q2 * GEN ** 48
+        r[2] = el
+        r[3] = q2
+        r[4] = el + q2 * GEN ** 56
+    if const(kc == 2):
+        w0 = bs_piece(tab, u, base, 16)
+        w1 = bs_piece(tab, u, base + 16, 48)
+        r[0] = w0
+        r[1] = w1
+        r[2] = 0
+        r[3] = w0 + w1 * GEN ** 16
+        r[4] = w0 + w1 * GEN ** 16
+    if const(kc == 0):
+        z0 = bs_piece(tab, u, base, 48)
+        z1 = bs_piece(tab, u, base + 48, 16)
+        r[0] = 0
+        r[1] = z0 + z1 * GEN ** 48
+        r[2] = z0
+        r[3] = z1
+        r[4] = z0 + z1 * GEN ** 48
+    return r[0], r[1], r[2], r[3], r[4]
+
+
+def bs_rk2(tab, src, dst, d2, jn, k: Const, high: Const, kc: Const, sh: Const):
+    # A certificate's two alignments from one split of its cells. dst[j], g^j < jn: the 16 bytes from byte
+    # 8 * high + k of src cell j (the signature's cells). d2[i], i <= J: the 16 bytes from 10 bytes before that (the
+    # EK step's stream cells, as take gives them at rho = 10); bytes before src cell 0 or past src cell J, which the
+    # stream's merge and cut discard, are zero. src cells 0..J are read, each split once.
+    # sh = 2 * high + (1 when k >= 2): where the stream's cells begin against src's. 1 and 2: cell i = j + 1 begins in
+    # src cell j's upper limb. 3: cell i = j begins in src cell j's lower limb. 0: cell i = j + 1 begins in src cell
+    # j's lower limb.
+    cs = GEN ** (64 - 8 * k)
+    ce = GEN ** (64 - 8 * ((k + 6) % 8))
+    u1 = HeapBuf(jn * GEN)
+    u2 = HeapBuf(jn * GEN)
+    v1 = HeapBuf(jn * GEN)
+    v2 = HeapBuf(jn * GEN)
+    sla, sha, ela, eha, la = bs_limb3(tab, src[1], 0, k, kc)
+    slb, shb, elb, ehb, lb = bs_limb3(tab, src[1], 64, k, kc)
+    assert la + Y_TOWER * lb == src[1]
+    u1[1] = sha + cs * slb
+    u2[1] = shb
+    if const(sh == 1):
+        v1[1] = ehb
+        d2[1] = Y_TOWER * (eha + ce * elb)
+    if const(sh == 2):
+        v1[1] = ehb
+        d2[1] = Y_TOWER * (eha + ce * elb)
+    if const(sh == 3):
+        v1[1] = eha + ce * elb
+        v2[1] = ehb
+    if const(sh == 0):
+        v1[1] = eha + ce * elb
+        v2[1] = ehb
+        d2[1] = Y_TOWER * (ce * ela)
+    for jg in mul_range(1, jn):
+        u = src[jg * GEN]
+        sla1, sha1, ela1, eha1, la1 = bs_limb3(tab, u, 0, k, kc)
+        slb1, shb1, elb1, ehb1, lb1 = bs_limb3(tab, u, 64, k, kc)
+        assert la1 + Y_TOWER * lb1 == u
+        if const(high == 0):
+            dst[jg] = u1[jg] + Y_TOWER * (u2[jg] + cs * sla1)
+        else:
+            dst[jg] = u2[jg] + cs * sla1 + Y_TOWER * (sha1 + cs * slb1)
+        u1[jg * GEN] = sha1 + cs * slb1
+        u2[jg * GEN] = shb1
+        if const(sh == 1):
+            d2[jg * GEN] = v1[jg] + ce * ela1 + Y_TOWER * (eha1 + ce * elb1)
+            v1[jg * GEN] = ehb1
+        if const(sh == 2):
+            d2[jg * GEN] = v1[jg] + ce * ela1 + Y_TOWER * (eha1 + ce * elb1)
+            v1[jg * GEN] = ehb1
+        if const(sh == 3):
+            d2[jg] = v1[jg] + Y_TOWER * (v2[jg] + ce * ela1)
+            v1[jg * GEN] = eha1 + ce * elb1
+            v2[jg * GEN] = ehb1
+        if const(sh == 0):
+            d2[jg * GEN] = v1[jg] + Y_TOWER * (v2[jg] + ce * ela1)
+            v1[jg * GEN] = eha1 + ce * elb1
+            v2[jg * GEN] = ehb1
+    if const(sh == 3):
+        d2[jn] = v1[jn] + Y_TOWER * v2[jn]
+    return 1
+
+
+def bs_rk2s(tab, src, dst, d2, jn, s: Const):
+    # kc = min(s % 8, 3); sh = 2 * (s // 8) + (1 when s % 8 >= 2).
+    done = bs_rk2(tab, src, dst, d2, jn, s % 8, s // 8, (s % 8) * (1 - (s % 8 + 5) // 8) + 3 * ((s % 8 + 5) // 8), 2 * (s // 8) + (s % 8 + 6) // 8)
+    return 1
+
+
+def bs_take2(tab, src, x):
+    # A certificate's signature at x (49,856 bytes), from one split of its cells: its 3,116 cells from x (what the
+    # SPX256f check takes), and the 3,117 cells from x - 10 its EK step's stream takes at rho = 10.
+    ds = StackBuf(1)
+    hint_decompose_digits_exponent(ds, x, 20, 1, 4, 0)
+    sg = ds[0]
+    dc = StackBuf(1)
+    hint_decompose_digits_exponent(dc, x, 20, 1, 16, 4)
+    cg = dc[0]
+    assert log(sg) < 16
+    assert log(cg) < 65536
+    assert bs_p16(cg) * sg == x
+    jn = GEN ** 3116
+    o = HeapBuf(jn)
+    o2 = HeapBuf(jn * GEN)
+    done = match(log(sg), range(0, 16), lambda s: bs_rk2s(tab, src * cg, o, o2, jn, s))
+    return o, o2
+
+
 def bs_realign(tab, src, dst, jn, s: Const):
     # dst[j] for g^j < jn: the 16 bytes from byte s of src cell j (src cells 0..J read).
     if const(s == 0):
@@ -1185,6 +1318,14 @@ def bs_sig(tab, src, kb, x, k: Const, m: Const):
     return
 
 
+def bs_sigc(kb, o, k: Const, m: Const):
+    # A certificate's signature verified in the cells `o` take2 realigned it to, under the key at kb cell k over the
+    # message at kb cell m.
+    stab = sx_tables()
+    sx_verify(stab, kb[GEN ** k], kb[GEN ** (k + 1)], kb[GEN ** (k + 2)], kb[GEN ** (k + 3)], kb[GEN ** m], kb[GEN ** (m + 1)], o / GEN)
+    return
+
+
 def bs_rqsig(tab, src, kb, sg, op):
     # SIG A at sg verified in place under the payer's AK over the whole operation at op (213 bytes, 14 cells, the last
     # cut after its 5 bytes): X = R || PK.seed || PK.root || operation, five blocks, its last 53 bytes long.
@@ -1200,7 +1341,7 @@ def bs_rqsig(tab, src, kb, sg, op):
     return
 
 
-def bs_runend(tab, src, kb, s, t, n1, x, p, kd: Const):
+def bs_runend(tab, src, kb, s, t, n1, x, p, so, kd: Const):
     # A run's last piece, [x, p): what its stream read, and a signature verified in its bytes (a signature,
     # certificate or the operation is taken in one piece, so x is where it begins).
     zs = kb * GEN ** K_ZS
@@ -1229,13 +1370,13 @@ def bs_runend(tab, src, kb, s, t, n1, x, p, kd: Const):
             bs_keep(s, t, BS_GR + G_RS, BS_GR + G_RS + 1, 200, 200, 200, 200)
         if const(kd == 3):
             # Cert A, under A's predecessor over its message; A's new EK step's address.
-            bs_sig(tab, src, kb, x, K_SG + 4, K_SG + 12)
+            bs_sigc(kb, so, K_SG + 4, K_SG + 12)
             b0, b1 = bs_ekstep(tab, kb, n1, s, 1)
             t[GEN ** (BS_GR + G_CA + 2)] = b0
             t[GEN ** (BS_GR + G_CA + 3)] = b1
             bs_keep(s, t, BS_GR + G_CA + 2, BS_GR + G_CA + 4, 200, 200, 200, 200)
         if const(kd == 5):
-            bs_sig(tab, src, kb, x, K_SG + 8, K_SG + 16)
+            bs_sigc(kb, so, K_SG + 8, K_SG + 16)
             b0, b1 = bs_ekstep(tab, kb, n1, s, 0)
             t[GEN ** (BS_GR + G_CB + 2)] = b0
             t[GEN ** (BS_GR + G_CB + 3)] = b1
@@ -1263,6 +1404,11 @@ def bs_runarm(tab, src, kb, s, t, kd: Const):
     rn = run / tk
     xp = s[GEN ** C_XPTR]
     ns = StackBuf(1)
+    so = StackBuf(1)
+    if const(kd % 2 == 0):
+        so[0] = 0
+    if const(kd == 1):
+        so[0] = 0
     if const(kd != 0):
         assert rn == 1
     if const(kd == 0):
@@ -1275,18 +1421,20 @@ def bs_runarm(tab, src, kb, s, t, kd: Const):
         ns[0] = xp
     if const(kd % 2 == 1):
         if const(kd != 1):
-            # A certificate: its EK step's stream (10 bytes past a cell, mod 16) realigned to.
+            # A certificate: 49,856 bytes, one piece, its EK step's stream 10 bytes past a cell (mod 16). One split
+            # of its cells gives the cells the SPX256f check takes and the cells its stream takes.
+            assert tk == GEN ** 49856
             r = xp[GEN ** 4]
             dr = StackBuf(1)
             hint_decompose_digits_exponent(dr, r, 7, 1, 4, 0)
-            rho = dr[0]
-            assert log(rho) < 16
-            o, jn, em = bs_take(tab, src, p, tk, rho)
-            ns[0] = bs_feed(tab, xp, o, jn, em, tk, rho)
+            assert dr[0] == GEN ** 10
+            o, o2 = bs_take2(tab, src, p)
+            so[0] = o
+            ns[0] = bs_feed(tab, xp, o2, GEN ** 3117, GEN ** 9, tk, GEN ** 10)
     if const(kd == 6):
         ns[0] = bs_absorb(tab, xp, src, p, tk)
     if rn == 1:
-        done = bs_runend(tab, src, kb, s, t, ns[0], p, pn, kd)
+        done = bs_runend(tab, src, kb, s, t, ns[0], p, pn, so[0], kd)
     else:
         bs_ctl(t, pn, rn, s[GEN ** C_KIND], s[GEN ** C_CON], s[GEN ** C_CFROM], s[GEN ** C_LVL], s[GEN ** C_GL], s[GEN ** C_GN], s[GEN ** C_GH0], s[GEN ** C_GH1], s[GEN ** C_CPTR], ns[0], s[GEN ** C_HAVE])
         bs_keep(s, t, 200, 200, 200, 200, 200, 200)

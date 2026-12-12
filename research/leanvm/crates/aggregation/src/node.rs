@@ -738,7 +738,8 @@ fn aggregate_node<P: Prover>(
             ..EconomicStatement::default()
         });
     }
-    // Research build: a facts node. Its children's lists first, in the order given, then the facts of its evidence.
+    // Research build: a facts node. Its children's lists first, in the order given, then an acceptance bundle's fact,
+    // then the facts of its evidence.
     if let Some(EconomicWork::Facts(facts)) = economic_work {
         const KIDS: usize = 2;
         const MAX: usize = 8;
@@ -756,6 +757,16 @@ fn aggregate_node<P: Prover>(
                 }
                 all.extend_from_slice(list);
             }
+        }
+        hints.push("fx_acc_on", vec![bit(facts.acceptance.is_some())]);
+        if let Some(child) = facts.acceptance {
+            let run = child_economic
+                .get(child)
+                .copied()
+                .flatten()
+                .ok_or(AggregateError::InvalidInput("an acceptance fact names a child with an economic statement"))?;
+            hints.push("fx_acc", vec![count(child)]);
+            all.push(run.genesis);
         }
         hints.push("fx_auth_on", vec![bit(facts.authority.is_some())]);
         if let Some(evidence) = &facts.authority {
@@ -835,16 +846,6 @@ fn aggregate_node<P: Prover>(
                 &carry.authority,
                 &carry.keys,
             ));
-        }
-        hints.push("fx_acc_on", vec![bit(facts.acceptance.is_some())]);
-        if let Some(child) = facts.acceptance {
-            let run = child_economic
-                .get(child)
-                .copied()
-                .flatten()
-                .ok_or(AggregateError::InvalidInput("an acceptance fact names a child with an economic statement"))?;
-            hints.push("fx_acc", vec![count(child)]);
-            all.push(run.genesis);
         }
         economic = Some(EconomicStatement {
             kind: EconomicKind::Facts,

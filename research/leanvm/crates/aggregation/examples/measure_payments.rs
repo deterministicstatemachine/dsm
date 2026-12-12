@@ -64,12 +64,15 @@ fn timed(what: &str, make: impl FnOnce() -> Made) -> Node {
     let t = Instant::now();
     assert!(proof.verify_economic(&claims), "{what} verifies");
     println!(
-        "{what}: cycles={} prove_ms={:.0} verify_ms={:.1} proof_bytes={} peak_mb={:.0}",
+        "{what}: cycles={} prove_ms={:.0} verify_ms={:.1} proof_bytes={} peak_mb={:.0} rows={:?} committed={} memory={}",
         stats.cycles,
         prove * 1e3,
         t.elapsed().as_secs_f64() * 1e3,
         proof.to_bytes().len(),
-        peak_mb()
+        peak_mb(),
+        stats.table_heights,
+        stats.total_committed,
+        stats.memory_used
     );
     LOG.lock().expect("the log").push((what.to_string(), prove, stats.cycles as u64));
     (claims, proof)
@@ -248,6 +251,16 @@ fn credit_inputs<'a>(f: &BTreeMap<&str, &'a [u8]>, pay: &Payment, payer: &'a vau
             .filter(|&c| c + 4096 < n)
             .collect()
     };
+    // `LAYOUT=2,1,2`: how many of those units each segment holds (default one each).
+    let cuts: Vec<u64> = match std::env::var("LAYOUT") {
+        Ok(groups) => {
+            let sizes: Vec<usize> = groups.split(',').map(|g| g.parse().expect("a group size")).collect();
+            assert_eq!(sizes.iter().sum::<usize>(), cuts.len() + 1, "LAYOUT covers the bundle's units");
+            let mut at = 0;
+            sizes[..sizes.len() - 1].iter().map(|g| { at += g; cuts[at - 1] }).collect()
+        }
+        Err(_) => cuts,
+    };
     let plan = vault_step::bundle_seg_program::Plan::new(&bundle, &signers, &cuts).expect("the reference accepts the bundle");
     let successor = object("DSM/economic-dsm-successor-evidence/v1", &c.manifest.successor_addr);
     let authority = object("DSM/economic-authority-evidence/v1", &c.manifest.authority_addr);
@@ -266,36 +279,29 @@ impl Files<'_> {
     }
 }
 
-/// The facts leaves of the credit's owed list, in the merge's order, each its stage and its fact: the key syncs
-/// (the first credit only), the acceptance fact, the authority (a register's first step), the credit successor, the
-/// payer's carry as the source.
-fn leaves(cr: &Credit<'_>, payer_carry: &Node) -> Vec<(String, D32)> {
-    let c = &cr.c;
-    let mut out: Vec<(String, D32)> =
-        cr.syncs.iter().enumerate().map(|(i, s)| (format!("sync{i}"), s.fact().expect("the sync fact"))).collect();
-    out.push(("facc".to_string(), c.keys.fact.digest()));
-    if auth_needed(cr) {
-        out.push(("auth".to_string(), vault_step::econ_final_program::authority_fact_of(&cr.authority).expect("Core's authority")));
+/// The credit's stages in order: the step and merge; the bundle's segments and their joins; then the owed list,
+/// [syncs.., acceptance, authority (a register's first step), credit successor, source], in as few nodes as it takes:
+/// a steady credit's in one (`facts`: the acceptance fact of the bundle run, the successor leaf's work and the
+/// payer's carry as the source); a first credit's key syncs joined (`sy`), then the acceptance fact with the
+/// authority (`fa`), then `facts` over that list; the discharge.
+fn stages(cr: &Credit<'_>) -> Vec<String> {
+    let mut out = vec!["step".to_string(), "merge".to_string()];
+    out.extend((0..cr.plan.segments.len()).map(|i| format!("seg{i}")));
+    out.extend((1..cr.plan.segments.len()).map(|i| format!("join{i}")));
+    out.extend((0..cr.syncs.len()).map(|i| format!("sync{i}")));
+    if !cr.syncs.is_empty() {
+        out.push("sy".to_string());
     }
-    let fcs = vault_step::econ_final_program::credit_successor_fact_unchecked(&cr.successor, &c.authority.key, &credit_sign_digest(c));
-    out.push(("csucc".to_string(), fcs));
-    let p = payer_carry.0.economic.expect("the payer's carry");
-    out.push(("src".to_string(), vault_step::credit_facts::source(&p.network, &p.genesis, &p.device, p.position, &p.anchors, &p.authority, &p.keys)));
+    if first(cr) {
+        out.push("fa".to_string());
+    }
+    out.extend(["facts", "discharge"].map(String::from));
     out
 }
 
-/// The credit's stages in order: the step and merge, the segments and their joins, each facts leaf, the folds of the
-/// leaves' lists into one (a facts node takes two children), the discharge.
-fn stages(cr: &Credit<'_>, payer_carry: &Node) -> Vec<String> {
-    let mut out = vec!["step".to_string(), "merge".to_string()];
-    out.extend((0..cr.syncs.len()).map(|i| format!("sync{i}")));
-    out.extend((0..cr.plan.segments.len()).map(|i| format!("seg{i}")));
-    out.extend((1..cr.plan.segments.len()).map(|i| format!("join{i}")));
-    let l = leaves(cr, payer_carry);
-    out.extend(l.iter().map(|(n, _)| n.clone()).filter(|n| !n.starts_with("sync")));
-    out.extend((1..l.len()).map(|i| format!("fold{i}")));
-    out.push("discharge".to_string());
-    out
+/// Whether the owed list starts with more than the acceptance fact: key syncs, or the register's authority.
+fn first(cr: &Credit<'_>) -> bool {
+    !cr.syncs.is_empty() || auth_needed(cr)
 }
 
 /// Runs stage `what` of the credit, its children loaded from `files` (or `held`, in one process) and its proof
@@ -329,26 +335,38 @@ fn run_stage(cr: &Credit<'_>, what: &str, files: &Files<'_>, parent: Option<&Nod
             let run = if i == 1 { get(held, "seg0") } else { get(held, &format!("join{}", i - 1)) };
             timed(&tag, || work(&[run, get(held, &format!("seg{i}"))], EconomicWork::Join(&EconomicJoin { first: 0, second: 1 })))
         }
-        "facc" => {
+        "sy" => {
+            let kids: Vec<Node> = (0..cr.syncs.len()).map(|i| get(held, &format!("sync{i}"))).collect();
+            let lists = cr.syncs.iter().enumerate().map(|(i, s)| (i, vec![s.fact().expect("the sync fact")])).collect();
+            timed(&tag, || work(&kids, EconomicWork::Facts(&facts(lists))))
+        }
+        "fa" => {
+            // [syncs.., acceptance, authority]: the syncs' list, the bundle run, the authority evidence.
             let n = cr.plan.segments.len();
             let run = if n == 1 { get(held, "seg0") } else { get(held, &format!("join{}", n - 1)) };
-            timed(&tag, || work(&[run], EconomicWork::Facts(&EconomicFacts { acceptance: Some(0), ..facts(vec![]) })))
+            let sy: Vec<D32> = cr.syncs.iter().map(|s| s.fact().expect("the sync fact")).collect();
+            let (kids, lists, acc) = if sy.is_empty() { (vec![run], vec![], 0) } else { (vec![get(held, "sy"), run], vec![(0, sy)], 1) };
+            let authority = auth_needed(cr).then(|| cr.authority.clone());
+            timed(&tag, || work(&kids, EconomicWork::Facts(&EconomicFacts { acceptance: Some(acc), authority, ..facts(lists) })))
         }
-        "auth" => timed(&tag, || work(&[], EconomicWork::Facts(&EconomicFacts { authority: Some(cr.authority.clone()), ..facts(vec![]) }))),
-        "csucc" => {
-            let s = (cr.successor.clone(), c.authority.key, credit_sign_digest(c));
-            timed(&tag, || work(&[], EconomicWork::Facts(&EconomicFacts { credit_successor: Some(s), ..facts(vec![]) })))
+        "facts" => {
+            let succ = Some((cr.successor.clone(), c.authority.key, credit_sign_digest(c)));
+            if first(cr) {
+                let mut before: Vec<D32> = cr.syncs.iter().map(|s| s.fact().expect("the sync fact")).collect();
+                before.push(c.keys.fact.digest());
+                if auth_needed(cr) {
+                    before.push(vault_step::econ_final_program::authority_fact_of(&cr.authority).expect("Core's authority"));
+                }
+                let kids = [get(held, "fa"), payer_carry.clone()];
+                timed(&tag, || work(&kids, EconomicWork::Facts(&EconomicFacts { credit_successor: succ, source: Some(1), ..facts(vec![(0, before)]) })))
+            } else {
+                let n = cr.plan.segments.len();
+                let run = if n == 1 { get(held, "seg0") } else { get(held, &format!("join{}", n - 1)) };
+                let kids = [run, payer_carry.clone()];
+                timed(&tag, || work(&kids, EconomicWork::Facts(&EconomicFacts { acceptance: Some(0), credit_successor: succ, source: Some(1), ..facts(vec![]) })))
+            }
         }
-        "src" => timed(&tag, || work(std::slice::from_ref(payer_carry), EconomicWork::Facts(&EconomicFacts { source: Some(0), ..facts(vec![]) }))),
-        f if f.starts_with("fold") => {
-            let i: usize = f[4..].parse().expect("a fold index");
-            let l = leaves(cr, payer_carry);
-            let run = if i == 1 { get(held, &l[0].0) } else { get(held, &format!("fold{}", i - 1)) };
-            let before: Vec<D32> = l[..i].iter().map(|(_, d)| *d).collect();
-            let lists = vec![(0, before), (1, vec![l[i].1])];
-            timed(&tag, || work(&[run, get(held, &l[i].0)], EconomicWork::Facts(&facts(lists))))
-        }
-        "discharge" => timed(&tag, || work(&[get(held, "merge"), get(held, &format!("fold{}", leaves(cr, payer_carry).len() - 1))], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 }))),
+        "discharge" => timed(&tag, || work(&[get(held, "merge"), get(held, "facts")], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 }))),
         other => panic!("stage {other}"),
     };
     held.insert(what.to_string(), node.clone());
@@ -373,7 +391,7 @@ thread_local! {
 fn credit_all(cr: &Credit<'_>, files: &Files<'_>, parent: Option<&Node>, payer_carry: &Node, history: &[D32]) -> Node {
     let mut held = BTreeMap::new();
     let t = Instant::now();
-    let all = stages(cr, payer_carry);
+    let all = stages(cr);
     for what in &all {
         run_stage(cr, what, files, parent, payer_carry, history, &mut held);
     }

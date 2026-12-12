@@ -1704,17 +1704,36 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
             lb[GEN ** (2 * c + 3)] = lb[GEN ** (2 * c + 1)]
     tab = sx_tables()
     bt = bs_table()
-    # The authority evidence's fact, last.
+    # Research build: an acceptance bundle's fact, first after the children's lists (a credit's owed list has it
+    # before its authority, successor and source, so one node can state them all): a child that is a run of the bundle's segments from its
+    # first byte to its last (bundle_seg.py), whose end is the acceptance fact.
+    ac_on = hint_witness("fx_acc_on")
+    assert ac_on * ac_on == ac_on
+    if ac_on == 1:
+        xa = hint_witness("fx_acc")
+        assert ncg != 1
+        assert log(xa) < log(ncg)
+        bk = cv * xa ** stride * GEN ** off
+        assert bk[GEN ** 0] == 5
+        assert bk[GEN ** 6] == 1
+        assert bk[GEN ** 7] == 1
+        q0, q1 = fx_append(lb[GEN ** (2 * FX_KIDS)], lb[GEN ** (2 * FX_KIDS + 1)], bk[GEN ** 4], bk[GEN ** 5])
+        lb[GEN ** (2 * FX_KIDS + 2)] = q0
+        lb[GEN ** (2 * FX_KIDS + 3)] = q1
+    else:
+        lb[GEN ** (2 * FX_KIDS + 2)] = lb[GEN ** (2 * FX_KIDS)]
+        lb[GEN ** (2 * FX_KIDS + 3)] = lb[GEN ** (2 * FX_KIDS + 1)]
+    # The authority evidence's fact, after it.
     au = hint_witness("fx_auth_on")
     assert au * au == au
     if au == 1:
         fa = fx_authority(tab, bt)
-        a0, a1 = fx_append(lb[GEN ** (2 * FX_KIDS)], lb[GEN ** (2 * FX_KIDS + 1)], fa[0], fa[1])
-        lb[GEN ** (2 * FX_KIDS + 2)] = a0
-        lb[GEN ** (2 * FX_KIDS + 3)] = a1
+        a0, a1 = fx_append(lb[GEN ** (2 * FX_KIDS + 2)], lb[GEN ** (2 * FX_KIDS + 3)], fa[0], fa[1])
+        lb[GEN ** (2 * FX_KIDS + 4)] = a0
+        lb[GEN ** (2 * FX_KIDS + 5)] = a1
     else:
-        lb[GEN ** (2 * FX_KIDS + 2)] = lb[GEN ** (2 * FX_KIDS)]
-        lb[GEN ** (2 * FX_KIDS + 3)] = lb[GEN ** (2 * FX_KIDS + 1)]
+        lb[GEN ** (2 * FX_KIDS + 4)] = lb[GEN ** (2 * FX_KIDS + 2)]
+        lb[GEN ** (2 * FX_KIDS + 5)] = lb[GEN ** (2 * FX_KIDS + 3)]
     # The successor evidence's fact, after it.
     su = hint_witness("fx_succ_on")
     assert su * su == su
@@ -1735,34 +1754,34 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
             f0 = fx_successor(tab, bt, 0, scr)
             fs[0] = f0[0]
             fs[1] = f0[1]
-        s0, s1 = fx_append(lb[GEN ** (2 * FX_KIDS + 2)], lb[GEN ** (2 * FX_KIDS + 3)], fs[0], fs[1])
-        lb[GEN ** (2 * FX_KIDS + 4)] = s0
-        lb[GEN ** (2 * FX_KIDS + 5)] = s1
+        s0, s1 = fx_append(lb[GEN ** (2 * FX_KIDS + 4)], lb[GEN ** (2 * FX_KIDS + 5)], fs[0], fs[1])
+        lb[GEN ** (2 * FX_KIDS + 6)] = s0
+        lb[GEN ** (2 * FX_KIDS + 7)] = s1
     else:
-        lb[GEN ** (2 * FX_KIDS + 4)] = lb[GEN ** (2 * FX_KIDS + 2)]
-        lb[GEN ** (2 * FX_KIDS + 5)] = lb[GEN ** (2 * FX_KIDS + 3)]
+        lb[GEN ** (2 * FX_KIDS + 6)] = lb[GEN ** (2 * FX_KIDS + 4)]
+        lb[GEN ** (2 * FX_KIDS + 7)] = lb[GEN ** (2 * FX_KIDS + 5)]
     # A faucet claim's successor evidence's fact, after it.
     fs_on = hint_witness("fx_fsucc_on")
     assert fs_on * fs_on == fs_on
     if fs_on == 1:
         ff = fx_faucet_successor(tab, bt)
-        q0, q1 = fx_append(lb[GEN ** (2 * FX_KIDS + 4)], lb[GEN ** (2 * FX_KIDS + 5)], ff[0], ff[1])
-        lb[GEN ** (2 * FX_KIDS + 6)] = q0
-        lb[GEN ** (2 * FX_KIDS + 7)] = q1
-    else:
-        lb[GEN ** (2 * FX_KIDS + 6)] = lb[GEN ** (2 * FX_KIDS + 4)]
-        lb[GEN ** (2 * FX_KIDS + 7)] = lb[GEN ** (2 * FX_KIDS + 5)]
-    # A reserve release's fact, after it.
-    rl_on = hint_witness("fx_rel_on")
-    assert rl_on * rl_on == rl_on
-    if rl_on == 1:
-        fr = fx_release(tab, bt)
-        q0, q1 = fx_append(lb[GEN ** (2 * FX_KIDS + 6)], lb[GEN ** (2 * FX_KIDS + 7)], fr[0], fr[1])
+        q0, q1 = fx_append(lb[GEN ** (2 * FX_KIDS + 6)], lb[GEN ** (2 * FX_KIDS + 7)], ff[0], ff[1])
         lb[GEN ** (2 * FX_KIDS + 8)] = q0
         lb[GEN ** (2 * FX_KIDS + 9)] = q1
     else:
         lb[GEN ** (2 * FX_KIDS + 8)] = lb[GEN ** (2 * FX_KIDS + 6)]
         lb[GEN ** (2 * FX_KIDS + 9)] = lb[GEN ** (2 * FX_KIDS + 7)]
+    # A reserve release's fact, after it.
+    rl_on = hint_witness("fx_rel_on")
+    assert rl_on * rl_on == rl_on
+    if rl_on == 1:
+        fr = fx_release(tab, bt)
+        q0, q1 = fx_append(lb[GEN ** (2 * FX_KIDS + 8)], lb[GEN ** (2 * FX_KIDS + 9)], fr[0], fr[1])
+        lb[GEN ** (2 * FX_KIDS + 10)] = q0
+        lb[GEN ** (2 * FX_KIDS + 11)] = q1
+    else:
+        lb[GEN ** (2 * FX_KIDS + 10)] = lb[GEN ** (2 * FX_KIDS + 8)]
+        lb[GEN ** (2 * FX_KIDS + 11)] = lb[GEN ** (2 * FX_KIDS + 9)]
     # A credit's source, after it: a carry child owing nothing (discharged), whose cells name the payer's network,
     # genesis, device, position, terms, authority fact and keys.
     so_on = hint_witness("fx_src_on")
@@ -1788,25 +1807,7 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
         so[GEN ** 14] = car[GEN ** 36]
         so[GEN ** 15] = car[GEN ** 37]
         fq = ef_chunk(so, 0, GEN ** 4, 64, 10)
-        q0, q1 = fx_append(lb[GEN ** (2 * FX_KIDS + 8)], lb[GEN ** (2 * FX_KIDS + 9)], fq[0], fq[1])
-        lb[GEN ** (2 * FX_KIDS + 10)] = q0
-        lb[GEN ** (2 * FX_KIDS + 11)] = q1
-    else:
-        lb[GEN ** (2 * FX_KIDS + 10)] = lb[GEN ** (2 * FX_KIDS + 8)]
-        lb[GEN ** (2 * FX_KIDS + 11)] = lb[GEN ** (2 * FX_KIDS + 9)]
-    # Research build: an acceptance bundle's fact, last: a child that is a run of the bundle's segments from its
-    # first byte to its last (bundle_seg.py), whose end is the acceptance fact.
-    ac_on = hint_witness("fx_acc_on")
-    assert ac_on * ac_on == ac_on
-    if ac_on == 1:
-        xa = hint_witness("fx_acc")
-        assert ncg != 1
-        assert log(xa) < log(ncg)
-        bk = cv * xa ** stride * GEN ** off
-        assert bk[GEN ** 0] == 5
-        assert bk[GEN ** 6] == 1
-        assert bk[GEN ** 7] == 1
-        q0, q1 = fx_append(lb[GEN ** (2 * FX_KIDS + 10)], lb[GEN ** (2 * FX_KIDS + 11)], bk[GEN ** 4], bk[GEN ** 5])
+        q0, q1 = fx_append(lb[GEN ** (2 * FX_KIDS + 10)], lb[GEN ** (2 * FX_KIDS + 11)], fq[0], fq[1])
         lb[GEN ** (2 * FX_KIDS + 12)] = q0
         lb[GEN ** (2 * FX_KIDS + 13)] = q1
     else:
