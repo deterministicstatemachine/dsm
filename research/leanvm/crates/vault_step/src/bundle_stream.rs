@@ -359,6 +359,7 @@ enum Kind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u64)]
 enum Slot {
     DevidA,
     DevidB,
@@ -863,6 +864,128 @@ impl State {
     }
 }
 
+/// The messages, by the code the segment program gives them.
+pub const MSGS: [Msg; 9] = [
+    Msg::Bundle,
+    Msg::Request,
+    Msg::Receipt,
+    Msg::Countersign,
+    Msg::WriteSet,
+    Msg::Write,
+    Msg::Witness { receive: false },
+    Msg::Witness { receive: true },
+    Msg::Path,
+];
+
+/// A message's code in the segment program.
+pub fn msg_code(m: Msg) -> u32 {
+    MSGS.iter().position(|x| *x == m).expect("a message") as u32
+}
+
+/// The level a message's frame sits at: each message type is entered only from its one parent.
+pub fn msg_level(m: Msg) -> u32 {
+    match m {
+        Msg::Bundle => 0,
+        Msg::Request | Msg::Receipt | Msg::Countersign => 1,
+        Msg::WriteSet => 2,
+        Msg::Write => 3,
+        Msg::Witness { .. } => 4,
+        Msg::Path => 5,
+    }
+}
+
+/// The fields a message must hold by its end, bit n.
+pub fn required_bits(m: Msg) -> u64 {
+    required(m)
+}
+
+/// How many fields a message must hold by its end.
+pub fn required_count(m: Msg) -> u32 {
+    required(m).count_ones()
+}
+
+/// Whether field `number` of `msg` is one the message must hold.
+pub fn is_required(m: Msg, number: u32) -> bool {
+    required(m) >> number & 1 == 1
+}
+
+/// A run's code in the segment program: plain, the request's signature, SIG A, EK cert A, SIG B, EK cert B, the
+/// operation.
+pub fn run_code(k: RunKind) -> u32 {
+    match k {
+        RunKind::Plain => 0,
+        RunKind::RequestSig => 1,
+        RunKind::Sig(Sig::SigA) => 2,
+        RunKind::Sig(Sig::CertA) => 3,
+        RunKind::Sig(Sig::SigB) => 4,
+        RunKind::Sig(Sig::CertB) => 5,
+        RunKind::Op => 6,
+    }
+}
+
+/// One arm of the segment program for a canonical message's field: what `schema` says of it, as integers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CanonicalArm {
+    pub msg: Msg,
+    pub number: u32,
+    pub wire: u8,
+    /// 0 opaque (p1..=p2 bytes), 1 nested (p1 the message's code, p2..=p3 bytes, p3 = 0 unbounded), 2 a 32-byte
+    /// value (p1 its slot), 3 an EK key (p1 = 1 for A), 4 a prior (p1 = 1 for A), 5 a signature (p1 its run code),
+    /// 6 empty, 7 a uint (p1 = 1 nonzero), 8 a height set, 9 siblings.
+    pub kind: u32,
+    pub p1: u64,
+    pub p2: u64,
+    pub p3: u64,
+    pub required: bool,
+    pub repeated: bool,
+    /// 1 the receipt's commitment takes it, 0 a receipt field it does not take, 2 outside the receipt.
+    pub commit: u32,
+    /// Its place in the ascending order (a write's leaf: 1).
+    pub ordered: u32,
+}
+
+/// The segment program's canonical arms: every field `schema` names, messages in code order, numbers ascending.
+pub fn canonical_arms() -> Vec<CanonicalArm> {
+    let mut out = Vec::new();
+    for msg in MSGS {
+        for number in 1..64u32 {
+            let Some(s) = schema(msg, number) else { continue };
+            let (kind, p1, p2, p3) = match s.kind {
+                Kind::Opaque { min, max } => (0, min, max, 0),
+                Kind::Nested(m, min, max) => (1, u64::from(msg_code(m)), min, if max == u64::MAX { 0 } else { max }),
+                Kind::Value(slot) => (2, slot as u64, 0, 0),
+                Kind::Key(a) => (3, u64::from(a), 0, 0),
+                Kind::Prior(a) => (4, u64::from(a), 0, 0),
+                Kind::Sig(which) => (5, u64::from(run_code(RunKind::Sig(which))), 0, 0),
+                Kind::Empty => (6, 0, 0, 0),
+                Kind::Uint { nonzero } => (7, u64::from(nonzero), 0, 0),
+                Kind::Heights => (8, 0, 0, 0),
+                Kind::Siblings => (9, 0, 0, 0),
+            };
+            let commit = match msg {
+                Msg::Receipt => u32::from(s.committed),
+                Msg::WriteSet | Msg::Write | Msg::Witness { .. } | Msg::Path => 1,
+                _ => 2,
+            };
+            let ordered = if msg == Msg::Write && matches!(number, 1 | 6 | 7) { 1 } else { number };
+            out.push(CanonicalArm {
+                msg,
+                number,
+                wire: s.wire,
+                kind,
+                p1,
+                p2,
+                p3,
+                required: is_required(msg, number),
+                repeated: s.repeated,
+                commit,
+                ordered,
+            });
+        }
+    }
+    out
+}
+
 /// The prover's side: where the transfer request's last top-level fields 5 and 11 begin (the ones prost keeps), by
 /// prost's own reading of the request.
 fn request_lasts(b: &[u8]) -> Vec<u64> {
@@ -922,6 +1045,29 @@ pub fn decode(b: &[u8]) -> Checked<(AcceptanceFact, Vec<State>)> {
 /// The decode as the prover traces it: the fact, and each step's state before it and what it did.
 pub fn trace(b: &[u8], take: &dyn Fn(u64) -> Option<u64>) -> Checked<(AcceptanceFact, Vec<(State, Op)>)> {
     decode_with(b, prover_ahead(b)?, &request_lasts(b), take)
+}
+
+/// The prover's trace up to where the decode stops: each step's state before it and what it did, the state it
+/// reached, and why it stopped if it refused (the fact when it did not).
+pub fn trace_until(b: &[u8], take: &dyn Fn(u64) -> Option<u64>) -> (Vec<(State, Op)>, State, Checked<AcceptanceFact>) {
+    let len = b.len() as u64;
+    let ahead = match prover_ahead(b) {
+        Ok(a) => a,
+        Err(_) => Ahead { pk_a: [0; PK_BYTES], pk_b: [0; PK_BYTES], a_prior: None, b_prior: None },
+    };
+    let lasts = request_lasts(b);
+    let mut s = State::start(len, ahead);
+    let mut steps = Vec::new();
+    while !s.done(len) {
+        let before = s.clone();
+        let hint = Hint { last: lasts.contains(&s.p), take: take(s.p) };
+        match s.step(b, hint) {
+            Ok(op) => steps.push((before, op)),
+            Err(e) => return (steps, before, Err(e)),
+        }
+    }
+    let fact = s.finish(len);
+    (steps, s, fact)
 }
 
 /// The decode with the values given ahead, the request fields taken as last (by key position) and the cut points

@@ -1,8 +1,11 @@
 //! The bundle segment program (`guests/bundle_seg.py`, research build): its constants, the cells of a stream state
 //! as the program holds them, and programs built from its functions with a main of a test's own.
 
-use crate::bundle_stream::{Stream, cv_bytes, SLOTS};
+use crate::bundle_stream::{
+    self as bst, CanonicalArm, Frame, Msg, Op, State, Stream, cv_bytes, SLOTS,
+};
 use crate::program::{cell, cells, gp, literal, Witness};
+use crate::reference::D32;
 use isa::Program;
 use primitives::field::F128;
 use std::collections::BTreeMap;
@@ -14,12 +17,120 @@ pub const STREAM_CELLS: usize = 39;
 
 const MAIN: &str = "# ================================================================== main\n";
 
+/// The decode's state cells (the control cells, six frames, what has been read).
+pub const STATE_CELLS: usize = 86;
+/// The end arms' messages, by code: the request, receipt, countersign, step writes, a write, an account witness, a
+/// receive witness, a path.
+pub const END_MSGS: [u32; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+
+fn list<T: ToString>(v: impl IntoIterator<Item = T>) -> String {
+    let v: Vec<String> = v.into_iter().map(|x| x.to_string()).collect();
+    format!("[{}]", v.join(", "))
+}
+
+fn cell_list(v: &[F128]) -> String {
+    list(v.iter().map(|c| literal(*c)))
+}
+
+/// An EK step address's stream after its tag, its zero byte and the key's key and length (0a 40).
+fn ek_start() -> Stream {
+    let mut s = Stream::tagged(bst::TAG_EK_CERT_STEP);
+    s.absorb(&[0x0a, 0x40]);
+    s
+}
+
+/// The arm numbers: the canonical fields', then the ends', the runs', the request's.
+pub struct Arms {
+    pub canonical: Vec<CanonicalArm>,
+}
+
+impl Arms {
+    pub fn new() -> Self {
+        Arms { canonical: bst::canonical_arms() }
+    }
+    pub fn end(&self) -> u32 {
+        self.canonical.len() as u32
+    }
+    pub fn run(&self) -> u32 {
+        self.end() + 8
+    }
+    pub fn req(&self) -> u32 {
+        self.end() + 15
+    }
+    pub fn count(&self) -> u32 {
+        self.end() + 33
+    }
+    pub fn field(&self, msg: Msg, number: u32) -> Option<u32> {
+        self.canonical.iter().position(|a| a.msg == msg && a.number == number).map(|i| i as u32)
+    }
+}
+
+impl Default for Arms {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A canonical field's key bytes.
+fn key_bytes(a: &CanonicalArm) -> (u64, u64, u64) {
+    let key = u64::from(a.number) << 3 | u64::from(a.wire);
+    if key < 128 { (1, key, 0) } else { (2, key & 127, key >> 7) }
+}
+
 pub fn placeholders() -> BTreeMap<String, String> {
     let iv: Vec<u8> = verifier::blake3::IV.iter().flat_map(|w| w.to_le_bytes()).collect();
-    [("B3_IV0_PLACEHOLDER", literal(cell(&iv[..16]))), ("B3_IV1_PLACEHOLDER", literal(cell(&iv[16..])))]
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v))
-        .collect()
+    let arms = Arms::new();
+    let cf = &arms.canonical;
+    let col = |f: &dyn Fn(&CanonicalArm) -> u64| list(cf.iter().map(f));
+    let defaults = crate::acceptance::device_defaults();
+    let def: Vec<F128> = defaults[..256].iter().flat_map(|d| cells(d)).collect();
+    let fact = cells(&crate::reference::h(crate::credit_facts::TAG_ACCEPTANCE_FACT, &[]));
+    let mut bytes = vec![F128::new(0, 0); 7];
+    let pad = |b: &[u8]| {
+        let mut c = [0u8; 16];
+        c[..b.len()].copy_from_slice(b);
+        cell(&c)
+    };
+    bytes[1] = pad(&[0x1a, 0x20]);
+    bytes[3] = pad(&[0x22, 0x20]);
+    bytes[5] = pad(&[0x12, 0xc0, 0x85, 0x03]);
+    let end_msgs: Vec<Msg> = END_MSGS.iter().map(|&c| bst::MSGS[c as usize]).collect();
+    [
+        ("B3_IV0_PLACEHOLDER", literal(cell(&iv[..16]))),
+        ("B3_IV1_PLACEHOLDER", literal(cell(&iv[16..]))),
+        ("BS_NCF_PLACEHOLDER", cf.len().to_string()),
+        ("BS_A_END_PLACEHOLDER", arms.end().to_string()),
+        ("BS_A_RUN_PLACEHOLDER", arms.run().to_string()),
+        ("BS_A_REQ_PLACEHOLDER", arms.req().to_string()),
+        ("BS_NARMS_PLACEHOLDER", arms.count().to_string()),
+        ("CF_MSG_PLACEHOLDER", col(&|a| u64::from(bst::msg_code(a.msg)))),
+        ("CF_LVL_PLACEHOLDER", col(&|a| u64::from(bst::msg_level(a.msg)))),
+        ("CF_ORD_PLACEHOLDER", col(&|a| u64::from(a.ordered))),
+        ("CF_KIND_PLACEHOLDER", col(&|a| u64::from(a.kind))),
+        ("CF_P1_PLACEHOLDER", col(&|a| a.p1)),
+        ("CF_P2_PLACEHOLDER", col(&|a| a.p2)),
+        ("CF_P3_PLACEHOLDER", col(&|a| a.p3)),
+        ("CF_REQ_PLACEHOLDER", col(&|a| u64::from(a.required))),
+        ("CF_REP_PLACEHOLDER", col(&|a| u64::from(a.repeated))),
+        ("CF_COM_PLACEHOLDER", col(&|a| u64::from(a.commit))),
+        ("CF_KN_PLACEHOLDER", col(&|a| key_bytes(a).0)),
+        ("CF_K0_PLACEHOLDER", col(&|a| key_bytes(a).1)),
+        ("CF_K1_PLACEHOLDER", col(&|a| key_bytes(a).2)),
+        ("END_MSG_PLACEHOLDER", list(END_MSGS)),
+        ("END_LVL_PLACEHOLDER", list(end_msgs.iter().map(|m| bst::msg_level(*m)))),
+        ("END_NREQ_PLACEHOLDER", list(end_msgs.iter().map(|m| bst::required_count(*m)))),
+        ("BS_SIG0_PLACEHOLDER", cell_list(&stream_cells(&Stream::tagged(crate::credit_facts::TAG_SIG_BYTES)))),
+        ("BS_OP0_PLACEHOLDER", cell_list(&stream_cells(&Stream::default()))),
+        ("BS_OPT0_PLACEHOLDER", cell_list(&stream_cells(&Stream::tagged(crate::econ::TAG_OPERATION_DIGEST)))),
+        ("BS_EK0_PLACEHOLDER", cell_list(&stream_cells(&ek_start()))),
+        ("BS_BYTES_PLACEHOLDER", cell_list(&bytes)),
+        ("BS_DEF_PLACEHOLDER", cell_list(&def)),
+        ("BS_FACT0_PLACEHOLDER", literal(fact[0])),
+        ("BS_FACT1_PLACEHOLDER", literal(fact[1])),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect()
 }
 
 /// The program of the file's functions and `main`.
@@ -69,5 +180,230 @@ impl Streams {
 
     pub fn witness(self) -> Witness {
         self.0.into_iter().collect()
+    }
+}
+
+/// The program's coordinates: bundle byte j is byte 32 + j of M (the address's tag and its zero byte first).
+pub const M_OFF: u64 = 32;
+
+fn zeros(n: usize) -> Vec<F128> {
+    vec![F128::new(0, 0); n]
+}
+
+/// The canonical frames, each at its message's level (the request's groups are not frames of their own here).
+fn canonical_frames(s: &State) -> Vec<&Frame> {
+    s.frames.iter().filter(|f| !(f.msg == Msg::Request && f.level > 0)).collect()
+}
+
+/// The request groups' chain at the top group: its number and the chain below it (none open: 0 and zeros).
+pub fn group_chain(frames: &[Frame]) -> (u64, D32) {
+    let mut gn = 0u64;
+    let mut gh = [0u8; 32];
+    for f in frames.iter().filter(|f| f.msg == Msg::Request && f.level > 0) {
+        let mut block = [0u8; 64];
+        block[..32].copy_from_slice(&gh);
+        block[32..40].copy_from_slice(&gn.to_le_bytes());
+        gh = *blake3::hash(&block).as_bytes();
+        gn = u64::from(f.group);
+    }
+    (gn, gh)
+}
+
+/// Whether the receipt's commitment is taking the receipt's bytes: the receipt open, and its last field one it
+/// takes (or its step writes open).
+fn committing(s: &State) -> bool {
+    let arms = bst::canonical_arms();
+    s.frames.iter().any(|f| {
+        f.msg == Msg::Receipt
+            && arms.iter().any(|a| a.msg == Msg::Receipt && a.ordered == f.last && a.commit == 1)
+    })
+}
+
+/// The decode's state as the program holds it between segments: its cells (the stream pointers zero) and its three
+/// streams (the commitment's, and a run's two, zero when none).
+pub fn state_cells(s: &State) -> (Vec<F128>, [Vec<F128>; 3]) {
+    let one = gp(0);
+    let mut c = zeros(STATE_CELLS);
+    let p = gp(M_OFF + s.p);
+    let con = committing(s);
+    let top = s.frames.last().expect("a frame");
+    let (gn, gh) = group_chain(&s.frames);
+    let g = &s.got;
+    let have = [
+        g.request_sig.is_some(),
+        g.operation.is_some(),
+        g.cert_a.is_some(),
+        g.sig_a.is_some(),
+        g.pk_a_read,
+        g.cert_b.is_some(),
+        g.sig_b.is_some(),
+        g.pk_b_read,
+        g.countersign_c,
+    ]
+    .iter()
+    .filter(|x| **x)
+    .count();
+    c[0] = p;
+    c[1] = gp(s.run);
+    c[2] = gp(u64::from(bst::run_code(s.kind)));
+    c[3] = F128::new(u64::from(con), 0);
+    c[4] = if con { p } else { one };
+    c[5] = gp(u64::from(bst::msg_level(top.msg)));
+    c[6] = if top.msg == Msg::Request { gp(u64::from(top.level)) } else { one };
+    c[7] = F128::new(gn, 0);
+    let ghc = cells(&gh);
+    c[8] = ghc[0];
+    c[9] = ghc[1];
+    c[13] = gp(have as u64);
+    for f in canonical_frames(s) {
+        let b = 14 + 6 * bst::msg_level(f.msg) as usize;
+        c[b] = gp(M_OFF + f.end);
+        c[b + 1] = gp(u64::from(f.last));
+        c[b + 2] = gp(u64::from((f.seen & bst::required_bits(f.msg)).count_ones()));
+        c[b + 3] = F128::new(u64::from(bst::msg_code(f.msg)), 0);
+        if let Some(h) = f.heights {
+            let hc = cells(&h);
+            c[b + 4] = hc[0];
+            c[b + 5] = hc[1];
+        }
+    }
+    let mut put = |at: usize, v: Option<D32>| {
+        if let Some(v) = v {
+            let vc = cells(&v);
+            c[50 + at] = vc[0];
+            c[50 + at + 1] = vc[1];
+        }
+    };
+    put(0, g.request_sig);
+    put(2, g.operation.map(|o| o.0));
+    put(4, g.operation.map(|o| o.1));
+    put(6, g.devid_a);
+    put(8, g.devid_b);
+    put(10, g.parent_tip);
+    put(12, g.child_tip);
+    put(14, g.commitment);
+    put(16, g.cert_a.map(|x| x.0));
+    put(18, g.cert_a.map(|x| x.1));
+    put(20, g.sig_a);
+    put(22, g.cert_b.map(|x| x.0));
+    put(24, g.cert_b.map(|x| x.1));
+    put(26, g.sig_b);
+    put(28, g.b_parent);
+    put(30, g.b_child);
+    c[82] = F128::new(u64::from(g.a_prior_read), 0);
+    c[83] = F128::new(u64::from(g.b_prior_read), 0);
+    c[84] = F128::new(u64::from(g.taken5), 0);
+    c[85] = F128::new(u64::from(g.taken11), 0);
+    let stream = |x: &Option<Stream>| match x {
+        Some(st) => stream_cells(st),
+        None => zeros(STREAM_CELLS),
+    };
+    (c, [stream_cells(&s.commit), stream(&s.sig), stream(&s.second)])
+}
+
+/// The values given ahead, as the program takes them: A's key, B's key, A's prior flag and prior, B's.
+pub fn ahead_cells(a: &bst::Ahead) -> Vec<F128> {
+    let mut out: Vec<F128> = a.pk_a.chunks(16).map(cell).collect();
+    out.extend(a.pk_b.chunks(16).map(cell));
+    for prior in [a.a_prior, a.b_prior] {
+        out.push(F128::new(u64::from(prior.is_some()), 0));
+        match prior {
+            Some(p) => out.extend(cells(&p)),
+            None => out.extend(zeros(2)),
+        }
+    }
+    out
+}
+
+/// A varint's byte count at q (at most ten counted).
+fn varint_len(b: &[u8], q: u64) -> u64 {
+    let mut n = 0u64;
+    while n < 10 {
+        let at = (q + n) as usize;
+        if at >= b.len() {
+            return n + 1;
+        }
+        n += 1;
+        if b[at] < 0x80 {
+            return n;
+        }
+    }
+    n
+}
+
+/// The hints of one step, from the state before it and what it did.
+pub fn step_hints(arms: &Arms, b: &[u8], s: &State, op: Op, w: &mut Streams) {
+    let defaults = crate::acceptance::device_defaults();
+    match op {
+        Op::Run { take, .. } => {
+            w.push("bs_op", vec![gp(u64::from(arms.run() + bst::run_code(s.kind)))]);
+            w.push("bs_take", vec![gp(take)]);
+        }
+        Op::End(msg) => {
+            let e = END_MSGS.iter().position(|&c| c == bst::msg_code(msg)).expect("an end arm") as u32;
+            w.push("bs_op", vec![gp(u64::from(arms.end() + e))]);
+        }
+        Op::Field(msg, number) => {
+            let k = arms.field(msg, number).expect("a canonical arm");
+            let a = &arms.canonical[k as usize];
+            w.push("bs_op", vec![gp(u64::from(k))]);
+            let kn = key_bytes(a).0;
+            let n = varint_len(b, s.p + kn);
+            w.push("bs_n", vec![gp(n - 1)]);
+            if a.kind == 9 {
+                let top = s.frames.last().expect("a frame");
+                let hs = match top.heights {
+                    Some(h) => h,
+                    None => [0u8; 32],
+                };
+                let v = (s.p + kn + n) as usize;
+                let mut j = 0usize;
+                for x in 0..256usize {
+                    if hs[x / 8] >> (7 - x % 8) & 1 == 1 {
+                        let at = v + 32 * j;
+                        let differs = b.get(at..at + 16).is_some_and(|sib| sib != &defaults[x][..16]);
+                        w.push("bs_sx", vec![gp(x as u64), F128::new(u64::from(differs), 0)]);
+                        j += 1;
+                    }
+                }
+            }
+        }
+        Op::Request { number, wire, last, inner } => {
+            let r = if inner {
+                match wire {
+                    4 => 12,
+                    0 => 13,
+                    1 => 14,
+                    2 => 15,
+                    5 => 16,
+                    _ => 17,
+                }
+            } else {
+                match (number, wire) {
+                    (5, _) => u32::from(last),
+                    (11, _) => 2 + u32::from(last),
+                    (15, _) => 4,
+                    (13, _) => 5,
+                    (14, _) => 6,
+                    (_, 0) => 7,
+                    (_, 1) => 8,
+                    (_, 2) => 9,
+                    (_, 5) => 10,
+                    _ => 11,
+                }
+            };
+            w.push("bs_op", vec![gp(u64::from(arms.req() + r))]);
+            let n1 = varint_len(b, s.p);
+            w.push("bs_n", vec![gp(n1 - 1)]);
+            if matches!(r, 0..=7 | 9 | 13 | 15) {
+                w.push("bs_n", vec![gp(varint_len(b, s.p + n1) - 1)]);
+            }
+            if r == 12 {
+                let below = &s.frames[..s.frames.len() - 1];
+                let (gn, gh) = group_chain(below);
+                let ghc = cells(&gh);
+                w.push("bs_gpop", vec![F128::new(gn, 0), ghc[0], ghc[1]]);
+            }
+        }
     }
 }
