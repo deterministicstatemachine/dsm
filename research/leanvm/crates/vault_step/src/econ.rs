@@ -1535,3 +1535,206 @@ pub fn vector_first<'a>(fields: &std::collections::BTreeMap<&str, &'a [u8]>) -> 
         fields.get("first_release")?,
     ))
 }
+
+// ── A peer credit's write set ────────────────────────────────────────────────
+//
+// `verify_operation_write_set`'s Transfer arm for a recipient (write_set.rs 421-458, 1433-1525) with
+// `verify_transition_provenance`'s consumed-source rule (provenance.rs 1345-1393), on the bytes of a credit Core's
+// own step check accepted (`dsm_sdk` test `a_credit_vector_is_what_cores_check_of_the_credit_reads`). Two mutations
+// in ascending key order, the second's siblings taken after the first is applied: the consumed-source leaf written
+// from absent naming this operation, and the balance raised by exactly the amount. What the source itself was, the
+// payer's debit and the acceptance bundle, is the payer's carry and the bundle's facts, not this.
+
+pub const TAG_SOURCE_PEER_DEBIT: &[u8] = b"DSM/econ-source/validated-peer-debit/v1";
+pub const TAG_CONSUMED_SOURCE_KEY: &[u8] = b"DSM/economic-consumed-source-key/v1";
+/// `class::ECONOMIC_CONSUMED_SOURCE_STATE`.
+pub const CLASS_CONSUMED_SOURCE: u16 = 0x0022;
+/// `class` of `CreditSourceValidatedPeerDebit`.
+pub const CLASS_PEER_DEBIT_SOURCE: u16 = 0x0025;
+
+/// `CreditSourceValidatedPeerDebit`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerSource {
+    pub credit_mutation_index: u32,
+    pub peer_genesis: D32,
+    pub peer_devid: D32,
+    pub peer_position: u64,
+    pub peer_debit_index: u32,
+    pub acceptance_addr: D32,
+}
+
+/// One mutation of a credit's witness: its leaf before and after as nodes, and its siblings, deepest first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CreditLeaf {
+    /// The consumed-source leaf, absent before: the source id and the operation that consumed it.
+    Consumed { source_id: D32, consumer: D32 },
+    /// The balance leaf, `before` (zero when absent) to `after`.
+    Balance { policy_commit: D32, before: u64, after: u64 },
+}
+
+/// `EconomicTransitionWitness` of a peer credit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreditWitness {
+    pub root_prev: D32,
+    pub root: D32,
+    pub operation_id: D32,
+    pub operation_digest: D32,
+    /// The two mutations in the witness's order, each with its siblings.
+    pub mutations: [(CreditLeaf, Vec<D32>); 2],
+    pub source: PeerSource,
+    pub addr: D32,
+}
+
+/// `validated_peer_debit_source_id`.
+pub fn peer_debit_source_id(s: &PeerSource) -> D32 {
+    h(
+        TAG_SOURCE_PEER_DEBIT,
+        &[&s.peer_genesis, &s.peer_devid, &s.peer_position.to_be_bytes(), &s.peer_debit_index.to_be_bytes()],
+    )
+}
+
+/// `keys::consumed_source_key`.
+pub fn consumed_source_key(genesis: &D32, device: &D32, source_id: &D32) -> D32 {
+    h(TAG_CONSUMED_SOURCE_KEY, &[genesis, device, source_id])
+}
+
+/// A consumed-source leaf's node.
+pub fn consumed_leaf(key: &D32, source_id: &D32, consumer: &D32) -> D32 {
+    let state = [&CLASS_CONSUMED_SOURCE.to_be_bytes()[..], &1u16.to_be_bytes(), source_id, consumer].concat();
+    econ_leaf(key, &h(TAG_LEAF_STATE, &[&state]))
+}
+
+fn credit_mutation(c: &mut Cursor<'_>) -> Checked<(CreditLeaf, Vec<D32>)> {
+    const WHAT: &str = "the witness does not decode";
+    c.envelope(CLASS_MUTATION, 1)?;
+    let pre = c.u8()?;
+    let leaf = match pre {
+        0 => {
+            require(c.u8()? == 1, "a credit's mutation writes a leaf")?;
+            match c.u16()? {
+                CLASS_CONSUMED_SOURCE => {
+                    require(c.u16()? == 1, WHAT)?;
+                    CreditLeaf::Consumed { source_id: c.digest()?, consumer: c.digest()? }
+                }
+                CLASS_BALANCE => {
+                    require(c.u16()? == 1, WHAT)?;
+                    let (policy_commit, after) = (c.digest()?, c.u64()?);
+                    require(after != 0, "ZeroBalanceLeafMustBeAbsent")?;
+                    CreditLeaf::Balance { policy_commit, before: 0, after }
+                }
+                _ => return Err(Refused("mutation shape outside this operation's write set")),
+            }
+        }
+        1 => {
+            let (policy_commit, before) = balance(c)?;
+            require(c.u8()? == 1, "a credit leaves its balance present")?;
+            let (asset, after) = balance(c)?;
+            require(asset == policy_commit, "MutationClassMismatch")?;
+            CreditLeaf::Balance { policy_commit, before, after }
+        }
+        _ => return Err(Refused(WHAT)),
+    };
+    let siblings = (0..HEIGHT).map(|_| c.digest()).collect::<Checked<Vec<D32>>>()?;
+    Ok((leaf, siblings))
+}
+
+/// `decode_transition_witness` for a peer credit: two mutations, one peer-debit source.
+pub fn credit_witness(bytes: &[u8]) -> Checked<CreditWitness> {
+    const WHAT: &str = "the witness does not decode";
+    let mut c = Cursor::new(bytes, WHAT);
+    c.envelope(CLASS_WITNESS, 2)?;
+    let (root_prev, root, operation_id, operation_digest) = (c.digest()?, c.digest()?, c.digest()?, c.digest()?);
+    require(c.u32()? == 2, "a peer credit is its consumed source and its balance")?;
+    let mutations = [credit_mutation(&mut c)?, credit_mutation(&mut c)?];
+    require(c.u32()? == 1, "exactly one credit source")?;
+    c.envelope(CLASS_PEER_DEBIT_SOURCE, 1)?;
+    let source = PeerSource {
+        credit_mutation_index: c.u32()?,
+        peer_genesis: c.digest()?,
+        peer_devid: c.digest()?,
+        peer_position: c.u64()?,
+        peer_debit_index: c.u32()?,
+        acceptance_addr: c.digest()?,
+    };
+    c.end()?;
+    Ok(CreditWitness { root_prev, root, operation_id, operation_digest, mutations, source, addr: h(TAG_TRANSITION_WITNESS, &[bytes]) })
+}
+
+/// A credit witness's bytes, as `credit_witness` decodes them.
+pub fn credit_witness_bytes(w: &CreditWitness) -> Vec<u8> {
+    let balance = |pc: &D32, amount: u64| [&CLASS_BALANCE.to_be_bytes()[..], &1u16.to_be_bytes(), pc, &amount.to_be_bytes()].concat();
+    let mut b = [CLASS_WITNESS.to_be_bytes(), 2u16.to_be_bytes()].concat();
+    b.extend([&w.root_prev[..], &w.root, &w.operation_id, &w.operation_digest, &2u32.to_be_bytes()].concat());
+    for (leaf, siblings) in &w.mutations {
+        b.extend([&CLASS_MUTATION.to_be_bytes()[..], &1u16.to_be_bytes()].concat());
+        match leaf {
+            CreditLeaf::Consumed { source_id, consumer } => {
+                b.extend([&[0u8, 1][..], &CLASS_CONSUMED_SOURCE.to_be_bytes(), &1u16.to_be_bytes(), source_id, consumer].concat());
+            }
+            CreditLeaf::Balance { policy_commit, before: 0, after } => {
+                b.extend([0u8, 1]);
+                b.extend(balance(policy_commit, *after));
+            }
+            CreditLeaf::Balance { policy_commit, before, after } => {
+                b.push(1);
+                b.extend(balance(policy_commit, *before));
+                b.push(1);
+                b.extend(balance(policy_commit, *after));
+            }
+        }
+        siblings.iter().for_each(|s| b.extend(s));
+    }
+    let s = &w.source;
+    b.extend(1u32.to_be_bytes());
+    b.extend([&CLASS_PEER_DEBIT_SOURCE.to_be_bytes()[..], &1u16.to_be_bytes(), &s.credit_mutation_index.to_be_bytes()].concat());
+    b.extend([&s.peer_genesis[..], &s.peer_devid, &s.peer_position.to_be_bytes(), &s.peer_debit_index.to_be_bytes(), &s.acceptance_addr].concat());
+    b
+}
+
+/// What a credit's write set establishes, for the step's statement and the facts it owes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreditWriteSet {
+    pub source: PeerSource,
+    pub source_id: D32,
+    pub policy_commit: D32,
+    pub amount: u64,
+}
+
+/// `verify_operation_write_set` for a credit of `amount` of `policy_commit` to (`genesis`, `device`) by operation
+/// `operation_id`, with the consumed-source rule: the root chain `root_prev` → r_1 → `root` over the two mutations
+/// in ascending key order, the consumed leaf from absent naming this operation under this register's key for the
+/// source the witness names, the balance up by exactly `amount`, the source funding the balance mutation.
+pub fn credit_write_set(w: &CreditWitness, genesis: &D32, device: &D32, policy_commit: &D32, amount: u64) -> Checked<CreditWriteSet> {
+    require(amount != 0, "a credit of nothing")?;
+    let source_id = peer_debit_source_id(&w.source);
+    let mut root = w.root_prev;
+    let mut keys = Vec::with_capacity(2);
+    let mut balance_at = None;
+    let mut consumed = 0;
+    for (i, (leaf, siblings)) in w.mutations.iter().enumerate() {
+        let (key, pre, post) = match leaf {
+            CreditLeaf::Consumed { source_id: s, consumer } => {
+                require(*s == source_id, "SourceNotRecordedAsConsumed")?;
+                require(*consumer == w.operation_id, "ConsumedByAnotherOperation")?;
+                consumed += 1;
+                let key = consumed_source_key(genesis, device, s);
+                (key, ABSENT_LEAF, consumed_leaf(&key, s, consumer))
+            }
+            CreditLeaf::Balance { policy_commit: pc, before, after } => {
+                require(pc == policy_commit, "AssetMismatch")?;
+                require(before.checked_add(amount) == Some(*after), "AmountMismatch")?;
+                balance_at = Some(i as u32);
+                let key = balance_key(genesis, device, pc);
+                (key, balance_leaf(&key, pc, *before), balance_leaf(&key, pc, *after))
+            }
+        };
+        require(root_from_path(&key, pre, siblings) == root, "PreStateNotInRoot")?;
+        root = root_from_path(&key, post, siblings);
+        keys.push(key);
+    }
+    require(consumed == 1 && balance_at.is_some(), "a credit is one consumed source and one balance")?;
+    require(keys[0] < keys[1], "mutations out of key order")?;
+    require(root == w.root, "PostRootMismatch")?;
+    require(balance_at == Some(w.source.credit_mutation_index), "the source does not fund the balance credit")?;
+    Ok(CreditWriteSet { source: w.source.clone(), source_id, policy_commit: *policy_commit, amount })
+}
