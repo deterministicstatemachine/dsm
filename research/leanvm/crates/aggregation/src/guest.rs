@@ -65,6 +65,13 @@ fn second_source(first: &str) -> String {
         (RAW_AND_DA.to_string(), NO_RAW_NO_DA.to_string()),
     ];
     let mut source = first.to_string();
+    let mut patches = patches.to_vec();
+    if cfg!(feature = "bound-pad") {
+        patches.push((
+            "    own_0, own_1 = statement_digest(".to_string(),
+            format!("{BOUND_PAD}    own_0, own_1 = statement_digest("),
+        ));
+    }
     for (at, with) in patches {
         assert_eq!(
             source.matches(&at).count(),
@@ -127,6 +134,35 @@ const NO_RAW_NO_DA: &str = "    # No raw signature and no blob matrix in this pr
     own_da = da_digests * n_children_g ** 2
     own_da[1] = 0
     own_da[GEN] = 0
+";
+
+/// Measurement only (feature `bound-pad`): blocks of 64 BLAKE3s, SETs, XORs and 65 MULs, as many as the hint names,
+/// so a proof can be sized as it would be at a resource bound. Never in a program built without the feature.
+const BOUND_PAD: &str = "    dbg_pad = StackBuf(4)
+    hint_witness(dbg_pad, \"dbg_pad\")
+    for dpi in unroll(0, 4):
+        assert log(dbg_pad[dpi]) < 4096
+    dpz = StackBuf(2)
+    dpz[0] = 0
+    dpz[1] = 0
+    for dpb in mul_range(1, dbg_pad[0]):
+        for dpu in unroll(0, 64):
+            dpo = StackBuf(2)
+            blake3(dpz[0:2], dpz[0:2], dpz[0:2], SX_MD_F, dpo)
+    for dps in mul_range(1, dbg_pad[1]):
+        dpt = StackBuf(64)
+        for dpu in unroll(0, 64):
+            dpt[dpu] = dpu + 7
+    for dpx in mul_range(1, dbg_pad[2]):
+        dpx2 = dpx * GEN
+        dpc = dpx + dpx2
+        for dpu in unroll(0, 32):
+            dpd = dpc + dpx
+            dpc = dpd + dpx2
+    for dpm in mul_range(1, dbg_pad[3]):
+        dpe = dpm * dpm
+        for dpu in unroll(0, 64):
+            dpe = dpe * dpm
 ";
 
 /// The node's economic slot (DSM Amendment A46, not in force). A slot with a step holds the step's statement, kind 2.

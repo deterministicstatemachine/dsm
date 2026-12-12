@@ -31,6 +31,9 @@ vault_step = { path = "../vault_step" }
 [features]
 # `signers_cache`: cached benchmark signers, for tests and the CLI.
 signers-cache = ["dep:rand"]
+# `bound-pad`: measurement only. The economic node runs extra rows named by DBG_PAD (BLAKE3, SET, XOR and MUL blocks of 64),
+# to size a proof as it would be at a resource bound; a separate program from the one built without it.
+bound-pad = []
 
 [dev-dependencies]
 rand.workspace = true

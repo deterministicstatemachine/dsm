@@ -680,6 +680,16 @@ fn aggregate_node<P: Prover>(
         hints.push("ec_seg", vec![bit(matches!(economic_work, Some(EconomicWork::Segment(_))))]);
         hints.push("ec_join", vec![bit(matches!(economic_work, Some(EconomicWork::Join(_))))]);
         hints.push("ec_sync", vec![bit(matches!(economic_work, Some(EconomicWork::Sync(_))))]);
+        #[cfg(feature = "bound-pad")]
+        {
+            let pad = std::env::var("DBG_PAD").expect("bound-pad: DBG_PAD=blake3,set,xor,mul blocks of 64");
+            let blocks: Vec<F128> = pad
+                .split(',')
+                .map(|n| F128::from(primitives::field::g_pow(n.parse::<usize>().expect("a block count"))))
+                .collect();
+            assert_eq!(blocks.len(), 4, "DBG_PAD names four block counts");
+            hints.push("dbg_pad", blocks);
+        }
     }
     // Research build: a key-sync node.
     if let Some(EconomicWork::Sync(sync)) = economic_work {
