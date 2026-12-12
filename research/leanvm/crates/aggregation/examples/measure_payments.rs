@@ -574,7 +574,9 @@ fn main() {
                 let (claims, proof) = load_node(&path);
                 let s = claims.economic.expect("a statement");
                 assert_eq!((s.kind, s.position, s.owed), (EconomicKind::Carry, pay.credit_at, [0u8; 32]), "a carry owing nothing");
-                for run in 0..5 {
+                // `RECEIVE_RUNS`: how many times (default 5), for a profile of the receiver's check.
+                let runs: usize = std::env::var("RECEIVE_RUNS").map_or(5, |r| r.parse().expect("a count"));
+                for run in 0..runs {
                     let t = Instant::now();
                     assert!(proof.verify_economic(&claims), "the carry verifies");
                     println!("receive {qs}{} run {run}: verify_ms={:.1}", pay.credit_at, t.elapsed().as_secs_f64() * 1e3);

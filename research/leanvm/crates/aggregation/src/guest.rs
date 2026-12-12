@@ -111,7 +111,7 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
         assert log(ec_xm) < log(n_children_g)
         ec_st = child_vaults * ec_xm ** VS_ALL * GEN ** EC_OFF
         ec_mi = ec_xm * ec_xm
-        ef_carry(fo_table(), ec_st, child_pi[ec_mi], child_pi[ec_mi * GEN], own_econ)
+        ef_carry(bs_tables5(), ec_st, child_pi[ec_mi], child_pi[ec_mi * GEN], own_econ)
     else:
         if ec_on == 1:
             es_step(ec_out)

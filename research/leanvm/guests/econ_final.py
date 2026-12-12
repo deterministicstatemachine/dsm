@@ -261,6 +261,7 @@ def ef_subtree(ch, base: Const, k: Const):
 # ======================================================================== finality: main
 
 def ef_carry(tab, step, sd0, sd1, carry):
+    # tab: bs_tables5 (its first table the plain one).
     cm = HeapBuf(EF_PREFIX)
     dm = HeapBuf(128)
     km = HeapBuf(128)
@@ -396,8 +397,7 @@ def ef_carry(tab, step, sd0, sd1, carry):
     # the claim id hashed: 49,853 of them in eb from byte EF_S1_AT, its last 3 in the tail's cell after them.
     eb[GEN ** 3140] = ef_cell(tl, 0)
     stab = sx_tables()
-    bt = bs_tables5()
-    fx_spx_in(stab, bt, ky[0], ky[1], ky[2], ky[3], sg0, sg1, eb, EF_S1_AT // 16, EF_S1_AT % 16)
+    fx_spx_in(stab, tab, ky[0], ky[1], ky[2], ky[3], sg0, sg1, eb, EF_S1_AT // 16, EF_S1_AT % 16)
     # F_auth: the evidence at the authority address proves the claim's key for G, DevID at the authority position.
     fab[1] = FX_KAUTH0
     fab[GEN] = FX_KAUTH1
@@ -1856,7 +1856,7 @@ def main():
     hint_witness(step[0:38], "ef_step")
     sd = StackBuf(2)
     hint_witness(sd, "ef_step_digest")
-    tab = fo_table()
+    tab = bs_tables5()
     ef_carry(tab, step, sd[0], sd[1], carry)
     carry[GEN ** 38] = 0
     carry[GEN ** 39] = 0

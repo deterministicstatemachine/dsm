@@ -140,21 +140,30 @@ BS_DW = 237
 
 # ======================================================================== bundle segments: functions
 
+def bs_fill(t, i: Const):
+    # T_i into the 4,096 cells from t: t[g^w] = w * x^(12 i), w < 4096. One copy of each fill in the program, which
+    # the verifier evaluates: every entry is its own constant at its own address.
+    for w in unroll(0, 4096):
+        t[GEN ** w] = w * 4096 ** i
+    return 1
+
+
 def bs_table():
     # T[g^w] = w as a bit pattern, w < 4096: a byte or a 12-bit window, by its range check.
     t = HeapBuf(4096)
-    for w in unroll(0, 4096):
-        t[GEN ** w] = w
+    bs_fill(t, 0)
     return t
 
 
 def bs_tables5():
-    # Five tables of 4,096: T_i[g^w] = w * x^(12 i), w < 4096, at g^(4096 i + w): a 12-bit window's pattern already
-    # shifted to bit 12 i, so a window read at that shift needs no multiplication. T_0 is bs_table's table.
-    t = HeapBuf(5 * 4096)
-    for i in unroll(0, 5):
-        for w in unroll(0, 4096):
-            t[GEN ** (4096 * i + w)] = w * 4096 ** i
+    # Four tables of 4,096: T_i[g^w] = w * x^(12 i), w < 4096, at g^(4096 i + w): a 12-bit window's pattern already
+    # shifted to bit 12 i, so a window read at that shift needs no multiplication. T_0 is bs_table's table. Windows
+    # reach bit 36 only in pieces of at most 48 bits: a realignment by k = 1 or 7 (a 56-bit piece) takes bs_rk.
+    t = HeapBuf(4 * 4096)
+    bs_fill(t, 0)
+    bs_fill(t * GEN ** 4096, 1)
+    bs_fill(t * GEN ** 8192, 2)
+    bs_fill(t * GEN ** 12288, 3)
     return t
 
 
@@ -341,7 +350,11 @@ def bs_realign_g(tab, src, dst, jn, jq, s: Const, g: Const):
             b = bs_limbs(src[jg * GEN])
             dst[jg] = a[1] + Y_TOWER * b[0]
     if const(s % 8 != 0):
-        bs_rkg(tab, src, dst, jq, s % 8, s // 8, g)
+        # k in 2..6: pieces of at most 48 bits, windows in T_0..T_3. k = 1 or 7: bs_rk, on T_0 alone.
+        if const((s % 8 - 1) * (7 - s % 8) != 0):
+            bs_rkg(tab, src, dst, jq, s % 8, s // 8, g)
+        else:
+            bs_rk(tab, src, dst, jn, s % 8, s // 8)
     return 1
 
 
