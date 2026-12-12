@@ -348,3 +348,55 @@ fn a_sibling_is_taken_from_the_default_table_only_when_it_is_the_default_node() 
     lean_vm_core::cpu::verify(&p, &public, &proof).expect("verifies");
     eprintln!("ECON-CREDIT every sibling cut from its bytes: cycles={}", stats.cycles);
 }
+
+/// The hint stream `name`'s entry `i`, to change.
+fn entry<'a>(w: &'a mut Hints, name: &str, i: usize) -> &'a mut Vec<primitives::field::F128> {
+    &mut w.iter_mut().find(|(n, _)| n == name).expect("the stream").1[i]
+}
+
+fn bump(v: &mut primitives::field::F128) {
+    *v += primitives::field::F128::from(1u128);
+}
+
+/// The credit's acceptance part: each lie about the steps taken in, a predecessor's opening, an append or the
+/// fact's values is refused. Streams: `ek_bits` is the count after the syncs, then each opening's index and count;
+/// `ek_sib` each opening's siblings, then the two appends'.
+#[test]
+fn a_credit_whose_keys_lie_is_refused() {
+    credit_lie("A's predecessor key changed", |_| {}, |_| {}, |w| bump(&mut entry(w, "ek_key", 0)[0]));
+    credit_lie("B's predecessor key changed", |_| {}, |_| {}, |w| bump(&mut entry(w, "ek_key", 1)[3]));
+    credit_lie("A's predecessor opened in the payer's keys", |_| {}, |_| {}, |w| flip(&mut entry(w, "ek_where", 0)[0]));
+    credit_lie("an opening's sibling changed", |_| {}, |_| {}, |w| bump(&mut entry(w, "ek_sib", 0)[7]));
+    credit_lie("A's append sibling changed", |_| {}, |_| {}, |w| bump(&mut entry(w, "ek_sib", 2)[0]));
+    credit_lie("B's append sibling changed", |_| {}, |_| {}, |w| bump(&mut entry(w, "ek_sib", 3)[63]));
+    credit_lie("the count after the syncs one more", |_| {}, |_| {}, |w| flip(&mut entry(w, "ek_bits", 0)[0]));
+    credit_lie("A's predecessor at another index", |_| {}, |_| {}, |w| flip(&mut entry(w, "ek_bits", 1)[0]));
+    credit_lie("an opening's count past the keys", |_| {}, |_| {}, |w| flip(&mut entry(w, "ek_bits", 2)[5]));
+    credit_lie("A's predecessor told absent", |_| {}, |_| {}, |w| flip(&mut stream(w, "ek_a_has")[0]));
+    credit_lie("the devices told in the other order", |_| {}, |_| {}, |w| flip(&mut stream(w, "ek_lo")[0]));
+    credit_lie("one step fewer taken in", |_| {}, |_| {}, |w| {
+        let s = stream(w, "ek_syncs");
+        s[0] = vault_step::program::gp(1);
+    });
+    credit_lie("a step taken in as the other side's", |_| {}, |_| {}, |w| flip(&mut entry(w, "ek_side", 0)[0]));
+    credit_lie("the keys after a step taken in changed", |_| {}, |_| {}, |w| bump(&mut entry(w, "ek_sync", 1)[2]));
+    credit_lie("A's new key changed", |_| {}, |_| {}, |w| bump(&mut stream(w, "ek_vals")[20]));
+    credit_lie("the parent tip changed", |_| {}, |_| {}, |w| bump(&mut stream(w, "ek_vals")[16]));
+    credit_lie("sig_b's digest changed", |_| {}, |_| {}, |w| bump(&mut stream(w, "ek_vals")[34]));
+    credit_lie("another payer AK", |_| {}, |_| {}, |w| bump(&mut stream(w, "ek_vals")[0]));
+    credit_lie("the register's keys before changed", |_| {}, |_| {}, |w| bump(&mut stream(w, "es_keys")[0]));
+}
+
+/// On Core's vector the step's part of Core's check holds (both ESTABLISH steps taken in, each predecessor opened,
+/// both new steps appended), and the digest the program states is the checked part's.
+#[test]
+fn the_vector_credits_acceptance_part_holds() {
+    let f = vector_fields(CREDIT).expect("the vector's fields");
+    let a = payer_step(&f);
+    let payer = vault_step::econ::debit_step_unsigned(&a).expect("A's debit at 2");
+    let c = credit_inputs(&f, &payer);
+    let part = vault_step::econ_program::credit_part(&c).expect("the acceptance part holds");
+    assert_eq!(c.keys.syncs.len(), 2, "two ESTABLISH steps taken in");
+    assert!(c.keys.open_a.is_some() && c.keys.open_b.is_some(), "each predecessor is an ESTABLISH step, opened");
+    assert_eq!(part.digest, c.keys.stated(&c.witness.source.peer_devid, &c.device), "what the program states");
+}

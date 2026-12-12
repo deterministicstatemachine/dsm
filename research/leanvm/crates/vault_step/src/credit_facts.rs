@@ -182,6 +182,7 @@ pub struct KeyState<'s> {
 }
 
 /// Where the two new steps are written: the siblings of the empty leaf at the own count, then at the count plus one.
+#[derive(Clone, Debug)]
 pub struct Appends {
     pub a: Vec<D32>,
     pub b: Vec<D32>,
@@ -219,6 +220,17 @@ fn predecessor(
     }
 }
 
+/// The five signature facts, in Core's order, from the fact's values and the two predecessor keys.
+pub fn signature_facts(f: &AcceptanceFact, sender_ak: &[u8; PK_BYTES], prev_a: &[u8; PK_BYTES], prev_b: &[u8; PK_BYTES]) -> [D32; 5] {
+    [
+        spx_message(sender_ak, &f.operation, &f.request_sig),
+        spx_signed(prev_a, &cert_hash(&f.ek_pk_a, &f.parent_tip), &f.ek_cert_a),
+        spx_signed(&f.ek_pk_a, &a_target(&f.commitment), &f.sig_a),
+        spx_signed(prev_b, &cert_hash(&f.ek_pk_b, &f.parent_tip), &f.ek_cert_b),
+        spx_signed(&f.ek_pk_b, &b_target(&f.commitment, &f.b_parent, &f.b_child), &f.sig_b),
+    ]
+}
+
 /// The step's part of Core's acceptance check, from the acceptance fact's values (see the module header).
 #[allow(clippy::too_many_arguments)]
 pub fn obligations(
@@ -240,13 +252,7 @@ pub fn obligations(
     let relationship = ek::relationship(&sender.device, &recipient.device);
     let prev_a = predecessor(state, &sender.device, &relationship, sender.ak, f.a_prior.as_ref(), open_a)?;
     let prev_b = predecessor(state, &recipient.device, &relationship, recipient.ak, f.b_prior.as_ref(), open_b)?;
-    let signatures = [
-        spx_message(sender.ak, &f.operation, &f.request_sig),
-        spx_signed(&prev_a, &cert_hash(&f.ek_pk_a, &f.parent_tip), &f.ek_cert_a),
-        spx_signed(&f.ek_pk_a, &a_target(&f.commitment), &f.sig_a),
-        spx_signed(&prev_b, &cert_hash(&f.ek_pk_b, &f.parent_tip), &f.ek_cert_b),
-        spx_signed(&f.ek_pk_b, &b_target(&f.commitment, &f.b_parent, &f.b_child), &f.sig_b),
-    ];
+    let signatures = signature_facts(f, sender.ak, &prev_a, &prev_b);
     let leaf_a = key_leaf(&sender.device, &relationship, &f.a_step, &f.ek_pk_a);
     let leaf_b = key_leaf(&recipient.device, &relationship, &f.b_step, &f.ek_pk_b);
     let mid = key_appended(state.own, state.own_count, &leaf_a, &appends.a)?;
@@ -303,9 +309,98 @@ pub fn ek_sync_step(e: &D32, count: u64, counterparty: &D32, s: &SyncStep<'_>) -
 }
 
 /// The sync fact: the step at `addr`, signed by `signer` (AK `ak`) on its relationship with `counterparty`, taken
-/// into the keys `e` at `count`, gives `after`.
-pub fn ek_sync_fact(signer: &D32, ak: &[u8; PK_BYTES], counterparty: &D32, addr: &D32, e: &D32, count: u64, after: &D32) -> D32 {
-    let mut n = [0u8; 32];
-    n[..8].copy_from_slice(&count.to_be_bytes());
-    b3(&[&h(TAG_EK_SYNC_FACT, &[]), signer, ak, counterparty, addr, e, &n, after])
+/// into the keys `e`, gives `after`. The count is not named: `e = top(root, count)` binds it, and the facts node that
+/// proves the fact checks the empty leaf at that count under `e`.
+pub fn ek_sync_fact(signer: &D32, ak: &[u8; PK_BYTES], counterparty: &D32, addr: &D32, e: &D32, after: &D32) -> D32 {
+    b3(&[&h(TAG_EK_SYNC_FACT, &[]), signer, ak, counterparty, addr, e, after])
+}
+
+// ------------------------------------------------------------------------------------------------- the credit's part
+
+/// One step taken in before the credit: the payer's (else the register's own device's) step at `addr`, after which
+/// the keys are `after`.
+#[derive(Clone, Debug)]
+pub struct Sync {
+    pub payer: bool,
+    pub addr: D32,
+    pub after: D32,
+}
+
+/// What a credit step proves of its acceptance from the acceptance fact's values: the steps it takes in first (each
+/// owed as a sync fact), each EK predecessor's opening, and the two appends.
+#[derive(Clone, Debug)]
+pub struct CreditKeys {
+    pub fact: AcceptanceFact,
+    pub ak_a: [u8; PK_BYTES],
+    pub ak_b: [u8; PK_BYTES],
+    /// The register's keys before the credit (its parent carry's) and the payer's (the payer's carry's).
+    pub own: D32,
+    pub payer: D32,
+    pub syncs: Vec<Sync>,
+    /// The register's key count once the syncs are taken in.
+    pub count: u64,
+    pub open_a: Option<Opened>,
+    pub open_b: Option<Opened>,
+    pub appends: Appends,
+}
+
+/// The credit's acceptance part: the owed list it starts (sync facts, the acceptance fact, five signature facts),
+/// the keys after, and the digest the step's statement names, over the list, the payer's keys, both AKs and B's
+/// successor's embedded parent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CreditPart {
+    pub list: D32,
+    pub keys_after: D32,
+    pub digest: D32,
+}
+
+impl CreditKeys {
+    fn sync_facts(&self, payer_device: &D32, device: &D32) -> (Vec<D32>, D32) {
+        let mut e = self.own;
+        let mut facts = Vec::new();
+        for s in &self.syncs {
+            let (signer, ak, counterparty) =
+                if s.payer { (payer_device, &self.ak_a, device) } else { (device, &self.ak_b, payer_device) };
+            facts.push(ek_sync_fact(signer, ak, counterparty, &s.addr, &e, &s.after));
+            e = s.after;
+        }
+        (facts, e)
+    }
+
+    fn digest(&self, list: &D32) -> D32 {
+        b3(&[list, &self.payer, &self.ak_a, &self.ak_b, &self.fact.b_parent])
+    }
+
+    /// The step's part of Core's check (`obligations`) after the syncs, from the payer's device, the register's
+    /// device, the payer's cleared operation and successor tip, and the register's own successor's C.
+    pub fn part(&self, payer_device: &D32, device: &D32, cleared: &D32, payer_child: &D32, own_c: &D32) -> Checked<CreditPart> {
+        let (mut facts, e) = self.sync_facts(payer_device, device);
+        let state = KeyState { own: &e, own_count: self.count, payer: &self.payer };
+        let ob = obligations(
+            &self.fact,
+            &Party { device: *payer_device, ak: &self.ak_a },
+            &Party { device: *device, ak: &self.ak_b },
+            cleared,
+            payer_child,
+            &(self.fact.b_parent, *own_c),
+            &state,
+            self.open_a.as_ref(),
+            self.open_b.as_ref(),
+            &self.appends,
+        )?;
+        facts.push(self.fact.digest());
+        facts.extend(ob.signatures);
+        let list = crate::facts::list(&facts);
+        Ok(CreditPart { list, keys_after: ob.keys_after, digest: self.digest(&list) })
+    }
+
+    /// What the step states of these values, checked or not (what a run over them would state if it held): the
+    /// digest over the owed list. A harness's lies are refused by the program, not here.
+    pub fn stated(&self, payer_device: &D32, device: &D32) -> D32 {
+        let (mut facts, _) = self.sync_facts(payer_device, device);
+        let key = |o: &Option<Opened>, ak: &[u8; PK_BYTES]| o.as_ref().map_or(*ak, |o| o.key);
+        facts.push(self.fact.digest());
+        facts.extend(signature_facts(&self.fact, &self.ak_a, &key(&self.open_a, &self.ak_a), &key(&self.open_b, &self.ak_b)));
+        self.digest(&crate::facts::list(&facts))
+    }
 }

@@ -109,6 +109,21 @@ pub fn econ_placeholders() -> BTreeMap<String, String> {
         ("ES_TAG_SOURCE_PLACEHOLDER", byte_list(crate::econ::TAG_SOURCE_PEER_DEBIT)),
         ("ES_TAG_CONSUMED_KEY_PLACEHOLDER", byte_list(crate::econ::TAG_CONSUMED_SOURCE_KEY)),
         ("ES_DEF_PLACEHOLDER", list(default_cells().iter().map(|b| crate::program::cell(b)))),
+        ("EK_TAG_LEAF_PLACEHOLDER", literal(crate::program::cell(&[&crate::ek::TAG_KEY_LEAF[..], &[0]].concat()))),
+        ("EK_TAG_SMT_PLACEHOLDER", byte_list(crate::ek::TAG_SMT_KEY)),
+        ("EK_TAG_CERT_PLACEHOLDER", byte_list(crate::ek::TAG_EK_CERT)),
+        ("EK_TAG_BIND_PLACEHOLDER", byte_list(crate::acceptance::TAG_RECEIPT_BIND_SESSION)),
+        ("EK_TAG_BCAN_PLACEHOLDER", byte_list(crate::acceptance::TAG_RECEIPT_B_CANONICAL)),
+        ("EK_KSYNC0_PLACEHOLDER", literal(cells(&h(crate::credit_facts::TAG_EK_SYNC_FACT, &[]))[0])),
+        ("EK_KSYNC1_PLACEHOLDER", literal(cells(&h(crate::credit_facts::TAG_EK_SYNC_FACT, &[]))[1])),
+        ("EK_KACC0_PLACEHOLDER", literal(cells(&h(crate::credit_facts::TAG_ACCEPTANCE_FACT, &[]))[0])),
+        ("EK_KACC1_PLACEHOLDER", literal(cells(&h(crate::credit_facts::TAG_ACCEPTANCE_FACT, &[]))[1])),
+        ("EK_KSIG0_PLACEHOLDER", literal(cells(&h(crate::credit_facts::TAG_SPX_SIGNED, &[]))[0])),
+        ("EK_KSIG1_PLACEHOLDER", literal(cells(&h(crate::credit_facts::TAG_SPX_SIGNED, &[]))[1])),
+        ("EK_KMSG0_PLACEHOLDER", literal(cells(&h(crate::credit_facts::TAG_SPX_MESSAGE, &[]))[0])),
+        ("EK_KMSG1_PLACEHOLDER", literal(cells(&h(crate::credit_facts::TAG_SPX_MESSAGE, &[]))[1])),
+        ("EK_L0_0_PLACEHOLDER", literal(cells(&crate::facts::empty())[0])),
+        ("EK_L0_1_PLACEHOLDER", literal(cells(&crate::facts::empty())[1])),
         (
             "ES_COMMIT_PLACEHOLDER",
             byte_list(&h(crate::econ::TAG_POLICY, &[&ERA_POLICY])),
@@ -307,6 +322,14 @@ pub struct CreditInputs<'a> {
     pub payer: &'a DebitStep<'a>,
     pub payer_position_prev: u64,
     pub payer_root_prev: D32,
+    /// The acceptance's part: the steps taken in first, the EK openings and appends (`credit_facts`).
+    pub keys: crate::credit_facts::CreditKeys,
+}
+
+/// The credit's acceptance part, as the step proves it.
+pub fn credit_part(c: &CreditInputs<'_>) -> Result<crate::credit_facts::CreditPart, crate::econ::Refused> {
+    let s = &c.payer.successor;
+    c.keys.part(&c.witness.source.peer_devid, &c.device, &s.cleared_operation_digest, &s.c_dsm_plus, &c.c_dsm_plus)
 }
 
 /// The device's signing digest for its successor (`substrate_sign_digest`).
@@ -338,6 +361,7 @@ pub fn credit_statement(c: &CreditInputs<'_>) -> D32 {
             &s.c_dsm_plus,
             &c.acceptance_addr,
             &c.amount.to_be_bytes(),
+            &c.keys.stated(&c.witness.source.peer_devid, &c.device),
         ],
     )
 }
@@ -356,7 +380,7 @@ pub fn credit_hints(c: &CreditInputs<'_>) -> (Witness, [F128; 2]) {
     let mut streams: BTreeMap<&str, Vec<Vec<F128>>> = BTreeMap::new();
     let mut put = |name: &'static str, v: Vec<F128>| streams.entry(name).or_default().push(v);
     put("es_credit", vec![F128::from(1u128)]);
-    put("es_keys", no_keys());
+    put("es_keys", cells(&c.keys.own).to_vec());
     let src = &w.source;
     for value in [
         &c.genesis,
@@ -417,8 +441,137 @@ pub fn credit_hints(c: &CreditInputs<'_>) -> (Witness, [F128; 2]) {
     let kb = crate::econ::balance_key(&c.genesis, &c.device, &h(crate::econ::TAG_POLICY, &[&crate::econ::ERA_POLICY]));
     let (first, second) = if consumed == 0 { (kc, kb) } else { (kb, kc) };
     put("es_meet", meet(&first, &second));
+    credit_key_hints(c, &mut put);
     let witness = streams.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
     (witness, cells(&credit_statement(c)))
+}
+
+fn bits32(v: u64) -> Vec<F128> {
+    (0..32).map(|l| F128::from(u128::from((v >> l) & 1 == 1))).collect()
+}
+
+/// The credit's key streams, in the order `es_credit_keys` pops them.
+fn credit_key_hints(c: &CreditInputs<'_>, put: &mut impl FnMut(&'static str, Vec<F128>)) {
+    let k = &c.keys;
+    let f = &k.fact;
+    let bit = |b: bool| vec![F128::from(u128::from(b))];
+    let values: Vec<F128> = [
+        &k.ak_a[..32],
+        &k.ak_a[32..],
+        &k.ak_b[..32],
+        &k.ak_b[32..],
+        &k.payer[..],
+        &f.b_parent[..],
+        &f.operation[..],
+        &f.request_sig[..],
+        &f.parent_tip[..],
+        &f.commitment[..],
+        &f.ek_pk_a[..32],
+        &f.ek_pk_a[32..],
+        &f.ek_pk_b[..32],
+        &f.ek_pk_b[32..],
+        &f.ek_cert_a[..],
+        &f.sig_a[..],
+        &f.ek_cert_b[..],
+        &f.sig_b[..],
+        &f.a_prior.unwrap_or_default()[..],
+        &f.b_prior.unwrap_or_default()[..],
+        &f.a_step[..],
+        &f.b_step[..],
+    ]
+    .iter()
+    .flat_map(|v| cells(&<D32>::try_from(*v).expect("32 bytes")))
+    .collect();
+    put("ek_vals", values);
+    put("ek_a_has", bit(f.a_prior.is_some()));
+    put("ek_b_has", bit(f.b_prior.is_some()));
+    let (pd, dv) = (&c.witness.source.peer_devid, &c.device);
+    put("ek_lo", bit(pd < dv));
+    let (lo, hi) = if pd < dv { (pd, dv) } else { (dv, pd) };
+    put("ek_meet", meet(lo, hi));
+    put("ek_syncs", vec![gp(k.syncs.len() as u64)]);
+    for s in &k.syncs {
+        put("ek_side", bit(s.payer));
+        put("ek_sync", [cells(&s.addr), cells(&s.after)].concat());
+    }
+    put("ek_bits", bits32(k.count));
+    for o in [&k.open_a, &k.open_b].into_iter().flatten() {
+        put("ek_where", bit(o.keys == crate::credit_facts::Keys::Payer));
+        put("ek_key", [cells(&<D32>::try_from(&o.key[..32]).expect("32")), cells(&<D32>::try_from(&o.key[32..]).expect("32"))].concat());
+        put("ek_bits", bits32(o.index));
+        put("ek_bits", bits32(o.count));
+        put("ek_sib", o.siblings.iter().flat_map(cells).collect());
+    }
+    put("ek_sib", k.appends.a.iter().flat_map(cells).collect());
+    put("ek_sib", k.appends.b.iter().flat_map(cells).collect());
+}
+
+/// The credit vector's keys: B's register before the credit holds none (it is at its first step); its two ESTABLISH
+/// steps (A's, then B's, each its relationship's first, under its AK) are taken in, then each predecessor is opened
+/// in those keys and both new steps appended. The payer's keys are its register's, which took in none.
+pub fn credit_vector_keys(
+    f: &BTreeMap<&str, &[u8]>,
+    acceptance_addr: &D32,
+    payer_device: &D32,
+    payer_ak: &[u8; crate::spx::PK_BYTES],
+    device: &D32,
+    ak: &[u8; crate::spx::PK_BYTES],
+) -> Result<crate::credit_facts::CreditKeys, crate::econ::Refused> {
+    use crate::credit_facts::{AcceptanceFact, Appends, CreditKeys, Keys, Opened, Sync};
+    const WHAT: &str = "the vector's EK steps do not stand on its AKs";
+    let bundle = credit_vector_object(f, "DSM/peer-transfer-acceptance/v1", acceptance_addr)?;
+    let acc = crate::acceptance::acceptance(bundle)?;
+    let rel = crate::ek::relationship(payer_device, device);
+    let n = f.get("objects").and_then(|b| <[u8; 8]>::try_from(*b).ok()).map(u64::from_be_bytes).ok_or(crate::econ::Refused(WHAT))?;
+    let mut steps = Vec::new();
+    for i in 0..n {
+        if f.get(format!("obj{i}_ns").as_str()) == Some(&&b"DSM/ek-cert-step/v1"[..]) {
+            let bytes = f.get(format!("obj{i}_bytes").as_str()).copied().ok_or(crate::econ::Refused(WHAT))?;
+            let s = crate::ek::step(bytes)?;
+            let payer = crate::spx::verifies(payer_ak, &crate::ek::cert_hash(&s.ek_pk, &s.h_n), s.cert);
+            if !payer && !crate::spx::verifies(ak, &crate::ek::cert_hash(&s.ek_pk, &s.h_n), s.cert) {
+                return Err(crate::econ::Refused(WHAT));
+            }
+            steps.push((payer, s));
+        }
+    }
+    steps.sort_by_key(|(payer, _)| !*payer);
+    let mut tree = crate::ek::KeyTree::default();
+    let own = tree.commitment();
+    let mut syncs = Vec::new();
+    for (payer, s) in &steps {
+        let signer = if *payer { payer_device } else { device };
+        tree.append(signer, &rel, &s.addr, &s.ek_pk);
+        syncs.push(Sync { payer: *payer, addr: s.addr, after: tree.commitment() });
+    }
+    let count = tree.count();
+    let open = |signer: &D32, prior: Option<D32>| -> Result<Option<Opened>, crate::econ::Refused> {
+        prior
+            .map(|p| {
+                let (index, key) = tree.find(signer, &rel, &p).ok_or(crate::econ::Refused(WHAT))?;
+                Ok(Opened { keys: Keys::Own, count, index, key, siblings: tree.siblings(index) })
+            })
+            .transpose()
+    };
+    let fact = AcceptanceFact::of(&acc);
+    let open_a = open(payer_device, fact.a_prior)?;
+    let open_b = open(device, fact.b_prior)?;
+    let a = tree.siblings(count);
+    let mut grown = tree.clone();
+    grown.append(payer_device, &rel, &fact.a_step, &fact.ek_pk_a);
+    let b = grown.siblings(count + 1);
+    Ok(CreditKeys {
+        fact,
+        ak_a: *payer_ak,
+        ak_b: *ak,
+        own,
+        payer: crate::ek::KeyTree::default().commitment(),
+        syncs,
+        count,
+        open_a,
+        open_b,
+        appends: Appends { a, b },
+    })
 }
 
 // ── The credit vector (`economic_credit.bin`) as program inputs ──────────────
@@ -473,9 +626,17 @@ pub fn credit_vector_inputs<'a>(f: &BTreeMap<&str, &'a [u8]>, payer: &'a DebitSt
     let (manifest, acceptance_addr) = crate::econ::faucet_manifest(credit_vector_object(f, NS_MANIFEST, &claim.manifest_addr)?)?;
     let witness = crate::econ::credit_witness(credit_vector_object(f, NS_WITNESS, &manifest.witness_addr)?)?;
     let c_dsm_plus = crate::econ::successor_commitment(credit_vector_object(f, NS_SUCCESSOR, &manifest.successor_addr)?)?;
+    let (genesis, device) = (vector_d32(f, "b_genesis")?, vector_d32(f, "b_device")?);
+    let (b_authority, _) = crate::econ::authority(
+        credit_vector_object(f, NS_AUTHORITY, &manifest.authority_addr)?,
+        &genesis,
+        &device,
+        &manifest.authority_position,
+    )?;
+    let keys = credit_vector_keys(f, &acceptance_addr, &payer.claim.device, &payer.authority.key, &device, &b_authority.key)?;
     Ok(CreditInputs {
-        genesis: vector_d32(f, "b_genesis")?,
-        device: vector_d32(f, "b_device")?,
+        genesis,
+        device,
         storage_set_id: claim.storage_set_id,
         position_prev: 0,
         root_prev: crate::econ::empty_root(),
@@ -487,5 +648,6 @@ pub fn credit_vector_inputs<'a>(f: &BTreeMap<&str, &'a [u8]>, payer: &'a DebitSt
         payer,
         payer_position_prev: 1,
         payer_root_prev: vector_d32(f, "a_root_1")?,
+        keys,
     })
 }

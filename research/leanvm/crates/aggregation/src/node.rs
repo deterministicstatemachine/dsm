@@ -838,6 +838,15 @@ fn aggregate_node<P: Prover>(
             }
         };
         hints.push("es_keys", vault_step::program::cells(&keys).to_vec());
+        // The keys after: a credit appends its two new steps (after the steps it takes in); every other step keeps
+        // its parent's.
+        let keys = match step {
+            EconomicStepKind::Credit(c) => match vault_step::econ_program::credit_part(c) {
+                Ok(part) => part.keys_after,
+                Err(_) => return Err(AggregateError::ProvingFailed),
+            },
+            _ => keys,
+        };
         economic = Some(EconomicStatement {
             kind: EconomicKind::Step,
             network,
