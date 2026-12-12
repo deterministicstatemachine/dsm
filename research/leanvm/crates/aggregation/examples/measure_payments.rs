@@ -45,6 +45,103 @@ unsafe extern "C" {
     fn getrusage(who: i32, usage: *mut RUsage) -> i32;
 }
 
+/// The heap this process holds, and its high-water mark since `mark` last lowered it: what each allocation adds,
+/// counted on the system allocator.
+mod heap {
+    use std::alloc::{GlobalAlloc, Layout, System as Inner};
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    pub static LIVE: AtomicUsize = AtomicUsize::new(0);
+    pub static PEAK: AtomicUsize = AtomicUsize::new(0);
+    /// The process's high-water mark, never lowered.
+    pub static MAX: AtomicUsize = AtomicUsize::new(0);
+
+    fn grew(by: usize) {
+        let now = LIVE.fetch_add(by, Relaxed) + by;
+        PEAK.fetch_max(now, Relaxed);
+        MAX.fetch_max(now, Relaxed);
+    }
+
+    pub struct Counting;
+
+    // SAFETY: every call is the inner allocator's, with its own arguments; the counters only observe.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            let p = unsafe { Inner.alloc(l) };
+            if !p.is_null() {
+                grew(l.size());
+            }
+            p
+        }
+        unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+            let p = unsafe { Inner.alloc_zeroed(l) };
+            if !p.is_null() {
+                grew(l.size());
+            }
+            p
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            unsafe { Inner.dealloc(p, l) };
+            LIVE.fetch_sub(l.size(), Relaxed);
+        }
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
+            let q = unsafe { Inner.realloc(p, l, new) };
+            if !q.is_null() {
+                if new > l.size() {
+                    grew(new - l.size());
+                } else {
+                    LIVE.fetch_sub(l.size() - new, Relaxed);
+                }
+            }
+            q
+        }
+    }
+
+    pub fn mib(b: usize) -> f64 {
+        b as f64 / (1024.0 * 1024.0)
+    }
+
+    /// With `MEMPROF=1`: each prover stage's heap at entry, its peak and at exit, nested as the spans are.
+    pub struct Stages {
+        stack: std::sync::Mutex<Vec<(usize, usize, std::time::Instant)>>,
+    }
+
+    impl Stages {
+        pub fn install() {
+            use tracing_subscriber::layer::SubscriberExt;
+            let s = tracing_subscriber::registry().with(Stages { stack: std::sync::Mutex::new(Vec::new()) });
+            tracing::subscriber::set_global_default(s).expect("one subscriber");
+        }
+    }
+
+    impl<S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>> tracing_subscriber::Layer<S> for Stages {
+        fn on_enter(&self, _: &tracing::span::Id, _: tracing_subscriber::layer::Context<'_, S>) {
+            let mut st = self.stack.lock().expect("stack");
+            st.push((PEAK.load(Relaxed), LIVE.load(Relaxed), std::time::Instant::now()));
+            PEAK.store(LIVE.load(Relaxed), Relaxed);
+        }
+        fn on_exit(&self, id: &tracing::span::Id, cx: tracing_subscriber::layer::Context<'_, S>) {
+            let mut st = self.stack.lock().expect("stack");
+            let (outer, entry, t) = st.pop().expect("entered");
+            let peak = PEAK.load(Relaxed);
+            let name = cx.span(id).map(|s| s.name()).expect("a span");
+            eprintln!(
+                "MEM {:depth$}{name}: at entry {:.0}, peak {:.0}, at exit {:.0} MiB, {:.0} ms",
+                "",
+                mib(entry),
+                mib(peak),
+                mib(LIVE.load(Relaxed)),
+                t.elapsed().as_secs_f64() * 1e3,
+                depth = 2 * st.len()
+            );
+            PEAK.store(outer.max(peak), Relaxed);
+        }
+    }
+}
+
+#[global_allocator]
+static ALLOC: heap::Counting = heap::Counting;
+
 fn peak_mb() -> f64 {
     let mut usage = RUsage { times: [0; 4], max_rss: 0, rest: [0; 13] };
     // SAFETY: `usage` is a writable `struct rusage`; RUSAGE_SELF is 0.
@@ -511,6 +608,10 @@ fn leak(path: &str) -> &'static [u8] {
 }
 
 fn main() {
+    // `MEMPROF=1`: each prover stage's time and heap (entry, peak, exit), nested as the prover's spans are.
+    if std::env::var_os("MEMPROF").is_some() {
+        heap::Stages::install();
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("chain") => {
