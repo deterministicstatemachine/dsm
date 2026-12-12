@@ -148,6 +148,16 @@ def bs_table():
     return t
 
 
+def bs_tables5():
+    # Five tables of 4,096: T_i[g^w] = w * x^(12 i), w < 4096, at g^(4096 i + w): a 12-bit window's pattern already
+    # shifted to bit 12 i, so a window read at that shift needs no multiplication. T_0 is bs_table's table.
+    t = HeapBuf(5 * 4096)
+    for i in unroll(0, 5):
+        for w in unroll(0, 4096):
+            t[GEN ** (4096 * i + w)] = w * 4096 ** i
+    return t
+
+
 @inline
 def bs_p4(x):
     y = x * x
@@ -208,6 +218,45 @@ def bs_piece(tab, u, start: Const, nbits: Const):
 
 
 @inline
+def bs_piece5(tab5, u, start: Const, nbits: Const):
+    # bs_piece over bs_tables5: the same windows, each range-checked as there, the window i read from T_i, which
+    # holds its pattern at bit 12 i.
+    w = StackBuf(6)
+    if const(nbits // 12 != 0):
+        hint_windows_exponent(w, u, start, 12, nbits // 12, 0)
+    if const(nbits % 12 != 0):
+        hint_windows_exponent(w, u, start + 12 * (nbits // 12), nbits % 12, 1, nbits // 12)
+    acc = 0
+    for i in unroll(0, nbits // 12):
+        wi = w[i]
+        assert log(wi) < 4096
+        acc = acc + tab5[wi * GEN ** (4096 * i)]
+    if const(nbits % 12 != 0):
+        wl = w[nbits // 12]
+        if const(nbits % 12 == 4):
+            assert log(wl) < 16
+        if const(nbits % 12 == 8):
+            assert log(wl) < 256
+        acc = acc + tab5[wl * GEN ** (4096 * (nbits // 12))]
+    return acc
+
+
+@inline
+def bs_split5(tab5, u, k: Const):
+    # bs_split over bs_tables5, the same four pieces (F, ML, MH, T: bytes 0..k, k..8, 8..8+k, 8+k..16, each from bit
+    # 0), and two sums of them: a = ML + Y T and b = F + Y MH, with b + x^(8k) a = u checked (every byte range-checked
+    # once, in the pieces). A realigned cell is a sum of these and the next cell's (bs_rkg).
+    f = bs_piece5(tab5, u, 0, 8 * k)
+    ml = bs_piece5(tab5, u, 8 * k, 64 - 8 * k)
+    mh = bs_piece5(tab5, u, 64, 8 * k)
+    t = bs_piece5(tab5, u, 64 + 8 * k, 64 - 8 * k)
+    a = ml + Y_TOWER * t
+    b = f + Y_TOWER * mh
+    assert b + a * GEN ** (8 * k) == u
+    return f, ml, mh, t, a, b
+
+
+@inline
 def bs_split(tab, u, k: Const):
     # The cell u, 0 < k < 8, in three pieces at bytes k and k + 8: F its first k bytes, M the next 8, T the last 8 - k,
     # each from bit 0. Every byte is range-checked once, and the pieces rebuild u.
@@ -238,6 +287,62 @@ def bs_rk(tab, src, dst, jn, k: Const, high: Const):
         cm[jg * GEN] = m1
         ct[jg * GEN] = t1
     return
+
+
+def bs_rkg(tab, src, dst, jq, k: Const, high: Const, g: Const):
+    # bs_rk over bs_tables5 (tab), g cells an iteration: dst[j] for j < g Q (jq = g^Q), the 16 bytes from byte
+    # 8 * high + k of src cell j, 0 < k < 8. Each src cell (0..g Q) is split once (bs_split5); with c = 64 - 8k,
+    # high 0: dst[j] = (ML_j + Y T_j) + x^c (MH_j + Y F_j+1) = a_j + x^c (MH_j + Y F_j+1);
+    # high 1: dst[j] = (T_j + Y ML_j+1) + x^c (F_j+1 + Y MH_j+1) = (T_j + Y ML_j+1) + x^c b_j+1.
+    # The loop's own work (its frame, counter, carried pieces and pointers) is paid once for g cells.
+    cm = HeapBuf(jq * GEN)
+    ct = HeapBuf(jq * GEN)
+    sp = HeapBuf(jq * GEN)
+    dp = HeapBuf(jq * GEN)
+    f0, ml0, mh0, t0, a0, b0 = bs_split5(tab, src[1], k)
+    if const(high == 0):
+        cm[1] = a0
+        ct[1] = mh0
+    else:
+        cm[1] = t0
+        ct[1] = 0
+    sp[1] = src
+    dp[1] = dst
+    for xi in mul_range(1, jq):
+        sb = sp[xi]
+        db = dp[xi]
+        c1 = cm[xi]
+        c2 = ct[xi]
+        for u in unroll(0, g):
+            f1, ml1, mh1, t1, a1, b1 = bs_split5(tab, sb[GEN ** (u + 1)], k)
+            if const(high == 0):
+                db[GEN ** u] = c1 + GEN ** (64 - 8 * k) * (c2 + Y_TOWER * f1)
+                c1 = a1
+                c2 = mh1
+            else:
+                db[GEN ** u] = c1 + Y_TOWER * ml1 + GEN ** (64 - 8 * k) * b1
+                c1 = t1
+        cm[xi * GEN] = c1
+        ct[xi * GEN] = c2
+        sp[xi * GEN] = sb * GEN ** g
+        dp[xi * GEN] = db * GEN ** g
+    return
+
+
+def bs_realign_g(tab, src, dst, jn, jq, s: Const, g: Const):
+    # bs_realign for jn = g^(g Q) cells (jq = g^Q), g an iteration, tab bs_tables5: dst[j] for j < g Q, the 16 bytes
+    # from byte s of src cell j (src cells 0..g Q read).
+    if const(s == 0):
+        for jg in mul_range(1, jn):
+            dst[jg] = src[jg]
+    if const(s == 8):
+        for jg in mul_range(1, jn):
+            a = bs_limbs(src[jg])
+            b = bs_limbs(src[jg * GEN])
+            dst[jg] = a[1] + Y_TOWER * b[0]
+    if const(s % 8 != 0):
+        bs_rkg(tab, src, dst, jq, s % 8, s // 8, g)
+    return 1
 
 
 @inline

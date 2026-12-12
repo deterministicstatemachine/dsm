@@ -396,7 +396,7 @@ def ef_carry(tab, step, sd0, sd1, carry):
     # the claim id hashed: 49,853 of them in eb from byte EF_S1_AT, its last 3 in the tail's cell after them.
     eb[GEN ** 3140] = ef_cell(tl, 0)
     stab = sx_tables()
-    bt = bs_table()
+    bt = bs_tables5()
     fx_spx_in(stab, bt, ky[0], ky[1], ky[2], ky[3], sg0, sg1, eb, EF_S1_AT // 16, EF_S1_AT % 16)
     # F_auth: the evidence at the authority address proves the claim's key for G, DevID at the authority position.
     fab[1] = FX_KAUTH0
@@ -704,7 +704,7 @@ def fx_spx_in(stab, bt, k0, k1, k2, k3, m0, m1, src, c: Const, s: Const):
     # they are realigned once (every byte range-checked) into the very cells the check writes the signature it
     # verified to, so the check holds only for these bytes. The key k (four cells) signed the 32-byte message m.
     so = HeapBuf(3118)
-    bs_realign(bt, src * GEN ** c, so * GEN, GEN ** 3116, s)
+    bs_realign_g(bt, src * GEN ** c, so * GEN, GEN ** 3116, GEN ** 164, s, 19)
     sx_verify(stab, k0, k1, k2, k3, m0, m1, so)
     return
 
@@ -816,7 +816,7 @@ def fx_authority(stab, bt):
     # the position the transition is (P3), the device id of the key and AttA, alone in the tree the transition
     # installs (P5, P4), and its two signatures: the root key's over the delegation, the delegated key's over the
     # transition, each verified in the bytes the address hashed.
-    tab = fo_table()
+    tab = bt
     da = HeapBuf(368)
     db = HeapBuf(160)
     dc = HeapBuf(128)
@@ -938,7 +938,8 @@ def fx_unit(tab, u):
     # messages' cells begin: the chain tip's 3 bytes in (a cut at 3, and at 11 in the high limb), the address's 4 in
     # (at 4 and 12), and at 8, between the limbs. Pieces: bytes 0-3, 3, 4-8, 8-11, 11, 12-16, each range-checked once
     # in 12-bit or 8-bit windows and rebuilding u. Returned: the first 3 bytes (p0), bytes 3-16 moved to 0 (r3), the
-    # first 4 (q4), bytes 4-16 moved to 0 (r4).
+    # first 4 (q4), bytes 4-16 moved to 0 (r4). tab is bs_tables5: a window at bit 12 or 24 of its piece is read
+    # from the table holding it there.
     w = StackBuf(12)
     hint_windows_exponent(w, u, 0, 12, 2, 0)
     hint_windows_exponent(w, u, 24, 8, 1, 2)
@@ -972,16 +973,18 @@ def fx_unit(tab, u):
     assert log(w9) < 4096
     assert log(w10) < 4096
     assert log(w11) < 256
-    p0 = tab[w0] + tab[w1] * GEN ** 12
+    p0 = tab[w0] + tab[w1 * GEN ** 4096]
     p1 = tab[w2]
-    p2 = tab[w3] + tab[w4] * GEN ** 12 + tab[w5] * GEN ** 24
-    p3 = tab[w6] + tab[w7] * GEN ** 12
+    p2 = tab[w3] + tab[w4 * GEN ** 4096] + tab[w5 * GEN ** 8192]
+    p3 = tab[w6] + tab[w7 * GEN ** 4096]
     p4 = tab[w8]
-    p5 = tab[w9] + tab[w10] * GEN ** 12 + tab[w11] * GEN ** 24
-    assert p0 + p1 * GEN ** 24 + p2 * GEN ** 32 + Y_TOWER * (p3 + p4 * GEN ** 24 + p5 * GEN ** 32) == u
-    r3 = p1 + p2 * GEN ** 8 + p3 * GEN ** 40 + Y_TOWER * (p4 + p5 * GEN ** 8)
+    p5 = tab[w9] + tab[w10 * GEN ** 4096] + tab[w11 * GEN ** 8192]
+    # u's low limb is bytes 0-4 (q4) and 4-8; its high limb bytes 8-12 (c) and 12-16.
     q4 = p0 + p1 * GEN ** 24
-    r4 = p2 + p3 * GEN ** 32 + p4 * GEN ** 56 + Y_TOWER * p5
+    c = p3 + p4 * GEN ** 24
+    assert q4 + p2 * GEN ** 32 + Y_TOWER * (c + p5 * GEN ** 32) == u
+    r3 = p1 + p2 * GEN ** 8 + p3 * GEN ** 40 + Y_TOWER * (p4 + p5 * GEN ** 8)
+    r4 = p2 + c * GEN ** 32 + Y_TOWER * p5
     return p0, r3, q4, r4
 
 
@@ -1008,7 +1011,7 @@ def fx_successor(stab, bt, t: Const, cr):
     # operation's signature is read by three hashes at three alignments: its 3,115 whole cells of the digest's
     # message are cut once into pieces (fx_unit) that make all three. The device's signature after it, read by the
     # address, is verified in those bytes under the key and over the signing digest the fact names.
-    tab = fo_table()
+    tab = bt
     doh = HeapBuf(256)
     dot = HeapBuf(96)
     dth = HeapBuf(352)
@@ -1254,7 +1257,7 @@ def fx_faucet_successor(stab, bt):
     # the operation FaucetClaim(the network's reserve, generation) by the template; the generation stated. The
     # device's signature, read by the address, is verified in those bytes under the key and over the signing digest
     # the fact names.
-    tab = fo_table()
+    tab = bt
     dh = HeapBuf(272)
     dt = HeapBuf(16)
     hh = HeapBuf(272)
@@ -1409,7 +1412,7 @@ def fx_release(stab, bt):
     # parent root R_0, the claimant's device id the recipient's, the entry naming the recipient and the claimant's
     # key and AttA, the entry's three keys distinct. Its two signatures, the release's and the entry's, both by the
     # claimant's key, are verified in the bytes the address hashed; the entry's authority evidence is owed.
-    tab = fo_table()
+    tab = bt
     d1 = HeapBuf(1776)
     d2 = HeapBuf(192)
     d3 = HeapBuf(32)
@@ -1703,7 +1706,7 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
             lb[GEN ** (2 * c + 2)] = lb[GEN ** (2 * c)]
             lb[GEN ** (2 * c + 3)] = lb[GEN ** (2 * c + 1)]
     tab = sx_tables()
-    bt = bs_table()
+    bt = bs_tables5()
     # Research build: an acceptance bundle's fact, first after the children's lists (a credit's owed list has it
     # before its authority, successor and source, so one node can state them all): a child that is a run of the bundle's segments from its
     # first byte to its last (bundle_seg.py), whose end is the acceptance fact.
