@@ -753,7 +753,8 @@ fn aggregate_node<P: Prover>(
         }
         economic = Some(EconomicStatement {
             kind: EconomicKind::Carry,
-            anchors: [0; 32],
+            // The step's terms: its owed statement, which the merge opened.
+            anchors: step.owed,
             authority: ef::authority_fact(&slot, owed, &decoded),
             proof: commitment,
             claim: decoded.entry_digest,

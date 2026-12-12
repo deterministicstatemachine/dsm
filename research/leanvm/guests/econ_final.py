@@ -556,12 +556,14 @@ def ef_carry(tab, step, sd0, sd1, carry):
     ow1 = oh[GEN]
 
     # ---- the carry: the step's statement, its own digest as the proof, the claim it is registered as. It names no
-    # storage evidence (cells 20-21 are zero): which claim DSM accepted is read by the endpoint, not proven here.
+    # storage evidence: which claim DSM accepted is read by the endpoint, not proven here. Cells 20-21 hold the step's
+    # terms, the owed statement this merge opened above (a transfer's cleared digest, recipient and amount among
+    # them), so that a payee's credit opens them from the payer's carry and never re-hashes the payer's operation.
     carry[1] = 3
     for i in unroll(1, 20):
         carry[GEN ** i] = step[GEN ** i]
-    carry[GEN ** 20] = 0
-    carry[GEN ** 21] = 0
+    carry[GEN ** 20] = step[GEN ** 32]
+    carry[GEN ** 21] = step[GEN ** 33]
     for i in unroll(22, 24):
         carry[GEN ** i] = step[GEN ** i]
     carry[GEN ** 24] = fa[0]

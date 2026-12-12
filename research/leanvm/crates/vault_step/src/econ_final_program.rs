@@ -905,7 +905,8 @@ pub fn carry(step: &Slot, step_digest: &D32, owed: &Owed, claim: &Claim, sibling
     let owes = carry_owed(step, owed, claim);
     let mut out = *step;
     out[0] = F128::from(3u128);
-    out[20..22].copy_from_slice(&[F128::new(0, 0); 2]);
+    // The step's terms (its owed statement, which the merge opens), for a payee to open from the carry.
+    out[20..22].copy_from_slice(&step[32..34]);
     out[24..26].copy_from_slice(&cells(&authority_fact(step, owed, claim)));
     out[28..30].copy_from_slice(&cells(step_digest));
     out[30..32].copy_from_slice(&cells(&claim.entry_digest));

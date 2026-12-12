@@ -121,7 +121,7 @@ fn the_carry_names_the_step_and_the_claim() {
     assert_eq!(c[24..26], vault_step::program::cells(&authority_fact(&step, &owed, &fin)), "the authority fact");
     assert_eq!(c[26..28], step[26..28]);
     assert_eq!(owed_facts(&step, &owed, &fin)[0], authority_fact(&step, &owed, &fin), "owed: the parent names another");
-    assert_eq!(c[20..22], [F128::new(0, 0); 2], "no storage evidence");
+    assert_eq!(c[20..22], step[32..34], "the step's terms, for a payee to open");
     assert_eq!(c[30..32], vault_step::program::cells(&fin.entry_digest));
     // The history: the history before with position 2's entry (Core's register, the claim, the root after) written.
     let mut after = history_at("q2");
@@ -160,6 +160,10 @@ fn the_history_is_written_once_and_only_from_the_steps_root() {
     let mut stated = carry(&step, &digest, &owed, &fin, &honest);
     stated[35] = stated[35] + F128::new(1, 0);
     refused(&p, "a carry stating another history root", &witness, statement(&stated));
+    // The carry stating other terms than the step's owed statement the merge opened.
+    let mut stated = carry(&step, &digest, &owed, &fin, &honest);
+    stated[20] = stated[20] + F128::new(1, 0);
+    refused(&p, "a carry stating other terms", &witness, statement(&stated));
     // No witness: the history stream empty.
     let w: Witness = witness.iter().filter(|(n, _)| n != "hx_sib").cloned().collect();
     assert!(prove(&p, &w, public, 1).is_err(), "a merge without its history witness proved");

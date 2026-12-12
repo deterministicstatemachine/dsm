@@ -71,7 +71,9 @@ pub enum GuestVersion {
 ///
 /// A46's statement `z_q = (N, G, DevID, q, ρ_{q−1}, ρ_q, a_{q−1}, c_{q−1}, o_q, w_q, H(b_q), ν)` is here field for
 /// field: `network`, `genesis`, `device`, `position`, `root_prev`, `root`, `claim_prev`, `proof_prev`, `operation`,
-/// `witness`, `anchors` (a carry's; a step holds its parent carry's authority fact there), and ν is the program,
+/// `witness`, `anchors` (a step holds its parent carry's authority fact there; a carry holds its step's terms, the
+/// step's owed statement the merge opened, which a payee's credit opens; A46's anchor vector itself is the
+/// endpoint's reading, never proven), and ν is the program,
 /// bound by the statement digest's environment seed. Added: `manifest` (the admission manifest's address, which
 /// commits the bundle), `authority` (a step's authority position, a carry's authority fact), `parent`
 /// (the statement digest of the parent carry, or A46's `c_0` at activation), the kind, and in a carry `proof`
