@@ -48,8 +48,6 @@ def ek_take():
         kc[GEN ** (128 + i)] = EKS_CERT0[i]
     for i in unroll(0, 7):
         kc[GEN ** (176 + i)] = BS_BYTES[i]
-    tab = bs_table()
-    stb = sx_tables()
 
     # ---- the relationship: the devices' bits in fold order (entry i is level 255 - i: bit 7 - level % 8 of byte
     # level / 8), the lower one first ----
@@ -73,8 +71,8 @@ def ek_take():
         rb[GEN ** 2] = v[GEN ** 3]
         rb[GEN ** 3] = v[1]
         rb[GEN ** 4] = v[GEN]
-    rs = bs_absorb(tab, kc * GEN ** 64, rb, GEN ** 16, GEN ** 64)
-    rel = bs_final(tab, rs)
+    rs = bs_absorb(kc * GEN ** 64, rb, GEN ** 16, GEN ** 64)
+    rel = bs_final(rs)
     r0 = rel[0]
     r1c = rel[1]
 
@@ -84,11 +82,11 @@ def ek_take():
     for i in unroll(0, 6):
         mb[GEN ** (1 + i)] = v[GEN ** (10 + i)]
     mb[GEN ** 7] = 0
-    ms = bs_absorb(tab, kc * GEN ** 128, mb, GEN ** 16, GEN ** 96)
-    m = bs_final(tab, ms)
+    ms = bs_absorb(kc * GEN ** 128, mb, GEN ** 16, GEN ** 96)
+    m = bs_final(ms)
     so[1] = 0
     so[GEN ** 3117] = 0
-    sx_verify(stb, pk[1], pk[GEN], pk[GEN ** 2], pk[GEN ** 3], m[0], m[1], so)
+    sx_verify(pk[1], pk[GEN], pk[GEN ** 2], pk[GEN ** 3], m[0], m[1], so)
 
     # ---- the step's address over its bytes, the certificate's the cells the check wrote out ----
     pb[1] = 0
@@ -103,17 +101,17 @@ def ek_take():
     qb[GEN] = v[GEN ** 16]
     qb[GEN ** 2] = v[GEN ** 17]
     qb[GEN ** 3] = 0
-    a1 = bs_absorb(tab, kc, pb, GEN ** 16, GEN ** 64)
-    a2 = bs_absorb(tab, a1, kc * GEN ** 180, GEN ** 16, GEN ** 4)
-    a3 = bs_absorb(tab, a2, so, GEN ** 16, GEN ** 49856)
-    a4 = bs_absorb(tab, a3, kc * GEN ** 176, GEN ** 16, GEN ** 2)
-    a5 = bs_absorb(tab, a4, hb, GEN ** 16, GEN ** 32)
+    a1 = bs_absorb(kc, pb, GEN ** 16, GEN ** 64)
+    a2 = bs_absorb(a1, kc * GEN ** 180, GEN ** 16, GEN ** 4)
+    a3 = bs_absorb(a2, so, GEN ** 16, GEN ** 49856)
+    a4 = bs_absorb(a3, kc * GEN ** 176, GEN ** 16, GEN ** 2)
+    a5 = bs_absorb(a4, hb, GEN ** 16, GEN ** 32)
     if has == 1:
-        a6 = bs_absorb(tab, a5, kc * GEN ** 178, GEN ** 16, GEN ** 2)
-        st[0] = bs_absorb(tab, a6, qb, GEN ** 16, GEN ** 32)
+        a6 = bs_absorb(a5, kc * GEN ** 178, GEN ** 16, GEN ** 2)
+        st[0] = bs_absorb(a6, qb, GEN ** 16, GEN ** 32)
     else:
         st[0] = a5
-    ad = bs_final(tab, st[0])
+    ad = bs_final(st[0])
     d0 = ad[0]
     d1 = ad[1]
 

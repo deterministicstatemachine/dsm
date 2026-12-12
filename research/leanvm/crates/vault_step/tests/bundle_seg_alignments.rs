@@ -33,31 +33,30 @@ def main():
         g8 = g4 * g4
         g16 = g8 * g8
         hint_witness(want[g16 : g16 + 16], "t_want")
-    tab = bs_tables5()
     if mode == 0:
-        o = bs_take_sig(tab, buf, x)
+        o = bs_take_sig(buf, x)
         for jg in mul_range(1, GEN ** 3116):
             assert o[jg] == want[jg]
     if mode == 1:
-        p, pn, pe = bs_take(tab, buf, x, GEN ** 49856, 1)
+        p, pn, pe = bs_take(buf, x, GEN ** 49856, 1)
         for jg in mul_range(1, GEN ** 3116):
             assert p[jg] == want[jg]
     if mode == 2:
-        a, a2 = bs_take2(tab, buf, x)
-        b, b2 = t_take2_plain(tab, buf, x)
+        a, a2 = bs_take2(buf, x)
+        b, b2 = t_take2_plain(buf, x)
         for jg in mul_range(1, GEN ** 3116):
             assert a[jg] == want[jg]
             assert b[jg] == want[jg]
             assert a2[jg] == b2[jg]
         assert a2[GEN ** 3116] == b2[GEN ** 3116]
     if mode == 3:
-        b, b2 = t_take2_plain(tab, buf, x)
+        b, b2 = t_take2_plain(buf, x)
         for jg in mul_range(1, GEN ** 3116):
             assert b[jg] == want[jg]
     return
 
 
-def t_take2_plain(tab, src, x):
+def t_take2_plain(src, x):
     # bs_take2 as it was before the grouped split: bs_rk2s, one cell an iteration.
     ds = StackBuf(1)
     hint_decompose_digits_exponent(ds, x, 20, 1, 4, 0)
@@ -71,7 +70,7 @@ def t_take2_plain(tab, src, x):
     jn = GEN ** 3116
     o = HeapBuf(jn)
     o2 = HeapBuf(jn * GEN)
-    done = match(log(sg), range(0, 16), lambda s: bs_rk2s(tab, src * cg, o, o2, jn, s))
+    done = match(log(sg), range(0, 16), lambda s: bs_rk2s(src * cg, o, o2, jn, s))
     return o, o2
 "#;
 

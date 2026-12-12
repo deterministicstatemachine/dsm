@@ -48,8 +48,7 @@ def main():
     c2s = HeapBuf(BS_SW)
     raw = HeapBuf(BS_USED)
     want = HeapBuf(BS_USED)
-    tab = bs_table()
-    kb = bs_consts(tab)
+    kb = bs_consts()
     for cg in mul_range(1, nch):
         g2 = cg * cg
         g4 = g2 * g2
@@ -68,12 +67,12 @@ def main():
             sts[GEN ** i] = c2s
         else:
             sts[GEN ** i] = raw[GEN ** i]
-    done = bs_steps(tab, src, kb, sts, n)
+    done = bs_steps(src, kb, sts, n)
     f = sts * n64 * n64
     # As a segment ends: a committed stretch open at the end taken up to it (the reference's state has the commitment
     # up to date at every step).
     x1 = f[1]
-    cpe = bs_coff(tab, src, f, x1)
+    cpe = bs_coff(src, f, x1)
     hint_witness(want[0:BS_USED], "t_want")
     for i in unroll(0, BS_USED):
         if const(i == C_CPTR):

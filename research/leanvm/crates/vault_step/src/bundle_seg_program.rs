@@ -16,6 +16,8 @@ pub const SOURCE: &str = include_str!("../../../guests/bundle_seg.py");
 pub const STREAM_CELLS: usize = 39;
 
 const MAIN: &str = "# ================================================================== main\n";
+/// Where the file's functions begin: its constants are what is above.
+const FUNCTIONS: &str = "# ======================================================================== bundle segments: functions";
 
 /// The decode's state cells (the control cells, six frames, what has been read).
 pub const STATE_CELLS: usize = 86;
@@ -145,7 +147,14 @@ pub fn source_with(main: &str) -> (String, BTreeMap<String, String>) {
     let shared = ["from snark_lib", "Y_TOWER =", "TWO_32 =", "B3_IV0 =", "B3_IV1 ="];
     let sx_consts: String =
         sx_consts.lines().filter(|l| !shared.iter().any(|x| l.starts_with(x))).map(|l| format!("{l}\n")).collect();
-    let (consts, defs) = SOURCE[..at].split_at(SOURCE.find("\ndef ").expect("the functions"));
+    let (consts, defs) = SOURCE[..at].split_at(SOURCE.find(FUNCTIONS).expect("the functions"));
+    // Main's first cells hold the window tables (TAB), filled before anything reads them.
+    let main = main.replacen(
+        "def main():\n",
+        "def main():\n    tabs = StackBuf(TAB_CELLS)\n    assert addr(tabs) == TAB\n    sx_tab_fill0(tabs)\n    sx_tab_fill123(tabs)\n",
+        1,
+    );
+    assert!(main.contains("tabs = StackBuf"), "a main to put the window tables in");
     let source = format!("{consts}\n{sx_consts}\n{sx_functions}{sx_defs}\n{defs}\n{main}");
     let mut map = placeholders();
     map.extend(crate::spx::placeholders());
@@ -591,7 +600,7 @@ pub fn segment_hints(b: &[u8], from: &State, steps: &[(State, Op)], x1: u64, fir
 /// The program's constants and functions for another program to take in: its constants without the ones every
 /// program shares (the BLAKE3 IV, `Y_TOWER`, `TWO_32`), and its functions up to its `main`.
 pub fn parts() -> (String, String) {
-    let at = SOURCE.find("\ndef ").expect("the functions");
+    let at = SOURCE.find(FUNCTIONS).expect("the functions");
     let (consts, rest) = SOURCE.split_at(at);
     let shared = ["from snark_lib", "Y_TOWER =", "TWO_32 =", "B3_IV0 =", "B3_IV1 ="];
     let consts: String = consts.lines().filter(|l| !shared.iter().any(|x| l.starts_with(x))).map(|l| format!("{l}\n")).collect();

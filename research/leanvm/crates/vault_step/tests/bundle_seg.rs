@@ -12,7 +12,6 @@ const SRC_CELLS: usize = 4100;
 
 const ABSORB_MAIN: &str = r#"
 def main():
-    tab = bs_table()
     src = HeapBuf(4100)
     hint_witness(src[0:4100], "t_src")
     nr = hint_witness("t_n")
@@ -24,13 +23,13 @@ def main():
     for ig in mul_range(1, nr):
         xl = StackBuf(2)
         hint_witness(xl, "t_xl")
-        ns = bs_absorb(tab, sts[ig], src, xl[0], xl[1])
+        ns = bs_absorb(sts[ig], src, xl[0], xl[1])
         want = StackBuf(BS_SW)
         hint_witness(want, "t_want")
         for i in unroll(0, BS_SW):
             assert ns[GEN ** i] == want[i]
         sts[ig * GEN] = ns
-    d = bs_final(tab, sts[nr])
+    d = bs_final(sts[nr])
     dg = StackBuf(2)
     hint_witness(dg, "t_dig")
     assert d[0] == dg[0]

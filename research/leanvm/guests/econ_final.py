@@ -140,14 +140,14 @@ EF_FIXED = [10, 146, 2, 0, 27, 0, 2, 0, 2, 0, 0, 0, 64, 18, 192, 133, 3]
 
 # ======================================================================== finality: functions
 
-def ef_bytes(tab, m, at: Const, n: Const):
+def ef_bytes(m, at: Const, n: Const):
     # n hinted bytes (stream ef_bytes, in cells of up to 16) as patterns at byte `at` of m.
     for c in unroll(0, (n + 15) // 16):
         v = hint_witness("ef_bytes")
         if const((16 * c + 15) // n == 0):
-            fo_put_bytes(tab, m, at + 16 * c, v, 16)
+            fo_put_bytes(m, at + 16 * c, v, 16)
         else:
-            fo_put_bytes(tab, m, at + 16 * c, v, n - 16 * c)
+            fo_put_bytes(m, at + 16 * c, v, n - 16 * c)
     return
 
 
@@ -260,7 +260,7 @@ def ef_subtree(ch, base: Const, k: Const):
 
 # ======================================================================== finality: main
 
-def ef_carry(tab, step, sd0, sd1, carry):
+def ef_carry(step, sd0, sd1, carry):
     # tab: bs_tables5 (its first table the plain one).
     cm = HeapBuf(EF_PREFIX)
     dm = HeapBuf(128)
@@ -293,7 +293,7 @@ def ef_carry(tab, step, sd0, sd1, carry):
     assert step[GEN ** 0] == 2
 
     # ---- the claim's first 294 bytes, byte by byte; its fixed bytes; its device id.
-    ef_bytes(tab, cm, 0, EF_PREFIX)
+    ef_bytes(cm, 0, EF_PREFIX)
     for f in unroll(0, len(EF_FIXED)):
         assert cm[GEN ** EF_FIXED_AT[f]] == EF_FIXED[f]
     for k in unroll(0, len(EF_TAG_DEVID)):
@@ -327,7 +327,7 @@ def ef_carry(tab, step, sd0, sd1, carry):
         ep[GEN ** (28 + k)] = FO_NS[k]
     ep[GEN ** (68 + 0)] = 18
     ep[GEN ** (68 + 1)] = 32
-    fo_put32(tab, ep, 70, k0, k1)
+    fo_put32(ep, 70, k0, k1)
     ep[GEN ** (102 + 0)] = 26
     ep[GEN ** (102 + 1)] = 217
     ep[GEN ** (102 + 2)] = 135
@@ -336,7 +336,7 @@ def ef_carry(tab, step, sd0, sd1, carry):
     for c in unroll(0, 25):
         eb[GEN ** c] = ef_cell(ep, 16 * c)
     hint_witness(eb[25 : 25 + EF_WORDS], "ef_words")
-    ef_bytes(tab, tl, 0, 3)
+    ef_bytes(tl, 0, 3)
 
     # ---- the claim's id: I's 49 chunks. Chunk 0 and chunk 48 are assembled; chunks 1 .. 47 are eb from cell 5.
     for k in unroll(0, len(EF_TAG_ENTRY)):
@@ -396,8 +396,7 @@ def ef_carry(tab, step, sd0, sd1, carry):
     # S1: the claim's key signed the claim's signing digest; the signature verified in the claim's own bytes, which
     # the claim id hashed: 49,853 of them in eb from byte EF_S1_AT, its last 3 in the tail's cell after them.
     eb[GEN ** 3140] = ef_cell(tl, 0)
-    stab = sx_tables()
-    fx_spx_in(stab, tab, ky[0], ky[1], ky[2], ky[3], sg0, sg1, eb, EF_S1_AT // 16, EF_S1_AT % 16)
+    fx_spx_in(ky[0], ky[1], ky[2], ky[3], sg0, sg1, eb, EF_S1_AT // 16, EF_S1_AT % 16)
     # F_auth: the evidence at the authority address proves the claim's key for G, DevID at the authority position.
     fab[1] = FX_KAUTH0
     fab[GEN] = FX_KAUTH1
@@ -424,22 +423,22 @@ def ef_carry(tab, step, sd0, sd1, carry):
         # A faucet claim's statement (es_faucet).
         for k in unroll(0, 33):
             fm[GEN ** k] = EF_TAG_FAUCET[k]
-        fo_put32(tab, fm, 33, step[GEN ** 4], step[GEN ** 5])
-        fo_put32(tab, fm, 65, step[GEN ** 6], step[GEN ** 7])
+        fo_put32(fm, 33, step[GEN ** 4], step[GEN ** 5])
+        fo_put32(fm, 65, step[GEN ** 6], step[GEN ** 7])
         ef_copy(fm, 97, cm, 71, 8)
-        fo_put32(tab, fm, 105, step[GEN ** 8], step[GEN ** 9])
-        fo_put32(tab, fm, 137, step[GEN ** 10], step[GEN ** 11])
-        fo_put32(tab, fm, 169, step[GEN ** 22], step[GEN ** 23])
-        fo_put32(tab, fm, 201, step[GEN ** 16], step[GEN ** 17])
-        fo_put32(tab, fm, 233, ov[1], ov[GEN])
-        fo_put32(tab, fm, 265, ov[GEN ** 2], ov[GEN ** 3])
-        fo_put32(tab, fm, 297, ov[GEN ** 4], ov[GEN ** 5])
-        fo_put32(tab, fm, 329, step[GEN ** 24], step[GEN ** 25])
-        fo_put32(tab, fm, 361, ov[GEN ** 6], ov[GEN ** 7])
-        fo_put32(tab, fm, 393, step[GEN ** 18], step[GEN ** 19])
+        fo_put32(fm, 105, step[GEN ** 8], step[GEN ** 9])
+        fo_put32(fm, 137, step[GEN ** 10], step[GEN ** 11])
+        fo_put32(fm, 169, step[GEN ** 22], step[GEN ** 23])
+        fo_put32(fm, 201, step[GEN ** 16], step[GEN ** 17])
+        fo_put32(fm, 233, ov[1], ov[GEN])
+        fo_put32(fm, 265, ov[GEN ** 2], ov[GEN ** 3])
+        fo_put32(fm, 297, ov[GEN ** 4], ov[GEN ** 5])
+        fo_put32(fm, 329, step[GEN ** 24], step[GEN ** 25])
+        fo_put32(fm, 361, ov[GEN ** 6], ov[GEN ** 7])
+        fo_put32(fm, 393, step[GEN ** 18], step[GEN ** 19])
         gen = hint_witness("ef_generation")
-        fo_put_bytes(tab, fm, 425, gen, 8)
-        fo_put32(tab, fm, 433, ov[GEN ** 10], ov[GEN ** 11])
+        fo_put_bytes(fm, 425, gen, 8)
+        fo_put32(fm, 433, ov[GEN ** 10], ov[GEN ** 11])
         fs0, fs1 = fo_hash(fm, 465)
         assert fs0 == step[GEN ** 32]
         assert fs1 == step[GEN ** 33]
@@ -504,24 +503,24 @@ def ef_carry(tab, step, sd0, sd1, carry):
             hint_witness(crv[0:10], "ef_credit_owed")
             for k in unroll(0, 33):
                 crm[GEN ** k] = EF_TAG_CREDIT[k]
-            fo_put32(tab, crm, 33, step[GEN ** 4], step[GEN ** 5])
-            fo_put32(tab, crm, 65, step[GEN ** 6], step[GEN ** 7])
+            fo_put32(crm, 33, step[GEN ** 4], step[GEN ** 5])
+            fo_put32(crm, 65, step[GEN ** 6], step[GEN ** 7])
             ef_copy(crm, 97, cm, 71, 8)
-            fo_put32(tab, crm, 105, step[GEN ** 8], step[GEN ** 9])
-            fo_put32(tab, crm, 137, step[GEN ** 10], step[GEN ** 11])
-            fo_put32(tab, crm, 169, step[GEN ** 22], step[GEN ** 23])
-            fo_put32(tab, crm, 201, step[GEN ** 16], step[GEN ** 17])
-            fo_put32(tab, crm, 233, ov[1], ov[GEN])
-            fo_put32(tab, crm, 265, ov[GEN ** 2], ov[GEN ** 3])
-            fo_put32(tab, crm, 297, ov[GEN ** 4], ov[GEN ** 5])
-            fo_put32(tab, crm, 329, step[GEN ** 24], step[GEN ** 25])
-            fo_put32(tab, crm, 361, ov[GEN ** 6], ov[GEN ** 7])
-            fo_put32(tab, crm, 393, step[GEN ** 18], step[GEN ** 19])
+            fo_put32(crm, 105, step[GEN ** 8], step[GEN ** 9])
+            fo_put32(crm, 137, step[GEN ** 10], step[GEN ** 11])
+            fo_put32(crm, 169, step[GEN ** 22], step[GEN ** 23])
+            fo_put32(crm, 201, step[GEN ** 16], step[GEN ** 17])
+            fo_put32(crm, 233, ov[1], ov[GEN])
+            fo_put32(crm, 265, ov[GEN ** 2], ov[GEN ** 3])
+            fo_put32(crm, 297, ov[GEN ** 4], ov[GEN ** 5])
+            fo_put32(crm, 329, step[GEN ** 24], step[GEN ** 25])
+            fo_put32(crm, 361, ov[GEN ** 6], ov[GEN ** 7])
+            fo_put32(crm, 393, step[GEN ** 18], step[GEN ** 19])
             for f in unroll(0, 4):
-                fo_put32(tab, crm, 425 + 32 * f, crv[GEN ** (2 * f)], crv[GEN ** (2 * f + 1)])
+                fo_put32(crm, 425 + 32 * f, crv[GEN ** (2 * f)], crv[GEN ** (2 * f + 1)])
             amt = hint_witness("ef_amount")
-            fo_put_bytes(tab, crm, 553, amt, 8)
-            fo_put32(tab, crm, 561, crv[GEN ** 8], crv[GEN ** 9])
+            fo_put_bytes(crm, 553, amt, 8)
+            fo_put32(crm, 561, crv[GEN ** 8], crv[GEN ** 9])
             cs0, cs1 = fo_hash(crm, 593)
             assert cs0 == step[GEN ** 32]
             assert cs1 == step[GEN ** 33]
@@ -604,24 +603,24 @@ def ef_carry(tab, step, sd0, sd1, carry):
         else:
             for k in unroll(0, 32):
                 om[GEN ** k] = EF_TAG_DEBIT[k]
-            fo_put32(tab, om, 32, step[GEN ** 4], step[GEN ** 5])
-            fo_put32(tab, om, 64, step[GEN ** 6], step[GEN ** 7])
+            fo_put32(om, 32, step[GEN ** 4], step[GEN ** 5])
+            fo_put32(om, 64, step[GEN ** 6], step[GEN ** 7])
             ef_copy(om, 96, cm, 71, 8)
-            fo_put32(tab, om, 104, step[GEN ** 8], step[GEN ** 9])
-            fo_put32(tab, om, 136, step[GEN ** 10], step[GEN ** 11])
-            fo_put32(tab, om, 168, step[GEN ** 22], step[GEN ** 23])
-            fo_put32(tab, om, 200, step[GEN ** 16], step[GEN ** 17])
-            fo_put32(tab, om, 232, ov[GEN ** 10], ov[GEN ** 11])
-            fo_put32(tab, om, 264, ov[1], ov[GEN])
-            fo_put32(tab, om, 296, ov[GEN ** 2], ov[GEN ** 3])
-            fo_put32(tab, om, 328, ov[GEN ** 4], ov[GEN ** 5])
-            fo_put32(tab, om, 360, step[GEN ** 24], step[GEN ** 25])
-            fo_put32(tab, om, 392, ov[GEN ** 6], ov[GEN ** 7])
-            fo_put32(tab, om, 424, step[GEN ** 18], step[GEN ** 19])
-            fo_put32(tab, om, 456, ov[GEN ** 12], ov[GEN ** 13])
-            fo_put32(tab, om, 488, ov[GEN ** 14], ov[GEN ** 15])
+            fo_put32(om, 104, step[GEN ** 8], step[GEN ** 9])
+            fo_put32(om, 136, step[GEN ** 10], step[GEN ** 11])
+            fo_put32(om, 168, step[GEN ** 22], step[GEN ** 23])
+            fo_put32(om, 200, step[GEN ** 16], step[GEN ** 17])
+            fo_put32(om, 232, ov[GEN ** 10], ov[GEN ** 11])
+            fo_put32(om, 264, ov[1], ov[GEN])
+            fo_put32(om, 296, ov[GEN ** 2], ov[GEN ** 3])
+            fo_put32(om, 328, ov[GEN ** 4], ov[GEN ** 5])
+            fo_put32(om, 360, step[GEN ** 24], step[GEN ** 25])
+            fo_put32(om, 392, ov[GEN ** 6], ov[GEN ** 7])
+            fo_put32(om, 424, step[GEN ** 18], step[GEN ** 19])
+            fo_put32(om, 456, ov[GEN ** 12], ov[GEN ** 13])
+            fo_put32(om, 488, ov[GEN ** 14], ov[GEN ** 15])
             amt = hint_witness("ef_amount")
-            fo_put_bytes(tab, om, 520, amt, 8)
+            fo_put_bytes(om, 520, amt, 8)
             st0, st1 = fo_hash(om, 528)
             assert st0 == step[GEN ** 32]
             assert st1 == step[GEN ** 33]
@@ -699,13 +698,13 @@ def ef_carry(tab, step, sd0, sd1, carry):
 
 # ======================================================================== facts
 
-def fx_spx_in(stab, bt, k0, k1, k2, k3, m0, m1, src, c: Const, s: Const):
+def fx_spx_in(k0, k1, k2, k3, m0, m1, src, c: Const, s: Const):
     # The SPX256f signature whose 49,856 bytes start at byte 16 c + s of the cells src, verified where its bytes sit:
     # they are realigned once (every byte range-checked) into the very cells the check writes the signature it
     # verified to, so the check holds only for these bytes. The key k (four cells) signed the 32-byte message m.
     so = HeapBuf(3118)
-    bs_realign_g(bt, src * GEN ** c, so * GEN, GEN ** 3116, GEN ** 164, s, 19)
-    sx_verify(stab, k0, k1, k2, k3, m0, m1, so)
+    bs_realign_g(src * GEN ** c, so * GEN, GEN ** 3116, GEN ** 164, s, 19)
+    sx_verify(k0, k1, k2, k3, m0, m1, so)
     return
 
 
@@ -754,12 +753,12 @@ def fx_tree(ch, base: Const, k: Const):
     return t
 
 
-def fx_bytes(tab, d, e, n: Const):
+def fx_bytes(d, e, n: Const):
     # The n bytes hinted in d, each in the exponent and below 256, as patterns in e.
     for xi in mul_range(1, GEN ** n):
         v = d[xi]
         assert log(v) < 256
-        e[xi] = tab[v]
+        e[xi] = TAB[v]
     return
 
 
@@ -809,14 +808,13 @@ def fx_chunks(oc, ch, ct, nfull: Const, last_blocks: Const, last_len: Const):
     return
 
 
-def fx_authority(stab, bt):
+def fx_authority():
     # The fact F_auth of the authority evidence at its address: its bytes hashed (the address), its structure
     # Core's, and what verify_authority_evidence checks of it: the genesis its parameters recompute to (P0), the
     # delegation and transition bound to it, chained from the sentinels, the transition to the delegation (P1, P2),
     # the position the transition is (P3), the device id of the key and AttA, alone in the tree the transition
     # installs (P5, P4), and its two signatures: the root key's over the delegation, the delegated key's over the
     # transition, each verified in the bytes the address hashed.
-    tab = bt
     da = HeapBuf(368)
     db = HeapBuf(160)
     dc = HeapBuf(128)
@@ -837,9 +835,9 @@ def fx_authority(stab, bt):
     hint_witness(da[0:368], "au_a")
     hint_witness(db[0:160], "au_b")
     hint_witness(dc[0:128], "au_c")
-    fx_bytes(tab, da, ea, 368)
-    fx_bytes(tab, db, eb, 160)
-    fx_bytes(tab, dc, ec, 128)
+    fx_bytes(da, ea, 368)
+    fx_bytes(db, eb, 160)
+    fx_bytes(dc, ec, 128)
     for i in unroll(0, len(AU_A_AT)):
         assert ea[GEN ** AU_A_AT[i]] == AU_A_IS[i]
     for i in unroll(0, len(AU_B_AT)):
@@ -881,7 +879,7 @@ def fx_authority(stab, bt):
     dv0, dv1 = fo_hash(im, 106)
     for i in unroll(0, 13):
         lm[GEN ** i] = AU_TAG_LEAF[i]
-    fo_put32(tab, lm, 13, dv0, dv1)
+    fo_put32(lm, 13, dv0, dv1)
     lf0, lf1 = fo_hash(lm, 45)
     ef_same32(eb, 78, lf0, lf1)
     # The address: the regions' cells, the signatures' hinted (only this hash reads them), 98 chunks.
@@ -926,14 +924,14 @@ def fx_authority(stab, bt):
     fab[GEN ** 26] = td0
     fab[GEN ** 27] = td1
     # The delegation's signature by the root key, the transition's by the delegated key.
-    fx_spx_in(stab, bt, fab[GEN ** 16], fab[GEN ** 17], fab[GEN ** 18], fab[GEN ** 19], dd0, dd1, oc, AU_SIG1_AT // 16, AU_SIG1_AT % 16)
-    fx_spx_in(stab, bt, fab[GEN ** 20], fab[GEN ** 21], fab[GEN ** 22], fab[GEN ** 23], td0, td1, oc, AU_SIG2_AT // 16, AU_SIG2_AT % 16)
+    fx_spx_in(fab[GEN ** 16], fab[GEN ** 17], fab[GEN ** 18], fab[GEN ** 19], dd0, dd1, oc, AU_SIG1_AT // 16, AU_SIG1_AT % 16)
+    fx_spx_in(fab[GEN ** 20], fab[GEN ** 21], fab[GEN ** 22], fab[GEN ** 23], td0, td1, oc, AU_SIG2_AT // 16, AU_SIG2_AT % 16)
     f = ef_chunk(fab, 0, GEN ** 7, 64, 10)
     return f
 
 
 @inline
-def fx_unit(tab, u):
+def fx_unit(u):
     # The 16 bytes of the cell u (a cell of the operation digest's message) in six pieces, cut where the other two
     # messages' cells begin: the chain tip's 3 bytes in (a cut at 3, and at 11 in the high limb), the address's 4 in
     # (at 4 and 12), and at 8, between the limbs. Pieces: bytes 0-3, 3, 4-8, 8-11, 11, 12-16, each range-checked once
@@ -973,12 +971,12 @@ def fx_unit(tab, u):
     assert log(w9) < 4096
     assert log(w10) < 4096
     assert log(w11) < 256
-    p0 = tab[w0] + tab[w1 * GEN ** 4096]
-    p1 = tab[w2]
-    p2 = tab[w3] + tab[w4 * GEN ** 4096] + tab[w5 * GEN ** 8192]
-    p3 = tab[w6] + tab[w7 * GEN ** 4096]
-    p4 = tab[w8]
-    p5 = tab[w9] + tab[w10 * GEN ** 4096] + tab[w11 * GEN ** 8192]
+    p0 = TAB[w0] + TAB[w1 * GEN ** 4096]
+    p1 = TAB[w2]
+    p2 = TAB[w3] + TAB[w4 * GEN ** 4096] + TAB[w5 * GEN ** 8192]
+    p3 = TAB[w6] + TAB[w7 * GEN ** 4096]
+    p4 = TAB[w8]
+    p5 = TAB[w9] + TAB[w10 * GEN ** 4096] + TAB[w11 * GEN ** 8192]
     # u's low limb is bytes 0-4 (q4) and 4-8; its high limb bytes 8-12 (c) and 12-16.
     q4 = p0 + p1 * GEN ** 24
     c = p3 + p4 * GEN ** 24
@@ -1000,7 +998,7 @@ def fx_value(m, at: Const, n: Const):
     return lo + Y_TOWER * hi
 
 
-def fx_successor(stab, bt, t: Const, cr):
+def fx_successor(t: Const, cr):
     # The fact F_succ of the successor evidence at its address: its bytes hashed (the address), the relationship
     # chain tip over its fields equal to the C it carries (Core's successor()), the operation's digest and its
     # cleared digest, the operation a native transfer of Core's encoding with a 49,856-byte signature and t bytes
@@ -1011,7 +1009,6 @@ def fx_successor(stab, bt, t: Const, cr):
     # operation's signature is read by three hashes at three alignments: its 3,115 whole cells of the digest's
     # message are cut once into pieces (fx_unit) that make all three. The device's signature after it, read by the
     # address, is verified in those bytes under the key and over the signing digest the fact names.
-    tab = bt
     doh = HeapBuf(256)
     dot = HeapBuf(96)
     dth = HeapBuf(352)
@@ -1045,13 +1042,13 @@ def fx_successor(stab, bt, t: Const, cr):
     hint_witness(dah[0:368], "su_addr_head")
     hint_witness(dat[0:(((109 + t) // 16) * 16)], "su_addr_tail")
     hint_witness(dal[0:16], "su_addr_last")
-    fx_bytes(tab, doh, oh, 256)
-    fx_bytes(tab, dot, ot, (((25 + t) // 16) * 16))
-    fx_bytes(tab, dth, th, 352)
-    fx_bytes(tab, dtt, tt, (((75 + t) // 16) * 16))
-    fx_bytes(tab, dah, ah, 368)
-    fx_bytes(tab, dat, at_, (((109 + t) // 16) * 16))
-    fx_bytes(tab, dal, al, 16)
+    fx_bytes(doh, oh, 256)
+    fx_bytes(dot, ot, (((25 + t) // 16) * 16))
+    fx_bytes(dth, th, 352)
+    fx_bytes(dtt, tt, (((75 + t) // 16) * 16))
+    fx_bytes(dah, ah, 368)
+    fx_bytes(dat, at_, (((109 + t) // 16) * 16))
+    fx_bytes(dal, al, 16)
     if const(t == 0):
         for i in unroll(0, len(SU_OH_AT)):
             assert oh[GEN ** SU_OH_AT[i]] == SU_OH_IS[i]
@@ -1103,7 +1100,7 @@ def fx_successor(stab, bt, t: Const, cr):
     ub = od * GEN ** 16
     tb = tp * GEN ** 22
     abb = ad * GEN ** 23
-    p0_0, r3_0, q4_0, r4_0 = fx_unit(tab, ub[1])
+    p0_0, r3_0, q4_0, r4_0 = fx_unit(ub[1])
     lr3[1] = r3_0
     lr4[1] = r4_0
     ub1 = ub * GEN
@@ -1115,22 +1112,22 @@ def fx_successor(stab, bt, t: Const, cr):
         aq = abb * x6
         pr3 = lr3[xi]
         pr4 = lr4[xi]
-        p0_0, r3_0, q4_0, r4_0 = fx_unit(tab, bp[1])
+        p0_0, r3_0, q4_0, r4_0 = fx_unit(bp[1])
         tq[1] = pr3 + Y_TOWER * GEN ** 40 * p0_0
         aq[1] = pr4 + Y_TOWER * GEN ** 32 * q4_0
-        p0_1, r3_1, q4_1, r4_1 = fx_unit(tab, bp[GEN])
+        p0_1, r3_1, q4_1, r4_1 = fx_unit(bp[GEN])
         tq[GEN] = r3_0 + Y_TOWER * GEN ** 40 * p0_1
         aq[GEN] = r4_0 + Y_TOWER * GEN ** 32 * q4_1
-        p0_2, r3_2, q4_2, r4_2 = fx_unit(tab, bp[GEN ** 2])
+        p0_2, r3_2, q4_2, r4_2 = fx_unit(bp[GEN ** 2])
         tq[GEN ** 2] = r3_1 + Y_TOWER * GEN ** 40 * p0_2
         aq[GEN ** 2] = r4_1 + Y_TOWER * GEN ** 32 * q4_2
-        p0_3, r3_3, q4_3, r4_3 = fx_unit(tab, bp[GEN ** 3])
+        p0_3, r3_3, q4_3, r4_3 = fx_unit(bp[GEN ** 3])
         tq[GEN ** 3] = r3_2 + Y_TOWER * GEN ** 40 * p0_3
         aq[GEN ** 3] = r4_2 + Y_TOWER * GEN ** 32 * q4_3
-        p0_4, r3_4, q4_4, r4_4 = fx_unit(tab, bp[GEN ** 4])
+        p0_4, r3_4, q4_4, r4_4 = fx_unit(bp[GEN ** 4])
         tq[GEN ** 4] = r3_3 + Y_TOWER * GEN ** 40 * p0_4
         aq[GEN ** 4] = r4_3 + Y_TOWER * GEN ** 32 * q4_4
-        p0_5, r3_5, q4_5, r4_5 = fx_unit(tab, bp[GEN ** 5])
+        p0_5, r3_5, q4_5, r4_5 = fx_unit(bp[GEN ** 5])
         tq[GEN ** 5] = r3_4 + Y_TOWER * GEN ** 40 * p0_5
         aq[GEN ** 5] = r4_4 + Y_TOWER * GEN ** 32 * q4_5
         lr3[xi * GEN] = r3_5
@@ -1228,7 +1225,7 @@ def fx_successor(stab, bt, t: Const, cr):
         hint_witness(fcr[12:18], "su_signer")
         fcr[GEN ** 18] = 0
         fcr[GEN ** 19] = 0
-        fx_spx_in(stab, bt, fcr[GEN ** 12], fcr[GEN ** 13], fcr[GEN ** 14], fcr[GEN ** 15], fcr[GEN ** 16], fcr[GEN ** 17], ad, (SU_S2_AT + t) // 16, (SU_S2_AT + t) % 16)
+        fx_spx_in(fcr[GEN ** 12], fcr[GEN ** 13], fcr[GEN ** 14], fcr[GEN ** 15], fcr[GEN ** 16], fcr[GEN ** 17], ad, (SU_S2_AT + t) // 16, (SU_S2_AT + t) % 16)
         fc = ef_chunk(fcr, 0, GEN ** 5, 32, 10)
         f[0] = fc[0]
         f[1] = fc[1]
@@ -1244,28 +1241,27 @@ def fx_successor(stab, bt, t: Const, cr):
         fub[GEN ** 8] = cl0
         fub[GEN ** 9] = cl1
         hint_witness(fub[10:16], "su_signer")
-        fx_spx_in(stab, bt, fub[GEN ** 10], fub[GEN ** 11], fub[GEN ** 12], fub[GEN ** 13], fub[GEN ** 14], fub[GEN ** 15], ad, (SU_S2_AT + t) // 16, (SU_S2_AT + t) % 16)
+        fx_spx_in(fub[GEN ** 10], fub[GEN ** 11], fub[GEN ** 12], fub[GEN ** 13], fub[GEN ** 14], fub[GEN ** 15], ad, (SU_S2_AT + t) // 16, (SU_S2_AT + t) % 16)
         fs_ = ef_chunk(fub, 0, GEN ** 4, 64, 10)
         f[0] = fs_[0]
         f[1] = fs_[1]
     return f
 
 
-def fx_faucet_successor(stab, bt):
+def fx_faucet_successor():
     # Research build: the fact F_succ of a faucet claim's successor evidence: from the one copy of its bytes, its
     # address, the relationship chain tip (Core's successor(): equal to the C it carries) and the operation digest,
     # the operation FaucetClaim(the network's reserve, generation) by the template; the generation stated. The
     # device's signature, read by the address, is verified in those bytes under the key and over the signing digest
     # the fact names.
-    tab = bt
     dh = HeapBuf(272)
     dt = HeapBuf(16)
     hh = HeapBuf(272)
     ht = HeapBuf(16)
     hint_witness(dh[0:272], "sf_head")
     hint_witness(dt[0:16], "sf_tail")
-    fx_bytes(tab, dh, hh, 272)
-    fx_bytes(tab, dt, ht, 16)
+    fx_bytes(dh, hh, 272)
+    fx_bytes(dt, ht, 16)
     for i in unroll(0, len(SF_H_AT)):
         assert hh[GEN ** SF_H_AT[i]] == SF_H_IS[i]
     for i in unroll(0, len(SF_T_AT)):
@@ -1329,13 +1325,13 @@ def fx_faucet_successor(stab, bt):
     fub[GEN ** 8] = ef_cell(gb, 0)
     fub[GEN ** 9] = ef_cell(gb, 16)
     hint_witness(fub[10:16], "sf_signer")
-    fx_spx_in(stab, bt, fub[GEN ** 10], fub[GEN ** 11], fub[GEN ** 12], fub[GEN ** 13], fub[GEN ** 14], fub[GEN ** 15], ad, SF_S2_AT // 16, SF_S2_AT % 16)
+    fx_spx_in(fub[GEN ** 10], fub[GEN ** 11], fub[GEN ** 12], fub[GEN ** 13], fub[GEN ** 14], fub[GEN ** 15], ad, SF_S2_AT // 16, SF_S2_AT % 16)
     f = ef_chunk(fub, 0, GEN ** 4, 64, 10)
     return f
 
 
 @inline
-def fx_cut(tab, u):
+def fx_cut(u):
     # The 16 bytes of the cell u (a cell of the release's address message) in six pieces, cut where the other three
     # messages' cells and limbs begin: at 5 and 13 (the evidence address's), at 7 and 15 (the two signing digests'),
     # and at 8, between the limbs. Pieces: bytes 0-5, 5-7, 7-8, 8-13, 13-15, 15-16, each range-checked once in 12-bit
@@ -1374,12 +1370,12 @@ def fx_cut(tab, u):
     assert log(w11) < 256
     assert log(w12) < 256
     assert log(w13) < 256
-    p0 = tab[w0] + tab[w1] * GEN ** 12 + tab[w2] * GEN ** 24 + tab[w3] * GEN ** 32
-    p1 = tab[w4] + tab[w5] * GEN ** 8
-    p2 = tab[w6]
-    p3 = tab[w7] + tab[w8] * GEN ** 12 + tab[w9] * GEN ** 24 + tab[w10] * GEN ** 32
-    p4 = tab[w11] + tab[w12] * GEN ** 8
-    p5 = tab[w13]
+    p0 = TAB[w0] + TAB[w1] * GEN ** 12 + TAB[w2] * GEN ** 24 + TAB[w3] * GEN ** 32
+    p1 = TAB[w4] + TAB[w5] * GEN ** 8
+    p2 = TAB[w6]
+    p3 = TAB[w7] + TAB[w8] * GEN ** 12 + TAB[w9] * GEN ** 24 + TAB[w10] * GEN ** 32
+    p4 = TAB[w11] + TAB[w12] * GEN ** 8
+    p5 = TAB[w13]
     assert p0 + p1 * GEN ** 40 + p2 * GEN ** 56 + Y_TOWER * (p3 + p4 * GEN ** 40 + p5 * GEN ** 56) == u
     x = p2 + p3 * GEN ** 8 + p4 * GEN ** 48
     wv = p0 * GEN ** 8 + p1 * GEN ** 48
@@ -1401,7 +1397,7 @@ def fx_differ(a0, a1, a2, a3, b0, b1, b2, b3):
     return
 
 
-def fx_release(stab, bt):
+def fx_release():
     # Research build: the fact F_rel of a faucet claimant's reserve release at its address. From one copy of its
     # 201,868 bytes, as the cells of its address's message: that address, the digest the claimant signs (the body),
     # the digest the entry's AK signs (the entry's body) and the entry's authority evidence's address. The cells
@@ -1412,7 +1408,6 @@ def fx_release(stab, bt):
     # parent root R_0, the claimant's device id the recipient's, the entry naming the recipient and the claimant's
     # key and AttA, the entry's three keys distinct. Its two signatures, the release's and the entry's, both by the
     # claimant's key, are verified in the bytes the address hashed; the entry's authority evidence is owed.
-    tab = bt
     d1 = HeapBuf(1776)
     d2 = HeapBuf(192)
     d3 = HeapBuf(32)
@@ -1449,10 +1444,10 @@ def fx_release(stab, bt):
     hint_witness(d2[0:192], "rl_w2")
     hint_witness(d3[0:32], "rl_w3")
     hint_witness(d4[0:16], "rl_w4")
-    fx_bytes(tab, d1, w1e, 1776)
-    fx_bytes(tab, d2, w2e, 192)
-    fx_bytes(tab, d3, w3e, 32)
-    fx_bytes(tab, d4, w4e, 16)
+    fx_bytes(d1, w1e, 1776)
+    fx_bytes(d2, w2e, 192)
+    fx_bytes(d3, w3e, 32)
+    fx_bytes(d4, w4e, 16)
     for i in unroll(0, len(RL_W1_AT)):
         assert w1e[GEN ** RL_W1_AT[i]] == RL_W1_IS[i]
     for i in unroll(0, len(RL_W2_AT)):
@@ -1477,7 +1472,7 @@ def fx_release(stab, bt):
     # Cells 2 to 9501, cut once.
     ub = u * GEN ** 2
     for xi in mul_range(1, GEN ** 9500):
-        x, p5, wv, f, v = fx_cut(tab, ub[xi])
+        x, p5, wv, f, v = fx_cut(ub[xi])
         xb[xi] = x
         pb[xi] = p5
         wb[xi] = wv
@@ -1590,7 +1585,7 @@ def fx_release(stab, bt):
     # The release's address: immutable_addr over the namespace and that digest.
     for i in unroll(0, 48):
         om[GEN ** i] = RL_TAG_OUT[i]
-    fo_put32(tab, om, 48, inner[0], inner[1])
+    fo_put32(om, 48, inner[0], inner[1])
     ad0, ad1 = fo_hash(om, 80)
     # release_constructible from R_0 of the reserve under the set the release names.
     for i in unroll(0, 108):
@@ -1654,8 +1649,8 @@ def fx_release(stab, bt):
     fab[GEN ** 21] = rsd[1]
     fab[GEN ** 22] = esd[0]
     fab[GEN ** 23] = esd[1]
-    fx_spx_in(stab, bt, k0, k1, k2, k3, rsd[0], rsd[1], u, RL_SIG_AT // 16, RL_SIG_AT % 16)
-    fx_spx_in(stab, bt, k0, k1, k2, k3, esd[0], esd[1], u, RL_ESIG_AT // 16, RL_ESIG_AT % 16)
+    fx_spx_in(k0, k1, k2, k3, rsd[0], rsd[1], u, RL_SIG_AT // 16, RL_SIG_AT % 16)
+    fx_spx_in(k0, k1, k2, k3, esd[0], esd[1], u, RL_ESIG_AT // 16, RL_ESIG_AT % 16)
     f = ef_chunk(fab, 0, GEN ** 6, 64, 10)
     return f
 
@@ -1705,8 +1700,6 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
         else:
             lb[GEN ** (2 * c + 2)] = lb[GEN ** (2 * c)]
             lb[GEN ** (2 * c + 3)] = lb[GEN ** (2 * c + 1)]
-    tab = sx_tables()
-    bt = bs_tables5()
     # Research build (an experiment): an open facts node takes the acceptance fact and the source fact as given and
     # states them (kind 6), so that the node verifying the run and the payer's carry asserts them; it checks no child.
     op = hint_witness("fx_open")
@@ -1745,7 +1738,7 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
     au = hint_witness("fx_auth_on")
     assert au * au == au
     if au == 1:
-        fa = fx_authority(tab, bt)
+        fa = fx_authority()
         a0, a1 = fx_append(lb[GEN ** (2 * FX_KIDS + 2)], lb[GEN ** (2 * FX_KIDS + 3)], fa[0], fa[1])
         lb[GEN ** (2 * FX_KIDS + 4)] = a0
         lb[GEN ** (2 * FX_KIDS + 5)] = a1
@@ -1765,11 +1758,11 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
         fs = StackBuf(2)
         if stl == 1:
             assert scr == 0
-            f74 = fx_successor(tab, bt, 74, 0)
+            f74 = fx_successor(74, 0)
             fs[0] = f74[0]
             fs[1] = f74[1]
         else:
-            f0 = fx_successor(tab, bt, 0, scr)
+            f0 = fx_successor(0, scr)
             fs[0] = f0[0]
             fs[1] = f0[1]
         s0, s1 = fx_append(lb[GEN ** (2 * FX_KIDS + 4)], lb[GEN ** (2 * FX_KIDS + 5)], fs[0], fs[1])
@@ -1782,7 +1775,7 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
     fs_on = hint_witness("fx_fsucc_on")
     assert fs_on * fs_on == fs_on
     if fs_on == 1:
-        ff = fx_faucet_successor(tab, bt)
+        ff = fx_faucet_successor()
         q0, q1 = fx_append(lb[GEN ** (2 * FX_KIDS + 6)], lb[GEN ** (2 * FX_KIDS + 7)], ff[0], ff[1])
         lb[GEN ** (2 * FX_KIDS + 8)] = q0
         lb[GEN ** (2 * FX_KIDS + 9)] = q1
@@ -1793,7 +1786,7 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
     rl_on = hint_witness("fx_rel_on")
     assert rl_on * rl_on == rl_on
     if rl_on == 1:
-        fr = fx_release(tab, bt)
+        fr = fx_release()
         q0, q1 = fx_append(lb[GEN ** (2 * FX_KIDS + 8)], lb[GEN ** (2 * FX_KIDS + 9)], fr[0], fr[1])
         lb[GEN ** (2 * FX_KIDS + 10)] = q0
         lb[GEN ** (2 * FX_KIDS + 11)] = q1
@@ -1888,13 +1881,16 @@ def fx_discharge(cv, ncg, own, stride: Const, off: Const):
 
 def main():
     # The carry alone, its step's statement and digest given: published, BLAKE3 of the carry's 38 cells.
+    tabs = StackBuf(TAB_CELLS)
+    assert addr(tabs) == TAB
+    sx_tab_fill0(tabs)
+    sx_tab_fill123(tabs)
     step = HeapBuf(38)
     carry = HeapBuf(40)
     hint_witness(step[0:38], "ef_step")
     sd = StackBuf(2)
     hint_witness(sd, "ef_step_digest")
-    tab = bs_tables5()
-    ef_carry(tab, step, sd[0], sd[1], carry)
+    ef_carry(step, sd[0], sd[1], carry)
     carry[GEN ** 38] = 0
     carry[GEN ** 39] = 0
     o = ef_chunk(carry, 0, GEN ** 10, 32, 10)

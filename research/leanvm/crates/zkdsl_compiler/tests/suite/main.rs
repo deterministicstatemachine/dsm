@@ -3,6 +3,7 @@
 mod common;
 
 mod assert_ne;
+mod const_base;
 mod const_placeholder;
 mod determinism;
 mod disassemble;

@@ -44,7 +44,13 @@ fn second_source(first: &str) -> String {
         ),
         // The merge's constants after the vault program's, whose `TWO_32` they use.
         ("TWO_32 = 4294967296\n".to_string(), format!("TWO_32 = 4294967296\n{merge_consts}{sync_consts}")),
-        ("\ndef main():".to_string(), format!("{econ_defs}\n{merge_defs}\n{sync_defs}\n\ndef main():")),
+        // Main's first cells hold the window tables (TAB), which the economic slot fills where a node reads them.
+        (
+            "\ndef main():".to_string(),
+            format!(
+                "{econ_defs}\n{merge_defs}\n{sync_defs}\n\ndef main():\n    tabs = StackBuf(TAB_CELLS)\n    assert addr(tabs) == TAB"
+            ),
+        ),
         (
             "    vs_outs = HeapBuf(VS_ALL)\n".to_string(),
             "    vs_outs = HeapBuf(VS_ALL)\n    ec_out = HeapBuf(29)\n".to_string(),
@@ -105,13 +111,21 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
     ec_sync = hint_witness("ec_sync")
     assert ec_sync * ec_sync == ec_sync
     assert (ec_on + ec_merge + ec_facts + ec_disch + ec_seg + ec_join) * ec_sync == 0
+    # The window tables (TAB), filled where a node reads them: T_0 and the SPX constants in a merge, a facts list, a
+    # segment and a key sync; T_1..T_3 in all but the key sync. The flags are exclusive, so their sum is one or zero.
+    ec_tab = ec_merge + ec_facts + ec_seg
+    ec_tab0 = ec_tab + ec_sync
+    if ec_tab0 == 1:
+        sx_tab_fill0(tabs)
+    if ec_tab == 1:
+        sx_tab_fill123(tabs)
     if ec_merge == 1:
         ec_xm = hint_witness("ec_merges")
         assert n_children_g != 1
         assert log(ec_xm) < log(n_children_g)
         ec_st = child_vaults * ec_xm ** VS_ALL * GEN ** EC_OFF
         ec_mi = ec_xm * ec_xm
-        ef_carry(bs_tables5(), ec_st, child_pi[ec_mi], child_pi[ec_mi * GEN], own_econ)
+        ef_carry(ec_st, child_pi[ec_mi], child_pi[ec_mi * GEN], own_econ)
     else:
         if ec_on == 1:
             es_step(ec_out)

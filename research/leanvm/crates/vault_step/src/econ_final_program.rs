@@ -51,7 +51,8 @@ pub fn source() -> String {
     let hx_bench = "# ======================================================================== history: benchmark";
     let (hx_consts, hx_rest) = crate::history::SOURCE.split_once(hx_functions).expect("the history program's functions");
     let (hx_defs, _) = hx_rest.split_once(hx_bench).expect("the history program's benchmark");
-    let shared = ["from snark_lib", "Y_TOWER =", "TWO_32 =", "B3_IV0 =", "B3_IV1 ="];
+    // The fact-opening program's constants come first, so its `TAB` (the window tables' cells) is the one kept.
+    let shared = ["from snark_lib", "Y_TOWER =", "TWO_32 =", "B3_IV0 =", "B3_IV1 =", "TAB ="];
     let keep = |c: &str| -> String {
         c.lines().filter(|l| !shared.iter().any(|x| l.starts_with(x))).map(|l| format!("{l}\n")).collect()
     };

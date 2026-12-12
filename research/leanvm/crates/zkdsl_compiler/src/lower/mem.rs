@@ -145,9 +145,12 @@ impl FnLower<'_> {
                 base: Some(ib), exp, ..
             }) => {
                 if let Some(ga) = self.gaddr_of(arr)
-                    && let (Some(ab), Some(total)) = (ga.base, ga.exp.checked_add(exp))
+                    && let Some(total) = ga.exp.checked_add(exp)
                     && total <= FOLD_MAX
                 {
+                    // A buffer at a constant g-power (`TAB[w]`, `TAB = GEN ** 2`) is addressed from the index
+                    // itself, `w · g^(2 + k)`: one `DEREF` with the shift in `β`, no pointer `MUL`.
+                    let Some(ab) = ga.base else { return (ib, total as u32) };
                     let ptr = self.pure(PureOp::Mul, ab, ib);
                     return (ptr, total as u32);
                 }
@@ -275,6 +278,24 @@ impl FnLower<'_> {
     /// g-power *factor* still goes into the `o2` immediate, so only the
     /// runtime factor costs a pointer `MUL`.
     fn array_ptr(&mut self, arr: &Expr, idx: &Expr) -> (Off, u32) {
+        // A buffer at a constant g-power `g^a` indexed by a runtime value the
+        // address tracking does not follow (a heap read, a product): the cell
+        // is `idx · g^a`, so the index is the pointer and `a` goes into `o2`.
+        if let Some(GAddr { base: None, exp: a, .. }) = self.gaddr_of(arr)
+            && a <= FOLD_MAX
+        {
+            if let Expr::Mul(x, y) = idx {
+                for (c, r) in [(x, y), (y, x)] {
+                    if let Some(k) = self.const_gpow(c)
+                        && let Some(total) = a.checked_add(k as u128)
+                        && total <= FOLD_MAX
+                    {
+                        return (self.expr(r), total as u32);
+                    }
+                }
+            }
+            return (self.expr(idx), a as u32);
+        }
         // `buf[r * GEN ** k]` (either factor order): o2 takes the constant,
         // the pointer MUL takes only the runtime factor `r`.
         if let Expr::Mul(a, b) = idx {

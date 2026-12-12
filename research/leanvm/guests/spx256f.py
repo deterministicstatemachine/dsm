@@ -49,20 +49,37 @@ SX_KP = 2 ** 56
 SX_W6 = 2 ** 88
 SX_W7 = 2 ** 120
 SX_W7H = 2 ** 112
+# The window tables, in main's frame from its first local cell (cell 2, at g^2): T_i (i < 4) at cells 4096 i + w,
+# holding w x^(12 i) for w < 4096 (a byte, a nibble or a 12-bit window as a bit pattern, already shifted to bit 12 i),
+# then the SPX constants g^(256 c) (c < 4) and g^(16 n) (n < 16) at TAB_SX. A lookup TAB[w * GEN ** k] is one DEREF
+# from the window itself, w g^(2 + k). Main declares the cells first and pins them (`assert addr(tabs) == TAB`); a
+# program fills them before any lookup, with SETs (sx_tab_fill0, sx_tab_fill123).
+TAB = GEN ** 2
+TAB_SX = 16384
+TAB_CELLS = 16404
 
 
 # ======================================================================== spx256f: functions
 
-def sx_tables():
-    # T[g^b] = b as a bit pattern, b < 256; T[g^(256 + c)] = g^(256 c), c < 4; T[g^(260 + n)] = g^(16 n), n < 16.
-    t = HeapBuf(276)
-    for b in unroll(0, 256):
-        t[GEN ** b] = b
+@inline
+def sx_tab_fill0(t):
+    # T_0 and the SPX constants into the StackBuf t (main's `tabs`).
+    for w in unroll(0, 4096):
+        t[w] = w
     for c in unroll(0, 4):
-        t[GEN ** (256 + c)] = GEN ** (256 * c)
+        t[TAB_SX + c] = GEN ** (256 * c)
     for n in unroll(0, 16):
-        t[GEN ** (260 + n)] = GEN ** (16 * n)
-    return t
+        t[TAB_SX + 4 + n] = GEN ** (16 * n)
+    return
+
+
+@inline
+def sx_tab_fill123(t):
+    # T_1, T_2 and T_3 into the StackBuf t (main's `tabs`).
+    for i in unroll(1, 4):
+        for w in unroll(0, 4096):
+            t[4096 * i + w] = w * 4096 ** i
+    return
 
 
 # ------------------------------------------------------------------ H_msg's last compression, step by step
@@ -72,60 +89,60 @@ def sx_tables():
 # re-reading of the pattern in windows.
 
 @inline
-def sx_add_byte(s, tab):
+def sx_add_byte(s):
     # s = g^n, n < 1024: n's low byte and its carry, each in the exponent.
     sp = StackBuf(2)
     hint_decompose_digits_exponent(sp, s, 10, 2, 8, 0)
     assert log(sp[0]) < 256
     assert log(sp[1]) < 3
-    assert s == sp[0] * tab[sp[1] * GEN ** 256]
+    assert s == sp[0] * TAB[sp[1] * GEN ** TAB_SX]
     return sp[0], sp[1]
 
 
 @inline
-def sx_add(x0, x1, x2, x3, y0, y1, y2, y3, tab):
+def sx_add(x0, x1, x2, x3, y0, y1, y2, y3):
     # x + y mod 2^32: the sum's bytes and its pattern. A byte of x may be a product of two bytes (a third addend).
     s0 = x0 * y0
-    r0, c0 = sx_add_byte(s0, tab)
+    r0, c0 = sx_add_byte(s0)
     s1 = x1 * y1 * c0
-    r1, c1 = sx_add_byte(s1, tab)
+    r1, c1 = sx_add_byte(s1)
     s2 = x2 * y2 * c1
-    r2, c2 = sx_add_byte(s2, tab)
+    r2, c2 = sx_add_byte(s2)
     s3 = x3 * y3 * c2
-    r3, c3 = sx_add_byte(s3, tab)
-    p = tab[r0] + tab[r1] * GEN ** 8 + tab[r2] * GEN ** 16 + tab[r3] * GEN ** 24
+    r3, c3 = sx_add_byte(s3)
+    p = TAB[r0] + TAB[r1] * GEN ** 8 + TAB[r2] * GEN ** 16 + TAB[r3] * GEN ** 24
     return r0, r1, r2, r3, p
 
 
 @inline
-def sx_ror16(p, tab):
+def sx_ror16(p):
     # The 32-bit pattern p rotated right by 16: its bytes and its pattern.
     e = StackBuf(4)
     hint_windows_exponent(e, p, 0, 8, 4)
     for k in unroll(0, 4):
         assert log(e[k]) < 256
-    lo = tab[e[0]] + tab[e[1]] * GEN ** 8
-    hi = tab[e[2]] + tab[e[3]] * GEN ** 8
+    lo = TAB[e[0]] + TAB[e[1]] * GEN ** 8
+    hi = TAB[e[2]] + TAB[e[3]] * GEN ** 8
     assert lo + hi * GEN ** 16 == p
     r = hi + lo * GEN ** 16
     return e[2], e[3], e[0], e[1], r
 
 
 @inline
-def sx_ror8(p, tab):
+def sx_ror8(p):
     e = StackBuf(4)
     hint_windows_exponent(e, p, 0, 8, 4)
     for k in unroll(0, 4):
         assert log(e[k]) < 256
-    b0 = tab[e[0]]
-    up = tab[e[1]] + tab[e[2]] * GEN ** 8 + tab[e[3]] * GEN ** 16
+    b0 = TAB[e[0]]
+    up = TAB[e[1]] + TAB[e[2]] * GEN ** 8 + TAB[e[3]] * GEN ** 16
     assert b0 + up * GEN ** 8 == p
     r = up + b0 * GEN ** 24
     return e[1], e[2], e[3], e[0], r
 
 
 @inline
-def sx_ror12(p, tab):
+def sx_ror12(p):
     # Windows at bits 0..4, 4..12, 12..20, 20..28, 28..32: the rotated bytes are the third and the fourth, the fifth
     # with the first above it, and the second.
     lo = StackBuf(1)
@@ -138,18 +155,18 @@ def sx_ror12(p, tab):
     assert log(hi[0]) < 16
     for k in unroll(0, 3):
         assert log(mid[k]) < 256
-    pl = tab[lo[0]]
-    ph = tab[hi[0]]
-    p3 = tab[mid[0]]
-    up = tab[mid[1]] + tab[mid[2]] * GEN ** 8
+    pl = TAB[lo[0]]
+    ph = TAB[hi[0]]
+    p3 = TAB[mid[0]]
+    up = TAB[mid[1]] + TAB[mid[2]] * GEN ** 8
     assert pl + (p3 + up * GEN ** 8) * GEN ** 4 + ph * GEN ** 28 == p
     r = up + ph * GEN ** 16 + pl * GEN ** 20 + p3 * GEN ** 24
-    b2 = hi[0] * tab[lo[0] * GEN ** 260]
+    b2 = hi[0] * TAB[lo[0] * GEN ** (TAB_SX + 4)]
     return mid[1], mid[2], b2, mid[0], r
 
 
 @inline
-def sx_ror7(p, tab):
+def sx_ror7(p):
     # Windows at bits 0..7, 7..15, 15..23, 23..31, and bit 31: the rotated bytes are the second, third and fourth,
     # and bit 31 with the first above it.
     lo = StackBuf(1)
@@ -162,16 +179,16 @@ def sx_ror7(p, tab):
     assert log(hi[0]) < 2
     for k in unroll(0, 3):
         assert log(mid[k]) < 256
-    pl = tab[lo[0]]
-    ph = tab[hi[0]]
-    up = tab[mid[0]] + tab[mid[1]] * GEN ** 8 + tab[mid[2]] * GEN ** 16
+    pl = TAB[lo[0]]
+    ph = TAB[hi[0]]
+    up = TAB[mid[0]] + TAB[mid[1]] * GEN ** 8 + TAB[mid[2]] * GEN ** 16
     assert pl + up * GEN ** 7 + ph * GEN ** 31 == p
     r = up + ph * GEN ** 24 + pl * GEN ** 25
     b3 = hi[0] * lo[0] * lo[0]
     return mid[0], mid[1], mid[2], b3, r
 
 
-def sx_g(pa, pb, pc, pd, pmx, pmy, po, tab):
+def sx_g(pa, pb, pc, pd, pmx, pmy, po):
     # BLAKE3's G on the records at pa, pb, pc, pd with the message words at pmx, pmy, its results at po: a's bytes
     # at 0, b's record at 5, c's at 10, d's pattern at 19. A word in a's or c's place is only ever added, one in d's
     # is only ever XORed, so those are what each keeps.
@@ -194,29 +211,29 @@ def sx_g(pa, pb, pc, pd, pmx, pmy, po, tab):
     t1 = a1 * pmx[GEN]
     t2 = a2 * pmx[GEN ** 2]
     t3 = a3 * pmx[GEN ** 3]
-    e0, e1, e2, e3, ep = sx_add(t0, t1, t2, t3, b0, b1, b2, b3, tab)
+    e0, e1, e2, e3, ep = sx_add(t0, t1, t2, t3, b0, b1, b2, b3)
     # d = (d ^ a) >>> 16
     q1 = dp + ep
-    f0, f1, f2, f3, fp = sx_ror16(q1, tab)
+    f0, f1, f2, f3, fp = sx_ror16(q1)
     # c = c + d
-    g0, g1, g2, g3, gp = sx_add(c0, c1, c2, c3, f0, f1, f2, f3, tab)
+    g0, g1, g2, g3, gp = sx_add(c0, c1, c2, c3, f0, f1, f2, f3)
     # b = (b ^ c) >>> 12
     q2 = bp + gp
-    h0, h1, h2, h3, hp = sx_ror12(q2, tab)
+    h0, h1, h2, h3, hp = sx_ror12(q2)
     # a = a + b + my
     u0 = e0 * pmy[1]
     u1 = e1 * pmy[GEN]
     u2 = e2 * pmy[GEN ** 2]
     u3 = e3 * pmy[GEN ** 3]
-    i0, i1, i2, i3, ip = sx_add(u0, u1, u2, u3, h0, h1, h2, h3, tab)
+    i0, i1, i2, i3, ip = sx_add(u0, u1, u2, u3, h0, h1, h2, h3)
     # d = (d ^ a) >>> 8
     q3 = fp + ip
-    j0, j1, j2, j3, jp = sx_ror8(q3, tab)
+    j0, j1, j2, j3, jp = sx_ror8(q3)
     # c = c + d
-    k0, k1, k2, k3, kp = sx_add(g0, g1, g2, g3, j0, j1, j2, j3, tab)
+    k0, k1, k2, k3, kp = sx_add(g0, g1, g2, g3, j0, j1, j2, j3)
     # b = (b ^ c) >>> 7
     q4 = hp + kp
-    l0, l1, l2, l3, lp = sx_ror7(q4, tab)
+    l0, l1, l2, l3, lp = sx_ror7(q4)
     po[1] = i0
     po[GEN] = i1
     po[GEN ** 2] = i2
@@ -236,7 +253,7 @@ def sx_g(pa, pb, pc, pd, pmx, pmy, po, tab):
 
 
 @inline
-def sx_words(cell, st, tab, at: Const, keep: Const):
+def sx_words(cell, st, at: Const, keep: Const):
     # The four words of `cell` as records from st[at]: each byte hinted in the exponent and range-checked, the words'
     # patterns rebuilding the cell, and kept in their records when `keep` is 1.
     hint_windows_exponent(st, cell, 0, 8, 4, at)
@@ -253,14 +270,14 @@ def sx_words(cell, st, tab, at: Const, keep: Const):
         assert log(e1) < 256
         assert log(e2) < 256
         assert log(e3) < 256
-        ws[j] = tab[e0] + tab[e1] * GEN ** 8 + tab[e2] * GEN ** 16 + tab[e3] * GEN ** 24
+        ws[j] = TAB[e0] + TAB[e1] * GEN ** 8 + TAB[e2] * GEN ** 16 + TAB[e3] * GEN ** 24
         if const(keep == 1):
             st[GEN ** (at + 5 * j + 4)] = ws[j]
     assert ws[0] + ws[1] * GEN ** 32 + Y_TOWER * (ws[2] + ws[3] * GEN ** 32) == cell
     return
 
 
-def sx_hmsg_x(tab, xc, nblk: Const, last_len: Const):
+def sx_hmsg_x(xc, nblk: Const, last_len: Const):
     # H_msg(R, PK.seed, PK.root, M) over the whole message: X = R || PK.seed || PK.root || M, its 4 nblk cells from xc,
     # 64 (nblk - 1) + last_len bytes long and zero past them (checked here), one BLAKE3 chunk (2 <= nblk <= 16) under
     # the h-msg context's key. Returned: the digest's bytes 0..16, 16..32 and 32..48 as cells, and the word its byte
@@ -292,8 +309,8 @@ def sx_hmsg_x(tab, xc, nblk: Const, last_len: Const):
     blake3(ml[0:2], ml[2:4], cv, const((last_len + 74 * TWO_32) * Y_TOWER), low)
     # The last compression once more, for its output's words 8..12: the state is the chaining value, IV words 0..4,
     # a zero counter, the block's length and the flags CHUNK_END | ROOT | DERIVE_KEY_MATERIAL.
-    sx_words(cv[0], st, tab, 0, 1)
-    sx_words(cv[1], st, tab, 20, 1)
+    sx_words(cv[0], st, 0, 1)
+    sx_words(cv[1], st, 20, 1)
     for i in unroll(0, 4):
         for k in unroll(0, 4):
             st[GEN ** (40 + 5 * i + k)] = GEN ** SX_IVB[4 * i + k]
@@ -301,15 +318,15 @@ def sx_hmsg_x(tab, xc, nblk: Const, last_len: Const):
     st[GEN ** 69] = 0
     st[GEN ** 74] = last_len
     st[GEN ** 79] = 74
-    sx_words(ml[0], st, tab, 80, 0)
-    sx_words(ml[1], st, tab, 100, 0)
-    sx_words(ml[2], st, tab, 120, 0)
-    sx_words(ml[3], st, tab, 140, 0)
+    sx_words(ml[0], st, 80, 0)
+    sx_words(ml[1], st, 100, 0)
+    sx_words(ml[2], st, 120, 0)
+    sx_words(ml[3], st, 140, 0)
     # The block's bytes past the message are zero: X is exactly its bytes.
     for b in unroll(last_len, 64):
         assert st[GEN ** (80 + 5 * (b // 4) + b % 4)] == 1
     for t in unroll(0, 56):
-        sx_g(st * GEN ** SX_G_IN[6 * t], st * GEN ** SX_G_IN[6 * t + 1], st * GEN ** SX_G_IN[6 * t + 2], st * GEN ** SX_G_IN[6 * t + 3], st * GEN ** SX_G_IN[6 * t + 4], st * GEN ** SX_G_IN[6 * t + 5], st * GEN ** (160 + 20 * t), tab)
+        sx_g(st * GEN ** SX_G_IN[6 * t], st * GEN ** SX_G_IN[6 * t + 1], st * GEN ** SX_G_IN[6 * t + 2], st * GEN ** SX_G_IN[6 * t + 3], st * GEN ** SX_G_IN[6 * t + 4], st * GEN ** SX_G_IN[6 * t + 5], st * GEN ** (160 + 20 * t))
     # Output word 8 + i is state word 8 + i XOR the chaining value's word i.
     w8 = st[GEN ** (SX_LAST[0] + 4)] + st[GEN ** 4]
     w9 = st[GEN ** (SX_LAST[1] + 4)] + st[GEN ** 9]
@@ -320,7 +337,7 @@ def sx_hmsg_x(tab, xc, nblk: Const, last_len: Const):
     return low[0], low[1], d2, w12
 
 
-def sx_hmsg(tab, r0, r1, s0, s1, p0, p1, m0, m1):
+def sx_hmsg(r0, r1, s0, s1, p0, p1, m0, m1):
     # H_msg for a 32-byte M: two blocks.
     xc = HeapBuf(8)
     xc[1] = r0
@@ -331,7 +348,7 @@ def sx_hmsg(tab, r0, r1, s0, s1, p0, p1, m0, m1):
     xc[GEN ** 5] = p1
     xc[GEN ** 6] = m0
     xc[GEN ** 7] = m1
-    d0, d1, d2, w12 = sx_hmsg_x(tab, xc, 2, 64)
+    d0, d1, d2, w12 = sx_hmsg_x(xc, 2, 64)
     return d0, d1, d2, w12
 
 
@@ -475,7 +492,7 @@ def sx_chain(a0, a1, v0, v1, k0, k1, k: Const):
     return val[0], val[1]
 
 
-def sx_layer(tab, a0, k0, k1, v0, v1, b0, b1, b2, b3, sl):
+def sx_layer(a0, k0, k1, v0, v1, b0, b1, b2, b3, sl):
     # One layer: the WOTS+ key pair at leaf b3 b2 b1 b0 of the tree a0 names signs the value (v0, v1); returned, that
     # tree's root. The value's 64 base-16 digits and its checksum's three each say where a chain starts.
     d = HeapBuf(64)
@@ -497,8 +514,8 @@ def sx_layer(tab, a0, k0, k1, v0, v1, b0, b1, b2, b3, sl):
             dh = d[GEN ** (32 * c + 16 + k)]
             assert log(dl) < 16
             assert log(dh) < 16
-            lo = lo + tab[dl] * GEN ** (4 * k)
-            hi = hi + tab[dh] * GEN ** (4 * k)
+            lo = lo + TAB[dl] * GEN ** (4 * k)
+            hi = hi + TAB[dh] * GEN ** (4 * k)
         if const(c == 0):
             assert lo + Y_TOWER * hi == v0
         else:
@@ -513,7 +530,7 @@ def sx_layer(tab, a0, k0, k1, v0, v1, b0, b1, b2, b3, sl):
     assert log(cs[0]) < 16
     assert log(cs[1]) < 16
     assert log(cs[2]) < 4
-    assert gcs == cs[0] * tab[cs[1] * GEN ** 260] * tab[cs[2] * GEN ** 256]
+    assert gcs == cs[0] * TAB[cs[1] * GEN ** (TAB_SX + 4)] * TAB[cs[2] * GEN ** TAB_SX]
     # The chains. Digit i of the value is its nibble i + 1 for an even i and i - 1 for an odd one (a byte's high
     # nibble first); the checksum's digits follow, most significant first.
     tops = StackBuf(136)
@@ -544,7 +561,7 @@ def sx_layer(tab, a0, k0, k1, v0, v1, b0, b1, b2, b3, sl):
     return path[6], path[7]
 
 
-def sx_verify(tab, s0, s1, p0, p1, m0, m1, so):
+def sx_verify(s0, s1, p0, p1, m0, m1, so):
     # FIPS 205 Algorithm 20 over the 32-byte message (m0, m1): the hinted signature is the key (PK.seed (s0, s1),
     # PK.root (p0, p1))'s signature of it, or the run does not complete. The signature's 3,116 cells are written to
     # so[1..3117] as they are read (so[0] and so[3117] the caller's zeros), so its bytes are byte 16 on of so.
@@ -552,12 +569,12 @@ def sx_verify(tab, s0, s1, p0, p1, m0, m1, so):
     hint_witness(r, "sx_r")
     so[GEN] = r[0]
     so[GEN ** 2] = r[1]
-    d0, d1, d2, w12 = sx_hmsg(tab, r[0], r[1], s0, s1, p0, p1, m0, m1)
-    sx_verify_digest(tab, p0, p1, s0, s1, d0, d1, d2, w12, so)
+    d0, d1, d2, w12 = sx_hmsg(r[0], r[1], s0, s1, p0, p1, m0, m1)
+    sx_verify_digest(p0, p1, s0, s1, d0, d1, d2, w12, so)
     return
 
 
-def sx_verify_x(tab, s0, s1, p0, p1, xc, so, nblk: Const, last_len: Const):
+def sx_verify_x(s0, s1, p0, p1, xc, so, nblk: Const, last_len: Const):
     # FIPS 205 Algorithm 20 over the whole message M, the cells of X = R || PK.seed || PK.root || M from xc: the
     # caller has placed M's cells from cell 6, zero past its bytes; R, hinted, and the key are placed here. The hinted
     # signature is the key's signature of M, or the run does not complete.
@@ -571,12 +588,12 @@ def sx_verify_x(tab, s0, s1, p0, p1, xc, so, nblk: Const, last_len: Const):
     xc[GEN ** 3] = s1
     xc[GEN ** 4] = p0
     xc[GEN ** 5] = p1
-    d0, d1, d2, w12 = sx_hmsg_x(tab, xc, nblk, last_len)
-    sx_verify_digest(tab, p0, p1, s0, s1, d0, d1, d2, w12, so)
+    d0, d1, d2, w12 = sx_hmsg_x(xc, nblk, last_len)
+    sx_verify_digest(p0, p1, s0, s1, d0, d1, d2, w12, so)
     return
 
 
-def sx_verify_digest(tab, p0, p1, s0, s1, d0, d1, d2, w12, so):
+def sx_verify_digest(p0, p1, s0, s1, d0, d1, d2, w12, so):
     # The rest of Algorithm 20 from H_msg's digest: FORS and the hypertree end at PK.root.
     db0 = sx_bits128(d0)
     db1 = sx_bits128(d1)
@@ -619,7 +636,7 @@ def sx_verify_digest(tab, p0, p1, s0, s1, d0, d1, d2, w12, so):
             lq = 384
         else:
             lq = 8 * (47 - (j - 1) // 2) + 4 * ((j - 1) % 2)
-        n0, n1 = sx_layer(tab, a0s[j], key[0], key[1], n0, n1, sx_dbit(db0, db1, db2, db3, lq), sx_dbit(db0, db1, db2, db3, lq + 1), sx_dbit(db0, db1, db2, db3, lq + 2), sx_dbit(db0, db1, db2, db3, lq + 3), so * GEN ** (703 + 142 * j))
+        n0, n1 = sx_layer(a0s[j], key[0], key[1], n0, n1, sx_dbit(db0, db1, db2, db3, lq), sx_dbit(db0, db1, db2, db3, lq + 1), sx_dbit(db0, db1, db2, db3, lq + 2), sx_dbit(db0, db1, db2, db3, lq + 3), so * GEN ** (703 + 142 * j))
     assert n0 == p0
     assert n1 == p1
     return
@@ -630,13 +647,15 @@ def sx_verify_digest(tab, p0, p1, s0, s1, d0, d1, d2, w12, so):
 def main():
     # One signature: the key and the message are hinted, and the public input is BLAKE3 of PK.seed, PK.root and the
     # message, so a proof says which key signed which message.
+    tabs = StackBuf(TAB_CELLS)
+    assert addr(tabs) == TAB
+    sx_tab_fill0(tabs)
     so = HeapBuf(3118)
-    tab = sx_tables()
     pk = StackBuf(4)
     hint_witness(pk, "sx_pk")
     m = StackBuf(2)
     hint_witness(m, "sx_msg")
-    sx_verify(tab, pk[0], pk[1], pk[2], pk[3], m[0], m[1], so)
+    sx_verify(pk[0], pk[1], pk[2], pk[3], m[0], m[1], so)
     iv = [B3_IV0, B3_IV1]
     zz = [0, 0]
     t = StackBuf(2)
