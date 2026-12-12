@@ -125,6 +125,10 @@ pub struct EconomicMerge {
     pub claim: Vec<u8>,
     /// The step's owed statement's other fields and its authority values, which the merge opens and lists.
     pub owed: vault_step::econ_final_program::Owed,
+    /// The 32 siblings of the step's position in the register's history before (`vault_step::history::Fixed`): the
+    /// merge writes the position's leaf, which must be empty under the step's history root, by them. Missing or
+    /// wrong, the merge fails.
+    pub history: Vec<[u8; 32]>,
 }
 
 /// Research build: a facts node for the second program's economic slot. It replays each facts child's list (the
@@ -720,7 +724,7 @@ fn aggregate_node<P: Prover>(
     // Research build: the merge. The child stated as a step is merged (else the first child with a statement, which
     // the program refuses unless it is a step); its fields name the claim, and the digest this node rebuilt for it is
     // the carry's proof.
-    if let Some(EconomicMerge { claim, owed }) = economic_merge {
+    if let Some(EconomicMerge { claim, owed, history }) = economic_merge {
         use vault_step::econ_final_program as ef;
         if children.is_empty() {
             return Err(AggregateError::InvalidInput("a merge needs a child stated as a step"));
@@ -739,7 +743,7 @@ fn aggregate_node<P: Prover>(
             .map_err(|_| AggregateError::InvalidInput("the claim does not decode"))?;
         hints.push("ec_merges", vec![count(chosen)]);
         let slot = ef::slot_of(step.kind.mark(), step.position, step.digests());
-        for (name, entries) in ef::witness(claim, &slot, &commitment, owed) {
+        for (name, entries) in ef::witness(claim, &slot, &commitment, owed, history) {
             if name == "ef_step" || name == "ef_step_digest" {
                 continue;
             }
@@ -754,6 +758,7 @@ fn aggregate_node<P: Prover>(
             proof: commitment,
             claim: decoded.entry_digest,
             owed: ef::carry_owed(&slot, owed, &decoded),
+            history: ef::carry_history(&slot, &decoded, history),
             ..step
         });
     }
@@ -793,16 +798,17 @@ fn aggregate_node<P: Prover>(
         let c0 = vault_step::econ::activation_commitment(&network, &step.claim().genesis, &step.claim().device);
         // A step names its parent carry's authority fact in cell 20 (zero in a carry): the merge owes the
         // authority's facts again only when the step's differs.
-        let (claim_prev, proof_prev, anchors, parent_digest) = match parent {
-            None => ([0; 32], c0, [0; 32], c0),
+        // And its parent's history root: at the first step, the empty tree's.
+        let (claim_prev, proof_prev, anchors, parent_digest, history) = match parent {
+            None => ([0; 32], c0, [0; 32], c0, vault_step::history::empty(vault_step::history::DEPTH)),
             Some(None) => {
                 // No carry to extend: the program is told the first child, which is none, and refuses the run.
                 hints.push("ec_extends", vec![count(0)]);
-                ([0; 32], [0; 32], [0; 32], [0; 32])
+                ([0; 32], [0; 32], [0; 32], [0; 32], [0; 32])
             }
             Some(Some((child, carry, commitment))) => {
                 hints.push("ec_extends", vec![count(child)]);
-                (carry.claim, carry.proof, carry.authority, commitment)
+                (carry.claim, carry.proof, carry.authority, commitment, carry.history)
             }
         };
         economic = Some(EconomicStatement {
@@ -824,6 +830,7 @@ fn aggregate_node<P: Prover>(
             proof: [0; 32],
             claim: [0; 32],
             owed: statement,
+            history,
         });
     }
 

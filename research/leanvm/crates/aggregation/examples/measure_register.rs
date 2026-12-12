@@ -265,9 +265,27 @@ fn step_node(parent: &Node, i: &StepInputs<'_>) -> Result<(EconomicClaims, Aggre
     aggregate_economic::<StableProver>(std::slice::from_ref(parent), vec![], vec![], None, OutputClaims::All, 1, &[], Some(&step))
 }
 
-fn merge_node(step: &Node, i: &StepInputs<'_>) -> Result<(EconomicClaims, AggregateProof, isa::Stats), aggregation::AggregateError> {
+fn merge_node(step: &Node, i: &StepInputs<'_>, history: &[[u8; 32]]) -> Result<(EconomicClaims, AggregateProof, isa::Stats), aggregation::AggregateError> {
     let owed = Owed::of(&debit_step(i).expect("Core's step"));
-    aggregate_economic_work::<StableProver>(std::slice::from_ref(step), 1, EconomicWork::Merge(&EconomicMerge { claim: i.claim.to_vec(), owed }))
+    let merge = EconomicMerge { claim: i.claim.to_vec(), owed, history: history.to_vec() };
+    aggregate_economic_work::<StableProver>(std::slice::from_ref(step), 1, EconomicWork::Merge(&merge))
+}
+
+/// The history entry a carry's statement names: its register, position, claim and root after.
+fn entry_of(head: &Node) -> vault_step::history::Entry {
+    let s = head.0.economic.expect("a carry");
+    vault_step::history::Entry { network: s.network, genesis: s.genesis, device: s.device, position: s.position, claim: s.claim, root: s.root }
+}
+
+/// The merge's history witness at q, as the chain saved it: the 32 siblings of leaf q in the history to q - 1.
+fn save_history(path: &str, siblings: &[[u8; 32]]) {
+    std::fs::write(path, siblings.concat()).unwrap_or_else(|e| panic!("{path}: {e}"));
+}
+
+fn load_history(path: &str) -> Vec<[u8; 32]> {
+    let bytes = read(path);
+    assert_eq!(bytes.len(), 32 * vault_step::history::DEPTH, "{path}: 32 siblings");
+    bytes.chunks(32).map(|c| c.try_into().expect("32 bytes")).collect()
 }
 
 /// A transfer's facts, one obligation a proof: [F_succ], then that list and S2, then that list and S1.
@@ -308,7 +326,8 @@ fn faucet(fields: &BTreeMap<&str, &[u8]>) -> Node {
         || aggregate_economic::<StableProver>(&[], vec![], vec![], None, OutputClaims::All, 1, &[], Some(&step)),
     );
     let owed = Owed::of_faucet(&faucet);
-    let carry1 = timed("faucet merge", || work(&[step1], EconomicWork::Merge(&EconomicMerge { claim: first.claim.to_vec(), owed })));
+    let history = vault_step::history::Fixed::default().siblings(1);
+    let carry1 = timed("faucet merge", || work(&[step1], EconomicWork::Merge(&EconomicMerge { claim: first.claim.to_vec(), owed, history })));
     let o = &faucet.owed;
     let fx = |s: &vault_step::econ::Signed<'_>| vault_step::facts::spx(&s.key, &s.message);
     let leaf_a = timed("faucet authority leaf", || work(&[], EconomicWork::Facts(&EconomicFacts { authority: Some(first.authority.to_vec()), ..facts(vec![], vec![]) })));
@@ -366,27 +385,38 @@ fn main() {
             let cells = vector_fields(&cell_bytes).expect("the cells");
             let mut head = faucet(&fields);
             save_node(&format!("{dir}/k1.node"), &head);
+            // The register's history, as its prover keeps it: each carry's entry appended once the carry is made.
+            let mut hist = vault_step::history::Fixed::default();
+            hist.append(&entry_of(&head));
             for q in [2, last + 1] {
                 save_step(&format!("{dir}/step{q}.in"), &vector_step_at(&fields, q).expect("the step"));
                 save_cells(&format!("{dir}/cells{q}.in"), &cells, q);
             }
+            save_history(&format!("{dir}/hist2.in"), &hist.siblings(2));
             let t = Instant::now();
             for q in 2..=last {
                 let i = vector_step_at(&fields, q).expect("the step");
                 let step = step_node(&head, &i).unwrap_or_else(|e| panic!("step {q}: {e:?}"));
                 let step = (step.0, step.1);
-                let carry = merge_node(&step, &i).unwrap_or_else(|e| panic!("merge {q}: {e:?}"));
+                let carry = merge_node(&step, &i, &hist.siblings(q)).unwrap_or_else(|e| panic!("merge {q}: {e:?}"));
                 let facts = facts_node(&i).unwrap_or_else(|e| panic!("facts {q}: {e:?}"));
                 let k = discharge_node(&(carry.0, carry.1), &(facts.0, facts.1)).unwrap_or_else(|e| panic!("discharge {q}: {e:?}"));
                 head = (k.0, k.1);
                 let s = head.0.economic.expect("K_q");
                 assert_eq!((s.kind, s.position, s.owed), (EconomicKind::Carry, q, [0; 32]), "K_{q}");
+                hist.append(&entry_of(&head));
+                assert_eq!(s.history, hist.root(), "K_{q}'s history");
                 if q % 25 == 0 || q == last {
                     eprintln!("K_{q} after {:.0} s", t.elapsed().as_secs_f64());
                 }
             }
             assert!(head.1.verify_economic(&head.0), "K_last verifies");
             save_node(&format!("{dir}/k{last}.node"), &head);
+            save_history(&format!("{dir}/hist{}.in", last + 1), &hist.siblings(last + 1));
+            // The ancestry witnesses a receiver that kept K_1 or K_2 checks against K_last's history.
+            for kept in [1, 2] {
+                save_history(&format!("{dir}/anc{kept}-{last}.in"), &hist.witness(kept));
+            }
             println!("chain: K_2..K_{last} in {:.0} s", t.elapsed().as_secs_f64());
         }
         Some("faucet") => {
@@ -411,7 +441,8 @@ fn main() {
                 }
                 "merge" => {
                     let step = node(format!("s{q}"));
-                    timed(&format!("merge {q}"), || merge_node(&step, &i))
+                    let history = load_history(&format!("{dir}/hist{q}.in"));
+                    timed(&format!("merge {q}"), || merge_node(&step, &i, &history))
                 }
                 "discharge" => {
                     let (carry, facts) = (node(format!("c{q}")), node(format!("f{q}")));
@@ -527,7 +558,8 @@ fn main() {
             let fn3 = timed(&format!("payment {q} facts N3"), || {
                 facts(&[fn2], &EconomicFacts { kids: vec![(0, vec![succ, fx(&d[3])])], signatures: sig(&d[0]), ..none() })
             });
-            let carry = timed(&format!("payment {q} merge"), || merge_node(&step, &i));
+            let history = load_history(&format!("{dir}/hist{q}.in"));
+            let carry = timed(&format!("payment {q} merge"), || merge_node(&step, &i, &history));
             let head = timed(&format!("payment {q} discharge"), || discharge_node(&carry, &fn3));
             let s = head.0.economic.expect("K_q");
             assert_eq!((s.kind, s.position, s.owed), (EconomicKind::Carry, q, [0; 32]), "K_q owes nothing");

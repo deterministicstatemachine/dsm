@@ -574,6 +574,19 @@ def ef_carry(tab, step, sd0, sd1, carry):
     carry[GEN ** 31] = cid[1]
     carry[GEN ** 32] = ow0
     carry[GEN ** 33] = ow1
+    # ---- the history: this position's leaf (the register, the position, the claim, the root after) written into
+    # the empty leaf q of the step's history root before, by the same siblings (`guests/history.py`).
+    he = HeapBuf(11)
+    for i in unroll(0, 6):
+        he[GEN ** i] = step[GEN ** (2 + i)]
+    he[GEN ** 6] = step[GEN ** 1]
+    he[GEN ** 7] = cid[0]
+    he[GEN ** 8] = cid[1]
+    he[GEN ** 9] = step[GEN ** 10]
+    he[GEN ** 10] = step[GEN ** 11]
+    h0, h1 = hx_fixed(he, step[GEN ** 34], step[GEN ** 35])
+    carry[GEN ** 34] = h0
+    carry[GEN ** 35] = h1
     return
 
 
@@ -1567,7 +1580,7 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
     own[GEN ** 1] = 0
     own[GEN ** 2] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 8)]
     own[GEN ** 3] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 9)]
-    for i in unroll(4, 34):
+    for i in unroll(4, 36):
         own[GEN ** i] = 0
     return
 
@@ -1589,21 +1602,21 @@ def fx_discharge(cv, ncg, own, stride: Const, off: Const):
         own[GEN ** i] = car[GEN ** i]
     own[GEN ** 32] = 0
     own[GEN ** 33] = 0
+    own[GEN ** 34] = car[GEN ** 34]
+    own[GEN ** 35] = car[GEN ** 35]
     return
 
 
 def main():
-    # The carry alone, its step's statement and digest given: published, BLAKE3 of the carry's 34 cells.
-    step = HeapBuf(34)
+    # The carry alone, its step's statement and digest given: published, BLAKE3 of the carry's 36 cells.
+    step = HeapBuf(36)
     carry = HeapBuf(36)
-    hint_witness(step[0:34], "ef_step")
+    hint_witness(step[0:36], "ef_step")
     sd = StackBuf(2)
     hint_witness(sd, "ef_step_digest")
     tab = fo_table()
     ef_carry(tab, step, sd[0], sd[1], carry)
-    carry[GEN ** 34] = 0
-    carry[GEN ** 35] = 0
-    o = ef_chunk(carry, 0, GEN ** 9, 32, 10)
+    o = ef_chunk(carry, 0, GEN ** 9, 64, 10)
     pub = GEN ** 0
     pub[1] = o[0]
     pub[GEN] = o[1]

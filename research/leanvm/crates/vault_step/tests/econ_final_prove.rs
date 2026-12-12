@@ -11,6 +11,7 @@ use vault_step::econ_final_program::{
     Owed, Slot, authority_fact, carry, hints, owed_facts, program, slot, statement, witness as witness_of,
 };
 use vault_step::econ_program::debit_statement;
+use vault_step::history::{Entry, Fixed};
 use vault_step::reference::{D32, h};
 use vault_step::program::Witness;
 
@@ -33,8 +34,34 @@ fn with(witness: &Witness, stream: &str, entry: usize, change: impl Fn(&mut Vec<
     w
 }
 
+/// The register's history before the step at `q` (2 or 3): positions 1 .. q - 1 of Core's register, with stand-in
+/// claims and roots (the merge writes position q's leaf and reads none of the others).
+fn history_at(q: &str) -> Fixed {
+    let (_, fin) = claim_at(q);
+    let mut t = Fixed::default();
+    for p in 1..fin.position {
+        let d = |what: &str| h(b"test/history", &[what.as_bytes(), &p.to_le_bytes()]);
+        t.append(&Entry {
+            network: fin.storage_set_id,
+            genesis: fin.genesis,
+            device: fin.device,
+            position: p,
+            claim: d("claim"),
+            root: d("root"),
+        });
+    }
+    t
+}
+
+/// The siblings of position q's leaf in that history: the merge's history witness.
+fn sib(q: &str) -> Vec<D32> {
+    let (_, fin) = claim_at(q);
+    history_at(q).siblings(fin.position)
+}
+
 /// The step slot a node states for Core's transfer at `q` (2 or 3): the step program's fields. The parent carry's
 /// four (claim and proof before, authority fact, parent) are stand-in digests: the merge copies them and checks none.
+/// Its history root is [`history_at`]'s.
 fn step_at(q: &str) -> (Slot, Owed) {
     let fields = vector_fields(STEPS).expect("the step vector's fields");
     let steps = vector_steps(&fields).expect("the vector's two steps");
@@ -42,7 +69,7 @@ fn step_at(q: &str) -> (Slot, Owed) {
     let step = debit_step(&steps[i]).expect("Core's step");
     let (prev, root_prev) = (steps[i].position_prev, steps[i].root_prev);
     let parent = |what: &str| h(b"test/parent-carry", &[what.as_bytes(), q.as_bytes()]);
-    let digests: [D32; 16] = [
+    let digests: [D32; 17] = [
         step.claim.storage_set_id,
         step.claim.genesis,
         step.claim.device,
@@ -59,6 +86,7 @@ fn step_at(q: &str) -> (Slot, Owed) {
         [0; 32],
         [0; 32],
         debit_statement(&step, prev, &root_prev),
+        history_at(q).root(),
     ];
     (slot(2, prev + 1, &digests), Owed::of(&step))
 }
@@ -71,7 +99,7 @@ fn step_digest(q: &str) -> D32 {
 fn merged(q: &str) -> (Vec<u8>, Slot, Owed, Witness, [F128; 2]) {
     let (claim, _) = claim_at(q);
     let (step, owed) = step_at(q);
-    let (w, public) = hints(&claim, &step, &step_digest(q), &owed);
+    let (w, public) = hints(&claim, &step, &step_digest(q), &owed, &sib(q));
     (claim, step, owed, w, public)
 }
 
@@ -79,7 +107,7 @@ fn merged(q: &str) -> (Vec<u8>, Slot, Owed, Witness, [F128; 2]) {
 fn the_carry_names_the_step_and_the_claim() {
     let (_, step, owed, _, _) = merged("q2");
     let (_, fin) = claim_at("q2");
-    let c = carry(&step, &step_digest("q2"), &owed, &fin);
+    let c = carry(&step, &step_digest("q2"), &owed, &fin, &sib("q2"));
     // The signatures the carry owes are Core's four for the step, the facts a facts node proves of them.
     let fields = vector_fields(STEPS).expect("the step vector's fields");
     let core = debit_step(&vector_steps(&fields).expect("two steps")[0]).expect("Core's step at 2");
@@ -95,6 +123,46 @@ fn the_carry_names_the_step_and_the_claim() {
     assert_eq!(owed_facts(&step, &owed, &fin)[0], authority_fact(&step, &owed, &fin), "owed: the parent names another");
     assert_eq!(c[20..22], [F128::new(0, 0); 2], "no storage evidence");
     assert_eq!(c[30..32], vault_step::program::cells(&fin.entry_digest));
+    // The history: the history before with position 2's entry (Core's register, the claim, the root after) written.
+    let mut after = history_at("q2");
+    after.append(&vault_step::econ_final_program::history_entry(&step, &fin));
+    assert_eq!(c[34..36], vault_step::program::cells(&after.root()), "the history root after");
+}
+
+/// The merge writes position q's leaf into the step's history root only by the siblings of that root, only where it
+/// was empty, and only with what the claim names; without a witness it fails.
+#[test]
+fn the_history_is_written_once_and_only_from_the_steps_root() {
+    let p = program();
+    let (claim, fin) = claim_at("q3");
+    let (step, owed) = step_at("q3");
+    let digest = step_digest("q3");
+    let honest = sib("q3");
+    let (witness, public) = hints(&claim, &step, &digest, &owed, &honest);
+    // A changed sibling, stating the carry those siblings make.
+    let mut other = honest.clone();
+    other[0][3] ^= 1;
+    refused(&p, "a changed history sibling", &witness_of(&claim, &step, &digest, &owed, &other), statement(&carry(&step, &digest, &owed, &fin, &other)));
+    // A step naming another history root: the leaf is not empty under it.
+    let mut moved = step;
+    moved[34] = moved[34] + F128::new(1, 0);
+    let w = with(&witness, "ef_step", 0, |e| e[34] = moved[34]);
+    refused(&p, "a step naming another history root", &w, statement(&carry(&moved, &digest, &owed, &fin, &honest)));
+    // Position 3's leaf already written: the history to 3 offered as the history before.
+    let mut written = history_at("q3");
+    written.append(&vault_step::econ_final_program::history_entry(&step, &fin));
+    let mut again = step;
+    again[34..36].copy_from_slice(&vault_step::program::cells(&written.root()));
+    let s3 = written.siblings(3);
+    let w = with(&witness_of(&claim, &again, &digest, &owed, &s3), "ef_step", 0, |e| e[34..36].copy_from_slice(&again[34..36]));
+    refused(&p, "a leaf already written", &w, statement(&carry(&again, &digest, &owed, &fin, &s3)));
+    // The carry stating another history root than the one the merge makes.
+    let mut stated = carry(&step, &digest, &owed, &fin, &honest);
+    stated[35] = stated[35] + F128::new(1, 0);
+    refused(&p, "a carry stating another history root", &witness, statement(&stated));
+    // No witness: the history stream empty.
+    let w: Witness = witness.iter().filter(|(n, _)| n != "hx_sib").cloned().collect();
+    assert!(prove(&p, &w, public, 1).is_err(), "a merge without its history witness proved");
 }
 
 #[test]
@@ -132,15 +200,15 @@ fn the_merge_refuses_a_claim_that_does_not_name_the_step() {
     refused(
         &p,
         "the claim of another position",
-        &witness_of(&other_claim, &step, &digest, &owed),
-        statement(&carry(&step, &digest, &owed, &other)),
+        &witness_of(&other_claim, &step, &digest, &owed, &sib("q2")),
+        statement(&carry(&step, &digest, &owed, &other, &sib("q2"))),
     );
     // A step offered as what the claim names: another root after, manifest, position, register, device, genesis.
     for (what, at) in [("root", 10), ("manifest", 22), ("position", 1), ("network", 2), ("device", 6), ("genesis", 4)] {
         let mut other = step;
         other[at] = other[at] + F128::new(1, 0);
         let w = with(&witness, "ef_step", 0, |e| e[at] = other[at]);
-        refused(&p, &format!("a step naming another {what} than the claim"), &w, statement(&carry(&other, &digest, &owed, &fin)));
+        refused(&p, &format!("a step naming another {what} than the claim"), &w, statement(&carry(&other, &digest, &owed, &fin, &sib("q2"))));
     }
     // The step's owed statement opened with another C.
     let w = with(&witness, "ef_owed", 0, |e| e[0] = e[0] + F128::new(1, 0));
@@ -176,9 +244,9 @@ fn the_authority_is_proven_once_and_inherited_while_it_stays() {
     let owes = owed_facts(&step, &owed, &fin);
     assert_eq!(owes.len(), 3);
     assert_eq!(owes[1..], [spx(3), spx(0)], "the successor's fact, then the device's two signatures");
-    let c = carry(&step, &step_digest("q3"), &owed, &fin);
+    let c = carry(&step, &step_digest("q3"), &owed, &fin, &sib("q3"));
     assert_eq!(c[24..26], vault_step::program::cells(&fact), "the carry names the fact for the next step");
-    let (witness, public) = hints(&r, &step, &step_digest("q3"), &owed);
+    let (witness, public) = hints(&r, &step, &step_digest("q3"), &owed, &sib("q3"));
     let (proof, stats) = match prove(&p, &witness, public, 1) {
         Ok(x) => x,
         Err(e) => panic!("proving failed: {e:?}"),
@@ -187,8 +255,8 @@ fn the_authority_is_proven_once_and_inherited_while_it_stays() {
     eprintln!("ECON-MERGE inherited cycles={}", stats.cycles);
     // Another parent authority, the merge told to inherit, stating the carry that owes three facts.
     let (other, _) = step_at("q3");
-    let w = with(&witness_of(&r, &other, &step_digest("q3"), &owed), "ef_inherit", 0, |e| e[0] = F128::from(1u128));
-    let mut stated = carry(&step, &step_digest("q3"), &owed, &fin);
+    let w = with(&witness_of(&r, &other, &step_digest("q3"), &owed, &sib("q3")), "ef_inherit", 0, |e| e[0] = F128::from(1u128));
+    let mut stated = carry(&step, &step_digest("q3"), &owed, &fin, &sib("q3"));
     stated[20..22].copy_from_slice(&other[20..22]);
     refused(&p, "inheriting another parent's authority", &w, statement(&stated));
 }

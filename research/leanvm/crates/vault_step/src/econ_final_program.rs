@@ -12,8 +12,8 @@ use std::collections::BTreeMap;
 
 pub const SOURCE: &str = include_str!("../../../guests/econ_final.py");
 const TAG_DEVID: &[u8] = b"DSM/devid";
-/// The cells of an economic statement (the node's slot): the mark, the position, sixteen digests of two cells.
-pub const SLOT_CELLS: usize = 34;
+/// The cells of an economic statement (the node's slot): the mark, the position, seventeen digests of two cells.
+pub const SLOT_CELLS: usize = 36;
 pub type Slot = [F128; SLOT_CELLS];
 /// The claim's length the program is written for: a single-root claim with a SPHINCS+-256f signature.
 pub const CLAIM_BYTES: usize = 50_137;
@@ -47,10 +47,19 @@ pub fn source() -> String {
     let sx_main = "# ======================================================================== spx256f: main";
     let (sx_consts, sx_rest) = crate::spx::SOURCE.split_once(sx_functions).expect("the SPX256f program's functions");
     let (sx_defs, _) = sx_rest.split_once(sx_main).expect("the SPX256f program's main");
+    let hx_functions = "# ======================================================================== history: functions";
+    let hx_bench = "# ======================================================================== history: benchmark";
+    let (hx_consts, hx_rest) = crate::history::SOURCE.split_once(hx_functions).expect("the history program's functions");
+    let (hx_defs, _) = hx_rest.split_once(hx_bench).expect("the history program's benchmark");
     let shared = ["from snark_lib", "Y_TOWER =", "TWO_32 =", "B3_IV0 =", "B3_IV1 ="];
-    let sx_consts: String =
-        sx_consts.lines().filter(|l| !shared.iter().any(|x| l.starts_with(x))).map(|l| format!("{l}\n")).collect();
-    format!("{fact_consts}\n{consts}\n{sx_consts}\n{functions}{fact_defs}\n{sx_functions}{sx_defs}\n{own}{defs}")
+    let keep = |c: &str| -> String {
+        c.lines().filter(|l| !shared.iter().any(|x| l.starts_with(x))).map(|l| format!("{l}\n")).collect()
+    };
+    let (sx_consts, hx_consts) = (keep(sx_consts), keep(hx_consts));
+    format!(
+        "{fact_consts}\n{consts}\n{sx_consts}\n{hx_consts}\n{functions}{fact_defs}\n{sx_functions}{sx_defs}\n\
+         {hx_functions}{hx_defs}\n{own}{defs}"
+    )
 }
 
 /// The merge's constants and functions for the node program: the fact-opening program's and this one's, without the
@@ -67,7 +76,7 @@ pub fn parts() -> (String, String) {
 }
 
 /// A statement's slot from its mark, position and sixteen digests (the node's `EconomicStatement`).
-pub fn slot_of(mark: u8, position: u64, digests: [&D32; 16]) -> Slot {
+pub fn slot_of(mark: u8, position: u64, digests: [&D32; 17]) -> Slot {
     slot(mark, position, &digests.map(|d| *d))
 }
 
@@ -731,6 +740,7 @@ pub fn release_fact_of(envelope: &[u8], storage_set_id: &D32) -> Option<D32> {
 
 pub fn placeholders() -> BTreeMap<String, String> {
     let mut p = fact::placeholders(NAMESPACE, MEMBER_LEN);
+    p.extend(crate::history::placeholders(crate::history::Kind::Fixed));
     let rt = release_template();
     for ((at, n, _), name) in RELEASE_WINDOWS.into_iter().zip(["W1", "W2", "W3", "W4"]) {
         let fixed: Vec<(usize, u8)> = (0..n).filter_map(|i| rt[at + i].map(|b| (i, b))).collect();
@@ -845,10 +855,10 @@ pub fn position_cell(position: u64) -> F128 {
     })
 }
 
-/// A slot's cells: the mark, the position, then the sixteen digests in the node's order (network, genesis, device,
+/// A slot's cells: the mark, the position, then the seventeen digests in the node's order (network, genesis, device,
 /// root before, root, claim before, proof before, operation, witness, anchors, manifest, authority, parent, proof,
-/// claim, owed).
-pub fn slot(mark: u8, position: u64, digests: &[D32; 16]) -> Slot {
+/// claim, owed, history).
+pub fn slot(mark: u8, position: u64, digests: &[D32; 17]) -> Slot {
     let mut out = [F128::new(0, 0); SLOT_CELLS];
     out[0] = F128::from(u128::from(mark));
     out[1] = position_cell(position);
@@ -869,10 +879,29 @@ fn digest_at(s: &Slot, at: usize) -> D32 {
     [cell_bytes(s[at]), cell_bytes(s[at + 1])].concat().try_into().expect("32 bytes")
 }
 
+/// The history entry the merge writes for a step slot and the claim registered for it: the step's register, its
+/// position (the claim's), the claim's entry digest and the step's root after.
+pub fn history_entry(step: &Slot, claim: &Claim) -> crate::history::Entry {
+    crate::history::Entry {
+        network: digest_at(step, 2),
+        genesis: digest_at(step, 4),
+        device: digest_at(step, 6),
+        position: claim.position,
+        claim: claim.entry_digest,
+        root: digest_at(step, 10),
+    }
+}
+
+/// The carry's history root: the step's entry written into leaf q by `siblings`, the 32 siblings of leaf q under
+/// the step's history root before. The program checks the leaf was empty under that root; this does not.
+pub fn carry_history(step: &Slot, claim: &Claim, siblings: &[D32]) -> D32 {
+    crate::history::fold(crate::history::leaf(&history_entry(step, claim)), claim.position, siblings)
+}
+
 /// The carry the merge makes of a step slot whose statement digest is `step_digest`, with the claim registered for
 /// it: kind 3, the step's fields, no storage evidence (cells 20-21 zero), the step's digest as its proof, the claim
-/// id, and what stays owed.
-pub fn carry(step: &Slot, step_digest: &D32, owed: &Owed, claim: &Claim) -> Slot {
+/// id, what stays owed, and the history root with this position written.
+pub fn carry(step: &Slot, step_digest: &D32, owed: &Owed, claim: &Claim, siblings: &[D32]) -> Slot {
     let owes = carry_owed(step, owed, claim);
     let mut out = *step;
     out[0] = F128::from(3u128);
@@ -881,10 +910,11 @@ pub fn carry(step: &Slot, step_digest: &D32, owed: &Owed, claim: &Claim) -> Slot
     out[28..30].copy_from_slice(&cells(step_digest));
     out[30..32].copy_from_slice(&cells(&claim.entry_digest));
     out[32..34].copy_from_slice(&cells(&owes));
+    out[34..36].copy_from_slice(&cells(&carry_history(step, claim, siblings)));
     out
 }
 
-/// The standalone program's statement: BLAKE3 of the carry's 34 cells.
+/// The standalone program's statement: BLAKE3 of the carry's 36 cells.
 pub fn statement(carry: &Slot) -> [F128; 2] {
     let bytes: Vec<u8> = carry.iter().flat_map(|c| cell_bytes(*c)).collect();
     cells(blake3::hash(&bytes).as_bytes())
@@ -908,15 +938,26 @@ impl Streams {
 
 /// The hints for merging `step` (statement digest `step_digest`) with the claim registered for it, and the carry's
 /// statement.
-pub fn hints(claim: &[u8], step: &Slot, step_digest: &D32, owed: &Owed) -> (Witness, [F128; 2]) {
+///
+/// `siblings` are the 32 siblings of leaf q in the register's history before (`crate::history::Fixed::siblings`).
+/// Without them the merge has no witness and fails.
+pub fn hints(claim: &[u8], step: &Slot, step_digest: &D32, owed: &Owed, siblings: &[D32]) -> (Witness, [F128; 2]) {
     let (decoded, _) = crate::econ::claim(claim).expect("a single-root claim");
-    (witness(claim, step, step_digest, owed), statement(&carry(step, step_digest, owed, &decoded)))
+    (
+        witness(claim, step, step_digest, owed, siblings),
+        statement(&carry(step, step_digest, owed, &decoded, siblings)),
+    )
 }
 
 /// The hint streams an honest prover gives for a claim, whether or not it names the step.
-pub fn witness(claim: &[u8], step: &Slot, step_digest: &D32, owed: &Owed) -> Witness {
+pub fn witness(claim: &[u8], step: &Slot, step_digest: &D32, owed: &Owed, siblings: &[D32]) -> Witness {
     assert_eq!(claim.len(), CLAIM_BYTES, "the claim length the program is written for");
     let mut s = Streams::default();
+    if let Ok((decoded, _)) = crate::econ::claim(claim) {
+        let bits = (0..32).map(|l| F128::from(u128::from((decoded.position >> l) & 1))).collect();
+        s.push("hx_bits", bits);
+    }
+    s.push("hx_sib", siblings.iter().flat_map(cells).collect());
     s.push("ef_step", step.to_vec());
     s.push("ef_step_digest", cells(step_digest).to_vec());
     let common = [&owed.c_dsm_plus, &owed.sign_digest, &owed.successor_addr, &owed.authority_addr, &owed.witness_addr];

@@ -1555,7 +1555,7 @@ fn the_merge_takes_only_a_step_child() {
     let steps_fields = vault_step::econ::vector_fields(ECONOMIC_VECTOR).expect("the step vector");
     let [a, _] = vault_step::econ::vector_steps(&steps_fields).expect("two steps");
     let owed = vault_step::econ_final_program::Owed::of(&vault_step::econ::debit_step(&a).expect("Core's step at 2"));
-    let merge = EconomicMerge { claim: a.claim.to_vec(), owed };
+    let merge = EconomicMerge { claim: a.claim.to_vec(), owed, history: vault_step::history::Fixed::default().siblings(2) };
     assert!(
         matches!(aggregate_economic_merge::<StableProver>(&[], 1, &merge).err(), Some(AggregateError::InvalidInput(_))),
         "a merge with no child"
@@ -1908,10 +1908,27 @@ fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfe
         "step 1 (faucet)",
         economic(&[], EconomicStep { step: EconomicStepKind::Faucet(faucet.clone()), position_prev: 0, root_prev: first.root_prev }),
     );
+    // The register's history, kept by the prover: empty before position 1, each position's entry appended once its
+    // carry is made.
+    let mut hist = vault_step::history::Fixed::default();
+    assert_eq!(step1.0.economic.expect("step 1").history, hist.root(), "the first step names the empty history");
+    let entry_of = |c: &EconomicStatement| vault_step::history::Entry {
+        network: c.network,
+        genesis: c.genesis,
+        device: c.device,
+        position: c.position,
+        claim: c.claim,
+        root: c.root,
+    };
     let owed = vault_step::econ_final_program::Owed::of_faucet(&faucet);
-    let carry1 = timed("merge 1", work(&[step1], EconomicWork::Merge(&EconomicMerge { claim: first.claim.to_vec(), owed })));
+    let carry1 = timed(
+        "merge 1",
+        work(&[step1], EconomicWork::Merge(&EconomicMerge { claim: first.claim.to_vec(), owed, history: hist.siblings(1) })),
+    );
     let c1 = carry1.0.economic.expect("the carry");
     assert_eq!((c1.kind, c1.position, c1.root), (EconomicKind::Carry, 1, faucet.witness.root));
+    hist.append(&entry_of(&c1));
+    assert_eq!(c1.history, hist.root(), "the carry's history holds position 1");
 
     let o = &faucet.owed;
     let fx = |s: &vault_step::econ::Signed<'_>| vault_step::facts::spx(&s.key, &s.message);
@@ -1985,10 +2002,22 @@ fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfe
         "a step whose witness names another pre-root than K_1's root, offered as extending K_1"
     );
     let owed = vault_step::econ_final_program::Owed::of(&debit);
+    assert_eq!(step2.0.economic.expect("step 2").history, c1.history, "the step names K_1's history");
     let step2_kept = step2.clone();
-    let carry2 = timed("merge 2", work(&[step2], EconomicWork::Merge(&EconomicMerge { claim: a.claim.to_vec(), owed })));
+    // The merge with another history witness (the siblings of position 1, not 2) is refused.
+    assert_eq!(
+        work(&[step2.clone()], EconomicWork::Merge(&EconomicMerge { claim: a.claim.to_vec(), owed: owed.clone(), history: hist.siblings(1) })).err(),
+        Some(AggregateError::ProvingFailed),
+        "a merge with another position's history witness"
+    );
+    let carry2 = timed(
+        "merge 2",
+        work(&[step2], EconomicWork::Merge(&EconomicMerge { claim: a.claim.to_vec(), owed, history: hist.siblings(2) })),
+    );
     let carry2_kept = carry2.clone();
     let c2 = carry2.0.economic.expect("the carry");
+    hist.append(&entry_of(&c2));
+    assert_eq!(c2.history, hist.root(), "the carry's history holds positions 1 and 2");
     let d = &debit.owed;
     // The transfer's facts, one obligation a proof: S proves [F_succ], N2 takes S's list and proves S2, N3 takes N2's
     // and proves S1. The list N3 states is the one the carry owes, and the unchanged discharge takes it.
@@ -2004,6 +2033,12 @@ fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfe
     // K_2 names the exact claim K_1 holds Final (its entry digest) and K_1's proof: the predecessor's identity is
     // carried by the proofs, though Core's claim names neither.
     assert_eq!((s2.claim_prev, s2.proof_prev), (s1.claim, s1.proof), "K_2 names K_1's claim and proof");
+    // A receiver that kept K_1 checks it is an ancestor of K_2 from one witness against K_2's history, and nothing
+    // that K_2's history does not hold passes.
+    assert!(vault_step::history::fixed_holds(&s2.history, &entry_of(&s1), &hist.witness(1)), "K_1 under K_2");
+    let mut forged = entry_of(&s1);
+    forged.claim[0] ^= 1;
+    assert!(!vault_step::history::fixed_holds(&s2.history, &forged, &hist.witness(1)), "another claim at 1 under K_2");
     eprintln!("PROGRESSION position 2 in {:.1} s", t.elapsed().as_secs_f64());
 
     // Exact discharge of a transfer's facts: a list short of S1 (N2's), the three facts in the order of one facts
@@ -2056,4 +2091,33 @@ fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfe
         vault_step::econ_final::head_accepted(&vault_step::econ_final::Head { root_prev: s2.root, ..head(&s2) }, &reads("q2")).is_err(),
         "a head extending another root than the cell's route is seeded from"
     );
+
+    // ---- a receiver that kept the payer's state at K_1, given K_2: checked forward from K_1 ----
+    // One witness, K_1's 32 siblings in K_2's history, which the payer gives; nothing between is read.
+    use crate::endpoint::accept_head_from;
+    let anc = hist.witness(1);
+    let t = std::time::Instant::now();
+    accept_head_from(&s1, &k2.0, &k2.1, &reads("q2"), Some(&anc)).expect("K_2 from a kept K_1");
+    eprintln!("PROGRESSION endpoint from a kept K_1 (verify K_2, read its cell, check the ancestry): {} us", t.elapsed().as_micros());
+    assert_eq!(accept_head_from(&s1, &k2.0, &k2.1, &reads("q2"), None).err(), Some(HeadRefused::NoAncestry), "no ancestry witness");
+    let mut bad = anc.clone();
+    bad[0][0] ^= 1;
+    assert_eq!(accept_head_from(&s1, &k2.0, &k2.1, &reads("q2"), Some(&bad)).err(), Some(HeadRefused::NotAnAncestor), "a changed witness");
+    assert_eq!(
+        accept_head_from(&s1, &k2.0, &k2.1, &reads("q2"), Some(&anc[..31].to_vec())).err(),
+        Some(HeadRefused::NotAnAncestor),
+        "a short witness"
+    );
+    // A kept state K_2's history does not hold: another claim, or another root, at position 1.
+    let other_claim = EconomicStatement { claim: s2.claim, ..s1 };
+    assert_eq!(accept_head_from(&other_claim, &k2.0, &k2.1, &reads("q2"), Some(&anc)).err(), Some(HeadRefused::NotAnAncestor), "another kept claim");
+    let other_root = EconomicStatement { root: s2.root, ..s1 };
+    assert_eq!(accept_head_from(&other_root, &k2.0, &k2.1, &reads("q2"), Some(&anc)).err(), Some(HeadRefused::NotAnAncestor), "another kept root");
+    // Another register kept; a head behind the kept one; the kept position itself.
+    let other_device = EconomicStatement { device: [7; 32], ..s1 };
+    assert_eq!(accept_head_from(&other_device, &k2.0, &k2.1, &reads("q2"), Some(&anc)).err(), Some(HeadRefused::AnotherRegister), "another register");
+    assert_eq!(accept_head_from(&s2, &k1.0, &k1.1, &reads("q1"), None).err(), Some(HeadRefused::Behind), "K_1 after a kept K_2");
+    accept_head_from(&s2, &k2.0, &k2.1, &reads("q2"), None).expect("the kept head itself");
+    let moved = EconomicStatement { history: s1.history, ..s2 };
+    assert_eq!(accept_head_from(&moved, &k2.0, &k2.1, &reads("q2"), None).err(), Some(HeadRefused::NotTheKeptHead), "another state at the kept position");
 }

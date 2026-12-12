@@ -112,6 +112,9 @@ def hx_fixed(e, h0, h1):
     return n[2 * HX_DEPTH], n[2 * HX_DEPTH + 1]
 
 
+# ======================================================================== history: benchmark
+
+
 def hx_mmr(e, h0, h1):
     # Position q appended to the MMR over positions 1 .. q - 1 whose root is (h0, h1). With c the digits of q and t
     # its lowest set digit: below t, q - 1 has a peak at every height, each merged into the carry (the new leaf);

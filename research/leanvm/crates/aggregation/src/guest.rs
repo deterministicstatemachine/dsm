@@ -73,7 +73,8 @@ fn second_source(first: &str) -> String {
 /// for that child, and verified it against, as its parent. A child stated as a step is never taken. The cells, two a
 /// digest after the mark and the position: 2 network, 4 genesis, 6 device, 8 root before, 10 root, 12 claim before,
 /// 14 proof before, 16 operation, 18 witness, 20 (a step: its parent's authority fact; a carry: zero), 22 manifest, 24 authority, 26 parent, 28 proof, 30 claim,
-/// 32 owed.
+/// 32 owed, 34 history (a step: its parent carry's history root, the empty tree's at the first step; a carry: the
+/// root after its own position's leaf is written).
 ///
 /// A slot with a merge holds a **carry** (kind 3): the node verified a child stated as a step, and the registered
 /// claim names that step's fields (`ef_carry`). It takes no storage evidence: which claim DSM accepted is the
@@ -131,6 +132,8 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
                 own_econ[GEN ** 21] = 0
                 own_econ[GEN ** 26] = ec_out[GEN ** 22]
                 own_econ[GEN ** 27] = ec_out[GEN ** 23]
+                own_econ[GEN ** 34] = HX_EMPTY[2 * HX_DEPTH]
+                own_econ[GEN ** 35] = HX_EMPTY[2 * HX_DEPTH + 1]
             else:
                 ec_xc = hint_witness("ec_extends")
                 assert n_children_g != 1
@@ -153,6 +156,8 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
                 ec_pi = ec_xc * ec_xc
                 own_econ[GEN ** 26] = child_pi[ec_pi]
                 own_econ[GEN ** 27] = child_pi[ec_pi * GEN]
+                own_econ[GEN ** 34] = ec_prev[GEN ** 34]
+                own_econ[GEN ** 35] = ec_prev[GEN ** 35]
         else:
             if ec_facts == 1:
                 fx_facts(child_vaults, n_children_g, own_econ, VS_ALL, EC_OFF)
