@@ -988,7 +988,7 @@ pub fn canonical_arms() -> Vec<CanonicalArm> {
 
 /// The prover's side: where the transfer request's last top-level fields 5 and 11 begin (the ones prost keeps), by
 /// prost's own reading of the request.
-fn request_lasts(b: &[u8]) -> Vec<u64> {
+pub fn request_lasts(b: &[u8]) -> Vec<u64> {
     // The request is the bundle's field 1, when it is first: its key, its length, its bytes.
     let Ok((key, kn)) = varint(b, 0, b.len() as u64, true, STRICT) else { return vec![] };
     if key != 0x0a {
@@ -1050,12 +1050,20 @@ pub fn trace(b: &[u8], take: &dyn Fn(u64) -> Option<u64>) -> Checked<(Acceptance
 /// The prover's trace up to where the decode stops: each step's state before it and what it did, the state it
 /// reached, and why it stopped if it refused (the fact when it did not).
 pub fn trace_until(b: &[u8], take: &dyn Fn(u64) -> Option<u64>) -> (Vec<(State, Op)>, State, Checked<AcceptanceFact>) {
+    trace_with(b, &request_lasts(b), take)
+}
+
+/// As `trace_until`, with the request fields taken as kept at `lasts` (a prover may name others).
+pub fn trace_with(
+    b: &[u8],
+    lasts: &[u64],
+    take: &dyn Fn(u64) -> Option<u64>,
+) -> (Vec<(State, Op)>, State, Checked<AcceptanceFact>) {
     let len = b.len() as u64;
     let ahead = match prover_ahead(b) {
         Ok(a) => a,
         Err(_) => Ahead { pk_a: [0; PK_BYTES], pk_b: [0; PK_BYTES], a_prior: None, b_prior: None },
     };
-    let lasts = request_lasts(b);
     let mut s = State::start(len, ahead);
     let mut steps = Vec::new();
     while !s.done(len) {

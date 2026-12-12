@@ -4,10 +4,12 @@
 use lean_vm_core::cpu::execute;
 use primitives::field::F128;
 use std::sync::OnceLock;
+mod bundle_cases;
+
 use vault_step::bundle_seg_program::{
-    ahead_cells, byte_cells, program_with, state_cells, step_hints, Arms, Streams, M_OFF, STATE_CELLS,
+    ahead_cells, arm_hints, byte_cells, program_with, state_cells, step_hints, Arms, Streams, M_OFF, STATE_CELLS,
 };
-use vault_step::bundle_stream::{prover_ahead, trace_until, State};
+use vault_step::bundle_stream::{prover_ahead, request_lasts, trace_until, trace_with, Ahead, State};
 use vault_step::program::gp;
 
 const CREDIT: &[u8] =
@@ -177,4 +179,113 @@ fn another_end_state_is_refused() {
             assert!(r.is_err(), "a lie at cell {at} after {n} steps ran");
         }
     }
+}
+
+fn steps_program() -> &'static isa::Program {
+    static P: OnceLock<isa::Program> = OnceLock::new();
+    P.get_or_init(|| {
+        let at = DECODE_MAIN.find("    f = sts * n64 * n64").expect("the comparison");
+        program_with(&format!("{}    return\n", &DECODE_MAIN[..at]))
+    })
+}
+
+/// The values given ahead as the reference's trace takes them.
+fn ahead_of(b: &[u8]) -> Ahead {
+    match prover_ahead(b) {
+        Ok(a) => a,
+        Err(_) => Ahead { pk_a: [0; 64], pk_b: [0; 64], a_prior: None, b_prior: None },
+    }
+}
+
+/// The program's one step from the state s, arm `arm`, hinted as `arm_hints` hints it.
+fn one_step(b: &[u8], ahead: &Ahead, s: &State, arm: u32) -> Result<(), String> {
+    let arms = Arms::new();
+    let mut w = Streams::default();
+    let mut m = vec![0u8; M_OFF as usize];
+    m.extend_from_slice(b);
+    let mut cs = byte_cells(&m);
+    cs.extend(vec![F128::new(0, 0); 8]);
+    let chunks = cs.len().div_ceil(16);
+    cs.resize(chunks * 16, F128::new(0, 0));
+    w.push("bs_ahead", ahead_cells(ahead));
+    w.push("t_nch", vec![gp(chunks as u64)]);
+    for c in cs.chunks(16) {
+        w.push("t_src", c.to_vec());
+    }
+    w.push("t_steps", vec![gp(1)]);
+    let (c0, st0) = state_cells(s);
+    w.push("t_s0", c0);
+    for (name, st) in ["t_c0", "t_c1", "t_c2"].iter().zip(st0) {
+        w.push(name, st);
+    }
+    arm_hints(&arms, b, s, arm, &mut w);
+    execute(steps_program(), &w.witness(), [F128::new(0, 0); 2]).map(|_| ()).map_err(|e| format!("{e:?}"))
+}
+
+/// Whether the program refuses the bundle wherever the reference refuses it, with the request fields kept at
+/// `lasts`: no arm takes the refused step, except a request field 5 or 11 taken as not kept, which is the
+/// reference's own decode with that field not kept, and that decode must be refused in turn. Lists what is not.
+fn refused_everywhere(what: &str, b: &[u8], lasts: &[u64], depth: u32, out: &mut Vec<String>) {
+    let arms = Arms::new();
+    let (_, at, fact) = trace_with(b, lasts, &|_| None);
+    let e = match fact {
+        Ok(_) => {
+            out.push(format!("{what}: accepted with the request fields kept at {lasts:?}"));
+            return;
+        }
+        Err(e) => e,
+    };
+    if at.done(b.len() as u64) {
+        out.push(format!("{what}: refused only at the end ({e:?})"));
+        return;
+    }
+    let ahead = ahead_of(b);
+    for arm in 0..arms.count() {
+        if one_step(b, &ahead, &at, arm).is_err() {
+            continue;
+        }
+        let not_kept = arm == arms.req() || arm == arms.req() + 2;
+        if not_kept && lasts.contains(&at.p) && depth < 3 {
+            let fewer: Vec<u64> = lasts.iter().copied().filter(|&q| q != at.p).collect();
+            refused_everywhere(what, b, &fewer, depth + 1, out);
+        } else {
+            out.push(format!("{what} (refused: {e:?}): arm {arm} takes the step at {}", at.p));
+        }
+    }
+}
+
+#[test]
+fn a_bundle_the_reference_refuses_the_program_refuses() {
+    let (mut refused, mut accepted) = (0, 0);
+    let mut out = Vec::new();
+    for (what, b) in bundle_cases::cases() {
+        let (_, _, fact) = trace_until(&b, &|_| None);
+        if fact.is_ok() {
+            accepted += 1;
+            continue;
+        }
+        refused += 1;
+        refused_everywhere(&what, &b, &request_lasts(&b), 0, &mut out);
+    }
+    eprintln!("{accepted} accepted, {refused} refused");
+    for t in &out {
+        eprintln!("  {t}");
+    }
+    assert!(out.is_empty(), "{} refusals the program does not make", out.len());
+}
+
+#[test]
+fn a_bundle_the_reference_accepts_the_program_decodes_to_its_state() {
+    let mut n = 0;
+    for (what, b) in bundle_cases::cases() {
+        let (_, _, fact) = trace_until(&b, &|_| None);
+        if fact.is_err() {
+            continue;
+        }
+        n += 1;
+        if let Err(e) = run(&b, None, Some(30_000)) {
+            panic!("{what}: {}", &e[..e.len().min(400)]);
+        }
+    }
+    eprintln!("{n} accepted bundles decoded to the reference's state");
 }

@@ -407,3 +407,42 @@ pub fn step_hints(arms: &Arms, b: &[u8], s: &State, op: Op, w: &mut Streams) {
         }
     }
 }
+
+/// Hints for any arm at the state s (tests: what a prover could offer at a step the reference refuses): the key's
+/// and length's byte counts as the bytes give them, a run taken whole, the siblings the frame's height set names,
+/// the group chain below.
+pub fn arm_hints(arms: &Arms, b: &[u8], s: &State, arm: u32, w: &mut Streams) {
+    let defaults = crate::acceptance::device_defaults();
+    w.push("bs_op", vec![gp(u64::from(arm))]);
+    if arm < arms.end() {
+        let a = &arms.canonical[arm as usize];
+        let kn = key_bytes(a).0;
+        let n = varint_len(b, s.p + kn);
+        w.push("bs_n", vec![gp(n - 1)]);
+        if a.kind == 9 {
+            if let Some(hs) = s.frames.last().and_then(|f| f.heights) {
+                let v = (s.p + kn + n) as usize;
+                let mut j = 0usize;
+                for x in 0..256usize {
+                    if hs[x / 8] >> (7 - x % 8) & 1 == 1 {
+                        let at = v + 32 * j;
+                        let differs = b.get(at..at + 16).is_some_and(|sib| sib != &defaults[x][..16]);
+                        w.push("bs_sx", vec![gp(x as u64), F128::new(u64::from(differs), 0)]);
+                        j += 1;
+                    }
+                }
+            }
+        }
+    } else if arm >= arms.run() && arm < arms.req() {
+        w.push("bs_take", vec![gp(s.run)]);
+    } else if arm >= arms.req() {
+        let n1 = varint_len(b, s.p);
+        w.push("bs_n", vec![gp(n1 - 1)]);
+        w.push("bs_n", vec![gp(varint_len(b, s.p + n1) - 1)]);
+        if s.frames.len() > 1 {
+            let (gn, gh) = group_chain(&s.frames[..s.frames.len() - 1]);
+            let ghc = cells(&gh);
+            w.push("bs_gpop", vec![F128::new(gn, 0), ghc[0], ghc[1]]);
+        }
+    }
+}
