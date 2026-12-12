@@ -2121,3 +2121,30 @@ fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfe
     let moved = EconomicStatement { history: s1.history, ..s2 };
     assert_eq!(accept_head_from(&moved, &k2.0, &k2.1, &reads("q2"), None).err(), Some(HeadRefused::NotTheKeptHead), "another state at the kept position");
 }
+
+const ECONOMIC_CREDIT_VECTOR: &[u8] =
+    include_bytes!("../../../../../dsm_client/deterministic_state_machine/dsm/tests/vectors/economic_credit.bin");
+
+/// Research build: a payee's first step, Core's production credit of a peer's debit, proven in the node from the
+/// activation root, and the step's statement owing the credit's statement.
+#[test]
+fn a_payees_credit_is_a_step_in_the_node() {
+    StableProver::init();
+    let f = vault_step::econ::vector_fields(ECONOMIC_CREDIT_VECTOR).expect("the credit vector");
+    let a = vault_step::econ_program::credit_vector_payer(&f).expect("A's debit at 2");
+    let payer = vault_step::econ::debit_step_unsigned(&a).expect("A's debit");
+    let c = vault_step::econ_program::credit_vector_inputs(&f, &payer).expect("B's credit at 1");
+    let owed = vault_step::econ_program::credit_statement(&c);
+    let (root, manifest) = (c.witness.root, c.manifest.addr);
+    let step = EconomicStep { step: EconomicStepKind::Credit(c), position_prev: 0, root_prev: vault_step::econ::empty_root() };
+    let t = std::time::Instant::now();
+    let (claims, proof, stats) =
+        match aggregate_economic::<StableProver>(&[], vec![], vec![], None, OutputClaims::All, 1, &[], Some(&step)) {
+            Ok(x) => x,
+            Err(e) => panic!("the credit step: {e:?}"),
+        };
+    eprintln!("NODE-CREDIT cycles={} prove_ms={} proof={} B", stats.cycles, t.elapsed().as_millis(), proof.to_bytes().len());
+    assert!(proof.verify_economic(&claims), "the credit step verifies");
+    let s = claims.economic.expect("a step");
+    assert_eq!((s.kind, s.position, s.root, s.manifest, s.owed), (EconomicKind::Step, 1, root, manifest, owed));
+}

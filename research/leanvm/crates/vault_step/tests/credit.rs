@@ -95,64 +95,22 @@ fn a_credit_is_refused_as_core_refuses_it() {
     assert!(credit_witness(&b).is_err(), "a consumed leaf with a pre-state decoded");
 }
 
-/// The object of namespace `ns` at `addr`.
-fn object<'a>(f: &std::collections::BTreeMap<&str, &'a [u8]>, ns: &str, addr: &D32) -> &'a [u8] {
-    let n = u64::from_be_bytes(f["objects"].try_into().expect("a count"));
-    let i = (0..n)
-        .find(|i| f[format!("obj{i}_ns").as_str()] == ns.as_bytes() && f[format!("obj{i}_addr").as_str()] == &addr[..])
-        .expect("the object Core read");
-    f[format!("obj{i}_bytes").as_str()]
-}
-
-const NS_MANIFEST: &str = "DSM/economic-admission-manifest/v1";
-
-/// A's debit at 2, as the debit reference reads it.
-fn payer_step<'a>(f: &std::collections::BTreeMap<&str, &'a [u8]>) -> vault_step::econ::StepInputs<'a> {
-    let (claim, _) = vault_step::econ::claim(f["a_claim_2"]).expect("A's claim at 2");
-    let manifest_bytes = object(f, NS_MANIFEST, &claim.manifest_addr);
-    let m = vault_step::econ::manifest(manifest_bytes).expect("A's manifest");
-    vault_step::econ::StepInputs {
-        network: f["network"],
-        storage_set_id: claim.storage_set_id,
-        genesis: d32(f, "a_genesis"),
-        device: d32(f, "a_device"),
-        position_prev: 1,
-        root_prev: d32(f, "a_root_1"),
-        claim: f["a_claim_2"],
-        manifest: manifest_bytes,
-        witness: object(f, "DSM/economic-transition-witness/v1", &m.witness_addr),
-        successor: object(f, "DSM/economic-dsm-successor-evidence/v1", &m.successor_addr),
-        authority: object(f, "DSM/economic-authority-evidence/v1", &m.authority_addr),
-    }
-}
-
-/// B's credit at 1 and its program inputs.
 fn credit_inputs<'a>(
     f: &std::collections::BTreeMap<&str, &'a [u8]>,
     payer: &'a vault_step::econ::DebitStep<'a>,
 ) -> vault_step::econ_program::CreditInputs<'a> {
-    let (claim, _) = vault_step::econ::claim(f["b_claim_1"]).expect("B's claim at 1");
-    let (manifest, acceptance_addr) =
-        vault_step::econ::faucet_manifest(object(f, NS_MANIFEST, &claim.manifest_addr)).expect("B's manifest");
-    let witness = credit_witness(object(f, "DSM/economic-transition-witness/v1", &manifest.witness_addr)).expect("B's witness");
-    let c_dsm_plus = vault_step::econ::successor_commitment(object(f, "DSM/economic-dsm-successor-evidence/v1", &manifest.successor_addr))
-        .expect("B's successor");
-    vault_step::econ_program::CreditInputs {
-        genesis: d32(f, "b_genesis"),
-        device: d32(f, "b_device"),
-        storage_set_id: claim.storage_set_id,
-        position_prev: 0,
-        root_prev: vault_step::econ::empty_root(),
-        c_dsm_plus,
-        manifest,
-        acceptance_addr,
-        witness,
-        amount: 10,
-        payer,
-        payer_position_prev: 1,
-        payer_root_prev: d32(f, "a_root_1"),
-    }
+    vault_step::econ_program::credit_vector_inputs(f, payer).expect("B's credit at 1")
 }
+
+fn object<'a>(f: &std::collections::BTreeMap<&str, &'a [u8]>, ns: &str, addr: &D32) -> &'a [u8] {
+    vault_step::econ_program::credit_vector_object(f, ns, addr).expect("the object Core read")
+}
+
+fn payer_step<'a>(f: &std::collections::BTreeMap<&str, &'a [u8]>) -> vault_step::econ::StepInputs<'a> {
+    vault_step::econ_program::credit_vector_payer(f).expect("A's debit at 2")
+}
+
+const NS_MANIFEST: &str = "DSM/economic-admission-manifest/v1";
 
 #[test]
 fn cores_credit_step_proves() {

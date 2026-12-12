@@ -409,3 +409,72 @@ pub fn credit_hints(c: &CreditInputs<'_>) -> (Witness, [F128; 2]) {
     let witness = streams.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
     (witness, cells(&credit_statement(c)))
 }
+
+// ── The credit vector (`economic_credit.bin`) as program inputs ──────────────
+
+fn vector_d32(f: &BTreeMap<&str, &[u8]>, name: &'static str) -> Result<D32, crate::econ::Refused> {
+    f.get(name).and_then(|b| <D32>::try_from(*b).ok()).ok_or(crate::econ::Refused(name))
+}
+
+/// The object of namespace `ns` at `addr` among those Core's check of the credit read.
+pub fn credit_vector_object<'a>(f: &BTreeMap<&str, &'a [u8]>, ns: &str, addr: &D32) -> Result<&'a [u8], crate::econ::Refused> {
+    const WHAT: &str = "the vector holds no such object";
+    let n = f.get("objects").and_then(|b| <[u8; 8]>::try_from(*b).ok()).map(u64::from_be_bytes).ok_or(crate::econ::Refused(WHAT))?;
+    (0..n)
+        .find(|i| {
+            f.get(format!("obj{i}_ns").as_str()) == Some(&ns.as_bytes())
+                && f.get(format!("obj{i}_addr").as_str()) == Some(&&addr[..])
+        })
+        .and_then(|i| f.get(format!("obj{i}_bytes").as_str()).copied())
+        .ok_or(crate::econ::Refused(WHAT))
+}
+
+const NS_MANIFEST: &str = "DSM/economic-admission-manifest/v1";
+const NS_WITNESS: &str = "DSM/economic-transition-witness/v1";
+const NS_SUCCESSOR: &str = "DSM/economic-dsm-successor-evidence/v1";
+const NS_AUTHORITY: &str = "DSM/economic-authority-evidence/v1";
+
+/// The payer's debit at 2, as the debit reference reads it.
+pub fn credit_vector_payer<'a>(f: &BTreeMap<&str, &'a [u8]>) -> Result<crate::econ::StepInputs<'a>, crate::econ::Refused> {
+    let claim_bytes = f.get("a_claim_2").copied().ok_or(crate::econ::Refused("a_claim_2"))?;
+    let (claim, _) = crate::econ::claim(claim_bytes)?;
+    let manifest_bytes = credit_vector_object(f, NS_MANIFEST, &claim.manifest_addr)?;
+    let m = crate::econ::manifest(manifest_bytes)?;
+    Ok(crate::econ::StepInputs {
+        network: f.get("network").copied().ok_or(crate::econ::Refused("network"))?,
+        storage_set_id: claim.storage_set_id,
+        genesis: vector_d32(f, "a_genesis")?,
+        device: vector_d32(f, "a_device")?,
+        position_prev: 1,
+        root_prev: vector_d32(f, "a_root_1")?,
+        claim: claim_bytes,
+        manifest: manifest_bytes,
+        witness: credit_vector_object(f, NS_WITNESS, &m.witness_addr)?,
+        successor: credit_vector_object(f, NS_SUCCESSOR, &m.successor_addr)?,
+        authority: credit_vector_object(f, NS_AUTHORITY, &m.authority_addr)?,
+    })
+}
+
+/// The payee's credit at 1 and its program inputs, the payer's debit `payer`.
+pub fn credit_vector_inputs<'a>(f: &BTreeMap<&str, &'a [u8]>, payer: &'a DebitStep<'a>) -> Result<CreditInputs<'a>, crate::econ::Refused> {
+    let claim_bytes = f.get("b_claim_1").copied().ok_or(crate::econ::Refused("b_claim_1"))?;
+    let (claim, _) = crate::econ::claim(claim_bytes)?;
+    let (manifest, acceptance_addr) = crate::econ::faucet_manifest(credit_vector_object(f, NS_MANIFEST, &claim.manifest_addr)?)?;
+    let witness = crate::econ::credit_witness(credit_vector_object(f, NS_WITNESS, &manifest.witness_addr)?)?;
+    let c_dsm_plus = crate::econ::successor_commitment(credit_vector_object(f, NS_SUCCESSOR, &manifest.successor_addr)?)?;
+    Ok(CreditInputs {
+        genesis: vector_d32(f, "b_genesis")?,
+        device: vector_d32(f, "b_device")?,
+        storage_set_id: claim.storage_set_id,
+        position_prev: 0,
+        root_prev: crate::econ::empty_root(),
+        c_dsm_plus,
+        manifest,
+        acceptance_addr,
+        witness,
+        amount: 10,
+        payer,
+        payer_position_prev: 1,
+        payer_root_prev: vector_d32(f, "a_root_1")?,
+    })
+}

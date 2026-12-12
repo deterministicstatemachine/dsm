@@ -82,36 +82,55 @@ pub struct EconomicStep<'a> {
     pub root_prev: [u8; 32],
 }
 
-/// The kinds of step the program proves: a transfer the device pays, or (research build) the faucet claim at
-/// position 1.
+/// The kinds of step the program proves: a transfer the device pays, (research build) the faucet claim at position
+/// 1, or a credit of a peer's debit.
 pub enum EconomicStepKind<'a> {
     Debit(vault_step::econ::DebitStep<'a>),
     Faucet(vault_step::econ::FaucetStep<'a>),
+    Credit(vault_step::econ_program::CreditInputs<'a>),
 }
 
 impl EconomicStepKind<'_> {
-    fn claim(&self) -> &vault_step::econ::Claim {
+    fn network(&self) -> [u8; 32] {
         match self {
-            Self::Debit(s) => &s.claim,
-            Self::Faucet(s) => &s.claim,
+            Self::Debit(s) => s.claim.storage_set_id,
+            Self::Faucet(s) => s.claim.storage_set_id,
+            Self::Credit(c) => c.storage_set_id,
+        }
+    }
+    fn genesis(&self) -> [u8; 32] {
+        match self {
+            Self::Debit(s) => s.claim.genesis,
+            Self::Faucet(s) => s.claim.genesis,
+            Self::Credit(c) => c.genesis,
+        }
+    }
+    fn device(&self) -> [u8; 32] {
+        match self {
+            Self::Debit(s) => s.claim.device,
+            Self::Faucet(s) => s.claim.device,
+            Self::Credit(c) => c.device,
         }
     }
     fn manifest(&self) -> &vault_step::econ::Manifest {
         match self {
             Self::Debit(s) => &s.manifest,
             Self::Faucet(s) => &s.manifest,
+            Self::Credit(c) => &c.manifest,
         }
     }
     fn root(&self) -> [u8; 32] {
         match self {
             Self::Debit(s) => s.witness.root,
             Self::Faucet(s) => s.witness.root,
+            Self::Credit(c) => c.witness.root,
         }
     }
     fn operation_digest(&self) -> [u8; 32] {
         match self {
             Self::Debit(s) => s.successor.operation_digest,
             Self::Faucet(s) => s.successor.operation_digest,
+            Self::Credit(c) => c.witness.operation_digest,
         }
     }
 }
@@ -775,13 +794,14 @@ fn aggregate_node<P: Prover>(
                 vault_step::econ_program::debit_statement(d, *position_prev, root_prev),
             ),
             EconomicStepKind::Faucet(f) => (vault_step::econ_program::faucet_hints(f).0, vault_step::econ_program::faucet_statement(f)),
+            EconomicStepKind::Credit(c) => (vault_step::econ_program::credit_hints(c).0, vault_step::econ_program::credit_statement(c)),
         };
         for (name, entries) in streams {
             for entry in entries {
                 hints.push(&name, entry);
             }
         }
-        let network = step.claim().storage_set_id;
+        let network = step.network();
         let authority = step.manifest().authority_position;
         let first = *position_prev == 0;
         let parent = (!first).then(|| {
@@ -789,14 +809,14 @@ fn aggregate_node<P: Prover>(
                 let carry = child_economic[child].as_ref()?;
                 let extends = carry.kind == EconomicKind::Carry
                     && carry.network == network
-                    && carry.genesis == step.claim().genesis
-                    && carry.device == step.claim().device
+                    && carry.genesis == step.genesis()
+                    && carry.device == step.device()
                     && carry.root == *root_prev
                     && carry.position == *position_prev;
                 extends.then(|| (child, *carry, proof.commitment_of(version, claims, Some(carry))))
             })
         });
-        let c0 = vault_step::econ::activation_commitment(&network, &step.claim().genesis, &step.claim().device);
+        let c0 = vault_step::econ::activation_commitment(&network, &step.genesis(), &step.device());
         // A step names its parent carry's authority fact in cell 20 (zero in a carry): the merge owes the
         // authority's facts again only when the step's differs.
         // And its parent's history root: at the first step, the empty tree's.
@@ -815,8 +835,8 @@ fn aggregate_node<P: Prover>(
         economic = Some(EconomicStatement {
             kind: EconomicKind::Step,
             network,
-            genesis: step.claim().genesis,
-            device: step.claim().device,
+            genesis: step.genesis(),
+            device: step.device(),
             position: position_prev + 1,
             root_prev: *root_prev,
             root: step.root(),
