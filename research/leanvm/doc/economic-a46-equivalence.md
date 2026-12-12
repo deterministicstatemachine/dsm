@@ -519,3 +519,71 @@ The MMR's worst case leaves table 4 six rows short of doubling; the fixed tree l
   - At one position a second, a register reaches 2³² after 136 years.
 
 Next: the fixed tree's append in the merge, the root in the carry statement, and the step carrying its parent's root.
+
+## 11. The history root in the proofs, and the receiver's forward check (2026-12-11)
+
+**Built** (commit 06a1cb603):
+- **Statement.** The history root is the 17th digest of the economic statement, cells 34–35.
+  - A step names its parent carry's root, or the empty tree's root at the first step.
+  - A carry names the root with its own position written.
+  - A discharge copies it. A facts statement holds zero.
+- **The merge** (`ef_carry`) writes leaf q from the step's register, the position, the claim's entry digest and the
+  step's root after.
+  - Leaf q must be empty under the step's root before, shown by 32 hinted siblings (`EconomicMerge::history`).
+  - Missing or wrong siblings fail the merge. There is no other path.
+- **The receiver** (`endpoint::accept_head_from`). Given the payer's state it kept and a newer head:
+  1. `accept_head`: the proof, and the head's cell read Final.
+  2. The head must be of the same register.
+  3. The head must not be behind the kept position.
+  4. At the kept position, the head must be the kept state.
+  5. Past it, the kept entry (register, position, claim, root after) must be a leaf of the head's history root, by
+     the payer's 32-sibling witness.
+
+  A missing witness is `NoAncestry`; a wrong or short one is `NotAnAncestor`. Nothing between the two positions is
+  read.
+- **The payer** keeps a witness current with `history::advance_witness`. Each append changes one sibling of a kept
+  path, folded from the new leaf by the siblings the append already uses. It was tested against a rebuilt tree at
+  every append from 2 to 300.
+
+**Tests**, all passing:
+- `vault_step`: every suite. The merge's history test refuses each of these:
+  - a changed sibling;
+  - a step naming another history root;
+  - a leaf already written;
+  - a carry stating another root;
+  - a merge with no witness.
+- `claims`: both tests. The test listing mark 4 as no kind's had been failing since the Facts kind took mark 4
+  (104dc08d8); it now uses 5.
+- `aggregation` progression: the first step names the empty history, and K_1 and K_2 hold the prover's tree. A merge
+  given position 1's siblings for position 2 is refused.
+- The receiver accepts K_2 from a kept K_1 and refuses each of these:
+  - no witness;
+  - a changed witness;
+  - a short witness;
+  - another kept claim;
+  - another kept root;
+  - another register;
+  - K_1 after a kept K_2;
+  - another state at the kept position.
+- The other targeted node tests (merge, facts, leaves, bytecode, the economic step) also pass.
+
+**Measured on the A16** (RFGYB0PQ8XK, `measure_register`, two runs each).
+- **The chain.** The 489-position chain was re-proved on the desktop with the new layout. Every K_q's history root
+  equals the prover's tree. Exit 0, 556 s.
+
+| | Position 2 | Position 489 | Gate |
+|---|---|---|---|
+| Slowest single proof | N3, 3.38 s | N2, 3.73 s | 4 s |
+| Merge (the history append) | 2.67–2.69 s, 344,303 cycles | 2.68 s, 344,305 cycles | 4 s |
+| Six proofs in sequence | 18.6–18.8 s | 19.4 s | (none) |
+| Peak process RSS (kernel VmHWM) | 896,456 kB = 917,970,944 B | 821,044 kB = 840,749,056 B | 10⁹ B |
+
+- **Merge rows.** [72086, 118256, 53908, 76187, 16233, 6695, 938]. Every table stays in its power of two.
+- **The receiver.** Taking K_489 from a kept K_1 or K_2 (`accept-from`, five runs each) costs about the same as a
+  plain accept: 89.7–91.0 ms in all, against a plain accept of 89.5–90.0 ms.
+  - The ancestry check itself is 9.8–10.2 µs, with one outlier at 18.8 µs.
+  - The witness is 1,024 bytes at any distance.
+  - The payer's witness for K_1 and for K_2 was advanced from K_488 to K_489 on the phone with `advance_witness`,
+    from K_489's leaf and the siblings of its append.
+- **Logs.** `a16-hist-payment2.log`, `a16-hist-payment489.log` and `a16-hist-accept489.log` in the session
+  scratchpad.

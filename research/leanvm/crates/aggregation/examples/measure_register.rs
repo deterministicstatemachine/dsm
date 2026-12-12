@@ -587,6 +587,55 @@ fn main() {
             let zero_cols: Vec<usize> = p.stacked_bytecode().chunks(p.prog.len()).enumerate().filter(|(_, c)| c.iter().all(|&w| w == 0)).map(|(i, _)| i).collect();
             println!("all-zero bytecode columns: {zero_cols:?}");
         }
+        Some("ancestry") => {
+            // The payer's witness for a kept position once the head moves on by one: `ancestry <dir> <kept> <from>`
+            // reads anc{kept}-{from}.in, hist{from+1}.in and k{from+1}.node and writes anc{kept}-{from+1}.in. From
+            // `<from>` = `<kept>` the witness before is all empty subtrees.
+            let [_, dir, kept, from] = &args[..] else { panic!("{usage}") };
+            let (kept, from): (u64, u64) = (kept.parse().expect("kept"), from.parse().expect("from"));
+            let before = if from == kept {
+                (0..vault_step::history::DEPTH).map(vault_step::history::empty).collect()
+            } else {
+                load_history(&format!("{dir}/anc{kept}-{from}.in"))
+            };
+            let n = from + 1;
+            let head = load_node(&format!("{dir}/k{n}.node"));
+            let siblings = load_history(&format!("{dir}/hist{n}.in"));
+            let leaf = vault_step::history::leaf(&entry_of(&head));
+            let after = vault_step::history::advance_witness(&before, kept, n, &leaf, &siblings);
+            assert!(
+                vault_step::history::fixed_holds(&head.0.economic.expect("a carry").history, &entry_of(&load_node(&format!("{dir}/k{kept}.node"))), &after),
+                "the kept position under K_{n}"
+            );
+            save_history(&format!("{dir}/anc{kept}-{n}.in"), &after);
+            println!("ancestry: K_{kept} under K_{n} written");
+        }
+        Some("accept-from") => {
+            // A receiver that kept K_kept, given K_q and the payer's witness: `accept-from <dir> <kept> <q> [runs]`.
+            let [_, dir, kept, q, rest @ ..] = &args[..] else { panic!("{usage}") };
+            let runs: usize = rest.first().map_or(Ok(5), |r| r.parse()).expect("runs");
+            threads(None);
+            let (kept, q): (u64, u64) = (kept.parse().expect("kept"), q.parse().expect("q"));
+            let k = load_node(&format!("{dir}/k{kept}.node")).0.economic.expect("the kept carry");
+            let head = load_node(&format!("{dir}/k{q}.node"));
+            let witness = load_history(&format!("{dir}/anc{kept}-{q}.in"));
+            let cell_bytes = read(&format!("{dir}/cells{q}.in"));
+            let cells = vector_fields(&cell_bytes).expect("the cells");
+            println!("accept-from {kept} to {q}: head proof {} B, witness {} B", head.1.to_bytes().len(), 32 * witness.len());
+            for run in 0..runs {
+                let t = Instant::now();
+                let reads = vault_step::econ_final::vector_reading(&cells, &format!("q{q}"), [1, 2]).expect("the cell's reads");
+                aggregation::endpoint::accept_head_from(&k, &head.0, &head.1, &reads, Some(&witness)).expect("the head from the kept state");
+                let all = t.elapsed();
+                let t = Instant::now();
+                let held = vault_step::history::fixed_holds(&head.0.economic.expect("a carry").history, &aggregation::endpoint::kept_entry(&k), &witness);
+                println!(
+                    "accept-from {kept} to {q} run {run}: all_ms={:.1} ancestry_us={:.1} held={held}",
+                    all.as_secs_f64() * 1e3,
+                    t.elapsed().as_secs_f64() * 1e6
+                );
+            }
+        }
         Some("accept") => {
             let [_, dir, q, rest @ ..] = &args[..] else { panic!("{usage}") };
             let runs: usize = rest.first().map_or(Ok(5), |r| r.parse()).expect("runs");

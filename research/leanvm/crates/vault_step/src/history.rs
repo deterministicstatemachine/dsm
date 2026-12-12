@@ -337,6 +337,18 @@ pub fn fold(mut cur: D32, i: u64, siblings: &[D32]) -> D32 {
     cur
 }
 
+/// The witness for kept position `kept` once position `n` (past every position the witness was made over) is
+/// appended: the one sibling on `kept`'s path whose subtree holds leaf `n` becomes that subtree with leaf `n` written,
+/// folded from `n`'s leaf by `n`'s own siblings before the append. Every other sibling stays. So a payer keeps a
+/// witness current from what each append already gives it, without the tree.
+pub fn advance_witness(w: &FixedWitness, kept: u64, n: u64, n_leaf: &D32, n_siblings: &[D32]) -> FixedWitness {
+    assert!(n > kept && w.len() == DEPTH && n_siblings.len() == DEPTH, "a later position and whole witnesses");
+    let meet = (0..DEPTH).find(|&l| (kept >> l) ^ 1 == n >> l).expect("two leaves of one tree meet below the root");
+    let mut out = w.clone();
+    out[meet] = fold(*n_leaf, n, &n_siblings[..meet]);
+    out
+}
+
 /// Whether `e` is position `e.position` of the history whose fixed-tree root is `root`, by `w`.
 pub fn fixed_holds(root: &D32, e: &Entry, w: &FixedWitness) -> bool {
     e.position != 0 && e.position >> DEPTH == 0 && w.len() == DEPTH && fold(leaf(e), e.position, w) == *root
@@ -503,6 +515,21 @@ mod tests {
         w.count = 37;
         assert!(!mmr_holds(&m.root(), &entry(38), &w));
         assert!(!fixed_holds(&f.root(), &entry(38), &f.siblings(38)));
+    }
+
+    #[test]
+    fn a_kept_witness_advances_with_each_append() {
+        let mut f = Fixed::default();
+        f.append(&entry(1));
+        let mut w = f.witness(1);
+        assert_eq!(w, (0..DEPTH).map(empty).collect::<Vec<_>>(), "position 1 alone: every sibling empty");
+        for n in 2..=300u64 {
+            let s = f.siblings(n);
+            f.append(&entry(n));
+            w = advance_witness(&w, 1, n, &leaf(&entry(n)), &s);
+            assert_eq!(w, f.witness(1), "kept 1 after {n}");
+            assert!(fixed_holds(&f.root(), &entry(1), &w));
+        }
     }
 
     #[test]
