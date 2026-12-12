@@ -40,7 +40,7 @@ SX_MD_PARENT = (64 + 20 * TWO_32) * Y_TOWER
 SX_MD_ROOT = (64 + 28 * TWO_32) * Y_TOWER
 SX_MD_KEY = (32 + 75 * TWO_32) * Y_TOWER
 SX_MD_HM0 = (64 + 65 * TWO_32) * Y_TOWER
-SX_MD_HM1 = (64 + 74 * TWO_32) * Y_TOWER
+SX_MD_HMB = (64 + 64 * TWO_32) * Y_TOWER
 SX_MD_PUB0 = (64 + TWO_32) * Y_TOWER
 SX_MD_PUB1 = (32 + 10 * TWO_32) * Y_TOWER
 # Where an address's fields sit in its cells.
@@ -260,19 +260,38 @@ def sx_words(cell, st, tab, at: Const, keep: Const):
     return
 
 
-def sx_hmsg(tab, r0, r1, s0, s1, p0, p1, m0, m1):
-    # H_msg(R, PK.seed, PK.root, M) for a 32-byte M: two blocks under the h-msg context's key. Returned: the digest's
-    # bytes 0..16, 16..32 and 32..48 as cells, and the word its byte 48 is the low byte of.
+def sx_hmsg_x(tab, xc, nblk: Const, last_len: Const):
+    # H_msg(R, PK.seed, PK.root, M) over the whole message: X = R || PK.seed || PK.root || M, its 4 nblk cells from xc,
+    # 64 (nblk - 1) + last_len bytes long and zero past them (checked here), one BLAKE3 chunk (2 <= nblk <= 16) under
+    # the h-msg context's key. Returned: the digest's bytes 0..16, 16..32 and 32..48 as cells, and the word its byte
+    # 48 is the low byte of.
     st = HeapBuf(1280)
-    hk = [SX_CTX_HMSG0, SX_CTX_HMSG1]
-    rs = [r0, r1, s0, s1]
+    c0 = SX_CTX_HMSG0
+    c1 = SX_CTX_HMSG1
+    for b in unroll(0, nblk - 1):
+        mb = StackBuf(4)
+        for k in unroll(0, 4):
+            mb[k] = xc[GEN ** (4 * b + k)]
+        ci = StackBuf(2)
+        ci[0] = c0
+        ci[1] = c1
+        co = StackBuf(2)
+        if const(b == 0):
+            blake3(mb[0:2], mb[2:4], ci, SX_MD_HM0, co)
+        else:
+            blake3(mb[0:2], mb[2:4], ci, SX_MD_HMB, co)
+        c0 = co[0]
+        c1 = co[1]
+    ml = StackBuf(4)
+    for k in unroll(0, 4):
+        ml[k] = xc[GEN ** (4 * (nblk - 1) + k)]
     cv = StackBuf(2)
-    blake3(rs[0:2], rs[2:4], hk, SX_MD_HM0, cv)
-    pm = [p0, p1, m0, m1]
+    cv[0] = c0
+    cv[1] = c1
     low = StackBuf(2)
-    blake3(pm[0:2], pm[2:4], cv, SX_MD_HM1, low)
-    # The same compression once more, for its output's words 8..12: the state is the chaining value, IV words 0..4,
-    # a zero counter, the block length 64 and the flags CHUNK_END | ROOT | DERIVE_KEY_MATERIAL.
+    blake3(ml[0:2], ml[2:4], cv, const((last_len + 74 * TWO_32) * Y_TOWER), low)
+    # The last compression once more, for its output's words 8..12: the state is the chaining value, IV words 0..4,
+    # a zero counter, the block's length and the flags CHUNK_END | ROOT | DERIVE_KEY_MATERIAL.
     sx_words(cv[0], st, tab, 0, 1)
     sx_words(cv[1], st, tab, 20, 1)
     for i in unroll(0, 4):
@@ -280,12 +299,15 @@ def sx_hmsg(tab, r0, r1, s0, s1, p0, p1, m0, m1):
             st[GEN ** (40 + 5 * i + k)] = GEN ** SX_IVB[4 * i + k]
     st[GEN ** 64] = 0
     st[GEN ** 69] = 0
-    st[GEN ** 74] = 64
+    st[GEN ** 74] = last_len
     st[GEN ** 79] = 74
-    sx_words(p0, st, tab, 80, 0)
-    sx_words(p1, st, tab, 100, 0)
-    sx_words(m0, st, tab, 120, 0)
-    sx_words(m1, st, tab, 140, 0)
+    sx_words(ml[0], st, tab, 80, 0)
+    sx_words(ml[1], st, tab, 100, 0)
+    sx_words(ml[2], st, tab, 120, 0)
+    sx_words(ml[3], st, tab, 140, 0)
+    # The block's bytes past the message are zero: X is exactly its bytes.
+    for b in unroll(last_len, 64):
+        assert st[GEN ** (80 + 5 * (b // 4) + b % 4)] == 1
     for t in unroll(0, 56):
         sx_g(st * GEN ** SX_G_IN[6 * t], st * GEN ** SX_G_IN[6 * t + 1], st * GEN ** SX_G_IN[6 * t + 2], st * GEN ** SX_G_IN[6 * t + 3], st * GEN ** SX_G_IN[6 * t + 4], st * GEN ** SX_G_IN[6 * t + 5], st * GEN ** (160 + 20 * t), tab)
     # Output word 8 + i is state word 8 + i XOR the chaining value's word i.
@@ -296,6 +318,21 @@ def sx_hmsg(tab, r0, r1, s0, s1, p0, p1, m0, m1):
     w12 = st[GEN ** (SX_LAST[4] + 4)] + st[GEN ** 24]
     d2 = w8 + w9 * GEN ** 32 + Y_TOWER * (w10 + w11 * GEN ** 32)
     return low[0], low[1], d2, w12
+
+
+def sx_hmsg(tab, r0, r1, s0, s1, p0, p1, m0, m1):
+    # H_msg for a 32-byte M: two blocks.
+    xc = HeapBuf(8)
+    xc[1] = r0
+    xc[GEN] = r1
+    xc[GEN ** 2] = s0
+    xc[GEN ** 3] = s1
+    xc[GEN ** 4] = p0
+    xc[GEN ** 5] = p1
+    xc[GEN ** 6] = m0
+    xc[GEN ** 7] = m1
+    d0, d1, d2, w12 = sx_hmsg_x(tab, xc, 2, 64)
+    return d0, d1, d2, w12
 
 
 # ------------------------------------------------------------------ the digest's bits
@@ -506,6 +543,29 @@ def sx_verify(tab, s0, s1, p0, p1, m0, m1):
     r = StackBuf(2)
     hint_witness(r, "sx_r")
     d0, d1, d2, w12 = sx_hmsg(tab, r[0], r[1], s0, s1, p0, p1, m0, m1)
+    sx_verify_digest(tab, p0, p1, s0, s1, d0, d1, d2, w12)
+    return
+
+
+def sx_verify_x(tab, s0, s1, p0, p1, xc, nblk: Const, last_len: Const):
+    # FIPS 205 Algorithm 20 over the whole message M, the cells of X = R || PK.seed || PK.root || M from xc: the
+    # caller has placed M's cells from cell 6, zero past its bytes; R, hinted, and the key are placed here. The hinted
+    # signature is the key's signature of M, or the run does not complete.
+    r = StackBuf(2)
+    hint_witness(r, "sx_r")
+    xc[1] = r[0]
+    xc[GEN] = r[1]
+    xc[GEN ** 2] = s0
+    xc[GEN ** 3] = s1
+    xc[GEN ** 4] = p0
+    xc[GEN ** 5] = p1
+    d0, d1, d2, w12 = sx_hmsg_x(tab, xc, nblk, last_len)
+    sx_verify_digest(tab, p0, p1, s0, s1, d0, d1, d2, w12)
+    return
+
+
+def sx_verify_digest(tab, p0, p1, s0, s1, d0, d1, d2, w12):
+    # The rest of Algorithm 20 from H_msg's digest: FORS and the hypertree end at PK.root.
     db0 = sx_bits128(d0)
     db1 = sx_bits128(d1)
     db2 = sx_bits128(d2)
