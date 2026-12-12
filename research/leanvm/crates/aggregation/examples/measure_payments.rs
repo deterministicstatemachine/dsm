@@ -395,12 +395,66 @@ fn register_claims(f: &BTreeMap<&str, &'static [u8]>) {
         let mut m = m.borrow_mut();
         for side in [Side::A, Side::B] {
             let g: D32 = f[format!("{}_genesis", name(side)).as_str()].try_into().expect("32 bytes");
-            for q in 1.. {
-                let Some(bytes) = f.get(format!("{}_claim_{q}", name(side)).as_str()) else { break };
-                m.insert((g, q), *bytes);
+            for q in 1..=64u64 {
+                if let Some(bytes) = f.get(format!("{}_claim_{q}", name(side)).as_str()) {
+                    m.insert((g, q), *bytes);
+                }
             }
         }
     });
+}
+
+/// The vector cut to what credit `pay` may read and nothing else: the payee's claim at the credit, the payer's at
+/// the debit, the two roots before them (which the payee's parent carry and the debit's own witness state), and the
+/// objects reachable from those claims by address (a manifest names its witness, successor, authority and
+/// provenance; a bundle names the steps it opens). Every other position's claim, root and object is absent, so a
+/// read of history fails the run. Returns the cut and how many objects it kept.
+fn only_for(f: &BTreeMap<&str, &'static [u8]>, pay: &Payment) -> (BTreeMap<&'static str, &'static [u8]>, usize) {
+    let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+    let (ps, qs) = (name(pay.payer), name(pay.payer.other()));
+    let mut out: BTreeMap<&'static str, &'static [u8]> = BTreeMap::new();
+    for k in ["network", "a_genesis", "a_device", "b_genesis", "b_device"] {
+        out.insert(k, f[k]);
+    }
+    let claims = [format!("{qs}_claim_{}", pay.credit_at), format!("{ps}_claim_{}", pay.debit_at)];
+    for k in claims.iter() {
+        out.insert(leak(k.clone()), f[k.as_str()]);
+    }
+    for k in [format!("{qs}_root_{}", pay.credit_at - 1), format!("{ps}_root_{}", pay.debit_at - 1)] {
+        if let Some(v) = f.get(k.as_str()) {
+            out.insert(leak(k), v);
+        }
+    }
+    let n = u64::from_be_bytes(<[u8; 8]>::try_from(f["objects"]).expect("a count"));
+    let objs: Vec<(&[u8], &[u8], &[u8])> = (0..n)
+        .map(|i| (f[format!("obj{i}_ns").as_str()], f[format!("obj{i}_addr").as_str()], f[format!("obj{i}_bytes").as_str()]))
+        .collect();
+    // Reachable by address from the two claims.
+    let mut held: Vec<&[u8]> = claims.iter().map(|k| f[k.as_str()]).collect();
+    let mut kept = vec![false; objs.len()];
+    loop {
+        let before = kept.iter().filter(|k| **k).count();
+        for (i, (_, addr, bytes)) in objs.iter().enumerate() {
+            if !kept[i] && held.iter().any(|h| h.windows(32).any(|w| w == *addr)) {
+                kept[i] = true;
+                held.push(bytes);
+            }
+        }
+        if kept.iter().filter(|k| **k).count() == before {
+            break;
+        }
+    }
+    let mut j = 0u64;
+    for (i, (ns, addr, bytes)) in objs.iter().enumerate() {
+        if kept[i] {
+            out.insert(leak(format!("obj{j}_ns")), ns);
+            out.insert(leak(format!("obj{j}_addr")), addr);
+            out.insert(leak(format!("obj{j}_bytes")), bytes);
+            j += 1;
+        }
+    }
+    out.insert("objects", Box::leak(Box::new(j.to_be_bytes())));
+    (out, j as usize)
 }
 
 fn threads(arg: Option<&String>) {
@@ -468,9 +522,12 @@ fn main() {
             let k: usize = args[3].parse().expect("a payment, 1-4");
             let stage = args[4].as_str();
             threads(args.get(5));
-            let f = vector_fields(vector).expect("the vector");
-            register_claims(&f);
+            let whole = vector_fields(vector).expect("the vector");
             let pay = REPEATED_PAYMENTS[k - 1];
+            let (f, kept) = only_for(&whole, &pay);
+            let total = u64::from_be_bytes(<[u8; 8]>::try_from(whole["objects"]).expect("a count"));
+            println!("reads: {kept} of the vector's {total} objects, reachable from the two claims of this payment");
+            register_claims(&f);
             let (ps, qs) = (name(pay.payer), name(pay.payer.other()));
             let files = Files { dir, k };
             if stage == "receive" {
@@ -503,6 +560,9 @@ fn main() {
             let parent = (pay.credit_at > 1).then(|| load_node(&format!("{dir}/k{qs}{}.node", pay.credit_at - 1)));
             let payer_carry = load_node(&format!("{dir}/k{ps}{}.node", pay.debit_at));
             let h = load_history(&format!("{dir}/h{qs}{}.in", pay.credit_at));
+            if let Some(parent) = &parent {
+                assert_eq!(parent.0.economic.expect("a carry").root, cr.c.root_prev, "the root before the credit is the kept carry's");
+            }
             if stage == "all" {
                 credit_all(&cr, &files, parent.as_ref(), &payer_carry, &h);
             } else {
