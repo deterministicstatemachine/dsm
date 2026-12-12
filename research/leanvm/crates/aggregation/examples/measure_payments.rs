@@ -446,6 +446,15 @@ fn run_stage(cr: &Credit<'_>, what: &str, files: &Files<'_>, parent: Option<&Nod
         s if s.starts_with("seg") => {
             let i: usize = s[3..].parse().expect("a segment index");
             let seg = EconomicSegment { bundle: &cr.bundle, plan: &cr.plan, index: i };
+            // `DBG_PLAN`: where this segment's whole signatures and certificates start (their byte offset in a cell
+            // decides the realignment's cost).
+            if std::env::var("DBG_PLAN").is_ok() {
+                for (st, op) in &cr.plan.segments[i].steps {
+                    if st.run == 49_856 && matches!(op, vault_step::bundle_stream::Op::Run { .. }) {
+                        println!("seg{i}: a {:?} run of 49,856 bytes at byte {} (offset {} in its cell)", st.kind, st.p, st.p % 16);
+                    }
+                }
+            }
             timed(&tag, || work(&[], EconomicWork::Segment(&seg)))
         }
         s if s.starts_with("join") => {

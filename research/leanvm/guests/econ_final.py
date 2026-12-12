@@ -1701,7 +1701,8 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
             lb[GEN ** (2 * c + 2)] = lb[GEN ** (2 * c)]
             lb[GEN ** (2 * c + 3)] = lb[GEN ** (2 * c + 1)]
     # Research build (an experiment): an open facts node takes the acceptance fact and the source fact as given and
-    # states them (kind 6), so that the node verifying the run and the payer's carry asserts them; it checks no child.
+    # states them (kind 6); it checks no child. No node takes kind 6: before one could, the node verifying the run and
+    # the payer's carry would have to assert the two.
     op = hint_witness("fx_open")
     assert op * op == op
     ins = StackBuf(4)

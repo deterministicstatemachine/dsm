@@ -130,14 +130,14 @@ pub enum EconomicKind {
     Bundle,
     /// Research build (an experiment): a facts list whose acceptance fact and source fact are given, not read from
     /// children it verified: `network` the list's digest, `genesis` the acceptance fact it took, `device` the source
-    /// fact it took (zero for none). Never discharged as it is: the node verifying the run and the payer's carry
-    /// asserts the two.
+    /// fact it took (zero for none). No node takes it: before one could, the node verifying the run and the payer's
+    /// carry would have to assert the two.
     OpenFacts,
 }
 
 impl EconomicKind {
     /// The statement's mark cell: a vault chain's is 1, an economic step's 2, a carry's 3, a facts list's 4, a run of
-    /// bundle segments 5.
+    /// bundle segments 5, a facts list with its acceptance and source facts given 6.
     pub fn mark(self) -> u8 {
         match self {
             Self::Step => 2,
@@ -438,8 +438,8 @@ mod tests {
         assert_eq!(bytes[1 + 18 * 32..], [8, 7, 6, 5, 4, 3, 2, 1]);
         assert_eq!(bytes[1 + 13 * 32..1 + 14 * 32], [14; 32]);
         assert_eq!(EconomicStatement::from_bytes(&bytes), Some(chain));
-        // A mark that is no kind's is no statement.
-        for mark in [0, 1, 5] {
+        // A mark that is no kind's is no statement (the kinds are 2 to 6).
+        for mark in [0, 1, 7, 255] {
             let mut other = bytes;
             other[0] = mark;
             assert_eq!(EconomicStatement::from_bytes(&other), None);

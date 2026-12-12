@@ -113,7 +113,7 @@ fn bundle(layout: &str, only: Option<usize>) {
         let next = segment(k);
         run = timed(&format!("join 0..{k}"), || work(&[run, next], EconomicWork::Join(&EconomicJoin { first: 0, second: 1 })));
     }
-    let none = EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, acceptance: Some(0) };
+    let none = EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, acceptance: Some(0), given: None };
     let fact = timed("the acceptance fact", || work(std::slice::from_ref(&run), EconomicWork::Facts(&none)));
     assert_eq!(fact.0.economic.expect("a list").network, vault_step::facts::list(&[plan.fact.digest()]));
     println!("bundle ({layout}, {segs} segments) in {:.2} s, peak {:.0} MB", t.elapsed().as_secs_f64(), peak_mb());
