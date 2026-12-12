@@ -264,3 +264,89 @@ fn the_committed_key_tree_opens_and_appends_as_the_set_admits() {
         assert!(!key_holds(&tree.commitment(), tree.count() + 1, i, &leaf, &tree.siblings(i)), "bound to the count");
     }
 }
+
+/// The credit as the proofs split it (`credit_facts`): the acceptance fact from the bundle, the step's obligations
+/// from the fact and the committed keys, and the five signature facts. On Core's bundle and each lie, the split
+/// accepts exactly when Core's check does.
+#[test]
+fn the_split_check_is_cores_check() {
+    use vault_step::credit_facts::{AcceptanceFact, Appends, KeyState, Keys as CreditKeys, Opened, obligations, signatures_hold};
+    use vault_step::ek::KeyTree;
+    let f = vector_fields(CREDIT).expect("the vector's fields");
+    let c = case(&f);
+    let keys = keys(&c, signer_by_ak(&c));
+    let (a, b) = (Party { device: c.a.0, ak: &c.a.1 }, Party { device: c.b.0, ak: &c.b.1 });
+    let good = acceptance::acceptance(c.bundle).expect("the bundle");
+    let cleared = h(TAG_OPERATION_DIGEST, &[good.operation]);
+    // The register's keys before: each side's step behind the bundle (its relationship's first, prior absent),
+    // taken in as an EK sync takes in steps made outside a credit.
+    let rel = ek::relationship(&a.device, &b.device);
+    let mut own = KeyTree::default();
+    for (_, bytes) in &c.steps {
+        let s = ek::step(bytes).expect("an EK step");
+        let (signer, _) = signer_by_ak(&c)(&s);
+        own.append(&signer, &rel, &s.addr, &s.ek_pk);
+    }
+    let (e, n) = (own.commitment(), own.count());
+    let payer = KeyTree::default().commitment();
+    let state = KeyState { own: &e, own_count: n, payer: &payer };
+    let open = |signer: &D32, prior: Option<D32>| -> Option<Opened> {
+        // The opening of the step the bundle names, when the register holds it; else the real step's opening.
+        let (index, key) = match prior.and_then(|p| own.find(signer, &rel, &p)) {
+            Some(found) => found,
+            None => own.find(signer, &rel, &ek::step(c.steps[0].1).expect("a step").addr).or(own.find(signer, &rel, &ek::step(c.steps[1].1).expect("a step").addr))?,
+        };
+        prior.map(|_| Opened { keys: CreditKeys::Own, count: n, index, key, siblings: own.siblings(index) })
+    };
+    let split = |acc: &acceptance::Acceptance<'_>, op: &D32, child: &D32, pair: &(D32, D32)| -> bool {
+        let fact = AcceptanceFact::of(acc);
+        let mut after = own.clone();
+        let sib_a = after.siblings(n);
+        after.append(&a.device, &rel, &fact.a_step, &fact.ek_pk_a);
+        let appends = Appends { a: sib_a, b: after.siblings(n + 1) };
+        let (oa, ob) = (open(&a.device, fact.a_prior), open(&b.device, fact.b_prior));
+        match obligations(&fact, &a, &b, op, child, pair, &state, oa.as_ref(), ob.as_ref(), &appends) {
+            Err(e) => {
+                eprintln!("split refuses: {e:?}");
+                false
+            }
+            Ok(o) => {
+                after.append(&b.device, &rel, &fact.b_step, &fact.ek_pk_b);
+                assert_eq!(o.keys_after, after.commitment(), "the keys after are the tree's with both steps");
+                let (pa, pb) = (oa.map_or(*a.ak, |o| o.key), ob.map_or(*b.ak, |o| o.key));
+                signatures_hold(acc, &fact, a.ak, &pa, &pb)
+            }
+        }
+    };
+    let core = |acc: &acceptance::Acceptance<'_>, op: &[u8], child: &D32, pair: &(D32, D32)| {
+        acceptance::check(acc, &a, &b, &keys, op, child, pair).is_ok()
+    };
+    assert!(core(&good, good.operation, &c.a_child, &c.b_pair));
+    assert!(split(&good, &cleared, &c.a_child, &c.b_pair), "the split accepts Core's credit");
+    let mut other_op = good.operation.to_vec();
+    other_op[40] ^= 1;
+    let other_cleared = h(TAG_OPERATION_DIGEST, &[&other_op]);
+    let swapped = acceptance::Acceptance { devid_a: good.devid_b, devid_b: good.devid_a, ..good.clone() };
+    let other_tip = acceptance::Acceptance { parent_tip: [3; 32], ..good.clone() };
+    let other_commitment = acceptance::Acceptance { commitment: [4; 32], ..good.clone() };
+    let keys_swapped = acceptance::Acceptance { ek_pk_a: good.ek_pk_b, ek_pk_b: good.ek_pk_a, ..good.clone() };
+    let mut bad_sig = good.sig_a.to_vec();
+    bad_sig[100] ^= 1;
+    let bad_sig_a = acceptance::Acceptance { sig_a: &bad_sig, ..good.clone() };
+    let prior_named = acceptance::Acceptance { a_prior: Some([6; 32]), ..good.clone() };
+    let cases: Vec<(&str, &acceptance::Acceptance<'_>, (&[u8], D32), D32, (D32, D32))> = vec![
+        ("another operation", &good, (&other_op, other_cleared), c.a_child, c.b_pair),
+        ("another debit successor", &good, (good.operation, cleared), [9; 32], c.b_pair),
+        ("another B pair", &good, (good.operation, cleared), c.a_child, (c.b_pair.1, c.b_pair.0)),
+        ("the parties swapped", &swapped, (good.operation, cleared), c.a_child, c.b_pair),
+        ("certificates over another tip", &other_tip, (good.operation, cleared), c.a_child, c.b_pair),
+        ("signatures over another commitment", &other_commitment, (good.operation, cleared), c.a_child, c.b_pair),
+        ("the EK keys swapped", &keys_swapped, (good.operation, cleared), c.a_child, c.b_pair),
+        ("sig_a changed", &bad_sig_a, (good.operation, cleared), c.a_child, c.b_pair),
+        ("a predecessor no key opens", &prior_named, (good.operation, cleared), c.a_child, c.b_pair),
+    ];
+    for (what, acc, (op, op_cleared), child, pair) in cases {
+        assert!(!core(acc, op, &child, &pair), "{what}: Core accepts");
+        assert!(!split(acc, &op_cleared, &child, &pair), "{what}: the split accepts");
+    }
+}
