@@ -163,8 +163,7 @@ impl CreditOwed {
     /// The part's preimage as cells: list, payer's keys, AK_A, AK_B, B's embedded parent, payer's genesis, device,
     /// position.
     pub fn part_cells(&self) -> Vec<F128> {
-        let mut q = [0u8; 32];
-        q[..8].copy_from_slice(&self.payer.position.to_be_bytes());
+        let q = crate::credit_facts::position_value(self.payer.position);
         [&self.list[..], &self.payer_keys, &self.ak_a, &self.ak_b, &self.b_parent, &self.payer.genesis, &self.payer.device, &q]
             .concat()
             .chunks(16)

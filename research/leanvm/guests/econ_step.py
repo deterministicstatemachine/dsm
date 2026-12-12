@@ -1845,7 +1845,6 @@ def es_credit_keys(ek0, ek1, nib, bt, pg0, pg1, qa, pd0, pd1, pdp, pdd, dv0, dv1
     tm = HeapBuf(178)
     bm = HeapBuf(246)
     kp = HeapBuf(20)
-    qb = HeapBuf(32)
     hint_witness(v[0:44], "ek_vals")
     ak_a = v
     ak_b = v * GEN ** 4
@@ -1989,10 +1988,7 @@ def es_credit_keys(ek0, ek1, nib, bt, pg0, pg1, qa, pd0, pd1, pdp, pdd, dv0, dv1
     kp[GEN ** 15] = pg1
     kp[GEN ** 16] = pd0
     kp[GEN ** 17] = pd1
-    put_u64_be(qb, 0, qa, nib)
-    for i in unroll(16, 32):
-        qb[GEN ** i] = 0
-    kp[GEN ** 18] = es_cell(qb)
+    kp[GEN ** 18] = int_limb(qa, nib, 16)
     kp[GEN ** 19] = 0
     k0, k1 = ek_hcells(kp, 20)
     return k0, k1, e0, e1

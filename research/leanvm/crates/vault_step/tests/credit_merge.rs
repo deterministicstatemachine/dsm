@@ -89,6 +89,12 @@ fn the_merge_proves_a_credits_carry_owing_its_whole_acceptance() {
     let owes = facts.iter().fold(c.list, |l, f| vault_step::facts::append(&l, f));
     assert_eq!(carried[32..34], vault_step::program::cells(&owes), "the carry owes the step's list then the merge's");
     assert_eq!(carried[36..38], m.step[36..38], "the keys after, the step's");
+    let q = vault_step::credit_facts::position_value(c.payer.position);
+    assert_eq!(
+        vault_step::program::cells(&q),
+        [vault_step::econ_final_program::position_cell(c.payer.position), F128::from(0u128)],
+        "a fact names a position by the carry's cell"
+    );
     let p = program();
     let t = std::time::Instant::now();
     let (proof, stats) = match prove(&p, &m.witness, m.public, 1) {

@@ -1593,7 +1593,8 @@ def fx_release():
 def fx_facts(cv, ncg, own, stride: Const, off: Const):
     # A facts node: the lists of up to FX_KIDS facts children (each child's facts hinted and replayed from the empty
     # list to the digest it states), then up to FX_SPX signatures it verifies; it states the list of them all.
-    lb = HeapBuf(2 * (FX_KIDS + FX_SPX) + 10)
+    lb = HeapBuf(2 * (FX_KIDS + FX_SPX) + 12)
+    so = HeapBuf(16)
     rbs = HeapBuf(FX_KIDS * 2 * (FX_MAX + 1))
     cbs = HeapBuf(FX_KIDS * 2 * (FX_MAX + 1))
     sb = HeapBuf(FX_SPX * 8)
@@ -1703,10 +1704,41 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
     else:
         lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 8)] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 6)]
         lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 9)] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 7)]
+    # A credit's source, after it: a carry child owing nothing (discharged), whose cells name the payer's network,
+    # genesis, device, position, terms, authority fact and keys.
+    so_on = hint_witness("fx_src_on")
+    assert so_on * so_on == so_on
+    if so_on == 1:
+        xs = hint_witness("fx_src")
+        assert ncg != 1
+        assert log(xs) < log(ncg)
+        car = cv * xs ** stride * GEN ** off
+        assert car[GEN ** 0] == 3
+        assert car[GEN ** 32] == 0
+        assert car[GEN ** 33] == 0
+        so[1] = FX_KSRC0
+        so[GEN] = FX_KSRC1
+        for i in unroll(2, 8):
+            so[GEN ** i] = car[GEN ** i]
+        so[GEN ** 8] = car[GEN ** 1]
+        so[GEN ** 9] = 0
+        so[GEN ** 10] = car[GEN ** 20]
+        so[GEN ** 11] = car[GEN ** 21]
+        so[GEN ** 12] = car[GEN ** 24]
+        so[GEN ** 13] = car[GEN ** 25]
+        so[GEN ** 14] = car[GEN ** 36]
+        so[GEN ** 15] = car[GEN ** 37]
+        fq = ef_chunk(so, 0, GEN ** 4, 64, 10)
+        q0, q1 = fx_append(lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 8)], lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 9)], fq[0], fq[1])
+        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 10)] = q0
+        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 11)] = q1
+    else:
+        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 10)] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 8)]
+        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 11)] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 9)]
     own[GEN ** 0] = 4
     own[GEN ** 1] = 0
-    own[GEN ** 2] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 8)]
-    own[GEN ** 3] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 9)]
+    own[GEN ** 2] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 10)]
+    own[GEN ** 3] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 11)]
     for i in unroll(4, 38):
         own[GEN ** i] = 0
     return

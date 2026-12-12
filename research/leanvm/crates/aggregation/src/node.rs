@@ -165,6 +165,9 @@ pub struct EconomicFacts {
     pub faucet_successor: Option<Vec<u8>>,
     /// A faucet claimant's reserve release, its fact after the faucet successor's.
     pub release: Option<Vec<u8>>,
+    /// Research build: a credit's source, the child that is the payer's carry owing nothing; its fact after the
+    /// release's.
+    pub source: Option<usize>,
 }
 
 /// Research build: a discharge node: the carry among its children, whose owed list is the list its facts child
@@ -719,6 +722,24 @@ fn aggregate_node<P: Prover>(
                 }
             }
             all.push(vault_step::econ_final_program::release_fact_unchecked(envelope));
+        }
+        hints.push("fx_src_on", vec![bit(facts.source.is_some())]);
+        if let Some(child) = facts.source {
+            let carry = child_economic
+                .get(child)
+                .copied()
+                .flatten()
+                .ok_or(AggregateError::InvalidInput("a source names a child with an economic statement"))?;
+            hints.push("fx_src", vec![count(child)]);
+            all.push(vault_step::credit_facts::source(
+                &carry.network,
+                &carry.genesis,
+                &carry.device,
+                carry.position,
+                &carry.anchors,
+                &carry.authority,
+                &carry.keys,
+            ));
         }
         economic = Some(EconomicStatement {
             kind: EconomicKind::Facts,

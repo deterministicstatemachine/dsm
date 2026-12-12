@@ -55,12 +55,17 @@ pub fn spx_message(pk: &[u8; PK_BYTES], message: &D32, sig: &D32) -> D32 {
     b3(&[&h(TAG_SPX_MESSAGE, &[]), pk, message, sig])
 }
 
+/// A position as a fact names it: its cell (the carry's cell 1, `position_cell`), then a zero cell.
+pub fn position_value(position: u64) -> D32 {
+    let mut q = [0u8; 32];
+    q[..8].copy_from_slice(&position.to_le_bytes());
+    q
+}
+
 /// The payer's carry, owing nothing, on `network` for (`genesis`, `device`) at `position`, holds its step's terms
 /// `terms` (cells 20-21), the authority fact `authority` (cells 24-25) and the EK keys `keys` (cells 36-37).
 pub fn source(network: &D32, genesis: &D32, device: &D32, position: u64, terms: &D32, authority: &D32, keys: &D32) -> D32 {
-    let mut q = [0u8; 32];
-    q[..8].copy_from_slice(&position.to_be_bytes());
-    b3(&[&h(TAG_SOURCE_FACT, &[]), network, genesis, device, &q, terms, authority, keys])
+    b3(&[&h(TAG_SOURCE_FACT, &[]), network, genesis, device, &position_value(position), terms, authority, keys])
 }
 
 /// What the bundle at `addr` decodes to, as the acceptance fact names it.
@@ -368,9 +373,7 @@ impl CreditKeys {
     }
 
     fn digest(&self, list: &D32, payer: &PayerCarry) -> D32 {
-        let mut q = [0u8; 32];
-        q[..8].copy_from_slice(&payer.position.to_be_bytes());
-        b3(&[list, &self.payer, &self.ak_a, &self.ak_b, &self.fact.b_parent, &payer.genesis, &payer.device, &q])
+        b3(&[list, &self.payer, &self.ak_a, &self.ak_b, &self.fact.b_parent, &payer.genesis, &payer.device, &position_value(payer.position)])
     }
 
     /// The step's part of Core's check (`obligations`) after the syncs, from the payer's device, the register's
