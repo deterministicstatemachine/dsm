@@ -246,11 +246,12 @@ fn timed(what: &str, make: impl FnOnce() -> Made) -> Node {
     let t = Instant::now();
     assert!(proof.verify_economic(&claims), "{what} verifies");
     println!(
-        "{what}: cycles={} prove_ms={:.0} verify_ms={:.1} proof_bytes={}",
+        "{what}: cycles={} prove_ms={:.0} verify_ms={:.1} proof_bytes={} rows={:?}",
         stats.cycles,
         prove.as_secs_f64() * 1e3,
         t.elapsed().as_secs_f64() * 1e3,
-        proof.to_bytes().len()
+        proof.to_bytes().len(),
+        stats.table_heights
     );
     (claims, proof)
 }

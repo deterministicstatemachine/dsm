@@ -442,3 +442,80 @@ or the proof structure.
 
 - `peak_mb` equals VmHWM. The resident set includes about 5 MB of mapped binary (RssFile) above the heap.
 - The outside poll comes within 5 MiB of VmHWM; it samples, so it can miss the exact moment.
+
+## 10. The history commitment: MMR against a fixed-depth tree (2026-12-11)
+
+The owner, 2026-12-11: "Yes, add the authenticated history commitment. Without it, a receiver cannot establish that
+its previously accepted head is an ancestor of a newer head across an arbitrary gap without walking the history." The
+owner also asked: "Benchmark an append-only Merkle accumulator against a fixed-depth sparse Merkle tree before
+selecting the implementation."
+
+**Built:**
+- Both accumulators, in `crates/vault_step/src/history.rs` (the reference) and `guests/history.py` (one append,
+  proven). The leaf, node and root are the same in both.
+- **Leaf:** BLAKE3(tag ‖ 0 ‖ N ‖ G ‖ DevID ‖ position cell ‖ claim ‖ root), 192 bytes. Each leaf binds the register,
+  the position, the claim accepted at it and the economic root after it.
+- **Node:** one compression flagged PARENT.
+- **MMR root:** (bag ‖ count) flagged PARENT | ROOT.
+- **MMR:** the peaks over positions 1 … q − 1 are hinted, checked against the root before, merged with the new leaf
+  and bagged again.
+- **Fixed tree:** depth 32, leaf q. The leaf is shown empty under the root before, and the same 32 siblings give the
+  root after.
+- The position's 32 binary digits are hinted, pinned Boolean, and rebuild the position cell. So both trees take
+  positions below 2³².
+
+**Tests** (Mac, all passing):
+- 5 reference tests: every position is an ancestor of every later head (to 70 positions), and a changed entry,
+  witness or position fails.
+- The program under both accumulators at positions 1, 2, 3, 4, 7, 8, 63, 64, 255 and 489, giving the reference's
+  root.
+- Each of these is refused, by the prover and by both forging tactics: another root before, another root after, a
+  changed peak or sibling, another position's digits, a digit that is not Boolean, the entry of another position.
+  The fixed tree also refuses writing a leaf already written.
+
+**One append, standalone** (`measure history-mmr|history-fixed <runs> <q>`). The history before is synthetic, which
+is all the program sees. A16 times are runs 3–4 of 5.
+
+| Position | MMR compressions | MMR cycles | MMR on the A16 | Fixed compressions | Fixed cycles | Fixed on the A16 |
+|---|---|---|---|---|---|---|
+| 2 | 7 | 1,012 | 190–209 ms, 18 MiB | 68 | 3,705 | 242–256 ms, 22 MiB |
+| 489 | 15 | 1,376 | 182–214 ms | 68 | 3,705 | 278–284 ms |
+| 2²⁰ | 45 | 2,741 | 207–263 ms | 68 | 3,705 | 243–248 ms |
+| 2³¹ − 1 | 65 | 3,651 | 289–326 ms | 68 | 3,705 | 248–259 ms |
+
+These standalone times are mostly the prover's fixed overhead. The append belongs in the merge, which sees the claim
+accepted at q. The merge today runs 340,626 cycles, padded to 2¹⁹, and every table is padded to a power of two:
+
+| Table (merge, position 489) | Rows today | + MMR, worst | + fixed | Padded to |
+|---|---|---|---|---|
+| 0 | 71,667 | +156 | +415 | 131,072 |
+| 1 | 117,409 | +793 | +850 | 131,072 |
+| 2 | 53,115 | +1,066 | +811 | 65,536 |
+| 3 | 74,894 | +1,165 | +1,294 | 131,072 |
+| 4 | 15,972 | **+406 → 16,378** | +267 → 16,239 | 16,384 |
+| BLAKE3 | 871 | +65 | +68 | 1,024 |
+
+Neither accumulator moves a table past its power of two, so neither should add measurable proving time to the merge.
+The MMR's worst case leaves table 4 six rows short of doubling; the fixed tree leaves 145.
+
+**What a receiver checks** (`measure history-witness`): the witness for a kept position under a newer head.
+
+| Head | Kept | MMR witness | MMR check, A16 | Fixed witness | Fixed check, A16 |
+|---|---|---|---|---|---|
+| 2 | 1 | 40 bytes | 3.2–3.4 µs | 1,024 bytes | 9.7 µs |
+| 489 | 1 / 244 / 488 | 424 / 424 / 264 bytes | 5.0–6.3 µs | 1,024 bytes | 9.7–9.8 µs |
+| 2²⁰ | 1 / middle / last | 648 bytes | 7.8 µs | 1,024 bytes | 9.7 µs |
+
+**Chosen: the fixed-depth tree.**
+- **The P5 head gate.** It asks that verifying a head cost the same requests and bytes for a 2-position and a
+  489-position payer. The fixed tree's witness and check are identical at every position. The MMR's grow with log₂ q.
+- **Proving.** The fixed tree's merge cost is one constant. The MMR's varies with the position's digits, and its
+  worst case leaves 6 rows of headroom in one table.
+- **Simplicity.** The fixed tree is straight-line: the same 64 compressions at every position. The MMR takes one of
+  four branches at each of 32 levels.
+- **The same bound.** As built, both take positions below 2³². That is a limit of the proof, not of Core: a merge
+  refuses position 2³² and above, with no fallback.
+  - A depth of 64 would remove it, at 132 compressions. That would put table 4 past 16,384.
+  - At one position a second, a register reaches 2³² after 136 years.
+
+Next: the fixed tree's append in the merge, the root in the carry statement, and the step carrying its parent's root.
