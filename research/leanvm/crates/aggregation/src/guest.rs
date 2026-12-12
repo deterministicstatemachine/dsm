@@ -36,7 +36,6 @@ pub(super) fn guest_source(version: GuestVersion) -> &'static str {
 fn second_source(first: &str) -> String {
     let (econ_consts, econ_defs, _) = vault_step::econ_program::econ_parts();
     let (merge_consts, merge_defs) = vault_step::econ_final_program::parts();
-    let (bundle_consts, bundle_defs) = vault_step::bundle_seg_program::parts();
     let (sync_consts, sync_defs) = vault_step::bundle_seg_program::ek_sync_parts();
     let patches = [
         (
@@ -44,8 +43,8 @@ fn second_source(first: &str) -> String {
             format!("EC_CELLS = {ECON_CELLS}\nEC_OFF = VS_SLOTS * VS_CELLS\nVS_ALL = EC_OFF + EC_CELLS\n{econ_consts}"),
         ),
         // The merge's constants after the vault program's, whose `TWO_32` they use.
-        ("TWO_32 = 4294967296\n".to_string(), format!("TWO_32 = 4294967296\n{merge_consts}{bundle_consts}{sync_consts}")),
-        ("\ndef main():".to_string(), format!("{econ_defs}\n{merge_defs}\n{bundle_defs}\n{sync_defs}\n\ndef main():")),
+        ("TWO_32 = 4294967296\n".to_string(), format!("TWO_32 = 4294967296\n{merge_consts}{sync_consts}")),
+        ("\ndef main():".to_string(), format!("{econ_defs}\n{merge_defs}\n{sync_defs}\n\ndef main():")),
         (
             "    vs_outs = HeapBuf(VS_ALL)\n".to_string(),
             "    vs_outs = HeapBuf(VS_ALL)\n    ec_out = HeapBuf(29)\n".to_string(),

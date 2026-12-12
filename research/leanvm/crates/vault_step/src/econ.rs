@@ -205,6 +205,8 @@ pub struct Claim {
     pub claim_ref: D32,
     /// `storage_cell::entry_digest`: the digest a register member recognizes the claim by.
     pub entry_digest: D32,
+    /// Research build: the digest of the claimant's signature's bytes, as its signature fact names it.
+    pub sig: D32,
 }
 
 /// `decode_registered_economic_claim` on a single-root claim, without its signature check: the claimant's signature
@@ -241,6 +243,7 @@ pub fn claim(envelope: &[u8]) -> Checked<(Claim, &[u8])> {
         sign_digest: h(TAG_ROOT_CLAIM_SIGN, &[body]),
         claim_ref: h(TAG_ROOT_CLAIM_ENVELOPE, &[envelope]),
         entry_digest: h(TAG_CELL_ENTRY, &[envelope]),
+        sig: crate::credit_facts::signature_digest(signature),
     };
     Ok((claim, signature))
 }
@@ -1770,6 +1773,14 @@ pub fn successor_pair(evidence: &[u8]) -> Checked<(D32, D32)> {
 }
 
 /// The successor's `C_dsm+`, checked as [`successor_pair`] checks it.
+/// Research build: the device's signature successor evidence carries (field 8), as its fact's digest names it.
+pub fn successor_signature(evidence: &[u8]) -> Checked<&[u8]> {
+    const WHAT: &str = "the successor evidence does not decode";
+    let fields = proto_fields(evidence, &[], WHAT)?;
+    known(&fields, 8, WHAT)?;
+    proto_bytes(&fields, 8, WHAT)
+}
+
 pub fn successor_commitment(evidence: &[u8]) -> Checked<D32> {
     successor_pair(evidence).map(|(_, c)| c)
 }

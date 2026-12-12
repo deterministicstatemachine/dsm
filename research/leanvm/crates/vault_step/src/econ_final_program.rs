@@ -56,9 +56,12 @@ pub fn source() -> String {
         c.lines().filter(|l| !shared.iter().any(|x| l.starts_with(x))).map(|l| format!("{l}\n")).collect()
     };
     let (sx_consts, hx_consts) = (keep(sx_consts), keep(hx_consts));
+    // The bundle segment program's streaming hash (bs_absorb, bs_final), which hashes a signature's bytes wherever
+    // they sit: its constants and functions.
+    let (bs_consts, bs_defs) = crate::bundle_seg_program::parts();
     format!(
-        "{fact_consts}\n{consts}\n{sx_consts}\n{hx_consts}\n{functions}{fact_defs}\n{sx_functions}{sx_defs}\n\
-         {hx_functions}{hx_defs}\n{own}{defs}"
+        "{fact_consts}\n{consts}\n{sx_consts}\n{hx_consts}\n{bs_consts}\n{functions}{fact_defs}\n{sx_functions}{sx_defs}\n\
+         {hx_functions}{hx_defs}\n{bs_defs}\n{own}{defs}"
     )
 }
 
@@ -97,6 +100,11 @@ pub struct Owed {
     pub delegated_key: [u8; crate::spx::PK_BYTES],
     pub delegation_sign_digest: D32,
     pub transition_sign_digest: D32,
+    /// The digests of the delegation's, the transition's and the device's successor signatures' bytes, which their
+    /// facts name (`credit_facts::signature_digest`).
+    pub delegation_sig: D32,
+    pub transition_sig: D32,
+    pub successor_sig: D32,
     /// Research build: a faucet claim's, in place of a transfer's cleared digest, recipient and amount.
     pub faucet: Option<FaucetOwed>,
     /// Research build: a peer credit's, in place of a transfer's cleared digest, recipient and amount.
@@ -127,6 +135,8 @@ pub struct CreditOwed {
     pub payer_delegated_key: [u8; crate::spx::PK_BYTES],
     pub payer_delegation_sign_digest: D32,
     pub payer_transition_sign_digest: D32,
+    pub payer_delegation_sig: D32,
+    pub payer_transition_sig: D32,
 }
 
 impl CreditOwed {
@@ -144,6 +154,8 @@ impl CreditOwed {
             &self.payer_delegated_key,
             &self.payer_delegation_sign_digest,
             &self.payer_transition_sign_digest,
+            &self.payer_delegation_sig,
+            &self.payer_transition_sig,
         )
     }
 
@@ -180,12 +192,15 @@ pub struct FaucetOwed {
     pub release_sign_digest: D32,
     pub entry_sign_digest: D32,
     pub generation: u64,
+    pub release_sig: D32,
+    pub entry_sig: D32,
 }
 
 impl Owed {
     /// A faucet claim's (position 1, its entry's authority the step's, as `faucet_step_unsigned` requires for no
     /// second authority).
     pub fn of_faucet(step: &crate::econ::FaucetStep<'_>) -> Self {
+        let sd = crate::credit_facts::signature_digest;
         let s = &step.successor;
         let a = &step.authority;
         Self {
@@ -202,11 +217,16 @@ impl Owed {
             delegated_key: a.delegated_key,
             delegation_sign_digest: a.delegation_sign_digest,
             transition_sign_digest: a.transition_sign_digest,
+            delegation_sig: sd(step.owed[1].signature),
+            transition_sig: sd(step.owed[2].signature),
+            successor_sig: sd(step.owed[3].signature),
             faucet: Some(FaucetOwed {
                 release_addr: step.release.addr,
                 release_sign_digest: step.release.sign_digest,
                 entry_sign_digest: step.release.entry.sign_digest,
                 generation: step.witness.source.generation,
+                release_sig: sd(step.owed[4].signature),
+                entry_sig: sd(step.owed[5].signature),
             }),
             credit: None,
         }
@@ -231,6 +251,9 @@ impl Owed {
             delegated_key: a.delegated_key,
             delegation_sign_digest: a.delegation_sign_digest,
             transition_sign_digest: a.transition_sign_digest,
+            delegation_sig: c.authority_sigs[0],
+            transition_sig: c.authority_sigs[1],
+            successor_sig: c.successor_sig,
             faucet: None,
             credit: Some(CreditOwed {
                 terms: crate::econ_program::debit_statement(p, c.payer_position_prev, &c.payer_root_prev),
@@ -251,11 +274,14 @@ impl Owed {
                 payer_delegated_key: p.authority.delegated_key,
                 payer_delegation_sign_digest: p.authority.delegation_sign_digest,
                 payer_transition_sign_digest: p.authority.transition_sign_digest,
+                payer_delegation_sig: crate::credit_facts::signature_digest(p.owed[1].signature),
+                payer_transition_sig: crate::credit_facts::signature_digest(p.owed[2].signature),
             }),
         })
     }
 
     pub fn of(step: &crate::econ::DebitStep<'_>) -> Self {
+        let sd = crate::credit_facts::signature_digest;
         let s = &step.successor;
         let a = &step.authority;
         Self {
@@ -272,6 +298,9 @@ impl Owed {
             delegated_key: a.delegated_key,
             delegation_sign_digest: a.delegation_sign_digest,
             transition_sign_digest: a.transition_sign_digest,
+            delegation_sig: sd(step.owed[1].signature),
+            transition_sig: sd(step.owed[2].signature),
+            successor_sig: sd(step.owed[3].signature),
             faucet: None,
             credit: None,
         }
@@ -292,6 +321,8 @@ pub fn authority_fact(step: &Slot, owed: &Owed, claim: &Claim) -> D32 {
         &owed.delegated_key,
         &owed.delegation_sign_digest,
         &owed.transition_sign_digest,
+        &owed.delegation_sig,
+        &owed.transition_sig,
     )
 }
 
@@ -304,21 +335,22 @@ pub fn inherits(step: &Slot, owed: &Owed, claim: &Claim) -> bool {
 /// unless the step inherits them, then the device's successor signature, the claim's signature, the successor
 /// evidence. `key` is the claim's.
 pub fn owed_facts(step: &Slot, owed: &Owed, claim: &Claim) -> Vec<D32> {
+    use crate::credit_facts::spx_signed;
     use crate::facts as fx;
     let key = &claim.key;
     let mut facts = Vec::with_capacity(6);
     if !inherits(step, owed, claim) {
         facts.extend([
             authority_fact(step, owed, claim),
-            fx::spx(&owed.root_key, &owed.delegation_sign_digest),
-            fx::spx(&owed.delegated_key, &owed.transition_sign_digest),
+            spx_signed(&owed.root_key, &owed.delegation_sign_digest, &owed.delegation_sig),
+            spx_signed(&owed.delegated_key, &owed.transition_sign_digest, &owed.transition_sig),
         ]);
     }
-    let device = [fx::spx(key, &owed.sign_digest), fx::spx(key, &claim.sign_digest)];
+    let device = [spx_signed(key, &owed.sign_digest, &owed.successor_sig), spx_signed(key, &claim.sign_digest, &claim.sig)];
     if let Some(c) = &owed.credit {
         // A credit's, after the list its step started: its successor (with the embedded parent its acceptance names),
         // the device's two signatures, the payer's carry.
-        facts.push(fx::credit_successor(&owed.successor_addr, &owed.c_dsm_plus, &digest_at(step, 16), &c.cleared, &c.b_parent));
+        facts.push(fx::credit_successor(&owed.successor_addr, &owed.c_dsm_plus, &digest_at(step, 16), &c.cleared, &c.b_parent, &owed.successor_sig));
         facts.extend(device);
         facts.push(c.source(&digest_at(step, 2)));
         return facts;
@@ -326,11 +358,11 @@ pub fn owed_facts(step: &Slot, owed: &Owed, claim: &Claim) -> Vec<D32> {
     match &owed.faucet {
         // A transfer's: F_succ first, then the device's two signatures, the order its facts proofs make them in.
         None => {
-            facts.push(fx::successor(&owed.successor_addr, &owed.c_dsm_plus, &digest_at(step, 16), &owed.cleared));
+            facts.push(fx::successor(&owed.successor_addr, &owed.c_dsm_plus, &digest_at(step, 16), &owed.cleared, &owed.successor_sig));
             facts.extend(device);
         }
         Some(f) => facts.extend(device.into_iter().chain([
-            fx::faucet_successor(&owed.successor_addr, &owed.c_dsm_plus, &digest_at(step, 16), f.generation),
+            fx::faucet_successor(&owed.successor_addr, &owed.c_dsm_plus, &digest_at(step, 16), f.generation, &owed.successor_sig),
             fx::release(&fx::Release {
                 addr: f.release_addr,
                 genesis: digest_at(step, 4),
@@ -342,9 +374,11 @@ pub fn owed_facts(step: &Slot, owed: &Owed, claim: &Claim) -> Vec<D32> {
                 entry_authority_position: digest_at(step, 24),
                 sign_digest: f.release_sign_digest,
                 entry_sign_digest: f.entry_sign_digest,
+                sig: f.release_sig,
+                entry_sig: f.entry_sig,
             }),
-            fx::spx(key, &f.release_sign_digest),
-            fx::spx(key, &f.entry_sign_digest),
+            spx_signed(key, &f.release_sign_digest, &f.release_sig),
+            spx_signed(key, &f.entry_sign_digest, &f.entry_sig),
         ])),
     }
     facts
@@ -457,6 +491,21 @@ pub fn authority_hints(evidence: &[u8]) -> Witness {
     s.witness()
 }
 
+/// Where each signature a leaf hashes the digest of sits in its evidence (tests/sig_offsets.rs pins them against
+/// Core's vectors): the authority evidence's delegation and transition signatures, the successor evidence's device
+/// signature (a transfer's, a faucet claim's), the release's own and its entry's, and the claim's.
+pub const AUTHORITY_SIG_AT: [usize; 2] = [320, 50_327];
+pub const SUCCESSOR_SIG_AT: usize = 50_247;
+pub const FAUCET_SUCCESSOR_SIG_AT: usize = 221;
+pub const RELEASE_SIG_AT: usize = 152_012;
+pub const RELEASE_ENTRY_SIG_AT: usize = 102_152;
+pub const CLAIM_SIG_AT: usize = 281;
+
+/// The digest of the signature at `at` of `bytes`, as its fact names it.
+fn sig_at(bytes: &[u8], at: usize) -> D32 {
+    crate::credit_facts::signature_digest(&bytes[at..at + crate::spx::SIG_BYTES])
+}
+
 /// The fact the facts node states for authority evidence, computed from its bytes without Core's checks: what a
 /// forged run states, for a refusal test.
 pub fn authority_fact_unchecked(evidence: &[u8]) -> D32 {
@@ -476,6 +525,8 @@ pub fn authority_fact_unchecked(evidence: &[u8]) -> D32 {
         &key(180),
         &h(TAG_DELEGATION_SIGN, &[delegation]),
         &h(TAG_TRANSITION_SIGN, &[transition]),
+        &sig_at(evidence, AUTHORITY_SIG_AT[0]),
+        &sig_at(evidence, AUTHORITY_SIG_AT[1]),
     )
 }
 
@@ -489,8 +540,9 @@ pub fn authority_fact_of(evidence: &[u8]) -> Option<D32> {
     let genesis = h(TAG_GENESIS, &[&evidence[2..127]]);
     let device = h(TAG_DEVID, &[&evidence[100_196..100_260], &evidence[100_262..100_294]]);
     let position = h(TAG_TRANSITION, &[&evidence[50_183..50_323]]);
-    let (a, _) = authority(evidence, &genesis, &device, &position).ok()?;
+    let (a, sigs) = authority(evidence, &genesis, &device, &position).ok()?;
     (a.network == crate::facts::NETWORK).then_some(())?;
+    let [ds, ts] = sigs.map(crate::credit_facts::signature_digest);
     Some(crate::facts::authority(
         &a.addr,
         &genesis,
@@ -502,6 +554,8 @@ pub fn authority_fact_of(evidence: &[u8]) -> Option<D32> {
         &a.delegated_key,
         &a.delegation_sign_digest,
         &a.transition_sign_digest,
+        &ds,
+        &ts,
     ))
 }
 
@@ -621,6 +675,7 @@ pub fn successor_fact_unchecked(evidence: &[u8]) -> D32 {
         &unpad(&tip, tip.len() - 4),
         &unpad(&digest, digest.len() - 6),
         &cleared,
+        &sig_at(evidence, SUCCESSOR_SIG_AT),
     )
 }
 
@@ -629,8 +684,9 @@ pub fn successor_fact_of(evidence: &[u8], genesis: &D32, device: &D32) -> Option
     if evidence.len() != SUCCESSOR_BYTES {
         return None;
     }
-    let (s, _) = crate::econ::successor(evidence, genesis, device).ok()?;
-    Some(crate::facts::successor(&s.addr, &s.c_dsm_plus, &s.operation_digest, &s.cleared_operation_digest))
+    let (s, sig) = crate::econ::successor(evidence, genesis, device).ok()?;
+    let sig = crate::credit_facts::signature_digest(sig);
+    Some(crate::facts::successor(&s.addr, &s.c_dsm_plus, &s.operation_digest, &s.cleared_operation_digest, &sig))
 }
 
 /// Research build: the successor evidence of a faucet claim the facts node opens: Core's encoding of
@@ -698,6 +754,7 @@ pub fn faucet_successor_fact_unchecked(evidence: &[u8]) -> D32 {
         &c,
         &h(TAG_OPERATION_DIGEST, &[op]),
         generation,
+        &sig_at(evidence, FAUCET_SUCCESSOR_SIG_AT),
     )
 }
 
@@ -706,9 +763,10 @@ pub fn faucet_successor_fact_of(evidence: &[u8], genesis: &D32, device: &D32) ->
     if evidence.len() != FAUCET_SUCCESSOR_BYTES {
         return None;
     }
-    let (s, _) = crate::econ::faucet_successor(evidence, genesis, device).ok()?;
+    let (s, sig) = crate::econ::faucet_successor(evidence, genesis, device).ok()?;
     require_reserve(&s)?;
-    Some(crate::facts::faucet_successor(&s.addr, &s.c_dsm_plus, &s.operation_digest, s.generation))
+    let sig = crate::credit_facts::signature_digest(sig);
+    Some(crate::facts::faucet_successor(&s.addr, &s.c_dsm_plus, &s.operation_digest, s.generation, &sig))
 }
 
 /// The faucet claim names the network's reserve (`verify_credit_source`'s canonical-id rule).
@@ -836,6 +894,8 @@ pub fn release_fact_unchecked(envelope: &[u8]) -> D32 {
         entry_authority_position: d(1686),
         sign_digest: h(TAG_RELEASE_SIGN, &[&envelope[4..152_008]]),
         entry_sign_digest: h(TAG_DIRECTORY_ENTRY, &[&envelope[327..102_148]]),
+        sig: sig_at(envelope, RELEASE_SIG_AT),
+        entry_sig: sig_at(envelope, RELEASE_ENTRY_SIG_AT),
     })
 }
 
@@ -860,12 +920,29 @@ pub fn release_fact_of(envelope: &[u8], storage_set_id: &D32) -> Option<D32> {
         entry_authority_position: r.entry.authority_position,
         sign_digest: r.sign_digest,
         entry_sign_digest: r.entry.sign_digest,
+        sig: sig_at(envelope, RELEASE_SIG_AT),
+        entry_sig: sig_at(envelope, RELEASE_ENTRY_SIG_AT),
     }))
 }
 
 pub fn placeholders() -> BTreeMap<String, String> {
     let mut p = fact::placeholders(NAMESPACE, MEMBER_LEN);
     p.extend(crate::history::placeholders(crate::history::Kind::Fixed));
+    p.extend(crate::bundle_seg_program::own_placeholders());
+    // Where the programs read each signature: its offset in the message each holds (the tag, a zero byte, then the
+    // evidence; the merge's claim copy puts the claim at byte 106).
+    let prefix = |tag: &[u8]| tag.len() + 1;
+    for (k, v) in [
+        ("AU_SIG1_AT", prefix(crate::econ::TAG_AUTHORITY_EVIDENCE) + AUTHORITY_SIG_AT[0]),
+        ("AU_SIG2_AT", prefix(crate::econ::TAG_AUTHORITY_EVIDENCE) + AUTHORITY_SIG_AT[1]),
+        ("SU_S2_AT", prefix(crate::econ::TAG_SUCCESSOR_EVIDENCE) + SUCCESSOR_SIG_AT),
+        ("SF_S2_AT", prefix(crate::econ::TAG_SUCCESSOR_EVIDENCE) + FAUCET_SUCCESSOR_SIG_AT),
+        ("RL_SIG_AT", prefix(crate::econ::TAG_RELEASE) + RELEASE_SIG_AT),
+        ("RL_ESIG_AT", prefix(crate::econ::TAG_RELEASE) + RELEASE_ENTRY_SIG_AT),
+        ("EF_S1_AT", 106 + CLAIM_SIG_AT),
+    ] {
+        p.insert(format!("{k}_PLACEHOLDER"), v.to_string());
+    }
     let rt = release_template();
     for ((at, n, _), name) in RELEASE_WINDOWS.into_iter().zip(["W1", "W2", "W3", "W4"]) {
         let fixed: Vec<(usize, u8)> = (0..n).filter_map(|i| rt[at + i].map(|b| (i, b))).collect();
@@ -936,7 +1013,22 @@ pub fn placeholders() -> BTreeMap<String, String> {
         p.insert(k.to_string(), v);
     }
     let [l0, l1] = cells(&crate::facts::empty());
-    let [k0, k1] = cells(&crate::reference::h(crate::facts::TAG_SPX, &[]));
+    let [k0, k1] = cells(&crate::reference::h(crate::credit_facts::TAG_SPX_SIGNED, &[]));
+    let [km0, km1] = cells(&crate::reference::h(crate::credit_facts::TAG_SPX_MESSAGE, &[]));
+    let len = crate::bundle_stream::OPERATION_BYTES as usize;
+    let (xnblk, xlast) = crate::spx::message_blocks(len);
+    for (k, v) in [
+        ("FX_MCELLS_PLACEHOLDER", len.div_ceil(16)),
+        ("FX_MBLK_PLACEHOLDER", len.div_ceil(64)),
+        ("FX_MLAST_PLACEHOLDER", len - 64 * (len.div_ceil(64) - 1)),
+        ("FX_XCELLS_PLACEHOLDER", 4 * xnblk),
+        ("FX_XNBLK_PLACEHOLDER", xnblk),
+        ("FX_XLAST_PLACEHOLDER", xlast),
+    ] {
+        p.insert(k.to_string(), v.to_string());
+    }
+    p.insert("FX_KMSG0_PLACEHOLDER".to_string(), crate::program::literal(km0));
+    p.insert("FX_KMSG1_PLACEHOLDER".to_string(), crate::program::literal(km1));
     let [a0, a1] = cells(&crate::reference::h(crate::facts::TAG_AUTHORITY, &[]));
     let [u0, u1] = cells(&crate::reference::h(crate::facts::TAG_SUCCESSOR, &[]));
     let [f0, f1] = cells(&crate::reference::h(crate::facts::TAG_FAUCET_SUCCESSOR, &[]));
@@ -1113,6 +1205,8 @@ pub fn witness(claim: &[u8], step: &Slot, step_digest: &D32, owed: &Owed, siblin
                     key_cells(&c.payer_delegated_key),
                     cells(&c.payer_delegation_sign_digest).to_vec(),
                     cells(&c.payer_transition_sign_digest).to_vec(),
+                    cells(&c.payer_delegation_sig).to_vec(),
+                    cells(&c.payer_transition_sig).to_vec(),
                 ]
                 .concat(),
             );
@@ -1140,9 +1234,15 @@ pub fn witness(claim: &[u8], step: &Slot, step_digest: &D32, owed: &Owed, siblin
             key_cells(&owed.delegated_key),
             cells(&owed.delegation_sign_digest).to_vec(),
             cells(&owed.transition_sign_digest).to_vec(),
+            cells(&owed.delegation_sig).to_vec(),
+            cells(&owed.transition_sig).to_vec(),
         ]
         .concat(),
     );
+    s.push("ef_s2_sig", cells(&owed.successor_sig).to_vec());
+    if let Some(f) = &owed.faucet {
+        s.push("ef_release_sigs", [cells(&f.release_sig), cells(&f.entry_sig)].concat());
+    }
     let inherit = match crate::econ::claim(claim) {
         Ok((decoded, _)) => inherits(step, owed, &decoded),
         Err(_) => false,

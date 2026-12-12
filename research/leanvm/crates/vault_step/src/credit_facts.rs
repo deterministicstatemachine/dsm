@@ -55,6 +55,11 @@ pub fn spx_signed(pk: &[u8; PK_BYTES], m: &D32, sig: &D32) -> D32 {
     b3(&[&h(TAG_SPX_SIGNED, &[]), pk, m, sig])
 }
 
+/// The fact of `pk`'s signature `sig` over the whole message `m`: [`spx_message`] over its BLAKE3 and its bytes' digest.
+pub fn spx_whole(pk: &[u8; PK_BYTES], m: &[u8], sig: &[u8]) -> D32 {
+    spx_message(pk, blake3::hash(m).as_bytes(), &signature_digest(sig))
+}
+
 /// `pk`'s signature whose bytes hash to `sig` verifies over the whole message whose BLAKE3 is `message`.
 pub fn spx_message(pk: &[u8; PK_BYTES], message: &D32, sig: &D32) -> D32 {
     b3(&[&h(TAG_SPX_MESSAGE, &[]), pk, message, sig])
