@@ -134,8 +134,9 @@ fn level(key: &D32, adrs: &Adrs, node: &D32, sibling: &D32, node_is_right: bool)
     (kids, thash(key, adrs, &[&kids.0, &kids.1]))
 }
 
-/// FIPS 205 Algorithm 20 over a 32-byte message, keeping its nodes. `sig` is `SIG_BYTES` long.
-pub fn walk(pk: &[u8; PK_BYTES], m: &D32, sig: &[u8]) -> Walk {
+/// FIPS 205 Algorithm 20, keeping its nodes. `sig` is `SIG_BYTES` long. The program signs 32-byte messages; the
+/// reference takes any length, as `H_msg` does (a transfer request is signed over its operation bytes).
+pub fn walk(pk: &[u8; PK_BYTES], m: &[u8], sig: &[u8]) -> Walk {
     assert_eq!(sig.len(), SIG_BYTES, "an SPX256f signature");
     let key = blake3::derive_key(CONTEXT_THASH, &pk[..N]);
     let r = d32(&sig[..N]);
@@ -218,7 +219,7 @@ pub fn walk(pk: &[u8; PK_BYTES], m: &D32, sig: &[u8]) -> Walk {
 }
 
 /// Whether `sig` is `pk`'s signature of the 32-byte message `m`. A signature of another length is none.
-pub fn verifies(pk: &[u8; PK_BYTES], m: &D32, sig: &[u8]) -> bool {
+pub fn verifies(pk: &[u8; PK_BYTES], m: &[u8], sig: &[u8]) -> bool {
     sig.len() == SIG_BYTES && walk(pk, m, sig).roots[D - 1][..] == pk[N..]
 }
 

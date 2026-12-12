@@ -561,6 +561,52 @@ async fn a_credit_vector_is_what_cores_check_of_the_credit_reads() {
     assert_eq!(witness.credit_sources.len(), 1, "one source");
     assert_eq!(&witness.post_economic_root, &b_root_1, "the root B admitted");
 
+    // The EK steps the acceptance bundle names as each side's predecessor,
+    // and every step before them back to the relationship's first (its prior
+    // absent). The verifier above is a party and held them, so the check read
+    // none; a proof that carries no relationship record needs them all, each
+    // once, forward from the AK.
+    let mut recorded = recorded;
+    {
+        use prost::Message;
+        let bundle_tag = dsm::common::domain_tags::TAG_DSM_PEER_TRANSFER_ACCEPTANCE;
+        let bundle = recorded
+            .iter()
+            .find(|(ns, _, _)| ns.source_bytes() == bundle_tag.source_bytes())
+            .map(|(_, _, bytes)| bytes.clone())
+            .expect("the check read the acceptance bundle");
+        let bundle = dsm::types::proto::PeerTransferAcceptanceEvidenceV1::decode(bundle.as_slice())
+            .expect("the bundle decodes");
+        let set = crate::sdk::storage_set::canonical_set(crate::economic_fixtures::NETWORK)
+            .expect("canonical set");
+        for prior in [bundle.a_prior_step_addr, bundle.b_prior_step_addr] {
+            let mut cursor: Option<[u8; 32]> = prior.map(|p| {
+                p.as_slice().try_into().expect("a prior step address is 32 bytes")
+            });
+            while let Some(addr) = cursor {
+                let bytes = crate::sdk::storage_io::fetch_immutable(
+                    &set,
+                    dsm::common::domain_tags::TAG_DSM_EK_CERT_STEP,
+                    &addr,
+                )
+                .await
+                .expect("the EK step fetch")
+                .expect("a member holds the EK step");
+                assert_eq!(
+                    dsm::economic::peer_acceptance::ek_cert_step_addr(&bytes),
+                    addr,
+                    "the step's bytes hash to its address"
+                );
+                let step = dsm::types::proto::EkCertStepV1::decode(bytes.as_slice())
+                    .expect("the EK step decodes");
+                cursor = step.prior_step_addr.as_ref().map(|p| {
+                    p.as_slice().try_into().expect("a prior step address is 32 bytes")
+                });
+                recorded.push((dsm::common::domain_tags::TAG_DSM_EK_CERT_STEP, addr, bytes));
+            }
+        }
+    }
+
     let mut out = Vec::new();
     let mut put = |name: &str, bytes: &[u8]| {
         out.push(u8::try_from(name.len()).expect("a short name"));

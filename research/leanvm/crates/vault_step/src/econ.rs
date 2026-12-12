@@ -1739,10 +1739,10 @@ pub fn credit_write_set(w: &CreditWitness, genesis: &D32, device: &D32, policy_c
     Ok(CreditWriteSet { source: w.source.clone(), source_id, policy_commit: *policy_commit, amount })
 }
 
-/// The successor evidence's C, `relationship_chain_tip_v2` over its own fields (`CommitmentMismatch` otherwise): what
-/// a credit's operation id and the acceptance's B side are bound to. The operation it carries is the acceptance
-/// evidence's to compare, not read here.
-pub fn successor_commitment(evidence: &[u8]) -> Checked<D32> {
+/// The successor evidence's embedded parent and C, `relationship_chain_tip_v2` over its own fields
+/// (`CommitmentMismatch` otherwise): what a credit's operation id and the acceptance's B side are bound to. The
+/// operation it carries is the acceptance evidence's to compare, not read here.
+pub fn successor_pair(evidence: &[u8]) -> Checked<(D32, D32)> {
     const WHAT: &str = "the successor evidence does not decode";
     let fields = proto_fields(evidence, &[], WHAT)?;
     known(&fields, 8, WHAT)?;
@@ -1766,5 +1766,10 @@ pub fn successor_commitment(evidence: &[u8]) -> Checked<D32> {
         None => tip.update(&[0]),
     };
     require(*tip.finalize().as_bytes() == c_dsm_plus, "CommitmentMismatch")?;
-    Ok(c_dsm_plus)
+    Ok((embedded_parent, c_dsm_plus))
+}
+
+/// The successor's `C_dsm+`, checked as [`successor_pair`] checks it.
+pub fn successor_commitment(evidence: &[u8]) -> Checked<D32> {
+    successor_pair(evidence).map(|(_, c)| c)
 }
