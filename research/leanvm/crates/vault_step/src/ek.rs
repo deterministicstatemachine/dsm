@@ -45,6 +45,8 @@ fn varint(bytes: &[u8], what: &'static str) -> Checked<(u64, usize)> {
     loop {
         let byte = *bytes.get(read).ok_or(Refused(what))?;
         require(read < 10, what)?;
+        // prost's decode_varint: the tenth byte carries bit 63 only.
+        require(read < 9 || byte < 0x02, what)?;
         value |= u64::from(byte & 0x7F) << (7 * read);
         read += 1;
         if byte & 0x80 == 0 {
