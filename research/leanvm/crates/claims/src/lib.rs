@@ -110,6 +110,10 @@ pub struct EconomicStatement {
     /// the root with this position's leaf written. A receiver that kept an earlier head checks it is an ancestor of
     /// this one against it, without walking the positions between.
     pub history: [u8; 32],
+    /// The register's authenticated EK keys (`vault_step::ek::KeyTree`'s commitment): each key bound to its signer,
+    /// relationship and certifying step, taken in once from an authenticated predecessor or the signer's AK. In a
+    /// step, the keys after it (its parent carry's, with a credit's two new steps appended); a carry keeps its step's.
+    pub keys: [u8; 32],
 }
 
 /// A step, its claim not yet registered, or a carry, the step with the claim registered for it; or facts, a list of verified facts a carry
@@ -283,10 +287,10 @@ impl VaultChain {
 
 impl EconomicStatement {
     /// The byte length of [`Self::to_bytes`].
-    pub const BYTES: usize = 1 + 17 * 32 + 8;
+    pub const BYTES: usize = 1 + 18 * 32 + 8;
 
     /// The digests, in the statement's order.
-    pub fn digests(&self) -> [&[u8; 32]; 17] {
+    pub fn digests(&self) -> [&[u8; 32]; 18] {
         [
             &self.network,
             &self.genesis,
@@ -305,10 +309,11 @@ impl EconomicStatement {
             &self.claim,
             &self.owed,
             &self.history,
+            &self.keys,
         ]
     }
 
-    /// The kind's mark, the seventeen digests in [`Self::digests`]' order, then the position (`u64`, little-endian).
+    /// The kind's mark, the eighteen digests in [`Self::digests`]' order, then the position (`u64`, little-endian).
     pub fn to_bytes(&self) -> [u8; Self::BYTES] {
         let mut out = Vec::with_capacity(Self::BYTES);
         out.push(self.kind.mark());
@@ -341,7 +346,8 @@ impl EconomicStatement {
             claim: d32(14),
             owed: d32(15),
             history: d32(16),
-            position: u64::from_le_bytes(bytes[1 + 17 * 32..].try_into().expect("8 bytes")),
+            keys: d32(17),
+            position: u64::from_le_bytes(bytes[1 + 18 * 32..].try_into().expect("8 bytes")),
         })
     }
 }
@@ -408,13 +414,14 @@ mod tests {
             &mut chain.claim,
             &mut chain.owed,
             &mut chain.history,
+            &mut chain.keys,
         ] {
             *field = [fill; 32];
             fill += 1;
         }
         let bytes = chain.to_bytes();
         assert_eq!(bytes[0], 3);
-        assert_eq!(bytes[1 + 17 * 32..], [8, 7, 6, 5, 4, 3, 2, 1]);
+        assert_eq!(bytes[1 + 18 * 32..], [8, 7, 6, 5, 4, 3, 2, 1]);
         assert_eq!(bytes[1 + 13 * 32..1 + 14 * 32], [14; 32]);
         assert_eq!(EconomicStatement::from_bytes(&bytes), Some(chain));
         // A mark that is no kind's is no statement.

@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 pub const SOURCE: &str = include_str!("../../../guests/econ_final.py");
 const TAG_DEVID: &[u8] = b"DSM/devid";
 /// The cells of an economic statement (the node's slot): the mark, the position, seventeen digests of two cells.
-pub const SLOT_CELLS: usize = 36;
+pub const SLOT_CELLS: usize = 38;
 pub type Slot = [F128; SLOT_CELLS];
 /// The claim's length the program is written for: a single-root claim with a SPHINCS+-256f signature.
 pub const CLAIM_BYTES: usize = 50_137;
@@ -75,8 +75,8 @@ pub fn parts() -> (String, String) {
     (consts, format!("{functions}{defs}"))
 }
 
-/// A statement's slot from its mark, position and sixteen digests (the node's `EconomicStatement`).
-pub fn slot_of(mark: u8, position: u64, digests: [&D32; 17]) -> Slot {
+/// A statement's slot from its mark, position and eighteen digests (the node's `EconomicStatement`).
+pub fn slot_of(mark: u8, position: u64, digests: [&D32; 18]) -> Slot {
     slot(mark, position, &digests.map(|d| *d))
 }
 
@@ -855,10 +855,10 @@ pub fn position_cell(position: u64) -> F128 {
     })
 }
 
-/// A slot's cells: the mark, the position, then the seventeen digests in the node's order (network, genesis, device,
+/// A slot's cells: the mark, the position, then the eighteen digests in the node's order (network, genesis, device,
 /// root before, root, claim before, proof before, operation, witness, anchors, manifest, authority, parent, proof,
-/// claim, owed, history).
-pub fn slot(mark: u8, position: u64, digests: &[D32; 17]) -> Slot {
+/// claim, owed, history, keys).
+pub fn slot(mark: u8, position: u64, digests: &[D32; 18]) -> Slot {
     let mut out = [F128::new(0, 0); SLOT_CELLS];
     out[0] = F128::from(u128::from(mark));
     out[1] = position_cell(position);
@@ -915,7 +915,7 @@ pub fn carry(step: &Slot, step_digest: &D32, owed: &Owed, claim: &Claim, sibling
     out
 }
 
-/// The standalone program's statement: BLAKE3 of the carry's 36 cells.
+/// The standalone program's statement: BLAKE3 of the carry's 38 cells.
 pub fn statement(carry: &Slot) -> [F128; 2] {
     let bytes: Vec<u8> = carry.iter().flat_map(|c| cell_bytes(*c)).collect();
     cells(blake3::hash(&bytes).as_bytes())

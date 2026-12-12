@@ -37,6 +37,9 @@ ES_W_MID = ES_W_MID_PLACEHOLDER
 ES_XINV = ES_XINV_PLACEHOLDER
 # The economic register's activation root, the empty tree's, as a byte list.
 ES_EMPTY_ROOT = ES_EMPTY_ROOT_PLACEHOLDER
+# The empty EK key tree's commitment (vault_step::ek::KeyTree), two cells.
+EK_EMPTY0 = EK_EMPTY0_PLACEHOLDER
+EK_EMPTY1 = EK_EMPTY1_PLACEHOLDER
 # The native token's policy and its commitment, as byte lists.
 ES_POLICY = ES_POLICY_PLACEHOLDER
 ES_COMMIT = ES_COMMIT_PLACEHOLDER
@@ -652,6 +655,9 @@ def es_debit(out):
     out[GEN ** 22] = c0[0]
     out[GEN ** 23] = c0[1]
     out[GEN ** 24] = act
+    ek = es_keys(out)
+    out[GEN ** 27] = ek[0]
+    out[GEN ** 28] = ek[1]
     return
 
 
@@ -919,6 +925,9 @@ def es_faucet(out):
     out[GEN ** 22] = c0[0]
     out[GEN ** 23] = c0[1]
     out[GEN ** 24] = 1
+    ek = es_keys(out)
+    out[GEN ** 27] = ek[0]
+    out[GEN ** 28] = ek[1]
     return
 
 
@@ -1541,7 +1550,20 @@ def es_credit(out):
     out[GEN ** 22] = c0[0]
     out[GEN ** 23] = c0[1]
     out[GEN ** 24] = act
+    ek = es_keys(out)
+    out[GEN ** 27] = ek[0]
+    out[GEN ** 28] = ek[1]
     return
+
+
+def es_keys(out):
+    # The register's EK keys before the step, hinted, in cells 25-26 of `out`: the node holds them to its parent
+    # carry's (or the empty tree's at the first step). The keys after the step are cells 27-28.
+    ek = StackBuf(2)
+    hint_witness(ek, "es_keys")
+    out[GEN ** 25] = ek[0]
+    out[GEN ** 26] = ek[1]
+    return ek
 
 
 def es_step(out):
@@ -1566,7 +1588,7 @@ def es_step(out):
 
 def main():
     # The standalone step: its BLAKE3 statement digest is the public input.
-    out = HeapBuf(25)
+    out = HeapBuf(29)
     es_step(out)
     public = GEN ** 0
     public[1] = out[GEN ** 10]

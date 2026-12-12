@@ -589,6 +589,9 @@ def ef_carry(tab, step, sd0, sd1, carry):
     h0, h1 = hx_fixed(he, step[GEN ** 34], step[GEN ** 35])
     carry[GEN ** 34] = h0
     carry[GEN ** 35] = h1
+    # ---- the EK keys: the step's.
+    carry[GEN ** 36] = step[GEN ** 36]
+    carry[GEN ** 37] = step[GEN ** 37]
     return
 
 
@@ -1582,7 +1585,7 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
     own[GEN ** 1] = 0
     own[GEN ** 2] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 8)]
     own[GEN ** 3] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 9)]
-    for i in unroll(4, 36):
+    for i in unroll(4, 38):
         own[GEN ** i] = 0
     return
 
@@ -1606,19 +1609,23 @@ def fx_discharge(cv, ncg, own, stride: Const, off: Const):
     own[GEN ** 33] = 0
     own[GEN ** 34] = car[GEN ** 34]
     own[GEN ** 35] = car[GEN ** 35]
+    own[GEN ** 36] = car[GEN ** 36]
+    own[GEN ** 37] = car[GEN ** 37]
     return
 
 
 def main():
-    # The carry alone, its step's statement and digest given: published, BLAKE3 of the carry's 36 cells.
-    step = HeapBuf(36)
-    carry = HeapBuf(36)
-    hint_witness(step[0:36], "ef_step")
+    # The carry alone, its step's statement and digest given: published, BLAKE3 of the carry's 38 cells.
+    step = HeapBuf(38)
+    carry = HeapBuf(40)
+    hint_witness(step[0:38], "ef_step")
     sd = StackBuf(2)
     hint_witness(sd, "ef_step_digest")
     tab = fo_table()
     ef_carry(tab, step, sd[0], sd[1], carry)
-    o = ef_chunk(carry, 0, GEN ** 9, 64, 10)
+    carry[GEN ** 38] = 0
+    carry[GEN ** 39] = 0
+    o = ef_chunk(carry, 0, GEN ** 10, 32, 10)
     pub = GEN ** 0
     pub[1] = o[0]
     pub[GEN] = o[1]

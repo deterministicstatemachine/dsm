@@ -46,7 +46,7 @@ fn second_source(first: &str) -> String {
         ("\ndef main():".to_string(), format!("{econ_defs}\n{merge_defs}\n\ndef main():")),
         (
             "    vs_outs = HeapBuf(VS_ALL)\n".to_string(),
-            "    vs_outs = HeapBuf(VS_ALL)\n    ec_out = HeapBuf(25)\n".to_string(),
+            "    vs_outs = HeapBuf(VS_ALL)\n    ec_out = HeapBuf(29)\n".to_string(),
         ),
         (
             "    own_0, own_1 = statement_digest(".to_string(),
@@ -74,7 +74,8 @@ fn second_source(first: &str) -> String {
 /// digest after the mark and the position: 2 network, 4 genesis, 6 device, 8 root before, 10 root, 12 claim before,
 /// 14 proof before, 16 operation, 18 witness, 20 (a step: its parent's authority fact; a carry: zero), 22 manifest, 24 authority, 26 parent, 28 proof, 30 claim,
 /// 32 owed, 34 history (a step: its parent carry's history root, the empty tree's at the first step; a carry: the
-/// root after its own position's leaf is written).
+/// root after its own position's leaf is written), 36 keys (a step: the EK key tree after it, its parent carry's (the
+/// empty tree's at the first step) with a credit's new steps appended; a carry: its step's).
 ///
 /// A slot with a merge holds a **carry** (kind 3): the node verified a child stated as a step, and the registered
 /// claim names that step's fields (`ef_carry`). It takes no storage evidence: which claim DSM accepted is the
@@ -122,6 +123,8 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
                 own_econ[GEN ** i] = 0
             own_econ[GEN ** 32] = ec_out[GEN ** 10]
             own_econ[GEN ** 33] = ec_out[GEN ** 11]
+            own_econ[GEN ** 36] = ec_out[GEN ** 27]
+            own_econ[GEN ** 37] = ec_out[GEN ** 28]
             ec_act = ec_out[GEN ** 24]
             if ec_act == 1:
                 own_econ[GEN ** 12] = 0
@@ -134,6 +137,8 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
                 own_econ[GEN ** 27] = ec_out[GEN ** 23]
                 own_econ[GEN ** 34] = HX_EMPTY[2 * HX_DEPTH]
                 own_econ[GEN ** 35] = HX_EMPTY[2 * HX_DEPTH + 1]
+                assert ec_out[GEN ** 25] == EK_EMPTY0
+                assert ec_out[GEN ** 26] == EK_EMPTY1
             else:
                 ec_xc = hint_witness("ec_extends")
                 assert n_children_g != 1
@@ -158,6 +163,8 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
                 own_econ[GEN ** 27] = child_pi[ec_pi * GEN]
                 own_econ[GEN ** 34] = ec_prev[GEN ** 34]
                 own_econ[GEN ** 35] = ec_prev[GEN ** 35]
+                assert ec_prev[GEN ** 36] == ec_out[GEN ** 25]
+                assert ec_prev[GEN ** 37] == ec_out[GEN ** 26]
         else:
             if ec_facts == 1:
                 fx_facts(child_vaults, n_children_g, own_econ, VS_ALL, EC_OFF)

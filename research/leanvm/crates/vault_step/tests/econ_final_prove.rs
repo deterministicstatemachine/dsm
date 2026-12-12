@@ -69,7 +69,7 @@ fn step_at(q: &str) -> (Slot, Owed) {
     let step = debit_step(&steps[i]).expect("Core's step");
     let (prev, root_prev) = (steps[i].position_prev, steps[i].root_prev);
     let parent = |what: &str| h(b"test/parent-carry", &[what.as_bytes(), q.as_bytes()]);
-    let digests: [D32; 17] = [
+    let digests: [D32; 18] = [
         step.claim.storage_set_id,
         step.claim.genesis,
         step.claim.device,
@@ -87,6 +87,7 @@ fn step_at(q: &str) -> (Slot, Owed) {
         [0; 32],
         debit_statement(&step, prev, &root_prev),
         history_at(q).root(),
+        parent("keys"),
     ];
     (slot(2, prev + 1, &digests), Owed::of(&step))
 }

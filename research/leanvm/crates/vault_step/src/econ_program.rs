@@ -84,6 +84,8 @@ pub fn econ_placeholders() -> BTreeMap<String, String> {
         ("ES_TAG_STATEMENT_PLACEHOLDER", byte_list(TAG_DEBIT_STATEMENT)),
         ("ES_TAG_ACTIVATION_PLACEHOLDER", byte_list(TAG_ACTIVATION)),
         ("ES_EMPTY_ROOT_PLACEHOLDER", byte_list(&crate::econ::empty_root())),
+        ("EK_EMPTY0_PLACEHOLDER", literal(cells(&crate::ek::KeyTree::default().commitment())[0])),
+        ("EK_EMPTY1_PLACEHOLDER", literal(cells(&crate::ek::KeyTree::default().commitment())[1])),
         ("ES_POLICY_PLACEHOLDER", byte_list(&ERA_POLICY)),
         ("ES_TAG_OPID_PLACEHOLDER", byte_list(TAG_OPERATION_ID)),
         (
@@ -185,6 +187,12 @@ pub fn debit_statement(step: &DebitStep<'_>, position_prev: u64, root_prev: &D32
 
 pub type Witness = Vec<(String, Vec<Vec<F128>>)>;
 
+/// The `es_keys` hint of a register with no EK keys taken in (the first step's). The node replaces it with its
+/// parent carry's keys.
+pub fn no_keys() -> Vec<F128> {
+    cells(&crate::ek::KeyTree::default().commitment()).to_vec()
+}
+
 /// A step's hint streams, in the order the program pops them, and its public input. The network A46 names is the
 /// register's storage set, the one the claim names; a step from position 0 is the first, from the activation root.
 pub fn econ_hints(step: &DebitStep<'_>, position_prev: u64, root_prev: &D32) -> (Witness, [F128; 2]) {
@@ -195,6 +203,7 @@ pub fn econ_hints(step: &DebitStep<'_>, position_prev: u64, root_prev: &D32) -> 
     let mut put = |name: &'static str, v: Vec<F128>| streams.entry(name).or_default().push(v);
     put("es_credit", vec![F128::from(0u128)]);
     put("es_kind", vec![F128::from(0u128)]);
+    put("es_keys", no_keys());
     for value in [
         &step.claim.genesis,
         &step.claim.device,
@@ -256,6 +265,7 @@ pub fn faucet_hints(step: &FaucetStep<'_>) -> (Witness, [F128; 2]) {
     let mut put = |name: &'static str, v: Vec<F128>| streams.entry(name).or_default().push(v);
     put("es_credit", vec![F128::from(0u128)]);
     put("es_kind", vec![F128::from(1u128)]);
+    put("es_keys", no_keys());
     for value in [
         &step.claim.genesis,
         &step.claim.device,
@@ -346,6 +356,7 @@ pub fn credit_hints(c: &CreditInputs<'_>) -> (Witness, [F128; 2]) {
     let mut streams: BTreeMap<&str, Vec<Vec<F128>>> = BTreeMap::new();
     let mut put = |name: &'static str, v: Vec<F128>| streams.entry(name).or_default().push(v);
     put("es_credit", vec![F128::from(1u128)]);
+    put("es_keys", no_keys());
     let src = &w.source;
     for value in [
         &c.genesis,

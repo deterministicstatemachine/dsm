@@ -89,9 +89,9 @@ pub(super) fn vault_cells(vaults: &[claims::VaultChain]) -> Vec<F128> {
 
 /// Research build: the economic statement's cells in the second program's statement header, after the vault slots;
 /// zeros for none. The kind's mark (2 a step, 3 a carry; a vault chain's is 1), the position (one cell,
-/// `vault_step.py`'s `int_limb` of its digits), then two cells each (a value's little-endian limbs) for the seventeen
+/// `vault_step.py`'s `int_limb` of its digits), then two cells each (a value's little-endian limbs) for the eighteen
 /// digests in [`claims::EconomicStatement::digests`]' order.
-pub(super) const ECON_CELLS: usize = 2 + 17 * 2;
+pub(super) const ECON_CELLS: usize = 2 + 18 * 2;
 
 fn econ_cells(e: &EconomicStatement) -> Vec<F128> {
     use vault_step::program::cells;

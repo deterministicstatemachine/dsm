@@ -797,6 +797,9 @@ fn aggregate_node<P: Prover>(
             EconomicStepKind::Credit(c) => (vault_step::econ_program::credit_hints(c).0, vault_step::econ_program::credit_statement(c)),
         };
         for (name, entries) in streams {
+            if name == "es_keys" {
+                continue;
+            }
             for entry in entries {
                 hints.push(&name, entry);
             }
@@ -820,18 +823,21 @@ fn aggregate_node<P: Prover>(
         // A step names its parent carry's authority fact in cell 20 (zero in a carry): the merge owes the
         // authority's facts again only when the step's differs.
         // And its parent's history root: at the first step, the empty tree's.
-        let (claim_prev, proof_prev, anchors, parent_digest, history) = match parent {
-            None => ([0; 32], c0, [0; 32], c0, vault_step::history::empty(vault_step::history::DEPTH)),
+        // And its EK keys: at the first step, the empty tree's.
+        let no_keys = vault_step::ek::KeyTree::default().commitment();
+        let (claim_prev, proof_prev, anchors, parent_digest, history, keys) = match parent {
+            None => ([0; 32], c0, [0; 32], c0, vault_step::history::empty(vault_step::history::DEPTH), no_keys),
             Some(None) => {
                 // No carry to extend: the program is told the first child, which is none, and refuses the run.
                 hints.push("ec_extends", vec![count(0)]);
-                ([0; 32], [0; 32], [0; 32], [0; 32], [0; 32])
+                ([0; 32], [0; 32], [0; 32], [0; 32], [0; 32], no_keys)
             }
             Some(Some((child, carry, commitment))) => {
                 hints.push("ec_extends", vec![count(child)]);
-                (carry.claim, carry.proof, carry.authority, commitment, carry.history)
+                (carry.claim, carry.proof, carry.authority, commitment, carry.history, carry.keys)
             }
         };
+        hints.push("es_keys", vault_step::program::cells(&keys).to_vec());
         economic = Some(EconomicStatement {
             kind: EconomicKind::Step,
             network,
@@ -852,6 +858,7 @@ fn aggregate_node<P: Prover>(
             claim: [0; 32],
             owed: statement,
             history,
+            keys,
         });
     }
 
