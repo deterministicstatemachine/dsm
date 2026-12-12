@@ -768,9 +768,10 @@ fn aggregate_node<P: Prover>(
         }
         hints.push("fx_succ_on", vec![bit(facts.successor.is_some())]);
         if let Some((evidence, key, signed)) = &facts.successor {
-            if evidence.len() != vault_step::econ_final_program::SUCCESSOR_BYTES {
+            let Some(tail) = vault_step::econ_final_program::successor_tail(evidence) else {
                 return Err(AggregateError::InvalidInput("successor evidence of another layout than the program's"));
-            }
+            };
+            hints.push("fx_succ_tail", vec![bit(tail != 0)]);
             for (name, entries) in vault_step::econ_final_program::successor_hints(evidence, key, signed) {
                 for entry in entries {
                     hints.push(&name, entry);

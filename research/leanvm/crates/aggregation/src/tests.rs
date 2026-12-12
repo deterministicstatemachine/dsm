@@ -1754,6 +1754,67 @@ fn a_successor_leaf_proves_cores_evidence() {
     changed("an operation that is not a transfer", 106);
 }
 
+const ONLINE_CHECKED_VECTOR: &[u8] = include_bytes!(
+    "../../../../../dsm_client/deterministic_state_machine/dsm/tests/vectors/economic_debit_online_checked.bin"
+);
+
+/// Research build: a facts node opens Core's successor evidence for a transfer declaring the `OnlineChecked`
+/// authority policy (100,177 bytes: the operation's 74-byte tail after its signature) and states the fact Core's
+/// step owes: the cleared digest keeps the tail, as Core's does. A tail Core does not take as a debit (mode
+/// `OfflineBearerRequired`, another tag, another length) does not prove, nor does another policy id: the chain tip
+/// over the changed operation is no longer the C the evidence carries.
+#[test]
+fn a_successor_leaf_proves_an_online_checked_transfer() {
+    StableProver::init();
+    let f = vault_step::econ::vector_fields(ONLINE_CHECKED_VECTOR).expect("the vector");
+    let d32 = |name: &str| -> [u8; 32] { f[name].try_into().expect("32 bytes") };
+    let inputs = vault_step::econ::StepInputs {
+        network: f["network"],
+        storage_set_id: d32("storage_set_id"),
+        genesis: d32("genesis"),
+        device: d32("device"),
+        position_prev: u64::from_be_bytes(f["position_prev"].try_into().expect("8 bytes")),
+        root_prev: d32("root_prev"),
+        claim: f["claim"],
+        manifest: f["manifest"],
+        witness: f["witness"],
+        successor: f["successor"],
+        authority: f["authority"],
+    };
+    let debit = vault_step::econ::debit_step(&inputs).expect("Core's step at 2");
+    let evidence = f["successor"].to_vec();
+    assert_eq!(evidence.len(), vault_step::econ_final_program::SUCCESSOR_BYTES + 74);
+    let (key, signed) = (debit.owed[3].key, debit.owed[3].message);
+    let fact = vault_step::econ_final_program::successor_fact_of(&evidence, &inputs.genesis, &inputs.device, &key)
+        .expect("Core accepts it");
+    assert_eq!(fact, vault_step::econ_final_program::successor_fact_unchecked(&evidence, &key, &signed));
+    let node = |evidence: Vec<u8>| {
+        let t = std::time::Instant::now();
+        let facts = EconomicFacts { kids: vec![], authority: None, successor: Some((evidence, key, signed)), faucet_successor: None, release: None, source: None, acceptance: None };
+        let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts));
+        if let Ok((_, _, stats)) = &out {
+            eprintln!("SUCCESSOR leaf (OnlineChecked): {} ms, cycles={}, rows={:?}", t.elapsed().as_millis(), stats.cycles, stats.table_heights);
+        }
+        out.map(|(claims, proof, _)| (claims, proof))
+    };
+    let (claims, proof) = node(evidence.clone()).expect("Core's evidence");
+    assert_eq!(claims.economic.map(|e| e.network), Some(vault_step::facts::list(&[fact])));
+    assert!(proof.verify_economic(&claims), "the successor leaf verifies");
+    let tail_at = 106 + 50_069;
+    let changed = |what: &str, at: usize, to: u8| {
+        let mut e = evidence.clone();
+        e[at] = to;
+        assert_ne!(e, evidence);
+        assert_eq!(node(e).err(), Some(AggregateError::ProvingFailed), "{what}");
+    };
+    changed("the mode OfflineBearerRequired", tail_at + 1, 1);
+    changed("another tag", tail_at, 2);
+    changed("another policy id length", tail_at + 2, 31);
+    changed("a changed byte of the device's signature", vault_step::econ_final_program::SUCCESSOR_SIG_AT + 74 + 9, evidence[vault_step::econ_final_program::SUCCESSOR_SIG_AT + 74 + 9] ^ 1);
+    changed("another policy id", tail_at + 6, evidence[tail_at + 6] ^ 1);
+    changed("another anchor set id", tail_at + 40 + 3, evidence[tail_at + 40 + 3] ^ 1);
+}
+
 /// Research build: a facts node opens Core's faucet successor evidence (position 1, 50,077 bytes) and states its
 /// fact: the address, the chain tip equal to its C and the operation digest, each hashed once from the one copy of
 /// its bytes, and the generation. Changed where Core reads it, it does not prove.

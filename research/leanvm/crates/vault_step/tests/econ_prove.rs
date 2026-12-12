@@ -118,7 +118,7 @@ fn the_leaf_is_removed_exactly_when_the_balance_reaches_zero() {
     step.witness.after = 0;
     let t = &step.successor;
     step.successor.cleared_operation_digest =
-        cleared_transfer_digest(&t.to_device, &t.to_genesis, t.amount, t.locked, &t.terms_commitment);
+        cleared_transfer_digest(&t.to_device, &t.to_genesis, t.amount, t.locked, &t.terms_commitment, t.authority_policy.as_ref());
     let t = &step.successor;
     step.successor.operation_digest = transfer_digest(
         &t.to_device,
@@ -127,6 +127,7 @@ fn the_leaf_is_removed_exactly_when_the_balance_reaches_zero() {
         t.locked,
         &t.terms_commitment,
         &t.operation_signature,
+        t.authority_policy.as_ref(),
     );
     // What the device's key signs hashes the operation digest.
     step.successor.sign_digest = substrate_sign_digest(

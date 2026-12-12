@@ -425,6 +425,29 @@ pub struct Successor {
     pub addr: D32,
     /// The operation's own signature, which the operation digest hashes.
     pub operation_signature: Vec<u8>,
+    /// The `OnlineChecked` authority policy the transfer declares, if any: its policy id and anchor set id.
+    pub authority_policy: Option<(D32, D32)>,
+}
+
+/// `AUTHORITY_POLICY_TAG_V1` and `AuthorityMode::OnlineChecked`'s tag (`types/operations.rs`).
+pub const AUTHORITY_POLICY_TAG_V1: u8 = 1;
+pub const AUTHORITY_MODE_ONLINE_CHECKED: u8 = 0;
+/// The tail an authority policy appends after a transfer's signature: its tag, its mode, its two 32-byte ids.
+pub const AUTHORITY_TAIL_BYTES: usize = 74;
+
+/// `AuthorityPolicy::append_canonical` of an `OnlineChecked` policy, empty when none is declared.
+pub fn authority_tail(policy: Option<&(D32, D32)>) -> Vec<u8> {
+    match policy {
+        None => Vec::new(),
+        Some((id, anchors)) => {
+            let mut out = vec![AUTHORITY_POLICY_TAG_V1, AUTHORITY_MODE_ONLINE_CHECKED];
+            for v in [id, anchors] {
+                out.extend(32u32.to_le_bytes());
+                out.extend(v);
+            }
+            out
+        }
+    }
 }
 
 /// The length of the operation's own signature the step program hashes: one SPHINCS+-256f signature.
@@ -436,15 +459,17 @@ pub fn substrate_sign_digest(genesis: &D32, device: &D32, c_dsm_plus: &D32, oper
 }
 
 /// The digest of a transfer of the native token with its signature empty, from its fields: `Operation::to_bytes` of
-/// `Transfer` with `authority_policy` None, under the operation digest's tag. The step program builds the same bytes.
+/// `Transfer` with the authority policy `policy` (none, or `OnlineChecked`), under the operation digest's tag. The
+/// step program builds the same bytes.
 pub fn cleared_transfer_digest(
     to_device: &D32,
     to_genesis: &D32,
     amount: u64,
     locked: u64,
     terms_commitment: &D32,
+    policy: Option<&(D32, D32)>,
 ) -> D32 {
-    transfer_digest(to_device, to_genesis, amount, locked, terms_commitment, &[])
+    transfer_digest(to_device, to_genesis, amount, locked, terms_commitment, &[], policy)
 }
 
 /// The digest of that transfer carrying `signature`: the operation digest the step program hashes in one pass.
@@ -455,6 +480,7 @@ pub fn transfer_digest(
     locked: u64,
     terms_commitment: &D32,
     signature: &[u8],
+    policy: Option<&(D32, D32)>,
 ) -> D32 {
     let commit = h(TAG_POLICY, &[&ERA_POLICY]);
     let mut op = vec![OP_TRANSFER];
@@ -470,12 +496,15 @@ pub fn transfer_digest(
         op.extend((field.len() as u32).to_le_bytes());
         op.extend(field);
     }
+    op.extend(authority_tail(policy));
     h(TAG_OPERATION_DIGEST, &[&op])
 }
 
 /// `verify_dsm_successor_evidence` over a transfer, without its signature check: the signature of `sign_digest` is
 /// returned as owed. The transfer is one `verify_operation_write_set` takes as a debit of the native token:
-/// `moved_token_policy` holds, the recipient is 32 bytes, and no authority policy is carried.
+/// `moved_token_policy` holds, the recipient is 32 bytes, and it carries no authority policy or `OnlineChecked`
+/// (Core's classifier: an online transfer with a debit write set; an `OfflineBearerRequired` one has no economic
+/// write set and is refused).
 pub fn successor<'a>(evidence: &'a [u8], genesis: &D32, device: &D32) -> Checked<(Successor, &'a [u8])> {
     const WHAT: &str = "the successor evidence does not decode";
     let fields = proto_fields(evidence, &[], WHAT)?;
@@ -519,10 +548,20 @@ pub fn successor<'a>(evidence: &'a [u8], genesis: &D32, device: &D32) -> Checked
         operation_signature.len() == OPERATION_SIGNATURE_LEN,
         "an operation signature of another length has no reference here",
     )?;
-    require(
-        c.bytes.is_empty(),
-        "a transfer with an authority policy has no reference here",
-    )?;
+    // `Operation::from_bytes`'s authority-policy tail: none, or tag 1, a mode, two 32-byte ids, and nothing after.
+    let authority_policy = if c.bytes.is_empty() {
+        None
+    } else {
+        require(c.u8()? == AUTHORITY_POLICY_TAG_V1, "unknown authority_policy tag")?;
+        let mode = c.u8()?;
+        require(mode <= 1, "bad authority_policy mode")?;
+        let id = d32(c.bytes_le()?, "authority_policy policy_id must be 32 bytes")?;
+        let anchors = d32(c.bytes_le()?, "authority_policy anchor_set_id must be 32 bytes")?;
+        require(c.bytes.is_empty(), "the operation does not decode as a transfer")?;
+        require(mode == AUTHORITY_MODE_ONLINE_CHECKED, "NoEconomicWriteSet")?;
+        Some((id, anchors))
+    };
+    let tail = authority_tail(authority_policy.as_ref());
     let half = |b: &[u8]| b.try_into().map(u64::from_le_bytes).map_err(|_| Refused(c.what));
     let (amount, locked) = (half(&amount[..8])?, half(&amount[8..])?);
 
@@ -541,9 +580,10 @@ pub fn successor<'a>(evidence: &'a [u8], genesis: &D32, device: &D32) -> Checked
     )?;
 
     let operation_digest = h(TAG_OPERATION_DIGEST, &[operation]);
-    let cleared_operation_digest = h(TAG_OPERATION_DIGEST, &[&operation[..cleared_len], &[0; 4]]);
+    let cleared_operation_digest = h(TAG_OPERATION_DIGEST, &[&operation[..cleared_len], &[0; 4], &tail]);
     require(
-        cleared_operation_digest == cleared_transfer_digest(&to_device, &to_genesis, amount, locked, &terms_commitment),
+        cleared_operation_digest
+            == cleared_transfer_digest(&to_device, &to_genesis, amount, locked, &terms_commitment, authority_policy.as_ref()),
         "the operation is not the transfer its fields encode",
     )?;
     require(
@@ -555,6 +595,7 @@ pub fn successor<'a>(evidence: &'a [u8], genesis: &D32, device: &D32) -> Checked
                 locked,
                 &terms_commitment,
                 operation_signature,
+                authority_policy.as_ref(),
             ),
         "the operation is not the transfer its fields encode",
     )?;
@@ -572,6 +613,7 @@ pub fn successor<'a>(evidence: &'a [u8], genesis: &D32, device: &D32) -> Checked
         sign_digest,
         addr: h(TAG_SUCCESSOR_EVIDENCE, &[evidence]),
         operation_signature: operation_signature.to_vec(),
+        authority_policy,
     };
     Ok((successor, signature))
 }

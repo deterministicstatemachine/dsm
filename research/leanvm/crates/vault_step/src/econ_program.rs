@@ -239,6 +239,11 @@ pub fn econ_hints(step: &DebitStep<'_>, position_prev: u64, root_prev: &D32) -> 
     put("es_gone", vec![bit(w.after == 0)]);
     put("es_side", vec![bit(s.to_device[..16] != step.claim.device[..16])]);
     put("es_act", vec![bit(position_prev == 0)]);
+    put("es_pol", vec![bit(s.authority_policy.is_some())]);
+    if let Some((id, anchors)) = &s.authority_policy {
+        put("es_value", cells(id).to_vec());
+        put("es_value", cells(anchors).to_vec());
+    }
     put("es_path", w.siblings.iter().flat_map(cells).collect());
     let witness = streams.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
     (witness, cells(&debit_statement(step, position_prev, root_prev)))

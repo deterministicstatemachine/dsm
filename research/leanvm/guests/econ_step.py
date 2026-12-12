@@ -388,6 +388,8 @@ def es_debit(out):
     assert side * side == side
     act = hint_witness("es_act")  # the first step, from the activation root at position 0
     assert act * act == act
+    pol = hint_witness("es_pol")  # the transfer declares the OnlineChecked authority policy (its 74-byte tail)
+    assert pol * pol == pol
     if act == 1:
         assert gval(position, 16) == 1
         for i in unroll(0, 32):
@@ -410,8 +412,10 @@ def es_debit(out):
     position2 = HeapBuf(16)
     add_digits(position, 16, one, 1, position2, 16, 1)
 
-    # ---- the cleared operation: Operation::Transfer's bytes with an empty signature and no authority policy ----
-    om = HeapBuf(500)
+    # ---- the cleared operation: Operation::Transfer's bytes with an empty signature, then the authority policy's
+    # tail when it declares one (AuthorityPolicy::append_canonical: tag 1, mode OnlineChecked 0, the policy id and the
+    # anchor set id, each 32 bytes after its length); an OfflineBearerRequired transfer has no write set ----
+    om = HeapBuf(648)
     for i in unroll(0, len(ES_TAG_OP_DIGEST)):
         om[GEN ** (2 * i)] = const(ES_TAG_OP_DIGEST[i] % 16)
         om[GEN ** (2 * i + 1)] = const(ES_TAG_OP_DIGEST[i] // 16)
@@ -437,7 +441,25 @@ def es_debit(out):
         om[GEN ** (412 + 2 * i)] = const(ES_POLICY[i] % 16)
         om[GEN ** (413 + 2 * i)] = const(ES_POLICY[i] // 16)
     es_put_le32(om, 246, 0)
-    cleared = es_hash(om, 250)
+    cleared = StackBuf(2)
+    if pol == 1:
+        pi0, pi1, pip, pid = es_value(nib)  # the policy id
+        pa0, pa1, pap, pad = es_value(nib)  # the anchor set id
+        om[GEN ** 500] = 1
+        om[GEN ** 501] = 0
+        om[GEN ** 502] = 0
+        om[GEN ** 503] = 0
+        es_put_le32(om, 252, 32)
+        put_value(om, 256, pip)
+        es_put_le32(om, 288, 32)
+        put_value(om, 292, pap)
+        ct = es_hash(om, 324)
+        cleared[0] = ct[0]
+        cleared[1] = ct[1]
+    else:
+        cn = es_hash(om, 250)
+        cleared[0] = cn[0]
+        cleared[1] = cn[1]
     clp, cld = value_nibbles(cleared[0], cleared[1], nib)
 
     # ---- the balance leaf: its key, and its value before and after ----

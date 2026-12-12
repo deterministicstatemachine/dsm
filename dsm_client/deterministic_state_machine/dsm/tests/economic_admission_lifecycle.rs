@@ -1957,9 +1957,35 @@ fn debit_step_vector() -> Vec<u8> {
     register_vector(3)
 }
 
+const ONLINE_CHECKED_VECTOR: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/vectors/economic_debit_online_checked.bin"
+);
+
+/// The authority policy an online transfer may declare: `OnlineChecked`, which Core's classifier takes as an online
+/// transfer with a debit write set (its tail is 74 bytes after the signature, the cleared operation 287 bytes).
+fn online_checked_policy() -> dsm::types::operations::AuthorityPolicy {
+    dsm::types::operations::AuthorityPolicy {
+        mode: dsm::types::operations::AuthorityMode::OnlineChecked,
+        policy_id: [0x51; 32],
+        anchor_set_id: [0x52; 32],
+    }
+}
+
+/// The faucet claim at 1, then at 2 a transfer declaring the `OnlineChecked` authority policy: a valid debit step
+/// (`DebitOnly`), which no peer credit can consume (a funding source has no authority policy).
+fn online_checked_vector() -> Vec<u8> {
+    register_vector_with(2, Some(online_checked_policy()))
+}
+
 /// The debit vector's register through position `last`: the faucet claim at 1, the two pinned transfers at 2 and 3,
 /// and from 4 on a transfer of 1 a position, its fields prefixed `p{q}_`. Through 3 it is the pinned vector.
 fn register_vector(last: u64) -> Vec<u8> {
+    register_vector_with(last, None)
+}
+
+/// As [`register_vector`], the transfer at position 2 declaring `policy_2`.
+fn register_vector_with(last: u64, policy_2: Option<dsm::types::operations::AuthorityPolicy>) -> Vec<u8> {
     use dsm::common::domain_tags::TAG_DSM_ECONOMIC_TRANSITION_WITNESS_OBJ;
     use dsm::core::identity::directory::DirectoryEntry;
     use dsm::economic::admission::{dsm_economic_operation_id, dsm_operation_digest};
@@ -2136,7 +2162,7 @@ fn register_vector(last: u64) -> Vec<u8> {
             }
             .commitment(),
             signature: Vec::new(),
-            authority_policy: None,
+            authority_policy: if position == 2 { policy_2.clone() } else { None },
         };
         let canonical = unsigned.to_bytes();
         let op = Operation::decode_and_bind_signed(
@@ -2285,6 +2311,43 @@ fn a_longer_register_extends_the_pinned_vector() {
         std::fs::write(&path, register_vector(n)).expect("the build's test directory is writable");
         eprintln!("the register through position {n} is in {path}");
     }
+}
+
+#[test]
+fn an_online_checked_transfer_debit_is_the_vector_the_step_proof_is_pinned_to() {
+    let made = online_checked_vector();
+    // The same register as the pinned debit vector up to the transfer at 2, which carries the policy's tail.
+    let fields = |v: &[u8]| -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at < v.len() {
+            let n = usize::from(v[at]);
+            let name = String::from_utf8(v[at + 1..at + 1 + n].to_vec()).expect("a name");
+            let len = u32::from_be_bytes(v[at + 1 + n..at + 5 + n].try_into().expect("four bytes")) as usize;
+            out.push((name, v[at + 5 + n..at + 5 + n + len].to_vec()));
+            at += 5 + n + len;
+        }
+        out
+    };
+    let pinned = fields(&debit_step_vector());
+    let online = fields(&made);
+    let first = |f: &[(String, Vec<u8>)]| f.iter().filter(|(n, _)| n.starts_with("first_")).cloned().collect::<Vec<_>>();
+    assert_eq!(first(&online), first(&pinned), "the faucet claim at 1 as pinned");
+    let cleared = &online.iter().find(|(n, _)| n == "cleared_operation_digest").expect("the step at 2").1;
+    let pinned_cleared = &pinned.iter().find(|(n, _)| n == "cleared_operation_digest").expect("the step at 2").1;
+    assert_ne!(cleared, pinned_cleared, "the policy's tail is in the cleared operation");
+    let found = match std::fs::read(ONLINE_CHECKED_VECTOR) {
+        Ok(kept) if kept == made => return,
+        Ok(kept) => format!("holds {} other bytes", kept.len()),
+        Err(e) => format!("cannot be read ({e})"),
+    };
+    let fresh = concat!(env!("CARGO_TARGET_TMPDIR"), "/economic_debit_online_checked.bin");
+    std::fs::write(fresh, &made).expect("the build's test directory is writable");
+    panic!(
+        "tests/vectors/economic_debit_online_checked.bin {found}: an encoding or a derivation moved. This build's {} \
+         bytes are in {fresh}",
+        made.len()
+    );
 }
 
 #[test]

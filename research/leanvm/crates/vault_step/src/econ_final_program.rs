@@ -538,19 +538,35 @@ pub fn authority_fact_of(evidence: &[u8]) -> Option<D32> {
 }
 
 /// The successor evidence the facts node opens: Core's encoding (`DsmSuccessorEvidence`) of a native transfer whose
-/// operation carries a 49,856-byte signature, 32 bytes of entropy, no encapsulated part, and the device's SPX256f
-/// signature.
+/// operation carries a 49,856-byte signature and then nothing, or an `OnlineChecked` authority policy (74 bytes), 32
+/// bytes of entropy, no encapsulated part, and the device's SPX256f signature. `SUCCESSOR_BYTES` is the length with
+/// no policy; a policy adds its tail.
 pub const SUCCESSOR_BYTES: usize = 100_103;
 const OP_BYTES: usize = 50_069;
+/// The lengths after the operation's signature the program is written for: none, and an `OnlineChecked` policy's.
+pub const SUCCESSOR_TAILS: [usize; 2] = [0, crate::econ::AUTHORITY_TAIL_BYTES];
 
-/// The three messages the successor evidence is hashed in (the operation digest's, the chain tip's, the address's),
-/// as Core's constants fix them, each padded to whole cells with zeros.
-pub fn successor_templates() -> [Vec<Option<u8>>; 3] {
+/// The length after the operation's signature of successor evidence the program opens, if it opens it.
+pub fn successor_tail(evidence: &[u8]) -> Option<usize> {
+    let t = evidence.len().checked_sub(SUCCESSOR_BYTES)?;
+    SUCCESSOR_TAILS.contains(&t).then_some(t)
+}
+
+/// The three messages the successor evidence with `t` bytes after its operation's signature is hashed in (the
+/// operation digest's, the chain tip's, the address's), as Core's constants fix them, each padded to whole cells
+/// with zeros.
+pub fn successor_templates(t: usize) -> [Vec<Option<u8>>; 3] {
     use crate::econ::*;
+    assert!(SUCCESSOR_TAILS.contains(&t), "a tail the program is written for");
     let free = |n: usize| vec![None; n];
     let fixed = |b: &[u8]| b.iter().map(|&x| Some(x)).collect::<Vec<_>>();
     let le = |n: usize| (n as u32).to_le_bytes();
     let sig = OPERATION_SIGNATURE_LEN;
+    let tail: Vec<Option<u8>> = if t == 0 {
+        Vec::new()
+    } else {
+        [fixed(&[AUTHORITY_POLICY_TAG_V1, AUTHORITY_MODE_ONLINE_CHECKED]), fixed(&le(32)), free(32), fixed(&le(32)), free(32)].concat()
+    };
     let op: Vec<Option<u8>> = [
         fixed(&[OP_TRANSFER]),
         fixed(&le(32)),
@@ -567,9 +583,10 @@ pub fn successor_templates() -> [Vec<Option<u8>>; 3] {
         fixed(&ERA_POLICY),
         fixed(&le(sig)),
         free(sig),
+        tail,
     ]
     .concat();
-    assert_eq!(op.len(), OP_BYTES, "the operation length the program is written for");
+    assert_eq!(op.len(), OP_BYTES + t, "the operation length the program is written for");
     let field = |number: u8, body: Vec<Option<u8>>| -> Vec<Option<u8>> {
         [fixed(&[number << 3 | 2]), fixed(&varint(body.len())), body].concat()
     };
@@ -579,7 +596,7 @@ pub fn successor_templates() -> [Vec<Option<u8>>; 3] {
     };
     let digest = pad([fixed(TAG_OPERATION_DIGEST), fixed(&[0]), op.clone()].concat());
     let tip = pad(
-        [fixed(TAG_CHAIN_TIP), fixed(&[0]), free(96), fixed(&le(OP_BYTES)), op.clone(), fixed(&le(32)), free(32), fixed(&[0])]
+        [fixed(TAG_CHAIN_TIP), fixed(&[0]), free(96), fixed(&le(OP_BYTES + t)), op.clone(), fixed(&le(32)), free(32), fixed(&[0])]
             .concat(),
     );
     let evidence = [
@@ -592,53 +609,63 @@ pub fn successor_templates() -> [Vec<Option<u8>>; 3] {
         field(8, free(crate::spx::SIG_BYTES)),
     ]
     .concat();
-    assert_eq!(evidence.len(), SUCCESSOR_BYTES, "the evidence length the program is written for");
+    assert_eq!(evidence.len(), SUCCESSOR_BYTES + t, "the evidence length the program is written for");
     let addr = pad([fixed(TAG_SUCCESSOR_EVIDENCE), fixed(&[0]), evidence].concat());
-    assert_eq!((digest.len(), tip.len(), addr.len()), (3132 * 16, 3140 * 16, 6259 * 16));
+    assert_eq!((digest.len(), tip.len(), addr.len()), ((50_121 + t) / 16 * 16, (50_251 + t) / 16 * 16, (100_157 + t) / 16 * 16));
     [digest, tip, addr]
 }
 
-/// The pattern regions of the three messages the facts node takes as bytes: (message, first byte, length, stream).
-const SUCCESSOR_REGIONS: [(usize, usize, usize, &str); 7] = [
-    (0, 0, 256, "su_od_head"),
-    (0, 50_096, 16, "su_od_tail"),
-    (1, 0, 352, "su_tip_head"),
-    (1, 50_176, 64, "su_tip_tail"),
-    (2, 0, 368, "su_addr_head"),
-    (2, 50_192, 96, "su_addr_tail"),
-    (2, 100_128, 16, "su_addr_last"),
-];
+/// The pattern regions of the three messages the facts node takes as bytes, with `t` bytes after the operation's
+/// signature: (message, first byte, length, stream). The tails end the last 10 + t bytes of the operation.
+fn successor_regions(t: usize) -> [(usize, usize, usize, &'static str); 7] {
+    let cells = |n: usize| n.div_ceil(16) * 16;
+    [
+        (0, 0, 256, "su_od_head"),
+        (0, 50_096, cells(10 + t), "su_od_tail"),
+        (1, 0, 352, "su_tip_head"),
+        (1, 50_176, cells(60 + t), "su_tip_tail"),
+        (2, 0, 368, "su_addr_head"),
+        (2, 50_192, cells(94 + t), "su_addr_tail"),
+        (2, (100_142 + t) / 16 * 16, 16, "su_addr_last"),
+    ]
+}
 
-fn successor_messages(evidence: &[u8]) -> [Vec<u8>; 3] {
+/// The three messages, padded, and their lengths before the padding.
+fn successor_messages(evidence: &[u8]) -> ([Vec<u8>; 3], [usize; 3]) {
     use crate::econ::*;
-    let op = &evidence[106..106 + OP_BYTES];
+    let t = successor_tail(evidence).expect("the evidence length the program is written for");
+    let op = &evidence[106..106 + OP_BYTES + t];
     let le = |n: usize| (n as u32).to_le_bytes();
+    let entropy = &evidence[50_177 + t..50_209 + t];
+    let m = [
+        [TAG_OPERATION_DIGEST, &[0], op].concat(),
+        [TAG_CHAIN_TIP, &[0], &evidence[2..34], &evidence[36..68], &evidence[70..102], &le(op.len()), op, &le(32), entropy, &[0]].concat(),
+        [TAG_SUCCESSOR_EVIDENCE, &[0], evidence].concat(),
+    ];
+    let lens = [m[0].len(), m[1].len(), m[2].len()];
     let pad = |mut m: Vec<u8>| {
         m.resize(m.len().next_multiple_of(16), 0);
         m
     };
-    [
-        pad([TAG_OPERATION_DIGEST, &[0], op].concat()),
-        pad([TAG_CHAIN_TIP, &[0], &evidence[2..34], &evidence[36..68], &evidence[70..102], &le(OP_BYTES), op, &le(32), &evidence[50_177..50_209], &[0]].concat()),
-        pad([TAG_SUCCESSOR_EVIDENCE, &[0], evidence].concat()),
-    ]
+    let [a, b, c] = m;
+    ([pad(a), pad(b), pad(c)], lens)
 }
 
 /// What the facts node pops to open successor evidence.
 pub fn successor_hints(evidence: &[u8], key: &[u8; crate::spx::PK_BYTES], signed: &D32) -> Witness {
-    assert_eq!(evidence.len(), SUCCESSOR_BYTES, "the evidence length the program is written for");
-    let m = successor_messages(evidence);
+    let t = successor_tail(evidence).expect("the evidence length the program is written for");
+    let (m, _) = successor_messages(evidence);
     let mut s = Streams::default();
-    for (which, at, n, name) in SUCCESSOR_REGIONS {
+    for (which, at, n, name) in successor_regions(t) {
         s.push(name, m[which][at..at + n].iter().map(|&b| gp(u64::from(b))).collect());
     }
     let cells_of = |which: usize, from: usize, to: usize| -> Vec<F128> {
         m[which][16 * from..16 * to].chunks(16).map(cell).collect()
     };
     s.push("su_unit", cells_of(0, 16, 3131));
-    s.push("su_s2", cells_of(2, 3143, 6258));
+    s.push("su_s2", cells_of(2, 3137 + (94 + t).div_ceil(16), (100_142 + t) / 16));
     s.push("su_signer", [&key[..], signed].concat().chunks(16).map(cell).collect());
-    s.spx(key, signed, at_sig(evidence, SUCCESSOR_SIG_AT));
+    s.spx(key, signed, at_sig(evidence, SUCCESSOR_SIG_AT + t));
     s.witness()
 }
 
@@ -647,14 +674,15 @@ pub fn successor_hints(evidence: &[u8], key: &[u8; crate::spx::PK_BYTES], signed
 pub fn successor_fact_unchecked(evidence: &[u8], key: &[u8; crate::spx::PK_BYTES], signed: &D32) -> D32 {
     use crate::econ::*;
     use crate::reference::h;
-    let [digest, tip, _] = successor_messages(evidence);
-    let op = &evidence[106..106 + OP_BYTES];
-    let cleared = h(TAG_OPERATION_DIGEST, &[&op[..209], &[0; 4]]);
+    let t = successor_tail(evidence).expect("the evidence length the program is written for");
+    let ([digest, tip, _], [nd, nt, _]) = successor_messages(evidence);
+    let op = &evidence[106..106 + OP_BYTES + t];
+    let cleared = h(TAG_OPERATION_DIGEST, &[&op[..209], &[0; 4], &op[OP_BYTES..]]);
     let unpad = |m: &[u8], n: usize| *blake3::hash(&m[..n]).as_bytes();
     crate::facts::successor(
         &h(TAG_SUCCESSOR_EVIDENCE, &[evidence]),
-        &unpad(&tip, tip.len() - 4),
-        &unpad(&digest, digest.len() - 6),
+        &unpad(&tip, nt),
+        &unpad(&digest, nd),
         &cleared,
         key,
         signed,
@@ -664,9 +692,7 @@ pub fn successor_fact_unchecked(evidence: &[u8], key: &[u8; crate::spx::PK_BYTES
 /// The fact for successor evidence Core accepts for the register `genesis`, `device` whose authority key is `key`:
 /// `None` when Core refuses.
 pub fn successor_fact_of(evidence: &[u8], genesis: &D32, device: &D32, key: &[u8; crate::spx::PK_BYTES]) -> Option<D32> {
-    if evidence.len() != SUCCESSOR_BYTES {
-        return None;
-    }
+    successor_tail(evidence)?;
     let (s, sig) = crate::econ::successor(evidence, genesis, device).ok()?;
     crate::spx::verifies(key, &s.sign_digest, sig).then_some(())?;
     Some(crate::facts::successor(&s.addr, &s.c_dsm_plus, &s.operation_digest, &s.cleared_operation_digest, key, &s.sign_digest))
@@ -978,11 +1004,13 @@ pub fn placeholders() -> BTreeMap<String, String> {
         p.insert(format!("SF_{name}_IS_PLACEHOLDER"), list(fixed.iter().map(|(_, b)| *b)));
     }
     p.insert("SF_TAG_TIP_PLACEHOLDER".to_string(), list(tagged(crate::econ::TAG_CHAIN_TIP)));
-    let su = successor_templates();
-    for ((which, at, n, _), name) in SUCCESSOR_REGIONS.into_iter().zip(["OH", "OT", "TH", "TT", "AH", "AT", "AL"]) {
-        let fixed: Vec<(usize, u8)> = (0..n).filter_map(|i| su[which][at + i].map(|b| (i, b))).collect();
-        p.insert(format!("SU_{name}_AT_PLACEHOLDER"), list(fixed.iter().map(|(i, _)| *i)));
-        p.insert(format!("SU_{name}_IS_PLACEHOLDER"), list(fixed.iter().map(|(_, b)| *b)));
+    for (t, k) in SUCCESSOR_TAILS.into_iter().zip(["SU", "SV"]) {
+        let su = successor_templates(t);
+        for ((which, at, n, _), name) in successor_regions(t).into_iter().zip(["OH", "OT", "TH", "TT", "AH", "AT", "AL"]) {
+            let fixed: Vec<(usize, u8)> = (0..n).filter_map(|i| su[which][at + i].map(|b| (i, b))).collect();
+            p.insert(format!("{k}_{name}_AT_PLACEHOLDER"), list(fixed.iter().map(|(i, _)| *i)));
+            p.insert(format!("{k}_{name}_IS_PLACEHOLDER"), list(fixed.iter().map(|(_, b)| *b)));
+        }
     }
     p.insert("SU_TAG_OP_PLACEHOLDER".to_string(), list(tagged(crate::econ::TAG_OPERATION_DIGEST)));
     let template = authority_template();

@@ -329,7 +329,7 @@ fn the_successor_leaf_states_the_fact_the_merge_owes() {
     let s2 = &core.owed[3];
     let fact = successor_fact_of(evidence, &g, &d, &s2.key).expect("Core accepts its evidence");
     assert_eq!(fact, successor_fact_unchecked(evidence, &s2.key, &s2.message));
-    let [_, _, addr] = successor_templates();
+    let [_, _, addr] = successor_templates(0);
     let message = [vault_step::econ::TAG_SUCCESSOR_EVIDENCE, &[0], evidence].concat();
     for (i, t) in addr.iter().enumerate() {
         if let Some(b) = t {
