@@ -16,10 +16,10 @@
 //! another length than SPX256f's and an operation of another length than the payer's; Core's acceptance check refuses
 //! each of these (the operation must equal the 213-byte validated debit, each signature must verify).
 
-use crate::credit_facts::AcceptanceFact;
+use crate::credit_facts::{AcceptanceFact, TAG_SIG_BYTES};
 use crate::econ::TAG_OPERATION_DIGEST;
 use crate::econ::Refused;
-use crate::reference::{h, D32};
+use crate::reference::D32;
 use crate::spx::PK_BYTES;
 
 type Checked<T> = Result<T, Refused>;
@@ -273,10 +273,37 @@ pub struct State {
     pub frames: Vec<Frame>,
     pub got: Got,
     pub ahead: Ahead,
-    /// An opaque run the position is inside: bytes left (they need no reading, only the address absorbs them, and
-    /// the commitment when `run_commit`).
+    /// A run the position is inside: bytes left (the address absorbs them, the commitment when `run_commit`, and
+    /// the run's own streams).
     pub run: u64,
     pub run_commit: bool,
+    pub kind: RunKind,
+    /// A signature run's digest stream (an operation's plain BLAKE3), and its second stream: a certificate's EK step
+    /// address, an operation's cleared digest.
+    pub sig: Option<Stream>,
+    pub second: Option<Stream>,
+}
+
+/// What a run is: bytes only passed over, or a signature, certificate or operation whose digests it streams.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunKind {
+    Plain,
+    RequestSig,
+    Sig(Sig),
+    Op,
+}
+
+/// What one step did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    /// A piece of the run the position is inside; `end` when it finishes the run.
+    Run { take: u64, end: bool },
+    /// The message on top of the frames ended.
+    End(Msg),
+    /// A canonical message's field: its key and length, and its value unless the value is a run or a message.
+    Field(Msg, u32),
+    /// A request field (`last`: a field 5 or 11 prost keeps) or, inside a group (`inner`), a field or the group's end.
+    Request { number: u32, wire: u8, last: bool, inner: bool },
 }
 
 /// What the prover decides at a field: whether a request field 5 or 11 is its last occurrence, and how much of an
@@ -343,7 +370,7 @@ enum Slot {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Sig {
+pub enum Sig {
     SigA,
     CertA,
     SigB,
@@ -441,9 +468,14 @@ fn d32(b: &[u8]) -> D32 {
     out
 }
 
-/// The EK step address of a side's new key: `EkCertStepV1 { ek_pk, ek_cert, h_n, prior }`.
-fn step_addr(pk: &[u8], cert: &[u8], h_n: &D32, prior: Option<&D32>) -> D32 {
-    h(TAG_EK_CERT_STEP, &[&crate::acceptance::step_bytes(pk, cert, h_n, prior)])
+/// An EK step address's stream after the key and the certificate's key and length: `H(DSM/ek-cert-step/v1 ‖ 0a 40
+/// ek_pk ‖ 12 c0 85 03 …)`.
+fn ek_prefix(pk: &[u8]) -> Stream {
+    let mut s = Stream::tagged(TAG_EK_CERT_STEP);
+    s.absorb(&[0x0a, 0x40]);
+    s.absorb(pk);
+    s.absorb(&[0x12, 0xc0, 0x85, 0x03]);
+    s
 }
 
 impl State {
@@ -458,6 +490,9 @@ impl State {
             ahead,
             run: 0,
             run_commit: false,
+            kind: RunKind::Plain,
+            sig: None,
+            second: None,
         }
     }
 
@@ -489,28 +524,66 @@ impl State {
 
     /// One step: a piece of an opaque run, the end of the message the position is at the end of, or the next field's
     /// key and length (and its value, unless the value is an opaque run or a message).
-    pub fn step(&mut self, b: &[u8], hint: Hint) -> Checked<()> {
+    pub fn step(&mut self, b: &[u8], hint: Hint) -> Checked<Op> {
         if self.run > 0 {
             let take = hint.take.unwrap_or(self.run).min(self.run);
             require(take > 0, STRICT)?;
+            let piece = &b[self.p as usize..(self.p + take) as usize];
+            for s in [self.sig.as_mut(), self.second.as_mut()].into_iter().flatten() {
+                s.absorb(piece);
+            }
             self.pass(b, take);
             self.run -= take;
-            if self.run == 0 {
+            let end = self.run == 0;
+            if end {
                 self.run_commit = false;
+                self.end_run()?;
             }
-            return Ok(());
+            return Ok(Op::Run { take, end });
         }
         let f = self.frames.last().ok_or(Refused(STRICT))?.clone();
         if f.msg == Msg::Bundle && self.p == f.end {
             return Err(Refused("nothing follows the bundle's end"));
         }
         if self.p == f.end && !(f.msg == Msg::Request && f.level > 0) {
-            return self.end_message();
+            self.end_message()?;
+            return Ok(Op::End(f.msg));
         }
         match f.msg {
             Msg::Request => self.request_field(b, hint),
             _ => self.canonical_field(b),
         }
+    }
+
+    /// A run finished: its streams' digests are what it read.
+    fn end_run(&mut self) -> Checked<()> {
+        let kind = std::mem::replace(&mut self.kind, RunKind::Plain);
+        let (sig, second) = (self.sig.take(), self.second.take());
+        let digest = |s: Option<Stream>| s.map(|s| s.finalize()).ok_or(Refused(STRICT));
+        let step = |second: Option<Stream>, tip: Option<D32>, prior: Option<D32>| -> Checked<D32> {
+            let mut ek = second.ok_or(Refused(STRICT))?;
+            ek.absorb(&[0x1a, 0x20]);
+            ek.absorb(&tip.ok_or(Refused(STRICT))?);
+            if let Some(p) = prior {
+                ek.absorb(&[0x22, 0x20]);
+                ek.absorb(&p);
+            }
+            Ok(ek.finalize())
+        };
+        match kind {
+            RunKind::Plain => {}
+            RunKind::RequestSig => self.got.request_sig = Some(digest(sig)?),
+            RunKind::Sig(Sig::SigA) => self.got.sig_a = Some(digest(sig)?),
+            RunKind::Sig(Sig::SigB) => self.got.sig_b = Some(digest(sig)?),
+            RunKind::Sig(Sig::CertA) => {
+                self.got.cert_a = Some((digest(sig)?, step(second, self.got.parent_tip, self.ahead.a_prior)?));
+            }
+            RunKind::Sig(Sig::CertB) => {
+                self.got.cert_b = Some((digest(sig)?, step(second, self.got.parent_tip, self.ahead.b_prior)?));
+            }
+            RunKind::Op => self.got.operation = Some((digest(second)?, digest(sig)?)),
+        }
+        Ok(())
     }
 
     fn end_message(&mut self) -> Checked<()> {
@@ -535,7 +608,7 @@ impl State {
         Ok(())
     }
 
-    fn canonical_field(&mut self, b: &[u8]) -> Checked<()> {
+    fn canonical_field(&mut self, b: &[u8]) -> Checked<Op> {
         let f = self.frames.last().ok_or(Refused(STRICT))?.clone();
         let what = match f.msg {
             Msg::WriteSet | Msg::Write | Msg::Witness { .. } | Msg::Path => WRITES,
@@ -570,7 +643,7 @@ impl State {
             }
             self.pass(b, vn);
             self.run_commit = false;
-            return Ok(());
+            return Ok(Op::Field(f.msg, number));
         }
         let (len, ln) = varint(b, self.p, f.end, true, what)?;
         self.pass(b, ln);
@@ -582,13 +655,13 @@ impl State {
                 require(len >= min && len <= max, what)?;
                 // An opaque run: the next steps move over it (`run_commit` stays while it lasts).
                 self.run = len;
-                return Ok(());
+                return Ok(Op::Field(f.msg, number));
             }
             Kind::Nested(msg, min, max) => {
                 require(len >= min && len <= max, what)?;
                 self.run_commit = false;
                 self.frames.push(Frame::new(msg, v + len));
-                return Ok(());
+                return Ok(Op::Field(f.msg, number));
             }
             Kind::Value(slot) => {
                 require(len == 32, what)?;
@@ -620,18 +693,18 @@ impl State {
                 if a { self.got.a_prior_read = true } else { self.got.b_prior_read = true }
             }
             Kind::Sig(which) => {
+                // A run whose bytes the signature's digest streams, and a certificate's EK step address after its
+                // key (given ahead): `EkCertStepV1 { ek_pk, ek_cert, h_n, prior }`, the cert at byte 90.
                 require(len == SIG_BYTES, "a signature is not SPX256f's length")?;
-                let d = crate::credit_facts::signature_digest(value);
-                let tip = self.got.parent_tip;
-                let step = |pk: &[u8], prior: Option<D32>| -> Checked<D32> {
-                    Ok(step_addr(pk, value, &tip.ok_or(Refused(STRICT))?, prior.as_ref()))
+                self.sig = Some(Stream::tagged(TAG_SIG_BYTES));
+                self.second = match which {
+                    Sig::CertA => Some(ek_prefix(&self.ahead.pk_a)),
+                    Sig::CertB => Some(ek_prefix(&self.ahead.pk_b)),
+                    Sig::SigA | Sig::SigB => None,
                 };
-                match which {
-                    Sig::SigA => self.got.sig_a = Some(d),
-                    Sig::SigB => self.got.sig_b = Some(d),
-                    Sig::CertA => self.got.cert_a = Some((d, step(&self.ahead.pk_a, self.ahead.a_prior)?)),
-                    Sig::CertB => self.got.cert_b = Some((d, step(&self.ahead.pk_b, self.ahead.b_prior)?)),
-                }
+                self.kind = RunKind::Sig(which);
+                self.run = len;
+                return Ok(Op::Field(f.msg, number));
             }
             Kind::Empty => require(len == 0, WRITES)?,
             Kind::Heights => {
@@ -651,11 +724,11 @@ impl State {
         }
         self.pass(b, len);
         self.run_commit = false;
-        Ok(())
+        Ok(Op::Field(f.msg, number))
     }
 
     /// One field of the transfer request as prost reads it, or a group's end.
-    fn request_field(&mut self, b: &[u8], hint: Hint) -> Checked<()> {
+    fn request_field(&mut self, b: &[u8], hint: Hint) -> Checked<Op> {
         let f = self.frames.last().ok_or(Refused(PROST))?.clone();
         let (key, kn) = varint(b, self.p, f.end, false, PROST)?;
         require(key <= u64::from(u32::MAX), PROST)?;
@@ -664,15 +737,17 @@ impl State {
         let number = (key as u32) >> 3;
         require(number >= 1, PROST)?;
         self.pass(b, kn);
+        let op = Op::Request { number, wire, last: false, inner: f.level > 0 };
         if f.level > 0 {
             if wire == 4 {
                 require(number == f.group, PROST)?;
                 self.frames.pop();
-                return Ok(());
+                return Ok(op);
             }
             // Skipped at prost's depth 100 - level, which must stay above zero.
             require(f.level < 100, PROST)?;
-            return self.request_skip(b, wire, number, f.level);
+            self.request_skip(b, wire, number, f.level)?;
+            return Ok(op);
         }
         match number {
             5 | 11 => {
@@ -681,22 +756,24 @@ impl State {
                 self.pass(b, ln);
                 require(len <= f.end - self.p, PROST)?;
                 require(!if number == 5 { self.got.taken5 } else { self.got.taken11 }, PROST)?;
+                self.run = len;
                 if !hint.last {
-                    self.run = len;
-                    return Ok(());
+                    return Ok(op);
                 }
-                let value = &b[self.p as usize..(self.p + len) as usize];
+                // The occurrence prost keeps: a run its digests stream.
                 if number == 5 {
                     require(len == SIG_BYTES, "a signature is not SPX256f's length")?;
-                    self.got.request_sig = Some(crate::credit_facts::signature_digest(value));
                     self.got.taken5 = true;
+                    self.sig = Some(Stream::tagged(TAG_SIG_BYTES));
+                    self.kind = RunKind::RequestSig;
                 } else {
                     require(len == OPERATION_BYTES, "the request's operation is not the debit's length")?;
-                    self.got.operation = Some((h(TAG_OPERATION_DIGEST, &[value]), *blake3::hash(value).as_bytes()));
                     self.got.taken11 = true;
+                    self.sig = Some(Stream::default());
+                    self.second = Some(Stream::tagged(TAG_OPERATION_DIGEST));
+                    self.kind = RunKind::Op;
                 }
-                self.pass(b, len);
-                Ok(())
+                Ok(Op::Request { number, wire, last: true, inner: false })
             }
             15 => {
                 require(wire == 2, PROST)?;
@@ -704,15 +781,18 @@ impl State {
                 self.pass(b, ln);
                 require(len <= f.end - self.p, PROST)?;
                 self.run = len;
-                Ok(())
+                Ok(op)
             }
             13 | 14 => {
                 require(wire == 0, PROST)?;
                 let (_, vn) = varint(b, self.p, f.end, false, PROST)?;
                 self.pass(b, vn);
-                Ok(())
+                Ok(op)
             }
-            _ => self.request_skip(b, wire, number, 0),
+            _ => {
+                self.request_skip(b, wire, number, 0)?;
+                Ok(op)
+            }
         }
     }
 
@@ -836,7 +916,12 @@ pub fn prover_ahead(b: &[u8]) -> Checked<Ahead> {
 
 /// The whole decode in one run: the fact, and the state before each step.
 pub fn decode(b: &[u8]) -> Checked<(AcceptanceFact, Vec<State>)> {
-    decode_with(b, prover_ahead(b)?, &request_lasts(b), &|_| None)
+    decode_with(b, prover_ahead(b)?, &request_lasts(b), &|_| None).map(|(f, t)| (f, t.into_iter().map(|(s, _)| s).collect()))
+}
+
+/// The decode as the prover traces it: the fact, and each step's state before it and what it did.
+pub fn trace(b: &[u8], take: &dyn Fn(u64) -> Option<u64>) -> Checked<(AcceptanceFact, Vec<(State, Op)>)> {
+    decode_with(b, prover_ahead(b)?, &request_lasts(b), take)
 }
 
 /// The decode with the values given ahead, the request fields taken as last (by key position) and the cut points
@@ -846,14 +931,15 @@ pub fn decode_with(
     ahead: Ahead,
     lasts: &[u64],
     take: &dyn Fn(u64) -> Option<u64>,
-) -> Checked<(AcceptanceFact, Vec<State>)> {
+) -> Checked<(AcceptanceFact, Vec<(State, Op)>)> {
     let len = b.len() as u64;
     let mut s = State::start(len, ahead);
-    let mut states = Vec::new();
+    let mut steps = Vec::new();
     while !s.done(len) {
-        states.push(s.clone());
+        let before = s.clone();
         let hint = Hint { last: lasts.contains(&s.p), take: take(s.p) };
-        s.step(b, hint)?;
+        let op = s.step(b, hint)?;
+        steps.push((before, op));
     }
-    Ok((s.finish(len)?, states))
+    Ok((s.finish(len)?, steps))
 }
