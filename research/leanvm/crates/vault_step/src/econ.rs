@@ -1738,3 +1738,33 @@ pub fn credit_write_set(w: &CreditWitness, genesis: &D32, device: &D32, policy_c
     require(balance_at == Some(w.source.credit_mutation_index), "the source does not fund the balance credit")?;
     Ok(CreditWriteSet { source: w.source.clone(), source_id, policy_commit: *policy_commit, amount })
 }
+
+/// The successor evidence's C, `relationship_chain_tip_v2` over its own fields (`CommitmentMismatch` otherwise): what
+/// a credit's operation id and the acceptance's B side are bound to. The operation it carries is the acceptance
+/// evidence's to compare, not read here.
+pub fn successor_commitment(evidence: &[u8]) -> Checked<D32> {
+    const WHAT: &str = "the successor evidence does not decode";
+    let fields = proto_fields(evidence, &[], WHAT)?;
+    known(&fields, 8, WHAT)?;
+    let rel_key = d32(proto_bytes(&fields, 1, WHAT)?, WHAT)?;
+    let embedded_parent = d32(proto_bytes(&fields, 2, WHAT)?, WHAT)?;
+    let counterparty = d32(proto_bytes(&fields, 3, WHAT)?, WHAT)?;
+    let operation = proto_bytes(&fields, 4, WHAT)?;
+    let entropy = proto_bytes(&fields, 5, WHAT)?;
+    let encapsulated = fields.iter().find(|(n, _)| *n == 6).map(|(_, value)| *value);
+    let c_dsm_plus = d32(proto_bytes(&fields, 7, WHAT)?, WHAT)?;
+    require(operation.len() <= 1 << 20 && entropy.len() <= 65_535, WHAT)?;
+    let length = |bytes: &[u8]| (bytes.len() as u32).to_le_bytes();
+    let mut tip = blake3::Hasher::new();
+    for part in [TAG_CHAIN_TIP, &[0], &rel_key, &embedded_parent, &counterparty] {
+        tip.update(part);
+    }
+    tip.update(&length(operation)).update(operation);
+    tip.update(&length(entropy)).update(entropy);
+    match encapsulated {
+        Some(enc) => tip.update(&[1]).update(&length(enc)).update(enc),
+        None => tip.update(&[0]),
+    };
+    require(*tip.finalize().as_bytes() == c_dsm_plus, "CommitmentMismatch")?;
+    Ok(c_dsm_plus)
+}

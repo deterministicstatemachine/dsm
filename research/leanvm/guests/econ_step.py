@@ -52,6 +52,26 @@ ES_W_MID_CREDIT = ES_W_MID_CREDIT_PLACEHOLDER
 ES_ENV_RELEASE_SOURCE = [0, 93, 0, 1]
 ES_RESERVE_ID = ES_RESERVE_ID_PLACEHOLDER
 ES_PAYOUT = ES_PAYOUT_PLACEHOLDER
+# A peer credit (research build): its statement's tag; the source-id and consumed-source-key tags; the envelopes of a
+# mutation (0x001E v1), a consumed-source leaf (0x0022 v1) and a validated peer debit source (0x0025 v1).
+ES_TAG_CREDIT = ES_TAG_CREDIT_PLACEHOLDER
+ES_TAG_SOURCE = ES_TAG_SOURCE_PLACEHOLDER
+ES_TAG_CONSUMED_KEY = ES_TAG_CONSUMED_KEY_PLACEHOLDER
+ES_ENV_MUTATION = [0, 30, 0, 1]
+ES_ENV_CONSUMED = [0, 34, 0, 1]
+ES_ENV_PEER_SOURCE = [0, 37, 0, 1]
+# The default node at each height as the 512 cells of a sibling list, deepest first; and each cut of them (es_cut).
+ES_DEF = ES_DEF_PLACEHOLDER
+ES_DF3 = ES_DF3_PLACEHOLDER
+ES_DR3 = ES_DR3_PLACEHOLDER
+ES_DF7 = ES_DF7_PLACEHOLDER
+ES_DR7 = ES_DR7_PLACEHOLDER
+ES_DF9 = ES_DF9_PLACEHOLDER
+ES_DR9 = ES_DR9_PLACEHOLDER
+ES_DF11 = ES_DF11_PLACEHOLDER
+ES_DR11 = ES_DR11_PLACEHOLDER
+ES_DF13 = ES_DF13_PLACEHOLDER
+ES_DR13 = ES_DR13_PLACEHOLDER
 
 # ---- body ----
 
@@ -902,15 +922,643 @@ def es_faucet(out):
     return
 
 
-def es_step(out):
-    # A step of either kind the program covers: 0 a transfer the device pays, 1 the faucet claim at position 1. The
-    # kind is in the statement's tag, so a step's statement names which it proved.
-    kind = hint_witness("es_kind")
-    assert kind * kind == kind
-    if kind == 1:
-        es_faucet(out)
+# ---- a peer credit (research build) ----
+
+def es_nib(m, at: Const, v: Const):
+    # The byte v at byte `at` of the nibble patterns m.
+    m[GEN ** (2 * at)] = const(v % 16)
+    m[GEN ** (2 * at + 1)] = const(v // 16)
+    return
+
+
+def es_pcell(p, first: Const, lo: Const, hi: Const):
+    # A message cell whose byte positions lo..hi hold bytes first .. first + hi - lo of the nibble patterns p, zero
+    # elsewhere.
+    l = 0
+    h = 0
+    for q in unroll(lo, hi):
+        for j in unroll(0, 2):
+            if const(q // 8 == 0):
+                l = l + p[GEN ** (2 * (first + q - lo) + j)] * GEN ** (4 * (2 * q + j))
+            else:
+                h = h + p[GEN ** (2 * (first + q - lo) + j)] * GEN ** (4 * (2 * q - 16 + j))
+    return l + Y_TOWER * h
+
+
+@inline
+def es_cut(tab, h, c: Const):
+    # The 16 bytes of the sibling cell h, each hinted in the exponent and below 256, rebuilding it, cut after byte c
+    # (c % 8 != 0): its first c bytes placed at the end of a message cell (f, bytes 16 - c..16), its last 16 - c at the
+    # start of the next (r, bytes 0..16 - c). As es_half: a and e are each limb's first c % 8 bytes, its partial sums;
+    # each limb's rest is (limb + partial) x^(-8 (c % 8)), x^(8k) acting on each limb alone.
+    d = StackBuf(16)
+    hint_windows_exponent(d, h, 0, 8, 16, 0)
+    lo = 0
+    hi = 0
+    a = 0
+    e = 0
+    for k in unroll(0, 8):
+        dl = d[k]
+        dh = d[8 + k]
+        assert log(dl) < 256
+        assert log(dh) < 256
+        lo = lo + tab[dl] * GEN ** (8 * k)
+        hi = hi + tab[dh] * GEN ** (8 * k)
+        if const(k == c % 8 - 1):
+            a = lo
+            e = hi
+    assert lo + Y_TOWER * hi == h
+    bl = (lo + a) * ES_XINV[c % 8]
+    bh = (hi + e) * ES_XINV[c % 8]
+    if const(c // 8 == 0):
+        f = Y_TOWER * a * GEN ** (8 * (8 - c))
+        r = bl + e * GEN ** (8 * (8 - c)) + Y_TOWER * bh
     else:
-        es_debit(out)
+        f = a * GEN ** (8 * (16 - c)) + Y_TOWER * (bl + e * GEN ** (8 * (16 - c)))
+        r = bh
+    return f, r
+
+
+def es_key_bits(kd, bt):
+    # The key's bits in fold order: entry i is level 255 - i, Core's get_bit, bit 7 - level % 8 of byte level / 8.
+    rb = HeapBuf(256)
+    for i in unroll(0, 256):
+        rb[GEN ** i] = bt[GEN ** (16 * ((7 - (255 - i) % 8) % 4)) * kd[GEN ** (2 * ((255 - i) // 8) + (7 - (255 - i) % 8) // 4)]]
+    return rb
+
+
+def es_fold(rb, path, p0, p1, q0, q1, node_m):
+    # The leaf before (p) and after (q) folded over the same 256 siblings: the root before and the root after.
+    p = HeapBuf(514)
+    q = HeapBuf(514)
+    p[1] = p0
+    p[GEN] = p1
+    q[1] = q0
+    q[GEN] = q1
+    for xi in mul_range(1, GEN ** 256):
+        x2 = xi * xi
+        b = rb[xi]
+        s0 = path[x2]
+        s1 = path[x2 * GEN]
+        a1 = tree_node(b, p[x2], p[x2 * GEN], s0, s1, node_m)
+        p[x2 * GEN ** 2] = a1[0]
+        p[x2 * GEN ** 3] = a1[1]
+        a2 = tree_node(b, q[x2], q[x2 * GEN], s0, s1, node_m)
+        q[x2 * GEN ** 2] = a2[0]
+        q[x2 * GEN ** 3] = a2[1]
+    return p[GEN ** 512], p[GEN ** 513], q[GEN ** 512], q[GEN ** 513]
+
+
+def es_order(r1, r2):
+    # The key with bits r1 sorts before the key with bits r2 (Core's ascending key order): at the first level they
+    # differ, the hinted one-hot `es_meet` (in fold order), the first has 0 and the second 1, and above it they agree.
+    e = HeapBuf(256)
+    hint_witness(e[0:256], "es_meet")
+    f = HeapBuf(257)
+    f[1] = 0
+    for xi in mul_range(1, GEN ** 256):
+        ei = e[xi]
+        assert ei * ei == ei
+        fp = f[xi]
+        assert fp * ei == 0
+        fi = fp + ei
+        f[xi * GEN] = fi
+        b1 = r1[xi]
+        b2 = r2[xi]
+        assert (fi + ei) * (b1 + b2) == 0
+        assert ei * b1 == 0
+        assert ei * (b2 + 1) == 0
+    assert f[GEN ** 256] == 1
+    return
+
+
+def es_hdr_consumed(m, at: Const, up, oip):
+    # A consumed-source mutation's bytes before its siblings: its envelope, absent before, the leaf (0x0022 v1, the
+    # source id, the consuming operation). 74 bytes.
+    for i in unroll(0, 4):
+        es_nib(m, at + i, const(ES_ENV_MUTATION[i]))
+    es_nib(m, at + 4, 0)
+    es_nib(m, at + 5, 1)
+    for i in unroll(0, 4):
+        es_nib(m, at + 6 + i, const(ES_ENV_CONSUMED[i]))
+    put_value(m, at + 10, up)
+    put_value(m, at + 42, oip)
+    return
+
+
+def es_hdr_balance(m, at: Const, present: Const, before, after, nib):
+    # A balance mutation's bytes before its siblings: its envelope; the balance before when present (94 bytes in
+    # all), else absent (50); the balance after.
+    for i in unroll(0, 4):
+        es_nib(m, at + i, const(ES_ENV_MUTATION[i]))
+    if const(present == 1):
+        es_nib(m, at + 4, 1)
+        for i in unroll(0, 4):
+            es_nib(m, at + 5 + i, const(ES_ENV_BALANCE[i]))
+            es_nib(m, at + 50 + i, const(ES_ENV_BALANCE[i]))
+        for i in unroll(0, 32):
+            es_nib(m, at + 9 + i, const(ES_COMMIT[i]))
+            es_nib(m, at + 54 + i, const(ES_COMMIT[i]))
+        put_u64_be(m, at + 41, before, nib)
+        es_nib(m, at + 49, 1)
+        put_u64_be(m, at + 86, after, nib)
+    else:
+        es_nib(m, at + 4, 0)
+        es_nib(m, at + 5, 1)
+        for i in unroll(0, 4):
+            es_nib(m, at + 6 + i, const(ES_ENV_BALANCE[i]))
+        for i in unroll(0, 32):
+            es_nib(m, at + 10 + i, const(ES_COMMIT[i]))
+        put_u64_be(m, at + 42, after, nib)
+    return
+
+
+def es_tail(m, idx: Const, pgp, pdp, qa, accp, nib):
+    # The credit list: one source, a validated peer debit (0x0025 v1) funding mutation idx, the payer, its position,
+    # its debit's index 0, the acceptance evidence's address. 120 bytes.
+    for i in unroll(0, 3):
+        es_nib(m, i, 0)
+    es_nib(m, 3, 1)
+    for i in unroll(0, 4):
+        es_nib(m, 4 + i, const(ES_ENV_PEER_SOURCE[i]))
+    for i in unroll(0, 3):
+        es_nib(m, 8 + i, 0)
+    es_nib(m, 11, idx)
+    put_value(m, 12, pgp)
+    put_value(m, 44, pdp)
+    put_u64_be(m, 76, qa, nib)
+    for i in unroll(0, 4):
+        es_nib(m, 84 + i, 0)
+    put_value(m, 88, accp)
+    return
+
+
+def es_wprefix(m, rpp, rnp, oip, odp):
+    # The witness message's first 171 bytes: its tag, the zero byte, the envelope (0x001D v2), the roots before and
+    # after, the operation id and digest, two mutations.
+    for i in unroll(0, 34):
+        es_nib(m, i, const(ES_TAG_WITNESS[i]))
+    es_nib(m, 34, 0)
+    for i in unroll(0, 4):
+        es_nib(m, 35 + i, const(ES_W_ENV[i]))
+    put_value(m, 39, rpp)
+    put_value(m, 71, rnp)
+    put_value(m, 103, oip)
+    put_value(m, 135, odp)
+    for i in unroll(0, 3):
+        es_nib(m, 167 + i, 0)
+    es_nib(m, 170, 2)
+    return
+
+
+def es_def_cut(c: Const, df, dr):
+    # The default siblings' cells cut after byte c: their first pieces in df, their last in dr.
+    if const(c == 3):
+        for i in unroll(0, 512):
+            df[GEN ** i] = ES_DF3[i]
+            dr[GEN ** i] = ES_DR3[i]
+    if const(c == 7):
+        for i in unroll(0, 512):
+            df[GEN ** i] = ES_DF7[i]
+            dr[GEN ** i] = ES_DR7[i]
+    if const(c == 9):
+        for i in unroll(0, 512):
+            df[GEN ** i] = ES_DF9[i]
+            dr[GEN ** i] = ES_DR9[i]
+    if const(c == 11):
+        for i in unroll(0, 512):
+            df[GEN ** i] = ES_DF11[i]
+            dr[GEN ** i] = ES_DR11[i]
+    if const(c == 13):
+        for i in unroll(0, 512):
+            df[GEN ** i] = ES_DF13[i]
+            dr[GEN ** i] = ES_DR13[i]
+    return
+
+
+def es_credit_wit(tab, pm, ab: Const, mm, mb: Const, tm, pa_, pb_, ea, eb):
+    # BLAKE3 of the credit witness's message: the ab bytes of pm, the first sibling list, the mb bytes of mm, the
+    # second list, the 120 bytes of tm. 17 chunks: 16 whole and the rest. A sibling cell flagged in ea or eb is the
+    # default node's cell at its height, so its pieces are the table's; any other is cut from its hinted bytes.
+    dc = HeapBuf(512)
+    for i in unroll(0, 512):
+        dc[GEN ** i] = ES_DEF[i]
+    dfa = HeapBuf(512)
+    dra = HeapBuf(512)
+    es_def_cut(16 - (ab % 16), dfa, dra)
+    dfb = HeapBuf(512)
+    drb = HeapBuf(512)
+    es_def_cut(16 - ((ab + mb) % 16), dfb, drb)
+    oc = HeapBuf(1088)
+    ra = HeapBuf(513)
+    rb = HeapBuf(513)
+    for c in unroll(0, (ab // 16)):
+        oc[GEN ** c] = es_pcell(pm, 16 * c, 0, 16)
+    for c in unroll((ab // 16) + 513, ((ab + 8192 + mb) // 16)):
+        oc[GEN ** c] = es_pcell(mm, 16 * c - ab - 8192, 0, 16)
+    # Each list's cells: the partial cell before it, then each sibling's first piece ending the cell its predecessor's
+    # last piece began, then the partial cell after it.
+    ra[1] = es_pcell(pm, 16 * (ab // 16), 0, (ab % 16))
+    rb[1] = es_pcell(mm, 16 * ((ab + 8192 + mb) // 16) - ab - 8192, 0, ((ab + mb) % 16))
+    oa = oc * GEN ** (ab // 16)
+    ob = oc * GEN ** ((ab + 8192 + mb) // 16)
+    for xi in mul_range(1, GEN ** 512):
+        e1 = ea[xi]
+        assert e1 * e1 == e1
+        if e1 == 1:
+            assert pa_[xi] == dc[xi]
+            oa[xi] = ra[xi] + dfa[xi]
+            ra[xi * GEN] = dra[xi]
+        else:
+            f1, r1 = es_cut(tab, pa_[xi], 16 - (ab % 16))
+            oa[xi] = ra[xi] + f1
+            ra[xi * GEN] = r1
+        e2 = eb[xi]
+        assert e2 * e2 == e2
+        if e2 == 1:
+            assert pb_[xi] == dc[xi]
+            ob[xi] = rb[xi] + dfb[xi]
+            rb[xi * GEN] = drb[xi]
+        else:
+            f2, r2 = es_cut(tab, pb_[xi], 16 - ((ab + mb) % 16))
+            ob[xi] = rb[xi] + f2
+            rb[xi * GEN] = r2
+    oc[GEN ** ((ab // 16) + 512)] = ra[GEN ** 512] + es_pcell(mm, 0, (ab % 16), 16)
+    oc[GEN ** (((ab + 8192 + mb) // 16) + 512)] = rb[GEN ** 512] + es_pcell(tm, 0, ((ab + mb) % 16), 16)
+    for c in unroll(((ab + 8192 + mb) // 16) + 513, ((ab + mb + 16504) + 15) // 16):
+        if const(((ab + mb + 16504) - 16 * c) // 16 == 0):
+            oc[GEN ** c] = es_pcell(tm, 16 * c - (ab + 8192 + mb) - 8192, 0, (ab + mb + 16504) - 16 * c)
+        else:
+            oc[GEN ** c] = es_pcell(tm, 16 * c - (ab + 8192 + mb) - 8192, 0, 16)
+    for c in unroll(((ab + mb + 16504) + 15) // 16, 4 * (((ab + mb + 16504) + 63) // 64)):
+        oc[GEN ** c] = 0
+    ct = HeapBuf(17)
+    for c in unroll(0, 17):
+        ct[GEN ** c] = c
+    ch = HeapBuf(34)
+    for cg in mul_range(1, GEN ** 16):
+        es_op_chunk(oc, cg, GEN ** 16, 64, ct, ch)
+    es_op_chunk(oc, GEN ** 16, GEN ** (((ab + mb + 16504) - 16384 + 63) // 64), const((ab + mb + 16504) - 16384 - 64 * (((ab + mb + 16504) - 16384 - 1) // 64)), ct, ch)
+    a = es_subtree(ch, 0, 4)
+    w = es_parent(a[0], a[1], ch[GEN ** 32], ch[GEN ** 33], 1)
+    return w
+
+
+def es_credit_shape(tab, cfirst: Const, present: Const, rpp, rnp, oip, odp, up, before, after, pgp, pdp, qa, accp, pc, pb, ec, eb, nib):
+    # The witness's address for one shape: which mutation is first (Core's key order) and whether the balance was
+    # present before.
+    pm = HeapBuf(2 * (171 + 94))
+    mm = HeapBuf(2 * 94)
+    tm = HeapBuf(240)
+    es_wprefix(pm, rpp, rnp, oip, odp)
+    if const(cfirst == 1):
+        es_hdr_consumed(pm, 171, up, oip)
+        es_hdr_balance(mm, 0, present, before, after, nib)
+        es_tail(tm, 1, pgp, pdp, qa, accp, nib)
+        w = es_credit_wit(tab, pm, 245, mm, 50 + 44 * present, tm, pc, pb, ec, eb)
+    else:
+        es_hdr_balance(pm, 171, present, before, after, nib)
+        es_hdr_consumed(mm, 0, up, oip)
+        es_tail(tm, 0, pgp, pdp, qa, accp, nib)
+        w = es_credit_wit(tab, pm, 221 + 44 * present, mm, 74, tm, pb, pc, eb, ec)
+    return w[0], w[1]
+
+
+def es_credit(out):
+    # Research build: a credit to the device of a peer's debit (Core's Transfer arm for a recipient,
+    # write_set.rs 421-458, 1433-1525, with the consumed-source rule, provenance.rs 1345-1393). The step's cells in
+    # `out` as es_debit's. It proves: the payer's terms, the owed statement of the payer's step that its carry holds
+    # (cells 20-21), name this device as recipient and this amount; the source id of the payer's debit (mutation 0
+    # of its position) and the consumed-source key; the write set, the consumed leaf from absent naming this
+    # operation and the balance up by exactly the amount, chained root to root in Core's key order; the witness's
+    # bytes at the address the step names; the manifest naming the acceptance evidence; the digest the device's key
+    # signs. It owes in its statement: that a carry owing nothing holds the payer's terms, the acceptance evidence's
+    # relations and signatures, C and the operation digest.
+    nib = nib_table()
+    bt = bit_table()
+    tab = es_byte_table()
+    node_m = HeapBuf(4)
+    leaf_m = HeapBuf(4)
+    for c in unroll(0, 4):
+        node_m[GEN ** c] = NODE_M[c]
+        leaf_m[GEN ** c] = LEAF_M[c]
+
+    # ---- the values ----
+    g0, g1, gp, gd_ = es_value(nib)  # the genesis
+    dv0, dv1, dvp, dvd = es_value(nib)  # the device
+    rp0, rp1, rpp, rpd = es_value(nib)  # the root before
+    cp0, cp1, cpp, cpd = es_value(nib)  # the relationship commitment C, owed
+    ap0, ap1, app, apd = es_value(nib)  # the authority position
+    aa0, aa1, aap, aad = es_value(nib)  # the authority evidence's address
+    sa0, sa1, sap, sad = es_value(nib)  # the successor evidence's address
+    wa0, wa1, wap, wad = es_value(nib)  # the witness's address
+    nw0, nw1, nwp, nwd = es_value(nib)  # the network
+    od0, od1, odp, odd = es_value(nib)  # the operation digest, owed
+    ac0, ac1, acp_, acd = es_value(nib)  # the acceptance evidence's address
+    pg0, pg1, pgp, pgd = es_value(nib)  # the payer's genesis
+    pd0, pd1, pdp, pdd = es_value(nib)  # the payer's device
+    # The payer's terms: the rest of its step's owed statement.
+    t00, t01, t0p, t0d = es_value(nib)  # the payer's root before
+    t10, t11, t1p, t1d = es_value(nib)  # the payer's root after
+    t20, t21, t2p, t2d = es_value(nib)  # the payer's manifest
+    t30, t31, t3p, t3d = es_value(nib)  # the payer's operation digest
+    t40, t41, t4p, t4d = es_value(nib)  # the payer's cleared operation digest
+    t50, t51, t5p, t5d = es_value(nib)  # the payer's relationship commitment C
+    t60, t61, t6p, t6d = es_value(nib)  # the payer's signing digest
+    t70, t71, t7p, t7d = es_value(nib)  # the payer's successor evidence's address
+    t80, t81, t8p, t8d = es_value(nib)  # the payer's authority position
+    t90, t91, t9p, t9d = es_value(nib)  # the payer's authority evidence's address
+    t100, t101, t10p, t10d = es_value(nib)  # the payer's witness's address
+    position = es_digits(16)  # the position before
+    qa = es_digits(16)  # the payer's position
+    amount = es_digits(16)
+    before = es_digits(16)  # the balance before, zero when absent
+    act = hint_witness("es_act")
+    assert act * act == act
+    cfirst = hint_witness("es_cfirst")  # the consumed-source leaf's key sorts first
+    assert cfirst * cfirst == cfirst
+    present = hint_witness("es_present")  # the balance leaf was present before
+    assert present * present == present
+    if act == 1:
+        assert gval(position, 16) == 1
+        for i in unroll(0, 32):
+            assert rpp[GEN ** (2 * i)] == const(ES_EMPTY_ROOT[i] % 16)
+            assert rpp[GEN ** (2 * i + 1)] == const(ES_EMPTY_ROOT[i] // 16)
+    assert gval(amount, 16) != 1
+    # Absent before is a balance of zero; present, it is not zero.
+    assert (present + 1) * (gval(before, 16) + 1) == 0
+    assert gval(before, 16) + present != 0
+    after = HeapBuf(16)
+    add_digits(before, 16, amount, 16, after, 16, 1)
+    one = HeapBuf(1)
+    one[1] = GEN
+    position2 = HeapBuf(16)
+    add_digits(position, 16, one, 1, position2, 16, 1)
+
+    # ---- the payer's terms: its step's statement, naming this device, this genesis, this amount ----
+    st = HeapBuf(1056)
+    for i in unroll(0, len(ES_TAG_STATEMENT)):
+        es_nib(st, i, const(ES_TAG_STATEMENT[i]))
+    es_nib(st, 31, 0)
+    put_value(st, 32, pgp)
+    put_value(st, 64, pdp)
+    put_u64_be(st, 96, qa, nib)
+    put_value(st, 104, t0p)
+    put_value(st, 136, t1p)
+    put_value(st, 168, t2p)
+    put_value(st, 200, t3p)
+    put_value(st, 232, t4p)
+    put_value(st, 264, t5p)
+    put_value(st, 296, t6p)
+    put_value(st, 328, t7p)
+    put_value(st, 360, t8p)
+    put_value(st, 392, t9p)
+    put_value(st, 424, t10p)
+    put_value(st, 456, dvp)
+    put_value(st, 488, gp)
+    put_u64_be(st, 520, amount, nib)
+    terms = es_hash(st, 528)
+    tmp_, tmd = value_nibbles(terms[0], terms[1], nib)
+
+    # ---- the operation id, the source id, the keys ----
+    im = HeapBuf(258)
+    for i in unroll(0, 32):
+        es_nib(im, i, const(ES_TAG_OPID[i]))
+    es_nib(im, 32, 0)
+    put_value(im, 33, gp)
+    put_value(im, 65, dvp)
+    put_value(im, 97, cpp)
+    oid = es_hash(im, 129)
+    oip, oidd = value_nibbles(oid[0], oid[1], nib)
+    um = HeapBuf(232)
+    for i in unroll(0, 39):
+        es_nib(um, i, const(ES_TAG_SOURCE[i]))
+    es_nib(um, 39, 0)
+    put_value(um, 40, pgp)
+    put_value(um, 72, pdp)
+    put_u64_be(um, 104, qa, nib)
+    for i in unroll(112, 116):
+        es_nib(um, i, 0)
+    u = es_hash(um, 116)
+    up, ud = value_nibbles(u[0], u[1], nib)
+    cm = HeapBuf(264)
+    for i in unroll(0, 35):
+        es_nib(cm, i, const(ES_TAG_CONSUMED_KEY[i]))
+    es_nib(cm, 35, 0)
+    put_value(cm, 36, gp)
+    put_value(cm, 68, dvp)
+    put_value(cm, 100, up)
+    kc = es_hash(cm, 132)
+    kcp, kcd = value_nibbles(kc[0], kc[1], nib)
+    km = HeapBuf(248)
+    for i in unroll(0, len(ES_TAG_BALANCE_KEY)):
+        es_nib(km, i, const(ES_TAG_BALANCE_KEY[i]))
+    es_nib(km, 27, 0)
+    put_value(km, 28, gp)
+    put_value(km, 60, dvp)
+    for i in unroll(0, 32):
+        es_nib(km, 92 + i, const(ES_COMMIT[i]))
+    kb = es_hash(km, 124)
+    kbp, kbd = value_nibbles(kb[0], kb[1], nib)
+
+    # ---- the leaves: the consumed source's after; the balance's before (absent: zero) and after ----
+    vm = HeapBuf(190)
+    for i in unroll(0, len(ES_TAG_LEAF_STATE)):
+        es_nib(vm, i, const(ES_TAG_LEAF_STATE[i]))
+    es_nib(vm, 26, 0)
+    for i in unroll(0, 4):
+        es_nib(vm, 27 + i, const(ES_ENV_CONSUMED[i]))
+    put_value(vm, 31, up)
+    put_value(vm, 63, oip)
+    vc = es_hash(vm, 95)
+    lm = HeapBuf(142)
+    lm2 = HeapBuf(142)
+    for i in unroll(0, len(ES_TAG_LEAF_STATE)):
+        es_nib(lm, i, const(ES_TAG_LEAF_STATE[i]))
+        es_nib(lm2, i, const(ES_TAG_LEAF_STATE[i]))
+    es_nib(lm, 26, 0)
+    es_nib(lm2, 26, 0)
+    for i in unroll(0, 4):
+        es_nib(lm, 27 + i, const(ES_ENV_BALANCE[i]))
+        es_nib(lm2, 27 + i, const(ES_ENV_BALANCE[i]))
+    for i in unroll(0, 32):
+        es_nib(lm, 31 + i, const(ES_COMMIT[i]))
+        es_nib(lm2, 31 + i, const(ES_COMMIT[i]))
+    put_u64_be(lm, 63, before, nib)
+    put_u64_be(lm2, 63, after, nib)
+    vb = es_hash(lm, 71)
+    vb2 = es_hash(lm2, 71)
+    lc = tree_node(0, kc[0], kc[1], vc[0], vc[1], leaf_m)
+    lb = tree_node(0, kb[0], kb[1], vb[0], vb[1], leaf_m)
+    lb2 = tree_node(0, kb[0], kb[1], vb2[0], vb2[1], leaf_m)
+
+    # ---- the write set: two folds chained in Core's key order ----
+    pc = HeapBuf(512)
+    hint_witness(pc[0:512], "es_path_c")
+    pb = HeapBuf(512)
+    hint_witness(pb[0:512], "es_path_b")
+    ec = HeapBuf(512)
+    hint_witness(ec[0:512], "es_def_c")
+    eb = HeapBuf(512)
+    hint_witness(eb[0:512], "es_def_b")
+    rbc = es_key_bits(kcd, bt)
+    rbb = es_key_bits(kbd, bt)
+    c_pre0, c_pre1, c_post0, c_post1 = es_fold(rbc, pc, 0, 0, lc[0], lc[1], node_m)
+    b_pre0, b_pre1, b_post0, b_post1 = es_fold(rbb, pb, present * lb[0], present * lb[1], lb2[0], lb2[1], node_m)
+    rn = HeapBuf(2)
+    if cfirst == 1:
+        es_order(rbc, rbb)
+        assert c_pre0 == rp0
+        assert c_pre1 == rp1
+        assert b_pre0 == c_post0
+        assert b_pre1 == c_post1
+        rn[1] = b_post0
+        rn[GEN] = b_post1
+    else:
+        es_order(rbb, rbc)
+        assert b_pre0 == rp0
+        assert b_pre1 == rp1
+        assert c_pre0 == b_post0
+        assert c_pre1 == b_post1
+        rn[1] = c_post0
+        rn[GEN] = c_post1
+    rn0 = rn[1]
+    rn1 = rn[GEN]
+    rnp, rnd = value_nibbles(rn0, rn1, nib)
+
+    # ---- the witness's bytes, hashed to the address the step names ----
+    wh = HeapBuf(2)
+    if cfirst == 1:
+        if present == 1:
+            w0, w1 = es_credit_shape(tab, 1, 1, rpp, rnp, oip, odp, up, before, after, pgp, pdp, qa, acp_, pc, pb, ec, eb, nib)
+            wh[1] = w0
+            wh[GEN] = w1
+        else:
+            w0, w1 = es_credit_shape(tab, 1, 0, rpp, rnp, oip, odp, up, before, after, pgp, pdp, qa, acp_, pc, pb, ec, eb, nib)
+            wh[1] = w0
+            wh[GEN] = w1
+    else:
+        if present == 1:
+            w0, w1 = es_credit_shape(tab, 0, 1, rpp, rnp, oip, odp, up, before, after, pgp, pdp, qa, acp_, pc, pb, ec, eb, nib)
+            wh[1] = w0
+            wh[GEN] = w1
+        else:
+            w0, w1 = es_credit_shape(tab, 0, 0, rpp, rnp, oip, odp, up, before, after, pgp, pdp, qa, acp_, pc, pb, ec, eb, nib)
+            wh[1] = w0
+            wh[GEN] = w1
+    assert wh[1] == wa0
+    assert wh[GEN] == wa1
+
+    # ---- the manifest: the authority position, the witness, the authority evidence, the successor, the
+    # acceptance evidence as its one provenance entry ----
+    mm = HeapBuf(410)
+    for i in unroll(0, len(ES_TAG_MANIFEST)):
+        es_nib(mm, i, const(ES_TAG_MANIFEST[i]))
+    es_nib(mm, 34, 0)
+    for i in unroll(0, 4):
+        es_nib(mm, 35 + i, const(ES_ENV_MANIFEST[i]))
+    put_value(mm, 39, app)
+    put_value(mm, 71, wap)
+    put_value(mm, 103, aap)
+    es_nib(mm, 135, 1)
+    put_value(mm, 136, sap)
+    for i in unroll(168, 172):
+        es_nib(mm, i, 0)
+    es_nib(mm, 172, 1)
+    put_value(mm, 173, acp_)
+    manifest = es_hash(mm, 205)
+    mfp, mfd = value_nibbles(manifest[0], manifest[1], nib)
+
+    # ---- what the device's key signs for its successor ----
+    sm = HeapBuf(318)
+    for i in unroll(0, len(ES_TAG_SUBSTRATE)):
+        es_nib(sm, i, const(ES_TAG_SUBSTRATE[i]))
+    es_nib(sm, 30, 0)
+    put_value(sm, 31, gp)
+    put_value(sm, 63, dvp)
+    put_value(sm, 95, cpp)
+    put_value(sm, 127, odp)
+    signed = es_hash(sm, 159)
+    sgp, sgd = value_nibbles(signed[0], signed[1], nib)
+
+    # ---- the statement ----
+    cs = HeapBuf(1122)
+    for i in unroll(0, 32):
+        es_nib(cs, i, const(ES_TAG_CREDIT[i]))
+    es_nib(cs, 32, 0)
+    put_value(cs, 33, gp)
+    put_value(cs, 65, dvp)
+    put_u64_be(cs, 97, position2, nib)
+    put_value(cs, 105, rpp)
+    put_value(cs, 137, rnp)
+    put_value(cs, 169, mfp)
+    put_value(cs, 201, odp)
+    put_value(cs, 233, cpp)
+    put_value(cs, 265, sgp)
+    put_value(cs, 297, sap)
+    put_value(cs, 329, app)
+    put_value(cs, 361, aap)
+    put_value(cs, 393, wap)
+    put_value(cs, 425, tmp_)
+    put_value(cs, 457, t4p)
+    put_value(cs, 489, t5p)
+    put_value(cs, 521, acp_)
+    put_u64_be(cs, 553, amount, nib)
+    statement = es_hash(cs, 561)
+
+    # ---- A46's activation commitment ----
+    am = HeapBuf(322)
+    for i in unroll(0, len(ES_TAG_ACTIVATION)):
+        es_nib(am, i, const(ES_TAG_ACTIVATION[i]))
+    es_nib(am, 32, 0)
+    put_value(am, 33, nwp)
+    put_value(am, 65, gp)
+    put_value(am, 97, dvp)
+    put_value(am, 129, rpp)
+    c0 = es_hash(am, 161)
+    out[GEN ** 0] = g0
+    out[GEN ** 1] = g1
+    out[GEN ** 2] = dv0
+    out[GEN ** 3] = dv1
+    out[GEN ** 4] = rp0
+    out[GEN ** 5] = rp1
+    out[GEN ** 6] = rn0
+    out[GEN ** 7] = rn1
+    out[GEN ** 8] = int_limb(position, nib, 16)
+    out[GEN ** 9] = int_limb(position2, nib, 16)
+    out[GEN ** 10] = statement[0]
+    out[GEN ** 11] = statement[1]
+    out[GEN ** 12] = ap0
+    out[GEN ** 13] = ap1
+    out[GEN ** 14] = od0
+    out[GEN ** 15] = od1
+    out[GEN ** 16] = wa0
+    out[GEN ** 17] = wa1
+    out[GEN ** 18] = manifest[0]
+    out[GEN ** 19] = manifest[1]
+    out[GEN ** 20] = nw0
+    out[GEN ** 21] = nw1
+    out[GEN ** 22] = c0[0]
+    out[GEN ** 23] = c0[1]
+    out[GEN ** 24] = act
+    return
+
+
+def es_step(out):
+    # A step of a kind the program covers: a credit of a peer's debit (es_credit 1), else by es_kind 0 a transfer the
+    # device pays, 1 the faucet claim at position 1. The kind is in the statement's tag, so a step's statement names
+    # which it proved.
+    credit = hint_witness("es_credit")
+    assert credit * credit == credit
+    if credit == 1:
+        es_credit(out)
+    else:
+        kind = hint_witness("es_kind")
+        assert kind * kind == kind
+        if kind == 1:
+            es_faucet(out)
+        else:
+            es_debit(out)
     return
 
 

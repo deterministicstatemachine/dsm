@@ -21,6 +21,8 @@ pub const ECON_SOURCE: &str = include_str!("../../../guests/econ_step.py");
 pub const TAG_DEBIT_STATEMENT: &[u8] = b"DSM/economic-debit-statement/v1";
 /// Research build: what the program states of a faucet claim at position 1.
 pub const TAG_FAUCET_STATEMENT: &[u8] = b"DSM/economic-faucet-statement/v1";
+/// Research build: what the program states of a credit of a peer's debit.
+pub const TAG_CREDIT_STATEMENT: &[u8] = b"DSM/economic-credit-statement/v1";
 
 /// The program's source: the vault program's constants, the step's, the vault program's routines up to its
 /// variable-length hashing, then the step.
@@ -101,6 +103,10 @@ pub fn econ_placeholders() -> BTreeMap<String, String> {
         ),
         ("ES_RESERVE_ID_PLACEHOLDER", byte_list(&crate::econ::era_reserve_id(crate::facts::NETWORK))),
         ("ES_PAYOUT_PLACEHOLDER", byte_list(&crate::econ::ERA_FAUCET_PAYOUT.to_be_bytes())),
+        ("ES_TAG_CREDIT_PLACEHOLDER", byte_list(TAG_CREDIT_STATEMENT)),
+        ("ES_TAG_SOURCE_PLACEHOLDER", byte_list(crate::econ::TAG_SOURCE_PEER_DEBIT)),
+        ("ES_TAG_CONSUMED_KEY_PLACEHOLDER", byte_list(crate::econ::TAG_CONSUMED_SOURCE_KEY)),
+        ("ES_DEF_PLACEHOLDER", list(default_cells().iter().map(|b| crate::program::cell(b)))),
         (
             "ES_COMMIT_PLACEHOLDER",
             byte_list(&h(crate::econ::TAG_POLICY, &[&ERA_POLICY])),
@@ -108,7 +114,37 @@ pub fn econ_placeholders() -> BTreeMap<String, String> {
     ] {
         p.insert(k.to_string(), v);
     }
+    // A credit's default siblings, cut as each witness shape places them (`es_cut`): the first c bytes ending a cell,
+    // the rest beginning the next.
+    for c in CREDIT_CUTS {
+        let cut = |f: bool| {
+            list(default_cells().iter().map(|b| {
+                let mut out = [0u8; 16];
+                if f { out[16 - c..].copy_from_slice(&b[..c]) } else { out[..16 - c].copy_from_slice(&b[c..]) }
+                crate::program::cell(&out)
+            }))
+        };
+        p.insert(format!("ES_DF{c}_PLACEHOLDER"), cut(true));
+        p.insert(format!("ES_DR{c}_PLACEHOLDER"), cut(false));
+    }
     p
+}
+
+/// Where the credit witness's four shapes cut their sibling cells: 16 less each list's byte offset within a cell.
+pub const CREDIT_CUTS: [usize; 5] = [3, 7, 9, 11, 13];
+
+/// The 512 cells of the default node at each height, deepest first, as a witness lists siblings.
+fn default_cells() -> Vec<[u8; 16]> {
+    (0..crate::reference::HEIGHT)
+        .flat_map(|i| {
+            let d = crate::reference::default_node(i);
+            [d[..16].try_into().expect("16 bytes"), d[16..].try_into().expect("16 bytes")]
+        })
+        .collect()
+}
+
+fn list(cells: impl Iterator<Item = F128>) -> String {
+    format!("[{}]", cells.map(literal).collect::<Vec<_>>().join(", "))
 }
 
 pub fn econ_program() -> Program {
@@ -157,6 +193,7 @@ pub fn econ_hints(step: &DebitStep<'_>, position_prev: u64, root_prev: &D32) -> 
     let w = &step.witness;
     let mut streams: BTreeMap<&str, Vec<Vec<F128>>> = BTreeMap::new();
     let mut put = |name: &'static str, v: Vec<F128>| streams.entry(name).or_default().push(v);
+    put("es_credit", vec![F128::from(0u128)]);
     put("es_kind", vec![F128::from(0u128)]);
     for value in [
         &step.claim.genesis,
@@ -217,6 +254,7 @@ pub fn faucet_hints(step: &FaucetStep<'_>) -> (Witness, [F128; 2]) {
     let (s, m, w) = (&step.successor, &step.manifest, &step.witness);
     let mut streams: BTreeMap<&str, Vec<Vec<F128>>> = BTreeMap::new();
     let mut put = |name: &'static str, v: Vec<F128>| streams.entry(name).or_default().push(v);
+    put("es_credit", vec![F128::from(0u128)]);
     put("es_kind", vec![F128::from(1u128)]);
     for value in [
         &step.claim.genesis,
@@ -239,4 +277,135 @@ pub fn faucet_hints(step: &FaucetStep<'_>) -> (Witness, [F128; 2]) {
     put("es_path", w.siblings.iter().flat_map(cells).collect());
     let witness = streams.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
     (witness, cells(&faucet_statement(step)))
+}
+
+// ── A peer credit (research build) ───────────────────────────────────────────
+
+/// What a credit's step is made of: the device's register before, its successor's C, its manifest (the acceptance
+/// evidence its one provenance entry), its witness, and the payer's debit step whose carry holds the payer's terms.
+pub struct CreditInputs<'a> {
+    pub genesis: D32,
+    pub device: D32,
+    pub storage_set_id: D32,
+    pub position_prev: u64,
+    pub root_prev: D32,
+    pub c_dsm_plus: D32,
+    pub manifest: crate::econ::Manifest,
+    pub acceptance_addr: D32,
+    pub witness: crate::econ::CreditWitness,
+    pub amount: u64,
+    pub payer: &'a DebitStep<'a>,
+    pub payer_position_prev: u64,
+    pub payer_root_prev: D32,
+}
+
+/// The device's signing digest for its successor (`substrate_sign_digest`).
+pub fn credit_sign_digest(c: &CreditInputs<'_>) -> D32 {
+    h(crate::econ::TAG_SUBSTRATE_SIGN, &[&c.genesis, &c.device, &c.c_dsm_plus, &c.witness.operation_digest])
+}
+
+/// Research build: what the program states of a credit.
+pub fn credit_statement(c: &CreditInputs<'_>) -> D32 {
+    let (m, w, s) = (&c.manifest, &c.witness, &c.payer.successor);
+    h(
+        TAG_CREDIT_STATEMENT,
+        &[
+            &c.genesis,
+            &c.device,
+            &(c.position_prev + 1).to_be_bytes(),
+            &c.root_prev,
+            &w.root,
+            &m.addr,
+            &w.operation_digest,
+            &c.c_dsm_plus,
+            &credit_sign_digest(c),
+            &m.successor_addr,
+            &m.authority_position,
+            &m.authority_addr,
+            &m.witness_addr,
+            &debit_statement(c.payer, c.payer_position_prev, &c.payer_root_prev),
+            &s.cleared_operation_digest,
+            &s.c_dsm_plus,
+            &c.acceptance_addr,
+            &c.amount.to_be_bytes(),
+        ],
+    )
+}
+
+/// The one-hot over fold order (entry i is level 255 - i) at the first level where `first` and `second` differ.
+fn meet(first: &D32, second: &D32) -> Vec<F128> {
+    use crate::reference::{HEIGHT, get_bit};
+    let level = (0..HEIGHT).find(|&l| get_bit(first, l) != get_bit(second, l)).expect("two distinct keys");
+    (0..HEIGHT).map(|i| F128::from(u128::from(i == HEIGHT - 1 - level))).collect()
+}
+
+/// A credit's hint streams, in the order the program pops them, and its public input.
+pub fn credit_hints(c: &CreditInputs<'_>) -> (Witness, [F128; 2]) {
+    use crate::econ::CreditLeaf;
+    let (m, w, p) = (&c.manifest, &c.witness, c.payer);
+    let mut streams: BTreeMap<&str, Vec<Vec<F128>>> = BTreeMap::new();
+    let mut put = |name: &'static str, v: Vec<F128>| streams.entry(name).or_default().push(v);
+    put("es_credit", vec![F128::from(1u128)]);
+    let src = &w.source;
+    for value in [
+        &c.genesis,
+        &c.device,
+        &c.root_prev,
+        &c.c_dsm_plus,
+        &m.authority_position,
+        &m.authority_addr,
+        &m.successor_addr,
+        &m.witness_addr,
+        &c.storage_set_id,
+        &w.operation_digest,
+        &c.acceptance_addr,
+        &src.peer_genesis,
+        &src.peer_devid,
+        &c.payer_root_prev,
+        &p.witness.root,
+        &p.manifest.addr,
+        &p.successor.operation_digest,
+        &p.successor.cleared_operation_digest,
+        &p.successor.c_dsm_plus,
+        &p.successor.sign_digest,
+        &p.manifest.successor_addr,
+        &p.manifest.authority_position,
+        &p.manifest.authority_addr,
+        &p.manifest.witness_addr,
+    ] {
+        put("es_value", cells(value).to_vec());
+    }
+    let consumed = w.mutations.iter().position(|(l, _)| matches!(l, CreditLeaf::Consumed { .. })).expect("a consumed leaf");
+    let (balance_leaf, balance_siblings) = &w.mutations[1 - consumed];
+    let before = match balance_leaf {
+        CreditLeaf::Balance { before, .. } => *before,
+        CreditLeaf::Consumed { .. } => panic!("two consumed leaves"),
+    };
+    for v in [c.position_prev, src.peer_position, c.amount, before] {
+        put("es_digits", digits_u128(u128::from(v), 16));
+    }
+    let bit = |b: bool| F128::from(u128::from(b));
+    put("es_act", vec![bit(c.position_prev == 0)]);
+    put("es_cfirst", vec![bit(consumed == 0)]);
+    put("es_present", vec![bit(before != 0)]);
+    put("es_path_c", w.mutations[consumed].1.iter().flat_map(cells).collect());
+    put("es_path_b", balance_siblings.iter().flat_map(cells).collect());
+    let defaults = default_cells();
+    let flags = |siblings: &[D32]| -> Vec<F128> {
+        siblings
+            .iter()
+            .flat_map(|s| [&s[..16], &s[16..]])
+            .zip(&defaults)
+            .map(|(c, d)| F128::from(u128::from(c == &d[..])))
+            .collect()
+    };
+    put("es_def_c", flags(&w.mutations[consumed].1));
+    put("es_def_b", flags(balance_siblings));
+    let source_id = crate::econ::peer_debit_source_id(src);
+    let kc = crate::econ::consumed_source_key(&c.genesis, &c.device, &source_id);
+    let kb = crate::econ::balance_key(&c.genesis, &c.device, &h(crate::econ::TAG_POLICY, &[&crate::econ::ERA_POLICY]));
+    let (first, second) = if consumed == 0 { (kc, kb) } else { (kb, kc) };
+    put("es_meet", meet(&first, &second));
+    let witness = streams.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    (witness, cells(&credit_statement(c)))
 }
