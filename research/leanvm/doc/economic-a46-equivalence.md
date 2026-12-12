@@ -426,3 +426,19 @@ or the proof structure.
   - A first version built the table for the deferred claims instead of accumulating. It cost 0.9 s a payment, and
     was replaced.
 - **History.** Unchanged: the two positions agree within noise, and the receiver reads one cell.
+
+**The figures are peak process RSS, not the heap.**
+- The phone's `peak_mb` is `getrusage`'s `ru_maxrss`: the kernel's high-water mark of the process's resident set.
+  It is not the tracked heap.
+- Checked three ways on the A16, during the one-process payment.
+- The payment took about 21 s in these runs, because the outside poller shares the CPU. The timings in the table
+  above stand.
+
+| Payment | Kernel VmHWM, read inside the process at the end | Max VmRSS, polled from outside every 20 ms | Tracked heap peak |
+|---|---|---|---|
+| position 2 | 895,548 kB = 874.6 MiB = **9.17 × 10⁸ bytes** | 870 MiB | 865 MiB |
+| position 489 | 820,888 kB = 801.6 MiB = 8.41 × 10⁸ bytes | 801 MiB | 791 MiB |
+| position 2, previous binary | 1,032,576 kB = 1,008 MiB = 1.06 × 10⁹ bytes | 1,008 MiB | not counted |
+
+- `peak_mb` equals VmHWM. The resident set includes about 5 MB of mapped binary (RssFile) above the heap.
+- The outside poll comes within 5 MiB of VmHWM; it samples, so it can miss the exact moment.

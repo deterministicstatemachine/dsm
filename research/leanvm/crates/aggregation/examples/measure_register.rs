@@ -49,6 +49,20 @@ fn peak_mb() -> f64 {
     (usage.max_rss as u64 * unit) as f64 / (1024.0 * 1024.0)
 }
 
+/// The kernel's own account of this process's resident memory (`/proc/self/status`, Linux and Android): its peak
+/// (VmHWM) and now (VmRSS), with the resident anonymous, file and shared parts.
+fn kernel_rss() -> String {
+    match std::fs::read_to_string("/proc/self/status") {
+        Ok(status) => status
+            .lines()
+            .filter(|l| ["VmHWM", "VmRSS", "RssAnon", "RssFile", "RssShmem"].iter().any(|k| l.starts_with(k)))
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>()
+            .join(", "),
+        Err(_) => "no /proc/self/status here".to_string(),
+    }
+}
+
 /// The heap this process holds, and its high-water mark since `mark` last lowered it: what each allocation adds,
 /// counted on the system allocator.
 mod heap {
@@ -57,6 +71,14 @@ mod heap {
 
     pub static LIVE: AtomicUsize = AtomicUsize::new(0);
     pub static PEAK: AtomicUsize = AtomicUsize::new(0);
+    /// The process's high-water mark, never lowered.
+    pub static MAX: AtomicUsize = AtomicUsize::new(0);
+
+    fn grew(by: usize) {
+        let now = LIVE.fetch_add(by, Relaxed) + by;
+        PEAK.fetch_max(now, Relaxed);
+        MAX.fetch_max(now, Relaxed);
+    }
 
     pub struct Counting;
 
@@ -65,14 +87,14 @@ mod heap {
         unsafe fn alloc(&self, l: Layout) -> *mut u8 {
             let p = unsafe { System.alloc(l) };
             if !p.is_null() {
-                PEAK.fetch_max(LIVE.fetch_add(l.size(), Relaxed) + l.size(), Relaxed);
+                grew(l.size());
             }
             p
         }
         unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
             let p = unsafe { System.alloc_zeroed(l) };
             if !p.is_null() {
-                PEAK.fetch_max(LIVE.fetch_add(l.size(), Relaxed) + l.size(), Relaxed);
+                grew(l.size());
             }
             p
         }
@@ -84,7 +106,7 @@ mod heap {
             let q = unsafe { System.realloc(p, l, new) };
             if !q.is_null() {
                 if new > l.size() {
-                    PEAK.fetch_max(LIVE.fetch_add(new - l.size(), Relaxed) + new - l.size(), Relaxed);
+                    grew(new - l.size());
                 } else {
                     LIVE.fetch_sub(l.size() - new, Relaxed);
                 }
@@ -509,6 +531,11 @@ fn main() {
             let s = head.0.economic.expect("K_q");
             assert_eq!((s.kind, s.position, s.owed), (EconomicKind::Carry, q, [0; 32]), "K_q owes nothing");
             println!("payment {q}: six proofs in {:.0} ms, peak_mb={:.0}", t.elapsed().as_secs_f64() * 1e3, peak_mb());
+            println!(
+                "payment {q}: kernel {}; heap peak {:.0} MiB",
+                kernel_rss(),
+                heap::mib(heap::MAX.load(std::sync::atomic::Ordering::Relaxed))
+            );
             save_node(&format!("{dir}/k{q}.node"), &head);
         }
         Some("progmem") => {
