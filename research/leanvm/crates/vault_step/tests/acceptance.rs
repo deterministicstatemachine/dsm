@@ -220,3 +220,32 @@ fn a_changed_bundle_byte_is_refused_or_changes_what_is_signed() {
         }
     }
 }
+
+#[test]
+fn the_committed_key_tree_opens_and_appends_as_the_set_admits() {
+    use vault_step::ek::{KeyTree, key_appended, key_holds, key_leaf};
+    let f = vector_fields(CREDIT).expect("the vector's fields");
+    let c = case(&f);
+    let mut tree = KeyTree::default();
+    for (_, bytes) in &c.steps {
+        let s = ek::step(bytes).expect("an EK step");
+        let (signer, _) = signer_by_ak(&c)(&s);
+        let (e, n) = (tree.commitment(), tree.count());
+        let leaf = key_leaf(&signer, &s.addr, &s.ek_pk);
+        let after = key_appended(&e, n, &leaf, &tree.siblings(n)).expect("appended at the count");
+        tree.append(&signer, &s.addr, &s.ek_pk);
+        assert_eq!(after, tree.commitment(), "the append the program makes is the tree's");
+        // A filled leaf cannot be written again: the siblings at an old index fold the old leaf, not the empty one.
+        assert!(key_appended(&tree.commitment(), n, &leaf, &tree.siblings(n)).is_err());
+    }
+    for (_, bytes) in &c.steps {
+        let s = ek::step(bytes).expect("an EK step");
+        let (signer, _) = signer_by_ak(&c)(&s);
+        let (i, key) = tree.find(&signer, &s.addr).expect("taken in");
+        let leaf = key_leaf(&signer, &s.addr, &key);
+        assert!(key_holds(&tree.commitment(), tree.count(), i, &leaf, &tree.siblings(i)));
+        let other = if signer == c.a.0 { c.b.0 } else { c.a.0 };
+        assert!(!key_holds(&tree.commitment(), tree.count(), i, &key_leaf(&other, &s.addr, &key), &tree.siblings(i)));
+        assert!(!key_holds(&tree.commitment(), tree.count() + 1, i, &leaf, &tree.siblings(i)), "bound to the count");
+    }
+}

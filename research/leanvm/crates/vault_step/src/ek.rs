@@ -182,3 +182,90 @@ impl Keys {
         Ok(())
     }
 }
+
+// ------------------------------------------------------------------------------------------------- the committed set
+
+/// A research tag: with its zero byte one cell. The protocol's own is chosen with the specs.
+pub const TAG_KEY_LEAF: &[u8; 15] = b"RESEARCH/EKEY/0";
+
+/// A key entry's leaf: BLAKE3(tag ‖ 0 ‖ signer ‖ step address ‖ key), 144 bytes, one chunk. The signer and the
+/// step's address together name the step in the signer's chain; the step's own certificate bound its key to its
+/// `h_n`.
+pub fn key_leaf(signer: &D32, addr: &D32, key: &[u8; spx::PK_BYTES]) -> D32 {
+    let mut m = [0u8; 144];
+    m[..15].copy_from_slice(TAG_KEY_LEAF);
+    m[16..48].copy_from_slice(signer);
+    m[48..80].copy_from_slice(addr);
+    m[80..144].copy_from_slice(key);
+    *blake3::hash(&m).as_bytes()
+}
+
+/// The authenticated keys as a carry states them: a fixed tree of [`crate::history::DEPTH`] levels whose leaf i is
+/// the i-th key taken in, bound to the count, `E = top(root, count)` ([`crate::history::top`]). An opening is one
+/// leaf's siblings; taking a key in writes the empty leaf at the count by its siblings. The tree is the same shape as
+/// the register's history (`history.rs`), its leaves under another tag.
+#[derive(Clone, Debug, Default)]
+pub struct KeyTree {
+    leaves: Vec<D32>,
+    index: std::collections::BTreeMap<(D32, D32), (u64, [u8; spx::PK_BYTES])>,
+}
+
+/// The node at height `l`, index `i`, of the tree over `leaves` (the empty leaf past them).
+fn tree_node(leaves: &[D32], l: usize, i: u64) -> D32 {
+    if (i << l) >= leaves.len() as u64 {
+        return crate::history::empty(l);
+    }
+    if l == 0 {
+        return leaves[i as usize];
+    }
+    crate::history::node(&tree_node(leaves, l - 1, 2 * i), &tree_node(leaves, l - 1, 2 * i + 1))
+}
+
+impl KeyTree {
+    pub fn count(&self) -> u64 {
+        self.leaves.len() as u64
+    }
+
+    pub fn root(&self) -> D32 {
+        tree_node(&self.leaves, crate::history::DEPTH, 0)
+    }
+
+    /// `E`, what a carry states.
+    pub fn commitment(&self) -> D32 {
+        crate::history::top(&self.root(), self.count())
+    }
+
+    /// Leaf i's siblings, lowest first.
+    pub fn siblings(&self, i: u64) -> Vec<D32> {
+        (0..crate::history::DEPTH).map(|l| tree_node(&self.leaves, l, (i >> l) ^ 1)).collect()
+    }
+
+    /// The entry of `signer`'s step at `addr`: its index and key.
+    pub fn find(&self, signer: &D32, addr: &D32) -> Option<(u64, [u8; spx::PK_BYTES])> {
+        self.index.get(&(*signer, *addr)).copied()
+    }
+
+    /// Take a key in at the count: what [`Keys::take`] admits, here recorded in the committed tree.
+    pub fn append(&mut self, signer: &D32, addr: &D32, key: &[u8; spx::PK_BYTES]) {
+        let at = self.count();
+        self.index.entry((*signer, *addr)).or_insert((at, *key));
+        self.leaves.push(key_leaf(signer, addr, key));
+    }
+}
+
+/// Whether `E` states the key entry at index `i` by its siblings: `E = top(fold(leaf, i), count)`, `i < count`.
+pub fn key_holds(e: &D32, count: u64, i: u64, leaf: &D32, siblings: &[D32]) -> bool {
+    i < count
+        && siblings.len() == crate::history::DEPTH
+        && crate::history::top(&crate::history::fold(*leaf, i, siblings), count) == *e
+}
+
+/// `E` after a key is taken in: the empty leaf at the count (checked against `e` by its siblings) written with `leaf`.
+pub fn key_appended(e: &D32, count: u64, leaf: &D32, siblings: &[D32]) -> Checked<D32> {
+    require(siblings.len() == crate::history::DEPTH && count >> crate::history::DEPTH == 0, "the key tree is full")?;
+    require(
+        crate::history::top(&crate::history::fold([0u8; 32], count, siblings), count) == *e,
+        "the siblings are not the key tree's at its count",
+    )?;
+    Ok(crate::history::top(&crate::history::fold(*leaf, count, siblings), count + 1))
+}
