@@ -361,7 +361,7 @@ pub(crate) fn build(program: &Program, exec: &Execution, l: Layout) -> Witness {
             let cells = CELLS.map(|(operand, step)| exec.mem.word((row.fp + offsets[operand] + step) as usize));
             compression(&cells)
         });
-        crate::blake3flock::place(&blocks, windows[QFLOCK])
+        crate::blake3flock::place(blocks, windows[QFLOCK])
     });
     drop(windows);
     Witness {

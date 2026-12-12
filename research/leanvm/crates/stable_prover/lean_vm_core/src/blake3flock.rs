@@ -80,13 +80,13 @@ pub(crate) fn output(c: &Compression) -> [F128; 2] {
     [F128::new(limb(0), limb(1)), F128::new(limb(2), limb(3))]
 }
 
-/// Flock's witness of the run, kept from the build: its packed `z`, `A z` and `B z`, and the lincheck's stripes.
+/// What Flock's reduction of the run needs: the instance count and the compressions its witness is built from.
 pub(crate) struct Reduction {
     n_blocks: usize,
-    z_packed: Vec<u64>,
-    a_packed: Vec<u64>,
-    b_packed: Vec<u64>,
-    z_lincheck: Vec<u8>,
+    /// The compressions, from which [`Reduction::prove`] rebuilds Flock's witness when its turn comes: the witness
+    /// (four times `q_flock`'s size) is not held through the commitment, the bus and the table sumcheck, whose peak it
+    /// would raise. The rebuild is the same function of the same compressions, so the proof is the same.
+    blocks: Vec<Compression>,
 }
 
 impl Reduction {
@@ -94,11 +94,13 @@ impl Reduction {
     /// `offset` of the stack. Its point is over the instance-major word index (word bits low); `q_flock` is committed
     /// slot-major, so the two halves of the point trade places, as the verifier's do.
     pub(crate) fn prove(&self, ps: &mut ProverState, offset: usize) -> RingSwitchOpen {
+        let (z_packed, a_packed, b_packed, z_lincheck) = tracing::info_span!("Rebuild witness")
+            .in_scope(|| generate_witness_with_ab_packed_and_lincheck(&self.blocks, self.n_blocks.trailing_zeros() as usize));
         let claim: SliceClaim = Blake2sSetup::new(self.n_blocks).prove_reduction_precomputed(
-            &self.z_packed,
-            &self.a_packed,
-            &self.b_packed,
-            &self.z_lincheck,
+            &z_packed,
+            &a_packed,
+            &b_packed,
+            &z_lincheck,
             ps,
         );
         let point = &claim.suffix_point;
@@ -111,21 +113,14 @@ impl Reduction {
 
 /// Build Flock's witness of `blocks`, padded to `window.len() >> 8` instances with its padding instance, and write it
 /// slot-major over `window`, `q_flock`.
-pub(crate) fn place(blocks: &[Compression], window: &mut [F64]) -> Reduction {
+pub(crate) fn place(blocks: Vec<Compression>, window: &mut [F64]) -> Reduction {
     let n = window.len() >> QFLOCK_SLOT_BITS;
     assert!(n.is_power_of_two() && blocks.len() <= n, "q_flock holds every instance");
-    let (z_packed, a_packed, b_packed, z_lincheck) =
-        generate_witness_with_ab_packed_and_lincheck(blocks, n.trailing_zeros() as usize);
+    let (z_packed, _, _, _) = generate_witness_with_ab_packed_and_lincheck(&blocks, n.trailing_zeros() as usize);
     let slots = 1 << QFLOCK_SLOT_BITS;
     assert_eq!(z_packed.len(), slots * n);
     parallel::fill(window, |i| F64(z_packed[(i % n) * slots + i / n]));
-    Reduction {
-        n_blocks: n,
-        z_packed,
-        a_packed,
-        b_packed,
-        z_lincheck,
-    }
+    Reduction { n_blocks: n, blocks }
 }
 
 #[cfg(test)]
