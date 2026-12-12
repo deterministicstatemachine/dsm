@@ -2,7 +2,7 @@
 //! as the program holds them, and programs built from its functions with a main of a test's own.
 
 use crate::bundle_stream::{
-    self as bst, CanonicalArm, Frame, Msg, Op, State, Stream, cv_bytes, SLOTS,
+    self as bst, CanonicalArm, Frame, Msg, Op, RunKind, Sig, State, Stream, cv_bytes, SLOTS,
 };
 use crate::program::{cell, cells, gp, literal, Witness};
 use crate::reference::D32;
@@ -119,7 +119,6 @@ pub fn placeholders() -> BTreeMap<String, String> {
         ("END_MSG_PLACEHOLDER", list(END_MSGS)),
         ("END_LVL_PLACEHOLDER", list(end_msgs.iter().map(|m| bst::msg_level(*m)))),
         ("END_NREQ_PLACEHOLDER", list(end_msgs.iter().map(|m| bst::required_count(*m)))),
-        ("BS_SIG0_PLACEHOLDER", cell_list(&stream_cells(&Stream::tagged(crate::credit_facts::TAG_SIG_BYTES)))),
         ("BS_OP0_PLACEHOLDER", cell_list(&stream_cells(&Stream::default()))),
         ("BS_OPT0_PLACEHOLDER", cell_list(&stream_cells(&Stream::tagged(crate::econ::TAG_OPERATION_DIGEST)))),
         ("BS_EK0_PLACEHOLDER", cell_list(&stream_cells(&ek_start()))),
@@ -135,11 +134,28 @@ pub fn placeholders() -> BTreeMap<String, String> {
     .collect()
 }
 
-/// The program of the file's functions and `main`.
-pub fn program_with(main: &str) -> Program {
+/// The source of the file's functions, the SPX256f check's (which verifies each signature in place), and `main`,
+/// with the placeholders it is parsed with.
+pub fn source_with(main: &str) -> (String, BTreeMap<String, String>) {
     let at = SOURCE.find(MAIN).expect("the main marker") + MAIN.len();
-    let source = format!("{}\n{main}", &SOURCE[..at]);
-    let ast = zkdsl_compiler::parse_with_replacements(&source, &placeholders()).expect("the bundle segment program parses");
+    let sx_functions = "# ======================================================================== spx256f: functions";
+    let sx_main = "# ======================================================================== spx256f: main";
+    let (sx_consts, sx_rest) = crate::spx::SOURCE.split_once(sx_functions).expect("the SPX256f program's functions");
+    let (sx_defs, _) = sx_rest.split_once(sx_main).expect("the SPX256f program's main");
+    let shared = ["from snark_lib", "Y_TOWER =", "TWO_32 =", "B3_IV0 =", "B3_IV1 ="];
+    let sx_consts: String =
+        sx_consts.lines().filter(|l| !shared.iter().any(|x| l.starts_with(x))).map(|l| format!("{l}\n")).collect();
+    let (consts, defs) = SOURCE[..at].split_at(SOURCE.find("\ndef ").expect("the functions"));
+    let source = format!("{consts}\n{sx_consts}\n{sx_functions}{sx_defs}\n{defs}\n{main}");
+    let mut map = placeholders();
+    map.extend(crate::spx::placeholders());
+    (source, map)
+}
+
+/// The program of [`source_with`].
+pub fn program_with(main: &str) -> Program {
+    let (source, map) = source_with(main);
+    let ast = zkdsl_compiler::parse_with_replacements(&source, &map).expect("the bundle segment program parses");
     Program::from(zkdsl_compiler::compile(&ast))
 }
 
@@ -226,9 +242,9 @@ fn committing(s: &State) -> bool {
     })
 }
 
-/// The decode's state as the program holds it between segments: its cells (the stream pointers zero) and its three
-/// streams (the commitment's, and a run's two, zero when none).
-pub fn state_cells(s: &State) -> (Vec<F128>, [Vec<F128>; 3]) {
+/// The decode's state as the program holds it between segments: its cells (the stream pointers zero) and its two
+/// streams (the commitment's, and a run's, zero when none).
+pub fn state_cells(s: &State) -> (Vec<F128>, [Vec<F128>; 2]) {
     let one = gp(0);
     let mut c = zeros(STATE_CELLS);
     let p = gp(M_OFF + s.p);
@@ -240,10 +256,10 @@ pub fn state_cells(s: &State) -> (Vec<F128>, [Vec<F128>; 3]) {
         g.request_sig.is_some(),
         g.operation.is_some(),
         g.cert_a.is_some(),
-        g.sig_a.is_some(),
+        g.sig_a,
         g.pk_a_read,
         g.cert_b.is_some(),
-        g.sig_b.is_some(),
+        g.sig_b,
         g.pk_b_read,
         g.countersign_c,
     ]
@@ -274,6 +290,13 @@ pub fn state_cells(s: &State) -> (Vec<F128>, [Vec<F128>; 3]) {
             c[b + 5] = hc[1];
         }
     }
+    // Where the request's kept signature and operation begin (positions, zero until taken).
+    if let Some(x) = g.request_sig {
+        c[50] = gp(M_OFF + x);
+    }
+    if let Some(x) = g.operation_at {
+        c[51] = gp(M_OFF + x);
+    }
     let mut put = |at: usize, v: Option<D32>| {
         if let Some(v) = v {
             let vc = cells(&v);
@@ -281,20 +304,14 @@ pub fn state_cells(s: &State) -> (Vec<F128>, [Vec<F128>; 3]) {
             c[50 + at + 1] = vc[1];
         }
     };
-    put(0, g.request_sig);
-    put(2, g.operation.map(|o| o.0));
-    put(4, g.operation.map(|o| o.1));
+    put(2, g.operation);
     put(6, g.devid_a);
     put(8, g.devid_b);
     put(10, g.parent_tip);
     put(12, g.child_tip);
     put(14, g.commitment);
-    put(16, g.cert_a.map(|x| x.0));
-    put(18, g.cert_a.map(|x| x.1));
-    put(20, g.sig_a);
-    put(22, g.cert_b.map(|x| x.0));
-    put(24, g.cert_b.map(|x| x.1));
-    put(26, g.sig_b);
+    put(18, g.cert_a);
+    put(24, g.cert_b);
     put(28, g.b_parent);
     put(30, g.b_child);
     c[82] = F128::new(u64::from(g.a_prior_read), 0);
@@ -305,10 +322,11 @@ pub fn state_cells(s: &State) -> (Vec<F128>, [Vec<F128>; 3]) {
         Some(st) => stream_cells(st),
         None => zeros(STREAM_CELLS),
     };
-    (c, [stream_cells(&s.commit), stream(&s.sig), stream(&s.second)])
+    (c, [stream_cells(&s.commit), stream(&s.second)])
 }
 
-/// The values given ahead, as the program takes them: A's key, B's key, A's prior flag and prior, B's.
+/// The values given ahead, as the program takes them: A's key, B's key, A's prior flag and prior, B's; then the
+/// payer's AK, each side's EK predecessor, and the four messages (cert A's, SIG a's, cert B's, sig b's).
 pub fn ahead_cells(a: &bst::Ahead) -> Vec<F128> {
     let mut out: Vec<F128> = a.pk_a.chunks(16).map(cell).collect();
     out.extend(a.pk_b.chunks(16).map(cell));
@@ -319,7 +337,24 @@ pub fn ahead_cells(a: &bst::Ahead) -> Vec<F128> {
             None => out.extend(zeros(2)),
         }
     }
+    for k in [&a.signers.sender_ak, &a.signers.prev_a, &a.signers.prev_b] {
+        out.extend(k.chunks(16).map(cell));
+    }
+    for m in &a.messages {
+        out.extend(cells(m));
+    }
     out
+}
+
+/// A signature's check, as the program pops its streams.
+fn spx_streams(w: &mut Streams, (hints, _): (Witness, [F128; 2])) {
+    for (name, entries) in hints {
+        if matches!(name.as_str(), "sx_r" | "sx_fors_sk" | "sx_kids" | "sx_wots") {
+            for e in entries {
+                w.push(&name, e);
+            }
+        }
+    }
 }
 
 /// A varint's byte count at q (at most ten counted).
@@ -345,6 +380,28 @@ pub fn step_hints(arms: &Arms, b: &[u8], s: &State, op: Op, w: &mut Streams) {
         Op::Run { take, .. } => {
             w.push("bs_op", vec![gp(u64::from(arms.run() + bst::run_code(s.kind)))]);
             w.push("bs_take", vec![gp(take)]);
+            // A signature checked in this piece's bytes; SIG A at the later of its signature and operation.
+            let a = &s.ahead;
+            let piece = &b[s.p as usize..(s.p + take) as usize];
+            let at = |p: u64, n: u64| &b[p as usize..(p + n) as usize];
+            let (sig, op) = (bst::SIG_BYTES, bst::OPERATION_BYTES);
+            match s.kind {
+                RunKind::Sig(Sig::CertA) => spx_streams(w, crate::spx::hints(&a.signers.prev_a, &a.messages[0], piece)),
+                RunKind::Sig(Sig::SigA) => spx_streams(w, crate::spx::hints(&a.pk_a, &a.messages[1], piece)),
+                RunKind::Sig(Sig::CertB) => spx_streams(w, crate::spx::hints(&a.signers.prev_b, &a.messages[2], piece)),
+                RunKind::Sig(Sig::SigB) => spx_streams(w, crate::spx::hints(&a.pk_b, &a.messages[3], piece)),
+                RunKind::RequestSig => {
+                    if let Some(o) = s.got.operation_at {
+                        spx_streams(w, crate::spx::message_hints(&a.signers.sender_ak, at(o, op), piece));
+                    }
+                }
+                RunKind::Op => {
+                    if let Some(g) = s.got.request_sig {
+                        spx_streams(w, crate::spx::message_hints(&a.signers.sender_ak, piece, at(g, sig)));
+                    }
+                }
+                RunKind::Plain => {}
+            }
         }
         Op::End(msg) => {
             let e = END_MSGS.iter().position(|&c| c == bst::msg_code(msg)).expect("an end arm") as u32;
@@ -442,6 +499,18 @@ pub fn arm_hints(arms: &Arms, b: &[u8], s: &State, arm: u32, w: &mut Streams) {
         }
     } else if arm >= arms.run() && arm < arms.req() {
         w.push("bs_take", vec![gp(s.run)]);
+        let a = &s.ahead;
+        let piece = &b[s.p as usize..(s.p + s.run).min(b.len() as u64) as usize];
+        let code = arm - arms.run();
+        if piece.len() == crate::spx::SIG_BYTES && (2..=5).contains(&code) {
+            let (k, m) = match code {
+                3 => (&a.signers.prev_a, &a.messages[0]),
+                2 => (&a.pk_a, &a.messages[1]),
+                5 => (&a.signers.prev_b, &a.messages[2]),
+                _ => (&a.pk_b, &a.messages[3]),
+            };
+            spx_streams(w, crate::spx::hints(k, m, piece));
+        }
     } else if arm >= arms.req() {
         let n1 = varint_len(b, s.p);
         w.push("bs_n", vec![gp(n1 - 1)]);
@@ -461,8 +530,8 @@ fn cell_bytes(c: F128) -> [u8; 16] {
     b
 }
 
-/// The state's digest as a segment states it: BLAKE3 of the state's cells (its stream pointers zero), its three
-/// streams, the address's stream and the values given ahead, 256 cells.
+/// The state's digest as a segment states it: BLAKE3 of the state's cells (its stream pointers zero), its two
+/// streams, the address's stream and the values given ahead, 237 cells.
 pub fn state_digest(s: &State) -> D32 {
     let (mut c, streams) = state_cells(s);
     for i in [10, 11, 12] {
@@ -473,7 +542,7 @@ pub fn state_digest(s: &State) -> D32 {
     }
     c.extend(stream_cells(&s.addr));
     c.extend(ahead_cells(&s.ahead));
-    debug_assert_eq!(c.len(), 256);
+    debug_assert_eq!(c.len(), 237);
     let bytes: Vec<u8> = c.into_iter().flat_map(cell_bytes).collect();
     *blake3::hash(&bytes).as_bytes()
 }
@@ -509,7 +578,7 @@ pub fn segment_hints(b: &[u8], from: &State, steps: &[(State, Op)], x1: u64, fir
     } else {
         let (c, streams) = state_cells(from);
         w.push("bs_s0", c);
-        for (name, st) in ["bs_c0s", "bs_c1s", "bs_c2s"].iter().zip(streams) {
+        for (name, st) in ["bs_c0s", "bs_c2s"].iter().zip(streams) {
             w.push(name, st);
         }
         w.push("bs_ads", stream_cells(&from.addr));
@@ -551,18 +620,19 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// The bundle cut near the bundle offsets `cuts` (a run is cut exactly there, a field at the first boundary
-    /// after); `None` when the reference refuses the bundle.
-    pub fn new(b: &[u8], cuts: &[u64]) -> Option<Plan> {
+    /// The bundle cut near the bundle offsets `cuts` (a plain run is cut exactly there; a field, a signature, a
+    /// certificate or the operation at the first boundary after where a segment may end), its signatures by
+    /// `signers`; `None` when the reference refuses the bundle.
+    pub fn new(b: &[u8], signers: &crate::credit_facts::Signers, cuts: &[u64]) -> Option<Plan> {
         let next_cut = |p: u64| cuts.iter().copied().find(|&c| c > p);
-        let (trace, last, fact) = crate::bundle_stream::trace_until(b, &|p| next_cut(p).map(|c| c - p));
+        let (trace, last, fact) = crate::bundle_stream::trace_until(b, signers, &|p| next_cut(p).map(|c| c - p));
         let fact = fact.ok()?;
         let mut segments: Vec<Segment> = Vec::new();
         let mut cur: Option<Segment> = None;
         for (s, op) in trace {
             let start_new = match &cur {
                 None => true,
-                Some(seg) => cuts.iter().any(|&c| c > seg.from.p && c <= s.p),
+                Some(seg) => s.cuttable() && cuts.iter().any(|&c| c > seg.from.p && c <= s.p),
             };
             if start_new {
                 if let Some(mut seg) = cur.take() {

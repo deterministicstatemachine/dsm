@@ -9,11 +9,17 @@ mod bundle_cases;
 use vault_step::bundle_seg_program::{
     ahead_cells, arm_hints, byte_cells, program_with, state_cells, step_hints, Arms, Streams, M_OFF, STATE_CELLS,
 };
-use vault_step::bundle_stream::{prover_ahead, request_lasts, trace_until, trace_with, Ahead, State};
+use vault_step::bundle_stream::{prover_ahead, request_lasts, trace_until, trace_with, zero_ahead, Ahead, State};
+use vault_step::credit_facts::Signers;
 use vault_step::program::gp;
 
 const CREDIT: &[u8] =
     include_bytes!("../../../../../dsm_client/deterministic_state_machine/dsm/tests/vectors/economic_credit.bin");
+
+fn signers() -> Signers {
+    let f = vault_step::econ::vector_fields(CREDIT).expect("the vector");
+    vault_step::econ_program::credit_vector_signers(&f).expect("the credit's signers")
+}
 
 fn bundle() -> Vec<u8> {
     let f = vault_step::econ::vector_fields(CREDIT).expect("the vector");
@@ -39,7 +45,6 @@ def main():
     n64 = n32 * n32
     sts = HeapBuf(n64 * n64 * GEN ** BS_STW)
     c0 = HeapBuf(BS_SW)
-    c1 = HeapBuf(BS_SW)
     c2s = HeapBuf(BS_SW)
     raw = HeapBuf(BS_USED)
     want = HeapBuf(BS_USED)
@@ -53,19 +58,22 @@ def main():
         hint_witness(src[g16 : g16 + 16], "t_src")
     hint_witness(raw[0:BS_USED], "t_s0")
     hint_witness(c0[0:BS_SW], "t_c0")
-    hint_witness(c1[0:BS_SW], "t_c1")
     hint_witness(c2s[0:BS_SW], "t_c2")
     for i in unroll(0, BS_USED):
         if const(i == C_CPTR):
             sts[GEN ** i] = c0
         elif const(i == C_SPTR):
-            sts[GEN ** i] = c1
+            sts[GEN ** i] = 0
         elif const(i == C_XPTR):
             sts[GEN ** i] = c2s
         else:
             sts[GEN ** i] = raw[GEN ** i]
     done = bs_steps(tab, src, kb, sts, n)
     f = sts * n64 * n64
+    # As a segment ends: a committed stretch open at the end taken up to it (the reference's state has the commitment
+    # up to date at every step).
+    x1 = f[1]
+    cpe = bs_coff(tab, src, f, x1)
     hint_witness(want[0:BS_USED], "t_want")
     for i in unroll(0, BS_USED):
         if const(i == C_CPTR):
@@ -74,14 +82,19 @@ def main():
             x = 0
         elif const(i == C_XPTR):
             x = 0
+        elif const(i == C_CFROM):
+            assert 1 + f[GEN ** C_CON] * (x1 + 1) == want[GEN ** i]
         else:
             assert f[GEN ** i] == want[GEN ** i]
-    for j in unroll(0, 3):
-        ws = StackBuf(BS_SW)
-        hint_witness(ws, "t_ws")
-        st = f[GEN ** (C_CPTR + j)]
-        for i in unroll(0, BS_SW):
-            assert st[GEN ** i] == ws[i]
+    wc = StackBuf(BS_SW)
+    hint_witness(wc, "t_ws")
+    for i in unroll(0, BS_SW):
+        assert cpe[GEN ** i] == wc[i]
+    wx = StackBuf(BS_SW)
+    hint_witness(wx, "t_ws")
+    sx = f[GEN ** C_XPTR]
+    for i in unroll(0, BS_SW):
+        assert sx[GEN ** i] == wx[i]
     return
 "#;
 
@@ -96,16 +109,17 @@ fn run(b: &[u8], steps: Option<usize>, piece: Option<u64>) -> Result<u64, String
     run_lie(b, steps, piece, None)
 }
 
-/// As `run`, the expected end state changed at cell `lie` (a stream's cell past the state's: 86 + 39 j + i).
+/// As `run`, the expected end state changed at cell `lie` (a stream's cell past the state's: 86 + 39 j + i, j 0 the
+/// commitment's, 1 a run's).
 fn run_lie(b: &[u8], steps: Option<usize>, piece: Option<u64>, lie: Option<usize>) -> Result<u64, String> {
     let arms = Arms::new();
-    let (trace, last, fact) = trace_until(b, &|_| piece);
+    let (trace, last, fact) = trace_until(b, &signers(), &|_| piece);
     fact.map_err(|e| format!("the reference refuses: {e:?}"))?;
     let n = match steps {
         Some(k) => k.min(trace.len()),
         None => trace.len(),
     };
-    let ahead = prover_ahead(b).map_err(|e| format!("{e:?}"))?;
+    let ahead = prover_ahead(b, &signers()).map_err(|e| format!("{e:?}"))?;
     let start = State::start(b.len() as u64, ahead.clone());
     let end = if n < trace.len() { trace[n].0.clone() } else { last };
     let mut w = Streams::default();
@@ -123,7 +137,7 @@ fn run_lie(b: &[u8], steps: Option<usize>, piece: Option<u64>, lie: Option<usize
     w.push("t_steps", vec![gp(n as u64)]);
     let (c0, st0) = state_cells(&start);
     w.push("t_s0", c0);
-    for (name, st) in ["t_c0", "t_c1", "t_c2"].iter().zip(st0) {
+    for (name, st) in ["t_c0", "t_c2"].iter().zip(st0) {
         w.push(name, st);
     }
     for (s, op) in &trace[..n] {
@@ -174,7 +188,7 @@ fn the_whole_bundle_reaches_the_reference_state() {
 fn another_end_state_is_refused() {
     let b = bundle();
     for n in [5usize, 40, 200] {
-        for at in [0usize, 1, 3, 5, 13, 14, 15, 16, 20, 26, 50, 56, 84, 85, 86, 86 + 4, 86 + 39 + 6, 86 + 78 + 8] {
+        for at in [0usize, 1, 3, 5, 13, 14, 15, 16, 20, 26, 50, 51, 52, 56, 84, 85, 86, 86 + 4, 86 + 39 + 6] {
             let r = run_lie(&b, Some(n), Some(512), Some(at));
             assert!(r.is_err(), "a lie at cell {at} after {n} steps ran");
         }
@@ -191,9 +205,9 @@ fn steps_program() -> &'static isa::Program {
 
 /// The values given ahead as the reference's trace takes them.
 fn ahead_of(b: &[u8]) -> Ahead {
-    match prover_ahead(b) {
+    match prover_ahead(b, &signers()) {
         Ok(a) => a,
-        Err(_) => Ahead { pk_a: [0; 64], pk_b: [0; 64], a_prior: None, b_prior: None },
+        Err(_) => zero_ahead(&signers()),
     }
 }
 
@@ -215,7 +229,7 @@ fn one_step(b: &[u8], ahead: &Ahead, s: &State, arm: u32) -> Result<(), String> 
     w.push("t_steps", vec![gp(1)]);
     let (c0, st0) = state_cells(s);
     w.push("t_s0", c0);
-    for (name, st) in ["t_c0", "t_c1", "t_c2"].iter().zip(st0) {
+    for (name, st) in ["t_c0", "t_c2"].iter().zip(st0) {
         w.push(name, st);
     }
     arm_hints(&arms, b, s, arm, &mut w);
@@ -227,7 +241,7 @@ fn one_step(b: &[u8], ahead: &Ahead, s: &State, arm: u32) -> Result<(), String> 
 /// reference's own decode with that field not kept, and that decode must be refused in turn. Lists what is not.
 fn refused_everywhere(what: &str, b: &[u8], lasts: &[u64], depth: u32, out: &mut Vec<String>) {
     let arms = Arms::new();
-    let (_, at, fact) = trace_with(b, lasts, &|_| None);
+    let (_, at, fact) = trace_with(b, &signers(), lasts, &|_| None);
     let e = match fact {
         Ok(_) => {
             out.push(format!("{what}: accepted with the request fields kept at {lasts:?}"));
@@ -259,7 +273,7 @@ fn a_bundle_the_reference_refuses_the_program_refuses() {
     let (mut refused, mut accepted) = (0, 0);
     let mut out = Vec::new();
     for (what, b) in bundle_cases::cases() {
-        let (_, _, fact) = trace_until(&b, &|_| None);
+        let (_, _, fact) = trace_until(&b, &signers(), &|_| None);
         if fact.is_ok() {
             accepted += 1;
             continue;
@@ -278,7 +292,7 @@ fn a_bundle_the_reference_refuses_the_program_refuses() {
 fn a_bundle_the_reference_accepts_the_program_decodes_to_its_state() {
     let mut n = 0;
     for (what, b) in bundle_cases::cases() {
-        let (_, _, fact) = trace_until(&b, &|_| None);
+        let (_, _, fact) = trace_until(&b, &signers(), &|_| None);
         if fact.is_err() {
             continue;
         }
@@ -294,10 +308,7 @@ fn a_bundle_the_reference_accepts_the_program_decodes_to_its_state() {
 fn program_size() {
     let at = DECODE_MAIN.find("    f = sts * n64 * n64").expect("the comparison");
     let main = format!("{}    return\n", &DECODE_MAIN[..at]);
-    let src = vault_step::bundle_seg_program::SOURCE;
-    let m = "# ================================================================== main\n";
-    let cut = src.find(m).expect("main") + m.len();
-    let source = format!("{}\n{main}", &src[..cut]);
-    let ast = zkdsl_compiler::parse_with_replacements(&source, &vault_step::bundle_seg_program::placeholders()).expect("parses");
+    let (source, map) = vault_step::bundle_seg_program::source_with(&main);
+    let ast = zkdsl_compiler::parse_with_replacements(&source, &map).expect("parses");
     eprintln!("the decode program: {} instructions", zkdsl_compiler::compile(&ast).prog.len());
 }

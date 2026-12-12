@@ -1,5 +1,6 @@
-//! Where each signature a program hashes sits in its evidence: the leaves and the merge hash a signature's digest
-//! from these offsets (`econ_final_program::*_SIG_AT`), so the offsets are pinned here against Core's own vectors.
+//! Where each signature a program verifies sits in its evidence: the leaves and the merge verify a signature in the
+//! bytes they hash, from these offsets (`econ_final_program::*_SIG_AT`), so the offsets are pinned here against
+//! Core's own vectors.
 use vault_step::econ::*;
 use vault_step::econ_final_program as efp;
 

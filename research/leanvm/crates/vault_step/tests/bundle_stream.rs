@@ -3,11 +3,17 @@
 //! re-encoded requests prost reads leniently and step writes, whatever the cut points.
 use vault_step::acceptance::{acceptance, TAG_RECEIPT_COMMIT};
 use vault_step::bundle_stream::{decode, decode_with, prover_ahead, Stream};
-use vault_step::credit_facts::AcceptanceFact;
+use vault_step::credit_facts::{signatures_hold, AcceptanceFact, Signers};
 use vault_step::reference::h;
 
 const CREDIT: &[u8] =
     include_bytes!("../../../../../dsm_client/deterministic_state_machine/dsm/tests/vectors/economic_credit.bin");
+
+/// The credit's signers: the payer's AK and each side's EK predecessor.
+fn signers() -> Signers {
+    let f = vault_step::econ::vector_fields(CREDIT).expect("the vector");
+    vault_step::econ_program::credit_vector_signers(&f).expect("the credit's signers")
+}
 
 fn bundle() -> Vec<u8> {
     let f = vault_step::econ::vector_fields(CREDIT).expect("the vector");
@@ -16,20 +22,24 @@ fn bundle() -> Vec<u8> {
 }
 
 /// Core's decode, then what the credit's check refuses beyond it: a request without its operation of the debit's
-/// length or a signature of SPX256f's, certificates and signatures of another length.
+/// length or a signature of SPX256f's, certificates and signatures of another length, and a signature that does not
+/// verify under the credit's signers over Core's messages.
 fn core(b: &[u8]) -> Option<AcceptanceFact> {
     let a = acceptance(b).ok()?;
     let sig = |s: &[u8]| s.len() == 49_856;
-    (a.operation.len() == 213 && [a.request_sig, a.ek_cert_a, a.sig_a, a.ek_cert_b, a.sig_b].into_iter().all(sig))
-        .then(|| AcceptanceFact::of(&a))
+    let fact = AcceptanceFact::of(&a, &signers());
+    (a.operation.len() == 213
+        && [a.request_sig, a.ek_cert_a, a.sig_a, a.ek_cert_b, a.sig_b].into_iter().all(sig)
+        && signatures_hold(&a, &fact))
+    .then_some(fact)
 }
 
 fn agree(what: &str, b: &[u8]) {
-    let out = decode(b);
+    let out = decode(b, &signers());
     if let Err(e) = &out {
         eprintln!("{what}: {e:?}");
         if std::env::var("DBG").is_ok() {
-            if let Ok(ahead) = prover_ahead(b) {
+            if let Ok(ahead) = prover_ahead(b, &signers()) {
                 let mut s = vault_step::bundle_stream::State::start(b.len() as u64, ahead);
                 while !s.done(b.len() as u64) {
                     let before = (s.p, s.frames.iter().map(|f| format!("{:?}@{}l{}", f.msg, f.end, f.last)).collect::<Vec<_>>(), s.run);
@@ -138,7 +148,7 @@ fn the_stream_is_blake3() {
 #[test]
 fn cores_bundle_decodes_to_cores_fact() {
     let b = bundle();
-    let (fact, states) = decode(&b).expect("Core's bundle");
+    let (fact, states) = decode(&b, &signers()).expect("Core's bundle");
     assert_eq!(Some(fact), core(&b));
     eprintln!("BUNDLE-STREAM {} bytes in {} steps", b.len(), states.len());
 }
@@ -146,8 +156,8 @@ fn cores_bundle_decodes_to_cores_fact() {
 #[test]
 fn any_cut_points_give_the_same_fact() {
     let b = bundle();
-    let ahead = prover_ahead(&b).expect("ahead");
-    let (fact, states) = decode(&b).expect("whole");
+    let ahead = prover_ahead(&b, &signers()).expect("ahead");
+    let (fact, states) = decode(&b, &signers()).expect("whole");
     // Resume from every state the decode passed through: the same fact.
     let lasts: Vec<u64> = states
         .windows(2)
@@ -162,7 +172,7 @@ fn any_cut_points_give_the_same_fact() {
         }
         assert_eq!(s.finish(b.len() as u64).expect("ends"), fact, "resumed at step {i}");
     }
-    // Opaque runs cut into pieces of 1 and 777 bytes.
+    // Plain runs cut into pieces of 1 and 777 bytes (a signature, certificate or operation is taken whole).
     for piece in [1u64, 777] {
         let (f, _) = decode_with(&b, ahead.clone(), &lasts, &|_| Some(piece)).expect("cut");
         assert_eq!(f, fact, "runs cut into {piece}-byte pieces");

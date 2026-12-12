@@ -266,11 +266,11 @@ fn the_committed_key_tree_opens_and_appends_as_the_set_admits() {
 }
 
 /// The credit as the proofs split it (`credit_facts`): the acceptance fact from the bundle, the step's obligations
-/// from the fact and the committed keys, and the five signature facts. On Core's bundle and each lie, the split
+/// from the fact and the committed keys, and the five signatures under the keys and messages the fact names. On Core's bundle and each lie, the split
 /// accepts exactly when Core's check does.
 #[test]
 fn the_split_check_is_cores_check() {
-    use vault_step::credit_facts::{AcceptanceFact, Appends, KeyState, Keys as CreditKeys, Opened, obligations, signatures_hold};
+    use vault_step::credit_facts::{AcceptanceFact, Appends, KeyState, Keys as CreditKeys, Opened, Signers, obligations, signatures_hold};
     use vault_step::ek::KeyTree;
     let f = vector_fields(CREDIT).expect("the vector's fields");
     let c = case(&f);
@@ -299,12 +299,13 @@ fn the_split_check_is_cores_check() {
         prior.map(|_| Opened { keys: CreditKeys::Own, count: n, index, key, siblings: own.siblings(index) })
     };
     let split = |acc: &acceptance::Acceptance<'_>, op: &D32, child: &D32, pair: &(D32, D32)| -> bool {
-        let fact = AcceptanceFact::of(acc);
+        let (oa, ob) = (open(&a.device, acc.a_prior), open(&b.device, acc.b_prior));
+        let signers = Signers { sender_ak: *a.ak, prev_a: oa.as_ref().map_or(*a.ak, |o| o.key), prev_b: ob.as_ref().map_or(*b.ak, |o| o.key) };
+        let fact = AcceptanceFact::of(acc, &signers);
         let mut after = own.clone();
         let sib_a = after.siblings(n);
         after.append(&a.device, &rel, &fact.a_step, &fact.ek_pk_a);
         let appends = Appends { a: sib_a, b: after.siblings(n + 1) };
-        let (oa, ob) = (open(&a.device, fact.a_prior), open(&b.device, fact.b_prior));
         match obligations(&fact, &a, &b, op, child, pair, &state, oa.as_ref(), ob.as_ref(), &appends) {
             Err(e) => {
                 eprintln!("split refuses: {e:?}");
@@ -313,8 +314,7 @@ fn the_split_check_is_cores_check() {
             Ok(o) => {
                 after.append(&b.device, &rel, &fact.b_step, &fact.ek_pk_b);
                 assert_eq!(o.keys_after, after.commitment(), "the keys after are the tree's with both steps");
-                let (pa, pb) = (oa.map_or(*a.ak, |o| o.key), ob.map_or(*b.ak, |o| o.key));
-                signatures_hold(acc, &fact, a.ak, &pa, &pb)
+                signatures_hold(acc, &fact)
             }
         }
     };

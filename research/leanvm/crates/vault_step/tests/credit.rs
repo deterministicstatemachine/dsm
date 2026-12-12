@@ -380,9 +380,10 @@ fn a_credit_whose_keys_lie_is_refused() {
     });
     credit_lie("a step taken in as the other side's", |_| {}, |_| {}, |w| flip(&mut entry(w, "ek_side", 0)[0]));
     credit_lie("the keys after a step taken in changed", |_| {}, |_| {}, |w| bump(&mut entry(w, "ek_sync", 1)[2]));
-    credit_lie("A's new key changed", |_| {}, |_| {}, |w| bump(&mut stream(w, "ek_vals")[20]));
-    credit_lie("the parent tip changed", |_| {}, |_| {}, |w| bump(&mut stream(w, "ek_vals")[16]));
-    credit_lie("sig_b's digest changed", |_| {}, |_| {}, |w| bump(&mut stream(w, "ek_vals")[34]));
+    credit_lie("A's new key changed", |_| {}, |_| {}, |w| bump(&mut stream(w, "ek_vals")[16]));
+    credit_lie("B's new key changed", |_| {}, |_| {}, |w| bump(&mut stream(w, "ek_vals")[23]));
+    credit_lie("the parent tip changed (the certificates' message)", |_| {}, |_| {}, |w| bump(&mut stream(w, "ek_vals")[12]));
+    credit_lie("the commitment changed (the receipt signatures' message)", |_| {}, |_| {}, |w| bump(&mut stream(w, "ek_vals")[14]));
     credit_lie("another payer AK", |_| {}, |_| {}, |w| bump(&mut stream(w, "ek_vals")[0]));
     credit_lie("the register's keys before changed", |_| {}, |_| {}, |w| bump(&mut stream(w, "es_keys")[0]));
 }

@@ -5,9 +5,14 @@
 //!
 //! What the state holds: the position; the BLAKE3 state of the bundle's address `H(DSM/peer-transfer-acceptance/v1 ‖
 //! bytes)` and of the receipt's commitment `H(DSM/receipt-commit ‖ committed fields)`; the frames of the messages the
-//! position is inside; what has been read so far; and the values the EK step addresses need before the bundle states
-//! them (each side's key, read after its certificate, and each prior, read last), given at the start and required
-//! equal when read.
+//! position is inside; what has been read so far; and the values needed before the bundle states them, given at the
+//! start: each side's key (read after its certificate) and prior (read last), required equal when read, and the key
+//! and message each signature verifies under, which the acceptance fact names for the credit step to check.
+//!
+//! Each signature is verified where its bytes are: its run is taken in one piece, so its bytes lie in the one segment
+//! whose address stream hashes them, and verified there under the key and over the message given ahead. SIG A, over
+//! the whole operation, is verified at the later of the request's kept signature and operation; a segment never ends
+//! between the two, so both lie in it.
 //!
 //! Decoding is Core's: the bundle, the receipt, the countersign and the step writes canonically (fields ascending,
 //! minimal varints, the known fields only, each length as Core bounds it), the transfer request as prost decodes it
@@ -16,11 +21,11 @@
 //! another length than SPX256f's and an operation of another length than the payer's; Core's acceptance check refuses
 //! each of these (the operation must equal the 213-byte validated debit, each signature must verify).
 
-use crate::credit_facts::{AcceptanceFact, TAG_SIG_BYTES};
+use crate::credit_facts::{AcceptanceFact, Signers};
 use crate::econ::TAG_OPERATION_DIGEST;
 use crate::econ::Refused;
 use crate::reference::D32;
-use crate::spx::PK_BYTES;
+use crate::spx::{self, PK_BYTES};
 
 type Checked<T> = Result<T, Refused>;
 
@@ -232,18 +237,22 @@ impl Frame {
 /// What the decode has read so far, and the values given ahead.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Got {
-    pub request_sig: Option<D32>,
-    pub operation: Option<(D32, D32)>,
+    /// Where the request's kept signature and operation begin, once taken.
+    pub request_sig: Option<u64>,
+    pub operation_at: Option<u64>,
+    /// The operation's cleared digest.
+    pub operation: Option<D32>,
     pub devid_a: Option<D32>,
     pub devid_b: Option<D32>,
     pub parent_tip: Option<D32>,
     pub child_tip: Option<D32>,
     pub commitment: Option<D32>,
-    pub cert_a: Option<(D32, D32)>,
-    pub sig_a: Option<D32>,
+    /// Each side's new EK step's address, once its certificate is read.
+    pub cert_a: Option<D32>,
+    pub sig_a: bool,
     pub pk_a_read: bool,
-    pub cert_b: Option<(D32, D32)>,
-    pub sig_b: Option<D32>,
+    pub cert_b: Option<D32>,
+    pub sig_b: bool,
     pub pk_b_read: bool,
     pub countersign_c: bool,
     pub b_parent: Option<D32>,
@@ -255,13 +264,17 @@ pub struct Got {
     pub taken11: bool,
 }
 
-/// The values the EK step addresses need before the bundle states them.
+/// The values needed before the bundle states them: what the EK step addresses take, and what each signature
+/// verifies under.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ahead {
     pub pk_a: [u8; PK_BYTES],
     pub pk_b: [u8; PK_BYTES],
     pub a_prior: Option<D32>,
     pub b_prior: Option<D32>,
+    pub signers: Signers,
+    /// The messages: cert A's, SIG a's, cert B's, sig b's.
+    pub messages: [D32; 4],
 }
 
 /// The decode's state between two fields.
@@ -278,13 +291,11 @@ pub struct State {
     pub run: u64,
     pub run_commit: bool,
     pub kind: RunKind,
-    /// A signature run's digest stream (an operation's plain BLAKE3), and its second stream: a certificate's EK step
-    /// address, an operation's cleared digest.
-    pub sig: Option<Stream>,
+    /// A run's stream: a certificate's EK step address, an operation's cleared digest.
     pub second: Option<Stream>,
 }
 
-/// What a run is: bytes only passed over, or a signature, certificate or operation whose digests it streams.
+/// What a run is: bytes only passed over, or a signature, certificate or operation, taken in one piece.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunKind {
     Plain,
@@ -344,7 +355,7 @@ enum Kind {
     Value(Slot),
     /// A side's EK key (64 bytes), equal to the one given ahead.
     Key(bool),
-    /// A signature or certificate (SPX256f's length), its digest kept; a certificate's EK step address too.
+    /// A signature or certificate (SPX256f's length), verified in place; a certificate's EK step address kept.
     Sig(Sig),
     /// A part or nested message, of length `min..=max`.
     Nested(Msg, u64, u64),
@@ -492,7 +503,6 @@ impl State {
             run: 0,
             run_commit: false,
             kind: RunKind::Plain,
-            sig: None,
             second: None,
         }
     }
@@ -518,6 +528,12 @@ impl State {
         self.p += len;
     }
 
+    /// Whether a segment may end here: never between the request's kept signature and operation, which SIG A's
+    /// check reads together.
+    pub fn cuttable(&self) -> bool {
+        self.got.request_sig.is_some() == self.got.operation_at.is_some()
+    }
+
     /// The bundle read to its end, nothing open.
     pub fn done(&self, len: u64) -> bool {
         self.p == len && self.frames.len() == 1 && self.run == 0
@@ -527,10 +543,13 @@ impl State {
     /// key and length (and its value, unless the value is an opaque run or a message).
     pub fn step(&mut self, b: &[u8], hint: Hint) -> Checked<Op> {
         if self.run > 0 {
-            let take = hint.take.unwrap_or(self.run).min(self.run);
+            // A signature, certificate or operation is taken whole: its bytes in one segment.
+            let whole = self.kind != RunKind::Plain;
+            let take = if whole { self.run } else { hint.take.unwrap_or(self.run).min(self.run) };
             require(take > 0, STRICT)?;
             let piece = &b[self.p as usize..(self.p + take) as usize];
-            for s in [self.sig.as_mut(), self.second.as_mut()].into_iter().flatten() {
+            self.verify(b, piece)?;
+            if let Some(s) = self.second.as_mut() {
                 s.absorb(piece);
             }
             self.pass(b, take);
@@ -556,10 +575,39 @@ impl State {
         }
     }
 
-    /// A run finished: its streams' digests are what it read.
+    /// A whole signature, certificate or operation at the position: each signature verified in its own bytes under
+    /// the key and over the message given ahead; SIG A at the later of the request's kept signature and operation.
+    fn verify(&mut self, b: &[u8], piece: &[u8]) -> Checked<()> {
+        const BAD: &str = "a signature of the bundle does not verify";
+        let a = &self.ahead;
+        let [m_cert_a, m_sig_a, m_cert_b, m_sig_b] = a.messages;
+        let at = |p: u64, n: u64| &b[p as usize..(p + n) as usize];
+        match self.kind {
+            RunKind::Plain => {}
+            RunKind::Sig(Sig::CertA) => require(spx::verifies(&a.signers.prev_a, &m_cert_a, piece), BAD)?,
+            RunKind::Sig(Sig::SigA) => require(spx::verifies(&a.pk_a, &m_sig_a, piece), BAD)?,
+            RunKind::Sig(Sig::CertB) => require(spx::verifies(&a.signers.prev_b, &m_cert_b, piece), BAD)?,
+            RunKind::Sig(Sig::SigB) => require(spx::verifies(&a.pk_b, &m_sig_b, piece), BAD)?,
+            RunKind::RequestSig => {
+                if let Some(op) = self.got.operation_at {
+                    require(spx::verifies(&a.signers.sender_ak, at(op, OPERATION_BYTES), piece), BAD)?;
+                }
+                self.got.request_sig = Some(self.p);
+            }
+            RunKind::Op => {
+                if let Some(sg) = self.got.request_sig {
+                    require(spx::verifies(&a.signers.sender_ak, piece, at(sg, SIG_BYTES)), BAD)?;
+                }
+                self.got.operation_at = Some(self.p);
+            }
+        }
+        Ok(())
+    }
+
+    /// A run finished: what it read.
     fn end_run(&mut self) -> Checked<()> {
         let kind = std::mem::replace(&mut self.kind, RunKind::Plain);
-        let (sig, second) = (self.sig.take(), self.second.take());
+        let second = self.second.take();
         let digest = |s: Option<Stream>| s.map(|s| s.finalize()).ok_or(Refused(STRICT));
         let step = |second: Option<Stream>, tip: Option<D32>, prior: Option<D32>| -> Checked<D32> {
             let mut ek = second.ok_or(Refused(STRICT))?;
@@ -572,17 +620,12 @@ impl State {
             Ok(ek.finalize())
         };
         match kind {
-            RunKind::Plain => {}
-            RunKind::RequestSig => self.got.request_sig = Some(digest(sig)?),
-            RunKind::Sig(Sig::SigA) => self.got.sig_a = Some(digest(sig)?),
-            RunKind::Sig(Sig::SigB) => self.got.sig_b = Some(digest(sig)?),
-            RunKind::Sig(Sig::CertA) => {
-                self.got.cert_a = Some((digest(sig)?, step(second, self.got.parent_tip, self.ahead.a_prior)?));
-            }
-            RunKind::Sig(Sig::CertB) => {
-                self.got.cert_b = Some((digest(sig)?, step(second, self.got.parent_tip, self.ahead.b_prior)?));
-            }
-            RunKind::Op => self.got.operation = Some((digest(second)?, digest(sig)?)),
+            RunKind::Plain | RunKind::RequestSig => {}
+            RunKind::Sig(Sig::SigA) => self.got.sig_a = true,
+            RunKind::Sig(Sig::SigB) => self.got.sig_b = true,
+            RunKind::Sig(Sig::CertA) => self.got.cert_a = Some(step(second, self.got.parent_tip, self.ahead.a_prior)?),
+            RunKind::Sig(Sig::CertB) => self.got.cert_b = Some(step(second, self.got.parent_tip, self.ahead.b_prior)?),
+            RunKind::Op => self.got.operation = Some(digest(second)?),
         }
         Ok(())
     }
@@ -694,10 +737,9 @@ impl State {
                 if a { self.got.a_prior_read = true } else { self.got.b_prior_read = true }
             }
             Kind::Sig(which) => {
-                // A run whose bytes the signature's digest streams, and a certificate's EK step address after its
-                // key (given ahead): `EkCertStepV1 { ek_pk, ek_cert, h_n, prior }`, the cert at byte 90.
+                // A run verified in place, and a certificate's EK step address after its key (given ahead):
+                // `EkCertStepV1 { ek_pk, ek_cert, h_n, prior }`, the cert at byte 90.
                 require(len == SIG_BYTES, "a signature is not SPX256f's length")?;
-                self.sig = Some(Stream::tagged(TAG_SIG_BYTES));
                 self.second = match which {
                     Sig::CertA => Some(ek_prefix(&self.ahead.pk_a)),
                     Sig::CertB => Some(ek_prefix(&self.ahead.pk_b)),
@@ -761,16 +803,14 @@ impl State {
                 if !hint.last {
                     return Ok(op);
                 }
-                // The occurrence prost keeps: a run its digests stream.
+                // The occurrence prost keeps: SIG A, verified in place, or the operation, its cleared digest streamed.
                 if number == 5 {
                     require(len == SIG_BYTES, "a signature is not SPX256f's length")?;
                     self.got.taken5 = true;
-                    self.sig = Some(Stream::tagged(TAG_SIG_BYTES));
                     self.kind = RunKind::RequestSig;
                 } else {
                     require(len == OPERATION_BYTES, "the request's operation is not the debit's length")?;
                     self.got.taken11 = true;
-                    self.sig = Some(Stream::default());
                     self.second = Some(Stream::tagged(TAG_OPERATION_DIGEST));
                     self.kind = RunKind::Op;
                 }
@@ -835,14 +875,14 @@ impl State {
         let need = |x: Option<D32>| x.ok_or(Refused(STRICT));
         require(g.pk_a_read && g.pk_b_read && g.countersign_c, STRICT)?;
         require(g.a_prior_read == self.ahead.a_prior.is_some() && g.b_prior_read == self.ahead.b_prior.is_some(), STRICT)?;
-        let (cleared, operation) = g.operation.ok_or(Refused(PROST))?;
-        let (ek_cert_a, a_step) = g.cert_a.ok_or(Refused(STRICT))?;
-        let (ek_cert_b, b_step) = g.cert_b.ok_or(Refused(STRICT))?;
+        require(g.request_sig.is_some() && g.sig_a && g.sig_b, STRICT)?;
+        let cleared = g.operation.ok_or(Refused(PROST))?;
+        let a_step = g.cert_a.ok_or(Refused(STRICT))?;
+        let b_step = g.cert_b.ok_or(Refused(STRICT))?;
+        let [m_cert_a, m_sig_a, m_cert_b, m_sig_b] = self.ahead.messages;
         Ok(AcceptanceFact {
             addr: self.addr.finalize(),
             cleared,
-            operation,
-            request_sig: need(g.request_sig)?,
             devid_a: need(g.devid_a)?,
             devid_b: need(g.devid_b)?,
             child_tip: need(g.child_tip)?,
@@ -850,10 +890,13 @@ impl State {
             commitment: need(g.commitment)?,
             ek_pk_a: self.ahead.pk_a,
             ek_pk_b: self.ahead.pk_b,
-            ek_cert_a,
-            sig_a: need(g.sig_a)?,
-            ek_cert_b,
-            sig_b: need(g.sig_b)?,
+            sender_ak: self.ahead.signers.sender_ak,
+            prev_a: self.ahead.signers.prev_a,
+            prev_b: self.ahead.signers.prev_b,
+            m_cert_a,
+            m_sig_a,
+            m_cert_b,
+            m_sig_b,
             b_parent: need(g.b_parent)?,
             b_child: need(g.b_child)?,
             a_prior: self.ahead.a_prior,
@@ -1031,38 +1074,56 @@ pub fn request_lasts(b: &[u8]) -> Vec<u64> {
     lasts.into_iter().flatten().collect()
 }
 
-/// The prover's side: the values given ahead, as Core's decode reads them.
-pub fn prover_ahead(b: &[u8]) -> Checked<Ahead> {
+/// The prover's side: the values given ahead, as Core's decode reads them, with the signers `s` (the credit's).
+pub fn prover_ahead(b: &[u8], s: &Signers) -> Checked<Ahead> {
     let a = crate::acceptance::acceptance(b)?;
-    Ok(Ahead { pk_a: a.ek_pk_a, pk_b: a.ek_pk_b, a_prior: a.a_prior, b_prior: a.b_prior })
+    Ok(Ahead {
+        pk_a: a.ek_pk_a,
+        pk_b: a.ek_pk_b,
+        a_prior: a.a_prior,
+        b_prior: a.b_prior,
+        signers: *s,
+        messages: [
+            crate::ek::cert_hash(&a.ek_pk_a, &a.parent_tip),
+            crate::acceptance::a_target(&a.commitment),
+            crate::ek::cert_hash(&a.ek_pk_b, &a.parent_tip),
+            crate::acceptance::b_target(&a.commitment, &a.b_parent, &a.b_child),
+        ],
+    })
+}
+
+/// Values given ahead for a bundle Core's decode refuses (its trace stops where the reference refuses it).
+pub fn zero_ahead(s: &Signers) -> Ahead {
+    Ahead { pk_a: [0; PK_BYTES], pk_b: [0; PK_BYTES], a_prior: None, b_prior: None, signers: *s, messages: [[0; 32]; 4] }
 }
 
 /// The whole decode in one run: the fact, and the state before each step.
-pub fn decode(b: &[u8]) -> Checked<(AcceptanceFact, Vec<State>)> {
-    decode_with(b, prover_ahead(b)?, &request_lasts(b), &|_| None).map(|(f, t)| (f, t.into_iter().map(|(s, _)| s).collect()))
+pub fn decode(b: &[u8], s: &Signers) -> Checked<(AcceptanceFact, Vec<State>)> {
+    decode_with(b, prover_ahead(b, s)?, &request_lasts(b), &|_| None).map(|(f, t)| (f, t.into_iter().map(|(s, _)| s).collect()))
 }
 
 /// The decode as the prover traces it: the fact, and each step's state before it and what it did.
-pub fn trace(b: &[u8], take: &dyn Fn(u64) -> Option<u64>) -> Checked<(AcceptanceFact, Vec<(State, Op)>)> {
-    decode_with(b, prover_ahead(b)?, &request_lasts(b), take)
+pub fn trace(b: &[u8], s: &Signers, take: &dyn Fn(u64) -> Option<u64>) -> Checked<(AcceptanceFact, Vec<(State, Op)>)> {
+    decode_with(b, prover_ahead(b, s)?, &request_lasts(b), take)
 }
 
 /// The prover's trace up to where the decode stops: each step's state before it and what it did, the state it
 /// reached, and why it stopped if it refused (the fact when it did not).
-pub fn trace_until(b: &[u8], take: &dyn Fn(u64) -> Option<u64>) -> (Vec<(State, Op)>, State, Checked<AcceptanceFact>) {
-    trace_with(b, &request_lasts(b), take)
+pub fn trace_until(b: &[u8], s: &Signers, take: &dyn Fn(u64) -> Option<u64>) -> (Vec<(State, Op)>, State, Checked<AcceptanceFact>) {
+    trace_with(b, s, &request_lasts(b), take)
 }
 
 /// As `trace_until`, with the request fields taken as kept at `lasts` (a prover may name others).
 pub fn trace_with(
     b: &[u8],
+    signers: &Signers,
     lasts: &[u64],
     take: &dyn Fn(u64) -> Option<u64>,
 ) -> (Vec<(State, Op)>, State, Checked<AcceptanceFact>) {
     let len = b.len() as u64;
-    let ahead = match prover_ahead(b) {
+    let ahead = match prover_ahead(b, signers) {
         Ok(a) => a,
-        Err(_) => Ahead { pk_a: [0; PK_BYTES], pk_b: [0; PK_BYTES], a_prior: None, b_prior: None },
+        Err(_) => zero_ahead(signers),
     };
     let mut s = State::start(len, ahead);
     let mut steps = Vec::new();

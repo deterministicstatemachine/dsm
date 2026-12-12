@@ -290,7 +290,7 @@ fn load_history(path: &str) -> Vec<[u8; 32]> {
 
 /// The facts node with no work in it.
 fn no_facts() -> EconomicFacts {
-    EconomicFacts { kids: vec![], signatures: vec![], authority: None, successor: None, faucet_successor: None, release: None, source: None, acceptance: None, whole: vec![] }
+    EconomicFacts { kids: vec![], authority: None, successor: None, faucet_successor: None, release: None, source: None, acceptance: None }
 }
 
 /// A transfer's facts when its authority is inherited, [F_succ], in one proof: the successor leaf, which verifies the
@@ -315,16 +315,14 @@ fn faucet(fields: &BTreeMap<&str, &[u8]>) -> Node {
     let faucet = vault_step::econ::faucet_step(&first, release).expect("Core's faucet claim");
     let t = Instant::now();
     let work = |kids: &[Node], w: EconomicWork<'_>| aggregate_economic_work::<StableProver>(kids, 1, w);
-    let facts = |kids, signatures: Vec<&vault_step::econ::Signed<'_>>| EconomicFacts {
+    let facts = |kids| EconomicFacts {
         kids,
-        signatures: signatures.into_iter().map(|s| (s.key, s.message, s.signature.to_vec())).collect(),
         authority: None,
         successor: None,
         faucet_successor: None,
         release: None,
         source: None,
         acceptance: None,
-        whole: vec![],
     };
     let step = EconomicStep { step: EconomicStepKind::Faucet(faucet.clone()), position_prev: 0, root_prev: first.root_prev };
     let step1 = timed(
@@ -337,17 +335,17 @@ fn faucet(fields: &BTreeMap<&str, &[u8]>) -> Node {
     // The owed list, [F_auth, F_fsucc, F_rel]: three leaves, each verifying the signatures in its own evidence, and
     // two nodes joining their lists.
     let o = &faucet.owed;
-    let leaf_a = timed("faucet authority leaf", || work(&[], EconomicWork::Facts(&EconomicFacts { authority: Some(first.authority.to_vec()), ..facts(vec![], vec![]) })));
+    let leaf_a = timed("faucet authority leaf", || work(&[], EconomicWork::Facts(&EconomicFacts { authority: Some(first.authority.to_vec()), ..facts(vec![]) })));
     let fa = vault_step::econ_final_program::authority_fact_of(first.authority).expect("Core's authority");
     let succ = vault_step::econ_final_program::faucet_successor_fact_unchecked(first.successor, &o[3].key, &o[3].message);
     let b = timed(
         "faucet successor leaf",
-        || work(&[], EconomicWork::Facts(&EconomicFacts { faucet_successor: Some((first.successor.to_vec(), o[3].key, o[3].message)), ..facts(vec![], vec![]) })),
+        || work(&[], EconomicWork::Facts(&EconomicFacts { faucet_successor: Some((first.successor.to_vec(), o[3].key, o[3].message)), ..facts(vec![]) })),
     );
     let rel = vault_step::econ_final_program::release_fact_unchecked(release);
-    let r = timed("faucet release leaf", || work(&[], EconomicWork::Facts(&EconomicFacts { release: Some(release.to_vec()), ..facts(vec![], vec![]) })));
-    let n2 = timed("faucet facts 1-2", || work(&[leaf_a, b], EconomicWork::Facts(&facts(vec![(0, vec![fa]), (1, vec![succ])], vec![]))));
-    let all = timed("faucet facts 1-3", || work(&[n2, r], EconomicWork::Facts(&facts(vec![(0, vec![fa, succ]), (1, vec![rel])], vec![]))));
+    let r = timed("faucet release leaf", || work(&[], EconomicWork::Facts(&EconomicFacts { release: Some(release.to_vec()), ..facts(vec![]) })));
+    let n2 = timed("faucet facts 1-2", || work(&[leaf_a, b], EconomicWork::Facts(&facts(vec![(0, vec![fa]), (1, vec![succ])]))));
+    let all = timed("faucet facts 1-3", || work(&[n2, r], EconomicWork::Facts(&facts(vec![(0, vec![fa, succ]), (1, vec![rel])]))));
     let k1 = timed("faucet discharge", || work(&[carry1, all], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })));
     println!("faucet (position 1) in {:.2} s, peak {:.0} MB", t.elapsed().as_secs_f64(), peak_mb());
     k1

@@ -1,18 +1,24 @@
 //! The bundle segment program's segments (`guests/bundle_seg.py`, bs_segment): the bundle cut into segments, each
 //! proof's work run from the digest of the state the previous one ended at, the last stating the acceptance fact
 //! the reference states (credit_facts::AcceptanceFact::digest), the address and the receipt's commitment taken over
-//! exactly the bundle's bytes.
+//! exactly the bundle's bytes, each of its five signatures verified in the segment holding its bytes.
 use lean_vm_core::cpu::execute;
 use primitives::field::F128;
 use std::sync::OnceLock;
 
-use vault_step::bundle_seg_program::{program_with, segment_hints, state_digest, Streams};
-use vault_step::bundle_stream::{trace_until, Op, State};
+use vault_step::bundle_seg_program::{program_with, segment_hints, state_digest, Plan, Segment, Streams};
+use vault_step::bundle_stream::{trace_until, RunKind};
+use vault_step::credit_facts::Signers;
 use vault_step::program::cells;
 use vault_step::reference::D32;
 
 const CREDIT: &[u8] =
     include_bytes!("../../../../../dsm_client/deterministic_state_machine/dsm/tests/vectors/economic_credit.bin");
+
+fn signers() -> Signers {
+    let f = vault_step::econ::vector_fields(CREDIT).expect("the vector");
+    vault_step::econ_program::credit_vector_signers(&f).expect("the credit's signers")
+}
 
 fn bundle() -> Vec<u8> {
     let f = vault_step::econ::vector_fields(CREDIT).expect("the vector");
@@ -39,41 +45,12 @@ fn program() -> &'static isa::Program {
     P.get_or_init(|| program_with(SEG_MAIN))
 }
 
-/// A segment: the state it starts from, its steps, where it ends.
-struct Segment {
-    from: State,
-    steps: Vec<(State, Op)>,
-    x1: u64,
-}
-
-/// The bundle cut near the bundle offsets `cuts` (runs cut exactly there, fields at the first boundary after), and
-/// the reference's acceptance fact.
+/// The bundle cut near the bundle offsets `cuts` (plain runs exactly there, anything else at the first boundary after
+/// where a segment may end), and the reference's acceptance fact.
 fn segments(b: &[u8], cuts: &[u64]) -> (Vec<Segment>, D32) {
-    let next_cut = |p: u64| cuts.iter().copied().find(|&c| c > p);
-    let (trace, last, fact) = trace_until(b, &|p| next_cut(p).map(|c| c - p));
-    let fact = fact.expect("the reference accepts").digest();
-    let mut out: Vec<Segment> = Vec::new();
-    let mut cur: Option<Segment> = None;
-    for (s, op) in trace {
-        let start_new = match &cur {
-            None => true,
-            Some(seg) => cuts.iter().any(|&c| c > seg.from.p && c <= s.p),
-        };
-        if start_new {
-            if let Some(mut seg) = cur.take() {
-                seg.x1 = s.p;
-                out.push(seg);
-            }
-            cur = Some(Segment { from: s.clone(), steps: Vec::new(), x1: 0 });
-        }
-        if let Some(seg) = cur.as_mut() {
-            seg.steps.push((s, op));
-        }
-    }
-    let mut seg = cur.expect("a segment");
-    seg.x1 = last.p;
-    out.push(seg);
-    (out, fact)
+    let plan = Plan::new(b, &signers(), cuts).expect("the reference accepts");
+    let fact = plan.fact.digest();
+    (plan.segments, fact)
 }
 
 /// Segment `k` run: Ok(cycles), or the program's refusal. `io` overrides what the test asserts it answers.
@@ -95,7 +72,9 @@ fn run_segment(b: &[u8], segs: &[Segment], k: usize, fact: &D32, io: Option<[F12
 fn the_bundle_in_segments_states_the_acceptance_fact() {
     let b = bundle();
     let n = b.len() as u64;
-    for cuts in [vec![], vec![n / 2], (1..8).map(|i| i * n / 8).collect::<Vec<_>>()] {
+    // Whole; halves; eighths; and fifths, each segment then holding one signature (a cut inside a signature moves to
+    // its end).
+    for cuts in [vec![], vec![n / 2], (1..8).map(|i| i * n / 8).collect::<Vec<_>>(), (1..5).map(|i| i * n / 5).collect()] {
         let (segs, fact) = segments(&b, &cuts);
         let mut total = 0;
         for k in 0..segs.len() {
@@ -132,23 +111,57 @@ fn another_digest_or_fact_is_refused() {
 }
 
 #[test]
-fn a_changed_byte_changes_the_fact() {
-    // The address takes every byte: a segment run over a changed byte inside a signature (which the decode only
-    // passes into the signature's digest) states another fact, never the honest one.
+fn a_changed_signature_byte_is_refused() {
+    // A changed byte of each signature, in the segment holding it: with the check's streams of the changed bytes, the
+    // check fails; with the streams of Core's valid signature, the signature verified is not the one the segment's
+    // bytes hold (memory is written once). The reference refuses the changed bundle.
     let b = bundle();
     let n = b.len() as u64;
-    let (segs, fact) = segments(&b, &[n / 2]);
-    let mut c = b.clone();
-    let at = (segs[1].from.p + 1000) as usize;
-    c[at] ^= 1;
-    let (csegs, cfact) = segments(&c, &[n / 2]);
-    assert_ne!(fact, cfact);
-    // The honest fact with the changed bytes: refused.
-    let last = csegs.len() - 1;
-    let din = cells(&state_digest(&csegs[last].from));
-    let f = cells(&fact);
-    let io = [F128::new(u64::from(last == 0), 0), F128::new(1, 0), din[0], din[1], f[0], f[1]];
-    assert!(run_segment(&c, &csegs, last, &cfact, Some(io)).is_err());
-    assert!(run_segment(&c, &csegs, last, &cfact, None).is_ok());
+    let (segs, fact) = segments(&b, &(1..5).map(|i| i * n / 5).collect::<Vec<_>>());
+    let whole = |k: RunKind| -> Vec<u64> {
+        segs.iter().flat_map(|g| g.steps.iter()).filter(|(st, op)| st.kind == k && matches!(op, vault_step::bundle_stream::Op::Run { .. })).map(|(st, _)| st.p).collect()
+    };
+    use vault_step::bundle_stream::Sig;
+    for kind in [RunKind::RequestSig, RunKind::Sig(Sig::CertA), RunKind::Sig(Sig::SigA), RunKind::Sig(Sig::CertB), RunKind::Sig(Sig::SigB)] {
+        let at = whole(kind)[0];
+        let k = segs.iter().position(|g| g.from.p <= at && at < g.x1).expect("its segment");
+        eprintln!("{kind:?} at bundle byte {at} (M byte {}, {} past a cell), segment {k}", at + 32, (at + 32) % 16);
+        let mut c = b.clone();
+        c[(at + 30_001) as usize] ^= 1;
+        assert!(trace_until(&c, &signers(), &|_| None).2.is_err(), "{kind:?}: the reference refuses");
+        // The changed bytes' own streams.
+        assert!(run_segment(&c, &segs, k, &fact, None).is_err(), "{kind:?}: the changed signature verified");
+        // Core's valid signature's streams, the changed bytes in the segment.
+        let mut honest = Streams::default();
+        honest.push("t_io", vec![F128::new(0, 0); 6]);
+        let g = &segs[k];
+        segment_hints(&b, &g.from, &g.steps, g.x1, k == 0, k + 1 == segs.len(), &mut honest);
+        let mut changed = Streams::default();
+        changed.push("t_io", vec![F128::new(0, 0); 6]);
+        segment_hints(&c, &g.from, &g.steps, g.x1, k == 0, k + 1 == segs.len(), &mut changed);
+        let mut w = honest.into_entries();
+        let cw = changed.into_entries();
+        w.insert("bs_src".to_string(), cw["bs_src"].clone());
+        let din = cells(&state_digest(&g.from));
+        let dout = if k + 1 == segs.len() { cells(&fact) } else { cells(&state_digest(&segs[k + 1].from)) };
+        let one = |x: bool| F128::new(u64::from(x), 0);
+        w.insert("t_io".to_string(), vec![vec![one(k == 0), one(k + 1 == segs.len()), din[0], din[1], dout[0], dout[1]]]);
+        let wit: vault_step::program::Witness = w.into_iter().collect();
+        assert!(execute(program(), &wit, [F128::new(0, 0); 2]).is_err(), "{kind:?}: another signature's check for the segment's bytes");
+    }
 }
 
+#[test]
+fn a_segment_never_ends_between_the_requests_signature_and_operation() {
+    // The request's signature taken, its operation not yet: a cut there is refused by the segment that ends there,
+    // though each segment's steps are the reference's.
+    let b = bundle();
+    let (trace, last, fact) = trace_until(&b, &signers(), &|_| None);
+    let fact = fact.expect("the reference accepts").digest();
+    let cut = trace.iter().position(|(s, _)| s.got.request_sig.is_some() != s.got.operation_at.is_some()).expect("a state between them");
+    let segs = vec![
+        Segment { from: trace[0].0.clone(), steps: trace[..cut].to_vec(), x1: trace[cut].0.p },
+        Segment { from: trace[cut].0.clone(), steps: trace[cut..].to_vec(), x1: last.p },
+    ];
+    assert!(run_segment(&b, &segs, 0, &fact, None).is_err(), "a segment ending between them");
+}

@@ -118,10 +118,6 @@ pub fn econ_placeholders() -> BTreeMap<String, String> {
         ("EK_KSYNC1_PLACEHOLDER", literal(cells(&h(crate::credit_facts::TAG_EK_SYNC_FACT, &[]))[1])),
         ("EK_KACC0_PLACEHOLDER", literal(cells(&h(crate::credit_facts::TAG_ACCEPTANCE_FACT, &[]))[0])),
         ("EK_KACC1_PLACEHOLDER", literal(cells(&h(crate::credit_facts::TAG_ACCEPTANCE_FACT, &[]))[1])),
-        ("EK_KSIG0_PLACEHOLDER", literal(cells(&h(crate::credit_facts::TAG_SPX_SIGNED, &[]))[0])),
-        ("EK_KSIG1_PLACEHOLDER", literal(cells(&h(crate::credit_facts::TAG_SPX_SIGNED, &[]))[1])),
-        ("EK_KMSG0_PLACEHOLDER", literal(cells(&h(crate::credit_facts::TAG_SPX_MESSAGE, &[]))[0])),
-        ("EK_KMSG1_PLACEHOLDER", literal(cells(&h(crate::credit_facts::TAG_SPX_MESSAGE, &[]))[1])),
         ("EK_L0_0_PLACEHOLDER", literal(cells(&crate::facts::empty())[0])),
         ("EK_L0_1_PLACEHOLDER", literal(cells(&crate::facts::empty())[1])),
         (
@@ -470,18 +466,12 @@ fn credit_key_hints(c: &CreditInputs<'_>, put: &mut impl FnMut(&'static str, Vec
         &k.ak_b[32..],
         &k.payer[..],
         &f.b_parent[..],
-        &f.operation[..],
-        &f.request_sig[..],
         &f.parent_tip[..],
         &f.commitment[..],
         &f.ek_pk_a[..32],
         &f.ek_pk_a[32..],
         &f.ek_pk_b[..32],
         &f.ek_pk_b[32..],
-        &f.ek_cert_a[..],
-        &f.sig_a[..],
-        &f.ek_cert_b[..],
-        &f.sig_b[..],
         &f.a_prior.unwrap_or_default()[..],
         &f.b_prior.unwrap_or_default()[..],
         &f.a_step[..],
@@ -525,7 +515,7 @@ pub fn credit_vector_keys(
     device: &D32,
     ak: &[u8; crate::spx::PK_BYTES],
 ) -> Result<crate::credit_facts::CreditKeys, crate::econ::Refused> {
-    use crate::credit_facts::{AcceptanceFact, Appends, CreditKeys, Keys, Opened, Sync};
+    use crate::credit_facts::{AcceptanceFact, Appends, CreditKeys, Keys, Opened, Signers, Sync};
     const WHAT: &str = "the vector's EK steps do not stand on its AKs";
     let bundle = credit_vector_object(f, "DSM/peer-transfer-acceptance/v1", acceptance_addr)?;
     let acc = crate::acceptance::acceptance(bundle)?;
@@ -561,9 +551,11 @@ pub fn credit_vector_keys(
             })
             .transpose()
     };
-    let fact = AcceptanceFact::of(&acc);
-    let open_a = open(payer_device, fact.a_prior)?;
-    let open_b = open(device, fact.b_prior)?;
+    let open_a = open(payer_device, acc.a_prior)?;
+    let open_b = open(device, acc.b_prior)?;
+    let key = |o: &Option<Opened>, ak: &[u8; crate::spx::PK_BYTES]| o.as_ref().map_or(*ak, |o| o.key);
+    let signers = Signers { sender_ak: *payer_ak, prev_a: key(&open_a, payer_ak), prev_b: key(&open_b, ak) };
+    let fact = AcceptanceFact::of(&acc, &signers);
     let a = tree.siblings(count);
     let mut grown = tree.clone();
     grown.append(payer_device, &rel, &fact.a_step, &fact.ek_pk_a);
@@ -628,6 +620,14 @@ pub fn credit_vector_payer<'a>(f: &BTreeMap<&str, &'a [u8]>) -> Result<crate::ec
 }
 
 /// The payee's credit at 1 and its program inputs, the payer's debit `payer`.
+/// The credit vector's bundle signers: the payer's AK and each side's EK predecessor, as the credit names them.
+pub fn credit_vector_signers(f: &BTreeMap<&str, &[u8]>) -> Result<crate::credit_facts::Signers, crate::econ::Refused> {
+    let a = credit_vector_payer(f)?;
+    let payer = crate::econ::debit_step_unsigned(&a)?;
+    let c = credit_vector_inputs(f, &payer)?;
+    Ok(c.keys.fact.signers())
+}
+
 pub fn credit_vector_inputs<'a>(f: &BTreeMap<&str, &'a [u8]>, payer: &'a DebitStep<'a>) -> Result<CreditInputs<'a>, crate::econ::Refused> {
     let claim_bytes = f.get("b_claim_1").copied().ok_or(crate::econ::Refused("b_claim_1"))?;
     let (claim, _) = crate::econ::claim(claim_bytes)?;

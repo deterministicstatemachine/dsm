@@ -65,7 +65,7 @@ ES_ENV_CONSUMED = [0, 34, 0, 1]
 ES_ENV_PEER_SOURCE = [0, 37, 0, 1]
 # A credit's EK keys (research build, crates/vault_step/src/credit_facts.rs): the key leaf's tag and zero byte, one
 # cell; the relationship's, the certificate's and the receipt targets' tags, as byte lists; the facts' kind keys
-# (sync, acceptance, a signature over a digest, over a whole message) and the empty list, two cells each; the most
+# (sync, acceptance) and the empty list, two cells each; the most
 # steps a credit takes in before it.
 EK_TAG_LEAF = EK_TAG_LEAF_PLACEHOLDER
 EK_TAG_SMT = EK_TAG_SMT_PLACEHOLDER
@@ -76,10 +76,6 @@ EK_KSYNC0 = EK_KSYNC0_PLACEHOLDER
 EK_KSYNC1 = EK_KSYNC1_PLACEHOLDER
 EK_KACC0 = EK_KACC0_PLACEHOLDER
 EK_KACC1 = EK_KACC1_PLACEHOLDER
-EK_KSIG0 = EK_KSIG0_PLACEHOLDER
-EK_KSIG1 = EK_KSIG1_PLACEHOLDER
-EK_KMSG0 = EK_KMSG0_PLACEHOLDER
-EK_KMSG1 = EK_KMSG1_PLACEHOLDER
 EK_L0_0 = EK_L0_0_PLACEHOLDER
 EK_L0_1 = EK_L0_1_PLACEHOLDER
 EK_SYNC_MAX = 16
@@ -1750,21 +1746,6 @@ def ek_prev(has, s0, s1, r0, r1, a0, a1, ak, eo0, eo1, ep0, ep1):
     return pk
 
 
-def ek_sigfact(k0, k1, pk, m0, m1, s0, s1):
-    # A signature fact: BLAKE3(kind key || key || message || the signature's digest).
-    f = HeapBuf(10)
-    f[1] = k0
-    f[GEN] = k1
-    for i in unroll(0, 4):
-        f[GEN ** (2 + i)] = pk[GEN ** i]
-    f[GEN ** 6] = m0
-    f[GEN ** 7] = m1
-    f[GEN ** 8] = s0
-    f[GEN ** 9] = s1
-    a, b = ek_hcells(f, 10)
-    return a, b
-
-
 def ek_cert(pk, htp, nib):
     # derive_ek_cert_hash: H(DSM/ek-cert || 0 || ek_pk || h_n).
     m = HeapBuf(216)
@@ -1832,36 +1813,37 @@ def es_credit_keys(ek0, ek1, nib, bt, pg0, pg1, qa, pd0, pd1, pdp, pdd, dv0, dv1
     # The credit's acceptance part (credit_facts::CreditKeys::part). From the acceptance fact's values (hinted, owed
     # as the acceptance fact) and the register's keys before (ek): the steps taken in first, each owed as a sync
     # fact; each side's EK predecessor (its AK at the relationship's first step, else opened); the two new steps
-    # appended; the five signature facts. Returns the digest the statement names (over the owed list it starts, the
+    # appended; the key and message each of the bundle's signatures verified under, named in the acceptance fact (the
+    # payer's AK for SIG A, each predecessor for its certificate, Core's messages). Returns the digest the statement names (over the owed list it starts, the
     # payer's keys, both AKs, B's successor's embedded parent, and the payer's genesis, device and position, which
     # name its carry) and the keys after.
-    v = HeapBuf(44)
+    v = HeapBuf(32)
     rm = HeapBuf(152)
     eb = HeapBuf(34)
     lb = HeapBuf(34)
     sa = HeapBuf(64)
     sb = HeapBuf(64)
-    fa = HeapBuf(50)
+    fa = HeapBuf(58)
     tm = HeapBuf(178)
     bm = HeapBuf(246)
     kp = HeapBuf(20)
-    hint_witness(v[0:44], "ek_vals")
+    hint_witness(v[0:32], "ek_vals")
     ak_a = v
     ak_b = v * GEN ** 4
     epay = v * GEN ** 8
     bpar = v * GEN ** 10
     acc = v * GEN ** 12
-    pk_a = v * GEN ** 20
-    pk_b = v * GEN ** 24
+    pk_a = v * GEN ** 16
+    pk_b = v * GEN ** 20
     a_has = hint_witness("ek_a_has")
     assert a_has * a_has == a_has
     b_has = hint_witness("ek_b_has")
     assert b_has * b_has == b_has
     # An absent predecessor is named by zero.
-    assert (a_has + 1) * v[GEN ** 36] == 0
-    assert (a_has + 1) * v[GEN ** 37] == 0
-    assert (b_has + 1) * v[GEN ** 38] == 0
-    assert (b_has + 1) * v[GEN ** 39] == 0
+    assert (a_has + 1) * v[GEN ** 24] == 0
+    assert (a_has + 1) * v[GEN ** 25] == 0
+    assert (b_has + 1) * v[GEN ** 26] == 0
+    assert (b_has + 1) * v[GEN ** 27] == 0
 
     # ---- the relationship: H(DSM/smt-key || 0 || the lower device || the higher) ----
     rbp = es_key_bits(pdd, bt)
@@ -1904,65 +1886,29 @@ def es_credit_keys(ek0, ek1, nib, bt, pg0, pg1, qa, pd0, pd1, pdp, pdd, dv0, dv1
     nb = ek_bits()
 
     # ---- each side's predecessor, in Core's order ----
-    prev_a = ek_prev(a_has, pd0, pd1, r0, r1, v[GEN ** 36], v[GEN ** 37], ak_a, es0, es1, epay[1], epay[GEN])
-    prev_b = ek_prev(b_has, dv0, dv1, r0, r1, v[GEN ** 38], v[GEN ** 39], ak_b, es0, es1, epay[1], epay[GEN])
+    prev_a = ek_prev(a_has, pd0, pd1, r0, r1, v[GEN ** 24], v[GEN ** 25], ak_a, es0, es1, epay[1], epay[GEN])
+    prev_b = ek_prev(b_has, dv0, dv1, r0, r1, v[GEN ** 26], v[GEN ** 27], ak_b, es0, es1, epay[1], epay[GEN])
 
     # ---- the two new steps appended: A's, then B's ----
     hint_witness(sa[0:64], "ek_sib")
-    la0, la1 = ek_leaf(pd0, pd1, r0, r1, v[GEN ** 40], v[GEN ** 41], pk_a)
+    la0, la1 = ek_leaf(pd0, pd1, r0, r1, v[GEN ** 28], v[GEN ** 29], pk_a)
     m0, m1, nb1 = ek_append(es0, es1, nb, sa, la0, la1)
     hint_witness(sb[0:64], "ek_sib")
-    lb0, lb1 = ek_leaf(dv0, dv1, r0, r1, v[GEN ** 42], v[GEN ** 43], pk_b)
+    lb0, lb1 = ek_leaf(dv0, dv1, r0, r1, v[GEN ** 30], v[GEN ** 31], pk_b)
     e0, e1, nb2 = ek_append(m0, m1, nb1, sb, lb0, lb1)
 
-    # ---- the acceptance fact ----
-    fa[1] = EK_KACC0
-    fa[GEN] = EK_KACC1
-    fa[GEN ** 2] = ac0
-    fa[GEN ** 3] = ac1
-    fa[GEN ** 4] = t40
-    fa[GEN ** 5] = t41
-    for i in unroll(0, 4):
-        fa[GEN ** (6 + i)] = acc[GEN ** i]
-    fa[GEN ** 10] = pd0
-    fa[GEN ** 11] = pd1
-    fa[GEN ** 12] = dv0
-    fa[GEN ** 13] = dv1
-    fa[GEN ** 14] = t50
-    fa[GEN ** 15] = t51
-    for i in unroll(0, 20):
-        fa[GEN ** (16 + i)] = acc[GEN ** (4 + i)]
-    fa[GEN ** 36] = bpar[1]
-    fa[GEN ** 37] = bpar[GEN]
-    fa[GEN ** 38] = cp0
-    fa[GEN ** 39] = cp1
-    fa[GEN ** 40] = a_has + b_has * GEN ** 8
-    fa[GEN ** 41] = 0
-    for i in unroll(0, 8):
-        fa[GEN ** (42 + i)] = v[GEN ** (36 + i)]
-    q0, q1 = ek_hcells(fa, 50)
-    l0, l1 = ek_c(lb[n2], lb[n2 * GEN], q0, q1, EK_MD_LIST)
-
-    # ---- the five signature facts, in Core's order ----
-    htp, htd = value_nibbles(acc[GEN ** 4], acc[GEN ** 5], nib)
-    cmp_, cmd = value_nibbles(acc[GEN ** 6], acc[GEN ** 7], nib)
+    # ---- the messages Core's check derives: each certificate's, SIG a's, sig b's ----
+    htp, htd = value_nibbles(acc[1], acc[GEN], nib)
+    cmp_, cmd = value_nibbles(acc[GEN ** 2], acc[GEN ** 3], nib)
     bpp, bpd = value_nibbles(bpar[1], bpar[GEN], nib)
-    g0, g1 = ek_sigfact(EK_KMSG0, EK_KMSG1, ak_a, acc[1], acc[GEN], acc[GEN ** 2], acc[GEN ** 3])
-    l0, l1 = ek_c(l0, l1, g0, g1, EK_MD_LIST)
     ca = ek_cert(pk_a, htp, nib)
-    g0, g1 = ek_sigfact(EK_KSIG0, EK_KSIG1, prev_a, ca[0], ca[1], v[GEN ** 28], v[GEN ** 29])
-    l0, l1 = ek_c(l0, l1, g0, g1, EK_MD_LIST)
     for i in unroll(0, len(EK_TAG_BIND)):
         es_nib(tm, i, const(EK_TAG_BIND[i]))
     es_nib(tm, len(EK_TAG_BIND), 0)
     put_value(tm, len(EK_TAG_BIND) + 1, cmp_)
     put_value(tm, len(EK_TAG_BIND) + 33, cmp_)
     at = es_hash(tm, len(EK_TAG_BIND) + 65)
-    g0, g1 = ek_sigfact(EK_KSIG0, EK_KSIG1, pk_a, at[0], at[1], v[GEN ** 30], v[GEN ** 31])
-    l0, l1 = ek_c(l0, l1, g0, g1, EK_MD_LIST)
     cb_ = ek_cert(pk_b, htp, nib)
-    g0, g1 = ek_sigfact(EK_KSIG0, EK_KSIG1, prev_b, cb_[0], cb_[1], v[GEN ** 32], v[GEN ** 33])
-    l0, l1 = ek_c(l0, l1, g0, g1, EK_MD_LIST)
     atp, atd = value_nibbles(at[0], at[1], nib)
     for i in unroll(0, len(EK_TAG_BCAN)):
         es_nib(bm, i, const(EK_TAG_BCAN[i]))
@@ -1971,8 +1917,46 @@ def es_credit_keys(ek0, ek1, nib, bt, pg0, pg1, qa, pd0, pd1, pdp, pdd, dv0, dv1
     put_value(bm, len(EK_TAG_BCAN) + 33, bpp)
     put_value(bm, len(EK_TAG_BCAN) + 65, cpp)
     bt_ = es_hash(bm, len(EK_TAG_BCAN) + 97)
-    g0, g1 = ek_sigfact(EK_KSIG0, EK_KSIG1, pk_b, bt_[0], bt_[1], v[GEN ** 34], v[GEN ** 35])
-    l0, l1 = ek_c(l0, l1, g0, g1, EK_MD_LIST)
+
+    # ---- the acceptance fact (credit_facts::AcceptanceFact::digest) ----
+    fa[1] = EK_KACC0
+    fa[GEN] = EK_KACC1
+    fa[GEN ** 2] = ac0
+    fa[GEN ** 3] = ac1
+    fa[GEN ** 4] = t40
+    fa[GEN ** 5] = t41
+    fa[GEN ** 6] = pd0
+    fa[GEN ** 7] = pd1
+    fa[GEN ** 8] = dv0
+    fa[GEN ** 9] = dv1
+    fa[GEN ** 10] = t50
+    fa[GEN ** 11] = t51
+    # the parent tip, the commitment, A's and B's new keys
+    for i in unroll(0, 12):
+        fa[GEN ** (12 + i)] = acc[GEN ** i]
+    # SIG A's key (the payer's AK), each certificate's (its side's predecessor)
+    for i in unroll(0, 4):
+        fa[GEN ** (24 + i)] = ak_a[GEN ** i]
+        fa[GEN ** (28 + i)] = prev_a[GEN ** i]
+        fa[GEN ** (32 + i)] = prev_b[GEN ** i]
+    fa[GEN ** 36] = ca[0]
+    fa[GEN ** 37] = ca[1]
+    fa[GEN ** 38] = at[0]
+    fa[GEN ** 39] = at[1]
+    fa[GEN ** 40] = cb_[0]
+    fa[GEN ** 41] = cb_[1]
+    fa[GEN ** 42] = bt_[0]
+    fa[GEN ** 43] = bt_[1]
+    fa[GEN ** 44] = bpar[1]
+    fa[GEN ** 45] = bpar[GEN]
+    fa[GEN ** 46] = cp0
+    fa[GEN ** 47] = cp1
+    fa[GEN ** 48] = a_has + b_has * GEN ** 8
+    fa[GEN ** 49] = 0
+    for i in unroll(0, 8):
+        fa[GEN ** (50 + i)] = v[GEN ** (24 + i)]
+    q0, q1 = ek_hcells(fa, 58)
+    l0, l1 = ek_c(lb[n2], lb[n2 * GEN], q0, q1, EK_MD_LIST)
 
     # ---- what the statement names ----
     kp[1] = l0

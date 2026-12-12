@@ -1,20 +1,21 @@
 //! A peer credit's acceptance, split as the proofs prove it (research build). Core's
 //! `verify_peer_transfer_acceptance` is one function over the bundle; here it is three parts whose conjunction is
 //! the same predicate:
-//! - the **acceptance fact**, proven by facts nodes over the bundle's bytes: the bundle decodes as Core decodes it
-//!   ([`crate::acceptance::acceptance`]) to the values the fact names (each signature by the digest of its bytes,
-//!   the operation by its cleared digest and its plain hash, each side's new EK step by its address);
+//! - the **acceptance fact**, proven by segment proofs over the bundle's bytes: the bundle decodes as Core decodes it
+//!   ([`crate::acceptance::acceptance`]) to the values the fact names (the operation by its cleared digest, each
+//!   side's new EK step by its address), and each of its five signatures verifies, in the segment holding its bytes,
+//!   under the key and over the message the fact names (SIG A under the payer's AK over the whole operation, each EK
+//!   certificate under its side's predecessor over `ek_pk ‖ h_n`, each receipt signature under its side's new key);
 //! - the **step's obligations** ([`obligations`]), proven in the credit step from the fact's values: the request
 //!   carries the payer's cleared operation, the receipt names both devices and the debit's successor, the
 //!   countersign names B's successor pair, each EK predecessor is a key the register (or the payer's carry) has
-//!   authenticated under its signer and relationship, or the signer's AK at a relationship's first step; and the two
-//!   new steps are taken into the register's keys;
-//! - five **signature facts**, each "this key's signature, whose bytes have this digest, verifies over this message",
-//!   proven by the SPX256f program: SIG A over the whole operation, both EK certificates, both receipt signatures.
+//!   authenticated under its signer and relationship, or the signer's AK at a relationship's first step, and is the
+//!   key the fact names for its certificate; the fact's messages are the ones Core's check derives; and the two new
+//!   steps are taken into the register's keys.
 //!
 //! The operation is compared by digest: equal digests are equal bytes under BLAKE3's collision resistance, the
-//! assumption every address here already rests on. A signature fact names the signature's own bytes, so a bundle
-//! whose signature does not verify is refused even by a prover holding another, valid signature.
+//! assumption every address here already rests on. A signature is verified in the very bytes the bundle's address
+//! hashes, so a bundle whose signature does not verify is refused even by a prover holding another, valid signature.
 use crate::acceptance::{Acceptance, Party, a_target, b_target};
 use crate::ek::{self, cert_hash, key_appended, key_holds, key_leaf};
 use crate::econ::{Refused, TAG_OPERATION_DIGEST};
@@ -29,8 +30,6 @@ fn require(holds: bool, what: &'static str) -> Checked<()> {
 
 pub const TAG_ACCEPTANCE_FACT: &[u8] = b"DSM/economic-proof/fact/acceptance/v1";
 pub const TAG_SOURCE_FACT: &[u8] = b"DSM/economic-proof/fact/source-carry/v1";
-pub const TAG_SPX_SIGNED: &[u8] = b"DSM/economic-proof/fact/spx256f-signature/v1";
-pub const TAG_SPX_MESSAGE: &[u8] = b"DSM/economic-proof/fact/spx256f-message/v1";
 
 fn b3(parts: &[&[u8]]) -> D32 {
     let mut hasher = blake3::Hasher::new();
@@ -38,31 +37,6 @@ fn b3(parts: &[&[u8]]) -> D32 {
         hasher.update(p);
     }
     *hasher.finalize().as_bytes()
-}
-
-/// The tag of a signature's bytes as a fact names them (research). With its zero byte it is 26 bytes, so the
-/// signature sits at offset 10 of a cell, as a certificate does in Core's EK step message (offset 90): the bundle's
-/// program realigns a certificate once for both hashes.
-pub const TAG_SIG_BYTES: &[u8] = b"DSM/research/sig-bytes/v1";
-
-/// A signature's bytes, as a fact names them.
-pub fn signature_digest(sig: &[u8]) -> D32 {
-    h(TAG_SIG_BYTES, &[sig])
-}
-
-/// `pk`'s signature whose bytes hash to `sig` verifies over the 32-byte message `m`.
-pub fn spx_signed(pk: &[u8; PK_BYTES], m: &D32, sig: &D32) -> D32 {
-    b3(&[&h(TAG_SPX_SIGNED, &[]), pk, m, sig])
-}
-
-/// The fact of `pk`'s signature `sig` over the whole message `m`: [`spx_message`] over its BLAKE3 and its bytes' digest.
-pub fn spx_whole(pk: &[u8; PK_BYTES], m: &[u8], sig: &[u8]) -> D32 {
-    spx_message(pk, blake3::hash(m).as_bytes(), &signature_digest(sig))
-}
-
-/// `pk`'s signature whose bytes hash to `sig` verifies over the whole message whose BLAKE3 is `message`.
-pub fn spx_message(pk: &[u8; PK_BYTES], message: &D32, sig: &D32) -> D32 {
-    b3(&[&h(TAG_SPX_MESSAGE, &[]), pk, message, sig])
 }
 
 /// A position as a fact names it: its cell (the carry's cell 1, `position_cell`), then a zero cell.
@@ -78,14 +52,22 @@ pub fn source(network: &D32, genesis: &D32, device: &D32, position: u64, terms: 
     b3(&[&h(TAG_SOURCE_FACT, &[]), network, genesis, device, &position_value(position), terms, authority, keys])
 }
 
-/// What the bundle at `addr` decodes to, as the acceptance fact names it.
+/// Who signs the bundle's request and certificates: the payer's AK (SIG A), and each side's EK predecessor (its
+/// certificate). The receipt signatures are by the new keys the bundle names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Signers {
+    pub sender_ak: [u8; PK_BYTES],
+    pub prev_a: [u8; PK_BYTES],
+    pub prev_b: [u8; PK_BYTES],
+}
+
+/// What the bundle at `addr` decodes to, as the acceptance fact names it, and the key and message each of its five
+/// signatures verified under (SIG A's message is the operation itself, named by its cleared digest).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AcceptanceFact {
     pub addr: D32,
-    /// `H(DSM/economic-operation-digest/dsm/v1 ‖ operation)`, and the operation's plain BLAKE3 (SIG A's fact names it).
+    /// `H(DSM/economic-operation-digest/dsm/v1 ‖ operation)`.
     pub cleared: D32,
-    pub operation: D32,
-    pub request_sig: D32,
     pub devid_a: D32,
     pub devid_b: D32,
     pub child_tip: D32,
@@ -93,10 +75,15 @@ pub struct AcceptanceFact {
     pub commitment: D32,
     pub ek_pk_a: [u8; PK_BYTES],
     pub ek_pk_b: [u8; PK_BYTES],
-    pub ek_cert_a: D32,
-    pub sig_a: D32,
-    pub ek_cert_b: D32,
-    pub sig_b: D32,
+    pub sender_ak: [u8; PK_BYTES],
+    pub prev_a: [u8; PK_BYTES],
+    pub prev_b: [u8; PK_BYTES],
+    /// The messages: each certificate's `cert_hash(ek_pk, parent_tip)`, SIG a's `a_target(commitment)`, sig b's
+    /// `b_target(commitment, b_parent, b_child)`.
+    pub m_cert_a: D32,
+    pub m_sig_a: D32,
+    pub m_cert_b: D32,
+    pub m_sig_b: D32,
     pub b_parent: D32,
     pub b_child: D32,
     pub a_prior: Option<D32>,
@@ -107,15 +94,15 @@ pub struct AcceptanceFact {
 }
 
 impl AcceptanceFact {
-    pub fn of(a: &Acceptance<'_>) -> Self {
+    /// The fact of Core's decoded bundle `a` with the signers `s` (its signatures are not checked here: see
+    /// [`signatures_hold`]).
+    pub fn of(a: &Acceptance<'_>, s: &Signers) -> Self {
         let step = |pk: &[u8; PK_BYTES], cert: &[u8], prior: Option<&D32>| {
             ek::step_addr(&crate::acceptance::step_bytes(pk, cert, &a.parent_tip, prior))
         };
         Self {
             addr: a.addr,
             cleared: h(TAG_OPERATION_DIGEST, &[a.operation]),
-            operation: *blake3::hash(a.operation).as_bytes(),
-            request_sig: signature_digest(a.request_sig),
             devid_a: a.devid_a,
             devid_b: a.devid_b,
             child_tip: a.child_tip,
@@ -123,10 +110,13 @@ impl AcceptanceFact {
             commitment: a.commitment,
             ek_pk_a: a.ek_pk_a,
             ek_pk_b: a.ek_pk_b,
-            ek_cert_a: signature_digest(a.ek_cert_a),
-            sig_a: signature_digest(a.sig_a),
-            ek_cert_b: signature_digest(a.ek_cert_b),
-            sig_b: signature_digest(a.sig_b),
+            sender_ak: s.sender_ak,
+            prev_a: s.prev_a,
+            prev_b: s.prev_b,
+            m_cert_a: cert_hash(&a.ek_pk_a, &a.parent_tip),
+            m_sig_a: a_target(&a.commitment),
+            m_cert_b: cert_hash(&a.ek_pk_b, &a.parent_tip),
+            m_sig_b: b_target(&a.commitment, &a.b_parent, &a.b_child),
             b_parent: a.b_parent,
             b_child: a.b_child,
             a_prior: a.a_prior,
@@ -134,6 +124,11 @@ impl AcceptanceFact {
             a_step: step(&a.ek_pk_a, a.ek_cert_a, a.a_prior.as_ref()),
             b_step: step(&a.ek_pk_b, a.ek_cert_b, a.b_prior.as_ref()),
         }
+    }
+
+    /// The signers the fact names.
+    pub fn signers(&self) -> Signers {
+        Signers { sender_ak: self.sender_ak, prev_a: self.prev_a, prev_b: self.prev_b }
     }
 
     /// The fact's digest. An absent predecessor is a zero flag and 32 zero bytes.
@@ -146,8 +141,6 @@ impl AcceptanceFact {
             &h(TAG_ACCEPTANCE_FACT, &[]),
             &self.addr,
             &self.cleared,
-            &self.operation,
-            &self.request_sig,
             &self.devid_a,
             &self.devid_b,
             &self.child_tip,
@@ -155,10 +148,13 @@ impl AcceptanceFact {
             &self.commitment,
             &self.ek_pk_a,
             &self.ek_pk_b,
-            &self.ek_cert_a,
-            &self.sig_a,
-            &self.ek_cert_b,
-            &self.sig_b,
+            &self.sender_ak,
+            &self.prev_a,
+            &self.prev_b,
+            &self.m_cert_a,
+            &self.m_sig_a,
+            &self.m_cert_b,
+            &self.m_sig_b,
             &self.b_parent,
             &self.b_child,
             &flags,
@@ -203,11 +199,9 @@ pub struct Appends {
     pub b: Vec<D32>,
 }
 
-/// What the step owes and states once its obligations hold: the five signature facts, in Core's order (SIG A,
-/// ek_cert_a, sig_a, ek_cert_b, sig_b), and the register's keys after.
+/// What the step states once its obligations hold: the register's keys after.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Obligations {
-    pub signatures: [D32; 5],
     pub keys_after: D32,
 }
 
@@ -235,17 +229,6 @@ fn predecessor(
     }
 }
 
-/// The five signature facts, in Core's order, from the fact's values and the two predecessor keys.
-pub fn signature_facts(f: &AcceptanceFact, sender_ak: &[u8; PK_BYTES], prev_a: &[u8; PK_BYTES], prev_b: &[u8; PK_BYTES]) -> [D32; 5] {
-    [
-        spx_message(sender_ak, &f.operation, &f.request_sig),
-        spx_signed(prev_a, &cert_hash(&f.ek_pk_a, &f.parent_tip), &f.ek_cert_a),
-        spx_signed(&f.ek_pk_a, &a_target(&f.commitment), &f.sig_a),
-        spx_signed(prev_b, &cert_hash(&f.ek_pk_b, &f.parent_tip), &f.ek_cert_b),
-        spx_signed(&f.ek_pk_b, &b_target(&f.commitment, &f.b_parent, &f.b_child), &f.sig_b),
-    ]
-}
-
 /// The step's part of Core's acceptance check, from the acceptance fact's values (see the module header).
 #[allow(clippy::too_many_arguments)]
 pub fn obligations(
@@ -267,29 +250,31 @@ pub fn obligations(
     let relationship = ek::relationship(&sender.device, &recipient.device);
     let prev_a = predecessor(state, &sender.device, &relationship, sender.ak, f.a_prior.as_ref(), open_a)?;
     let prev_b = predecessor(state, &recipient.device, &relationship, recipient.ak, f.b_prior.as_ref(), open_b)?;
-    let signatures = signature_facts(f, sender.ak, &prev_a, &prev_b);
+    // The keys and messages the fact's signatures verified under are Core's.
+    require(f.sender_ak == *sender.ak, "SIG A is not under the payer's AK")?;
+    require(f.prev_a == prev_a && f.prev_b == prev_b, "a certificate is not under its side's EK predecessor")?;
+    require(
+        f.m_cert_a == cert_hash(&f.ek_pk_a, &f.parent_tip)
+            && f.m_cert_b == cert_hash(&f.ek_pk_b, &f.parent_tip)
+            && f.m_sig_a == a_target(&f.commitment)
+            && f.m_sig_b == b_target(&f.commitment, &f.b_parent, &f.b_child),
+        "a signature is over another message than Core's check",
+    )?;
     let leaf_a = key_leaf(&sender.device, &relationship, &f.a_step, &f.ek_pk_a);
     let leaf_b = key_leaf(&recipient.device, &relationship, &f.b_step, &f.ek_pk_b);
     let mid = key_appended(state.own, state.own_count, &leaf_a, &appends.a)?;
     let keys_after = key_appended(&mid, state.own_count + 1, &leaf_b, &appends.b)?;
-    Ok(Obligations { signatures, keys_after })
+    Ok(Obligations { keys_after })
 }
 
-/// The five signatures behind the facts, each against what its fact names: the key, the message, the bytes' digest,
-/// and the signature verifies (what the SPX256f program proves of each).
-pub fn signatures_hold(a: &Acceptance<'_>, f: &AcceptanceFact, sender_ak: &[u8; PK_BYTES], prev_a: &[u8; PK_BYTES], prev_b: &[u8; PK_BYTES]) -> bool {
-    let bound = |sig: &[u8], digest: &D32| signature_digest(sig) == *digest;
-    bound(a.request_sig, &f.request_sig)
-        && *blake3::hash(a.operation).as_bytes() == f.operation
-        && spx::verifies(sender_ak, a.operation, a.request_sig)
-        && bound(a.ek_cert_a, &f.ek_cert_a)
-        && spx::verifies(prev_a, &cert_hash(&f.ek_pk_a, &f.parent_tip), a.ek_cert_a)
-        && bound(a.sig_a, &f.sig_a)
-        && spx::verifies(&f.ek_pk_a, &a_target(&f.commitment), a.sig_a)
-        && bound(a.ek_cert_b, &f.ek_cert_b)
-        && spx::verifies(prev_b, &cert_hash(&f.ek_pk_b, &f.parent_tip), a.ek_cert_b)
-        && bound(a.sig_b, &f.sig_b)
-        && spx::verifies(&f.ek_pk_b, &b_target(&f.commitment, &f.b_parent, &f.b_child), a.sig_b)
+/// The bundle's five signatures, each in its own bytes under the key and over the message the fact names (what the
+/// segment proofs prove of each, in the segment holding its bytes).
+pub fn signatures_hold(a: &Acceptance<'_>, f: &AcceptanceFact) -> bool {
+    spx::verifies(&f.sender_ak, a.operation, a.request_sig)
+        && spx::verifies(&f.prev_a, &f.m_cert_a, a.ek_cert_a)
+        && spx::verifies(&f.ek_pk_a, &f.m_sig_a, a.sig_a)
+        && spx::verifies(&f.prev_b, &f.m_cert_b, a.ek_cert_b)
+        && spx::verifies(&f.ek_pk_b, &f.m_sig_b, a.sig_b)
 }
 
 // ------------------------------------------------------------------------------------------------- EK sync
@@ -359,7 +344,7 @@ pub struct CreditKeys {
     pub appends: Appends,
 }
 
-/// The credit's acceptance part: the owed list it starts (sync facts, the acceptance fact, five signature facts),
+/// The credit's acceptance part: the owed list it starts (sync facts, then the acceptance fact),
 /// the keys after, and the digest the step's statement names, over the list, the payer's keys, both AKs, B's
 /// successor's embedded parent and the payer's genesis, device and position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -405,7 +390,6 @@ impl CreditKeys {
             &self.appends,
         )?;
         facts.push(self.fact.digest());
-        facts.extend(ob.signatures);
         let list = crate::facts::list(&facts);
         Ok(CreditPart { list, keys_after: ob.keys_after, digest: self.digest(&list, payer) })
     }
@@ -414,9 +398,7 @@ impl CreditKeys {
     /// digest over the owed list. A harness's lies are refused by the program, not here.
     pub fn stated(&self, payer: &PayerCarry, device: &D32) -> D32 {
         let (mut facts, _) = self.sync_facts(&payer.device, device);
-        let key = |o: &Option<Opened>, ak: &[u8; PK_BYTES]| o.as_ref().map_or(*ak, |o| o.key);
         facts.push(self.fact.digest());
-        facts.extend(signature_facts(&self.fact, &self.ak_a, &key(&self.open_a, &self.ak_a), &key(&self.open_b, &self.ak_b)));
         self.digest(&crate::facts::list(&facts), payer)
     }
 }

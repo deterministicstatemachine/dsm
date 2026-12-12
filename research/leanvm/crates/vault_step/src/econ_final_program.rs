@@ -56,8 +56,9 @@ pub fn source() -> String {
         c.lines().filter(|l| !shared.iter().any(|x| l.starts_with(x))).map(|l| format!("{l}\n")).collect()
     };
     let (sx_consts, hx_consts) = (keep(sx_consts), keep(hx_consts));
-    // The bundle segment program's streaming hash (bs_absorb, bs_final), which hashes a signature's bytes wherever
-    // they sit: its constants and functions.
+    // The bundle segment program's constants and functions: its segments (which verify the signatures whose bytes
+    // they hold), and its byte realignment, with which a leaf moves a signature's bytes from where its evidence holds
+    // them into the cells the SPX check reads (bs_realign).
     let (bs_consts, bs_defs) = crate::bundle_seg_program::parts();
     format!(
         "{fact_consts}\n{consts}\n{sx_consts}\n{hx_consts}\n{bs_consts}\n{functions}{fact_defs}\n{sx_functions}{sx_defs}\n\
@@ -1011,22 +1012,6 @@ pub fn placeholders() -> BTreeMap<String, String> {
         p.insert(k.to_string(), v);
     }
     let [l0, l1] = cells(&crate::facts::empty());
-    let [k0, k1] = cells(&crate::reference::h(crate::credit_facts::TAG_SPX_SIGNED, &[]));
-    let [km0, km1] = cells(&crate::reference::h(crate::credit_facts::TAG_SPX_MESSAGE, &[]));
-    let len = crate::bundle_stream::OPERATION_BYTES as usize;
-    let (xnblk, xlast) = crate::spx::message_blocks(len);
-    for (k, v) in [
-        ("FX_MCELLS_PLACEHOLDER", len.div_ceil(16)),
-        ("FX_MBLK_PLACEHOLDER", len.div_ceil(64)),
-        ("FX_MLAST_PLACEHOLDER", len - 64 * (len.div_ceil(64) - 1)),
-        ("FX_XCELLS_PLACEHOLDER", 4 * xnblk),
-        ("FX_XNBLK_PLACEHOLDER", xnblk),
-        ("FX_XLAST_PLACEHOLDER", xlast),
-    ] {
-        p.insert(k.to_string(), v.to_string());
-    }
-    p.insert("FX_KMSG0_PLACEHOLDER".to_string(), crate::program::literal(km0));
-    p.insert("FX_KMSG1_PLACEHOLDER".to_string(), crate::program::literal(km1));
     let [a0, a1] = cells(&crate::reference::h(crate::facts::TAG_AUTHORITY, &[]));
     let [u0, u1] = cells(&crate::reference::h(crate::facts::TAG_SUCCESSOR, &[]));
     let [f0, f1] = cells(&crate::reference::h(crate::facts::TAG_FAUCET_SUCCESSOR, &[]));
@@ -1040,8 +1025,6 @@ pub fn placeholders() -> BTreeMap<String, String> {
     for (k, v) in [
         ("FX_L0_0", l0),
         ("FX_L0_1", l1),
-        ("FX_KSPX0", k0),
-        ("FX_KSPX1", k1),
         ("FX_KAUTH0", a0),
         ("FX_KAUTH1", a1),
         ("FX_KSUCC0", u0),

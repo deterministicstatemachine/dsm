@@ -38,15 +38,11 @@ FX_KSRC0 = FX_KSRC0_PLACEHOLDER
 FX_KSRC1 = FX_KSRC1_PLACEHOLDER
 FX_KSUCC0 = FX_KSUCC0_PLACEHOLDER
 FX_KSUCC1 = FX_KSUCC1_PLACEHOLDER
-# Facts (crates/vault_step/src/facts.rs): the empty list's digest and the SPX fact's key, two cells each; a 64-byte
-# message hashed alone (CHUNK_START | CHUNK_END | ROOT); a facts node's own signatures and facts children, and the
-# most facts a child's list replays.
+# Facts (crates/vault_step/src/facts.rs): the empty list's digest, two cells; a 64-byte message hashed alone
+# (CHUNK_START | CHUNK_END | ROOT); a facts node's facts children, and the most facts a child's list replays.
 FX_L0_0 = FX_L0_0_PLACEHOLDER
 FX_L0_1 = FX_L0_1_PLACEHOLDER
-FX_KSPX0 = FX_KSPX0_PLACEHOLDER
-FX_KSPX1 = FX_KSPX1_PLACEHOLDER
 FX_MD_64 = (64 + 11 * TWO_32) * Y_TOWER
-FX_SPX = 2
 # Where each signature a program hashes sits in the message it holds (econ_final_program::*_SIG_AT pins them against
 # Core's vectors): the authority evidence's delegation and transition, the successor evidence's device signature (a
 # transfer's, a faucet claim's), the release's own and its entry's, and the claim's in the merge's copy of it (its
@@ -58,16 +54,6 @@ SF_S2_AT = SF_S2_AT_PLACEHOLDER
 RL_SIG_AT = RL_SIG_AT_PLACEHOLDER
 RL_ESIG_AT = RL_ESIG_AT_PLACEHOLDER
 EF_S1_AT = EF_S1_AT_PLACEHOLDER
-# A whole message a signature fact may name: the operation a transfer request signs (bundle_stream::OPERATION_BYTES),
-# its cells, the blocks of BLAKE3 over it and its last block's length, and the SPX256f H_msg input's.
-FX_MCELLS = FX_MCELLS_PLACEHOLDER
-FX_MBLK = FX_MBLK_PLACEHOLDER
-FX_MLAST = FX_MLAST_PLACEHOLDER
-FX_XCELLS = FX_XCELLS_PLACEHOLDER
-FX_XNBLK = FX_XNBLK_PLACEHOLDER
-FX_XLAST = FX_XLAST_PLACEHOLDER
-FX_KMSG0 = FX_KMSG0_PLACEHOLDER
-FX_KMSG1 = FX_KMSG1_PLACEHOLDER
 FX_KIDS = 2
 FX_MAX = 8
 # The authority evidence (Core's verify_authority_evidence: one delegation, one transition, the device alone in its
@@ -1590,16 +1576,12 @@ def fx_release(stab, bt):
 
 def fx_facts(cv, ncg, own, stride: Const, off: Const):
     # A facts node: the lists of up to FX_KIDS facts children (each child's facts hinted and replayed from the empty
-    # list to the digest it states), then up to FX_SPX signatures it verifies; it states the list of them all.
-    lb = HeapBuf(2 * (FX_KIDS + FX_SPX) + 14)
+    # list to the digest it states), then the facts of the evidence it holds; it states the list of them all. Each
+    # signature is verified where its bytes are, in the leaf or segment that hashes them, never in a node of its own.
+    lb = HeapBuf(2 * FX_KIDS + 14)
     so = HeapBuf(16)
     rbs = HeapBuf(FX_KIDS * 2 * (FX_MAX + 1))
     cbs = HeapBuf(FX_KIDS * 2 * (FX_MAX + 1))
-    sb = HeapBuf(FX_SPX * 12)
-    sgo = HeapBuf(FX_SPX * 3118)
-    sts = HeapBuf(FX_SPX * BS_SW)
-    mms = HeapBuf(FX_SPX * 16)
-    xcs = HeapBuf(FX_SPX * FX_XCELLS)
     lb[1] = FX_L0_0
     lb[GEN] = FX_L0_1
     for c in unroll(0, FX_KIDS):
@@ -1639,107 +1621,50 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
             lb[GEN ** (2 * c + 3)] = lb[GEN ** (2 * c + 1)]
     tab = sx_tables()
     bt = bs_table()
-    for s in unroll(0, FX_SPX):
-        on = hint_witness("fx_spx_on")
-        assert on * on == on
-        at = 2 * (FX_KIDS + s)
-        if on == 1:
-            # The signature's fact names its key, its message (a 32-byte one, or the BLAKE3 of the whole operation it
-            # signs) and the digest of its bytes, hashed from the very cells the check verified and wrote out.
-            wh = hint_witness("fx_spx_whole")
-            assert wh * wh == wh
-            pk = StackBuf(4)
-            hint_witness(pk, "sx_pk")
-            so = sgo * GEN ** (3118 * s)
-            so[1] = 0
-            so[GEN ** 3117] = 0
-            b = sb * GEN ** (12 * s)
-            if wh == 1:
-                mm = mms * GEN ** (16 * s)
-                hint_witness(mm[0:FX_MCELLS], "sx_msg")
-                for k in unroll(FX_MCELLS, 16):
-                    mm[GEN ** k] = 0
-                xc = xcs * GEN ** (FX_XCELLS * s)
-                for k in unroll(0, FX_MCELLS):
-                    xc[GEN ** (6 + k)] = mm[GEN ** k]
-                for k in unroll(FX_MCELLS, FX_XCELLS - 6):
-                    xc[GEN ** (6 + k)] = 0
-                sx_verify_x(tab, pk[0], pk[1], pk[2], pk[3], xc, so, FX_XNBLK, FX_XLAST)
-                mo = ef_chunk(mm, 0, GEN ** FX_MBLK, FX_MLAST, 10)
-                b[1] = FX_KMSG0
-                b[GEN] = FX_KMSG1
-                b[GEN ** 6] = mo[0]
-                b[GEN ** 7] = mo[1]
-            else:
-                m = StackBuf(2)
-                hint_witness(m, "sx_msg")
-                sx_verify(tab, pk[0], pk[1], pk[2], pk[3], m[0], m[1], so)
-                b[1] = FX_KSPX0
-                b[GEN] = FX_KSPX1
-                b[GEN ** 6] = m[0]
-                b[GEN ** 7] = m[1]
-            for k in unroll(0, 4):
-                b[GEN ** (2 + k)] = pk[k]
-            st = sts * GEN ** (BS_SW * s)
-            for i in unroll(0, BS_SW):
-                st[GEN ** i] = BS_SIG0[i]
-            s1 = bs_absorb(bt, st, so, GEN ** 16, GEN ** 49856)
-            d = bs_final(bt, s1)
-            b[GEN ** 8] = d[0]
-            b[GEN ** 9] = d[1]
-            b[GEN ** 10] = 0
-            b[GEN ** 11] = 0
-            o = ef_chunk(b, 0, GEN ** 3, 32, 10)
-            n0, n1 = fx_append(lb[GEN ** at], lb[GEN ** (at + 1)], o[0], o[1])
-            lb[GEN ** (at + 2)] = n0
-            lb[GEN ** (at + 3)] = n1
-        else:
-            lb[GEN ** (at + 2)] = lb[GEN ** at]
-            lb[GEN ** (at + 3)] = lb[GEN ** (at + 1)]
     # The authority evidence's fact, last.
     au = hint_witness("fx_auth_on")
     assert au * au == au
     if au == 1:
         fa = fx_authority(tab, bt)
-        a0, a1 = fx_append(lb[GEN ** (2 * (FX_KIDS + FX_SPX))], lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 1)], fa[0], fa[1])
-        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 2)] = a0
-        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 3)] = a1
+        a0, a1 = fx_append(lb[GEN ** (2 * FX_KIDS)], lb[GEN ** (2 * FX_KIDS + 1)], fa[0], fa[1])
+        lb[GEN ** (2 * FX_KIDS + 2)] = a0
+        lb[GEN ** (2 * FX_KIDS + 3)] = a1
     else:
-        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 2)] = lb[GEN ** (2 * (FX_KIDS + FX_SPX))]
-        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 3)] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 1)]
+        lb[GEN ** (2 * FX_KIDS + 2)] = lb[GEN ** (2 * FX_KIDS)]
+        lb[GEN ** (2 * FX_KIDS + 3)] = lb[GEN ** (2 * FX_KIDS + 1)]
     # The successor evidence's fact, after it.
     su = hint_witness("fx_succ_on")
     assert su * su == su
     if su == 1:
         fs = fx_successor(tab, bt)
-        s0, s1 = fx_append(lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 2)], lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 3)], fs[0], fs[1])
-        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 4)] = s0
-        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 5)] = s1
+        s0, s1 = fx_append(lb[GEN ** (2 * FX_KIDS + 2)], lb[GEN ** (2 * FX_KIDS + 3)], fs[0], fs[1])
+        lb[GEN ** (2 * FX_KIDS + 4)] = s0
+        lb[GEN ** (2 * FX_KIDS + 5)] = s1
     else:
-        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 4)] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 2)]
-        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 5)] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 3)]
+        lb[GEN ** (2 * FX_KIDS + 4)] = lb[GEN ** (2 * FX_KIDS + 2)]
+        lb[GEN ** (2 * FX_KIDS + 5)] = lb[GEN ** (2 * FX_KIDS + 3)]
     # A faucet claim's successor evidence's fact, after it.
     fs_on = hint_witness("fx_fsucc_on")
     assert fs_on * fs_on == fs_on
     if fs_on == 1:
         ff = fx_faucet_successor(tab, bt)
-        q0, q1 = fx_append(lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 4)], lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 5)], ff[0], ff[1])
-        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 6)] = q0
-        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 7)] = q1
+        q0, q1 = fx_append(lb[GEN ** (2 * FX_KIDS + 4)], lb[GEN ** (2 * FX_KIDS + 5)], ff[0], ff[1])
+        lb[GEN ** (2 * FX_KIDS + 6)] = q0
+        lb[GEN ** (2 * FX_KIDS + 7)] = q1
     else:
-        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 6)] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 4)]
-        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 7)] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 5)]
+        lb[GEN ** (2 * FX_KIDS + 6)] = lb[GEN ** (2 * FX_KIDS + 4)]
+        lb[GEN ** (2 * FX_KIDS + 7)] = lb[GEN ** (2 * FX_KIDS + 5)]
     # A reserve release's fact, after it.
     rl_on = hint_witness("fx_rel_on")
     assert rl_on * rl_on == rl_on
     if rl_on == 1:
         fr = fx_release(tab, bt)
-        q0, q1 = fx_append(lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 6)], lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 7)], fr[0], fr[1])
-        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 8)] = q0
-        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 9)] = q1
+        q0, q1 = fx_append(lb[GEN ** (2 * FX_KIDS + 6)], lb[GEN ** (2 * FX_KIDS + 7)], fr[0], fr[1])
+        lb[GEN ** (2 * FX_KIDS + 8)] = q0
+        lb[GEN ** (2 * FX_KIDS + 9)] = q1
     else:
-        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 8)] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 6)]
-        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 9)] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 7)]
+        lb[GEN ** (2 * FX_KIDS + 8)] = lb[GEN ** (2 * FX_KIDS + 6)]
+        lb[GEN ** (2 * FX_KIDS + 9)] = lb[GEN ** (2 * FX_KIDS + 7)]
     # A credit's source, after it: a carry child owing nothing (discharged), whose cells name the payer's network,
     # genesis, device, position, terms, authority fact and keys.
     so_on = hint_witness("fx_src_on")
@@ -1765,12 +1690,12 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
         so[GEN ** 14] = car[GEN ** 36]
         so[GEN ** 15] = car[GEN ** 37]
         fq = ef_chunk(so, 0, GEN ** 4, 64, 10)
-        q0, q1 = fx_append(lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 8)], lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 9)], fq[0], fq[1])
-        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 10)] = q0
-        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 11)] = q1
+        q0, q1 = fx_append(lb[GEN ** (2 * FX_KIDS + 8)], lb[GEN ** (2 * FX_KIDS + 9)], fq[0], fq[1])
+        lb[GEN ** (2 * FX_KIDS + 10)] = q0
+        lb[GEN ** (2 * FX_KIDS + 11)] = q1
     else:
-        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 10)] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 8)]
-        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 11)] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 9)]
+        lb[GEN ** (2 * FX_KIDS + 10)] = lb[GEN ** (2 * FX_KIDS + 8)]
+        lb[GEN ** (2 * FX_KIDS + 11)] = lb[GEN ** (2 * FX_KIDS + 9)]
     # Research build: an acceptance bundle's fact, last: a child that is a run of the bundle's segments from its
     # first byte to its last (bundle_seg.py), whose end is the acceptance fact.
     ac_on = hint_witness("fx_acc_on")
@@ -1783,16 +1708,16 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
         assert bk[GEN ** 0] == 5
         assert bk[GEN ** 6] == 1
         assert bk[GEN ** 7] == 1
-        q0, q1 = fx_append(lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 10)], lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 11)], bk[GEN ** 4], bk[GEN ** 5])
-        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 12)] = q0
-        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 13)] = q1
+        q0, q1 = fx_append(lb[GEN ** (2 * FX_KIDS + 10)], lb[GEN ** (2 * FX_KIDS + 11)], bk[GEN ** 4], bk[GEN ** 5])
+        lb[GEN ** (2 * FX_KIDS + 12)] = q0
+        lb[GEN ** (2 * FX_KIDS + 13)] = q1
     else:
-        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 12)] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 10)]
-        lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 13)] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 11)]
+        lb[GEN ** (2 * FX_KIDS + 12)] = lb[GEN ** (2 * FX_KIDS + 10)]
+        lb[GEN ** (2 * FX_KIDS + 13)] = lb[GEN ** (2 * FX_KIDS + 11)]
     own[GEN ** 0] = 4
     own[GEN ** 1] = 0
-    own[GEN ** 2] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 12)]
-    own[GEN ** 3] = lb[GEN ** (2 * (FX_KIDS + FX_SPX) + 13)]
+    own[GEN ** 2] = lb[GEN ** (2 * FX_KIDS + 12)]
+    own[GEN ** 3] = lb[GEN ** (2 * FX_KIDS + 13)]
     for i in unroll(4, 38):
         own[GEN ** i] = 0
     return

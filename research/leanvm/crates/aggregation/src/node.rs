@@ -151,15 +151,11 @@ pub struct EconomicMerge {
 }
 
 /// Research build: a facts node for the second program's economic slot. It replays each facts child's list (the
-/// child's index and its facts, at most two children) and appends a fact for each signature it verifies (at most two,
-/// DSM SPX256f), and states the list.
+/// child's index and its facts, at most two children), appends the facts of the evidence it holds, and states the
+/// list. It verifies no signature of its own: each is verified in the leaf or segment holding its bytes.
 #[derive(Clone)]
 pub struct EconomicFacts {
     pub kids: Vec<(usize, Vec<[u8; 32]>)>,
-    pub signatures: Vec<([u8; vault_step::spx::PK_BYTES], [u8; 32], Vec<u8>)>,
-    /// Research build: signatures of a whole message (the operation a transfer request signs,
-    /// `bundle_stream::OPERATION_BYTES` long), after `signatures`; each fact names the BLAKE3 of the message.
-    pub whole: Vec<([u8; vault_step::spx::PK_BYTES], Vec<u8>, Vec<u8>)>,
     /// Authority evidence whose fact the node states last: hashed to its address and opened in the program.
     pub authority: Option<Vec<u8>>,
     /// Successor evidence whose fact the node states after it: hashed to its address, its chain tip and operation
@@ -739,19 +735,12 @@ fn aggregate_node<P: Prover>(
             ..EconomicStatement::default()
         });
     }
-    // Research build: a facts node. Its children's lists first, in the order given, then its own signatures.
+    // Research build: a facts node. Its children's lists first, in the order given, then the facts of its evidence.
     if let Some(EconomicWork::Facts(facts)) = economic_work {
         const KIDS: usize = 2;
-        const SPX: usize = 2;
         const MAX: usize = 8;
-        if facts.kids.len() > KIDS
-            || facts.signatures.len() + facts.whole.len() > SPX
-            || facts.kids.iter().any(|(_, l)| l.len() > MAX)
-        {
+        if facts.kids.len() > KIDS || facts.kids.iter().any(|(_, l)| l.len() > MAX) {
             return Err(AggregateError::InvalidInput("more facts than a facts node takes"));
-        }
-        if facts.whole.iter().any(|(_, m, _)| m.len() as u64 != vault_step::bundle_stream::OPERATION_BYTES) {
-            return Err(AggregateError::InvalidInput("a whole message of another length than the program's"));
         }
         let mut all = Vec::new();
         for c in 0..KIDS {
@@ -764,27 +753,6 @@ fn aggregate_node<P: Prover>(
                 }
                 all.extend_from_slice(list);
             }
-        }
-        // Each signature's fact names the digest of its bytes (credit_facts::spx_signed, spx_message).
-        let n = facts.signatures.len();
-        for s in 0..SPX {
-            hints.push("fx_spx_on", vec![bit(s < n + facts.whole.len())]);
-            let (streams, fact) = if let Some((pk, m, sig)) = facts.signatures.get(s) {
-                hints.push("fx_spx_whole", vec![bit(false)]);
-                let digest = vault_step::credit_facts::signature_digest(sig);
-                (vault_step::spx::hints(pk, m, sig).0, vault_step::credit_facts::spx_signed(pk, m, &digest))
-            } else if let Some((pk, m, sig)) = s.checked_sub(n).and_then(|w| facts.whole.get(w)) {
-                hints.push("fx_spx_whole", vec![bit(true)]);
-                (vault_step::spx::message_hints(pk, m, sig).0, vault_step::credit_facts::spx_whole(pk, m, sig))
-            } else {
-                continue;
-            };
-            for (name, entries) in streams {
-                for entry in entries {
-                    hints.push(&name, entry);
-                }
-            }
-            all.push(fact);
         }
         hints.push("fx_auth_on", vec![bit(facts.authority.is_some())]);
         if let Some(evidence) = &facts.authority {

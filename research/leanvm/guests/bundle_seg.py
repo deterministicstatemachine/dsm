@@ -7,11 +7,18 @@
 # array's cell y div 16 (counted from the segment's first cell).
 #
 # Streams. Every hash the decode computes over bundle bytes is a BLAKE3 stream with its state explicit, so a segment
-# can stop anywhere and the next go on: the address, the receipt's commitment, a signature's digest, an EK step's
-# address. A stream absorbs any byte range of any cell array at any alignment (bs_absorb): the range's cells are
+# can stop anywhere and the next go on: the address, the receipt's commitment, an EK step's address, the operation's
+# cleared digest. A stream absorbs any byte range of any cell array at any alignment (bs_absorb): the range's cells are
 # realigned to the stream's own cells (bs_realign, one arm per alignment, every byte range-checked once), its first
 # cell merged with the stream's partial cell and its last cell cut at the range's end (bs_merge), and every whole block
 # compressed except a last one no byte follows (BLAKE3's own rule: a block is compressed once a byte follows it).
+#
+# Signatures. Each of the bundle's five is verified where its bytes are, with no hash of its own: its run is one
+# piece, so its bytes lie in the segment whose address stream hashes them, and they are realigned from those very
+# cells into the cells the SPX256f check writes the signature it verifies to (memory is written once, so the check
+# holds only for those bytes), under the key and over the message given ahead (bs_sig). SIG A, over the whole
+# operation, is checked at the later of the request's kept signature and operation (bs_rqsig), and a segment never
+# ends between them. The acceptance fact names each key and message; the credit step checks they are Core's.
 #
 # A stream's state, BS_SW cells (crates/vault_step/src/bundle_seg_program.rs, stream_cells):
 #   0..4    the block not yet compressed, its bytes past r zero
@@ -69,12 +76,12 @@ G_BPR = 33
 G_T5 = 34
 G_T11 = 35
 K_ZS = 0
-K_SIG0 = 64
 K_OP0 = 128
 K_OPT0 = 192
 K_EK0 = 256
 K_AH = 320
 K_BYTES = 352
+K_SG = 384
 K_DEF = 512
 K_ADDR0 = 448
 K_COM0 = 1024
@@ -117,7 +124,6 @@ RQ_ACT = [2, 5, 2, 6, 2, 0, 0, 0, 1, 2, 1, 3, 4, 0, 1, 2, 1, 3]
 # Which taken flag must still be clear: 1 field 5's, 2 field 11's.
 RQ_LEN = [1, 1, 1, 1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0]
 RQ_TK = [1, 1, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-BS_SIG0 = BS_SIG0_PLACEHOLDER
 BS_OP0 = BS_OP0_PLACEHOLDER
 BS_OPT0 = BS_OPT0_PLACEHOLDER
 BS_EK0 = BS_EK0_PLACEHOLDER
@@ -127,9 +133,9 @@ BS_FACT0 = BS_FACT0_PLACEHOLDER
 BS_FACT1 = BS_FACT1_PLACEHOLDER
 BS_ADDR0 = BS_ADDR0_PLACEHOLDER
 BS_COM0 = BS_COM0_PLACEHOLDER
-# The state's digest: the state's cells (its stream pointers zero), its three streams, the address's stream and the
-# values given ahead, 256 cells.
-BS_DW = 256
+# The state's digest: the state's cells (its stream pointers zero), its two streams, the address's stream and the
+# values given ahead, 237 cells.
+BS_DW = 237
 
 
 # ======================================================================== bundle segments: functions
@@ -569,8 +575,8 @@ def bs_final(tab, st):
 # field the commitment does not take, the other from field 21 to the receipt's end, and a stretch is absorbed when it
 # ends (a step or a segment's end), so the stream sees exactly the bytes the reference's does.
 #
-# The constants block kb: the zero stream, the initial streams of a signature, the operation and its cleared digest,
-# the values given ahead, small byte cells, an EK step's initial stream, the device tree's defaults.
+# The constants block kb: the zero stream, the initial streams of a plain BLAKE3 and of the cleared digest, the values
+# given ahead, small byte cells, an EK step's initial stream, the device tree's defaults.
 
 
 @inline
@@ -626,17 +632,16 @@ def bs_le(a, b):
 
 def bs_consts(tab):
     # The constants block, the values given ahead hinted into it (bs_ahead: A's key, B's key, A's prior flag and
-    # prior, B's).
+    # prior, B's; then the payer's AK, A's EK predecessor, B's, and the messages of cert A, SIG a, cert B and sig b).
     kb = HeapBuf(BS_KB)
     for i in unroll(0, BS_SW):
         kb[GEN ** (K_ZS + i)] = 0
-        kb[GEN ** (K_SIG0 + i)] = BS_SIG0[i]
         kb[GEN ** (K_OP0 + i)] = BS_OP0[i]
         kb[GEN ** (K_OPT0 + i)] = BS_OPT0[i]
         kb[GEN ** (K_EK0 + i)] = BS_EK0[i]
         kb[GEN ** (K_ADDR0 + i)] = BS_ADDR0[i]
         kb[GEN ** (K_COM0 + i)] = BS_COM0[i]
-    ah = StackBuf(14)
+    ah = StackBuf(34)
     hint_witness(ah, "bs_ahead")
     # K_AH: 0, A's key (4), 0, B's key (4), A's flag, A's prior (2), B's flag, B's prior (2), 0.
     kb[GEN ** K_AH] = 0
@@ -648,6 +653,9 @@ def bs_consts(tab):
     for i in unroll(0, 6):
         kb[GEN ** (K_AH + 10 + i)] = ah[8 + i]
     kb[GEN ** (K_AH + 16)] = 0
+    # K_SG: the payer's AK (4), A's predecessor (4), B's (4), the four messages (2 each).
+    for i in unroll(0, 20):
+        kb[GEN ** (K_SG + i)] = ah[14 + i]
     af = ah[8]
     bf = ah[11]
     assert af * af == af
@@ -670,7 +678,7 @@ def bs_keep(s, t, a1: Const, b1: Const, a2: Const, b2: Const, a3: Const, b3: Con
 
 
 @inline
-def bs_ctl(t, p, run, kind, con, cfrom, lvl, gl, gn, gh0, gh1, cp, sp, xp, have):
+def bs_ctl(t, p, run, kind, con, cfrom, lvl, gl, gn, gh0, gh1, cp, xp, have):
     t[1] = p
     t[GEN] = run
     t[GEN ** 2] = kind
@@ -682,7 +690,7 @@ def bs_ctl(t, p, run, kind, con, cfrom, lvl, gl, gn, gh0, gh1, cp, sp, xp, have)
     t[GEN ** 8] = gh0
     t[GEN ** 9] = gh1
     t[GEN ** 10] = cp
-    t[GEN ** 11] = sp
+    t[GEN ** 11] = 0
     t[GEN ** 12] = xp
     t[GEN ** 13] = have
     return
@@ -999,7 +1007,6 @@ def bs_cf(tab, src, kb, s, t, k: Const):
         assert d[GEN] == GEN ** CF_K1[k]
         assert d[GEN ** 33] == 1
     nm = hint_witness("bs_n")
-    sp = s[GEN ** C_SPTR]
     xp = s[GEN ** C_XPTR]
     lvl = s[GEN ** C_LVL]
     gl0 = s[GEN ** C_GL]
@@ -1012,7 +1019,7 @@ def bs_cf(tab, src, kb, s, t, k: Const):
         done = match(log(nm), range(0, 10), lambda j: bs_cuint(d, CF_KN[k], j + 1, CF_P1[k]))
         pn = p * GEN ** CF_KN[k] * nm * GEN
         bs_le(pn, end)
-        bs_ctl(t, pn, 1, 1, con2, cf2, lvl, gl0, gn0, gh0, gh1, cp, sp, xp, have)
+        bs_ctl(t, pn, 1, 1, con2, cf2, lvl, gl0, gn0, gh0, gh1, cp, xp, have)
         bs_frame(t, lv, end, GEN ** CF_ORD[k], cn, CF_MSG[k], h0, h1)
         bs_keep(s, t, fb, fb + 6, 200, 200, 200, 200)
     else:
@@ -1028,7 +1035,7 @@ def bs_cf(tab, src, kb, s, t, k: Const):
             else:
                 assert gl != 1
                 bs_le(gl, GEN ** CF_P2[k])
-            bs_ctl(t, v, gl, 1, con2, cf2, lvl, gl0, gn0, gh0, gh1, cp, sp, xp, have)
+            bs_ctl(t, v, gl, 1, con2, cf2, lvl, gl0, gn0, gh0, gh1, cp, xp, have)
             bs_frame(t, lv, end, GEN ** CF_ORD[k], cn, CF_MSG[k], h0, h1)
             bs_keep(s, t, fb, fb + 6, 200, 200, 200, 200)
         if const(CF_KIND[k] == 1):
@@ -1037,7 +1044,7 @@ def bs_cf(tab, src, kb, s, t, k: Const):
                 assert gl != 1
             if const(CF_P3[k] != 0):
                 bs_le(gl, GEN ** CF_P3[k])
-            bs_ctl(t, v, 1, 1, con2, cf2, GEN ** (lv + 1), gl0, gn0, gh0, gh1, cp, sp, xp, have)
+            bs_ctl(t, v, 1, 1, con2, cf2, GEN ** (lv + 1), gl0, gn0, gh0, gh1, cp, xp, have)
             bs_frame(t, lv, end, GEN ** CF_ORD[k], cn, CF_MSG[k], h0, h1)
             bs_frame(t, lv + 1, pe, 1, 1, CF_P1[k], 0, 0)
             bs_keep(s, t, fb, fb + 12, 200, 200, 200, 200)
@@ -1049,12 +1056,12 @@ def bs_cf(tab, src, kb, s, t, k: Const):
             if const(CF_P1[k] == 4):
                 assert ov[1] == s[GEN ** (BS_GR + G_CM)]
                 assert ov[GEN] == s[GEN ** (BS_GR + G_CM + 1)]
-                bs_ctl(t, pe, 1, 1, con2, cf2, lvl, gl0, gn0, gh0, gh1, cp, sp, xp, have * GEN)
+                bs_ctl(t, pe, 1, 1, con2, cf2, lvl, gl0, gn0, gh0, gh1, cp, xp, have * GEN)
                 bs_keep(s, t, fb, fb + 6, 200, 200, 200, 200)
             else:
                 t[GEN ** (BS_GR + VS_OFF[CF_P1[k]])] = ov[1]
                 t[GEN ** (BS_GR + VS_OFF[CF_P1[k]] + 1)] = ov[GEN]
-                bs_ctl(t, pe, 1, 1, con2, cf2, lvl, gl0, gn0, gh0, gh1, cp, sp, xp, have)
+                bs_ctl(t, pe, 1, 1, con2, cf2, lvl, gl0, gn0, gh0, gh1, cp, xp, have)
                 bs_keep(s, t, fb, fb + 6, BS_GR + VS_OFF[CF_P1[k]], BS_GR + VS_OFF[CF_P1[k]] + 2, 200, 200)
         if const(CF_KIND[k] == 3):
             # An EK key: the one given ahead.
@@ -1065,7 +1072,7 @@ def bs_cf(tab, src, kb, s, t, k: Const):
                     assert ok[GEN ** i] == kb[GEN ** (K_AH + 1 + i)]
                 else:
                     assert ok[GEN ** i] == kb[GEN ** (K_AH + 6 + i)]
-            bs_ctl(t, pe, 1, 1, con2, cf2, lvl, gl0, gn0, gh0, gh1, cp, sp, xp, have * GEN)
+            bs_ctl(t, pe, 1, 1, con2, cf2, lvl, gl0, gn0, gh0, gh1, cp, xp, have * GEN)
             bs_frame(t, lv, end, GEN ** CF_ORD[k], cn, CF_MSG[k], h0, h1)
             bs_keep(s, t, fb, fb + 6, 200, 200, 200, 200)
         if const(CF_KIND[k] == 4):
@@ -1084,10 +1091,10 @@ def bs_cf(tab, src, kb, s, t, k: Const):
                 assert op[GEN] == kb[GEN ** (K_AH + 15)]
                 t[GEN ** (BS_GR + G_BPR)] = 1
                 bs_keep(s, t, fb, fb + 6, BS_GR + G_BPR, BS_GR + G_BPR + 1, 200, 200)
-            bs_ctl(t, pe, 1, 1, con2, cf2, lvl, gl0, gn0, gh0, gh1, cp, sp, xp, have)
+            bs_ctl(t, pe, 1, 1, con2, cf2, lvl, gl0, gn0, gh0, gh1, cp, xp, have)
             bs_frame(t, lv, end, GEN ** CF_ORD[k], cn, CF_MSG[k], h0, h1)
         if const(CF_KIND[k] == 5):
-            # A signature or certificate: a run its streams take.
+            # A signature or certificate: a run taken in one piece and verified there; a certificate's EK step stream.
             assert gl == GEN ** 49856
             if const(CF_P1[k] == 3):
                 x2 = bs_ekpre(tab, kb, 1)
@@ -1095,26 +1102,26 @@ def bs_cf(tab, src, kb, s, t, k: Const):
                 x2 = bs_ekpre(tab, kb, 0)
             if const(CF_P1[k] % 2 == 0):
                 x2 = kb * GEN ** K_ZS
-            bs_ctl(t, v, gl, GEN ** CF_P1[k], con2, cf2, lvl, gl0, gn0, gh0, gh1, cp, kb * GEN ** K_SIG0, x2, have)
+            bs_ctl(t, v, gl, GEN ** CF_P1[k], con2, cf2, lvl, gl0, gn0, gh0, gh1, cp, x2, have)
             bs_frame(t, lv, end, GEN ** CF_ORD[k], cn, CF_MSG[k], h0, h1)
             bs_keep(s, t, fb, fb + 6, 200, 200, 200, 200)
         if const(CF_KIND[k] == 6):
             # The relationship leaf: empty.
             assert gl == 1
-            bs_ctl(t, pe, 1, 1, con2, cf2, lvl, gl0, gn0, gh0, gh1, cp, sp, xp, have)
+            bs_ctl(t, pe, 1, 1, con2, cf2, lvl, gl0, gn0, gh0, gh1, cp, xp, have)
             bs_frame(t, lv, end, GEN ** CF_ORD[k], cn, CF_MSG[k], h0, h1)
             bs_keep(s, t, fb, fb + 6, 200, 200, 200, 200)
         if const(CF_KIND[k] == 8):
             # A height set: kept in the frame.
             assert gl == GEN ** 32
             oh, hn, he = bs_take(tab, src, v, GEN ** 32, 1)
-            bs_ctl(t, pe, 1, 1, con2, cf2, lvl, gl0, gn0, gh0, gh1, cp, sp, xp, have)
+            bs_ctl(t, pe, 1, 1, con2, cf2, lvl, gl0, gn0, gh0, gh1, cp, xp, have)
             bs_frame(t, lv, end, GEN ** CF_ORD[k], cn, CF_MSG[k], oh[1], oh[GEN])
             bs_keep(s, t, fb, fb + 6, 200, 200, 200, 200)
         if const(CF_KIND[k] == 9):
             # Siblings, for the frame's height set.
             done = bs_sibs(tab, src, kb, h0, h1, v, gl)
-            bs_ctl(t, pe, 1, 1, con2, cf2, lvl, gl0, gn0, gh0, gh1, cp, sp, xp, have)
+            bs_ctl(t, pe, 1, 1, con2, cf2, lvl, gl0, gn0, gh0, gh1, cp, xp, have)
             bs_frame(t, lv, end, GEN ** CF_ORD[k], cn, CF_MSG[k], h0, h1)
             bs_keep(s, t, fb, fb + 6, 200, 200, 200, 200)
     return 1
@@ -1134,7 +1141,6 @@ def bs_end(tab, src, kb, s, t, e: Const):
     con = s[GEN ** C_CON]
     cf = s[GEN ** C_CFROM]
     have = s[GEN ** C_HAVE]
-    sp = s[GEN ** C_SPTR]
     xp = s[GEN ** C_XPTR]
     gl0 = s[GEN ** C_GL]
     gn0 = s[GEN ** C_GN]
@@ -1161,67 +1167,92 @@ def bs_end(tab, src, kb, s, t, e: Const):
         c = bs_final(tab, cp)
         t[GEN ** (BS_GR + G_CM)] = c[0]
         t[GEN ** (BS_GR + G_CM + 1)] = c[1]
-        bs_ctl(t, p, 1, 1, 0, 1, GEN ** (lv - 1), gl0, gn0, gh0, gh1, cp, sp, xp, have)
+        bs_ctl(t, p, 1, 1, 0, 1, GEN ** (lv - 1), gl0, gn0, gh0, gh1, cp, xp, have)
         bs_keep(s, t, fb, fb + 6, BS_GR + G_CM, BS_GR + G_CM + 2, 200, 200)
     else:
-        bs_ctl(t, p, 1, 1, con, cf, GEN ** (lv - 1), gl0, gn0, gh0, gh1, s[GEN ** C_CPTR], sp, xp, have)
+        bs_ctl(t, p, 1, 1, con, cf, GEN ** (lv - 1), gl0, gn0, gh0, gh1, s[GEN ** C_CPTR], xp, have)
         bs_keep(s, t, fb, fb + 6, 200, 200, 200, 200)
     return 1
 
 
-def bs_runend(tab, kb, s, t, n0, n1, p, kd: Const):
-    # A run's last piece, ending at p: what its streams read.
+def bs_sig(tab, src, kb, x, k: Const, m: Const):
+    # The SPX256f signature at x (49,856 bytes, 3,116 cells) verified in place: its bytes realigned once from the
+    # very cells the address's stream hashes, into the cells the check writes the signature it verifies to, under the
+    # key at kb cell k over the message at kb cell m.
+    stab = sx_tables()
+    o, jn, em = bs_take(tab, src, x, GEN ** 49856, 1)
+    sx_verify(stab, kb[GEN ** k], kb[GEN ** (k + 1)], kb[GEN ** (k + 2)], kb[GEN ** (k + 3)], kb[GEN ** m], kb[GEN ** (m + 1)], o / GEN)
+    return
+
+
+def bs_rqsig(tab, src, kb, sg, op):
+    # SIG A at sg verified in place under the payer's AK over the whole operation at op (213 bytes, 14 cells, the last
+    # cut after its 5 bytes): X = R || PK.seed || PK.root || operation, five blocks, its last 53 bytes long.
+    stab = sx_tables()
+    o, jn, em = bs_take(tab, src, sg, GEN ** 49856, 1)
+    m, mn, me = bs_take(tab, src, op, GEN ** 213, 1)
+    xc = HeapBuf(20)
+    for i in unroll(0, 13):
+        xc[GEN ** (6 + i)] = m[GEN ** i]
+    lp = bs_bytes(tab, m[GEN ** 13])
+    xc[GEN ** 19] = bs_prefix(lp, 5)
+    sx_verify_x(stab, kb[GEN ** K_SG], kb[GEN ** (K_SG + 1)], kb[GEN ** (K_SG + 2)], kb[GEN ** (K_SG + 3)], xc, o / GEN, 5, 53)
+    return
+
+
+def bs_runend(tab, src, kb, s, t, n1, x, p, kd: Const):
+    # A run's last piece, [x, p): what its stream read, and a signature verified in its bytes (a signature,
+    # certificate or the operation is taken in one piece, so x is where it begins).
     zs = kb * GEN ** K_ZS
     have = s[GEN ** C_HAVE]
     if const(kd == 0):
-        bs_ctl(t, p, 1, 1, s[GEN ** C_CON], s[GEN ** C_CFROM], s[GEN ** C_LVL], s[GEN ** C_GL], s[GEN ** C_GN], s[GEN ** C_GH0], s[GEN ** C_GH1], s[GEN ** C_CPTR], n0, n1, have)
+        bs_ctl(t, p, 1, 1, s[GEN ** C_CON], s[GEN ** C_CFROM], s[GEN ** C_LVL], s[GEN ** C_GL], s[GEN ** C_GN], s[GEN ** C_GH0], s[GEN ** C_GH1], s[GEN ** C_CPTR], n1, have)
         bs_keep(s, t, 200, 200, 200, 200, 200, 200)
     else:
-        bs_ctl(t, p, 1, 1, s[GEN ** C_CON], s[GEN ** C_CFROM], s[GEN ** C_LVL], s[GEN ** C_GL], s[GEN ** C_GN], s[GEN ** C_GH0], s[GEN ** C_GH1], s[GEN ** C_CPTR], zs, zs, have * GEN)
+        bs_ctl(t, p, 1, 1, s[GEN ** C_CON], s[GEN ** C_CFROM], s[GEN ** C_LVL], s[GEN ** C_GL], s[GEN ** C_GN], s[GEN ** C_GH0], s[GEN ** C_GH1], s[GEN ** C_CPTR], zs, have * GEN)
         if const(kd == 6):
-            a = bs_final(tab, n1)
-            b = bs_final(tab, n0)
-            t[GEN ** (BS_GR + G_OP)] = a[0]
-            t[GEN ** (BS_GR + G_OP + 1)] = a[1]
-            t[GEN ** (BS_GR + G_OP + 2)] = b[0]
-            t[GEN ** (BS_GR + G_OP + 3)] = b[1]
-            bs_keep(s, t, BS_GR + G_OP, BS_GR + G_OP + 4, 200, 200, 200, 200)
+            # The operation: its cleared digest; SIG A checked here if its signature came first.
+            b = bs_final(tab, n1)
+            t[GEN ** (BS_GR + G_OP)] = b[0]
+            t[GEN ** (BS_GR + G_OP + 1)] = b[1]
+            t[GEN ** (BS_GR + G_RS + 1)] = x
+            sg = s[GEN ** (BS_GR + G_RS)]
+            if sg != 0:
+                bs_rqsig(tab, src, kb, sg, x)
+            bs_keep(s, t, BS_GR + G_OP, BS_GR + G_OP + 2, BS_GR + G_RS + 1, BS_GR + G_RS + 2, 200, 200)
+        if const(kd == 1):
+            # SIG A: checked here if the operation came first.
+            t[GEN ** (BS_GR + G_RS)] = x
+            op = s[GEN ** (BS_GR + G_RS + 1)]
+            if op != 0:
+                bs_rqsig(tab, src, kb, x, op)
+            bs_keep(s, t, BS_GR + G_RS, BS_GR + G_RS + 1, 200, 200, 200, 200)
         if const(kd == 3):
-            a = bs_final(tab, n0)
+            # Cert A, under A's predecessor over its message; A's new EK step's address.
+            bs_sig(tab, src, kb, x, K_SG + 4, K_SG + 12)
             b0, b1 = bs_ekstep(tab, kb, n1, s, 1)
-            t[GEN ** (BS_GR + G_CA)] = a[0]
-            t[GEN ** (BS_GR + G_CA + 1)] = a[1]
             t[GEN ** (BS_GR + G_CA + 2)] = b0
             t[GEN ** (BS_GR + G_CA + 3)] = b1
-            bs_keep(s, t, BS_GR + G_CA, BS_GR + G_CA + 4, 200, 200, 200, 200)
+            bs_keep(s, t, BS_GR + G_CA + 2, BS_GR + G_CA + 4, 200, 200, 200, 200)
         if const(kd == 5):
-            a = bs_final(tab, n0)
+            bs_sig(tab, src, kb, x, K_SG + 8, K_SG + 16)
             b0, b1 = bs_ekstep(tab, kb, n1, s, 0)
-            t[GEN ** (BS_GR + G_CB)] = a[0]
-            t[GEN ** (BS_GR + G_CB + 1)] = a[1]
             t[GEN ** (BS_GR + G_CB + 2)] = b0
             t[GEN ** (BS_GR + G_CB + 3)] = b1
-            bs_keep(s, t, BS_GR + G_CB, BS_GR + G_CB + 4, 200, 200, 200, 200)
-        if const(kd == 1):
-            a = bs_final(tab, n0)
-            t[GEN ** (BS_GR + G_RS)] = a[0]
-            t[GEN ** (BS_GR + G_RS + 1)] = a[1]
-            bs_keep(s, t, BS_GR + G_RS, BS_GR + G_RS + 2, 200, 200, 200, 200)
+            bs_keep(s, t, BS_GR + G_CB + 2, BS_GR + G_CB + 4, 200, 200, 200, 200)
         if const(kd == 2):
-            a = bs_final(tab, n0)
-            t[GEN ** (BS_GR + G_SA)] = a[0]
-            t[GEN ** (BS_GR + G_SA + 1)] = a[1]
-            bs_keep(s, t, BS_GR + G_SA, BS_GR + G_SA + 2, 200, 200, 200, 200)
+            # SIG a, under A's new key over its message.
+            bs_sig(tab, src, kb, x, K_AH + 1, K_SG + 14)
+            bs_keep(s, t, 200, 200, 200, 200, 200, 200)
         if const(kd == 4):
-            a = bs_final(tab, n0)
-            t[GEN ** (BS_GR + G_SB)] = a[0]
-            t[GEN ** (BS_GR + G_SB + 1)] = a[1]
-            bs_keep(s, t, BS_GR + G_SB, BS_GR + G_SB + 2, 200, 200, 200, 200)
+            bs_sig(tab, src, kb, x, K_AH + 6, K_SG + 18)
+            bs_keep(s, t, 200, 200, 200, 200, 200, 200)
     return 1
 
 
 def bs_runarm(tab, src, kb, s, t, kd: Const):
-    # A piece of a run of code kd: its bytes to the run's streams.
+    # A piece of a run of code kd: its bytes to the run's stream. A signature, certificate or the operation is one
+    # piece, the whole run.
     p = s[1]
     run = s[GEN]
     assert s[GEN ** C_KIND] == GEN ** kd
@@ -1230,39 +1261,34 @@ def bs_runarm(tab, src, kb, s, t, kd: Const):
     bs_le(tk, run)
     pn = p * tk
     rn = run / tk
-    sp = s[GEN ** C_SPTR]
     xp = s[GEN ** C_XPTR]
-    ns = StackBuf(2)
+    ns = StackBuf(1)
+    if const(kd != 0):
+        assert rn == 1
     if const(kd == 0):
-        ns[0] = sp
-        ns[1] = xp
+        ns[0] = xp
     if const(kd == 1):
-        ns[0] = bs_absorb(tab, sp, src, p, tk)
-        ns[1] = xp
+        ns[0] = xp
     if const(kd == 2):
-        ns[0] = bs_absorb(tab, sp, src, p, tk)
-        ns[1] = xp
+        ns[0] = xp
     if const(kd == 4):
-        ns[0] = bs_absorb(tab, sp, src, p, tk)
-        ns[1] = xp
+        ns[0] = xp
     if const(kd % 2 == 1):
         if const(kd != 1):
-            # A certificate: one realignment for both its streams (both hold 10 bytes past a cell, mod 16).
-            r = sp[GEN ** 4]
+            # A certificate: its EK step's stream (10 bytes past a cell, mod 16) realigned to.
+            r = xp[GEN ** 4]
             dr = StackBuf(1)
             hint_decompose_digits_exponent(dr, r, 7, 1, 4, 0)
             rho = dr[0]
             assert log(rho) < 16
             o, jn, em = bs_take(tab, src, p, tk, rho)
-            ns[0] = bs_feed(tab, sp, o, jn, em, tk, rho)
-            ns[1] = bs_feed(tab, xp, o, jn, em, tk, rho)
+            ns[0] = bs_feed(tab, xp, o, jn, em, tk, rho)
     if const(kd == 6):
-        ns[0] = bs_absorb(tab, sp, src, p, tk)
-        ns[1] = bs_absorb(tab, xp, src, p, tk)
+        ns[0] = bs_absorb(tab, xp, src, p, tk)
     if rn == 1:
-        done = bs_runend(tab, kb, s, t, ns[0], ns[1], pn, kd)
+        done = bs_runend(tab, src, kb, s, t, ns[0], p, pn, kd)
     else:
-        bs_ctl(t, pn, rn, s[GEN ** C_KIND], s[GEN ** C_CON], s[GEN ** C_CFROM], s[GEN ** C_LVL], s[GEN ** C_GL], s[GEN ** C_GN], s[GEN ** C_GH0], s[GEN ** C_GH1], s[GEN ** C_CPTR], ns[0], ns[1], s[GEN ** C_HAVE])
+        bs_ctl(t, pn, rn, s[GEN ** C_KIND], s[GEN ** C_CON], s[GEN ** C_CFROM], s[GEN ** C_LVL], s[GEN ** C_GL], s[GEN ** C_GN], s[GEN ** C_GH0], s[GEN ** C_GH1], s[GEN ** C_CPTR], ns[0], s[GEN ** C_HAVE])
         bs_keep(s, t, 200, 200, 200, 200, 200, 200)
     return 1
 
@@ -1284,7 +1310,6 @@ def bs_req(tab, src, kb, s, t, r: Const):
     con = s[GEN ** C_CON]
     cf = s[GEN ** C_CFROM]
     cp = s[GEN ** C_CPTR]
-    sp = s[GEN ** C_SPTR]
     xp = s[GEN ** C_XPTR]
     have = s[GEN ** C_HAVE]
     d = HeapBuf(64)
@@ -1334,20 +1359,20 @@ def bs_req(tab, src, kb, s, t, r: Const):
         done = match(log(n2), range(0, 10), lambda j: bs_rskip(e2, j + 1))
         pn = pk * n2 * GEN
         bs_le(pn, end)
-        bs_ctl(t, pn, 1, 1, con, cf, GEN, gl, gn, gh0, gh1, cp, sp, xp, have)
+        bs_ctl(t, pn, 1, 1, con, cf, GEN, gl, gn, gh0, gh1, cp, xp, have)
         bs_keep(s, t, 200, 200, 200, 200, 200, 200)
     if const(RQ_ACT[r] == 1):
         if const(RQ_WIRE[r] == 1):
             bs_le(pk * GEN ** 8, end)
-            bs_ctl(t, pk, GEN ** 8, 1, con, cf, GEN, gl, gn, gh0, gh1, cp, sp, xp, have)
+            bs_ctl(t, pk, GEN ** 8, 1, con, cf, GEN, gl, gn, gh0, gh1, cp, xp, have)
         else:
             bs_le(pk * GEN ** 4, end)
-            bs_ctl(t, pk, GEN ** 4, 1, con, cf, GEN, gl, gn, gh0, gh1, cp, sp, xp, have)
+            bs_ctl(t, pk, GEN ** 4, 1, con, cf, GEN, gl, gn, gh0, gh1, cp, xp, have)
         bs_keep(s, t, 200, 200, 200, 200, 200, 200)
     if const(RQ_ACT[r] == 3):
         # A group begun: the number below joins the chain.
         c0, c1 = bs_gh(gh0, gh1, gn)
-        bs_ctl(t, pk, 1, 1, con, cf, GEN, gl * GEN, nk / GEN ** 3, c0, c1, cp, sp, xp, have)
+        bs_ctl(t, pk, 1, 1, con, cf, GEN, gl * GEN, nk / GEN ** 3, c0, c1, cp, xp, have)
         bs_keep(s, t, 200, 200, 200, 200, 200, 200)
     if const(RQ_ACT[r] == 4):
         # A group's end: its number's, the chain below given back.
@@ -1358,7 +1383,7 @@ def bs_req(tab, src, kb, s, t, r: Const):
         c0, c1 = bs_gh(pg[1], pg[2], pg[0])
         assert c0 == gh0
         assert c1 == gh1
-        bs_ctl(t, pk, 1, 1, con, cf, GEN, gm, pg[0], pg[1], pg[2], cp, sp, xp, have)
+        bs_ctl(t, pk, 1, 1, con, cf, GEN, gm, pg[0], pg[1], pg[2], cp, xp, have)
         bs_keep(s, t, 200, 200, 200, 200, 200, 200)
     if const(RQ_LEN[r] == 1):
         # A length-prefixed run: passed over (2), or the signature (5) or operation (6) prost keeps.
@@ -1368,16 +1393,16 @@ def bs_req(tab, src, kb, s, t, r: Const):
         pv = pk * n2 * GEN
         bs_le(pv * ln, end)
         if const(RQ_ACT[r] == 2):
-            bs_ctl(t, pv, ln, 1, con, cf, GEN, gl, gn, gh0, gh1, cp, sp, xp, have)
+            bs_ctl(t, pv, ln, 1, con, cf, GEN, gl, gn, gh0, gh1, cp, xp, have)
             bs_keep(s, t, 200, 200, 200, 200, 200, 200)
         if const(RQ_ACT[r] == 5):
             assert ln == GEN ** 49856
-            bs_ctl(t, pv, ln, GEN, con, cf, GEN, gl, gn, gh0, gh1, cp, kb * GEN ** K_SIG0, xp, have)
+            bs_ctl(t, pv, ln, GEN, con, cf, GEN, gl, gn, gh0, gh1, cp, xp, have)
             t[GEN ** (BS_GR + G_T5)] = 1
             bs_keep(s, t, BS_GR + G_T5, BS_GR + G_T5 + 1, 200, 200, 200, 200)
         if const(RQ_ACT[r] == 6):
             assert ln == GEN ** 213
-            bs_ctl(t, pv, ln, GEN ** 6, con, cf, GEN, gl, gn, gh0, gh1, cp, kb * GEN ** K_OP0, kb * GEN ** K_OPT0, have)
+            bs_ctl(t, pv, ln, GEN ** 6, con, cf, GEN, gl, gn, gh0, gh1, cp, kb * GEN ** K_OPT0, have)
             t[GEN ** (BS_GR + G_T11)] = 1
             bs_keep(s, t, BS_GR + G_T11, BS_GR + G_T11 + 1, 200, 200, 200, 200)
     return 1
@@ -1409,8 +1434,8 @@ def bs_hash(tab, kb, buf, n):
 
 
 def bs_digest(tab, kb, s, ad):
-    # The state's digest (BS_DW cells): s's cells, its streams after them, the address's stream ad, the values given
-    # ahead.
+    # The state's digest (BS_DW cells): s's cells, its two streams after them, the address's stream ad, the values
+    # given ahead.
     b = HeapBuf(BS_DW + 2)
     b[1] = 0
     for i in unroll(0, BS_USED):
@@ -1423,18 +1448,18 @@ def bs_digest(tab, kb, s, ad):
         else:
             b[GEN ** (1 + i)] = s[GEN ** i]
     cp = s[GEN ** C_CPTR]
-    sp = s[GEN ** C_SPTR]
     xp = s[GEN ** C_XPTR]
     for i in unroll(0, BS_SW):
         b[GEN ** (1 + BS_USED + i)] = cp[GEN ** i]
-        b[GEN ** (1 + BS_USED + BS_SW + i)] = sp[GEN ** i]
-        b[GEN ** (1 + BS_USED + 2 * BS_SW + i)] = xp[GEN ** i]
-        b[GEN ** (1 + BS_USED + 3 * BS_SW + i)] = ad[GEN ** i]
+        b[GEN ** (1 + BS_USED + BS_SW + i)] = xp[GEN ** i]
+        b[GEN ** (1 + BS_USED + 2 * BS_SW + i)] = ad[GEN ** i]
     for i in unroll(0, 4):
-        b[GEN ** (1 + BS_USED + 4 * BS_SW + i)] = kb[GEN ** (K_AH + 1 + i)]
-        b[GEN ** (1 + BS_USED + 4 * BS_SW + 4 + i)] = kb[GEN ** (K_AH + 6 + i)]
+        b[GEN ** (1 + BS_USED + 3 * BS_SW + i)] = kb[GEN ** (K_AH + 1 + i)]
+        b[GEN ** (1 + BS_USED + 3 * BS_SW + 4 + i)] = kb[GEN ** (K_AH + 6 + i)]
     for i in unroll(0, 6):
-        b[GEN ** (1 + BS_USED + 4 * BS_SW + 8 + i)] = kb[GEN ** (K_AH + 10 + i)]
+        b[GEN ** (1 + BS_USED + 3 * BS_SW + 8 + i)] = kb[GEN ** (K_AH + 10 + i)]
+    for i in unroll(0, 20):
+        b[GEN ** (1 + BS_USED + 3 * BS_SW + 14 + i)] = kb[GEN ** (K_SG + i)]
     b[GEN ** (BS_DW + 1)] = 0
     d0, d1 = bs_hash(tab, kb, b, GEN ** (16 * BS_DW))
     return d0, d1
@@ -1458,7 +1483,7 @@ def bs_start(kb, s, len):
         elif const(i == C_CPTR):
             s[GEN ** i] = kb * GEN ** K_COM0
         elif const(i == C_SPTR):
-            s[GEN ** i] = kb * GEN ** K_ZS
+            s[GEN ** i] = 0
         elif const(i == C_XPTR):
             s[GEN ** i] = kb * GEN ** K_ZS
         elif const(i == C_HAVE):
@@ -1476,7 +1501,7 @@ def bs_start(kb, s, len):
 
 def bs_fact(tab, kb, s, ad):
     # The bundle read to its end: Core's decode holds, and the acceptance fact (credit_facts::AcceptanceFact::digest).
-    b = HeapBuf(52)
+    b = HeapBuf(60)
     assert s[GEN ** C_RUN] == 1
     assert s[GEN ** C_LVL] == 1
     assert s[1] == s[GEN ** BS_FR]
@@ -1492,51 +1517,43 @@ def bs_fact(tab, kb, s, ad):
     b[GEN ** 2] = BS_FACT1
     b[GEN ** 3] = a[0]
     b[GEN ** 4] = a[1]
-    # cleared, operation, request_sig, devid A, devid B, child tip, parent tip, commitment
+    # cleared, devid A, devid B, child tip, parent tip, commitment
+    b[GEN ** 5] = s[GEN ** (BS_GR + G_OP)]
+    b[GEN ** 6] = s[GEN ** (BS_GR + G_OP + 1)]
+    b[GEN ** 7] = s[GEN ** (BS_GR + G_DEVA)]
+    b[GEN ** 8] = s[GEN ** (BS_GR + G_DEVA + 1)]
+    b[GEN ** 9] = s[GEN ** (BS_GR + G_DEVB)]
+    b[GEN ** 10] = s[GEN ** (BS_GR + G_DEVB + 1)]
+    b[GEN ** 11] = s[GEN ** (BS_GR + G_CT)]
+    b[GEN ** 12] = s[GEN ** (BS_GR + G_CT + 1)]
+    b[GEN ** 13] = s[GEN ** (BS_GR + G_PT)]
+    b[GEN ** 14] = s[GEN ** (BS_GR + G_PT + 1)]
+    b[GEN ** 15] = s[GEN ** (BS_GR + G_CM)]
+    b[GEN ** 16] = s[GEN ** (BS_GR + G_CM + 1)]
+    # the new keys; the keys and messages each signature verified under
     for i in unroll(0, 4):
-        b[GEN ** (5 + i)] = s[GEN ** (BS_GR + G_OP + i)]
-    b[GEN ** 9] = s[GEN ** (BS_GR + G_RS)]
-    b[GEN ** 10] = s[GEN ** (BS_GR + G_RS + 1)]
-    b[GEN ** 11] = s[GEN ** (BS_GR + G_DEVA)]
-    b[GEN ** 12] = s[GEN ** (BS_GR + G_DEVA + 1)]
-    b[GEN ** 13] = s[GEN ** (BS_GR + G_DEVB)]
-    b[GEN ** 14] = s[GEN ** (BS_GR + G_DEVB + 1)]
-    b[GEN ** 15] = s[GEN ** (BS_GR + G_CT)]
-    b[GEN ** 16] = s[GEN ** (BS_GR + G_CT + 1)]
-    b[GEN ** 17] = s[GEN ** (BS_GR + G_PT)]
-    b[GEN ** 18] = s[GEN ** (BS_GR + G_PT + 1)]
-    b[GEN ** 19] = s[GEN ** (BS_GR + G_CM)]
-    b[GEN ** 20] = s[GEN ** (BS_GR + G_CM + 1)]
-    # the keys
-    for i in unroll(0, 4):
-        b[GEN ** (21 + i)] = kb[GEN ** (K_AH + 1 + i)]
-        b[GEN ** (25 + i)] = kb[GEN ** (K_AH + 6 + i)]
-    # cert A, SIG A, cert B, SIG B (their digests), B's parent, B's child
-    b[GEN ** 29] = s[GEN ** (BS_GR + G_CA)]
-    b[GEN ** 30] = s[GEN ** (BS_GR + G_CA + 1)]
-    b[GEN ** 31] = s[GEN ** (BS_GR + G_SA)]
-    b[GEN ** 32] = s[GEN ** (BS_GR + G_SA + 1)]
-    b[GEN ** 33] = s[GEN ** (BS_GR + G_CB)]
-    b[GEN ** 34] = s[GEN ** (BS_GR + G_CB + 1)]
-    b[GEN ** 35] = s[GEN ** (BS_GR + G_SB)]
-    b[GEN ** 36] = s[GEN ** (BS_GR + G_SB + 1)]
-    b[GEN ** 37] = s[GEN ** (BS_GR + G_BP)]
-    b[GEN ** 38] = s[GEN ** (BS_GR + G_BP + 1)]
-    b[GEN ** 39] = s[GEN ** (BS_GR + G_BC)]
-    b[GEN ** 40] = s[GEN ** (BS_GR + G_BC + 1)]
+        b[GEN ** (17 + i)] = kb[GEN ** (K_AH + 1 + i)]
+        b[GEN ** (21 + i)] = kb[GEN ** (K_AH + 6 + i)]
+    for i in unroll(0, 20):
+        b[GEN ** (25 + i)] = kb[GEN ** (K_SG + i)]
+    # B's parent, B's child
+    b[GEN ** 45] = s[GEN ** (BS_GR + G_BP)]
+    b[GEN ** 46] = s[GEN ** (BS_GR + G_BP + 1)]
+    b[GEN ** 47] = s[GEN ** (BS_GR + G_BC)]
+    b[GEN ** 48] = s[GEN ** (BS_GR + G_BC + 1)]
     # the flags (byte 0 A's prior, byte 1 B's), the priors (zero when absent), the new EK steps' addresses
-    b[GEN ** 41] = af + bf * GEN ** 8
-    b[GEN ** 42] = 0
-    b[GEN ** 43] = kb[GEN ** (K_AH + 11)]
-    b[GEN ** 44] = kb[GEN ** (K_AH + 12)]
-    b[GEN ** 45] = kb[GEN ** (K_AH + 14)]
-    b[GEN ** 46] = kb[GEN ** (K_AH + 15)]
-    b[GEN ** 47] = s[GEN ** (BS_GR + G_CA + 2)]
-    b[GEN ** 48] = s[GEN ** (BS_GR + G_CA + 3)]
-    b[GEN ** 49] = s[GEN ** (BS_GR + G_CB + 2)]
-    b[GEN ** 50] = s[GEN ** (BS_GR + G_CB + 3)]
-    b[GEN ** 51] = 0
-    f0, f1 = bs_hash(tab, kb, b, GEN ** 800)
+    b[GEN ** 49] = af + bf * GEN ** 8
+    b[GEN ** 50] = 0
+    b[GEN ** 51] = kb[GEN ** (K_AH + 11)]
+    b[GEN ** 52] = kb[GEN ** (K_AH + 12)]
+    b[GEN ** 53] = kb[GEN ** (K_AH + 14)]
+    b[GEN ** 54] = kb[GEN ** (K_AH + 15)]
+    b[GEN ** 55] = s[GEN ** (BS_GR + G_CA + 2)]
+    b[GEN ** 56] = s[GEN ** (BS_GR + G_CA + 3)]
+    b[GEN ** 57] = s[GEN ** (BS_GR + G_CB + 2)]
+    b[GEN ** 58] = s[GEN ** (BS_GR + G_CB + 3)]
+    b[GEN ** 59] = 0
+    f0, f1 = bs_hash(tab, kb, b, GEN ** 928)
     return f0, f1
 
 
@@ -1568,7 +1585,6 @@ def bs_segment():
     fs = HeapBuf(BS_USED)
     raw = HeapBuf(BS_USED)
     s0c = HeapBuf(BS_SW)
-    s1c = HeapBuf(BS_SW)
     s2c = HeapBuf(BS_SW)
     s3c = HeapBuf(BS_SW)
     io = StackBuf(2)
@@ -1590,14 +1606,13 @@ def bs_segment():
     else:
         hint_witness(raw[0:BS_USED], "bs_s0")
         hint_witness(s0c[0:BS_SW], "bs_c0s")
-        hint_witness(s1c[0:BS_SW], "bs_c1s")
         hint_witness(s2c[0:BS_SW], "bs_c2s")
         hint_witness(s3c[0:BS_SW], "bs_ads")
         for i in unroll(0, BS_USED):
             if const(i == C_CPTR):
                 sts[GEN ** i] = s0c
             elif const(i == C_SPTR):
-                sts[GEN ** i] = s1c
+                sts[GEN ** i] = 0
             elif const(i == C_XPTR):
                 sts[GEN ** i] = s2c
             else:
@@ -1623,6 +1638,13 @@ def bs_segment():
             fs[GEN ** i] = 1 + con * (x1 + 1)
         else:
             fs[GEN ** i] = f[GEN ** i]
+    # A segment never ends between the request's kept signature and operation: SIG A's check read both here.
+    rsg = fs[GEN ** (BS_GR + G_RS)]
+    rop = fs[GEN ** (BS_GR + G_RS + 1)]
+    if rsg == 0:
+        assert rop == 0
+    else:
+        assert rop != 0
     if la == 1:
         a0, a1 = bs_fact(tab, kb, fs, ad1)
         oo[0] = a0
