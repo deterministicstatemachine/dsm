@@ -1708,6 +1708,10 @@ fn an_authority_leaf_proves_cores_evidence() {
     changed("a transition naming another delegation", 50_183 + 108, evidence[50_183 + 108] ^ 1);
     changed("another tree root than the device's leaf", 50_183 + 68, evidence[50_183 + 68] ^ 1);
     changed("another network", 2 + 4 + 32 + 4, b'x');
+    // Both signatures are verified in the evidence's own bytes.
+    for at in vault_step::econ_final_program::AUTHORITY_SIG_AT.into_iter().flat_map(|a| [a, a + 25_000, a + vault_step::spx::SIG_BYTES - 1]) {
+        changed("a changed byte of a signature", at, evidence[at] ^ 1);
+    }
     changed("an inclusion direction byte of 2", 100_185 + 4, 2);
     changed("an inclusion of one sibling", 100_185, 1);
 }
@@ -1723,11 +1727,14 @@ fn a_successor_leaf_proves_cores_evidence() {
     let evidence = fields["successor"].to_vec();
     let g: [u8; 32] = fields["genesis"].try_into().expect("G");
     let d: [u8; 32] = fields["device"].try_into().expect("DevID");
-    let fact = vault_step::econ_final_program::successor_fact_of(&evidence, &g, &d).expect("Core accepts it");
-    assert_eq!(fact, vault_step::econ_final_program::successor_fact_unchecked(&evidence));
-    let node = |evidence: Vec<u8>| {
+    let [a, _] = vault_step::econ::vector_steps(&fields).expect("two steps");
+    let debit = vault_step::econ::debit_step(&a).expect("Core's step at 2");
+    let (key, signed) = (debit.owed[3].key, debit.owed[3].message);
+    let fact = vault_step::econ_final_program::successor_fact_of(&evidence, &g, &d, &key).expect("Core accepts it");
+    assert_eq!(fact, vault_step::econ_final_program::successor_fact_unchecked(&evidence, &key, &signed));
+    let signer = |evidence: Vec<u8>, key: [u8; vault_step::spx::PK_BYTES], signed: [u8; 32]| {
         let t = std::time::Instant::now();
-        let facts = EconomicFacts { kids: vec![], signatures: vec![], authority: None, successor: Some(evidence), faucet_successor: None, release: None, source: None, acceptance: None, whole: vec![] };
+        let facts = EconomicFacts { kids: vec![], signatures: vec![], authority: None, successor: Some((evidence, key, signed)), faucet_successor: None, release: None, source: None, acceptance: None, whole: vec![] };
         let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts));
         if let Ok((_, proof, stats)) = &out {
             eprintln!(
@@ -1740,14 +1747,26 @@ fn a_successor_leaf_proves_cores_evidence() {
         }
         out.map(|(claims, proof, _)| (claims, proof))
     };
+    let node = |evidence: Vec<u8>| signer(evidence, key, signed);
     let (claims, proof) = node(evidence.clone()).expect("Core's evidence");
     assert_eq!(claims.economic.map(|e| e.network), Some(vault_step::facts::list(&[fact])));
     assert!(proof.verify_economic(&claims), "the successor leaf verifies");
+    // The device's signature is verified in the evidence's own bytes: another key, another signed digest, or one
+    // changed byte of the signature (the address the fact states then that of the changed bytes) is refused.
+    let mut other_key = key;
+    other_key[40] ^= 1;
+    assert_eq!(signer(evidence.clone(), other_key, signed).err(), Some(AggregateError::ProvingFailed), "another key");
+    let mut other_signed = signed;
+    other_signed[3] ^= 1;
+    assert_eq!(signer(evidence.clone(), key, other_signed).err(), Some(AggregateError::ProvingFailed), "another digest");
     let changed = |what: &str, at: usize| {
         let mut e = evidence.clone();
         e[at] ^= 1;
         assert_eq!(node(e).err(), Some(AggregateError::ProvingFailed), "{what}");
     };
+    for at in [0, 1_000, 30_000, vault_step::spx::SIG_BYTES - 1] {
+        changed("a changed byte of the device's signature", vault_step::econ_final_program::SUCCESSOR_SIG_AT + at);
+    }
     changed("another C than the fields' chain tip", 50_211);
     changed("another relationship key", 2);
     changed("another entropy", 50_177 + 5);
@@ -1765,8 +1784,11 @@ fn a_faucet_successor_leaf_proves_cores_evidence() {
     let evidence = fields["first_successor"].to_vec();
     let g: [u8; 32] = fields["genesis"].try_into().expect("G");
     let d: [u8; 32] = fields["device"].try_into().expect("DevID");
-    let fact = vault_step::econ_final_program::faucet_successor_fact_of(&evidence, &g, &d).expect("Core accepts it");
-    assert_eq!(fact, vault_step::econ_final_program::faucet_successor_fact_unchecked(&evidence));
+    let (first, release) = vault_step::econ::vector_first(&fields).expect("position 1");
+    let faucet = vault_step::econ::faucet_step(&first, release).expect("Core's faucet claim");
+    let (key, signed) = (faucet.owed[3].key, faucet.owed[3].message);
+    let fact = vault_step::econ_final_program::faucet_successor_fact_of(&evidence, &g, &d, &key).expect("Core accepts it");
+    assert_eq!(fact, vault_step::econ_final_program::faucet_successor_fact_unchecked(&evidence, &key, &signed));
     let node = |evidence: Vec<u8>| {
         let t = std::time::Instant::now();
         let facts = EconomicFacts {
@@ -1774,7 +1796,7 @@ fn a_faucet_successor_leaf_proves_cores_evidence() {
             signatures: vec![],
             authority: None,
             successor: None,
-            faucet_successor: Some(evidence),
+            faucet_successor: Some((evidence, key, signed)),
             release: None,
             source: None,
             acceptance: None,
@@ -1800,6 +1822,9 @@ fn a_faucet_successor_leaf_proves_cores_evidence() {
         e[at] ^= 1;
         assert_eq!(node(e).err(), Some(AggregateError::ProvingFailed), "{what}");
     };
+    for at in [0, 25_000, vault_step::spx::SIG_BYTES - 1] {
+        changed("a changed byte of the device's signature", vault_step::econ_final_program::FAUCET_SUCCESSOR_SIG_AT + at);
+    }
     changed("another C than the fields' chain tip", 185);
     changed("another relationship key", 2);
     changed("another entropy", 151 + 5);
@@ -1851,6 +1876,11 @@ fn a_release_leaf_proves_cores_release() {
         e[at] ^= 1;
         assert_eq!(node(e).err(), Some(AggregateError::ProvingFailed), "{what}");
     };
+    // Both signatures are verified in the release's own bytes.
+    let (rs, es) = (vault_step::econ_final_program::RELEASE_SIG_AT, vault_step::econ_final_program::RELEASE_ENTRY_SIG_AT);
+    for at in [rs, rs + 30_000, es, es + vault_step::spx::SIG_BYTES - 1] {
+        changed("a changed byte of a signature", at);
+    }
     changed("another reserve", 6);
     changed("another parent root than R_0", 40);
     changed("another generation", 73);
@@ -1939,27 +1969,23 @@ fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfe
     hist.append(&entry_of(&c1));
     assert_eq!(c1.history, hist.root(), "the carry's history holds position 1");
 
+    // The owed list, [F_auth, F_fsucc, F_rel], from three leaves: each verifies the signatures in its own evidence
+    // (the authority's two, the device's S2, the release's two), and the merge verified S1. No signature is a fact.
     let o = &faucet.owed;
-    let fx = |s: &vault_step::econ::Signed<'_>| vault_step::credit_facts::spx_signed(&s.key, &s.message, &vault_step::credit_facts::signature_digest(s.signature));
     let leaf_a = timed("authority leaf", work(&[], EconomicWork::Facts(&EconomicFacts { authority: Some(first.authority.to_vec()), ..facts(vec![], vec![]) })));
     let fa = list_of(&leaf_a);
     let fa_fact = vault_step::econ_final_program::authority_fact_of(first.authority).expect("Core's authority");
     assert_eq!(fa, vault_step::facts::list(&[fa_fact]));
-    let n1 = timed("authority signatures", work(&[leaf_a], EconomicWork::Facts(&facts(vec![(0, vec![fa_fact])], vec![&o[1], &o[2]]))));
-    let l1 = vec![fa_fact, fx(&o[1]), fx(&o[2])];
-    let succ = vault_step::econ_final_program::faucet_successor_fact_unchecked(first.successor);
+    let succ = vault_step::econ_final_program::faucet_successor_fact_unchecked(first.successor, &o[3].key, &o[3].message);
     let b = timed(
-        "device signatures and faucet successor",
-        work(&[], EconomicWork::Facts(&EconomicFacts { faucet_successor: Some(first.successor.to_vec()), ..facts(vec![], vec![&o[3], &o[0]]) })),
+        "faucet successor leaf",
+        work(&[], EconomicWork::Facts(&EconomicFacts { faucet_successor: Some((first.successor.to_vec(), o[3].key, o[3].message)), ..facts(vec![], vec![]) })),
     );
-    let l2 = vec![fx(&o[3]), fx(&o[0]), succ];
     let rel = vault_step::econ_final_program::release_fact_unchecked(release);
     let r = timed("release leaf", work(&[], EconomicWork::Facts(&EconomicFacts { release: Some(release.to_vec()), ..facts(vec![], vec![]) })));
-    let c = timed("release signatures", work(&[r], EconomicWork::Facts(&facts(vec![(0, vec![rel])], vec![&o[4], &o[5]]))));
-    let l3 = vec![rel, fx(&o[4]), fx(&o[5])];
-    let n2 = timed("facts 1-6", work(&[n1.clone(), b.clone()], EconomicWork::Facts(&facts(vec![(0, l1.clone()), (1, l2.clone())], vec![]))));
-    let l12 = [l1.clone(), l2.clone()].concat();
-    let all = timed("facts 1-9", work(&[n2.clone(), c.clone()], EconomicWork::Facts(&facts(vec![(0, l12.clone()), (1, l3.clone())], vec![]))));
+    let n2 = timed("facts 1-2", work(&[leaf_a.clone(), b.clone()], EconomicWork::Facts(&facts(vec![(0, vec![fa_fact]), (1, vec![succ])], vec![]))));
+    let l12 = vec![fa_fact, succ];
+    let all = timed("facts 1-3", work(&[n2.clone(), r.clone()], EconomicWork::Facts(&facts(vec![(0, l12.clone()), (1, vec![rel])], vec![]))));
     assert_eq!(list_of(&all), c1.owed, "the facts proven are the list the carry owes");
 
     // Exact discharge: missing, extra, reordered, substituted.
@@ -1970,21 +1996,21 @@ fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfe
             "{what}"
         );
     };
-    refused("six of the nine owed facts", &n2);
-    let reordered = timed("facts reordered", work(&[c.clone(), n2.clone()], EconomicWork::Facts(&facts(vec![(0, l3.clone()), (1, l12.clone())], vec![]))));
-    refused("the nine owed facts in another order", &reordered);
+    refused("two of the three owed facts", &n2);
+    let reordered = timed("facts reordered", work(&[r.clone(), n2.clone()], EconomicWork::Facts(&facts(vec![(0, vec![rel]), (1, l12.clone())], vec![]))));
+    refused("the three owed facts in another order", &reordered);
     let one = timed("authority leaf again", work(&[], EconomicWork::Facts(&EconomicFacts { authority: Some(first.authority.to_vec()), ..facts(vec![], vec![]) })));
-    let l3x = [l3.clone(), vec![fa_fact]].concat();
-    let c_more = timed("facts 7-9 and one more", work(&[c.clone(), one], EconomicWork::Facts(&facts(vec![(0, l3.clone()), (1, vec![fa_fact])], vec![]))));
-    let extra = timed("facts with one more", work(&[n2.clone(), c_more], EconomicWork::Facts(&facts(vec![(0, l12.clone()), (1, l3x)], vec![]))));
-    refused("the nine owed facts and one more", &extra);
+    let r_more = timed("fact 3 and one more", work(&[r.clone(), one], EconomicWork::Facts(&facts(vec![(0, vec![rel]), (1, vec![fa_fact])], vec![]))));
+    let extra = timed("facts with one more", work(&[n2.clone(), r_more], EconomicWork::Facts(&facts(vec![(0, l12.clone()), (1, vec![rel, fa_fact])], vec![]))));
+    refused("the three owed facts and one more", &extra);
+    let d3 = &debit.owed[3];
     let other = timed(
-        "another successor's facts",
-        work(&[], EconomicWork::Facts(&EconomicFacts { successor: Some(a.successor.to_vec()), ..facts(vec![], vec![&o[3], &o[0]]) })),
+        "another successor's fact",
+        work(&[], EconomicWork::Facts(&EconomicFacts { successor: Some((a.successor.to_vec(), d3.key, d3.message)), ..facts(vec![], vec![]) })),
     );
-    let l2x = vec![fx(&o[3]), fx(&o[0]), vault_step::econ_final_program::successor_fact_unchecked(a.successor)];
-    let n2x = timed("facts 1-6, another successor", work(&[n1, other], EconomicWork::Facts(&facts(vec![(0, l1.clone()), (1, l2x.clone())], vec![]))));
-    let allx = timed("facts 1-9, another successor", work(&[n2x, c.clone()], EconomicWork::Facts(&facts(vec![(0, [l1.clone(), l2x].concat()), (1, l3.clone())], vec![]))));
+    let succ_x = vault_step::econ_final_program::successor_fact_unchecked(a.successor, &d3.key, &d3.message);
+    let n2x = timed("facts 1-2, another successor", work(&[leaf_a, other], EconomicWork::Facts(&facts(vec![(0, vec![fa_fact]), (1, vec![succ_x])], vec![]))));
+    let allx = timed("facts 1-3, another successor", work(&[n2x, r.clone()], EconomicWork::Facts(&facts(vec![(0, vec![fa_fact, succ_x]), (1, vec![rel])], vec![]))));
     refused("another fact in place of the faucet successor's", &allx);
 
     let k1 = timed("discharge 1", work(&[carry1.clone(), all], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })));
@@ -2027,16 +2053,13 @@ fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfe
     let c2 = carry2.0.economic.expect("the carry");
     hist.append(&entry_of(&c2));
     assert_eq!(c2.history, hist.root(), "the carry's history holds positions 1 and 2");
-    let d = &debit.owed;
-    // The transfer's facts, one obligation a proof: S proves [F_succ], N2 takes S's list and proves S2, N3 takes N2's
-    // and proves S1. The list N3 states is the one the carry owes, and the unchanged discharge takes it.
-    let fx = |s: &vault_step::econ::Signed<'_>| vault_step::credit_facts::spx_signed(&s.key, &s.message, &vault_step::credit_facts::signature_digest(s.signature));
-    let succ2 = vault_step::econ_final_program::successor_fact_unchecked(a.successor);
-    let fs2 = timed("facts S: successor", work(&[], EconomicWork::Facts(&EconomicFacts { successor: Some(a.successor.to_vec()), ..facts(vec![], vec![]) })));
-    let fn2 = timed("facts N2: S's list and S2", work(&[fs2.clone()], EconomicWork::Facts(&facts(vec![(0, vec![succ2])], vec![&d[3]]))));
-    let fn3 = timed("facts N3: N2's list and S1", work(&[fn2.clone()], EconomicWork::Facts(&facts(vec![(0, vec![succ2, fx(&d[3])])], vec![&d[0]]))));
-    assert_eq!(list_of(&fn3), c2.owed, "the authority inherited: the successor's fact and the device's two signatures");
-    let k2 = timed("discharge 2", work(&[carry2.clone(), fn3], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })));
+    // The transfer's facts: [F_succ] alone, from the successor leaf, which verifies S2 in the evidence (the merge
+    // verified S1, the authority is inherited). The list it states is the one the carry owes.
+    let succ2 = vault_step::econ_final_program::successor_fact_unchecked(a.successor, &d3.key, &d3.message);
+    let fs2 = timed("facts: successor", work(&[], EconomicWork::Facts(&EconomicFacts { successor: Some((a.successor.to_vec(), d3.key, d3.message)), ..facts(vec![], vec![]) })));
+    assert_eq!(list_of(&fs2), vault_step::facts::list(&[succ2]));
+    assert_eq!(list_of(&fs2), c2.owed, "the authority inherited: the successor's fact alone");
+    let k2 = timed("discharge 2", work(&[carry2.clone(), fs2.clone()], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })));
     let s2 = k2.0.economic.expect("K_2");
     assert_eq!((s2.kind, s2.position, s2.root, s2.owed), (EconomicKind::Carry, 2, debit.witness.root, [0; 32]));
     // K_2 names the exact claim K_1 holds Final (its entry digest) and K_1's proof: the predecessor's identity is
@@ -2068,8 +2091,8 @@ fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfe
     source_refused("a step", &step2_kept);
     source_refused("a facts proof", &src);
 
-    // Exact discharge of a transfer's facts: a list short of S1 (N2's), the three facts in the order of one facts
-    // node (signatures before the successor's), and the successor's fact alone are each refused.
+    // Exact discharge of a transfer's facts: the inherited authority's fact listed again, and another evidence's fact
+    // in place of the successor's, are each refused.
     let refused2 = |what: &str, facts_node: &(EconomicClaims, AggregateProof)| {
         assert_eq!(
             work(&[carry2.clone(), facts_node.clone()], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })).err(),
@@ -2077,13 +2100,9 @@ fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfe
             "{what}"
         );
     };
-    refused2("the successor's fact and S2, short of S1", &fn2);
-    refused2("the successor's fact alone", &fs2);
-    let one_node = timed(
-        "facts in one node",
-        work(&[], EconomicWork::Facts(&EconomicFacts { successor: Some(a.successor.to_vec()), ..facts(vec![], vec![&d[3], &d[0]]) })),
-    );
-    refused2("the same three facts in another order", &one_node);
+    let again = timed("facts: authority again and successor", work(&[n2, fs2], EconomicWork::Facts(&facts(vec![(0, l12)], vec![]))));
+    refused2("the inherited authority's fact listed again", &again);
+    refused2("the faucet successor's fact in place of the successor's", &b);
 
     // ---- the receiving endpoint: the head it is given, checked by Core's reading of the head's cell ----
     // The reads are the vector's: each position's cell as Core's writer writes it, which Core's own reader reads

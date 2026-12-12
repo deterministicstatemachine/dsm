@@ -288,18 +288,21 @@ fn load_history(path: &str) -> Vec<[u8; 32]> {
     bytes.chunks(32).map(|c| c.try_into().expect("32 bytes")).collect()
 }
 
-/// A transfer's facts, one obligation a proof: [F_succ], then that list and S2, then that list and S1.
-fn facts_node(i: &StepInputs<'_>) -> Result<(EconomicClaims, AggregateProof, isa::Stats), aggregation::AggregateError> {
+/// The facts node with no work in it.
+fn no_facts() -> EconomicFacts {
+    EconomicFacts { kids: vec![], signatures: vec![], authority: None, successor: None, faucet_successor: None, release: None, source: None, acceptance: None, whole: vec![] }
+}
+
+/// A transfer's facts when its authority is inherited, [F_succ], in one proof: the successor leaf, which verifies the
+/// device's signature (S2) in the evidence. The claim's (S1) is the merge's.
+fn successor_facts(i: &StepInputs<'_>) -> EconomicFacts {
     let debit = debit_step(i).expect("Core's step");
-    let d = &debit.owed;
-    let fx = |s: &vault_step::econ::Signed<'_>| vault_step::credit_facts::spx_signed(&s.key, &s.message, &vault_step::credit_facts::signature_digest(s.signature));
-    let succ = vault_step::econ_final_program::successor_fact_unchecked(i.successor);
-    let sig = |s: &vault_step::econ::Signed<'_>| vec![(s.key, s.message, s.signature.to_vec())];
-    let none = || EconomicFacts { kids: vec![], signatures: vec![], authority: None, successor: None, faucet_successor: None, release: None, source: None, acceptance: None, whole: vec![] };
-    let work = |kids: &[Node], f: &EconomicFacts| aggregate_economic_work::<StableProver>(kids, 1, EconomicWork::Facts(f));
-    let (c, p, _) = work(&[], &EconomicFacts { successor: Some(i.successor.to_vec()), ..none() })?;
-    let (c, p, _) = work(&[(c, p)], &EconomicFacts { kids: vec![(0, vec![succ])], signatures: sig(&d[3]), ..none() })?;
-    work(&[(c, p)], &EconomicFacts { kids: vec![(0, vec![succ, fx(&d[3])])], signatures: sig(&d[0]), ..none() })
+    let s2 = &debit.owed[3];
+    EconomicFacts { successor: Some((i.successor.to_vec(), s2.key, s2.message)), ..no_facts() }
+}
+
+fn facts_node(i: &StepInputs<'_>) -> Result<(EconomicClaims, AggregateProof, isa::Stats), aggregation::AggregateError> {
+    aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&successor_facts(i)))
 }
 
 fn discharge_node(carry: &Node, facts: &Node) -> Result<(EconomicClaims, AggregateProof, isa::Stats), aggregation::AggregateError> {
@@ -331,24 +334,20 @@ fn faucet(fields: &BTreeMap<&str, &[u8]>) -> Node {
     let owed = Owed::of_faucet(&faucet);
     let history = vault_step::history::Fixed::default().siblings(1);
     let carry1 = timed("faucet merge", || work(&[step1], EconomicWork::Merge(&EconomicMerge { claim: first.claim.to_vec(), owed, history })));
+    // The owed list, [F_auth, F_fsucc, F_rel]: three leaves, each verifying the signatures in its own evidence, and
+    // two nodes joining their lists.
     let o = &faucet.owed;
-    let fx = |s: &vault_step::econ::Signed<'_>| vault_step::credit_facts::spx_signed(&s.key, &s.message, &vault_step::credit_facts::signature_digest(s.signature));
     let leaf_a = timed("faucet authority leaf", || work(&[], EconomicWork::Facts(&EconomicFacts { authority: Some(first.authority.to_vec()), ..facts(vec![], vec![]) })));
     let fa = vault_step::econ_final_program::authority_fact_of(first.authority).expect("Core's authority");
-    let n1 = timed("faucet authority signatures", || work(&[leaf_a], EconomicWork::Facts(&facts(vec![(0, vec![fa])], vec![&o[1], &o[2]]))));
-    let l1 = vec![fa, fx(&o[1]), fx(&o[2])];
-    let succ = vault_step::econ_final_program::faucet_successor_fact_unchecked(first.successor);
+    let succ = vault_step::econ_final_program::faucet_successor_fact_unchecked(first.successor, &o[3].key, &o[3].message);
     let b = timed(
-        "faucet device signatures and successor",
-        || work(&[], EconomicWork::Facts(&EconomicFacts { faucet_successor: Some(first.successor.to_vec()), ..facts(vec![], vec![&o[3], &o[0]]) })),
+        "faucet successor leaf",
+        || work(&[], EconomicWork::Facts(&EconomicFacts { faucet_successor: Some((first.successor.to_vec(), o[3].key, o[3].message)), ..facts(vec![], vec![]) })),
     );
-    let l2 = vec![fx(&o[3]), fx(&o[0]), succ];
     let rel = vault_step::econ_final_program::release_fact_unchecked(release);
     let r = timed("faucet release leaf", || work(&[], EconomicWork::Facts(&EconomicFacts { release: Some(release.to_vec()), ..facts(vec![], vec![]) })));
-    let c = timed("faucet release signatures", || work(&[r], EconomicWork::Facts(&facts(vec![(0, vec![rel])], vec![&o[4], &o[5]]))));
-    let l3 = vec![rel, fx(&o[4]), fx(&o[5])];
-    let n2 = timed("faucet facts 1-6", || work(&[n1, b], EconomicWork::Facts(&facts(vec![(0, l1.clone()), (1, l2.clone())], vec![]))));
-    let all = timed("faucet facts 1-9", || work(&[n2, c], EconomicWork::Facts(&facts(vec![(0, [l1, l2].concat()), (1, l3)], vec![]))));
+    let n2 = timed("faucet facts 1-2", || work(&[leaf_a, b], EconomicWork::Facts(&facts(vec![(0, vec![fa]), (1, vec![succ])], vec![]))));
+    let all = timed("faucet facts 1-3", || work(&[n2, r], EconomicWork::Facts(&facts(vec![(0, vec![fa, succ]), (1, vec![rel])], vec![]))));
     let k1 = timed("faucet discharge", || work(&[carry1, all], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })));
     println!("faucet (position 1) in {:.2} s, peak {:.0} MB", t.elapsed().as_secs_f64(), peak_mb());
     k1
@@ -376,7 +375,8 @@ fn threads(arg: Option<&String>) {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let usage = "measure_register chain <register> <cells> <last> <dir> | faucet <register> [threads] | \
-                 extend <dir> <q> <step|merge|facts|discharge> [threads] | accept <dir> <q> [runs]";
+                 extend <dir> <q> <step|merge|discharge> [threads] | facts <dir> <q> [threads] | profile <dir> <q> [threads] | \
+                 payment <dir> <q> [threads] | accept <dir> <q> [runs]";
     match args.first().map(String::as_str) {
         Some("chain") => {
             let [_, register, cells, last, dir] = &args[..] else { panic!("{usage}") };
@@ -462,38 +462,19 @@ fn main() {
             save_node(&format!("{dir}/{name}.node"), &made);
         }
         Some("profile") => {
-            // Each obligation of a transfer's facts node alone, then together: `profile <dir> <q> <which> [threads]`,
-            // which = successor | sig1 | sig2 | all | none.
-            let [_, dir, q, which, rest @ ..] = &args[..] else { panic!("{usage}") };
+            // A transfer's facts node (the successor leaf, S2 verified in it) alone: `profile <dir> <q> [threads]`.
+            let [_, dir, q, rest @ ..] = &args[..] else { panic!("{usage}") };
             threads(rest.first());
             let q: u64 = q.parse().expect("q");
             let step_bytes = read(&format!("{dir}/step{q}.in"));
             let step_fields = vector_fields(&step_bytes).expect("the step");
             let i = load_step(&step_fields);
-            let debit = debit_step(&i).expect("Core's step");
-            let d = &debit.owed;
-            let sigs: Vec<&vault_step::econ::Signed<'_>> = match which.as_str() {
-                "sig1" | "sig1_successor" => vec![&d[3]],
-                "sig2" | "all" => vec![&d[3], &d[0]],
-                _ => vec![],
-            };
-            let facts = EconomicFacts {
-                kids: vec![],
-                signatures: sigs.into_iter().map(|s| (s.key, s.message, s.signature.to_vec())).collect(),
-                authority: None,
-                successor: matches!(which.as_str(), "successor" | "all" | "sig1_successor").then(|| i.successor.to_vec()),
-                faucet_successor: None,
-                release: None,
-                source: None,
-                acceptance: None,
-                whole: vec![],
-            };
             let t = Instant::now();
-            let (claims, proof, stats) = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts)).expect("proves");
+            let (claims, proof, stats) = facts_node(&i).expect("proves");
             let prove = t.elapsed();
             assert!(proof.verify_economic(&claims), "verifies");
             println!(
-                "profile {which}: cycles={} prove_ms={:.0} rows={:?} committed={} memory_used={} proof_bytes={} peak_mb={:.0}",
+                "profile successor: cycles={} prove_ms={:.0} rows={:?} committed={} memory_used={} proof_bytes={} peak_mb={:.0}",
                 stats.cycles,
                 prove.as_secs_f64() * 1e3,
                 stats.table_heights,
@@ -503,40 +484,17 @@ fn main() {
                 peak_mb()
             );
         }
-        Some("split") => {
-            // The facts a transfer owes, [F_succ, S2 (d3), S1 (d0)], one obligation a proof, each taking the list
-            // before it: `split <dir> <q> <part> [threads]`. Parts: `s` = [F_succ]; `n2` = S's list and S2; `n3` =
-            // N2's list and S1 (to f{q}, which the discharge takes).
-            let [_, dir, q, part, rest @ ..] = &args[..] else { panic!("{usage}") };
+        Some("facts") => {
+            // A transfer's facts, [F_succ], to f{q} for the discharge: `facts <dir> <q> [threads]`.
+            let [_, dir, q, rest @ ..] = &args[..] else { panic!("{usage}") };
             threads(rest.first());
             let q: u64 = q.parse().expect("q");
             let step_bytes = read(&format!("{dir}/step{q}.in"));
             let step_fields = vector_fields(&step_bytes).expect("the step");
             let i = load_step(&step_fields);
-            let debit = debit_step(&i).expect("Core's step");
-            let d = &debit.owed;
-            let fx = |s: &vault_step::econ::Signed<'_>| vault_step::credit_facts::spx_signed(&s.key, &s.message, &vault_step::credit_facts::signature_digest(s.signature));
-            let succ = vault_step::econ_final_program::successor_fact_unchecked(i.successor);
-            let node = |name: &str| load_node(&format!("{dir}/{name}.node"));
-            let sig = |s: &vault_step::econ::Signed<'_>| (s.key, s.message, s.signature.to_vec());
-            let none = EconomicFacts { kids: vec![], signatures: vec![], authority: None, successor: None, faucet_successor: None, release: None, source: None, acceptance: None, whole: vec![] };
-            let (kids, facts, out): (Vec<Node>, EconomicFacts, String) = match part.as_str() {
-                "s" => (vec![], EconomicFacts { successor: Some(i.successor.to_vec()), ..none }, format!("fs{q}")),
-                "n2" => (vec![node(&format!("fs{q}"))], EconomicFacts { kids: vec![(0, vec![succ])], signatures: vec![sig(&d[3])], ..none }, format!("fn{q}")),
-                "n3" => (
-                    vec![node(&format!("fn{q}"))],
-                    EconomicFacts { kids: vec![(0, vec![succ, fx(&d[3])])], signatures: vec![sig(&d[0])], ..none },
-                    format!("f{q}"),
-                ),
-                _ => panic!("{usage}"),
-            };
-            let made = timed(&format!("split {part} {q}"), || aggregate_economic_work::<StableProver>(&kids, 1, EconomicWork::Facts(&facts)));
-            println!("split {part} {q}: peak_mb={:.0}", peak_mb());
-            if part == "n3" {
-                let stated = made.0.economic.expect("a facts statement");
-                assert_eq!(stated.network, vault_step::facts::list(&[succ, fx(&d[3]), fx(&d[0])]), "the list the carry owes");
-            }
-            save_node(&format!("{dir}/{out}.node"), &made);
+            let made = timed(&format!("facts {q}"), || facts_node(&i));
+            println!("facts {q}: peak_mb={:.0}", peak_mb());
+            save_node(&format!("{dir}/f{q}.node"), &made);
         }
         Some("payment") => {
             // A payer's whole work at position q in one process, the program compiled once before it: `payment <dir>
@@ -550,26 +508,15 @@ fn main() {
             let step_fields = vector_fields(&step_bytes).expect("the step");
             let i = load_step(&step_fields);
             let parent = load_node(&format!("{dir}/k{}.node", q - 1));
-            let debit = debit_step(&i).expect("Core's step");
-            let d = &debit.owed;
-            let fx = |s: &vault_step::econ::Signed<'_>| vault_step::credit_facts::spx_signed(&s.key, &s.message, &vault_step::credit_facts::signature_digest(s.signature));
-            let succ = vault_step::econ_final_program::successor_fact_unchecked(i.successor);
-            let sig = |s: &vault_step::econ::Signed<'_>| vec![(s.key, s.message, s.signature.to_vec())];
-            let none = || EconomicFacts { kids: vec![], signatures: vec![], authority: None, successor: None, faucet_successor: None, release: None, source: None, acceptance: None, whole: vec![] };
-            let facts = |kids: &[Node], f: &EconomicFacts| aggregate_economic_work::<StableProver>(kids, 1, EconomicWork::Facts(f));
             let t = Instant::now();
             let step = timed(&format!("payment {q} step"), || step_node(&parent, &i));
-            let fs = timed(&format!("payment {q} facts S"), || facts(&[], &EconomicFacts { successor: Some(i.successor.to_vec()), ..none() }));
-            let fn2 = timed(&format!("payment {q} facts N2"), || facts(&[fs], &EconomicFacts { kids: vec![(0, vec![succ])], signatures: sig(&d[3]), ..none() }));
-            let fn3 = timed(&format!("payment {q} facts N3"), || {
-                facts(&[fn2], &EconomicFacts { kids: vec![(0, vec![succ, fx(&d[3])])], signatures: sig(&d[0]), ..none() })
-            });
+            let fs = timed(&format!("payment {q} facts"), || facts_node(&i));
             let history = load_history(&format!("{dir}/hist{q}.in"));
             let carry = timed(&format!("payment {q} merge"), || merge_node(&step, &i, &history));
-            let head = timed(&format!("payment {q} discharge"), || discharge_node(&carry, &fn3));
+            let head = timed(&format!("payment {q} discharge"), || discharge_node(&carry, &fs));
             let s = head.0.economic.expect("K_q");
             assert_eq!((s.kind, s.position, s.owed), (EconomicKind::Carry, q, [0; 32]), "K_q owes nothing");
-            println!("payment {q}: six proofs in {:.0} ms, peak_mb={:.0}", t.elapsed().as_secs_f64() * 1e3, peak_mb());
+            println!("payment {q}: four proofs in {:.0} ms, peak_mb={:.0}", t.elapsed().as_secs_f64() * 1e3, peak_mb());
             println!(
                 "payment {q}: kernel {}; heap peak {:.0} MiB",
                 kernel_rss(),

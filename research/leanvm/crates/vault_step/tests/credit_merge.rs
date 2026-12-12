@@ -83,8 +83,9 @@ fn the_merge_proves_a_credits_carry_owing_its_whole_acceptance() {
     let (fin, _) = vault_step::econ::claim(&m.claim).expect("B's claim");
     let c = m.owed.credit.as_ref().expect("a credit");
     let facts = owed_facts(&m.step, &m.owed, &fin);
-    assert_eq!(facts.len(), 7, "the authority's three, the successor, S2, S1, the source");
-    assert_eq!(facts[6], c.source(&vault_step::econ_final_program::digest_at(&m.step, 2)), "the source fact last");
+    // No signature is owed: the merge verifies S1 in the claim, the leaves the others in their evidence.
+    assert_eq!(facts.len(), 3, "the authority's fact, the successor's, the source");
+    assert_eq!(facts[2], c.source(&vault_step::econ_final_program::digest_at(&m.step, 2)), "the source fact last");
     let carried = carry(&m.step, &step_digest(), &m.owed, &fin, &siblings());
     let owes = facts.iter().fold(c.list, |l, f| vault_step::facts::append(&l, f));
     assert_eq!(carried[32..34], vault_step::program::cells(&owes), "the carry owes the step's list then the merge's");

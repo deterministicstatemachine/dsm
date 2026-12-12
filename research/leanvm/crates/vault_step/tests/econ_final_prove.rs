@@ -109,17 +109,17 @@ fn the_carry_names_the_step_and_the_claim() {
     let (_, step, owed, _, _) = merged("q2");
     let (_, fin) = claim_at("q2");
     let c = carry(&step, &step_digest("q2"), &owed, &fin, &sib("q2"));
-    // The signatures the carry owes are Core's four for the step, the facts a facts node proves of them, each naming
-    // the digest of its signature's bytes.
+    // The carry owes no signature: the merge verifies S1 in the claim, the authority leaf the delegation and the
+    // transition, the successor leaf S2. It owes the authority's fact, then the successor's, the very fact the
+    // successor leaf states of Core's evidence for the step's key and substrate signing digest.
     let fields = vector_fields(STEPS).expect("the step vector's fields");
-    let core = debit_step(&vector_steps(&fields).expect("two steps")[0]).expect("Core's step at 2");
-    let spx = |i: usize| {
-        let o = &core.owed[i];
-        vault_step::credit_facts::spx_signed(&o.key, &o.message, &vault_step::credit_facts::signature_digest(o.signature))
-    };
-    // The authority's fact and its two signatures, then the transfer's own: the successor's fact, then S2 and S1.
+    let steps = vector_steps(&fields).expect("two steps");
+    let core = debit_step(&steps[0]).expect("Core's step at 2");
+    let g: D32 = fields["genesis"].try_into().expect("G");
+    let d: D32 = fields["device"].try_into().expect("DevID");
     let owes = owed_facts(&step, &owed, &fin);
-    assert_eq!((owes.len(), &owes[1..3], &owes[4..6]), (6, &[spx(1), spx(2)][..], &[spx(3), spx(0)][..]));
+    let leaf = vault_step::econ_final_program::successor_fact_of(steps[0].successor, &g, &d, &core.owed[3].key).expect("Core's evidence");
+    assert_eq!((owes.len(), owes[1]), (2, leaf));
     assert_eq!(c[0], F128::from(3u128));
     assert_eq!(c[1..20], step[1..20]);
     assert_eq!(c[22..24], step[22..24]);
@@ -236,8 +236,31 @@ fn the_merge_refuses_a_claim_that_does_not_name_the_step() {
     refused(&p, "a changed claim field", &w, public);
 }
 
+/// S1 is verified in the claim's own bytes, the ones its id hashes. A claim whose signature bytes are changed (its id
+/// that of the changed bytes, as the carry states it), proven with the check's streams of Core's valid signature, is
+/// refused: the signature the check verified is not the one the claim carries.
+#[test]
+fn the_merge_verifies_the_claims_own_signature() {
+    let p = program();
+    let (claim, step, owed, witness, _) = merged("q2");
+    let digest = step_digest("q2");
+    for at in [0, 20_000, vault_step::spx::SIG_BYTES - 1] {
+        let mut other = claim.clone();
+        other[vault_step::econ_final_program::CLAIM_SIG_AT + at] ^= 1;
+        let (fin, _) = vault_step::econ::claim(&other).expect("Core decodes it (the signature is checked, not decoded)");
+        let mut w = witness_of(&other, &step, &digest, &owed, &sib("q2"));
+        for (name, entries) in w.iter_mut() {
+            if name.starts_with("sx_") {
+                let honest = witness.iter().find(|(n, _)| n == name).expect("the honest stream");
+                entries.clone_from(&honest.1);
+            }
+        }
+        refused(&p, "another signature's check for the claim's bytes", &w, statement(&carry(&step, &digest, &owed, &fin, &sib("q2"))));
+    }
+}
+
 /// The authority is proven once per authority fact. A step whose parent carry names this step's authority fact
-/// (Core's two steps share one authority evidence) owes only its own two signatures and its successor evidence, and
+/// (Core's two steps share one authority evidence) owes only its successor evidence's fact, and
 /// the merge proves it; the carry names the same fact for the next step. Told to inherit from a parent that names
 /// another authority, the merge is refused.
 #[test]
@@ -248,14 +271,13 @@ fn the_authority_is_proven_once_and_inherited_while_it_stays() {
     let fact = authority_fact(&step, &owed, &fin);
     step[20..22].copy_from_slice(&vault_step::program::cells(&fact));
     let fields = vector_fields(STEPS).expect("the step vector's fields");
-    let core = debit_step(&vector_steps(&fields).expect("two steps")[1]).expect("Core's step at 3");
-    let spx = |i: usize| {
-        let o = &core.owed[i];
-        vault_step::credit_facts::spx_signed(&o.key, &o.message, &vault_step::credit_facts::signature_digest(o.signature))
-    };
+    let steps = vector_steps(&fields).expect("two steps");
+    let core = debit_step(&steps[1]).expect("Core's step at 3");
+    let g: D32 = fields["genesis"].try_into().expect("G");
+    let d: D32 = fields["device"].try_into().expect("DevID");
+    let leaf = vault_step::econ_final_program::successor_fact_of(steps[1].successor, &g, &d, &core.owed[3].key).expect("Core's evidence");
     let owes = owed_facts(&step, &owed, &fin);
-    assert_eq!(owes.len(), 3);
-    assert_eq!(owes[1..], [spx(3), spx(0)], "the successor's fact, then the device's two signatures");
+    assert_eq!(owes, [leaf], "the successor's fact alone");
     let c = carry(&step, &step_digest("q3"), &owed, &fin, &sib("q3"));
     assert_eq!(c[24..26], vault_step::program::cells(&fact), "the carry names the fact for the next step");
     let (witness, public) = hints(&r, &step, &step_digest("q3"), &owed, &sib("q3"));
@@ -303,8 +325,10 @@ fn the_successor_leaf_states_the_fact_the_merge_owes() {
     let evidence = fields["successor"];
     let g: D32 = fields["genesis"].try_into().expect("G");
     let d: D32 = fields["device"].try_into().expect("DevID");
-    let fact = successor_fact_of(evidence, &g, &d).expect("Core accepts its evidence");
-    assert_eq!(fact, successor_fact_unchecked(evidence));
+    let core = debit_step(&vector_steps(&fields).expect("two steps")[0]).expect("Core's step at 2");
+    let s2 = &core.owed[3];
+    let fact = successor_fact_of(evidence, &g, &d, &s2.key).expect("Core accepts its evidence");
+    assert_eq!(fact, successor_fact_unchecked(evidence, &s2.key, &s2.message));
     let [_, _, addr] = successor_templates();
     let message = [vault_step::econ::TAG_SUCCESSOR_EVIDENCE, &[0], evidence].concat();
     for (i, t) in addr.iter().enumerate() {
@@ -314,6 +338,6 @@ fn the_successor_leaf_states_the_fact_the_merge_owes() {
     }
     let (_, fin) = claim_at("q2");
     let (step, owed) = step_at("q2");
-    // After the authority's three facts, the transfer's first.
-    assert_eq!(Some(&fact), owed_facts(&step, &owed, &fin).get(3));
+    // After the authority's fact, the transfer's.
+    assert_eq!(Some(&fact), owed_facts(&step, &owed, &fin).get(1));
 }

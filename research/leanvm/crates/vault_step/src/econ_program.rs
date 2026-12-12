@@ -326,9 +326,6 @@ pub struct CreditInputs<'a> {
     pub keys: crate::credit_facts::CreditKeys,
     /// The register's authority, as its authority evidence proves it (what the merge's authority fact names).
     pub authority: crate::econ::Authority,
-    /// The digests of its delegation's and transition's signatures, and of the device's successor signature.
-    pub authority_sigs: [D32; 2],
-    pub successor_sig: D32,
 }
 
 /// The credit's acceptance part, as the step proves it.
@@ -638,18 +635,13 @@ pub fn credit_vector_inputs<'a>(f: &BTreeMap<&str, &'a [u8]>, payer: &'a DebitSt
     let witness = crate::econ::credit_witness(credit_vector_object(f, NS_WITNESS, &manifest.witness_addr)?)?;
     let c_dsm_plus = crate::econ::successor_commitment(credit_vector_object(f, NS_SUCCESSOR, &manifest.successor_addr)?)?;
     let (genesis, device) = (vector_d32(f, "b_genesis")?, vector_d32(f, "b_device")?);
-    let (b_authority, b_authority_sigs) = crate::econ::authority(
+    let (b_authority, _) = crate::econ::authority(
         credit_vector_object(f, NS_AUTHORITY, &manifest.authority_addr)?,
         &genesis,
         &device,
         &manifest.authority_position,
     )?;
     let keys = credit_vector_keys(f, &acceptance_addr, &payer.claim.device, &payer.authority.key, &device, &b_authority.key)?;
-    let successor_sig = crate::credit_facts::signature_digest(crate::econ::successor_signature(credit_vector_object(
-        f,
-        NS_SUCCESSOR,
-        &manifest.successor_addr,
-    )?)?);
     Ok(CreditInputs {
         genesis,
         device,
@@ -666,8 +658,6 @@ pub fn credit_vector_inputs<'a>(f: &BTreeMap<&str, &'a [u8]>, payer: &'a DebitSt
         payer_root_prev: vector_d32(f, "a_root_1")?,
         keys,
         authority: b_authority,
-        authority_sigs: b_authority_sigs.map(crate::credit_facts::signature_digest),
-        successor_sig,
     })
 }
 
