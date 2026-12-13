@@ -49,6 +49,8 @@ SX_KP = 2 ** 56
 SX_W6 = 2 ** 88
 SX_W7 = 2 ** 120
 SX_W7H = 2 ** 112
+# A chain step's number in BLAKE3's x input: x's byte 6 is the block's byte 31, the address's last byte (SX_W7).
+SX_XS = 2 ** 48
 # The window tables, in main's frame from its first local cell (cell 2, at g^2): T_i (i < 4) at cells 4096 i + w,
 # holding w x^(12 i) for w < 4096 (a byte, a nibble or a 12-bit window as a bit pattern, already shifted to bit 12 i),
 # then the SPX constants g^(256 c) (c < 4) and g^(16 n) (n < 16) at TAB_SX. A lookup TAB[w * GEN ** k] is one DEREF
@@ -480,16 +482,24 @@ def sx_fors_tree(db0, db1, db2, db3, a0, a1f, key, zz, roots, so, c: Const):
 
 # ------------------------------------------------------------------ the hypertree
 
-def sx_chain(a0, a1, v0, v1, k0, k1, k: Const):
-    # A WOTS+ chain from step k to its end: F fifteen minus k times from the value (v0, v1), the step in the address.
-    key = [k0, k1]
-    val = [v0, v1]
-    for s in unroll(k, 15):
-        ad = [a0, a1 + const(s * SX_W7)]
+@inline
+def sx_chain(ad, sg, key, md, xs, tops, j: Const, k: Const):
+    # A WOTS+ chain from step k < 15 to its end, in the layer's frame: F fifteen minus k times from the value sg, the
+    # chain's address run ad with step s's number XORed into its last byte by BLAKE3's x (the run xs[2s..2s+2]), the
+    # address the reference hashes, ad[1] + s * SX_W7. The end goes straight into tops[j..j+2].
+    val = sg
+    for s in unroll(k, 14):
         nxt = StackBuf(2)
-        blake3(ad, val, key, SX_MD_F, nxt)
+        blake3(ad, val, key, md[0], nxt, x=xs[2 * s:2 * s + 2])
         val = nxt
-    return val[0], val[1]
+    blake3(ad, val, key, md[0], tops[j:j + 2], x=xs[28:30])
+    return tops[j], tops[j + 1]
+
+
+@inline
+def sx_chain_end(sg):
+    # A chain that starts at its end (step 15): its value.
+    return sg[0], sg[1]
 
 
 def sx_layer(a0, k0, k1, v0, v1, b0, b1, b2, b3, sl):
@@ -536,6 +546,13 @@ def sx_layer(a0, k0, k1, v0, v1, b0, b1, b2, b3, sl):
     tops = StackBuf(136)
     tops[0] = a0
     tops[1] = a1w + const(SX_TYPE)
+    # Every chain's step numbers as x runs (step s at xs[2s], a zero after it) and F's metadata, set once a layer.
+    xs = StackBuf(30)
+    for s in unroll(0, 15):
+        xs[2 * s] = const(s * SX_XS)
+        xs[2 * s + 1] = 0
+    md = StackBuf(1)
+    md[0] = SX_MD_F
     for i in unroll(0, SX_LEN):
         sg = StackBuf(2)
         hint_witness(sg, "sx_wots")
@@ -545,8 +562,10 @@ def sx_layer(a0, k0, k1, v0, v1, b0, b1, b2, b3, sl):
             dg = d[GEN ** (i + 1 - 2 * (i % 2))]
         else:
             dg = cs[66 - i]
-        a1c = a1w + const(i * SX_W6)
-        tops[2 + 2 * i], tops[3 + 2 * i] = match(log(dg), range(0, 16), lambda k: sx_chain(a0, a1c, sg[0], sg[1], k0, k1, k))
+        ad = StackBuf(2)
+        ad[0] = a0
+        ad[1] = a1w + const(i * SX_W6)
+        tops[2 + 2 * i], tops[3 + 2 * i] = match(log(dg), range(0, 15), lambda k: sx_chain(ad, sg, key, md, xs, tops, 2 + 2 * i, k), range(15, 16), lambda k: sx_chain_end(sg))
     wpk = sx_tl(tops, key, 34)
     # The path to the tree's root: the node at height k + 1 has index leaf >> (k + 1).
     path = StackBuf(8)

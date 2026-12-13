@@ -401,10 +401,16 @@ impl FnLower<'_> {
     }
 
     /// An inlined `return` into the cells `dsts`: a computed value is lowered into
-    /// its cell, a run or pointer is copied in after the rest.
+    /// its cell, a run or pointer is copied in after the rest. A frame cell that is
+    /// already its destination (the body wrote the caller's cell) needs nothing.
     fn return_into(&mut self, exprs: &[Expr], dsts: &[Off]) {
         let mut aliased = Vec::new();
         for (e, &d) in exprs.iter().zip(dsts) {
+            if let Expr::Index(arr, idx) = e
+                && self.frame_cell(arr, idx) == Some(d)
+            {
+                continue;
+            }
             match self.alias_of(e) {
                 Some(b) => aliased.push((b, d)),
                 None => self.expr_into(e, d),

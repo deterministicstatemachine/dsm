@@ -222,3 +222,49 @@ fn constant_arguments_and_destinations_cost_nothing() {
     assert_eq!(a.mem_used, b.mem_used, "cells");
     assert_eq!(a.rows(), b.rows(), "rows");
 }
+
+const INTO: &str = r#"
+@inline
+def put(t, v, k: Const):
+    t[0] = v * GEN ** k
+    t[1] = v * GEN ** (k + 1)
+    return t[0], t[1]
+
+@inline
+def plain(v, k: Const):
+    return v * GEN ** k, v * GEN ** (k + 1)
+
+def main():
+    public = 1
+    v = public[1]
+    t = StackBuf(2)
+    t[0], t[1] = match(log(public[GEN]), range(0, 3), lambda k: ARM)
+    assert t[0] == v * public[GEN]
+    assert t[1] == v * public[GEN] * GEN
+    return
+"#;
+
+/// An inlined arm that writes the match's own target cells and returns them copies nothing: no `MUL` writes a cell
+/// from itself, and every arm runs (with fewer `MUL` rows than an arm returning the values to be placed).
+#[test]
+fn an_inlined_return_already_in_its_cells_is_not_copied() {
+    let prog = |arm: &str| compile(&parse(&INTO.replace("ARM", arm)).unwrap());
+    let run = |arm: &str, k: u128| {
+        let public = [F128::from(F64::G.pow(3)), F128::from(F64::G.pow(k))];
+        execute(&prog(arm), &[], public).unwrap()
+    };
+    let p = prog("put(t, v, k)");
+    assert!(
+        !p.prog.iter().any(|op| matches!(op, isa::Op::Mul { a, c, .. } if a == c)),
+        "a copy of a cell into itself"
+    );
+    for k in 0..3 {
+        let (a, b) = (run("put(t, v, k)", k), run("plain(v, k)", k));
+        assert!(a.unconstrained_reads.is_empty());
+        let mul = |r: [usize; 7]| r[1];
+        assert!(mul(a.rows()) < mul(b.rows()), "MUL rows at arm {k}: {:?} against {:?}", a.rows(), b.rows());
+    }
+    // A wrong value is refused: the arm's write and the check disagree.
+    let wrong = compile(&parse(&INTO.replace("ARM", "put(t, v, k)").replace("v * public[GEN] * GEN", "v * public[GEN]")).unwrap());
+    assert!(execute(&wrong, &[], [F128::from(F64::G.pow(3)), F128::from(F64::G.pow(1))]).is_err());
+}
