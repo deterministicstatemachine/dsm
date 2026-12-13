@@ -1377,6 +1377,42 @@ mod tests {
         }
     }
 
+    /// An instance whose constant wire is zero is zero, so a padding slot, whose constant wire the verifier's claim
+    /// fixes at zero, holds nothing a prover chose. `C = I`: a row's wire is the product of its two sums, so it is
+    /// zero once either sum reads zero wires alone. From the constant wire the rule reaches every wire: the free
+    /// inputs (`B` is the constant wire), then each carry and shifted byte from the ones before it, then the result.
+    /// A sum is read at random weights on the wires not yet known zero, so it vanishes only if it reads none of
+    /// them, but for a chance of `2^-128` a sum.
+    #[test]
+    fn an_instance_whose_constant_wire_is_zero_is_zero() {
+        // The wires the rule leaves free, and its passes, from the constant wire at zero or from nothing.
+        let free = |constant_is_zero: bool| {
+            let mut rng = Rng::new(0x2E80);
+            let mut zero = vec![false; K];
+            zero[Z_CONST_POS] = constant_is_zero;
+            for pass in 0.. {
+                let w: Vec<F128> = zero
+                    .iter()
+                    .map(|&z| if z { F128::ZERO } else { F128::new(rng.next_u64() | 1, rng.next_u64()) })
+                    .collect();
+                let (a, b) = row_values_walk(&w);
+                let found: Vec<usize> =
+                    (0..K).filter(|&k| !zero[k] && (a[k] == F128::ZERO || b[k] == F128::ZERO)).collect();
+                if found.is_empty() {
+                    return (zero.iter().filter(|&&z| !z).count(), pass);
+                }
+                found.into_iter().for_each(|k| zero[k] = true);
+            }
+            unreachable!()
+        };
+        let (left, passes) = free(true);
+        assert_eq!(left, 0, "wires the constant wire does not fix at zero");
+        assert!(passes > 32, "a carry is fixed after the one before it: {passes} passes");
+        // Without it the rule fixes only the rows nothing constrains and two rows one of whose sums is empty (1709
+        // and 1893, in the first round's third and fourth G).
+        assert_eq!(free(false), (USEFUL_BITS - (MSG_BASE - Z_CONST_POS - 1) - 2, 1));
+    }
+
     /// The all-zero block satisfies the homogeneous rows, and is what a padding slot holds: the constant-wire pin
     /// tells the two kinds of slot apart, 1 in a compression's block and 0 in a padding slot's, so the verifier's
     /// claim on the constant column is the extension of `[slot < compressions]`.

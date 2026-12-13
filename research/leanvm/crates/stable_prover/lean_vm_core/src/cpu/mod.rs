@@ -185,10 +185,35 @@ pub fn prove_padding_compressions(
     public_input: [F128; 2],
     log_inv_rate: usize,
 ) -> Result<(Proof, Stats), ProveError> {
+    prove_forged_padding(program, witness, public_input, log_inv_rate, false)
+}
+
+/// Research build: [`prove_padding_compressions`]'s prover, but for the constant wire of its padding instances,
+/// which it leaves zero in `q_flock` and in `A·z` and `B·z`: the verifier's claim on the constant wire holds, and the
+/// instances are not zero. The verifier must refuse it: an instance whose constant wire is zero is zero
+/// (`flock::hash`'s `an_instance_whose_constant_wire_is_zero_is_zero`), so these do not satisfy Flock's rows.
+pub fn prove_padding_wires(
+    program: &Program,
+    witness: &[(String, Vec<Vec<F128>>)],
+    public_input: [F128; 2],
+    log_inv_rate: usize,
+) -> Result<(Proof, Stats), ProveError> {
+    prove_forged_padding(program, witness, public_input, log_inv_rate, true)
+}
+
+fn prove_forged_padding(
+    program: &Program,
+    witness: &[(String, Vec<Vec<F128>>)],
+    public_input: [F128; 2],
+    log_inv_rate: usize,
+    unpinned: bool,
+) -> Result<(Proof, Stats), ProveError> {
     let exec = execute(program, witness, public_input).map_err(ProveError::Execution)?;
     FORGING.set(true);
     PADDING_COMPRESSIONS.set(true);
+    PADDING_UNPINNED.set(unpinned);
     let proved = prove_execution(program, exec, public_input, log_inv_rate);
+    PADDING_UNPINNED.set(false);
     PADDING_COMPRESSIONS.set(false);
     FORGING.set(false);
     proved
@@ -200,6 +225,13 @@ thread_local! {
     static FORGING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Research build: set while [`prove_padding_compressions`] proves.
     static PADDING_COMPRESSIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Research build: set while [`prove_padding_wires`] proves.
+    static PADDING_UNPINNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Research build: whether this thread's prover leaves the constant wire of its forged padding instances zero.
+pub(crate) fn padding_unpinned() -> bool {
+    PADDING_UNPINNED.get()
 }
 
 /// Research build: whether this thread's prover fills Flock's padding instances with compressions.

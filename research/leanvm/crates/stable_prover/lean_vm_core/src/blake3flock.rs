@@ -93,6 +93,13 @@ pub(crate) struct Reduction {
     /// (four times `q_flock`'s size) is not held through the commitment, the bus and the table sumcheck, whose peak it
     /// would raise. The rebuild is the same function of the same compressions, so the proof is the same.
     blocks: Vec<Compression>,
+    /// Research build ([`crate::cpu::prove_padding_wires`]): the instances whose constant wire is left zero.
+    unpinned: std::ops::Range<usize>,
+}
+
+/// Research build: clear the constant wire in one instance's words of a packed table.
+fn unpin(words: &mut [u64]) {
+    words[flock::hash::Z_CONST_POS / 64] &= !(1 << (flock::hash::Z_CONST_POS % 64));
 }
 
 impl Reduction {
@@ -102,8 +109,12 @@ impl Reduction {
     /// instance's low coordinates then the slot's, and the instance's high coordinates weigh the piece: their eq
     /// against where the piece starts, the first at instance 0 and the second right after it.
     pub(crate) fn prove(&self, ps: &mut ProverState, pieces: [(usize, usize); 2]) -> [RingSwitchOpen; 2] {
-        let (z_packed, a_packed, b_packed) = tracing::info_span!("Rebuild witness")
+        let (mut z_packed, mut a_packed, mut b_packed) = tracing::info_span!("Rebuild witness")
             .in_scope(|| generate_witness_with_ab_packed(&self.blocks, self.n_blocks.trailing_zeros() as usize));
+        let slots = 1 << QFLOCK_SLOT_BITS;
+        for table in [&mut z_packed, &mut a_packed, &mut b_packed] {
+            self.unpinned.clone().for_each(|instance| unpin(&mut table[instance * slots..][..slots]));
+        }
         let claim: SliceClaim = Blake2sSetup::new(self.n_blocks).prove_reduction_owned(z_packed, a_packed, b_packed, ps);
         let (slot, instance) = claim.suffix_point.split_at(QFLOCK_SLOT_BITS);
         let starts = [0, 1usize << pieces[0].1];
@@ -132,12 +143,15 @@ pub(crate) fn place(
     let held = half + (pieces[1].len() >> QFLOCK_SLOT_BITS);
     assert!(half.is_power_of_two() && blocks.len() <= held, "q_flock's pieces hold every instance");
     // Research build: a malicious prover's padding instances, compressions where the committed pieces have room.
+    let run = blocks.len();
     if crate::cpu::padding_compressions() {
         blocks.resize(held, flock::hash::pinned_compression([0; 16]));
     }
-    let z_packed = generate_witness_packed(&blocks, n.trailing_zeros() as usize);
+    let mut z_packed = generate_witness_packed(&blocks, n.trailing_zeros() as usize);
     let slots = 1 << QFLOCK_SLOT_BITS;
     assert_eq!(z_packed.len(), slots * n);
+    let unpinned = if crate::cpu::padding_unpinned() { run..blocks.len() } else { 0..0 };
+    unpinned.clone().for_each(|instance| unpin(&mut z_packed[instance * slots..][..slots]));
     // No walk across `z_packed` for the instances past the blocks: they are zero.
     let live = blocks.len();
     let word = |instance: usize, slot: usize| F64(if instance < live { z_packed[instance * slots + slot] } else { 0 });
@@ -149,7 +163,7 @@ pub(crate) fn place(
         assert_eq!(limb.len(), n, "a value limb spans the table");
         parallel::fill(limb, |instance| word(instance, slot));
     }
-    Reduction { n_blocks: n, blocks }
+    Reduction { n_blocks: n, blocks, unpinned }
 }
 
 #[cfg(test)]

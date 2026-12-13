@@ -5,7 +5,7 @@
 extern crate stable_lean_vm_core as lean_vm_core;
 
 use isa::Program;
-use lean_vm_core::cpu::{ExecError, ProveError, prove, prove_padding_compressions, verify};
+use lean_vm_core::cpu::{ExecError, ProveError, prove, prove_padding_compressions, prove_padding_wires, verify};
 use primitives::field::F128;
 use std::collections::BTreeMap;
 use verifier::blake3::{IV, compress, limb};
@@ -432,6 +432,19 @@ fn a_compression_in_a_padding_instance_is_refused() {
     for (n, forged) in [(300, true), (4, true), (5, true), (6, true), (7, true), (8, false), (17, true), (20, true), (64, false)] {
         let (p, public) = chain_program(n);
         let (proof, _) = prove_padding_compressions(&p, &[], public, 1).expect("the malicious prover proves");
+        let refusal = verify(&p, &public, &proof).err();
+        assert_eq!(refusal, forged.then_some(verifier::VerifierError::FlockLincheckTerminal), "{n} rows");
+    }
+}
+
+/// The same prover, its padding instances' constant wire left zero as the verifier's claim on it has it: the
+/// instances are not zero, which no instance with a zero constant wire may be, and the verifier refuses the proof
+/// wherever a padding instance is committed.
+#[test]
+fn a_padding_instance_with_no_constant_wire_is_refused_unless_zero() {
+    for (n, forged) in [(300, true), (4, true), (5, true), (7, true), (8, false), (17, true), (20, true), (64, false)] {
+        let (p, public) = chain_program(n);
+        let (proof, _) = prove_padding_wires(&p, &[], public, 1).expect("the malicious prover proves");
         let refusal = verify(&p, &public, &proof).err();
         assert_eq!(refusal, forged.then_some(verifier::VerifierError::FlockLincheckTerminal), "{n} rows");
     }
