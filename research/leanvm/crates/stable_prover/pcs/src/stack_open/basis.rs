@@ -13,8 +13,13 @@
 //! `E`. The weight is then `W(l, x) = sum_t A(l, t) * K_t(x)` over one term per claim and 128 per ring claim, and level
 //! 0's rounds take a lane's projections `P(t) = sum_x lane(x) * K_t(x)` in place of the lane.
 //!
-//! Two savings keep the projections cheap: the claims with one `pi` (a [`Pattern`]) share its dot with each block, and
-//! a block equal to the one before it shares that block's dots and ring folds.
+//! Three savings keep the projections cheap: the claims with one `pi` (a [`Pattern`]) share its dot with each block,
+//! a block equal to the one before it shares that block's dots and ring folds, and a lane takes no projection onto a
+//! term before a round reads it ([`Live`]). A round reads a pair's projections against the pair's two rows of `A`
+//! alone, so a term whose rows are zero on a pair is not projected there; the folds bring the lanes a term weighs
+//! beside the others one doubling a round, and a folded lane is projected onto the term then, when it is one lane of
+//! few. A ring claim's terms are zero outside its region's lanes, so its folds are the region's and little more, not
+//! the stack's.
 
 use std::ops::Range;
 
@@ -129,11 +134,29 @@ impl Terms {
         self.claims.len() + DEGREE_E * self.rings.len()
     }
 
+    /// The patterns and rings some row of `rows`, rows of `A`, is nonzero on.
+    pub(crate) fn live(&self, rows: &[&[F128]]) -> Live {
+        let nonzero = |t: usize| rows.iter().any(|row| row.get(t).is_some_and(|a| *a != F128::ZERO));
+        Live {
+            patterns: self.patterns.iter().map(|pattern| pattern.claims.iter().any(|&c| nonzero(c))).collect(),
+            rings: self.rings.iter().map(|ring| (ring.first..ring.first + DEGREE_E).any(nonzero)).collect(),
+        }
+    }
+
+    /// The terms of `live`'s patterns and rings.
+    pub(crate) fn terms_of<'a>(&'a self, live: &'a Live) -> impl Iterator<Item = usize> + 'a {
+        let claims = self.patterns.iter().zip(&live.patterns).filter(|&(_, &live)| live).flat_map(|(p, _)| &p.claims);
+        let rings = self.rings.iter().zip(&live.rings).filter(|&(_, &live)| live);
+        claims.copied().chain(rings.flat_map(|(ring, _)| ring.first..ring.first + DEGREE_E))
+    }
+
     /// The projections of `n` items onto the terms, each item `S` sequences of `2^lane_vars` words: `blocks(i, h, out)`
-    /// writes block `h` of each of item `i`'s sequences. A row of [`Self::n_terms`] per sequence, item by item.
-    pub(crate) fn project<const S: usize>(
-        &self,
+    /// writes block `h` of each of item `i`'s sequences. A row of [`Self::n_terms`] per sequence, item by item, zero
+    /// on the terms of the patterns and rings that are not `live` for the item.
+    pub(crate) fn project<'a, const S: usize>(
+        &'a self,
         n: usize,
+        live: impl Fn(usize) -> &'a Live + Sync,
         blocks: impl Fn(usize, usize, &mut [[F64; BLOCK]; S]) + Sync,
     ) -> Vec<F128> {
         let (row, n_blocks) = (S * self.n_terms(), self.n_blocks());
@@ -143,7 +166,11 @@ impl Terms {
         let parts = parallel::map_collect(n * n_ranges, |task| {
             let (item, k) = (task / n_ranges, task % n_ranges);
             let range = k * per..((k + 1) * per).min(n_blocks);
-            let mut sequences: [Projection; S] = core::array::from_fn(|_| Projection::new(self, range.clone()));
+            let live = live(item);
+            if live.is_empty() {
+                return Vec::new();
+            }
+            let mut sequences: [Projection; S] = core::array::from_fn(|_| Projection::new(self, live, range.clone()));
             let mut words = [[F64::ZERO; BLOCK]; S];
             for h in range {
                 blocks(item, h, &mut words);
@@ -203,9 +230,32 @@ impl Terms {
     }
 }
 
+/// Patterns and rings: those an item is projected onto, or those a lane's projections hold.
+#[derive(Clone)]
+pub(crate) struct Live {
+    patterns: Vec<bool>,
+    rings: Vec<bool>,
+}
+
+impl Live {
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.patterns.iter().chain(&self.rings).any(|&live| live)
+    }
+
+    /// Those of `self` that `held` lacks.
+    pub(crate) fn without(&self, held: &Live) -> Live {
+        let lacking = |live: &[bool], held: &[bool]| live.iter().zip(held).map(|(&live, &held)| live && !held).collect();
+        Live {
+            patterns: lacking(&self.patterns, &held.patterns),
+            rings: lacking(&self.rings, &held.rings),
+        }
+    }
+}
+
 /// One sequence's projections over a range of blocks.
 struct Projection<'a> {
     terms: &'a Terms,
+    live: &'a Live,
     blocks: Range<usize>,
     /// The block before, and its dot with each pattern and fold by each ring once one is needed: an equal block
     /// shares them.
@@ -220,10 +270,11 @@ struct Projection<'a> {
 }
 
 impl<'a> Projection<'a> {
-    fn new(terms: &'a Terms, blocks: Range<usize>) -> Self {
+    fn new(terms: &'a Terms, live: &'a Live, blocks: Range<usize>) -> Self {
         let (n_patterns, n_rings) = (terms.patterns.len(), terms.rings.len());
         Self {
             terms,
+            live,
             last: None,
             dots: vec![None; n_patterns],
             folds: vec![None; n_rings],
@@ -242,13 +293,13 @@ impl<'a> Projection<'a> {
         }
         let terms = self.terms;
         for (p, pattern) in terms.patterns.iter().enumerate() {
-            if pattern.active[h] {
+            if self.live.patterns[p] && pattern.active[h] {
                 let dot = *self.dots[p].get_or_insert_with(|| dot_block(&pattern.pi, words));
                 self.q[p * self.blocks.len() + h - self.blocks.start] = dot;
             }
         }
         for (r, ring) in terms.rings.iter().enumerate() {
-            if ring.e_hi[h] != F128::ZERO {
+            if self.live.rings[r] && ring.e_hi[h] != F128::ZERO {
                 self.masses[r] += ring.e_hi[h];
                 self.folds[r].get_or_insert_with(|| ring.fold(words));
             }

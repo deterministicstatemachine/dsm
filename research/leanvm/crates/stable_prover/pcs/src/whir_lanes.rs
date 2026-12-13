@@ -18,7 +18,7 @@
 use primitives::field::{F64, F64x8, F128, F128x8, dot};
 use primitives::multilinear::fold;
 
-use crate::stack_open::{LOW_VARS, Terms};
+use crate::stack_open::{LOW_VARS, Live, Terms};
 use crate::whir::{FoldChallenges, FoldRounds, FoldTable};
 use crate::xmul::x_at;
 
@@ -98,6 +98,10 @@ pub(crate) struct LaneRounds {
     p: Vec<F128>,
     /// The projections of `X F`, a row per pair, from a round's table to its fold.
     pxf: Vec<F128>,
+    /// What each lane's row of `p` holds, after the first fold.
+    held: Vec<Live>,
+    /// What the round reads of each pair, which its fold leaves the folded lane holding.
+    live: Vec<Live>,
 }
 
 impl LaneRounds {
@@ -113,6 +117,8 @@ impl LaneRounds {
             lanes: Lanes::Stack { words: stack, len },
             p: Vec::new(),
             pxf: Vec::new(),
+            held: Vec::new(),
+            live: Vec::new(),
         }
     }
 
@@ -136,10 +142,13 @@ impl FoldRounds for LaneRounds {
     fn table(&mut self) -> FoldTable {
         let (nt, n_pairs) = (self.terms.n_terms(), self.lanes.count().div_ceil(2));
         let span = tracing::info_span!("Project", pairs = n_pairs).entered();
+        // A pair's lanes are read against their two rows of `A` alone.
+        let (terms, a) = (&self.terms, &self.a);
+        let live: Vec<Live> = (0..n_pairs).map(|m| terms.live(&[row(a, nt, 2 * m), row(a, nt, 2 * m + 1)])).collect();
         match &self.lanes {
             Lanes::Stack { words, len } => {
                 // Each pair's `F`, `G` and `X F`, in one pass over the pair.
-                let rows = self.terms.project(n_pairs, |m, h, [f_out, g_out, xf_out]| {
+                let rows = terms.project(n_pairs, |m| &live[m], |m, h, [f_out, g_out, xf_out]| {
                     let (f, g) = (row(words, *len, 2 * m), row(words, *len, 2 * m + 1));
                     f_out.copy_from_slice(&f[h * BLOCK..][..BLOCK]);
                     match g.get(h * BLOCK..(h + 1) * BLOCK) {
@@ -154,8 +163,23 @@ impl FoldRounds for LaneRounds {
                 self.pxf = rows.chunks_exact(3 * nt).flat_map(|r| &r[2 * nt..]).copied().collect();
             }
             Lanes::Folded { coefs, stride, .. } => {
-                // `X F` as its two limbs, each a `K` sequence.
-                let rows = self.terms.project(n_pairs, |m, h, [lo, hi]| {
+                // A lane's own projections onto what its pair reads and its row lacks: the terms that weigh the
+                // lane beside it and not the lanes it was folded from. As its two limbs, each a `K` sequence.
+                let lacking: Vec<Live> = self.held.iter().enumerate().map(|(l, held)| live[l / 2].without(held)).collect();
+                if lacking.iter().any(|lacking| !lacking.is_empty()) {
+                    let rows = terms.project(lacking.len(), |l| &lacking[l], |l, h, [lo, hi]| {
+                        let f = &row(coefs, *stride, l)[h * BLOCK..][..BLOCK];
+                        for ((lo, hi), f) in lo.iter_mut().zip(hi).zip(f) {
+                            [lo.0, hi.0] = f.to_limbs();
+                        }
+                    });
+                    for ((p, limbs), lacking) in self.p.chunks_exact_mut(nt).zip(rows.chunks_exact(2 * nt)).zip(&lacking) {
+                        let (lo, hi) = limbs.split_at(nt);
+                        terms.terms_of(lacking).for_each(|t| p[t] = lo[t] + F128::Y * hi[t]);
+                    }
+                }
+                // `X F` as its two limbs.
+                let rows = terms.project(n_pairs, |m| &live[m], |m, h, [lo, hi]| {
                     let f = row(coefs, *stride, 2 * m);
                     for (i, (lo, hi)) in lo.iter_mut().zip(hi).enumerate() {
                         [lo.0, hi.0] = x_at(f, h * BLOCK + i).to_limbs();
@@ -171,6 +195,7 @@ impl FoldRounds for LaneRounds {
             }
         }
         drop(span);
+        self.live = live;
 
         let mut table = [F128::ZERO; 4];
         for m in 0..n_pairs {
@@ -203,5 +228,6 @@ impl FoldRounds for LaneRounds {
             })
             .collect();
         self.lanes = tracing::info_span!("Lanes").in_scope(|| self.lanes.fold(ch));
+        self.held = std::mem::take(&mut self.live);
     }
 }
