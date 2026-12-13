@@ -444,9 +444,9 @@ fn authority_message(evidence: &[u8]) -> Vec<u8> {
     m
 }
 
-/// What the facts node pops to open authority evidence: its three regions' bytes (in the exponent), the two
-/// signatures' cells, and the SPX256f check's streams for each (the root key's over the delegation, the delegated
-/// key's over the transition).
+/// What the facts node pops to open authority evidence: its three regions' bytes (in the exponent) and the SPX256f
+/// check's streams for each of its two signatures (the root key's over the delegation, the delegated key's over the
+/// transition).
 pub fn authority_hints(evidence: &[u8]) -> Witness {
     assert_eq!(evidence.len(), AUTHORITY_BYTES, "the evidence length the program is written for");
     let m = authority_message(evidence);
@@ -454,9 +454,6 @@ pub fn authority_hints(evidence: &[u8]) -> Witness {
     for ((at, n), name) in AUTHORITY_REGIONS.into_iter().zip(["au_a", "au_b", "au_c"]) {
         s.push(name, m[at..at + n].iter().map(|&b| gp(u64::from(b))).collect());
     }
-    let cells_of = |from: usize, to: usize| -> Vec<F128> { m[16 * from..16 * to].chunks(16).map(cell).collect() };
-    s.push("au_sig", cells_of(23, 3138));
-    s.push("au_sig", cells_of(3148, 6263));
     let (root, delegated, dd, td) = authority_signed(evidence);
     s.spx(&root, &dd, at_sig(evidence, AUTHORITY_SIG_AT[0]));
     s.spx(&delegated, &td, at_sig(evidence, AUTHORITY_SIG_AT[1]));
@@ -664,7 +661,6 @@ pub fn successor_hints(evidence: &[u8], key: &[u8; crate::spx::PK_BYTES], signed
         m[which][16 * from..16 * to].chunks(16).map(cell).collect()
     };
     s.push("su_unit", cells_of(0, 16, 3131));
-    s.push("su_s2", cells_of(2, 3137 + (94 + t).div_ceil(16), (100_142 + t) / 16));
     s.push("su_signer", [&key[..], signed].concat().chunks(16).map(cell).collect());
     s.spx(key, signed, at_sig(evidence, SUCCESSOR_SIG_AT + t));
     s.witness()
@@ -1313,9 +1309,5 @@ pub fn witness(claim: &[u8], step: &Slot, step_digest: &D32, owed: &Owed, siblin
     for c in claim[..PREFIX].chunks(16) {
         s.one("ef_bytes", part(c));
     }
-    let words: Vec<F128> = claim[PREFIX..CLAIM_BYTES - 3].chunks(16).map(part).collect();
-    assert_eq!(words.len(), 3115);
-    s.push("ef_words", words);
-    s.one("ef_bytes", part(&claim[CLAIM_BYTES - 3..]));
     s.witness()
 }
