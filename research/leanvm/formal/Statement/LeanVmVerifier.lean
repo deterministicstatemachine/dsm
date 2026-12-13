@@ -1006,19 +1006,28 @@ def blake3Limb (lo hi : UInt32) : ℕ := lo.toNat + 2 ^ 32 * hi.toNat
 message, `CHUNK_START | CHUNK_END | ROOT`. -/
 def blake3OneBlock : UInt64 × UInt32 × UInt32 := (0, 64, 1 ||| 2 ||| 8)
 
-/-- `blake3_padding_word(slot)` (`layout.rs`): the word of Flock's padding instance, `blake3(0^64)`
-as one block, at `slot`: the IV, the digest, a zero message, the metadata (chunk `0`; `64` bytes and
-the one-block flags), zero `X`, `Y`, `W`. The compression is the instruction's
-(`Semantics.Blake3.compress`, `LeanIsa.lean`; `blake3::compress`, `blake3.rs`). -/
-def blake3PaddingWord (slot : ℕ) : ℕ :=
-  let iv := Semantics.Blake3.iv
-  let digest := Semantics.Blake3.compress iv (Array.replicate 16 0) blake3OneBlock.1
-    blake3OneBlock.2.1 blake3OneBlock.2.2
-  if slot < 4 then blake3Limb iv[2 * slot]! iv[2 * slot + 1]!
-  else if slot < 8 then blake3Limb digest[2 * (slot - 4)]! digest[2 * (slot - 4) + 1]!
-  else if slot = 18 then blake3OneBlock.1.toNat
-  else if slot = 19 then blake3Limb blake3OneBlock.2.1 blake3OneBlock.2.2
-  else 0
+/-- `BLAKE3_PIECE_STEPS` (`layout.rs`): the `BLAKE3` table is committed in two pieces, and so is
+`q_flock`: the table's first half, then that size halved up to this many times, as the rows past
+the first half allow. -/
+def blake3PieceSteps : ℕ := 2
+
+/-- `blake3_pieces(rows, height)` (`layout.rs`): the log-sizes of the `BLAKE3` table's two
+committed pieces, a function of its announced rows and so of the transcript: `2^(height - 1)` rows
+from row `0`, then `2^(height - 1 - j)` rows from row `2^(height - 1)`. `j` is read off the rows'
+bits under bit `height - 1`, one halving for each clear bit from the top, up to
+`blake3PieceSteps`: with `j` of them clear the rows past the first piece are under
+`2^(height - 1 - j)`. A table of `2^height` rows has `j = 0`, and one whose rows end in its first
+half (a table at its floor) the most. The rows past the second piece are padding rows, which are
+zero, and are not committed. The Rust asserts `height - 1 ≥ BLAKE3_PIECE_STEPS` and
+`rows ≤ 2^height`, which `buildLayout`'s heights give (`tableLogFloors`, `log2Ceil`). -/
+def blake3Pieces (rows height : ℕ) : ℕ × ℕ :=
+  let first := height - 1
+  let steps : ℕ :=
+    if rows = 2 ^ height then 0
+    else if (rows >>> first) % 2 = 0 then blake3PieceSteps
+    else ((List.range blake3PieceSteps).takeWhile fun k ↦
+      (rows >>> (first - 1 - k)) % 2 = 0).length
+  (first, first - steps)
 
 /-- `flushes_blake3()` (`layout.rs`): the state step, the bytecode read of the ten operands, then
 the fifteen cells accessed, as (cell, operand, offset from it): four addressed message cells, the
@@ -1076,17 +1085,13 @@ def tables : List Table :=
 
 /-- `Table::padding` (`layout.rs`): the row a padding row holds, zero but for
 `KECCAK`'s output lanes `KECCAK_OUT …`, a padding row permuting zeros (`keccak_f` of the zero
-state), and `BLAKE3`'s value limbs, `q_flock`'s words, which hold its padding instance
-(`blake3PaddingWord`). -/
+state). `BLAKE3`'s value limbs are zero too: they are `q_flock`'s words, whose padding instances
+are zero. -/
 def Table.padding (t : Table) : List E :=
   let output := keccakF1600 (Vector.replicate 25 0)
   (List.range t.width).map fun i ↦
     if t.opcode = opKeccak ∧ keccakOut ≤ i ∧ i < keccakOut + 25 then
       eOfNat (Keccak.lane output (i - keccakOut)).toNat
-    else if t.opcode = opBlake3 then
-      match blake3Slot (t.columns.getD i "") with
-      | some slot => eOfNat (blake3PaddingWord slot)
-      | none => 0
     else 0
 
 /-- `TABLE_WIDTHS` (`layout.rs`). -/
@@ -1097,8 +1102,9 @@ def globalColumnBases : List ℕ :=
   (List.range tables.length).map fun t ↦ globalColumnCount + (tableWidths.take t).sum
 
 /-- `TABLE_LOG_FLOORS` (`layout.rs`): each table's least log-height, `0` but for
-`KECCAK`, the Keccak reduction's block of steps. -/
-def tableLogFloors : List ℕ := [0, 0, 0, 0, 0, keccakMinStepsLog, 0]
+`KECCAK`, the Keccak reduction's block of steps, and for `BLAKE3`, what its smallest second piece
+takes (`blake3Pieces`). -/
+def tableLogFloors : List ℕ := [0, 0, 0, 0, 0, keccakMinStepsLog, blake3PieceSteps + 1]
 
 /-! ### The bus layout (`layout.rs`, `bus.rs`, `lib.rs`) -/
 
@@ -1150,6 +1156,26 @@ abbrev StackClaim : Type := (List E → E) × E
 
 /-! ### `build_layout` (`layout.rs`) -/
 
+/-- A committed piece of a column (`Piece`, `layout.rs`): `2^placement.variableCount` of its rows,
+from row `base` on (a multiple of the piece's size), as a block of the stack. A column's rows
+outside its pieces are not committed: they are zero. -/
+structure Piece where
+  /-- Where the piece sits in the stack. -/
+  placement : Placement
+  /-- The row of the column the piece starts at. -/
+  base : ℕ
+  deriving Inhabited, DecidableEq
+
+/-- `Piece::above(point)` (`layout.rs`): the weight of the piece in the column's multilinear
+extension at `point`, the equality weight of the coordinates above the piece's own against where
+it starts, the bits of `base >> variables`. The extension is the sum over the pieces of this times
+the piece's own extension at the point's low coordinates, the rows outside every piece being
+zero. -/
+def Piece.above (piece : Piece) (point : List E) : E :=
+  eqEval (selectorPoint (piece.base >>> piece.placement.variableCount)
+      (point.length - piece.placement.variableCount))
+    (point.drop piece.placement.variableCount)
+
 /-- The layout the verifier derives from the bytecode and the announced sizes. -/
 structure Layout where
   /-- The memory's log-size, `κ`. -/
@@ -1164,24 +1190,31 @@ structure Layout where
   pull : List BusBlock
   /-- The count side's blocks. -/
   count : List BusBlock
-  /-- Every global column's placement; `none` for a `KECCAK` output lane. -/
-  placements : List (Option Placement)
+  /-- Where every global column sits, a piece at a time (`Layout::pieces`): one piece, but the
+  two of a `BLAKE3` column and of `q_flock` (`blake3Pieces`), and none for a column nothing
+  commits, a `KECCAK` output lane. -/
+  pieces : List (List Piece)
   /-- The stack's log-size: the committed columns stacked in one cube. -/
   stackLog : ℕ
   /-- The tables' log-heights, each the least `h` with `rows ≤ 2 ^ h`, at least its floor. -/
   tableLogHeights : List ℕ
+  /-- The tables' announced row counts (`table_rows`, which the Rust's `walk` holds beside the
+  layout, `lib.rs`): Flock's reduction takes `BLAKE3`'s (`flockPhase`). -/
+  tableRows : List ℕ
 
-/-- The placement of a committed column (`layout.placements[column]`), which the verifier reads
-of `MEMORY_0` and `QKECCAK`. -/
-def Layout.placement (layout : Layout) (column : ℕ) : Placement :=
-  (layout.placements.getD column none).getD default
-
-/-- `ColumnClaim::on_stack` (`bus.rs`): the claim as an equality weight on the
-stack; `none` for a column nothing commits (a `KECCAK` output lane), whose claim never reaches
-the stack. -/
+/-- `ColumnClaim::on_stack` (`bus.rs`): the claim as a weight on the stack; `none` for a column
+nothing commits (a `KECCAK` output lane), whose claim never reaches the stack. The column's
+extension at the point is the sum over its pieces of the piece's own extension, at the point's low
+coordinates, weighted by where the piece starts (`Piece.above`): one claim on the stack, an
+equality weight per piece. -/
 def ColumnClaim.onStack (c : ColumnClaim) (layout : Layout) : Option StackClaim :=
-  (layout.placements.getD c.column none).map fun placement ↦
-    (fun x ↦ eqEval (placement.stackPoint c.point layout.stackLog) x, c.value)
+  let pieces := layout.pieces.getD c.column []
+  if pieces.isEmpty then none
+  else
+    let terms : List (E × List E) := pieces.map fun piece ↦
+      (piece.above c.point,
+        piece.placement.stackPoint (c.point.take piece.placement.variableCount) layout.stackLog)
+    some (fun x ↦ sumE (terms.map fun term ↦ term.1 * eqEval term.2 x), c.value)
 
 /-- The bus blocks of every table, side by side: pushes, pulls, counts, each block at its
 table's log-height and row count (`layout.rs`). -/
@@ -1214,41 +1247,85 @@ def flockSlot (column : ℕ) : Option ℕ :=
 def keccakOutputColumns : List ℕ :=
   (List.range 25).map (globalColumnBases.getD opKeccak 0 + keccakOut + ·)
 
-/-- Every column's log-size, in global order: the framework's, `q_keccak`'s, `q_flock`'s, then
-each table's block (`column_kappas`, `layout.rs`). -/
-def columnKappas (logMemory logBytecode : ℕ) (tableLogHeights : List ℕ) : List ℕ :=
-  let qkeccakKappa := tableLogHeights.getD opKeccak 0 + qkeccakSlotBits
-  let qflockKappa := tableLogHeights.getD opBlake3 0 + qflockSlotBits
-  [logMemory, logMemory, logMemory, logBytecode, qkeccakKappa, qflockKappa] ++
-    tables.flatMap fun t ↦ List.replicate t.width (tableLogHeights.getD t.opcode 0)
+/-- `second_piece(column, columns)` (`layout.rs`): the block of the stack holding the second
+piece of `q_flock` or of a `BLAKE3` column, numbered after the `columns` columns: `q_flock`'s, then
+one per column of the table; `none` for every other column. -/
+def secondPiece (column columns : ℕ) : Option ℕ :=
+  let base := globalColumnBases.getD opBlake3 0
+  if column = qflock then some columns
+  else if base ≤ column ∧ column < base + blake3Columns.length then
+    some (columns + 1 + column - base)
+  else none
 
-/-- The placements of every column, and the stack's log-size (`layout.rs`): the
-committed columns (every column but those with a `q_keccak` slot, the `KECCAK` input lanes and
-the table's first fourteen committed columns, those with a `q_flock` slot, the `BLAKE3` value
-limbs, and the `KECCAK` output lanes) stacked by `stack_offsets`, a column with a slot at
-`q_keccak`'s or `q_flock`'s offset plus its slot's `2^κ` words, an output lane nowhere. -/
-def placementsOf (kappas : List ℕ) : List (Option Placement) × ℕ :=
-  let blockCols := (List.range kappas.length).filter fun c ↦
+/-- Every column's log-size, in global order: the framework's, `q_keccak`'s, `q_flock`'s, then
+each table's block; then the second pieces' (`secondPiece`): `q_flock`'s, and one per `BLAKE3`
+column (`column_kappas`, `layout.rs`). `blake3` is the two pieces' log-sizes (`blake3Pieces`):
+`q_flock`'s and a `BLAKE3` column's own entry is its first piece's. -/
+def columnKappas (logMemory logBytecode : ℕ) (tableLogHeights : List ℕ) (blake3 : ℕ × ℕ) :
+    List ℕ :=
+  let qkeccakKappa := tableLogHeights.getD opKeccak 0 + qkeccakSlotBits
+  let qflockKappa := blake3.1 + qflockSlotBits
+  [logMemory, logMemory, logMemory, logBytecode, qkeccakKappa, qflockKappa] ++
+    (tables.flatMap fun t ↦ List.replicate t.width
+      (if t.opcode = opBlake3 then blake3.1 else tableLogHeights.getD t.opcode 0)) ++
+    [blake3.2 + qflockSlotBits] ++ List.replicate blake3Columns.length blake3.2
+
+/-- `stacked_blocks(columns)` (`layout.rs`): the blocks of the stack. First the columns with a
+block of their own, out of `columns`: every column but those with a `q_keccak` slot (the `KECCAK`
+input lanes and the table's first fourteen committed columns), those with a `q_flock` slot (the
+`BLAKE3` value limbs), and the `KECCAK` output lanes. Then the second pieces (`secondPiece`) of
+those of them that have one, in the same order: `q_flock`'s, and the `BLAKE3` columns' that are
+no value limb. -/
+def stackedBlocks (columns : ℕ) : List ℕ :=
+  let first := (List.range columns).filter fun c ↦
     (keccakSlot c).isNone ∧ (flockSlot c).isNone ∧ c ∉ keccakOutputColumns
-  let (blockOffsets, totalLog) := stackOffsets (blockCols.map (kappas.getD · 0))
-  let offsetOf := fun c ↦ blockOffsets.getD (blockCols.idxOf c) 0
-  let placements := kappas.zipIdx.map fun (kappa, column) ↦
-    match keccakSlot column, flockSlot column with
-    | some slot, _ =>
-      some ({ variableCount := kappa, index := offsetOf qkeccak + slot * 2 ^ kappa } : Placement)
-    | none, some slot =>
-      some ({ variableCount := kappa, index := offsetOf qflock + slot * 2 ^ kappa } : Placement)
-    | none, none =>
-      if column ∈ keccakOutputColumns then none
-      else some { variableCount := kappa, index := offsetOf column }
-  (placements, max Whir.minLogStack totalLog)
+  first ++ first.filterMap fun c ↦ secondPiece c columns
+
+/-- The pieces of every column, and the stack's log-size (`stack` and `build_layout`,
+`layout.rs`), from the log-sizes `kappas` (`columnKappas`, the columns' then the second pieces')
+and the log-size `blake3First` of the `BLAKE3` table's first piece. The blocks (`stackedBlocks`)
+are stacked by `stack_offsets`, the stack floored at the PCS minimum. A column's first piece is at
+its own block, or at its slot's `2^κ` words of `q_keccak`'s or `q_flock`'s; a `KECCAK` output lane
+has no piece. `q_flock` and a `BLAKE3` column have a second piece, from row `2^blake3First` on: at
+the second block of the column, or of `q_flock` at the slot's words for a value limb, a slot of
+`q_flock` in each piece. The Rust `expect`s the second piece's own log-size, which `q_flock` and
+every `BLAKE3` column have (`secondPiece`). -/
+def piecesOf (kappas : List ℕ) (blake3First : ℕ) : List (List Piece) × ℕ :=
+  let columns := kappas.length - 1 - blake3Columns.length
+  let blocks := stackedBlocks columns
+  let (blockOffsets, totalLog) := stackOffsets (blocks.map (kappas.getD · 0))
+  let offsetOf := fun c ↦ blockOffsets.getD (blocks.idxOf c) 0
+  let pieces : List (List Piece) := (List.range columns).map fun column ↦
+    let carried : Option (ℕ × ℕ) :=
+      match keccakSlot column, flockSlot column with
+      | some slot, _ => some (qkeccak, slot)
+      | none, some slot => some (qflock, slot)
+      | none, none => if column ∈ blocks then some (column, 0) else none
+    match carried with
+    | none => []
+    | some (carrier, slot) =>
+      let kappa := kappas.getD column 0
+      let first : Piece :=
+        { placement := { variableCount := kappa, index := offsetOf carrier + slot * 2 ^ kappa },
+          base := 0 }
+      match secondPiece carrier columns, secondPiece column columns with
+      | some block, some own =>
+        let variables := kappas.getD own 0
+        let second : Piece :=
+          { placement :=
+              { variableCount := variables, index := offsetOf block + slot * 2 ^ variables },
+            base := 2 ^ blake3First }
+        [first, second]
+      | _, _ => [first]
+  (pieces, max Whir.minLogStack totalLog)
 
 /-- `build_layout(bytecode, log_memory, table_rows)` (`layout.rs`); `none` exactly where
 the Rust returns an error: a bytecode whose length is not a power of two (`log2_strict`) or whose
 log-length is outside `BUS_BITS ..= 30 + BUS_BITS`, and sizes outside the window. It is also `none`
 on row counts not one per table, which the verifier never passes (it reads `N_TABLES` of them). A
 table's log-height is the least `h` with `rows ≤ 2^h` (`log2Ceil`), and at least its floor
-(`tableLogFloors`). -/
+(`tableLogFloors`). The `BLAKE3` table's two pieces are read off its announced rows
+(`blake3Pieces`). -/
 def buildLayout (bytecode : List K) (logMemory : ℕ) (tableRows : List ℕ) : Option Layout :=
   match log2Strict bytecode.length with
   | none => none
@@ -1260,10 +1337,11 @@ def buildLayout (bytecode : List K) (logMemory : ℕ) (tableRows : List ℕ) : O
       let tableLogHeights := List.zipWith (fun rows floor ↦ max (log2Ceil rows) floor) tableRows
         tableLogFloors
       let (push, pull, count) := busBlocks tableLogHeights tableRows
-      let (placements, stackLog) :=
-        placementsOf (columnKappas logMemory logBytecode tableLogHeights)
-      some ⟨logMemory, logBytecode, bytecode, push, pull, count, placements, stackLog,
-        tableLogHeights⟩
+      let blake3 := blake3Pieces (tableRows.getD opBlake3 0) (tableLogHeights.getD opBlake3 0)
+      let (pieces, stackLog) :=
+        piecesOf (columnKappas logMemory logBytecode tableLogHeights blake3) blake3.1
+      some ⟨logMemory, logBytecode, bytecode, push, pull, count, pieces, stackLog,
+        tableLogHeights, tableRows⟩
     else none
 
 open LeanVM.Protocol.Compile
@@ -2386,15 +2464,22 @@ def flockMatrixTerm (claims : FlockClaims) : E :=
   flockBatchPair claims.alpha (multilinearEval (flockSkipBlocks kBits skipWeights leftValues high.size) chiIn)
     (multilinearEval (flockSkipBlocks kBits skipWeights rightValues high.size) chiIn)
 
-/-- `verify_flock_lincheck(zc, transcript)` (`flock.rs`): a grind for the batch's degree `3`, the
-batching challenge `α` over the two matrix identities, the `c` claim and the constant-position
-claim; `8` plain rounds of degree two binding the high column coordinates; the `64` slices; then
-the terminal identity, the matrix part plus the `c` term (`C = I`: `eq(χ_in, χ_in')` times the skip
-weights against the slices) plus the constant column's pin. -/
-def verifyFlockLincheck (zc : FlockZerocheck) : VerifierProgram FlockClaims := do
+/-- `verify_flock_lincheck(zc, instances, transcript)` (`flock.rs`): a grind for the batch's
+degree `3`, the batching challenge `α` over the two matrix identities, the `c` claim and the
+constant-position claim; `8` plain rounds of degree two binding the high column coordinates; the
+`64` slices; then the terminal identity, the matrix part plus the `c` term (`C = I`:
+`eq(χ_in, χ_in')` times the skip weights against the slices) plus the constant column's pin.
+
+The constant wire is `1` in the first `instances` instances and `0` in the rest, which are padding:
+its claim is the extension of `[t < instances]` at the zerocheck's instance coordinates,
+`1 + pad_instances` (`paddingWeight`). An instance whose constant wire is `1` is a compression; one
+whose constant wire is `0` states nothing, and no row of the table past the announced ones reads
+it. -/
+def verifyFlockLincheck (zc : FlockZerocheck) (instances : ℕ) : VerifierProgram FlockClaims := do
   VerifierProgram.grindProofOfWork (grindingBits 3)
   let alpha ← VerifierProgram.sampleChallenge
-  let claim := zc.vA + alpha * zc.vB + alpha ^ 2 * zc.vC + alpha ^ 3
+  let live := 1 + paddingWeight (zc.chi.drop flockNumLincheckRounds) instances
+  let claim := zc.vA + alpha * zc.vB + alpha ^ 2 * zc.vC + alpha ^ 3 * live
   let (roundChallenges, rLc) ← sumcheck claim 3 (List.replicate flockNumLincheckRounds none)
   let s ← VerifierProgram.readScalars kBits
   let unmatched : FlockClaims :=
@@ -2412,10 +2497,12 @@ def verifyFlockLincheck (zc : FlockZerocheck) : VerifierProgram FlockClaims := d
   VerifierProgram.require (terminal = rLc)
   return claims
 
-/-- `verify_flock(log_n, transcript)` (`flock.rs`): the zerocheck, then the lincheck. -/
-def verifyFlock (logN : ℕ) : VerifierProgram FlockClaims := do
+/-- `verify_flock(log_n, instances, transcript)` (`flock.rs`): the zerocheck, then the lincheck.
+`instances` of the `2^(log_n - 14)` are compressions, the first ones; the rest are padding, all
+zero. -/
+def verifyFlock (logN instances : ℕ) : VerifierProgram FlockClaims := do
   let zc ← verifyFlockZerocheck logN
-  verifyFlockLincheck zc
+  verifyFlockLincheck zc instances
 
 /-!
 ## Ring switching (`crates/verifier/src/ring_switch.rs`)
@@ -2483,7 +2570,7 @@ The program returns `true` where the Rust returns `Ok`; `Transcript::finish`, th
 proof is consumed, is `runProof`'s.
 
 **The seed.** The sponge starts at Keccak-f of `IV ‖ public_input ‖ 0^17`, `IV` the Keccak-256 hash
-of `TAG ‖ bytecode`, the tag `"leanvm-b3"` (this research build's: the `BLAKE3` table and Flock) naming the proof
+of `TAG ‖ bytecode`, the tag `"leanvm-b4"` (this research build's: the `BLAKE3` table in two pieces, and Flock) naming the proof
 system's version and the bytecode as its
 little-endian words. The seed's input has the capacity lanes zero, Keccak-256's initial state, and
 nothing separates its domain from a Keccak-256 block: in the random-permutation model the
@@ -2534,8 +2621,7 @@ def publicInputPhase (layout : Layout) (publicInput : Digest) : VerifierProgram
   let halves := digestHalves publicInput
   let publicLimbs := ([0, 1] : List (Fin 2)).map fun limb ↦
     multilinearEval [ofK (halves.1.limb limb), ofK (halves.2.limb limb)] [publicChallenge]
-  let publicPoint := publicChallenge ::
-    List.replicate ((layout.placement memory0).variableCount - 1) 0
+  let publicPoint := publicChallenge :: List.replicate (layout.logMemory - 1) 0
   return List.zipWith (fun column value ↦ ⟨column, publicPoint, value⟩)
     [memory0, memory1] publicLimbs
 
@@ -2551,24 +2637,38 @@ def keccakPhase (layout : Layout) (evaluations : List (List E × List E)) : Veri
 
 /-- Step 6b, `BLAKE3`'s validity (`lib.rs`, research build): Flock's zerocheck then lincheck over
 every instance of `q_flock`, `2^14` variables an instance and the `BLAKE3` table's height for the
-instances. Its `64` slices sit at the lincheck's point over `q_flock`'s words in instance-major
-order (word bits low); `q_flock` is committed slot-major, so the point's two halves trade places.
-The point and slices it leaves for ring switching. -/
+instances, the first `table_rows[OP_BLAKE3]` of them compressions and the rest padding. Its `64`
+slices sit at the lincheck's point over `q_flock`'s words in instance-major order (word bits low);
+`q_flock` is committed slot-major, so the point's two halves trade places. The point and slices it
+leaves for ring switching. -/
 def flockPhase (layout : Layout) : VerifierProgram (List E × List E) := do
   let flock ← verifyFlock (blake3R1csLogSize + layout.tableLogHeights.getD opBlake3 0)
+    (layout.tableRows.getD opBlake3 0)
   return (flock.point.drop qflockSlotBits ++ flock.point.take qflockSlotBits, flock.s)
 
-/-- Step 7's ring-switching claim on the stack for the region `region`: supported on that region,
-its weight carries the placement's selector (`lib.rs`). -/
-def ringSwitchClaim (layout : Layout) (region : ℕ) (target : E) (weight : List E → E) :
+/-- Step 7's ring-switching claim on the stack for the region `region`, of `slotBits` slot
+coordinates: supported on that region, its weight carries each piece's placement's selector
+(`lib.rs`). A region in pieces is its instances from the piece's base on, every slot of them:
+within a piece the slot's coordinates follow the instance's low ones, and the instance's high ones
+are the base's bits. So the claim is the sum over the region's pieces of the piece's selector times
+the ring-switched weight at the point of the stack point's low instance coordinates, the bits of
+the piece's base from there up to the region's instance coordinates (the first piece's, and one
+more for a second piece), then the slot coordinates. -/
+def ringSwitchClaim (layout : Layout) (region slotBits : ℕ) (target : E) (weight : List E → E) :
     StackClaim :=
-  let placement := layout.placement region
-  (fun x ↦ placement.eqAbove x * weight (x.take placement.variableCount), target)
+  let pieces := layout.pieces.getD region []
+  let instanceBits :=
+    (pieces.headD default).placement.variableCount - slotBits + pieces.length - 1
+  (fun x ↦ sumE (pieces.map fun piece ↦
+      let low := piece.placement.variableCount - slotBits
+      let above := selectorPoint (piece.base >>> low) (instanceBits - low)
+      piece.placement.eqAbove x * weight (x.take low ++ above ++ (x.drop low).take slotBits)),
+    target)
 
 /-- `verify_execution(bytecode, public_input, proof)` without its `finish` (`walk`,
 `lib.rs`), the fixed polynomial's claimed value checked by `bytecodeValue`. The stacked
 opening's claims are the ring-switched ones, `q_keccak`'s then `q_flock`'s, every column claim with
-a placement, then the stack commitment's out-of-domain claim. -/
+a piece, then the stack commitment's out-of-domain claim. -/
 def verifyExecution (bytecodeValue : List K → List E → E → VerifierProgram Unit)
     (bytecode : List K) (publicInput : Digest) : VerifierProgram Unit := do
   -- 1] memory log-size, table row counts, and the WHIR rate
@@ -2590,11 +2690,12 @@ def verifyExecution (bytecodeValue : List K → List E → E → VerifierProgram
   -- 6b] BLAKE3 validity, by Flock: the zerocheck then the lincheck over every instance of q_flock
   let (flockPoint, flockSlices) ← flockPhase layout
   -- 7] ring switching, one map for both regions, then one opening of the stack for every claim
-  -- with a placement
+  -- with a piece
   let rings ← ringSwitch [(keccakPoint, keccakSlices), (flockPoint, flockSlices)]
   verifyStackedOpening layout.stackLog logInverseRate
-    (List.zipWith (fun region (target, weight) ↦ ringSwitchClaim layout region target weight)
-        [qkeccak, qflock] rings ++
+    (List.zipWith (fun (region, slotBits) (target, weight) ↦
+          ringSwitchClaim layout region slotBits target weight)
+        [(qkeccak, qkeccakSlotBits), (qflock, qflockSlotBits)] rings ++
       claims.filterMap (·.onStack layout) ++ [ood])
 
 /-! ### The fixed polynomial's value -/
@@ -2642,7 +2743,7 @@ def deferringVerifierProgram (claim : BytecodeClaim) (bytecode : List K) (public
 
 /-- `TAG`, the proof system's version (`layout.rs`), as
 bytes. -/
-def versionTag : Bytes := "leanvm-b3".toUTF8.toList
+def versionTag : Bytes := "leanvm-b4".toUTF8.toList
 
 section Hash
 
