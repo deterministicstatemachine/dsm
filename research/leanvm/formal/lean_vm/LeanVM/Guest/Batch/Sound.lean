@@ -58,7 +58,8 @@ theorem batch_eq' (cs : List ChildClaims) (h : BatchingHints) :
         if (rsRun h.sumcheckMessages (claimB cs h) (spB cs h)).1.2 = h.finalBytecodeValue *
               batchedBytecodeWeight cs (lambdasB cs h)
                 (rsRun h.sumcheckMessages (claimB cs h) (spB cs h)).1.1 then
-          some ⟨(rsRun h.sumcheckMessages (claimB cs h) (spB cs h)).1.1, h.finalBytecodeValue⟩
+          matTail cs h (rsRun h.sumcheckMessages (claimB cs h) (spB cs h)).1.1
+            (rsRun h.sumcheckMessages (claimB cs h) (spB cs h)).2
         else none
       else none :=
   batch_eq cs h

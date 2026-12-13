@@ -163,6 +163,21 @@ after it, whose ground challenge is `λ`. -/
 def powB (cs : List ChildClaims) (h : BatchingHints) : UInt64 × Sponge :=
   powStep keccakF1600 (batchSponge cs) h.lambdaGrindNonce
 
+/-- Research build: the matrix batch on the sponge `sp` after the bytecode sumcheck, whose
+challenges are `r`: the proof of work on the hinted nonce, the challenge, the rounds, and the final
+check on the two hinted matrix values. -/
+def matTail (cs : List ChildClaims) (h : BatchingHints) (r : List E) (sp : Sponge) :
+    Option DeferredClaim :=
+  if powOk matrixLambdaGrindBits (powStep keccakF1600 sp h.matrixGrindNonce).1 then
+    let S := sq (powStep keccakF1600 sp h.matrixGrindNonce).2
+    let M := rsRun h.matrixMessages (matrixBatchedClaim cs S.1) S.2
+    let w := matrixBatchedWeights cs S.1 (M.1.1.take blake3R1csLogSize)
+      (M.1.1.drop blake3R1csLogSize)
+    if M.1.2 = h.finalMatrixValues.1 * w.1 + h.finalMatrixValues.2 * w.2 then
+      some ⟨⟨r, h.finalBytecodeValue⟩, ⟨M.1.1, h.finalMatrixValues.1, h.finalMatrixValues.2⟩⟩
+    else none
+  else none
+
 /-- **`Node.batch` on the sponge.** -/
 theorem batch_eq (cs : List ChildClaims) (h : BatchingHints) :
     batch cs h =
@@ -170,7 +185,7 @@ theorem batch_eq (cs : List ChildClaims) (h : BatchingHints) :
         let L := sqL cs.length (powB cs h).2
         let R := rsRun h.sumcheckMessages (batchedClaim cs L.1) L.2
         if R.1.2 = h.finalBytecodeValue * batchedBytecodeWeight cs L.1 R.1.1 then
-          some ⟨R.1.1, h.finalBytecodeValue⟩
+          matTail cs h R.1.1 R.2
         else none
       else none := by
   have hs : obsAll (obsAll ⟨batchSeed, [], none⟩ (childCountCells cs.length)) (cs.flatMap childCells) =
@@ -181,7 +196,9 @@ theorem batch_eq (cs : List ChildClaims) (h : BatchingHints) :
     show powStep keccakF1600 (batchSponge cs) h.lambdaGrindNonce = powB cs h from rfl, ite_run]
   by_cases hp : powOk batchLambdaGrindBits (powB cs h).1 = true
   · simp only [hp, ↓reduceIte, StateT.run_bind, sample_run, batchRounds_run _ _ (squeezeI_ground _ _),
-      id_bind, id_map, ite_run, StateT.run_pure, apply_ite Prod.fst]
+      id_bind, id_map, ite_run, StateT.run_pure, apply_ite Prod.fst, sqL, sq, matTail, grind_run]
+    have hpure : ∀ {α β : Type} (a : α) (s : β), (pure (a, s) : Id (α × β)).1 = a := fun _ _ ↦ rfl
+    simp only [hpure]
     rfl
   · simp only [hp, Bool.false_eq_true, ↓reduceIte, StateT.run_pure, id_map]
     rfl

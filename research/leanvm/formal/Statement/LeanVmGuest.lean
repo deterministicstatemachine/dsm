@@ -306,19 +306,33 @@ def ChildrenProven (bytecode : List K) (seed : Digest) (witness : NodeWitness) :
     verifyDeferred bytecode seed (statementDigest seed child.statement) child.freshClaim
       child.proof = true
 
-/-- **The deferred claim batches the children's**: without children, the bytecode at the zero
-point; with children, the batching program (`Batch.nodeBatchingProgram`), over Keccak-f[1600],
-accepts the stream of the children's claims (each child's public input, fresh claim and deferred
-claim) and the hints, with the statement's deferred claim as its outcome. Either way the deferred
-claim has the bytecode's shape: the zero point's, or the sumcheck's `log₂ |bytecode|` challenges. -/
+/-- **The deferred claims batch the children's**: without children, the bytecode at the zero
+point and (research build) the matrices at the zero point (`DeferredClaim::leaf`,
+`crates/aggregation/src/deferred.rs`; `main`'s leaf branch, `lean_ethereum.py`: their values the
+outer verifier's to check); with children, the batching program (`Batch.nodeBatchingProgram`), over
+Keccak-f[1600], accepts the stream of the children's claims (each child's public input, fresh
+claims and deferred claims) and the hints, with the statement's deferred claims as its outcome.
+A child's fresh Flock claim is the Flock claims of its verification (`deferredFlockClaims`, the
+deferring verifier's run on its proof) with the matrix part the node takes as advice
+(`Child.flockMatrix`), as the Rust's node builds it (`FreshFlockClaim::of(&summary.flock)`,
+`crates/aggregation/src/node.rs`); its carried matrix claim is its statement's. Either way the
+deferred claim has the bytecode's shape: the zero point's, or the sumcheck's `log₂ |bytecode|`
+challenges. -/
 def DeferredClaimBatched (bytecode : List K) (seed : Digest) (statement : NodeStatement)
     (witness : NodeWitness) : Prop :=
-  if witness.children = [] then statement.deferredClaim.HasZeroPoint bytecode
+  if witness.children = [] then
+    statement.deferredClaim.HasZeroPoint bytecode ∧
+      statement.matrixClaim.point = List.replicate (2 * blake3R1csLogSize) 0
   else
     let children : List ChildClaims := witness.children.map fun child ↦
-      ⟨statementDigest seed child.statement, child.freshClaim, child.statement.deferredClaim⟩
+      ⟨statementDigest seed child.statement, child.freshClaim,
+        FreshFlockClaim.ofFlockClaims
+          ((deferredFlockClaims bytecode seed (statementDigest seed child.statement)
+            child.freshClaim child.proof).getD default) child.flockMatrix,
+        child.statement.deferredClaim, child.statement.matrixClaim⟩
     Guest.Batch.runBatching (m := Id) keccakF1600
-      (Guest.Batch.nodeBatchingProgram (· = statement.deferredClaim) bytecode children)
+      (Guest.Batch.nodeBatchingProgram (· = ⟨statement.deferredClaim, statement.matrixClaim⟩)
+        bytecode children)
       ⟨Guest.Batch.batchingStream children witness.batchingHints, []⟩ = true
 
 end

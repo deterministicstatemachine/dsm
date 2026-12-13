@@ -415,14 +415,21 @@ theorem costs_roundsProg : ∀ (k : ℕ) (claim : E), Costs 0 (sumcheckRoundsPro
     exact Costs.seq (costs_roundsProg k _) (fun _ _ ↦ trivial) (by omega)
 
 /-- The batching after its children costs `5` for the proof of work, `4` for the challenge, `6`
-per round, and the final read. -/
+per round; research build: as much for the matrix batch's proof of work, challenge and rounds; and
+the three final reads. -/
 theorem costs_batchRest (bytecode : List K) (cs : List ChildClaims) :
-    CostLE 0 (batchingAfterChildren (DeferredBytecodeClaim.HoldsWithShape bytecode) bytecode cs)
-      (5 + 4 + 6 * Nat.log2 bytecode.length + 1) := by
+    CostLE 0 (batchingAfterChildren
+        (fun d ↦ DeferredBytecodeClaim.HoldsWithShape bytecode d.toBytecodeClaim) bytecode cs)
+      (5 + 4 + 6 * Nat.log2 bytecode.length + 5 + 4 + 6 * (2 * blake3R1csLogSize) + 3) := by
   unfold batchingAfterChildren
   refine Costs.seq (Costs.grindP _) (fun _ _ ↦ ?_) (by omega)
   refine Costs.seq Costs.sampleE (fun _ _ ↦ ?_) (by omega)
   refine Costs.seq (costs_roundsProg _ _) (fun _ _ ↦ ?_) (by omega)
+  refine Costs.seq (Costs.grindP _) (fun _ _ ↦ ?_) (by omega)
+  refine Costs.seq Costs.sampleE (fun _ _ ↦ ?_) (by omega)
+  refine Costs.seq (costs_roundsProg _ _) (fun _ _ ↦ ?_) (by omega)
+  refine Costs.seq Costs.readE (fun _ _ ↦ ?_) (by omega)
+  refine Costs.seq Costs.readE (fun _ _ ↦ ?_) (by omega)
   refine Costs.seq Costs.readE (fun _ _ ↦ ?_) (by omega)
   exact Costs.seq (costs_require _ _ (n := 0)) (fun _ _ ↦ trivial) (by omega)
 
@@ -432,7 +439,7 @@ theorem costs_batchAny (M : ℕ) (bytecode : List K) :
     CostLE 0 (boundedBatchingProgram M bytecode)
       (rateScalars + (M * (childWordCount (Nat.log2 bytecode.length) +
         zerosToWholeRate (childWordCount (Nat.log2 bytecode.length))) + 5 + 4 + 6 * Nat.log2 bytecode.length +
-          1)) :=
+          5 + 4 + 6 * (2 * blake3R1csLogSize) + 3)) :=
   Costs.bind (costs_readCount M) fun n hn ↦
     (Costs.bind (costs_readChildren _ n) fun cs _ ↦ costs_batchRest bytecode cs).mono
       (by nlinarith) fun _ h ↦ h

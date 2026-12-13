@@ -2827,6 +2827,32 @@ def verifyDeferred (bytecode : List K) (iv publicInput : Digest) (claim : Byteco
     (proof : Proof) : Bool :=
   Id.run (verifyDeferredWith (m := Id) keccakF1600 bytecode iv publicInput claim proof)
 
+/-- Research build: the deferring verifier's steps up to Flock's (`verifyExecution`'s steps 1 to
+6b, the same calls in the same order), returning the claims Flock's reduction leaves
+(`FlockClaims`, `verify_flock`). What a node reads of a child's verification for the child's
+fresh Flock claim (`FreshFlockClaim::of(&summary.flock)`, `crates/aggregation/src/node.rs`; the
+guest program's `verify_sub`, whose `defer_out` carries them, `lean_ethereum.py`). -/
+def deferredFlockProgram (claim : BytecodeClaim) (bytecode : List K) (publicInput : Digest) :
+    VerifierProgram FlockClaims := do
+  let (layout, logInverseRate) ← readAnnouncedSizes bytecode
+  commitStack layout.stackLog logInverseRate
+  let _ ← readOod layout.stackLog
+  let bus ← verifyBusBalance (claimedBytecodeValue claim) layout
+  let evaluations ← tablePhase layout bus
+  let _ ← publicInputPhase layout publicInput
+  let _ ← keccakPhase layout evaluations
+  verifyFlock (blake3R1csLogSize + layout.tableLogHeights.getD opBlake3 0)
+    (layout.tableRows.getD opBlake3 0)
+
+/-- Research build: the claims Flock's reduction leaves in the deployed deferring verifier's run on
+`proof` (`deferredFlockProgram` on the proof's first part, from `verifyDeferred`'s seed); `none`
+where that part rejects, as the whole run then does. -/
+def deferredFlockClaims (bytecode : List K) (iv publicInput : Digest) (claim : BytecodeClaim)
+    (proof : Proof) : Option FlockClaims :=
+  (Id.run (Compile.run (m := Id) keccakF1600 (deferredFlockProgram claim bytecode publicInput)
+    ⟨⟨keccakF1600 (seedInput iv publicInput), [], none⟩, proof.stream, proof.openings, []⟩)).map
+    (·.1)
+
 end LeanVM.Protocol.Verifier
 
 /-! ## The sizes a proof announces

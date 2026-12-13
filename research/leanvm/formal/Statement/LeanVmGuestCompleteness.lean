@@ -165,25 +165,58 @@ querying `π` and `π⁻¹`; the batching has no statement of its own. -/
 namespace Batch
 
 /-- A child has the bytecode's shapes: its proof's claim and its statement's are at points of
-`log₂` of the bytecode's length. -/
+`log₂` of the bytecode's length; research build: its fresh Flock claim and its carried matrix
+claim have the Rust's shapes, `flockNumLincheckRounds` coordinates `zchi`, as many round
+challenges, `kBits` slices (`FLOCK_FRESH`), and a point of `2 · blake3R1csLogSize` coordinates
+(`MATRIX_VARS`, `crates/aggregation/src/deferred.rs`). -/
 def ChildHasBytecodeShape (bytecode : List K) (child : ChildClaims) : Prop :=
   child.freshClaim.bytecodePoint.length = Nat.log2 bytecode.length ∧
-    child.carriedClaim.HasBytecodeShape bytecode
+    child.carriedClaim.HasBytecodeShape bytecode ∧
+    child.freshFlock.zchi.length = flockNumLincheckRounds ∧
+    child.freshFlock.rs.length = flockNumLincheckRounds ∧ child.freshFlock.s.length = kBits ∧
+    child.carriedMatrix.point.length = 2 * blake3R1csLogSize
+
+/-- Research build: the cells of a fresh Flock claim, `FLOCK_FRESH`
+(`crates/aggregation/src/deferred.rs`): the matrix part, `α`, `z_skip`, the `zchi`, the round
+challenges, the slices. -/
+def freshFlockCellCount : ℕ := 3 + 2 * flockNumLincheckRounds + kBits
+
+/-- Research build: the cells of a deferred matrix claim: its point, `MATRIX_VARS` coordinates,
+then `A0`'s and `B0`'s values. -/
+def matrixClaimCellCount : ℕ := 2 * blake3R1csLogSize + 2
 
 /-- The words of a child at `bytecodeVariableCount` bytecode coordinates: its public input's two,
-its proof's claim, its statement's claim. -/
+its proof's claims (the bytecode's, then Flock's), its statement's claims (the bytecode's, then the
+matrices'). -/
 def childWordCount (bytecodeVariableCount : ℕ) : ℕ :=
-  2 + (bytecodeVariableCount + 1) + (bytecodeVariableCount + 1)
+  2 + (bytecodeVariableCount + 1) + freshFlockCellCount + (bytecodeVariableCount + 1) +
+    matrixClaimCellCount
+
+/-- Research build: a fresh Flock claim read off its cells (`FreshFlockClaim.cells`). -/
+def parseFreshFlock (cells : List E) : FreshFlockClaim :=
+  let rest := cells.drop 3
+  ⟨cells.getD 0 0, cells.getD 1 0, cells.getD 2 0, rest.take flockNumLincheckRounds,
+    (rest.drop flockNumLincheckRounds).take flockNumLincheckRounds,
+    (rest.drop (2 * flockNumLincheckRounds)).take kBits⟩
+
+/-- Research build: a deferred matrix claim read off its cells (`DeferredMatrixClaim.cells`). -/
+def parseMatrixClaim (cells : List E) : DeferredMatrixClaim :=
+  ⟨cells.take (2 * blake3R1csLogSize), cells.getD (2 * blake3R1csLogSize) 0,
+    cells.getD (2 * blake3R1csLogSize + 1) 0⟩
 
 /-- A child read off its words (`ChildClaims.words`); `none` where the public input does not
 decode. -/
 def parseChild (bytecodeVariableCount : ℕ) (words : List E) : Option ChildClaims := do
   let publicInput ← digestFromHalves (words.getD 0 0, words.getD 1 0)
   let claimWords := words.drop 2
-  let carriedWords := claimWords.drop (bytecodeVariableCount + 1)
+  let flockWords := claimWords.drop (bytecodeVariableCount + 1)
+  let carriedWords := flockWords.drop freshFlockCellCount
+  let matrixWords := carriedWords.drop (bytecodeVariableCount + 1)
   return ⟨publicInput,
     ⟨claimWords.take bytecodeVariableCount, claimWords.getD bytecodeVariableCount 0⟩,
-    ⟨carriedWords.take bytecodeVariableCount, carriedWords.getD bytecodeVariableCount 0⟩⟩
+    parseFreshFlock (flockWords.take freshFlockCellCount),
+    ⟨carriedWords.take bytecodeVariableCount, carriedWords.getD bytecodeVariableCount 0⟩,
+    parseMatrixClaim (matrixWords.take matrixClaimCellCount)⟩
 
 /-- Read a child: its words, then the zeros to a whole rate. -/
 def readChild (bytecodeVariableCount : ℕ) : VerifierProgram ChildClaims := do
@@ -201,7 +234,7 @@ def readChildren (bytecodeVariableCount : ℕ) : (childCount : ℕ) → Verifier
     return child :: children
 
 /-- **The batching of `childCount` children read off the stream.** -/
-noncomputable def batchingProgram (deferredClaimCheck : DeferredBytecodeClaim → Prop) (bytecode : List K)
+noncomputable def batchingProgram (deferredClaimCheck : DeferredClaim → Prop) (bytecode : List K)
     (childCount : ℕ) : VerifierProgram Bool := do
   let children ← readChildren (Nat.log2 bytecode.length) childCount
   batchingAfterChildren deferredClaimCheck bytecode children
@@ -218,12 +251,15 @@ noncomputable def readChildCount (childCountBound : ℕ) : VerifierProgram ℕ :
   liftOption (childCountOfGeneratorPower childCountBound (words.getD 0 0))
 
 /-- **The batching as a verifier program**, of fewer than `childCountBound` children: the count,
-then the batching of that many, its deferred claim true of `bytecode`, shape and length included
-(`DeferredBytecodeClaim.HoldsWithShape`). -/
+then the batching of that many, its deferred claim on the bytecode true of `bytecode`, shape and
+length included (`DeferredBytecodeClaim.HoldsWithShape`); its matrix claim, whose truth is not
+stated here, as it comes. -/
 noncomputable def boundedBatchingProgram (childCountBound : ℕ) (bytecode : List K) :
     VerifierProgram Bool := do
   let childCount ← readChildCount childCountBound
-  batchingProgram (DeferredBytecodeClaim.HoldsWithShape bytecode) bytecode childCount
+  batchingProgram
+    (fun deferred ↦ DeferredBytecodeClaim.HoldsWithShape bytecode deferred.toBytecodeClaim)
+    bytecode childCount
 
 /-- The proof's stream begins with the count's cells and those of fewer than `childCountBound`
 children of the bytecode's shapes, one of whose claims is false: its proof's claim's value
@@ -239,11 +275,12 @@ def SomeChildClaimFalse (bytecode : List K) (childCountBound : ℕ) (proof : Pro
 
 /-- **The batching program's query bound** on child counts below `childCountBound`: the seed's two
 queries, then a quarter of the program's cost (the count, the children's cells, the proof of work
-and the challenge, the sumcheck's rounds and the final value). -/
+and the challenge, the sumcheck's rounds; research build: the matrix batch's proof of work,
+challenge and rounds; and the three final values). -/
 def batchingQueryBound (bytecode : List K) (childCountBound : ℕ) : ℕ :=
   2 + (rateScalars + (childCountBound * (childWordCount (Nat.log2 bytecode.length) +
     zerosToWholeRate (childWordCount (Nat.log2 bytecode.length))) + 5 + 4 + 6 * Nat.log2
-      bytecode.length + 1)) / 4
+      bytecode.length + 5 + 4 + 6 * (2 * blake3R1csLogSize) + 3)) / 4
 
 open OracleComp OracleSpec in
 /-- **The batching in the random-permutation model.** For a bytecode of power-of-two length and

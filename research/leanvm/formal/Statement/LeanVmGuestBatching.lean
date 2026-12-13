@@ -53,6 +53,57 @@ structure DeferredMatrixClaim where
 def DeferredMatrixClaim.cells (claim : DeferredMatrixClaim) : List E :=
   claim.point ++ [claim.a, claim.b]
 
+/-- Research build: everything a node defers, the bytecode claim and the matrix claim
+(`DeferredClaim`, `crates/aggregation/src/deferred.rs`). -/
+structure DeferredClaim extends DeferredBytecodeClaim where
+  /-- The claim on Flock's matrices. -/
+  matrix : DeferredMatrixClaim
+
+/-- Research build: the claim on Flock's `A0`, `B0` a child's verification raises
+(`FreshFlockClaim`, `crates/aggregation/src/deferred.rs`): its lincheck's matrix part
+`Σ_(r, c) (A0 + α B0)[r][c] U(r) W(c)`, that `α`, the skip coordinate, the zerocheck's first
+`flockNumLincheckRounds` coordinates, the lincheck's round challenges, and the `64` slices. The
+guest program takes the matrix part as advice (`flock_matrix`) and defers it. -/
+structure FreshFlockClaim where
+  /-- The lincheck's matrix part. -/
+  matrix : E
+  /-- The lincheck's batching challenge `α`. -/
+  alpha : E
+  /-- The skip coordinate `z_skip`. -/
+  zSkip : E
+  /-- The zerocheck's first `flockNumLincheckRounds` coordinates. -/
+  zchi : List E
+  /-- The lincheck's round challenges, in round order. -/
+  rs : List E
+  /-- The `64` slices. -/
+  s : List E
+
+/-- The cells of a fresh Flock claim, in the guest program's `defer_out` order after the
+bytecode's (`FreshFlockClaim::cells`). -/
+def FreshFlockClaim.cells (claim : FreshFlockClaim) : List E :=
+  [claim.matrix, claim.alpha, claim.zSkip] ++ claim.zchi ++ claim.rs ++ claim.s
+
+/-- The fresh Flock claim of a verification's Flock claims, with the matrix part `matrix`
+(`FreshFlockClaim::of`). -/
+def FreshFlockClaim.ofFlockClaims (claims : FlockClaims) (matrix : E) : FreshFlockClaim :=
+  ⟨matrix, claims.alpha, claims.zSkip, claims.chi.take flockNumLincheckRounds,
+    claims.roundChallenges, claims.s⟩
+
+/-- The row weights `U` of a fresh Flock claim's bilinear form, `2^blake3R1csLogSize` of them:
+the skip coordinate's Lagrange weights on `PHI[:2^flockKSkip]` in the low index bits, times `eq`
+at `zchi` above (`FreshFlockClaim::weights`' `build_quirky_eq_table(z_skip, zchi, FLOCK_K_SKIP)`,
+an outer product, the skip index low). -/
+def FreshFlockClaim.rowWeights (claim : FreshFlockClaim) : List E :=
+  (eqKernel claim.zchi).flatMap fun high ↦
+    (flockLagrangeWeights (2 ^ flockKSkip) claim.zSkip).map (· * high)
+
+/-- The column weights `W` of a fresh Flock claim's bilinear form: column `col`'s slice
+`s[col mod 64]` times, for each round challenge `rs_j`, `rs_j` or `1 + rs_j` by the column's bit
+`blake3R1csLogSize - 1 - j` (`FreshFlockClaim::weights`; the rounds bind the column's bits top
+down, so `eq` at the reversed challenges above the slice's bits, `flockSliceColumns`). -/
+def FreshFlockClaim.columnWeights (claim : FreshFlockClaim) : List E :=
+  (flockSliceColumns kBits claim.s.toArray (eqKernel claim.rs.reverse).toArray).toList
+
 /-! ## The batching program
 
 The batching of the children's deferred claims (`aggregate_claims`, `lean_ethereum.py`;
@@ -64,21 +115,29 @@ work of `batchLambdaGrindBits` bits and one challenge, whose powers are the lamb
 batched weight and the deferred claim meets a check (`batchingAfterChildren`); run from the batching
 transcript's seed (`runBatching`). -/
 
-/-- What a node knows of one child: the child's public input, the claim its proof makes
-(`freshClaim`), and the claim its statement defers (`carriedClaim`). -/
+/-- What a node knows of one child: the child's public input, the claims its proof makes (on the
+bytecode, `freshClaim`, and research build: on Flock's matrices, `freshFlock`), and the claims its
+statement defers (`carriedClaim`, and research build: `carriedMatrix`). -/
 structure ChildClaims where
   /-- The child's public input. -/
   publicInput : Digest
   /-- The claim the child's proof makes. -/
   freshClaim : BytecodeClaim
+  /-- Research build: the claim on Flock's matrices the child's verification raises. -/
+  freshFlock : FreshFlockClaim
   /-- The claim the child's statement defers. -/
   carriedClaim : DeferredBytecodeClaim
+  /-- Research build: the claim on Flock's matrices the child's statement defers. -/
+  carriedMatrix : DeferredMatrixClaim
 
-/-- The words the batching absorbs of a child: its public input's two cells, its proof's claim,
-the claim its statement defers (`AGG_CHILD_WORDS`, `lean_ethereum.py`). -/
+/-- The words the batching absorbs of a child: its public input's two cells, its proof's claims
+(the bytecode's, then Flock's), the claims its statement defers (the bytecode's, then the
+matrices') (`AGG_CHILD_WORDS`, `lean_ethereum.py`; `aggregate_deferred_claims`'s `words`,
+`crates/aggregation/src/deferred.rs`). -/
 def ChildClaims.words (child : ChildClaims) : List E :=
   [(digestHalves child.publicInput).1, (digestHalves child.publicInput).2] ++
-    DeferredBytecodeClaim.cells child.freshClaim ++ child.carriedClaim.cells
+    DeferredBytecodeClaim.cells child.freshClaim ++ child.freshFlock.cells ++
+    child.carriedClaim.cells ++ child.carriedMatrix.cells
 
 /-- The prover's part of a batching: the nonce of the proof of work before the challenge, the
 sumcheck's rounds and the bytecode's value at its end (`bc_sumcheck_msgs`, `bc_star_hint`). -/
@@ -168,6 +227,31 @@ def batchedBytecodeWeight (children : List ChildClaims) (lambdas : List (E × E)
     l.1 * eqEval child.freshClaim.bytecodePoint point +
       l.2 * eqEval child.carriedClaim.bytecodePoint point) children lambdas)
 
+/-- Research build: the matrix batch's batched claim at the challenge `λ`: child `t`'s fresh
+claim weighted `λ^(3t)`, its carried `A0` and `B0` values `λ^(3t+1)` and `λ^(3t+2)`
+(`matrix_batch`, `crates/aggregation/src/deferred.rs`). -/
+def matrixBatchedClaim (children : List ChildClaims) (challenge : E) : E :=
+  sumE (children.zipIdx.map fun (child, t) ↦
+    challenge ^ (3 * t) * (child.freshFlock.matrix +
+      challenge * (child.carriedMatrix.a + challenge * child.carriedMatrix.b)))
+
+/-- Research build: the matrix batch's weights at the point `(rowPoint, columnPoint)`, `A0`'s then
+`B0`'s: child `t`'s fresh claim's `U(rowPoint)·W(columnPoint)` with coefficients `λ^(3t)` and
+`λ^(3t)·α`, its carried claim's `eq` at its point with `λ^(3t+1)` and `λ^(3t+2)` (`matrix_batch`'s
+terminal, `wa[0]` and `wb[0]`: each claim's row weights folded at the row challenges times its
+column weights folded at the column challenges). -/
+def matrixBatchedWeights (children : List ChildClaims) (challenge : E)
+    (rowPoint columnPoint : List E) : E × E :=
+  let terms := children.zipIdx.map fun (child, t) ↦
+    let power := challenge ^ (3 * t)
+    let fresh := multilinearEval child.freshFlock.rowWeights rowPoint *
+      multilinearEval child.freshFlock.columnWeights columnPoint
+    let carried := eqEval (child.carriedMatrix.point.take blake3R1csLogSize) rowPoint *
+      eqEval (child.carriedMatrix.point.drop blake3R1csLogSize) columnPoint
+    (power * fresh + power * challenge * carried,
+      power * child.freshFlock.alpha * fresh + power * challenge * challenge * carried)
+  (sumE (terms.map (·.1)), sumE (terms.map (·.2)))
+
 /-- **The round polynomial** from the claim before the round and its message `(g(1), g(∞))`:
 `g(0) = claim + g(1)`, and `g(x) = (g(∞)·x + g(0) + g(1) + g(∞))·x + g(0)`, the degree-2 round
 polynomial whose `g(0)` the claim fixes. -/
@@ -190,18 +274,36 @@ def sumcheckRoundsProgram : (claim : E) → (roundCount : ℕ) → VerifierProgr
 
 open Classical in
 /-- **The batching after its children**: a proof of work, one challenge and the lambdas of its powers, the
-sumcheck's `log₂ |bytecode|` rounds, the final value (`bc_star_hint`, read after the last
-challenge: no challenge follows), the final check, and `deferredClaimCheck` of the deferred
-claim. -/
-noncomputable def batchingAfterChildren (deferredClaimCheck : DeferredBytecodeClaim → Prop)
+sumcheck's `log₂ |bytecode|` rounds; research build: then the matrix batch (`matrix_batch`,
+`crates/aggregation/src/deferred.rs`), a proof of work of `matrixLambdaGrindBits` bits, one
+challenge `λ_m`, and the sumcheck's `2 · blake3R1csLogSize` rounds, rows first. Then the final
+values, the bytecode's (`bc_star_hint`) and `A0`'s and `B0`'s (`mat_stars_hint`), the two final
+checks, and `deferredClaimCheck` of the deferred claims.
+
+The Rust and the guest program absorb none of the final values: `bc_star_hint` is a hint read
+before the matrix batch, but not observed, so the matrix batch's proof of work and challenges do not
+depend on it. The verifier's language absorbs every scalar it reads; reading the three values after
+the matrix sumcheck's last challenge, where no challenge follows, makes their absorption change
+nothing the run samples, so the challenges are the Rust's, and the checks, which read nothing, are
+the same where they sit. -/
+noncomputable def batchingAfterChildren (deferredClaimCheck : DeferredClaim → Prop)
     (bytecode : List K) (children : List ChildClaims) : VerifierProgram Bool := do
   VerifierProgram.grindProofOfWork batchLambdaGrindBits
   let challenge ← VerifierProgram.sampleChallenge
   let lambdas := lambdaPowers challenge children.length
   let rounds ← sumcheckRoundsProgram (batchedClaim children lambdas) (Nat.log2 bytecode.length)
+  VerifierProgram.grindProofOfWork matrixLambdaGrindBits
+  let matrixChallenge ← VerifierProgram.sampleChallenge
+  let matrixRounds ← sumcheckRoundsProgram (matrixBatchedClaim children matrixChallenge)
+    (2 * blake3R1csLogSize)
   let finalValue ← VerifierProgram.readScalar
+  let finalA ← VerifierProgram.readScalar
+  let finalB ← VerifierProgram.readScalar
+  let weights := matrixBatchedWeights children matrixChallenge
+    (matrixRounds.1.take blake3R1csLogSize) (matrixRounds.1.drop blake3R1csLogSize)
   VerifierProgram.require (rounds.2 = finalValue * batchedBytecodeWeight children lambdas rounds.1 ∧
-    deferredClaimCheck ⟨rounds.1, finalValue⟩)
+    matrixRounds.2 = finalA * weights.1 + finalB * weights.2 ∧
+    deferredClaimCheck ⟨⟨rounds.1, finalValue⟩, ⟨matrixRounds.1, finalA, finalB⟩⟩)
   return true
 
 /-- The count's cells: the generator's power, padded to a whole rate. -/
@@ -217,7 +319,7 @@ def cellsBeforeChallenge (children : List ChildClaims) : List E :=
 /-- **The batching of a node's children** (`aggregate_claims`): what it absorbs before its first
 challenge (`cellsBeforeChallenge`, the count's cells and the children's), read as they are, then the
 batching after them, its deferred claim meeting `deferredClaimCheck`. -/
-noncomputable def nodeBatchingProgram (deferredClaimCheck : DeferredBytecodeClaim → Prop)
+noncomputable def nodeBatchingProgram (deferredClaimCheck : DeferredClaim → Prop)
     (bytecode : List K) (children : List ChildClaims) : VerifierProgram Bool := do
   let cells ← VerifierProgram.readScalars (cellsBeforeChallenge children).length
   VerifierProgram.require (cells = cellsBeforeChallenge children)
@@ -233,10 +335,14 @@ noncomputable def runBatching {m : Type → Type} [Monad m] (π : KeccakState �
 
 /-- The stream of a node's batching: the count's and the children's cells, the proof of work's
 nonce, if it grinds (`lambdaGrindNonceCells`), the sumcheck's messages `(g(1), g(∞))`
-(`sumcheckRoundCells`), the final value. -/
+(`sumcheckRoundCells`); research build: the matrix batch's nonce, if it grinds
+(`matrixGrindNonceCells`), and its sumcheck's messages; then the final values, the bytecode's,
+`A0`'s and `B0`'s (`batchingAfterChildren` reads them last). -/
 def batchingStream (children : List ChildClaims) (hints : BatchingHints) : List E :=
   cellsBeforeChallenge children ++ lambdaGrindNonceCells hints ++
-    hints.sumcheckMessages.flatMap sumcheckRoundCells ++ [hints.finalBytecodeValue]
+    hints.sumcheckMessages.flatMap sumcheckRoundCells ++ matrixGrindNonceCells hints ++
+    hints.matrixMessages.flatMap sumcheckRoundCells ++
+    [hints.finalBytecodeValue, hints.finalMatrixValues.1, hints.finalMatrixValues.2]
 
 end LeanVM.Guest.Batch
 

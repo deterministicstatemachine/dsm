@@ -510,11 +510,12 @@ $\sigma = iv_G$.
 
 \paragraph{A witness} $w$ (\lean{NodeWitness}) consists of
 \begin{itemize}
-\item a list of \emph{children}, each a statement $s_i$, a proof $p_i$, and a \emph{fresh} claim
-$f_i = (\zeta_i, v_i)$ on the bytecode, the evaluation the child's proof leaves to be checked;
+\item a list of \emph{children}, each a statement $s_i$, a proof $p_i$, a \emph{fresh} claim
+$f_i = (\zeta_i, v_i)$ on the bytecode, the evaluation the child's proof leaves to be checked, and
+(research build) the matrix part of its Flock lincheck, which the node takes as advice and defers;
 \item the \emph{raw signatures}, leanXMSS and leanSPHINCS, each with the claim it signs;
 \item optionally, one LeanDA matrix the node checks directly, with the DA claim it opens;
-\item the \emph{batching hints}: a proof of work's nonce, the round messages of one sumcheck, and a final value.
+\item the \emph{batching hints}: a proof of work's nonce, the round messages of one sumcheck, and a final value; in the research build also the matrix batch's nonce, its sumcheck's round messages, and two final values.
 \end{itemize}
 
 \subsection{What one node establishes}
@@ -536,15 +537,29 @@ reaches, it does not evaluate $\widehat{B}$ there but requires that point and va
 $f_i$ (\lean{claimedBytecodeValue}). It runs on the real Keccak-256 and Keccak-f[1600], the ones the guest program
 computes.
 \item The deferred claim batches the children's (\lean{DeferredClaimBatched}). With no children, its
-point is all-zero (its value is left to the outer verifier); otherwise $\mathrm{batch}\big(
-(\mathrm{dig}_\sigma(s_i), f_i, c_i)_i, \text{hints}\big) = c$ (\lean{nodeBatchingProgram} run by
-\lean{runBatching}; \lean{batch} in \lean{lean_vm}), with $c_i$ the deferred claim of $s_i$. The
+point is all-zero (its value is left to the outer verifier), and so is the deferred matrix claim's;
+otherwise $\mathrm{batch}\big(
+(\mathrm{dig}_\sigma(s_i), f_i, \phi_i, c_i, m_i)_i, \text{hints}\big) = (c, m)$ (\lean{nodeBatchingProgram} run by
+\lean{runBatching}; \lean{batch} in \lean{lean_vm}), with $c_i$ and $m_i$ the deferred claims of
+$s_i$ and, in the research build, $\phi_i$ the child's fresh Flock claim (\lean{FreshFlockClaim}):
+the claims Flock's reduction leaves in the deferring verifier's run on $p_i$
+(\lean{deferredFlockClaims}) with the advice as its matrix part. The
 batching is a Fiat-Shamir transcript on Keccak-f[1600], seeded from the hash of the label
 \texttt{leanvm/recursion-aggregation/v1}: it absorbs the number of children, then each child's
 digest and two claims; checks a proof of work of \lean{batchLambdaGrindBits} bits, $\mathrm{grinding\_bits}(2 \cdot 16 - 1) = 2$ for at most \lean{maxRecursions} $= 16$ children (the hints carry its nonce only when it is of nonzero bits, \lean{lambdaGrindNonceCells}), and squeezes one challenge $\lambda \in \mathbb{E}$, whose powers batch the
 claims (\lean{lambdaPowers}); and runs one degree-$2$ sumcheck, whose rounds grind $\mathrm{grinding\_bits}(2) = 0$ bits and so send no nonce (\lean{sumcheckRoundCells}), reducing
 $\sum_i (\lambda^{2i} v_i + \lambda^{2i+1} v'_i)$, with $v_i$
 the value of $f_i$ and $v'_i$ that of $c_i$, to one claim on $\widehat{B}$ at a new point.
+In the research build the matrix batch follows (\texttt{matrix\_batch},
+\texttt{crates/aggregation/src/deferred.rs}): a proof of work of \lean{matrixLambdaGrindBits} bits,
+$\mathrm{grinding\_bits}(3 \cdot 16 - 1) = 3$, one challenge $\lambda_m$, and one degree-$2$
+sumcheck over the $2 \cdot 14$ variables of Flock's matrices $A_0, B_0$, rows first, reducing
+$\sum_i \lambda_m^{3i}(\phi_i.\mathrm{matrix} + \lambda_m a_i + \lambda_m^2 b_i)$, with $(a_i, b_i)$
+the values of $m_i$, to $A_0$'s and $B_0$'s values $a, b$ at one point, against each claim's weights
+there (\lean{matrixBatchedWeights}: a fresh claim's $U(r_{\mathrm{row}})W(r_{\mathrm{col}})$, with
+coefficients $1$ and its $\alpha$, a carried one's $\mathrm{eq}$). The final values are hints the
+Rust and $G$ do not absorb; the program reads them after the last challenge, where their absorption
+changes nothing it samples.
 Either way $s$'s deferred claim has the bytecode's shape: its point has $23$ coordinates
 (\lean{DeferredBytecodeClaim.HasBytecodeShape}), the zero point's or the sumcheck's challenges.
 \end{enumerate}
@@ -686,8 +701,8 @@ unfolds to.
 
 \paragraph{The batching on its own} (\lean{BatchingSound}). The batching of \lean{NodeRelation}'s fourth
 condition is also proved sound as a verifier in its own right, in the RPM: Keccak-256 is the sponge
-over $\pi$, Keccak-f is $\pi$, and it accepts when the sumcheck closes and the claim it outputs
-holds of $\widehat{B}$ (\lean{runBatching} of \lean{boundedBatchingProgram}). Fix a bytecode $B$ of power-of-two
+over $\pi$, Keccak-f is $\pi$, and it accepts when its sumchecks close (in the research build the
+matrix batch's too) and the bytecode claim it outputs holds of $\widehat{B}$ (\lean{runBatching} of \lean{boundedBatchingProgram}). Fix a bytecode $B$ of power-of-two
 length and $M \le 2^{64}-1$. An adversary making $Q_A$ queries to $\pi$ and $\pi^{-1}$ outputs a
 proof. The probability that the batching accepts it while its proof stream begins with fewer than
 $M$ children of the bytecode's shape, one of whose claims (fresh or carried) is false
@@ -697,7 +712,7 @@ $M$ children of the bytecode's shape, one of whose claims (fresh or carried) is 
 \quad\text{for } Q_A \le 2^{128},\ Q_V \le 2^{96},
 \]
 where $Q_V$ (\lean{batchingQueryBound}) is the batching's own query bound for $M$ children (about
-$2^{68}$ for $G$'s bytecode at $M = 2^{64}-1$; \lean{batch_sound_holds}, \lean{lean_vm}). The factor $\max(2M-3, 8)\cdot 2^{-130}$ bounds each query's chance at a challenge. A sumcheck round's challenge is bad at at most $2$ values, $2/|E| = 8\cdot 2^{-130}$. The single challenge $\lambda$ weighs the gaps (claimed minus true value) of the $2n$ claims of $n < M$ children by its powers: they form a polynomial in $\lambda$ of degree at most $2n-1 \le 2M-3$, nonzero when a claim is false, which vanishes at at most $2M-3$ values; and a query reaches $\lambda$ only by passing the proof of work of $2$ bits before it (\lean{batchLambdaGrindBits}), with probability $2^{-2}$. For $G$'s $16$ children, $M = 17$: $31\cdot 2^{-130} \approx 2^{-125.05}$ per query.
+$2^{69.4}$ for $G$'s bytecode at $M = 2^{64}-1$, a child being $163$ words in the research build; \lean{batch_sound_holds}, \lean{lean_vm}). The factor $\max(2M-3, 8)\cdot 2^{-130}$ bounds each query's chance at a challenge. A sumcheck round's challenge is bad at at most $2$ values, $2/|E| = 8\cdot 2^{-130}$. The single challenge $\lambda$ weighs the gaps (claimed minus true value) of the $2n$ claims of $n < M$ children by its powers: they form a polynomial in $\lambda$ of degree at most $2n-1 \le 2M-3$, nonzero when a claim is false, which vanishes at at most $2M-3$ values; and a query reaches $\lambda$ only by passing the proof of work of $2$ bits before it (\lean{batchLambdaGrindBits}), with probability $2^{-2}$. For $G$'s $16$ children, $M = 17$: $31\cdot 2^{-130} \approx 2^{-125.05}$ per query.
 
 \subsection{What the soundness theorems do not give}\label{sec:notgive}
 

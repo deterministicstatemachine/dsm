@@ -233,17 +233,33 @@ pub fn file() -> File {
         cells_digest(&statement)
     )
     .unwrap();
+    // Each child's public input, its fresh claims (the bytecode's, then Flock's, as `FreshFlockClaim`'s fields read
+    // off its cells), then its carried claims (the bytecode's, then the matrices').
+    let rounds_lc = verifier::layout::FLOCK_NUM_LINCHECK_ROUNDS;
     let children: Vec<String> = subproofs
         .iter()
         .zip(&carried)
-        .map(|((public_input, s), c)| {
+        .zip(&fresh_flock)
+        .map(|(((public_input, s), c), f)| {
+            let cells = f.cells();
+            let (zchi, rest) = cells[3..].split_at(rounds_lc);
+            let (rs, slices) = rest.split_at(rounds_lc);
             format!(
-                "⟨{},\n   ⟨{},\n    {}⟩,\n   ⟨{},\n    {}⟩⟩",
+                "⟨{},\n   ⟨{},\n    {}⟩,\n   ⟨{}, {}, {},\n    {},\n    {},\n    {}⟩,\n   ⟨{},\n    {}⟩,\n   ⟨{},\n    {}, {}⟩⟩",
                 cells_digest(public_input),
                 es(&s.bytecode_point),
                 e(s.bytecode_value),
+                e(cells[0]),
+                e(cells[1]),
+                e(cells[2]),
+                es(zchi),
+                es(rs),
+                es(slices),
                 es(&c.bytecode.bytecode_point),
-                e(c.bytecode.bytecode_value)
+                e(c.bytecode.bytecode_value),
+                es(&c.matrix.point),
+                e(c.matrix.a),
+                e(c.matrix.b)
             )
         })
         .collect();
@@ -273,7 +289,8 @@ pub fn file() -> File {
     .unwrap();
     writeln!(
         out,
-        "/-- Two children, true claims on the guest's stacked bytecode. -/\ndef children : List ChildClaims :=\n  {}\n",
+        "/-- Two children, true claims on the guest's stacked bytecode, their fresh Flock claims and carried matrix \
+         claims. -/\ndef children : List ChildClaims :=\n  {}\n",
         list(children)
     )
     .unwrap();
@@ -294,7 +311,7 @@ pub fn file() -> File {
     .unwrap();
     writeln!(
         out,
-        "/-- The claim the batching defers. -/\ndef batched : DeferredBytecodeClaim :=\n  ⟨{},\n   {}⟩\n",
+        "/-- The bytecode claim the batching defers. -/\ndef batched : DeferredBytecodeClaim :=\n  ⟨{},\n   {}⟩\n",
         es(&batched.bytecode.bytecode_point),
         e(batched.bytecode.bytecode_value)
     )

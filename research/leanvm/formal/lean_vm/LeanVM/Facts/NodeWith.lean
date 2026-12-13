@@ -99,11 +99,11 @@ def batchSeedWith : m KeccakState := do
 
 /-- **`batch` with the permutation `F`, from the sponge state `s0`** (deployed: `batchSeed`). -/
 def batchWith (s0 : KeccakState) (children : List ChildClaims) (h : BatchingHints) :
-    m (Option DeferredBytecodeClaim) :=
+    m (Option DeferredClaim) :=
   go.run' ⟨s0, [], none⟩
 where
   /-- The transcript. -/
-  go : ChainWith (m := m) (Option DeferredBytecodeClaim) := do
+  go : ChainWith (m := m) (Option DeferredClaim) := do
     for x in padToRate [gpow children.length] do observeWith F x
     for c in children do
       for x in padToRate c.words do observeWith F x
@@ -113,7 +113,17 @@ where
       let (r, final) ← batchRoundsWith F (Guest.Batch.batchedClaim children lambdas)
         h.sumcheckMessages
       if final = h.finalBytecodeValue * Guest.Batch.batchedBytecodeWeight children lambdas r then
-        return some ⟨r, h.finalBytecodeValue⟩
+        if ← grindWith F Guest.Batch.matrixLambdaGrindBits h.matrixGrindNonce then
+          let lamM ← sampleWith F
+          let (rm, finalM) ← batchRoundsWith F (Guest.Batch.matrixBatchedClaim children lamM)
+            h.matrixMessages
+          let w := Guest.Batch.matrixBatchedWeights children lamM
+            (rm.take blake3R1csLogSize) (rm.drop blake3R1csLogSize)
+          if finalM = h.finalMatrixValues.1 * w.1 + h.finalMatrixValues.2 * w.2 then
+            return some
+              ⟨⟨r, h.finalBytecodeValue⟩, ⟨rm, h.finalMatrixValues.1, h.finalMatrixValues.2⟩⟩
+          else return none
+        else return none
       else return none
     else return none
 

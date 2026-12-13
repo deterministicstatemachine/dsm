@@ -155,25 +155,31 @@ def fixedOfCells (cs : List E) : BytecodeClaim := ⟨cs.take bytecodeVars, cs.ge
 
 /-! ## `aggregate_claims` (TRIAGE #97) -/
 
-/-- **Child `c`'s words in memory**: its public input's two cells at `child_pi · g^(2c)`, its
-proof's claim at `child_fresh · g^(24c)`, its statement's deferred claim at
-`child_carried · g^(24c)`, both claims at `23` coordinates. -/
+/-- **Child `c`'s words in memory**: its public input's two cells at `child_pi · g^(2c)`; at
+`child_fresh · g^(107c)` its proof's claim, then (research build) its fresh Flock claim's `83`
+cells; at `child_carried · g^(54c)` its statement's deferred claim, then its carried matrix claim's
+`30` cells; both bytecode claims at `23` coordinates, the Flock claim at `8`, `8` and `64`, the
+matrix claim at `28`. -/
 def ChildWordsAt (rd : Reader) (cpi cfresh ccarried : E) (c : ℕ) (cc : ChildClaims) : Prop :=
   cc.freshClaim.bytecodePoint.length = bytecodeVars ∧ cc.carriedClaim.bytecodePoint.length = bytecodeVars ∧
+    cc.freshFlock.zchi.length = flockNumLincheckRounds ∧ cc.freshFlock.rs.length = flockNumLincheckRounds ∧
+    cc.freshFlock.s.length = kBits ∧ cc.carriedMatrix.point.length = 2 * blake3R1csLogSize ∧
     LoadHolds rd cpi (2 * c) (digestHalves cc.publicInput).1 ∧
     LoadHolds rd cpi (2 * c + 1) (digestHalves cc.publicInput).2 ∧
-    ReadsAt rd (cfresh * gen ^ (24 * c)) (DeferredBytecodeClaim.cells cc.freshClaim) ∧
-    ReadsAt rd (ccarried * gen ^ (24 * c)) cc.carriedClaim.cells
+    ReadsAt rd (cfresh * gen ^ (107 * c))
+      (DeferredBytecodeClaim.cells cc.freshClaim ++ cc.freshFlock.cells) ∧
+    ReadsAt rd (ccarried * gen ^ (54 * c)) (cc.carriedClaim.cells ++ cc.carriedMatrix.cells)
 
 /-- **`aggregate_claims(n_children_g, child_pi, child_fresh, child_carried, defer_stmt, tabs)`**,
 for `n_children_g = g^m`, `1 ≤ m ≤ 16`, with the window tables at `tabs`: it returns nothing, and
-for some hints the claim written at `defer_stmt` (`23` coordinates, then the value) is the
-batching (`Node.batch`) of every list of `m` children whose words the memory holds. -/
+for some hints the claim written at `defer_stmt` (`23` coordinates, then the value; research build:
+then the matrix claim's `28` coordinates and its two values) is the batching (`Node.batch`) of every list of `m` children whose words the memory holds. -/
 def MeaningAggregateClaims (rd : Reader) : List E → List E → Prop
   | [ncg, cpi, cfresh, ccarried, dst, tabs], rets => WinTabs rd tabs →
       ∀ m, 1 ≤ m → m ≤ 16 → ncg = gen ^ m →
-      rets = [] ∧ ∃ (h : BatchingHints) (out : DeferredBytecodeClaim),
-        out.bytecodePoint.length = bytecodeVars ∧ ReadsAt rd dst out.cells ∧
+      rets = [] ∧ ∃ (h : BatchingHints) (out : DeferredClaim),
+        out.bytecodePoint.length = bytecodeVars ∧
+          ReadsAt rd dst (DeferredBytecodeClaim.cells out.toBytecodeClaim ++ out.matrix.cells) ∧
         ∀ cs : List ChildClaims, cs.length = m →
           (∀ c (hc : c < cs.length), ChildWordsAt rd cpi cfresh ccarried c cs[c]) →
           batch cs h = some out
@@ -230,7 +236,8 @@ structure CalleesW (bytecode : List K) (rd : Reader) (wX : List E → LeanXmss.S
   agg : ∀ ncg cpi cfresh ccarried dst tabs, coreProgram.Rel rd "aggregate_claims"
     [ncg, cpi, cfresh, ccarried, dst, tabs] [] → WinTabs rd tabs → ∀ m, 1 ≤ m → m ≤ 16 →
       ncg = gen ^ m →
-      ∃ out : DeferredBytecodeClaim, out.bytecodePoint.length = bytecodeVars ∧ ReadsAt rd dst out.cells ∧
+      ∃ out : DeferredClaim, out.bytecodePoint.length = bytecodeVars ∧
+        ReadsAt rd dst (DeferredBytecodeClaim.cells out.toBytecodeClaim ++ out.matrix.cells) ∧
         ∀ cs : List ChildClaims, cs.length = m →
           (∀ c (hc : c < cs.length), ChildWordsAt rd cpi cfresh ccarried c cs[c]) →
           batch cs (wA [ncg, cpi, cfresh, ccarried, dst, tabs]) = some out

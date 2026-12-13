@@ -137,9 +137,13 @@ bakes as `AGG_SEED_*`. -/
   0xc99f802c9aef9edd, 0xd2dc01646a279b0e, 0x5d0c9da7c6a96b8d, 0x971016a864ec6d1a,
   0x92ef5eb709b9fa89, 0x02359fac99c1f265]
 
-/- No children: the empty sumcheck closes on the zero claim, the nonce `0` passing the proof of
-work. -/
-#guard (batch [] ⟨0, [], 0, 0, [], (0, 0)⟩).isSome
+/- No children: the empty sumchecks close on the zero claims, the nonce `0` passing the batching's
+proof of work and, research build, the nonce `10` the matrix batch's (of `3` bits; the least nonce
+that passes). -/
+#guard (batch [] ⟨0, [], 0, E.ofLimbs (K.ofBits 10) 0, [], (0, 0)⟩).isSome
+
+-- Mutation: the matrix batch's nonce `0` fails its proof of work.
+#guard (batch [] ⟨0, [], 0, 0, [], (0, 0)⟩).isNone
 
 /-! ## The Rust vectors -/
 
@@ -169,9 +173,22 @@ def vectorStatement : NodeStatement :=
 #guard (Id.run (batchWith (m := Id) keccakF1600 batchSeed NodeVectors.children
   NodeVectors.hints)).map (·.bytecodePoint) = some NodeVectors.batched.bytecodePoint
 
+/- Research build: the children's fresh Flock claims and carried matrix claims are the Rust's, and
+the matrix batch defers the Rust's matrix claim. -/
+#guard NodeVectors.children.map (·.freshFlock.cells) = NodeVectors.freshFlock
+#guard NodeVectors.children.map (·.carriedMatrix.cells) =
+  NodeVectors.carriedMatrices.map (·.cells)
+#guard (batch NodeVectors.children NodeVectors.hints).map (·.matrix.cells) =
+  some NodeVectors.batchedMatrix.cells
+
 -- Mutation: a final value one off.
 #guard (batch NodeVectors.children { NodeVectors.hints with
   finalBytecodeValue := NodeVectors.hints.finalBytecodeValue + 1 }).isNone
+
+-- Mutation: a final matrix value one off.
+#guard (batch NodeVectors.children { NodeVectors.hints with
+  finalMatrixValues := (NodeVectors.hints.finalMatrixValues.1 + 1,
+    NodeVectors.hints.finalMatrixValues.2) }).isNone
 
 -- Mutation: the children swapped, the same hints.
 #guard (batch NodeVectors.children.reverse NodeVectors.hints).isNone
