@@ -228,8 +228,8 @@ fn the_merge_refuses_a_claim_that_does_not_name_the_step() {
     // A carry offered as the step.
     let w = with(&witness, "ef_step", 0, |e| e[0] = F128::from(3u128));
     refused(&p, "a carry offered as the step", &w, public);
-    // A signature cell: the claim's id reads the signature from the cells its check writes, so a changed one is
-    // another signature for the check and other bytes for the id.
+    // A changed signature cell: the claim's own check refuses it. (That the id reads the checked cells, and no
+    // others, is the_merge_verifies_the_claims_own_signature's and zz_review_facts_hash's.)
     let w = with(&witness, "sx_wots", 0, |e| e[0] = e[0] + F128::new(1, 0));
     refused(&p, "a changed signature cell", &w, public);
     // A claim field byte.

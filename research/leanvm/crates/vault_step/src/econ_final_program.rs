@@ -615,7 +615,7 @@ pub fn successor_templates(t: usize) -> [Vec<Option<u8>>; 3] {
 
 /// The pattern regions of the three messages the facts node takes as bytes, with `t` bytes after the operation's
 /// signature: (message, first byte, length, stream). The tails end the last 10 + t bytes of the operation.
-fn successor_regions(t: usize) -> [(usize, usize, usize, &'static str); 7] {
+fn successor_regions(t: usize) -> [(usize, usize, usize, &'static str); 6] {
     let cells = |n: usize| n.div_ceil(16) * 16;
     [
         (0, 0, 256, "su_od_head"),
@@ -624,7 +624,6 @@ fn successor_regions(t: usize) -> [(usize, usize, usize, &'static str); 7] {
         (1, 50_176, cells(60 + t), "su_tip_tail"),
         (2, 0, 368, "su_addr_head"),
         (2, 50_192, cells(94 + t), "su_addr_tail"),
-        (2, (100_142 + t) / 16 * 16, 16, "su_addr_last"),
     ]
 }
 
@@ -1044,7 +1043,7 @@ pub fn placeholders() -> BTreeMap<String, String> {
     p.insert("SF_TAG_TIP_PLACEHOLDER".to_string(), list(tagged(crate::econ::TAG_CHAIN_TIP)));
     for (t, k) in SUCCESSOR_TAILS.into_iter().zip(["SU", "SV"]) {
         let su = successor_templates(t);
-        for ((which, at, n, _), name) in successor_regions(t).into_iter().zip(["OH", "OT", "TH", "TT", "AH", "AT", "AL"]) {
+        for ((which, at, n, _), name) in successor_regions(t).into_iter().zip(["OH", "OT", "TH", "TT", "AH", "AT"]) {
             let fixed: Vec<(usize, u8)> = (0..n).filter_map(|i| su[which][at + i].map(|b| (i, b))).collect();
             p.insert(format!("{k}_{name}_AT_PLACEHOLDER"), list(fixed.iter().map(|(i, _)| *i)));
             p.insert(format!("{k}_{name}_IS_PLACEHOLDER"), list(fixed.iter().map(|(_, b)| *b)));

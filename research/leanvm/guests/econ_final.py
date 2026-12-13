@@ -17,8 +17,8 @@
 #   claim id  I = tag(26) || claim                       50,163 bytes, 49 chunks
 #   a copy    E = tag(26) || head(80) || claim || tail    the head ends the value's length, so the claim sits at the same
 #                                                         16-byte phase in I and E: E cell k+5 is I cell k from cell 2
-# The claim's first 294 bytes are hinted byte by byte (the fields are read there); the next 49,840 as whole cells,
-# which only the hashes read; its last 3 bytes byte by byte, where they share a cell with the padding or the tail.
+# The claim's first 294 bytes are hinted byte by byte (the fields are read there). Its signature S1 is in no stream of
+# its own: the claim's id reads it from the cells its check writes.
 # Every copy's first 49 chunks are the same bytes, hashed once.
 
 EF_TAG_ENTRY = EF_TAG_ENTRY_PLACEHOLDER
@@ -45,8 +45,7 @@ FX_L0_1 = FX_L0_1_PLACEHOLDER
 FX_MD_64 = (64 + 11 * TWO_32) * Y_TOWER
 # Where each signature a program hashes sits in the message it holds (econ_final_program::*_SIG_AT pins them against
 # Core's vectors): the authority evidence's delegation and transition, the successor evidence's device signature (a
-# transfer's, a faucet claim's), the release's own and its entry's, and the claim's in the merge's copy of it (its
-# last 3 bytes in the merge's tail cell).
+# transfer's, a faucet claim's), the release's own and its entry's, and the claim's in the claim.
 AU_SIG1_AT = AU_SIG1_AT_PLACEHOLDER
 AU_SIG2_AT = AU_SIG2_AT_PLACEHOLDER
 SU_S2_AT = SU_S2_AT_PLACEHOLDER
@@ -85,8 +84,6 @@ SU_AH_AT = SU_AH_AT_PLACEHOLDER
 SU_AH_IS = SU_AH_IS_PLACEHOLDER
 SU_AT_AT = SU_AT_AT_PLACEHOLDER
 SU_AT_IS = SU_AT_IS_PLACEHOLDER
-SU_AL_AT = SU_AL_AT_PLACEHOLDER
-SU_AL_IS = SU_AL_IS_PLACEHOLDER
 SU_TAG_OP = SU_TAG_OP_PLACEHOLDER
 # The same regions of evidence whose operation carries an OnlineChecked authority policy (74 bytes after its
 # signature): econ_final_program::successor_templates(74).
@@ -102,8 +99,6 @@ SV_AH_AT = SV_AH_AT_PLACEHOLDER
 SV_AH_IS = SV_AH_IS_PLACEHOLDER
 SV_AT_AT = SV_AT_AT_PLACEHOLDER
 SV_AT_IS = SV_AT_IS_PLACEHOLDER
-SV_AL_AT = SV_AL_AT_PLACEHOLDER
-SV_AL_IS = SV_AL_IS_PLACEHOLDER
 SF_H_AT = SF_H_AT_PLACEHOLDER
 SF_H_IS = SF_H_IS_PLACEHOLDER
 SF_T_AT = SF_T_AT_PLACEHOLDER
@@ -897,7 +892,11 @@ def fx_hash1(pc, ch, ct, ln: Const, s1, a1: Const, n1: Const):
 
 def fx_hash2(pc, ch, ct, ln: Const, s1, a1: Const, n1: Const, s2, a2: Const, n2: Const):
     # fx_hash1 for a message holding two sources, the second after the first: pc holds the chunks before the
-    # first's whole chunks, those between the two's, those after the second's.
+    # first's whole chunks, those between the two's, those after the second's. The second starts in a later block
+    # than the first ends in (fx_edge reads one source a block), or no run completes.
+    if const(a2 // 64 == (a1 + 16 * n1 - 1) // 64):
+        assert ct == 0
+        assert ct == 1
     for c in unroll(0, (a1 + 1023) // 1024):
         fx_edge(pc, 0, ch, c, ln, s1, a1, n1, s2, a2, n2)
     fx_inner(s1, ch, ct, a1, n1)
@@ -1083,17 +1082,15 @@ def fx_successor(t: Const, cr):
     dtt = HeapBuf(144)
     dah = HeapBuf(368)
     dat = HeapBuf(176)
-    dal = HeapBuf(16)
     oh = HeapBuf(256)
     ot = HeapBuf(96)
     th = HeapBuf(352)
     tt = HeapBuf(144)
     ah = HeapBuf(368)
     at_ = HeapBuf(176)
-    al = HeapBuf(16)
     od = HeapBuf(132)
     tp = HeapBuf(76)
-    ad = HeapBuf(185)
+    ad = HeapBuf(184)
     cm = HeapBuf(324)
     ch = HeapBuf(196)
     ch2 = HeapBuf(100)
@@ -1108,14 +1105,12 @@ def fx_successor(t: Const, cr):
     hint_witness(dtt[0:(((75 + t) // 16) * 16)], "su_tip_tail")
     hint_witness(dah[0:368], "su_addr_head")
     hint_witness(dat[0:(((109 + t) // 16) * 16)], "su_addr_tail")
-    hint_witness(dal[0:16], "su_addr_last")
     fx_bytes(doh, oh, 256)
     fx_bytes(dot, ot, (((25 + t) // 16) * 16))
     fx_bytes(dth, th, 352)
     fx_bytes(dtt, tt, (((75 + t) // 16) * 16))
     fx_bytes(dah, ah, 368)
     fx_bytes(dat, at_, (((109 + t) // 16) * 16))
-    fx_bytes(dal, al, 16)
     if const(t == 0):
         for i in unroll(0, len(SU_OH_AT)):
             assert oh[GEN ** SU_OH_AT[i]] == SU_OH_IS[i]
@@ -1129,8 +1124,6 @@ def fx_successor(t: Const, cr):
             assert ah[GEN ** SU_AH_AT[i]] == SU_AH_IS[i]
         for i in unroll(0, len(SU_AT_AT)):
             assert at_[GEN ** SU_AT_AT[i]] == SU_AT_IS[i]
-        for i in unroll(0, len(SU_AL_AT)):
-            assert al[GEN ** SU_AL_AT[i]] == SU_AL_IS[i]
     else:
         for i in unroll(0, len(SV_OH_AT)):
             assert oh[GEN ** SV_OH_AT[i]] == SV_OH_IS[i]
@@ -1144,8 +1137,6 @@ def fx_successor(t: Const, cr):
             assert ah[GEN ** SV_AH_AT[i]] == SV_AH_IS[i]
         for i in unroll(0, len(SV_AT_AT)):
             assert at_[GEN ** SV_AT_AT[i]] == SV_AT_IS[i]
-        for i in unroll(0, len(SV_AL_AT)):
-            assert al[GEN ** SV_AL_AT[i]] == SV_AL_IS[i]
     # One operation in all three: its first 219 bytes (fields and the signature's first 6), its last 10 + t; one
     # relationship key, parent and counterparty, one entropy, in the tip's message and the evidence.
     for o in unroll(0, 219):
@@ -1236,7 +1227,7 @@ def fx_successor(t: Const, cr):
         ad[GEN ** (i - 3072)] = 0
     for i in unroll(6208, 4 * ((100142 + t + 63) // 64)):
         ad[GEN ** (i - 6080)] = 0
-    fx_hash2(ad, ch3, ct, 100142 + t, ub, 364, 3115, sb, 50286 + t, 3116)
+    fx_hash2(ad, ch3, ct, 100142 + t, ub, 364, 3115, sb, SU_S2_AT + t, 3116)
     aa = fx_tree(ch3, 0, 5)
     ab = fx_tree(ch3, 32, 5)
     ac = fx_tree(ch3, 64, 5)

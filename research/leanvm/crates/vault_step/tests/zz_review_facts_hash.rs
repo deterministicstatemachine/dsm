@@ -1,0 +1,949 @@
+//! Review tests (independent soundness review of fx_hash1 / fx_hash2 / fx_edge / fx_inner / fx_chunk16s and their
+//! three callers in guests/econ_final.py).
+//!
+//! Part A, the helpers alone, at each caller's constants, on random bytes. A message is modelled here from BLAKE3's
+//! definition, not from the guest: chunk c is "inner" when it lies wholly in one source, else "edge"; the edge
+//! chunks' cells are the small buffer's, one chunk after another; an edge chunk's byte p is the buffer's byte XOR
+//! the source's byte p - a where a source lies; an inner chunk's byte p is the source's byte p - a. Every chunk's
+//! chaining value the guest makes is compared with the blake3 crate's for that message. The small buffer is exactly
+//! as long as the model says is read, a buffer of random cells follows it, and the run must read no unwritten cell.
+//!
+//! Part B, the callers themselves (fx_authority, fx_successor with t = 0 and t = 74, ef_carry) on Core's vectors:
+//! the honest run, the run on changed evidence, and hints changed one cell or byte at a time.
+mod common;
+
+use lean_vm_core::cpu::execute;
+use primitives::field::F128;
+use std::sync::OnceLock;
+
+use blake3::hazmat::HasherExt;
+use vault_step::econ::{debit_step, vector_fields, vector_steps, Claim, StepInputs};
+use vault_step::econ_final_program as efp;
+use vault_step::program::{cell, cells, gp, Witness};
+use vault_step::reference::{h, D32};
+
+const STEPS: &[u8] =
+    include_bytes!("../../../../../dsm_client/deterministic_state_machine/dsm/tests/vectors/economic_debit_step.bin");
+const ONLINE: &[u8] = include_bytes!(
+    "../../../../../dsm_client/deterministic_state_machine/dsm/tests/vectors/economic_debit_online_checked.bin"
+);
+
+struct Rng(u64);
+impl Rng {
+    fn byte(&mut self) -> u8 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 24) as u8
+    }
+    fn bytes(&mut self, n: usize) -> Vec<u8> {
+        (0..n).map(|_| self.byte()).collect()
+    }
+}
+
+/// The program's functions with another main.
+fn program_with(main: &str) -> isa::Program {
+    let all = efp::source();
+    let at = all.rfind("\ndef main():").expect("the finality program's main");
+    let source = format!("{}\n{main}", &all[..at]);
+    let ast = zkdsl_compiler::parse_with_replacements(&source, &efp::placeholders()).expect("the review program parses");
+    isa::Program::from(zkdsl_compiler::compile(&ast))
+}
+
+// ============================================================================================ part A
+
+/// A message of `ln` bytes with sources `(a, n)`: n cells from byte a.
+#[derive(Clone)]
+struct Cfg {
+    name: String,
+    ln: usize,
+    srcs: Vec<(usize, usize)>,
+}
+
+fn cfgs() -> Vec<Cfg> {
+    let sig = vault_step::spx::SIG_BYTES / 16;
+    assert_eq!(sig, 3116);
+    let au = vault_step::econ::TAG_AUTHORITY_EVIDENCE.len() + 1;
+    let su = vault_step::econ::TAG_SUCCESSOR_EVIDENCE.len() + 1;
+    let od = vault_step::econ::TAG_OPERATION_DIGEST.len() + 1;
+    let tip = vault_step::econ::TAG_CHAIN_TIP.len() + 1 + 96 + 4;
+    assert_eq!((au, su, od, tip), (35, 39, 37, 130));
+    let mut out = vec![
+        // The merge's claim id: the entry tag (25 bytes and a zero byte), the claim; its signature to the end.
+        Cfg { name: "merge".into(), ln: 26 + efp::CLAIM_BYTES, srcs: vec![(26 + efp::CLAIM_SIG_AT, sig)] },
+        Cfg {
+            name: "authority".into(),
+            ln: au + efp::AUTHORITY_BYTES,
+            srcs: vec![(au + efp::AUTHORITY_SIG_AT[0], sig), (au + efp::AUTHORITY_SIG_AT[1], sig)],
+        },
+    ];
+    for t in efp::SUCCESSOR_TAILS {
+        // The operation's signature starts at the operation's byte 213; the units are its bytes 6 .. 49,846.
+        out.push(Cfg { name: format!("digest t={t}"), ln: od + 50_069 + t, srcs: vec![(od + 219, 3115)] });
+        out.push(Cfg { name: format!("tip t={t}"), ln: tip + 50_069 + t + 4 + 32 + 1, srcs: vec![(tip + 219, 3115)] });
+        out.push(Cfg {
+            name: format!("evidence t={t}"),
+            ln: su + efp::SUCCESSOR_BYTES + t,
+            srcs: vec![(su + 106 + 219, 3115), (su + efp::SUCCESSOR_SIG_AT + t, sig)],
+        });
+    }
+    // What the guest's call sites state, as read there.
+    let stated: Vec<(usize, Vec<(usize, usize)>)> = vec![
+        (50_163, vec![(307, 3116)]),
+        (100_329, vec![(355, 3116), (50_362, 3116)]),
+        (50_106, vec![(256, 3115)]),
+        (50_236, vec![(349, 3115)]),
+        (100_142, vec![(364, 3115), (50_286, 3116)]),
+        (50_180, vec![(256, 3115)]),
+        (50_310, vec![(349, 3115)]),
+        (100_216, vec![(364, 3115), (50_360, 3116)]),
+    ];
+    for (c, s) in out.iter().zip(&stated) {
+        assert_eq!((c.ln, &c.srcs), (s.0, &s.1), "{}", c.name);
+    }
+    out
+}
+
+impl Cfg {
+    fn chunks(&self) -> usize {
+        self.ln.div_ceil(1024)
+    }
+    fn inner(&self, c: usize) -> bool {
+        self.srcs.iter().any(|&(a, n)| a <= 1024 * c && 1024 * (c + 1) <= a + 16 * n)
+    }
+    /// The blocks of chunk c.
+    fn blocks(&self, c: usize) -> usize {
+        (self.ln.min(1024 * (c + 1)) - 1024 * c).div_ceil(64)
+    }
+    /// The small buffer's cells: four a block of every edge chunk.
+    fn own_cells(&self) -> usize {
+        (0..self.chunks()).filter(|&c| !self.inner(c)).map(|c| 4 * self.blocks(c)).sum()
+    }
+}
+
+struct Case {
+    own: Vec<u8>,
+    srcs: Vec<Vec<u8>>,
+    msg: Vec<u8>,
+}
+
+/// What the padding past the message's end holds in the small buffer.
+#[derive(Clone, Copy, PartialEq)]
+enum Pad {
+    Zero,
+    /// One non-zero byte, the first past the end.
+    First,
+    /// One non-zero byte, the last of the last block.
+    Last,
+}
+
+fn case(cfg: &Cfg, seed: u64, pad: Pad, zero_under: bool) -> Case {
+    let mut rng = Rng(seed | 1);
+    let srcs: Vec<Vec<u8>> = cfg.srcs.iter().map(|&(_, n)| rng.bytes(16 * n)).collect();
+    let src_at = |p: usize| -> Option<u8> {
+        cfg.srcs.iter().zip(&srcs).find(|((a, n), _)| *a <= p && p < a + 16 * n).map(|((a, _), b)| b[p - a])
+    };
+    let mut msg = vec![0u8; cfg.ln];
+    let mut own = Vec::new();
+    for c in 0..cfg.chunks() {
+        if cfg.inner(c) {
+            for (p, m) in msg.iter_mut().enumerate().take(1024 * (c + 1)).skip(1024 * c) {
+                *m = src_at(p).expect("an inner chunk is the source's");
+            }
+            continue;
+        }
+        let end = 1024 * c + 64 * cfg.blocks(c);
+        for p in 1024 * c..end {
+            let o = if p < cfg.ln {
+                let r = rng.byte();
+                if zero_under && src_at(p).is_some() { 0 } else { r }
+            } else if (pad == Pad::First && p == cfg.ln) || (pad == Pad::Last && p == end - 1) {
+                1
+            } else {
+                0
+            };
+            own.push(o);
+            if p < cfg.ln {
+                msg[p] = o ^ src_at(p).map_or(0, |b| b);
+            }
+        }
+    }
+    assert_eq!(own.len(), 16 * cfg.own_cells());
+    Case { own, srcs, msg }
+}
+
+/// Chunk c's chaining value in the message, from the blake3 crate.
+fn chunk_cv(msg: &[u8], c: usize) -> D32 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.set_input_offset(1024 * c as u64);
+    hasher.update(&msg[1024 * c..msg.len().min(1024 * (c + 1))]);
+    hasher.finalize_non_root()
+}
+
+fn harness_main(list: &[Cfg]) -> String {
+    let mut s = String::from(
+        r#"
+def t_h1(ln: Const, a1: Const, n1: Const, pcn: Const):
+    pc = HeapBuf(GEN ** pcn)
+    gd = HeapBuf(GEN ** 8)
+    ch = HeapBuf(GEN ** (2 * ((ln + 1023) // 1024)))
+    ct = HeapBuf(GEN ** ((ln + 1023) // 1024))
+    wt = HeapBuf(GEN ** (2 * ((ln + 1023) // 1024)))
+    mk = HeapBuf(GEN ** ((ln + 1023) // 1024))
+    hint_witness(pc[0:pcn], "t_own")
+    hint_witness(gd[0:8], "t_guard")
+    hint_witness(wt[0:2 * ((ln + 1023) // 1024)], "t_want")
+    hint_witness(mk[0:(ln + 1023) // 1024], "t_mask")
+    for c in unroll(0, (ln + 1023) // 1024):
+        ct[GEN ** c] = c
+    s1 = fx_srcbuf(n1)
+    hint_witness(s1[4:4 + n1], "t_src")
+    fx_hash1(pc, ch, ct, ln, s1, a1, n1)
+    for c in unroll(0, (ln + 1023) // 1024):
+        d0 = (ch[GEN ** (2 * c)] + wt[GEN ** (2 * c)]) * mk[GEN ** c]
+        d1 = (ch[GEN ** (2 * c + 1)] + wt[GEN ** (2 * c + 1)]) * mk[GEN ** c]
+        assert d0 == 0
+        assert d1 == 0
+    return
+
+
+def t_h2(ln: Const, a1: Const, n1: Const, a2: Const, n2: Const, pcn: Const):
+    pc = HeapBuf(GEN ** pcn)
+    gd = HeapBuf(GEN ** 8)
+    ch = HeapBuf(GEN ** (2 * ((ln + 1023) // 1024)))
+    ct = HeapBuf(GEN ** ((ln + 1023) // 1024))
+    wt = HeapBuf(GEN ** (2 * ((ln + 1023) // 1024)))
+    mk = HeapBuf(GEN ** ((ln + 1023) // 1024))
+    hint_witness(pc[0:pcn], "t_own")
+    hint_witness(gd[0:8], "t_guard")
+    hint_witness(wt[0:2 * ((ln + 1023) // 1024)], "t_want")
+    hint_witness(mk[0:(ln + 1023) // 1024], "t_mask")
+    for c in unroll(0, (ln + 1023) // 1024):
+        ct[GEN ** c] = c
+    s1 = fx_srcbuf(n1)
+    hint_witness(s1[4:4 + n1], "t_src")
+    s2 = fx_srcbuf(n2)
+    hint_witness(s2[4:4 + n2], "t_src")
+    fx_hash2(pc, ch, ct, ln, s1, a1, n1, s2, a2, n2)
+    for c in unroll(0, (ln + 1023) // 1024):
+        d0 = (ch[GEN ** (2 * c)] + wt[GEN ** (2 * c)]) * mk[GEN ** c]
+        d1 = (ch[GEN ** (2 * c + 1)] + wt[GEN ** (2 * c + 1)]) * mk[GEN ** c]
+        assert d0 == 0
+        assert d1 == 0
+    return
+
+
+def main():
+"#,
+    );
+    for c in list {
+        match c.srcs.as_slice() {
+            [(a1, n1)] => s.push_str(&format!("    t_h1({}, {a1}, {n1}, {})\n", c.ln, c.own_cells())),
+            [(a1, n1), (a2, n2)] => {
+                s.push_str(&format!("    t_h2({}, {a1}, {n1}, {a2}, {n2}, {})\n", c.ln, c.own_cells()))
+            }
+            _ => panic!("one or two sources"),
+        }
+    }
+    s.push_str("    return\n");
+    s
+}
+
+fn harness() -> &'static isa::Program {
+    static P: OnceLock<isa::Program> = OnceLock::new();
+    P.get_or_init(|| program_with(&harness_main(&cfgs())))
+}
+
+#[derive(Default)]
+struct Streams(Vec<(String, Vec<Vec<F128>>)>);
+impl Streams {
+    fn push(&mut self, name: &str, entry: Vec<F128>) {
+        match self.0.iter_mut().find(|(n, _)| n == name) {
+            Some((_, e)) => e.push(entry),
+            None => self.0.push((name.to_string(), vec![entry])),
+        }
+    }
+}
+
+fn byte_cells(b: &[u8]) -> Vec<F128> {
+    assert_eq!(b.len() % 16, 0);
+    b.chunks(16).map(cell).collect()
+}
+
+/// Run the harness over every configuration: `cases[i]` the bytes, `want[i]` the chaining values stated, `mask[i]`
+/// which chunks are compared. Ok(the unwritten cells read), or the failure.
+fn run_harness(cases: &[Case], want: &[Vec<D32>], mask: &[Vec<bool>]) -> Result<usize, String> {
+    run_harness_of(harness(), cases, want, mask)
+}
+
+fn run_harness_of(p: &isa::Program, cases: &[Case], want: &[Vec<D32>], mask: &[Vec<bool>]) -> Result<usize, String> {
+    let mut w = Streams::default();
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    for ((case, want), mask) in cases.iter().zip(want).zip(mask) {
+        w.push("t_own", byte_cells(&case.own));
+        w.push("t_guard", byte_cells(&rng.bytes(128)));
+        w.push("t_want", want.iter().flat_map(cells).collect());
+        w.push("t_mask", mask.iter().map(|&m| F128::new(u64::from(m), 0)).collect());
+        for s in &case.srcs {
+            w.push("t_src", byte_cells(s));
+        }
+    }
+    execute(p, &w.0, [F128::new(0, 0); 2]).map(|e| e.unconstrained_reads.len()).map_err(|e| format!("{e:?}"))
+}
+
+fn all_cvs(cfg: &Cfg, case: &Case) -> Vec<D32> {
+    (0..cfg.chunks()).map(|c| chunk_cv(&case.msg, c)).collect()
+}
+
+/// Which chunks of each configuration the guest's value differs from the model's in: found one configuration and one
+/// chunk at a time, only when the whole run fails.
+fn mismatches(cfgs: &[Cfg], cases: &[Case], want: &[Vec<D32>]) -> Vec<(String, usize)> {
+    let mut bad = Vec::new();
+    for (i, cfg) in cfgs.iter().enumerate() {
+        let only = |pick: &dyn Fn(usize) -> bool| -> Vec<Vec<bool>> {
+            cfgs.iter().enumerate().map(|(j, c)| (0..c.chunks()).map(|k| j == i && pick(k)).collect()).collect()
+        };
+        if run_harness(cases, want, &only(&|_| true)).is_ok() {
+            continue;
+        }
+        for k in 0..cfg.chunks() {
+            if run_harness(cases, want, &only(&|x| x == k)).is_err() {
+                bad.push((cfg.name.clone(), k));
+            }
+        }
+    }
+    bad
+}
+
+/// Q1, Q2, Q4, at each caller's constants: every chunk's chaining value is BLAKE3's for the modelled message, with
+/// the small buffer random everywhere inside the message (under the sources too, so the XOR of the two reads is
+/// exercised), and no unwritten cell is read.
+#[test]
+fn zz_every_chunk_is_blake3s_for_the_modelled_message() {
+    let cfgs = cfgs();
+    eprintln!("small buffers (cells): {:?}", cfgs.iter().map(|c| (c.name.as_str(), c.own_cells())).collect::<Vec<_>>());
+    for seed in [1u64, 2] {
+        for zero_under in [false, true] {
+            let cases: Vec<Case> = cfgs.iter().enumerate().map(|(i, c)| case(c, 1000 * seed + i as u64, Pad::Zero, zero_under)).collect();
+            let want: Vec<Vec<D32>> = cfgs.iter().zip(&cases).map(|(c, k)| all_cvs(c, k)).collect();
+            let mask: Vec<Vec<bool>> = cfgs.iter().map(|c| vec![true; c.chunks()]).collect();
+            match run_harness(&cases, &want, &mask) {
+                Ok(unwritten) => assert_eq!(unwritten, 0, "unwritten cells read (seed {seed}, zero_under {zero_under})"),
+                Err(e) => panic!(
+                    "seed {seed}, zero_under {zero_under}: {e}\nchunks that differ: {:?}",
+                    mismatches(&cfgs, &cases, &want)
+                ),
+            }
+            // The whole message's hash, from the chunk values by the tree the callers build, is not rebuilt here:
+            // the callers' trees are unchanged by the diff and are exercised in part B.
+        }
+    }
+}
+
+/// The comparison has teeth: one changed bit of one stated chaining value, anywhere, fails the run; and the chunk
+/// found is the one changed.
+#[test]
+fn zz_a_wrong_chaining_value_is_found() {
+    let cfgs = cfgs();
+    let cases: Vec<Case> = cfgs.iter().enumerate().map(|(i, c)| case(c, 77 + i as u64, Pad::Zero, false)).collect();
+    let honest: Vec<Vec<D32>> = cfgs.iter().zip(&cases).map(|(c, k)| all_cvs(c, k)).collect();
+    let mask: Vec<Vec<bool>> = cfgs.iter().map(|c| vec![true; c.chunks()]).collect();
+    for (i, k) in [(0usize, 0usize), (0, 48), (1, 49), (4, 97), (7, 50)] {
+        let mut want = honest.clone();
+        want[i][k][31] ^= 0x80;
+        assert!(run_harness(&cases, &want, &mask).is_err(), "configuration {i} chunk {k}");
+        assert_eq!(mismatches(&cfgs, &cases, &want), vec![(cfgs[i].name.clone(), k)]);
+    }
+}
+
+/// Q2, the cells past the message's end: a non-zero byte there in the small buffer changes the last chunk's value
+/// (the instruction hashes the 64 bytes it is given), so those cells are live and each caller must write them zero.
+/// A configuration whose message ends with a block of 64 bytes has no such byte and is skipped.
+#[test]
+fn zz_the_bytes_past_the_end_are_hashed() {
+    let cfgs = cfgs();
+    for pad in [Pad::First, Pad::Last] {
+        let cases: Vec<Case> = cfgs.iter().enumerate().map(|(i, c)| case(c, 500 + i as u64, pad, false)).collect();
+        let want: Vec<Vec<D32>> = cfgs.iter().zip(&cases).map(|(c, k)| all_cvs(c, k)).collect();
+        let bad = mismatches(&cfgs, &cases, &want);
+        let expect: Vec<(String, usize)> =
+            cfgs.iter().filter(|c| c.ln % 64 != 0 && !c.inner(c.chunks() - 1)).map(|c| (c.name.clone(), c.chunks() - 1)).collect();
+        assert_eq!(bad, expect);
+        assert_eq!(expect.len(), cfgs.len(), "every configuration ends inside a block of an edge chunk");
+    }
+}
+
+/// Q5: the blocks each source's bytes lie in are disjoint, at every caller's constants (fx_edge reads one source a
+/// block); and by how many bytes.
+#[test]
+fn zz_no_block_holds_two_sources() {
+    for c in cfgs() {
+        if let [(a1, n1), (a2, _)] = c.srcs.as_slice() {
+            let last1 = (a1 + 16 * n1 - 1) / 64;
+            let first2 = a2 / 64;
+            eprintln!("{}: source 1 ends in block {last1}, source 2 starts in block {first2}, {} bytes between", c.name, a2 - (a1 + 16 * n1));
+            assert!(last1 < first2, "{}", c.name);
+        }
+    }
+}
+
+/// Q5, two sources in one block (no caller has this): a message whose second source starts 12 bytes after the first
+/// ends, both in block 33. fx_edge reads one source a block, so fx_hash2 refuses the layout: no run completes,
+/// whatever chunk values are stated.
+#[test]
+fn zz_two_sources_in_one_block_are_refused() {
+    let cfg = Cfg { name: "two in a block".into(), ln: 4300, srcs: vec![(100, 128), (2160, 128)] };
+    assert_eq!(((100 + 2048 - 1) / 64, 2160 / 64), (33, 33));
+    let p = program_with(&harness_main(std::slice::from_ref(&cfg)));
+    let k = case(&cfg, 4242, Pad::Zero, false);
+    let honest = vec![all_cvs(&cfg, &k)];
+    for only in 0..5 {
+        let m = vec![(0..5).map(|c| c == only).collect::<Vec<bool>>()];
+        assert!(run_harness_of(&p, std::slice::from_ref(&k), &honest, &m).is_err(), "chunk {only}");
+    }
+    let mut dropped = k.msg.clone();
+    for (p, b) in dropped.iter_mut().enumerate().take(2176).skip(2160) {
+        *b ^= k.srcs[1][p - 2160];
+    }
+    let other = Case { own: k.own.clone(), srcs: k.srcs.clone(), msg: dropped };
+    let want = vec![all_cvs(&cfg, &other)];
+    assert!(run_harness_of(&p, std::slice::from_ref(&other), &want, &[vec![true; 5]]).is_err(), "the second source left out");
+}
+
+// ============================================================================================ part B
+
+fn tabs() -> &'static str {
+    "    tabs = StackBuf(TAB_CELLS)\n    assert addr(tabs) == TAB\n    sx_tab_fill0(tabs)\n    sx_tab_fill123(tabs)\n"
+}
+
+fn publish() -> &'static str {
+    "    pub = GEN ** 0\n    pub[1] = f[0]\n    pub[GEN] = f[1]\n    return\n"
+}
+
+fn authority_program() -> &'static isa::Program {
+    static P: OnceLock<isa::Program> = OnceLock::new();
+    P.get_or_init(|| program_with(&format!("def main():\n{}    f = fx_authority()\n{}", tabs(), publish())))
+}
+
+fn successor_program(t: usize) -> &'static isa::Program {
+    static P0: OnceLock<isa::Program> = OnceLock::new();
+    static P74: OnceLock<isa::Program> = OnceLock::new();
+    match t {
+        0 => P0.get_or_init(|| {
+            program_with(&format!(
+                "def main():\n{}    cr = hint_witness(\"t_cr\")\n    assert cr * cr == cr\n    f = fx_successor(0, cr)\n{}",
+                tabs(),
+                publish()
+            ))
+        }),
+        74 => P74.get_or_init(|| program_with(&format!("def main():\n{}    f = fx_successor(74, 0)\n{}", tabs(), publish()))),
+        _ => panic!("a tail the program is written for"),
+    }
+}
+
+fn with(witness: &Witness, stream: &str, entry: usize, change: impl Fn(&mut Vec<F128>)) -> Witness {
+    let mut w = witness.clone();
+    let s = w.iter_mut().find(|(name, _)| name == stream).expect("the stream");
+    change(&mut s.1[entry]);
+    w
+}
+
+/// Ok(unwritten cells read) or the failure, cut short.
+fn run(p: &isa::Program, w: &Witness, public: [F128; 2]) -> Result<usize, String> {
+    execute(p, w, public).map(|e| e.unconstrained_reads.len()).map_err(|e| {
+        let e = format!("{e:?}");
+        e[..e.len().min(200)].to_string()
+    })
+}
+
+/// A byte hinted in the exponent (g^b), changed in its lowest bit.
+fn flip_exp(e: &mut [F128], at: usize) {
+    let b = (0..256u64).find(|&b| gp(b) == e[at]).expect("a byte in the exponent");
+    e[at] = gp(b ^ 1);
+}
+
+// ------------------------------------------------------------------------------------ the authority
+
+fn authority_evidence() -> Vec<u8> {
+    vector_fields(STEPS).expect("the vector")["authority"].to_vec()
+}
+
+/// Core's authority evidence: the leaf states Core's fact and reads no unwritten cell.
+#[test]
+fn zz_authority_states_cores_fact() {
+    let e = authority_evidence();
+    let fact = efp::authority_fact_of(&e).expect("Core accepts its evidence");
+    assert_eq!(fact, efp::authority_fact_unchecked(&e));
+    assert_eq!(run(authority_program(), &efp::authority_hints(&e), cells(&fact)), Ok(0));
+    // Another fact stated.
+    let mut other = fact;
+    other[0] ^= 1;
+    assert!(run(authority_program(), &efp::authority_hints(&e), cells(&other)).is_err());
+}
+
+/// The region bytes that lie under a signature (the old code hashed them and bound them to the signature) are read
+/// by nothing now: changed, the run still states Core's fact. The region bytes next to them are read: changed, the
+/// run fails.
+#[test]
+fn zz_authority_region_bytes_under_and_beside_the_signatures() {
+    let e = authority_evidence();
+    let fact = cells(&efp::authority_fact_unchecked(&e));
+    let w = efp::authority_hints(&e);
+    let p = authority_program();
+    // Message bytes: signature 1 at 355 .. 50,211, signature 2 at 50,362 .. 100,218; regions a 0.., b 50,208..,
+    // c 100,208...
+    let under: [(&str, Vec<usize>); 3] = [("au_a", (355..368).collect()), ("au_b", (0..3).chain(154..160).collect()), ("au_c", (0..10).collect())];
+    for (stream, ats) in &under {
+        for &at in ats {
+            assert_eq!(run(p, &with(&w, stream, 0, |x| flip_exp(x, at)), fact), Ok(0), "{stream} byte {at} (under a signature)");
+        }
+    }
+    let beside: [(&str, Vec<usize>); 3] = [("au_a", vec![352, 353, 354]), ("au_b", vec![3, 4, 15, 16, 143, 144, 152, 153]), ("au_c", vec![10, 11, 15, 16, 111, 112, 120])];
+    for (stream, ats) in &beside {
+        for &at in ats {
+            assert!(run(p, &with(&w, stream, 0, |x| flip_exp(x, at)), fact).is_err(), "{stream} byte {at} (beside a signature)");
+        }
+    }
+    // The padding after the message's end (region c's bytes 121 .. 128): a byte there is refused.
+    for at in 121..128 {
+        assert!(run(p, &with(&w, "au_c", 0, |x| x[at] = gp(1)), fact).is_err(), "au_c pad byte {at}");
+    }
+}
+
+// ------------------------------------------------------------------------------------ the successor
+
+struct Succ {
+    evidence: Vec<u8>,
+    key: [u8; vault_step::spx::PK_BYTES],
+    signed: D32,
+}
+
+fn successor(t: usize) -> Succ {
+    match t {
+        0 => {
+            let fields = vector_fields(STEPS).expect("the vector");
+            let [a, _] = vector_steps(&fields).expect("two steps");
+            let debit = debit_step(&a).expect("Core's step at 2");
+            Succ { evidence: fields["successor"].to_vec(), key: debit.owed[3].key, signed: debit.owed[3].message }
+        }
+        74 => {
+            let f = vector_fields(ONLINE).expect("the vector");
+            let d32 = |name: &str| -> D32 { f[name].try_into().expect("32 bytes") };
+            let inputs = StepInputs {
+                network: f["network"],
+                storage_set_id: d32("storage_set_id"),
+                genesis: d32("genesis"),
+                device: d32("device"),
+                position_prev: u64::from_be_bytes(f["position_prev"].try_into().expect("8 bytes")),
+                root_prev: d32("root_prev"),
+                claim: f["claim"],
+                manifest: f["manifest"],
+                witness: f["witness"],
+                successor: f["successor"],
+                authority: f["authority"],
+            };
+            let debit = debit_step(&inputs).expect("Core's step at 2");
+            Succ { evidence: f["successor"].to_vec(), key: debit.owed[3].key, signed: debit.owed[3].message }
+        }
+        _ => panic!("a tail the program is written for"),
+    }
+}
+
+/// The chain tip over the evidence's fields, as Core's successor() makes it; the evidence carries it at 50,211 + t.
+fn chain_tip(evidence: &[u8], t: usize) -> D32 {
+    let op = &evidence[106..106 + 50_069 + t];
+    let le = |n: usize| (n as u32).to_le_bytes();
+    h(
+        vault_step::econ::TAG_CHAIN_TIP,
+        &[&evidence[2..34], &evidence[36..68], &evidence[70..102], &le(op.len()), op, &le(32), &evidence[50_177 + t..50_209 + t], &[0]],
+    )
+}
+
+fn succ_witness(s: &Succ, t: usize, credit: bool) -> Witness {
+    let mut w = efp::successor_hints(&s.evidence, &s.key, &s.signed);
+    if t == 0 {
+        w.push(("t_cr".to_string(), vec![vec![F128::new(u64::from(credit), 0)]]));
+    }
+    w
+}
+
+/// Core's successor evidence, t = 0 (a transfer's fact and a credit's) and t = 74: the leaf states the reference's
+/// fact and reads no unwritten cell.
+#[test]
+fn zz_successor_states_cores_fact() {
+    for t in [0usize, 74] {
+        let s = successor(t);
+        assert_eq!(s.evidence.len(), efp::SUCCESSOR_BYTES + t);
+        assert_eq!(chain_tip(&s.evidence, t), s.evidence[50_211 + t..50_243 + t], "the C the evidence carries");
+        let fact = efp::successor_fact_unchecked(&s.evidence, &s.key, &s.signed);
+        assert_eq!(run(successor_program(t), &succ_witness(&s, t, false), cells(&fact)), Ok(0), "t = {t}");
+        if t == 0 {
+            let credit = efp::credit_successor_fact_unchecked(&s.evidence, &s.key, &s.signed);
+            assert_ne!(credit, fact);
+            assert_eq!(run(successor_program(t), &succ_witness(&s, t, true), cells(&credit)), Ok(0), "a credit's");
+            assert!(run(successor_program(t), &succ_witness(&s, t, true), cells(&fact)).is_err());
+        }
+    }
+}
+
+/// Q1 and Q3 for the units, on other bytes than Core's: the operation's signature (all 49,856 bytes, so every unit
+/// and the 6 bytes before and 10 after them) replaced by random bytes, the chain tip the evidence carries recomputed
+/// over them. Nothing in fx_successor checks the operation's signature, so the reference's fact of the changed
+/// evidence must be the leaf's: the three hashes read the units as the reference's three messages hold them. Also
+/// with single bytes changed at the units' ends and at the chunk boundaries of each of the three messages.
+#[test]
+fn zz_successor_hashes_other_units_as_the_reference_does() {
+    for t in [0usize, 74] {
+        let s = successor(t);
+        let honest = efp::successor_fact_unchecked(&s.evidence, &s.key, &s.signed);
+        let op_sig = 106 + 213;
+        let retip = |e: &mut Vec<u8>| {
+            let tip = chain_tip(e, t);
+            e[50_211 + t..50_243 + t].copy_from_slice(&tip);
+        };
+        let check = |what: &str, e: Vec<u8>| {
+            let other = Succ { evidence: e, key: s.key, signed: s.signed };
+            let fact = efp::successor_fact_unchecked(&other.evidence, &other.key, &other.signed);
+            assert_ne!(fact, honest, "{what}");
+            assert_eq!(run(successor_program(t), &succ_witness(&other, t, false), cells(&fact)), Ok(0), "t = {t}: {what}");
+            // The honest fact stated of the changed bytes is refused.
+            assert!(run(successor_program(t), &succ_witness(&other, t, false), cells(&honest)).is_err(), "t = {t}: {what}");
+        };
+        let mut e = s.evidence.clone();
+        let r = Rng(0xfeed_0000 + t as u64).bytes(49_856);
+        e[op_sig..op_sig + 49_856].copy_from_slice(&r);
+        retip(&mut e);
+        check("a random operation signature", e);
+        // Unit u's byte b is the operation signature's byte 6 + 16 u + b, the digest message's 256 + 16 u + b, the
+        // tip's 349 + 16 u + b, the evidence's 364 + 16 u + b. Chunk boundaries of each message, as unit bytes.
+        let mut ats = vec![0usize, 1, 15, 16, 49_839, 49_838, 49_824];
+        for a in [256usize, 349, 364] {
+            for c in [1usize, 2, 48, 49] {
+                let p = 1024 * c;
+                if p > a && p - a < 49_840 {
+                    ats.push(p - a - 1);
+                    ats.push(p - a);
+                }
+            }
+        }
+        for at in ats {
+            let mut e = s.evidence.clone();
+            e[op_sig + 6 + at] ^= 0x40;
+            retip(&mut e);
+            check(&format!("unit byte {at}"), e);
+        }
+    }
+}
+
+/// The units as hinted cells: one changed cell, the statement Core's, is refused (first, last, and the cells at the
+/// chunk boundaries of the three messages).
+#[test]
+fn zz_successor_refuses_a_changed_unit() {
+    for t in [0usize, 74] {
+        let s = successor(t);
+        let fact = cells(&efp::successor_fact_unchecked(&s.evidence, &s.key, &s.signed));
+        let w = succ_witness(&s, t, false);
+        for u in [0usize, 1, 47, 48, 2000, 3065, 3066, 3067, 3113, 3114] {
+            for bit in [F128::new(1, 0), F128::new(0, 1 << 63)] {
+                let x = with(&w, "su_unit", 0, |e| e[u] = e[u] + bit);
+                assert!(run(successor_program(t), &x, fact).is_err(), "t = {t}: unit {u}");
+            }
+        }
+    }
+}
+
+/// The head and tail bytes under a source (the units' first and last bytes in the tip's and the evidence's regions,
+/// the device signature's in the evidence's tail and last cell) are read by nothing now: changed, the run still
+/// states Core's fact. The bytes next to them are read: changed, the run fails.
+#[test]
+fn zz_successor_region_bytes_under_and_beside_the_sources() {
+    for t in [0usize, 74] {
+        let s = successor(t);
+        let fact = cells(&efp::successor_fact_unchecked(&s.evidence, &s.key, &s.signed));
+        let w = succ_witness(&s, t, false);
+        let p = successor_program(t);
+        let tail_cells = |n: usize| n.div_ceil(16) * 16;
+        let under: Vec<(&str, Vec<usize>)> = vec![
+            ("su_tip_head", (349..352).collect()),
+            ("su_tip_tail", (0..13).collect()),
+            ("su_addr_head", (364..368).collect()),
+            ("su_addr_tail", (0..12).chain(94 + t..tail_cells(94 + t)).collect()),
+        ];
+        for (stream, ats) in &under {
+            for &at in ats {
+                assert_eq!(run(p, &with(&w, stream, 0, |x| flip_exp(x, at)), fact), Ok(0), "t = {t}: {stream} byte {at} (under a source)");
+            }
+        }
+        let beside: Vec<(&str, Vec<usize>)> = vec![
+            ("su_od_head", vec![240, 254, 255]),
+            ("su_od_tail", vec![0, 1, 9 + t]),
+            ("su_tip_head", vec![335, 336, 347, 348]),
+            ("su_tip_tail", vec![13, 14, 15, 16, 59 + t]),
+            ("su_addr_head", vec![351, 352, 362, 363]),
+            ("su_addr_tail", vec![12, 13, 15, 16, 92 + t, 93 + t]),
+        ];
+        for (stream, ats) in &beside {
+            for &at in ats {
+                assert!(run(p, &with(&w, stream, 0, |x| flip_exp(x, at)), fact).is_err(), "t = {t}: {stream} byte {at} (beside a source)");
+            }
+        }
+        // The padding past each message's end, in the tails: a byte there is refused.
+        let pads: Vec<(&str, std::ops::Range<usize>)> =
+            vec![("su_od_tail", 10 + t..tail_cells(10 + t)), ("su_tip_tail", 60 + t..tail_cells(60 + t))];
+        for (stream, ats) in pads {
+            for at in ats {
+                assert!(run(p, &with(&w, stream, 0, |x| x[at] = gp(1)), fact).is_err(), "t = {t}: {stream} pad byte {at}");
+            }
+        }
+    }
+}
+
+/// The device's signature: the address reads the cells its check wrote. The only signature bytes the prover gives
+/// are the check's own streams (no stream holds the message's copy of them any more), so what can be tried is the
+/// statement: evidence whose device signature differs in one byte (first, last, at the cells the address's chunk
+/// boundaries cut), its fact stated, proven with the check's streams of Core's signature.
+#[test]
+fn zz_successor_address_is_of_the_checked_signature() {
+    for t in [0usize, 74] {
+        let s = successor(t);
+        let w = succ_witness(&s, t, false);
+        let a2 = 39 + efp::SUCCESSOR_SIG_AT + t;
+        let mut ats = vec![0usize, 1, 15, 16, 49_855, 49_840, 49_839];
+        for c in [50usize, 51, 97] {
+            ats.push(1024 * c - a2 - 1);
+            ats.push(1024 * c - a2);
+        }
+        for at in ats {
+            let mut e = s.evidence.clone();
+            e[efp::SUCCESSOR_SIG_AT + t + at] ^= 1;
+            let stated = efp::successor_fact_unchecked(&e, &s.key, &s.signed);
+            assert!(run(successor_program(t), &w, cells(&stated)).is_err(), "t = {t}: signature byte {at}");
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------ the merge
+
+fn claim_at(q: &str) -> (Vec<u8>, Claim) {
+    let fields = vector_fields(STEPS).expect("the step vector's fields");
+    let steps = vector_steps(&fields).expect("the vector's two steps");
+    let i = steps.iter().position(|s| format!("q{}", s.position_prev + 1) == q).expect("a step at q");
+    let bytes = steps[i].claim.to_vec();
+    let (claim, _) = vault_step::econ::claim(&bytes).expect("a single-root claim");
+    (bytes, claim)
+}
+
+fn history_at(q: &str) -> vault_step::history::Fixed {
+    let (_, fin) = claim_at(q);
+    let mut t = vault_step::history::Fixed::default();
+    for p in 1..fin.position {
+        let d = |what: &str| h(b"test/history", &[what.as_bytes(), &p.to_le_bytes()]);
+        t.append(&vault_step::history::Entry {
+            network: fin.storage_set_id,
+            genesis: fin.genesis,
+            device: fin.device,
+            position: p,
+            claim: d("claim"),
+            root: d("root"),
+        });
+    }
+    t
+}
+
+fn merged(q: &str) -> (Vec<u8>, efp::Slot, efp::Owed, Vec<D32>, D32) {
+    let fields = vector_fields(STEPS).expect("the step vector's fields");
+    let steps = vector_steps(&fields).expect("the vector's two steps");
+    let i = steps.iter().position(|s| format!("q{}", s.position_prev + 1) == q).expect("a step at q");
+    let step = debit_step(&steps[i]).expect("Core's step");
+    let (prev, root_prev) = (steps[i].position_prev, steps[i].root_prev);
+    let parent = |what: &str| h(b"test/parent-carry", &[what.as_bytes(), q.as_bytes()]);
+    let digests: [D32; 18] = [
+        step.claim.storage_set_id,
+        step.claim.genesis,
+        step.claim.device,
+        root_prev,
+        step.witness.root,
+        parent("claim"),
+        parent("proof"),
+        step.successor.operation_digest,
+        step.manifest.witness_addr,
+        parent("anchors"),
+        step.manifest.addr,
+        step.manifest.authority_position,
+        parent("digest"),
+        [0; 32],
+        [0; 32],
+        vault_step::econ_program::debit_statement(&step, prev, &root_prev),
+        history_at(q).root(),
+        parent("keys"),
+    ];
+    let (claim, fin) = claim_at(q);
+    let sib = history_at(q).siblings(fin.position);
+    (claim, efp::slot(2, prev + 1, &digests), efp::Owed::of(&step), sib, h(b"test/step-digest", &[q.as_bytes()]))
+}
+
+fn merge_program() -> &'static isa::Program {
+    static P: OnceLock<isa::Program> = OnceLock::new();
+    P.get_or_init(efp::program)
+}
+
+/// The merge on Core's claims: the carry stated, no unwritten cell read; the claim's id is Core's entry digest (the
+/// carry's cells 30-31), so the id's bytes are the claim's.
+#[test]
+fn zz_merge_states_the_carry() {
+    for q in ["q2", "q3"] {
+        let (claim, step, owed, sib, digest) = merged(q);
+        let (w, public) = efp::hints(&claim, &step, &digest, &owed, &sib);
+        assert_eq!(run(merge_program(), &w, public), Ok(0), "{q}");
+    }
+}
+
+/// The claim's bytes the merge still takes byte by byte (its first 294): the 13 under the signature (281 .. 294)
+/// are read by nothing now, and the byte before them is.
+#[test]
+fn zz_merge_prefix_bytes_under_and_beside_the_signature() {
+    let (claim, step, owed, sib, digest) = merged("q2");
+    let (w, public) = efp::hints(&claim, &step, &digest, &owed, &sib);
+    let bit = |byte: usize| if byte < 8 { F128::new(1 << (8 * byte), 0) } else { F128::new(0, 1 << (8 * (byte - 8))) };
+    for at in 281..294usize {
+        let x = with(&w, "ef_bytes", at / 16, |e| e[0] = e[0] + bit(at % 16));
+        assert_eq!(run(merge_program(), &x, public), Ok(0), "claim byte {at} (under the signature)");
+    }
+    for at in [272usize, 276, 277, 278, 279, 280] {
+        let x = with(&w, "ef_bytes", at / 16, |e| e[0] = e[0] + bit(at % 16));
+        assert!(run(merge_program(), &x, public).is_err(), "claim byte {at} (before the signature)");
+    }
+    // The carry of a claim whose signature differs in one byte, proven with Core's signature's streams: the id is
+    // of the signature checked. First and last bytes, and the bytes at the id's chunk boundaries.
+    let (fin_at, a1) = (efp::CLAIM_SIG_AT, 26 + efp::CLAIM_SIG_AT);
+    for at in [0usize, 1, 12, 13, 15, 16, 1024 - a1 - 1, 1024 - a1, 48 * 1024 - a1 - 1, 48 * 1024 - a1, 49_855] {
+        let mut other = claim.clone();
+        other[fin_at + at] ^= 1;
+        let (decoded, _) = vault_step::econ::claim(&other).expect("Core decodes it");
+        let stated = efp::statement(&efp::carry(&step, &digest, &owed, &decoded, &sib));
+        assert_ne!(stated, public);
+        assert!(run(merge_program(), &w, stated).is_err(), "signature byte {at}");
+    }
+}
+
+/// Q7: every entry the Rust side pushes is popped. A stream's entries are popped in order and a run with a stream
+/// one entry short fails, so with the honest run passing, each stream holds exactly what its program pops. (An
+/// entry left unpopped is not itself an error to the interpreter, hence this.)
+#[test]
+fn zz_every_pushed_entry_is_popped() {
+    let short = |p: &isa::Program, w: &Witness, public: [F128; 2], what: &str| {
+        assert_eq!(run(p, w, public), Ok(0), "{what}");
+        for i in 0..w.len() {
+            let mut x = w.clone();
+            assert!(x[i].1.pop().is_some(), "{what}: stream {} is empty", w[i].0);
+            let r = run(p, &x, public);
+            assert!(r.is_err(), "{what}: stream {} has an entry nothing pops", w[i].0);
+        }
+        eprintln!("{what}: streams {:?}", w.iter().map(|(n, e)| (n.as_str(), e.len())).collect::<Vec<_>>());
+    };
+    let e = authority_evidence();
+    short(authority_program(), &efp::authority_hints(&e), cells(&efp::authority_fact_unchecked(&e)), "authority");
+    for t in [0usize, 74] {
+        let s = successor(t);
+        let fact = cells(&efp::successor_fact_unchecked(&s.evidence, &s.key, &s.signed));
+        short(successor_program(t), &succ_witness(&s, t, false), fact, &format!("successor t={t}"));
+    }
+    let (claim, step, owed, sib, digest) = merged("q2");
+    let (w, public) = efp::hints(&claim, &step, &digest, &owed, &sib);
+    short(merge_program(), &w, public, "merge");
+}
+
+/// The bytes of a stream hinted in the exponent whose change (lowest bit) leaves the run passing with the same
+/// statement: bytes nothing constrained reads.
+fn dead_exp_bytes(p: &isa::Program, w: &Witness, public: [F128; 2], stream: &str) -> Vec<usize> {
+    let n = w.iter().find(|(name, _)| name == stream).expect("the stream").1[0].len();
+    (0..n).filter(|&at| run(p, &with(w, stream, 0, |x| flip_exp(x, at)), public).is_ok()).collect()
+}
+
+/// Q2, Q4, Q6 at the callers, every region byte: each byte the three callers take byte by byte is changed alone,
+/// the statement Core's. A byte whose change still proves the same statement is read by nothing constrained. Those
+/// must be exactly the bytes that lie under a source (now read from the source's own cells instead): any other
+/// would be a byte of the message left out of its hash.
+#[test]
+fn zz_every_region_byte_is_read_unless_a_source_holds_it() {
+    let e = authority_evidence();
+    let fact = cells(&efp::authority_fact_unchecked(&e));
+    let w = efp::authority_hints(&e);
+    let p = authority_program();
+    assert_eq!(dead_exp_bytes(p, &w, fact, "au_a"), (355..368).collect::<Vec<_>>());
+    assert_eq!(dead_exp_bytes(p, &w, fact, "au_b"), (0..3).chain(154..160).collect::<Vec<_>>());
+    assert_eq!(dead_exp_bytes(p, &w, fact, "au_c"), (0..10).collect::<Vec<_>>());
+    for t in [0usize, 74] {
+        let s = successor(t);
+        let fact = cells(&efp::successor_fact_unchecked(&s.evidence, &s.key, &s.signed));
+        let w = succ_witness(&s, t, false);
+        let p = successor_program(t);
+        let none: Vec<usize> = Vec::new();
+        assert_eq!(dead_exp_bytes(p, &w, fact, "su_od_head"), none, "t = {t}");
+        assert_eq!(dead_exp_bytes(p, &w, fact, "su_od_tail"), none, "t = {t}");
+        assert_eq!(dead_exp_bytes(p, &w, fact, "su_tip_head"), (349..352).collect::<Vec<_>>(), "t = {t}");
+        assert_eq!(dead_exp_bytes(p, &w, fact, "su_tip_tail"), (0..13).collect::<Vec<_>>(), "t = {t}");
+        assert_eq!(dead_exp_bytes(p, &w, fact, "su_addr_head"), (364..368).collect::<Vec<_>>(), "t = {t}");
+        assert_eq!(
+            dead_exp_bytes(p, &w, fact, "su_addr_tail"),
+            (0..12).chain(94 + t..(94 + t).div_ceil(16) * 16).collect::<Vec<_>>(),
+            "t = {t}"
+        );
+    }
+    let (claim, step, owed, sib, digest) = merged("q2");
+    let (w, public) = efp::hints(&claim, &step, &digest, &owed, &sib);
+    let bit = |byte: usize| if byte < 8 { F128::new(1 << (8 * byte), 0) } else { F128::new(0, 1 << (8 * (byte - 8))) };
+    let dead: Vec<usize> = (0..294usize)
+        .filter(|&at| run(merge_program(), &with(&w, "ef_bytes", at / 16, |e| e[0] = e[0] + bit(at % 16)), public).is_ok())
+        .collect();
+    assert_eq!(dead, (281..294).collect::<Vec<_>>());
+}
+
+/// Every unit and every cell of the other hinted streams of whole cells is read: one changed cell, the statement
+/// Core's, never proves. (The units: all 3,115. The signer: its 6 cells.)
+#[test]
+fn zz_every_unit_is_read() {
+    for t in [0usize, 74] {
+        let s = successor(t);
+        let fact = cells(&efp::successor_fact_unchecked(&s.evidence, &s.key, &s.signed));
+        let w = succ_witness(&s, t, false);
+        let p = successor_program(t);
+        let live = |stream: &str, n: usize, step: usize| {
+            for u in (0..n).step_by(step) {
+                let x = with(&w, stream, 0, |e| e[u] = e[u] + F128::new(0, 1 << 40));
+                assert!(run(p, &x, fact).is_err(), "t = {t}: {stream} cell {u}");
+            }
+        };
+        live("su_unit", 3115, 1);
+        live("su_signer", 6, 1);
+    }
+}
+
+/// The same lies through the prover and the verifier, not the interpreter alone (tests/common: the honest prover
+/// refuses, and a prover that runs past each failed check has its proof refused): a changed unit; the fact of
+/// evidence with another device signature byte, proven with the checked signature's streams; the same for the
+/// authority's two signatures. And the honest runs of these review programs prove and verify.
+#[test]
+fn zz_the_verifier_refuses_them_too() {
+    for t in [0usize, 74] {
+        let s = successor(t);
+        let fact = cells(&efp::successor_fact_unchecked(&s.evidence, &s.key, &s.signed));
+        let w = succ_witness(&s, t, false);
+        assert_eq!(common::run(successor_program(t), &w, fact), Ok(()), "t = {t}");
+        let x = with(&w, "su_unit", 0, |e| e[3114] = e[3114] + F128::new(0, 1 << 63));
+        common::refused(successor_program(t), &format!("t = {t}: a changed unit"), &x, fact);
+        let mut e = s.evidence.clone();
+        e[efp::SUCCESSOR_SIG_AT + t + 49_855] ^= 1;
+        let stated = cells(&efp::successor_fact_unchecked(&e, &s.key, &s.signed));
+        common::refused(successor_program(t), &format!("t = {t}: the fact of another device signature"), &w, stated);
+    }
+    let e = authority_evidence();
+    let w = efp::authority_hints(&e);
+    assert_eq!(common::run(authority_program(), &w, cells(&efp::authority_fact_unchecked(&e))), Ok(()));
+    for at in [efp::AUTHORITY_SIG_AT[0], efp::AUTHORITY_SIG_AT[0] + 49_855, efp::AUTHORITY_SIG_AT[1], efp::AUTHORITY_SIG_AT[1] + 49_855] {
+        let mut other = e.clone();
+        other[at] ^= 1;
+        let stated = cells(&efp::authority_fact_unchecked(&other));
+        common::refused(authority_program(), &format!("the fact of another signature byte at {at}"), &w, stated);
+    }
+}
