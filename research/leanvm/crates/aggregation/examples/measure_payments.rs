@@ -843,6 +843,58 @@ fn main() {
                 println!("{stage}: peak {:.0} MB", peak_mb());
             }
         }
-        _ => panic!("chain <vector> <dir> [threads] | credit <vector> <dir> <k> <stage|all> [threads]"),
+        // `leaf <vector> <kind> [threads]`: one childless facts proof opening one kind of Core's evidence, in a
+        // process of its own: `authority`, `faucet` (the faucet claim's successor) and `release` from A's position 1,
+        // `debit` from A's debit at 2 and `first` (all of the repeated-payments vector), and `online`, the successor of a transfer
+        // declaring `OnlineChecked`, from `economic_debit_online_checked.bin`.
+        Some("leaf") => {
+            let (vector, kind) = (leak(&args[1]), args[2].as_str());
+            threads(args.get(3));
+            let f = vector_fields(vector).expect("the vector");
+            let leaf = |what: &str, facts_of: EconomicFacts| timed(&format!("leaf {what}"), || work(&[], EconomicWork::Facts(&facts_of)));
+            match kind {
+                "authority" | "faucet" | "release" => {
+                    let (first, release) = vector_faucet(&f, Side::A).expect("the faucet claim");
+                    let faucet = vault_step::econ::faucet_step(&first, release).expect("Core's faucet claim");
+                    let o = &faucet.owed[3];
+                    leaf(kind, match kind {
+                        "authority" => EconomicFacts { authority: Some(first.authority.to_vec()), ..facts(vec![]) },
+                        "faucet" => EconomicFacts { faucet_successor: Some((first.successor.to_vec(), o.key, o.message)), ..facts(vec![]) },
+                        _ => EconomicFacts { release: Some(release.to_vec()), ..facts(vec![]) },
+                    });
+                }
+                // `first`: the authority and a successor in one proof, three signatures, as a register's first step
+                // owes them (the authority of A's position 1 beside the successor of its debit at 2: the proof's work
+                // is that of a first step's two facts, and its statement lists both).
+                "debit" | "first" => {
+                    let i = vector_debit(&f, Side::A, 2).expect("the debit's inputs");
+                    let d = debit_step(&i).expect("Core's debit");
+                    let authority = (kind == "first").then(|| vector_faucet(&f, Side::A).expect("the faucet claim").0.authority.to_vec());
+                    leaf(kind, EconomicFacts { authority, successor: Some((i.successor.to_vec(), d.owed[3].key, d.owed[3].message)), ..facts(vec![]) });
+                }
+                "online" => {
+                    let d32 = |name: &str| -> D32 { f[name].try_into().expect("32 bytes") };
+                    let i = StepInputs {
+                        network: f["network"],
+                        storage_set_id: d32("storage_set_id"),
+                        genesis: d32("genesis"),
+                        device: d32("device"),
+                        position_prev: u64::from_be_bytes(f["position_prev"].try_into().expect("8 bytes")),
+                        root_prev: d32("root_prev"),
+                        claim: f["claim"],
+                        manifest: f["manifest"],
+                        witness: f["witness"],
+                        successor: f["successor"],
+                        authority: f["authority"],
+                    };
+                    let d = debit_step(&i).expect("Core's debit");
+                    assert_eq!(i.successor.len(), vault_step::econ_final_program::SUCCESSOR_BYTES + 74, "the OnlineChecked tail");
+                    leaf(kind, EconomicFacts { successor: Some((i.successor.to_vec(), d.owed[3].key, d.owed[3].message)), ..facts(vec![]) });
+                }
+                other => panic!("leaf {other}"),
+            }
+            println!("leaf {kind}: peak {:.0} MB", peak_mb());
+        }
+        _ => panic!("chain <vector> <dir> [threads] | credit <vector> <dir> <k> <stage|all> [threads] | leaf <vector> <kind> [threads]"),
     }
 }
