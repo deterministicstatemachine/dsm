@@ -448,6 +448,14 @@ fn run_stage(cr: &Credit<'_>, what: &str, files: &Files<'_>, parent: Option<&Nod
             let seg = EconomicSegment { bundle: &cr.bundle, plan: &cr.plan, index: i };
             // `DBG_PLAN`: where this segment's whole signatures and certificates start (their byte offset in a cell
             // decides the realignment's cost).
+            // `DBG_PLAN=all`: every step, with the byte it is at.
+            if std::env::var("DBG_PLAN").is_ok_and(|v| v == "all") {
+                let seg = &cr.plan.segments[i];
+                println!("seg{i}: bytes {}..{} ({} steps)", seg.from.p, seg.x1, seg.steps.len());
+                for (st, op) in &seg.steps {
+                    println!("seg{i} @{} {:?} run_left={} {:?}", st.p, st.kind, st.run, op);
+                }
+            }
             if std::env::var("DBG_PLAN").is_ok() {
                 for (st, op) in &cr.plan.segments[i].steps {
                     if st.run == 49_856 && matches!(op, vault_step::bundle_stream::Op::Run { .. }) {
