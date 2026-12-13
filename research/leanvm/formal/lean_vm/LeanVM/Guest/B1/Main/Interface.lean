@@ -196,12 +196,22 @@ def aggregate_claims_sound_Spec : Prop :=
 /-- **What a `verify_sub` call establishes for the proof `π`** (B1-d's `verify_sub`;
 `VerifySub.MeaningVerifySub`): its first four cells hold a public input and a seed, its sixth
 argument the child proof's claim on the bytecode (`23` coordinates, then the value), and the
-deferring verifier accepts `π` for the public input under the seed. -/
+deferring verifier accepts `π` for the public input under the seed; and from the sixth argument's
+cell `FRESH_FLOCK = 24` on, the `83` cells of the fresh Flock claim (`verify_sub`'s last stores of
+`defer_out`, `lean_ethereum.py`): the Flock claims of the deferring verifier's run on `π`
+(`deferredFlockClaims`, `verify_flock`'s returns and its buffers `flock_chis`, `flock_rs`,
+`flock_slices`) with the matrix part it takes as advice (`flock_matrix`), of the shapes
+`FLOCK_LC_ROUNDS`, `FLOCK_LC_ROUNDS` and `BASE_FIELD_BITS` (`FreshFlockClaim.cells`). -/
 def VerifySubOut (bytecode : List K) (rd : Reader) (args : List E) (π : Proof) : Prop :=
   ∃ pi0 pi1 s0 s1 gsq out, args = [pi0, pi1, s0, s1, gsq, out] ∧
     ∃ (seed pi : Digest) (fresh : BytecodeClaim), (s0, s1) = digestHalves seed ∧
       (pi0, pi1) = digestHalves pi ∧ fresh.bytecodePoint.length = bytecodeVars ∧
-      ReadsAt rd out (DeferredBytecodeClaim.cells fresh) ∧ verifyDeferred bytecode seed pi fresh π = true
+      ReadsAt rd out (DeferredBytecodeClaim.cells fresh) ∧ verifyDeferred bytecode seed pi fresh π = true ∧
+      ∃ (fc : FlockClaims) (matrix : E), deferredFlockClaims bytecode seed pi fresh π = some fc ∧
+        (FreshFlockClaim.ofFlockClaims fc matrix).zchi.length = flockNumLincheckRounds ∧
+        (FreshFlockClaim.ofFlockClaims fc matrix).rs.length = flockNumLincheckRounds ∧
+        (FreshFlockClaim.ofFlockClaims fc matrix).s.length = kBits ∧
+        ReadsAt rd (out * gen ^ 24) (FreshFlockClaim.ofFlockClaims fc matrix).cells
 
 /-- **A run of `main_loop2` at `args`, its leanXMSS segment read as its meaning**: a valuation of
 its parameters at which its body without the segment holds (`l2Pre ++ l2Post`, `Sig.loop2_split`),

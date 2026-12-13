@@ -119,7 +119,7 @@ theorem fixedOfCells_readCells {p : E} {n : ℕ} (h : 24 ≤ n) :
 the bytecode: the Flock claims of the deferring verifier's run on its proof for its decoded statement
 (`deferredFlockClaims`), with the matrix part the node takes as advice (`flock_matrix`), of the shapes
 `flockNumLincheckRounds`, `flockNumLincheckRounds` and `kBits`, as `DeferredClaimBatched`'s children carry
-it. Research build, open: `verify_sub`'s contract (`VerifySubOut`) names the bytecode claim's cells only. -/
+it (`kid_sub`, from `verify_sub`'s contract `VerifySubOut`). -/
 def KidFlockAt (bytecode : List K) (rd : Reader) (σ : Val) (wV : List E → Proof) (c : ℕ) : Prop :=
   let ff := FreshFlockClaim.ofFlockClaims
     ((deferredFlockClaims bytecode (decSeed σ) (statementDigest (decSeed σ) (kidStmt rd σ c))
@@ -127,8 +127,9 @@ def KidFlockAt (bytecode : List K) (rd : Reader) (σ : Val) (wV : List E → Pro
   ff.zchi.length = flockNumLincheckRounds ∧ ff.rs.length = flockNumLincheckRounds ∧ ff.s.length = kBits ∧
     ReadsAt rd (σ (.n (val% «main» "child_fresh")) * gen ^ (107 * c) * gen ^ 24) ff.cells
 
-/-- **A child's proof**: its fresh claim at `child_fresh · g^(DEFER_SIZE·c)`, and the deferring verifier
-accepts its proof for the decoded child's statement under the decoded seed. -/
+/-- **A child's proof**: its fresh claim at `child_fresh · g^(DEFER_SIZE·c)`, the deferring verifier
+accepts its proof for the decoded child's statement under the decoded seed, and its fresh Flock claim is
+that verification's (`KidFlockAt`). -/
 theorem kid_sub {bytecode : List K} {wX : List E → LeanXmss.Signature} {wS : E → Sphincs.Signature}
     {wD : List E → List E → LeanVM.Da.MatrixWitness} {wV : List E → Proof} {wA : List E → BatchingHints}
     (cw : CalleesWC bytecode C rd (σ (.n (val% «main» "byte_bits"))) wX wS wD wV wA) (MF : MainFacts C rd σ)
@@ -139,9 +140,11 @@ theorem kid_sub {bytecode : List K} {wX : List E → LeanXmss.Signature} {wS : E
     (decKid rd σ wV c).freshClaim.bytecodePoint.length = bytecodeVars ∧
       ReadsAt rd (σ (.n (val% «main» "child_fresh")) * gen ^ (deferSize * c)) (DeferredBytecodeClaim.cells (decKid rd σ wV c).freshClaim) ∧
       verifyDeferred bytecode (decSeed σ) (statementDigest (decSeed σ) (kidStmt rd σ c))
-        (decKid rd σ wV c).freshClaim (decKid rd σ wV c).proof = true := by
+        (decKid rd σ wV c).freshClaim (decKid rd σ wV c).proof = true ∧
+      KidFlockAt bytecode rd σ wV c := by
   have k := hK c hc
-  obtain ⟨pi0, pi1, s0, s1, gsq, out, hargs, seed, pi, fresh, hs, hp, hfl, hfr, hvd⟩ :=
+  obtain ⟨pi0, pi1, s0, s1, gsq, out, hargs, seed, pi, fresh, hs, hp, hfl, hfr, hvd, fc, matrix, hfc, hz,
+    hrs, hsl, hff⟩ :=
     cw.sub _ _ _ _ _ _ k.sub ⟨MF.exp, MF.win⟩
   simp only [List.cons.injEq, and_true] at hargs
   obtain ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩ := hargs
@@ -161,16 +164,35 @@ theorem kid_sub {bytecode : List K} {wX : List E → LeanXmss.Signature} {wS : E
       σ (.n (val% «main» "child_fresh")) * gen ^ (107 * c)] := by
     unfold subArgs
     rw [cellAt_eq_memAt, memAt_of_load k.pi0, memAt_of_load k.pi1]
-  refine ⟨by rw [hfresh]; exact hfl, by rw [hfresh, show deferSize * c = 107 * c from rfl]; exact hfr, ?_⟩
-  rw [hfresh, ← hpi, hseed]
-  show verifyDeferred bytecode seed pi fresh (wV (subArgs rd σ c)) = true
-  rw [hargs]
-  exact hvd
+  have hmat : (decKid rd σ wV c).flockMatrix = matrix := by
+    show cellAt rd (σ (.n (val% «main» "child_fresh")) * gen ^ (deferSize * c)) (24 + 0) = matrix
+    rw [cellAt_eq_memAt, show deferSize * c = 107 * c from rfl]
+    apply memAt_of_load
+    have h0 := hff 0 (by simp [FreshFlockClaim.cells])
+    rwa [loadHolds_mul_gen_pow] at h0
+  have key : FreshFlockClaim.ofFlockClaims ((deferredFlockClaims bytecode (decSeed σ)
+      (statementDigest (decSeed σ) (kidStmt rd σ c)) (decKid rd σ wV c).freshClaim
+      (decKid rd σ wV c).proof).getD default) (decKid rd σ wV c).flockMatrix =
+      FreshFlockClaim.ofFlockClaims fc matrix := by
+    rw [hfresh, hmat, ← hpi, hseed]
+    show FreshFlockClaim.ofFlockClaims ((deferredFlockClaims bytecode seed pi fresh
+      (wV (subArgs rd σ c))).getD default) matrix = _
+    rw [hargs, hfc]
+    rfl
+  refine ⟨by rw [hfresh]; exact hfl, by rw [hfresh, show deferSize * c = 107 * c from rfl]; exact hfr, ?_, ?_⟩
+  · rw [hfresh, ← hpi, hseed]
+    show verifyDeferred bytecode seed pi fresh (wV (subArgs rd σ c)) = true
+    rw [hargs]
+    exact hvd
+  · unfold KidFlockAt
+    dsimp only
+    rw [key]
+    exact ⟨hz, hrs, hsl, hff⟩
 
 /-- **`main`, soundly, its witness decoded, under a call relation `C`** that unfolds and lies
 below `coreProgram.Rel`, given the callees' contracts on `C`'s calls, where the node's vault cells and each
-child's hinted vault cells are a statement's (`VaultsEncodeAt`, `KidVaultsEncode`), and each child's fresh
-Flock claim is its verification's (`KidFlockAt`). -/
+child's hinted vault cells are a statement's (`VaultsEncodeAt`, `KidVaultsEncode`). Each child's fresh Flock
+claim is its verification's by `verify_sub`'s contract (`kid_sub`, `KidFlockAt`). -/
 theorem main_sound_C_of_vaults {bytecode : List K}
     (hbl : bytecode.length = 2 ^ bytecodeVars) (hm : MemOk rd) (hCu : Unfolds rd C) (hle : CallRel.Le C (coreProgram.Rel rd))
     {wX : List E → LeanXmss.Signature} {wS : E → Sphincs.Signature}
@@ -179,8 +201,7 @@ theorem main_sound_C_of_vaults {bytecode : List K}
     (cw : CalleesWC bytecode C rd (σ (.n (val% «main» "byte_bits"))) wX wS wD wV wA) {D : Digest}
     (hp0 : LoadHolds rd 1 0 (digestHalves D).1) (hp1 : LoadHolds rd 1 1 (digestHalves D).2)
     (hb : Stmt.HoldsList C rd σ (fn% «main»).body False (fun rs => rs = []))
-    (hEo : VaultsEncodeAt rd (σ (.n (val% «main» "own_vault")))) (hEk : ∀ c < lg σ 6, KidVaultsEncode rd σ c)
-    (hFk : ∀ c < lg σ 6, KidFlockAt bytecode rd σ wV c) :
+    (hEo : VaultsEncodeAt rd (σ (.n (val% «main» "own_vault")))) (hEk : ∀ c < lg σ 6, KidVaultsEncode rd σ c) :
     statementDigest (decSeed σ) (decStmt σ rd) = D ∧
       NodeRelation bytecode (decSeed σ) (decStmt σ rd) (decWit σ rd wX wS wD wV wA wVs) := by
   have MF := main_facts hCu hle hm exponent_tables_holds (fun _ h => ⟨_, cw.xmss _ h⟩) (σ := σ) hb
@@ -207,7 +228,7 @@ theorem main_sound_C_of_vaults {bytecode : List K}
     intro ch hch
     obtain ⟨c, hc, rfl⟩ := List.mem_map.mp hch
     rw [List.mem_range, nKids_eq] at hc
-    refine ⟨?_, (kid_sub cw MF hK hW hc (hEk c hc)).2.2⟩
+    refine ⟨?_, (kid_sub cw MF hK hW hc (hEk c hc)).2.2.1⟩
     show (deferOfCells (readCells rd (σ (.n (val% «main» "child_carried")) * gen ^ (deferStmtCells * c))
       deferStmtCells)).bytecodePoint.length = _
     rw [deferOfCells_point_le (by rw [length_readCells]; decide), hlog]
@@ -285,7 +306,7 @@ theorem main_sound_C_of_vaults {bytecode : List K}
         simp only [digestCells, List.cons.injEq, and_true] at hkd
         have hcar : (readCells rd (σ (.n (val% «main» "child_carried")) * gen ^ (deferStmtCells * c))
             deferStmtCells).length = deferStmtCells := length_readCells _ _ _
-        obtain ⟨fz, fr, fs, fc⟩ := hFk c hc
+        obtain ⟨fz, fr, fs, fc⟩ := (kid_sub cw MF hK hW hc (hEk c hc)).2.2.2
         refine ⟨hfl, ?_, fz, fr, fs, ?_, ?_, ?_, ?_, ?_⟩
         · show (deferOfCells (readCells rd (σ (.n (val% «main» "child_carried")) * gen ^ (deferStmtCells * c))
             deferStmtCells)).bytecodePoint.length = _
@@ -321,8 +342,7 @@ the vault cells (`main_sound_C_of_vaults`' two conditions). The node's own are a
 block and `vs_step`'s outputs, neither of whose meanings is proved yet (`Main/Sound`). A child's are as
 hinted (`child_vault`): `main` hashes them unchecked, so a node with a child proof accepted for the digest
 of cells that are no statement's has no child statement of that digest, and this does not follow from a
-run of `main`. And each child's fresh Flock claim (`KidFlockAt`): `verify_sub`'s contract does not yet name
-the Flock cells it writes. -/
+run of `main`. -/
 theorem main_sound_C {bytecode : List K}
     (hbl : bytecode.length = 2 ^ bytecodeVars) (hm : MemOk rd) (hCu : Unfolds rd C) (hle : CallRel.Le C (coreProgram.Rel rd))
     {wX : List E → LeanXmss.Signature} {wS : E → Sphincs.Signature}
@@ -333,7 +353,7 @@ theorem main_sound_C {bytecode : List K}
     (hb : Stmt.HoldsList C rd σ (fn% «main»).body False (fun rs => rs = [])) :
     statementDigest (decSeed σ) (decStmt σ rd) = D ∧
       NodeRelation bytecode (decSeed σ) (decStmt σ rd) (decWit σ rd wX wS wD wV wA wVs) := by
-  refine main_sound_C_of_vaults hbl hm hCu hle cw hp0 hp1 hb ?_ (fun c hc => ?_) fun c hc => ?_
+  refine main_sound_C_of_vaults hbl hm hCu hle cw hp0 hp1 hb ?_ fun c hc => ?_
 
 /-- **`main`, soundly, its witness decoded** (`coreProgram.Rel`'s instance of `main_sound_C`). -/
 theorem main_sound_w (bytecode : List K) :

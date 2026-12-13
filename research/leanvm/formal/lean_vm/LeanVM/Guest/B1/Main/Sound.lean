@@ -149,6 +149,115 @@ theorem vaultCellsEncode_of_at {p : E} {cs : List E} (hr : ReadsAt rd p cs)
   unfold VaultsEncodeAt at he
   rwa [readCells_of_readsAt_len hr hl] at he
 
+/-! ## Slots that encode chains
+
+A slot's 32-byte fields take any cells (`vaultCellBytes`, `cells32_vaultBytes32`), and its generation cell, `16`
+digits each below `16` in the polynomial basis's positions `4k`, is a generation below `2^64`
+(`digits_number`). So a slot whose marker cell is `1` and whose generation cell is such a sum is a chain's
+cells (`slot_chain`), and two slots, zeros after the last chain, are a statement's vault cells
+(`vaultCellsEncode_of_slots`). -/
+
+/-- Sixteen bytes whose cell (`Vault.cell16`) is `x`: its two limbs' lanes' bytes. -/
+def vaultCellBytes (x : E) : List UInt8 := wordBytes (x.limb 0).lane ++ wordBytes (x.limb 1).lane
+
+theorem length_vaultCellBytes (x : E) : (vaultCellBytes x).length = 16 := by
+  simp [vaultCellBytes]
+
+theorem cell16_vaultCellBytes_append (x : E) (rest : List UInt8) : Vault.cell16 (vaultCellBytes x ++ rest) = x := by
+  unfold Vault.cell16 vaultCellBytes
+  rw [Wire.littleEndianLane_eq_drop _ 1, List.append_assoc, Wire.littleEndianLane_wordBytes_append,
+    show 8 * 1 = (wordBytes (x.limb 0).lane).length by rw [wordBytes_length], List.drop_left,
+    Wire.littleEndianLane_wordBytes_append, K.ofLane_lane, K.ofLane_lane]
+  exact (Value.eq_ofLimbs x).symm
+
+theorem cell16_vaultCellBytes (x : E) : Vault.cell16 (vaultCellBytes x) = x := by
+  simpa using cell16_vaultCellBytes_append x []
+
+/-- Thirty-two bytes whose two cells (`Vault.cells32`) are `x`, `y`. -/
+def vaultBytes32 (x y : E) : List UInt8 := vaultCellBytes x ++ vaultCellBytes y
+
+theorem length_vaultBytes32 (x y : E) : (vaultBytes32 x y).length = 32 := by
+  simp [vaultBytes32, length_vaultCellBytes]
+
+theorem cells32_vaultBytes32 (x y : E) : Vault.cells32 (vaultBytes32 x y) = [x, y] := by
+  unfold Vault.cells32 vaultBytes32
+  rw [cell16_vaultCellBytes_append, List.drop_left' (length_vaultCellBytes x), cell16_vaultCellBytes]
+
+/-- The number of `j` base-`16` digits, and each digit read back. -/
+theorem digits_aux (d : ℕ → ℕ) (hd : ∀ k, d k < 16) : ∀ j,
+    (∑ k ∈ Finset.range j, d k * 16 ^ k) < 16 ^ j ∧
+      ∀ k < j, (∑ i ∈ Finset.range j, d i * 16 ^ i) / 16 ^ k % 16 = d k
+  | 0 => by simp
+  | j + 1 => by
+    obtain ⟨hlt, hdig⟩ := digits_aux d hd j
+    rw [Finset.sum_range_succ]
+    generalize hS : (∑ k ∈ Finset.range j, d k * 16 ^ k) = S at hlt hdig
+    have hP : 0 < 16 ^ j := by positivity
+    refine ⟨?_, fun k hk => ?_⟩
+    · have h1 : d j * 16 ^ j ≤ 15 * 16 ^ j := Nat.mul_le_mul_right _ (by have := hd j; omega)
+      rw [pow_succ]
+      generalize 16 ^ j = P at *
+      generalize d j * P = Q at *
+      omega
+    · rcases Nat.lt_succ_iff_lt_or_eq.mp hk with hk | rfl
+      · have e : 16 ^ j = 16 ^ (j - k - 1) * 16 * 16 ^ k := by
+          rw [← pow_succ, ← pow_add]; congr 1; omega
+        rw [e, show d j * (16 ^ (j - k - 1) * 16 * 16 ^ k) = (d j * 16 ^ (j - k - 1) * 16) * 16 ^ k by ring,
+          Nat.add_mul_div_right _ _ (by positivity), Nat.add_mul_mod_self_right]
+        exact hdig k hk
+      · rw [Nat.add_mul_div_right _ _ hP, Nat.div_eq_of_lt hlt, Nat.zero_add, Nat.mod_eq_of_lt (hd _)]
+
+/-- **Sixteen digits below `16` are a generation below `2^64`**, digit by digit. -/
+theorem digits_number (d : ℕ → ℕ) (hd : ∀ k < 16, d k < 16) :
+    ∃ n < 2 ^ 64, ∀ k < 16, n / 16 ^ k % 16 = d k := by
+  obtain ⟨hlt, hdig⟩ := digits_aux (fun k => d k % 16) (fun k => Nat.mod_lt _ (by decide)) 16
+  refine ⟨_, by rw [show (2 : ℕ) ^ 64 = 16 ^ 16 by norm_num]; exact hlt, fun k hk => ?_⟩
+  rw [hdig k hk, Nat.mod_eq_of_lt (hd k hk)]
+
+/-- **A slot's cells as `main` writes a step's**: `16` cells, the marker `1` at cell `11`, and at cell `10`
+the generation's `16` digits, each below `16`, as `Σ d_k g^(4k)` (`int_limb` of the step's new
+generation, `vault_step.py`). -/
+def SlotEncodes (cs : List E) : Prop :=
+  cs.length = 16 ∧ cs.getD 11 0 = 1 ∧ ∃ d : ℕ → ℕ, (∀ k < 16, d k < 16) ∧
+    cs.getD 10 0 = ((List.range 16).map fun k ↦ Vault.intCell (d k) * gpow (4 * k)).sum
+
+/-- **A slot as `main` writes a step's is a chain's cells**, of a chain of the Rust's type. -/
+theorem slot_chain {cs : List E} (h : SlotEncodes cs) :
+    ∃ v : Vault.VaultChain, v.WellFormed ∧ Vault.chainCells v = cs := by
+  obtain ⟨hl, h11, d, hd, h10⟩ := h
+  obtain ⟨n, hn, hdig⟩ := digits_number d hd
+  match cs, hl with
+  | [c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15], _ =>
+    simp only [List.getD_cons_succ, List.getD_cons_zero] at h10 h11
+    refine ⟨⟨vaultBytes32 c0 c1, vaultBytes32 c2 c3, vaultBytes32 c4 c5, n, vaultBytes32 c6 c7, vaultBytes32 c8 c9,
+      vaultBytes32 c12 c13, vaultBytes32 c14 c15⟩, ⟨length_vaultBytes32 _ _, length_vaultBytes32 _ _, length_vaultBytes32 _ _, hn,
+      length_vaultBytes32 _ _, length_vaultBytes32 _ _, length_vaultBytes32 _ _, length_vaultBytes32 _ _⟩, ?_⟩
+    have hg : ((List.range 16).map fun k ↦ Vault.intCell (n / 16 ^ k % 16) * gpow (4 * k)).sum = c10 := by
+      rw [h10]
+      exact congrArg List.sum (List.map_congr_left fun k hk => by rw [hdig k (List.mem_range.mp hk)])
+    have h1 : Vault.intCell 1 = c11 := by rw [Binding.intCell_eq, Value.eOfNat_one, h11]
+    simp only [Vault.chainCells, cells32_vaultBytes32]
+    rw [hg, h1]
+    rfl
+
+/-- **Two slots, each zeros or a step's, zeros only after the last step, are a statement's vault cells.** -/
+theorem vaultCellsEncode_of_slots {a b : List E}
+    (h : (a = List.replicate 16 0 ∧ b = List.replicate 16 0) ∨ (SlotEncodes a ∧ b = List.replicate 16 0) ∨
+      (SlotEncodes a ∧ SlotEncodes b)) : VaultCellsEncode (a ++ b) := by
+  rcases h with ⟨rfl, rfl⟩ | ⟨ha, rfl⟩ | ⟨ha, hb⟩
+  · refine ⟨[], ⟨by simp, by simp⟩, ?_⟩
+    rw [Binding.vaultCells_eq (by simp [Vault.vaultSlots])]
+    simp [Vault.vaultSlots]
+  · obtain ⟨v, hv, rfl⟩ := slot_chain ha
+    refine ⟨[v], ⟨by simp [Vault.vaultSlots], by simpa using hv⟩, ?_⟩
+    rw [Binding.vaultCells_eq (by simp [Vault.vaultSlots])]
+    simp [Vault.vaultSlots]
+  · obtain ⟨v, hv, rfl⟩ := slot_chain ha
+    obtain ⟨w, hw, rfl⟩ := slot_chain hb
+    refine ⟨[v, w], ⟨by simp [Vault.vaultSlots], by simp [hv, hw]⟩, ?_⟩
+    rw [Binding.vaultCells_eq (by simp [Vault.vaultSlots])]
+    simp [Vault.vaultSlots]
+
 /-! ## The statement's digest -/
 
 /-- The DA digest at the slot `da_pick` holds the cells `statement_digest` reads. -/

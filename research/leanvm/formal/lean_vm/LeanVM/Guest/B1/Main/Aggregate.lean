@@ -269,10 +269,20 @@ theorem absorb_head (m : ℕ) : aggS0.absorbAll (Batch.childCountCells m) dsObse
 noncomputable def aggRounds (rd : Reader) (σ : Val) : List (E × E) :=
   (List.range 23).map fun k => (memAt rd (σ (.n (val% «aggregate_claims» "bc_msgs"))) (1 + 2 * k), memAt rd (σ (.n (val% «aggregate_claims» "bc_msgs"))) (2 + 2 * k))
 
+/-- Research build: the matrix sumcheck's rounds `aggregate_claims` hints, read off the memory at
+`mat_sumcheck_msgs` past its nonce (`MAT_LAM_WORDS = 1`, `BC_ROUND_WORDS = 2`, `MATRIX_VARS = 28` rounds). -/
+noncomputable def aggMatRounds (rd : Reader) (σ : Val) : List (E × E) :=
+  (List.range 28).map fun k => (memAt rd (σ (.n (val% «aggregate_claims» "mat_msgs"))) (1 + 2 * k),
+    memAt rd (σ (.n (val% «aggregate_claims» "mat_msgs"))) (2 + 2 * k))
+
 /-- **`aggregate_claims`' hints**, read off its valuation and the memory: the proof of work's nonce,
-`bc_sumcheck_msgs`' first word, the rounds after it, the bytecode's value `bc_star_hint`. -/
+`bc_sumcheck_msgs`' first word, the rounds after it, the bytecode's value `bc_star_hint`; research
+build: the matrix batch's nonce, `mat_sumcheck_msgs`' first word, its rounds after it, and `A0`'s and
+`B0`'s values `mat_stars_hint` (`BatchingHints`' six fields, in order). -/
 noncomputable def aggHints (rd : Reader) (σ : Val) : BatchingHints :=
-  ⟨memAt rd (σ (.n (val% «aggregate_claims» "bc_msgs"))) 0, aggRounds rd σ, σ (.n (val% «aggregate_claims» "bytecode_star"))⟩
+  ⟨memAt rd (σ (.n (val% «aggregate_claims» "bc_msgs"))) 0, aggRounds rd σ, σ (.n (val% «aggregate_claims» "bytecode_star")),
+    memAt rd (σ (.n (val% «aggregate_claims» "mat_msgs"))) 0, aggMatRounds rd σ,
+    (σ (.n (val% «aggregate_claims» "mat_stars[0]")), σ (.n (val% «aggregate_claims» "mat_stars[1]")))⟩
 
 theorem pairs_getD : ∀ (l : List (E × E)) (i : ℕ),
     (l.flatMap fun g => [g.1, g.2]).getD (2 * i) 0 = (l.getD i 0).1 ∧
@@ -317,12 +327,36 @@ relation below `coreProgram.Rel`), the meaning holds with the hints `aggHints rd
 def MeaningAggregateClaimsW (rd : Reader) (h : BatchingHints) : List E → List E → Prop
   | [ncg, cpi, cfresh, ccarried, dst, tabs], rets => WinTabs rd tabs →
       ∀ m, 1 ≤ m → m ≤ 16 → ncg = gen ^ m →
-      rets = [] ∧ ∃ out : DeferredBytecodeClaim,
-        out.bytecodePoint.length = bytecodeVars ∧ ReadsAt rd dst out.cells ∧
+      rets = [] ∧ ∃ out : DeferredClaim,
+        out.bytecodePoint.length = bytecodeVars ∧ out.matrix.point.length = 2 * blake3R1csLogSize ∧
+          ReadsAt rd dst (DeferredBytecodeClaim.cells out.toBytecodeClaim ++ out.matrix.cells) ∧
         ∀ cs : List ChildClaims, cs.length = m →
           (∀ c (hc : c < cs.length), ChildWordsAt rd cpi cfresh ccarried c cs[c]) →
           batch cs h = some out
   | _, _ => False
+
+/-- Research build, open: **the matrix batch's tail of `aggregate_claims`** at a valuation (its body
+from `mat_sumcheck_msgs` on: the grind and the squeeze of `λ_m`, `m_chain`, the second
+`batch_sumcheck` over `MATRIX_VARS` variables, the two `eqtree`s, `w_sums` with `flock_lag_nums`, the
+final check and the stores at `defer_stmt · g^24`): a matrix claim of `2 · blake3R1csLogSize`
+coordinates is written after the bytecode claim, and for every list of `m` children whose words the
+memory holds it is the statement's matrix batch (`Batch.matTail`) on the bytecode sumcheck's challenges
+and the sponge it leaves, with the hints `aggHints rd σ`. Not proved: it needs the meanings of the
+tail's callees and loops and the matrix weights' algebra (`matrixBatchedWeights`). As
+`MeaningAggregateClaimsW`: with the window tables at `tabs`, for `n_children_g = g^m`, `1 ≤ m ≤ 16`. -/
+def AggMatTail (rd : Reader) (σ : Val) : Prop :=
+  WinTabs rd (σ (.n (val% «aggregate_claims» "tabs"))) →
+  ∃ mc : DeferredMatrixClaim, mc.point.length = 2 * blake3R1csLogSize ∧
+    ReadsAt rd (σ (.n (val% «aggregate_claims» "defer_stmt")) * gen ^ 24) mc.cells ∧
+    ∀ m, 1 ≤ m → m ≤ 16 → σ (.n (val% «aggregate_claims» "n_children_g")) = gen ^ m →
+      ∀ cs : List ChildClaims, cs.length = m →
+      (∀ c (hc : c < cs.length), ChildWordsAt rd (σ (.n (val% «aggregate_claims» "child_pi")))
+        (σ (.n (val% «aggregate_claims» "child_fresh"))) (σ (.n (val% «aggregate_claims» "child_carried"))) c cs[c]) →
+      Batch.matTail cs (aggHints rd σ) (aggRun cs (aggHints rd σ)).1.1
+        (Batch.rsRun (aggHints rd σ).sumcheckMessages
+          (Batch.batchedClaim cs (aggLam cs (aggHints rd σ).lambdaGrindNonce).1)
+          ⟨aggN cs (aggHints rd σ).lambdaGrindNonce, [], none⟩).2 =
+        some ⟨⟨(aggRun cs (aggHints rd σ)).1.1, σ (.n (val% «aggregate_claims» "bytecode_star"))⟩, mc⟩
 
 /-- The cells of a nonce's permutation: the nonce's two cells, six zeros, the capacity of the
 permutation of four waiting scalars. -/
@@ -334,11 +368,13 @@ theorem nonce_ins {s : Fs} (hs : s.pend.length = 4) (n : E) :
   rfl
 
 /-- **`aggregate_claims` at a valuation** writes the batching, with the hints `aggHints rd σ`, of
-the children whose words the memory holds. -/
+the children whose words the memory holds, where its matrix batch's tail is the statement's
+(`AggMatTail`, open). -/
 theorem aggregate_claims_val {C : CallRel} {rd : Reader} (hm : MemOk rd)
     (hle : CallRel.Le C (coreProgram.Rel rd))
     {σ : Val} {args rets : List E} (hpar : (fn% «aggregate_claims»).params.map σ = args)
-    (hbC : Stmt.HoldsList C rd σ (Fn.body fn% «aggregate_claims») False (fun rs => rs = rets)) :
+    (hbC : Stmt.HoldsList C rd σ (Fn.body fn% «aggregate_claims») False (fun rs => rs = rets))
+    (hT : AggMatTail rd σ) :
     MeaningAggregateClaimsW rd (aggHints rd σ) args rets := by
   have hb := holdsList_mono hle _ id (fun _ h => h) hbC
   have hok := agg_ok
@@ -382,9 +418,14 @@ theorem aggregate_claims_val {C : CallRel} {rd : Reader} (hm : MemOk rd)
     simpa using this
   have hptl : (bsRun rounds (σ (.n (val% «aggregate_claims» "bc_running@1"))) ⟨[σ (.n (val% «aggregate_claims» "nxt[8]@2")), σ (.n (val% «aggregate_claims» "nxt[9]@2")), σ (.n (val% «aggregate_claims» "nxt[10]@2")), σ (.n (val% «aggregate_claims» "nxt[11]@2")),
       σ (.n (val% «aggregate_claims» "nxt[12]@2"))], []⟩).1.1.length = 23 := by rw [bsRun_len, hrl]
-  refine ⟨⟨(bsRun rounds (σ (.n (val% «aggregate_claims» "bc_running@1"))) ⟨[σ (.n (val% «aggregate_claims» "nxt[8]@2")), σ (.n (val% «aggregate_claims» "nxt[9]@2")), σ (.n (val% «aggregate_claims» "nxt[10]@2")),
-    σ (.n (val% «aggregate_claims» "nxt[11]@2")), σ (.n (val% «aggregate_claims» "nxt[12]@2"))], []⟩).1.1, σ (.n (val% «aggregate_claims» "bytecode_star"))⟩, hptl, ?_, ?_⟩
-  · -- the claim written
+  obtain ⟨mc, hmcl, hmcr, hmc⟩ := hT hW
+  refine ⟨⟨⟨(bsRun rounds (σ (.n (val% «aggregate_claims» "bc_running@1"))) ⟨[σ (.n (val% «aggregate_claims» "nxt[8]@2")), σ (.n (val% «aggregate_claims» "nxt[9]@2")), σ (.n (val% «aggregate_claims» "nxt[10]@2")),
+    σ (.n (val% «aggregate_claims» "nxt[11]@2")), σ (.n (val% «aggregate_claims» "nxt[12]@2"))], []⟩).1.1, σ (.n (val% «aggregate_claims» "bytecode_star"))⟩, mc⟩, hptl, hmcl, ?_, ?_⟩
+  · -- the claims written: the bytecode's, then (`AggMatTail`) the matrices'
+    have hbl : (DeferredBytecodeClaim.cells ⟨(bsRun rounds (σ (.n (val% «aggregate_claims» "bc_running@1"))) ⟨[σ (.n (val% «aggregate_claims» "nxt[8]@2")), σ (.n (val% «aggregate_claims» "nxt[9]@2")),
+        σ (.n (val% «aggregate_claims» "nxt[10]@2")), σ (.n (val% «aggregate_claims» "nxt[11]@2")), σ (.n (val% «aggregate_claims» "nxt[12]@2"))], []⟩).1.1, σ (.n (val% «aggregate_claims» "bytecode_star"))⟩).length = 24 := by
+      simp [DeferredBytecodeClaim.cells, hptl]
+    refine readsAt_append.mpr ⟨?_, by rw [hbl]; exact hmcr⟩
     intro k hk
     simp only [DeferredBytecodeClaim.cells, List.length_append, List.length_cons, List.length_nil,
       hptl] at hk
@@ -546,21 +587,24 @@ theorem aggregate_claims_val {C : CallRel} {rd : Reader} (hm : MemOk rd)
       ⟨[σ (.n (val% «aggregate_claims» "nxt[8]@2")), σ (.n (val% «aggregate_claims» "nxt[9]@2")), σ (.n (val% «aggregate_claims» "nxt[10]@2")), σ (.n (val% «aggregate_claims» "nxt[11]@2")), σ (.n (val% «aggregate_claims» "nxt[12]@2"))], []⟩).1.1 = σ (.n (val% «aggregate_claims» "s32#1")) := by
     rw [hagg, ← memAt_of_load (load_sound hl194 hat), isMul_sound hm193 hat, hN, W]
     rfl
-  -- the check
-  rw [batch_fs, ite_pos' hpowOk, hrun, hw, ← h115, assertEq_sound hae hat, isMul_sound hm195 hat]
-  exact ite_pos' rfl
+  -- the check, then the matrix batch (`AggMatTail`)
+  have hcheck : (aggRun cs (aggHints rd σ)).1.2 = (aggHints rd σ).finalBytecodeValue *
+      Batch.batchedBytecodeWeight cs (aggLam cs (aggHints rd σ).lambdaGrindNonce).1 (aggRun cs (aggHints rd σ)).1.1 := by
+    rw [hrun, hw, ← h115, assertEq_sound hae hat, isMul_sound hm195 hat]
+    rfl
+  rw [batch_fs, ite_pos' hpowOk, ite_pos' hcheck, hmc m hm1 hm16 hN cs hcl hcw, hrun]
 
 /-- **`aggregate_claims`' core IR writes the batching of the children whose words the memory
-holds**, on a memory image. -/
+holds**, on a memory image. Research build, open: the matrix batch's tail (`AggMatTail`). -/
 theorem aggregate_claims_holds : aggregate_claims_sound_Spec := by
   intro rd hm args rets hrel
   obtain ⟨σ, hpar, hb⟩ := (rel_iff_sem find_aggregate_claims _ _).mp hrel
-  have h := aggregate_claims_val hm (fun _ _ _ h => h) hpar hb
+  have h := aggregate_claims_val hm (fun _ _ _ h => h) hpar hb ?_
   match args, h with
   | [ncg, cpi, cfresh, ccarried, dst, tabs], h =>
     intro hW m hm1 hm16 hN
-    obtain ⟨hr, out, hl, hrd, hb⟩ := h hW m hm1 hm16 hN
-    exact ⟨hr, aggHints rd σ, out, hl, hrd, hb⟩
+    obtain ⟨hr, out, hl, hlm, hrd, hb⟩ := h hW m hm1 hm16 hN
+    exact ⟨hr, aggHints rd σ, out, hl, hlm, hrd, hb⟩
   | [], h | [_], h | [_, _], h | [_, _, _], h | [_, _, _, _], h | [_, _, _, _, _], h => exact h.elim
   | _ :: _ :: _ :: _ :: _ :: _ :: _ :: _, h => exact h.elim
 
