@@ -139,11 +139,23 @@ def spEqPtr (sp : List Atom) (p q : V) : Bool :=
       | _ => false
     | _ => false
 
-/-- `x` and `y` one word on `sp`: the same value, or loads at one offset through equal pointers (`spEqPtr`). -/
+/-- `w` and `w'` set to one constant word by atoms of `sp`. -/
+def spSameWord (sp : List Atom) (w w' : V) : Bool :=
+  match spWord sp w, spWord sp w' with
+  | some c, some c' => c == c'
+  | _, _ => false
+
+/-- `x` and `y` one word on `sp`: the same value, loads at one offset through equal pointers (`spEqPtr`),
+or products of one value by two values set to one constant word (`spSameWord`, as a loop's end recomputed
+for its guard). -/
 def spEq (sp : List Atom) (x y : V) : Bool :=
-  x == y || sp.any fun
+  x == y || sp.any (fun
     | .load x' p o => x' == x && sp.any fun
       | .load y' q o' => y' == y && o == o' && spEqPtr sp p q
+      | _ => false
+    | _ => false) || sp.any fun
+    | .mul x' u w => x' == x && sp.any fun
+      | .mul y' u' w' => y' == y && u == u' && spSameWord sp w w'
       | _ => false
     | _ => false
 

@@ -381,7 +381,7 @@ theorem main_core {rd : Reader} {m : MainIn} {M : ℕ} (hl : Sig.MemOK rd M) (hM
   have hAgg : ∀ a ∈ atomsIn mAgg, a.Holds rd σ :=
     blk (fun s hs => by clear * - hs; simp only [mFlat, List.mem_append]; tauto)
       (fun _ a ha haS => by have := mem_storesIn sAg ha haS; simp at this)
-  have v465 : σ (.n (val% «main» "s63.e.s0#1")) = m.et * word 133823759239872512 0 := by
+  have v465 : σ (.n (val% «main» "s67.e.s0#1")) = m.et * word 133823759239872512 0 := by
     rw [gM 444 46 443 (by norm_num) (by norm_num) (by decide +kernel),
       gC 443 (word 133823759239872512 0) (by decide +kernel), hO (by decide)]
     simp [mOrc]

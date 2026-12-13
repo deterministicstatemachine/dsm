@@ -106,8 +106,8 @@ theorem vsMapsT_holds {κ : ℕ} (hκ : κ ≤ 32) (hκw : winTabBits ≤ κ) (L
     (hcap : [σ (.n (val% «verify_sub» "fs0@5")), σ (.n (val% «verify_sub» "fs1@5")), σ (.n (val% «verify_sub» "fs2@5")), σ (.n (val% «verify_sub» "fs3@5")), σ (.n (val% «verify_sub» "fs4@5"))] = capOf s.perm)
     (h : Stmt.HoldsList C L.read σ vsMapsT next kret) :
     ∃ chs : List E, chs.length = 16 ∧ (∀ i < 16, σ (.n (vsCh i)) = chs.getD i 0) ∧
-      ReadsAt L.read (σ (.n (val% «verify_sub» "map_challenges"))) chs ∧ LoadHolds L.read (σ (.n (val% «verify_sub» "cursor@4"))) 0 (σ (.n (val% «verify_sub» "s63.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))) ∧
-      (∀ point sl : List E, RunsTo (ringSwitch point sl) s [σ (.n (val% «verify_sub» "s63.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))]
+      ReadsAt L.read (σ (.n (val% «verify_sub» "map_challenges"))) chs ∧ LoadHolds L.read (σ (.n (val% «verify_sub» "cursor@4"))) 0 (σ (.n (val% «verify_sub» "s72.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))) ∧
+      (∀ point sl : List E, RunsTo (ringSwitch point sl) s [σ (.n (val% «verify_sub» "s72.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))]
         (ringTarget sl (chs.take ringMapWidth) (chs.drop ringMapWidth),
           fun r ↦ ringWeight point r
             (ringCoefficients (chs.take ringMapWidth) (chs.drop ringMapWidth)))
@@ -127,8 +127,8 @@ theorem vsMapsT_holds {κ : ℕ} (hκ : κ ≤ 32) (hκw : winTabBits ≤ κ) (L
   obtain ⟨-, h⟩ := h
   obtain ⟨hl, hn⟩ := loads_map vsCh (List.range 16) h
   -- the nonce's permutation
-  set S := s.nonceState (σ (.n (val% «verify_sub» "s63.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))) with hS
-  have habs : s.absorb (σ (.n (val% «verify_sub» "s63.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))) dsPowNonce = ⟨capOf s.perm, [(σ (.n (val% «verify_sub» "s63.i0:fs_grind_squeeze.s0.e.s0.e.s0#0")), dsPowNonce)]⟩ := by
+  set S := s.nonceState (σ (.n (val% «verify_sub» "s72.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))) with hS
+  have habs : s.absorb (σ (.n (val% «verify_sub» "s72.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))) dsPowNonce = ⟨capOf s.perm, [(σ (.n (val% «verify_sub» "s72.i0:fs_grind_squeeze.s0.e.s0.e.s0#0")), dsPowNonce)]⟩ := by
     simp [Fs.absorb, hs, rateScalars]
   have hcells : cells13 ((vsRun 588 13).map σ) = cellsOfState S false := by
     rw [hS, Fs.nonceState, habs]
@@ -146,15 +146,15 @@ theorem vsMapsT_holds {κ : ℕ} (hκ : κ ≤ 32) (hκw : winTabBits ≤ κ) (L
   have hc1 : σ (.n (val% «verify_sub» "nxt[1]@20")) = cellsOfState S false 1 := hc 1
   -- the grind
   simp only [List.map_cons, List.map_nil] at hg
-  have hW : WinTabs L.read (σ (.n (val% «verify_sub» "s63.i0:fs_grind_squeeze.s0.e.s0.e.s1#1"))) := maps_winTabs_of hwin h619
+  have hW : WinTabs L.read (σ (.n (val% «verify_sub» "s72.i0:fs_grind_squeeze.s0.e.s0.e.s1#1"))) := maps_winTabs_of hwin h619
   have hgm := (grind_check_holds 13 (by decide) hκ hκw L _ _ hW []).1 (hC _ _ _ hg)
   simp only [MeaningGrindCheck] at hgm
   have hb : _root_.LeanVM.Parameters.Whir.batchGrindingBits ≠ 0 := by decide
-  have hok : s.GrindOk _root_.LeanVM.Parameters.Whir.batchGrindingBits (σ (.n (val% «verify_sub» "s63.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))) := by
+  have hok : s.GrindOk _root_.LeanVM.Parameters.Whir.batchGrindingBits (σ (.n (val% «verify_sub» "s72.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))) := by
     refine (grindOk_iff hb _).2 ?_
     rw [← hS, ← hc1]
     exact hgm.2
-  have g := runsToG_grind hb s (σ (.n (val% «verify_sub» "s63.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))) (hok.resolve_left hb)
+  have g := runsToG_grind hb s (σ (.n (val% «verify_sub» "s72.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))) (hok.resolve_left hb)
   -- the challenges
   have hcap0 : capOf S = (vsRun (vsChCap 0) 5).map σ := by
     simp only [capOf, vsChCap, ↓reduceIte, vsRun5_map]

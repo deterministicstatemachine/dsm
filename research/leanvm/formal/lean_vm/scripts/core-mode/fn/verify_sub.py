@@ -1,5 +1,5 @@
 """`verify_sub`'s rules: its exponent family (`CoreMode.vsExp`, `EndExec.VsQ`)."""
-from fnrules import val, lean_def
+from fnrules import val, lean_def, guest_const
 
 CAPE = 2 ** 62
 
@@ -95,11 +95,21 @@ def vs_st(g):
     return calls + arms
 
 
+# its loop `for xk in mul_range(1, tau_flock_g)` (the slices' point over the BLAKE3 table's instance coordinates) runs
+# `tau` times, `tau_flock_g` the BLAKE3 table's log height, which `verify_tables` certifies below `N_COLUMN_LOGS`
+_FLOCK_Z_ITERS = guest_const('N_COLUMN_LOGS') - 1
+
+
 def vs_counts(C, k):
     """Its instructions at each opening arm, at the opcode index `k`, from the `V` counts."""
     import vscount
     n, osN = vscount.L('verify_sub'), C.g.os_names()
-    return [C.walk(k, n, dispatch=lambda fs: C.stat(k, osN[c]) if fs == osN else None) for c in range(len(osN))]
+    lp = vscount.L('verify_sub_loop0')
+
+    def call_if(f):
+        assert f == lp, f
+        return _FLOCK_Z_ITERS * C.loop(k, f)
+    return [C.walk(k, n, call_if, dispatch=lambda fs: C.stat(k, osN[c]) if fs == osN else None) for c in range(len(osN))]
 
 
 def count_parts(g, OPS):
@@ -111,10 +121,10 @@ def count_parts(g, OPS):
     rw = vscount.ratio_words()
     rb = [rw[st[1]] for st in g.fns[g.by[vscount.L('verify_sub')]]['body'] if st[0] == 'call' and st[1] in rw]
     assert len(rb) == 2, rb
-    T = [vs_counts(C, k) for k in range(6)]
+    T = [vs_counts(C, k) for k in range(len(OPS))]
 
     def out():
-        for c in range(A): print('vscount: arm %d: %s' % (c, [T[k][c] for k in range(6)]))
+        for c in range(A): print('vscount: arm %d: %s' % (c, [T[k][c] for k in range(len(OPS))]))
     return [
         dict(mod='VsCountData', key=0,
              names=['/-- The core indices of `open_stacked__L{c}`, `c < %d`. -/\ndef osJ : List ℕ := %s\n'

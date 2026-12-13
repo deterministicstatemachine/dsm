@@ -161,7 +161,7 @@ structure MVals (rd : Reader) (σ : Val) (m : MainIn) : Prop where
   v436 : σ (.n (val% «main» "s57#0")) = m.a409 * gen ^ m.nc
   v448 : σ (.n (val% «main» "da")) = m.aDa * gen ^ (2 * m.pick)
   v451 : σ (.n (val% «main» "s63#1")) = gen ^ m.nc + 1
-  v465 : σ (.n (val% «main» "s63.e.s0#1")) = m.et * word 133823759239872512 0
+  v465 : σ (.n (val% «main» "s67.e.s0#1")) = m.et * word 133823759239872512 0
   r476 : σ (.n (val% «main» "own_0~2")) = (digestHalves m.dap).1
   r477 : σ (.n (val% «main» "own_0~3")) = (digestHalves m.dap).2
   v480 : σ (.n (val% «main» "s66#0")) = 1

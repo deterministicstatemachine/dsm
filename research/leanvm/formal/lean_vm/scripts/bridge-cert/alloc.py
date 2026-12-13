@@ -426,9 +426,15 @@ def fr_data(F, A, fb, np, locs, extra, fs, cal):
         return p == q or any(a[0] == 'mul' and a[1] == p and any(
             c[0] == 'mul' and c[1] == q and c[2:] == a[2:] for c in sp) for a in sp)
 
+    def sp_same_word(w, w2):
+        c, c2 = sp_word(w), sp_word(w2)
+        return c is not None and c2 is not None and c == c2
+
     def sp_eq(x, y):
         return x == y or any(a[0] == 'load' and a[1] == x and any(
-            c[0] == 'load' and c[1] == y and c[3] == a[3] and sp_eq_ptr(a[2], c[2]) for c in sp) for a in sp)
+            c[0] == 'load' and c[1] == y and c[3] == a[3] and sp_eq_ptr(a[2], c[2]) for c in sp) for a in sp) or \
+            any(a[0] == 'mul' and a[1] == x and any(
+                c[0] == 'mul' and c[1] == y and c[2] == a[2] and sp_same_word(a[3], c[3]) for c in sp) for a in sp)
 
     def guard(b, a1, e):
         for a in sp:
@@ -446,9 +452,12 @@ def fr_data(F, A, fb, np, locs, extra, fs, cal):
             continue
         args = st[2] if st[0] == 'call' else st[3]
         rets = st[3] if st[0] == 'call' else (st[4] if st[0] == 'dispatch' else [])
+        # `stCallee`: a call's or a loop entry's callee, `""` for a dispatch
+        callee = st[1] if st[0] == 'call' else (st[2] if st[0] == 'callIf' else '')
         for off, h in frames:
             site = F['sites'][h[1]]
-            if list(site[0]) != list(args) or list(site[1]) != list(rets):
+            # `AlignCtx.siteAt`, by `B2C.Site.keys`: the site's callee is this one or `""` (a dispatch's)
+            if site[5] not in ('', callee) or list(site[0]) != list(args) or list(site[1]) != list(rets):
                 continue
             ok = False
             if h[0] == 'alloc' and st[0] == 'call':

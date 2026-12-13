@@ -524,12 +524,36 @@ theorem spEqPtr_spec {sp : List Atom} {rd : Reader} {σ : Val} (hsp : ∀ a ∈ 
     | _ => simp at hq
   | _ => simp at hp
 
+theorem spSameWord_spec {sp : List Atom} {rd : Reader} {σ : Val} (hsp : ∀ a ∈ sp, a.Holds rd σ) {w w' : V}
+    (h : spSameWord sp w w' = true) : σ w = σ w' := by
+  unfold spSameWord at h
+  split at h
+  · rename_i c c' h1 h2
+    simp only [beq_iff_eq] at h
+    subst h
+    exact (hsp _ (spWord_spec h1)).trans (hsp _ (spWord_spec h2)).symm
+  · simp at h
+
 theorem spEq_spec {sp : List Atom} {rd : Reader} {σ : Val} (hsp : ∀ a ∈ sp, a.Holds rd σ) {x y : V}
     (h : spEq sp x y = true) : σ x = σ y := by
   unfold spEq at h
   simp only [Bool.or_eq_true, beq_iff_eq, List.any_eq_true] at h
-  rcases h with rfl | ⟨a, ha, hp⟩
+  rcases h with (rfl | ⟨a, ha, hp⟩) | ⟨a, ha, hp⟩
   · rfl
+  rotate_left
+  · cases a with
+    | mul x' u w =>
+      simp only [Bool.and_eq_true, beq_iff_eq, List.any_eq_true] at hp
+      obtain ⟨rfl, c, hc, hq⟩ := hp
+      cases c with
+      | mul y' u' w' =>
+        simp only [Bool.and_eq_true, beq_iff_eq] at hq
+        obtain ⟨⟨rfl, rfl⟩, hw⟩ := hq
+        have h1 : σ x' = σ u * σ w := hsp _ ha
+        have h2 : σ y' = σ u * σ w' := hsp _ hc
+        rw [h1, h2, spSameWord_spec hsp hw]
+      | _ => simp at hq
+    | _ => simp at hp
   cases a with
   | load x' p o =>
     simp only [Bool.and_eq_true, beq_iff_eq, List.any_eq_true] at hp
