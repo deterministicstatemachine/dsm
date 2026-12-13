@@ -1,5 +1,6 @@
 //! Review tests (independent soundness review of fx_hash1 / fx_hash2 / fx_edge / fx_inner / fx_chunk16s and their
-//! three callers in guests/econ_final.py).
+//! three callers in guests/econ_final.py), and the same for fx_hash3 and the release leaf (fx_release), which reads
+//! one copy of the release at four alignments.
 //!
 //! Part A, the helpers alone, at each caller's constants, on random bytes. A message is modelled here from BLAKE3's
 //! definition, not from the guest: chunk c is "inner" when it lies wholly in one source, else "edge"; the edge
@@ -8,8 +9,8 @@
 //! chaining value the guest makes is compared with the blake3 crate's for that message. The small buffer is exactly
 //! as long as the model says is read, a buffer of random cells follows it, and the run must read no unwritten cell.
 //!
-//! Part B, the callers themselves (fx_authority, fx_successor with t = 0 and t = 74, ef_carry) on Core's vectors:
-//! the honest run, the run on changed evidence, and hints changed one cell or byte at a time.
+//! Part B, the callers themselves (fx_authority, fx_successor with t = 0 and t = 74, ef_carry, fx_release) on Core's
+//! vectors: the honest run, the run on changed evidence, and hints changed one cell or byte at a time.
 mod common;
 
 use lean_vm_core::cpu::execute;
@@ -58,6 +59,9 @@ struct Cfg {
     name: String,
     ln: usize,
     srcs: Vec<(usize, usize)>,
+    /// A block two sources lie in reads the first of them, and the second's bytes in it are the small buffer's
+    /// (fx_hash3, the release's address). Without it a byte is its source's wherever a source holds it.
+    first_in_block: bool,
 }
 
 fn cfgs() -> Vec<Cfg> {
@@ -70,21 +74,23 @@ fn cfgs() -> Vec<Cfg> {
     assert_eq!((au, su, od, tip), (35, 39, 37, 130));
     let mut out = vec![
         // The merge's claim id: the entry tag (25 bytes and a zero byte), the claim; its signature to the end.
-        Cfg { name: "merge".into(), ln: 26 + efp::CLAIM_BYTES, srcs: vec![(26 + efp::CLAIM_SIG_AT, sig)] },
+        Cfg { name: "merge".into(), ln: 26 + efp::CLAIM_BYTES, srcs: vec![(26 + efp::CLAIM_SIG_AT, sig)], first_in_block: false },
         Cfg {
             name: "authority".into(),
             ln: au + efp::AUTHORITY_BYTES,
             srcs: vec![(au + efp::AUTHORITY_SIG_AT[0], sig), (au + efp::AUTHORITY_SIG_AT[1], sig)],
+            first_in_block: false,
         },
     ];
     for t in efp::SUCCESSOR_TAILS {
         // The operation's signature starts at the operation's byte 213; the units are its bytes 6 .. 49,846.
-        out.push(Cfg { name: format!("digest t={t}"), ln: od + 50_069 + t, srcs: vec![(od + 219, 3115)] });
-        out.push(Cfg { name: format!("tip t={t}"), ln: tip + 50_069 + t + 4 + 32 + 1, srcs: vec![(tip + 219, 3115)] });
+        out.push(Cfg { name: format!("digest t={t}"), ln: od + 50_069 + t, srcs: vec![(od + 219, 3115)], first_in_block: false });
+        out.push(Cfg { name: format!("tip t={t}"), ln: tip + 50_069 + t + 4 + 32 + 1, srcs: vec![(tip + 219, 3115)], first_in_block: false });
         out.push(Cfg {
             name: format!("evidence t={t}"),
             ln: su + efp::SUCCESSOR_BYTES + t,
             srcs: vec![(su + 106 + 219, 3115), (su + efp::SUCCESSOR_SIG_AT + t, sig)],
+            first_in_block: false,
         });
     }
     // What the guest's call sites state, as read there.
@@ -141,6 +147,11 @@ fn case(cfg: &Cfg, seed: u64, pad: Pad, zero_under: bool) -> Case {
     let mut rng = Rng(seed | 1);
     let srcs: Vec<Vec<u8>> = cfg.srcs.iter().map(|&(_, n)| rng.bytes(16 * n)).collect();
     let src_at = |p: usize| -> Option<u8> {
+        if cfg.first_in_block {
+            let block = 64 * (p / 64);
+            let ((a, n), b) = cfg.srcs.iter().zip(&srcs).find(|((a, n), _)| *a < block + 64 && block < a + 16 * n)?;
+            return (*a <= p && p < a + 16 * n).then(|| b[p - a]);
+        }
         cfg.srcs.iter().zip(&srcs).find(|((a, n), _)| *a <= p && p < a + 16 * n).map(|((a, _), b)| b[p - a])
     };
     let mut msg = vec![0u8; cfg.ln];
@@ -233,6 +244,34 @@ def t_h2(ln: Const, a1: Const, n1: Const, a2: Const, n2: Const, pcn: Const):
     return
 
 
+def t_h3(ln: Const, a1: Const, n1: Const, a2: Const, n2: Const, a3: Const, n3: Const, pcn: Const):
+    pc = HeapBuf(GEN ** pcn)
+    gd = HeapBuf(GEN ** 8)
+    ch = HeapBuf(GEN ** (2 * ((ln + 1023) // 1024)))
+    ct = HeapBuf(GEN ** ((ln + 1023) // 1024))
+    wt = HeapBuf(GEN ** (2 * ((ln + 1023) // 1024)))
+    mk = HeapBuf(GEN ** ((ln + 1023) // 1024))
+    hint_witness(pc[0:pcn], "t_own")
+    hint_witness(gd[0:8], "t_guard")
+    hint_witness(wt[0:2 * ((ln + 1023) // 1024)], "t_want")
+    hint_witness(mk[0:(ln + 1023) // 1024], "t_mask")
+    for c in unroll(0, (ln + 1023) // 1024):
+        ct[GEN ** c] = c
+    s1 = fx_srcbuf(n1)
+    hint_witness(s1[4:4 + n1], "t_src")
+    s2 = fx_srcbuf(n2)
+    hint_witness(s2[4:4 + n2], "t_src")
+    s3 = fx_srcbuf(n3)
+    hint_witness(s3[4:4 + n3], "t_src")
+    fx_hash3(pc, ch, ct, ln, s1, a1, n1, s2, a2, n2, s3, a3, n3)
+    for c in unroll(0, (ln + 1023) // 1024):
+        d0 = (ch[GEN ** (2 * c)] + wt[GEN ** (2 * c)]) * mk[GEN ** c]
+        d1 = (ch[GEN ** (2 * c + 1)] + wt[GEN ** (2 * c + 1)]) * mk[GEN ** c]
+        assert d0 == 0
+        assert d1 == 0
+    return
+
+
 def main():
 "#,
     );
@@ -242,7 +281,10 @@ def main():
             [(a1, n1), (a2, n2)] => {
                 s.push_str(&format!("    t_h2({}, {a1}, {n1}, {a2}, {n2}, {})\n", c.ln, c.own_cells()))
             }
-            _ => panic!("one or two sources"),
+            [(a1, n1), (a2, n2), (a3, n3)] => {
+                s.push_str(&format!("    t_h3({}, {a1}, {n1}, {a2}, {n2}, {a3}, {n3}, {})\n", c.ln, c.own_cells()))
+            }
+            _ => panic!("one, two or three sources"),
         }
     }
     s.push_str("    return\n");
@@ -298,16 +340,20 @@ fn all_cvs(cfg: &Cfg, case: &Case) -> Vec<D32> {
 /// Which chunks of each configuration the guest's value differs from the model's in: found one configuration and one
 /// chunk at a time, only when the whole run fails.
 fn mismatches(cfgs: &[Cfg], cases: &[Case], want: &[Vec<D32>]) -> Vec<(String, usize)> {
+    mismatches_of(harness(), cfgs, cases, want)
+}
+
+fn mismatches_of(p: &isa::Program, cfgs: &[Cfg], cases: &[Case], want: &[Vec<D32>]) -> Vec<(String, usize)> {
     let mut bad = Vec::new();
     for (i, cfg) in cfgs.iter().enumerate() {
         let only = |pick: &dyn Fn(usize) -> bool| -> Vec<Vec<bool>> {
             cfgs.iter().enumerate().map(|(j, c)| (0..c.chunks()).map(|k| j == i && pick(k)).collect()).collect()
         };
-        if run_harness(cases, want, &only(&|_| true)).is_ok() {
+        if run_harness_of(p, cases, want, &only(&|_| true)).is_ok() {
             continue;
         }
         for k in 0..cfg.chunks() {
-            if run_harness(cases, want, &only(&|x| x == k)).is_err() {
+            if run_harness_of(p, cases, want, &only(&|x| x == k)).is_err() {
                 bad.push((cfg.name.clone(), k));
             }
         }
@@ -392,7 +438,7 @@ fn zz_no_block_holds_two_sources() {
 /// whatever chunk values are stated.
 #[test]
 fn zz_two_sources_in_one_block_are_refused() {
-    let cfg = Cfg { name: "two in a block".into(), ln: 4300, srcs: vec![(100, 128), (2160, 128)] };
+    let cfg = Cfg { name: "two in a block".into(), ln: 4300, srcs: vec![(100, 128), (2160, 128)], first_in_block: false };
     assert_eq!(((100 + 2048 - 1) / 64, 2160 / 64), (33, 33));
     let p = program_with(&harness_main(std::slice::from_ref(&cfg)));
     let k = case(&cfg, 4242, Pad::Zero, false);
@@ -408,6 +454,160 @@ fn zz_two_sources_in_one_block_are_refused() {
     let other = Case { own: k.own.clone(), srcs: k.srcs.clone(), msg: dropped };
     let want = vec![all_cvs(&cfg, &other)];
     assert!(run_harness_of(&p, std::slice::from_ref(&other), &want, &[vec![true; 5]]).is_err(), "the second source left out");
+}
+
+// ------------------------------------------------------------------------------------ part A, the release's four
+
+/// The release's four messages, as fx_release's call sites state them: the entry's evidence's address, the entry's
+/// signing message, the body's signing message, the release's address. One run of 6,265 cells in all four, at four
+/// alignments; the entry's signature in the last two; the release's in the last.
+fn release_cfgs() -> Vec<Cfg> {
+    use vault_step::econ::{TAG_AUTHORITY_EVIDENCE, TAG_DIRECTORY_ENTRY, TAG_RELEASE, TAG_RELEASE_SIGN};
+    let sig = vault_step::spx::SIG_BYTES / 16;
+    let (cells_from, cells_to) = efp::RELEASE_CELLS;
+    let n = cells_to - cells_from;
+    // The address's message: the tag and a zero byte, then the envelope. The body from the envelope's byte 4, the
+    // entry's body from 327, its evidence from 1,722 (crate::econ_final_program::release_fact_unchecked's ranges).
+    let ad = TAG_RELEASE.len() + 1;
+    let at = |tag: &[u8], from: usize, a: usize| a + tag.len() + 1 - (ad + from);
+    let cells = 16 * cells_from;
+    let (es, rs) = (ad + efp::RELEASE_ENTRY_SIG_AT, ad + efp::RELEASE_SIG_AT);
+    let out = vec![
+        Cfg {
+            name: "release evidence".into(),
+            ln: TAG_AUTHORITY_EVIDENCE.len() + 1 + efp::AUTHORITY_EVIDENCE_BYTES,
+            srcs: vec![(at(TAG_AUTHORITY_EVIDENCE, 1722, cells), n)],
+            first_in_block: false,
+        },
+        Cfg {
+            name: "release entry".into(),
+            ln: TAG_DIRECTORY_ENTRY.len() + 1 + (102_148 - 327),
+            srcs: vec![(at(TAG_DIRECTORY_ENTRY, 327, cells), n)],
+            first_in_block: false,
+        },
+        Cfg {
+            name: "release body".into(),
+            ln: TAG_RELEASE_SIGN.len() + 1 + (152_008 - 4),
+            srcs: vec![(at(TAG_RELEASE_SIGN, 4, cells), n), (at(TAG_RELEASE_SIGN, 4, es), sig)],
+            first_in_block: false,
+        },
+        Cfg {
+            name: "release address".into(),
+            ln: ad + efp::RELEASE_BYTES,
+            srcs: vec![(cells, n), (es, sig), (rs, sig)],
+            first_in_block: true,
+        },
+    ];
+    // What the guest's call sites state, as read there.
+    let stated: Vec<(usize, Vec<(usize, usize)>)> = vec![
+        (100_329, vec![(59, 6265)]),
+        (101_851, vec![(1449, 6265)]),
+        (152_039, vec![(1777, 6265), (102_183, 3116)]),
+        (201_898, vec![(1776, 6265), (102_182, 3116), (152_042, 3116)]),
+    ];
+    for (c, s) in out.iter().zip(&stated) {
+        assert_eq!((c.ln, &c.srcs), (s.0, &s.1), "{}", c.name);
+    }
+    out
+}
+
+fn release_harness() -> &'static isa::Program {
+    static P: OnceLock<isa::Program> = OnceLock::new();
+    P.get_or_init(|| program_with(&harness_main(&release_cfgs())))
+}
+
+/// The release's four messages on random bytes, at fx_release's constants: every chunk's chaining value is BLAKE3's
+/// for the modelled message, the small buffer random everywhere inside the message or zero under what a block reads
+/// in place, and no unwritten cell is read. The shifts are four: the cells at 5, 7, 15 and 0 bytes into a cell.
+#[test]
+fn zz_release_every_chunk_is_blake3s_for_the_modelled_message() {
+    let cfgs = release_cfgs();
+    assert_eq!(cfgs.iter().map(|c| (16 - c.srcs[0].0 % 16) % 16).collect::<Vec<_>>(), [5, 7, 15, 0]);
+    assert_eq!(cfgs.iter().map(Cfg::own_cells).collect::<Vec<_>>(), [128, 160, 224, 268], "the small buffers fx_release allocates");
+    for seed in [1u64, 2] {
+        for zero_under in [false, true] {
+            let cases: Vec<Case> = cfgs.iter().enumerate().map(|(i, c)| case(c, 9000 * seed + i as u64, Pad::Zero, zero_under)).collect();
+            let want: Vec<Vec<D32>> = cfgs.iter().zip(&cases).map(|(c, k)| all_cvs(c, k)).collect();
+            let mask: Vec<Vec<bool>> = cfgs.iter().map(|c| vec![true; c.chunks()]).collect();
+            match run_harness_of(release_harness(), &cases, &want, &mask) {
+                Ok(unwritten) => assert_eq!(unwritten, 0, "unwritten cells read (seed {seed}, zero_under {zero_under})"),
+                Err(e) => panic!(
+                    "seed {seed}, zero_under {zero_under}: {e}\nchunks that differ: {:?}",
+                    mismatches_of(release_harness(), &cfgs, &cases, &want)
+                ),
+            }
+        }
+    }
+}
+
+/// The comparison has teeth there too: one changed bit of one stated chaining value fails the run, and the chunk
+/// found is the one changed. And the bytes past each message's end are hashed: a non-zero byte there in the small
+/// buffer changes the last chunk's value, so fx_release must write those cells zero.
+#[test]
+fn zz_release_a_wrong_chaining_value_is_found() {
+    let cfgs = release_cfgs();
+    let p = release_harness();
+    let cases: Vec<Case> = cfgs.iter().enumerate().map(|(i, c)| case(c, 311 + i as u64, Pad::Zero, false)).collect();
+    let honest: Vec<Vec<D32>> = cfgs.iter().zip(&cases).map(|(c, k)| all_cvs(c, k)).collect();
+    let mask: Vec<Vec<bool>> = cfgs.iter().map(|c| vec![true; c.chunks()]).collect();
+    for (i, k) in [(0usize, 97usize), (1, 99), (2, 148), (3, 99), (3, 148), (3, 197)] {
+        let mut want = honest.clone();
+        want[i][k][0] ^= 1;
+        assert!(run_harness_of(p, &cases, &want, &mask).is_err(), "configuration {i} chunk {k}");
+        assert_eq!(mismatches_of(p, &cfgs, &cases, &want), vec![(cfgs[i].name.clone(), k)]);
+    }
+    for pad in [Pad::First, Pad::Last] {
+        let cases: Vec<Case> = cfgs.iter().enumerate().map(|(i, c)| case(c, 640 + i as u64, pad, false)).collect();
+        let want: Vec<Vec<D32>> = cfgs.iter().zip(&cases).map(|(c, k)| all_cvs(c, k)).collect();
+        let expect: Vec<(String, usize)> = cfgs.iter().map(|c| (c.name.clone(), c.chunks() - 1)).collect();
+        assert_eq!(mismatches_of(p, &cfgs, &cases, &want), expect);
+    }
+}
+
+/// The release's address is the one message with two sources in a block: the entry's signature ends, and the
+/// release's begins four bytes later, in block 2,375 (chunk 148). That block reads the entry's signature in place;
+/// the release signature's 22 bytes in it are the small buffer's, and its cells are read in place from the next
+/// block on. So, in the model and in the guest alike: a byte of the small buffer under those 22 changes chunk 148;
+/// a byte of the release signature's source among its first 22 changes nothing; its byte 22 changes chunk 148.
+/// The body's message, and the address's first two sources, have no such block.
+#[test]
+fn zz_release_address_reads_its_shared_block_from_the_entrys_signature() {
+    let cfgs = release_cfgs();
+    for c in &cfgs {
+        for w in c.srcs.windows(2) {
+            let (last, first) = ((w[0].0 + 16 * w[0].1 - 1) / 64, w[1].0 / 64);
+            eprintln!("{}: a source ends in block {last}, the next starts in block {first}, {} bytes between", c.name, w[1].0 - (w[0].0 + 16 * w[0].1));
+            assert_eq!(last == first, c.name == "release address" && w[1].0 == 152_042, "{}", c.name);
+        }
+    }
+    let a = &cfgs[3];
+    assert_eq!(((a.srcs[1].0 + 16 * a.srcs[1].1 - 1) / 64, a.srcs[2].0 / 64, a.srcs[2].0 - (a.srcs[1].0 + 16 * a.srcs[1].1)), (2375, 2375, 4));
+    let p = release_harness();
+    let honest: Vec<Case> = cfgs.iter().enumerate().map(|(i, c)| case(c, 7100 + i as u64, Pad::Zero, false)).collect();
+    let want: Vec<Vec<D32>> = cfgs.iter().zip(&honest).map(|(c, k)| all_cvs(c, k)).collect();
+    let mask: Vec<Vec<bool>> = cfgs.iter().map(|c| vec![true; c.chunks()]).collect();
+    assert_eq!(run_harness_of(p, &honest, &want, &mask), Ok(0));
+    let changed = |own_at: Option<usize>, src_at: Option<usize>| -> Result<usize, String> {
+        let mut cases: Vec<Case> = cfgs.iter().enumerate().map(|(i, c)| case(c, 7100 + i as u64, Pad::Zero, false)).collect();
+        if let Some(at) = own_at {
+            cases[3].own[at] ^= 1;
+        }
+        if let Some(at) = src_at {
+            cases[3].srcs[2][at] ^= 1;
+        }
+        run_harness_of(p, &cases, &want, &mask)
+    };
+    // The small buffer holds chunks 0, 1, 99, 148 and 197: chunk 148's block 7 is its bytes 64 (3 * 16 + 7 * 4) on.
+    let block = 16 * 64 * 3 + 64 * 7;
+    for at in 42..64 {
+        assert!(changed(Some(block + at), None).is_err(), "small buffer byte {at} of the shared block");
+    }
+    for at in 0..22 {
+        assert_eq!(changed(None, Some(at)), Ok(0), "the release signature's byte {at} is not read in place");
+    }
+    for at in [22usize, 23, 31, 32, 85, 86] {
+        assert!(changed(None, Some(at)).is_err(), "the release signature's byte {at} is read in place");
+    }
 }
 
 // ============================================================================================ part B
@@ -1044,5 +1244,330 @@ fn zz_the_verifier_refuses_them_too() {
         other[at] ^= 1;
         let stated = cells(&efp::authority_fact_unchecked(&other));
         common::refused(authority_program(), &format!("the fact of another signature byte at {at}"), &w, stated);
+    }
+}
+
+// ------------------------------------------------------------------------------------ the release
+
+fn release_program() -> &'static isa::Program {
+    static P: OnceLock<isa::Program> = OnceLock::new();
+    P.get_or_init(|| program_with(&format!("def main():\n{}    f = fx_release()\n{}", tabs(), publish())))
+}
+
+/// Core's reserve release of position 1 and the storage set its reserve is under.
+fn release_envelope() -> (Vec<u8>, D32) {
+    let f = vector_fields(STEPS).expect("the vector");
+    (
+        f["first_release"].to_vec(),
+        f["storage_set_id"].try_into().expect("the set"),
+    )
+}
+
+/// Core's release: the leaf states Core's fact, the same value as before the leaf read its bytes in place (the
+/// reference's functions are unchanged), and reads no unwritten cell. Another fact stated is refused.
+#[test]
+fn zz_release_states_cores_fact() {
+    let (e, set) = release_envelope();
+    let fact = efp::release_fact_of(&e, &set).expect("Core accepts its release");
+    assert_eq!(fact, efp::release_fact_unchecked(&e));
+    assert_eq!(run(release_program(), &efp::release_hints(&e), cells(&fact)), Ok(0));
+    for byte in [0usize, 15, 16, 31] {
+        let mut other = fact;
+        other[byte] ^= 1;
+        assert!(
+            run(release_program(), &efp::release_hints(&e), cells(&other)).is_err(),
+            "fact byte {byte}"
+        );
+    }
+}
+
+/// A release of the vector's layout under a test key: the claimant's key and the entry's AK replaced by it, the
+/// recipient device recomputed, the two signatures made again with dsm-sphincs. `change` edits the bytes before
+/// they are signed.
+fn release_signed_by(seed: u8, change: impl Fn(&mut Vec<u8>)) -> Vec<u8> {
+    use dsm_sphincs::{SphincsVariant, generate_keypair_from_seed, sphincs_sign};
+    use vault_step::econ::{TAG_DEVID, TAG_DIRECTORY_ENTRY, TAG_RELEASE_SIGN};
+    let (mut e, _) = release_envelope();
+    let kp = generate_keypair_from_seed(SphincsVariant::SPX256f, &[seed; 32]).expect("a key pair");
+    let pk: [u8; vault_step::spx::PK_BYTES] = kp.public_key.clone().try_into().expect("64 bytes");
+    change(&mut e);
+    // The claimant's key at 221 and the entry's AK at 397; the recipient device at 113 and the entry's at 363, the
+    // device id of the key and the AttA at 287.
+    e[221..285].copy_from_slice(&pk);
+    e[397..461].copy_from_slice(&pk);
+    let device = h(TAG_DEVID, &[&pk, &e[287..319]]);
+    e[113..145].copy_from_slice(&device);
+    e[363..395].copy_from_slice(&device);
+    let sig = vault_step::spx::SIG_BYTES;
+    let entry_digest = h(TAG_DIRECTORY_ENTRY, &[&e[327..102_148]]);
+    let entry_sig = sphincs_sign(&kp.secret_key, &entry_digest).expect("a signature");
+    e[efp::RELEASE_ENTRY_SIG_AT..efp::RELEASE_ENTRY_SIG_AT + sig].copy_from_slice(&entry_sig);
+    let digest = h(TAG_RELEASE_SIGN, &[&e[4..152_008]]);
+    let release_sig = sphincs_sign(&kp.secret_key, &digest).expect("a signature");
+    e[efp::RELEASE_SIG_AT..efp::RELEASE_SIG_AT + sig].copy_from_slice(&release_sig);
+    e
+}
+
+/// The four hashes on other bytes than Core's, through fx_release itself. Nothing in the leaf checks the entry's
+/// authority evidence (it is owed as its own fact), so its 100,294 bytes are replaced by random ones, and with them
+/// the entry's Kyber key and its two lock keys; the release is signed again under a test key, so both signatures
+/// are other bytes too. The leaf states the reference's fact of those bytes, which Core's checks accept, and refuses
+/// Core's fact of the vector. Then single bytes changed where each message's chunks and the cells' ends cut the
+/// evidence, each signed again.
+#[test]
+fn zz_release_hashes_other_bytes_as_the_reference_does() {
+    let (vector, set) = release_envelope();
+    let honest = efp::release_fact_unchecked(&vector);
+    let check = |what: &str, e: Vec<u8>| {
+        let fact = efp::release_fact_unchecked(&e);
+        assert_ne!(fact, honest, "{what}");
+        assert_eq!(
+            efp::release_fact_of(&e, &set),
+            Some(fact),
+            "{what}: Core's checks of it"
+        );
+        assert_eq!(
+            run(release_program(), &efp::release_hints(&e), cells(&fact)),
+            Ok(0),
+            "{what}"
+        );
+        assert!(
+            run(release_program(), &efp::release_hints(&e), cells(&honest)).is_err(),
+            "{what}: the vector's fact"
+        );
+    };
+    check("the vector's bytes under a test key", release_signed_by(3, |_| ()));
+    check(
+        "random evidence, Kyber key and lock keys",
+        release_signed_by(5, |e| {
+            let mut rng = Rng(0x00c0_ffee);
+            for range in [
+                1722..1722 + efp::AUTHORITY_EVIDENCE_BYTES,
+                498..498 + 1184,
+                102_018..102_082,
+                102_084..102_148,
+            ] {
+                let r = rng.bytes(range.len());
+                e[range].copy_from_slice(&r);
+            }
+        }),
+    );
+    // The cells are the envelope's bytes 1,746 .. 101,986 (the address message's 1,776 .. 102,016). Their ends, the
+    // bytes beside them in the windows, and the chunk boundaries of each of the four messages inside them, as
+    // envelope bytes: the message's byte p is the envelope's p - 30 (address), p - 31 (body), p + 297 (entry),
+    // p + 1,687 (evidence).
+    let mut ats = vec![1745usize, 1746, 1747, 1761, 1762, 101_984, 101_985, 101_986, 101_987];
+    for (off, sign) in [(30usize, false), (31, false), (297, true), (1687, true)] {
+        for c in [2usize, 3, 50, 97, 98, 99] {
+            let p = if sign { 1024 * c + off } else { 1024 * c - off };
+            if (1746..101_986).contains(&p) {
+                ats.push(p - 1);
+                ats.push(p);
+            }
+        }
+    }
+    for (i, at) in ats.into_iter().enumerate() {
+        check(
+            &format!("envelope byte {at}"),
+            release_signed_by(7 + (i % 5) as u8, |e| e[at] ^= 0x20),
+        );
+    }
+}
+
+/// The cells as hinted: one changed cell, the statement Core's, is refused. Every cell is read: all 6,265 are tried,
+/// in the low limb or the high one.
+#[test]
+fn zz_release_refuses_a_changed_cell() {
+    let (e, _) = release_envelope();
+    let fact = cells(&efp::release_fact_unchecked(&e));
+    let w = efp::release_hints(&e);
+    let (from, to) = efp::RELEASE_CELLS;
+    for u in 0..to - from {
+        let bit = if u % 2 == 0 {
+            F128::new(1 << (u % 64), 0)
+        } else {
+            F128::new(0, 1 << (u % 64))
+        };
+        let x = with(&w, "rl_cells", 0, |c| c[u] = c[u] + bit);
+        assert!(run(release_program(), &x, fact).is_err(), "cell {u}");
+    }
+}
+
+/// Every byte of the two windows is read: each changed alone, the statement Core's, is refused. No window byte lies
+/// under a source: the windows end where the cells and the entry's signature begin.
+#[test]
+fn zz_release_every_window_byte_is_read() {
+    let (e, _) = release_envelope();
+    let fact = cells(&efp::release_fact_unchecked(&e));
+    let w = efp::release_hints(&e);
+    let none: Vec<usize> = Vec::new();
+    for (_, n, stream) in efp::RELEASE_WINDOWS {
+        assert_eq!(
+            w.iter().find(|(name, _)| name == stream).expect("the stream").1[0].len(),
+            n
+        );
+        assert_eq!(dead_exp_bytes(release_program(), &w, fact, stream), none, "{stream}");
+    }
+}
+
+/// The two signatures: the hashes read the cells each check wrote. The only signature bytes the prover gives are
+/// the checks' own streams, so what can be tried is the statement: a release whose signature differs in one byte,
+/// its fact stated, proven with the checks' streams of Core's signatures. The entry's signature is in the body's
+/// digest and the address; the release's in the address, its first 22 bytes there as the bytes of its first two
+/// cells (fx_cell_bytes). First and last bytes, the bytes at those 22's end and at the two cells' ends, and the
+/// bytes at the chunk boundaries of the address and of the body's message.
+#[test]
+fn zz_release_hashes_are_of_the_checked_signatures() {
+    let (e, _) = release_envelope();
+    let honest = efp::release_fact_unchecked(&e);
+    let w = efp::release_hints(&e);
+    assert_eq!(run(release_program(), &w, cells(&honest)), Ok(0));
+    let ends = [
+        0usize, 1, 15, 16, 20, 21, 22, 23, 31, 32, 33, 49_839, 49_840, 49_854, 49_855,
+    ];
+    // The entry's signature from the address's byte 102,182 and the body message's 102,183; the release's from the
+    // address's 152,042.
+    let entry: Vec<usize> = [100usize, 101, 148]
+        .into_iter()
+        .flat_map(|c| {
+            [
+                1024 * c - 102_182 - 1,
+                1024 * c - 102_182,
+                1024 * c - 102_183 - 1,
+                1024 * c - 102_183,
+            ]
+        })
+        .collect();
+    let release: Vec<usize> = [149usize, 150, 197]
+        .into_iter()
+        .flat_map(|c| [1024 * c - 152_042 - 1, 1024 * c - 152_042])
+        .collect();
+    for (what, sig_at, ats) in [
+        ("the entry's", efp::RELEASE_ENTRY_SIG_AT, entry),
+        ("the release's", efp::RELEASE_SIG_AT, release),
+    ] {
+        for at in ends.into_iter().chain(ats) {
+            let mut other = e.clone();
+            other[sig_at + at] ^= 1;
+            let stated = efp::release_fact_unchecked(&other);
+            assert_ne!(stated, honest, "{what} signature byte {at}");
+            assert!(
+                run(release_program(), &w, cells(&stated)).is_err(),
+                "{what} signature byte {at}"
+            );
+        }
+    }
+    // The release signature's four header bytes are the program's constants: a release with another header has no
+    // run, whatever is stated.
+    for at in 152_008..152_012 {
+        let mut other = e.clone();
+        other[at] ^= 1;
+        assert!(
+            run(
+                release_program(),
+                &efp::release_hints(&other),
+                cells(&efp::release_fact_unchecked(&other))
+            )
+            .is_err(),
+            "header byte {at}"
+        );
+        assert!(
+            run(release_program(), &w, cells(&efp::release_fact_unchecked(&other))).is_err(),
+            "header byte {at}, Core's streams"
+        );
+    }
+}
+
+/// A changed byte of the envelope, the hints made of the changed bytes and their own fact stated: refused wherever
+/// the byte is, because it is under a signature or is one. One byte in each region the leaf reads: the fields each
+/// digest covers, the entry's evidence (its fields, inside its delegation and its transition signatures), the lock
+/// keys, both signatures.
+#[test]
+fn zz_release_refuses_a_changed_envelope() {
+    let (e, _) = release_envelope();
+    let regions: [(&str, usize); 22] = [
+        ("the reserve id", 6),
+        ("the parent root", 40),
+        ("the recipient genesis", 79),
+        ("the recipient device", 113),
+        ("the operation digest", 149),
+        ("the storage set", 183),
+        ("the claimant's key", 221),
+        ("the claimant's AttA", 287),
+        ("the entry's genesis", 329),
+        ("the entry's AK", 397),
+        ("the entry's Kyber key", 498 + 600),
+        ("the entry's authority position", 1686),
+        ("the entry's evidence, its first bytes (the first window)", 1722 + 3),
+        ("the entry's evidence, its fields (the cells)", 1722 + 200),
+        ("the entry's evidence, its delegation signature", 2042 + 25_000),
+        ("the entry's evidence, between its signatures", 51_898 + 70),
+        ("the entry's evidence, its transition signature", 52_049 + 49_855),
+        (
+            "the entry's evidence, its last bytes (the second window)",
+            1722 + efp::AUTHORITY_EVIDENCE_BYTES - 1,
+        ),
+        ("the first-inbox lock key", 102_018 + 9),
+        ("the cell lock key", 102_084 + 63),
+        ("the entry's signature", efp::RELEASE_ENTRY_SIG_AT + 31_000),
+        ("the release's signature", efp::RELEASE_SIG_AT + 49_855),
+    ];
+    for (what, at) in regions {
+        let mut other = e.clone();
+        other[at] ^= 1;
+        let stated = cells(&efp::release_fact_unchecked(&other));
+        assert!(
+            run(release_program(), &efp::release_hints(&other), stated).is_err(),
+            "{what} (envelope byte {at})"
+        );
+    }
+}
+
+/// Every entry the Rust side pushes for a release is popped (as zz_every_pushed_entry_is_popped).
+#[test]
+fn zz_release_every_pushed_entry_is_popped() {
+    let (e, _) = release_envelope();
+    let w = efp::release_hints(&e);
+    let fact = cells(&efp::release_fact_unchecked(&e));
+    assert_eq!(run(release_program(), &w, fact), Ok(0));
+    for i in 0..w.len() {
+        let mut x = w.clone();
+        assert!(x[i].1.pop().is_some(), "stream {} is empty", w[i].0);
+        assert!(
+            run(release_program(), &x, fact).is_err(),
+            "stream {} has an entry nothing pops",
+            w[i].0
+        );
+    }
+    eprintln!(
+        "release: streams {:?}",
+        w.iter().map(|(n, e)| (n.as_str(), e.len())).collect::<Vec<_>>()
+    );
+}
+
+/// The same through the prover and the verifier, not the interpreter alone: the honest run of the release leaf's
+/// review program proves and verifies; a changed cell, and the fact of a release with another byte of each
+/// signature proven with the checked signatures' streams, are refused by both.
+#[test]
+fn zz_release_the_verifier_refuses_them_too() {
+    let (e, _) = release_envelope();
+    let w = efp::release_hints(&e);
+    let fact = cells(&efp::release_fact_unchecked(&e));
+    assert_eq!(common::run(release_program(), &w, fact), Ok(()));
+    let x = with(&w, "rl_cells", 0, |c| c[6264] = c[6264] + F128::new(0, 1 << 63));
+    common::refused(release_program(), "a changed cell", &x, fact);
+    for (what, at) in [
+        ("the entry's signature", efp::RELEASE_ENTRY_SIG_AT + 49_855),
+        ("the release's signature", efp::RELEASE_SIG_AT + 5),
+    ] {
+        let mut other = e.clone();
+        other[at] ^= 1;
+        let stated = cells(&efp::release_fact_unchecked(&other));
+        common::refused(
+            release_program(),
+            &format!("the fact of another byte of {what}"),
+            &w,
+            stated,
+        );
     }
 }

@@ -1908,7 +1908,9 @@ fn a_faucet_successor_leaf_proves_cores_evidence() {
 
 /// Research build: a facts node opens Core's reserve release of position 1 (201,868 bytes) and states its fact:
 /// its address, its signing digest, its entry's and the entry's evidence address, each hashed once from the one
-/// copy of its bytes, and its fields as Core checks them from R_0. Changed where Core reads it, it does not prove.
+/// copy of its bytes, read in place at each hash's own alignment, and its fields as Core checks them from R_0.
+/// Changed where Core reads it, or anywhere a digest covers (the entry's evidence and its two signatures, the
+/// entry's other keys, either signature, the release signature's header), it does not prove.
 #[test]
 fn a_release_leaf_proves_cores_release() {
     StableProver::init();
@@ -1951,9 +1953,19 @@ fn a_release_leaf_proves_cores_release() {
     };
     // Both signatures are verified in the release's own bytes.
     let (rs, es) = (vault_step::econ_final_program::RELEASE_SIG_AT, vault_step::econ_final_program::RELEASE_ENTRY_SIG_AT);
-    for at in [rs, rs + 30_000, es, es + vault_step::spx::SIG_BYTES - 1] {
+    for at in [rs, rs + 21, rs + 22, rs + 30_000, rs + vault_step::spx::SIG_BYTES - 1, es, es + 30_000, es + vault_step::spx::SIG_BYTES - 1] {
         changed("a changed byte of a signature", at);
     }
+    changed("another header of the release's signature", rs - 2);
+    // The entry's authority evidence (from 1,722): its fields, its delegation signature (from 2,042), its
+    // transition signature (from 52,049), its last byte; and the entry's other keys.
+    let ev = 1722 + vault_step::econ_final_program::AUTHORITY_EVIDENCE_BYTES;
+    for at in [1722, 1722 + 200, 2042 + 7, 2042 + 25_000, 51_898 + 70, 52_049 + 49_855, ev - 31, ev - 1] {
+        changed("a changed byte of the entry's evidence", at);
+    }
+    changed("another Kyber key", 498 + 600);
+    changed("another first-inbox lock", 102_018 + 9);
+    changed("another cell lock", 102_084 + 63);
     changed("another reserve", 6);
     changed("another parent root than R_0", 40);
     changed("another generation", 73);

@@ -918,13 +918,16 @@ pub fn release_template() -> Vec<Option<u8>> {
 pub const AUTHORITY_EVIDENCE_BYTES: usize = 100_294;
 
 /// The byte windows of the release's address message the facts node takes as bytes: (first byte, length, stream).
-/// The first holds every field before the entry's evidence; the second the evidence's end, the two lock keys and the
-/// entry signature's header; the third the body's end and the release signature's header; the fourth the end.
-pub const RELEASE_WINDOWS: [(usize, usize, &str); 4] =
-    [(0, 1776, "rl_w1"), (102_016, 192, "rl_w2"), (152_016, 32, "rl_w3"), (201_888, 16, "rl_w4")];
+/// The first holds every field before the entry's evidence and the evidence's first 24 bytes; the second the
+/// evidence's last 30 bytes, the two lock keys and the entry signature's header, and ends where that signature begins.
+pub const RELEASE_WINDOWS: [(usize, usize, &str); 2] = [(0, 1776, "rl_w1"), (102_016, 166, "rl_w2")];
 
-/// The cell ranges of that message hinted as cells, between the windows.
-const RELEASE_CELLS: [(usize, usize); 3] = [(111, 6376), (6388, 9501), (9503, 12_618)];
+/// The cells of that message between the windows, hinted once as cells and read in place by all four hashes.
+pub const RELEASE_CELLS: (usize, usize) = (111, 6376);
+
+/// Where the release signature's four header bytes sit in that message: after the entry's signature, before the
+/// release's own. The template fixes all four, and the program hashes them as constants.
+const RELEASE_HEAD_AT: usize = 152_038;
 
 fn release_message(envelope: &[u8]) -> Vec<u8> {
     let mut m = [crate::econ::TAG_RELEASE, &[0], envelope].concat();
@@ -952,9 +955,8 @@ pub fn release_hints(envelope: &[u8]) -> Witness {
     for (at, n, name) in RELEASE_WINDOWS {
         s.push(name, m[at..at + n].iter().map(|&b| gp(u64::from(b))).collect());
     }
-    for (a, b) in RELEASE_CELLS {
-        s.push("rl_cells", m[16 * a..16 * b].chunks(16).map(cell).collect());
-    }
+    let (a, b) = RELEASE_CELLS;
+    s.push("rl_cells", m[16 * a..16 * b].chunks(16).map(cell).collect());
     // The keys of the entry: the AK, the first-inbox lock, the cell lock; Core's three distinct.
     let (ak, inbox, lock) = (&envelope[397..461], &envelope[102_018..102_082], &envelope[102_084..102_148]);
     for (a, b) in [(inbox, ak), (lock, ak), (lock, inbox)] {
@@ -962,11 +964,12 @@ pub fn release_hints(envelope: &[u8]) -> Witness {
         s.push("rl_sel", bits);
         s.push("rl_inv", vec![inv]);
     }
-    // The claimant's key signed the release's body and the entry's.
+    // The claimant's key signed the entry's body and the release's. The program checks the entry's first: the
+    // release's signing digest reads the entry's signature from the cells that check wrote.
     let key: [u8; crate::spx::PK_BYTES] = envelope[221..285].try_into().expect("the key");
     let (rs, es) = release_signed(envelope);
-    s.spx(&key, &rs, at_sig(envelope, RELEASE_SIG_AT));
     s.spx(&key, &es, at_sig(envelope, RELEASE_ENTRY_SIG_AT));
+    s.spx(&key, &rs, at_sig(envelope, RELEASE_SIG_AT));
     s.witness()
 }
 
@@ -1043,10 +1046,23 @@ pub fn placeholders() -> BTreeMap<String, String> {
         p.insert(format!("{k}_PLACEHOLDER"), v.to_string());
     }
     let rt = release_template();
-    for ((at, n, _), name) in RELEASE_WINDOWS.into_iter().zip(["W1", "W2", "W3", "W4"]) {
+    for ((at, n, _), name) in RELEASE_WINDOWS.into_iter().zip(["W1", "W2"]) {
         let fixed: Vec<(usize, u8)> = (0..n).filter_map(|i| rt[at + i].map(|b| (i, b))).collect();
         p.insert(format!("RL_{name}_AT_PLACEHOLDER"), list(fixed.iter().map(|(i, _)| *i)));
         p.insert(format!("RL_{name}_IS_PLACEHOLDER"), list(fixed.iter().map(|(_, b)| *b)));
+    }
+    {
+        // What the windows and the cells do not hold is the two signatures and the release signature's header.
+        let release_sig = prefix(crate::econ::TAG_RELEASE) + RELEASE_SIG_AT;
+        let entry_sig = prefix(crate::econ::TAG_RELEASE) + RELEASE_ENTRY_SIG_AT;
+        assert_eq!(RELEASE_WINDOWS[0].1, 16 * RELEASE_CELLS.0, "the cells follow the first window");
+        assert_eq!(RELEASE_WINDOWS[1].0, 16 * RELEASE_CELLS.1, "the second window follows the cells");
+        assert_eq!(RELEASE_WINDOWS[1].0 + RELEASE_WINDOWS[1].1, entry_sig, "the entry's signature follows the second window");
+        assert_eq!(entry_sig + crate::spx::SIG_BYTES, RELEASE_HEAD_AT, "the header follows the entry's signature");
+        assert_eq!(RELEASE_HEAD_AT + 4, release_sig, "the release's signature follows its header");
+        assert_eq!(release_sig + crate::spx::SIG_BYTES, prefix(crate::econ::TAG_RELEASE) + RELEASE_BYTES, "and ends the message");
+        let head: Vec<u8> = rt[RELEASE_HEAD_AT..release_sig].iter().map(|b| b.expect("the template fixes the header")).collect();
+        p.insert("RL_HEAD_PLACEHOLDER".to_string(), list(head));
     }
     {
         use crate::econ::*;
