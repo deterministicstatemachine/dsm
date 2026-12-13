@@ -215,7 +215,7 @@ structure AggVals (rd : Reader) (σ : Val) (m : ℕ) (cpi cfresh ccarried dst ta
   v8 : σ (.n (val% «aggregate_claims» "fresh_row")) = P.lf
   v9 : σ (.n (val% «aggregate_claims» "carried_row")) = P.lc
   v33 : σ (.n (val% «aggregate_claims» "absorb")) = P.absorb
-  v81 : σ (.n (val% «aggregate_claims» "fs_perm.nxt[0]")) = lamA cs h
+  v81 : σ (.n (val% «aggregate_claims» "nxt[0]@2")) = lamA cs h
   v94 : σ (.n (val% «aggregate_claims» "lam_sq")) = lamA cs h * lamA cs h
   v98 : σ (.n (val% «aggregate_claims» "bc_chain")) = P.chain
   v107 : σ (.n (val% «aggregate_claims» "bc_point")) = P.pt
@@ -230,10 +230,10 @@ structure AggVals (rd : Reader) (σ : Val) (m : ℕ) (cpi cfresh ccarried dst ta
   g103 : σ (.n (val% «aggregate_claims» "s22#2")) = 1
   g191 : σ (.n (val% «aggregate_claims» "s31#1")) = 1 + gen ^ m
   g192 : σ (.n (val% «aggregate_claims» "s31#2")) = 1
-  grArgs : [σ (.n (val% «aggregate_claims» "fs_perm.nxt[1]")), σ (.n (val% «aggregate_claims» "tabs"))] = [cellsOfState (aggN cs h.lambdaGrindNonce) false 1, tabs]
-  bsArgs : [σ (.n (val% «aggregate_claims» "fs_perm.nxt[8]")), σ (.n (val% «aggregate_claims» "fs_perm.nxt[9]")), σ (.n (val% «aggregate_claims» "fs_perm.nxt[10]")), σ (.n (val% «aggregate_claims» "fs_perm.nxt[11]")), σ (.n (val% «aggregate_claims» "fs_perm.nxt[12]")), σ (.n (val% «aggregate_claims» "fs0~7")), σ (.n (val% «aggregate_claims» "bc_running@1")),
+  grArgs : [σ (.n (val% «aggregate_claims» "nxt[1]@2")), σ (.n (val% «aggregate_claims» "tabs"))] = [cellsOfState (aggN cs h.lambdaGrindNonce) false 1, tabs]
+  bsArgs : [σ (.n (val% «aggregate_claims» "nxt[8]@2")), σ (.n (val% «aggregate_claims» "nxt[9]@2")), σ (.n (val% «aggregate_claims» "nxt[10]@2")), σ (.n (val% «aggregate_claims» "nxt[11]@2")), σ (.n (val% «aggregate_claims» "nxt[12]@2")), σ (.n (val% «aggregate_claims» "fs0@1~7")), σ (.n (val% «aggregate_claims» "bc_running@1")),
     σ (.n (val% «aggregate_claims» "bc_point")), σ (.n (val% «aggregate_claims» "tabs"))] = capOf (aggN cs h.lambdaGrindNonce) ++ [P.msgs * gen, claimAt cs h m, P.pt, tabs]
-  bsRets : [σ (.n (val% «aggregate_claims» "fs0")), σ (.n (val% «aggregate_claims» "fs1")), σ (.n (val% «aggregate_claims» "fs2")), σ (.n (val% «aggregate_claims» "fs3")), σ (.n (val% «aggregate_claims» "fs4")), σ (.n (val% «aggregate_claims» "bc_running@2"))] =
+  bsRets : [σ (.n (val% «aggregate_claims» "fs0@1")), σ (.n (val% «aggregate_claims» "fs1@1")), σ (.n (val% «aggregate_claims» "fs2@1")), σ (.n (val% «aggregate_claims» "fs3@1")), σ (.n (val% «aggregate_claims» "fs4@1")), σ (.n (val% «aggregate_claims» "bc_running@2"))] =
     (aggRun cs h).2.cap ++ [(aggRun cs h).1.2]
 
 set_option maxRecDepth 20000 in
@@ -306,11 +306,11 @@ theorem agg_core {m : ℕ} {cpi cfresh ccarried dst tabs : E}
   have v116 : σ (.n (val% «aggregate_claims» "bc_point1")) = P.pt1 := by rw [h116]; rfl
   have v188 : σ (.n (val% «aggregate_claims» "bc_wsum")) = P.w := by rw [h188]; rfl
   have hret : GoodS rd aggStores w σ (.call "batch_sumcheck__L23"
-      [.n (val% «aggregate_claims» "fs_perm.nxt[8]"), .n (val% «aggregate_claims» "fs_perm.nxt[9]"), .n (val% «aggregate_claims» "fs_perm.nxt[10]"), .n (val% «aggregate_claims» "fs_perm.nxt[11]"), .n (val% «aggregate_claims» "fs_perm.nxt[12]"), .n (val% «aggregate_claims» "fs0~7"), .n (val% «aggregate_claims» "bc_running@1"), .n (val% «aggregate_claims» "bc_point"), .n (val% «aggregate_claims» "tabs")]
-      [.n (val% «aggregate_claims» "fs0"), .n (val% «aggregate_claims» "fs1"), .n (val% «aggregate_claims» "fs2"), .n (val% «aggregate_claims» "fs3"), .n (val% «aggregate_claims» "fs4"), .n (val% «aggregate_claims» "bc_running@2")]) := by
+      [.n (val% «aggregate_claims» "nxt[8]@2"), .n (val% «aggregate_claims» "nxt[9]@2"), .n (val% «aggregate_claims» "nxt[10]@2"), .n (val% «aggregate_claims» "nxt[11]@2"), .n (val% «aggregate_claims» "nxt[12]@2"), .n (val% «aggregate_claims» "fs0@1~7"), .n (val% «aggregate_claims» "bc_running@1"), .n (val% «aggregate_claims» "bc_point"), .n (val% «aggregate_claims» "tabs")]
+      [.n (val% «aggregate_claims» "fs0@1"), .n (val% «aggregate_claims» "fs1@1"), .n (val% «aggregate_claims» "fs2@1"), .n (val% «aggregate_claims» "fs3@1"), .n (val% «aggregate_claims» "fs4@1"), .n (val% «aggregate_claims» "bc_running@2")]) := by
     obtain ⟨s, hs, he⟩ := List.any_eq_true.mp (hcallsIn (.call "batch_sumcheck__L23"
-      [.n (val% «aggregate_claims» "fs_perm.nxt[8]"), .n (val% «aggregate_claims» "fs_perm.nxt[9]"), .n (val% «aggregate_claims» "fs_perm.nxt[10]"), .n (val% «aggregate_claims» "fs_perm.nxt[11]"), .n (val% «aggregate_claims» "fs_perm.nxt[12]"), .n (val% «aggregate_claims» "fs0~7"), .n (val% «aggregate_claims» "bc_running@1"), .n (val% «aggregate_claims» "bc_point"), .n (val% «aggregate_claims» "tabs")]
-      [.n (val% «aggregate_claims» "fs0"), .n (val% «aggregate_claims» "fs1"), .n (val% «aggregate_claims» "fs2"), .n (val% «aggregate_claims» "fs3"), .n (val% «aggregate_claims» "fs4"), .n (val% «aggregate_claims» "bc_running@2")])
+      [.n (val% «aggregate_claims» "nxt[8]@2"), .n (val% «aggregate_claims» "nxt[9]@2"), .n (val% «aggregate_claims» "nxt[10]@2"), .n (val% «aggregate_claims» "nxt[11]@2"), .n (val% «aggregate_claims» "nxt[12]@2"), .n (val% «aggregate_claims» "fs0@1~7"), .n (val% «aggregate_claims» "bc_running@1"), .n (val% «aggregate_claims» "bc_point"), .n (val% «aggregate_claims» "tabs")]
+      [.n (val% «aggregate_claims» "fs0@1"), .n (val% «aggregate_claims» "fs1@1"), .n (val% «aggregate_claims» "fs2@1"), .n (val% «aggregate_claims» "fs3@1"), .n (val% «aggregate_claims» "fs4@1"), .n (val% «aggregate_claims» "bc_running@2")])
       (by simp [aggCalls]))
     rw [← stmtEqb_sound he]
     exact hgs s (hmemP s hs)
@@ -520,10 +520,10 @@ theorem agg_core {m : ℕ} {cpi cfresh ccarried dst tabs : E}
       have := hnout c hc
       rwa [show aggNo.getD c default = .n (78 + c) by
         simp [aggNo, List.getD_eq_getElem?_getD, hc]] at this
-  have v81 : σ (.n (val% «aggregate_claims» "fs_perm.nxt[0]")) = lamA cs h := by
+  have v81 : σ (.n (val% «aggregate_claims» "nxt[0]@2")) = lamA cs h := by
     rw [q 0 (by omega), lamA, Keccak.challengeOf_cells]
     rfl
-  have q1 : σ (.n (val% «aggregate_claims» "fs_perm.nxt[1]")) = cellsOfState (aggN cs h.lambdaGrindNonce) false 1 := q 1 (by omega)
+  have q1 : σ (.n (val% «aggregate_claims» "nxt[1]@2")) = cellsOfState (aggN cs h.lambdaGrindNonce) false 1 := q 1 (by omega)
   refine ⟨hat, e0, e1, e2, e3, e4, e5, v6, v7, v8, v9, v33, v81,
     by rw [isMul_sound hm94 hP, v81], v98, v107, v116, v188, p42, p105, p193,
     by rw [g35, e0], g36, by rw [g102, e0], g103, by rw [g191, e0], g192, by rw [q1, e5], ?_, ?_⟩

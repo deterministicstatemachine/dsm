@@ -10,6 +10,7 @@ module
 public import LeanVM.Guest.B1.Main.Digests
 import LeanVM.Guest.ValRef
 import LeanVM.Guest.Data.ValNames.«main»
+import LeanVM.Guest.Binding
 
 /-!
 # `main`, soundly, its witness decoded
@@ -47,6 +48,107 @@ theorem digestBytes_decSeed (σ : Val) :
 
 theorem gLog_lg (σ : Val) (v : ℕ) : gLog (σ (.n v)) = lg σ v := (lg_eq_gLog σ v).symm
 
+/-! ## A statement's vault cells, decoded
+
+`decVaults` reads each slot's chain back (`vaultOfCells`, a choice): on cells that are the vault cells of
+chains of the Rust's type (`VaultCellsEncode`), the decoded chains are those chains, so their cells are the
+cells read. On other cells (a slot neither zeros nor a chain's cells: a marker other than `1`, a generation
+cell that is no `16`-digit number, a chain after an empty slot) no chain list has them, and the decoded
+statement's cells differ from the cells hashed. -/
+
+/-- **The cells are a statement's vault cells**: those (`Vault.vaultCells`) of at most `Vault.vaultSlots`
+chains of the Rust's type, as a statement the Rust's claims can be carries (`NodeStatement.VaultsWellFormed`). -/
+def VaultCellsEncode (cs : List E) : Prop :=
+  ∃ vs : List Vault.VaultChain, (vs.length ≤ Vault.vaultSlots ∧ ∀ v ∈ vs, v.WellFormed) ∧
+    Vault.vaultCells vs = cs
+
+/-- The `VS_ALL` cells at `p` are a statement's vault cells. -/
+def VaultsEncodeAt (rd : Reader) (p : E) : Prop :=
+  VaultCellsEncode (readCells rd p (Vault.vaultSlots * vsCells))
+
+theorem readsAt_slice {p : E} {cs : List E} (h : ReadsAt rd p cs) (j n : ℕ) :
+    ReadsAt rd (p * gen ^ j) ((cs.drop j).take n) := by
+  intro i hi
+  rw [loadHolds_mul_gen_pow]
+  simp only [List.length_take, List.length_drop] at hi
+  have := h (j + i) (by omega)
+  simpa only [List.getElem_take, List.getElem_drop] using this
+
+/-- A chain of the Rust's type is the one its cells decode to. -/
+theorem vaultOfCells_chainCells {v : Vault.VaultChain} (hv : v.WellFormed) :
+    vaultOfCells (Vault.chainCells v) = some v := by
+  have hex : ∃ w : Vault.VaultChain, w.WellFormed ∧ Vault.chainCells w = Vault.chainCells v := ⟨v, hv, rfl⟩
+  unfold vaultOfCells
+  rw [dite_eq_left_of_eq_true (eq_true hex)]
+  exact congrArg some (Binding.chainCells_inj (Classical.choose_spec hex).1 hv (Classical.choose_spec hex).2)
+
+/-- An empty slot decodes to no chain: a chain's marker cell is `1`. -/
+theorem vaultOfCells_zeros (n : ℕ) : vaultOfCells (List.replicate n 0) = none := by
+  have hne : ¬∃ w : Vault.VaultChain, w.WellFormed ∧ Vault.chainCells w = List.replicate n 0 := by
+    rintro ⟨w, -, hw⟩
+    have := Binding.chainCells_marker w []
+    have h0 : (List.replicate n (0 : E)).getD 11 0 = 0 := by
+      rw [List.getD_eq_getElem?_getD, List.getElem?_replicate]; split <;> rfl
+    rw [List.append_nil, hw, h0] at this
+    exact zero_ne_one this
+  unfold vaultOfCells
+  rw [dite_eq_right_of_eq_false (eq_false hne)]
+
+/-- **A statement's vault cells decode to its chains.** -/
+theorem decVaults_of_reads {p : E} {vs : List Vault.VaultChain} (hr : ReadsAt rd p (Vault.vaultCells vs))
+    (hvs : vs.length ≤ Vault.vaultSlots ∧ ∀ v ∈ vs, v.WellFormed) : decVaults rd p = vs := by
+  obtain ⟨hn, hw⟩ := hvs
+  have hs : ∀ k < Vault.vaultSlots,
+      readCells rd (p * gen ^ (vsCells * k)) vsCells = ((Vault.vaultCells vs).drop (16 * k)).take 16 := by
+    intro k hk
+    apply readCells_of_readsAt_len (readsAt_slice hr _ _)
+    rw [List.length_take, List.length_drop, Binding.length_vaultCells, show vsCells = 16 from rfl]
+    unfold Vault.vaultSlots at hk ⊢
+    omega
+  have e : decVaults rd p = [vaultOfCells (((Vault.vaultCells vs).drop 0).take 16),
+      vaultOfCells (((Vault.vaultCells vs).drop 16).take 16)].filterMap id := by
+    unfold decVaults
+    rw [show List.range Vault.vaultSlots = [0, 1] from rfl]
+    simp only [List.filterMap_cons, List.filterMap_nil]
+    rw [hs 0 (by decide), hs 1 (by decide)]
+    rfl
+  rw [e, Binding.vaultCells_eq hn]
+  have lc := Binding.length_chainCells
+  unfold Vault.vaultSlots at hn
+  match vs, hn with
+  | [], _ =>
+    simp only [List.flatMap_nil, List.nil_append, List.length_nil, List.drop_replicate,
+      List.take_replicate, vaultOfCells_zeros]
+    rfl
+  | [a], _ =>
+    have wa := hw a (by simp)
+    simp only [List.flatMap_cons, List.flatMap_nil, List.append_nil, List.length_singleton,
+      List.drop_zero]
+    rw [List.take_left' (lc a), List.drop_left' (lc a), vaultOfCells_chainCells wa,
+      List.take_replicate, vaultOfCells_zeros]
+    rfl
+  | [a, b], _ =>
+    have wa := hw a (by simp)
+    have wb := hw b (by simp)
+    simp only [List.flatMap_cons, List.flatMap_nil, List.append_nil, List.length_cons,
+      List.length_nil, List.drop_zero, List.append_assoc]
+    rw [List.take_left' (lc a), List.drop_left' (lc a), vaultOfCells_chainCells wa,
+      show Vault.vaultSlots - (0 + 1 + 1) = 0 from rfl, Nat.mul_zero, List.replicate_zero,
+      List.append_nil, List.take_of_length_le (by rw [lc b]), vaultOfCells_chainCells wb]
+    rfl
+
+/-- **Vault cells that are a statement's are the cells of the chains they decode to.** -/
+theorem vaultCells_decVaults {p : E} {cs : List E} (hr : ReadsAt rd p cs) (he : VaultCellsEncode cs) :
+    Vault.vaultCells (decVaults rd p) = cs := by
+  obtain ⟨vs, hvs, rfl⟩ := he
+  rw [decVaults_of_reads hr hvs]
+
+/-- `VaultsEncodeAt` of cells read there. -/
+theorem vaultCellsEncode_of_at {p : E} {cs : List E} (hr : ReadsAt rd p cs)
+    (hl : cs.length = Vault.vaultSlots * vsCells) (he : VaultsEncodeAt rd p) : VaultCellsEncode cs := by
+  unfold VaultsEncodeAt at he
+  rwa [readCells_of_readsAt_len hr hl] at he
+
 /-! ## The statement's digest -/
 
 /-- The DA digest at the slot `da_pick` holds the cells `statement_digest` reads. -/
@@ -58,8 +160,9 @@ theorem pick_cells (MF : MainFacts C rd σ) :
   rw [Nat.add_zero] at h0
   exact ⟨h0, h1⟩
 
-/-- **The decoded statement's digest** is the one `statement_digest` computes. -/
-theorem own_digest (MF : MainFacts C rd σ) :
+/-- **The decoded statement's digest** is the one `statement_digest` computes, where the node's vault
+cells are a statement's (`VaultsEncodeAt`). -/
+theorem own_digest_of_vaults (MF : MainFacts C rd σ) (hE : VaultsEncodeAt rd (σ (.n (val% «main» "own_vault")))) :
     [σ (.n (val% «main» "own_0")), σ (.n (val% «main» "own_1"))] = digestCells (statementDigest (decSeed σ) (decStmt σ rd)) := by
   obtain ⟨vault, cells, hvlen, hvreads, hlen, hreads, hrets⟩ := statement_digest_sound rd _ _ MF.stmt
   obtain ⟨cx, hlx, hrx, hdx⟩ := MF.xlist
@@ -76,10 +179,9 @@ theorem own_digest (MF : MainFacts C rd σ) :
     unfold decStmt; simp only [gLog_lg]
   have hdm : (decStmt σ rd).deferredClaim.cells ++ (decStmt σ rd).matrixClaim.cells = cells := by
     unfold decStmt; simp only; rw [readCells_of_readsAt_len hreads hlen]; exact deferMat_cells hlen
-  -- Research build, open: the node's vault slots' cells are those of the chains they decode to
-  -- (`decVaults`' round trip), from its vault steps (`vs_step`'s meaning, not proved yet).
   have hvault : Vault.vaultCells (decStmt σ rd).vaults = vault := by
     unfold decStmt; simp only
+    exact vaultCells_decVaults hvreads (vaultCellsEncode_of_at hvreads hvlen hE)
   have hxd : digestBytes (claimListDigest xmssPublicKeyBytes (decStmt σ rd).claims.xmss) =
       cellsBytes [σ (.n (val% «main» "xd_0")), σ (.n (val% «main» "xd_1"))] := by
     rw [eX, hx]; exact digestBytes_of_cells hdx
@@ -89,6 +191,14 @@ theorem own_digest (MF : MainFacts C rd σ) :
   have hda : digestBytes (decStmt σ rd).claims.daDigest = cellsBytes [σ (.n (val% «main» "own_0~2")), σ (.n (val% «main» "own_0~3"))] := by
     rw [eD]; exact (daDigestAt_of_loads p0 p1).2
   rw [hrets, statementDigest_parts (digestBytes_decSeed σ) hxd hsd hda (by rw [hvault, hdm])]
+
+/-- **The decoded statement's digest** is the one `statement_digest` computes. Research build, open: the
+node's vault cells are a statement's (`VaultsEncodeAt`), from its vault block (each slot a step's cells or
+zeros, the steps from the first slot) and `vs_step`'s outputs (the marker `1`, the generation's `16`
+digits), neither of whose meanings is proved yet. -/
+theorem own_digest (MF : MainFacts C rd σ) :
+    [σ (.n (val% «main» "own_0")), σ (.n (val% «main» "own_1"))] = digestCells (statementDigest (decSeed σ) (decStmt σ rd)) := by
+  refine own_digest_of_vaults MF ?_
 
 end
 end LeanVM.Guest.B1.Main
@@ -107,11 +217,17 @@ variable {rd : Reader} {σ : Val} {K : ℕ → KidRec}
 
 /-! ## A child's statement's digest -/
 
-/-- **Child `c`'s statement's digest** is the one its `statement_digest` call computes. -/
+/-- Child `c`'s hinted vault cells (`child_vault`) are a statement's (`VaultsEncodeAt`). -/
+def KidVaultsEncode (rd : Reader) (σ : Val) (c : ℕ) : Prop :=
+  VaultsEncodeAt rd (σ (.n (val% «main» "child_vaults")) * gen ^ (Vault.vaultSlots * vsCells * c))
+
+/-- **Child `c`'s statement's digest** is the one its `statement_digest` call computes, where its
+hinted vault cells are a statement's (`KidVaultsEncode`: `main` hashes them as hinted, so on other cells
+the decoded child's digest is not the one hashed). -/
 theorem kid_digest (MF : MainFacts C rd σ) (hK : ∀ c < lg σ 6, KidOk C rd σ c (K c))
     {rx rs : ℕ → ℕ} (hW : Writers rd (σ (.n (val% «main» "cover"))) (segsOf σ K) (LXS σ) (LSS σ) (slOf σ K rx rs))
     {c : ℕ}
-    (hc : c < lg σ 6) :
+    (hc : c < lg σ 6) (hV : KidVaultsEncode rd σ c) :
     [(K c).p0, (K c).p1] = digestCells (statementDigest (decSeed σ) (kidStmt rd σ c)) := by
   have k := hK c hc
   rw [kidStmt_eq MF hK hW hc]
@@ -134,11 +250,11 @@ theorem kid_digest (MF : MainFacts C rd σ) (hK : ∀ c < lg σ 6, KidOk C rd σ
         (K c).defer := by
     rw [show deferStmtCells * c = 54 * c from rfl, readCells_of_readsAt_len k.defreads k.deflen]
     exact deferMat_cells k.deflen
-  -- Research build, open: the child's vault cells, hinted (`child_vault`), are those of the chains
-  -- they decode to (`decVaults`' round trip).
   have hvault : Vault.vaultCells (decVaults rd (σ (.n (val% «main» "child_vaults")) * gen ^ (Vault.vaultSlots * vsCells * c))) =
       (K c).vault := by
-    rw [show Vault.vaultSlots * vsCells * c = 32 * c from rfl]
+    have hr : ReadsAt rd (σ (.n (val% «main» "child_vaults")) * gen ^ (Vault.vaultSlots * vsCells * c)) (K c).vault := by
+      rw [show Vault.vaultSlots * vsCells * c = 32 * c from rfl]; exact k.vaultreads
+    exact vaultCells_decVaults hr (vaultCellsEncode_of_at hr k.vaultlen hV)
   have hst := statementDigest_parts (seed := decSeed σ)
     (s := ⟨⟨(List.range (K c).ex).map fun j => xmssAt rd (σ (.n (val% «main» "lx_table"))) ((K c).ox j),
         (List.range (K c).es).map fun j => sphincsAt rd (σ (.n (val% «main» "lean_sphincs_table"))) ((K c).os j),

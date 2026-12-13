@@ -287,13 +287,13 @@ theorem aggregate_claims_completeAtTBRE (fs : String → ℕ) (cert : String →
       · rw [(h1 rfl).1]; rfl
       · exact hV.grArgs
       · rw [(h2 rfl).1]; rfl
-      · show [σ (.n (val% «aggregate_claims» "s22#2")), σ (.n (val% «aggregate_claims» "n_children_g")), σ (.n (val% «aggregate_claims» "bc_chain")), σ (.n (val% «aggregate_claims» "fresh_row")), σ (.n (val% «aggregate_claims» "carried_row")), σ (.n (val% «aggregate_claims» "lam_sq")), σ (.n (val% «aggregate_claims» "fs_perm.nxt[0]"))] = _
+      · show [σ (.n (val% «aggregate_claims» "s22#2")), σ (.n (val% «aggregate_claims» "n_children_g")), σ (.n (val% «aggregate_claims» "bc_chain")), σ (.n (val% «aggregate_claims» "fresh_row")), σ (.n (val% «aggregate_claims» "carried_row")), σ (.n (val% «aggregate_claims» "lam_sq")), σ (.n (val% «aggregate_claims» "nxt[0]@2"))] = _
         rw [hV.g103, hV.e0, hV.v98, hV.v8, hV.v9, hV.v94, hV.v81]
       · rw [(h3 rfl).1]; rfl
       · exact hV.bsArgs
       · rw [(h4 rfl).1]; exact hV.bsRets
       · show [σ (.n (val% «aggregate_claims» "s31#2")), σ (.n (val% «aggregate_claims» "n_children_g")), σ (.n (val% «aggregate_claims» "fresh_row")), σ (.n (val% «aggregate_claims» "carried_row")), σ (.n (val% «aggregate_claims» "bc_point1")), σ (.n (val% «aggregate_claims» "bc_chain")), σ (.n (val% «aggregate_claims» "bc_wsum")),
-          σ (.n (val% «aggregate_claims» "fs_perm.nxt[0]"))] = _
+          σ (.n (val% «aggregate_claims» "nxt[0]@2"))] = _
         rw [hV.g192, hV.e0, hV.v8, hV.v9, hV.v116, hV.v98, hV.v188, hV.v81]
       · rw [(h5 rfl).1]; rfl
     · intro q hq
