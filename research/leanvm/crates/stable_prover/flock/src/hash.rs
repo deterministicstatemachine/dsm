@@ -282,6 +282,20 @@ pub fn shift_source(q: usize, k: usize) -> usize {
     }
 }
 
+/// Where the witness's last run of equal blocks begins, for the zerocheck to sum that run from one block: a hash
+/// witness is padded to a power of two with its padding instance, repeated. `usize::MAX` if the last block is not
+/// repeated. `A·z` and `B·z` of equal blocks are equal, so `z` decides.
+fn repeated_tail(z_packed: &[u64]) -> usize {
+    let words = K / 64;
+    let n = z_packed.len() / words;
+    let last = &z_packed[(n - 1) * words..];
+    let mut first = n - 1;
+    while first > 0 && z_packed[(first - 1) * words..first * words] == *last {
+        first -= 1;
+    }
+    if first + 1 < n { first } else { usize::MAX }
+}
+
 /// The shift a block-length word selects: its bits 8..12, XOR [`SHIFT_DEFAULT`].
 pub fn shift_of(f0: u32) -> usize {
     ((f0 >> 8) as usize & ((1 << SHIFT_SEL_BITS) - 1)) ^ SHIFT_DEFAULT
@@ -1051,10 +1065,7 @@ impl Blake2sSetup {
         assert_eq!(z_packed.len(), packed_len, "wrong packed witness length");
         assert_eq!(a_packed_words.len(), packed_len, "wrong packed A·z length");
         assert_eq!(b_packed_words.len(), packed_len, "wrong packed B·z length");
-        let padding = crate::zerocheck::PaddingSpec {
-            k_log: K_LOG,
-            useful_bits_per_block: USEFUL_BITS,
-        };
+        let padding = crate::zerocheck::PaddingSpec::blocks(K_LOG, USEFUL_BITS).with_live_blocks(repeated_tail(&z_packed));
         let bits = crate::zerocheck::prove_bit_rounds(
             packed_bytes(&a_packed_words),
             packed_bytes(&b_packed_words),
@@ -1098,10 +1109,7 @@ impl Blake2sSetup {
         // count and commitment root before any challenge, so the statement is
         // already fully transcript-bound.
 
-        let padding = crate::zerocheck::PaddingSpec {
-            k_log: K_LOG,
-            useful_bits_per_block: USEFUL_BITS,
-        };
+        let padding = crate::zerocheck::PaddingSpec::blocks(K_LOG, USEFUL_BITS).with_live_blocks(repeated_tail(z_packed));
         let zc_claim = crate::zerocheck::prove_packed_padded(
             packed_bytes(a_packed_words),
             packed_bytes(b_packed_words),

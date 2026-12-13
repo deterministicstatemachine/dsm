@@ -125,6 +125,58 @@ fn send_round(
     g0 + chi * (g0 + g1 + (F128::ONE + chi) * g_inf)
 }
 
+/// The run of equal blocks a witness ends in (`padding.live_blocks` on), summed from one of them.
+///
+/// Every round [`prove_bit_rounds`] sends binds a variable inside a block, so each of its sums is
+///
+/// ```text
+///     sum_block eq(r_block, block) * S(the block's bits)
+/// ```
+///
+/// with `S` the same sum over one block, under the eq challenges of the variables inside a block. The kernels leave
+/// the run's blocks out; the run adds `S(its block) * sum_{block in the run} eq(r_block, block)`, one block's work.
+/// The sums, and so the proof, are what summing every block gives.
+struct RepeatedTail<'a> {
+    /// The witness's last block.
+    bits: PackedWitness<'a>,
+    /// `sum eq(r_block, block)` over the run.
+    weight: F128,
+    /// One block's padding, every block summed.
+    one: PaddingSpec,
+    /// The eq challenges inside a block: `r_rest[..within]`.
+    within: usize,
+}
+
+impl<'a> RepeatedTail<'a> {
+    fn of(a: &'a [u8], b: &'a [u8], c: &'a [u8], m: usize, padding: &PaddingSpec, r_rest: &[F128]) -> Option<Self> {
+        let n_blocks = 1usize << (m - padding.k_log);
+        if padding.live_blocks >= n_blocks {
+            return None;
+        }
+        // One block is a zerocheck instance of its own for these rounds: round 1's windows and the pairs of the
+        // last bit round all lie inside it.
+        assert!(
+            padding.k_log >= K_SKIP + N_INNER.max(2 * PAIR_PASSES + 1),
+            "blocks too small to sum the run from one"
+        );
+        let within = padding.k_log - K_SKIP;
+        let at = a.len() - (1usize << padding.k_log) / 8;
+        let weight = univariate_skip::build_eq(&r_rest[within..])[padding.live_blocks..]
+            .iter()
+            .fold(F128::ZERO, |sum, e| sum + *e);
+        Some(Self {
+            bits: PackedWitness {
+                a: &a[at..],
+                b: &b[at..],
+                c: &c[at..],
+            },
+            weight,
+            one: PaddingSpec::blocks(padding.k_log, padding.useful_bits_per_block),
+            within,
+        })
+    }
+}
+
 /// THE zerocheck prover entry: proves `a·b ⊕ c = 0` over the padded cube,
 /// leaving `(â, b̂, ĉ)` claimed at one point for lincheck to batch.
 pub fn prove_packed_padded(
@@ -199,9 +251,25 @@ pub(crate) fn prove_bit_rounds(
     let ntt_s = AdditiveNttGf8::new(k_skip, F8::ZERO);
     let ntt_l = AdditiveNttGf8::new(k_skip, F8(1u8 << k_skip));
     let inv_table = InvNttTableByteSingleGf8::new(&ntt_s, &ntt_l);
-    let (round1_ab_opt, round1_c_opt) = round1_shift_reduce_extract_c_packed_padded(
+    let (mut round1_ab_opt, mut round1_c_opt) = round1_shift_reduce_extract_c_packed_padded(
         a_packed, b_packed, c_packed, m, k_skip, &r_rest, &inv_table, padding,
     );
+    let tail = RepeatedTail::of(a_packed, b_packed, c_packed, m, padding, &r_rest);
+    if let Some(tail) = &tail {
+        let (ab, c) = round1_shift_reduce_extract_c_packed_padded(
+            tail.bits.a,
+            tail.bits.b,
+            tail.bits.c,
+            padding.k_log,
+            k_skip,
+            &r_rest[..tail.within],
+            &inv_table,
+            &tail.one,
+        );
+        for (sum, block) in round1_ab_opt.iter_mut().zip(&ab).chain(round1_c_opt.iter_mut().zip(&c)) {
+            *sum += tail.weight * *block;
+        }
+    }
     let c_s = c_s();
     let round1: Vec<F128> = round1_ab_opt
         .iter()
@@ -244,7 +312,10 @@ pub(crate) fn prove_bit_rounds(
     let mut mlv_chis: Vec<F128> = Vec::with_capacity(n_mlv);
     for t in (0..(n_mlv - 1) & !1).step_by(2).take(PAIR_PASSES) {
         let fold = BitFold::at_level(&lagrange, &mlv_chis);
-        let pair = bit_round_pair(bits, &fold, &r_rest[t + 1..], padding);
+        let mut pair = bit_round_pair(bits, &fold, &r_rest[t + 1..], padding);
+        if let Some(tail) = &tail {
+            pair.add_scaled(&bit_round_pair(tail.bits, &fold, &r_rest[t + 1..tail.within], &tail.one), tail.weight);
+        }
         let (g1, g_inf) = pair.first;
         c_running = send_round(ps, c_running, r_rest[t], None, g1, g_inf, &mut mlv_chis);
         let (g1, g_inf) = pair.second(mlv_chis[t]);
@@ -252,7 +323,19 @@ pub(crate) fn prove_bit_rounds(
     }
     let materialize_level = mlv_chis.len();
     let fold = BitFold::at_level(&lagrange, &mlv_chis);
-    let ((g1, g_inf), tables) = bit_round_materialize(bits, &fold, &r_rest[materialize_level + 1..], padding);
+    let ((mut g1, mut g_inf), mut tables) = bit_round_materialize(bits, &fold, &r_rest[materialize_level + 1..], padding);
+    if let Some(tail) = &tail {
+        let ((block_g1, block_g_inf), block) =
+            bit_round_materialize(tail.bits, &fold, &r_rest[materialize_level + 1..tail.within], &tail.one);
+        g1 += tail.weight * block_g1;
+        g_inf += tail.weight * block_g_inf;
+        // The kernel stored zeros for the run: every block of it folds to what its one block folds to.
+        for (table, block) in tables.iter_mut().zip(&block) {
+            for run in table[padding.live_blocks * block.len()..].chunks_exact_mut(block.len()) {
+                run.copy_from_slice(block);
+            }
+        }
+    }
     c_running = send_round(ps, c_running, r_rest[materialize_level], None, g1, g_inf, &mut mlv_chis);
     drop(span);
     BitStage {
@@ -434,6 +517,45 @@ mod tests {
     fn pack_abc(a: &[bool], b: &[bool], c: &[bool]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         use univariate_skip::pack_bits;
         (pack_bits(a), pack_bits(b), pack_bits(c))
+    }
+
+    /// A witness ending in a run of equal blocks proves to the same transcript and claim whether every block is
+    /// summed or the run is summed from one block: for runs of every length, a whole witness of one block
+    /// repeated, zero padding inside the blocks and none.
+    #[test]
+    fn a_repeated_tail_is_summed_from_one_block() {
+        for (m, k_log, useful) in [(17usize, 14usize, 14_488usize), (18, 14, 16_384), (17, 14, 9_001), (18, 15, 31_401)] {
+            let (n, len) = (1usize << (m - k_log), 1usize << k_log);
+            let mut rng = Rng::new(0x7A11 + (m * 131 + useful) as u64);
+            let block = |rng: &mut Rng| {
+                let mut a = rng.bits(len);
+                let mut b = rng.bits(len);
+                a[useful..].fill(false);
+                b[useful..].fill(false);
+                let c: Vec<bool> = a.iter().zip(&b).map(|(x, y)| *x & *y).collect();
+                (a, b, c)
+            };
+            let pad = block(&mut rng);
+            for live in [0, 1, n / 2 - 1, n / 2, n - 3, n - 2, n - 1] {
+                let (mut a, mut b, mut c) = (Vec::new(), Vec::new(), Vec::new());
+                for i in 0..n {
+                    let (x, y, z) = if i < live { block(&mut rng) } else { pad.clone() };
+                    a.extend(x);
+                    b.extend(y);
+                    c.extend(z);
+                }
+                let (a_p, b_p, c_p) = pack_abc(&a, &b, &c);
+                let run = |padding: PaddingSpec| {
+                    let mut ps = primitives::transcript::ProverState::from_label(b"flock-test-v0");
+                    let claim = prove_packed_padded(&a_p, &b_p, &c_p, m, &padding, &mut ps);
+                    (claim, ps.into_proof().stream)
+                };
+                let whole = run(PaddingSpec::blocks(k_log, useful));
+                assert_eq!(whole, run(PaddingSpec::dense(m)), "m={m} useful={useful}: the padding inside blocks");
+                let tail = run(PaddingSpec::blocks(k_log, useful).with_live_blocks(live));
+                assert_eq!(whole, tail, "m={m} k_log={k_log} useful={useful} live={live}");
+            }
+        }
     }
 
     /// `prove` runs end-to-end at the smallest valid m (= k_skip + N_INNER = 13)

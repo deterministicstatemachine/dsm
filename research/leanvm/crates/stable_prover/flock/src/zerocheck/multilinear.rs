@@ -297,6 +297,17 @@ pub struct RoundPair {
 }
 
 impl RoundPair {
+    /// This pass's sums plus `weight` times `other`'s: every sum is linear in the terms it adds up.
+    pub fn add_scaled(&mut self, other: &RoundPair, weight: F128) {
+        self.first.0 += weight * other.first.0;
+        self.first.1 += weight * other.first.1;
+        for (mine, theirs) in self.second.iter_mut().zip(&other.second) {
+            for (m, t) in mine.iter_mut().zip(theirs) {
+                *m += weight * *t;
+            }
+        }
+    }
+
     /// Round `t + 1`'s `(G(1), G(inf))`, once round `t`'s challenge `rho` is known.
     pub fn second(&self, rho: F128) -> (F128, F128) {
         let [one, inf] = self
@@ -387,7 +398,7 @@ fn bit_round_pair_kernel<const CHUNKS: usize>(
     // A quad covers 2^6 skip bits times its 4 * 2^t bound rows.
     let quad_log = (32 * CHUNKS).trailing_zeros() as usize;
     let (quad_in_block_mask, live_quads) = padding_pairs(padding, quad_log - 1);
-    let live = |quad: usize| (quad & quad_in_block_mask) < live_quads;
+    let live = |quad: usize| (quad & quad_in_block_mask) < live_quads && !padding.unit_is_dead(quad, quad_log);
 
     let sums = parallel::map_reduce(
         eq_hi.len(),
@@ -458,7 +469,7 @@ fn bit_round_store_kernel<const CHUNKS: usize>(
     // A position covers 2^6 skip bits times its 2^t bound rows.
     let position_log = (8 * CHUNKS).trailing_zeros() as usize;
     let (pair_in_block_mask, live_pairs) = padding_pairs(padding, position_log);
-    let live = |pair: usize| (pair & pair_in_block_mask) < live_pairs;
+    let live = |pair: usize| (pair & pair_in_block_mask) < live_pairs && !padding.unit_is_dead(pair, position_log + 1);
 
     // SAFETY (x3): every slot is written below, padding included.
     let mut out: [Vec<F128>; 3] = std::array::from_fn(|_| unsafe { crate::compat::uninit_vec(n_pos) });
@@ -1141,10 +1152,7 @@ mod tests {
                 }
             }
             let packed_bits = [pack_bits(&a), pack_bits(&b), pack_bits(&c)];
-            let padding = PaddingSpec {
-                k_log,
-                useful_bits_per_block: useful,
-            };
+            let padding = PaddingSpec::blocks(k_log, useful);
             let lagrange = lagrange_weights_naive(K_SKIP, rng.ext());
             let r_rest = rng.ext_vec(m - K_SKIP);
             let rho = rng.ext_vec(4);
