@@ -38,8 +38,7 @@ def DeferredBytecodeClaim.cells (claim : DeferredBytecodeClaim) : List E :=
 
 /-- Research build: the claim a statement defers on Flock's BLAKE3 matrices `A0`, `B0`: their
 multilinear extensions' values at a point, rows' variables then columns' (`DeferredMatrixClaim`,
-`crates/aggregation/src/deferred.rs`). What makes it true (the BLAKE3 circuit's matrices) is not
-stated here. -/
+`crates/aggregation/src/deferred.rs`); what makes it true is `DeferredMatrixClaim.Holds`. -/
 structure DeferredMatrixClaim where
   /-- The point, `2 · BLAKE3_R1CS_LOG_SIZE` coordinates. -/
   point : List E
@@ -52,6 +51,23 @@ structure DeferredMatrixClaim where
 (`DeferredMatrixClaim::cells`). -/
 def DeferredMatrixClaim.cells (claim : DeferredMatrixClaim) : List E :=
   claim.point ++ [claim.a, claim.b]
+
+/-- Research build: `A0`'s and `B0`'s multilinear extensions at a point of `2 · blake3R1csLogSize`
+coordinates, the rows' then the columns' (`matrix_values`, `crates/verifier/src/flock.rs`): the
+circuit walked forward on `eq` at the columns' coordinates (`blake3RowValues`, `A0 w` and `B0 w`),
+each read at the rows' coordinates. -/
+def matrixValues (point : List E) : E × E :=
+  let (left, right) :=
+    blake3RowValues (eqKernel (point.drop blake3R1csLogSize)).toArray
+  (multilinearEval left.toList (point.take blake3R1csLogSize),
+    multilinearEval right.toList (point.take blake3R1csLogSize))
+
+/-- Research build: **a deferred matrix claim holds**: its point has `2 · blake3R1csLogSize`
+coordinates and its two values are `A0`'s and `B0`'s there, the values the Rust recomputes from the
+point on receipt (`DeferredMatrixClaim::recompute`, `crates/aggregation/src/deferred.rs`; the outer
+verifier's `DeferredClaim::recompute`, `crates/aggregation/src/proof.rs`). -/
+def DeferredMatrixClaim.Holds (claim : DeferredMatrixClaim) : Prop :=
+  claim.point.length = 2 * blake3R1csLogSize ∧ (claim.a, claim.b) = matrixValues claim.point
 
 /-- Research build: everything a node defers, the bytecode claim and the matrix claim
 (`DeferredClaim`, `crates/aggregation/src/deferred.rs`). -/
@@ -103,6 +119,38 @@ def FreshFlockClaim.rowWeights (claim : FreshFlockClaim) : List E :=
 down, so `eq` at the reversed challenges above the slice's bits, `flockSliceColumns`). -/
 def FreshFlockClaim.columnWeights (claim : FreshFlockClaim) : List E :=
   (flockSliceColumns kBits claim.s.toArray (eqKernel claim.rs.reverse).toArray).toList
+
+/-- Research build: a fresh Flock claim's bilinear form, `Σ_(r, c) (A0 + α B0)[r][c] U(r) W(c)`: the
+circuit walked forward on the column weights (`blake3RowValues`, `A0 W` and `B0 W`), met with the
+row weights, `B0`'s part times `α` (`matrix_batch`'s `form`, `crates/aggregation/src/deferred.rs`,
+which asserts that a child's fresh matrix claim is it). -/
+def FreshFlockClaim.matrixForm (claim : FreshFlockClaim) : E :=
+  let (left, right) := blake3RowValues claim.columnWeights.toArray
+  dot claim.rowWeights (List.zipWith (fun a b ↦ a + claim.alpha * b) left.toList right.toList)
+
+/-- Research build: **a fresh Flock claim holds**: its matrix part is its bilinear form
+(`FreshFlockClaim.matrixForm`; the guest program takes the part as advice, `flock_matrix`, and the
+parent's matrix batch is what holds it to the form). -/
+def FreshFlockClaim.Holds (claim : FreshFlockClaim) : Prop :=
+  claim.matrix = claim.matrixForm
+
+/-- Research build: **the advice and the verifier's inline term**: of the claims Flock's lincheck
+leaves, the zerocheck's coordinates at least `flockNumLincheckRounds` and the lincheck's round
+challenges `flockNumLincheckRounds` (as `verifyFlockLincheck` leaves them), the fresh Flock claim with
+matrix part `advice` holds exactly when `advice` is the lincheck terminal's matrix part the
+verifier computes inline (`flockMatrixTerm`, `matrix_term`, `crates/verifier/src/flock.rs`). The
+guest program checks the lincheck's terminal with the advice (`verify_flock`'s `matpart`,
+`lean_ethereum.py`) where the statement's deferring verifier computes the term
+(`verifyFlockLincheck`); the Rust ties the two through the parent's matrix batch
+(`matrix_batch`, `crates/aggregation/src/deferred.rs`), whose soundness
+(`Guest.Batch.BatchingMatrixSound`, `LeanVmGuestCompleteness.lean`) makes every child's fresh Flock
+claim hold, and so by this the advice the inline term. Not proved: an open property (both sides
+are the same sum over the circuit's rows, `Σ_h eq(zchi, h) Σ_l L_l(z_skip) (A0 W + α B0 W)[64h + l]`,
+the row weights the skip coordinate's Lagrange weights times `eq` at the zerocheck's coordinates). -/
+def FlockMatrixAdviceTie : Prop :=
+  ∀ (claims : FlockClaims) (advice : E), flockNumLincheckRounds ≤ claims.chi.length →
+    claims.roundChallenges.length = flockNumLincheckRounds →
+    ((FreshFlockClaim.ofFlockClaims claims advice).Holds ↔ advice = flockMatrixTerm claims)
 
 /-! ## The batching program
 
