@@ -575,6 +575,7 @@ def nonJump (F : Facts) (pc : ℕ) (st : St) :
     (if o2 = 0 ∧ mode = .cell then rangeFact st.env o1 st.prev else [],
       derefMem pc st o1 o2 o3 mode)
   | .keccak .. => ([], st.env, st.mem)
+  | .blake3 .. => ([], st.env, st.mem)
   | .jump .. => ([], st.env, st.mem)
 
 /-- Where `JUMP fp[oc], fp[od], fp[of]` at offset `i` leaves to, and its successors. -/

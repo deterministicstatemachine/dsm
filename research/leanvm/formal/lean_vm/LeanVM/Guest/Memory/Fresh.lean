@@ -71,6 +71,7 @@ def atomUses : Atom → List V
   | .rangeCheck x y _ _ k => [x, y, k]
   | .assertInK a b => [a, b]
   | .keccak ins outs _ _ => ins ++ outs
+  | .blake3 ins outs => ins ++ outs
   | .frameAddr p run => p :: run
   | .hint h => hintUses h
   | .touch _ p => [p]

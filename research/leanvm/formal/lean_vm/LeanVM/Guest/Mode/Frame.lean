@@ -45,6 +45,7 @@ def Reads (s : St) : Op → Prop
   | .jump c d f => s.mem.written (s.fp + c) = true ∧ s.mem.written (s.fp + d) = true ∧
     s.mem.written (s.fp + f) = true
   | .keccak ins _ _ _ _ => ∀ i ∈ ins.toList, s.mem.written (s.fp + i) = true
+  | .blake3 ins _ => ∀ i ∈ ins.toList, s.mem.written (s.fp + i) = true
 
 /-- The reference's part of `OpModed`: a `MUL` holds, and a `DEREF`'s pointer times `g^o` and a
 taken `JUMP`'s frame are powers below `maxCells`. -/
@@ -74,6 +75,7 @@ theorem opModed_of {M : ℕ → E} {s : St} {op : Op} (hag : Agree s.mem M) (h1 
   | deref => exact ⟨h1, h2⟩
   | jump => exact ⟨h1.1, h1.2.1, h1.2.2, h2⟩
   | keccak => exact h1
+  | blake3 => exact h1
 
 /-! ## Monotonicity -/
 
@@ -132,6 +134,21 @@ theorem runOp_next {C : Ctx} {s s' : St} {op : Op} (hs : s.Good) (hfp : s.fp < m
     exact ⟨congrArg (· + 1) f2.pc, f2.fp, hle⟩
   | jump c d f => exact absurd rfl (hj c d f)
   | keccak i o a b n => exact absurd rfl (hk i o a b n)
+  | blake3 ins out =>
+    simp only [runOp, bind_ok] at e
+    obtain ⟨cells, hcells, input, hinput, outs, houts, s1, hs1, e⟩ := e
+    simp only [pure_ok] at e; subst e
+    generalize Blake3.compressCells (fun c : Fin 13 ↦ input.getD c.val 0) = H at hs1
+    obtain ⟨m, hm, rfl⟩ := St.withMem_ok hs1
+    rw [bind_ok] at hm
+    obtain ⟨m1, hm1, hm⟩ := hm
+    simp only [pure_ok] at hm; subst hm
+    obtain ⟨hle1, hwf1, -⟩ := Mem.foldlM_ok _
+      (fun (x : ℕ × ℕ) (m : Mem) ↦ m.get x.1 = some (Blake3.chainCell H (x.2 % 13)))
+      (fun _ _ _ h hle ↦ hle.get _ _ h) (fun _ _ _ hm h ↦ Mem.put_ok hm h) outs.zipIdx s.mem m1
+      hs.wf hm1
+    obtain ⟨hle2, -⟩ := Mem.foldl_ensure (cells ++ outs) m1 hwf1
+    exact ⟨rfl, rfl, Mem.le_trans hle1 hle2⟩
 
 theorem put_written {m m' : Mem} {c : ℕ} {v : E} (hm : m.WF) (e : m.put c v = .ok m') :
     m'.written c = true :=

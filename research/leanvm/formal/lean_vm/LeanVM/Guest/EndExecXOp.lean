@@ -158,6 +158,19 @@ theorem reads_of_runOp {C : Ctx} {s s' : St} {op : Op} (e : runOp C s op = .ok s
     obtain ⟨h3, -⟩ := cellAt_ok h1
     rw [h3] at h2
     exact written_of_get (Mem.read_ok h2)
+  | blake3 ins out =>
+    simp only [runOp, bind_ok] at e
+    obtain ⟨cells, hcells, input, hinput, -⟩ := e
+    have hc := exMapM_ok _ _ _ hcells
+    have hi := exMapM_ok _ _ _ hinput
+    intro i hi'
+    obtain ⟨j, hj, rfl⟩ := List.getElem_of_mem hi'
+    have h1 := forall₂_getElem hc (i := j) hj (by rw [← hc.length_eq]; exact hj)
+    have h2 := forall₂_getElem hi (i := j) (by rw [← hc.length_eq]; exact hj)
+      (by rw [← hi.length_eq, ← hc.length_eq]; exact hj)
+    obtain ⟨h3, -⟩ := cellAt_ok h1
+    rw [h3] at h2
+    exact written_of_get (Mem.read_ok h2)
 
 /-! ## The cells an instruction touches -/
 
@@ -375,6 +388,58 @@ theorem runOp_used {C : Ctx} {s s' : St} {op : Op} {ins : LeanIsaInstruction} {�
         simp only [List.getElem_range] at h2
         obtain ⟨h3, h4⟩ := cellAt_ok h2
         have h5 := hrout.1 ⟨k, by have := cellCount_le outCells; omega⟩ hkc
+        rw [← pow_add, ← pow_add, Nat.add_comm k] at h5
+        rw [h3]
+        exact hr _ _ (h3 ▸ h4) h5
+      refine foldl_ensure_used _ _ (foldlM_used _ (fun x : ℕ × ℕ ↦ x.1 < 2 ^ κ) (fun m x m' hx e hu ↦ ?_) _ _ _
+        hm1 hu fun x hx ↦ ?_) fun x hx ↦ ?_
+      · obtain ⟨c, k⟩ := x
+        rw [put_used e]
+        have : c < 2 ^ κ := hx
+        omega
+      · obtain ⟨c, k⟩ := x
+        exact hol c (List.mem_of_getElem? (List.mem_zipIdx_iff_getElem?.mp hx))
+      · rcases List.mem_append.mp hx with hx | hx
+        · exact hcl x hx
+        · exact hol x hx
+
+    | _ => simp only [OpOf] at hop
+  | blake3 =>
+    cases ins with
+    | blake3 om ocv oout omd ox oy ow =>
+      obtain ⟨rfl, L, rfl, hL⟩ := hop
+      simp only [executeWith, Option.bind_eq_bind, Option.bind_eq_some_iff] at hex
+      obtain ⟨input', hin, output', hout', -⟩ := hex
+      simp only [runOp, bind_ok] at e
+      obtain ⟨cells, hcells, input, hinput, outs, houts, s1, hs1, e⟩ := e
+      simp only [pure_ok] at e; subst e
+      obtain ⟨m, hm, rfl⟩ := St.withMem_ok hs1
+      rw [bind_ok] at hm
+      obtain ⟨m1, hm1, hm⟩ := hm
+      simp only [pure_ok] at hm; subst hm
+      have hc := exMapM_ok _ _ _ hcells
+      have ho := exMapM_ok _ _ _ houts
+      have hrin := (readCells_eq_some_iff _ _ _ _).mp hin
+      have hrout := (readFirstCells_eq_some_iff _ _ _ _ _).mp hout'
+      have hlL : L.length = 13 := by rw [← hL.length_eq, List.length_finRange]
+      have hcl : ∀ x ∈ cells, x < 2 ^ κ := fun x hx ↦ by
+        obtain ⟨j, hj, rfl⟩ := List.getElem_of_mem hx
+        have hjL : j < L.length := by rw [hc.length_eq]; exact hj
+        have h1 := forall₂_getElem hL (i := j) (by simp; omega) hjL
+        have h2 := forall₂_getElem hc (i := j) (by simpa using hjL) hj
+        simp only [List.getElem_finRange, Fin.cast_mk] at h1 h2
+        obtain ⟨h3, h4⟩ := cellAt_ok h2
+        have h5 := hrin ⟨j, by omega⟩
+        rw [← h1, ← pow_add] at h5
+        rw [h3]
+        exact hr _ _ (h3 ▸ h4) h5
+      have hol : ∀ x ∈ outs, x < 2 ^ κ := fun x hx ↦ by
+        obtain ⟨k, hk, rfl⟩ := List.getElem_of_mem hx
+        have hkc : k < 2 := by rw [← ho.length_eq, List.length_range] at hk; exact hk
+        have h2 := forall₂_getElem ho (i := k) (by rw [List.length_range]; exact hkc) hk
+        simp only [List.getElem_range] at h2
+        obtain ⟨h3, h4⟩ := cellAt_ok h2
+        have h5 := hrout.1 ⟨k, by omega⟩ hkc
         rw [← pow_add, ← pow_add, Nat.add_comm k] at h5
         rw [h3]
         exact hr _ _ (h3 ▸ h4) h5
