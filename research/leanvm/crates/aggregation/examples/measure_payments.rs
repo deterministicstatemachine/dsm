@@ -353,6 +353,10 @@ fn credit_inputs<'a>(f: &BTreeMap<&str, &'a [u8]>, pay: &Payment, payer: &'a vau
     let syncs = credit_syncs(f, &c, &own).expect("the credit's key syncs");
     let object = |ns: &str, addr: &D32| vault_step::econ_program::credit_vector_object(f, ns, addr).expect("an object Core read").to_vec();
     let bundle = object("DSM/peer-transfer-acceptance/v1", &c.acceptance_addr);
+    let bundle = match std::env::var("DBG_LOAD") {
+        Ok(spec) => loaded(&bundle, &spec),
+        Err(_) => bundle,
+    };
     let signers = c.keys.fact.signers();
     let n = bundle.len() as u64;
     // One signature or certificate a segment, the request's signature with its operation, the bundle's tail with the
@@ -383,6 +387,98 @@ fn credit_inputs<'a>(f: &BTreeMap<&str, &'a [u8]>, pay: &Payment, payer: &'a vau
     let successor = object("DSM/economic-dsm-successor-evidence/v1", &c.manifest.successor_addr);
     let authority = object("DSM/economic-authority-evidence/v1", &c.manifest.authority_addr);
     Credit { pay: *pay, c, syncs, bundle, plan, successor, authority }
+}
+
+/// `DBG_LOAD=q0:N,g0:N,q1:N,f13:N,f15:N,f17:N`: the bundle with bytes Core's credit check admits and reads nowhere,
+/// for measuring a segment (`seg0`..) under a larger workload. No signature covers them, so every check in a segment
+/// still passes; the bundle's address changes, so the stages after the segments do not run with it.
+///
+/// - `q0`: a request field 15 of N bytes before the kept signature (opaque bytes, one run);
+/// - `g0`: N bytes of empty groups before the kept signature (a decode step for each byte);
+/// - `q1`: a request field 15 of N bytes after the kept operation;
+/// - `f13`, `f15`, `f17`: the receipt's unread fields of those numbers, N bytes each.
+fn loaded(bundle: &[u8], spec: &str) -> Vec<u8> {
+    fn varint(b: &[u8], at: &mut usize) -> u64 {
+        let (mut v, mut shift) = (0u64, 0);
+        loop {
+            let byte = b[*at];
+            *at += 1;
+            v |= u64::from(byte & 0x7f) << shift;
+            shift += 7;
+            if byte < 0x80 {
+                return v;
+            }
+        }
+    }
+    fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+        while v >= 0x80 {
+            out.push(v as u8 | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+    fn field(out: &mut Vec<u8>, number: u64, value: &[u8]) {
+        put_varint(out, number << 3 | 2);
+        put_varint(out, value.len() as u64);
+        out.extend_from_slice(value);
+    }
+    /// A message's length-delimited fields in order: `(number, value)`.
+    fn fields(b: &[u8]) -> Vec<(u64, &[u8])> {
+        let (mut at, mut out) = (0, Vec::new());
+        while at < b.len() {
+            let key = varint(b, &mut at);
+            assert_eq!(key & 7, 2, "a length-delimited field");
+            let len = varint(b, &mut at) as usize;
+            out.push((key >> 3, &b[at..at + len]));
+            at += len;
+        }
+        out
+    }
+    let filler = |n: usize| (0..n).map(|i| (i * 131 + 7) as u8).collect::<Vec<u8>>();
+    let mut load: BTreeMap<&str, usize> = BTreeMap::new();
+    for item in spec.split(',') {
+        let (name, n) = item.split_once(':').expect("DBG_LOAD items are name:bytes");
+        load.insert(name, n.parse().expect("a byte count"));
+    }
+    let of = |name: &str| load.get(name).copied().filter(|&n| n > 0);
+    let mut out = Vec::new();
+    for (number, value) in fields(bundle) {
+        let mut part = Vec::new();
+        match number {
+            1 => {
+                if let Some(n) = of("q0") {
+                    field(&mut part, 15, &filler(n));
+                }
+                if let Some(n) = of("g0") {
+                    // Field 1's start and end group keys, a pair every two bytes.
+                    part.extend((0..n).map(|i| if i % 2 == 0 { 0x0b } else { 0x0c }));
+                }
+                part.extend_from_slice(value);
+                if let Some(n) = of("q1") {
+                    field(&mut part, 15, &filler(n));
+                }
+            }
+            2 => {
+                let mut pending = vec![(13, of("f13")), (15, of("f15")), (17, of("f17"))];
+                for (f, v) in fields(value) {
+                    while let Some(&(at, n)) = pending.first() {
+                        if at > f {
+                            break;
+                        }
+                        pending.remove(0);
+                        if let Some(n) = n {
+                            field(&mut part, at, &filler(n));
+                        }
+                    }
+                    field(&mut part, f, v);
+                }
+            }
+            _ => part.extend_from_slice(value),
+        }
+        field(&mut out, number, &part);
+    }
+    println!("DBG_LOAD: bundle {} -> {} bytes", bundle.len(), out.len());
+    out
 }
 
 /// Where a credit's stages read and write their proofs.
