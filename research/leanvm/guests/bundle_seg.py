@@ -201,7 +201,7 @@ def bs_piece(u, start: Const, nbits: Const):
 
 @inline
 def bs_piece5(u, start: Const, nbits: Const):
-    # bs_piece over bs_tables5: the same windows, each range-checked as there, the window i read from T_i, which
+    # bs_piece over the tables at TAB: the same windows, each range-checked as there, the window i read from T_i, which
     # holds its pattern at bit 12 i. A window past bit 36 (a piece of 56 bits) is read from T_3 and shifted.
     w = StackBuf(6)
     if const(nbits // 12 != 0):
@@ -231,7 +231,7 @@ def bs_piece5(u, start: Const, nbits: Const):
 
 @inline
 def bs_split5(u, k: Const):
-    # bs_split over bs_tables5, the same four pieces (F, ML, MH, T: bytes 0..k, k..8, 8..8+k, 8+k..16, each from bit
+    # bs_split over the tables at TAB, the same four pieces (F, ML, MH, T: bytes 0..k, k..8, 8..8+k, 8+k..16, each from bit
     # 0), and two sums of them: a = ML + Y T and b = F + Y MH, with b + x^(8k) a = u checked (every byte range-checked
     # once, in the pieces). A realigned cell is a sum of these and the next cell's (bs_rkg).
     f = bs_piece5(u, 0, 8 * k)
@@ -278,7 +278,7 @@ def bs_rk(src, dst, jn, k: Const, high: Const):
 
 
 def bs_rkg(src, dst, jq, k: Const, high: Const, g: Const):
-    # bs_rk over bs_tables5 (tab), g cells an iteration: dst[j] for j < g Q (jq = g^Q), the 16 bytes from byte
+    # bs_rk over the tables at TAB, g cells an iteration: dst[j] for j < g Q (jq = g^Q), the 16 bytes from byte
     # 8 * high + k of src cell j, 0 < k < 8. Each src cell (0..g Q) is split once (bs_split5); with c = 64 - 8k,
     # high 0: dst[j] = (ML_j + Y T_j) + x^c (MH_j + Y F_j+1) = a_j + x^c (MH_j + Y F_j+1);
     # high 1: dst[j] = (T_j + Y ML_j+1) + x^c (F_j+1 + Y MH_j+1) = (T_j + Y ML_j+1) + x^c b_j+1.
@@ -318,7 +318,7 @@ def bs_rkg(src, dst, jq, k: Const, high: Const, g: Const):
 
 
 def bs_realign_g(src, dst, jn, jq, s: Const, g: Const):
-    # bs_realign for jn = g^(g Q) cells (jq = g^Q), g an iteration, tab bs_tables5: dst[j] for j < g Q, the 16 bytes
+    # bs_realign for jn = g^(g Q) cells (jq = g^Q), g an iteration, the tables at TAB: dst[j] for j < g Q, the 16 bytes
     # from byte s of src cell j (src cells 0..g Q read).
     if const(s == 0):
         for jg in mul_range(1, jn):
@@ -329,7 +329,7 @@ def bs_realign_g(src, dst, jn, jq, s: Const, g: Const):
             b = bs_limbs(src[jg * GEN])
             dst[jg] = a[1] + Y_TOWER * b[0]
     if const(s % 8 != 0):
-        # Windows in T_0..T_3 (bs_piece5x).
+        # Windows in T_0..T_3 (TAB).
         bs_rkg(src, dst, jq, s % 8, s // 8, g)
     return 1
 
@@ -382,7 +382,7 @@ def bs_limb3(u, base: Const, k: Const, kc: Const):
 
 @inline
 def bs_limb3_5(u, base: Const, k: Const, kc: Const):
-    # bs_limb3 over bs_tables5 (tab5): the same pieces and range checks, window i of a piece read from T_i.
+    # bs_limb3 over the tables at TAB: the same pieces and range checks, window i of a piece read from T_i.
     # One limb of the cell u (its bits from `base`) in pieces at the two byte boundaries a certificate needs, k (its
     # signature's alignment) and k' = (k + 6) mod 8 (its EK step's stream, 10 bytes past a cell): the limb's bytes
     # below k and from k on (sl, sh), below k' and from k' on (el, eh), each from bit 0, and the limb they rebuild.
@@ -490,7 +490,7 @@ def bs_rk2(src, dst, d2, jn, k: Const, high: Const, kc: Const, sh: Const):
 
 
 def bs_rk2g(src, dst, d2, jn, jq, k: Const, high: Const, kc: Const, sh: Const, g: Const):
-    # bs_rk2 over bs_tables5 (tab), g cells an iteration, jn = g^(g Q), jq = g^Q: the same pieces, sums and
+    # bs_rk2 over the tables at TAB, g cells an iteration, jn = g^(g Q), jq = g^Q: the same pieces, sums and
     # checks per cell (bs_limb3_5); what bs_rk2 carries in u1, u2, v1, v2 passes between iterations in cu1, cu2,
     # cv1, cv2, so the loop's own work (frame, counter, carried values, pointers) is paid once for g cells.
     cs = GEN ** (64 - 8 * k)
@@ -697,7 +697,7 @@ def bs_take_ro(src, x, ln, rho):
 
 
 def bs_take_sig(src, x):
-    # bs_take of a whole SPX256f signature at x (49,856 bytes, rho 0: 3,116 cells) over bs_tables5 (tab), realigned
+    # bs_take of a whole SPX256f signature at x (49,856 bytes, rho 0: 3,116 cells) over the tables at TAB, realigned
     # 19 cells an iteration (bs_realign_g). The same checks as bs_take, whose cell count is fixed here.
     ds = StackBuf(1)
     hint_decompose_digits_exponent(ds, x, 20, 1, 4, 0)

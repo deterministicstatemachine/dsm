@@ -344,7 +344,8 @@ fn aggregate_node<P: Prover>(
     assert!(version == GuestVersion::V2 || economic_work.is_none());
     assert!(economic_step.is_none() || economic_work.is_none());
     assert!(version == GuestVersion::V2 || economic_step.is_none());
-    // A proof decoded for the other program carries that program's point.
+    // A proof whose deferred point is not this program's length is no child of it. Both programs are now 2^19
+    // instructions, so this does not tell them apart: the Fiat-Shamir seed and the bytecode in the statement do.
     if children
         .iter()
         .any(|(_, proof)| proof.bytecode_point.len() != super::deferred::bytecode_vars(version))

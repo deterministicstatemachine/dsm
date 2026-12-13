@@ -60,8 +60,9 @@ impl AggregateProof {
         Self::from_bytes_of(GuestVersion::V1, bytes)
     }
 
-    /// [`Self::from_bytes`], for a proof of the program of `version`: the two programs' deferred points differ in
-    /// length when their bytecodes differ in size.
+    /// [`Self::from_bytes`], for a proof of the program of `version`: its deferred point is that program's length.
+    /// Both programs are now 2^19 instructions, so the length does not tell them apart; verification does (each
+    /// program's Fiat-Shamir seed and bytecode are in its statement).
     pub fn from_bytes_of(version: GuestVersion, bytes: &[u8]) -> Option<Self> {
         let (mut bytecode_point, proof) = decode(bytes)?;
         if bytecode_point.len() != bytecode_vars(version) + MATRIX_VARS {
@@ -117,8 +118,9 @@ impl AggregateProof {
         claims: &AggregateClaims,
         economic: Option<&EconomicStatement>,
     ) -> bool {
-        // The cheap checks first: the rest evaluates the bytecode at a point the sender chose. A proof decoded for
-        // one program has that program's point, and the other's statement has no cell for an economic chain.
+        // The cheap checks first: the rest evaluates the bytecode at a point the sender chose. The point must be this
+        // program's length (both programs now have the same length, which their Fiat-Shamir seeds and bytecodes in
+        // the statement tell apart), and the first program's statement has no cell for an economic chain.
         if !is_sorted(claims)
             || (version == GuestVersion::V1 && economic.is_some())
             || self.bytecode_point.len() != bytecode_vars(version)

@@ -261,7 +261,7 @@ def ef_subtree(ch, base: Const, k: Const):
 # ======================================================================== finality: main
 
 def ef_carry(step, sd0, sd1, carry):
-    # tab: bs_tables5 (its first table the plain one).
+    # The window tables are read at TAB (spx256f.py), T_0 the plain one.
     cm = HeapBuf(EF_PREFIX)
     dm = HeapBuf(128)
     km = HeapBuf(128)
@@ -936,7 +936,7 @@ def fx_unit(u):
     # messages' cells begin: the chain tip's 3 bytes in (a cut at 3, and at 11 in the high limb), the address's 4 in
     # (at 4 and 12), and at 8, between the limbs. Pieces: bytes 0-3, 3, 4-8, 8-11, 11, 12-16, each range-checked once
     # in 12-bit or 8-bit windows and rebuilding u. Returned: the first 3 bytes (p0), bytes 3-16 moved to 0 (r3), the
-    # first 4 (q4), bytes 4-16 moved to 0 (r4). tab is bs_tables5: a window at bit 12 or 24 of its piece is read
+    # first 4 (q4), bytes 4-16 moved to 0 (r4). the tables are TAB's: a window at bit 12 or 24 of its piece is read
     # from the table holding it there.
     w = StackBuf(12)
     hint_windows_exponent(w, u, 0, 12, 2, 0)
