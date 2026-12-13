@@ -202,11 +202,175 @@ namespace LeanVM.Node
 open LeanVM.Parameters LeanVM.Semantics LeanVM.Protocol LeanVM.Protocol.KeccakHash
 open LeanVM.Protocol.Compile LeanVM.Protocol.Verifier
 
-/-- Research build: a statement's digest with Keccak-256 over a permutation `p` (`statementDigest`
-is `statementDigestP keccakF1600`). -/
+/-! ### The node relation over a permutation
+
+Each hash the node relation reads, written over a permutation `p` in place of Keccak-f[1600]:
+the parallel definitions below are today's, word for word, with `keccakF1600` replaced by `p`
+(each hash of today's is already a function of its permutation: `keccak256With`,
+`fiatShamirIvWith`, `verifyDeferredWith`, `Compile.run`, `runBatching`, the signature schemes'
+`Verification.verify` and LeanDA's `commitCells`). At `p = keccakF1600` each is today's
+(`lean_vm`'s `Semantics/Permutation.lean`, `nodeRelationP_keccakF1600` and the others). Under
+`Exec^p` the guest program computes every one of them with its `KECCAK` instruction, so `p`. -/
+
+/-- Research build: Keccak-256 over a permutation `p` (`keccak256` is `keccak256P keccakF1600`). -/
+def keccak256P (p : KeccakState → KeccakState) (data : List UInt8) : Digest :=
+  Id.run (keccak256With (fun s ↦ pure (p s)) data)
+
+/-- Research build: `claimListDigest` over `p`: the guest program hashes each claim list itself
+(`claim_list_digest`, `lean_ethereum.py`). -/
+def claimListDigestP (p : KeccakState → KeccakState) {PublicKey : Type}
+    (publicKeyBytes : PublicKey → List UInt8) (claims : List (PublicKey × HashSig.Message)) :
+    Digest :=
+  keccak256P p (claimListPreimage publicKeyBytes claims)
+
+/-- Research build: `statementPreimage` with the claim lists' digests over `p`. -/
+def statementPreimageP (p : KeccakState → KeccakState) (seed : Digest)
+    (statement : NodeStatement) : List UInt8 :=
+  digestBytes seed ++ digestBytes (claimListDigestP p xmssPublicKeyBytes statement.claims.xmss) ++
+    digestBytes (claimListDigestP p Sphincs.PublicKey.toBytes statement.claims.sphincs) ++
+    digestBytes statement.claims.daDigest ++
+    (Vault.vaultCells statement.vaults).flatMap E.toBytes ++
+    (statement.deferredClaim.cells ++ statement.matrixClaim.cells).flatMap E.toBytes
+
+/-- Research build: a statement's digest with Keccak-256 over a permutation `p`, its claim lists'
+digests over `p` too (`statementDigest` is `statementDigestP keccakF1600`). -/
 def statementDigestP (p : KeccakState → KeccakState) (seed : Digest) (statement : NodeStatement) :
     Digest :=
-  Id.run (keccak256With (fun s ↦ pure (p s)) (statementPreimage seed statement))
+  keccak256P p (statementPreimageP p seed statement)
+
+/-- Research build: the guest program's seed over `p`: its Fiat-Shamir IV over `p`
+(`deployedSeed` is `deployedSeedP keccakF1600`; the outer verifier, over `π`, hashes this IV
+itself, `verifyWith`'s `fiatShamirIvWith`). -/
+def deployedSeedP (p : KeccakState → KeccakState) (guest : LeanIsaProgram) : Digest :=
+  Id.run (fiatShamirIvWith (m := Id) p (bytecodeWords guest))
+
+/-- Research build: `daClaimDigest` over `p`. -/
+def daClaimDigestP (p : KeccakState → KeccakState) (claim : DaClaim) : Digest :=
+  keccak256P p (digestBytes claim.daRoot ++ E.toBytes claim.membershipChallenge ++
+    List.replicate 16 0)
+
+/-- Research build: `Da.MatrixWitness.Opens` with the matrix's commitment over `p`. -/
+def matrixWitnessOpensP (p : KeccakState → KeccakState) (root : Digest) (z : E)
+    (witness : LeanVM.Da.MatrixWitness) : Prop :=
+  1 ≤ witness.rows.length ∧ witness.rows.length ≤ LeanDa.maxRows ∧
+    (∀ row ∈ witness.rows, row.length = 2 ^ LeanDa.logM) ∧
+    LeanDa.commitCells p (LeanDa.cellsOfRows witness.rows) = root.toBytes ∧
+    ∀ row ∈ witness.rows, LeanDa.innerProduct (LeanDa.dualCodewordAt z) (fun b ↦ row.getD b 0) = 0
+
+/-- Research build: the deferring verifier over `p` (`verifyDeferred` is
+`verifyDeferredP keccakF1600`). -/
+def verifyDeferredP (p : KeccakState → KeccakState) (bytecode : List K) (iv publicInput : Digest)
+    (claim : BytecodeClaim) (proof : Proof) : Bool :=
+  Id.run (verifyDeferredWith (m := Id) p bytecode iv publicInput claim proof)
+
+/-- Research build: `deferredFlockClaims` over `p`. -/
+def deferredFlockClaimsP (p : KeccakState → KeccakState) (bytecode : List K)
+    (iv publicInput : Digest) (claim : BytecodeClaim) (proof : Proof) : Option FlockClaims :=
+  (Id.run (Compile.run (m := Id) p (deferredFlockProgram claim bytecode publicInput)
+    ⟨⟨p (seedInput iv publicInput), [], none⟩, proof.stream, proof.openings, []⟩)).map (·.1)
+
+/-- Research build: `SignatureClaimsHeld` with both schemes' verification over `p`. -/
+def SignatureClaimsHeldP (p : KeccakState → KeccakState) (statement : NodeStatement)
+    (witness : NodeWitness) : Prop :=
+  (∀ raw ∈ witness.xmssSignatures,
+    Id.run (LeanXmss.Verification.verify (m := Id) p raw.1.1 raw.1.2 raw.2) = true) ∧
+  (∀ raw ∈ witness.sphincsSignatures,
+    Id.run (Sphincs.Verification.verify (m := Id) p raw.1.1 raw.1.2 raw.2) = true) ∧
+  (∀ claim ∈ statement.claims.xmss, claim ∈ witness.xmssSignatures.map (·.1) ∨
+    ∃ child ∈ witness.children, claim ∈ child.statement.claims.xmss) ∧
+  (∀ claim ∈ statement.claims.sphincs, claim ∈ witness.sphincsSignatures.map (·.1) ∨
+    ∃ child ∈ witness.children, claim ∈ child.statement.claims.sphincs)
+
+/-- Research build: `DaDigestHeld` with the DA digest and the matrix's commitment over `p`. -/
+def DaDigestHeldP (p : KeccakState → KeccakState) (statement : NodeStatement)
+    (witness : NodeWitness) : Prop :=
+  match witness.daMatrix with
+  | some (claim, matrix) =>
+    statement.claims.daDigest = daClaimDigestP p claim ∧
+      matrixWitnessOpensP p claim.daRoot claim.membershipChallenge matrix
+  | none =>
+    statement.claims.daDigest = zeroDigest ∨
+      ∃ child ∈ witness.children, child.statement.claims.daDigest = statement.claims.daDigest
+
+/-- Research build: `ChildrenProven` with the deferring verifier and the children's digests over
+`p`. -/
+def ChildrenProvenP (p : KeccakState → KeccakState) (bytecode : List K) (seed : Digest)
+    (witness : NodeWitness) : Prop :=
+  ∀ child ∈ witness.children, child.statement.deferredClaim.HasBytecodeShape bytecode ∧
+    verifyDeferredP p bytecode seed (statementDigestP p seed child.statement) child.freshClaim
+      child.proof = true
+
+/-- Research build: `DeferredClaimBatched` with the children's digests, their Flock claims and the
+batching's sponge over `p`. -/
+def DeferredClaimBatchedP (p : KeccakState → KeccakState) (bytecode : List K) (seed : Digest)
+    (statement : NodeStatement) (witness : NodeWitness) : Prop :=
+  if witness.children = [] then
+    statement.deferredClaim.HasZeroPoint bytecode ∧
+      statement.matrixClaim.point = List.replicate (2 * blake3R1csLogSize) 0
+  else
+    let children : List ChildClaims := witness.children.map fun child ↦
+      ⟨statementDigestP p seed child.statement, child.freshClaim,
+        FreshFlockClaim.ofFlockClaims
+          ((deferredFlockClaimsP p bytecode seed (statementDigestP p seed child.statement)
+            child.freshClaim child.proof).getD default) child.flockMatrix,
+        child.statement.deferredClaim, child.statement.matrixClaim⟩
+    witness.batchingHints.sumcheckMessages.length = Nat.log2 bytecode.length ∧
+    witness.batchingHints.matrixMessages.length = 2 * blake3R1csLogSize ∧
+    Guest.Batch.runBatching (m := Id) p
+      (Guest.Batch.nodeBatchingProgram (· = ⟨statement.deferredClaim, statement.matrixClaim⟩)
+        bytecode children)
+      ⟨Guest.Batch.batchingStream children witness.batchingHints, []⟩ = true
+
+/-- Research build: **`NodeRelation` over a permutation `p`** (`NodeRelation` is
+`NodeRelationP keccakF1600`): the signature verifiers' hashes, the DA digest and the matrix's
+commitment, the children's digests and the deferring verifier, the children's Flock claims and the
+batching's sponge, all over `p`. -/
+def NodeRelationP (p : KeccakState → KeccakState) (bytecode : List K) (seed : Digest)
+    (statement : NodeStatement) (witness : NodeWitness) : Prop :=
+  SignatureClaimsHeldP p statement witness ∧ DaDigestHeldP p statement witness ∧
+    ChildrenProvenP p bytecode seed witness ∧
+    DeferredClaimBatchedP p bytecode seed statement witness
+
+/-- Research build: `collisionCandidates` with the preimages over `p`. -/
+def collisionCandidatesP (p : KeccakState → KeccakState) (seed : Digest)
+    (statement : NodeStatement) (seed' : Digest) (statement' : NodeStatement) :
+    List (List UInt8 × List UInt8) :=
+  [(statementPreimageP p seed statement, statementPreimageP p seed' statement'),
+    (claimListPreimage xmssPublicKeyBytes statement.claims.xmss,
+      claimListPreimage xmssPublicKeyBytes statement'.claims.xmss),
+    (claimListPreimage Sphincs.PublicKey.toBytes statement.claims.sphincs,
+      claimListPreimage Sphincs.PublicKey.toBytes statement'.claims.sphincs)]
+
+/-- Research build: `HasCollision` of Keccak-256 over `p`. -/
+def HasCollisionP (p : KeccakState → KeccakState) (pairs : List (List UInt8 × List UInt8)) :
+    Prop :=
+  ∃ q ∈ pairs, q.1 ≠ q.2 ∧ keccak256P p q.1 = keccak256P p q.2
+
+/-- Research build: **`ExplainsStatement` over a permutation `p`** (`ExplainsStatement` is
+`ExplainsStatementP keccakF1600`). -/
+def ExplainsStatementP (p : KeccakState → KeccakState) (guest : LeanIsaProgram)
+    (statement : NodeStatement) (decoding : SeedStatementAndWitness) : Prop :=
+  (decoding.seed = deployedSeedP p guest ∧ decoding.statement = statement ∧
+      NodeRelationP p (bytecodeWords guest) (deployedSeedP p guest) statement decoding.witness) ∨
+    HasCollisionP p
+      (collisionCandidatesP p decoding.seed decoding.statement (deployedSeedP p guest) statement)
+
+/-- Research build: **the root as the outer verifier checks it, over a permutation `p`**
+(`RootChecked` is `RootCheckedP keccakF1600`): `RootChecked` with the statement's digest and the
+seed Keccak-256 over `p`. The two recomputes (the bytecode claim, the matrix claim) read no
+hash. -/
+def RootCheckedP (p : KeccakState → KeccakState) (guest : LeanIsaProgram)
+    (outcome : ExperimentOutcome) (statement : NodeStatement) : Prop :=
+  outcome.accepted ∧ outcome.program = guest ∧
+    publicInputDigest outcome.input = statementDigestP p (deployedSeedP p guest) statement ∧
+    statement.deferredClaim.HoldsWithShape (bytecodeWords guest) ∧
+    statement.matrixClaim.Holds ∧ statement.VaultsWellFormed
+
+/-- Research build: the permutations extending a record `edges` (every recorded edge `(x, y)` has
+`π x = y`): the permutations the ideal experiment's lazily sampled `π` may still be, at its end. -/
+def RecordExtensions (edges : Common.PermutationEdges KeccakState)
+    (p : KeccakState → KeccakState) : Prop :=
+  ∃ π : Equiv.Perm KeccakState, ⇑π = p ∧ ∀ e ∈ edges, π e.1 = e.2
 
 /-- Research build: the inverse of Keccak-f[1600], for the deployed world's `π⁻¹` queries
 (Keccak-f[1600] is a bijection; this is its inverse as a function, chosen, and nothing here
@@ -270,7 +434,9 @@ abbrev CrossLevelExtractor (guest : LeanIsaProgram) : Type :=
 
 /-- Research build: the sponge's capacity lanes of a Keccak state (lanes `17 … 24`: Keccak-256's
 rate is `136` bytes, `17` lanes): what a sponge carries from one permutation call to the next
-unchanged. -/
+unchanged. Keccak-256 keeps lanes `17 … 24`; the duplex transcript (`Compile.Sponge`, overwrite
+mode, rate lanes `0 … 15`) keeps lanes `16 … 24`, so these too. A fresh sponge's first input has
+them zero (Keccak-256's zero state, the duplex's `seedInput`). -/
 def capacityLanes (s : KeccakState) : Fin 8 → UInt64 := fun k ↦ s.toArray.getD (17 + k.val) 0
 
 /-- Research build: the edges `(x, π x)` of a log's permutation queries, in order (a forward query
@@ -280,16 +446,96 @@ def logEdges (transcript : Common.OracleQueryLog) : List (KeccakState × KeccakS
     | (.forward x, y) => (x, y)
     | (.inverse y, x) => (x, y)
 
-/-- Research build: **a guessed permutation value** (the well-foundedness bad event): some query's
-input carries, in its capacity, the capacity of an output that no earlier query produced but a
-query at or after it does, the input's capacity not zero (a fresh sponge's). -/
+/-- Research build: the permutation queries of a log, in order, each as its direction (`true`
+forward) and its edge `(x, π x)`: a forward query chooses `x` and draws `y`, an inverse query
+chooses `y` and draws `x`. -/
+def logQueries (transcript : Common.OracleQueryLog) : List (Bool × KeccakState × KeccakState) :=
+  (permutationQueries transcript).map fun
+    | (.forward x, y) => (true, x, y)
+    | (.inverse y, x) => (false, x, y)
+
+/-- Research build: lanes `a … a + n - 1` of a Keccak state, in order. -/
+def stateLanes (s : KeccakState) (a n : ℕ) : List UInt64 :=
+  (List.range n).map fun l ↦ s.toArray.getD (a + l) 0
+
+/-- Research build: a state's digest lanes `0 … 3` (a Keccak-256 digest, a Merkle node's). -/
+def digestLanes (s : KeccakState) : List UInt64 := stateLanes s 0 4
+
+/-- Research build: a state's rate lanes `0 … 16` (Keccak-256's rate; the duplex's is
+`0 … 15`). -/
+def rateLanes (s : KeccakState) : List UInt64 := stateLanes s 0 17
+
+/-- Research build: the query whose output query `j`'s input continues as a sponge: the latest
+earlier query whose output's capacity is the input's, the input's capacity not zero (not a fresh
+sponge). -/
+def continuedQuery (edges : List (KeccakState × KeccakState)) (j : ℕ) : Option ℕ :=
+  if capacityLanes (edges.getD j (default, default)).1 = (fun _ ↦ 0) then none
+  else (List.range j).reverse.find? fun m ↦
+    decide (capacityLanes (edges.getD m (default, default)).2 =
+      capacityLanes (edges.getD j (default, default)).1)
+
+/-- Research build: what query `j`'s input may have absorbed, as lanes: its rate as it is (the
+duplex overwrites its rate; a fresh Keccak-256 sponge's first block), and its rate XOR the rate of
+the output it continues (Keccak-256 XORs a block into the rate). -/
+def absorbedViews (edges : List (KeccakState × KeccakState)) (j : ℕ) : List (List UInt64) :=
+  rateLanes (edges.getD j (default, default)).1 ::
+    match continuedQuery edges j with
+    | some m => [List.zipWith (· ^^^ ·) (rateLanes (edges.getD j (default, default)).1)
+        (rateLanes (edges.getD m (default, default)).2)]
+    | none => []
+
+/-- Research build: the data query `j`'s input carries: its absorbed views, and each view of the
+input it continues followed by each of its own (a value split across two consecutive blocks of one
+sponge: a digest across a Keccak-256 block boundary, two scalars across two duplex inputs). -/
+def dataViews (edges : List (KeccakState × KeccakState)) (j : ℕ) : List (List UInt64) :=
+  absorbedViews edges j ++
+    match continuedQuery edges j with
+    | some m => (absorbedViews edges m).flatMap fun v ↦ (absorbedViews edges j).map (v ++ ·)
+    | none => []
+
+/-- Research build: query `j`'s input carries the lanes `d`, in order, among its data (a digest's
+four lanes: in a row in a Keccak-256 block, or as two scalars' limbs in the duplex, the zero and
+tag lanes between). -/
+def CarriesLanes (edges : List (KeccakState × KeccakState)) (j : ℕ) (d : List UInt64) : Prop :=
+  ∃ v ∈ dataViews edges j, d.Sublist v
+
+/-- Research build: **a guessed permutation value** (the well-foundedness bad event): a value a
+query draws lands on something already used, the only way an input can contain an output that no
+earlier query produced. A forward query `k` draws `y`: an input at or before it continues a sponge
+from `y` (its capacity `y`'s, not zero) or carries `y`'s digest lanes among its data
+(`CarriesLanes`), no output before that input having that capacity or those lanes. An inverse query
+`k` draws `x`: `x` starts a fresh sponge (its capacity zero) or continues an earlier output's (its
+capacity an earlier output's).
+
+What it covers (checked against both sponges, `Compile.Sponge` and `keccak256With`): a link within
+one sponge, by its capacity (Keccak-256 keeps lanes `17 … 24`, the duplex `16 … 24`); and a digest
+(`4` lanes) carried as data, within one absorbed block or across two consecutive blocks of one
+sponge, in a row (Keccak-256, XORed into the rate after the first block) or as two scalars
+(the duplex, overwrite). The capacity alone (the draft before) caught only the first: the links
+between sponges, the IV and the public input's digest in `seedInput`, a child's digest the batching
+absorbs, a Merkle root absorbed as two scalars, are all data in the rate. Not covered: a value of
+`2` lanes alone (a challenge, `challengeOf`) and a digest spread over more than two blocks; whether
+the well-foundedness proof needs a link through either is open. Each case is a drawn value of `256`
+or `512` bits hitting one of at most `2^18` targets per earlier query, so its probability is at most
+`Q'² · 2^18 · 2^-255`. -/
 def GuessedLink (transcript : Common.OracleQueryLog) : Prop :=
-  ∃ i j, j ≤ i ∧ i < (logEdges transcript).length ∧
-    capacityLanes ((logEdges transcript).getD j (default, default)).1 =
-      capacityLanes ((logEdges transcript).getD i (default, default)).2 ∧
-    capacityLanes ((logEdges transcript).getD j (default, default)).1 ≠ (fun _ ↦ 0) ∧
-    ∀ i' < j, capacityLanes ((logEdges transcript).getD i' (default, default)).2 ≠
-      capacityLanes ((logEdges transcript).getD j (default, default)).1
+  ∃ k < (logQueries transcript).length,
+    ((logQueries transcript).getD k (true, default, default)).1 = true ∧
+      (∃ j ≤ k,
+        (capacityLanes ((logEdges transcript).getD j (default, default)).1 =
+            capacityLanes ((logQueries transcript).getD k (true, default, default)).2.2 ∧
+          capacityLanes ((logEdges transcript).getD j (default, default)).1 ≠ (fun _ ↦ 0) ∧
+          ∀ i < j, capacityLanes ((logEdges transcript).getD i (default, default)).2 ≠
+            capacityLanes ((logEdges transcript).getD j (default, default)).1) ∨
+        (CarriesLanes (logEdges transcript) j
+            (digestLanes ((logQueries transcript).getD k (true, default, default)).2.2) ∧
+          ∀ i < j, digestLanes ((logEdges transcript).getD i (default, default)).2 ≠
+            digestLanes ((logQueries transcript).getD k (true, default, default)).2.2)) ∨
+    ((logQueries transcript).getD k (true, default, default)).1 = false ∧
+      (capacityLanes ((logQueries transcript).getD k (true, default, default)).2.1 =
+          (fun _ ↦ 0) ∨
+        ∃ i < k, capacityLanes ((logEdges transcript).getD i (default, default)).2 =
+          capacityLanes ((logQueries transcript).getD k (true, default, default)).2.1)
 
 /-- Research build, open: **extraction is well founded** (to be proved as
 `extraction_wellFounded`): outside a guessed permutation value (`GuessedLink`), every child index
@@ -305,20 +551,27 @@ def ExtractionWellFounded {guest : LeanIsaProgram} (extractor : CrossLevelExtrac
       ∀ j ∈ n.children, ∃ c ∈ (extractor program input transcript proof)[j]?, c.rank < n.rank
 
 /-- Research build: **every extracted node explained, over the permutations `Ps`**: the first node
-is the root, of statement `statement` on `rootInput`, and every node `n` is valid over every
-permutation of `Ps` on its input, with its decoding's statement digest (Keccak-256 over that
-permutation) its input's; the decoder program outputs its decoding within its budget; the decoding's
-statement is `n`'s, its vault chains the Rust's; and its children are nodes of the list whose
-statements are its decoding's children's, in order. Not yet here: the decoding's witness holding
-its statement over the permutation (`NodeRelation` over `p`), which needs the node relation's
-hashes (the signature verifiers, the DA commitment, the batching) written over `p`. -/
+is the root, of statement `statement` on `rootInput`, and every node `n`, over every permutation
+`p` of `Ps`, is valid on its input (`ValidExecutionP p`), its decoding's statement digest
+(Keccak-256 over `p`, `statementDigestP p`) is its input's, its decoding's seed is the guest
+program's seed over `p` (`deployedSeedP p`), and its decoding's witness holds its statement over `p`
+(`NodeRelationP p`: the signature verifiers, the DA digest and commitment, the children's digests,
+the deferring verifier and the batching, all over `p`); the decoder program outputs its decoding
+within its budget; the decoding's statement is `n`'s, its vault chains the Rust's; and its children
+are nodes of the list whose statements are its decoding's children's, in order. For the root, over
+each `p` of `Ps`, this is `ExplainsStatementP p` without its collision case
+(`lean_vm`'s `explainsStatementP_of_crossLevelExplained`), so at `p = keccakF1600`
+`ExplainsStatement`, `AggregateSound`'s explanation. -/
 def CrossLevelExplained {guest : LeanIsaProgram} (guestWitnessDecoder : LeanVM.Cost.MachineProgram)
     (Ps : (KeccakState → KeccakState) → Prop) (statement : NodeStatement)
     (rootInput : PublicInput) (nodes : List (ExtractedNode guest)) : Prop :=
   (∃ root ∈ nodes.head?, root.statement = statement ∧ root.input = rootInput) ∧
     ∀ n ∈ nodes,
       (∀ p, Ps p → ValidExecutionP p guest n.input n.execution ∧
-        statementDigestP p n.decoding.seed n.statement = publicInputDigest n.input) ∧
+        statementDigestP p n.decoding.seed n.statement = publicInputDigest n.input ∧
+        n.decoding.seed = deployedSeedP p guest ∧
+        NodeRelationP p (bytecodeWords guest) (deployedSeedP p guest) n.statement
+          n.decoding.witness) ∧
       Cost.outputWithin guestWitnessDecoder guestWitnessDecoderSizeBound
           (guestWitnessDecoderBudget n.execution)
           (Cost.encodeGuestWitnessDecoderInput guest n.execution) =
@@ -329,13 +582,14 @@ def CrossLevelExplained {guest : LeanIsaProgram} (guestWitnessDecoder : LeanVM.C
 
 /-- Research build: **the cross-level bound** for `Q` permutation queries, one union bound over the
 one log (`Q'` = `Q + 2^14`, the adversary's queries and the outer verifier's): extraction
-`Q' · 2^-125`, collisions `5 Q'² · 2^-256`, a guessed permutation value `Q' · 2^-256`, the bytecode
+`Q' · 2^-125`, collisions `5 Q'² · 2^-256`, a guessed permutation value (`GuessedLink`)
+`Q'² · 2^18 · 2^-255`, the bytecode
 batching `(Q' + 1) · max(2M - 3, 8) · 2^-130` and the matrix batching
 `(Q' + 1) · max(3M - 4, 16) · 2^-131`, at `M = 17` (at most `16` children, `MAX_RECURSIONS`). No
 factor per level. -/
 noncomputable def crossLevelBound (Q : ℕ) : ℝ≥0∞ :=
   (Q + 2 ^ 14 : ℝ≥0∞) * (2 : ℝ≥0∞)⁻¹ ^ 125 + 5 * (Q + 2 ^ 14 : ℝ≥0∞) ^ 2 * (2 : ℝ≥0∞)⁻¹ ^ 256 +
-    (Q + 2 ^ 14 : ℝ≥0∞) * (2 : ℝ≥0∞)⁻¹ ^ 256 +
+    (Q + 2 ^ 14 : ℝ≥0∞) ^ 2 * 2 ^ 18 * (2 : ℝ≥0∞)⁻¹ ^ 255 +
     ((Q + 2 ^ 14 : ℝ≥0∞) + 1) * (max (2 * 17 - 3) 8 : ℕ) * (2 : ℝ≥0∞)⁻¹ ^ 130 +
     ((Q + 2 ^ 14 : ℝ≥0∞) + 1) * (max (3 * 17 - 4) 16 : ℕ) * (2 : ℝ≥0∞)⁻¹ ^ 131
 
@@ -343,22 +597,33 @@ open OracleComp OracleSpec in
 /-- Research build, open: **cross-level soundness over the random permutation** (to be proved, no
 assumption). In the ideal experiment (`crossLevelExperimentIdeal`: the adversary, `Q ≤ 2^128`
 queries to `π` and `π⁻¹`, then the outer verifier, the permutation lazily sampled), the
-probability that the root is checked as the outer verifier checks it (`RootChecked`: accepted, the
-guest, the digest under the deployed seed, both recomputes, the bytecode claim and the matrix
-claim, vault chains well formed) and yet the extracted nodes are not all explained over the
-permutation as far as it is sampled (`CrossLevelExplained` over the permutations extending the
-run's record) is at most `crossLevelBound Q`. Child validity is not assumed: it is in the event.
-Draft: the event's explanation does not yet include the node relation over `π` (see
-`CrossLevelExplained`), and the root's digest in `RootChecked` is the deployed Keccak-256's, the
-in-circuit digest Keccak-256 over `π`. -/
+probability that the root is checked as the outer verifier checks it, over `π` (`RootCheckedP`
+over every permutation extending the run's record: accepted, the guest, the digest under the seed,
+both Keccak-256 over `π`, both recomputes, the bytecode claim and the matrix claim, vault chains well
+formed) and yet the extracted nodes are not all explained over the permutation as far as it is
+sampled (`CrossLevelExplained` over the permutations extending the run's record, `RecordExtensions`,
+the node relation over `π` included) is at most `crossLevelBound Q`. Child validity is not assumed:
+it is in the event.
+
+The root's digest. The deployed outer verifier hashes the one statement it is given with the
+deployed Keccak-256 (`statement_digest`, `AggregateProof::verify`, `crates/aggregation/src/proof.rs`)
+and its seed is the IV over the deployed Keccak-f[1600]. In this model every Keccak-f[1600]
+evaluation, the circuit's and the outer verifier's, is `π`, so that recompute is Keccak-256 over `π`
+and the seed the IV over `π` (`deployedSeedP π`, which the verifier `verifyWith π` itself queries,
+so the record holds it). The event counts a statement only where the record fixes its digest to the
+input's (the same under every extension). The recompute run as further queries after the verifier
+would differ only where the record does not fix the digest of the one statement the outer verifier is
+given: the recompute's last call then has a fresh input, and its first four lanes are the input's
+digest with probability at most `2^1344 / (2^1600 - Q')`, about `2^-256` (a written argument, not
+proved here). Over the deployed Keccak-f[1600] (`CrossLevelSoundKeccak`) `RootCheckedP keccakF1600`
+is `RootChecked` (`lean_vm`'s `rootCheckedP_keccakF1600`), the deployed recompute exactly. -/
 def CrossLevelSoundIdeal (guest : LeanIsaProgram) (guestWitnessDecoder : LeanVM.Cost.MachineProgram)
     (extractor : CrossLevelExtractor guest) : Prop :=
   ∀ (adversary : RandomPermutationAdversary) (Q : ℕ),
     Common.QueryCostAtMost adversary Common.permutationCallCost Q → Q ≤ 2 ^ 128 →
     Pr{let r ← crossLevelExperimentIdeal adversary}[∃ statement : NodeStatement,
-      RootChecked guest r.1 statement ∧
-      ¬ CrossLevelExplained guestWitnessDecoder
-          (fun p ↦ ∃ π : Equiv.Perm KeccakState, ⇑π = p ∧ ∀ e ∈ r.2, π e.1 = e.2) statement
+      (∀ p, RecordExtensions r.2 p → RootCheckedP p guest r.1 statement) ∧
+      ¬ CrossLevelExplained guestWitnessDecoder (RecordExtensions r.2) statement
           r.1.input (extractor r.1.program r.1.input r.1.transcript r.1.proof)] ≤
       crossLevelBound Q
 
@@ -378,23 +643,32 @@ def KeccakInstantiation {guest : LeanIsaProgram} (guestWitnessDecoder : LeanVM.C
     (δ : ℝ≥0∞) : Prop :=
   ∀ adversary : RandomPermutationAdversary, size adversary ≤ t →
     Pr{let outcome ← crossLevelExperimentKeccak adversary}[∃ statement : NodeStatement,
-      RootChecked guest outcome statement ∧
+      RootCheckedP keccakF1600 guest outcome statement ∧
       ¬ CrossLevelExplained guestWitnessDecoder (· = keccakF1600) statement outcome.input
           (extractor outcome.program outcome.input outcome.transcript outcome.proof)] ≤
     Pr{let r ← crossLevelExperimentIdeal adversary}[∃ statement : NodeStatement,
-      RootChecked guest r.1 statement ∧
-      ¬ CrossLevelExplained guestWitnessDecoder
-          (fun p ↦ ∃ π : Equiv.Perm KeccakState, ⇑π = p ∧ ∀ e ∈ r.2, π e.1 = e.2) statement
+      (∀ p, RecordExtensions r.2 p → RootCheckedP p guest r.1 statement) ∧
+      ¬ CrossLevelExplained guestWitnessDecoder (RecordExtensions r.2) statement
           r.1.input (extractor r.1.program r.1.input r.1.transcript r.1.proof)] + δ
 
 open OracleComp OracleSpec in
 /-- Research build, open: **cross-level soundness over the deployed Keccak-f[1600]**, conditional:
 exactly as strong as its assumption `KeccakInstantiation` (written here as a hypothesis). Under it,
 an adversary of size at most `t` making at most `Q ≤ 2^128` oracle calls fails the deployed
-cross-level event (`RootChecked`, and the extracted nodes not all explained over Keccak-f[1600],
-where `ValidExecutionP keccakF1600` is `ValidExecution` and `statementDigestP keccakF1600` is
-`statementDigest`) with probability at most `crossLevelBound Q + δ`. It follows from
-`CrossLevelSoundIdeal` and the assumption; neither is proved. -/
+cross-level event (`RootCheckedP keccakF1600`, which is `RootChecked`, and the extracted nodes not
+all explained over Keccak-f[1600], where `ValidExecutionP keccakF1600` is `ValidExecution`,
+`statementDigestP keccakF1600` is `statementDigest`, `deployedSeedP keccakF1600` is `deployedSeed`
+and `NodeRelationP keccakF1600` is `NodeRelation`) with probability at most `crossLevelBound Q + δ`.
+It follows from `CrossLevelSoundIdeal` and the assumption; neither is proved.
+
+What it says of the root, against `AggregateSound`: outside its event, the root node's decoding
+explains the root's statement (`ExplainsStatement`, without the collision case:
+`lean_vm`'s `explainsStatement_of_crossLevelExplained_keccak`, given that the straight-line
+extractor yields the root node's execution). It does not imply `AggregateSound` as a theorem: the two
+are probabilities in different experiments (`AggregateSound`'s, `knowledgeSoundnessExperiment`, has
+`π` outside the circuit and Keccak-f[1600] inside it; this one has Keccak-f[1600] on both sides);
+its event also requires the matrix claim (`DeferredMatrixClaim.Holds`), which `AggregateSound`'s
+does not; and its bound is larger. `AggregateSound` stays an end statement beside it. -/
 def CrossLevelSoundKeccak (guest : LeanIsaProgram) (guestWitnessDecoder : LeanVM.Cost.MachineProgram)
     (extractor : CrossLevelExtractor guest) : Prop :=
   ∀ (size : RandomPermutationAdversary → ℕ) (t : ℕ) (δ : ℝ≥0∞),
@@ -402,7 +676,7 @@ def CrossLevelSoundKeccak (guest : LeanIsaProgram) (guestWitnessDecoder : LeanVM
     ∀ (adversary : RandomPermutationAdversary) (Q : ℕ), size adversary ≤ t →
       Common.QueryCostAtMost adversary Common.permutationCallCost Q → Q ≤ 2 ^ 128 →
       Pr{let outcome ← crossLevelExperimentKeccak adversary}[∃ statement : NodeStatement,
-        RootChecked guest outcome statement ∧
+        RootCheckedP keccakF1600 guest outcome statement ∧
         ¬ CrossLevelExplained guestWitnessDecoder (· = keccakF1600) statement outcome.input
             (extractor outcome.program outcome.input outcome.transcript outcome.proof)] ≤
         crossLevelBound Q + δ

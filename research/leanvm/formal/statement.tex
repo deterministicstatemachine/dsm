@@ -648,7 +648,18 @@ imply it for recursive Fiat-Shamir); and three open drafts, \lean{ExtractionWell
 children rank strictly below their parents outside a guessed permutation value),
 \lean{CrossLevelSoundIdeal} (bound \lean{crossLevelBound}, no assumption) and
 \lean{CrossLevelSoundKeccak} (bound plus $\delta$, under \lean{KeccakInstantiation}). Their event
-does not yet include the node relation over $p$. None is an end statement, and none is proved.
+explains every extracted node over $p$: the node relation over $p$ (\lean{NodeRelationP}, every hash
+it reads, the signature verifiers', the DA digest and commitment, the children's digests, the
+deferring verifier and the batching's sponge, over $p$), the seed over $p$ (\lean{deployedSeedP}),
+and the digest over $p$ (\lean{statementDigestP}, its claim lists' digests over $p$ too); and its
+root check is over $p$ (\lean{RootCheckedP}, the outer verifier's recompute of the digest Keccak-256
+over $\pi$ in the ideal model, the deployed Keccak-256 at $p$ = Keccak-f[1600]). Each is today's
+definition at $p$ = Keccak-f[1600], proved in \lean{lean_vm} (\lean{nodeRelationP_keccakF1600},
+\lean{explainsStatementP_keccakF1600}, \lean{rootCheckedP_keccakF1600}). Outside the deployed event,
+the root's decoding explains the root's statement as \lean{AggregateSound} asks
+(\lean{explainsStatement_of_crossLevelExplained_keccak}); the two are probabilities in different
+experiments, so neither implies the other, and \lean{AggregateSound} stays. None is an end
+statement, and none is proved.
 
 Two Keccaks meet here. The verifier of step 1 runs on $\pi$: Keccak-256 is the sponge over $\pi$,
 Keccak-f is $\pi$, and its transcript starts from the IV computed over $\pi$, while the digest's
