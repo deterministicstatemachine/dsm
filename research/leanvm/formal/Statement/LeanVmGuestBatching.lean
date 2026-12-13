@@ -125,8 +125,8 @@ circuit walked forward on the column weights (`blake3RowValues`, `A0 W` and `B0 
 row weights, `B0`'s part times `α` (`matrix_batch`'s `form`, `crates/aggregation/src/deferred.rs`,
 which asserts that a child's fresh matrix claim is it). -/
 def FreshFlockClaim.matrixForm (claim : FreshFlockClaim) : E :=
-  let (left, right) := blake3RowValues claim.columnWeights.toArray
-  dot claim.rowWeights (List.zipWith (fun a b ↦ a + claim.alpha * b) left.toList right.toList)
+  let values := blake3RowValues claim.columnWeights.toArray
+  dot claim.rowWeights (List.zipWith (fun a b ↦ a + claim.alpha * b) values.1.toList values.2.toList)
 
 /-- Research build: **a fresh Flock claim holds**: its matrix part is its bilinear form
 (`FreshFlockClaim.matrixForm`; the guest program takes the part as advice, `flock_matrix`, and the

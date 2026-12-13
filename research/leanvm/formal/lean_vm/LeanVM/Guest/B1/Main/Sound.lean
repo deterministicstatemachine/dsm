@@ -51,8 +51,8 @@ theorem gLog_lg (σ : Val) (v : ℕ) : gLog (σ (.n v)) = lg σ v := (lg_eq_gLog
 
 /-- The DA digest at the slot `da_pick` holds the cells `statement_digest` reads. -/
 theorem pick_cells (MF : MainFacts C rd σ) :
-    LoadHolds rd (σ (.n (val% «main» "da_digests"))) (2 * lg σ 405) (σ (.n (val% «main» "own_0~2"))) ∧
-      LoadHolds rd (σ (.n (val% «main» "da_digests"))) (2 * lg σ 405 + 1) (σ (.n (val% «main» "own_0~3"))) := by
+    LoadHolds rd (σ (.n (val% «main» "da_digests"))) (2 * lg σ (val% «main» "da_pick")) (σ (.n (val% «main» "own_0~2"))) ∧
+      LoadHolds rd (σ (.n (val% «main» "da_digests"))) (2 * lg σ (val% «main» "da_pick") + 1) (σ (.n (val% «main» "own_0~3"))) := by
   obtain ⟨h0, h1⟩ := MF.dacells
   rw [MF.picked, loadHolds_gen_pow_iff] at h0 h1
   rw [Nat.add_zero] at h0
@@ -61,7 +61,7 @@ theorem pick_cells (MF : MainFacts C rd σ) :
 /-- **The decoded statement's digest** is the one `statement_digest` computes. -/
 theorem own_digest (MF : MainFacts C rd σ) :
     [σ (.n (val% «main» "own_0")), σ (.n (val% «main» "own_1"))] = digestCells (statementDigest (decSeed σ) (decStmt σ rd)) := by
-  obtain ⟨cells, hlen, hreads, hrets⟩ := statement_digest_sound rd _ _ MF.stmt
+  obtain ⟨vault, cells, hvlen, hvreads, hlen, hreads, hrets⟩ := statement_digest_sound rd _ _ MF.stmt
   obtain ⟨cx, hlx, hrx, hdx⟩ := MF.xlist
   obtain ⟨cs, hls, hrs, hds⟩ := MF.slist
   have hx := xmss_digest_id (slotsHold_of_readsAt hrx hlx)
@@ -72,10 +72,14 @@ theorem own_digest (MF : MainFacts C rd σ) :
   have eS : (decStmt σ rd).claims.sphincs =
       (List.range (lg σ 3)).map (sphincsAt rd (σ (.n (val% «main» "lean_sphincs_table")))) := by
     unfold decStmt; simp only [gLog_lg]
-  have eD : (decStmt σ rd).claims.daDigest = daDigestAt rd σ (lg σ 405) := by
+  have eD : (decStmt σ rd).claims.daDigest = daDigestAt rd σ (lg σ (val% «main» "da_pick")) := by
     unfold decStmt; simp only [gLog_lg]
-  have hdef : (decStmt σ rd).deferredClaim.cells = cells := by
-    unfold decStmt; simp only; rw [readCells_of_readsAt hreads hlen]; exact deferOfCells_cells hlen
+  have hdm : (decStmt σ rd).deferredClaim.cells ++ (decStmt σ rd).matrixClaim.cells = cells := by
+    unfold decStmt; simp only; rw [readCells_of_readsAt_len hreads hlen]; exact deferMat_cells hlen
+  -- Research build, open: the node's vault slots' cells are those of the chains they decode to
+  -- (`decVaults`' round trip), from its vault steps (`vs_step`'s meaning, not proved yet).
+  have hvault : Vault.vaultCells (decStmt σ rd).vaults = vault := by
+    unfold decStmt; simp only
   have hxd : digestBytes (claimListDigest xmssPublicKeyBytes (decStmt σ rd).claims.xmss) =
       cellsBytes [σ (.n (val% «main» "xd_0")), σ (.n (val% «main» "xd_1"))] := by
     rw [eX, hx]; exact digestBytes_of_cells hdx
@@ -84,7 +88,7 @@ theorem own_digest (MF : MainFacts C rd σ) :
     rw [eS, hs]; exact digestBytes_of_cells hds
   have hda : digestBytes (decStmt σ rd).claims.daDigest = cellsBytes [σ (.n (val% «main» "own_0~2")), σ (.n (val% «main» "own_0~3"))] := by
     rw [eD]; exact (daDigestAt_of_loads p0 p1).2
-  rw [hrets, statementDigest_parts (digestBytes_decSeed σ) hxd hsd hda hdef]
+  rw [hrets, statementDigest_parts (digestBytes_decSeed σ) hxd hsd hda (by rw [hvault, hdm])]
 
 end
 end LeanVM.Guest.B1.Main
@@ -124,15 +128,25 @@ theorem kid_digest (MF : MainFacts C rd σ) (hK : ∀ c < lg σ 6, KidOk C rd σ
       cellsBytes [(K c).cs0, (K c).cs1] := by
     rw [hs]; exact digestBytes_of_cells k.sdig
   have hda := (daDigestAt_of_loads k.da0 k.da1).2
-  have hdef :
-      (deferOfCells (readCells rd (σ (.n (val% «main» "child_carried")) * gen ^ (24 * c)) 24)).cells = (K c).defer := by
-    rw [readCells_of_readsAt k.defreads k.deflen]; exact deferOfCells_cells k.deflen
+  have hdm :
+      (deferOfCells (readCells rd (σ (.n (val% «main» "child_carried")) * gen ^ (deferStmtCells * c)) deferStmtCells)).cells ++
+        (matOfCells (readCells rd (σ (.n (val% «main» "child_carried")) * gen ^ (deferStmtCells * c)) deferStmtCells)).cells =
+        (K c).defer := by
+    rw [show deferStmtCells * c = 54 * c from rfl, readCells_of_readsAt_len k.defreads k.deflen]
+    exact deferMat_cells k.deflen
+  -- Research build, open: the child's vault cells, hinted (`child_vault`), are those of the chains
+  -- they decode to (`decVaults`' round trip).
+  have hvault : Vault.vaultCells (decVaults rd (σ (.n (val% «main» "child_vaults")) * gen ^ (Vault.vaultSlots * vsCells * c))) =
+      (K c).vault := by
+    rw [show Vault.vaultSlots * vsCells * c = 32 * c from rfl]
   have hst := statementDigest_parts (seed := decSeed σ)
     (s := ⟨⟨(List.range (K c).ex).map fun j => xmssAt rd (σ (.n (val% «main» "lx_table"))) ((K c).ox j),
         (List.range (K c).es).map fun j => sphincsAt rd (σ (.n (val% «main» "lean_sphincs_table"))) ((K c).os j),
         daDigestAt rd σ c⟩,
-       deferOfCells (readCells rd (σ (.n (val% «main» "child_carried")) * gen ^ (24 * c)) 24)⟩)
-    (digestBytes_decSeed σ) hxd hsd hda hdef
+       deferOfCells (readCells rd (σ (.n (val% «main» "child_carried")) * gen ^ (deferStmtCells * c)) deferStmtCells),
+       matOfCells (readCells rd (σ (.n (val% «main» "child_carried")) * gen ^ (deferStmtCells * c)) deferStmtCells),
+       decVaults rd (σ (.n (val% «main» "child_vaults")) * gen ^ (Vault.vaultSlots * vsCells * c))⟩)
+    (digestBytes_decSeed σ) hxd hsd hda (by rw [hvault, hdm])
   rw [k.pdig, hst]
 
 end

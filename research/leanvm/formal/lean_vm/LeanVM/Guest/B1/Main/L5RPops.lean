@@ -94,8 +94,8 @@ theorem l5From_popsS {ex es : ℕ → ℕ} {Pxs Pss Pvs : ℕ → Tree → Prop}
   have h35 : σ (.n (val% «main_loop4» "child_da")) = gen ^ (D + 2 * c) := by
     rw [monoIs_sound hm35 hat, h10, h0, ← pow_mul, ← pow_add]
     exact congrArg (HPow.hPow gen) (by ring)
-  have h55 : σ (.n (val% «main_loop4» "s21#4")) = gen ^ (c + 1) := by rw [genMul_sound hg55 hat, h0, pow_succ]
-  have h53 : σ (.n (val% «main_loop4» "s21#2")) = gen ^ (c + 1) + gen ^ nk := by
+  have h55 : σ (.n (val% «main_loop4» "s23#4")) = gen ^ (c + 1) := by rw [genMul_sound hg55 hat, h0, pow_succ]
+  have h53 : σ (.n (val% «main_loop4» "s23#2")) = gen ^ (c + 1) + gen ^ nk := by
     rw [add_sound ha53 hat, genMul_sound hg52 hat, h0, h1, pow_succ]
   obtain ⟨hdl, hdef, hd0, hd1⟩ := hmem c (by omega)
   have hda : ReadsAt rd (gen ^ (D + 2 * c)) [(da c).1, (da c).2] := by
@@ -119,16 +119,16 @@ theorem l5From_popsS {ex es : ℕ → ℕ} {Pxs Pss Pvs : ℕ → Tree → Prop}
     (show kst.Valid coreProgram rd _ _ from hv3) hn3 rd
   have pt : SameStreams (kt.pops coreProgram rd) ((List.range' (c + 1) m).flatMap fun c =>
       l5Seg (ex c) (es c) (px c) (ps c) (defer c) (da c) (pv c)) := by
-    by_cases h0' : σ (.n (val% «main_loop4» "s21#2")) = 0
+    by_cases h0' : σ (.n (val% «main_loop4» "s23#2")) = 0
     · have hcm' : c + 1 = nk := by
         rw [h53] at h0'
         exact Digest.gen_pow_inj' (by omega) hnk34 (e_add_eq_zero_iff.mp h0')
       rw [show m = 0 by omega, List.range'_zero, List.flatMap_nil]
-      have : (decide (σ (.n (val% «main_loop4» "s21#2")) ≠ 0)) = false := by simpa using h0'
+      have : (decide (σ (.n (val% «main_loop4» "s23#2")) ≠ 0)) = false := by simpa using h0'
       simp only [this, Bool.false_eq_true, ↓reduceIte] at hvt
       obtain ⟨⟨g, σ', rfl⟩, -⟩ := hvt
       exact SameStreams.refl _
-    · have ht : (decide (σ (.n (val% «main_loop4» "s21#2")) ≠ 0)) = true := by simpa using h0'
+    · have ht : (decide (σ (.n (val% «main_loop4» "s23#2")) ≠ 0)) = true := by simpa using h0'
       simp only [ht, ↓reduceIte] at hvt
       rw [l5_tail_args, h55, hrest] at hvt
       exact ih (c + 1) kt [] (by omega) hvt (hTt ht)

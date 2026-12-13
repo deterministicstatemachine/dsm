@@ -159,6 +159,44 @@ theorem deferOfCells_cells {cells : List E} (hl : cells.length = 24) :
   simp only
   rw [← List.take_succ_eq_append_getElem (by omega), List.take_of_length_le (by omega)]
 
+theorem readCells_of_readsAt_len {p : E} {cells : List E} {n : ℕ} (h : ReadsAt rd p cells)
+    (hl : cells.length = n) : readCells rd p n = cells := by
+  rw [readCells_eq_memRun, ← hl, ← readsAt_memRun h]
+
+/-- **A statement's deferred region is its bytecode claim's cells, then its matrix claim's**
+(`DEFER_STMT_CELLS = 54`: `23` coordinates and the value, then `28` coordinates and `A0`'s and `B0`'s
+values). -/
+theorem deferMat_cells {cells : List E} (hl : cells.length = deferStmtCells) :
+    (deferOfCells cells).cells ++ (matOfCells cells).cells = cells := by
+  have hb : bytecodeVars = 23 := rfl
+  have hm : matrixVars = 28 := rfl
+  have hd : deferStmtCells = 54 := rfl
+  rw [hd] at hl
+  unfold deferOfCells matOfCells DeferredBytecodeClaim.cells DeferredMatrixClaim.cells
+  rw [hb, hm]
+  simp only
+  rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by omega), Option.getD_some,
+    List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by omega), Option.getD_some,
+    List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by omega), Option.getD_some,
+    ← List.take_succ_eq_append_getElem (by omega)]
+  have h1 : List.take 28 (List.drop (23 + 1) cells) ++ [cells[23 + 1 + 28], cells[23 + 2 + 28]] =
+      List.drop 24 cells := by
+    apply List.ext_getElem
+    · simp; omega
+    · intro i h1 h2
+      simp only [List.length_append, List.length_take, List.length_drop, List.length_cons,
+        List.length_nil] at h1
+      rw [List.getElem_drop]
+      rcases (show i < 28 ∨ i = 28 ∨ i = 29 by omega) with hi | rfl | rfl
+      · rw [List.getElem_append_left (by simp; omega), List.getElem_take, List.getElem_drop]
+      · rw [List.getElem_append_right (by simp)]
+        simp only [List.length_take, List.length_drop]
+        simp [show min 28 (cells.length - (23 + 1)) = 28 by omega]
+      · rw [List.getElem_append_right (by simp)]
+        simp only [List.length_take, List.length_drop]
+        simp [show min 28 (cells.length - (23 + 1)) = 28 by omega]
+  rw [h1, List.take_append_drop]
+
 theorem deferOfCells_point {cells : List E} (hl : cells.length = 24) :
     (deferOfCells cells).bytecodePoint.length = bytecodeVars := by
   simp [deferOfCells, hl, bytecodeVars]

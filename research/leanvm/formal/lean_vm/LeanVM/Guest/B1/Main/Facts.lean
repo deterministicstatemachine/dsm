@@ -99,15 +99,15 @@ structure MainFacts (C : CallRel) (rd : Reader) (σ : Val) : Prop where
     (σ (.n (val% «main» "lean_sphincs_table"))) (σ (.n (val% «main» "sp_cover"))) (σ (.n (val% «main» "lean_sphincs_slots_g"))) (σ (.n (val% «main» "child_carried"))) (σ (.n (val% «main» "da_digests"))) (σ (.n (val% «main» "child_vaults"))) (σ (.n (val% «main» "fs_seed[0]"))) (σ (.n (val% «main» "fs_seed[1]")))
     (σ (.n (val% «main» "child_pi"))) (σ (.n (val% «main» "g_squares"))) (σ (.n (val% «main» "child_fresh"))) (gen ^ c)
   writtenN : LoadHolds rd (σ (.n (val% «main» "written"))) (lg σ 6) (σ (.n (val% «main» "n_total_g")))
-  pick : σ (.n (val% «main» "da_pick")) = gen ^ lg σ 405 ∧ lg σ 405 ≤ lg σ 6 ∧ (lg σ 7 = 1 → lg σ 405 = lg σ 6)
-  picked : σ (.n (val% «main» "da")) = σ (.n (val% «main» "da_digests")) * gen ^ (2 * lg σ 405)
+  pick : σ (.n (val% «main» "da_pick")) = gen ^ lg σ (val% «main» "da_pick") ∧ lg σ (val% «main» "da_pick") ≤ lg σ 6 ∧ (lg σ 7 = 1 → lg σ (val% «main» "da_pick") = lg σ 6)
+  picked : σ (.n (val% «main» "da")) = σ (.n (val% «main» "da_digests")) * gen ^ (2 * lg σ (val% «main» "da_pick"))
   leaf : lg σ 6 = 0 → ∀ k < 23, LoadHolds rd (σ (.n (val% «main» "defer_stmt"))) k 0
   agg : lg σ 6 ≠ 0 → σ (.n (val% «main» "s67.e.s0#1")) = σ (.n (val% «main» "g_squares")) * word 1070590073918980096 0 ∧ C "aggregate_claims"
     [σ (.n (val% «main» "meta[6]")), σ (.n (val% «main» "child_pi")), σ (.n (val% «main» "child_fresh")), σ (.n (val% «main» "child_carried")), σ (.n (val% «main» "defer_stmt")), σ (.n (val% «main» "s67.e.s0#1"))] []
   dacells : LoadHolds rd (σ (.n (val% «main» "da"))) 0 (σ (.n (val% «main» "own_0~2"))) ∧ LoadHolds rd (σ (.n (val% «main» "da"))) 1 (σ (.n (val% «main» "own_0~3")))
   stmt : coreProgram.Rel rd "statement_digest"
     [σ (.n (val% «main» "fs_seed[0]")), σ (.n (val% «main» "fs_seed[1]")), σ (.n (val% «main» "xd_0")), σ (.n (val% «main» "xd_1")), σ (.n (val% «main» "sd_0")), σ (.n (val% «main» "sd_1")), σ (.n (val% «main» "own_0~2")), σ (.n (val% «main» "own_0~3")),
-      σ (.n (val% «main» "defer_stmt"))] [σ (.n (val% «main» "own_0")), σ (.n (val% «main» "own_1"))]
+      σ (.n (val% «main» "defer_stmt")), σ (.n (val% «main» "own_vault"))] [σ (.n (val% «main» "own_0")), σ (.n (val% «main» "own_1"))]
   pub : LoadHolds rd 1 0 (σ (.n (val% «main» "own_0"))) ∧ LoadHolds rd 1 1 (σ (.n (val% «main» "own_1")))
 
 end
@@ -132,6 +132,14 @@ theorem noRet_mLeaf : Stmt.noRetList mLeaf = true := by decide +kernel
 
 set_option maxRecDepth 100000 in
 theorem noRet_mAgg : Stmt.noRetList mAgg = true := by decide +kernel
+
+theorem noRet_mVs0 : Stmt.noRetList mVs0 = true := by decide +kernel
+
+theorem noRet_mVs0Z : Stmt.noRetList mVs0Z = true := by decide +kernel
+
+theorem noRet_mVs1 : Stmt.noRetList mVs1 = true := by decide +kernel
+
+theorem noRet_mVs1Z : Stmt.noRetList mVs1Z = true := by decide +kernel
 
 theorem gen_pow_inj34 {a b : ℕ} (ha : a < 2 ^ 34) (hb : b < 2 ^ 34) (h : gen ^ a = gen ^ b) :
     a = b :=
@@ -158,19 +166,22 @@ theorem main_facts {rd : Reader} {C : CallRel} (hC : Unfolds rd C)
   have hM := mid_ok
   have hL := leaf_ok
   have hQ := post_ok
+  have hV := vsFlat_ok
   simp only [preOk, Bool.and_eq_true, and_assoc, List.all_eq_true, List.mem_range] at hP
   simp only [daOk, Bool.and_eq_true, and_assoc] at hD
   simp only [daZOk, Bool.and_eq_true, and_assoc] at hZ
   simp only [midOk, Bool.and_eq_true, and_assoc] at hM
   simp only [leafOk, Bool.and_eq_true, and_assoc, List.all_eq_true, List.mem_range] at hL
   simp only [postOk, Bool.and_eq_true, and_assoc] at hQ
+  simp only [vsFlatOk, Bool.and_eq_true] at hV
   obtain ⟨pflat, prc, prc6, prc7, prc42, pm40, pm41, pm42, pexp, pxl, psl, pbytes, pm67, pl3, ptags, pl4,
     pm335, pm336, pa338, pc337⟩ := hP
   obtain ⟨dflat, dver, dz, dph⟩ := hD
   obtain ⟨zflat, zc362, zl362, zc363, zl363⟩ := hZ
   obtain ⟨mflat, mm381, ml381, ml5, mm385, ml386, meq, mrc, ma395, ma397, mc396,
     mm398, mc399, mae, mm400, mm401, ma404, mc403⟩ := hM
-  obtain ⟨lflat, lzero, l405, aflat, actab, amtab, acall⟩ := hL
+  obtain ⟨lflat, lzero, l405, -, -, -, aflat, actab, amtab, acall⟩ := hL
+  obtain ⟨vpflat, vmflat⟩ := hV
   obtain ⟨qflat, ql429, ql430, qsd, qc433, ql434, qe1, qc435, qc436, qm437, ql438, qe2⟩ := hQ
   -- the blocks
   obtain ⟨hpre, h⟩ := holdsList_flat mPre (List.all_eq_true.mpr pflat) _ _ h
@@ -180,6 +191,13 @@ theorem main_facts {rd : Reader} {C : CallRel} (hC : Unfolds rd C)
   obtain ⟨hmid, h⟩ := holdsList_flat mMid mflat _ _ h
   rw [holds_ite_noRet _ _ _ noRet_mLeaf noRet_mAgg] at h
   obtain ⟨⟨-, hlz, hln⟩, h⟩ := h
+  -- the vault slots: their flat blocks and their steps, not read here
+  obtain ⟨-, h⟩ := holdsList_flat mVsPre vpflat _ _ h
+  rw [holds_ite_noRet _ _ _ noRet_mVs0 noRet_mVs0Z] at h
+  obtain ⟨-, h⟩ := h
+  obtain ⟨-, h⟩ := holdsList_flat mVsMid vmflat _ _ h
+  rw [holds_ite_noRet _ _ _ noRet_mVs1 noRet_mVs1Z] at h
+  obtain ⟨-, h⟩ := h
   obtain ⟨hpost, -⟩ := holdsList_flat mPost qflat _ _ h
   have atP := atoms_of_flat hpre
   have atM := atoms_of_flat hmid
@@ -284,17 +302,17 @@ theorem main_facts {rd : Reader} {C : CallRel} (hC : Unfolds rd C)
     exact ⟨h1 _ _ _ _ _ _ _ (by rw [h67]), h2⟩
   · -- the direct DA check
     intro h71
-    have h338 : σ (.n (val% «main» "s50#1")) = 0 := by
+    have h338 : σ (.n (val% «main» "s54#1")) = 0 := by
       rw [add_sound pa338 atP, const_sound pc337 atP, word_gen, l7, h71, pow_one, e_add_self]
     obtain ⟨hdall, -⟩ := holdsList_flat mDa dflat _ _ (hdz h338)
     have atD := atoms_of_flat hdall
     obtain ⟨h0, h1⟩ := pairHash_sound dph atD
-    have e0 : σ (.n (val% «main» "s50.t.s1#1[1]")) = 0 := (const_sound dz atD).trans word_zero
+    have e0 : σ (.n (val% «main» "s54.t.s1#1[1]")) = 0 := (const_sound dz atD).trans word_zero
     rw [e0] at h0 h1
     exact ⟨call_of_flat hdall dver, h0, h1⟩
   · -- no direct DA check: zeros
     intro h70
-    have h338 : σ (.n (val% «main» "s50#1")) ≠ 0 := by
+    have h338 : σ (.n (val% «main» "s54#1")) ≠ 0 := by
       rw [add_sound pa338 atP, const_sound pc337 atP, word_gen, l7, h70, pow_zero, add_comm]
       exact gen_add_one_ne
     obtain ⟨hzall, -⟩ := holdsList_flat mDaZ zflat _ _ (hdn h338)
@@ -322,7 +340,7 @@ theorem main_facts {rd : Reader} {C : CallRel} (hC : Unfolds rd C)
     simpa using this
   · -- with a direct DA check, the node's own slot
     intro h71
-    have h398 : σ (.n (val% «main» "s60#3")) = 0 := by
+    have h398 : σ (.n (val% «main» "s64#3")) = 0 := by
       rw [assertEq_sound mae atM, const_sound mc399 atM, word_zero]
     rw [isMul_sound mm398 atM, add_sound ma395 atM, add_sound ma397 atM, const_sound mc396 atM,
       word_one, l7, h71, pow_one] at h398
@@ -333,7 +351,7 @@ theorem main_facts {rd : Reader} {C : CallRel} (hC : Unfolds rd C)
     · exact absurd h0 gen_add_one_ne
   · rw [isMul_sound mm401 atM, isMul_sound mm400 atM, lp, ← pow_add, two_mul]
   · intro h60 k hk
-    have h404 : σ (.n (val% «main» "s63#1")) = 0 := by
+    have h404 : σ (.n (val% «main» "s67#1")) = 0 := by
       rw [add_sound ma404 atM, const_sound mc403 atM, word_one, l6, h60, pow_zero, e_add_self]
     obtain ⟨hlall, -⟩ := holdsList_flat mLeaf (List.all_eq_true.mpr lflat) _ _ (hlz h404)
     have atL := atoms_of_flat hlall
@@ -341,7 +359,7 @@ theorem main_facts {rd : Reader} {C : CallRel} (hC : Unfolds rd C)
     have := load_sound hl atL
     rwa [const_sound hz atL, word_zero] at this
   · intro h60
-    have h404 : σ (.n (val% «main» "s63#1")) ≠ 0 := by
+    have h404 : σ (.n (val% «main» "s67#1")) ≠ 0 := by
       rw [add_sound ma404 atM, const_sound mc403 atM, word_one, l6]
       intro he
       have h2 : gen ^ 0 = gen ^ lg σ 6 := (pow_zero gen).trans (e_add_eq_zero_iff.mp he).symm

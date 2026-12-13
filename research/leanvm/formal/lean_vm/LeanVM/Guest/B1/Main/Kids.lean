@@ -18,7 +18,9 @@ import LeanVM.Guest.Data.ValNames.«main»
 `KidStepC` (`main_loop4`'s iteration) names the calls; with the digest family's statements
 (`child_claim_list_digest_sound`, `statement_digest_sound`) each child's records are values
 (`KidRec`) with their facts (`KidOk`): its leanXMSS and leanSPHINCS claims' slots and cells, its
-lists' digests, its DA digest's cells at `da_digests · g^(2c)`, its statement's digest at
+lists' digests, its DA digest's cells at `da_digests · g^(2c)`, its deferred cells at
+`child_carried · g^(54c)` and (research build) its vault cells at `child_vaults · g^(32c)`, its
+statement's digest at
 `child_pi`, its proof's check, and the running counts.
 -/
 
@@ -50,6 +52,8 @@ structure KidRec where
   os : ℕ → ℕ
   cellss : List E
   defer : List E
+  /-- Research build: the child's statement's vault cells. -/
+  vault : List E
   /-- The leanXMSS list is gap-walked (`child_claim_list_mono`): one mark, increasing slots. -/
   mx : Bool
   /-- The leanSPHINCS list is gap-walked. -/
@@ -74,14 +78,16 @@ structure KidOk (C : CallRel) (rd : Reader) (σ : Val) (c : ℕ) (k : KidRec) : 
   sdig : [k.cs0, k.cs1] = digestCells (keccak256 (cellsBytes k.cellss))
   da0 : LoadHolds rd (σ (.n (val% «main» "da_digests"))) (2 * c) k.d0
   da1 : LoadHolds rd (σ (.n (val% «main» "da_digests"))) (2 * c + 1) k.d1
-  deflen : k.defer.length = 24
-  defreads : ReadsAt rd (σ (.n (val% «main» "child_carried")) * gen ^ (24 * c)) k.defer
+  deflen : k.defer.length = deferStmtCells
+  defreads : ReadsAt rd (σ (.n (val% «main» "child_carried")) * gen ^ (54 * c)) k.defer
+  vaultlen : k.vault.length = vaultStmtCells
+  vaultreads : ReadsAt rd (σ (.n (val% «main» "child_vaults")) * gen ^ (32 * c)) k.vault
   pdig : [k.p0, k.p1] = digestCells (keccak256
-    (stmtBytes [σ (.n (val% «main» "fs_seed[0]")), σ (.n (val% «main» "fs_seed[1]")), k.cx0, k.cx1, k.cs0, k.cs1, k.d0, k.d1] k.defer))
+    (stmtBytes [σ (.n (val% «main» "fs_seed[0]")), σ (.n (val% «main» "fs_seed[1]")), k.cx0, k.cx1, k.cs0, k.cs1, k.d0, k.d1] (k.vault ++ k.defer)))
   pi0 : LoadHolds rd (σ (.n (val% «main» "child_pi"))) (2 * c) k.p0
   pi1 : LoadHolds rd (σ (.n (val% «main» "child_pi"))) (2 * c + 1) k.p1
   sub : C "verify_sub"
-    [k.p0, k.p1, σ (.n (val% «main» "fs_seed[0]")), σ (.n (val% «main» "fs_seed[1]")), σ (.n (val% «main» "g_squares")), σ (.n (val% «main» "child_fresh")) * gen ^ (24 * c)] []
+    [k.p0, k.p1, σ (.n (val% «main» "fs_seed[0]")), σ (.n (val% «main» "fs_seed[1]")), σ (.n (val% «main» "g_squares")), σ (.n (val% «main» "child_fresh")) * gen ^ (107 * c)] []
 
 theorem loadHolds_gen_pow_iff {rd : Reader} {p : E} {c k : ℕ} {w : E} :
     LoadHolds rd (p * gen ^ c) k w ↔ LoadHolds rd p (c + k) w :=
@@ -100,11 +106,11 @@ theorem kid_rec {rd : Reader} (hm : MemOk rd) {σ : Val} (MF : MainFacts C rd σ
   obtain ⟨ms, os, cellss, hls, hmonos, hrecs, hdigs⟩ :=
     child_claim_list_digest_sound rd hm _ _ hcs es (by omega) rfl
   -- the statement's digest
-  obtain ⟨defer, hdlen, hdefr, hpdig⟩ := statement_digest_sound rd _ _ hsd
-  refine ⟨⟨base, cx0, cx1, cs0, cs1, d0, d1, p0, p1, ex, es, ox, cellsx, os, cellss, defer, mx, ms⟩,
-    ?_⟩
+  obtain ⟨vault, defer, hvlen, hvr, hdlen, hdefr, hpdig⟩ := statement_digest_sound rd _ _ hsd
+  refine ⟨⟨base, cx0, cx1, cs0, cs1, d0, d1, p0, p1, ex, es, ox, cellsx, os, cellss, defer, vault,
+    mx, ms⟩, ?_⟩
   refine ⟨?_, ?_, ⟨hex, hes⟩, hlx, hrecx, hmonox, hdigx, hls, hrecs, hmonos, hdigs,
-    ?_, ?_, hdlen, ?_, hpdig, ?_, ?_, ?_⟩
+    ?_, ?_, hdlen, ?_, hvlen, ?_, hpdig, ?_, ?_, ?_⟩
   · have := loadHolds_gen_pow_iff.mp hb; simpa using this
   · have := loadHolds_gen_pow_iff.mp hnext; exact this
   · rw [gen_pow_pow] at hd0
@@ -113,6 +119,7 @@ theorem kid_rec {rd : Reader} (hm : MemOk rd) {σ : Val} (MF : MainFacts C rd σ
   · rw [gen_pow_pow] at hd1
     exact loadHolds_gen_pow_iff.mp hd1
   · rwa [gen_pow_pow] at hdefr
+  · rwa [gen_pow_pow] at hvr
   · rw [gen_pow_pow] at hp0
     have := loadHolds_gen_pow_iff.mp hp0
     simpa using this

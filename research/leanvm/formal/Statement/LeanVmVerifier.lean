@@ -2503,9 +2503,9 @@ def flockMatrixTerm (claims : FlockClaims) : E :=
   let chiIn := claims.chi.take flockNumLincheckRounds
   let chiInPrime := claims.roundChallenges.reverse
   let high := (eqKernel chiInPrime).toArray
-  let (leftValues, rightValues) := blake3RowValues (flockSliceColumns kBits claims.s.toArray high)
-  flockBatchPair claims.alpha (multilinearEval (flockSkipBlocks kBits skipWeights leftValues high.size) chiIn)
-    (multilinearEval (flockSkipBlocks kBits skipWeights rightValues high.size) chiIn)
+  let values := blake3RowValues (flockSliceColumns kBits claims.s.toArray high)
+  flockBatchPair claims.alpha (multilinearEval (flockSkipBlocks kBits skipWeights values.1 high.size) chiIn)
+    (multilinearEval (flockSkipBlocks kBits skipWeights values.2 high.size) chiIn)
 
 /-- `verify_flock_lincheck(zc, instances, transcript)` (`flock.rs`): a grind for the batch's
 degree `3`, the batching challenge `α` over the two matrix identities, the `c` claim and the
