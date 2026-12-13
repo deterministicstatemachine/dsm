@@ -22,8 +22,9 @@ proof of work `1` (its nonce), a commitment `2` (its root's two scalars), and a 
 opening `0`. A run of a program of `n` reads consumes at most `n` scalars of the stream
 (`run_reads`), and an accepted run consumes the whole stream (`runProofWithHash`), so its proof's
 stream has at most `n` scalars. The verifier's phases are read as `Verifier/Cost.lean` costs them,
-with the same crude bounds (the bus's GKR walk over at most `36` levels, at most `30` table
-rounds, the Keccak reduction at a point of at most `27` coordinates, the WHIR levels over the 60
+with the same crude bounds (the bus's GKR walk over at most `37` levels, at most `30` table
+rounds, the Keccak reduction at a point of at most `27` coordinates, Flock's zerocheck over at most
+`38` rounds (research build), the WHIR levels over the 60
 admissible ladders, every proof of work charged a nonce). In total `childReads ≤ 8192`
 (`childReads_le`), for every check of the fixed polynomial's value that reads nothing (the deployed
 and the claimed ones), so every proof the deferring verifier accepts has a stream of at most
@@ -250,11 +251,11 @@ def gkrReads : ℕ → ℕ → ℕ
     if n % 2 = 1 then gkrStepReads 1 L + gkrReads (n + 1) (1 + L)
     else gkrStepReads 2 L + gkrReads n (2 + L)
 
-/-- The GKR walk over at most `36` levels. -/
-def gkrReadsBound : ℕ := gkrReads 36 0
+/-- The GKR walk over at most `37` levels. -/
+def gkrReadsBound : ℕ := gkrReads 37 0
 
-/-- The GKR walk over at most `36` levels reads at most `gkrReadsBound`. -/
-theorem gkrReads_le : ∀ D ≤ 36, gkrReads D 0 ≤ gkrReadsBound := by decide
+/-- The GKR walk over at most `37` levels reads at most `gkrReadsBound`. -/
+theorem gkrReads_le : ∀ D ≤ 37, gkrReads D 0 ≤ gkrReadsBound := by decide
 
 /-- The bus phase. -/
 def busReads : ℕ := 1 + 0 + 0 + (2 + gkrReadsBound) + 4 + (1 + busBits * roundReads 3 + 1)
@@ -293,9 +294,21 @@ def oodReads : ℕ := 1 + 0 + 1
 /-- Ring switching: a proof of work. -/
 def ringReads : ℕ := 1 + 0
 
+/-- Flock's zerocheck (research build) at `log_n ≤ 44`: a proof of work, the coset's `64` values, a
+proof of work, at most `38` rounds of degree `3`, and its two claims. -/
+def flockZerocheckReads : ℕ := 1 + 0 + kBits + 1 + 0 + 38 * roundReads 3 + 1 + 1
+
+/-- Flock's lincheck (research build): a proof of work, its rounds of degree `3`, the `64`
+slices. -/
+def flockLincheckReads : ℕ := 1 + 0 + flockNumLincheckRounds * roundReads 3 + kBits
+
+/-- Flock's phase (research build). -/
+def flockReads : ℕ := flockZerocheckReads + flockLincheckReads
+
 /-- **The reads of the leanVM verifier program**, phase by phase. -/
 def childReads : ℕ :=
-  8 + 2 + oodReads + busReads + tableReads + 0 + keccakReads 27 + ringReads + (0 + whirReadsBound)
+  9 + 2 + oodReads + busReads + tableReads + 0 + keccakReads 27 + flockReads + ringReads +
+    (0 + whirReadsBound)
 
 section Phases
 
@@ -424,14 +437,14 @@ theorem reads_verifyBusBalance (ev : List K → List E → E → VerifierProgram
 
 
 theorem reads_readSizes (bytecode : List K) :
-    Reads (readAnnouncedSizes bytecode) 8 SizesOK := by
+    Reads (readAnnouncedSizes bytecode) 9 SizesOK := by
   rw [readAnnouncedSizes_eq]
   refine Reads.seq (Reads.readN _) (fun _ _ ↦ (Reads.liftOption _ _).mono le_rfl fun x hx ↦ ?_)
     (by simp [tables])
   have s := sizesOf_spec hx
   exact ⟨layoutBounds_of_buildLayout s.layout, s.rate_ge, s.rate_le, s.stack_ge, s.stack_le⟩
 
-/-- The push side of a built layout has depth at most `36`. -/
+/-- The push side of a built layout has depth at most `37`. -/
 
 theorem reads_verifyBusBalance_le (ev : List K → List E → E → VerifierProgram Unit)
     (hev : ∀ w p v, Reads (ev w p v) 0 fun _ ↦ True) {layout : Layout}
@@ -653,12 +666,63 @@ theorem reads_keccakPhase (layout : Layout) (claims : List ColumnClaim)
     (reads_verifyKeccak _ _ _ (headD_filter_short claims hc)) (fun _ _ ↦ trivial) le_rfl)
     (Nat.zero_le _)
 
+/-- **Flock's zerocheck** (research build) at `log_n ≤ 44`. -/
+theorem reads_verifyFlockZerocheck (logN : ℕ) (hN : logN ≤ 44) :
+    Reads (verifyFlockZerocheck logN) flockZerocheckReads fun _ ↦ True := by
+  have hfix : flockFixedChallenges.length = 7 := rfl
+  have hr3 : roundReads 3 = 3 := rfl
+  unfold verifyFlockZerocheck
+  refine Reads.seq (Reads.grindP _) (fun _ _ ↦
+    Reads.seq (Reads.sampleN _) (fun sampled hs ↦
+      Reads.seq (Reads.readN kBits) (fun _ _ ↦
+        Reads.seq (Reads.grindP _) (fun _ _ ↦
+          Reads.seq Reads.sampleE (fun _ _ ↦
+            Reads.seq (reads_sumcheck 3 _ _) (fun r _ ↦ ?_) ?_) ?_) ?_) ?_) ?_) ?_
+  · obtain ⟨chi, running⟩ := r
+    have hlen : (List.map some (flockFixedChallenges ++ sampled)).length ≤ 38 := by
+      simp only [List.length_map, List.length_append, hfix, hs, nFixedChallenges, flockKSkip]
+      omega
+    have hm := Nat.mul_le_mul_right 3 hlen
+    refine Reads.seq Reads.readE (fun _ _ ↦ Reads.seq Reads.readE (fun _ _ ↦ trivial) ?_) ?_ <;>
+      simp only [flockZerocheckReads, hr3, kBits] <;> omega
+  · simp only [List.length_map, List.length_append, hfix, hs, flockZerocheckReads, hr3,
+      nFixedChallenges, flockKSkip, kBits]
+    omega
+  all_goals simp only [flockZerocheckReads, hr3, kBits]; omega
+
+/-- **Flock's lincheck** (research build). -/
+theorem reads_verifyFlockLincheck (zc : FlockZerocheck) (instances : ℕ) :
+    Reads (verifyFlockLincheck zc instances) flockLincheckReads fun _ ↦ True := by
+  unfold verifyFlockLincheck
+  refine Reads.seq (Reads.grindP _) (fun _ _ ↦
+    Reads.seq Reads.sampleE (fun _ _ ↦
+      Reads.seq (reads_sumcheck 3 _ _) (fun r _ ↦ ?_) ?_) ?_) ?_
+  · obtain ⟨roundChallenges, rLc⟩ := r
+    exact Reads.seq (Reads.readN kBits) (fun _ _ ↦
+      Reads.seq (Reads.require (n := 0) _) (fun _ _ ↦ trivial) (Nat.zero_le _))
+      (by simp only [List.length_replicate, flockLincheckReads]; omega)
+  all_goals simp only [List.length_replicate, flockLincheckReads]; omega
+
+/-- **Flock's phase** (research build), on a layout within its bounds. -/
+theorem reads_flockPhase {layout : Layout} (hl : LayoutBounds layout) :
+    Reads (flockPhase layout) flockReads fun _ ↦ True := by
+  have hb : layout.tableLogHeights.getD opBlake3 0 ≤ 30 := by
+    rw [List.getD_eq_getElem?_getD]
+    cases hx : layout.tableLogHeights[opBlake3]? with
+    | none => simp
+    | some v => simpa using hl.heights_le v (List.mem_of_getElem? hx)
+  unfold flockPhase verifyFlock
+  simp only [VerifierProgram.bind_eq, VerifierProgram.pure_eq, VerifierProgram.bind_assoc]
+  exact Reads.seq (reads_verifyFlockZerocheck _ (by simp only [blake3R1csLogSize]; omega))
+    (fun zc _ ↦ Reads.seq (reads_verifyFlockLincheck zc _) (fun _ _ ↦ trivial)
+      (by simp only [flockReads]; omega)) (by simp only [flockReads]; omega)
+
 /-- **Ring switching**: a proof of work and sixteen challenges. -/
-theorem reads_ringSwitch (point s : List E) :
-    Reads (ringSwitch point s) ringReads fun _ ↦ True := by
+theorem reads_ringSwitch (claims : List (List E × List E)) :
+    Reads (ringSwitch claims) ringReads fun _ ↦ True := by
   rw [ringSwitch_eq]
   exact Reads.seq (Reads.grindP _) (fun _ _ ↦
-    Reads.seq (Reads.sampleN _) (fun _ _ ↦ (Reads.liftOption _ _).mono le_rfl fun _ _ ↦ trivial)
+    Reads.seq (Reads.sampleN _) (fun _ _ ↦ trivial)
       (by simp [ringReads])) (by simp [ringReads])
 
 /-- **The stack's out-of-domain sample**, on a stack of at most `28` variables. -/
@@ -825,10 +889,12 @@ theorem reads_verifyExecution (ev : List K → List E → E → VerifierProgram 
     · exact hcl c hc hcol
     · exact hpc c hc hcol
   · obtain ⟨claims', keccakPoint, keccakSlices⟩ := r
-    refine Reads.seq (reads_ringSwitch keccakPoint keccakSlices) (fun r _ ↦ ?_) ?_
-    · obtain ⟨ringTarget, ringWeight⟩ := r
-      exact reads_verifyStackedOpening _ _ _ whirReadsBound fun levels h ↦
-        ladder_reads _ _ levels h
+    refine Reads.seq (reads_flockPhase hl) (fun f _ ↦ ?_) ?_
+    · obtain ⟨flockPoint, flockSlices⟩ := f
+      refine Reads.seq (reads_ringSwitch _) (fun rings _ ↦ ?_) ?_
+      · exact reads_verifyStackedOpening _ _ _ whirReadsBound fun levels h ↦
+          ladder_reads _ _ levels h
+      · omega
     · omega
   all_goals omega
 

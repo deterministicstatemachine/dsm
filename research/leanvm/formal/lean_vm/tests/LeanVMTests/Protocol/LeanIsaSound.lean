@@ -58,7 +58,7 @@ example (prog : LeanIsaProgram) (s : Sizes) (q : Column (leanIsaμ prog s)) (κ 
 def prog4 : LeanIsaProgram := ⟨2, by decide, fun _ ↦ .xor 0 0 0⟩
 
 /-- The second size vector of the instance tests, the `KECCAK` table at its floor `2^9`. -/
-def s₂ : Sizes := ⟨18, by decide, ![2 ^ 2, 2 ^ 18, 2 ^ 5, 2 ^ 0, 2 ^ 7, 2 ^ 3]⟩
+def s₂ : Sizes := ⟨18, by decide, ![2 ^ 2, 2 ^ 18, 2 ^ 5, 2 ^ 0, 2 ^ 7, 2 ^ 3, 2 ^ 0]⟩
 
 #guard s₂.τ 5 = 9
 -- Every lane, at the rows `0` and `2^k` and the last: each bit of the row index.

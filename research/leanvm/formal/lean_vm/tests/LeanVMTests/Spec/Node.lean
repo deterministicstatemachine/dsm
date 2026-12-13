@@ -85,9 +85,13 @@ example : zeroClaim.HasBytecodeShape bytecode ∧ zeroClaim.HasZeroPoint bytecod
 /-- No claims. -/
 def noClaims : NodeClaims := ⟨[], [], zeroDigest⟩
 
+/-- Research build: a deferred matrix claim of the shape `2 · BLAKE3_R1CS_LOG_SIZE`, all zero. -/
+def zeroMatrix : DeferredMatrixClaim := ⟨List.replicate (2 * blake3R1csLogSize) 0, 0, 0⟩
+
 -- Mutation: a bytecode point one coordinate short; its cells, hashed unpadded, change the digest,
 -- and `HasBytecodeShape` rejects it.
-#guard statementDigest default ⟨noClaims, zeroClaim⟩ ≠ statementDigest default ⟨noClaims, shortClaim⟩
+#guard statementDigest default ⟨noClaims, zeroClaim, zeroMatrix, []⟩ ≠
+  statementDigest default ⟨noClaims, shortClaim, zeroMatrix, []⟩
 
 example : ¬ shortClaim.HasBytecodeShape bytecode := by
   simp [DeferredBytecodeClaim.HasBytecodeShape, shortClaim, bytecode]
@@ -135,7 +139,7 @@ bakes as `AGG_SEED_*`. -/
 
 /- No children: the empty sumcheck closes on the zero claim, the nonce `0` passing the proof of
 work. -/
-#guard (batch [] ⟨0, [], 0⟩).isSome
+#guard (batch [] ⟨0, [], 0, 0, [], (0, 0)⟩).isSome
 
 /-! ## The Rust vectors -/
 
@@ -144,9 +148,11 @@ work. -/
 #guard daClaimDigest NodeVectors.daClaim = NodeVectors.daDigest
 #guard zeroDigest = NodeVectors.daNone
 
-/-- The statement of the vectors' claims, deferring their claim. -/
+/-- The statement of the vectors' claims, deferring their claim and their matrix claim, no vault
+chain. -/
 def vectorStatement : NodeStatement :=
-  ⟨⟨NodeVectors.xmss, NodeVectors.sphincs, NodeVectors.daDigest⟩, NodeVectors.defer⟩
+  ⟨⟨NodeVectors.xmss, NodeVectors.sphincs, NodeVectors.daDigest⟩, NodeVectors.defer,
+    NodeVectors.deferMatrix, []⟩
 
 #guard statementDigest NodeVectors.seed vectorStatement = NodeVectors.statementDigest
 

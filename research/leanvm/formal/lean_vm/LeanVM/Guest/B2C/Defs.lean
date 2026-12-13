@@ -180,6 +180,7 @@ def opIdx : Opcode → ℕ
   | .deref => 3
   | .jump => 4
   | .keccak => 5
+  | .blake3 => 6
 
 /-- The most instructions of opcode `op` one path through function `f`'s code runs (the
 certificate's, which the completeness check confirms). -/

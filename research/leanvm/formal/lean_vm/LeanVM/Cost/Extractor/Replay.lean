@@ -12,7 +12,7 @@ import all Statement.LeanVmVerifier
 
 `afterRootLite bytecode π` (`Fast/AfterRoot.lean`): the announced sizes read and absorbed
 (`readSizesLite`, `readPure`), the layout's fields the extractor reads (`buildLayoutLite`:
-`placementsOf`, `columnKappas`, `stackOffsets`), and the stack's root read and absorbed at the shape
+`piecesOf`, `blake3Pieces`, `columnKappas`, `stackOffsets`), and the stack's root read and absorbed at the shape
 of the ladder's first level (`commitStackPure`, `commitPure`). Every permutation is answered by
 `default` (`absorbPure`): no Keccak-f is computed.
 -/
@@ -47,7 +47,11 @@ cost_compile keccakSlotC := keccakSlot
 
 cost_compile stackOffsetsC := stackOffsets
 
-cost_compile placementsOfC := placementsOf
+cost_compile flockSlotC := flockSlot
+
+cost_compile blake3PiecesC := blake3Pieces
+
+cost_compile piecesOfC := piecesOf
 
 cost_compile queryTableC := LeanVM.Parameters.Whir.queryTable
 

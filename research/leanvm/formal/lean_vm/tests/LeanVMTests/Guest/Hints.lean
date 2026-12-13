@@ -28,9 +28,11 @@ def signature : LeanXmss.Signature :=
 
 def seed : Digest := keccak256 [1, 2, 3]
 
-def leaf : NodeStatement := ⟨⟨[(key, message)], [], zeroDigest⟩, ⟨List.replicate 23 0, 5⟩⟩
+def leaf : NodeStatement :=
+  ⟨⟨[(key, message)], [], zeroDigest⟩, ⟨List.replicate 23 0, 5⟩, ⟨List.replicate 28 0, 6, 7⟩, []⟩
 
-def witness : NodeWitness := ⟨[], [((key, message), signature)], [], none, ⟨0, [], 0⟩⟩
+def witness : NodeWitness :=
+  ⟨[], [((key, message), signature)], [], none, ⟨0, [], 0, 0, [], (0, 0)⟩, []⟩
 
 def streams : Streams := honestStreams [] seed leaf witness
 
@@ -38,7 +40,7 @@ def streams : Streams := honestStreams [] seed leaf witness
 #guard streams.map (fun s ↦ (s.1, s.2.length)) ==
   [("meta", 1), ("fs_seed", 1), ("signers_split", 1), ("claims", 1), ("raw_index", 1),
     ("lx_index", 1), ("lx_windows", 1), ("lx_path", 32), ("randomizer", 2), ("lx_digits", 2),
-    ("chain_starts", 116), ("leaf_defer", 1), ("da_pick", 1)]
+    ("chain_starts", 116), ("leaf_defer", 1), ("da_pick", 1), ("vs_on", 1)]
 
 def get (n : String) : List Entry := (streams.lookup n).getD []
 
@@ -47,7 +49,7 @@ def get (n : String) : List Entry := (streams.lookup n).getD []
 #guard get "signers_split" == [[count 0, count 0, count 1]]
 #guard get "claims" == [claimCells key.root key.parameter message]
 #guard get "raw_index" == [[count 0]]
-#guard get "leaf_defer" == [[5]]
+#guard get "leaf_defer" == [[5, 6, 7]]
 /- No blob matrix and no child: the node publishes its own slot, zeros. -/
 #guard get "da_pick" == [[count 0]]
 

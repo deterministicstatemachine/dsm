@@ -539,6 +539,14 @@ def atom (a : Core.Atom) (p : Pos) (facts : Array Exec.Atom) : WM (Pos × Array 
             (outs.map vi).zip (keccakOuts out oC.cellCount))
         else return none
       | _ => return none
+  | .blake3 ins outs =>
+    go p facts fun ft => match ft with
+      | .instr _ (.blake3 m0 m1 m2 m3 cv out md x y w) =>
+        if ins.length == 13 && outs.length == 2 then
+          unify ((ins.map vi).zip (blake3Ins m0 m1 m2 m3 cv md x y w) ++
+            (outs.map vi).zip (keccakOuts out 2))
+        else return none
+      | _ => return none
   | .frameAddr q run =>
     modify fun st => { st with fa := st.fa.push (vi q, run.map vi) }
     return (p, facts)
@@ -1064,6 +1072,7 @@ def keysG : Exec.Atom → List ℕ
   | .instr _ (.deref _ _ o3 .cell) => [o3]
   | .instr _ (.deref o1 _ _ .fp) => [o1]
   | .instr _ (.keccak _ _ _ _ _ _ _ out _ _ _) => [out]
+  | .instr _ (.blake3 _ _ _ _ _ out _ _ _ _) => [out]
   | .jump _ od _ => [od]
   | .copy d s => [d, s]
   | .eq a b => [a, b]
@@ -1092,6 +1101,7 @@ def instrText : OffsetInstruction → String
   | .keccak a b c d t b8 cp o i j n =>
     let n := match n with | .one => "one" | .two => "two" | .all => "all"
     s!"(.keccak {a} {b} {c} {d} {t} {b8} {cp} {o} {i} {j} .{n})"
+  | .blake3 a b c d cv o md x y w => s!"(.blake3 {a} {b} {c} {d} {cv} {o} {md} {x} {y} {w})"
 
 def atomText : Exec.Atom → String
   | .instr pc i => s!"(.instr {pc} {instrText i})"
@@ -1339,6 +1349,8 @@ def offTop : OffsetInstruction → ℕ
   | .deref o1 _ o3 _ => max o1 o3
   | .keccak m0 m1 m2 m3 tail b8 cap out _ _ oC =>
     max ((keccakIns m0 m1 m2 m3 tail b8 cap).foldl max 0) (out + oC.cellCount - 1)
+  | .blake3 m0 m1 m2 m3 cv out md x y w =>
+    max ((blake3Ins m0 m1 m2 m3 cv md x y w).foldl max 0) (out + 1)
 
 structure CertOut where
   name : String
@@ -1535,6 +1547,7 @@ def atomSig (cell : Core.V → ℕ) : Core.Atom → String × List ℕ × String
   | .rangeCheck x y t1 t2 k => ("range", [cell x, cell y, cell t1, cell t2, cell k], "")
   | .assertInK a b => ("inK", [cell a, cell b], "")
   | .keccak ins outs inOdd outOdd => ("keccak", (ins ++ outs).map cell, s!"{inOdd}{outOdd}")
+  | .blake3 ins outs => ("blake3", (ins ++ outs).map cell, "")
   | .frameAddr p run => ("addr", (p :: run).map cell, "")
   | .hint h => ("hint", (Core.Hint.vals h).map cell, "")
   | .touch t p => ("touch", [cell t, cell p], "")
@@ -1622,7 +1635,7 @@ structure St where
   next : List (ℕ × FC) := []
   passed : Array OffsetInstruction := #[]
   /-- The instructions passed on this path, per opcode. -/
-  cnt : List ℕ := [0, 0, 0, 0, 0, 0]
+  cnt : List ℕ := [0, 0, 0, 0, 0, 0, 0]
   /-- The callee frame pointer and dispatch target cells set up on this path, a bit set. -/
   uq : ℕ := 0
   /-- A chained `match`'s arm ended in the next `match`'s table jump: through target cell `t`,
@@ -1636,7 +1649,7 @@ structure Out where
   sites : Array (List ℕ × List ℕ × ℕ × ℕ × Option ℕ) := #[]
   arms : Array (ℕ × ℕ × ℕ) := #[]
   /-- The most instructions of each opcode a path to a return passes. -/
-  best : List ℕ := [0, 0, 0, 0, 0, 0]
+  best : List ℕ := [0, 0, 0, 0, 0, 0, 0]
   /-- Before each top-level statement: its index, the position, the counts and set-up cells
   there, and whether the walk stands at a segment's start (`1`: after a statement a part may
   follow, `2`: after another, `0`: not at a start). -/
@@ -1662,6 +1675,7 @@ def opIdx : OffsetInstruction → ℕ
   | .deref .. => 3
   | .jump .. => 4
   | .keccak .. => 5
+  | .blake3 .. => 6
 
 def bump (l : List ℕ) (i : ℕ) : List ℕ := l.mapIdx fun k x => if k == i then x + 1 else x
 
@@ -1875,6 +1889,12 @@ def justify (c : Ctx) (st : St) (pc : ℕ) (ins : OffsetInstruction) : Bool :=
           outs.map (cell ·.idx) == keccakOuts out oC.cellCount &&
           iO == inOdd && oO == outOdd
       | _ => false
+  | .blake3 m0 m1 m2 m3 cv out md x y w =>
+    (bookAt st out).any fun a => match a with
+      | .blake3 ins outs =>
+        ins.map (cell ·.idx) == blake3Ins m0 m1 m2 m3 cv md x y w &&
+          outs.map (cell ·.idx) == keccakOuts out 2
+      | _ => false
   | .jump .. => false
 
 def passItem (st : St) (it : GItem) : M St := do
@@ -2082,12 +2102,12 @@ partial def block (ss : List Core.Stmt) (p : Pos) (st : St) (top : Bool := false
         let rs ← (arms.zip succ).mapM fun (a, t) => do
           let s ← getSeg t
           envCheck st1 s
-          block a (t, 0) (if keyed then { st1 with cnt := [0, 0, 0, 0, 0, 0] } else st1)
+          block a (t, 0) (if keyed then { st1 with cnt := [0, 0, 0, 0, 0, 0, 0] } else st1)
             (chainSel := nextSel.map (c.cell ·.idx))
         let ends := rs.filterMap id
         if keyed then
           modify fun o => { o with armCosts := o.armCosts.push (xv.idx, rs.map fun r =>
-            (r.map (·.2.cnt)).getD [0, 0, 0, 0, 0, 0]) }
+            (r.map (·.2.cnt)).getD [0, 0, 0, 0, 0, 0, 0]) }
         let chs := ends.filterMap (·.2.chainEnd)
         if !chs.isEmpty then
           -- chained: every arm ends in the next `match`'s table jump, through one selector
@@ -3517,7 +3537,7 @@ def partsOf (j : ℕ) (f : CompiledFunction) (F : GFacts) (cf : Core.Fn) (segs :
   let body := cf.body.toArray
   let bad := forbidden body cf.params.length
   let nw := starts.size
-  let zero : List ℕ := [0, 0, 0, 0, 0, 0]
+  let zero : List ℕ := [0, 0, 0, 0, 0, 0, 0]
   let mut wins : Array (List (List ℕ)) := #[]
   let mut costs : Array (List ℕ) := #[]
   for w in [0:nw] do
@@ -3678,8 +3698,8 @@ def armsFile (P : List Core.Fn) (rows : List (Array (ℕ × List (List ℕ)))) :
   if armed.length > 1 then throw s!"more than one function counts arms separately: {armed}"
   let armFn := armed.headD 0
   let armMax := match armed with
-    | [j] => (List.range 6).map fun k => armMaxW (rows.getD j #[]) k ((P.getD (j - 1) default).body)
-    | _ => List.replicate 6 0
+    | [j] => (List.range 7).map fun k => armMaxW (rows.getD j #[]) k ((P.getD (j - 1) default).body)
+    | _ => List.replicate 7 0
   return armsText rows armFn armMax
 
 /-- The decide modules `B2C/Cplw/C*.lean` of the functions `fps` whose checks stay out of the packs

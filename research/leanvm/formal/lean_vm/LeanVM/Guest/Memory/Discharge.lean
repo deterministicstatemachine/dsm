@@ -554,7 +554,7 @@ theorem DischargeHyps.classify {q : Write}
           data_insts (H := H) T _ hdr i hd
         · exact Or.inl ⟨K, hK, i, hb, hi⟩
         · obtain ⟨e, he, hre⟩ := List.mem_filterMap.mp hqr
-          rcases e with ⟨_ | _ | _ | _ | _ | _ | _ | _ | _ | _ | ⟨pK, _ | ⟨r, rs⟩⟩ | _ | _⟩ | _ | _ | _ <;>
+          rcases e with ⟨_ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | ⟨pK, _ | ⟨r, rs⟩⟩ | _ | _⟩ | _ | _ | _ <;>
             simp only [Ev.run?, reduceCtorEq, Option.some.injEq] at hre
           subst hre
           simp only at h1 h2

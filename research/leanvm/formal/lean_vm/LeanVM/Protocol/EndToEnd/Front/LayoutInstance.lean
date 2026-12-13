@@ -181,17 +181,21 @@ def LayoutOk (s : Sizes) : Prop :=
 
 instance (s : Sizes) : Decidable (LayoutOk s) := inferInstanceAs (Decidable (_ ∧ _))
 
+/-- The `BLAKE3` table's two pieces' log-heights at the sizes `s` (`blake3Pieces`). -/
+abbrev refBlake3 (s : Sizes) : ℕ × ℕ :=
+  blake3Pieces ((tableRows s).getD opBlake3 0) ((tableLogs s).getD opBlake3 0)
+
 /-- The verifier's column log-sizes, in global order (`columnKappas`). -/
 abbrev refKappas (prog : LeanIsaProgram) (s : Sizes) : List ℕ :=
-  columnKappas s.logMem prog.logSize (tableLogs s)
+  columnKappas s.logMem prog.logSize (tableLogs s) (refBlake3 s)
 
 /-- The layout the verifier builds for the program `prog` at the sizes `s`: `build_layout`'s
 value when its checks pass. -/
 def verifierLayout (prog : LeanIsaProgram) (s : Sizes) : Verifier.Layout :=
   let (push, pull, count) := busBlocks (tableLogs s) (tableRows s)
-  let (placements, stackLog) := placementsOf (refKappas prog s)
-  ⟨s.logMem, prog.logSize, bytecodeWords prog, push, pull, count, placements, stackLog,
-    tableLogs s⟩
+  let (pieces, stackLog) := piecesOf (refKappas prog s) (refBlake3 s).1
+  ⟨s.logMem, prog.logSize, bytecodeWords prog, push, pull, count, pieces, stackLog,
+    tableLogs s, tableRows s⟩
 
 /-- Every table's announced row count is within the cap, as a list. -/
 private theorem all_tableRows (s : Sizes) :

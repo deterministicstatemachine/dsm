@@ -106,6 +106,10 @@ theorem uint64_toNat_not (a : UInt64) : (~~~a).toNat = a.toNat ^^^ 1844674407370
   rw [← UInt64.toNat_toBitVec, UInt64.toBitVec_not, ← BitVec.xor_allOnes, BitVec.toNat_xor,
     BitVec.toNat_allOnes, UInt64.toNat_toBitVec]
 
+theorem uint32_toNat_not (a : UInt32) : (~~~a).toNat = a.toNat ^^^ 4294967295 := by
+  rw [← UInt32.toNat_toBitVec, UInt32.toBitVec_not, ← BitVec.xor_allOnes, BitVec.toNat_xor,
+    BitVec.toNat_allOnes, UInt32.toNat_toBitVec]
+
 theorem uint64_or_two_pow (a : UInt64) : a.toNat ||| 2 ^ 64 = a.toNat + 2 ^ 64 := by
   have := Nat.two_pow_add_eq_or_of_lt a.toNat_lt 1
   rw [Nat.mul_one] at this
@@ -1069,6 +1073,17 @@ theorem u32Shr {t u : Term} {a b : UInt32} {c d : ℕ} (h : Runs P env t (encode
 theorem u32ToUInt64 {t : Term} {a : UInt32} {c : ℕ} (h : Runs P env t (encodeValue a) c) :
     Runs P env t (encodeValue a.toUInt64) c := by
   rw [enc_word, UInt32.toNat_toUInt64]; exact h
+
+/-- `~~~a`: `a ^^^ (2^32 - 1)`. -/
+theorem u32Not {t : Term} {a : UInt32} {c : ℕ} (h : Runs P env t (encodeValue a) c) :
+    Runs P env (.primitive .bitwiseXor [t, .literal (.nat 4294967295)]) (encodeValue (~~~a)) (c + 1 + 1) :=
+  word₂ h (Runs.val _) (by
+    simp only [PrimitiveOperation.apply, enc_u32, uint32_toNat_not]
+    exact linearlyPriced_one (uint32_toNat_not a ▸ u32_lt (~~~a)) (u32_lt a) (by decide))
+
+/-- A 32-bit word's number: the same value. -/
+theorem u32ToNat {t : Term} {a : UInt32} {c : ℕ} (h : Runs P env t (encodeValue a) c) :
+    Runs P env t (encodeValue a.toNat) c := h
 
 /-- A byte as a 32-bit word: the same number. -/
 theorem u8ToUInt32 {t : Term} {a : UInt8} {c : ℕ} (h : Runs P env t (encodeValue a) c) :
