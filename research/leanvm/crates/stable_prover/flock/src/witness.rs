@@ -213,14 +213,27 @@ where
     let n_groups = n_total / group_blocks;
 
     let total_words = n_total * u64_per_block;
-    // SAFETY (x4): group `g` publishes chunk `g` of every table in full below, and the chunk counts match.
-    // The z/a/b chunks are a group's blocks of packed words, and the stripe chunk is the transpose's k bytes.
     let (with_ab, with_stripe) = (tables != Tables::Z, tables == Tables::All);
     let ab_words = if with_ab { total_words } else { 0 };
-    let mut z = unsafe { crate::compat::uninit_vec::<u64>(total_words) };
-    let mut a = unsafe { crate::compat::uninit_vec::<u64>(ab_words) };
-    let mut b = unsafe { crate::compat::uninit_vec::<u64>(ab_words) };
-    let mut z_lincheck = unsafe { crate::compat::uninit_vec::<u8>(if with_stripe { n_groups * k } else { 0 }) };
+    let stripe_bytes = if with_stripe { n_groups * k } else { 0 };
+    // With no padding block the groups past the blocks are zero. The tables then come zeroed from the allocator and
+    // those groups are not written, so the pages they span are never touched: a witness of 38,277 blocks in 65,536
+    // slots holds 160 MiB less across z, A.z and B.z.
+    let zero_tail = padding.is_none();
+    let (mut z, mut a, mut b, mut z_lincheck) = if zero_tail {
+        (vec![0u64; total_words], vec![0u64; ab_words], vec![0u64; ab_words], vec![0u8; stripe_bytes])
+    } else {
+        // SAFETY (x4): group `g` publishes chunk `g` of every table in full below, and the chunk counts match.
+        // The z/a/b chunks are a group's blocks of packed words, and the stripe chunk is the transpose's k bytes.
+        unsafe {
+            (
+                crate::compat::uninit_vec::<u64>(total_words),
+                crate::compat::uninit_vec::<u64>(ab_words),
+                crate::compat::uninit_vec::<u64>(ab_words),
+                crate::compat::uninit_vec::<u8>(stripe_bytes),
+            )
+        }
+    };
 
     // Four output tables at two widths, indexed by the same group: `z`/`a`/`b`
     // take the group's blocks' packed words, `z_lincheck` takes one byte stripe.
@@ -267,7 +280,9 @@ where
         }
     };
     let first_padding_group = n_blocks.div_ceil(group_blocks);
-    let padding_group = (first_padding_group < n_groups).then(|| {
+    // The groups to write: all of them, or with a zero tail those holding a block.
+    let written_groups = if zero_tail { first_padding_group.min(n_groups) } else { z_chunks.count() };
+    let padding_group = (!zero_tail && first_padding_group < n_groups).then(|| {
         let (mut scratch, mut stripe) = (vec![0u64; 3 * scratch_words], vec![0u8; k]);
         build_group(first_padding_group, &mut scratch, &mut stripe);
         (scratch, stripe)
@@ -280,7 +295,7 @@ where
     //
     // Building in place instead would fetch every output line before writing it.
     parallel::map_reduce_with_state(
-        z_chunks.count(),
+        written_groups,
         || (vec![0u64; 3 * scratch_words], vec![0u8; k]),
         || (),
         |(scratch, stripe), (), g| {
