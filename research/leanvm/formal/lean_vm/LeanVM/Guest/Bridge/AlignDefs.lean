@@ -227,9 +227,10 @@ noncomputable def nextAt (o : ℕ) : Bool := match X.statOf o with
   | some (.fpg S) => !(Nat.beq S 0)
   | _ => false
 
-/-- The call site of callee frame cell `q`, by its values. -/
-noncomputable def siteAt (q : ℕ) (args rets : List V) : Option B2C.Site := match getF X.sites q with
-  | some s => bif s.args == args.map (·.idx) && s.rets == rets.map (·.idx) then some s else none
+/-- The call site of callee frame cell `q`, by its callee (`""` for a fused dispatch) and values
+(`B2C.Site.keys`). -/
+noncomputable def siteAt (q : ℕ) (f : String) (args rets : List V) : Option B2C.Site := match getF X.sites q with
+  | some s => bif s.keys f (args.map (·.idx)) (rets.map (·.idx)) then some s else none
   | none => none
 
 /-- `f` is the callee of entry `t`. -/
@@ -287,7 +288,7 @@ noncomputable def headStep (X : AlignCtx) (i oc od of : ℕ) (tabs : List (ℕ �
       | none => none
     else none
   | .call f args rets :: ss =>
-    match X.siteAt of args rets, X.pcAt od, normZ X.fuel (z.next ss) with
+    match X.siteAt of f args rets, X.pcAt od, normZ X.fuel (z.next ss) with
     | some s, some t, some c =>
       bif X.nzAt oc && X.entOk t f then (X.fwdOff i s.r).map fun o ↦ (none, [(o, c)]) else none
     | _, _, _ => none
@@ -298,14 +299,14 @@ noncomputable def headStep (X : AlignCtx) (i oc od of : ℕ) (tabs : List (ℕ �
         bif X.entOk t f then
           bif X.nextAt of then
             bif retNil ca.pos then some (some ca, []) else none
-          else match X.siteAt of args [] with
+          else match X.siteAt of f args [] with
             | some s => bif Nat.beq s.r (X.entry + i + 1) then some (some ca, []) else none
             | none => none
         else none
       | _, _ => none
     else none
   | .dispatch _ _ args rets :: ss =>
-    match X.siteAt of args rets, normZ X.fuel (z.next ss) with
+    match X.siteAt of "" args rets, normZ X.fuel (z.next ss) with
     | some s, some c => bif X.nzAt oc && Nat.beq s.tgt od && !Nat.beq od 0 then (X.fwdOff i s.r).map fun o ↦ (none, [(o, c)]) else none
     | _, _ => none
   | .ret _ :: _ =>

@@ -78,7 +78,7 @@ def vsCall (f : String) (args rets : List ℕ) : Stmt := .call f (args.map .n) (
 def vsRun (b n : ℕ) : List V := (List.range n).map fun k ↦ .n (b + k)
 
 /-- `g^WIN_TAB_AT`, the window table's offset in the exponent tables (`tabs = g_squares·g^…`). -/
-def vsWinWord : E := word 133823759239872512 0
+def vsWinWord : E := word 1070590073918980096 0
 
 /-- `tabs` into `d`: the constant at `c`, then `g_squares · c`. -/
 def vsTabsT (c d : ℕ) : List Stmt := [vsConst c vsWinWord, vsMul d 4 c]

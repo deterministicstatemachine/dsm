@@ -78,7 +78,7 @@ abbrev nColGroups : ℕ := 9
 def colGroupStart : List ℕ := [0, 3, 4, 5, 18, 31, 38, 52, 66, 94]
 
 /-- `RANK_STRIDE = N_BLOCKS + N_COMMITTED_COLS`: above any block or column index. -/
-abbrev rankStride : ℕ := 247
+abbrev rankStride : ℕ := guest_const% RANK_STRIDE
 
 /-- The rank keys `exponent_tables` keeps at `g_squares·g^RANK_KEYS_AT` (`RANK_KEYS_AT = 178`): `g^(k·RANK_STRIDE)` for `k < SIZE_BITS = 34`. -/
 def rankKeysList : List E := (List.range 34).map fun k ↦ gen ^ (k * rankStride)

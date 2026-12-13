@@ -370,18 +370,31 @@ noncomputable def rawSphincs (rd : Reader) (σ : Val) (wS : E → Sphincs.Signat
   let s := slotOf rd σ (lxSlots σ) (lsSlots σ) (nRawX σ + j)
   (sphincsAt rd (σ (.n (val% «main» "lean_sphincs_table"))) s, wS (σ (.n (val% «main» "lean_sphincs_table")) * gen ^ (4 * s)))
 
+/-- Research build: the vault steps `main` proves (`vaultPushes`, `Statement/LeanVmGuestProver.lean`):
+for each of the `Vault.vaultSlots` slots whose `vs_on` cell (`.n vs_on[k]`, the hint `vs_on`) is
+`1`, in slot order, the step witness `wVs` of its `vs_step` call (`vs_step__L0`, its argument
+`vs_out = vs_outs · g^(16·k)`; lean_ethereum.py). -/
+noncomputable def decVaultSteps (σ : Val) (wVs : List E → Vault.StepWitness) : List Vault.StepWitness :=
+  (List.range Vault.vaultSlots).filterMap fun k ↦
+    if σ (.n ((val% «main» "vs_on[0]") + k)) = 1 then
+      some (wVs [σ (.n (val% «main» "vs_outs")) * gen ^ (vsCells * k)])
+    else none
+
 /-- **The witness**: the children, the raw signatures by their marks (`rawXmss`, `rawSphincs`),
-the matrix `da_verify` checks with the claim it returns, the batching's hints. -/
+the matrix `da_verify` checks with the claim it returns, the batching's hints, the vault steps
+(`decVaultSteps`). -/
 noncomputable def decWit (σ : Val) (rd : Reader) (wX : List E → LeanXmss.Signature)
     (wS : E → Sphincs.Signature) (wD : List E → List E → LeanVM.Da.MatrixWitness)
-    (wV : List E → Proof) (wA : List E → BatchingHints) : NodeWitness :=
+    (wV : List E → Proof) (wA : List E → BatchingHints) (wVs : List E → Vault.StepWitness) :
+    NodeWitness :=
   ⟨(List.range (nKids σ)).map (decKid rd σ wV),
     (List.range (nRawX σ)).map (rawXmss rd σ wX),
     (List.range (nRawS σ)).map (rawSphincs rd σ wS),
     if nDirect σ = 1 then
       some (dvClaim σ, wD [σ (.n (val% «main» "byte_bits"))] [σ (.n (val% «main» "root_0")), σ (.n (val% «main» "root_1")), σ (.n (val% «main» "z"))])
     else none,
-    wA [σ (.n (val% «main» "meta[6]")), σ (.n (val% «main» "child_pi")), σ (.n (val% «main» "child_fresh")), σ (.n (val% «main» "child_carried")), σ (.n (val% «main» "defer_stmt")), σ (.n (val% «main» "s67.e.s0#1"))]⟩
+    wA [σ (.n (val% «main» "meta[6]")), σ (.n (val% «main» "child_pi")), σ (.n (val% «main» "child_fresh")), σ (.n (val% «main» "child_carried")), σ (.n (val% «main» "defer_stmt")), σ (.n (val% «main» "s67.e.s0#1"))],
+    decVaultSteps σ wVs⟩
 
 /-! ## The statement -/
 
@@ -389,18 +402,19 @@ noncomputable def decWit (σ : Val) (rd : Reader) (wX : List E → LeanXmss.Sign
 public input cells (`[1]`, `[g]`) hold the digest `D`, given the callees' contracts with the
 witness functions, every run of `main`'s body (under `coreProgram.Rel`) gives the seed
 `decSeed σ` and the statement `decStmt σ rd` of digest `D`, which the witness
-`decWit σ rd wX wS wD wV wA` holds (`NodeRelation`) for the guest's bytecode of `2^23` words. -/
+`decWit σ rd wX wS wD wV wA wVs` holds (`NodeRelation`) for the guest's bytecode of `2^23` words,
+whatever the vault steps' witness function `wVs` (`NodeRelation` reads no vault step). -/
 def main_sound_Spec (bytecode : List K) : Prop :=
   bytecode.length = 2 ^ bytecodeVars →
   ∀ (rd : Reader), MemOk rd →
   ∀ (wX : List E → LeanXmss.Signature) (wS : E → Sphincs.Signature)
     (wD : List E → List E → LeanVM.Da.MatrixWitness) (wV : List E → Proof) (wA : List E → BatchingHints),
-    CalleesW bytecode rd wX wS wD wV wA →
+    CalleesW bytecode rd wX wS wD wV wA → ∀ (wVs : List E → Vault.StepWitness),
   ∀ (D : Digest) (σ : Val), LoadHolds rd 1 0 (digestHalves D).1 →
     LoadHolds rd 1 1 (digestHalves D).2 →
     Stmt.HoldsList (coreProgram.Rel rd) rd σ (fn% «main»).body False (fun rs => rs = []) →
       statementDigest (decSeed σ) (decStmt σ rd) = D ∧
-        NodeRelation bytecode (decSeed σ) (decStmt σ rd) (decWit σ rd wX wS wD wV wA)
+        NodeRelation bytecode (decSeed σ) (decStmt σ rd) (decWit σ rd wX wS wD wV wA wVs)
 
 /-! ## The functions, found -/
 

@@ -608,7 +608,7 @@ theorem certify_placement_holds {μ : ℕ} (hμ : μ ≤ 32) (Lm : MemoryImage �
     have hb := hπ9 (r + 1) hr
     have k1 := (hKf _ ha).2
     have k2 := (hKf _ hb).2
-    rw [show rankStride = 247 from rfl] at k1 k2
+    rw [show rankStride = 355 from rfl] at k1 k2
     have b1 := (hG _ ha).1
     have b2 := (hG _ hb).1
     have c1 := cpC0_le _ ha

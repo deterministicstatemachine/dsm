@@ -44,6 +44,12 @@ def stArgs : Stmt → List V
   | .call _ args _ | .callIf _ _ args | .dispatch _ _ args _ => args
   | _ => []
 
+/-- A call statement's callees: a call's or a loop entry's, a dispatch's table. -/
+def stCallees : Stmt → List String
+  | .call f _ _ | .callIf _ f _ => [f]
+  | .dispatch _ fs _ _ => fs
+  | _ => []
+
 /-- A call statement's returns. -/
 def stRets : Stmt → List V
   | .call _ _ rets | .dispatch _ _ _ rets => rets
@@ -202,7 +208,8 @@ noncomputable def frChk (X : AlignCtx) (n : ℕ) (cs : List ℕ) (ps : List V) (
     (d : ℕ × ℕ × List (ℕ × List Prover.Exec.Hint)) : Bool :=
   (frames X d).isEmpty || (cs.all (fun c ↦ Nat.ble 1 c && Nat.blt c nFns) &&
     callsSpL (fun sp nm st ↦ (frames X d).all fun q ↦ match allocPtr q.2 with
-      | some p => (X.siteAt p (stArgs st) (stRets st)).isNone || frFits X n ps sp nm (calTbl cs) q.2 st
+      | some p => (stCallees st).all (fun f ↦ (X.siteAt p f (stArgs st) (stRets st)).isNone) ||
+        frFits X n ps sp nm (calTbl cs) q.2 st
       | none => true) body (spine body) (spineNamed body))
 
 end

@@ -108,7 +108,7 @@ theorem site_next {r : Ref} (hr : r.Ok) {pc : ℕ} {done : List Pop} {e : Ent} {
     (hins : (alignA e.I.t.name).code[pc - entOf alignA e.I.t.name]? = some (.jump oc od q))
     (hz : (alignA e.I.t.name).X.zeroAt oc = false) (hs : (alignA e.I.t.name).X.selfAt q = false)
     (hn : (alignA e.I.t.name).X.nextAt q = false) (hr0 : ¬(od = 0 ∧ q = 1)) :
-    ∃ c s, (calls (e.pre ++ e.es))[e.nc]? = some c ∧ (alignA e.I.t.name).X.siteAt q c.args c.rets = some s := by
+    ∃ c s, (calls (e.pre ++ e.es))[e.nc]? = some c ∧ (alignA e.I.t.name).X.siteAt q c.f c.args c.rets = some s := by
   obtain ⟨r1, m', hstep, -⟩ := step_rest htr hrun
   obtain ⟨off, hpc, pc', fp', ⟨done', st'⟩, -, -, hk⟩ :=
     stepRule_off progAl honest_closed htr (jumpCells_at r hr _ _ _ _ _ htr) hstep
@@ -160,7 +160,7 @@ call is through the site its pointer names, and is no loop's tail call. -/
 theorem frame_next {r : Ref} {C : Ctx} {e : Ent} {s sx : St} {i : ℕ} {h : Hint} {p : ℕ}
     (hat : HintAt alignA r C e s sx i h) (hfr : isFrame (alignA e.I.t.name).X h = true) (hp : allocPtr h = some p) :
     ∃ off c s0, s.pc = entOf alignA e.I.t.name + off ∧ (off, h) ∈ frames (alignA e.I.t.name).X (alignA e.I.t.name).d ∧
-      (calls (e.pre ++ e.es))[e.nc]? = some c ∧ (alignA e.I.t.name).X.siteAt p c.args c.rets = some s0 ∧
+      (calls (e.pre ++ e.es))[e.nc]? = some c ∧ (alignA e.I.t.name).X.siteAt p c.f c.args c.rets = some s0 ∧
       e.nc < (e.I.t.kidsC coreProgram.loop).length := by
   obtain ⟨hr, hC, ⟨done, st, htr, -⟩, -, -, hon, hget, -, -⟩ := hat
   have hκ : r.κ ≤ 28 := logMemorySize_le_28 (e := r.exec) hr.size
@@ -221,7 +221,7 @@ theorem frame_next {r : Ref} {C : Ctx} {e : Ent} {s sx : St} {i : ℕ} {h : Hint
   obtain ⟨⟨⟨⟨⟨⟨⟨-, -⟩, -⟩, -⟩, -⟩, -⟩, hloop⟩, -⟩ := hd
   have hsite' := hsite
   rw [hA] at hsite'
-  obtain ⟨hsm, hsq, hsa, hsr⟩ := siteAt_ofData hsite'
+  obtain ⟨hsm, hsq, hsa, hsr, -⟩ := siteAt_ofData hsite'
   have hlt : e.nc < (calls (e.pre ++ e.es)).length := (List.getElem?_eq_some_iff.mp hc).1
   have hkl : (calls (e.pre ++ e.es)).length = e.I.t.kids.length := by
     obtain ⟨rv, hkv⟩ := hE.kids; exact kidsValid_len hkv
@@ -255,8 +255,8 @@ theorem framePtr_alignA : FramePtr alignA := by
   simp only [Bool.and_eq_true] at hd
   obtain ⟨⟨⟨⟨⟨⟨⟨-, -⟩, hsites⟩, huniq⟩, -⟩, -⟩, -⟩, -⟩ := hd
   rw [hA] at hsite
-  obtain ⟨hsm, hsq, hsa, hsr⟩ := siteAt_ofData hsite
-  have hso : B2C.siteOf (i0 + 1) c = some s0 := siteOf_eq huniq hsm hsa hsr
+  obtain ⟨hsm, hsq, hsa, hsr, hsf⟩ := siteAt_ofData hsite
+  have hso : B2C.siteOf (i0 + 1) c = some s0 := siteOf_eq huniq hsm hsa hsr hsf
   have hlt : e.nc < (calls (e.pre ++ e.es)).length := (List.getElem?_eq_some_iff.mp hc).1
   obtain ⟨kfp, hkfp⟩ : ∃ kfp, e.I.kidFps[e.nc]? = some kfp :=
     ⟨_, List.getElem?_eq_getElem (by rw [hFH.len]; exact hlt)⟩

@@ -148,7 +148,7 @@ noncomputable def leafOk : Bool :=
     isLoad (atomsIn mLeaf) (.n ((val% «main» "s63.t.s1.u0.s0#0") + k)) (.n (val% «main» "defer_stmt")) k) &&
   isLoad (atomsIn mLeaf) (.n (val% «main» "leaf_value")) (.n (val% «main» "defer_stmt")) 23 &&
   mAgg.all Stmt.flat &&
-  (atomsIn mAgg).any (isConstAt (.n (val% «main» "s67.e.s0#0")) 133823759239872512 0) &&
+  (atomsIn mAgg).any (isConstAt (.n (val% «main» "s67.e.s0#0")) 1070590073918980096 0) &&
   isMul (atomsIn mAgg) (.n (val% «main» "s67.e.s0#1")) (.n (val% «main» "g_squares")) (.n (val% «main» "s67.e.s0#0")) &&
   hasCall mAgg "aggregate_claims" [.n (val% «main» "meta[6]"), .n (val% «main» "child_pi"), .n (val% «main» "child_fresh"), .n (val% «main» "child_carried"), .n (val% «main» "defer_stmt"), .n (val% «main» "s67.e.s0#1")] []
 

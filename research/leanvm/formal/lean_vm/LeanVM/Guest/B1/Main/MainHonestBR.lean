@@ -110,7 +110,7 @@ structure MainGoalsTBR (SB SK : String → ℕ) (p : MainPredsR) (b : MainBs) : 
     CompleteAtDTBR fs cert 20 "aggregate_claims" (hLmain fs fp seed s w)
       [gen ^ (hm fs fp seed s w).nc, (hm fs fp seed s w).a394, (hm fs fp seed s w).a400,
         (hm fs fp seed s w).a406, (hm fs fp seed s w).a417,
-          (hm fs fp seed s w).et * word 133823759239872512 0] (Returns []) p.Pa b.Ba
+          (hm fs fp seed s w).et * word 1070590073918980096 0] (Returns []) p.Pa b.Ba
   st : CompleteAtDTBR fs cert 20 "statement_digest" (hLmain fs fp seed s w)
     [(digestHalves (hm fs fp seed s w).seed).1, (digestHalves (hm fs fp seed s w).seed).2,
       (digestHalves (hm fs fp seed s w).xd).1, (digestHalves (hm fs fp seed s w).xd).2,

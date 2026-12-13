@@ -347,16 +347,16 @@ theorem packRem_body459 : (fn% «keccak_layer__L0_loop1»).body = packRemT
 
 theorem find_pack8_456 : coreProgram.find? name% «keccak_layer__L1_loop0» = some
     fn% «keccak_layer__L1_loop0» :=
-  coreProgram_find?_at (j := idx% «keccak_layer__L1_loop0») rfl
+  coreProgram_find?_at (j := 400 + (idx% «keccak_layer__L1_loop0» - 400)) (by rw [← List.getElem?_drop]; rfl)
 theorem find_packRem_457 : coreProgram.find? name% «keccak_layer__L1_loop1» = some
     fn% «keccak_layer__L1_loop1» :=
-  coreProgram_find?_at (j := idx% «keccak_layer__L1_loop1») rfl
+  coreProgram_find?_at (j := 400 + (idx% «keccak_layer__L1_loop1» - 400)) (by rw [← List.getElem?_drop]; rfl)
 theorem find_pack8_458 : coreProgram.find? name% «keccak_layer__L0_loop0» = some
     fn% «keccak_layer__L0_loop0» :=
-  coreProgram_find?_at (j := idx% «keccak_layer__L0_loop0») rfl
+  coreProgram_find?_at (j := 400 + (idx% «keccak_layer__L0_loop0» - 400)) (by rw [← List.getElem?_drop]; rfl)
 theorem find_packRem_459 : coreProgram.find? name% «keccak_layer__L0_loop1» = some
     fn% «keccak_layer__L0_loop1» :=
-  coreProgram_find?_at (j := idx% «keccak_layer__L0_loop1») rfl
+  coreProgram_find?_at (j := 400 + (idx% «keccak_layer__L0_loop1» - 400)) (by rw [← List.getElem?_drop]; rfl)
 
 /-- The loops' parameters: `[x, bound, rounds, prev_point, point, tabs]` for the eight-round
 loop, `[x, bound, rounds, prev_point, tabs, point]` for the remainder loop. -/

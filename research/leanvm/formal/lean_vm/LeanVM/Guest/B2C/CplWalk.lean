@@ -1135,10 +1135,10 @@ theorem callIf_ev (c : V) (f : String) (args : List V) :
 
 theorem Cnt.le_spec {c c' : Cnt} (h : c.le c' = true) : ∀ op, c.get op ≤ c'.get op := by
   simp only [Cnt.le, Bool.and_eq_true, Nat.ble_eq] at h
-  obtain ⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩ := h
+  obtain ⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩ := h
   intro op
   cases op
-  exacts [h1, h2, h3, h4, h5, h6]
+  exacts [h1, h2, h3, h4, h5, h6, h7]
 
 /-- **A conditional call**, along the path: of another function, or a loop's closing one. -/
 theorem walk_callIfZ (H : WH L j fp X segs wJ wenv σ es vs kfps hdr ck) (c : V) (f : String)

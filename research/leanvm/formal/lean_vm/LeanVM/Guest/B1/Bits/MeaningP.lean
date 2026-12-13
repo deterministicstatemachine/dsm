@@ -42,7 +42,7 @@ open LeanVM.Protocol LeanVM.Protocol.KeccakHash LeanVM.Protocol.Compile LeanVM.P
 /-! ## `exponent_tables` (lean_ethereum.py) -/
 
 /-- **`exponent_tables()`**: it returns a pointer holding the exponent table (`ExpTables`) and its
-bit windows (`ExpWinTab`, read as `WinTabs` at `q·g^236`, `winTabs_of_expWinTab`). -/
+bit windows (`ExpWinTab`, read as `WinTabs` at `q·g^239`, `winTabs_of_expWinTab`). -/
 def MeaningExponentTables (rd : Reader) : List E → List E → Prop
   | [], [q] => ExpTables rd q ∧ ExpWinTab rd q
   | _, _ => False

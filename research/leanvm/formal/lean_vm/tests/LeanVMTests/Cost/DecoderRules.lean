@@ -47,11 +47,12 @@ def mkSpKey (s r : BitVec 128) : Sphincs.PublicKey := ⟨s, r⟩
 cost_compile mkSpKey := mkSpKey
 
 def mkStatement (xs : List LeanXmssClaim) (ss : List LeanSphincsClaim) (d : LeanVM.Protocol.Digest)
-    (c : DeferredBytecodeClaim) : NodeStatement := ⟨⟨xs, ss, d⟩, c⟩
+    (c : DeferredBytecodeClaim) (mc : DeferredMatrixClaim) (vs : List LeanVM.Vault.VaultChain) : NodeStatement :=
+  ⟨⟨xs, ss, d⟩, c, mc, vs⟩
 cost_compile mkStatement := mkStatement
 
-def mkChild (s : NodeStatement) (f : LeanVM.Protocol.Verifier.BytecodeClaim)
-    (π : LeanVM.Protocol.Compile.Proof) : Child := ⟨s, f, π⟩
+def mkChild (s : NodeStatement) (f : LeanVM.Protocol.Verifier.BytecodeClaim) (fm : E)
+    (π : LeanVM.Protocol.Compile.Proof) : Child := ⟨s, f, fm, π⟩
 cost_compile mkChild := mkChild
 
 def raws (c : LeanXmssClaim) (σ : LeanXmss.Signature) : List (LeanXmssClaim × LeanXmss.Signature) :=
@@ -64,7 +65,9 @@ cost_compile mkDa := mkDa
 
 def mkWitness (cs : List Child) (xs : List (LeanXmssClaim × LeanXmss.Signature))
     (ss : List (LeanSphincsClaim × Sphincs.Signature)) (d : Option (DaClaim × LeanVM.Da.MatrixWitness))
-    (n : E) (m : List (E × E)) (v : E) : NodeWitness := ⟨cs, xs, ss, d, ⟨n, m, v⟩⟩
+    (n : E) (m : List (E × E)) (v : E) (mn : E) (mm : List (E × E)) (mv : E × E)
+    (vs : List LeanVM.Vault.StepWitness) : NodeWitness :=
+  ⟨cs, xs, ss, d, ⟨n, m, v, mn, mm, mv⟩, vs⟩
 cost_compile mkWitness := mkWitness
 
 def mkDecoded (seed : LeanVM.Protocol.Digest) (s : NodeStatement) (w : NodeWitness) :
@@ -121,14 +124,18 @@ def p : BitVec 128 := BitVec.ofNat 128 77
 
 def digest : LeanVM.Protocol.Digest := #v[1, 2, 3, 4]
 def claim : DeferredBytecodeClaim := ⟨[x, x], x⟩
-def stmt : NodeStatement := mkStatement [(mkKey r p, m)] [(mkSpKey p r, m)] digest claim
+def mclaim : DeferredMatrixClaim := ⟨[x, x], x, x⟩
+def chain : LeanVM.Vault.VaultChain := ⟨[1, 2], [3], [4], 5, [6], [7], [8], [9]⟩
+def stmt : NodeStatement := mkStatement [(mkKey r p, m)] [(mkSpKey p r, m)] digest claim mclaim [chain]
 #guard runOn mkStatement.costDeps mkStatement.costIdx
-  [encodeValue [(mkKey r p, m)], encodeValue [(mkSpKey p r, m)], encodeValue digest, encodeValue claim] ==
+  [encodeValue [(mkKey r p, m)], encodeValue [(mkSpKey p r, m)], encodeValue digest, encodeValue claim,
+  encodeValue mclaim, encodeValue [chain]] ==
   some (encodeValue stmt)
 
 def proof : LeanVM.Protocol.Compile.Proof := ⟨[x], [[⟨3, [K.ofLane 5], [digest]⟩]]⟩
-def child : Child := mkChild stmt claim proof
-#guard runOn mkChild.costDeps mkChild.costIdx [encodeValue stmt, encodeValue claim, encodeValue proof] == some (encodeValue child)
+def child : Child := mkChild stmt claim x proof
+#guard runOn mkChild.costDeps mkChild.costIdx [encodeValue stmt, encodeValue claim, encodeValue x, encodeValue proof] ==
+  some (encodeValue child)
 
 def layer : LeanXmss.LayerSignature := ⟨r, fun _ ↦ p, fun i ↦ BitVec.ofNat 128 i.val⟩
 def xsig : LeanXmss.Signature := ⟨⟨12345, by decide⟩, fun _ ↦ layer⟩
@@ -139,11 +146,12 @@ def da : Option (DaClaim × LeanVM.Da.MatrixWitness) := mkDa digest x [[x]]
 #guard runOn mkDa.costDeps mkDa.costIdx [encodeValue digest, encodeValue x, encodeValue [[x]]] ==
   some (encodeValue da)
 
-def witness : NodeWitness := mkWitness [child] (raws (mkKey r p, m) xsig) [] da x [(x, x)] x
+def witness : NodeWitness := mkWitness [child] (raws (mkKey r p, m) xsig) [] da x [(x, x)] x x [(x, x)] (x, x) []
 #guard runOn mkWitness.costDeps mkWitness.costIdx
   [encodeValue [child], encodeValue (raws (mkKey r p, m) xsig),
   encodeValue ([] : List (LeanSphincsClaim × Sphincs.Signature)),
-  encodeValue da, encodeValue x, encodeValue [(x, x)], encodeValue x] == some (encodeValue witness)
+  encodeValue da, encodeValue x, encodeValue [(x, x)], encodeValue x, encodeValue x, encodeValue [(x, x)],
+  encodeValue (x, x), encodeValue ([] : List LeanVM.Vault.StepWitness)] == some (encodeValue witness)
 
 def decoded : SeedStatementAndWitness := mkDecoded digest stmt witness
 #guard runOn mkDecoded.costDeps mkDecoded.costIdx

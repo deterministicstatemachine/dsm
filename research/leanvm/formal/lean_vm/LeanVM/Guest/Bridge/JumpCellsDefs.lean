@@ -68,10 +68,12 @@ end
 /-- A cell in `[2, n)`. -/
 def cellIn (n o : ℕ) : Bool := Nat.ble 2 o && Nat.blt o n
 
-/-- No two sites of one argument and return list. -/
+/-- No two sites one key names (`Site.keys`): two sites of one argument and return list have
+different callees, neither a fused dispatch's (`""`). -/
 def sitesUniq : List Site → Bool
   | [] => true
-  | s :: ss => ss.all (fun s' ↦ !(s'.args == s.args && s'.rets == s.rets)) && sitesUniq ss
+  | s :: ss => ss.all (fun s' ↦ !(s'.args == s.args && s'.rets == s.rets &&
+      (s'.f.isEmpty || s.f.isEmpty || s'.f == s.f))) && sitesUniq ss
 
 /-- No `ret` in a block, nested ones included: by the recursor, for the kernel. -/
 noncomputable def noRetB : List Stmt → Bool :=

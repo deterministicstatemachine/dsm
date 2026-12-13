@@ -979,7 +979,7 @@ theorem call_stepC {K : Mode.Cert} {Cf : CFun} (hok : LoopOkC K Cf) {C : Ctx} (h
   obtain ⟨pos, pre, es, vs, rd, hrd, hpos, hb, hwp, hh0, -, hW⟩ := hheap σ0 hσ0
   -- the call's pairing: a `call` on a nonzero constant, or a conditional call (`callIfJ`), entered
   obtain ⟨f, args, rets, st, t, o, pos', hcS, hsite, hpt, hentF, hfo, hat', as, hpairs, hkC⟩ :
-      ∃ f args rets st t o pos', CallSt Cf.fn.body Cf.fn.name f args rets ∧ Cf.X.siteAt of args rets = some st ∧
+      ∃ f args rets st t o pos', CallSt Cf.fn.body Cf.fn.name f args rets ∧ Cf.X.siteAt of f args rets = some st ∧
         Cf.X.pcAt od = some t ∧ Cf.X.entOk t f = true ∧ Cf.X.fwdOff i st.r = some o ∧
         pairAt Cf.P Cf.fn.body K.code Cf.d o = some pos' ∧ ∃ as : List Atom,
         List.Forall₂ (Pairs Cf.X) (as.filter flowAtom)
@@ -1033,7 +1033,7 @@ theorem call_stepC {K : Mode.Cert} {Cf : CFun} (hok : LoopOkC K Cf) {C : Ctx} (h
     · exact Or.inr ⟨a, ha, hfa, by simp [hma], hwa⟩
   rw [hhd i] at hpairs
   obtain ⟨hout, ht30, -, G, st', hG, hst', hr30, hfitC⟩ := jumpCallOkL_spec hcall hpt (entOk_spec hentF)
-  obtain ⟨hst'', hna, hnr'⟩ := siteAt_spec hsite
+  obtain ⟨hst'', hna, hnr', -⟩ := siteAt_spec hsite
   rw [hst''] at hst'
   cases hst'
   rw [hna, hnr'] at hfitC

@@ -401,7 +401,7 @@ theorem cpE_spec (hl : hs.length = 6) (hlm : lm ≤ 32) (hhs : ∀ h ∈ hs, h <
     · exact Or.inl (cpC0_strict _ ha _ hb (htie (by omega)))
   unfold cpE
   rw [Nat.add_sub_cancel]
-  simp only [show rankStride = 247 from rfl]
+  simp only [show rankStride = 355 from rfl]
   generalize cpKg lm hs (cpPi lm hs r) = A at *
   generalize cpKg lm hs (cpPi lm hs (r + 1)) = B at *
   generalize cpC0 (cpPi lm hs r) = a at *

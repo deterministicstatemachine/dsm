@@ -14,7 +14,7 @@ public import LeanVM.Guest.B1.VerifySub.Front
 
 `open_stacked` assumes the window table at its argument `tabs` (`tagTabs`), so `verify_sub`'s cut
 before its dispatch hands it on (`VsAt.lean`). Its statements before the dispatch but the last two
-do not return, and those two are `tabs = g_squares·g^236` (`vsTabsT vsTabsC vsTabs`, `vsTabsT_holds`); the window section of the
+do not return, and those two are `tabs = g_squares·g^239` (`vsTabsT vsTabsC vsTabs`, `vsTabsT_holds`); the window section of the
 exponent table at `g_squares` (argument `4`) is then the window table at `tabs`.
 -/
 

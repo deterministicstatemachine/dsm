@@ -46,8 +46,8 @@ theorem deferOfCells_of {d : DeferredBytecodeClaim} (hl : d.bytecodePoint.length
   simp
 
 set_option maxRecDepth 100000 in
-/-- `tabs = g_squares · g^236`'s word. -/
-theorem word_g236 : word 133823759239872512 0 = gen ^ 236 := by
+/-- `tabs = g_squares · g^239`'s word. -/
+theorem word_g239 : word 1070590073918980096 0 = gen ^ 239 := by
   rw [word_eOfNat, gen_pow_eq_ofK, eOfNat, ← gpowK_eq (by unfold u128Bound; omega)]
   congr 1
 
@@ -108,11 +108,12 @@ theorem main_sound_C {bytecode : List K}
     (hbl : bytecode.length = 2 ^ bytecodeVars) (hm : MemOk rd) (hCu : Unfolds rd C) (hle : CallRel.Le C (coreProgram.Rel rd))
     {wX : List E → LeanXmss.Signature} {wS : E → Sphincs.Signature}
     {wD : List E → List E → LeanVM.Da.MatrixWitness} {wV : List E → Proof} {wA : List E → BatchingHints}
+    {wVs : List E → Vault.StepWitness}
     (cw : CalleesWC bytecode C rd (σ (.n (val% «main» "byte_bits"))) wX wS wD wV wA) {D : Digest}
     (hp0 : LoadHolds rd 1 0 (digestHalves D).1) (hp1 : LoadHolds rd 1 1 (digestHalves D).2)
     (hb : Stmt.HoldsList C rd σ (fn% «main»).body False (fun rs => rs = [])) :
     statementDigest (decSeed σ) (decStmt σ rd) = D ∧
-      NodeRelation bytecode (decSeed σ) (decStmt σ rd) (decWit σ rd wX wS wD wV wA) := by
+      NodeRelation bytecode (decSeed σ) (decStmt σ rd) (decWit σ rd wX wS wD wV wA wVs) := by
   have MF := main_facts hCu hle hm exponent_tables_holds (fun _ h => ⟨_, cw.xmss _ h⟩) (σ := σ) hb
   obtain ⟨Kr, hK⟩ : ∃ Kr : ℕ → KidRec, ∀ c < lg σ 6, KidOk C rd σ c (Kr c) := by
     have hex : ∀ c, c < lg σ 6 → ∃ k : KidRec, KidOk C rd σ c k := kid_rec hm MF
@@ -141,12 +142,12 @@ theorem main_sound_C {bytecode : List K}
     rw [deferOfCells_point (length_readCells _ _ _), hlog]
   · -- the DA digest
     obtain ⟨hsome, hnone⟩ := da_rel MF cw
-    cases hd : (decWit σ rd wX wS wD wV wA).daMatrix with
+    cases hd : (decWit σ rd wX wS wD wV wA wVs).daMatrix with
     | none => exact hnone hd
     | some p => exact hsome p.1 p.2 hd
   · -- the deferred claim
     by_cases h6 : lg σ 6 = 0
-    · have hnil : (decWit σ rd wX wS wD wV wA).children = [] := by
+    · have hnil : (decWit σ rd wX wS wD wV wA wVs).children = [] := by
         show (List.range (nKids σ)).map _ = []
         rw [nKids_eq, h6]; rfl
       rw [ite_pos' hnil]
@@ -160,7 +161,7 @@ theorem main_sound_C {bytecode : List K}
       simp only [List.length_replicate] at h2
       simp only [readCells, List.getElem_map, List.getElem_range]
       exact memAt_of_load (MF.leaf h6 i (by simp [bytecodeVars] at h2; omega))
-    · have hne : (decWit σ rd wX wS wD wV wA).children ≠ [] := by
+    · have hne : (decWit σ rd wX wS wD wV wA wVs).children ≠ [] := by
         show (List.range (nKids σ)).map _ ≠ []
         rw [nKids_eq]
         simp only [ne_eq, List.map_eq_nil_iff, List.range_eq_nil]
@@ -168,14 +169,14 @@ theorem main_sound_C {bytecode : List K}
       rw [ite_neg' hne]
       obtain ⟨htab, hcall⟩ := MF.agg h6
       have hwin : WinTabs rd (σ (.n (val% «main» "s67.e.s0#1"))) := by
-        rw [htab, word_g236]; exact winTabs_of_expWinTab MF.win
+        rw [htab, word_g239]; exact winTabs_of_expWinTab MF.win
       obtain ⟨out, hol, hor, hb⟩ := cw.agg _ _ _ _ _ _ hcall hwin (lg σ 6) (by omega) MF.kids.2
         MF.kids.1
       have hdef : (decStmt σ rd).deferredClaim = out := by
         show deferOfCells (readCells rd (σ (.n (val% «main» "defer_stmt"))) 24) = out
         rw [readCells_of_readsAt hor (by simp [DeferredBytecodeClaim.cells, hol, bytecodeVars]),
           deferOfCells_of hol]
-      have hch : (decWit σ rd wX wS wD wV wA).children = (List.range (lg σ 6)).map (decKid rd σ wV) := by
+      have hch : (decWit σ rd wX wS wD wV wA wVs).children = (List.range (lg σ 6)).map (decKid rd σ wV) := by
         show (List.range (nKids σ)).map _ = _
         rw [nKids_eq]
       rw [hdef, hch]
@@ -202,8 +203,8 @@ theorem main_sound_C {bytecode : List K}
 /-- **`main`, soundly, its witness decoded** (`coreProgram.Rel`'s instance of `main_sound_C`). -/
 theorem main_sound_w (bytecode : List K) :
     main_sound_Spec bytecode := by
-  intro hbl rd hm wX wS wD wV wA cw D σ hp0 hp1 hb
-  exact main_sound_C hbl hm (unfolds_rel rd) (fun _ _ _ h => h)
+  intro hbl rd hm wX wS wD wV wA cw wVs D σ hp0 hp1 hb
+  exact main_sound_C (wVs := wVs) hbl hm (unfolds_rel rd) (fun _ _ _ h => h)
     ⟨cw.xmss, fun p h hb => cw.sphincs p _ h hb, fun rets h hcw => cw.da _ rets h hcw, cw.sub, cw.agg⟩
       hp0 hp1 hb
 

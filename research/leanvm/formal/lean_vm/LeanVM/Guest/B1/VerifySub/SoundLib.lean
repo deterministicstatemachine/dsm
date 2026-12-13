@@ -56,7 +56,7 @@ theorem gSquares_of_exp {rd : Reader} {sq : E} (h : ExpTables rd sq) :
   simp only [Tables.gSquaresList, List.length_map, List.length_range] at hk
   simpa [Tables.gSquaresList] using h.1 k hk
 
-/-- The window table at `g_squares·g^236`. -/
+/-- The window table at `g_squares·g^239`. -/
 theorem winTabs_of {rd : Reader} {sq : E} (h : ExpWinTab rd sq) : WinTabs rd (sq * gen ^ winTabAt) :=
   fun n hn ↦ by rw [loadHolds_mul_gen_pow]; exact h n hn
 
@@ -71,11 +71,11 @@ theorem expTablesAt_of {rd : Reader} {sq : E} (h : ExpTables rd sq) (hw : ExpWin
   · simp only [Tables.sideTabList, List.length_map, List.length_range] at hgi
     rw [loadHolds_mul_gen_pow]
     simp only [Tables.sideTabList, List.getElem_map, List.getElem_range]
-    have h0 := fun gi (h1 : gi < 9) ↦ h.2.2.2 0 (by decide) gi (by simp [sideGroupStart]) (by
+    have h0 := fun gi (h1 : gi < 10) ↦ h.2.2.2 0 (by decide) gi (by simp [sideGroupStart]) (by
       simpa [sideGroupStart] using h1)
-    have h1 := fun gi (h1 : 9 ≤ gi) (h2 : gi < 18) ↦ h.2.2.2 1 (by decide) gi (by
+    have h1 := fun gi (h1 : 10 ≤ gi) (h2 : gi < 20) ↦ h.2.2.2 1 (by decide) gi (by
       simpa [sideGroupStart] using h1) (by simpa [sideGroupStart] using h2)
-    have h2 := fun gi (h1 : 18 ≤ gi) (h2 : gi < 24) ↦ h.2.2.2 2 (by decide) gi (by
+    have h2 := fun gi (h1 : 20 ≤ gi) (h2 : gi < 27) ↦ h.2.2.2 2 (by decide) gi (by
       simpa [sideGroupStart] using h1) (by simpa [sideGroupStart] using h2)
     interval_cases gi
     all_goals first

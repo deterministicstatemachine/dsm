@@ -32,7 +32,7 @@ theorem mainGoalAgT (cert : String → V → ℕ)
       CompleteAtDT fs cert 20 "aggregate_claims" (hLmain fs fp seed s w)
         [gen ^ (hm fs fp seed s w).nc, (hm fs fp seed s w).a394, (hm fs fp seed s w).a400,
           (hm fs fp seed s w).a406, (hm fs fp seed s w).a417,
-          (hm fs fp seed s w).et * word 133823759239872512 0] (Returns [])
+          (hm fs fp seed s w).et * word 1070590073918980096 0] (Returns [])
         (aggHonest (hm fs fp seed s w).nc) := by
   intro hnc
   have hnc' : w.children.length ≠ 0 := hnc

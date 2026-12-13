@@ -452,12 +452,13 @@ def fr_data(F, A, fb, np, locs, extra, fs, cal):
             continue
         args = st[2] if st[0] == 'call' else st[3]
         rets = st[3] if st[0] == 'call' else (st[4] if st[0] == 'dispatch' else [])
-        # `stCallee`: a call's or a loop entry's callee, `""` for a dispatch
-        callee = st[1] if st[0] == 'call' else (st[2] if st[0] == 'callIf' else '')
+        # `stCallees`: a call's or a loop entry's callee, a dispatch's table
+        callees = [st[1]] if st[0] == 'call' else ([st[2]] if st[0] == 'callIf' else list(st[2]))
         for off, h in frames:
             site = F['sites'][h[1]]
-            # `AlignCtx.siteAt`, by `B2C.Site.keys`: the site's callee is this one or `""` (a dispatch's)
-            if site[5] not in ('', callee) or list(site[0]) != list(args) or list(site[1]) != list(rets):
+            # `AlignCtx.siteAt` for each of `callees`, by `B2C.Site.keys`: the site's callee is that callee or `""`
+            # (a dispatch's)
+            if not any(site[5] in ('', f) for f in callees) or list(site[0]) != list(args) or list(site[1]) != list(rets):
                 continue
             ok = False
             if h[0] == 'alloc' and st[0] == 'call':
