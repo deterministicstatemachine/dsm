@@ -5,3 +5,6 @@ __pycache__/
 # Never committed: papers and previews kept beside the repo, LaTeX scratch.
 /*.pdf
 *.tex.tex
+# lean_da's `PqDas/Target/` is Lean source, not a build directory: `target` above matches it on a case-insensitive
+# checkout (core.ignorecase), which kept its two files out of the import.
+!/formal/lean_da/PqDas/Target/
