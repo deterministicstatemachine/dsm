@@ -645,7 +645,10 @@ cross-level experiments; an assumption \lean{KeccakInstantiation}, \emph{never p
 deployed experiment's failure probability exceeds the ideal one's by at most $\delta$ for adversaries
 of bounded size (no $\delta$ is claimed, and no standard falsifiable assumption on Keccak is known to
 imply it for recursive Fiat-Shamir); and three open drafts, \lean{ExtractionWellFounded} (extracted
-children rank strictly below their parents outside a guessed permutation value),
+children rank strictly below their parents outside a guessed permutation value: a digest or a
+challenge's two lanes carried as data, or a sponge continued; a child's transcript reaching its
+parent's only through the parent's trace commitment is not covered, and the challenge term,
+$Q'^2\cdot 2^{12}\cdot 2^{-127}$, leaves \lean{crossLevelBound} below $1$ only for $Q' < 2^{57}$),
 \lean{CrossLevelSoundIdeal} (bound \lean{crossLevelBound}, no assumption) and
 \lean{CrossLevelSoundKeccak} (bound plus $\delta$, under \lean{KeccakInstantiation}). Their event
 explains every extracted node over $p$: the node relation over $p$ (\lean{NodeRelationP}, every hash

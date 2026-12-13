@@ -1,6 +1,7 @@
 import LeanVM.Guest.Batch.Children
 import LeanVM.Guest.Batch.Rpm
 import LeanVM.Guest.Batch.MatrixTie
+import LeanVM.Guest.Batch.MatrixRpm
 
 /-!
 # Tests: the batching's soundness
@@ -8,7 +9,9 @@ import LeanVM.Guest.Batch.MatrixTie
 * `rounds_sound`, `batch_sound`, `children_sound`, `runProof_batchAny`, `batch_rom`,
   `batch_rom_bits`, and in the random-permutation model `batch_rpm`, `batch_rpm_bits` and the
   transfer they use, `LeanVM.Rpm.detRun_le_rom`, rest on Lean's three standard axioms, and so does
-  the tie of Flock's matrix advice to the verifier's inline term, `flockMatrixAdviceTie_holds`.
+  the tie of Flock's matrix advice to the verifier's inline term, `flockMatrixAdviceTie_holds`,
+  and the matrix batch's: its batched identity `cubeSum_matrixPoly`, `mat_rom`, `mat_rpm` and
+  `batching_matrix_sound_holds : BatchingMatrixSound`.
 * The random-oracle theorem's seeding is the batching's seed (`FiatShamirState::from_label`), and
   has no hash answer carried by a later hash step (so `failBound` is `5N / 2^256`).
 * The count is absorbed as `g^n` and three zeros, a whole rate.
@@ -66,6 +69,27 @@ open LeanVM.Guest.Batch
 #print axioms LeanVM.Node.flockMatrixAdviceTie_holds
 
 example : LeanVM.Node.FlockMatrixAdviceTie := LeanVM.Node.flockMatrixAdviceTie_holds
+
+/-- info: 'LeanVM.Guest.Batch.cubeSum_matrixPoly' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms LeanVM.Guest.Batch.cubeSum_matrixPoly
+
+/-- info: 'LeanVM.Guest.Batch.mat_rom' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms LeanVM.Guest.Batch.mat_rom
+
+/-- info: 'LeanVM.Guest.Batch.mat_rpm' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms LeanVM.Guest.Batch.mat_rpm
+
+/-- info: 'LeanVM.Guest.Batch.batching_matrix_sound_holds' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms LeanVM.Guest.Batch.batching_matrix_sound_holds
+
+example : LeanVM.Guest.Batch.BatchingMatrixSound := LeanVM.Guest.Batch.batching_matrix_sound_holds
+
+example : LeanVM.Guest.Batch.BatchingSoundWithMatrix :=
+  ⟨LeanVM.Guest.Batch.batch_sound_holds, LeanVM.Guest.Batch.batching_matrix_sound_holds⟩
 
 /-- The seeding, deployed, is `Node.batchSeed`; no hash answer is carried by a later step. -/
 example : Id.run (batchSeedOf.run keccak256 keccakF1600) = LeanVM.Node.batchSeed ∧

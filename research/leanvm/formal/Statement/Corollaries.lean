@@ -461,6 +461,10 @@ def stateLanes (s : KeccakState) (a n : ℕ) : List UInt64 :=
 /-- Research build: a state's digest lanes `0 … 3` (a Keccak-256 digest, a Merkle node's). -/
 def digestLanes (s : KeccakState) : List UInt64 := stateLanes s 0 4
 
+/-- Research build: a state's challenge lanes `0 … 1`, the two limbs `challengeOf` reads (a
+squeezed challenge, an element of `E`). -/
+def challengeLanes (s : KeccakState) : List UInt64 := stateLanes s 0 2
+
 /-- Research build: a state's rate lanes `0 … 16` (Keccak-256's rate; the duplex's is
 `0 … 15`). -/
 def rateLanes (s : KeccakState) : List UInt64 := stateLanes s 0 17
@@ -513,11 +517,17 @@ one sponge, by its capacity (Keccak-256 keeps lanes `17 … 24`, the duplex `16 
 sponge, in a row (Keccak-256, XORed into the rate after the first block) or as two scalars
 (the duplex, overwrite). The capacity alone (the draft before) caught only the first: the links
 between sponges, the IV and the public input's digest in `seedInput`, a child's digest the batching
-absorbs, a Merkle root absorbed as two scalars, are all data in the rate. Not covered: a value of
-`2` lanes alone (a challenge, `challengeOf`) and a digest spread over more than two blocks; whether
-the well-foundedness proof needs a link through either is open. Each case is a drawn value of `256`
-or `512` bits hitting one of at most `2^18` targets per earlier query, so its probability is at most
-`Q'² · 2^18 · 2^-255`. -/
+absorbs, a Merkle root absorbed as two scalars, are all data in the rate. And a challenge's two lanes
+(`challengeLanes`, the limbs `challengeOf` reads) carried as data, as a parent's batching absorbs a
+child's fresh claim (its points are the child's challenges) and a parent's statement digest hashes
+its deferred claim (its points are its batching's challenges): the guest's parent-to-child links
+pass through these. Not covered: a digest spread over more than two blocks, and a value reaching a
+query only through an encoding, as a child's transcript reaches its parent's transcript only through
+the parent's trace commitment (the Reed-Solomon-encoded trace, hashed into Merkle leaves); a
+well-foundedness proof that orders a child's whole transcript below its parent's needs a further bad
+event for that link. A digest case is a drawn value of `256` or `512` bits hitting one of at most
+`2^18` targets per earlier query, at most `Q'² · 2^18 · 2^-255`; a challenge case is `128` bits hitting
+one of at most `2^12` targets per earlier query, at most `Q'² · 2^12 · 2^-127`. -/
 def GuessedLink (transcript : Common.OracleQueryLog) : Prop :=
   ∃ k < (logQueries transcript).length,
     ((logQueries transcript).getD k (true, default, default)).1 = true ∧
@@ -530,7 +540,11 @@ def GuessedLink (transcript : Common.OracleQueryLog) : Prop :=
         (CarriesLanes (logEdges transcript) j
             (digestLanes ((logQueries transcript).getD k (true, default, default)).2.2) ∧
           ∀ i < j, digestLanes ((logEdges transcript).getD i (default, default)).2 ≠
-            digestLanes ((logQueries transcript).getD k (true, default, default)).2.2)) ∨
+            digestLanes ((logQueries transcript).getD k (true, default, default)).2.2) ∨
+        (CarriesLanes (logEdges transcript) j
+            (challengeLanes ((logQueries transcript).getD k (true, default, default)).2.2) ∧
+          ∀ i < j, challengeLanes ((logEdges transcript).getD i (default, default)).2 ≠
+            challengeLanes ((logQueries transcript).getD k (true, default, default)).2.2)) ∨
     ((logQueries transcript).getD k (true, default, default)).1 = false ∧
       (capacityLanes ((logQueries transcript).getD k (true, default, default)).2.1 =
           (fun _ ↦ 0) ∨
@@ -583,13 +597,15 @@ def CrossLevelExplained {guest : LeanIsaProgram} (guestWitnessDecoder : LeanVM.C
 /-- Research build: **the cross-level bound** for `Q` permutation queries, one union bound over the
 one log (`Q'` = `Q + 2^14`, the adversary's queries and the outer verifier's): extraction
 `Q' · 2^-125`, collisions `5 Q'² · 2^-256`, a guessed permutation value (`GuessedLink`)
-`Q'² · 2^18 · 2^-255`, the bytecode
+`Q'² · 2^18 · 2^-255` for a digest and `Q'² · 2^12 · 2^-127` for a challenge, the bytecode
 batching `(Q' + 1) · max(2M - 3, 8) · 2^-130` and the matrix batching
 `(Q' + 1) · max(3M - 4, 16) · 2^-131`, at `M = 17` (at most `16` children, `MAX_RECURSIONS`). No
-factor per level. -/
+factor per level. The challenge term, `Q'² · 2^-115`, is below `1` only for `Q' < 2^57`: past that
+the bound says nothing. -/
 noncomputable def crossLevelBound (Q : ℕ) : ℝ≥0∞ :=
   (Q + 2 ^ 14 : ℝ≥0∞) * (2 : ℝ≥0∞)⁻¹ ^ 125 + 5 * (Q + 2 ^ 14 : ℝ≥0∞) ^ 2 * (2 : ℝ≥0∞)⁻¹ ^ 256 +
     (Q + 2 ^ 14 : ℝ≥0∞) ^ 2 * 2 ^ 18 * (2 : ℝ≥0∞)⁻¹ ^ 255 +
+    (Q + 2 ^ 14 : ℝ≥0∞) ^ 2 * 2 ^ 12 * (2 : ℝ≥0∞)⁻¹ ^ 127 +
     ((Q + 2 ^ 14 : ℝ≥0∞) + 1) * (max (2 * 17 - 3) 8 : ℕ) * (2 : ℝ≥0∞)⁻¹ ^ 130 +
     ((Q + 2 ^ 14 : ℝ≥0∞) + 1) * (max (3 * 17 - 4) 16 : ℕ) * (2 : ℝ≥0∞)⁻¹ ^ 131
 

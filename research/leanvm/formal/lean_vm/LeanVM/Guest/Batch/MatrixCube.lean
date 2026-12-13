@@ -34,12 +34,10 @@ multilinear extensions times the batched weights. A table of `2^(a + b)` entries
   the row coordinates, is the matrix table's extension at the point (`tableA0`, `tableB0`): the
   step `matrixValues`' two halves take.
 
-Not here yet: `matrixValues p` rewritten to its pair's projections (unfolding its `let (left,
-right) := blake3RowValues …` lets the kernel reduce the match, which evaluates `blake3RowValues`
-and runs out of recursion depth; a kernel-safe unfolding is still to be found), the batched claim's
-identity over all children (the cube sum of the batched polynomial is the claims' true values'
-combination), the matrix batch's doom spec and its random-permutation accounting, the rest of
-`BatchingMatrixSound`.
+The rest of `BatchingMatrixSound` builds on this: `matrixValues` as the tables' extensions, the
+batched identity over all children and the polynomial's degree (`MatrixPoly.lean`), the matrix
+batch's doom spec (`MatrixRomSpec.lean`), and its random-oracle and random-permutation accounting
+(`MatrixRom.lean`, `MatrixRpm.lean`).
 -/
 
 namespace LeanVM.Guest.Batch.Lin

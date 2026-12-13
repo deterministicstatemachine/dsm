@@ -57,10 +57,9 @@ coordinates, the rows' then the columns' (`matrix_values`, `crates/verifier/src/
 circuit walked forward on `eq` at the columns' coordinates (`blake3RowValues`, `A0 w` and `B0 w`),
 each read at the rows' coordinates. -/
 def matrixValues (point : List E) : E × E :=
-  let (left, right) :=
-    blake3RowValues (eqKernel (point.drop blake3R1csLogSize)).toArray
-  (multilinearEval left.toList (point.take blake3R1csLogSize),
-    multilinearEval right.toList (point.take blake3R1csLogSize))
+  let values := blake3RowValues (eqKernel (point.drop blake3R1csLogSize)).toArray
+  (multilinearEval values.1.toList (point.take blake3R1csLogSize),
+    multilinearEval values.2.toList (point.take blake3R1csLogSize))
 
 /-- Research build: **a deferred matrix claim holds**: its point has `2 · blake3R1csLogSize`
 coordinates and its two values are `A0`'s and `B0`'s there, the values the Rust recomputes from the
