@@ -79,10 +79,6 @@ pub(crate) struct ProverData {
 }
 
 impl ProverData {
-    fn row(&self, q: usize) -> &[F64] {
-        &self.codeword[q * self.row_words..][..self.row_words]
-    }
-
     fn block_len(&self) -> usize {
         self.codeword.len() / self.row_words
     }
@@ -93,7 +89,7 @@ impl ProverData {
 
     /// The Merkle paths of the rows at `queries`.
     fn open(&self, queries: &[usize]) -> Vec<MerklePath> {
-        self.tree.open(queries, self.leaf_words, &self.hasher, |q| self.row(q))
+        self.tree.open(queries, &self.codeword, self.row_words, self.leaf_words, &self.hasher)
     }
 }
 
@@ -456,7 +452,7 @@ mod tests {
             for q in (0..20).map(|_| rng.next_u64() as usize % oracle.block_len()) {
                 let x = F64(q as u64);
                 // The row's lanes, lane 0 first, two words each, folded pairwise round by round.
-                let lanes = oracle.row(q).as_chunks::<2>().0.iter();
+                let lanes = oracle.codeword[q * oracle.row_words..][..oracle.row_words].as_chunks::<2>().0.iter();
                 let mut vals: Vec<F128> = lanes.map(|&[lo, hi]| F128::new(lo.0, hi.0)).collect();
                 for ch in &rounds {
                     let pairs = vals.as_chunks::<2>().0.iter();
