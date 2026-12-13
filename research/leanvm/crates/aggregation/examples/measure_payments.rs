@@ -182,15 +182,19 @@ fn timed(what: &str, make: impl FnOnce() -> Made) -> Node {
 /// smallest powers of two holding the run's rows and memory (an estimate of the announced sizes).
 fn commit_split(stats: &lean_vm_core::cpu::Stats) {
     let lg = |n: usize| n.max(1).next_power_of_two().trailing_zeros() as usize;
-    let mut words = vec![0usize; 2 + stats.table_heights.len()];
+    let mut words = vec![0usize; 4 + stats.table_heights.len()];
     let mut cols = vec![0usize; words.len()];
     let mut values = vec![0usize, lg(stats.memory_used)];
     values.extend(stats.table_heights.iter().map(|&h| lg(h)));
+    // The BLAKE3 table's two committed pieces, sized as the verifier sizes them.
+    let blake3 = verifier::layout::OP_BLAKE3;
+    let height = lg(stats.table_heights[blake3]).max(verifier::layout::TABLE_LOG_FLOORS[blake3]);
+    values.extend(verifier::layout::blake3_pieces(stats.table_heights[blake3] as u64, height));
     for (src, adj) in lean_vm_core::cpu::col_kappa_sources(20).into_iter().flatten() {
         words[src] += 1 << (values[src] + adj);
         cols[src] += 1;
     }
-    let names = ["const", "memory"].into_iter().chain(lean_vm_core::cpu::Stats::TABLES);
+    let names = ["const", "memory"].into_iter().chain(lean_vm_core::cpu::Stats::TABLES).chain(["blake3-first", "blake3-second"]);
     let parts: Vec<String> =
         names.zip(words.iter().zip(&cols)).map(|(n, (w, c))| format!("{n}:{c}x2^{}={w}", w.max(&1).ilog2() - c.max(&1).ilog2())).collect();
     println!("  commit est {} = {}", words.iter().sum::<usize>(), parts.join(" "));

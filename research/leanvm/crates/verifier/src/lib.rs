@@ -50,7 +50,7 @@ use field::{ZERO, powers};
 use hash::{ROUNDS, STATE_LANES};
 use keccak::{KeccakShape, verify_keccak};
 use layout::{
-    BLAKE3_R1CS_LOG_SIZE, GLOBAL_COLUMN_BASES, KECCAK_OUT, MEMORY_0, MEMORY_1, N_TABLES, OP_KECCAK, QFLOCK,
+    BLAKE3_R1CS_LOG_SIZE, GLOBAL_COLUMN_BASES, KECCAK_OUT, MEMORY_0, MEMORY_1, N_TABLES, OP_BLAKE3, OP_KECCAK, QFLOCK,
     QFLOCK_SLOT_BITS, QKECCAK, build_layout,
 };
 use multilinear::{dot, eq_eval, multilinear_eval};
@@ -333,7 +333,7 @@ fn walk(bytecode: &Bytecode, public_input: &[u8; 32], proof: &Proof, checked: bo
     // evaluates itself, so the prover sends nothing. A line: numerator one, no grind.
     let public_challenge = transcript.sample();
     let (first, second) = public_input.halves();
-    let mut public_point = vec![ZERO; layout.placements[MEMORY_0].expect("memory is committed").variables];
+    let mut public_point = vec![ZERO; layout.log_memory];
     public_point[0] = public_challenge;
     let public_pairs = [(first.c0, second.c0), (first.c1, second.c1)];
     for (column, (low, high)) in [MEMORY_0, MEMORY_1].into_iter().zip(public_pairs) {
@@ -367,7 +367,11 @@ fn walk(bytecode: &Bytecode, public_input: &[u8; 32], proof: &Proof, checked: bo
     // at the lincheck's point over q_flock's words in instance-major order (word bits low); q_flock is committed
     // slot-major, so the point's two halves trade places.
     let flock_start = transcript.stream_offset();
-    let flock = flock::verify_flock(BLAKE3_R1CS_LOG_SIZE + layout.flock_log_blocks, &mut transcript)?;
+    let flock = flock::verify_flock(
+        BLAKE3_R1CS_LOG_SIZE + layout.flock_log_blocks,
+        table_rows[OP_BLAKE3],
+        &mut transcript,
+    )?;
     let flock_scalars = flock_start..transcript.stream_offset();
     let flock_point = {
         let point = flock.point();
@@ -379,11 +383,24 @@ fn walk(bytecode: &Bytecode, public_input: &[u8; 32], proof: &Proof, checked: bo
     // Each claim is supported on its region of the stack, so its weight carries the placement's selector; the two
     // lead the batch, taking the first powers.
     let mut stack_claims: Vec<StackClaim> = Vec::new();
-    for region in [QKECCAK, QFLOCK] {
-        let placement = layout.placements[region].expect("the region is committed");
+    // A region in pieces is its instances from the piece's base on, every slot of them: within a piece the slot's
+    // coordinates follow the instance's low ones, and the instance's high ones are the base's bits.
+    for (region, slot_bits) in [(QKECCAK, layout.keccak.slot_bits()), (QFLOCK, QFLOCK_SLOT_BITS)] {
+        let pieces = layout.pieces[region].clone();
         let (target, weight) = rings.next().expect("a ring claim per region");
+        let instance_bits = pieces[0].placement.variables - slot_bits + pieces.len() - 1;
         stack_claims.push((
-            Box::new(move |x| placement.eq_above(x) * weight(&x[..placement.variables])),
+            Box::new(move |x| {
+                E::sum(pieces.iter().map(|piece| {
+                    let low = piece.placement.variables - slot_bits;
+                    let above = (low..instance_bits).map(|bit| E::new(piece.base >> bit & 1, 0));
+                    let point: Vec<E> = (x[..low].iter().copied())
+                        .chain(above)
+                        .chain(x[low..low + slot_bits].iter().copied())
+                        .collect();
+                    piece.placement.eq_above(x) * weight(&point)
+                }))
+            }),
             target,
         ));
     }

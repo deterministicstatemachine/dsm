@@ -317,7 +317,7 @@ pub(super) fn initial_basis(
     assert!(lane_vars >= LOW_VARS, "a lane block holds at least one block");
     let factors: Vec<Vec<Factor>> = claims
         .iter()
-        .map(|StackClaim { offset, low_point }| point_factors(low_point, *offset, log_n))
+        .map(|StackClaim { offset, low_point, .. }| point_factors(low_point, *offset, log_n))
         .collect();
     let mut terms = Terms {
         lane_vars,
@@ -362,7 +362,8 @@ pub(super) fn initial_basis(
             x_offset: ring_offset & ((1 << lane_vars) - 1),
             first: claims.len() + DEGREE_E * i,
         });
-        ring_lanes.push(table(&factors[lane_vars..]));
+        // The piece's scale rides the lanes' factor: it is inside the map with it.
+        ring_lanes.push(table(&factors[lane_vars..]).into_iter().map(|s| s * weight.scale).collect::<Vec<_>>());
     }
 
     // `A(l, c) = lambda_c L_c(l)`, and a ring's `A(l, w) = Phi(b_w s(l))`.

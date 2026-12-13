@@ -16,7 +16,8 @@ use fiat_shamir_prover::{FiatShamirState, RATE_SCALARS, grinding_bits};
 use lean_da::{CELLS_PER_ROW, DA_MAX_ROWS, LOG_BLOB_SYMBOLS, LOG_CELL_SYMBOLS, LOG_CODEWORD_SYMBOLS};
 use lean_vm_core::constraints::xi_offsets;
 use lean_vm_core::cpu::{
-    KeccakLane, QKECCAK, block_kappa_sources, col_kappa_sources, keccak_value, layout_of, n_xi_powers, to_scalar,
+    KeccakLane, QKECCAK, block_kappa_sources, col_kappa_sources, keccak_value, layout_of, n_xi_powers, second_piece,
+    to_scalar,
     xi_form_base,
 };
 use lean_vm_core::gkr::{ROUND_GRIND, y_grind};
@@ -560,6 +561,29 @@ fn claim_placeholders(ph: &mut Placeholders, pool: &[ClaimSite], kbc: usize) {
     assert!(stacked <= verifier::MAX_STACKED_CLAIMS, "too many stacked claims");
     ph.set("QKECCAK_COMMITTED_COL", qkeccak);
     ph.set("QFLOCK_COMMITTED_COL", qflock);
+    // The BLAKE3 table's second piece: q_flock's, and each claim's column's, for a claim on a column of the table.
+    // The guest's `padding_weight` reads the second piece's size off three bits of the rows.
+    const _: () = assert!(verifier::layout::BLAKE3_PIECE_STEPS == 2);
+    let second = |column: usize| second_piece(column).map(compact_col);
+    ph.set("BLAKE3_PIECE_SIZES", verifier::layout::BLAKE3_PIECE_STEPS + 1);
+    ph.set("QFLOCK_SECOND_COL", second(verifier::layout::QFLOCK).expect("q_flock has two pieces"));
+    ph.set("NO_SECOND_COL", compact.len());
+    // The guest sizes q_flock's pieces by the pieces' own kappa sources, with the slots' bits.
+    let committed: Vec<(usize, usize)> = col_kappa_sources(kbc).into_iter().flatten().collect();
+    let slots = verifier::layout::QFLOCK_SLOT_BITS;
+    assert_eq!(committed[qflock], (verifier::layout::N_TABLES + 2, slots));
+    assert_eq!(committed[second(verifier::layout::QFLOCK).expect("q_flock has two pieces")], (verifier::layout::N_TABLES + 3, slots));
+    ph.list(
+        "CLAIM_SECOND_COL",
+        pool.iter().map(|site| match *site {
+            ClaimSite::TableColumn { column, .. } => match verifier::layout::qflock_slot(column) {
+                Some(_) => second(verifier::layout::QFLOCK),
+                None => second(column),
+            },
+            _ => None,
+        })
+        .map(|second| second.unwrap_or(compact.len())),
+    );
 }
 
 /// The Keccak reduction's RMFE projection and embedding as straight-line programs, and its iota and linear layer, as

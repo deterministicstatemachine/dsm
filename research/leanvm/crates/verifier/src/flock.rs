@@ -7,7 +7,7 @@
 use crate::blake3::{G_LANES, IV, SIGMA};
 use crate::field::{E, ONE, Scaled, ZERO};
 use crate::layout::{BLAKE3_CONSTANT_COLUMN, BLAKE3_R1CS_LOG_SIZE, FLOCK_K_SKIP, FLOCK_NUM_LINCHECK_ROUNDS, K_BITS};
-use crate::multilinear::{dot, eq_eval, eq_kernel, multilinear_eval};
+use crate::multilinear::{dot, eq_eval, eq_kernel, multilinear_eval, padding_weight};
 use crate::transcript::{Transcript, grinding_bits, sumcheck};
 use crate::{VerifierError, require};
 
@@ -146,13 +146,23 @@ impl FlockClaims {
 }
 
 /// Lincheck at the quirky point (z_skip, chi): its 64 slices s, claims at [`FlockClaims::point`].
-fn verify_flock_lincheck(zc: ZerocheckResult, transcript: &mut Transcript) -> Result<FlockClaims, VerifierError> {
+///
+/// The constant wire is 1 in the first `instances` instances and 0 in the rest, which are padding: its claim is the
+/// extension of `[t < instances]` at the zerocheck's instance coordinates. An instance whose constant wire is 1 is
+/// a compression; one whose constant wire is 0 states nothing, and no row of the table past the announced ones reads
+/// it.
+fn verify_flock_lincheck(
+    zc: ZerocheckResult,
+    instances: u64,
+    transcript: &mut Transcript,
+) -> Result<FlockClaims, VerifierError> {
     // Batches the two matrix identities, the c claim and the constant-position claim: four terms, degree 3 in alpha.
     transcript.grind_check(grinding_bits(3))?;
     let alpha = transcript.sample();
 
     // The 8 rounds that bind the high column coordinates, leaving 64 unfolded.
-    let claim = zc.v_a + alpha * zc.v_b + alpha.pow(2) * zc.v_c + alpha.pow(3);
+    let live = ONE + padding_weight(&zc.chi[FLOCK_NUM_LINCHECK_ROUNDS..], instances);
+    let claim = zc.v_a + alpha * zc.v_b + alpha.pow(2) * zc.v_c + alpha.pow(3) * live;
     let (round_challenges, r_lc) = sumcheck(transcript, claim, 3, &[None; FLOCK_NUM_LINCHECK_ROUNDS])?;
 
     // The residual, then the terminal identity: pin term and c term included.
@@ -446,9 +456,11 @@ pub fn blake3_row_values(column_weights: &[E]) -> (Vec<E>, Vec<E>) {
 
 /// The reduction in protocol order: zerocheck, then lincheck. What it leaves is the
 /// point and the 64 claims s\[i\] = z(i, point), i < 64, for ring switching to bind.
-pub fn verify_flock(log_n: usize, transcript: &mut Transcript) -> Result<FlockClaims, VerifierError> {
+///
+/// `instances` of the `2^(log_n - 14)` are compressions, the first ones; the rest are padding, all zero.
+pub fn verify_flock(log_n: usize, instances: u64, transcript: &mut Transcript) -> Result<FlockClaims, VerifierError> {
     let zc = verify_flock_zerocheck(log_n, transcript)?;
-    verify_flock_lincheck(zc, transcript)
+    verify_flock_lincheck(zc, instances, transcript)
 }
 
 #[cfg(test)]

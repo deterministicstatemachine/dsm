@@ -283,7 +283,7 @@ pub fn shift_source(q: usize, k: usize) -> usize {
 }
 
 /// Where the witness's last run of equal blocks begins, for the zerocheck to sum that run from one block: a hash
-/// witness is padded to a power of two with its padding instance, repeated. `usize::MAX` if the last block is not
+/// witness is padded to a power of two with zero blocks. `usize::MAX` if the last block is not
 /// repeated. `A·z` and `B·z` of equal blocks are equal, so `z` decides.
 fn repeated_tail(z_packed: &[u64]) -> usize {
     let words = K / 64;
@@ -356,12 +356,6 @@ pub fn pinned_compression(m: [u32; 16]) -> Compression {
     (param_iv(), m, PINNED_T, PINNED_F0, PINNED_F1, [0; 24])
 }
 
-/// The padding instance: `blake3(0^64)`. Fills unused trailing slots so every
-/// batched block is a valid instance with constant wire 1, as the lincheck
-/// const-wire pin requires.
-pub fn padding_block() -> Compression {
-    pinned_compression([0u32; 16])
-}
 
 /// Minimum `n_blocks_log` needed to prove `n_blocks` compressions.
 pub fn min_n_blocks_log(n_blocks: usize) -> usize {
@@ -874,10 +868,9 @@ pub fn generate_witness_with_ab_packed_and_lincheck(
     blocks: &[Compression],
     n_blocks_log: usize,
 ) -> (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u8>) {
-    let padding = padding_block();
     drive_witness_packed_and_lincheck(
         blocks,
-        Some(&padding),
+        None,
         n_blocks_log,
         K_LOG,
         |&(ref h, ref m, t, f0, f1, ref xyw), z, a, b| {
@@ -889,10 +882,9 @@ pub fn generate_witness_with_ab_packed_and_lincheck(
 /// [`generate_witness_with_ab_packed_and_lincheck`] without the lincheck stripe, which
 /// [`Blake2sSetup::prove_reduction_owned`] builds from `z` when the lincheck's turn comes.
 pub fn generate_witness_with_ab_packed(blocks: &[Compression], n_blocks_log: usize) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
-    let padding = padding_block();
     let (z, a, b, _) = crate::witness::drive_witness_packed(
         blocks,
-        Some(&padding),
+        None,
         n_blocks_log,
         K_LOG,
         crate::witness::Tables::Zab,
@@ -904,10 +896,9 @@ pub fn generate_witness_with_ab_packed(blocks: &[Compression], n_blocks_log: usi
 /// The packed `z` alone, as [`generate_witness_with_ab_packed_and_lincheck`] builds it: what a commitment to the
 /// witness reads.
 pub fn generate_witness_packed(blocks: &[Compression], n_blocks_log: usize) -> Vec<u64> {
-    let padding = padding_block();
     crate::witness::drive_witness_packed(
         blocks,
-        Some(&padding),
+        None,
         n_blocks_log,
         K_LOG,
         crate::witness::Tables::Z,
@@ -988,6 +979,8 @@ pub fn ring_switch_open(n_blocks: usize, offset: usize, reduced: &SliceClaim) ->
     RingSwitchOpen {
         offset,
         points: vec![reduced.suffix_point.clone()],
+        scale: F128::ONE,
+        term: false,
     }
 }
 
@@ -1384,16 +1377,21 @@ mod tests {
         }
     }
 
-    /// The all-zero witness must not satisfy the system: the constant-wire pin
-    /// is what rules it out, and it is the reason padding slots carry a real
-    /// compression.
+    /// The all-zero block satisfies the homogeneous rows, and is what a padding slot holds: the constant-wire pin
+    /// tells the two kinds of slot apart, 1 in a compression's block and 0 in a padding slot's, so the verifier's
+    /// claim on the constant column is the extension of `[slot < compressions]`.
     #[test]
-    fn const_pin_all_zero_rejected() {
+    fn the_constant_wire_marks_the_compressions() {
         use crate::lincheck::LincheckCircuit;
         assert_eq!(WalkLincheckCircuit.const_pin_col(), Z_CONST_POS);
         let z_zero = vec![false; K << 3];
         assert!(satisfies(&z_zero, 3), "homogeneous rows accept zero without the pin");
-        let z = generate_witness(&[padding_block()], 3);
-        assert!(z[Z_CONST_POS], "the pinned constant wire must be 1 in every block");
+        let blocks = [pinned_compression([0u32; 16]), pinned_compression([7u32; 16]), pinned_compression([9u32; 16])];
+        let z = generate_witness(&blocks, 3);
+        for slot in 0..8 {
+            assert_eq!(z[slot * K + Z_CONST_POS], slot < blocks.len(), "slot {slot}'s constant wire");
+            assert!(slot < blocks.len() || z[slot * K..(slot + 1) * K].iter().all(|bit| !bit), "a padding slot is zero");
+        }
+        assert!(satisfies(&z, 3));
     }
 }

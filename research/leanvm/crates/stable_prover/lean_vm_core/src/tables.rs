@@ -977,12 +977,9 @@ impl Table for Blake3Table {
     fn count_columns(&self) -> Range<usize> {
         blake3t::R0..blake3t::RBC + 1
     }
-    /// Zeros, but for the value limbs: they are `q_flock`'s words, so a padding row holds Flock's padding instance.
+    /// Zeros, the value limbs too: they are `q_flock`'s words, and Flock's padding instances are zero.
     fn padding(&self) -> Vec<F64> {
-        use verifier::layout::{BLAKE3_COLUMNS, blake3_padding_word, blake3_slot};
-        (0..blake3t::N)
-            .map(|local| F64(blake3_slot(BLAKE3_COLUMNS[local]).map_or(0, blake3_padding_word)))
-            .collect()
+        vec![F64::ZERO; blake3t::N]
     }
     fn flushes(&self, f: &mut FlushBuilder) {
         use blake3t::*;

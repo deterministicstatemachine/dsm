@@ -224,6 +224,19 @@ struct Formula<'a> {
     terms: Vec<(Term, F128x8)>,
     /// The bytecode, for a block that reads it.
     public: Option<BytecodeRows<'a>>,
+    /// Research build ([`forged_padding`]): the padding rows' leaves are what the verifier's totals imply of the
+    /// rows' own columns, not the identity: this plus the row's terms, `1 + fingerprint(row) + fingerprint(padding
+    /// row)`.
+    forged: Option<F128>,
+}
+
+/// Research build: whether `block`'s padding rows are forged, as [`crate::cpu::prove_padding_compressions`]'s
+/// prover forges the `BLAKE3` table's. The verifier takes a padding row's leaf for `1`, and takes the table's form
+/// over every row, less the padding rows' share at the padding row's tuple: so a padding row that holds another
+/// tuple leaves the bus balanced with the leaf `1 + fingerprint(row) + fingerprint(padding row)`, which this prover
+/// writes. With the bus passed, what refuses the run is the check on what the rows hold: Flock's.
+fn forged_padding(block: &Block) -> bool {
+    block.owner == Some(verifier::layout::OP_BLAKE3) && crate::cpu::padding_compressions()
 }
 
 impl<'a> Formula<'a> {
@@ -241,6 +254,12 @@ impl<'a> Formula<'a> {
             constant,
             terms: terms.into_iter().map(|(t, w)| (t, F128x8::splat(w))).collect(),
             public: reads.then_some(public),
+            forged: forged_padding(block).then(|| {
+                assert!(!reads, "a forged block reads columns alone");
+                // Both fingerprints' constants, and the padding row's tuple.
+                let padding = block.padding.iter().zip(alpha).fold(beta, |sum, (&v, &w)| sum + w.mul_base(v));
+                F128::ONE + constant + padding
+            }),
         }
     }
 
@@ -271,6 +290,9 @@ impl<'a> Formula<'a> {
     /// The leaves of rows `z..z + 8`, each a sum of products reduced once.
     #[inline(always)]
     fn leaves(&self, cols: &[&[F64]], z: usize) -> [F128; 8] {
+        if let Some(forged) = self.forged {
+            return self.forged_leaves(cols, z, forged);
+        }
         if z >= self.rows {
             return [F128::ONE; 8];
         }
@@ -288,6 +310,27 @@ impl<'a> Formula<'a> {
         });
         let mut leaves = (sum.reduce() + F128x8::splat(self.constant)).to_array();
         leaves[n.min(8)..].fill(F128::ONE);
+        leaves
+    }
+}
+
+impl Formula<'_> {
+    /// Research build: [`Formula::leaves`] of a block whose padding rows are forged ([`forged_padding`]): a row past
+    /// the block's `rows` holds `forged` plus its own terms, where the honest leaf is `1`.
+    fn forged_leaves(&self, cols: &[&[F64]], z: usize, forged: F128) -> [F128; 8] {
+        let n = self.size - z;
+        let load = |values: &[F64]| crate::load_k(values, z, n);
+        let sum = self.terms.iter().fold(Acc8::ZERO, |acc, (term, w)| {
+            acc + w.mul_base_unreduced(match *term {
+                Term::Col(i) => load(cols[i]),
+                Term::Prod(i, j) => load(cols[i]) * load(cols[j]),
+                Term::Index | Term::Public(_) => unreachable!("a forged block reads columns alone"),
+            })
+        });
+        let mut leaves = sum.reduce().to_array();
+        for (i, leaf) in leaves.iter_mut().enumerate() {
+            *leaf += if z + i < self.rows { self.constant } else { forged };
+        }
         leaves
     }
 }
@@ -336,7 +379,8 @@ fn build_leaves(tree: &Tree, cols: &[&[F64]], public: BytecodeRows<'_>) -> Vec<F
 /// The leaves of a tree's padding rows, which hold the identity, as sorted runs.
 fn padding_runs(tree: &Tree) -> Ones {
     let mut runs: Ones = (tree.blocks.iter().zip(&tree.layout.offsets))
-        .filter(|(block, _)| block.rows < 1 << block.kappa)
+        // Research build: a forged block's padding rows do not hold the identity.
+        .filter(|(block, _)| block.rows < 1 << block.kappa && !forged_padding(block))
         .map(|(block, &offset)| offset + block.rows..offset + (1 << block.kappa))
         .collect();
     runs.sort_unstable_by_key(|run| run.start);

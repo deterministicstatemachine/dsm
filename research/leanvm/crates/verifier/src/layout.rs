@@ -1,6 +1,5 @@
 //! The instruction tables, their bus flushes, and where every committed column sits in the stack.
 
-use crate::blake3;
 use crate::bytecode::Bytecode;
 use crate::field::{E, GEN, ONE, ZERO};
 use crate::hash::{STATE_LANES, keccak_f};
@@ -66,7 +65,7 @@ pub struct BusBlock {
 /// transcript. Its length is fixed and Keccak's padding binds the preimage's, so the bytecode that
 /// follows needs no length field of its own. Nothing derives it from the constants below: any change
 /// to the constraint system bumps it by hand. Mirrored in `formal/Statement/LeanVmVerifier.lean`.
-pub const TAG: &[u8] = b"leanvm-b3"; // this research build: the BLAKE3 table and Flock
+pub const TAG: &[u8] = b"leanvm-b4"; // this research build: the BLAKE3 table in two pieces, and Flock
 
 // The columns no instruction table owns. They come first in the global column numbering, the tables after.
 pub const NUM_GLOBAL_COLUMNS: usize = 6;
@@ -113,8 +112,9 @@ pub struct Layout<'a> {
     pub push: Vec<BusBlock>,
     pub pull: Vec<BusBlock>,
     pub count: Vec<BusBlock>,
-    /// Where each column sits, `None` for a column nothing commits: the `KECCAK` output lanes.
-    pub placements: Vec<Option<Placement>>,
+    /// Where each column sits, a piece at a time: one, but the two of a `BLAKE3` column and of q_flock
+    /// ([`blake3_pieces`]), and none for a column nothing commits, the `KECCAK` output lanes.
+    pub pieces: Vec<Vec<Piece>>,
     pub stack_log: usize,
     pub table_log_heights: Vec<usize>,
     pub keccak: KeccakShape,
@@ -200,6 +200,30 @@ impl Flushes {
     fn memory_cols(&mut self, address: Form, count: usize, columns: &[usize]) {
         let values = std::array::from_fn(|limb| columns.get(limb).map_or(constant(ZERO), |&column| col(column, 0)));
         self.memory(address, count, &values);
+    }
+}
+
+/// A committed piece of a column: `2^placement.variables` of its rows, from row `base` on (a multiple of the piece's
+/// size), as a block of the stack. A column's rows outside its pieces are not committed: they are zero. q_flock's
+/// own pieces are the exception in what `base` counts: each holds its instances' words slot-major, so `base` is the
+/// instance it starts at while `placement.variables` counts words. [`Piece::above`] is not for them: the
+/// ring-switched claim weighs q_flock's pieces itself (`walk`, `lib.rs`).
+#[derive(Clone, Copy)]
+pub struct Piece {
+    pub placement: Placement,
+    pub base: u64,
+}
+
+impl Piece {
+    /// The weight of the piece in the column's multilinear extension at `point`: eq of the coordinates above the
+    /// piece's own against where it starts. The extension is the sum over the pieces of this times the piece's own
+    /// extension at the point's low coordinates, the rows outside every piece being zero.
+    pub fn above(&self, point: &[E]) -> E {
+        let variables = self.placement.variables;
+        let bits: Vec<E> = (0..point.len() - variables)
+            .map(|bit| E::new(self.base >> (variables + bit) & 1, 0))
+            .collect();
+        crate::multilinear::eq_eval(&bits, &point[variables..])
     }
 }
 
@@ -450,17 +474,38 @@ pub const BLAKE3_SLOTS: [(&str, usize); 30] = [
     ("y1_lo", 187), ("y1_hi", 188), ("w0_lo", 189), ("w0_hi", 190), ("w1_lo", 191), ("w1_hi", 192),
 ];
 
-/// The word of Flock's padding instance, `blake3(0^64)` as one block, at `slot`: the IV, the digest, a zero message,
-/// the metadata (chunk 0; 64 bytes and the one-block flags), zero X, Y, W.
-pub fn blake3_padding_word(slot: usize) -> u64 {
-    let (counter, len, flags) = blake3::ONE_BLOCK;
-    let digest = blake3::compress(&blake3::IV, &[0; 16], counter, len, flags);
-    match slot {
-        0..4 => blake3::limb(blake3::IV[2 * slot], blake3::IV[2 * slot + 1]),
-        4..8 => blake3::limb(digest[2 * (slot - 4)], digest[2 * (slot - 4) + 1]),
-        18 => counter,
-        19 => blake3::limb(len, flags),
-        _ => 0,
+/// The `BLAKE3` table is committed in two pieces, and so is q_flock: the table's first half, then that size halved
+/// up to this many times, as the rows past the first half allow.
+pub const BLAKE3_PIECE_STEPS: usize = 2;
+
+/// The log sizes of the `BLAKE3` table's two committed pieces, a function of its announced rows and so of the
+/// transcript: `2^(height - 1)` rows from row 0, then `2^(height - 1 - j)` rows from row `2^(height - 1)`. `j` is
+/// read off the rows' bits under bit `height - 1`, one halving for each clear bit from the top, up to
+/// [`BLAKE3_PIECE_STEPS`]: with `j` of them clear the rows past the first piece are under `2^(height - 1 - j)`. A
+/// table of `2^height` rows, or one whose rows end in its first half (a table at its floor), has `j = 0` or the most.
+/// The rows past the second piece are padding rows, which are zero, and are not committed.
+pub fn blake3_pieces(rows: u64, height: usize) -> [usize; 2] {
+    let first = height - 1;
+    assert!(first >= BLAKE3_PIECE_STEPS && rows <= 1 << height, "a table holds its rows");
+    let bit = |k: usize| rows >> k & 1 == 1;
+    let steps = if rows == 1 << height {
+        0
+    } else if !bit(first) {
+        BLAKE3_PIECE_STEPS
+    } else {
+        (0..BLAKE3_PIECE_STEPS).take_while(|&k| !bit(first - 1 - k)).count()
+    };
+    [first, first - steps]
+}
+
+/// The block of the stack holding the second piece of q_flock or of a `BLAKE3` column, numbered after the
+/// `columns` columns: q_flock's, then one per column of the table.
+pub fn second_piece(column: usize, columns: usize) -> Option<usize> {
+    let base = GLOBAL_COLUMN_BASES[OP_BLAKE3];
+    match column {
+        QFLOCK => Some(columns),
+        _ if (base..base + BLAKE3_COLUMNS.len()).contains(&column) => Some(columns + 1 + column - base),
+        _ => None,
     }
 }
 
@@ -549,13 +594,8 @@ pub fn tables() -> Vec<Table> {
     };
     let named = |columns: &[&str]| columns.iter().map(|name| name.to_string()).collect();
     let mut keccak = table(OP_KECCAK, keccak_columns(), flushes_keccak(), |_| vec![]);
-    // A padding row is zero, but for BLAKE3's value limbs: they are q_flock's words, so they hold its padding instance.
-    let mut blake3 = table(OP_BLAKE3, named(BLAKE3_COLUMNS), flushes_blake3(), |_| vec![]);
-    for (local, value) in blake3.padding.iter_mut().enumerate() {
-        if let Some(slot) = blake3_slot(BLAKE3_COLUMNS[local]) {
-            *value = E::new(blake3_padding_word(slot), 0);
-        }
-    }
+    // A padding row is zero, BLAKE3's value limbs too: they are q_flock's words, whose padding instances are zero.
+    let blake3 = table(OP_BLAKE3, named(BLAKE3_COLUMNS), flushes_blake3(), |_| vec![]);
     // A padding row is zero, but for KECCAK's output lanes: a padding row permutes zeros.
     let mut output = [0; STATE_LANES];
     keccak_f(&mut output);
@@ -592,8 +632,9 @@ pub const GLOBAL_COLUMN_BASES: [usize; N_TABLES] = {
     bases
 };
 
-/// Each table's least log height: 0, but the Keccak reduction's block of steps for KECCAK.
-pub const TABLE_LOG_FLOORS: [usize; N_TABLES] = [0, 0, 0, 0, 0, KECCAK_MIN_STEPS_LOG, 0];
+/// Each table's least log height: 0, but the Keccak reduction's block of steps for KECCAK, and what BLAKE3's
+/// smallest second piece takes.
+pub const TABLE_LOG_FLOORS: [usize; N_TABLES] = [0, 0, 0, 0, 0, KECCAK_MIN_STEPS_LOG, BLAKE3_PIECE_STEPS + 1];
 
 fn keccak_shape(table_log_heights: &[usize]) -> KeccakShape {
     KeccakShape {
@@ -602,8 +643,15 @@ fn keccak_shape(table_log_heights: &[usize]) -> KeccakShape {
     }
 }
 
-/// Every column's log size, in global order: the framework's, q_keccak's, q_flock's, then each table's block.
-fn column_kappas(tables: &[Table], log_memory: usize, log_bytecode: usize, table_log_heights: &[usize]) -> Vec<usize> {
+/// Every column's log size, in global order: the framework's, q_keccak's, q_flock's, then each table's block. Then
+/// the second pieces' ([`second_piece`]): q_flock's and a `BLAKE3` column's own entry is its first piece's.
+fn column_kappas(
+    tables: &[Table],
+    log_memory: usize,
+    log_bytecode: usize,
+    table_log_heights: &[usize],
+    blake3: [usize; 2],
+) -> Vec<usize> {
     let keccak = keccak_shape(table_log_heights);
     let mut kappas = vec![
         log_memory,
@@ -611,28 +659,35 @@ fn column_kappas(tables: &[Table], log_memory: usize, log_bytecode: usize, table
         log_memory,
         log_bytecode,
         keccak.log_steps + keccak.slot_bits(),
-        table_log_heights[OP_BLAKE3] + QFLOCK_SLOT_BITS,
+        blake3[0] + QFLOCK_SLOT_BITS,
     ];
     for table in tables {
-        kappas.extend(vec![table_log_heights[table.opcode]; table.width()]);
+        let height = if table.opcode == OP_BLAKE3 { blake3[0] } else { table_log_heights[table.opcode] };
+        kappas.extend(vec![height; table.width()]);
     }
+    kappas.push(blake3[1] + QFLOCK_SLOT_BITS);
+    kappas.extend(vec![blake3[1]; BLAKE3_COLUMNS.len()]);
     kappas
 }
 
 /// The columns with a block of their own in the stack, out of `columns`. A column q_keccak carries gets none: it is
 /// one of its slots, 2^height words, whether an input lane or a KECCAK column riding a spare slot (`qkeccak_slot`). An
 /// output lane is not committed at all, nothing ever opening it.
+/// A second piece ([`second_piece`]) has a block where its column has one.
 fn stacked_blocks(columns: usize) -> Vec<usize> {
     let base = GLOBAL_COLUMN_BASES[OP_KECCAK];
     let outputs = base + KECCAK_OUT..base + KECCAK_OUT + STATE_LANES;
-    (0..columns)
-        .filter(|column| qkeccak_slot(*column).is_none() && qflock_slot(*column).is_none() && !outputs.contains(column))
-        .collect()
+    let stacked = |column: &usize| {
+        qkeccak_slot(*column).is_none() && qflock_slot(*column).is_none() && !outputs.contains(column)
+    };
+    let first: Vec<usize> = (0..columns).filter(stacked).collect();
+    let second: Vec<usize> = first.iter().filter_map(|&column| second_piece(column, columns)).collect();
+    [first, second].concat()
 }
 
 /// The stack of columns of these log sizes: each stacked column's offset, and its log size, floored at the PCS minimum.
 fn stack(kappas: &[usize]) -> (BTreeMap<usize, u64>, usize) {
-    let blocks = stacked_blocks(kappas.len());
+    let blocks = stacked_blocks(kappas.len() - 1 - BLAKE3_COLUMNS.len());
     let block_kappas: Vec<usize> = blocks.iter().map(|&column| kappas[column]).collect();
     let (block_offsets, total_log) = stack_offsets(&block_kappas);
     (
@@ -644,11 +699,13 @@ fn stack(kappas: &[usize]) -> (BTreeMap<usize, u64>, usize) {
 /// The stack of the smallest execution of a bytecode of `2^log_bytecode` instructions: the least memory, every table at
 /// its floor. A recursion guest, whose children are proofs of its own bytecode, need open no smaller one.
 pub fn min_execution_stacked_log(log_bytecode: usize) -> usize {
+    let blake3 = blake3_pieces(0, TABLE_LOG_FLOORS[OP_BLAKE3]);
     stack(&column_kappas(
         &tables(),
         MIN_LOG_MEMORY,
         log_bytecode,
         &TABLE_LOG_FLOORS,
+        blake3,
     ))
     .1
 }
@@ -691,20 +748,41 @@ pub fn build_layout<'a>(
     }
 
     let keccak = keccak_shape(&table_log_heights);
-    let kappas = column_kappas(&tables, log_memory, log_bytecode, &table_log_heights);
+    let blake3 = blake3_pieces(table_rows[OP_BLAKE3], table_log_heights[OP_BLAKE3]);
+    let kappas = column_kappas(&tables, log_memory, log_bytecode, &table_log_heights, blake3);
     let (offsets, stack_log) = stack(&kappas);
-    let placement = |(column, &kappa): (usize, &usize)| {
-        let index = match (qkeccak_slot(column), qflock_slot(column)) {
-            (Some(slot), _) => offsets[&QKECCAK] + ((slot as u64) << kappa),
-            (_, Some(slot)) => offsets[&QFLOCK] + ((slot as u64) << kappa),
-            _ => *offsets.get(&column)?,
-        };
-        Some(Placement {
-            variables: kappa,
-            index,
-        })
+    let columns = kappas.len() - 1 - BLAKE3_COLUMNS.len();
+    // A value limb of BLAKE3 is a slot of q_flock, in each piece.
+    let block = |column: usize| match (qkeccak_slot(column), qflock_slot(column)) {
+        (Some(slot), _) => Some((QKECCAK, slot as u64)),
+        (_, Some(slot)) => Some((QFLOCK, slot as u64)),
+        _ => offsets.contains_key(&column).then_some((column, 0)),
     };
-    let placements = kappas.iter().enumerate().map(placement).collect();
+    let pieces = (0..columns)
+        .map(|column| {
+            let Some((carrier, slot)) = block(column) else {
+                return vec![];
+            };
+            let piece = |at: usize, base: u64| Piece {
+                placement: Placement {
+                    variables: kappas[column],
+                    index: offsets[&at] + (slot << kappas[column]),
+                },
+                base,
+            };
+            match second_piece(carrier, columns) {
+                None => vec![piece(carrier, 0)],
+                Some(second) => {
+                    let variables = kappas[second_piece(column, columns).expect("a BLAKE3 column")];
+                    let placement = Placement {
+                        variables,
+                        index: offsets[&second] + (slot << variables),
+                    };
+                    vec![piece(carrier, 0), Piece { placement, base: 1 << blake3[0] }]
+                }
+            }
+        })
+        .collect();
     Ok(Layout {
         log_memory,
         log_bytecode,
@@ -713,10 +791,39 @@ pub fn build_layout<'a>(
         push,
         pull,
         count,
-        placements,
+        pieces,
         stack_log,
         flock_log_blocks: table_log_heights[OP_BLAKE3],
         table_log_heights,
         keccak,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The two pieces are a function of the announced rows alone: the table's first half, then the least allowed size
+    /// that holds the rows past it, so no two splits fit one row count. They hold every row, at every height and
+    /// every row count of it, and the second piece is no larger than the first.
+    #[test]
+    fn the_pieces_are_the_least_that_hold_the_rows() {
+        for height in TABLE_LOG_FLOORS[OP_BLAKE3]..=12 {
+            let least = if height == TABLE_LOG_FLOORS[OP_BLAKE3] { 0 } else { (1 << (height - 1)) + 1 };
+            for rows in least..=1u64 << height {
+                assert_eq!(log2_ceil(rows).max(TABLE_LOG_FLOORS[OP_BLAKE3]), height);
+                let [first, second] = blake3_pieces(rows, height);
+                assert_eq!(first, height - 1);
+                assert!((first - BLAKE3_PIECE_STEPS..=first).contains(&second));
+                let held = (1u64 << first) + (1 << second);
+                assert!(rows <= held, "{rows} rows in {held}");
+                // The second piece is the least that holds a row more than the rows: a table whose rows fill a
+                // smaller piece exactly keeps the larger.
+                let smaller = (1u64 << first) + (1 << second >> 1);
+                assert!(second == first - BLAKE3_PIECE_STEPS || rows >= smaller, "{rows} rows fit {smaller}");
+                let past = rows.saturating_sub(1 << first);
+                assert!(second == first || past < 1 << second, "{rows} rows fill {held}");
+            }
+        }
+    }
 }

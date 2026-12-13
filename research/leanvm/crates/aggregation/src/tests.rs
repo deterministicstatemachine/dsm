@@ -146,7 +146,7 @@ fn the_first_program_is_the_one_earlier_proofs_were_made_with() {
     assert_eq!(iv, FIRST_PROGRAM_IV);
 }
 
-const FIRST_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";
+const FIRST_PROGRAM_IV: &str = "7a92f6c0f0c6ef30ed4c73cd6d93d3aa6db401714d3ad2052d65a7ea3ab01a9d";
 
 /// The guest builds a leanXMSS address as its type's cell plus `lo`,
 /// `hi · 2^32` and `step · 2^61` in the low lane, and the top layer's flag, which
@@ -275,6 +275,20 @@ fn forged_opening_hints_are_rejected() {
         Box::new(|hints: &mut Hints| hints.entry_mut("merkle_caps", 0)[4] += F128::ONE),
     ];
     for forgery in forgeries {
+        assert_forgery_rejected(forgery, std::slice::from_ref(&child), vec![], vec![], &[]);
+    }
+}
+
+/// The log sizes of the two pieces a child's `BLAKE3` table is committed in ride in as hints, which the guest
+/// certifies against the child's announced rows: this child has none, so its pieces are of `2^2` rows and `2^0`,
+/// and any other size for either fails the guest's run.
+#[test]
+fn forged_blake3_piece_hints_are_rejected() {
+    let child = prove(&[], &get_signers::<StableProver>(SMALL_LEAF_SIZE), &[]);
+    assert_eq!(verifier::layout::blake3_pieces(0, verifier::layout::TABLE_LOG_FLOORS[verifier::layout::OP_BLAKE3]), [2, 0]);
+    for (piece, log) in [(0, 1), (0, 3), (1, 1), (1, 2)] {
+        let forgery: Forgery =
+            Box::new(move |hints: &mut Hints| hints.entry_mut("blake3_pieces", 0)[piece] = count(log));
         assert_forgery_rejected(forgery, std::slice::from_ref(&child), vec![], vec![], &[]);
     }
 }

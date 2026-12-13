@@ -349,14 +349,13 @@ mod tests {
                 // The first and the last committed lane, and the whole stack, whose weight reaches past them.
                 let claims: Vec<_> = [(0, lane_vars), (used - lane_block, lane_vars), (0, log_n)]
                     .into_iter()
-                    .map(|(offset, vars)| StackClaim {
-                        offset,
-                        low_point: rng.ext_vec(vars),
-                    })
+                    .map(|(offset, vars)| StackClaim::at(offset, rng.ext_vec(vars)))
                     .collect();
                 let ring = RingSwitchOpen {
                     offset: 0,
                     points: Vec::new(),
+                    scale: F128::ONE,
+                    term: false,
                 };
                 let prove = |msg: &[F64]| {
                     let mut ps = ProverState::from_label(b"whir-test");

@@ -364,6 +364,15 @@ QKECCAK_VARS_CAP = QKECCAK_VARS_CAP_PLACEHOLDER
 POINT_BUF_QFLOCK_RHO = 5
 CLAIM_QFLOCK_SLOT_BITS = CLAIM_QFLOCK_SLOT_BITS_PLACEHOLDER
 QFLOCK_COMMITTED_COL = QFLOCK_COMMITTED_COL_PLACEHOLDER
+# The BLAKE3 table and q_flock are committed in two pieces (verifier::layout::blake3_pieces):
+# the table's first half, then the rows after it that the second piece holds, its size the
+# first's halved under BLAKE3_PIECE_SIZES times. Kappa source N_TABLES + 2 is the first piece's
+# log height, N_TABLES + 3 the second's. QFLOCK_SECOND_COL is q_flock's second piece, and
+# CLAIM_SECOND_COL[j] the second piece of claim j's column, NO_SECOND_COL where it has none.
+BLAKE3_PIECE_SIZES = BLAKE3_PIECE_SIZES_PLACEHOLDER  # the second piece is the first halved 0 .. BLAKE3_PIECE_SIZES - 1 times
+QFLOCK_SECOND_COL = QFLOCK_SECOND_COL_PLACEHOLDER
+CLAIM_SECOND_COL = CLAIM_SECOND_COL_PLACEHOLDER
+NO_SECOND_COL = NO_SECOND_COL_PLACEHOLDER
 QFLOCK_SLOT_LOG = QFLOCK_SLOT_LOG_PLACEHOLDER
 QFLOCK_VARS_CAP = QFLOCK_VARS_CAP_PLACEHOLDER
 
@@ -2301,7 +2310,22 @@ def padding_weight(rows, zeta, tau: Const):
         rest = top + below + const(2 ** (tau - 1) - 1)
     assert low + top * (2 ** tau) == word
     assert top * (low + const(2 ** tau - 1)) == 0
-    return (1 + top) * pad, lead, rest
+    # g^j, j how many times the BLAKE3 table's second piece is its first halved
+    # (verifier::layout::blake3_pieces), from n's bits tau - 1, tau - 2 and tau - 3, the
+    # complements of the advice's: 0 for n = 2^tau or bit tau - 2 set, 1 for bit tau - 3
+    # set under a clear bit tau - 2, else 2, as for a table whose rows end in its first half
+    # (bit tau - 1 clear). top is set only alone, so it adds to the product without meeting
+    # it. Only the BLAKE3 table reads it, whose floor is BLAKE3_PIECE_STEPS + 1.
+    if const(tau // 3 == 0):
+        steps = GEN ** 2
+    else:
+        n1 = 1 + bits[tau - 1]
+        n2 = 1 + bits[tau - 2]
+        n3 = 1 + bits[tau - 3]
+        whole = top + n1 * n2
+        half = n1 * (1 + n2) * n3
+        steps = whole + (1 + whole) * (half * GEN + (1 + half) * GEN ** 2)
+    return (1 + top) * pad, lead, rest, steps
 
 
 def verify_tables(fs0, fs1, fs2, fs3, fs4, cursor, pi_0, pi_1, zeta, g_bus_mu, dims_g, table_rows, g_squares, fp_w, beta, claim_pool, chi, gkr_leaves, tabs, bc_point, stream):
@@ -2388,7 +2412,14 @@ def verify_tables(fs0, fs1, fs2, fs3, fs4, cursor, pi_0, pi_1, zeta, g_bus_mu, d
         tau_g = kb[2 + t]
         assert log(tau_g) < N_COLUMN_LOGS
         rows = table_rows[GEN ** t]
-        pad_weight[t], lead, rest = match(log(tau_g), range(0, N_COLUMN_LOGS), lambda tau: padding_weight(rows, zeta, tau))
+        pad_weight[t], lead, rest, steps_g = match(log(tau_g), range(0, N_COLUMN_LOGS), lambda tau: padding_weight(rows, zeta, tau))
+        if t == TABLE_BLAKE3:
+            # The hinted log heights of the table's two committed pieces: half the table,
+            # then that halved as its rows say.
+            piece_0 = dims_g[GEN ** (N_TABLES + 1)]
+            piece_1 = dims_g[GEN ** (N_TABLES + 2)]
+            assert piece_0 * GEN == tau_g
+            assert piece_1 * steps_g == piece_0
         if FLOORS[t] == 0:
             assert lead == 1
             assert rest != 0
@@ -3356,7 +3387,7 @@ def flock_lag_nums(z, out, base: Const):
     return
 
 
-def verify_flock(fs0, fs1, fs2, fs3, fs4, cursor, tau_g, chis, rs, slices, tabs):
+def verify_flock(fs0, fs1, fs2, fs3, fs4, cursor, tau_g, rows, chis, rs, slices, tabs):
     # Flock's reduction of the BLAKE3 table's validity, verifier::flock step for step: the
     # zerocheck (a univariate skip round, then m - FLOCK_K_SKIP eq-weighted rounds, m =
     # FLOCK_K_LOG + tau, tau the BLAKE3 table's certified log height), then the lincheck.
@@ -3440,9 +3471,14 @@ def verify_flock(fs0, fs1, fs2, fs3, fs4, cursor, tau_g, chis, rs, slices, tabs)
     vc = claim + va * vb
     sp, alpha, cursor = fs_grind_squeeze(sp, rate, 2, cursor, tabs, FLOCK_ALPHA_GRIND_BITS)
     # The lincheck: the two matrix identities, the c claim and the constant-wire pin, batched.
+    # The constant wire is 1 in the first `rows` instances, the table's announced rows, and 0
+    # in the padding instances after them: its claim is the extension of [t < rows] at the
+    # zerocheck's instance coordinates, one less the padding rows' weight there.
     alpha2 = alpha * alpha
     alpha3 = alpha2 * alpha
-    lc = va + alpha * vb + alpha2 * vc + alpha3
+    assert log(tau_g) < N_COLUMN_LOGS
+    pin_pad, pin_lead, pin_rest, pin_steps = match(log(tau_g), range(0, N_COLUMN_LOGS), lambda tau: padding_weight(rows, chis * GEN ** FLOCK_LC_ROUNDS, tau))
+    lc = va + alpha * vb + alpha2 * vc + alpha3 * (1 + pin_pad)
     fs0, fs1, fs2, fs3, fs4, cursor, lc = keccak_plain_rounds(sp[8], sp[9], sp[10], sp[11], sp[12], 0, 0, cursor, lc, rs, tabs, FLOCK_LC_ROUNDS, 0)
     sp = fs_cap(fs0, fs1, fs2, fs3, fs4)
     rate = StackBuf(8)
@@ -3533,14 +3569,82 @@ def ring_switch_weight(z_vals, point1, c_table, qkeccakv_g):
     return rs_weight
 
 
+def ring_shared_rows(z_vals, point1, count_g):
+    # The rows of a ring-switched claim's weight after its first `count` coordinates, which
+    # q_flock's two pieces share: the second piece's own instance coordinates.
+    prod_chains = HeapBuf((count_g * GEN) ** BASE_FIELD_BITS)
+    for k in unroll(0, BASE_FIELD_BITS):
+        prod_chains[GEN ** k] = 1
+    return rs_eq_run(prod_chains, z_vals, point1, count_g)
+
+
+def piece_scale(above, steps: Const):
+    # The weight of a BLAKE3 column's second piece in the column's extension at a point: the eq
+    # of the point's coordinates above the piece, `above` on, against where the piece starts,
+    # the row right after the first piece. The top one, steps up, against 1; the ones under it
+    # against 0.
+    scale = above[GEN ** steps]
+    for i in unroll(0, steps):
+        scale = scale * (1 + above[GEN ** i])
+    return scale
+
+
+def rs_eq_rows_to(row, nxt, zs, ps, n: Const):
+    # rs_eq_rows into rows of the caller's: coordinates 0..n of zs/ps multiply rows 0..64 of
+    # `row` into `nxt`, row k by prod_i (zs_i^(2^k) + ps_i). n is 1..RS_CHUNK.
+    zv = StackBuf(RS_CHUNK * BASE_FIELD_BITS)  # zv[64 i + k] = zs_i^(2^k)
+    a = StackBuf(RS_CHUNK)
+    for i in unroll(0, n):
+        zv[BASE_FIELD_BITS * i] = zs[GEN ** i]
+        a[i] = ps[GEN ** i]
+    for k in unroll(0, BASE_FIELD_BITS):
+        acc = row[GEN ** k]
+        for i in unroll(0, n):
+            acc *= zv[BASE_FIELD_BITS * i + k] + a[i]
+            if const(k != BASE_FIELD_BITS - 1):
+                zv[BASE_FIELD_BITS * i + k + 1] = zv[BASE_FIELD_BITS * i + k] * zv[BASE_FIELD_BITS * i + k]
+        nxt[GEN ** k] = acc
+    return nxt
+
+
+def ring_piece_weights(low, zs, low1, slots1_0, c_table, steps: Const):
+    # q_flock's ring-switched weight on each of its two pieces, from the rows `low` the two
+    # share: the product over the second piece's own instance coordinates. zs are the claim's
+    # coordinates from there on: the steps + 1 instance coordinates above the second piece,
+    # then the slot's. The first piece runs through all but the top of them at the opening
+    # point (low1, 1 + its coordinates there) and takes the top against 0; its slots sit above
+    # its own coordinates (slots1_0). The second piece takes them against where it starts,
+    # the top against 1 and the rest against 0; its slots sit right above its own, at low1.
+    above_0 = HeapBuf(BLAKE3_PIECE_SIZES)  # steps + 1 of them read
+    above_1 = HeapBuf(BLAKE3_PIECE_SIZES)
+    for i in unroll(0, steps):
+        above_0[GEN ** i] = low1[GEN ** i]
+        above_1[GEN ** i] = 1
+    above_0[GEN ** steps] = 1
+    above_1[GEN ** steps] = 0
+    rows_0 = HeapBuf(2 * BASE_FIELD_BITS)
+    rows_1 = HeapBuf(2 * BASE_FIELD_BITS)
+    mid_0 = rs_eq_rows_to(low, rows_0, zs, above_0, steps + 1)
+    mid_1 = rs_eq_rows_to(low, rows_1, zs, above_1, steps + 1)
+    slot_zs = zs * GEN ** (steps + 1)
+    end_0 = rs_eq_rows_to(mid_0, rows_0 * GEN ** BASE_FIELD_BITS, slot_zs, slots1_0, QFLOCK_SLOT_LOG)
+    end_1 = rs_eq_rows_to(mid_1, rows_1 * GEN ** BASE_FIELD_BITS, slot_zs, low1, QFLOCK_SLOT_LOG)
+    weight_0 = 0
+    weight_1 = 0
+    for k in unroll(0, BASE_FIELD_BITS):
+        weight_0 += c_table[GEN ** k] * end_0[GEN ** k]
+        weight_1 += c_table[GEN ** k] * end_1[GEN ** k]
+    return weight_0, weight_1
+
+
 def certify_placement(kappa_base, g_squares):
     # Certify the native order (descending kappa, then ascending column index) group
     # by group: a column group, a run of columns sharing one kappa source, is
     # consecutive in it, so a hinted order of the groups, certified strictly
     # descending in its rank key, places every column. Returns g^(sum 2^kappa) and
     # each column's g^offset.
-    kb = StackBuf(N_TABLES + 2)
-    for i in unroll(0, N_TABLES + 2):
+    kb = StackBuf(N_TABLES + 4)
+    for i in unroll(0, N_TABLES + 4):
         kb[i] = kappa_base[GEN ** i]
     rank_keys = g_squares * GEN ** RANK_KEYS_AT
     group_key = HeapBuf(N_COL_GROUPS)
@@ -3644,8 +3748,6 @@ def check_opening_terminal(g_squares, zeta, chi, rm, g_bus_mu, g_zc_n, g_log_mem
     eq_prefix_chain(chi_eq_chain, 1, chi, point1, g_zc_n)
     slot_point = point * tau_keccak_g
     slot_point1 = point1 * tau_keccak_g
-    fslot_point = point * tau_flock_g
-    fslot_point1 = point1 * tau_flock_g
     pi_chain = HeapBuf(SIZE_BITS + 1)
     pi_chain[GEN ** 0] = 1
     pi_chain[GEN ** 1] = rm + point1[GEN ** 0]
@@ -3655,9 +3757,26 @@ def check_opening_terminal(g_squares, zeta, chi, rm, g_bus_mu, g_zc_n, g_log_mem
 
     # Every low dimension here is a certified log at a baked kappa source, as
     # certify_placement derives the columns'.
-    kb = StackBuf(N_TABLES + 2)
-    for i in unroll(0, N_TABLES + 2):
+    kb = StackBuf(N_TABLES + 4)
+    for i in unroll(0, N_TABLES + 4):
         kb[i] = kappa_base[GEN ** i]
+    # A BLAKE3 column's claim at chi[..tau] is on its two pieces: each piece's eq at the
+    # claim's low coordinates, times the eq of the coordinates above the piece against where
+    # it starts, the first at row 0 and the second right after it. A value limb is its slot
+    # of q_flock's piece, the slot's coordinates following the piece's own.
+    piece_0_g = kb[N_TABLES + 2]
+    piece_1_g = kb[N_TABLES + 3]
+    assert piece_0_g * GEN == tau_flock_g
+    steps_g = piece_0_g / piece_1_g  # certified in verify_tables: g^0 .. g^BLAKE3_PIECE_STEPS
+    assert log(steps_g) < BLAKE3_PIECE_SIZES
+    chi_top = chi[piece_0_g]
+    piece_eq_0 = (1 + chi_top) * chi_eq_chain[piece_0_g]
+    piece_above = match(log(steps_g), range(0, BLAKE3_PIECE_SIZES), lambda steps: piece_scale(chi * piece_1_g, steps))
+    piece_eq_1 = piece_above * chi_eq_chain[piece_1_g]
+    fslot_point_0 = point * piece_0_g
+    fslot_point1_0 = point1 * piece_0_g
+    fslot_point_1 = point * piece_1_g
+    fslot_point1_1 = point1 * piece_1_g
     sel_eq = selector_tables(point, point1)
     sel_g = g_squares * GEN ** SIZE_BITS  # exponent_tables' constant nibble shares
     selectors = StackBuf(N_COMMITTED_COLS)
@@ -3665,11 +3784,35 @@ def check_opening_terminal(g_squares, zeta, chi, rm, g_bus_mu, g_zc_n, g_log_mem
         offset = col_offsets[GEN ** c]
         kappa_g = kb[COL_KAPPA_SRC[c]] * GEN ** COL_KAPPA_ADJ[c]
         selectors[c] = match(log(kappa_g), range(0, N_COLUMN_LOGS), lambda kappa: column_selector(offset, sel_eq, sel_g, kappa))
+    qflock_0 = piece_eq_0 * selectors[QFLOCK_COMMITTED_COL]
+    qflock_1 = piece_eq_1 * selectors[QFLOCK_SECOND_COL]
 
     inner_sum = inner_total
     lam_pow = lam_cl * lam_cl  # the pool's powers, as verify_sub batched it: after the two ring claims'
     for j in unroll(0, N_CLAIMS):
-        if CLAIM_POINT_BUF[j] != POINT_BUF_KECCAK_OUT:
+        if CLAIM_SECOND_COL[j] != NO_SECOND_COL:
+            # A BLAKE3 column's claim: one power, a term per piece.
+            if CLAIM_POINT_BUF[j] == POINT_BUF_QFLOCK_RHO:
+                for kk in unroll(0, QFLOCK_SLOT_LOG):
+                    k = QFLOCK_SLOT_LOG - 1 - kk
+                    if CLAIM_QFLOCK_SLOT_BITS[QFLOCK_SLOT_LOG * j + k] == 1:
+                        fslot_factor_0 = fslot_point_0[GEN ** k]
+                        fslot_factor_1 = fslot_point_1[GEN ** k]
+                    else:
+                        fslot_factor_0 = fslot_point1_0[GEN ** k]
+                        fslot_factor_1 = fslot_point1_1[GEN ** k]
+                    if kk == 0:
+                        fslot_eq_0 = fslot_factor_0
+                        fslot_eq_1 = fslot_factor_1
+                    else:
+                        fslot_eq_0 *= fslot_factor_0
+                        fslot_eq_1 *= fslot_factor_1
+                pieces = fslot_eq_0 * qflock_0 + fslot_eq_1 * qflock_1
+            else:
+                pieces = piece_eq_0 * selectors[CLAIM_COMMITTED_COL[j]] + piece_eq_1 * selectors[CLAIM_SECOND_COL[j]]
+            inner_sum += lam_pow * pieces
+            lam_pow *= lam_cl
+        elif CLAIM_POINT_BUF[j] != POINT_BUF_KECCAK_OUT:
             col = CLAIM_COMMITTED_COL[j]
             cplen_g = kb[CLAIM_KAPPA_SRC[j]] * GEN ** CLAIM_KAPPA_ADJ[j]
             nlow_adj = CLAIM_KAPPA_ADJ[j]
@@ -3694,20 +3837,6 @@ def check_opening_terminal(g_squares, zeta, chi, rm, g_bus_mu, g_zc_n, g_log_mem
                         slot_eq *= slot_factor
                 low_eq = slot_eq * chi_eq_chain[cplen_g]
                 nlow_adj = CLAIM_KAPPA_ADJ[j] + QKECCAK_SLOT_LOG
-            if CLAIM_POINT_BUF[j] == POINT_BUF_QFLOCK_RHO:
-                fslot_eq = GEN ** 0
-                for kk in unroll(0, QFLOCK_SLOT_LOG):
-                    k = QFLOCK_SLOT_LOG - 1 - kk
-                    if CLAIM_QFLOCK_SLOT_BITS[QFLOCK_SLOT_LOG * j + k] == 1:
-                        fslot_factor = fslot_point[GEN ** k]
-                    else:
-                        fslot_factor = fslot_point1[GEN ** k]
-                    if kk == 0:
-                        fslot_eq = fslot_factor
-                    else:
-                        fslot_eq *= fslot_factor
-                low_eq = fslot_eq * chi_eq_chain[cplen_g]
-                nlow_adj = CLAIM_KAPPA_ADJ[j] + QFLOCK_SLOT_LOG
             # The claim's low dimension is its column's kappa: by construction when
             # the two share a kappa source, else checked.
             if const(CLAIM_KAPPA_SRC[j] != COL_KAPPA_SRC[col]):
@@ -3733,15 +3862,13 @@ def check_opening_terminal(g_squares, zeta, chi, rm, g_bus_mu, g_zc_n, g_log_mem
     eq_prefix_chain(out_eq_chain, 1, z_vals, point1, qkeccakv_g)
     rs_weight = ring_switch_weight(z_vals * GEN ** QKECCAK_VARS_CAP, point1, c_table, qkeccakv_g)
     inner_sum += (rs_weight + lam_out * out_eq_chain[qkeccakv_g]) * selectors[QKECCAK_COMMITTED_COL]
-    # Flock's ring-switched claim on q_flock, over the whole column, at lam_cl^1.
-    qflockv_g = tau_flock_g * GEN ** QFLOCK_SLOT_LOG
-    if const(COL_KAPPA_SRC[QFLOCK_COMMITTED_COL] != TABLE_BLAKE3 + 2):
-        assert qflockv_g == kb[COL_KAPPA_SRC[QFLOCK_COMMITTED_COL]] * GEN ** COL_KAPPA_ADJ[QFLOCK_COMMITTED_COL]
-    else:
-        if const(COL_KAPPA_ADJ[QFLOCK_COMMITTED_COL] != QFLOCK_SLOT_LOG):
-            assert qflockv_g == kb[COL_KAPPA_SRC[QFLOCK_COMMITTED_COL]] * GEN ** COL_KAPPA_ADJ[QFLOCK_COMMITTED_COL]
-    rs_flock = ring_switch_weight(flock_z, point1, c_table, qflockv_g)
-    inner_sum += lam_cl * rs_flock * selectors[QFLOCK_COMMITTED_COL]
+    # Flock's ring-switched claim on q_flock, at lam_cl^1: a term per piece, each the claim's
+    # weight at the piece's own coordinates with the instance coordinates above them fixed to
+    # where the piece starts. The pieces' columns are sized by the pieces' kappa sources, with
+    # the slots' bits (asserted where the constants are made, aggregation::placeholders).
+    rs_low = ring_shared_rows(flock_z, point1, piece_1_g)
+    rs_flock_0, rs_flock_1 = match(log(steps_g), range(0, BLAKE3_PIECE_SIZES), lambda steps: ring_piece_weights(rs_low, flock_z * piece_1_g, point1 * piece_1_g, point1 * piece_0_g, c_table, steps))
+    inner_sum += lam_cl * (rs_flock_0 * selectors[QFLOCK_COMMITTED_COL] + rs_flock_1 * selectors[QFLOCK_SECOND_COL])
     # The OOD sample's claim, after the output word's: eq(z, .) over the stack's m variables.
     ood_chain = HeapBuf(MAX_STACK_LOG + 1)
     eq_prefix_chain(ood_chain, lam_out * lam_cl, ood_z, point1, gmv)
@@ -3801,23 +3928,24 @@ def verify_sub(pi_0, pi_1, seed_0, seed_1, g_squares, defer_out):
     log_inv_rate, cursor = fs_next(rate, (N_TABLES + 1) % 4, cursor)
     rate_sel = g_power_of_word(log_inv_rate) / GEN
     assert log(rate_sel) < LIG_N_RATES
-    dims_g = HeapBuf(N_TABLES + 1)  # [g^log_mem, g^tau_0 .. g^tau_{N_TABLES-1}]
+    dims_g = HeapBuf(N_TABLES + 3)  # [g^log_mem, g^tau_0 .. g^tau_{N_TABLES-1}], then the BLAKE3 table's two pieces' logs
     g_log_mem = g_power_of_word(log_mem_word)
     assert log(g_log_mem) < MAX_LOG_MEM + 1  # native log_mem <= MAX_LOG_MEM
     assert log(g_log_mem / GEN ** MIN_LOG_MEM) < COUNT_BITS  # native MIN_LOG_MEM <= log_mem
     dims_g[GEN ** 0] = g_log_mem
     hint_witness(dims_g[1:1 + N_TABLES], "table_logs")  # certified in verify_tables
+    hint_witness(dims_g[1 + N_TABLES:3 + N_TABLES], "blake3_pieces")  # certified in verify_tables
     # kappa_base maps a kappa source index to its certified log (source 0
     # = const via the baked adj). Each block's kappa then DERIVES from its
     # structural source as a compile-time offset off a certified log: no hint, and
     # nothing left free.
-    kappa_base = HeapBuf(N_TABLES + 2)
-    kb = StackBuf(N_TABLES + 2)  # the same, in the frame
+    kappa_base = HeapBuf(N_TABLES + 4)
+    kb = StackBuf(N_TABLES + 4)  # the same, in the frame
     kb[0] = 1
     kb[1] = g_log_mem
-    for t in unroll(0, N_TABLES):
+    for t in unroll(0, N_TABLES + 2):
         kb[2 + t] = dims_g[GEN ** (t + 1)]
-    for i in unroll(0, N_TABLES + 2):
+    for i in unroll(0, N_TABLES + 4):
         kappa_base[GEN ** i] = kb[i]
     # The ONE bus depth, COMPUTED (not hinted): mu = log2_ceil(Σ_b 2^κ_b) over
     # PUSH's blocks; pull matches by pairing, the count tree is padded to it.
@@ -3891,7 +4019,7 @@ def verify_sub(pi_0, pi_1, seed_0, seed_1, g_squares, defer_out):
     flock_chis = HeapBuf(FLOCK_ROUNDS_CAP)
     flock_rs = HeapBuf(FLOCK_LC_ROUNDS)
     flock_slices = HeapBuf(BASE_FIELD_BITS)
-    fs0, fs1, fs2, fs3, fs4, cursor, flock_zskip, flock_alpha, flock_matrix = verify_flock(fs0, fs1, fs2, fs3, fs4, cursor, tau_flock_g, flock_chis, flock_rs, flock_slices, tabs)
+    fs0, fs1, fs2, fs3, fs4, cursor, flock_zskip, flock_alpha, flock_matrix = verify_flock(fs0, fs1, fs2, fs3, fs4, cursor, tau_flock_g, table_rows[GEN ** TABLE_BLAKE3], flock_chis, flock_rs, flock_slices, tabs)
     # The slices' point over q_flock's words, which are committed slot-major: the instance
     # coordinates (the zerocheck's past the word bits), then the word bits (the lincheck's
     # challenges, reversed).
