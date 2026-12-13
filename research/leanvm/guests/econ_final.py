@@ -265,7 +265,7 @@ def ef_carry(step, sd0, sd1, carry):
     dm = HeapBuf(128)
     km = HeapBuf(128)
     ep = HeapBuf(400)
-    im = HeapBuf(3136)
+    im = HeapBuf(128)
     ip = HeapBuf(32)
     ct = HeapBuf(50)
     ich = HeapBuf(98)
@@ -344,7 +344,7 @@ def ef_carry(step, sd0, sd1, carry):
 
     # ---- the claim's id: I = the entry tag || the claim, 49 chunks. Its own cells are the tag and the claim's
     # bytes before the signature (the head's from its byte 112: I's byte 32 on), zero under the signature, which
-    # runs from I's byte EF_S1_AT - 80 to its end and is read in place (fx_hash1).
+    # runs from I's byte EF_S1_AT - 80 to its end and is read in place (fx_hash1): im holds chunk 0 and chunk 48.
     for k in unroll(0, len(EF_TAG_ENTRY)):
         ip[GEN ** (0 + k)] = EF_TAG_ENTRY[k]
     ef_copy(ip, 26, cm, 0, 6)
@@ -357,7 +357,7 @@ def ef_carry(step, sd0, sd1, carry):
     im[GEN ** ((EF_S1_AT - 80) // 16)] = fx_value(ep, 16 * ((EF_S1_AT - 80) // 16) + 80, (EF_S1_AT - 80) % 16)
     for c in unroll((EF_S1_AT - 80) // 16 + 1, 64):
         im[GEN ** c] = 0
-    for c in unroll(3072, 3136):
+    for c in unroll(64, 128):
         im[GEN ** c] = 0
     fx_hash1(im, ich, ct, EF_S1_AT - 80 + 49856, sb, EF_S1_AT - 80, 3116)
     ia = ef_subtree(ich, 0, 5)
@@ -849,19 +849,20 @@ def fx_inner(sp, ch, ct, a: Const, n: Const):
     return
 
 
-def fx_edge(pc, ch, c: Const, ln: Const, s1, a1: Const, n1: Const, s2, a2: Const, n2: Const):
+def fx_edge(pc, po: Const, ch, c: Const, ln: Const, s1, a1: Const, n1: Const, s2, a2: Const, n2: Const):
     # The chaining value of chunk c of a message of ln bytes (more than one chunk) that is not wholly in one
     # source: each block is the message's own cells pc (zero under a source, and past the message's end) XOR, where
     # a source's bytes lie in the block, the instruction's shifted read of that source's cells (zero around it,
     # fx_srcbuf). At most one source lies in a block: the callers' sources are more than 64 bytes apart. The
     # chunk has min(16, the blocks left) blocks; the message's last block has the bytes left and ends its chunk.
+    # pc holds only the cells of such chunks: the message's cell e is its cell e - po.
     cv = StackBuf(34)
     cv[0] = B3_IV0
     cv[1] = B3_IV1
     for k in unroll(0, (((ln - 1024 * c + 63) // 64) * (1 - ((((ln - 1024 * c + 63) // 64) + 1099511627776 - 17) // 1099511627776)) + 16 * ((((ln - 1024 * c + 63) // 64) + 1099511627776 - 17) // 1099511627776))):
         mc = StackBuf(4)
         for i in unroll(0, 4):
-            mc[i] = pc[GEN ** (64 * c + 4 * k + i)]
+            mc[i] = pc[GEN ** (64 * c + 4 * k + i - po)]
         if const(((64 * (16 * c + k) + 63 + 1099511627776 - a1) // 1099511627776) * (1 - (64 * (16 * c + k) + 1099511627776 - a1 - 16 * n1) // 1099511627776) == 1):
             wc = StackBuf(6)
             for i in unroll(0, 5):
@@ -884,25 +885,27 @@ def fx_edge(pc, ch, c: Const, ln: Const, s1, a1: Const, n1: Const, s2, a2: Const
 def fx_hash1(pc, ch, ct, ln: Const, s1, a1: Const, n1: Const):
     # The chaining values of the chunks of a message of ln bytes (more than one chunk) holding one source: the
     # chunks wholly in it read it in place (fx_inner), the others are the message's own cells and its ends
-    # (fx_edge).
+    # (fx_edge). pc holds the cells of those others only, one after another: the chunks before the source's whole
+    # chunks, then the chunks after them, so the message's cell e past them is pc's cell e - 64 (whole chunks).
     for c in unroll(0, (a1 + 1023) // 1024):
-        fx_edge(pc, ch, c, ln, s1, a1, n1, s1, 549755813888, 0)
+        fx_edge(pc, 0, ch, c, ln, s1, a1, n1, s1, 549755813888, 0)
     fx_inner(s1, ch, ct, a1, n1)
     for c in unroll((a1 + 16 * n1) // 1024, (ln + 1023) // 1024):
-        fx_edge(pc, ch, c, ln, s1, a1, n1, s1, 549755813888, 0)
+        fx_edge(pc, 64 * ((a1 + 16 * n1) // 1024 - (a1 + 1023) // 1024), ch, c, ln, s1, a1, n1, s1, 549755813888, 0)
     return
 
 
 def fx_hash2(pc, ch, ct, ln: Const, s1, a1: Const, n1: Const, s2, a2: Const, n2: Const):
-    # fx_hash1 for a message holding two sources, the second after the first.
+    # fx_hash1 for a message holding two sources, the second after the first: pc holds the chunks before the
+    # first's whole chunks, those between the two's, those after the second's.
     for c in unroll(0, (a1 + 1023) // 1024):
-        fx_edge(pc, ch, c, ln, s1, a1, n1, s2, a2, n2)
+        fx_edge(pc, 0, ch, c, ln, s1, a1, n1, s2, a2, n2)
     fx_inner(s1, ch, ct, a1, n1)
     for c in unroll((a1 + 16 * n1) // 1024, (a2 + 1023) // 1024):
-        fx_edge(pc, ch, c, ln, s1, a1, n1, s2, a2, n2)
+        fx_edge(pc, 64 * ((a1 + 16 * n1) // 1024 - (a1 + 1023) // 1024), ch, c, ln, s1, a1, n1, s2, a2, n2)
     fx_inner(s2, ch, ct, a2, n2)
     for c in unroll((a2 + 16 * n2) // 1024, (ln + 1023) // 1024):
-        fx_edge(pc, ch, c, ln, s1, a1, n1, s2, a2, n2)
+        fx_edge(pc, 64 * ((a1 + 16 * n1) // 1024 - (a1 + 1023) // 1024) + 64 * ((a2 + 16 * n2) // 1024 - (a2 + 1023) // 1024), ch, c, ln, s1, a1, n1, s2, a2, n2)
     return
 
 
@@ -919,7 +922,7 @@ def fx_authority():
     ea = HeapBuf(368)
     eb = HeapBuf(160)
     ec = HeapBuf(128)
-    oc = HeapBuf(6272)
+    oc = HeapBuf(192)
     ch = HeapBuf(196)
     ct = HeapBuf(98)
     kr = HeapBuf(8)
@@ -999,20 +1002,21 @@ def fx_authority():
     oc[GEN ** (AU_SIG1_AT // 16)] = fx_value(ea, 16 * (AU_SIG1_AT // 16), AU_SIG1_AT % 16)
     for i in unroll(AU_SIG1_AT // 16 + 1, 64):
         oc[GEN ** i] = 0
+    # Chunk 49 (the message's cells 3,136 on) is oc's cells 64 on; chunk 97 (cells 6,208 on) its cells 128 on.
     for i in unroll(3136, (AU_SIG1_AT + 49856) // 16):
-        oc[GEN ** i] = 0
-    oc[GEN ** ((AU_SIG1_AT + 49856) // 16)] = fx_valat(eb, AU_SIG1_AT + 49856 - 50208, (AU_SIG1_AT + 49856) % 16, 16 - (AU_SIG1_AT + 49856) % 16)
+        oc[GEN ** (i - 3072)] = 0
+    oc[GEN ** ((AU_SIG1_AT + 49856) // 16 - 3072)] = fx_valat(eb, AU_SIG1_AT + 49856 - 50208, (AU_SIG1_AT + 49856) % 16, 16 - (AU_SIG1_AT + 49856) % 16)
     for i in unroll((AU_SIG1_AT + 49856) // 16 + 1, AU_SIG2_AT // 16):
-        oc[GEN ** i] = ef_cell(eb, 16 * i - 50208)
-    oc[GEN ** (AU_SIG2_AT // 16)] = fx_value(eb, 16 * (AU_SIG2_AT // 16) - 50208, AU_SIG2_AT % 16)
+        oc[GEN ** (i - 3072)] = ef_cell(eb, 16 * i - 50208)
+    oc[GEN ** (AU_SIG2_AT // 16 - 3072)] = fx_value(eb, 16 * (AU_SIG2_AT // 16) - 50208, AU_SIG2_AT % 16)
     for i in unroll(AU_SIG2_AT // 16 + 1, 3200):
-        oc[GEN ** i] = 0
+        oc[GEN ** (i - 3072)] = 0
     for i in unroll(6208, (AU_SIG2_AT + 49856) // 16):
-        oc[GEN ** i] = 0
-    oc[GEN ** ((AU_SIG2_AT + 49856) // 16)] = fx_valat(ec, AU_SIG2_AT + 49856 - 100208, (AU_SIG2_AT + 49856) % 16, 16 - (AU_SIG2_AT + 49856) % 16)
+        oc[GEN ** (i - 6080)] = 0
+    oc[GEN ** ((AU_SIG2_AT + 49856) // 16 - 6080)] = fx_valat(ec, AU_SIG2_AT + 49856 - 100208, (AU_SIG2_AT + 49856) % 16, 16 - (AU_SIG2_AT + 49856) % 16)
     for i in unroll((AU_SIG2_AT + 49856) // 16 + 1, 6271):
-        oc[GEN ** i] = ef_cell(ec, 16 * i - 100208)
-    oc[GEN ** 6271] = 0
+        oc[GEN ** (i - 6080)] = ef_cell(ec, 16 * i - 100208)
+    oc[GEN ** (6271 - 6080)] = 0
     for c in unroll(0, 98):
         ct[GEN ** c] = c
     fx_hash2(oc, ch, ct, 100329, s1, AU_SIG1_AT, 3116, s2, AU_SIG2_AT, 3116)
@@ -1087,9 +1091,9 @@ def fx_successor(t: Const, cr):
     ah = HeapBuf(368)
     at_ = HeapBuf(176)
     al = HeapBuf(16)
-    od = HeapBuf(3140)
-    tp = HeapBuf(3148)
-    ad = HeapBuf(6265)
+    od = HeapBuf(132)
+    tp = HeapBuf(76)
+    ad = HeapBuf(185)
     cm = HeapBuf(324)
     ch = HeapBuf(196)
     ch2 = HeapBuf(100)
@@ -1168,17 +1172,19 @@ def fx_successor(t: Const, cr):
     for c in unroll(0, 98):
         ct[GEN ** c] = c
     # The digest's message: 37 + 50,069 + t bytes, 49 chunks (t 0) or 50. Its own cells: the head's, zero under
-    # the units, the tail's, zero past its end.
+    # the units, the tail's, zero past its end. od holds chunk 0, then the chunks from 48 (the message's cells
+    # 3,072 on are its cells 64 on); the tip's and the evidence's buffers likewise hold only the chunks not wholly
+    # in a source.
     for i in unroll(0, 16):
         od[GEN ** i] = ef_cell(oh, 16 * i)
     for i in unroll(16, 64):
         od[GEN ** i] = 0
     for i in unroll(3072, 3131):
-        od[GEN ** i] = 0
+        od[GEN ** (i - 3008)] = 0
     for i in unroll(0, (((25 + t) // 16) * 16) // 16):
-        od[GEN ** (3131 + i)] = ef_cell(ot, 16 * i)
+        od[GEN ** (3131 + i - 3008)] = ef_cell(ot, 16 * i)
     for i in unroll(3131 + (((25 + t) // 16) * 16) // 16, 4 * ((50106 + t + 63) // 64)):
-        od[GEN ** i] = 0
+        od[GEN ** (i - 3008)] = 0
     fx_hash1(od, ch, ct, 50106 + t, ub, 256, 3115)
     oa = fx_tree(ch, 0, 5)
     ob = fx_tree(ch, 32, 4)
@@ -1201,11 +1207,11 @@ def fx_successor(t: Const, cr):
     tp[GEN ** 21] = fx_value(th, 336, 13)
     for i in unroll(22, 64):
         tp[GEN ** i] = 0
-    tp[GEN ** 3136] = fx_valat(tt, 13, 13, 3)
+    tp[GEN ** 64] = fx_valat(tt, 13, 13, 3)
     for i in unroll(1, (((75 + t) // 16) * 16) // 16):
-        tp[GEN ** (3136 + i)] = ef_cell(tt, 16 * i)
+        tp[GEN ** (64 + i)] = ef_cell(tt, 16 * i)
     for i in unroll(3136 + (((75 + t) // 16) * 16) // 16, 4 * ((50236 + t + 63) // 64)):
-        tp[GEN ** i] = 0
+        tp[GEN ** (i - 3072)] = 0
     fx_hash1(tp, ch2, ct, 50236 + t, ub, 349, 3115)
     ta = fx_tree(ch2, 0, 5)
     tb2 = fx_tree(ch2, 32, 4)
@@ -1221,15 +1227,15 @@ def fx_successor(t: Const, cr):
     ad[GEN ** 22] = fx_value(ah, 352, 12)
     for i in unroll(23, 64):
         ad[GEN ** i] = 0
-    ad[GEN ** 3136] = 0
-    ad[GEN ** 3137] = fx_valat(at_, 12, 12, 4)
+    ad[GEN ** 64] = 0
+    ad[GEN ** 65] = fx_valat(at_, 12, 12, 4)
     for i in unroll(1, (94 + t) // 16):
-        ad[GEN ** (3137 + i)] = ef_cell(at_, 16 * i)
-    ad[GEN ** (3137 + (94 + t) // 16)] = fx_value(at_, 16 * ((94 + t) // 16), (94 + t) % 16)
+        ad[GEN ** (65 + i)] = ef_cell(at_, 16 * i)
+    ad[GEN ** (65 + (94 + t) // 16)] = fx_value(at_, 16 * ((94 + t) // 16), (94 + t) % 16)
     for i in unroll(3138 + (94 + t) // 16, 3200):
-        ad[GEN ** i] = 0
+        ad[GEN ** (i - 3072)] = 0
     for i in unroll(6208, 4 * ((100142 + t + 63) // 64)):
-        ad[GEN ** i] = 0
+        ad[GEN ** (i - 6080)] = 0
     fx_hash2(ad, ch3, ct, 100142 + t, ub, 364, 3115, sb, 50286 + t, 3116)
     aa = fx_tree(ch3, 0, 5)
     ab = fx_tree(ch3, 32, 5)
