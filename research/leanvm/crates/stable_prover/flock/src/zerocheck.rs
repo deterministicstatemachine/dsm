@@ -135,6 +135,31 @@ pub fn prove_packed_padded(
     padding: &PaddingSpec,
     ps: &mut ProverState,
 ) -> ZerocheckClaim {
+    let stage = prove_bit_rounds(a_packed, b_packed, c_packed, m, padding, ps);
+    prove_table_rounds(stage, ps)
+}
+
+/// The zerocheck between its two halves: the rounds read from the packed bits are sent, and the three tables the
+/// rest fold are stored. Nothing after this reads the packed bits, so their owner may free them here.
+pub(crate) struct BitStage {
+    z: F128,
+    r_rest: Vec<F128>,
+    c_running: F128,
+    mlv_chis: Vec<F128>,
+    tables: [Vec<F128>; 3],
+    n_mlv: usize,
+}
+
+/// [`prove_packed_padded`]'s first half: round 1 and the rounds read straight from the packed bits, the last of
+/// which stores the folded tables.
+pub(crate) fn prove_bit_rounds(
+    a_packed: &[u8],
+    b_packed: &[u8],
+    c_packed: &[u8],
+    m: usize,
+    padding: &PaddingSpec,
+    ps: &mut ProverState,
+) -> BitStage {
     let k_skip = K_SKIP;
     assert!(
         m >= k_skip + N_INNER,
@@ -227,10 +252,31 @@ pub fn prove_packed_padded(
     }
     let materialize_level = mlv_chis.len();
     let fold = BitFold::at_level(&lagrange, &mlv_chis);
-    let ((g1, g_inf), [mut a_mlv, mut b_mlv, mut c_mlv]) =
-        bit_round_materialize(bits, &fold, &r_rest[materialize_level + 1..], padding);
+    let ((g1, g_inf), tables) = bit_round_materialize(bits, &fold, &r_rest[materialize_level + 1..], padding);
     c_running = send_round(ps, c_running, r_rest[materialize_level], None, g1, g_inf, &mut mlv_chis);
     drop(span);
+    BitStage {
+        z,
+        r_rest,
+        c_running,
+        mlv_chis,
+        tables,
+        n_mlv,
+    }
+}
+
+/// [`prove_packed_padded`]'s second half: the rounds on the stored tables, and the final claims.
+pub(crate) fn prove_table_rounds(stage: BitStage, ps: &mut ProverState) -> ZerocheckClaim {
+    let BitStage {
+        z,
+        r_rest,
+        mut c_running,
+        mut mlv_chis,
+        tables: [mut a_mlv, mut b_mlv, mut c_mlv],
+        n_mlv,
+    } = stage;
+    // The level the tables were stored at: every challenge bound so far but the last one sent.
+    let materialize_level = mlv_chis.len() - 1;
     let span = tracing::info_span!("Table rounds").entered();
 
     // ---- Remaining rounds, on the stored tables ----

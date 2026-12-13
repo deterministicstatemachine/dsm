@@ -691,6 +691,36 @@ pub fn generate_witness_with_ab_packed_and_lincheck(
     )
 }
 
+/// [`generate_witness_with_ab_packed_and_lincheck`] without the lincheck stripe, which
+/// [`Blake2sSetup::prove_reduction_owned`] builds from `z` when the lincheck's turn comes.
+pub fn generate_witness_with_ab_packed(blocks: &[Compression], n_blocks_log: usize) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
+    let padding = padding_block();
+    let (z, a, b, _) = crate::witness::drive_witness_packed(
+        blocks,
+        Some(&padding),
+        n_blocks_log,
+        K_LOG,
+        crate::witness::Tables::Zab,
+        |&(ref h, ref m, t, f0, f1, ref xyw), z, a, b| build_block_witness_ab_packed_into(h, m, t, f0, f1, xyw, z, a, b),
+    );
+    (z, a, b)
+}
+
+/// The packed `z` alone, as [`generate_witness_with_ab_packed_and_lincheck`] builds it: what a commitment to the
+/// witness reads.
+pub fn generate_witness_packed(blocks: &[Compression], n_blocks_log: usize) -> Vec<u64> {
+    let padding = padding_block();
+    crate::witness::drive_witness_packed(
+        blocks,
+        Some(&padding),
+        n_blocks_log,
+        K_LOG,
+        crate::witness::Tables::Z,
+        |&(ref h, ref m, t, f0, f1, ref xyw), z, a, b| build_block_witness_ab_packed_into(h, m, t, f0, f1, xyw, z, a, b),
+    )
+    .0
+}
+
 // ---------------------------------------------------------------------------
 // Convenience API: Blake2sSetup
 // ---------------------------------------------------------------------------
@@ -822,6 +852,46 @@ impl Blake2sSetup {
     ) -> SliceClaim {
         let stage = self.prove_zerocheck(z_packed, a_packed_words, b_packed_words, ps);
         self.prove_lincheck(stage, z_packed_lincheck, ps)
+    }
+
+    /// [`Self::prove_reduction_precomputed`] on a witness it owns, the same transcript and claim, holding less at
+    /// its peak: `A·z` and `B·z` are freed once the zerocheck has read the packed bits for the last time (its tables
+    /// are stored then, and their rounds follow), and the lincheck stripe is built from `z` only after the
+    /// zerocheck, `z` freed with it.
+    pub fn prove_reduction_owned(
+        &self,
+        z_packed: Vec<u64>,
+        a_packed_words: Vec<u64>,
+        b_packed_words: Vec<u64>,
+        ps: &mut primitives::transcript::ProverState,
+    ) -> SliceClaim {
+        let span = tracing::info_span!("Zerocheck").entered();
+        let packed_len = 1usize << (self.m() - 6);
+        assert_eq!(z_packed.len(), packed_len, "wrong packed witness length");
+        assert_eq!(a_packed_words.len(), packed_len, "wrong packed A·z length");
+        assert_eq!(b_packed_words.len(), packed_len, "wrong packed B·z length");
+        let padding = crate::zerocheck::PaddingSpec {
+            k_log: K_LOG,
+            useful_bits_per_block: USEFUL_BITS,
+        };
+        let bits = crate::zerocheck::prove_bit_rounds(
+            packed_bytes(&a_packed_words),
+            packed_bytes(&b_packed_words),
+            packed_bytes(&z_packed), // C = I, so c == z
+            self.m(),
+            &padding,
+            ps,
+        );
+        drop((a_packed_words, b_packed_words));
+        let zc_claim = crate::zerocheck::prove_table_rounds(bits, ps);
+        let stage = ZerocheckStage {
+            x_ab: x_ab_of(&zc_claim, K_LOG - K_SKIP),
+        };
+        drop(span);
+        let stripe = tracing::info_span!("Lincheck stripe")
+            .in_scope(|| crate::witness::lincheck_stripe(&z_packed, self.n_blocks_log, K_LOG));
+        drop(z_packed);
+        self.prove_lincheck(stage, &stripe, ps)
     }
 
     /// **Flock reduction, first stage (prover): the zerocheck.** Reduces
@@ -996,7 +1066,20 @@ mod tests {
                 })
                 .collect();
             let n_blocks_log = min_n_blocks_log(n_blocks);
-            let (z_packed, _, _, z_lincheck) = generate_witness_with_ab_packed_and_lincheck(&blocks, n_blocks_log);
+            let (z_packed, a_packed, b_packed, z_lincheck) =
+                generate_witness_with_ab_packed_and_lincheck(&blocks, n_blocks_log);
+            // The stripe built afterwards from z, and the witness built without one, are the same tables.
+            assert_eq!(
+                crate::witness::lincheck_stripe(&z_packed, n_blocks_log, K_LOG),
+                z_lincheck,
+                "{n_blocks} compressions: the stripe from z"
+            );
+            assert_eq!(
+                generate_witness_with_ab_packed(&blocks, n_blocks_log),
+                (z_packed.clone(), a_packed, b_packed),
+                "{n_blocks} compressions: the witness without its stripe"
+            );
+            assert_eq!(generate_witness_packed(&blocks, n_blocks_log), z_packed, "{n_blocks} compressions: z alone");
             let z = unpack_bits(&z_packed, K << n_blocks_log);
             assert!(
                 satisfies(&z, n_blocks_log),

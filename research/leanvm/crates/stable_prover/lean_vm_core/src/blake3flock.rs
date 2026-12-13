@@ -8,7 +8,7 @@
 //! slices of its witness at one point, which ring switching binds in the one opening.
 
 use flock::hash::{
-    Blake2sSetup, Compression, SliceClaim, blake2s_compress, generate_witness_with_ab_packed_and_lincheck,
+    Blake2sSetup, Compression, SliceClaim, blake2s_compress, generate_witness_packed, generate_witness_with_ab_packed,
 };
 use pcs::RingSwitchOpen;
 use primitives::field::{F64, F128};
@@ -94,15 +94,9 @@ impl Reduction {
     /// `offset` of the stack. Its point is over the instance-major word index (word bits low); `q_flock` is committed
     /// slot-major, so the two halves of the point trade places, as the verifier's do.
     pub(crate) fn prove(&self, ps: &mut ProverState, offset: usize) -> RingSwitchOpen {
-        let (z_packed, a_packed, b_packed, z_lincheck) = tracing::info_span!("Rebuild witness")
-            .in_scope(|| generate_witness_with_ab_packed_and_lincheck(&self.blocks, self.n_blocks.trailing_zeros() as usize));
-        let claim: SliceClaim = Blake2sSetup::new(self.n_blocks).prove_reduction_precomputed(
-            &z_packed,
-            &a_packed,
-            &b_packed,
-            &z_lincheck,
-            ps,
-        );
+        let (z_packed, a_packed, b_packed) = tracing::info_span!("Rebuild witness")
+            .in_scope(|| generate_witness_with_ab_packed(&self.blocks, self.n_blocks.trailing_zeros() as usize));
+        let claim: SliceClaim = Blake2sSetup::new(self.n_blocks).prove_reduction_owned(z_packed, a_packed, b_packed, ps);
         let point = &claim.suffix_point;
         RingSwitchOpen {
             offset,
@@ -116,7 +110,7 @@ impl Reduction {
 pub(crate) fn place(blocks: Vec<Compression>, window: &mut [F64]) -> Reduction {
     let n = window.len() >> QFLOCK_SLOT_BITS;
     assert!(n.is_power_of_two() && blocks.len() <= n, "q_flock holds every instance");
-    let (z_packed, _, _, _) = generate_witness_with_ab_packed_and_lincheck(&blocks, n.trailing_zeros() as usize);
+    let z_packed = generate_witness_packed(&blocks, n.trailing_zeros() as usize);
     let slots = 1 << QFLOCK_SLOT_BITS;
     assert_eq!(z_packed.len(), slots * n);
     parallel::fill(window, |i| F64(z_packed[(i % n) * slots + i / n]));

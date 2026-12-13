@@ -151,6 +151,55 @@ pub(crate) fn drive_witness_packed_and_lincheck<S: Sync, F>(
 where
     F: Fn(&S, &mut [u64], &mut [u64], &mut [u64]) + Sync,
 {
+    drive_witness_packed(initial_states, padding, n_blocks_log, k_log, Tables::All, per_block)
+}
+
+/// Which of the witness's tables [`drive_witness_packed`] builds; one it leaves out comes back empty.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tables {
+    /// `z` alone, what the commitment reads.
+    Z,
+    /// `z`, `A·z` and `B·z`, the zerocheck's; the stripe is built from `z` later ([`lincheck_stripe`]).
+    Zab,
+    /// All four.
+    All,
+}
+
+/// The lincheck byte stripe of a packed `z`: each group of eight blocks bit-transposed, as
+/// [`drive_witness_packed_and_lincheck`] writes it. A prover that holds `z` through the zerocheck builds the stripe
+/// from it afterwards, so the stripe (as large as `z`) is not held while the zerocheck is at its peak.
+pub(crate) fn lincheck_stripe(z: &[u64], n_blocks_log: usize, k_log: usize) -> Vec<u8> {
+    let k = 1usize << k_log;
+    let u64_per_block = k / 64;
+    let n_total = 1usize << n_blocks_log;
+    assert_eq!(z.len(), n_total * u64_per_block, "a packed witness of 2^{n_blocks_log} blocks");
+    let group_blocks = n_total.min(8);
+    // SAFETY: every group writes its whole chunk of `k` bytes below, 64 at a time, and the chunks cover the stripe.
+    let mut stripe = unsafe { crate::compat::uninit_vec::<u8>(n_total / group_blocks * k) };
+    parallel::chunks_mut(&mut stripe, k, |g, out| {
+        for (i, out) in out.as_chunks_mut::<64>().0.iter_mut().enumerate() {
+            // A group of fewer than eight blocks leaves the stripe's other bits zero.
+            let rows: [[u8; 8]; 8] = std::array::from_fn(|l| {
+                if l < group_blocks { z[(8 * g + l) * u64_per_block + i].to_le_bytes() } else { [0; 8] }
+            });
+            bit_transpose_64bytes(rows.as_flattened().try_into().expect("64 bytes"), out);
+        }
+    });
+    stripe
+}
+
+/// [`drive_witness_packed_and_lincheck`], building only the tables `tables` names.
+pub(crate) fn drive_witness_packed<S: Sync, F>(
+    initial_states: &[S],
+    padding: Option<&S>,
+    n_blocks_log: usize,
+    k_log: usize,
+    tables: Tables,
+    per_block: F,
+) -> (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u8>)
+where
+    F: Fn(&S, &mut [u64], &mut [u64], &mut [u64]) + Sync,
+{
     let k = 1usize << k_log;
     let u64_per_block = k / 64;
     let n_total = 1usize << n_blocks_log;
@@ -166,10 +215,12 @@ where
     let total_words = n_total * u64_per_block;
     // SAFETY (x4): group `g` publishes chunk `g` of every table in full below, and the chunk counts match.
     // The z/a/b chunks are a group's blocks of packed words, and the stripe chunk is the transpose's k bytes.
+    let (with_ab, with_stripe) = (tables != Tables::Z, tables == Tables::All);
+    let ab_words = if with_ab { total_words } else { 0 };
     let mut z = unsafe { crate::compat::uninit_vec::<u64>(total_words) };
-    let mut a = unsafe { crate::compat::uninit_vec::<u64>(total_words) };
-    let mut b = unsafe { crate::compat::uninit_vec::<u64>(total_words) };
-    let mut z_lincheck = unsafe { crate::compat::uninit_vec::<u8>(n_groups * k) };
+    let mut a = unsafe { crate::compat::uninit_vec::<u64>(ab_words) };
+    let mut b = unsafe { crate::compat::uninit_vec::<u64>(ab_words) };
+    let mut z_lincheck = unsafe { crate::compat::uninit_vec::<u8>(if with_stripe { n_groups * k } else { 0 }) };
 
     // Four output tables at two widths, indexed by the same group: `z`/`a`/`b`
     // take the group's blocks' packed words, `z_lincheck` takes one byte stripe.
@@ -179,7 +230,7 @@ where
     let a_chunks = parallel::Chunks::new(&mut a, group_words);
     let b_chunks = parallel::Chunks::new(&mut b, group_words);
     let stripe_chunks = parallel::Chunks::new(&mut z_lincheck, k);
-    debug_assert_eq!(z_chunks.count(), stripe_chunks.count());
+    debug_assert!(!with_stripe || z_chunks.count() == stripe_chunks.count());
 
     // Each group builds in its worker's scratch, which stays in cache, then streams out.
     //
@@ -217,9 +268,11 @@ where
             }
 
             // Bit-transpose 8 z chunks into the lincheck stripe.
-            for (i, out) in stripe.as_chunks_mut::<64>().0.iter_mut().enumerate() {
-                let rows: [[u8; 8]; 8] = std::array::from_fn(|l| z_grp[l * u64_per_block + i].to_le_bytes());
-                bit_transpose_64bytes(rows.as_flattened().try_into().expect("64 bytes"), out);
+            if with_stripe {
+                for (i, out) in stripe.as_chunks_mut::<64>().0.iter_mut().enumerate() {
+                    let rows: [[u8; 8]; 8] = std::array::from_fn(|l| z_grp[l * u64_per_block + i].to_le_bytes());
+                    bit_transpose_64bytes(rows.as_flattened().try_into().expect("64 bytes"), out);
+                }
             }
 
             // SAFETY: each group `g` takes chunk `g` of each table exactly once, and
@@ -227,9 +280,13 @@ where
             let stream = Stream::new();
             unsafe {
                 stream.copy(z_chunks.get(g), &z_grp[..group_words]);
-                stream.copy(a_chunks.get(g), &a_grp[..group_words]);
-                stream.copy(b_chunks.get(g), &b_grp[..group_words]);
-                stream.copy(stripe_chunks.get(g), stripe);
+                if with_ab {
+                    stream.copy(a_chunks.get(g), &a_grp[..group_words]);
+                    stream.copy(b_chunks.get(g), &b_grp[..group_words]);
+                }
+                if with_stripe {
+                    stream.copy(stripe_chunks.get(g), stripe);
+                }
             }
         },
         |(), ()| (),
