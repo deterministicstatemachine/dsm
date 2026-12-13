@@ -8,7 +8,7 @@
 //! slices of its witness at one point, which ring switching binds in the one opening.
 
 use flock::hash::{
-    Blake2sSetup, Compression, SliceClaim, blake2s_compress, generate_witness_packed, generate_witness_with_ab_packed,
+    Blake2sSetup, Compression, SliceClaim, generate_witness_packed, generate_witness_with_ab_packed,
 };
 use pcs::RingSwitchOpen;
 use primitives::field::{F64, F128};
@@ -75,7 +75,7 @@ pub(crate) fn operands(op: &crate::cpu::Op) -> [u32; N_OPERANDS] {
 
 /// The two cells a compression writes: the new chaining value.
 pub(crate) fn output(c: &Compression) -> [F128; 2] {
-    let h = blake2s_compress(&c.0, &flock::hash::effective_message(&c.1, &c.5), c.2, c.3, c.4);
+    let h = flock::hash::compress(c);
     let limb = |k: usize| h[2 * k] as u64 | (h[2 * k + 1] as u64) << 32;
     [F128::new(limb(0), limb(1)), F128::new(limb(2), limb(3))]
 }

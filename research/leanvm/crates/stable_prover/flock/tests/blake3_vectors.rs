@@ -40,3 +40,33 @@ fn a_two_block_chunk_chains_as_blake3() {
         ]
     );
 }
+
+/// A shifted placement reaches the same digest: the bytes 0..64 hashed from `W ‖ X ‖ Y` at every shift, with no
+/// message of its own, against the blake3 crate's digest above.
+#[test]
+fn every_shift_reaches_the_one_block_digest() {
+    use flock::hash::{Compression, compress as instruction};
+    for s in 0..16usize {
+        // S = W ‖ X ‖ Y holds the bytes 0..64 from its byte s, and other bytes around them.
+        let mut src = [0xA5u8; 96];
+        for (p, byte) in src[s..s + 64].iter_mut().enumerate() {
+            *byte = p as u8;
+        }
+        let words = |bytes: &[u8]| -> Vec<u32> {
+            bytes.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+        };
+        let mut xyw = [0u32; 24];
+        xyw[16..24].copy_from_slice(&words(&src[0..32]));
+        xyw[0..8].copy_from_slice(&words(&src[32..64]));
+        xyw[8..16].copy_from_slice(&words(&src[64..96]));
+        let len = 64 | ((s ^ 7) as u32) << 8;
+        let c: Compression = (IV, [0; 16], 0, len, CHUNK_START | CHUNK_END | ROOT, xyw);
+        assert_eq!(
+            instruction(&c),
+            [
+                0x4171ed4e, 0xd45c4aea, 0x6b6088b7, 0xe2463fd2, 0xac9caf12, 0x7ddcaceb, 0xc76d4c1f, 0x981b51f2
+            ],
+            "shift {s}"
+        );
+    }
+}

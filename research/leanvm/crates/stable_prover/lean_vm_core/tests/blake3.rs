@@ -225,6 +225,94 @@ fn two_block_chunk_chains_as_blake3() {
     prove_and_verify(&p, digest_cells(&h), 2);
 }
 
+/// The cells of `W ‖ X ‖ Y` (six, `w` first) holding the bytes 0..64 from byte `s`, other bytes around them.
+fn shifted_source(s: usize) -> [F128; 6] {
+    let mut src = [0xA5u8; 96];
+    for (p, byte) in src[s..s + 64].iter_mut().enumerate() {
+        *byte = p as u8;
+    }
+    std::array::from_fn(|c| {
+        let w: Vec<u32> =
+            src[16 * c..16 * c + 16].chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        cell(&w)
+    })
+}
+
+/// One compression of a zero message with `w`, `x`, `y` placed at the shift `MD` selects; the program asserts the
+/// digest by writing it to the public input.
+fn shifted_program(s: usize, selector: usize) -> Program {
+    let source = r#"
+from snark_lib import *
+
+def main():
+    z = StackBuf(2)
+    iv = StackBuf(2)
+    out = StackBuf(2)
+    x = StackBuf(2)
+    y = StackBuf(2)
+    w = StackBuf(2)
+    z[0] = 0
+    z[1] = 0
+    iv[0] = CV0
+    iv[1] = CV1
+    w[0] = S0
+    w[1] = S1
+    x[0] = S2
+    x[1] = S3
+    y[0] = S4
+    y[1] = S5
+    blake3(z, z, iv, MD, out, x=x, y=y, w=w)
+    public = GEN ** 0
+    public[1] = out[0]
+    public[GEN] = out[1]
+    return
+"#;
+    let iv = digest_cells(&IV);
+    let src = shifted_source(s);
+    let flags = CHUNK_START | CHUNK_END | ROOT;
+    program(
+        source,
+        &[
+            ("CV0", iv[0]),
+            ("CV1", iv[1]),
+            ("S0", src[0]),
+            ("S1", src[1]),
+            ("S2", src[2]),
+            ("S3", src[3]),
+            ("S4", src[4]),
+            ("S5", src[5]),
+            ("MD", md(0, 64 | ((selector ^ 7) as u32) << 8, flags)),
+        ],
+    )
+}
+
+/// Every shift, proved and checked: the 64 bytes of `w ‖ x ‖ y` from byte `s` are the bytes 0..64, so the digest is
+/// `blake3(0..64)` at every one. The same cells under any other shift are no run of that digest, and an honest proof
+/// under one shift is no proof of the program with another.
+#[test]
+fn every_shift_hashes_the_bytes_it_selects() {
+    let seq: Vec<u8> = (0u8..64).collect();
+    let public = digest_cells(&compress(&IV, &words(&seq), 0, 64, CHUNK_START | CHUNK_END | ROOT));
+    let mut proofs = Vec::new();
+    for s in 0..16 {
+        let p = shifted_program(s, s);
+        let (proof, _) = prove_and_verify(&p, public, 1);
+        proofs.push((p, proof));
+        for other in (0..16).filter(|&o| o != s) {
+            match prove(&shifted_program(s, other), &[], public, 1) {
+                Err(ProveError::Execution(ExecError { .. })) => {}
+                result => panic!("bytes at shift {s} read at shift {other}: {:?}", result.map(|_| ())),
+            }
+        }
+    }
+    // The shift is the program's: a proof made at one shift does not verify against the program of another, whose
+    // metadata differs only in the selector.
+    for s in [0usize, 7, 15] {
+        let other = shifted_program(s, (s + 1) % 16);
+        assert!(verify(&other, &public, &proofs[s].1).is_err(), "shift {s}'s proof accepted for another shift");
+    }
+}
+
 /// `n` chained one-block hashes, padded to a power of two of Flock instances; every tampered stream position tried is
 /// refused, in Flock's part of the proof and around it.
 fn chain(n: usize, tamper: bool) {
