@@ -139,18 +139,35 @@ theorem holds_of_gaps {bytecode : List K} {cs : List ChildClaims}
   refine ⟨e1.symm, hc c hc', ?_, e2.symm⟩
   rw [hc c hc', hpow]
 
+/-- Research build: the matrix batch keeps the bytecode's part: where it accepts, the deferred
+claim's bytecode part is the bytecode sumcheck's challenges and the hinted final value. -/
+theorem matTail_toBytecodeClaim {cs : List ChildClaims} {h : BatchingHints} {r : List E}
+    {sp : Sponge} {d : DeferredClaim} (hm : matTail cs h r sp = some d) :
+    d.toBytecodeClaim = ⟨r, h.finalBytecodeValue⟩ := by
+  unfold matTail at hm
+  simp only at hm
+  generalize powStep keccakF1600 sp h.matrixGrindNonce = P at hm
+  generalize rsRun _ _ _ = M at hm
+  split at hm
+  · split at hm
+    · cases hm
+      rfl
+    · cases hm
+  · cases hm
+
 /-- **The batching is sound, challenge by challenge**: an accepted batching whose deferred claim
-holds, of children whose claims have the bytecode's shape, makes every child's claims true, or
-one of its challenges is bad. -/
+on the bytecode holds, of children whose claims have the bytecode's shape, makes every child's
+claims on the bytecode true, or one of its challenges before the matrix batch is bad. The matrix
+batch (research build) runs after the bytecode sumcheck's last challenge and only adds checks: the
+deferred claim's bytecode part is the bytecode sumcheck's either way (`matTail_toBytecodeClaim`). -/
 theorem batch_sound {bytecode : List K} {cs : List ChildClaims} {h : BatchingHints}
-    {d : DeferredBytecodeClaim} (hb : batch cs h = some d) (hd : d.HoldsWithShape bytecode)
+    {d : DeferredClaim} (hb : batch cs h = some d) (hd : DeferredBytecodeClaim.HoldsWithShape bytecode d.toBytecodeClaim)
     (hf : ∀ c ∈ cs, c.freshClaim.bytecodePoint.length = Nat.log2 bytecode.length)
     (hc : ∀ c ∈ cs, c.carriedClaim.HasBytecodeShape bytecode) :
     (∀ c ∈ cs, c.freshClaim.Holds bytecode ∧ c.carriedClaim.HoldsWithShape bytecode) ∨ BatchBad bytecode cs h := by
   rw [batch_eq'] at hb
   split_ifs at hb with hpow hfin
-  injection hb with hd'
-  subst hd'
+  rw [matTail_toBytecodeClaim hb] at hd
   obtain ⟨hlog, hpow, hval⟩ := hd
   simp only [DeferredBytecodeClaim.HasBytecodeShape] at hlog hpow hval
   rw [length_rsRun] at hlog hpow

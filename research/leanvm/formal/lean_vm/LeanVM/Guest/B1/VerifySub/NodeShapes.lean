@@ -19,7 +19,8 @@ import LeanVM.Guest.Data.ValNames.«verify_tables»
 
 `segOk j l a n`: the block of `n` statements from position `a` of `l`, a body of function `j`, cannot return and passes `noWitBlock j`. `stmtAt l a s`: statement `a` of `l` is `s`.
 
-* `verify_sub` (`vsShape_ok`): the stream's hint at `8`, the table logs' at `60`, the BLAKE3 table's pieces' logs at `61`, `certify_placement` at `305`, `verify_tables` at `376`, the `open_stacked` dispatch at `1843`;
+* `verify_sub` (`vsShape_ok`): the stream's hint at `8`, the table logs' at `60`, the BLAKE3 table's pieces' logs at `61`, `certify_placement` at `305`, `verify_tables` at `376`, `verify_flock` at `392` (research build), the `open_stacked` dispatch at `1843`;
+* `verify_flock` (`vfShape_ok`, research build): the lincheck's matrix part's hint at `1323`;
 * `certify_placement` (`cpShape_ok`): the group order's hint at `194`;
 * `verify_tables` (`vtShape_ok`): the block group order's hint at `18`, `zc_tau_max`'s at `3205`.
 -/
@@ -64,6 +65,11 @@ def vsVtS : Stmt :=
   .call "verify_tables" ([600, 601, 602, 603, 604, 605, 0, 1, 324, 323, 87, 26, 4, 389, 585, 6, 607, 606, 610, 608, 25].map .n)
     ((List.range 10).map fun k => .n (611 + k))
 
+/-- `verify_sub`'s call of `verify_flock` (research build). -/
+def vsVfS : Stmt :=
+  .call "verify_flock" ([628, 629, 630, 631, 632, 633, 635, 639, 636, 637, 638, 641].map .n)
+    ((List.range 9).map fun k => .n (642 + k))
+
 /-- `verify_sub`'s dispatch to `open_stacked`. -/
 def vsOsS : Stmt :=
   .dispatch (.n (val% «verify_sub» "size_sel")) vsOpen ([82, 1429, 1430, 1431, 1432, 1433, 2210, 325, 328, 2212, 2214].map .n)
@@ -75,9 +81,21 @@ noncomputable def vsShapeOk : Bool :=
   let j := idx% «verify_sub»
   segOk j l 0 8 && stmtAt l 8 (.atom vsStreamA) && segOk j l 9 51 && stmtAt l 60 (.atom vsLogsA) &&
     stmtAt l 61 (.atom vsPiecesA) && segOk j l 62 243 && stmtAt l 305 vsCpS && segOk j l 306 70 &&
-    stmtAt l 376 vsVtS && segOk j l 377 1466 && stmtAt l 1843 vsOsS && noWitBlock j (l.drop 1844)
+    stmtAt l 376 vsVtS && segOk j l 377 15 && stmtAt l 392 vsVfS && segOk j l 393 1450 &&
+    stmtAt l 1843 vsOsS && noWitBlock j (l.drop 1844)
 
 theorem vsShape_ok : vsShapeOk = true := by decide +kernel
+
+/-- `verify_flock`'s hint of the lincheck's matrix part (`flock_matrix`, research build). -/
+def vfMatA : Atom := .hint (.witness "flock_matrix" (.stack [.n 1678]))
+
+/-- `verify_flock`'s shape (research build). -/
+noncomputable def vfShapeOk : Bool :=
+  let l := (fn% «verify_flock»).body
+  let j := idx% «verify_flock»
+  segOk j l 0 1323 && stmtAt l 1323 (.atom vfMatA) && noWitBlock j (l.drop 1324)
+
+theorem vfShape_ok : vfShapeOk = true := by decide +kernel
 
 /-- `certify_placement`'s group order hint. -/
 def cpOrdA : Atom := .hint (.witness "col_group_order" (.heap (.n (val% «certify_placement» "group_order")) 0 13))

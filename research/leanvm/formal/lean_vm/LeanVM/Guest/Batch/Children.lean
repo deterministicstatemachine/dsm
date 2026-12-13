@@ -39,26 +39,29 @@ open LeanVM.Node
 
 @[expose] public section
 
-/-- What a node batches of its children under `seed`: each child's public input, its proof's
-claims and its statement's deferred claim. -/
-def childClaimsOf (seed : Digest) (w : NodeWitness) : List ChildClaims :=
-  w.children.map fun c ↦ ⟨statementDigest seed c.statement, c.freshClaim, c.statement.deferredClaim⟩
+/-- What a node batches of its children under `seed` (`batchChildren`): each child's public
+input, its proof's claims (the bytecode's and the Flock claim with the advised matrix part) and its
+statement's deferred claims. -/
+noncomputable def childClaimsOf (bytecode : List K) (seed : Digest) (w : NodeWitness) : List ChildClaims :=
+  batchChildren bytecode seed w
 
-/-- **A node's children verify**, under the deployed seed with the node's deferred claim true:
+/-- **A node's children verify**, under the deployed seed with the node's deferred claim true and
+hints of the matrix batch's `2 BLAKE3_R1CS_LOG_SIZE` rounds (as the guest program reads them):
 every child's proof is accepted by the deployed verifier and its deferred claim holds, or a
 challenge of the node's batching is bad. -/
 theorem children_sound {bytecode : List K} {s : NodeStatement} {w : NodeWitness}
-    (hN : NodeRelation bytecode (fiatShamirIv bytecode) s w) (hs : s.deferredClaim.HoldsWithShape bytecode) :
+    (hN : NodeRelation bytecode (fiatShamirIv bytecode) s w) (hs : s.deferredClaim.HoldsWithShape bytecode)
+    (hrm : w.children ≠ [] → w.batchingHints.matrixMessages.length = 2 * blake3R1csLogSize) :
     (∀ c ∈ w.children,
         Verifier.verify bytecode (statementDigest (fiatShamirIv bytecode) c.statement) c.proof =
           true ∧
           c.statement.deferredClaim.HoldsWithShape bytecode) ∨
-      BatchBad bytecode (childClaimsOf (fiatShamirIv bytecode) w) w.batchingHints := by
-  obtain ⟨-, hch, -, -, hbat⟩ := nodeRel_iff.mp hN
+      BatchBad bytecode (childClaimsOf bytecode (fiatShamirIv bytecode) w) w.batchingHints := by
+  obtain ⟨-, hch, -, -, hbat⟩ := relB_of_nodeRel hN hrm
   by_cases hw : w.children = []
   · exact Or.inl fun c hc ↦ absurd hc (by simp [hw])
   simp only [hw, ↓reduceIte] at hbat
-  rcases batch_sound hbat hs
+  rcases batch_sound (d := ⟨s.deferredClaim, s.matrixClaim⟩) hbat.2 hs
       (fun c hc ↦ by
         obtain ⟨c', hc', rfl⟩ := List.mem_map.mp hc
         exact verifyDeferred_shaped (hch c' hc').2)

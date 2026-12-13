@@ -246,7 +246,7 @@ theorem bytecodePoints {bytecode : List K} {cs : List ChildClaims}
     (hs : ∀ c ∈ cs, ChildHasBytecodeShape bytecode c) : ∀ c ∈ cs,
       c.freshClaim.bytecodePoint.length = Nat.log2 bytecode.length ∧
         c.carriedClaim.bytecodePoint.length = Nat.log2 bytecode.length :=
-  fun c hc ↦ ⟨(hs c hc).1, (hs c hc).2⟩
+  fun c hc ↦ ⟨(hs c hc).1, (hs c hc).2.1⟩
 
 /-- Lambdas whose combination of the gaps is nonzero leave a claim that is not the cube sum. -/
 theorem claimB_ne {bytecode : List K} (hb : bytecode.length = 2 ^ Nat.log2 bytecode.length)
@@ -262,15 +262,28 @@ theorem length_gapsB (bytecode : List K) (cs : List ChildClaims) :
     (gapsB bytecode cs).length = 2 * cs.length :=
   length_flatMap_const _ 2 (fun _ ↦ rfl) cs
 
-/-- **The final value and the check**: a fixed doom, which contradicts the check. -/
-noncomputable def endSpec (M : ℕ) (φ : Prop) (C : E → Prop) {_ : ∀ a, Decidable (C a)}
-    (h : ∀ a, φ → C a → False) :
+/-- **The matrix batch, the final values and the check**: a fixed doom, which contradicts the
+check (research build: the matrix batch's proof of work, challenge and rounds, then the three final
+values, keep it). -/
+noncomputable def endSpec (M : ℕ) (φ : Prop) (claim : E → E) (n : ℕ)
+    (C : E → List E × E → E → E → E → Prop) {_ : ∀ l r a b c, Decidable (C l r a b c)}
+    (h : ∀ l r a b c, φ → C l r a b c → False) :
     Spec (do
+        VerifierProgram.grindProofOfWork matrixLambdaGrindBits
+        let l ← VerifierProgram.sampleChallenge
+        let r ← sumcheckRoundsProgram (claim l) n
         let a ← VerifierProgram.readScalar
-        VerifierProgram.require (C a)
+        let b ← VerifierProgram.readScalar
+        let c ← VerifierProgram.readScalar
+        VerifierProgram.require (C l r a b c)
         return true) (fun _ ↦ φ) (fun b _ ↦ b = false) (batchε M) 0 0 :=
+  (constSpec _ φ zero_le).bind' fun _ ↦
+  (constSpec _ φ zero_le).bind' fun l ↦
+  (constSpec _ φ zero_le).bind' fun r ↦
   (constSpec _ φ zero_le).bind' fun a ↦
-    (Spec.require (Post := fun _ _ ↦ False) fun _ hφ hc ↦ h a hφ hc).bind' fun _ ↦
+  (constSpec _ φ zero_le).bind' fun b ↦
+  (constSpec _ φ zero_le).bind' fun c ↦
+    (Spec.require (Post := fun _ _ ↦ False) fun _ hφ hc ↦ h l r a b c hφ hc).bind' fun _ ↦
       Spec.dead
 
 /-- **The batching's doom specification** after `n < M` children with a nonzero gap: the proof of
@@ -279,7 +292,9 @@ tracked, then a fixed fact. -/
 noncomputable def restSpec {M : ℕ} {bytecode : List K}
     (hb : bytecode.length = 2 ^ Nat.log2 bytecode.length) {cs : List ChildClaims}
     (hn : cs.length < M) (hs : ∀ c ∈ cs, ChildHasBytecodeShape bytecode c) (hg : SomeGap bytecode cs) :
-    Spec (batchingAfterChildren (DeferredBytecodeClaim.HoldsWithShape bytecode) bytecode cs) (fun h ↦ h = [])
+    Spec (batchingAfterChildren
+        (fun d : DeferredClaim ↦ DeferredBytecodeClaim.HoldsWithShape bytecode d.toBytecodeClaim)
+        bytecode cs) (fun h ↦ h = [])
       (fun b _ ↦ b = false) (batchε M) (batchε M) 0 :=
   ((Spec.grindPos (Post := fun _ _ ↦ ∃ g ∈ gapsB bytecode cs, g ≠ 0) (by decide) (fun _ h ↦ h)
       (grind_lam_le_batchε M)).bind'
@@ -289,8 +304,8 @@ noncomputable def restSpec {M : ℕ} {bytecode : List K}
         (batchedClaim cs (lambdaPowers lam cs.length)) [] (by simp)).mono
         (fun _ h ↦ claimB_ne hb hs (length_lambdaPowers _ _) h) (fun _ _ h ↦ h) le_rfl le_rfl
         le_rfl).bind' fun rb ↦
-      endSpec M _ _ fun bv hφ hc ↦ by
-        obtain ⟨-, -, hv⟩ := hc.2
+      endSpec M _ _ _ _ fun _ _ bv _ _ hφ hc ↦ by
+        obtain ⟨-, -, hv⟩ := hc.2.2
         apply hφ
         rw [hc.1, List.nil_append, bytecodePoly, hv]).mono
     (fun _ _ ↦ hg) (fun _ _ h ↦ h) le_rfl zero_le le_rfl

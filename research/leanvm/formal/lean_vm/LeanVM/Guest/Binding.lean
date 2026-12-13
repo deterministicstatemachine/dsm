@@ -460,14 +460,22 @@ theorem decoded_binds {b : List K} {iv seed : Digest} {s₀ s : NodeStatement}
   statementDigest_binds hs hs₀ hw hw₀ (hdec.trans hpub)
 
 /-- **The node relation reads of its statement only what the digest records**: the claims and the
-deferred claim. -/
+two deferred claims. -/
 theorem nodeRelation_of_agrees {b : List K} {seed : Digest} {s s' : NodeStatement}
     {w : NodeWitness} (ha : DigestAgrees s s') (h : NodeRelation b seed s w) :
     NodeRelation b seed s' w := by
-  obtain ⟨hc, hd, -, -⟩ := ha
-  unfold NodeRelation SignatureClaimsHeld DaDigestHeld DeferredClaimBatched at *
-  rw [← hc, ← hd]
-  exact h
+  obtain ⟨hc, hd, hm, -⟩ := ha
+  obtain ⟨h1, h2, h3, h4⟩ := h
+  refine ⟨?_, ?_, h3, ?_⟩
+  · unfold SignatureClaimsHeld at h1 ⊢
+    rw [← hc]
+    exact h1
+  · unfold DaDigestHeld at h2 ⊢
+    rw [← hc]
+    exact h2
+  · unfold DeferredClaimBatched at h4 ⊢
+    rw [← hd, ← hm]
+    exact h4
 
 end
 end LeanVM.Guest.Binding

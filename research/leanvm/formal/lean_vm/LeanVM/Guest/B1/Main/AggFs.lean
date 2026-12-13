@@ -113,13 +113,17 @@ theorem powStep_carried {s : Fs} {sp : Sponge} (hs : s.Carries sp) (n : E) :
   rw [powStep_eq, perm_eq (carries_absorb hs n dsPowNonce)]
   rfl
 
-/-- **`Node.batch` on the carried sponge.** -/
+/-- **`Node.batch` on the carried sponge**: the bytecode batch on the carried sponge, then
+(research build) the matrix batch (`matTail`) on the sponge the bytecode sumcheck leaves. -/
 theorem batch_fs (cs : List ChildClaims) (h : BatchingHints) :
     batch cs h =
       if powOk Batch.batchLambdaGrindBits (Keccak.lane (aggN cs h.lambdaGrindNonce) 2) then
         if (aggRun cs h).1.2 = h.finalBytecodeValue *
             Batch.batchedBytecodeWeight cs (aggLam cs h.lambdaGrindNonce).1 (aggRun cs h).1.1
-        then some ⟨(aggRun cs h).1.1, h.finalBytecodeValue⟩ else none
+        then Batch.matTail cs h (aggRun cs h).1.1
+          (Batch.rsRun h.sumcheckMessages (Batch.batchedClaim cs (aggLam cs h.lambdaGrindNonce).1)
+            ⟨aggN cs h.lambdaGrindNonce, [], none⟩).2
+        else none
       else none := by
   rw [Batch.batch_eq]
   have hc := carries_obsAll (Batch.cellsBeforeChallenge cs) carries_aggS0
