@@ -65,6 +65,10 @@ def LHolds : LAtom → Prop
       (∀ c : Fin 13, rdc L fp (ins.getD c 0) = some (input c)) ∧
       (∀ c : Fin 13, c.val < oc.cellCount → rdc L fp (outs.getD c 0) = some (output c)) ∧
       KeccakCellsRelation input inOdd output outOdd oc
+  | .blake3 ins outs => outs.length = 2 ∧ ∃ input output : Fin 13 → E,
+      (∀ c : Fin 13, rdc L fp (ins.getD c 0) = some (input c)) ∧
+      (∀ c : Fin 13, c.val < 2 → rdc L fp (outs.getD c 0) = some (output c)) ∧
+      Blake3CellsRelation input output
   | .addr p run => ∃ c0 rest, run = c0 :: rest ∧ rdc L fp p = some (ofK (addressOfIndex (fp + c0)))
   | .none => True
 
@@ -191,6 +195,14 @@ theorem keys_read {a : LAtom} (ha : LHolds L fp a) {o : ℕ} (ho : o ∈ keysC a
       simp only [keysC, List.take_succ_cons, List.take_zero, List.mem_singleton] at ho
       subst ho
       exact ⟨_, hout 0 (by cases oc <;> decide)⟩
+  | blake3 ins outs =>
+    obtain ⟨-, input, output, -, hout, -⟩ := ha
+    cases outs with
+    | nil => simp [keysC] at ho
+    | cons o0 rest =>
+      simp only [keysC, List.take_succ_cons, List.take_zero, List.mem_singleton] at ho
+      subst ho
+      exact ⟨_, hout 0 (by decide)⟩
   | addr p run =>
     obtain ⟨c0, rest, -, h⟩ := ha
     simp only [keysC, List.mem_singleton] at ho; subst ho; exact ⟨_, h⟩
@@ -697,6 +709,22 @@ theorem keccak_sound (hst : CWOk L fp X st) {pc m0 m1 m2 m3 tail b8 cap out : �
       exact hout c hc
   · cases hp
 
+theorem blake3_sound (hst : CWOk L fp X st) {pc m0 m1 m2 m3 cv out md x y w : ℕ}
+    (h : justI X st pc (.blake3 m0 m1 m2 m3 cv out md x y w) = true) :
+    Guest.Holds L pc (addressOfIndex fp) (.blake3 m0 m1 m2 m3 cv out md x y w) := by
+  obtain ⟨a, ha, hp⟩ := List.any_eq_true.mp h
+  have hh := (hst.book out a ha).1
+  split at hp
+  · simp only [Bool.and_eq_true, beq_iff_eq] at hp
+    obtain ⟨rfl, rfl⟩ := hp
+    obtain ⟨-, input, output, hin, hout, hk⟩ := hh
+    refine ⟨input, output, fun c ↦ ?_, fun c hc ↦ ?_, hk⟩
+    · rw [← blake3Ins_getD _ _ _ _ _ _ _ _ _ c.isLt]
+      exact hin c
+    · rw [← keccakOuts_getD _ _ hc]
+      exact hout c hc
+  · cases hp
+
 /-- **A justified instruction holds.** -/
 theorem justI_sound (hX : CXOk L fp X) (hst : CWOk L fp X st) {pc : ℕ} {ins : OffsetInstruction}
     (h : justI X st pc ins = true) : Guest.Holds L pc (addressOfIndex fp) ins := by
@@ -712,6 +740,7 @@ theorem justI_sound (hX : CXOk L fp X) (hst : CWOk L fp X st) {pc : ℕ} {ins : 
     | fp => exact derefFp_sound hX hst h
     | pc => exact derefPc_sound hX hst h
   | keccak m0 m1 m2 m3 tail b8 cap out inOdd outOdd => exact keccak_sound hst h
+  | blake3 m0 m1 m2 m3 cv out md x y w => exact blake3_sound hst h
   | jump => cases h
 
 /-- **A cell `cellK` accepts holds a word of `K`.** -/

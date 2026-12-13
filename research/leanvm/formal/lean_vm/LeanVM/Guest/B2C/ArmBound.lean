@@ -115,6 +115,7 @@ structure C6 where
   c3 : ℕ
   c4 : ℕ
   c5 : ℕ
+  c6 : ℕ
   deriving DecidableEq
 
 /-- The count at an opcode. -/
@@ -125,18 +126,20 @@ def C6.at (c : C6) : Opcode → ℕ
   | .deref => c.c3
   | .jump => c.c4
   | .keccak => c.c5
+  | .blake3 => c.c6
 
-def C6.zero : C6 := ⟨0, 0, 0, 0, 0, 0⟩
+def C6.zero : C6 := ⟨0, 0, 0, 0, 0, 0, 0⟩
 
 def C6.max (a b : C6) : C6 :=
   ⟨Nat.max a.c0 b.c0, Nat.max a.c1 b.c1, Nat.max a.c2 b.c2, Nat.max a.c3 b.c3, Nat.max a.c4 b.c4,
-    Nat.max a.c5 b.c5⟩
+    Nat.max a.c5 b.c5, Nat.max a.c6 b.c6⟩
 
 def C6.add (a b : C6) : C6 :=
-  ⟨a.c0 + b.c0, a.c1 + b.c1, a.c2 + b.c2, a.c3 + b.c3, a.c4 + b.c4, a.c5 + b.c5⟩
+  ⟨a.c0 + b.c0, a.c1 + b.c1, a.c2 + b.c2, a.c3 + b.c3, a.c4 + b.c4, a.c5 + b.c5, a.c6 + b.c6⟩
 
 /-- The counts of a list in `opIdx`'s order. -/
-def C6.ofList (l : List ℕ) : C6 := ⟨l.getD 0 0, l.getD 1 0, l.getD 2 0, l.getD 3 0, l.getD 4 0, l.getD 5 0⟩
+def C6.ofList (l : List ℕ) : C6 :=
+  ⟨l.getD 0 0, l.getD 1 0, l.getD 2 0, l.getD 3 0, l.getD 4 0, l.getD 5 0, l.getD 6 0⟩
 
 theorem C6.at_zero (op : Opcode) : C6.zero.at op = 0 := by cases op <;> rfl
 

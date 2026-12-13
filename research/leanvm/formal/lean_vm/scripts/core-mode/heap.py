@@ -70,7 +70,7 @@ def reads_of(params, body):
             Dset.add(a[3])
         elif k == 'rangeCheck':
             Dset.add(a[2])
-        elif k == 'keccak':
+        elif k in ('keccak', 'blake3'):
             Dset.update(a[2])
         elif k == 'frameAddr':
             Dset.add(a[1])
@@ -275,7 +275,7 @@ class Fn:
             return 'absolute'
         if 'load' in kinds:
             return 'pointer-from-memory'
-        if kinds & {'hint', 'add', 'keccak'}:
+        if kinds & {'hint', 'add', 'keccak', 'blake3'}:
             return 'data-index'
         if kinds & {'alloc', 'frameAddr'}:
             return 'own-buffer-unwritten'
@@ -291,9 +291,9 @@ class Fn:
                         a = s[1]
                         if a[0] in ('load', 'add', 'mul', 'const', 'copy'):
                             dk.setdefault(a[1], a[0])
-                        elif a[0] == 'keccak':
+                        elif a[0] in ('keccak', 'blake3'):
                             for v in a[2]:
-                                dk.setdefault(v, 'keccak')
+                                dk.setdefault(v, a[0])
                         elif a[0] == 'frameAddr':
                             dk.setdefault(a[1], 'frameAddr')
                         elif a[0] == 'hint':

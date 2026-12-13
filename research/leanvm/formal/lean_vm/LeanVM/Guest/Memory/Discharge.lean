@@ -415,6 +415,7 @@ theorem atomEqns_congr {σ σ' : Val} : ∀ (a : Atom), atomTmps a = [] →
   | .assertNe .., _, _ => rfl
   | .assertInK .., _, _ => rfl
   | .keccak .., _, _ => rfl
+  | .blake3 .., _, _ => rfl
   | .hint _, _, _ => rfl
 
 variable (P fs cert) in
@@ -597,6 +598,7 @@ theorem DischargeHyps.classify {q : Write}
   | assertNe _ _ _ => exact (List.not_mem_nil hq).elim
   | assertInK _ _ => exact (List.not_mem_nil hq).elim
   | keccak _ _ _ _ => exact (List.not_mem_nil hq).elim
+  | blake3 _ _ => exact (List.not_mem_nil hq).elim
   | hint _ => exact (List.not_mem_nil hq).elim
 
 omit h in

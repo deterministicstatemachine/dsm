@@ -64,6 +64,7 @@ def conv(op, a):
     if op in ('xor', 'mul', 'set', 'jump'): return tuple(map(int, a))
     if op == 'deref': return (int(a[0]), int(a[1]), int(a[2]), a[3])
     if op == 'keccak': return tuple(map(int, a[:8])) + (a[8] == 'true', a[9] == 'true', a[10])
+    if op == 'blake3': return tuple(map(int, a[:10]))
     raise Exception(op)
 
 

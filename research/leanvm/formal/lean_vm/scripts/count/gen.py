@@ -38,7 +38,7 @@ import core, checker, writelean, ratio, deployed, vscount, family
 HERE = os.path.dirname(os.path.abspath(__file__))
 # (Lean opcode, family letter, index in `Opcode`'s order)
 OPS = [('xor', 'X', 0), ('mulNative', 'M', 1), ('setConstant', 'S', 2), ('deref', 'D', 3),
-       ('jump', 'J', 4), ('keccak', 'K', 5)]
+       ('jump', 'J', 4), ('keccak', 'K', 5), ('blake3', 'B', 6)]
 
 
 def static_roots():
@@ -79,7 +79,7 @@ class G:
         assert len(js) == 1, 'one function counts its arms separately, not %s' % js
         self.xj = js[0] - 1  # its core index
         self.xn = self.fns[self.xj]['name']
-        self.C = [self.arm_max(k) for k in range(6)]
+        self.C = [self.arm_max(k) for k in range(len(OPS))]
         lean = open(os.path.join(self.D, 'CplArms.lean'), encoding='utf-8').read()
         m = re.search(r'def armMax : List ℕ := \[([\d, ]*)\]', lean)
         assert m and [int(x) for x in m.group(1).split(',')] == self.C, \

@@ -95,8 +95,60 @@ noncomputable def readCells (rd : Reader) (p : E) (n : ℕ) : List E := (List.ra
 /-- `BYTECODE_VARS`. -/
 abbrev bytecodeVars : ℕ := guest_const% BYTECODE_VARS
 
-/-- A deferred claim of its `24` cells: the point, then the value. -/
+/-- A deferred claim of its first `24` cells: the point, then the value. -/
 def deferOfCells (cs : List E) : DeferredBytecodeClaim := ⟨cs.take bytecodeVars, cs.getD bytecodeVars 0⟩
+
+/-- `MATRIX_VARS`. -/
+abbrev matrixVars : ℕ := guest_const% MATRIX_VARS
+
+/-- `DEFER_STMT_CELLS`: a statement's deferred region, the bytecode claim then the matrix claim. -/
+abbrev deferStmtCells : ℕ := guest_const% DEFER_STMT_CELLS
+
+/-- `DEFER_SIZE`: the region a child's verification exports (its fresh claims). -/
+abbrev deferSize : ℕ := guest_const% DEFER_SIZE
+
+/-- `VS_CELLS`: a vault slot's cells. -/
+abbrev vsCells : ℕ := guest_const% VS_CELLS
+
+/-- Research build: the deferred matrix claim of a statement's deferred region, past its bytecode
+claim (`DEFER_STMT_MAT_POINT`, `DEFER_STMT_MAT_A`, `DEFER_STMT_MAT_B`, `lean_ethereum.py`): the point,
+then `A0`'s and `B0`'s values (`DeferredMatrixClaim::cells`). -/
+def matOfCells (cs : List E) : DeferredMatrixClaim :=
+  ⟨(cs.drop (bytecodeVars + 1)).take matrixVars, cs.getD (bytecodeVars + 1 + matrixVars) 0,
+    cs.getD (bytecodeVars + 2 + matrixVars) 0⟩
+
+open Classical in
+/-- Research build: the vault chain whose cells (`Vault.chainCells`) a slot holds, if a chain of the
+Rust's type has them (a slot without a step holds zeros, which no chain's cells are: their marker
+cell is `1`). -/
+noncomputable def vaultOfCells (cs : List E) : Option Vault.VaultChain :=
+  if h : ∃ v : Vault.VaultChain, v.WellFormed ∧ Vault.chainCells v = cs then some (Classical.choose h)
+  else none
+
+/-- Research build: the vault chains of a statement's `VS_ALL` cells at `p`: each of its
+`Vault.vaultSlots` slots of `VS_CELLS` cells (slot `k` at `p · g^(16k)`, `own_vault`,
+`lean_ethereum.py`) that holds one, in slot order (`Vault.vaultCells`). -/
+noncomputable def decVaults (rd : Reader) (p : E) : List Vault.VaultChain :=
+  (List.range Vault.vaultSlots).filterMap fun k ↦ vaultOfCells (readCells rd (p * gen ^ (vsCells * k)) vsCells)
+
+theorem vaultOfCells_wellFormed {cs : List E} {v : Vault.VaultChain} (h : vaultOfCells cs = some v) :
+    v.WellFormed := by
+  unfold vaultOfCells at h
+  split at h
+  · rename_i hex
+    cases h
+    exact (Classical.choose_spec hex).1
+  · cases h
+
+/-- **The decoded vault chains are of the Rust's type**, at most `Vault.vaultSlots` of them
+(`NodeStatement.VaultsWellFormed`). -/
+theorem decVaults_wellFormed (rd : Reader) (p : E) :
+    (decVaults rd p).length ≤ Vault.vaultSlots ∧ ∀ v ∈ decVaults rd p, v.WellFormed := by
+  refine ⟨?_, fun v hv ↦ ?_⟩
+  · unfold decVaults
+    exact (List.length_filterMap_le _ _).trans (by simp)
+  · obtain ⟨k, -, hk⟩ := List.mem_filterMap.mp hv
+    exact vaultOfCells_wellFormed hk
 
 /-- A proof's claim on the bytecode of its `24` cells (`defer_out`). -/
 def fixedOfCells (cs : List E) : BytecodeClaim := ⟨cs.take bytecodeVars, cs.getD bytecodeVars 0⟩
@@ -247,7 +299,7 @@ noncomputable def kidSlots (rd : Reader) (σ : Val) (lo len a b : ℕ) : List �
 /-- **Child `c`'s statement**, read off the coverage table: of the marks in its segment
 `[written[c], written[c + 1])`, the leanXMSS region's list, then the leanSPHINCS region's from
 the mark after the leanXMSS ones (`kidSlots`), each the claim of its slot; its DA digest at
-`da_digests · g^(2c)`; its deferred claim at `child_carried · g^(24c)`. -/
+`da_digests · g^(2c)`; its deferred claims (bytecode, matrix) at `child_carried · g^(DEFER_STMT_CELLS·c)`, its vault chains at `child_vaults · g^(VS_ALL·c)`. -/
 noncomputable def kidStmt (rd : Reader) (σ : Val) (c : ℕ) : NodeStatement :=
   let a := countOf rd σ c
   let b := countOf rd σ (c + 1)
@@ -255,29 +307,41 @@ noncomputable def kidStmt (rd : Reader) (σ : Val) (c : ℕ) : NodeStatement :=
   ⟨⟨(kidSlots rd σ 0 (lxSlots σ) a b).map (xmssAt rd (σ (.n (val% «main» "lx_table")))),
     (kidSlots rd σ (lxSlots σ) (lsSlots σ) (a + nx) b).map (sphincsAt rd (σ (.n (val% «main» "lean_sphincs_table")))),
     daDigestAt rd σ c⟩,
-   deferOfCells (readCells rd (σ (.n (val% «main» "child_carried")) * gen ^ (24 * c)) 24)⟩
+   deferOfCells (readCells rd (σ (.n (val% «main» "child_carried")) * gen ^ (deferStmtCells * c)) deferStmtCells),
+   matOfCells (readCells rd (σ (.n (val% «main» "child_carried")) * gen ^ (deferStmtCells * c)) deferStmtCells),
+   decVaults rd (σ (.n (val% «main» "child_vaults")) * gen ^ (Vault.vaultSlots * vsCells * c))⟩
 
 /-- The words of child `c`'s `verify_sub` call. -/
 noncomputable def subArgs (rd : Reader) (σ : Val) (c : ℕ) : List E :=
   [cellAt rd (σ (.n (val% «main» "child_pi"))) (2 * c), cellAt rd (σ (.n (val% «main» "child_pi"))) (2 * c + 1), σ (.n (val% «main» "fs_seed[0]")), σ (.n (val% «main» "fs_seed[1]")),
-    σ (.n (val% «main» "g_squares")), σ (.n (val% «main» "child_fresh")) * gen ^ (24 * c)]
+    σ (.n (val% «main» "g_squares")), σ (.n (val% «main» "child_fresh")) * gen ^ (deferSize * c)]
 
-/-- **Child `c`**: its statement (`kidStmt`), its fresh claim at `child_fresh · g^(24c)`, its
+/-- **Child `c`**: its statement (`kidStmt`), its fresh claim at `child_fresh · g^(DEFER_SIZE·c)`, its
+Flock lincheck's matrix part at `FRESH_FLOCK + FF_MATRIX` there, its
 proof `wV` at its `verify_sub` call's words. -/
 noncomputable def decKid (rd : Reader) (σ : Val) (wV : List E → Proof) (c : ℕ) : Child :=
-  ⟨kidStmt rd σ c, fixedOfCells (readCells rd (σ (.n (val% «main» "child_fresh")) * gen ^ (24 * c)) 24),
+  ⟨kidStmt rd σ c, fixedOfCells (readCells rd (σ (.n (val% «main» "child_fresh")) * gen ^ (deferSize * c)) deferSize),
+    cellAt rd (σ (.n (val% «main» "child_fresh")) * gen ^ (deferSize * c))
+      (guest_const% FRESH_FLOCK + guest_const% FF_MATRIX),
     wV (subArgs rd σ c)⟩
 
 /-- **The seed**: the cells `fs_seed`. -/
 def decSeed (σ : Val) : Digest := digestOfCells (σ (.n (val% «main» "fs_seed[0]"))) (σ (.n (val% «main» "fs_seed[1]")))
 
 /-- **The statement**: the declared claims at the leanXMSS and leanSPHINCS tables, the DA digest
-at the slot `da_pick` of `da_digests`, the deferred claim at `defer_stmt`. -/
+at the slot `da_pick` of `da_digests`, the deferred claims (bytecode, matrix) at `defer_stmt`, the vault
+chains at `own_vault`. -/
 noncomputable def decStmt (σ : Val) (rd : Reader) : NodeStatement :=
   ⟨⟨(List.range (gLog (σ (.n (val% «main» "meta[0]"))))).map (xmssAt rd (σ (.n (val% «main» "lx_table")))),
     (List.range (gLog (σ (.n (val% «main» "meta[3]"))))).map (sphincsAt rd (σ (.n (val% «main» "lean_sphincs_table")))),
     daDigestAt rd σ (gLog (σ (.n (val% «main» "da_pick"))))⟩,
-   deferOfCells (readCells rd (σ (.n (val% «main» "defer_stmt"))) 24)⟩
+   deferOfCells (readCells rd (σ (.n (val% «main» "defer_stmt"))) deferStmtCells),
+   matOfCells (readCells rd (σ (.n (val% «main» "defer_stmt"))) deferStmtCells),
+   decVaults rd (σ (.n (val% «main» "own_vault")))⟩
+
+/-- **The decoded statement's vault chains are the Rust's** (`NodeStatement.VaultsWellFormed`). -/
+theorem decStmt_vaultsWellFormed (σ : Val) (rd : Reader) : (decStmt σ rd).VaultsWellFormed :=
+  decVaults_wellFormed rd _
 
 /-- The number of raw leanXMSS signatures, raw leanSPHINCS signatures, direct DA checks. -/
 noncomputable def nRawX (σ : Val) : ℕ := gLog (σ (.n (val% «main» "meta[2]")))

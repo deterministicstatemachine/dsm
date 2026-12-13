@@ -1644,7 +1644,7 @@ def values(params, body):
             n = {'const': 1, 'add': 3, 'mul': 3, 'copy': 2, 'load': 2, 'assertEq': 2, 'assertNe': 3, 'rangeCheck': 5,
                  'assertInK': 2, 'touch': 2, 'frameAddr': 1}.get(a[0], 0)
             out.update(a[1:1 + n])
-            if a[0] == 'keccak':
+            if a[0] in ('keccak', 'blake3'):
                 out.update(a[1]); out.update(a[2])
             elif a[0] == 'frameAddr':
                 out.update(a[2])
