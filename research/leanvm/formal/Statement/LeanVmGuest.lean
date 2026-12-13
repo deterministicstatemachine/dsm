@@ -105,6 +105,13 @@ structure NodeStatement where
   without a vault step, at most `Vault.vaultSlots` (`AggregateClaims::vaults`). -/
   vaults : List Vault.VaultChain
 
+/-- **The statement's vault chains are the Rust's**: at most `Vault.vaultSlots` of them, as the
+outer verifier checks before it hashes anything (`is_sorted`'s `vaults.len() <= VAULT_SLOTS`,
+`crates/aggregation/src/proof.rs`; `AggregateClaims::from_bytes`, `crates/claims/src/lib.rs`,
+decodes no more), each of the Rust's type (`Vault.VaultChain.WellFormed`). -/
+def NodeStatement.VaultsWellFormed (statement : NodeStatement) : Prop :=
+  statement.vaults.length ≤ Vault.vaultSlots ∧ ∀ v ∈ statement.vaults, v.WellFormed
+
 /-! ## The statement's digest
 
 Each digest is Keccak-256 of its preimage; the preimages are also the inputs of the candidate
@@ -328,12 +335,14 @@ structure SeedStatementAndWitness where
   witness : NodeWitness
 
 /-- **The decoding explains the public input `input`**: its seed and statement have the input's
-digest (the statement is the one the input commits to), and its witness holds that statement's
-claims (`NodeRelation`). `GuestKnowledgeSoundness` (below) says this of what the decoder
-program outputs on every valid execution. -/
+digest (the statement is the one the input commits to), the statement's vault chains are the
+Rust's (`NodeStatement.VaultsWellFormed`: a statement the Rust's claims can be), and its witness
+holds that statement's claims (`NodeRelation`). `GuestKnowledgeSoundness` (below) says this of
+what the decoder program outputs on every valid execution. -/
 def ExplainsPublicInput (guest : LeanIsaProgram) (input : PublicInput)
     (decoding : SeedStatementAndWitness) : Prop :=
   statementDigest decoding.seed decoding.statement = publicInputDigest input ∧
+    decoding.statement.VaultsWellFormed ∧
     NodeRelation (bytecodeWords guest) decoding.seed decoding.statement decoding.witness
 
 /-- **The candidate collisions** of two statements' digests: the pairs of inputs of the three
@@ -352,26 +361,21 @@ def collisionCandidates (seed : Digest) (statement : NodeStatement) (seed' : Dig
 def HasCollision (pairs : List (List UInt8 × List UInt8)) : Prop :=
   ∃ p ∈ pairs, p.1 ≠ p.2 ∧ keccak256 p.1 = keccak256 p.2
 
-/-- **What a statement's digest records of it**: its claims, its two deferred claims, and its vault
-chains' cells (`Vault.vaultCells`), which keep only the first `Vault.vaultSlots` chains, each
-32-byte field's first 32 bytes and the generation's low 16 hexadecimal digits (`vault_cells`,
-`crates/aggregation/src/statement.rs`): two statements agree when these are equal. -/
-def DigestAgrees (statement statement' : NodeStatement) : Prop :=
-  statement.claims = statement'.claims ∧ statement.deferredClaim = statement'.deferredClaim ∧
-    statement.matrixClaim = statement'.matrixClaim ∧
-    Vault.vaultCells statement.vaults = Vault.vaultCells statement'.vaults
-
-/-- **The statement's digest binds the seed and what it records of the statement**: two statements
-whose deferred claims have the shape of one bytecode and whose digests (under two seeds) are equal
-agree (`DigestAgrees`) under the same seed, or one of the candidate pairs is a Keccak-256
-collision. The shape fixes the length of the deferred claim's point, which the digest does not
-record. Proved by `LeanVM.Guest.Binding.digest_binds`. -/
+/-- **The statement's digest binds the seed and the statement**: two statements whose deferred
+claims have the shape of one bytecode, whose vault chains are the Rust's (`VaultsWellFormed`), and
+whose digests (under two seeds) are equal are the same statement under the same seed, or one of the
+candidate pairs is a Keccak-256 collision. The shape fixes the length of the deferred claim's
+point, which the digest does not record; the vault chains enter only through their cells
+(`Vault.vaultCells`: the first `Vault.vaultSlots` chains, each 32-byte field's first 32 bytes, the
+generation's low 16 hexadecimal digits), which record all of a chain of the Rust's type. Proved by
+`LeanVM.Guest.Binding.digest_binds`. -/
 def StatementDigestBinds : Prop :=
   ∀ (bytecode : List K) (seed seed' : Digest) (statement statement' : NodeStatement),
     statement.deferredClaim.HasBytecodeShape bytecode →
     statement'.deferredClaim.HasBytecodeShape bytecode →
+    statement.VaultsWellFormed → statement'.VaultsWellFormed →
     statementDigest seed statement = statementDigest seed' statement' →
-    (seed = seed' ∧ DigestAgrees statement statement') ∨
+    (seed = seed' ∧ statement = statement') ∨
       HasCollision (collisionCandidates seed statement seed' statement')
 
 /-- The guest program's deployed seed: its Fiat-Shamir IV (`fs_seed`,

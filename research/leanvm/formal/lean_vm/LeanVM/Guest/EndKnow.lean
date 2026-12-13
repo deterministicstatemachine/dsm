@@ -115,17 +115,19 @@ theorem guest_knowledge_of (h : SoundHyps W) : MemoryGuestKnowledge guestProgram
 
 /-- **What a consumer learns**: a valid execution of the guest on the digest of its statement
 `s₀` under the seed `iv` (`s₀`'s deferred claim of the bytecode's shape: `bytecode`'s `23`
-coordinates, which the outer verifier's check that it holds implies) decodes to
-`iv` and a statement that agrees with `s₀` (`DigestAgrees`), or its memory and `s₀` give a
-Keccak-256 collision among the explicit candidates. -/
+coordinates, which the outer verifier's check that it holds implies; its vault chains the Rust's,
+which the outer verifier checks before it hashes them) decodes to
+`iv` and `s₀`, or its memory and `s₀` give a Keccak-256 collision among the explicit
+candidates. -/
 theorem decode_binds_of (h : SoundHyps W) {input : PublicInput} {t : Execution guestProgram}
     (hv : ValidExecution guestProgram input t) {iv : Digest} {s₀ : NodeStatement}
-    (hs₀ : s₀.deferredClaim.HasBytecodeShape bytecode) (hpub : publicInputDigest input = statementDigest iv s₀) :
-    ((decodeWith W t.memory).seed = iv ∧ DigestAgrees (decodeWith W t.memory).statement s₀) ∨
+    (hs₀ : s₀.deferredClaim.HasBytecodeShape bytecode) (hw₀ : s₀.VaultsWellFormed)
+    (hpub : publicInputDigest input = statementDigest iv s₀) :
+    ((decodeWith W t.memory).seed = iv ∧ (decodeWith W t.memory).statement = s₀) ∨
       HasCollision (collisionCandidates (decodeWith W t.memory).seed
         (decodeWith W t.memory).statement iv s₀) := by
-  obtain ⟨hd, hrel⟩ := guest_knowledge_of h input t hv
-  exact decoded_binds hs₀ hrel.hasBytecodeShape hpub hd
+  obtain ⟨hd, hw, hrel⟩ := guest_knowledge_of h input t hv
+  exact decoded_binds hs₀ hrel.hasBytecodeShape hw₀ hw hpub hd
 
 /-- **Soundness, the existential form**: a valid execution of the guest on `input` gives a seed
 and a statement of the input's digest of the guest's shape that a witness holds (`NodeRelation`). -/
@@ -133,7 +135,7 @@ theorem guest_sound_of (h : SoundHyps W) (input : PublicInput) (t : Execution gu
     (hv : ValidExecution guestProgram input t) :
     ∃ seed s, statementDigest seed s = publicInputDigest input ∧ s.deferredClaim.HasBytecodeShape bytecode ∧
       ∃ w, NodeRelation bytecode seed s w := by
-  obtain ⟨hd, hrel⟩ := guest_knowledge_of h input t hv
+  obtain ⟨hd, -, hrel⟩ := guest_knowledge_of h input t hv
   exact ⟨_, _, hd, hrel.hasBytecodeShape, _, hrel⟩
 
 /-! ## With B1's witnesses -/
@@ -161,11 +163,12 @@ theorem guest_knowledge_V {piOf : Reader → Val → FrameMap → Protocol.Compi
 theorem decode_binds_V {piOf : Reader → Val → FrameMap → Protocol.Compile.Proof} (hb2 : B2SoundL)
     (hv : B1.Main.SubSoundW bytecode piOf) {input : PublicInput} {t : Execution guestProgram}
     (hvt : ValidExecution guestProgram input t) {iv : Digest} {s₀ : NodeStatement}
-    (hs₀ : s₀.deferredClaim.HasBytecodeShape bytecode) (hpub : publicInputDigest input = statementDigest iv s₀) :
-    ((decodeV piOf t.memory).seed = iv ∧ DigestAgrees (decodeV piOf t.memory).statement s₀) ∨
+    (hs₀ : s₀.deferredClaim.HasBytecodeShape bytecode) (hw₀ : s₀.VaultsWellFormed)
+    (hpub : publicInputDigest input = statementDigest iv s₀) :
+    ((decodeV piOf t.memory).seed = iv ∧ (decodeV piOf t.memory).statement = s₀) ∨
       HasCollision (collisionCandidates (decodeV piOf t.memory).seed
         (decodeV piOf t.memory).statement iv s₀) :=
-  decode_binds_of (soundHyps_of_sub hb2 hv) hvt hs₀ hpub
+  decode_binds_of (soundHyps_of_sub hb2 hv) hvt hs₀ hw₀ hpub
 
 end
 end LeanVM.Guest.End

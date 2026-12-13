@@ -30,16 +30,23 @@ inductive PC where
   | fpg (e : ℕ)
   deriving DecidableEq, Repr
 
-/-- A call site: its argument and return values (by number), the cell holding the callee's
-frame pointer, the return pc, and the cell a fused dispatch reads its target into (`0` if
-none). -/
+/-- A call site: its callee (`""` for a fused dispatch, whose callee is the table's), its argument
+and return values (by number), the cell holding the callee's frame pointer, the return pc, and
+the cell a fused dispatch reads its target into (`0` if none). -/
 structure Site where
+  f : String
   args : List ℕ
   rets : List ℕ
   q : ℕ
   r : ℕ
   tgt : ℕ
   deriving DecidableEq, Repr
+
+/-- Site `s` is the site of a call of `f` with these argument and return values (by number): its
+callee is `f`, or it is a dispatch's (callee `""`), and its values are these. Calls of different
+callees with the same values have different sites. -/
+def Site.keys (s : Site) (f : String) (args rets : List ℕ) : Bool :=
+  (s.f.isEmpty || s.f == f) && s.args == args && s.rets == rets
 
 /-- What a function's frame holds beyond its core values: the fixed cells `stat`, the call sites,
 the table jumps `(selector value, target cell, table base)`, the range checks' temporaries and

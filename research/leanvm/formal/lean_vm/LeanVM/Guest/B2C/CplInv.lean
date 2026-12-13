@@ -224,7 +224,7 @@ theorem cw_call (hG : X.G = glob.restrict X.callees) {f : String} {args rets : L
     (h : (cw X (.call f args rets :: ss) st).ok = true) :
     ∃ e q r j sr, st.seg.exit.kind = .call (.gp e) q r ∧ calleeC X e = some j ∧
       f = (X.G.sig j).name ∧ args.length = (X.G.sig j).nargs ∧ rets.length = (X.G.sig j).nret ∧
-      X.entry ≤ r ∧ st.seg.exit.succ = [r - X.entry] ∧ siteOk X args rets q r 0 = true ∧
+      X.entry ≤ r ∧ st.seg.exit.succ = [r - X.entry] ∧ siteOk X f args rets q r 0 = true ∧
       bitK st.uq q = false ∧ inFrame X.fs (q :: (args ++ rets).map X.loc.cell) = true ∧ f ≠ X.name ∧
       afterC X st q r (setK st.uq q) (callFC X args ((X.G.sig j).env.map (·.1)) r) args rets = .ok sr ∧
       cw X (.call f args rets :: ss) st = cw X ss sr := by
@@ -236,7 +236,7 @@ theorem cw_call (hG : X.G = glob.restrict X.callees) {f : String} {args rets : L
       obtain ⟨-, -, -, rfl, hjc⟩ := calleeS_spec hG hj
       cases hc : (f == (X.G.sig j).name && Nat.beq args.length (X.G.sig j).nargs &&
           Nat.beq rets.length (X.G.sig j).nret && Nat.ble X.entry r &&
-          st.seg.exit.succ == [r - X.entry] && siteOk X args rets q r 0 && !bitK st.uq q &&
+          st.seg.exit.succ == [r - X.entry] && siteOk X f args rets q r 0 && !bitK st.uq q &&
           inFrame X.fs (q :: (args ++ rets).map X.loc.cell) && !(f == X.name))
       · rw [hc] at h; cases h
       rw [hc] at h
@@ -256,7 +256,7 @@ theorem cw_dispatch {v : V} {fs : List String} {args rets : List V} {ss : List C
     ∃ t q r base sr, st.seg.exit.kind = .call (.cell t) q r ∧ tblRead t st.its = some (X.loc.cell v, base) ∧
       v = V.n v.idx ∧ selOk X st v = true ∧
       tcOk X base args.length rets.length 0 fs = true ∧ X.entry ≤ r ∧
-      st.seg.exit.succ = [r - X.entry] ∧ siteOk X args rets q r t = true ∧
+      st.seg.exit.succ = [r - X.entry] ∧ fs.all (fun g ↦ siteOk X g args rets q r t) = true ∧
       bitK st.uq q = false ∧ bitK st.uq t = false ∧ q ≠ t ∧
       inFrame X.fs (t :: q :: X.loc.cell v :: (args ++ rets).map X.loc.cell) = true ∧
       (∀ g ∈ fs, g ≠ X.name) ∧
@@ -270,7 +270,8 @@ theorem cw_dispatch {v : V} {fs : List String} {args rets : List V} {ss : List C
     · rename_i o1 base htb
       cases hc : (Nat.beq o1 (X.loc.cell v) && v.path.isEmpty && Nat.beq v.tag 0 && selOk X st v &&
           tcOk X base args.length rets.length 0 fs &&
-          Nat.ble X.entry r && st.seg.exit.succ == [r - X.entry] && siteOk X args rets q r t &&
+          Nat.ble X.entry r && st.seg.exit.succ == [r - X.entry] &&
+            fs.all (fun g ↦ siteOk X g args rets q r t) &&
           !bitK st.uq q && !bitK st.uq t && !Nat.beq q t &&
           inFrame X.fs (t :: q :: o1 :: (args ++ rets).map X.loc.cell) &&
           fs.all (fun g ↦ !(g == X.name)))
@@ -323,7 +324,7 @@ theorem cw_callIf (hG : X.G = glob.restrict X.callees) {c : V} {f : String} {arg
       inFrame X.fs (X.loc.cell c :: args.map X.loc.cell) = true ∧
     ((∃ e q r j st' oc' od of x' se t sr, x.kind = .call (.gp e) q r ∧ calleeC X e = some j ∧
         f = (X.G.sig j).name ∧ args.length = (X.G.sig j).nargs ∧ (X.G.sig j).nret = 0 ∧
-        X.entry ≤ r ∧ x.succ = [r - X.entry] ∧ siteOk X args [] q r 0 = true ∧
+        X.entry ≤ r ∧ x.succ = [r - X.entry] ∧ siteOk X f args [] q r 0 = true ∧
         bitK st.uq q = false ∧ inFrame X.fs [q] = true ∧ f ≠ X.name ∧
         brAtC X { st with fr := (q, callFC X args ((X.G.sig j).env.map (·.1)) r) :: st.fr } =
           .ok (st', oc', od, of, x') ∧ cellK X st' od = true ∧ cellK X st' of = true ∧
@@ -333,7 +334,7 @@ theorem cw_callIf (hG : X.G = glob.restrict X.callees) {c : V} {f : String} {arg
           cw X ss { sr with cnt := Cnt.max se.cnt st'.cnt, uq := setK st.uq q }) ∨
      (∃ e S st' oc' od of x' se, x.kind = .jump (.gp e) (.fpg S) ∧ ss = [.ret []] ∧ e = X.entry ∧
         f = X.name ∧ S = X.fs ∧ args.length = X.nargs ∧ X.nret = 0 ∧ X.main = false ∧
-        siteC X args [] = none ∧ brAtC X { st with nx := (argFC X.loc 2 args ++ [(0, .hdr 0), (1, .hdr 1)] ++
+        siteC X f args [] = none ∧ brAtC X { st with nx := (argFC X.loc 2 args ++ [(0, .hdr 0), (1, .hdr 1)] ++
           X.self.map (fun o ↦ (o, FC.self))) } = .ok (st', oc', od, of, x') ∧
         cellK X st' od = true ∧ cellK X st' of = true ∧ st'.cnt.le X.pmax = true ∧
         endAtC X st' = .ok se ∧ se.seg.exit.kind = .ret ∧ se.cnt.le X.pmax = true ∧
@@ -357,7 +358,7 @@ theorem cw_callIf (hG : X.G = glob.restrict X.callees) {c : V} {f : String} {arg
         obtain ⟨-, -, -, rfl, hjc⟩ := calleeS_spec hG hj
         cases hc : (f == (X.G.sig j).name && Nat.beq args.length (X.G.sig j).nargs &&
             Nat.beq (X.G.sig j).nret 0 && Nat.ble X.entry r && x.succ == [r - X.entry] &&
-            siteOk X args [] q r 0 && !bitK st.uq q && inFrame X.fs [q] && !(f == X.name))
+            siteOk X f args [] q r 0 && !bitK st.uq q && inFrame X.fs [q] && !(f == X.name))
         · rw [hc] at h; cases h
         rw [hc] at h
         simp only [Bool.cond_true] at h ⊢
@@ -395,7 +396,7 @@ theorem cw_callIf (hG : X.G = glob.restrict X.callees) {c : V} {f : String} {arg
       right
       split at h
       · cases hc : (Nat.beq e X.entry && f == X.name && Nat.beq S X.fs &&
-            Nat.beq args.length X.nargs && Nat.beq X.nret 0 && !X.main && (siteC X args []).isNone)
+            Nat.beq args.length X.nargs && Nat.beq X.nret 0 && !X.main && (siteC X f args []).isNone)
         · rw [hc] at h; cases h
         rw [hc] at h
         simp only [Bool.cond_true] at h ⊢

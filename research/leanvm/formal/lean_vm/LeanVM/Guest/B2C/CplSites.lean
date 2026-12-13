@@ -114,7 +114,7 @@ theorem calls_appendC (a b : List Ev) : calls (a ++ b) = calls a ++ calls b := b
 
 /-- A call's site cells, at a site the check accepts. -/
 theorem cells_of_site {X : CX} (hX : X.sites = (plumbOf j).sites) {c : Call} {q r t : ℕ}
-    (h : siteOk X c.args c.rets q r t = true) : ∀ x ∈ siteCellsC j c, x = q ∨ (t ≠ 0 ∧ x = t) := by
+    (h : siteOk X c.f c.args c.rets q r t = true) : ∀ x ∈ siteCellsC j c, x = q ∨ (t ≠ 0 ∧ x = t) := by
   obtain ⟨s, hs, hq, -, ht⟩ := siteOk_spec h
   rw [siteC_eq hX] at hs
   intro x hx
@@ -274,9 +274,9 @@ theorem u_dispatch (hX : X.sites = (plumbOf j).sites) (v : V) (fs : List String)
   intro hok
   obtain ⟨t, q, r, base, sr, -, -, -, -, -, -, -, hsite, hbq, hbt, -, -, -, haf, hcw⟩ := cw_dispatch hok
   obtain ⟨se, s', -, -, rfl⟩ := afterC_ok haf
-  have hg : ∀ g, SitesG j st.uq (calls [Ev.call g args rets]) (setK (setK st.uq q) t) := by
-    intro g
-    have hc := cells_of_site (c := ⟨g, args, rets, true⟩) hX hsite
+  have hg : ∀ g ∈ fs, SitesG j st.uq (calls [Ev.call g args rets]) (setK (setK st.uq q) t) := by
+    intro g hgf
+    have hc := cells_of_site (c := ⟨g, args, rets, true⟩) hX (List.all_eq_true.mp hsite g hgf)
     refine sitesG_one (fun x hx ↦ ?_) (fun x hx ↦ ?_)
       (fun x hx ↦ setK_mono _ _ _ (setK_mono _ _ _ hx))
     · rcases hc x hx with rfl | ⟨-, rfl⟩
@@ -290,12 +290,13 @@ theorem u_dispatch (hX : X.sites = (plumbOf j).sites) (v : V) (fs : List String)
   have hw1 : walk1 σ (.dispatch v fs args rets) = pick σ v args rets 0 fs := rfl
   rw [hcw] at hok
   obtain ⟨h1, h2⟩ := ih _ hok
-  have hpick : ∀ o, pick σ v args rets 0 fs = o → o ≠ .stuck → ∃ g, o = .fall [Ev.call g args rets] := by
+  have hpick : ∀ o, pick σ v args rets 0 fs = o → o ≠ .stuck →
+      ∃ g ∈ fs, o = .fall [Ev.call g args rets] := by
     intro o ho hs
     cases o with
     | fall e1 =>
       obtain ⟨k, hk, -, rfl⟩ := tbl_pick (σ := σ) fs 0 ho
-      exact ⟨_, rfl⟩
+      exact ⟨_, List.getElem_mem hk, rfl⟩
     | ret _ _ =>
       rcases pick_noRetC (σ := σ) (x := v) (a := args) (r := rets) fs 0 with ⟨e', h⟩ | h <;> rw [h] at ho <;>
         cases ho
@@ -304,7 +305,7 @@ theorem u_dispatch (hX : X.sites = (plumbOf j).sites) (v : V) (fs : List String)
   · rw [walk, hw1] at hw
     by_cases hs : pick σ v args rets 0 fs = .stuck
     · rw [hs] at hw; cases hw
-    obtain ⟨g, hg'⟩ := hpick _ rfl hs
+    obtain ⟨g, hgf, hg'⟩ := hpick _ rfl hs
     rw [hg'] at hw
     cases hws : walk σ ss with
     | fall e2 =>
@@ -312,13 +313,13 @@ theorem u_dispatch (hX : X.sites = (plumbOf j).sites) (v : V) (fs : List String)
       simp only [Out.seq, Out.pre, Out.fall.injEq] at hw
       subst hw
       rw [calls_appendC]
-      exact sitesG_append (hg g) (h1 e2 hws J c u (hcw ▸ hj))
+      exact sitesG_append (hg g hgf) (h1 e2 hws J c u (hcw ▸ hj))
     | ret _ _ => rw [hws] at hw; cases hw
     | stuck => rw [hws] at hw; cases hw
   · rw [walk, hw1] at hw
     by_cases hs : pick σ v args rets 0 fs = .stuck
     · rw [hs] at hw; cases hw
-    obtain ⟨g, hg'⟩ := hpick _ rfl hs
+    obtain ⟨g, hgf, hg'⟩ := hpick _ rfl hs
     rw [hg'] at hw
     cases hws : walk σ ss with
     | fall _ => rw [hws] at hw; cases hw
@@ -327,7 +328,7 @@ theorem u_dispatch (hX : X.sites = (plumbOf j).sites) (v : V) (fs : List String)
       simp only [Out.seq, Out.pre, Out.ret.injEq] at hw
       obtain ⟨rfl, rfl⟩ := hw
       rw [calls_appendC]
-      exact sitesP_append (hg g) (h2 e2 _ hws)
+      exact sitesP_append (hg g hgf) (h2 e2 _ hws)
     | stuck => rw [hws] at hw; cases hw
 
 theorem u_callIf (hX : X.sites = (plumbOf j).sites) (hG : X.G = glob.restrict X.callees) (c : V) (f : String) (args : List V)

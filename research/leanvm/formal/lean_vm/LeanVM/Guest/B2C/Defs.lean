@@ -95,9 +95,9 @@ noncomputable def pathRets (t : Tree) : List V :=
     | _ => []
   | none => []
 
-/-- The call site of a call, by its values. -/
+/-- The call site of a call, by its callee and values (`Site.keys`). -/
 noncomputable def siteOf (j : ℕ) (c : Call) : Option Site :=
-  (plumbOf j).sites.find? fun s => s.args == c.args.map (·.idx) && s.rets == c.rets.map (·.idx)
+  (plumbOf j).sites.find? fun s => s.keys c.f (c.args.map (·.idx)) (c.rets.map (·.idx))
 
 /-- The entry pc of a function, by name. -/
 noncomputable def entryOf (f : String) : ℕ :=

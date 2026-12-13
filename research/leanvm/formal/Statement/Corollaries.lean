@@ -23,13 +23,12 @@ namespace LeanVM.Node
 open LeanVM.Parameters LeanVM.Semantics LeanVM.Protocol LeanVM.Protocol.KeccakHash
 open LeanVM.Protocol.Compile LeanVM.Protocol.Verifier
 
-/-- **The decoding `decoding` explains the statement `statement`**: it is the deployed seed, a
-statement that agrees with `statement` on what the digest records (`DigestAgrees`), and a witness
-holding `statement`; or the decoded seed and statement, with the deployed seed and `statement`, give
-a Keccak-256 collision among the candidates. -/
+/-- **The decoding `decoding` explains the statement `statement`**: it is the deployed seed,
+`statement` and a witness holding `statement`; or the decoded seed and statement, with the deployed
+seed and `statement`, give a Keccak-256 collision among the candidates. -/
 def ExplainsStatement (guest : LeanIsaProgram) (statement : NodeStatement)
     (decoding : SeedStatementAndWitness) : Prop :=
-  (decoding.seed = deployedSeed guest ∧ DigestAgrees decoding.statement statement ∧
+  (decoding.seed = deployedSeed guest ∧ decoding.statement = statement ∧
       NodeRelation (bytecodeWords guest) (deployedSeed guest) statement decoding.witness) ∨
     HasCollision
       (collisionCandidates decoding.seed decoding.statement (deployedSeed guest) statement)
@@ -39,7 +38,9 @@ open OracleComp OracleSpec in
 `LeanVm.lean`, the adversary, querying `π` and `π⁻¹`, outputs a proof. The event: the verifier
 accepts it as a proof of `guest` on the digest, under the deployed seed, of a statement `statement`
 whose deferred claim holds of the guest program's bytecode (`DeferredBytecodeClaim.HoldsWithShape`, as the
-deployed outer verifier checks by recomputing it), and yet the execution the knowledge extractor
+deployed outer verifier checks by recomputing it) and whose vault chains are the Rust's
+(`NodeStatement.VaultsWellFormed`, as the deployed outer verifier checks before it hashes them,
+`is_sorted`), and yet the execution the knowledge extractor
 `extractor` reads off the adversary's transcript and the proof does not explain `statement`: no
 execution is extracted, or the decoder program `guestWitnessDecoder`, run on it within its budget
 (`LeanVmGuest.lean`), outputs the encoding of no decoding that explains `statement`
@@ -60,7 +61,7 @@ def AggregateSound (guest : LeanIsaProgram) (guestWitnessDecoder : LeanVM.Cost.M
     Pr{let outcome ← knowledgeSoundnessExperiment adversary}[∃ statement : NodeStatement,
       outcome.accepted ∧ outcome.program = guest ∧
       publicInputDigest outcome.input = statementDigest (deployedSeed guest) statement ∧
-      statement.deferredClaim.HoldsWithShape (bytecodeWords guest) ∧
+      statement.deferredClaim.HoldsWithShape (bytecodeWords guest) ∧ statement.VaultsWellFormed ∧
       ¬ ∃ execution, ∃ decoding : SeedStatementAndWitness,
         extractor outcome.program outcome.input outcome.transcript outcome.proof = some execution ∧
         Cost.outputWithin guestWitnessDecoder guestWitnessDecoderSizeBound
@@ -117,8 +118,9 @@ programs (two parameters of the same type: every use names them). -/
 structure Corollaries
     (leanVmKnowledgeExtractor guestWitnessDecoder : LeanVM.Cost.MachineProgram) : Prop where
   /-- An accepted proof of the leanISA guest program on the digest of `s` under the deployed seed,
-  `s`'s deferred claim holding, is explained by the execution the extractor program extracts (the
-  decoder program outputs, on it, the encoding of that seed, `s` and a witness holding `s`) or by a
+  `s`'s deferred claim holding and its vault chains the Rust's, is explained by the execution the
+  extractor program extracts (the decoder program outputs, on it, the encoding of that seed, `s`
+  and a witness holding `s`) or by a
   Keccak-256 collision, except with the bound of `leanVmKnowledgeSoundness`: from
   `leanVmKnowledgeSoundness`, `guestKnowledgeSoundness` and `statementDigestBinds`. Claims held
   through children carry no knowledge of their own (`AggregateSound`). -/

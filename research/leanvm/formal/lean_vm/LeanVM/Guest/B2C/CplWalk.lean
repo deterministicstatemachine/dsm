@@ -774,12 +774,13 @@ theorem posZ_fr (H : WH L j fp X segs wJ wenv σ es vs kfps hdr ck) {st : CW} {W
     · exact hp.ok.fr x hx, hp.ok.tg, hp.ok.nx⟩, hp.run, hp.fresh, hp.nm, hp.ix⟩
 
 theorem siteC_eq {X : CX} (hs : X.sites = (plumbOf j).sites) (c : Call) :
-    siteC X c.args c.rets = siteOf j c := by
+    siteC X c.f c.args c.rets = siteOf j c := by
   unfold siteC siteOf
   rw [hs]
 
-theorem siteOk_spec {X : CX} {args rets : List V} {q r t : ℕ} (h : siteOk X args rets q r t = true) :
-    ∃ s, siteC X args rets = some s ∧ s.q = q ∧ s.r = r ∧ s.tgt = t := by
+theorem siteOk_spec {X : CX} {f : String} {args rets : List V} {q r t : ℕ}
+    (h : siteOk X f args rets q r t = true) :
+    ∃ s, siteC X f args rets = some s ∧ s.q = q ∧ s.r = r ∧ s.tgt = t := by
   unfold siteOk at h
   split at h
   · rename_i s hs
@@ -793,7 +794,7 @@ holds it, it holds the arguments, the self frame pointer cells, the caller's fra
 the return pc, and it returns there. -/
 theorem call_frame (H : WH L j fp X segs wJ wenv σ es vs kfps hdr ck) {n : ℕ} {c : Call}
     (hci : (calls es)[n]? = some c) {j' : ℕ} (hj1 : 2 ≤ j') (hj2 : j' < nFns)
-    (hf : c.f = (coreOf j').name) {s0 : Site} (hs0 : siteC X c.args c.rets = some s0)
+    (hf : c.f = (coreOf j').name) {s0 : Site} (hs0 : siteC X c.f c.args c.rets = some s0)
     (hnl : (coreOf j).loop = true → n + 1 < (calls es).length)
     (hin : inFrame X.fs (s0.q :: c.args.map X.loc.cell) = true) {selfs : List ℕ}
     (hsf : ∀ o ∈ selfs, o ∈ (certOf j').facts.env.map (·.1)) :

@@ -1669,11 +1669,12 @@ structure St where
   read through selector cell `o` from the table at `b`, into the arms `succ`. -/
   chainEnd : Option (ℕ × ℕ × ℕ × List ℕ) := none
 
-/-- What the walk finds: failures, the call sites `(args, rets, q, r, target)` and the table
-jumps `(selector, target, base)`. -/
+/-- What the walk finds: failures, the call sites `(callee, args, rets, q, r, target)` (the callee
+`""` for a fused dispatch, whose callee is the table's) and the table jumps
+`(selector, target, base)`. -/
 structure Out where
   fails : Array String := #[]
-  sites : Array (List ℕ × List ℕ × ℕ × ℕ × Option ℕ) := #[]
+  sites : Array (String × List ℕ × List ℕ × ℕ × ℕ × Option ℕ) := #[]
   arms : Array (ℕ × ℕ × ℕ) := #[]
   /-- The most instructions of each opcode a path to a return passes. -/
   best : List ℕ := [0, 0, 0, 0, 0, 0, 0]
@@ -2161,6 +2162,10 @@ partial def block (ss : List Core.Stmt) (p : Pos) (st : St) (top : Bool := false
           p := (J, 0); st := st2; moved := false
         | none => return none
       | .call _ args rets | .dispatch _ _ args rets =>
+        -- the site's callee: the call's, or `""` for a dispatch (`B2C.Site.keys`)
+        let fk : String := match s with
+          | .call g _ _ => g
+          | _ => ""
         let s0 ← getSeg p.1
         let x := s0.exit
         let .call pt q r := x.kind | throw (s!"call kind at {p}")
@@ -2173,7 +2178,7 @@ partial def block (ss : List Core.Stmt) (p : Pos) (st : St) (top : Bool := false
         let tg : Option ℕ := match pt with
           | .cell t => some t
           | _ => none
-        modify fun o => { o with sites := o.sites.push (args.map (·.idx), rets.map (·.idx), q, r, tg) }
+        modify fun o => { o with sites := o.sites.push (fk, args.map (·.idx), rets.map (·.idx), q, r, tg) }
         let uq := st.uq ||| (1 <<< q) ||| (match pt with
           | .cell t => 1 <<< t
           | _ => 0)
@@ -2192,7 +2197,7 @@ partial def block (ss : List Core.Stmt) (p : Pos) (st : St) (top : Bool := false
         envCheck st2 sr
         let fcs' := fcs ++ rets.zipIdx.map fun (v, k) => (2 + args.length + k, FC.val (c.cell v.idx))
         p := (rr, 0); st := { st2 with frames := st2.frames.insert q fcs' }; moved := !rets.isEmpty
-      | .callIf cv _ args =>
+      | .callIf cv fk args =>
         let (q, oc, od, of, x) ← peekBranch p
         unless oc == c.cell cv.idx do fail s!"callIf cond cell {oc}"
         match x.kind with
@@ -2200,7 +2205,7 @@ partial def block (ss : List Core.Stmt) (p : Pos) (st : St) (top : Bool := false
           let fcs := (args.zipIdx.map fun (a, k) => (2 + k, FC.val (c.cell a.idx))) ++
             (c.envOf e).map (·, FC.self) ++ [(1, FC.fp), (0, FC.pc r)]
           if st.frames.contains fq then fail s!"frame cell {fq} reused"
-          modify fun o => { o with sites := o.sites.push (args.map (·.idx), [], fq, r, none) }
+          modify fun o => { o with sites := o.sites.push (fk, args.map (·.idx), [], fq, r, none) }
           -- the setup is before the branch: re-pass with the frame known
           let (_, st2, _) ← toEnd p { st with frames := st.frames.insert fq fcs }
           let st2 := { st2 with cnt := bump st2.cnt 4 }
@@ -2617,14 +2622,18 @@ def plumbOfFn (T : Tables) (fns : Array CompiledFunction) (selfByEntry : Std.Has
   let st0 : Cpl.St := cf.params.foldl (fun st v => Cpl.nameV cell st v.idx) st00
   let (_, out) ← ((Cpl.block cf.body (0, 0) st0 (top := true)).run ctx).run {}
   unless out.fails.isEmpty do throw s!"completeness ({out.fails.size} fails): {out.fails.toList.take 12}"
-  -- one site per key, its cells apart from the values and the fixed cells, and from each other
-  let mut byKey : Std.HashMap (List ℕ × List ℕ) (ℕ × ℕ × Option ℕ) := {}
+  -- one site per key `(callee, args, rets)`, its cells apart from the values and the fixed cells,
+  -- and from each other; a dispatch's site (callee `""`, which `B2C.Site.keys` takes for any
+  -- callee) shares its values with no other site
+  let mut byKey : Std.HashMap (String × List ℕ × List ℕ) (ℕ × ℕ × Option ℕ) := {}
   let mut used : Std.HashSet ℕ := {}
-  for (a, r, q, rp, tg) in out.sites do
-    match byKey.get? (a, r) with
-    | some x => if x != (q, rp, tg) then throw s!"{f.name}: site {a} {r} ambiguous"
+  for (g, a, r, q, rp, tg) in out.sites do
+    match byKey.get? (g, a, r) with
+    | some x => if x != (q, rp, tg) then throw s!"{f.name}: site {g} {a} {r} ambiguous"
     | none =>
-      byKey := byKey.insert (a, r) (q, rp, tg)
+      if byKey.toList.any fun ((g', a', r'), _) => a' == a && r' == r && (g == "" || g' == "") then
+        throw s!"{f.name}: dispatch site {a} {r} shared"
+      byKey := byKey.insert (g, a, r) (q, rp, tg)
       for c in q :: tg.toList do
         if vcells.contains c || plumb.contains c || used.contains c then
           throw s!"{f.name}: site cell {c} not apart"
@@ -2643,8 +2652,8 @@ def plumbOfFn (T : Tables) (fns : Array CompiledFunction) (selfByEntry : Std.Has
     | .k (k0, k1) => s!"(.k {k0} {k1})"
     | .fpg e => s!"(.fpg {e})"
   let stat := (plumb.toList.mergeSort (·.1 ≤ ·.1)).map fun (o, pc) => s!"({o}, {pcText pc})"
-  let sites := (byKey.toList.mergeSort (fun a b => a.2.2.1 ≤ b.2.2.1)).map fun ((a, r), (q, rp, tg)) =>
-    s!"⟨{listText (a.map toString)}, {listText (r.map toString)}, {q}, {rp}, {tg.getD 0}⟩"
+  let sites := (byKey.toList.mergeSort (fun a b => a.2.2.1 ≤ b.2.2.1)).map fun ((g, a, r), (q, rp, tg)) =>
+    s!"⟨{repr g}, {listText (a.map toString)}, {listText (r.map toString)}, {q}, {rp}, {tg.getD 0}⟩"
   let atoms := allAtoms cf.body
   let tmps := atoms.flatMap fun
     | .rangeCheck _ _ t1 t2 _ => [t1, t2]

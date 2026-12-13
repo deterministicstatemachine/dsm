@@ -68,7 +68,7 @@ def MemoryAggregateSound (guest : LeanIsaProgram) (decode : MemoryDecoder)
     Common.QueryCostAtMost A Common.permutationCallCost Q → Q ≤ 2 ^ 128 →
     Pr{let z ← knowledgeSoundnessExperiment A}[∃ s : NodeStatement, z.accepted ∧ z.program = guest ∧
       publicInputDigest z.input = statementDigest (deployedSeed guest) s ∧
-      s.deferredClaim.HasBytecodeShape (bytecodeWords guest) ∧
+      s.deferredClaim.HasBytecodeShape (bytecodeWords guest) ∧ s.VaultsWellFormed ∧
       ¬ ∃ t, extractor z.program z.input z.transcript z.proof = some t ∧
         ExplainsStatement guest s (decode t.memory)] ≤
       (Q + 2 ^ 14 : ℝ≥0∞) * (2 : ℝ≥0∞)⁻¹ ^ 125 +
@@ -125,12 +125,12 @@ theorem aggregate_sound_outer_dec {dec : MemoryDecoder} (h : MemoryGuestKnowledg
     MemoryAggregateSound guestProgram dec transcriptExtractor := by
   intro A Q hA hQ
   refine le_trans (prEvent_mono _ _ _ ?_) (aggregate_knowledge_dec h A Q hA hQ)
-  rintro z ⟨s, hb, hprog, hpub, hs, hno⟩
+  rintro z ⟨s, hb, hprog, hpub, hs, hw₀, hno⟩
   refine ⟨hb, hprog, ?_⟩
-  rintro ⟨t, hx, hd, hrel⟩
+  rintro ⟨t, hx, hd, hw, hrel⟩
   refine hno ⟨t, hx, ?_⟩
-  rcases decoded_binds hs hrel.hasBytecodeShape hpub hd with ⟨h1, h2⟩ | hc
-  · exact Or.inl ⟨h1, h2, h1 ▸ nodeRelation_of_agrees h2 hrel⟩
+  rcases decoded_binds hs hrel.hasBytecodeShape hw₀ hw hpub hd with ⟨h1, h2⟩ | hc
+  · exact Or.inl ⟨h1, h2, h1 ▸ h2 ▸ hrel⟩
   · exact Or.inr hc
 
 /-- **What the outer verifier's acceptance establishes** (`MemoryAggregateSound`), for `main`'s

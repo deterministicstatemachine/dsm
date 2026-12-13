@@ -495,10 +495,12 @@ being $\mathrm{PK.seed}$ then $\mathrm{PK.root}$ (\lean{claimListDigest},
 \texttt{crates/aggregation/src/statement.rs}); and $\enc(c)$ is the $16$-byte encodings of
 $z_1, \dots, z_{23}, v$; in the research build, $\mathit{vc}$ is the vault chains' $32$ cells
 (\lean{Vault.vaultCells}: the first two chains, each $32$-byte field's first $32$ bytes and the
-generation's low $16$ hexadecimal digits, zeros for an empty slot) and $m$ the deferred matrix
-claim's point and two values. The lists' lengths are bound by Keccak's padding;
+generation's low $16$ hexadecimal digits, a marker $1$, zeros for an empty slot) and $m$ the
+deferred matrix claim's point and two values. The lists' lengths are bound by Keccak's padding;
 the deferred claim's encoding carries no length, so deferred claims are told apart only at one
-shape. The guest program's public input is this $32$-byte digest.
+shape. The vault cells record all of a statement whose vault chains are the Rust's
+(\lean{NodeStatement.VaultsWellFormed}: at most two, as the outer verifier checks before it hashes
+them, \texttt{is\_sorted}; each $32$-byte field of $32$ bytes, the generation below $2^{64}$). The guest program's public input is this $32$-byte digest.
 
 The seed $\sigma$ is the Fiat-Shamir IV with which $G$ verifies its children's proofs, meant to be
 proofs of $G$ itself (the deferring verifier reads $G$'s bytecode only through its length, so it
@@ -575,13 +577,13 @@ and a probability.
 every valid execution $t$ of $G$ on any public input $x$, the decoder program $D$ outputs, within
 its budget, a seed $\sigma'$, a statement $s'$ and a witness $w'$ with
 \[
-\mathrm{dig}_{\sigma'}(s') = x \qquad\text{and}\qquad \mathrm{NodeRel}(B, \sigma', s', w').
+\mathrm{dig}_{\sigma'}(s') = x, \qquad s' \text{ well-formed}, \qquad\text{and}\qquad \mathrm{NodeRel}(B, \sigma', s', w'),
 \]
+$s'$ well-formed meaning its vault chains are the Rust's (\lean{NodeStatement.VaultsWellFormed}).
 \item \textbf{The digest binds} (\lean{StatementDigestBinds}). Let $(\sigma, s)$ and $(\sigma_0, s_0)$
-be seeds and statements whose deferred claims have the bytecode's shape. If
-$\mathrm{dig}_\sigma(s) = \mathrm{dig}_{\sigma_0}(s_0)$, then $\sigma = \sigma_0$ and $s$ and $s_0$
-agree on what the digest records (\lean{DigestAgrees}: their claims, their deferred claims and
-their vault chains' cells), or
+be seeds and statements whose deferred claims have the bytecode's shape and whose vault chains
+are the Rust's (\lean{NodeStatement.VaultsWellFormed}). If
+$\mathrm{dig}_\sigma(s) = \mathrm{dig}_{\sigma_0}(s_0)$, then $\sigma = \sigma_0$ and $s = s_0$, or
 Keccak-256 collides on one of three pairs of inputs (\lean{collisionCandidates}): those of the
 outer hash, of $H(\enc(\Cx))$ and of $H(\enc(\Cs))$. The DA digest enters the outer input as it
 is, so it needs no pair of its own.
@@ -597,12 +599,12 @@ $\mathrm{NodeRel}(B, \sigma', s', w')$ (\lean{lean_vm} proves this for its
 with $(\sigma_0, s_0) = (iv_G, s)$ then gives \lean{AggregateSound} (from the fields alone,
 \lean{LeanVM.corollaries_of_theorems}, \lean{lean_vm}): except with probability $\varepsilon(Q)$, if
 the verifier accepts a proof of $G$ on $\mathrm{dig}_{iv_G}(s)$, for any $s$ whose deferred claim
-holds (\lean{DeferredBytecodeClaim.HoldsWithShape}, as the outer verifier checks), the extracted execution $t$
+holds (\lean{DeferredBytecodeClaim.HoldsWithShape}, as the outer verifier checks) and whose vault
+chains are the Rust's (\lean{NodeStatement.VaultsWellFormed}, as it checks too), the extracted execution $t$
 \emph{explains} $s$
 (\lean{ExplainsStatement}):
 \begin{itemize}
-\item $D$ decodes $t$ to $(iv_G, s', w')$, $s'$ agreeing with $s$ (\lean{DigestAgrees}), with
-$\mathrm{NodeRel}(B, iv_G, s, w')$, or
+\item $D$ decodes $t$ to $(iv_G, s, w')$ with $\mathrm{NodeRel}(B, iv_G, s, w')$, or
 \item the decoded seed and statement, with $(iv_G, s)$, give a Keccak-256 collision among the
 three pairs.
 \end{itemize}
