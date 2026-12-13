@@ -162,7 +162,8 @@ pub struct EconomicFacts {
     /// digests computed in the program, its device's signature verified in it under the key over the digest given.
     pub successor: Option<(Vec<u8>, [u8; vault_step::spx::PK_BYTES], [u8; 32])>,
     /// Research build: a credit's own successor evidence (the payee's), opened as `successor` is, its fact the
-    /// credit's: it also names the evidence's embedded parent. At most one of the two is given.
+    /// credit's: it names the evidence's embedded parent and, of its operation, the recipient device, the policy
+    /// commit and the amount, what Core holds of a payee's own operation. At most one of the two is given.
     pub credit_successor: Option<(Vec<u8>, [u8; vault_step::spx::PK_BYTES], [u8; 32])>,
     /// A faucet claim's successor evidence (with its signer's key and signed digest), its fact after the successor's.
     pub faucet_successor: Option<(Vec<u8>, [u8; vault_step::spx::PK_BYTES], [u8; 32])>,
@@ -821,12 +822,11 @@ fn aggregate_node<P: Prover>(
         let opened = facts.successor.as_ref().map(|s| (s, false)).or(facts.credit_successor.as_ref().map(|s| (s, true)));
         hints.push("fx_succ_on", vec![bit(opened.is_some())]);
         if let Some(((evidence, key, signed), credit)) = opened {
+            // A transfer's successor or a credit's own, either with no authority policy or an `OnlineChecked` one after
+            // its operation's signature: the two lengths the program has a layout for.
             let Some(tail) = vault_step::econ_final_program::successor_tail(evidence) else {
                 return Err(AggregateError::InvalidInput("successor evidence of another layout than the program's"));
             };
-            if credit && tail != 0 {
-                return Err(AggregateError::InvalidInput("a credit's successor with an authority policy"));
-            }
             hints.push("fx_succ_tail", vec![bit(tail != 0)]);
             hints.push("fx_succ_credit", vec![bit(credit)]);
             for (name, entries) in vault_step::econ_final_program::successor_hints(evidence, key, signed) {

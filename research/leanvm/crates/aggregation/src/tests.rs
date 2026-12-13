@@ -2310,9 +2310,10 @@ fn a_payees_credit_is_a_step_in_the_node() {
 
 /// Research build: a facts node opens the payee's own successor evidence of Core's production credit and states the
 /// credit's successor fact, the one the credit's merge owes: the address, the chain tip over the evidence's fields
-/// (its embedded parent among them) equal to the C it carries, the operation digest, the payer's cleared digest,
-/// the embedded parent the acceptance's countersign names, and the device's signature verified in the evidence's
-/// bytes. Another parent byte, key or digest does not prove.
+/// (its embedded parent among them) equal to the C it carries, the operation digest, the embedded parent the
+/// acceptance's countersign names, the device's signature verified in the evidence's bytes, and what Core holds of
+/// the payee's own operation: its recipient the register's device, its asset and its amount the credit's. Another
+/// parent byte, key or digest does not prove.
 #[test]
 fn a_credit_successor_leaf_states_the_fact_the_credit_owes() {
     StableProver::init();
@@ -2328,10 +2329,12 @@ fn a_credit_successor_leaf_states_the_fact_the_credit_owes() {
         &c.manifest.successor_addr,
         &c.c_dsm_plus,
         &c.witness.operation_digest,
-        &payer.successor.cleared_operation_digest,
         &c.keys.fact.b_parent,
         &key,
         &signed,
+        &c.device,
+        &vault_step::econ_final_program::native_policy_commit(),
+        c.amount,
     );
     let fact = vault_step::econ_final_program::credit_successor_fact_of(&evidence, &c.genesis, &c.device, &key).expect("Core accepts it");
     assert_eq!(fact, owed, "the fact the credit's merge owes");

@@ -71,11 +71,31 @@ pub fn successor(addr: &D32, c: &D32, od: &D32, cleared: &D32, key: &[u8; PK_BYT
 }
 
 /// Research build: a credit's successor evidence at `addr` carries the relationship commitment `c` its fields hash to,
-/// over the embedded parent `parent` (the pair the acceptance's countersign names is `(parent, c)`), and an operation of
-/// digest `od` and cleared digest `cleared` (the payer's transfer, the one the credit's write set is of), and the
-/// device's signature in it, by `key` over `signed`, verifies.
-pub fn credit_successor(addr: &D32, c: &D32, od: &D32, cleared: &D32, parent: &D32, key: &[u8; PK_BYTES], signed: &D32) -> D32 {
-    b3(&[&h(TAG_CREDIT_SUCCESSOR, &[]), addr, c, od, cleared, parent, key, signed])
+/// over the embedded parent `parent` (the pair the acceptance's countersign names is `(parent, c)`), and an operation
+/// of digest `od`, and the device's signature in it, by `key` over `signed`, verifies. Of that operation, the payee's
+/// own, the fact states what Core holds of it and nothing else: it is a transfer to the device `to_device`, of
+/// `amount` of the token `policy_commit`. Core's `semantic_write_set` makes the write set a credit when the recipient
+/// is the register's own device, of the operation's `policy_commit` and `amount.value()`;
+/// `verify_operation_write_set` holds the balance mutation to that asset and amount, and `verify_credit_source` holds
+/// the funded source (the payer's debit) to the same. Core compares no other byte of the payee's operation with the
+/// payer's: its recipient genesis, the locked half of its amount, its terms commitment, its own signature field and
+/// its authority policy are not stated here. The payer's cleared digest is the acceptance fact's
+/// (`credit_facts::AcceptanceFact`), where Core compares it with the bundle's request.
+#[allow(clippy::too_many_arguments)]
+pub fn credit_successor(
+    addr: &D32,
+    c: &D32,
+    od: &D32,
+    parent: &D32,
+    key: &[u8; PK_BYTES],
+    signed: &D32,
+    to_device: &D32,
+    policy_commit: &D32,
+    amount: u64,
+) -> D32 {
+    let mut a = [0u8; 32];
+    a[..8].copy_from_slice(&amount.to_be_bytes());
+    b3(&[&h(TAG_CREDIT_SUCCESSOR, &[]), addr, c, od, parent, key, signed, to_device, policy_commit, &a])
 }
 
 /// Research build: the successor evidence at `addr` carries the relationship commitment `c` its fields hash to, and

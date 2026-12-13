@@ -305,6 +305,12 @@ pub fn inherits(step: &Slot, owed: &Owed, claim: &Claim) -> bool {
     digest_at(step, 20) == authority_fact(step, owed, claim)
 }
 
+/// The native token's policy commit (`H(DSM/policy, ERA's policy)`): the one asset the step program debits and
+/// credits (`ES_COMMIT` in `guests/econ_step.py`), and so the asset of every credit a carry is made of.
+pub fn native_policy_commit() -> D32 {
+    crate::reference::h(crate::econ::TAG_POLICY, &[&crate::econ::ERA_POLICY])
+}
+
 /// The facts a carry owes, in the merge's order: the authority fact unless the step inherits it, then the successor
 /// evidence's (a faucet claim's, then its release's; a credit's, then the payer's carry). No signature is owed: the
 /// merge verifies the claim's, and each leaf the signatures in the evidence it opens, its fact naming the key and
@@ -318,15 +324,21 @@ pub fn owed_facts(step: &Slot, owed: &Owed, claim: &Claim) -> Vec<D32> {
     }
     if let Some(c) = &owed.credit {
         // A credit's, after the list its step started: its successor (with the embedded parent its acceptance names),
-        // the payer's carry.
+        // the payer's carry. Of the payee's own operation the successor fact names what Core holds of it: a transfer
+        // to the register's own device (the step's), of the credit's asset (the step program's one token) and the
+        // credit's amount (the step's statement's, the balance's delta and the payer's terms' amount). The payer's
+        // cleared digest is not in it: Core compares the payer's operation with the bundle's request (the acceptance
+        // fact), never with the payee's own operation.
         facts.push(fx::credit_successor(
             &owed.successor_addr,
             &owed.c_dsm_plus,
             &digest_at(step, 16),
-            &c.cleared,
             &c.b_parent,
             key,
             &owed.sign_digest,
+            &digest_at(step, 6),
+            &native_policy_commit(),
+            c.amount,
         ));
         facts.push(c.source(&digest_at(step, 2)));
         return facts;
@@ -541,6 +553,11 @@ pub fn authority_fact_of(evidence: &[u8]) -> Option<D32> {
 /// no policy; a policy adds its tail.
 pub const SUCCESSOR_BYTES: usize = 100_103;
 const OP_BYTES: usize = 50_069;
+/// Where a transfer's operation holds its recipient device, its amount (the value, eight bytes little-endian; the
+/// locked half after it) and its policy commit: Core's `Operation::to_bytes`, each field after its four length bytes.
+const OP_TO_DEVICE_AT: usize = 5;
+const OP_AMOUNT_AT: usize = 77;
+const OP_POLICY_COMMIT_AT: usize = 97;
 /// The lengths after the operation's signature the program is written for: none, and an `OnlineChecked` policy's.
 pub const SUCCESSOR_TAILS: [usize; 2] = [0, crate::econ::AUTHORITY_TAIL_BYTES];
 
@@ -685,45 +702,65 @@ pub fn successor_fact_unchecked(evidence: &[u8], key: &[u8; crate::spx::PK_BYTES
     )
 }
 
-/// The fact the facts node states for a credit's own successor evidence: as [`successor_fact_unchecked`], also
-/// naming the evidence's embedded parent (its field 2).
+/// The fact the facts node states for a credit's own successor evidence, from its bytes without Core's checks: the
+/// address, the chain tip, the operation digest, the evidence's embedded parent (its field 2), the device's signature
+/// by `key` over `signed`, and of the operation the recipient device, the policy commit and the amount (the value
+/// half of its 16 amount bytes) as its bytes hold them.
 pub fn credit_successor_fact_unchecked(evidence: &[u8], key: &[u8; crate::spx::PK_BYTES], signed: &D32) -> D32 {
     use crate::econ::*;
     use crate::reference::h;
     let t = successor_tail(evidence).expect("the evidence length the program is written for");
     let ([digest, tip, _], [nd, nt, _]) = successor_messages(evidence);
     let op = &evidence[106..106 + OP_BYTES + t];
-    let cleared = h(TAG_OPERATION_DIGEST, &[&op[..209], &[0; 4], &op[OP_BYTES..]]);
     let unpad = |m: &[u8], n: usize| *blake3::hash(&m[..n]).as_bytes();
+    let d = |at: usize| -> D32 { op[at..at + 32].try_into().expect("32 bytes") };
     let parent: D32 = evidence[36..68].try_into().expect("32 bytes");
+    let amount = u64::from_le_bytes(op[OP_AMOUNT_AT..OP_AMOUNT_AT + 8].try_into().expect("8 bytes"));
     crate::facts::credit_successor(
         &h(TAG_SUCCESSOR_EVIDENCE, &[evidence]),
         &unpad(&tip, nt),
         &unpad(&digest, nd),
-        &cleared,
         &parent,
         key,
         signed,
+        &d(OP_TO_DEVICE_AT),
+        &d(OP_POLICY_COMMIT_AT),
+        amount,
     )
 }
 
-/// The credit's successor fact for the payee's own successor evidence, as the credit relies on it: the chain tip over
-/// its fields (its embedded parent among them) is the C it carries, its operation has no authority policy (Core's
-/// credit path takes none), and the device's signature in it, by `key`, is over the substrate signing digest of
-/// (`genesis`, `device`, C, the operation's digest). `None` when any fails.
+/// The credit's successor fact for the payee's own successor evidence, when Core takes it as a credit's to the
+/// register (`genesis`, `device`) whose authority key is `key`: `None` otherwise. Core's
+/// `verify_dsm_successor_evidence` holds (the chain tip over its fields, its embedded parent among them, is the C it
+/// carries; its operation decodes and is its own encoding; the device's signature in it, by `key`, is over the
+/// substrate signing digest of (`genesis`, `device`, C, the operation's digest)), and `semantic_write_set` makes its
+/// write set a credit: a transfer whose carried policy is the token's and lets it move, with no authority policy or
+/// an `OnlineChecked` one, addressed to `device` itself. The fact names that device, the operation's policy commit
+/// and its amount: whether they are the funded source's is the carry's to say (`owed_facts`), as it is
+/// `verify_credit_source`'s in Core.
 pub fn credit_successor_fact_of(evidence: &[u8], genesis: &D32, device: &D32, key: &[u8; crate::spx::PK_BYTES]) -> Option<D32> {
-    use crate::econ::*;
-    use crate::reference::h;
-    if successor_tail(evidence)? != 0 {
-        return None;
-    }
+    successor_tail(evidence)?;
+    // The reference reads a transfer as a debit's (`crate::econ::successor`) and refuses one addressed to the device
+    // it is read for. It reads that device for nothing else but the signing digest, so the evidence is read here for
+    // a device that is not `device`, and the role and the signing digest are then taken for `device`.
+    let mut another = *device;
+    another[0] ^= 1;
+    let (s, signature) = crate::econ::successor(evidence, genesis, &another).ok()?;
+    (s.to_device == *device).then_some(())?;
     let (parent, c) = crate::econ::successor_pair(evidence).ok()?;
-    let op = &evidence[106..106 + OP_BYTES];
-    let od = h(TAG_OPERATION_DIGEST, &[op]);
-    let signed = h(TAG_SUBSTRATE_SIGN, &[genesis, device, &c, &od]);
-    crate::spx::verifies(key, &signed, at_sig(evidence, SUCCESSOR_SIG_AT)).then_some(())?;
-    let cleared = h(TAG_OPERATION_DIGEST, &[&op[..209], &[0; 4]]);
-    Some(crate::facts::credit_successor(&h(TAG_SUCCESSOR_EVIDENCE, &[evidence]), &c, &od, &cleared, &parent, key, &signed))
+    let signed = crate::econ::substrate_sign_digest(genesis, device, &c, &s.operation_digest);
+    crate::spx::verifies(key, &signed, signature).then_some(())?;
+    Some(crate::facts::credit_successor(
+        &s.addr,
+        &c,
+        &s.operation_digest,
+        &parent,
+        key,
+        &signed,
+        &s.to_device,
+        &s.policy_commit,
+        s.amount,
+    ))
 }
 
 /// The fact for successor evidence Core accepts for the register `genesis`, `device` whose authority key is `key`:
@@ -1084,6 +1121,7 @@ pub fn placeholders() -> BTreeMap<String, String> {
     let [n0, n1] = cells(&crate::facts::network(crate::facts::NETWORK));
     let [cs0, cs1] = cells(&crate::reference::h(crate::facts::TAG_CREDIT_SUCCESSOR, &[]));
     let [so0, so1] = cells(&crate::reference::h(crate::credit_facts::TAG_SOURCE_FACT, &[]));
+    let [era0, era1] = cells(&native_policy_commit());
     p.insert("EF_TAG_CREDIT_PLACEHOLDER".to_string(), list(tagged(crate::econ_program::TAG_CREDIT_STATEMENT)));
     p.insert("EF_TAG_DEBIT_PLACEHOLDER".to_string(), list(tagged(crate::econ_program::TAG_DEBIT_STATEMENT)));
     p.insert("EF_TAG_FAUCET_PLACEHOLDER".to_string(), list(tagged(crate::econ_program::TAG_FAUCET_STATEMENT)));
@@ -1104,6 +1142,8 @@ pub fn placeholders() -> BTreeMap<String, String> {
         ("FX_KCSUCC1", cs1),
         ("FX_KSRC0", so0),
         ("FX_KSRC1", so1),
+        ("FX_ERA0", era0),
+        ("FX_ERA1", era1),
     ] {
         p.insert(format!("{k}_PLACEHOLDER"), crate::program::literal(v));
     }

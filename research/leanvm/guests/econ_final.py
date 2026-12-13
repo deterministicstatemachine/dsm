@@ -30,12 +30,15 @@ EF_TAG_SIGN = EF_TAG_SIGN_PLACEHOLDER
 EF_TAG_DEBIT = EF_TAG_DEBIT_PLACEHOLDER
 EF_TAG_FAUCET = EF_TAG_FAUCET_PLACEHOLDER
 # Research build: a credit's statement's tag (32 bytes and its zero byte), a credit's successor fact's and the source
-# fact's kind keys.
+# fact's kind keys; the native token's policy commit, two cells: the one asset the step program credits (its
+# ES_COMMIT), which a credit's carry names as the asset of the payee's own operation.
 EF_TAG_CREDIT = EF_TAG_CREDIT_PLACEHOLDER
 FX_KCSUCC0 = FX_KCSUCC0_PLACEHOLDER
 FX_KCSUCC1 = FX_KCSUCC1_PLACEHOLDER
 FX_KSRC0 = FX_KSRC0_PLACEHOLDER
 FX_KSRC1 = FX_KSRC1_PLACEHOLDER
+FX_ERA0 = FX_ERA0_PLACEHOLDER
+FX_ERA1 = FX_ERA1_PLACEHOLDER
 FX_KSUCC0 = FX_KSUCC0_PLACEHOLDER
 FX_KSUCC1 = FX_KSUCC1_PLACEHOLDER
 # Facts (crates/vault_step/src/facts.rs): the empty list's digest, two cells; a 64-byte message hashed alone
@@ -279,7 +282,7 @@ def ef_carry(step, sd0, sd1, carry):
     aav = HeapBuf(16)
     fpa = HeapBuf(28)
     fso = HeapBuf(16)
-    fcs = HeapBuf(20)
+    fcs = HeapBuf(24)
     # The step it merges: a step, never a carry.
     assert step[GEN ** 0] == 2
 
@@ -544,8 +547,13 @@ def ef_carry(step, sd0, sd1, carry):
             fso[GEN ** 14] = kpv[GEN ** 2]
             fso[GEN ** 15] = kpv[GEN ** 3]
             fsr_ = ef_chunk(fso, 0, GEN ** 4, 64, 10)
-            # F_succ of a credit: the evidence at the successor address carries C over B's embedded parent, the
-            # step's operation digest and the payer's cleared digest.
+            # F_succ of a credit: the evidence at the successor address carries C over B's embedded parent and the
+            # step's operation digest, and that operation, the payee's own, is what Core holds a credit's to
+            # (semantic_write_set's Transfer arm, verify_credit_source's asset and amount): a transfer to this
+            # register's device (the step's cells 6-7), of the step program's one token, of the credit's amount (the
+            # statement's, opened above: the balance's delta and the payer's terms' amount in es_credit). The
+            # payer's cleared digest is not in it: Core compares the payer's operation with the bundle's request
+            # (the acceptance fact the step owes), never with the payee's own operation.
             fcs[1] = FX_KCSUCC0
             fcs[GEN] = FX_KCSUCC1
             fcs[GEN ** 2] = ov[GEN ** 4]
@@ -554,17 +562,20 @@ def ef_carry(step, sd0, sd1, carry):
             fcs[GEN ** 5] = ov[GEN]
             fcs[GEN ** 6] = step[GEN ** 16]
             fcs[GEN ** 7] = step[GEN ** 17]
-            fcs[GEN ** 8] = crv[GEN ** 2]
-            fcs[GEN ** 9] = crv[GEN ** 3]
-            fcs[GEN ** 10] = kpv[GEN ** 12]
-            fcs[GEN ** 11] = kpv[GEN ** 13]
+            fcs[GEN ** 8] = kpv[GEN ** 12]
+            fcs[GEN ** 9] = kpv[GEN ** 13]
             for k in unroll(0, 4):
-                fcs[GEN ** (12 + k)] = ky[k]
-            fcs[GEN ** 16] = ov[GEN ** 2]
-            fcs[GEN ** 17] = ov[GEN ** 3]
-            fcs[GEN ** 18] = 0
-            fcs[GEN ** 19] = 0
-            fc = ef_chunk(fcs, 0, GEN ** 5, 32, 10)
+                fcs[GEN ** (10 + k)] = ky[k]
+            fcs[GEN ** 14] = ov[GEN ** 2]
+            fcs[GEN ** 15] = ov[GEN ** 3]
+            fcs[GEN ** 16] = step[GEN ** 6]
+            fcs[GEN ** 17] = step[GEN ** 7]
+            fcs[GEN ** 18] = FX_ERA0
+            fcs[GEN ** 19] = FX_ERA1
+            fcs[GEN ** 20] = amt
+            for k in unroll(21, 24):
+                fcs[GEN ** k] = 0
+            fc = ef_chunk(fcs, 0, GEN ** 6, 32, 10)
             # After the list the step started: the authority's fact unless inherited, F_succ, F_src.
             if inh == 1:
                 assert fa[0] == step[GEN ** 20]
@@ -1063,14 +1074,28 @@ def fx_value(m, at: Const, n: Const):
     return lo + Y_TOWER * hi
 
 
+def fx_be8(m, at: Const):
+    # The cell beginning with the eight bytes at `at` of m in reverse order, its other bytes zero: a little-endian
+    # u64 of m as the merge holds an amount (its big-endian bytes beginning a cell).
+    v = 0
+    for k in unroll(0, 8):
+        v = v + m[GEN ** (at + 7 - k)] * GEN ** (8 * k)
+    return v
+
+
 def fx_successor(t: Const, cr):
     # The fact F_succ of the successor evidence at its address: its bytes hashed (the address), the relationship
     # chain tip over its fields equal to the C it carries (Core's successor()), the operation's digest and its
     # cleared digest, the operation a native transfer of Core's encoding with a 49,856-byte signature and t bytes
     # after it: none, or the 74 of an OnlineChecked authority policy (its tag, mode 0, its two ids; the templates fix
     # all but the ids), which the cleared digest keeps after the emptied signature. With cr 1 the evidence is a
-    # credit's (the payee's own successor), and the fact is the credit's: it also names the embedded parent (field 2,
-    # bytes 62-93 of the tip's message), the parent the acceptance's countersign names. The
+    # credit's (the payee's own successor), and the fact is the credit's: it names the embedded parent (field 2,
+    # bytes 62-93 of the tip's message), the parent the acceptance's countersign names, and, in place of the cleared
+    # digest, what Core holds of a payee's own operation (semantic_write_set's Transfer arm, verify_credit_source):
+    # its recipient device, its policy commit and its amount, read from the digest's message (the operation from its
+    # byte 37: the device at 5, the amount's value at 77, little-endian, the commit at 97). Its recipient genesis,
+    # the locked half of its amount, its terms commitment, its signature field and its policy's ids are in no fact
+    # of a credit's: Core holds a payee's own operation to none of them. The
     # operation's signature is read by three hashes at three alignments: its 3,115 whole cells of the digest's
     # message (the units) are hinted once and each hash reads them in place at its own alignment, through the
     # BLAKE3 instruction's shift (fx_hash1, fx_hash2): no byte of them is cut or moved. The device's signature
@@ -1097,7 +1122,7 @@ def fx_successor(t: Const, cr):
     ch3 = HeapBuf(196)
     ct = HeapBuf(98)
     fub = HeapBuf(16)
-    fcr = HeapBuf(20)
+    fcr = HeapBuf(24)
     sgn = HeapBuf(6)
     hint_witness(doh[0:256], "su_od_head")
     hint_witness(dot[0:(((25 + t) // 16) * 16)], "su_od_tail")
@@ -1235,20 +1260,13 @@ def fx_successor(t: Const, cr):
     a2 = fx_parent(ch3[GEN ** 192], ch3[GEN ** 193], ch3[GEN ** 194], ch3[GEN ** 195], 0)
     a34 = fx_parent(ac[0], ac[1], a2[0], a2[1], 0)
     addr = fx_parent(a64[0], a64[1], a34[0], a34[1], 1)
-    # The cleared digest: the operation up to its signature's length, then four zero bytes, then the t bytes after
-    # the signature (the operation's last t, in the digest's tail from byte 10).
-    for i in unroll(0, 37):
-        cm[GEN ** i] = SU_TAG_OP[i]
-    ef_copy(cm, 37, oh, 37, 209)
-    for i in unroll(246, 250):
-        cm[GEN ** i] = 0
-    if const(t != 0):
-        ef_copy(cm, 250, ot, 10, t)
-    cl0, cl1 = fo_hash(cm, 250 + t)
     # F_succ, or a credit's. The device's signature: the key and the digest it signs, as the fact names them (the
     # merge requires the claim's key and the step's substrate signing digest).
     f = StackBuf(2)
     if cr == 1:
+        # A credit's: the embedded parent, then the operation's recipient device, policy commit and amount as its
+        # bytes hold them, at 37 + 5, 37 + 97 and 37 + 77 of the digest's message (the merge requires the register's
+        # device, the native token and the credit's amount).
         fcr[1] = FX_KCSUCC0
         fcr[GEN] = FX_KCSUCC1
         fcr[GEN ** 2] = addr[0]
@@ -1257,18 +1275,31 @@ def fx_successor(t: Const, cr):
         fcr[GEN ** 5] = tip[1]
         fcr[GEN ** 6] = dg[0]
         fcr[GEN ** 7] = dg[1]
-        fcr[GEN ** 8] = cl0
-        fcr[GEN ** 9] = cl1
-        fcr[GEN ** 10] = ef_cell(th, 62)
-        fcr[GEN ** 11] = ef_cell(th, 78)
+        fcr[GEN ** 8] = ef_cell(th, 62)
+        fcr[GEN ** 9] = ef_cell(th, 78)
         for i in unroll(0, 6):
-            fcr[GEN ** (12 + i)] = sgn[GEN ** i]
-        fcr[GEN ** 18] = 0
-        fcr[GEN ** 19] = 0
-        fc = ef_chunk(fcr, 0, GEN ** 5, 32, 10)
+            fcr[GEN ** (10 + i)] = sgn[GEN ** i]
+        fcr[GEN ** 16] = ef_cell(oh, 42)
+        fcr[GEN ** 17] = ef_cell(oh, 58)
+        fcr[GEN ** 18] = ef_cell(oh, 134)
+        fcr[GEN ** 19] = ef_cell(oh, 150)
+        fcr[GEN ** 20] = fx_be8(oh, 114)
+        for i in unroll(21, 24):
+            fcr[GEN ** i] = 0
+        fc = ef_chunk(fcr, 0, GEN ** 6, 32, 10)
         f[0] = fc[0]
         f[1] = fc[1]
     else:
+        # The cleared digest: the operation up to its signature's length, then four zero bytes, then the t bytes
+        # after the signature (the operation's last t, in the digest's tail from byte 10).
+        for i in unroll(0, 37):
+            cm[GEN ** i] = SU_TAG_OP[i]
+        ef_copy(cm, 37, oh, 37, 209)
+        for i in unroll(246, 250):
+            cm[GEN ** i] = 0
+        if const(t != 0):
+            ef_copy(cm, 250, ot, 10, t)
+        cl0, cl1 = fo_hash(cm, 250 + t)
         fub[1] = FX_KSUCC0
         fub[GEN] = FX_KSUCC1
         fub[GEN ** 2] = addr[0]
@@ -1790,15 +1821,15 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
     assert su * su == su
     if su == 1:
         # Its operation with no authority policy, or with an OnlineChecked one (74 bytes after the signature); a
-        # credit's own successor (its fact naming the embedded parent) has none, as Core's credit path takes none.
+        # transfer's fact, or a credit's own successor's (naming the embedded parent and what Core holds of a payee's
+        # own operation). Core takes either operation as a credit's: only the payer's is held to no policy.
         stl = hint_witness("fx_succ_tail")
         assert stl * stl == stl
         scr = hint_witness("fx_succ_credit")
         assert scr * scr == scr
         fs = StackBuf(2)
         if stl == 1:
-            assert scr == 0
-            f74 = fx_successor(74, 0)
+            f74 = fx_successor(74, scr)
             fs[0] = f74[0]
             fs[1] = f74[1]
         else:

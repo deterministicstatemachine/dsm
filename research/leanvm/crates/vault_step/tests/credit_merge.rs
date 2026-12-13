@@ -1,14 +1,17 @@
 //! The merge of a peer credit's step (research build): it opens the credit's statement, the acceptance part the step
 //! states, and lists everything the credit still owes after the list the step started: the register's authority
-//! facts (unless inherited), the credit's successor fact with B's embedded parent, the device's two signatures and
-//! the payer's carry (the source fact, with the payer's authority fact and keys).
+//! facts (unless inherited), the credit's successor fact with B's embedded parent and what Core holds of the payee's
+//! own operation (its recipient the register's device, its asset and amount the credit's), and the payer's carry
+//! (the source fact, with the payer's authority fact and keys).
 mod common;
 
 use common::refused;
 use lean_vm_core::cpu::{prove, verify};
 use primitives::field::F128;
 use vault_step::econ::vector_fields;
-use vault_step::econ_final_program::{Owed, Slot, carry, hints, owed_facts, program, slot, statement, witness as witness_of};
+use vault_step::econ_final_program::{
+    Owed, Slot, carry, hints, native_policy_commit, owed_facts, program, slot, statement, witness as witness_of,
+};
 use vault_step::econ_program::{CreditInputs, credit_part, credit_statement, credit_vector_inputs, credit_vector_payer};
 use vault_step::program::Witness;
 use vault_step::reference::{D32, h};
@@ -86,6 +89,10 @@ fn the_merge_proves_a_credits_carry_owing_its_whole_acceptance() {
     // No signature is owed: the merge verifies S1 in the claim, the leaves the others in their evidence.
     assert_eq!(facts.len(), 3, "the authority's fact, the successor's, the source");
     assert_eq!(facts[2], c.source(&vault_step::econ_final_program::digest_at(&m.step, 2)), "the source fact last");
+    assert_eq!(facts[1], successor_fact(&m, &register_device(&m), &native_policy_commit(), c.amount), "the successor's fact");
+    // The asset the merge names is the one the step program credits.
+    let es_commit = &vault_step::econ_program::econ_placeholders()["ES_COMMIT_PLACEHOLDER"];
+    assert_eq!(es_commit, &format!("{:?}", native_policy_commit()));
     let carried = carry(&m.step, &step_digest(), &m.owed, &fin, &siblings());
     let owes = facts.iter().fold(c.list, |l, f| vault_step::facts::append(&l, f));
     assert_eq!(carried[32..34], vault_step::program::cells(&owes), "the carry owes the step's list then the merge's");
@@ -104,6 +111,59 @@ fn the_merge_proves_a_credits_carry_owing_its_whole_acceptance() {
     };
     eprintln!("ECON-MERGE credit cycles={} prove_ms={:.0}", stats.cycles, t.elapsed().as_secs_f64() * 1e3);
     verify(&p, &m.public, &proof).expect("verifies");
+}
+
+/// The register's device, as the step's slot names it.
+fn register_device(m: &Merge) -> D32 {
+    vault_step::econ_final_program::digest_at(&m.step, 6)
+}
+
+/// The credit's successor fact of the merged step for a payee operation to `device` of `amount` of `commit`.
+fn successor_fact(m: &Merge, device: &D32, commit: &D32, amount: u64) -> D32 {
+    let (fin, _) = vault_step::econ::claim(&m.claim).expect("B's claim");
+    let c = m.owed.credit.as_ref().expect("a credit");
+    vault_step::facts::credit_successor(
+        &m.owed.successor_addr,
+        &m.owed.c_dsm_plus,
+        &vault_step::econ_final_program::digest_at(&m.step, 16),
+        &c.b_parent,
+        &fin.key,
+        &m.owed.sign_digest,
+        device,
+        commit,
+        amount,
+    )
+}
+
+/// The successor fact a credit's carry owes names the register's own device, the native token and the credit's
+/// amount, each the step's: a carry stated as owing the fact of an operation to another device, of another asset or
+/// of another amount (Core's control: 11 where the source funds 10) is not what the merge proves.
+#[test]
+fn the_merge_refuses_a_carry_owing_the_fact_of_another_device_asset_or_amount() {
+    let p = program();
+    let m = merged();
+    let (fin, _) = vault_step::econ::claim(&m.claim).expect("B's claim");
+    let c = m.owed.credit.as_ref().expect("a credit");
+    let facts = owed_facts(&m.step, &m.owed, &fin);
+    let honest = carry(&m.step, &step_digest(), &m.owed, &fin, &siblings());
+    assert_eq!(statement(&honest), m.public);
+    let (device, commit) = (register_device(&m), native_policy_commit());
+    let flipped = |d: &D32| {
+        let mut other = *d;
+        other[31] ^= 1;
+        other
+    };
+    assert_eq!(c.amount, 10);
+    for (what, other) in [
+        ("an operation to another device", successor_fact(&m, &flipped(&device), &commit, c.amount)),
+        ("an operation of another asset", successor_fact(&m, &device, &flipped(&commit), c.amount)),
+        ("an operation of another amount", successor_fact(&m, &device, &commit, 11)),
+    ] {
+        let owes = [facts[0], other, facts[2]].iter().fold(c.list, |l, f| vault_step::facts::append(&l, f));
+        let mut lied = honest;
+        lied[32..34].copy_from_slice(&vault_step::program::cells(&owes));
+        refused(&p, what, &m.witness, statement(&lied));
+    }
 }
 
 #[test]
