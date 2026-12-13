@@ -321,7 +321,8 @@ fn the_authority_leaf_states_the_fact_the_merge_owes() {
 /// The fact the facts node states of Core's successor evidence is the one the merge owes for Core's step.
 #[test]
 fn the_successor_leaf_states_the_fact_the_merge_owes() {
-    use vault_step::econ_final_program::{successor_fact_of, successor_fact_unchecked, successor_templates};
+    use vault_step::econ_final_program::{successor_fact_of, successor_fact_unchecked};
+    use vault_step::successor_seg_program::{Plan, Signer};
     let fields = vector_fields(STEPS).expect("the step vector's fields");
     let evidence = fields["successor"];
     let g: D32 = fields["genesis"].try_into().expect("G");
@@ -330,13 +331,13 @@ fn the_successor_leaf_states_the_fact_the_merge_owes() {
     let s2 = &core.owed[3];
     let fact = successor_fact_of(evidence, &g, &d, &s2.key).expect("Core accepts its evidence");
     assert_eq!(fact, successor_fact_unchecked(evidence, &s2.key, &s2.message));
-    let [_, _, addr] = successor_templates(0);
-    let message = [vault_step::econ::TAG_SUCCESSOR_EVIDENCE, &[0], evidence].concat();
-    for (i, t) in addr.iter().enumerate() {
-        if let Some(b) = t {
-            assert_eq!(message.get(i).copied().unwrap_or(0), *b, "message byte {i}");
-        }
-    }
+    // The facts node reads the evidence as Core does (it has no template of it any more): the stream reference
+    // states this fact of it, and it is what the node's one segment over the whole evidence states.
+    assert_eq!(Some(fact), vault_step::successor_stream::successor_fact(evidence, &g, &d, &s2.key));
+    let plan = Plan::new(evidence, &[]);
+    assert_eq!(plan.segments.len(), 1);
+    let signer = Signer { key: &s2.key, signed: &s2.message, credit: false };
+    assert_eq!(fact, plan.digests(evidence, 0, &signer).1);
     let (_, fin) = claim_at("q2");
     let (step, owed) = step_at("q2");
     // After the authority's fact, the transfer's.

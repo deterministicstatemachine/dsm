@@ -133,11 +133,19 @@ pub enum EconomicKind {
     /// fact it took (zero for none). No node takes it: before one could, the node verifying the run and the payer's
     /// carry would have to assert the two.
     OpenFacts,
+    /// Research build: a run of successor evidence's segments (`guests/succ_seg.py`) from the evidence's first byte,
+    /// laid out as a bundle's run is: `network` the digest of the state it starts from (the start state's, a
+    /// constant of the program), `genesis` the digest of the state it ends at or, ending the evidence with its
+    /// device's signature verified, the successor fact, `device` byte 0 whether it starts the evidence and byte 16
+    /// whether it ends it. Its mark is its own: no node takes it where it takes a bundle's run, nor a bundle's run
+    /// where it takes this.
+    Successor,
 }
 
 impl EconomicKind {
     /// The statement's mark cell: a vault chain's is 1, an economic step's 2, a carry's 3, a facts list's 4, a run of
-    /// bundle segments 5, a facts list with its acceptance and source facts given 6.
+    /// bundle segments 5, a facts list with its acceptance and source facts given 6, a run of successor evidence's
+    /// segments 7.
     pub fn mark(self) -> u8 {
         match self {
             Self::Step => 2,
@@ -145,6 +153,7 @@ impl EconomicKind {
             Self::Facts => 4,
             Self::Bundle => 5,
             Self::OpenFacts => 6,
+            Self::Successor => 7,
         }
     }
 
@@ -155,6 +164,7 @@ impl EconomicKind {
             4 => Some(Self::Facts),
             5 => Some(Self::Bundle),
             6 => Some(Self::OpenFacts),
+            7 => Some(Self::Successor),
             _ => None,
         }
     }

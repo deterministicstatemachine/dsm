@@ -1656,7 +1656,7 @@ fn a_facts_node_takes_only_facts_children() {
     let node = |children: &[(EconomicClaims, AggregateProof)], facts: EconomicFacts| {
         aggregate_economic_work::<StableProver>(children, 1, EconomicWork::Facts(&facts)).map(|(claims, proof, _)| (claims, proof))
     };
-    let none = EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, acceptance: None, given: None };
+    let none = EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, acceptance: None, successor_run: None, given: None };
     let one = node(std::slice::from_ref(&leaf), EconomicFacts { kids: vec![(0, vec![fact])], ..none.clone() }).expect("the leaf's list");
     assert_eq!(one.0.economic.map(|e| (e.kind, e.network)), Some((EconomicKind::Facts, vault_step::facts::list(&[fact]))));
     assert_eq!(
@@ -1694,7 +1694,7 @@ fn an_authority_leaf_proves_cores_evidence() {
     let fact = vault_step::econ_final_program::authority_fact_of(&evidence).expect("Core accepts its evidence");
     let node = |evidence: Vec<u8>| {
         let t = std::time::Instant::now();
-        let facts = EconomicFacts { kids: vec![], authority: Some(evidence), successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, acceptance: None, given: None };
+        let facts = EconomicFacts { kids: vec![], authority: Some(evidence), successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, acceptance: None, successor_run: None, given: None };
         let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts));
         if let Ok((_, proof, stats)) = &out {
             eprintln!(
@@ -1748,7 +1748,7 @@ fn a_successor_leaf_proves_cores_evidence() {
     assert_eq!(fact, vault_step::econ_final_program::successor_fact_unchecked(&evidence, &key, &signed));
     let signer = |evidence: Vec<u8>, key: [u8; vault_step::spx::PK_BYTES], signed: [u8; 32]| {
         let t = std::time::Instant::now();
-        let facts = EconomicFacts { kids: vec![], authority: None, successor: Some((evidence, key, signed)), credit_successor: None, faucet_successor: None, release: None, source: None, acceptance: None, given: None };
+        let facts = EconomicFacts { kids: vec![], authority: None, successor: Some((evidence, key, signed)), credit_successor: None, faucet_successor: None, release: None, source: None, acceptance: None, successor_run: None, given: None };
         let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts));
         if let Ok((_, proof, stats)) = &out {
             eprintln!(
@@ -1824,7 +1824,7 @@ fn a_successor_leaf_proves_an_online_checked_transfer() {
     assert_eq!(fact, vault_step::econ_final_program::successor_fact_unchecked(&evidence, &key, &signed));
     let node = |evidence: Vec<u8>| {
         let t = std::time::Instant::now();
-        let facts = EconomicFacts { kids: vec![], authority: None, successor: Some((evidence, key, signed)), credit_successor: None, faucet_successor: None, release: None, source: None, acceptance: None, given: None };
+        let facts = EconomicFacts { kids: vec![], authority: None, successor: Some((evidence, key, signed)), credit_successor: None, faucet_successor: None, release: None, source: None, acceptance: None, successor_run: None, given: None };
         let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts));
         if let Ok((_, _, stats)) = &out {
             eprintln!("SUCCESSOR leaf (OnlineChecked): {} ms, cycles={}, rows={:?}", t.elapsed().as_millis(), stats.cycles, stats.table_heights);
@@ -1874,6 +1874,7 @@ fn a_faucet_successor_leaf_proves_cores_evidence() {
             release: None,
             source: None,
             acceptance: None,
+            successor_run: None,
             given: None,
         };
         let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts));
@@ -1929,6 +1930,7 @@ fn a_release_leaf_proves_cores_release() {
             release: Some(envelope),
             source: None,
             acceptance: None,
+            successor_run: None,
             given: None,
         };
         let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts));
@@ -2021,6 +2023,7 @@ fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfe
         release: None,
         source: None,
         acceptance: None,
+        successor_run: None,
         given: None,
     };
     let list_of = |n: &(EconomicClaims, AggregateProof)| n.0.economic.expect("a statement").network;
@@ -2149,6 +2152,75 @@ fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfe
     // K_2 names the exact claim K_1 holds Final (its entry digest) and K_1's proof: the predecessor's identity is
     // carried by the proofs, though Core's claim names neither.
     assert_eq!((s2.claim_prev, s2.proof_prev), (s1.claim, s1.proof), "K_2 names K_1's claim and proof");
+
+    // The same evidence read in three proofs (`guests/succ_seg.py` in segments, cut twice inside the operation's own
+    // signature field): each segment over the run before it, the device's signature whole in the last. A facts node
+    // over the whole run, and one that reads the last segment itself over the run before it, each state the list
+    // the carry owes, and the carry discharged by either is K_2.
+    let seg_plan = vault_step::successor_seg_program::Plan::new(a.successor, &[20_000, 40_000]);
+    assert_eq!(seg_plan.segments.len(), 3);
+    let seg = |index: usize| EconomicSuccessorSegment {
+        evidence: a.successor,
+        plan: &seg_plan,
+        index,
+        key: d3.key,
+        signed: d3.message,
+        credit: false,
+        child: (index > 0).then_some(0),
+    };
+    let run0 = timed("successor segment 0", work(&[], EconomicWork::SuccessorSegment(&seg(0))));
+    let run1 = timed("successor segment 1", work(std::slice::from_ref(&run0), EconomicWork::SuccessorSegment(&seg(1))));
+    let run2 = timed("successor segment 2", work(std::slice::from_ref(&run1), EconomicWork::SuccessorSegment(&seg(2))));
+    let r2 = run2.0.economic.expect("the run");
+    assert_eq!((r2.kind, r2.genesis, r2.device[0], r2.device[16]), (EconomicKind::Successor, succ2, 1, 1), "the whole run ends at the fact");
+    let over_run = timed(
+        "facts: successor, over the run",
+        work(std::slice::from_ref(&run2), EconomicWork::Facts(&EconomicFacts { successor_run: Some(SuccessorRun { child: 0, cuts: vec![] }), ..facts(vec![]) })),
+    );
+    let with_last = timed(
+        "facts: successor, the last segment over the run before it",
+        work(
+            std::slice::from_ref(&run1),
+            EconomicWork::Facts(&EconomicFacts {
+                successor: Some((a.successor.to_vec(), d3.key, d3.message)),
+                successor_run: Some(SuccessorRun { child: 0, cuts: vec![20_000, 40_000] }),
+                ..facts(vec![])
+            }),
+        ),
+    );
+    for (what, node) in [("over the run", &over_run), ("with the last segment", &with_last)] {
+        assert_eq!(list_of(node), c2.owed, "{what}: the list the carry owes");
+        let k = timed("discharge 2, the successor in segments", work(&[carry2.clone(), node.clone()], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })));
+        let s = k.0.economic.expect("K_2");
+        assert_eq!(
+            (s.kind, s.position, s.root, s.owed, s.claim, s.claim_prev, s.proof_prev, s.history),
+            (s2.kind, s2.position, s2.root, s2.owed, s2.claim, s2.claim_prev, s2.proof_prev, s2.history),
+            "{what}: K_2"
+        );
+    }
+    // A run is not what any other node takes: not the facts a discharge takes (though its end is the very fact
+    // owed), not a carry, not a step for the merge, not a carry for a step to extend.
+    for (what, run) in [("the whole run", &run2), ("an unfinished run", &run1)] {
+        assert_eq!(
+            work(&[carry2.clone(), run.clone()], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })).err(),
+            Some(AggregateError::ProvingFailed),
+            "{what} discharged as the facts"
+        );
+        assert_eq!(
+            work(&[run.clone(), fs2.clone()], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })).err(),
+            Some(AggregateError::ProvingFailed),
+            "{what} discharged as the carry"
+        );
+        assert_eq!(
+            work(std::slice::from_ref(run), EconomicWork::Merge(&EconomicMerge { claim: a.claim.to_vec(), owed: vault_step::econ_final_program::Owed::of(&debit), history: hist.siblings(2) })).err(),
+            Some(AggregateError::ProvingFailed),
+            "{what} merged as a step"
+        );
+        assert!(
+            economic(std::slice::from_ref(run), EconomicStep { step: EconomicStepKind::Debit(debit.clone()), position_prev: 1, root_prev: a.root_prev }).is_err(),
+            "{what} extended as a carry"
+        );
+    }
     // A receiver that kept K_1 checks it is an ancestor of K_2 from one witness against K_2's history, and nothing
     // that K_2's history does not hold passes.
     assert!(vault_step::history::fixed_holds(&s2.history, &entry_of(&s1), &hist.witness(1)), "K_1 under K_2");
@@ -2174,6 +2246,7 @@ fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfe
     source_refused("a carry still owing facts", &carry2_kept);
     source_refused("a step", &step2_kept);
     source_refused("a facts proof", &src);
+    source_refused("a run of successor segments", &run2);
 
     // Exact discharge of a transfer's facts: the inherited authority's fact listed again, and another evidence's fact
     // in place of the successor's, are each refused.
@@ -2201,6 +2274,7 @@ fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfe
     accept_head(&k1.0, &k1.1, &reads("q1")).expect("the endpoint accepts K_1");
     assert_eq!(accept_head(&carry2_kept.0, &carry2_kept.1, &reads("q2")).err(), Some(HeadRefused::Owes), "a carry still owing facts");
     assert_eq!(accept_head(&step2_kept.0, &step2_kept.1, &reads("q2")).err(), Some(HeadRefused::NotACarry), "a step proof");
+    assert_eq!(accept_head(&run2.0, &run2.1, &reads("q2")).err(), Some(HeadRefused::NotACarry), "a run of successor segments");
     assert!(matches!(accept_head(&k2.0, &k1.1, &reads("q2")).err(), Some(HeadRefused::ProofInvalid)), "another proof than the head's");
     let head = |s: &EconomicStatement| vault_step::econ_final::Head {
         storage_set_id: s.network,
@@ -2353,7 +2427,7 @@ fn a_credit_successor_leaf_states_the_fact_the_credit_owes() {
     assert_eq!(fact, vault_step::econ_final_program::credit_successor_fact_unchecked(&evidence, &key, &signed));
     let node = |evidence: Vec<u8>, key: [u8; vault_step::spx::PK_BYTES], signed: [u8; 32]| {
         let t = std::time::Instant::now();
-        let facts = EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: Some((evidence, key, signed)), faucet_successor: None, release: None, source: None, acceptance: None, given: None };
+        let facts = EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: Some((evidence, key, signed)), faucet_successor: None, release: None, source: None, acceptance: None, successor_run: None, given: None };
         let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts));
         if let Ok((_, _, stats)) = &out {
             eprintln!("CREDIT SUCCESSOR leaf: {} ms, cycles={}", t.elapsed().as_millis(), stats.cycles);
@@ -2382,6 +2456,7 @@ fn a_credit_successor_leaf_states_the_fact_the_credit_owes() {
         release: None,
         source: None,
         acceptance: None,
+        successor_run: None,
         given: None,
     };
     assert!(matches!(aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&both)), Err(AggregateError::InvalidInput(_))));
@@ -2440,7 +2515,7 @@ fn the_acceptance_bundle_in_segments_states_its_fact() {
     assert_eq!(st.kind, EconomicKind::Bundle);
     assert_eq!(st.genesis, plan.fact.digest(), "the run ends at the reference's acceptance fact");
     assert_eq!((st.device[0], st.device[16]), (1, 1), "from the bundle's first byte to its last");
-    let none = EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, acceptance: None, given: None };
+    let none = EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, acceptance: None, successor_run: None, given: None };
     let fact = timed("facts: the acceptance fact", work(std::slice::from_ref(&whole), EconomicWork::Facts(&EconomicFacts { acceptance: Some(0), ..none })));
     assert_eq!(fact.0.economic.expect("a list").network, vault_step::facts::list(&[plan.fact.digest()]));
     // Refused: the runs joined the other way round, a run joined with itself, and a run that is not the whole bundle
@@ -2452,7 +2527,7 @@ fn the_acceptance_bundle_in_segments_states_its_fact() {
         assert_eq!(work(&children, EconomicWork::Join(&j)).err(), Some(AggregateError::ProvingFailed), "{what}");
     }
     for part in [&a, &b] {
-        let none = EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, acceptance: Some(0), given: None };
+        let none = EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, acceptance: Some(0), successor_run: None, given: None };
         assert_eq!(work(std::slice::from_ref(part), EconomicWork::Facts(&none)).err(), Some(AggregateError::ProvingFailed), "a part as the whole");
     }
     // A changed byte inside a signature the second segment holds (B's receipt signature): the segment does not prove.
@@ -2461,6 +2536,249 @@ fn the_acceptance_bundle_in_segments_states_its_fact() {
     changed[at] ^= 1;
     let bad = EconomicSegment { bundle: &changed, plan: &plan, index: 1 };
     assert_eq!(work(&[], EconomicWork::Segment(&bad)).err(), Some(AggregateError::ProvingFailed), "a changed signature byte");
+}
+
+/// Research build: successor evidence read in a chain of segments (`guests/succ_seg.py`, statement mark 7). Each
+/// segment after the first is bound to the run before it by that run's own proven statement: the same mark, not
+/// ended, ending at the digest this segment starts from; the run's start and whether it starts at the evidence's
+/// first byte are carried from it. A facts node takes the fact only from a run from the first byte to the last, or
+/// reads the last segment itself over a run that ends where it starts. A bundle's run (mark 5) and a successor's
+/// (mark 7) are never taken for each other, whichever node is offered one.
+#[test]
+fn successor_segments_bind_to_the_run_before_them_and_to_nothing_else() {
+    use vault_step::successor_seg_program as sp;
+    use vault_step::successor_stream as stream;
+    StableProver::init();
+    let fields = vault_step::econ::vector_fields(ECONOMIC_VECTOR).expect("the vector");
+    let g: [u8; 32] = fields["genesis"].try_into().expect("G");
+    let d: [u8; 32] = fields["device"].try_into().expect("DevID");
+    let [a, _] = vault_step::econ::vector_steps(&fields).expect("two steps");
+    let debit = vault_step::econ::debit_step(&a).expect("Core's step at 2");
+    let (key, signed) = (debit.owed[3].key, debit.owed[3].message);
+    let evidence = a.successor;
+    let fact = stream::successor_fact(evidence, &g, &d, &key).expect("Core accepts the evidence");
+    let cuts = [20_000u64, 40_000];
+    let plan = sp::Plan::new(evidence, &cuts);
+    assert_eq!(plan.segments.len(), 3);
+    let work = |children: &[(EconomicClaims, AggregateProof)], w: EconomicWork<'_>| {
+        aggregate_economic_work::<StableProver>(children, 1, w).map(|(claims, proof, stats)| {
+            assert!(proof.verify_economic(&claims), "the node's proof verifies");
+            eprintln!("SUCCESSOR-RUN node: cycles={} committed={} proof={} B", stats.cycles, stats.total_committed, proof.to_bytes().len());
+            (claims, proof)
+        })
+    };
+    let refused = |what: &str, out: Result<(EconomicClaims, AggregateProof), AggregateError>| {
+        assert_eq!(out.err(), Some(AggregateError::ProvingFailed), "{what}");
+    };
+    let seg_of = |index: usize, credit: bool, child: Option<usize>| EconomicSuccessorSegment { evidence, plan: &plan, index, key, signed, credit, child };
+    let seg = |index: usize, child: Option<usize>| seg_of(index, false, child);
+    let none = EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, acceptance: None, successor_run: None, given: None };
+    let here = Some((evidence.to_vec(), key, signed));
+    let over = |child: usize| EconomicFacts { successor_run: Some(SuccessorRun { child, cuts: vec![] }), ..none.clone() };
+    let last_over = |child: usize, cuts: &[u64]| EconomicFacts {
+        successor: here.clone(),
+        successor_run: Some(SuccessorRun { child, cuts: cuts.to_vec() }),
+        ..none.clone()
+    };
+    let st = |n: &(EconomicClaims, AggregateProof)| n.0.economic.expect("a statement");
+    let list = vault_step::facts::list(&[fact]);
+
+    // ---- the chain: each run from the evidence's first byte, the last ending at the fact ----
+    let r0 = work(&[], EconomicWork::SuccessorSegment(&seg(0, None))).expect("segment 0");
+    let r1 = work(std::slice::from_ref(&r0), EconomicWork::SuccessorSegment(&seg(1, Some(0)))).expect("segment 1 over the run of 0");
+    let r2 = work(std::slice::from_ref(&r1), EconomicWork::SuccessorSegment(&seg(2, Some(0)))).expect("segment 2 over the run of 0 and 1");
+    let start = sp::start_digest(stream::SLOTS);
+    let at = |k: usize| plan.segments[k].to.digest();
+    let flags = |first: u8, last: u8| {
+        let mut f = [0u8; 32];
+        (f[0], f[16]) = (first, last);
+        f
+    };
+    for (what, run, to, last) in [("0", &r0, at(0), 0), ("0..1", &r1, at(1), 0), ("0..2", &r2, fact, 1)] {
+        let s = st(run);
+        assert_eq!(
+            s,
+            EconomicStatement { kind: EconomicKind::Successor, network: start, genesis: to, device: flags(1, last), ..EconomicStatement::default() },
+            "the run of segments {what}"
+        );
+    }
+    let whole = work(std::slice::from_ref(&r2), EconomicWork::Facts(&over(0))).expect("facts over the whole run");
+    assert_eq!((st(&whole).kind, st(&whole).network), (EconomicKind::Facts, list));
+    let with_last = work(std::slice::from_ref(&r1), EconomicWork::Facts(&last_over(0, &cuts))).expect("facts with the last segment");
+    assert_eq!((st(&with_last).kind, st(&with_last).network), (EconomicKind::Facts, list));
+    // A credit's own evidence (the payee's, a transfer to its own device) in three segments, and with its last
+    // segment read in the facts node: the run ends at the credit's fact, the one the credit's merge owes. The same
+    // run ended as a debit's ends at the debit's fact of that evidence, another fact.
+    let cf = vault_step::econ::vector_fields(ECONOMIC_CREDIT_VECTOR).expect("the credit vector");
+    let payer = vault_step::econ::debit_step_unsigned(&vault_step::econ_program::credit_vector_payer(&cf).expect("A's debit at 2")).expect("A's debit");
+    let c = vault_step::econ_program::credit_vector_inputs(&cf, &payer).expect("B's credit at 1");
+    let c_evidence = vault_step::econ_program::credit_vector_object(&cf, "DSM/economic-dsm-successor-evidence/v1", &c.manifest.successor_addr)
+        .expect("B's successor evidence");
+    let (c_key, c_signed) = (c.authority.key, vault_step::econ_program::credit_sign_digest(&c));
+    let credit_fact = stream::credit_successor_fact(c_evidence, &c.genesis, &c.device, &c_key).expect("Core accepts it as a credit's");
+    let c_plan = sp::Plan::new(c_evidence, &cuts);
+    assert_eq!(c_plan.segments.len(), 3);
+    let c_seg = |index: usize, credit: bool, child| EconomicSuccessorSegment { evidence: c_evidence, plan: &c_plan, index, key: c_key, signed: c_signed, credit, child };
+    let c0 = work(&[], EconomicWork::SuccessorSegment(&c_seg(0, true, None))).expect("the credit evidence's segment 0");
+    let c1 = work(std::slice::from_ref(&c0), EconomicWork::SuccessorSegment(&c_seg(1, true, Some(0)))).expect("the credit evidence's segment 1");
+    let c2 = work(std::slice::from_ref(&c1), EconomicWork::SuccessorSegment(&c_seg(2, true, Some(0)))).expect("the credit evidence's last segment");
+    assert_eq!((st(&c2).genesis, st(&c2).device), (credit_fact, flags(1, 1)));
+    let credit_whole = work(std::slice::from_ref(&c2), EconomicWork::Facts(&over(0))).expect("facts over a credit's run");
+    assert_eq!(st(&credit_whole).network, vault_step::facts::list(&[credit_fact]));
+    let credit_last = work(
+        std::slice::from_ref(&c1),
+        EconomicWork::Facts(&EconomicFacts {
+            credit_successor: Some((c_evidence.to_vec(), c_key, c_signed)),
+            successor_run: Some(SuccessorRun { child: 0, cuts: cuts.to_vec() }),
+            ..none.clone()
+        }),
+    )
+    .expect("facts with a credit's last segment");
+    assert_eq!(st(&credit_last).network, vault_step::facts::list(&[credit_fact]));
+    let as_debit = work(std::slice::from_ref(&c1), EconomicWork::SuccessorSegment(&c_seg(2, false, Some(0)))).expect("the same run ended as a debit's");
+    assert_ne!(st(&as_debit).genesis, credit_fact);
+    let summary = stream::read(c_evidence).expect("the reference reads it");
+    let stream::Operation::Transfer { cleared_digest, .. } = summary.operation else { panic!("a transfer") };
+    assert_eq!(
+        st(&as_debit).genesis,
+        vault_step::facts::successor(&summary.addr, &summary.c_dsm_plus, &summary.operation_digest, &cleared_digest, &c_key, &c_signed),
+        "a fact names its form: a debit's fact of a credit's evidence is no credit's fact"
+    );
+    // A faucet claim's evidence in two segments: the run ends at the faucet successor's fact.
+    let f_evidence = fields["first_successor"];
+    let (first, release) = vault_step::econ::vector_first(&fields).expect("position 1");
+    let faucet = vault_step::econ::faucet_step(&first, release).expect("Core's faucet claim");
+    let (f_key, f_signed) = (faucet.owed[3].key, faucet.owed[3].message);
+    let f_fact = stream::faucet_successor_fact(f_evidence, &g, &d, &f_key).expect("Core accepts the faucet claim's evidence");
+    let f_plan = sp::Plan::new(f_evidence, &[120]);
+    assert_eq!(f_plan.segments.len(), 2);
+    let f_seg = |index: usize, child| EconomicSuccessorSegment { evidence: f_evidence, plan: &f_plan, index, key: f_key, signed: f_signed, credit: false, child };
+    let f0 = work(&[], EconomicWork::SuccessorSegment(&f_seg(0, None))).expect("the faucet evidence's segment 0");
+    let f1 = work(std::slice::from_ref(&f0), EconomicWork::SuccessorSegment(&f_seg(1, Some(0)))).expect("the faucet evidence's segment 1");
+    assert_eq!((st(&f1).genesis, st(&f1).device), (f_fact, flags(1, 1)));
+    let f_whole = work(std::slice::from_ref(&f1), EconomicWork::Facts(&over(0))).expect("facts over the faucet run");
+    assert_eq!(st(&f_whole).network, vault_step::facts::list(&[f_fact]));
+
+    // ---- a segment and the run before it ----
+    assert!(
+        matches!(work(std::slice::from_ref(&r0), EconomicWork::SuccessorSegment(&seg(0, Some(0)))).err(), Some(AggregateError::InvalidInput(_))),
+        "the first segment given a run to extend"
+    );
+    assert!(
+        matches!(work(&[], EconomicWork::SuccessorSegment(&seg(1, None))).err(), Some(AggregateError::InvalidInput(_))),
+        "a later segment given no run"
+    );
+    refused("segment 2 over the run of segment 0 alone: the run ends before the segment starts", work(std::slice::from_ref(&r0), EconomicWork::SuccessorSegment(&seg(2, Some(0)))));
+    refused("segment 1 over the run of 0 and 1: the run ends after the segment starts", work(std::slice::from_ref(&r1), EconomicWork::SuccessorSegment(&seg(1, Some(0)))));
+    refused("segment 1 over the whole run", work(std::slice::from_ref(&r2), EconomicWork::SuccessorSegment(&seg(1, Some(0)))));
+    refused("segment 1 over another evidence's run", work(std::slice::from_ref(&f0), EconomicWork::SuccessorSegment(&seg(1, Some(0)))));
+    // A segment that is not the first, told it is the first and given no run: the state it starts from is not the
+    // start state. Stated as it would be were it the first.
+    let orphan = |index: usize| {
+        FORGE.with(|forge| {
+            *forge.borrow_mut() = Some(Box::new(|hints: &mut Hints| {
+                *hints.entry_mut("ss_first", 0) = vec![F128::from(1u128)];
+            }))
+        });
+        let to = if index == 2 { fact } else { at(index) };
+        super::hints::STATES.set(Some(EconomicStatement {
+            kind: EconomicKind::Successor,
+            network: start,
+            genesis: to,
+            device: flags(1, u8::from(index == 2)),
+            ..EconomicStatement::default()
+        }));
+        work(std::slice::from_ref(&r0), EconomicWork::SuccessorSegment(&seg(index, Some(0))))
+    };
+    refused("segment 1 as a first segment, with no run before it", orphan(1));
+    refused("the last segment as a first segment, with no run before it", orphan(2));
+    // A run stated otherwise than its program wrote it: as ended, as a bundle's, from another start.
+    for (what, change) in [
+        ("stated as ended", Box::new(|s: &mut EconomicStatement| s.device[16] = 1) as Box<dyn Fn(&mut EconomicStatement)>),
+        ("stated as a bundle's run", Box::new(|s: &mut EconomicStatement| s.kind = EconomicKind::Bundle)),
+        ("stated as a facts list", Box::new(|s: &mut EconomicStatement| s.kind = EconomicKind::Facts)),
+        ("stated as ending at the fact", Box::new(move |s: &mut EconomicStatement| s.genesis = fact)),
+        ("stated as starting elsewhere", Box::new(|s: &mut EconomicStatement| s.network[0] ^= 1)),
+        ("stated as not from the first byte", Box::new(|s: &mut EconomicStatement| s.device[0] = 0)),
+    ] {
+        let mut stated = st(&r1);
+        change(&mut stated);
+        super::hints::STATES.set(Some(stated));
+        refused(&format!("the run of 0 and 1 {what}"), work(std::slice::from_ref(&r0), EconomicWork::SuccessorSegment(&seg(1, Some(0)))));
+    }
+
+    // ---- the facts node and the run ----
+    refused("facts over a run that has not ended", work(std::slice::from_ref(&r1), EconomicWork::Facts(&over(0))));
+    refused("facts over a run of one segment of three", work(std::slice::from_ref(&r0), EconomicWork::Facts(&over(0))));
+    refused("the last segment over the whole run", work(std::slice::from_ref(&r2), EconomicWork::Facts(&last_over(0, &cuts))));
+    refused("the last segment over the run of segment 0 alone", work(std::slice::from_ref(&r0), EconomicWork::Facts(&last_over(0, &cuts))));
+    refused("the last segment over another evidence's run", work(std::slice::from_ref(&f0), EconomicWork::Facts(&last_over(0, &cuts))));
+    assert!(
+        matches!(work(std::slice::from_ref(&r1), EconomicWork::Facts(&last_over(0, &[]))).err(), Some(AggregateError::InvalidInput(_))),
+        "the whole evidence read here and a run before it"
+    );
+    // The last segment read in the facts node, told it is the first and the last and given no run.
+    FORGE.with(|forge| {
+        *forge.borrow_mut() = Some(Box::new(|hints: &mut Hints| {
+            *hints.entry_mut("fx_succ_run", 0) = vec![F128::from(0u128)];
+            *hints.entry_mut("ss_first", 0) = vec![F128::from(1u128)];
+        }))
+    });
+    refused("the last segment alone, as the whole evidence", work(std::slice::from_ref(&r1), EconomicWork::Facts(&last_over(0, &cuts))));
+    // The last segment read in the facts node with its run named but the run check told off.
+    FORGE.with(|forge| {
+        *forge.borrow_mut() = Some(Box::new(|hints: &mut Hints| {
+            *hints.entry_mut("fx_succ_run", 0) = vec![F128::from(0u128)];
+        }))
+    });
+    refused("the last segment, not the first, with no run checked", work(std::slice::from_ref(&r1), EconomicWork::Facts(&last_over(0, &cuts))));
+    // Neither a run nor a segment here, with the successor's place taken: the two flags cannot both be off.
+    FORGE.with(|forge| {
+        *forge.borrow_mut() = Some(Box::new(|hints: &mut Hints| {
+            *hints.entry_mut("fx_succ_run", 0) = vec![F128::from(0u128)];
+        }))
+    });
+    refused("a successor fact from neither a run nor a segment", work(std::slice::from_ref(&r2), EconomicWork::Facts(&over(0))));
+    // A facts node takes a run as nothing else: not as a child's list, not as a source, not as a bundle's fact.
+    refused("the whole run as a facts child", work(std::slice::from_ref(&r2), EconomicWork::Facts(&EconomicFacts { kids: vec![(0, vec![fact])], ..none.clone() })));
+    refused("the whole run as a credit's source", work(std::slice::from_ref(&r2), EconomicWork::Facts(&EconomicFacts { source: Some(0), ..none.clone() })));
+    refused("the whole successor run as the acceptance bundle's", work(std::slice::from_ref(&r2), EconomicWork::Facts(&EconomicFacts { acceptance: Some(0), ..none.clone() })));
+
+    // ---- a bundle's run and a successor's ----
+    let credit = vault_step::econ::vector_fields(ECONOMIC_CREDIT_VECTOR).expect("the credit vector");
+    let n = (0..20)
+        .find(|i| credit.get(format!("obj{i}_ns").as_str()) == Some(&&b"DSM/peer-transfer-acceptance/v1"[..]))
+        .expect("the bundle");
+    let bundle = credit[format!("obj{n}_bytes").as_str()].to_vec();
+    let signers = vault_step::econ_program::credit_vector_signers(&credit).expect("the credit's signers");
+    let b_plan = vault_step::bundle_seg_program::Plan::new(&bundle, &signers, &[bundle.len() as u64 / 2]).expect("the reference accepts");
+    let b_seg = |index| EconomicSegment { bundle: &bundle, plan: &b_plan, index };
+    let b0 = work(&[], EconomicWork::Segment(&b_seg(0))).expect("the bundle's segment 0");
+    let b1 = work(&[], EconomicWork::Segment(&b_seg(1))).expect("the bundle's segment 1");
+    let b_whole = work(&[b0.clone(), b1.clone()], EconomicWork::Join(&EconomicJoin { first: 0, second: 1 })).expect("the bundle's run");
+    assert_eq!((st(&b_whole).kind, st(&b_whole).device), (EconomicKind::Bundle, flags(1, 1)));
+    assert_eq!((st(&r2).kind, st(&r2).device), (EconomicKind::Successor, flags(1, 1)));
+    // The whole bundle run where the whole successor run is taken, and the other way: each is a run from the first
+    // byte to the last whose end the node would state as the fact, and differs from what is taken only in its mark.
+    refused("the whole bundle run as the successor's", work(std::slice::from_ref(&b_whole), EconomicWork::Facts(&over(0))));
+    refused("the whole successor run as the bundle's", work(std::slice::from_ref(&r2), EconomicWork::Facts(&EconomicFacts { acceptance: Some(0), ..none.clone() })));
+    // The honest ones, for the pair: each node takes its own kind.
+    work(std::slice::from_ref(&b_whole), EconomicWork::Facts(&EconomicFacts { acceptance: Some(0), ..none.clone() })).expect("the bundle's fact");
+    // Both in one facts node, each where the other is taken.
+    refused(
+        "a bundle run and a successor run, each in the other's place",
+        work(&[b_whole.clone(), r2.clone()], EconomicWork::Facts(&EconomicFacts { acceptance: Some(1), successor_run: Some(SuccessorRun { child: 0, cuts: vec![] }), ..none.clone() })),
+    );
+    let both = work(&[b_whole.clone(), r2.clone()], EconomicWork::Facts(&EconomicFacts { acceptance: Some(0), successor_run: Some(SuccessorRun { child: 1, cuts: vec![] }), ..none.clone() }))
+        .expect("a bundle run and a successor run, each in its own place");
+    assert_eq!(st(&both).network, vault_step::facts::list(&[b_plan.fact.digest(), fact]), "the bundle's fact, then the successor's");
+    // A bundle's unfinished run as the run before a successor segment, and before the last segment in a facts node.
+    refused("segment 1 over a bundle's run", work(std::slice::from_ref(&b0), EconomicWork::SuccessorSegment(&seg(1, Some(0)))));
+    refused("the last segment over a bundle's run", work(std::slice::from_ref(&b0), EconomicWork::Facts(&last_over(0, &cuts))));
+    // The bundle's join takes no successor run, on either side or both.
+    refused("a join of two successor runs", work(&[r0.clone(), r1.clone()], EconomicWork::Join(&EconomicJoin { first: 0, second: 1 })));
+    refused("a join of a successor run and a bundle run", work(&[r0.clone(), b1.clone()], EconomicWork::Join(&EconomicJoin { first: 0, second: 1 })));
+    refused("a join of a bundle run and a successor run", work(&[b0.clone(), r1.clone()], EconomicWork::Join(&EconomicJoin { first: 0, second: 1 })));
 }
 
 /// The key-sync node takes each of Core's ESTABLISH steps (A's, then B's, each its relationship's first, under its

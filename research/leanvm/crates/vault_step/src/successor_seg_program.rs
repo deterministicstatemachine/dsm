@@ -101,6 +101,23 @@ pub fn source_with(main: &str, slots: usize) -> (String, BTreeMap<String, String
     (source, map)
 }
 
+/// The program's constants and functions for another program to take in (the facts node's, the aggregation
+/// guest's): that program has the bundle segment program's and the SPX256f program's already.
+pub fn parts() -> (String, String) {
+    let (_, own) = SOURCE.split_once(CONSTANTS).expect("this program's constants");
+    let (consts, defs) = own.split_once(FUNCTIONS).expect("this program's functions");
+    (format!("{CONSTANTS}{consts}"), format!("{FUNCTIONS}{defs}"))
+}
+
+/// The program's own placeholders, its streams of the slots successor evidence needs
+/// ([`crate::successor_stream::SLOTS`]).
+pub fn own_placeholders() -> BTreeMap<String, String> {
+    let slots = crate::successor_stream::SLOTS;
+    let mut map: BTreeMap<String, String> = placeholders(slots).into_iter().collect();
+    map.insert("SS_SLOTS_PLACEHOLDER".to_string(), slots.to_string());
+    map
+}
+
 /// The program of [`source_with`].
 pub fn program_with(main: &str, slots: usize) -> Program {
     let (source, map) = source_with(main, slots);
@@ -685,6 +702,177 @@ impl Plan {
     }
 }
 
+// ── the planner ─────────────────────────────────────────────────────────────────────────────────────────────────
+
+/// What a proof may hash, in bytes hashed: each evidence byte counted once for every one of the five digests that
+/// takes it (the address takes every byte; the chain tip, the operation digest, the cleared digest and the policy
+/// digest those Core's hashes take: a byte of the carried policy is taken by five, of the operation's own signature
+/// field by three, of the entropy or the encapsulated part by two, of the device's signature field by one). BLAKE3
+/// compresses a block for every 64 of them and a parent for every 1,024, and those rows are what sizes a segment's
+/// proof: its decode steps are a few dozen.
+///
+/// The budgets are measured ones (`aggregation/examples/measure_payments.rs`, `succ`, feature `bound-pad`), each
+/// with the device's signature, where the proof checks one, padded to the 16,830-chain-step bound, and each under
+/// 16,777,216 committed words:
+///
+/// | proof | bytes hashed | committed words, the most measured |
+/// |---|---|---|
+/// | the whole evidence, no child | 651,148 (1.6 budgets) | 15,136,768 |
+/// | the first segment, no child | 1,440,000 | 13,907,968 |
+/// | a middle segment over the run before it | 600,000 | 14,966,784 |
+/// | the last segment over the run before it | 60,000 | 16,171,008 |
+///
+/// The first and the middle were measured with the long run the carried policy, the operation's signature field
+/// and the entropy in turn; the middle and the last over a child whose tables were padded to 16 million words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Budget {
+    /// The whole evidence in one proof, with no child: the first segment and the last, the device's signature in it.
+    pub single: u64,
+    /// The evidence's first segment, in a node with no child, no signature in it.
+    pub first: u64,
+    /// A segment between the first and the last, in a node that verifies the run before it.
+    pub middle: u64,
+    /// The last segment, in a node that verifies the run before it and the device's signature.
+    pub last: u64,
+}
+
+/// The planner's budgets.
+pub const BUDGET: Budget = Budget { single: 400_000, first: 1_440_000, middle: 600_000, last: 60_000 };
+
+/// The device's signature field as the address takes it: its key, its length, its 49,856 bytes.
+const SIGNATURE_FIELD_BYTES: u64 = 4 + SIG_BYTES;
+
+/// The bytes the five digests take between two states of one read, `after` reached from `before` by one step. A
+/// digest begun by the step (the operation digest, the cleared digest and the policy digest each begin inside the
+/// operation) counts from its beginning.
+fn hashed_between(before: &Image, after: &Image) -> u64 {
+    let pairs = [
+        (&before.addr, &after.addr),
+        (&before.tip, &after.tip),
+        (&before.od, &after.od),
+        (&before.cleared, &after.cleared),
+        (&before.policy, &after.policy),
+    ];
+    pairs
+        .iter()
+        .map(|(b, a)| if a.n >= b.n { a.n - b.n } else { a.n })
+        .sum()
+}
+
+/// The bytes hashed by each segment of `plan` over the evidence `e` ([`Budget`]'s measure); the last segment's
+/// with the device's signature field, which the address takes there.
+pub fn hashed(e: &[u8], plan: &Plan) -> Vec<u64> {
+    let last = plan.segments.len() - 1;
+    plan.segments
+        .iter()
+        .enumerate()
+        .map(|(k, seg)| {
+            let mut s = seg.from.clone();
+            let mut sum = 0;
+            for step in &seg.steps {
+                let before = s.clone();
+                let until = (step.arm == arm::RUN).then_some(before.p + step.take);
+                if s.step(e, until).is_none() {
+                    break;
+                }
+                sum += hashed_between(&before, &s);
+            }
+            if k == last { sum + SIGNATURE_FIELD_BYTES } else { sum }
+        })
+        .collect()
+}
+
+/// THE PLANNER'S RULE: where the read of the evidence `e` is cut into segments, from its bytes alone.
+///
+/// 1. The evidence whose whole read hashes no more than `budget.single` bytes is one segment: no cut.
+/// 2. Otherwise segments are filled from the evidence's first byte, the first to `budget.first` bytes hashed and
+///    each one after it to `budget.middle`. A step is never split unless it is a run (the carried policy, the
+///    operation's own signature field, the entropy, the encapsulated part), which is cut at the exact byte where
+///    the segment's budget is reached: every byte of a run is hashed by the same digests, so that byte is a
+///    division.
+/// 3. Filling stops as soon as what is left, with the device's signature field, hashes no more than `budget.last`
+///    bytes: that is the last segment. It always holds the whole signature field: no cut falls at or after the
+///    field's key.
+///
+/// The same bytes give the same cuts. The result is what [`Plan::new`] takes. A budget's `last` is at least the
+/// signature field and the commitment's field before it, so the last segment begins before the signature field.
+pub fn planned_cuts(e: &[u8], budget: &Budget) -> Vec<u64> {
+    assert!(budget.last >= SIGNATURE_FIELD_BYTES + 256, "a last segment holds the signature field");
+    assert!(budget.single >= budget.last, "one proof with no child holds what a last segment does");
+    assert!(budget.first >= 1024 && budget.middle >= 1024, "a segment holds a step");
+    // What each step hashes, one step at a time, with no cut.
+    let mut steps: Vec<(u64, Step, u64)> = Vec::new();
+    let mut s = Image::start();
+    loop {
+        let before = s.clone();
+        match s.step(e, None) {
+            Some(step) => steps.push((before.p, step, hashed_between(&before, &s))),
+            None => break,
+        }
+    }
+    let total: u64 = steps.iter().map(|(_, _, w)| w).sum::<u64>() + SIGNATURE_FIELD_BYTES;
+    if total <= budget.single {
+        return Vec::new();
+    }
+    let mut cuts = Vec::new();
+    // Bytes hashed from here to the evidence's end, the room left in the segment being filled, and what it holds.
+    let (mut left, mut room, mut filled) = (total, budget.first, 0u64);
+    // Where the last segment begins: at the step before which what is left is within its budget.
+    let mut begin = s.p;
+    for (from, step, w) in steps {
+        if left <= budget.last {
+            begin = from;
+            break;
+        }
+        if step.arm != arm::RUN {
+            // A step that is not divided: into this segment if it has room for it, else the next.
+            if w > room && filled != 0 {
+                cuts.push(from);
+                (room, filled) = (budget.middle, 0);
+            }
+            room = room.saturating_sub(w);
+            left -= w;
+            filled += w;
+            continue;
+        }
+        // A run of `take` bytes, each hashed by `each` digests, filled into as many segments as it takes, and no
+        // further than where what is left becomes the last segment's.
+        assert!(step.take != 0 && w % step.take == 0, "every byte of a run is hashed by the same digests");
+        let each = w / step.take;
+        let (mut at, mut bytes) = (from, step.take);
+        while bytes != 0 && left > budget.last {
+            if room < each && filled != 0 {
+                cuts.push(at);
+                (room, filled) = (budget.middle, 0);
+            }
+            let fit = (room / each).max(1).min(bytes);
+            let take = fit.min((left - budget.last).div_ceil(each));
+            at += take;
+            bytes -= take;
+            room = room.saturating_sub(take * each);
+            left -= take * each;
+            filled += take * each;
+        }
+        if bytes != 0 {
+            // The rest of the run is the last segment's.
+            cuts.push(at);
+            return cuts;
+        }
+    }
+    // The segment being filled ends where the last begins.
+    if filled != 0 {
+        cuts.push(begin);
+    }
+    cuts
+}
+
+impl Plan {
+    /// The planner's plan of `e` ([`planned_cuts`] under [`BUDGET`]).
+    pub fn planned(e: &[u8]) -> Plan {
+        Plan::new(e, &planned_cuts(e, &BUDGET))
+    }
+}
+
 /// Who signed the evidence, and which fact a last segment states of a transfer.
 #[derive(Clone, Copy)]
 pub struct Signer<'a> {
@@ -694,6 +882,72 @@ pub struct Signer<'a> {
     pub signed: &'a D32,
     /// A credit's fact (`facts::credit_successor`) rather than a debit's.
     pub credit: bool,
+}
+
+/// The fact a last segment states of the evidence `e` when its run completes, `to` the state its steps end in
+/// (the plan's last segment's): of a faucet claim `facts::faucet_successor`, of a transfer `facts::successor` or,
+/// for a credit, `facts::credit_successor`. Nothing is checked here: this is what the program would state, so that
+/// a run of evidence the program refuses is still a run stating one definite fact, and the refusal the program's.
+/// The address is of the evidence up to the end of its device's signature, 49,856 bytes after the field's key and
+/// length where the steps end (zero bytes where the evidence is shorter), as the program reads it.
+pub fn stated_fact(e: &[u8], to: &Image, signer: &Signer) -> D32 {
+    let read = span(e, 0, to.p + 4 + SIG_BYTES);
+    let addr = h(TAG_SUCCESSOR_EVIDENCE, &[&read]);
+    if to.kind == OP_FAUCET_CLAIM {
+        crate::facts::faucet_successor(
+            &addr,
+            &to.c_dsm_plus,
+            &to.operation_digest,
+            to.generation,
+            signer.key,
+            signer.signed,
+        )
+    } else if signer.credit {
+        crate::facts::credit_successor(
+            &addr,
+            &to.c_dsm_plus,
+            &to.operation_digest,
+            &to.embedded_parent,
+            signer.key,
+            signer.signed,
+            &to.to_device,
+            &to.policy_commit,
+            to.amount,
+        )
+    } else {
+        crate::facts::successor(
+            &addr,
+            &to.c_dsm_plus,
+            &to.operation_digest,
+            &to.cleared_digest,
+            signer.key,
+            signer.signed,
+        )
+    }
+}
+
+impl Plan {
+    /// The digests segment `k` starts from and ends at, as its statement holds them: the start state's constant
+    /// for the first, a state's digest between two segments, and for the last the fact [`stated_fact`] gives.
+    pub fn digests(&self, e: &[u8], k: usize, signer: &Signer) -> (D32, D32) {
+        let seg = &self.segments[k];
+        let from = if k == 0 {
+            start_digest(crate::successor_stream::SLOTS)
+        } else {
+            seg.from.digest()
+        };
+        let to = if k + 1 == self.segments.len() {
+            stated_fact(e, &seg.to, signer)
+        } else {
+            seg.to.digest()
+        };
+        (from, to)
+    }
+
+    /// The hints of segment `k` ([`segment_hints`]): the first is the plan's first, the last its last.
+    pub fn hints(&self, e: &[u8], k: usize, signer: &Signer, w: &mut Streams) {
+        segment_hints(e, &self.segments[k], k == 0, k + 1 == self.segments.len(), signer, w);
+    }
 }
 
 /// A segment's statement cells (`ss_statement`): 7, 0, the digest it starts from, the digest it ends at or, the

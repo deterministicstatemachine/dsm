@@ -12,12 +12,21 @@
 //!   `merge`, `sync0` `sync1` (the first credit only), `seg0`.. (the acceptance bundle, one signature or certificate
 //!   a segment), `join1`.., `facc`, `auth` (a register's first step), `csucc`, `src` (the payer's carry as the
 //!   source), `fold1`.. (the facts lists joined two at a time), `discharge`, then `receive`: verifying the carry the credit made, as its receiver does.
+//! - `succ <mutations vector> <variant | synth:<policy|opsig|entropy>:<bytes>> <dir> <stage> [threads]`: successor
+//!   evidence of `shape_successor_mutations.bin` read in segments (`guests/succ_seg.py`), one proof a process.
+//!   Stages: `plan` (no proof: the cuts, what each segment hashes, the signature's chain steps and the pad that
+//!   brings them to the bound), `seg<k>` (segment k in a node of its own, extending the run `seg<k-1>` saved in
+//!   `dir`), `facts` (the facts node: the whole evidence when it is one segment; else its last segment with the run
+//!   before it as its child or, with `SUCC_FACTS=run`, no segment of its own and the whole run as its child). The
+//!   cuts are the planner's (`successor_seg_program::planned_cuts`), or `SUCC_CUTS=a,b,..`. A `synth` evidence is
+//!   the vector's plain one with one run made `bytes` long, for sizing segments that are not the last: its device
+//!   signature is not of it, so its last segment does not prove.
 //!
 //! Each proof's time excludes the program's compile, done once per process before any timer.
 use aggregation::{
     AggregateError, AggregateProof, EconomicClaims, EconomicDischarge, EconomicFacts, EconomicJoin, EconomicKind,
-    EconomicMerge, EconomicSegment, EconomicStep, EconomicStepKind, EconomicWork, GivenFacts, GuestVersion, OutputClaims,
-    aggregate_economic, aggregate_economic_work,
+    EconomicMerge, EconomicSegment, EconomicStep, EconomicStepKind, EconomicSuccessorSegment, EconomicWork, GivenFacts,
+    GuestVersion, OutputClaims, SuccessorRun, aggregate_economic, aggregate_economic_work,
 };
 use isa::Prover;
 use lean_vm_core::StableProver;
@@ -295,7 +304,7 @@ fn entry_of(head: &Node) -> vault_step::history::Entry {
 }
 
 fn facts(kids: Vec<(usize, Vec<D32>)>) -> EconomicFacts {
-    EconomicFacts { kids, authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, acceptance: None, given: None }
+    EconomicFacts { kids, authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, acceptance: None, successor_run: None, given: None }
 }
 
 /// The facts a merge leaves owed after the list its step started (the authority's unless inherited, then the
@@ -766,6 +775,175 @@ fn leak(path: &str) -> &'static [u8] {
     Box::leak(read(path).into_boxed_slice())
 }
 
+// ── Successor evidence in segments ──────────────────────────────────────────
+
+/// The length-delimited fields of successor evidence as `prost` writes it: each field's number and value.
+fn evidence_fields(mut bytes: &[u8]) -> Vec<(u8, Vec<u8>)> {
+    let mut out = Vec::new();
+    while let Some((&tag, mut rest)) = bytes.split_first() {
+        assert_eq!(tag & 7, 2, "a length-delimited field");
+        let (mut len, mut shift) = (0usize, 0);
+        loop {
+            let (&byte, after) = rest.split_first().expect("a length");
+            rest = after;
+            len |= usize::from(byte & 0x7F) << shift;
+            shift += 7;
+            if byte & 0x80 == 0 {
+                break;
+            }
+        }
+        let (value, after) = rest.split_at(len);
+        out.push((tag >> 3, value.to_vec()));
+        bytes = after;
+    }
+    out
+}
+
+fn evidence_of(fields: &[(u8, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (number, value) in fields {
+        out.push(number << 3 | 2);
+        let mut n = value.len();
+        loop {
+            let byte = (n & 0x7F) as u8;
+            n >>= 7;
+            out.push(if n == 0 { byte } else { byte | 0x80 });
+            if n == 0 {
+                break;
+            }
+        }
+        out.extend_from_slice(value);
+    }
+    out
+}
+
+/// The vector's plain evidence with one run made `bytes` long (`policy`: the carried token policy; `opsig`: the
+/// operation's own signature field; `entropy`), its commitment the chain tip of the changed fields. Its device
+/// signature is the plain evidence's, so not of it. For sizing segments that are not the last.
+fn synthetic(plain: &[u8], what: &str, bytes: usize) -> Vec<u8> {
+    let mut fields = evidence_fields(plain);
+    let filler: Vec<u8> = (0..bytes).map(|i| (i % 251) as u8).collect();
+    if what == "entropy" {
+        fields.iter_mut().find(|(n, _)| *n == 5).expect("the entropy").1 = filler;
+    } else {
+        let op = &mut fields.iter_mut().find(|(n, _)| *n == 4).expect("the operation").1;
+        // A transfer: its tag, then length-prefixed fields: the recipient device, its genesis, the amount, the
+        // policy commit, the terms, the policy, the signature.
+        let mut at = 1;
+        let mut parts = Vec::new();
+        for _ in 0..7 {
+            let len = u32::from_le_bytes(op[at..at + 4].try_into().expect("a length")) as usize;
+            parts.push(op[at + 4..at + 4 + len].to_vec());
+            at += 4 + len;
+        }
+        let tail = op[at..].to_vec();
+        parts[if what == "policy" { 5 } else { 6 }] = filler;
+        let mut rebuilt = vec![op[0]];
+        for part in &parts {
+            rebuilt.extend((part.len() as u32).to_le_bytes());
+            rebuilt.extend_from_slice(part);
+        }
+        rebuilt.extend(tail);
+        *op = rebuilt;
+    }
+    // The chain tip of the changed fields, as the read computes it up to the commitment's field.
+    let e = evidence_of(&fields);
+    let plan = vault_step::successor_seg_program::Plan::new(&e, &[]);
+    let tip = plan.segments.last().expect("a segment").to.tip.finalize();
+    fields.iter_mut().find(|(n, _)| *n == 7).expect("the commitment").1 = tip.to_vec();
+    evidence_of(&fields)
+}
+
+/// The WOTS+ chain steps a verification of the signature walks: what the bound (16,830) is of.
+fn chain_steps(key: &[u8; vault_step::spx::PK_BYTES], signed: &D32, signature: &[u8]) -> u32 {
+    let walk = vault_step::spx::walk(key, signed, signature);
+    let mut message = walk.fors_pk;
+    let mut steps = 0;
+    for root in &walk.roots {
+        steps += vault_step::spx::wots_digits(&message).iter().map(|d| 15 - d).sum::<u32>();
+        message = *root;
+    }
+    steps
+}
+
+fn succ(args: &[String]) {
+    use vault_step::successor_seg_program as sp;
+    let (vector, which, dir, stage) = (leak(&args[1]), args[2].as_str(), args[3].as_str(), args[4].as_str());
+    let f = vector_fields(vector).expect("the vector");
+    let d32 = |name: &str| -> D32 { f[name].try_into().expect("32 bytes") };
+    let key: [u8; vault_step::spx::PK_BYTES] = f["ak"].try_into().expect("a key");
+    let n = u64::from_be_bytes(f["variants"].try_into().expect("a count"));
+    let named = |name: &str| -> &[u8] {
+        let Some(i) = (0..n).find(|i| f[format!("v{i}_name").as_str()] == name.as_bytes()) else { panic!("no variant {name}") };
+        f[format!("v{i}_successor").as_str()]
+    };
+    let evidence: Vec<u8> = match which.strip_prefix("synth:") {
+        Some(spec) => {
+            let (what, bytes) = spec.split_once(':').expect("synth:<what>:<bytes>");
+            synthetic(named("plain"), what, bytes.parse().expect("a byte count"))
+        }
+        None => named(which).to_vec(),
+    };
+    let cuts: Vec<u64> = match std::env::var("SUCC_CUTS") {
+        Ok(list) => list.split(',').filter(|c| !c.is_empty()).map(|c| c.parse().expect("a cut")).collect(),
+        Err(_) => sp::planned_cuts(&evidence, &sp::BUDGET),
+    };
+    let plan = sp::Plan::new(&evidence, &cuts);
+    let count = plan.segments.len();
+    let to = &plan.segments[count - 1].to;
+    let signed = vault_step::econ::substrate_sign_digest(&d32("genesis"), &d32("device"), &to.c_dsm_plus, &to.operation_digest);
+    let hashed = sp::hashed(&evidence, &plan);
+    let run_file = |k: usize| format!("{dir}/succ_{}_run{k}.node", which.replace(':', "_"));
+    std::fs::create_dir_all(dir).expect("the directory");
+    if stage == "plan" {
+        println!("succ {which}: {} bytes, {count} segments, cuts {cuts:?}", evidence.len());
+        for (k, (seg, h)) in plan.segments.iter().zip(&hashed).enumerate() {
+            println!("succ {which} seg{k}: bytes {}..{} ({} steps), {h} bytes hashed", seg.from.p, seg.to.p, seg.steps.len());
+        }
+        let at = to.p as usize + 4;
+        if evidence.len() == at + vault_step::spx::SIG_BYTES && which.strip_prefix("synth:").is_none() {
+            let steps = chain_steps(&key, &signed, &evidence[at..]);
+            println!("succ {which}: the device's signature walks {steps} chain steps: {} pad blocks to the bound", (16_830 - steps).div_ceil(64));
+        }
+        return;
+    }
+    threads(args.get(5));
+    let segment = |k: usize, child: Option<usize>| EconomicSuccessorSegment { evidence: &evidence, plan: &plan, index: k, key, signed, credit: false, child };
+    let node = match stage {
+        s if s.starts_with("seg") => {
+            let k: usize = s[3..].parse().expect("a segment index");
+            let kids: Vec<Node> = (k > 0).then(|| load_node(&run_file(k - 1))).into_iter().collect();
+            let node = timed(&format!("succ {which} seg{k} of {count} ({} hashed)", hashed[k]), || {
+                work(&kids, EconomicWork::SuccessorSegment(&segment(k, (k > 0).then_some(0))))
+            });
+            save_node(&run_file(k), &node);
+            node
+        }
+        "facts" => {
+            let whole_run = std::env::var("SUCC_FACTS").is_ok_and(|v| v == "run");
+            let here = Some((evidence.clone(), key, signed));
+            if whole_run {
+                let kids = [load_node(&run_file(count - 1))];
+                timed(&format!("succ {which} facts over the run of {count}"), || {
+                    work(&kids, EconomicWork::Facts(&EconomicFacts { successor_run: Some(SuccessorRun { child: 0, cuts: vec![] }), ..facts(vec![]) }))
+                })
+            } else if count == 1 {
+                timed(&format!("succ {which} facts, one segment ({} hashed)", hashed[0]), || {
+                    work(&[], EconomicWork::Facts(&EconomicFacts { successor: here, ..facts(vec![]) }))
+                })
+            } else {
+                let kids = [load_node(&run_file(count - 2))];
+                timed(&format!("succ {which} facts with the last of {count} ({} hashed)", hashed[count - 1]), || {
+                    work(&kids, EconomicWork::Facts(&EconomicFacts { successor: here, successor_run: Some(SuccessorRun { child: 0, cuts: cuts.clone() }), ..facts(vec![]) }))
+                })
+            }
+        }
+        other => panic!("succ stage {other}"),
+    };
+    let st = node.0.economic.expect("a statement");
+    println!("succ {which} {stage}: kind {:?}, first {}, last {}; peak {:.0} MB", st.kind, st.device[0], st.device[16], peak_mb());
+}
+
 fn main() {
     // `MEMPROF=1`: each prover stage's time and heap (entry, peak, exit), nested as the prover's spans are.
     heap::Stages::install(std::env::var_os("MEMPROF").is_some());
@@ -922,6 +1100,7 @@ fn main() {
             }
             println!("leaf {kind}: peak {:.0} MB", peak_mb());
         }
-        _ => panic!("chain <vector> <dir> [threads] | credit <vector> <dir> <k> <stage|all> [threads] | leaf <vector> <kind> [threads]"),
+        Some("succ") => succ(&args),
+        _ => panic!("chain <vector> <dir> [threads] | credit <vector> <dir> <k> <stage|all> [threads] | leaf <vector> <kind> [threads] | succ <vector> <variant> <dir> <stage> [threads]"),
     }
 }

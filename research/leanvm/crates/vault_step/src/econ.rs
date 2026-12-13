@@ -450,7 +450,8 @@ pub fn authority_tail(policy: Option<&(D32, D32)>) -> Vec<u8> {
     }
 }
 
-/// The length of the operation's own signature the step program hashes: one SPHINCS+-256f signature.
+/// The length of one SPHINCS+-256f signature, which a wallet's transfer carries as the operation's own signature.
+/// Core holds the field to no length, and neither does [`successor`].
 pub const OPERATION_SIGNATURE_LEN: usize = 49_856;
 
 /// `substrate_signing_digest`: what the device's key signs for its successor.
@@ -543,11 +544,9 @@ pub fn successor<'a>(evidence: &'a [u8], genesis: &D32, device: &D32) -> Checked
     let terms_commitment = d32(c.bytes_le()?, c.what)?;
     let token_policy = c.bytes_le()?;
     let cleared_len = operation.len() - c.bytes.len();
+    // The operation's own signature field: Core reads it as bytes of any length on this path and checks no
+    // signature in it, and so does the proof (guests/succ_seg.py reads the field as a run).
     let operation_signature = c.bytes_le()?;
-    require(
-        operation_signature.len() == OPERATION_SIGNATURE_LEN,
-        "an operation signature of another length has no reference here",
-    )?;
     // `Operation::from_bytes`'s authority-policy tail: none, or tag 1, a mode, two 32-byte ids, and nothing after.
     let authority_policy = if c.bytes.is_empty() {
         None

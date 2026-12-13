@@ -47,12 +47,10 @@ FX_L0_0 = FX_L0_0_PLACEHOLDER
 FX_L0_1 = FX_L0_1_PLACEHOLDER
 FX_MD_64 = (64 + 11 * TWO_32) * Y_TOWER
 # Where each signature a program hashes sits in the message it holds (econ_final_program::*_SIG_AT pins them against
-# Core's vectors): the authority evidence's delegation and transition, the successor evidence's device signature (a
-# transfer's, a faucet claim's), the release's own and its entry's, and the claim's in the claim.
+# Core's vectors): the authority evidence's delegation and transition, the release's own and its entry's, and the
+# claim's in the claim. Successor evidence has no layout here: guests/succ_seg.py decodes it as Core does.
 AU_SIG1_AT = AU_SIG1_AT_PLACEHOLDER
 AU_SIG2_AT = AU_SIG2_AT_PLACEHOLDER
-SU_S2_AT = SU_S2_AT_PLACEHOLDER
-SF_S2_AT = SF_S2_AT_PLACEHOLDER
 RL_SIG_AT = RL_SIG_AT_PLACEHOLDER
 RL_ESIG_AT = RL_ESIG_AT_PLACEHOLDER
 EF_S1_AT = EF_S1_AT_PLACEHOLDER
@@ -75,38 +73,6 @@ AU_TAG_TRN = AU_TAG_TRN_PLACEHOLDER
 AU_TAG_TRNS = AU_TAG_TRNS_PLACEHOLDER
 AU_TAG_DEVID = AU_TAG_DEVID_PLACEHOLDER
 AU_TAG_LEAF = AU_TAG_LEAF_PLACEHOLDER
-SU_OH_AT = SU_OH_AT_PLACEHOLDER
-SU_OH_IS = SU_OH_IS_PLACEHOLDER
-SU_OT_AT = SU_OT_AT_PLACEHOLDER
-SU_OT_IS = SU_OT_IS_PLACEHOLDER
-SU_TH_AT = SU_TH_AT_PLACEHOLDER
-SU_TH_IS = SU_TH_IS_PLACEHOLDER
-SU_TT_AT = SU_TT_AT_PLACEHOLDER
-SU_TT_IS = SU_TT_IS_PLACEHOLDER
-SU_AH_AT = SU_AH_AT_PLACEHOLDER
-SU_AH_IS = SU_AH_IS_PLACEHOLDER
-SU_AT_AT = SU_AT_AT_PLACEHOLDER
-SU_AT_IS = SU_AT_IS_PLACEHOLDER
-SU_TAG_OP = SU_TAG_OP_PLACEHOLDER
-# The same regions of evidence whose operation carries an OnlineChecked authority policy (74 bytes after its
-# signature): econ_final_program::successor_templates(74).
-SV_OH_AT = SV_OH_AT_PLACEHOLDER
-SV_OH_IS = SV_OH_IS_PLACEHOLDER
-SV_OT_AT = SV_OT_AT_PLACEHOLDER
-SV_OT_IS = SV_OT_IS_PLACEHOLDER
-SV_TH_AT = SV_TH_AT_PLACEHOLDER
-SV_TH_IS = SV_TH_IS_PLACEHOLDER
-SV_TT_AT = SV_TT_AT_PLACEHOLDER
-SV_TT_IS = SV_TT_IS_PLACEHOLDER
-SV_AH_AT = SV_AH_AT_PLACEHOLDER
-SV_AH_IS = SV_AH_IS_PLACEHOLDER
-SV_AT_AT = SV_AT_AT_PLACEHOLDER
-SV_AT_IS = SV_AT_IS_PLACEHOLDER
-SF_H_AT = SF_H_AT_PLACEHOLDER
-SF_H_IS = SF_H_IS_PLACEHOLDER
-SF_T_AT = SF_T_AT_PLACEHOLDER
-SF_T_IS = SF_T_IS_PLACEHOLDER
-SF_TAG_TIP = SF_TAG_TIP_PLACEHOLDER
 FX_KFSUCC0 = FX_KFSUCC0_PLACEHOLDER
 FX_KFSUCC1 = FX_KFSUCC1_PLACEHOLDER
 RL_W1_AT = RL_W1_AT_PLACEHOLDER
@@ -685,16 +651,6 @@ def ef_carry(step, sd0, sd1, carry):
 
 # ======================================================================== facts
 
-def fx_spx_in(k0, k1, k2, k3, m0, m1, src, c: Const, s: Const):
-    # The SPX256f signature whose 49,856 bytes start at byte 16 c + s of the cells src, verified where its bytes sit:
-    # they are realigned once (every byte range-checked) into the very cells the check writes the signature it
-    # verified to, so the check holds only for these bytes. The key k (four cells) signed the 32-byte message m.
-    so = HeapBuf(3118)
-    bs_realign_g(src * GEN ** c, so * GEN, GEN ** 3116, GEN ** 164, s, 19)
-    sx_verify(k0, k1, k2, k3, m0, m1, so)
-    return
-
-
 def fx_append(l0, l1, f0, f1):
     # A list's digest after appending the fact (f0, f1): BLAKE3 of the 64 bytes L || f.
     iv = [B3_IV0, B3_IV1]
@@ -746,52 +702,6 @@ def fx_bytes(d, e, n: Const):
         v = d[xi]
         assert log(v) < 256
         e[xi] = TAB[v]
-    return
-
-
-def fx_chunk16(pc, ctr):
-    # The chaining value of one whole BLAKE3 chunk (16 blocks of 64 bytes), the cells from pc, its counter ctr; not
-    # the root. ef_chunk's value for 16 blocks, its flags constant: CHUNK_START on the first block, CHUNK_END on the
-    # last. Its 64 cells are read once, and no block allocates or branches.
-    m = StackBuf(64)
-    for k in unroll(0, 64):
-        m[k] = pc[GEN ** k]
-    cv = StackBuf(34)
-    cv[0] = B3_IV0
-    cv[1] = B3_IV1
-    blake3(m[0:2], m[2:4], cv[0:2], const((64 + TWO_32) * Y_TOWER) + ctr, cv[2:4])
-    blake3(m[4:6], m[6:8], cv[2:4], const(64 * Y_TOWER) + ctr, cv[4:6])
-    blake3(m[8:10], m[10:12], cv[4:6], const(64 * Y_TOWER) + ctr, cv[6:8])
-    blake3(m[12:14], m[14:16], cv[6:8], const(64 * Y_TOWER) + ctr, cv[8:10])
-    blake3(m[16:18], m[18:20], cv[8:10], const(64 * Y_TOWER) + ctr, cv[10:12])
-    blake3(m[20:22], m[22:24], cv[10:12], const(64 * Y_TOWER) + ctr, cv[12:14])
-    blake3(m[24:26], m[26:28], cv[12:14], const(64 * Y_TOWER) + ctr, cv[14:16])
-    blake3(m[28:30], m[30:32], cv[14:16], const(64 * Y_TOWER) + ctr, cv[16:18])
-    blake3(m[32:34], m[34:36], cv[16:18], const(64 * Y_TOWER) + ctr, cv[18:20])
-    blake3(m[36:38], m[38:40], cv[18:20], const(64 * Y_TOWER) + ctr, cv[20:22])
-    blake3(m[40:42], m[42:44], cv[20:22], const(64 * Y_TOWER) + ctr, cv[22:24])
-    blake3(m[44:46], m[46:48], cv[22:24], const(64 * Y_TOWER) + ctr, cv[24:26])
-    blake3(m[48:50], m[50:52], cv[24:26], const(64 * Y_TOWER) + ctr, cv[26:28])
-    blake3(m[52:54], m[54:56], cv[26:28], const(64 * Y_TOWER) + ctr, cv[28:30])
-    blake3(m[56:58], m[58:60], cv[28:30], const(64 * Y_TOWER) + ctr, cv[30:32])
-    blake3(m[60:62], m[62:64], cv[30:32], const((64 + 2 * TWO_32) * Y_TOWER) + ctr, cv[32:34])
-    o = StackBuf(2)
-    o[0] = cv[32]
-    o[1] = cv[33]
-    return o
-
-
-def fx_chunks(oc, ch, ct, nfull: Const, last_blocks: Const, last_len: Const):
-    # The chaining values of a message's chunks: nfull whole ones, then one of last_blocks blocks, its last
-    # last_len bytes long.
-    for cg in mul_range(1, GEN ** nfull):
-        o = fx_chunk16(oc * ef_pow2k(cg, 6), ct[cg])
-        c2 = cg * cg
-        ch[c2] = o[0]
-        ch[c2 * GEN] = o[1]
-    o = ef_chunk(oc * GEN ** (64 * nfull), nfull, GEN ** last_blocks, last_len, 2)
-    ch[GEN ** (2 * nfull)] = o[0]
-    ch[GEN ** (2 * nfull + 1)] = o[1]
     return
 
 
@@ -1103,332 +1013,6 @@ def fx_value(m, at: Const, n: Const):
     return lo + Y_TOWER * hi
 
 
-def fx_be8(m, at: Const):
-    # The cell beginning with the eight bytes at `at` of m in reverse order, its other bytes zero: a little-endian
-    # u64 of m as the merge holds an amount (its big-endian bytes beginning a cell).
-    v = 0
-    for k in unroll(0, 8):
-        v = v + m[GEN ** (at + 7 - k)] * GEN ** (8 * k)
-    return v
-
-
-def fx_successor(t: Const, cr):
-    # The fact F_succ of the successor evidence at its address: its bytes hashed (the address), the relationship
-    # chain tip over its fields equal to the C it carries (Core's successor()), the operation's digest and its
-    # cleared digest, the operation a native transfer of Core's encoding with a 49,856-byte signature and t bytes
-    # after it: none, or the 74 of an OnlineChecked authority policy (its tag, mode 0, its two ids; the templates fix
-    # all but the ids), which the cleared digest keeps after the emptied signature. With cr 1 the evidence is a
-    # credit's (the payee's own successor), and the fact is the credit's: it names the embedded parent (field 2,
-    # bytes 62-93 of the tip's message), the parent the acceptance's countersign names, and, in place of the cleared
-    # digest, what Core holds of a payee's own operation (semantic_write_set's Transfer arm, verify_credit_source):
-    # its recipient device, its policy commit and its amount, read from the digest's message (the operation from its
-    # byte 37: the device at 5, the amount's value at 77, little-endian, the commit at 97). Its recipient genesis,
-    # the locked half of its amount, its terms commitment, its signature field and its policy's ids are in no fact
-    # of a credit's: Core holds a payee's own operation to none of them. The
-    # operation's signature is read by three hashes at three alignments: its 3,115 whole cells of the digest's
-    # message (the units) are hinted once and each hash reads them in place at its own alignment, through the
-    # BLAKE3 instruction's shift (fx_hash1, fx_hash2): no byte of them is cut or moved. The device's signature
-    # after it, read by the address, is verified under the key and over the signing digest the fact names, and the
-    # address reads it from the very cells the check wrote the signature it verified to.
-    doh = HeapBuf(256)
-    dot = HeapBuf(96)
-    dth = HeapBuf(352)
-    dtt = HeapBuf(144)
-    dah = HeapBuf(368)
-    dat = HeapBuf(176)
-    oh = HeapBuf(256)
-    ot = HeapBuf(96)
-    th = HeapBuf(352)
-    tt = HeapBuf(144)
-    ah = HeapBuf(368)
-    at_ = HeapBuf(176)
-    od = HeapBuf(132)
-    tp = HeapBuf(76)
-    ad = HeapBuf(184)
-    cm = HeapBuf(324)
-    ch = HeapBuf(196)
-    ch2 = HeapBuf(100)
-    ch3 = HeapBuf(196)
-    ct = HeapBuf(98)
-    fub = HeapBuf(16)
-    fcr = HeapBuf(24)
-    sgn = HeapBuf(6)
-    hint_witness(doh[0:256], "su_od_head")
-    hint_witness(dot[0:(((25 + t) // 16) * 16)], "su_od_tail")
-    hint_witness(dth[0:352], "su_tip_head")
-    hint_witness(dtt[0:(((75 + t) // 16) * 16)], "su_tip_tail")
-    hint_witness(dah[0:368], "su_addr_head")
-    hint_witness(dat[0:(((109 + t) // 16) * 16)], "su_addr_tail")
-    fx_bytes(doh, oh, 256)
-    fx_bytes(dot, ot, (((25 + t) // 16) * 16))
-    fx_bytes(dth, th, 352)
-    fx_bytes(dtt, tt, (((75 + t) // 16) * 16))
-    fx_bytes(dah, ah, 368)
-    fx_bytes(dat, at_, (((109 + t) // 16) * 16))
-    if const(t == 0):
-        for i in unroll(0, len(SU_OH_AT)):
-            assert oh[GEN ** SU_OH_AT[i]] == SU_OH_IS[i]
-        for i in unroll(0, len(SU_OT_AT)):
-            assert ot[GEN ** SU_OT_AT[i]] == SU_OT_IS[i]
-        for i in unroll(0, len(SU_TH_AT)):
-            assert th[GEN ** SU_TH_AT[i]] == SU_TH_IS[i]
-        for i in unroll(0, len(SU_TT_AT)):
-            assert tt[GEN ** SU_TT_AT[i]] == SU_TT_IS[i]
-        for i in unroll(0, len(SU_AH_AT)):
-            assert ah[GEN ** SU_AH_AT[i]] == SU_AH_IS[i]
-        for i in unroll(0, len(SU_AT_AT)):
-            assert at_[GEN ** SU_AT_AT[i]] == SU_AT_IS[i]
-    else:
-        for i in unroll(0, len(SV_OH_AT)):
-            assert oh[GEN ** SV_OH_AT[i]] == SV_OH_IS[i]
-        for i in unroll(0, len(SV_OT_AT)):
-            assert ot[GEN ** SV_OT_AT[i]] == SV_OT_IS[i]
-        for i in unroll(0, len(SV_TH_AT)):
-            assert th[GEN ** SV_TH_AT[i]] == SV_TH_IS[i]
-        for i in unroll(0, len(SV_TT_AT)):
-            assert tt[GEN ** SV_TT_AT[i]] == SV_TT_IS[i]
-        for i in unroll(0, len(SV_AH_AT)):
-            assert ah[GEN ** SV_AH_AT[i]] == SV_AH_IS[i]
-        for i in unroll(0, len(SV_AT_AT)):
-            assert at_[GEN ** SV_AT_AT[i]] == SV_AT_IS[i]
-    # One operation in all three: its first 219 bytes (fields and the signature's first 6), its last 10 + t; one
-    # relationship key, parent and counterparty, one entropy, in the tip's message and the evidence.
-    for o in unroll(0, 219):
-        assert th[GEN ** (130 + o)] == oh[GEN ** (37 + o)]
-        assert ah[GEN ** (145 + o)] == oh[GEN ** (37 + o)]
-    for o in unroll(0, 10 + t):
-        assert tt[GEN ** (13 + o)] == ot[GEN ** o]
-        assert at_[GEN ** (12 + o)] == ot[GEN ** o]
-    for i in unroll(0, 32):
-        assert th[GEN ** (30 + i)] == ah[GEN ** (41 + i)]
-        assert th[GEN ** (62 + i)] == ah[GEN ** (75 + i)]
-        assert th[GEN ** (94 + i)] == ah[GEN ** (109 + i)]
-        assert tt[GEN ** (27 + t + i)] == at_[GEN ** (24 + t + i)]
-    # The units: the operation's signature's whole cells of the digest's message (its bytes 256 .. 50,096), hinted
-    # once. They lie at byte 349 of the tip's message and byte 364 of the evidence.
-    ub = fx_srcbuf(3115)
-    hint_witness(ub[4:3119], "su_unit")
-    # The device's signature (the evidence's last 49,856 bytes, from byte 50,286 + t), verified under the key and
-    # over the signing digest the fact names (the merge requires the claim's key and the step's substrate signing
-    # digest); the check writes the signature it verified to the cells the address then reads.
-    sb = fx_srcbuf(3116)
-    hint_witness(sgn[0:6], "su_signer")
-    sx_verify(sgn[1], sgn[GEN], sgn[GEN ** 2], sgn[GEN ** 3], sgn[GEN ** 4], sgn[GEN ** 5], sb * GEN ** 3)
-    for c in unroll(0, 98):
-        ct[GEN ** c] = c
-    # The digest's message: 37 + 50,069 + t bytes, 49 chunks (t 0) or 50. Its own cells: the head's, zero under
-    # the units, the tail's, zero past its end. od holds chunk 0, then the chunks from 48 (the message's cells
-    # 3,072 on are its cells 64 on); the tip's and the evidence's buffers likewise hold only the chunks not wholly
-    # in a source.
-    for i in unroll(0, 16):
-        od[GEN ** i] = ef_cell(oh, 16 * i)
-    for i in unroll(16, 64):
-        od[GEN ** i] = 0
-    for i in unroll(3072, 3131):
-        od[GEN ** (i - 3008)] = 0
-    for i in unroll(0, (((25 + t) // 16) * 16) // 16):
-        od[GEN ** (3131 + i - 3008)] = ef_cell(ot, 16 * i)
-    for i in unroll(3131 + (((25 + t) // 16) * 16) // 16, 4 * ((50106 + t + 63) // 64)):
-        od[GEN ** (i - 3008)] = 0
-    fx_hash1(od, ch, ct, 50106 + t, ub, 256, 3115)
-    oa = fx_tree(ch, 0, 5)
-    ob = fx_tree(ch, 32, 4)
-    oc_ = StackBuf(2)
-    if const(t == 0):
-        o1 = fx_parent(ob[0], ob[1], ch[GEN ** 96], ch[GEN ** 97], 0)
-        oc_[0] = o1[0]
-        oc_[1] = o1[1]
-    else:
-        o2 = fx_parent(ch[GEN ** 96], ch[GEN ** 97], ch[GEN ** 98], ch[GEN ** 99], 0)
-        o3 = fx_parent(ob[0], ob[1], o2[0], o2[1], 0)
-        oc_[0] = o3[0]
-        oc_[1] = o3[1]
-    dg = fx_parent(oa[0], oa[1], oc_[0], oc_[1], 1)
-    # The tip's message: 30 + 96 + 4 + 50,069 + t + 4 + 32 + 1 bytes, 50 chunks. The units from its byte 349: the
-    # head's cells to there (its last three bytes are the units' and are not read), the tail's from its byte 13
-    # (its first 13 are the units').
-    for i in unroll(0, 21):
-        tp[GEN ** i] = ef_cell(th, 16 * i)
-    tp[GEN ** 21] = fx_value(th, 336, 13)
-    for i in unroll(22, 64):
-        tp[GEN ** i] = 0
-    tp[GEN ** 64] = fx_valat(tt, 13, 13, 3)
-    for i in unroll(1, (((75 + t) // 16) * 16) // 16):
-        tp[GEN ** (64 + i)] = ef_cell(tt, 16 * i)
-    for i in unroll(3136 + (((75 + t) // 16) * 16) // 16, 4 * ((50236 + t + 63) // 64)):
-        tp[GEN ** (i - 3072)] = 0
-    fx_hash1(tp, ch2, ct, 50236 + t, ub, 349, 3115)
-    ta = fx_tree(ch2, 0, 5)
-    tb2 = fx_tree(ch2, 32, 4)
-    tc2 = fx_parent(ch2[GEN ** 96], ch2[GEN ** 97], ch2[GEN ** 98], ch2[GEN ** 99], 0)
-    td2 = fx_parent(tb2[0], tb2[1], tc2[0], tc2[1], 0)
-    tip = fx_parent(ta[0], ta[1], td2[0], td2[1], 1)
-    ef_same32(at_, 58 + t, tip[0], tip[1])
-    # The evidence's message: 39 + 100,103 + t bytes, 98 chunks. The units from its byte 364, the device's
-    # signature from its byte 50,286 + t to its end: the head's cells to the units, the tail's between the two (its
-    # first 12 bytes are the units', its bytes from 94 + t the signature's), zero under both and past the end.
-    for i in unroll(0, 22):
-        ad[GEN ** i] = ef_cell(ah, 16 * i)
-    ad[GEN ** 22] = fx_value(ah, 352, 12)
-    for i in unroll(23, 64):
-        ad[GEN ** i] = 0
-    ad[GEN ** 64] = 0
-    ad[GEN ** 65] = fx_valat(at_, 12, 12, 4)
-    for i in unroll(1, (94 + t) // 16):
-        ad[GEN ** (65 + i)] = ef_cell(at_, 16 * i)
-    ad[GEN ** (65 + (94 + t) // 16)] = fx_value(at_, 16 * ((94 + t) // 16), (94 + t) % 16)
-    for i in unroll(3138 + (94 + t) // 16, 3200):
-        ad[GEN ** (i - 3072)] = 0
-    for i in unroll(6208, 4 * ((100142 + t + 63) // 64)):
-        ad[GEN ** (i - 6080)] = 0
-    fx_hash2(ad, ch3, ct, 100142 + t, ub, 364, 3115, sb, SU_S2_AT + t, 3116)
-    aa = fx_tree(ch3, 0, 5)
-    ab = fx_tree(ch3, 32, 5)
-    ac = fx_tree(ch3, 64, 5)
-    a64 = fx_parent(aa[0], aa[1], ab[0], ab[1], 0)
-    a2 = fx_parent(ch3[GEN ** 192], ch3[GEN ** 193], ch3[GEN ** 194], ch3[GEN ** 195], 0)
-    a34 = fx_parent(ac[0], ac[1], a2[0], a2[1], 0)
-    addr = fx_parent(a64[0], a64[1], a34[0], a34[1], 1)
-    # F_succ, or a credit's. The device's signature: the key and the digest it signs, as the fact names them (the
-    # merge requires the claim's key and the step's substrate signing digest).
-    f = StackBuf(2)
-    if cr == 1:
-        # A credit's: the embedded parent, then the operation's recipient device, policy commit and amount as its
-        # bytes hold them, at 37 + 5, 37 + 97 and 37 + 77 of the digest's message (the merge requires the register's
-        # device, the native token and the credit's amount).
-        fcr[1] = FX_KCSUCC0
-        fcr[GEN] = FX_KCSUCC1
-        fcr[GEN ** 2] = addr[0]
-        fcr[GEN ** 3] = addr[1]
-        fcr[GEN ** 4] = tip[0]
-        fcr[GEN ** 5] = tip[1]
-        fcr[GEN ** 6] = dg[0]
-        fcr[GEN ** 7] = dg[1]
-        fcr[GEN ** 8] = ef_cell(th, 62)
-        fcr[GEN ** 9] = ef_cell(th, 78)
-        for i in unroll(0, 6):
-            fcr[GEN ** (10 + i)] = sgn[GEN ** i]
-        fcr[GEN ** 16] = ef_cell(oh, 42)
-        fcr[GEN ** 17] = ef_cell(oh, 58)
-        fcr[GEN ** 18] = ef_cell(oh, 134)
-        fcr[GEN ** 19] = ef_cell(oh, 150)
-        fcr[GEN ** 20] = fx_be8(oh, 114)
-        for i in unroll(21, 24):
-            fcr[GEN ** i] = 0
-        fc = ef_chunk(fcr, 0, GEN ** 6, 32, 10)
-        f[0] = fc[0]
-        f[1] = fc[1]
-    else:
-        # The cleared digest: the operation up to its signature's length, then four zero bytes, then the t bytes
-        # after the signature (the operation's last t, in the digest's tail from byte 10).
-        for i in unroll(0, 37):
-            cm[GEN ** i] = SU_TAG_OP[i]
-        ef_copy(cm, 37, oh, 37, 209)
-        for i in unroll(246, 250):
-            cm[GEN ** i] = 0
-        if const(t != 0):
-            ef_copy(cm, 250, ot, 10, t)
-        cl0, cl1 = fo_hash(cm, 250 + t)
-        fub[1] = FX_KSUCC0
-        fub[GEN] = FX_KSUCC1
-        fub[GEN ** 2] = addr[0]
-        fub[GEN ** 3] = addr[1]
-        fub[GEN ** 4] = tip[0]
-        fub[GEN ** 5] = tip[1]
-        fub[GEN ** 6] = dg[0]
-        fub[GEN ** 7] = dg[1]
-        fub[GEN ** 8] = cl0
-        fub[GEN ** 9] = cl1
-        for i in unroll(0, 6):
-            fub[GEN ** (10 + i)] = sgn[GEN ** i]
-        fs_ = ef_chunk(fub, 0, GEN ** 4, 64, 10)
-        f[0] = fs_[0]
-        f[1] = fs_[1]
-    return f
-
-
-def fx_faucet_successor():
-    # Research build: the fact F_succ of a faucet claim's successor evidence: from the one copy of its bytes, its
-    # address, the relationship chain tip (Core's successor(): equal to the C it carries) and the operation digest,
-    # the operation FaucetClaim(the network's reserve, generation) by the template; the generation stated. The
-    # device's signature, read by the address, is verified in those bytes under the key and over the signing digest
-    # the fact names.
-    dh = HeapBuf(272)
-    dt = HeapBuf(16)
-    hh = HeapBuf(272)
-    ht = HeapBuf(16)
-    hint_witness(dh[0:272], "sf_head")
-    hint_witness(dt[0:16], "sf_tail")
-    fx_bytes(dh, hh, 272)
-    fx_bytes(dt, ht, 16)
-    for i in unroll(0, len(SF_H_AT)):
-        assert hh[GEN ** SF_H_AT[i]] == SF_H_IS[i]
-    for i in unroll(0, len(SF_T_AT)):
-        assert ht[GEN ** SF_T_AT[i]] == SF_T_IS[i]
-    # The address: 39 + 50,077 bytes, 49 chunks.
-    ad = HeapBuf(3136)
-    for i in unroll(0, 17):
-        ad[GEN ** i] = ef_cell(hh, 16 * i)
-    hint_witness(ad[17:3132], "sf_sig")
-    ad[GEN ** 3132] = ef_cell(ht, 0)
-    for i in unroll(3133, 3136):
-        ad[GEN ** i] = 0
-    ch = HeapBuf(98)
-    ct = HeapBuf(49)
-    for c in unroll(0, 49):
-        ct[GEN ** c] = c
-    fx_chunks(ad, ch, ct, 48, 16, 4)
-    oa = fx_tree(ch, 0, 5)
-    ob = fx_tree(ch, 32, 4)
-    oc_ = fx_parent(ob[0], ob[1], ch[GEN ** 96], ch[GEN ** 97], 0)
-    addr = fx_parent(oa[0], oa[1], oc_[0], oc_[1], 1)
-    # The chain tip over the fields, from the same bytes: equal to C.
-    tm = HeapBuf(212)
-    for i in unroll(0, 30):
-        tm[GEN ** i] = SF_TAG_TIP[i]
-    ef_copy(tm, 30, hh, 41, 32)
-    ef_copy(tm, 62, hh, 75, 32)
-    ef_copy(tm, 94, hh, 109, 32)
-    tm[GEN ** 126] = 45
-    for i in unroll(127, 130):
-        tm[GEN ** i] = 0
-    ef_copy(tm, 130, hh, 143, 45)
-    tm[GEN ** 175] = 32
-    for i in unroll(176, 179):
-        tm[GEN ** i] = 0
-    ef_copy(tm, 179, hh, 190, 32)
-    tm[GEN ** 211] = 0
-    t0, t1 = fo_hash(tm, 212)
-    ef_same32(hh, 224, t0, t1)
-    # The operation digest, once.
-    om = HeapBuf(82)
-    for i in unroll(0, 37):
-        om[GEN ** i] = SU_TAG_OP[i]
-    ef_copy(om, 37, hh, 143, 45)
-    d0, d1 = fo_hash(om, 82)
-    # The generation, big-endian in 32 bytes.
-    gb = HeapBuf(32)
-    for k in unroll(0, 8):
-        gb[GEN ** k] = hh[GEN ** (187 - k)]
-    for k in unroll(8, 32):
-        gb[GEN ** k] = 0
-    fub = HeapBuf(16)
-    fub[1] = FX_KFSUCC0
-    fub[GEN] = FX_KFSUCC1
-    fub[GEN ** 2] = addr[0]
-    fub[GEN ** 3] = addr[1]
-    fub[GEN ** 4] = t0
-    fub[GEN ** 5] = t1
-    fub[GEN ** 6] = d0
-    fub[GEN ** 7] = d1
-    fub[GEN ** 8] = ef_cell(gb, 0)
-    fub[GEN ** 9] = ef_cell(gb, 16)
-    hint_witness(fub[10:16], "sf_signer")
-    fx_spx_in(fub[GEN ** 10], fub[GEN ** 11], fub[GEN ** 12], fub[GEN ** 13], fub[GEN ** 14], fub[GEN ** 15], ad, SF_S2_AT // 16, SF_S2_AT % 16)
-    f = ef_chunk(fub, 0, GEN ** 4, 64, 10)
-    return f
-
-
 def fx_cell_bytes(u, e, at: Const):
     # The 16 bytes of the cell u as patterns at byte `at` of e: its sixteen 8-bit windows, each range-checked, that
     # rebuild u. No stream gives them: they are u's own.
@@ -1737,7 +1321,7 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
     # A facts node: the lists of up to FX_KIDS facts children (each child's facts hinted and replayed from the empty
     # list to the digest it states), then the facts of the evidence it holds; it states the list of them all. Each
     # signature is verified where its bytes are, in the leaf or segment that hashes them, never in a node of its own.
-    lb = HeapBuf(2 * FX_KIDS + 14)
+    lb = HeapBuf(2 * FX_KIDS + 12)
     so = HeapBuf(16)
     rbs = HeapBuf(FX_KIDS * 2 * (FX_MAX + 1))
     cbs = HeapBuf(FX_KIDS * 2 * (FX_MAX + 1))
@@ -1824,54 +1408,73 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
     else:
         lb[GEN ** (2 * FX_KIDS + 4)] = lb[GEN ** (2 * FX_KIDS + 2)]
         lb[GEN ** (2 * FX_KIDS + 5)] = lb[GEN ** (2 * FX_KIDS + 3)]
-    # The successor evidence's fact, after it.
+    # The successor evidence's fact, after it: the evidence read as Core reads it (guests/succ_seg.py, ss_segment),
+    # whatever its layout, from its first byte to its device's signature, which is verified whole in the proof that
+    # reads it. The fact is a transfer's (a debit's, or a credit's own successor's, naming the embedded parent and
+    # what Core holds of a payee's own operation) or a faucet claim's: the operation's kind and the form the prover
+    # names decide which, and the fact's tag says which.
+    #
+    # Three ways, the prover's choice, each the whole evidence:
+    # - read here as one segment that is the first and the last (no child);
+    # - its last segment read here, and a child that is the run of the segments before it: a successor run (mark 7)
+    #   from the evidence's first byte, not ended, whose end digest is the digest of the state this segment starts
+    #   from;
+    # - a child that is the run of all its segments: from the first byte to the last, its end the fact.
+    # Every value taken from a child is a cell of the statement this node verified the child against.
     su = hint_witness("fx_succ_on")
     assert su * su == su
     if su == 1:
-        # Its operation with no authority policy, or with an OnlineChecked one (74 bytes after the signature); a
-        # transfer's fact, or a credit's own successor's (naming the embedded parent and what Core holds of a payee's
-        # own operation). Core takes either operation as a credit's: only the payer's is held to no policy.
-        stl = hint_witness("fx_succ_tail")
-        assert stl * stl == stl
-        scr = hint_witness("fx_succ_credit")
-        assert scr * scr == scr
-        fs = StackBuf(2)
-        if stl == 1:
-            f74 = fx_successor(74, scr)
-            fs[0] = f74[0]
-            fs[1] = f74[1]
+        sr = hint_witness("fx_succ_run")
+        sh = hint_witness("fx_succ_here")
+        assert sr * sr == sr
+        assert sh * sh == sh
+        assert (1 + sr) * (1 + sh) == 0
+        zz = StackBuf(2)
+        if sh == 1:
+            zf, zl, zi0, zi1, zo0, zo1 = ss_segment()
+            assert zl == 1
+            if sr == 1:
+                xr = hint_witness("fx_succ_kid")
+                assert ncg != 1
+                assert log(xr) < log(ncg)
+                rk = cv * xr ** stride * GEN ** off
+                assert rk[GEN ** 0] == 7
+                assert rk[GEN ** 6] == 1
+                assert rk[GEN ** 7] == 0
+                assert rk[GEN ** 4] == zi0
+                assert rk[GEN ** 5] == zi1
+                assert zf == 0
+            else:
+                assert zf == 1
+            zz[0] = zo0
+            zz[1] = zo1
         else:
-            f0 = fx_successor(0, scr)
-            fs[0] = f0[0]
-            fs[1] = f0[1]
-        s0, s1 = fx_append(lb[GEN ** (2 * FX_KIDS + 4)], lb[GEN ** (2 * FX_KIDS + 5)], fs[0], fs[1])
+            xw = hint_witness("fx_succ_kid")
+            assert ncg != 1
+            assert log(xw) < log(ncg)
+            wk = cv * xw ** stride * GEN ** off
+            assert wk[GEN ** 0] == 7
+            assert wk[GEN ** 6] == 1
+            assert wk[GEN ** 7] == 1
+            zz[0] = wk[GEN ** 4]
+            zz[1] = wk[GEN ** 5]
+        s0, s1 = fx_append(lb[GEN ** (2 * FX_KIDS + 4)], lb[GEN ** (2 * FX_KIDS + 5)], zz[0], zz[1])
         lb[GEN ** (2 * FX_KIDS + 6)] = s0
         lb[GEN ** (2 * FX_KIDS + 7)] = s1
     else:
         lb[GEN ** (2 * FX_KIDS + 6)] = lb[GEN ** (2 * FX_KIDS + 4)]
         lb[GEN ** (2 * FX_KIDS + 7)] = lb[GEN ** (2 * FX_KIDS + 5)]
-    # A faucet claim's successor evidence's fact, after it.
-    fs_on = hint_witness("fx_fsucc_on")
-    assert fs_on * fs_on == fs_on
-    if fs_on == 1:
-        ff = fx_faucet_successor()
-        q0, q1 = fx_append(lb[GEN ** (2 * FX_KIDS + 6)], lb[GEN ** (2 * FX_KIDS + 7)], ff[0], ff[1])
-        lb[GEN ** (2 * FX_KIDS + 8)] = q0
-        lb[GEN ** (2 * FX_KIDS + 9)] = q1
-    else:
-        lb[GEN ** (2 * FX_KIDS + 8)] = lb[GEN ** (2 * FX_KIDS + 6)]
-        lb[GEN ** (2 * FX_KIDS + 9)] = lb[GEN ** (2 * FX_KIDS + 7)]
     # A reserve release's fact, after it.
     rl_on = hint_witness("fx_rel_on")
     assert rl_on * rl_on == rl_on
     if rl_on == 1:
         fr = fx_release()
-        q0, q1 = fx_append(lb[GEN ** (2 * FX_KIDS + 8)], lb[GEN ** (2 * FX_KIDS + 9)], fr[0], fr[1])
-        lb[GEN ** (2 * FX_KIDS + 10)] = q0
-        lb[GEN ** (2 * FX_KIDS + 11)] = q1
+        q0, q1 = fx_append(lb[GEN ** (2 * FX_KIDS + 6)], lb[GEN ** (2 * FX_KIDS + 7)], fr[0], fr[1])
+        lb[GEN ** (2 * FX_KIDS + 8)] = q0
+        lb[GEN ** (2 * FX_KIDS + 9)] = q1
     else:
-        lb[GEN ** (2 * FX_KIDS + 10)] = lb[GEN ** (2 * FX_KIDS + 8)]
-        lb[GEN ** (2 * FX_KIDS + 11)] = lb[GEN ** (2 * FX_KIDS + 9)]
+        lb[GEN ** (2 * FX_KIDS + 8)] = lb[GEN ** (2 * FX_KIDS + 6)]
+        lb[GEN ** (2 * FX_KIDS + 9)] = lb[GEN ** (2 * FX_KIDS + 7)]
     # A credit's source, after it: a carry child owing nothing (discharged), whose cells name the payer's network,
     # genesis, device, position, terms, authority fact and keys.
     so_on = hint_witness("fx_src_on")
@@ -1890,18 +1493,18 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
             sf[1] = fq[1]
         ins[2] = sf[0]
         ins[3] = sf[1]
-        q0, q1 = fx_append(lb[GEN ** (2 * FX_KIDS + 10)], lb[GEN ** (2 * FX_KIDS + 11)], sf[0], sf[1])
-        lb[GEN ** (2 * FX_KIDS + 12)] = q0
-        lb[GEN ** (2 * FX_KIDS + 13)] = q1
+        q0, q1 = fx_append(lb[GEN ** (2 * FX_KIDS + 8)], lb[GEN ** (2 * FX_KIDS + 9)], sf[0], sf[1])
+        lb[GEN ** (2 * FX_KIDS + 10)] = q0
+        lb[GEN ** (2 * FX_KIDS + 11)] = q1
     else:
         ins[2] = 0
         ins[3] = 0
-        lb[GEN ** (2 * FX_KIDS + 12)] = lb[GEN ** (2 * FX_KIDS + 10)]
-        lb[GEN ** (2 * FX_KIDS + 13)] = lb[GEN ** (2 * FX_KIDS + 11)]
+        lb[GEN ** (2 * FX_KIDS + 10)] = lb[GEN ** (2 * FX_KIDS + 8)]
+        lb[GEN ** (2 * FX_KIDS + 11)] = lb[GEN ** (2 * FX_KIDS + 9)]
     own[GEN ** 0] = 4 + 2 * op
     own[GEN ** 1] = 0
-    own[GEN ** 2] = lb[GEN ** (2 * FX_KIDS + 12)]
-    own[GEN ** 3] = lb[GEN ** (2 * FX_KIDS + 13)]
+    own[GEN ** 2] = lb[GEN ** (2 * FX_KIDS + 10)]
+    own[GEN ** 3] = lb[GEN ** (2 * FX_KIDS + 11)]
     # An open node's given facts; zero in a closed one.
     own[GEN ** 4] = ins[0] * op
     own[GEN ** 5] = ins[1] * op

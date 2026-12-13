@@ -158,15 +158,24 @@ pub struct EconomicFacts {
     pub kids: Vec<(usize, Vec<[u8; 32]>)>,
     /// Authority evidence whose fact the node states last: hashed to its address and opened in the program.
     pub authority: Option<Vec<u8>>,
-    /// Successor evidence whose fact the node states after it: hashed to its address, its chain tip and operation
-    /// digests computed in the program, its device's signature verified in it under the key over the digest given.
+    /// Successor evidence whose fact the node states after it: read as Core reads it, whatever its layout
+    /// (`guests/succ_seg.py`), hashed to its address, its chain tip and operation digests computed in the program,
+    /// its device's signature verified in it under the key over the digest given. At most one of `successor`,
+    /// `credit_successor` and `faucet_successor` is given.
     pub successor: Option<(Vec<u8>, [u8; vault_step::spx::PK_BYTES], [u8; 32])>,
     /// Research build: a credit's own successor evidence (the payee's), opened as `successor` is, its fact the
     /// credit's: it names the evidence's embedded parent and, of its operation, the recipient device, the policy
     /// commit and the amount, what Core holds of a payee's own operation. At most one of the two is given.
     pub credit_successor: Option<(Vec<u8>, [u8; vault_step::spx::PK_BYTES], [u8; 32])>,
-    /// A faucet claim's successor evidence (with its signer's key and signed digest), its fact after the successor's.
+    /// A faucet claim's successor evidence (with its signer's key and signed digest), read by the same arm as
+    /// `successor`: the operation the evidence carries decides which fact is stated.
     pub faucet_successor: Option<(Vec<u8>, [u8; vault_step::spx::PK_BYTES], [u8; 32])>,
+    /// Research build: successor evidence read in more than one proof (`guests/succ_seg.py`, `EconomicSuccessorSegment`):
+    /// the child that is the run of its segments. With the evidence given too (in `successor`, `credit_successor` or
+    /// `faucet_successor`), this node reads the evidence's last segment, with its device's signature, and the child
+    /// is the run of the segments before it; with no evidence given, the child is the run of all of them, and its
+    /// end is the fact. The fact takes the successor's place in the list either way.
+    pub successor_run: Option<SuccessorRun>,
     /// A faucet claimant's reserve release, its fact after the faucet successor's.
     pub release: Option<Vec<u8>>,
     /// Research build: a credit's source, the child that is the payer's carry owing nothing; its fact after the
@@ -178,6 +187,33 @@ pub struct EconomicFacts {
     /// Research build (an experiment): the node checks no child for its acceptance fact or its source fact; it takes
     /// them as given and states them ([`EconomicKind::OpenFacts`]). `acceptance` and `source` are then `None`.
     pub given: Option<GivenFacts>,
+}
+
+/// Research build: the run of successor evidence's segments a facts node takes as a child ([`EconomicFacts::successor_run`]).
+#[derive(Clone)]
+pub struct SuccessorRun {
+    pub child: usize,
+    /// When the node reads the last segment itself: the evidence offsets the read was cut at, as the run's segments
+    /// were (`vault_step::successor_seg_program::Plan::new`). Unread otherwise.
+    pub cuts: Vec<u64>,
+}
+
+/// Research build: one segment of successor evidence in a node of its own (`vault_step::successor_seg_program`): the
+/// read as Core reads the evidence over the segment's bytes, from the digest of the state the previous segment ended
+/// at (or the evidence's start) to the digest of the state it ends at or, the last, with the device's signature
+/// verified whole in it, the successor fact. The first segment has no child; every other extends the child that is
+/// the run of the segments before it, and the node states the run from the evidence's first byte.
+pub struct EconomicSuccessorSegment<'a> {
+    pub evidence: &'a [u8],
+    pub plan: &'a vault_step::successor_seg_program::Plan,
+    pub index: usize,
+    /// The register's authority key and the digest its device signed, read by the last segment alone.
+    pub key: [u8; vault_step::spx::PK_BYTES],
+    pub signed: [u8; 32],
+    /// A credit's fact rather than a debit's, of a transfer: read by the last segment alone.
+    pub credit: bool,
+    /// The child that is the run of the segments before this one; none for the first.
+    pub child: Option<usize>,
 }
 
 /// Research build (an experiment): the facts an open facts node takes as given.
@@ -217,6 +253,7 @@ pub enum EconomicWork<'a> {
     Discharge(&'a EconomicDischarge),
     Segment(&'a EconomicSegment<'a>),
     Join(&'a EconomicJoin),
+    SuccessorSegment(&'a EconomicSuccessorSegment<'a>),
     /// Research build: one EK step made outside a credit (a relationship's ESTABLISH step) taken into a register's
     /// keys once (`guests/ek_sync.py`); the node states its sync fact as a facts list.
     Sync(&'a vault_step::econ_program::SyncInputs),
@@ -682,6 +719,7 @@ fn aggregate_node<P: Prover>(
         hints.push("ec_seg", vec![bit(matches!(economic_work, Some(EconomicWork::Segment(_))))]);
         hints.push("ec_join", vec![bit(matches!(economic_work, Some(EconomicWork::Join(_))))]);
         hints.push("ec_sync", vec![bit(matches!(economic_work, Some(EconomicWork::Sync(_))))]);
+        hints.push("ec_sseg", vec![bit(matches!(economic_work, Some(EconomicWork::SuccessorSegment(_))))]);
         #[cfg(feature = "bound-pad")]
         {
             let pad = std::env::var("DBG_PAD")
@@ -762,6 +800,52 @@ fn aggregate_node<P: Prover>(
             ..EconomicStatement::default()
         });
     }
+    // Research build: a segment of successor evidence, the first with no child, any other extending the run before
+    // it. What the node states of the child's run (where it starts, whether from the evidence's first byte) is the
+    // child's own statement, which the program reads from the cells it verified the child against.
+    if let Some(EconomicWork::SuccessorSegment(seg)) = economic_work {
+        use vault_step::successor_seg_program as sp;
+        let plan = seg.plan;
+        if seg.index >= plan.segments.len() {
+            return Err(AggregateError::InvalidInput("a segment the plan does not have"));
+        }
+        let signer = sp::Signer { key: &seg.key, signed: &seg.signed, credit: seg.credit };
+        let mut w = sp::Streams::default();
+        plan.hints(seg.evidence, seg.index, &signer, &mut w);
+        for (name, entries) in w.into_entries() {
+            for entry in entries {
+                hints.push(&name, entry);
+            }
+        }
+        let (own_from, to) = plan.digests(seg.evidence, seg.index, &signer);
+        let mut flags = [0u8; 32];
+        let from = match (seg.index, seg.child) {
+            (0, None) => {
+                flags[0] = 1;
+                own_from
+            }
+            (0, Some(_)) => return Err(AggregateError::InvalidInput("the evidence's first segment extends no run")),
+            (_, None) => return Err(AggregateError::InvalidInput("a segment after the first extends the run before it")),
+            (_, Some(child)) => {
+                let run = child_economic
+                    .get(child)
+                    .copied()
+                    .flatten()
+                    .ok_or(AggregateError::InvalidInput("a segment extends a child with an economic statement"))?;
+                hints.push("sg_extends", vec![count(child)]);
+                flags[0] = run.device[0];
+                run.network
+            }
+        };
+        flags[16] = u8::from(seg.index + 1 == plan.segments.len());
+        economic = Some(EconomicStatement {
+            kind: EconomicKind::Successor,
+            network: from,
+            genesis: to,
+            device: flags,
+            ..EconomicStatement::default()
+        });
+    }
     // Research build: a facts node. Its children's lists first, in the order given, then an acceptance bundle's fact,
     // then the facts of its evidence.
     if let Some(EconomicWork::Facts(facts)) = economic_work {
@@ -816,41 +900,78 @@ fn aggregate_node<P: Prover>(
             }
             all.push(vault_step::econ_final_program::authority_fact_unchecked(evidence));
         }
-        if facts.successor.is_some() && facts.credit_successor.is_some() {
-            return Err(AggregateError::InvalidInput("a successor and a credit's successor in one node"));
+        // Successor evidence, read as Core reads it whatever its layout (`guests/succ_seg.py`): a transfer's, a
+        // credit's own, or a faucet claim's. One a node: an owed list never names two.
+        let opened: Vec<(&(Vec<u8>, [u8; vault_step::spx::PK_BYTES], [u8; 32]), bool)> = [
+            facts.successor.as_ref().map(|s| (s, false)),
+            facts.credit_successor.as_ref().map(|s| (s, true)),
+            facts.faucet_successor.as_ref().map(|s| (s, false)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if opened.len() > 1 {
+            return Err(AggregateError::InvalidInput("more than one successor evidence in one node"));
         }
-        let opened = facts.successor.as_ref().map(|s| (s, false)).or(facts.credit_successor.as_ref().map(|s| (s, true)));
-        hints.push("fx_succ_on", vec![bit(opened.is_some())]);
-        if let Some(((evidence, key, signed), credit)) = opened {
-            // A transfer's successor or a credit's own, either with no authority policy or an `OnlineChecked` one after
-            // its operation's signature: the two lengths the program has a layout for.
-            let Some(tail) = vault_step::econ_final_program::successor_tail(evidence) else {
-                return Err(AggregateError::InvalidInput("successor evidence of another layout than the program's"));
+        hints.push("fx_succ_on", vec![bit(!opened.is_empty() || facts.successor_run.is_some())]);
+        {
+            use vault_step::successor_seg_program as sp;
+            let run_of = |child: usize| {
+                child_economic
+                    .get(child)
+                    .copied()
+                    .flatten()
+                    .ok_or(AggregateError::InvalidInput("a successor run names a child with an economic statement"))
             };
-            hints.push("fx_succ_tail", vec![bit(tail != 0)]);
-            hints.push("fx_succ_credit", vec![bit(credit)]);
-            for (name, entries) in vault_step::econ_final_program::successor_hints(evidence, key, signed) {
-                for entry in entries {
-                    hints.push(&name, entry);
+            // Nothing is refused here that the program refuses: the fact pushed is the one the program states if
+            // its run completes, and the program refuses what Core refuses.
+            match (opened.first(), &facts.successor_run) {
+                (None, None) => {}
+                // The whole evidence read here, as one segment that is the first and the last.
+                (Some(((evidence, key, signed), credit)), None) => {
+                    hints.push("fx_succ_run", vec![bit(false)]);
+                    hints.push("fx_succ_here", vec![bit(true)]);
+                    let signer = sp::Signer { key, signed, credit: *credit };
+                    let plan = sp::Plan::new(evidence, &[]);
+                    let mut w = sp::Streams::default();
+                    plan.hints(evidence, 0, &signer, &mut w);
+                    for (name, entries) in w.into_entries() {
+                        for entry in entries {
+                            hints.push(&name, entry);
+                        }
+                    }
+                    all.push(plan.digests(evidence, 0, &signer).1);
+                }
+                // The evidence's last segment read here, the child the run of the segments before it.
+                (Some(((evidence, key, signed), credit)), Some(run)) => {
+                    run_of(run.child)?;
+                    let plan = sp::Plan::new(evidence, &run.cuts);
+                    let last = plan.segments.len() - 1;
+                    if last == 0 {
+                        return Err(AggregateError::InvalidInput("a successor run before the evidence's only segment"));
+                    }
+                    hints.push("fx_succ_run", vec![bit(true)]);
+                    hints.push("fx_succ_here", vec![bit(true)]);
+                    hints.push("fx_succ_kid", vec![count(run.child)]);
+                    let signer = sp::Signer { key, signed, credit: *credit };
+                    let mut w = sp::Streams::default();
+                    plan.hints(evidence, last, &signer, &mut w);
+                    for (name, entries) in w.into_entries() {
+                        for entry in entries {
+                            hints.push(&name, entry);
+                        }
+                    }
+                    all.push(plan.digests(evidence, last, &signer).1);
+                }
+                // The child the run of all the evidence's segments: its end is the fact.
+                (None, Some(run)) => {
+                    let stated = run_of(run.child)?;
+                    hints.push("fx_succ_run", vec![bit(true)]);
+                    hints.push("fx_succ_here", vec![bit(false)]);
+                    hints.push("fx_succ_kid", vec![count(run.child)]);
+                    all.push(stated.genesis);
                 }
             }
-            all.push(if credit {
-                vault_step::econ_final_program::credit_successor_fact_unchecked(evidence, key, signed)
-            } else {
-                vault_step::econ_final_program::successor_fact_unchecked(evidence, key, signed)
-            });
-        }
-        hints.push("fx_fsucc_on", vec![bit(facts.faucet_successor.is_some())]);
-        if let Some((evidence, key, signed)) = &facts.faucet_successor {
-            if evidence.len() != vault_step::econ_final_program::FAUCET_SUCCESSOR_BYTES {
-                return Err(AggregateError::InvalidInput("faucet successor evidence of another layout than the program's"));
-            }
-            for (name, entries) in vault_step::econ_final_program::faucet_successor_hints(evidence, key, signed) {
-                for entry in entries {
-                    hints.push(&name, entry);
-                }
-            }
-            all.push(vault_step::econ_final_program::faucet_successor_fact_unchecked(evidence, key, signed));
         }
         hints.push("fx_rel_on", vec![bit(facts.release.is_some())]);
         if let Some(envelope) = &facts.release {

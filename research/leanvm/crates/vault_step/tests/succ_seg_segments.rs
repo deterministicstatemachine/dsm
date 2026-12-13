@@ -22,6 +22,7 @@ use vault_step::program::gp;
 use vault_step::reference::D32;
 use vault_step::spx::PK_BYTES;
 use vault_step::successor_seg_program::{
+    BUDGET, Budget, hashed, planned_cuts,
     Image, Plan, Segment, Signer, Step, Streams, arm, program_with, segment_hints, start_digest, statement,
 };
 use vault_step::successor_stream::{self as stream, Operation, Run, SLOTS, State, cuts, read};
@@ -1218,4 +1219,63 @@ fn the_ordinary_transfer_proves_as_one_segment() {
         stats.memory_used,
         proof.to_bytes().len()
     );
+}
+
+/// The planner's rule (`planned_cuts`): from the evidence's bytes alone, the same cuts every time; no cut for
+/// evidence within the single budget; otherwise a first segment within the first budget, middles within the middle
+/// budget, and a last within the last budget that holds the whole signature field. Under the planner's own budgets
+/// and under small ones that cut every evidence into many segments, and those plans run: each segment from the
+/// reference's state at its cut to the next one's, the last to the reference's fact.
+#[test]
+fn the_planner_cuts_every_accepted_evidence_within_its_budgets() {
+    let small = Budget { single: 51_000, first: 24_000, middle: 36_000, last: 51_000 };
+    let (native, _) = all_accepted();
+    let (mut cut, mut cut_small) = (0, 0);
+    for a in &native {
+        let e = a.e.bytes;
+        let field = read(e).expect("the reference reads it").signature_at as u64 - 4;
+        for (what, budget) in [("the planner's budgets", BUDGET), ("small budgets", small)] {
+            let cuts = planned_cuts(e, &budget);
+            assert_eq!(cuts, planned_cuts(e, &budget), "{} under {what}: the same cuts", a.e.name);
+            assert!(cuts.windows(2).all(|w| w[0] < w[1]), "{} under {what}: cuts in order: {cuts:?}", a.e.name);
+            assert!(cuts.iter().all(|&c| 0 < c && c < field), "{} under {what}: no cut in the signature field", a.e.name);
+            let plan = Plan::new(e, &cuts);
+            assert_eq!(plan.segments.len(), cuts.len() + 1, "{} under {what}: a segment a cut and one", a.e.name);
+            let sizes = hashed(e, &plan);
+            let whole: u64 = hashed(e, &Plan::new(e, &[])).iter().sum();
+            assert_eq!(sizes.iter().sum::<u64>(), whole, "{} under {what}: every byte hashed in one segment", a.e.name);
+            let last = sizes.len() - 1;
+            if last == 0 {
+                assert!(whole <= budget.single, "{} under {what}: one segment of {whole}", a.e.name);
+            } else {
+                assert!(whole > budget.single, "{} under {what}: cut though it fits one proof", a.e.name);
+                assert!(sizes[0] <= budget.first, "{} under {what}: the first hashes {}", a.e.name, sizes[0]);
+                for (k, size) in sizes.iter().enumerate().take(last).skip(1) {
+                    assert!(*size <= budget.middle, "{} under {what}: segment {k} hashes {size}", a.e.name);
+                    // No segment is spent on less than it could hold: only the one before the last may be short.
+                    assert!(k + 1 == last || *size + 5 * 64 > budget.middle, "{} under {what}: segment {k} hashes only {size}", a.e.name);
+                }
+                assert!(sizes[last] <= budget.last, "{} under {what}: the last hashes {}", a.e.name, sizes[last]);
+                if budget == small {
+                    cut_small += 1;
+                    ran(a, &plan, "as the planner cuts it under small budgets");
+                } else {
+                    cut += 1;
+                }
+            }
+        }
+        // The planner's own plan.
+        let starts = |plan: &Plan| plan.segments.iter().map(|seg| seg.from.p).collect::<Vec<_>>();
+        assert_eq!(starts(&Plan::planned(e)), starts(&Plan::new(e, &planned_cuts(e, &BUDGET))), "{}", a.e.name);
+    }
+    assert!(cut >= 1 && cut_small >= 10, "the planner's budgets cut some evidence ({cut}) and the small ones most ({cut_small})");
+    // The ordinary transfer is one proof; the evidence with a 200,000-byte signature field of its own is two.
+    let muts = mutations();
+    let named = |name: &str| match muts.iter().find(|(e, _)| e.name == name) {
+        Some((e, _)) => e.bytes,
+        None => panic!("no evidence {name}"),
+    };
+    assert_eq!(planned_cuts(named("plain"), &BUDGET), Vec::<u64>::new());
+    assert_eq!(planned_cuts(named("entropy_70000"), &BUDGET), Vec::<u64>::new());
+    assert_eq!(planned_cuts(named("signature_200000"), &BUDGET).len(), 1);
 }
