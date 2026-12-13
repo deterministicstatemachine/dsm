@@ -112,9 +112,11 @@ fn another_digest_or_fact_is_refused() {
 
 #[test]
 fn a_changed_signature_byte_is_refused() {
-    // A changed byte of each signature, in the segment holding it: with the check's streams of the changed bytes, the
-    // check fails; with the streams of Core's valid signature, the signature verified is not the one the segment's
-    // bytes hold (memory is written once). The reference refuses the changed bundle.
+    // A changed byte of each signature, in the segment holding it. With the check's streams of the changed bytes, the
+    // check fails. With the streams of Core's valid signature, the segment states the valid bundle's digest, whatever
+    // the bundle's own cells hold under the signature: the address takes a signature's bytes from the cells its check
+    // wrote, so the bytes hashed are the bytes verified, and the digest of the address over the changed bytes is
+    // refused. The reference refuses the changed bundle.
     let b = bundle();
     let n = b.len() as u64;
     let (segs, fact) = segments(&b, &(1..5).map(|i| i * n / 5).collect::<Vec<_>>());
@@ -146,8 +148,26 @@ fn a_changed_signature_byte_is_refused() {
         let dout = if k + 1 == segs.len() { cells(&fact) } else { cells(&state_digest(&segs[k + 1].from)) };
         let one = |x: bool| F128::new(u64::from(x), 0);
         w.insert("t_io".to_string(), vec![vec![one(k == 0), one(k + 1 == segs.len()), din[0], din[1], dout[0], dout[1]]]);
-        let wit: vault_step::program::Witness = w.into_iter().collect();
-        assert!(execute(program(), &wit, [F128::new(0, 0); 2]).is_err(), "{kind:?}: another signature's check for the segment's bytes");
+        let wit: vault_step::program::Witness = w.clone().into_iter().collect();
+        assert!(
+            execute(program(), &wit, [F128::new(0, 0); 2]).is_ok(),
+            "{kind:?}: the valid signature's check states the valid bundle's digest"
+        );
+        if k + 1 < segs.len() {
+            // What the next segment would start from had the address taken the changed bytes.
+            let mut next = segs[k + 1].from.clone();
+            let mut addr = vault_step::bundle_stream::Stream::tagged(vault_step::acceptance::TAG_PEER_TRANSFER_ACCEPTANCE);
+            addr.absorb(&c[..g.x1 as usize]);
+            assert_ne!(addr, next.addr, "{kind:?}: the changed byte is in the address's bytes");
+            next.addr = addr;
+            let lie = cells(&state_digest(&next));
+            w.insert("t_io".to_string(), vec![vec![one(k == 0), one(false), din[0], din[1], lie[0], lie[1]]]);
+            let wit: vault_step::program::Witness = w.into_iter().collect();
+            assert!(
+                execute(program(), &wit, [F128::new(0, 0); 2]).is_err(),
+                "{kind:?}: the changed bytes' address stated over another signature's check"
+            );
+        }
     }
 }
 
