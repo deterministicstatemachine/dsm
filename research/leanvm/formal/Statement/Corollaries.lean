@@ -423,7 +423,9 @@ structure ExtractedNode (guest : LeanIsaProgram) where
   decoding : SeedStatementAndWitness
   /-- Its children, as indices into the extractor's list. -/
   children : List ℕ
-  /-- The index of its transcript's last permutation query in the log. -/
+  /-- Its rank: the index in the log of the last permutation query of its statement digest's
+  Keccak-256 sponge (`statementDigestP` over the log's permutation, the first occurrence of that
+  query), the query whose output is its public input's digest. -/
   rank : ℕ
 
 /-- Research build: **a cross-level extractor**: from the root's statement (a program and a public
@@ -503,60 +505,126 @@ tag lanes between). -/
 def CarriesLanes (edges : List (KeccakState × KeccakState)) (j : ℕ) (d : List UInt64) : Prop :=
   ∃ v ∈ dataViews edges j, d.Sublist v
 
-/-- Research build: **a guessed permutation value** (the well-foundedness bad event): a value a
-query draws lands on something already used, the only way an input can contain an output that no
-earlier query produced. A forward query `k` draws `y`: an input at or before it continues a sponge
-from `y` (its capacity `y`'s, not zero) or carries `y`'s digest lanes among its data
-(`CarriesLanes`), no output before that input having that capacity or those lanes. An inverse query
-`k` draws `x`: `x` starts a fresh sponge (its capacity zero) or continues an earlier output's (its
-capacity an earlier output's).
+/-- Research build: the data a Keccak-256 block query `j` absorbed, when it continues an earlier
+output (`continuedQuery`): its input's rate lanes XOR that output's (Keccak-256 XORs each block
+after the first into the rate). -/
+def blockData (edges : List (KeccakState × KeccakState)) (j : ℕ) : Option (List UInt64) :=
+  (continuedQuery edges j).map fun m ↦
+    List.zipWith (· ^^^ ·) (rateLanes (edges.getD j (default, default)).1)
+      (rateLanes (edges.getD m (default, default)).2)
 
-What it covers (checked against both sponges, `Compile.Sponge` and `keccak256With`): a link within
-one sponge, by its capacity (Keccak-256 keeps lanes `17 … 24`, the duplex `16 … 24`); and a digest
+/-- Research build: where a statement's bytecode point sits in its digest's block `5`: the preimage
+(`statementPreimage`) is the seed and three digests (`16` lanes), the vault cells (`vaultCells`,
+always `16 · vaultSlots = 32` cells, `64` lanes), then the bytecode point, each coordinate two lanes,
+so coordinate `i` is lanes `80 + 2i`, `81 + 2i` of the absorbed stream, and Keccak-256's block `5`
+(lanes `85 … 101`, `17` to a block) holds coordinates `3 … 10` whole: coordinate `3 + t` is the
+block's lanes `2t + 1`, `2t + 2`. -/
+def pointLanesInBlock (data : List UInt64) (t : ℕ) : List UInt64 :=
+  [data.getD (2 * t + 1) 0, data.getD (2 * t + 2) 0]
+
+/-- Research build: query `k` of the log draws its output: a forward query on an input no earlier
+query has (so the lazily sampled permutation draws `y`, not a value fixed before, possibly chosen in
+an inverse query). -/
+def DrawsForward (transcript : Common.OracleQueryLog) (k : ℕ) : Prop :=
+  ((logQueries transcript).getD k (true, default, default)).1 = true ∧
+    ∀ i < k, ((logEdges transcript).getD i (default, default)).1 ≠
+      ((logEdges transcript).getD k (default, default)).1
+
+/-- Research build: **a statement's point guessed** (the challenge part of the well-foundedness bad
+event): a block query `j` whose absorbed data (`blockData`) holds, at the eight positions of a
+statement digest's block `5` (`pointLanesInBlock`), the challenges of eight later fresh forward
+draws `j < k₀ < … < k₇` (`challengeLanes`, the two limbs `challengeOf` reads; `K.ofLane` is the
+identity on bits, so a challenge's cell bytes are its lanes): eight `128`-bit values written into an
+input before they were drawn. Each tuple `(j, k₀, …, k₇)` is fixed by the log before `k₀`, and each
+draw is uniform over at least `2^1600 - Q'` values, at most `2^1472` of them with given challenge
+lanes, so a tuple has probability at most `(2^-127)^8`; there are at most `C(Q', 9) ≤ Q'^9 / 2^18`
+tuples (`9! ≥ 2^18`): at most `Q'^9 · 2^-1034`. -/
+def StatementPointGuessed (transcript : Common.OracleQueryLog) : Prop :=
+  ∃ j data, blockData (logEdges transcript) j = some data ∧
+    ∃ ks : List ℕ, ks.length = 8 ∧ (j :: ks).Pairwise (· < ·) ∧
+      ∀ t < 8, ks.getD t 0 < (logQueries transcript).length ∧ DrawsForward transcript (ks.getD t 0) ∧
+        challengeLanes ((logQueries transcript).getD (ks.getD t 0) (true, default, default)).2.2 =
+          pointLanesInBlock data t
+
+/-- Research build: **a guessed permutation value** (the well-foundedness bad event): a value the
+permutation draws lands on something already used, the only way an input can contain an output that
+no earlier query produced. Only fresh draws count: a forward query on an input no earlier query has
+(`DrawsForward`), an inverse query on an output no earlier query has (a value an inverse query
+returns as its output was chosen, not drawn). A forward draw `k` of `y`: an input at or before it
+continues a sponge from `y` (its capacity `y`'s, not zero) or carries `y`'s digest lanes among its
+data (`CarriesLanes`), whatever produced those lanes before (the draft before required that no
+earlier output had them, which an inverse query with a chosen output defeats for free). An inverse
+draw `k` of `x`: `x` starts a fresh sponge (its capacity zero) or continues an earlier output's (its
+capacity an earlier output's). And a statement's point guessed (`StatementPointGuessed`). A link
+whose first occurrence is an inverse query with a chosen output is not itself a draw; going back
+along its sponge, each earlier step's first occurrence is a fresh draw that one of the cases catches,
+or an inverse query with a chosen output, down to the sponge's first input (capacity zero, a fresh
+inverse draw caught, or a fresh forward step whose successor is caught).
+
+Why these links, with nodes ranked by their statement digest's last query (`ExtractedNode.rank`).
+For a child `c` of a parent `p` the log holds, in this order outside the bad event: `c`'s digest
+query (its output is `c`'s public input); the query of `p`'s batching sponge that absorbs that
+digest (four lanes as data in the aggregate block, at the child's fixed offsets: the digest case);
+the batching sponge's later queries, one capacity link each, among them the squeezes that draw the
+bytecode point's `23` coordinates (the sumcheck's round challenges, one squeeze per round, after its
+round polynomial); `p`'s digest sponge, whose block `5` carries coordinates `3 … 10` of that point
+(`pointLanesInBlock`), and its later blocks, one capacity link each, up to its last query, `p`'s
+rank. Every one of these is a query of the log when `p` is listed with children: they are `p`'s
+in-circuit Keccak calls (its batching sponge, its children's digests) and its parent's or, for the
+root, the outer verifier's (its own digest), and an execution whose calls the log does not fix is not
+valid under every extension of the record, so not explained: the extractor lists a node's children
+only when those calls are in the log. If `rank c ≥ rank p`, then every squeeze drawing a coordinate
+comes after `p`'s last digest query, hence after block `5`, which already holds the coordinates:
+outside the capacity and digest cases, the eight squeezes of coordinates `3 … 10` are fresh forward
+draws after block `5` whose challenges block `5` already holds, `StatementPointGuessed`. So a cycle
+needs every coordinate of a parent's point written before it is drawn, at fixed positions: eight
+`128`-bit values (`2^-1016`), not one. No link from a child's transcript into its parent's is
+needed, neither the child's fresh-claim challenges the parent's batching absorbs nor the parent's
+trace commitment (the Reed-Solomon-encoded trace in Merkle leaves): the rank orders digests, and the
+chain from a child's digest to its parent's runs through the parent's batching sponge and digest
+sponge alone.
+
+What the cases cover (checked against both sponges, `Compile.Sponge` and `keccak256With`): a link
+within one sponge, by its capacity (Keccak-256 keeps lanes `17 … 24`, the duplex `16 … 24`); a digest
 (`4` lanes) carried as data, within one absorbed block or across two consecutive blocks of one
-sponge, in a row (Keccak-256, XORed into the rate after the first block) or as two scalars
-(the duplex, overwrite). The capacity alone (the draft before) caught only the first: the links
-between sponges, the IV and the public input's digest in `seedInput`, a child's digest the batching
-absorbs, a Merkle root absorbed as two scalars, are all data in the rate. And a challenge's two lanes
-(`challengeLanes`, the limbs `challengeOf` reads) carried as data, as a parent's batching absorbs a
-child's fresh claim (its points are the child's challenges) and a parent's statement digest hashes
-its deferred claim (its points are its batching's challenges): the guest's parent-to-child links
-pass through these. Not covered: a digest spread over more than two blocks, and a value reaching a
-query only through an encoding, as a child's transcript reaches its parent's transcript only through
-the parent's trace commitment (the Reed-Solomon-encoded trace, hashed into Merkle leaves); a
-well-foundedness proof that orders a child's whole transcript below its parent's needs a further bad
-event for that link. A digest case is a drawn value of `256` or `512` bits hitting one of at most
-`2^18` targets per earlier query, at most `Q'² · 2^18 · 2^-255`; a challenge case is `128` bits hitting
-one of at most `2^12` targets per earlier query, at most `Q'² · 2^12 · 2^-127`. -/
+sponge, in a row (Keccak-256, XORed into the rate after the first block) or as two scalars (the
+duplex, overwrite): the IV and the public input's digest in `seedInput`, a child's digest the
+batching absorbs, a Merkle root absorbed as two scalars. A digest case is a fresh draw of `256` or
+`512` bits hitting one of at most `2^18` targets per earlier query, at most `Q'² · 2^18 · 2^-255`; the
+capacity cases are below it; a statement's point guessed is at most `Q'^9 · 2^-1034`. -/
 def GuessedLink (transcript : Common.OracleQueryLog) : Prop :=
-  ∃ k < (logQueries transcript).length,
-    ((logQueries transcript).getD k (true, default, default)).1 = true ∧
-      (∃ j ≤ k,
+  (∃ k < (logQueries transcript).length, DrawsForward transcript k ∧
+      ∃ j ≤ k,
         (capacityLanes ((logEdges transcript).getD j (default, default)).1 =
             capacityLanes ((logQueries transcript).getD k (true, default, default)).2.2 ∧
-          capacityLanes ((logEdges transcript).getD j (default, default)).1 ≠ (fun _ ↦ 0) ∧
-          ∀ i < j, capacityLanes ((logEdges transcript).getD i (default, default)).2 ≠
-            capacityLanes ((logEdges transcript).getD j (default, default)).1) ∨
-        (CarriesLanes (logEdges transcript) j
-            (digestLanes ((logQueries transcript).getD k (true, default, default)).2.2) ∧
-          ∀ i < j, digestLanes ((logEdges transcript).getD i (default, default)).2 ≠
-            digestLanes ((logQueries transcript).getD k (true, default, default)).2.2) ∨
-        (CarriesLanes (logEdges transcript) j
-            (challengeLanes ((logQueries transcript).getD k (true, default, default)).2.2) ∧
-          ∀ i < j, challengeLanes ((logEdges transcript).getD i (default, default)).2 ≠
-            challengeLanes ((logQueries transcript).getD k (true, default, default)).2.2)) ∨
-    ((logQueries transcript).getD k (true, default, default)).1 = false ∧
+          capacityLanes ((logEdges transcript).getD j (default, default)).1 ≠ (fun _ ↦ 0)) ∨
+        CarriesLanes (logEdges transcript) j
+          (digestLanes ((logQueries transcript).getD k (true, default, default)).2.2)) ∨
+    (∃ k < (logQueries transcript).length,
+      ((logQueries transcript).getD k (true, default, default)).1 = false ∧
+      (∀ i < k, ((logEdges transcript).getD i (default, default)).2 ≠
+        ((logEdges transcript).getD k (default, default)).2) ∧
       (capacityLanes ((logQueries transcript).getD k (true, default, default)).2.1 =
           (fun _ ↦ 0) ∨
         ∃ i < k, capacityLanes ((logEdges transcript).getD i (default, default)).2 =
-          capacityLanes ((logQueries transcript).getD k (true, default, default)).2.1)
+          capacityLanes ((logQueries transcript).getD k (true, default, default)).2.1)) ∨
+    StatementPointGuessed transcript
 
 /-- Research build, open: **extraction is well founded** (to be proved as
 `extraction_wellFounded`): outside a guessed permutation value (`GuessedLink`), every child index
 the extractor `extractor` outputs names a node of its list, of rank strictly below its parent's,
 and every rank is a query of the log. So the parent-to-child relation lies in `>` on ranks: no
 cycle, no node naming itself or an ancestor, height at most the log's length, and induction over
-the extracted nodes is well-founded induction on rank. Two parents may share a child (a DAG). -/
+the extracted nodes is well-founded induction on rank. Two parents may share a child (a DAG).
+
+A rank is a node's statement digest's last query (`ExtractedNode.rank`), and the links the proof
+uses are `GuessedLink`'s docstring's: a child's digest absorbed by its parent's batching sponge
+(digest case), the batching and digest sponges' capacity links, and the parent's point at block `5`
+of its digest sponge (`StatementPointGuessed`); neither a child's transcript nor the parent's trace
+commitment. It holds of an extractor that lists a node's children only when the node's in-circuit
+Keccak calls (its batching sponge, its children's digest sponges) and its own digest sponge are
+queries of the log; an extractor that lists fewer children meets it more easily but then fails
+`CrossLevelExplained`, which `CrossLevelSoundIdeal`'s event counts. -/
 def ExtractionWellFounded {guest : LeanIsaProgram} (extractor : CrossLevelExtractor guest) :
     Prop :=
   ∀ program input transcript proof, ¬ GuessedLink transcript →
@@ -597,15 +665,19 @@ def CrossLevelExplained {guest : LeanIsaProgram} (guestWitnessDecoder : LeanVM.C
 /-- Research build: **the cross-level bound** for `Q` permutation queries, one union bound over the
 one log (`Q'` = `Q + 2^14`, the adversary's queries and the outer verifier's): extraction
 `Q' · 2^-125`, collisions `5 Q'² · 2^-256`, a guessed permutation value (`GuessedLink`)
-`Q'² · 2^18 · 2^-255` for a digest and `Q'² · 2^12 · 2^-127` for a challenge, the bytecode
-batching `(Q' + 1) · max(2M - 3, 8) · 2^-130` and the matrix batching
+`Q'² · 2^18 · 2^-255` for a digest and `Q'^9 · 2^-1034` for a statement's point
+(`StatementPointGuessed`: eight `128`-bit challenges at fixed positions of one digest block, all
+drawn after it), the bytecode batching `(Q' + 1) · max(2M - 3, 8) · 2^-130` and the matrix batching
 `(Q' + 1) · max(3M - 4, 16) · 2^-131`, at `M = 17` (at most `16` children, `MAX_RECURSIONS`). No
-factor per level. The challenge term, `Q'² · 2^-115`, is below `1` only for `Q' < 2^57`: past that
-the bound says nothing. -/
+factor per level. The bound is below `2^-32` for `Q' ≤ 2^91` (the extraction and batching terms,
+about `Q' · 2^-123.6`, then dominate; the point term is below `2^-34` up to `Q' ≈ 2^111`) and below
+`1` for `Q' ≤ 2^114` (the point term reaches `1` at `Q' ≈ 2^114.9`). The draft before charged a
+single `128`-bit challenge anywhere in any input, `Q'² · 2^12 · 2^-127`, below `1` only for
+`Q' < 2^57`. -/
 noncomputable def crossLevelBound (Q : ℕ) : ℝ≥0∞ :=
   (Q + 2 ^ 14 : ℝ≥0∞) * (2 : ℝ≥0∞)⁻¹ ^ 125 + 5 * (Q + 2 ^ 14 : ℝ≥0∞) ^ 2 * (2 : ℝ≥0∞)⁻¹ ^ 256 +
     (Q + 2 ^ 14 : ℝ≥0∞) ^ 2 * 2 ^ 18 * (2 : ℝ≥0∞)⁻¹ ^ 255 +
-    (Q + 2 ^ 14 : ℝ≥0∞) ^ 2 * 2 ^ 12 * (2 : ℝ≥0∞)⁻¹ ^ 127 +
+    (Q + 2 ^ 14 : ℝ≥0∞) ^ 9 * (2 : ℝ≥0∞)⁻¹ ^ 1034 +
     ((Q + 2 ^ 14 : ℝ≥0∞) + 1) * (max (2 * 17 - 3) 8 : ℕ) * (2 : ℝ≥0∞)⁻¹ ^ 130 +
     ((Q + 2 ^ 14 : ℝ≥0∞) + 1) * (max (3 * 17 - 4) 16 : ℕ) * (2 : ℝ≥0∞)⁻¹ ^ 131
 

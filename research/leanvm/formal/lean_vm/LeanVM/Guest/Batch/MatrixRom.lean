@@ -65,14 +65,7 @@ theorem movesOK_batchRestOf (check : DeferredClaim → Prop) (bytecode : List K)
     (fun _ _ _ ↦ Moves.startsSample_sampleChallenge _)
   refine Moves.seq' Moves.sampleE fun _ _ ↦ ?_
   refine Moves.seq' (movesOK_roundsProg _ _) fun _ _ ↦ ?_
-  refine Moves.seq (Moves.grindP fun _ ↦ by decide) (fun _ _ ↦ ?_)
-    (fun _ _ _ ↦ Moves.startsSample_sampleChallenge _)
-  refine Moves.seq' Moves.sampleE fun _ _ ↦ ?_
-  refine Moves.seq' (movesOK_roundsProg _ _) fun _ _ ↦ ?_
-  refine Moves.seq' Moves.readE fun _ _ ↦ ?_
-  refine Moves.seq' Moves.readE fun _ _ ↦ ?_
-  refine Moves.seq' Moves.readE fun _ _ ↦ ?_
-  exact Moves.seq' (movesOK_require _ _) fun _ _ ↦ trivial
+  exact movesOK_matrixTail _ _ _
 
 /-! ## The certificate -/
 
