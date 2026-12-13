@@ -315,9 +315,12 @@ claims and deferred claims) and the hints, with the statement's deferred claims 
 A child's fresh Flock claim is the Flock claims of its verification (`deferredFlockClaims`, the
 deferring verifier's run on its proof) with the matrix part the node takes as advice
 (`Child.flockMatrix`), as the Rust's node builds it (`FreshFlockClaim::of(&summary.flock)`,
-`crates/aggregation/src/node.rs`); its carried matrix claim is its statement's. Either way the
-deferred claim has the bytecode's shape: the zero point's, or the sumcheck's `log₂ |bytecode|`
-challenges. -/
+`crates/aggregation/src/node.rs`); its carried matrix claim is its statement's. The hints hold the
+bytecode sumcheck's `log₂ |bytecode|` rounds and the matrix batch's `2 BLAKE3_R1CS_LOG_SIZE`, the
+counts the guest program reads them in (`aggregate_claims`' `bc_sumcheck_msgs` and
+`mat_sumcheck_msgs`, popped as two entries of those fixed lengths, `lean_ethereum.py`): the stream
+alone fixes only their total. Either way the deferred claim has the bytecode's shape: the zero
+point's, or the sumcheck's `log₂ |bytecode|` challenges. -/
 def DeferredClaimBatched (bytecode : List K) (seed : Digest) (statement : NodeStatement)
     (witness : NodeWitness) : Prop :=
   if witness.children = [] then
@@ -330,6 +333,8 @@ def DeferredClaimBatched (bytecode : List K) (seed : Digest) (statement : NodeSt
           ((deferredFlockClaims bytecode seed (statementDigest seed child.statement)
             child.freshClaim child.proof).getD default) child.flockMatrix,
         child.statement.deferredClaim, child.statement.matrixClaim⟩
+    witness.batchingHints.sumcheckMessages.length = Nat.log2 bytecode.length ∧
+    witness.batchingHints.matrixMessages.length = 2 * blake3R1csLogSize ∧
     Guest.Batch.runBatching (m := Id) keccakF1600
       (Guest.Batch.nodeBatchingProgram (· = ⟨statement.deferredClaim, statement.matrixClaim⟩)
         bytecode children)

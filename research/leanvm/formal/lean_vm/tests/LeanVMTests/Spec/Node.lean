@@ -181,6 +181,11 @@ the matrix batch defers the Rust's matrix claim. -/
 #guard (batch NodeVectors.children NodeVectors.hints).map (·.matrix.cells) =
   some NodeVectors.batchedMatrix.cells
 
+/- The Rust's hints hold the round counts `DeferredClaimBatched` requires, as the guest program pops
+them: `BYTECODE_VARS = 23` bytecode rounds and `2 BLAKE3_R1CS_LOG_SIZE` matrix rounds. -/
+#guard NodeVectors.hints.sumcheckMessages.length = 23
+#guard NodeVectors.hints.matrixMessages.length = 2 * blake3R1csLogSize
+
 -- Mutation: a final value one off.
 #guard (batch NodeVectors.children { NodeVectors.hints with
   finalBytecodeValue := NodeVectors.hints.finalBytecodeValue + 1 }).isNone

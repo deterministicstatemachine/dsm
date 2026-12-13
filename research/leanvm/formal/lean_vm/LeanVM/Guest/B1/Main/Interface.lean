@@ -173,12 +173,13 @@ def ChildWordsAt (rd : Reader) (cpi cfresh ccarried : E) (c : ℕ) (cc : ChildCl
 /-- **`aggregate_claims(n_children_g, child_pi, child_fresh, child_carried, defer_stmt, tabs)`**,
 for `n_children_g = g^m`, `1 ≤ m ≤ 16`, with the window tables at `tabs`: it returns nothing, and
 for some hints the claim written at `defer_stmt` (`23` coordinates, then the value; research build:
-then the matrix claim's `28` coordinates and its two values) is the batching (`Node.batch`) of every list of `m` children whose words the memory holds. -/
+then the matrix claim's `28` coordinates and its two values, its point of `2 BLAKE3_R1CS_LOG_SIZE`
+coordinates) is the batching (`Node.batch`) of every list of `m` children whose words the memory holds. -/
 def MeaningAggregateClaims (rd : Reader) : List E → List E → Prop
   | [ncg, cpi, cfresh, ccarried, dst, tabs], rets => WinTabs rd tabs →
       ∀ m, 1 ≤ m → m ≤ 16 → ncg = gen ^ m →
       rets = [] ∧ ∃ (h : BatchingHints) (out : DeferredClaim),
-        out.bytecodePoint.length = bytecodeVars ∧
+        out.bytecodePoint.length = bytecodeVars ∧ out.matrix.point.length = 2 * blake3R1csLogSize ∧
           ReadsAt rd dst (DeferredBytecodeClaim.cells out.toBytecodeClaim ++ out.matrix.cells) ∧
         ∀ cs : List ChildClaims, cs.length = m →
           (∀ c (hc : c < cs.length), ChildWordsAt rd cpi cfresh ccarried c cs[c]) →
@@ -237,6 +238,7 @@ structure CalleesW (bytecode : List K) (rd : Reader) (wX : List E → LeanXmss.S
     [ncg, cpi, cfresh, ccarried, dst, tabs] [] → WinTabs rd tabs → ∀ m, 1 ≤ m → m ≤ 16 →
       ncg = gen ^ m →
       ∃ out : DeferredClaim, out.bytecodePoint.length = bytecodeVars ∧
+        out.matrix.point.length = 2 * blake3R1csLogSize ∧
         ReadsAt rd dst (DeferredBytecodeClaim.cells out.toBytecodeClaim ++ out.matrix.cells) ∧
         ∀ cs : List ChildClaims, cs.length = m →
           (∀ c (hc : c < cs.length), ChildWordsAt rd cpi cfresh ccarried c cs[c]) →

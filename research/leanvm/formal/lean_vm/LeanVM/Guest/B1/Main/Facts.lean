@@ -102,6 +102,7 @@ structure MainFacts (C : CallRel) (rd : Reader) (σ : Val) : Prop where
   pick : σ (.n (val% «main» "da_pick")) = gen ^ lg σ (val% «main» "da_pick") ∧ lg σ (val% «main» "da_pick") ≤ lg σ 6 ∧ (lg σ 7 = 1 → lg σ (val% «main» "da_pick") = lg σ 6)
   picked : σ (.n (val% «main» "da")) = σ (.n (val% «main» "da_digests")) * gen ^ (2 * lg σ (val% «main» "da_pick"))
   leaf : lg σ 6 = 0 → ∀ k < 23, LoadHolds rd (σ (.n (val% «main» "defer_stmt"))) k 0
+  leafM : lg σ 6 = 0 → ∀ k < 28, LoadHolds rd (σ (.n (val% «main» "defer_stmt"))) (24 + k) 0
   agg : lg σ 6 ≠ 0 → σ (.n (val% «main» "s67.e.s0#1")) = σ (.n (val% «main» "g_squares")) * word 1070590073918980096 0 ∧ C "aggregate_claims"
     [σ (.n (val% «main» "meta[6]")), σ (.n (val% «main» "child_pi")), σ (.n (val% «main» "child_fresh")), σ (.n (val% «main» "child_carried")), σ (.n (val% «main» "defer_stmt")), σ (.n (val% «main» "s67.e.s0#1"))] []
   dacells : LoadHolds rd (σ (.n (val% «main» "da"))) 0 (σ (.n (val% «main» "own_0~2"))) ∧ LoadHolds rd (σ (.n (val% «main» "da"))) 1 (σ (.n (val% «main» "own_0~3")))
@@ -180,7 +181,7 @@ theorem main_facts {rd : Reader} {C : CallRel} (hC : Unfolds rd C)
   obtain ⟨zflat, zc362, zl362, zc363, zl363⟩ := hZ
   obtain ⟨mflat, mm381, ml381, ml5, mm385, ml386, meq, mrc, ma395, ma397, mc396,
     mm398, mc399, mae, mm400, mm401, ma404, mc403⟩ := hM
-  obtain ⟨lflat, lzero, l405, -, -, -, aflat, actab, amtab, acall⟩ := hL
+  obtain ⟨lflat, lzero, l405, lmzero, -, -, aflat, actab, amtab, acall⟩ := hL
   obtain ⟨vpflat, vmflat⟩ := hV
   obtain ⟨qflat, ql429, ql430, qsd, qc433, ql434, qe1, qc435, qc436, qm437, ql438, qe2⟩ := hQ
   -- the blocks
@@ -238,7 +239,7 @@ theorem main_facts {rd : Reader} {C : CallRel} (hC : Unfolds rd C)
   have hguard4 := guard_soundC pl4 hpre
   have h67 : σ (.n (val% «main» "sp_cover")) = σ (.n (val% «main» "cover")) * σ (.n (val% «main» "lx_slots_g")) := isMul_sound pm67 atP
   refine ⟨fun v hv => ?_, ⟨l6, by omega⟩, ⟨l7, by omega⟩, h40, h41, ⟨h42', by omega⟩, ?_, ?_, ?_, ?_,
-    ?_, ?_, h67, ?_, ?_, ?_, h336, ?_, ?_, ?_, ?_, ?_, ⟨lp, by omega, ?_⟩, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    ?_, ?_, h67, ?_, ?_, ?_, h336, ?_, ?_, ?_, ?_, ?_, ⟨lp, by omega, ?_⟩, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · simp only [List.mem_cons, List.mem_nil_iff, or_false] at hv
     rcases hv with rfl | rfl | rfl | rfl | rfl | rfl <;> exact hcl _ (by omega)
   · intro v hv
@@ -356,6 +357,14 @@ theorem main_facts {rd : Reader} {C : CallRel} (hC : Unfolds rd C)
     obtain ⟨hlall, -⟩ := holdsList_flat mLeaf (List.all_eq_true.mpr lflat) _ _ (hlz h404)
     have atL := atoms_of_flat hlall
     obtain ⟨hz, hl⟩ := lzero k hk
+    have := load_sound hl atL
+    rwa [const_sound hz atL, word_zero] at this
+  · intro h60 k hk
+    have h404 : σ (.n (val% «main» "s67#1")) = 0 := by
+      rw [add_sound ma404 atM, const_sound mc403 atM, word_one, l6, h60, pow_zero, e_add_self]
+    obtain ⟨hlall, -⟩ := holdsList_flat mLeaf (List.all_eq_true.mpr lflat) _ _ (hlz h404)
+    have atL := atoms_of_flat hlall
+    obtain ⟨hz, hl⟩ := lmzero k hk
     have := load_sound hl atL
     rwa [const_sound hz atL, word_zero] at this
   · intro h60

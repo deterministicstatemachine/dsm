@@ -310,6 +310,22 @@ theorem batch_point_length {cs : List ChildClaims} {h : BatchingHints} {d : Defe
   simp only [rsRun_length] at this
   exact this
 
+/-- `batch` defers a matrix claim at a point of as many coordinates as the hints have matrix
+rounds. -/
+theorem batch_matrix_point_length {cs : List ChildClaims} {h : BatchingHints} {d : DeferredClaim}
+    (hb : batch cs h = some d) : d.matrix.point.length = h.matrixMessages.length := by
+  have e := hb
+  rw [batch_eq'] at e
+  split_ifs at e
+  unfold matTail at e
+  simp only at e
+  split at e
+  · split at e
+    · cases e
+      exact rsRun_length _ _ _
+    · cases e
+  · cases e
+
 /-- **An accepting batching defers a claim of the bytecode's shape**: the sumcheck's
 `log₂ |bytecode|` challenges. -/
 theorem shape_of_batchRun {bytecode : List K} {cs : List ChildClaims} {h : BatchingHints}
@@ -389,13 +405,25 @@ theorem _root_.LeanVM.Node.DeferredClaimBatched.hasBytecodeShape {bytecode : Lis
     rw [DeferredBytecodeClaim.HasBytecodeShape, hb.1, List.length_replicate]
   · dsimp only at hb
     rw [LeanVM.Guest.Batch.runBatching_deployed] at hb
-    exact shape_of_batchRun hb
+    exact shape_of_batchRun hb.2.2
 
 /-- **A node's deferred claim has the bytecode's shape**, under `NodeRelation`. -/
 theorem _root_.LeanVM.Node.NodeRelation.hasBytecodeShape {bytecode : List K} {seed : Digest}
     {s : NodeStatement} {w : NodeWitness} (h : NodeRelation bytecode seed s w) :
     s.deferredClaim.HasBytecodeShape bytecode :=
   DeferredClaimBatched.hasBytecodeShape h.2.2.2
+
+/-- **The hints' round counts**, under `NodeRelation` with children: the bytecode sumcheck's
+`log₂ |bytecode|` and the matrix batch's `2 BLAKE3_R1CS_LOG_SIZE`, as the guest program reads them. -/
+theorem _root_.LeanVM.Node.NodeRelation.rounds {bytecode : List K} {seed : Digest}
+    {s : NodeStatement} {w : NodeWitness} (h : NodeRelation bytecode seed s w)
+    (hne : w.children ≠ []) :
+    w.batchingHints.sumcheckMessages.length = Nat.log2 bytecode.length ∧
+      w.batchingHints.matrixMessages.length = 2 * blake3R1csLogSize := by
+  have hb := h.2.2.2
+  unfold DeferredClaimBatched at hb
+  simp only [hne, ↓reduceIte] at hb
+  exact ⟨hb.1, hb.2.1⟩
 
 /-- **`NodeRelB` gives `NodeRelation`**: where the guest program's transcript defers the node's
 claims, the statement's batching program accepts the node's stream. -/
@@ -410,16 +438,17 @@ theorem _root_.LeanVM.Node.nodeRel_of_relB {bytecode : List K} {seed : Digest} {
   · rename_i hne
     simp only [hne, ↓reduceIte] at hb
     dsimp only
+    have hr : w.batchingHints.sumcheckMessages.length = Nat.log2 bytecode.length := by
+      rw [← batch_point_length hb.2]
+      exact h1
     rw [LeanVM.Guest.Batch.runBatching_deployed]
-    exact (batchRun_batchOf_iff (d := ⟨s.deferredClaim, s.matrixClaim⟩) h1 hb.1).mpr hb.2
+    exact ⟨hr, hb.1, (batchRun_batchOf_iff (d := ⟨s.deferredClaim, s.matrixClaim⟩) h1 hb.1).mpr hb.2⟩
 
-/-- **`NodeRelation` gives `NodeRelB`** for hints of the matrix batch's `2 BLAKE3_R1CS_LOG_SIZE`
-rounds (the guest program reads that many; the stream fixes only the two sumchecks' rounds
-together): the guest program's transcript defers the node's claims. -/
+/-- **`NodeRelation` gives `NodeRelB`**: the guest program's transcript defers the node's claims
+(the relation fixes the matrix batch's `2 BLAKE3_R1CS_LOG_SIZE` rounds, as the guest program reads
+them). -/
 theorem _root_.LeanVM.Node.relB_of_nodeRel {bytecode : List K} {seed : Digest} {s : NodeStatement}
-    {w : NodeWitness} (h : NodeRelation bytecode seed s w)
-    (hrm : w.children ≠ [] → w.batchingHints.matrixMessages.length = 2 * blake3R1csLogSize) :
-    NodeRelB bytecode seed s w := by
+    {w : NodeWitness} (h : NodeRelation bytecode seed s w) : NodeRelB bytecode seed s w := by
   have h1 := h.hasBytecodeShape
   unfold NodeRelation DaDigestHeld at h
   obtain ⟨hsig, hda, h2, hb⟩ := h
@@ -431,7 +460,13 @@ theorem _root_.LeanVM.Node.relB_of_nodeRel {bytecode : List K} {seed : Digest} {
   · rename_i hne
     simp only [hne, ↓reduceIte] at hb
     rw [LeanVM.Guest.Batch.runBatching_deployed] at hb
-    exact ⟨hrm hne, (batchRun_batchOf_iff (d := ⟨s.deferredClaim, s.matrixClaim⟩) h1 (hrm hne)).mp hb⟩
+    exact ⟨hb.2.1, (batchRun_batchOf_iff (d := ⟨s.deferredClaim, s.matrixClaim⟩) h1 hb.2.1).mp hb.2.2⟩
+
+/-- **`NodeRelation` is `NodeRelB`**: the statement's relation, its batching the program's run on
+the stream, is the guest program's transcript deferring the node's claims. -/
+theorem _root_.LeanVM.Node.nodeRel_iff {bytecode : List K} {seed : Digest} {s : NodeStatement}
+    {w : NodeWitness} : NodeRelation bytecode seed s w ↔ NodeRelB bytecode seed s w :=
+  ⟨relB_of_nodeRel, nodeRel_of_relB⟩
 
 end
 end LeanVM.Guest.Batch

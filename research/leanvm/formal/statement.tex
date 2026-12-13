@@ -559,7 +559,9 @@ the values of $m_i$, to $A_0$'s and $B_0$'s values $a, b$ at one point, against 
 there (\lean{matrixBatchedWeights}: a fresh claim's $U(r_{\mathrm{row}})W(r_{\mathrm{col}})$, with
 coefficients $1$ and its $\alpha$, a carried one's $\mathrm{eq}$). The final values are hints the
 Rust and $G$ do not absorb; the program reads them after the last challenge, where their absorption
-changes nothing it samples.
+changes nothing it samples. The hints hold the bytecode sumcheck's $23$ rounds and the matrix
+batch's $2 \cdot 14$, the counts in which $G$ reads them (two entries of fixed lengths,
+\texttt{bc\_sumcheck\_msgs} and \texttt{mat\_sumcheck\_msgs}); the stream alone fixes only their total.
 Either way $s$'s deferred claim has the bytecode's shape: its point has $23$ coordinates
 (\lean{DeferredBytecodeClaim.HasBytecodeShape}), the zero point's or the sumcheck's challenges.
 \end{enumerate}

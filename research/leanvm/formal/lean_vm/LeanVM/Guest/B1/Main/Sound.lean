@@ -19,7 +19,7 @@ import LeanVM.Guest.Binding
 (B1-a). From a run of the body (`main_facts`), the children's records (`kid_rec`), the coverage
 table's writers (`writers`), every slot its writer's (`Writers.onto`):
 
-* the statement's digest (`own_digest`): the bytes `statement_digest` hashes are the decoded
+* the statement's digest (`own_digest_of_vaults`): the bytes `statement_digest` hashes are the decoded
   statement's (`statementDigest_parts`), and its two cells are the public input's;
 * each child's statement's digest (`kid_digest`), so each child's proof is the deferring
   verifier's on the decoded child's statement (`verify_sub`'s contract);
@@ -192,13 +192,10 @@ theorem own_digest_of_vaults (MF : MainFacts C rd σ) (hE : VaultsEncodeAt rd (�
     rw [eD]; exact (daDigestAt_of_loads p0 p1).2
   rw [hrets, statementDigest_parts (digestBytes_decSeed σ) hxd hsd hda (by rw [hvault, hdm])]
 
-/-- **The decoded statement's digest** is the one `statement_digest` computes. Research build, open: the
-node's vault cells are a statement's (`VaultsEncodeAt`), from its vault block (each slot a step's cells or
-zeros, the steps from the first slot) and `vs_step`'s outputs (the marker `1`, the generation's `16`
-digits), neither of whose meanings is proved yet. -/
-theorem own_digest (MF : MainFacts C rd σ) :
-    [σ (.n (val% «main» "own_0")), σ (.n (val% «main» "own_1"))] = digestCells (statementDigest (decSeed σ) (decStmt σ rd)) := by
-  refine own_digest_of_vaults MF ?_
+/-! The node's own vault cells being a statement's (`VaultsEncodeAt` at `own_vault`) is open: it
+follows from `main`'s vault block (each slot a step's cells or zeros, the steps from the first slot)
+and `vs_step`'s outputs (the marker `1`, the generation's `16` digits), neither of whose meanings is
+proved yet. `main_sound_C` (`Main/Final`) carries it as its one open condition with the children's. -/
 
 end
 end LeanVM.Guest.B1.Main

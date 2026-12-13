@@ -45,19 +45,17 @@ statement's deferred claims. -/
 noncomputable def childClaimsOf (bytecode : List K) (seed : Digest) (w : NodeWitness) : List ChildClaims :=
   batchChildren bytecode seed w
 
-/-- **A node's children verify**, under the deployed seed with the node's deferred claim true and
-hints of the matrix batch's `2 BLAKE3_R1CS_LOG_SIZE` rounds (as the guest program reads them):
+/-- **A node's children verify**, under the deployed seed with the node's deferred claim true:
 every child's proof is accepted by the deployed verifier and its deferred claim holds, or a
 challenge of the node's batching is bad. -/
 theorem children_sound {bytecode : List K} {s : NodeStatement} {w : NodeWitness}
-    (hN : NodeRelation bytecode (fiatShamirIv bytecode) s w) (hs : s.deferredClaim.HoldsWithShape bytecode)
-    (hrm : w.children ≠ [] → w.batchingHints.matrixMessages.length = 2 * blake3R1csLogSize) :
+    (hN : NodeRelation bytecode (fiatShamirIv bytecode) s w) (hs : s.deferredClaim.HoldsWithShape bytecode) :
     (∀ c ∈ w.children,
         Verifier.verify bytecode (statementDigest (fiatShamirIv bytecode) c.statement) c.proof =
           true ∧
           c.statement.deferredClaim.HoldsWithShape bytecode) ∨
       BatchBad bytecode (childClaimsOf bytecode (fiatShamirIv bytecode) w) w.batchingHints := by
-  obtain ⟨-, hch, -, -, hbat⟩ := relB_of_nodeRel hN hrm
+  obtain ⟨-, hch, -, -, hbat⟩ := relB_of_nodeRel hN
   by_cases hw : w.children = []
   · exact Or.inl fun c hc ↦ absurd hc (by simp [hw])
   simp only [hw, ↓reduceIte] at hbat
