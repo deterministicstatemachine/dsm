@@ -519,7 +519,8 @@ pub fn successor<'a>(evidence: &'a [u8], genesis: &D32, device: &D32) -> Checked
     let encapsulated = fields.iter().find(|(n, _)| *n == 6).map(|(_, value)| *value);
     let c_dsm_plus = d32(proto_bytes(&fields, 7, WHAT)?, WHAT)?;
     let signature = proto_bytes(&fields, 8, WHAT)?;
-    require(operation.len() <= 1 << 20 && entropy.len() <= 65_535, WHAT)?;
+    // Core holds the operation and the entropy to no length; the evidence is a storage object, and that is its one.
+    require(evidence.len() as u64 <= crate::successor_stream::MAX_EVIDENCE_BYTES, WHAT)?;
 
     let length = |bytes: &[u8]| (bytes.len() as u32).to_le_bytes();
     let mut tip = blake3::Hasher::new();
@@ -1401,16 +1402,25 @@ pub fn faucet_successor<'a>(evidence: &'a [u8], genesis: &D32, device: &D32) -> 
     let counterparty = d32(proto_bytes(&fields, 3, WHAT)?, WHAT)?;
     let operation = proto_bytes(&fields, 4, WHAT)?;
     let entropy = proto_bytes(&fields, 5, WHAT)?;
-    require(fields.iter().all(|(n, _)| *n != 6), "an encapsulated part has no reference here")?;
+    // An optional field is written even when empty, and the commitment tells the two apart.
+    let encapsulated = fields.iter().find(|(n, _)| *n == 6).map(|(_, value)| *value);
     let c_dsm_plus = d32(proto_bytes(&fields, 7, WHAT)?, WHAT)?;
     let signature = proto_bytes(&fields, 8, WHAT)?;
-    require(entropy.len() <= 65_535, WHAT)?;
+    // Core holds the entropy and the encapsulated part to no length; the evidence is a storage object, and that is
+    // its one.
+    require(evidence.len() as u64 <= crate::successor_stream::MAX_EVIDENCE_BYTES, WHAT)?;
     let length = |bytes: &[u8]| (bytes.len() as u32).to_le_bytes();
-    let tip = h(
-        TAG_CHAIN_TIP,
-        &[&rel_key, &embedded_parent, &counterparty, &length(operation), operation, &length(entropy), entropy, &[0]],
-    );
-    require(tip == c_dsm_plus, "CommitmentMismatch")?;
+    let mut tip = blake3::Hasher::new();
+    for part in [TAG_CHAIN_TIP, &[0], &rel_key, &embedded_parent, &counterparty] {
+        tip.update(part);
+    }
+    tip.update(&length(operation)).update(operation);
+    tip.update(&length(entropy)).update(entropy);
+    match encapsulated {
+        Some(enc) => tip.update(&[1]).update(&length(enc)).update(enc),
+        None => tip.update(&[0]),
+    };
+    require(*tip.finalize().as_bytes() == c_dsm_plus, "CommitmentMismatch")?;
     let mut c = Cursor::new(operation, "the operation does not decode as a faucet claim");
     require(c.u8()? == OP_FAUCET_CLAIM, "the operation is not a faucet claim")?;
     let reserve_id = d32(c.bytes_le()?, c.what)?;
@@ -1794,7 +1804,8 @@ pub fn successor_pair(evidence: &[u8]) -> Checked<(D32, D32)> {
     let entropy = proto_bytes(&fields, 5, WHAT)?;
     let encapsulated = fields.iter().find(|(n, _)| *n == 6).map(|(_, value)| *value);
     let c_dsm_plus = d32(proto_bytes(&fields, 7, WHAT)?, WHAT)?;
-    require(operation.len() <= 1 << 20 && entropy.len() <= 65_535, WHAT)?;
+    // Core holds the operation and the entropy to no length; the evidence is a storage object, and that is its one.
+    require(evidence.len() as u64 <= crate::successor_stream::MAX_EVIDENCE_BYTES, WHAT)?;
     let length = |bytes: &[u8]| (bytes.len() as u32).to_le_bytes();
     let mut tip = blake3::Hasher::new();
     for part in [TAG_CHAIN_TIP, &[0], &rel_key, &embedded_parent, &counterparty] {
