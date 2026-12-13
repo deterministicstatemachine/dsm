@@ -1,0 +1,13 @@
+name = "economic_safety"
+version = "0.1.0"
+defaultTargets = ["EconomicSafety"]
+
+# Lean core only: no Mathlib, so the build takes seconds.
+[leanOptions]
+warningAsError = true
+autoImplicit = false
+relaxedAutoImplicit = false
+pp.unicode.fun = true
+
+[[lean_lib]]
+name = "EconomicSafety"
