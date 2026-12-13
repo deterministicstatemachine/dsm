@@ -73,6 +73,8 @@ pub(crate) struct ProverData {
     /// The leaf's width. At level 0, `2^ell_0` `K` words, the last lane first, of which the row holds the committed
     /// lanes and the rest are zero. A deeper level's row is its leaf: `E` lanes, lane 0 first, two words each.
     leaf_words: usize,
+    /// The leaves' digest, for the tree's levels it does not keep.
+    hasher: LeafHasher,
     tree: MerkleTree,
 }
 
@@ -91,7 +93,7 @@ impl ProverData {
 
     /// The Merkle paths of the rows at `queries`.
     fn open(&self, queries: &[usize]) -> Vec<MerklePath> {
-        self.tree.open(queries, self.leaf_words, |q| self.row(q))
+        self.tree.open(queries, self.leaf_words, &self.hasher, |q| self.row(q))
     }
 }
 
@@ -127,6 +129,7 @@ pub(crate) fn commit(message: &[F64], log_n: usize, log_inv_rate: usize) -> Prov
         codeword,
         row_words: n_lanes,
         leaf_words: 1 << INITIAL_FOLDING_FACTOR,
+        hasher,
         tree,
     }
 }
@@ -153,6 +156,7 @@ fn commit_ext(message: &[F128], log_msg_cols: usize, log_lanes: usize, log_inv_r
         codeword,
         row_words,
         leaf_words: row_words,
+        hasher,
         tree,
     }
 }
