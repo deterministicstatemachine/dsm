@@ -113,7 +113,12 @@ pub(crate) fn place(blocks: Vec<Compression>, window: &mut [F64]) -> Reduction {
     let z_packed = generate_witness_packed(&blocks, n.trailing_zeros() as usize);
     let slots = 1 << QFLOCK_SLOT_BITS;
     assert_eq!(z_packed.len(), slots * n);
-    parallel::fill(window, |i| F64(z_packed[(i % n) * slots + i / n]));
+    // The padding instance fills every instance past the blocks: its slot's word, with no walk across `z_packed`.
+    let (live, padding) = (blocks.len(), &z_packed[(n - 1) * slots..]);
+    parallel::fill(window, |i| {
+        let (instance, slot) = (i % n, i / n);
+        F64(if instance < live { z_packed[instance * slots + slot] } else { padding[slot] })
+    });
     Reduction { n_blocks: n, blocks }
 }
 

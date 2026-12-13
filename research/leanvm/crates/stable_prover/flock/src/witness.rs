@@ -232,6 +232,47 @@ where
     let stripe_chunks = parallel::Chunks::new(&mut z_lincheck, k);
     debug_assert!(!with_stripe || z_chunks.count() == stripe_chunks.count());
 
+    // A group wholly past the blocks is the padding block eight times: built once here, and streamed out for each.
+    let build_group = |g: usize, scratch: &mut [u64], stripe: &mut [u8]| {
+        scratch.fill(0);
+        let (z_grp, rest) = scratch.split_at_mut(scratch_words);
+        let (a_grp, b_grp) = rest.split_at_mut(scratch_words);
+        for k_in in 0..group_blocks {
+            let global_idx = 8 * g + k_in;
+            let init: &S = if global_idx < n_blocks {
+                &initial_states[global_idx]
+            } else if let Some(p) = padding {
+                // Fill the padding slot with a real block so its constant
+                // wire is set (see `padding` docs above).
+                p
+            } else {
+                // No padding block, leave this slot zero.
+                continue;
+            };
+            let range = k_in * u64_per_block..(k_in + 1) * u64_per_block;
+            per_block(
+                init,
+                &mut z_grp[range.clone()],
+                &mut a_grp[range.clone()],
+                &mut b_grp[range],
+            );
+        }
+
+        // Bit-transpose 8 z chunks into the lincheck stripe.
+        if with_stripe {
+            for (i, out) in stripe.as_chunks_mut::<64>().0.iter_mut().enumerate() {
+                let rows: [[u8; 8]; 8] = std::array::from_fn(|l| z_grp[l * u64_per_block + i].to_le_bytes());
+                bit_transpose_64bytes(rows.as_flattened().try_into().expect("64 bytes"), out);
+            }
+        }
+    };
+    let first_padding_group = n_blocks.div_ceil(group_blocks);
+    let padding_group = (first_padding_group < n_groups).then(|| {
+        let (mut scratch, mut stripe) = (vec![0u64; 3 * scratch_words], vec![0u8; k]);
+        build_group(first_padding_group, &mut scratch, &mut stripe);
+        (scratch, stripe)
+    });
+
     // Each group builds in its worker's scratch, which stays in cache, then streams out.
     //
     //     scratch  z | a | b   8 blocks each, zeroed then ORed into
@@ -243,37 +284,15 @@ where
         || (vec![0u64; 3 * scratch_words], vec![0u8; k]),
         || (),
         |(scratch, stripe), (), g| {
-            scratch.fill(0);
-            let (z_grp, rest) = scratch.split_at_mut(scratch_words);
-            let (a_grp, b_grp) = rest.split_at_mut(scratch_words);
-            for k_in in 0..group_blocks {
-                let global_idx = 8 * g + k_in;
-                let init: &S = if global_idx < n_blocks {
-                    &initial_states[global_idx]
-                } else if let Some(p) = padding {
-                    // Fill the padding slot with a real block so its constant
-                    // wire is set (see `padding` docs above).
-                    p
-                } else {
-                    // No padding block, leave this slot zero.
-                    continue;
-                };
-                let range = k_in * u64_per_block..(k_in + 1) * u64_per_block;
-                per_block(
-                    init,
-                    &mut z_grp[range.clone()],
-                    &mut a_grp[range.clone()],
-                    &mut b_grp[range],
-                );
-            }
-
-            // Bit-transpose 8 z chunks into the lincheck stripe.
-            if with_stripe {
-                for (i, out) in stripe.as_chunks_mut::<64>().0.iter_mut().enumerate() {
-                    let rows: [[u8; 8]; 8] = std::array::from_fn(|l| z_grp[l * u64_per_block + i].to_le_bytes());
-                    bit_transpose_64bytes(rows.as_flattened().try_into().expect("64 bytes"), out);
+            let (scratch, stripe): (&[u64], &[u8]) = match &padding_group {
+                Some((scratch, stripe)) if g >= first_padding_group => (scratch, stripe),
+                _ => {
+                    build_group(g, scratch, stripe);
+                    (scratch, stripe)
                 }
-            }
+            };
+            let (z_grp, rest) = scratch.split_at(scratch_words);
+            let (a_grp, b_grp) = rest.split_at(scratch_words);
 
             // SAFETY: each group `g` takes chunk `g` of each table exactly once, and
             // all four tables stay borrowed for the whole dispatch.
