@@ -46,19 +46,19 @@ theorem derived_eq_none {c : Col} (h : ¬ IsOut c) : derived prog s c = none := 
 
 /-- A column that is not derived is read off the stack through the layout. -/
 theorem column_of_not_isOut {c : Col} (h : ¬ IsOut c) :
-    (leanIsaInstance prog s).column q c = (leanIsaInstance prog s).layout.read q c := by
+    (leanIsaInstance prog s).column q c = (layout prog s).read q c := by
   unfold M3Instance.column
   rw [show (leanIsaInstance prog s).derived c = none from derived_eq_none prog s h]
-  rfl
+  show (layout prog s).toPLayout.read q c = _
+  exact Layout.toPLayout_read (layout prog s) q c
 
 /-- A column that is not derived is read off the stack: its cell is the stack's cell at the
 lifted cube point. -/
 private theorem column_get (c : Col) (h : ¬ IsOut c) (x : Fin (2 ^ kappa prog s c)) :
     ((leanIsaInstance prog s).column q c).values.get x =
       q.values.get (boolIndex ((layout prog s).extend c (boolVec x))) := by
-  unfold M3Instance.column
-  rw [show (leanIsaInstance prog s).derived c = none from derived_eq_none prog s h]
-  simp only [Option.elim, Layout.read, Layout.readWith]
+  rw [column_of_not_isOut prog s q h]
+  simp only [Layout.read, Layout.readWith]
   exact Vector.get_ofFn _ _
 
 /-- The pieces of the layout, before the renaming. -/

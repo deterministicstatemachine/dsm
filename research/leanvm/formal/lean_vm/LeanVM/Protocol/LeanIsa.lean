@@ -677,7 +677,7 @@ abbrev leanIsaInstance (prog : LeanIsaProgram) (s : Sizes) : M3Instance where
   padRow := padRow
   boundary := boundary prog s
   μ := leanIsaμ prog s
-  layout := layout prog s
+  layout := (layout prog s).toPLayout
   derived := derived prog s
   nLines := 2
   publicLines := publicLines prog s

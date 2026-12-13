@@ -8,7 +8,7 @@
 
 module
 
-public import LeanVM.Protocol.LeanVMSound
+public import LeanVM.Protocol.Rom.Statement
 public import Statement.LeanVm
 public import Common.Prob
 public import LeanVM.Protocol.WithHash

@@ -351,8 +351,9 @@ each query's chance at one of the matrix batch's challenges: a round of its sumc
 `matrixLambdaGrindBits` bits before it, `3` at `maxRecursions = 16`. The sumcheck's terminal holds
 the claims to `A0` and `B0` at its final point, which the deferred matrix claim, true, fixes.
 
-Not proved: an open property, stated so that `BatchingSoundWithMatrix` is what the batching's
-soundness is with the matrix batch included. -/
+Proved by `LeanVM.Guest.Batch.batching_matrix_sound_holds`
+(`lean_vm/LeanVM/Guest/Batch/MatrixRpm.lean`); with `BatchingSound` it is
+`BatchingSoundWithMatrix`, the batching's soundness with the matrix batch included. -/
 def BatchingMatrixSound : Prop :=
   ∀ (M : ℕ) (bytecode : List K), bytecode.length = 2 ^ Nat.log2 bytecode.length →
     M ≤ 2 ^ 64 - 1 →
@@ -370,7 +371,7 @@ def BatchingMatrixSound : Prop :=
         5 * ((QA + batchingQueryBound bytecode M : ℕ) : ℝ≥0∞) ^ 2 * (2 : ℝ≥0∞)⁻¹ ^ 256
 
 /-- Research build: **the batching's soundness with the matrix batch**: the bytecode claims'
-(`BatchingSound`, proved) and the matrix claims' (`BatchingMatrixSound`, open). -/
+(`BatchingSound`, proved) and the matrix claims' (`BatchingMatrixSound`, proved). -/
 def BatchingSoundWithMatrix : Prop := BatchingSound ∧ BatchingMatrixSound
 
 end Batch

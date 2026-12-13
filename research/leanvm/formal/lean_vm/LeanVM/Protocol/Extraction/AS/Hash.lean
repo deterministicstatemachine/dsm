@@ -10,6 +10,7 @@ public import LeanVM.Protocol.Extraction.AS.Forward
 public import LeanVM.Protocol.Rpm.Paths
 public import LeanVM.Wire.ReadWrite
 public import LeanVM.Protocol.Extraction.Fast.Replay
+public import LeanVM.Protocol.KeccakHash
 
 /-!
 # Keccak-256 over the first forward answers

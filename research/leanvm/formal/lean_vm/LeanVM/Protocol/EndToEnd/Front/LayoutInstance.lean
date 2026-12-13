@@ -683,9 +683,8 @@ theorem stackPoint_eq_extend (prog : LeanIsaProgram) (s : Sizes) (c : Col) (hc :
     (z : Vector E (kappa prog s c)) :
     ((verifierLayout prog s).placement (refCol c)).stackPoint z.toList
         (verifierLayout prog s).stackLog =
-      ((leanIsaInstance prog s).layout.extend c z).toList := by
+      ((LeanIsa.layout prog s).extend c z).toList := by
   rw [stackLog_verifierLayout]
-  show _ = ((LeanIsa.layout prog s).extend c z).toList
   by_cases h : IsKVirtual c
   · have hsz := Blocks.size_le _ (blocks_fits prog s) (keccakBlock prog s)
     have hdvd := Blocks.pow_size_dvd_offset _ (keccakBlock prog s)
@@ -717,7 +716,7 @@ theorem onStack_holds_iff (prog : LeanIsaProgram) (s : Sizes) (c : Col) (hc : ¬
   rw [stackPoint_eq_extend prog s c hc z, stackClaim_holds_eqEval_iff]
   show _ ↔ eval₂Mle ((leanIsaInstance prog s).column q c).values (algebraMap K E) z = v
   rw [column_of_not_isOut prog s q hc]
-  exact Iff.of_eq (congrArg (· = v) ((leanIsaInstance prog s).layout.read_eval q c z).symm)
+  exact Iff.of_eq (congrArg (· = v) ((LeanIsa.layout prog s).read_eval q c z).symm)
 
 /-! ## The bytecode fingerprint -/
 

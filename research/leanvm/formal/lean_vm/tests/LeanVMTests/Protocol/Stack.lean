@@ -123,7 +123,7 @@ def toyLayout : Layout 3 Toy.Col (fun _ ↦ 1) :=
   toyLayout.extend ⟨0, c⟩ #v[u] = Toy.layout.extend ⟨0, c⟩ #v[u]
 
 /-- The toy instance with the aligned layout in place of its own. -/
-abbrev toyAligned : M3Instance := { Toy.toy with layout := toyLayout }
+abbrev toyAligned : M3Instance := { Toy.toy with layout := toyLayout.toPLayout }
 
 -- The relation decides the same: the honest stack passes, and a stack with one cell of the
 -- constrained column changed fails.
