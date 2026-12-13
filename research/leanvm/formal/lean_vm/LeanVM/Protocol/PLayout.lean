@@ -99,6 +99,42 @@ def LPiece.ofLayout {μ : ℕ} {ι : Type} {κ : ι → ℕ} (L : Layout μ ι �
   lift := (L.comap (fun _ : Unit ↦ c) (fun _ ↦ h)).extend ()
   read_eval q z := (L.comap (fun _ : Unit ↦ c) (fun _ ↦ h)).read_eval q () z
 
+/-- The cell of a piece made from a layout's column: the stack's cell at that column's lift. -/
+theorem LPiece.ofLayout_cell {μ : ℕ} {ι : Type} {κ : ι → ℕ} (L : Layout μ ι κ) (c : ι) {k : ℕ}
+    (cube : SubCube k) (h : κ c = cube.low) (q : Column μ) (y : Fin (2 ^ cube.low)) :
+    (LPiece.ofLayout L c cube h).cell q y =
+      q.values.get (boolIndex (L.extend c (boolVec (Fin.cast (congrArg (2 ^ ·) h.symm) y)))) := by
+  simp only [LPiece.cell, LPiece.ofLayout, Layout.comap, boolVec_cast]
+
+/-- The cell of a piece at an aligned block: the stack's cell at the block's offset. -/
+theorem LPiece.ofLayout_block_cell (B : Blocks) {μ : ℕ} (hμ : B.total ≤ 2 ^ μ) (b : Fin B.n)
+    {k : ℕ} (cube : SubCube k) (h : B.size b = cube.low) (q : Column μ)
+    (y : Fin (2 ^ cube.low)) :
+    (LPiece.ofLayout (B.layout hμ) b cube h).cell q y =
+      q.values[y.val + B.offset b]'(by
+        have := B.offset_add_pow_le_total b
+        have h1 := y.isLt
+        have h2 : 2 ^ cube.low = 2 ^ B.size b := by rw [h]
+        omega) := by
+  rw [LPiece.ofLayout_cell]
+  exact B.get_extendPoint hμ q b _
+
+/-- The cell of a piece at a slice of a block: the stack's cell `y + slot · 2 ^ κ` past the
+block's offset. -/
+theorem LPiece.ofLayout_slice_cell (B : Blocks) {μ : ℕ} (hμ : B.total ≤ 2 ^ μ) (b : Fin B.n)
+    (m : ℕ) {ι : Type} {κ : ι → ℕ} (slot : ι → Fin (2 ^ m)) (hs : ∀ c, B.size b = κ c + m)
+    (c : ι) {k : ℕ} (cube : SubCube k) (h : κ c = cube.low) (q : Column μ)
+    (y : Fin (2 ^ cube.low)) :
+    (LPiece.ofLayout (B.sliceLayout hμ b m slot hs) c cube h).cell q y =
+      q.values[y.val + 2 ^ κ c * (slot c).val + B.offset b]'(by
+        have := B.offset_add_pow_le_total b
+        have h1 := (cubeIndex (Fin.cast (congrArg (2 ^ ·) h.symm) y) (slot c)).isLt
+        have h2 : 2 ^ (κ c + m) = 2 ^ B.size b := by rw [hs c]
+        simp only [cubeIndex, Fin.val_cast] at h1
+        omega) := by
+  rw [LPiece.ofLayout_cell]
+  exact (B.get_sliceLayout hμ b m slot hs q c _).trans (by simp only [cubeIndex_val, Fin.val_cast])
+
 namespace SubCube
 
 /-- The first piece of a column of height `2 ^ (k₁ + 1)` (`blake3_pieces`): its first half,
@@ -138,6 +174,43 @@ theorem firstHalf_afterHalf {k₁ k₂ : ℕ} (h : k₂ ≤ k₁) (i : Fin (2 ^ 
   rw [mem_firstHalf, mem_afterHalf]
   omega
 
+/-- The window of `2 ^ low` cells from cell `start` (a multiple of `2 ^ low`) of a column of
+height `2 ^ k`, as a sub-cube: its bits from `low` on are `start / 2 ^ low`. A piece of a column
+the verifier commits from row `base` (`Piece`, `crates/verifier/src/layout.rs`) is the window
+from `base`; a piece of `q_flock` holds, per word, the window of its instances. -/
+def window (k low start : ℕ) (hlow : low ≤ k) (hlt : start + 2 ^ low ≤ 2 ^ k) : SubCube k :=
+  ⟨low, k - low, Nat.add_sub_cancel' hlow, ⟨start / 2 ^ low, by
+    rw [Nat.div_lt_iff_lt_mul (Nat.two_pow_pos _), ← pow_add, Nat.sub_add_cancel hlow]
+    have := Nat.two_pow_pos low
+    omega⟩⟩
+
+/-- The window holds the cells from `start` to `start + 2 ^ low`. -/
+theorem mem_window {k low start : ℕ} (hlow : low ≤ k) (hlt : start + 2 ^ low ≤ 2 ^ k)
+    (hdvd : 2 ^ low ∣ start) (i : Fin (2 ^ k)) :
+    (window k low start hlow hlt).Mem i ↔ start ≤ i.val ∧ i.val < start + 2 ^ low := by
+  obtain ⟨m, rfl⟩ := hdvd
+  simp only [Mem, window, Nat.mul_div_cancel_left _ (Nat.two_pow_pos low)]
+  constructor
+  · intro hd
+    have h1 := Nat.div_mul_le_self i.val (2 ^ low)
+    have h2 := Nat.lt_div_mul_add (a := i.val) (Nat.two_pow_pos low)
+    rw [hd] at h1 h2
+    constructor
+    · rw [Nat.mul_comm]; exact h1
+    · rw [Nat.mul_comm]; exact h2
+  · rintro ⟨h1, h2⟩
+    refine Nat.div_eq_of_lt_le ?_ ?_
+    · rw [Nat.mul_comm]; exact h1
+    · rw [add_mul, one_mul, Nat.mul_comm]; exact h2
+
+/-- In the window, a cell's index in the piece is its distance from `start`. -/
+theorem window_lowIndex {low start : ℕ} (hdvd : 2 ^ low ∣ start) (i : ℕ)
+    (h1 : start ≤ i) (h2 : i < start + 2 ^ low) : i % 2 ^ low = i - start := by
+  obtain ⟨m, rfl⟩ := hdvd
+  obtain ⟨d, rfl⟩ : ∃ d, i = 2 ^ low * m + d := ⟨i - 2 ^ low * m, by omega⟩
+  rw [Nat.add_sub_cancel_left, Nat.add_comm, Nat.add_mul_mod_self_left,
+    Nat.mod_eq_of_lt (by omega)]
+
 end SubCube
 
 /-- A column of height `2 ^ (k₁ + 1)` committed in two pieces (`blake3_pieces`): its first half at
@@ -155,6 +228,16 @@ theorem twoPieces_pairwise {μ : ℕ} {ι₁ ι₂ : Type} {κ₁ : ι₁ → �
     (h₁ : κ₁ c₁ = k₁) (h₂ : κ₂ c₂ = k₂) :
     (twoPieces L₁ L₂ c₁ c₂ hk h₁ h₂).Pairwise fun p p' ↦ ∀ i, ¬ (p.cube.Mem i ∧ p'.cube.Mem i) :=
   List.pairwise_pair.mpr fun i ↦ SubCube.firstHalf_afterHalf hk i
+
+/-- Pieces listed by `List.ofFn` are pairwise disjoint when every cell of a piece names that
+piece: a tag of the cell that is the piece's index. -/
+theorem pairwise_ofFn_of_tag {μ k n : ℕ} (P : Fin n → LPiece μ k) (tag : Fin (2 ^ k) → ℕ)
+    (h : ∀ j i, (P j).cube.Mem i → tag i = j.val) :
+    (List.ofFn P).Pairwise fun p p' ↦ ∀ i, ¬ (p.cube.Mem i ∧ p'.cube.Mem i) := by
+  rw [List.pairwise_ofFn]
+  intro a b hab i ⟨ha, hb⟩
+  have := (h a i ha).symm.trans (h b i hb)
+  exact absurd (Fin.ext this) (ne_of_lt hab)
 
 end
 end LeanVM.Protocol

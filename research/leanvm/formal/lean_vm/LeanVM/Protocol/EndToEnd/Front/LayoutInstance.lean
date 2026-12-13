@@ -37,14 +37,19 @@ vector:
   sizes are in the windows `buildLayout` checks (`LayoutOk`), and is then `verifierLayout prog s`,
   whose log-heights are `tableLogs s` (`logHeights_tableRows`, with `KECCAK`'s floor).
 * `stackLog_verifierLayout`: its stacked size is the instance's `μ`.
-* `placement_committed`, `placement_slot`: every committed column at its block's offset, every
-  `KECCAK` input lane and column riding a spare slot at its slot of `QKECCAK` (`qSlot`, the
-  verifier's `qkeccak_slot`), every `BLAKE3` value limb at its word of `QFLOCK` (`fSlot`, the
-  verifier's `qflock_slot`, `placement_limb`); an output lane has no placement
-  (`placements_outLane`), as the instance commits none.
-* `stackPoint_eq_extend`: a point placed by the verifier's layout is the instance layout's lift
-  of that point; hence `onStack_holds_iff`: a verifier column claim on a column that is not an
-  output lane holds of a stack exactly when the instance's column claim holds.
+* `refKappas_eq`: the verifier's `276` column log-sizes, the `217` columns' first pieces' then
+  `QFLOCK`'s and the fifty-eight `BLAKE3` columns' second pieces' (`blake3Pieces`, `piece1` and
+  `piece2`); `stackedBlocks_eq`: its blocks are the instance's (`committedBlocks`), firsts then
+  seconds; `stackOffsets_getD`: each at the instance's offset.
+* `pieces_committed`, `pieces_blake3`, `pieces_slot`, `pieces_limb`, `pieces_outLane`: every
+  global column's pieces (`Layout::pieces`): a committed column in one piece at its block; a
+  `BLAKE3` column in two, rows below `2 ^ piece1` at its first block and the rest at its second; a
+  column riding `QKECCAK` at its slot (`qSlot`); a `BLAKE3` value limb at its word (`fSlot`) of
+  `QFLOCK`'s two pieces; an output lane in none.
+* `pieceTerms`: each verifier piece's `above` is the instance piece's weight and its placed point
+  the instance piece's lift; hence `onStack_holds_iff`: a verifier column claim on a column that
+  is neither an output lane nor `QFLOCK` holds of a stack exactly when the instance's column claim
+  holds.
 -/
 
 namespace LeanVM.Protocol.EndToEnd.Front
@@ -245,10 +250,35 @@ theorem columns_map_fst (h : Fin 11 → ℕ) :
   funext j
   simp [Function.comp_def, List.map_const']
 
-/-- The verifier's column log-sizes are the instance's, in global order. -/
+/-- A table's first-piece log-height (`column_kappas`): `QFLOCK`'s `piece1 + 8`, the `BLAKE3`
+table's `piece1`, every other table's its height. -/
+def firstHeight (prog : LeanIsaProgram) (s : Sizes) : Fin 11 → ℕ
+  | ⟨3, _⟩ => s.piece1 + 8
+  | ⟨10, _⟩ => s.piece1
+  | j => height prog s j
+
+/-- `QFLOCK` is table `3`'s one column. -/
+theorem eq_flockCol_iff : ∀ c : Col, c = flockCol ↔ c.1 = 3 := by decide +kernel
+
+/-- A column's first block's log-size is its table's first-piece height. -/
+theorem blockSize_inl (prog : LeanIsaProgram) (s : Sizes) (c : Col) :
+    blockSize prog s (.inl c) = firstHeight prog s c.1 := by
+  simp only [blockSize, eq_flockCol_iff c]
+  obtain ⟨j, i⟩ := c
+  fin_cases j <;> rfl
+
+/-- A column in one piece has its height as its block's log-size. -/
+theorem blockSize_inl_of_not (prog : LeanIsaProgram) (s : Sizes) (c : Col) (h2 : ¬ HasSecond c) :
+    blockSize prog s (.inl c) = kappa prog s c := by
+  rw [blockSize, ite_eq_right (fun e ↦ h2 (.inl e)), ite_eq_right (fun e ↦ h2 (.inr e))]
+
+/-- The verifier's column log-sizes (`column_kappas`): the columns' first pieces', in global
+order, then `QFLOCK`'s second piece's and the fifty-eight `BLAKE3` columns' second pieces'. -/
 theorem refKappas_eq (prog : LeanIsaProgram) (s : Sizes) :
-    refKappas prog s = columns.map (kappa prog s) := by
-  rw [columns_map_fst (height prog s)]
+    refKappas prog s = columns.map (fun c ↦ blockSize prog s (.inl c)) ++ [s.piece2 + 8] ++
+      List.replicate 58 s.piece2 := by
+  simp only [blockSize_inl]
+  rw [columns_map_fst (firstHeight prog s)]
   obtain ⟨h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10⟩ := width_vals
   rw [show List.finRange 11 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] by decide]
   simp only [List.flatMap_cons, List.flatMap_nil, List.append_nil, h0, h1, h2, h3, h4, h5, h6,
@@ -258,23 +288,45 @@ theorem refKappas_eq (prog : LeanIsaProgram) (s : Sizes) :
   have hq : (tableLogs s).getD opKeccak 0 + qkeccakSlotBits = height prog s 2 := by
     rw [show qkeccakSlotBits = 6 by decide]
     rfl
-  have hf : (tableLogs s).getD opBlake3 0 + qflockSlotBits = height prog s 3 := by
+  have hf : (refBlake3 s).1 + qflockSlotBits = s.piece1 + 8 := by
     rw [show qflockSlotBits = 8 by decide]
     rfl
-  rw [hq, hf]
+  have hb : blake3Columns.length = 58 := by decide +kernel
+  rw [hq, hf, hb]
   rfl
 
-/-- The verifier's log-size of a column is the instance's. -/
+/-- The verifier has `276` column log-sizes: `217` columns and `59` second pieces. -/
+theorem length_pyKappas (prog : LeanIsaProgram) (s : Sizes) : (refKappas prog s).length = 276 := by
+  rw [refKappas_eq]
+  simp [length_columns]
+
+/-- The verifier's log-size of a column's first piece is its first block's. -/
 theorem getD_pyKappas (prog : LeanIsaProgram) (s : Sizes) (c : Col) :
-    (refKappas prog s).getD (refCol c) 0 = kappa prog s c := by
-  have h : refCol c < (columns.map (kappa prog s)).length := by
+    (refKappas prog s).getD (refCol c) 0 = blockSize prog s (.inl c) := by
+  have h : refCol c < (columns.map fun c ↦ blockSize prog s (.inl c)).length := by
     rw [List.length_map, length_columns]
     exact refCol_lt c
-  rw [refKappas_eq, List.getD_eq_getElem _ _ h, List.getElem_map, getElem_columns_pyCol]
+  rw [refKappas_eq, List.append_assoc, List.getD_eq_getElem?_getD,
+    List.getElem?_append_left h, List.getElem?_map, List.getElem?_eq_getElem
+      (by rw [length_columns]; exact refCol_lt c), getElem_columns_pyCol]
+  rfl
 
-/-- The verifier has `217` columns. -/
-theorem length_pyKappas (prog : LeanIsaProgram) (s : Sizes) : (refKappas prog s).length = 217 := by
-  rw [refKappas_eq, List.length_map, length_columns]
+/-- The verifier's log-size of `QFLOCK`'s second piece. -/
+theorem getD_pyKappas_217 (prog : LeanIsaProgram) (s : Sizes) :
+    (refKappas prog s).getD 217 0 = s.piece2 + 8 := by
+  rw [refKappas_eq, List.append_assoc, List.getD_eq_getElem?_getD,
+    List.getElem?_append_right (by simp [length_columns])]
+  simp [length_columns]
+
+/-- The verifier's log-size of a `BLAKE3` column's second piece. -/
+theorem getD_pyKappas_second (prog : LeanIsaProgram) (s : Sizes) (k : ℕ) (hk : k < 58) :
+    (refKappas prog s).getD (218 + k) 0 = s.piece2 := by
+  have hl : ((columns.map fun c ↦ blockSize prog s (.inl c)) ++ [s.piece2 + 8]).length = 218 := by
+    simp [length_columns]
+  rw [refKappas_eq, List.getD_eq_getElem?_getD,
+    List.getElem?_append_right (by rw [hl]; omega), hl, Nat.add_sub_cancel_left,
+    List.getElem?_replicate, ite_eq_left hk]
+  rfl
 
 /-- The `q_keccak` slot of a global column below `217`: lane `l`'s for input lane `l` (global
 columns `82 … 106`), `50 + k` for the `KECCAK` table's column `k < 14` (global `67 … 80`), none
@@ -360,33 +412,74 @@ theorem mem_keccakOutputColumns_pyCol (c : Col) :
   · rintro ⟨l, hl, he⟩; omega
   · intro h; exact ⟨refCol c - 107, by omega, by omega⟩
 
-/-- The verifier's committed columns (`blocks` in `build_layout`) are the instance's, in global
-order. -/
-theorem blockCols_eq :
-    (List.range 217).filter (fun c ↦
-        (keccakSlot c).isNone ∧ (flockSlot c).isNone ∧ c ∉ keccakOutputColumns) =
-      committedColumns.map refCol := by
+/-- The verifier's block number of a block of the stack (`stacked_blocks`): a column's first
+piece at the column's global number; a second piece at `second_piece`'s, `217` for `QFLOCK` and
+`218 + i` for the `BLAKE3` table's column `i`. -/
+def refBlock : BlockId → ℕ
+  | .inl c => refCol c
+  | .inr c => if c = flockCol then 217 else 218 + (refCol c - 159)
+
+/-- `second_piece` of a global column: the block of its second piece, for `QFLOCK` and a `BLAKE3`
+column; none otherwise. Checked in the kernel. -/
+theorem secondPiece_pyCol : ∀ c : Col,
+    secondPiece (refCol c) 217 = if HasSecond c then some (refBlock (.inr c)) else none := by
   decide +kernel
 
-/-- The committed columns are distinct. -/
-theorem nodup_committedColumns : committedColumns.Nodup := by decide +kernel
-
-/-- The verifier's block index of a committed column is its index among the committed
-columns. -/
-theorem idxOf_blockCols : ∀ c ∈ committedColumns,
-    (committedColumns.map refCol).idxOf (refCol c) = committedColumns.idxOf c := by
+/-- **The verifier's blocks are the instance's** (`stacked_blocks`), in order: the committed
+columns' first pieces, then the second pieces of `QFLOCK` and of the `BLAKE3` columns. -/
+theorem stackedBlocks_eq : stackedBlocks 217 = committedBlocks.map refBlock := by
   decide +kernel
 
-/-- The block sizes the verifier stacks are the committed columns' log-sizes. -/
+/-- The instance's blocks are distinct. -/
+theorem nodup_committedBlocks : committedBlocks.Nodup := by decide +kernel
+
+/-- The verifier's index of a block is the instance's. -/
+theorem idxOf_refBlocks : ∀ d ∈ committedBlocks,
+    (committedBlocks.map refBlock).idxOf (refBlock d) = committedBlocks.idxOf d := by
+  decide +kernel
+
+/-- A second-piece block is of a column in two pieces. -/
+theorem hasSecond_of_inr : ∀ c : Col, Sum.inr c ∈ committedBlocks → HasSecond c := by
+  decide +kernel
+
+/-- A `BLAKE3` column's global number. -/
+theorem refCol_blake3 : ∀ c : Col, c.1 = opIdx 6 → refCol c = 159 + c.2.val ∧ c.2.val < 58 := by
+  decide +kernel
+
+/-- A committed column's first piece is a block. -/
+theorem inl_committed {c : Col} (h : ¬ IsVirtual c) : Sum.inl c ∈ committedBlocks :=
+  List.mem_append_left _ (List.mem_map_of_mem (mem_committedColumns h))
+
+/-- A committed column in two pieces has its second piece as a block. -/
+theorem inr_committed {c : Col} (h : ¬ IsVirtual c) (h2 : HasSecond c) :
+    Sum.inr c ∈ committedBlocks :=
+  List.mem_append_right _ (List.mem_map_of_mem
+    (List.mem_filter.mpr ⟨mem_committedColumns h, decide_eq_true h2⟩))
+
+/-- The verifier's log-size of a block is the instance's. -/
+theorem getD_pyKappas_block (prog : LeanIsaProgram) (s : Sizes) (d : BlockId)
+    (hd : d ∈ committedBlocks) : (refKappas prog s).getD (refBlock d) 0 = blockSize prog s d := by
+  rcases d with c | c
+  · exact getD_pyKappas prog s c
+  · have h2 := hasSecond_of_inr c hd
+    by_cases hf : c = flockCol
+    · subst hf
+      exact getD_pyKappas_217 prog s
+    · have hb : c.1 = opIdx 6 := h2.resolve_left hf
+      obtain ⟨e, hlt⟩ := refCol_blake3 c hb
+      simp only [refBlock, blockSize, hf, ↓reduceIte, e, Nat.add_sub_cancel_left]
+      exact getD_pyKappas_second prog s _ hlt
+
+/-- The block sizes the verifier stacks are the instance's. -/
 theorem blockSizes_eq (prog : LeanIsaProgram) (s : Sizes) :
-    (committedColumns.map refCol).map ((refKappas prog s).getD · 0) =
-      committedColumns.map (kappa prog s) := by
+    (committedBlocks.map refBlock).map ((refKappas prog s).getD · 0) =
+      committedBlocks.map (blockSize prog s) := by
   rw [List.map_map]
-  exact List.map_congr_left fun c _ ↦ getD_pyKappas prog s c
+  exact List.map_congr_left fun d hd ↦ getD_pyKappas_block prog s d hd
 
 /-! ## The stacking order -/
 
-/-- The committed columns' indices, in order, are the range. -/
+/-- The blocks' indices, in order, are the range. -/
 private theorem map_idxOf_self {α : Type} [BEq α] [LawfulBEq α] {l : List α} (hl : l.Nodup) :
     l.map l.idxOf = List.range l.length := by
   apply List.ext_getElem (by simp)
@@ -394,32 +487,33 @@ private theorem map_idxOf_self {α : Type} [BEq α] [LawfulBEq α] {l : List α}
   simp only [List.getElem_map, List.getElem_range]
   exact hl.idxOf_getElem i _
 
-/-- The size of the block at a committed column's index. -/
-private theorem getD_blockSizes (prog : LeanIsaProgram) (s : Sizes) {c : Col}
-    (hc : c ∈ committedColumns) :
-    (committedColumns.map (kappa prog s)).getD (committedColumns.idxOf c) 0 = kappa prog s c := by
+/-- The size of the block at a block's index. -/
+private theorem getD_blockSizes (prog : LeanIsaProgram) (s : Sizes) {d : BlockId}
+    (hd : d ∈ committedBlocks) :
+    (committedBlocks.map (blockSize prog s)).getD (committedBlocks.idxOf d) 0 =
+      blockSize prog s d := by
   rw [List.getD_eq_getElem _ _ (by
-      rw [List.length_map]; exact List.idxOf_lt_length_of_mem hc),
+      rw [List.length_map]; exact List.idxOf_lt_length_of_mem hd),
     List.getElem_map, List.getElem_idxOf]
 
-/-- **The verifier's stacking order is the instance's**: `stack_offsets`' sort of the committed
-columns' indices is the instance's stacking order, read as indices. -/
+/-- **The verifier's stacking order is the instance's**: `stack_offsets`' sort of the blocks'
+indices is the instance's stacking order, read as indices. -/
 theorem order_eq (prog : LeanIsaProgram) (s : Sizes) :
-    (List.range committedColumns.length).mergeSort
-        (fun i j ↦ decide ((committedColumns.map (kappa prog s)).getD j 0 ≤
-          (committedColumns.map (kappa prog s)).getD i 0)) =
-      (stackOrder prog s).map committedColumns.idxOf := by
+    (List.range committedBlocks.length).mergeSort
+        (fun i j ↦ decide ((committedBlocks.map (blockSize prog s)).getD j 0 ≤
+          (committedBlocks.map (blockSize prog s)).getD i 0)) =
+      (stackOrder prog s).map committedBlocks.idxOf := by
   rw [stackOrder, List.map_mergeSort (s := fun i j ↦ decide
-      ((committedColumns.map (kappa prog s)).getD j 0 ≤
-        (committedColumns.map (kappa prog s)).getD i 0)),
-    map_idxOf_self nodup_committedColumns]
+      ((committedBlocks.map (blockSize prog s)).getD j 0 ≤
+        (committedBlocks.map (blockSize prog s)).getD i 0)),
+    map_idxOf_self nodup_committedBlocks]
   intro a ha b hb
   rw [getD_blockSizes prog s ha, getD_blockSizes prog s hb]
 
 /-- The instance's offsets: the heights of the blocks before, in stacking order. -/
 theorem offsetNat_eq (prog : LeanIsaProgram) (s : Sizes) (k : ℕ) (hk : k ≤ (blocks prog s).n) :
     (blocks prog s).offsetNat k =
-      (((stackOrder prog s).take k).map fun c ↦ 2 ^ kappa prog s c).sum := by
+      (((stackOrder prog s).take k).map fun d ↦ 2 ^ blockSize prog s d).sum := by
   induction k with
   | zero => simp [Blocks.offsetNat]
   | succ k ih =>
@@ -428,38 +522,37 @@ theorem offsetNat_eq (prog : LeanIsaProgram) (s : Sizes) (k : ℕ) (hk : k ≤ (
       List.sum_append]
     rfl
 
-/-- The stacking order holds the committed columns. -/
-private theorem mem_committed_of_mem_stackOrder (prog : LeanIsaProgram) (s : Sizes) {c : Col}
-    (h : c ∈ stackOrder prog s) : c ∈ committedColumns :=
+/-- The stacking order holds the blocks. -/
+private theorem mem_committed_of_mem_stackOrder (prog : LeanIsaProgram) (s : Sizes) {d : BlockId}
+    (h : d ∈ stackOrder prog s) : d ∈ committedBlocks :=
   List.mem_mergeSort.mp h
 
-/-- **The verifier's offsets are the instance's**: in `stack_offsets` of the committed columns'
-sizes, the block of a committed column starts at the instance's offset of its block. -/
-theorem stackOffsets_getD (prog : LeanIsaProgram) (s : Sizes) (c : Col) (h : ¬ IsVirtual c) :
-    (stackOffsets (committedColumns.map (kappa prog s))).1.getD (committedColumns.idxOf c) 0 =
-      (blocks prog s).offset (blockOf c h) := by
-  have hnd := (List.mergeSort_perm (List.range committedColumns.length)
-    (fun i j ↦ decide ((committedColumns.map (kappa prog s)).getD j 0 ≤
-      (committedColumns.map (kappa prog s)).getD i 0))).nodup_iff.mpr List.nodup_range
+/-- **The verifier's offsets are the instance's**: in `stack_offsets` of the blocks' sizes, a
+block starts at the instance's offset of its place `b` in the stacking order. -/
+theorem stackOffsets_getD (prog : LeanIsaProgram) (s : Sizes) (d : BlockId)
+    (b : Fin (blocks prog s).n) (hb : (stackOrder prog s)[b.val]'b.isLt = d) :
+    (stackOffsets (committedBlocks.map (blockSize prog s))).1.getD (committedBlocks.idxOf d) 0 =
+      (blocks prog s).offset b := by
+  have hnd := (List.mergeSort_perm (List.range committedBlocks.length)
+    (fun i j ↦ decide ((committedBlocks.map (blockSize prog s)).getD j 0 ≤
+      (committedBlocks.map (blockSize prog s)).getD i 0))).nodup_iff.mpr List.nodup_range
   rw [order_eq] at hnd
   rw [stackOffsets_eq]
   simp only [List.length_map]
   rw [order_eq]
-  have hk : (blockOf (prog := prog) (s := s) c h).val < ((stackOrder prog s).map
-      committedColumns.idxOf).length := by
-    rw [List.length_map]; exact (blockOf c h).isLt
-  have hget : ((stackOrder prog s).map committedColumns.idxOf)[(blockOf (prog := prog)
-      (s := s) c h).val] = committedColumns.idxOf c := by
+  have hk : b.val < ((stackOrder prog s).map committedBlocks.idxOf).length := by
+    rw [List.length_map]; exact b.isLt
+  have hget : ((stackOrder prog s).map committedBlocks.idxOf)[b.val] =
+      committedBlocks.idxOf d := by
     rw [List.getElem_map]
-    have := stackOrder_blockOf prog s c h
-    simp only [this]
-  have hfold := placeFold_getElem? (fun i ↦ 2 ^ (committedColumns.map (kappa prog s)).getD i 0)
-    _ hnd (List.replicate committedColumns.length 0, 0) (fun i hi ↦ by
+    exact congrArg committedBlocks.idxOf hb
+  have hfold := placeFold_getElem? (fun i ↦ 2 ^ (committedBlocks.map (blockSize prog s)).getD i 0)
+    _ hnd (List.replicate committedBlocks.length 0, 0) (fun i hi ↦ by
       obtain ⟨a, ha, rfl⟩ := List.mem_map.mp hi
       simpa using List.idxOf_lt_length_of_mem (mem_committed_of_mem_stackOrder prog s ha)) _ hk
   rw [hget] at hfold
   rw [List.getD_eq_getElem?_getD, hfold, Option.getD_some, zero_add, Blocks.offset,
-    offsetNat_eq prog s _ (blockOf c h).isLt.le, ← List.map_take, List.map_map]
+    offsetNat_eq prog s _ b.isLt.le, ← List.map_take, List.map_map]
   refine congrArg List.sum (List.map_congr_left fun a ha ↦ ?_)
   simp only [Function.comp_apply]
   rw [getD_blockSizes prog s (mem_committed_of_mem_stackOrder prog s
@@ -467,7 +560,8 @@ theorem stackOffsets_getD (prog : LeanIsaProgram) (s : Sizes) (c : Col) (h : ¬ 
 
 /-- The verifier's stacked total is the instance's. -/
 theorem stackOffsets_snd (prog : LeanIsaProgram) (s : Sizes) :
-    (stackOffsets (committedColumns.map (kappa prog s))).2 = Nat.clog 2 (blocks prog s).total := by
+    (stackOffsets (committedBlocks.map (blockSize prog s))).2 =
+      Nat.clog 2 (blocks prog s).total := by
   rw [stackOffsets_eq]
   simp only [List.length_map]
   rw [order_eq, placeFold_snd, log2Ceil_eq_clog, Blocks.total,
@@ -478,245 +572,386 @@ theorem stackOffsets_snd (prog : LeanIsaProgram) (s : Sizes) :
   simp only [Function.comp_apply]
   rw [getD_blockSizes prog s (mem_committed_of_mem_stackOrder prog s ha)]
 
-/-! ## The placements -/
+/-! ## The pieces -/
 
-/-- The verifier's offset of a global column's block (`offsets` in `build_layout`,
-`layout.rs`). -/
-def refOffset (prog : LeanIsaProgram) (s : Sizes) (column : ℕ) : ℕ :=
-  let blockCols := (List.range (refKappas prog s).length).filter fun c ↦
-    (keccakSlot c).isNone ∧ (flockSlot c).isNone ∧ c ∉ keccakOutputColumns
-  (stackOffsets (blockCols.map ((refKappas prog s).getD · 0))).1.getD (blockCols.idxOf column) 0
+/-- The verifier's offset of a block (`offset_of` in `stack`, `layout.rs`). -/
+def refOffset (prog : LeanIsaProgram) (s : Sizes) (block : ℕ) : ℕ :=
+  (stackOffsets ((stackedBlocks 217).map ((refKappas prog s).getD · 0))).1.getD
+    ((stackedBlocks 217).idxOf block) 0
 
-/-- `placements_of`, unfolded: each column's placement from its log-size and the offsets. -/
-theorem placementsOf_pyKappas (prog : LeanIsaProgram) (s : Sizes) :
-    placementsOf (refKappas prog s) =
-      ((refKappas prog s).zipIdx.map fun (kappa, column) ↦
-        match keccakSlot column, flockSlot column with
-        | some slot, _ =>
-          some ({ variableCount := kappa, index := refOffset prog s qkeccak + slot * 2 ^ kappa } :
-            Placement)
-        | none, some slot =>
-          some ({ variableCount := kappa, index := refOffset prog s qflock + slot * 2 ^ kappa } :
-            Placement)
-        | none, none =>
-          if column ∈ keccakOutputColumns then none
-          else some { variableCount := kappa, index := refOffset prog s column },
-      max Whir.minLogStack (stackOffsets (((List.range (refKappas prog s).length).filter
-        fun c ↦ (keccakSlot c).isNone ∧ (flockSlot c).isNone ∧ c ∉ keccakOutputColumns).map
-          ((refKappas prog s).getD · 0))).2) := rfl
-
-/-- The verifier's offset of a committed column is its block's. -/
-theorem refOffset_pyCol (prog : LeanIsaProgram) (s : Sizes) (c : Col) (h : ¬ IsVirtual c) :
-    refOffset prog s (refCol c) = (blocks prog s).offset (blockOf c h) := by
+/-- The verifier's offset of a block is the instance's offset of its place in the stacking
+order. -/
+theorem refOffset_block (prog : LeanIsaProgram) (s : Sizes) (d : BlockId)
+    (hd : d ∈ committedBlocks) (b : Fin (blocks prog s).n)
+    (hb : (stackOrder prog s)[b.val]'b.isLt = d) :
+    refOffset prog s (refBlock d) = (blocks prog s).offset b := by
   unfold refOffset
-  simp only [length_pyKappas, blockCols_eq, blockSizes_eq]
-  rw [idxOf_blockCols c (mem_committedColumns h), stackOffsets_getD]
+  rw [stackedBlocks_eq, blockSizes_eq, idxOf_refBlocks d hd, stackOffsets_getD prog s d b hb]
+
+/-- The pieces `piecesOf` gives a global column `column` below `217`, at the verifier's
+column log-sizes (the body of `pieces` in `stack`, `layout.rs`). -/
+def refColumnPieces (prog : LeanIsaProgram) (s : Sizes) (column : ℕ) : List Piece :=
+  let carried : Option (ℕ × ℕ) :=
+    match keccakSlot column, flockSlot column with
+    | some slot, _ => some (qkeccak, slot)
+    | none, some slot => some (qflock, slot)
+    | none, none => if column ∈ stackedBlocks 217 then some (column, 0) else none
+  match carried with
+  | none => []
+  | some (carrier, slot) =>
+    let kappa := (refKappas prog s).getD column 0
+    let first : Piece :=
+      { placement := { variableCount := kappa, index := refOffset prog s carrier + slot * 2 ^ kappa },
+        base := 0 }
+    match secondPiece carrier 217, secondPiece column 217 with
+    | some block, some own =>
+      let kappaSecond := (refKappas prog s).getD own 0
+      let second : Piece :=
+        { placement :=
+            { variableCount := kappaSecond,
+              index := refOffset prog s block + slot * 2 ^ kappaSecond },
+          base := 2 ^ (refBlake3 s).1 }
+      [first, second]
+    | _, _ => [first]
+
+/-- `piecesOf`, unfolded at the verifier's column log-sizes: `217` columns. -/
+theorem piecesOf_pyKappas (prog : LeanIsaProgram) (s : Sizes) :
+    piecesOf (refKappas prog s) (refBlake3 s).1 =
+      ((List.range 217).map (refColumnPieces prog s),
+        max Whir.minLogStack
+          (stackOffsets ((stackedBlocks 217).map ((refKappas prog s).getD · 0))).2) := by
+  have hc : (refKappas prog s).length - 1 - blake3Columns.length = 217 := by
+    rw [length_pyKappas, show blake3Columns.length = 58 by decide +kernel]
+  unfold piecesOf
+  rw [hc]
+  rfl
 
 /-- **The stacked size is the instance's `μ`.** -/
 theorem stackLog_verifierLayout (prog : LeanIsaProgram) (s : Sizes) :
     (verifierLayout prog s).stackLog = leanIsaμ prog s := by
-  show (placementsOf (refKappas prog s)).2 = _
-  rw [placementsOf_pyKappas]
-  simp only [length_pyKappas, blockCols_eq, blockSizes_eq]
+  show (piecesOf (refKappas prog s) (refBlake3 s).1).2 = _
+  rw [piecesOf_pyKappas]
+  simp only [stackedBlocks_eq, blockSizes_eq]
   rw [stackOffsets_snd, max_comm]
   rfl
 
-/-- The verifier's placement of a global column. -/
-theorem placements_getD (prog : LeanIsaProgram) (s : Sizes) (c : Col) :
-    (verifierLayout prog s).placements.getD (refCol c) none =
-      match keccakSlot (refCol c), flockSlot (refCol c) with
-      | some slot, _ =>
-        some { variableCount := kappa prog s c, index := refOffset prog s qkeccak + slot * 2 ^ kappa prog s c }
-      | none, some slot =>
-        some { variableCount := kappa prog s c, index := refOffset prog s qflock + slot * 2 ^ kappa prog s c }
-      | none, none =>
-        if refCol c ∈ keccakOutputColumns then none
-        else some { variableCount := kappa prog s c, index := refOffset prog s (refCol c) } := by
-  show (placementsOf (refKappas prog s)).1.getD (refCol c) none = _
-  have hlt : refCol c < (refKappas prog s).zipIdx.length := by
-    rw [List.length_zipIdx, length_pyKappas]; exact refCol_lt c
-  rw [placementsOf_pyKappas, List.getD_eq_getElem _ _ (by rw [List.length_map]; exact hlt),
-    List.getElem_map, List.getElem_zipIdx]
-  have hk := getD_pyKappas prog s c
-  rw [List.getD_eq_getElem _ _ (by simpa using hlt)] at hk
-  simp only [zero_add, hk]
+/-- The verifier's pieces of a global column. -/
+theorem pieces_getD (prog : LeanIsaProgram) (s : Sizes) (c : Col) :
+    (verifierLayout prog s).pieces.getD (refCol c) [] = refColumnPieces prog s (refCol c) := by
+  show (piecesOf (refKappas prog s) (refBlake3 s).1).1.getD (refCol c) [] = _
+  rw [piecesOf_pyKappas, List.getD_eq_getElem?_getD, List.getElem?_map,
+    List.getElem?_range (refCol_lt c)]
+  rfl
 
-/-- **A committed column's placement**: its log-size, at its block's offset. -/
-theorem placement_committed (prog : LeanIsaProgram) (s : Sizes) (c : Col) (h : ¬ IsVirtual c) :
-    (verifierLayout prog s).placement (refCol c) =
-      { variableCount := kappa prog s c, index := (blocks prog s).offset (blockOf c h) } := by
-  have hno : ¬ IsOut c := fun ho ↦ h ho.isVirtual
+/-- **A committed column in one piece**: its log-size, at its block's offset, from row `0`. -/
+theorem pieces_committed (prog : LeanIsaProgram) (s : Sizes) (c : Col) (h : ¬ IsVirtual c)
+    (h2 : ¬ HasSecond c) :
+    (verifierLayout prog s).pieces.getD (refCol c) [] =
+      [⟨⟨kappa prog s c, (blocks prog s).offset (blockOf c h)⟩, 0⟩] := by
   have hns : ¬ (IsKVirtual c ∧ ¬ IsOut c) := fun h' ↦ h (.inl h'.1)
   have hnl : ¬ IsLimb c := fun h' ↦ h (.inr h')
-  unfold Verifier.Layout.placement
-  rw [placements_getD, keccakSlot_pyCol, ite_eq_right hns, flockSlot_pyCol, ite_eq_right hnl]
-  simp only [(mem_keccakOutputColumns_pyCol c).not.mpr hno, ↓reduceIte, Option.getD_some]
-  rw [refOffset_pyCol prog s c h]
+  have hmem : refCol c ∈ stackedBlocks 217 := by
+    rw [stackedBlocks_eq]
+    exact List.mem_map_of_mem (f := refBlock) (inl_committed h)
+  have ho : refOffset prog s (refCol c) = (blocks prog s).offset (blockOf c h) :=
+    refOffset_block prog s (.inl c) (inl_committed h) _ (stackOrder_blockOf prog s c h)
+  rw [pieces_getD]
+  unfold refColumnPieces
+  rw [keccakSlot_pyCol, ite_eq_right hns, flockSlot_pyCol, ite_eq_right hnl]
+  simp only [hmem, ↓reduceIte, secondPiece_pyCol, h2, getD_pyKappas,
+    blockSize_inl_of_not prog s c h2, ho, zero_mul, add_zero]
 
-/-- **An output lane has no placement**: the instance commits none. -/
-theorem placements_outLane (prog : LeanIsaProgram) (s : Sizes) (c : Col) (h : IsOut c) :
-    (verifierLayout prog s).placements.getD (refCol c) none = none := by
+/-- **A `BLAKE3` column that is no value limb is in two pieces**: rows below `2 ^ piece1` at its
+first block, the rest at its second block, from row `2 ^ piece1`. -/
+theorem pieces_blake3 (prog : LeanIsaProgram) (s : Sizes) (c : Col) (h : ¬ IsVirtual c)
+    (hb : c.1 = opIdx 6) :
+    (verifierLayout prog s).pieces.getD (refCol c) [] =
+      [⟨⟨s.piece1, (blocks prog s).offset (blockOf c h)⟩, 0⟩,
+       ⟨⟨s.piece2, (blocks prog s).offset (blockOf2 c h (.inr hb))⟩, 2 ^ s.piece1⟩] := by
+  have hns : ¬ (IsKVirtual c ∧ ¬ IsOut c) := fun h' ↦ h (.inl h'.1)
+  have hnl : ¬ IsLimb c := fun h' ↦ h (.inr h')
+  have hmem : refCol c ∈ stackedBlocks 217 := by
+    rw [stackedBlocks_eq]
+    exact List.mem_map_of_mem (f := refBlock) (inl_committed h)
+  have ho : refOffset prog s (refCol c) = (blocks prog s).offset (blockOf c h) :=
+    refOffset_block prog s (.inl c) (inl_committed h) _ (stackOrder_blockOf prog s c h)
+  have ho2 : refOffset prog s (refBlock (.inr c)) =
+      (blocks prog s).offset (blockOf2 c h (.inr hb)) :=
+    refOffset_block prog s (.inr c) (inr_committed h (.inr hb)) _
+      (stackOrder_blockOf2 prog s c h (.inr hb))
+  have hf : c ≠ flockCol := fun e ↦ by
+    have := congrArg (fun c : Col ↦ c.1.val) e
+    simp [hb, opIdx, flockCol] at this
+  have hk1 : blockSize prog s (.inl c) = s.piece1 := by simp only [blockSize, hf, hb, ↓reduceIte]
+  have hk2 := getD_pyKappas_block prog s (.inr c) (inr_committed h (.inr hb))
+  simp only [blockSize, hf, ↓reduceIte] at hk2
+  rw [pieces_getD]
+  unfold refColumnPieces
+  rw [keccakSlot_pyCol, ite_eq_right hns, flockSlot_pyCol, ite_eq_right hnl]
+  simp only [hmem, ↓reduceIte, secondPiece_pyCol, (Or.inr hb : HasSecond c), getD_pyKappas, hk1,
+    hk2, ho, ho2, zero_mul, add_zero]
+  rfl
+
+/-- **A column riding `QKECCAK`** (an input lane or a spare column) is one piece: `τ_KECCAK`
+variables at its slot `k = qSlot c` of `QKECCAK`, the cells `offset + k · 2 ^ τ_KECCAK + x`. -/
+theorem pieces_slot (prog : LeanIsaProgram) (s : Sizes) (c : Col) (h : IsKVirtual c ∧ ¬ IsOut c) :
+    (verifierLayout prog s).pieces.getD (refCol c) [] =
+      [⟨⟨s.τ 5, (blocks prog s).offset (keccakBlock prog s) + (qSlot c).val * 2 ^ s.τ 5⟩, 0⟩] := by
+  have h2 : ¬ HasSecond c := by
+    have h9 := h.1.1
+    rintro (e | e)
+    · rw [e] at h9; exact absurd h9 (by decide)
+    · rw [e] at h9; exact absurd h9 (by decide)
+  have hk : kappa prog s c = s.τ 5 := kappa_of_isKVirtual prog s h.1
+  have ho : refOffset prog s qkeccak = (blocks prog s).offset (keccakBlock prog s) := by
+    rw [← refCol_keccakCol]
+    exact refOffset_block prog s (.inl keccakCol) (inl_committed not_isVirtual_keccakCol) _
+      (stackOrder_blockOf prog s keccakCol not_isVirtual_keccakCol)
+  have hq : secondPiece qkeccak 217 = none := by decide +kernel
+  rw [pieces_getD]
+  unfold refColumnPieces
+  rw [keccakSlot_pyCol, ite_eq_left h]
+  simp only [hq, getD_pyKappas, blockSize_inl_of_not prog s c h2, hk, ho]
+
+/-- **A `BLAKE3` value limb is in two pieces** (research build): its word `k = fSlot c` of
+`QFLOCK`'s two pieces, `piece1` variables at the cells `offset₁ + k · 2 ^ piece1 + x` and, from
+row `2 ^ piece1`, `piece2` variables at `offset₂ + k · 2 ^ piece2 + x`. -/
+theorem pieces_limb (prog : LeanIsaProgram) (s : Sizes) (c : Col) (h : IsLimb c) :
+    (verifierLayout prog s).pieces.getD (refCol c) [] =
+      [⟨⟨s.piece1, (blocks prog s).offset (flockBlock1 prog s) + (fSlot c).val * 2 ^ s.piece1⟩, 0⟩,
+       ⟨⟨s.piece2, (blocks prog s).offset (flockBlock2 prog s) + (fSlot c).val * 2 ^ s.piece2⟩,
+         2 ^ s.piece1⟩] := by
+  have hns : ¬ (IsKVirtual c ∧ ¬ IsOut c) := fun h' ↦ h.not_isKVirtual h'.1
+  have hb : c.1 = opIdx 6 := h.1
+  have hf : c ≠ flockCol := fun e ↦ by
+    have := congrArg (fun c : Col ↦ c.1.val) e
+    simp [hb, opIdx, flockCol] at this
+  have hk1 : blockSize prog s (.inl c) = s.piece1 := by simp only [blockSize, hf, hb, ↓reduceIte]
+  obtain ⟨e, hlt⟩ := refCol_blake3 c hb
+  have hk2 : (refKappas prog s).getD (refBlock (.inr c)) 0 = s.piece2 := by
+    simp only [refBlock, hf, ↓reduceIte, e, Nat.add_sub_cancel_left]
+    exact getD_pyKappas_second prog s _ hlt
+  have ho1 : refOffset prog s qflock = (blocks prog s).offset (flockBlock1 prog s) := by
+    rw [← refCol_flockCol]
+    exact refOffset_block prog s (.inl flockCol) (inl_committed not_isVirtual_flockCol) _
+      (stackOrder_blockOf prog s flockCol not_isVirtual_flockCol)
+  have ho2 : refOffset prog s 217 = (blocks prog s).offset (flockBlock2 prog s) :=
+    refOffset_block prog s (.inr flockCol) (inr_committed not_isVirtual_flockCol (.inl rfl)) _
+      (stackOrder_blockOf2 prog s flockCol not_isVirtual_flockCol (.inl rfl))
+  have hq : secondPiece qflock 217 = some 217 := by decide +kernel
+  rw [pieces_getD]
+  unfold refColumnPieces
+  rw [keccakSlot_pyCol, ite_eq_right hns, flockSlot_pyCol, ite_eq_left h]
+  simp only [hq, secondPiece_pyCol, (Or.inr hb : HasSecond c), ↓reduceIte, getD_pyKappas, hk1,
+    hk2, ho1, ho2]
+  rfl
+
+/-- **An output lane has no piece**: the instance commits none. -/
+theorem pieces_outLane (prog : LeanIsaProgram) (s : Sizes) (c : Col) (h : IsOut c) :
+    (verifierLayout prog s).pieces.getD (refCol c) [] = [] := by
   have hns : ¬ (IsKVirtual c ∧ ¬ IsOut c) := fun h' ↦ h'.2 h
   have hnl : ¬ IsLimb c := fun h' ↦ IsLimb.not_isOut h' h
-  rw [placements_getD, keccakSlot_pyCol, ite_eq_right hns, flockSlot_pyCol, ite_eq_right hnl]
-  simp only [(mem_keccakOutputColumns_pyCol c).mpr h, ↓reduceIte]
+  have hmem : refCol c ∉ stackedBlocks 217 := by
+    rw [stackedBlocks_eq]
+    intro hm
+    obtain ⟨d, hd, e⟩ := List.mem_map.mp hm
+    have hdecide : ∀ c : Col, IsOut c → ∀ d ∈ committedBlocks, refBlock d ≠ refCol c := by
+      decide +kernel
+    exact hdecide c h d hd e
+  rw [pieces_getD]
+  unfold refColumnPieces
+  rw [keccakSlot_pyCol, ite_eq_right hns, flockSlot_pyCol, ite_eq_right hnl]
+  simp only [hmem, ↓reduceIte]
 
-/-- **The placement of a column with a slot**: an input lane or a column riding a spare slot
-has `τ_KECCAK` variables at its slot `k = qSlot c` of `QKECCAK`, the cells
-`offset + k · 2 ^ τ_KECCAK + x`. -/
-theorem placement_slot (prog : LeanIsaProgram) (s : Sizes) (c : Col)
-    (h : IsKVirtual c ∧ ¬ IsOut c) :
-    (verifierLayout prog s).placement (refCol c) =
-      { variableCount := s.τ 5,
-        index := (blocks prog s).offset (keccakBlock prog s) + (qSlot c).val * 2 ^ s.τ 5 } := by
-  have hk : kappa prog s c = s.τ 5 := kappa_of_isKVirtual prog s h.1
-  unfold Verifier.Layout.placement
-  rw [placements_getD, keccakSlot_pyCol, ite_eq_left h]
-  simp only [Option.getD_some]
-  rw [← refCol_keccakCol, refOffset_pyCol prog s keccakCol not_isVirtual_keccakCol, hk]
-  rfl
-
-/-- **The placement of a `BLAKE3` value limb** (research build): `τ_BLAKE3` variables at its word
-`k = fSlot c` of `QFLOCK`, the cells `offset + k · 2 ^ τ_BLAKE3 + x`. -/
-theorem placement_limb (prog : LeanIsaProgram) (s : Sizes) (c : Col) (h : IsLimb c) :
-    (verifierLayout prog s).placement (refCol c) =
-      { variableCount := s.τ 6,
-        index := (blocks prog s).offset (flockBlock prog s) + (fSlot c).val * 2 ^ s.τ 6 } := by
-  have hk : kappa prog s c = s.τ 6 := kappa_of_isLimb prog s h
-  have hns : ¬ (IsKVirtual c ∧ ¬ IsOut c) := fun h' ↦ h.not_isKVirtual h'.1
-  unfold Verifier.Layout.placement
-  rw [placements_getD, keccakSlot_pyCol, ite_eq_right hns, flockSlot_pyCol, ite_eq_left h]
-  simp only [Option.getD_some]
-  rw [← refCol_flockCol, refOffset_pyCol prog s flockCol not_isVirtual_flockCol, hk]
-  rfl
-
-/-! ## Placed points are lifted points -/
-
-/-- A union of layouts lifts a left column through the left layout. -/
-theorem piecewise_extend_inl {μ : ℕ} {ι₁ ι₂ : Type} {κ₁ : ι₁ → ℕ} {κ₂ : ι₂ → ℕ}
-    (L₁ : LeanVM.Protocol.Layout μ ι₁ κ₁) (L₂ : LeanVM.Protocol.Layout μ ι₂ κ₂)
-    (r : ι₁ ⊕ ι₂) (b : ι₁) (hr : r = .inl b) (v : Vector E (Sum.elim κ₁ κ₂ r)) :
-    (L₁.piecewise L₂).extend r v = L₁.extend b (Vector.cast (by subst hr; rfl) v) := by
-  subst hr; rfl
-
-/-- A union of layouts lifts a right column through the right layout. -/
-theorem piecewise_extend_inr {μ : ℕ} {ι₁ ι₂ : Type} {κ₁ : ι₁ → ℕ} {κ₂ : ι₂ → ℕ}
-    (L₁ : LeanVM.Protocol.Layout μ ι₁ κ₁) (L₂ : LeanVM.Protocol.Layout μ ι₂ κ₂)
-    (r : ι₁ ⊕ ι₂) (b : ι₂) (hr : r = .inr b) (v : Vector E (Sum.elim κ₁ κ₂ r)) :
-    (L₁.piecewise L₂).extend r v = L₂.extend b (Vector.cast (by subst hr; rfl) v) := by
-  subst hr; rfl
+/-! ## Column claims on the stack -/
 
 /-- `boolVec` as a list is the cube point. -/
 theorem toList_boolVec {m : ℕ} (x : Fin (2 ^ m)) :
     (boolVec x : Vector E m).toList = boolPoint m x := (boolPoint_eq_toList_boolVec x).symm
 
-/-- The instance lifts a point of a committed column to the point followed by the bits of its
+/-- `eq_eval` is symmetric. -/
+private theorem eqEval_comm' (a b : List E) : eqEval a b = eqEval b a := by
+  rw [eqEval_eq_list_prod, eqEval_eq_list_prod, List.zipWith_comm]
+  have hf : (fun x y : E ↦ 1 + y + x) = fun x y ↦ 1 + x + y := by
+    funext x y; ring
+  rw [hf]
+
+/-- `sumE` is the sum. -/
+private theorem sumE_eq_sum' (l : List E) : sumE l = l.sum := by
+  suffices h : ∀ a : E, l.foldl (· + ·) a = a + l.sum by rw [sumE, h, zero_add]
+  induction l with
+  | nil => simp
+  | cons b l ih => intro a; rw [List.foldl_cons, ih, List.sum_cons, add_assoc]
+
+/-- **A sum of weighted equality claims on the stack**: the claim
+`(Σ_t a_t · eq_eval(z_t, ·), v)` holds of `q` exactly when `Σ_t a_t · q̃(z_t) = v`. -/
+theorem stackClaim_holds_sum_iff {μ : ℕ} (L : List (E × Vector E μ)) (v : E) (q : Column μ) :
+    StackClaim.Holds μ (fun x ↦ sumE (((L.map fun t ↦ (t.1, t.2.toList))).map
+        fun term ↦ term.1 * eqEval term.2 x), v) q ↔
+      (L.map fun t ↦ t.1 * eval₂Mle q.values (algebraMap K E) t.2).sum = v := by
+  have hone : ∀ z : Vector E μ, ∑ x : Fin (2 ^ μ), eqEval z.toList (boolPoint μ x) *
+      ofK (q.values.getD x 0) = eval₂Mle q.values (algebraMap K E) z :=
+    fun z ↦ (stackClaim_holds_eqEval_iff z _ q).mpr rfl
+  unfold StackClaim.Holds
+  refine Eq.congr_left ?_
+  simp only [List.map_map, Function.comp_def, sumE_eq_sum']
+  induction L with
+  | nil => simp
+  | cons t L ih =>
+    simp only [List.map_cons, List.sum_cons, add_mul, Finset.sum_add_distrib, ih, mul_assoc,
+      ← Finset.mul_sum, hone]
+
+/-- The low point of a sub-cube, as a list: the point's first `low` coordinates. -/
+theorem toList_lowPoint {k : ℕ} (p : SubCube k) (z : Vector E k) :
+    (p.lowPoint z).toList = z.toList.take p.low := by
+  obtain ⟨low, high, rfl, fixed⟩ := p
+  apply List.ext_getElem (by simp)
+  intro i h1 h2
+  simp [SubCube.lowPoint, lowVec]
+
+/-- **A piece's weight is the verifier's `Piece.above`**: the equality weight of the point's
+coordinates from `low` on against the bits of `base >> low`, the piece's fixed bits. -/
+theorem above_eq_weight {k : ℕ} (p : SubCube k) (z : Vector E k) (v idx base : ℕ)
+    (hv : v = p.low) (hb : base / 2 ^ p.low = p.fixed.val) :
+    (⟨⟨v, idx⟩, base⟩ : Piece).above z.toList = p.weight z := by
+  subst hv
+  obtain ⟨low, high, rfl, fixed⟩ := p
+  simp only at hb
+  simp only [Piece.above, SubCube.weight, Vector.cast_rfl, selectorPoint_eq_boolPoint,
+    Vector.length_toList, Nat.add_sub_cancel_left, Nat.shiftRight_eq_div_pow, hb]
+  have hd : z.toList.drop low = (highVec z).toList := by
+    apply List.ext_getElem (by simp)
+    intro i h1 h2
+    simp [highVec]
+  rw [eqEval_comm', hd, eqEval_boolPoint]
+
+/-- The lift of a piece of a block's column: the point, then the bits of the block's
+selector. -/
+theorem lift_block_toList {μ : ℕ} (B : Blocks) (hμ : B.total ≤ 2 ^ μ) (b : Fin B.n) {k : ℕ}
+    (cube : SubCube k) (h : B.size b = cube.low) (w : Vector E cube.low) :
+    ((LPiece.ofLayout (B.layout hμ) b cube h).lift w).toList =
+      w.toList ++ boolPoint (μ - B.size b) (B.offset b / 2 ^ B.size b) := by
+  simp only [LPiece.ofLayout, Layout.comap, Blocks.layout, Blocks.extendPoint,
+    Vector.toList_cast, Vector.toList_append, toList_boolVec, Blocks.selector_val]
+
+/-- The lift of a piece of a slice's column: the point, the slot's bits, then the bits of the
 block's selector. -/
-theorem extend_committed (prog : LeanIsaProgram) (s : Sizes) (c : Col)
-    (h : ¬ IsVirtual c) (z : Vector E (kappa prog s c)) :
-    ((LeanIsa.layout prog s).extend c z).toList =
-      z.toList ++ boolPoint (leanIsaμ prog s - kappa prog s c)
-        ((blocks prog s).offset (blockOf c h) / 2 ^ kappa prog s c) := by
-  have e : (LeanIsa.layout prog s).extend c z =
-      (((blocks prog s).layout (blocks_fits prog s)).piecewise
-        (((blocks prog s).sliceLayout (blocks_fits prog s) (keccakBlock prog s) 6
-          (fun l : Fin 64 ↦ (⟨l, by omega⟩ : Fin (2 ^ 6)))
-          (κ := fun _ ↦ s.τ 5) fun _ ↦ size_keccakBlock prog s).piecewise
-        ((blocks prog s).sliceLayout (blocks_fits prog s) (flockBlock prog s) 8
-          (fun l : Fin 256 ↦ (⟨l, by omega⟩ : Fin (2 ^ 8)))
-          (κ := fun _ ↦ s.τ 6) fun _ ↦ size_flockBlock prog s))).extend (route prog s c)
-        (Vector.cast (route_kappa prog s c).symm z) := rfl
-  have hk : ¬ IsKVirtual c := fun h' ↦ h (.inl h')
-  have hl : ¬ IsLimb c := fun h' ↦ h (.inr h')
-  have hr : route prog s c = .inl (blockOf c h) := by simp [route, hk, hl]
-  rw [e, piecewise_extend_inl _ _ _ _ hr]
-  simp only [Blocks.layout, Blocks.extendPoint, Vector.toList_cast, Vector.toList_append,
-    toList_boolVec, Blocks.selector_val, size_blockOf]
+theorem lift_slice_toList {μ : ℕ} (B : Blocks) (hμ : B.total ≤ 2 ^ μ) (b : Fin B.n) (m : ℕ)
+    {ι : Type} {κ : ι → ℕ} (slot : ι → Fin (2 ^ m)) (hs : ∀ c, B.size b = κ c + m) (c : ι)
+    {k : ℕ} (cube : SubCube k) (h : κ c = cube.low) (w : Vector E cube.low) :
+    ((LPiece.ofLayout (B.sliceLayout hμ b m slot hs) c cube h).lift w).toList =
+      w.toList ++ boolPoint m (slot c) ++ boolPoint (μ - B.size b) (B.offset b / 2 ^ B.size b) := by
+  simp only [LPiece.ofLayout, Layout.comap, Blocks.sliceLayout, Blocks.extendPoint,
+    Vector.toList_cast, Vector.toList_append, toList_boolVec, Blocks.selector_val,
+    List.append_assoc]
 
-/-- The instance lifts a point of a column riding `QKECCAK` to the point, its slot's bits, and the
-bits of `QKECCAK`'s selector. -/
-theorem extend_virtual (prog : LeanIsaProgram) (s : Sizes) (c : Col)
-    (h : IsKVirtual c) (z : Vector E (kappa prog s c)) :
-    ((LeanIsa.layout prog s).extend c z).toList =
-      z.toList ++ boolPoint 6 (qSlot c).val ++
-        boolPoint (leanIsaμ prog s - (s.τ 5 + 6))
-          ((blocks prog s).offset (keccakBlock prog s) / 2 ^ (s.τ 5 + 6)) := by
-  have e : (LeanIsa.layout prog s).extend c z =
-      (((blocks prog s).layout (blocks_fits prog s)).piecewise
-        (((blocks prog s).sliceLayout (blocks_fits prog s) (keccakBlock prog s) 6
-          (fun l : Fin 64 ↦ (⟨l, by omega⟩ : Fin (2 ^ 6)))
-          (κ := fun _ ↦ s.τ 5) fun _ ↦ size_keccakBlock prog s).piecewise
-        ((blocks prog s).sliceLayout (blocks_fits prog s) (flockBlock prog s) 8
-          (fun l : Fin 256 ↦ (⟨l, by omega⟩ : Fin (2 ^ 8)))
-          (κ := fun _ ↦ s.τ 6) fun _ ↦ size_flockBlock prog s))).extend (route prog s c)
-        (Vector.cast (route_kappa prog s c).symm z) := rfl
-  have hr : route prog s c = .inr (.inl (qSlot c)) := by simp [route, h]
-  rw [e, piecewise_extend_inr _ _ _ _ hr, piecewise_extend_inl _ _ _ _ rfl]
-  simp only [Blocks.sliceLayout, Blocks.extendPoint, Vector.toList_cast, Vector.toList_append,
-    toList_boolVec, Blocks.selector_val, size_keccakBlock, List.append_assoc]
+/-- A placed slice point: `stackPoint_slice` at a block of the stack. -/
+private theorem stackPoint_block_slice (prog : LeanIsaProgram) (s : Sizes)
+    (b : Fin (blocks prog s).n) (v m slot : ℕ) (hsz : (blocks prog s).size b = v + m)
+    (hslot : slot < 2 ^ m) (y : List E) :
+    ({ variableCount := v, index := (blocks prog s).offset b + slot * 2 ^ v } : Placement).stackPoint
+        y (leanIsaμ prog s) =
+      y ++ boolPoint m slot ++ boolPoint (leanIsaμ prog s - (blocks prog s).size b)
+        ((blocks prog s).offset b / 2 ^ (blocks prog s).size b) := by
+  have hle := Blocks.size_le _ (blocks_fits prog s) b
+  have hdvd := Blocks.pow_size_dvd_offset _ b
+  rw [hsz] at hle hdvd ⊢
+  exact stackPoint_slice _ _ _ _ _ hle hdvd hslot y
 
-/-- The instance lifts a point of a `BLAKE3` value limb to the point, its word's bits, and the bits
-of `QFLOCK`'s selector (research build). -/
-theorem extend_limb (prog : LeanIsaProgram) (s : Sizes) (c : Col)
-    (h : IsLimb c) (z : Vector E (kappa prog s c)) :
-    ((LeanIsa.layout prog s).extend c z).toList =
-      z.toList ++ boolPoint 8 (fSlot c).val ++
-        boolPoint (leanIsaμ prog s - (s.τ 6 + 8))
-          ((blocks prog s).offset (flockBlock prog s) / 2 ^ (s.τ 6 + 8)) := by
-  have e : (LeanIsa.layout prog s).extend c z =
-      (((blocks prog s).layout (blocks_fits prog s)).piecewise
-        (((blocks prog s).sliceLayout (blocks_fits prog s) (keccakBlock prog s) 6
-          (fun l : Fin 64 ↦ (⟨l, by omega⟩ : Fin (2 ^ 6)))
-          (κ := fun _ ↦ s.τ 5) fun _ ↦ size_keccakBlock prog s).piecewise
-        ((blocks prog s).sliceLayout (blocks_fits prog s) (flockBlock prog s) 8
-          (fun l : Fin 256 ↦ (⟨l, by omega⟩ : Fin (2 ^ 8)))
-          (κ := fun _ ↦ s.τ 6) fun _ ↦ size_flockBlock prog s))).extend (route prog s c)
-        (Vector.cast (route_kappa prog s c).symm z) := rfl
-  have hr : route prog s c = .inr (.inr (fSlot c)) := by simp [route, h, h.not_isKVirtual]
-  rw [e, piecewise_extend_inr _ _ _ _ hr, piecewise_extend_inr _ _ _ _ rfl]
-  simp only [Blocks.sliceLayout, Blocks.extendPoint, Vector.toList_cast, Vector.toList_append,
-    toList_boolVec, Blocks.selector_val, size_flockBlock, List.append_assoc]
-
-/-- **A placed point is the instance's lifted point**: for a column that is not an output lane,
-the verifier's layout places a point of column `refCol c` where the instance's layout lifts it. -/
-theorem stackPoint_eq_extend (prog : LeanIsaProgram) (s : Sizes) (c : Col) (hc : ¬ IsOut c)
-    (z : Vector E (kappa prog s c)) :
-    ((verifierLayout prog s).placement (refCol c)).stackPoint z.toList
-        (verifierLayout prog s).stackLog =
-      ((LeanIsa.layout prog s).extend c z).toList := by
-  rw [stackLog_verifierLayout]
-  by_cases h : IsKVirtual c
-  · have hsz := Blocks.size_le _ (blocks_fits prog s) (keccakBlock prog s)
-    have hdvd := Blocks.pow_size_dvd_offset _ (keccakBlock prog s)
-    rw [size_keccakBlock] at hsz hdvd
-    rw [placement_slot prog s c ⟨h, hc⟩, extend_virtual prog s c h,
-      stackPoint_slice _ _ _ _ _ (by unfold leanIsaμ at hsz ⊢; omega) hdvd
-        (by have := (qSlot c).isLt; omega)]
+/-- **The verifier's terms of a column claim are the instance's pieces'**: for a column that is
+neither an output lane nor `QFLOCK`, each piece's `above` is the instance piece's weight and its
+placed point the instance piece's lift. -/
+theorem pieceTerms (prog : LeanIsaProgram) (s : Sizes) (c : Col) (hc : ¬ IsOut c)
+    (hf : c ≠ flockCol) (z : Vector E (kappa prog s c)) :
+    ((verifierLayout prog s).pieces.getD (refCol c) []).map (fun piece : Piece ↦
+        (piece.above z.toList,
+          piece.placement.stackPoint (z.toList.take piece.placement.variableCount)
+            (leanIsaμ prog s))) =
+      ((LeanIsa.layout prog s).pieces c).map fun p ↦
+        (p.cube.weight z, (p.lift (p.cube.lowPoint z)).toList) := by
+  show _ = (colPieces prog s c).map _
+  by_cases hk : IsKVirtual c
+  · have ht := kappa_of_isKVirtual prog s hk
+    rw [pieces_slot prog s c ⟨hk, hc⟩, colPieces_kvirtual prog s c hk]
+    simp only [List.map_cons, List.map_nil, List.cons.injEq, Prod.mk.injEq, and_true]
+    refine ⟨above_eq_weight _ z _ _ _ ht.symm (by simp [LPiece.ofLayout, SubCube.whole]), ?_⟩
+    refine Eq.trans ?_ (lift_slice_toList (μ := leanIsaμ prog s) (blocks prog s)
+      (blocks_fits prog s) _ _ _ _ _ _ _ _).symm
+    have e : List.take (s.τ 5) z.toList = List.take (kappa prog s c) z.toList :=
+      congrArg (fun n ↦ List.take n z.toList) ht.symm
+    erw [toList_lowPoint]
+    rw [stackPoint_block_slice prog s _ _ 6 _
+      (size_keccakBlock prog s) (by have := (qSlot c).isLt; omega), e]
+    rfl
   by_cases hl : IsLimb c
-  · have hsz := Blocks.size_le _ (blocks_fits prog s) (flockBlock prog s)
-    have hdvd := Blocks.pow_size_dvd_offset _ (flockBlock prog s)
-    rw [size_flockBlock] at hsz hdvd
-    rw [placement_limb prog s c hl, extend_limb prog s c hl,
-      stackPoint_slice _ _ _ _ _ (by unfold leanIsaμ at hsz ⊢; omega) hdvd
-        (by have := (fSlot c).isLt; omega)]
-  · have hv : ¬ IsVirtual c := by rintro (h' | h') <;> contradiction
-    rw [placement_committed prog s c hv, extend_committed prog s c hv, stackPoint_aligned]
+  · rw [pieces_limb prog s c hl, colPieces_limb prog s c hl]
+    simp only [List.map_cons, List.map_nil, List.cons.injEq, Prod.mk.injEq, and_true]
+    refine ⟨⟨above_eq_weight _ z _ _ _ rfl (by simp [LPiece.ofLayout, firstCube, SubCube.window]),
+      ?_⟩, above_eq_weight _ z _ _ _ rfl rfl, ?_⟩
+    · refine Eq.trans ?_ (lift_slice_toList (μ := leanIsaμ prog s) (blocks prog s)
+        (blocks_fits prog s) _ _ _ _ _ _ _ _).symm
+      erw [toList_lowPoint]
+      rw [stackPoint_block_slice prog s _ _ 8 _
+        (size_flockBlock1 prog s) (by have := (fSlot c).isLt; omega)]
+      rfl
+    · refine Eq.trans ?_ (lift_slice_toList (μ := leanIsaμ prog s) (blocks prog s)
+        (blocks_fits prog s) _ _ _ _ _ _ _ _).symm
+      erw [toList_lowPoint]
+      rw [stackPoint_block_slice prog s _ _ 8 _
+        (size_flockBlock2 prog s) (by have := (fSlot c).isLt; omega)]
+      rfl
+  have hv : ¬ IsVirtual c := by rintro (h' | h') <;> contradiction
+  by_cases hb : c.1 = opIdx 6
+  · rw [pieces_blake3 prog s c hv hb, colPieces_blake3 prog s c hv hb]
+    simp only [List.map_cons, List.map_nil, List.cons.injEq, Prod.mk.injEq, and_true]
+    refine ⟨⟨above_eq_weight _ z _ _ _ rfl (by simp [LPiece.ofLayout, firstCube, SubCube.window]),
+      ?_⟩, above_eq_weight _ z _ _ _ rfl rfl, ?_⟩
+    · refine Eq.trans ?_ (lift_block_toList (μ := leanIsaμ prog s) (blocks prog s)
+        (blocks_fits prog s) _ _ _ _).symm
+      erw [toList_lowPoint]
+      rw [stackPoint_aligned, size_blockOf_blake3 prog s c hv hb]
+      rfl
+    · refine Eq.trans ?_ (lift_block_toList (μ := leanIsaμ prog s) (blocks prog s)
+        (blocks_fits prog s) _ _ _ _).symm
+      erw [toList_lowPoint]
+      rw [stackPoint_aligned, size_blockOf2_blake3 prog s c hv hb]
+      rfl
+  · have h2 : ¬ HasSecond c := by rintro (e | e) <;> contradiction
+    rw [pieces_committed prog s c hv h2, colPieces_committed prog s c hv h2]
+    simp only [List.map_cons, List.map_nil, List.cons.injEq, Prod.mk.injEq, and_true]
+    refine ⟨above_eq_weight _ z _ _ _ rfl (by simp [LPiece.ofLayout, SubCube.whole]), ?_⟩
+    refine Eq.trans ?_ (lift_block_toList (μ := leanIsaμ prog s) (blocks prog s)
+      (blocks_fits prog s) _ _ _ _).symm
+    erw [toList_lowPoint]
+    rw [stackPoint_aligned, size_blockOf prog s c hv h2]
+    rfl
 
-/-- **A verifier column claim means the instance's column claim**: for a column that is not an
-output lane, the claim on global column `refCol c` at `z` with value `v`, placed on the stack by
-the verifier's layout, holds of a stack exactly when the instance's claim on `c` at `z` with value
-`v` holds of it. -/
+/-- **A verifier column claim means the instance's column claim**: for a column that is neither
+an output lane nor `QFLOCK` (whose claim is the ring-switched one, `ColumnClaim::on_stack`
+asserts as much), the claim on global column `refCol c` at `z` with value `v`, weighed on the
+stack piece by piece by the verifier's layout, holds of a stack exactly when the instance's claim
+on `c` at `z` with value `v` holds of it. -/
 theorem onStack_holds_iff (prog : LeanIsaProgram) (s : Sizes) (c : Col) (hc : ¬ IsOut c)
-    (z : Vector E (kappa prog s c)) (v : E) (q : Column (leanIsaμ prog s)) :
+    (hf : c ≠ flockCol) (z : Vector E (kappa prog s c)) (v : E) (q : Column (leanIsaμ prog s)) :
     StackClaim.Holds (leanIsaμ prog s)
         ((⟨refCol c, z.toList, v⟩ : Verifier.ColumnClaim).stackClaim (verifierLayout prog s)) q ↔
       (⟨c, z, v⟩ : LeanVM.Protocol.ColumnClaim (leanIsaInstance prog s)).Holds q := by
+  have key : ((verifierLayout prog s).pieces.getD (refCol c) []).map (fun piece : Piece ↦
+      (piece.above z.toList,
+        piece.placement.stackPoint (z.toList.take piece.placement.variableCount)
+          (verifierLayout prog s).stackLog)) =
+      ((((LeanIsa.layout prog s).pieces c).map fun p ↦
+        (p.cube.weight z, p.lift (p.cube.lowPoint z))).map fun t ↦ (t.1, t.2.toList)) := by
+    rw [List.map_map, stackLog_verifierLayout]
+    exact pieceTerms prog s c hc hf z
   unfold Verifier.ColumnClaim.stackClaim
   simp only
-  rw [stackPoint_eq_extend prog s c hc z, stackClaim_holds_eqEval_iff]
+  rw [key, stackClaim_holds_sum_iff]
   show _ ↔ eval₂Mle ((leanIsaInstance prog s).column q c).values (algebraMap K E) z = v
   rw [column_of_not_isOut prog s q hc]
-  exact Iff.of_eq (congrArg (· = v) ((LeanIsa.layout prog s).read_eval q c z).symm)
+  refine Iff.of_eq (congrArg (· = v) (Eq.trans ?_ ((LeanIsa.layout prog s).read_eval q c z).symm))
+  rw [List.map_map]
+  rfl
 
 /-! ## The bytecode fingerprint -/
 

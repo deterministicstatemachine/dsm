@@ -61,9 +61,11 @@ def prog4 : LeanIsaProgram := ⟨2, by decide, fun _ ↦ .xor 0 0 0⟩
 def s₂ : Sizes := ⟨18, by decide, ![2 ^ 2, 2 ^ 18, 2 ^ 5, 2 ^ 0, 2 ^ 7, 2 ^ 3, 2 ^ 0]⟩
 
 #guard s₂.τ 5 = 9
--- Every lane, at the rows `0` and `2^k` and the last: each bit of the row index.
-#guard (List.finRange 25).all fun l ↦
-  ((List.finRange (2 ^ s₂.τ 5)).filter fun x ↦ (0 :: 511 :: (List.range 9).map (2 ^ ·)).contains x.val).all
-    fun x ↦ (boolIndex ((layout prog4 s₂).extend (inCol l) (boolVec x))).val == 4194304 + 512 * l.val + x.val
+-- Every lane is in one piece, a slice of `QKECCAK`, and its lift, at the rows `0` and `2^k` and the
+-- last (each bit of the row index), is the stack cell at the lane's slot.
+#guard (List.finRange 25).all fun l ↦ ((layout prog4 s₂).pieces (inCol l)).length == 1 &&
+  ((layout prog4 s₂).pieces (inCol l)).all fun p ↦ p.cube.low == s₂.τ 5 &&
+  ((List.finRange (2 ^ p.cube.low)).filter fun x ↦ (0 :: 511 :: (List.range 9).map (2 ^ ·)).contains x.val).all
+    fun x ↦ (boolIndex (p.lift (boolVec x))).val == 4194304 + 512 * l.val + x.val
 
 end LeanVMTests.Protocol.LeanIsaSound

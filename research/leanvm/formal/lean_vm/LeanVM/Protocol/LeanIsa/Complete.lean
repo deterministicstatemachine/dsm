@@ -65,22 +65,58 @@ private theorem stackColumn_get (t : (blocks prog s).Tables K) (b : Fin (blocks 
   rw [← (blocks prog s).unstack_getElem (blocks_fits prog s) _ b x.isLt]
   exact congrArg (·[x]) ((blocks prog s).unstack_stackAt t (blocks_fits prog s) 0 b)
 
-/-- A witness's column, transported along an equality of columns. -/
-private theorem witnessColumn_congr {c c' : Col} (h : c' = c) (x : Fin (2 ^ kappa prog s c')) :
-    (witnessColumn prog s w c')[x] =
-      (witnessColumn prog s w c)[(Fin.cast (by rw [h]) x : Fin (2 ^ kappa prog s c))] := by
-  subst h
+/-- A cell of the stack of a witness in a block's window is the block's cell (`blockCell`). -/
+private theorem stackOf_get (b : Fin (blocks prog s).n) (d : BlockId)
+    (hd : (stackOrder prog s)[b.val]'b.isLt = d) (y : ℕ)
+    (hy : y < 2 ^ (blocks prog s).size b) :
+    (stackOf prog s w).values[y + (blocks prog s).offset b]'(by
+      have := (blocks prog s).offset_add_pow_le_total b
+      have := blocks_fits prog s
+      omega) = blockCell prog s w d y := by
+  rw [← hd]
+  exact (stackColumn_get prog s _ b ⟨y, hy⟩).trans (Vector.getElem_ofFn _)
+
+/-- An array's cell within its size, read with a default. -/
+private theorem toArray_getD {n : ℕ} (v : Vector K n) (i : ℕ) (hi : i < n) :
+    v.toArray.getD i 0 = v[i] := by
+  rw [Array.getD_eq_getD_getElem?,
+    Array.getElem?_eq_getElem (by rw [Vector.size_toArray]; exact hi), Option.getD_some]
   rfl
 
-/-- A committed column of the stack of a witness is the witness's column. -/
-theorem column_stackOf (c : Col) (h : ¬ IsVirtual c) (x : Fin (2 ^ kappa prog s c)) :
+/-- An opcode table's column is not `QFLOCK`. -/
+theorem opIdx_ne_flockCol (j : Fin 7) (i : Fin (width (opIdx j))) :
+    (⟨opIdx j, i⟩ : Col) ≠ flockCol := fun e ↦ by
+  have := congrArg (fun c : Col ↦ c.1.val) e
+  simp [opIdx, flockCol] at this
+
+/-- A committed column of the stack of a witness, but `QFLOCK`, is the witness's column: a
+`BLAKE3` column's in its two pieces, below `2 ^ piece1 + 2 ^ piece2`. -/
+theorem column_stackOf (c : Col) (h : ¬ IsVirtual c) (hf : c ≠ flockCol)
+    (x : Fin (2 ^ kappa prog s c)) (hx : c.1 = opIdx 6 → x.val < 2 ^ s.piece1 + 2 ^ s.piece2) :
     ((leanIsaInstance prog s).column (stackOf prog s w) c).values.get x =
       (witnessColumn prog s w c)[x] := by
-  refine (column_committed prog s _ c h x).trans ?_
-  have hsz := size_blockOf prog s c h
-  have hx : x.val < 2 ^ (blocks prog s).size (blockOf c h) := by rw [hsz]; exact x.isLt
-  refine (stackColumn_get prog s _ (blockOf c h) ⟨x.val, hx⟩).trans ?_
-  exact witnessColumn_congr prog s w (stackOrder_blockOf prog s c h) _
+  by_cases hb : c.1 = opIdx 6
+  · have hk := kappa_of_blake3 prog s hb
+    by_cases h1 : x.val < 2 ^ s.piece1
+    · rw [column_blake3_first prog s _ c h hb x h1,
+        stackOf_get prog s w _ _ (stackOrder_blockOf prog s c h) _
+          (by rw [size_blockOf_blake3 prog s c h hb]; exact h1)]
+      simp only [blockCell, hf, ↓reduceIte]
+      exact toArray_getD _ _ x.isLt
+    · have h2 := hx hb
+      have hp2 := s.pow_piece2_le
+      rw [column_blake3_second prog s _ c h hb x (by omega) h2,
+        stackOf_get prog s w _ _ (stackOrder_blockOf2 prog s c h _) _
+          (by rw [size_blockOf2_blake3 prog s c h hb]; omega)]
+      simp only [blockCell, hf, ↓reduceIte]
+      rw [show 2 ^ s.piece1 + (x.val - 2 ^ s.piece1) = x.val by omega]
+      exact toArray_getD _ _ x.isLt
+  · have h2 : ¬ HasSecond c := by rintro (e | e) <;> contradiction
+    rw [column_committed prog s _ c h h2 x,
+      stackOf_get prog s w _ _ (stackOrder_blockOf prog s c h) _
+        (by rw [size_blockOf prog s c h h2]; exact x.isLt)]
+    simp only [blockCell, hf, ↓reduceIte]
+    exact toArray_getD _ _ x.isLt
 
 /-- Word `x` of slot `slot` of the Keccak region of the stack of a witness is the witness's
 `QKECCAK` there. -/
@@ -89,7 +125,8 @@ theorem word_stackOf (slot : ℕ) (hslot : slot < 64) (x : Fin (2 ^ s.τ 5)) :
         ((leanIsaInstance prog s).keccakColumn (keccakRegion prog s) (stackOf prog s w)) slot x =
       (keccakWitness prog s w)[x.val + 2 ^ s.τ 5 * slot]'(slot_lt x slot hslot) :=
   (word_eq_column prog s _ slot hslot x).trans
-    (column_stackOf prog s w keccakCol not_isVirtual_keccakCol _)
+    (column_stackOf prog s w keccakCol not_isVirtual_keccakCol (by decide) _
+      (fun h ↦ absurd h (by decide)))
 
 /-- The witness's `QKECCAK` at word `x` of slot `slot`: an input lane, a lane after twelve
 rounds, or the row's cell of a spare column. -/
@@ -154,15 +191,55 @@ theorem flockWitness_getElem (slot : ℕ) (_hslot : slot < 256) (x : ℕ) (hx : 
   unfold flockWitness
   simp [LeanVM.Prover.Flock.qflockColumn, Array.getD, h8, hd, hm]
 
+/-- **The padding instance's words are zero** (`instancesOf`, `Statement/Prover/Flock.lean`; the
+verifier's padding instances, constant wire `0`, `crates/verifier/src/flock.rs`). -/
+theorem paddingInstance_word (slot : ℕ) :
+    LeanVM.Prover.Flock.paddingInstance.z.getD slot 0 = 0 := by
+  unfold LeanVM.Prover.Flock.paddingInstance
+  simp only [Array.getD_eq_getD_getElem?, Array.getElem?_replicate]
+  split_ifs <;> rfl
+
 /-- Word `x` of slot `slot` of the Flock region of the stack of a witness is the slot's word of
-the witness's instance `x`. -/
+the witness's instance `x`: in `QFLOCK`'s first piece, its second, or past both, where the
+instance is padding, zero (the rows fit in the two pieces, `Sizes.rows6_le_pieces`). -/
 theorem flockWord_stackOf (slot : ℕ) (hslot : slot < 256) (x : Fin (2 ^ s.τ 6)) :
     (flockRegion prog s).word
         ((leanIsaInstance prog s).flockColumn (flockRegion prog s) (stackOf prog s w)) slot x =
-      K.ofLane (((flockInsts prog s w).getD x default).z.getD slot 0) :=
-  (flockWord_eq_column prog s _ slot hslot x).trans
-    ((column_stackOf prog s w flockCol not_isVirtual_flockCol _).trans
-      (flockWitness_getElem prog s w slot hslot x.val x.isLt _))
+      K.ofLane (((flockInsts prog s w).getD x default).z.getD slot 0) := by
+  have hT := s.pow_τ6
+  have hp2 := s.pow_piece2_le
+  have hpos1 := Nat.two_pow_pos s.piece1
+  have hpos2 := Nat.two_pow_pos s.piece2
+  by_cases h1 : x.val < 2 ^ s.piece1
+  · have hy := (cubeIndex (k := s.piece1) (m := 8) ⟨x, h1⟩ ⟨slot, hslot⟩).isLt
+    simp only [cubeIndex] at hy
+    rw [word_flockColumn_first prog s _ slot hslot x h1,
+      stackOf_get prog s w (flockBlock1 prog s) _
+        (stackOrder_blockOf prog s flockCol not_isVirtual_flockCol) _
+        (by rw [size_flockBlock1]; exact hy)]
+    simp only [blockCell, ↓reduceIte]
+    rw [Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt h1,
+      Nat.add_mul_div_left _ _ hpos1, Nat.div_eq_of_lt h1, zero_add,
+      toArray_getD _ _ (fslot_lt x slot hslot)]
+    exact flockWitness_getElem prog s w slot hslot x.val x.isLt _
+  by_cases h2 : x.val < 2 ^ s.piece1 + 2 ^ s.piece2
+  · have hd : x.val - 2 ^ s.piece1 < 2 ^ s.piece2 := by omega
+    have hy := (cubeIndex (k := s.piece2) (m := 8) ⟨_, hd⟩ ⟨slot, hslot⟩).isLt
+    simp only [cubeIndex] at hy
+    rw [word_flockColumn_second prog s _ slot hslot x (by omega) h2,
+      stackOf_get prog s w (flockBlock2 prog s) _
+        (stackOrder_blockOf2 prog s flockCol not_isVirtual_flockCol (.inl rfl)) _
+        (by rw [size_flockBlock2]; exact hy)]
+    simp only [blockCell, ↓reduceIte]
+    rw [Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hd,
+      Nat.add_mul_div_left _ _ hpos2, Nat.div_eq_of_lt hd, zero_add,
+      show 2 ^ s.piece1 + (x.val - 2 ^ s.piece1) = x.val by omega,
+      toArray_getD _ _ (fslot_lt x slot hslot)]
+    exact flockWitness_getElem prog s w slot hslot x.val x.isLt _
+  · have hr := s.rows6_le_pieces
+    rw [word_flockColumn_past prog s _ slot hslot x (by omega),
+      Flock.instancesOf_getD _ _ _ x.isLt, ite_eq_right (by simp; omega), paddingInstance_word]
+    rfl
 
 /-- **The Flock region of the stack of a witness holds**, when the walk computes the compression
 and the witness's `BLAKE3` table has the announced rows: its words are the honest instances', a
@@ -256,14 +333,6 @@ theorem limb_of_row (hF : Flock.FlockWalk) (r : ℕ → K)
 
 /-- The verifier's `BLAKE3` padding row, by column. -/
 abbrev padR (c : ℕ) : K := (padRowK (Verifier.tables.getD 6 default)).getD c 0
-
-/-- **The padding instance's words are zero** (`instancesOf`, `Statement/Prover/Flock.lean`; the
-verifier's padding instances, constant wire `0`, `crates/verifier/src/flock.rs`). -/
-theorem paddingInstance_word (slot : ℕ) :
-    LeanVM.Prover.Flock.paddingInstance.z.getD slot 0 = 0 := by
-  unfold LeanVM.Prover.Flock.paddingInstance
-  simp only [Array.getD_eq_getD_getElem?, Array.getElem?_replicate]
-  split_ifs <;> rfl
 
 /-- **The verifier's `BLAKE3` padding row is zero** (`Table::padding`,
 `crates/verifier/src/layout.rs`), by kernel evaluation: a padding row is no compression, and the
@@ -449,7 +518,11 @@ private theorem cells_stackOf (hF : Flock.FlockWalk) {input : PublicInput}
         refine Eq.trans ?_ (limb_of_row hF _ hv i.val h1 h2).symm
         exact (cellOf_eq _ hxt _).trans Array.getD_eq_getD_getElem?.symm
       · refine Eq.symm ((column_stackOf prog _ w ⟨opIdx j, i⟩
-          (fun hv ↦ hv.elim (fun hk ↦ hk.lane_or_spare.elim hl hsp) hlimb) _).trans ?_)
+          (fun hv ↦ hv.elim (fun hk ↦ hk.lane_or_spare.elim hl hsp) hlimb)
+          (opIdx_ne_flockCol j i) _ (fun hb ↦ ?_)).trans ?_)
+        · have hj : j = 6 := Fin.ext (by have := congrArg Fin.val hb; simp [opIdx] at this; omega)
+          subst hj
+          exact lt_of_lt_of_le x.isLt (Sizes.rows6_le_pieces _)
         exact Vector.getElem_ofFn _
 
 /-- The memory block of a witness satisfying the constraint system is the stack's. -/
@@ -474,7 +547,9 @@ private theorem memRows_stackOf {input : PublicInput} (h : SatisfiedBy prog inpu
         ((memBlockRows w)[x.val]'(by rw [hlen]; exact x.isLt))[memRowCell k]?.getD 0 :=
     fun k x ↦ (column_stackOf prog (witnessSizes w hp) w (memCol k) (fun hk ↦ by
       rcases hk with hk | hk <;>
-        (have := congrArg Fin.val hk.1; simp [memCol, opIdx] at this)) x).trans
+        (have := congrArg Fin.val hk.1; simp [memCol, opIdx] at this))
+        (fun e ↦ by have := congrArg (fun c : Col ↦ c.1.val) e; simp [memCol, flockCol] at this)
+        x (fun hb ↦ by have := congrArg Fin.val hb; simp [memCol, opIdx] at this)).trans
         ((Vector.getElem_ofFn _).trans (cellOf_eq _ _ _))
   rw [hrows, memBlockRowsOf]
   refine congrArg List.ofFn (funext fun x ↦ ?_)
@@ -496,7 +571,8 @@ private theorem bytecodeRows_stackOf {input : PublicInput} (h : SatisfiedBy prog
   have hcell : ∀ i : Fin (2 ^ prog.logSize),
       cell prog (witnessSizes w hp) (stackOf prog (witnessSizes w hp) w) bfcntCol i =
         ((bytecodeBlockRows w)[i.val]'(by rw [hlen]; exact i.isLt))[1]?.getD 0 :=
-    fun i ↦ (column_stackOf prog (witnessSizes w hp) w bfcntCol (by decide) i).trans
+    fun i ↦ (column_stackOf prog (witnessSizes w hp) w bfcntCol (by decide) (by decide) i
+      (fun hb ↦ absurd hb (by decide))).trans
       ((Vector.getElem_ofFn _).trans (cellOf_eq _ _ _))
   rw [hrows, bytecodeBlockRowsOf]
   refine congrArg List.ofFn (funext fun i ↦ ?_)
@@ -521,7 +597,9 @@ private theorem memLimb_stackOf {input : PublicInput} (h : SatisfiedBy prog inpu
     rw [hrows, List.length_ofFn]
   refine (column_stackOf prog (witnessSizes w hp) w (memCol k.castSucc) (fun hk ↦ by
     rcases hk with hk | hk <;>
-      (have := congrArg Fin.val hk.1; simp [memCol, opIdx] at this)) x).trans
+      (have := congrArg Fin.val hk.1; simp [memCol, opIdx] at this))
+      (fun e ↦ by have := congrArg (fun c : Col ↦ c.1.val) e; simp [memCol, flockCol] at this)
+      x (fun hb ↦ by have := congrArg Fin.val hb; simp [memCol, opIdx] at this)).trans
       ((Vector.getElem_ofFn _).trans ((cellOf_eq _ (by rw [hlen]; exact x.isLt) _).trans ?_))
   have hrow : (memBlockRows w)[x.val]'(by rw [hlen]; exact x.isLt) =
       (toElements (⟨#v[((imageOf w.data).2 x).limb 0, ((imageOf w.data).2 x).limb 1], idx x,
@@ -663,8 +741,17 @@ theorem paddingHonest_stackOf (hF : Flock.FlockWalk) (hs : Sizes.ofWitness w = s
           rw [flockWord_stackOf prog _ w _ (fSlot _).isLt x', Flock.instancesOf_getD _ _ _ x'.isLt,
             ite_eq_right (by simp; omega), paddingInstance_word]
           exact (padRow_blake3 i).symm
-        · refine (column_stackOf prog (witnessSizes w hp) w ⟨⟨j + 4, hj⟩, i⟩
-            (fun hv ↦ hv.elim (fun hk ↦ hk.lane_or_spare.elim hl hsp) hlimb) x).trans ?_
+        · have hv : ¬ IsVirtual ⟨⟨j + 4, hj⟩, i⟩ :=
+            fun hv ↦ hv.elim (fun hk ↦ hk.lane_or_spare.elim hl hsp) hlimb
+          by_cases hb6 : j = 6 ∧
+              2 ^ (witnessSizes w hp).piece1 + 2 ^ (witnessSizes w hp).piece2 ≤ x.val
+          · obtain ⟨rfl, hpast⟩ := hb6
+            exact (column_blake3_past prog _ _ _ hv rfl x hpast).trans (padRow_blake3 i).symm
+          refine (column_stackOf prog (witnessSizes w hp) w ⟨⟨j + 4, hj⟩, i⟩ hv
+            (opIdx_ne_flockCol ⟨j, by omega⟩ i) x (fun hb ↦ ?_)).trans ?_
+          · have hj6 : j = 6 := by have := congrArg Fin.val hb; simp [opIdx] at this; omega
+            by_contra hc
+            exact hb6 ⟨hj6, by omega⟩
           refine Eq.trans ?_ (padRow_of_not_isOut ⟨j, by omega⟩ i (fun ho ↦ hl ho.isLane)
             hlimb).symm
           refine (Vector.getElem_ofFn _).trans ?_

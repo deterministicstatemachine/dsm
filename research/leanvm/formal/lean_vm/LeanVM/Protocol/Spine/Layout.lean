@@ -134,6 +134,19 @@ private theorem find?_eq_none {k : ℕ} {x : Fin (2 ^ k)} (P : List (LPiece μ k
     (h : ∀ p ∈ P, ¬ p.cube.Mem x) : P.find? (fun p ↦ decide (p.cube.Mem x)) = none :=
   List.find?_eq_none.mpr fun p hp ↦ by simpa using h p hp
 
+/-- A cell in a piece of its column is that piece's cell at its index there. -/
+theorem read_get_of_mem (L : PLayout μ ι κ) (q : Column μ) (c : ι) (p : LPiece μ (κ c))
+    (hp : p ∈ L.pieces c) (x : Fin (2 ^ κ c)) (hx : p.cube.Mem x) :
+    (L.read q c).values.get x = p.cell q (lowIndex p.cube x) := by
+  simp only [read, Vector.get_ofFn]
+  rw [find?_eq_some _ (L.disjoint c) p hp hx]
+
+/-- A cell in no piece of its column is `0`. -/
+theorem read_get_of_not_mem (L : PLayout μ ι κ) (q : Column μ) (c : ι) (x : Fin (2 ^ κ c))
+    (hx : ∀ p ∈ L.pieces c, ¬ p.cube.Mem x) : (L.read q c).values.get x = 0 := by
+  simp only [read, Vector.get_ofFn]
+  rw [find?_eq_none _ hx]
+
 /-- The cell of a piece's own index `y` is the column's cell `y + 2^low · fixed`. -/
 private theorem restrict_read (L : PLayout μ ι κ) (q : Column μ) (c : ι) (p : LPiece μ (κ c))
     (hp : p ∈ L.pieces c) :
