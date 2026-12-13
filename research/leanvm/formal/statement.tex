@@ -628,6 +628,13 @@ three pairs.
 For one execution and \lean{lean_vm}'s decoder \lean{decode}, steps 2 and 3 together are
 \lean{decode_binds} (\lean{lean_vm}).
 
+\lean{RootChecked} (research build, a definition only, in \lean{Corollaries.lean}) is the root's event
+with both recomputes the outer verifier does (\texttt{DeferredClaim::recompute} in
+\texttt{crates/aggregation/src/proof.rs}): the proof accepted on $\mathrm{dig}_{iv_G}(s)$, the vault
+chains the Rust's, the bytecode claim holding (\lean{DeferredBytecodeClaim.HoldsWithShape}) and the
+matrix claim holding (\lean{DeferredMatrixClaim.Holds}). \lean{AggregateSound}'s event takes the
+first only, and is unchanged; no end statement uses \lean{RootChecked} yet.
+
 Two Keccaks meet here. The verifier of step 1 runs on $\pi$: Keccak-256 is the sponge over $\pi$,
 Keccak-f is $\pi$, and its transcript starts from the IV computed over $\pi$, while the digest's
 seed $iv_G$ is the IV over the deployed Keccak. The digest, \lean{NodeRelation} (the children's proofs, the signatures, the

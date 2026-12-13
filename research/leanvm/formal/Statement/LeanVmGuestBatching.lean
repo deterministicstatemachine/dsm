@@ -144,9 +144,10 @@ guest program checks the lincheck's terminal with the advice (`verify_flock`'s `
 (`verifyFlockLincheck`); the Rust ties the two through the parent's matrix batch
 (`matrix_batch`, `crates/aggregation/src/deferred.rs`), whose soundness
 (`Guest.Batch.BatchingMatrixSound`, `LeanVmGuestCompleteness.lean`) makes every child's fresh Flock
-claim hold, and so by this the advice the inline term. Not proved: an open property (both sides
-are the same sum over the circuit's rows, `Σ_h eq(zchi, h) Σ_l L_l(z_skip) (A0 W + α B0 W)[64h + l]`,
-the row weights the skip coordinate's Lagrange weights times `eq` at the zerocheck's coordinates). -/
+claim hold, and so by this the advice the inline term. Both sides are the same sum over the
+circuit's rows, `Σ_h eq(zchi, h) Σ_l L_l(z_skip) (A0 W + α B0 W)[64h + l]`, the row weights the
+skip coordinate's Lagrange weights times `eq` at the zerocheck's coordinates; proved by
+`LeanVM.Node.flockMatrixAdviceTie_holds` (`lean_vm/LeanVM/Guest/Batch/MatrixTie.lean`). -/
 def FlockMatrixAdviceTie : Prop :=
   ∀ (claims : FlockClaims) (advice : E), flockNumLincheckRounds ≤ claims.chi.length →
     claims.roundChallenges.length = flockNumLincheckRounds →

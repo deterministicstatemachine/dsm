@@ -72,6 +72,22 @@ def AggregateSound (guest : LeanIsaProgram) (guestWitnessDecoder : LeanVM.Cost.M
       (Q + 2 ^ 14 : ℝ≥0∞) * (2 : ℝ≥0∞)⁻¹ ^ 125 +
         5 * (Q + 2 ^ 14 : ℝ≥0∞) ^ 2 * (2 : ℝ≥0∞)⁻¹ ^ 256
 
+/-- Research build: **the root as the outer verifier checks it**: the verifier accepts the
+outcome's proof as a proof of `guest` on the digest, under the deployed seed, of `statement`, whose
+vault chains are the Rust's (`NodeStatement.VaultsWellFormed`, `is_sorted`), and whose deferred
+claims both hold: the bytecode claim of the guest program's bytecode
+(`DeferredBytecodeClaim.HoldsWithShape`) and the matrix claim (`DeferredMatrixClaim.Holds`), the
+two values the outer verifier recomputes from the points before it hashes the statement
+(`DeferredClaim::recompute` in `AggregateProof::verify_of` and `commitment_of`,
+`crates/aggregation/src/proof.rs`). `AggregateSound`'s event takes the first recompute only; this
+is the root event with both, for a statement across recursion levels. -/
+def RootChecked (guest : LeanIsaProgram) (outcome : ExperimentOutcome)
+    (statement : NodeStatement) : Prop :=
+  outcome.accepted ∧ outcome.program = guest ∧
+    publicInputDigest outcome.input = statementDigest (deployedSeed guest) statement ∧
+    statement.deferredClaim.HoldsWithShape (bytecodeWords guest) ∧
+    statement.matrixClaim.Holds ∧ statement.VaultsWellFormed
+
 end LeanVM.Node
 
 namespace LeanVM.Guest.Completeness
