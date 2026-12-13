@@ -203,7 +203,7 @@ noncomputable def oneOf (A : FSt) (a b c : ℕ) : Trie ℕ :=
   else if isOne (A.st.env.get b) then A.one.set a envDepth c
   else A.one
 
-/-- The written cells after `KECCAK`'s outputs. -/
+/-- The written cells after `KECCAK`'s or `BLAKE3`'s outputs. -/
 noncomputable def addOuts (A : FSt) (out : ℕ) : ℕ → FSt
   | 0 => A
   | n + 1 => (addOuts A out n).addW (out + n)
@@ -238,6 +238,8 @@ noncomputable def stepF (O S : Trie Unit) (i : ℕ) (A : FSt) : OffsetInstructio
   | .keccak m0 m1 m2 m3 tail b8 cap out _ _ outCells =>
     if (keccakIns m0 m1 m2 m3 tail b8 cap).all A.hasW then some (addOuts A out outCells.cellCount)
     else none
+  | .blake3 m0 m1 m2 m3 cv out md x y w =>
+    if (blake3Ins m0 m1 m2 m3 cv md x y w).all A.hasW then some (addOuts A out 2) else none
   | .jump .. => none
 
 /-- The copies an instruction's facts teach. -/

@@ -588,8 +588,8 @@ theorem moves_verifyFlockZerocheck_le (hB : grindCap ≤ B) (logN : ℕ) :
 
 /-- **Flock's lincheck** (research build): its grind followed by `α`, the rounds, the slices,
 the terminal check. -/
-theorem moves_verifyFlockLincheck_le (hB : grindCap ≤ B) (zc : FlockZerocheck) :
-    Moves (· ≤ B) False (fun _ ↦ True) (fun _ ↦ False) (verifyFlockLincheck zc) := by
+theorem moves_verifyFlockLincheck_le (hB : grindCap ≤ B) (zc : FlockZerocheck) (instances : ℕ) :
+    Moves (· ≤ B) False (fun _ ↦ True) (fun _ ↦ False) (verifyFlockLincheck zc instances) := by
   unfold verifyFlockLincheck
   refine Moves.seq (Moves.grindP fun _ ↦ grindingBits_le_of (le_two_pow_of_le hB (by decide)))
     (fun _ _ ↦ Moves.seq' Moves.sampleE fun _ _ ↦ ?_) fun _ _ _ ↦
@@ -601,9 +601,10 @@ theorem moves_verifyFlockLincheck_le (hB : grindCap ≤ B) (zc : FlockZerocheck)
 
 /-- **Flock's phase** (research build): the zerocheck, the lincheck. -/
 theorem moves_flockPhase_le (hB : grindCap ≤ B) (layout : Layout) :
-    Moves (· ≤ B) False (fun _ ↦ True) (fun _ ↦ False) (flockPhase layout) :=
-  Moves.seq' (Moves.seq' (moves_verifyFlockZerocheck_le hB _) fun _ _ ↦
-    moves_verifyFlockLincheck_le hB _) fun _ _ ↦ Moves.pure trivial
+    Moves (· ≤ B) False (fun _ ↦ True) (fun _ ↦ False) (flockPhase layout) := by
+  unfold flockPhase verifyFlock
+  exact Moves.seq' (Moves.seq' (moves_verifyFlockZerocheck_le hB _) fun _ _ ↦
+    moves_verifyFlockLincheck_le hB _ _) fun _ _ ↦ Moves.pure trivial
 
 theorem moves_ringSwitch_le (hB : grindCap ≤ B) (claims : List (List E × List E)) :
     Moves (· ≤ B) False (fun _ ↦ True) (fun _ ↦ False) (ringSwitch claims) := by

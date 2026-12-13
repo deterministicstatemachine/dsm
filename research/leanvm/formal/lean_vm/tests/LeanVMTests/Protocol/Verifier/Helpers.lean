@@ -74,7 +74,7 @@ def sampleRows : List ℕ := [3, 2, 2, 4, 3, 5]
 
 /-- The sample layout, at memory log-size 16. -/
 def sampleLayout : Layout :=
-  (buildLayout sampleBytecode 16 sampleRows).getD ⟨0, 0, [], [], [], [], [], 0, []⟩
+  (buildLayout sampleBytecode 16 sampleRows).getD ⟨0, 0, [], [], [], [], [], 0, [], []⟩
 
 /-- Each block's log-height, owner, arity, and its flushed tuple at the row `fe(200 + i)`,
 batched by powers of `fe 300`. -/
@@ -154,7 +154,7 @@ def keccakConstants : List ℕ :=
 #guard gen = ofK (K.ofBits 2)
 #guard (buildLayout sampleBytecode 16 sampleRows).isSome
 #guard sampleLayout.push.all fun b ↦ b.rows == sampleRows.getD b.owner 0
-#guard sampleLayout.placements.length = globalColumnCount + tableWidths.sum
+#guard sampleLayout.pieces.length = globalColumnCount + tableWidths.sum
 
 /- Every column a table's flushes name exists (`cols`'s `expect`, `layout.rs`): a missing
 name would be `columnIndexByName`'s out-of-range index, the table's width. -/

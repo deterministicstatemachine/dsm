@@ -17,13 +17,13 @@ public import LeanVM.Protocol.Verifier.Phases
 `Statement/LeanVmVerifier.lean` transcribes steps 4 to 7 of `verify_execution` as the Rust
 writes them (`crates/verifier/src/lib.rs`): `tableSumcheck` returns each table's point and
 evaluations, step 6 reads the `KECCAK` row's output lanes off them, and the opening drops the
-claims `ColumnClaim.onStack` finds no placement for, the output lanes'. The proofs reason on the
+claims `ColumnClaim.onStack` finds no piece for, the output lanes'. The proofs reason on the
 claim-list form `verifyExecutionClaims`: the table sumcheck returns the tables' column claims, the
 Keccak phase takes the output lanes' claims out of the list after checking there is one per lane,
 in lane order, at one point, and every claim left reaches the stack (`ColumnClaim.stackClaim`).
 
 `verifyExecution_claims` proves the two are one program: on every run the check holds, the lanes it
-takes out are the `KECCAK` row's, and the claims it keeps are those with a placement.
+takes out are the `KECCAK` row's, and the claims it keeps are those with a piece.
 -/
 
 namespace LeanVM.Protocol.Verifier
@@ -35,10 +35,13 @@ open LeanVM.Semantics LeanVM.Protocol.Compile
 
 /-! ## The claim-list form -/
 
-/-- A column claim as a claim on the stack, at its column's placement. -/
+/-- A column claim as a claim on the stack, at its column's pieces: what `ColumnClaim.onStack`
+returns for a column with a piece. -/
 def ColumnClaim.stackClaim (c : ColumnClaim) (layout : Layout) : StackClaim :=
-  let point := (layout.placement c.column).stackPoint c.point layout.stackLog
-  (fun x ↦ eqEval point x, c.value)
+  let terms : List (E × List E) := (layout.pieces.getD c.column []).map fun piece ↦
+    (piece.above c.point,
+      piece.placement.stackPoint (c.point.take piece.placement.variableCount) layout.stackLog)
+  (fun x ↦ sumE (terms.map fun term ↦ term.1 * eqEval term.2 x), c.value)
 
 /-- `tableTerms`, collecting the column claims of the evaluations. -/
 def tableTermsClaims (constraintPowers formPowers point : List E) :
@@ -109,8 +112,9 @@ def verifyExecutionClaims (ev : List K → List E → E → VerifierProgram Unit
   let (flockPoint, flockSlices) ← flockPhase layout
   let rings ← ringSwitch [(keccakPoint, keccakSlices), (flockPoint, flockSlices)]
   verifyStackedOpening layout.stackLog logInverseRate
-    (List.zipWith (fun region (target, weight) ↦ ringSwitchClaim layout region target weight)
-        [qkeccak, qflock] rings ++
+    (List.zipWith (fun (region, slotBits) (target, weight) ↦
+          ringSwitchClaim layout region slotBits target weight)
+        [(qkeccak, qkeccakSlotBits), (qflock, qflockSlotBits)] rings ++
       claims.map (·.stackClaim layout) ++ [ood])
 
 /-! ## Every value a program returns -/
@@ -200,14 +204,14 @@ theorem allRet_liftOption {α : Type} (o : Option α) : AllRet (liftOption o) fu
 
 /-! ## The layout -/
 
-/-- What the equality uses of a layout: seven tables, and a placement for every column but the
+/-- What the equality uses of a layout: seven tables, and a piece for every column but the
 `KECCAK` output lanes. -/
 def LayoutOk (layout : Layout) : Prop :=
   layout.tableLogHeights.length = tables.length ∧
-    ∀ c < 217, (layout.placements.getD c none).isSome = decide (c ∉ keccakOutputColumns)
+    ∀ c < 217, (layout.pieces.getD c []).isEmpty = decide (c ∈ keccakOutputColumns)
 
-theorem columnKappas_length (logMemory logBytecode : ℕ) (heights : List ℕ) :
-    (columnKappas logMemory logBytecode heights).length = 217 := by
+theorem columnKappas_length (logMemory logBytecode : ℕ) (heights : List ℕ) (blake3 : ℕ × ℕ) :
+    (columnKappas logMemory logBytecode heights blake3).length = 276 := by
   simp only [columnKappas, List.length_append, List.length_cons, List.length_nil,
     List.length_flatMap, List.length_replicate]
   rfl
@@ -223,22 +227,38 @@ theorem flock_not_lane_all :
       true := by
   decide +kernel
 
-theorem placementsOf_isSome {kappas : List ℕ} (hl : kappas.length = 217) {c : ℕ} (hc : c < 217) :
-    ((placementsOf kappas).1.getD c none).isSome = decide (c ∉ keccakOutputColumns) := by
-  have hs := List.all_eq_true.mp slotted_not_lane_all c (List.mem_range.mpr hc)
-  have hf := List.all_eq_true.mp flock_not_lane_all c (List.mem_range.mpr hc)
-  unfold placementsOf
-  simp only [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_zipIdx,
-    List.getElem?_eq_getElem (hl ▸ hc : c < kappas.length), Option.map_some, Option.getD_some,
-    zero_add]
-  cases h : keccakSlot c with
-  | some slot => simp only [h, Option.isSome_some, Bool.not_true, Bool.false_or] at hs ⊢; exact hs.symm
+/-- A column below `217` has no piece exactly when it has no slot and no block of its own, which is
+exactly when it is a `KECCAK` output lane. -/
+theorem pieces_empty_all :
+    (List.range 217).all (fun c ↦ ((keccakSlot c).isNone && (flockSlot c).isNone &&
+      !decide (c ∈ stackedBlocks 217)) == decide (c ∈ keccakOutputColumns)) = true := by
+  decide +kernel
+
+theorem piecesOf_isEmpty {kappas : List ℕ} (hl : kappas.length = 276) (b : ℕ) {c : ℕ}
+    (hc : c < 217) :
+    ((piecesOf kappas b).1.getD c []).isEmpty = decide (c ∈ keccakOutputColumns) := by
+  have hk := List.all_eq_true.mp pieces_empty_all c (List.mem_range.mpr hc)
+  have hcol : kappas.length - 1 - blake3Columns.length = 217 := by rw [hl]; rfl
+  unfold piecesOf
+  dsimp only
+  generalize stackOffsets (List.map (fun x ↦ kappas.getD x 0)
+    (stackedBlocks (kappas.length - 1 - blake3Columns.length))) = so
+  obtain ⟨bo, tl⟩ := so
+  dsimp only
+  rw [hcol, List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range hc,
+    Option.map_some, Option.getD_some]
+  rw [← beq_iff_eq.mp hk]
+  cases h1 : keccakSlot c with
+  | some slot => dsimp only; split <;> rfl
   | none =>
     cases h2 : flockSlot c with
-    | some slot =>
-      simp only [h2, Option.isSome_some, Bool.not_true, Bool.false_or] at hf ⊢; exact hf.symm
+    | some slot => dsimp only; split <;> rfl
     | none =>
-      by_cases hm : c ∈ keccakOutputColumns <;> simp [hm]
+      dsimp only
+      by_cases hm : c ∈ stackedBlocks 217
+      · simp only [hm, ↓reduceIte, Option.isNone_none, decide_true, Bool.not_true, Bool.and_false]
+        split <;> rfl
+      · simp [hm]
 
 theorem buildLayout_ok {bytecode : List K} {logMemory : ℕ} {tableRows : List ℕ} {layout : Layout}
     (h : buildLayout bytecode logMemory tableRows = some layout) : LayoutOk layout := by
@@ -249,7 +269,7 @@ theorem buildLayout_ok {bytecode : List K} {logMemory : ℕ} {tableRows : List �
     · obtain ⟨-, -, -, -, -, hrows⟩ := hc
       simp only [Option.some.injEq] at h
       subst h
-      refine ⟨?_, fun c hc ↦ placementsOf_isSome (columnKappas_length _ _ _) hc⟩
+      refine ⟨?_, fun c hc ↦ piecesOf_isEmpty (columnKappas_length _ _ _ _) _ hc⟩
       simp only [List.length_zipWith, hrows]
       rfl
 
@@ -585,16 +605,12 @@ theorem onStack_eq {layout : Layout} (hl : LayoutOk layout) {c : ColumnClaim} (h
     c.onStack layout =
       if c.column ∈ keccakOutputColumns then none else some (c.stackClaim layout) := by
   have h := hl.2 c.column hc
-  unfold ColumnClaim.onStack ColumnClaim.stackClaim Layout.placement
-  cases hp : layout.placements.getD c.column none with
-  | none =>
-    rw [hp] at h
-    simp only [Option.isSome_none, Bool.false_eq, decide_eq_false_iff_not, not_not] at h
-    simp [h]
-  | some p =>
-    rw [hp] at h
-    have hn : c.column ∉ keccakOutputColumns := of_decide_eq_true (by simpa using h.symm)
-    simp [hn]
+  unfold ColumnClaim.onStack ColumnClaim.stackClaim
+  by_cases hm : c.column ∈ keccakOutputColumns
+  · have he : (layout.pieces.getD c.column []).isEmpty = true := by rw [h]; simp [hm]
+    simp only [he, ↓reduceIte, hm]
+  · have he : (layout.pieces.getD c.column []).isEmpty = false := by rw [h]; simp [hm]
+    simp only [he, Bool.false_eq_true, ↓reduceIte, hm]
 
 theorem filterMap_onStack {layout : Layout} (hl : LayoutOk layout) :
     ∀ claims : List ColumnClaim, (∀ c ∈ claims, c.column < 217) →
@@ -659,8 +675,9 @@ theorem verifyExecution_claims (ev : List K → List E → E → VerifierProgram
   rw [List.filter_append,
     (List.filter_eq_self (l := r.1)).mpr fun c hc ↦ by rw [hout c hc]; decide] at hfm
   exact congrArg (fun l ↦ verifyStackedOpening x.1.stackLog x.2
-    (List.zipWith (fun region (target, weight) ↦ ringSwitchClaim x.1 region target weight)
-      [qkeccak, qflock] rs ++ l ++ [ood])) hfm
+    (List.zipWith (fun (region, slotBits) (target, weight) ↦
+        ringSwitchClaim x.1 region slotBits target weight)
+      [(qkeccak, qkeccakSlotBits), (qflock, qflockSlotBits)] rs ++ l ++ [ood])) hfm
 
 
 /-- The verifier program on the claim-list form. -/
