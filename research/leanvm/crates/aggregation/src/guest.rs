@@ -137,10 +137,11 @@ const NO_RAW_NO_DA: &str = "    # No raw signature and no blob matrix in this pr
 ";
 
 /// Measurement only (feature `bound-pad`): blocks of 64 BLAKE3s, SETs, XORs and 65 MULs, as many as the hint names,
-/// so a proof can be sized as it would be at a resource bound. Never in a program built without the feature.
-const BOUND_PAD: &str = "    dbg_pad = StackBuf(4)
+/// then single BLAKE3s, so a proof can be sized as it would be at a resource bound, or at an exact row count. Never
+/// in a program built without the feature.
+const BOUND_PAD: &str = "    dbg_pad = StackBuf(5)
     hint_witness(dbg_pad, \"dbg_pad\")
-    for dpi in unroll(0, 4):
+    for dpi in unroll(0, 5):
         assert log(dbg_pad[dpi]) < 4096
     dpz = StackBuf(2)
     dpz[0] = 0
@@ -149,6 +150,9 @@ const BOUND_PAD: &str = "    dbg_pad = StackBuf(4)
         for dpu in unroll(0, 64):
             dpo = StackBuf(2)
             blake3(dpz[0:2], dpz[0:2], dpz[0:2], SX_MD_F, dpo)
+    for dpb in mul_range(1, dbg_pad[4]):
+        dpo = StackBuf(2)
+        blake3(dpz[0:2], dpz[0:2], dpz[0:2], SX_MD_F, dpo)
     for dps in mul_range(1, dbg_pad[1]):
         dpt = StackBuf(64)
         for dpu in unroll(0, 64):

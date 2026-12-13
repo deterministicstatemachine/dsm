@@ -101,15 +101,26 @@ mod heap {
         b as f64 / (1024.0 * 1024.0)
     }
 
-    /// With `MEMPROF=1`: each prover stage's heap at entry, its peak and at exit, nested as the spans are.
+    /// The prover's spans. Always: the time in its proof-of-work searches (`Grind`), which is luck of the transcript
+    /// and not work, summed apart ([`grinds`]). With `MEMPROF=1` (`print`): each other stage's heap at entry, its
+    /// peak and at exit, nested as the spans are.
     pub struct Stages {
         stack: std::sync::Mutex<Vec<(usize, usize, std::time::Instant)>>,
+        print: bool,
+    }
+
+    static GRIND_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static GRINDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// The searches since the last call, and their seconds.
+    pub fn grinds() -> (u64, f64) {
+        (GRINDS.swap(0, Relaxed), GRIND_NANOS.swap(0, Relaxed) as f64 / 1e9)
     }
 
     impl Stages {
-        pub fn install() {
+        pub fn install(print: bool) {
             use tracing_subscriber::layer::SubscriberExt;
-            let s = tracing_subscriber::registry().with(Stages { stack: std::sync::Mutex::new(Vec::new()) });
+            let s = tracing_subscriber::registry().with(Stages { stack: std::sync::Mutex::new(Vec::new()), print });
             tracing::subscriber::set_global_default(s).expect("one subscriber");
         }
     }
@@ -125,6 +136,16 @@ mod heap {
             let (outer, entry, t) = st.pop().expect("entered");
             let peak = PEAK.load(Relaxed);
             let name = cx.span(id).map(|s| s.name()).expect("a span");
+            if name == "Grind" {
+                GRIND_NANOS.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+                GRINDS.fetch_add(1, Relaxed);
+                PEAK.store(outer.max(peak), Relaxed);
+                return;
+            }
+            if !self.print {
+                PEAK.store(outer.max(peak), Relaxed);
+                return;
+            }
             eprintln!(
                 "MEM {:depth$}{name}: at entry {:.0}, peak {:.0}, at exit {:.0} MiB, {:.0} ms",
                 "",
@@ -155,15 +176,19 @@ fn peak_mb() -> f64 {
 static LOG: std::sync::Mutex<Vec<(String, f64, u64)>> = std::sync::Mutex::new(Vec::new());
 
 fn timed(what: &str, make: impl FnOnce() -> Made) -> Node {
+    heap::grinds();
     let t = Instant::now();
     let (claims, proof, stats) = make().unwrap_or_else(|e| panic!("{what}: {e:?}"));
     let prove = t.elapsed().as_secs_f64();
+    let (grinds, ground) = heap::grinds();
     let t = Instant::now();
     assert!(proof.verify_economic(&claims), "{what} verifies");
     println!(
-        "{what}: cycles={} prove_ms={:.0} verify_ms={:.1} proof_bytes={} peak_mb={:.0} rows={:?} committed={} memory={}",
+        "{what}: cycles={} prove_ms={:.0} grind_ms={:.0} grinds={grinds} work_ms={:.0} verify_ms={:.1} proof_bytes={} peak_mb={:.0} rows={:?} committed={} memory={}",
         stats.cycles,
         prove * 1e3,
+        ground * 1e3,
+        (prove - ground) * 1e3,
         t.elapsed().as_secs_f64() * 1e3,
         proof.to_bytes().len(),
         peak_mb(),
@@ -743,9 +768,7 @@ fn leak(path: &str) -> &'static [u8] {
 
 fn main() {
     // `MEMPROF=1`: each prover stage's time and heap (entry, peak, exit), nested as the prover's spans are.
-    if std::env::var_os("MEMPROF").is_some() {
-        heap::Stages::install();
-    }
+    heap::Stages::install(std::env::var_os("MEMPROF").is_some());
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("chain") => {
