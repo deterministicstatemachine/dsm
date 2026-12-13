@@ -64,7 +64,8 @@ def honestScript (W : Witness) (ρ : ℕ) (publicInput : Digest) : Script Unit :
   let claims := (bus.claims ++ tableColumnClaims evaluations ++ publicClaims).filter
     (fun c ↦ c.column ∉ keccakOutputColumns) ++ keccak.1
   openingFast layout.stackLog ρ W.stack
-    (List.zipWith (fun r region ↦ r.claim layout region) rings [qkeccak, qflock] ++
+    (List.zipWith (fun r (region, slotBits) ↦ r.claim layout region slotBits) rings
+        [(qkeccak, qkeccakSlotBits), (qflock, qflockSlotBits)] ++
       claims.map (ClaimDesc.column layout) ++ [.ood ood.1 ood.2])
 
 /-- **leanVM's honest prover.** The proof of the execution `t` of `prog` on `input` at the rate

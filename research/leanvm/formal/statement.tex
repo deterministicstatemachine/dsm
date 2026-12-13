@@ -254,7 +254,14 @@ execution is
 $3\cdot 2^{\kappa} + 2^{\ell} + 13h_{\mathrm{xor}} + 13h_{\mathrm{mul}} + 7h_{\mathrm{set}} +
 14h_{\mathrm{deref}} + 14h_{\mathrm{jump}} + 28k + 2^6 k$, where $2^\kappa$ is the memory size,
 $2^\ell$ the bytecode size, $h_{op}$ the least power of two at least the number of executed
-instructions of opcode $op$, and $k$ the same for \texttt{KECCAK}, at least $2^9$.
+instructions of opcode $op$, and $k$ the same for \texttt{KECCAK}, at least $2^9$. In this
+research build, which has a \texttt{BLAKE3} instruction, the committed size has one more term,
+$(28 + 2^8)\,(2^{p_0} + 2^{p_1})$: the \texttt{BLAKE3} table's columns and its Flock witness are
+committed in two pieces of $2^{p_0}$ and $2^{p_1}$ rows (\lean{blake3Pieces};
+\texttt{blake3\_pieces}, \texttt{crates/verifier/src/layout.rs}), where, for $n$ executed
+\texttt{BLAKE3} instructions and $2^h$ the least power of two at least $n$, at least $2^3$,
+$p_0 = h - 1$ and $p_1 = h - 1 - j$, with $j = 0$ if $n = 2^h$ and otherwise the largest $j \le 2$
+with $n < 2^{p_0} + 2^{p_1}$.
 
 \paragraph{The proof on the wire.} The end statements are about the structured proof. On the wire
 a proof travels as bytes, its one encoding (\lean{crates/verifier/src/wire.rs}), each phase's
@@ -451,7 +458,7 @@ slots of $16$ words of $\mathbb{F} = \mathrm{GF}(2^{64})$, so $2^{23}$ words
 (\lean{bytecode_length}, in \lean{lean_vm}). Below, $H$ is Keccak-256 and
 $\mathbb{E} = \mathbb{F}[y]/(y^2+xy+1)$, the field of $2^{128}$ elements. Its \emph{deployed seed}
 \[
-iv_G = \mathrm{IV}(B) = H(\mathit{TAG} \,\|\, \bar B), \qquad \mathit{TAG} = \texttt{leanvm-v1}
+iv_G = \mathrm{IV}(B) = H(\mathit{TAG} \,\|\, \bar B), \qquad \mathit{TAG} = \texttt{leanvm-b4}
 \]
 (\lean{deployedSeed}, \lean{fiatShamirIvWith}, \texttt{crates/verifier/src/layout.rs},
 \texttt{bytecode.rs}), the hash of the proof system's $9$-byte version tag and the bytecode's

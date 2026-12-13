@@ -56,6 +56,9 @@ tracing = "0.1.26"
 default = ["signers-cache"]
 # aggregation's feature: the cached benchmark signers, for the guest-diff cases.
 signers-cache = []
+# aggregation's measurement feature, named so that the overlay's `cfg(feature = "bound-pad")` is a known one; never
+# enabled here: the program built with it is not the deployed one.
+bound-pad = []
 
 [profile.release]
 lto = "thin"

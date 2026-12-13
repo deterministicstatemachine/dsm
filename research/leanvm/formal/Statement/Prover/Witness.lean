@@ -107,10 +107,13 @@ def opCount (steps : Array Step) (op : Opcode) : ℕ :=
 def committedSizeOf (logSize κ : ℕ) (count : Opcode → ℕ) : ℕ :=
   let height (op : Opcode) : ℕ := 2 ^ log2Ceil (count op)
   let keccakHeight : ℕ := 2 ^ max (log2Ceil (count .keccak)) 9
+  let blake3 := blake3Pieces (count .blake3)
+    (max (log2Ceil (count .blake3)) (blake3PieceSteps + 1))
+  let blake3Rows : ℕ := 2 ^ blake3.1 + 2 ^ blake3.2
   3 * 2 ^ κ + 2 ^ logSize +
     13 * height .xor + 13 * height .mulNative + 7 * height .setConstant + 14 * height .deref +
     14 * height .jump + 28 * keccakHeight + 2 ^ 6 * keccakHeight +
-    28 * height .blake3 + 2 ^ 8 * height .blake3
+    28 * blake3Rows + 2 ^ 8 * blake3Rows
 
 /-- The greatest committed size the verifier admits, `2^30` (`MAX_STACKED_LOG`,
 `crates/verifier/src/layout.rs`). -/

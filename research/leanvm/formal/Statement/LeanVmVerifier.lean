@@ -1158,7 +1158,10 @@ abbrev StackClaim : Type := (List E → E) × E
 
 /-- A committed piece of a column (`Piece`, `layout.rs`): `2^placement.variableCount` of its rows,
 from row `base` on (a multiple of the piece's size), as a block of the stack. A column's rows
-outside its pieces are not committed: they are zero. -/
+outside its pieces are not committed: they are zero. `q_flock`'s own pieces are the exception in
+what `base` counts: each holds its instances' words slot-major, so `base` is the instance it starts
+at while `placement.variableCount` counts words. `Piece.above` is not for them: the ring-switched
+claim weighs `q_flock`'s pieces itself (`ringSwitchClaim`). -/
 structure Piece where
   /-- Where the piece sits in the stack. -/
   placement : Placement
@@ -1206,7 +1209,9 @@ structure Layout where
 nothing commits (a `KECCAK` output lane), whose claim never reaches the stack. The column's
 extension at the point is the sum over its pieces of the piece's own extension, at the point's low
 coordinates, weighted by where the piece starts (`Piece.above`): one claim on the stack, an
-equality weight per piece. -/
+equality weight per piece. The Rust asserts that the point spans the column (a piece's own
+coordinates, and one more for a column in two pieces) and that the column is not `q_flock`, whose
+claim is the ring-switched one; every claim the verifier makes is so. -/
 def ColumnClaim.onStack (c : ColumnClaim) (layout : Layout) : Option StackClaim :=
   let pieces := layout.pieces.getD c.column []
   if pieces.isEmpty then none
@@ -1310,10 +1315,10 @@ def piecesOf (kappas : List ℕ) (blake3First : ℕ) : List (List Piece) × ℕ 
           base := 0 }
       match secondPiece carrier columns, secondPiece column columns with
       | some block, some own =>
-        let variables := kappas.getD own 0
+        let kappaSecond := kappas.getD own 0
         let second : Piece :=
           { placement :=
-              { variableCount := variables, index := offsetOf block + slot * 2 ^ variables },
+              { variableCount := kappaSecond, index := offsetOf block + slot * 2 ^ kappaSecond },
             base := 2 ^ blake3First }
         [first, second]
       | _, _ => [first]
@@ -2299,16 +2304,28 @@ def blake3Sigma : List (List ℕ) :=
     [9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7],
     [11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13]]
 
-/-- `relocation_source(bit)` (`flock.rs`): the bit of `X ‖ Y ‖ W` (counted from `X`'s first) the
-circuit places at block bit `bit`: `X` at bytes `25..57`, the first `7` bytes of `Y` at `57..64`,
-the last `25` of `W` at `0..25`. -/
-def flockRelocationSource (bit : ℕ) : Option ℕ :=
-  let p := bit / 8
-  let k := bit % 8
-  if p < 25 then some (512 + 8 * (p + 7) + k)
-  else if p < 57 then some (8 * (p - 25) + k)
-  else if p < 64 then some (256 + 8 * (p - 57) + k)
-  else none
+/-- `SHIFT_SELECTOR_BITS` (`flock.rs`): the shift. The bytes the circuit places into the block are
+`64` consecutive bytes of `S = W ‖ X ‖ Y`, from byte `s` of it, `s` in `0..16`. `s = 7` puts `W`'s
+last `25` bytes at `0..25`, `X` at `25..57` and `Y`'s first `7` at `57..64`. Bits `8..12` of the
+block-length word, these selector bits, hold `s XOR 7`, and are not part of the length hashed. -/
+def flockShiftSelectorBits : ℕ := 4
+
+/-- `SHIFT_DEFAULT` (`flock.rs`): the shift a zero selector means. -/
+def flockShiftDefault : ℕ := 7
+
+/-- `SHIFT_STAGES` (`flock.rs`): the shift's stages in order, each (the bit of `s` that turns it
+on, the bytes it moves, the bytes it outputs). -/
+def flockShiftStages : List (ℕ × ℕ × ℕ) := [(3, 8, 71), (2, 4, 67), (1, 2, 65), (0, 1, 64)]
+
+/-- `SHIFT_SOURCE_BYTES` (`flock.rs`): the bytes of `S` the first stage reads. -/
+def flockShiftSourceBytes : ℕ := 79
+
+/-- `shift_source(q, k)` (`flock.rs`): the bit of `X ‖ Y ‖ W` (counted from `X`'s first) that is
+bit `k` of byte `q` of `S = W ‖ X ‖ Y`. -/
+def flockShiftSource (q k : ℕ) : ℕ :=
+  if q < 32 then 512 + 8 * q + k
+  else if q < 64 then 8 * (q - 32) + k
+  else 256 + 8 * (q - 64) + k
 
 /-- A word of the circuit walk: its `32` bits, each a linear combination of the columns' weights
 (`Word`, `flock.rs`). -/
@@ -2372,10 +2389,13 @@ def flockAdd3 (w : Array E) (rows : FlockRows) (x y z : FlockWord) (base : ℕ) 
 
 /-- `blake3_row_values(column_weights)` (`flock.rs`): `A₀ w` and `B₀ w`, by one forward walk of the
 circuit: the identity rows of the chaining value, the message, the metadata and `X`, `Y`, `W`
-against the constant column; the state `v` from the chaining value, the IV and the metadata; the
-effective message, the slots XOR the placed `X`/`Y`/`W` bits; the seven rounds of eight `G`s, each
-two fused and two plain adds over `184` rows; the output words `h ⊕ v[w] ⊕ v[w + 8]` as linear
-rows; the constant row. -/
+against the constant column; the state `v` from the chaining value, the IV and the metadata, the
+block-length word's selector bits left out of it; the shift, stage by stage (`flockShiftStages`),
+stage row `base + 8i + k` having `A` = the stage's bit of `s` (its selector slot, plus the constant
+where the default shift has the bit) and `B` = byte `i` plus byte `i + step`, bit `k`, the stage's
+output byte `i` plus the row's slot; the effective message, the slots XOR the placed bytes; the
+seven rounds of eight `G`s, each two fused and two plain adds over `184` rows; the output words
+`h ⊕ v[w] ⊕ v[w + 8]` as linear rows; the constant row. -/
 def blake3RowValues (w : Array E) : Array E × Array E :=
   let size := 2 ^ blake3R1csLogSize
   let constant := blake3ConstantColumn
@@ -2388,6 +2408,8 @@ def blake3RowValues (w : Array E) : Array E × Array E :=
   let gatesBase := 1280
   let gateStride := 184
   let xBase := gatesBase + gateStride * blake3Sigma.length * blake3GLanes.length
+  let shiftBase := xBase + 768
+  let selectorBase := finalFlag + 8
   let rows : FlockRows := ([(0, 256), (messageBase, 512), (counterLow, 128), (xBase, 768)] :
       List (ℕ × ℕ)).foldl (fun rows (base, length) ↦
     (List.range length).foldl (fun rows i ↦ rows.push (base + i, w.getD (base + i) 0, one)) rows)
@@ -2396,12 +2418,33 @@ def blake3RowValues (w : Array E) : Array E × Array E :=
   let state : Array FlockWord := Array.ofFn (n := 16) fun word ↦
     if word.val < 8 then flockSlots w (32 * word.val)
     else if word.val < 12 then flockLiteral w (iv.getD (word.val - 8) 0).toNat
-    else flockSlots w ([counterLow, counterHigh, finalFlag, lastNodeFlag].getD (word.val - 12) 0)
+    else
+      let slots :=
+        flockSlots w ([counterLow, counterHigh, finalFlag, lastNodeFlag].getD (word.val - 12) 0)
+      -- the block-length word's selector bits are not part of the length hashed
+      if word.val = 14 then Array.ofFn (n := 32) fun bit ↦
+        if 8 ≤ bit.val ∧ bit.val < 8 + flockShiftSelectorBits then 0 else slots.getD bit.val 0
+      else slots
+  let source : Array (Array E) := Array.ofFn (n := flockShiftSourceBytes) fun q ↦
+    Array.ofFn (n := 8) fun k ↦ w.getD (xBase + flockShiftSource q.val k.val) 0
+  let shifted := flockShiftStages.foldl
+    (fun (st : FlockRows × Array (Array E) × ℕ) (selectorBit, step, outputs) ↦
+      let (rows, placed, stageBase) := st
+      let selector := w.getD (selectorBase + selectorBit) 0 +
+        if (flockShiftDefault >>> selectorBit) % 2 = 1 then one else 0
+      let rows := (List.range outputs).foldl (fun rows i ↦
+        (List.range 8).foldl (fun rows k ↦
+          rows.push (stageBase + 8 * i + k, selector,
+            (placed.getD i #[]).getD k 0 + (placed.getD (i + step) #[]).getD k 0)) rows) rows
+      let placed : Array (Array E) := Array.ofFn (n := outputs) fun i ↦
+        Array.ofFn (n := 8) fun k ↦
+          (placed.getD i.val #[]).getD k.val 0 + w.getD (stageBase + 8 * i.val + k.val) 0
+      (rows, placed, stageBase + 8 * outputs)) (rows, source, shiftBase)
+  let rows := shifted.1
+  let placed := shifted.2.1
   let message : Array FlockWord := Array.ofFn (n := 16) fun i ↦ Array.ofFn (n := 32) fun j ↦
     w.getD (messageBase + 32 * i.val + j.val) 0 +
-      match flockRelocationSource (32 * i.val + j.val) with
-      | some source => w.getD (xBase + source) 0
-      | none => 0
+      (placed.getD ((32 * i.val + j.val) / 8) #[]).getD ((32 * i.val + j.val) % 8) 0
   let walked := blake3Sigma.zipIdx.foldl (fun (st : FlockRows × Array FlockWord) (sigma, round) ↦
     blake3GLanes.zipIdx.foldl (fun (st : FlockRows × Array FlockWord) (lanes, gateIndex) ↦
       let (rows, state) := st

@@ -39,14 +39,14 @@ def output1 : Fin 13 → E := fun c ↦ cellAt "d3cc66f8473d8950d7babb3a94200097
 #guard !decide (Blake3CellsRelation input1 (fun c ↦ if c = 1 then output1 0 else output1 c))
 
 def input2 : Fin 13 → E := fun c ↦ cellAt "70f1bb1cab70f0551d8fa82949a3003efb18bbb837b255e20ed56a6caf677b2a43f1463e7f5e6d4672fca499b35c374259b28b8a141f8a8cfcbdd5ae5dabfc32c053858d8c39609ec064408cebcc89ee6fa6861d941502dba867c30382e7cd5c3711fa1b2a30ddc4e154c5b59d215fd8d2bc417480ff276ae81682b4e973a5964800bf40acfda946b415eea06424d13da1eea79612521e45fda0f8988a39e456a735330e16c27d7bca1ccbeb0bee79c64e4253742d6f8d926d4c23054299381b68b5f2a693d18680652cac3966e2c621" c.val
-def output2 : Fin 13 → E := fun c ↦ cellAt "821d60115da1c6daebffc569f41c81ea038d7511c1ea4d7817d48e5509daeb54" c.val
+def output2 : Fin 13 → E := fun c ↦ cellAt "3de72cda2ecd03003d023e841f8f75d8e83e1cda03057d822f2233a81b014139" c.val
 #guard limbs (chainCell (compressCells input2) 0) == limbs (output2 0)
 #guard limbs (chainCell (compressCells input2) 1) == limbs (output2 1)
 #guard decide (Blake3CellsRelation input2 output2)
 #guard !decide (Blake3CellsRelation input2 (fun c ↦ if c = 1 then output2 0 else output2 c))
 
 def input3 : Fin 13 → E := fun c ↦ cellAt "6f3cd214c4cadcd93502e0572064cd91739358c67d60fc77e7aed36de2abb80566cc76c36a43f61207237b8924249564c3e54363af2b8cee0423ba9e3d614cdc06a5d16b79b70535505fa000f8da7681bccd85037affd88bda0181d73c4a761a9b51413701155b3694ac09b1a6447a1f77b13c8128d6213570937c0fabaf776a1550e9cdd8429617614435fba802f15ef282ed6447501cf50868ce41f02784c5373c64c945fcd8fac0a90fa7f98286cf295700a4753b1b7ed8527b9267d82d991f79f642b15dbd7faeadb4caaa950537" c.val
-def output3 : Fin 13 → E := fun c ↦ cellAt "a9e77507d1a7c8ef10b981e043ceee8c651f282705532c2e6adee0fb68876668" c.val
+def output3 : Fin 13 → E := fun c ↦ cellAt "1d14cb3a542a5e6104161f05a9a2b1427c35cc29db856d3d18f4f6f12cbcd651" c.val
 #guard limbs (chainCell (compressCells input3) 0) == limbs (output3 0)
 #guard limbs (chainCell (compressCells input3) 1) == limbs (output3 1)
 #guard decide (Blake3CellsRelation input3 output3)
@@ -60,7 +60,7 @@ def output4 : Fin 13 → E := fun c ↦ cellAt "c3c0154b14bc37928813a50341e18ad4
 #guard !decide (Blake3CellsRelation input4 (fun c ↦ if c = 1 then output4 0 else output4 c))
 
 def input5 : Fin 13 → E := fun c ↦ cellAt "45366a0f18a5d4871b1382bd16b29f58c0ae19d3ca31d0910b323d556af7ecabcf2d6147b36c68b8f5770a7c3366abfc37c41e38148231acae9444a2fcf0b76ea995c8cd1d8642cf917a6d58a1d7ba4a4597f4c28d311bc2f0d1cb2adc7494d447838d491963ce31aa6f3d1286b4d0afeb0123105d5f49e6523ca417ed1cc50d2def5513e8cdcb8bfc7ceefd73af1224ed9ee286e489d5c8897f5164860e39239d84a6e858de1a25b09c8f2ebd5d55f8c3f754ef3e7c41cb19a9c3aae1f82880a048f7ac5210e310781b1e3b076c882d" c.val
-def output5 : Fin 13 → E := fun c ↦ cellAt "927cad14df148223f0b6fd4b3c0d89c87ae2e52bdc8354ac347afe30c12e6d18" c.val
+def output5 : Fin 13 → E := fun c ↦ cellAt "d7a956041067b422fbc42637a878536cd09ee4a3deb3f63e9c905611f75e0213" c.val
 #guard limbs (chainCell (compressCells input5) 0) == limbs (output5 0)
 #guard limbs (chainCell (compressCells input5) 1) == limbs (output5 1)
 #guard decide (Blake3CellsRelation input5 output5)

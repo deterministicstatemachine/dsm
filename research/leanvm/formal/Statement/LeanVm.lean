@@ -89,8 +89,8 @@ def leanVmHonestProver : HonestProver :=
 
 /-- **The committed size of an execution**: the number of cells the honest prover commits to, every
 committed column at its table's height, the least power of two holding the table's rows (`1` for no
-row), and at least `2^9` for the `KECCAK` table (`TABLE_LOG_FLOORS`,
-`crates/verifier/src/layout.rs`). The memory has three columns of `2^κ` rows (its two limbs and
+row), and at least `2^9` for the `KECCAK` table and `2^3` for the `BLAKE3` table
+(`TABLE_LOG_FLOORS`, `crates/verifier/src/layout.rs`). The memory has three columns of `2^κ` rows (its two limbs and
 its final counts), and the bytecode's counts one of `2^logSize` rows (`NUM_GLOBAL_COLUMNS`,
 `layout.rs`, `kappas`). Each opcode has a table of one row per instruction of
 that opcode the execution executes (`Execution.opcodeCount`), with `13, 13, 7, 14, 14, 28`
@@ -99,15 +99,21 @@ committed columns for `XOR`, `MUL_NATIVE`, `SET_CONSTANT`, `DEREF`, `JUMP`, `KEC
 `q_keccak`'s slots and the `25` output lanes are not committed, `layout.rs`); and
 `q_keccak` has `2^6` rows per row of the `KECCAK` table; in the research build, `BLAKE3` has `28`
 committed columns (of its `58`, the `30` value limbs are `q_flock`'s words, `layout.rs`) and
-`q_flock` `2^8` rows per row of the `BLAKE3` table. -/
+`q_flock` `2^8` rows per row of the `BLAKE3` table. The `BLAKE3` table's columns and `q_flock` are
+committed in two pieces, not at the table's height (`blake3Pieces`; `blake3_pieces`, `layout.rs`):
+the first half of the table's height, then that size halved up to twice, as the rows past the
+first half allow; the rows past the second piece are not committed. -/
 noncomputable def Semantics.Execution.committedSize {program : LeanIsaProgram}
     (execution : Execution program) : ℕ :=
   let height (op : Opcode) : ℕ := 2 ^ Nat.clog 2 (execution.opcodeCount op)
   let keccakHeight : ℕ := 2 ^ max (Nat.clog 2 (execution.opcodeCount .keccak)) 9
+  let blake3 := blake3Pieces (execution.opcodeCount .blake3)
+    (max (Nat.clog 2 (execution.opcodeCount .blake3)) (blake3PieceSteps + 1))
+  let blake3Rows : ℕ := 2 ^ blake3.1 + 2 ^ blake3.2
   3 * 2 ^ execution.logMemorySize + 2 ^ program.logSize +
     13 * height .xor + 13 * height .mulNative + 7 * height .setConstant + 14 * height .deref +
     14 * height .jump + 28 * keccakHeight + 2 ^ 6 * keccakHeight +
-    28 * height .blake3 + 2 ^ 8 * height .blake3
+    28 * blake3Rows + 2 ^ 8 * blake3Rows
 
 /-! ### The experiment -/
 
