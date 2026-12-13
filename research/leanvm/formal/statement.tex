@@ -635,6 +635,21 @@ chains the Rust's, the bytecode claim holding (\lean{DeferredBytecodeClaim.Holds
 matrix claim holding (\lean{DeferredMatrixClaim.Holds}). \lean{AggregateSound}'s event takes the
 first only, and is unchanged; no end statement uses \lean{RootChecked} yet.
 
+Also in \lean{Corollaries.lean}, research build, definitions only, for a cross-level theorem in a
+relativized model (route R): the guest's execution semantics over a permutation $p$ in place of
+Keccak-f[1600] (\lean{executeWithP}, \lean{runP}, \lean{ValidExecutionP}: every instruction as
+before, \texttt{KECCAK}'s output $p$ of its input; at $p$ = Keccak-f[1600] these are today's
+semantics, proved equal in \lean{lean_vm}, \lean{validExecutionP_keccakF1600}); validity as far as
+the lazily sampled $\pi$ is recorded (\lean{ValidExecutionLogged}); the ideal and the deployed
+cross-level experiments; an assumption \lean{KeccakInstantiation}, \emph{never proved}, that the
+deployed experiment's failure probability exceeds the ideal one's by at most $\delta$ for adversaries
+of bounded size (no $\delta$ is claimed, and no standard falsifiable assumption on Keccak is known to
+imply it for recursive Fiat-Shamir); and three open drafts, \lean{ExtractionWellFounded} (extracted
+children rank strictly below their parents outside a guessed permutation value),
+\lean{CrossLevelSoundIdeal} (bound \lean{crossLevelBound}, no assumption) and
+\lean{CrossLevelSoundKeccak} (bound plus $\delta$, under \lean{KeccakInstantiation}). Their event
+does not yet include the node relation over $p$. None is an end statement, and none is proved.
+
 Two Keccaks meet here. The verifier of step 1 runs on $\pi$: Keccak-256 is the sponge over $\pi$,
 Keccak-f is $\pi$, and its transcript starts from the IV computed over $\pi$, while the digest's
 seed $iv_G$ is the IV over the deployed Keccak. The digest, \lean{NodeRelation} (the children's proofs, the signatures, the

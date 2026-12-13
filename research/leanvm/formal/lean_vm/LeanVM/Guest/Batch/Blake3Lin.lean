@@ -1,8 +1,8 @@
 /-
   LeanVM.Guest.Batch.Blake3Lin
 
-  Groundwork for `BatchingMatrixSound`: the pieces of `blake3RowValues` are linear in its
-  column weights.
+  Groundwork for `BatchingMatrixSound`: `blake3RowValues` is linear in its column weights, the
+  matrices `A₀`, `B₀` applied to them.
 -/
 
 module
@@ -11,7 +11,7 @@ public import LeanVM.Protocol.Whir.Complete.Tables
 public import Statement.LeanVmVerifier
 
 /-!
-# The circuit walk is linear, piece by piece
+# The circuit walk is linear
 
 `blake3RowValues w` (`blake3_row_values`, `crates/verifier/src/flock.rs`) walks BLAKE3's circuit
 once forward: every value it writes is a sum of column weights, at a row its index fixes. This
@@ -20,10 +20,27 @@ file names the step functions it folds, as written there (`gateE`, `gateStepE`, 
 `majorityE`, `add3StepE`), and proves, for three weight arrays `u`, `v`, `w = a • u + b • v`,
 that each piece maps related inputs to related outputs (`LinE`, `LinA`, `LinR`, `LinW`):
 the adders (`lin_add`, `lin_add3`), the slots and literals, `flockXor`, `flockRotr`, the first
-rows, the shift, the state, the source and the message.
+rows, the shift, the state, the source, the message, a round's gate (`lin_gate`, `lin_gateStep`),
+the output words (`lin_out`) and the last fold into the two arrays (`lin_fin`, through
+`array_foldl_range`, which reads three related row lists at one index list). Then the whole walk:
+`lin_blake3RowValues`, both arrays of `blake3RowValues w` are `a` times those of `u` plus `b` times
+those of `v` (`LinPair`).
 
-Not here yet: the rounds' gate (`gateE`; a direct proof timed out at `whnf`), the whole walk,
-and the matrix view `A₀`, `B₀` that `BatchingMatrixSound` needs.
+The walk's proof never evaluates the circuit: it rewrites `blake3RowValues` by its equation,
+generalizes the concrete lists it folds over (`blake3Sigma.zipIdx`, `blake3GLanes.zipIdx`,
+`flockShiftStages`, the first rows' list) and each fold's result, and takes every pair apart
+before a projection is read, so neither the elaborator nor the kernel unfolds a fold over a
+concrete list (a definitional `blake3RowValues w = …` restatement does, and runs out of
+recursion depth). Inside a round the steps are the source's own `fun`s, so the gate is proved there
+the way `lin_gate` proves it, not by unifying with `gateE`.
+
+The matrix view: `A₀[r][c]` and `B₀[r][c]` are row `r` of the walk on the unit weight at column
+`c` (`matA0`, `matB0`), and for weights on the `2^blake3R1csLogSize` columns
+`(A₀ w)[r] = Σ_c A₀[r][c] · w[c]` and likewise for `B₀` (`getD_blake3RowValues_fst`, `_snd`), by
+linearity from `w`'s first `k` columns to its first `k + 1` (`getD_fst_partialW`).
+
+Not here yet: the cube-sum factorization, the matrix batch's doom spec and the random-permutation
+bound, the rest of `BatchingMatrixSound`.
 -/
 
 namespace LeanVM.Guest.Batch.Lin
@@ -433,6 +450,300 @@ theorem lin_source (hw : LinA a b u v w) (xBase : ℕ) :
 theorem lin_message (hw : LinA a b u v w) {P₁ P₂ P₃ : Array (Array E)} (hP : LinW a b P₁ P₂ P₃) :
     LinW a b (messageE u P₁) (messageE v P₂) (messageE w P₃) :=
   linW_ofFn fun _ ↦ linA_ofFn fun _ ↦ linE_add (hw.get _) ((hP.get _).get _)
+
+def WalkRel (a b : E) (s₁ s₂ s₃ : FlockRows × Array FlockWord) : Prop :=
+  LinR a b s₁.1 s₂.1 s₃.1 ∧ LinW a b s₁.2 s₂.2 s₃.2
+
+theorem lin_gate (hw : LinA a b u v w) {M₁ M₂ M₃ : Array FlockWord} (hM : LinW a b M₁ M₂ M₃)
+    (sigma : List ℕ) (round : ℕ) (s₁ s₂ s₃ : FlockRows × Array FlockWord) (x : List ℕ × ℕ)
+    (hs : WalkRel a b s₁ s₂ s₃) :
+    WalkRel a b (gateE u M₁ sigma round s₁ x) (gateE v M₂ sigma round s₂ x)
+      (gateE w M₃ sigma round s₃ x) := by
+  obtain ⟨r₁, t₁⟩ := s₁
+  obtain ⟨r₂, t₂⟩ := s₂
+  obtain ⟨r₃, t₃⟩ := s₃
+  obtain ⟨lanes, gi⟩ := x
+  obtain ⟨hr, ht⟩ := hs
+  dsimp only at hr ht
+  unfold gateE
+  dsimp only
+  have h1 := lin_add3 hw hr (ht.get (lanes.getD 0 0)) (ht.get (lanes.getD 1 0))
+    (hM.get (sigma.getD (2 * gi) 0)) (1280 + 184 * (round * 8 + gi))
+  generalize flockAdd3 u r₁ _ _ _ _ = p₁ at h1 ⊢
+  generalize flockAdd3 v r₂ _ _ _ _ = p₂ at h1 ⊢
+  generalize flockAdd3 w r₃ _ _ _ _ = p₃ at h1 ⊢
+  obtain ⟨q₁, a₁⟩ := p₁
+  obtain ⟨q₂, a₂⟩ := p₂
+  obtain ⟨q₃, a₃⟩ := p₃
+  dsimp only at h1 ⊢
+  have hd1 := lin_rotr (lin_xor (ht.get (lanes.getD 3 0)) h1.2) 16
+  have h2 := lin_add hw h1.1 (ht.get (lanes.getD 2 0)) hd1 (1280 + 184 * (round * 8 + gi) + 61)
+  generalize flockAdd u q₁ _ _ _ = p₁ at h2 ⊢
+  generalize flockAdd v q₂ _ _ _ = p₂ at h2 ⊢
+  generalize flockAdd w q₃ _ _ _ = p₃ at h2 ⊢
+  obtain ⟨q₁, c₁⟩ := p₁
+  obtain ⟨q₂, c₂⟩ := p₂
+  obtain ⟨q₃, c₃⟩ := p₃
+  dsimp only at h2 ⊢
+  have hb1 := lin_rotr (lin_xor (ht.get (lanes.getD 1 0)) h2.2) 12
+  have h3 := lin_add3 hw h2.1 h1.2 hb1 (hM.get (sigma.getD (2 * gi + 1) 0))
+    (1280 + 184 * (round * 8 + gi) + 92)
+  generalize flockAdd3 u q₁ _ _ _ _ = p₁ at h3 ⊢
+  generalize flockAdd3 v q₂ _ _ _ _ = p₂ at h3 ⊢
+  generalize flockAdd3 w q₃ _ _ _ _ = p₃ at h3 ⊢
+  obtain ⟨q₁, e₁⟩ := p₁
+  obtain ⟨q₂, e₂⟩ := p₂
+  obtain ⟨q₃, e₃⟩ := p₃
+  dsimp only at h3 ⊢
+  have hd2 := lin_rotr (lin_xor hd1 h3.2) 8
+  have h4 := lin_add hw h3.1 h2.2 hd2 (1280 + 184 * (round * 8 + gi) + 153)
+  generalize flockAdd u q₁ _ _ _ = p₁ at h4 ⊢
+  generalize flockAdd v q₂ _ _ _ = p₂ at h4 ⊢
+  generalize flockAdd w q₃ _ _ _ = p₃ at h4 ⊢
+  obtain ⟨q₁, f₁⟩ := p₁
+  obtain ⟨q₂, f₂⟩ := p₂
+  obtain ⟨q₃, f₃⟩ := p₃
+  dsimp only at h4 ⊢
+  have hb2 := lin_rotr (lin_xor hb1 h4.2) 7
+  exact ⟨h4.1, linW_set (linW_set (linW_set (linW_set ht (lanes.getD 0 0) h3.2)
+    (lanes.getD 1 0) hb2) (lanes.getD 2 0) h4.2) (lanes.getD 3 0) hd2⟩
+
+
+theorem lin_gateStep (hw : LinA a b u v w) {M₁ M₂ M₃ : Array FlockWord}
+    (hM : LinW a b M₁ M₂ M₃) (s₁ s₂ s₃ : FlockRows × Array FlockWord) (x : List ℕ × ℕ)
+    (hs : WalkRel a b s₁ s₂ s₃) :
+    WalkRel a b (gateStepE u M₁ s₁ x) (gateStepE v M₂ s₂ x) (gateStepE w M₃ s₃ x) := by
+  obtain ⟨sigma, round⟩ := x
+  unfold gateStepE
+  dsimp only
+  exact foldl_rel3 (f₁ := gateE u M₁ sigma round) (f₂ := gateE v M₂ sigma round)
+    (f₃ := gateE w M₃ sigma round) (WalkRel a b)
+    (fun _ _ _ y h ↦ lin_gate hw hM sigma round _ _ _ y h) blake3GLanes.zipIdx hs
+
+/-- Two pairs of arrays related: both halves. -/
+structure LinPair (a b : E) (p q r : Array E × Array E) : Prop where
+  fst : LinA a b p.1 q.1 r.1
+  snd : LinA a b p.2 q.2 r.2
+
+theorem linA_replicate (n : ℕ) :
+    LinA a b (Array.replicate n 0) (Array.replicate n 0) (Array.replicate n 0) :=
+  ⟨rfl, rfl, fun i ↦ by
+    simp only [Array.getD_eq_getD_getElem?, Array.getElem?_replicate]
+    split <;> simp [LinE]⟩
+
+theorem list_foldl_range {α β : Type} (f : α → β → α) (d : β) :
+    ∀ (l : List β) (init : α),
+      l.foldl f init = (List.range l.length).foldl (fun acc i ↦ f acc (l.getD i d)) init
+  | [], _ => rfl
+  | x :: l, init => by
+    rw [List.foldl_cons, list_foldl_range f d l (f init x), List.length_cons,
+      List.range_succ_eq_map, List.foldl_cons, List.foldl_map]
+    rfl
+
+theorem array_foldl_range {α β : Type} (f : α → β → α) (d : β) (X : Array β) (init : α) :
+    X.foldl f init = (List.range X.size).foldl (fun acc i ↦ f acc (X.getD i d)) init := by
+  rw [← Array.foldl_toList, list_foldl_range f d X.toList init, Array.length_toList]
+  congr 1
+  funext acc i
+  simp only [Array.getD_eq_getD_getElem?, List.getD_eq_getElem?_getD, Array.getElem?_toList]
+
+/-- **The last fold is linear**: rows related give both arrays related. -/
+theorem lin_fin {R₁ R₂ R₃ : FlockRows} (hR : LinR a b R₁ R₂ R₃) (n : ℕ) :
+    LinPair a b (R₁.foldl finStepE (Array.replicate n 0, Array.replicate n 0))
+      (R₂.foldl finStepE (Array.replicate n 0, Array.replicate n 0))
+      (R₃.foldl finStepE (Array.replicate n 0, Array.replicate n 0)) := by
+  rw [array_foldl_range _ (0, 0, 0) R₁, array_foldl_range _ (0, 0, 0) R₂,
+    array_foldl_range _ (0, 0, 0) R₃, hR.s1, hR.s2]
+  refine foldl_rel3 (LinPair a b) ?_ (List.range R₃.size)
+    ⟨linA_replicate n, linA_replicate n⟩
+  rintro ⟨l₁, r₁⟩ ⟨l₂, r₂⟩ ⟨l₃, r₃⟩ i ⟨hl, hr⟩
+  have e1 := hR.idx1 i
+  have e2 := hR.idx2 i
+  have hl' := hR.l i
+  have hr' := hR.r i
+  generalize R₁.getD i (0, 0, 0) = x₁ at e1 hl' hr' ⊢
+  generalize R₂.getD i (0, 0, 0) = x₂ at e2 hl' hr' ⊢
+  generalize R₃.getD i (0, 0, 0) = x₃ at e1 e2 hl' hr' ⊢
+  obtain ⟨k₁, y₁, z₁⟩ := x₁
+  obtain ⟨k₂, y₂, z₂⟩ := x₂
+  obtain ⟨k₃, y₃, z₃⟩ := x₃
+  dsimp only at e1 e2 hl' hr' ⊢
+  subst e1 e2
+  exact ⟨linA_set hl _ hl', linA_set hr _ hr'⟩
+
+theorem lin_out {T₁ T₂ T₃ : Array FlockWord} (hT : LinW a b T₁ T₂ T₃) {o₁ o₂ o₃ : E}
+    (ho : LinE a b o₁ o₂ o₃) (L : List ℕ) {R₁ R₂ R₃ : FlockRows} (hR : LinR a b R₁ R₂ R₃) :
+    LinR a b (L.foldl (outStepE T₁ o₁) R₁) (L.foldl (outStepE T₂ o₂) R₂)
+      (L.foldl (outStepE T₃ o₃) R₃) :=
+  foldl_rel3 (LinR a b) (fun s₁ s₂ s₃ word h ↦ by
+    unfold outStepE
+    exact foldl_rel3 (LinR a b) (fun _ _ _ bit h' ↦
+      linR_push h' (256 + 32 * word + bit)
+        ((lin_xor (hT.get word) (hT.get (word + 8))).get bit) ho) (List.range 32) h) L hR
+
+theorem lin_blake3RowValues (hw : LinA a b u v w) :
+    LinPair a b (blake3RowValues u) (blake3RowValues v) (blake3RowValues w) := by
+  have hone : LinE a b (u.getD blake3ConstantColumn 0) (v.getD blake3ConstantColumn 0)
+      (w.getD blake3ConstantColumn 0) := hw.get _
+  rw [blake3RowValues.eq_1, blake3RowValues.eq_1, blake3RowValues.eq_1]
+  generalize blake3Sigma.zipIdx = SL
+  generalize blake3GLanes.zipIdx = lanesL
+  generalize flockShiftStages = stagesL
+  generalize ([(0, 256), (640, 512), (1152, 128), ((1280 + 184 * blake3Sigma.length * blake3GLanes.length), 768)] : List (ℕ × ℕ)) = L0
+  generalize hP₁ : List.foldl _ _ stagesL = P₁
+  generalize hP₂ : List.foldl _ _ stagesL = P₂
+  generalize hP₃ : List.foldl _ _ stagesL = P₃
+  have hsh : ShiftRel a b P₁ P₂ P₃ := by
+    rw [← hP₁, ← hP₂, ← hP₃]
+    exact lin_shift hw hone (1216 + 8) stagesL
+      (i₁ := (L0.foldl (rows0StepE u (u.getD blake3ConstantColumn 0)) #[], sourceE u (1280 + 184 * blake3Sigma.length * blake3GLanes.length), (1280 + 184 * blake3Sigma.length * blake3GLanes.length) + 768))
+      (i₂ := (L0.foldl (rows0StepE v (v.getD blake3ConstantColumn 0)) #[], sourceE v (1280 + 184 * blake3Sigma.length * blake3GLanes.length), (1280 + 184 * blake3Sigma.length * blake3GLanes.length) + 768))
+      (i₃ := (L0.foldl (rows0StepE w (w.getD blake3ConstantColumn 0)) #[], sourceE w (1280 + 184 * blake3Sigma.length * blake3GLanes.length), (1280 + 184 * blake3Sigma.length * blake3GLanes.length) + 768))
+      ⟨lin_rows0 hw hone L0 linR_empty, lin_source hw (1280 + 184 * blake3Sigma.length * blake3GLanes.length), rfl, rfl⟩
+  clear hP₁ hP₂ hP₃
+  generalize hW₁ : List.foldl _ _ SL = W₁
+  generalize hW₂ : List.foldl _ _ SL = W₂
+  generalize hW₃ : List.foldl _ _ SL = W₃
+  have hW : WalkRel a b W₁ W₂ W₃ := by
+    rw [← hW₁, ← hW₂, ← hW₃]
+    refine foldl_rel3 (WalkRel a b) (fun s₁ s₂ s₃ x h ↦ ?_) SL ⟨hsh.1, lin_state hw⟩
+    obtain ⟨sigma, round⟩ := x
+    dsimp only
+    have hM := lin_message hw hsh.2.1
+    unfold messageE at hM
+    refine foldl_rel3 (WalkRel a b) (fun t₁ t₂ t₃ y hy ↦ ?_) lanesL h
+    obtain ⟨r₁, t₁⟩ := t₁
+    obtain ⟨r₂, t₂⟩ := t₂
+    obtain ⟨r₃, t₃⟩ := t₃
+    obtain ⟨lanes, gi⟩ := y
+    obtain ⟨hr, ht⟩ := hy
+    dsimp only at hr ht ⊢
+    have h1 := lin_add3 hw hr (ht.get (lanes.getD 0 0)) (ht.get (lanes.getD 1 0))
+      (hM.get (sigma.getD (2 * gi) 0)) (1280 + 184 * (round * 8 + gi))
+    generalize flockAdd3 u r₁ _ _ _ _ = p₁ at h1 ⊢
+    generalize flockAdd3 v r₂ _ _ _ _ = p₂ at h1 ⊢
+    generalize flockAdd3 w r₃ _ _ _ _ = p₃ at h1 ⊢
+    obtain ⟨q₁, a₁⟩ := p₁
+    obtain ⟨q₂, a₂⟩ := p₂
+    obtain ⟨q₃, a₃⟩ := p₃
+    dsimp only at h1 ⊢
+    have hd1 := lin_rotr (lin_xor (ht.get (lanes.getD 3 0)) h1.2) 16
+    have h2 := lin_add hw h1.1 (ht.get (lanes.getD 2 0)) hd1 (1280 + 184 * (round * 8 + gi) + 61)
+    generalize flockAdd u q₁ _ _ _ = p₁ at h2 ⊢
+    generalize flockAdd v q₂ _ _ _ = p₂ at h2 ⊢
+    generalize flockAdd w q₃ _ _ _ = p₃ at h2 ⊢
+    obtain ⟨q₁, c₁⟩ := p₁
+    obtain ⟨q₂, c₂⟩ := p₂
+    obtain ⟨q₃, c₃⟩ := p₃
+    dsimp only at h2 ⊢
+    have hb1 := lin_rotr (lin_xor (ht.get (lanes.getD 1 0)) h2.2) 12
+    have h3 := lin_add3 hw h2.1 h1.2 hb1 (hM.get (sigma.getD (2 * gi + 1) 0))
+      (1280 + 184 * (round * 8 + gi) + 92)
+    generalize flockAdd3 u q₁ _ _ _ _ = p₁ at h3 ⊢
+    generalize flockAdd3 v q₂ _ _ _ _ = p₂ at h3 ⊢
+    generalize flockAdd3 w q₃ _ _ _ _ = p₃ at h3 ⊢
+    obtain ⟨q₁, e₁⟩ := p₁
+    obtain ⟨q₂, e₂⟩ := p₂
+    obtain ⟨q₃, e₃⟩ := p₃
+    dsimp only at h3 ⊢
+    have hd2 := lin_rotr (lin_xor hd1 h3.2) 8
+    have h4 := lin_add hw h3.1 h2.2 hd2 (1280 + 184 * (round * 8 + gi) + 153)
+    generalize flockAdd u q₁ _ _ _ = p₁ at h4 ⊢
+    generalize flockAdd v q₂ _ _ _ = p₂ at h4 ⊢
+    generalize flockAdd w q₃ _ _ _ = p₃ at h4 ⊢
+    obtain ⟨q₁, f₁⟩ := p₁
+    obtain ⟨q₂, f₂⟩ := p₂
+    obtain ⟨q₃, f₃⟩ := p₃
+    dsimp only at h4 ⊢
+    have hb2 := lin_rotr (lin_xor hb1 h4.2) 7
+    exact ⟨h4.1, linW_set (linW_set (linW_set (linW_set ht (lanes.getD 0 0) h3.2)
+      (lanes.getD 1 0) hb2) (lanes.getD 2 0) h4.2) (lanes.getD 3 0) hd2⟩
+  clear hW₁ hW₂ hW₃
+  obtain ⟨R₁, T₁⟩ := W₁
+  obtain ⟨R₂, T₂⟩ := W₂
+  obtain ⟨R₃, T₃⟩ := W₃
+  obtain ⟨hR, hT⟩ := hW
+  dsimp only at hR hT ⊢
+  exact lin_fin (linR_push (lin_out hT hone (List.range 8) hR) _ hone hone) _
+
+/-! ## The matrix view -/
+
+/-- The unit weight at column `c`: `1` there, `0` at every other of the `2^blake3R1csLogSize`
+columns. -/
+def unitW (c : ℕ) : Array E :=
+  Array.ofFn (n := 2 ^ blake3R1csLogSize) fun i ↦ if i.val = c then 1 else 0
+
+/-- `w`'s first `k` columns, the rest zero. -/
+def partialW (w : Array E) (k : ℕ) : Array E :=
+  Array.ofFn (n := 2 ^ blake3R1csLogSize) fun i ↦ if i.val < k then w.getD i.val 0 else 0
+
+/-- `A₀[r][c]`: row `r` of the walk on the unit weight at `c` (`A₀ w`'s array). -/
+def matA0 (r c : ℕ) : E := (blake3RowValues (unitW c)).1.getD r 0
+
+/-- `B₀[r][c]`: row `r` of the walk on the unit weight at `c` (`B₀ w`'s array). -/
+def matB0 (r c : ℕ) : E := (blake3RowValues (unitW c)).2.getD r 0
+
+theorem lin_partialW_zero (w : Array E) :
+    LinA 0 0 (partialW w 0) (partialW w 0) (partialW w 0) := by
+  refine ⟨rfl, rfl, fun i ↦ ?_⟩
+  unfold LinE partialW
+  simp only [getD_ofFn']
+  split_ifs <;> first | (exfalso; omega) | ring1
+
+theorem lin_partialW_succ (w : Array E) (k : ℕ) :
+    LinA 1 (w.getD k 0) (partialW w k) (unitW k) (partialW w (k + 1)) := by
+  refine ⟨by simp [partialW], by simp [partialW, unitW], fun i ↦ ?_⟩
+  unfold LinE partialW unitW
+  simp only [getD_ofFn']
+  split_ifs <;> first | (exfalso; omega) | ring1 | (subst_vars; ring1)
+
+/-- **`A₀ w`, row by row**, on `w`'s first `k` columns: `Σ_(c < k) A₀[r][c] · w[c]`. -/
+theorem getD_fst_partialW (w : Array E) (r : ℕ) :
+    ∀ k, (blake3RowValues (partialW w k)).1.getD r 0 =
+      ∑ c ∈ range k, matA0 r c * w.getD c 0
+  | 0 => by
+    rw [(lin_blake3RowValues (lin_partialW_zero w)).fst.get r]
+    simp
+  | k + 1 => by
+    rw [(lin_blake3RowValues (lin_partialW_succ w k)).fst.get r, getD_fst_partialW w r k,
+      sum_range_succ]
+    unfold matA0
+    ring
+
+/-- **`B₀ w`, row by row**, on `w`'s first `k` columns. -/
+theorem getD_snd_partialW (w : Array E) (r : ℕ) :
+    ∀ k, (blake3RowValues (partialW w k)).2.getD r 0 =
+      ∑ c ∈ range k, matB0 r c * w.getD c 0
+  | 0 => by
+    rw [(lin_blake3RowValues (lin_partialW_zero w)).snd.get r]
+    simp
+  | k + 1 => by
+    rw [(lin_blake3RowValues (lin_partialW_succ w k)).snd.get r, getD_snd_partialW w r k,
+      sum_range_succ]
+    unfold matB0
+    ring
+
+theorem partialW_size (w : Array E) (hw : w.size = 2 ^ blake3R1csLogSize) :
+    partialW w (2 ^ blake3R1csLogSize) = w := by
+  apply Array.ext
+  · simp [partialW, hw]
+  · intro i h₁ h₂
+    simp only [partialW, Array.getElem_ofFn]
+    have hi : i < 2 ^ blake3R1csLogSize := by simpa [partialW] using h₁
+    simp [hi, Array.getD_eq_getD_getElem?, h₂]
+
+/-- **The walk is the matrices applied to the weights**: for weights on the
+`2^blake3R1csLogSize` columns, `(A₀ w)[r] = Σ_c A₀[r][c] · w[c]`. -/
+theorem getD_blake3RowValues_fst (w : Array E) (hw : w.size = 2 ^ blake3R1csLogSize) (r : ℕ) :
+    (blake3RowValues w).1.getD r 0 =
+      ∑ c ∈ range (2 ^ blake3R1csLogSize), matA0 r c * w.getD c 0 := by
+  rw [← getD_fst_partialW, partialW_size w hw]
+
+/-- `(B₀ w)[r] = Σ_c B₀[r][c] · w[c]`. -/
+theorem getD_blake3RowValues_snd (w : Array E) (hw : w.size = 2 ^ blake3R1csLogSize) (r : ℕ) :
+    (blake3RowValues w).2.getD r 0 =
+      ∑ c ∈ range (2 ^ blake3R1csLogSize), matB0 r c * w.getD c 0 := by
+  rw [← getD_snd_partialW, partialW_size w hw]
 
 end Rel
 
