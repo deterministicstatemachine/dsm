@@ -23,12 +23,13 @@ namespace LeanVM.Node
 open LeanVM.Parameters LeanVM.Semantics LeanVM.Protocol LeanVM.Protocol.KeccakHash
 open LeanVM.Protocol.Compile LeanVM.Protocol.Verifier
 
-/-- **The decoding `decoding` explains the statement `statement`**: it is the deployed seed,
-`statement` and a witness holding `statement`; or the decoded seed and statement, with the deployed
-seed and `statement`, give a Keccak-256 collision among the candidates. -/
+/-- **The decoding `decoding` explains the statement `statement`**: it is the deployed seed, a
+statement that agrees with `statement` on what the digest records (`DigestAgrees`), and a witness
+holding `statement`; or the decoded seed and statement, with the deployed seed and `statement`, give
+a Keccak-256 collision among the candidates. -/
 def ExplainsStatement (guest : LeanIsaProgram) (statement : NodeStatement)
     (decoding : SeedStatementAndWitness) : Prop :=
-  (decoding.seed = deployedSeed guest ∧ decoding.statement = statement ∧
+  (decoding.seed = deployedSeed guest ∧ DigestAgrees decoding.statement statement ∧
       NodeRelation (bytecodeWords guest) (deployedSeed guest) statement decoding.witness) ∨
     HasCollision
       (collisionCandidates decoding.seed decoding.statement (deployedSeed guest) statement)

@@ -164,12 +164,14 @@ theorem flockWord_stackOf (slot : ℕ) (hslot : slot < 256) (x : Fin (2 ^ s.τ 6
     ((column_stackOf prog s w flockCol not_isVirtual_flockCol _).trans
       (flockWitness_getElem prog s w slot hslot x.val x.isLt _))
 
-/-- **The Flock region of the stack of a witness holds**, when the walk computes the compression:
-its words are the honest instances'. -/
-theorem flockHolds_stackOf (hc : Flock.WalkComputes) :
+/-- **The Flock region of the stack of a witness holds**, when the walk computes the compression
+and the witness's `BLAKE3` table has the announced rows: its words are the honest instances', a
+row's below the count. -/
+theorem flockHolds_stackOf (hc : Flock.WalkComputes)
+    (hr : s.rows 6 ≤ (tableAt w 6).table.length) :
     (flockRegion prog s).Holds
       ((leanIsaInstance prog s).flockColumn (flockRegion prog s) (stackOf prog s w)) := by
-  intro x
+  intro x hxr
   have hw := fun (slot : ℕ) (hs : slot < 256) ↦ flockWord_stackOf prog s w slot hs x
   have hin : (flockRegion prog s).inputs
       ((leanIsaInstance prog s).flockColumn (flockRegion prog s) (stackOf prog s w)) x =
@@ -188,16 +190,21 @@ theorem flockHolds_stackOf (hc : Flock.WalkComputes) :
       rw [hw _ (by omega), hw _ (by omega)]
     · rfl
   rw [hin, hout]
-  exact Flock.walkComputes_instancesOf hc _ _ _ x.isLt
+  refine Flock.walkComputes_instancesOf hc _ _ _ x.isLt ?_
+  have hxr' : x.val < s.rows 6 := hxr
+  simp only [List.size_toArray, List.length_take]
+  omega
 
 /-- The stack of a witness satisfies the reductions' predicates: the Keccak predicate, and, when
-the walk computes the compression, the Flock predicate. -/
-theorem aux_stackOf (hc : Flock.WalkComputes) : (leanIsaInstance prog s).aux (stackOf prog s w) := by
-  refine ⟨fun r hr ↦ ?_, fun r hr ↦ ?_⟩
-  · obtain rfl := (Option.some.inj hr).symm
+the walk computes the compression and the witness's `BLAKE3` table has the announced rows, the
+Flock predicate. -/
+theorem aux_stackOf (hc : Flock.WalkComputes) (hr : s.rows 6 ≤ (tableAt w 6).table.length) :
+    (leanIsaInstance prog s).aux (stackOf prog s w) := by
+  refine ⟨fun r hm ↦ ?_, fun r hm ↦ ?_⟩
+  · obtain rfl := (Option.some.inj hm).symm
     exact keccakHolds_stackOf prog s w
-  · obtain rfl := (Option.some.inj hr).symm
-    exact flockHolds_stackOf prog s w hc
+  · obtain rfl := (Option.some.inj hm).symm
+    exact flockHolds_stackOf prog s w hc hr
 
 /-- A `BLAKE3` value limb's `QFLOCK` word is its `BLAKE3_SLOTS` word. -/
 theorem fSlot_of_isLimb (c : Col) (h : IsLimb c) :
@@ -250,17 +257,18 @@ theorem limb_of_row (hF : Flock.FlockWalk) (r : ℕ → K)
 /-- The verifier's `BLAKE3` padding row, by column. -/
 abbrev padR (c : ℕ) : K := (padRowK (Verifier.tables.getD 6 default)).getD c 0
 
-/-- **The padding instance is the instance of the verifier's padding row**: `blake3(0^64)`'s
-inputs, by kernel evaluation. -/
-theorem paddingInstance_eq :
-    LeanVM.Prover.Flock.paddingInstance = LeanVM.Prover.Flock.instanceOfRow padR := by
-  rw [Flock.instanceOfRow_eq]
+/-- **The padding instance's words are zero** (`instancesOf`, `Statement/Prover/Flock.lean`; the
+verifier's padding instances, constant wire `0`, `crates/verifier/src/flock.rs`). -/
+theorem paddingInstance_word (slot : ℕ) :
+    LeanVM.Prover.Flock.paddingInstance.z.getD slot 0 = 0 := by
   unfold LeanVM.Prover.Flock.paddingInstance
-  congr 1
+  simp only [Array.getD_eq_getD_getElem?, Array.getElem?_replicate]
+  split_ifs <;> rfl
 
-/-- **The verifier's padding row compresses**: its output limbs are the compression of its input
-limbs, by kernel evaluation. -/
-theorem padR_valid : Blake3CellsRelation (Flock.rowInputs padR) (Flock.rowOutputs padR) := by
+/-- **The verifier's `BLAKE3` padding row is zero** (`Table::padding`,
+`crates/verifier/src/layout.rs`), by kernel evaluation: a padding row is no compression, and the
+padding instances it reads are zero. -/
+theorem padRow_blake3 : ∀ i : Fin (width (opIdx 6)), padRow (opIdx 6) i = 0 := by
   decide +kernel
 
 /-- The `BLAKE3` padding row is zero off the value limbs. -/
@@ -376,7 +384,7 @@ private theorem cells_stackOf (hF : Flock.FlockWalk) {input : PublicInput}
     · obtain ⟨l, rfl⟩ : ∃ l : Fin 25,
           i = ⟨40 + l.val, by clear hl h1 h2 ho; have := l.isLt; rw [hw]; omega⟩ :=
         ⟨⟨i.val - 40, by omega⟩, Fin.ext (by simp only; omega)⟩
-      refine Eq.trans ?_ (column_outCol_of_aux prog _ _ (aux_stackOf prog _ w hF.1) l _).symm
+      refine Eq.trans ?_ (column_outCol_of_aux prog _ _ (aux_stackOf prog _ w hF.1 le_rfl) l _).symm
       refine (outLane_of_satisfiedBy h hs x x.isLt l).trans ?_
       simp only [KeccakRegion.state, Nat.zero_add]
       congr 3
@@ -617,7 +625,7 @@ theorem paddingHonest_stackOf (hF : Flock.FlockWalk) (hs : Sizes.ofWitness w = s
       · obtain ⟨l, rfl⟩ : ∃ l : Fin 25,
             i = ⟨40 + l.val, by clear hl h1 h2 ho; have := l.isLt; rw [hw]; omega⟩ :=
           ⟨⟨i.val - 40, by omega⟩, Fin.ext (by simp only; omega)⟩
-        refine (column_outCol_of_aux prog _ _ (aux_stackOf prog _ w hF.1) l x').trans ?_
+        refine (column_outCol_of_aux prog _ _ (aux_stackOf prog _ w hF.1 le_rfl) l x').trans ?_
         refine Eq.trans ?_ (padRow_outCol l).symm
         simp only [KeccakRegion.state, Nat.zero_add]
         refine congrArg (fun st ↦ stateLanes (keccakF1600 (laneState st)) l) (funext fun l' ↦ ?_)
@@ -653,9 +661,8 @@ theorem paddingHonest_stackOf (hF : Flock.FlockWalk) (hs : Sizes.ofWitness w = s
           have hx' : (witnessSizes w hp).rows 6 ≤ x'.val := hx
           refine (column_limb prog _ _ _ hlimb x').trans ?_
           rw [flockWord_stackOf prog _ w _ (fSlot _).isLt x', Flock.instancesOf_getD _ _ _ x'.isLt,
-            ite_eq_right (by simp; omega), fSlot_of_isLimb _ hlimb, paddingInstance_eq,
-            limb_of_row hF _ padR_valid i.val h1 h2]
-          rfl
+            ite_eq_right (by simp; omega), paddingInstance_word]
+          exact (padRow_blake3 i).symm
         · refine (column_stackOf prog (witnessSizes w hp) w ⟨⟨j + 4, hj⟩, i⟩
             (fun hv ↦ hv.elim (fun hk ↦ hk.lane_or_spare.elim hl hsp) hlimb) x).trans ?_
           refine Eq.trans ?_ (padRow_of_not_isOut ⟨j, by omega⟩ i (fun ho ↦ hl ho.isLane)
@@ -733,7 +740,8 @@ theorem m3Holds_stackOf (hF : Flock.FlockWalk) {input : PublicInput}
   · fin_cases k
     exacts [h.state_balanced, h.mem_balanced, h.bytecode_balanced]
   · exact publicLinesHold_stackOf h hs
-  · exact aux_stackOf prog s w hF.1
+  · obtain ⟨_, rfl⟩ := eq_of_ofWitness hs
+    exact aux_stackOf prog _ w hF.1 le_rfl
 
 /-- **The adaptor, completeness, with honest padding.** A witness satisfying leanISA's constraint
 system stacks, at the sizes it carries, into a column satisfying the leanISA instance's relation

@@ -533,8 +533,9 @@ theorem kappa_of_isLane {c : Col} (h : IsLane c) : kappa prog s c = s.τ 5 :=
 /-- The Keccak region: `QKECCAK`, `2 ^ τ_KECCAK` steps. -/
 def keccakRegion : KeccakRegion (shape prog s) := ⟨keccakCol, s.τ 5, rfl⟩
 
-/-- The Flock region: `QFLOCK`, `2 ^ τ_BLAKE3` instances (research build). -/
-def flockRegion : FlockRegion (shape prog s) := ⟨flockCol, s.τ 6, rfl⟩
+/-- The Flock region: `QFLOCK`, `2 ^ τ_BLAKE3` instances, the first `rows_BLAKE3` compressions, the
+`BLAKE3` table's announced rows (research build). -/
+def flockRegion : FlockRegion (shape prog s) := ⟨flockCol, s.τ 6, s.rows 6, rfl⟩
 
 /-- The state after twelve rounds the stack commits at step `x`: slots `25 … 49` of `QKECCAK`. -/
 def midState (q : Column (leanIsaμ prog s)) (x : Fin (2 ^ s.τ 5)) : KeccakState :=

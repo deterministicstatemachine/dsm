@@ -333,6 +333,10 @@ structure WSt where
   /-- The top-level chained `match`es, entered from the previous one's arms: the statement and
   the arms' offsets. -/
   entered : Array (ℕ × List ℕ) := #[]
+  /-- The last atom took a fact just ahead over a passed one that fit as well (`find`). -/
+  ambiguous : Bool := false
+  /-- Take the passed fact in that case (the atom walked again, the one after it having failed). -/
+  preferShared : Bool := false
 
 structure WCtx where
   segs : Std.HashMap ℕ GSeg
@@ -418,7 +422,12 @@ def find (p : Pos) (facts : Array Exec.Atom)
       q := q'
       fs := fs'
       n := n + 1
-      if let some r ← pred fs.back! then return (q, fs, fs.back!, r)
+      if let some r ← pred fs.back! then
+        if shared.isNone then return (q, fs, fs.back!, r)
+        unless st.preferShared do
+          modify fun st => { st with ambiguous := true }
+          return (q, fs, fs.back!, r)
+        break
   if let some (ft, r, k) := shared then
     use k
     return (p, facts, ft, r)
@@ -610,6 +619,10 @@ partial def block (ss : List Core.Stmt) (p : Pos) (facts : Array Exec.Atom) (top
   -- the arms of the chained `match` the previous one's arms jump into, with the facts passed
   -- at the chain's first dispatch (`Check.chainL` walks every arm of a chain from its book)
   let mut chainIn : Option (List ℕ × Array Exec.Atom) := none
+  -- the atom before, if it took a fact just ahead over a passed one that fit as well: the state,
+  -- position, facts and loads it started from, walked again taking the passed one if the next
+  -- atom finds no fact
+  let mut prevAmb : Option (WSt × Pos × Array Exec.Atom × Option (ℕ × ℕ × ℕ) × Core.Atom) := none
   for (s, idx) in ss.zipIdx do
     if let some (succ, _) := chainIn then
       match s with
@@ -621,15 +634,29 @@ partial def block (ss : List Core.Stmt) (p : Pos) (facts : Array Exec.Atom) (top
     -- statement after it still starts after the returned words' loads
     match s with
     | .atom _ => pure ()
-    | _ => loads := none
+    | _ => loads := none; prevAmb := none
     match s with
     | .atom a =>
+      let loads0 := loads
+      modify fun st => { st with ambiguous := false }
+      let st0 ← get
       let (p', f') ← try atom a p facts
-        catch e =>
+        catch e => do
           let st ← get
           let known := (Core.Atom.vals a).map fun v => (v.idx, st.loc.get? v.idx, st.pend.get? v.idx)
-          throw s!"{e}, the atom `{Interp.showAtom a}` (statement {idx}; cells {known})"
+          let msg := s!"{e}, the atom `{Interp.showAtom a}` (statement {idx}; cells {known})"
+          match prevAmb with
+          | none => throw msg
+          | some (stP, pP, fP, lP, aP) =>
+            set { stP with preferShared := true }
+            let (p1, f1) ← try atom aP pP fP catch _ => throw msg
+            modify fun st => { st with preferShared := false, ambiguous := false }
+            let l1 := if p1 != pP then none else lP
+            if top then
+              modify fun st => { st with marks := st.marks.push (idx, p1, f1.size, l1), curTop := idx }
+            try atom a p1 f1 catch _ => throw msg
       if p' != p then loads := none
+      prevAmb := if (← get).ambiguous then some (st0, p, facts, loads0, a) else none
       p := p'
       facts := f'
     | .ite c z n =>

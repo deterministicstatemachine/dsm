@@ -352,17 +352,26 @@ def collisionCandidates (seed : Digest) (statement : NodeStatement) (seed' : Dig
 def HasCollision (pairs : List (List UInt8 × List UInt8)) : Prop :=
   ∃ p ∈ pairs, p.1 ≠ p.2 ∧ keccak256 p.1 = keccak256 p.2
 
-/-- **The statement's digest binds the seed and the statement**: two statements whose deferred
-claims have the shape of one bytecode and whose digests (under two seeds) are equal are the same
-statement under the same seed, or one of the candidate pairs is a Keccak-256 collision. The shape
-fixes the length of the deferred claim's point, which the digest does not record. Proved by
-`LeanVM.Guest.Binding.digest_binds`. -/
+/-- **What a statement's digest records of it**: its claims, its two deferred claims, and its vault
+chains' cells (`Vault.vaultCells`), which keep only the first `Vault.vaultSlots` chains, each
+32-byte field's first 32 bytes and the generation's low 16 hexadecimal digits (`vault_cells`,
+`crates/aggregation/src/statement.rs`): two statements agree when these are equal. -/
+def DigestAgrees (statement statement' : NodeStatement) : Prop :=
+  statement.claims = statement'.claims ∧ statement.deferredClaim = statement'.deferredClaim ∧
+    statement.matrixClaim = statement'.matrixClaim ∧
+    Vault.vaultCells statement.vaults = Vault.vaultCells statement'.vaults
+
+/-- **The statement's digest binds the seed and what it records of the statement**: two statements
+whose deferred claims have the shape of one bytecode and whose digests (under two seeds) are equal
+agree (`DigestAgrees`) under the same seed, or one of the candidate pairs is a Keccak-256
+collision. The shape fixes the length of the deferred claim's point, which the digest does not
+record. Proved by `LeanVM.Guest.Binding.digest_binds`. -/
 def StatementDigestBinds : Prop :=
   ∀ (bytecode : List K) (seed seed' : Digest) (statement statement' : NodeStatement),
     statement.deferredClaim.HasBytecodeShape bytecode →
     statement'.deferredClaim.HasBytecodeShape bytecode →
     statementDigest seed statement = statementDigest seed' statement' →
-    (seed = seed' ∧ statement = statement') ∨
+    (seed = seed' ∧ DigestAgrees statement statement') ∨
       HasCollision (collisionCandidates seed statement seed' statement')
 
 /-- The guest program's deployed seed: its Fiat-Shamir IV (`fs_seed`,
@@ -436,19 +445,56 @@ instance : MachineEncoding Da.MatrixWitness :=
 instance : MachineEncoding NodeClaims :=
   ⟨fun c ↦ .constructor 0 [encodeValue c.xmss, encodeValue c.sphincs, encodeValue c.daDigest]⟩
 
+/-- A byte: its number. -/
+instance : MachineEncoding UInt8 := ⟨fun x ↦ .nat x.toNat⟩
+
+instance : MachineEncoding DeferredMatrixClaim :=
+  ⟨fun c ↦ .constructor 0 [encodeValue c.point, encodeValue c.a, encodeValue c.b]⟩
+
+instance : MachineEncoding Vault.VaultChain :=
+  ⟨fun v ↦ .constructor 0 [encodeValue v.vaultId, encodeValue v.rFirst, encodeValue v.rLast,
+    encodeValue v.generation, encodeValue v.externalCommitment, encodeValue v.attemptKey,
+    encodeValue v.opDigest, encodeValue v.parent]⟩
+
+instance : MachineEncoding Vault.StateLeaf :=
+  ⟨fun l ↦ .constructor 0 [encodeValue l.ownerGenesis, encodeValue l.ownerDeviceId,
+    encodeValue l.createPosition, encodeValue l.releasePolicy, encodeValue l.storageSetId,
+    encodeValue l.generation, encodeValue l.reserveA, encodeValue l.reserveB]⟩
+
+/-- A step's kind: a constructor of tag `0`, `1`, `2` for a swap, a close, a release (its three
+fields). -/
+instance : MachineEncoding Vault.Kind where
+  encodeValue
+    | .swap => .constructor 0 []
+    | .close => .constructor 1 []
+    | .release terms verdictCell outcome =>
+      .constructor 2 [encodeValue terms, encodeValue verdictCell, encodeValue outcome]
+
+instance : MachineEncoding Vault.StepWitness :=
+  ⟨fun w ↦ .constructor 0 [encodeValue w.vaultId, encodeValue w.state, encodeValue w.tokenA,
+    encodeValue w.tokenB, encodeValue w.feeBps, encodeValue w.inIsA, encodeValue w.amountIn,
+    encodeValue w.amountOut, encodeValue w.kind, encodeValue w.traderGenesis,
+    encodeValue w.traderDeviceId, encodeValue w.relationshipBase,
+    encodeValue w.relationshipPresent, encodeValue w.externalCommitment, encodeValue w.attempt,
+    encodeValue w.statePath, encodeValue w.relationshipPath, encodeValue w.rPrev]⟩
+
 instance : MachineEncoding NodeStatement :=
-  ⟨fun s ↦ .constructor 0 [encodeValue s.claims, encodeValue s.deferredClaim]⟩
+  ⟨fun s ↦ .constructor 0 [encodeValue s.claims, encodeValue s.deferredClaim,
+    encodeValue s.matrixClaim, encodeValue s.vaults]⟩
 
 instance : MachineEncoding Child :=
-  ⟨fun c ↦ .constructor 0 [encodeValue c.statement, encodeValue c.freshClaim, encodeValue c.proof]⟩
+  ⟨fun c ↦ .constructor 0 [encodeValue c.statement, encodeValue c.freshClaim,
+    encodeValue c.flockMatrix, encodeValue c.proof]⟩
 
 instance : MachineEncoding BatchingHints :=
   ⟨fun h ↦ .constructor 0 [encodeValue h.lambdaGrindNonce, encodeValue h.sumcheckMessages,
-    encodeValue h.finalBytecodeValue]⟩
+    encodeValue h.finalBytecodeValue, encodeValue h.matrixGrindNonce, encodeValue h.matrixMessages,
+    encodeValue h.finalMatrixValues]⟩
 
 instance : MachineEncoding NodeWitness :=
   ⟨fun w ↦ .constructor 0 [encodeValue w.children, encodeValue w.xmssSignatures,
-    encodeValue w.sphincsSignatures, encodeValue w.daMatrix, encodeValue w.batchingHints]⟩
+    encodeValue w.sphincsSignatures, encodeValue w.daMatrix, encodeValue w.batchingHints,
+    encodeValue w.vault]⟩
 
 instance : MachineEncoding SeedStatementAndWitness :=
   ⟨fun decoding ↦ .constructor 0 [encodeValue decoding.seed, encodeValue decoding.statement,

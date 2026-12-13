@@ -22,13 +22,17 @@ public import LeanVM.Facts.ClaimBytes
 /-!
 # The statement's digest binds
 
-`statementDigest seed s` hashes the seed, the two claim lists' digests, the DA digest and the
-deferred claim's cells, each as its two lanes (`statement_digest`,
+`statementDigest seed s` hashes the seed, the two claim lists' digests, the DA digest, the vault
+chains' cells and the deferred claims' cells, each as its two lanes (`statement_digest`,
 `crates/aggregation/src/statement.rs`). Every encoding on the way is injective at a fixed width
-(`digestBytes`, 32 bytes; `claimBytesOf`, 64; `E.toBytes`, 16). So
-two statements with the same digest are equal, or one of the three Keccak-256
-hashes on the way was given two different inputs with the same output: the pairs
-`collisionCandidates` lists (`statementDigest_binds`, and `digest_binds : StatementDigestBinds`).
+(`digestBytes`, 32 bytes; `claimBytesOf`, 64; `E.toBytes`, 16), but the vault chains enter only
+through their cells (`Vault.vaultCells`: the first `Vault.vaultSlots` chains, each 32-byte field's
+first 32 bytes, the generation's low 16 hexadecimal digits). So two statements with the same digest
+agree on what it records (`DigestAgrees`: the claims, the two deferred claims, the vault cells), or
+one of the three Keccak-256 hashes on the way was given two different inputs with the same output:
+the pairs `collisionCandidates` lists (`statementDigest_binds`, and
+`digest_binds : StatementDigestBinds`). The node relation reads of its statement only the claims and
+the deferred claim (`nodeRelation_of_agrees`).
 
 The deferred claim's cells carry no lengths: `[x] ++ [y]` and `[x, y] ++ []` are the same cells.
 The binding needs the two deferred claims' points to have the same length, which
@@ -136,8 +140,41 @@ theorem cells_inj {c c' : DeferredBytecodeClaim}
   subst h1 h2
   rfl
 
-/-- The outer preimage determines the seed, the two claim lists' digests, the DA digest and, at a
-fixed point length, the deferred claim. -/
+/-- Two deferred matrix claims with the same cells are equal: the last two cells are the values,
+the rest the point. -/
+theorem matrixCells_inj {c c' : DeferredMatrixClaim} (h : c.cells = c'.cells) : c = c' := by
+  obtain ⟨p, a, b⟩ := c
+  obtain ⟨p', a', b'⟩ := c'
+  simp only [DeferredMatrixClaim.cells] at h
+  have hl : p.length = p'.length := by
+    have := congrArg List.length h
+    simp only [List.length_append, List.length_cons, List.length_nil] at this
+    omega
+  obtain ⟨h1, h2⟩ := List.append_inj h hl
+  simp only [List.cons.injEq, and_true] at h2
+  obtain ⟨rfl, rfl⟩ := h2
+  subst h1
+  rfl
+
+theorem length_vaultCells (chains : List Vault.VaultChain) :
+    (Vault.vaultCells chains).length = 16 * Vault.vaultSlots := by
+  have hc : ∀ v : Vault.VaultChain, (Vault.chainCells v).length = 16 := fun v ↦ by
+    simp [Vault.chainCells, Vault.cells32]
+  have hle : ((chains.take Vault.vaultSlots).flatMap Vault.chainCells).length ≤
+      16 * Vault.vaultSlots := by
+    rw [List.length_flatMap]
+    have : ∀ l : List Vault.VaultChain, (l.map fun v ↦ (Vault.chainCells v).length).sum =
+        16 * l.length := fun l ↦ by
+      induction l with
+      | nil => rfl
+      | cons v l ih => rw [List.map_cons, List.sum_cons, ih, hc, List.length_cons]; ring
+    rw [this, List.length_take]
+    exact Nat.mul_le_mul_left _ (min_le_left _ _)
+  simp only [Vault.vaultCells, List.length_append, List.length_replicate]
+  omega
+
+/-- The outer preimage determines the seed, the two claim lists' digests, the DA digest, the vault
+chains' cells and, at a fixed point length, the deferred claim and the deferred matrix claim. -/
 theorem statementPreimage_inj {seed seed' : Digest} {s s' : NodeStatement}
     (hb : s.deferredClaim.bytecodePoint.length = s'.deferredClaim.bytecodePoint.length)
     (h : statementPreimage seed s = statementPreimage seed' s') :
@@ -146,29 +183,36 @@ theorem statementPreimage_inj {seed seed' : Digest} {s s' : NodeStatement}
         claimListDigest xmssPublicKeyBytes s'.claims.xmss ∧
       claimListDigest Sphincs.PublicKey.toBytes s.claims.sphincs =
         claimListDigest Sphincs.PublicKey.toBytes s'.claims.sphincs ∧
-      s.claims.daDigest = s'.claims.daDigest ∧ s.deferredClaim = s'.deferredClaim := by
+      s.claims.daDigest = s'.claims.daDigest ∧
+      Vault.vaultCells s.vaults = Vault.vaultCells s'.vaults ∧
+      s.deferredClaim = s'.deferredClaim ∧ s.matrixClaim = s'.matrixClaim := by
   unfold statementPreimage at h
-  obtain ⟨h1234, h5⟩ := List.append_inj h (by simp [digestBytes_length])
+  obtain ⟨h12345, h6⟩ := List.append_inj h (by
+    simp [digestBytes_length, List.length_flatMap, length_eBytes, length_vaultCells])
+  obtain ⟨h1234, h5⟩ := List.append_inj h12345 (by simp [digestBytes_length])
   obtain ⟨h123, h4⟩ := List.append_inj h1234 (by simp [digestBytes_length])
   obtain ⟨h12, h3⟩ := List.append_inj h123 (by simp [digestBytes_length])
   obtain ⟨h1, h2⟩ := List.append_inj h12 (by simp [digestBytes_length])
-  have hcells := flatMap_inj (n := 16) (by decide) length_eBytes (fun _ _ ↦ eBytes_inj) h5
+  have hvault := flatMap_inj (n := 16) (by decide) length_eBytes (fun _ _ ↦ eBytes_inj) h5
+  have hcells := flatMap_inj (n := 16) (by decide) length_eBytes (fun _ _ ↦ eBytes_inj) h6
+  obtain ⟨hd, hm⟩ := List.append_inj hcells (by simp [DeferredBytecodeClaim.cells, hb])
   exact ⟨digestBytes_injective h1, digestBytes_injective h2, digestBytes_injective h3,
-    digestBytes_injective h4, cells_inj hb hcells⟩
+    digestBytes_injective h4, hvault, cells_inj hb hd, matrixCells_inj hm⟩
 
 /-! ## The binding -/
 
-/-- **The statement's digest binds**, at point lengths equal on both sides: the seeds and the
-statements are equal, or a candidate pair is a Keccak-256 collision. -/
+/-- **The statement's digest binds**, at point lengths equal on both sides: the seeds are equal and
+the statements agree on what the digest records (`DigestAgrees`), or a candidate pair is a
+Keccak-256 collision. -/
 theorem statementDigest_binds_of_length {seed seed' : Digest} {s s' : NodeStatement}
     (hb : s.deferredClaim.bytecodePoint.length = s'.deferredClaim.bytecodePoint.length)
     (h : statementDigest seed s = statementDigest seed' s') :
-    (seed = seed' ∧ s = s') ∨ HasCollision (collisionCandidates seed s seed' s') := by
+    (seed = seed' ∧ DigestAgrees s s') ∨ HasCollision (collisionCandidates seed s seed' s') := by
   by_cases h0 : statementPreimage seed s = statementPreimage seed' s'
   swap
   · exact Or.inr ⟨(statementPreimage seed s, statementPreimage seed' s'),
       by simp [collisionCandidates], h0, h⟩
-  obtain ⟨hseed, hx, hp, hda, hdef⟩ := statementPreimage_inj hb h0
+  obtain ⟨hseed, hx, hp, hda, hvault, hdef, hmat⟩ := statementPreimage_inj hb h0
   by_cases h2 : claimListPreimage xmssPublicKeyBytes s.claims.xmss =
       claimListPreimage xmssPublicKeyBytes s'.claims.xmss
   swap
@@ -181,23 +225,23 @@ theorem statementDigest_binds_of_length {seed seed' : Digest} {s s' : NodeStatem
       claimListPreimage Sphincs.PublicKey.toBytes s'.claims.sphincs),
       by simp [collisionCandidates], h3, hp⟩
   left
-  refine ⟨hseed, ?_⟩
+  refine ⟨hseed, ?_, hdef, hmat, hvault⟩
   have e1 := xmssPreimage_inj h2
   have e2 := sphincsPreimage_inj h3
-  obtain ⟨⟨x, p, d⟩, c⟩ := s
-  obtain ⟨⟨x', p', d'⟩, c'⟩ := s'
-  dsimp only at e1 e2 hda hdef
-  subst e1 e2 hda hdef
+  obtain ⟨⟨x, p, d⟩, _, _, _⟩ := s
+  obtain ⟨⟨x', p', d'⟩, _, _, _⟩ := s'
+  dsimp only at e1 e2 hda
+  subst e1 e2 hda
   rfl
 
-/-- **The statement's digest binds the seed and the statement**, for two statements whose
-deferred claims have the shape of one bytecode: the seeds and the statements are equal, or one
-of the candidate pairs is a Keccak-256 collision. The shape fixes the length of the deferred
-claim's point, which its cells do not record. -/
+/-- **The statement's digest binds the seed and what it records of the statement**, for two
+statements whose deferred claims have the shape of one bytecode: the seeds are equal and the
+statements agree (`DigestAgrees`), or one of the candidate pairs is a Keccak-256 collision. The
+shape fixes the length of the deferred claim's point, which its cells do not record. -/
 theorem statementDigest_binds {b : List K} {seed seed' : Digest} {s s' : NodeStatement}
     (hs : s.deferredClaim.HasBytecodeShape b) (hs' : s'.deferredClaim.HasBytecodeShape b)
     (h : statementDigest seed s = statementDigest seed' s') :
-    (seed = seed' ∧ s = s') ∨ HasCollision (collisionCandidates seed s seed' s') :=
+    (seed = seed' ∧ DigestAgrees s s') ∨ HasCollision (collisionCandidates seed s seed' s') :=
   statementDigest_binds_of_length (hs.trans hs'.symm) h
 
 /-- **`StatementDigestBinds`** (`Statement/LeanVmGuest.lean`): `statementDigest_binds`. -/
@@ -208,14 +252,24 @@ theorem digest_binds : StatementDigestBinds :=
 
 /-- **A consumer learns the decoded statement**: it checks that the public input's digest is its
 statement `s₀`'s under the deployed seed `iv`; an execution decodes a seed and a statement `s` of
-the same digest. Then the decoded seed is `iv` and `s` is `s₀`, or a candidate pair is a
-Keccak-256 collision. -/
+the same digest. Then the decoded seed is `iv` and `s` agrees with `s₀` (`DigestAgrees`), or a
+candidate pair is a Keccak-256 collision. -/
 theorem decoded_binds {b : List K} {iv seed : Digest} {s₀ s : NodeStatement}
     {input : PublicInput} (hs₀ : s₀.deferredClaim.HasBytecodeShape b) (hs : s.deferredClaim.HasBytecodeShape b)
     (hpub : publicInputDigest input = statementDigest iv s₀)
     (hdec : statementDigest seed s = publicInputDigest input) :
-    (seed = iv ∧ s = s₀) ∨ HasCollision (collisionCandidates seed s iv s₀) :=
+    (seed = iv ∧ DigestAgrees s s₀) ∨ HasCollision (collisionCandidates seed s iv s₀) :=
   statementDigest_binds hs hs₀ (hdec.trans hpub)
+
+/-- **The node relation reads of its statement only what the digest records**: the claims and the
+deferred claim. -/
+theorem nodeRelation_of_agrees {b : List K} {seed : Digest} {s s' : NodeStatement}
+    {w : NodeWitness} (ha : DigestAgrees s s') (h : NodeRelation b seed s w) :
+    NodeRelation b seed s' w := by
+  obtain ⟨hc, hd, -, -⟩ := ha
+  unfold NodeRelation SignatureClaimsHeld DaDigestHeld DeferredClaimBatched at *
+  rw [← hc, ← hd]
+  exact h
 
 end
 end LeanVM.Guest.Binding

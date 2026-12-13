@@ -43,12 +43,13 @@ choice (`Cost/Decoder/TopEq.lean`, `decTop_eq`). That it runs no verifier, only 
   random-permutation experiment, the verifier accepts a proof of the guest on the digest of a
   statement `s` under the deployed seed, `s` of the guest's shape, while no
   execution is extracted from the proof and the adversary's transcript, or the extracted one does
-  not decode to the deployed seed, `s` and a witness holding it, nor give a Keccak-256 collision
-  among `collisionCandidates`, with probability at most the bound of `KnowledgeSoundness`.
+  not decode to the deployed seed, a statement that agrees with `s` (`DigestAgrees`) and a witness
+  holding `s`, nor give a Keccak-256 collision among `collisionCandidates`, with probability at most
+  the bound of `KnowledgeSoundness`.
 * `decode_binds`: a consumer whose statement `s₀` (its deferred claim of the bytecode's shape) has,
   under the seed
-  `iv`, the public input's digest learns that the decoded seed and statement are `iv` and `s₀`,
-  or holds an explicit Keccak-256 collision.
+  `iv`, the public input's digest learns that the decoded seed is `iv` and the decoded statement
+  agrees with `s₀`, or holds an explicit Keccak-256 collision.
 
 They rest on B2 (`b2SoundL`: the kernel-checked certificates, `VsDimsKnown`, `VsKnown` and
 the walks' obligations) and B1 (`B1.Main.main_sound_V_of_sub` with
@@ -116,13 +117,13 @@ theorem guest_knowledge : MemoryGuestKnowledge guestProgram decode := by
 /-- **What a consumer learns**: a valid execution of the guest on the digest of its statement
 `s₀` under the seed `iv` (`s₀`'s deferred claim of the bytecode's shape: `bytecode`'s `23`
 coordinates, which the outer verifier's check that it holds implies) decodes to
-`iv` and `s₀`, or its memory and `s₀` give a Keccak-256 collision among the explicit
-candidates. -/
+`iv` and a statement that agrees with `s₀` (`DigestAgrees`), or its memory and `s₀` give a
+Keccak-256 collision among the explicit candidates. -/
 theorem decode_binds {input : PublicInput} {t : Execution guestProgram}
     (hv : ValidExecution guestProgram input t)
     {iv : Digest} {s₀ : NodeStatement} (hs₀ : s₀.deferredClaim.HasBytecodeShape bytecode)
     (hpub : publicInputDigest input = statementDigest iv s₀) :
-    ((decode t.memory).seed = iv ∧ (decode t.memory).statement = s₀) ∨
+    ((decode t.memory).seed = iv ∧ DigestAgrees (decode t.memory).statement s₀) ∨
       HasCollision (collisionCandidates (decode t.memory).seed (decode t.memory).statement iv s₀) :=
   by
     obtain ⟨hd, hrel⟩ := guest_knowledge input t hv

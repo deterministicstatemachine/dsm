@@ -122,6 +122,10 @@ theorem isMultilinearFn_sum {μ : ℕ} {ι : Type} (s : Finset ι) (c : ι → E
 
 /-! ## The ring claim's weight -/
 
+/-- `sumE` is the list's sum. -/
+theorem sumE_eq_sum' (l : List E) : sumE l = l.sum := by
+  rw [sumE, List.sum_eq_foldl]
+
 /-- A product over the coordinates from `o` on, as a product over all the coordinates. -/
 theorem prod_range_shift (f : ℕ → E) (o μ : ℕ) :
     ∏ i ∈ Finset.range (μ - o), f (o + i) =
@@ -202,13 +206,236 @@ theorem isMultilinearFn_ringWeight (μ : ℕ) (pl : Placement) (r cs : List E) :
   exact isMultilinearFn_sum _ _ _ fun k _ ↦
     isMultilinearFn_affineProd (affineProd_eqAbove_mul μ pl _)
 
+/-! ## A piece of a region in pieces -/
+
+/-- `eq_eval` reads its right list only as far as its left one. -/
+theorem eqEval_take_right (a v : List E) : eqEval a v = eqEval a (v.take a.length) := by
+  rw [eqEval_eq_prod, eqEval_eq_prod, List.length_take]
+  rw [show min a.length (min a.length v.length) = min a.length v.length by omega]
+  refine Finset.prod_congr rfl fun i hi ↦ ?_
+  have hi' : i < a.length := lt_of_lt_of_le (Finset.mem_range.mp hi) (min_le_left _ _)
+  simp only [List.getD_eq_getElem?_getD, List.getElem?_take, hi', ↓reduceIte]
+
+/-- `eq_eval` reads its left list only as far as its right one. -/
+theorem eqEval_take_left (a v : List E) : eqEval a v = eqEval (a.take v.length) v := by
+  rw [eqEval_eq_prod, eqEval_eq_prod, List.length_take]
+  rw [show min (min v.length a.length) v.length = min a.length v.length by omega]
+  refine Finset.prod_congr rfl fun i hi ↦ ?_
+  have hi' : i < v.length := lt_of_lt_of_le (Finset.mem_range.mp hi) (min_le_right _ _)
+  simp only [List.getD_eq_getElem?_getD, List.getElem?_take, hi', ↓reduceIte]
+
+/-- `eq_eval` against a concatenation: the first part against the left list, the second against
+what the left list has past it. -/
+theorem eqEval_append_right : ∀ (a u v : List E),
+    eqEval a (u ++ v) = eqEval a u * eqEval (a.drop u.length) v
+  | a, [], v => by simp [Ring.eqEval_eq_prod]
+  | [], _ :: _, v => by simp [Ring.eqEval_eq_prod]
+  | z :: a, x :: u, v => by
+    have ih := eqEval_append_right a u v
+    rw [Ring.eqEval_eq_prod (z :: a), Ring.eqEval_eq_prod (z :: a), List.cons_append,
+      List.zipWith_cons_cons, List.zipWith_cons_cons, List.prod_cons, List.prod_cons,
+      ← Ring.eqEval_eq_prod, ← Ring.eqEval_eq_prod, ih, List.length_cons, List.drop_succ_cons,
+      mul_assoc]
+
+/-- `eq_eval` of two concatenations whose first parts have one length. -/
+theorem eqEval_append_both (u₁ u₂ v₁ v₂ : List E) (h : u₁.length = v₁.length) :
+    eqEval (u₁ ++ u₂) (v₁ ++ v₂) = eqEval u₁ v₁ * eqEval u₂ v₂ := by
+  rw [Ring.eqEval_eq_prod, List.zipWith_append h, List.prod_append, ← Ring.eqEval_eq_prod,
+    ← Ring.eqEval_eq_prod]
+
+/-- A function equal, on the points of `μ` coordinates, to a multiple of a multilinear one is
+multilinear. -/
+theorem isMultilinearFn_of_eq_smul {μ : ℕ} {f g : List E → E} (κ : E)
+    (h : ∀ y : List E, y.length = μ → f y = κ * g y) (hg : IsMultilinearFn μ g) :
+    IsMultilinearFn μ f := by
+  intro p hp
+  have hlen : ∀ x : ℕ, (boolPoint μ x).length = μ := fun x ↦ by simp [boolPoint]
+  rw [h p hp, hg p hp, Finset.mul_sum]
+  refine Finset.sum_congr rfl fun x _ ↦ ?_
+  rw [h _ (hlen x), mul_assoc]
+
+/-- **A piece's weight is multilinear**: `u ↦ eqAbove(u) · eq(a, u_low ‖ c ‖ u_slots)`, the low
+coordinates and the slot coordinates the piece's window's, `c` constant, when the slot
+coordinates fit in the window (`sb ≤ variableCount`, the low ones the rest of it). -/
+theorem isMultilinearFn_pieceWeight (μ : ℕ) (pl : Placement) (a c : List E) (sb : ℕ)
+    (hsb : sb ≤ pl.variableCount) :
+    IsMultilinearFn μ fun y ↦ pl.eqAbove y *
+      eqEval a (y.take (pl.variableCount - sb) ++ c ++ (y.drop (pl.variableCount - sb)).take sb) := by
+  set low := pl.variableCount - sb with hlowdef
+  have hvc : low + sb = pl.variableCount := by omega
+  set low' := min low μ
+  by_cases ha : low' ≤ a.length
+  · let aStar := a.take low' ++ a.drop (low' + c.length)
+    refine isMultilinearFn_of_eq_smul (eqEval (a.drop low') c) (fun y hy ↦ ?_)
+      (isMultilinearFn_affineProd (affineProd_eqAbove_mul μ pl aStar))
+    have htl : (y.take low).length = low' := by simp [hy, low']
+    rw [eqEval_append_right, eqEval_append_right, List.length_append, htl,
+      eqEval_take_left a (y.take low), htl]
+    have hj := eqEval_append_both (a.take low') (a.drop (low' + c.length)) (y.take low)
+      ((y.drop low).take sb) (by rw [htl]; simp [ha])
+    rw [← List.take_add, hvc] at hj
+    rw [show pl.eqAbove y * (eqEval (List.take low' a) (List.take low y) * eqEval (List.drop low' a) c *
+        eqEval (List.drop (low' + c.length) a) (List.take sb (List.drop low y))) =
+        eqEval (List.drop low' a) c * (pl.eqAbove y * (eqEval (List.take low' a) (List.take low y) *
+          eqEval (List.drop (low' + c.length) a) (List.take sb (List.drop low y)))) by ring, ← hj]
+  · refine isMultilinearFn_of_eq_smul 1 (fun y hy ↦ ?_)
+      (isMultilinearFn_affineProd (affineProd_eqAbove_mul μ pl a))
+    have htl : (y.take low).length = low' := by simp [hy, low']
+    have hd1 : a.drop low' = [] := List.drop_eq_nil_of_le (by omega)
+    have hd2 : a.drop (low' + c.length) = [] := List.drop_eq_nil_of_le (by omega)
+    rw [eqEval_append_right, eqEval_append_right, List.length_append, htl, hd1, hd2]
+    have e1 : eqEval a (y.take low) = eqEval a (y.take pl.variableCount) := by
+      rw [eqEval_take_right a (y.take low), eqEval_take_right a (y.take pl.variableCount),
+        List.take_take, List.take_take]
+      congr 2
+      omega
+    have e0 : ∀ v : List E, eqEval [] v = 1 := fun v ↦ by simp [Ring.eqEval_eq_prod]
+    rw [e1, e0, e0]
+    ring
+
+/-- **A piece's ring weight is multilinear**: `u ↦ eqAbove(u) · Σ_k c_k eq(r^(2^k), u_low ‖ c ‖
+u_slots)`, when the slot coordinates fit in the window. -/
+theorem isMultilinearFn_pieceRingWeight (μ : ℕ) (pl : Placement) (r cs c : List E) (sb : ℕ)
+    (hsb : sb ≤ pl.variableCount) :
+    IsMultilinearFn μ fun y ↦ pl.eqAbove y * ringWeight r
+      (y.take (pl.variableCount - sb) ++ c ++ (y.drop (pl.variableCount - sb)).take sb) cs := by
+  have h : (fun y ↦ pl.eqAbove y * ringWeight r
+      (y.take (pl.variableCount - sb) ++ c ++ (y.drop (pl.variableCount - sb)).take sb) cs) =
+      fun y ↦ ∑ k ∈ Finset.range cs.length, cs.getD k 0 *
+        (pl.eqAbove y * eqEval (r.map (· ^ 2 ^ k))
+          (y.take (pl.variableCount - sb) ++ c ++ (y.drop (pl.variableCount - sb)).take sb)) := by
+    funext y
+    rw [ringWeight, Ring.ringWeight_fold, zero_add, Ring.idxSum_eq_sum_range, Finset.mul_sum]
+    exact Finset.sum_congr rfl fun k _ ↦ by ring
+  rw [h]
+  exact isMultilinearFn_sum _ _ _ fun k _ ↦ isMultilinearFn_pieceWeight _ _ _ _ _ hsb
+
+/-- Multilinear functions are closed under sums over a list. -/
+theorem isMultilinearFn_listSum {μ : ℕ} {α : Type} (l : List α) (F : α → List E → E)
+    (hF : ∀ a ∈ l, IsMultilinearFn μ (F a)) :
+    IsMultilinearFn μ fun y ↦ (l.map fun a ↦ F a y).sum := by
+  induction l with
+  | nil =>
+    intro p _
+    simp
+  | cons a l ih =>
+    intro p hp
+    have h1 := hF a (by simp) p hp
+    have h2 := ih (fun b hb ↦ hF b (by simp [hb])) p hp
+    simp only [List.map_cons, List.sum_cons] at h2 ⊢
+    rw [h1, h2, ← Finset.sum_add_distrib]
+    refine Finset.sum_congr rfl fun x _ ↦ ?_
+    ring
+
 /-- **The program's ring claim has a multilinear weight** (WHIR evaluates it at its terminal
-point). -/
+point), for a region whose every piece's window holds the slot coordinates
+(`slotBits ≤ variableCount`; `ringPiecesFit_piecesOf` gives it of the layout `buildLayout`
+builds). -/
 theorem isMultilinearFn_ringSwitchClaim (layout : LeanVM.Protocol.Verifier.Layout)
-    (region : ℕ) (target : E) (point cs : List E) :
+    (region slotBits : ℕ) (target : E) (point cs : List E)
+    (hfit : ∀ piece ∈ layout.pieces.getD region [], slotBits ≤ piece.placement.variableCount) :
     IsMultilinearFn layout.stackLog
-      (ringSwitchClaim layout region target fun rPrime ↦ ringWeight point rPrime cs).1 :=
-  isMultilinearFn_ringWeight _ _ _ _
+      (ringSwitchClaim layout region slotBits target fun rPrime ↦ ringWeight point rPrime cs).1 := by
+  unfold ringSwitchClaim
+  simp only [sumE_eq_sum']
+  exact isMultilinearFn_listSum _ _ fun piece hp ↦
+    isMultilinearFn_pieceRingWeight _ _ _ _ _ _ (hfit piece hp)
+
+/-! ## The regions' pieces hold their slot coordinates -/
+
+/-- The column log-sizes have the `217` columns', then the second pieces' (`q_flock`'s, then one
+per `BLAKE3` column). -/
+theorem length_columnKappas (lm lb : ℕ) (t : List ℕ) (bl : ℕ × ℕ) :
+    (columnKappas lm lb t bl).length = 217 + 1 + blake3Columns.length := by
+  simp only [columnKappas, List.length_append, List.length_cons, List.length_nil,
+    List.length_replicate, List.length_flatMap]
+  decide
+
+/-- `q_keccak`'s log-size is its height plus its slot bits. -/
+theorem columnKappas_qkeccak (lm lb : ℕ) (t : List ℕ) (bl : ℕ × ℕ) :
+    (columnKappas lm lb t bl).getD qkeccak 0 = t.getD opKeccak 0 + qkeccakSlotBits := by
+  simp [columnKappas, qkeccak]
+
+/-- `q_flock`'s log-size is its first piece's height plus its slot bits. -/
+theorem columnKappas_qflock (lm lb : ℕ) (t : List ℕ) (bl : ℕ × ℕ) :
+    (columnKappas lm lb t bl).getD qflock 0 = bl.1 + qflockSlotBits := by
+  simp [columnKappas, qflock]
+
+/-- The log-size of `q_flock`'s second piece, numbered after the `217` columns. -/
+theorem columnKappas_second (lm lb : ℕ) (t : List ℕ) (bl : ℕ × ℕ) :
+    (columnKappas lm lb t bl).getD 217 0 = bl.2 + qflockSlotBits := by
+  have h : (List.flatten [[lm, lm, lm, lb, t.getD opKeccak 0 + qkeccakSlotBits,
+      bl.1 + qflockSlotBits], tables.flatMap fun t' ↦ List.replicate t'.width
+        (if t'.opcode = opBlake3 then bl.1 else t.getD t'.opcode 0)]).length = 217 := by
+    simp only [List.flatten_cons, List.flatten_nil, List.append_nil, List.length_append,
+      List.length_cons, List.length_nil, List.length_flatMap, List.length_replicate]
+    decide
+  have e : columnKappas lm lb t bl = List.flatten [[lm, lm, lm, lb,
+      t.getD opKeccak 0 + qkeccakSlotBits, bl.1 + qflockSlotBits],
+      tables.flatMap fun t' ↦ List.replicate t'.width
+        (if t'.opcode = opBlake3 then bl.1 else t.getD t'.opcode 0)] ++
+      ([bl.2 + qflockSlotBits] ++ List.replicate blake3Columns.length bl.2) := by
+    simp [columnKappas]
+  rw [e, List.getD_append_right _ _ _ _ (by omega), h]
+  simp
+
+/-- **The pieces of `q_keccak` and `q_flock` hold their slot coordinates**, in the layout
+`buildLayout` builds: each piece's window has at least `qkeccakSlotBits`, `qflockSlotBits`
+coordinates (its log-size is a height plus them). -/
+theorem ringPiecesFit_piecesOf (lm lb : ℕ) (t : List ℕ) (bl : ℕ × ℕ) (region slotBits : ℕ)
+    (hr : (region = qkeccak ∧ slotBits = qkeccakSlotBits) ∨
+      (region = qflock ∧ slotBits = qflockSlotBits)) :
+    ∀ piece ∈ (piecesOf (columnKappas lm lb t bl) bl.1).1.getD region [],
+      slotBits ≤ piece.placement.variableCount := by
+  intro piece hp
+  have hcols : (columnKappas lm lb t bl).length - 1 - blake3Columns.length = 217 := by
+    rw [length_columnKappas]; omega
+  unfold piecesOf at hp
+  simp only [hcols] at hp
+  rcases hr with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩
+  · rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range (by decide),
+      Option.map_some, Option.getD_some] at hp
+    have hk : keccakSlot qkeccak = none := by decide
+    have hf : flockSlot qkeccak = none := by decide
+    have hs : secondPiece qkeccak 217 = none := by decide
+    simp only [hk, hf, hs] at hp
+    split_ifs at hp
+    · simp only [hs, List.mem_singleton] at hp
+      subst hp
+      show qkeccakSlotBits ≤ (columnKappas lm lb t bl).getD qkeccak 0
+      rw [columnKappas_qkeccak]
+      exact Nat.le_add_left _ _
+    · simp at hp
+  · rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range (by decide),
+      Option.map_some, Option.getD_some] at hp
+    have hk : keccakSlot qflock = none := by decide
+    have hf : flockSlot qflock = none := by decide
+    have hs : secondPiece qflock 217 = some 217 := by decide
+    simp only [hk, hf, hs] at hp
+    split_ifs at hp
+    · simp only [hs, List.mem_cons, List.not_mem_nil, or_false] at hp
+      rcases hp with rfl | rfl
+      · show qflockSlotBits ≤ (columnKappas lm lb t bl).getD qflock 0
+        rw [columnKappas_qflock]
+        exact Nat.le_add_left _ _
+      · show qflockSlotBits ≤ (columnKappas lm lb t bl).getD 217 0
+        rw [columnKappas_second]
+        exact Nat.le_add_left _ _
+    · simp at hp
+
+/-- The two ring-switched regions' pieces hold their slot coordinates: every piece of `q_keccak`
+has at least `qkeccakSlotBits` coordinates, every piece of `q_flock` at least `qflockSlotBits`. -/
+def RingPiecesFit (layout : LeanVM.Protocol.Verifier.Layout) : Prop :=
+  (∀ piece ∈ layout.pieces.getD qkeccak [], qkeccakSlotBits ≤ piece.placement.variableCount) ∧
+    ∀ piece ∈ layout.pieces.getD qflock [], qflockSlotBits ≤ piece.placement.variableCount
+
+/-- **A layout of the pieces `buildLayout` derives fits** (`ringPiecesFit_piecesOf`). -/
+theorem ringPiecesFit_of_pieces (layout : LeanVM.Protocol.Verifier.Layout) (lm lb : ℕ)
+    (t : List ℕ) (bl : ℕ × ℕ) (h : layout.pieces = (piecesOf (columnKappas lm lb t bl) bl.1).1) :
+    RingPiecesFit layout := by
+  rw [RingPiecesFit, h]
+  exact ⟨ringPiecesFit_piecesOf lm lb t bl _ _ (.inl ⟨rfl, rfl⟩),
+    ringPiecesFit_piecesOf lm lb t bl _ _ (.inr ⟨rfl, rfl⟩)⟩
 
 end
 end LeanVM.Protocol.EndToEnd.Front

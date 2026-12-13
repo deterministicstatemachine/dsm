@@ -130,7 +130,7 @@ theorem aggregate_sound_outer_dec {dec : MemoryDecoder} (h : MemoryGuestKnowledg
   rintro ⟨t, hx, hd, hrel⟩
   refine hno ⟨t, hx, ?_⟩
   rcases decoded_binds hs hrel.hasBytecodeShape hpub hd with ⟨h1, h2⟩ | hc
-  · exact Or.inl ⟨h1, h2, h1 ▸ h2 ▸ hrel⟩
+  · exact Or.inl ⟨h1, h2, h1 ▸ nodeRelation_of_agrees h2 hrel⟩
   · exact Or.inr hc
 
 /-- **What the outer verifier's acceptance establishes** (`MemoryAggregateSound`), for `main`'s
