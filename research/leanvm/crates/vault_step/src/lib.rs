@@ -12,6 +12,8 @@ pub mod facts;
 pub mod fixture;
 pub mod history;
 pub mod hpn;
+pub mod policy_seg_program;
+pub mod policy_stream;
 pub mod program;
 pub mod reference;
 pub mod spx;

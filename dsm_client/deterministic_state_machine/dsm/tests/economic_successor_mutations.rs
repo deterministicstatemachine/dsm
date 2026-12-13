@@ -36,7 +36,8 @@
 //!
 //! `shape_token_policies.bin` holds `policies` (a count), then for policy i:
 //! `p{i}_name`, `p{i}_bytes`, `p{i}_verdict` (`parses: transferable`,
-//! `parses: not transferable`, or `refused: ` and Core's words).
+//! `parses: not transferable`, or `refused: ` and Core's words) and, of a
+//! policy that parses, `p{i}_burn` (`burn enabled` or `burn not enabled`).
 //!
 //! With `DSM_WRITE_SHAPE_VECTORS` set a run writes the vectors it built into
 //! `tests/vectors`; without it a run compares with the kept files. Run as
@@ -1890,6 +1891,478 @@ fn policies() -> Vec<(&'static str, Vec<u8>)> {
         "description_65535_bytes",
         created(T, &tail(&|t| t.description = vec![b'd'; 65_535])),
     ));
+    list.extend(more_policies());
+    list
+}
+
+/// Every code point Rust's `char::is_whitespace` holds (the Unicode
+/// White_Space property): an alias of any one of them alone is blank.
+const WHITE_SPACE: [(&str, char); 25] = [
+    ("alias_white_space_0009", '\u{0009}'),
+    ("alias_white_space_000a", '\u{000A}'),
+    ("alias_white_space_000b", '\u{000B}'),
+    ("alias_white_space_000c", '\u{000C}'),
+    ("alias_white_space_000d", '\u{000D}'),
+    ("alias_white_space_0020", '\u{0020}'),
+    ("alias_white_space_0085", '\u{0085}'),
+    ("alias_white_space_00a0", '\u{00A0}'),
+    ("alias_white_space_1680", '\u{1680}'),
+    ("alias_white_space_2000", '\u{2000}'),
+    ("alias_white_space_2001", '\u{2001}'),
+    ("alias_white_space_2002", '\u{2002}'),
+    ("alias_white_space_2003", '\u{2003}'),
+    ("alias_white_space_2004", '\u{2004}'),
+    ("alias_white_space_2005", '\u{2005}'),
+    ("alias_white_space_2006", '\u{2006}'),
+    ("alias_white_space_2007", '\u{2007}'),
+    ("alias_white_space_2008", '\u{2008}'),
+    ("alias_white_space_2009", '\u{2009}'),
+    ("alias_white_space_200a", '\u{200A}'),
+    ("alias_white_space_2028", '\u{2028}'),
+    ("alias_white_space_2029", '\u{2029}'),
+    ("alias_white_space_202f", '\u{202F}'),
+    ("alias_white_space_205f", '\u{205F}'),
+    ("alias_white_space_3000", '\u{3000}'),
+];
+
+/// Code points beside those, in value or in the bytes of their encoding,
+/// that are not white space: an alias of any one of them alone is not blank.
+const NOT_WHITE_SPACE: [(&str, char); 30] = [
+    ("alias_not_white_space_0000", '\u{0000}'),
+    ("alias_not_white_space_0008", '\u{0008}'),
+    ("alias_not_white_space_000e", '\u{000E}'),
+    ("alias_not_white_space_001c", '\u{001C}'),
+    ("alias_not_white_space_001f", '\u{001F}'),
+    ("alias_not_white_space_0021", '\u{0021}'),
+    ("alias_not_white_space_007f", '\u{007F}'),
+    ("alias_not_white_space_0080", '\u{0080}'),
+    ("alias_not_white_space_0084", '\u{0084}'),
+    ("alias_not_white_space_0086", '\u{0086}'),
+    ("alias_not_white_space_009f", '\u{009F}'),
+    ("alias_not_white_space_00a1", '\u{00A1}'),
+    ("alias_not_white_space_0120", '\u{0120}'),
+    ("alias_not_white_space_167f", '\u{167F}'),
+    ("alias_not_white_space_1681", '\u{1681}'),
+    ("alias_not_white_space_16c0", '\u{16C0}'),
+    ("alias_not_white_space_180e", '\u{180E}'),
+    ("alias_not_white_space_1fff", '\u{1FFF}'),
+    ("alias_not_white_space_200c", '\u{200C}'),
+    ("alias_not_white_space_2027", '\u{2027}'),
+    ("alias_not_white_space_202a", '\u{202A}'),
+    ("alias_not_white_space_202e", '\u{202E}'),
+    ("alias_not_white_space_2030", '\u{2030}'),
+    ("alias_not_white_space_205e", '\u{205E}'),
+    ("alias_not_white_space_2060", '\u{2060}'),
+    ("alias_not_white_space_2080", '\u{2080}'),
+    ("alias_not_white_space_3001", '\u{3001}'),
+    ("alias_not_white_space_3040", '\u{3040}'),
+    ("alias_not_white_space_feff", '\u{FEFF}'),
+    ("alias_not_white_space_1f600", '\u{1F600}'),
+];
+
+/// Byte strings `String::from_utf8` refuses, each as a description: forms
+/// longer than the shortest, surrogates, code points past U+10FFFF, bytes
+/// that begin no character, and characters cut short.
+const NOT_UTF8: [(&str, &[u8]); 20] = [
+    ("description_overlong_c0_80", &[0xC0, 0x80]),
+    ("description_overlong_c1_bf", &[0xC1, 0xBF]),
+    ("description_overlong_e0_9f_bf", &[0xE0, 0x9F, 0xBF]),
+    (
+        "description_overlong_f0_8f_bf_bf",
+        &[0xF0, 0x8F, 0xBF, 0xBF],
+    ),
+    ("description_surrogate_d800", &[0xED, 0xA0, 0x80]),
+    ("description_surrogate_dfff", &[0xED, 0xBF, 0xBF]),
+    ("description_past_10ffff", &[0xF4, 0x90, 0x80, 0x80]),
+    ("description_lead_f5", &[0xF5, 0x80, 0x80, 0x80]),
+    ("description_lead_f8", &[0xF8, 0x88, 0x80, 0x80, 0x80]),
+    ("description_byte_fe", &[b'a', 0xFE]),
+    ("description_continuation_alone", &[b'a', 0x80, b'b']),
+    ("description_continuation_bf_first", &[0xBF]),
+    ("description_two_bytes_cut", &[b'a', 0xC3]),
+    ("description_three_bytes_cut", &[0xE2, 0x82]),
+    ("description_four_bytes_cut", &[0xF0, 0x9F, 0x98]),
+    ("description_second_byte_ascii", &[0xC3, b'A']),
+    ("description_third_byte_ascii", &[0xE2, 0x82, b'A']),
+    ("description_fourth_byte_ascii", &[0xF0, 0x9F, 0x98, b'A']),
+    ("description_second_byte_a_lead", &[0xE2, 0xC3, 0xA9]),
+    ("description_one_continuation_more", &[0xC3, 0xA9, 0xA9]),
+];
+
+/// More policies, after the first sixty-eight: text in every form the
+/// parser's UTF-8, character and white-space rules tell apart, signer sets
+/// and allowlists of every size class, every field at its longest, and a
+/// policy at and one byte past the longest storage object (1,048,576 bytes),
+/// which is where a transfer carries one.
+fn more_policies() -> Vec<(&'static str, Vec<u8>)> {
+    const T: u8 = POLICY_FLAG_TRANSFERABLE;
+    let key = || vec![b"key".to_vec()];
+    let plain = Tail::plain().bytes();
+    let created = |flags: u8, tail: &Tail| wrapped(&created_blob(flags, 1, &key(), &tail.bytes()));
+    let signed =
+        |threshold: u8, signers: &[Vec<u8>]| wrapped(&created_blob(T, threshold, signers, &plain));
+    let tail = |change: &dyn Fn(&mut Tail)| {
+        let mut t = Tail::plain();
+        change(&mut t);
+        t
+    };
+    let faucet = |flags: u8| {
+        let mut blob = vec![3, 0, 0, flags, 1];
+        blob.extend_from_slice(&plain);
+        wrapped(&blob)
+    };
+    let ids = |n: usize| -> Vec<[u8; 32]> {
+        (0..n)
+            .map(|i| {
+                let mut id = [0x33; 32];
+                id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                id
+            })
+            .collect()
+    };
+    let keys = |n: u8, len: usize| -> Vec<Vec<u8>> {
+        (0..n)
+            .map(|i| {
+                let mut k = vec![0x5A; len];
+                k[0] = i;
+                k
+            })
+            .collect()
+    };
+    let mut list: Vec<(&'static str, Vec<u8>)> = Vec::new();
+
+    // The alias: blank is every character white space, as `str::trim` holds it.
+    for (name, c) in WHITE_SPACE {
+        assert!(c.is_whitespace(), "{name}");
+        list.push((
+            name,
+            created(T, &tail(&|t| t.alias = c.to_string().into_bytes())),
+        ));
+    }
+    for (name, c) in NOT_WHITE_SPACE {
+        assert!(!c.is_whitespace(), "{name}");
+        list.push((
+            name,
+            created(T, &tail(&|t| t.alias = c.to_string().into_bytes())),
+        ));
+    }
+    let every_white_space: String = WHITE_SPACE.iter().map(|(_, c)| *c).collect();
+    list.push((
+        "alias_every_white_space",
+        created(
+            T,
+            &tail(&|t| t.alias = every_white_space.clone().into_bytes()),
+        ),
+    ));
+    list.push((
+        "alias_every_white_space_then_letter",
+        created(
+            T,
+            &tail(&|t| t.alias = format!("{every_white_space}\u{00E9}").into_bytes()),
+        ),
+    ));
+    list.push((
+        "alias_letter_then_white_space",
+        created(
+            T,
+            &tail(&|t| t.alias = "\u{00E9}\u{3000}".as_bytes().to_vec()),
+        ),
+    ));
+    list.push((
+        "alias_65535_spaces",
+        created(T, &tail(&|t| t.alias = vec![b' '; 65_535])),
+    ));
+    list.push((
+        "alias_65535_bytes_of_3",
+        created(
+            T,
+            &tail(&|t| t.alias = "\u{20AC}".repeat(21_845).into_bytes()),
+        ),
+    ));
+    list.push((
+        "alias_65534_spaces_then_letter",
+        created(
+            T,
+            &tail(&|t| {
+                t.alias = vec![b' '; 65_534];
+                t.alias.push(b'a');
+            }),
+        ),
+    ));
+
+    // The ticker: 2 to 8 characters, whatever their bytes.
+    list.push((
+        "ticker_empty",
+        created(T, &tail(&|t| t.ticker = Vec::new())),
+    ));
+    list.push((
+        "ticker_1_char_2_bytes",
+        created(T, &tail(&|t| t.ticker = "\u{00E9}".as_bytes().to_vec())),
+    ));
+    list.push((
+        "ticker_2_chars_8_bytes",
+        created(T, &tail(&|t| t.ticker = "\u{1D11E}".repeat(2).into_bytes())),
+    ));
+    list.push((
+        "ticker_8_chars_32_bytes",
+        created(T, &tail(&|t| t.ticker = "\u{1D11E}".repeat(8).into_bytes())),
+    ));
+    list.push((
+        "ticker_8_chars_of_1_2_3_4_bytes",
+        created(
+            T,
+            &tail(&|t| {
+                t.ticker = "a\u{00E9}\u{20AC}\u{1D11E}\u{1D11E}\u{20AC}\u{00E9}a"
+                    .as_bytes()
+                    .to_vec()
+            }),
+        ),
+    ));
+    list.push((
+        "ticker_9_chars_18_bytes",
+        created(T, &tail(&|t| t.ticker = "\u{00E9}".repeat(9).into_bytes())),
+    ));
+    list.push((
+        "ticker_9_chars_36_bytes",
+        created(T, &tail(&|t| t.ticker = "\u{1D11E}".repeat(9).into_bytes())),
+    ));
+    list.push((
+        "ticker_255_bytes",
+        created(T, &tail(&|t| t.ticker = vec![b'T'; 255])),
+    ));
+    list.push((
+        "ticker_surrogate",
+        created(T, &tail(&|t| t.ticker = vec![b'T', 0xED, 0xA0, 0x80])),
+    ));
+    list.push((
+        "ticker_cut_in_a_character",
+        created(T, &tail(&|t| t.ticker = vec![b'T', b'K', 0xE2, 0x82])),
+    ));
+    list.push((
+        "ticker_white_space",
+        created(T, &tail(&|t| t.ticker = b"  ".to_vec())),
+    ));
+
+    // Text that is not UTF-8, and text at the ends of each form's range.
+    for (name, bytes) in NOT_UTF8 {
+        list.push((name, created(T, &tail(&|t| t.description = bytes.to_vec()))));
+    }
+    let ends = "\u{0000}\u{007F}\u{0080}\u{07FF}\u{0800}\u{0FFF}\u{1000}\u{CFFF}\u{D000}\u{D7FF}\u{E000}\u{FFFF}\u{10000}\u{3FFFF}\u{40000}\u{FFFFF}\u{100000}\u{10FFFF}";
+    list.push((
+        "description_ends_of_every_form",
+        created(T, &tail(&|t| t.description = ends.as_bytes().to_vec())),
+    ));
+    list.push((
+        "icon_ends_of_every_form",
+        created(T, &tail(&|t| t.icon = ends.as_bytes().to_vec())),
+    ));
+    list.push((
+        "icon_surrogate",
+        created(T, &tail(&|t| t.icon = vec![0xED, 0xA0, 0x80])),
+    ));
+    list.push((
+        "alias_overlong",
+        created(T, &tail(&|t| t.alias = vec![b'a', 0xE0, 0x80, 0x80])),
+    ));
+    list.push((
+        "description_65535_bytes_of_4_and_3",
+        created(
+            T,
+            &tail(&|t| {
+                t.description = "\u{1D11E}".repeat(16_383).into_bytes();
+                t.description.extend_from_slice("\u{20AC}".as_bytes());
+            }),
+        ),
+    ));
+    list.push((
+        "description_65535_bytes_last_cut",
+        created(
+            T,
+            &tail(&|t| {
+                t.description = vec![b'd'; 65_533];
+                t.description.extend_from_slice(&[0xE2, 0x82]);
+            }),
+        ),
+    ));
+    list.push((
+        "icon_65535_bytes_of_2_and_1",
+        created(
+            T,
+            &tail(&|t| {
+                t.icon = "\u{00E9}".repeat(32_767).into_bytes();
+                t.icon.push(b'i');
+            }),
+        ),
+    ));
+    list.push((
+        "description_past_the_blob",
+        wrapped(&{
+            let mut blob = created_blob(T, 1, &key(), &plain);
+            let at = blob.len() - 7;
+            blob[at] = 0xFF;
+            blob
+        }),
+    ));
+
+    // The fixed fields.
+    list.push(("decimals_255", created(T, &tail(&|t| t.decimals = 255))));
+    list.push(("supply_one", created(T, &tail(&|t| t.supply = 1))));
+    list.push((
+        "supply_top_byte_only",
+        created(T, &tail(&|t| t.supply = 1 << 120)),
+    ));
+    list.push(("faucet_rule_no_flags", faucet(0)));
+    list.push(("faucet_rule_burn_only", faucet(POLICY_FLAG_BURN)));
+    list.push((
+        "faucet_rule_burn_and_transferable",
+        faucet(POLICY_FLAG_BURN | T),
+    ));
+    list.push(("faucet_rule_flag_bit_64", faucet(T | 0x40)));
+
+    // The signer set: 1 to 16 keys of 1 to 65,535 bytes, none twice.
+    list.push(("signers_16_of_64_bytes", signed(9, &keys(16, 64))));
+    list.push(("signers_17_of_64_bytes", signed(1, &keys(17, 64))));
+    list.push(("threshold_17_of_16", signed(17, &keys(16, 2))));
+    list.push(("signer_key_1_byte", signed(1, &[vec![0]])));
+    list.push(("signer_key_65535_bytes", signed(1, &keys(1, 65_535))));
+    list.push(("signers_16_of_2000_bytes", signed(16, &keys(16, 2_000))));
+    list.push((
+        "signer_twice_of_200_bytes",
+        signed(1, &[keys(1, 200), keys(1, 200)].concat()),
+    ));
+    list.push(("signers_differ_in_the_last_byte_of_200", {
+        let mut other = keys(1, 200);
+        other[0][199] ^= 1;
+        signed(2, &[keys(1, 200), other].concat())
+    }));
+    list.push((
+        "signers_one_begins_the_other",
+        signed(2, &[b"key".to_vec(), b"keyy".to_vec(), b"ke".to_vec()]),
+    ));
+    list.push((
+        "signer_twice_apart",
+        signed(
+            2,
+            &[
+                b"k0".to_vec(),
+                b"k1".to_vec(),
+                b"k2".to_vec(),
+                b"k0".to_vec(),
+            ],
+        ),
+    ));
+    list.push(("signer_twice_first_and_last_of_16", {
+        let mut set = keys(16, 64);
+        set[15] = set[0].clone();
+        signed(1, &set)
+    }));
+    list.push(("signer_twice_last_two_of_16", {
+        let mut set = keys(16, 64);
+        set[15] = set[14].clone();
+        signed(1, &set)
+    }));
+    list.push((
+        "signer_key_past_the_blob",
+        wrapped(&{
+            let mut blob = vec![3, 0, 0, T, 0];
+            blob.extend_from_slice(&[0x11; 32]);
+            blob.extend_from_slice(&[0x22; 32]);
+            blob.extend_from_slice(&[1, 1, 0xFF, 0xFF]);
+            blob.extend_from_slice(b"key");
+            blob.extend_from_slice(&plain);
+            blob
+        }),
+    ));
+    list.push((
+        "creator_cut_short",
+        wrapped(&created_blob(T, 1, &key(), &plain)[..60]),
+    ));
+
+    // The allowlist: its flag, its kind and its count agree.
+    let listed = |flags: u8, n: usize| {
+        created(
+            flags,
+            &tail(&|t| {
+                t.allowlist_kind = ALLOWLIST_KIND_INLINE;
+                t.allowlist_count = n as u16;
+                t.allowlist = ids(n);
+            }),
+        )
+    };
+    list.push((
+        "allowlist_inline_1000",
+        listed(T | POLICY_FLAG_ALLOWLIST, 1_000),
+    ));
+    list.push((
+        "allowlist_inline_all_flags",
+        listed(T | POLICY_FLAG_BURN | POLICY_FLAG_ALLOWLIST, 3),
+    ));
+    list.push((
+        "allowlist_inline_burn_only",
+        listed(POLICY_FLAG_BURN | POLICY_FLAG_ALLOWLIST, 3),
+    ));
+    list.push((
+        "allowlist_inline_no_other_flag",
+        listed(POLICY_FLAG_ALLOWLIST, 1),
+    ));
+    list.push((
+        "allowlist_id_cut_short",
+        wrapped(&{
+            let mut blob = created_blob(
+                T | POLICY_FLAG_ALLOWLIST,
+                1,
+                &key(),
+                &tail(&|t| {
+                    t.allowlist_kind = ALLOWLIST_KIND_INLINE;
+                    t.allowlist_count = 2;
+                    t.allowlist = ids(2);
+                })
+                .bytes(),
+            );
+            blob.pop();
+            blob
+        }),
+    ));
+    list.push((
+        "allowlist_one_id_more",
+        created(
+            T | POLICY_FLAG_ALLOWLIST,
+            &tail(&|t| {
+                t.allowlist_kind = ALLOWLIST_KIND_INLINE;
+                t.allowlist_count = 2;
+                t.allowlist = ids(3);
+            }),
+        ),
+    ));
+
+    // Every field at its longest but the allowlist, which fills the policy to
+    // the longest storage object, 1,048,576 bytes; and the same policy one
+    // byte longer. Core's parse bounds neither.
+    let longest = |description: usize| {
+        let t = Tail {
+            ticker: "\u{1D11E}".repeat(8).into_bytes(),
+            alias: "\u{20AC}".repeat(21_845).into_bytes(),
+            decimals: 18,
+            supply: u128::MAX,
+            description: vec![b'd'; description],
+            icon: "\u{00E9}\u{3000}\u{1D11E}".repeat(7_281).into_bytes(),
+            allowlist_kind: ALLOWLIST_KIND_INLINE,
+            allowlist_count: 26_588,
+            allowlist: ids(26_588),
+        };
+        wrapped(&created_blob(
+            T | POLICY_FLAG_BURN | POLICY_FLAG_ALLOWLIST,
+            16,
+            &keys(16, 64),
+            &t.bytes(),
+        ))
+    };
+    let at_the_cap = longest(65_506);
+    assert_eq!(at_the_cap.len(), 1_048_576);
+    list.push(("policy_of_1048576_bytes", at_the_cap));
+    let past_the_cap = longest(65_507);
+    assert_eq!(past_the_cap.len(), 1_048_577);
+    list.push(("policy_of_1048577_bytes", past_the_cap));
     list
 }
 
@@ -1903,8 +2376,10 @@ fn core_gives_each_token_policy_its_verdict() -> Result<(), String> {
     let count = u64::try_from(list.len()).map_err(why("the policy count"))?;
     put(&mut out, "policies", &count.to_be_bytes())?;
     let (mut transferable, mut not, mut refused) = (0, 0, 0);
+    let mut verdicts: BTreeMap<&str, String> = BTreeMap::new();
     for (i, (name, bytes)) in list.iter().enumerate() {
-        let verdict = match parse_token_policy(bytes) {
+        let parsed = parse_token_policy(bytes);
+        let verdict = match &parsed {
             Ok(policy) if policy.transferable => {
                 transferable += 1;
                 "parses: transferable".to_string()
@@ -1918,11 +2393,45 @@ fn core_gives_each_token_policy_its_verdict() -> Result<(), String> {
                 format!("refused: {reason}")
             }
         };
-        println!("{name:36} {:6} bytes  {verdict}", bytes.len());
+        println!("{name:40} {:7} bytes  {verdict}", bytes.len());
         put(&mut out, &format!("p{i}_name"), name.as_bytes())?;
         put(&mut out, &format!("p{i}_bytes"), bytes)?;
         put(&mut out, &format!("p{i}_verdict"), verdict.as_bytes())?;
+        if let Ok(policy) = &parsed {
+            let burn = if policy.burn_enabled {
+                "burn enabled"
+            } else {
+                "burn not enabled"
+            };
+            put(&mut out, &format!("p{i}_burn"), burn.as_bytes())?;
+        }
+        if let Some(other) = verdicts.insert(*name, verdict) {
+            return Err(format!("{name} names two policies, one with {other}"));
+        }
     }
+    // The three tables say what they hold: Core's verdict on each entry is
+    // the one its table is named for.
+    let held = |names: &[&str], verdict: &str| -> Result<(), String> {
+        for name in names {
+            match verdicts.get(name) {
+                Some(v) if v == verdict => {}
+                other => return Err(format!("{name}: {other:?}, not {verdict}")),
+            }
+        }
+        Ok(())
+    };
+    held(
+        &WHITE_SPACE.map(|(name, _)| name),
+        "refused: policy blob alias is blank",
+    )?;
+    held(
+        &NOT_WHITE_SPACE.map(|(name, _)| name),
+        "parses: transferable",
+    )?;
+    held(
+        &NOT_UTF8.map(|(name, _)| name),
+        "refused: policy blob text is not UTF-8",
+    )?;
     println!("{transferable} transferable, {not} not transferable, {refused} refused");
     // ERA's own policy lets ERA move: the one policy every plain transfer carries.
     assert!(

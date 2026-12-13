@@ -13,6 +13,7 @@ pub const TAG_SUCCESSOR: &[u8] = b"DSM/economic-proof/fact/successor/v1";
 pub const TAG_FAUCET_SUCCESSOR: &[u8] = b"DSM/economic-proof/fact/faucet-successor/v1";
 pub const TAG_RELEASE_FACT: &[u8] = b"DSM/economic-proof/fact/reserve-release/v1";
 pub const TAG_CREDIT_SUCCESSOR: &[u8] = b"DSM/economic-proof/fact/credit-successor/v1";
+pub const TAG_TOKEN_POLICY: &[u8] = b"DSM/economic-proof/fact/token-policy/v1";
 pub const TAG_NETWORK: &[u8] = b"DSM/economic-proof/network/v1";
 /// The network the merge is built for (Core's vectors'): an authority fact names it by `network(NETWORK)`.
 pub const NETWORK: &[u8] = b"dsm-testnet";
@@ -106,6 +107,19 @@ pub fn faucet_successor(addr: &D32, c: &D32, od: &D32, generation: u64, key: &[u
     let mut g = [0u8; 32];
     g[..8].copy_from_slice(&generation.to_be_bytes());
     b3(&[&h(TAG_FAUCET_SUCCESSOR, &[]), addr, c, od, &g, key, signed])
+}
+
+/// Research build: the bytes that hash under `DSM/policy` to `commit` are a token policy Core's
+/// `parse_token_policy` accepts (the canonical `TokenPolicyV3` of a blob `parse_token_policy_blob` accepts), and of
+/// the policy parsed the fact states the two fields `semantic_write_set`'s arms read and no other: `transferable`
+/// (a transfer's arm, and through `funded_tokens_permitted` a vault creation's and an escrow creation's) and
+/// `burn_enabled` (a burn's arm). The third value is the two as bytes: `transferable`, then `burn_enabled`, each 0
+/// or 1, then zeros. Bytes that do not parse have no fact. `policy_stream` is its reference.
+pub fn policy(commit: &D32, transferable: bool, burn_enabled: bool) -> D32 {
+    let mut read = [0u8; 32];
+    read[0] = u8::from(transferable);
+    read[1] = u8::from(burn_enabled);
+    b3(&[&h(TAG_TOKEN_POLICY, &[]), commit, &read])
 }
 
 /// Research build: what a reserve release's fact states. The release at `addr` releases the payout of ERA, at
