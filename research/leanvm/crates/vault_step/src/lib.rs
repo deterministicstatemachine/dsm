@@ -15,3 +15,5 @@ pub mod hpn;
 pub mod program;
 pub mod reference;
 pub mod spx;
+pub mod successor_seg_program;
+pub mod successor_stream;
