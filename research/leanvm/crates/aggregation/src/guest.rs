@@ -50,20 +50,32 @@ pub(super) fn guest_source() -> &'static str {
 /// itself. The guess converges in one or two rounds because the map's only
 /// size-dependent part is a handful of unrolled sumcheck rounds.
 pub fn unified_guest() -> &'static Program {
-    static GUEST: OnceLock<Program> = OnceLock::new();
-    GUEST.get_or_init(|| {
-        // A guess at the guest's own size: right, it compiles once; wrong, one more round.
-        let mut guess = 19;
-        for _ in 0..8 {
-            let guest = compile_guest(guess);
-            let actual = guest.prog.len().trailing_zeros() as usize;
-            if actual == guess {
-                return Program::from(guest);
-            }
-            guess = actual;
+    UNIFIED.get_or_init(compile_unified)
+}
+
+static UNIFIED: OnceLock<Program> = OnceLock::new();
+
+/// The aggregation bytecode's Fiat-Shamir IV, for a caller that checks it and keeps nothing: the program already held
+/// if a proof compiled it, else compiled here and dropped, the same bytes [`unified_guest`] holds.
+pub fn unified_guest_iv() -> [u8; 32] {
+    match UNIFIED.get() {
+        Some(held) => held.bytecode().fiat_shamir_iv(),
+        None => compile_unified().bytecode().fiat_shamir_iv(),
+    }
+}
+
+fn compile_unified() -> Program {
+    // A guess at the guest's own size: right, it compiles once; wrong, one more round.
+    let mut guess = 19;
+    for _ in 0..8 {
+        let guest = compile_guest(guess);
+        let actual = guest.prog.len().trailing_zeros() as usize;
+        if actual == guess {
+            return Program::from(guest);
         }
-        panic!("the aggregation bytecode's self-referential compile did not converge");
-    })
+        guess = actual;
+    }
+    panic!("the aggregation bytecode's self-referential compile did not converge");
 }
 
 /// The guest's Fiat-Shamir IV as the two words a statement carries it in.

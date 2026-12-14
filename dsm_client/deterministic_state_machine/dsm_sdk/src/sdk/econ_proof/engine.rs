@@ -48,9 +48,10 @@ pub fn econ_program_iv() -> String {
     hex(&econ_aggregation::guest_of(GuestVersion::V2).bytecode().fiat_shamir_iv())
 }
 
-/// Beta's vault program's IV as the vault engine this build links computes it.
+/// Beta's vault program's IV as the vault engine this build links computes it. The program is compiled for the check
+/// and dropped (about 112 MiB on the A16), unless a vault proof already holds it.
 pub fn vault_program_iv() -> String {
-    hex(&vault_aggregation::unified_guest().bytecode().fiat_shamir_iv())
+    hex(&vault_aggregation::unified_guest_iv())
 }
 
 /// Both engines are the pinned ones, or what differs.
