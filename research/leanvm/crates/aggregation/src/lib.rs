@@ -57,6 +57,8 @@ pub mod signers_cache;
 mod statement;
 pub mod successor;
 #[cfg(test)]
+mod sofi_size;
+#[cfg(test)]
 mod tests;
 
 pub use claims::{
