@@ -192,6 +192,19 @@ fn the_economic_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V2), SECOND_PROGRAM_IV);
 }
 
+/// Research build: the third program, SoFi conditional positions (design (b)), under this engine: pinned as the first
+/// and second are, so a change to it is said as such. Built from the second program's node and statement (the same
+/// layout: the economic slot after the vault slots), with no vault step and the SoFi slot in place of the economic
+/// slot: the `0x007A` claim at a conditional position's root cell read in segments (`guests/sofi_claim.py`, mark 16,
+/// F's signature verified in the segment holding its bytes) and the trader fold over `CCB(T°)` (`guests/sofi_fold.py`,
+/// mark 17). A proof of it verifies under neither other program, and neither other program's proof verifies under it.
+#[test]
+fn the_sofi_program_is_pinned() {
+    assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
+}
+
+const THIRD_PROGRAM_IV: &str = "865c6932ae326dff86e508bbd2c0a178e96f222fa7343ead0ff2fc72f33f4509";
+
 const SECOND_PROGRAM_IV: &str = "4b78e77f03b8a77b07a11acc6696c357222e273dbc731cb3ea12911d6818e3c7";
 
 /// Beta's vault program as the vault engine (`leanvm-b3`, main) computes its IV, measured on main's build.
@@ -208,12 +221,14 @@ const EARLIER_RESEARCH_FIRST_PROGRAM_IV: &str = "7a92f6c0f0c6ef30ed4c73cd6d93d3a
 #[test]
 fn the_economic_engine_is_its_own_version() {
     assert_eq!(verifier::TAG, b"leanvm-e1");
-    for v in [GuestVersion::V1, GuestVersion::V2] {
+    for v in [GuestVersion::V1, GuestVersion::V2, GuestVersion::V3] {
         for other in [BETA_VAULT_ENGINE_FIRST_PROGRAM_IV, EARLIER_RESEARCH_FIRST_PROGRAM_IV] {
             assert_ne!(hex_iv(v), other, "{v:?} under this engine has an IV another engine's verifier holds");
         }
     }
     assert_ne!(hex_iv(GuestVersion::V1), hex_iv(GuestVersion::V2), "the two programs are one");
+    assert_ne!(hex_iv(GuestVersion::V1), hex_iv(GuestVersion::V3), "the first and third programs are one");
+    assert_ne!(hex_iv(GuestVersion::V2), hex_iv(GuestVersion::V3), "the second and third programs are one");
 }
 
 fn hex_iv(version: GuestVersion) -> String {
@@ -2631,7 +2646,7 @@ fn a_credit_successor_leaf_states_the_fact_the_credit_owes() {
 
 #[test]
 fn the_node_program_size() {
-    for v in [GuestVersion::V1, GuestVersion::V2] {
+    for v in [GuestVersion::V1, GuestVersion::V2, GuestVersion::V3] {
         let c = crate::guest::compile_guest(v, 20);
         eprintln!("{v:?}: {} instructions (padded {})", c.code_len(), c.prog.len());
     }

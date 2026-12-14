@@ -453,6 +453,9 @@ def sc_phead(src, kb, s, t):
     t[GEN ** (SC_V0 + 1)] = v0[GEN]
     t[GEN ** SC_R0] = r0[1]
     t[GEN ** (SC_R0 + 1)] = r0[GEN]
+    # The legs' digest is written when the legs end (sc_ptail); until then it is as it was.
+    t[GEN ** SC_LEGD] = s[GEN ** SC_LEGD]
+    t[GEN ** (SC_LEGD + 1)] = s[GEN ** (SC_LEGD + 1)]
     sc_keep(s, t, SC_PF, SC_PV + 2, SC_PE, SC_PE + 1, SC_G, SC_R0 + 2)
     return 1
 
@@ -668,32 +671,31 @@ def sc_segment():
         fb[GEN ** 4] = cid[1]
         fb[GEN ** 5] = fpos
         # F_claim's cells after the claim's id and q (C_q's fields, then what the other pieces read): G, DevID,
-        # F's identity, the realize and void roots, P's position, the parent's kind and digest, E, the three lists'
-        # digests, the set id, the first leg's vault id and parent root, P's identity, the key, F's AttA.
+        # F's identity, the realize and void roots, P's position, the parent's kind and digest, E, the legs' digest,
+        # F's set's and attempts' digests, the set id, the first leg's vault id and parent root, P's identity, the
+        # key, F's AttA: 41 cells after the zero cell (sofi_claim_program::Resolved::fact_cells).
         for i in unroll(0, 4):
             fb[GEN ** (6 + i)] = f[GEN ** (SC_G + i)]
         fb[GEN ** 10] = f[GEN ** SC_FID]
         fb[GEN ** 11] = f[GEN ** (SC_FID + 1)]
         for i in unroll(0, 4):
             fb[GEN ** (12 + i)] = f[GEN ** (SC_REAL + i)]
-        for i in unroll(0, 7):
+        for i in unroll(0, 8):
             fb[GEN ** (16 + i)] = f[GEN ** (SC_PPOS + i)]
-        fb[GEN ** 23] = f[GEN ** SC_LEGD]
-        fb[GEN ** 24] = f[GEN ** (SC_LEGD + 1)]
         for i in unroll(0, 4):
-            fb[GEN ** (25 + i)] = f[GEN ** (SC_SETD + i)]
-        fb[GEN ** 29] = f[GEN ** SC_SET]
-        fb[GEN ** 30] = f[GEN ** (SC_SET + 1)]
+            fb[GEN ** (24 + i)] = f[GEN ** (SC_SETD + i)]
+        fb[GEN ** 28] = f[GEN ** SC_SET]
+        fb[GEN ** 29] = f[GEN ** (SC_SET + 1)]
         for i in unroll(0, 4):
-            fb[GEN ** (31 + i)] = f[GEN ** (SC_V0 + i)]
-        fb[GEN ** 35] = f[GEN ** SC_PID]
-        fb[GEN ** 36] = f[GEN ** (SC_PID + 1)]
+            fb[GEN ** (30 + i)] = f[GEN ** (SC_V0 + i)]
+        fb[GEN ** 34] = f[GEN ** SC_PID]
+        fb[GEN ** 35] = f[GEN ** (SC_PID + 1)]
         for i in unroll(0, 4):
-            fb[GEN ** (37 + i)] = f[GEN ** (SC_KEY + i)]
-        fb[GEN ** 41] = f[GEN ** SC_ATT]
-        fb[GEN ** 42] = f[GEN ** (SC_ATT + 1)]
-        fb[GEN ** 43] = 0
-        e0, e1 = ss_hash(kb, fb, GEN ** (16 * 42))
+            fb[GEN ** (36 + i)] = f[GEN ** (SC_KEY + i)]
+        fb[GEN ** 40] = f[GEN ** SC_ATT]
+        fb[GEN ** 41] = f[GEN ** (SC_ATT + 1)]
+        fb[GEN ** 42] = 0
+        e0, e1 = ss_hash(kb, fb, GEN ** (16 * 41))
         oo[0] = e0
         oo[1] = e1
     else:

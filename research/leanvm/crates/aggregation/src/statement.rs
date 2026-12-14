@@ -65,7 +65,7 @@ pub(super) fn statement_header(version: GuestVersion) -> usize {
     8 + claims::VAULT_SLOTS * VAULT_CELLS
         + match version {
             GuestVersion::V1 => 0,
-            GuestVersion::V2 => ECON_CELLS,
+            GuestVersion::V2 | GuestVersion::V3 => ECON_CELLS,
         }
 }
 
@@ -109,7 +109,7 @@ pub(super) fn slot_cells(
     economic: Option<&EconomicStatement>,
 ) -> Vec<F128> {
     let mut cells = vault_cells(vaults);
-    if version == GuestVersion::V2 {
+    if version != GuestVersion::V1 {
         let at = cells.len();
         cells.extend(economic.map(econ_cells).unwrap_or_default());
         cells.resize(at + ECON_CELLS, F128::from(0u128));

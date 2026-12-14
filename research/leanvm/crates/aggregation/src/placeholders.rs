@@ -220,11 +220,16 @@ pub(super) fn placeholder_map(version: GuestVersion, kbc: usize) -> BTreeMap<Str
     for (k, v) in vault_step::program::placeholders() {
         map.entry(k).or_insert(v);
     }
-    if version == GuestVersion::V2 {
+    if version != GuestVersion::V1 {
         for (k, v) in vault_step::econ_program::es_placeholders() {
             map.entry(k).or_insert(v);
         }
         for (k, v) in vault_step::econ_final_program::placeholders() {
+            map.entry(k).or_insert(v);
+        }
+    }
+    if version == GuestVersion::V3 {
+        for (k, v) in super::guest::sofi_placeholders() {
             map.entry(k).or_insert(v);
         }
     }
@@ -237,7 +242,7 @@ pub(super) fn placeholder_map(version: GuestVersion, kbc: usize) -> BTreeMap<Str
 pub(crate) fn max_log_inv_rate(version: GuestVersion) -> usize {
     match version {
         GuestVersion::V1 => MAX_LOG_INV_RATE,
-        GuestVersion::V2 => MIN_LOG_INV_RATE,
+        GuestVersion::V2 | GuestVersion::V3 => MIN_LOG_INV_RATE,
     }
 }
 

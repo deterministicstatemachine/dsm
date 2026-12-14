@@ -18,12 +18,155 @@ const NODE_SOURCE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../
 pub(super) fn guest_source(version: GuestVersion) -> &'static str {
     static FIRST: OnceLock<String> = OnceLock::new();
     static SECOND: OnceLock<String> = OnceLock::new();
+    static THIRD: OnceLock<String> = OnceLock::new();
     let first = FIRST.get_or_init(first_source);
     match version {
         GuestVersion::V1 => first,
         GuestVersion::V2 => SECOND.get_or_init(|| second_source(first)),
+        GuestVersion::V3 => THIRD.get_or_init(|| third_source(guest_source(GuestVersion::V2))),
     }
 }
+
+/// Research build: the third program's source (SoFi conditional positions, design (b)): the second's, its node and
+/// statement as they are (a statement of the second's layout, the economic slot after the vault slots), with the
+/// SoFi pieces' constants and functions added, no vault step (its slots are zeros), and the economic slot replaced by
+/// the SoFi slot ([`SOFI_SLOT`]). The second program's source is not touched, so the second program stays the program
+/// its proofs were made with; this one is compiled as the second is (`without_unreachable`), so of the second's
+/// economic functions only those the SoFi pieces call are in it.
+fn third_source(second: &str) -> String {
+    let mut consts = String::new();
+    let mut defs = String::new();
+    for (c, d) in sofi_parts() {
+        consts += &format!("{c}\n");
+        defs += &format!("{d}\n");
+    }
+    let at = second.find(VAULT_STEPS).expect("the vault steps");
+    let end = second.find(STATEMENT).expect("the node's statement");
+    assert!(at < end && second.matches(VAULT_STEPS).count() == 1 && second.matches(STATEMENT).count() == 1);
+    let mut source = format!("{}{NO_VAULT_STEP}{SOFI_SLOT}{}", &second[..at], &second[end..]);
+    for (at, with) in [
+        (SOFI_CONSTS_AT.to_string(), format!("{SOFI_CONSTS_AT}{consts}\n")),
+        ("\ndef main():".to_string(), format!("\n{defs}\n\ndef main():")),
+    ] {
+        assert_eq!(source.matches(&at).count(), 1, "the third program's patch point: {at:?}");
+        source = source.replacen(&at, &with, 1);
+    }
+    source
+}
+
+/// The SoFi pieces' constants and functions, in the order they build on each other.
+fn sofi_parts() -> Vec<(String, String)> {
+    vec![vault_step::sofi_claim_program::parts(), vault_step::sofi_fold_program::parts()]
+}
+
+/// The SoFi pieces' placeholders.
+pub(super) fn sofi_placeholders() -> std::collections::BTreeMap<String, String> {
+    let mut map = vault_step::sofi_claim_program::placeholders();
+    map.extend(vault_step::sofi_fold_program::placeholders());
+    map
+}
+
+const VAULT_STEPS: &str = "    # ---- research build: the vault steps ----\n";
+const STATEMENT: &str = "    own_0, own_1 = statement_digest(";
+const SOFI_CONSTS_AT: &str = "DA_REGION = DA_SUM + DA_CELLS + 1            # cells of one blob's tree and running sum\n";
+
+/// The third program proves no vault step: every vault slot of its statements is zeros.
+const NO_VAULT_STEP: &str = "    # ---- no vault step in this program (third_source): every vault slot zeros ----
+    vs_on = StackBuf(VS_SLOTS)
+    hint_witness(vs_on, \"vs_on\")
+    for at in unroll(0, VS_SLOTS):
+        assert vs_on[at] == 0
+        own = own_vault * GEN ** (VS_CELLS * at)
+        for i in unroll(0, VS_CELLS):
+            own[GEN ** i] = 0
+";
+
+/// The third program's economic slot, the SoFi slot. A node reads one range of a SoFi piece's read in segments, as
+/// the second program's authority and release segments do (the prover naming the piece, `sp_fold`): the `0x007A`
+/// claim (mark 16, `guests/sofi_claim.py`) or the trader fold over `CCB(T°)` (mark 17, `guests/sofi_fold.py`). Cells
+/// 2, 3 the digest of the state the range starts from, 4, 5 the digest of the state it ends at (the fact at the end),
+/// 6 whether it starts at the start state, 7 whether it ends the read. A segment node reads one segment: the first,
+/// with no child; one that extends the child that is the run before it (not ended, whose end digest is this
+/// segment's start); or one standing alone, from the state it starts at. A join node reads nothing and states the
+/// range of two children, the first not ended, ending at the digest the second, not at the start, starts from. Every
+/// child is of the node's own mark.
+const SOFI_SLOT: &str = r#"    # ---- the SoFi slot ----
+    own_econ = own_vault * GEN ** EC_OFF
+    sx_tab_fill0(tabs)
+    sx_tab_fill123(tabs)
+    sp_fold = hint_witness("sp_fold")
+    assert sp_fold * sp_fold == sp_fold
+    # 16 + sp_fold: 16 or 17 (the field's sum of 10000 and 00001 is 10001).
+    sp_m = 16 + sp_fold
+    sp_j = hint_witness("sp_join")
+    own_econ[GEN ** 0] = sp_m
+    own_econ[GEN ** 1] = 0
+    if sp_j == 1:
+        sp_a = hint_witness("sp_left")
+        sp_b = hint_witness("sp_right")
+        assert n_children_g != 1
+        assert log(sp_a) < log(n_children_g)
+        assert log(sp_b) < log(n_children_g)
+        sp_ca = child_vaults * sp_a ** VS_ALL * GEN ** EC_OFF
+        sp_cb = child_vaults * sp_b ** VS_ALL * GEN ** EC_OFF
+        assert sp_ca[GEN ** 0] == sp_m
+        assert sp_cb[GEN ** 0] == sp_m
+        assert sp_ca[GEN ** 7] == 0
+        assert sp_cb[GEN ** 6] == 0
+        assert sp_ca[GEN ** 4] == sp_cb[GEN ** 2]
+        assert sp_ca[GEN ** 5] == sp_cb[GEN ** 3]
+        own_econ[GEN ** 2] = sp_ca[GEN ** 2]
+        own_econ[GEN ** 3] = sp_ca[GEN ** 3]
+        own_econ[GEN ** 6] = sp_ca[GEN ** 6]
+        own_econ[GEN ** 4] = sp_cb[GEN ** 4]
+        own_econ[GEN ** 5] = sp_cb[GEN ** 5]
+        own_econ[GEN ** 7] = sp_cb[GEN ** 7]
+    else:
+        sp_o = StackBuf(6)
+        if sp_fold == 1:
+            sf_f, sf_l, sf_i0, sf_i1, sf_o0, sf_o1 = sf_segment()
+            sp_o[0] = sf_f
+            sp_o[1] = sf_l
+            sp_o[2] = sf_i0
+            sp_o[3] = sf_i1
+            sp_o[4] = sf_o0
+            sp_o[5] = sf_o1
+        else:
+            sc_f, sc_l, sc_i0, sc_i1, sc_o0, sc_o1 = sc_segment()
+            sp_o[0] = sc_f
+            sp_o[1] = sc_l
+            sp_o[2] = sc_i0
+            sp_o[3] = sc_i1
+            sp_o[4] = sc_o0
+            sp_o[5] = sc_o1
+        if sp_o[0] == 1:
+            own_econ[GEN ** 2] = sp_o[2]
+            own_econ[GEN ** 3] = sp_o[3]
+            own_econ[GEN ** 6] = 1
+        else:
+            sp_alone = hint_witness("sp_alone")
+            if sp_alone == 1:
+                own_econ[GEN ** 2] = sp_o[2]
+                own_econ[GEN ** 3] = sp_o[3]
+                own_econ[GEN ** 6] = 0
+            else:
+                sp_x = hint_witness("sp_extends")
+                assert n_children_g != 1
+                assert log(sp_x) < log(n_children_g)
+                sp_c = child_vaults * sp_x ** VS_ALL * GEN ** EC_OFF
+                assert sp_c[GEN ** 0] == sp_m
+                assert sp_c[GEN ** 7] == 0
+                assert sp_c[GEN ** 4] == sp_o[2]
+                assert sp_c[GEN ** 5] == sp_o[3]
+                own_econ[GEN ** 2] = sp_c[GEN ** 2]
+                own_econ[GEN ** 3] = sp_c[GEN ** 3]
+                own_econ[GEN ** 6] = sp_c[GEN ** 6]
+        own_econ[GEN ** 4] = sp_o[4]
+        own_econ[GEN ** 5] = sp_o[5]
+        own_econ[GEN ** 7] = sp_o[1]
+    for i in unroll(8, EC_CELLS):
+        own_econ[GEN ** i] = 0
+"#;
 
 /// The second program's source: the first's, with a slot for one economic chain after the vault chains in every
 /// statement. The first program's source is not touched, so the first program stays the program its proofs were
@@ -476,9 +619,11 @@ pub fn unified_guest() -> &'static Program {
 pub fn guest_of(version: GuestVersion) -> &'static Program {
     static FIRST: OnceLock<Program> = OnceLock::new();
     static SECOND: OnceLock<Program> = OnceLock::new();
+    static THIRD: OnceLock<Program> = OnceLock::new();
     let guest = match version {
         GuestVersion::V1 => &FIRST,
         GuestVersion::V2 => &SECOND,
+        GuestVersion::V3 => &THIRD,
     };
     guest.get_or_init(|| {
         // A guess at the guest's own size: right, it compiles once; wrong, one more round.
@@ -514,7 +659,7 @@ pub(super) fn compile_guest(version: GuestVersion, kbc: usize) -> CompiledProgra
     // The first program is compiled as it always was.
     let guest = match version {
         GuestVersion::V1 => compile(&ast),
-        GuestVersion::V2 => compile(&ast.without_unreachable()),
+        GuestVersion::V2 | GuestVersion::V3 => compile(&ast.without_unreachable()),
     };
     // `DBG_DISASM=path`: dump the guest's disassembly, to read alongside a
     // `DBG_PROF_DUMP` per-pc profile. Function boundaries lead the dump, so the

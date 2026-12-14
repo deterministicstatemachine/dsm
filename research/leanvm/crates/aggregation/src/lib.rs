@@ -56,6 +56,7 @@ pub mod reserve;
 pub mod signers_cache;
 mod statement;
 pub mod successor;
+pub mod sofi;
 #[cfg(test)]
 mod sofi_size;
 #[cfg(test)]

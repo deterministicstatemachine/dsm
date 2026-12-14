@@ -55,11 +55,14 @@ pub struct VaultChain {
 /// Research build: which program a proof is of. A proof verifies against a statement that leads with its program's
 /// digest, so a proof of one program is no proof of the other, and a node verifies children of its own program only.
 ///
-/// `V1` is the program of every vault proof made so far. `V2` adds one economic statement to a statement.
+/// `V1` is the program of every vault proof made so far. `V2` adds one economic statement to a statement. `V3`
+/// (research build) states SoFi conditional positions in the same economic slot: a statement of V2's layout, its own
+/// program and pin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GuestVersion {
     V1,
     V2,
+    V3,
 }
 
 /// Research build: what a proof of the second program states of one position of a device's economic register
@@ -145,6 +148,12 @@ pub enum EconomicKind {
     /// at or, ending the release, the release fact, `device` byte 0 whether it starts the release and byte 16 whether
     /// it ends it.
     ReleaseSegment,
+    /// Research build, the third program: a range of the `0x007A` claim's read at a conditional position's root cell
+    /// (`guests/sofi_claim.py`), as `AuthoritySegment`, ending with F_claim.
+    SofiClaimSegment,
+    /// Research build, the third program: a range of the trader fold's read over `CCB(T°)` (`guests/sofi_fold.py`),
+    /// as `AuthoritySegment`, ending with the fold's fact.
+    SofiFoldSegment,
 }
 
 impl EconomicKind {
@@ -162,6 +171,8 @@ impl EconomicKind {
             Self::Reserve => 8,
             Self::AuthoritySegment => 10,
             Self::ReleaseSegment => 11,
+            Self::SofiClaimSegment => 16,
+            Self::SofiFoldSegment => 17,
         }
     }
 
@@ -174,6 +185,8 @@ impl EconomicKind {
             8 => Some(Self::Reserve),
             10 => Some(Self::AuthoritySegment),
             11 => Some(Self::ReleaseSegment),
+            16 => Some(Self::SofiClaimSegment),
+            17 => Some(Self::SofiFoldSegment),
             _ => None,
         }
     }

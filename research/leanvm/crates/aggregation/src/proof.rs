@@ -90,6 +90,11 @@ impl AggregateProof {
         self.commitment_of(GuestVersion::V2, &claims.claims, claims.economic.as_ref())
     }
 
+    /// [`Self::commitment`], of a proof of the third program (SoFi conditional positions) with its claims.
+    pub fn commitment_sofi(&self, claims: &EconomicClaims) -> [u8; 32] {
+        self.commitment_of(GuestVersion::V3, &claims.claims, claims.economic.as_ref())
+    }
+
     pub(super) fn commitment_of(
         &self,
         version: GuestVersion,
@@ -110,6 +115,12 @@ impl AggregateProof {
     /// the first program proves none of them, and [`Self::verify`] is false of every proof of the second.
     pub fn verify_economic(&self, claims: &EconomicClaims) -> bool {
         self.verify_of(GuestVersion::V2, &claims.claims, claims.economic.as_ref())
+    }
+
+    /// Whether this is a proof of the third program (SoFi conditional positions) that proves `claims`. A proof of the
+    /// first or second program proves none of them, and neither of their verifiers takes a proof of this one.
+    pub fn verify_sofi(&self, claims: &EconomicClaims) -> bool {
+        self.verify_of(GuestVersion::V3, &claims.claims, claims.economic.as_ref())
     }
 
     pub(super) fn verify_of(

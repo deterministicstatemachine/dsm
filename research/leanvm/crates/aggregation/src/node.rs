@@ -320,6 +320,7 @@ pub fn aggregate_with_vault<P: Prover>(
         vault,
         None,
         None,
+        None,
     )?;
     Ok((claims.claims, proof, stats))
 }
@@ -356,6 +357,7 @@ pub fn aggregate_economic<P: Prover>(
         vault,
         economic_step,
         None,
+        None,
     )
 }
 
@@ -391,6 +393,33 @@ pub fn aggregate_economic_work<P: Prover>(
         &[],
         None,
         Some(work),
+        None,
+    )
+}
+
+/// Research build: a node of the third program (SoFi conditional positions) doing one piece of SoFi work
+/// (`crate::sofi`). Its children are proofs of the third program, each with its claims.
+pub(crate) fn aggregate_sofi<P: Prover>(
+    children: &[(EconomicClaims, AggregateProof)],
+    work: super::sofi::SofiWork<'_>,
+) -> Result<(EconomicClaims, AggregateProof, Stats), AggregateError> {
+    let (first, economic): (Vec<_>, Vec<_>) = children
+        .iter()
+        .map(|(claims, proof)| ((claims.claims.clone(), proof.clone()), claims.economic))
+        .unzip();
+    aggregate_node::<P>(
+        GuestVersion::V3,
+        &first,
+        &economic,
+        vec![],
+        vec![],
+        None,
+        OutputClaims::All,
+        MIN_LOG_INV_RATE,
+        &[],
+        None,
+        None,
+        Some(&work),
     )
 }
 
@@ -409,6 +438,7 @@ fn aggregate_node<P: Prover>(
     vault: &[VaultStep],
     economic_step: Option<&EconomicStep<'_>>,
     economic_work: Option<EconomicWork<'_>>,
+    sofi: Option<&super::sofi::SofiWork<'_>>,
 ) -> Result<(EconomicClaims, AggregateProof, Stats), AggregateError> {
     let economic_merge = match economic_work {
         Some(EconomicWork::Merge(merge)) => Some(merge),
@@ -426,7 +456,9 @@ fn aggregate_node<P: Prover>(
     {
         return Err(AggregateError::InvalidChild);
     }
-    assert!(version == GuestVersion::V2 || child_economic.iter().all(Option::is_none));
+    assert!(version != GuestVersion::V1 || child_economic.iter().all(Option::is_none));
+    // The third program does SoFi work and nothing else; no other program does any.
+    assert_eq!(version == GuestVersion::V3, sofi.is_some());
     // Two proofs at once would share the pool and hold both proofs' memory.
     static PROVING: Mutex<()> = Mutex::new(());
     let _proving = PROVING.lock().unwrap_or_else(PoisonError::into_inner);
@@ -482,6 +514,7 @@ fn aggregate_node<P: Prover>(
         && vault.is_empty()
         && economic_step.is_none()
         && economic_work.is_none()
+        && sofi.is_none()
     {
         return Err(AggregateError::InvalidInput("nothing to publish"));
     }
@@ -778,6 +811,10 @@ fn aggregate_node<P: Prover>(
             blocks.resize(5, F128::ONE);
             hints.push("dbg_pad", blocks);
         }
+    }
+    // Research build: the third program's SoFi slot (`crate::sofi`, `guest.rs` `SOFI_SLOT`).
+    if let Some(work) = sofi {
+        economic = Some(super::sofi::hints(work, child_economic, &mut |name, entry| hints.push(name, entry))?);
     }
     // Research build: a segment of successor evidence, the first with no child, any other extending the run before
     // it. What the node states of the child's run (where it starts, whether from the evidence's first byte) is the

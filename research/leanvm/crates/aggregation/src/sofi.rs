@@ -1,0 +1,221 @@
+//! Research build: SoFi conditional positions in the third program (V3, `guests/sofi_claim.py`, `guests/sofi_fold.py`),
+//! and the calls an SDK makes: the `0x007A` claim at a conditional position's root cell read in segments ([`claim`]),
+//! and the trader fold over `CCB(T°)` read in segments ([`fold`]).
+//!
+//! Design (b): the third program proves what Core establishes at a conditional position from the bytes in hand (the
+//! claim, the exercise, conformance, validation, computed escrow and the realize-root fold); the vault chains Core
+//! takes from the vault engine's proofs (`leanvm-b3`) are named in the carry for acceptance to check with b3's own
+//! verifier. Each verifier refuses the other's proofs. Every node here is a node of the third program, and every child
+//! a proof of it.
+
+use crate::{AggregateError, AggregateProof, EconomicClaims, EconomicKind, EconomicStatement};
+use isa::{Prover, Stats};
+use primitives::field::F128;
+use vault_step::sofi_claim_program as cp;
+use vault_step::sofi_fold_program as fp;
+
+type D32 = [u8; 32];
+
+/// A proof of the third program with its claims.
+pub type Proven = (EconomicClaims, AggregateProof);
+
+/// A segment of the `0x007A` claim (mark 16): the first has no child; any other extends the child that is the run of
+/// the segments before it, or stands alone (no child), for a join to put after the run before it.
+pub struct ClaimSegment<'a> {
+    pub claim: &'a [u8],
+    pub plan: &'a cp::Plan,
+    pub index: usize,
+    /// F_claim, what the last segment states (`cp::Resolved::fact`).
+    pub fact: D32,
+    pub child: Option<usize>,
+}
+
+/// A segment of the trader fold (mark 17), as [`ClaimSegment`].
+pub struct FoldSegment<'a> {
+    pub core: &'a [u8],
+    pub resolved: &'a fp::Resolved,
+    pub plan: &'a fp::Plan,
+    pub index: usize,
+    pub child: Option<usize>,
+}
+
+/// One piece of SoFi work a node of the third program does.
+pub enum SofiWork<'a> {
+    Claim(&'a ClaimSegment<'a>),
+    Fold(&'a FoldSegment<'a>),
+    /// The range two children state, of the claim (`fold` false) or the fold: the first (`left`) not ended, ending
+    /// where the second (`right`), not at the start, starts. It reads nothing.
+    Join { fold: bool, left: usize, right: usize },
+}
+
+impl SofiWork<'_> {
+    fn kind(&self) -> EconomicKind {
+        match self {
+            Self::Claim(_) | Self::Join { fold: false, .. } => EconomicKind::SofiClaimSegment,
+            Self::Fold(_) | Self::Join { fold: true, .. } => EconomicKind::SofiFoldSegment,
+        }
+    }
+}
+
+/// The SoFi slot's hints for `work` and the statement the node makes (`guest.rs` `SOFI_SLOT`).
+pub(crate) fn hints(
+    work: &SofiWork<'_>,
+    child_economic: &[Option<EconomicStatement>],
+    push: &mut dyn FnMut(&str, Vec<F128>),
+) -> Result<EconomicStatement, AggregateError> {
+    let bit = |b: bool| F128::from(u128::from(b));
+    let count = crate::cells::count;
+    let kind = work.kind();
+    push("sp_fold", vec![bit(kind == EconomicKind::SofiFoldSegment)]);
+    let side = |i: usize| {
+        child_economic
+            .get(i)
+            .copied()
+            .flatten()
+            .filter(|s| s.kind == kind)
+            .ok_or(AggregateError::InvalidInput("a SoFi node's child states a range of the same piece"))
+    };
+    if let SofiWork::Join { left, right, .. } = *work {
+        let (l, r) = (side(left)?, side(right)?);
+        if l.device[16] != 0 || r.device[0] != 0 || l.genesis != r.network {
+            return Err(AggregateError::InvalidInput("a join takes a range not ended and the range from where it ends"));
+        }
+        push("sp_join", vec![bit(true)]);
+        push("sp_left", vec![count(left)]);
+        push("sp_right", vec![count(right)]);
+        let mut flags = [0u8; 32];
+        flags[0] = l.device[0];
+        flags[16] = r.device[16];
+        return Ok(EconomicStatement { kind, network: l.network, genesis: r.genesis, device: flags, ..EconomicStatement::default() });
+    }
+    push("sp_join", vec![bit(false)]);
+    let mut w = cp::Streams::default();
+    let (index, segments, child, own_from, to) = match work {
+        SofiWork::Claim(seg) => {
+            if seg.index >= seg.plan.segments.len() {
+                return Err(AggregateError::InvalidInput("a segment the plan does not have"));
+            }
+            seg.plan.hints(seg.claim, seg.index, &mut w);
+            let (from, to) = seg.plan.digests(seg.index, &seg.fact);
+            (seg.index, seg.plan.segments.len(), seg.child, from, to)
+        }
+        SofiWork::Fold(seg) => {
+            if seg.index >= seg.plan.segments.len() {
+                return Err(AggregateError::InvalidInput("a segment the plan does not have"));
+            }
+            seg.plan.hints(seg.core, seg.resolved, seg.index, &mut w);
+            let (from, to) = seg.plan.digests(seg.index, &seg.resolved.fact());
+            (seg.index, seg.plan.segments.len(), seg.child, from, to)
+        }
+        SofiWork::Join { .. } => unreachable!(),
+    };
+    for (name, entries) in w.into_entries() {
+        for entry in entries {
+            push(&name, entry);
+        }
+    }
+    let mut flags = [0u8; 32];
+    let from = match (index, child) {
+        (0, None) => {
+            flags[0] = 1;
+            own_from
+        }
+        (0, Some(_)) => return Err(AggregateError::InvalidInput("a read's first segment extends no run")),
+        (_, None) => {
+            push("sp_alone", vec![bit(true)]);
+            own_from
+        }
+        (_, Some(c)) => {
+            push("sp_alone", vec![bit(false)]);
+            let run = side(c)?;
+            push("sp_extends", vec![count(c)]);
+            flags[0] = run.device[0];
+            run.network
+        }
+    };
+    flags[16] = u8::from(index + 1 == segments);
+    Ok(EconomicStatement { kind, network: from, genesis: to, device: flags, ..EconomicStatement::default() })
+}
+
+/// A node of the third program doing one piece of SoFi work over `children` (each a proof of the third program).
+pub fn aggregate_sofi_work<P: Prover>(
+    children: &[Proven],
+    work: SofiWork<'_>,
+) -> Result<(EconomicClaims, AggregateProof, Stats), AggregateError> {
+    crate::node::aggregate_sofi::<P>(children, work)
+}
+
+/// Where a proof of a run stands: a segment extending the run before it, a segment standing alone, or the join of a
+/// run and a segment standing alone (by the segment's index).
+pub use crate::authority::Part;
+
+/// The proofs of one read's run, in the order made, the last the whole run, whose end is the fact.
+pub struct Proofs {
+    pub parts: Vec<Part>,
+    pub proofs: Vec<Proven>,
+    pub fact: D32,
+    /// Each proof's run statistics and proving time in milliseconds, in order.
+    pub stats: Vec<(Stats, u128)>,
+}
+
+impl Proofs {
+    /// The run of all the segments: the last proof.
+    pub fn run(&self) -> &Proven {
+        self.proofs.last().expect("a segment at least")
+    }
+}
+
+fn node<P: Prover>(out: &mut Proofs, part: Part, kids: Vec<Proven>, w: SofiWork<'_>) -> Result<Proven, AggregateError> {
+    let t = std::time::Instant::now();
+    let (claims, proof, s) = aggregate_sofi_work::<P>(&kids, w)?;
+    out.stats.push((s, t.elapsed().as_millis()));
+    out.parts.push(part);
+    out.proofs.push((claims.clone(), proof.clone()));
+    Ok((claims, proof))
+}
+
+/// The run of the claim's segments at a conditional position's root cell, each proof `P`'s, cut where the planner
+/// says. A claim Core refuses (`cp::resolve`) is refused here before anything is proven; the program refuses it
+/// too. The segment that verifies F's signature, after the first, stands alone and is joined to the run before it.
+pub fn claim<P: Prover>(claim: &[u8]) -> Result<(cp::Plan, Proofs), AggregateError> {
+    let fact = cp::resolve(claim).map_err(AggregateError::InvalidInput)?.fact();
+    let plan = cp::Plan::planned(claim);
+    let mut out = Proofs { parts: vec![], proofs: vec![], fact, stats: vec![] };
+    let mut run: Option<Proven> = None;
+    for index in 0..plan.segments.len() {
+        let signs = plan.signs(index);
+        run = Some(match run.take() {
+            None => {
+                let seg = ClaimSegment { claim, plan: &plan, index, fact, child: None };
+                node::<P>(&mut out, Part::Extends(index), vec![], SofiWork::Claim(&seg))?
+            }
+            Some(before) if signs => {
+                let seg = ClaimSegment { claim, plan: &plan, index, fact, child: None };
+                let alone = node::<P>(&mut out, Part::Alone(index), vec![], SofiWork::Claim(&seg))?;
+                node::<P>(&mut out, Part::Join(index), vec![before, alone], SofiWork::Join { fold: false, left: 0, right: 1 })?
+            }
+            Some(before) => {
+                let seg = ClaimSegment { claim, plan: &plan, index, fact, child: Some(0) };
+                node::<P>(&mut out, Part::Extends(index), vec![before], SofiWork::Claim(&seg))?
+            }
+        });
+    }
+    Ok((plan, out))
+}
+
+/// The run of the trader fold's segments over `core` under `e`, each proof `P`'s. A core Core refuses
+/// (`fp::resolve`) is refused here before anything is proven.
+pub fn fold<P: Prover>(core: &[u8], e: &D32) -> Result<(fp::Plan, Proofs), AggregateError> {
+    let resolved = fp::resolve(core, e).map_err(AggregateError::InvalidInput)?;
+    let fact = resolved.fact();
+    let plan = fp::Plan::planned(core, &resolved);
+    let mut out = Proofs { parts: vec![], proofs: vec![], fact, stats: vec![] };
+    let mut run: Option<Proven> = None;
+    for index in 0..plan.segments.len() {
+        let child = run.as_ref().map(|_| 0);
+        let seg = FoldSegment { core, resolved: &resolved, plan: &plan, index, child };
+        let kids = run.take().into_iter().collect();
+        run = Some(node::<P>(&mut out, Part::Extends(index), kids, SofiWork::Fold(&seg))?);
+    }
+    Ok((plan, out))
+}
