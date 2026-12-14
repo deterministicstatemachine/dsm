@@ -13,6 +13,7 @@ import { dispatchNativeQrScannerActive } from './qrScannerState';
 import { bytesToBase32CrockfordPrefix, encodeBase32Crockford } from '../utils/textId';
 import { bridgeEvents } from '../bridge/bridgeEvents';
 import logger from '../utils/logger';
+import { holdAnimatedImagesWhile } from '../runtime/proofBusyStills';
 import { decodeSessionState } from './sessionState';
 
 export type DsmEventHandler = (payload: Uint8Array) => void;
@@ -257,6 +258,19 @@ export function initializeEventBridge(): void {
       // changed; the page reads it again (inbox.moneyWaiting). No payload.
       if (topic === 'money.waiting') {
         bridgeEvents.emit('money.waiting', undefined);
+        emit(topic, bytes);
+        return;
+      }
+
+      // A proof job started (payload [1]) or ended ([0]) on this device: the
+      // page pauses its endless decorative animations and holds its animated
+      // images still meanwhile, so the prover has the CPU.
+      if (topic === 'proof.busy') {
+        const busy = bytes.length > 0 && bytes[0] === 1;
+        if (busy) document.documentElement.setAttribute('data-proof-busy', '');
+        else document.documentElement.removeAttribute('data-proof-busy');
+        holdAnimatedImagesWhile(busy);
+        bridgeEvents.emit('proof.busy', { busy });
         emit(topic, bytes);
         return;
       }

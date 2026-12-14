@@ -53,6 +53,9 @@ pub struct Job {
     pub runtime: tokio::runtime::Handle,
 }
 
+/// The page's topic for a proof job running (payload `[1]`) or ended (`[0]`).
+pub const PROOF_BUSY_TOPIC: &str = "proof.busy";
+
 static QUEUE: Mutex<Option<mpsc::Sender<Job>>> = Mutex::new(None);
 /// Every position handed to the thread in this process: a resumed admission that finishes again is not queued twice.
 static QUEUED: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
@@ -92,7 +95,10 @@ fn run_queue(receive: mpsc::Receiver<Job>) {
     let mut native_since = meter::snapshot();
     for job in receive {
         let position = job.position;
+        // The page pauses its endless decorative animations while a proof runs, so the prover has the CPU.
+        crate::host::post_event(PROOF_BUSY_TOPIC, &[1]);
         let row = run(&job, &ready, &native_since);
+        crate::host::post_event(PROOF_BUSY_TOPIC, &[0]);
         // The job's freed heap goes back to the system now, not at the next proof.
         if let Err(why) = super::memory::release_free() {
             log::info!("[econ-proof] after position {position} the free pages were not released: {why}");
