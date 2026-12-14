@@ -284,12 +284,34 @@ impl AdditiveNttF64 {
         data
     }
 
+    /// Cosets `first..first + count` of [`Self::encode_rows`]'s codeword, their rows handed to `done` as there: each
+    /// coset is a copy of the message transformed on its own, so never more than those cosets of the codeword are
+    /// held.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_rows_cosets<O: Send>(
+        &self,
+        msg: &[F64],
+        num_ntts: usize,
+        log_inv_rate: usize,
+        first: usize,
+        count: usize,
+        out: &mut [O],
+        done: impl Fn(&[F64], &mut [O]) + Sync,
+    ) -> Vec<F64> {
+        assert!(first + count <= 1 << log_inv_rate, "cosets of the codeword");
+        let mut data = written(msg.len() * count, |w, out| copy_cyclic(msg, w, out));
+        let log_d = log2_strict_usize(msg.len() / num_ntts) + log_inv_rate;
+        self.transform(&mut data, num_ntts, log_d, log_inv_rate, first, out, done);
+        data
+    }
+
     /// Coset `coset` of the codeword of a lane-major message, `n_lanes` blocks of `2^log_rows` words: the codeword's
     /// rows `coset 2^log_rows..(coset + 1) 2^log_rows`, each holding one word of every block, block `n_lanes - 1 - t`
     /// in lane `t`. Its rows go to `done` as in [`Self::encode_rows`].
     ///
     /// The cosets are the blocks of layer `log_inv_rate`, each a copy of the message transformed on its own, so a
     /// codeword encoded a coset at a time is the codeword, and never more than a coset of it is held.
+    #[cfg(test)]
     pub(crate) fn encode_lane_major_coset<O: Send>(
         &self,
         msg: &[F64],
@@ -299,33 +321,164 @@ impl AdditiveNttF64 {
         out: &mut [O],
         done: impl Fn(&[F64], &mut [O]) + Sync,
     ) -> Vec<F64> {
+        self.encode_lane_major_piece(msg, n_lanes, log_inv_rate, coset, 0, 0, out, done)
+    }
+
+    /// Piece `piece` of the `2^log_pieces` equal pieces of coset `coset` of [`Self::encode_lane_major_coset`]: its rows
+    /// from `piece 2^(log_rows - log_pieces)` on, with their outputs `out`.
+    ///
+    /// The pieces are the blocks of layer `log_inv_rate + log_pieces` inside the coset, each transformed on its own
+    /// once the coset's first `log_pieces` layers have run. Those layers apply the same `K`-linear map to the words at
+    /// one place in each piece of the message, so a piece's input is its row of that map, which [`Self::piece_map`]
+    /// writes out, against the message's pieces: the same values, a piece held instead of the coset.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_lane_major_piece<O: Send>(
+        &self,
+        msg: &[F64],
+        n_lanes: usize,
+        log_inv_rate: usize,
+        coset: usize,
+        log_pieces: usize,
+        piece: usize,
+        out: &mut [O],
+        done: impl Fn(&[F64], &mut [O]) + Sync,
+    ) -> Vec<F64> {
         let msg_rows = msg.len() / n_lanes;
         assert!(
             msg.len() == n_lanes * msg_rows && msg_rows.is_power_of_two(),
             "the message is n_lanes lane blocks"
         );
+        assert!(coset < 1 << log_inv_rate, "a coset of the codeword");
+        assert!(msg_rows >> log_pieces > 0 && piece < 1 << log_pieces, "a piece of the coset");
+        let piece_rows = msg_rows >> log_pieces;
+        let map = self.piece_map(log_inv_rate, coset, log_pieces, piece);
         // A piece of the codeword reads each lane block along the rows it covers: the blocks lie a power of two apart,
         // and reading them across would keep evicting each other from the cache.
-        assert!(coset < 1 << log_inv_rate, "a coset of the codeword");
-        let mut data = written(msg.len(), |w, out| {
-            for (t, block) in msg.chunks_exact(msg_rows).rev().enumerate() {
-                for r in w / n_lanes..(w + out.len()).div_ceil(n_lanes) {
-                    if let Some(o) = (r * n_lanes + t).checked_sub(w).and_then(|i| out.get_mut(i)) {
-                        *o = block[r & (msg_rows - 1)];
+        // Word `t` of row `r` of the piece's input: lane `t` (its block from the end) at `r`, the pieces' words taken in by
+        // their coefficients.
+        let blocks: Vec<&[F64]> = msg.chunks_exact(msg_rows).rev().collect();
+        let word = |r: usize, t: usize| -> F64 {
+            let r = r & (piece_rows - 1);
+            map.iter().enumerate().map(|(k, &c)| c * blocks[t][k * piece_rows + r]).sum()
+        };
+        let mut data = written(msg.len() >> log_pieces, |w, out| {
+            let end = w + out.len();
+            // The rows whole in `out`, a lane at a time, eight rows at once where they lie in one piece; the words of
+            // the rows cut at its ends one by one.
+            let (first, last) = (w.div_ceil(n_lanes), end / n_lanes);
+            for i in (w..end).filter(|&i| i / n_lanes < first || i / n_lanes >= last) {
+                out[i - w] = word(i / n_lanes, i % n_lanes);
+            }
+            for (t, block) in blocks.iter().enumerate() {
+                let mut r = first;
+                while r < last {
+                    let at = r & (piece_rows - 1);
+                    if at % 8 == 0 && at + 8 <= piece_rows && r + 8 <= last {
+                        let mut acc = F64x8::splat(F64::ZERO);
+                        for (k, &c) in map.iter().enumerate() {
+                            let v = F64x8::from_array(block[k * piece_rows + at..][..8].try_into().expect("eight"));
+                            acc = acc + if c == F64::ONE { v } else { v * F64x8::splat(c) };
+                        }
+                        for (j, x) in acc.to_array().into_iter().enumerate() {
+                            out[(r + j) * n_lanes + t - w] = x;
+                        }
+                        r += 8;
+                    } else {
+                        out[r * n_lanes + t - w] = word(r, t);
+                        r += 1;
                     }
                 }
             }
         });
         let log_d = log2_strict_usize(msg_rows) + log_inv_rate;
-        self.transform(&mut data, n_lanes, log_d, log_inv_rate, coset, out, done);
+        let first = coset << log_pieces | piece;
+        self.transform(&mut data, n_lanes, log_d, log_inv_rate + log_pieces, first, out, done);
         data
+    }
+
+    /// The map layers `log_inv_rate..log_inv_rate + log_pieces` of coset `coset` apply to the words at one place in
+    /// its `2^log_pieces` pieces, as piece `piece`'s row: its coefficient on each piece's word.
+    fn piece_map(&self, log_inv_rate: usize, coset: usize, log_pieces: usize, piece: usize) -> Vec<F64> {
+        let n = 1usize << log_pieces;
+        // Entry `k` is what lies at piece `k`'s place, as its coefficients on the pieces' words: each layer's
+        // butterflies, as the transform runs them, on those coefficient rows.
+        let mut rows: Vec<Vec<F64>> = (0..n).map(|k| (0..n).map(|j| F64(u64::from(j == k))).collect()).collect();
+        for i in 0..log_pieces {
+            let half = n >> (i + 1);
+            for b in 0..1usize << i {
+                let t = self.twiddle(log_inv_rate + i, coset << i | b);
+                for k in b * 2 * half..b * 2 * half + half {
+                    let (top, bot) = rows.split_at_mut(k + half);
+                    butterfly(&mut top[k], &mut bot[0], t);
+                }
+            }
+        }
+        rows.swap_remove(piece)
     }
 
     /// Coset `coset` of one lane's codeword, in place over `lane`, a copy of the lane's message block, on one thread:
     /// the lane's word of each of the coset's rows of [`Self::encode_lane_major_coset`].
+    #[cfg(test)]
     pub(crate) fn encode_lane_coset_in_place(&self, lane: &mut [F64], log_inv_rate: usize, coset: usize) {
         assert!(lane.len().is_power_of_two() && coset < 1 << log_inv_rate, "a coset of a lane's codeword");
         self.transform_block(lane, &mut vec![(); lane.len()], 1, log_inv_rate, coset, &|_, _| {});
+    }
+
+    /// [`Self::encode_lane_coset_in_place`] for the words at `wanted` alone (sorted offsets into the coset): those
+    /// are the coset's, the others are left part way. A layer computes only the halves of its blocks that hold a
+    /// wanted word, each with the butterfly's own product, so the wanted words are the same values for a fraction of
+    /// the work once there are fewer of them than the blocks of a layer.
+    pub(crate) fn encode_lane_coset_rows_in_place(
+        &self,
+        lane: &mut [F64],
+        log_inv_rate: usize,
+        coset: usize,
+        wanted: &[usize],
+    ) {
+        assert!(lane.len().is_power_of_two() && coset < 1 << log_inv_rate, "a coset of a lane's codeword");
+        assert!(wanted.is_sorted() && wanted.last().is_none_or(|&w| w < lane.len()), "offsets into the coset");
+        self.transform_rows(lane, log_inv_rate, coset, wanted);
+    }
+
+    /// Layers `layer..` over block `index` of `layer`, one lane, for the words at `wanted` (sorted offsets into the
+    /// block): three layers per pass while all eight blocks below them hold one and the block is larger than a task's
+    /// [`CHUNK`], as [`Self::transform_block`] runs them, else one layer, on the halves that hold one.
+    fn transform_rows(&self, block: &mut [F64], layer: usize, index: usize, wanted: &[usize]) {
+        let len = block.len();
+        if wanted.is_empty() || len == 1 {
+            return;
+        }
+        if len > CHUNK {
+            let sub = len >> 3;
+            let cuts: Vec<usize> = (0..=8).map(|j| wanted.partition_point(|&w| w < j * sub)).collect();
+            if cuts.windows(2).all(|c| c[0] < c[1]) {
+                self.layers(&mut block.chunks_exact_mut(sub).collect::<Vec<_>>(), layer, index);
+                for (j, block) in block.chunks_exact_mut(sub).enumerate() {
+                    let offsets: Vec<usize> = wanted[cuts[j]..cuts[j + 1]].iter().map(|&w| w - j * sub).collect();
+                    self.transform_rows(block, layer + 3, index << 3 | j, &offsets);
+                }
+                return;
+            }
+        }
+        let half = len / 2;
+        let cut = wanted.partition_point(|&w| w < half);
+        let (top, bot) = block.split_at_mut(half);
+        let t = self.twiddle(layer, index);
+        match (cut > 0, cut < wanted.len()) {
+            (true, true) => butterfly(top, bot, t),
+            // The butterfly's top half alone, `u' = u + v t`.
+            (true, false) => zip_rows(top, bot, t, |u, v, t| (forward(u, v, t).0, v), |u, v, t| (forward(u, v, t).0, v)),
+            // Its bottom half alone, `v' = v + u'`.
+            (false, true) => zip_rows(top, bot, t, |u, v, t| (u, forward(u, v, t).1), |u, v, t| (u, forward(u, v, t).1)),
+            (false, false) => unreachable!("a wanted word"),
+        }
+        if cut > 0 {
+            self.transform_rows(top, layer + 1, 2 * index, &wanted[..cut]);
+        }
+        if cut < wanted.len() {
+            let offsets: Vec<usize> = wanted[cut..].iter().map(|&w| w - half).collect();
+            self.transform_rows(bot, layer + 1, 2 * index + 1, &offsets);
+        }
     }
 
     /// Recover novel-basis coefficients from evaluations, `num_ntts` lanes a row, on one thread.
@@ -439,6 +592,17 @@ mod tests {
                 ntt.encode_rows(&msg, lanes, rate, out, done)
             });
             assert_eq!(held, want, "held apart, {context}");
+            let rows = 1usize << (log_d - rate);
+            for log_count in 0..=rate {
+                let count = 1usize << log_count;
+                let cosets: Vec<F64> = (0..1usize << rate)
+                    .step_by(count)
+                    .flat_map(|first| {
+                        sunk(rows * count, lanes, |out, done| ntt.encode_rows_cosets(&msg, lanes, rate, first, count, out, done))
+                    })
+                    .collect();
+                assert_eq!(cosets, want, "{count} cosets at a time, {context}");
+            }
 
             if lanes == 1 && rate == 0 {
                 ntt.inverse_transform(&mut got, 1);
@@ -477,6 +641,30 @@ mod tests {
         }
     }
 
+    /// A coset's pieces, each encoded on its own, end to end, are the coset, rows and sink alike.
+    #[test]
+    fn coset_pieces_match_the_coset() {
+        let mut rng = Rng::new(0x1A30);
+        for (log_rows, rate, n_lanes, log_pieces) in
+            [(3usize, 1usize, 2usize, 1usize), (9, 1, 5, 1), (9, 2, 3, 2), (12, 1, 37, 1), (12, 2, 7, 3), (15, 1, 2, 2)]
+        {
+            let ntt = AdditiveNttF64::standard(log_rows + rate);
+            let rows = 1usize << log_rows;
+            let msg = random(&mut rng, rows * n_lanes);
+            for coset in 0..1usize << rate {
+                let whole = sunk(rows, n_lanes, |out, done| ntt.encode_lane_major_coset(&msg, n_lanes, rate, coset, out, done));
+                let pieces: Vec<F64> = (0..1usize << log_pieces)
+                    .flat_map(|piece| {
+                        sunk(rows >> log_pieces, n_lanes, |out, done| {
+                            ntt.encode_lane_major_piece(&msg, n_lanes, rate, coset, log_pieces, piece, out, done)
+                        })
+                    })
+                    .collect();
+                assert_eq!(pieces, whole, "coset {coset}, log_rows={log_rows}, rate={rate}, log_pieces={log_pieces}");
+            }
+        }
+    }
+
     /// A lane's coset encoded on its own, in place, is that lane's words of the coset's rows.
     #[test]
     fn lane_coset_in_place_matches_the_lane_major_coset() {
@@ -492,6 +680,35 @@ mod tests {
                     ntt.encode_lane_coset_in_place(&mut lane, rate, coset);
                     let want: Vec<F64> = whole.iter().skip(t).step_by(n_lanes).copied().collect();
                     assert_eq!(lane, want, "lane {t}, coset {coset}, log_rows={log_rows}, rate={rate}");
+                }
+            }
+        }
+    }
+
+    /// The words a pruned encode computes are the full encode's, for runs of wanted words, scattered ones, none and
+    /// all.
+    #[test]
+    fn pruned_lane_coset_matches_the_lane_coset() {
+        let mut rng = Rng::new(0x1A31);
+        for (log_rows, rate) in [(3usize, 1usize), (9, 1), (12, 2), (15, 1), (17, 1)] {
+            let ntt = AdditiveNttF64::standard(log_rows + rate);
+            let rows = 1usize << log_rows;
+            let msg = random(&mut rng, rows);
+            for coset in 0..1usize << rate {
+                let mut whole = msg.clone();
+                ntt.encode_lane_coset_in_place(&mut whole, rate, coset);
+                let groups: Vec<usize> = (0..rows.div_ceil(16).min(40)).map(|_| rng.next_u64() as usize % rows.div_ceil(16)).collect();
+                let mut runs: Vec<usize> = groups.iter().flat_map(|&g| g * 16..((g + 1) * 16).min(rows)).collect();
+                runs.sort_unstable();
+                runs.dedup();
+                let mut scattered: Vec<usize> = (0..25).map(|_| rng.next_u64() as usize % rows).collect();
+                scattered.sort_unstable();
+                for wanted in [runs, scattered, vec![], (0..rows).collect(), vec![rows - 1], vec![0]] {
+                    let mut lane = msg.clone();
+                    ntt.encode_lane_coset_rows_in_place(&mut lane, rate, coset, &wanted);
+                    for &w in &wanted {
+                        assert_eq!(lane[w], whole[w], "word {w}, coset {coset}, log_rows={log_rows}, rate={rate}");
+                    }
                 }
             }
         }
