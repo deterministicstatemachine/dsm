@@ -116,6 +116,18 @@ mod heap {
         }
     }
 
+    /// macOS: the process's resident and footprint bytes now, as `, rss R, footprint F MiB` (`proc_pid_rusage`).
+    #[cfg(target_os = "macos")]
+    fn resident() -> String {
+        let (rss, footprint) = super::rss::now();
+        format!(", rss {:.0}, footprint {:.0} MiB", mib(rss), mib(footprint))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn resident() -> String {
+        String::new()
+    }
+
     pub fn mib(b: usize) -> f64 {
         b as f64 / (1024.0 * 1024.0)
     }
@@ -166,12 +178,13 @@ mod heap {
                 return;
             }
             eprintln!(
-                "MEM {:depth$}{name}: at entry {:.0}, peak {:.0}, at exit {:.0} MiB, {:.0} ms",
+                "MEM {:depth$}{name}: at entry {:.0}, peak {:.0}, at exit {:.0} MiB, {:.0} ms{}",
                 "",
                 mib(entry),
                 mib(peak),
                 mib(LIVE.load(Relaxed)),
                 t.elapsed().as_secs_f64() * 1e3,
+                resident(),
                 depth = 2 * st.len()
             );
             PEAK.store(outer.max(peak), Relaxed);
@@ -181,6 +194,66 @@ mod heap {
 
 #[global_allocator]
 static ALLOC: heap::Counting = heap::Counting;
+
+/// The resident set sampled during each proof (`RSS_SAMPLE=1`), and the allocator's freed memory returned to the
+/// system before and after each proof (`PURGE=1`, as the SDK's bionic `M_PURGE`; macOS's
+/// `malloc_zone_pressure_relief`).
+mod rss {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    /// The highest resident set the sampler has seen since [`reset`].
+    static MAX: AtomicUsize = AtomicUsize::new(0);
+
+    /// The process's resident bytes and its footprint now.
+    #[cfg(target_os = "macos")]
+    pub fn now() -> (usize, usize) {
+        unsafe extern "C" {
+            fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
+            fn getpid() -> i32;
+        }
+        // `struct rusage_info_v2`: a 16-byte uuid, then u64s; ri_resident_size and ri_phys_footprint are words 8, 9.
+        let mut info = [0u64; 32];
+        // SAFETY: `info` is larger than `struct rusage_info_v2`; flavor 2 is RUSAGE_INFO_V2.
+        let failed = unsafe { proc_pid_rusage(getpid(), 2, info.as_mut_ptr()) } != 0;
+        assert!(!failed, "proc_pid_rusage");
+        (info[8] as usize, info[9] as usize)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn now() -> (usize, usize) {
+        let statm = std::fs::read_to_string("/proc/self/statm").expect("statm");
+        let pages: usize = statm.split_whitespace().nth(1).expect("resident").parse().expect("pages");
+        (pages * 4096, pages * 4096)
+    }
+
+    pub fn start_sampler() {
+        std::thread::spawn(|| loop {
+            MAX.fetch_max(now().0, Relaxed);
+            std::thread::sleep(std::time::Duration::from_micros(500));
+        });
+    }
+
+    pub fn reset() -> usize {
+        let r = now().0;
+        MAX.store(r, Relaxed);
+        r
+    }
+
+    pub fn max() -> usize {
+        MAX.load(Relaxed).max(now().0)
+    }
+
+    pub fn purge() {
+        #[cfg(target_os = "macos")]
+        {
+            unsafe extern "C" {
+                fn malloc_zone_pressure_relief(zone: *mut u8, goal: usize) -> usize;
+            }
+            // SAFETY: a null zone is every zone; a goal of 0 releases all it can.
+            unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
+        }
+    }
+}
 
 fn peak_mb() -> f64 {
     let mut usage = RUsage { times: [0; 4], max_rss: 0, rest: [0; 13] };
@@ -195,10 +268,22 @@ fn peak_mb() -> f64 {
 static LOG: std::sync::Mutex<Vec<(String, f64, u64)>> = std::sync::Mutex::new(Vec::new());
 
 fn timed(what: &str, make: impl FnOnce() -> Made) -> Node {
+    let purge = std::env::var_os("PURGE").is_some();
+    if purge {
+        rss::purge();
+    }
+    let rss_start = rss::reset();
     heap::grinds();
     let t = Instant::now();
     let (claims, proof, stats) = make().unwrap_or_else(|e| panic!("{what}: {e:?}"));
     let prove = t.elapsed().as_secs_f64();
+    if std::env::var_os("RSS_SAMPLE").is_some() {
+        let m = |b: usize| b as f64 / (1024.0 * 1024.0);
+        println!("{what}: rss_start_mb={:.0} rss_peak_mb={:.0} own_mb={:.0}", m(rss_start), m(rss::max()), m(rss::max() - rss_start));
+    }
+    if purge {
+        rss::purge();
+    }
     let (grinds, ground) = heap::grinds();
     let t = Instant::now();
     assert!(proof.verify_economic(&claims), "{what} verifies");
@@ -217,6 +302,12 @@ fn timed(what: &str, make: impl FnOnce() -> Made) -> Node {
     );
     if std::env::var("DBG_COMMIT").is_ok() {
         commit_split(&stats);
+    }
+    // `PROOF_DUMP=<dir>`: every proof's bytes, numbered in the order made, for comparing two builds' proofs.
+    if let Some(dir) = std::env::var_os("PROOF_DUMP") {
+        let n = LOG.lock().expect("the log").len();
+        let path = std::path::Path::new(&dir).join(format!("{n:03}.proof"));
+        std::fs::write(&path, proof.to_bytes()).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     }
     LOG.lock().expect("the log").push((what.to_string(), prove, stats.cycles as u64));
     (claims, proof)
@@ -960,6 +1051,9 @@ fn succ(args: &[String]) {
 fn main() {
     // `MEMPROF=1`: each prover stage's time and heap (entry, peak, exit), nested as the prover's spans are.
     heap::Stages::install(std::env::var_os("MEMPROF").is_some());
+    if std::env::var_os("RSS_SAMPLE").is_some() {
+        rss::start_sampler();
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("chain") => {
