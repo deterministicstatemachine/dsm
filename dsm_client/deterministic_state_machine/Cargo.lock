@@ -1133,6 +1133,7 @@ version = "0.1.1-beta.5"
 dependencies = [
  "aes-gcm",
  "aggregation 0.1.0",
+ "aggregation 0.4.0",
  "anyhow",
  "arrayref",
  "async-trait",
@@ -1188,6 +1189,8 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "vault_step 0.1.0",
+ "vault_step 0.4.0",
+ "verifier 0.4.0",
  "x509-parser",
  "zerocopy",
  "zeroize",

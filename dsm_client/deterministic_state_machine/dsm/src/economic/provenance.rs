@@ -368,6 +368,12 @@ pub enum PeerLineageFailure {
     Invalid(String),
     Quarantined(String),
     Unresolved(String),
+    /// The peer's step was not accepted because no carry of it verified and
+    /// bound to it (DSM Amendment A47): missing, or refused for the reason
+    /// named. Nothing accepts the step without one. A carry may still be
+    /// published, or a binding one appended beside a refused one, so the
+    /// caller asks again; it never accepts the step on anything else.
+    CarryRefused(crate::economic::payer_carry::CarryRefusal),
 }
 
 impl core::fmt::Display for PeerLineageFailure {
@@ -377,6 +383,7 @@ impl core::fmt::Display for PeerLineageFailure {
             Self::Invalid(m) => write!(f, "peer lineage INVALID: {m}"),
             Self::Quarantined(m) => write!(f, "peer lineage QUARANTINED: {m}"),
             Self::Unresolved(m) => write!(f, "peer lineage UNRESOLVED: {m}"),
+            Self::CarryRefused(r) => write!(f, "peer step REFUSED without a binding carry: {r}"),
         }
     }
 }

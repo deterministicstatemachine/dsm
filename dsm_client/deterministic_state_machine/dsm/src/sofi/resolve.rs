@@ -2287,6 +2287,11 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
             Err(PeerLineageFailure::Incomplete(why)) => {
                 return Err(VerifierFailure::Read(format!("vault owner lineage: {why}")))
             }
+            // Not accepted without a binding carry (DSM Amendment A47); one may
+            // still be published, so it is read again, never taken as refused.
+            Err(PeerLineageFailure::CarryRefused(why)) => {
+                return Err(VerifierFailure::Read(format!("vault owner lineage: {why}")))
+            }
             Err(PeerLineageFailure::Unresolved(why)) => {
                 return Ok(VaultGenesis::OwnerUnresolved(why))
             }
@@ -3376,7 +3381,11 @@ fn trader_at_parent(
         Err(PeerLineageFailure::Invalid(..) | PeerLineageFailure::Quarantined(..)) => {
             Some(TraderAtParent::LineageInvalid)
         }
-        Err(PeerLineageFailure::Incomplete(..) | PeerLineageFailure::Unresolved(..)) => None,
+        Err(
+            PeerLineageFailure::Incomplete(..)
+            | PeerLineageFailure::Unresolved(..)
+            | PeerLineageFailure::CarryRefused(..),
+        ) => None,
     }
 }
 

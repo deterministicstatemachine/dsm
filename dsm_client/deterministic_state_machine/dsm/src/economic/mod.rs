@@ -64,6 +64,7 @@ pub mod lineage;
 pub mod mutation;
 pub mod native_reserve;
 pub mod offline_boundary;
+pub mod payer_carry;
 pub mod peer_acceptance;
 pub mod peer_lineage;
 pub mod provenance;

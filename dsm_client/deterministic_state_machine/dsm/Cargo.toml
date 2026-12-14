@@ -79,6 +79,12 @@ aggregation = { path = "../../../research/leanvm/crates/aggregation" }
 vault_step = { path = "../../../research/leanvm/crates/vault_step" }
 leanvm_prover = { package = "stable_lean_vm_core", path = "../../../research/leanvm/crates/stable_prover/lean_vm_core" }
 leanvm_isa = { package = "isa", path = "../../../research/leanvm/crates/isa" }
+# The economic engine (leanvm-e1, research/leanvm_econ, its own version), apart from the vault engine above: Core
+# verifies a payer's carry with it before it accepts the payer's step (DSM Amendment A47). Its verifier side only:
+# Core decodes and verifies carries and recomputes a debit's terms; it never proves with it.
+econ_aggregation = { package = "aggregation", path = "../../../research/leanvm_econ/crates/aggregation" }
+econ_vault_step = { package = "vault_step", path = "../../../research/leanvm_econ/crates/vault_step" }
+econ_verifier = { package = "verifier", path = "../../../research/leanvm_econ/crates/verifier" }
 getrandom = "0.4.2"
 merlin = "3.0.0"
 zeroize = { version = "1.7.0", features = ["zeroize_derive"] }

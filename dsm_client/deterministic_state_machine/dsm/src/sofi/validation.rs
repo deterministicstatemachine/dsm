@@ -466,9 +466,11 @@ pub fn setup_lineage(
             position,
             reason,
         }),
-        Err(failure @ (F::Incomplete(..) | F::Unresolved(..))) => SetupLineage::NotEstablished {
-            reason: failure.to_string(),
-        },
+        Err(failure @ (F::Incomplete(..) | F::Unresolved(..) | F::CarryRefused(..))) => {
+            SetupLineage::NotEstablished {
+                reason: failure.to_string(),
+            }
+        }
     }
 }
 
