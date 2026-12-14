@@ -4,10 +4,14 @@
 -PdsmTestApp=test and the SDK feature econ-proof).
 
 Drives N alternating ERA payments through the wallet's own Send screen with scripts/ui_driver.py: A pays B 0.03 on odd
-payments, B pays A 0.02 on even ones. After each send it waits for both sides' proof records (the payer's and the
-payee's `[econ-proof] job-end` lines for this payment) before the next. Then it pulls each phone's metrics table
-(files/econ_metrics.tsv, through `adb exec-out run-as`), and summarizes payments 2, 10, 100, 200, 282 and 300 (those
-run), the first payment's initialization, and the trends.
+payments, B pays A 0.02 on even ones. After each send it waits for both sides' proof records (each side's next
+`[econ-proof] job-end` line, whatever its role: a row the SDK could not class still ends the wait, with its verdict)
+before the next. Then it pulls each phone's metrics table (files/econ_metrics.tsv, through `adb exec-out run-as`), and
+summarizes payments 2, 10, 100, 200, 282 and 300 (those run), the first payment's initialization, and the trends. A run
+that stops early still pulls the tables and writes the summary of the payments it ran, then exits 1.
+
+Each phone's log is read from the phone's own time at the start (`logcat -T`); the shared log buffer is never
+cleared, so the real wallet's lines in it are left alone.
 
 Times come from the log's own stamps (`adb logcat -v epoch`): the SDK reads no clock. A span on one phone uses that
 phone's stamps; the latency from the payer's tap to the payee's check spans two phones and uses this host's receive
@@ -43,8 +47,10 @@ A_PAYS = "0.03"
 B_PAYS = "0.02"
 REPORTED = (2, 10, 100, 200, 282, 300)
 METRICS = "files/econ_metrics.tsv"
-# The payee waits up to 90 reads 2 s apart for the payer's carry; a proof on an A16 takes tens of seconds.
-JOB_WAIT_S = 900.0
+# The payee waits up to 300 reads 2 s apart for the payer's carry, then proves its own; a carry on an A16 may take
+# minutes.
+JOB_WAIT_S = 1800.0
+JOB_END = r"^job-end "
 
 
 class TestWalletDevice(Device):
@@ -80,8 +86,10 @@ class Log:
         pid = self.dev._pid()
         if not pid:
             raise DriverError(f"[{self.dev.name}] {PACKAGE} is not running")
-        self.dev.adb("logcat", "-c")
-        args = ["adb", "-t", self.dev.transport, "logcat", "-v", "epoch", f"--pid={pid}"]
+        since = self.dev.adb("shell", "date", "+%s").strip()
+        if not since.isdigit():
+            raise DriverError(f"[{self.dev.name}] the phone's time: {since!r}")
+        args = ["adb", "-t", self.dev.transport, "logcat", "-v", "epoch", "-T", f"{since}.000", f"--pid={pid}"]
         self.proc = subprocess.Popen(args, stdout=subprocess.PIPE, text=True, bufsize=1)
         threading.Thread(target=self._read, daemon=True).start()
 
@@ -198,8 +206,8 @@ def run_payment(n: int, a: Log, b: Log, a_sees_b: str, b_sees_a: str) -> Payment
     pa, pb = payer.mark(), payee.mark()
     tapped = send(payer.dev, alias, amount)
     payer.wait(pa, r"^mark send-tap", 60)
-    payer.wait(pa, r"^job-end .*role=payer", JOB_WAIT_S)
-    payee.wait(pb, r"^job-end .*role=payee", JOB_WAIT_S)
+    payer.wait(pa, JOB_END, JOB_WAIT_S)
+    payee.wait(pb, JOB_END, JOB_WAIT_S)
     return Payment(n, payer.dev.name, tapped, payer.since(pa), payee.since(pb))
 
 
@@ -228,9 +236,9 @@ def stage_spans(events: list[Event]) -> dict[str, float]:
 def timings(p: Payment) -> dict[str, object]:
     pe, qe = p.payer_events, p.payee_events
     tap = find(pe, r"^mark send-tap")
-    payer_done = find(pe, r"^job-end .*role=payer")
+    payer_done = find(pe, JOB_END)
     payee_check = find(qe, r"^check-end payee position=\d+ payer-carry")
-    payee_done = find(qe, r"^job-end .*role=payee")
+    payee_done = find(qe, JOB_END)
     payer_native = find(pe, r"^mark admitted")
     payee_native = find(qe, r"^mark admitted")
 
@@ -265,8 +273,10 @@ def verdict(e: Event | None) -> str:
     if not e:
         return "none"
     m = re.search(r"verdict=(\w+)", e.text)
+    role = re.search(r"role=(\w+)", e.text)
     r = re.search(r"reason=(.*)$", e.text)
-    return (m.group(1) if m else "?") + (f" ({r.group(1)})" if r and r.group(1) else "")
+    text = (m.group(1) if m else "?") + (f" ({r.group(1)})" if r and r.group(1) else "")
+    return text if role and role.group(1) in ("payer", "payee") else f"{text} [role {role.group(1) if role else '?'}]"
 
 
 def pull(dev: TestWalletDevice) -> list[dict[str, str]]:
@@ -326,6 +336,7 @@ def main() -> int:
     la.start()
     lb.start()
     rows: list[dict[str, object]] = []
+    stopped: str | None = None
     try:
         with open(os.path.join(args.out, "payments.jsonl"), "w") as fh:
             for n in range(1, args.n + 1):
@@ -336,6 +347,9 @@ def main() -> int:
                 fh.flush()
                 print(f"payment {n}: payer {row['payer_verdict']}, payee {row['payee_verdict']}, "
                       f"tap to done {row['tap_to_all_done_ms']} ms", flush=True)
+    except DriverError as e:
+        stopped = f"stopped at payment {len(rows) + 1}: {e}"
+        print(stopped, file=sys.stderr, flush=True)
     finally:
         la.stop()
         lb.stop()
@@ -346,13 +360,13 @@ def main() -> int:
                 w = csv.DictWriter(fh, fieldnames=list(table[0].keys()), delimiter="\t")
                 w.writeheader()
                 w.writerows(table)
-    summary = summarize(rows, a_rows, b_rows)
+    summary = summarize(rows, a_rows, b_rows) + (f"\n{stopped}" if stopped else "")
     with open(os.path.join(args.out, "summary.txt"), "w") as fh:
         fh.write(summary + "\n")
     print(summary)
     for d in (a, b):
         d.detach()
-    return 0
+    return 1 if stopped else 0
 
 
 if __name__ == "__main__":
