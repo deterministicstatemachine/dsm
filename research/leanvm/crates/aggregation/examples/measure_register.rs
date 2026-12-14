@@ -290,7 +290,7 @@ fn load_history(path: &str) -> Vec<[u8; 32]> {
 
 /// The facts node with no work in it.
 fn no_facts() -> EconomicFacts {
-    EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, successor_run: None }
+    EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, successor_run: None, reserve: None }
 }
 
 /// A transfer's facts when its authority is inherited, [F_succ], in one proof: the successor leaf, which verifies the
@@ -322,6 +322,7 @@ fn faucet(fields: &BTreeMap<&str, &[u8]>) -> Node {
         credit_successor: None, faucet_successor: None,
         release: None,
         source: None,
+        reserve: None,
         successor_run: None,
     };
     let step = EconomicStep { step: EconomicStepKind::Faucet(faucet.clone()), position_prev: 0, root_prev: first.root_prev };
@@ -332,8 +333,9 @@ fn faucet(fields: &BTreeMap<&str, &[u8]>) -> Node {
     let owed = Owed::of_faucet(&faucet);
     let history = vault_step::history::Fixed::default().siblings(1);
     let carry1 = timed("faucet merge", || work(&[step1], EconomicWork::Merge(&EconomicMerge { claim: first.claim.to_vec(), owed, history })));
-    // The owed list, [F_auth, F_fsucc, F_rel]: three leaves, each verifying the signatures in its own evidence, and
-    // two nodes joining their lists.
+    // The owed list, [F_auth, F_fsucc, F_res]: two leaves, each verifying the signatures in its own evidence, F_res
+    // from the reserve-lineage carry RC_1 the release makes (its release leaf verifies the release's two), and two
+    // nodes joining their lists.
     let o = &faucet.owed;
     let leaf_a = timed("faucet authority leaf", || work(&[], EconomicWork::Facts(&EconomicFacts { authority: Some(first.authority.to_vec()), ..facts(vec![]) })));
     let fa = vault_step::econ_final_program::authority_fact_of(first.authority).expect("Core's authority");
@@ -342,10 +344,14 @@ fn faucet(fields: &BTreeMap<&str, &[u8]>) -> Node {
         "faucet successor leaf",
         || work(&[], EconomicWork::Facts(&EconomicFacts { faucet_successor: Some((first.successor.to_vec(), o[3].key, o[3].message)), ..facts(vec![]) })),
     );
-    let rel = vault_step::econ_final_program::release_fact_unchecked(release);
-    let r = timed("faucet release leaf", || work(&[], EconomicWork::Facts(&EconomicFacts { release: Some(release.to_vec()), ..facts(vec![]) })));
+    let rc = {
+        let siblings = vault_step::history::Fixed::default().siblings(1);
+        let x = aggregation::reserve::extend::<StableProver>(None, release, &siblings).unwrap_or_else(|e| panic!("RC_1: {e:?}"));
+        println!("faucet reserve-lineage carry RC_1 (release leaf, reserve step, authority leaf, reserve discharge) made");
+        x.carry
+    };
     let n2 = timed("faucet facts 1-2", || work(&[leaf_a, b], EconomicWork::Facts(&facts(vec![(0, vec![fa]), (1, vec![succ])]))));
-    let all = timed("faucet facts 1-3", || work(&[n2, r], EconomicWork::Facts(&facts(vec![(0, vec![fa, succ]), (1, vec![rel])]))));
+    let all = timed("faucet facts 1-3", || work(&[n2, rc], EconomicWork::Facts(&EconomicFacts { reserve: Some(1), ..facts(vec![(0, vec![fa, succ])]) })));
     let k1 = timed("faucet discharge", || work(&[carry1, all], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })));
     println!("faucet (position 1) in {:.2} s, peak {:.0} MB", t.elapsed().as_secs_f64(), peak_mb());
     k1

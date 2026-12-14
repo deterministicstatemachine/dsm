@@ -128,11 +128,18 @@ pub enum EconomicKind {
     /// the digest of the state it ends at or, ending the evidence with its device's signature verified, the
     /// successor fact, `device` byte 0 whether it starts the evidence and byte 16 whether it ends it.
     Successor,
+    /// Research build: the faucet reserve's lineage carry RC_g (`vault_step::reserve`): `position` the generation g,
+    /// `network` the storage set, `genesis` X_g, `device` d_g, `root_prev` step_g (release g's address), `root`
+    /// step_{g-1}, `claim_prev` and `proof_prev` release g's recipient genesis and device, `operation` its operation
+    /// digest, `witness` its recipient position (a value), `anchors` and `manifest` its claimant key, `authority` the
+    /// authority fact of its entry, `parent` the statement digest of the RC_{g-1} proof it extends, `owed` (zero
+    /// once discharged), `history`; `proof`, `claim` and `keys` zero.
+    Reserve,
 }
 
 impl EconomicKind {
     /// The statement's mark cell: a vault chain's is 1, an economic step's 2, a carry's 3, a facts list's 4, a run of
-    /// successor evidence's segments 7. Marks 5 and 6 (once a run of an acceptance bundle's segments, and a facts list
+    /// successor evidence's segments 7, a reserve-lineage carry's 8. Marks 5 and 6 (once a run of an acceptance bundle's segments, and a facts list
     /// with its source fact given) are no kind: the second program makes no statement with either, and none parses.
     pub fn mark(self) -> u8 {
         match self {
@@ -140,6 +147,7 @@ impl EconomicKind {
             Self::Carry => 3,
             Self::Facts => 4,
             Self::Successor => 7,
+            Self::Reserve => 8,
         }
     }
 
@@ -149,6 +157,7 @@ impl EconomicKind {
             3 => Some(Self::Carry),
             4 => Some(Self::Facts),
             7 => Some(Self::Successor),
+            8 => Some(Self::Reserve),
             _ => None,
         }
     }
@@ -432,8 +441,14 @@ mod tests {
         assert_eq!(bytes[1 + 18 * 32..], [8, 7, 6, 5, 4, 3, 2, 1]);
         assert_eq!(bytes[1 + 13 * 32..1 + 14 * 32], [14; 32]);
         assert_eq!(EconomicStatement::from_bytes(&bytes), Some(chain));
-        // A mark that is no kind's is no statement (the kinds are 2, 3, 4 and 7; 5 and 6 are retired).
-        for mark in [0, 1, 5, 6, 8, 255] {
+        // Each kind's mark is its own, and reads back as that kind.
+        for kind in [EconomicKind::Step, EconomicKind::Carry, EconomicKind::Facts, EconomicKind::Successor, EconomicKind::Reserve] {
+            let mut other = bytes;
+            other[0] = kind.mark();
+            assert_eq!(EconomicStatement::from_bytes(&other).map(|s| s.kind), Some(kind));
+        }
+        // A mark that is no kind's is no statement (the kinds are 2, 3, 4, 7 and 8; 5 and 6 are retired).
+        for mark in [0, 1, 5, 6, 9, 255] {
             let mut other = bytes;
             other[0] = mark;
             assert_eq!(EconomicStatement::from_bytes(&other), None);
