@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 
 pub const ECON_SOURCE: &str = include_str!("../../../guests/econ_step.py");
 pub const TAG_DEBIT_STATEMENT: &[u8] = b"DSM/economic-debit-statement/v1";
-/// Research build: what the program states of a faucet claim at position 1.
+/// Research build: what the program states of a faucet claim.
 pub const TAG_FAUCET_STATEMENT: &[u8] = b"DSM/economic-faucet-statement/v1";
 /// Research build: what the program states of a credit of a peer's debit.
 pub const TAG_CREDIT_STATEMENT: &[u8] = b"DSM/economic-credit-statement/v1";
@@ -244,7 +244,7 @@ pub fn econ_hints(step: &DebitStep<'_>, position_prev: u64, root_prev: &D32) -> 
     (witness, cells(&debit_statement(step, position_prev, root_prev)))
 }
 
-/// Research build: what the program states of the faucet claim at position 1.
+/// Research build: what the program states of a faucet claim, at the position after the state it advances.
 pub fn faucet_statement(step: &FaucetStep<'_>) -> D32 {
     let (s, m) = (&step.successor, &step.manifest);
     h(
@@ -252,8 +252,8 @@ pub fn faucet_statement(step: &FaucetStep<'_>) -> D32 {
         &[
             &step.claim.genesis,
             &step.claim.device,
-            &1u64.to_be_bytes(),
-            &crate::econ::empty_root(),
+            &(step.position_prev + 1).to_be_bytes(),
+            &step.root_prev,
             &step.witness.root,
             &m.addr,
             &s.operation_digest,
@@ -279,7 +279,7 @@ pub fn faucet_hints(step: &FaucetStep<'_>) -> (Witness, [F128; 2]) {
     for value in [
         &step.claim.genesis,
         &step.claim.device,
-        &crate::econ::empty_root(),
+        &step.root_prev,
         &s.c_dsm_plus,
         &m.authority_position,
         &m.authority_addr,
@@ -291,9 +291,12 @@ pub fn faucet_hints(step: &FaucetStep<'_>) -> (Witness, [F128; 2]) {
     ] {
         put("es_value", cells(value).to_vec());
     }
-    for v in [0, w.source.generation] {
+    for v in [step.position_prev, w.source.generation, w.before] {
         put("es_digits", digits_u128(u128::from(v), 16));
     }
+    let bit = |b: bool| F128::from(u128::from(b));
+    put("es_act", vec![bit(step.position_prev == 0)]);
+    put("es_present", vec![bit(w.before != 0)]);
     put("es_path", w.siblings.iter().flat_map(cells).collect());
     let witness = streams.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
     (witness, cells(&faucet_statement(step)))
@@ -638,7 +641,7 @@ pub fn vector_credit<'a>(
     })
 }
 
-/// `side`'s faucet claim at position 1 and its reserve release, as the faucet reference reads them.
+/// `side`'s faucet claim at position 1 (the vector's) and its reserve release, as the faucet reference reads them.
 pub fn vector_faucet<'a>(f: &BTreeMap<&str, &'a [u8]>, side: Side) -> Result<(crate::econ::StepInputs<'a>, &'a [u8]), crate::econ::Refused> {
     let claim_bytes = side_claim(f, side, 1)?;
     let (claim, _) = crate::econ::claim(claim_bytes)?;

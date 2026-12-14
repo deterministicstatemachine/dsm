@@ -82,8 +82,8 @@ pub struct EconomicStep<'a> {
     pub root_prev: [u8; 32],
 }
 
-/// The kinds of step the program proves: a transfer the device pays, (research build) the faucet claim at position
-/// 1, or a credit of a peer's debit.
+/// The kinds of step the program proves: a transfer the device pays, (research build) a faucet claim at any
+/// position, or a credit of a peer's debit.
 pub enum EconomicStepKind<'a> {
     Debit(vault_step::econ::DebitStep<'a>),
     Faucet(vault_step::econ::FaucetStep<'a>),

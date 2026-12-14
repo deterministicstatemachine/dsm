@@ -5,7 +5,8 @@
 //! One test, the proofs made once: RC_1, RC_2 and RC_3 (`aggregation::reserve::extend`), each carry Core's X_g and d_g;
 //! the reserve step's refusals through the node (a parent owing, a generation that is not the parent's next, another
 //! set, another parent root, siblings not under the parent's history, a register carry as the parent); each claim at
-//! g discharged against RC_g and refused against a carry of another generation, recipient or position; the kind's
+//! g discharged against RC_g and refused against a carry of another generation, recipient or position; A's second
+//! claim (g3: position 2, onto its present balance) as a step extending K_1, merged and discharged against A's RC_3; the kind's
 //! cross refusals; the endpoint's outcomes from the head's cells. Two tests that prove nothing: why `reserve::extend`
 //! refuses a release before proving, and the cells a wallet reads for a carry (none at generation 0).
 
@@ -122,6 +123,8 @@ struct Claim {
     merge: Proven,
     f12: Proven,
     list12: Vec<D32>,
+    /// The authority position the claim's evidence proves its key at.
+    list12_position: D32,
 }
 
 fn claim(f: &Fields, row: &str) -> Claim {
@@ -143,7 +146,7 @@ fn claim(f: &Fields, row: &str) -> Claim {
         work(&[], EconomicWork::Facts(&EconomicFacts { faucet_successor: Some((i.successor.to_vec(), o.key, o.message)), ..facts(vec![]) })),
     );
     let f12 = made(&format!("{row} facts 1-2"), work(&[la, ls], EconomicWork::Facts(&facts(vec![(0, vec![fa]), (1, vec![succ])]))));
-    Claim { merge, f12, list12: vec![fa, succ] }
+    Claim { merge, f12, list12: vec![fa, succ], list12_position: faucet.manifest.authority_position }
 }
 
 fn discharge(c: &Claim, carry: &Proven) -> Made {
@@ -226,6 +229,56 @@ fn the_reserve_lineage_carry_proves_cores_lineage() {
     refused("B's claim (generation 2) against RC_3", discharge(&b, &rc3c));
     refused("C's claim against A's RC_3 (the same generation, another recipient and position)", discharge(&c, &rc3a));
     refused("A's claim against RC_2", discharge(&a, &rc2));
+
+    // ---- A's second claim (Core's g3): at position 2, onto its present balance, extending K_1 ----
+    let i3 = inputs(&f, "g3");
+    let g3 = econ::faucet_step(&i3, field(&f, "g3", "release")).expect("Core's claim at position 2");
+    assert_eq!((g3.position_prev, g3.witness.before, g3.witness.after), (1, 10_000, 20_000));
+    let a1 = a.merge.0.economic.expect("A's carry at position 1");
+    assert_eq!((i3.root_prev, a1.position), (a1.root, 1), "g3 advances A's position 1");
+    let mut ha = Fixed::default();
+    ha.append(&vault_step::history::Entry {
+        network: a1.network,
+        genesis: a1.genesis,
+        device: a1.device,
+        position: a1.position,
+        claim: a1.claim,
+        root: a1.root,
+    });
+    let step3 = EconomicStep { step: EconomicStepKind::Faucet(g3.clone()), position_prev: 1, root_prev: i3.root_prev };
+    let economic = |kids: &[Proven], s: &EconomicStep<'_>| {
+        aggregate_economic::<StableProver>(kids, vec![], vec![], None, OutputClaims::All, 1, &[], Some(s))
+    };
+    refused("A's claim at position 2 with no carry to extend", economic(&[], &step3));
+    refused("A's claim at position 2 extending B's K_2", economic(&[made("B's K_2", discharge(&b, &rc2))], &step3));
+    let s3 = made("A's claim at position 2: step", economic(std::slice::from_ref(&k1), &step3));
+    assert_eq!(s3.0.economic.expect("the step").parent, k1.1.commitment_economic(&k1.0), "the step names K_1");
+    let m3 = made(
+        "A's claim at position 2: merge",
+        work(&[s3], EconomicWork::Merge(&EconomicMerge { claim: i3.claim.to_vec(), owed: efp::Owed::of_faucet(&g3), history: ha.siblings(2) })),
+    );
+    // The same evidence at the same position proved A's key at position 1: the authority is inherited, and the claim
+    // owes its successor's fact and F_res.
+    let o3 = &g3.owed[3];
+    let succ3 = efp::faucet_successor_fact_unchecked(i3.successor, &o3.key, &o3.message);
+    let ls3 = made(
+        "A's claim at position 2: faucet successor leaf",
+        work(&[], EconomicWork::Facts(&EconomicFacts { faucet_successor: Some((i3.successor.to_vec(), o3.key, o3.message)), ..facts(vec![]) })),
+    );
+    let inherited = i3.authority == inputs(&f, "g1").authority && g3.manifest.authority_position == a.list12_position;
+    let (f3, list3) = if inherited {
+        (made("A's claim at position 2: facts", work(&[ls3], EconomicWork::Facts(&facts(vec![(0, vec![succ3])])))), vec![succ3])
+    } else {
+        let fa3 = efp::authority_fact_of(i3.authority).expect("Core's authority");
+        let la3 = made("A's claim at position 2: authority leaf", work(&[], EconomicWork::Facts(&EconomicFacts { authority: Some(i3.authority.to_vec()), ..facts(vec![]) })));
+        (made("A's claim at position 2: facts", work(&[la3, ls3], EconomicWork::Facts(&facts(vec![(0, vec![fa3]), (1, vec![succ3])])))), vec![fa3, succ3])
+    };
+    let c3 = Claim { merge: m3, f12: f3, list12: list3, list12_position: g3.manifest.authority_position };
+    let k3 = made("A's claim at position 2 against A's RC_3", discharge(&c3, &rc3a));
+    let s3k = k3.0.economic.expect("K_2 of A");
+    assert_eq!((s3k.kind, s3k.position, s3k.root, s3k.owed), (EconomicKind::Carry, 2, g3.witness.root, [0; 32]));
+    refused("A's claim at position 2 against C's RC_3", discharge(&c3, &rc3c));
+    refused("A's claim at position 2 against RC_2", discharge(&c3, &rc2));
 
     // ---- The kind's cross refusals ----
     refused("a carry still owing as the reserve child of a facts node", work(std::slice::from_ref(&x2.step), EconomicWork::Facts(&EconomicFacts { reserve: Some(0), ..facts(vec![]) })));

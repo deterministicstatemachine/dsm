@@ -121,7 +121,7 @@ def es_witness(wm, path, hb: Const, wt, nt: Const, tl: Const):
     # the cell the siblings end in, zero before byte hb % 16, over nt cells. hb + 8,192 + tl bytes: 8 chunks, then
     # hb + tl bytes.
     tab = es_byte_table()
-    oc = HeapBuf(532)
+    oc = HeapBuf(536)
     pa = HeapBuf(512)
     pr = HeapBuf(512)
     ch = HeapBuf(18)
@@ -140,13 +140,13 @@ def es_witness(wm, path, hb: Const, wt, nt: Const, tl: Const):
         ob[xi * GEN] = pr[xi] + Y_TOWER * GEN ** (8 * (hb % 16 - 8)) * pa[xi * GEN]
     if const(nt == 0):
         ob[GEN ** 512] = pr[GEN ** 511]
-        for i in unroll(hb // 16 + 513, 532):
+        for i in unroll(hb // 16 + 513, 536):
             oc[GEN ** i] = 0
     else:
         ob[GEN ** 512] = pr[GEN ** 511] + es_cell(wt)
         for i in unroll(1, nt):
             ob[GEN ** (512 + i)] = es_cell(wt * GEN ** (32 * i))
-        for i in unroll(hb // 16 + 512 + nt, 532):
+        for i in unroll(hb // 16 + 512 + nt, 536):
             oc[GEN ** i] = 0
     for cg in mul_range(1, GEN ** 8):
         es_op_chunk(oc, cg, GEN ** 16, 64, ct, ch)
@@ -682,15 +682,51 @@ def es_debit(out):
 
 
 
+def es_faucet_tail(wt, s: Const, generation, rap, nib):
+    # A faucet witness's credit sources, from byte s of the cell the siblings end in (zero before it): one source, its
+    # envelope, index 0, the reserve, the generation, the release's address (84 bytes), then zero to the cell's end.
+    for i in unroll(0, s):
+        es_nib(wt, i, 0)
+    for i in unroll(0, 3):
+        es_nib(wt, s + i, 0)
+    es_nib(wt, s + 3, 1)
+    for i in unroll(0, 4):
+        es_nib(wt, s + 4 + i, const(ES_ENV_RELEASE_SOURCE[i]))
+    for i in unroll(0, 4):
+        es_nib(wt, s + 8 + i, 0)
+    for i in unroll(0, 32):
+        es_nib(wt, s + 12 + i, const(ES_RESERVE_ID[i]))
+    put_u64_be(wt, s + 44, generation, nib)
+    put_value(wt, s + 52, rap)
+    for i in unroll(s + 84, 16 * ((s + 84 + 15) // 16)):
+        es_nib(wt, i, 0)
+    return
+
+
+def es_faucet_wit(present: Const, rpp, rnp, oip, odp, before, after, path, generation, rap, nib):
+    # The faucet witness's address: its prefix, one mutation (the balance from absent, or from present: 44 bytes
+    # more), its siblings, its one credit source.
+    wm = HeapBuf(2 * (171 + 94 + 16))
+    es_wprefix(wm, rpp, rnp, oip, odp, 1)
+    es_hdr_balance(wm, 171, present, before, after, nib)
+    for i in unroll(221 + 44 * present, 16 * ((221 + 44 * present + 15) // 16)):
+        es_nib(wm, i, 0)
+    wt = HeapBuf(224)
+    es_faucet_tail(wt, (221 + 44 * present) % 16, generation, rap, nib)
+    wg = es_witness(wm, path, 221 + 44 * present, wt, ((221 + 44 * present) % 16 + 84 + 15) // 16, 84)
+    return wg[0], wg[1]
+
+
 def es_faucet(out):
-    # Research build: the first step, a faucet claim from the activation root at position 0 (Core's
-    # advance_validated from activate(fresh), verify_operation_write_set's faucet arm). The step's cells in `out` as
-    # es_debit's. It proves: the activation state; the write set, the payout of ERA credited at the balance leaf from
-    # absent, both leaves over the same siblings; the witness's bytes, its source the release at the address it
-    # names, of the network's reserve at the generation it names; the operation id; the manifest's address, its
-    # provenance index that release; the digest the device's key signs. It takes as owed, in its statement: C and the
-    # operation digest (and that the operation is FaucetClaim(reserve, generation)), which the successor evidence's
-    # proof computes; and that the release at that address funds this position and operation, which the release's.
+    # Research build: a faucet claim (Core's advance_validated, verify_operation_write_set's faucet arm), from the
+    # activation root at position 0 or from any later state the device's carry holds. The step's cells in `out` as
+    # es_debit's. It proves: at position 0 the activation state; the write set, the payout of ERA credited at the
+    # balance leaf from absent or from a present balance (Core's post - pre == ERA_FAUCET_PAYOUT), both leaves over
+    # the same siblings; the witness's bytes, its source the release at the address it names, of the network's
+    # reserve at the generation it names; the operation id; the manifest's address, its provenance index that
+    # release; the digest the device's key signs. It takes as owed, in its statement: C and the operation digest (and
+    # that the operation is FaucetClaim(reserve, generation)), which the successor evidence's proof computes; and
+    # that the release at that address funds this position and operation, which the release's.
     nib = nib_table()
     bt = bit_table()
     node_m = HeapBuf(4)
@@ -700,7 +736,7 @@ def es_faucet(out):
         leaf_m[GEN ** c] = LEAF_M[c]
     g0, g1, gp, gd_ = es_value(nib)  # the genesis
     dv0, dv1, dvp, dvd = es_value(nib)  # the device
-    rp0, rp1, rpp, rpd = es_value(nib)  # the root before: the activation root
+    rp0, rp1, rpp, rpd = es_value(nib)  # the root before
     cp0, cp1, cpp, cpd = es_value(nib)  # the relationship commitment C, owed
     ap0, ap1, app, apd = es_value(nib)  # the authority position
     aa0, aa1, aap, aad = es_value(nib)  # the authority evidence's address
@@ -709,19 +745,34 @@ def es_faucet(out):
     nw0, nw1, nwp, nwd = es_value(nib)  # the network: the register's storage set
     od0, od1, odp, odd = es_value(nib)  # the operation digest, owed
     ra0, ra1, rap, rad = es_value(nib)  # the release's address
-    position = es_digits(16)  # the position before: 0
+    position = es_digits(16)  # the position before
     generation = es_digits(16)  # the reserve's generation the release installs
+    before = es_digits(16)  # the balance before, zero when absent
+    act = hint_witness("es_act")
+    assert act * act == act
+    present = hint_witness("es_present")  # the balance leaf was present before
+    assert present * present == present
     # The activation state: position 0, the empty tree's root.
-    assert gval(position, 16) == 1
-    for i in unroll(0, 32):
-        assert rpp[GEN ** (2 * i)] == const(ES_EMPTY_ROOT[i] % 16)
-        assert rpp[GEN ** (2 * i + 1)] == const(ES_EMPTY_ROOT[i] // 16)
+    if act == 1:
+        assert gval(position, 16) == 1
+        for i in unroll(0, 32):
+            assert rpp[GEN ** (2 * i)] == const(ES_EMPTY_ROOT[i] % 16)
+            assert rpp[GEN ** (2 * i + 1)] == const(ES_EMPTY_ROOT[i] // 16)
+    # Absent before is a balance of zero; present, it is not zero (a zero balance leaf is absent).
+    assert (present + 1) * (gval(before, 16) + 1) == 0
+    assert gval(before, 16) + present != 0
+    # The balance after: before + the payout, refused past 2^64.
+    pay = HeapBuf(16)
+    for k in unroll(0, 16):
+        pay[GEN ** k] = GEN ** const((ES_PAYOUT[7 - k // 2] // (1 + 15 * (k % 2))) % 16)
+    after = HeapBuf(16)
+    add_digits(before, 16, pay, 16, after, 16, 1)
     one = HeapBuf(1)
     one[1] = GEN
     position2 = HeapBuf(16)
     add_digits(position, 16, one, 1, position2, 16, 1)
 
-    # ---- the balance leaf: its key, absent before, the payout after ----
+    # ---- the balance leaf: its key, before (absent: the empty leaf) and after ----
     km = HeapBuf(248)
     for i in unroll(0, len(ES_TAG_BALANCE_KEY)):
         km[GEN ** (2 * i)] = const(ES_TAG_BALANCE_KEY[i] % 16)
@@ -736,23 +787,24 @@ def es_faucet(out):
     key = es_hash(km, 124)
     kp, kd = value_nibbles(key[0], key[1], nib)
     lm = HeapBuf(142)
+    lm2 = HeapBuf(142)
     for i in unroll(0, len(ES_TAG_LEAF_STATE)):
-        lm[GEN ** (2 * i)] = const(ES_TAG_LEAF_STATE[i] % 16)
-        lm[GEN ** (2 * i + 1)] = const(ES_TAG_LEAF_STATE[i] // 16)
-    lm[GEN ** 52] = 0
-    lm[GEN ** 53] = 0
+        es_nib(lm, i, const(ES_TAG_LEAF_STATE[i]))
+        es_nib(lm2, i, const(ES_TAG_LEAF_STATE[i]))
+    es_nib(lm, 26, 0)
+    es_nib(lm2, 26, 0)
     for i in unroll(0, 4):
-        lm[GEN ** (54 + 2 * i)] = const(ES_ENV_BALANCE[i] % 16)
-        lm[GEN ** (55 + 2 * i)] = const(ES_ENV_BALANCE[i] // 16)
+        es_nib(lm, 27 + i, const(ES_ENV_BALANCE[i]))
+        es_nib(lm2, 27 + i, const(ES_ENV_BALANCE[i]))
     for i in unroll(0, 32):
-        lm[GEN ** (62 + 2 * i)] = const(ES_COMMIT[i] % 16)
-        lm[GEN ** (63 + 2 * i)] = const(ES_COMMIT[i] // 16)
-    for i in unroll(0, 8):
-        lm[GEN ** (126 + 2 * i)] = const(ES_PAYOUT[i] % 16)
-        lm[GEN ** (127 + 2 * i)] = const(ES_PAYOUT[i] // 16)
-    value_post = es_hash(lm, 71)
+        es_nib(lm, 31 + i, const(ES_COMMIT[i]))
+        es_nib(lm2, 31 + i, const(ES_COMMIT[i]))
+    put_u64_be(lm, 63, before, nib)
+    put_u64_be(lm2, 63, after, nib)
+    value_pre = es_hash(lm, 71)
+    value_post = es_hash(lm2, 71)
 
-    # ---- the tree: the absent leaf against the activation root; the same siblings give the root ----
+    # ---- the tree: the leaf before against the root before; the same siblings give the root ----
     rb = HeapBuf(256)
     for i in unroll(0, 256):
         rb[GEN ** i] = bt[GEN ** (16 * ((7 - (255 - i) % 8) % 4)) * kd[GEN ** (2 * ((255 - i) // 8) + (7 - (255 - i) % 8) // 4)]]
@@ -760,8 +812,9 @@ def es_faucet(out):
     hint_witness(path[0:512], "es_path")
     p = HeapBuf(514)
     q = HeapBuf(514)
-    p[1] = 0
-    p[GEN] = 0
+    l1 = tree_node(0, key[0], key[1], value_pre[0], value_pre[1], leaf_m)
+    p[1] = present * l1[0]
+    p[GEN] = present * l1[1]
     l2 = tree_node(0, key[0], key[1], value_post[0], value_post[1], leaf_m)
     q[1] = l2[0]
     q[GEN] = l2[1]
@@ -794,55 +847,17 @@ def es_faucet(out):
     put_value(im, 97, cpp)
     oid = es_hash(im, 129)
     oip, oidd = value_nibbles(oid[0], oid[1], nib)
-    wm = HeapBuf(448)
-    for i in unroll(0, 34):
-        wm[GEN ** (2 * i)] = const(ES_TAG_WITNESS[i] % 16)
-        wm[GEN ** (2 * i + 1)] = const(ES_TAG_WITNESS[i] // 16)
-    wm[GEN ** 68] = 0
-    wm[GEN ** 69] = 0
-    for i in unroll(0, 4):
-        wm[GEN ** (70 + 2 * i)] = const(ES_W_ENV[i] % 16)
-        wm[GEN ** (71 + 2 * i)] = const(ES_W_ENV[i] // 16)
-    put_value(wm, 39, rpp)
-    put_value(wm, 71, rnp)
-    put_value(wm, 103, oip)
-    put_value(wm, 135, odp)
-    for i in unroll(0, 10):
-        wm[GEN ** (334 + 2 * i)] = const(ES_W_MID_CREDIT[i] % 16)
-        wm[GEN ** (335 + 2 * i)] = const(ES_W_MID_CREDIT[i] // 16)
-    for i in unroll(0, 4):
-        wm[GEN ** (354 + 2 * i)] = const(ES_ENV_BALANCE[i] % 16)
-        wm[GEN ** (355 + 2 * i)] = const(ES_ENV_BALANCE[i] // 16)
-    for i in unroll(0, 32):
-        wm[GEN ** (362 + 2 * i)] = const(ES_COMMIT[i] % 16)
-        wm[GEN ** (363 + 2 * i)] = const(ES_COMMIT[i] // 16)
-    for i in unroll(0, 8):
-        wm[GEN ** (426 + 2 * i)] = const(ES_PAYOUT[i] % 16)
-        wm[GEN ** (427 + 2 * i)] = const(ES_PAYOUT[i] // 16)
-    for i in unroll(442, 448):
-        wm[GEN ** i] = 0
-    # After the siblings, from byte 13 of their last cell: one source, its envelope, index 0, the reserve, the
-    # generation, the release's address.
-    wt = HeapBuf(224)
-    for i in unroll(0, 32):
-        wt[GEN ** i] = 0
-    wt[GEN ** 32] = 1
-    wt[GEN ** 33] = 0
-    for i in unroll(0, 4):
-        wt[GEN ** (34 + 2 * i)] = const(ES_ENV_RELEASE_SOURCE[i] % 16)
-        wt[GEN ** (35 + 2 * i)] = const(ES_ENV_RELEASE_SOURCE[i] // 16)
-    for i in unroll(42, 50):
-        wt[GEN ** i] = 0
-    for i in unroll(0, 32):
-        wt[GEN ** (50 + 2 * i)] = const(ES_RESERVE_ID[i] % 16)
-        wt[GEN ** (51 + 2 * i)] = const(ES_RESERVE_ID[i] // 16)
-    put_u64_be(wt, 57, generation, nib)
-    put_value(wt, 65, rap)
-    for i in unroll(194, 224):
-        wt[GEN ** i] = 0
-    wg = es_witness(wm, path, 221, wt, 7, 84)
-    assert wg[0] == wa0
-    assert wg[1] == wa1
+    wh = HeapBuf(2)
+    if present == 1:
+        w0, w1 = es_faucet_wit(1, rpp, rnp, oip, odp, before, after, path, generation, rap, nib)
+        wh[1] = w0
+        wh[GEN] = w1
+    else:
+        w0, w1 = es_faucet_wit(0, rpp, rnp, oip, odp, before, after, path, generation, rap, nib)
+        wh[1] = w0
+        wh[GEN] = w1
+    assert wh[1] == wa0
+    assert wh[GEN] == wa1
 
     # ---- the manifest: the authority position, the witness, the authority evidence, the successor, the release ----
     mm = HeapBuf(410)
@@ -944,7 +959,7 @@ def es_faucet(out):
     out[GEN ** 21] = nw1
     out[GEN ** 22] = c0[0]
     out[GEN ** 23] = c0[1]
-    out[GEN ** 24] = 1
+    out[GEN ** 24] = act
     return
 
 
@@ -1119,9 +1134,9 @@ def es_tail(m, idx: Const, pgp, pdp, qa, accp, nib):
     return
 
 
-def es_wprefix(m, rpp, rnp, oip, odp):
+def es_wprefix(m, rpp, rnp, oip, odp, nm: Const):
     # The witness message's first 171 bytes: its tag, the zero byte, the envelope (0x001D v2), the roots before and
-    # after, the operation id and digest, two mutations.
+    # after, the operation id and digest, nm mutations.
     for i in unroll(0, 34):
         es_nib(m, i, const(ES_TAG_WITNESS[i]))
     es_nib(m, 34, 0)
@@ -1133,7 +1148,7 @@ def es_wprefix(m, rpp, rnp, oip, odp):
     put_value(m, 135, odp)
     for i in unroll(0, 3):
         es_nib(m, 167 + i, 0)
-    es_nib(m, 170, 2)
+    es_nib(m, 170, nm)
     return
 
 
@@ -1236,7 +1251,7 @@ def es_credit_shape(tab, cfirst: Const, present: Const, rpp, rnp, oip, odp, up, 
     pm = HeapBuf(2 * (171 + 94))
     mm = HeapBuf(2 * 94)
     tm = HeapBuf(240)
-    es_wprefix(pm, rpp, rnp, oip, odp)
+    es_wprefix(pm, rpp, rnp, oip, odp, 2)
     if const(cfirst == 1):
         es_hdr_consumed(pm, 171, up, oip)
         es_hdr_balance(mm, 0, present, before, after, nib)
@@ -1577,7 +1592,7 @@ def es_credit(out):
 
 def es_step(out):
     # A step of a kind the program covers: a credit of a peer's debit (es_credit 1), else by es_kind 0 a transfer the
-    # device pays, 1 the faucet claim at position 1. The kind is in the statement's tag, so a step's statement names
+    # device pays, 1 a faucet claim. The kind is in the statement's tag, so a step's statement names
     # which it proved.
     credit = hint_witness("es_credit")
     assert credit * credit == credit

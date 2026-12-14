@@ -6,6 +6,8 @@
 //! bytes. Then the carry chain RC_1, RC_2, RC_3 from those releases, the reserve step's refusals, and a faucet claim's
 //! F_res: the merge owes for a claim exactly the fact `claim_fact` states of the claim's own carry, and of no other.
 
+mod common;
+
 use std::collections::BTreeMap;
 use vault_step::econ::{self, StepInputs};
 use vault_step::econ_final_program as efp;
@@ -249,8 +251,8 @@ fn the_reserve_step_ends_where_cores_supply_does() {
 
 /// A faucet claim at generation g owes F_res, which `claim_fact` of the claim's own carry RC_g states, and no other
 /// carry's: not RC_{g-1}, nor the carry of another register's release at the same generation. The claim's step
-/// reference accepts the claims at position 1 at every generation (it no longer refuses a generation past 1), and
-/// still refuses the claim at position 2 (design step 8, not built).
+/// reference accepts every claim Core accepts: at position 1 at every generation, and A's second claim at position 2
+/// onto its present balance (Core's verdict on `g3`: accepted).
 #[test]
 fn a_claim_owes_the_fact_of_its_own_carry() {
     let f = fields();
@@ -260,7 +262,7 @@ fn a_claim_owes_the_fact_of_its_own_carry() {
     let rc3c = extend(&mut h.clone(), Some((&rc2, &digest_of(&rc2))), field(&f, "g3c", "release")).expect("C's RC_3");
     let rc3a = extend(&mut h.clone(), Some((&rc2, &digest_of(&rc2))), field(&f, "g3", "release")).expect("A's RC_3");
     let carries = [("RC_1", &rc1), ("RC_2", &rc2), ("C's RC_3", &rc3c), ("A's RC_3", &rc3a)];
-    for (row, own) in [("g1", "RC_1"), ("g2", "RC_2"), ("g3c", "C's RC_3")] {
+    for (row, own) in [("g1", "RC_1"), ("g2", "RC_2"), ("g3c", "C's RC_3"), ("g3", "A's RC_3")] {
         let i = inputs(&f, row);
         let step = econ::faucet_step(&i, field(&f, row, "release")).unwrap_or_else(|e| panic!("{row}: {e:?}"));
         let owed = efp::Owed::of_faucet(&step);
@@ -292,11 +294,53 @@ fn a_claim_owes_the_fact_of_its_own_carry() {
             assert_eq!(fact == f_res, name == own, "{row} against {name}");
         }
     }
-    assert_eq!(
-        econ::faucet_step(&inputs(&f, "g3"), field(&f, "g3", "release")).err(),
-        Some(econ::Refused("not the activation state")),
-        "A's claim at position 2 (design step 8)"
-    );
+    let g3 = econ::faucet_step(&inputs(&f, "g3"), field(&f, "g3", "release")).expect("A's claim at position 2");
+    assert_eq!((g3.position_prev, g3.witness.before, g3.witness.after), (1, 10_000, 20_000), "onto A's present balance");
     // A carry still owing has no claim fact.
     assert!(rv::claim_fact(&Carry { owed: [1; 32], ..rc2 }).is_err());
+}
+
+/// The step program proves every faucet claim Core accepts, as the reference states it: from the activation state
+/// (`g1`), and at a later position onto a present balance (`g3`, A's second claim at position 2, 10,000 to 20,000).
+/// Changed hints are refused: the activation flag at a later position, the presence flag, the balance before, the
+/// position before.
+#[test]
+fn the_step_program_proves_a_faucet_claim_at_any_position() {
+    use lean_vm_core::cpu::{prove, verify};
+    use primitives::field::F128;
+    use vault_step::econ_program::{econ_program, faucet_hints};
+    let f = fields();
+    let p = econ_program();
+    for row in ["g1", "g3"] {
+        let i = inputs(&f, row);
+        let step = econ::faucet_step_unsigned(&i, field(&f, row, "release")).unwrap_or_else(|e| panic!("{row}: {e:?}"));
+        let (witness, public) = faucet_hints(&step);
+        let t = std::time::Instant::now();
+        let (proof, stats) = prove(&p, &witness, public, 1).unwrap_or_else(|e| panic!("{row}: proving failed: {e:?}"));
+        eprintln!(
+            "FAUCET-AT {row} position_prev={} before={} cycles={} prove_ms={:.0}",
+            step.position_prev,
+            step.witness.before,
+            stats.cycles,
+            t.elapsed().as_secs_f64() * 1e3
+        );
+        verify(&p, &public, &proof).expect("verifies");
+        // The activation flag is refused at a later position (the activation state is position 0 and the empty root);
+        // at position 0 a step with the flag off states no activation, and its node then needs a parent carry at
+        // position 0, which no carry is (as for every step kind).
+        let flags: &[&str] = if step.position_prev == 0 { &["es_present"] } else { &["es_act", "es_present"] };
+        for &name in flags {
+            let mut w = witness.clone();
+            let v = &mut common::stream(&mut w, name)[0][0];
+            *v = *v + F128::from(1u128);
+            common::refused(&p, &format!("{row}: {name} flipped"), &w, public);
+        }
+        // The digits are the position before (0), the generation (1), the balance before (2).
+        for (k, what) in [(0, "another position before"), (2, "another balance before")] {
+            let mut w = witness.clone();
+            let d = &mut common::stream(&mut w, "es_digits")[k][0];
+            *d = if *d == F128::from(1u128) { F128::from(2u128) } else { F128::from(1u128) };
+            common::refused(&p, &format!("{row}: {what}"), &w, public);
+        }
+    }
 }

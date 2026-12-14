@@ -1321,7 +1321,8 @@ pub struct ReleaseSource {
     pub release_addr: D32,
 }
 
-/// `EconomicTransitionWitness` of a faucet claim: one balance credited from absent, funded by one release.
+/// `EconomicTransitionWitness` of a faucet claim: one balance credited, from absent or from a present balance, funded
+/// by one release.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FaucetWitness {
     pub root_prev: D32,
@@ -1329,14 +1330,20 @@ pub struct FaucetWitness {
     pub operation_id: D32,
     pub operation_digest: D32,
     pub policy_commit: D32,
+    /// The balance before: zero when the leaf was absent.
+    pub before: u64,
+    /// The balance after.
+    pub after: u64,
+    /// What the credit adds: `after - before` (Core's `post_amount.checked_sub(pre_amount)`).
     pub amount: u64,
     pub siblings: Vec<D32>,
     pub source: ReleaseSource,
     pub addr: D32,
 }
 
-/// `decode_transition_witness` for a faucet claim's write set (`verify_operation_write_set`, write_set.rs 1464-1487):
-/// one mutation, a balance from absent, and one reserve-release source funding it.
+/// `decode_transition_witness` for a faucet claim's write set (`verify_operation_write_set`, write_set.rs 1433-1487):
+/// one mutation, a balance credited from absent or from a present balance (Core's `post_amount - pre_amount`, the
+/// absent leaf's amount zero), and one reserve-release source funding it.
 pub fn faucet_witness(bytes: &[u8]) -> Checked<FaucetWitness> {
     const WHAT: &str = "the witness does not decode";
     let mut c = Cursor::new(bytes, WHAT);
@@ -1344,9 +1351,21 @@ pub fn faucet_witness(bytes: &[u8]) -> Checked<FaucetWitness> {
     let (root_prev, root, operation_id, operation_digest) = (c.digest()?, c.digest()?, c.digest()?, c.digest()?);
     require(c.u32()? == 1, "a faucet claim is exactly one balance credit")?;
     c.envelope(CLASS_MUTATION, 1)?;
-    require(c.u8()? == 0, "a faucet claim's credit is from an absent leaf here")?;
-    require(c.u8()? == 1, WHAT)?;
-    let (policy_commit, amount) = balance(&mut c)?;
+    let (policy_commit, before) = match c.u8()? {
+        0 => (None, 0),
+        1 => {
+            let (asset, before) = balance(&mut c)?;
+            (Some(asset), before)
+        }
+        _ => return Err(Refused(WHAT)),
+    };
+    require(c.u8()? == 1, "a credit leaves its balance present")?;
+    let (asset, after) = balance(&mut c)?;
+    if let Some(pre) = policy_commit {
+        require(pre == asset, "MutationClassMismatch")?;
+    }
+    let policy_commit = asset;
+    let amount = after.checked_sub(before).ok_or(Refused("credit delta is not exactly the derived amount"))?;
     let siblings = (0..HEIGHT).map(|_| c.digest()).collect::<Checked<Vec<D32>>>()?;
     require(c.u32()? == 1, "exactly one credit source")?;
     c.envelope(CLASS_RESERVE_RELEASE_SOURCE, 1)?;
@@ -1363,6 +1382,8 @@ pub fn faucet_witness(bytes: &[u8]) -> Checked<FaucetWitness> {
         operation_id,
         operation_digest,
         policy_commit,
+        before,
+        after,
         amount,
         siblings,
         source,
@@ -1450,10 +1471,13 @@ pub fn faucet_successor<'a>(evidence: &'a [u8], genesis: &D32, device: &D32) -> 
     ))
 }
 
-/// A faucet claim at position 1 every check but its signatures, the release's finality and the reserve state it
+/// A faucet claim at any position every check but its signatures, the release's finality and the reserve state it
 /// succeeds holds of (the last is the reserve-lineage carry's: the claim owes F_res).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FaucetStep<'a> {
+    /// The state the claim advances: its position and root (position 0 is the activation state).
+    pub position_prev: u64,
+    pub root_prev: D32,
     pub claim: Claim,
     pub manifest: Manifest,
     pub witness: FaucetWitness,
@@ -1469,12 +1493,12 @@ pub struct FaucetStep<'a> {
     pub owed: Vec<Signed<'a>>,
 }
 
-/// Every check of a peer on a faucet claim at position 1 but its signatures, the release's finality and which reserve
-/// state the release succeeds: the activation root, `advance_validated`, the faucet write set and the reserve
-/// release's provenance. The last two are the reserve-lineage carry RC_n's (`crate::reserve::claim_fact`), which the
-/// claim's F_res is proven from.
+/// Every check of a peer on a faucet claim at any position but its signatures, the release's finality and which
+/// reserve state the release succeeds: `advance_validated` from the state the peer proved before (the activation
+/// state at position 0), the faucet write set and the reserve release's provenance. The last two are the
+/// reserve-lineage carry RC_n's (`crate::reserve::claim_fact`), which the claim's F_res is proven from.
 pub fn faucet_step_unsigned<'a>(i: &StepInputs<'a>, release_bytes: &'a [u8]) -> Checked<FaucetStep<'a>> {
-    require(i.position_prev == 0 && i.root_prev == empty_root(), "not the activation state")?;
+    require(i.position_prev != 0 || i.root_prev == empty_root(), "not the activation state")?;
     let (claim, claim_signature) = claim(i.claim)?;
     let (manifest, indexed) = faucet_manifest(i.manifest)?;
     require(manifest.addr == claim.manifest_addr, "ManifestAddrMismatch")?;
@@ -1491,7 +1515,7 @@ pub fn faucet_step_unsigned<'a>(i: &StepInputs<'a>, release_bytes: &'a [u8]) -> 
     // advance_validated.
     require(claim.genesis == i.genesis && claim.device == i.device, "RegisteredClaimNamesAnotherTrader")?;
     require(witness.root_prev == i.root_prev, "PreRootIsNotThePredecessor")?;
-    require(claim.position == 1, "PositionIsNotSuccessor")?;
+    require(i.position_prev.checked_add(1) == Some(claim.position), "PositionIsNotSuccessor")?;
     require(claim.root == witness.root, "RegisteredRootDiffersFromWitness")?;
     require(successor.operation_digest == witness.operation_digest, "OperationDigestMismatch")?;
     require(manifest.successor_addr == successor.addr, "SubstrateEvidenceMismatch")?;
@@ -1512,12 +1536,13 @@ pub fn faucet_step_unsigned<'a>(i: &StepInputs<'a>, release_bytes: &'a [u8]) -> 
     )?;
     require(indexed == s.release_addr, "ManifestProvenanceIndexMismatch")?;
     let key = balance_key(&i.genesis, &i.device, &witness.policy_commit);
+    let pre = match witness.before {
+        0 => ABSENT_LEAF,
+        before => balance_leaf(&key, &witness.policy_commit, before),
+    };
+    require(root_from_path(&key, pre, &witness.siblings) == witness.root_prev, "PreStateNotInRoot")?;
     require(
-        root_from_path(&key, ABSENT_LEAF, &witness.siblings) == witness.root_prev,
-        "PreStateNotInRoot",
-    )?;
-    require(
-        root_from_path(&key, balance_leaf(&key, &witness.policy_commit, witness.amount), &witness.siblings) == witness.root,
+        root_from_path(&key, balance_leaf(&key, &witness.policy_commit, witness.after), &witness.siblings) == witness.root,
         "PostRootMismatch",
     )?;
 
@@ -1567,6 +1592,8 @@ pub fn faucet_step_unsigned<'a>(i: &StepInputs<'a>, release_bytes: &'a [u8]) -> 
         owed.push(signed(a.delegated_key, a.transition_sign_digest, t));
     }
     Ok(FaucetStep {
+        position_prev: i.position_prev,
+        root_prev: i.root_prev,
         claim,
         manifest,
         witness,

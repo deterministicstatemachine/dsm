@@ -156,13 +156,17 @@ const FIRST_PROGRAM_IV: &str = "7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa
 /// read in two proofs, each verifying the signature whose bytes it holds (the entry's in the head, the release's in
 /// the leaf over it), because at Core's signature bound the two signatures alone are more BLAKE3 rows than a proof
 /// under 2^24 committed words holds; the release's address message runs across the two as one hash, cut after the
-/// header's block: every earlier proof of the second program is unverifiable under it.
+/// header's block: every earlier proof of the second program is unverifiable under it. Changed again by the faucet
+/// step at any position (`es_faucet`): Core accepts a faucet claim from any state its register holds, onto an absent
+/// or a present ERA balance (`write_set.rs` Credit arm: `post - pre == ERA_FAUCET_PAYOUT`), where the step proved the
+/// claim from the activation root alone; the step now takes the activation flag and the balance before as the credit
+/// step does: every earlier proof of the second program is unverifiable under it.
 #[test]
 fn the_economic_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V2), SECOND_PROGRAM_IV);
 }
 
-const SECOND_PROGRAM_IV: &str = "7e32d65fc2928b2240ecc0c9cc2c7ccc7150652790604adfaf51a7ecd4b71536";
+const SECOND_PROGRAM_IV: &str = "1c22f56b24a012cbb19559db3d7382159d61b872756a856b94280b4c1880ac8a";
 
 /// Beta's vault program as the vault engine (`leanvm-b3`, main) computes its IV, measured on main's build.
 const BETA_VAULT_ENGINE_FIRST_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";
