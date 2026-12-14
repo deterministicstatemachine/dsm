@@ -55,16 +55,26 @@ The guest then does the following:
 - It derives the source id and the consumed-source key as Core does. It proves B's two-mutation write set as one
   root chain from ρ_{q−1}: the consumed-source leaf from empty, naming B's operation id, then the balance up by
   exactly the amount.
-- It checks the acceptance bundle's hashes and tips:
+
+> **Superseded, 2026-12-13 (branch `feat/narrow-carry-no-bundle`, commit `4787a4446`).** The two bullets that
+> follow (the bundle's hashes and tips, and its signatures as owed facts) and the EK-ancestry open item below are
+> historical. The carry as built no longer re-establishes them. It names the acceptance bundle by address only, in
+> the witness's source and the manifest. It checks none of the bundle's five signatures (C2-C6), none of its
+> tips and no one-time key. The one clause of `prevalidate_sender_debit` the bundle had enforced in the carry, that
+> the payer's Transfer has no authority policy, is now a policy byte in the payer's debit statement. That gives
+> economic safety equivalence, not exact Core acceptance equivalence: see `narrow-carry-economic-safety.md`.
+
+- (Historical.) It checks the acceptance bundle's hashes and tips:
   - the bundle hashes to its address;
   - its canonical operation bytes equal A's operation with the signature cleared;
   - the receipt names A and B;
   - `child_tip` equals A's C_dsm+;
   - `(b_parent_tip, b_child_tip)` equals B's own (embedded parent, C_dsm+).
-- The bundle's signatures become owed facts, discharged by facts nodes, one signature a node (the memory rule
-  measured in §7–9): A's operation signature under AK, `sig_a`, `sig_b`, and the two EK certificates.
+- (Historical.) The bundle's signatures become owed facts, discharged by facts nodes, one signature a node (the
+  memory rule measured in §7–9): A's operation signature under AK, `sig_a`, `sig_b`, and the two EK certificates.
 
-**Open item, the EK ancestry.** `ek_cert_a` must chain from the sender's EK ancestry. Today that is the W8 walk
+**Open item, the EK ancestry (historical; dropped 2026-12-13: no EK-chain proof is built, and the narrowed carry
+reads no one-time key).** `ek_cert_a` must chain from the sender's EK ancestry. Today that is the W8 walk
 (`resolve_expected_prev_pk`, peer_acceptance.rs:138). The approved plan replaces it with an EK-chain proof kind.
 I will build that as its own small chain proof, one link per EK step, carried the way the economic carry is. It
 comes after the credit arm itself, which takes the EK key the bundle names as an owed fact until then.
@@ -78,7 +88,9 @@ comes after the credit arm itself, which takes the EK key the bundle names as an
 - Every refusal in the survey's credit list that applies to the arm gets a refusal test: `PeerMutationIsNotADebit`,
   `PeerDebitNotAddressedToConsumer`, `AssetMismatch`, `AmountMismatch`, a consumed leaf with a pre-state, a second
   credit of the same source, another consuming operation, a source that is a step rather than a carry, a source
-  still owing facts, and a changed bundle byte.
+  still owing facts, and a changed bundle byte. (Since 2026-12-13 the narrowed carry does not refuse a changed
+  bundle byte; Core still does. `narrow_core_refuses_a_changed_bundle_signature_and_the_carry_reads_no_bundle`
+  documents this.)
 - A16: B's credit step, its facts and discharge, each under 4 s and under 10⁹ bytes. B then pays C from its new
   carry alone.
 
@@ -162,7 +174,8 @@ that is not already in the approved plan, so I will put it to the owner before b
 
 ## Order and measurement
 
-1. Credits (the credit vector, `es_credit`, its owed facts, refusals, A16), then the EK-chain proof.
+1. Credits (the credit vector, `es_credit`, its owed facts, refusals, A16), then the EK-chain proof (dropped
+   2026-12-13 with the narrowed carry).
 2. Offline (vectors, `es_boundary`, `es_settle`, refusals, A16).
 3. Restore.
 4. Head comparison: the kept-state checks, and the history root if the owner approves it.

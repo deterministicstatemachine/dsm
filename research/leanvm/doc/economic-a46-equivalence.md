@@ -95,6 +95,11 @@ is a change to Core.
 | A restore | Not built |
 | Gates | None machine-checked. Tests cover the built arms only. A16 figures not yet measured |
 
+This table is as of 2026-12-11. Peer credits were built later. Since 2026-12-13 (branch `feat/narrow-carry-no-bundle`),
+the credit's carry checks no acceptance bundle: no C2-C6 signature, no bundle segment, no one-time-key sync. It
+names the bundle by address only. That is economic safety equivalence, not exact Core acceptance equivalence; see
+`narrow-carry-economic-safety.md`.
+
 ## 5. Tested (Mac, `cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfer`)
 
 - **The head is accepted:** K_1 at position 1 and K_2 at position 2. The endpoint at 2 takes 13.4 ms, for verifying

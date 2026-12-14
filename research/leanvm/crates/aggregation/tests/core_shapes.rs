@@ -176,7 +176,6 @@ fn leaf_of() -> EconomicFacts {
         release: None,
         source: None,
         successor_run: None,
-        given: None,
     }
 }
 
@@ -1404,44 +1403,39 @@ const CREDIT_VECTOR: &[u8] = vector!("economic_credit.bin");
 
 /// Narrow equivalence (research build). Core's check of a credit includes the acceptance bundle's five signatures
 /// (the payer's request signature, both EK certificates, both receipt signatures); the narrowed carry checks none of
-/// them, and every other check is kept. On Core's credit the five hold. With any one changed Core's bundle check
-/// refuses, while the carry takes the credit exactly as on the honest bundle: its inputs hold the bundle's address
-/// only (the manifest's one provenance entry and the witness's source), never its bytes, so its step and merge prove
-/// the same statements. This is the intended difference, and it is economic-safety equivalence, not acceptance
-/// equivalence: what the carry still refuses (another recipient, amount or asset, a source consumed, a source that is
-/// not the payer's carry owing nothing, a payer transfer carrying an authority policy) is what Core without the
-/// bundle refuses (`the_narrowed_credit_proves_end_to_end_and_refuses_each_attack` and
+/// them, and every other check is kept. Its inputs hold the bundle's address only (the manifest's one provenance entry
+/// and the witness's source), never its bytes: with the bundle's bytes changed anywhere, the credit's inputs and owed
+/// values are the same, so its step and merge prove the same statements. This is the intended difference, and it is
+/// economic-safety equivalence, not acceptance equivalence: what the carry still refuses (another recipient, amount or
+/// asset, a source consumed, a source that is not the payer's carry owing nothing, a payer transfer carrying an
+/// authority policy) is what Core without the bundle refuses
+/// (`the_narrowed_credit_proves_end_to_end_and_refuses_each_attack` and
 /// `a_credit_of_a_transfer_carrying_an_authority_policy_is_refused` in the node's tests, and the credit rows above).
+/// Core's own refusal of a changed bundle signature is Core's (`verify_peer_transfer_acceptance`); its restatement
+/// here went with the wide carry on 2026-12-13.
 #[test]
-fn narrow_core_refuses_a_changed_bundle_signature_and_the_carry_reads_no_bundle() {
-    use vault_step::credit_facts::{AcceptanceFact, signatures_hold};
+fn narrow_the_carry_reads_no_bundle_bytes() {
     let f = fields(CREDIT_VECTOR);
     let a = ep::credit_vector_payer(&f).expect("the payer's debit at 2");
     let payer = econ::debit_step_unsigned(&a).expect("the payer's debit");
     let c = ep::credit_vector_inputs(&f, &payer).expect("the payee's credit");
     let bundle = ep::credit_vector_object(&f, "DSM/peer-transfer-acceptance/v1", &c.acceptance_addr).expect("the bundle");
-    let signers = ep::credit_vector_signers(&f).expect("the signers");
-    let acc = vault_step::acceptance::acceptance(bundle).expect("Core's bundle");
-    assert!(signatures_hold(&acc, &AcceptanceFact::of(&acc, &signers)), "Core's five signatures hold");
-    let at = |s: &[u8]| s.as_ptr() as usize - bundle.as_ptr() as usize;
-    let five = [
-        ("the request signature", at(acc.request_sig)),
-        ("A's EK certificate", at(acc.ek_cert_a)),
-        ("A's receipt signature", at(acc.sig_a)),
-        ("B's EK certificate", at(acc.ek_cert_b)),
-        ("B's receipt signature", at(acc.sig_b)),
-    ];
+    let key = f
+        .iter()
+        .find(|(_, v)| v.as_ptr() == bundle.as_ptr() && v.len() == bundle.len())
+        .map(|(k, _)| *k)
+        .expect("the bundle's field");
     let honest = proven_credit(&f, &c).expect("the carry's step and merge on Core's credit");
     let honest_owes = efp::owed_facts(&honest.slot, &honest.owed, &honest.claim);
-    for (what, offset) in five {
+    let owed = format!("{:?}", efp::Owed::of_credit(&c).expect("the credit's owed values"));
+    for at in [0, 100, bundle.len() / 2, bundle.len() - 1] {
         let mut changed = bundle.to_vec();
-        changed[offset + 100] ^= 1;
-        let bad = vault_step::acceptance::acceptance(&changed).expect("the changed bundle decodes");
-        assert!(!signatures_hold(&bad, &AcceptanceFact::of(&bad, &signers)), "{what} changed: Core's bundle check accepts");
-        eprintln!("narrow: {what} changed: Core's bundle check refuses; the carry reads no bundle bytes");
+        changed[at] ^= 1;
+        let mut g: std::collections::BTreeMap<&str, &[u8]> = f.iter().map(|(k, v)| (*k, *v)).collect();
+        g.insert(key, &changed);
+        let c2 = ep::credit_vector_inputs(&g, &payer).expect("the payee's credit, its bundle's bytes changed");
+        assert_eq!(c2.acceptance_addr, c.acceptance_addr);
+        assert_eq!(format!("{:?}", efp::Owed::of_credit(&c2).expect("owed")), owed, "bundle byte {at} changed");
     }
-    // The carry's credit names the bundle by address only: its owed values and owed facts are the same with the
-    // bundle's bytes absent, so the step and merge proven above are the carry's for every bundle at that address.
-    assert!(efp::Owed::of_credit(&c).is_ok());
     assert_eq!(honest_owes.len(), 3, "the authority's fact, the credit successor's, the source: no bundle fact");
 }

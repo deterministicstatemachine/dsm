@@ -1,39 +1,31 @@
 //! SPX256f over a whole message, as Core verifies a transfer request: `sphincs_verify(AK, operation bytes, SIG A)`,
-//! H_msg over R ‖ PK ‖ the operation itself, never a digest of it. The program (`sx_verify_x`) on the vector's own
-//! SIG A over its 213-byte operation, on dsm-sphincs signatures of other lengths, and refusing what does not verify.
+//! H_msg over R ‖ PK ‖ the message itself, never a digest of it. The program (`sx_verify_x`) on dsm-sphincs signatures
+//! over a message of a cleared transfer operation's length (213 bytes) and of other lengths, and refusing what does
+//! not verify. (Until 2026-12-13 the first test read the credit vector's own SIG A out of its acceptance bundle; the
+//! bundle's decode went with the wide carry.)
 mod common;
 
 use common::{refused, run, stream};
 use dsm_sphincs::{SphincsVariant, generate_keypair_from_seed, sphincs_sign, sphincs_verify};
 use lean_vm_core::cpu::{prove, verify};
 use primitives::field::F128;
-use vault_step::acceptance;
-use vault_step::econ::{debit_step_unsigned, vector_fields};
-use vault_step::econ_program::credit_vector_payer;
 use vault_step::spx::{self, PK_BYTES, message_hints, message_program, message_public, verifies};
 
-const CREDIT: &[u8] =
-    include_bytes!("../../../../../dsm_client/deterministic_state_machine/dsm/tests/vectors/economic_credit.bin");
-
-/// The vector's SIG A, the exact operation it signs and A's proven key.
+/// A key, a 213-byte message and dsm-sphincs's signature of it.
 fn sig_a() -> ([u8; PK_BYTES], Vec<u8>, Vec<u8>) {
-    let f = vector_fields(CREDIT).expect("the vector's fields");
-    let payer = credit_vector_payer(&f).expect("A's debit inputs");
-    let key = debit_step_unsigned(&payer).expect("A's debit").authority.key;
-    let bundle = f
-        .iter()
-        .find(|(k, v)| k.ends_with("_ns") && **v == b"DSM/peer-transfer-acceptance/v1")
-        .map(|(k, _)| f[format!("{}_bytes", k.trim_end_matches("_ns")).as_str()])
-        .expect("the bundle");
-    let acc = acceptance::acceptance(bundle).expect("the bundle decodes");
-    (key, acc.operation.to_vec(), acc.request_sig.to_vec())
+    let kp = generate_keypair_from_seed(SphincsVariant::SPX256f, &[5; 32]).expect("a key pair");
+    let pk: [u8; PK_BYTES] = kp.public_key.clone().try_into().expect("64 bytes");
+    let op: Vec<u8> = (0..213usize).map(|i| (i * 29 + 7) as u8).collect();
+    let sig = sphincs_sign(&kp.secret_key, &op).expect("a signature");
+    assert!(sphincs_verify(&pk, &op, &sig).expect("verify runs"));
+    (pk, op, sig)
 }
 
 #[test]
-fn sig_a_proves_over_the_whole_operation() {
+fn a_message_of_an_operation_length_proves_whole() {
     let (pk, op, sig) = sig_a();
     assert_eq!(op.len(), 213, "the cleared transfer operation");
-    assert!(verifies(&pk, &op, &sig), "SIG A verifies under A's key over the operation");
+    assert!(verifies(&pk, &op, &sig), "the signature verifies under its key over the message");
     let p = message_program(op.len());
     let (witness, public) = message_hints(&pk, &op, &sig);
     let t = std::time::Instant::now();

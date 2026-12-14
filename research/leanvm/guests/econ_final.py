@@ -1340,12 +1340,6 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
         else:
             lb[GEN ** (2 * c + 2)] = lb[GEN ** (2 * c)]
             lb[GEN ** (2 * c + 3)] = lb[GEN ** (2 * c + 1)]
-    # Research build (an experiment): an open facts node takes the source fact as given and states it (kind 6); it
-    # checks no child. No node takes kind 6: before one could, the node verifying the payer's carry would have to
-    # assert it.
-    op = hint_witness("fx_open")
-    assert op * op == op
-    ins = StackBuf(2)
     lb[GEN ** (2 * FX_KIDS + 2)] = lb[GEN ** (2 * FX_KIDS)]
     lb[GEN ** (2 * FX_KIDS + 3)] = lb[GEN ** (2 * FX_KIDS + 1)]
     # The authority evidence's fact, after it.
@@ -1431,37 +1425,22 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
     so_on = hint_witness("fx_src_on")
     assert so_on * so_on == so_on
     if so_on == 1:
-        sf = StackBuf(2)
-        if op == 1:
-            hint_witness(sf, "fx_src_fact")
-        else:
-            xs = hint_witness("fx_src")
-            assert ncg != 1
-            assert log(xs) < log(ncg)
-            car = cv * xs ** stride * GEN ** off
-            fq = fx_source_fact(car, so)
-            sf[0] = fq[0]
-            sf[1] = fq[1]
-        ins[0] = sf[0]
-        ins[1] = sf[1]
+        xs = hint_witness("fx_src")
+        assert ncg != 1
+        assert log(xs) < log(ncg)
+        car = cv * xs ** stride * GEN ** off
+        sf = fx_source_fact(car, so)
         q0, q1 = fx_append(lb[GEN ** (2 * FX_KIDS + 8)], lb[GEN ** (2 * FX_KIDS + 9)], sf[0], sf[1])
         lb[GEN ** (2 * FX_KIDS + 10)] = q0
         lb[GEN ** (2 * FX_KIDS + 11)] = q1
     else:
-        ins[0] = 0
-        ins[1] = 0
         lb[GEN ** (2 * FX_KIDS + 10)] = lb[GEN ** (2 * FX_KIDS + 8)]
         lb[GEN ** (2 * FX_KIDS + 11)] = lb[GEN ** (2 * FX_KIDS + 9)]
-    own[GEN ** 0] = 4 + 2 * op
+    own[GEN ** 0] = 4
     own[GEN ** 1] = 0
     own[GEN ** 2] = lb[GEN ** (2 * FX_KIDS + 10)]
     own[GEN ** 3] = lb[GEN ** (2 * FX_KIDS + 11)]
-    # An open node's given source fact (cells 6-7; cells 4-5, once an acceptance fact, are zero); zero in a closed one.
-    own[GEN ** 4] = 0
-    own[GEN ** 5] = 0
-    own[GEN ** 6] = ins[0] * op
-    own[GEN ** 7] = ins[1] * op
-    for i in unroll(8, 38):
+    for i in unroll(4, 38):
         own[GEN ** i] = 0
     return
 

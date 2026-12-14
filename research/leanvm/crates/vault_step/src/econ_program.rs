@@ -489,27 +489,6 @@ pub fn credit_vector_payer<'a>(f: &BTreeMap<&str, &'a [u8]>) -> Result<crate::ec
     })
 }
 
-/// The credit vector's bundle signers, for the standalone bundle segment program (no proof of the carry reads them):
-/// the payer's AK (the request's kept signature), and each side's EK predecessor, the key of the vector's EK step the
-/// bundle names as its prior, else that side's AK.
-pub fn credit_vector_signers(f: &BTreeMap<&str, &[u8]>) -> Result<crate::credit_facts::Signers, crate::econ::Refused> {
-    let a = credit_vector_payer(f)?;
-    let payer = crate::econ::debit_step_unsigned(&a)?;
-    let c = credit_vector_inputs(f, &payer)?;
-    let acc = crate::acceptance::acceptance(credit_vector_object(f, "DSM/peer-transfer-acceptance/v1", &c.acceptance_addr)?)?;
-    let prev = |prior: Option<D32>, ak: &[u8; crate::spx::PK_BYTES]| -> Result<[u8; crate::spx::PK_BYTES], crate::econ::Refused> {
-        match prior {
-            None => Ok(*ak),
-            Some(addr) => Ok(crate::ek::step(credit_vector_object(f, "DSM/ek-cert-step/v1", &addr)?)?.ek_pk),
-        }
-    };
-    Ok(crate::credit_facts::Signers {
-        sender_ak: payer.authority.key,
-        prev_a: prev(acc.a_prior, &payer.authority.key)?,
-        prev_b: prev(acc.b_prior, &c.authority.key)?,
-    })
-}
-
 /// The payee's credit at 1 and its program inputs, the payer's debit `payer`.
 pub fn credit_vector_inputs<'a>(f: &BTreeMap<&str, &'a [u8]>, payer: &'a DebitStep<'a>) -> Result<CreditInputs<'a>, crate::econ::Refused> {
     let claim_bytes = f.get("b_claim_1").copied().ok_or(crate::econ::Refused("b_claim_1"))?;

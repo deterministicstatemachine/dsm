@@ -153,7 +153,7 @@ fn the_economic_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V2), SECOND_PROGRAM_IV);
 }
 
-const SECOND_PROGRAM_IV: &str = "8989ff09099520feef75b32a68295c6485cf5386f6857733c2fc4e079ce128a7";
+const SECOND_PROGRAM_IV: &str = "3399ce81cdc184e4cc2c897d86e0a3b869a39bd0116b19214caa0edee033102c";
 
 /// Beta's vault program as the vault engine (`leanvm-b3`, main) computes its IV, measured on main's build.
 const BETA_VAULT_ENGINE_FIRST_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";
@@ -1686,7 +1686,7 @@ fn a_facts_node_takes_only_facts_children() {
     let node = |children: &[(EconomicClaims, AggregateProof)], facts: EconomicFacts| {
         aggregate_economic_work::<StableProver>(children, 1, EconomicWork::Facts(&facts)).map(|(claims, proof, _)| (claims, proof))
     };
-    let none = EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, successor_run: None, given: None };
+    let none = EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, successor_run: None };
     let leaf = node(&[], EconomicFacts { credit_successor: Some((evidence, key, signed)), ..none.clone() }).expect("the credit successor leaf");
     let one = node(std::slice::from_ref(&leaf), EconomicFacts { kids: vec![(0, vec![fact])], ..none.clone() }).expect("the leaf's list");
     assert_eq!(one.0.economic.map(|e| (e.kind, e.network)), Some((EconomicKind::Facts, vault_step::facts::list(&[fact]))));
@@ -1725,7 +1725,7 @@ fn an_authority_leaf_proves_cores_evidence() {
     let fact = vault_step::econ_final_program::authority_fact_of(&evidence).expect("Core accepts its evidence");
     let node = |evidence: Vec<u8>| {
         let t = std::time::Instant::now();
-        let facts = EconomicFacts { kids: vec![], authority: Some(evidence), successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, successor_run: None, given: None };
+        let facts = EconomicFacts { kids: vec![], authority: Some(evidence), successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, successor_run: None };
         let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts));
         if let Ok((_, proof, stats)) = &out {
             eprintln!(
@@ -1779,7 +1779,7 @@ fn a_successor_leaf_proves_cores_evidence() {
     assert_eq!(fact, vault_step::econ_final_program::successor_fact_unchecked(&evidence, &key, &signed));
     let signer = |evidence: Vec<u8>, key: [u8; vault_step::spx::PK_BYTES], signed: [u8; 32]| {
         let t = std::time::Instant::now();
-        let facts = EconomicFacts { kids: vec![], authority: None, successor: Some((evidence, key, signed)), credit_successor: None, faucet_successor: None, release: None, source: None, successor_run: None, given: None };
+        let facts = EconomicFacts { kids: vec![], authority: None, successor: Some((evidence, key, signed)), credit_successor: None, faucet_successor: None, release: None, source: None, successor_run: None };
         let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts));
         if let Ok((_, proof, stats)) = &out {
             eprintln!(
@@ -1855,7 +1855,7 @@ fn a_successor_leaf_proves_an_online_checked_transfer() {
     assert_eq!(fact, vault_step::econ_final_program::successor_fact_unchecked(&evidence, &key, &signed));
     let node = |evidence: Vec<u8>| {
         let t = std::time::Instant::now();
-        let facts = EconomicFacts { kids: vec![], authority: None, successor: Some((evidence, key, signed)), credit_successor: None, faucet_successor: None, release: None, source: None, successor_run: None, given: None };
+        let facts = EconomicFacts { kids: vec![], authority: None, successor: Some((evidence, key, signed)), credit_successor: None, faucet_successor: None, release: None, source: None, successor_run: None };
         let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts));
         if let Ok((_, _, stats)) = &out {
             eprintln!("SUCCESSOR leaf (OnlineChecked): {} ms, cycles={}, rows={:?}", t.elapsed().as_millis(), stats.cycles, stats.table_heights);
@@ -1905,7 +1905,6 @@ fn a_faucet_successor_leaf_proves_cores_evidence() {
             release: None,
             source: None,
             successor_run: None,
-            given: None,
         };
         let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts));
         if let Ok((_, proof, stats)) = &out {
@@ -1960,7 +1959,6 @@ fn a_release_leaf_proves_cores_release() {
             release: Some(envelope),
             source: None,
             successor_run: None,
-            given: None,
         };
         let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts));
         if let Ok((_, proof, stats)) = &out {
@@ -2052,7 +2050,6 @@ fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfe
         release: None,
         source: None,
         successor_run: None,
-        given: None,
     };
     let list_of = |n: &(EconomicClaims, AggregateProof)| n.0.economic.expect("a statement").network;
 
@@ -2455,7 +2452,7 @@ fn a_credit_successor_leaf_states_the_fact_the_credit_owes() {
     assert_eq!(fact, vault_step::econ_final_program::credit_successor_fact_unchecked(&evidence, &key, &signed));
     let node = |evidence: Vec<u8>, key: [u8; vault_step::spx::PK_BYTES], signed: [u8; 32]| {
         let t = std::time::Instant::now();
-        let facts = EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: Some((evidence, key, signed)), faucet_successor: None, release: None, source: None, successor_run: None, given: None };
+        let facts = EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: Some((evidence, key, signed)), faucet_successor: None, release: None, source: None, successor_run: None };
         let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts));
         if let Ok((_, _, stats)) = &out {
             eprintln!("CREDIT SUCCESSOR leaf: {} ms, cycles={}", t.elapsed().as_millis(), stats.cycles);
@@ -2484,7 +2481,6 @@ fn a_credit_successor_leaf_states_the_fact_the_credit_owes() {
         release: None,
         source: None,
         successor_run: None,
-        given: None,
     };
     assert!(matches!(aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&both)), Err(AggregateError::InvalidInput(_))));
 }
@@ -2495,19 +2491,13 @@ fn the_node_program_size() {
         let c = crate::guest::compile_guest(v, 20);
         eprintln!("{v:?}: {} instructions (padded {})", c.code_len(), c.prog.len());
     }
-    // The bundle program's placeholders are its own in the second program: none is another program's name.
-    let map = placeholder_map(GuestVersion::V2, 20);
-    for (k, v) in vault_step::bundle_seg_program::own_placeholders() {
-        assert_eq!(map.get(&k), Some(&v), "{k}");
-    }
 }
 
 /// Research build: successor evidence read in a chain of segments (`guests/succ_seg.py`, statement mark 7). Each
 /// segment after the first is bound to the run before it by that run's own proven statement: the same mark, not
 /// ended, ending at the digest this segment starts from; the run's start and whether it starts at the evidence's
 /// first byte are carried from it. A facts node takes the fact only from a run from the first byte to the last, or
-/// reads the last segment itself over a run that ends where it starts. A bundle's run (mark 5) and a successor's
-/// (mark 7) are never taken for each other, whichever node is offered one.
+/// reads the last segment itself over a run that ends where it starts.
 #[test]
 fn successor_segments_bind_to_the_run_before_them_and_to_nothing_else() {
     use vault_step::successor_seg_program as sp;
@@ -2536,7 +2526,7 @@ fn successor_segments_bind_to_the_run_before_them_and_to_nothing_else() {
     };
     let seg_of = |index: usize, credit: bool, child: Option<usize>| EconomicSuccessorSegment { evidence, plan: &plan, index, key, signed, credit, child };
     let seg = |index: usize, child: Option<usize>| seg_of(index, false, child);
-    let none = EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, successor_run: None, given: None };
+    let none = EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, successor_run: None };
     let here = Some((evidence.to_vec(), key, signed));
     let over = |child: usize| EconomicFacts { successor_run: Some(SuccessorRun { child, cuts: vec![] }), ..none.clone() };
     let last_over = |child: usize, cuts: &[u64]| EconomicFacts {
@@ -2656,10 +2646,9 @@ fn successor_segments_bind_to_the_run_before_them_and_to_nothing_else() {
     };
     refused("segment 1 as a first segment, with no run before it", orphan(1));
     refused("the last segment as a first segment, with no run before it", orphan(2));
-    // A run stated otherwise than its program wrote it: as ended, as a bundle's, from another start.
+    // A run stated otherwise than its program wrote it: as ended, as a facts list, from another start.
     for (what, change) in [
         ("stated as ended", Box::new(|s: &mut EconomicStatement| s.device[16] = 1) as Box<dyn Fn(&mut EconomicStatement)>),
-        ("stated as a bundle's run", Box::new(|s: &mut EconomicStatement| s.kind = EconomicKind::Bundle)),
         ("stated as a facts list", Box::new(|s: &mut EconomicStatement| s.kind = EconomicKind::Facts)),
         ("stated as ending at the fact", Box::new(move |s: &mut EconomicStatement| s.genesis = fact)),
         ("stated as starting elsewhere", Box::new(|s: &mut EconomicStatement| s.network[0] ^= 1)),
@@ -2750,7 +2739,7 @@ fn e_step(kids: &[ENode], step: &EconomicStep<'_>) -> EMade {
 }
 
 fn e_facts(kids: Vec<(usize, Vec<[u8; 32]>)>) -> EconomicFacts {
-    EconomicFacts { kids, authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, successor_run: None, given: None }
+    EconomicFacts { kids, authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, successor_run: None }
 }
 
 fn e_entry(n: &ENode) -> vault_step::history::Entry {
@@ -3152,7 +3141,6 @@ struct EFirstPayment {
     a2: EDebit,
     b_merge: ENode,
     b_leaf: ENode,
-    b_auth: Vec<u8>,
     b_succ: Vec<u8>,
     key: [u8; vault_step::spx::PK_BYTES],
     signed: [u8; 32],
@@ -3180,7 +3168,7 @@ fn e_first_payment() -> EFirstPayment {
     let b_succ = object("DSM/economic-dsm-successor-evidence/v1", &c.manifest.successor_addr);
     let fa_b = vault_step::econ_final_program::authority_fact_of(&b_auth).expect("B's authority");
     let b_leaf = e_made("B authority leaf", e_work(&[], EconomicWork::Facts(&EconomicFacts { authority: Some(b_auth.clone()), ..e_facts(vec![]) })));
-    EFirstPayment { a2, b_merge, b_leaf, b_auth, b_succ, key: c.authority.key, signed: credit_sign_digest(&c), fa_b }
+    EFirstPayment { a2, b_merge, b_leaf, b_succ, key: c.authority.key, signed: credit_sign_digest(&c), fa_b }
 }
 
 /// Research build (review T1): the strongest policy forge. The OnlineChecked transfer at 2 (its operation carries
@@ -3236,43 +3224,6 @@ fn a_debit_proven_as_carrying_no_policy_is_never_discharged() {
         "fx_source_fact: the forged carry, still owing, as a credit's source",
         e_work(std::slice::from_ref(&merge), EconomicWork::Facts(&EconomicFacts { source: Some(0), ..e_facts(vec![]) })),
     );
-}
-
-/// Research build (review T2): an open facts node (mark 6, its source fact given, not read from a child) stating
-/// exactly the list B's carry owes, [B's authority, B's credit successor, the source of A's K_2]. A facts node is
-/// refused it as a child (the child is a facts proof: `kid[0] == 4`), and the discharge is refused it as the facts
-/// (`fac[0] == 4`); the closed facts node stating the same list is taken both ways.
-#[test]
-fn an_open_facts_node_is_no_facts_child_and_discharges_nothing() {
-    StableProver::init();
-    let p = e_first_payment();
-    let k2 = p.a2.k.0.economic.expect("A's K_2");
-    let src = vault_step::credit_facts::source(&k2.network, &k2.genesis, &k2.device, k2.position, &k2.anchors);
-    let succ = || Some((p.b_succ.clone(), p.key, p.signed));
-    let open = e_made(
-        "an open facts node",
-        e_work(&[], EconomicWork::Facts(&EconomicFacts {
-            authority: Some(p.b_auth.clone()),
-            credit_successor: succ(),
-            given: Some(GivenFacts { source: Some(src) }),
-            ..e_facts(vec![])
-        })),
-    );
-    let o = open.0.economic.expect("a statement");
-    let owes = p.b_merge.0.economic.expect("B's carry").owed;
-    assert_eq!((o.kind, o.network), (EconomicKind::OpenFacts, owes), "mark 6, the very list B's carry owes");
-    let closed = e_made(
-        "the closed facts node",
-        e_work(&[p.b_leaf.clone(), p.a2.k.clone()], EconomicWork::Facts(&EconomicFacts { credit_successor: succ(), source: Some(1), ..e_facts(vec![(0, vec![p.fa_b])]) })),
-    );
-    assert_eq!(closed.0.economic.expect("a list").network, owes);
-    let fc = vault_step::econ_final_program::credit_successor_fact_unchecked(&p.b_succ, &p.key, &p.signed);
-    let list = vec![p.fa_b, fc, src];
-    e_refused("fx_facts kid[0] == 4: the open facts node as a facts child", e_work(std::slice::from_ref(&open), EconomicWork::Facts(&e_facts(vec![(0, list.clone())]))));
-    e_made("control: the closed node as a facts child", e_work(std::slice::from_ref(&closed), EconomicWork::Facts(&e_facts(vec![(0, list)]))));
-    let discharge = |facts: &ENode| e_work(&[p.b_merge.clone(), facts.clone()], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 }));
-    e_refused("ef_discharge fac[0] == 4: the open facts node as the facts", discharge(&open));
-    e_made("control: the closed node discharges B's carry", discharge(&closed));
 }
 
 /// Research build (review T4): a payer carry on another network as a credit's source. Every register in Core's

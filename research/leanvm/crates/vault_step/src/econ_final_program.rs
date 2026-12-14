@@ -57,12 +57,12 @@ pub fn source() -> String {
         c.lines().filter(|l| !shared.iter().any(|x| l.starts_with(x))).map(|l| format!("{l}\n")).collect()
     };
     let (sx_consts, hx_consts) = (keep(sx_consts), keep(hx_consts));
-    // The bundle segment program's constants and functions: its segments (which verify the signatures whose bytes
-    // they hold), and its byte realignment, with which a leaf moves a signature's bytes from where its evidence holds
-    // them into the cells the SPX check reads (bs_realign).
+    // The stream functions (guests/bundle_seg.py): BLAKE3 streams with their state explicit, and the byte
+    // realignment with which a leaf moves a signature's bytes from where its evidence holds them into the cells the
+    // SPX check reads (bs_realign).
     let (bs_consts, bs_defs) = crate::bundle_seg_program::parts();
-    // The successor segment program's, after them (it reads the bundle program's stream functions and the SPX256f
-    // check): the facts node reads successor evidence with it.
+    // The successor segment program's, after them (it reads the stream functions and the SPX256f check): the facts
+    // node reads successor evidence with it.
     let (ss_consts, ss_defs) = crate::successor_seg_program::parts();
     format!(
         "{fact_consts}\n{consts}\n{sx_consts}\n{hx_consts}\n{bs_consts}\n{ss_consts}\n{functions}{fact_defs}\n\
@@ -836,7 +836,6 @@ pub fn release_fact_of(envelope: &[u8], storage_set_id: &D32) -> Option<D32> {
 pub fn placeholders() -> BTreeMap<String, String> {
     let mut p = fact::placeholders(NAMESPACE, MEMBER_LEN);
     p.extend(crate::history::placeholders(crate::history::Kind::Fixed));
-    p.extend(crate::bundle_seg_program::own_placeholders());
     p.extend(crate::successor_seg_program::own_placeholders());
     // Where the programs read each signature: its offset in the message each holds (the tag, a zero byte, then the
     // evidence; the merge's claim copy puts the claim at byte 106).

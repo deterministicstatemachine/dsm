@@ -8,9 +8,8 @@
 //! evidence the reference accepts, a test holds its states equal to the reference's ([`Image::of`]) at every cut.
 //!
 //! The source is put together from files this module only reads: the constants and the stream functions of
-//! `guests/bundle_seg.py` (its realignment, merge and selector functions; not its decode), the SPX256f program's
-//! (the window tables every byte range check reads), then this program's own. `guests/bundle_seg.py` and the
-//! bundle's program are built without it.
+//! `guests/bundle_seg.py` (its realignment, merge and selector functions), the SPX256f program's (the window tables
+//! every byte range check reads), then this program's own.
 
 use crate::bundle_stream::cv_bytes;
 use crate::econ::{
@@ -69,9 +68,9 @@ pub fn source_with(main: &str, slots: usize) -> (String, BTreeMap<String, String
     let bundle = crate::bundle_seg_program::SOURCE;
     let b_functions =
         "# ======================================================================== bundle segments: functions";
-    let b_decode = "# ======================================================================== the decode";
-    let (b_consts, b_rest) = bundle.split_once(b_functions).expect("the bundle program's functions");
-    let (b_defs, _) = b_rest.split_once(b_decode).expect("the bundle program's decode");
+    let b_main = "# ================================================================== main";
+    let (b_consts, b_rest) = bundle.split_once(b_functions).expect("the stream functions");
+    let (b_defs, _) = b_rest.split_once(b_main).expect("the stream functions' end");
     let sx_functions = "# ======================================================================== spx256f: functions";
     let sx_main = "# ======================================================================== spx256f: main";
     let (sx_consts, sx_rest) = crate::spx::SOURCE

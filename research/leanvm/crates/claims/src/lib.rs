@@ -123,33 +123,22 @@ pub enum EconomicKind {
     Step,
     Carry,
     Facts,
-    /// Research build: mark 5, once a run of an acceptance bundle's segments. The narrowed carry checks no bundle, so
-    /// the second program makes no statement of this kind; the mark stays reserved.
-    Bundle,
-    /// Research build (an experiment): a facts list whose source fact is given, not read from a child it verified:
-    /// `network` the list's digest, `genesis` zero, `device` the source fact it took (zero for none). No node takes
-    /// it: before one could, the node verifying the payer's carry would have to assert it.
-    OpenFacts,
-    /// Research build: a run of successor evidence's segments (`guests/succ_seg.py`) from the evidence's first byte,
-    /// laid out as a bundle's run is: `network` the digest of the state it starts from (the start state's, a
-    /// constant of the program), `genesis` the digest of the state it ends at or, ending the evidence with its
-    /// device's signature verified, the successor fact, `device` byte 0 whether it starts the evidence and byte 16
-    /// whether it ends it. Its mark is its own: no node takes it where it takes a bundle's run, nor a bundle's run
-    /// where it takes this.
+    /// Research build: a run of successor evidence's segments (`guests/succ_seg.py`) from the evidence's first byte:
+    /// `network` the digest of the state it starts from (the start state's, a constant of the program), `genesis`
+    /// the digest of the state it ends at or, ending the evidence with its device's signature verified, the
+    /// successor fact, `device` byte 0 whether it starts the evidence and byte 16 whether it ends it.
     Successor,
 }
 
 impl EconomicKind {
     /// The statement's mark cell: a vault chain's is 1, an economic step's 2, a carry's 3, a facts list's 4, a run of
-    /// bundle segments 5, a facts list with its acceptance and source facts given 6, a run of successor evidence's
-    /// segments 7.
+    /// successor evidence's segments 7. Marks 5 and 6 (once a run of an acceptance bundle's segments, and a facts list
+    /// with its source fact given) are no kind: the second program makes no statement with either, and none parses.
     pub fn mark(self) -> u8 {
         match self {
             Self::Step => 2,
             Self::Carry => 3,
             Self::Facts => 4,
-            Self::Bundle => 5,
-            Self::OpenFacts => 6,
             Self::Successor => 7,
         }
     }
@@ -159,8 +148,6 @@ impl EconomicKind {
             2 => Some(Self::Step),
             3 => Some(Self::Carry),
             4 => Some(Self::Facts),
-            5 => Some(Self::Bundle),
-            6 => Some(Self::OpenFacts),
             7 => Some(Self::Successor),
             _ => None,
         }
@@ -445,8 +432,8 @@ mod tests {
         assert_eq!(bytes[1 + 18 * 32..], [8, 7, 6, 5, 4, 3, 2, 1]);
         assert_eq!(bytes[1 + 13 * 32..1 + 14 * 32], [14; 32]);
         assert_eq!(EconomicStatement::from_bytes(&bytes), Some(chain));
-        // A mark that is no kind's is no statement (the kinds are 2 to 6).
-        for mark in [0, 1, 7, 255] {
+        // A mark that is no kind's is no statement (the kinds are 2, 3, 4 and 7; 5 and 6 are retired).
+        for mark in [0, 1, 5, 6, 8, 255] {
             let mut other = bytes;
             other[0] = mark;
             assert_eq!(EconomicStatement::from_bytes(&other), None);
