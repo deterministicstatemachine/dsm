@@ -40,11 +40,15 @@ const CHUNK: usize = 1 << 12;
 /// enough to keep the pool busy (32 MiB measured no faster).
 const EXT_BATCH_WORDS: usize = 1 << 21;
 
+/// The openings encode a row's coset of a lane in `2^ROWS_LOG_PIECES` pieces, each task holding one
+/// ([`AdditiveNttF64::encode_lane_piece_rows`]): a task a whole lane would hold a lane per thread of the pool.
+const ROWS_LOG_PIECES: usize = 2;
+
 /// Level 0's commitment encodes each coset in `2^COMMIT_LOG_PIECES` pieces, holding one at a time: a coset is the
 /// message's size, the commitment's largest buffer. A piece's first layers are its row of the coset's first layers'
-/// map, one product a word for a half against the half a butterfly takes, so two pieces add about one layer of the
-/// transform's work to a commitment that drops half its peak.
-const COMMIT_LOG_PIECES: usize = 1;
+/// map, one product a word for each of the pieces, against the half a butterfly takes: four pieces add about four
+/// layers of the transform's work, a few milliseconds a proof, to a commitment that holds a quarter coset.
+const COMMIT_LOG_PIECES: usize = 2;
 
 /// The pairs `(v[2q], v[2q + 1])` for the eight `q` from `q`, as their first and their second elements, zero past `v`.
 fn pairs8(v: &[F128], q: usize) -> (F128x8, F128x8) {
@@ -140,12 +144,12 @@ impl ProverData {
             &Codeword::Encoded { log_inv_rate } => {
                 let message = message.expect("level 0's message, its rows encoded from it");
                 let lane_rows = message.len() / n_lanes;
-                let lane = |t: usize| message[(n_lanes - 1 - t) * lane_rows..][..lane_rows].to_vec();
+                let lane = |t: usize| &message[(n_lanes - 1 - t) * lane_rows..][..lane_rows];
                 self.encoded_rows(lane, lane_rows, log_inv_rate, groups)
             }
             Codeword::Rows { lanes, log_inv_rate } => {
                 let lane_rows = lanes.len() / n_lanes;
-                let lane = |t: usize| lanes[t * lane_rows..][..lane_rows].to_vec();
+                let lane = |t: usize| &lanes[t * lane_rows..][..lane_rows];
                 self.encoded_rows(lane, lane_rows, *log_inv_rate, groups)
             }
             Codeword::Held(codeword) => {
@@ -155,13 +159,13 @@ impl ProverData {
         }
     }
 
-    /// The codeword rows of `groups`, end to end, encoded from the message again a lane and a coset at a time, across
-    /// the pool: each task holds one lane's coset, a copy of its message block, `lane(t)`, of `lane_rows` words,
-    /// computes that lane's words of the rows wanted and no others
-    /// ([`AdditiveNttF64::encode_lane_coset_rows_in_place`]), and keeps them.
-    fn encoded_rows(
+    /// The codeword rows of `groups`, end to end, encoded from the message again a lane and a piece of a coset at a
+    /// time, across the pool: each task reads one lane's message block, `lane(t)`, of `lane_rows` words, holds one of
+    /// the `2^ROWS_LOG_PIECES` pieces of a coset that holds a row wanted, computes that lane's words of the rows wanted
+    /// there and no others ([`AdditiveNttF64::encode_lane_piece_rows`]), and keeps them.
+    fn encoded_rows<'m>(
         &self,
-        lane: impl Fn(usize) -> Vec<F64> + Sync,
+        lane: impl Fn(usize) -> &'m [F64] + Sync,
         lane_rows: usize,
         log_inv_rate: usize,
         groups: &[usize],
@@ -169,27 +173,33 @@ impl ProverData {
         let (n_lanes, n) = (self.row_words, self.tree.group_len());
         let log_domain = self.block_len().ilog2() as usize;
         let ntt = AdditiveNttF64::standard(log_domain);
+        let log_pieces = ROWS_LOG_PIECES.min(lane_rows.ilog2() as usize);
+        let piece_rows = lane_rows >> log_pieces;
         // The rows wanted, in `groups`' order, which is sorted: `rows`' row `i` is codeword row `wanted[i]`, and the
-        // rows of a coset are a run of them.
+        // rows of a piece of a coset are a run of them.
         let wanted: Vec<usize> = groups.iter().flat_map(|&g| g * n..(g + 1) * n).collect();
-        let runs: Vec<&[usize]> = wanted.chunk_by(|a, b| a / lane_rows == b / lane_rows).collect();
-        let cosets: Vec<usize> = runs.iter().map(|run| run[0] / lane_rows).collect();
-        // Each coset's wanted rows, as offsets into it, sorted.
-        let offsets: Vec<Vec<usize>> = runs.iter().map(|run| run.iter().map(|&r| r % lane_rows).collect()).collect();
+        let runs: Vec<&[usize]> = wanted.chunk_by(|a, b| a / piece_rows == b / piece_rows).collect();
+        // Each run's coset, piece and rows as offsets into the piece, sorted.
+        let pieces: Vec<(usize, usize, Vec<usize>)> = runs
+            .iter()
+            .map(|run| {
+                let (coset, piece) = (run[0] / lane_rows, run[0] % lane_rows / piece_rows);
+                (coset, piece, run.iter().map(|&r| r % piece_rows).collect())
+            })
+            .collect();
         let words = tracing::info_span!("NTT", kind = "rows", log_domain, lanes = n_lanes).in_scope(|| {
-            parallel::map_collect(cosets.len() * n_lanes, |task| {
-                let (c, t) = (task / n_lanes, task % n_lanes);
-                let mut lane = lane(t);
-                ntt.encode_lane_coset_rows_in_place(&mut lane, log_inv_rate, cosets[c], &offsets[c]);
-                offsets[c].iter().map(|&r| lane[r]).collect::<Vec<F64>>()
+            parallel::map_collect(pieces.len() * n_lanes, |task| {
+                let ((coset, piece, offsets), t) = (&pieces[task / n_lanes], task % n_lanes);
+                let words = ntt.encode_lane_piece_rows(lane(t), log_inv_rate, *coset, log_pieces, *piece, offsets);
+                offsets.iter().map(|&r| words[r]).collect::<Vec<F64>>()
             })
         });
         let mut rows = vec![F64::ZERO; wanted.len() * n_lanes];
         let mut i = 0;
-        for (c, run) in runs.iter().enumerate() {
+        for (p, run) in runs.iter().enumerate() {
             for k in 0..run.len() {
                 for t in 0..n_lanes {
-                    rows[(i + k) * n_lanes + t] = words[c * n_lanes + t][k];
+                    rows[(i + k) * n_lanes + t] = words[p * n_lanes + t][k];
                 }
             }
             i += run.len();

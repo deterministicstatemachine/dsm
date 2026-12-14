@@ -424,20 +424,34 @@ impl AdditiveNttF64 {
         self.transform_block(lane, &mut vec![(); lane.len()], 1, log_inv_rate, coset, &|_, _| {});
     }
 
-    /// [`Self::encode_lane_coset_in_place`] for the words at `wanted` alone (sorted offsets into the coset): those
-    /// are the coset's, the others are left part way. A layer computes only the halves of its blocks that hold a
-    /// wanted word, each with the butterfly's own product, so the wanted words are the same values for a fraction of
-    /// the work once there are fewer of them than the blocks of a layer.
-    pub(crate) fn encode_lane_coset_rows_in_place(
+    /// Piece `piece` of the `2^log_pieces` equal pieces of [`Self::encode_lane_coset_in_place`]'s coset `coset` of
+    /// the lane whose message is `lane`, for the words at `wanted` alone (sorted offsets into the piece): those are
+    /// the coset's, the others are left part way.
+    ///
+    /// The piece's input is its row of the coset's first `log_pieces` layers' map ([`Self::piece_map`]) against the
+    /// message's pieces, as [`Self::encode_lane_major_piece`]'s, so a piece is held, not the coset. A layer then
+    /// computes only the halves of its blocks that hold a wanted word, each with the butterfly's own product, so the
+    /// wanted words are the same values for a fraction of the work once there are fewer of them than the blocks of a
+    /// layer.
+    pub(crate) fn encode_lane_piece_rows(
         &self,
-        lane: &mut [F64],
+        lane: &[F64],
         log_inv_rate: usize,
         coset: usize,
+        log_pieces: usize,
+        piece: usize,
         wanted: &[usize],
-    ) {
+    ) -> Vec<F64> {
         assert!(lane.len().is_power_of_two() && coset < 1 << log_inv_rate, "a coset of a lane's codeword");
-        assert!(wanted.is_sorted() && wanted.last().is_none_or(|&w| w < lane.len()), "offsets into the coset");
-        self.transform_rows(lane, log_inv_rate, coset, wanted);
+        assert!(lane.len() >> log_pieces > 0 && piece < 1 << log_pieces, "a piece of the coset");
+        let piece_rows = lane.len() >> log_pieces;
+        assert!(wanted.is_sorted() && wanted.last().is_none_or(|&w| w < piece_rows), "offsets into the piece");
+        let map = self.piece_map(log_inv_rate, coset, log_pieces, piece);
+        let mut data: Vec<F64> = (0..piece_rows)
+            .map(|r| map.iter().enumerate().map(|(k, &c)| c * lane[k * piece_rows + r]).sum())
+            .collect();
+        self.transform_rows(&mut data, log_inv_rate + log_pieces, coset << log_pieces | piece, wanted);
+        data
     }
 
     /// Layers `layer..` over block `index` of `layer`, one lane, for the words at `wanted` (sorted offsets into the
@@ -704,10 +718,17 @@ mod tests {
                 let mut scattered: Vec<usize> = (0..25).map(|_| rng.next_u64() as usize % rows).collect();
                 scattered.sort_unstable();
                 for wanted in [runs, scattered, vec![], (0..rows).collect(), vec![rows - 1], vec![0]] {
-                    let mut lane = msg.clone();
-                    ntt.encode_lane_coset_rows_in_place(&mut lane, rate, coset, &wanted);
-                    for &w in &wanted {
-                        assert_eq!(lane[w], whole[w], "word {w}, coset {coset}, log_rows={log_rows}, rate={rate}");
+                    // The whole coset as one piece, and in pieces, each for the wanted words it holds.
+                    for log_pieces in 0..=log_rows.min(3) {
+                        let piece_rows = rows >> log_pieces;
+                        for piece in 0..1usize << log_pieces {
+                            let at: Vec<usize> = wanted.iter().filter(|&&w| w / piece_rows == piece).map(|&w| w % piece_rows).collect();
+                            let words = ntt.encode_lane_piece_rows(&msg, rate, coset, log_pieces, piece, &at);
+                            for &w in &at {
+                                let whole = whole[piece * piece_rows + w];
+                                assert_eq!(words[w], whole, "word {w}, piece {piece} of {log_pieces}, coset {coset}, log_rows={log_rows}, rate={rate}");
+                            }
+                        }
                     }
                 }
             }
