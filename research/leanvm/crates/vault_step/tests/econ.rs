@@ -45,7 +45,7 @@ fn inputs(f: &BTreeMap<&'static str, &'static [u8]>) -> StepInputs<'static> {
 fn the_reference_accepts_cores_step_and_derives_cores_values() {
     let f = fields();
     let step = debit_step(&inputs(&f)).expect("Core validated this step");
-    let derived: [(&str, D32); 16] = [
+    let derived: [(&str, D32); 15] = [
         ("root", step.claim.root),
         ("claim_ref", step.claim.claim_ref),
         ("claim_entry_digest", step.claim.entry_digest),
@@ -56,7 +56,6 @@ fn the_reference_accepts_cores_step_and_derives_cores_values() {
         ("authority_position", step.manifest.authority_position),
         ("successor_addr", step.successor.addr),
         ("operation_digest", step.successor.operation_digest),
-        ("cleared_operation_digest", step.successor.cleared_operation_digest),
         ("c_dsm_plus", step.successor.c_dsm_plus),
         ("operation_id", step.witness.operation_id),
         ("substrate_sign_digest", step.successor.sign_digest),
@@ -203,10 +202,6 @@ fn the_second_step_follows_the_first() {
         ("next_claim_ref", second.claim.claim_ref),
         ("next_manifest_addr", second.manifest.addr),
         ("next_operation_digest", second.successor.operation_digest),
-        (
-            "next_cleared_operation_digest",
-            second.successor.cleared_operation_digest,
-        ),
         ("next_substrate_sign_digest", second.successor.sign_digest),
     ] {
         assert_eq!(value[..], *f[name], "{name}");

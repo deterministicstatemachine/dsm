@@ -30,15 +30,12 @@ EF_TAG_SIGN = EF_TAG_SIGN_PLACEHOLDER
 EF_TAG_DEBIT = EF_TAG_DEBIT_PLACEHOLDER
 EF_TAG_FAUCET = EF_TAG_FAUCET_PLACEHOLDER
 # Research build: a credit's statement's tag (32 bytes and its zero byte), a credit's successor fact's and the source
-# fact's kind keys; the native token's policy commit, two cells: the one asset the step program credits (its
-# ES_COMMIT), which a credit's carry names as the asset of the payee's own operation.
+# fact's kind keys. The asset a credit's carry names for the payee's own operation is its statement's policy commit.
 EF_TAG_CREDIT = EF_TAG_CREDIT_PLACEHOLDER
 FX_KCSUCC0 = FX_KCSUCC0_PLACEHOLDER
 FX_KCSUCC1 = FX_KCSUCC1_PLACEHOLDER
 FX_KSRC0 = FX_KSRC0_PLACEHOLDER
 FX_KSRC1 = FX_KSRC1_PLACEHOLDER
-FX_ERA0 = FX_ERA0_PLACEHOLDER
-FX_ERA1 = FX_ERA1_PLACEHOLDER
 FX_KSUCC0 = FX_KSUCC0_PLACEHOLDER
 FX_KSUCC1 = FX_KSUCC1_PLACEHOLDER
 # Facts (crates/vault_step/src/facts.rs): the empty list's digest, two cells; a 64-byte message hashed alone
@@ -275,7 +272,7 @@ def ef_carry(step, sd0, sd1, carry):
     sgm = HeapBuf(320)
     om = HeapBuf(544)
     fab = HeapBuf(28)
-    fub = HeapBuf(16)
+    fub = HeapBuf(24)
     fm = HeapBuf(465)
     frb = HeapBuf(20)
     oh = HeapBuf(2)
@@ -368,8 +365,9 @@ def ef_carry(step, sd0, sd1, carry):
     # ---- what stays owed, as a list of facts.
     # The step's owed statement, opened: Core's fields, the hinted ones bound by the hash equal to the step's cell.
     # ov: C, the substrate signing digest, the successor's address, the authority evidence's address, the witness's
-    # address (two cells each); then a transfer's cleared digest, recipient device and genesis, or a faucet claim's
-    # release address. Cells 12-15 are read by the transfer arm alone (a faucet claim's prover writes zeros there).
+    # address (two cells each); then a debit's token (its policy commit), recipient device and genesis (a burn's
+    # zero), a credit's token, or a faucet claim's release address. Cells 12-15 are read by the debit arm alone (the
+    # other arms' prover writes zeros there).
     # The kind is the statement's tag's.
     hint_witness(ov[0:16], "ef_owed")
     assert ov[GEN ** 8] == step[GEN ** 18]
@@ -508,7 +506,10 @@ def ef_carry(step, sd0, sd1, carry):
             fo_put_bytes(crm, 521, pq, 8)
             amt = hint_witness("ef_amount")
             fo_put_bytes(crm, 529, amt, 8)
-            cs0, cs1 = fo_hash(crm, 537)
+            # The token: the payer's debit statement's (ov cells 10-11, the payer's carried policy commit, which the
+            # payee's own transfer carries: es_credit).
+            fo_put32(crm, 537, ov[GEN ** 10], ov[GEN ** 11])
+            cs0, cs1 = fo_hash(crm, 569)
             assert cs0 == step[GEN ** 32]
             assert cs1 == step[GEN ** 33]
             # F_src: the payer's carry at its debit, owing nothing, on this network, for the payer's genesis, device
@@ -528,8 +529,9 @@ def ef_carry(step, sd0, sd1, carry):
             # F_succ of a credit: the evidence at the successor address carries C over its embedded parent and the
             # step's operation digest, and that operation, the payee's own, is what Core holds a credit's to
             # (semantic_write_set's Transfer arm, verify_credit_source's asset and amount): a transfer to this
-            # register's device (the step's cells 6-7), of the step program's one token, of the credit's amount (the
-            # statement's, opened above: the balance's delta and the payer's terms' amount in es_credit). The
+            # register's device (the step's cells 6-7), of the credit's token (the statement's policy commit) and of
+            # its amount (the statement's, opened above: the balance's delta and the payer's terms' amount in
+            # es_credit). The
             # embedded parent is the evidence's own, as the successor leaf reads it: no check outside the acceptance
             # bundle reads it, so it is hinted here and not compared with anything.
             bp = StackBuf(2)
@@ -550,8 +552,8 @@ def ef_carry(step, sd0, sd1, carry):
             fcs[GEN ** 15] = ov[GEN ** 3]
             fcs[GEN ** 16] = step[GEN ** 6]
             fcs[GEN ** 17] = step[GEN ** 7]
-            fcs[GEN ** 18] = FX_ERA0
-            fcs[GEN ** 19] = FX_ERA1
+            fcs[GEN ** 18] = ov[GEN ** 10]
+            fcs[GEN ** 19] = ov[GEN ** 11]
             fcs[GEN ** 20] = amt
             for k in unroll(21, 24):
                 fcs[GEN ** k] = 0
@@ -591,15 +593,17 @@ def ef_carry(step, sd0, sd1, carry):
             fo_put32(om, 488, ov[GEN ** 14], ov[GEN ** 15])
             amt = hint_witness("ef_amount")
             fo_put_bytes(om, 520, amt, 8)
-            # The statement's last byte: whether the transfer carries the authority policy's tail (es_debit).
-            pol = hint_witness("ef_policy")
-            assert pol * pol == pol
-            om[GEN ** 528] = pol
+            # The statement's last byte: the debit's kind (es_debit): 0 a transfer, 1 one declaring OnlineChecked,
+            # 2 a burn.
+            okd = hint_witness("ef_opkind")
+            assert okd * (okd + 1) * (okd + 2) == 0
+            om[GEN ** 528] = okd
             st0, st1 = fo_hash(om, 529)
             assert st0 == step[GEN ** 32]
             assert st1 == step[GEN ** 33]
-            # F_succ: the evidence at the successor address carries C, the step's operation digest and its cleared
-            # digest.
+            # F_succ (facts::successor, v2): the evidence at the successor address carries C and the step's
+            # operation digest, and that operation is the debit the statement holds: to its device and genesis, of
+            # its token, of its amount, of its kind.
             fub[1] = FX_KSUCC0
             fub[GEN] = FX_KSUCC1
             fub[GEN ** 2] = ov[GEN ** 4]
@@ -608,13 +612,21 @@ def ef_carry(step, sd0, sd1, carry):
             fub[GEN ** 5] = ov[GEN]
             fub[GEN ** 6] = step[GEN ** 16]
             fub[GEN ** 7] = step[GEN ** 17]
-            fub[GEN ** 8] = ov[GEN ** 10]
-            fub[GEN ** 9] = ov[GEN ** 11]
             for k in unroll(0, 4):
-                fub[GEN ** (10 + k)] = ky[k]
-            fub[GEN ** 14] = ov[GEN ** 2]
-            fub[GEN ** 15] = ov[GEN ** 3]
-            f5 = ef_chunk(fub, 0, GEN ** 4, 64, 10)
+                fub[GEN ** (8 + k)] = ky[k]
+            fub[GEN ** 12] = ov[GEN ** 2]
+            fub[GEN ** 13] = ov[GEN ** 3]
+            fub[GEN ** 14] = ov[GEN ** 12]
+            fub[GEN ** 15] = ov[GEN ** 13]
+            fub[GEN ** 16] = ov[GEN ** 14]
+            fub[GEN ** 17] = ov[GEN ** 15]
+            fub[GEN ** 18] = ov[GEN ** 10]
+            fub[GEN ** 19] = ov[GEN ** 11]
+            fub[GEN ** 20] = amt
+            fub[GEN ** 21] = okd
+            for k in unroll(22, 24):
+                fub[GEN ** k] = 0
+            f5 = ef_chunk(fub, 0, GEN ** 6, 32, 10)
             # A transfer's own fact: F_succ (its leaf verified the device's signature).
             if inh == 1:
                 assert fa[0] == step[GEN ** 20]
@@ -632,8 +644,8 @@ def ef_carry(step, sd0, sd1, carry):
 
     # ---- the carry: the step's statement, its own digest as the proof, the claim it is registered as. It names no
     # storage evidence: which claim DSM accepted is read by the endpoint, not proven here. Cells 20-21 hold the step's
-    # terms, the owed statement this merge opened above (a transfer's cleared digest, recipient and amount among
-    # them), so that a payee's credit opens them from the payer's carry and never re-hashes the payer's operation.
+    # terms, the owed statement this merge opened above (a debit's token, recipient, amount and kind among them), so
+    # that a payee's credit opens them from the payer's carry and never re-hashes the payer's operation.
     carry[1] = 3
     for i in unroll(1, 20):
         carry[GEN ** i] = step[GEN ** i]

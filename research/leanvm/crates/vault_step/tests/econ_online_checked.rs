@@ -44,7 +44,7 @@ fn the_reference_takes_the_tail_as_core_does() {
     let (step, _, _) = online_step();
     let s = &step.successor;
     assert_eq!(s.authority_policy, Some(([0x51; 32], [0x52; 32])), "the policy Core's test declares");
-    assert_eq!(&s.cleared_operation_digest[..], f["cleared_operation_digest"], "Core's cleared digest");
+    assert_eq!(s.kind, vault_step::facts::KIND_ONLINE_CHECKED, "a transfer declaring OnlineChecked");
     assert_eq!(&s.operation_digest[..], f["operation_digest"], "Core's operation digest");
     assert_eq!(&s.sign_digest[..], f["substrate_sign_digest"], "what the device signs");
 }
@@ -63,31 +63,19 @@ fn an_online_checked_transfer_step_proves() {
     verify(&p, &public, &proof).expect("verifies");
 }
 
+/// The step states the debit's kind in its statement's last byte (1: the transfer declares OnlineChecked, which
+/// Core's credit refuses). The tail's bytes, the authority policy's ids among them, are in the operation digest the
+/// statement and the successor fact name.
 #[test]
-fn the_tail_is_in_the_stated_cleared_digest() {
+fn the_stated_kind_is_online_checked() {
     let p = econ_program();
     let (step, q, r) = online_step();
     let (honest, public) = econ_hints(&step, q, &r);
-    // Told no policy (its two ids not given), the statement Core's: refused.
-    let mut absent = honest.clone();
-    for (name, entries) in absent.iter_mut() {
-        if name == "es_pol" {
-            entries[0] = vec![F128::from(0u128)];
-        }
-        if name == "es_value" {
-            entries.truncate(entries.len() - 2);
-        }
+    for (k, what) in [(0u128, "told a plain transfer"), (2, "told a burn"), (3, "told no debit's kind")] {
+        let mut w = honest.clone();
+        common::stream(&mut w, "es_opkind")[0] = vec![F128::from(k)];
+        common::refused(&p, what, &w, public);
     }
-    common::refused(&p, "the tail told absent", &absent, public);
-    // Another policy id: refused.
-    let mut other = honest.clone();
-    for (name, entries) in other.iter_mut() {
-        if name == "es_value" {
-            let n = entries.len();
-            entries[n - 2][0] = entries[n - 2][0] + F128::from(1u128);
-        }
-    }
-    common::refused(&p, "another policy id", &other, public);
 }
 
 #[test]

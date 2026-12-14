@@ -179,13 +179,20 @@ const FIRST_PROGRAM_IV: &str = "7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa
 /// accepts a step at any position after the state before it, where the history's fixed tree had 32 levels and refused
 /// a position at or past 2^32; the tree now has 32 levels while every position is below 2^32 (every root below 2^32
 /// as it was) and 64 from 2^32 on, widened by the append at 2^32 (`history::height`): every earlier proof of the
-/// second program is unverifiable under it.
+/// second program is unverifiable under it. Changed again by token moves of every token Core moves (Core's
+/// `semantic_write_set` Transfer and Burn arms and `moved_token_policy`): the debit statement (v2) names the token
+/// (its policy commit) and the debit's kind (a transfer, one declaring OnlineChecked, a burn) where v1 named the
+/// cleared operation digest of the native token alone; the credit statement names the token; the debit's successor
+/// fact (v2) states the debit's recipient, token, amount and kind; the successor segment parses the carried policy
+/// as Core's `parse_token_policy` does (UTF-8 texts, distinct signer keys, the allowlist) in the proofs holding its
+/// bytes, hashes it to the operation's commit and requires a transfer's token transferable, a burn's burnable, and
+/// reads a burn (tag 5, its message UTF-8): every earlier proof of the second program is unverifiable under it.
 #[test]
 fn the_economic_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V2), SECOND_PROGRAM_IV);
 }
 
-const SECOND_PROGRAM_IV: &str = "87df5292c79ebe210a7378917b30bd8a0898f9201830e9c8017d483954604bc1";
+const SECOND_PROGRAM_IV: &str = "4b78e77f03b8a77b07a11acc6696c357222e273dbc731cb3ea12911d6818e3c7";
 
 /// Beta's vault program as the vault engine (`leanvm-b3`, main) computes its IV, measured on main's build.
 const BETA_VAULT_ENGINE_FIRST_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";
@@ -2805,10 +2812,11 @@ fn successor_segments_bind_to_the_run_before_them_and_to_nothing_else() {
     let as_debit = work(std::slice::from_ref(&c1), EconomicWork::SuccessorSegment(&c_seg(2, false, Some(0)))).expect("the same run ended as a debit's");
     assert_ne!(st(&as_debit).genesis, credit_fact);
     let summary = stream::read(c_evidence).expect("the reference reads it");
-    let stream::Operation::Transfer { cleared_digest, .. } = summary.operation else { panic!("a transfer") };
+    let stream::Operation::Transfer { to_device, to_genesis, amount, policy_commit, .. } = summary.operation else { panic!("a transfer") };
+    let as_a_debit = vault_step::facts::Debit { to_device, to_genesis, policy_commit, amount, kind: vault_step::facts::KIND_TRANSFER };
     assert_eq!(
         st(&as_debit).genesis,
-        vault_step::facts::successor(&summary.addr, &summary.c_dsm_plus, &summary.operation_digest, &cleared_digest, &c_key, &c_signed),
+        vault_step::facts::successor(&summary.addr, &summary.c_dsm_plus, &summary.operation_digest, &c_key, &c_signed, &as_a_debit),
         "a fact names its form: a debit's fact of a credit's evidence is no credit's fact"
     );
     // A faucet claim's evidence in two segments: the run ends at the faucet successor's fact.
@@ -3294,17 +3302,17 @@ fn a_credit_of_a_transfer_carrying_an_authority_policy_is_refused() {
     let s2 = k2.k.0.economic.expect("K_2");
     let with_policy = vault_step::econ_program::debit_statement(&debit, 1, &at2.root_prev);
     let owed_by_a_credit = vault_step::econ_program::credit_terms(&debit, 1, &at2.root_prev);
-    assert_eq!(s2.anchors, with_policy, "K_2's terms: the debit's statement with the policy byte 1");
+    assert_eq!(s2.anchors, with_policy, "K_2's terms: the debit's statement with the kind byte 1 (OnlineChecked)");
     assert_ne!(with_policy, owed_by_a_credit, "the terms any credit recomputes differ");
-    // The merge told the byte 0.
+    // The merge told the kind 0.
     let owed = vault_step::econ_final_program::Owed::of(&debit);
-    assert!(owed.policy);
+    assert_eq!(owed.kind, vault_step::facts::KIND_ONLINE_CHECKED);
     let step = k2.step.clone();
     let history = hist.siblings(2);
     let claim = at2.claim.to_vec();
     e_forged(
-        "ef_carry: the debit merge of an OnlineChecked transfer told the policy byte 0",
-        |h: &mut Hints| h.entry_mut("ef_policy", 0)[0] = F128::from(0u128),
+        "ef_carry: the debit merge of an OnlineChecked transfer told the kind 0",
+        |h: &mut Hints| h.entry_mut("ef_opkind", 0)[0] = F128::from(0u128),
         move || e_work(std::slice::from_ref(&step), EconomicWork::Merge(&EconomicMerge { claim, owed, history })),
     );
     // K_2 as a source: the fact it gives is the policy terms', never the one a credit owes.
@@ -3391,14 +3399,12 @@ fn e_first_payment() -> EFirstPayment {
 }
 
 /// Research build (review T1): the strongest policy forge. The OnlineChecked transfer at 2 (its operation carries
-/// the 74-byte tail) proven as if it carried none: the step told `es_pol = 0` (its cleared digest then the one of the
-/// operation without the tail, its statement's policy byte 0, the statement the node states consistent with both),
-/// the merge told `ef_policy = 0` with that cleared digest. Both prove: they read the transfer's fields, not its
-/// bytes. The carry then owes the successor fact naming that cleared digest, and the successor leaf over the
-/// evidence's bytes states the fact naming the cleared digest over the operation with its tail (`succ_seg.py`
-/// `ss_opend`, the policy branch: the operation ends 74 bytes after the signature field, both digests flushed at
-/// that end). So the discharge refuses (the exact-list check), no carry of the transfer owing nothing exists, and a
-/// credit of it has no source: the facts node refuses the undischarged carry (`fx_source_fact`).
+/// the 74-byte tail) proven as if it carried none: the step told `es_opkind = 0` (its statement's kind byte 0, the
+/// statement the node states consistent with it), the merge told `ef_opkind = 0`. Both prove: they read the
+/// transfer's fields, not its bytes. The carry then owes the successor fact of kind 0, and the successor leaf over the
+/// evidence's bytes states the fact of kind 1 (`succ_seg.py` `ss_opend`, the tail's branch, and `ss_end`). So the
+/// discharge refuses (the exact-list check), no carry of the transfer owing nothing exists, and a credit of it has no
+/// source: the facts node refuses the undischarged carry (`fx_source_fact`).
 #[test]
 fn a_debit_proven_as_carrying_no_policy_is_never_discharged() {
     StableProver::init();
@@ -3406,21 +3412,20 @@ fn a_debit_proven_as_carrying_no_policy_is_never_discharged() {
     let honest = vault_step::econ::debit_step(&at2).expect("Core's OnlineChecked transfer");
     let s = &honest.successor;
     assert!(s.authority_policy.is_some(), "the transfer carries the tail");
-    let without_tail = vault_step::econ::cleared_transfer_digest(&s.to_device, &s.to_genesis, s.amount, s.locked, &s.terms_commitment, None);
-    assert_ne!(without_tail, s.cleared_operation_digest);
-    // What the forging prover gives: the transfer with no policy and the cleared digest without the tail. The node
-    // writes the hints of such a transfer (es_pol 0, no policy ids) and states that statement.
+    assert_eq!(s.kind, vault_step::facts::KIND_ONLINE_CHECKED);
+    // What the forging prover gives: the transfer with no policy, of kind 0. The node writes the hints of such a
+    // transfer (es_opkind 0) and states that statement.
     let mut forged = honest.clone();
     forged.successor.authority_policy = None;
-    forged.successor.cleared_operation_digest = without_tail;
+    forged.successor.kind = vault_step::facts::KIND_TRANSFER;
     let es = EconomicStep { step: EconomicStepKind::Debit(forged.clone()), position_prev: 1, root_prev: at2.root_prev };
-    let step = e_made("the OnlineChecked step told es_pol = 0", e_step(std::slice::from_ref(&k1), &es));
+    let step = e_made("the OnlineChecked step told es_opkind = 0", e_step(std::slice::from_ref(&k1), &es));
     let terms0 = vault_step::econ_program::debit_statement(&forged, 1, &at2.root_prev);
-    assert_eq!(step.0.economic.expect("a step").owed, terms0, "the step states the terms with the policy byte 0");
+    assert_eq!(step.0.economic.expect("a step").owed, terms0, "the step states the terms with the kind byte 0");
     let owed = vault_step::econ_final_program::Owed::of(&forged);
-    assert!(!owed.policy);
+    assert_eq!(owed.kind, vault_step::facts::KIND_TRANSFER);
     let merge = e_made(
-        "its merge told ef_policy = 0",
+        "its merge told ef_opkind = 0",
         e_work(std::slice::from_ref(&step), EconomicWork::Merge(&EconomicMerge { claim: at2.claim.to_vec(), owed, history: hist.siblings(2) })),
     );
     let s2 = &honest.owed[3];
@@ -3431,12 +3436,19 @@ fn a_debit_proven_as_carrying_no_policy_is_never_discharged() {
     let stated = vault_step::econ_final_program::successor_fact_unchecked(at2.successor, &s2.key, &s2.message);
     assert_eq!(leaf.0.economic.expect("a list").network, vault_step::facts::list(&[stated]), "the leaf states the fact of the bytes");
     let m = merge.0.economic.expect("the carry");
-    let owed_fact = vault_step::facts::successor(&s.addr, &s.c_dsm_plus, &s.operation_digest, &without_tail, &s2.key, &s.sign_digest);
-    let tail_fact = vault_step::facts::successor(&s.addr, &s.c_dsm_plus, &s.operation_digest, &s.cleared_operation_digest, &s2.key, &s.sign_digest);
-    assert_eq!(stated, tail_fact, "the leaf's cleared digest covers the tail");
-    assert_eq!(m.owed, vault_step::facts::list(&[owed_fact]), "the forged carry owes the fact naming the digest without the tail");
+    let debit_of = |kind: u8| vault_step::facts::Debit {
+        to_device: s.to_device,
+        to_genesis: s.to_genesis,
+        policy_commit: s.policy_commit,
+        amount: s.amount,
+        kind,
+    };
+    let owed_fact = vault_step::facts::successor(&s.addr, &s.c_dsm_plus, &s.operation_digest, &s2.key, &s.sign_digest, &debit_of(vault_step::facts::KIND_TRANSFER));
+    let tail_fact = vault_step::facts::successor(&s.addr, &s.c_dsm_plus, &s.operation_digest, &s2.key, &s.sign_digest, &debit_of(vault_step::facts::KIND_ONLINE_CHECKED));
+    assert_eq!(stated, tail_fact, "the leaf's fact is of kind OnlineChecked: the bytes carry the tail");
+    assert_eq!(m.owed, vault_step::facts::list(&[owed_fact]), "the forged carry owes the fact of kind 0");
     e_refused(
-        "ef_discharge: the forged carry against the successor leaf (its cleared digest covers the tail)",
+        "ef_discharge: the forged carry against the successor leaf (its fact is of kind OnlineChecked)",
         e_work(&[merge.clone(), leaf], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })),
     );
     e_refused(

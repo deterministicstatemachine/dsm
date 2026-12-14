@@ -3,13 +3,14 @@
 //!
 //! The statement is what the program proves of a payer's transfer step, from the step's facts as the reference
 //! (`econ::debit_step_unsigned`) derives them:
-//! `H("DSM/economic-debit-statement/v1", genesis ‖ device ‖ u64_be(position) ‖ root_prev ‖ root ‖ manifest_addr ‖
-//! operation_digest ‖ cleared_operation_digest ‖ C_dsm+ ‖ substrate_sign_digest ‖ successor_addr ‖
-//! authority_position ‖ authority_addr ‖ witness_addr ‖ to_device ‖ to_genesis ‖ u64_be(amount) ‖ u8(policy))`, the
-//! last byte 1 when the transfer carries the `OnlineChecked` authority policy's tail: a credit recomputes its payer's
-//! statement with that byte 0, so it never names a debit Core's credit refuses (`PeerDebitIsNotAnOnlineTransfer`).
+//! `H("DSM/economic-debit-statement/v2", genesis ‖ device ‖ u64_be(position) ‖ root_prev ‖ root ‖ manifest_addr ‖
+//! operation_digest ‖ policy_commit ‖ C_dsm+ ‖ substrate_sign_digest ‖ successor_addr ‖ authority_position ‖
+//! authority_addr ‖ witness_addr ‖ to_device ‖ to_genesis ‖ u64_be(amount) ‖ u8(kind))`: the token debited, and the
+//! operation's kind (`facts::KIND_*`: 0 a transfer, 1 one carrying the `OnlineChecked` authority policy's tail, 2 a
+//! burn, whose recipient is zero). A credit recomputes its payer's statement with its own token and the kind 0, so it
+//! never names a debit of another token, nor one Core's credit refuses (`PeerDebitIsNotAnOnlineTransfer`).
 
-use crate::econ::{FaucetStep, 
+use crate::econ::{FaucetStep,
     CLASS_MUTATION, CLASS_WITNESS, DebitStep, ERA_POLICY, TAG_ACTIVATION, TAG_ADMISSION_MANIFEST, TAG_BALANCE_KEY,
     TAG_LEAF_STATE, TAG_OPERATION_DIGEST, TAG_OPERATION_ID, TAG_SUBSTRATE_SIGN, TAG_TRANSITION_WITNESS,
 };
@@ -20,7 +21,8 @@ use primitives::field::F128;
 use std::collections::BTreeMap;
 
 pub const ECON_SOURCE: &str = include_str!("../../../guests/econ_step.py");
-pub const TAG_DEBIT_STATEMENT: &[u8] = b"DSM/economic-debit-statement/v1";
+/// v2 names the token (its policy commit) where v1 named the cleared operation digest, and the operation's kind.
+pub const TAG_DEBIT_STATEMENT: &[u8] = b"DSM/economic-debit-statement/v2";
 /// Research build: what the program states of a faucet claim.
 pub const TAG_FAUCET_STATEMENT: &[u8] = b"DSM/economic-faucet-statement/v1";
 /// Research build: what the program states of a credit of a peer's debit.
@@ -86,7 +88,6 @@ pub fn econ_placeholders() -> BTreeMap<String, String> {
         ("ES_TAG_STATEMENT_PLACEHOLDER", byte_list(TAG_DEBIT_STATEMENT)),
         ("ES_TAG_ACTIVATION_PLACEHOLDER", byte_list(TAG_ACTIVATION)),
         ("ES_EMPTY_ROOT_PLACEHOLDER", byte_list(&crate::econ::empty_root())),
-        ("ES_POLICY_PLACEHOLDER", byte_list(&ERA_POLICY)),
         ("ES_TAG_OPID_PLACEHOLDER", byte_list(TAG_OPERATION_ID)),
         (
             "ES_XINV_PLACEHOLDER",
@@ -157,7 +158,7 @@ pub fn econ_program() -> Program {
 
 /// What the program states of a step, from the state before it.
 pub fn debit_statement(step: &DebitStep<'_>, position_prev: u64, root_prev: &D32) -> D32 {
-    terms(step, position_prev, root_prev, step.successor.authority_policy.is_some())
+    terms(step, position_prev, root_prev, step.successor.kind)
 }
 
 /// The payer's terms a credit owes: its debit's statement with "no authority policy" fixed in its last byte, as the
@@ -165,10 +166,10 @@ pub fn debit_statement(step: &DebitStep<'_>, position_prev: u64, root_prev: &D32
 /// (`provenance.rs` 956-972); a payer carry of such a transfer states its terms with the byte 1, so no credit's owed
 /// source fact is ever the one that carry gives.
 pub fn credit_terms(step: &DebitStep<'_>, position_prev: u64, root_prev: &D32) -> D32 {
-    terms(step, position_prev, root_prev, false)
+    terms(step, position_prev, root_prev, crate::facts::KIND_TRANSFER)
 }
 
-fn terms(step: &DebitStep<'_>, position_prev: u64, root_prev: &D32, policy: bool) -> D32 {
+fn terms(step: &DebitStep<'_>, position_prev: u64, root_prev: &D32, kind: u8) -> D32 {
     let s = &step.successor;
     let m = &step.manifest;
     let position = (position_prev + 1).to_be_bytes();
@@ -183,7 +184,7 @@ fn terms(step: &DebitStep<'_>, position_prev: u64, root_prev: &D32, policy: bool
             &step.witness.root,
             &m.addr,
             &s.operation_digest,
-            &s.cleared_operation_digest,
+            &s.policy_commit,
             &s.c_dsm_plus,
             &s.sign_digest,
             &m.successor_addr,
@@ -193,7 +194,7 @@ fn terms(step: &DebitStep<'_>, position_prev: u64, root_prev: &D32, policy: bool
             &s.to_device,
             &s.to_genesis,
             &amount,
-            &[u8::from(policy)],
+            &[kind],
         ],
     )
 }
@@ -217,7 +218,7 @@ pub fn econ_hints(step: &DebitStep<'_>, position_prev: u64, root_prev: &D32) -> 
         &s.c_dsm_plus,
         &s.to_device,
         &s.to_genesis,
-        &s.terms_commitment,
+        &s.policy_commit,
         &m.authority_position,
         &m.authority_addr,
         &m.successor_addr,
@@ -227,18 +228,14 @@ pub fn econ_hints(step: &DebitStep<'_>, position_prev: u64, root_prev: &D32) -> 
     ] {
         put("es_value", cells(value).to_vec());
     }
-    for v in [position_prev, s.amount, s.locked, w.after] {
+    for v in [position_prev, s.amount, w.after] {
         put("es_digits", digits_u128(u128::from(v), 16));
     }
     let bit = |b: bool| F128::from(u128::from(b));
     put("es_gone", vec![bit(w.after == 0)]);
     put("es_side", vec![bit(s.to_device[..16] != step.claim.device[..16])]);
     put("es_act", vec![bit(position_prev == 0)]);
-    put("es_pol", vec![bit(s.authority_policy.is_some())]);
-    if let Some((id, anchors)) = &s.authority_policy {
-        put("es_value", cells(id).to_vec());
-        put("es_value", cells(anchors).to_vec());
-    }
+    put("es_opkind", vec![F128::from(u128::from(s.kind))]);
     put("es_path", w.siblings.iter().flat_map(cells).collect());
     let witness = streams.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
     (witness, cells(&debit_statement(step, position_prev, root_prev)))
@@ -341,7 +338,8 @@ pub fn credit_sign_digest(c: &CreditInputs<'_>) -> D32 {
 
 /// Research build: what the program states of a credit: the common fields, the payer's terms (its debit's statement,
 /// which a credit names only with no authority policy on the payer's transfer), the payer's genesis, device and
-/// position (little-endian: its cell is the payer carry's position cell) and the amount.
+/// position (little-endian: its cell is the payer carry's position cell), the amount, and the token credited (the
+/// payer's debit's, which the terms name too, and the balance's asset here).
 pub fn credit_statement(c: &CreditInputs<'_>) -> D32 {
     let (m, w) = (&c.manifest, &c.witness);
     h(
@@ -365,6 +363,7 @@ pub fn credit_statement(c: &CreditInputs<'_>) -> D32 {
             &w.source.peer_devid,
             &w.source.peer_position.to_le_bytes(),
             &c.amount.to_be_bytes(),
+            &c.payer.successor.policy_commit,
         ],
     )
 }
@@ -402,7 +401,7 @@ pub fn credit_hints(c: &CreditInputs<'_>) -> (Witness, [F128; 2]) {
         &p.witness.root,
         &p.manifest.addr,
         &p.successor.operation_digest,
-        &p.successor.cleared_operation_digest,
+        &p.successor.policy_commit,
         &p.successor.c_dsm_plus,
         &p.successor.sign_digest,
         &p.manifest.successor_addr,
@@ -440,7 +439,7 @@ pub fn credit_hints(c: &CreditInputs<'_>) -> (Witness, [F128; 2]) {
     put("es_def_b", flags(balance_siblings));
     let source_id = crate::econ::peer_debit_source_id(src);
     let kc = crate::econ::consumed_source_key(&c.genesis, &c.device, &source_id);
-    let kb = crate::econ::balance_key(&c.genesis, &c.device, &h(crate::econ::TAG_POLICY, &[&crate::econ::ERA_POLICY]));
+    let kb = crate::econ::balance_key(&c.genesis, &c.device, &p.successor.policy_commit);
     let (first, second) = if consumed == 0 { (kc, kb) } else { (kb, kc) };
     put("es_meet", meet(&first, &second));
     let witness = streams.into_iter().map(|(k, v)| (k.to_string(), v)).collect();

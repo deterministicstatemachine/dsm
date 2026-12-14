@@ -264,19 +264,13 @@ fn debit_row(f: &Fields, variant: &str) -> [String; 4] {
 }
 
 /// Where the successor leaf (`guests/succ_seg.py`) refuses evidence Core accepts of an operation it has no fact
-/// for, from the evidence's own bytes: an operation whose tag is neither a transfer's nor a faucet claim's has no
-/// arm (`ss_optag` holds the tag to the arm the prover names, and there are those two); a transfer of a token whose
-/// policy commit is not the native token's fails the leaf's one native-token assertion (`ss_native_only`, called
-/// where the carried policy has been hashed to its commit).
+/// for, from the evidence's own bytes: an operation whose tag is not a transfer's, a burn's or a faucet claim's has
+/// no arm (`ss_optag` holds the tag to the arm the prover names, and there are those three).
 fn successor_refusal_site(evidence: &[u8]) -> &'static str {
     let fields = proto(evidence);
     let operation = fields.iter().find(|(n, _)| *n == 4).map(|(_, v)| *v).expect("the operation");
     match operation.first() {
-        Some(&econ::OP_TRANSFER) => {
-            assert_ne!(operation[OP_COMMIT], efp::native_policy_commit(), "a token other than the native one");
-            "ss_native_only: the policy commit is not the native token's"
-        }
-        Some(&econ::OP_FAUCET_CLAIM) => panic!("a faucet claim has an arm"),
+        Some(&econ::OP_TRANSFER) | Some(&econ::OP_BURN) | Some(&econ::OP_FAUCET_CLAIM) => panic!("an operation with an arm"),
         _ => "ss_optag: no arm reads this operation's tag",
     }
 }
@@ -789,56 +783,56 @@ fn core_accepts_guest_proves_a_release_with_another_entry() {
 // ── Shapes 9 and 1 ──────────────────────────────────────────────────────────
 
 /// SHAPE 9 and SHAPE 1. Core accepts a token's creation, which credits the whole supply from the token's genesis
-/// release, and then a transfer of that token. Both stay refused, and no longer for want of a layout: the node
-/// writes the read of each, and the program refuses it.
+/// release, and then a transfer of that token.
 ///
 /// - `create`: no step kind takes a creation (the step reference refuses it) and no facts kind opens one. The
-///   successor read has two arms for an operation's tag, a transfer's and a faucet claim's, and holds the tag to
-///   the arm (`ss_optag`): no proof, in segments or as the SDK proves it (the leaf refuses a whole read of it, being
-///   past one proof's budget). The stream reference has no read of it either.
-/// - `send`: the stream reference reads it and has its fact, as Core accepts it. The step reference refuses a
-///   token other than the native one, and the leaf refuses it at its one native-token assertion
-///   (`ss_native_only`): the carried policy hashes to its commit, and the commit is not the native token's.
+///   successor read has three arms for an operation's tag, a transfer's, a burn's and a faucet claim's, and holds the
+///   tag to the arm (`ss_optag`): no proof, in segments or as the SDK proves it (the leaf refuses a whole read of it,
+///   being past one proof's budget). The stream reference has no read of it either.
+/// - `send`: the stream reference reads it and has its fact, as Core accepts it; the step reference accepts it; the
+///   leaf parses the carried policy as Core's `parse_token_policy` does, hashes it to the operation's commit, finds
+///   the token transferable, and proves the fact, whole, in segments and as the SDK proves it.
 #[test]
-fn core_accepts_guest_refuses_a_token_creation_credit_and_a_transfer_of_that_token() {
+fn core_accepts_a_token_creation_and_a_transfer_of_it_the_guest_proves_the_transfer() {
     let f = fields(TOKEN);
-    let row = |variant: &str| {
-        let [name, reference, fact, guest] = debit_row(&f, variant);
-        let site = successor_refusal_site(step(&f, variant).inputs.successor);
+    // The creation, read in segments: no proof, in the segment that holds the operation's tag, the first of three.
+    let s = step(&f, "create");
+    let i = &s.inputs;
+    let signed = signed_in(i.successor, &i.genesis, &i.device, &s.key);
+    let chained = chain("create", i.successor, &thirds(i.successor), s.key, signed, false);
+    let refused = Err("no proof: create segment 0 of 3".to_string());
+    assert_eq!(chained.lists(), [refused.clone(), refused], "create: read in segments");
+    let sdk = aggregation::successor::prove::<StableProver>(i.successor, s.key, signed, aggregation::successor::Of::Debit);
+    assert!(sdk.is_err(), "create: as the SDK proves it");
+    // The transfer of the created token: its fact, in segments and as the SDK proves it.
+    let s = step(&f, "send");
+    let i = &s.inputs;
+    let signed = signed_in(i.successor, &i.genesis, &i.device, &s.key);
+    let fact_of = stream::successor_fact(i.successor, &i.genesis, &i.device, &s.key).expect("the reference's fact");
+    let list = Ok(vault_step::facts::list(&[fact_of]));
+    let chained = chain("send", i.successor, &thirds(i.successor), s.key, signed, false);
+    assert_eq!(chained.lists(), [list.clone(), list], "send: read in segments");
+    let sdk = aggregation::successor::prove::<StableProver>(i.successor, s.key, signed, aggregation::successor::Of::Debit);
+    assert!(sdk.is_ok(), "send: as the SDK proves it");
+    let create = {
+        let [name, reference, fact, guest] = debit_row(&f, "create");
+        let site = successor_refusal_site(step(&f, "create").inputs.successor);
         [name, reference, fact, guest, site.to_string()]
     };
-    // Read in segments, the same refusals, in the segment that holds the operation's tag and its policy commit: the
-    // first of three.
-    for variant in ["create", "send"] {
-        let s = step(&f, variant);
-        let i = &s.inputs;
-        let signed = signed_in(i.successor, &i.genesis, &i.device, &s.key);
-        let chained = chain(variant, i.successor, &thirds(i.successor), s.key, signed, false);
-        let refused = Err(format!("no proof: {variant} segment 0 of 3"));
-        assert_eq!(chained.lists(), [refused.clone(), refused], "{variant}: read in segments");
-        // As the SDK proves it, in the planner's segments: no proof either.
-        let sdk = aggregation::successor::prove::<StableProver>(i.successor, s.key, signed, aggregation::successor::Of::Debit);
-        assert!(sdk.is_err(), "{variant}: as the SDK proves it");
-    }
+    let [name, reference, fact, guest] = debit_row(&f, "send");
     assert_eq!(
-        ["create", "send"].map(row).to_vec(),
+        vec![create, [name, reference, fact, guest, String::new()]],
         rows(&[
             [
                 "create",
                 "refuses: a pure debit is exactly one balance mutation",
                 "no fact",
-                // The creation's evidence (its policy run hashed by five digests) is past one proof's budget, so the
-                // leaf refuses to read it whole before proving; read in segments it has no proof (above).
+                // The creation's evidence is past one proof's budget, so the leaf refuses to read it whole before
+                // proving; read in segments it has no proof (above).
                 NO_WHOLE_READ,
                 "ss_optag: no arm reads this operation's tag",
             ],
-            [
-                "send",
-                "refuses: a token other than the native one has no reference here",
-                "a fact",
-                "no proof",
-                "ss_native_only: the policy commit is not the native token's",
-            ],
+            ["send", "accepts", "a fact", "proves the fact", ""],
         ])
     );
 }
@@ -969,7 +963,13 @@ fn no_mutated_evidence_core_refuses_has_a_proof_of_a_fact_at_its_address() {
         let debit = leaf_stating(&EconomicFacts { successor: evidence.clone(), ..leaf_of() });
         let credit = leaf_stating(&EconomicFacts { credit_successor: evidence, ..leaf_of() });
         if debit.is_err() && credit.is_err() {
-            assert_eq!((debit, credit), (Err("no proof".into()), Err("no proof".into())), "{}", v.name);
+            // No proof made, or none written: evidence whose bytes, read as the program reads them, weigh past one
+            // proof's budget is not read whole (it is read in segments, where it has no proof either: the chain
+            // tests).
+            for r in [&debit, &credit] {
+                let why = r.as_ref().expect_err("no proof");
+                assert!(why == "no proof" || why == NO_WHOLE_READ, "{}: {why}", v.name);
+            }
             continue;
         }
         // A proof was made: of the evidence the leaf read, which ends before the refused evidence does.
@@ -1293,7 +1293,7 @@ fn core_accepts_and_the_guest_proves_a_credit_whose_own_successor_carries_the_on
 /// SHAPE 10. Core accepts a credit whose own operation is not the payer's: the same recipient device, token and
 /// amount, other terms and another recipient genesis, signed by the payee. The guest proves the credit's step and
 /// merge, and on the credit successor leaf the fact the carry owes, which names what Core holds of the payee's own
-/// operation (its recipient device, its asset, its amount) and not the payer's cleared digest.
+/// operation (its recipient device, its asset, its amount) and not the payer's operation digest.
 #[test]
 fn core_accepts_and_the_guest_proves_a_credit_whose_own_operation_is_not_the_payers() {
     // The two operations differ where Core holds the payee's to nothing, and agree where it holds it.
@@ -1302,14 +1302,14 @@ fn core_accepts_and_the_guest_proves_a_credit_whose_own_operation_is_not_the_pay
     let payer = econ::debit_step_unsigned(&a).expect("the payer's debit");
     let b = payee(&f);
     let own = operation_of(b.evidence);
-    let cleared = vault_step::reference::h(econ::TAG_OPERATION_DIGEST, &[&own[..OP_SIGNATURE_AT], &[0; 4]]);
-    assert_ne!(cleared, payer.successor.cleared_operation_digest, "not the payer's operation");
+    let theirs = operation_of(a.successor);
+    assert_ne!(vault_step::reference::h(econ::TAG_OPERATION_DIGEST, &[own]), payer.successor.operation_digest, "not the payer's operation");
     assert_eq!(own[OP_DEVICE], payer.successor.to_device);
     assert_eq!(own[OP_DEVICE], b.device);
     assert_eq!(own[OP_VALUE], payer.successor.amount.to_le_bytes());
     assert_eq!(own[OP_COMMIT], payer.successor.policy_commit);
     assert_ne!(own[OP_GENESIS], payer.successor.to_genesis);
-    assert_ne!(own[OP_TERMS], payer.successor.terms_commitment);
+    assert_ne!(own[OP_TERMS], theirs[OP_TERMS]);
     assert_eq!(credit_row(CREDIT_OTHER), CREDIT_PROVEN.map(String::from));
 }
 
@@ -1322,7 +1322,6 @@ const OP_GENESIS: std::ops::Range<usize> = 41..73;
 const OP_VALUE: std::ops::Range<usize> = 77..85;
 const OP_COMMIT: std::ops::Range<usize> = 97..129;
 const OP_TERMS: std::ops::Range<usize> = 133..165;
-const OP_SIGNATURE_AT: usize = 209;
 const EVIDENCE_OP_AT: usize = 106;
 const EVIDENCE_C_AT: usize = 50_211;
 

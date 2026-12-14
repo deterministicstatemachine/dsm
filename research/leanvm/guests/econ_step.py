@@ -5,17 +5,17 @@
 # This program states the part of a step that needs none of its long byte strings: the operation's write set, the
 # balance leaf under both roots, and the commitments that tie them to the step's manifest. From the device, the
 # state before, the transfer's fields and the digests of the step's other objects, it proves:
-# - the cleared operation (the transfer's bytes with its own signature empty) and its digest;
-# - the amount is not zero, the recipient is another device, the token is the native one;
+# - the amount is not zero, the recipient is another device;
 # - the balance before is the balance after plus the amount, and a balance of zero is no leaf;
 # - the balance leaf before folds to the root before, and the leaf after, over the same siblings, to the root;
 # - the manifest's address over the authority position and the three evidence addresses;
 # - the digest the device's key signs for its successor.
 # - the transition witness's bytes, hashed to the address the step names.
 # What it takes as given, and names in its statement for another proof to hold: the relationship commitment C and
-# the operation digest, which the successor evidence's own proof computes from the one copy of its bytes (with the
-# cleared digest this program computes, the binding to the transfer's fields), the address of the successor evidence,
-# and the authority position and the address of its evidence.
+# the operation digest, which the successor evidence's own proof computes from the one copy of its bytes; the
+# operation's recipient, token (its policy commit, the balance's asset here), amount and kind, which that proof's fact
+# names as the operation carries them (the token's policy parsed and letting it move or burn there); the address of
+# the successor evidence, and the authority position and the address of its evidence.
 #
 # It is compiled with vault_step.py's value, integer and hashing routines (crates/vault_step/src/econ_program.rs).
 from snark_lib import *
@@ -37,13 +37,11 @@ ES_W_MID = ES_W_MID_PLACEHOLDER
 ES_XINV = ES_XINV_PLACEHOLDER
 # The economic register's activation root, the empty tree's, as a byte list.
 ES_EMPTY_ROOT = ES_EMPTY_ROOT_PLACEHOLDER
-# The native token's policy and its commitment, as byte lists.
-ES_POLICY = ES_POLICY_PLACEHOLDER
+# The native token's commitment, as a byte list: the asset of a faucet claim.
 ES_COMMIT = ES_COMMIT_PLACEHOLDER
 # Core's envelopes: a balance leaf (0x001F v1) and an admission manifest (0x001C v1).
 ES_ENV_BALANCE = [0, 31, 0, 1]
 ES_ENV_MANIFEST = [0, 28, 0, 1]
-ES_OP_TRANSFER = 39
 # A faucet claim (research build): its statement's tag; what follows the witness's four digests up to the balance
 # after (one mutation, its envelope, from absent, to present); the reserve-release source's envelope; the network's
 # reserve id; the payout as eight big-endian bytes.
@@ -349,7 +347,7 @@ def es_debit(out):
     cp0, cp1, cpp, cpd = es_value(nib)  # the relationship commitment C
     td0, td1, tdp, tdd = es_value(nib)  # the recipient's device
     tg0, tg1, tgp, tgd = es_value(nib)  # the recipient's genesis
-    tm0, tm1, tmp, tmd = es_value(nib)  # the transfer's terms commitment
+    pc0, pc1, pcp, pcd = es_value(nib)  # the token: the operation's policy commit, the balance's asset
     ap0, ap1, app, apd = es_value(nib)  # the authority position
     aa0, aa1, aap, aad = es_value(nib)  # the authority evidence's address
     sa0, sa1, sap, sad = es_value(nib)  # the successor evidence's address
@@ -358,7 +356,6 @@ def es_debit(out):
     od0, od1, odp, odd = es_value(nib)  # the operation digest, owed: the successor evidence's proof computes it
     position = es_digits(16)  # the position before
     amount = es_digits(16)
-    locked = es_digits(16)
     after = es_digits(16)
     gone = hint_witness("es_gone")  # the balance is spent whole and its leaf removed
     assert gone * gone == gone
@@ -366,8 +363,10 @@ def es_debit(out):
     assert side * side == side
     act = hint_witness("es_act")  # the first step, from the activation root at position 0
     assert act * act == act
-    pol = hint_witness("es_pol")  # the transfer declares the OnlineChecked authority policy (its 74-byte tail)
-    assert pol * pol == pol
+    # The operation's kind (facts.rs, KIND_*): 0 a transfer, 1 a transfer declaring the OnlineChecked authority
+    # policy (its 74-byte tail), 2 a burn (no recipient: its statement's recipient is zero).
+    kind = hint_witness("es_opkind")
+    assert kind * (kind + 1) * (kind + 2) == 0
     if act == 1:
         assert gval(position, 16) == 1
         for i in unroll(0, 32):
@@ -390,56 +389,6 @@ def es_debit(out):
     position2 = HeapBuf(16)
     add_digits(position, 16, one, 1, position2, 16, 1)
 
-    # ---- the cleared operation: Operation::Transfer's bytes with an empty signature, then the authority policy's
-    # tail when it declares one (AuthorityPolicy::append_canonical: tag 1, mode OnlineChecked 0, the policy id and the
-    # anchor set id, each 32 bytes after its length); an OfflineBearerRequired transfer has no write set ----
-    om = HeapBuf(648)
-    for i in unroll(0, len(ES_TAG_OP_DIGEST)):
-        om[GEN ** (2 * i)] = const(ES_TAG_OP_DIGEST[i] % 16)
-        om[GEN ** (2 * i + 1)] = const(ES_TAG_OP_DIGEST[i] // 16)
-    om[GEN ** 72] = 0
-    om[GEN ** 73] = 0
-    om[GEN ** 74] = const(ES_OP_TRANSFER % 16)
-    om[GEN ** 75] = const(ES_OP_TRANSFER // 16)
-    es_put_le32(om, 38, 32)
-    put_value(om, 42, tdp)
-    es_put_le32(om, 74, 32)
-    put_value(om, 78, tgp)
-    es_put_le32(om, 110, 16)
-    es_put_u64_le(om, 114, amount, nib)
-    es_put_u64_le(om, 122, locked, nib)
-    es_put_le32(om, 130, 32)
-    for i in unroll(0, 32):
-        om[GEN ** (268 + 2 * i)] = const(ES_COMMIT[i] % 16)
-        om[GEN ** (269 + 2 * i)] = const(ES_COMMIT[i] // 16)
-    es_put_le32(om, 166, 32)
-    put_value(om, 170, tmp)
-    es_put_le32(om, 202, 40)
-    for i in unroll(0, 40):
-        om[GEN ** (412 + 2 * i)] = const(ES_POLICY[i] % 16)
-        om[GEN ** (413 + 2 * i)] = const(ES_POLICY[i] // 16)
-    es_put_le32(om, 246, 0)
-    cleared = StackBuf(2)
-    if pol == 1:
-        pi0, pi1, pip, pid = es_value(nib)  # the policy id
-        pa0, pa1, pap, pad = es_value(nib)  # the anchor set id
-        om[GEN ** 500] = 1
-        om[GEN ** 501] = 0
-        om[GEN ** 502] = 0
-        om[GEN ** 503] = 0
-        es_put_le32(om, 252, 32)
-        put_value(om, 256, pip)
-        es_put_le32(om, 288, 32)
-        put_value(om, 292, pap)
-        ct = es_hash(om, 324)
-        cleared[0] = ct[0]
-        cleared[1] = ct[1]
-    else:
-        cn = es_hash(om, 250)
-        cleared[0] = cn[0]
-        cleared[1] = cn[1]
-    clp, cld = value_nibbles(cleared[0], cleared[1], nib)
-
     # ---- the balance leaf: its key, and its value before and after ----
     km = HeapBuf(248)
     for i in unroll(0, len(ES_TAG_BALANCE_KEY)):
@@ -449,9 +398,7 @@ def es_debit(out):
     km[GEN ** 55] = 0
     put_value(km, 28, gp)
     put_value(km, 60, dvp)
-    for i in unroll(0, 32):
-        km[GEN ** (184 + 2 * i)] = const(ES_COMMIT[i] % 16)
-        km[GEN ** (185 + 2 * i)] = const(ES_COMMIT[i] // 16)
+    put_value(km, 92, pcp)
     key = es_hash(km, 124)
     kp, kd = value_nibbles(key[0], key[1], nib)
     lm = HeapBuf(142)
@@ -470,11 +417,8 @@ def es_debit(out):
         lm[GEN ** (55 + 2 * i)] = const(ES_ENV_BALANCE[i] // 16)
         lm2[GEN ** (54 + 2 * i)] = const(ES_ENV_BALANCE[i] % 16)
         lm2[GEN ** (55 + 2 * i)] = const(ES_ENV_BALANCE[i] // 16)
-    for i in unroll(0, 32):
-        lm[GEN ** (62 + 2 * i)] = const(ES_COMMIT[i] % 16)
-        lm[GEN ** (63 + 2 * i)] = const(ES_COMMIT[i] // 16)
-        lm2[GEN ** (62 + 2 * i)] = const(ES_COMMIT[i] % 16)
-        lm2[GEN ** (63 + 2 * i)] = const(ES_COMMIT[i] // 16)
+    put_value(lm, 31, pcp)
+    put_value(lm2, 31, pcp)
     put_u64_be(lm, 63, before, nib)
     put_u64_be(lm2, 63, after, nib)
     value_pre = es_hash(lm, 71)
@@ -527,7 +471,7 @@ def es_debit(out):
     oid = es_hash(im, 129)
     oip, oidd = value_nibbles(oid[0], oid[1], nib)
     # Its first bytes: the tag, the envelope, the roots before and after, the operation id and digest, one balance
-    # mutation from the native token's balance before; then the balance after unless the leaf is removed.
+    # mutation from the token's balance before; then the balance after unless the leaf is removed.
     wm = HeapBuf(544)
     for i in unroll(0, 34):
         wm[GEN ** (2 * i)] = const(ES_TAG_WITNESS[i] % 16)
@@ -547,9 +491,7 @@ def es_debit(out):
     for i in unroll(0, 4):
         wm[GEN ** (352 + 2 * i)] = const(ES_ENV_BALANCE[i] % 16)
         wm[GEN ** (353 + 2 * i)] = const(ES_ENV_BALANCE[i] // 16)
-    for i in unroll(0, 32):
-        wm[GEN ** (360 + 2 * i)] = const(ES_COMMIT[i] % 16)
-        wm[GEN ** (361 + 2 * i)] = const(ES_COMMIT[i] // 16)
+    put_value(wm, 180, pcp)
     put_u64_be(wm, 212, before, nib)
     wh = HeapBuf(2)
     if gone == 1:
@@ -564,9 +506,7 @@ def es_debit(out):
         for i in unroll(0, 4):
             wm[GEN ** (442 + 2 * i)] = const(ES_ENV_BALANCE[i] % 16)
             wm[GEN ** (443 + 2 * i)] = const(ES_ENV_BALANCE[i] // 16)
-        for i in unroll(0, 32):
-            wm[GEN ** (450 + 2 * i)] = const(ES_COMMIT[i] % 16)
-            wm[GEN ** (451 + 2 * i)] = const(ES_COMMIT[i] // 16)
+        put_value(wm, 225, pcp)
         put_u64_be(wm, 257, after, nib)
         for i in unroll(530, 544):
             wm[GEN ** i] = 0
@@ -611,9 +551,10 @@ def es_debit(out):
     signed = es_hash(sm, 159)
     sgp, sgd = value_nibbles(signed[0], signed[1], nib)
 
-    # ---- the statement: its last byte says whether the transfer carries the authority policy's tail (`pol`), so a
-    # payee's credit, which recomputes this statement with that byte 0, can never name a debit that carries it (Core
-    # refuses such a credit: provenance.rs 956-972, `authority_policy: None`, else PeerDebitIsNotAnOnlineTransfer) ----
+    # ---- the statement: the token in place of v1's cleared digest, and in its last byte the operation's kind, so a
+    # payee's credit, which recomputes this statement with that byte 0, can never name a debit that carries the
+    # authority policy's tail (Core refuses such a credit: provenance.rs 956-972, `authority_policy: None`, else
+    # PeerDebitIsNotAnOnlineTransfer) nor a burn ----
     st = HeapBuf(1058)
     for i in unroll(0, len(ES_TAG_STATEMENT)):
         st[GEN ** (2 * i)] = const(ES_TAG_STATEMENT[i] % 16)
@@ -627,7 +568,7 @@ def es_debit(out):
     put_value(st, 136, rnp)
     put_value(st, 168, mfp)
     put_value(st, 200, odp)
-    put_value(st, 232, clp)
+    put_value(st, 232, pcp)
     put_value(st, 264, cpp)
     put_value(st, 296, sgp)
     put_value(st, 328, sap)
@@ -637,7 +578,7 @@ def es_debit(out):
     put_value(st, 456, tdp)
     put_value(st, 488, tgp)
     put_u64_be(st, 520, amount, nib)
-    st[GEN ** 1056] = pol
+    st[GEN ** 1056] = kind
     st[GEN ** 1057] = 0
     statement = es_hash(st, 529)
 
@@ -703,12 +644,21 @@ def es_faucet_tail(wt, s: Const, generation, rap, nib):
     return
 
 
+def es_native():
+    # The native token's commit as a value's nibbles (put_value's form).
+    c = HeapBuf(64)
+    for i in unroll(0, 32):
+        c[GEN ** (2 * i)] = const(ES_COMMIT[i] % 16)
+        c[GEN ** (2 * i + 1)] = const(ES_COMMIT[i] // 16)
+    return c
+
+
 def es_faucet_wit(present: Const, rpp, rnp, oip, odp, before, after, path, generation, rap, nib):
     # The faucet witness's address: its prefix, one mutation (the balance from absent, or from present: 44 bytes
     # more), its siblings, its one credit source.
     wm = HeapBuf(2 * (171 + 94 + 16))
     es_wprefix(wm, rpp, rnp, oip, odp, 1)
-    es_hdr_balance(wm, 171, present, before, after, nib)
+    es_hdr_balance(wm, 171, present, before, after, es_native(), nib)
     for i in unroll(221 + 44 * present, 16 * ((221 + 44 * present + 15) // 16)):
         es_nib(wm, i, 0)
     wt = HeapBuf(224)
@@ -1087,9 +1037,9 @@ def es_hdr_consumed(m, at: Const, up, oip):
     return
 
 
-def es_hdr_balance(m, at: Const, present: Const, before, after, nib):
+def es_hdr_balance(m, at: Const, present: Const, before, after, pcp, nib):
     # A balance mutation's bytes before its siblings: its envelope; the balance before when present (94 bytes in
-    # all), else absent (50); the balance after.
+    # all), else absent (50); the balance after. pcp is the asset's commit (a value's nibbles).
     for i in unroll(0, 4):
         es_nib(m, at + i, const(ES_ENV_MUTATION[i]))
     if const(present == 1):
@@ -1097,9 +1047,8 @@ def es_hdr_balance(m, at: Const, present: Const, before, after, nib):
         for i in unroll(0, 4):
             es_nib(m, at + 5 + i, const(ES_ENV_BALANCE[i]))
             es_nib(m, at + 50 + i, const(ES_ENV_BALANCE[i]))
-        for i in unroll(0, 32):
-            es_nib(m, at + 9 + i, const(ES_COMMIT[i]))
-            es_nib(m, at + 54 + i, const(ES_COMMIT[i]))
+        put_value(m, at + 9, pcp)
+        put_value(m, at + 54, pcp)
         put_u64_be(m, at + 41, before, nib)
         es_nib(m, at + 49, 1)
         put_u64_be(m, at + 86, after, nib)
@@ -1108,8 +1057,7 @@ def es_hdr_balance(m, at: Const, present: Const, before, after, nib):
         es_nib(m, at + 5, 1)
         for i in unroll(0, 4):
             es_nib(m, at + 6 + i, const(ES_ENV_BALANCE[i]))
-        for i in unroll(0, 32):
-            es_nib(m, at + 10 + i, const(ES_COMMIT[i]))
+        put_value(m, at + 10, pcp)
         put_u64_be(m, at + 42, after, nib)
     return
 
@@ -1245,7 +1193,7 @@ def es_credit_wit(tab, pm, ab: Const, mm, mb: Const, tm, pa_, pb_, ea, eb):
     return w
 
 
-def es_credit_shape(tab, cfirst: Const, present: Const, rpp, rnp, oip, odp, up, before, after, pgp, pdp, qa, accp, pc, pb, ec, eb, nib):
+def es_credit_shape(tab, cfirst: Const, present: Const, rpp, rnp, oip, odp, up, before, after, pgp, pdp, qa, accp, pc, pb, ec, eb, pcp, nib):
     # The witness's address for one shape: which mutation is first (Core's key order) and whether the balance was
     # present before.
     pm = HeapBuf(2 * (171 + 94))
@@ -1254,11 +1202,11 @@ def es_credit_shape(tab, cfirst: Const, present: Const, rpp, rnp, oip, odp, up, 
     es_wprefix(pm, rpp, rnp, oip, odp, 2)
     if const(cfirst == 1):
         es_hdr_consumed(pm, 171, up, oip)
-        es_hdr_balance(mm, 0, present, before, after, nib)
+        es_hdr_balance(mm, 0, present, before, after, pcp, nib)
         es_tail(tm, 1, pgp, pdp, qa, accp, nib)
         w = es_credit_wit(tab, pm, 245, mm, 50 + 44 * present, tm, pc, pb, ec, eb)
     else:
-        es_hdr_balance(pm, 171, present, before, after, nib)
+        es_hdr_balance(pm, 171, present, before, after, pcp, nib)
         es_hdr_consumed(mm, 0, up, oip)
         es_tail(tm, 0, pgp, pdp, qa, accp, nib)
         w = es_credit_wit(tab, pm, 221 + 44 * present, mm, 74, tm, pb, pc, eb, ec)
@@ -1305,7 +1253,7 @@ def es_credit(out):
     t10, t11, t1p, t1d = es_value(nib)  # the payer's root after
     t20, t21, t2p, t2d = es_value(nib)  # the payer's manifest
     t30, t31, t3p, t3d = es_value(nib)  # the payer's operation digest
-    t40, t41, t4p, t4d = es_value(nib)  # the payer's cleared operation digest
+    pc0, pc1, pcp, pcd = es_value(nib)  # the token: the payer's debit's, the balance's asset
     t50, t51, t5p, t5d = es_value(nib)  # the payer's relationship commitment C
     t60, t61, t6p, t6d = es_value(nib)  # the payer's signing digest
     t70, t71, t7p, t7d = es_value(nib)  # the payer's successor evidence's address
@@ -1351,7 +1299,7 @@ def es_credit(out):
     put_value(st, 136, t1p)
     put_value(st, 168, t2p)
     put_value(st, 200, t3p)
-    put_value(st, 232, t4p)
+    put_value(st, 232, pcp)
     put_value(st, 264, t5p)
     put_value(st, 296, t6p)
     put_value(st, 328, t7p)
@@ -1401,8 +1349,7 @@ def es_credit(out):
     es_nib(km, 27, 0)
     put_value(km, 28, gp)
     put_value(km, 60, dvp)
-    for i in unroll(0, 32):
-        es_nib(km, 92 + i, const(ES_COMMIT[i]))
+    put_value(km, 92, pcp)
     kb = es_hash(km, 124)
     kbp, kbd = value_nibbles(kb[0], kb[1], nib)
 
@@ -1426,9 +1373,8 @@ def es_credit(out):
     for i in unroll(0, 4):
         es_nib(lm, 27 + i, const(ES_ENV_BALANCE[i]))
         es_nib(lm2, 27 + i, const(ES_ENV_BALANCE[i]))
-    for i in unroll(0, 32):
-        es_nib(lm, 31 + i, const(ES_COMMIT[i]))
-        es_nib(lm2, 31 + i, const(ES_COMMIT[i]))
+    put_value(lm, 31, pcp)
+    put_value(lm2, 31, pcp)
     put_u64_be(lm, 63, before, nib)
     put_u64_be(lm2, 63, after, nib)
     vb = es_hash(lm, 71)
@@ -1475,20 +1421,20 @@ def es_credit(out):
     wh = HeapBuf(2)
     if cfirst == 1:
         if present == 1:
-            w0, w1 = es_credit_shape(tab, 1, 1, rpp, rnp, oip, odp, up, before, after, pgp, pdp, qa, acp_, pc, pb, ec, eb, nib)
+            w0, w1 = es_credit_shape(tab, 1, 1, rpp, rnp, oip, odp, up, before, after, pgp, pdp, qa, acp_, pc, pb, ec, eb, pcp, nib)
             wh[1] = w0
             wh[GEN] = w1
         else:
-            w0, w1 = es_credit_shape(tab, 1, 0, rpp, rnp, oip, odp, up, before, after, pgp, pdp, qa, acp_, pc, pb, ec, eb, nib)
+            w0, w1 = es_credit_shape(tab, 1, 0, rpp, rnp, oip, odp, up, before, after, pgp, pdp, qa, acp_, pc, pb, ec, eb, pcp, nib)
             wh[1] = w0
             wh[GEN] = w1
     else:
         if present == 1:
-            w0, w1 = es_credit_shape(tab, 0, 1, rpp, rnp, oip, odp, up, before, after, pgp, pdp, qa, acp_, pc, pb, ec, eb, nib)
+            w0, w1 = es_credit_shape(tab, 0, 1, rpp, rnp, oip, odp, up, before, after, pgp, pdp, qa, acp_, pc, pb, ec, eb, pcp, nib)
             wh[1] = w0
             wh[GEN] = w1
         else:
-            w0, w1 = es_credit_shape(tab, 0, 0, rpp, rnp, oip, odp, up, before, after, pgp, pdp, qa, acp_, pc, pb, ec, eb, nib)
+            w0, w1 = es_credit_shape(tab, 0, 0, rpp, rnp, oip, odp, up, before, after, pgp, pdp, qa, acp_, pc, pb, ec, eb, pcp, nib)
             wh[1] = w0
             wh[GEN] = w1
     assert wh[1] == wa0
@@ -1528,7 +1474,7 @@ def es_credit(out):
 
     # ---- the statement: the common fields, the payer's terms, the payer's genesis, device and position (which the
     # merge names in the source fact, held to the payer's carry), the amount ----
-    cs = HeapBuf(1074)
+    cs = HeapBuf(1138)
     for i in unroll(0, 32):
         es_nib(cs, i, const(ES_TAG_CREDIT[i]))
     es_nib(cs, 32, 0)
@@ -1550,7 +1496,8 @@ def es_credit(out):
     put_value(cs, 489, pdp)
     es_put_u64_le(cs, 521, qa, nib)
     put_u64_be(cs, 529, amount, nib)
-    statement = es_hash(cs, 537)
+    put_value(cs, 537, pcp)
+    statement = es_hash(cs, 569)
 
     # ---- A46's activation commitment ----
     am = HeapBuf(322)

@@ -7,7 +7,9 @@
 //!
 //! The port accepts nothing Core refuses. It refuses more: it covers one shape of each object, and a step outside
 //! them has no reference yet.
-//! - The operation is a `Transfer` to another device, with no authority policy, of the native token (`ERA_POLICY`).
+//! - The operation is a `Transfer` to another device or a `Burn`, of any token whose carried policy Core's
+//!   `moved_token_policy` takes (the policy re-hashes to the commit and parses; a transfer's is transferable, a burn's
+//!   burnable), a transfer with or without an `OnlineChecked` authority policy.
 //! - The witness is one balance mutation and no credit source.
 //! - The authority evidence is one delegation and one device tree transition, the shape of a device that has not
 //!   rotated its tree.
@@ -63,6 +65,8 @@ pub const ROLE_ROOT_PROGRESSION: (u16, u16) = (0x0001, 1);
 pub const MAX_KEY_OR_SIG_BYTES: usize = 65_535;
 /// `Operation::Transfer`'s tag.
 pub const OP_TRANSFER: u8 = 39;
+/// `Operation::Burn`'s tag (`types/operations.rs`).
+pub const OP_BURN: u8 = 5;
 /// `core::token::era_policy::era_policy_bytes`: the native token's `TokenPolicyV3`. Its blob's flags byte is 3, burn
 /// and transferable, so `parse_token_policy` reads it as transferable.
 pub const ERA_POLICY: [u8; 40] = [
@@ -403,29 +407,28 @@ pub fn root_from_path(key: &D32, leaf: D32, siblings: &[D32]) -> D32 {
 
 // ── types/operations.rs, economic/successor_evidence.rs ─────────────────────
 
-/// A transfer the successor evidence carries, and what `verify_dsm_successor_evidence` derives.
+/// A debit the successor evidence carries (a transfer to another device, or a burn), and what
+/// `verify_dsm_successor_evidence` derives.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Successor {
+    /// A transfer's recipient device and genesis; zero for a burn.
     pub to_device: D32,
     pub to_genesis: D32,
+    /// `amount.value()`.
     pub amount: u64,
-    /// The amount's second half, which Core carries and does not read.
-    pub locked: u64,
+    /// The token debited.
     pub policy_commit: D32,
-    pub terms_commitment: D32,
-    /// `dsm_operation_digest` of the operation's bytes as carried, its own signature among them.
+    /// `facts::KIND_*`: a transfer, one declaring `OnlineChecked`, a burn.
+    pub kind: u8,
+    /// `dsm_operation_digest` of the operation's bytes as carried.
     pub operation_digest: D32,
-    /// `dsm_operation_digest` of `with_cleared_signature().to_bytes()`: what a payee compares.
-    pub cleared_operation_digest: D32,
     /// `relationship_chain_tip_v2`.
     pub c_dsm_plus: D32,
     /// `substrate_signing_digest`: what the device's key signs.
     pub sign_digest: D32,
     /// `successor_evidence_addr`.
     pub addr: D32,
-    /// The operation's own signature, which the operation digest hashes.
-    pub operation_signature: Vec<u8>,
-    /// The `OnlineChecked` authority policy the transfer declares, if any: its policy id and anchor set id.
+    /// The `OnlineChecked` authority policy a transfer declares, if any: its policy id and anchor set id.
     pub authority_policy: Option<(D32, D32)>,
 }
 
@@ -459,163 +462,34 @@ pub fn substrate_sign_digest(genesis: &D32, device: &D32, c_dsm_plus: &D32, oper
     h(TAG_SUBSTRATE_SIGN, &[genesis, device, c_dsm_plus, operation_digest])
 }
 
-/// The digest of a transfer of the native token with its signature empty, from its fields: `Operation::to_bytes` of
-/// `Transfer` with the authority policy `policy` (none, or `OnlineChecked`), under the operation digest's tag. The
-/// step program builds the same bytes.
-pub fn cleared_transfer_digest(
-    to_device: &D32,
-    to_genesis: &D32,
-    amount: u64,
-    locked: u64,
-    terms_commitment: &D32,
-    policy: Option<&(D32, D32)>,
-) -> D32 {
-    transfer_digest(to_device, to_genesis, amount, locked, terms_commitment, &[], policy)
-}
-
-/// The digest of that transfer carrying `signature`: the operation digest the step program hashes in one pass.
-pub fn transfer_digest(
-    to_device: &D32,
-    to_genesis: &D32,
-    amount: u64,
-    locked: u64,
-    terms_commitment: &D32,
-    signature: &[u8],
-    policy: Option<&(D32, D32)>,
-) -> D32 {
-    let commit = h(TAG_POLICY, &[&ERA_POLICY]);
-    let mut op = vec![OP_TRANSFER];
-    for field in [
-        &to_device[..],
-        &to_genesis[..],
-        &[amount.to_le_bytes(), locked.to_le_bytes()].concat(),
-        &commit,
-        terms_commitment,
-        &ERA_POLICY,
-        signature,
-    ] {
-        op.extend((field.len() as u32).to_le_bytes());
-        op.extend(field);
-    }
-    op.extend(authority_tail(policy));
-    h(TAG_OPERATION_DIGEST, &[&op])
-}
-
-/// `verify_dsm_successor_evidence` over a transfer, without its signature check: the signature of `sign_digest` is
-/// returned as owed. The transfer is one `verify_operation_write_set` takes as a debit of the native token:
-/// `moved_token_policy` holds, the recipient is 32 bytes, and it carries no authority policy or `OnlineChecked`
-/// (Core's classifier: an online transfer with a debit write set; an `OfflineBearerRequired` one has no economic
-/// write set and is refused).
+/// `verify_dsm_successor_evidence` over a debit, without its signature check: the signature of `sign_digest` is
+/// returned as owed. The read is the stream reference's (`successor_stream::read`: the evidence's decode, the
+/// operation's, `moved_token_policy`'s parse of the carried policy and the flag its arm reads); the operation is
+/// one `verify_operation_write_set` takes as a debit (`successor_stream::debit_of`): a transfer to another device
+/// with no authority policy or `OnlineChecked`, or a burn.
 pub fn successor<'a>(evidence: &'a [u8], genesis: &D32, device: &D32) -> Checked<(Successor, &'a [u8])> {
-    const WHAT: &str = "the successor evidence does not decode";
-    let fields = proto_fields(evidence, &[], WHAT)?;
-    known(&fields, 8, WHAT)?;
-    let rel_key = d32(proto_bytes(&fields, 1, WHAT)?, WHAT)?;
-    let embedded_parent = d32(proto_bytes(&fields, 2, WHAT)?, WHAT)?;
-    let counterparty = d32(proto_bytes(&fields, 3, WHAT)?, WHAT)?;
-    let operation = proto_bytes(&fields, 4, WHAT)?;
-    let entropy = proto_bytes(&fields, 5, WHAT)?;
-    // An optional field is written even when empty, and the commitment tells the two apart.
-    let encapsulated = fields.iter().find(|(n, _)| *n == 6).map(|(_, value)| *value);
-    let c_dsm_plus = d32(proto_bytes(&fields, 7, WHAT)?, WHAT)?;
-    let signature = proto_bytes(&fields, 8, WHAT)?;
-    // Core holds the operation and the entropy to no length; the evidence is a storage object, and that is its one.
-    require(evidence.len() as u64 <= crate::successor_stream::MAX_EVIDENCE_BYTES, WHAT)?;
-
-    let length = |bytes: &[u8]| (bytes.len() as u32).to_le_bytes();
-    let mut tip = blake3::Hasher::new();
-    for part in [TAG_CHAIN_TIP, &[0], &rel_key, &embedded_parent, &counterparty] {
-        tip.update(part);
-    }
-    tip.update(&length(operation)).update(operation);
-    tip.update(&length(entropy)).update(entropy);
-    match encapsulated {
-        Some(enc) => tip.update(&[1]).update(&length(enc)).update(enc),
-        None => tip.update(&[0]),
+    use crate::successor_stream as stream;
+    let summary = stream::read(evidence)?;
+    let d = stream::debit_of(&summary.operation, device)
+        .ok_or(Refused("the operation is no debit of the device: a transfer to it is a credit"))?;
+    let authority_policy = match summary.operation {
+        stream::Operation::Transfer { tail: stream::Tail::OnlineChecked, authority_ids, .. } => Some(authority_ids),
+        _ => None,
     };
-    require(*tip.finalize().as_bytes() == c_dsm_plus, "CommitmentMismatch")?;
-
-    // `Operation::from_bytes`, tag 39, and that the bytes are the operation's own encoding.
-    let mut c = Cursor::new(operation, "the operation does not decode as a transfer");
-    require(c.u8()? == OP_TRANSFER, "the operation is not a transfer")?;
-    let to_device = d32(c.bytes_le()?, "MalformedRecipient")?;
-    let to_genesis = d32(c.bytes_le()?, c.what)?;
-    let amount: [u8; 16] = c.bytes_le()?.try_into().map_err(|_| Refused(c.what))?;
-    let policy_commit = d32(c.bytes_le()?, c.what)?;
-    let terms_commitment = d32(c.bytes_le()?, c.what)?;
-    let token_policy = c.bytes_le()?;
-    let cleared_len = operation.len() - c.bytes.len();
-    // The operation's own signature field: Core reads it as bytes of any length on this path and checks no
-    // signature in it, and so does the proof (guests/succ_seg.py reads the field as a run).
-    let operation_signature = c.bytes_le()?;
-    // `Operation::from_bytes`'s authority-policy tail: none, or tag 1, a mode, two 32-byte ids, and nothing after.
-    let authority_policy = if c.bytes.is_empty() {
-        None
-    } else {
-        require(c.u8()? == AUTHORITY_POLICY_TAG_V1, "unknown authority_policy tag")?;
-        let mode = c.u8()?;
-        require(mode <= 1, "bad authority_policy mode")?;
-        let id = d32(c.bytes_le()?, "authority_policy policy_id must be 32 bytes")?;
-        let anchors = d32(c.bytes_le()?, "authority_policy anchor_set_id must be 32 bytes")?;
-        require(c.bytes.is_empty(), "the operation does not decode as a transfer")?;
-        require(mode == AUTHORITY_MODE_ONLINE_CHECKED, "NoEconomicWriteSet")?;
-        Some((id, anchors))
-    };
-    let tail = authority_tail(authority_policy.as_ref());
-    let half = |b: &[u8]| b.try_into().map(u64::from_le_bytes).map_err(|_| Refused(c.what));
-    let (amount, locked) = (half(&amount[..8])?, half(&amount[8..])?);
-
-    // `moved_token_policy`: the policy carried is the token's, parses, and lets the token move.
-    require(
-        h(TAG_POLICY, &[token_policy]) == policy_commit,
-        "TokenPolicyNotTheToken",
-    )?;
-    require(
-        token_policy == ERA_POLICY,
-        "a token other than the native one has no reference here",
-    )?;
-    require(
-        to_device != *device,
-        "a transfer to the device itself is a credit, with no reference here",
-    )?;
-
-    let operation_digest = h(TAG_OPERATION_DIGEST, &[operation]);
-    let cleared_operation_digest = h(TAG_OPERATION_DIGEST, &[&operation[..cleared_len], &[0; 4], &tail]);
-    require(
-        cleared_operation_digest
-            == cleared_transfer_digest(&to_device, &to_genesis, amount, locked, &terms_commitment, authority_policy.as_ref()),
-        "the operation is not the transfer its fields encode",
-    )?;
-    require(
-        operation_digest
-            == transfer_digest(
-                &to_device,
-                &to_genesis,
-                amount,
-                locked,
-                &terms_commitment,
-                operation_signature,
-                authority_policy.as_ref(),
-            ),
-        "the operation is not the transfer its fields encode",
-    )?;
-    let sign_digest = substrate_sign_digest(genesis, device, &c_dsm_plus, &operation_digest);
+    let sign_digest = substrate_sign_digest(genesis, device, &summary.c_dsm_plus, &summary.operation_digest);
     let successor = Successor {
-        to_device,
-        to_genesis,
-        amount,
-        locked,
-        policy_commit,
-        terms_commitment,
-        operation_digest,
-        cleared_operation_digest,
-        c_dsm_plus,
+        to_device: d.to_device,
+        to_genesis: d.to_genesis,
+        amount: d.amount,
+        policy_commit: d.policy_commit,
+        kind: d.kind,
+        operation_digest: summary.operation_digest,
+        c_dsm_plus: summary.c_dsm_plus,
         sign_digest,
-        addr: h(TAG_SUCCESSOR_EVIDENCE, &[evidence]),
-        operation_signature: operation_signature.to_vec(),
+        addr: summary.addr,
         authority_policy,
     };
-    Ok((successor, signature))
+    Ok((successor, stream::signature(evidence, &summary)))
 }
 
 // ── economic/authority_evidence.rs, core/identity/authority_resolver.rs ─────

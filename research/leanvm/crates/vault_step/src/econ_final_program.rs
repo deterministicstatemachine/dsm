@@ -103,19 +103,20 @@ pub struct Owed {
     pub successor_addr: D32,
     pub authority_addr: D32,
     pub witness_addr: D32,
-    pub cleared: D32,
+    /// The token a debit debits or a credit credits.
+    pub policy_commit: D32,
     pub to_device: D32,
     pub to_genesis: D32,
     pub amount: u64,
-    /// A transfer's: whether it carries the `OnlineChecked` authority policy's tail (its statement's last byte).
-    pub policy: bool,
+    /// A debit's kind (`facts::KIND_*`, its statement's last byte).
+    pub kind: u8,
     pub root_key: [u8; crate::spx::PK_BYTES],
     pub delegated_key: [u8; crate::spx::PK_BYTES],
     pub delegation_sign_digest: D32,
     pub transition_sign_digest: D32,
-    /// Research build: a faucet claim's, in place of a transfer's cleared digest, recipient and amount.
+    /// Research build: a faucet claim's, in place of a debit's token, recipient and amount.
     pub faucet: Option<FaucetOwed>,
-    /// Research build: a peer credit's, in place of a transfer's cleared digest, recipient and amount.
+    /// Research build: a peer credit's, in place of a debit's token, recipient and amount.
     pub credit: Option<CreditOwed>,
 }
 
@@ -159,11 +160,11 @@ impl Owed {
             successor_addr: s.addr,
             authority_addr: step.manifest.authority_addr,
             witness_addr: step.manifest.witness_addr,
-            cleared: [0; 32],
+            policy_commit: [0; 32],
             to_device: [0; 32],
             to_genesis: [0; 32],
             amount: 0,
-            policy: false,
+            kind: 0,
             root_key: a.root_key,
             delegated_key: a.delegated_key,
             delegation_sign_digest: a.delegation_sign_digest,
@@ -190,11 +191,11 @@ impl Owed {
             successor_addr: c.manifest.successor_addr,
             authority_addr: c.manifest.authority_addr,
             witness_addr: c.manifest.witness_addr,
-            cleared: [0; 32],
+            policy_commit: c.payer.successor.policy_commit,
             to_device: [0; 32],
             to_genesis: [0; 32],
             amount: 0,
-            policy: false,
+            kind: 0,
             root_key: a.root_key,
             delegated_key: a.delegated_key,
             delegation_sign_digest: a.delegation_sign_digest,
@@ -218,11 +219,11 @@ impl Owed {
             successor_addr: s.addr,
             authority_addr: step.manifest.authority_addr,
             witness_addr: step.manifest.witness_addr,
-            cleared: s.cleared_operation_digest,
+            policy_commit: s.policy_commit,
             to_device: s.to_device,
             to_genesis: s.to_genesis,
             amount: s.amount,
-            policy: s.authority_policy.is_some(),
+            kind: s.kind,
             root_key: a.root_key,
             delegated_key: a.delegated_key,
             delegation_sign_digest: a.delegation_sign_digest,
@@ -255,8 +256,8 @@ pub fn inherits(step: &Slot, owed: &Owed, claim: &Claim) -> bool {
     digest_at(step, 20) == authority_fact(step, owed, claim)
 }
 
-/// The native token's policy commit (`H(DSM/policy, ERA's policy)`): the one asset the step program debits and
-/// credits (`ES_COMMIT` in `guests/econ_step.py`), and so the asset of every credit a carry is made of.
+/// The native token's policy commit (`H(DSM/policy, ERA's policy)`): the asset of a faucet claim (`ES_COMMIT` in
+/// `guests/econ_step.py`). A debit's and a credit's asset is the operation's own commit.
 pub fn native_policy_commit() -> D32 {
     crate::reference::h(crate::econ::TAG_POLICY, &[&crate::econ::ERA_POLICY])
 }
@@ -275,8 +276,8 @@ pub fn owed_facts(step: &Slot, owed: &Owed, claim: &Claim) -> Vec<D32> {
     if let Some(c) = &owed.credit {
         // A credit's: its successor (with the evidence's own embedded parent), the payer's carry. Of the payee's own
         // operation the successor fact names what Core holds of it: a transfer to the register's own device (the
-        // step's), of the credit's asset (the step program's one token) and the credit's amount (the step's
-        // statement's, the balance's delta and the payer's terms' amount).
+        // step's), of the credit's token (the step's statement's, the payer's terms' and the balance's asset) and
+        // the credit's amount (the step's statement's, the balance's delta and the payer's terms' amount).
         facts.push(fx::credit_successor(
             &owed.successor_addr,
             &owed.c_dsm_plus,
@@ -285,14 +286,27 @@ pub fn owed_facts(step: &Slot, owed: &Owed, claim: &Claim) -> Vec<D32> {
             key,
             &owed.sign_digest,
             &digest_at(step, 6),
-            &native_policy_commit(),
+            &owed.policy_commit,
             c.amount,
         ));
         facts.push(c.source(&digest_at(step, 2)));
         return facts;
     }
     match &owed.faucet {
-        None => facts.push(fx::successor(&owed.successor_addr, &owed.c_dsm_plus, &digest_at(step, 16), &owed.cleared, key, &owed.sign_digest)),
+        None => facts.push(fx::successor(
+            &owed.successor_addr,
+            &owed.c_dsm_plus,
+            &digest_at(step, 16),
+            key,
+            &owed.sign_digest,
+            &fx::Debit {
+                to_device: owed.to_device,
+                to_genesis: owed.to_genesis,
+                policy_commit: owed.policy_commit,
+                amount: owed.amount,
+                kind: owed.kind,
+            },
+        )),
         // A faucet claim's: its successor, then F_res, the release at the address the step names being the reserve's
         // step at the step's generation, releasing to this register at this position for its operation, its
         // claimant the claim's key (proven from the reserve-lineage carry RC_n, `crate::reserve::claim_fact`).
@@ -558,15 +572,17 @@ pub fn successor_fact_unchecked(evidence: &[u8], key: &[u8; crate::spx::PK_BYTES
     let t = successor_tail(evidence).expect("the evidence length the program is written for");
     let ([digest, tip, _], [nd, nt, _]) = successor_messages(evidence);
     let op = &evidence[106..106 + OP_BYTES + t];
-    let cleared = h(TAG_OPERATION_DIGEST, &[&op[..209], &[0; 4], &op[OP_BYTES..]]);
     let unpad = |m: &[u8], n: usize| *blake3::hash(&m[..n]).as_bytes();
+    let v = |o: usize| -> D32 { op[o..o + 32].try_into().expect("32 bytes") };
+    let amount = u64::from_le_bytes(op[77..85].try_into().expect("8 bytes"));
+    let kind = if t == 0 { crate::facts::KIND_TRANSFER } else { crate::facts::KIND_ONLINE_CHECKED };
     crate::facts::successor(
         &h(TAG_SUCCESSOR_EVIDENCE, &[evidence]),
         &unpad(&tip, nt),
         &unpad(&digest, nd),
-        &cleared,
         key,
         signed,
+        &crate::facts::Debit { to_device: v(5), to_genesis: v(41), policy_commit: v(97), amount, kind },
     )
 }
 
@@ -637,7 +653,14 @@ pub fn successor_fact_of(evidence: &[u8], genesis: &D32, device: &D32, key: &[u8
     successor_tail(evidence)?;
     let (s, sig) = crate::econ::successor(evidence, genesis, device).ok()?;
     crate::spx::verifies(key, &s.sign_digest, sig).then_some(())?;
-    Some(crate::facts::successor(&s.addr, &s.c_dsm_plus, &s.operation_digest, &s.cleared_operation_digest, key, &s.sign_digest))
+    let d = crate::facts::Debit {
+        to_device: s.to_device,
+        to_genesis: s.to_genesis,
+        policy_commit: s.policy_commit,
+        amount: s.amount,
+        kind: s.kind,
+    };
+    Some(crate::facts::successor(&s.addr, &s.c_dsm_plus, &s.operation_digest, key, &s.sign_digest, &d))
 }
 
 /// Research build: the ordinary successor evidence of a faucet claim, the one layout the two fact functions below
@@ -1341,7 +1364,6 @@ pub fn placeholders() -> BTreeMap<String, String> {
     let [n0, n1] = cells(&crate::facts::network(crate::facts::NETWORK));
     let [cs0, cs1] = cells(&crate::reference::h(crate::facts::TAG_CREDIT_SUCCESSOR, &[]));
     let [so0, so1] = cells(&crate::reference::h(crate::credit_facts::TAG_SOURCE_FACT, &[]));
-    let [era0, era1] = cells(&native_policy_commit());
     p.insert("EF_TAG_CREDIT_PLACEHOLDER".to_string(), list(tagged(crate::econ_program::TAG_CREDIT_STATEMENT)));
     p.insert("EF_TAG_DEBIT_PLACEHOLDER".to_string(), list(tagged(crate::econ_program::TAG_DEBIT_STATEMENT)));
     p.insert("EF_TAG_FAUCET_PLACEHOLDER".to_string(), list(tagged(crate::econ_program::TAG_FAUCET_STATEMENT)));
@@ -1362,8 +1384,6 @@ pub fn placeholders() -> BTreeMap<String, String> {
         ("FX_KCSUCC1", cs1),
         ("FX_KSRC0", so0),
         ("FX_KSRC1", so1),
-        ("FX_ERA0", era0),
-        ("FX_ERA1", era1),
     ] {
         p.insert(format!("{k}_PLACEHOLDER"), crate::program::literal(v));
     }
@@ -1514,7 +1534,7 @@ pub fn witness(claim: &[u8], step: &Slot, step_digest: &D32, owed: &Owed, siblin
     let common = [&owed.c_dsm_plus, &owed.sign_digest, &owed.successor_addr, &owed.authority_addr, &owed.witness_addr];
     match (&owed.faucet, &owed.credit) {
         (None, Some(c)) => {
-            let rest = [&[0u8; 32], &[0u8; 32], &[0u8; 32]];
+            let rest = [&owed.policy_commit, &[0u8; 32], &[0u8; 32]];
             s.push("ef_owed", common.into_iter().chain(rest).flat_map(cells).collect());
             s.one("ef_kind", F128::from(0u128));
             s.one("ef_credit", F128::from(1u128));
@@ -1524,12 +1544,12 @@ pub fn witness(claim: &[u8], step: &Slot, step_digest: &D32, owed: &Owed, siblin
             s.push("ef_credit_parent", cells(&c.b_parent).to_vec());
         }
         (None, None) => {
-            let rest = [&owed.cleared, &owed.to_device, &owed.to_genesis];
+            let rest = [&owed.policy_commit, &owed.to_device, &owed.to_genesis];
             s.push("ef_owed", common.into_iter().chain(rest).flat_map(cells).collect());
             s.one("ef_kind", F128::from(0u128));
             s.one("ef_credit", F128::from(0u128));
             s.one("ef_amount", part(&owed.amount.to_be_bytes()));
-            s.one("ef_policy", F128::from(u128::from(owed.policy)));
+            s.one("ef_opkind", F128::from(u128::from(owed.kind)));
         }
         (Some(f), _) => {
             let rest = [&f.release_addr, &[0u8; 32], &[0u8; 32]];

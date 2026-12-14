@@ -1027,13 +1027,21 @@ fn zz_successor_region_bytes_under_and_beside_the_sources() {
             let stated = fact;
             let addr = h(vault_step::econ::TAG_SUCCESSOR_EVIDENCE, &[&e]);
             let op = &s.evidence[106..106 + 50_069 + t];
+            let d32 = |b: &[u8]| -> D32 { b.try_into().expect("32 bytes") };
+            let debit = vault_step::facts::Debit {
+                to_device: d32(&op[5..37]),
+                to_genesis: d32(&op[41..73]),
+                policy_commit: d32(&op[97..129]),
+                amount: u64::from_le_bytes(op[77..85].try_into().expect("8 bytes")),
+                kind: if t == 0 { vault_step::facts::KIND_TRANSFER } else { vault_step::facts::KIND_ONLINE_CHECKED },
+            };
             let at_addr = vault_step::facts::successor(
                 &addr,
                 &chain_tip(&s.evidence, t),
                 &h(vault_step::econ::TAG_OPERATION_DIGEST, &[op]),
-                &h(vault_step::econ::TAG_OPERATION_DIGEST, &[&op[..209], &[0; 4], &op[50_069..]]),
                 &s.key,
                 &s.signed,
+                &debit,
             );
             assert_ne!(cells(&at_addr), stated);
             let other = Succ { evidence: e, key: s.key, signed: s.signed };

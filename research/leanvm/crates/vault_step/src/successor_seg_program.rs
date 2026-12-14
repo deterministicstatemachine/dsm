@@ -13,7 +13,7 @@
 
 use crate::bundle_stream::cv_bytes;
 use crate::econ::{
-    OP_FAUCET_CLAIM, OP_TRANSFER, TAG_CHAIN_TIP, TAG_OPERATION_DIGEST, TAG_POLICY, TAG_SUCCESSOR_EVIDENCE,
+    OP_BURN, OP_FAUCET_CLAIM, OP_TRANSFER, TAG_CHAIN_TIP, TAG_OPERATION_DIGEST, TAG_POLICY, TAG_SUCCESSOR_EVIDENCE,
 };
 use crate::program::{cell, cells, gp, literal};
 use crate::reference::{D32, h};
@@ -126,11 +126,12 @@ pub fn program_with(main: &str, slots: usize) -> Program {
 
 // ── the decode ──────────────────────────────────────────────────────────────────────────────────────────────────
 
-/// The tag of a state's digest: the digest's first two cells are `H(tag ‖ 0)`.
-pub const TAG_STATE: &[u8] = b"DSM/economic-proof/successor-stream/state/v1";
+/// The tag of a state's digest: the digest's first two cells are `H(tag ‖ 0)`. v2: the state of the read that
+/// parses the carried policy, with no cleared digest.
+pub const TAG_STATE: &[u8] = b"DSM/economic-proof/successor-stream/state/v2";
 
 /// The cells of a state between two steps (`guests/succ_seg.py`, SS_STW).
-pub const STATE_CELLS: usize = 32;
+pub const STATE_CELLS: usize = 53;
 
 /// The arms of a step, as `guests/succ_seg.py` numbers them.
 pub mod arm {
@@ -138,20 +139,43 @@ pub mod arm {
     pub const FIELD_1: u64 = 0;
     pub const TRANSFER: u64 = 7;
     pub const FAUCET_CLAIM: u64 = 8;
-    pub const TO_DEVICE: u64 = 9;
-    pub const TO_GENESIS: u64 = 10;
-    pub const POLICY_COMMIT: u64 = 11;
-    pub const TERMS: u64 = 12;
-    pub const RESERVE: u64 = 13;
-    pub const POLICY_LEN: u64 = 14;
-    pub const SIG_LEN: u64 = 15;
-    pub const NO_TAIL: u64 = 16;
-    pub const TAIL: u64 = 17;
-    pub const AMOUNT: u64 = 18;
-    pub const GENERATION: u64 = 19;
-    pub const RUN: u64 = 20;
-    pub const COUNT: u64 = 21;
+    pub const BURN: u64 = 9;
+    pub const TO_DEVICE: u64 = 10;
+    pub const TO_GENESIS: u64 = 11;
+    pub const POLICY_COMMIT: u64 = 12;
+    pub const TERMS: u64 = 13;
+    pub const RESERVE: u64 = 14;
+    pub const POLICY_LEN: u64 = 15;
+    pub const SIG_LEN: u64 = 16;
+    pub const TOKEN_ID_LEN: u64 = 17;
+    pub const MESSAGE_LEN: u64 = 18;
+    pub const NO_TAIL: u64 = 19;
+    pub const TAIL: u64 = 20;
+    pub const AMOUNT: u64 = 21;
+    pub const GENERATION: u64 = 22;
+    /// A piece of a run no byte of which the decode reads.
+    pub const RUN: u64 = 23;
+    /// A piece of a text (the UTF-8 automaton reads it), of a signer key (the fingerprint's Horner sum reads it).
+    pub const TEXT: u64 = 24;
+    pub const KEY: u64 = 25;
+    pub const POLICY_HEAD: u64 = 26;
+    pub const POLICY_RULE: u64 = 27;
+    pub const POLICY_KEY: u64 = 28;
+    pub const POLICY_TICKER: u64 = 29;
+    pub const POLICY_ALIAS: u64 = 30;
+    pub const POLICY_DECIMALS: u64 = 31;
+    pub const POLICY_ICON: u64 = 32;
+    pub const POLICY_ALLOW: u64 = 33;
+    pub const COUNT: u64 = 34;
+
+    /// Whether the arm takes a piece of a run (its hint is the piece's bytes).
+    pub fn is_piece(a: u64) -> bool {
+        a == RUN || a == TEXT || a == KEY
+    }
 }
+
+/// The most bytes one piece of a run the parse reads byte by byte may take (`ss_takel`).
+pub const MAX_BYTEWISE_PIECE: u64 = 65_536;
 
 /// What the next step reads, as the program numbers it: [`At`] in its order.
 fn at_code(at: At) -> u8 {
@@ -170,6 +194,16 @@ fn at_code(at: At) -> u8 {
         At::Generation => 11,
         At::Run => 12,
         At::Done => 13,
+        At::TokenIdLen => 14,
+        At::MsgLen => 15,
+        At::PolHead => 16,
+        At::PolRule => 17,
+        At::PolKey => 18,
+        At::PolTicker => 19,
+        At::PolAlias => 20,
+        At::PolDec => 21,
+        At::PolIcon => 22,
+        At::PolAllow => 23,
     }
 }
 
@@ -178,27 +212,68 @@ const AT_OP_TAG: u8 = 1;
 const AT_TO_DEVICE: u8 = 2;
 const AT_AMOUNT: u8 = 4;
 const AT_POLICY_COMMIT: u8 = 5;
+const AT_TERMS: u8 = 6;
 const AT_POLICY_LEN: u8 = 7;
 const AT_SIG_LEN: u8 = 8;
 const AT_OP_END: u8 = 9;
 const AT_RESERVE: u8 = 10;
 const AT_GENERATION: u8 = 11;
 const AT_RUN: u8 = 12;
+const AT_TOKEN_ID_LEN: u8 = 14;
+const AT_MSG_LEN: u8 = 15;
+const AT_P_HEAD: u8 = 16;
+const AT_P_RULE: u8 = 17;
+const AT_P_KEY: u8 = 18;
+const AT_P_TICKER: u8 = 19;
+const AT_P_ALIAS: u8 = 20;
+const AT_P_DEC: u8 = 21;
+const AT_P_ICON: u8 = 22;
+const AT_P_ALLOW: u8 = 23;
 
 const RUN_NONE: u8 = 0;
-const RUN_POLICY: u8 = 1;
 const RUN_OP_SIG: u8 = 2;
 const RUN_ENTROPY: u8 = 3;
 const RUN_ENCAPSULATED: u8 = 4;
+const RUN_TOKEN_ID: u8 = 5;
+const RUN_MESSAGE: u8 = 6;
+const RUN_KEY: u8 = 7;
+const RUN_TICKER: u8 = 8;
+const RUN_ALIAS: u8 = 9;
+const RUN_DESCRIPTION: u8 = 10;
+const RUN_ICON: u8 = 11;
+const RUN_IDS: u8 = 12;
 
 fn run_code(run: Run) -> u8 {
     match run {
         Run::None => RUN_NONE,
-        Run::Policy => RUN_POLICY,
+        Run::Policy => 1,
         Run::OpSig => RUN_OP_SIG,
         Run::Entropy => RUN_ENTROPY,
         Run::Encapsulated => RUN_ENCAPSULATED,
+        Run::TokenId => RUN_TOKEN_ID,
+        Run::Message => RUN_MESSAGE,
+        Run::Key => RUN_KEY,
+        Run::Ticker => RUN_TICKER,
+        Run::Alias => RUN_ALIAS,
+        Run::Description => RUN_DESCRIPTION,
+        Run::Icon => RUN_ICON,
+        Run::Ids => RUN_IDS,
     }
+}
+
+/// A run's bytes are the operation's.
+fn run_in_op(k: u8) -> bool {
+    k == RUN_OP_SIG || (RUN_TOKEN_ID..=RUN_IDS).contains(&k)
+}
+
+/// A run's bytes are the carried policy's.
+fn run_in_policy(k: u8) -> bool {
+    (RUN_KEY..=RUN_IDS).contains(&k)
+}
+
+/// A run the parse reads byte by byte: a text, or a signer key.
+pub fn run_bytewise(k: u8) -> bool {
+    k == RUN_MESSAGE || (RUN_KEY..=RUN_ICON).contains(&k)
 }
 
 /// The state between two steps as the program holds it: the reference's [`State`], less what only the reference's
@@ -216,17 +291,17 @@ pub struct Image {
     pub embedded_parent: D32,
     pub c_dsm_plus: D32,
     pub operation_digest: D32,
-    pub cleared_digest: D32,
     pub to_device: D32,
+    pub to_genesis: D32,
     pub amount: u64,
     pub policy_commit: D32,
     pub online_checked: bool,
     pub reserve_id: D32,
     pub generation: u64,
+    pub parse: crate::successor_stream::Parse,
     pub addr: Hash,
     pub tip: Hash,
     pub od: Hash,
-    pub cleared: Hash,
     pub policy: Hash,
 }
 
@@ -284,35 +359,31 @@ impl Image {
             embedded_parent: s.got.embedded_parent,
             c_dsm_plus: s.got.c_dsm_plus,
             operation_digest: s.got.operation_digest,
-            cleared_digest: s.got.cleared_digest,
             to_device: s.got.to_device,
+            to_genesis: s.got.to_genesis,
             amount: s.got.amount,
             policy_commit: s.got.policy_commit,
             online_checked: s.got.online_checked,
             reserve_id: s.got.reserve_id,
             generation: s.got.generation,
+            parse: s.parse.clone(),
             addr: s.addr.clone(),
             tip: s.tip.clone(),
             od: s.od.clone(),
-            cleared: s.cleared.clone(),
             policy: s.policy.clone(),
         }
     }
 
-    /// Which of the tip, the operation digest, the cleared digest and the policy digest is taking the evidence's
-    /// bytes at the position: the tip from the operation to field 7; the operation digest inside the operation;
-    /// the cleared digest inside a transfer but its signature field; the policy digest inside the carried policy.
-    fn taking(&self) -> [bool; 4] {
+    /// Which of the tip, the operation digest and the policy digest is taking the evidence's bytes at the position:
+    /// the tip from the operation to field 7; the operation digest inside the operation; the policy digest inside the
+    /// carried policy.
+    fn taking(&self) -> [bool; 3] {
+        let run = self.at == AT_RUN;
         let in_op = (AT_OP_TAG..=AT_GENERATION).contains(&self.at)
-            || (self.at == AT_RUN && (self.run_kind == RUN_POLICY || self.run_kind == RUN_OP_SIG));
-        let cleared = self.kind == OP_TRANSFER
-            && ((AT_TO_DEVICE..=AT_OP_END).contains(&self.at) || (self.at == AT_RUN && self.run_kind == RUN_POLICY));
-        [
-            (4..=6).contains(&self.last),
-            in_op,
-            cleared,
-            self.at == AT_RUN && self.run_kind == RUN_POLICY,
-        ]
+            || (AT_TOKEN_ID_LEN..=AT_P_ALLOW).contains(&self.at)
+            || (run && run_in_op(self.run_kind));
+        let in_policy = (AT_P_HEAD..=AT_P_ALLOW).contains(&self.at) || (run && run_in_policy(self.run_kind));
+        [(4..=6).contains(&self.last), in_op, in_policy]
     }
 
     /// The state's cells (`guests/succ_seg.py`, SQ_*), a stream's pointer as zero.
@@ -325,7 +396,7 @@ impl Image {
             c[..8].copy_from_slice(&v.to_be_bytes());
             cell(&c)
         };
-        let [tip, od, cleared, policy] = self.taking();
+        let [tip, od, policy] = self.taking();
         let mut out = vec![
             m(self.p),
             gp(u64::from(self.at)),
@@ -335,9 +406,7 @@ impl Image {
             gp(u64::from(self.run_kind)),
             from(tip),
             from(od),
-            from(cleared),
             from(policy),
-            z,
             z,
             z,
             z,
@@ -346,26 +415,96 @@ impl Image {
         out.extend(cells(&self.embedded_parent));
         out.extend(cells(&self.c_dsm_plus));
         out.extend(cells(&self.operation_digest));
-        out.extend(cells(&self.cleared_digest));
         out.extend(cells(&self.to_device));
+        out.extend(cells(&self.to_genesis));
         out.push(be(self.amount));
         out.extend(cells(&self.policy_commit));
         out.push(F128::new(u64::from(self.online_checked), 0));
         out.extend(cells(&self.reserve_id));
         out.push(be(self.generation));
+        let q = &self.parse;
+        out.extend([
+            m(q.end),
+            gp(u64::from(q.flags)),
+            gp(u64::from(q.keys_left)),
+            gp(256 * u64::from(q.dfa)),
+            gp(q.chars),
+            gp(q.key_len),
+            q.acc,
+        ]);
+        out.extend(q.prints);
         debug_assert_eq!(out.len(), STATE_CELLS);
         out
     }
 
-    /// The five streams' cells: the address's, the tip's, the operation digest's, the cleared digest's, the
-    /// policy digest's.
-    pub fn streams(&self) -> [Vec<F128>; 5] {
-        [&self.addr, &self.tip, &self.od, &self.cleared, &self.policy].map(stream_cells)
+    /// The four streams' cells: the address's, the tip's, the operation digest's, the policy digest's.
+    pub fn streams(&self) -> [Vec<F128>; 4] {
+        [&self.addr, &self.tip, &self.od, &self.policy].map(stream_cells)
     }
 
     /// The state's digest, as `ss_digest` hashes it.
     pub fn digest(&self) -> D32 {
         digest_of(&self.cells(), &self.streams())
+    }
+
+    /// Bytes of the operation at the position into the tip and the operation digest, and into the policy digest
+    /// inside the carried policy; the position after them.
+    fn op_take(&mut self, e: &[u8], n: u64, policy: bool) -> Vec<u8> {
+        let b = span(e, self.p, n);
+        self.tip.absorb(&b);
+        self.od.absorb(&b);
+        if policy {
+            self.policy.absorb(&b);
+        }
+        self.p += n;
+        b
+    }
+
+    /// A run of `n` bytes of kind `k` begins, or, empty, the state after it.
+    fn begin(&mut self, k: u8, n: u64) {
+        if n == 0 {
+            self.run_kind = k;
+            self.end_run();
+        } else {
+            (self.run, self.run_kind, self.at) = (n, k, AT_RUN);
+        }
+    }
+
+    /// What follows the run just ended: as the program's piece arms move.
+    fn end_run(&mut self) {
+        use crate::successor_stream::{challenge, fingerprint};
+        self.at = match self.run_kind {
+            RUN_OP_SIG => AT_OP_END,
+            RUN_TOKEN_ID => AT_POLICY_COMMIT,
+            RUN_MESSAGE => {
+                self.operation_digest = self.od.finalize();
+                AT_EVIDENCE
+            }
+            RUN_KEY => {
+                let f = fingerprint(self.parse.acc, self.parse.key_len, challenge(&self.policy_commit));
+                self.parse.prints.rotate_right(1);
+                self.parse.prints[0] = f;
+                self.parse.keys_left = self.parse.keys_left.wrapping_sub(1);
+                if self.parse.keys_left == 0 { AT_P_TICKER } else { AT_P_KEY }
+            }
+            RUN_TICKER => AT_P_ALIAS,
+            RUN_ALIAS => AT_P_DEC,
+            RUN_DESCRIPTION => AT_P_ICON,
+            RUN_ICON => AT_P_ALLOW,
+            RUN_IDS => {
+                if self.kind == OP_BURN { AT_MSG_LEN } else { AT_SIG_LEN }
+            }
+            _ => AT_EVIDENCE,
+        };
+        self.run = 0;
+        self.run_kind = RUN_NONE;
+    }
+
+    /// A text of `n` bytes of kind `k` begins: the automaton from U0, no character counted.
+    fn text(&mut self, k: u8, n: u64) {
+        self.parse.dfa = crate::successor_stream::utf8::U0;
+        self.parse.chars = 0;
+        self.begin(k, n);
     }
 
     /// The program's next step of the evidence `e` from this state: the arm the bytes name, and the state after it
@@ -380,7 +519,7 @@ impl Image {
         if from >= end {
             return None;
         }
-        let transfer = self.kind == OP_TRANSFER;
+        let burn = self.kind == OP_BURN;
         let mut take = 0;
         let arm = match self.at {
             AT_EVIDENCE => {
@@ -445,136 +584,194 @@ impl Image {
                 u64::from(number) - 1
             }
             AT_OP_TAG => {
-                let tag = span(e, from, 1);
-                self.tip.absorb(&tag);
-                self.od.absorb(&tag);
-                self.p = from + 1;
-                if tag[0] == OP_FAUCET_CLAIM {
-                    self.kind = OP_FAUCET_CLAIM;
-                    self.at = AT_RESERVE;
-                    arm::FAUCET_CLAIM
-                } else {
-                    self.kind = OP_TRANSFER;
-                    self.cleared = Hash::tagged(TAG_OPERATION_DIGEST);
-                    self.cleared.absorb(&tag);
-                    self.at = AT_TO_DEVICE;
-                    arm::TRANSFER
+                let tag = self.op_take(e, 1, false)[0];
+                match tag {
+                    OP_FAUCET_CLAIM => {
+                        self.kind = OP_FAUCET_CLAIM;
+                        self.at = AT_RESERVE;
+                        arm::FAUCET_CLAIM
+                    }
+                    OP_BURN => {
+                        self.kind = OP_BURN;
+                        self.at = AT_AMOUNT;
+                        arm::BURN
+                    }
+                    _ => {
+                        self.kind = OP_TRANSFER;
+                        self.at = AT_TO_DEVICE;
+                        arm::TRANSFER
+                    }
                 }
             }
-            AT_TO_DEVICE | 3 | AT_POLICY_COMMIT | 6 | AT_RESERVE => {
-                let b = span(e, from, 36);
-                self.tip.absorb(&b);
-                self.od.absorb(&b);
-                if transfer {
-                    self.cleared.absorb(&b);
-                }
+            AT_TO_DEVICE | 3 | AT_POLICY_COMMIT | AT_TERMS | AT_RESERVE => {
+                let b = self.op_take(e, 36, false);
                 let v = d32(&b[4..]);
-                let arm = match self.at {
+                let (arm, next) = match self.at {
                     AT_TO_DEVICE => {
                         self.to_device = v;
-                        arm::TO_DEVICE
+                        (arm::TO_DEVICE, 3)
                     }
-                    3 => arm::TO_GENESIS,
+                    3 => {
+                        self.to_genesis = v;
+                        (arm::TO_GENESIS, AT_AMOUNT)
+                    }
                     AT_POLICY_COMMIT => {
                         self.policy_commit = v;
-                        arm::POLICY_COMMIT
+                        (arm::POLICY_COMMIT, if burn { AT_POLICY_LEN } else { AT_TERMS })
                     }
-                    6 => arm::TERMS,
+                    AT_TERMS => (arm::TERMS, AT_POLICY_LEN),
                     _ => {
                         self.reserve_id = v;
-                        arm::RESERVE
+                        (arm::RESERVE, AT_GENERATION)
                     }
                 };
-                self.p = from + 36;
-                self.at += 1;
+                self.at = next;
                 arm
             }
             AT_AMOUNT => {
-                let b = span(e, from, 20);
-                self.tip.absorb(&b);
-                self.od.absorb(&b);
-                self.cleared.absorb(&b);
+                let b = self.op_take(e, 20, false);
                 self.amount = le_u64(&b[4..12]);
-                self.p = from + 20;
-                self.at = AT_POLICY_COMMIT;
+                self.at = if burn { AT_TOKEN_ID_LEN } else { AT_POLICY_COMMIT };
                 arm::AMOUNT
             }
-            AT_POLICY_LEN | AT_SIG_LEN => {
-                let b = span(e, from, 4);
+            AT_POLICY_LEN | AT_SIG_LEN | AT_TOKEN_ID_LEN | AT_MSG_LEN => {
+                let b = self.op_take(e, 4, false);
                 let n = u64::from(b[0]) | u64::from(b[1]) << 8 | u64::from(b[2]) << 16;
-                self.tip.absorb(&b);
-                self.od.absorb(&b);
-                self.p = from + 4;
-                let policy = self.at == AT_POLICY_LEN;
-                if policy {
-                    self.cleared.absorb(&b);
-                    self.policy = Hash::tagged(TAG_POLICY);
-                } else {
-                    self.cleared.absorb(&[0; 4]);
+                match self.at {
+                    AT_POLICY_LEN => {
+                        self.policy = Hash::tagged(TAG_POLICY);
+                        self.parse = crate::successor_stream::Parse { end: self.p + n, ..Default::default() };
+                        self.at = AT_P_HEAD;
+                        arm::POLICY_LEN
+                    }
+                    AT_SIG_LEN => {
+                        if n == 0 { self.at = AT_OP_END } else { self.begin(RUN_OP_SIG, n) }
+                        arm::SIG_LEN
+                    }
+                    AT_TOKEN_ID_LEN => {
+                        self.begin(RUN_TOKEN_ID, n);
+                        arm::TOKEN_ID_LEN
+                    }
+                    _ => {
+                        self.text(RUN_MESSAGE, n);
+                        arm::MESSAGE_LEN
+                    }
                 }
-                if n == 0 {
-                    self.at += 1;
-                } else {
-                    self.run = n;
-                    self.run_kind = if policy { RUN_POLICY } else { RUN_OP_SIG };
-                    self.at = AT_RUN;
-                }
-                if policy { arm::POLICY_LEN } else { arm::SIG_LEN }
             }
             AT_OP_END => {
                 let arm = if from == self.op_end {
                     arm::NO_TAIL
                 } else {
-                    let b = span(e, from, 74);
-                    self.tip.absorb(&b);
-                    self.od.absorb(&b);
-                    self.cleared.absorb(&b);
-                    self.p = from + 74;
+                    self.op_take(e, 74, false);
                     self.online_checked = true;
                     arm::TAIL
                 };
                 self.operation_digest = self.od.finalize();
-                self.cleared_digest = self.cleared.finalize();
                 self.at = AT_EVIDENCE;
                 arm
             }
             AT_GENERATION => {
-                let b = span(e, from, 8);
-                self.tip.absorb(&b);
-                self.od.absorb(&b);
+                let b = self.op_take(e, 8, false);
                 self.generation = le_u64(&b);
-                self.p = from + 8;
                 self.operation_digest = self.od.finalize();
                 self.at = AT_EVIDENCE;
                 arm::GENERATION
             }
+            AT_P_HEAD => {
+                let mut read = 1;
+                for i in 0..3 {
+                    read = i + 1;
+                    if byte(e, from + 1 + i) < 0x80 {
+                        break;
+                    }
+                }
+                let body = from + 1 + read;
+                let h = span(e, body, 5);
+                self.op_take(e, body + 5 - from, true);
+                self.parse.flags = h[3];
+                self.at = if h[4] == 0 { AT_P_RULE } else { AT_P_TICKER };
+                arm::POLICY_HEAD
+            }
+            AT_P_RULE => {
+                let b = self.op_take(e, 66, true);
+                self.parse.keys_left = b[65];
+                self.at = AT_P_KEY;
+                arm::POLICY_RULE
+            }
+            AT_P_KEY => {
+                let b = self.op_take(e, 2, true);
+                let n = u64::from(b[0]) << 8 | u64::from(b[1]);
+                self.parse.key_len = n;
+                self.parse.acc = F128::new(0, 0);
+                self.begin(RUN_KEY, n);
+                arm::POLICY_KEY
+            }
+            AT_P_TICKER => {
+                let n = u64::from(self.op_take(e, 1, true)[0]);
+                self.text(RUN_TICKER, n);
+                arm::POLICY_TICKER
+            }
+            AT_P_ALIAS => {
+                let b = self.op_take(e, 2, true);
+                self.text(RUN_ALIAS, u64::from(b[0]) << 8 | u64::from(b[1]));
+                arm::POLICY_ALIAS
+            }
+            AT_P_DEC => {
+                let b = self.op_take(e, 19, true);
+                self.text(RUN_DESCRIPTION, u64::from(b[17]) << 8 | u64::from(b[18]));
+                arm::POLICY_DECIMALS
+            }
+            AT_P_ICON => {
+                let b = self.op_take(e, 2, true);
+                self.text(RUN_ICON, u64::from(b[0]) << 8 | u64::from(b[1]));
+                arm::POLICY_ICON
+            }
+            AT_P_ALLOW => {
+                let b = self.op_take(e, 3, true);
+                let count = u64::from(b[1]) << 8 | u64::from(b[2]);
+                self.begin(RUN_IDS, 32 * count);
+                arm::POLICY_ALLOW
+            }
             _ => {
+                let k = self.run_kind;
                 take = self.run.min(end - from);
+                if run_bytewise(k) {
+                    take = take.min(MAX_BYTEWISE_PIECE);
+                }
                 if let Some(u) = until {
                     take = take.min(u - from);
                 }
                 let b = span(e, from, take);
                 self.tip.absorb(&b);
-                match self.run_kind {
-                    RUN_POLICY => {
-                        self.od.absorb(&b);
-                        self.cleared.absorb(&b);
-                        self.policy.absorb(&b);
+                if run_in_op(k) {
+                    self.od.absorb(&b);
+                }
+                if run_in_policy(k) {
+                    self.policy.absorb(&b);
+                }
+                if k == RUN_KEY {
+                    let r = crate::successor_stream::challenge(&self.policy_commit);
+                    self.parse.acc = crate::successor_stream::key_sum(self.parse.acc, r, &b);
+                } else if run_bytewise(k) {
+                    for &x in &b {
+                        self.parse.dfa = crate::successor_stream::utf8::next(self.parse.dfa, x);
+                        if k == RUN_TICKER && !(0x80..=0xBF).contains(&x) {
+                            self.parse.chars += 1;
+                        }
                     }
-                    RUN_OP_SIG => self.od.absorb(&b),
-                    _ => {}
                 }
                 self.p = from + take;
                 self.run -= take;
                 if self.run == 0 {
-                    self.at = match self.run_kind {
-                        RUN_POLICY => AT_SIG_LEN,
-                        RUN_OP_SIG => AT_OP_END,
-                        _ => AT_EVIDENCE,
-                    };
-                    self.run_kind = RUN_NONE;
+                    self.end_run();
                 }
-                arm::RUN
+                if k == RUN_KEY {
+                    arm::KEY
+                } else if run_bytewise(k) {
+                    arm::TEXT
+                } else {
+                    arm::RUN
+                }
             }
         };
         self.addr.absorb(&span(e, from, self.p - from));
@@ -589,8 +786,8 @@ fn cell_bytes(c: &F128) -> [u8; 16] {
     b
 }
 
-/// A state's digest: BLAKE3 of the tag's two cells, the state's cells and its five streams' cells.
-fn digest_of(state: &[F128], streams: &[Vec<F128>; 5]) -> D32 {
+/// A state's digest: BLAKE3 of the tag's two cells, the state's cells and its four streams' cells.
+fn digest_of(state: &[F128], streams: &[Vec<F128>; 4]) -> D32 {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&h(TAG_STATE, &[]));
     for c in state.iter().chain(streams.iter().flatten()) {
@@ -612,7 +809,7 @@ fn short_stream(s: &Hash, slots: usize) -> Vec<F128> {
 /// constant, which a first segment states without hashing.
 pub fn start_digest(slots: usize) -> D32 {
     let s = Image::start();
-    let streams = [&s.addr, &s.tip, &s.od, &s.cleared, &s.policy].map(|x| short_stream(x, slots));
+    let streams = [&s.addr, &s.tip, &s.od, &s.policy].map(|x| short_stream(x, slots));
     digest_of(&s.cells(), &streams)
 }
 
@@ -647,7 +844,18 @@ fn placeholders(slots: usize) -> Vec<(String, String)> {
     out.extend(pair("SS_KSUCC", &h(crate::facts::TAG_SUCCESSOR, &[])));
     out.extend(pair("SS_KCSUCC", &h(crate::facts::TAG_CREDIT_SUCCESSOR, &[])));
     out.extend(pair("SS_KFSUCC", &h(crate::facts::TAG_FAUCET_SUCCESSOR, &[])));
-    out.extend(pair("SS_NATIVE", &crate::econ_final_program::native_policy_commit()));
+    // The UTF-8 automaton's tables (`successor_stream::utf8`): the state after byte b in state s, g^(256 s'), at
+    // 256 s + b; whether byte b begins a character (g, else 1), at b.
+    use crate::successor_stream::utf8;
+    let mut trans = vec![gp(0); 256 * utf8::STATES];
+    for st in 0..utf8::STATES as u8 {
+        for b in 0..=255u8 {
+            trans[256 * usize::from(st) + usize::from(b)] = gp(256 * u64::from(utf8::next(st, b)));
+        }
+    }
+    let lead: Vec<F128> = (0..=255u8).map(|b| gp(u64::from(!(0x80..=0xBF).contains(&b)))).collect();
+    out.push(("SS_TT_PLACEHOLDER".to_string(), cell_list(&trans)));
+    out.push(("SS_LEAD_PLACEHOLDER".to_string(), cell_list(&lead)));
     out.extend(pair("SS_RESERVE", &crate::econ::era_reserve_id(crate::facts::NETWORK)));
     out
 }
@@ -703,12 +911,13 @@ impl Plan {
 
 // ── the planner ─────────────────────────────────────────────────────────────────────────────────────────────────
 
-/// What a proof may hash, in bytes hashed: each evidence byte counted once for every one of the five digests that
-/// takes it (the address takes every byte; the chain tip, the operation digest, the cleared digest and the policy
-/// digest those Core's hashes take: a byte of the carried policy is taken by five, of the operation's own signature
-/// field by three, of the entropy or the encapsulated part by two, of the device's signature field by one). BLAKE3
-/// compresses a block for every 64 of them and a parent for every 1,024, and those rows are what sizes a segment's
-/// proof: its decode steps are a few dozen.
+/// What a proof may hash, in bytes hashed: each evidence byte counted once for every one of the four digests that
+/// takes it (the address takes every byte; the chain tip, the operation digest and the policy digest those Core's
+/// hashes take: a byte of the carried policy is taken by four, of the operation's own signature field by three, of
+/// the entropy or the encapsulated part by two, of the device's signature field by one), and a byte the parse reads
+/// one at a time (a text's, a signer key's) [`PARSE_WEIGHT`] more. BLAKE3 compresses a block for every 64 of them
+/// and a parent for every 1,024, and those rows are what sizes a segment's proof: its other decode steps are a few
+/// dozen.
 ///
 /// The budgets are measured ones (`aggregation/examples/measure_payments.rs`, `succ`, feature `bound-pad`), each
 /// with the device's signature, where the proof checks one, padded to the 16,830-chain-step bound, and each under
@@ -741,15 +950,33 @@ pub const BUDGET: Budget = Budget { single: 400_000, first: 1_440_000, middle: 6
 /// The device's signature field as the address takes it: its key, its length, its 49,856 bytes.
 const SIGNATURE_FIELD_BYTES: u64 = 4 + SIG_BYTES;
 
-/// The bytes the five digests take between two states of one read, `after` reached from `before` by one step. A
-/// digest begun by the step (the operation digest, the cleared digest and the policy digest each begin inside the
-/// operation) counts from its beginning.
+/// What one byte of a text weighs, in bytes hashed: the UTF-8 automaton's step on it (`ss_utf`: the byte's range
+/// check and pattern, a product and a table read), measured against BLAKE3's rows.
+pub const PARSE_WEIGHT: u64 = 40;
+
+/// What one byte of a signer key weighs, in bytes hashed: its share of a 16-byte chunk's realignment and Horner step
+/// (`ss_key`).
+pub const KEY_WEIGHT: u64 = 1;
+
+/// What one step weighs ([`Budget`]'s measure): the bytes the digests take, and of a text's or a key's piece its
+/// bytes' parse.
+fn weight(before: &Image, after: &Image, step: &Step) -> u64 {
+    let parsed = match step.arm {
+        arm::TEXT => PARSE_WEIGHT * step.take,
+        arm::KEY => KEY_WEIGHT * step.take,
+        _ => 0,
+    };
+    hashed_between(before, after) + parsed
+}
+
+/// The bytes the four digests take between two states of one read, `after` reached from `before` by one step. A
+/// digest begun by the step (the operation digest and the policy digest each begin inside the operation) counts from
+/// its beginning.
 fn hashed_between(before: &Image, after: &Image) -> u64 {
     let pairs = [
         (&before.addr, &after.addr),
         (&before.tip, &after.tip),
         (&before.od, &after.od),
-        (&before.cleared, &after.cleared),
         (&before.policy, &after.policy),
     ];
     pairs
@@ -770,11 +997,11 @@ pub fn hashed(e: &[u8], plan: &Plan) -> Vec<u64> {
             let mut sum = 0;
             for step in &seg.steps {
                 let before = s.clone();
-                let until = (step.arm == arm::RUN).then_some(before.p + step.take);
+                let until = arm::is_piece(step.arm).then_some(before.p + step.take);
                 if s.step(e, until).is_none() {
                     break;
                 }
-                sum += hashed_between(&before, &s);
+                sum += weight(&before, &s, step);
             }
             if k == last { sum + SIGNATURE_FIELD_BYTES } else { sum }
         })
@@ -805,7 +1032,7 @@ pub fn planned_cuts(e: &[u8], budget: &Budget) -> Vec<u64> {
     loop {
         let before = s.clone();
         match s.step(e, None) {
-            Some(step) => steps.push((before.p, step, hashed_between(&before, &s))),
+            Some(step) => steps.push((before.p, step, weight(&before, &s, &step))),
             None => break,
         }
     }
@@ -823,7 +1050,7 @@ pub fn planned_cuts(e: &[u8], budget: &Budget) -> Vec<u64> {
             begin = from;
             break;
         }
-        if step.arm != arm::RUN {
+        if !arm::is_piece(step.arm) {
             // A step that is not divided: into this segment if it has room for it, else the next.
             if w > room && filled != 0 {
                 cuts.push(from);
@@ -845,7 +1072,11 @@ pub fn planned_cuts(e: &[u8], budget: &Budget) -> Vec<u64> {
                 (room, filled) = (budget.middle, 0);
             }
             let fit = (room / each).max(1).min(bytes);
-            let take = fit.min((left - budget.last).div_ceil(each));
+            let mut take = fit.min((left - budget.last).div_ceil(each));
+            // A piece of a signer key that does not end it is whole 16-byte chunks (`ss_key`).
+            if step.arm == arm::KEY && take < bytes {
+                take = ((take / 16).max(1) * 16).min(bytes);
+            }
             at += take;
             bytes -= take;
             room = room.saturating_sub(take * each);
@@ -914,14 +1145,21 @@ pub fn stated_fact(e: &[u8], to: &Image, signer: &Signer) -> D32 {
             to.amount,
         )
     } else {
-        crate::facts::successor(
-            &addr,
-            &to.c_dsm_plus,
-            &to.operation_digest,
-            &to.cleared_digest,
-            signer.key,
-            signer.signed,
-        )
+        let burn = to.kind == OP_BURN;
+        let d = crate::facts::Debit {
+            to_device: if burn { [0; 32] } else { to.to_device },
+            to_genesis: if burn { [0; 32] } else { to.to_genesis },
+            policy_commit: to.policy_commit,
+            amount: to.amount,
+            kind: if burn {
+                crate::facts::KIND_BURN
+            } else if to.online_checked {
+                crate::facts::KIND_ONLINE_CHECKED
+            } else {
+                crate::facts::KIND_TRANSFER
+            },
+        };
+        crate::facts::successor(&addr, &to.c_dsm_plus, &to.operation_digest, signer.key, signer.signed, &d)
     }
 }
 
@@ -988,17 +1226,16 @@ pub fn segment_hints(e: &[u8], seg: &Segment, first: bool, last: bool, signer: &
         w.push("ss_src", sixteen.to_vec());
     }
     if !first {
-        let [sa, s1, s2, s3, s4] = seg.from.streams();
+        let [sa, s1, s2, s3] = seg.from.streams();
         w.push("ss_s0", seg.from.cells());
         w.push("ss_sa", sa);
         w.push("ss_s1", s1);
         w.push("ss_s2", s2);
         w.push("ss_s3", s3);
-        w.push("ss_s4", s4);
     }
     for step in &seg.steps {
         w.push("ss_op", one(gp(step.arm)));
-        if step.arm == arm::RUN {
+        if arm::is_piece(step.arm) {
             w.push("ss_take", one(gp(step.take)));
         }
     }
