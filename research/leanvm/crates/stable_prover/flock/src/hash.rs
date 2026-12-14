@@ -999,30 +999,19 @@ impl<'a> StreamedWitness<'a> {
     }
 
     /// `sum_i eq[i] z_i` over the instances, `z_i` the instance's `K` bits: the lincheck's fold of `z`, from each
-    /// run's stripe, its runs past the blocks being zero. `held` is a run's `z` built already, with its index: that run
-    /// is folded first, and its buffer then takes the others'.
-    fn fold_z(&self, eq: &[F128], held: Option<(usize, Vec<u64>)>) -> Vec<F128> {
+    /// run's stripe, its runs past the blocks being zero.
+    fn fold_z(&self, eq: &[F128]) -> Vec<F128> {
         let (n_log, run_log) = (self.n_blocks_log, self.run_log());
-        let words = (K / 64) << run_log;
-        let (first, mut z) = held.map_or((None, Vec::new()), |(i, z)| (Some(i), z));
+        let mut z = vec![0u64; (K / 64) << run_log];
         if run_log == n_log || run_log < 3 {
             // One run, the witness's stripe, as the held witness's lincheck folds it.
-            if first != Some(0) {
-                z.resize(words, 0);
-                self.fill(0, n_log, &mut z, None);
-            }
+            self.fill(0, n_log, &mut z, None);
             let stripe = crate::witness::lincheck_stripe(&z, n_log, K_LOG);
             return crate::lincheck::partial_fold_packed_z_best(&stripe, K_LOG + n_log.max(3), K_LOG, USEFUL_BITS, eq);
         }
-        let runs = self.blocks.len().div_ceil(1 << run_log);
-        let first = first.filter(|&i| i < runs);
         let mut sum = vec![F128::ZERO; K];
-        for i in first.into_iter().chain((0..runs).filter(|&i| Some(i) != first)) {
-            let start = i << run_log;
-            if Some(i) != first {
-                z.resize(words, 0);
-                self.fill(start, run_log, &mut z, None);
-            }
+        for start in (0..self.blocks.len()).step_by(1 << run_log) {
+            self.fill(start, run_log, &mut z, None);
             let stripe = crate::witness::lincheck_stripe(&z, run_log, K_LOG);
             let run = crate::lincheck::partial_fold_packed_z_best(
                 &stripe,
@@ -1041,9 +1030,6 @@ impl<'a> StreamedWitness<'a> {
 struct WitnessRuns<'w, 'a> {
     witness: &'w StreamedWitness<'a>,
     tables: [Vec<u64>; 3],
-    /// The run `tables` hold: a read of it again does not build it again, so a witness of one run is built once for
-    /// every pass.
-    held: Option<usize>,
 }
 
 impl crate::zerocheck::BitRuns for WitnessRuns<'_, '_> {
@@ -1054,13 +1040,10 @@ impl crate::zerocheck::BitRuns for WitnessRuns<'_, '_> {
     fn read(&mut self, i: usize, read: &mut dyn FnMut(crate::zerocheck::multilinear::PackedWitness<'_>)) {
         let log = self.run_log();
         let [z, a, b] = &mut self.tables;
-        if self.held != Some(i) {
-            for t in [&mut *z, &mut *a, &mut *b] {
-                t.resize((K / 64) << log, 0);
-            }
-            self.witness.fill(i << log, log, z, Some((a, b)));
-            self.held = Some(i);
+        for t in [&mut *z, &mut *a, &mut *b] {
+            t.resize((K / 64) << log, 0);
         }
+        self.witness.fill(i << log, log, z, Some((a, b)));
         read(crate::zerocheck::multilinear::PackedWitness {
             a: packed_bytes(a),
             b: packed_bytes(b),
@@ -1261,13 +1244,9 @@ impl Blake2sSetup {
         let mut runs = WitnessRuns {
             witness,
             tables: Default::default(),
-            held: None,
         };
         let bits = crate::zerocheck::prove_bit_rounds_in_runs(&mut runs, last, self.m(), &padding, ps);
-        // The run read last keeps its `z` for the lincheck's fold, which would build it again.
-        let [z_run, a_run, b_run] = runs.tables;
-        drop((a_run, b_run));
-        let mut held = runs.held.map(|i| (i, z_run));
+        drop(runs);
         let zc_claim = crate::zerocheck::prove_table_rounds(bits, ps);
         let stage = ZerocheckStage {
             x_ab: x_ab_of(&zc_claim, K_LOG - K_SKIP),
@@ -1281,7 +1260,7 @@ impl Blake2sSetup {
             USEFUL_BITS,
             &WalkLincheckCircuit,
             &stage.x_ab,
-            &mut |eq| witness.fold_z(eq, held.take()),
+            &mut |eq| witness.fold_z(eq),
             ps,
         );
         reduction_claim(&lc_claim, &stage.x_ab.x_outer)

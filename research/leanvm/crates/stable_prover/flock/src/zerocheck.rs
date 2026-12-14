@@ -178,8 +178,7 @@ impl<'a> RepeatedTail<'a> {
     }
 }
 
-/// Where [`prove_bit_rounds_in_runs`] reads the packed bits: the witness's blocks in runs of `2^run_log`, a pass
-/// reading them first to last or last to first, by turns, so that it begins on the run the pass before it ended on.
+/// Where [`prove_bit_rounds_in_runs`] reads the packed bits: the witness's blocks in runs of `2^run_log`, in order.
 ///
 /// Every round it sends sums `eq(r_block, block)` times a block's own sum over the blocks, as [`RepeatedTail`] says,
 /// so a run is a zerocheck witness of its own under the eq challenges of the variables inside it, and its sums,
@@ -235,15 +234,6 @@ impl Runs {
     }
 
     /// The runs holding a live block, with their weights and their own padding: the live blocks of the run.
-    /// [`Self::live`] for pass `pass`: the odd passes read the runs last to first.
-    fn order(&self, padding: &PaddingSpec, pass: usize) -> Vec<(usize, F128, PaddingSpec)> {
-        let mut runs: Vec<_> = self.live(padding).collect();
-        if pass % 2 == 1 {
-            runs.reverse();
-        }
-        runs
-    }
-
     fn live<'p>(&'p self, padding: &'p PaddingSpec) -> impl Iterator<Item = (usize, F128, PaddingSpec)> + 'p {
         self.weights.iter().enumerate().map_while(move |(i, &weight)| {
             let first = i << self.run_log;
@@ -358,7 +348,7 @@ pub(crate) fn prove_bit_rounds_in_runs(
     let inv_table = InvNttTableByteSingleGf8::new(&ntt_s, &ntt_l);
     let ell = 1usize << k_skip;
     let (mut round1_ab_opt, mut round1_c_opt) = (vec![F128::ZERO; ell], vec![F128::ZERO; ell]);
-    for (i, weight, run_padding) in pass.order(padding, 0) {
+    for (i, weight, run_padding) in pass.live(padding) {
         runs.read(i, &mut |bits| {
             let (ab, c) = round1_shift_reduce_extract_c_packed_padded(
                 bits.a,
@@ -426,16 +416,14 @@ pub(crate) fn prove_bit_rounds_in_runs(
     // `(1 + r) G(0) + r G(1) = claim` lets the wire drop `G(0)`, so the prover needs it too.
     let mut c_running = interpolate_at_z_combined(&round1, k_skip, z);
     let mut mlv_chis: Vec<F128> = Vec::with_capacity(n_mlv);
-    let mut passes = 1;
     for t in (0..(n_mlv - 1) & !1).step_by(2).take(PAIR_PASSES) {
         let fold = BitFold::at_level(&lagrange, &mlv_chis);
         let mut pair = RoundPair::ZERO;
-        for (i, weight, run_padding) in pass.order(padding, passes) {
+        for (i, weight, run_padding) in pass.live(padding) {
             runs.read(i, &mut |bits| {
                 pair.add_scaled(&bit_round_pair(bits, &fold, pass.inside(&r_rest, t + 1, padding), &run_padding), weight);
             });
         }
-        passes += 1;
         if let Some(tail) = &tail {
             pair.add_scaled(&bit_round_pair(tail.bits, &fold, &r_rest[t + 1..tail.within], &tail.one), tail.weight);
         }
@@ -450,7 +438,7 @@ pub(crate) fn prove_bit_rounds_in_runs(
     let (mut g1, mut g_inf) = (F128::ZERO, F128::ZERO);
     let mut tables: [Vec<F128>; 3] = Default::default();
     let n_runs = pass.weights.len();
-    for (i, weight, run_padding) in pass.order(padding, passes) {
+    for (i, weight, run_padding) in pass.live(padding) {
         runs.read(i, &mut |bits| {
             let ((run_g1, run_g_inf), run_tables) =
                 bit_round_materialize(bits, &fold, pass.inside(&r_rest, materialize_level + 1, padding), &run_padding);
