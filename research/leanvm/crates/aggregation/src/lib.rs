@@ -53,6 +53,7 @@ pub mod reserve;
 #[cfg(any(test, feature = "signers-cache"))]
 pub mod signers_cache;
 mod statement;
+pub mod successor;
 #[cfg(test)]
 mod tests;
 

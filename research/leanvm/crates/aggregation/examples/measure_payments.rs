@@ -339,6 +339,14 @@ fn work(kids: &[Node], w: EconomicWork<'_>) -> Made {
     aggregate_economic_work::<StableProver>(kids, 1, w)
 }
 
+/// The fact of successor evidence as the SDK proves it (`aggregation::successor::prove`): one facts leaf within one
+/// proof's budget, else the planner's segments and the facts node over them (the stats are the facts node's).
+fn successor_proofs(evidence: &[u8], key: [u8; vault_step::spx::PK_BYTES], signed: D32, of: aggregation::successor::Of) -> Made {
+    let p = aggregation::successor::prove::<StableProver>(evidence, key, signed, of)?;
+    let (stats, _) = p.stats.last().cloned().expect("the facts node");
+    Ok((p.facts.0, p.facts.1, stats))
+}
+
 fn read(path: &str) -> Vec<u8> {
     std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}"))
 }
@@ -414,7 +422,7 @@ fn faucet(f: &BTreeMap<&str, &[u8]>, side: Side) -> Node {
     let succ = vault_step::econ_final_program::faucet_successor_fact_unchecked(first.successor, &o[3].key, &o[3].message);
     let leaf_a = timed(&format!("{s}1 authority leaf"), || work(&[], EconomicWork::Facts(&EconomicFacts { authority: Some(first.authority.to_vec()), ..facts(vec![]) })));
     let leaf_s = timed(&format!("{s}1 faucet successor leaf"), || {
-        work(&[], EconomicWork::Facts(&EconomicFacts { faucet_successor: Some((first.successor.to_vec(), o[3].key, o[3].message)), ..facts(vec![]) }))
+        successor_proofs(first.successor, o[3].key, o[3].message, aggregation::successor::Of::Faucet)
     });
     // The reserve-lineage carry RC_1 the release makes: the release leaf, the reserve step, the entry's authority
     // leaf, the reserve discharge. F_res is its fact.
@@ -462,7 +470,7 @@ fn debit(i: &StepInputs<'_>, side: Side, parent: &Node, history: &[D32]) -> Node
     });
     let s2 = &d.owed[3];
     let fs = vault_step::econ_final_program::successor_fact_unchecked(i.successor, &s2.key, &s2.message);
-    let succ = timed(&format!("{s} successor leaf"), || work(&[], EconomicWork::Facts(&EconomicFacts { successor: Some((i.successor.to_vec(), s2.key, s2.message)), ..facts(vec![]) })));
+    let succ = timed(&format!("{s} successor leaf"), || successor_proofs(i.successor, s2.key, s2.message, aggregation::successor::Of::Debit));
     let all = if rest.len() == 2 {
         let fa = vault_step::econ_final_program::authority_fact_of(i.authority).expect("Core's authority");
         assert_eq!(rest, vec![fa, fs], "{s}: the facts the merge owes");

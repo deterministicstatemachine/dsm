@@ -738,6 +738,9 @@ fn aggregate_node<P: Prover>(
         if seg.index >= plan.segments.len() {
             return Err(AggregateError::InvalidInput("a segment the plan does not have"));
         }
+        if plan.segments.len() == 1 {
+            whole_read_fits(seg.evidence, plan)?;
+        }
         let signer = sp::Signer { key: &seg.key, signed: &seg.signed, credit: seg.credit };
         let mut w = sp::Streams::default();
         plan.hints(seg.evidence, seg.index, &signer, &mut w);
@@ -874,6 +877,7 @@ fn aggregate_node<P: Prover>(
                     hints.push("fx_succ_here", vec![bit(true)]);
                     let signer = sp::Signer { key, signed, credit: *credit };
                     let plan = sp::Plan::new(evidence, &[]);
+                    whole_read_fits(evidence, &plan)?;
                     let mut w = sp::Streams::default();
                     plan.hints(evidence, 0, &signer, &mut w);
                     for (name, entries) in w.into_entries() {
@@ -1188,4 +1192,18 @@ fn sorted_claims<K: Ord + Copy, S>(raw: &mut Vec<(K, [u8; 32], S)>) -> Vec<(K, [
 pub(super) fn b3_cells(words: &[u32; 8]) -> [F128; 2] {
     let limb = |k: usize| verifier::blake3::limb(words[2 * k], words[2 * k + 1]);
     [F128::new(limb(0), limb(1)), F128::new(limb(2), limb(3))]
+}
+
+/// Research build: successor evidence read whole in one proof hashes no more than one proof's budget
+/// (`successor_seg_program::BUDGET.single`, measured under 2^24 committed words at Core's signature bound). Longer
+/// evidence is not refused: it is read in segments where the planner cuts it (`crate::successor::prove`), and this is
+/// what keeps a whole read of it from making one proof over the gate.
+fn whole_read_fits(evidence: &[u8], plan: &vault_step::successor_seg_program::Plan) -> Result<(), AggregateError> {
+    use vault_step::successor_seg_program as sp;
+    if sp::hashed(evidence, plan)[0] > sp::BUDGET.single {
+        return Err(AggregateError::InvalidInput(
+            "successor evidence past one proof's budget is read in segments (aggregation::successor::prove)",
+        ));
+    }
+    Ok(())
 }

@@ -327,6 +327,8 @@ fn rows<const N: usize>(rows: &[[&str; N]]) -> Vec<[String; N]> {
 
 const NO_AUTHORITY_LAYOUT: &str = "not written: authority evidence of another layout than the program's";
 const NO_RELEASE_LAYOUT: &str = "not written: a release of another layout than the program's";
+const NO_WHOLE_READ: &str =
+    "not written: successor evidence past one proof's budget is read in segments (aggregation::successor::prove)";
 
 // ── The control ─────────────────────────────────────────────────────────────
 
@@ -770,8 +772,9 @@ fn core_accepts_guest_refuses_a_release_with_another_entry() {
 /// writes the read of each, and the program refuses it.
 ///
 /// - `create`: no step kind takes a creation (the step reference refuses it) and no facts kind opens one. The
-///   successor leaf has two arms for an operation's tag, a transfer's and a faucet claim's, and holds the tag to
-///   the arm (`ss_optag`): no proof. The stream reference has no read of it either.
+///   successor read has two arms for an operation's tag, a transfer's and a faucet claim's, and holds the tag to
+///   the arm (`ss_optag`): no proof, in segments or as the SDK proves it (the leaf refuses a whole read of it, being
+///   past one proof's budget). The stream reference has no read of it either.
 /// - `send`: the stream reference reads it and has its fact, as Core accepts it. The step reference refuses a
 ///   token other than the native one, and the leaf refuses it at its one native-token assertion
 ///   (`ss_native_only`): the carried policy hashes to its commit, and the commit is not the native token's.
@@ -792,6 +795,9 @@ fn core_accepts_guest_refuses_a_token_creation_credit_and_a_transfer_of_that_tok
         let chained = chain(variant, i.successor, &thirds(i.successor), s.key, signed, false);
         let refused = Err(format!("no proof: {variant} segment 0 of 3"));
         assert_eq!(chained.lists(), [refused.clone(), refused], "{variant}: read in segments");
+        // As the SDK proves it, in the planner's segments: no proof either.
+        let sdk = aggregation::successor::prove::<StableProver>(i.successor, s.key, signed, aggregation::successor::Of::Debit);
+        assert!(sdk.is_err(), "{variant}: as the SDK proves it");
     }
     assert_eq!(
         ["create", "send"].map(row).to_vec(),
@@ -800,7 +806,9 @@ fn core_accepts_guest_refuses_a_token_creation_credit_and_a_transfer_of_that_tok
                 "create",
                 "refuses: a pure debit is exactly one balance mutation",
                 "no fact",
-                "no proof",
+                // The creation's evidence (its policy run hashed by five digests) is past one proof's budget, so the
+                // leaf refuses to read it whole before proving; read in segments it has no proof (above).
+                NO_WHOLE_READ,
                 "ss_optag: no arm reads this operation's tag",
             ],
             [
@@ -867,10 +875,13 @@ fn evidence_addr(evidence: &[u8]) -> D32 {
     vault_step::reference::h(econ::TAG_SUCCESSOR_EVIDENCE, &[evidence])
 }
 
-/// Every mutated evidence Core accepted, on a facts leaf that reads it whole in one proof: the leaf proves the fact
-/// the stream reference states of it for the register. This is the leaf's level and no further: the vector holds
-/// raw evidences with Core's verdict, not steps, so there is no claim whose carry would owe these facts and nothing
-/// for a step, a merge or a discharge to be proven of.
+/// Every mutated evidence Core accepted, proven as the SDK proves it (`aggregation::successor::prove`): on a facts
+/// leaf that reads it whole in one proof, or, past one proof's budget (`signature_200000`), in the segments the
+/// planner cuts, the facts node reading the last itself. Either way the facts node proves the fact the stream
+/// reference states of it for the register. A whole read of `signature_200000` is refused before proving: one proof
+/// holds no more than its budget. This is the facts level and no further: the vector holds raw evidences with
+/// Core's verdict, not steps, so there is no claim whose carry would owe these facts and nothing for a step, a merge
+/// or a discharge to be proven of.
 #[test]
 fn the_guest_proves_the_fact_of_every_mutated_evidence_core_accepts() {
     let m = mutations();
@@ -884,7 +895,17 @@ fn the_guest_proves_the_fact_of_every_mutated_evidence_core_accepts() {
             successor: Some((v.evidence.to_vec(), m.key, signed)),
             ..leaf_of()
         };
-        assert_eq!(leaf(facts, fact), "proves the fact", "{}", v.name);
+        if sp::planned_cuts(v.evidence, &sp::BUDGET).is_empty() {
+            assert_eq!(leaf(facts, fact), "proves the fact", "{}", v.name);
+        } else {
+            assert_eq!(leaf(facts, fact), NO_WHOLE_READ, "{}: read whole", v.name);
+            let p = aggregation::successor::prove::<StableProver>(v.evidence, m.key, signed, aggregation::successor::Of::Debit)
+                .unwrap_or_else(|e| panic!("{}: {e}", v.name));
+            assert!(p.count() > 1, "{}: in segments", v.name);
+            assert!(p.facts.1.verify_economic(&p.facts.0), "{}: the facts node verifies", v.name);
+            let stated = p.facts.0.economic.expect("a facts node's statement").network;
+            assert_eq!(Some(stated), fact.map(|f| vault_step::facts::list(&[f])), "{}: in segments", v.name);
+        }
         proven.push(v.name.as_str());
     }
     assert_eq!(
