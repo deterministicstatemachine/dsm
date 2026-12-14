@@ -3,8 +3,11 @@
 //! The narrowed economic proof, made and checked with the economic engine (leanvm-e1): a debit's carry (step, merge,
 //! successor leaf, the authority leaf and facts when the step does not inherit its authority, discharge) and a credit's
 //! carry (step, merge, facts with the payer's carry as the source, discharge; a register's first credit also proves
-//! its authority leaf and folds the two lists). The stages are the research build's (`measure_payments`, the `fold`
-//! layout), from the exact objects Core produced and accepted, which the caller supplies.
+//! its authority leaf and folds the two lists); the faucet reserve's lineage carry RC_n (release leaf, reserve step,
+//! the entry's authority leaf, reserve discharge) and a faucet claim's carry discharged against it (step, merge, the
+//! authority and faucet successor leaves, the facts node proving F_res from RC_n, discharge). The stages are the
+//! research build's (`measure_payments`, the `fold` layout), from the exact objects Core produced and accepted, which
+//! the caller supplies.
 //!
 //! Both engines are pinned here: the economic engine's version and program, and beta's vault engine's (the crates
 //! Core links), so a build that carries anything else refuses to prove.
@@ -15,8 +18,8 @@
 
 use econ_aggregation::{
     aggregate_economic, aggregate_economic_work, AggregateProof, EconomicClaims, EconomicDischarge, EconomicFacts,
-    EconomicKind, EconomicMerge, EconomicStatement, EconomicStep, EconomicStepKind, EconomicWork, GuestVersion,
-    OutputClaims,
+    EconomicKind, EconomicMerge, EconomicReserveStep, EconomicStatement, EconomicStep, EconomicStepKind, EconomicWork,
+    GuestVersion, OutputClaims,
 };
 use econ_isa::Prover as _;
 use econ_prover::StableProver;
@@ -30,7 +33,7 @@ pub type Node = (EconomicClaims, AggregateProof);
 /// The economic engine's version: its own, apart from beta's vault engine.
 pub const ECON_ENGINE_TAG: &[u8] = b"leanvm-e1";
 /// The economic program (the second program, the narrowed carry's) under the economic engine.
-pub const ECON_PROGRAM_IV: &str = "3399ce81cdc184e4cc2c897d86e0a3b869a39bd0116b19214caa0edee033102c";
+pub const ECON_PROGRAM_IV: &str = "37f44486f60753ee30483e45137716c2cfab08cd184147a5be63eab6a9055936";
 /// Beta's vault engine: the crates Core links (research/leanvm), unchanged.
 pub const VAULT_ENGINE_TAG: &[u8] = b"leanvm-b3";
 /// Beta's vault program (the first program) under the vault engine.
@@ -236,6 +239,7 @@ fn facts(kids: Vec<(usize, Vec<D32>)>) -> EconomicFacts {
         release: None,
         source: None,
         successor_run: None,
+        reserve: None,
     }
 }
 
@@ -369,11 +373,102 @@ pub fn prove_credit(
     rec.stage("discharge", || work(&[carry, all], EconomicWork::Discharge(&discharge)))
 }
 
+// ── The faucet reserve's lineage ────────────────────────────────────────────
+
+/// The reserve-lineage carry RC_n a release makes (`envelope`, Core's exact bytes as its successor cell holds them):
+/// extending `parent` (RC_{n-1} owing nothing), or R_0 when `parent` is None (n = 1). `siblings` are the 32 siblings
+/// of leaf n under the parent's history (the empty tree's at n = 1). The reference checks the release and the step
+/// first (Core's decoding, era, entitlement and signatures, then `release_constructible` against the parent's state and
+/// the siblings against its history), so nothing is proven for a step it refuses. Four proofs: the release leaf, the
+/// reserve step, the release's entry's authority leaf, the reserve discharge.
+pub fn extend_reserve(parent: Option<&Node>, envelope: &[u8], siblings: &[D32], rec: &mut Recorder) -> Result<Node, String> {
+    vs::econ_final_program::release_fact(envelope).map_err(|e| format!("the release has no release fact: {e:?}"))?;
+    let read = vs::reserve::release_read(envelope).ok_or("the release does not decode as Core decodes it")?;
+    let (r, parts) = vs::econ::release(envelope).map_err(refused("the release"))?;
+    let (entry_authority, _) =
+        vs::econ::authority(parts.entry_evidence, &r.entry.genesis, &r.entry.device, &r.entry.authority_position)
+            .map_err(refused("the release's entry evidence"))?;
+    if entry_authority.key != r.entry.key || entry_authority.network != vs::facts::NETWORK {
+        return Err("the release's entry evidence is not its entry's".into());
+    }
+    let authority = vs::reserve::EntryAuthority::of(&entry_authority);
+    let parent_carry = match parent {
+        None => None,
+        Some(p) => {
+            let s = p.0.economic.as_ref().ok_or("the parent states no carry")?;
+            let c = econ_aggregation::reserve::carry_of(s).ok_or("the parent is not a reserve-lineage carry")?;
+            Some((c, p.1.commitment_economic(&p.0)))
+        }
+    };
+    vs::reserve::reserve_step(parent_carry.as_ref().map(|(c, d)| (c, d)), &read, &authority, siblings)
+        .map_err(|e| format!("the reserve step: {}", e.0))?;
+    let g = read.generation;
+    let release_facts = EconomicFacts { release: Some(envelope.to_vec()), ..facts(vec![]) };
+    let release_leaf = rec.stage(&format!("reserve {g} release leaf"), || work(&[], EconomicWork::Facts(&release_facts)))?;
+    let history = siblings.to_vec();
+    let (kids, rs) = match parent {
+        None => (vec![release_leaf], EconomicReserveStep { parent: None, facts: 0, release: read, authority, history }),
+        Some(p) => (vec![p.clone(), release_leaf], EconomicReserveStep { parent: Some(0), facts: 1, release: read, authority, history }),
+    };
+    let step = rec.stage(&format!("reserve {g} step"), || work(&kids, EconomicWork::ReserveStep(&rs)))?;
+    let entry_facts = EconomicFacts { authority: Some(parts.entry_evidence.to_vec()), ..facts(vec![]) };
+    let entry_leaf = rec.stage(&format!("reserve {g} entry authority leaf"), || work(&[], EconomicWork::Facts(&entry_facts)))?;
+    let discharge = EconomicDischarge { carry: 0, facts: 1 };
+    rec.stage(&format!("reserve {g} discharge"), || work(&[step, entry_leaf], EconomicWork::Discharge(&discharge)))
+}
+
+/// The reserve-lineage carry a proof states (its proof not verified here). Whether it owes nothing is checked where
+/// it is used: the head check refuses a carry that owes, the reserve step a parent that owes, and F_res a carry that
+/// owes.
+pub fn reserve_carry_of(node: &Node) -> Result<vs::reserve::Carry, String> {
+    let s = node.0.economic.as_ref().ok_or("the reserve carry states nothing")?;
+    econ_aggregation::reserve::carry_of(s).ok_or_else(|| "not a reserve-lineage carry".into())
+}
+
 // ── A faucet claim ──────────────────────────────────────────────────────────
 
-/// INTEGRATION POINT, not wired: a faucet claim's carry is the reserve-lineage carry (built on its own branch). Until
-/// it is vendored here and wired, a faucet position has no carry and every proof that would rest on it fails; nothing
-/// else is proven in its place.
-pub fn prove_faucet(_raw: &RawStep, _release: &[u8], _rec: &mut Recorder) -> Result<Node, String> {
-    Err("no reserve carry: the reserve-lineage carry is not wired into this build".into())
+/// The claimant's carry of its faucet claim at its register's first position, from the release Core accepted
+/// (`release`, exact bytes) and RC_n, the reserve-lineage carry of that release (`reserve`, owing nothing): faucet
+/// step, merge, the authority leaf (unless inherited) and the faucet successor leaf, the facts node proving F_res from
+/// RC_n, discharge. A claim at a later position is refused: the step proves the activation state only.
+pub fn prove_faucet(raw: &RawStep, release: &[u8], reserve: &Node, history: &[D32], rec: &mut Recorder) -> Result<Node, String> {
+    if raw.position_prev != 0 {
+        return Err(format!(
+            "a faucet claim at position {}: the narrowed carry proves a faucet claim at a register's first position only",
+            raw.position_prev.saturating_add(1)
+        ));
+    }
+    let i = raw.inputs()?;
+    let f = vs::econ::faucet_step(&i, release).map_err(refused("Core's faucet claim"))?;
+    let rc = reserve_carry_of(reserve)?;
+    let fres = vs::reserve::claim_fact(&rc).map_err(|e| format!("F_res of the reserve carry: {}", e.0))?;
+    let step = EconomicStep { step: EconomicStepKind::Faucet(f.clone()), position_prev: i.position_prev, root_prev: i.root_prev };
+    let stepped = rec.stage("faucet step", || step_node(&[], &step))?;
+    let owed = vs::econ_final_program::Owed::of_faucet(&f);
+    let rest = rest_owed(&stepped, &owed, i.claim)?;
+    let merge = EconomicMerge { claim: i.claim.to_vec(), owed, history: history.to_vec() };
+    let carry = rec.stage("faucet merge", || work(std::slice::from_ref(&stepped), EconomicWork::Merge(&merge)))?;
+    let o = &f.owed[3];
+    let fs = vs::econ_final_program::faucet_successor_fact_unchecked(i.successor, &o.key, &o.message);
+    let succ_facts = EconomicFacts { faucet_successor: Some((i.successor.to_vec(), o.key, o.message)), ..facts(vec![]) };
+    let succ = rec.stage("faucet successor leaf", || work(&[], EconomicWork::Facts(&succ_facts)))?;
+    let (kid, kid_facts) = if rest.len() == 3 {
+        let fa = vs::econ_final_program::authority_fact_of(i.authority).ok_or("Core's authority evidence")?;
+        if rest != [fa, fs, fres] {
+            return Err("the facts the merge owes are not the authority's, the faucet successor's and the reserve carry's".into());
+        }
+        let auth_facts = EconomicFacts { authority: Some(i.authority.to_vec()), ..facts(vec![]) };
+        let auth = rec.stage("authority leaf", || work(&[], EconomicWork::Facts(&auth_facts)))?;
+        let joined = facts(vec![(0, vec![fa]), (1, vec![fs])]);
+        (rec.stage("facts", || work(&[auth, succ], EconomicWork::Facts(&joined)))?, vec![fa, fs])
+    } else {
+        if rest != [fs, fres] {
+            return Err("the facts the merge owes are not the faucet successor's and the reserve carry's".into());
+        }
+        (succ, vec![fs])
+    };
+    let reserve_facts = EconomicFacts { reserve: Some(1), ..facts(vec![(0, kid_facts)]) };
+    let all = rec.stage("reserve fact", || work(&[kid, reserve.clone()], EconomicWork::Facts(&reserve_facts)))?;
+    let discharge = EconomicDischarge { carry: 0, facts: 1 };
+    rec.stage("discharge", || work(&[carry, all], EconomicWork::Discharge(&discharge)))
 }

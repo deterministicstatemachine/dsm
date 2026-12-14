@@ -7,7 +7,13 @@
 //! - A credit (a peer's debit this device received): read the payer's bundle under its locator (a bounded wait),
 //!   bind it to the debit Core accepted, prove this device's own carry from it, check it against the native post-state,
 //!   keep it.
-//! - A faucet claim: the reserve-lineage carry is not wired here yet; the row says so.
+//! - A faucet claim: build RC_g, the reserve-lineage carry of the claim's release, from the newest reserve carry
+//!   published under its generation's locator (authenticated by Core's reads of two reserve cells), catching up only
+//!   forward through releases Core reads final, or from R_0 when no carry is published below it within
+//!   [`RESERVE_CATCH_UP_AT_MOST`] generations of it; publish each RC built once its release reads final; then prove the
+//!   claim's carry from RC_g, check it against the native post-state, keep it.
+//! - Any other position (no transfer debit, a credit source the carry does not cover): an `uncovered` row naming
+//!   what it is. The narrowed carry does not cover it, and every later carry of the register rests on it.
 //!
 //! Whatever a job comes to, native acceptance already happened and is untouched. A job that cannot finish records a
 //! FAIL with its reason, and every later carry of the register fails with it (each rests on its parent): nothing is
@@ -17,18 +23,27 @@ use std::sync::mpsc;
 use std::sync::Mutex;
 
 use dsm::common::domain_tags as tags;
-use dsm::economic::credit::CreditSource;
+use dsm::economic::credit::{CreditSource, CreditSourceNativeReserveRelease};
 use dsm::economic::lineage::AdmittedEconomicPosition;
+use dsm::economic::native_reserve::{NativeReserveState, SuccessorRead, VerifiedRelease};
+use econ_aggregation::endpoint::{accept_reserve_head, reserve_cells_to_read, ReserveCell, ReserveHead};
 
 use super::bind::{self, NativeDebit, NativeOwn};
 use super::engine::{self, Node, RawCredit, RawStep, Recorder, D32};
 use super::store::{self, Check, MetricsRow, Verdict};
 use super::{history, meter, transport};
 
-/// The payee reads the payer's locator this many times at most, `FETCH_SPACING` apart, before it records the
-/// payer's carry missing.
-const FETCH_ATTEMPTS: u64 = 90;
+/// The payee reads the payer's locator this many times at most, `FETCH_SPACING` apart (ten minutes, counted from the
+/// start of the payee's own job), before it records the payer's carry missing: long enough for the payer's whole
+/// debit carry on the phones, so a slow carry is measured rather than counted missing.
+const FETCH_ATTEMPTS: u64 = 300;
 const FETCH_SPACING: std::time::Duration = std::time::Duration::from_secs(2);
+/// A reserve cell read that is not decided yet (held at the leader, or unavailable) is read again this many times at
+/// most, `FETCH_SPACING` apart.
+const RESERVE_READ_ATTEMPTS: u64 = 60;
+/// How many generations below a claim's the claimant looks for a published reserve carry to extend. Past this, the
+/// claim's row is a FAIL: no catch-up reconstructs the reserve's history from further back.
+pub const RESERVE_CATCH_UP_AT_MOST: u64 = 8;
 
 /// One admitted position of this device, and what the job needs of the device and the runtime.
 pub struct Job {
@@ -99,7 +114,7 @@ fn run_queue(receive: mpsc::Receiver<Job>) {
 
 fn run(job: &Job, ready: &Result<(), String>, native_since: &meter::Snapshot) -> MetricsRow {
     let native = meter::snapshot().since(native_since);
-    let scope = meter::proof_scope();
+    let scope = meter::proof_scope(job.position);
     let before = meter::snapshot();
     log::info!("[econ-proof] job-start position={}", job.position);
     let mut row = match ready {
@@ -188,8 +203,13 @@ fn parent_carry(position: u64) -> Result<Option<Node>, String> {
     if prev == 0 {
         return Ok(None);
     }
-    let bytes = store::with(|s| s.carry_at(prev))?
-        .ok_or(format!("no carry at the parent position {prev}: every later carry rests on it"))?;
+    let Some(bytes) = store::with(|s| s.carry_at(prev))? else {
+        let row = match store::with(|s| s.last_row(prev))? {
+            Some((role, verdict, reason)) => format!("its row: {role} {verdict} {reason}"),
+            None => "no row: the benchmark did not work on it in this build".into(),
+        };
+        return Err(format!("no carry at the parent position {prev} ({row}): every later carry rests on it"));
+    };
     engine::decode_node(&bytes).map(Some)
 }
 
@@ -219,26 +239,35 @@ fn prove(job: &Job) -> MetricsRow {
             return row;
         }
     };
-    let source = own.witness_decoded.credit_sources.first().cloned();
-    match source {
-        None => debit(job, own),
-        Some(CreditSource::ValidatedPeerDebit(src)) => credit(job, own, src.peer_genesis, src.peer_devid, src.peer_economic_position),
-        Some(CreditSource::NativeReserveRelease(_)) => {
-            let mut row = MetricsRow::new("faucet", position);
-            let mut rec = Recorder::new(format!("faucet position={position}"));
-            let raw = raw_step(job, &own, Vec::new());
-            row.reason = match engine::prove_faucet(&raw, &[], &mut rec) {
-                Ok(_) => "a faucet carry with no reserve carry wired".into(),
-                Err(why) => why,
-            };
-            row
-        }
-        Some(other) => {
-            let mut row = MetricsRow::new("unknown", position);
-            row.reason = format!("a credit source the carry does not cover (class {:#06x})", other.class());
-            row
-        }
+    let sources = &own.witness_decoded.credit_sources;
+    if sources.len() > 1 {
+        return uncovered(position, format!("a position with {} credit sources", sources.len()));
     }
+    match sources.first().cloned() {
+        None => match transfer_debit(job, &own) {
+            Ok(()) => debit(job, own),
+            Err(why) => uncovered(position, format!("no credit source and not a transfer debit ({why})")),
+        },
+        Some(CreditSource::ValidatedPeerDebit(src)) => credit(job, own, src.peer_genesis, src.peer_devid, src.peer_economic_position),
+        Some(CreditSource::NativeReserveRelease(src)) => faucet(job, own, &src),
+        Some(other) => uncovered(position, format!("a credit source of class {:#06x}", other.class())),
+    }
+}
+
+/// A row for a position the narrowed carry does not cover: what it is, and that every later carry rests on it.
+fn uncovered(position: u64, what: String) -> MetricsRow {
+    let mut row = MetricsRow::new("uncovered", position);
+    row.reason = format!(
+        "position {position}: {what}, which the narrowed carry does not cover; every later carry of this register rests on it"
+    );
+    row
+}
+
+/// Whether the position is a transfer debit as Core produced it (its decoding, without its signatures).
+fn transfer_debit(job: &Job, own: &Own) -> Result<(), String> {
+    let (network, _, _) = network_and_set()?;
+    let raw = raw_step(job, own, network);
+    econ_vault_step::econ::debit_step_unsigned(&raw.inputs()?).map(|_| ()).map_err(|e| format!("Core's debit: {e:?}"))
 }
 
 fn raw_step(job: &Job, own: &Own, network: Vec<u8>) -> RawStep {
@@ -338,6 +367,203 @@ fn credit(job: &Job, own: Own, payer_genesis: D32, payer_device: D32, payer_posi
     row.stages = rec.stages;
     settle(&mut row, outcome);
     row
+}
+
+// ── A faucet claim ──────────────────────────────────────────────────────────
+
+fn faucet(job: &Job, own: Own, src: &CreditSourceNativeReserveRelease) -> MetricsRow {
+    let position = job.position;
+    let mut row = MetricsRow::new("faucet", position);
+    let mut rec = Recorder::new(format!("faucet position={position}"));
+    let outcome = (|| -> Result<(), String> {
+        let (network, set_id, set) = network_and_set()?;
+        let g = src.generation;
+        let top = g.checked_sub(1).ok_or("a release at generation 0")?;
+        let r0 = crate::sdk::native_reserve::genesis_state(&network).map_err(|e| format!("R_0: {e}"))?;
+        if r0.storage_set_id() != &set_id {
+            return Err("R_0 commits another register set than the wallet's".into());
+        }
+        // The newest published reserve carry below the claim's generation, authenticated as DSM's; R_0 if none is
+        // published and R_0 is within reach.
+        let base = reserve_base(job, &set, &set_id, &r0, top, &mut row)?;
+        let (mut parent, mut siblings, mut step, from) = match base {
+            None => (None, history::first(), *r0.predecessor(), 0),
+            Some((node, c, siblings)) => (Some(node), siblings, c.step, c.generation),
+        };
+        log::info!("[econ-proof] reserve faucet position={position} generation={g} extends generation {from}");
+        // Forward only: each next release as Core reads it final at its parent's successor cell.
+        let mut release_g = Vec::new();
+        for n in from.saturating_add(1)..=g {
+            let state = r0.at_generation(n - 1, step).map_err(|e| format!("R_{}: {e}", n - 1))?;
+            let (release, child) = final_successor(&job.runtime, &set, &state, n - 1)?;
+            let envelope = release.envelope_bytes;
+            if n == g && dsm::economic::native_reserve::release_evidence_addr(&envelope) != src.release_evidence_addr {
+                return Err(format!("the release final at generation {g} is not the one this claim names"));
+            }
+            let rc = engine::extend_reserve(parent.as_ref(), &envelope, &siblings, &mut rec)?;
+            let c = engine::reserve_carry_of(&rc)?;
+            if (c.generation, c.root, c.step) != (n, child.root(), *child.predecessor()) {
+                return Err(format!("RC_{n} is not the reserve state Core read at generation {n}"));
+            }
+            let next = history::next(&siblings, &c.entry())?;
+            let bundle = transport::encode_reserve_bundle(&transport::ReserveBundle { carry: rc.clone(), siblings: next.clone() })?;
+            let published = job
+                .runtime
+                .block_on(transport::publish_reserve(&set, &set_id, n, &bundle))
+                .map_err(|e| format!("publishing RC_{n}: {e}"))?;
+            log::info!(
+                "[econ-proof] reserve published generation={n} bytes={} members_took_object={} members_took_index={}",
+                bundle.len(),
+                published.took_object,
+                published.took_index
+            );
+            if published.took_object == 0 || published.took_index == 0 {
+                return Err(format!("no member took RC_{n} or its index entry"));
+            }
+            parent = Some(rc);
+            siblings = next;
+            step = c.step;
+            if n == g {
+                release_g = envelope;
+            }
+        }
+        let reserve = parent.ok_or("no reserve carry at the claim's generation")?;
+        let witness = history_for(position)?;
+        let raw = raw_step(job, &own, network);
+        let carry = engine::prove_faucet(&raw, &release_g, &reserve, &witness, &mut rec)?;
+        let s = own_check(&carry, &native_own(job, &own, set_id), "faucet", &mut row)?;
+        row.carry_bytes = keep(position, "faucet", &carry, &witness, &s)?;
+        Ok(())
+    })();
+    row.stages = rec.stages;
+    settle(&mut row, outcome);
+    row
+}
+
+/// Core's reading of a reserve successor cell, as the reserve head check takes it: a release's child root and its
+/// address (the child's predecessor step).
+fn reserve_cell(read: &SuccessorRead) -> ReserveCell {
+    match read {
+        SuccessorRead::Final { child, .. } => ReserveCell::Final { child_root: child.root(), release_addr: *child.predecessor() },
+        SuccessorRead::LeaderHeld { child, .. } => {
+            ReserveCell::LeaderHeld { child_root: child.root(), release_addr: *child.predecessor() }
+        }
+        SuccessorRead::Open => ReserveCell::Open,
+        SuccessorRead::Unavailable(_) => ReserveCell::Unavailable,
+    }
+}
+
+fn read_cell(runtime: &tokio::runtime::Handle, set: &crate::sdk::storage_set::StorageSet, state: &NativeReserveState) -> ReserveCell {
+    match runtime.block_on(crate::sdk::native_reserve::read_successor(set, state)) {
+        Ok(read) => reserve_cell(&read),
+        Err(e) => {
+            log::info!("[econ-proof] reserve cell of generation {} unread: {e}", state.generation());
+            ReserveCell::Unavailable
+        }
+    }
+}
+
+/// The release Core reads final at `state`'s successor cell, and the state it installs; read again while the cell is
+/// held at the leader or unavailable, at most [`RESERVE_READ_ATTEMPTS`] times.
+fn final_successor(
+    runtime: &tokio::runtime::Handle,
+    set: &crate::sdk::storage_set::StorageSet,
+    state: &NativeReserveState,
+    generation: u64,
+) -> Result<(VerifiedRelease, NativeReserveState), String> {
+    let mut last = String::new();
+    for attempt in 1..=RESERVE_READ_ATTEMPTS {
+        match runtime.block_on(crate::sdk::native_reserve::read_successor(set, state)) {
+            Ok(SuccessorRead::Final { release, child }) => return Ok((*release, child)),
+            Ok(SuccessorRead::Open) => return Err(format!("R_{generation}'s successor cell is open: no release succeeds it")),
+            Ok(SuccessorRead::LeaderHeld { .. }) => last = "held at the leader, not final yet".into(),
+            Ok(SuccessorRead::Unavailable(missing)) => last = format!("unavailable ({missing:?})"),
+            Err(e) => last = format!("unread ({e})"),
+        }
+        if attempt < RESERVE_READ_ATTEMPTS {
+            std::thread::sleep(FETCH_SPACING);
+        }
+    }
+    Err(format!("R_{generation}'s successor cell after {RESERVE_READ_ATTEMPTS} reads: {last}"))
+}
+
+/// The newest reserve carry published at a generation from `top` down (at most [`RESERVE_CATCH_UP_AT_MOST`] of them)
+/// that Core's reads authenticate as DSM's: the parent's successor cell final with the carry's release, the head's
+/// final with a later one (the claim's own release or one to catch up through). With the siblings of its next leaf.
+/// None when nothing is published there and the search reached generation 1: the lineage starts at R_0.
+fn reserve_base(
+    job: &Job,
+    set: &crate::sdk::storage_set::StorageSet,
+    set_id: &D32,
+    r0: &NativeReserveState,
+    top: u64,
+    row: &mut MetricsRow,
+) -> Result<Option<(Node, econ_vault_step::reserve::Carry, Vec<D32>)>, String> {
+    if top == 0 {
+        return Ok(None);
+    }
+    let lowest = top.saturating_sub(RESERVE_CATCH_UP_AT_MOST - 1).max(1);
+    let mut reasons: Vec<String> = Vec::new();
+    for generation in (lowest..=top).rev() {
+        row.fetch_attempts += 1;
+        let found = match job.runtime.block_on(transport::reserve_candidates(set, set_id, generation)) {
+            Ok(found) => found,
+            Err(e) => {
+                reasons.push(format!("generation {generation}: reading the locator: {e}"));
+                continue;
+            }
+        };
+        row.candidates_read += found.read as u64;
+        reasons.extend(found.passed_over.into_iter().map(|why| format!("generation {generation}: {why}")));
+        for b in found.bundles {
+            match authenticate_reserve(&job.runtime, set, set_id, r0, &b.carry) {
+                Ok(c) => return Ok(Some((b.carry, c, b.siblings))),
+                Err(why) => reasons.push(format!("generation {generation}: {why}")),
+            }
+        }
+    }
+    if lowest == 1 {
+        log::info!("[econ-proof] reserve: no carry published at generations 1..={top}; the lineage starts at R_0");
+        return Ok(None);
+    }
+    reasons.dedup();
+    Err(format!(
+        "no reserve carry to extend at generations {lowest}..={top}{}",
+        if reasons.is_empty() { String::new() } else { format!(": {}", reasons.join("; ")) }
+    ))
+}
+
+/// A published reserve carry authenticated as DSM's reserve state by Core's reads of its two cells
+/// (`accept_reserve_head`), read again while a cell is undecided. The head's cell must be final with a later release:
+/// the claim being proven was admitted after it.
+fn authenticate_reserve(
+    runtime: &tokio::runtime::Handle,
+    set: &crate::sdk::storage_set::StorageSet,
+    set_id: &D32,
+    r0: &NativeReserveState,
+    carry: &Node,
+) -> Result<econ_vault_step::reserve::Carry, String> {
+    let c = engine::reserve_carry_of(carry)?;
+    let cells = reserve_cells_to_read(&c).ok_or("a reserve carry at generation 0")?;
+    let parent = r0.at_generation(cells.parent.0, cells.parent.1).map_err(|e| format!("R_{}: {e}", cells.parent.0))?;
+    let head = r0.at_generation(cells.head.0, cells.head.1).map_err(|e| format!("R_{}: {e}", cells.head.0))?;
+    let mut last = String::new();
+    for attempt in 1..=RESERVE_READ_ATTEMPTS {
+        let (p, h) = (read_cell(runtime, set, &parent), read_cell(runtime, set, &head));
+        match accept_reserve_head(&carry.0, &carry.1, set_id, p, h) {
+            Ok(ReserveHead::Behind(c)) => return Ok(c),
+            Ok(ReserveHead::Current(_)) => {
+                return Err("the carry is the reserve's head: no later release is held, yet a claim past it was admitted".into())
+            }
+            Ok(ReserveHead::Pending) => last = "a cell is held at the leader, not final yet".into(),
+            Ok(ReserveHead::Unavailable) => last = "a cell is unavailable".into(),
+            Err(refused) => return Err(format!("refused as the reserve's state: {refused:?}")),
+        }
+        if attempt < RESERVE_READ_ATTEMPTS {
+            std::thread::sleep(FETCH_SPACING);
+        }
+    }
+    Err(format!("its cells after {RESERVE_READ_ATTEMPTS} reads: {last}"))
 }
 
 /// This device's carry checked against its native post-state (the proof verified, then bound), with the check's

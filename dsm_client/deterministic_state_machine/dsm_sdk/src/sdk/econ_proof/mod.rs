@@ -12,8 +12,11 @@
 //! - A missing, late, invalid or unbound carry is a FAIL row, never a fallback ([`store`]).
 //! - What each proof cost, what was read on each path and at which positions ([`meter`]), goes to the rows; times come
 //!   from the log's own stamps on the host (`scripts/econ_bench.py`), as no clock is read here.
-//! - The faucet claim's carry is the reserve-lineage carry, built apart: [`engine::prove_faucet`] is where it plugs
-//!   in, and until then a faucet position's row is a FAIL saying so.
+//! - A faucet claim's carry rests on RC_g, the reserve-lineage carry of its release: built from the newest reserve
+//!   carry published under its generation's locator, authenticated by Core's reads of two reserve cells, extended
+//!   forward only, published for the next claimant once its release reads final ([`job`], [`transport`]).
+//! - A position the narrowed carry does not cover is an `uncovered` row; every later carry of the register fails on
+//!   it, naming it.
 
 pub mod bind;
 pub mod engine;

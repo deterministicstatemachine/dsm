@@ -1495,6 +1495,9 @@ pub(crate) async fn finish_admission(
     // admission the head still carries. A duplicate returns the admitted
     // outcome; a superseded one refuses before anything is signed or written.
     let finishing = admission_finish_lock().lock().await;
+    // The benchmark proves only successor steps: no other admission reaches it.
+    #[cfg(feature = "econ-proof")]
+    let successor_step = matches!(substrate, AdmittedSubstrate::Dsm);
     let outcome = finish_locked(
         core,
         network_id,
@@ -1510,8 +1513,10 @@ pub(crate) async fn finish_admission(
     drop(finishing);
     // The benchmark's carry is proven after the fact, on its own thread; the outcome is returned unchanged.
     #[cfg(feature = "econ-proof")]
-    if let Ok(admitted) = &outcome {
-        crate::sdk::econ_proof::admitted(core, admitted.economic_position);
+    if successor_step {
+        if let Ok(admitted) = &outcome {
+            crate::sdk::econ_proof::admitted(core, admitted.economic_position);
+        }
     }
     outcome
 }

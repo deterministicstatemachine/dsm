@@ -1,22 +1,23 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! The econ-proof module's own tests: the two engines pinned apart and refusing each other's proofs; the history
-//! witness kept from the last merge alone; and, from Core's repeated-payments vector (every object in it passed Core's
-//! checks through the production route), the payer's carry and the payee's credit carry made by this module's engine,
-//! the bundle bound to the native debit, and every refusal the owner named.
+//! witness kept from the last merge alone; from Core's repeated-payments vector (every object in it passed Core's
+//! checks through the production route), A's faucet claim carried from RC_1, the payer's carry and the payee's credit
+//! carry made by this module's engine, the bundle bound to the native debit, and every refusal the owner named; and,
+//! from the faucet reserve's lineage vector (Core's verdicts on three releases in a row), the reserve-lineage carry
+//! extended forward, its bundle, and each claim bound to its own release's carry.
 
 use super::bind::{self, NativeDebit, NativeOwn};
 use super::engine::{self, Node, RawCredit, RawStep, Recorder, D32};
 use super::history;
-use econ_aggregation::{
-    aggregate_economic, aggregate_economic_work, EconomicDischarge, EconomicFacts, EconomicMerge, EconomicStep,
-    EconomicStepKind, EconomicWork, GuestVersion, OutputClaims,
-};
+use super::transport;
+use econ_aggregation::{aggregate_economic, GuestVersion, OutputClaims};
 use econ_isa::Prover as _;
 use econ_vault_step as vs;
 use std::collections::BTreeMap;
 
 const VECTOR: &[u8] = include_bytes!("../../../../../../research/leanvm_econ/vectors/economic_credit_repeated.bin");
+const RESERVE_VECTOR: &[u8] = include_bytes!("../../../../../../research/leanvm_econ/vectors/reserve_lineage.bin");
 
 const NS_MANIFEST: &str = "DSM/economic-admission-manifest/v1";
 const NS_WITNESS: &str = "DSM/economic-transition-witness/v1";
@@ -79,26 +80,21 @@ fn each_engine_refuses_the_others_proof() {
     .expect("the economic engine proves");
     assert!(econ_node.1.verify_economic(&econ_node.0), "the economic engine accepts its own proof");
 
-    // The economic proof, read by the vault engine.
-    let as_vault = vault_aggregation::AggregateProof::from_bytes(&econ_node.1.to_bytes())
-        .zip(vault_aggregation::AggregateClaims::from_bytes(&econ_node.0.claims.to_bytes()));
-    if let Some((proof, claims)) = as_vault {
-        assert!(!proof.verify(&claims), "the vault engine accepted an economic proof");
-    }
-    // The vault proof, read by the economic engine, as either of its programs.
+    // The economic proof, read by the vault engine: its bytes decode, and the proof is refused.
+    let proof = vault_aggregation::AggregateProof::from_bytes(&econ_node.1.to_bytes())
+        .expect("the economic proof's bytes decode for the vault engine");
+    let claims = vault_aggregation::AggregateClaims::from_bytes(&econ_node.0.claims.to_bytes())
+        .expect("the economic claims' bytes decode for the vault engine");
+    assert!(!proof.verify(&claims), "the vault engine accepted an economic proof");
+    // The vault proof, read by the economic engine, as either of its programs: the bytes decode, and it is refused.
     let vault_bytes = vault_proof.to_bytes();
     let claims_bytes = vault_claims.to_bytes();
-    if let Some((proof, claims)) = econ_aggregation::AggregateProof::from_bytes(&vault_bytes)
-        .zip(econ_aggregation::AggregateClaims::from_bytes(&claims_bytes))
-    {
-        assert!(!proof.verify(&claims), "the economic engine's first program accepted a vault proof");
-    }
-    if let Some(proof) = econ_aggregation::AggregateProof::from_bytes_of(GuestVersion::V2, &vault_bytes) {
-        if let Some(claims) = econ_aggregation::AggregateClaims::from_bytes(&claims_bytes) {
-            let economic = econ_aggregation::EconomicClaims { claims, economic: None };
-            assert!(!proof.verify_economic(&economic), "the economic engine accepted a vault proof");
-        }
-    }
+    let proof = econ_aggregation::AggregateProof::from_bytes(&vault_bytes).expect("the vault proof decodes as V1");
+    let claims = econ_aggregation::AggregateClaims::from_bytes(&claims_bytes).expect("the vault claims decode");
+    assert!(!proof.verify(&claims), "the economic engine's first program accepted a vault proof");
+    let proof = econ_aggregation::AggregateProof::from_bytes_of(GuestVersion::V2, &vault_bytes).expect("the vault proof decodes as V2");
+    let economic = econ_aggregation::EconomicClaims { claims, economic: None };
+    assert!(!proof.verify_economic(&economic), "the economic engine accepted a vault proof");
 }
 
 // ── The history witness ─────────────────────────────────────────────────────
@@ -186,51 +182,31 @@ fn credit_of(r: RawStep) -> RawCredit {
     }
 }
 
-fn facts(kids: Vec<(usize, Vec<D32>)>) -> EconomicFacts {
-    EconomicFacts {
-        kids,
-        authority: None,
-        successor: None,
-        credit_successor: None,
-        faucet_successor: None,
-        release: None,
-        source: None,
-        successor_run: None,
-    }
-}
-
-fn proven(made: Result<(econ_aggregation::EconomicClaims, econ_aggregation::AggregateProof, econ_isa::Stats), econ_aggregation::AggregateError>) -> Node {
-    let (claims, proof, _) = made.expect("a proof");
-    (claims, proof)
-}
-
-/// Test only: A's faucet claim at position 1 in Core's vector, a generation-1 release from R_0, proven as the research
-/// build proves it, to give A's debit at 2 a parent. The wallet itself proves no faucet claim until the reserve-lineage
-/// carry is wired ([`engine::prove_faucet`]).
+/// A's faucet claim at position 1 in Core's vector, a generation-1 release from R_0, as the wallet proves it: RC_1
+/// from R_0 ([`engine::extend_reserve`]), then A's carry of the claim discharged against it ([`engine::prove_faucet`]).
 fn vector_faucet_carry(f: &BTreeMap<&'static str, &'static [u8]>) -> Node {
-    use vs::econ_final_program as fp;
-    type P = econ_prover::StableProver;
-    let w = |kids: &[Node], work: EconomicWork<'_>| proven(aggregate_economic_work::<P>(kids, 1, work));
-    let (first, release) = vs::econ_program::vector_faucet(f, vs::econ_program::Side::A).expect("the faucet claim");
-    let faucet = vs::econ::faucet_step(&first, release).expect("Core's faucet claim");
-    let step = EconomicStep { step: EconomicStepKind::Faucet(faucet.clone()), position_prev: 0, root_prev: first.root_prev };
-    let step1 = proven(aggregate_economic::<P>(&[], vec![], vec![], None, OutputClaims::All, 1, &[], Some(&step)));
-    let owed = fp::Owed::of_faucet(&faucet);
-    let merge = EconomicMerge { claim: first.claim.to_vec(), owed, history: history::first() };
-    let carry = w(&[step1], EconomicWork::Merge(&merge));
-    let o = &faucet.owed;
-    let fa = fp::authority_fact_of(first.authority).expect("Core's authority");
-    let succ = fp::faucet_successor_fact_unchecked(first.successor, &o[3].key, &o[3].message);
-    let rel = fp::release_fact_unchecked(release);
-    let leaf_a = w(&[], EconomicWork::Facts(&EconomicFacts { authority: Some(first.authority.to_vec()), ..facts(vec![]) }));
-    let leaf_s = w(
-        &[],
-        EconomicWork::Facts(&EconomicFacts { faucet_successor: Some((first.successor.to_vec(), o[3].key, o[3].message)), ..facts(vec![]) }),
+    let (_, release) = vs::econ_program::vector_faucet(f, vs::econ_program::Side::A).expect("the faucet claim");
+    let mut rec = Recorder::new("faucet position=1".into());
+    let rc1 = engine::extend_reserve(None, release, &history::first(), &mut rec).expect("RC_1 from R_0");
+    let a1 = engine::prove_faucet(&raw(f, "a", 1), release, &rc1, &history::first(), &mut rec).expect("A's faucet carry");
+    let names: Vec<&str> = rec.stages.iter().map(|s| s.stage.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "reserve 1 release leaf",
+            "reserve 1 step",
+            "reserve 1 entry authority leaf",
+            "reserve 1 discharge",
+            "faucet step",
+            "faucet merge",
+            "faucet successor leaf",
+            "authority leaf",
+            "facts",
+            "reserve fact",
+            "discharge",
+        ]
     );
-    let leaf_r = w(&[], EconomicWork::Facts(&EconomicFacts { release: Some(release.to_vec()), ..facts(vec![]) }));
-    let n2 = w(&[leaf_a, leaf_s], EconomicWork::Facts(&facts(vec![(0, vec![fa]), (1, vec![succ])])));
-    let all = w(&[n2, leaf_r], EconomicWork::Facts(&facts(vec![(0, vec![fa, succ]), (1, vec![rel])])));
-    w(&[carry, all], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 }))
+    a1
 }
 
 fn set_id(r: &RawStep) -> D32 {
@@ -268,6 +244,16 @@ fn a_payment_carried_end_to_end_and_every_unbound_carry_refused() {
     engine::init().expect("the engines");
     let f = fields();
     let a1 = vector_faucet_carry(&f);
+    let a1_raw = raw(&f, "a", 1);
+    let a1_own = NativeOwn {
+        set_id: set_id(&a1_raw),
+        genesis: a1_raw.genesis,
+        device: a1_raw.device,
+        position: 1,
+        root: root(&f, "a", 1),
+        claim_entry: dsm::storage_cell::entry_digest(&a1_raw.claim),
+    };
+    bind::check_own_carry(&a1, &a1_own).expect("A's faucet carry is its native post-state");
     let a2_raw = raw(&f, "a", 2);
     let mut rec = Recorder::new("payer position=2".into());
     let a2 = engine::prove_debit(&a2_raw, &a1, &history::next(&history::first(), &history::entry_of(&a1.0.economic.expect("A1 states"))).expect("A's witness for 2"), &mut rec)
@@ -378,11 +364,95 @@ fn the_locator_names_payer_device_and_position() {
     assert_ne!(l, super::transport::locator(&[9; 32], &[2; 32], 3));
 }
 
+// ── The faucet reserve's lineage ────────────────────────────────────────────
+
+fn reserve_field(f: &BTreeMap<&'static str, &'static [u8]>, row: &str, name: &str) -> &'static [u8] {
+    f[format!("{row}_{name}").as_str()]
+}
+
+/// A row of the reserve vector: the claimant's position as the SDK reads it off the device, and its release.
+fn reserve_row(f: &BTreeMap<&'static str, &'static [u8]>, row: &str) -> (RawStep, &'static [u8]) {
+    let d = |name: &str| -> D32 { reserve_field(f, row, name).try_into().expect("32 bytes") };
+    let raw = RawStep {
+        network: f["network"].to_vec(),
+        genesis: d("genesis"),
+        device: d("device"),
+        position_prev: u64::from_be_bytes(reserve_field(f, row, "position_prev").try_into().expect("8 bytes")),
+        root_prev: d("root_prev"),
+        claim: reserve_field(f, row, "claim").to_vec(),
+        manifest: reserve_field(f, row, "manifest").to_vec(),
+        witness: reserve_field(f, row, "witness").to_vec(),
+        successor: reserve_field(f, row, "successor").to_vec(),
+        authority: reserve_field(f, row, "authority").to_vec(),
+    };
+    (raw, reserve_field(f, row, "release"))
+}
+
+/// The reserve lineage carried forward as claimants carry it: RC_1 from R_0, published with the siblings of leaf 2,
+/// extended to RC_2 by the next release; each carry the state Core's verdicts name. Every extension Core refuses is
+/// refused before anything is proven. B's claim at generation 2 is discharged against RC_2 and refused against RC_1,
+/// a valid carry of another release.
 #[test]
-fn a_faucet_position_has_no_carry_until_the_reserve_carry_is_wired() {
-    let f = fields();
+fn the_reserve_lineage_carried_forward_and_each_claim_bound_to_its_release() {
+    engine::init().expect("the engines");
+    let f = vs::econ::vector_fields(RESERVE_VECTOR).expect("the reserve vector");
+    let set_id: D32 = f["storage_set_id"].try_into().expect("32 bytes");
+    let (_, rel1) = reserve_row(&f, "g1");
+    let (g2, rel2) = reserve_row(&f, "g2");
+    let (_, rel3) = reserve_row(&f, "g3c");
+    assert_eq!(g2.position_prev, 0, "B's claim is at its register's first position");
+
+    let mut rec = Recorder::new("reserve".into());
+    let rc1 = engine::extend_reserve(None, rel1, &history::first(), &mut rec).expect("RC_1 from R_0");
+    assert!(engine::verify(&rc1), "RC_1 verifies");
+    let c1 = engine::reserve_carry_of(&rc1).expect("RC_1 is a reserve carry");
+    assert_eq!(c1.generation, 1);
+    assert_eq!((c1.root, c1.digest), (d32(&f, "g1_x"), d32(&f, "g1_d")), "RC_1 is the state Core's verdict names");
+
+    // Published with the siblings of leaf 2; a reader takes it for generation 1 under the set, and nothing else.
+    let s2 = history::next(&history::first(), &c1.entry()).expect("the siblings of leaf 2");
+    let bundle = transport::ReserveBundle { carry: rc1.clone(), siblings: s2.clone() };
+    let read = transport::decode_reserve_bundle(&transport::encode_reserve_bundle(&bundle).expect("encodes")).expect("decodes");
+    transport::reserve_bundle_names(&read, &set_id, 1).expect("RC_1's bundle names generation 1");
+    transport::reserve_bundle_names(&read, &set_id, 2).expect_err("not generation 2's");
+    transport::reserve_bundle_names(&read, &[0x77; 32], 1).expect_err("not another set's");
+    let stale = transport::ReserveBundle { carry: rc1.clone(), siblings: history::first() };
+    transport::reserve_bundle_names(&stale, &set_id, 1).expect_err("siblings that do not show leaf 2 empty");
+    let why = transport::decode_reserve_bundle(&[]).err().expect("nothing is no bundle");
+    assert!(why.contains("cut short"), "{why}");
+    assert_ne!(transport::reserve_locator(&set_id, 1), transport::reserve_locator(&set_id, 2));
+    assert_ne!(transport::reserve_locator(&set_id, 1), transport::reserve_locator(&[0x77; 32], 1));
+
+    // What Core refuses is refused before any proof.
+    let proven = rec.stages.len();
+    engine::extend_reserve(Some(&rc1), rel3, &s2, &mut rec).expect_err("generation 3 does not succeed generation 1");
+    engine::extend_reserve(None, rel2, &history::first(), &mut rec).expect_err("generation 2 does not succeed R_0");
+    engine::extend_reserve(Some(&rc1), rel2, &history::first(), &mut rec).expect_err("stale siblings");
+    engine::extend_reserve(Some(&rc1), rel1, &s2, &mut rec).expect_err("release 1 again");
+    assert_eq!(rec.stages.len(), proven, "nothing was proven for a refused extension");
+
+    let rc2 = engine::extend_reserve(Some(&rc1), rel2, &s2, &mut rec).expect("RC_2 extends RC_1");
+    let c2 = engine::reserve_carry_of(&rc2).expect("RC_2 is a reserve carry");
+    assert_eq!((c2.generation, c2.root, c2.digest), (2, d32(&f, "g2_x"), d32(&f, "g2_d")), "RC_2 is Core's state");
+    assert_eq!(c2.step_prev, c1.step, "RC_2's parent cell is R_1's");
+
+    // B's claim, bound to its own release's carry.
     let mut rec = Recorder::new("faucet position=1".into());
-    let why = engine::prove_faucet(&raw(&f, "a", 1), &[], &mut rec).expect_err("no faucet carry");
-    assert!(why.contains("no reserve carry"), "{why}");
-    assert!(rec.stages.is_empty());
+    let why = engine::prove_faucet(&g2, rel2, &rc1, &history::first(), &mut rec).expect_err("RC_1 is another release's carry");
+    assert!(why.contains("reserve carry's"), "{why}");
+    engine::prove_faucet(&g2, rel1, &rc2, &history::first(), &mut rec).expect_err("another release than the claim's");
+    let b = engine::prove_faucet(&g2, rel2, &rc2, &history::first(), &mut rec).expect("B's faucet carry from RC_2");
+    let own = NativeOwn {
+        set_id,
+        genesis: g2.genesis,
+        device: g2.device,
+        position: 1,
+        root: d32(&f, "g2_root"),
+        claim_entry: dsm::storage_cell::entry_digest(&g2.claim),
+    };
+    bind::check_own_carry(&b, &own).expect("B's carry is its native post-state");
+    // A claim at a later position is refused: the step proves the activation state only.
+    let later = RawStep { position_prev: 1, ..g2 };
+    let why = engine::prove_faucet(&later, rel2, &rc2, &history::first(), &mut rec).expect_err("a claim at position 2");
+    assert!(why.contains("first position only"), "{why}");
 }

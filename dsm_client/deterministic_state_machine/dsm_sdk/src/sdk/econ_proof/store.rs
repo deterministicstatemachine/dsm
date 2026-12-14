@@ -147,6 +147,18 @@ impl Store {
             .map_err(sql)
     }
 
+    /// The role, verdict and reason of the last row recorded for `position`.
+    pub fn last_row(&self, position: u64) -> Result<Option<(String, String, String)>, String> {
+        self.conn
+            .query_row(
+                "SELECT role, verdict, reason FROM econ_metrics WHERE position = ?1 ORDER BY rowid DESC LIMIT 1",
+                params![i64_of(position)?],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(sql)
+    }
+
     /// Records one job's row (and its verdict for the position), and appends it to the TSV file.
     pub fn record(&mut self, row: &MetricsRow) -> Result<i64, String> {
         let tx = self.conn.transaction().map_err(sql)?;
