@@ -1,0 +1,902 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! A SoFi conditional position whole: a market vault at its accepted genesis, a trader's setup, `P` and a signed `F`,
+//! the claim `AuthorizedSofiResolutionClaim::new(F, P)` its `K_root(q)` holds, the exercise every key of its route holds
+//! (`SofiExercise`, as `exercise::exercise_from_objects` builds it, with each leg's record and the one proof of them,
+//! `vault_proof::LegSteps::prove`), the trader core `T°` and `E`, and Core's verdicts. Built with DSM Core's public API
+//! only.
+//!
+//! The swap is SoFi's own fixture shape (`validation.rs` `fixtures::swap_fixture_over`, which is `cfg(test)`), laid out
+//! here with public constructors: one hop through a market vault of two fixture tokens, from the vault's accepted
+//! genesis (`lineage::kept_genesis_accepted` over the owner's `SofiVaultCreate`), so the leg's parent is
+//! `LegParent::Genesis` and its chain `VaultChain::from_genesis`; the trader spends 1,000 of 50,000.
+//!
+//! ## The vector (`vectors/sofi_resolution.bin`)
+//!
+//! Each field is its name's length (one byte), its name, its length (four bytes, big-endian), its bytes. `rows` (the
+//! row names, comma separated) once, then for each row, every field prefixed `{row}_`:
+//!
+//! - `kind`: `position` (a whole position) or `exercise` (an exercise read alone);
+//! - `exercise`: the exercise's bytes, as a key holds them;
+//! - `recognized`: `yes` or `no`, Core's `exercise::recognize_exercise(bytes).is_some()`;
+//! - `records`: the exercise's record count (u32 big-endian), `proof_len` its proof's length (u32 big-endian), as
+//!   `SofiExercise::decode` reads them (absent when the bytes do not decode);
+//! - `verdict`: for `position` rows Core's resolution (`realized`, `void`, `invalid: ...`, or `refused: ...`); for
+//!   `exercise` rows `recognized` or `refused: ` and why the row is refused (Core's recognizer says only `None`).
+//!
+//! A `position` row also has `claim` (what `K_root(q)` holds), `core` (`CCB(T°)`), `e`, `realize_root`, `void_root`,
+//! `root_after` (the root the verdict installs; absent for `invalid`), `vault_id`, `genesis_root`, `parent_root` (the
+//! leg's, here the genesis root), `genesis_preimage` (the owner's genesis preimage bytes), `market_policy`,
+//! `parent_claim` (the single-root claim `P` names, also in the closure), `setup_lineage_claim_ref` (the claim the
+//! verifier's lineage validation accepted at the setup's position), `held_parent_claim_ref` (the claim it holds at
+//! `P.p`), `held_exercise` (only where the leg's key holds another exercise than the row's own), and the objects
+//! validation reads: `objs` (u32 count) and `obj{i}` (the market, fee and release policies, the pre-balance, the setup
+//! envelope, the two token policies, in that order).
+//!
+//! Core's verdict of a position row is `facts::establish` over the reads (both position cells final on `F` and the
+//! claim, the leg's attempt cell final on the held exercise, the leg's chain `VaultChain::from_genesis` of the vault's
+//! accepted genesis, the trader's parent as the row states it), then `lineage::advance_peer_resolved` from the root the
+//! verifier kept at `P.p` (the void root): what `PeerPositionResolver::position_facts` establishes and the ladder
+//! decides, without the SDK's reads. Every cell is final at every seat of its route.
+//!
+//! ### Rows
+//!
+//! - `s_swap`: the swap; `realized`, installing `P.realize_root`.
+//! - `s_void`: the same position, the leg's key final on another trader's swap through the same vault from the same
+//!   root at the same attempt (`E` another); `void`, the root unchanged.
+//! - `s_invalid_setup`: the same position, the trader's lineage having accepted another claim at the setup's position
+//!   than the setup names; `invalid: LineageIsTerminal`.
+//! - `s_invalid_parent`: the same position, the trader's lineage holding another claim at `P.p` than `P` names;
+//!   `invalid: LineageIsTerminal`.
+//! - `x_sig`: the exercise's `F` signed over another `F`'s `m_F`.
+//! - `x_witness_count`: one witness too many (the leg's witness twice).
+//! - `x_witness_vault`: the witness naming another vault.
+//! - `x_e`: a preimage whose `recompute_e` is not `P.E` (its swap names one more unit in).
+//! - `x_closure`: the parent claim in the closure with one byte changed (not its reference).
+//! - `x_records_count`: the leg's record twice.
+//! - `x_record_key`: records proven for `F`'s attempt 1 beside an `F` naming attempt 0 (the header names another key).
+//! - `x_trailing`: a byte after the exercise.
+//! - `x_proof`: the proof with one byte changed (b3's verifier refuses it; acceptance runs that check, not e1).
+//!
+//! Not built: a computed escrow leg (the registered `wildstate-duel` v1 program).
+//!
+//! With `DSM_WRITE_RESERVE_VECTORS` set a run writes the vector; without it a run compares with the kept file.
+
+use std::collections::BTreeMap;
+
+use dsm::ccb::decode::policy_object_address;
+use dsm::ccb::{class, sigalg, FeePolicy, MarketPolicy, ReleasePolicy, StorageSetMembers};
+use dsm::common::domain_tags::TAG_DSM_POLICY;
+use dsm::core::identity::genesis_v2::derive_devid;
+use dsm::crypto::blake3::domain_hash_bytes;
+use dsm::crypto::sphincs::{generate_keypair_from_seed, sphincs_sign, SphincsVariant};
+use dsm::dlv::route_commit::constant_product_output_classified;
+use dsm::economic::claim::EconomicRootClaimBody;
+use dsm::economic::claim_envelope::sign_economic_root_claim;
+use dsm::economic::keys::balance_key;
+use dsm::economic::lineage::{AcceptedClaim, AdmittedEconomicPosition};
+use dsm::economic::register::{pinned_root_register_members, resolve_root_register_profile};
+use dsm::economic::lineage::ValidatedEconomicRoot;
+use dsm::route_chain::{
+    leader_copy, leader_copy_record, CellEvidence, ChainSlot, CommittedAt, HeldLog, RouteEntry, RoutedCell, SeatEvidence,
+    ROUTE_LEN,
+};
+use dsm::sofi::exercise::{attempt_resolution, AttemptCell};
+use dsm::sofi::facts::{establish, Established, ExerciseReads, LegReads, ResolvedParent, TraderAtParent};
+use dsm::sofi::lineage::advance_peer_resolved;
+use dsm::sofi::registration::{fulfillment_registered, PositionCells};
+use dsm::sofi::resolution::{Resolution, VaultChain};
+use dsm::storage_cell::{cell_tree, replay, ByteCommit, CellCommitProof};
+use dsm::economic::state::{EconomicBalanceState, EconomicLeafState};
+use dsm::economic::token_policy::{
+    ReleaseRule, ALLOWLIST_KIND_NONE, POLICY_FLAG_TRANSFERABLE, SUPPLY_CLASS_NATIVE, TOKEN_KIND_FUNGIBLE,
+    TOKEN_POLICY_VERSION,
+};
+use dsm::economic::tree::{EconomicSmt, ABSENT_LEAF};
+use dsm::sofi::conformance::{derive_policy_fulfillments, ConformanceEvidence};
+use dsm::sofi::derive;
+use dsm::sofi::exercise::{exercise_from_objects, recognize_exercise};
+use dsm::sofi::lineage::{kept_genesis_accepted, KeptOwnerCreation};
+use dsm::sofi::publication::Publication;
+use dsm::sofi::resolve::ExerciseObjects;
+use dsm::sofi::validation::{realize_root, Evidence, SetupLineage, VaultLeafPre};
+use dsm::sofi::vault_proof::{genesis_tree, leg_steps, LegParent, LegRecords};
+use dsm::sofi::wire::{
+    AttemptEntry, AuthorizedSofiResolutionClaim, CoreEntry, DlvCore, DlvPolicyFulfillmentBody, ParentClaimRef,
+    PreEClosureIndex, PrecommitLeg, SettlementBody, SettlementPreimage, SofiExercise, SofiSetupBody, SwapHop,
+    TraderCore, TraderFulfillmentBody, TraderPreBalance, TraderPrecommitBody, TraderRelationshipLeaf, ValidationRef,
+    VaultGenesisPreimage, VaultStateLeaf, VAULT_STATUS_ACTIVE,
+};
+use dsm::types::operations::Operation;
+use dsm::types::proto;
+
+type D32 = [u8; 32];
+
+const NETWORK: &[u8] = b"dsm-testnet";
+const SIG_ALG: u16 = sigalg::SPHINCS_PLUS_SPX256F;
+
+/// The trader's genesis; its device id derives from its key and AttA.
+const G: D32 = [0x11; 32];
+/// The owner of the market vault.
+const OWNER_G: D32 = [0x0A; 32];
+const OWNER_DEV: D32 = [0x0B; 32];
+/// The position of the owner's creation.
+const P_CREATE: u64 = 7;
+/// The trader's setup position, and `P`'s (its parent claim's) position.
+const SETUP_POS: u64 = 4;
+const P_POS: u64 = 5;
+/// The claim the trader's lineage accepted at `SETUP_POS`, which its setup names.
+const SETUP_CLAIM_REF: D32 = [0xA0; 32];
+/// Another claim at `SETUP_POS` (`s_invalid_setup`), and another at `P_POS` (`s_invalid_parent`).
+const OTHER_SETUP_CLAIM_REF: D32 = [0xA1; 32];
+const OTHER_PARENT_CLAIM_REF: D32 = [0xA2; 32];
+
+/// What the verifier established, beside the position's own bytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Variant {
+    /// What the trader made.
+    Honest,
+    /// The trader's lineage accepted another claim at the setup's position than the setup names.
+    OtherSetupClaim,
+    /// The trader's lineage holds another claim at `P.p` than `P` names.
+    OtherParentClaim,
+}
+const FEE_BPS: u32 = 30;
+const RESERVE_A: u64 = 10_000;
+const RESERVE_B: u64 = 20_000;
+const HELD: u64 = 50_000;
+
+fn why<E: std::fmt::Debug>(what: &'static str) -> impl Fn(E) -> String {
+    move |e| format!("{what}: {e:?}")
+}
+
+fn put(out: &mut Vec<u8>, name: &str, bytes: &[u8]) {
+    out.push(u8::try_from(name.len()).expect("a short name"));
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(&u32::try_from(bytes.len()).expect("a field under 4 GiB").to_be_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn kept_vector(name: &str, bytes: &[u8]) -> Result<(), String> {
+    let path = format!("{}/vectors/{name}", env!("CARGO_MANIFEST_DIR"));
+    let found = match std::fs::read(&path) {
+        Ok(kept) if kept == bytes => return Ok(()),
+        Ok(kept) => format!("holds {} other bytes", kept.len()),
+        Err(e) => format!("cannot be read ({e})"),
+    };
+    if std::env::var_os("DSM_WRITE_RESERVE_VECTORS").is_some() {
+        return std::fs::write(&path, bytes).map_err(|e| format!("{path}: {e}"));
+    }
+    Err(format!("{path} {found}: run with DSM_WRITE_RESERVE_VECTORS=1 to keep this run's {} bytes", bytes.len()))
+}
+
+struct Trader {
+    pk: Vec<u8>,
+    sk: Vec<u8>,
+    att: D32,
+    device: D32,
+}
+
+fn trader(seed: u8) -> Result<Trader, String> {
+    let kp = generate_keypair_from_seed(SphincsVariant::SPX256f, &[seed; 32]).map_err(why("a key pair"))?;
+    let att = [seed ^ 0x5a; 32];
+    let device = derive_devid(&kp.public_key, &att);
+    Ok(Trader { pk: kp.public_key.clone(), sk: kp.secret_key.clone(), att, device })
+}
+
+fn set_id() -> Result<D32, String> {
+    Ok(resolve_root_register_profile(NETWORK).map_err(why("the beta profile"))?.storage_set_id)
+}
+
+/// A fixture token's `TokenPolicyV3` bytes: fungible, native, transferable, its whole supply at creation, created by
+/// the trader (SoFi's fixture layout, `validation.rs` `token_policy_bytes_with`).
+fn token_policy_bytes(t: &Trader, i: u8) -> Vec<u8> {
+    let ticker = format!("T{i:02}");
+    let alias = format!("Token {i}");
+    let mut blob = vec![
+        TOKEN_POLICY_VERSION,
+        TOKEN_KIND_FUNGIBLE,
+        SUPPLY_CLASS_NATIVE,
+        POLICY_FLAG_TRANSFERABLE,
+        ReleaseRule::AllAtCreation.code(),
+    ];
+    blob.extend_from_slice(&G);
+    blob.extend_from_slice(&t.device);
+    blob.push(1);
+    blob.push(1);
+    blob.extend_from_slice(&(t.pk.len() as u16).to_be_bytes());
+    blob.extend_from_slice(&t.pk);
+    blob.push(ticker.len() as u8);
+    blob.extend_from_slice(ticker.as_bytes());
+    blob.extend_from_slice(&(alias.len() as u16).to_be_bytes());
+    blob.extend_from_slice(alias.as_bytes());
+    blob.push(6);
+    blob.extend_from_slice(&1_000_000_000u128.to_be_bytes());
+    blob.extend_from_slice(&0u16.to_be_bytes());
+    blob.extend_from_slice(&0u16.to_be_bytes());
+    blob.push(ALLOWLIST_KIND_NONE);
+    blob.extend_from_slice(&0u16.to_be_bytes());
+    prost::Message::encode_to_vec(&proto::TokenPolicyV3 { policy_bytes: blob })
+}
+
+fn balance_value(commit: D32, amount: u64) -> Result<D32, String> {
+    EconomicLeafState::Balance(EconomicBalanceState { policy_commit: commit, amount })
+        .leaf_value()
+        .map_err(why("a balance leaf"))
+}
+
+fn policy_addr(class: u16, bytes: &[u8]) -> Result<D32, String> {
+    policy_object_address(class, bytes).ok_or_else(|| format!("no address for class {class:#06x}"))
+}
+
+/// Everything one swap is made of, and its exercise's parts.
+struct Swap {
+    precommit: TraderPrecommitBody,
+    fulfillment: TraderFulfillmentBody,
+    signature: Vec<u8>,
+    preimage: SettlementPreimage,
+    trader_core: TraderCore,
+    e: D32,
+    evidence: Evidence,
+    closure: BTreeMap<ValidationRef, Vec<u8>>,
+    parent_claim: Vec<u8>,
+    genesis_preimage: Vec<u8>,
+    market_policy: Vec<u8>,
+    vault_id: D32,
+    genesis_root: D32,
+    accepted: dsm::sofi::lineage::AcceptedVaultGenesis,
+    objects: Vec<Vec<u8>>,
+}
+
+fn fulfillment_of(t: &Trader, p: &TraderPrecommitBody, preimage: &SettlementPreimage, attempt: u64) -> Result<TraderFulfillmentBody, String> {
+    let canonical = derive::canonical_legs(preimage).map_err(why("the canonical legs"))?;
+    let shadows: Vec<D32> = p
+        .legs()
+        .iter()
+        .map(|leg| canonical.iter().find(|l| l.vault_id == leg.vault_id).map(|l| l.shadow_core).ok_or("a leg's shadow"))
+        .collect::<Result<_, _>>()?;
+    let mut set: Vec<D32> = derive_policy_fulfillments(p, &shadows)
+        .map_err(why("the policy fulfillments"))?
+        .iter()
+        .map(derive::policy_fulfillment_id)
+        .collect();
+    set.sort();
+    let attempts = p.legs().iter().map(|leg| AttemptEntry { vault_id: leg.vault_id, attempt }).collect();
+    TraderFulfillmentBody::new(derive::precommit_id(p), set, attempts, p.position() + 1, SIG_ALG, &t.pk, t.att)
+        .map_err(why("F"))
+}
+
+fn swap(issuer: &Trader, t: &Trader, amount_in: u64) -> Result<Swap, String> {
+    // The tokens, ascending by commit as a market pair must be.
+    let mut tokens: Vec<(D32, Vec<u8>)> = (0..2u8)
+        .map(|i| {
+            let b = token_policy_bytes(issuer, i);
+            (domain_hash_bytes(TAG_DSM_POLICY, &b), b)
+        })
+        .collect();
+    tokens.sort();
+    let (token_in, token_out) = (tokens[0].0, tokens[1].0);
+
+    // The vault's policies and its genesis, as its owner creates it at P_CREATE.
+    let market = MarketPolicy::beta_constant_product(token_in, token_out).map_err(why("the market policy"))?;
+    let fee = FeePolicy::new(FEE_BPS).map_err(why("the fee policy"))?;
+    let release = ReleasePolicy::beta_owner_local_full_close();
+    let (market_bytes, fee_bytes, release_bytes) = (market.encode(), fee.encode(), release.encode());
+    let state = VaultStateLeaf {
+        owner_genesis: OWNER_G,
+        owner_device_id: OWNER_DEV,
+        create_position: P_CREATE,
+        market_policy: policy_addr(class::MARKET_POLICY, &market_bytes)?,
+        fee_policy: policy_addr(class::FEE_POLICY, &fee_bytes)?,
+        release_policy: policy_addr(class::RELEASE_POLICY, &release_bytes)?,
+        storage_set_id: set_id()?,
+        generation: 0,
+        reserve_a: RESERVE_A,
+        reserve_b: RESERVE_B,
+        status: VAULT_STATUS_ACTIVE,
+    };
+    let gp = VaultGenesisPreimage { owner_genesis: OWNER_G, owner_device_id: OWNER_DEV, create_position: P_CREATE, state: state.clone() };
+    let vault_id = gp.vault_id();
+    let genesis_root = dsm::sofi::lineage::genesis_root(&vault_id, &state).map_err(why("R_0"))?;
+    let genesis_preimage = gp.encode().map_err(why("the genesis preimage"))?;
+    let creation = dsm::sofi::wire::VaultCreation { vault_id, genesis_root, amount_a: RESERVE_A, amount_b: RESERVE_B };
+    let owner_op = Operation::SofiVaultCreate {
+        genesis_preimage: genesis_preimage.clone(),
+        creation: creation.encode(),
+        market_policy_preimage: market_bytes.clone(),
+        funding_a_policy_commit: token_in,
+        funding_b_policy_commit: token_out,
+        funding_policies: tokens.iter().map(|(_, b)| b.clone()).collect(),
+        signature: Vec::new(),
+    };
+    let token_policies: BTreeMap<D32, Vec<u8>> = tokens.iter().cloned().collect();
+    let accepted = kept_genesis_accepted(
+        NETWORK,
+        &genesis_preimage,
+        &KeptOwnerCreation { genesis: OWNER_G, device_id: OWNER_DEV, position: P_CREATE, operation: owner_op },
+        &token_policies,
+    )
+    .map_err(why("the genesis Core accepts"))?;
+    genesis_tree(&accepted).map_err(why("the genesis tree"))?;
+
+    // The trader's setup with the vault, and the relationship base it inserts.
+    let setup = SofiSetupBody::new(G, t.device, SETUP_POS, vault_id, SETUP_CLAIM_REF, [0xB0; 32], SIG_ALG, &t.pk)
+        .map_err(why("the setup"))?;
+    let setup_sig = sphincs_sign(&t.sk, &derive::setup_signing_digest(&setup)).map_err(why("m_setup"))?;
+    let setup_env = Publication::Setup { body: &setup, signature: &setup_sig }.object_bytes().map_err(why("the setup envelope"))?;
+    let setup_ref = derive::setup_ref(&setup);
+    let base = derive::relationship_leaf_genesis(&derive::setup_id(&G, &t.device, SETUP_POS, &vault_id));
+
+    // The vault's side: its tree at genesis holds the state leaf alone, so the trader's relationship is absent.
+    let state_key = derive::vault_state_key(&vault_id);
+    let rel_key = derive::relationship_key(&G, &t.device, &vault_id);
+    let mut vault_tree = EconomicSmt::new();
+    vault_tree.insert(state_key, derive::vault_state_leaf_value(&state).map_err(why("V_0"))?);
+    if vault_tree.root() != genesis_root {
+        return Err("the vault's one-leaf tree is not R_0".into());
+    }
+    let amount_out = constant_product_output_classified(amount_in, RESERVE_A, RESERVE_B, FEE_BPS).map_err(why("the output"))?;
+    let post_state = VaultStateLeaf { generation: 1, reserve_a: RESERVE_A + amount_in, reserve_b: RESERVE_B - amount_out, ..state.clone() };
+    let mut vault_entries = vec![
+        CoreEntry::Mutation {
+            key: state_key,
+            pre: derive::vault_state_leaf_value(&state).map_err(why("V_0"))?,
+            post: derive::vault_state_leaf_value(&post_state).map_err(why("V_1"))?,
+            path: vault_tree.siblings(&state_key).to_vec(),
+        },
+        CoreEntry::Relationship { genesis: G, device_id: t.device, vault_id, base, path: vault_tree.siblings(&rel_key).to_vec() },
+    ];
+    vault_entries.sort_by_key(|e| e.key());
+    let dlv = DlvCore::new(vault_id, genesis_root, G, t.device, base, vault_entries).map_err(why("the DLV core"))?;
+    let hop = SwapHop { vault_id, parent_root: genesis_root, setup_ref, token_in, amount_in: amount_in, token_out, amount_out };
+
+    // The trader's side: the token spent, and its relationship leaf from the setup.
+    let in_key = balance_key(&G, &t.device, &token_in);
+    let out_key = balance_key(&G, &t.device, &token_out);
+    let mut trader_tree = EconomicSmt::new();
+    trader_tree.insert(in_key, balance_value(token_in, HELD)?);
+    trader_tree.insert(rel_key, derive::trader_relationship_leaf_value(&TraderRelationshipLeaf { vault_id, leaf: base }));
+    let pre_balance = TraderPreBalance::new(G, t.device, token_in, HELD).map_err(why("the pre-balance"))?;
+    let mut trader_entries = vec![
+        CoreEntry::Mutation {
+            key: in_key,
+            pre: balance_value(token_in, HELD)?,
+            post: balance_value(token_in, HELD - amount_in)?,
+            path: trader_tree.siblings(&in_key).to_vec(),
+        },
+        CoreEntry::Mutation {
+            key: out_key,
+            pre: ABSENT_LEAF,
+            post: balance_value(token_out, amount_out)?,
+            path: trader_tree.siblings(&out_key).to_vec(),
+        },
+        CoreEntry::Relationship { genesis: G, device_id: t.device, vault_id, base, path: trader_tree.siblings(&rel_key).to_vec() },
+    ];
+    trader_entries.sort_by_key(|e| e.key());
+    let trader_core = TraderCore::new(G, t.device, P_POS + 1, trader_tree.root(), trader_entries).map_err(why("T°"))?;
+
+    // The parent claim P names, and the closure: it and the pre-balance (SoFi Amendment S12).
+    let parent_body = EconomicRootClaimBody::new(G, t.device, P_POS, trader_tree.root(), [0x78; 32], set_id()?, SIG_ALG, &t.pk, t.att)
+        .map_err(why("the parent claim's body"))?;
+    let parent_claim = sign_economic_root_claim(&parent_body, &t.sk).map_err(why("the parent claim"))?;
+    let parent_ref = ValidationRef::SingleRootClaim { claim_ref: derive::claim_ref(&parent_claim) };
+    let pre_ref = ValidationRef::ContentAddr {
+        object_class: class::SOFI_TRADER_PRE_BALANCE,
+        addr: derive::trader_pre_balance_addr(&pre_balance),
+    };
+    let mut refs = vec![parent_ref.clone(), pre_ref.clone()];
+    refs.sort_by_key(ValidationRef::encode);
+    let closure_index = PreEClosureIndex::new(refs).map_err(why("the closure"))?;
+    let closure = BTreeMap::from([(parent_ref, parent_claim.clone()), (pre_ref, pre_balance.encode())]);
+
+    let core_id = derive::dlv_core_digest(&dlv.encode().map_err(why("the DLV core"))?);
+    let settlement = SettlementBody::Swap {
+        token_in,
+        amount_in: amount_in,
+        token_out,
+        exact_out: amount_out,
+        hops: vec![hop],
+        trader_core: derive::trader_core_digest(&trader_core.encode().map_err(why("T°"))?),
+        dlv_cores: vec![core_id],
+        closure: closure_index,
+    };
+    let preimage = SettlementPreimage::new(settlement, trader_core.clone(), vec![dlv]).map_err(why("P(E)"))?;
+    let e = derive::recompute_e(&preimage).map_err(why("E"))?;
+    let realize = realize_root(&trader_core, &e).map_err(why("the realize root"))?;
+    let precommit = TraderPrecommitBody::new(
+        G,
+        t.device,
+        P_POS,
+        ParentClaimRef::SingleRoot { claim_ref: derive::claim_ref(&parent_claim) },
+        e,
+        vec![PrecommitLeg { vault_id, parent_root: genesis_root, setup_ref }],
+        realize,
+        trader_tree.root(),
+        set_id()?,
+        SIG_ALG,
+        &t.pk,
+    )
+    .map_err(why("P"))?;
+    let fulfillment = fulfillment_of(t, &precommit, &preimage, 0)?;
+    let signature = sphincs_sign(&t.sk, &derive::fulfillment_signing_digest(&fulfillment)).map_err(why("m_F"))?;
+
+    // What validation reads: the vault's three policies, the pre-balance, the setup, both tokens' policies.
+    let mut objects_map = BTreeMap::new();
+    let mut objects = Vec::new();
+    for (class, bytes) in [(class::MARKET_POLICY, &market_bytes), (class::FEE_POLICY, &fee_bytes), (class::RELEASE_POLICY, &release_bytes)] {
+        objects_map.insert(policy_addr(class, bytes)?, bytes.clone());
+        objects.push(bytes.clone());
+    }
+    objects_map.insert(derive::trader_pre_balance_addr(&pre_balance), pre_balance.encode());
+    objects.push(pre_balance.encode());
+    objects.push(setup_env.clone());
+    objects.extend(tokens.iter().map(|(_, b)| b.clone()));
+    let accepted_setup = AcceptedClaim::rehydrate_from_admitted_store(
+        G,
+        t.device,
+        AdmittedEconomicPosition::SingleRoot { economic_position: SETUP_POS, economic_root: [0x9A; 32], claim_ref: SETUP_CLAIM_REF },
+    )
+    .map_err(why("the setup's accepted claim"))?;
+    let evidence = Evidence {
+        objects: objects_map,
+        vault_leaves: BTreeMap::from([
+            ((vault_id, state_key), VaultLeafPre::State(state.clone())),
+            ((vault_id, rel_key), VaultLeafPre::Absent),
+        ]),
+        setups: BTreeMap::from([(setup_ref, setup_env)]),
+        token_policies,
+        setup_lineages: BTreeMap::from([(SETUP_POS, SetupLineage::Accepted(accepted_setup))]),
+    };
+    Ok(Swap {
+        precommit,
+        fulfillment,
+        signature,
+        preimage,
+        trader_core,
+        e,
+        evidence,
+        closure,
+        parent_claim,
+        genesis_preimage,
+        market_policy: market_bytes,
+        vault_id,
+        genesis_root,
+        accepted,
+        objects,
+    })
+}
+
+impl Swap {
+    /// Each leg's record and the one proof of them, for F `f`, from the vault's genesis.
+    fn records(&self, f: &TraderFulfillmentBody) -> Result<LegRecords, String> {
+        let accepted = &self.accepted;
+        let steps = leg_steps(&self.precommit, f, &self.preimage, &self.evidence, &|_, _| {
+            genesis_tree(accepted).ok().map(|tree| LegParent::Genesis(Box::new(tree)))
+        })
+            .map_err(why("the legs' steps"))?;
+        steps.prove().map_err(why("the legs' proof"))
+    }
+
+    fn exercise(&self, records: LegRecords) -> Result<SofiExercise, String> {
+        let own = BTreeMap::new();
+        exercise_from_objects(
+            &ExerciseObjects {
+                precommit: &self.precommit,
+                preimage: &self.preimage,
+                fulfillment: &self.fulfillment,
+                fulfillment_signature: &self.signature,
+                own_objects: &own,
+            },
+            &ConformanceEvidence {
+                precommit: self.precommit.clone(),
+                preimage: self.preimage.clone(),
+                closure: self.closure.clone(),
+                setups: self.evidence.setups.clone(),
+                prior_attempts: BTreeMap::new(),
+                parent_fulfillment: None,
+            },
+            records,
+        )
+        .map_err(why("the exercise"))
+    }
+
+    fn f_envelope(&self, signature: &[u8]) -> Result<Vec<u8>, String> {
+        Publication::Fulfillment { body: &self.fulfillment, signature }.object_bytes().map_err(why("F's envelope"))
+    }
+
+    fn claim(&self) -> Result<Vec<u8>, String> {
+        Ok(AuthorizedSofiResolutionClaim::new(self.f_envelope(&self.signature)?, self.precommit.encode())
+            .map_err(why("the claim"))?
+            .encode())
+    }
+}
+
+
+// ── Cells final at every seat (the shape harness's, `sofi_range_vectors.rs`) ──
+
+fn fields_of(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let mut out = BTreeMap::new();
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let name_end = at + 1 + usize::from(bytes[at]);
+        let name = bytes.get(at + 1..name_end).ok_or("a name past the end")?;
+        let len: [u8; 4] = bytes.get(name_end..name_end + 4).ok_or("a length past the end")?.try_into().map_err(why("a length"))?;
+        let value_end = name_end + 4 + u32::from_be_bytes(len) as usize;
+        let value = bytes.get(name_end + 4..value_end).ok_or("a value past the end")?;
+        out.insert(String::from_utf8_lossy(name).into_owned(), value.to_vec());
+        at = value_end;
+    }
+    Ok(out)
+}
+
+/// A ByteCommit's parent digest at cycle 1, as Core's kept root cell vector records it (read, never written).
+fn cycle_one_parent_digest() -> Result<D32, String> {
+    const NAME: &str = "q1_seat0_commit_parent_digest";
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../dsm_client/deterministic_state_machine/dsm/tests/vectors/economic_root_cell_final.bin"
+    );
+    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    fields_of(&bytes)?.get(NAME).ok_or_else(|| format!("{path} has no {NAME}"))?.as_slice().try_into().map_err(why(NAME))
+}
+
+fn members() -> Result<StorageSetMembers, String> {
+    StorageSetMembers::new(pinned_root_register_members(NETWORK).map_err(why("the beta network's register"))?)
+        .map_err(why("the pinned beta set"))
+}
+
+fn closed(seat: &[u8], namespace: &[u8], key: &D32, log: &[Vec<u8>]) -> Result<CommittedAt, String> {
+    let &(index, running_hash) = replay(namespace, key, log).last().ok_or("a seat with nothing at the cell")?;
+    let tree = cell_tree([(namespace, key, index, &running_hash)]);
+    let proof = CellCommitProof::from_tree(&tree, namespace, key, index, running_hash).ok_or("no inclusion proof")?;
+    Ok(CommittedAt {
+        commit: ByteCommit {
+            member_id: seat.to_vec(),
+            cycle_index: 1,
+            smt_root: *tree.root(),
+            bytes_used: log.iter().map(Vec::len).sum::<usize>() as u64,
+            parent_digest: cycle_one_parent_digest()?,
+        },
+        parent: None,
+        proof,
+    })
+}
+
+/// The evidence of `value` written at `cell` and copied along its whole route, every seat committed: final.
+fn written(cell: &RoutedCell, keep: &dyn Fn(&RouteEntry) -> bool, value: &[u8]) -> Result<CellEvidence, String> {
+    let route = cell.route();
+    let leader = leader_copy(cell, value);
+    let leader_log = vec![leader.encode()];
+    let record = leader_copy_record(cell, value, &HeldLog::of(cell, &leader_log, keep)).ok_or("no leader record")?;
+    let mut logs = vec![leader_log];
+    for position in 1..ROUTE_LEN {
+        let copy = leader.after_leader(position, ChainSlot::Link(record.clone()), route).ok_or("no route position")?;
+        logs.push(vec![copy.encode()]);
+    }
+    let mut committed = Vec::new();
+    for (log, seat) in logs.iter().zip(route.seats()) {
+        committed.push(closed(seat, cell.namespace(), cell.key(), log)?);
+    }
+    let lead = committed[0].clone();
+    Ok(CellEvidence {
+        seats: logs
+            .iter()
+            .zip(committed)
+            .enumerate()
+            .map(|(position, (log, c))| SeatEvidence {
+                values: Some(HeldLog::of(cell, log, keep)),
+                committed: Some(c),
+                leader_seen: (position > 0).then(|| lead.clone()),
+            })
+            .collect(),
+    })
+}
+
+impl Swap {
+    /// Core's verdict at q over the exercise `x` held at the leg's key and the pair `(F, claim)` final at the
+    /// position's two cells, from the root this verifier kept at `P_POS` (the trader's void root): `facts::establish`
+    /// over those reads (the leg's chain from the vault's accepted genesis), then `lineage::advance_peer_resolved`.
+    fn verdict(&self, own: &[u8], held_x: &[u8], claim: &[u8], v: Variant) -> Result<(String, Option<D32>), String> {
+        let members = members()?;
+        let set = set_id()?;
+        let cells = PositionCells::new(&G, self.precommit.device_id(), self.fulfillment.position(), self.precommit.void_root(), &members, &set)
+            .map_err(why("the position's cells"))?;
+        let f_env = self.f_envelope(&self.signature)?;
+        let keep_f = cells.keeps_fulfillment();
+        let ful = written(cells.fulfillment(), &keep_f, &f_env)?;
+        let keep_r = cells.root().keeps();
+        let root = written(cells.root().routed(), &keep_r, claim)?;
+        let registration = match fulfillment_registered(&cells, &ful, &root) {
+            Ok(r) => r,
+            Err(m) => return Ok((format!("refused: the registration is not established: {m:?}"), None)),
+        };
+        let leg = &self.precommit.legs()[0];
+        let attempt = self.fulfillment.attempts()[0].attempt;
+        let cell = AttemptCell::new(&leg.vault_id, &leg.parent_root, attempt, &members, &set).map_err(why("the attempt cell"))?;
+        let keep_a = cell.keeps();
+        let held = written(cell.routed(), &keep_a, held_x)?;
+        let read = match attempt_resolution(&cell, &held) {
+            Ok(r) => r,
+            Err(m) => return Ok((format!("refused: the attempt cell is not established: {m:?}"), None)),
+        };
+        if read.exercise().is_none() {
+            return Ok(("refused: the attempt cell holds no exercise of this key".into(), None));
+        }
+        let Some(exercise) = recognize_exercise(own) else {
+            return Ok(("refused: the position's own exercise is not recognized".into(), None));
+        };
+        let mut evidence = self.evidence.clone();
+        if v == Variant::OtherSetupClaim {
+            let other = AcceptedClaim::rehydrate_from_admitted_store(
+                G,
+                *self.precommit.device_id(),
+                AdmittedEconomicPosition::SingleRoot { economic_position: SETUP_POS, economic_root: [0x9A; 32], claim_ref: OTHER_SETUP_CLAIM_REF },
+            )
+            .map_err(why("another accepted claim"))?;
+            evidence.setup_lineages = BTreeMap::from([(SETUP_POS, SetupLineage::Accepted(other))]);
+        }
+        let chain = VaultChain::from_genesis(&self.accepted);
+        let legs = [LegReads { cell: &read, chain: Some(&chain), walk: None, parent_state: None }];
+        let conformance = ConformanceEvidence {
+            precommit: self.precommit.clone(),
+            preimage: self.preimage.clone(),
+            closure: self.closure.clone(),
+            setups: self.evidence.setups.clone(),
+            prior_attempts: BTreeMap::new(),
+            parent_fulfillment: None,
+        };
+        let parent = TraderAtParent::Held(ResolvedParent {
+            economic_position: P_POS,
+            selected_root: *self.precommit.void_root(),
+            named: if v == Variant::OtherParentClaim {
+                ParentClaimRef::SingleRoot { claim_ref: OTHER_PARENT_CLAIM_REF }
+            } else {
+                *self.precommit.parent_claim_ref()
+            },
+        });
+        let facts = match establish(&ExerciseReads {
+            exercise: &exercise,
+            registration: &registration,
+            conformance: &conformance,
+            evidence: &evidence,
+            parent: Some(parent),
+            legs: &legs,
+            verdict: None,
+        }) {
+            Ok(f) => f,
+            Err(n) => return Ok((format!("refused: not established: {n:?}"), None)),
+        };
+        let previous = ValidatedEconomicRoot::rehydrate_from_admitted_store(AdmittedEconomicPosition::SingleRoot {
+            economic_position: P_POS,
+            economic_root: *self.precommit.void_root(),
+            claim_ref: derive::claim_ref(&self.parent_claim),
+        })
+        .map_err(why("the kept root at p"))?;
+        match advance_peer_resolved(
+            &previous,
+            &self.precommit,
+            &self.fulfillment,
+            self.precommit.parent_claim_ref(),
+            &Established::Facts(Box::new(facts)),
+        ) {
+            Ok(a) => Ok((
+                match a.resolution {
+                    Resolution::Realized => "realized".into(),
+                    Resolution::Void => "void".into(),
+                    Resolution::Invalid => "invalid".into(),
+                },
+                Some(a.root.economic_root()),
+            )),
+            Err(e) => Ok((format!("invalid: {e:?}"), None)),
+        }
+    }
+}
+
+/// An exercise's parts, to lay out a changed one with Core's constructor.
+fn parts_of(x: &SofiExercise) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<u8>) {
+    (
+        x.fulfillment().to_vec(),
+        x.precommit().to_vec(),
+        x.preimage().to_vec(),
+        x.witnesses().to_vec(),
+        x.closure().to_vec(),
+        x.records().to_vec(),
+        x.proof().to_vec(),
+    )
+}
+
+fn rebuilt(
+    p: (Vec<u8>, Vec<u8>, Vec<u8>, Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<u8>),
+) -> Result<Vec<u8>, String> {
+    Ok(SofiExercise::new(p.0, p.1, p.2, p.3, p.4, p.5, p.6).map_err(why("Core's exercise codec"))?.encode())
+}
+
+struct Book {
+    out: Vec<u8>,
+    names: Vec<String>,
+    summary: Vec<String>,
+}
+
+impl Book {
+    fn exercise_row(&mut self, name: &str, kind: &str, bytes: &[u8], refused_because: Option<&str>) -> Result<bool, String> {
+        let recognized = recognize_exercise(bytes).is_some();
+        put(&mut self.out, &format!("{name}_kind"), kind.as_bytes());
+        put(&mut self.out, &format!("{name}_exercise"), bytes);
+        put(&mut self.out, &format!("{name}_recognized"), if recognized { b"yes" } else { b"no" });
+        let (records, proof) = match SofiExercise::decode(bytes) {
+            Ok(x) => {
+                put(&mut self.out, &format!("{name}_records"), &(x.records().len() as u32).to_be_bytes());
+                put(&mut self.out, &format!("{name}_proof_len"), &(x.proof().len() as u32).to_be_bytes());
+                (x.records().len().to_string(), x.proof().len().to_string())
+            }
+            Err(_) => ("-".into(), "-".into()),
+        };
+        if kind == "exercise" {
+            let verdict = match (recognized, refused_because) {
+                (true, None) => "recognized".to_string(),
+                (false, Some(r)) => format!("refused: {r}"),
+                (true, Some(r)) => return Err(format!("{name}: Core recognizes an exercise refused because {r}")),
+                (false, None) => return Err(format!("{name}: Core does not recognize the exercise")),
+            };
+            put(&mut self.out, &format!("{name}_verdict"), verdict.as_bytes());
+            self.summary.push(format!("{name}: {verdict}; {} bytes, {records} records, proof {proof}", bytes.len()));
+        }
+        self.names.push(name.to_string());
+        Ok(recognized)
+    }
+}
+
+#[test]
+fn sofi_resolutions_with_cores_verdicts() -> Result<(), String> {
+    let t = trader(0xA1)?;
+    let s = swap(&t, &t, 1_000)?;
+    let records = s.records(&s.fulfillment)?;
+    let exercise = s.exercise(records)?;
+    let bytes = exercise.encode();
+    let claim = s.claim()?;
+    // Another trader's swap through the same vault from the same root, at the same attempt: it names the same key.
+    let u = trader(0xB2)?;
+    let o = swap(&t, &u, 2_000)?;
+    if o.vault_id != s.vault_id || o.genesis_root != s.genesis_root {
+        return Err("the other swap is not through the same vault at the same root".into());
+    }
+    let other = o.exercise(o.records(&o.fulfillment)?)?.encode();
+    let mut b = Book { out: Vec::new(), names: Vec::new(), summary: Vec::new() };
+
+    // Whole positions, each with Core's verdict.
+    for (name, held, v, want) in [
+        ("s_swap", &bytes, Variant::Honest, "realized"),
+        ("s_void", &other, Variant::Honest, "void"),
+        ("s_invalid_setup", &bytes, Variant::OtherSetupClaim, "invalid"),
+        ("s_invalid_parent", &bytes, Variant::OtherParentClaim, "invalid"),
+    ] {
+        if !b.exercise_row(name, "position", &bytes, None)? {
+            return Err(format!("{name}: Core does not recognize the swap's own exercise"));
+        }
+        let (verdict, root_after) = s.verdict(&bytes, held, &claim, v)?;
+        if !verdict.starts_with(want) {
+            return Err(format!("{name}: Core's verdict {verdict}, the row names {want}"));
+        }
+        match (want, root_after) {
+            ("realized", Some(r)) if r == *s.precommit.realize_root() => {}
+            ("void", Some(r)) if r == *s.precommit.void_root() => {}
+            ("invalid", None) => {}
+            _ => return Err(format!("{name}: the root after is not the verdict's")),
+        }
+        let mut fields = vec![
+            ("claim", claim.clone()),
+            ("core", s.trader_core.encode().map_err(why("T°"))?),
+            ("e", s.e.to_vec()),
+            ("realize_root", s.precommit.realize_root().to_vec()),
+            ("void_root", s.precommit.void_root().to_vec()),
+            ("vault_id", s.vault_id.to_vec()),
+            ("genesis_root", s.genesis_root.to_vec()),
+            ("parent_root", s.genesis_root.to_vec()),
+            ("genesis_preimage", s.genesis_preimage.clone()),
+            ("market_policy", s.market_policy.clone()),
+            ("parent_claim", s.parent_claim.clone()),
+            (
+                "setup_lineage_claim_ref",
+                if v == Variant::OtherSetupClaim { OTHER_SETUP_CLAIM_REF } else { SETUP_CLAIM_REF }.to_vec(),
+            ),
+            (
+                "held_parent_claim_ref",
+                if v == Variant::OtherParentClaim { OTHER_PARENT_CLAIM_REF } else { derive::claim_ref(&s.parent_claim) }.to_vec(),
+            ),
+            ("objs", (s.objects.len() as u32).to_be_bytes().to_vec()),
+            ("verdict", verdict.clone().into_bytes()),
+        ];
+        if let Some(r) = root_after {
+            fields.push(("root_after", r.to_vec()));
+        }
+        if held != &bytes {
+            fields.push(("held_exercise", held.clone()));
+        }
+        for (field, value) in fields {
+            put(&mut b.out, &format!("{name}_{field}"), &value);
+        }
+        for (i, obj) in s.objects.iter().enumerate() {
+            put(&mut b.out, &format!("{name}_obj{i}"), obj);
+        }
+        b.summary.push(format!("{name}: {verdict}; exercise {} bytes, held {} bytes, claim {} bytes", bytes.len(), held.len(), claim.len()));
+    }
+
+    // The exercise alone, each changed in one place.
+    let base = parts_of(&exercise);
+
+    let mut other = s.fulfillment.clone();
+    other = TraderFulfillmentBody::new(
+        *other.precommit_id(),
+        other.policy_fulfillment_set().to_vec(),
+        other.attempts().to_vec(),
+        other.position() + 1,
+        SIG_ALG,
+        &t.pk,
+        t.att,
+    )
+    .map_err(why("another F"))?;
+    let bad_sig = sphincs_sign(&t.sk, &derive::fulfillment_signing_digest(&other)).map_err(why("m_F"))?;
+    let mut p = base.clone();
+    p.0 = s.f_envelope(&bad_sig)?;
+    b.exercise_row("x_sig", "exercise", &rebuilt(p)?, Some("F's signature is over another F's m_F"))?;
+
+    let mut p = base.clone();
+    p.3.push(p.3[0].clone());
+    b.exercise_row("x_witness_count", "exercise", &rebuilt(p)?, Some("two witnesses beside one leg"))?;
+
+    let mut p = base.clone();
+    let mut w = DlvPolicyFulfillmentBody::decode(&p.3[0]).map_err(why("the witness"))?;
+    w.vault_id = [0xEE; 32];
+    p.3[0] = w.encode();
+    b.exercise_row("x_witness_vault", "exercise", &rebuilt(p)?, Some("the witness names another vault"))?;
+
+    let mut p = base.clone();
+    let other_pre = match s.preimage.settlement().clone() {
+        SettlementBody::Swap { token_in, amount_in, token_out, exact_out, hops, trader_core, dlv_cores, closure } => SettlementPreimage::new(
+            SettlementBody::Swap { token_in, amount_in: amount_in + 1, token_out, exact_out, hops, trader_core, dlv_cores, closure },
+            s.preimage.trader_core().clone(),
+            s.preimage.dlv_cores().to_vec(),
+        )
+        .map_err(why("another P(E)"))?,
+        _ => return Err("not a swap".into()),
+    };
+    if derive::recompute_e(&other_pre).map_err(why("E"))? == s.e {
+        return Err("the changed preimage recomputes P's E".into());
+    }
+    p.2 = other_pre.encode().map_err(why("another P(E)"))?;
+    b.exercise_row("x_e", "exercise", &rebuilt(p)?, Some("recompute_e(P(E)) is not P.E"))?;
+
+    let mut p = base.clone();
+    let at = s.preimage.settlement().closure().refs().iter().position(|r| matches!(r, ValidationRef::SingleRootClaim { .. })).ok_or("the parent's reference")?;
+    let last = p.4[at].len() - 1;
+    p.4[at][last] ^= 1;
+    b.exercise_row("x_closure", "exercise", &rebuilt(p)?, Some("the closure's parent claim is not its reference"))?;
+
+    let mut p = base.clone();
+    p.5.push(p.5[0].clone());
+    b.exercise_row("x_records_count", "exercise", &rebuilt(p)?, Some("two records beside one leg"))?;
+
+    let f1 = fulfillment_of(&t, &s.precommit, &s.preimage, 1)?;
+    let r1 = s.records(&f1)?;
+    let mut p = base.clone();
+    p.5 = r1.records;
+    p.6 = r1.proof;
+    b.exercise_row("x_record_key", "exercise", &rebuilt(p)?, Some("the record's header names attempt 1's key, F attempt 0"))?;
+
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    b.exercise_row("x_trailing", "exercise", &trailing, Some("a byte after the exercise"))?;
+
+    let mut p = base.clone();
+    let mid = p.6.len() / 2;
+    p.6[mid] ^= 1;
+    b.exercise_row("x_proof", "exercise", &rebuilt(p)?, Some("the records' proof does not verify (b3's verifier)"))?;
+
+    let mut out = Vec::new();
+    put(&mut out, "rows", b.names.join(",").as_bytes());
+    out.extend_from_slice(&b.out);
+    for line in &b.summary {
+        eprintln!("SR {line}");
+    }
+    kept_vector("sofi_resolution.bin", &out)
+}
