@@ -77,7 +77,36 @@ pub async fn payer_carries(
     device: &[u8; 32],
     position: u64,
 ) -> Result<Vec<Vec<u8>>, DsmError> {
+    #[cfg(test)]
+    carry_reads::note(genesis, device, position);
     Ok(read_under(set, NS_LOCATOR, &locator(genesis, device, position)).await?.candidates)
+}
+
+/// Every payer carry this process read, by the payer's genesis, device and debit position: the one object of a payer's
+/// a receiver reads before it reads anything else of the payer. Observation for tests.
+#[cfg(test)]
+pub(crate) mod carry_reads {
+    use std::sync::Mutex;
+
+    type Coordinates = ([u8; 32], [u8; 32], u64);
+
+    static READ: Mutex<Vec<Coordinates>> = Mutex::new(Vec::new());
+
+    fn read() -> std::sync::MutexGuard<'static, Vec<Coordinates>> {
+        match READ.lock() {
+            Ok(read) => read,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    pub(crate) fn note(genesis: &[u8; 32], device: &[u8; 32], position: u64) {
+        read().push((*genesis, *device, position));
+    }
+
+    /// The carry reads since the last take, in order, and forget them.
+    pub(crate) fn take() -> Vec<Coordinates> {
+        std::mem::take(&mut *read())
+    }
 }
 
 /// The carries Core accepted, kept for the step they covered so the payee's own credit proof extends the very carry

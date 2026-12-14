@@ -321,12 +321,15 @@ fn kept_of(receiver: &TestDevice, payer: &TestDevice) -> Option<u64> {
 /// NO CARRY, NO PAYMENT, NO WALK (DSM Amendment A47). A pays C, then pays B,
 /// and no carry of A's is published (C cannot take A's payment in either, so
 /// A's relationship with C waits). B does not take the payment in, keeps no
-/// state of A, and reads no position of A's register before the paying one;
-/// of the paying one, only the claim the payment's coordinates are held to.
-/// Asked directly, B refuses the step for want of a carry, reading nothing. The refusal is not terminal: the payment waits for its
-/// carry, and the next sync reads A again, still reading nothing behind it.
-/// MUTATION CONTROL: accepting a step on its own validation, or reading A's
-/// positions toward the step, turns this red.
+/// state of A, and reads exactly one object of A's: the carry of this very
+/// payment, by its locator (A's genesis, device and paying position). No
+/// position of A's register is read: not the paying one, and none before it.
+/// Asked directly, B refuses the step for want of a carry, reading nothing
+/// else. The refusal is not terminal: the payment waits for its carry, and
+/// the next sync reads A's carry again, and nothing more.
+/// MUTATION CONTROL: accepting a step on its own validation, reading the
+/// claim at A's coordinates before the carry, or reading A's positions toward
+/// the step, turns this red.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_payment_without_its_carry_is_not_accepted_and_nothing_of_the_payer_is_read() {
@@ -345,25 +348,39 @@ async fn a_payment_without_its_carry_is_not_accepted_and_nothing_of_the_payer_is
     let paid_at = admitted_position(&p.a);
     assert!(with_c_at < paid_at, "A's payment to B follows its step for C");
 
+    use crate::sdk::payer_carries::carry_reads;
+    // Every carry of A's that B read is this payment's, and B read it.
+    let only_this_carry = |read: &[([u8; 32], [u8; 32], u64)], when: &str| {
+        let of_a: Vec<u64> = read
+            .iter()
+            .filter(|(g, d, _)| (*g, *d) == (p.a.genesis, p.a.device_id))
+            .map(|(_, _, q)| *q)
+            .collect();
+        assert!(!of_a.is_empty(), "{when}: B read the carry of A's payment");
+        assert!(
+            of_a.iter().all(|q| *q == paid_at),
+            "{when}: B read no carry of A's but the one of this payment: {of_a:?}"
+        );
+    };
     for attempt in 1..=2 {
         crate::sdk::economic_registers::asked_cells::take();
+        carry_reads::take();
         p.b.sync().await;
         let asked = crate::sdk::economic_registers::asked_cells::take();
+        let carries = carry_reads::take();
         assert_eq!(p.b.era_balance(), 0, "sync {attempt}: B took in no payment without a carry");
-        // B holds the payment's coordinates to the claim at A's paying
-        // position before it asks for a carry, so that coordinates naming a
-        // debit A's step does not perform are refused for good: that position
-        // alone, never one behind it.
-        let read = read_of(&asked, &p.a, paid_at + 1);
-        assert!(
-            read.iter().all(|q| *q == paid_at),
-            "sync {attempt}: B read A's paying position and none behind it: {read:?}"
+        assert_eq!(
+            read_of(&asked, &p.a, paid_at + 1),
+            Vec::<u64>::new(),
+            "sync {attempt}: B read none of A's positions"
         );
+        only_this_carry(&carries, &format!("sync {attempt}"));
         assert_eq!(kept_of(&p.b, &p.a), None, "sync {attempt}: B kept no state of A");
     }
 
     p.b.enter();
     crate::sdk::economic_registers::asked_cells::take();
+    carry_reads::take();
     match verify(p.a.genesis, p.a.device_id, paid_at).await {
         Err(PeerLineageFailure::CarryRefused(CarryRefusal::Missing)) => {}
         other => panic!("A's step is not accepted without its carry: {other:?}"),
@@ -372,6 +389,7 @@ async fn a_payment_without_its_carry_is_not_accepted_and_nothing_of_the_payer_is
         crate::sdk::economic_registers::asked_cells::take().is_empty(),
         "the refusal read no cell"
     );
+    only_this_carry(&carry_reads::take(), "asked directly");
 }
 
 /// ANYONE MAY APPEND UNDER A LOCATOR, AND NOTHING APPENDED ACCEPTS A STEP.

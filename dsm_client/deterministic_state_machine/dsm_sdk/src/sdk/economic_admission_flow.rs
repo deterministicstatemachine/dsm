@@ -2357,30 +2357,11 @@ pub(crate) async fn prevalidate_incoming_transfer_admission(
     let peer = {
         let sofi = crate::sdk::sofi_reads::VerifierContext::new(&set, None, None)
             .map_err(|e| incomplete(format!("SoFi reads: {e}")))?;
-        // ── The claim at the sender's coordinates, BEFORE its carry ───────
-        // Coordinates naming a debit the claim's step does not perform are
-        // refused here for good, before any durable state, whether or not
-        // the sender's carry is published yet: a missing carry is only a
-        // retry, and must not hold a fabricated hint open. This accepts
-        // nothing: the step is accepted only through its carry, below.
-        let claimed = dsm::economic::peer_lineage::claimed_step_at(
-            &live,
-            &network_id,
-            peer_genesis,
-            peer_devid,
-            sender_economic_position,
-            &crate::sdk::economic_registers::StoredOfflineRecords,
-            &sofi.peer_position_resolver(),
-        )
-        .map_err(sender_lineage_refusal)?;
-        dsm::economic::provenance::named_debit(
-            claimed.witness(),
-            claimed.operation(),
-            sender_debit_mutation_index,
-            &genesis,
-            &devid,
-        )
-        .map_err(|e| terminal(format!("sender debit prevalidation: {e}")))?;
+        // The sender's carry is the one object of the sender's read before
+        // anything else of it: without a carry that binds, nothing of the
+        // sender is read and the transfer waits (never terminal). With one,
+        // the step it binds is validated and the coordinates are held to it
+        // below, a fabricated debit index refused for good.
         // DSM Amendment A47: the sender's step is accepted only through its
         // carry, bound to the step and held to the head this device kept of
         // the sender, and each credit's source the same way, so the recorder

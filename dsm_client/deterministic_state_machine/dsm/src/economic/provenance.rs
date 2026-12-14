@@ -958,11 +958,8 @@ pub fn prevalidate_sender_debit(
 /// The debit a sender's locator names, `peer_debit_mutation_index` into its
 /// step's witness, held to the step's own operation: a debit, of the sender's
 /// ONLINE Transfer, addressed to this consumer's lineage, and THE debit that
-/// operation performed. [`prevalidate_sender_debit`] runs it on a validated
-/// step, and a receiver runs it, before the sender's carry is read, on the
-/// claim `crate::economic::peer_lineage::claimed_step_at` reads at the
-/// sender's coordinates: one implementation, so the two never drift. It
-/// accepts nothing.
+/// operation performed. [`prevalidate_sender_debit`] runs it on the step
+/// accepted through the sender's carry. It accepts nothing.
 pub fn named_debit(
     witness: &EconomicTransitionWitness,
     operation: Option<&crate::types::operations::Operation>,
