@@ -20,6 +20,10 @@
 //!   forward only, published for the next claimant once its release reads final ([`job`], [`transport`]).
 //! - A position the narrowed carry does not cover is an `uncovered` row; every later carry of the register fails on
 //!   it, naming it.
+//! - Every carry this device keeps (debit, credit, faucet claim) is published under its own locator, and published
+//!   again until a member takes it ([`job`]): a payee accepts a debit through it, a payer checks its payee's release
+//!   through a credit's, and after a restore the device recovers its head carry and its next history witness from
+//!   them ([`recover`]).
 
 pub mod bind;
 pub mod engine;
@@ -27,6 +31,7 @@ pub mod history;
 pub mod job;
 pub mod memory;
 pub mod meter;
+pub mod recover;
 pub mod store;
 pub mod transport;
 

@@ -9,12 +9,15 @@
 //!   post-state, keep it, publish the bundle under the payer's locator.
 //! - A credit (a peer's debit this device received): the payer's carry Core accepted the debit through (DSM Amendment
 //!   A47, held when the job was made), else read under its locator and bound to the debit Core accepted; prove this
-//!   device's own carry from it, check it against the native post-state, keep it.
+//!   device's own carry from it, check it against the native post-state, keep it, publish it under this device's
+//!   locator (the payer checks the release of its payment through it).
 //! - A faucet claim: build RC_g, the reserve-lineage carry of the claim's release, from the newest reserve carry
 //!   published under its generation's locator (authenticated by Core's reads of two reserve cells), catching up only
 //!   forward through releases Core reads final, or from R_0 when no carry is published below it within
 //!   [`RESERVE_CATCH_UP_AT_MOST`] generations of it; publish each RC built once its release reads final; then prove the
 //!   claim's carry from RC_g, check it against the native post-state, keep it.
+//! - Every record a job publishes that no member takes is owed, kept in the store, and published again on the device's
+//!   prover thread under the SDK's retry schedule until it is taken ([`Retry`]): delivery only, never acceptance.
 //! - Any other position (no transfer debit, a credit source the carry does not cover): an `uncovered` row naming
 //!   what it is. The narrowed carry does not cover it, and every later carry of the register rests on it.
 //!
@@ -98,6 +101,11 @@ static ADMITTED_NOTICE: Condvar = Condvar::new();
 static RUNNABLE: AtomicU64 = AtomicU64::new(0);
 /// Jobs of an earlier epoch are let go unworked (a test process pointing at a new fleet).
 static EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Records each store owes the storage nodes, by its database file.
+static OWED: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
+/// Publishes a test fails, from the next one on, as an unreachable fleet would.
+#[cfg(test)]
+static FAILING_PUBLISHES: Mutex<u64> = Mutex::new(0);
 
 fn held<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     match m.lock() {
@@ -171,12 +179,35 @@ fn finished(job: &Job) {
     }
 }
 
-/// Every job of the current epoch is done or waiting on its admission. The test devices wait on this after each step
-/// that admits a position, as a person waits for the payment to show: so the next device finds the carries published.
+/// Every job of the current epoch is done or waiting on its admission, and every record a job kept is taken by the
+/// storage nodes. The test devices wait on this after each step that admits a position, as a person waits for the
+/// payment to show: so the next device finds the carries published.
 #[cfg(test)]
 pub async fn settled() {
-    while RUNNABLE.load(Ordering::SeqCst) > 0 {
+    while RUNNABLE.load(Ordering::SeqCst) > 0 || owed_anywhere() > 0 {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// Records owed to the storage nodes, over every store.
+#[cfg(test)]
+pub fn owed_anywhere() -> usize {
+    held(&OWED).values().sum()
+}
+
+/// The next `count` publishes fail, as an unreachable fleet would; each is retried until it is taken.
+#[cfg(test)]
+pub fn fail_publishes(count: u64) {
+    *held(&FAILING_PUBLISHES) = count;
+}
+
+/// The store of `files` owes `count` records.
+fn note_owed(files: &store::Files, count: usize) {
+    let mut owed = held(&OWED);
+    if count == 0 {
+        owed.remove(&files.db);
+    } else {
+        owed.insert(files.db.clone(), count);
     }
 }
 
@@ -206,6 +237,8 @@ pub fn abandon_all() {
     held(&QUEUED).clear();
     held(&ADMITTED).clear();
     held(&WITHHELD).clear();
+    held(&OWED).clear();
+    *held(&FAILING_PUBLISHES) = 0;
     RUNNABLE.store(0, Ordering::SeqCst);
     ADMITTED_NOTICE.notify_all();
 }
@@ -217,7 +250,26 @@ fn run_queue(receive: mpsc::Receiver<Job>) {
         Err(why) => log::error!("[econ-proof] the engines are not the pinned ones: {why}"),
     }
     let mut native_since = meter::snapshot();
-    for job in receive {
+    // Where records are owed, and how many retries in a row found members that took none of them.
+    let mut owed_at: Option<Retry> = None;
+    loop {
+        let job = match owed_at.take() {
+            Some(retry) => match receive.recv_timeout(retry.delay()) {
+                Ok(job) => {
+                    owed_at = Some(retry);
+                    job
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    owed_at = retry.again();
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            },
+            None => match receive.recv() {
+                Ok(job) => job,
+                Err(mpsc::RecvError) => break,
+            },
+        };
         let position = job.position;
         if !current(&job) {
             log::info!("[econ-proof] position {position} belongs to an earlier fleet: let go");
@@ -259,7 +311,159 @@ fn run_queue(receive: mpsc::Receiver<Job>) {
             }
             Outcome::LetGo(why) => log::info!("[econ-proof] job-let-go position={position}: {why}"),
         }
+        if owed_at.is_none() {
+            owed_at = Retry::if_owed(&job);
+        }
         finished(&job);
+    }
+}
+
+/// Records a device's store owes the storage nodes, published again on its prover thread under the SDK's retry
+/// schedule (`B0xRetryConfig`: a doubling wait, capped) until a member takes each and its index entry. Delivery only:
+/// nothing is accepted or proven here, and no clock is read.
+struct Retry {
+    set: crate::sdk::storage_set::StorageSet,
+    runtime: tokio::runtime::Handle,
+    store: store::Files,
+    epoch: u64,
+    /// Retries in a row that left records owed.
+    misses: u32,
+}
+
+impl Retry {
+    /// The retry of what `job`'s store owes, if it owes anything.
+    fn if_owed(job: &Job) -> Option<Retry> {
+        match store::at(&job.store, |s| s.owed()) {
+            Ok(owed) if owed.is_empty() => None,
+            Ok(owed) => {
+                note_owed(&job.store, owed.len());
+                Some(Retry {
+                    set: job.set.clone(),
+                    runtime: job.runtime.clone(),
+                    store: job.store.clone(),
+                    epoch: job.epoch,
+                    misses: 0,
+                })
+            }
+            Err(why) => {
+                log::error!("[econ-proof] what the store owes cannot be read ({why}): nothing is published again");
+                None
+            }
+        }
+    }
+
+    /// The wait before the next retry.
+    fn delay(&self) -> std::time::Duration {
+        let schedule = crate::sdk::b0x_sdk::B0xRetryConfig::default();
+        let cap = std::time::Duration::from_millis(schedule.max_delay_ms);
+        let mut delay = std::time::Duration::from_millis(schedule.base_delay_ms);
+        for _ in 0..self.misses {
+            delay = std::cmp::min(delay.mul_f64(schedule.backoff_multiplier), cap);
+        }
+        delay
+    }
+
+    /// Publishes every owed record once more: the retry of what is still owed, or none when nothing is.
+    fn again(mut self) -> Option<Retry> {
+        if self.epoch != epoch() {
+            return None;
+        }
+        let owed = match store::at(&self.store, |s| s.owed()) {
+            Ok(owed) => owed,
+            Err(why) => {
+                log::error!("[econ-proof] what the store owes cannot be read ({why}): nothing is published again");
+                return None;
+            }
+        };
+        let still = publish_each(&self.set, &self.runtime, &self.store, &owed);
+        note_owed(&self.store, still.len());
+        if still.is_empty() {
+            log::info!("[econ-proof] every owed record is taken");
+            return None;
+        }
+        self.misses = self.misses.saturating_add(1);
+        log::info!("[econ-proof] {} records still owed after retry {}: {}", still.len(), self.misses, still.join("; "));
+        Some(self)
+    }
+}
+
+/// One record put to the members and its address appended under its locator: taken when at least one member took
+/// both.
+async fn publish_record(set: &crate::sdk::storage_set::StorageSet, owed: &store::Owed) -> Result<(), String> {
+    #[cfg(test)]
+    {
+        let mut failing = held(&FAILING_PUBLISHES);
+        if *failing > 0 {
+            *failing -= 1;
+            return Err(format!("the {} at position {} was not published (a test's unreachable fleet)", owed.what, owed.position));
+        }
+    }
+    let published = match owed.what.as_str() {
+        store::OWED_CARRY => transport::publish(set, &owed.locator, &owed.record).await,
+        store::OWED_OBJECTS => transport::publish_objects(set, &owed.locator, &owed.record).await,
+        other => return Err(format!("a record of unknown kind {other} at position {}", owed.position)),
+    }
+    .map_err(|e| format!("publishing the {} at position {}: {e}", owed.what, owed.position))?;
+    log::info!(
+        "[econ-proof] published position={} what={} bytes={} members_took_object={} members_took_index={}",
+        owed.position,
+        owed.what,
+        owed.record.len(),
+        published.took_object,
+        published.took_index
+    );
+    if published.took_object == 0 || published.took_index == 0 {
+        return Err(format!("no member took the {} at position {} or its index entry", owed.what, owed.position));
+    }
+    Ok(())
+}
+
+/// Publishes each of `records` at once; each a member took is owed no longer, each other is owed in `files`' store.
+/// Why each still owed was not taken.
+fn publish_each(
+    set: &crate::sdk::storage_set::StorageSet,
+    runtime: &tokio::runtime::Handle,
+    files: &store::Files,
+    records: &[store::Owed],
+) -> Vec<String> {
+    let results = runtime.block_on(futures::future::join_all(records.iter().map(|owed| publish_record(set, owed))));
+    let mut still = Vec::new();
+    for (owed, result) in records.iter().zip(results) {
+        let kept = match result {
+            Ok(()) => store::at(files, |s| s.paid(owed.position, &owed.what)),
+            Err(why) => {
+                still.push(why);
+                store::at(files, |s| s.owe(owed.position, &owed.what, &owed.locator, &owed.record))
+            }
+        };
+        if let Err(why) = kept {
+            still.push(format!("the store did not record the {} at position {}: {why}", owed.what, owed.position));
+        }
+    }
+    still
+}
+
+/// Publishes what a job kept, each record under its locator. What no member took is owed: the device's prover thread
+/// publishes it again until it is taken ([`Retry`]). Why each still owed was not taken, for the job's row.
+fn publish_kept(job: &Job, records: Vec<store::Owed>) -> String {
+    let still = publish_each(&job.set, &job.runtime, &job.store, &records);
+    if still.is_empty() {
+        String::new()
+    } else {
+        note_owed(&job.store, still.len());
+        format!("kept; publishing again until taken: {}", still.join("; "))
+    }
+}
+
+/// This device's carry record at the job's position, owed under its own locator until a member takes it: the debit's
+/// for its payee, a credit's for its payer's check of the release, and each the device's own to recover after a
+/// restore.
+fn own_carry_record(job: &Job, record: Vec<u8>) -> store::Owed {
+    store::Owed {
+        position: job.position,
+        what: store::OWED_CARRY.to_string(),
+        locator: transport::locator(&job.genesis, &job.device, job.position),
+        record,
     }
 }
 
@@ -566,29 +770,8 @@ fn debit(job: &Job, own: &Own) -> Outcome {
         // The carry and the debit's objects go out together: the payee accepts the debit through the carry and
         // proves its credit from both.
         let objects_at = transport::objects_locator(&job.genesis, &job.device, position);
-        let locator = transport::locator(&job.genesis, &job.device, position);
-        let (published, objects_published) = job.runtime.block_on(async {
-            tokio::join!(
-                transport::publish(&job.set, &locator, &record),
-                transport::publish_objects(&job.set, &objects_at, &objects)
-            )
-        });
-        let published = published.map_err(|e| format!("publishing the carry: {e}"))?;
-        let objects_published = objects_published.map_err(|e| format!("publishing the debit's objects: {e}"))?;
-        log::info!(
-            "[econ-proof] published position={position} members_took_object={} members_took_index={} objects_took_object={} objects_took_index={}",
-            published.took_object,
-            published.took_index,
-            objects_published.took_object,
-            objects_published.took_index
-        );
-        if published.took_object == 0
-            || published.took_index == 0
-            || objects_published.took_object == 0
-            || objects_published.took_index == 0
-        {
-            return Err("no member took the carry, the debit's objects or an index entry".into());
-        }
+        let objects = store::Owed { position, what: store::OWED_OBJECTS.to_string(), locator: objects_at, record: objects };
+        row.reason = publish_kept(job, vec![own_carry_record(job, record), objects]);
         Ok(())
     })();
     row.stages = rec.stages;
@@ -686,6 +869,9 @@ fn credit(job: &Job, own: &Own, payer_genesis: D32, payer_device: D32, payer_pos
         wait_admitted(job, own)?;
         let s = own_check(&carry, &native_own(job, own), "payee", &mut row)?;
         row.carry_bytes = keep(job, "credit", &carry, &witness, &s)?;
+        // Published under this device's own locator: the payer checks the release of its payment through it.
+        let record = bind::encode_carry(&carry)?;
+        row.reason = publish_kept(job, vec![own_carry_record(job, record)]);
         Ok(())
     })();
     row.stages = rec.stages;
@@ -758,6 +944,8 @@ fn faucet(job: &Job, own: &Own, src: &CreditSourceNativeReserveRelease) -> Outco
         wait_admitted(job, own)?;
         let s = own_check(&carry, &native_own(job, own), "faucet", &mut row)?;
         row.carry_bytes = keep(job, "faucet", &carry, &witness, &s)?;
+        let record = bind::encode_carry(&carry)?;
+        row.reason = publish_kept(job, vec![own_carry_record(job, record)]);
         Ok(())
     })();
     row.stages = rec.stages;

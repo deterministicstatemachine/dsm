@@ -548,3 +548,262 @@ async fn repeated_payments_are_each_accepted_through_their_carry() {
         );
     }
 }
+
+/// The head `receiver` keeps of `payer`, entered: its position, if any.
+#[cfg(feature = "econ-proof")]
+fn kept_head(receiver: &TestDevice, payer: &TestDevice) -> Option<u64> {
+    receiver.enter();
+    client_db::economic_lineage::kept_state_below(&payer.genesis, &payer.device_id, u64::MAX)
+        .expect("the kept state reads")
+        .map(|kept| kept.economic_position())
+}
+
+/// `payee`'s credit of `one` built again at the write-set builder over the
+/// payee's real tree after the credit: the refusal a second credit of the same
+/// debit meets.
+#[cfg(feature = "econ-proof")]
+fn second_credit_of(
+    payee: &TestDevice,
+    payer: &TestDevice,
+    one: &crate::test_support::arrivals::OneTransfer,
+) -> dsm::economic::write_set::WriteSetError {
+    use prost::Message;
+    payee.enter();
+    let rel = payee.rel_key_with(payer);
+    let transfer = dsm::types::proto::OnlineTransferRequest::decode(one.transfer_bytes.as_slice())
+        .expect("the delivered transfer request");
+    let op = dsm::types::operations::Operation::decode_and_bind_signed(
+        &transfer.canonical_operation_bytes,
+        &transfer.signature,
+        &payer.ak_pk,
+    )
+    .expect("the staged operation is the payer's signed transfer");
+    let bundle =
+        client_db::frozen_publication_artifact::find_current_payload_with_prefix_and_purpose(
+            &format!(
+                "immutable::{}::",
+                String::from_utf8_lossy(
+                    dsm::common::domain_tags::TAG_DSM_PEER_TRANSFER_ACCEPTANCE.source_bytes()
+                )
+            ),
+            "peer-transfer-acceptance",
+        )
+        .expect("frozen artifacts")
+        .expect("the payee froze the acceptance bundle of the credit");
+    let head = payee
+        .router()
+        .core_sdk
+        .device_head()
+        .expect("the payee's head");
+    let econ_op_id = dsm::economic::admission::dsm_economic_operation_id(
+        &payee.genesis,
+        &payee.device_id,
+        &head.chain_tip(&rel).expect("the relationship has a tip"),
+    );
+    let validated = {
+        let admitted = client_db::economic_lineage::get_admitted()
+            .expect("read admitted")
+            .expect("the credit is admitted");
+        dsm::economic::lineage::ValidatedEconomicRoot::rehydrate_from_admitted_store(admitted)
+            .expect("an ordinary admitted position")
+    };
+    let (mut tree, pre_state) =
+        crate::sdk::economic_admission_flow::producer_tree_and_pre_state(&validated)
+            .expect("the payee's producer tree");
+    dsm::economic::write_set::build_write_set(
+        &op,
+        &payee.genesis,
+        &payee.device_id,
+        &econ_op_id,
+        &pre_state.as_write_set_pre_state(),
+        &mut tree,
+        &dsm::economic::write_set::CreditSourceFacts::PeerDebit {
+            peer_genesis: payer.genesis,
+            peer_devid: payer.device_id,
+            peer_economic_position: transfer.sender_economic_position,
+            peer_debit_mutation_index: transfer.sender_debit_mutation_index,
+            acceptance_evidence_addr: dsm::economic::peer_acceptance::acceptance_evidence_addr(
+                &bundle,
+            ),
+        },
+    )
+    .expect_err("a second credit of the same debit")
+}
+
+/// `payee`'s prevalidation of `one` with its signature altered by one bit:
+/// the payer's step is accepted through its carry, and the signed operation
+/// then does not bind.
+#[cfg(feature = "econ-proof")]
+async fn prevalidated_with_a_mismatched_signature(
+    payee: &TestDevice,
+    payer: &TestDevice,
+    one: &crate::test_support::arrivals::OneTransfer,
+) -> crate::sdk::economic_admission_flow::PrevalidationRefusal {
+    use crate::sdk::economic_admission_flow::{
+        prevalidate_incoming_transfer_admission, IncomingTransfer,
+    };
+    use crate::storage::client_db::recipient_staging::LocatorHint;
+    use prost::Message;
+    let wire = dsm::types::proto::OnlineTransferRequest::decode(one.transfer_bytes.as_slice())
+        .expect("the delivered transfer request");
+    let mut signature = wire.signature.clone();
+    let last = signature.len() - 1;
+    signature[last] ^= 1;
+    let rel = payee.rel_key_with(payer);
+    payee.enter();
+    prevalidate_incoming_transfer_admission(
+        &payee.router().core_sdk,
+        &payer.genesis,
+        &payer.device_id,
+        &payer.ak_pk,
+        &IncomingTransfer {
+            canonical_operation_bytes: &wire.canonical_operation_bytes,
+            signature: &signature,
+            hint: LocatorHint {
+                economic_position: wire.sender_economic_position,
+                debit_mutation_index: wire.sender_debit_mutation_index,
+            },
+            evidence_bytes: &one.evidence_bytes,
+        },
+        &rel,
+    )
+    .await
+    .map(|_| ())
+    .expect_err("a mismatched signature is refused")
+}
+
+/// PAYMENTS BOTH WAYS, EACH THROUGH ITS CARRIES (DSM Amendment A47; the
+/// credit proof approved 2026-12-11). A pays B and B pays A, three rounds.
+/// Each payee accepts the payer's debit through the payer's carry of it; each
+/// payer checks its payee's release through the payee's credit carry, bound to
+/// the credit and to the payer's own debit, and keeps the payee's head from it,
+/// so the next payment either way is held to that head. In the first round,
+/// both ways: a transfer whose signature is altered by one bit is refused
+/// terminally after the payer's carry is accepted, and once the payment is
+/// credited a second credit of the same debit is refused at the consumed
+/// source. Every carry of both registers is proven and passes.
+/// MUTATION CONTROL: a sender checking its payee's release without the payee's
+/// credit carry (Core's `bind_to_credit`), or binding only debit carries,
+/// leaves the first release unverified, and the second payment is never sent:
+/// red.
+#[cfg(feature = "econ-proof")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn payments_both_ways_are_each_accepted_through_their_carries() {
+    use crate::sdk::economic_admission_flow::PrevalidationRefusal;
+    let p = Pair::boot(100, 0).await;
+    let (mut a_balance, mut b_balance) = (p.a.era_balance(), p.b.era_balance());
+    for (round, (a_pays, b_pays)) in [(10u64, 4u64), (7, 3), (5, 2)].into_iter().enumerate() {
+        let round = round + 1;
+        for (payer, payee, amount) in [(&p.a, &p.b, a_pays), (&p.b, &p.a, b_pays)] {
+            let sent = payer.send(payee, amount).await;
+            assert!(
+                sent.success,
+                "round {round}: {} pays: {:?}",
+                payer.slot, sent.error_message
+            );
+            let one = if round == 1 {
+                let one = crate::test_support::arrivals::the_one_transfer(payee, &p.fleet).await;
+                let refusal = prevalidated_with_a_mismatched_signature(payee, payer, &one).await;
+                assert!(
+                    matches!(&refusal, PrevalidationRefusal::Terminal(m) if m.contains("does not bind")),
+                    "round {round}: a mismatched signature is refused for good, got: {refusal}"
+                );
+                Some(one)
+            } else {
+                None
+            };
+            let credited = payee.sync().await;
+            assert!(credited.success, "round {round}: {:?}", credited.errors);
+            // The payer checks the release through the payee's credit carry,
+            // and keeps the payee's head from it.
+            let finalized = payer.sync().await;
+            assert!(finalized.success, "round {round}: {:?}", finalized.errors);
+            payee.enter();
+            let credit_at = client_db::economic_lineage::get_admitted_coordinate()
+                .expect("read")
+                .expect("the payee's credit is admitted")
+                .0;
+            assert_eq!(
+                kept_head(payer, payee),
+                Some(credit_at),
+                "round {round}: {} kept {}'s head at its credit, through its carry",
+                payer.slot,
+                payee.slot
+            );
+            let released = payee.sync().await;
+            assert!(released.success, "round {round}: {:?}", released.errors);
+            if let Some(one) = one {
+                assert_eq!(
+                    second_credit_of(payee, payer, &one),
+                    dsm::economic::write_set::WriteSetError::SourceAlreadyConsumed,
+                    "round {round}: a duplicate credit is refused at the consumed source"
+                );
+            }
+        }
+        a_balance = a_balance - a_pays + b_pays;
+        b_balance = b_balance + a_pays - b_pays;
+        assert_eq!(p.a.era_balance(), a_balance, "round {round}: A's balance");
+        assert_eq!(p.b.era_balance(), b_balance, "round {round}: B's balance");
+    }
+    // A: its faucet claim, then debit and credit three times; B: credit and
+    // debit three times.
+    for position in 1..=7 {
+        assert_eq!(
+            carry_verdict(&p.a, position).as_deref(),
+            Some("PASS"),
+            "A's carry at {position}"
+        );
+    }
+    for position in 1..=6 {
+        assert_eq!(
+            carry_verdict(&p.b, position).as_deref(),
+            Some("PASS"),
+            "B's carry at {position}"
+        );
+    }
+}
+
+/// A CARRY NO MEMBER TOOK IS PUBLISHED AGAIN UNTIL IT IS TAKEN. A pays B, and
+/// the publishes of A's carry and of its debit's objects fail, as an
+/// unreachable fleet's would: A keeps the carry and owes both records; its
+/// prover publishes them again under the SDK's retry schedule, and once they
+/// are taken B accepts the payment through the carry. Delivery only: nothing
+/// is accepted before the carry is under A's locator.
+/// MUTATION CONTROL: without the retry (`job::Retry`), A's carry is never
+/// published, B takes nothing, and the harness waits on the owed records: red.
+#[cfg(feature = "econ-proof")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_carry_publish_that_fails_is_published_again_until_taken() {
+    let p = Pair::boot(100, 0).await;
+    crate::sdk::econ_proof::job::fail_publishes(2);
+    let sent = p.a.send(&p.b, 10).await;
+    assert!(sent.success, "{:?}", sent.error_message);
+    assert_eq!(
+        crate::sdk::econ_proof::job::owed_anywhere(),
+        0,
+        "every owed record was taken"
+    );
+    p.a.enter();
+    let paid_at = client_db::economic_lineage::get_admitted_coordinate()
+        .expect("read")
+        .expect("A's debit is admitted")
+        .0;
+    let files = crate::sdk::econ_proof::store::Files::of_this_device().expect("A's store");
+    let (_, verdict, reason) = crate::sdk::econ_proof::store::at(&files, |s| s.last_row(paid_at))
+        .expect("the store reads")
+        .expect("a row for A's debit");
+    assert_eq!(verdict, "PASS", "the carry was kept: {reason}");
+    assert!(
+        reason.contains("publishing again until taken"),
+        "the first publishes failed: {reason}"
+    );
+    let synced = p.b.sync().await;
+    assert!(synced.success, "{:?}", synced.errors);
+    assert_eq!(
+        p.b.era_balance(),
+        10,
+        "B accepted the payment once A's carry was taken"
+    );
+}

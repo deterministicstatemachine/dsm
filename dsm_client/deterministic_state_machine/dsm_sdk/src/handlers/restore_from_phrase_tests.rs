@@ -170,6 +170,108 @@ async fn a_restored_wallet_carries_on_with_its_contacts_from_its_backup() {
     assert_eq!(restored.era_balance(), era(130));
 }
 
+/// The verdict of the job that proved the entered device's carry at
+/// `position`, from its own prover store.
+#[cfg(feature = "econ-proof")]
+fn carry_verdict(position: u64) -> Option<String> {
+    let files = crate::sdk::econ_proof::store::Files::of_this_device().expect("the device's store");
+    crate::sdk::econ_proof::store::at(&files, |s| s.job_verdict(position)).expect("the store reads")
+}
+
+/// A RESTORED WALLET PROVES ITS NEXT STEP FROM ITS PUBLISHED CARRIES (DSM
+/// Amendment A47). A pays B and B pays A: A's register holds its faucet claim,
+/// a debit and a credit, each carry published under A's own locator. A backs
+/// up and its phone is lost, and its prover's store with it. Restored from its
+/// words on a new device (the nodes and nothing of B's), A recovers the carry
+/// at its head and the history witness for its next position from what it
+/// published, verified before they are kept. It then pays B, and B accepts the
+/// payment through A's carry of it, proven from the recovered one; and B pays
+/// A, and B checks A's release through A's credit carry.
+/// MUTATION CONTROL: without the recovery (`econ_proof::recover`), the restored
+/// A's next carry has no parent, none of its payment is published, and B
+/// takes nothing: red.
+#[cfg(feature = "econ-proof")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn a_restored_wallet_proves_its_next_payment_from_its_published_carries() {
+    let pair = Pair::boot(200, 0).await;
+    let paid = pair.a.send(&pair.b, era(50)).await;
+    assert!(paid.success, "A pays B: {:?}", paid.error_message);
+    pair.b.sync().await;
+    pair.a.sync().await;
+    pair.b.sync().await;
+    let back = pair.b.send(&pair.a, era(20)).await;
+    assert!(back.success, "B pays A: {:?}", back.error_message);
+    pair.a.sync().await;
+    pair.b.sync().await;
+    pair.a.sync().await;
+    pair.a.enter();
+    let head = admitted_position();
+    assert_eq!(head, 3, "A's faucet claim, its debit and its credit");
+    back_up(&pair.a, 1).await;
+    let b_before = pair.b.era_balance();
+
+    let mut restored = pair.a.on_a_new_device("A-restored");
+    let answer = restore(&economic_fixtures::test_mnemonic(pair.a.seed)).await;
+    assert!(answer.success, "the restore: {:?}", answer.error_message);
+    restored.start(&pair.fleet);
+    assert_eq!(restored.era_balance(), era(170));
+    restored.enter();
+    let files = crate::sdk::econ_proof::store::Files::of_this_device().expect("the store");
+    let kept = crate::sdk::econ_proof::store::at(&files, |s| {
+        Ok((s.carry_at(head)?, s.history_for(head + 1)?))
+    })
+    .expect("the store reads");
+    assert!(kept.0.is_some(), "the carry at the head was recovered");
+    assert!(
+        kept.1.is_some(),
+        "the history witness for the next position was recovered"
+    );
+    assert_eq!(
+        carry_verdict(head).as_deref(),
+        Some("PASS"),
+        "the recovery's row"
+    );
+
+    let again = restored.send(&pair.b, era(30)).await;
+    assert!(
+        again.success,
+        "the restored A pays B: {:?}",
+        again.error_message
+    );
+    pair.b.sync().await;
+    restored.sync().await;
+    pair.b.sync().await;
+    assert_eq!(
+        pair.b.era_balance(),
+        b_before + era(30),
+        "B accepted it through A's carry"
+    );
+    restored.enter();
+    assert_eq!(
+        carry_verdict(head + 1).as_deref(),
+        Some("PASS"),
+        "A's carry of the payment"
+    );
+
+    let to_a = pair.b.send(&restored, era(5)).await;
+    assert!(
+        to_a.success,
+        "B pays the restored A: {:?}",
+        to_a.error_message
+    );
+    restored.sync().await;
+    pair.b.sync().await;
+    restored.sync().await;
+    assert_eq!(restored.era_balance(), era(145));
+    restored.enter();
+    assert_eq!(
+        carry_verdict(head + 2).as_deref(),
+        Some("PASS"),
+        "A's credit carry"
+    );
+}
+
 /// A backs up, then pays B again before it is still: its latest backup is from
 /// before the register's head. Restored, A comes back at its register's head and
 /// balance, and the out-of-date contact state is never installed.

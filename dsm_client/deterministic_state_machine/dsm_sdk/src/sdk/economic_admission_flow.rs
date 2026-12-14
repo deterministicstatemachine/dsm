@@ -2903,11 +2903,14 @@ pub(crate) enum ReleaseRegisterCheck {
     Mismatch(String),
 }
 
-/// The sender's INDEPENDENT half of release verification (3.5b PR4): walk
-/// the recipient's lineage to the released position and require the
-/// registered claim there to carry exactly the released post-root and
-/// manifest address. A hostile recipient's private "admitted" flag is never
-/// trusted — the root its network-registered lineage reaches is the fact.
+/// The sender's INDEPENDENT half of release verification (3.5b PR4): the
+/// recipient's credit at the released position, accepted through the
+/// recipient's own carry (DSM Amendment A47: the carry bound to the credit,
+/// its source bound to this sender's debit), and the registered claim there
+/// required to carry exactly the released post-root and manifest address. A
+/// hostile recipient's private "admitted" flag is never trusted. A release
+/// whose credit no published carry binds yet stays unverified: the gate stays
+/// closed and the check runs again on the next poll, never a fallback.
 pub(crate) async fn verify_release_against_register(
     release: &dsm::economic::release::ReleaseFacts,
 ) -> Result<(), ReleaseRegisterCheck> {
@@ -2922,11 +2925,11 @@ pub(crate) async fn verify_release_against_register(
         expected_network_id: network,
         checkpoint: crate::sdk::native_reserve::Checkpoint::Sealed,
     };
-    // The recipient's lineage is walked to the released position. Every cell
-    // on the way is read at a leader computed from a root THIS verifier
-    // validated (Part II §7.2) — never from anything the release carries — so
-    // the registered root at `q` is the one the recipient's own lineage
-    // reaches, not a value a recipient could point the verifier at.
+    // The recipient's credit at the released position, through its carry: the
+    // claim there is read at the cell routed from the root before it the carry
+    // proves (Part II §7.2), never from anything the release carries, so the
+    // registered root at `q` is the one the recipient's own lineage reaches,
+    // not a value a recipient could point the verifier at.
     let peer = tokio::task::block_in_place(|| {
         resolver.validated_peer_transition(
             &release.recipient_genesis,
@@ -2937,6 +2940,13 @@ pub(crate) async fn verify_release_against_register(
     .map_err(|e| match e {
         PeerLineageFailure::Incomplete(detail) => Unavailable(format!(
             "recipient lineage at the released position: {detail}"
+        )),
+        // No carry under the recipient's locator binds the credit yet: its
+        // prover publishes it once proven, and anyone may append there, so
+        // this is never an attack by the recipient. Unverified, and read
+        // again on the next poll.
+        PeerLineageFailure::CarryRefused(refusal) => Unavailable(format!(
+            "the recipient's credit is not accepted through its carry yet: {refusal}"
         )),
         other => Mismatch(format!("recipient lineage: {other}")),
     })?;

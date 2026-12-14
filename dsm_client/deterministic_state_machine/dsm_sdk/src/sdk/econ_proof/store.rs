@@ -32,6 +32,22 @@ pub struct Store {
     tsv: PathBuf,
 }
 
+/// A record a job kept and the storage nodes have not taken: published again under its locator until a member takes
+/// it and its index entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Owed {
+    pub position: u64,
+    /// [`OWED_CARRY`] or [`OWED_OBJECTS`].
+    pub what: String,
+    pub locator: [u8; 32],
+    pub record: Vec<u8>,
+}
+
+/// An owed carry record, published under the carry locator.
+pub const OWED_CARRY: &str = "carry";
+/// An owed debit objects record, published under the objects locator.
+pub const OWED_OBJECTS: &str = "objects";
+
 /// A device's store files: its database and its TSV.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Files {
@@ -99,6 +115,12 @@ impl Store {
              CREATE TABLE IF NOT EXISTS econ_job(
                  position INTEGER PRIMARY KEY,
                  verdict TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS econ_owed(
+                 position INTEGER NOT NULL,
+                 what TEXT NOT NULL,
+                 locator BLOB NOT NULL,
+                 record BLOB NOT NULL,
+                 PRIMARY KEY(position, what));
              CREATE TABLE IF NOT EXISTS econ_metrics(
                  seq INTEGER PRIMARY KEY AUTOINCREMENT,
                  role TEXT NOT NULL,
@@ -169,6 +191,46 @@ impl Store {
         tx.execute("DELETE FROM econ_carry WHERE position < ?1", params![keep_from]).map_err(sql)?;
         tx.execute("DELETE FROM econ_history WHERE position < ?1", params![i64_of(position + 1)?]).map_err(sql)?;
         tx.commit().map_err(sql)
+    }
+
+    /// A record kept at `position` that no member took yet (`what` names it: the carry, or the debit's objects), owed
+    /// to the storage nodes under `locator`.
+    pub fn owe(&mut self, position: u64, what: &str, locator: &[u8; 32], record: &[u8]) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO econ_owed(position, what, locator, record) VALUES(?1, ?2, ?3, ?4)",
+                params![i64_of(position)?, what, &locator[..], record],
+            )
+            .map(|_| ())
+            .map_err(sql)
+    }
+
+    /// Every record owed to the storage nodes, oldest position first: `(position, what, locator, record)`.
+    pub fn owed(&self) -> Result<Vec<Owed>, String> {
+        let mut stmt =
+            self.conn.prepare("SELECT position, what, locator, record FROM econ_owed ORDER BY position, what").map_err(sql)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, Vec<u8>>(3)?)))
+            .map_err(sql)?;
+        let mut owed = Vec::new();
+        for row in rows {
+            let (position, what, locator, record) = row.map_err(sql)?;
+            owed.push(Owed {
+                position: u64::try_from(position).map_err(|e| format!("an owed record's position {position}: {e}"))?,
+                what,
+                locator: <[u8; 32]>::try_from(locator.as_slice()).map_err(|e| format!("an owed record's locator: {e}"))?,
+                record,
+            });
+        }
+        Ok(owed)
+    }
+
+    /// The record owed at `position` (`what`) was taken: it is owed no longer.
+    pub fn paid(&mut self, position: u64, what: &str) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM econ_owed WHERE position = ?1 AND what = ?2", params![i64_of(position)?, what])
+            .map(|_| ())
+            .map_err(sql)
     }
 
     /// Whether a job ran for `position` already, and what it came to.

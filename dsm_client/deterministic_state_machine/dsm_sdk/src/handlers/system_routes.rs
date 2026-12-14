@@ -381,6 +381,20 @@ pub(crate) async fn handle_restore_from_phrase(args: &[u8]) -> AppResult {
             );
         }
     }
+    // 7. Its prover: the carry at its register's head and the history witness for its next position, recovered from
+    //    the carries it published on the storage nodes and verified before they are kept (DSM Amendment A47). The
+    //    wallet is restored either way; a recovery that fails is the reason its next carry names.
+    #[cfg(feature = "econ-proof")]
+    match crate::sdk::econ_proof::recover::after_restore(&set, g, devid, lineage.admitted()).await {
+        Ok(Some(recovered)) => {
+            log::info!(
+                "{ROUTE}: the carry at position {} recovered",
+                recovered.head
+            )
+        }
+        Ok(None) => log::info!("{ROUTE}: the register is at its activation; no carry to recover"),
+        Err(e) => log::error!("{ROUTE}: the carries were not recovered: {e}"),
+    }
     emit(LifecycleKind::GenesisKindSecuringProgress, 85);
     let device_id_b32 = crate::util::text_id::encode_base32_crockford(&devid);
     if let Err(e) = bring_up_wallet(ROUTE, &device_id_b32, &g) {
