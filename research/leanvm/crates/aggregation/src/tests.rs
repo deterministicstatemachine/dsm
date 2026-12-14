@@ -131,22 +131,55 @@ fn guest_compiles_reproducibly() {
     );
 }
 
-/// The program every proof made so far was made with. A proof is checked against a statement that leads with this
-/// digest, so a change to it, by a change to the guest's source, its constants or the compiler, leaves every
-/// earlier proof unverifiable. The economic programs are added as another program beside this one; this value
-/// changes only with a change to what earlier proofs are checked against, said as such.
+/// The first program (the vault program) under this engine. A proof is checked against a statement that leads with
+/// this digest, so a change to it, by a change to the guest's source, its constants, the compiler or the engine's
+/// version, leaves every earlier proof of this engine unverifiable. The economic program is another program beside
+/// this one; this value changes only with a change to what earlier proofs are checked against, said as such.
+///
+/// Research build: this is not beta's vault program. Beta's vault proofs are made by the vault engine (`leanvm-b3`),
+/// whose first program's IV is [`BETA_VAULT_ENGINE_FIRST_PROGRAM_IV`]; this engine (`leanvm-e1`) has its own BLAKE3
+/// circuit and recursive verifier, so its first program is another program, under another IV.
 #[test]
 fn the_first_program_is_the_one_earlier_proofs_were_made_with() {
-    let iv: String = unified_guest()
-        .bytecode()
-        .fiat_shamir_iv()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    assert_eq!(iv, FIRST_PROGRAM_IV);
+    assert_eq!(hex_iv(GuestVersion::V1), FIRST_PROGRAM_IV);
 }
 
-const FIRST_PROGRAM_IV: &str = "7a92f6c0f0c6ef30ed4c73cd6d93d3aa6db401714d3ad2052d65a7ea3ab01a9d";
+const FIRST_PROGRAM_IV: &str = "7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa1ac798b4f21b38d6";
+
+/// Research build: the economic program (the second program), the narrowed carry's, under this engine: pinned as the
+/// first is, so a change to it is said as such.
+#[test]
+fn the_economic_program_is_pinned() {
+    assert_eq!(hex_iv(GuestVersion::V2), SECOND_PROGRAM_IV);
+}
+
+const SECOND_PROGRAM_IV: &str = "8989ff09099520feef75b32a68295c6485cf5386f6857733c2fc4e079ce128a7";
+
+/// Beta's vault program as the vault engine (`leanvm-b3`, main) computes its IV, measured on main's build.
+const BETA_VAULT_ENGINE_FIRST_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";
+
+/// The first program's IV this research build had while it still named itself `leanvm-b4`, measured at 4787a4446.
+const EARLIER_RESEARCH_FIRST_PROGRAM_IV: &str = "7a92f6c0f0c6ef30ed4c73cd6d93d3aa6db401714d3ad2052d65a7ea3ab01a9d";
+
+/// Research build: the economic engine has its own version, `leanvm-e1`, and neither of its programs has an IV a
+/// verifier of the vault engine (beta's vault program, `leanvm-b3`) or of this build's earlier version (`leanvm-b4`)
+/// holds. Every transcript starts at its program's IV (`verifier::Bytecode::new`), so a verifier holding another IV
+/// replays another transcript, and its checks fail: there is no IV both engines accept. The proof-level test (a proof
+/// of each engine refused by the other) runs where both engines are built side by side, in the integration branch.
+#[test]
+fn the_economic_engine_is_its_own_version() {
+    assert_eq!(verifier::TAG, b"leanvm-e1");
+    for v in [GuestVersion::V1, GuestVersion::V2] {
+        for other in [BETA_VAULT_ENGINE_FIRST_PROGRAM_IV, EARLIER_RESEARCH_FIRST_PROGRAM_IV] {
+            assert_ne!(hex_iv(v), other, "{v:?} under this engine has an IV another engine's verifier holds");
+        }
+    }
+    assert_ne!(hex_iv(GuestVersion::V1), hex_iv(GuestVersion::V2), "the two programs are one");
+}
+
+fn hex_iv(version: GuestVersion) -> String {
+    guest_of(version).bytecode().fiat_shamir_iv().iter().map(|b| format!("{b:02x}")).collect()
+}
 
 /// The guest builds a leanXMSS address as its type's cell plus `lo`,
 /// `hi · 2^32` and `step · 2^61` in the low lane, and the top layer's flag, which

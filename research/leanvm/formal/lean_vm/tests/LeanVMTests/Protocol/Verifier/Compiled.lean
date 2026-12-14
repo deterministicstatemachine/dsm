@@ -12,7 +12,7 @@ sizes (memory `2^16`, the row counts `4, 2, 2, 4, 4, 8, 5`, the rate exponent), 
 `n` scalars `fe(10 + k)`.
 
 **The research build's re-pins.** The two sponge guards marked "the Lean definitions' own value"
-changed with the research build (the `BLAKE3` table's row count, the tag `leanvm-b4`): their expected
+changed with the research build (the `BLAKE3` table's row count, the tag `leanvm-e1`, the economic engine's own): their expected
 values are what the Lean definitions evaluate to (`#eval` of their left sides), not the Rust
 verifier's, whose driver is not in the repository; they pin the Lean against itself until a driver
 at the research build's pin is run again. The stack root's shape is unchanged.
@@ -75,19 +75,19 @@ def prefixRun (s : List E) : Option (List E × VerifierProgramState) :=
 
 -- the Lean definitions' own value (research build), see the module note
 #guard ((prefixRun (stream 4 0)).map (·.1)) =
-    some [(e 0xf299bc2535a4f621 0x41835a6b32a0f4a5), (e 0xfdf665fd7e8f9ad4 0x55382c4f76d01124),
-     (e 0xe62d144a39f48b72 0x35c0b2498624849e), (e 0x4771cdf6934154fa 0xcf9db13ce90a91d4),
-     (e 0x97288c6b883a4f70 0x96087bcdfb98fbfb)]
+    some [(e 0x2627c929abcf8cab 0xf1d4f4a3689da8aa), (e 0xd9f2b0ead5c47a53 0x992a77a6623fbb99),
+     (e 0xb553ed9f976e60bb 0x381eb5e9efc9d06d), (e 0x56b03cfebfcb6cd7 0x212feceeb06eb84a),
+     (e 0x6118331c1d2915e8 0x5e90009eb4fcaf87)]
 
 -- the Lean definitions' own value (research build), see the module note
 #guard ((prefixRun (stream 4 0)).map fun r ↦ (r.2.sponge.state.toList, r.2.sponge.pending.length)) =
-    some ([0x97288c6b883a4f70, 0x96087bcdfb98fbfb, 0x2454dd7776189525, 0xfeef8019deb4dfd4,
-     0x4b547e21abb91a5e, 0x110b37a9a3425549, 0xa4f4c1b6ca393bed, 0x5b7e9cb45d56187a,
-     0x25a9e300504a9655, 0xe3f6c933db12f681, 0x98cadc2524ba95ab, 0x9efb89d5302159b4,
-     0x8882815cc6b7e86f, 0x5f329f91dcd5f217, 0x7667a845fe2bd130, 0xf41e2bc60b54c439,
-     0x2f06b64653986e70, 0xa022c3ba2042732a, 0x992b183f68f53165, 0xe2d75d5241e939cf,
-     0xccb77c0b6b98b8e1, 0xa6220bd9ca953adf, 0xfbbe6799aecb20d5, 0x7047277b13e7b6cc,
-     0x2b82a4a55deea136], 0)
+    some ([0x6118331c1d2915e8, 0x5e90009eb4fcaf87, 0x46e25282a9c103d7, 0x82e3a829ce1ab0d8,
+     0x15bb669780ed6148, 0x35507f95a733bf6d, 0xca67b115eba9a494, 0x62e8e0c28e324e50,
+     0xac1263368bc22269, 0x8333884cf34de0ce, 0xf6587ed150c1b50b, 0x5fe17768a3214a21,
+     0xb0c8f096270ce2db, 0x443f5fc586fcddb9, 0xab95e52f39131331, 0xc92034fad3d2e22b,
+     0xe5594f7defc92343, 0xa562cc3f71cac938, 0x41855278967c4b4d, 0x15cb23e787da89bb,
+     0x414075a258cdcc95, 0x2f3fecc47039809c, 0x8714722afa26b3fb, 0x13b5829dfce1b405,
+     0x3e07c6acc0656414], 0)
 
 /- The stack root is commitment `0`, of `2^(18 - 6 + 4)` leaves of `2^6` words. -/
 #guard ((prefixRun (stream 4 0)).map fun r ↦ r.2.roots.map fun c ↦ (c.2.1, c.2.2)) =

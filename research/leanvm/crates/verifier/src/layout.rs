@@ -65,7 +65,12 @@ pub struct BusBlock {
 /// transcript. Its length is fixed and Keccak's padding binds the preimage's, so the bytecode that
 /// follows needs no length field of its own. Nothing derives it from the constants below: any change
 /// to the constraint system bumps it by hand. Mirrored in `formal/Statement/LeanVmVerifier.lean`.
-pub const TAG: &[u8] = b"leanvm-b4"; // this research build: the BLAKE3 table in two pieces, and Flock
+///
+/// Research build: `leanvm-e1`, the economic proving engine's own version (the BLAKE3 table in two pieces, and
+/// Flock). Its proofs are not beta's: beta's vault proofs are made and checked by the vault engine, `leanvm-b3`,
+/// and a proof of either engine verifies under neither the other's tag nor the other's IV. Commit 337d97038 changed
+/// the shared BLAKE3 circuit while still naming itself `leanvm-b3`; this tag ends that.
+pub const TAG: &[u8] = b"leanvm-e1";
 
 // The columns no instruction table owns. They come first in the global column numbering, the tables after.
 pub const NUM_GLOBAL_COLUMNS: usize = 6;

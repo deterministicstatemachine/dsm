@@ -2613,7 +2613,7 @@ The program returns `true` where the Rust returns `Ok`; `Transcript::finish`, th
 proof is consumed, is `runProof`'s.
 
 **The seed.** The sponge starts at Keccak-f of `IV ‖ public_input ‖ 0^17`, `IV` the Keccak-256 hash
-of `TAG ‖ bytecode`, the tag `"leanvm-b4"` (this research build's: the `BLAKE3` table in two pieces, and Flock) naming the proof
+of `TAG ‖ bytecode`, the tag `"leanvm-e1"` (this research build's, the economic proving engine's own: the `BLAKE3` table in two pieces, and Flock; beta's vault engine is `"leanvm-b3"`) naming the proof
 system's version and the bytecode as its
 little-endian words. The seed's input has the capacity lanes zero, Keccak-256's initial state, and
 nothing separates its domain from a Keccak-256 block: in the random-permutation model the
@@ -2786,7 +2786,7 @@ def deferringVerifierProgram (claim : BytecodeClaim) (bytecode : List K) (public
 
 /-- `TAG`, the proof system's version (`layout.rs`), as
 bytes. -/
-def versionTag : Bytes := "leanvm-b4".toUTF8.toList
+def versionTag : Bytes := "leanvm-e1".toUTF8.toList
 
 section Hash
 

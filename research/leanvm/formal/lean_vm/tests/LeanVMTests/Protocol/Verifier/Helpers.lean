@@ -14,7 +14,7 @@ read changed since. The line citations are to
 in the kernel from module files.
 
 **The research build's re-pins.** The guards marked "the Lean definitions' own value" are those the
-research build (the `BLAKE3` table, its two pieces, Flock, the tag `leanvm-b4`) changed: the sample
+research build (the `BLAKE3` table, its two pieces, Flock, the tag `leanvm-e1`, the economic engine's own) changed: the sample
 inputs gained `BLAKE3`'s row count (`5`, in two pieces), and their expected values are what the
 Lean definitions evaluate to on this file's left sides (`#eval`), not the Rust verifier's: the
 Rust driver that produced the earlier pins is not in the repository. They pin the Lean against
@@ -992,14 +992,14 @@ them first) -/
 
 -- the Lean definitions' own value (research build), see the module note
 #guard (versionTag) =
-    [108, 101, 97, 110, 118, 109, 45, 98, 52]
+    [108, 101, 97, 110, 118, 109, 45, 101, 49]
 
 #guard ((keccak256 (sampleBytecode.flatMap K.toBytes)).toList) =
     [0x5ee1b7ed85bd7f40, 0xe30f235e90f241ba, 0x2c5175ed6d0af92b, 0x99aaaff5bf8937b8]
 
 -- the Lean definitions' own value (research build), see the module note
 #guard ((fiatShamirIv sampleBytecode).toList) =
-    [0x2fb991002b9babd2, 0x5604dbe387111d6d, 0xf6fd0e3bad33d40d, 0x5aa327004ee79474]
+    [0xccb0c012df55a249, 0x158dbfb1663726e1, 0x27dae2ff8138807a, 0x1b40684031f39c3e]
 
 #guard (samplePublicInput.toList) =
     [0xdfcab5a08b76614c, 0x87725d48331e09f4, 0x2f1a05f0dbc6b19c, 0xd7c2ad98836e5944]
@@ -1009,12 +1009,12 @@ them first) -/
 
 -- the Lean definitions' own value (research build), see the module note
 #guard ((seed sampleBytecode samplePublicInput).toList) =
-    [0xfd1ea8bbc21d43e, 0xb2b3915727ee890c, 0xaeb5dedf67de60c2, 0x7edceb9563f8fce5,
-     0xcbc0004a76d8896a, 0xc0aef7013be61cd7, 0x5ed03f09524be57d, 0xd6b06d9cdb1a17d6,
-     0x9ba110a31009d22c, 0x4e9c0c6a5653f77e, 0x2839c3db7453d5fd, 0xe612db4ed320b080,
-     0xa1e9136ad3116246, 0x3ff710d294fdca79, 0xc754a801dd99938e, 0xe61afca199393153,
-     0x597593df69abf174, 0xa17dc55b39c10be6, 0xb8ec87475e03c889, 0x7d8350104a0bc4ab,
-     0x6b816c4a76134a00, 0xbd59e112ef867a78, 0x7940c742db17ec15, 0xe55a18a7d6a79d7c,
-     0x9f4c2bd555f5525b]
+    [0x7a51bf69ce523cdf, 0x69a5bb28f108be4c, 0x7632c8946edc25f1, 0xb73eef4ff7476cb5,
+     0x639cf3465c907e96, 0x5b4d1dbbb5e5774f, 0x84bc111a355239b2, 0x54c1296ed7bf90a3,
+     0x9f5f17b8814adab6, 0x65622e0228e59f70, 0x79a246239a47acc, 0x3702c0fa2169fa94,
+     0x2367148c0541858f, 0x2a026c61dd1526b3, 0xa0f80723ff909bd9, 0xeb0b2d0ec8f7ac47,
+     0xdb10a049dc58551a, 0x65f3130b9c6dba25, 0x1c948d85fe046947, 0xe3554d6ce59b217e,
+     0xe2bdbdcaee42e7f1, 0xa54fc52e73842da8, 0x8b635f09d441b67c, 0x1f7c90edf110cf75,
+     0x90e3ecf246b7c2a6]
 
 end LeanVMTests.Protocol.Verifier.Helpers
