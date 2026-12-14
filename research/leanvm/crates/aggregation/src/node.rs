@@ -179,13 +179,11 @@ pub struct EconomicFacts {
     /// is the run of the segments before it; with no evidence given, the child is the run of all of them, and its
     /// end is the fact. The fact takes the successor's place in the list either way.
     pub successor_run: Option<SuccessorRun>,
-    /// A faucet claimant's reserve release, its fact after the faucet successor's: this node is its leaf, which
-    /// verifies the release's signature and hashes its address from the cut on, over the child `release_head` names.
-    pub release: Option<Vec<u8>>,
-    /// Research build: with `release`, the child that is its head ([`EconomicWork::ReleaseHead`] of the same
-    /// envelope, mark 9), whose cells the leaf reads. A release is never read in one proof: at Core's signature bound
-    /// its two signatures alone are more BLAKE3 rows than a proof under 2^24 committed words holds.
-    pub release_head: Option<usize>,
+    /// Research build: a faucet claimant's reserve release, its fact after the faucet successor's, from the child
+    /// that is the run of all its segments ([`EconomicWork::ReleaseSegment`], mark 11, from its first byte to its
+    /// last): the release read as Core reads it, whatever its layout (`guests/rel_seg.py`), each signature verified in
+    /// the segment holding its bytes (`crate::release::prove`).
+    pub release_run: Option<usize>,
     /// Research build: a credit's source, the child that is the payer's carry owing nothing; its fact after the
     /// release's.
     pub source: Option<usize>,
@@ -237,6 +235,22 @@ pub struct EconomicAuthoritySegment<'a> {
     pub child: Option<usize>,
 }
 
+/// Research build: one segment of a faucet claimant's reserve release in a node of its own
+/// (`vault_step::release_seg_program`): the read as Core reads the release over the segment's bytes, from the digest
+/// of the state the previous segment ended at (or the release's start) to the digest of the state it ends at or, the
+/// last, the release fact. The first segment has no child; any other extends the child that is the run of the
+/// segments before it, or stands alone (no child), for a join ([`EconomicWork::ReleaseJoin`]) to put after the run
+/// before it.
+pub struct EconomicReleaseSegment<'a> {
+    pub envelope: &'a [u8],
+    pub plan: &'a vault_step::release_seg_program::Plan,
+    pub index: usize,
+    /// The release fact the last segment states (`vault_step::release_seg_program::Resolved::fact`).
+    pub fact: [u8; 32],
+    /// The child that is the run of the segments before this one; none for the first, or for one standing alone.
+    pub child: Option<usize>,
+}
+
 /// Research build: a discharge node: the carry among its children, whose owed list is the list its facts child
 /// states, owing nothing.
 pub struct EconomicDischarge {
@@ -274,11 +288,11 @@ pub enum EconomicWork<'a> {
     /// ended, ending where the second (`.1`), not at the evidence's start, starts: from the first's start to the
     /// second's end. It reads nothing.
     AuthorityJoin(usize, usize),
-    /// Research build: the head of a reserve release (Core's envelope), no child (`guests/econ_final.py`
-    /// `fx_release_head`): every byte but the release's signature's past the header's block, the entry's signature
-    /// verified, the release's checks. Its statement is mark 9, which the release leaf ([`EconomicFacts::release`])
-    /// takes as a child.
-    ReleaseHead(&'a [u8]),
+    /// Research build: a segment of a reserve release (`guests/rel_seg.py`): mark 11.
+    ReleaseSegment(&'a EconomicReleaseSegment<'a>),
+    /// Research build: the range of a reserve release's read two children state (mark 11), as
+    /// [`EconomicWork::AuthorityJoin`]. It reads nothing.
+    ReleaseJoin(usize, usize),
 }
 
 /// [`aggregate`], and, with `vault`, the vault steps proven in the same node (research build): at most
@@ -740,10 +754,17 @@ fn aggregate_node<P: Prover>(
         hints.push("ec_discharge", vec![bit(matches!(economic_work, Some(EconomicWork::Discharge(_))))]);
         hints.push("ec_sseg", vec![bit(matches!(economic_work, Some(EconomicWork::SuccessorSegment(_))))]);
         hints.push("ec_rstep", vec![bit(matches!(economic_work, Some(EconomicWork::ReserveStep(_))))]);
-        hints.push("ec_rhead", vec![bit(matches!(economic_work, Some(EconomicWork::ReleaseHead(_))))]);
         hints.push(
             "ec_aseg",
-            vec![bit(matches!(economic_work, Some(EconomicWork::AuthoritySegment(_) | EconomicWork::AuthorityJoin(..))))],
+            vec![bit(matches!(
+                economic_work,
+                Some(
+                    EconomicWork::AuthoritySegment(_)
+                        | EconomicWork::AuthorityJoin(..)
+                        | EconomicWork::ReleaseSegment(_)
+                        | EconomicWork::ReleaseJoin(..)
+                )
+            ))],
         );
         #[cfg(feature = "bound-pad")]
         {
@@ -821,6 +842,7 @@ fn aggregate_node<P: Prover>(
                 hints.push(&name, entry);
             }
         }
+        hints.push("ag_rel", vec![bit(false)]);
         hints.push("ag_join", vec![bit(false)]);
         let (own_from, to) = plan.digests(seg.index, &seg.fact);
         let mut flags = [0u8; 32];
@@ -869,6 +891,7 @@ fn aggregate_node<P: Prover>(
         if l.device[16] != 0 || r.device[0] != 0 || l.genesis != r.network {
             return Err(AggregateError::InvalidInput("a join takes a range not ended and the range from where it ends"));
         }
+        hints.push("ag_rel", vec![bit(false)]);
         hints.push("ag_join", vec![bit(true)]);
         hints.push("ag_left", vec![count(left)]);
         hints.push("ag_right", vec![count(right)]);
@@ -883,39 +906,83 @@ fn aggregate_node<P: Prover>(
             ..EconomicStatement::default()
         });
     }
-    // Research build: a reserve release's head, no child: its statement (mark 9) is what the release leaf reads.
-    if let Some(EconomicWork::ReleaseHead(envelope)) = economic_work {
-        use vault_step::econ_final_program as efp;
-        if efp::ReleaseLayout::of(envelope).is_none() {
-            return Err(AggregateError::InvalidInput("a release of another layout than the program's"));
+    // Research build: a segment of a reserve release, as an authority segment: the first with no child, any other
+    // extending the run before it or standing alone, whose statement the program reads from the cells it verified the
+    // child against.
+    if let Some(EconomicWork::ReleaseSegment(seg)) = economic_work {
+        let plan = seg.plan;
+        if seg.index >= plan.segments.len() {
+            return Err(AggregateError::InvalidInput("a segment the plan does not have"));
         }
-        for (name, entries) in efp::release_head_hints(envelope) {
+        let mut w = vault_step::release_seg_program::Streams::default();
+        plan.hints(seg.envelope, seg.index, &mut w);
+        for (name, entries) in w.into_entries() {
             for entry in entries {
                 hints.push(&name, entry);
             }
         }
-        let d = efp::release_head_digests(envelope);
+        hints.push("ag_rel", vec![bit(true)]);
+        hints.push("ag_join", vec![bit(false)]);
+        let (own_from, to) = plan.digests(seg.index, &seg.fact);
+        let mut flags = [0u8; 32];
+        let from = match (seg.index, seg.child) {
+            (0, None) => {
+                flags[0] = 1;
+                own_from
+            }
+            (0, Some(_)) => return Err(AggregateError::InvalidInput("the release's first segment extends no run")),
+            (_, None) => {
+                hints.push("ag_alone", vec![bit(true)]);
+                own_from
+            }
+            (_, Some(child)) => {
+                hints.push("ag_alone", vec![bit(false)]);
+                let run = child_economic
+                    .get(child)
+                    .copied()
+                    .flatten()
+                    .ok_or(AggregateError::InvalidInput("a segment extends a child with an economic statement"))?;
+                hints.push("ag_extends", vec![count(child)]);
+                flags[0] = run.device[0];
+                run.network
+            }
+        };
+        flags[16] = u8::from(seg.index + 1 == plan.segments.len());
         economic = Some(EconomicStatement {
-            kind: EconomicKind::ReleaseHead,
-            position: 0,
-            network: d[0],
-            genesis: d[1],
-            device: d[2],
-            root_prev: d[3],
-            root: d[4],
-            claim_prev: d[5],
-            proof_prev: d[6],
-            operation: d[7],
-            witness: d[8],
-            anchors: d[9],
-            manifest: d[10],
-            authority: d[11],
-            parent: d[12],
-            proof: d[13],
-            claim: d[14],
-            owed: d[15],
-            history: d[16],
-            keys: d[17],
+            kind: EconomicKind::ReleaseSegment,
+            network: from,
+            genesis: to,
+            device: flags,
+            ..EconomicStatement::default()
+        });
+    }
+    // Research build: a join of two ranges of a reserve release's read, reading nothing.
+    if let Some(EconomicWork::ReleaseJoin(left, right)) = economic_work {
+        let side = |i: usize| {
+            child_economic
+                .get(i)
+                .copied()
+                .flatten()
+                .filter(|s| s.kind == EconomicKind::ReleaseSegment)
+                .ok_or(AggregateError::InvalidInput("a join takes two children stating ranges of a release"))
+        };
+        let (l, r) = (side(left)?, side(right)?);
+        if l.device[16] != 0 || r.device[0] != 0 || l.genesis != r.network {
+            return Err(AggregateError::InvalidInput("a join takes a range not ended and the range from where it ends"));
+        }
+        hints.push("ag_rel", vec![bit(true)]);
+        hints.push("ag_join", vec![bit(true)]);
+        hints.push("ag_left", vec![count(left)]);
+        hints.push("ag_right", vec![count(right)]);
+        let mut flags = [0u8; 32];
+        flags[0] = l.device[0];
+        flags[16] = r.device[16];
+        economic = Some(EconomicStatement {
+            kind: EconomicKind::ReleaseSegment,
+            network: l.network,
+            genesis: r.genesis,
+            device: flags,
+            ..EconomicStatement::default()
         });
     }
     // Research build: a facts node. Its children's lists first, in the order given, then the facts of its evidence.
@@ -1022,23 +1089,16 @@ fn aggregate_node<P: Prover>(
                 }
             }
         }
-        hints.push("fx_rel_on", vec![bit(facts.release.is_some())]);
-        if let Some(envelope) = &facts.release {
-            if vault_step::econ_final_program::ReleaseLayout::of(envelope).is_none() {
-                return Err(AggregateError::InvalidInput("a release of another layout than the program's"));
-            }
-            let head = facts.release_head.ok_or(AggregateError::InvalidInput("a release leaf takes its head as a child"))?;
-            if head >= children.len() {
-                return Err(AggregateError::InvalidInput("a release head names no child"));
-            }
-            // The child's cells are read as they are: the program refuses a child that is not this release's head.
-            hints.push("fx_rel_head", vec![count(head)]);
-            for (name, entries) in vault_step::econ_final_program::release_leaf_hints(envelope) {
-                for entry in entries {
-                    hints.push(&name, entry);
-                }
-            }
-            all.push(vault_step::econ_final_program::release_fact_unchecked(envelope));
+        hints.push("fx_rel_on", vec![bit(facts.release_run.is_some())]);
+        if let Some(child) = facts.release_run {
+            // The child's cells are read as they are: the program refuses a child that is not a whole run.
+            let run = child_economic
+                .get(child)
+                .copied()
+                .flatten()
+                .ok_or(AggregateError::InvalidInput("a release run names a child with an economic statement"))?;
+            hints.push("fx_rel_kid", vec![count(child)]);
+            all.push(run.genesis);
         }
         hints.push("fx_src_on", vec![bit(facts.source.is_some())]);
         if let Some(child) = facts.source {

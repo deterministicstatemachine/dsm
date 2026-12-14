@@ -1695,18 +1695,21 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
     else:
         lb[GEN ** (2 * FX_KIDS + 6)] = lb[GEN ** (2 * FX_KIDS + 4)]
         lb[GEN ** (2 * FX_KIDS + 7)] = lb[GEN ** (2 * FX_KIDS + 5)]
-    # A reserve release's fact, after it: the release leaf over the child that is its head (mark 9,
-    # fx_release_head), whose cells it reads; the release's signature verified here, where its bytes are.
+    # A reserve release's fact, after it: the child that is the run of all the release's segments
+    # (guests/rel_seg.py, mark 11), from its first byte to its last, its end the fact. The release is read as Core
+    # reads it, whatever its layout, each signature verified in the segment holding its bytes. The value taken from
+    # the child is a cell of the statement this node verified it against.
     rl_on = hint_witness("fx_rel_on")
     assert rl_on * rl_on == rl_on
     if rl_on == 1:
-        xh = hint_witness("fx_rel_head")
+        xh = hint_witness("fx_rel_kid")
         assert ncg != 1
         assert log(xh) < log(ncg)
         hd = cv * xh ** stride * GEN ** off
-        assert hd[GEN ** 0] == 9
-        fr = fx_release_tail(hd)
-        q0, q1 = fx_append(lb[GEN ** (2 * FX_KIDS + 6)], lb[GEN ** (2 * FX_KIDS + 7)], fr[0], fr[1])
+        assert hd[GEN ** 0] == 11
+        assert hd[GEN ** 6] == 1
+        assert hd[GEN ** 7] == 1
+        q0, q1 = fx_append(lb[GEN ** (2 * FX_KIDS + 6)], lb[GEN ** (2 * FX_KIDS + 7)], hd[GEN ** 4], hd[GEN ** 5])
         lb[GEN ** (2 * FX_KIDS + 8)] = q0
         lb[GEN ** (2 * FX_KIDS + 9)] = q1
     else:

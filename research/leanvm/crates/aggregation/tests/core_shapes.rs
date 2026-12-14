@@ -10,7 +10,8 @@
 //! - the fact function of the evidence's kind: `a fact` or `no fact`. Of successor evidence it is the stream
 //!   reference's (`vault_step::successor_stream::*_fact`), which reads the evidence as Core does, with no layout of
 //!   its own; of an authority, Core's resolver's walk (`vault_step::authority_seg_program::resolve`), with no layout
-//!   of its own either; of a release, `vault_step::econ_final_program::release_fact_of`;
+//!   of its own either; of a release, the release reader of every layout Core accepts
+//!   (`vault_step::release_seg_program::resolve`), with no layout of its own;
 //! - the guest prover on a facts leaf opening that evidence (`aggregate_economic_work` with `EconomicWork::Facts`):
 //!   `proves the fact`, `proves another fact`, `not written: ` and the node's words when its witness writer returns
 //!   before any proving, or `no proof` when the witness was written and proving failed.
@@ -21,7 +22,8 @@
 //! bytes it is given (`guests/succ_seg.py`, the leaf that decodes the evidence as Core does), and a refusal is the
 //! program's. Authority evidence is never `not written` either: it is read in segments (`guests/auth_seg.py`,
 //! statement mark 10, `aggregation::authority::prove`) as Core's resolver reads it, and a facts node over the whole
-//! run states its fact.
+//! run states its fact. A release is read in segments the same way (`guests/rel_seg.py`, statement mark 11,
+//! `aggregation::release::prove`).
 //!
 //! Successor evidence is also read in more than one proof ([`chain`]): each segment of its read in a node of its
 //! own over the run of the segments before it (statement mark 7), and the fact stated by a facts node over the
@@ -176,8 +178,7 @@ fn leaf_of() -> EconomicFacts {
         successor: None,
         credit_successor: None,
         faucet_successor: None,
-        release: None,
-        release_head: None,
+        release_run: None,
         source: None,
         reserve: None,
         successor_run: None,
@@ -188,23 +189,7 @@ fn leaf_of() -> EconomicFacts {
 /// writer returns before any proving, or `no proof` when the witness was written and proving failed.
 fn leaf_stating(facts: &EconomicFacts) -> Result<D32, String> {
     StableProver::init();
-    // A release is read in two proofs: its head (mark 9), then the leaf over it.
-    let mut kids = Vec::new();
-    let mut facts = facts.clone();
-    if let (Some(envelope), None) = (&facts.release, facts.release_head) {
-        match aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::ReleaseHead(envelope)) {
-            Ok((claims, proof, stats)) => {
-                assert!(proof.verify_economic(&claims), "the head's proof verifies");
-                assert!(stats.total_committed < 1 << 24, "the release's head: {} committed words", stats.total_committed);
-                kids.push((claims, proof));
-                facts.release_head = Some(0);
-            }
-            Err(AggregateError::InvalidInput(why)) => return Err(format!("not written: {why}")),
-            Err(AggregateError::ProvingFailed) => return Err("no proof".into()),
-            Err(other) => panic!("the release's head: {other:?}"),
-        }
-    }
-    match aggregate_economic_work::<StableProver>(&kids, 1, EconomicWork::Facts(&facts)) {
+    match aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(facts)) {
         Ok((claims, proof, stats)) => {
             assert!(proof.verify_economic(&claims), "the leaf's proof verifies");
             eprintln!(
@@ -227,6 +212,32 @@ fn leaf(facts: EconomicFacts, expected: Option<D32>) -> String {
         Ok(stated) if expected.is_some_and(|f| stated == vault_step::facts::list(&[f])) => "proves the fact".into(),
         Ok(_) => "proves another fact".into(),
         Err(why) => why,
+    }
+}
+
+/// The guest prover on a release: its segments (`aggregation::release::prove`), each under 2^24 committed words,
+/// then the facts leaf over the whole run. `expected` is the fact the leaf must state.
+fn release_leaf(envelope: &[u8], expected: Option<D32>) -> String {
+    StableProver::init();
+    let run = match aggregation::release::prove::<StableProver>(envelope) {
+        Ok(run) => run,
+        Err(AggregateError::InvalidInput(why)) => return format!("not written: {why}"),
+        Err(AggregateError::ProvingFailed) => return "no proof".into(),
+        Err(other) => panic!("the release's segments: {other:?}"),
+    };
+    for (i, ((claims, proof), (stats, _))) in run.proofs.iter().zip(&run.stats).enumerate() {
+        assert!(proof.verify_economic(claims), "the release's proof {i} verifies");
+        assert!(stats.total_committed < 1 << 24, "the release's proof {i}: {} committed words", stats.total_committed);
+    }
+    match aggregation::release::leaf_over::<StableProver>(run.run().clone()) {
+        Ok((claims, proof)) => {
+            assert!(proof.verify_economic(&claims), "the leaf's proof verifies");
+            let stated = claims.economic.expect("a facts node's statement").network;
+            if expected.is_some_and(|f| stated == vault_step::facts::list(&[f])) { "proves the fact".into() } else { "proves another fact".into() }
+        }
+        Err(AggregateError::InvalidInput(why)) => format!("not written: {why}"),
+        Err(AggregateError::ProvingFailed) => "no proof".into(),
+        Err(other) => panic!("the release leaf: {other:?}"),
     }
 }
 
@@ -330,7 +341,12 @@ fn release_row(f: &Fields, variant: &str) -> [String; 6] {
     let s = step(f, variant);
     let i = &s.inputs;
     let envelope = s.release.expect("a faucet claim's release");
-    let release = efp::release_fact_of(envelope);
+    // The release reader of every layout Core accepts (`vault_step::release_seg_program`); where the reader of the
+    // one fixed layout has a fact, it is this one.
+    let release = vault_step::release_seg_program::resolve(envelope).ok().map(|r| r.fact());
+    if let Some(fixed) = efp::release_fact_of(envelope) {
+        assert_eq!(Some(fixed), release, "{variant}: the two release readers' facts");
+    }
     let signed = signed_in(i.successor, &i.genesis, &i.device, &s.key);
     let successor = stream::faucet_successor_fact(i.successor, &i.genesis, &i.device, &s.key);
     if let Some(fixed) = efp::faucet_successor_fact_of(i.successor, &i.genesis, &i.device, &s.key) {
@@ -340,13 +356,7 @@ fn release_row(f: &Fields, variant: &str) -> [String; 6] {
         variant.into(),
         verdict(econ::faucet_step(i, envelope)),
         fact(release).into(),
-        leaf(
-            EconomicFacts {
-                release: Some(envelope.to_vec()),
-                ..leaf_of()
-            },
-            release,
-        ),
+        release_leaf(envelope, release),
         fact(successor).into(),
         leaf(
             EconomicFacts {
@@ -362,7 +372,6 @@ fn rows<const N: usize>(rows: &[[&str; N]]) -> Vec<[String; N]> {
     rows.iter().map(|row| row.map(String::from)).collect()
 }
 
-const NO_RELEASE_LAYOUT: &str = "not written: a release of another layout than the program's";
 const NO_WHOLE_READ: &str =
     "not written: successor evidence past one proof's budget is read in segments (aggregation::successor::prove)";
 
@@ -760,40 +769,19 @@ fn core_accepts_and_the_guest_proves_authority_evidence_carrying_entries_core_do
 // ── Shape 8 ─────────────────────────────────────────────────────────────────
 
 /// SHAPE 8. Core accepts a faucet claim at generation 2, one whose directory entry's evidence has a sibling in its
-/// inclusion proof, and one whose entry is a byte longer. The first is accepted since the reserve-lineage carry: the
-/// claim owes F_res, the release's fact at its generation, which a facts node proves from RC_2
-/// (`vault_step::reserve`, `aggregation::reserve`), and its release leaf proves F_rel'. The guest has no release
-/// layout for the other two.
+/// inclusion proof, and one whose entry is a byte longer (its counter 128, two bytes). The first is accepted since the
+/// reserve-lineage carry: the claim owes F_res, the release's fact at its generation, which a facts node proves from
+/// RC_2 (`vault_step::reserve`, `aggregation::reserve`). The release of each is read in segments
+/// (`guests/rel_seg.py`, `aggregation::release`), whatever its entry's layout, and its leaf proves F_rel'.
 #[test]
-fn core_accepts_guest_refuses_a_release_with_another_entry() {
+fn core_accepts_guest_proves_a_release_with_another_entry() {
     let f = fields(RELEASE);
     assert_eq!(
         ["second", "device", "counter"].map(|v| release_row(&f, v)).to_vec(),
         rows(&[
-            [
-                "second",
-                "accepts",
-                "a fact",
-                "proves the fact",
-                "a fact",
-                "proves the fact",
-            ],
-            [
-                "device",
-                "accepts",
-                "no fact",
-                NO_RELEASE_LAYOUT,
-                "a fact",
-                "proves the fact"
-            ],
-            [
-                "counter",
-                "accepts",
-                "no fact",
-                NO_RELEASE_LAYOUT,
-                "a fact",
-                "proves the fact"
-            ],
+            ["second", "accepts", "a fact", "proves the fact", "a fact", "proves the fact"],
+            ["device", "accepts", "a fact", "proves the fact", "a fact", "proves the fact"],
+            ["counter", "accepts", "a fact", "proves the fact", "a fact", "proves the fact"],
         ])
     );
 }

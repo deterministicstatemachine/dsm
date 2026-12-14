@@ -82,19 +82,19 @@ fn facts(kids: Vec<(usize, Vec<D32>)>) -> EconomicFacts {
         successor: None,
         credit_successor: None,
         faucet_successor: None,
-        release: None,
-        release_head: None,
+        release_run: None,
         source: None,
         successor_run: None,
         reserve: None,
     }
 }
 
-/// The release leaf over `envelope`, over its head (mark 9), proven first.
+/// The release leaf over `envelope`, over the run of its segments (mark 11, `aggregation::release::prove`), proven
+/// first.
 fn release_leaf(what: &str, envelope: &[u8]) -> Made {
     let _ = what;
-    let (claims, proof, _) = work(&[], EconomicWork::ReleaseHead(envelope))?;
-    work(&[(claims, proof)], EconomicWork::Facts(&EconomicFacts { release: Some(envelope.to_vec()), release_head: Some(0), ..facts(vec![]) }))
+    let run = aggregation::release::prove::<StableProver>(envelope)?;
+    work(std::slice::from_ref(run.run()), EconomicWork::Facts(&EconomicFacts { release_run: Some(0), ..facts(vec![]) }))
 }
 
 fn entry_authority(envelope: &[u8]) -> rv::EntryAuthority {
@@ -198,14 +198,14 @@ fn the_reserve_lineage_carry_proves_cores_lineage() {
     refused("generation 3 extending RC_1 (n is not g + 1)", reserve_step(&[rc1.clone(), rel3c.clone()], field(&f, "g3c", "release"), h1.siblings(3)));
     refused("generation 2 from R_0", reserve_step(&[rel2.clone()], field(&f, "g2", "release"), Fixed::default().siblings(2)));
     refused("RC_1's siblings under the empty history", reserve_step(&[rc1.clone(), rel2.clone()], field(&f, "g2", "release"), Fixed::default().siblings(2)));
-    let skip = efp::release_fact_of(field(&f, "skip", "release"));
+    let skip = vault_step::release_seg_program::resolve(field(&f, "skip", "release")).ok().map(|r| r.fact());
     let skip_leaf = skip.map(|_| rel("skip"));
     if let Some(leaf) = &skip_leaf {
         refused("a release skipping a generation from RC_2", reserve_step(&[rc2.clone(), leaf.clone()], field(&f, "skip", "release"), h.siblings(4)));
     }
     let other_parent = rel("other_parent");
     refused("a release of another parent root from RC_2", reserve_step(&[rc2.clone(), other_parent], field(&f, "other_parent", "release"), h.siblings(3)));
-    match efp::release_fact_of(field(&f, "other_set", "release")) {
+    match vault_step::release_seg_program::resolve(field(&f, "other_set", "release")).ok().map(|r| r.fact()) {
         Some(_) => {
             let leaf = rel("other_set");
             refused("a release of another set from RC_2", reserve_step(&[rc2.clone(), leaf], field(&f, "other_set", "release"), h.siblings(3)));
