@@ -79,6 +79,13 @@
 //!   bytes, the operation 998,542 of them.
 //! - `e1`, `e2`, `e3`: register E (seed 0xE5) claims the faucet, creates token NT (flags burn only, not
 //!   transferable) and token NB (flags transferable only, not burnable). These set up the refused rows on E.
+//! - `g1` (after the refused rows): register G (seed 0x97) claims the faucet. `g2`: G creates token K whose policy
+//!   is the largest that lets a transfer of it fit successor evidence of exactly 1,048,576 bytes, as `d3` sizes Y's,
+//!   the room filled by signer keys instead of allowlist ids: 998,369 bytes, sixteen distinct signer keys (threshold
+//!   16) of 62,390 or 62,389 bytes (998,227 key bytes), no allowlist, no description. `g3`: G sends 10 K to B, the policy carried and the
+//!   transfer's own signature field empty: its successor evidence is exactly 1,048,576 bytes. `g4`: G creates token
+//!   K2 whose anchored policy is exactly 1,048,576 bytes, the store's cap: sixteen distinct signer keys of 65,528 or
+//!   65,527 bytes (1,048,434 key bytes), no allowlist, no description.
 //!
 //! ### Refused rows
 //!
@@ -109,6 +116,21 @@
 //! - `r_trailing`: the blob has one trailing byte.
 //! - `r_wrapper`: the `TokenPolicyV3` wrapper writes the blob's length as a non-minimal varint.
 //! - `r_ticker`: the ticker is nine characters.
+//!
+//! After the rows on F, on register E again, creations, each from E's state kept at 3 (the first two with Core's
+//! producer's write set, the last two by the producer's rule):
+//!
+//! - `r_faucet_rule`: the anchored policy is valid but its release rule is Faucet (rule byte 1, so no creator,
+//!   threshold or signers follow): a network-anchored policy releases nothing at creation.
+//! - `r_policy_hash`: the creation names the commit of one valid policy while the store serves another valid
+//!   policy's bytes under it, which do not re-hash to the commit. The row's `policy` is the bytes served,
+//!   `policy_commit` the operation's commit. Core's words call the step incomplete (`peer lineage incomplete`): the
+//!   bytes served are not the policy, so they prove nothing either way.
+//! - `r_record_present`: E creates NT again (created at `e2`), the write set by the producer's rule with the creation
+//!   record's mutation claiming the record absent before, although E's tree holds it: the mutation's pre-state is
+//!   not in the standing root.
+//! - `r_record_replaced`: the same re-creation with the record's mutation present before and after: a creation
+//!   record is insert-only.
 //!
 //! With `DSM_WRITE_RESERVE_VECTORS` set a run writes the vector; without it a run compares with the kept file.
 
@@ -647,6 +669,9 @@ fn core_verdict(world: &World, id: &Ident, position: u64, root: &[u8; 32], kept:
 #[derive(Clone)]
 struct Spec {
     flags: u8,
+    /// The release rule's code: 0 (all at creation) writes the creator, the threshold and the signers; any other
+    /// code (1 is Faucet) writes none of them, as a network-anchored policy carries none.
+    rule: u8,
     creator: ([u8; 32], [u8; 32]),
     threshold: u8,
     signers: Vec<Vec<u8>>,
@@ -667,6 +692,7 @@ impl Spec {
     fn plain(creator: &Ident, flags: u8, ticker: &str, supply: u128) -> Self {
         Self {
             flags,
+            rule: 0,
             creator: (creator.genesis, creator.devid),
             threshold: 1,
             signers: vec![b"key".to_vec()],
@@ -685,14 +711,16 @@ impl Spec {
         let u16_of = |n: usize, what: &str| {
             u16::try_from(n).map(u16::to_be_bytes).map_err(|e| format!("{what}: {e}"))
         };
-        let mut b = vec![3, 0, 0, self.flags, 0];
-        b.extend_from_slice(&self.creator.0);
-        b.extend_from_slice(&self.creator.1);
-        b.push(self.threshold);
-        b.push(u8::try_from(self.signers.len()).map_err(why("the signer count"))?);
-        for key in &self.signers {
-            b.extend_from_slice(&u16_of(key.len(), "a signer key's length")?);
-            b.extend_from_slice(key);
+        let mut b = vec![3, 0, 0, self.flags, self.rule];
+        if self.rule == 0 {
+            b.extend_from_slice(&self.creator.0);
+            b.extend_from_slice(&self.creator.1);
+            b.push(self.threshold);
+            b.push(u8::try_from(self.signers.len()).map_err(why("the signer count"))?);
+            for key in &self.signers {
+                b.extend_from_slice(&u16_of(key.len(), "a signer key's length")?);
+                b.extend_from_slice(key);
+            }
         }
         b.push(u8::try_from(self.ticker.len()).map_err(why("the ticker's length"))?);
         b.extend_from_slice(&self.ticker);
@@ -821,6 +849,46 @@ fn policy_of_len(base: &Spec, late: [u8; 32], target: usize) -> Result<Vec<u8>, 
         return Err(format!("a policy of {} bytes, not {target}", policy.len()));
     }
     Ok(policy)
+}
+
+/// The most signer keys a policy names (`token_policy.rs` `MAX_POLICY_SIGNERS`).
+const MAX_SIGNERS: usize = 16;
+
+/// `base` with sixteen signer keys (threshold 16) and no allowlist, sized so its `TokenPolicyV3` bytes are exactly
+/// `target` long: the room shared out as evenly as it goes (lengths differing by at most one, the longer keys
+/// first), each key at most a u16 length, key `i` opening with the byte `i` so no two are alike; whatever room the
+/// keys cannot hold goes to ASCII description bytes. Returns the policy and its key lengths.
+fn policy_of_keys(base: &Spec, target: usize) -> Result<(Vec<u8>, Vec<usize>), String> {
+    let blob_len = (1..=5)
+        .map(|v| target.saturating_sub(1 + v))
+        .find(|&b| 1 + varint_len(b) + b == target)
+        .ok_or_else(|| format!("no blob length wraps to {target}"))?;
+    let mut spec = base.clone();
+    spec.flags &= !POLICY_FLAG_ALLOWLIST;
+    spec.allowlist = None;
+    spec.description = Vec::new();
+    spec.threshold = MAX_SIGNERS as u8;
+    spec.signers = vec![Vec::new(); MAX_SIGNERS];
+    let fixed = spec.blob()?.len();
+    let room = blob_len.checked_sub(fixed).ok_or("the fixed fields are past the target")?;
+    let keys_room = room.min(MAX_SIGNERS * usize::from(u16::MAX));
+    let (each, extra) = (keys_room / MAX_SIGNERS, keys_room % MAX_SIGNERS);
+    let lens: Vec<usize> = (0..MAX_SIGNERS).map(|i| each + usize::from(i < extra)).collect();
+    spec.signers = lens
+        .iter()
+        .enumerate()
+        .map(|(i, &len)| {
+            let mut key = vec![0x4B; len];
+            key[0] = i as u8;
+            key
+        })
+        .collect();
+    spec.description = vec![b'p'; room - keys_room];
+    let policy = spec.policy()?;
+    if policy.len() != target {
+        return Err(format!("a policy of {} bytes, not {target}", policy.len()));
+    }
+    Ok((policy, lens))
 }
 
 // ── Operations ──────────────────────────────────────────────────────────────
@@ -1669,6 +1737,7 @@ fn core_gives_its_verdicts_on_token_steps() -> Result<(), String> {
     ];
     let w_spec = Spec {
         flags: POLICY_FLAG_BURN | POLICY_FLAG_TRANSFERABLE | POLICY_FLAG_ALLOWLIST,
+        rule: 0,
         creator: (c.id.genesis, c.id.devid),
         threshold: 16,
         signers: (0u8..16)
@@ -1850,6 +1919,86 @@ fn core_gives_its_verdicts_on_token_steps() -> Result<(), String> {
         let step = f.admit(&mut book.world, &op.to_bytes(), Plan::Hand(vec![leaf]), &Substrate::plain())?;
         book.refused(row, "debit", &mut f, saved, &step, (&token.policy, &token.commit), expect)?;
     }
+
+    // ── E again: creations refused by the anchored policy and by the creation record, from E's state kept at 3 ──
+    // r_faucet_rule: a valid policy whose release rule is Faucet (no creator, no signers); Core's producer builds it.
+    let saved = e.save();
+    let faucet_rule = Token::of(Spec { rule: 1, ..Spec::plain(&e.id, POLICY_FLAG_TRANSFERABLE, "FCT", 1_000) }.policy()?, "FCT");
+    let parsed = dsm::economic::token_policy::parse_token_policy(&faucet_rule.policy).map_err(why("the Faucet-rule policy"))?;
+    assert_eq!(parsed.release, dsm::economic::token_policy::Release::Faucet);
+    book.world.policies.insert(faucet_rule.commit, faucet_rule.policy.clone());
+    let op = e.id.signs(&create("FCT", 1_000, faucet_rule.commit, fee))?;
+    let step = e.admit_op(&mut book.world, &op, CreditSourceFacts::GenesisRelease, &Substrate::plain())?;
+    book.refused("r_faucet_rule", "create", &mut e, saved, &step, (&faucet_rule.policy, &faucet_rule.commit), "does not release its supply at creation")?;
+
+    // r_policy_hash: the commit of one valid policy, the store serving another valid policy's bytes under it.
+    let saved = e.save();
+    let named = Token::of(Spec::plain(&e.id, POLICY_FLAG_TRANSFERABLE, "PHA", 1_000).policy()?, "PHA");
+    let served = Spec::plain(&e.id, POLICY_FLAG_TRANSFERABLE, "PHB", 1_000).policy()?;
+    dsm::economic::token_policy::parse_token_policy(&served).map_err(why("the served policy"))?;
+    assert_ne!(domain_hash_bytes(TAG_DSM_POLICY, &served), named.commit);
+    book.world.policies.insert(named.commit, served.clone());
+    let op = e.id.signs(&create("PHA", 1_000, named.commit, fee))?;
+    let step = e.admit_op(&mut book.world, &op, CreditSourceFacts::GenesisRelease, &Substrate::plain())?;
+    book.refused("r_policy_hash", "create", &mut e, saved, &step, (&served, &named.commit), "do not re-hash")?;
+
+    // r_record_present, r_record_replaced: NT created again, its write set by the producer's rule, the creation
+    // record's mutation claiming the record absent before (E's tree holds it), then present before and after.
+    let nt_record = EconomicLeafState::TokenCreation(EconomicTokenCreationState { policy_commit: nt.commit });
+    let recreations: [(&str, Option<EconomicLeafState>, &str); 2] = [
+        ("r_record_present", None, "pre-state is not in the standing root"),
+        ("r_record_replaced", Some(nt_record.clone()), "insert-only"),
+    ];
+    for (row, record_pre, expect) in recreations {
+        let saved = e.save();
+        let op = e.id.signs(&create("NTT", 1_000, nt.commit, fee))?;
+        let mut leaves = e.creation_leaves(fee, nt.commit, 1_000)?;
+        for leaf in &mut leaves {
+            if leaf.post.as_ref() == Some(&nt_record) {
+                leaf.pre = record_pre.clone();
+            }
+        }
+        let step = e.admit(&mut book.world, &op.to_bytes(), Plan::Hand(leaves), &Substrate::plain())?;
+        book.refused(row, "create", &mut e, saved, &step, (&nt.policy, &nt.commit), expect)?;
+    }
+
+    // ── G: a key-heavy policy ──
+    let mut g = Trader::new(ident(0x97)?);
+    book.faucet("g1", &mut g)?;
+    let to_b = (b_dev, b.id.genesis);
+    let k_base = Spec::plain(&g.id, POLICY_FLAG_BURN | POLICY_FLAG_TRANSFERABLE, "KKK", 1_000_000);
+    let g3_len = |policy_len: usize| -> Result<usize, String> {
+        let k = Token::of(policy_of_keys(&k_base, policy_len)?.0, "KKK");
+        Ok(Substrate::plain().evidence_len(transfer((&to_b.0, &to_b.1), 10, &k, 40).to_bytes().len()))
+    };
+    // First guess: the cap less the evidence's signature.
+    let k_len = fill(CAP, CAP - SPX_SIGNATURE_BYTES, g3_len)?;
+    let (k_policy, k_keys) = policy_of_keys(&k_base, k_len)?;
+    let k_parsed = dsm::economic::token_policy::parse_token_policy(&k_policy).map_err(why("K's policy"))?;
+    assert!(k_parsed.allowlist_device_ids.is_empty() && k_parsed.description.is_none());
+    println!(
+        "K: {} policy bytes, {} signer key bytes, keys of {:?} bytes",
+        k_policy.len(),
+        k_keys.iter().sum::<usize>(),
+        k_keys
+    );
+    let k = book.creates("g2", &mut g, &k_policy, "KKK", 1_000_000)?;
+    let send_k = transfer((&to_b.0, &to_b.1), 10, &k, 40);
+    let g3 = g.admit_op(&mut book.world, &send_k, CreditSourceFacts::None, &Substrate::plain())?;
+    assert_eq!(g3.successor.len(), CAP, "g3's evidence is at the cap");
+    book.accepted("g3", "debit", &g.id, &g3, Some((&k.policy, &k.commit)))?;
+    let k2_base = Spec::plain(&g.id, POLICY_FLAG_BURN | POLICY_FLAG_TRANSFERABLE, "KKT", 1_000_000);
+    let (k2_policy, k2_keys) = policy_of_keys(&k2_base, CAP)?;
+    let k2_parsed = dsm::economic::token_policy::parse_token_policy(&k2_policy).map_err(why("K2's policy"))?;
+    assert!(k2_parsed.allowlist_device_ids.is_empty());
+    println!(
+        "K2: {} policy bytes, {} signer key bytes, keys of {:?} bytes, {} description bytes",
+        k2_policy.len(),
+        k2_keys.iter().sum::<usize>(),
+        k2_keys,
+        k2_parsed.description.map_or(0, |t| t.len())
+    );
+    book.creates("g4", &mut g, &k2_policy, "KKT", 1_000_000)?;
 
     for line in &book.summary {
         println!("{line}");
