@@ -972,8 +972,10 @@ fn varint(bytes: &[u8], what: &'static str) -> Checked<(u64, usize)> {
     for (i, &byte) in bytes.iter().enumerate().take(10) {
         value |= u64::from(byte & 0x7F) << (7 * i);
         if byte & 0x80 == 0 {
-            // Minimal: a varint of more than one byte ends in a nonzero byte.
+            // Minimal: a varint of more than one byte ends in a nonzero byte. The tenth holds bit 63 alone: prost
+            // refuses a tenth byte above 1.
             require(byte != 0 || i == 0, what)?;
+            require(i < 9 || byte < 2, what)?;
             return Ok((value, i + 1));
         }
     }

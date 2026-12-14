@@ -240,9 +240,8 @@ fn the_release_leaf_refuses_a_zero_long_or_misread_varint() {
 }
 
 /// Why a release has no fact, each check its own reason (`efp::release_fact`): a flipped byte in either signature is
-/// a bad signature, not a layout; a ten-byte generation whose last byte is 2 (which the reference's decoding reads,
-/// dropping the bit past 2^64, and Core refuses) is in no layout of the leaf's; bytes Core does not decode are not a
-/// release. The release at generation 800,000,000 (a five-byte varint) has a fact, and the leaf states it.
+/// a bad signature, not a layout; a ten-byte generation whose last byte is 2 (which Core refuses, and the reference
+/// with it) and bytes Core does not decode are not a release. The release at generation 800,000,000 (a five-byte varint) has a fact, and the leaf states it.
 #[test]
 fn a_release_without_a_fact_says_why() {
     let f = vector_fields(VECTOR).expect("named fields");
@@ -259,8 +258,9 @@ fn a_release_without_a_fact_says_why() {
     let mut past = varint(u64::MAX);
     past[9] = 2;
     let x = relaid(e, 32, &past, &[1]);
-    assert!(vault_step::econ::release(&x).is_ok(), "the reference decodes a tenth byte of 2");
-    assert_eq!(efp::release_fact(&x), Err(efp::ReleaseRefused::NotTheLayout), "a generation past 2^64");
+    // The reference refuses a tenth byte above 1, as prost does (`econ::varint`), so it is not a release at all.
+    assert!(vault_step::econ::release(&x).is_err(), "the reference refuses a tenth byte of 2, as Core does");
+    assert_eq!(efp::release_fact(&x), Err(efp::ReleaseRefused::NotARelease), "a generation past 2^64");
     let long = f["at_800m_release"];
     assert_eq!(efp::ReleaseLayout::of(long), Some(efp::ReleaseLayout { generation_width: 5, position_width: 1 }));
     let fact = efp::release_fact(long).expect("the release at 800,000,000 has a fact");
