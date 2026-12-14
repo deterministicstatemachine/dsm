@@ -9,8 +9,8 @@
 //! - `credit <vector> <dir> <k> <stage|all> [threads]`: payment k's credit (1-4), from the payee's parent carry, the
 //!   payer's carry and the payee's history witness, as `chain` wrote them, and no other position's bytes: one stage
 //!   in a process of its own (its peak memory its own), or `all` in one process. Stages: `step`, `merge`, `auth` (a
-//!   register's first step: its authority leaf), `facts` (the credit successor's evidence and the payer's carry as
-//!   the source), `fold` (a first step: auth's list then facts'; other layouts in `FIRST_LAYOUT`), `discharge`, then `receive`:
+//!   register's first step: its authority leaf), `csucc` (the credit successor's evidence, a leaf), `facts`
+//!   (csucc's list and the payer's carry as the source), `fold` (a first step: auth's list then facts'), `discharge`, then `receive`:
 //!   verifying the carry the credit made, as its receiver does. The narrowed carry checks no acceptance bundle: no
 //!   segment, join or key sync is proven.
 //! - `succ <mutations vector> <variant | synth:<policy|opsig|entropy>:<bytes>> <dir> <stage> [threads]`: successor
@@ -411,46 +411,23 @@ impl Files<'_> {
 }
 
 /// The credit's stages in order: the step and merge; the owed list [authority (a register's first step), credit
-/// successor, source]: `facts` (the successor's evidence and the payer's carry as the source), and for a first
-/// credit the authority leaf `auth` and `fold` joining the two lists (see [`layout`]); the discharge.
+/// successor, source]: the credit successor's leaf `csucc` (its evidence read and its device's signature verified,
+/// no child), `facts` (csucc's list, then the payer's carry as the source: two children, no evidence), and for a
+/// first credit the authority leaf `auth` and `fold` joining auth's list and facts', authority first; the
+/// discharge. No node reads evidence beside a child: at Core's signature bound a node that did was over 2^24
+/// committed words.
 fn stages(cr: &Credit<'_>) -> Vec<String> {
     let mut out = vec!["step".to_string(), "merge".to_string()];
-    if auth_needed(cr) && layout() == "pair" {
-        out.push("authcs".into());
-    } else if auth_needed(cr) {
+    if auth_needed(cr) {
         out.push("auth".into());
-        match layout() {
-            "pre" => out.push("pre".into()),
-            "csleaf" => out.push("csucc".into()),
-            _ => {}
-        }
     }
+    out.push("csucc".into());
     out.push("facts".into());
-    if auth_needed(cr) && layout() == "fold" {
+    if auth_needed(cr) {
         out.push("fold".into());
     }
     out.push("discharge".into());
     out
-}
-
-/// `FIRST_LAYOUT`: how a first credit's owed list [authority, credit successor, source] is proven, after the
-/// authority leaf `auth`.
-/// - `fold` (default): `facts` as a later credit's (the successor's evidence opened, the payer's carry as the
-///   source); `fold` joining auth's list and facts', authority first.
-/// - `pre`: `pre` (auth's list, the successor's evidence opened); `facts` (pre's list, the payer's carry as the
-///   source).
-/// - `csleaf`: a `csucc` leaf; `facts` (auth's and csucc's lists, the payer's carry as the source).
-/// - `three`: `facts` (auth's list, the successor's evidence opened, the payer's carry as the source).
-/// - `pair`: no `auth`; one leaf `authcs` opening the authority and the successor's evidence; `facts` (its list,
-///   the payer's carry as the source).
-fn layout() -> &'static str {
-    match std::env::var("FIRST_LAYOUT").as_deref() {
-        Ok("pre") => "pre",
-        Ok("csleaf") => "csleaf",
-        Ok("three") => "three",
-        Ok("pair") => "pair",
-        _ => "fold",
-    }
 }
 
 /// The register's authority fact, which a first credit owes first.
@@ -480,41 +457,10 @@ fn run_stage(cr: &Credit<'_>, what: &str, files: &Files<'_>, parent: Option<&Nod
             let succ = Some((cr.successor.clone(), c.authority.key, credit_sign_digest(c)));
             timed(&tag, || work(&[], EconomicWork::Facts(&EconomicFacts { credit_successor: succ, ..facts(vec![]) })))
         }
-        "authcs" => {
-            let succ = Some((cr.successor.clone(), c.authority.key, credit_sign_digest(c)));
-            timed(&tag, || work(&[], EconomicWork::Facts(&EconomicFacts { authority: Some(cr.authority.clone()), credit_successor: succ, ..facts(vec![]) })))
-        }
-        "pre" => {
-            let succ = Some((cr.successor.clone(), c.authority.key, credit_sign_digest(c)));
-            let kids = [get(held, "auth")];
-            timed(&tag, || work(&kids, EconomicWork::Facts(&EconomicFacts { credit_successor: succ, ..facts(vec![(0, vec![fa_of(cr)])]) })))
-        }
         "facts" => {
-            let succ = Some((cr.successor.clone(), c.authority.key, credit_sign_digest(c)));
             let fc = vault_step::econ_final_program::credit_successor_fact_unchecked(&cr.successor, &c.authority.key, &credit_sign_digest(c));
-            match (auth_needed(cr), layout()) {
-                (true, "three") => {
-                    let kids = [get(held, "auth"), payer_carry.clone()];
-                    timed(&tag, || work(&kids, EconomicWork::Facts(&EconomicFacts { credit_successor: succ, source: Some(1), ..facts(vec![(0, vec![fa_of(cr)])]) })))
-                }
-                (true, "pre") => {
-                    let kids = [get(held, "pre"), payer_carry.clone()];
-                    timed(&tag, || work(&kids, EconomicWork::Facts(&EconomicFacts { source: Some(1), ..facts(vec![(0, vec![fa_of(cr), fc])]) })))
-                }
-                (true, "pair") => {
-                    let kids = [get(held, "authcs"), payer_carry.clone()];
-                    timed(&tag, || work(&kids, EconomicWork::Facts(&EconomicFacts { source: Some(1), ..facts(vec![(0, vec![fa_of(cr), fc])]) })))
-                }
-                (true, "csleaf") => {
-                    let kids = [get(held, "auth"), get(held, "csucc"), payer_carry.clone()];
-                    timed(&tag, || work(&kids, EconomicWork::Facts(&EconomicFacts { source: Some(2), ..facts(vec![(0, vec![fa_of(cr)]), (1, vec![fc])]) })))
-                }
-                // A later credit's, and a first credit's under `fold`: the successor's evidence and the source.
-                _ => {
-                    let kids = [payer_carry.clone()];
-                    timed(&tag, || work(&kids, EconomicWork::Facts(&EconomicFacts { credit_successor: succ, source: Some(0), ..facts(vec![]) })))
-                }
-            }
+            let kids = [get(held, "csucc"), payer_carry.clone()];
+            timed(&tag, || work(&kids, EconomicWork::Facts(&EconomicFacts { source: Some(1), ..facts(vec![(0, vec![fc])]) })))
         }
         "fold" => {
             let p = payer_carry.0.economic.expect("a carry");
@@ -524,7 +470,7 @@ fn run_stage(cr: &Credit<'_>, what: &str, files: &Files<'_>, parent: Option<&Nod
             timed(&tag, || work(&kids, EconomicWork::Facts(&facts(vec![(0, vec![fa_of(cr)]), (1, vec![fc, src])]))))
         }
         "discharge" => {
-            let last = if auth_needed(cr) && layout() == "fold" { "fold" } else { "facts" };
+            let last = if auth_needed(cr) { "fold" } else { "facts" };
             timed(&tag, || work(&[get(held, "merge"), get(held, last)], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })))
         }
         other => panic!("stage {other}"),
@@ -920,7 +866,7 @@ fn sigs(f: &BTreeMap<&str, &'static [u8]>) {
         let cr = credit_inputs(f, pay, &steps[k]);
         let c = format!("p{} {}{}", k + 1, name(pay.payer.other()), pay.credit_at);
         claim(&c, c_claim_bytes(&cr.c));
-        sig_line(&format!("{c} facts (credit successor)"), &cr.c.authority.key, &credit_sign_digest(&cr.c), last(Box::leak(cr.successor.clone().into_boxed_slice())));
+        sig_line(&format!("{c} csucc (credit successor leaf)"), &cr.c.authority.key, &credit_sign_digest(&cr.c), last(Box::leak(cr.successor.clone().into_boxed_slice())));
         if auth_needed(&cr) {
             authority(&c, Box::leak(cr.authority.clone().into_boxed_slice()));
         }

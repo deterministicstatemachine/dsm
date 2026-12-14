@@ -2915,9 +2915,12 @@ fn the_narrowed_credit_proves_end_to_end_and_refuses_each_attack() {
         let k = n.0.economic.expect("a carry");
         vault_step::credit_facts::source(&k.network, &k.genesis, &k.device, k.position, &k.anchors)
     };
-    // The facts node a later credit proves: the successor's evidence and the payer's carry as the source.
+    // The credit successor's leaf: its evidence read and its device's signature verified, no child. Then the facts
+    // node a credit proves: the leaf's list and the payer's carry as the source, two children and no evidence (a node
+    // reading evidence beside a child is over 2^24 committed words at Core's signature bound).
+    let b_csucc = e_made("B credit successor leaf", e_work(&[], EconomicWork::Facts(&EconomicFacts { credit_successor: succ(), ..e_facts(vec![]) })));
     let facts_with = |source: &ENode| {
-        e_work(std::slice::from_ref(source), EconomicWork::Facts(&EconomicFacts { credit_successor: succ(), source: Some(0), ..e_facts(vec![]) }))
+        e_work(&[b_csucc.clone(), source.clone()], EconomicWork::Facts(&EconomicFacts { source: Some(1), ..e_facts(vec![(0, vec![fc])]) }))
     };
     // A first credit's fold: the authority leaf's list, then the facts node's.
     let fold = |facts: &ENode, src: [u8; 32]| {
