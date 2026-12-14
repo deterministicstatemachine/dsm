@@ -184,11 +184,15 @@ pub(crate) fn prove_balance(
         beta: fingerprints[s].1,
     });
 
-    let leaves = crate::stage!("Bus leaves", || trees
-        .each_ref()
-        .map(|tree| build_leaves(tree, cols, public)));
+    // The leaves are computed where the GKR reads them, never held whole ([`gkr::Source`]).
+    let leaves = trees.each_ref().map(|tree| TreeLeaves::new(tree, cols, public));
+    let fills = leaves.each_ref().map(|leaves| move |start: usize, out: &mut [F128]| leaves.fill(start, out));
+    let sources = std::array::from_fn(|s| gkr::Source::Computed {
+        len: leaves[s].len,
+        fill: &fills[s],
+    });
     let ones = trees.each_ref().map(padding_runs);
-    let (zeta, _) = crate::stage!("Bus GKR", || gkr::prove_products(leaves, ones, ps));
+    let (zeta, _) = crate::stage!("Bus GKR", || gkr::prove_products(sources, ones, ps));
 
     let mut claims = Vec::new();
     let mut forms = std::array::from_fn(|_| TABLE_WIDTHS.map(Form::new).to_vec());
@@ -346,34 +350,55 @@ const G_POWERS: [F64; 8] = {
     powers
 };
 
-/// A tree's leaves, every block's rows at its offset, up to the last block: the identity past them is left out.
-/// Each leaf is written once, eight at a time.
-fn build_leaves(tree: &Tree, cols: &[&[F64]], public: BytecodeRows<'_>) -> Vec<F128> {
-    let mut formulas: Vec<Formula> = (tree.blocks.iter().zip(&tree.layout.offsets))
-        .map(|(block, &offset)| Formula::new(block, offset, tree.alpha, tree.beta, public))
-        .collect();
-    formulas.sort_unstable_by_key(|f| f.offset);
-    if formulas.is_empty() {
-        return vec![F128::ONE];
+/// A tree's leaves, every block's rows at its offset, up to the last block: the identity past them is left out. Read
+/// in runs ([`TreeLeaves::fill`]), each a function of the columns, never held.
+struct TreeLeaves<'a> {
+    formulas: Vec<Formula<'a>>,
+    cols: &'a [&'a [F64]],
+    len: usize,
+}
+
+impl<'a> TreeLeaves<'a> {
+    fn new(tree: &Tree, cols: &'a [&'a [F64]], public: BytecodeRows<'a>) -> Self {
+        let mut formulas: Vec<Formula> = (tree.blocks.iter().zip(&tree.layout.offsets))
+            .map(|(block, &offset)| Formula::new(block, offset, tree.alpha, tree.beta, public))
+            .collect();
+        formulas.sort_unstable_by_key(|f| f.offset);
+        // The blocks tile the leaves from zero, largest first ([`verifier::stack_offsets`]); a tree of no blocks has
+        // the one leaf `1`.
+        let len = formulas.iter().map(|f| f.size).sum::<usize>().max(1);
+        Self { formulas, cols, len }
     }
-    // The blocks tile the leaves from zero, largest first ([`verifier::stack_offsets`]).
-    let len = formulas.iter().map(|f| f.size).sum::<usize>();
-    let at = |i: usize| &formulas[formulas.partition_point(|f| f.offset <= i) - 1];
-    let mut leaves = parallel::map_collect(len.div_ceil(8), |k| {
-        let f = at(8 * k);
-        if f.size >= 8 {
-            // Aligned at its size, the block holds all eight.
-            return f.leaves(cols, 8 * k - f.offset);
+
+    /// The leaves from `start`, a multiple of eight, over `out`, eight at a time, the identity past the last block.
+    fn fill(&self, start: usize, out: &mut [F128]) {
+        let (formulas, cols, len) = (&self.formulas, self.cols, self.len);
+        let at = |i: usize| &formulas[formulas.partition_point(|f| f.offset <= i) - 1];
+        // The block of the last eight, which the next eight are most often in.
+        let mut block: Option<&Formula> = None;
+        for (i, eight) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            let z = start + 8 * i;
+            if z >= len || formulas.is_empty() {
+                *eight = [F128::ONE; 8];
+                continue;
+            }
+            let f = match block {
+                Some(f) if z < f.offset + f.size => f,
+                _ => at(z),
+            };
+            block = Some(f);
+            *eight = if f.size >= 8 {
+                // Aligned at its size, the block holds all eight.
+                f.leaves(cols, z - f.offset)
+            } else {
+                // The blocks of fewer than eight rows, which come last: a leaf at a time.
+                std::array::from_fn(|i| match z + i {
+                    z if z < len => at(z).leaves(cols, z - at(z).offset)[0],
+                    _ => F128::ONE,
+                })
+            };
         }
-        // The blocks of fewer than eight rows, which come last: a leaf at a time.
-        std::array::from_fn(|i| match 8 * k + i {
-            z if z < len => at(z).leaves(cols, z - at(z).offset)[0],
-            _ => F128::ONE,
-        })
-    })
-    .into_flattened();
-    leaves.truncate(len);
-    leaves
+    }
 }
 
 /// The leaves of a tree's padding rows, which hold the identity, as sorted runs.
@@ -599,7 +624,12 @@ mod tests {
                 alpha: &alpha,
                 beta,
             };
-            assert_eq!(build_leaves(&tree, &cols, source), naive_leaves(&tree, &cols, &public));
+            let col_refs: Vec<&[F64]> = cols.to_vec();
+            let leaves = TreeLeaves::new(&tree, &col_refs, source);
+            let mut built = vec![F128::ONE; leaves.len.next_multiple_of(8)];
+            leaves.fill(0, &mut built);
+            built.truncate(leaves.len);
+            assert_eq!(built, naive_leaves(&tree, &cols, &public));
         }
     }
 }
