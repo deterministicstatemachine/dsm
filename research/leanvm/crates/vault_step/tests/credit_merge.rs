@@ -1,8 +1,8 @@
-//! The merge of a peer credit's step (research build): it opens the credit's statement, the acceptance part the step
-//! states, and lists everything the credit still owes after the list the step started: the register's authority
-//! facts (unless inherited), the credit's successor fact with B's embedded parent and what Core holds of the payee's
-//! own operation (its recipient the register's device, its asset and amount the credit's), and the payer's carry
-//! (the source fact, with the payer's authority fact and keys).
+//! The merge of a peer credit's step (research build): it opens the credit's statement and lists everything the
+//! credit owes: the register's authority facts (unless inherited), the credit's successor fact with B's embedded
+//! parent and what Core holds of the payee's own operation (its recipient the register's device, its asset and amount
+//! the credit's), and the payer's carry (the source fact: the payer's register, position and terms). No acceptance
+//! bundle is owed: the narrowed carry checks none of its five signatures.
 mod common;
 
 use common::refused;
@@ -12,7 +12,7 @@ use vault_step::econ::vector_fields;
 use vault_step::econ_final_program::{
     Owed, Slot, carry, hints, native_policy_commit, owed_facts, program, slot, statement, witness as witness_of,
 };
-use vault_step::econ_program::{CreditInputs, credit_part, credit_statement, credit_vector_inputs, credit_vector_payer};
+use vault_step::econ_program::{CreditInputs, credit_statement, credit_vector_inputs, credit_vector_payer};
 use vault_step::program::Witness;
 use vault_step::reference::{D32, h};
 
@@ -47,7 +47,7 @@ fn credit_slot(c: &CreditInputs<'_>) -> Slot {
         [0; 32],
         credit_statement(c),
         vault_step::history::Fixed::default().root(),
-        credit_part(c).expect("the acceptance part").keys_after,
+        [0; 32],
     ];
     slot(2, c.position_prev + 1, &digests)
 }
@@ -81,7 +81,7 @@ fn merged() -> Merge {
 }
 
 #[test]
-fn the_merge_proves_a_credits_carry_owing_its_whole_acceptance() {
+fn the_merge_proves_a_credits_carry_owing_its_facts() {
     let m = merged();
     let (fin, _) = vault_step::econ::claim(&m.claim).expect("B's claim");
     let c = m.owed.credit.as_ref().expect("a credit");
@@ -94,9 +94,9 @@ fn the_merge_proves_a_credits_carry_owing_its_whole_acceptance() {
     let es_commit = &vault_step::econ_program::econ_placeholders()["ES_COMMIT_PLACEHOLDER"];
     assert_eq!(es_commit, &format!("{:?}", native_policy_commit()));
     let carried = carry(&m.step, &step_digest(), &m.owed, &fin, &siblings());
-    let owes = facts.iter().fold(c.list, |l, f| vault_step::facts::append(&l, f));
-    assert_eq!(carried[32..34], vault_step::program::cells(&owes), "the carry owes the step's list then the merge's");
-    assert_eq!(carried[36..38], m.step[36..38], "the keys after, the step's");
+    let owes = facts.iter().fold(vault_step::facts::empty(), |l, f| vault_step::facts::append(&l, f));
+    assert_eq!(carried[32..34], vault_step::program::cells(&owes), "the carry owes the merge's list");
+    assert_eq!(carried[36..38], [F128::from(0u128); 2], "no keys");
     let q = vault_step::credit_facts::position_value(c.payer.position);
     assert_eq!(
         vault_step::program::cells(&q),
@@ -159,7 +159,7 @@ fn the_merge_refuses_a_carry_owing_the_fact_of_another_device_asset_or_amount() 
         ("an operation of another asset", successor_fact(&m, &device, &flipped(&commit), c.amount)),
         ("an operation of another amount", successor_fact(&m, &device, &commit, 11)),
     ] {
-        let owes = [facts[0], other, facts[2]].iter().fold(c.list, |l, f| vault_step::facts::append(&l, f));
+        let owes = [facts[0], other, facts[2]].iter().fold(vault_step::facts::empty(), |l, f| vault_step::facts::append(&l, f));
         let mut lied = honest;
         lied[32..34].copy_from_slice(&vault_step::program::cells(&owes));
         refused(&p, what, &m.witness, statement(&lied));
@@ -174,22 +174,15 @@ fn the_merge_refuses_a_credit_whose_owed_values_lie() {
         let w = with(&m.witness, stream, entry, |e| e[at] += F128::from(1u128));
         refused(&p, what, &w, m.public);
     };
+    // Each value the credit's statement holds: a lie no longer opens the step's statement.
     lie("another payer's terms", "ef_credit_owed", 0, 0);
-    lie("another cleared digest", "ef_credit_owed", 0, 2);
-    lie("another payer C", "ef_credit_owed", 0, 4);
-    lie("another acceptance address", "ef_credit_owed", 0, 6);
-    lie("another acceptance part", "ef_credit_owed", 0, 8);
-    lie("another owed list in the part", "ef_credit_part", 0, 0);
-    lie("other payer keys in the part", "ef_credit_part", 0, 2);
-    lie("another payer AK in the part", "ef_credit_part", 0, 4);
-    lie("another register AK in the part", "ef_credit_part", 0, 8);
-    lie("another embedded parent in the part", "ef_credit_part", 0, 12);
-    lie("another payer genesis", "ef_credit_part", 0, 14);
-    lie("another payer position", "ef_credit_part", 0, 18);
+    lie("another payer genesis", "ef_credit_owed", 0, 2);
+    lie("another payer device", "ef_credit_owed", 0, 4);
+    lie("another payer position", "ef_payer_position", 0, 0);
     lie("another amount", "ef_amount", 0, 0);
-    // The payer's authority values change the source fact, so a carry stating the honest owed list is refused.
-    lie("another payer authority address", "ef_payer_authority", 0, 0);
-    lie("another payer root key", "ef_payer_authority", 0, 4);
+    // The embedded parent is in no statement the step makes; it changes the successor fact, so a carry stating the
+    // honest owed list is refused (and the successor leaf states the parent its evidence holds).
+    lie("another embedded parent", "ef_credit_parent", 0, 0);
     // A step that is not the credit's: another owed statement.
     let mut other = m.step;
     other[32] += F128::from(1u128);

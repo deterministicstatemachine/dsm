@@ -36,19 +36,18 @@ pub(super) fn guest_source(version: GuestVersion) -> &'static str {
 fn second_source(first: &str) -> String {
     let (econ_consts, econ_defs, _) = vault_step::econ_program::econ_parts();
     let (merge_consts, merge_defs) = vault_step::econ_final_program::parts();
-    let (sync_consts, sync_defs) = vault_step::bundle_seg_program::ek_sync_parts();
     let patches = [
         (
             "VS_ALL = VS_SLOTS * VS_CELLS\n".to_string(),
             format!("EC_CELLS = {ECON_CELLS}\nEC_OFF = VS_SLOTS * VS_CELLS\nVS_ALL = EC_OFF + EC_CELLS\n{econ_consts}"),
         ),
         // The merge's constants after the vault program's, whose `TWO_32` they use.
-        ("TWO_32 = 4294967296\n".to_string(), format!("TWO_32 = 4294967296\n{merge_consts}{sync_consts}")),
+        ("TWO_32 = 4294967296\n".to_string(), format!("TWO_32 = 4294967296\n{merge_consts}")),
         // Main's first cells hold the window tables (TAB), which the economic slot fills where a node reads them.
         (
             "\ndef main():".to_string(),
             format!(
-                "{econ_defs}\n{merge_defs}\n{sync_defs}\n\ndef main():\n    tabs = StackBuf(TAB_CELLS)\n    assert addr(tabs) == TAB"
+                "{econ_defs}\n{merge_defs}\n\ndef main():\n    tabs = StackBuf(TAB_CELLS)\n    assert addr(tabs) == TAB"
             ),
         ),
         (
@@ -178,8 +177,8 @@ const BOUND_PAD: &str = "    dbg_pad = StackBuf(5)
 /// digest after the mark and the position: 2 network, 4 genesis, 6 device, 8 root before, 10 root, 12 claim before,
 /// 14 proof before, 16 operation, 18 witness, 20 (a step: its parent's authority fact; a carry: zero), 22 manifest, 24 authority, 26 parent, 28 proof, 30 claim,
 /// 32 owed, 34 history (a step: its parent carry's history root, the empty tree's at the first step; a carry: the
-/// root after its own position's leaf is written), 36 keys (a step: the EK key tree after it, its parent carry's (the
-/// empty tree's at the first step) with a credit's new steps appended; a carry: its step's).
+/// root after its own position's leaf is written), 36 zero (once the EK keys; the carry holds none since the acceptance
+/// bundle's signatures left it).
 ///
 /// A slot with a successor segment (`ec_sseg`) holds a run of successor evidence's segments (kind 7,
 /// `claims::EconomicKind::Successor`): cells 2, 3 the digest of the state the run starts from, 4, 5 the digest of the
@@ -204,26 +203,14 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
     assert ec_disch * ec_disch == ec_disch
     assert (ec_on + ec_merge) * ec_facts == 0
     assert (ec_on + ec_merge + ec_facts) * ec_disch == 0
-    ec_seg = hint_witness("ec_seg")
-    assert ec_seg * ec_seg == ec_seg
-    ec_join = hint_witness("ec_join")
-    assert ec_join * ec_join == ec_join
-    assert ec_seg * ec_join == 0
-    assert (ec_on + ec_merge + ec_facts + ec_disch) * (ec_seg + ec_join) == 0
-    ec_sync = hint_witness("ec_sync")
-    assert ec_sync * ec_sync == ec_sync
-    assert (ec_on + ec_merge + ec_facts + ec_disch + ec_seg + ec_join) * ec_sync == 0
     ec_sseg = hint_witness("ec_sseg")
     assert ec_sseg * ec_sseg == ec_sseg
-    assert (ec_on + ec_merge + ec_facts + ec_disch + ec_seg + ec_join + ec_sync) * ec_sseg == 0
-    # The window tables (TAB), filled where a node reads them: T_0 and the SPX constants in a merge, a facts list, a
-    # segment (a bundle's or successor evidence's) and a key sync; T_1..T_3 in all but the key sync. The flags are
-    # exclusive, so their sum is one or zero.
-    ec_tab = ec_merge + ec_facts + ec_seg + ec_sseg
-    ec_tab0 = ec_tab + ec_sync
-    if ec_tab0 == 1:
-        sx_tab_fill0(tabs)
+    assert (ec_on + ec_merge + ec_facts + ec_disch) * ec_sseg == 0
+    # The window tables (TAB), filled where a node reads them: T_0, the SPX constants and T_1..T_3 in a merge, a facts
+    # list and a successor evidence segment. The flags are exclusive, so their sum is one or zero.
+    ec_tab = ec_merge + ec_facts + ec_sseg
     if ec_tab == 1:
+        sx_tab_fill0(tabs)
         sx_tab_fill123(tabs)
     if ec_merge == 1:
         ec_xm = hint_witness("ec_merges")
@@ -253,8 +240,8 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
                 own_econ[GEN ** i] = 0
             own_econ[GEN ** 32] = ec_out[GEN ** 10]
             own_econ[GEN ** 33] = ec_out[GEN ** 11]
-            own_econ[GEN ** 36] = ec_out[GEN ** 27]
-            own_econ[GEN ** 37] = ec_out[GEN ** 28]
+            own_econ[GEN ** 36] = 0
+            own_econ[GEN ** 37] = 0
             ec_act = ec_out[GEN ** 24]
             if ec_act == 1:
                 own_econ[GEN ** 12] = 0
@@ -267,8 +254,6 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
                 own_econ[GEN ** 27] = ec_out[GEN ** 23]
                 own_econ[GEN ** 34] = HX_EMPTY[2 * HX_DEPTH]
                 own_econ[GEN ** 35] = HX_EMPTY[2 * HX_DEPTH + 1]
-                assert ec_out[GEN ** 25] == EK_EMPTY0
-                assert ec_out[GEN ** 26] == EK_EMPTY1
             else:
                 ec_xc = hint_witness("ec_extends")
                 assert n_children_g != 1
@@ -293,8 +278,6 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
                 own_econ[GEN ** 27] = child_pi[ec_pi * GEN]
                 own_econ[GEN ** 34] = ec_prev[GEN ** 34]
                 own_econ[GEN ** 35] = ec_prev[GEN ** 35]
-                assert ec_prev[GEN ** 36] == ec_out[GEN ** 25]
-                assert ec_prev[GEN ** 37] == ec_out[GEN ** 26]
         else:
             if ec_facts == 1:
                 fx_facts(child_vaults, n_children_g, own_econ, VS_ALL, EC_OFF)
@@ -302,88 +285,40 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
                 if ec_disch == 1:
                     fx_discharge(child_vaults, n_children_g, own_econ, VS_ALL, EC_OFF)
                 else:
-                    if ec_seg == 1:
-                        bs_f, bs_l, bs_i0, bs_i1, bs_o0, bs_o1 = bs_segment()
-                        own_econ[GEN ** 0] = 5
+                    if ec_sseg == 1:
+                        # A segment of successor evidence (guests/succ_seg.py): the evidence's first,
+                        # with no child, or one that extends the child that is the run of the segments
+                        # before it: a successor run (mark 7), not ended, whose end
+                        # digest is the digest of the state this segment starts from. The run it states
+                        # starts where the child's does. Every value taken from the child is a cell of
+                        # the statement this node verified it against.
+                        sg_f, sg_l, sg_i0, sg_i1, sg_o0, sg_o1 = ss_segment()
+                        own_econ[GEN ** 0] = 7
                         own_econ[GEN ** 1] = 0
-                        own_econ[GEN ** 2] = bs_i0
-                        own_econ[GEN ** 3] = bs_i1
-                        own_econ[GEN ** 4] = bs_o0
-                        own_econ[GEN ** 5] = bs_o1
-                        own_econ[GEN ** 6] = bs_f
-                        own_econ[GEN ** 7] = bs_l
+                        if sg_f == 1:
+                            own_econ[GEN ** 2] = sg_i0
+                            own_econ[GEN ** 3] = sg_i1
+                            own_econ[GEN ** 6] = 1
+                        else:
+                            sg_x = hint_witness("sg_extends")
+                            assert n_children_g != 1
+                            assert log(sg_x) < log(n_children_g)
+                            sg_c = child_vaults * sg_x ** VS_ALL * GEN ** EC_OFF
+                            assert sg_c[GEN ** 0] == 7
+                            assert sg_c[GEN ** 7] == 0
+                            assert sg_c[GEN ** 4] == sg_i0
+                            assert sg_c[GEN ** 5] == sg_i1
+                            own_econ[GEN ** 2] = sg_c[GEN ** 2]
+                            own_econ[GEN ** 3] = sg_c[GEN ** 3]
+                            own_econ[GEN ** 6] = sg_c[GEN ** 6]
+                        own_econ[GEN ** 4] = sg_o0
+                        own_econ[GEN ** 5] = sg_o1
+                        own_econ[GEN ** 7] = sg_l
                         for i in unroll(8, EC_CELLS):
                             own_econ[GEN ** i] = 0
                     else:
-                        if ec_join == 1:
-                            bj_a = hint_witness("bj_first")
-                            bj_b = hint_witness("bj_second")
-                            assert n_children_g != 1
-                            assert log(bj_a) < log(n_children_g)
-                            assert log(bj_b) < log(n_children_g)
-                            bj_x = child_vaults * bj_a ** VS_ALL * GEN ** EC_OFF
-                            bj_y = child_vaults * bj_b ** VS_ALL * GEN ** EC_OFF
-                            assert bj_x[GEN ** 0] == 5
-                            assert bj_y[GEN ** 0] == 5
-                            assert bj_x[GEN ** 7] == 0
-                            assert bj_y[GEN ** 6] == 0
-                            assert bj_x[GEN ** 4] == bj_y[GEN ** 2]
-                            assert bj_x[GEN ** 5] == bj_y[GEN ** 3]
-                            own_econ[GEN ** 0] = 5
-                            own_econ[GEN ** 1] = 0
-                            own_econ[GEN ** 2] = bj_x[GEN ** 2]
-                            own_econ[GEN ** 3] = bj_x[GEN ** 3]
-                            own_econ[GEN ** 4] = bj_y[GEN ** 4]
-                            own_econ[GEN ** 5] = bj_y[GEN ** 5]
-                            own_econ[GEN ** 6] = bj_x[GEN ** 6]
-                            own_econ[GEN ** 7] = bj_y[GEN ** 7]
-                            for i in unroll(8, EC_CELLS):
-                                own_econ[GEN ** i] = 0
-                        else:
-                            if ec_sync == 1:
-                                ks0, ks1 = ek_take()
-                                kl0, kl1 = fx_append(FX_L0_0, FX_L0_1, ks0, ks1)
-                                own_econ[GEN ** 0] = 4
-                                own_econ[GEN ** 1] = 0
-                                own_econ[GEN ** 2] = kl0
-                                own_econ[GEN ** 3] = kl1
-                                for i in unroll(4, EC_CELLS):
-                                    own_econ[GEN ** i] = 0
-                            else:
-                                if ec_sseg == 1:
-                                    # A segment of successor evidence (guests/succ_seg.py): the evidence's first,
-                                    # with no child, or one that extends the child that is the run of the segments
-                                    # before it: a successor run (mark 7, never a bundle's 5), not ended, whose end
-                                    # digest is the digest of the state this segment starts from. The run it states
-                                    # starts where the child's does. Every value taken from the child is a cell of
-                                    # the statement this node verified it against.
-                                    sg_f, sg_l, sg_i0, sg_i1, sg_o0, sg_o1 = ss_segment()
-                                    own_econ[GEN ** 0] = 7
-                                    own_econ[GEN ** 1] = 0
-                                    if sg_f == 1:
-                                        own_econ[GEN ** 2] = sg_i0
-                                        own_econ[GEN ** 3] = sg_i1
-                                        own_econ[GEN ** 6] = 1
-                                    else:
-                                        sg_x = hint_witness("sg_extends")
-                                        assert n_children_g != 1
-                                        assert log(sg_x) < log(n_children_g)
-                                        sg_c = child_vaults * sg_x ** VS_ALL * GEN ** EC_OFF
-                                        assert sg_c[GEN ** 0] == 7
-                                        assert sg_c[GEN ** 7] == 0
-                                        assert sg_c[GEN ** 4] == sg_i0
-                                        assert sg_c[GEN ** 5] == sg_i1
-                                        own_econ[GEN ** 2] = sg_c[GEN ** 2]
-                                        own_econ[GEN ** 3] = sg_c[GEN ** 3]
-                                        own_econ[GEN ** 6] = sg_c[GEN ** 6]
-                                    own_econ[GEN ** 4] = sg_o0
-                                    own_econ[GEN ** 5] = sg_o1
-                                    own_econ[GEN ** 7] = sg_l
-                                    for i in unroll(8, EC_CELLS):
-                                        own_econ[GEN ** i] = 0
-                                else:
-                                    for i in unroll(0, EC_CELLS):
-                                        own_econ[GEN ** i] = 0
+                        for i in unroll(0, EC_CELLS):
+                            own_econ[GEN ** i] = 0
 "#;
 
 fn first_source() -> String {

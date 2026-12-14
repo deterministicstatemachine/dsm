@@ -1636,27 +1636,25 @@ fn the_merge_takes_only_a_step_child() {
 
 
 /// Research build: a facts node takes only facts proofs as children, and a discharge takes only a carry. The child is
-/// the key-sync leaf of the credit's first ESTABLISH step (a facts proof stating one fact); concatenating children's
-/// lists is the progression test's (facts 1-2, 1-3, reordered, one more).
+/// the credit successor leaf of Core's credit (a facts proof stating one fact); concatenating children's lists is the
+/// progression test's (facts 1-2, 1-3, reordered, one more).
 #[test]
 fn a_facts_node_takes_only_facts_children() {
-    use vault_step::econ_program::SyncInputs;
     StableProver::init();
     let f = vault_step::econ::vector_fields(ECONOMIC_CREDIT_VECTOR).expect("the credit vector");
     let a = vault_step::econ_program::credit_vector_payer(&f).expect("A's debit at 2");
     let payer = vault_step::econ::debit_step_unsigned(&a).expect("A's debit");
     let c = vault_step::econ_program::credit_vector_inputs(&f, &payer).expect("B's credit at 1");
-    let (pd, dv) = (c.witness.source.peer_devid, c.device);
-    let syncs = vault_step::econ_program::credit_vector_syncs(&f, &pd, &c.keys.ak_a, &dv, &c.keys.ak_b).expect("the steps");
-    let sync: &SyncInputs = &syncs[0];
-    let leaf = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Sync(sync))
-        .map(|(claims, proof, _)| (claims, proof))
-        .expect("the sync leaf");
-    let fact = sync.fact().expect("taken in");
+    let evidence = vault_step::econ_program::credit_vector_object(&f, "DSM/economic-dsm-successor-evidence/v1", &c.manifest.successor_addr)
+        .expect("B's successor evidence")
+        .to_vec();
+    let (key, signed) = (c.authority.key, vault_step::econ_program::credit_sign_digest(&c));
+    let fact = vault_step::econ_final_program::credit_successor_fact_unchecked(&evidence, &key, &signed);
     let node = |children: &[(EconomicClaims, AggregateProof)], facts: EconomicFacts| {
         aggregate_economic_work::<StableProver>(children, 1, EconomicWork::Facts(&facts)).map(|(claims, proof, _)| (claims, proof))
     };
-    let none = EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, acceptance: None, successor_run: None, given: None };
+    let none = EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, successor_run: None, given: None };
+    let leaf = node(&[], EconomicFacts { credit_successor: Some((evidence, key, signed)), ..none.clone() }).expect("the credit successor leaf");
     let one = node(std::slice::from_ref(&leaf), EconomicFacts { kids: vec![(0, vec![fact])], ..none.clone() }).expect("the leaf's list");
     assert_eq!(one.0.economic.map(|e| (e.kind, e.network)), Some((EconomicKind::Facts, vault_step::facts::list(&[fact]))));
     assert_eq!(
@@ -1694,7 +1692,7 @@ fn an_authority_leaf_proves_cores_evidence() {
     let fact = vault_step::econ_final_program::authority_fact_of(&evidence).expect("Core accepts its evidence");
     let node = |evidence: Vec<u8>| {
         let t = std::time::Instant::now();
-        let facts = EconomicFacts { kids: vec![], authority: Some(evidence), successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, acceptance: None, successor_run: None, given: None };
+        let facts = EconomicFacts { kids: vec![], authority: Some(evidence), successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, successor_run: None, given: None };
         let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts));
         if let Ok((_, proof, stats)) = &out {
             eprintln!(
@@ -1748,7 +1746,7 @@ fn a_successor_leaf_proves_cores_evidence() {
     assert_eq!(fact, vault_step::econ_final_program::successor_fact_unchecked(&evidence, &key, &signed));
     let signer = |evidence: Vec<u8>, key: [u8; vault_step::spx::PK_BYTES], signed: [u8; 32]| {
         let t = std::time::Instant::now();
-        let facts = EconomicFacts { kids: vec![], authority: None, successor: Some((evidence, key, signed)), credit_successor: None, faucet_successor: None, release: None, source: None, acceptance: None, successor_run: None, given: None };
+        let facts = EconomicFacts { kids: vec![], authority: None, successor: Some((evidence, key, signed)), credit_successor: None, faucet_successor: None, release: None, source: None, successor_run: None, given: None };
         let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts));
         if let Ok((_, proof, stats)) = &out {
             eprintln!(
@@ -1824,7 +1822,7 @@ fn a_successor_leaf_proves_an_online_checked_transfer() {
     assert_eq!(fact, vault_step::econ_final_program::successor_fact_unchecked(&evidence, &key, &signed));
     let node = |evidence: Vec<u8>| {
         let t = std::time::Instant::now();
-        let facts = EconomicFacts { kids: vec![], authority: None, successor: Some((evidence, key, signed)), credit_successor: None, faucet_successor: None, release: None, source: None, acceptance: None, successor_run: None, given: None };
+        let facts = EconomicFacts { kids: vec![], authority: None, successor: Some((evidence, key, signed)), credit_successor: None, faucet_successor: None, release: None, source: None, successor_run: None, given: None };
         let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts));
         if let Ok((_, _, stats)) = &out {
             eprintln!("SUCCESSOR leaf (OnlineChecked): {} ms, cycles={}, rows={:?}", t.elapsed().as_millis(), stats.cycles, stats.table_heights);
@@ -1873,7 +1871,6 @@ fn a_faucet_successor_leaf_proves_cores_evidence() {
             credit_successor: None, faucet_successor: Some((evidence, key, signed)),
             release: None,
             source: None,
-            acceptance: None,
             successor_run: None,
             given: None,
         };
@@ -1929,7 +1926,6 @@ fn a_release_leaf_proves_cores_release() {
             credit_successor: None, faucet_successor: None,
             release: Some(envelope),
             source: None,
-            acceptance: None,
             successor_run: None,
             given: None,
         };
@@ -2022,7 +2018,6 @@ fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfe
         credit_successor: None, faucet_successor: None,
         release: None,
         source: None,
-        acceptance: None,
         successor_run: None,
         given: None,
     };
@@ -2230,10 +2225,10 @@ fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfe
     eprintln!("PROGRESSION position 2 in {:.1} s", t.elapsed().as_secs_f64());
 
     // ---- a credit's source: the payer's carry, owing nothing, as a fact ----
-    // A facts node takes K_2 as a child and states the source fact of its cells: its network, register, position,
-    // terms, authority fact and keys. A carry still owing facts, a step and a facts proof are refused.
+    // A facts node takes K_2 as a child and states the source fact of its cells: its network, register, position
+    // and terms. A carry still owing facts, a step and a facts proof are refused.
     let src = timed("facts: K_2 as a source", work(std::slice::from_ref(&k2), EconomicWork::Facts(&EconomicFacts { source: Some(0), ..facts(vec![]) })));
-    let src_fact = vault_step::credit_facts::source(&s2.network, &s2.genesis, &s2.device, s2.position, &s2.anchors, &s2.authority, &s2.keys);
+    let src_fact = vault_step::credit_facts::source(&s2.network, &s2.genesis, &s2.device, s2.position, &s2.anchors);
     assert_eq!(list_of(&src), vault_step::facts::list(&[src_fact]), "the source fact of K_2's cells");
     // The program refuses each (the node states the fact of whatever child it is given).
     let source_refused = |what: &str, child: &(EconomicClaims, AggregateProof)| {
@@ -2352,8 +2347,8 @@ fn a_payees_credit_is_a_step_in_the_node() {
     let s = claims.economic.expect("a step");
     assert_eq!((s.kind, s.position, s.root, s.manifest, s.owed), (EconomicKind::Step, 1, root, manifest, owed));
 
-    // The merge: B's claim at 1, the credit's owed values. The carry owes the list the step started, then the
-    // register's authority facts, the credit's successor, the device's two signatures and the payer's carry.
+    // The merge: B's claim at 1, the credit's owed values. The carry owes the register's authority facts, the
+    // credit's successor and the payer's carry.
     let c = vault_step::econ_program::credit_vector_inputs(&f, &payer).expect("B's credit at 1");
     let merge_owed = vault_step::econ_final_program::Owed::of_credit(&c).expect("the credit's owed values");
     let claim = f["b_claim_1"].to_vec();
@@ -2374,10 +2369,10 @@ fn a_payees_credit_is_a_step_in_the_node() {
     let step_slot = vault_step::econ_final_program::slot_of(EconomicKind::Step.mark(), s.position, s.digests());
     let listed = vault_step::econ_final_program::carry_owed(&step_slot, &merge_owed, &fin);
     assert_eq!((k.kind, k.position, k.owed, k.keys), (EconomicKind::Carry, 1, listed, s.keys));
-    let cr = merge_owed.credit.as_ref().expect("a credit");
     let facts = vault_step::econ_final_program::owed_facts(&step_slot, &merge_owed, &fin);
-    assert_eq!(listed, facts.iter().fold(cr.list, |l, x| vault_step::facts::append(&l, x)));
-    // Another acceptance part than the step states is refused.
+    assert_eq!(facts.len(), 3, "the authority's fact, the credit successor's, the source");
+    assert_eq!(listed, facts.iter().fold(vault_step::facts::empty(), |l, x| vault_step::facts::append(&l, x)));
+    // Another payer position than the step's statement holds is refused.
     let mut lie = merge_owed.clone();
     if let Some(x) = lie.credit.as_mut() {
         x.payer.position += 1;
@@ -2396,8 +2391,8 @@ fn a_payees_credit_is_a_step_in_the_node() {
 
 /// Research build: a facts node opens the payee's own successor evidence of Core's production credit and states the
 /// credit's successor fact, the one the credit's merge owes: the address, the chain tip over the evidence's fields
-/// (its embedded parent among them) equal to the C it carries, the operation digest, the embedded parent the
-/// acceptance's countersign names, the device's signature verified in the evidence's bytes, and what Core holds of
+/// (its embedded parent among them) equal to the C it carries, the operation digest, the embedded parent as the
+/// evidence holds it, the device's signature verified in the evidence's bytes, and what Core holds of
 /// the payee's own operation: its recipient the register's device, its asset and its amount the credit's. Another
 /// parent byte, key or digest does not prove.
 #[test]
@@ -2415,7 +2410,7 @@ fn a_credit_successor_leaf_states_the_fact_the_credit_owes() {
         &c.manifest.successor_addr,
         &c.c_dsm_plus,
         &c.witness.operation_digest,
-        &c.keys.fact.b_parent,
+        &c.embedded_parent,
         &key,
         &signed,
         &c.device,
@@ -2427,7 +2422,7 @@ fn a_credit_successor_leaf_states_the_fact_the_credit_owes() {
     assert_eq!(fact, vault_step::econ_final_program::credit_successor_fact_unchecked(&evidence, &key, &signed));
     let node = |evidence: Vec<u8>, key: [u8; vault_step::spx::PK_BYTES], signed: [u8; 32]| {
         let t = std::time::Instant::now();
-        let facts = EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: Some((evidence, key, signed)), faucet_successor: None, release: None, source: None, acceptance: None, successor_run: None, given: None };
+        let facts = EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: Some((evidence, key, signed)), faucet_successor: None, release: None, source: None, successor_run: None, given: None };
         let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts));
         if let Ok((_, _, stats)) = &out {
             eprintln!("CREDIT SUCCESSOR leaf: {} ms, cycles={}", t.elapsed().as_millis(), stats.cycles);
@@ -2455,7 +2450,6 @@ fn a_credit_successor_leaf_states_the_fact_the_credit_owes() {
         faucet_successor: None,
         release: None,
         source: None,
-        acceptance: None,
         successor_run: None,
         given: None,
     };
@@ -2473,69 +2467,6 @@ fn the_node_program_size() {
     for (k, v) in vault_step::bundle_seg_program::own_placeholders() {
         assert_eq!(map.get(&k), Some(&v), "{k}");
     }
-}
-
-/// Research build: Core's acceptance bundle proven in segments (`guests/bundle_seg.py`), each verifying the signatures
-/// whose bytes it holds, joined into one run from its first byte to its last, and its acceptance fact stated by a
-/// facts node: the fact the reference states, naming the signers and messages the credit step derives. A segment
-/// over a changed signature byte does not prove.
-#[test]
-fn the_acceptance_bundle_in_segments_states_its_fact() {
-    let fields = vault_step::econ::vector_fields(ECONOMIC_CREDIT_VECTOR).expect("the vector");
-    let n = (0..20)
-        .find(|i| fields.get(format!("obj{i}_ns").as_str()) == Some(&&b"DSM/peer-transfer-acceptance/v1"[..]))
-        .expect("the bundle");
-    let bundle = fields[format!("obj{n}_bytes").as_str()].to_vec();
-    let len = bundle.len() as u64;
-    let signers = vault_step::econ_program::credit_vector_signers(&fields).expect("the credit's signers");
-    let plan = vault_step::bundle_seg_program::Plan::new(&bundle, &signers, &[len / 2]).expect("the reference accepts");
-    assert_eq!(plan.segments.len(), 2);
-    let timed = |what: &str, out: Result<(EconomicClaims, AggregateProof, isa::Stats), AggregateError>| {
-        let t = std::time::Instant::now();
-        let (claims, proof, stats) = match out {
-            Ok(x) => x,
-            Err(e) => panic!("{what}: {e:?}"),
-        };
-        assert!(proof.verify_economic(&claims), "{what} verifies");
-        eprintln!("BUNDLE {what}: cycles={} proof={} B, verified in {:.0} ms", stats.cycles, proof.to_bytes().len(), t.elapsed().as_secs_f64() * 1e3);
-        (claims, proof)
-    };
-    let work = |children: &[(EconomicClaims, AggregateProof)], w: EconomicWork<'_>| {
-        let t = std::time::Instant::now();
-        let out = aggregate_economic_work::<StableProver>(children, 1, w);
-        eprintln!("BUNDLE proved in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
-        out
-    };
-    let seg = |index| EconomicSegment { bundle: &bundle, plan: &plan, index };
-    let (s0, s1) = (seg(0), seg(1));
-    let a = timed("segment 0", work(&[], EconomicWork::Segment(&s0)));
-    let b = timed("segment 1", work(&[], EconomicWork::Segment(&s1)));
-    let whole = timed("join", work(&[a.clone(), b.clone()], EconomicWork::Join(&EconomicJoin { first: 0, second: 1 })));
-    let st = whole.0.economic.expect("a statement");
-    assert_eq!(st.kind, EconomicKind::Bundle);
-    assert_eq!(st.genesis, plan.fact.digest(), "the run ends at the reference's acceptance fact");
-    assert_eq!((st.device[0], st.device[16]), (1, 1), "from the bundle's first byte to its last");
-    let none = EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, acceptance: None, successor_run: None, given: None };
-    let fact = timed("facts: the acceptance fact", work(std::slice::from_ref(&whole), EconomicWork::Facts(&EconomicFacts { acceptance: Some(0), ..none })));
-    assert_eq!(fact.0.economic.expect("a list").network, vault_step::facts::list(&[plan.fact.digest()]));
-    // Refused: the runs joined the other way round, a run joined with itself, and a run that is not the whole bundle
-    // offered as its fact.
-    for (what, children, j) in [
-        ("the other way round", vec![a.clone(), b.clone()], EconomicJoin { first: 1, second: 0 }),
-        ("a run with itself", vec![a.clone()], EconomicJoin { first: 0, second: 0 }),
-    ] {
-        assert_eq!(work(&children, EconomicWork::Join(&j)).err(), Some(AggregateError::ProvingFailed), "{what}");
-    }
-    for part in [&a, &b] {
-        let none = EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, acceptance: Some(0), successor_run: None, given: None };
-        assert_eq!(work(std::slice::from_ref(part), EconomicWork::Facts(&none)).err(), Some(AggregateError::ProvingFailed), "a part as the whole");
-    }
-    // A changed byte inside a signature the second segment holds (B's receipt signature): the segment does not prove.
-    let mut changed = bundle.clone();
-    let at = (plan.segments[1].from.p + 1000) as usize;
-    changed[at] ^= 1;
-    let bad = EconomicSegment { bundle: &changed, plan: &plan, index: 1 };
-    assert_eq!(work(&[], EconomicWork::Segment(&bad)).err(), Some(AggregateError::ProvingFailed), "a changed signature byte");
 }
 
 /// Research build: successor evidence read in a chain of segments (`guests/succ_seg.py`, statement mark 7). Each
@@ -2572,7 +2503,7 @@ fn successor_segments_bind_to_the_run_before_them_and_to_nothing_else() {
     };
     let seg_of = |index: usize, credit: bool, child: Option<usize>| EconomicSuccessorSegment { evidence, plan: &plan, index, key, signed, credit, child };
     let seg = |index: usize, child: Option<usize>| seg_of(index, false, child);
-    let none = EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, acceptance: None, successor_run: None, given: None };
+    let none = EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, successor_run: None, given: None };
     let here = Some((evidence.to_vec(), key, signed));
     let over = |child: usize| EconomicFacts { successor_run: Some(SuccessorRun { child, cuts: vec![] }), ..none.clone() };
     let last_over = |child: usize, cuts: &[u64]| EconomicFacts {
@@ -2739,167 +2670,397 @@ fn successor_segments_bind_to_the_run_before_them_and_to_nothing_else() {
         }))
     });
     refused("a successor fact from neither a run nor a segment", work(std::slice::from_ref(&r2), EconomicWork::Facts(&over(0))));
-    // A facts node takes a run as nothing else: not as a child's list, not as a source, not as a bundle's fact.
+    // A facts node takes a run as nothing else: not as a child's list, not as a source.
     refused("the whole run as a facts child", work(std::slice::from_ref(&r2), EconomicWork::Facts(&EconomicFacts { kids: vec![(0, vec![fact])], ..none.clone() })));
     refused("the whole run as a credit's source", work(std::slice::from_ref(&r2), EconomicWork::Facts(&EconomicFacts { source: Some(0), ..none.clone() })));
-    refused("the whole successor run as the acceptance bundle's", work(std::slice::from_ref(&r2), EconomicWork::Facts(&EconomicFacts { acceptance: Some(0), ..none.clone() })));
-
-    // ---- a bundle's run and a successor's ----
-    let credit = vault_step::econ::vector_fields(ECONOMIC_CREDIT_VECTOR).expect("the credit vector");
-    let n = (0..20)
-        .find(|i| credit.get(format!("obj{i}_ns").as_str()) == Some(&&b"DSM/peer-transfer-acceptance/v1"[..]))
-        .expect("the bundle");
-    let bundle = credit[format!("obj{n}_bytes").as_str()].to_vec();
-    let signers = vault_step::econ_program::credit_vector_signers(&credit).expect("the credit's signers");
-    let b_plan = vault_step::bundle_seg_program::Plan::new(&bundle, &signers, &[bundle.len() as u64 / 2]).expect("the reference accepts");
-    let b_seg = |index| EconomicSegment { bundle: &bundle, plan: &b_plan, index };
-    let b0 = work(&[], EconomicWork::Segment(&b_seg(0))).expect("the bundle's segment 0");
-    let b1 = work(&[], EconomicWork::Segment(&b_seg(1))).expect("the bundle's segment 1");
-    let b_whole = work(&[b0.clone(), b1.clone()], EconomicWork::Join(&EconomicJoin { first: 0, second: 1 })).expect("the bundle's run");
-    assert_eq!((st(&b_whole).kind, st(&b_whole).device), (EconomicKind::Bundle, flags(1, 1)));
-    assert_eq!((st(&r2).kind, st(&r2).device), (EconomicKind::Successor, flags(1, 1)));
-    // The whole bundle run where the whole successor run is taken, and the other way: each is a run from the first
-    // byte to the last whose end the node would state as the fact, and differs from what is taken only in its mark.
-    refused("the whole bundle run as the successor's", work(std::slice::from_ref(&b_whole), EconomicWork::Facts(&over(0))));
-    refused("the whole successor run as the bundle's", work(std::slice::from_ref(&r2), EconomicWork::Facts(&EconomicFacts { acceptance: Some(0), ..none.clone() })));
-    // The honest ones, for the pair: each node takes its own kind.
-    work(std::slice::from_ref(&b_whole), EconomicWork::Facts(&EconomicFacts { acceptance: Some(0), ..none.clone() })).expect("the bundle's fact");
-    // Both in one facts node, each where the other is taken.
-    refused(
-        "a bundle run and a successor run, each in the other's place",
-        work(&[b_whole.clone(), r2.clone()], EconomicWork::Facts(&EconomicFacts { acceptance: Some(1), successor_run: Some(SuccessorRun { child: 0, cuts: vec![] }), ..none.clone() })),
-    );
-    let both = work(&[b_whole.clone(), r2.clone()], EconomicWork::Facts(&EconomicFacts { acceptance: Some(0), successor_run: Some(SuccessorRun { child: 1, cuts: vec![] }), ..none.clone() }))
-        .expect("a bundle run and a successor run, each in its own place");
-    assert_eq!(st(&both).network, vault_step::facts::list(&[b_plan.fact.digest(), fact]), "the bundle's fact, then the successor's");
-    // A bundle's unfinished run as the run before a successor segment, and before the last segment in a facts node.
-    refused("segment 1 over a bundle's run", work(std::slice::from_ref(&b0), EconomicWork::SuccessorSegment(&seg(1, Some(0)))));
-    refused("the last segment over a bundle's run", work(std::slice::from_ref(&b0), EconomicWork::Facts(&last_over(0, &cuts))));
-    // The bundle's join takes no successor run, on either side or both.
-    refused("a join of two successor runs", work(&[r0.clone(), r1.clone()], EconomicWork::Join(&EconomicJoin { first: 0, second: 1 })));
-    refused("a join of a successor run and a bundle run", work(&[r0.clone(), b1.clone()], EconomicWork::Join(&EconomicJoin { first: 0, second: 1 })));
-    refused("a join of a bundle run and a successor run", work(&[b0.clone(), r1.clone()], EconomicWork::Join(&EconomicJoin { first: 0, second: 1 })));
 }
 
-/// The key-sync node takes each of Core's ESTABLISH steps (A's, then B's, each its relationship's first, under its
-/// AK) into the keys once and states the reference's sync fact; then a later step, signed by the first step's EK and
-/// naming it as its prior, opened in the keys. What the reference refuses the node does not prove.
+// ── The narrowed credit, end to end ──────────────────────────────────────────
+//
+// Research build: the carry checks no acceptance bundle. A credit is proven by its step, its merge, one facts node
+// (the register's authority where it is owed, the payee's own successor evidence, the payer's discharged carry as
+// the source) and the discharge. Each attack below is refused by a named check of the programs, through the node
+// that proves and verifies every proof.
+
+const REPEATED_VECTOR: &[u8] =
+    include_bytes!("../../../../../dsm_client/deterministic_state_machine/dsm/tests/vectors/economic_credit_repeated.bin");
+
+type ENode = (EconomicClaims, AggregateProof);
+type EMade = Result<(EconomicClaims, AggregateProof, isa::Stats), AggregateError>;
+
+/// The node's proof made and verified.
+fn e_made(what: &str, out: EMade) -> ENode {
+    let (claims, proof, stats) = out.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+    assert!(proof.verify_economic(&claims), "{what} verifies");
+    eprintln!("NARROW {what}: cycles={}", stats.cycles);
+    (claims, proof)
+}
+
+/// The node refuses: its program's run fails a check, so no proof is made.
+fn e_refused(what: &str, out: EMade) {
+    assert_eq!(out.err(), Some(AggregateError::ProvingFailed), "{what}");
+    eprintln!("NARROW refused: {what}");
+}
+
+/// The node refuses once `forge` edits the hints an honest prover gives.
+fn e_forged(what: &str, forge: impl FnOnce(&mut Hints) + 'static, run: impl FnOnce() -> EMade) {
+    FORGE.with(|f| *f.borrow_mut() = Some(Box::new(forge)));
+    e_refused(what, run());
+}
+
+fn e_work(kids: &[ENode], w: EconomicWork<'_>) -> EMade {
+    aggregate_economic_work::<StableProver>(kids, 1, w)
+}
+
+fn e_step(kids: &[ENode], step: &EconomicStep<'_>) -> EMade {
+    aggregate_economic::<StableProver>(kids, vec![], vec![], None, OutputClaims::All, 1, &[], Some(step))
+}
+
+fn e_facts(kids: Vec<(usize, Vec<[u8; 32]>)>) -> EconomicFacts {
+    EconomicFacts { kids, authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, successor_run: None, given: None }
+}
+
+fn e_entry(n: &ENode) -> vault_step::history::Entry {
+    let s = n.0.economic.expect("a carry");
+    vault_step::history::Entry { network: s.network, genesis: s.genesis, device: s.device, position: s.position, claim: s.claim, root: s.root }
+}
+
+/// A register's faucet claim at 1 proven to its carry K_1, owing nothing.
+fn e_faucet(first: &vault_step::econ::StepInputs<'_>, release: &[u8]) -> ENode {
+    let faucet = vault_step::econ::faucet_step(first, release).expect("Core's faucet claim");
+    let step = EconomicStep { step: EconomicStepKind::Faucet(faucet.clone()), position_prev: 0, root_prev: first.root_prev };
+    let s1 = e_made("faucet step", e_step(&[], &step));
+    let owed = vault_step::econ_final_program::Owed::of_faucet(&faucet);
+    let history = vault_step::history::Fixed::default().siblings(1);
+    let carry = e_made("faucet merge", e_work(&[s1], EconomicWork::Merge(&EconomicMerge { claim: first.claim.to_vec(), owed, history })));
+    let o = &faucet.owed[3];
+    let fa = vault_step::econ_final_program::authority_fact_of(first.authority).expect("Core's authority");
+    let succ = vault_step::econ_final_program::faucet_successor_fact_unchecked(first.successor, &o.key, &o.message);
+    let rel = vault_step::econ_final_program::release_fact_unchecked(release);
+    let la = e_made("authority leaf", e_work(&[], EconomicWork::Facts(&EconomicFacts { authority: Some(first.authority.to_vec()), ..e_facts(vec![]) })));
+    let ls = e_made("faucet successor leaf", e_work(&[], EconomicWork::Facts(&EconomicFacts { faucet_successor: Some((first.successor.to_vec(), o.key, o.message)), ..e_facts(vec![]) })));
+    let lr = e_made("release leaf", e_work(&[], EconomicWork::Facts(&EconomicFacts { release: Some(release.to_vec()), ..e_facts(vec![]) })));
+    let n2 = e_made("facts 1-2", e_work(&[la, ls], EconomicWork::Facts(&e_facts(vec![(0, vec![fa]), (1, vec![succ])]))));
+    let all = e_made("facts 1-3", e_work(&[n2, lr], EconomicWork::Facts(&e_facts(vec![(0, vec![fa, succ]), (1, vec![rel])]))));
+    let k = e_made("faucet discharge", e_work(&[carry, all], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })));
+    assert_eq!(k.0.economic.expect("K_1").owed, [0; 32], "K_1 owes nothing");
+    k
+}
+
+/// A debit's proofs from its parent carry: the step, the merge (a carry owing the successor's fact), the successor
+/// leaf and the discharge (the carry owing nothing). The authority is inherited from the parent.
+struct EDebit {
+    step: ENode,
+    merge: ENode,
+    leaf: ENode,
+    k: ENode,
+}
+
+fn e_debit(i: &vault_step::econ::StepInputs<'_>, parent: &ENode, history: &[[u8; 32]]) -> EDebit {
+    let d = vault_step::econ::debit_step(i).expect("Core's debit");
+    let es = EconomicStep { step: EconomicStepKind::Debit(d.clone()), position_prev: i.position_prev, root_prev: i.root_prev };
+    let step = e_made("debit step", e_step(std::slice::from_ref(parent), &es));
+    let owed = vault_step::econ_final_program::Owed::of(&d);
+    let merge = e_made("debit merge", e_work(std::slice::from_ref(&step), EconomicWork::Merge(&EconomicMerge { claim: i.claim.to_vec(), owed, history: history.to_vec() })));
+    let s2 = &d.owed[3];
+    let leaf = e_made("debit successor leaf", e_work(&[], EconomicWork::Facts(&EconomicFacts { successor: Some((i.successor.to_vec(), s2.key, s2.message)), ..e_facts(vec![]) })));
+    let k = e_made("debit discharge", e_work(&[merge.clone(), leaf.clone()], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })));
+    assert_eq!(k.0.economic.expect("the carry").owed, [0; 32], "the debit's carry owes nothing");
+    EDebit { step, merge, leaf, k }
+}
+
+/// The node of a depth-`depth` subtree of Core's economic SMT holding `leaves`, nothing else present.
+fn e_subtree(depth: usize, leaves: &[([u8; 32], [u8; 32])]) -> [u8; 32] {
+    use vault_step::reference::{HEIGHT, default_node, econ_node, get_bit};
+    match leaves {
+        [] => default_node(HEIGHT - depth),
+        [(_, node)] if depth == HEIGHT => *node,
+        _ => {
+            let (l, r): (Vec<_>, Vec<_>) = leaves.iter().partition(|(k, _)| get_bit(k, depth) == 0);
+            econ_node(&e_subtree(depth + 1, &l), &e_subtree(depth + 1, &r))
+        }
+    }
+}
+
+/// The 256 siblings of `key`, deepest first, in the tree holding `leaves`.
+fn e_siblings(key: &[u8; 32], leaves: &[([u8; 32], [u8; 32])]) -> Vec<[u8; 32]> {
+    use vault_step::reference::{HEIGHT, get_bit};
+    let mut path = vec![[0u8; 32]; HEIGHT];
+    for depth in 0..HEIGHT {
+        let side: Vec<_> = leaves
+            .iter()
+            .filter(|(k, _)| (0..depth).all(|d| get_bit(k, d) == get_bit(key, d)) && get_bit(k, depth) != get_bit(key, depth))
+            .copied()
+            .collect();
+        path[HEIGHT - 1 - depth] = e_subtree(depth + 1, &side);
+    }
+    path
+}
+
+/// Research build: Core's first payment (A pays B 10) proven end to end with no acceptance bundle: A's faucet claim
+/// and debit to their carries K_1 and K_2, then B's credit at 1 (step, merge, B's authority leaf, one facts node over
+/// B's own successor evidence and A's K_2 as the source, discharge) to a carry owing nothing. Then each attack on
+/// the credit, each refused by the check named:
+///
+/// - a credit of a debit to another device (the recipient other than the payee): the credit program puts the
+///   register's own device and genesis in the payer's terms it recomputes (`es_credit`), so it cannot state terms of
+///   a debit to another device;
+/// - a credit of another amount than the payer debited: `es_credit` (the terms' amount and the balance's delta are
+///   the one value); and the merge told another amount: the credit statement no longer opens (`ef_carry`);
+/// - the same payer debit credited again at B's position 2: `es_credit`'s write set takes the consumed-source leaf
+///   in from absent, and it is present since position 1 (Core's consumed-source rule, provenance.rs 1345-1393);
+/// - a source that is A's carry still owing its successor's fact, A's step, or a facts proof: `fx_source_fact` takes
+///   only a carry (mark 3) owing nothing;
+/// - a forged payer terms digest in the merge: the credit statement no longer opens (`ef_carry`); and a facts node
+///   with another discharged carry (A's K_1) as the source: the discharge's exact-list check (`ef_discharge`);
+/// - a payer debit without the payer's successor signature: A's successor leaf over a changed signature byte does
+///   not prove (the leaf verifies S2 in the evidence's bytes), and A's carry discharged without that leaf's fact is
+///   refused, so no carry of A's debit owing nothing exists to be the source;
+/// - a debit merge told the policy byte 1 for a transfer without the tail: its statement no longer opens.
 #[test]
-fn the_key_sync_node_takes_each_step_in_once() {
-    use vault_step::econ_program::SyncInputs;
+fn the_narrowed_credit_proves_end_to_end_and_refuses_each_attack() {
+    use vault_step::econ::{CreditLeaf, CreditWitness};
+    use vault_step::econ_program::{REPEATED_PAYMENTS, Side, credit_sign_digest, vector_credit, vector_debit, vector_faucet};
     StableProver::init();
-    let f = vault_step::econ::vector_fields(ECONOMIC_CREDIT_VECTOR).expect("the credit vector");
-    let a = vault_step::econ_program::credit_vector_payer(&f).expect("A's debit at 2");
-    let payer = vault_step::econ::debit_step_unsigned(&a).expect("A's debit");
-    let c = vault_step::econ_program::credit_vector_inputs(&f, &payer).expect("B's credit at 1");
-    let (pd, dv) = (c.witness.source.peer_devid, c.device);
-    let syncs = vault_step::econ_program::credit_vector_syncs(&f, &pd, &c.keys.ak_a, &dv, &c.keys.ak_b).expect("the steps");
-    assert_eq!(syncs.len(), 2);
-    let prove = |what: &str, s: &SyncInputs| {
-        let t = std::time::Instant::now();
-        let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Sync(s));
-        let ms = t.elapsed().as_millis();
-        out.map(|(claims, proof, stats)| {
-            let t = std::time::Instant::now();
-            assert!(proof.verify_economic(&claims), "{what} verifies");
-            eprintln!(
-                "KEY-SYNC {what}: cycles={} prove_ms={ms} verify_ms={:.1} proof={} B",
-                stats.cycles,
-                t.elapsed().as_secs_f64() * 1e3,
-                proof.to_bytes().len()
-            );
-            claims
-        })
+    let t = std::time::Instant::now();
+    let f = vault_step::econ::vector_fields(REPEATED_VECTOR).expect("the repeated vector");
+    let pay = REPEATED_PAYMENTS[0];
+    assert_eq!((pay.payer, pay.debit_at, pay.credit_at), (Side::A, 2, 1));
+
+    // ---- A: K_1 (the faucet claim) and K_2 (the debit to B) ----
+    let (first, release) = vector_faucet(&f, Side::A).expect("A's faucet claim");
+    let a1 = e_faucet(&first, release);
+    let mut hist = vault_step::history::Fixed::default();
+    hist.append(&e_entry(&a1));
+    let ai = vector_debit(&f, Side::A, 2).expect("A's debit inputs");
+    let a2 = e_debit(&ai, &a1, &hist.siblings(2));
+    let a_debit = vault_step::econ::debit_step(&ai).expect("A's debit");
+    assert!(a_debit.successor.authority_policy.is_none(), "A's transfer carries no authority policy");
+
+    // ---- B: the credit at 1, from the activation root ----
+    let c = vector_credit(&f, &pay, &a_debit).expect("B's credit inputs");
+    let b_claim = f["b_claim_1"];
+    let es = EconomicStep { step: EconomicStepKind::Credit(c.clone()), position_prev: 0, root_prev: c.root_prev };
+    let b_step = e_made("B credit step", e_step(&[], &es));
+    let owed = vault_step::econ_final_program::Owed::of_credit(&c).expect("the credit's owed values");
+    let merge = EconomicMerge { claim: b_claim.to_vec(), owed: owed.clone(), history: vault_step::history::Fixed::default().siblings(1) };
+    let b_merge = e_made("B credit merge", e_work(std::slice::from_ref(&b_step), EconomicWork::Merge(&merge)));
+    let object = |ns: &str, addr: &[u8; 32]| vault_step::econ_program::credit_vector_object(&f, ns, addr).expect("an object Core read").to_vec();
+    let b_auth = object("DSM/economic-authority-evidence/v1", &c.manifest.authority_addr);
+    let b_succ = object("DSM/economic-dsm-successor-evidence/v1", &c.manifest.successor_addr);
+    let fa_b = vault_step::econ_final_program::authority_fact_of(&b_auth).expect("B's authority");
+    let b_leaf = e_made("B authority leaf", e_work(&[], EconomicWork::Facts(&EconomicFacts { authority: Some(b_auth.clone()), ..e_facts(vec![]) })));
+    let succ = || Some((b_succ.clone(), c.authority.key, credit_sign_digest(&c)));
+    let facts_with = |source: &ENode| {
+        e_work(&[b_leaf.clone(), source.clone()], EconomicWork::Facts(&EconomicFacts { credit_successor: succ(), source: Some(1), ..e_facts(vec![(0, vec![fa_b])]) }))
     };
-    let refused = |what: &str, s: &SyncInputs| {
-        assert!(s.fact().is_err(), "{what}: the reference takes it in");
-        assert_eq!(
-            aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Sync(s)).err(),
-            Some(AggregateError::ProvingFailed),
-            "{what}: the node proves it"
-        );
-    };
-    for (i, s) in syncs.iter().enumerate() {
-        let claims = match prove(&format!("ESTABLISH step {i}"), s) {
-            Ok(x) => x,
-            Err(e) => panic!("ESTABLISH step {i}: {e:?}"),
-        };
-        let st = claims.economic.expect("a statement");
-        let fact = s.fact().expect("the reference takes it in");
-        assert_eq!((st.kind, st.network), (EconomicKind::Facts, vault_step::facts::list(&[fact])));
-        // The fact is the credit's: the sync the credit step owes for this step.
-        assert_eq!(c.keys.syncs[i].addr, vault_step::ek::step_addr(&s.bytes));
-        let other_ak = if s.signer == pd { c.keys.ak_b } else { c.keys.ak_a };
-        refused("under the other AK", &SyncInputs { ak: other_ak, ..s.clone() });
-        let mut changed = s.clone();
-        changed.bytes[2000] ^= 1;
-        refused("a changed certificate byte", &changed);
-        let mut last = s.clone();
-        let n = last.bytes.len();
-        last.bytes[n - 1] ^= 1;
-        refused("a changed h_n byte", &last);
-        refused("the siblings of another count", &SyncInputs { append: syncs[1 - i].append.clone(), ..s.clone() });
-        refused("other keys before", &SyncInputs { e: syncs[1 - i].e, count: syncs[1 - i].count, ..s.clone() });
-        // An opening for a first step: the reference refuses the input; the node reads no opening for a step that
-        // names no prior (it checks it under the AK), so the one statement it can reach is this step's own fact
-        // above, never the one asked for here.
-        refused(
-            "an opening for a first step",
-            &SyncInputs { opened: Some((0, s.ak, syncs[1].append.clone())), ..s.clone() },
-        );
+    let b_facts = e_made("B facts (authority, credit successor, A's K_2 as the source)", facts_with(&a2.k));
+    assert_eq!(
+        b_facts.0.economic.expect("a list").network,
+        b_merge.0.economic.expect("the carry").owed,
+        "the facts proven are the list B's carry owes"
+    );
+    let discharge = |facts: &ENode| e_work(&[b_merge.clone(), facts.clone()], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 }));
+    let b1 = e_made("B discharge", discharge(&b_facts));
+    let s = b1.0.economic.expect("B's K_1");
+    assert_eq!((s.kind, s.position, s.root, s.owed, s.keys), (EconomicKind::Carry, 1, c.witness.root, [0; 32], [0; 32]), "B's K_1");
+    eprintln!("NARROW the credit end to end in {:.1} s", t.elapsed().as_secs_f64());
+
+    // ---- the recipient other than the payee ----
+    let mut to_other = a_debit.clone();
+    to_other.successor.to_device[0] ^= 1;
+    match vector_credit(&f, &pay, &to_other) {
+        Err(why) => eprintln!("NARROW the reference refuses a credit of a debit to another device: {why:?}"),
+        Ok(other) => {
+            let es = EconomicStep { step: EconomicStepKind::Credit(other.clone()), position_prev: 0, root_prev: other.root_prev };
+            e_refused("es_credit: a credit of a debit to another device (the terms name the register's own device)", e_step(&[], &es));
+        }
     }
 
-    // A later step on a relationship of test keys: its first step under a test AK, then a step signed by the first
-    // step's EK naming it as its prior.
-    use dsm_sphincs::{SphincsVariant, generate_keypair_from_seed, sphincs_sign};
-    let key = |seed: u8| generate_keypair_from_seed(SphincsVariant::SPX256f, &[seed; 32]).expect("a test key pair");
-    let pk = |k: &dsm_sphincs::SphincsKeyPair| -> [u8; vault_step::spx::PK_BYTES] { k.public_key.clone().try_into().expect("64 bytes") };
-    let (ak, ek1, ek2) = (key(41), key(42), key(43));
-    let (signer, counterparty) = ([0x31; 32], [0x07; 32]);
-    let rel = vault_step::ek::relationship(&signer, &counterparty);
-    let (h1, h2) = ([0x51; 32], [0x52; 32]);
-    let cert1 = sphincs_sign(&ak.secret_key, &vault_step::ek::cert_hash(&pk(&ek1), &h1)).expect("a signature");
-    let first = vault_step::acceptance::step_bytes(&pk(&ek1), &cert1, &h1, None);
-    let a1 = vault_step::ek::step_addr(&first);
-    let cert2 = sphincs_sign(&ek1.secret_key, &vault_step::ek::cert_hash(&pk(&ek2), &h2)).expect("a signature");
-    let later = vault_step::acceptance::step_bytes(&pk(&ek2), &cert2, &h2, Some(&a1));
-    let mut tree = vault_step::ek::KeyTree::default();
-    let s1 = SyncInputs {
-        bytes: first,
-        signer,
-        ak: pk(&ak),
-        counterparty,
-        e: tree.commitment(),
-        count: 0,
-        opened: None,
-        append: tree.siblings(0),
+    // ---- an amount the payer did not debit ----
+    let mut more = c.clone();
+    more.amount += 1;
+    let es = EconomicStep { step: EconomicStepKind::Credit(more.clone()), position_prev: 0, root_prev: more.root_prev };
+    e_refused("es_credit: a credit of 11 where the payer debited 10", e_step(&[], &es));
+    let bs = b_step.clone();
+    let m = EconomicMerge { claim: merge.claim.clone(), owed: merge.owed.clone(), history: merge.history.clone() };
+    e_forged(
+        "ef_carry: the merge told another amount (the credit statement does not open)",
+        |h: &mut Hints| h.entry_mut("ef_amount", 0)[0] += F128::from(1u128),
+        move || e_work(std::slice::from_ref(&bs), EconomicWork::Merge(&m)),
+    );
+
+    // ---- the same payer debit credited twice: again at B's position 2, from B's K_1 ----
+    // B's credit made over again at position 2 from B's root at 1, the witness in Core's form and the manifest naming
+    // it, of the source at the payer's position `q`. Of A's debit at 2, consumed at B's position 1, it is refused; of
+    // a source not consumed (a debit at 3), the same shape proves: the consumed-source check is what refuses.
+    let at_two = |q: u64| {
+        let (g, d) = (c.genesis, c.device);
+        let commit = vault_step::econ_final_program::native_policy_commit();
+        let u1 = vault_step::econ::peer_debit_source_id(&c.witness.source);
+        let k1 = vault_step::econ::consumed_source_key(&g, &d, &u1);
+        let kb = vault_step::econ::balance_key(&g, &d, &commit);
+        let oid = c.witness.operation_id;
+        let leaves = vec![(k1, vault_step::econ::consumed_leaf(&k1, &u1, &oid)), (kb, vault_step::econ::balance_leaf(&kb, &commit, c.amount))];
+        assert_eq!(e_subtree(0, &leaves), c.witness.root, "B's leaves after position 1");
+        let mut source = c.witness.source.clone();
+        source.peer_position = q;
+        let u = vault_step::econ::peer_debit_source_id(&source);
+        let kc = vault_step::econ::consumed_source_key(&g, &d, &u);
+        let consumed = (kc, vault_step::econ::consumed_leaf(&kc, &u, &oid));
+        let balance = (kb, vault_step::econ::balance_leaf(&kb, &commit, 2 * c.amount));
+        let cfirst = kc < kb;
+        let (one, two) = if cfirst { (consumed, balance) } else { (balance, consumed) };
+        let s1 = e_siblings(&one.0, &leaves);
+        let mid: Vec<_> = leaves.iter().filter(|(k, _)| *k != one.0).copied().chain([one]).collect();
+        let s2 = e_siblings(&two.0, &mid);
+        let post: Vec<_> = mid.iter().filter(|(k, _)| *k != two.0).copied().chain([two]).collect();
+        let cl = CreditLeaf::Consumed { source_id: u, consumer: oid };
+        let bl = CreditLeaf::Balance { policy_commit: commit, before: c.amount, after: 2 * c.amount };
+        source.credit_mutation_index = if cfirst { 1 } else { 0 };
+        let w = CreditWitness {
+            root_prev: c.witness.root,
+            root: e_subtree(0, &post),
+            operation_id: oid,
+            operation_digest: c.witness.operation_digest,
+            mutations: if cfirst { [(cl, s1), (bl, s2)] } else { [(bl, s1), (cl, s2)] },
+            source,
+            addr: [0; 32],
+        };
+        let w = vault_step::econ::credit_witness(&vault_step::econ::credit_witness_bytes(&w)).expect("the witness decodes");
+        let reference = vault_step::econ::credit_write_set(&w, &g, &d, &commit, c.amount).is_ok();
+        let (claim, _) = vault_step::econ::claim(b_claim).expect("B's claim");
+        let mut mb = vault_step::econ_program::credit_vector_object(&f, "DSM/economic-admission-manifest/v1", &claim.manifest_addr).expect("B's manifest").to_vec();
+        mb[36..68].copy_from_slice(&w.addr);
+        let (manifest, _) = vault_step::econ::faucet_manifest(&mb).expect("the manifest naming the witness");
+        assert_eq!(manifest.witness_addr, w.addr);
+        let mut again = c.clone();
+        again.position_prev = 1;
+        again.root_prev = c.witness.root;
+        again.witness = w;
+        again.manifest = manifest;
+        again.payer_position_prev = q - 1;
+        let es = EconomicStep { step: EconomicStepKind::Credit(again.clone()), position_prev: 1, root_prev: again.root_prev };
+        (reference, e_step(std::slice::from_ref(&b1), &es))
     };
-    if let Err(e) = prove("a first step of test keys", &s1) {
-        panic!("a first step of test keys: {e:?}");
-    }
-    tree.append(&signer, &rel, &a1, &pk(&ek1));
-    assert_eq!(s1.fact().expect("taken in"), vault_step::credit_facts::ek_sync_fact(&signer, &pk(&ak), &counterparty, &a1, &s1.e, &tree.commitment()));
-    let (index, held) = tree.find(&signer, &rel, &a1).expect("held");
-    let s2 = SyncInputs {
-        bytes: later.clone(),
-        signer,
-        ak: pk(&ak),
-        counterparty,
-        e: tree.commitment(),
-        count: tree.count(),
-        opened: Some((index, held, tree.siblings(index))),
-        append: tree.siblings(tree.count()),
-    };
-    let claims = match prove("a later step, its predecessor opened", &s2) {
-        Ok(x) => x,
-        Err(e) => panic!("a later step: {e:?}"),
-    };
-    let st = claims.economic.expect("a statement");
-    assert_eq!(st.network, vault_step::facts::list(&[s2.fact().expect("taken in")]));
-    refused("a later step with no opening", &SyncInputs { opened: None, ..s2.clone() });
-    refused("a later step opened at another key", &SyncInputs { opened: Some((index, pk(&ak), tree.siblings(index))), ..s2.clone() });
-    refused("a later step under another relationship", &SyncInputs { counterparty: [0x08; 32], ..s2.clone() });
-    let elsewhere = vault_step::acceptance::step_bytes(&pk(&ek2), &cert2, &h2, Some(&[9; 32]));
-    refused("a later step naming a prior the keys do not hold", &SyncInputs { bytes: elsewhere, ..s2.clone() });
+    let (reference, out) = at_two(2);
+    assert!(!reference, "the reference takes in a source already consumed");
+    e_refused("es_credit: A's debit credited again at B's position 2 (the consumed-source leaf is not absent before)", out);
+    let (reference, out) = at_two(3);
+    assert!(reference, "the reference takes in a source not consumed");
+    e_made("control: the same shape at B's position 2 of a source not consumed", out);
+
+    // ---- a source that is not a carry owing nothing ----
+    e_refused("fx_source_fact: A's carry still owing its successor's fact as the source", facts_with(&a2.merge));
+    e_refused("fx_source_fact: A's step as the source", facts_with(&a2.step));
+    e_refused("fx_source_fact: a facts proof as the source", facts_with(&a2.leaf));
+
+    // ---- a forged payer terms digest ----
+    let bs = b_step.clone();
+    let m = EconomicMerge { claim: merge.claim.clone(), owed: merge.owed.clone(), history: merge.history.clone() };
+    e_forged(
+        "ef_carry: the merge told other payer terms (the credit statement does not open)",
+        |h: &mut Hints| h.entry_mut("ef_credit_owed", 0)[0] += F128::from(1u128),
+        move || e_work(std::slice::from_ref(&bs), EconomicWork::Merge(&m)),
+    );
+    let other = e_made("B facts with A's K_1 as the source", facts_with(&a1));
+    assert_ne!(other.0.economic.expect("a list").network, b_merge.0.economic.expect("the carry").owed);
+    e_refused("ef_discharge: the facts of another payer carry (A's K_1: other terms, another position)", discharge(&other));
+
+    // ---- a payer debit without the payer's successor signature ----
+    let d3 = &a_debit.owed[3];
+    let mut bad = ai.successor.to_vec();
+    bad[vault_step::econ_final_program::SUCCESSOR_SIG_AT + 100] ^= 1;
+    e_refused(
+        "the successor leaf: S2 does not verify over A's evidence with a changed signature byte",
+        e_work(&[], EconomicWork::Facts(&EconomicFacts { successor: Some((bad, d3.key, d3.message)), ..e_facts(vec![]) })),
+    );
+    e_refused(
+        "ef_discharge: A's carry discharged with a facts proof not holding its successor's fact",
+        e_work(&[a2.merge.clone(), b_leaf.clone()], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })),
+    );
+
+    // ---- the policy byte told 1 for a transfer without the tail ----
+    let owed_a = vault_step::econ_final_program::Owed::of(&a_debit);
+    let sa = a2.step.clone();
+    let ha = hist.siblings(2);
+    let claim_a = ai.claim.to_vec();
+    e_forged(
+        "ef_carry: a debit merge told the policy byte 1 for a transfer without the tail",
+        |h: &mut Hints| h.entry_mut("ef_policy", 0)[0] = F128::from(1u128),
+        move || e_work(std::slice::from_ref(&sa), EconomicWork::Merge(&EconomicMerge { claim: claim_a, owed: owed_a, history: ha })),
+    );
+    eprintln!("NARROW all in {:.1} s", t.elapsed().as_secs_f64());
 }
 
+/// Research build: the no-policy check. Core refuses a credit of a transfer carrying an authority policy
+/// (`provenance.rs` 956-972). Core's register with an `OnlineChecked` transfer at 2 is proven to its carry K_2: the
+/// debit's statement, which K_2 holds as its terms, ends in the policy byte 1 (`es_debit`), and the merge cannot be
+/// told 0 (`ef_carry` opens the step's statement with that byte). Every credit recomputes the payer's terms with the
+/// byte 0 (`es_credit`), so the source fact any credit of this transfer owes is not the one K_2 gives, and no
+/// discharge takes it. The reference refuses such a credit as Core does.
+#[test]
+fn a_credit_of_a_transfer_carrying_an_authority_policy_is_refused() {
+    StableProver::init();
+    let f = vault_step::econ::vector_fields(ONLINE_CHECKED_VECTOR).expect("the vector");
+    let d = |name: &str| -> [u8; 32] { f[name].try_into().expect("32 bytes") };
+    let at2 = vault_step::econ::StepInputs {
+        network: f["network"],
+        storage_set_id: d("storage_set_id"),
+        genesis: d("genesis"),
+        device: d("device"),
+        position_prev: u64::from_be_bytes(f["position_prev"].try_into().expect("8 bytes")),
+        root_prev: d("root_prev"),
+        claim: f["claim"],
+        manifest: f["manifest"],
+        witness: f["witness"],
+        successor: f["successor"],
+        authority: f["authority"],
+    };
+    assert_eq!(at2.position_prev, 1);
+    let first = vault_step::econ::StepInputs {
+        position_prev: 0,
+        root_prev: vault_step::econ::empty_root(),
+        claim: f["first_claim"],
+        manifest: f["first_manifest"],
+        witness: f["first_witness"],
+        successor: f["first_successor"],
+        ..at2
+    };
+    let k1 = e_faucet(&first, f["first_release"]);
+    let mut hist = vault_step::history::Fixed::default();
+    hist.append(&e_entry(&k1));
+    let debit = vault_step::econ::debit_step(&at2).expect("Core's OnlineChecked transfer");
+    assert!(debit.successor.authority_policy.is_some(), "the transfer carries the policy");
+    let k2 = e_debit(&at2, &k1, &hist.siblings(2));
+    let s2 = k2.k.0.economic.expect("K_2");
+    let with_policy = vault_step::econ_program::debit_statement(&debit, 1, &at2.root_prev);
+    let owed_by_a_credit = vault_step::econ_program::credit_terms(&debit, 1, &at2.root_prev);
+    assert_eq!(s2.anchors, with_policy, "K_2's terms: the debit's statement with the policy byte 1");
+    assert_ne!(with_policy, owed_by_a_credit, "the terms any credit recomputes differ");
+    // The merge told the byte 0.
+    let owed = vault_step::econ_final_program::Owed::of(&debit);
+    assert!(owed.policy);
+    let step = k2.step.clone();
+    let history = hist.siblings(2);
+    let claim = at2.claim.to_vec();
+    e_forged(
+        "ef_carry: the debit merge of an OnlineChecked transfer told the policy byte 0",
+        |h: &mut Hints| h.entry_mut("ef_policy", 0)[0] = F128::from(0u128),
+        move || e_work(std::slice::from_ref(&step), EconomicWork::Merge(&EconomicMerge { claim, owed, history })),
+    );
+    // K_2 as a source: the fact it gives is the policy terms', never the one a credit owes.
+    let src = e_made("K_2 as a source", e_work(std::slice::from_ref(&k2.k), EconomicWork::Facts(&EconomicFacts { source: Some(0), ..e_facts(vec![]) })));
+    let gives = vault_step::credit_facts::source(&s2.network, &s2.genesis, &s2.device, 2, &with_policy);
+    let owes = vault_step::credit_facts::source(&s2.network, &s2.genesis, &s2.device, 2, &owed_by_a_credit);
+    assert_eq!(src.0.economic.expect("a list").network, vault_step::facts::list(&[gives]));
+    assert_ne!(gives, owes, "the source fact a credit owes is not the one K_2 gives");
+    // The reference: a credit of this transfer is refused, as Core refuses it.
+    let cf = vault_step::econ::vector_fields(REPEATED_VECTOR).expect("the repeated vector");
+    let ai = vault_step::econ_program::vector_debit(&cf, vault_step::econ_program::Side::A, 2).expect("A's debit");
+    let a_debit = vault_step::econ::debit_step(&ai).expect("A's debit");
+    let mut c = vault_step::econ_program::vector_credit(&cf, &vault_step::econ_program::REPEATED_PAYMENTS[0], &a_debit).expect("B's credit");
+    assert!(vault_step::econ_final_program::Owed::of_credit(&c).is_ok());
+    c.payer = &debit;
+    assert!(vault_step::econ_final_program::Owed::of_credit(&c).is_err(), "the reference takes a credit of a policy transfer");
+}

@@ -175,7 +175,6 @@ fn leaf_of() -> EconomicFacts {
         faucet_successor: None,
         release: None,
         source: None,
-        acceptance: None,
         successor_run: None,
         given: None,
     }
@@ -1178,7 +1177,7 @@ fn credit_row(vector: &'static [u8]) -> [String; 5] {
             &c.manifest.successor_addr,
             &c.c_dsm_plus,
             &c.witness.operation_digest,
-            &c.keys.fact.b_parent,
+            &c.embedded_parent,
             &b.key,
             &signed,
             &c.device,
@@ -1397,4 +1396,52 @@ fn the_guest_holds_a_credits_own_operation_to_its_device_asset_and_amount() {
             ["asset", "no credit's fact", "no proof"],
         ])
     );
+}
+
+// ── Narrow: Core's check without the acceptance bundle ──────────────────────
+
+const CREDIT_VECTOR: &[u8] = vector!("economic_credit.bin");
+
+/// Narrow equivalence (research build). Core's check of a credit includes the acceptance bundle's five signatures
+/// (the payer's request signature, both EK certificates, both receipt signatures); the narrowed carry checks none of
+/// them, and every other check is kept. On Core's credit the five hold. With any one changed Core's bundle check
+/// refuses, while the carry takes the credit exactly as on the honest bundle: its inputs hold the bundle's address
+/// only (the manifest's one provenance entry and the witness's source), never its bytes, so its step and merge prove
+/// the same statements. This is the intended difference, and it is economic-safety equivalence, not acceptance
+/// equivalence: what the carry still refuses (another recipient, amount or asset, a source consumed, a source that is
+/// not the payer's carry owing nothing, a payer transfer carrying an authority policy) is what Core without the
+/// bundle refuses (`the_narrowed_credit_proves_end_to_end_and_refuses_each_attack` and
+/// `a_credit_of_a_transfer_carrying_an_authority_policy_is_refused` in the node's tests, and the credit rows above).
+#[test]
+fn narrow_core_refuses_a_changed_bundle_signature_and_the_carry_reads_no_bundle() {
+    use vault_step::credit_facts::{AcceptanceFact, signatures_hold};
+    let f = fields(CREDIT_VECTOR);
+    let a = ep::credit_vector_payer(&f).expect("the payer's debit at 2");
+    let payer = econ::debit_step_unsigned(&a).expect("the payer's debit");
+    let c = ep::credit_vector_inputs(&f, &payer).expect("the payee's credit");
+    let bundle = ep::credit_vector_object(&f, "DSM/peer-transfer-acceptance/v1", &c.acceptance_addr).expect("the bundle");
+    let signers = ep::credit_vector_signers(&f).expect("the signers");
+    let acc = vault_step::acceptance::acceptance(bundle).expect("Core's bundle");
+    assert!(signatures_hold(&acc, &AcceptanceFact::of(&acc, &signers)), "Core's five signatures hold");
+    let at = |s: &[u8]| s.as_ptr() as usize - bundle.as_ptr() as usize;
+    let five = [
+        ("the request signature", at(acc.request_sig)),
+        ("A's EK certificate", at(acc.ek_cert_a)),
+        ("A's receipt signature", at(acc.sig_a)),
+        ("B's EK certificate", at(acc.ek_cert_b)),
+        ("B's receipt signature", at(acc.sig_b)),
+    ];
+    let honest = proven_credit(&f, &c).expect("the carry's step and merge on Core's credit");
+    let honest_owes = efp::owed_facts(&honest.slot, &honest.owed, &honest.claim);
+    for (what, offset) in five {
+        let mut changed = bundle.to_vec();
+        changed[offset + 100] ^= 1;
+        let bad = vault_step::acceptance::acceptance(&changed).expect("the changed bundle decodes");
+        assert!(!signatures_hold(&bad, &AcceptanceFact::of(&bad, &signers)), "{what} changed: Core's bundle check accepts");
+        eprintln!("narrow: {what} changed: Core's bundle check refuses; the carry reads no bundle bytes");
+    }
+    // The carry's credit names the bundle by address only: its owed values and owed facts are the same with the
+    // bundle's bytes absent, so the step and merge proven above are the carry's for every bundle at that address.
+    assert!(efp::Owed::of_credit(&c).is_ok());
+    assert_eq!(honest_owes.len(), 3, "the authority's fact, the credit successor's, the source: no bundle fact");
 }

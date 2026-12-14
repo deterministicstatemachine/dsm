@@ -181,11 +181,8 @@ pub struct EconomicFacts {
     /// Research build: a credit's source, the child that is the payer's carry owing nothing; its fact after the
     /// release's.
     pub source: Option<usize>,
-    /// Research build: an acceptance bundle's fact, last: the child that is a run of the bundle's segments from its
-    /// first byte to its last.
-    pub acceptance: Option<usize>,
-    /// Research build (an experiment): the node checks no child for its acceptance fact or its source fact; it takes
-    /// them as given and states them ([`EconomicKind::OpenFacts`]). `acceptance` and `source` are then `None`.
+    /// Research build (an experiment): the node checks no child for its source fact; it takes it as given and states
+    /// it ([`EconomicKind::OpenFacts`]). `source` is then `None`.
     pub given: Option<GivenFacts>,
 }
 
@@ -216,10 +213,9 @@ pub struct EconomicSuccessorSegment<'a> {
     pub child: Option<usize>,
 }
 
-/// Research build (an experiment): the facts an open facts node takes as given.
+/// Research build (an experiment): the fact an open facts node takes as given.
 #[derive(Clone, Copy)]
 pub struct GivenFacts {
-    pub acceptance: Option<[u8; 32]>,
     pub source: Option<[u8; 32]>,
 }
 
@@ -230,33 +226,13 @@ pub struct EconomicDischarge {
     pub facts: usize,
 }
 
-/// Research build: one segment of an acceptance bundle (`vault_step::bundle_seg_program`): the decode as Core
-/// decodes the bundle over the segment's bytes, from the digest of the state the previous segment ended at (or the
-/// bundle's start) to the digest of the state it ends at or, the last, the acceptance fact.
-pub struct EconomicSegment<'a> {
-    pub bundle: &'a [u8],
-    pub plan: &'a vault_step::bundle_seg_program::Plan,
-    pub index: usize,
-}
-
-/// Research build: two runs of a bundle's segments, the first ending where the second starts, as one run.
-pub struct EconomicJoin {
-    pub first: usize,
-    pub second: usize,
-}
-
 /// Research build: the second program's economic work other than a step.
 #[derive(Clone, Copy)]
 pub enum EconomicWork<'a> {
     Merge(&'a EconomicMerge),
     Facts(&'a EconomicFacts),
     Discharge(&'a EconomicDischarge),
-    Segment(&'a EconomicSegment<'a>),
-    Join(&'a EconomicJoin),
     SuccessorSegment(&'a EconomicSuccessorSegment<'a>),
-    /// Research build: one EK step made outside a credit (a relationship's ESTABLISH step) taken into a register's
-    /// keys once (`guests/ek_sync.py`); the node states its sync fact as a facts list.
-    Sync(&'a vault_step::econ_program::SyncInputs),
 }
 
 /// [`aggregate`], and, with `vault`, the vault steps proven in the same node (research build): at most
@@ -716,9 +692,6 @@ fn aggregate_node<P: Prover>(
         hints.push("ec_merge", vec![bit(economic_merge.is_some())]);
         hints.push("ec_facts", vec![bit(matches!(economic_work, Some(EconomicWork::Facts(_))))]);
         hints.push("ec_discharge", vec![bit(matches!(economic_work, Some(EconomicWork::Discharge(_))))]);
-        hints.push("ec_seg", vec![bit(matches!(economic_work, Some(EconomicWork::Segment(_))))]);
-        hints.push("ec_join", vec![bit(matches!(economic_work, Some(EconomicWork::Join(_))))]);
-        hints.push("ec_sync", vec![bit(matches!(economic_work, Some(EconomicWork::Sync(_))))]);
         hints.push("ec_sseg", vec![bit(matches!(economic_work, Some(EconomicWork::SuccessorSegment(_))))]);
         #[cfg(feature = "bound-pad")]
         {
@@ -732,73 +705,6 @@ fn aggregate_node<P: Prover>(
             blocks.resize(5, F128::ONE);
             hints.push("dbg_pad", blocks);
         }
-    }
-    // Research build: a key-sync node.
-    if let Some(EconomicWork::Sync(sync)) = economic_work {
-        let streams = sync.hints().map_err(|_| AggregateError::InvalidInput("an EK step that does not decode"))?;
-        for (name, entries) in streams {
-            for entry in entries {
-                hints.push(&name, entry);
-            }
-        }
-        // The fact the run states if it completes: over the keys the reference computes, or, refused there, over the
-        // keys before (the run then fails).
-        let fact = match sync.fact() {
-            Ok(f) => f,
-            Err(_) => vault_step::credit_facts::ek_sync_fact(&sync.signer, &sync.ak, &sync.counterparty, &vault_step::ek::step_addr(&sync.bytes), &sync.e, &sync.e),
-        };
-        economic = Some(EconomicStatement {
-            kind: EconomicKind::Facts,
-            network: vault_step::facts::list(&[fact]),
-            ..EconomicStatement::default()
-        });
-    }
-    // Research build: a bundle segment, and a join of two runs of segments.
-    if let Some(EconomicWork::Segment(seg)) = economic_work {
-        let plan = seg.plan;
-        if seg.index >= plan.segments.len() {
-            return Err(AggregateError::InvalidInput("a segment the plan does not have"));
-        }
-        let mut w = vault_step::bundle_seg_program::Streams::default();
-        plan.hints(seg.bundle, seg.index, &mut w);
-        for (name, entries) in w.into_entries() {
-            for entry in entries {
-                hints.push(&name, entry);
-            }
-        }
-        let (din, dout) = plan.digests(seg.index);
-        let mut flags = [0u8; 32];
-        flags[0] = u8::from(seg.index == 0);
-        flags[16] = u8::from(seg.index + 1 == plan.segments.len());
-        economic = Some(EconomicStatement {
-            kind: EconomicKind::Bundle,
-            network: din,
-            genesis: dout,
-            device: flags,
-            ..EconomicStatement::default()
-        });
-    }
-    if let Some(EconomicWork::Join(j)) = economic_work {
-        let run = |c: usize| {
-            child_economic
-                .get(c)
-                .copied()
-                .flatten()
-                .ok_or(AggregateError::InvalidInput("a join names a child with an economic statement"))
-        };
-        let (x, y) = (run(j.first)?, run(j.second)?);
-        hints.push("bj_first", vec![count(j.first)]);
-        hints.push("bj_second", vec![count(j.second)]);
-        let mut flags = [0u8; 32];
-        flags[0] = x.device[0];
-        flags[16] = y.device[16];
-        economic = Some(EconomicStatement {
-            kind: EconomicKind::Bundle,
-            network: x.network,
-            genesis: y.genesis,
-            device: flags,
-            ..EconomicStatement::default()
-        });
     }
     // Research build: a segment of successor evidence, the first with no child, any other extending the run before
     // it. What the node states of the child's run (where it starts, whether from the evidence's first byte) is the
@@ -846,8 +752,7 @@ fn aggregate_node<P: Prover>(
             ..EconomicStatement::default()
         });
     }
-    // Research build: a facts node. Its children's lists first, in the order given, then an acceptance bundle's fact,
-    // then the facts of its evidence.
+    // Research build: a facts node. Its children's lists first, in the order given, then the facts of its evidence.
     if let Some(EconomicWork::Facts(facts)) = economic_work {
         const KIDS: usize = 2;
         const MAX: usize = 8;
@@ -868,26 +773,12 @@ fn aggregate_node<P: Prover>(
         }
         let given = match facts.given {
             Some(g) => g,
-            None => GivenFacts { acceptance: None, source: None },
+            None => GivenFacts { source: None },
         };
-        if facts.given.is_some() && (facts.acceptance.is_some() || facts.source.is_some()) {
-            return Err(AggregateError::InvalidInput("an open facts node reads no child for its given facts"));
+        if facts.given.is_some() && facts.source.is_some() {
+            return Err(AggregateError::InvalidInput("an open facts node reads no child for its given fact"));
         }
         hints.push("fx_open", vec![bit(facts.given.is_some())]);
-        hints.push("fx_acc_on", vec![bit(facts.acceptance.is_some() || given.acceptance.is_some())]);
-        if let Some(f) = given.acceptance {
-            hints.push("fx_acc_fact", vault_step::program::cells(&f).to_vec());
-            all.push(f);
-        }
-        if let Some(child) = facts.acceptance {
-            let run = child_economic
-                .get(child)
-                .copied()
-                .flatten()
-                .ok_or(AggregateError::InvalidInput("an acceptance fact names a child with an economic statement"))?;
-            hints.push("fx_acc", vec![count(child)]);
-            all.push(run.genesis);
-        }
         hints.push("fx_auth_on", vec![bit(facts.authority.is_some())]);
         if let Some(evidence) = &facts.authority {
             if evidence.len() != vault_step::econ_final_program::AUTHORITY_BYTES {
@@ -1003,18 +894,12 @@ fn aggregate_node<P: Prover>(
                 &carry.device,
                 carry.position,
                 &carry.anchors,
-                &carry.authority,
-                &carry.keys,
             ));
         }
         economic = Some(match facts.given {
             Some(g) => EconomicStatement {
                 kind: EconomicKind::OpenFacts,
                 network: vault_step::facts::list(&all),
-                genesis: match g.acceptance {
-                    Some(f) => f,
-                    None => [0; 32],
-                },
                 device: match g.source {
                     Some(f) => f,
                     None => [0; 32],
@@ -1099,9 +984,6 @@ fn aggregate_node<P: Prover>(
             EconomicStepKind::Credit(c) => (vault_step::econ_program::credit_hints(c).0, vault_step::econ_program::credit_statement(c)),
         };
         for (name, entries) in streams {
-            if name == "es_keys" {
-                continue;
-            }
             for entry in entries {
                 hints.push(&name, entry);
             }
@@ -1125,29 +1007,17 @@ fn aggregate_node<P: Prover>(
         // A step names its parent carry's authority fact in cell 20 (zero in a carry): the merge owes the
         // authority's facts again only when the step's differs.
         // And its parent's history root: at the first step, the empty tree's.
-        // And its EK keys: at the first step, the empty tree's.
-        let no_keys = vault_step::ek::KeyTree::default().commitment();
-        let (claim_prev, proof_prev, anchors, parent_digest, history, keys) = match parent {
-            None => ([0; 32], c0, [0; 32], c0, vault_step::history::empty(vault_step::history::DEPTH), no_keys),
+        let (claim_prev, proof_prev, anchors, parent_digest, history) = match parent {
+            None => ([0; 32], c0, [0; 32], c0, vault_step::history::empty(vault_step::history::DEPTH)),
             Some(None) => {
                 // No carry to extend: the program is told the first child, which is none, and refuses the run.
                 hints.push("ec_extends", vec![count(0)]);
-                ([0; 32], [0; 32], [0; 32], [0; 32], [0; 32], no_keys)
+                ([0; 32], [0; 32], [0; 32], [0; 32], [0; 32])
             }
             Some(Some((child, carry, commitment))) => {
                 hints.push("ec_extends", vec![count(child)]);
-                (carry.claim, carry.proof, carry.authority, commitment, carry.history, carry.keys)
+                (carry.claim, carry.proof, carry.authority, commitment, carry.history)
             }
-        };
-        hints.push("es_keys", vault_step::program::cells(&keys).to_vec());
-        // The keys after: a credit appends its two new steps (after the steps it takes in); every other step keeps
-        // its parent's.
-        let keys = match step {
-            EconomicStepKind::Credit(c) => match vault_step::econ_program::credit_part(c) {
-                Ok(part) => part.keys_after,
-                Err(_) => return Err(AggregateError::ProvingFailed),
-            },
-            _ => keys,
         };
         economic = Some(EconomicStatement {
             kind: EconomicKind::Step,
@@ -1169,7 +1039,8 @@ fn aggregate_node<P: Prover>(
             claim: [0; 32],
             owed: statement,
             history,
-            keys,
+            // Unused since the carry holds no EK keys: zero in every economic statement.
+            keys: [0; 32],
         });
     }
 

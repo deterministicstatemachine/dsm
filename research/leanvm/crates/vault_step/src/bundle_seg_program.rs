@@ -676,24 +676,3 @@ impl Plan {
         segment_hints(b, &seg.from, &seg.steps, seg.x1, k == 0, k + 1 == self.segments.len(), w);
     }
 }
-
-/// The key-sync node's source (`guests/ek_sync.py`), which the second program takes in after this one.
-pub const EK_SYNC_SOURCE: &str = include_str!("../../../guests/ek_sync.py");
-
-/// The key-sync node's constants and functions.
-pub fn ek_sync_parts() -> (String, String) {
-    let at = EK_SYNC_SOURCE.find("\ndef ").expect("the functions");
-    let (consts, defs) = EK_SYNC_SOURCE.split_at(at);
-    (consts.to_string(), defs.to_string())
-}
-
-/// The key-sync node's placeholders: the streams after the relationship's and the certificate message's tags.
-pub fn ek_sync_placeholders() -> BTreeMap<String, String> {
-    [
-        ("EKS_SMT0_PLACEHOLDER", cell_list(&stream_cells(&Stream::tagged(crate::ek::TAG_SMT_KEY)))),
-        ("EKS_CERT0_PLACEHOLDER", cell_list(&stream_cells(&Stream::tagged(crate::ek::TAG_EK_CERT)))),
-    ]
-    .into_iter()
-    .map(|(k, v)| (k.to_string(), v))
-    .collect()
-}

@@ -110,9 +110,8 @@ pub struct EconomicStatement {
     /// the root with this position's leaf written. A receiver that kept an earlier head checks it is an ancestor of
     /// this one against it, without walking the positions between.
     pub history: [u8; 32],
-    /// The register's authenticated EK keys (`vault_step::ek::KeyTree`'s commitment): each key bound to its signer,
-    /// relationship and certifying step, taken in once from an authenticated predecessor or the signer's AK. In a
-    /// step, the keys after it (its parent carry's, with a credit's two new steps appended); a carry keeps its step's.
+    /// Unused, zero in every statement the second program makes: the narrowed carry checks no acceptance bundle, so it
+    /// holds no EK keys. Kept so the statement's layout (18 digests) is unchanged.
     pub keys: [u8; 32],
 }
 
@@ -124,14 +123,12 @@ pub enum EconomicKind {
     Step,
     Carry,
     Facts,
-    /// Research build: a run of an acceptance bundle's segments (`guests/bundle_seg.py`): `network` the digest of the
-    /// state it starts from, `genesis` the digest of the state it ends at or, ending the bundle, the acceptance fact,
-    /// `device` byte 0 whether it starts the bundle and byte 16 whether it ends it.
+    /// Research build: mark 5, once a run of an acceptance bundle's segments. The narrowed carry checks no bundle, so
+    /// the second program makes no statement of this kind; the mark stays reserved.
     Bundle,
-    /// Research build (an experiment): a facts list whose acceptance fact and source fact are given, not read from
-    /// children it verified: `network` the list's digest, `genesis` the acceptance fact it took, `device` the source
-    /// fact it took (zero for none). No node takes it: before one could, the node verifying the run and the payer's
-    /// carry would have to assert the two.
+    /// Research build (an experiment): a facts list whose source fact is given, not read from a child it verified:
+    /// `network` the list's digest, `genesis` zero, `device` the source fact it took (zero for none). No node takes
+    /// it: before one could, the node verifying the payer's carry would have to assert it.
     OpenFacts,
     /// Research build: a run of successor evidence's segments (`guests/succ_seg.py`) from the evidence's first byte,
     /// laid out as a bundle's run is: `network` the digest of the state it starts from (the start state's, a

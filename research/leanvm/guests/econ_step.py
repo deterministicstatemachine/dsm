@@ -37,9 +37,6 @@ ES_W_MID = ES_W_MID_PLACEHOLDER
 ES_XINV = ES_XINV_PLACEHOLDER
 # The economic register's activation root, the empty tree's, as a byte list.
 ES_EMPTY_ROOT = ES_EMPTY_ROOT_PLACEHOLDER
-# The empty EK key tree's commitment (vault_step::ek::KeyTree), two cells.
-EK_EMPTY0 = EK_EMPTY0_PLACEHOLDER
-EK_EMPTY1 = EK_EMPTY1_PLACEHOLDER
 # The native token's policy and its commitment, as byte lists.
 ES_POLICY = ES_POLICY_PLACEHOLDER
 ES_COMMIT = ES_COMMIT_PLACEHOLDER
@@ -63,25 +60,6 @@ ES_TAG_CONSUMED_KEY = ES_TAG_CONSUMED_KEY_PLACEHOLDER
 ES_ENV_MUTATION = [0, 30, 0, 1]
 ES_ENV_CONSUMED = [0, 34, 0, 1]
 ES_ENV_PEER_SOURCE = [0, 37, 0, 1]
-# A credit's EK keys (research build, crates/vault_step/src/credit_facts.rs): the key leaf's tag and zero byte, one
-# cell; the relationship's, the certificate's and the receipt targets' tags, as byte lists; the facts' kind keys
-# (sync, acceptance) and the empty list, two cells each; the most
-# steps a credit takes in before it.
-EK_TAG_LEAF = EK_TAG_LEAF_PLACEHOLDER
-EK_TAG_SMT = EK_TAG_SMT_PLACEHOLDER
-EK_TAG_CERT = EK_TAG_CERT_PLACEHOLDER
-EK_TAG_BIND = EK_TAG_BIND_PLACEHOLDER
-EK_TAG_BCAN = EK_TAG_BCAN_PLACEHOLDER
-EK_KSYNC0 = EK_KSYNC0_PLACEHOLDER
-EK_KSYNC1 = EK_KSYNC1_PLACEHOLDER
-EK_KACC0 = EK_KACC0_PLACEHOLDER
-EK_KACC1 = EK_KACC1_PLACEHOLDER
-EK_L0_0 = EK_L0_0_PLACEHOLDER
-EK_L0_1 = EK_L0_1_PLACEHOLDER
-EK_SYNC_MAX = 16
-EK_MD_NODE = (64 + 4 * 4294967296) * 18446744073709551616
-EK_MD_TOP = (64 + 12 * 4294967296) * 18446744073709551616
-EK_MD_LIST = (64 + 11 * 4294967296) * 18446744073709551616
 # The default node at each height as the 512 cells of a sibling list, deepest first; and each cut of them (es_cut).
 ES_DEF = ES_DEF_PLACEHOLDER
 ES_DF3 = ES_DF3_PLACEHOLDER
@@ -633,8 +611,10 @@ def es_debit(out):
     signed = es_hash(sm, 159)
     sgp, sgd = value_nibbles(signed[0], signed[1], nib)
 
-    # ---- the statement ----
-    st = HeapBuf(1056)
+    # ---- the statement: its last byte says whether the transfer carries the authority policy's tail (`pol`), so a
+    # payee's credit, which recomputes this statement with that byte 0, can never name a debit that carries it (Core
+    # refuses such a credit: provenance.rs 956-972, `authority_policy: None`, else PeerDebitIsNotAnOnlineTransfer) ----
+    st = HeapBuf(1058)
     for i in unroll(0, len(ES_TAG_STATEMENT)):
         st[GEN ** (2 * i)] = const(ES_TAG_STATEMENT[i] % 16)
         st[GEN ** (2 * i + 1)] = const(ES_TAG_STATEMENT[i] // 16)
@@ -657,7 +637,9 @@ def es_debit(out):
     put_value(st, 456, tdp)
     put_value(st, 488, tgp)
     put_u64_be(st, 520, amount, nib)
-    statement = es_hash(st, 528)
+    st[GEN ** 1056] = pol
+    st[GEN ** 1057] = 0
+    statement = es_hash(st, 529)
 
     # ---- A46's activation commitment: c_0 = H(DSM/economic-proof/activation/v1 ‖ N ‖ G ‖ DevID ‖ ρ_0) ----
     am = HeapBuf(322)
@@ -696,9 +678,6 @@ def es_debit(out):
     out[GEN ** 22] = c0[0]
     out[GEN ** 23] = c0[1]
     out[GEN ** 24] = act
-    ek = es_keys(out)
-    out[GEN ** 27] = ek[0]
-    out[GEN ** 28] = ek[1]
     return
 
 
@@ -966,9 +945,6 @@ def es_faucet(out):
     out[GEN ** 22] = c0[0]
     out[GEN ** 23] = c0[1]
     out[GEN ** 24] = 1
-    ek = es_keys(out)
-    out[GEN ** 27] = ek[0]
-    out[GEN ** 28] = ek[1]
     return
 
 
@@ -1282,8 +1258,10 @@ def es_credit(out):
     # of its position) and the consumed-source key; the write set, the consumed leaf from absent naming this
     # operation and the balance up by exactly the amount, chained root to root in Core's key order; the witness's
     # bytes at the address the step names; the manifest naming the acceptance evidence; the digest the device's key
-    # signs. It owes in its statement: that a carry owing nothing holds the payer's terms, the acceptance evidence's
-    # relations and signatures, C and the operation digest.
+    # signs. It owes in its statement: that a carry owing nothing holds the payer's terms (its debit's statement with
+    # no authority policy on its transfer) at the payer's genesis, device and position, C and the operation digest.
+    # The acceptance evidence is named by address only (the witness's source and the manifest): its signatures are
+    # verified natively by the two parties at the payment, not re-established in the carry.
     nib = nib_table()
     bt = bit_table()
     tab = es_byte_table()
@@ -1345,8 +1323,9 @@ def es_credit(out):
     position2 = HeapBuf(16)
     add_digits(position, 16, one, 1, position2, 16, 1)
 
-    # ---- the payer's terms: its step's statement, naming this device, this genesis, this amount ----
-    st = HeapBuf(1056)
+    # ---- the payer's terms: its step's statement, naming this device, this genesis, this amount, and no authority
+    # policy on its transfer (the statement's last byte 0: es_debit sets it 1 for a transfer carrying the tail) ----
+    st = HeapBuf(1058)
     for i in unroll(0, len(ES_TAG_STATEMENT)):
         es_nib(st, i, const(ES_TAG_STATEMENT[i]))
     es_nib(st, 31, 0)
@@ -1367,7 +1346,8 @@ def es_credit(out):
     put_value(st, 456, dvp)
     put_value(st, 488, gp)
     put_u64_be(st, 520, amount, nib)
-    terms = es_hash(st, 528)
+    es_nib(st, 528, 0)
+    terms = es_hash(st, 529)
     tmp_, tmd = value_nibbles(terms[0], terms[1], nib)
 
     # ---- the operation id, the source id, the keys ----
@@ -1531,13 +1511,9 @@ def es_credit(out):
     signed = es_hash(sm, 159)
     sgp, sgd = value_nibbles(signed[0], signed[1], nib)
 
-    # ---- the acceptance part: the steps taken in, each EK predecessor, the two new steps, the owed facts ----
-    ek = es_keys(out)
-    ka0, ka1, ke0, ke1 = es_credit_keys(ek[0], ek[1], nib, bt, pg0, pg1, qa, pd0, pd1, pdp, pdd, dv0, dv1, dvp, dvd, ac0, ac1, t40, t41, t50, t51, cp0, cp1, cpp)
-    kap, kad = value_nibbles(ka0, ka1, nib)
-
-    # ---- the statement ----
-    cs = HeapBuf(1186)
+    # ---- the statement: the common fields, the payer's terms, the payer's genesis, device and position (which the
+    # merge names in the source fact, held to the payer's carry), the amount ----
+    cs = HeapBuf(1074)
     for i in unroll(0, 32):
         es_nib(cs, i, const(ES_TAG_CREDIT[i]))
     es_nib(cs, 32, 0)
@@ -1555,12 +1531,11 @@ def es_credit(out):
     put_value(cs, 361, aap)
     put_value(cs, 393, wap)
     put_value(cs, 425, tmp_)
-    put_value(cs, 457, t4p)
-    put_value(cs, 489, t5p)
-    put_value(cs, 521, acp_)
-    put_u64_be(cs, 553, amount, nib)
-    put_value(cs, 561, kap)
-    statement = es_hash(cs, 593)
+    put_value(cs, 457, pgp)
+    put_value(cs, 489, pdp)
+    es_put_u64_le(cs, 521, qa, nib)
+    put_u64_be(cs, 529, amount, nib)
+    statement = es_hash(cs, 537)
 
     # ---- A46's activation commitment ----
     am = HeapBuf(322)
@@ -1597,417 +1572,7 @@ def es_credit(out):
     out[GEN ** 22] = c0[0]
     out[GEN ** 23] = c0[1]
     out[GEN ** 24] = act
-    out[GEN ** 27] = ke0
-    out[GEN ** 28] = ke1
     return
-
-
-# ---- a credit's EK keys ----
-
-def ek_c(a0, a1, b0, b1, md):
-    # One compression from the IV of the 64 bytes (a0, a1, b0, b1).
-    m = StackBuf(4)
-    m[0] = a0
-    m[1] = a1
-    m[2] = b0
-    m[3] = b1
-    cv = StackBuf(2)
-    cv[0] = B3_IV0
-    cv[1] = B3_IV1
-    o = StackBuf(2)
-    blake3(m[0:2], m[2:4], cv, md, o)
-    return o[0], o[1]
-
-
-def ek_hcells(c, n: Const):
-    # BLAKE3 of the n cells of c (16 bytes each, n <= 64): one chunk, its blocks of four cells.
-    cv = StackBuf(2)
-    cv[0] = B3_IV0
-    cv[1] = B3_IV1
-    for b in unroll(0, (n + 3) // 4):
-        m = StackBuf(4)
-        for k in unroll(0, 4):
-            if const((4 * b + k) // n == 0):
-                m[k] = c[GEN ** (4 * b + k)]
-            else:
-                m[k] = 0
-        o = StackBuf(2)
-        if const(b == (n + 3) // 4 - 1):
-            if const(b == 0):
-                blake3(m[0:2], m[2:4], cv, const((16 * (n - 4 * b) + 11 * TWO_32) * Y_TOWER), o)
-            else:
-                blake3(m[0:2], m[2:4], cv, const((16 * (n - 4 * b) + 10 * TWO_32) * Y_TOWER), o)
-        else:
-            if const(b == 0):
-                blake3(m[0:2], m[2:4], cv, const((64 + TWO_32) * Y_TOWER), o)
-            else:
-                blake3(m[0:2], m[2:4], cv, const(64 * Y_TOWER), o)
-        cv = o
-    return cv[0], cv[1]
-
-
-def ek_bits():
-    # The next 32 binary digits of the stream `ek_bits`, low first, each pinned Boolean.
-    b = HeapBuf(32)
-    hint_witness(b[0:32], "ek_bits")
-    for l in unroll(0, 32):
-        bl = b[GEN ** l]
-        assert bl * bl == bl
-    return b
-
-
-def ek_cell(b):
-    # The count whose 32 digits b holds, as the cell `position_bytes` gives.
-    v = 0
-    for l in unroll(0, 32):
-        v = v + b[GEN ** l] * GEN ** l
-    return v
-
-
-def ek_inc(b):
-    # The digits of the count plus one, below 2^32.
-    nb = HeapBuf(32)
-    c = 1
-    for l in unroll(0, 32):
-        bl = b[GEN ** l]
-        nb[GEN ** l] = bl + c
-        c = bl * c
-    assert c == 0
-    return nb
-
-
-def ek_lt(ib, cb):
-    # The index whose digits are ib is below the count whose digits are cb.
-    lt = 0
-    eq = 1
-    for l in unroll(0, 32):
-        i = ib[GEN ** (31 - l)]
-        c = cb[GEN ** (31 - l)]
-        lt = lt + eq * (i + 1) * c
-        eq = eq * (i + c + 1)
-    assert lt == 1
-    return
-
-
-def ek_fold(b, s, p0, p1, q0, q1):
-    # The leaves p and q at the index whose digits are b, folded over the same 32 siblings s: the two roots.
-    p = HeapBuf(66)
-    q = HeapBuf(66)
-    p[1] = p0
-    p[GEN] = p1
-    q[1] = q0
-    q[GEN] = q1
-    for xl in mul_range(1, GEN ** 32):
-        x2 = xl * xl
-        bl = b[xl]
-        s0 = s[x2]
-        s1 = s[x2 * GEN]
-        y0 = p[x2] + s0
-        y1 = p[x2 * GEN] + s1
-        t0, t1 = ek_c(p[x2] + bl * y0, p[x2 * GEN] + bl * y1, s0 + bl * y0, s1 + bl * y1, EK_MD_NODE)
-        p[x2 * GEN ** 2] = t0
-        p[x2 * GEN ** 3] = t1
-        z0 = q[x2] + s0
-        z1 = q[x2 * GEN] + s1
-        u0, u1 = ek_c(q[x2] + bl * z0, q[x2 * GEN] + bl * z1, s0 + bl * z0, s1 + bl * z1, EK_MD_NODE)
-        q[x2 * GEN ** 2] = u0
-        q[x2 * GEN ** 3] = u1
-    return p[GEN ** 64], p[GEN ** 65], q[GEN ** 64], q[GEN ** 65]
-
-
-def ek_leaf(s0, s1, r0, r1, a0, a1, k):
-    # The key leaf (vault_step::ek::key_leaf): BLAKE3(tag || 0 || signer || relationship || step address || key).
-    m = HeapBuf(11)
-    m[1] = EK_TAG_LEAF
-    m[GEN] = s0
-    m[GEN ** 2] = s1
-    m[GEN ** 3] = r0
-    m[GEN ** 4] = r1
-    m[GEN ** 5] = a0
-    m[GEN ** 6] = a1
-    for i in unroll(0, 4):
-        m[GEN ** (7 + i)] = k[GEN ** i]
-    l0, l1 = ek_hcells(m, 11)
-    return l0, l1
-
-
-def ek_append(e0, e1, nb, s, l0, l1):
-    # The keys (e0, e1) at the count whose digits are nb: its empty leaf, by the siblings s, folds to a root whose top
-    # is the keys; the leaf l written there gives the keys after, at the count plus one.
-    z0, z1, r0, r1 = ek_fold(nb, s, 0, 0, l0, l1)
-    t0, t1 = ek_c(z0, z1, ek_cell(nb), 0, EK_MD_TOP)
-    assert t0 == e0
-    assert t1 == e1
-    n1 = ek_inc(nb)
-    a0, a1 = ek_c(r0, r1, ek_cell(n1), 0, EK_MD_TOP)
-    return a0, a1, n1
-
-
-def ek_prev(has, s0, s1, r0, r1, a0, a1, ak, eo0, eo1, ep0, ep1):
-    # An EK predecessor: the signer's AK when the step names none; else the key whose leaf, under the signer, the
-    # relationship and the named address, is opened at an index below the count in the register's keys after the
-    # syncs (eo) or in the payer's (ep), as `ek_where` says.
-    pk = HeapBuf(4)
-    sib = HeapBuf(64)
-    if has == 1:
-        wh = hint_witness("ek_where")
-        assert wh * wh == wh
-        hint_witness(pk[0:4], "ek_key")
-        hint_witness(sib[0:64], "ek_sib")
-        ib = ek_bits()
-        cb = ek_bits()
-        l0, l1 = ek_leaf(s0, s1, r0, r1, a0, a1, pk)
-        f0, f1, g0, g1 = ek_fold(ib, sib, l0, l1, l0, l1)
-        ek_lt(ib, cb)
-        t0, t1 = ek_c(f0, f1, ek_cell(cb), 0, EK_MD_TOP)
-        assert t0 == eo0 + wh * (eo0 + ep0)
-        assert t1 == eo1 + wh * (eo1 + ep1)
-    else:
-        for i in unroll(0, 4):
-            pk[GEN ** i] = ak[GEN ** i]
-    return pk
-
-
-def ek_cert(pk, htp, nib):
-    # derive_ek_cert_hash: H(DSM/ek-cert || 0 || ek_pk || h_n).
-    m = HeapBuf(216)
-    for i in unroll(0, len(EK_TAG_CERT)):
-        es_nib(m, i, const(EK_TAG_CERT[i]))
-    es_nib(m, len(EK_TAG_CERT), 0)
-    lp, ld = value_nibbles(pk[1], pk[GEN], nib)
-    hp, hd = value_nibbles(pk[GEN ** 2], pk[GEN ** 3], nib)
-    put_value(m, len(EK_TAG_CERT) + 1, lp)
-    put_value(m, len(EK_TAG_CERT) + 33, hp)
-    put_value(m, len(EK_TAG_CERT) + 65, htp)
-    o = es_hash(m, len(EK_TAG_CERT) + 97)
-    return o
-
-
-def ek_sync(e0, e1, ak_a, ak_b, pd0, pd1, dv0, dv1):
-    # One step taken in: its side (1 the payer's), its address and the keys after it; its sync fact, from the keys
-    # (e0, e1). Returns the fact and the keys after.
-    fm = HeapBuf(16)
-    sv = HeapBuf(4)
-    side = hint_witness("ek_side")
-    assert side * side == side
-    hint_witness(sv[0:4], "ek_sync")
-    fm[1] = EK_KSYNC0
-    fm[GEN] = EK_KSYNC1
-    fm[GEN ** 2] = dv0 + side * (dv0 + pd0)
-    fm[GEN ** 3] = dv1 + side * (dv1 + pd1)
-    for i in unroll(0, 4):
-        fm[GEN ** (4 + i)] = ak_b[GEN ** i] + side * (ak_b[GEN ** i] + ak_a[GEN ** i])
-    fm[GEN ** 8] = pd0 + side * (pd0 + dv0)
-    fm[GEN ** 9] = pd1 + side * (pd1 + dv1)
-    fm[GEN ** 10] = sv[1]
-    fm[GEN ** 11] = sv[GEN]
-    fm[GEN ** 12] = e0
-    fm[GEN ** 13] = e1
-    fm[GEN ** 14] = sv[GEN ** 2]
-    fm[GEN ** 15] = sv[GEN ** 3]
-    f0, f1 = ek_hcells(fm, 16)
-    return f0, f1, sv[GEN ** 2], sv[GEN ** 3]
-
-
-def ek_order(r1, r2):
-    # es_order over the stream `ek_meet`: the value with bits r1 sorts before the value with bits r2.
-    e = HeapBuf(256)
-    hint_witness(e[0:256], "ek_meet")
-    f = HeapBuf(257)
-    f[1] = 0
-    for xi in mul_range(1, GEN ** 256):
-        ei = e[xi]
-        assert ei * ei == ei
-        fp = f[xi]
-        assert fp * ei == 0
-        fi = fp + ei
-        f[xi * GEN] = fi
-        b1 = r1[xi]
-        b2 = r2[xi]
-        assert (fi + ei) * (b1 + b2) == 0
-        assert ei * b1 == 0
-        assert ei * (b2 + 1) == 0
-    assert f[GEN ** 256] == 1
-    return
-
-
-def es_credit_keys(ek0, ek1, nib, bt, pg0, pg1, qa, pd0, pd1, pdp, pdd, dv0, dv1, dvp, dvd, ac0, ac1, t40, t41, t50, t51, cp0, cp1, cpp):
-    # The credit's acceptance part (credit_facts::CreditKeys::part). From the acceptance fact's values (hinted, owed
-    # as the acceptance fact) and the register's keys before (ek): the steps taken in first, each owed as a sync
-    # fact; each side's EK predecessor (its AK at the relationship's first step, else opened); the two new steps
-    # appended; the key and message each of the bundle's signatures verified under, named in the acceptance fact (the
-    # payer's AK for SIG A, each predecessor for its certificate, Core's messages). Returns the digest the statement names (over the owed list it starts, the
-    # payer's keys, both AKs, B's successor's embedded parent, and the payer's genesis, device and position, which
-    # name its carry) and the keys after.
-    v = HeapBuf(32)
-    rm = HeapBuf(152)
-    eb = HeapBuf(34)
-    lb = HeapBuf(34)
-    sa = HeapBuf(64)
-    sb = HeapBuf(64)
-    fa = HeapBuf(58)
-    tm = HeapBuf(178)
-    bm = HeapBuf(246)
-    kp = HeapBuf(20)
-    hint_witness(v[0:32], "ek_vals")
-    ak_a = v
-    ak_b = v * GEN ** 4
-    epay = v * GEN ** 8
-    bpar = v * GEN ** 10
-    acc = v * GEN ** 12
-    pk_a = v * GEN ** 16
-    pk_b = v * GEN ** 20
-    a_has = hint_witness("ek_a_has")
-    assert a_has * a_has == a_has
-    b_has = hint_witness("ek_b_has")
-    assert b_has * b_has == b_has
-    # An absent predecessor is named by zero.
-    assert (a_has + 1) * v[GEN ** 24] == 0
-    assert (a_has + 1) * v[GEN ** 25] == 0
-    assert (b_has + 1) * v[GEN ** 26] == 0
-    assert (b_has + 1) * v[GEN ** 27] == 0
-
-    # ---- the relationship: H(DSM/smt-key || 0 || the lower device || the higher) ----
-    rbp = es_key_bits(pdd, bt)
-    rbd = es_key_bits(dvd, bt)
-    lo = hint_witness("ek_lo")
-    assert lo * lo == lo
-    for i in unroll(0, len(EK_TAG_SMT)):
-        es_nib(rm, i, const(EK_TAG_SMT[i]))
-    es_nib(rm, len(EK_TAG_SMT), 0)
-    if lo == 1:
-        ek_order(rbp, rbd)
-        put_value(rm, len(EK_TAG_SMT) + 1, pdp)
-        put_value(rm, len(EK_TAG_SMT) + 33, dvp)
-    else:
-        ek_order(rbd, rbp)
-        put_value(rm, len(EK_TAG_SMT) + 1, dvp)
-        put_value(rm, len(EK_TAG_SMT) + 33, pdp)
-    rel = es_hash(rm, len(EK_TAG_SMT) + 65)
-    r0 = rel[0]
-    r1 = rel[1]
-
-    # ---- the steps taken in first: each a sync fact from the keys before it to the keys it names after ----
-    ns = hint_witness("ek_syncs")
-    assert log(ns) < EK_SYNC_MAX + 1
-    eb[1] = ek0
-    eb[GEN] = ek1
-    lb[1] = EK_L0_0
-    lb[GEN] = EK_L0_1
-    for jg in mul_range(1, ns):
-        j2 = jg * jg
-        f0, f1, a0, a1 = ek_sync(eb[j2], eb[j2 * GEN], ak_a, ak_b, pd0, pd1, dv0, dv1)
-        eb[j2 * GEN ** 2] = a0
-        eb[j2 * GEN ** 3] = a1
-        n0, n1 = ek_c(lb[j2], lb[j2 * GEN], f0, f1, EK_MD_LIST)
-        lb[j2 * GEN ** 2] = n0
-        lb[j2 * GEN ** 3] = n1
-    n2 = ns * ns
-    es0 = eb[n2]
-    es1 = eb[n2 * GEN]
-    nb = ek_bits()
-
-    # ---- each side's predecessor, in Core's order ----
-    prev_a = ek_prev(a_has, pd0, pd1, r0, r1, v[GEN ** 24], v[GEN ** 25], ak_a, es0, es1, epay[1], epay[GEN])
-    prev_b = ek_prev(b_has, dv0, dv1, r0, r1, v[GEN ** 26], v[GEN ** 27], ak_b, es0, es1, epay[1], epay[GEN])
-
-    # ---- the two new steps appended: A's, then B's ----
-    hint_witness(sa[0:64], "ek_sib")
-    la0, la1 = ek_leaf(pd0, pd1, r0, r1, v[GEN ** 28], v[GEN ** 29], pk_a)
-    m0, m1, nb1 = ek_append(es0, es1, nb, sa, la0, la1)
-    hint_witness(sb[0:64], "ek_sib")
-    lb0, lb1 = ek_leaf(dv0, dv1, r0, r1, v[GEN ** 30], v[GEN ** 31], pk_b)
-    e0, e1, nb2 = ek_append(m0, m1, nb1, sb, lb0, lb1)
-
-    # ---- the messages Core's check derives: each certificate's, SIG a's, sig b's ----
-    htp, htd = value_nibbles(acc[1], acc[GEN], nib)
-    cmp_, cmd = value_nibbles(acc[GEN ** 2], acc[GEN ** 3], nib)
-    bpp, bpd = value_nibbles(bpar[1], bpar[GEN], nib)
-    ca = ek_cert(pk_a, htp, nib)
-    for i in unroll(0, len(EK_TAG_BIND)):
-        es_nib(tm, i, const(EK_TAG_BIND[i]))
-    es_nib(tm, len(EK_TAG_BIND), 0)
-    put_value(tm, len(EK_TAG_BIND) + 1, cmp_)
-    put_value(tm, len(EK_TAG_BIND) + 33, cmp_)
-    at = es_hash(tm, len(EK_TAG_BIND) + 65)
-    cb_ = ek_cert(pk_b, htp, nib)
-    atp, atd = value_nibbles(at[0], at[1], nib)
-    for i in unroll(0, len(EK_TAG_BCAN)):
-        es_nib(bm, i, const(EK_TAG_BCAN[i]))
-    es_nib(bm, len(EK_TAG_BCAN), 0)
-    put_value(bm, len(EK_TAG_BCAN) + 1, atp)
-    put_value(bm, len(EK_TAG_BCAN) + 33, bpp)
-    put_value(bm, len(EK_TAG_BCAN) + 65, cpp)
-    bt_ = es_hash(bm, len(EK_TAG_BCAN) + 97)
-
-    # ---- the acceptance fact (credit_facts::AcceptanceFact::digest) ----
-    fa[1] = EK_KACC0
-    fa[GEN] = EK_KACC1
-    fa[GEN ** 2] = ac0
-    fa[GEN ** 3] = ac1
-    fa[GEN ** 4] = t40
-    fa[GEN ** 5] = t41
-    fa[GEN ** 6] = pd0
-    fa[GEN ** 7] = pd1
-    fa[GEN ** 8] = dv0
-    fa[GEN ** 9] = dv1
-    fa[GEN ** 10] = t50
-    fa[GEN ** 11] = t51
-    # the parent tip, the commitment, A's and B's new keys
-    for i in unroll(0, 12):
-        fa[GEN ** (12 + i)] = acc[GEN ** i]
-    # SIG A's key (the payer's AK), each certificate's (its side's predecessor)
-    for i in unroll(0, 4):
-        fa[GEN ** (24 + i)] = ak_a[GEN ** i]
-        fa[GEN ** (28 + i)] = prev_a[GEN ** i]
-        fa[GEN ** (32 + i)] = prev_b[GEN ** i]
-    fa[GEN ** 36] = ca[0]
-    fa[GEN ** 37] = ca[1]
-    fa[GEN ** 38] = at[0]
-    fa[GEN ** 39] = at[1]
-    fa[GEN ** 40] = cb_[0]
-    fa[GEN ** 41] = cb_[1]
-    fa[GEN ** 42] = bt_[0]
-    fa[GEN ** 43] = bt_[1]
-    fa[GEN ** 44] = bpar[1]
-    fa[GEN ** 45] = bpar[GEN]
-    fa[GEN ** 46] = cp0
-    fa[GEN ** 47] = cp1
-    fa[GEN ** 48] = a_has + b_has * GEN ** 8
-    fa[GEN ** 49] = 0
-    for i in unroll(0, 8):
-        fa[GEN ** (50 + i)] = v[GEN ** (24 + i)]
-    q0, q1 = ek_hcells(fa, 58)
-    l0, l1 = ek_c(lb[n2], lb[n2 * GEN], q0, q1, EK_MD_LIST)
-
-    # ---- what the statement names ----
-    kp[1] = l0
-    kp[GEN] = l1
-    kp[GEN ** 2] = epay[1]
-    kp[GEN ** 3] = epay[GEN]
-    for i in unroll(0, 4):
-        kp[GEN ** (4 + i)] = ak_a[GEN ** i]
-        kp[GEN ** (8 + i)] = ak_b[GEN ** i]
-    kp[GEN ** 12] = bpar[1]
-    kp[GEN ** 13] = bpar[GEN]
-    kp[GEN ** 14] = pg0
-    kp[GEN ** 15] = pg1
-    kp[GEN ** 16] = pd0
-    kp[GEN ** 17] = pd1
-    kp[GEN ** 18] = int_limb(qa, nib, 16)
-    kp[GEN ** 19] = 0
-    k0, k1 = ek_hcells(kp, 20)
-    return k0, k1, e0, e1
-
-
-def es_keys(out):
-    # The register's EK keys before the step, hinted, in cells 25-26 of `out`: the node holds them to its parent
-    # carry's (or the empty tree's at the first step). The keys after the step are cells 27-28.
-    ek = StackBuf(2)
-    hint_witness(ek, "es_keys")
-    out[GEN ** 25] = ek[0]
-    out[GEN ** 26] = ek[1]
-    return ek
 
 
 def es_step(out):

@@ -5,24 +5,15 @@
 //! A 2 through the production route. Every claim of both registers is in it, and every object Core's check of each
 //! credit read, each once. Its keys are fresh each run, so the pinned file is that run's.
 //!
-//! What these tests hold: each credit is Core's (its write set, its acceptance part, its five signatures) from the
-//! keys the registers already hold: the relationship's ESTABLISH steps are taken in once, by the first credit; each
-//! later credit opens both predecessors in its payer's carried keys, takes in nothing and reads no history. Each
-//! credit step proves. A credit of a source already consumed is refused, and so is a certificate checked under a
-//! predecessor that is not the latest one.
+//! What these tests hold: each credit's write set is Core's, from the payee's last root, its source the payer's
+//! debit; each credit step proves; a credit of a source already consumed is refused. The narrowed carry checks no
+//! acceptance bundle, so no EK key is carried from one credit to the next.
 mod common;
-use lean_vm_core::cpu::execute;
-use primitives::field::F128;
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
-use vault_step::bundle_seg_program::{program_with, segment_hints, state_digest, Plan, Segment, Streams};
-use vault_step::credit_facts::{Keys, Signers};
 use vault_step::econ::{CreditLeaf, CreditWitness, DebitStep, ERA_POLICY, TAG_POLICY, credit_write_set, vector_fields};
 use vault_step::econ_program::{
-    CreditInputs, KeyBook, REPEATED_PAYMENTS, Side, credit_hints, credit_part, econ_program, vector_credit,
-    vector_debit, vector_root,
+    CreditInputs, REPEATED_PAYMENTS, Side, credit_hints, econ_program, vector_credit, vector_debit, vector_root,
 };
-use vault_step::program::cells;
 use vault_step::reference::{D32, h};
 
 const REPEATED: &[u8] = include_bytes!(
@@ -41,26 +32,17 @@ fn debits(f: &BTreeMap<&'static str, &'static [u8]>) -> Vec<DebitStep<'static>> 
         .collect()
 }
 
-/// Every credit's inputs, in order, the key book carried from one to the next.
+/// Every credit's inputs, in order.
 fn credits<'a>(f: &BTreeMap<&'static str, &'static [u8]>, debits: &'a [DebitStep<'static>]) -> Vec<CreditInputs<'a>> {
-    let mut book = KeyBook::default();
-    REPEATED_PAYMENTS
-        .iter()
-        .zip(debits)
-        .map(|(p, d)| vector_credit(f, p, d, &mut book).expect("the credit's inputs"))
-        .collect()
+    REPEATED_PAYMENTS.iter().zip(debits).map(|(p, d)| vector_credit(f, p, d).expect("the credit's inputs")).collect()
 }
 
 fn era() -> D32 {
     h(TAG_POLICY, &[&ERA_POLICY])
 }
 
-fn bundle<'a>(f: &BTreeMap<&str, &'a [u8]>, c: &CreditInputs<'_>) -> &'a [u8] {
-    vault_step::econ_program::credit_vector_object(f, "DSM/peer-transfer-acceptance/v1", &c.acceptance_addr).expect("the bundle")
-}
-
 #[test]
-fn each_credit_is_cores_from_the_keys_already_held() {
+fn each_credit_is_cores_write_set_of_the_payers_debit() {
     let f = fields();
     let d = debits(&f);
     let cs = credits(&f, &d);
@@ -73,22 +55,11 @@ fn each_credit_is_cores_from_the_keys_already_held() {
         assert_eq!(c.witness.root_prev, c.root_prev, "{what}: from the payee's last root");
         assert_eq!(c.witness.root, vector_root(&f, p.payer.other(), p.credit_at).expect("root"), "{what}: the payee's root");
         assert_eq!(c.witness.source.peer_position, p.debit_at, "{what}: the source is the payer's debit");
-        // The acceptance: its five signatures under the keys the fact names, and the step's obligations.
-        let acc = vault_step::acceptance::acceptance(bundle(&f, c)).expect("the bundle decodes as Core decodes it");
-        assert!(vault_step::credit_facts::signatures_hold(&acc, &c.keys.fact), "{what}: the five signatures");
-        credit_part(c).expect("the acceptance part holds");
+        // The terms the credit owes are the payer's debit statement, its policy byte 0 (no authority policy).
+        assert!(debit.successor.authority_policy.is_none(), "{what}: the payer's debit carries no policy");
     }
     let amounts: Vec<u64> = cs.iter().map(|c| c.amount).collect();
     assert_eq!(amounts, [10, 4, 3, 2]);
-    // The ESTABLISH steps are taken in once, by the first credit; every later credit takes in nothing and opens both
-    // predecessors in its payer's carried keys.
-    assert_eq!(cs[0].keys.syncs.len(), 2, "the first credit takes in the two ESTABLISH steps");
-    for (i, c) in cs.iter().enumerate().skip(1) {
-        assert!(c.keys.syncs.is_empty(), "credit {i} takes in no step");
-        for o in [&c.keys.open_a, &c.keys.open_b] {
-            assert_eq!(o.as_ref().map(|o| o.keys), Some(Keys::Payer), "credit {i}: a predecessor in the payer's keys");
-        }
-    }
 }
 
 #[test]
@@ -217,99 +188,10 @@ fn a_source_already_consumed_is_refused() {
     assert!(refused.is_err(), "the reference takes in a source already consumed");
     eprintln!("the reference refuses: {refused:?}");
     // The step, told the same: from B's root at 4, the consumed-source leaf from absent.
-    let mut again = vector_credit(&f, &REPEATED_PAYMENTS[0], &d[0], &mut KeyBook::default()).expect("the first credit's inputs");
+    let mut again = vector_credit(&f, &REPEATED_PAYMENTS[0], &d[0]).expect("the first credit's inputs");
     again.position_prev = 4;
     again.root_prev = root_4;
     again.witness = w;
     let (witness, public) = credit_hints(&again);
     common::refused(&econ_program(), "a source already consumed", &witness, public);
-}
-
-const SEG_MAIN: &str = r#"
-def main():
-    w = StackBuf(6)
-    hint_witness(w, "t_io")
-    fi, la, i0, i1, o0, o1 = bs_segment()
-    assert fi == w[0]
-    assert la == w[1]
-    assert i0 == w[2]
-    assert i1 == w[3]
-    assert o0 == w[4]
-    assert o1 == w[5]
-    return
-"#;
-
-fn seg_program() -> &'static isa::Program {
-    static P: OnceLock<isa::Program> = OnceLock::new();
-    P.get_or_init(|| program_with(SEG_MAIN))
-}
-
-/// Segment `k` of `segs` run alone, from its own state: Ok(cycles), or the program's refusal.
-fn run_segment(b: &[u8], segs: &[Segment], k: usize, fact: &D32) -> Result<u64, String> {
-    let seg = &segs[k];
-    let (first, last) = (k == 0, k + 1 == segs.len());
-    let mut w = Streams::default();
-    let din = cells(&state_digest(&seg.from));
-    let dout = if last { cells(fact) } else { cells(&state_digest(&segs[k + 1].from)) };
-    let one = |x: bool| F128::new(u64::from(x), 0);
-    w.push("t_io", vec![one(first), one(last), din[0], din[1], dout[0], dout[1]]);
-    segment_hints(b, &seg.from, &seg.steps, seg.x1, first, last, &mut w);
-    execute(seg_program(), &w.witness(), [F128::new(0, 0); 2]).map(|e| e.cycles as u64).map_err(|e| format!("{e:?}"))
-}
-
-#[test]
-fn a_certificate_under_a_stale_predecessor_is_refused() {
-    // The last payment (B pays A 2): B's certificate is under the key B's step of the payment before appended (A
-    // paid B 3). Under B's key from two payments back (B paid A 4), the reference refuses the bundle and the segment
-    // holding the certificate refuses it.
-    let f = fields();
-    let d = debits(&f);
-    let cs = credits(&f, &d);
-    let (last, two_back) = (&cs[3], &cs[1]);
-    let b = bundle(&f, last);
-    let honest = last.keys.fact.signers();
-    let stale_key = two_back.keys.fact.ek_pk_a;
-    assert_ne!(stale_key, honest.prev_a, "B's key two payments back is not its latest");
-    let stale = Signers { prev_a: stale_key, ..honest };
-    let acc = vault_step::acceptance::acceptance(b).expect("the bundle decodes");
-    let stale_fact = vault_step::credit_facts::AcceptanceFact::of(&acc, &stale);
-    assert!(!vault_step::credit_facts::signatures_hold(&acc, &stale_fact), "the reference refuses the stale key");
-    let n = b.len() as u64;
-    let cuts: Vec<u64> = (1..5).map(|i| i * n / 5).collect();
-    assert!(Plan::new(b, &stale, &cuts).is_none(), "the reference's trace refuses the stale key");
-    let plan = Plan::new(b, &honest, &cuts).expect("the reference accepts the latest keys");
-    let fact = plan.fact.digest();
-    assert_eq!(fact, last.keys.fact.digest(), "the segments state the credit's fact");
-    let mut total = 0;
-    for k in 0..plan.segments.len() {
-        total += run_segment(b, &plan.segments, k, &fact).unwrap_or_else(|e| panic!("segment {k}: {e}"));
-    }
-    eprintln!("the last payment's bundle in {} segments: {total} cycles", plan.segments.len());
-    // The certificate's segment, its state naming the stale key.
-    let cert_a = plan
-        .segments
-        .iter()
-        .position(|g| g.steps.iter().any(|(st, _)| st.kind == vault_step::bundle_stream::RunKind::Sig(vault_step::bundle_stream::Sig::CertA)))
-        .expect("the segment holding A's certificate");
-    let mut segs = plan.segments.clone();
-    segs[cert_a].from.ahead.signers.prev_a = stale_key;
-    for (st, _) in segs[cert_a].steps.iter_mut() {
-        st.ahead.signers.prev_a = stale_key;
-    }
-    assert!(run_segment(b, &segs, cert_a, &fact).is_err(), "a certificate checked under a stale predecessor");
-}
-
-#[test]
-fn a_credit_naming_a_stale_predecessor_is_refused() {
-    // The last credit's acceptance fact naming B's key from two payments back as its certificate's signer: the
-    // step's opening of the latest predecessor does not give it.
-    let f = fields();
-    let d = debits(&f);
-    let mut cs = credits(&f, &d);
-    let stale_key = cs[1].keys.fact.ek_pk_a;
-    let last = &mut cs[3];
-    last.keys.fact.prev_a = stale_key;
-    assert!(credit_part(last).is_err(), "the reference takes a stale predecessor");
-    let (witness, public) = credit_hints(last);
-    common::refused(&econ_program(), "a stale predecessor", &witness, public);
 }

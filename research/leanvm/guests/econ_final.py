@@ -240,11 +240,8 @@ def ef_carry(step, sd0, sd1, carry):
     ov = HeapBuf(16)
     au = HeapBuf(12)
     crm = HeapBuf(600)
-    crv = HeapBuf(10)
-    kpv = HeapBuf(20)
-    aav = HeapBuf(16)
-    fpa = HeapBuf(28)
-    fso = HeapBuf(16)
+    crv = HeapBuf(6)
+    fso = HeapBuf(12)
     fcs = HeapBuf(24)
     # The step it merges: a step, never a carry.
     assert step[GEN ** 0] == 2
@@ -443,9 +440,10 @@ def ef_carry(step, sd0, sd1, carry):
             oh[GEN] = a1
     else:
         if credit == 1:
-            # A credit's statement (es_credit): the common fields, then the payer's terms, cleared digest and C, the
-            # acceptance evidence's address, the amount and the acceptance part, hinted and bound by the hash.
-            hint_witness(crv[0:10], "ef_credit_owed")
+            # A credit's statement (es_credit): the common fields, then the payer's terms, genesis and device (crv), the
+            # payer's position (eight bytes, little-endian: its cell is the payer carry's cell 1) and the amount,
+            # hinted and bound by the hash.
+            hint_witness(crv[0:6], "ef_credit_owed")
             for k in unroll(0, 33):
                 crm[GEN ** k] = EF_TAG_CREDIT[k]
             fo_put32(crm, 33, step[GEN ** 4], step[GEN ** 5])
@@ -461,62 +459,38 @@ def ef_carry(step, sd0, sd1, carry):
             fo_put32(crm, 329, step[GEN ** 24], step[GEN ** 25])
             fo_put32(crm, 361, ov[GEN ** 6], ov[GEN ** 7])
             fo_put32(crm, 393, step[GEN ** 18], step[GEN ** 19])
-            for f in unroll(0, 4):
+            for f in unroll(0, 3):
                 fo_put32(crm, 425 + 32 * f, crv[GEN ** (2 * f)], crv[GEN ** (2 * f + 1)])
+            pq = hint_witness("ef_payer_position")
+            fo_put_bytes(crm, 521, pq, 8)
             amt = hint_witness("ef_amount")
-            fo_put_bytes(crm, 553, amt, 8)
-            fo_put32(crm, 561, crv[GEN ** 8], crv[GEN ** 9])
-            cs0, cs1 = fo_hash(crm, 593)
+            fo_put_bytes(crm, 529, amt, 8)
+            cs0, cs1 = fo_hash(crm, 537)
             assert cs0 == step[GEN ** 32]
             assert cs1 == step[GEN ** 33]
-            # The acceptance part, opened: the owed list the step started, the payer's keys, both AKs, B's
-            # successor's embedded parent, the payer's genesis, device and position. B's AK is the claim's key, the
-            # key this register's authority fact proves.
-            hint_witness(kpv[0:20], "ef_credit_part")
-            kh = ef_chunk(kpv, 0, GEN ** 5, 64, 10)
-            assert kh[0] == crv[GEN ** 8]
-            assert kh[1] == crv[GEN ** 9]
-            for k in unroll(0, 4):
-                assert kpv[GEN ** (8 + k)] == ky[k]
-            # The payer's authority fact, for its AK (the payer's carry names it, cells 24-25).
-            hint_witness(aav[0:16], "ef_payer_authority")
-            fpa[1] = FX_KAUTH0
-            fpa[GEN] = FX_KAUTH1
-            fpa[GEN ** 2] = aav[1]
-            fpa[GEN ** 3] = aav[GEN]
-            for i in unroll(0, 4):
-                fpa[GEN ** (4 + i)] = kpv[GEN ** (14 + i)]
-            fpa[GEN ** 8] = aav[GEN ** 2]
-            fpa[GEN ** 9] = aav[GEN ** 3]
-            fpa[GEN ** 10] = FX_NET0
-            fpa[GEN ** 11] = FX_NET1
-            for i in unroll(0, 4):
-                fpa[GEN ** (12 + i)] = kpv[GEN ** (4 + i)]
-            for i in unroll(0, 12):
-                fpa[GEN ** (16 + i)] = aav[GEN ** (4 + i)]
-            pa = ef_chunk(fpa, 0, GEN ** 7, 64, 10)
-            # F_src: the payer's carry at its debit, owing nothing, on this network, holding these terms, this
-            # authority fact and these keys.
+            # F_src: the payer's carry at its debit, owing nothing, on this network, for the payer's genesis, device
+            # and position, holding these terms (the payer's debit statement with no authority policy, which itself
+            # names that genesis, device and position).
             fso[1] = FX_KSRC0
             fso[GEN] = FX_KSRC1
             fso[GEN ** 2] = step[GEN ** 2]
             fso[GEN ** 3] = step[GEN ** 3]
-            for i in unroll(0, 6):
-                fso[GEN ** (4 + i)] = kpv[GEN ** (14 + i)]
+            for i in unroll(0, 4):
+                fso[GEN ** (4 + i)] = crv[GEN ** (2 + i)]
+            fso[GEN ** 8] = pq
+            fso[GEN ** 9] = 0
             fso[GEN ** 10] = crv[1]
             fso[GEN ** 11] = crv[GEN]
-            fso[GEN ** 12] = pa[0]
-            fso[GEN ** 13] = pa[1]
-            fso[GEN ** 14] = kpv[GEN ** 2]
-            fso[GEN ** 15] = kpv[GEN ** 3]
-            fsr_ = ef_chunk(fso, 0, GEN ** 4, 64, 10)
-            # F_succ of a credit: the evidence at the successor address carries C over B's embedded parent and the
+            fsr_ = ef_chunk(fso, 0, GEN ** 3, 64, 10)
+            # F_succ of a credit: the evidence at the successor address carries C over its embedded parent and the
             # step's operation digest, and that operation, the payee's own, is what Core holds a credit's to
             # (semantic_write_set's Transfer arm, verify_credit_source's asset and amount): a transfer to this
             # register's device (the step's cells 6-7), of the step program's one token, of the credit's amount (the
             # statement's, opened above: the balance's delta and the payer's terms' amount in es_credit). The
-            # payer's cleared digest is not in it: Core compares the payer's operation with the bundle's request
-            # (the acceptance fact the step owes), never with the payee's own operation.
+            # embedded parent is the evidence's own, as the successor leaf reads it: no check outside the acceptance
+            # bundle reads it, so it is hinted here and not compared with anything.
+            bp = StackBuf(2)
+            hint_witness(bp, "ef_credit_parent")
             fcs[1] = FX_KCSUCC0
             fcs[GEN] = FX_KCSUCC1
             fcs[GEN ** 2] = ov[GEN ** 4]
@@ -525,8 +499,8 @@ def ef_carry(step, sd0, sd1, carry):
             fcs[GEN ** 5] = ov[GEN]
             fcs[GEN ** 6] = step[GEN ** 16]
             fcs[GEN ** 7] = step[GEN ** 17]
-            fcs[GEN ** 8] = kpv[GEN ** 12]
-            fcs[GEN ** 9] = kpv[GEN ** 13]
+            fcs[GEN ** 8] = bp[0]
+            fcs[GEN ** 9] = bp[1]
             for k in unroll(0, 4):
                 fcs[GEN ** (10 + k)] = ky[k]
             fcs[GEN ** 14] = ov[GEN ** 2]
@@ -539,16 +513,16 @@ def ef_carry(step, sd0, sd1, carry):
             for k in unroll(21, 24):
                 fcs[GEN ** k] = 0
             fc = ef_chunk(fcs, 0, GEN ** 6, 32, 10)
-            # After the list the step started: the authority's fact unless inherited, F_succ, F_src.
+            # The authority's fact unless inherited, F_succ, F_src.
             if inh == 1:
                 assert fa[0] == step[GEN ** 20]
                 assert fa[1] == step[GEN ** 21]
-                b0, b1 = fx_append(kpv[1], kpv[GEN], fc[0], fc[1])
+                b0, b1 = fx_append(FX_L0_0, FX_L0_1, fc[0], fc[1])
                 b0, b1 = fx_append(b0, b1, fsr_[0], fsr_[1])
                 oh[1] = b0
                 oh[GEN] = b1
             else:
-                a0, a1 = fx_append(kpv[1], kpv[GEN], fa[0], fa[1])
+                a0, a1 = fx_append(FX_L0_0, FX_L0_1, fa[0], fa[1])
                 a0, a1 = fx_append(a0, a1, fc[0], fc[1])
                 a0, a1 = fx_append(a0, a1, fsr_[0], fsr_[1])
                 oh[1] = a0
@@ -574,7 +548,11 @@ def ef_carry(step, sd0, sd1, carry):
             fo_put32(om, 488, ov[GEN ** 14], ov[GEN ** 15])
             amt = hint_witness("ef_amount")
             fo_put_bytes(om, 520, amt, 8)
-            st0, st1 = fo_hash(om, 528)
+            # The statement's last byte: whether the transfer carries the authority policy's tail (es_debit).
+            pol = hint_witness("ef_policy")
+            assert pol * pol == pol
+            om[GEN ** 528] = pol
+            st0, st1 = fo_hash(om, 529)
             assert st0 == step[GEN ** 32]
             assert st1 == step[GEN ** 33]
             # F_succ: the evidence at the successor address carries C, the step's operation digest and its cleared
@@ -643,9 +621,9 @@ def ef_carry(step, sd0, sd1, carry):
     h0, h1 = hx_fixed(he, step[GEN ** 34], step[GEN ** 35])
     carry[GEN ** 34] = h0
     carry[GEN ** 35] = h1
-    # ---- the EK keys: the step's.
-    carry[GEN ** 36] = step[GEN ** 36]
-    carry[GEN ** 37] = step[GEN ** 37]
+    # ---- cells 36-37: unused (zero) since the carry no longer holds EK keys.
+    carry[GEN ** 36] = 0
+    carry[GEN ** 37] = 0
     return
 
 
@@ -1322,7 +1300,7 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
     # list to the digest it states), then the facts of the evidence it holds; it states the list of them all. Each
     # signature is verified where its bytes are, in the leaf or segment that hashes them, never in a node of its own.
     lb = HeapBuf(2 * FX_KIDS + 12)
-    so = HeapBuf(16)
+    so = HeapBuf(12)
     rbs = HeapBuf(FX_KIDS * 2 * (FX_MAX + 1))
     cbs = HeapBuf(FX_KIDS * 2 * (FX_MAX + 1))
     lb[1] = FX_L0_0
@@ -1362,41 +1340,14 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
         else:
             lb[GEN ** (2 * c + 2)] = lb[GEN ** (2 * c)]
             lb[GEN ** (2 * c + 3)] = lb[GEN ** (2 * c + 1)]
-    # Research build (an experiment): an open facts node takes the acceptance fact and the source fact as given and
-    # states them (kind 6); it checks no child. No node takes kind 6: before one could, the node verifying the run and
-    # the payer's carry would have to assert the two.
+    # Research build (an experiment): an open facts node takes the source fact as given and states it (kind 6); it
+    # checks no child. No node takes kind 6: before one could, the node verifying the payer's carry would have to
+    # assert it.
     op = hint_witness("fx_open")
     assert op * op == op
-    ins = StackBuf(4)
-    # Research build: an acceptance bundle's fact, first after the children's lists (a credit's owed list has it
-    # before its authority, successor and source, so one node can state them all): a child that is a run of the bundle's segments from its
-    # first byte to its last (bundle_seg.py), whose end is the acceptance fact.
-    ac_on = hint_witness("fx_acc_on")
-    assert ac_on * ac_on == ac_on
-    if ac_on == 1:
-        af = StackBuf(2)
-        if op == 1:
-            hint_witness(af, "fx_acc_fact")
-        else:
-            xa = hint_witness("fx_acc")
-            assert ncg != 1
-            assert log(xa) < log(ncg)
-            bk = cv * xa ** stride * GEN ** off
-            assert bk[GEN ** 0] == 5
-            assert bk[GEN ** 6] == 1
-            assert bk[GEN ** 7] == 1
-            af[0] = bk[GEN ** 4]
-            af[1] = bk[GEN ** 5]
-        ins[0] = af[0]
-        ins[1] = af[1]
-        q0, q1 = fx_append(lb[GEN ** (2 * FX_KIDS)], lb[GEN ** (2 * FX_KIDS + 1)], af[0], af[1])
-        lb[GEN ** (2 * FX_KIDS + 2)] = q0
-        lb[GEN ** (2 * FX_KIDS + 3)] = q1
-    else:
-        ins[0] = 0
-        ins[1] = 0
-        lb[GEN ** (2 * FX_KIDS + 2)] = lb[GEN ** (2 * FX_KIDS)]
-        lb[GEN ** (2 * FX_KIDS + 3)] = lb[GEN ** (2 * FX_KIDS + 1)]
+    ins = StackBuf(2)
+    lb[GEN ** (2 * FX_KIDS + 2)] = lb[GEN ** (2 * FX_KIDS)]
+    lb[GEN ** (2 * FX_KIDS + 3)] = lb[GEN ** (2 * FX_KIDS + 1)]
     # The authority evidence's fact, after it.
     au = hint_witness("fx_auth_on")
     assert au * au == au
@@ -1476,7 +1427,7 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
         lb[GEN ** (2 * FX_KIDS + 8)] = lb[GEN ** (2 * FX_KIDS + 6)]
         lb[GEN ** (2 * FX_KIDS + 9)] = lb[GEN ** (2 * FX_KIDS + 7)]
     # A credit's source, after it: a carry child owing nothing (discharged), whose cells name the payer's network,
-    # genesis, device, position, terms, authority fact and keys.
+    # genesis, device, position and terms.
     so_on = hint_witness("fx_src_on")
     assert so_on * so_on == so_on
     if so_on == 1:
@@ -1491,33 +1442,34 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
             fq = fx_source_fact(car, so)
             sf[0] = fq[0]
             sf[1] = fq[1]
-        ins[2] = sf[0]
-        ins[3] = sf[1]
+        ins[0] = sf[0]
+        ins[1] = sf[1]
         q0, q1 = fx_append(lb[GEN ** (2 * FX_KIDS + 8)], lb[GEN ** (2 * FX_KIDS + 9)], sf[0], sf[1])
         lb[GEN ** (2 * FX_KIDS + 10)] = q0
         lb[GEN ** (2 * FX_KIDS + 11)] = q1
     else:
-        ins[2] = 0
-        ins[3] = 0
+        ins[0] = 0
+        ins[1] = 0
         lb[GEN ** (2 * FX_KIDS + 10)] = lb[GEN ** (2 * FX_KIDS + 8)]
         lb[GEN ** (2 * FX_KIDS + 11)] = lb[GEN ** (2 * FX_KIDS + 9)]
     own[GEN ** 0] = 4 + 2 * op
     own[GEN ** 1] = 0
     own[GEN ** 2] = lb[GEN ** (2 * FX_KIDS + 10)]
     own[GEN ** 3] = lb[GEN ** (2 * FX_KIDS + 11)]
-    # An open node's given facts; zero in a closed one.
-    own[GEN ** 4] = ins[0] * op
-    own[GEN ** 5] = ins[1] * op
-    own[GEN ** 6] = ins[2] * op
-    own[GEN ** 7] = ins[3] * op
+    # An open node's given source fact (cells 6-7; cells 4-5, once an acceptance fact, are zero); zero in a closed one.
+    own[GEN ** 4] = 0
+    own[GEN ** 5] = 0
+    own[GEN ** 6] = ins[0] * op
+    own[GEN ** 7] = ins[1] * op
     for i in unroll(8, 38):
         own[GEN ** i] = 0
     return
 
 
 def fx_source_fact(car, so):
-    # A credit's source fact: of a carry child owing nothing (discharged), whose cells name the payer's network,
-    # genesis, device, position, terms, authority fact and keys.
+    # A credit's source fact: of a carry child owing nothing (discharged), whose cells name the payer's network (2-3),
+    # genesis (4-5), device (6-7), position (cell 1) and terms (20-21: its step's statement, a debit's, which names
+    # that genesis, device and position itself).
     assert car[GEN ** 0] == 3
     assert car[GEN ** 32] == 0
     assert car[GEN ** 33] == 0
@@ -1529,11 +1481,7 @@ def fx_source_fact(car, so):
     so[GEN ** 9] = 0
     so[GEN ** 10] = car[GEN ** 20]
     so[GEN ** 11] = car[GEN ** 21]
-    so[GEN ** 12] = car[GEN ** 24]
-    so[GEN ** 13] = car[GEN ** 25]
-    so[GEN ** 14] = car[GEN ** 36]
-    so[GEN ** 15] = car[GEN ** 37]
-    fq = ef_chunk(so, 0, GEN ** 4, 64, 10)
+    fq = ef_chunk(so, 0, GEN ** 3, 64, 10)
     return fq
 
 

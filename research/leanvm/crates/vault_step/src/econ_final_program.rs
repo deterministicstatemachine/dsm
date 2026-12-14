@@ -101,6 +101,8 @@ pub struct Owed {
     pub to_device: D32,
     pub to_genesis: D32,
     pub amount: u64,
+    /// A transfer's: whether it carries the `OnlineChecked` authority policy's tail (its statement's last byte).
+    pub policy: bool,
     pub root_key: [u8; crate::spx::PK_BYTES],
     pub delegated_key: [u8; crate::spx::PK_BYTES],
     pub delegation_sign_digest: D32,
@@ -111,72 +113,21 @@ pub struct Owed {
     pub credit: Option<CreditOwed>,
 }
 
-/// What a credit's statement and owed facts name beyond the common fields: the payer's terms, cleared digest and C,
-/// the acceptance evidence's address, the amount, the acceptance part the step states (its preimage: the owed list
-/// the step started, the payer's keys, both AKs, B's successor's embedded parent, the payer's register at its
-/// debit), and the payer's authority fact's other values.
+/// What a credit's statement and owed facts name beyond the common fields: the payer's terms (its debit's statement),
+/// the payer's register at its debit (genesis, device, position), the amount, and the embedded parent of the payee's
+/// own successor evidence, which its successor fact names as the evidence holds it.
 #[derive(Clone, Debug)]
 pub struct CreditOwed {
     pub terms: D32,
-    pub cleared: D32,
-    pub payer_c: D32,
-    pub acceptance_addr: D32,
-    pub amount: u64,
-    pub part: D32,
-    pub list: D32,
-    pub payer_keys: D32,
-    pub ak_a: [u8; crate::spx::PK_BYTES],
-    pub ak_b: [u8; crate::spx::PK_BYTES],
-    pub b_parent: D32,
     pub payer: crate::credit_facts::PayerCarry,
-    pub payer_authority_addr: D32,
-    pub payer_authority_position: D32,
-    pub payer_root_key: [u8; crate::spx::PK_BYTES],
-    pub payer_delegated_key: [u8; crate::spx::PK_BYTES],
-    pub payer_delegation_sign_digest: D32,
-    pub payer_transition_sign_digest: D32,
+    pub amount: u64,
+    pub b_parent: D32,
 }
 
 impl CreditOwed {
-    /// The payer's authority fact: what its carry names (cells 24-25), for the AK the credit checks.
-    pub fn payer_authority(&self) -> D32 {
-        use crate::facts as fx;
-        fx::authority(
-            &self.payer_authority_addr,
-            &self.payer.genesis,
-            &self.payer.device,
-            &self.payer_authority_position,
-            &fx::network(fx::NETWORK),
-            &self.ak_a,
-            &self.payer_root_key,
-            &self.payer_delegated_key,
-            &self.payer_delegation_sign_digest,
-            &self.payer_transition_sign_digest,
-        )
-    }
-
-    /// The source fact: the payer's carry at its debit, owing nothing, on the register's network.
+    /// The source fact: the payer's carry at its debit, owing nothing, on the register's network, holding the terms.
     pub fn source(&self, network: &D32) -> D32 {
-        crate::credit_facts::source(
-            network,
-            &self.payer.genesis,
-            &self.payer.device,
-            self.payer.position,
-            &self.terms,
-            &self.payer_authority(),
-            &self.payer_keys,
-        )
-    }
-
-    /// The part's preimage as cells: list, payer's keys, AK_A, AK_B, B's embedded parent, payer's genesis, device,
-    /// position.
-    pub fn part_cells(&self) -> Vec<F128> {
-        let q = crate::credit_facts::position_value(self.payer.position);
-        [&self.list[..], &self.payer_keys, &self.ak_a, &self.ak_b, &self.b_parent, &self.payer.genesis, &self.payer.device, &q]
-            .concat()
-            .chunks(16)
-            .map(part)
-            .collect()
+        crate::credit_facts::source(network, &self.payer.genesis, &self.payer.device, self.payer.position, &self.terms)
     }
 }
 
@@ -206,6 +157,7 @@ impl Owed {
             to_device: [0; 32],
             to_genesis: [0; 32],
             amount: 0,
+            policy: false,
             root_key: a.root_key,
             delegated_key: a.delegated_key,
             delegation_sign_digest: a.delegation_sign_digest,
@@ -220,11 +172,14 @@ impl Owed {
         }
     }
 
-    /// A peer credit's: its own successor, authority and manifest, and the payer's terms and authority.
+    /// A peer credit's: its own successor, authority and manifest, the payer's terms and register, and the
+    /// embedded parent of its own successor evidence.
+    /// Refused, as Core refuses it (`provenance.rs` 956-972), when the payer's transfer carries an authority policy.
     pub fn of_credit(c: &crate::econ_program::CreditInputs<'_>) -> Result<Self, crate::econ::Refused> {
+        if c.payer.successor.authority_policy.is_some() {
+            return Err(crate::econ::Refused("a credit of a transfer that carries an authority policy"));
+        }
         let a = &c.authority;
-        let p = c.payer;
-        let part = crate::econ_program::credit_part(c)?;
         Ok(Self {
             c_dsm_plus: c.c_dsm_plus,
             sign_digest: crate::econ_program::credit_sign_digest(c),
@@ -235,30 +190,17 @@ impl Owed {
             to_device: [0; 32],
             to_genesis: [0; 32],
             amount: 0,
+            policy: false,
             root_key: a.root_key,
             delegated_key: a.delegated_key,
             delegation_sign_digest: a.delegation_sign_digest,
             transition_sign_digest: a.transition_sign_digest,
             faucet: None,
             credit: Some(CreditOwed {
-                terms: crate::econ_program::debit_statement(p, c.payer_position_prev, &c.payer_root_prev),
-                cleared: p.successor.cleared_operation_digest,
-                payer_c: p.successor.c_dsm_plus,
-                acceptance_addr: c.acceptance_addr,
-                amount: c.amount,
-                part: part.digest,
-                list: part.list,
-                payer_keys: c.keys.payer,
-                ak_a: c.keys.ak_a,
-                ak_b: c.keys.ak_b,
-                b_parent: c.keys.fact.b_parent,
+                terms: crate::econ_program::credit_terms(c.payer, c.payer_position_prev, &c.payer_root_prev),
                 payer: crate::econ_program::payer_carry(c),
-                payer_authority_addr: p.manifest.authority_addr,
-                payer_authority_position: p.manifest.authority_position,
-                payer_root_key: p.authority.root_key,
-                payer_delegated_key: p.authority.delegated_key,
-                payer_delegation_sign_digest: p.authority.delegation_sign_digest,
-                payer_transition_sign_digest: p.authority.transition_sign_digest,
+                amount: c.amount,
+                b_parent: c.embedded_parent,
             }),
         })
     }
@@ -276,6 +218,7 @@ impl Owed {
             to_device: s.to_device,
             to_genesis: s.to_genesis,
             amount: s.amount,
+            policy: s.authority_policy.is_some(),
             root_key: a.root_key,
             delegated_key: a.delegated_key,
             delegation_sign_digest: a.delegation_sign_digest,
@@ -326,12 +269,10 @@ pub fn owed_facts(step: &Slot, owed: &Owed, claim: &Claim) -> Vec<D32> {
         facts.push(authority_fact(step, owed, claim));
     }
     if let Some(c) = &owed.credit {
-        // A credit's, after the list its step started: its successor (with the embedded parent its acceptance names),
-        // the payer's carry. Of the payee's own operation the successor fact names what Core holds of it: a transfer
-        // to the register's own device (the step's), of the credit's asset (the step program's one token) and the
-        // credit's amount (the step's statement's, the balance's delta and the payer's terms' amount). The payer's
-        // cleared digest is not in it: Core compares the payer's operation with the bundle's request (the acceptance
-        // fact), never with the payee's own operation.
+        // A credit's: its successor (with the evidence's own embedded parent), the payer's carry. Of the payee's own
+        // operation the successor fact names what Core holds of it: a transfer to the register's own device (the
+        // step's), of the credit's asset (the step program's one token) and the credit's amount (the step's
+        // statement's, the balance's delta and the payer's terms' amount).
         facts.push(fx::credit_successor(
             &owed.successor_addr,
             &owed.c_dsm_plus,
@@ -369,8 +310,7 @@ pub fn owed_facts(step: &Slot, owed: &Owed, claim: &Claim) -> Vec<D32> {
 
 /// What a carry owes: the digest of [`owed_facts`].
 pub fn carry_owed(step: &Slot, owed: &Owed, claim: &Claim) -> D32 {
-    let start = owed.credit.as_ref().map_or_else(crate::facts::empty, |c| c.list);
-    owed_facts(step, owed, claim).iter().fold(start, |l, f| crate::facts::append(&l, f))
+    owed_facts(step, owed, claim).iter().fold(crate::facts::empty(), |l, f| crate::facts::append(&l, f))
 }
 
 /// The authority evidence the facts node opens: Core's encoding (`dsm/src/economic/authority.rs`) of one delegation
@@ -1074,8 +1014,8 @@ pub fn carry_history(step: &Slot, claim: &Claim, siblings: &[D32]) -> D32 {
 }
 
 /// The carry the merge makes of a step slot whose statement digest is `step_digest`, with the claim registered for
-/// it: kind 3, the step's fields, no storage evidence (cells 20-21 zero), the step's digest as its proof, the claim
-/// id, what stays owed, and the history root with this position written.
+/// it: kind 3, the step's fields, the step's terms (cells 20-21), the step's digest as its proof, the claim id, what
+/// stays owed, the history root with this position written, and cells 36-37 zero.
 pub fn carry(step: &Slot, step_digest: &D32, owed: &Owed, claim: &Claim, siblings: &[D32]) -> Slot {
     let owes = carry_owed(step, owed, claim);
     let mut out = *step;
@@ -1087,6 +1027,8 @@ pub fn carry(step: &Slot, step_digest: &D32, owed: &Owed, claim: &Claim, sibling
     out[30..32].copy_from_slice(&cells(&claim.entry_digest));
     out[32..34].copy_from_slice(&cells(&owes));
     out[34..36].copy_from_slice(&cells(&carry_history(step, claim, siblings)));
+    // Cells 36-37: unused (zero) since the carry holds no EK keys.
+    out[36..38].copy_from_slice(&[F128::from(0u128); 2]);
     out
 }
 
@@ -1159,22 +1101,10 @@ pub fn witness(claim: &[u8], step: &Slot, step_digest: &D32, owed: &Owed, siblin
             s.push("ef_owed", common.into_iter().chain(rest).flat_map(cells).collect());
             s.one("ef_kind", F128::from(0u128));
             s.one("ef_credit", F128::from(1u128));
+            s.push("ef_credit_owed", [&c.terms, &c.payer.genesis, &c.payer.device].into_iter().flat_map(cells).collect());
+            s.one("ef_payer_position", part(&c.payer.position.to_le_bytes()));
             s.one("ef_amount", part(&c.amount.to_be_bytes()));
-            s.push("ef_credit_owed", [&c.terms, &c.cleared, &c.payer_c, &c.acceptance_addr, &c.part].into_iter().flat_map(cells).collect());
-            s.push("ef_credit_part", c.part_cells());
-            let key_cells = |k: &[u8; crate::spx::PK_BYTES]| -> Vec<F128> { k.chunks(16).map(part).collect() };
-            s.push(
-                "ef_payer_authority",
-                [
-                    cells(&c.payer_authority_addr).to_vec(),
-                    cells(&c.payer_authority_position).to_vec(),
-                    key_cells(&c.payer_root_key),
-                    key_cells(&c.payer_delegated_key),
-                    cells(&c.payer_delegation_sign_digest).to_vec(),
-                    cells(&c.payer_transition_sign_digest).to_vec(),
-                ]
-                .concat(),
-            );
+            s.push("ef_credit_parent", cells(&c.b_parent).to_vec());
         }
         (None, None) => {
             let rest = [&owed.cleared, &owed.to_device, &owed.to_genesis];
@@ -1182,6 +1112,7 @@ pub fn witness(claim: &[u8], step: &Slot, step_digest: &D32, owed: &Owed, siblin
             s.one("ef_kind", F128::from(0u128));
             s.one("ef_credit", F128::from(0u128));
             s.one("ef_amount", part(&owed.amount.to_be_bytes()));
+            s.one("ef_policy", F128::from(u128::from(owed.policy)));
         }
         (Some(f), _) => {
             let rest = [&f.release_addr, &f.release_sign_digest, &f.entry_sign_digest];
