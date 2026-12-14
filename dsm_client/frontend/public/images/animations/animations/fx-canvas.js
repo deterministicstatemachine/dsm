@@ -347,7 +347,7 @@
             this.readPalette();
             if (this._cur && this._cv && this._connected) {
               this._lastF = -1;
-              if (!this._raf) this._raf = requestAnimationFrame(this._step);
+              this._wakeNow();
             }
           });
           this._themeMo.observe(document.documentElement, { attributes: true, attributeFilter: ['style', 'data-theme'] });
@@ -368,6 +368,13 @@
       if (this._ro) { try { this._ro.disconnect(); } catch (e) {} }
       if (this._themeMo) { try { this._themeMo.disconnect(); } catch (e) {} this._themeMo = null; }
       if (this._raf) { cancelAnimationFrame(this._raf); this._raf = null; }
+      if (this._timer) { clearTimeout(this._timer); this._timer = null; }
+    }
+
+    // The next step at once (a redraw after a resize, a theme change or a new scene).
+    _wakeNow() {
+      if (this._timer) { clearTimeout(this._timer); this._timer = null; }
+      if (!this._raf && this._connected) this._raf = requestAnimationFrame(this._step);
     }
 
     fitScale() {
@@ -392,7 +399,7 @@
       if (this._cv.height !== H) { this._cv.height = H; this._lastF = -1; }
       this._cv.style.width = (160 * s) + 'px';
       this._cv.style.height = (H * s) + 'px';
-      if (this._cur && !this._raf && this._connected) this._raf = requestAnimationFrame(this._step);
+      if (this._cur) this._wakeNow();
     }
 
     attributeChangedCallback(name, oldV, newV) {
@@ -1496,7 +1503,7 @@
       this._t0 = performance.now();
       this._lastF = -1;
       this._ended = false;
-      if (!this._raf) this._raf = requestAnimationFrame(this._step);
+      this._wakeNow();
     }
 
     _step = () => {
@@ -1523,7 +1530,16 @@
           try { this.dispatchEvent(new CustomEvent('fx-end', { detail: { name: this._cur, frames: a.frames } })); } catch (e) {}
         }
       }
-      if (f < last || a.holdBlink) this._raf = requestAnimationFrame(this._step);
+      // The picture changes only at the scene's own frame rate, so wake at the next frame's time rather than on
+      // every display refresh: a scene that holds and blinks forever would otherwise keep the page drawing at the
+      // display's rate for as long as it is on screen.
+      if (f < last || a.holdBlink) {
+        const wait = Math.max(0, this._t0 + (f + 1) * 1000 / this.fps() - performance.now());
+        this._timer = setTimeout(() => {
+          this._timer = null;
+          if (this._connected && !this._raf) this._raf = requestAnimationFrame(this._step);
+        }, wait);
+      }
     };
   }
 
