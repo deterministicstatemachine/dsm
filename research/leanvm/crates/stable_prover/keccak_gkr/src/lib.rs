@@ -12,8 +12,8 @@
 //!
 //! # Prover
 //!
-//! The witness is every round's state before `chi`, sliced by bit position: a word is one position of 64
-//! instances, a block one of 512 ([`witness`]), held a few layers' rounds at a time. A layer (`layer.rs`, whose steps the items name) walks it three
+//! The witness holds every round's state before `chi`, sliced by bit position: a word is one position of 64
+//! instances, a block one of 512 ([`witness`]). A layer (`layer.rs`, whose steps the items name) walks it three
 //! times:
 //!
 //! - `product.rs`, step 1: each product meets its position's weight bit by bit, as byte maps of the weights;
@@ -85,19 +85,11 @@ impl Witness {
 
         let mut tables = table::Tables::new(shape);
         let mut claim = first.clone();
-        let mut window = None;
         for step in 0..shape.depth {
-            if step.is_multiple_of(witness::WINDOW) {
-                // The window before is dropped first: two are never held.
-                drop(window.take());
-                let steps = step..(step + witness::WINDOW).min(shape.depth);
-                window = Some(tracing::info_span!("Window").in_scope(|| self.window(steps)));
-            }
-            let window = window.as_ref().expect("a window over the step");
             claim =
-                tracing::info_span!("Layer", step).in_scope(|| layer::prove_layer(ps, window, step, &claim, &mut tables));
+                tracing::info_span!("Layer", step).in_scope(|| layer::prove_layer(ps, self, step, &claim, &mut tables));
         }
-        drop((window, tables));
+        drop(tables);
 
         let _span = tracing::info_span!("Openings").entered();
         let outputs = (shape.segments() > 1).then(|| open::open_outputs(ps, shape, &output.instance, &first, words));
