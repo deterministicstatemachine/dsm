@@ -8,7 +8,9 @@
 #   the economic aggregation API needs (the aggregation crate's dependency closure, plus `allocator`, which two of
 #   them name as a dev-dependency), the guests the programs are compiled from, and the workspace manifest.
 # - Copies Core's repeated-payments vector (VECTORS, produced by Core's own tests on the source branch, whose Core
-#   source is main's) into research/leanvm_econ/vectors, for the SDK's econ-proof tests; Core's tree is not touched.
+#   source is main's) and the faucet reserve's lineage vector (RESERVE_VECTORS, Core's verdicts written outside Core
+#   by research/reserve_vectors) into research/leanvm_econ/vectors, for the SDK's econ-proof tests; Core's tree is
+#   not touched.
 # - The workspace version becomes ECON_VERSION, so Cargo keeps these packages apart from research/leanvm's (same
 #   names, semver-incompatible versions). The SDK names them under renamed keys (econ_aggregation, ...).
 # - Writes research/leanvm_econ/VENDORED_FROM with the source branch and commit.
@@ -18,6 +20,8 @@ set -euo pipefail
 
 ECON_VERSION="0.4.0"
 VECTORS=(economic_credit_repeated.bin)
+# The faucet reserve's lineage vector (Core's verdicts, written outside Core by research/reserve_vectors).
+RESERVE_VECTORS=(reserve_lineage.bin)
 CRATES=(
     aggregation
     allocator
@@ -63,6 +67,9 @@ done
 for v in "${VECTORS[@]}"; do
     paths+=("dsm_client/deterministic_state_machine/dsm/tests/vectors/$v")
 done
+for v in "${RESERVE_VECTORS[@]}"; do
+    paths+=("research/reserve_vectors/vectors/$v")
+done
 
 tmp="$(mktemp -d)"
 trap 'rm -r "$tmp"' EXIT
@@ -79,6 +86,9 @@ mkdir -p "$dst/vectors"
 cp -R "$tmp/research/leanvm/crates" "$tmp/research/leanvm/guests" "$dst/"
 for v in "${VECTORS[@]}"; do
     cp "$tmp/dsm_client/deterministic_state_machine/dsm/tests/vectors/$v" "$dst/vectors/"
+done
+for v in "${RESERVE_VECTORS[@]}"; do
+    cp "$tmp/research/reserve_vectors/vectors/$v" "$dst/vectors/"
 done
 cp "$tmp/research/leanvm/LICENSE-APACHE" "$tmp/research/leanvm/LICENSE-MIT" "$dst/"
 
@@ -106,7 +116,7 @@ branch: ${branch:-unknown}
 commit: $full
 version: $ECON_VERSION
 crates: ${CRATES[*]}
-vectors: ${VECTORS[*]} (from dsm_client/deterministic_state_machine/dsm/tests/vectors at that commit)
+vectors: ${VECTORS[*]} (from dsm_client/deterministic_state_machine/dsm/tests/vectors at that commit), ${RESERVE_VECTORS[*]} (from research/reserve_vectors/vectors at that commit)
 also: guests/, the workspace manifest (members trimmed, version $ECON_VERSION), the two licence files
 script: scripts/vendor_leanvm_econ.sh
 EOF

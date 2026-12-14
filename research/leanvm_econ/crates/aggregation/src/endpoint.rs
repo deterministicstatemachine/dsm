@@ -97,3 +97,151 @@ pub fn accept_head_from(
     }
     Ok(finality)
 }
+
+// ── The reserve's head ──────────────────────────────────────────────────────
+
+/// A successor cell of a reserve state as Core's `resolve_successor` reads it (`SuccessorRead`), from the wallet's
+/// own reads: the SDK maps Core's reading into this. `Final` and `LeaderHeld` carry the child state's root and the
+/// release's address Core's reading names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReserveCell {
+    /// A release holds the cell, final.
+    Final { child_root: [u8; 32], release_addr: [u8; 32] },
+    /// A release holds the cell at the leader, not final yet: no other release will ever be final there.
+    LeaderHeld { child_root: [u8; 32], release_addr: [u8; 32] },
+    /// No release holds the cell.
+    Open,
+    /// The cell could not be read: a network status, never an answer.
+    Unavailable,
+}
+
+/// The two reserve states whose successor cells the wallet reads for a carry at generation g, each as Core builds it
+/// with `NativeReserveState::at_generation(generation, predecessor)` from the reserve's genesis: R_{g-1} (generation
+/// g − 1, predecessor step_{g−1}) and R_g (generation g, predecessor step_g).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReserveCellsToRead {
+    pub parent: (u64, [u8; 32]),
+    pub head: (u64, [u8; 32]),
+}
+
+/// What the wallet reads for a carry; None at generation 0, which is R_0 itself and never a carry (no proven carry
+/// has it, and `accept_reserve_head` refuses it), so it has no parent cell to read.
+pub fn reserve_cells_to_read(c: &vault_step::reserve::Carry) -> Option<ReserveCellsToRead> {
+    let parent = c.generation.checked_sub(1)?;
+    Some(ReserveCellsToRead { parent: (parent, c.step_prev), head: (c.generation, c.step) })
+}
+
+/// Why an endpoint refuses a reserve carry as a head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReserveHeadRefused {
+    /// The proof states no reserve-lineage carry.
+    NotAReserveCarry,
+    /// The carry still owes its release's entry's authority fact.
+    Owes,
+    /// The proof does not verify against the statement.
+    ProofInvalid,
+    /// The carry is of a reserve under another set than the wallet's committed one.
+    AnotherSet,
+    /// The carry's root is not the reserve's state at its generation and step (Core's `at_generation`).
+    NotTheState,
+    /// The parent's successor cell holds another release (final or at the leader) than the carry's: DSM's reserve
+    /// never had this state.
+    ParentHoldsAnother,
+    /// The parent's successor cell holds no release: DSM's reserve never had this state.
+    ParentOpen,
+    /// The carry is at a generation before the one the wallet kept.
+    KeptIsLater,
+    /// The carry is at the kept generation but is not the kept carry.
+    NotTheKeptHead,
+    /// The carry is past the kept generation and came with no history witness.
+    NoAncestry,
+    /// The kept carry's leaf is not in the carry's history by the witness given.
+    NotAnAncestor,
+}
+
+/// What the head cell says of a carry that is DSM's: each of Core's four readings its own outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReserveHead {
+    /// The head's cell is `Open`: the carry's state is DSM's current reserve state. A claimant signs on it.
+    Current(vault_step::reserve::Carry),
+    /// The head's cell is `Final`: a later release is final, and the carry is behind. Take RC_{g+1} and start again.
+    Behind(vault_step::reserve::Carry),
+    /// A cell read is `LeaderHeld` by the carry's release (the parent's) or by a later one (the head's): not final
+    /// yet; read again.
+    Pending,
+    /// A cell could not be read: read again.
+    Unavailable,
+}
+
+/// The endpoint's whole check of a reserve carry: a reserve-lineage carry owing nothing, its proof verified once, of
+/// the wallet's committed set, its root the state at its generation and step; then Core's readings of two cells, from
+/// the wallet's own reads ([`reserve_cells_to_read`]): the parent's successor cell `Final` with the carry's child root
+/// and release, and the head's own, whose reading decides [`ReserveHead`]. Nothing before the parent is read.
+pub fn accept_reserve_head(
+    claims: &EconomicClaims,
+    proof: &AggregateProof,
+    committed_set: &[u8; 32],
+    parent: ReserveCell,
+    head: ReserveCell,
+) -> Result<ReserveHead, ReserveHeadRefused> {
+    let s = claims.economic.as_ref().ok_or(ReserveHeadRefused::NotAReserveCarry)?;
+    let c = crate::reserve::carry_of(s).ok_or(ReserveHeadRefused::NotAReserveCarry)?;
+    if c.owed != [0; 32] {
+        return Err(ReserveHeadRefused::Owes);
+    }
+    if !proof.verify_economic(claims) {
+        return Err(ReserveHeadRefused::ProofInvalid);
+    }
+    if c.storage_set_id != *committed_set {
+        return Err(ReserveHeadRefused::AnotherSet);
+    }
+    if vault_step::reserve::root_at(&c.storage_set_id, c.generation, &c.step) != Some(c.root) || c.generation == 0 {
+        return Err(ReserveHeadRefused::NotTheState);
+    }
+    match parent {
+        ReserveCell::Final { child_root, release_addr } if (child_root, release_addr) == (c.root, c.step) => {}
+        ReserveCell::LeaderHeld { child_root, release_addr } if (child_root, release_addr) == (c.root, c.step) => {
+            return Ok(ReserveHead::Pending);
+        }
+        ReserveCell::Final { .. } | ReserveCell::LeaderHeld { .. } => return Err(ReserveHeadRefused::ParentHoldsAnother),
+        ReserveCell::Open => return Err(ReserveHeadRefused::ParentOpen),
+        ReserveCell::Unavailable => return Ok(ReserveHead::Unavailable),
+    }
+    Ok(match head {
+        ReserveCell::Open => ReserveHead::Current(c),
+        ReserveCell::Final { .. } => ReserveHead::Behind(c),
+        ReserveCell::LeaderHeld { .. } => ReserveHead::Pending,
+        ReserveCell::Unavailable => ReserveHead::Unavailable,
+    })
+}
+
+/// A later reserve carry, the wallet having kept one it authenticated before: the carry must contain the kept one.
+/// Past the kept generation, the kept carry's leaf (its set, X, step, generation and d) must be a leaf of the carry's
+/// history root by `ancestry`, its 32 siblings; at the kept generation the carry must be the kept one. Then
+/// [`accept_reserve_head`].
+pub fn accept_reserve_head_from(
+    kept: &vault_step::reserve::Carry,
+    claims: &EconomicClaims,
+    proof: &AggregateProof,
+    committed_set: &[u8; 32],
+    parent: ReserveCell,
+    head: ReserveCell,
+    ancestry: Option<&FixedWitness>,
+) -> Result<ReserveHead, ReserveHeadRefused> {
+    let s = claims.economic.as_ref().ok_or(ReserveHeadRefused::NotAReserveCarry)?;
+    let c = crate::reserve::carry_of(s).ok_or(ReserveHeadRefused::NotAReserveCarry)?;
+    if c.generation < kept.generation {
+        return Err(ReserveHeadRefused::KeptIsLater);
+    }
+    if c.generation == kept.generation {
+        if (c.storage_set_id, c.root, c.digest, c.step) != (kept.storage_set_id, kept.root, kept.digest, kept.step) {
+            return Err(ReserveHeadRefused::NotTheKeptHead);
+        }
+    } else {
+        let witness = ancestry.ok_or(ReserveHeadRefused::NoAncestry)?;
+        if !fixed_holds(&c.history, &kept.entry(), witness) {
+            return Err(ReserveHeadRefused::NotAnAncestor);
+        }
+    }
+    accept_reserve_head(claims, proof, committed_set, parent, head)
+}

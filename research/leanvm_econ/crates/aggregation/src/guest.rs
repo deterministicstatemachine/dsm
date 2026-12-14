@@ -185,6 +185,11 @@ const BOUND_PAD: &str = "    dbg_pad = StackBuf(5)
 /// state it ends at or, ended, the successor fact, 6 whether it starts the evidence, 7 whether it ends it. A segment
 /// that is not the evidence's first extends a child that is such a run.
 ///
+/// A slot with a reserve step (`ec_rstep`, research build) holds a **reserve-lineage carry** (kind 8,
+/// `claims::EconomicKind::Reserve`; `vault_step::reserve`): release n's fact from a facts child, extending the child that
+/// is RC_{n-1} owing nothing, or R_0 at n = 1; owing its release's entry's authority fact until a discharge proves it.
+/// No other arm takes a child of mark 8, and the reserve step takes no child of another mark.
+///
 /// A slot with a merge holds a **carry** (kind 3): the node verified a child stated as a step, and the registered
 /// claim names that step's fields (`ef_carry`). It takes no storage evidence: which claim DSM accepted is the
 /// receiving endpoint's reading of the head's cell. The carry is the step's fields, cell 20 zero, the digest this node
@@ -206,9 +211,12 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
     ec_sseg = hint_witness("ec_sseg")
     assert ec_sseg * ec_sseg == ec_sseg
     assert (ec_on + ec_merge + ec_facts + ec_disch) * ec_sseg == 0
+    ec_rstep = hint_witness("ec_rstep")
+    assert ec_rstep * ec_rstep == ec_rstep
+    assert (ec_on + ec_merge + ec_facts + ec_disch + ec_sseg) * ec_rstep == 0
     # The window tables (TAB), filled where a node reads them: T_0, the SPX constants and T_1..T_3 in a merge, a facts
-    # list and a successor evidence segment. The flags are exclusive, so their sum is one or zero.
-    ec_tab = ec_merge + ec_facts + ec_sseg
+    # list, a successor evidence segment and a reserve step. The flags are exclusive, so their sum is one or zero.
+    ec_tab = ec_merge + ec_facts + ec_sseg + ec_rstep
     if ec_tab == 1:
         sx_tab_fill0(tabs)
         sx_tab_fill123(tabs)
@@ -317,8 +325,14 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
                         for i in unroll(8, EC_CELLS):
                             own_econ[GEN ** i] = 0
                     else:
-                        for i in unroll(0, EC_CELLS):
-                            own_econ[GEN ** i] = 0
+                        if ec_rstep == 1:
+                            # Research build: the reserve step (econ_final.py, rs_step): a reserve
+                            # release's fact, from a facts child, extending the reserve-lineage carry
+                            # among the children (mark 8) or R_0. It states mark 8.
+                            rs_step(child_vaults, n_children_g, child_pi, own_econ, VS_ALL, EC_OFF)
+                        else:
+                            for i in unroll(0, EC_CELLS):
+                                own_econ[GEN ** i] = 0
 "#;
 
 fn first_source() -> String {

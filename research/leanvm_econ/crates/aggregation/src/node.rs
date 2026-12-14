@@ -181,6 +181,9 @@ pub struct EconomicFacts {
     /// Research build: a credit's source, the child that is the payer's carry owing nothing; its fact after the
     /// release's.
     pub source: Option<usize>,
+    /// Research build: a faucet claim's reserve fact F_res, from the child that is the reserve-lineage carry RC_n
+    /// owing nothing (`vault_step::reserve::claim_fact`); its fact after the source's.
+    pub reserve: Option<usize>,
 }
 
 /// Research build: the run of successor evidence's segments a facts node takes as a child ([`EconomicFacts::successor_run`]).
@@ -217,6 +220,22 @@ pub struct EconomicDischarge {
     pub facts: usize,
 }
 
+/// Research build: the reserve step RS_n (`vault_step::reserve::reserve_step`, `guests/econ_final.py` `rs_step`):
+/// release n, whose fact the facts child states as its whole list, extending the child that is RC_{n-1} owing nothing,
+/// or R_0 at n = 1 (`parent` none). It states the reserve-lineage carry of generation n owing its release's entry's
+/// authority fact; a discharge with the authority leaf over the entry's evidence makes it RC_n.
+pub struct EconomicReserveStep {
+    pub parent: Option<usize>,
+    pub facts: usize,
+    /// The release fact's values, as the release leaf states them (`vault_step::reserve::release_read`).
+    pub release: vault_step::facts::Release,
+    /// The entry's authority values the authority leaf over its evidence states.
+    pub authority: vault_step::reserve::EntryAuthority,
+    /// The 32 siblings of leaf n in the lineage's history before (`vault_step::history::Fixed` over the carries'
+    /// entries).
+    pub history: Vec<[u8; 32]>,
+}
+
 /// Research build: the second program's economic work other than a step.
 #[derive(Clone, Copy)]
 pub enum EconomicWork<'a> {
@@ -224,6 +243,7 @@ pub enum EconomicWork<'a> {
     Facts(&'a EconomicFacts),
     Discharge(&'a EconomicDischarge),
     SuccessorSegment(&'a EconomicSuccessorSegment<'a>),
+    ReserveStep(&'a EconomicReserveStep),
 }
 
 /// [`aggregate`], and, with `vault`, the vault steps proven in the same node (research build): at most
@@ -684,6 +704,7 @@ fn aggregate_node<P: Prover>(
         hints.push("ec_facts", vec![bit(matches!(economic_work, Some(EconomicWork::Facts(_))))]);
         hints.push("ec_discharge", vec![bit(matches!(economic_work, Some(EconomicWork::Discharge(_))))]);
         hints.push("ec_sseg", vec![bit(matches!(economic_work, Some(EconomicWork::SuccessorSegment(_))))]);
+        hints.push("ec_rstep", vec![bit(matches!(economic_work, Some(EconomicWork::ReserveStep(_))))]);
         #[cfg(feature = "bound-pad")]
         {
             let pad = std::env::var("DBG_PAD")
@@ -875,6 +896,18 @@ fn aggregate_node<P: Prover>(
                 &carry.anchors,
             ));
         }
+        hints.push("fx_res_on", vec![bit(facts.reserve.is_some())]);
+        if let Some(child) = facts.reserve {
+            let carry = child_economic
+                .get(child)
+                .copied()
+                .flatten()
+                .ok_or(AggregateError::InvalidInput("a reserve fact names a child with an economic statement"))?;
+            hints.push("fx_res", vec![count(child)]);
+            // The fact the program states from the child's cells, whatever its mark: the program refuses one that
+            // is not a reserve-lineage carry owing nothing.
+            all.push(crate::reserve::claim_fact_of_cells(&carry));
+        }
         economic = Some(EconomicStatement {
             kind: EconomicKind::Facts,
             network: vault_step::facts::list(&all),
@@ -894,6 +927,50 @@ fn aggregate_node<P: Prover>(
             owed: [0; 32],
             ..carry
         });
+    }
+    // Research build: the reserve step. The release fact's values, the parent carry's statement (the program reads its
+    // cells) and the digest this node rebuilt for it, which the step names as its parent.
+    if let Some(EconomicWork::ReserveStep(rs)) = economic_work {
+        use vault_step::reserve as rv;
+        hints.push("rs_facts", vec![count(rs.facts)]);
+        let parent = match rs.parent {
+            None => None,
+            Some(child) => {
+                let st = child_economic
+                    .get(child)
+                    .copied()
+                    .flatten()
+                    .ok_or(AggregateError::InvalidInput("a reserve step extends a child with an economic statement"))?;
+                hints.push("rs_carry", vec![count(child)]);
+                let commitment = children[child].1.commitment_of(version, &children[child].0, Some(&st));
+                // A child of another kind: the program refuses it at its mark; the cells are read as they are.
+                let carry = rv::Carry::of_digests(st.position, &st.digests().map(|d| *d)).unwrap_or(rv::Carry {
+                    generation: st.position,
+                    storage_set_id: st.network,
+                    root: st.genesis,
+                    digest: st.device,
+                    step: st.root_prev,
+                    step_prev: st.root,
+                    recipient_genesis: st.claim_prev,
+                    recipient_device: st.proof_prev,
+                    operation_digest: st.operation,
+                    position: 0,
+                    key: [0; vault_step::spx::PK_BYTES],
+                    authority: st.authority,
+                    parent: st.parent,
+                    owed: st.owed,
+                    history: st.history,
+                });
+                Some((carry, commitment))
+            }
+        };
+        for (name, entries) in rv::step_hints(rs.parent.is_none(), &rs.release, &rs.authority, &rs.history) {
+            for entry in entries {
+                hints.push(&name, entry);
+            }
+        }
+        let stated = rv::reserve_step_unchecked(parent.as_ref().map(|(c, d)| (c, d)), &rs.release, &rs.authority, &rs.history);
+        economic = Some(crate::reserve::statement(&stated));
     }
     // Research build: the merge. The child stated as a step is merged (else the first child with a statement, which
     // the program refuses unless it is a step); its fields name the claim, and the digest this node rebuilt for it is

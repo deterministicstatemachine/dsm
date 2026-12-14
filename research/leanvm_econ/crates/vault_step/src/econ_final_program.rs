@@ -131,13 +131,13 @@ impl CreditOwed {
     }
 }
 
-/// What a faucet claim's statement and owed facts name beyond a transfer's common fields: the release funding it, the
-/// digests its claimant signed, and the reserve's generation it claims.
+/// What a faucet claim's statement and owed facts name beyond a transfer's common fields: the release funding it and
+/// the reserve's generation it claims. The digests its claimant signed are the release leaf's (its fact names them,
+/// under the reserve-lineage carry that proves the release): the merge's faucet arm reads neither, and the prover
+/// writes zeros to the owed cells after the release's address, which only the transfer arm reads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FaucetOwed {
     pub release_addr: D32,
-    pub release_sign_digest: D32,
-    pub entry_sign_digest: D32,
     pub generation: u64,
 }
 
@@ -164,8 +164,6 @@ impl Owed {
             transition_sign_digest: a.transition_sign_digest,
             faucet: Some(FaucetOwed {
                 release_addr: step.release.addr,
-                release_sign_digest: step.release.sign_digest,
-                entry_sign_digest: step.release.entry.sign_digest,
                 generation: step.witness.source.generation,
             }),
             credit: None,
@@ -289,23 +287,31 @@ pub fn owed_facts(step: &Slot, owed: &Owed, claim: &Claim) -> Vec<D32> {
     }
     match &owed.faucet {
         None => facts.push(fx::successor(&owed.successor_addr, &owed.c_dsm_plus, &digest_at(step, 16), &owed.cleared, key, &owed.sign_digest)),
+        // A faucet claim's: its successor, then F_res, the release at the address the step names being the reserve's
+        // step at the step's generation, releasing to this register at this position for its operation, its
+        // claimant the claim's key (proven from the reserve-lineage carry RC_n, `crate::reserve::claim_fact`).
         Some(f) => facts.extend([
             fx::faucet_successor(&owed.successor_addr, &owed.c_dsm_plus, &digest_at(step, 16), f.generation, key, &owed.sign_digest),
-            fx::release(&fx::Release {
-                addr: f.release_addr,
-                genesis: digest_at(step, 4),
-                device: digest_at(step, 6),
-                operation_digest: digest_at(step, 16),
-                storage_set_id: digest_at(step, 2),
-                key: *key,
-                entry_evidence_addr: owed.authority_addr,
-                entry_authority_position: digest_at(step, 24),
-                sign_digest: f.release_sign_digest,
-                entry_sign_digest: f.entry_sign_digest,
-            }),
+            fx::reserve_claim(
+                &f.release_addr,
+                f.generation,
+                &digest_at(step, 2),
+                &digest_at(step, 4),
+                &digest_at(step, 6),
+                slot_position(step),
+                &digest_at(step, 16),
+                key,
+            ),
         ]),
     }
     facts
+}
+
+/// The position a slot's cell 1 holds (its integer bits, the position cell).
+pub fn slot_position(step: &Slot) -> u64 {
+    let [lo, hi] = step[1].to_limbs();
+    assert_eq!(hi, 0, "a position cell");
+    lo
 }
 
 /// What a carry owes: the digest of [`owed_facts`].
@@ -668,10 +674,16 @@ fn require_reserve(s: &crate::econ::FaucetSuccessor) -> Option<()> {
     (s.reserve_id == crate::econ::era_reserve_id(crate::facts::NETWORK)).then_some(())
 }
 
-/// Research build: the reserve release a facts node opens at position 1: Core's encoding of a faucet claimant's
-/// release (`NativeReserveReleaseEnvelope`) of the network's reserve at generation 1, the payout of ERA, to position
-/// 1, its claimant's directory entry carrying authority evidence of the length the program is written for.
+/// Research build: the reserve release a facts node opens: Core's encoding of a faucet claimant's release
+/// (`NativeReserveReleaseEnvelope`) of the network's reserve, the payout of ERA, its generation and recipient position
+/// each a varint of one byte (1 to 127), its claimant's directory entry carrying authority evidence of the length the
+/// program is written for.
 pub const RELEASE_BYTES: usize = 201_868;
+/// Where the release's generation and recipient position (each one varint byte) sit in the envelope.
+pub const RELEASE_GENERATION_AT: usize = 73;
+pub const RELEASE_POSITION_AT: usize = 146;
+/// The largest generation and position the release leaf's one layout holds: a varint of one byte.
+pub const RELEASE_VALUE_MAX: u64 = 127;
 /// The release's message for its address, `H(DSM/native-reserve-release/v1 || 0 || envelope)`, in cells: its first
 /// byte is the envelope's at 30.
 const RL_CELLS: usize = 12_619;
@@ -685,6 +697,8 @@ pub fn release_template() -> Vec<Option<u8>> {
         [fixed(&[number << 3 | 2]), fixed(&varint(body.len())), body].concat()
     };
     let int = |number: u8, v: usize| -> Vec<Option<u8>> { [fixed(&[number << 3]), fixed(&varint(v))].concat() };
+    // The generation and the recipient position: a varint of one byte, read as a value (1 to 127).
+    let free_int = |number: u8| -> Vec<Option<u8>> { [fixed(&[number << 3]), free(1)].concat() };
     let entry_body = [
         field(1, free(32)),
         field(2, free(32)),
@@ -703,11 +717,11 @@ pub fn release_template() -> Vec<Option<u8>> {
     let body = [
         field(1, fixed(&era_reserve_id(crate::facts::NETWORK))),
         field(2, free(32)),
-        int(3, 1),
+        free_int(3),
         int(4, ERA_FAUCET_PAYOUT as usize),
         field(5, free(32)),
         field(6, free(32)),
-        int(7, 1),
+        free_int(7),
         field(8, free(32)),
         field(9, free(32)),
         field(10, claimant),
@@ -763,6 +777,10 @@ pub fn release_hints(envelope: &[u8]) -> Witness {
     }
     let (a, b) = RELEASE_CELLS;
     s.push("rl_cells", m[16 * a..16 * b].chunks(16).map(cell).collect());
+    // The generation and the position are not zero (Core's decoding refuses a zero varint written out): each one's
+    // inverse; none (zero) for a zero, a lie the program refuses.
+    let inv = |b: u8| if b == 0 { F128::from(0u128) } else { F128::from(u128::from(b)).inv() };
+    s.push("rl_nz", vec![inv(envelope[RELEASE_GENERATION_AT]), inv(envelope[RELEASE_POSITION_AT])]);
     // The keys of the entry: the AK, the first-inbox lock, the cell lock; Core's three distinct.
     let (ak, inbox, lock) = (&envelope[397..461], &envelope[102_018..102_082], &envelope[102_084..102_148]);
     for (a, b) in [(inbox, ak), (lock, ak), (lock, inbox)] {
@@ -794,6 +812,9 @@ pub fn release_fact_unchecked(envelope: &[u8]) -> D32 {
     let key: [u8; crate::spx::PK_BYTES] = envelope[221..285].try_into().expect("the key");
     crate::facts::release(&crate::facts::Release {
         addr: immutable_addr(TAG_RELEASE, envelope),
+        parent_root: d(40),
+        generation: u64::from(envelope[RELEASE_GENERATION_AT]),
+        position: u64::from(envelope[RELEASE_POSITION_AT]),
         genesis: d(79),
         device: d(113),
         operation_digest: d(149),
@@ -806,21 +827,52 @@ pub fn release_fact_unchecked(envelope: &[u8]) -> D32 {
     })
 }
 
-/// The fact for a release Core's checks accept from `R_0` of the network's reserve under `storage_set_id`, its two
-/// signatures included, every check but the entry's authority (owed as its fact): `None` when Core refuses it.
-pub fn release_fact_of(envelope: &[u8], storage_set_id: &D32) -> Option<D32> {
+/// Why a release has no fact ([`release_fact`]): each check its own reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseRefused {
+    /// Core's decoding refuses it (`econ::release`).
+    NotARelease,
+    /// It releases from another reserve than the network's era reserve.
+    NotTheEra,
+    /// Core's `release_entitled` refuses it, for the reason given.
+    NotEntitled(&'static str),
+    /// It is not in the release leaf's one layout: its length, a generation or position that is not one varint byte
+    /// from 1 to [`RELEASE_VALUE_MAX`], or its entry's evidence of another length.
+    NotTheLayout,
+    /// The release's signature, or its entry's, does not verify.
+    SignatureInvalid,
+}
+
+/// The fact for a release of the network's reserve in the program's layout, every check of Core's that is not about
+/// the state it succeeds (`release_entitled`), its two signatures included, but the entry's authority (owed as its
+/// fact); refused when Core refuses it or the layout is not the program's, with the reason. Which state it succeeds
+/// is the reserve step's (`crate::reserve::reserve_step`), from the parent root, generation and set the fact names.
+pub fn release_fact(envelope: &[u8]) -> Result<D32, ReleaseRefused> {
     use crate::econ::*;
-    if envelope.len() != RELEASE_BYTES {
-        return None;
+    let (r, parts) = release(envelope).map_err(|_| ReleaseRefused::NotARelease)?;
+    if r.reserve_id != era_reserve_id(crate::facts::NETWORK) {
+        return Err(ReleaseRefused::NotTheEra);
     }
-    let (r, parts) = release(envelope).ok()?;
-    release_succeeds(&ReserveState::genesis(crate::facts::NETWORK, storage_set_id), &r).ok()?;
-    (r.generation == 1 && r.recipient_position == 1 && parts.entry_evidence.len() == AUTHORITY_EVIDENCE_BYTES).then_some(())?;
-    (crate::spx::verifies(&r.claimant_key, &r.sign_digest, parts.signature)
+    release_entitled(&r).map_err(|e| ReleaseRefused::NotEntitled(e.0))?;
+    if !(envelope.len() == RELEASE_BYTES
+        && u64::from(envelope[RELEASE_GENERATION_AT]) == r.generation
+        && u64::from(envelope[RELEASE_POSITION_AT]) == r.recipient_position
+        && (1..=RELEASE_VALUE_MAX).contains(&r.generation)
+        && (1..=RELEASE_VALUE_MAX).contains(&r.recipient_position)
+        && parts.entry_evidence.len() == AUTHORITY_EVIDENCE_BYTES)
+    {
+        return Err(ReleaseRefused::NotTheLayout);
+    }
+    if !(crate::spx::verifies(&r.claimant_key, &r.sign_digest, parts.signature)
         && crate::spx::verifies(&r.entry.key, &r.entry.sign_digest, parts.entry_signature))
-    .then_some(())?;
-    Some(crate::facts::release(&crate::facts::Release {
+    {
+        return Err(ReleaseRefused::SignatureInvalid);
+    }
+    Ok(crate::facts::release(&crate::facts::Release {
         addr: r.addr,
+        parent_root: r.parent_root,
+        generation: r.generation,
+        position: r.recipient_position,
         genesis: r.recipient_genesis,
         device: r.recipient_device,
         operation_digest: r.recipient_operation_digest,
@@ -831,6 +883,11 @@ pub fn release_fact_of(envelope: &[u8], storage_set_id: &D32) -> Option<D32> {
         sign_digest: r.sign_digest,
         entry_sign_digest: r.entry.sign_digest,
     }))
+}
+
+/// [`release_fact`], its reason dropped: `None` when the release has no fact.
+pub fn release_fact_of(envelope: &[u8]) -> Option<D32> {
+    release_fact(envelope).ok()
 }
 
 pub fn placeholders() -> BTreeMap<String, String> {
@@ -874,23 +931,8 @@ pub fn placeholders() -> BTreeMap<String, String> {
         p.insert("RL_TAG_C_PLACEHOLDER".to_string(), list(tagged(TAG_DIRECTORY_ENTRY)));
         p.insert("RL_TAG_D_PLACEHOLDER".to_string(), list(tagged(TAG_AUTHORITY_EVIDENCE)));
         p.insert("RL_TAG_OUT_PLACEHOLDER".to_string(), list([TAG_STORAGE_OBJECT, &[0], TAG_RELEASE].concat()));
-        // R_0 of the network's reserve, its storage set (at 101 of the message) free.
-        let r0 = ReserveState::genesis(crate::facts::NETWORK, &[0; 32]);
-        let msg = [
-            &tagged(TAG_RESERVE_STATE)[..],
-            &r0.reserve_id,
-            &r0.policy_commit,
-            &r0.remaining.to_be_bytes(),
-            &r0.generation.to_be_bytes(),
-            &[0; 32],
-            &r0.predecessor,
-        ]
-        .concat();
-        assert_eq!(msg.len(), 172);
-        let at_set = msg.len() - 64;
-        assert_eq!(at_set, 108);
-        p.insert("RL_R0_PLACEHOLDER".to_string(), list(msg));
     }
+    p.extend(crate::reserve::placeholders());
     let template = authority_template();
     for ((at, n), name) in AUTHORITY_REGIONS.into_iter().zip(["A", "B", "C"]) {
         let fixed: Vec<(usize, u8)> =
@@ -1114,7 +1156,7 @@ pub fn witness(claim: &[u8], step: &Slot, step_digest: &D32, owed: &Owed, siblin
             s.one("ef_policy", F128::from(u128::from(owed.policy)));
         }
         (Some(f), _) => {
-            let rest = [&f.release_addr, &f.release_sign_digest, &f.entry_sign_digest];
+            let rest = [&f.release_addr, &[0u8; 32], &[0u8; 32]];
             s.push("ef_owed", common.into_iter().chain(rest).flat_map(cells).collect());
             s.one("ef_kind", F128::from(1u128));
             s.one("ef_credit", F128::from(0u128));

@@ -1019,9 +1019,8 @@ pub fn vector_steps<'a>(fields: &std::collections::BTreeMap<&str, &'a [u8]>) -> 
 // `verify_operation_write_set`'s faucet arm (`write_set.rs` 506, 1464-1487) and `verify_credit_source`'s native
 // reserve arm (`provenance.rs` 1190-1302), on the bytes of the vector's `first_*` fields. What this port does not
 // check, because Core decides it by reading storage and a proof states it once elsewhere: that the release is the
-// one established at the reserve's cell (`native_reserve_release`, provenance.rs 1210). It covers generation 1,
-// whose parent is the reserve's genesis `R_0`: a later generation's parent is the reserve's own carry, with no
-// reference here.
+// one established at the reserve's cell (`native_reserve_release`, provenance.rs 1210), and which reserve state the
+// release succeeds: both are the reserve-lineage carry's (`crate::reserve`), from which the claim's F_res is proven.
 
 pub const TAG_RESERVE_ID: &[u8] = b"DSM/native-reserve-id/v1";
 pub const TAG_RESERVE_GENESIS_STEP: &[u8] = b"DSM/native-reserve-genesis-step/v1";
@@ -1269,7 +1268,8 @@ pub fn release(envelope: &[u8]) -> Checked<(Release, ReleaseParts<'_>)> {
 }
 
 /// `release_constructible` from `parent`, the claimant's entitlement (`claimant_entitled`) but the entry's evidence
-/// and signature, which the caller owes: the state the release installs.
+/// and signature, which the caller owes: the state the release installs. In Core's order: the checks against the
+/// parent, then [`release_entitled`].
 pub fn release_succeeds(parent: &ReserveState, r: &Release) -> Checked<ReserveState> {
     require(r.reserve_id == parent.reserve_id, "release names another reserve")?;
     require(r.parent_root == parent.root(), "release does not succeed this reserve state")?;
@@ -1280,6 +1280,21 @@ pub fn release_succeeds(parent: &ReserveState, r: &Release) -> Checked<ReserveSt
     require(r.storage_set_id == parent.storage_set_id, "release names a foreign storage set")?;
     require(r.amount != 0, "release of zero")?;
     require(r.amount <= parent.remaining, "release exceeds what remains")?;
+    release_entitled(r)?;
+    Ok(ReserveState {
+        remaining: parent.remaining - r.amount,
+        generation: r.generation,
+        predecessor: r.addr,
+        ..*parent
+    })
+}
+
+/// Research build: what `release_constructible` checks of a release that is not about its parent: the claimant's
+/// device id, its entry naming the recipient and its key (`claimant_entitled` but the entry's evidence and
+/// signature), the payout. What the release leaf (`fx_release`) states a fact for, with the network's reserve id its
+/// template fixes; which state it succeeds is the reserve step's (`crate::reserve::reserve_step`).
+pub fn release_entitled(r: &Release) -> Checked<()> {
+    require(r.amount != 0, "release of zero")?;
     require(
         h(TAG_DEVID, &[&r.claimant_key, &r.claimant_att_a]) == r.recipient_device,
         "release signed by a key that is not the recipient device's",
@@ -1294,12 +1309,7 @@ pub fn release_succeeds(parent: &ReserveState, r: &Release) -> Checked<ReserveSt
     )?;
     require(h(TAG_DEVID, &[&e.key, &e.att_a]) == e.device, "names an AK its device id does not commit")?;
     require(r.amount == ERA_FAUCET_PAYOUT, "release of another amount than the faucet's")?;
-    Ok(ReserveState {
-        remaining: parent.remaining - r.amount,
-        generation: r.generation,
-        predecessor: r.addr,
-        ..*parent
-    })
+    Ok(())
 }
 
 /// `CreditSource::NativeReserveRelease`.
@@ -1440,7 +1450,8 @@ pub fn faucet_successor<'a>(evidence: &'a [u8], genesis: &D32, device: &D32) -> 
     ))
 }
 
-/// A faucet claim at position 1 every check but its signatures and the release's finality holds of.
+/// A faucet claim at position 1 every check but its signatures, the release's finality and the reserve state it
+/// succeeds holds of (the last is the reserve-lineage carry's: the claim owes F_res).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FaucetStep<'a> {
     pub claim: Claim,
@@ -1449,7 +1460,7 @@ pub struct FaucetStep<'a> {
     pub successor: FaucetSuccessor,
     pub authority: Authority,
     pub release: Release,
-    /// The reserve state the release installs.
+    /// The reserve state the release installs (its generation, its address as predecessor, under its set).
     pub reserve: ReserveState,
     /// The entry's authority evidence, when it is not the manifest's: proven on its own, its two signatures owed.
     pub entry_authority: Option<Authority>,
@@ -1458,8 +1469,10 @@ pub struct FaucetStep<'a> {
     pub owed: Vec<Signed<'a>>,
 }
 
-/// Every check of a peer on a faucet claim at position 1 but its signatures and the release's finality: the
-/// activation root, `advance_validated`, the faucet write set and the reserve release's provenance.
+/// Every check of a peer on a faucet claim at position 1 but its signatures, the release's finality and which reserve
+/// state the release succeeds: the activation root, `advance_validated`, the faucet write set and the reserve
+/// release's provenance. The last two are the reserve-lineage carry RC_n's (`crate::reserve::claim_fact`), which the
+/// claim's F_res is proven from.
 pub fn faucet_step_unsigned<'a>(i: &StepInputs<'a>, release_bytes: &'a [u8]) -> Checked<FaucetStep<'a>> {
     require(i.position_prev == 0 && i.root_prev == empty_root(), "not the activation state")?;
     let (claim, claim_signature) = claim(i.claim)?;
@@ -1511,9 +1524,15 @@ pub fn faucet_step_unsigned<'a>(i: &StepInputs<'a>, release_bytes: &'a [u8]) -> 
     // verify_credit_source, the native reserve arm.
     require(s.reserve_id == era_reserve_id(i.network), "NotTheCanonicalReserve")?;
     require(s.generation != 0, "GenerationIsGenesis")?;
-    require(s.generation == 1, "a generation past 1 rests on the reserve's carry, with no reference here")?;
+    // Which state the release succeeds, and that it is the reserve's step at its generation, is the reserve-lineage
+    // carry's (`crate::reserve`): the claim owes F_res, proven from RC_n. Here, every check of the release that is not
+    // about its parent.
     let (release, parts) = release(release_bytes)?;
-    let reserve = release_succeeds(&ReserveState::genesis(i.network, &i.storage_set_id), &release)?;
+    require(release.reserve_id == era_reserve_id(i.network), "release names another reserve")?;
+    require(release.storage_set_id == i.storage_set_id, "release names a foreign storage set")?;
+    release_entitled(&release)?;
+    let reserve = crate::reserve::state_at(&release.storage_set_id, release.generation, &release.addr)
+        .ok_or(Refused("release exceeds what remains"))?;
     require(release.reserve_id == s.reserve_id && release.generation == s.generation, "release names different coordinates")?;
     require(
         release.recipient_genesis == i.genesis && release.recipient_device == i.device && release.claimant_key == authority.key,

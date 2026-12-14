@@ -175,6 +175,7 @@ fn leaf_of() -> EconomicFacts {
         faucet_successor: None,
         release: None,
         source: None,
+        reserve: None,
         successor_run: None,
     }
 }
@@ -275,7 +276,7 @@ fn release_row(f: &Fields, variant: &str) -> [String; 6] {
     let s = step(f, variant);
     let i = &s.inputs;
     let envelope = s.release.expect("a faucet claim's release");
-    let release = efp::release_fact_of(envelope, &i.storage_set_id);
+    let release = efp::release_fact_of(envelope);
     let signed = signed_in(i.successor, &i.genesis, &i.device, &s.key);
     let successor = stream::faucet_successor_fact(i.successor, &i.genesis, &i.device, &s.key);
     if let Some(fixed) = efp::faucet_successor_fact_of(i.successor, &i.genesis, &i.device, &s.key) {
@@ -418,19 +419,21 @@ fn register_at_1() -> ((EconomicClaims, AggregateProof), vault_step::history::Fi
         }),
     )
     .expect("the faucet successor leaf");
-    let released = work(&[], EconomicWork::Facts(&EconomicFacts { release: Some(release.to_vec()), ..leaf_of() }))
-        .expect("the release leaf");
+    // F_res from the reserve-lineage carry RC_1 the release makes (its release leaf verifies the release's two
+    // signatures).
+    let rc1 = aggregation::reserve::extend::<StableProver>(None, release, &vault_step::history::Fixed::default().siblings(1))
+        .unwrap_or_else(|e| panic!("RC_1: {e:?}"))
+        .carry;
     let fa = efp::authority_fact_of(first.authority).expect("Core's authority");
     let fs = stream::faucet_successor_fact(first.successor, &first.genesis, &first.device, &o[3].key).expect("Core's claim");
-    let fr = efp::release_fact_unchecked(release);
     let two = work(
         &[authority, successor],
         EconomicWork::Facts(&EconomicFacts { kids: vec![(0, vec![fa]), (1, vec![fs])], ..leaf_of() }),
     )
     .expect("facts 1-2");
     let all = work(
-        &[two, released],
-        EconomicWork::Facts(&EconomicFacts { kids: vec![(0, vec![fa, fs]), (1, vec![fr])], ..leaf_of() }),
+        &[two, rc1],
+        EconomicWork::Facts(&EconomicFacts { kids: vec![(0, vec![fa, fs])], reserve: Some(1), ..leaf_of() }),
     )
     .expect("facts 1-3");
     let k1 = work(&[carry, all], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })).expect("discharge 1");
@@ -705,19 +708,21 @@ fn core_accepts_guest_refuses_authority_evidence_carrying_entries_core_does_not_
 // ── Shape 8 ─────────────────────────────────────────────────────────────────
 
 /// SHAPE 8. Core accepts a faucet claim at generation 2, one whose directory entry's evidence has a sibling in its
-/// inclusion proof, and one whose entry is a byte longer. The reference refuses the first; the guest has no release
+/// inclusion proof, and one whose entry is a byte longer. The first is accepted since the reserve-lineage carry: the
+/// claim owes F_res, the release's fact at its generation, which a facts node proves from RC_2
+/// (`vault_step::reserve`, `aggregation::reserve`), and its release leaf proves F_rel'. The guest has no release
 /// layout for the other two.
 #[test]
-fn core_accepts_guest_refuses_a_release_of_generation_two_or_with_another_entry() {
+fn core_accepts_guest_refuses_a_release_with_another_entry() {
     let f = fields(RELEASE);
     assert_eq!(
         ["second", "device", "counter"].map(|v| release_row(&f, v)).to_vec(),
         rows(&[
             [
                 "second",
-                "refuses: a generation past 1 rests on the reserve's carry, with no reference here",
-                "no fact",
-                "no proof",
+                "accepts",
+                "a fact",
+                "proves the fact",
                 "a fact",
                 "proves the fact",
             ],

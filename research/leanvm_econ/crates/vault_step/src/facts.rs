@@ -11,7 +11,10 @@ pub const TAG_LIST: &[u8] = b"DSM/economic-proof/facts/v1";
 pub const TAG_AUTHORITY: &[u8] = b"DSM/economic-proof/fact/authority/v1";
 pub const TAG_SUCCESSOR: &[u8] = b"DSM/economic-proof/fact/successor/v1";
 pub const TAG_FAUCET_SUCCESSOR: &[u8] = b"DSM/economic-proof/fact/faucet-successor/v1";
-pub const TAG_RELEASE_FACT: &[u8] = b"DSM/economic-proof/fact/reserve-release/v1";
+/// The release leaf's fact (`release`): v2 names the parent root, the generation and the position it read.
+pub const TAG_RELEASE_FACT: &[u8] = b"DSM/economic-proof/fact/reserve-release/v2";
+/// A faucet claim's reserve fact (`reserve_claim`), proven from the reserve-lineage carry RC_n.
+pub const TAG_RESERVE_CLAIM_FACT: &[u8] = b"DSM/economic-proof/fact/reserve-claim/v1";
 pub const TAG_CREDIT_SUCCESSOR: &[u8] = b"DSM/economic-proof/fact/credit-successor/v1";
 pub const TAG_NETWORK: &[u8] = b"DSM/economic-proof/network/v1";
 /// The network the merge is built for (Core's vectors'): an authority fact names it by `network(NETWORK)`.
@@ -109,14 +112,28 @@ pub fn faucet_successor(addr: &D32, c: &D32, od: &D32, generation: u64, key: &[u
     b3(&[&h(TAG_FAUCET_SUCCESSOR, &[]), addr, c, od, &g, key, signed])
 }
 
-/// Research build: what a reserve release's fact states. The release at `addr` releases the payout of ERA, at
-/// generation 1 from `R_0` of the network's reserve under `storage_set_id`, to (`genesis`, `device`) at position 1
-/// for the operation of digest `operation_digest`, its claimant `key` (the device's: its device id is `key` and the
-/// AttA the release carries), whose directory entry names that key, the device, and the authority evidence at
-/// `entry_evidence_addr` for `entry_authority_position`. The key signs `sign_digest` (the release) and
-/// `entry_sign_digest` (the entry): both signatures, in the release's own bytes, verify.
+/// A value a fact names in one cell, then a zero cell: its 8 bytes little-endian, then 24 zero bytes (the cell is the
+/// value's integer bits, as `position_cell` writes a position).
+pub fn value32(v: u64) -> D32 {
+    let mut out = [0u8; 32];
+    out[..8].copy_from_slice(&v.to_le_bytes());
+    out
+}
+
+/// Research build: what a reserve release's fact states (the release leaf, `fx_release`). The release at `addr`
+/// names `parent_root` as the reserve state it succeeds and `generation` as its own, and releases the payout of ERA
+/// of the network's reserve under `storage_set_id` to (`genesis`, `device`) at `position` for the operation of digest
+/// `operation_digest`, its claimant `key` (the device's: its device id is `key` and the AttA the release carries),
+/// whose directory entry names that key, the device, and the authority evidence at `entry_evidence_addr` for
+/// `entry_authority_position`. The key signs `sign_digest` (the release) and `entry_sign_digest` (the entry): both
+/// signatures, in the release's own bytes, verify. Which reserve state the release succeeds is not the leaf's: the
+/// reserve step (`reserve::reserve_step`, the guest's `rs_step`) compares `parent_root` and `generation` with the
+/// carry it extends.
 pub struct Release {
     pub addr: D32,
+    pub parent_root: D32,
+    pub generation: u64,
+    pub position: u64,
     pub genesis: D32,
     pub device: D32,
     pub operation_digest: D32,
@@ -129,9 +146,15 @@ pub struct Release {
 }
 
 pub fn release(r: &Release) -> D32 {
+    // The generation and the position share one 32-byte value: each a cell of its integer bits.
+    let mut nq = [0u8; 32];
+    nq[..8].copy_from_slice(&r.generation.to_le_bytes());
+    nq[16..24].copy_from_slice(&r.position.to_le_bytes());
     b3(&[
         &h(TAG_RELEASE_FACT, &[]),
         &r.addr,
+        &r.parent_root,
+        &nq,
         &r.genesis,
         &r.device,
         &r.operation_digest,
@@ -141,5 +164,34 @@ pub fn release(r: &Release) -> D32 {
         &r.entry_authority_position,
         &r.sign_digest,
         &r.entry_sign_digest,
+    ])
+}
+
+/// Research build: a faucet claim's reserve fact F_res. The reserve's lineage under `storage_set_id`, as a
+/// reserve-lineage carry owing nothing states it, has at `generation` the release at `addr` as its step, which
+/// releases the payout to (`genesis`, `device`) at `position` for the operation of digest `operation_digest`, its
+/// claimant `key`. The merge owes it for a faucet claim; a facts node proves it from the carry RC_n
+/// (`reserve::claim_fact` of the carry's cells).
+#[allow(clippy::too_many_arguments)]
+pub fn reserve_claim(
+    addr: &D32,
+    generation: u64,
+    storage_set_id: &D32,
+    genesis: &D32,
+    device: &D32,
+    position: u64,
+    operation_digest: &D32,
+    key: &[u8; PK_BYTES],
+) -> D32 {
+    b3(&[
+        &h(TAG_RESERVE_CLAIM_FACT, &[]),
+        addr,
+        &value32(generation),
+        storage_set_id,
+        genesis,
+        device,
+        &value32(position),
+        operation_digest,
+        key,
     ])
 }
