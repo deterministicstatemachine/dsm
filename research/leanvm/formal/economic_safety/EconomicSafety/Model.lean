@@ -178,9 +178,12 @@ theorem applyMuts_mem (σ : State U) (ms : List (Mutation U))
         exact hnd.1 (heq ▸ List.mem_map_of_mem hm')
     · exact ih _ hnd.2 hm'
 
-/-- The balance of asset `t` falls by `x`. -/
+/-- The balance of asset `t` falls by `x > 0` (`debit_delta`, PV:1009-1027): the pre-state is a
+balance leaf of `t`, and the post-state is a balance leaf of `t`, or absent when the balance falls to
+`0` (Core stores a zero balance as an absent leaf, PV:1015-1019, WS:1378-1383). -/
 def Debits (m : Mutation U) (t : U.Asset) (x : Nat) : Prop :=
-  ∃ b, m.pre = some (.balance t (b + x)) ∧ m.post = some (.balance t b)
+  0 < x ∧ ∃ b, m.pre = some (.balance t (b + x)) ∧
+    (m.post = some (.balance t b) ∨ (m.post = none ∧ b = 0))
 
 /-- The balance of asset `t` rises by `x` (an absent leaf counts as balance `0`). -/
 def Credits (m : Mutation U) (t : U.Asset) (x : Nat) : Prop :=

@@ -114,11 +114,12 @@ structure CoreModel (U : Sorts) (narrow : Step U → Deps U → Prop) where
     sourceId c = srcHash desc.G desc.D desc.p desc.i
   /-- **F8 Single consumption.** The source ids of one step are distinct (PV:1362-1366), and for
   each peer-debit source the step writes a consumed-source leaf with that id from absent, naming
-  this operation (PV:1368-1393). -/
+  its consumer (PV:1368-1393; Core names `economic_operation_id`, PV:1387, LN:1124-1134, which the
+  invariants do not read, so the field leaves the consumer free). -/
   F8_consume : ∀ s δ, narrow s δ → (s.w.sources.map sourceId).Nodup ∧
     ∀ c ∈ s.w.sources, ∀ desc, c.kind = .peerDebit desc →
       ∃ m ∈ s.w.muts, m.key = ckey (sourceId c) ∧ m.pre = none ∧
-        m.post = some (.consumed (sourceId c) s.w.opDigest)
+        ∃ o, m.post = some (.consumed (sourceId c) o)
   /-- **F9 Write-once.** No mutation of an accepted step has a consumed-source leaf as its
   pre-state (WS:1387; the boundary write sets accept only balance pre-states of their asset,
   WS:1869-1877). The paper states it of every write set; here it is stated of the accepted

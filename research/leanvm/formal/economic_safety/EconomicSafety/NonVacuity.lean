@@ -115,7 +115,7 @@ def model : CoreModel U narrow where
         simp only [src, SourceKind.peerDebit.injEq] at hk
         subst hk
         exact ⟨payer, debitM, (0 : Nat), 3, rfl, rfl, rfl, rfl,
-          ⟨7, by simp [debitM], by simp [debitM]⟩, rfl⟩
+          ⟨by decide, 7, by simp [debitM], .inl (by simp [debitM])⟩, rfl⟩
   F6_funding s δ j c desc d m t x h hc hk hd hm hdeb := by
     rcases h with ⟨rfl, -⟩ | ⟨rfl, rfl⟩
     · simp [payer] at hc
@@ -130,7 +130,11 @@ def model : CoreModel U narrow where
         subst hd
         simp only [payer, List.getElem?_cons_zero, Option.some.injEq] at hm
         subst hm
-        obtain ⟨b, hpre, hpost⟩ := hdeb
+        obtain ⟨-, b, hpre, hpost⟩ := hdeb
+        replace hpost : debitM.post = some (.balance t b) := by
+          rcases hpost with h | ⟨h, -⟩
+          · exact h
+          · simp [debitM] at h
         simp only [debitM, Option.some.injEq, Leaf.balance.injEq] at hpre hpost
         obtain ⟨rfl, hb⟩ := hpost
         subst hb
@@ -146,7 +150,7 @@ def model : CoreModel U narrow where
       intro c hc desc _
       simp only [payee, List.mem_singleton] at hc
       subst hc
-      exact ⟨consumeM, by simp [payee], rfl, rfl, rfl⟩
+      exact ⟨consumeM, by simp [payee], rfl, rfl, _, rfl⟩
   F9_write_once s δ h := by
     rcases h with ⟨rfl, -⟩ | ⟨rfl, -⟩
     · intro m hm sid o

@@ -209,7 +209,7 @@ theorem consumed_blocks {s1 s2 : Step U} (h1 : Accepted narrow s1) (h2 : Accepte
 theorem consumes_at {s : Step U} {δ : Deps U} (hN : narrow s δ) {j : Nat} {c : Source U}
     {desc : PeerDebit U} (hc : s.w.sources[j]? = some c) (hk : c.kind = .peerDebit desc) :
     ∃ m ∈ s.w.muts, m.key = M.ckey (M.sourceId c) ∧ m.pre = none ∧
-      m.post = some (.consumed (M.sourceId c) s.w.opDigest) :=
+      ∃ o, m.post = some (.consumed (M.sourceId c) o) :=
   (M.F8_consume s δ hN).2 c (List.mem_of_getElem? hc) desc hk
 
 /-- **I4 Non-reuse.** `k ↦ src(k)` is injective over the peer credits of `A_Narrow`: two peer
@@ -236,8 +236,8 @@ theorem I4_non_reuse {s1 s2 : Step U} {j1 j2 : Nat} {c1 c2 : Source U}
     (by rw [hd1r, hd2r, hG, hD]) (by rw [hd1p, hd2p, hp])).2
   rw [hop1, hop2] at hop
   have hreg : s1.reg = s2.reg := (Op.transfer.inj hop).2.1
-  obtain ⟨m1, hm1, hmk1, hmpre1, hmpost1⟩ := consumes_at M hN1 hc1 hk1
-  obtain ⟨m2, hm2, hmk2, hmpre2, hmpost2⟩ := consumes_at M hN2 hc2 hk2
+  obtain ⟨m1, hm1, hmk1, hmpre1, o1, hmpost1⟩ := consumes_at M hN1 hc1 hk1
+  obtain ⟨m2, hm2, hmk2, hmpre2, o2, hmpost2⟩ := consumes_at M hN2 hc2 hk2
   rcases Nat.lt_trichotomy s1.pos s2.pos with hlt | heq | hgt
   · exact (consumed_blocks M h1 h2 hreg.symm hlt hm1 hmk1 hmpost1 hm2 (hmk2.trans (hsid ▸ rfl))
       hmpre2).elim
