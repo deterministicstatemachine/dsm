@@ -84,7 +84,25 @@ RL_TAG_B = RL_TAG_B_PLACEHOLDER
 RL_TAG_C = RL_TAG_C_PLACEHOLDER
 RL_TAG_D = RL_TAG_D_PLACEHOLDER
 RL_TAG_OUT = RL_TAG_OUT_PLACEHOLDER
-RL_R0 = RL_R0_PLACEHOLDER
+# Research build: the reserve step's constants (crates/vault_step/src/reserve.rs, placeholders): the reserve state's
+# message before the remaining supply (its tag, the reserve id, the policy commit) and R_0's before its set (that,
+# the whole supply, generation 0); the generation digest's message before the generation and the genesis digest's
+# before X_0 (each tag, the class, schema and kind, the reserve id); the genesis step and the policy commit as bytes;
+# the genesis step and the reserve id as cells; g to the last generation and to the genesis supply; F_res's key.
+RS_XHEAD = RS_XHEAD_PLACEHOLDER
+RS_X0HEAD = RS_X0HEAD_PLACEHOLDER
+RS_DHEAD = RS_DHEAD_PLACEHOLDER
+RS_D0HEAD = RS_D0HEAD_PLACEHOLDER
+RS_GSTEP = RS_GSTEP_PLACEHOLDER
+RS_POLICY = RS_POLICY_PLACEHOLDER
+RS_GSTEP0 = RS_GSTEP0_PLACEHOLDER
+RS_GSTEP1 = RS_GSTEP1_PLACEHOLDER
+RS_RID0 = RS_RID0_PLACEHOLDER
+RS_RID1 = RS_RID1_PLACEHOLDER
+RS_G_LAST = RS_G_LAST_PLACEHOLDER
+RS_G_SUPPLY = RS_G_SUPPLY_PLACEHOLDER
+FX_KRES0 = FX_KRES0_PLACEHOLDER
+FX_KRES1 = FX_KRES1_PLACEHOLDER
 FX_KREL0 = FX_KREL0_PLACEHOLDER
 FX_KREL1 = FX_KREL1_PLACEHOLDER
 FX_KAUTH0 = FX_KAUTH0_PLACEHOLDER
@@ -235,7 +253,7 @@ def ef_carry(step, sd0, sd1, carry):
     fab = HeapBuf(28)
     fub = HeapBuf(16)
     fm = HeapBuf(465)
-    frb = HeapBuf(24)
+    frb = HeapBuf(20)
     oh = HeapBuf(2)
     ov = HeapBuf(16)
     au = HeapBuf(12)
@@ -401,30 +419,30 @@ def ef_carry(step, sd0, sd1, carry):
         fub[GEN ** 14] = ov[GEN ** 2]
         fub[GEN ** 15] = ov[GEN ** 3]
         f5 = ef_chunk(fub, 0, GEN ** 4, 64, 10)
-        # F_rel: the release at the address the step names releases the payout to this register at this position
-        # for its operation, its claimant the claim's key, its entry's authority evidence the step's authority
-        # evidence at the step's authority position (Core's own case for proving it once); its two signing digests.
-        frb[1] = FX_KREL0
-        frb[GEN] = FX_KREL1
+        # F_res: the release at the address the step names is the reserve's step at the step's generation under the
+        # step's set, releasing to this register at this position for its operation, its claimant the claim's key.
+        # A facts node proves it from the reserve-lineage carry RC_n (fx_reserve_fact). The generation, eight bytes
+        # big-endian in the statement, as a value (its integer bits); the position is the step's cell.
+        gv = 0
+        for k in unroll(0, 8):
+            gv = gv + fm[GEN ** (425 + k)] * GEN ** (8 * (7 - k))
+        frb[1] = FX_KRES0
+        frb[GEN] = FX_KRES1
         frb[GEN ** 2] = ov[GEN ** 10]
         frb[GEN ** 3] = ov[GEN ** 11]
+        frb[GEN ** 4] = gv
+        frb[GEN ** 5] = 0
+        frb[GEN ** 6] = step[GEN ** 2]
+        frb[GEN ** 7] = step[GEN ** 3]
         for i in unroll(4, 8):
-            frb[GEN ** i] = step[GEN ** i]
-        frb[GEN ** 8] = step[GEN ** 16]
-        frb[GEN ** 9] = step[GEN ** 17]
-        frb[GEN ** 10] = step[GEN ** 2]
-        frb[GEN ** 11] = step[GEN ** 3]
+            frb[GEN ** (4 + i)] = step[GEN ** i]
+        frb[GEN ** 12] = step[GEN ** 1]
+        frb[GEN ** 13] = 0
+        frb[GEN ** 14] = step[GEN ** 16]
+        frb[GEN ** 15] = step[GEN ** 17]
         for k in unroll(0, 4):
-            frb[GEN ** (12 + k)] = ky[k]
-        frb[GEN ** 16] = ov[GEN ** 6]
-        frb[GEN ** 17] = ov[GEN ** 7]
-        frb[GEN ** 18] = step[GEN ** 24]
-        frb[GEN ** 19] = step[GEN ** 25]
-        frb[GEN ** 20] = ov[GEN ** 12]
-        frb[GEN ** 21] = ov[GEN ** 13]
-        frb[GEN ** 22] = ov[GEN ** 14]
-        frb[GEN ** 23] = ov[GEN ** 15]
-        f6 = ef_chunk(frb, 0, GEN ** 6, 64, 10)
+            frb[GEN ** (16 + k)] = ky[k]
+        f6 = ef_chunk(frb, 0, GEN ** 5, 64, 10)
         if inh == 1:
             assert fa[0] == step[GEN ** 20]
             assert fa[1] == step[GEN ** 21]
@@ -1038,10 +1056,11 @@ def fx_release():
     # holding it then read in place: the entry's by the body's digest and the address, the release's by the
     # address. The fields before the cells, and those between them and the entry's signature, are two byte windows,
     # read by every hash that holds them and by the checks; no window byte lies under the cells or a signature. The
-    # fields as Core's encoding places them, by the template: the network's reserve, generation 1,
-    # the payout, position 1, a counter of 1, the lengths. Checked as release_constructible and claimant_entitled
-    # check them from R_0 of the reserve under the set it names: the parent root R_0, the claimant's device id the
-    # recipient's, the entry naming the recipient and the claimant's key and AttA, the entry's three keys distinct.
+    # fields as Core's encoding places them, by the template: the network's reserve, the payout, a counter of 1, the
+    # lengths; the generation and the position each one varint byte, read as values. Checked as release_constructible
+    # and claimant_entitled check what is not about the parent: the claimant's device id the recipient's, the entry
+    # naming the recipient and the claimant's key and AttA, the entry's three keys distinct. The parent root, the
+    # generation and the set are stated in the fact, for the reserve step to check against the carry it extends.
     # Its two signatures, the release's and the entry's, both by the claimant's key; the entry's authority evidence
     # is owed.
     d1 = HeapBuf(1776)
@@ -1063,8 +1082,7 @@ def fx_release():
     ct = HeapBuf(198)
     om = HeapBuf(80)
     im = HeapBuf(106)
-    r0m = HeapBuf(172)
-    fab = HeapBuf(24)
+    fab = HeapBuf(28)
     # The windows: bytes 0 .. 1,776 of the address's message (every field before the entry's evidence, and its
     # first 24 bytes), and bytes 102,016 .. 102,182 (the evidence's last 30 bytes, the two lock keys, the entry
     # signature's header).
@@ -1076,6 +1094,14 @@ def fx_release():
         assert w1e[GEN ** RL_W1_AT[i]] == RL_W1_IS[i]
     for i in unroll(0, len(RL_W2_AT)):
         assert w2e[GEN ** RL_W2_AT[i]] == RL_W2_IS[i]
+    # The generation (message byte 103) and the recipient position (176): each a varint of one byte, so below 128,
+    # and not zero (Core's decoding refuses a zero written out): read as values.
+    assert log(d1[GEN ** 103]) < 128
+    assert log(d1[GEN ** 176]) < 128
+    nz = StackBuf(2)
+    hint_witness(nz, "rl_nz")
+    assert w1e[GEN ** 103] * nz[0] == 1
+    assert w1e[GEN ** 176] * nz[1] == 1
     # The program's layout: the entry's signature follows the second window, the release's follows the entry's and
     # its four header bytes, and ends the message.
     if const(RL_ESIG_AT != 102182):
@@ -1233,14 +1259,6 @@ def fx_release():
         om[GEN ** i] = RL_TAG_OUT[i]
     fo_put32(om, 48, inner[0], inner[1])
     ad0, ad1 = fo_hash(om, 80)
-    # release_constructible from R_0 of the reserve under the set the release names.
-    for i in unroll(0, 108):
-        r0m[GEN ** i] = RL_R0[i]
-    ef_copy(r0m, 108, w1e, 213, 32)
-    for i in unroll(140, 172):
-        r0m[GEN ** i] = RL_R0[i]
-    q0, q1 = fo_hash(r0m, 172)
-    ef_same32(w1e, 70, q0, q1)
     # The claimant's device id is the recipient's; the entry names the recipient, the key and the AttA.
     for i in unroll(0, 10):
         im[GEN ** i] = AU_TAG_DEVID[i]
@@ -1266,32 +1284,39 @@ def fx_release():
     fx_differ(i0, i1, i2, i3, k0, k1, k2, k3)
     fx_differ(l0, l1, l2, l3, k0, k1, k2, k3)
     fx_differ(l0, l1, l2, l3, i0, i1, i2, i3)
-    # F_rel.
+    # F_rel': the address, the parent root, the generation and the position (one value: each a cell of its integer
+    # bits, the byte's pattern), the recipient, its operation digest, the set, the key, the entry's evidence address
+    # and authority position, the two signing digests. Which state the release succeeds is the reserve step's
+    # (rs_step), from the parent root, the generation and the set named here.
     fab[1] = FX_KREL0
     fab[GEN] = FX_KREL1
     fab[GEN ** 2] = ad0
     fab[GEN ** 3] = ad1
-    fab[GEN ** 4] = ef_cell(w1e, 109)
-    fab[GEN ** 5] = ef_cell(w1e, 125)
-    fab[GEN ** 6] = ef_cell(w1e, 143)
-    fab[GEN ** 7] = ef_cell(w1e, 159)
-    fab[GEN ** 8] = ef_cell(w1e, 179)
-    fab[GEN ** 9] = ef_cell(w1e, 195)
-    fab[GEN ** 10] = ef_cell(w1e, 213)
-    fab[GEN ** 11] = ef_cell(w1e, 229)
-    fab[GEN ** 12] = k0
-    fab[GEN ** 13] = k1
-    fab[GEN ** 14] = k2
-    fab[GEN ** 15] = k3
-    fab[GEN ** 16] = eaddr[0]
-    fab[GEN ** 17] = eaddr[1]
-    fab[GEN ** 18] = ef_cell(w1e, 1716)
-    fab[GEN ** 19] = ef_cell(w1e, 1732)
-    fab[GEN ** 20] = rsd[0]
-    fab[GEN ** 21] = rsd[1]
-    fab[GEN ** 22] = esd[0]
-    fab[GEN ** 23] = esd[1]
-    f = ef_chunk(fab, 0, GEN ** 6, 64, 10)
+    fab[GEN ** 4] = ef_cell(w1e, 70)
+    fab[GEN ** 5] = ef_cell(w1e, 86)
+    fab[GEN ** 6] = w1e[GEN ** 103]
+    fab[GEN ** 7] = w1e[GEN ** 176]
+    fab[GEN ** 8] = ef_cell(w1e, 109)
+    fab[GEN ** 9] = ef_cell(w1e, 125)
+    fab[GEN ** 10] = ef_cell(w1e, 143)
+    fab[GEN ** 11] = ef_cell(w1e, 159)
+    fab[GEN ** 12] = ef_cell(w1e, 179)
+    fab[GEN ** 13] = ef_cell(w1e, 195)
+    fab[GEN ** 14] = ef_cell(w1e, 213)
+    fab[GEN ** 15] = ef_cell(w1e, 229)
+    fab[GEN ** 16] = k0
+    fab[GEN ** 17] = k1
+    fab[GEN ** 18] = k2
+    fab[GEN ** 19] = k3
+    fab[GEN ** 20] = eaddr[0]
+    fab[GEN ** 21] = eaddr[1]
+    fab[GEN ** 22] = ef_cell(w1e, 1716)
+    fab[GEN ** 23] = ef_cell(w1e, 1732)
+    fab[GEN ** 24] = rsd[0]
+    fab[GEN ** 25] = rsd[1]
+    fab[GEN ** 26] = esd[0]
+    fab[GEN ** 27] = esd[1]
+    f = ef_chunk(fab, 0, GEN ** 7, 64, 10)
     return f
 
 
@@ -1299,8 +1324,9 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
     # A facts node: the lists of up to FX_KIDS facts children (each child's facts hinted and replayed from the empty
     # list to the digest it states), then the facts of the evidence it holds; it states the list of them all. Each
     # signature is verified where its bytes are, in the leaf or segment that hashes them, never in a node of its own.
-    lb = HeapBuf(2 * FX_KIDS + 12)
+    lb = HeapBuf(2 * FX_KIDS + 14)
     so = HeapBuf(12)
+    rq = HeapBuf(20)
     rbs = HeapBuf(FX_KIDS * 2 * (FX_MAX + 1))
     cbs = HeapBuf(FX_KIDS * 2 * (FX_MAX + 1))
     lb[1] = FX_L0_0
@@ -1436,10 +1462,27 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
     else:
         lb[GEN ** (2 * FX_KIDS + 10)] = lb[GEN ** (2 * FX_KIDS + 8)]
         lb[GEN ** (2 * FX_KIDS + 11)] = lb[GEN ** (2 * FX_KIDS + 9)]
+    # Research build: a faucet claim's reserve fact F_res, after it: a reserve-lineage carry child owing nothing
+    # (RC_n, mark 8), whose cells name the generation, the set, the release's address, recipient, position,
+    # operation digest and claimant key.
+    rs_on = hint_witness("fx_res_on")
+    assert rs_on * rs_on == rs_on
+    if rs_on == 1:
+        xq = hint_witness("fx_res")
+        assert ncg != 1
+        assert log(xq) < log(ncg)
+        rc = cv * xq ** stride * GEN ** off
+        rf = fx_reserve_fact(rc, rq)
+        q0, q1 = fx_append(lb[GEN ** (2 * FX_KIDS + 10)], lb[GEN ** (2 * FX_KIDS + 11)], rf[0], rf[1])
+        lb[GEN ** (2 * FX_KIDS + 12)] = q0
+        lb[GEN ** (2 * FX_KIDS + 13)] = q1
+    else:
+        lb[GEN ** (2 * FX_KIDS + 12)] = lb[GEN ** (2 * FX_KIDS + 10)]
+        lb[GEN ** (2 * FX_KIDS + 13)] = lb[GEN ** (2 * FX_KIDS + 11)]
     own[GEN ** 0] = 4
     own[GEN ** 1] = 0
-    own[GEN ** 2] = lb[GEN ** (2 * FX_KIDS + 10)]
-    own[GEN ** 3] = lb[GEN ** (2 * FX_KIDS + 11)]
+    own[GEN ** 2] = lb[GEN ** (2 * FX_KIDS + 12)]
+    own[GEN ** 3] = lb[GEN ** (2 * FX_KIDS + 13)]
     for i in unroll(4, 38):
         own[GEN ** i] = 0
     return
@@ -1464,8 +1507,250 @@ def fx_source_fact(car, so):
     return fq
 
 
+def fx_reserve_fact(rc, rq):
+    # Research build: F_res of a reserve-lineage carry child owing nothing (mark 8): its step's address (cells 8-9),
+    # its generation (cell 1, a value), its set (2-3), the recipient's genesis and device (12-15), the position (cell
+    # 18, a value; 19 is zero), the operation digest (16-17), the claimant's key (20-23).
+    assert rc[GEN ** 0] == 8
+    assert rc[GEN ** 32] == 0
+    assert rc[GEN ** 33] == 0
+    rq[1] = FX_KRES0
+    rq[GEN] = FX_KRES1
+    rq[GEN ** 2] = rc[GEN ** 8]
+    rq[GEN ** 3] = rc[GEN ** 9]
+    rq[GEN ** 4] = rc[GEN ** 1]
+    rq[GEN ** 5] = 0
+    rq[GEN ** 6] = rc[GEN ** 2]
+    rq[GEN ** 7] = rc[GEN ** 3]
+    for i in unroll(0, 4):
+        rq[GEN ** (8 + i)] = rc[GEN ** (12 + i)]
+    rq[GEN ** 12] = rc[GEN ** 18]
+    rq[GEN ** 13] = rc[GEN ** 19]
+    rq[GEN ** 14] = rc[GEN ** 16]
+    rq[GEN ** 15] = rc[GEN ** 17]
+    for i in unroll(0, 4):
+        rq[GEN ** (16 + i)] = rc[GEN ** (20 + i)]
+    fq = ef_chunk(rq, 0, GEN ** 5, 64, 10)
+    return fq
+
+
+def rs_be8(v, m, at: Const):
+    # Research build: the value v below 2^64 (a cell of its integer bits): its eight bytes, big-endian, as patterns
+    # at byte `at` of m, each in the exponent and below 256, rebuilding v. Returned: g^v.
+    d = StackBuf(8)
+    hint_windows_exponent(d, v, 0, 8, 8, 0)
+    lo = 0
+    for k in unroll(0, 8):
+        dk = d[k]
+        assert log(dk) < 256
+        pk = TAB[dk]
+        m[GEN ** (at + 7 - k)] = pk
+        lo = lo + pk * GEN ** (8 * k)
+    assert lo == v
+    e = d[7]
+    for k in unroll(1, 8):
+        e = ef_pow2k(e, 8) * d[7 - k]
+    return e
+
+
+def rs_pow10000(x):
+    # x^10000, 10000 = 2^13 + 2^10 + 2^9 + 2^8 + 2^4.
+    a = ef_pow2k(x, 4)
+    b = ef_pow2k(a, 4)
+    c = b * b
+    d = c * c
+    f = ef_pow2k(d, 3)
+    return a * b * c * d * f
+
+
+def rs_bound(n, xm):
+    # Research build: n is a generation the reserve has, and the supply remaining after it. n + t = 800,000,000 with
+    # t below 2^64 (so n is at most 800,000,000); r + 10,000 n = S with r below 2^64 (so r is the supply remaining
+    # after n, and it covers the payout of every generation up to n). Their bytes, big-endian, at bytes 100 (n) and
+    # 92 (r) of the reserve state's message xm. Returned: g^n.
+    tb = HeapBuf(8)
+    en = rs_be8(n, xm, 100)
+    t = hint_witness("rs_t")
+    et = rs_be8(t, tb, 0)
+    assert en * et == RS_G_LAST
+    r = hint_witness("rs_r")
+    er = rs_be8(r, xm, 92)
+    assert er * rs_pow10000(en) == RS_G_SUPPLY
+    return en
+
+
+def rs_step(cv, ncg, cpi, own, stride: Const, off: Const):
+    # Research build: the reserve step RS_n (crates/vault_step/src/reserve.rs, reserve_step). Release n, whose fact
+    # F_rel' a facts child states as its whole list, extends the reserve-lineage carry RC_{n-1} (a child of mark 8
+    # owing nothing) or, at n = 1, R_0 of the reserve under the release's set. As Core's release_constructible checks
+    # it against the parent: n = g + 1 (n = 1 from R_0), n at most 800,000,000 (the remaining supply covers the
+    # payout), the release's parent root X_{n-1}, its set the parent's. It states RC_n's cells: mark 8, n, the set,
+    # X_n (the state of remaining supply S - 10,000 n, generation n, predecessor the release's address), d_n, the
+    # release's address, step_{n-1}, the recipient, operation digest, position and key, the entry's authority fact,
+    # the parent's statement digest, owing that authority fact, the history with leaf n written. It holds no
+    # signature and no evidence bytes.
+    rl = HeapBuf(26)
+    au = HeapBuf(12)
+    fr = HeapBuf(28)
+    fa = HeapBuf(28)
+    xm = HeapBuf(172)
+    dm = HeapBuf(174)
+    zm = HeapBuf(172)
+    gm = HeapBuf(131)
+    tb = HeapBuf(8)
+    pv = HeapBuf(8)
+    e = HeapBuf(11)
+    # The release fact's values: the address, the parent root, n, q, the recipient's genesis and device, the
+    # operation digest, the set, the key, the entry's evidence address and authority position, the signing digests.
+    hint_witness(rl[0:26], "rs_rel")
+    fr[1] = FX_KREL0
+    fr[GEN] = FX_KREL1
+    for i in unroll(0, 26):
+        fr[GEN ** (2 + i)] = rl[GEN ** i]
+    fq = ef_chunk(fr, 0, GEN ** 7, 64, 10)
+    xf = hint_witness("rs_facts")
+    assert ncg != 1
+    assert log(xf) < log(ncg)
+    fac = cv * xf ** stride * GEN ** off
+    assert fac[GEN ** 0] == 4
+    l0, l1 = fx_append(FX_L0_0, FX_L0_1, fq[0], fq[1])
+    assert fac[GEN ** 2] == l0
+    assert fac[GEN ** 3] == l1
+    en = rs_bound(rl[GEN ** 4], xm)
+    # X_n's message: the tag, the reserve id, the policy commit; r, n; the set; the release's address.
+    for i in unroll(0, 92):
+        xm[GEN ** i] = RS_XHEAD[i]
+    fo_put32(xm, 108, rl[GEN ** 12], rl[GEN ** 13])
+    fo_put32(xm, 140, rl[GEN ** 0], rl[GEN ** 1])
+    first = hint_witness("rs_first")
+    assert first * first == first
+    if first == 1:
+        # From R_0 under the release's set: n = 1; X_0, d_0, the genesis step and the empty history.
+        assert en == GEN
+        for i in unroll(0, 108):
+            zm[GEN ** i] = RS_X0HEAD[i]
+        ef_copy(zm, 108, xm, 108, 32)
+        for i in unroll(0, 32):
+            zm[GEN ** (140 + i)] = RS_GSTEP[i]
+        z0, z1 = fo_hash(zm, 172)
+        pv[1] = z0
+        pv[GEN] = z1
+        for i in unroll(0, 67):
+            gm[GEN ** i] = RS_D0HEAD[i]
+        fo_put32(gm, 67, z0, z1)
+        for i in unroll(0, 32):
+            gm[GEN ** (99 + i)] = RS_POLICY[i]
+        g0, g1 = fo_hash(gm, 131)
+        pv[GEN ** 2] = g0
+        pv[GEN ** 3] = g1
+        pv[GEN ** 4] = RS_GSTEP0
+        pv[GEN ** 5] = RS_GSTEP1
+        pv[GEN ** 6] = HX_EMPTY[2 * HX_DEPTH]
+        pv[GEN ** 7] = HX_EMPTY[2 * HX_DEPTH + 1]
+        own[GEN ** 26] = 0
+        own[GEN ** 27] = 0
+    else:
+        # From RC_{n-1}: a reserve-lineage carry owing nothing, of the release's set, at generation n - 1.
+        xc = hint_witness("rs_carry")
+        assert log(xc) < log(ncg)
+        car = cv * xc ** stride * GEN ** off
+        assert car[GEN ** 0] == 8
+        assert car[GEN ** 32] == 0
+        assert car[GEN ** 33] == 0
+        assert car[GEN ** 2] == rl[GEN ** 12]
+        assert car[GEN ** 3] == rl[GEN ** 13]
+        ep = rs_be8(car[GEN ** 1], tb, 0)
+        assert en == ep * GEN
+        pv[1] = car[GEN ** 4]
+        pv[GEN] = car[GEN ** 5]
+        pv[GEN ** 2] = car[GEN ** 6]
+        pv[GEN ** 3] = car[GEN ** 7]
+        pv[GEN ** 4] = car[GEN ** 8]
+        pv[GEN ** 5] = car[GEN ** 9]
+        pv[GEN ** 6] = car[GEN ** 34]
+        pv[GEN ** 7] = car[GEN ** 35]
+        rpi = xc * xc
+        own[GEN ** 26] = cpi[rpi]
+        own[GEN ** 27] = cpi[rpi * GEN]
+    # The release succeeds X_{n-1}.
+    assert rl[GEN ** 2] == pv[1]
+    assert rl[GEN ** 3] == pv[GEN]
+    x0, x1 = fo_hash(xm, 172)
+    # d_n's message: the tag, the class, schema and kind, the reserve id; n; d_{n-1}; X_n; the release's address.
+    for i in unroll(0, 70):
+        dm[GEN ** i] = RS_DHEAD[i]
+    ef_copy(dm, 70, xm, 100, 8)
+    fo_put32(dm, 78, pv[GEN ** 2], pv[GEN ** 3])
+    fo_put32(dm, 110, x0, x1)
+    ef_copy(dm, 142, xm, 140, 32)
+    d0, d1 = fo_hash(dm, 174)
+    # The entry's authority fact, owed: its evidence's address, the recipient, its authority position, the network,
+    # the key (all the release fact's), and the authority values hinted, which the authority leaf states.
+    hint_witness(au[0:12], "rs_au")
+    fa[1] = FX_KAUTH0
+    fa[GEN] = FX_KAUTH1
+    fa[GEN ** 2] = rl[GEN ** 18]
+    fa[GEN ** 3] = rl[GEN ** 19]
+    for i in unroll(0, 4):
+        fa[GEN ** (4 + i)] = rl[GEN ** (6 + i)]
+    fa[GEN ** 8] = rl[GEN ** 20]
+    fa[GEN ** 9] = rl[GEN ** 21]
+    fa[GEN ** 10] = FX_NET0
+    fa[GEN ** 11] = FX_NET1
+    for i in unroll(0, 4):
+        fa[GEN ** (12 + i)] = rl[GEN ** (14 + i)]
+    for i in unroll(0, 12):
+        fa[GEN ** (16 + i)] = au[GEN ** i]
+    ff = ef_chunk(fa, 0, GEN ** 7, 64, 10)
+    o0, o1 = fx_append(FX_L0_0, FX_L0_1, ff[0], ff[1])
+    # Leaf n of the history: the set, X_n, the release's address, n, d_n, the reserve id.
+    e[1] = rl[GEN ** 12]
+    e[GEN] = rl[GEN ** 13]
+    e[GEN ** 2] = x0
+    e[GEN ** 3] = x1
+    e[GEN ** 4] = rl[GEN ** 0]
+    e[GEN ** 5] = rl[GEN ** 1]
+    e[GEN ** 6] = rl[GEN ** 4]
+    e[GEN ** 7] = d0
+    e[GEN ** 8] = d1
+    e[GEN ** 9] = RS_RID0
+    e[GEN ** 10] = RS_RID1
+    h0, h1 = hx_fixed(e, pv[GEN ** 6], pv[GEN ** 7])
+    own[GEN ** 0] = 8
+    own[GEN ** 1] = rl[GEN ** 4]
+    own[GEN ** 2] = rl[GEN ** 12]
+    own[GEN ** 3] = rl[GEN ** 13]
+    own[GEN ** 4] = x0
+    own[GEN ** 5] = x1
+    own[GEN ** 6] = d0
+    own[GEN ** 7] = d1
+    own[GEN ** 8] = rl[GEN ** 0]
+    own[GEN ** 9] = rl[GEN ** 1]
+    own[GEN ** 10] = pv[GEN ** 4]
+    own[GEN ** 11] = pv[GEN ** 5]
+    for i in unroll(0, 6):
+        own[GEN ** (12 + i)] = rl[GEN ** (6 + i)]
+    own[GEN ** 18] = rl[GEN ** 5]
+    own[GEN ** 19] = 0
+    for i in unroll(0, 4):
+        own[GEN ** (20 + i)] = rl[GEN ** (14 + i)]
+    own[GEN ** 24] = ff[0]
+    own[GEN ** 25] = ff[1]
+    for i in unroll(28, 32):
+        own[GEN ** i] = 0
+    own[GEN ** 32] = o0
+    own[GEN ** 33] = o1
+    own[GEN ** 34] = h0
+    own[GEN ** 35] = h1
+    own[GEN ** 36] = 0
+    own[GEN ** 37] = 0
+    return
+
+
 def fx_discharge(cv, ncg, own, stride: Const, off: Const):
-    # A carry child and a facts child whose list is exactly what the carry owes: the carry, owing nothing.
+    # A carry child and a facts child whose list is exactly what the carry owes: the carry, owing nothing. The carry
+    # is a register's (mark 3) or, research build, a reserve step's (mark 8, rs_step), whose owed list is its
+    # release's entry's authority fact: discharged, it is the reserve-lineage carry RC_n.
     xc = hint_witness("dc_carry")
     xf = hint_witness("dc_facts")
     assert ncg != 1
@@ -1473,7 +1758,7 @@ def fx_discharge(cv, ncg, own, stride: Const, off: Const):
     assert log(xf) < log(ncg)
     car = cv * xc ** stride * GEN ** off
     fac = cv * xf ** stride * GEN ** off
-    assert car[GEN ** 0] == 3
+    assert (car[GEN ** 0] + 3) * (car[GEN ** 0] + 8) == 0
     assert fac[GEN ** 0] == 4
     assert fac[GEN ** 2] == car[GEN ** 32]
     assert fac[GEN ** 3] == car[GEN ** 33]

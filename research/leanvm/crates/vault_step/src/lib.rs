@@ -12,6 +12,7 @@ pub mod history;
 pub mod hpn;
 pub mod program;
 pub mod reference;
+pub mod reserve;
 pub mod spx;
 pub mod successor_seg_program;
 pub mod successor_stream;

@@ -1319,8 +1319,8 @@ fn release_envelope() -> (Vec<u8>, D32) {
 /// reference's functions are unchanged), and reads no unwritten cell. Another fact stated is refused.
 #[test]
 fn zz_release_states_cores_fact() {
-    let (e, set) = release_envelope();
-    let fact = efp::release_fact_of(&e, &set).expect("Core accepts its release");
+    let (e, _) = release_envelope();
+    let fact = efp::release_fact_of(&e).expect("Core accepts its release");
     assert_eq!(fact, efp::release_fact_unchecked(&e));
     assert_eq!(run(release_program(), &efp::release_hints(&e), cells(&fact)), Ok(0));
     for byte in [0usize, 15, 16, 31] {
@@ -1368,13 +1368,13 @@ fn release_signed_by(seed: u8, change: impl Fn(&mut Vec<u8>)) -> Vec<u8> {
 /// evidence, each signed again.
 #[test]
 fn zz_release_hashes_other_bytes_as_the_reference_does() {
-    let (vector, set) = release_envelope();
+    let (vector, _) = release_envelope();
     let honest = efp::release_fact_unchecked(&vector);
     let check = |what: &str, e: Vec<u8>| {
         let fact = efp::release_fact_unchecked(&e);
         assert_ne!(fact, honest, "{what}");
         assert_eq!(
-            efp::release_fact_of(&e, &set),
+            efp::release_fact_of(&e),
             Some(fact),
             "{what}: Core's checks of it"
         );
