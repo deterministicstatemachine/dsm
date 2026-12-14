@@ -97,7 +97,14 @@ fn run_queue(receive: mpsc::Receiver<Job>) {
         let position = job.position;
         // The page pauses its endless decorative animations while a proof runs, so the prover has the CPU.
         crate::host::post_event(PROOF_BUSY_TOPIC, &[1]);
+        // Freed pages go back to the system as the proofs free them, not at the allocator's next periodic release.
+        if let Err(why) = super::memory::release_at_once() {
+            log::info!("[econ-proof] position {position} proves with the app's decay time: {why}");
+        }
         let row = run(&job, &ready, &native_since);
+        if let Err(why) = super::memory::release_as_the_app_does() {
+            log::error!("[econ-proof] after position {position} the decay time was not returned to the app's: {why}");
+        }
         crate::host::post_event(PROOF_BUSY_TOPIC, &[0]);
         // The job's freed heap goes back to the system now, not at the next proof.
         if let Err(why) = super::memory::release_free() {

@@ -30,6 +30,42 @@ pub fn release_free() -> Result<(), String> {
     }
 }
 
+/// Has the allocator hand pages back to the system as soon as they are freed (bionic's `M_DECAY_TIME` 0) while a proof
+/// job runs. An app process runs with decay time 1, set by the zygote: freed pages stay resident until a periodic
+/// release, so a proof's freed buffers pile up under its live ones. On the A16 (2026-12-14, 8 payments each way) each
+/// proof's own memory was median 277 MiB at decay time 1 and 194 MiB at decay time 0, its live heap the same; the
+/// jobs took 6 to 11 percent longer. Elsewhere there is nothing to do here.
+pub fn release_at_once() -> Result<(), String> {
+    decay_time(0)
+}
+
+/// Returns the allocator to the app's own decay time (1) once the job is over.
+pub fn release_as_the_app_does() -> Result<(), String> {
+    decay_time(1)
+}
+
+fn decay_time(value: i32) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        // bionic <malloc.h>: M_DECAY_TIME (API level 27 and later).
+        const M_DECAY_TIME: libc::c_int = -100;
+        extern "C" {
+            fn mallopt(param: libc::c_int, value: libc::c_int) -> libc::c_int;
+        }
+        // SAFETY: bionic's mallopt takes two ints and touches only the allocator's own state.
+        let took = unsafe { mallopt(M_DECAY_TIME, value) };
+        if took == 1 {
+            Ok(())
+        } else {
+            Err(format!("mallopt(M_DECAY_TIME, {value}) returned {took}"))
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Err(format!("only bionic's allocator takes a decay time ({value})"))
+    }
+}
+
 /// Lowers the high-water mark to what the process holds now, where the kernel allows it.
 pub fn reset_peak() -> Result<(), String> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
