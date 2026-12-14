@@ -132,13 +132,12 @@ impl CreditOwed {
 }
 
 /// What a faucet claim's statement and owed facts name beyond a transfer's common fields: the release funding it and
-/// the reserve's generation it claims. The digests its claimant signed are the release leaf's (its fact names them):
-/// the merge is hinted them and owes no fact of them, the reserve-lineage carry having proven the release.
+/// the reserve's generation it claims. The digests its claimant signed are the release leaf's (its fact names them,
+/// under the reserve-lineage carry that proves the release): the merge's faucet arm reads neither, and the prover
+/// writes zeros to the owed cells after the release's address, which only the transfer arm reads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FaucetOwed {
     pub release_addr: D32,
-    pub release_sign_digest: D32,
-    pub entry_sign_digest: D32,
     pub generation: u64,
 }
 
@@ -165,8 +164,6 @@ impl Owed {
             transition_sign_digest: a.transition_sign_digest,
             faucet: Some(FaucetOwed {
                 release_addr: step.release.addr,
-                release_sign_digest: step.release.sign_digest,
-                entry_sign_digest: step.release.entry.sign_digest,
                 generation: step.witness.source.generation,
             }),
             credit: None,
@@ -830,28 +827,48 @@ pub fn release_fact_unchecked(envelope: &[u8]) -> D32 {
     })
 }
 
+/// Why a release has no fact ([`release_fact`]): each check its own reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseRefused {
+    /// Core's decoding refuses it (`econ::release`).
+    NotARelease,
+    /// It releases from another reserve than the network's era reserve.
+    NotTheEra,
+    /// Core's `release_entitled` refuses it, for the reason given.
+    NotEntitled(&'static str),
+    /// It is not in the release leaf's one layout: its length, a generation or position that is not one varint byte
+    /// from 1 to [`RELEASE_VALUE_MAX`], or its entry's evidence of another length.
+    NotTheLayout,
+    /// The release's signature, or its entry's, does not verify.
+    SignatureInvalid,
+}
+
 /// The fact for a release of the network's reserve in the program's layout, every check of Core's that is not about
 /// the state it succeeds (`release_entitled`), its two signatures included, but the entry's authority (owed as its
-/// fact): `None` when Core refuses it or the layout is not the program's. Which state it succeeds is the reserve
-/// step's (`crate::reserve::reserve_step`), from the parent root, generation and set the fact names.
-pub fn release_fact_of(envelope: &[u8]) -> Option<D32> {
+/// fact); refused when Core refuses it or the layout is not the program's, with the reason. Which state it succeeds
+/// is the reserve step's (`crate::reserve::reserve_step`), from the parent root, generation and set the fact names.
+pub fn release_fact(envelope: &[u8]) -> Result<D32, ReleaseRefused> {
     use crate::econ::*;
-    if envelope.len() != RELEASE_BYTES {
-        return None;
+    let (r, parts) = release(envelope).map_err(|_| ReleaseRefused::NotARelease)?;
+    if r.reserve_id != era_reserve_id(crate::facts::NETWORK) {
+        return Err(ReleaseRefused::NotTheEra);
     }
-    let (r, parts) = release(envelope).ok()?;
-    (r.reserve_id == era_reserve_id(crate::facts::NETWORK)).then_some(())?;
-    release_entitled(&r).ok()?;
-    (u64::from(envelope[RELEASE_GENERATION_AT]) == r.generation
+    release_entitled(&r).map_err(|e| ReleaseRefused::NotEntitled(e.0))?;
+    if !(envelope.len() == RELEASE_BYTES
+        && u64::from(envelope[RELEASE_GENERATION_AT]) == r.generation
         && u64::from(envelope[RELEASE_POSITION_AT]) == r.recipient_position
         && (1..=RELEASE_VALUE_MAX).contains(&r.generation)
         && (1..=RELEASE_VALUE_MAX).contains(&r.recipient_position)
         && parts.entry_evidence.len() == AUTHORITY_EVIDENCE_BYTES)
-        .then_some(())?;
-    (crate::spx::verifies(&r.claimant_key, &r.sign_digest, parts.signature)
+    {
+        return Err(ReleaseRefused::NotTheLayout);
+    }
+    if !(crate::spx::verifies(&r.claimant_key, &r.sign_digest, parts.signature)
         && crate::spx::verifies(&r.entry.key, &r.entry.sign_digest, parts.entry_signature))
-    .then_some(())?;
-    Some(crate::facts::release(&crate::facts::Release {
+    {
+        return Err(ReleaseRefused::SignatureInvalid);
+    }
+    Ok(crate::facts::release(&crate::facts::Release {
         addr: r.addr,
         parent_root: r.parent_root,
         generation: r.generation,
@@ -866,6 +883,11 @@ pub fn release_fact_of(envelope: &[u8]) -> Option<D32> {
         sign_digest: r.sign_digest,
         entry_sign_digest: r.entry.sign_digest,
     }))
+}
+
+/// [`release_fact`], its reason dropped: `None` when the release has no fact.
+pub fn release_fact_of(envelope: &[u8]) -> Option<D32> {
+    release_fact(envelope).ok()
 }
 
 pub fn placeholders() -> BTreeMap<String, String> {
@@ -1134,7 +1156,7 @@ pub fn witness(claim: &[u8], step: &Slot, step_digest: &D32, owed: &Owed, siblin
             s.one("ef_policy", F128::from(u128::from(owed.policy)));
         }
         (Some(f), _) => {
-            let rest = [&f.release_addr, &f.release_sign_digest, &f.entry_sign_digest];
+            let rest = [&f.release_addr, &[0u8; 32], &[0u8; 32]];
             s.push("ef_owed", common.into_iter().chain(rest).flat_map(cells).collect());
             s.one("ef_kind", F128::from(1u128));
             s.one("ef_credit", F128::from(0u128));

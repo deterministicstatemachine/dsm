@@ -345,7 +345,8 @@ def ef_carry(step, sd0, sd1, carry):
     # The step's owed statement, opened: Core's fields, the hinted ones bound by the hash equal to the step's cell.
     # ov: C, the substrate signing digest, the successor's address, the authority evidence's address, the witness's
     # address (two cells each); then a transfer's cleared digest, recipient device and genesis, or a faucet claim's
-    # release address, release signing digest and entry signing digest. The kind is the statement's tag's.
+    # release address. Cells 12-15 are read by the transfer arm alone (a faucet claim's prover writes zeros there).
+    # The kind is the statement's tag's.
     hint_witness(ov[0:16], "ef_owed")
     assert ov[GEN ** 8] == step[GEN ** 18]
     assert ov[GEN ** 9] == step[GEN ** 19]

@@ -5,7 +5,10 @@
 //!   the fact the reference states, which names the parent root, generation and position it read; a release whose
 //!   generation is zero (which Core's decoding refuses) is refused;
 //! - `rs_bound`: n is a generation the reserve has exactly when n ≤ 800,000,000, and the remaining supply it writes
-//!   is S − 10,000 n.
+//!   is S − 10,000 n;
+//! - `fx_reserve_fact`: the facts node's F_res names each field of a claim one by one, and a carry differing in any
+//!   one of them has another fact;
+//! - `efp::release_fact`: a release without a fact says why (a bad signature, not the leaf's layout, not a release).
 
 use lean_vm_core::cpu::execute;
 use primitives::field::F128;
@@ -144,4 +147,118 @@ fn the_release_leaf_refuses_a_zero_or_long_generation_and_position() {
         let fact = efp::release_fact_unchecked(&x);
         assert!(run(release_program(), &efp::release_hints(&x), cells(&fact)).is_err(), "byte {at} = {b}");
     }
+}
+
+/// Why a release has no fact, each check its own reason (`efp::release_fact`): a flipped byte in either signature is
+/// a bad signature, not a layout; the release at generation 800,000,000 (a varint longer than one byte) is not the
+/// leaf's layout; bytes Core does not decode are not a release.
+#[test]
+fn a_release_without_a_fact_says_why() {
+    let f = vector_fields(VECTOR).expect("named fields");
+    let e = f["g1_release"];
+    assert_eq!(efp::release_fact(e).ok(), efp::release_fact_of(e), "the same fact");
+    assert!(efp::release_fact(e).is_ok(), "Core's release at generation 1");
+    for (what, at) in [("the release's", efp::RELEASE_SIG_AT + 100), ("the entry's", efp::RELEASE_ENTRY_SIG_AT + 100)] {
+        let mut x = e.to_vec();
+        x[at] ^= 1;
+        assert!(vault_step::econ::release(&x).is_ok(), "{what} signature flipped: it still decodes");
+        assert_eq!(efp::release_fact(&x), Err(efp::ReleaseRefused::SignatureInvalid), "{what} signature flipped");
+        assert_eq!(efp::release_fact_of(&x), None, "{what} signature flipped");
+    }
+    let long = f["at_800m_release"];
+    assert!(vault_step::econ::release(long).is_ok(), "Core decodes the release at 800,000,000");
+    assert_eq!(efp::release_fact(long), Err(efp::ReleaseRefused::NotTheLayout), "generation 800,000,000");
+    assert_eq!(efp::release_fact(&e[..1000]), Err(efp::ReleaseRefused::NotARelease), "the first 1,000 bytes");
+}
+
+/// fx_reserve_fact over the hinted cells of a statement, publishing the fact it states.
+fn reserve_fact_program() -> &'static isa::Program {
+    static P: OnceLock<isa::Program> = OnceLock::new();
+    P.get_or_init(|| {
+        program_with(
+            "def main():\n    rc = HeapBuf(38)\n    hint_witness(rc[0:38], \"t_rc\")\n    rq = HeapBuf(20)\n    \
+             f = fx_reserve_fact(rc, rq)\n    pub = GEN ** 0\n    pub[1] = f[0]\n    pub[GEN] = f[1]\n    return\n",
+        )
+    })
+}
+
+fn reserve_fact_run(slot: &efp::Slot, fact: &[u8; 32]) -> Result<usize, String> {
+    run(reserve_fact_program(), &vec![("t_rc".to_string(), vec![slot.to_vec()])], cells(fact))
+}
+
+/// The facts node's F_res names each field of a claim one by one (`fx_reserve_fact`): for a carry, the fact the guest
+/// states from its cells is `reserve::claim_fact`'s, and a carry that differs from it in any one field F_res names
+/// (the release's address, the generation, the set, the recipient's genesis and device, the position, the operation
+/// digest, either half of the claimant's key) has another fact, so the claim that owes the first carry's F_res is not
+/// discharged by it. The fields F_res does not name are the carry's own, bound by its proof, and leave the fact as it
+/// is. A statement of another kind, or a carry still owing, has no fact. The generation is a value: 200 is past the
+/// release leaf's one-byte layout and the facts node states its fact all the same.
+#[test]
+fn the_facts_node_names_every_field_of_the_claim_in_f_res() {
+    use vault_step::reserve::{self as rv, Carry};
+    let mut key = [0u8; vault_step::spx::PK_BYTES];
+    for (i, b) in key.iter_mut().enumerate() {
+        *b = 100 + i as u8;
+    }
+    let base = Carry {
+        generation: 5,
+        storage_set_id: [1; 32],
+        root: [2; 32],
+        digest: [3; 32],
+        step: [4; 32],
+        step_prev: [5; 32],
+        recipient_genesis: [6; 32],
+        recipient_device: [7; 32],
+        operation_digest: [8; 32],
+        position: 3,
+        key,
+        authority: [10; 32],
+        parent: [11; 32],
+        owed: [0; 32],
+        history: [12; 32],
+    };
+    let fact = rv::claim_fact(&base).expect("a carry owing nothing");
+    assert_eq!(reserve_fact_run(&base.slot(), &fact), Ok(0), "the guest states the reference's fact");
+    let mut other = fact;
+    other[0] ^= 1;
+    assert!(reserve_fact_run(&base.slot(), &other).is_err(), "another fact");
+    let flip = |mut d: [u8; 32]| {
+        d[31] ^= 1;
+        d
+    };
+    let named: Vec<(&str, Carry)> = vec![
+        ("the release's address", Carry { step: flip(base.step), ..base }),
+        ("the generation", Carry { generation: 6, ..base }),
+        ("the generation, past one varint byte", Carry { generation: 200, ..base }),
+        ("the set", Carry { storage_set_id: flip(base.storage_set_id), ..base }),
+        ("the recipient's genesis", Carry { recipient_genesis: flip(base.recipient_genesis), ..base }),
+        ("the recipient's device", Carry { recipient_device: flip(base.recipient_device), ..base }),
+        ("the position", Carry { position: 4, ..base }),
+        ("the operation digest", Carry { operation_digest: flip(base.operation_digest), ..base }),
+        ("the key's first half", Carry { key: { let mut k = key; k[0] ^= 1; k }, ..base }),
+        ("the key's second half", Carry { key: { let mut k = key; k[63] ^= 1; k }, ..base }),
+    ];
+    for (what, c) in &named {
+        let own = rv::claim_fact(c).expect("a carry owing nothing");
+        assert_ne!(own, fact, "{what}: another fact");
+        assert_eq!(reserve_fact_run(&c.slot(), &own), Ok(0), "{what}: the guest states the reference's fact");
+        assert!(reserve_fact_run(&c.slot(), &fact).is_err(), "{what}: not the first carry's fact");
+    }
+    let unnamed: Vec<(&str, Carry)> = vec![
+        ("X_g", Carry { root: flip(base.root), ..base }),
+        ("d_g", Carry { digest: flip(base.digest), ..base }),
+        ("step_{g-1}", Carry { step_prev: flip(base.step_prev), ..base }),
+        ("the entry's authority fact", Carry { authority: flip(base.authority), ..base }),
+        ("the parent's statement", Carry { parent: flip(base.parent), ..base }),
+        ("the history root", Carry { history: flip(base.history), ..base }),
+    ];
+    for (what, c) in &unnamed {
+        assert_eq!(rv::claim_fact(c), Ok(fact), "{what}");
+        assert_eq!(reserve_fact_run(&c.slot(), &fact), Ok(0), "{what}");
+    }
+    // A register carry's mark (3) with the same cells, and a carry still owing: no fact.
+    assert!(reserve_fact_run(&efp::slot(3, base.generation, &base.digests()), &fact).is_err(), "mark 3");
+    let owing = Carry { owed: [1; 32], ..base };
+    assert!(rv::claim_fact(&owing).is_err());
+    assert!(reserve_fact_run(&owing.slot(), &fact).is_err(), "a carry still owing");
 }

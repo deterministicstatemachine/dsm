@@ -609,8 +609,9 @@ program's IV, `Keccak-256(TAG ‖ bytecode)`, so two engines with different tags
   `a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab` (main). Nothing here changes it.
 - **Pins.** Under `leanvm-e1`, the vault program built here (V1) has IV
   `7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa1ac798b4f21b38d6` and the economic program (V2)
-  `3399ce81cdc184e4cc2c897d86e0a3b869a39bd0116b19214caa0edee033102c` (`the_first_program_is_the_one_earlier_proofs_were_made_with`,
-  `the_economic_program_is_pinned`). `the_economic_engine_is_its_own_version` holds that neither equals the vault
+  `37f44486f60753ee30483e45137716c2cfab08cd184147a5be63eab6a9055936` (`the_first_program_is_the_one_earlier_proofs_were_made_with`,
+  `the_economic_program_is_pinned`). V2 was `3399ce81cdc184e4cc2c897d86e0a3b869a39bd0116b19214caa0edee033102c` before
+  the faucet reserve-lineage carry changed the second program; no proof made under that IV verifies under this one. `the_economic_engine_is_its_own_version` holds that neither equals the vault
   engine's IV or this build's earlier one (`leanvm-b4`, `7a92f6c0…`), and the verifier's
   `the_engine_has_its_own_version_and_iv` that the IV of one bytecode under `leanvm-e1` differs from its IV under
   `leanvm-b3` and `leanvm-b4`. The test that a proof of each engine is refused by the other, both built side by side,
