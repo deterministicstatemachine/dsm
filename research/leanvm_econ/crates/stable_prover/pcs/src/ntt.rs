@@ -321,6 +321,13 @@ impl AdditiveNttF64 {
         data
     }
 
+    /// Coset `coset` of one lane's codeword, in place over `lane`, a copy of the lane's message block, on one thread:
+    /// the lane's word of each of the coset's rows of [`Self::encode_lane_major_coset`].
+    pub(crate) fn encode_lane_coset_in_place(&self, lane: &mut [F64], log_inv_rate: usize, coset: usize) {
+        assert!(lane.len().is_power_of_two() && coset < 1 << log_inv_rate, "a coset of a lane's codeword");
+        self.transform_block(lane, &mut vec![(); lane.len()], 1, log_inv_rate, coset, &|_, _| {});
+    }
+
     /// Recover novel-basis coefficients from evaluations, `num_ntts` lanes a row, on one thread.
     pub fn inverse_transform(&self, data: &mut [F64], num_ntts: usize) {
         let log_d = log2_strict_usize(data.len() / num_ntts);
@@ -466,6 +473,26 @@ mod tests {
                     lane, want,
                     "lane {t}, log_rows={log_rows}, rate={rate}, n_lanes={n_lanes}"
                 );
+            }
+        }
+    }
+
+    /// A lane's coset encoded on its own, in place, is that lane's words of the coset's rows.
+    #[test]
+    fn lane_coset_in_place_matches_the_lane_major_coset() {
+        let mut rng = Rng::new(0x1A2F);
+        for (log_rows, rate, n_lanes) in [(3usize, 1usize, 2usize), (9, 1, 5), (12, 2, 3), (15, 1, 2)] {
+            let ntt = AdditiveNttF64::standard(log_rows + rate);
+            let rows = 1usize << log_rows;
+            let msg = random(&mut rng, rows * n_lanes);
+            for coset in 0..1usize << rate {
+                let whole = ntt.encode_lane_major_coset(&msg, n_lanes, rate, coset, &mut vec![(); rows], |_, _| {});
+                for t in 0..n_lanes {
+                    let mut lane = msg[(n_lanes - 1 - t) * rows..][..rows].to_vec();
+                    ntt.encode_lane_coset_in_place(&mut lane, rate, coset);
+                    let want: Vec<F64> = whole.iter().skip(t).step_by(n_lanes).copied().collect();
+                    assert_eq!(lane, want, "lane {t}, coset {coset}, log_rows={log_rows}, rate={rate}");
+                }
             }
         }
     }
