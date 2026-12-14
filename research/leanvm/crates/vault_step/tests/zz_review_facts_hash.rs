@@ -471,13 +471,11 @@ fn zz_two_sources_in_one_block_are_refused() {
 fn release_cfgs() -> Vec<Cfg> {
     use vault_step::econ::{TAG_AUTHORITY_EVIDENCE, TAG_DIRECTORY_ENTRY, TAG_RELEASE, TAG_RELEASE_SIGN};
     let sig = vault_step::spx::SIG_BYTES / 16;
-    let (cells_from, cells_to) = efp::RELEASE_CELLS;
-    let n = cells_to - cells_from;
+    let (cells, n) = efp::ReleaseLayout::NARROWEST.cells();
     // The address's message: the tag and a zero byte, then the envelope. The body from the envelope's byte 4, the
     // entry's body from 327, its evidence from 1,722 (crate::econ_final_program::release_fact_unchecked's ranges).
     let ad = TAG_RELEASE.len() + 1;
     let at = |tag: &[u8], from: usize, a: usize| a + tag.len() + 1 - (ad + from);
-    let cells = 16 * cells_from;
     let (es, rs) = (ad + efp::RELEASE_ENTRY_SIG_AT, ad + efp::RELEASE_SIG_AT);
     let out = vec![
         Cfg {
@@ -500,7 +498,7 @@ fn release_cfgs() -> Vec<Cfg> {
         },
         Cfg {
             name: "release address".into(),
-            ln: ad + efp::RELEASE_BYTES,
+            ln: ad + efp::ReleaseLayout::NARROWEST.bytes(),
             srcs: vec![(cells, n), (es, sig), (rs, sig)],
             first_in_block: true,
         },
@@ -1433,8 +1431,7 @@ fn zz_release_refuses_a_changed_cell() {
     let (e, _) = release_envelope();
     let fact = cells(&efp::release_fact_unchecked(&e));
     let w = efp::release_hints(&e);
-    let (from, to) = efp::RELEASE_CELLS;
-    for u in 0..to - from {
+    for u in 0..efp::RELEASE_CELLS {
         let bit = if u % 2 == 0 {
             F128::new(1 << (u % 64), 0)
         } else {
@@ -1453,7 +1450,7 @@ fn zz_release_every_window_byte_is_read() {
     let fact = cells(&efp::release_fact_unchecked(&e));
     let w = efp::release_hints(&e);
     let none: Vec<usize> = Vec::new();
-    for (_, n, stream) in efp::RELEASE_WINDOWS {
+    for (_, n, stream) in efp::ReleaseLayout::NARROWEST.windows() {
         assert_eq!(
             w.iter().find(|(name, _)| name == stream).expect("the stream").1[0].len(),
             n

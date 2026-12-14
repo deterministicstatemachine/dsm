@@ -73,8 +73,8 @@ pub enum ReserveError {
     /// The release does not decode as Core decodes a faucet claimant's release, or its entry's authority evidence does
     /// not decode for the entry.
     NotARelease,
-    /// The release is not in the release leaf's one layout (generation and position each one varint byte, the entry's
-    /// evidence of the program's length).
+    /// The release is in no layout of the release leaf's (a generation or position of zero, varint bytes that are not
+    /// Core's varint of the value, the entry's evidence of another length than the program's).
     NotTheLayout,
     /// The release is of another reserve than the network's era reserve, or Core's `release_entitled` refuses it.
     NotEntitled(&'static str),

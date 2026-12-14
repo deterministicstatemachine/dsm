@@ -149,13 +149,16 @@ const FIRST_PROGRAM_IV: &str = "7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa
 /// Research build: the economic program (the second program), the narrowed carry's, under this engine: pinned as the
 /// first is, so a change to it is said as such. Changed by the reserve-lineage carry (kind 8: the reserve step, the
 /// release fact F_rel' with the parent root and the release's generation and position, F_res owed by a faucet claim
-/// and proven from RC_n): every earlier proof of the second program is unverifiable under it.
+/// and proven from RC_n): every earlier proof of the second program is unverifiable under it. Changed again by the
+/// release leaf's layouts (a release's generation and position each a varint of one to ten bytes, every width Core's
+/// encoding gives a `uint64`, where the leaf had one layout of one byte each): every earlier proof of the second
+/// program is unverifiable under it.
 #[test]
 fn the_economic_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V2), SECOND_PROGRAM_IV);
 }
 
-const SECOND_PROGRAM_IV: &str = "37f44486f60753ee30483e45137716c2cfab08cd184147a5be63eab6a9055936";
+const SECOND_PROGRAM_IV: &str = "0c40189236d38cd68d055129662db1004905edad8c2cd2d34993e28866f7eb05";
 
 /// Beta's vault program as the vault engine (`leanvm-b3`, main) computes its IV, measured on main's build.
 const BETA_VAULT_ENGINE_FIRST_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";

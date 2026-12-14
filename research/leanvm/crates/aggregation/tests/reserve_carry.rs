@@ -281,8 +281,9 @@ fn the_reserve_lineage_carry_proves_cores_lineage() {
 }
 
 /// `reserve::extend` says why a release has no carry before anything is proven: a flipped byte in the release's
-/// signature or the entry's is a bad signature, the release at generation 800,000,000 is not the leaf's layout, and
-/// bytes Core does not decode are not a release.
+/// signature or the entry's is a bad signature, the release at generation 800,000,000 (a five-byte varint, in a
+/// layout of the leaf's) is refused by the reference as R_0's successor, and bytes Core does not decode are not a
+/// release. A release in no layout of the leaf's is `release_widths.rs`'s.
 #[test]
 fn extend_says_why_a_release_has_no_carry() {
     let f = fields();
@@ -295,7 +296,7 @@ fn extend_says_why_a_release_has_no_carry() {
     }
     assert!(matches!(
         reserve::extend::<StableProver>(None, field(&f, "at_800m", "release"), &at_1),
-        Err(reserve::ReserveError::NotTheLayout)
+        Err(reserve::ReserveError::Refused(_))
     ));
     assert!(matches!(reserve::extend::<StableProver>(None, &e[..1000], &at_1), Err(reserve::ReserveError::NotARelease)));
 }

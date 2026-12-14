@@ -870,7 +870,7 @@ fn aggregate_node<P: Prover>(
         }
         hints.push("fx_rel_on", vec![bit(facts.release.is_some())]);
         if let Some(envelope) = &facts.release {
-            if envelope.len() != vault_step::econ_final_program::RELEASE_BYTES {
+            if vault_step::econ_final_program::ReleaseLayout::of(envelope).is_none() {
                 return Err(AggregateError::InvalidInput("a release of another layout than the program's"));
             }
             for (name, entries) in vault_step::econ_final_program::release_hints(envelope) {
