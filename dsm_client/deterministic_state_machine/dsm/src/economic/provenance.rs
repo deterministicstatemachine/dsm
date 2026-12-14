@@ -946,8 +946,31 @@ pub fn prevalidate_sender_debit(
     {
         return Err(ProvenanceError::PeerWitnessDoesNotMatchValidatedRoot);
     }
-    let debit = peer
-        .witness()
+    named_debit(
+        peer.witness(),
+        peer.verified_operation(),
+        peer_debit_mutation_index,
+        consumer_genesis,
+        consumer_devid,
+    )
+}
+
+/// The debit a sender's locator names, `peer_debit_mutation_index` into its
+/// step's witness, held to the step's own operation: a debit, of the sender's
+/// ONLINE Transfer, addressed to this consumer's lineage, and THE debit that
+/// operation performed. [`prevalidate_sender_debit`] runs it on a validated
+/// step, and a receiver runs it, before the sender's carry is read, on the
+/// claim `crate::economic::peer_lineage::claimed_step_at` reads at the
+/// sender's coordinates: one implementation, so the two never drift. It
+/// accepts nothing.
+pub fn named_debit(
+    witness: &EconomicTransitionWitness,
+    operation: Option<&crate::types::operations::Operation>,
+    peer_debit_mutation_index: u32,
+    consumer_genesis: &[u8; 32],
+    consumer_devid: &[u8; 32],
+) -> Result<EligiblePeerDebit, ProvenanceError> {
+    let debit = witness
         .mutations
         .get(peer_debit_mutation_index as usize)
         .ok_or(ProvenanceError::IndexOutOfRange {
@@ -960,8 +983,7 @@ pub fn prevalidate_sender_debit(
     // "Some peer had a validated debit" is not the semantics. The debit must
     // be the sender's ONLINE Transfer, addressed to THIS consumer, and the
     // named mutation must be THE debit that operation performed.
-    let (op_recipient, op_recipient_genesis, op_amount, op_asset) = match peer.verified_operation()
-    {
+    let (op_recipient, op_recipient_genesis, op_amount, op_asset) = match operation {
         Some(crate::types::operations::Operation::Transfer {
             to_device_id,
             to_genesis,
