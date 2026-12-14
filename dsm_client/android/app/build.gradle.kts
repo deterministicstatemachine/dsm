@@ -406,13 +406,12 @@ val refreshDsmJniLibs = tasks.register("refreshDsmJniLibs") {
     }
     outputs.dir(appJniLibs)
 
-    // The econ-proof benchmark (dsm_sdk feature econ-proof, through the anchor's passthrough) is the test wallet's
-    // alone. Gradle packages whatever cargo-ndk last built, so the library itself is checked: the benchmark's bundle
-    // namespace is in its bytes exactly when the feature was on. `-PdsmTestApp=test` packages only a library built
-    // with it; every other build refuses one built with it.
-    val econProofMarker = "DSM/economic-proof/carry-record/v2".toByteArray(Charsets.US_ASCII)
-    // Which wallet is built is an input: switching it reruns the check instead of finding the task up to date.
-    inputs.property("dsmTestApp", dsmTestApp)
+    // The prover of proof-carrying acceptance (dsm_sdk feature econ-proof, DSM Amendment A47) is in every wallet:
+    // without it no receiver accepts the wallet's payments. Gradle packages whatever cargo-ndk last built, so the
+    // library itself is checked: the prover's debit-objects namespace is in its bytes exactly when the prover was
+    // built in (the carry-record namespace is not a marker: every build reads carries). Every build, the test wallet
+    // and the wallet alike, refuses a library without it.
+    val econProofMarker = "DSM/economic-proof/debit-objects/v1".toByteArray(Charsets.US_ASCII)
 
     doLast {
         // The offset of `needle` in `f`, or -1 when it is not there.
@@ -465,18 +464,11 @@ val refreshDsmJniLibs = tasks.register("refreshDsmJniLibs") {
             }
 
             val econProof = findBytes(src, econProofMarker) >= 0
-            if (dsmTestApp && !econProof) {
+            if (!econProof) {
                 throw GradleException(
-                    "The test wallet (-PdsmTestApp=test) packages the econ-proof benchmark, but $src was " +
-                    "built without it.\n(hint: cd crates/dsm-android-anchor && cargo ndk -t $abi --platform 26 " +
-                    "build --release --features on_device_installs,econ-proof)"
-                )
-            }
-            if (!dsmTestApp && econProof) {
-                throw GradleException(
-                    "$src carries the econ-proof benchmark, which only the test wallet (-PdsmTestApp=test) " +
-                    "packages.\n(hint: rebuild it without econ-proof: cd crates/dsm-android-anchor && cargo ndk " +
-                    "-t $abi build --release --features on_device_installs)"
+                    "$src was built without the prover of proof-carrying acceptance (dsm_sdk feature econ-proof): " +
+                    "no receiver would accept this wallet's payments.\n(hint: cd crates/dsm-android-anchor && " +
+                    "cargo ndk -t $abi --platform 26 build --release --features on_device_installs)"
                 )
             }
 

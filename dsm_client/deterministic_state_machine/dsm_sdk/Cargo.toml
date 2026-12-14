@@ -18,7 +18,8 @@ doctest = false
 # No binaries - just library
 
 [features]
-default = []
+# The prover is in every build: without it no receiver accepts this wallet's payments (DSM Amendment A47).
+default = ["econ-proof"]
 demos = []
 jni = ["dep:jni"]
 # The C ABI Swift calls on iOS (`src/ffi`); the host registers C callbacks.
@@ -27,8 +28,8 @@ test-utils = []
 bluetooth = ["tokio-stream"]
 # The prover of proof-carrying acceptance (DSM Amendment A47): the payer proves its carry after its debit is admitted
 # and publishes it; Core accepts a payer's step only through that carry, and the payee proves its own credit carry
-# from it. Off by default on this branch; at the switch-over it is in every wallet build, since without it no
-# receiver accepts this wallet's payments.
+# from it. On by default: in every wallet build, since without it no receiver accepts this wallet's payments. Core's
+# acceptance never depends on it; a build without it only cannot pay.
 # Two engines, pinned apart: the economic engine (leanvm-e1, research/leanvm_econ; Core links its verifier only) and
 # beta's vault engine (leanvm-b3, research/leanvm, the crates Core links for vaults), named here only to pin its
 # identity and to show each engine refuses the other's proofs.
