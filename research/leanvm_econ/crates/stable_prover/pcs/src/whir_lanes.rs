@@ -102,6 +102,8 @@ pub(crate) struct LaneRounds {
     held: Vec<Live>,
     /// What the round reads of each pair, which its fold leaves the folded lane holding.
     live: Vec<Live>,
+    /// The committed stack once round 1 has folded it, for level 0's queries ([`crate::whir`]'s `Codeword::Encoded`).
+    message: Vec<F64>,
 }
 
 impl LaneRounds {
@@ -119,11 +121,13 @@ impl LaneRounds {
             pxf: Vec::new(),
             held: Vec::new(),
             live: Vec::new(),
+            message: Vec::new(),
         }
     }
 
-    /// The one lane left, low coefficients then high, and the weight lifted over its low coefficients.
-    pub(crate) fn finish(self) -> (Vec<F128>, Vec<F128>) {
+    /// The one lane left, low coefficients then high, the weight lifted over its low coefficients, and the committed
+    /// stack.
+    pub(crate) fn finish(self) -> (Vec<F128>, Vec<F128>, Vec<F64>) {
         assert_eq!(
             (self.lanes.count(), self.a.len()),
             (1, self.terms.n_terms()),
@@ -134,7 +138,7 @@ impl LaneRounds {
         };
         coefs.truncate(len);
         let w = tracing::info_span!("Lift").in_scope(|| self.terms.lift(&self.a));
-        (coefs, w)
+        (coefs, w, self.message)
     }
 }
 
@@ -227,7 +231,10 @@ impl FoldRounds for LaneRounds {
                 at(2 * m + 1) + alpha * at(2 * m) + beta * self.pxf[i]
             })
             .collect();
-        self.lanes = tracing::info_span!("Lanes").in_scope(|| self.lanes.fold(ch));
+        let folded = tracing::info_span!("Lanes").in_scope(|| self.lanes.fold(ch));
+        if let Lanes::Stack { words, .. } = std::mem::replace(&mut self.lanes, folded) {
+            self.message = words;
+        }
         self.held = std::mem::take(&mut self.live);
     }
 }

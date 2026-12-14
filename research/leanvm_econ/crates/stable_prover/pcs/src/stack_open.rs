@@ -108,8 +108,8 @@ pub fn commit(ps: &mut ProverState, stack: &[F64], log_n: usize, log_inv_rate: u
 /// Open the committed stack at every point claim, then the OOD sample's, and every ring-switched claim, in one WHIR
 /// opening.
 ///
-/// `stack` is the committed message, as given to [`commit`]; the opening frees it once level 0's rounds no longer read
-/// it.
+/// `stack` is the committed message, as given to [`commit`]; the opening frees it once level 0's queries have read
+/// their rows from it (the commitment keeps no codeword of it).
 pub fn open(
     ps: &mut ProverState,
     committed: Committed,
@@ -349,7 +349,7 @@ mod tests {
                     reference.fold(&ch);
                     lanes.fold(&ch);
                 }
-                let (p, w) = lanes.finish();
+                let (p, w, _) = lanes.finish();
                 assert_eq!(p, reference.f, "{context}, lane");
                 assert_eq!(w, reference.w, "{context}, weight");
             }

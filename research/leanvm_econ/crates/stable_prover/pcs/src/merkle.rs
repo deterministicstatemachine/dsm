@@ -9,8 +9,8 @@ use primitives::hash::{OUT_LEN, RATE, STATE_LANES, hash_many, hash_many_from_sta
 const CHUNK: usize = 1 << 10;
 
 /// The levels a tree does not keep once built: the leaf digests and the three levels above them, 15/16 of its
-/// memory. An opening hashes them again from the committer's rows, which it keeps for the openings anyway: the 16
-/// leaves of each group a path starts in and the 15 pairs over them, the groups across the pool.
+/// memory. An opening hashes them again from the committer's rows of the groups its paths start in: the 16 leaves of
+/// each such group and the 15 pairs over them, the groups across the pool.
 const DROPPED: usize = 4;
 
 /// Hashes rows into leaf digests, a leaf being `zeros(leaf_words - row_words) ‖ row`.
@@ -79,16 +79,21 @@ impl MerkleTree {
     }
 
     /// The leaves the tree is over.
-    fn num_leaves(&self) -> usize {
+    pub(crate) fn num_leaves(&self) -> usize {
         self.levels[0].len() << self.dropped
     }
 
-    /// The levels below the kept ones over group `g`, the leaves `g 2^dropped..(g + 1) 2^dropped`: their digests of
-    /// `rows` (`row_words` words each, as `hasher` digested them), then each level of pairs, `dropped` levels in all.
-    fn group(&self, g: usize, rows: &[F64], row_words: usize, hasher: &LeafHasher) -> Vec<Vec<Hash>> {
-        let n = 1 << self.dropped;
+    /// The leaves of a group, the unit an opening reads rows in: `2^dropped`.
+    pub(crate) fn group_len(&self) -> usize {
+        1 << self.dropped
+    }
+
+    /// The levels below the kept ones over a group: the digests of its `rows` (`row_words` words each, as `hasher`
+    /// digested them), then each level of pairs, `dropped` levels in all.
+    fn group(&self, rows: &[F64], row_words: usize, hasher: &LeafHasher) -> Vec<Vec<Hash>> {
+        let n = self.group_len();
         let mut leaves = vec![[0u8; OUT_LEN]; n];
-        hasher.hash(&rows[g * n * row_words..][..n * row_words], &mut leaves);
+        hasher.hash(&rows[..n * row_words], &mut leaves);
         let mut levels = vec![leaves];
         while levels.len() < self.dropped {
             let children = &levels[levels.len() - 1];
@@ -101,6 +106,7 @@ impl MerkleTree {
 
     /// The paths of `positions` over `rows` (`row_words` words each, the rows `hasher` digested into the leaves),
     /// each row padded to `leaf_words`.
+    #[cfg(test)]
     pub(crate) fn open(
         &self,
         positions: &[usize],
@@ -109,13 +115,27 @@ impl MerkleTree {
         leaf_words: usize,
         hasher: &LeafHasher,
     ) -> Vec<MerklePath> {
-        let d = self.dropped;
         assert_eq!(rows.len(), self.num_leaves() * row_words, "a row a leaf");
+        let n = self.group_len() * row_words;
+        self.open_groups(positions, |g| &rows[g * n..][..n], row_words, leaf_words, hasher)
+    }
+
+    /// [`Self::open`] with only the rows of the groups the paths start in: `group_rows(g)` is group `g`'s
+    /// [`Self::group_len`] rows, the leaves `g 2^dropped..(g + 1) 2^dropped`.
+    pub(crate) fn open_groups<'a>(
+        &self,
+        positions: &[usize],
+        group_rows: impl Fn(usize) -> &'a [F64] + Sync,
+        row_words: usize,
+        leaf_words: usize,
+        hasher: &LeafHasher,
+    ) -> Vec<MerklePath> {
+        let d = self.dropped;
         // The groups the paths start in, each hashed once.
         let mut groups: Vec<usize> = if d == 0 { Vec::new() } else { positions.iter().map(|&q| q >> d).collect() };
         groups.sort_unstable();
         groups.dedup();
-        let below = parallel::map_collect(groups.len(), |g| self.group(groups[g], rows, row_words, hasher));
+        let below = parallel::map_collect(groups.len(), |g| self.group(group_rows(groups[g]), row_words, hasher));
         let node = |level: usize, i: usize| {
             if level >= d {
                 return self.levels[level - d][i];
@@ -124,7 +144,7 @@ impl MerkleTree {
             let g = groups.binary_search(&(i >> (d - level))).expect("a path's group was hashed");
             below[g][level][i & ((1 << (d - level)) - 1)]
         };
-        let row = |q: usize| rows[q * row_words..][..row_words].iter().map(|word| word.0);
+        let row = |q: usize| group_rows(q >> d)[(q & ((1 << d) - 1)) * row_words..][..row_words].iter().map(|word| word.0);
         fiat_shamir::merkle::open(self.num_leaves(), positions, leaf_words, node, row)
     }
 }
@@ -170,7 +190,8 @@ mod tests {
             assert_eq!(tree.num_leaves(), num_leaves, "{context}");
             // The kept levels are the reference's from `dropped` up; every group's dropped levels hash again to its
             // nodes there.
-            let groups: Vec<_> = (0..num_leaves >> tree.dropped).map(|g| tree.group(g, &rows, row_words, &hasher)).collect();
+            let n = tree.group_len() * row_words;
+            let groups: Vec<_> = (0..num_leaves >> tree.dropped).map(|g| tree.group(&rows[g * n..][..n], row_words, &hasher)).collect();
             for l in 0..=height {
                 if l < tree.dropped {
                     let width = 1 << (tree.dropped - l);

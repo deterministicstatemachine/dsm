@@ -128,43 +128,50 @@ impl AdditiveNttF64 {
             .sum()
     }
 
-    /// Layers `start..log_d` over `data`, `2^log_d` rows of `num_ntts` words, handing `done` each block of finished
-    /// rows while it is still in cache, with the run of `out`, one element per row, at the same place.
+    /// Layers `start..log_d` of a domain of `2^log_d` rows over `data`, rows of `num_ntts` words that are the blocks
+    /// of layer `start` from block `first` on, handing `done` each block of finished rows while it is still in cache,
+    /// with the run of `out`, one element per row, at the same place.
+    #[allow(clippy::too_many_arguments)]
     fn transform<O: Send>(
         &self,
         data: &mut [F64],
         num_ntts: usize,
+        log_d: usize,
         start: usize,
+        first: usize,
         out: &mut [O],
         done: impl Fn(&[F64], &mut [O]) + Sync,
     ) {
-        let log_d = log2_strict_usize(data.len() / num_ntts);
         assert!(log_d <= self.dim && start <= log_d);
         assert_eq!(data.len(), out.len() * num_ntts, "one output per row");
+        let blocks = (data.len() / num_ntts) >> (log_d - start);
+        assert_eq!(blocks << (log_d - start), data.len() / num_ntts, "whole blocks of layer start");
         // The first layer with as many blocks as the pool has tasks, `start` for a buffer too small to share out.
         let tasks = 4 * parallel::num_threads();
         let split = if data.len() < CHUNK {
             start
         } else {
-            (start..log_d).find(|&layer| 1 << layer >= tasks).unwrap_or(log_d)
+            (start..log_d).find(|&layer| blocks << (layer - start) >= tasks).unwrap_or(log_d)
         };
-        self.top_layers(data, num_ntts << (log_d - split), start, split);
+        self.top_layers(data, num_ntts << (log_d - split), start, split, first);
         let rows = 1 << (log_d - split);
         let mut blocks: Vec<_> = data
             .chunks_exact_mut(rows * num_ntts)
             .zip(out.chunks_exact_mut(rows))
             .collect();
+        let first = first << (split - start);
         parallel::chunks_mut(&mut blocks, 1, |b, block| {
             let (block, out) = &mut block[0];
-            self.transform_block(block, out, num_ntts, split, b, &done);
+            self.transform_block(block, out, num_ntts, split, first + b, &done);
         });
     }
 
-    /// Layers `start..split` in one pass, the blocks of `split` being `slab` words.
+    /// Layers `start..split` in one pass, the blocks of `split` being `slab` words, `data`'s first block of `start`
+    /// being block `first`.
     ///
     /// Those layers pair rows at one place in different blocks of `split` inside one block of `start`, so a task takes
     /// the same run of words of each of those blocks and runs all the layers on it.
-    fn top_layers(&self, data: &mut [F64], slab: usize, start: usize, split: usize) {
+    fn top_layers(&self, data: &mut [F64], slab: usize, start: usize, split: usize, first: usize) {
         let g = split - start;
         if g == 0 {
             return;
@@ -172,6 +179,7 @@ impl AdditiveNttF64 {
         let run = (CHUNK >> g).max(64);
         let mut tasks = Vec::new();
         for (b, block) in data.chunks_exact_mut(slab << g).enumerate() {
+            let b = first + b;
             let mut slabs: Vec<_> = block.chunks_exact_mut(slab).map(|s| s.chunks_mut(run)).collect();
             for _ in 0..slab.div_ceil(run) {
                 let runs: Vec<&mut [F64]> = slabs.iter_mut().map(|s| s.next().expect("equal slabs")).collect();
@@ -271,17 +279,23 @@ impl AdditiveNttF64 {
         done: impl Fn(&[F64], &mut [O]) + Sync,
     ) -> Vec<F64> {
         let mut data = written(msg.len() << log_inv_rate, |w, out| copy_cyclic(msg, w, out));
-        self.transform(&mut data, num_ntts, log_inv_rate, out, done);
+        let log_d = log2_strict_usize(data.len() / num_ntts);
+        self.transform(&mut data, num_ntts, log_d, log_inv_rate, 0, out, done);
         data
     }
 
-    /// The codeword of a lane-major message, `n_lanes` blocks of `2^log_rows` words: a row of the codeword holds one
-    /// word of every block, block `n_lanes - 1 - t` in lane `t`. Its rows go to `done` as in [`Self::encode_rows`].
-    pub(crate) fn encode_lane_major<O: Send>(
+    /// Coset `coset` of the codeword of a lane-major message, `n_lanes` blocks of `2^log_rows` words: the codeword's
+    /// rows `coset 2^log_rows..(coset + 1) 2^log_rows`, each holding one word of every block, block `n_lanes - 1 - t`
+    /// in lane `t`. Its rows go to `done` as in [`Self::encode_rows`].
+    ///
+    /// The cosets are the blocks of layer `log_inv_rate`, each a copy of the message transformed on its own, so a
+    /// codeword encoded a coset at a time is the codeword, and never more than a coset of it is held.
+    pub(crate) fn encode_lane_major_coset<O: Send>(
         &self,
         msg: &[F64],
         n_lanes: usize,
         log_inv_rate: usize,
+        coset: usize,
         out: &mut [O],
         done: impl Fn(&[F64], &mut [O]) + Sync,
     ) -> Vec<F64> {
@@ -292,7 +306,8 @@ impl AdditiveNttF64 {
         );
         // A piece of the codeword reads each lane block along the rows it covers: the blocks lie a power of two apart,
         // and reading them across would keep evicting each other from the cache.
-        let mut data = written(msg.len() << log_inv_rate, |w, out| {
+        assert!(coset < 1 << log_inv_rate, "a coset of the codeword");
+        let mut data = written(msg.len(), |w, out| {
             for (t, block) in msg.chunks_exact(msg_rows).rev().enumerate() {
                 for r in w / n_lanes..(w + out.len()).div_ceil(n_lanes) {
                     if let Some(o) = (r * n_lanes + t).checked_sub(w).and_then(|i| out.get_mut(i)) {
@@ -301,7 +316,8 @@ impl AdditiveNttF64 {
                 }
             }
         });
-        self.transform(&mut data, n_lanes, log_inv_rate, out, done);
+        let log_d = log2_strict_usize(msg_rows) + log_inv_rate;
+        self.transform(&mut data, n_lanes, log_d, log_inv_rate, coset, out, done);
         data
     }
 
@@ -424,7 +440,8 @@ mod tests {
         }
     }
 
-    /// Lane `t` of the lane-major encode is the single-lane codeword of message block `n_lanes - 1 - t`.
+    /// Lane `t` of the lane-major encode, its cosets end to end, is the single-lane codeword of message block
+    /// `n_lanes - 1 - t`.
     #[test]
     fn lane_major_encode_matches_per_lane_reference() {
         let mut rng = Rng::new(0x1A2E);
@@ -432,9 +449,14 @@ mod tests {
             let ntt = AdditiveNttF64::standard(log_rows + rate);
             let rows = 1usize << log_rows;
             let msg = random(&mut rng, rows * n_lanes);
-            let got = sunk(rows << rate, n_lanes, |out, done| {
-                ntt.encode_lane_major(&msg, n_lanes, rate, out, done)
-            });
+            // Coset by coset, end to end.
+            let got: Vec<F64> = (0..1usize << rate)
+                .flat_map(|coset| {
+                    sunk(rows, n_lanes, |out, done| {
+                        ntt.encode_lane_major_coset(&msg, n_lanes, rate, coset, out, done)
+                    })
+                })
+                .collect();
             for t in 0..n_lanes {
                 let block = &msg[(n_lanes - 1 - t) * rows..][..rows];
                 let mut want: Vec<F64> = block.iter().copied().cycle().take(rows << rate).collect();
