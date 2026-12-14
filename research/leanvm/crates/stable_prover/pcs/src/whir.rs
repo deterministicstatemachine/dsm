@@ -121,27 +121,33 @@ impl ProverData {
         }
     }
 
-    /// Level 0's codeword rows of `groups` (sorted, of [`MerkleTree::group_len`] rows each), end to end: each coset
-    /// holding one of their rows encoded from `message` on its own, and its rows of the groups kept.
+    /// Level 0's codeword rows of `groups` (sorted, of [`MerkleTree::group_len`] rows each), end to end, encoded from
+    /// `message` again a lane and a coset at a time, across the pool: each task holds one lane's coset, a copy of its
+    /// message block, and keeps that lane's words of the rows wanted.
     fn encoded_rows(&self, message: &[F64], log_inv_rate: usize, groups: &[usize]) -> Vec<F64> {
-        let (rw, n) = (self.row_words, self.tree.group_len());
+        let (n_lanes, n) = (self.row_words, self.tree.group_len());
+        let lane_rows = message.len() / n_lanes;
         let log_domain = self.block_len().ilog2() as usize;
-        let coset_rows = self.block_len() >> log_inv_rate;
         let ntt = AdditiveNttF64::standard(log_domain);
-        let mut rows = vec![F64::ZERO; groups.len() * n * rw];
-        for coset in 0..1usize << log_inv_rate {
-            let held = coset * coset_rows..(coset + 1) * coset_rows;
-            let wanted = |g: usize| (g * n..(g + 1) * n).filter(|r| held.contains(r));
-            if groups.iter().all(|&g| wanted(g).next().is_none()) {
-                continue;
-            }
-            let codeword = tracing::info_span!("NTT", kind = "base rows", log_domain, coset).in_scope(|| {
-                ntt.encode_lane_major_coset(message, rw, log_inv_rate, coset, &mut vec![(); coset_rows], |_, _| {})
-            });
-            for (k, &g) in groups.iter().enumerate() {
-                for r in wanted(g) {
-                    let at = (k * n + r - g * n) * rw;
-                    rows[at..at + rw].copy_from_slice(&codeword[(r - held.start) * rw..][..rw]);
+        // The rows wanted, in `groups`' order: `rows`' row `i` is codeword row `wanted[i]`.
+        let wanted: Vec<usize> = groups.iter().flat_map(|&g| g * n..(g + 1) * n).collect();
+        let cosets: Vec<usize> = (0..1usize << log_inv_rate)
+            .filter(|&c| wanted.iter().any(|&r| r / lane_rows == c))
+            .collect();
+        let words = tracing::info_span!("NTT", kind = "base rows", log_domain, lanes = n_lanes).in_scope(|| {
+            parallel::map_collect(cosets.len() * n_lanes, |task| {
+                let (coset, t) = (cosets[task / n_lanes], task % n_lanes);
+                let mut lane = message[(n_lanes - 1 - t) * lane_rows..][..lane_rows].to_vec();
+                ntt.encode_lane_coset_in_place(&mut lane, log_inv_rate, coset);
+                (wanted.iter().filter(|&&r| r / lane_rows == coset)).map(|&r| lane[r % lane_rows]).collect::<Vec<F64>>()
+            })
+        });
+        let mut rows = vec![F64::ZERO; wanted.len() * n_lanes];
+        for (c, &coset) in cosets.iter().enumerate() {
+            let in_coset = wanted.iter().enumerate().filter(|&(_, &r)| r / lane_rows == coset);
+            for (k, (i, _)) in in_coset.enumerate() {
+                for t in 0..n_lanes {
+                    rows[i * n_lanes + t] = words[c * n_lanes + t][k];
                 }
             }
         }
