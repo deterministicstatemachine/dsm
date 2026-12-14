@@ -497,7 +497,16 @@ fn bit_round_store_kernel<const CHUNKS: usize>(
                     }
                     continue;
                 }
-                let f = FoldedBlock::new(fold, rows, 2 * pair_first, o_len);
+                let mut f = FoldedBlock::new(fold, rows, 2 * pair_first, o_len);
+                // A block can reach past the live blocks once a block of the witness is fewer than 64 positions:
+                // its pairs there fold to zero, as a block wholly there does. Padding pairs already fold to zero.
+                if !(pair_first..pair_first + n).all(live) {
+                    for i in (0..n).filter(|&i| !live(pair_first + i)) {
+                        for t in [&mut f.a, &mut f.b, &mut f.c] {
+                            t[2 * i..2 * i + 2].fill(F128::ZERO);
+                        }
+                    }
+                }
 
                 // Four pairs per step: every product is one lane of a quad.
                 let mut i = 0;
