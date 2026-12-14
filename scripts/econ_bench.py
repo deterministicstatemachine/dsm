@@ -64,7 +64,8 @@ class TestWalletDevice(Device):
 
 # ── the log ──────────────────────────────────────────────────────────────────
 
-LINE = re.compile(r"^\s*(\d+\.\d+)\s+\d+\s+\d+\s+\w\s+[^:]*:\s*\[econ-proof\]\s*(.*)$")
+# The SDK logs through DSM_RUST with the module path before the marker: "DSM_RUST: dsm_sdk::sdk::econ_proof: [econ-proof] …".
+LINE = re.compile(r"^\s*(\d+\.\d+)\s+\d+\s+\d+\s+\w\s+.*?\[econ-proof\]\s*(.*)$")
 
 
 @dataclass
@@ -170,14 +171,26 @@ def send(d: TestWalletDevice, alias: str, amount: str) -> float:
         d.tap((shown or "").strip() or "Select", exact=True)
         d.tap(TOKEN, exact=True)
     d.type_into("0", amount)
-    d.tap("Send", exact=True)
+    # The Send tab and the form's submit button share the label; press the submit button itself (as rig_send.py does).
+    r = d.eval_js(
+        "(() => { const b=document.querySelector('.send-tab button[type=submit].sb-btn--primary'); if(!b) return 'NOBTN';"
+        " if(b.disabled) return 'DISABLED'; ['pointerdown','mousedown','pointerup','mouseup','click'].forEach(t=>"
+        "b.dispatchEvent(new MouseEvent(t,{bubbles:true,cancelable:true}))); return 'CLICKED'; })()"
+    )
+    if r != "CLICKED":
+        raise DriverError(f"[{d.name}] the send button: {r}")
     d.wait_for("Confirm", exact=True, timeout=20)
     time.sleep(0.35)
-    pt = d._settled_point()
-    if not pt:
-        raise DriverError(f"[{d.name}] the Confirm button vanished")
+    # A synthetic press at the button's point does not reach the dialog's accept button; dispatch the pointer sequence
+    # on the button itself (as rig_send.py does).
     tapped = time.time()
-    d._press(pt)
+    r = d.eval_js(
+        "(() => { const b=document.querySelector('button.bilateral-btn-accept'); if(!b) return 'NOCONFIRM';"
+        " ['pointerdown','mousedown','pointerup','mouseup','click'].forEach(t=>"
+        "b.dispatchEvent(new MouseEvent(t,{bubbles:true,cancelable:true}))); return 'CONFIRMED'; })()"
+    )
+    if r != "CONFIRMED":
+        raise DriverError(f"[{d.name}] the Confirm button: {r}")
     return tapped
 
 
@@ -291,6 +304,18 @@ def trend(xs: list[float], ys: list[float]) -> str:
     return f"first {ys[0]:.0f}, last {ys[-1]:.0f}, median {statistics.median(ys):.0f}, slope {slope:+.3f} per payment"
 
 
+def proof_own_kb(row: dict[str, str]) -> int | None:
+    """The most any one proof of the row added above the memory the process held when it started (peak_kb - start_kb
+    per stage, from the stages column); None where a stage's start was not read."""
+    best = None
+    for part in (row.get("stages") or "").split(";"):
+        kv = dict(f.split("=", 1) for f in part.split(":")[1:] if "=" in f)
+        if kv.get("peak_kb", "").isdigit() and kv.get("start_kb", "").isdigit():
+            own = int(kv["peak_kb"]) - int(kv["start_kb"])
+            best = own if best is None else max(best, own)
+    return best
+
+
 def summarize(rows: list[dict[str, object]], a_rows: list[dict[str, str]], b_rows: list[dict[str, str]]) -> str:
     out: list[str] = []
     out.append(f"payments run: {len(rows)}")
@@ -309,6 +334,8 @@ def summarize(rows: list[dict[str, object]], a_rows: list[dict[str, str]], b_row
         for key in ("carry_bytes", "peak_rss_kb", "proof_local_older", "native_local_older", "native_routed_reads"):
             pts = [(float(r["seq"]), float(r[key])) for r in table if (r.get(key) or "").replace(".", "").isdigit()]
             out.append(f"trend {name} {key}: " + trend([p[0] for p in pts], [p[1] for p in pts]))
+        pts = [(float(r["seq"]), float(v)) for r in table if (v := proof_own_kb(r)) is not None]
+        out.append(f"trend {name} proof_own_rss_kb (peak less start, worst proof): " + trend([q[0] for q in pts], [q[1] for q in pts]))
         older = sorted({r["proof_older_sites"] for r in table if r.get("proof_older_sites")})
         out.append(f"{name} proof-path older reads at: {', '.join(older) or 'none'}")
     return "\n".join(out)

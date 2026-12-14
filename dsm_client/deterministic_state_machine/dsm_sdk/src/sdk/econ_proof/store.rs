@@ -239,12 +239,13 @@ fn stages_text(stages: &[StageRecord]) -> String {
         .iter()
         .map(|s| {
             format!(
-                "{}:cycles={}:words={}:bytes={}:peak_kb={}",
+                "{}:cycles={}:words={}:bytes={}:peak_kb={}:start_kb={}",
                 s.stage.replace(' ', "_"),
                 s.cycles,
                 s.committed_words,
                 s.proof_bytes,
-                s.peak_rss_kb.map_or("unread".to_string(), |kb| kb.to_string())
+                s.peak_rss_kb.map_or("unread".to_string(), |kb| kb.to_string()),
+                s.start_rss_kb.map_or("unread".to_string(), |kb| kb.to_string())
             )
         })
         .collect::<Vec<_>>()

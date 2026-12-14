@@ -140,6 +140,8 @@ pub struct StageRecord {
     pub committed_words: u64,
     pub proof_bytes: u64,
     pub peak_rss_kb: Option<u64>,
+    /// The resident memory when the proof started (the peak lowered to it), so the proof's own is the peak less this.
+    pub start_rss_kb: Option<u64>,
     pub peak_note: String,
 }
 
@@ -158,6 +160,10 @@ impl Recorder {
 
     fn stage(&mut self, stage: &str, make: impl FnOnce() -> Made) -> Result<Node, String> {
         let reset = super::memory::reset_peak();
+        let (start_rss_kb, start_note) = match super::memory::current_rss_kb() {
+            Ok(kb) => (Some(kb), String::new()),
+            Err(e) => (None, format!("the start was not read: {e}")),
+        };
         log::info!("[econ-proof] stage-start {} {stage}", self.label);
         let made = make();
         log::info!("[econ-proof] stage-end {} {stage}", self.label);
@@ -167,21 +173,24 @@ impl Recorder {
             (Err(e), Ok(kb)) => (Some(kb), format!("the peak since the process started: {e}")),
             (_, Err(e)) => (None, e),
         };
+        let peak_note = [peak_note, start_note].into_iter().filter(|n| !n.is_empty()).collect::<Vec<_>>().join("; ");
         let record = StageRecord {
             stage: stage.to_string(),
             cycles: stats.cycles as u64,
             committed_words: stats.total_committed as u64,
             proof_bytes: proof.to_bytes().len() as u64,
             peak_rss_kb,
+            start_rss_kb,
             peak_note,
         };
         log::info!(
-            "[econ-proof] stage {} {stage} cycles={} words={} proof_bytes={} peak_kb={:?}",
+            "[econ-proof] stage {} {stage} cycles={} words={} proof_bytes={} peak_kb={:?} start_kb={:?}",
             self.label,
             record.cycles,
             record.committed_words,
             record.proof_bytes,
-            record.peak_rss_kb
+            record.peak_rss_kb,
+            record.start_rss_kb
         );
         self.stages.push(record);
         Ok((claims, proof))

@@ -16,21 +16,39 @@ pub fn reset_peak() -> Result<(), String> {
     }
 }
 
+/// The resident memory the process holds now, in KiB (`VmRSS`): read right after the peak is lowered, it is where a
+/// proof starts, so the proof's own memory is the peak after it less this. Unread elsewhere.
+pub fn current_rss_kb() -> Result<u64, String> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        status_kb("VmRSS:")
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        Err("this system reports only the lifetime peak".to_string())
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn status_kb(key: &str) -> Result<u64, String> {
+    let status = std::fs::read_to_string("/proc/self/status").map_err(|e| format!("/proc/self/status: {e}"))?;
+    let line = status
+        .lines()
+        .find(|l| l.starts_with(key))
+        .ok_or_else(|| format!("/proc/self/status has no {key} line"))?;
+    line.trim_start_matches(key)
+        .trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse::<u64>()
+        .map_err(|e| format!("{line:?}: {e}"))
+}
+
 /// The peak resident memory in KiB.
 pub fn peak_rss_kb() -> Result<u64, String> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        let status = std::fs::read_to_string("/proc/self/status").map_err(|e| format!("/proc/self/status: {e}"))?;
-        let line = status
-            .lines()
-            .find(|l| l.starts_with("VmHWM:"))
-            .ok_or("/proc/self/status has no VmHWM line")?;
-        line.trim_start_matches("VmHWM:")
-            .trim()
-            .trim_end_matches("kB")
-            .trim()
-            .parse::<u64>()
-            .map_err(|e| format!("VmHWM {line:?}: {e}"))
+        status_kb("VmHWM:")
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
