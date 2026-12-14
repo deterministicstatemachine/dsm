@@ -406,7 +406,41 @@ val refreshDsmJniLibs = tasks.register("refreshDsmJniLibs") {
     }
     outputs.dir(appJniLibs)
 
+    // The econ-proof benchmark (dsm_sdk feature econ-proof, through the anchor's passthrough) is the test wallet's
+    // alone. Gradle packages whatever cargo-ndk last built, so the library itself is checked: the benchmark's bundle
+    // namespace is in its bytes exactly when the feature was on. `-PdsmTestApp=test` packages only a library built
+    // with it; every other build refuses one built with it.
+    val econProofMarker = "DSM/economic-proof/carry-bundle/v1".toByteArray(Charsets.US_ASCII)
+    // Which wallet is built is an input: switching it reruns the check instead of finding the task up to date.
+    inputs.property("dsmTestApp", dsmTestApp)
+
     doLast {
+        // The offset of `needle` in `f`, or -1 when it is not there.
+        fun findBytes(f: File, needle: ByteArray): Long {
+            val chunk = 1 shl 20
+            val buf = ByteArray(chunk + needle.size - 1)
+            var kept = 0
+            var base = 0L
+            f.inputStream().use { inp ->
+                var n = inp.read(buf, kept, chunk)
+                while (n > 0) {
+                    val filled = kept + n
+                    var i = 0
+                    while (i + needle.size <= filled) {
+                        var j = 0
+                        while (j < needle.size && buf[i + j] == needle[j]) j++
+                        if (j == needle.size) return base + i
+                        i++
+                    }
+                    kept = minOf(needle.size - 1, filled)
+                    System.arraycopy(buf, filled - kept, buf, 0, kept)
+                    base += (filled - kept).toLong()
+                    n = inp.read(buf, kept, chunk)
+                }
+            }
+            return -1L
+        }
+
         fun sha256Hex(f: File): String {
             val md = MessageDigest.getInstance("SHA-256")
             f.inputStream().use { inp ->
@@ -430,6 +464,22 @@ val refreshDsmJniLibs = tasks.register("refreshDsmJniLibs") {
                 )
             }
 
+            val econProof = findBytes(src, econProofMarker) >= 0
+            if (dsmTestApp && !econProof) {
+                throw GradleException(
+                    "The test wallet (-PdsmTestApp=test) packages the econ-proof benchmark, but $src was " +
+                    "built without it.\n(hint: cd crates/dsm-android-anchor && cargo ndk -t $abi --platform 26 " +
+                    "build --release --features on_device_installs,econ-proof)"
+                )
+            }
+            if (!dsmTestApp && econProof) {
+                throw GradleException(
+                    "$src carries the econ-proof benchmark, which only the test wallet (-PdsmTestApp=test) " +
+                    "packages.\n(hint: rebuild it without econ-proof: cd crates/dsm-android-anchor && cargo ndk " +
+                    "-t $abi build --release --features on_device_installs)"
+                )
+            }
+
             // Copy to app-level jniLibs (what gets packaged)
             val appDst = File(File(appJniLibs, abi), "libdsm_sdk.so")
             appDst.parentFile.mkdirs()
@@ -447,7 +497,9 @@ val refreshDsmJniLibs = tasks.register("refreshDsmJniLibs") {
             }
 
             val digest = sha256Hex(appDst)
-            logger.lifecycle("[DSM JNI] Refreshed $abi/libdsm_sdk.so from ${src.parentFile} sha256=$digest")
+            logger.lifecycle(
+                "[DSM JNI] Refreshed $abi/libdsm_sdk.so from ${src.parentFile} sha256=$digest econ-proof=$econProof"
+            )
         }
     }
 }
@@ -474,6 +526,14 @@ afterEvaluate {
     }
     mergeJniTasks.configureEach {
         dependsOn(refreshDsmJniLibs)
+    }
+    // The test wallet is a debug build: its release variant would be com.dsm.wallet carrying the benchmark.
+    if (dsmTestApp) {
+        mergeJniTasks.matching { it.name.contains("Release") }.configureEach {
+            doFirst {
+                throw GradleException("-PdsmTestApp=test builds the debug test wallet only, never a release")
+            }
+        }
     }
     // Bind a sanity check at config time — Gradle resolves matching{}
     // lazily, so we have to force evaluation to count matches. Reading

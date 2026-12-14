@@ -21,9 +21,10 @@ crate-type = ["rlib", "staticlib", "cdylib"]
 # OFF by default. Compiles the appliance-factory install for paying and receiving offline and the
 # board setup (install.rs), and its JNI trigger. A default build can neither pay nor receive offline.
 on_device_installs = []
-# OFF by default. The test wallet's build (-PdsmTestApp=test) turns it on: the SDK proves the narrowed economic carry of
-# each admitted payment after native acceptance, as a benchmark (dsm_sdk feature econ-proof). Native acceptance is
-# unchanged with it on or off.
+# OFF by default. The test wallet's library is built with it (cargo ndk ... --features on_device_installs,econ-proof):
+# the SDK proves the narrowed economic carry of each admitted payment after native acceptance, as a benchmark (dsm_sdk
+# feature econ-proof). Native acceptance is unchanged with it on or off. Gradle checks the library it packages:
+# -PdsmTestApp=test refuses one built without it, and every other build refuses one built with it.
 econ-proof = ["dsm_sdk/econ-proof"]
 
 [dependencies]
