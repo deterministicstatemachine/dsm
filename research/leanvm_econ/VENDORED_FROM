@@ -1,0 +1,8 @@
+source: research/leanvm
+branch: feat/narrow-carry-no-bundle
+commit: 49acef69f36ca9d37f9b210535f6061a4e16deb3
+version: 0.4.0
+crates: aggregation allocator bench_harness claims fiat_shamir_prover isa keccak256 lean_da lean_sphincs lean_xmss stable_prover/flock stable_prover/flock_parallel stable_prover/keccak_gkr stable_prover/lean_vm_core stable_prover/parallel stable_prover/pcs stable_prover/primitives vault_step verifier zkdsl_compiler
+vectors: economic_credit_repeated.bin (from dsm_client/deterministic_state_machine/dsm/tests/vectors at that commit)
+also: guests/, the workspace manifest (members trimmed, version 0.4.0), the two licence files
+script: scripts/vendor_leanvm_econ.sh

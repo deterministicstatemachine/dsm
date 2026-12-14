@@ -1,0 +1,1141 @@
+//! Research build: repeated payments both ways, every proof of every position made, from DSM Core's own vector
+//! (`economic_credit_repeated.bin`: A pays B 10, B pays A 4, A pays B 3, B pays A 2 through the production route;
+//! every object in it passed Core's checks), measured on the machine this runs on.
+//!
+//! - `chain <vector> <dir> [threads]`: proves both registers from activation in payment order (A's faucet claim at 1,
+//!   A's debit at 2, B's credit at 1, B's debit at 2, A's credit at 3, ...) and writes into `dir` what each device
+//!   holds and nothing else: every carry `k{a|b}{q}.node` and each register's history witness for its next merge
+//!   `h{a|b}{q}.in`.
+//! - `credit <vector> <dir> <k> <stage|all> [threads]`: payment k's credit (1-4), from the payee's parent carry, the
+//!   payer's carry and the payee's history witness, as `chain` wrote them, and no other position's bytes: one stage
+//!   in a process of its own (its peak memory its own), or `all` in one process. Stages: `step`, `merge`, `auth` (a
+//!   register's first step: its authority leaf), `facts` (the credit successor's evidence and the payer's carry as
+//!   the source), `fold` (a first step: auth's list then facts'; other layouts in `FIRST_LAYOUT`), `discharge`, then `receive`:
+//!   verifying the carry the credit made, as its receiver does. The narrowed carry checks no acceptance bundle: no
+//!   segment, join or key sync is proven.
+//! - `succ <mutations vector> <variant | synth:<policy|opsig|entropy>:<bytes>> <dir> <stage> [threads]`: successor
+//!   evidence of `shape_successor_mutations.bin` read in segments (`guests/succ_seg.py`), one proof a process.
+//!   Stages: `plan` (no proof: the cuts, what each segment hashes, the signature's chain steps and the pad that
+//!   brings them to the bound), `seg<k>` (segment k in a node of its own, extending the run `seg<k-1>` saved in
+//!   `dir`), `facts` (the facts node: the whole evidence when it is one segment; else its last segment with the run
+//!   before it as its child or, with `SUCC_FACTS=run`, no segment of its own and the whole run as its child). The
+//!   cuts are the planner's (`successor_seg_program::planned_cuts`), or `SUCC_CUTS=a,b,..`. A `synth` evidence is
+//!   the vector's plain one with one run made `bytes` long, for sizing segments that are not the last: its device
+//!   signature is not of it, so its last segment does not prove.
+//!
+//! Each proof's time excludes the program's compile, done once per process before any timer.
+use aggregation::{
+    AggregateError, AggregateProof, EconomicClaims, EconomicDischarge, EconomicFacts, EconomicKind, EconomicMerge,
+    EconomicStep, EconomicStepKind, EconomicSuccessorSegment, EconomicWork,
+    GuestVersion, OutputClaims, SuccessorRun, aggregate_economic, aggregate_economic_work,
+};
+use isa::Prover;
+use lean_vm_core::StableProver;
+use std::collections::BTreeMap;
+use std::time::Instant;
+use vault_step::econ::{StepInputs, debit_step, vector_fields};
+use vault_step::econ_final_program::{Owed, owed_facts, slot_of};
+use vault_step::econ_program::{
+    CreditInputs, Payment, REPEATED_PAYMENTS, Side, credit_sign_digest, vector_credit, vector_debit, vector_faucet,
+};
+
+type Node = (EconomicClaims, AggregateProof);
+type Made = Result<(EconomicClaims, AggregateProof, isa::Stats), AggregateError>;
+type D32 = [u8; 32];
+
+#[repr(C)]
+struct RUsage {
+    times: [i64; 4],
+    max_rss: i64,
+    rest: [i64; 13],
+}
+
+unsafe extern "C" {
+    fn getrusage(who: i32, usage: *mut RUsage) -> i32;
+}
+
+/// The heap this process holds, and its high-water mark since `mark` last lowered it: what each allocation adds,
+/// counted on the system allocator.
+mod heap {
+    use std::alloc::{GlobalAlloc, Layout, System as Inner};
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    pub static LIVE: AtomicUsize = AtomicUsize::new(0);
+    pub static PEAK: AtomicUsize = AtomicUsize::new(0);
+    /// The process's high-water mark, never lowered.
+    pub static MAX: AtomicUsize = AtomicUsize::new(0);
+
+    fn grew(by: usize) {
+        let now = LIVE.fetch_add(by, Relaxed) + by;
+        PEAK.fetch_max(now, Relaxed);
+        MAX.fetch_max(now, Relaxed);
+    }
+
+    pub struct Counting;
+
+    // SAFETY: every call is the inner allocator's, with its own arguments; the counters only observe.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            let p = unsafe { Inner.alloc(l) };
+            if !p.is_null() {
+                grew(l.size());
+            }
+            p
+        }
+        unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+            let p = unsafe { Inner.alloc_zeroed(l) };
+            if !p.is_null() {
+                grew(l.size());
+            }
+            p
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            unsafe { Inner.dealloc(p, l) };
+            LIVE.fetch_sub(l.size(), Relaxed);
+        }
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
+            let q = unsafe { Inner.realloc(p, l, new) };
+            if !q.is_null() {
+                if new > l.size() {
+                    grew(new - l.size());
+                } else {
+                    LIVE.fetch_sub(l.size() - new, Relaxed);
+                }
+            }
+            q
+        }
+    }
+
+    pub fn mib(b: usize) -> f64 {
+        b as f64 / (1024.0 * 1024.0)
+    }
+
+    /// The prover's spans. Always: the time in its proof-of-work searches (`Grind`), which is luck of the transcript
+    /// and not work, summed apart ([`grinds`]). With `MEMPROF=1` (`print`): each other stage's heap at entry, its
+    /// peak and at exit, nested as the spans are.
+    pub struct Stages {
+        stack: std::sync::Mutex<Vec<(usize, usize, std::time::Instant)>>,
+        print: bool,
+    }
+
+    static GRIND_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static GRINDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// The searches since the last call, and their seconds.
+    pub fn grinds() -> (u64, f64) {
+        (GRINDS.swap(0, Relaxed), GRIND_NANOS.swap(0, Relaxed) as f64 / 1e9)
+    }
+
+    impl Stages {
+        pub fn install(print: bool) {
+            use tracing_subscriber::layer::SubscriberExt;
+            let s = tracing_subscriber::registry().with(Stages { stack: std::sync::Mutex::new(Vec::new()), print });
+            tracing::subscriber::set_global_default(s).expect("one subscriber");
+        }
+    }
+
+    impl<S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>> tracing_subscriber::Layer<S> for Stages {
+        fn on_enter(&self, _: &tracing::span::Id, _: tracing_subscriber::layer::Context<'_, S>) {
+            let mut st = self.stack.lock().expect("stack");
+            st.push((PEAK.load(Relaxed), LIVE.load(Relaxed), std::time::Instant::now()));
+            PEAK.store(LIVE.load(Relaxed), Relaxed);
+        }
+        fn on_exit(&self, id: &tracing::span::Id, cx: tracing_subscriber::layer::Context<'_, S>) {
+            let mut st = self.stack.lock().expect("stack");
+            let (outer, entry, t) = st.pop().expect("entered");
+            let peak = PEAK.load(Relaxed);
+            let name = cx.span(id).map(|s| s.name()).expect("a span");
+            if name == "Grind" {
+                GRIND_NANOS.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+                GRINDS.fetch_add(1, Relaxed);
+                PEAK.store(outer.max(peak), Relaxed);
+                return;
+            }
+            if !self.print {
+                PEAK.store(outer.max(peak), Relaxed);
+                return;
+            }
+            eprintln!(
+                "MEM {:depth$}{name}: at entry {:.0}, peak {:.0}, at exit {:.0} MiB, {:.0} ms",
+                "",
+                mib(entry),
+                mib(peak),
+                mib(LIVE.load(Relaxed)),
+                t.elapsed().as_secs_f64() * 1e3,
+                depth = 2 * st.len()
+            );
+            PEAK.store(outer.max(peak), Relaxed);
+        }
+    }
+}
+
+#[global_allocator]
+static ALLOC: heap::Counting = heap::Counting;
+
+fn peak_mb() -> f64 {
+    let mut usage = RUsage { times: [0; 4], max_rss: 0, rest: [0; 13] };
+    // SAFETY: `usage` is a writable `struct rusage`; RUSAGE_SELF is 0.
+    let failed = unsafe { getrusage(0, &mut usage) } != 0;
+    assert!(!failed, "getrusage");
+    let unit = if cfg!(target_os = "macos") { 1 } else { 1024 };
+    (usage.max_rss as u64 * unit) as f64 / (1024.0 * 1024.0)
+}
+
+/// Every proof made, in order: (what, prove seconds, cycles).
+static LOG: std::sync::Mutex<Vec<(String, f64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+fn timed(what: &str, make: impl FnOnce() -> Made) -> Node {
+    heap::grinds();
+    let t = Instant::now();
+    let (claims, proof, stats) = make().unwrap_or_else(|e| panic!("{what}: {e:?}"));
+    let prove = t.elapsed().as_secs_f64();
+    let (grinds, ground) = heap::grinds();
+    let t = Instant::now();
+    assert!(proof.verify_economic(&claims), "{what} verifies");
+    println!(
+        "{what}: cycles={} prove_ms={:.0} grind_ms={:.0} grinds={grinds} work_ms={:.0} verify_ms={:.1} proof_bytes={} peak_mb={:.0} rows={:?} committed={} memory={}",
+        stats.cycles,
+        prove * 1e3,
+        ground * 1e3,
+        (prove - ground) * 1e3,
+        t.elapsed().as_secs_f64() * 1e3,
+        proof.to_bytes().len(),
+        peak_mb(),
+        stats.table_heights,
+        stats.total_committed,
+        stats.memory_used
+    );
+    if std::env::var("DBG_COMMIT").is_ok() {
+        commit_split(&stats);
+    }
+    LOG.lock().expect("the log").push((what.to_string(), prove, stats.cycles as u64));
+    (claims, proof)
+}
+
+/// `DBG_COMMIT`: the committed words by what sizes them (the constant columns, memory, each table), at the
+/// smallest powers of two holding the run's rows and memory (an estimate of the announced sizes).
+fn commit_split(stats: &lean_vm_core::cpu::Stats) {
+    let lg = |n: usize| n.max(1).next_power_of_two().trailing_zeros() as usize;
+    let mut words = vec![0usize; 4 + stats.table_heights.len()];
+    let mut cols = vec![0usize; words.len()];
+    let mut values = vec![0usize, lg(stats.memory_used)];
+    values.extend(stats.table_heights.iter().map(|&h| lg(h)));
+    // The BLAKE3 table's two committed pieces, sized as the verifier sizes them.
+    let blake3 = verifier::layout::OP_BLAKE3;
+    let height = lg(stats.table_heights[blake3]).max(verifier::layout::TABLE_LOG_FLOORS[blake3]);
+    values.extend(verifier::layout::blake3_pieces(stats.table_heights[blake3] as u64, height));
+    for (src, adj) in lean_vm_core::cpu::col_kappa_sources(20).into_iter().flatten() {
+        words[src] += 1 << (values[src] + adj);
+        cols[src] += 1;
+    }
+    let names = ["const", "memory"].into_iter().chain(lean_vm_core::cpu::Stats::TABLES).chain(["blake3-first", "blake3-second"]);
+    let parts: Vec<String> =
+        names.zip(words.iter().zip(&cols)).map(|(n, (w, c))| format!("{n}:{c}x2^{}={w}", w.max(&1).ilog2() - c.max(&1).ilog2())).collect();
+    println!("  commit est {} = {}", words.iter().sum::<usize>(), parts.join(" "));
+}
+
+fn work(kids: &[Node], w: EconomicWork<'_>) -> Made {
+    aggregate_economic_work::<StableProver>(kids, 1, w)
+}
+
+fn read(path: &str) -> Vec<u8> {
+    std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+fn put(out: &mut Vec<u8>, name: &str, bytes: &[u8]) {
+    out.push(u8::try_from(name.len()).expect("a short name"));
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(&u32::try_from(bytes.len()).expect("under 4 GiB").to_be_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn save_node(path: &str, (claims, proof): &Node) {
+    let mut out = Vec::new();
+    put(&mut out, "claims", &claims.to_bytes());
+    put(&mut out, "proof", &proof.to_bytes());
+    std::fs::write(path, out).unwrap_or_else(|e| panic!("{path}: {e}"));
+}
+
+fn load_node(path: &str) -> Node {
+    let bytes = read(path);
+    let f = vector_fields(&bytes).expect("a node file");
+    let claims = EconomicClaims::from_bytes(f["claims"]).expect("claims decode");
+    let proof = AggregateProof::from_bytes_of(GuestVersion::V2, f["proof"]).expect("a proof decodes");
+    (claims, proof)
+}
+
+fn save_history(path: &str, siblings: &[D32]) {
+    std::fs::write(path, siblings.concat()).unwrap_or_else(|e| panic!("{path}: {e}"));
+}
+
+fn load_history(path: &str) -> Vec<D32> {
+    let bytes = read(path);
+    assert_eq!(bytes.len(), 32 * vault_step::history::DEPTH, "{path}: 32 siblings");
+    bytes.chunks(32).map(|c| c.try_into().expect("32 bytes")).collect()
+}
+
+fn name(side: Side) -> &'static str {
+    if side == Side::A { "a" } else { "b" }
+}
+
+/// The history entry a carry's statement names.
+fn entry_of(head: &Node) -> vault_step::history::Entry {
+    let s = head.0.economic.expect("a carry");
+    vault_step::history::Entry { network: s.network, genesis: s.genesis, device: s.device, position: s.position, claim: s.claim, root: s.root }
+}
+
+fn facts(kids: Vec<(usize, Vec<D32>)>) -> EconomicFacts {
+    EconomicFacts { kids, authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, successor_run: None }
+}
+
+/// The facts a merge leaves owed after the list its step started (the authority's unless inherited, then the
+/// successor's, and a credit's source), for the step `step` and the claim `claim`.
+fn rest_owed(step: &Node, owed: &Owed, claim: &[u8]) -> Vec<D32> {
+    let s = step.0.economic.expect("a step");
+    let slot = slot_of(EconomicKind::Step.mark(), s.position, s.digests());
+    let (fin, _) = vault_step::econ::claim(claim).expect("the claim");
+    owed_facts(&slot, owed, &fin)
+}
+
+// ── Position 1, the faucet claim ─────────────────────────────────────────────
+
+fn faucet(f: &BTreeMap<&str, &[u8]>, side: Side) -> Node {
+    let (first, release) = vector_faucet(f, side).expect("the faucet claim");
+    let faucet = vault_step::econ::faucet_step(&first, release).expect("Core's faucet claim");
+    let step = EconomicStep { step: EconomicStepKind::Faucet(faucet.clone()), position_prev: 0, root_prev: first.root_prev };
+    let s = name(side);
+    let step1 = timed(&format!("{s}1 faucet step"), || aggregate_economic::<StableProver>(&[], vec![], vec![], None, OutputClaims::All, 1, &[], Some(&step)));
+    let owed = Owed::of_faucet(&faucet);
+    let history = vault_step::history::Fixed::default().siblings(1);
+    let carry = timed(&format!("{s}1 faucet merge"), || work(&[step1], EconomicWork::Merge(&EconomicMerge { claim: first.claim.to_vec(), owed, history })));
+    let o = &faucet.owed;
+    let fa = vault_step::econ_final_program::authority_fact_of(first.authority).expect("Core's authority");
+    let succ = vault_step::econ_final_program::faucet_successor_fact_unchecked(first.successor, &o[3].key, &o[3].message);
+    let rel = vault_step::econ_final_program::release_fact_unchecked(release);
+    let leaf_a = timed(&format!("{s}1 authority leaf"), || work(&[], EconomicWork::Facts(&EconomicFacts { authority: Some(first.authority.to_vec()), ..facts(vec![]) })));
+    let leaf_s = timed(&format!("{s}1 faucet successor leaf"), || {
+        work(&[], EconomicWork::Facts(&EconomicFacts { faucet_successor: Some((first.successor.to_vec(), o[3].key, o[3].message)), ..facts(vec![]) }))
+    });
+    let leaf_r = timed(&format!("{s}1 release leaf"), || work(&[], EconomicWork::Facts(&EconomicFacts { release: Some(release.to_vec()), ..facts(vec![]) })));
+    let n2 = timed(&format!("{s}1 facts 1-2"), || work(&[leaf_a, leaf_s], EconomicWork::Facts(&facts(vec![(0, vec![fa]), (1, vec![succ])]))));
+    let all = timed(&format!("{s}1 facts 1-3"), || work(&[n2, leaf_r], EconomicWork::Facts(&facts(vec![(0, vec![fa, succ]), (1, vec![rel])]))));
+    timed(&format!("{s}1 discharge"), || work(&[carry, all], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })))
+}
+
+// ── A debit ──────────────────────────────────────────────────────────────────
+
+fn debit(i: &StepInputs<'_>, side: Side, parent: &Node, history: &[D32]) -> Node {
+    let s = format!("{}{}", name(side), i.position_prev + 1);
+    let d = debit_step(i).expect("Core's debit");
+    let step = EconomicStep { step: EconomicStepKind::Debit(d.clone()), position_prev: i.position_prev, root_prev: i.root_prev };
+    let step_node = timed(&format!("{s} debit step"), || {
+        aggregate_economic::<StableProver>(std::slice::from_ref(parent), vec![], vec![], None, OutputClaims::All, 1, &[], Some(&step))
+    });
+    let owed = Owed::of(&d);
+    let rest = rest_owed(&step_node, &owed, i.claim);
+    let carry = timed(&format!("{s} debit merge"), || {
+        work(std::slice::from_ref(&step_node), EconomicWork::Merge(&EconomicMerge { claim: i.claim.to_vec(), owed, history: history.to_vec() }))
+    });
+    let s2 = &d.owed[3];
+    let fs = vault_step::econ_final_program::successor_fact_unchecked(i.successor, &s2.key, &s2.message);
+    let succ = timed(&format!("{s} successor leaf"), || work(&[], EconomicWork::Facts(&EconomicFacts { successor: Some((i.successor.to_vec(), s2.key, s2.message)), ..facts(vec![]) })));
+    let all = if rest.len() == 2 {
+        let fa = vault_step::econ_final_program::authority_fact_of(i.authority).expect("Core's authority");
+        assert_eq!(rest, vec![fa, fs], "{s}: the facts the merge owes");
+        let auth = timed(&format!("{s} authority leaf"), || work(&[], EconomicWork::Facts(&EconomicFacts { authority: Some(i.authority.to_vec()), ..facts(vec![]) })));
+        timed(&format!("{s} facts"), || work(&[auth, succ], EconomicWork::Facts(&facts(vec![(0, vec![fa]), (1, vec![fs])]))))
+    } else {
+        assert_eq!(rest, vec![fs], "{s}: the facts the merge owes");
+        succ
+    };
+    timed(&format!("{s} discharge"), || work(&[carry, all], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })))
+}
+
+// ── A credit, stage by stage ─────────────────────────────────────────────────
+
+/// Everything payment `pay`'s credit is proven from: the payer's debit, the credit's inputs, the payee's own
+/// successor and authority evidence.
+struct Credit<'a> {
+    pay: Payment,
+    c: CreditInputs<'a>,
+    successor: Vec<u8>,
+    authority: Vec<u8>,
+}
+
+fn credit_inputs<'a>(f: &BTreeMap<&str, &'a [u8]>, pay: &Payment, payer: &'a vault_step::econ::DebitStep<'a>) -> Credit<'a> {
+    let c = vector_credit(f, pay, payer).expect("the credit's inputs");
+    let object = |ns: &str, addr: &D32| vault_step::econ_program::credit_vector_object(f, ns, addr).expect("an object Core read").to_vec();
+    let successor = object("DSM/economic-dsm-successor-evidence/v1", &c.manifest.successor_addr);
+    let authority = object("DSM/economic-authority-evidence/v1", &c.manifest.authority_addr);
+    Credit { pay: *pay, c, successor, authority }
+}
+
+/// Where a credit's stages read and write their proofs.
+struct Files<'d> {
+    dir: &'d str,
+    k: usize,
+}
+
+impl Files<'_> {
+    fn stage(&self, what: &str) -> String {
+        format!("{}/p{}_{what}.node", self.dir, self.k)
+    }
+}
+
+/// The credit's stages in order: the step and merge; the owed list [authority (a register's first step), credit
+/// successor, source]: `facts` (the successor's evidence and the payer's carry as the source), and for a first
+/// credit the authority leaf `auth` and `fold` joining the two lists (see [`layout`]); the discharge.
+fn stages(cr: &Credit<'_>) -> Vec<String> {
+    let mut out = vec!["step".to_string(), "merge".to_string()];
+    if auth_needed(cr) && layout() == "pair" {
+        out.push("authcs".into());
+    } else if auth_needed(cr) {
+        out.push("auth".into());
+        match layout() {
+            "pre" => out.push("pre".into()),
+            "csleaf" => out.push("csucc".into()),
+            _ => {}
+        }
+    }
+    out.push("facts".into());
+    if auth_needed(cr) && layout() == "fold" {
+        out.push("fold".into());
+    }
+    out.push("discharge".into());
+    out
+}
+
+/// `FIRST_LAYOUT`: how a first credit's owed list [authority, credit successor, source] is proven, after the
+/// authority leaf `auth`.
+/// - `fold` (default): `facts` as a later credit's (the successor's evidence opened, the payer's carry as the
+///   source); `fold` joining auth's list and facts', authority first.
+/// - `pre`: `pre` (auth's list, the successor's evidence opened); `facts` (pre's list, the payer's carry as the
+///   source).
+/// - `csleaf`: a `csucc` leaf; `facts` (auth's and csucc's lists, the payer's carry as the source).
+/// - `three`: `facts` (auth's list, the successor's evidence opened, the payer's carry as the source).
+/// - `pair`: no `auth`; one leaf `authcs` opening the authority and the successor's evidence; `facts` (its list,
+///   the payer's carry as the source).
+fn layout() -> &'static str {
+    match std::env::var("FIRST_LAYOUT").as_deref() {
+        Ok("pre") => "pre",
+        Ok("csleaf") => "csleaf",
+        Ok("three") => "three",
+        Ok("pair") => "pair",
+        _ => "fold",
+    }
+}
+
+/// The register's authority fact, which a first credit owes first.
+fn fa_of(cr: &Credit<'_>) -> D32 {
+    vault_step::econ_final_program::authority_fact_of(&cr.authority).expect("Core's authority")
+}
+
+/// Runs stage `what` of the credit, its children loaded from `files` (or `held`, in one process) and its proof
+/// saved.
+fn run_stage(cr: &Credit<'_>, what: &str, files: &Files<'_>, parent: Option<&Node>, payer_carry: &Node, history: &[D32], held: &mut BTreeMap<String, Node>) -> Node {
+    let get = |held: &BTreeMap<String, Node>, k: &str| held.get(k).cloned().unwrap_or_else(|| load_node(&files.stage(k)));
+    let c = &cr.c;
+    let tag = format!("p{} {}{} {what}", files.k, name(cr.pay.payer.other()), cr.pay.credit_at);
+    let node = match what {
+        "step" => {
+            let step = EconomicStep { step: EconomicStepKind::Credit(c.clone()), position_prev: c.position_prev, root_prev: c.root_prev };
+            let kids: Vec<Node> = parent.into_iter().cloned().collect();
+            timed(&tag, || aggregate_economic::<StableProver>(&kids, vec![], vec![], None, OutputClaims::All, 1, &[], Some(&step)))
+        }
+        "merge" => {
+            let owed = Owed::of_credit(c).expect("the credit's owed values");
+            let merge = EconomicMerge { claim: c_claim_bytes(c).to_vec(), owed, history: history.to_vec() };
+            timed(&tag, || work(&[get(held, "step")], EconomicWork::Merge(&merge)))
+        }
+        "auth" => timed(&tag, || work(&[], EconomicWork::Facts(&EconomicFacts { authority: Some(cr.authority.clone()), ..facts(vec![]) }))),
+        "csucc" => {
+            let succ = Some((cr.successor.clone(), c.authority.key, credit_sign_digest(c)));
+            timed(&tag, || work(&[], EconomicWork::Facts(&EconomicFacts { credit_successor: succ, ..facts(vec![]) })))
+        }
+        "authcs" => {
+            let succ = Some((cr.successor.clone(), c.authority.key, credit_sign_digest(c)));
+            timed(&tag, || work(&[], EconomicWork::Facts(&EconomicFacts { authority: Some(cr.authority.clone()), credit_successor: succ, ..facts(vec![]) })))
+        }
+        "pre" => {
+            let succ = Some((cr.successor.clone(), c.authority.key, credit_sign_digest(c)));
+            let kids = [get(held, "auth")];
+            timed(&tag, || work(&kids, EconomicWork::Facts(&EconomicFacts { credit_successor: succ, ..facts(vec![(0, vec![fa_of(cr)])]) })))
+        }
+        "facts" => {
+            let succ = Some((cr.successor.clone(), c.authority.key, credit_sign_digest(c)));
+            let fc = vault_step::econ_final_program::credit_successor_fact_unchecked(&cr.successor, &c.authority.key, &credit_sign_digest(c));
+            match (auth_needed(cr), layout()) {
+                (true, "three") => {
+                    let kids = [get(held, "auth"), payer_carry.clone()];
+                    timed(&tag, || work(&kids, EconomicWork::Facts(&EconomicFacts { credit_successor: succ, source: Some(1), ..facts(vec![(0, vec![fa_of(cr)])]) })))
+                }
+                (true, "pre") => {
+                    let kids = [get(held, "pre"), payer_carry.clone()];
+                    timed(&tag, || work(&kids, EconomicWork::Facts(&EconomicFacts { source: Some(1), ..facts(vec![(0, vec![fa_of(cr), fc])]) })))
+                }
+                (true, "pair") => {
+                    let kids = [get(held, "authcs"), payer_carry.clone()];
+                    timed(&tag, || work(&kids, EconomicWork::Facts(&EconomicFacts { source: Some(1), ..facts(vec![(0, vec![fa_of(cr), fc])]) })))
+                }
+                (true, "csleaf") => {
+                    let kids = [get(held, "auth"), get(held, "csucc"), payer_carry.clone()];
+                    timed(&tag, || work(&kids, EconomicWork::Facts(&EconomicFacts { source: Some(2), ..facts(vec![(0, vec![fa_of(cr)]), (1, vec![fc])]) })))
+                }
+                // A later credit's, and a first credit's under `fold`: the successor's evidence and the source.
+                _ => {
+                    let kids = [payer_carry.clone()];
+                    timed(&tag, || work(&kids, EconomicWork::Facts(&EconomicFacts { credit_successor: succ, source: Some(0), ..facts(vec![]) })))
+                }
+            }
+        }
+        "fold" => {
+            let p = payer_carry.0.economic.expect("a carry");
+            let src = vault_step::credit_facts::source(&p.network, &p.genesis, &p.device, p.position, &p.anchors);
+            let fc = vault_step::econ_final_program::credit_successor_fact_unchecked(&cr.successor, &c.authority.key, &credit_sign_digest(c));
+            let kids = [get(held, "auth"), get(held, "facts")];
+            timed(&tag, || work(&kids, EconomicWork::Facts(&facts(vec![(0, vec![fa_of(cr)]), (1, vec![fc, src])]))))
+        }
+        "discharge" => {
+            let last = if auth_needed(cr) && layout() == "fold" { "fold" } else { "facts" };
+            timed(&tag, || work(&[get(held, "merge"), get(held, last)], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })))
+        }
+        other => panic!("stage {other}"),
+    };
+    held.insert(what.to_string(), node.clone());
+    node
+}
+
+/// Whether the credit's merge owes its register's authority fact (a register's first step proves its authority;
+/// a later one inherits it from its parent carry).
+fn auth_needed(cr: &Credit<'_>) -> bool {
+    cr.c.position_prev == 0
+}
+
+fn c_claim_bytes<'a>(c: &CreditInputs<'a>) -> &'a [u8] {
+    CLAIMS.with(|m| *m.borrow().get(&(c.genesis, c.position_prev + 1)).expect("the credit's claim"))
+}
+
+thread_local! {
+    /// Each register's claims by (genesis, position), as the vector holds them.
+    static CLAIMS: std::cell::RefCell<BTreeMap<(D32, u64), &'static [u8]>> = const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+
+fn credit_all(cr: &Credit<'_>, files: &Files<'_>, parent: Option<&Node>, payer_carry: &Node, history: &[D32]) -> Node {
+    let mut held = BTreeMap::new();
+    let t = Instant::now();
+    let all = stages(cr);
+    for what in &all {
+        run_stage(cr, what, files, parent, payer_carry, history, &mut held);
+    }
+    let k = held.remove("discharge").expect("the credit's carry");
+    println!(
+        "payment {} credit ({}{}): {} proofs in {:.2} s, peak {:.0} MB",
+        files.k,
+        name(cr.pay.payer.other()),
+        cr.pay.credit_at,
+        all.len(),
+        t.elapsed().as_secs_f64(),
+        peak_mb()
+    );
+    k
+}
+
+fn register_claims(f: &BTreeMap<&str, &'static [u8]>) {
+    CLAIMS.with(|m| {
+        let mut m = m.borrow_mut();
+        for side in [Side::A, Side::B] {
+            let g: D32 = f[format!("{}_genesis", name(side)).as_str()].try_into().expect("32 bytes");
+            for q in 1..=64u64 {
+                if let Some(bytes) = f.get(format!("{}_claim_{q}", name(side)).as_str()) {
+                    m.insert((g, q), *bytes);
+                }
+            }
+        }
+    });
+}
+
+/// The vector cut to what credit `pay` may read and nothing else: the payee's claim at the credit, the payer's at
+/// the debit, the two roots before them (which the payee's parent carry and the debit's own witness state), and the
+/// objects reachable from those claims by address (a manifest names its witness, successor, authority and
+/// provenance). Every other position's claim, root and object is absent, so a
+/// read of history fails the run. Returns the cut and how many objects it kept.
+fn only_for(f: &BTreeMap<&str, &'static [u8]>, pay: &Payment) -> (BTreeMap<&'static str, &'static [u8]>, usize) {
+    let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+    let (ps, qs) = (name(pay.payer), name(pay.payer.other()));
+    let mut out: BTreeMap<&'static str, &'static [u8]> = BTreeMap::new();
+    for k in ["network", "a_genesis", "a_device", "b_genesis", "b_device"] {
+        out.insert(k, f[k]);
+    }
+    let claims = [format!("{qs}_claim_{}", pay.credit_at), format!("{ps}_claim_{}", pay.debit_at)];
+    for k in claims.iter() {
+        out.insert(leak(k.clone()), f[k.as_str()]);
+    }
+    for k in [format!("{qs}_root_{}", pay.credit_at - 1), format!("{ps}_root_{}", pay.debit_at - 1)] {
+        if let Some(v) = f.get(k.as_str()) {
+            out.insert(leak(k), v);
+        }
+    }
+    let n = u64::from_be_bytes(<[u8; 8]>::try_from(f["objects"]).expect("a count"));
+    let objs: Vec<(&[u8], &[u8], &[u8])> = (0..n)
+        .map(|i| (f[format!("obj{i}_ns").as_str()], f[format!("obj{i}_addr").as_str()], f[format!("obj{i}_bytes").as_str()]))
+        .collect();
+    // Reachable by address from the two claims.
+    let mut held: Vec<&[u8]> = claims.iter().map(|k| f[k.as_str()]).collect();
+    let mut kept = vec![false; objs.len()];
+    loop {
+        let before = kept.iter().filter(|k| **k).count();
+        for (i, (_, addr, bytes)) in objs.iter().enumerate() {
+            if !kept[i] && held.iter().any(|h| h.windows(32).any(|w| w == *addr)) {
+                kept[i] = true;
+                held.push(bytes);
+            }
+        }
+        if kept.iter().filter(|k| **k).count() == before {
+            break;
+        }
+    }
+    let mut j = 0u64;
+    for (i, (ns, addr, bytes)) in objs.iter().enumerate() {
+        if kept[i] {
+            out.insert(leak(format!("obj{j}_ns")), ns);
+            out.insert(leak(format!("obj{j}_addr")), addr);
+            out.insert(leak(format!("obj{j}_bytes")), bytes);
+            j += 1;
+        }
+    }
+    out.insert("objects", Box::leak(Box::new(j.to_be_bytes())));
+    (out, j as usize)
+}
+
+fn threads(arg: Option<&String>) {
+    if let Some(t) = arg {
+        StableProver::set_num_threads(t.parse().expect("threads"));
+    }
+    StableProver::init();
+    let t = Instant::now();
+    let code = aggregation::guest_of(GuestVersion::V2).prog.len();
+    println!("setup: program of {code} instructions compiled in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+}
+
+fn leak(path: &str) -> &'static [u8] {
+    Box::leak(read(path).into_boxed_slice())
+}
+
+// ── Successor evidence in segments ──────────────────────────────────────────
+
+/// The length-delimited fields of successor evidence as `prost` writes it: each field's number and value.
+fn evidence_fields(mut bytes: &[u8]) -> Vec<(u8, Vec<u8>)> {
+    let mut out = Vec::new();
+    while let Some((&tag, mut rest)) = bytes.split_first() {
+        assert_eq!(tag & 7, 2, "a length-delimited field");
+        let (mut len, mut shift) = (0usize, 0);
+        loop {
+            let (&byte, after) = rest.split_first().expect("a length");
+            rest = after;
+            len |= usize::from(byte & 0x7F) << shift;
+            shift += 7;
+            if byte & 0x80 == 0 {
+                break;
+            }
+        }
+        let (value, after) = rest.split_at(len);
+        out.push((tag >> 3, value.to_vec()));
+        bytes = after;
+    }
+    out
+}
+
+fn evidence_of(fields: &[(u8, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (number, value) in fields {
+        out.push(number << 3 | 2);
+        let mut n = value.len();
+        loop {
+            let byte = (n & 0x7F) as u8;
+            n >>= 7;
+            out.push(if n == 0 { byte } else { byte | 0x80 });
+            if n == 0 {
+                break;
+            }
+        }
+        out.extend_from_slice(value);
+    }
+    out
+}
+
+/// The vector's plain evidence with one run made `bytes` long (`policy`: the carried token policy; `opsig`: the
+/// operation's own signature field; `entropy`), its commitment the chain tip of the changed fields. Its device
+/// signature is the plain evidence's, so not of it. For sizing segments that are not the last.
+fn synthetic(plain: &[u8], what: &str, bytes: usize) -> Vec<u8> {
+    let mut fields = evidence_fields(plain);
+    let filler: Vec<u8> = (0..bytes).map(|i| (i % 251) as u8).collect();
+    if what == "entropy" {
+        fields.iter_mut().find(|(n, _)| *n == 5).expect("the entropy").1 = filler;
+    } else {
+        let op = &mut fields.iter_mut().find(|(n, _)| *n == 4).expect("the operation").1;
+        // A transfer: its tag, then length-prefixed fields: the recipient device, its genesis, the amount, the
+        // policy commit, the terms, the policy, the signature.
+        let mut at = 1;
+        let mut parts = Vec::new();
+        for _ in 0..7 {
+            let len = u32::from_le_bytes(op[at..at + 4].try_into().expect("a length")) as usize;
+            parts.push(op[at + 4..at + 4 + len].to_vec());
+            at += 4 + len;
+        }
+        let tail = op[at..].to_vec();
+        parts[if what == "policy" { 5 } else { 6 }] = filler;
+        let mut rebuilt = vec![op[0]];
+        for part in &parts {
+            rebuilt.extend((part.len() as u32).to_le_bytes());
+            rebuilt.extend_from_slice(part);
+        }
+        rebuilt.extend(tail);
+        *op = rebuilt;
+    }
+    // The chain tip of the changed fields, as the read computes it up to the commitment's field.
+    let e = evidence_of(&fields);
+    let plan = vault_step::successor_seg_program::Plan::new(&e, &[]);
+    let tip = plan.segments.last().expect("a segment").to.tip.finalize();
+    fields.iter_mut().find(|(n, _)| *n == 7).expect("the commitment").1 = tip.to_vec();
+    evidence_of(&fields)
+}
+
+/// The WOTS+ chain steps a verification of the signature walks: what the bound (16,830) is of.
+fn chain_steps(key: &[u8; vault_step::spx::PK_BYTES], signed: &D32, signature: &[u8]) -> u32 {
+    let walk = vault_step::spx::walk(key, signed, signature);
+    let mut message = walk.fors_pk;
+    let mut steps = 0;
+    for root in &walk.roots {
+        steps += vault_step::spx::wots_digits(&message).iter().map(|d| 15 - d).sum::<u32>();
+        message = *root;
+    }
+    steps
+}
+
+/// The committed words the prover's own layout gives for a run's table rows and memory (`layout_of`, the 2^19-cell
+/// bytecode of the second program).
+fn committed_of(memory: usize, rows: [usize; 7]) -> usize {
+    let l = lean_vm_core::cpu::layout_of(19, memory.next_power_of_two().trailing_zeros() as usize, rows);
+    l.placements.iter().filter(|p| p.n_vars != usize::MAX).map(|p| 1usize << p.n_vars).sum()
+}
+
+/// `words <memory> <r0,..,r6>`: the committed words at those rows, then for each table (and memory) the rows more
+/// that first raise the total and the rows more that first bring it to 2^24 or past, that table alone growing.
+fn words(memory: usize, rows: [usize; 7]) {
+    let at = committed_of(memory, rows);
+    println!("words: committed={at} margin={}", (1usize << 24) as i64 - at as i64);
+    let names = ["XOR", "MUL", "SET", "DEREF", "JUMP", "KECCAK", "BLAKE3", "memory"];
+    for (t, name) in names.iter().enumerate() {
+        let f = |extra: usize| {
+            if t == 7 {
+                committed_of(memory + extra, rows)
+            } else {
+                let mut r = rows;
+                r[t] += extra;
+                committed_of(memory, r)
+            }
+        };
+        // The first `extra` at which `f` reaches `goal` (f is non-decreasing in each table's rows).
+        let first = |goal: usize| -> Option<usize> {
+            let mut hi = 1usize;
+            while f(hi) < goal {
+                hi *= 2;
+                if hi > 1 << 26 {
+                    return None;
+                }
+            }
+            let mut lo = 0usize;
+            while hi - lo > 1 {
+                let mid = (lo + hi) / 2;
+                if f(mid) >= goal { hi = mid } else { lo = mid }
+            }
+            Some(hi)
+        };
+        let up = first(at + 1).expect("a larger table");
+        let over = first(1 << 24);
+        println!(
+            "  {name}: +{up} rows raise it to {} (+{}); +{} rows reach 2^24",
+            f(up),
+            f(up) - at,
+            over.map_or("none below 2^26".to_string(), |o| o.to_string())
+        );
+    }
+}
+
+/// `profile <DBG_PROF_DUMP file>`: a run's rows of each table and the cells its static allocations take, by
+/// function of the second program and by part (the SPX check `sx_`, the successor read `ss_`/`bs_`, the facts and
+/// merge `fx_`/`ef_`/`fo_`, the rest: the node and its verifier of children). A loop's frames count once per
+/// reservation (`AllocFrames`), so the cells are a lower bound where loops reserve many.
+fn profile(path: &str) {
+    let program = aggregation::guest_of(aggregation::GuestVersion::V2);
+    let text = std::fs::read_to_string(path).expect("the dump");
+    let mut fns: Vec<(String, u32, u32)> = Vec::new();
+    let mut counts: Vec<(u32, u64)> = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("F ") {
+            let v: Vec<&str> = rest.split(' ').collect();
+            fns.push((v[0].to_string(), v[1].parse().expect("an entry"), v[2].parse().expect("a length")));
+        } else if !line.starts_with('#') {
+            let (pc, c) = line.split_once(' ').expect("pc count");
+            counts.push((pc.parse().expect("a pc"), c.parse().expect("a count")));
+        }
+    }
+    let kinds = ["Xor", "Mul", "Set", "Deref", "Jump", "Keccak", "Blake3"];
+    let owner = |pc: u32| fns.iter().find(|(_, e, l)| pc >= *e && pc < e + l).map_or("?".to_string(), |f| f.0.clone());
+    let part = |name: &str| {
+        let base = name.trim_start_matches("__loop0_").trim_start_matches("__loop1_").trim_start_matches("__loop2_");
+        if base.starts_with("sx_") {
+            "spx"
+        } else if base.starts_with("ss_") || base.starts_with("bs_") {
+            "successor read"
+        } else if base.starts_with("fx_") || base.starts_with("ef_") || base.starts_with("fo_") || base.starts_with("es_") {
+            "facts/merge/step"
+        } else {
+            "node + child verifier"
+        }
+    };
+    let mut by_fn: BTreeMap<String, [u64; 8]> = BTreeMap::new();
+    for &(pc, c) in &counts {
+        let op = format!("{:?}", program.prog[pc as usize]);
+        let k = kinds.iter().position(|k| op.starts_with(k));
+        let e = by_fn.entry(owner(pc)).or_insert([0; 8]);
+        if let Some(k) = k {
+            e[k] += c;
+        }
+        for h in program.hints.get(&pc).map(Vec::as_slice).unwrap_or(&[]) {
+            e[7] += c * match h {
+                isa::RHint::Alloc { size, .. } | isa::RHint::AllocFrames { size, .. } => u64::from(*size),
+                isa::RHint::AllocArm { sizes, .. } => u64::from(*sizes.iter().max().unwrap_or(&0)),
+                _ => 0,
+            };
+        }
+    }
+    let mut parts: BTreeMap<&str, [u64; 8]> = BTreeMap::new();
+    for (name, v) in &by_fn {
+        let p = parts.entry(part(name)).or_insert([0; 8]);
+        for k in 0..8 {
+            p[k] += v[k];
+        }
+    }
+    println!("profile parts [XOR, MUL, SET, DEREF, JUMP, KECCAK, BLAKE3, static cells]:");
+    for (p, v) in &parts {
+        println!("  {p}: {v:?}");
+    }
+    for (col, what) in [(1, "MUL"), (7, "static cells")] {
+        let mut v: Vec<_> = by_fn.iter().collect();
+        v.sort_by_key(|(_, r)| std::cmp::Reverse(r[col]));
+        println!("profile top by {what}:");
+        for (name, r) in v.iter().take(25) {
+            println!("  {:>8} {name} ({})", r[col], part(name));
+        }
+    }
+}
+
+/// `sigs`: one signature's WOTS+ chain steps (what the bound, 16,830 = 17 layers of 990, is of), the BLAKE3 rows
+/// that bring it to the bound, and how many of its 1,139 digits are 15 (a chain with no step) and 0.
+fn sig_line(what: &str, key: &[u8; vault_step::spx::PK_BYTES], signed: &D32, sig: &[u8]) -> u32 {
+    let walk = vault_step::spx::walk(key, signed, sig);
+    assert_eq!(walk.roots.last().expect("17 roots")[..], key[32..], "{what}: the signature ends at the key's root");
+    let mut message = walk.fors_pk;
+    let (mut steps, mut fifteens, mut zeros) = (0u32, 0u32, 0u32);
+    for root in &walk.roots {
+        for d in vault_step::spx::wots_digits(&message) {
+            steps += 15 - d;
+            fifteens += u32::from(d == 15);
+            zeros += u32::from(d == 0);
+        }
+        message = *root;
+    }
+    println!("sig {what}: steps={steps} pad={} digits15={fifteens} digits0={zeros}", 16_830 - steps);
+    16_830 - steps
+}
+
+/// `sigs <repeated vector>`: every signature a proof of the repeated payments checks, by the proof that checks it.
+fn sigs(f: &BTreeMap<&str, &'static [u8]>) {
+    use vault_step::econ_final_program as fp;
+    use vault_step::spx::SIG_BYTES;
+    let key = |b: &[u8]| -> [u8; vault_step::spx::PK_BYTES] { b.try_into().expect("a key") };
+    let at = |b: &'static [u8], a: usize| -> &'static [u8] { &b[a..a + SIG_BYTES] };
+    let last = |b: &'static [u8]| -> &'static [u8] { &b[b.len() - SIG_BYTES..] };
+    let claim = |what: &str, bytes: &[u8]| {
+        let (c, sig) = vault_step::econ::claim(bytes).expect("the claim");
+        sig_line(&format!("{what} merge (claim S1)"), &c.key, &c.sign_digest, sig);
+    };
+    let authority = |what: &str, ev: &'static [u8]| {
+        use vault_step::econ::{TAG_DELEGATION_SIGN, TAG_TRANSITION_SIGN};
+        use vault_step::reference::h;
+        let a = sig_line(&format!("{what} authority (delegation)"), &key(&ev[63..127]), &h(TAG_DELEGATION_SIGN, &[&ev[134..316]]), at(ev, fp::AUTHORITY_SIG_AT[0]));
+        let b = sig_line(&format!("{what} authority (transition)"), &key(&ev[180..244]), &h(TAG_TRANSITION_SIGN, &[&ev[50_183..50_323]]), at(ev, fp::AUTHORITY_SIG_AT[1]));
+        println!("sig {what} authority leaf: pad={}", a + b);
+    };
+    let (first, release) = vector_faucet(f, Side::A).expect("the faucet claim");
+    let faucet = vault_step::econ::faucet_step(&first, release).expect("Core's faucet claim");
+    claim("a1", first.claim);
+    authority("a1", first.authority);
+    let o = &faucet.owed[3];
+    sig_line("a1 faucet successor leaf", &o.key, &o.message, at(first.successor, fp::FAUCET_SUCCESSOR_SIG_AT));
+    {
+        use vault_step::econ::{TAG_DIRECTORY_ENTRY, TAG_RELEASE_SIGN};
+        use vault_step::reference::h;
+        let k = key(&release[221..285]);
+        let e = sig_line("a1 release (entry)", &k, &h(TAG_DIRECTORY_ENTRY, &[&release[327..102_148]]), at(release, fp::RELEASE_ENTRY_SIG_AT));
+        let r = sig_line("a1 release (release)", &k, &h(TAG_RELEASE_SIGN, &[&release[4..152_008]]), at(release, fp::RELEASE_SIG_AT));
+        println!("sig a1 release leaf: pad={}", e + r);
+    }
+    let debits: Vec<_> = REPEATED_PAYMENTS.iter().map(|p| vector_debit(f, p.payer, p.debit_at).expect("the debit's inputs")).collect();
+    let steps: Vec<_> = debits.iter().map(|i| debit_step(i).expect("Core's debit")).collect();
+    for (k, (pay, i)) in REPEATED_PAYMENTS.iter().zip(&debits).enumerate() {
+        let d = format!("{}{}", name(pay.payer), pay.debit_at);
+        claim(&format!("{d} debit"), i.claim);
+        let s = &steps[k].owed[3];
+        sig_line(&format!("{d} successor leaf"), &s.key, &s.message, last(i.successor));
+        let cr = credit_inputs(f, pay, &steps[k]);
+        let c = format!("p{} {}{}", k + 1, name(pay.payer.other()), pay.credit_at);
+        claim(&c, c_claim_bytes(&cr.c));
+        sig_line(&format!("{c} facts (credit successor)"), &cr.c.authority.key, &credit_sign_digest(&cr.c), last(Box::leak(cr.successor.clone().into_boxed_slice())));
+        if auth_needed(&cr) {
+            authority(&c, Box::leak(cr.authority.clone().into_boxed_slice()));
+        }
+    }
+}
+
+fn succ(args: &[String]) {
+    use vault_step::successor_seg_program as sp;
+    let (vector, which, dir, stage) = (leak(&args[1]), args[2].as_str(), args[3].as_str(), args[4].as_str());
+    let f = vector_fields(vector).expect("the vector");
+    let d32 = |name: &str| -> D32 { f[name].try_into().expect("32 bytes") };
+    let key: [u8; vault_step::spx::PK_BYTES] = f["ak"].try_into().expect("a key");
+    let n = u64::from_be_bytes(f["variants"].try_into().expect("a count"));
+    let named = |name: &str| -> &[u8] {
+        let Some(i) = (0..n).find(|i| f[format!("v{i}_name").as_str()] == name.as_bytes()) else { panic!("no variant {name}") };
+        f[format!("v{i}_successor").as_str()]
+    };
+    let evidence: Vec<u8> = match which.strip_prefix("synth:") {
+        Some(spec) => {
+            let (what, bytes) = spec.split_once(':').expect("synth:<what>:<bytes>");
+            synthetic(named("plain"), what, bytes.parse().expect("a byte count"))
+        }
+        None => named(which).to_vec(),
+    };
+    let cuts: Vec<u64> = match std::env::var("SUCC_CUTS") {
+        Ok(list) => list.split(',').filter(|c| !c.is_empty()).map(|c| c.parse().expect("a cut")).collect(),
+        Err(_) => sp::planned_cuts(&evidence, &sp::BUDGET),
+    };
+    let plan = sp::Plan::new(&evidence, &cuts);
+    let count = plan.segments.len();
+    let to = &plan.segments[count - 1].to;
+    let signed = vault_step::econ::substrate_sign_digest(&d32("genesis"), &d32("device"), &to.c_dsm_plus, &to.operation_digest);
+    let hashed = sp::hashed(&evidence, &plan);
+    let run_file = |k: usize| format!("{dir}/succ_{}_run{k}.node", which.replace(':', "_"));
+    std::fs::create_dir_all(dir).expect("the directory");
+    if stage == "plan" {
+        println!("succ {which}: {} bytes, {count} segments, cuts {cuts:?}", evidence.len());
+        for (k, (seg, h)) in plan.segments.iter().zip(&hashed).enumerate() {
+            println!("succ {which} seg{k}: bytes {}..{} ({} steps), {h} bytes hashed", seg.from.p, seg.to.p, seg.steps.len());
+        }
+        let at = to.p as usize + 4;
+        if evidence.len() == at + vault_step::spx::SIG_BYTES && which.strip_prefix("synth:").is_none() {
+            let steps = chain_steps(&key, &signed, &evidence[at..]);
+            println!("succ {which}: the device's signature walks {steps} chain steps: {} pad blocks to the bound", (16_830 - steps).div_ceil(64));
+        }
+        return;
+    }
+    threads(args.get(5));
+    let segment = |k: usize, child: Option<usize>| EconomicSuccessorSegment { evidence: &evidence, plan: &plan, index: k, key, signed, credit: false, child };
+    let node = match stage {
+        s if s.starts_with("seg") => {
+            let k: usize = s[3..].parse().expect("a segment index");
+            let kids: Vec<Node> = (k > 0).then(|| load_node(&run_file(k - 1))).into_iter().collect();
+            let node = timed(&format!("succ {which} seg{k} of {count} ({} hashed)", hashed[k]), || {
+                work(&kids, EconomicWork::SuccessorSegment(&segment(k, (k > 0).then_some(0))))
+            });
+            save_node(&run_file(k), &node);
+            node
+        }
+        "facts" => {
+            let whole_run = std::env::var("SUCC_FACTS").is_ok_and(|v| v == "run");
+            let here = Some((evidence.clone(), key, signed));
+            if whole_run {
+                let kids = [load_node(&run_file(count - 1))];
+                timed(&format!("succ {which} facts over the run of {count}"), || {
+                    work(&kids, EconomicWork::Facts(&EconomicFacts { successor_run: Some(SuccessorRun { child: 0, cuts: vec![] }), ..facts(vec![]) }))
+                })
+            } else if count == 1 {
+                timed(&format!("succ {which} facts, one segment ({} hashed)", hashed[0]), || {
+                    work(&[], EconomicWork::Facts(&EconomicFacts { successor: here, ..facts(vec![]) }))
+                })
+            } else {
+                let kids = [load_node(&run_file(count - 2))];
+                timed(&format!("succ {which} facts with the last of {count} ({} hashed)", hashed[count - 1]), || {
+                    work(&kids, EconomicWork::Facts(&EconomicFacts { successor: here, successor_run: Some(SuccessorRun { child: 0, cuts: cuts.clone() }), ..facts(vec![]) }))
+                })
+            }
+        }
+        other => panic!("succ stage {other}"),
+    };
+    let st = node.0.economic.expect("a statement");
+    println!("succ {which} {stage}: kind {:?}, first {}, last {}; peak {:.0} MB", st.kind, st.device[0], st.device[16], peak_mb());
+}
+
+fn main() {
+    // `MEMPROF=1`: each prover stage's time and heap (entry, peak, exit), nested as the prover's spans are.
+    heap::Stages::install(std::env::var_os("MEMPROF").is_some());
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("chain") => {
+            let (vector, dir) = (leak(&args[1]), args[2].as_str());
+            threads(args.get(3));
+            let f = vector_fields(vector).expect("the vector");
+            register_claims(&f);
+            std::fs::create_dir_all(dir).expect("the directory");
+            let t = Instant::now();
+            let mut carries: BTreeMap<(&str, u64), Node> = BTreeMap::new();
+            let mut hist: BTreeMap<&str, vault_step::history::Fixed> = BTreeMap::new();
+            let keep = |carries: &mut BTreeMap<(&str, u64), Node>, hist: &mut BTreeMap<&str, vault_step::history::Fixed>, side: Side, q: u64, k: Node| {
+                let s = name(side);
+                save_node(&format!("{dir}/k{s}{q}.node"), &k);
+                let h = hist.entry(s).or_default();
+                h.append(&entry_of(&k));
+                save_history(&format!("{dir}/h{s}{}.in", q + 1), &h.siblings(q + 1));
+                carries.insert((s, q), k);
+            };
+            let k = faucet(&f, Side::A);
+            keep(&mut carries, &mut hist, Side::A, 1, k);
+            save_history(&format!("{dir}/hb1.in"), &vault_step::history::Fixed::default().siblings(1));
+            let debits: Vec<_> = REPEATED_PAYMENTS.iter().map(|p| vector_debit(&f, p.payer, p.debit_at).expect("the debit's inputs")).collect();
+            let steps: Vec<_> = debits.iter().map(|i| debit_step(i).expect("Core's debit")).collect();
+            for (k, (pay, i)) in REPEATED_PAYMENTS.iter().zip(&debits).enumerate() {
+                let (ps, qs) = (name(pay.payer), name(pay.payer.other()));
+                let parent = carries[&(ps, pay.debit_at - 1)].clone();
+                let h = hist[ps].siblings(pay.debit_at);
+                let kd = debit(i, pay.payer, &parent, &h);
+                keep(&mut carries, &mut hist, pay.payer, pay.debit_at, kd);
+                let cr = credit_inputs(&f, pay, &steps[k]);
+                let files = Files { dir, k: k + 1 };
+                let parent = (pay.credit_at > 1).then(|| carries[&(qs, pay.credit_at - 1)].clone());
+                let h = hist.get(qs).map_or_else(|| vault_step::history::Fixed::default().siblings(1), |h| h.siblings(pay.credit_at));
+                let kc = credit_all(&cr, &files, parent.as_ref(), &carries[&(ps, pay.debit_at)], &h);
+                keep(&mut carries, &mut hist, pay.payer.other(), pay.credit_at, kc);
+            }
+            println!("chain: both registers, 9 positions, in {:.1} s", t.elapsed().as_secs_f64());
+            let log = LOG.lock().expect("the log");
+            let worst = log.iter().map(|(_, s, _)| *s).fold(0.0, f64::max);
+            println!("chain: {} proofs, longest {:.2} s, peak {:.0} MB", log.len(), worst, peak_mb());
+        }
+        Some("credit") => {
+            let (vector, dir) = (leak(&args[1]), args[2].as_str());
+            let k: usize = args[3].parse().expect("a payment, 1-4");
+            let stage = args[4].as_str();
+            threads(args.get(5));
+            let whole = vector_fields(vector).expect("the vector");
+            let pay = REPEATED_PAYMENTS[k - 1];
+            let (f, kept) = only_for(&whole, &pay);
+            let total = u64::from_be_bytes(<[u8; 8]>::try_from(whole["objects"]).expect("a count"));
+            println!("reads: {kept} of the vector's {total} objects, reachable from the two claims of this payment");
+            register_claims(&f);
+            let (ps, qs) = (name(pay.payer), name(pay.payer.other()));
+            let files = Files { dir, k };
+            if stage == "receive" {
+                let path = format!("{dir}/k{qs}{}.node", pay.credit_at);
+                let (claims, proof) = load_node(&path);
+                let s = claims.economic.expect("a statement");
+                assert_eq!((s.kind, s.position, s.owed), (EconomicKind::Carry, pay.credit_at, [0u8; 32]), "a carry owing nothing");
+                // `RECEIVE_RUNS`: how many times (default 5), for a profile of the receiver's check.
+                let runs: usize = std::env::var("RECEIVE_RUNS").map_or(5, |r| r.parse().expect("a count"));
+                for run in 0..runs {
+                    let t = Instant::now();
+                    assert!(proof.verify_economic(&claims), "the carry verifies");
+                    println!("receive {qs}{} run {run}: verify_ms={:.1}", pay.credit_at, t.elapsed().as_secs_f64() * 1e3);
+                }
+                println!("receive: peak {:.0} MB", peak_mb());
+                return;
+            }
+            // What the payee holds: its parent carry and its history witness; and the payer's carry.
+            let i = vector_debit(&f, pay.payer, pay.debit_at).expect("the payer's debit inputs");
+            let payer_step = debit_step(&i).expect("Core's debit");
+            let cr = credit_inputs(&f, &pay, &payer_step);
+            let parent = (pay.credit_at > 1).then(|| load_node(&format!("{dir}/k{qs}{}.node", pay.credit_at - 1)));
+            let payer_carry = load_node(&format!("{dir}/k{ps}{}.node", pay.debit_at));
+            let h = load_history(&format!("{dir}/h{qs}{}.in", pay.credit_at));
+            if let Some(parent) = &parent {
+                assert_eq!(parent.0.economic.expect("a carry").root, cr.c.root_prev, "the root before the credit is the kept carry's");
+            }
+            if stage == "all" {
+                credit_all(&cr, &files, parent.as_ref(), &payer_carry, &h);
+            } else {
+                let node = run_stage(&cr, stage, &files, parent.as_ref(), &payer_carry, &h, &mut BTreeMap::new());
+                save_node(&files.stage(stage), &node);
+                println!("{stage}: peak {:.0} MB", peak_mb());
+            }
+        }
+        // `leaf <vector> <kind> [threads]`: one childless facts proof opening one kind of Core's evidence, in a
+        // process of its own: `authority`, `faucet` (the faucet claim's successor) and `release` from A's position 1,
+        // `debit` from A's debit at 2 and `first` (all of the repeated-payments vector), and `online`, the successor of a transfer
+        // declaring `OnlineChecked`, from `economic_debit_online_checked.bin`.
+        Some("leaf") => {
+            let (vector, kind) = (leak(&args[1]), args[2].as_str());
+            threads(args.get(3));
+            let f = vector_fields(vector).expect("the vector");
+            let leaf = |what: &str, facts_of: EconomicFacts| timed(&format!("leaf {what}"), || work(&[], EconomicWork::Facts(&facts_of)));
+            match kind {
+                "authority" | "faucet" | "release" => {
+                    let (first, release) = vector_faucet(&f, Side::A).expect("the faucet claim");
+                    let faucet = vault_step::econ::faucet_step(&first, release).expect("Core's faucet claim");
+                    let o = &faucet.owed[3];
+                    leaf(kind, match kind {
+                        "authority" => EconomicFacts { authority: Some(first.authority.to_vec()), ..facts(vec![]) },
+                        "faucet" => EconomicFacts { faucet_successor: Some((first.successor.to_vec(), o.key, o.message)), ..facts(vec![]) },
+                        _ => EconomicFacts { release: Some(release.to_vec()), ..facts(vec![]) },
+                    });
+                }
+                // `first`: the authority and a successor in one proof, three signatures, as a register's first step
+                // owes them (the authority of A's position 1 beside the successor of its debit at 2: the proof's work
+                // is that of a first step's two facts, and its statement lists both).
+                "debit" | "first" => {
+                    let i = vector_debit(&f, Side::A, 2).expect("the debit's inputs");
+                    let d = debit_step(&i).expect("Core's debit");
+                    let authority = (kind == "first").then(|| vector_faucet(&f, Side::A).expect("the faucet claim").0.authority.to_vec());
+                    leaf(kind, EconomicFacts { authority, successor: Some((i.successor.to_vec(), d.owed[3].key, d.owed[3].message)), ..facts(vec![]) });
+                }
+                "online" => {
+                    let d32 = |name: &str| -> D32 { f[name].try_into().expect("32 bytes") };
+                    let i = StepInputs {
+                        network: f["network"],
+                        storage_set_id: d32("storage_set_id"),
+                        genesis: d32("genesis"),
+                        device: d32("device"),
+                        position_prev: u64::from_be_bytes(f["position_prev"].try_into().expect("8 bytes")),
+                        root_prev: d32("root_prev"),
+                        claim: f["claim"],
+                        manifest: f["manifest"],
+                        witness: f["witness"],
+                        successor: f["successor"],
+                        authority: f["authority"],
+                    };
+                    let d = debit_step(&i).expect("Core's debit");
+                    assert_eq!(i.successor.len(), vault_step::econ_final_program::SUCCESSOR_BYTES + 74, "the OnlineChecked tail");
+                    if std::env::var("SIGS_ONLY").is_ok() {
+                        let at = i.successor.len() - vault_step::spx::SIG_BYTES;
+                        sig_line("online successor leaf", &d.owed[3].key, &d.owed[3].message, &i.successor[at..]);
+                        return;
+                    }
+                    leaf(kind, EconomicFacts { successor: Some((i.successor.to_vec(), d.owed[3].key, d.owed[3].message)), ..facts(vec![]) });
+                }
+                other => panic!("leaf {other}"),
+            }
+            println!("leaf {kind}: peak {:.0} MB", peak_mb());
+        }
+        Some("succ") => succ(&args),
+        Some("profile") => profile(&args[1]),
+        Some("words") => {
+            let rows: Vec<usize> = args[2].split(',').map(|r| r.parse().expect("a row count")).collect();
+            words(args[1].parse().expect("the memory used"), rows.try_into().expect("seven tables"));
+        }
+        Some("sigs") => {
+            let f = vector_fields(leak(&args[1])).expect("the vector");
+            register_claims(&f);
+            sigs(&f);
+        }
+        _ => panic!("chain <vector> <dir> [threads] | credit <vector> <dir> <k> <stage|all> [threads] | leaf <vector> <kind> [threads] | succ <vector> <variant> <dir> <stage> [threads]"),
+    }
+}

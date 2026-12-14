@@ -1,0 +1,1019 @@
+//! The successor segment program (`guests/succ_seg.py`, research build): the cells of a stream's state as the
+//! program holds them, and programs built from its functions with a main of a test's own; then the decode's side
+//! here: the state between two steps as the program holds it ([`Image`]) and its digest, a plan of segments
+//! ([`Plan`]) and a segment's hints ([`segment_hints`]).
+//!
+//! [`Image::step`] is the program's step, not the reference's: it moves as the program's arms move and checks
+//! nothing, so it also lays out the steps of evidence the program refuses (the refusal is the program's own). For
+//! evidence the reference accepts, a test holds its states equal to the reference's ([`Image::of`]) at every cut.
+//!
+//! The source is put together from files this module only reads: the constants and the stream functions of
+//! `guests/bundle_seg.py` (its realignment, merge and selector functions), the SPX256f program's (the window tables
+//! every byte range check reads), then this program's own.
+
+use crate::bundle_stream::cv_bytes;
+use crate::econ::{
+    OP_FAUCET_CLAIM, OP_TRANSFER, TAG_CHAIN_TIP, TAG_OPERATION_DIGEST, TAG_POLICY, TAG_SUCCESSOR_EVIDENCE,
+};
+use crate::program::{cell, cells, gp, literal};
+use crate::reference::{D32, h};
+use crate::spx::PK_BYTES;
+use crate::successor_stream::{At, Hash, Run, SIG_BYTES, State, Stream};
+use isa::Program;
+use primitives::field::F128;
+use std::collections::BTreeMap;
+
+pub use crate::bundle_seg_program::{Streams, byte_cells};
+
+pub const SOURCE: &str = include_str!("../../../guests/succ_seg.py");
+
+/// A stream state's cells when the stream has `slots` subtree slots.
+pub const fn stream_cell_count(slots: usize) -> usize {
+    9 + 3 * slots
+}
+
+/// The program's coordinates: evidence byte j is byte 39 + j of M (the address's tag and its zero byte first).
+pub const M_OFF: u64 = crate::econ::TAG_SUCCESSOR_EVIDENCE.len() as u64 + 1;
+
+const CONSTANTS: &str =
+    "# ======================================================================== successor segments: constants";
+const FUNCTIONS: &str =
+    "# ======================================================================== successor segments: functions";
+
+/// A stream's state as the program holds it: the waiting block, g^r, g^b, the chaining value, g^n, n's bits, the
+/// slots.
+pub fn stream_cells<const S: usize>(s: &Stream<S>) -> Vec<F128> {
+    let mut out = Vec::with_capacity(stream_cell_count(S));
+    out.extend(s.buf.chunks(16).map(cell));
+    out.push(gp(s.buffered() as u64));
+    out.push(gp(u64::from(s.blocks)));
+    out.extend(cells(&cv_bytes(&s.cv)));
+    out.push(gp(s.chunks));
+    out.extend((0..S).map(|l| F128::new(s.chunks >> l & 1, 0)));
+    for slot in &s.slots {
+        out.extend(cells(&cv_bytes(slot)));
+    }
+    debug_assert_eq!(out.len(), stream_cell_count(S));
+    out
+}
+
+/// The source of the program whose streams have `slots` subtree slots, with `main`, and the placeholders it is
+/// parsed with.
+pub fn source_with(main: &str, slots: usize) -> (String, BTreeMap<String, String>) {
+    // A chunk's counter is read from the first window table, 4,096 entries (`guests/succ_seg.py`, SS_NMAX).
+    assert!(
+        (1..=12).contains(&slots),
+        "a slot count whose chunk counters the window table holds"
+    );
+    let bundle = crate::bundle_seg_program::SOURCE;
+    let b_functions =
+        "# ======================================================================== bundle segments: functions";
+    let b_main = "# ================================================================== main";
+    let (b_consts, b_rest) = bundle.split_once(b_functions).expect("the stream functions");
+    let (b_defs, _) = b_rest.split_once(b_main).expect("the stream functions' end");
+    let sx_functions = "# ======================================================================== spx256f: functions";
+    let sx_main = "# ======================================================================== spx256f: main";
+    let (sx_consts, sx_rest) = crate::spx::SOURCE
+        .split_once(sx_functions)
+        .expect("the SPX256f program's functions");
+    let (sx_defs, _) = sx_rest.split_once(sx_main).expect("the SPX256f program's main");
+    let shared = ["from snark_lib", "Y_TOWER =", "TWO_32 =", "B3_IV0 =", "B3_IV1 ="];
+    let sx_consts: String = sx_consts
+        .lines()
+        .filter(|l| !shared.iter().any(|x| l.starts_with(x)))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let (_, own) = SOURCE.split_once(CONSTANTS).expect("this program's constants");
+    let (consts, defs) = own.split_once(FUNCTIONS).expect("this program's functions");
+    // Main's first cells hold the window tables (TAB), filled before anything reads them.
+    let main = main.replacen(
+        "def main():\n",
+        "def main():\n    tabs = StackBuf(TAB_CELLS)\n    assert addr(tabs) == TAB\n    sx_tab_fill0(tabs)\n    sx_tab_fill123(tabs)\n",
+        1,
+    );
+    assert!(main.contains("tabs = StackBuf"), "a main to put the window tables in");
+    let source = format!("{b_consts}\n{sx_consts}\n{consts}\n{sx_functions}{sx_defs}\n{b_defs}\n{defs}\n{main}");
+    let mut map = crate::bundle_seg_program::placeholders();
+    map.extend(crate::spx::placeholders());
+    map.insert("SS_SLOTS_PLACEHOLDER".to_string(), slots.to_string());
+    map.extend(placeholders(slots));
+    (source, map)
+}
+
+/// The program's constants and functions for another program to take in (the facts node's, the aggregation
+/// guest's): that program has the bundle segment program's and the SPX256f program's already.
+pub fn parts() -> (String, String) {
+    let (_, own) = SOURCE.split_once(CONSTANTS).expect("this program's constants");
+    let (consts, defs) = own.split_once(FUNCTIONS).expect("this program's functions");
+    (format!("{CONSTANTS}{consts}"), format!("{FUNCTIONS}{defs}"))
+}
+
+/// The program's own placeholders, its streams of the slots successor evidence needs
+/// ([`crate::successor_stream::SLOTS`]).
+pub fn own_placeholders() -> BTreeMap<String, String> {
+    let slots = crate::successor_stream::SLOTS;
+    let mut map: BTreeMap<String, String> = placeholders(slots).into_iter().collect();
+    map.insert("SS_SLOTS_PLACEHOLDER".to_string(), slots.to_string());
+    map
+}
+
+/// The program of [`source_with`].
+pub fn program_with(main: &str, slots: usize) -> Program {
+    let (source, map) = source_with(main, slots);
+    let ast = zkdsl_compiler::parse_with_replacements(&source, &map).expect("the successor segment program parses");
+    Program::from(zkdsl_compiler::compile(&ast))
+}
+
+// ── the decode ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+/// The tag of a state's digest: the digest's first two cells are `H(tag ‖ 0)`.
+pub const TAG_STATE: &[u8] = b"DSM/economic-proof/successor-stream/state/v1";
+
+/// The cells of a state between two steps (`guests/succ_seg.py`, SS_STW).
+pub const STATE_CELLS: usize = 32;
+
+/// The arms of a step, as `guests/succ_seg.py` numbers them.
+pub mod arm {
+    /// Evidence field 1; field `k + 1` is arm `k`, to field 7.
+    pub const FIELD_1: u64 = 0;
+    pub const TRANSFER: u64 = 7;
+    pub const FAUCET_CLAIM: u64 = 8;
+    pub const TO_DEVICE: u64 = 9;
+    pub const TO_GENESIS: u64 = 10;
+    pub const POLICY_COMMIT: u64 = 11;
+    pub const TERMS: u64 = 12;
+    pub const RESERVE: u64 = 13;
+    pub const POLICY_LEN: u64 = 14;
+    pub const SIG_LEN: u64 = 15;
+    pub const NO_TAIL: u64 = 16;
+    pub const TAIL: u64 = 17;
+    pub const AMOUNT: u64 = 18;
+    pub const GENERATION: u64 = 19;
+    pub const RUN: u64 = 20;
+    pub const COUNT: u64 = 21;
+}
+
+/// What the next step reads, as the program numbers it: [`At`] in its order.
+fn at_code(at: At) -> u8 {
+    match at {
+        At::Evidence => 0,
+        At::OpTag => 1,
+        At::ToDevice => 2,
+        At::ToGenesis => 3,
+        At::Amount => 4,
+        At::PolicyCommit => 5,
+        At::Terms => 6,
+        At::PolicyLen => 7,
+        At::SigLen => 8,
+        At::OpEnd => 9,
+        At::Reserve => 10,
+        At::Generation => 11,
+        At::Run => 12,
+        At::Done => 13,
+    }
+}
+
+const AT_EVIDENCE: u8 = 0;
+const AT_OP_TAG: u8 = 1;
+const AT_TO_DEVICE: u8 = 2;
+const AT_AMOUNT: u8 = 4;
+const AT_POLICY_COMMIT: u8 = 5;
+const AT_POLICY_LEN: u8 = 7;
+const AT_SIG_LEN: u8 = 8;
+const AT_OP_END: u8 = 9;
+const AT_RESERVE: u8 = 10;
+const AT_GENERATION: u8 = 11;
+const AT_RUN: u8 = 12;
+
+const RUN_NONE: u8 = 0;
+const RUN_POLICY: u8 = 1;
+const RUN_OP_SIG: u8 = 2;
+const RUN_ENTROPY: u8 = 3;
+const RUN_ENCAPSULATED: u8 = 4;
+
+fn run_code(run: Run) -> u8 {
+    match run {
+        Run::None => RUN_NONE,
+        Run::Policy => RUN_POLICY,
+        Run::OpSig => RUN_OP_SIG,
+        Run::Entropy => RUN_ENTROPY,
+        Run::Encapsulated => RUN_ENCAPSULATED,
+    }
+}
+
+/// The state between two steps as the program holds it: the reference's [`State`], less what only the reference's
+/// caller reads (where the policy and the signature lie).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Image {
+    /// Evidence bytes read.
+    pub p: u64,
+    pub at: u8,
+    pub last: u8,
+    pub op_end: u64,
+    pub run: u64,
+    pub run_kind: u8,
+    pub kind: u8,
+    pub embedded_parent: D32,
+    pub c_dsm_plus: D32,
+    pub operation_digest: D32,
+    pub cleared_digest: D32,
+    pub to_device: D32,
+    pub amount: u64,
+    pub policy_commit: D32,
+    pub online_checked: bool,
+    pub reserve_id: D32,
+    pub generation: u64,
+    pub addr: Hash,
+    pub tip: Hash,
+    pub od: Hash,
+    pub cleared: Hash,
+    pub policy: Hash,
+}
+
+/// One step of a plan: its arm, and of a piece of a run its bytes (0 otherwise).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Step {
+    pub arm: u64,
+    pub take: u64,
+}
+
+/// Byte `i` of the evidence, zero past its end (where a program fed these hints reads zero cells).
+fn byte(e: &[u8], i: u64) -> u8 {
+    match e.get(i as usize) {
+        Some(b) => *b,
+        None => 0,
+    }
+}
+
+fn span(e: &[u8], from: u64, n: u64) -> Vec<u8> {
+    (from..from + n).map(|i| byte(e, i)).collect()
+}
+
+fn d32(b: &[u8]) -> D32 {
+    let mut v = [0u8; 32];
+    v.copy_from_slice(b);
+    v
+}
+
+fn le32(n: u64) -> [u8; 4] {
+    (n as u32).to_le_bytes()
+}
+
+fn le_u64(b: &[u8]) -> u64 {
+    let mut v = [0u8; 8];
+    v.copy_from_slice(b);
+    u64::from_le_bytes(v)
+}
+
+impl Image {
+    /// Before the evidence's first byte.
+    pub fn start() -> Self {
+        Self::of(&State::start())
+    }
+
+    /// The reference's state, as the program holds it.
+    pub fn of(s: &State) -> Self {
+        Image {
+            p: s.p,
+            at: at_code(s.at),
+            last: s.last,
+            op_end: s.op_end,
+            run: s.run,
+            run_kind: run_code(s.run_kind),
+            kind: s.got.kind,
+            embedded_parent: s.got.embedded_parent,
+            c_dsm_plus: s.got.c_dsm_plus,
+            operation_digest: s.got.operation_digest,
+            cleared_digest: s.got.cleared_digest,
+            to_device: s.got.to_device,
+            amount: s.got.amount,
+            policy_commit: s.got.policy_commit,
+            online_checked: s.got.online_checked,
+            reserve_id: s.got.reserve_id,
+            generation: s.got.generation,
+            addr: s.addr.clone(),
+            tip: s.tip.clone(),
+            od: s.od.clone(),
+            cleared: s.cleared.clone(),
+            policy: s.policy.clone(),
+        }
+    }
+
+    /// Which of the tip, the operation digest, the cleared digest and the policy digest is taking the evidence's
+    /// bytes at the position: the tip from the operation to field 7; the operation digest inside the operation;
+    /// the cleared digest inside a transfer but its signature field; the policy digest inside the carried policy.
+    fn taking(&self) -> [bool; 4] {
+        let in_op = (AT_OP_TAG..=AT_GENERATION).contains(&self.at)
+            || (self.at == AT_RUN && (self.run_kind == RUN_POLICY || self.run_kind == RUN_OP_SIG));
+        let cleared = self.kind == OP_TRANSFER
+            && ((AT_TO_DEVICE..=AT_OP_END).contains(&self.at) || (self.at == AT_RUN && self.run_kind == RUN_POLICY));
+        [
+            (4..=6).contains(&self.last),
+            in_op,
+            cleared,
+            self.at == AT_RUN && self.run_kind == RUN_POLICY,
+        ]
+    }
+
+    /// The state's cells (`guests/succ_seg.py`, SQ_*), a stream's pointer as zero.
+    pub fn cells(&self) -> Vec<F128> {
+        let z = F128::new(0, 0);
+        let m = |x: u64| gp(M_OFF + x);
+        let from = |on: bool| if on { m(self.p) } else { gp(0) };
+        let be = |v: u64| {
+            let mut c = [0u8; 16];
+            c[..8].copy_from_slice(&v.to_be_bytes());
+            cell(&c)
+        };
+        let [tip, od, cleared, policy] = self.taking();
+        let mut out = vec![
+            m(self.p),
+            gp(u64::from(self.at)),
+            gp(u64::from(self.last)),
+            m(self.op_end),
+            gp(self.run),
+            gp(u64::from(self.run_kind)),
+            from(tip),
+            from(od),
+            from(cleared),
+            from(policy),
+            z,
+            z,
+            z,
+            z,
+            F128::new(u64::from(self.kind), 0),
+        ];
+        out.extend(cells(&self.embedded_parent));
+        out.extend(cells(&self.c_dsm_plus));
+        out.extend(cells(&self.operation_digest));
+        out.extend(cells(&self.cleared_digest));
+        out.extend(cells(&self.to_device));
+        out.push(be(self.amount));
+        out.extend(cells(&self.policy_commit));
+        out.push(F128::new(u64::from(self.online_checked), 0));
+        out.extend(cells(&self.reserve_id));
+        out.push(be(self.generation));
+        debug_assert_eq!(out.len(), STATE_CELLS);
+        out
+    }
+
+    /// The five streams' cells: the address's, the tip's, the operation digest's, the cleared digest's, the
+    /// policy digest's.
+    pub fn streams(&self) -> [Vec<F128>; 5] {
+        [&self.addr, &self.tip, &self.od, &self.cleared, &self.policy].map(stream_cells)
+    }
+
+    /// The state's digest, as `ss_digest` hashes it.
+    pub fn digest(&self) -> D32 {
+        digest_of(&self.cells(), &self.streams())
+    }
+
+    /// The program's next step of the evidence `e` from this state: the arm the bytes name, and the state after it
+    /// as the arm leaves it. A piece of a run stops at `until` (a cut). `None` where a last segment ends: the
+    /// device's signature field, or the evidence's end.
+    ///
+    /// It checks nothing: where the program's arm refuses, this goes on as if it had not, and a byte past the
+    /// evidence's end reads as zero.
+    pub fn step(&mut self, e: &[u8], until: Option<u64>) -> Option<Step> {
+        let end = e.len() as u64;
+        let from = self.p;
+        if from >= end {
+            return None;
+        }
+        let transfer = self.kind == OP_TRANSFER;
+        let mut take = 0;
+        let arm = match self.at {
+            AT_EVIDENCE => {
+                let key = byte(e, from);
+                if key == 0x42 {
+                    return None;
+                }
+                let number = if key < 0x80 && (1..=7).contains(&(key >> 3)) { key >> 3 } else { 1 };
+                let (mut len, mut read) = (0u64, 0u64);
+                for i in 0..3 {
+                    let b = byte(e, from + 1 + i);
+                    len |= u64::from(b & 0x7f) << (7 * i);
+                    read = i + 1;
+                    if b < 0x80 {
+                        break;
+                    }
+                }
+                let body = from + 1 + read;
+                self.p = body;
+                match number {
+                    1..=3 => {
+                        let v = d32(&span(e, body, 32));
+                        self.tip.absorb(&v);
+                        if number == 2 {
+                            self.embedded_parent = v;
+                        }
+                        self.p = body + 32;
+                    }
+                    4 => {
+                        self.tip.absorb(&le32(len));
+                        self.od = Hash::tagged(TAG_OPERATION_DIGEST);
+                        self.op_end = body + len;
+                        self.at = AT_OP_TAG;
+                    }
+                    5 => {
+                        self.tip.absorb(&le32(len));
+                        if len != 0 {
+                            (self.run, self.run_kind, self.at) = (len, RUN_ENTROPY, AT_RUN);
+                        }
+                    }
+                    6 => {
+                        if self.last == 4 {
+                            self.tip.absorb(&le32(0));
+                        }
+                        self.tip.absorb(&[1]);
+                        self.tip.absorb(&le32(len));
+                        if len != 0 {
+                            (self.run, self.run_kind, self.at) = (len, RUN_ENCAPSULATED, AT_RUN);
+                        }
+                    }
+                    _ => {
+                        match self.last {
+                            6 => {}
+                            4 => self.tip.absorb(&[0; 5]),
+                            _ => self.tip.absorb(&[0]),
+                        }
+                        self.c_dsm_plus = d32(&span(e, body, 32));
+                        self.p = body + 32;
+                    }
+                }
+                self.last = number;
+                u64::from(number) - 1
+            }
+            AT_OP_TAG => {
+                let tag = span(e, from, 1);
+                self.tip.absorb(&tag);
+                self.od.absorb(&tag);
+                self.p = from + 1;
+                if tag[0] == OP_FAUCET_CLAIM {
+                    self.kind = OP_FAUCET_CLAIM;
+                    self.at = AT_RESERVE;
+                    arm::FAUCET_CLAIM
+                } else {
+                    self.kind = OP_TRANSFER;
+                    self.cleared = Hash::tagged(TAG_OPERATION_DIGEST);
+                    self.cleared.absorb(&tag);
+                    self.at = AT_TO_DEVICE;
+                    arm::TRANSFER
+                }
+            }
+            AT_TO_DEVICE | 3 | AT_POLICY_COMMIT | 6 | AT_RESERVE => {
+                let b = span(e, from, 36);
+                self.tip.absorb(&b);
+                self.od.absorb(&b);
+                if transfer {
+                    self.cleared.absorb(&b);
+                }
+                let v = d32(&b[4..]);
+                let arm = match self.at {
+                    AT_TO_DEVICE => {
+                        self.to_device = v;
+                        arm::TO_DEVICE
+                    }
+                    3 => arm::TO_GENESIS,
+                    AT_POLICY_COMMIT => {
+                        self.policy_commit = v;
+                        arm::POLICY_COMMIT
+                    }
+                    6 => arm::TERMS,
+                    _ => {
+                        self.reserve_id = v;
+                        arm::RESERVE
+                    }
+                };
+                self.p = from + 36;
+                self.at += 1;
+                arm
+            }
+            AT_AMOUNT => {
+                let b = span(e, from, 20);
+                self.tip.absorb(&b);
+                self.od.absorb(&b);
+                self.cleared.absorb(&b);
+                self.amount = le_u64(&b[4..12]);
+                self.p = from + 20;
+                self.at = AT_POLICY_COMMIT;
+                arm::AMOUNT
+            }
+            AT_POLICY_LEN | AT_SIG_LEN => {
+                let b = span(e, from, 4);
+                let n = u64::from(b[0]) | u64::from(b[1]) << 8 | u64::from(b[2]) << 16;
+                self.tip.absorb(&b);
+                self.od.absorb(&b);
+                self.p = from + 4;
+                let policy = self.at == AT_POLICY_LEN;
+                if policy {
+                    self.cleared.absorb(&b);
+                    self.policy = Hash::tagged(TAG_POLICY);
+                } else {
+                    self.cleared.absorb(&[0; 4]);
+                }
+                if n == 0 {
+                    self.at += 1;
+                } else {
+                    self.run = n;
+                    self.run_kind = if policy { RUN_POLICY } else { RUN_OP_SIG };
+                    self.at = AT_RUN;
+                }
+                if policy { arm::POLICY_LEN } else { arm::SIG_LEN }
+            }
+            AT_OP_END => {
+                let arm = if from == self.op_end {
+                    arm::NO_TAIL
+                } else {
+                    let b = span(e, from, 74);
+                    self.tip.absorb(&b);
+                    self.od.absorb(&b);
+                    self.cleared.absorb(&b);
+                    self.p = from + 74;
+                    self.online_checked = true;
+                    arm::TAIL
+                };
+                self.operation_digest = self.od.finalize();
+                self.cleared_digest = self.cleared.finalize();
+                self.at = AT_EVIDENCE;
+                arm
+            }
+            AT_GENERATION => {
+                let b = span(e, from, 8);
+                self.tip.absorb(&b);
+                self.od.absorb(&b);
+                self.generation = le_u64(&b);
+                self.p = from + 8;
+                self.operation_digest = self.od.finalize();
+                self.at = AT_EVIDENCE;
+                arm::GENERATION
+            }
+            _ => {
+                take = self.run.min(end - from);
+                if let Some(u) = until {
+                    take = take.min(u - from);
+                }
+                let b = span(e, from, take);
+                self.tip.absorb(&b);
+                match self.run_kind {
+                    RUN_POLICY => {
+                        self.od.absorb(&b);
+                        self.cleared.absorb(&b);
+                        self.policy.absorb(&b);
+                    }
+                    RUN_OP_SIG => self.od.absorb(&b),
+                    _ => {}
+                }
+                self.p = from + take;
+                self.run -= take;
+                if self.run == 0 {
+                    self.at = match self.run_kind {
+                        RUN_POLICY => AT_SIG_LEN,
+                        RUN_OP_SIG => AT_OP_END,
+                        _ => AT_EVIDENCE,
+                    };
+                    self.run_kind = RUN_NONE;
+                }
+                arm::RUN
+            }
+        };
+        self.addr.absorb(&span(e, from, self.p - from));
+        Some(Step { arm, take })
+    }
+}
+
+fn cell_bytes(c: &F128) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    b[..8].copy_from_slice(&c.c0.to_le_bytes());
+    b[8..].copy_from_slice(&c.c1.to_le_bytes());
+    b
+}
+
+/// A state's digest: BLAKE3 of the tag's two cells, the state's cells and its five streams' cells.
+fn digest_of(state: &[F128], streams: &[Vec<F128>; 5]) -> D32 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&h(TAG_STATE, &[]));
+    for c in state.iter().chain(streams.iter().flatten()) {
+        hasher.update(&cell_bytes(c));
+    }
+    *hasher.finalize().as_bytes()
+}
+
+/// A stream that has completed no chunk, at `slots` slots: its bits and its slots are zero.
+fn short_stream(s: &Hash, slots: usize) -> Vec<F128> {
+    assert_eq!(s.chunks, 0, "a stream of less than a chunk");
+    let mut c = stream_cells(s);
+    c.truncate(9);
+    c.resize(stream_cell_count(slots), F128::new(0, 0));
+    c
+}
+
+/// The digest of the state before the evidence's first byte, when a stream has `slots` slots: the program's
+/// constant, which a first segment states without hashing.
+pub fn start_digest(slots: usize) -> D32 {
+    let s = Image::start();
+    let streams = [&s.addr, &s.tip, &s.od, &s.cleared, &s.policy].map(|x| short_stream(x, slots));
+    digest_of(&s.cells(), &streams)
+}
+
+fn cell_list(c: &[F128]) -> String {
+    format!("[{}]", c.iter().map(|c| literal(*c)).collect::<Vec<_>>().join(", "))
+}
+
+/// The decode's placeholders.
+fn placeholders(slots: usize) -> Vec<(String, String)> {
+    let stream = |tag: Option<&[u8]>| {
+        cell_list(&short_stream(
+            &match tag {
+                Some(t) => Hash::tagged(t),
+                None => Hash::default(),
+            },
+            slots,
+        ))
+    };
+    let pair = |name: &str, v: &D32| {
+        let [a, b] = cells(v);
+        [(format!("{name}0_PLACEHOLDER"), literal(a)), (format!("{name}1_PLACEHOLDER"), literal(b))]
+    };
+    let mut out = vec![
+        ("SS_E0_PLACEHOLDER".to_string(), stream(None)),
+        ("SS_ADDR0_PLACEHOLDER".to_string(), stream(Some(TAG_SUCCESSOR_EVIDENCE))),
+        ("SS_TIP0_PLACEHOLDER".to_string(), stream(Some(TAG_CHAIN_TIP))),
+        ("SS_OPD0_PLACEHOLDER".to_string(), stream(Some(TAG_OPERATION_DIGEST))),
+        ("SS_POL0_PLACEHOLDER".to_string(), stream(Some(TAG_POLICY))),
+    ];
+    out.extend(pair("SS_STATE", &h(TAG_STATE, &[])));
+    out.extend(pair("SS_START", &start_digest(slots)));
+    out.extend(pair("SS_KSUCC", &h(crate::facts::TAG_SUCCESSOR, &[])));
+    out.extend(pair("SS_KCSUCC", &h(crate::facts::TAG_CREDIT_SUCCESSOR, &[])));
+    out.extend(pair("SS_KFSUCC", &h(crate::facts::TAG_FAUCET_SUCCESSOR, &[])));
+    out.extend(pair("SS_NATIVE", &crate::econ_final_program::native_policy_commit()));
+    out.extend(pair("SS_RESERVE", &crate::econ::era_reserve_id(crate::facts::NETWORK)));
+    out
+}
+
+/// One segment of a plan: the state it starts from, its steps, and the state after them. A last segment's steps
+/// end at the device's signature field, which the program reads after them.
+#[derive(Clone, Debug)]
+pub struct Segment {
+    pub from: Image,
+    pub steps: Vec<Step>,
+    pub to: Image,
+}
+
+/// The evidence's read in segments.
+#[derive(Clone, Debug)]
+pub struct Plan {
+    pub segments: Vec<Segment>,
+}
+
+impl Plan {
+    /// The read of `e` cut at the evidence offsets `cuts` (ascending): a cut inside a run falls exactly there, any
+    /// other at the end of the step it falls in; a cut the read does not reach before the device's signature field
+    /// is dropped. The last segment is the plan's last.
+    pub fn new(e: &[u8], cuts: &[u64]) -> Plan {
+        let mut s = Image::start();
+        let mut segments = Vec::new();
+        let mut ended = false;
+        for &cut in cuts {
+            if ended || cut <= s.p {
+                continue;
+            }
+            let from = s.clone();
+            let mut steps = Vec::new();
+            while s.p < cut && !ended {
+                match s.step(e, Some(cut)) {
+                    Some(step) => steps.push(step),
+                    None => ended = true,
+                }
+            }
+            segments.push(Segment { from, steps, to: s.clone() });
+        }
+        if !ended {
+            let from = s.clone();
+            let mut steps = Vec::new();
+            while let Some(step) = s.step(e, None) {
+                steps.push(step);
+            }
+            segments.push(Segment { from, steps, to: s.clone() });
+        }
+        Plan { segments }
+    }
+}
+
+// ── the planner ─────────────────────────────────────────────────────────────────────────────────────────────────
+
+/// What a proof may hash, in bytes hashed: each evidence byte counted once for every one of the five digests that
+/// takes it (the address takes every byte; the chain tip, the operation digest, the cleared digest and the policy
+/// digest those Core's hashes take: a byte of the carried policy is taken by five, of the operation's own signature
+/// field by three, of the entropy or the encapsulated part by two, of the device's signature field by one). BLAKE3
+/// compresses a block for every 64 of them and a parent for every 1,024, and those rows are what sizes a segment's
+/// proof: its decode steps are a few dozen.
+///
+/// The budgets are measured ones (`aggregation/examples/measure_payments.rs`, `succ`, feature `bound-pad`), each
+/// with the device's signature, where the proof checks one, padded to the 16,830-chain-step bound, and each under
+/// 16,777,216 committed words:
+///
+/// | proof | bytes hashed | committed words, the most measured |
+/// |---|---|---|
+/// | the whole evidence, no child | 651,148 (1.6 budgets) | 15,136,768 |
+/// | the first segment, no child | 1,440,000 | 13,907,968 |
+/// | a middle segment over the run before it | 600,000 | 14,966,784 |
+/// | the last segment over the run before it | 60,000 | 16,171,008 |
+///
+/// The first and the middle were measured with the long run the carried policy, the operation's signature field
+/// and the entropy in turn; the middle and the last over a child whose tables were padded to 16 million words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Budget {
+    /// The whole evidence in one proof, with no child: the first segment and the last, the device's signature in it.
+    pub single: u64,
+    /// The evidence's first segment, in a node with no child, no signature in it.
+    pub first: u64,
+    /// A segment between the first and the last, in a node that verifies the run before it.
+    pub middle: u64,
+    /// The last segment, in a node that verifies the run before it and the device's signature.
+    pub last: u64,
+}
+
+/// The planner's budgets.
+pub const BUDGET: Budget = Budget { single: 400_000, first: 1_440_000, middle: 600_000, last: 60_000 };
+
+/// The device's signature field as the address takes it: its key, its length, its 49,856 bytes.
+const SIGNATURE_FIELD_BYTES: u64 = 4 + SIG_BYTES;
+
+/// The bytes the five digests take between two states of one read, `after` reached from `before` by one step. A
+/// digest begun by the step (the operation digest, the cleared digest and the policy digest each begin inside the
+/// operation) counts from its beginning.
+fn hashed_between(before: &Image, after: &Image) -> u64 {
+    let pairs = [
+        (&before.addr, &after.addr),
+        (&before.tip, &after.tip),
+        (&before.od, &after.od),
+        (&before.cleared, &after.cleared),
+        (&before.policy, &after.policy),
+    ];
+    pairs
+        .iter()
+        .map(|(b, a)| if a.n >= b.n { a.n - b.n } else { a.n })
+        .sum()
+}
+
+/// The bytes hashed by each segment of `plan` over the evidence `e` ([`Budget`]'s measure); the last segment's
+/// with the device's signature field, which the address takes there.
+pub fn hashed(e: &[u8], plan: &Plan) -> Vec<u64> {
+    let last = plan.segments.len() - 1;
+    plan.segments
+        .iter()
+        .enumerate()
+        .map(|(k, seg)| {
+            let mut s = seg.from.clone();
+            let mut sum = 0;
+            for step in &seg.steps {
+                let before = s.clone();
+                let until = (step.arm == arm::RUN).then_some(before.p + step.take);
+                if s.step(e, until).is_none() {
+                    break;
+                }
+                sum += hashed_between(&before, &s);
+            }
+            if k == last { sum + SIGNATURE_FIELD_BYTES } else { sum }
+        })
+        .collect()
+}
+
+/// THE PLANNER'S RULE: where the read of the evidence `e` is cut into segments, from its bytes alone.
+///
+/// 1. The evidence whose whole read hashes no more than `budget.single` bytes is one segment: no cut.
+/// 2. Otherwise segments are filled from the evidence's first byte, the first to `budget.first` bytes hashed and
+///    each one after it to `budget.middle`. A step is never split unless it is a run (the carried policy, the
+///    operation's own signature field, the entropy, the encapsulated part), which is cut at the exact byte where
+///    the segment's budget is reached: every byte of a run is hashed by the same digests, so that byte is a
+///    division.
+/// 3. Filling stops as soon as what is left, with the device's signature field, hashes no more than `budget.last`
+///    bytes: that is the last segment. It always holds the whole signature field: no cut falls at or after the
+///    field's key.
+///
+/// The same bytes give the same cuts. The result is what [`Plan::new`] takes. A budget's `last` is at least the
+/// signature field and the commitment's field before it, so the last segment begins before the signature field.
+pub fn planned_cuts(e: &[u8], budget: &Budget) -> Vec<u64> {
+    assert!(budget.last >= SIGNATURE_FIELD_BYTES + 256, "a last segment holds the signature field");
+    assert!(budget.single >= budget.last, "one proof with no child holds what a last segment does");
+    assert!(budget.first >= 1024 && budget.middle >= 1024, "a segment holds a step");
+    // What each step hashes, one step at a time, with no cut.
+    let mut steps: Vec<(u64, Step, u64)> = Vec::new();
+    let mut s = Image::start();
+    loop {
+        let before = s.clone();
+        match s.step(e, None) {
+            Some(step) => steps.push((before.p, step, hashed_between(&before, &s))),
+            None => break,
+        }
+    }
+    let total: u64 = steps.iter().map(|(_, _, w)| w).sum::<u64>() + SIGNATURE_FIELD_BYTES;
+    if total <= budget.single {
+        return Vec::new();
+    }
+    let mut cuts = Vec::new();
+    // Bytes hashed from here to the evidence's end, the room left in the segment being filled, and what it holds.
+    let (mut left, mut room, mut filled) = (total, budget.first, 0u64);
+    // Where the last segment begins: at the step before which what is left is within its budget.
+    let mut begin = s.p;
+    for (from, step, w) in steps {
+        if left <= budget.last {
+            begin = from;
+            break;
+        }
+        if step.arm != arm::RUN {
+            // A step that is not divided: into this segment if it has room for it, else the next.
+            if w > room && filled != 0 {
+                cuts.push(from);
+                (room, filled) = (budget.middle, 0);
+            }
+            room = room.saturating_sub(w);
+            left -= w;
+            filled += w;
+            continue;
+        }
+        // A run of `take` bytes, each hashed by `each` digests, filled into as many segments as it takes, and no
+        // further than where what is left becomes the last segment's.
+        assert!(step.take != 0 && w % step.take == 0, "every byte of a run is hashed by the same digests");
+        let each = w / step.take;
+        let (mut at, mut bytes) = (from, step.take);
+        while bytes != 0 && left > budget.last {
+            if room < each && filled != 0 {
+                cuts.push(at);
+                (room, filled) = (budget.middle, 0);
+            }
+            let fit = (room / each).max(1).min(bytes);
+            let take = fit.min((left - budget.last).div_ceil(each));
+            at += take;
+            bytes -= take;
+            room = room.saturating_sub(take * each);
+            left -= take * each;
+            filled += take * each;
+        }
+        if bytes != 0 {
+            // The rest of the run is the last segment's.
+            cuts.push(at);
+            return cuts;
+        }
+    }
+    // The segment being filled ends where the last begins.
+    if filled != 0 {
+        cuts.push(begin);
+    }
+    cuts
+}
+
+impl Plan {
+    /// The planner's plan of `e` ([`planned_cuts`] under [`BUDGET`]).
+    pub fn planned(e: &[u8]) -> Plan {
+        Plan::new(e, &planned_cuts(e, &BUDGET))
+    }
+}
+
+/// Who signed the evidence, and which fact a last segment states of a transfer.
+#[derive(Clone, Copy)]
+pub struct Signer<'a> {
+    /// The register's authority key.
+    pub key: &'a [u8; PK_BYTES],
+    /// The register's substrate signing digest of the evidence's commitment and operation digest.
+    pub signed: &'a D32,
+    /// A credit's fact (`facts::credit_successor`) rather than a debit's.
+    pub credit: bool,
+}
+
+/// The fact a last segment states of the evidence `e` when its run completes, `to` the state its steps end in
+/// (the plan's last segment's): of a faucet claim `facts::faucet_successor`, of a transfer `facts::successor` or,
+/// for a credit, `facts::credit_successor`. Nothing is checked here: this is what the program would state, so that
+/// a run of evidence the program refuses is still a run stating one definite fact, and the refusal the program's.
+/// The address is of the evidence up to the end of its device's signature, 49,856 bytes after the field's key and
+/// length where the steps end (zero bytes where the evidence is shorter), as the program reads it.
+pub fn stated_fact(e: &[u8], to: &Image, signer: &Signer) -> D32 {
+    let read = span(e, 0, to.p + 4 + SIG_BYTES);
+    let addr = h(TAG_SUCCESSOR_EVIDENCE, &[&read]);
+    if to.kind == OP_FAUCET_CLAIM {
+        crate::facts::faucet_successor(
+            &addr,
+            &to.c_dsm_plus,
+            &to.operation_digest,
+            to.generation,
+            signer.key,
+            signer.signed,
+        )
+    } else if signer.credit {
+        crate::facts::credit_successor(
+            &addr,
+            &to.c_dsm_plus,
+            &to.operation_digest,
+            &to.embedded_parent,
+            signer.key,
+            signer.signed,
+            &to.to_device,
+            &to.policy_commit,
+            to.amount,
+        )
+    } else {
+        crate::facts::successor(
+            &addr,
+            &to.c_dsm_plus,
+            &to.operation_digest,
+            &to.cleared_digest,
+            signer.key,
+            signer.signed,
+        )
+    }
+}
+
+impl Plan {
+    /// The digests segment `k` starts from and ends at, as its statement holds them: the start state's constant
+    /// for the first, a state's digest between two segments, and for the last the fact [`stated_fact`] gives.
+    pub fn digests(&self, e: &[u8], k: usize, signer: &Signer) -> (D32, D32) {
+        let seg = &self.segments[k];
+        let from = if k == 0 {
+            start_digest(crate::successor_stream::SLOTS)
+        } else {
+            seg.from.digest()
+        };
+        let to = if k + 1 == self.segments.len() {
+            stated_fact(e, &seg.to, signer)
+        } else {
+            seg.to.digest()
+        };
+        (from, to)
+    }
+
+    /// The hints of segment `k` ([`segment_hints`]): the first is the plan's first, the last its last.
+    pub fn hints(&self, e: &[u8], k: usize, signer: &Signer, w: &mut Streams) {
+        segment_hints(e, &self.segments[k], k == 0, k + 1 == self.segments.len(), signer, w);
+    }
+}
+
+/// A segment's statement cells (`ss_statement`): 7, 0, the digest it starts from, the digest it ends at or, the
+/// last, the fact, first, last.
+pub fn statement(first: bool, last: bool, from: &D32, to: &D32) -> [F128; 8] {
+    let bit = |x: bool| F128::new(u64::from(x), 0);
+    let ([i0, i1], [o0, o1]) = (cells(from), cells(to));
+    [F128::new(7, 0), F128::new(0, 0), i0, i1, o0, o1, bit(first), bit(last)]
+}
+
+/// The hints of one segment of the evidence `e`, as `ss_segment` pops them. A first segment is given no state; a
+/// last one is given the signer and the SPX256f check's streams for the 49,856 bytes after the signature field's
+/// key and length where the segment's steps end.
+pub fn segment_hints(e: &[u8], seg: &Segment, first: bool, last: bool, signer: &Signer, w: &mut Streams) {
+    let one = |v: F128| vec![v];
+    let bit = |x: bool| F128::new(u64::from(x), 0);
+    // M's cells from the cell before the segment's first byte's (a range's first cell may begin before it) to past
+    // the last byte a step or the signature field's head reads, in sixteens.
+    let mut m = TAG_SUCCESSOR_EVIDENCE.to_vec();
+    m.push(0);
+    m.extend_from_slice(e);
+    let c0 = (M_OFF + seg.from.p) / 16 - 1;
+    let c1 = (M_OFF + seg.to.p + 64) / 16 + 2;
+    let nch = (c1 - c0).div_ceil(16);
+    let mut src = vec![F128::new(0, 0); (16 * nch) as usize];
+    let lo = (16 * c0) as usize;
+    if lo < m.len() {
+        let hi = m.len().min(lo + 16 * src.len());
+        for (c, v) in byte_cells(&m[lo..hi]).into_iter().enumerate() {
+            src[c] = v;
+        }
+    }
+    w.push("ss_first", one(bit(first)));
+    w.push("ss_last", one(bit(last)));
+    w.push("ss_c0", one(gp(c0)));
+    w.push("ss_nch", one(gp(nch)));
+    w.push("ss_steps", one(gp(seg.steps.len() as u64)));
+    for sixteen in src.chunks(16) {
+        w.push("ss_src", sixteen.to_vec());
+    }
+    if !first {
+        let [sa, s1, s2, s3, s4] = seg.from.streams();
+        w.push("ss_s0", seg.from.cells());
+        w.push("ss_sa", sa);
+        w.push("ss_s1", s1);
+        w.push("ss_s2", s2);
+        w.push("ss_s3", s3);
+        w.push("ss_s4", s4);
+    }
+    for step in &seg.steps {
+        w.push("ss_op", one(gp(step.arm)));
+        if step.arm == arm::RUN {
+            w.push("ss_take", one(gp(step.take)));
+        }
+    }
+    if last {
+        let mut signer_cells = byte_cells(signer.key);
+        signer_cells.extend(cells(signer.signed));
+        w.push("ss_signer", signer_cells);
+        w.push("ss_credit", one(bit(signer.credit)));
+        let sig = span(e, seg.to.p + 4, SIG_BYTES);
+        for (name, entries) in crate::spx::hints(signer.key, signer.signed, &sig).0 {
+            if matches!(name.as_str(), "sx_r" | "sx_fors_sk" | "sx_kids" | "sx_wots") {
+                for entry in entries {
+                    w.push(&name, entry);
+                }
+            }
+        }
+    }
+}

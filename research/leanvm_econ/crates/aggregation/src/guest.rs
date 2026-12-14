@@ -1,0 +1,423 @@
+//! Compiling the guest to a fixed point on its own size, and what every prover and verifier derives from it once.
+
+use super::placeholders::placeholder_map;
+use super::statement::ECON_CELLS;
+use claims::GuestVersion;
+use fiat_shamir_prover::merkle::hash_to_scalars;
+use isa::{CompiledProgram, Program};
+use primitives::field::F128;
+use std::sync::OnceLock;
+use zkdsl_compiler::{compile, parse_with_replacements};
+
+/// The aggregation guest's own zkDSL source.
+const NODE_SOURCE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../guests/lean_ethereum.py"));
+
+/// The aggregation guest's zkDSL source: the node's, with the vault step's (`guests/vault_step.py`, research build)
+/// spliced in, its constants after the node's BLAKE3 IV and its functions ahead of the node's `main`. The constants
+/// both programs define (`Y_TOWER`, the IV) are the node's.
+pub(super) fn guest_source(version: GuestVersion) -> &'static str {
+    static FIRST: OnceLock<String> = OnceLock::new();
+    static SECOND: OnceLock<String> = OnceLock::new();
+    let first = FIRST.get_or_init(first_source);
+    match version {
+        GuestVersion::V1 => first,
+        GuestVersion::V2 => SECOND.get_or_init(|| second_source(first)),
+    }
+}
+
+/// The second program's source: the first's, with a slot for one economic chain after the vault chains in every
+/// statement. The first program's source is not touched, so the first program stays the program its proofs were
+/// made with.
+///
+/// The slot rides the cells a node already carries for its own and each child's vault chains: they are hinted,
+/// hashed into the statement and read by one count of cells, `VS_ALL`, which here counts the economic slot too.
+/// A node writes its own economic slot, and until a step program fills it the slot is zeros: no node of this program
+/// states an economic chain.
+fn second_source(first: &str) -> String {
+    let (econ_consts, econ_defs, _) = vault_step::econ_program::econ_parts();
+    let (merge_consts, merge_defs) = vault_step::econ_final_program::parts();
+    let patches = [
+        (
+            "VS_ALL = VS_SLOTS * VS_CELLS\n".to_string(),
+            format!("EC_CELLS = {ECON_CELLS}\nEC_OFF = VS_SLOTS * VS_CELLS\nVS_ALL = EC_OFF + EC_CELLS\n{econ_consts}"),
+        ),
+        // The merge's constants after the vault program's, whose `TWO_32` they use.
+        ("TWO_32 = 4294967296\n".to_string(), format!("TWO_32 = 4294967296\n{merge_consts}")),
+        // Main's first cells hold the window tables (TAB), which the economic slot fills where a node reads them.
+        (
+            "\ndef main():".to_string(),
+            format!(
+                "{econ_defs}\n{merge_defs}\n\ndef main():\n    tabs = StackBuf(TAB_CELLS)\n    assert addr(tabs) == TAB"
+            ),
+        ),
+        (
+            "    vs_outs = HeapBuf(VS_ALL)\n".to_string(),
+            "    vs_outs = HeapBuf(VS_ALL)\n    ec_out = HeapBuf(29)\n".to_string(),
+        ),
+        (
+            "    own_0, own_1 = statement_digest(".to_string(),
+            format!("{ECON_SLOT}    own_0, own_1 = statement_digest("),
+        ),
+        // No node of this program verifies a raw signature or checks a blob matrix: every economic node is built with
+        // neither (`aggregate_economic*`), so the counts are pinned to none and the code that would read them is not
+        // in the program. A claim this program states is then covered by a child of this program only.
+        (RAW_AND_DA.to_string(), NO_RAW_NO_DA.to_string()),
+    ];
+    let mut source = first.to_string();
+    let mut patches = patches.to_vec();
+    if cfg!(feature = "bound-pad") {
+        patches.push((
+            "    own_0, own_1 = statement_digest(".to_string(),
+            format!("{BOUND_PAD}    own_0, own_1 = statement_digest("),
+        ));
+    }
+    for (at, with) in patches {
+        assert_eq!(
+            source.matches(&at).count(),
+            1,
+            "the second program's patch point: {at:?}"
+        );
+        source = source.replace(&at, &with);
+    }
+    source
+}
+
+/// The first program's raw signature loops and its data availability check, as its source has them.
+const RAW_AND_DA: &str = "    # byte_bits[g^v] = v, read at a hinted byte's exponent (sp_from_bytes, da_verify).
+    byte_bits = HeapBuf(SP_BYTE_VALUES)
+    for v in unroll(0, SP_BYTE_VALUES):
+        byte_bits[GEN ** v] = v
+    # The chain indices a leanXMSS chain step hashes after its value, those no other
+    # cell holds (`walk`), set once here and carried through the signature loop.
+    lx_tags = StackBuf(LX_N_TAGS)
+    for i in unroll(1, LX_V):
+        if const(LX_TAG_SLOT[i] != 0):
+            lx_tags[LX_TAG_SLOT[i] - 1] = i
+    for xi in mul_range(1, n_raw_x_g):
+        idx = hint_witness(\"raw_index\")
+        # The runtime bound is small by `assert_gpow(n_total_g)` above (its log below
+        # the memory size). Without it this degenerates to what DEREF alone gives and an
+        # index could reach past `cover`, which is the whole bijection. The bound is the
+        # leanXMSS region, so a raw leanXMSS signature covers no leanSPHINCS claim.
+        assert log(idx) < log(lx_slots_g)
+        cover[idx] = xi
+        verify_lean_xmss(lx_table * (idx ** 4), lx_tags)
+    for xj in mul_range(1, n_raw_s_g):
+        off_hint = hint_witness(\"sp_raw_index\")
+        assert log(off_hint) < log(lean_sphincs_slots_g)
+        sp_cover[off_hint] = n_raw_x_g * xj
+        verify_sig_lean_sphincs(lean_sphincs_table * (off_hint ** 4), byte_bits)
+
+    # ---- data availability ----
+    # One DA digest per child, read off its statement below, then the node's own:
+    # H(root, challenge) of its blob matrix, or zeros without blobs.
+    da_digests = HeapBuf(da_digests_size)
+    own_da = da_digests * n_children_g ** 2
+    if n_direct_da_g == GEN:
+        root_0, root_1, z = da_verify(byte_bits)
+        keccak([root_0, root_1], [z, 0], own_da[0:2])
+    else:
+        own_da[1] = 0
+        own_da[GEN] = 0
+";
+
+/// The second program's: no raw signature and no blob matrix, its own DA digest zeros.
+const NO_RAW_NO_DA: &str = "    # No raw signature and no blob matrix in this program (`second_source`).
+    assert n_raw_x_g == 1
+    assert n_raw_s_g == 1
+    assert n_direct_da_g == 1
+
+    # ---- data availability ----
+    # One DA digest per child, read off its statement below, then the node's own: zeros.
+    da_digests = HeapBuf(da_digests_size)
+    own_da = da_digests * n_children_g ** 2
+    own_da[1] = 0
+    own_da[GEN] = 0
+";
+
+/// Measurement only (feature `bound-pad`): blocks of 64 BLAKE3s, SETs, XORs and 65 MULs, as many as the hint names,
+/// then single BLAKE3s, so a proof can be sized as it would be at a resource bound, or at an exact row count. Never
+/// in a program built without the feature.
+const BOUND_PAD: &str = "    dbg_pad = StackBuf(5)
+    hint_witness(dbg_pad, \"dbg_pad\")
+    for dpi in unroll(0, 5):
+        assert log(dbg_pad[dpi]) < 4096
+    dpz = StackBuf(2)
+    dpz[0] = 0
+    dpz[1] = 0
+    for dpb in mul_range(1, dbg_pad[0]):
+        for dpu in unroll(0, 64):
+            dpo = StackBuf(2)
+            blake3(dpz[0:2], dpz[0:2], dpz[0:2], SX_MD_F, dpo)
+    for dpb in mul_range(1, dbg_pad[4]):
+        dpo = StackBuf(2)
+        blake3(dpz[0:2], dpz[0:2], dpz[0:2], SX_MD_F, dpo)
+    for dps in mul_range(1, dbg_pad[1]):
+        dpt = StackBuf(64)
+        for dpu in unroll(0, 64):
+            dpt[dpu] = dpu + 7
+    for dpx in mul_range(1, dbg_pad[2]):
+        dpx2 = dpx * GEN
+        dpc = dpx + dpx2
+        for dpu in unroll(0, 32):
+            dpd = dpc + dpx
+            dpc = dpd + dpx2
+    for dpm in mul_range(1, dbg_pad[3]):
+        dpe = dpm * dpm
+        for dpu in unroll(0, 64):
+            dpe = dpe * dpm
+";
+
+/// The node's economic slot (DSM Amendment A46, not in force). A slot with a step holds the step's statement, kind 2.
+/// The step is either the first, from the activation root at position 0, and names A46's `c_0` as its parent and as
+/// the commitment before it; or it extends a child that is a **carry** (kind 3) of the same network, genesis and
+/// device, at the step's position before and root before, under the same authority, owing nothing. It then takes the
+/// carry's claim and proof commitment as the ones before it, its authority fact, and names the statement digest this node rebuilt
+/// for that child, and verified it against, as its parent. A child stated as a step is never taken. The cells, two a
+/// digest after the mark and the position: 2 network, 4 genesis, 6 device, 8 root before, 10 root, 12 claim before,
+/// 14 proof before, 16 operation, 18 witness, 20 (a step: its parent's authority fact; a carry: zero), 22 manifest, 24 authority, 26 parent, 28 proof, 30 claim,
+/// 32 owed, 34 history (a step: its parent carry's history root, the empty tree's at the first step; a carry: the
+/// root after its own position's leaf is written), 36 zero (once the EK keys; the carry holds none since the acceptance
+/// bundle's signatures left it).
+///
+/// A slot with a successor segment (`ec_sseg`) holds a run of successor evidence's segments (kind 7,
+/// `claims::EconomicKind::Successor`): cells 2, 3 the digest of the state the run starts from, 4, 5 the digest of the
+/// state it ends at or, ended, the successor fact, 6 whether it starts the evidence, 7 whether it ends it. A segment
+/// that is not the evidence's first extends a child that is such a run.
+///
+/// A slot with a merge holds a **carry** (kind 3): the node verified a child stated as a step, and the registered
+/// claim names that step's fields (`ef_carry`). It takes no storage evidence: which claim DSM accepted is the
+/// receiving endpoint's reading of the head's cell. The carry is the step's fields, cell 20 zero, the digest this node
+/// rebuilt for the step child as its proof, the claim's entry digest as its claim, and as owed the step's owed with
+/// the claim's signature.
+const ECON_SLOT: &str = r#"    # ---- the economic slot ----
+    own_econ = own_vault * GEN ** EC_OFF
+    ec_on = hint_witness("ec_on")
+    assert ec_on * ec_on == ec_on
+    ec_merge = hint_witness("ec_merge")
+    assert ec_merge * ec_merge == ec_merge
+    assert ec_on * ec_merge == 0
+    ec_facts = hint_witness("ec_facts")
+    assert ec_facts * ec_facts == ec_facts
+    ec_disch = hint_witness("ec_discharge")
+    assert ec_disch * ec_disch == ec_disch
+    assert (ec_on + ec_merge) * ec_facts == 0
+    assert (ec_on + ec_merge + ec_facts) * ec_disch == 0
+    ec_sseg = hint_witness("ec_sseg")
+    assert ec_sseg * ec_sseg == ec_sseg
+    assert (ec_on + ec_merge + ec_facts + ec_disch) * ec_sseg == 0
+    # The window tables (TAB), filled where a node reads them: T_0, the SPX constants and T_1..T_3 in a merge, a facts
+    # list and a successor evidence segment. The flags are exclusive, so their sum is one or zero.
+    ec_tab = ec_merge + ec_facts + ec_sseg
+    if ec_tab == 1:
+        sx_tab_fill0(tabs)
+        sx_tab_fill123(tabs)
+    if ec_merge == 1:
+        ec_xm = hint_witness("ec_merges")
+        assert n_children_g != 1
+        assert log(ec_xm) < log(n_children_g)
+        ec_st = child_vaults * ec_xm ** VS_ALL * GEN ** EC_OFF
+        ec_mi = ec_xm * ec_xm
+        ef_carry(ec_st, child_pi[ec_mi], child_pi[ec_mi * GEN], own_econ)
+    else:
+        if ec_on == 1:
+            es_step(ec_out)
+            own_econ[GEN ** 0] = 2
+            own_econ[GEN ** 1] = ec_out[GEN ** 9]
+            own_econ[GEN ** 2] = ec_out[GEN ** 20]
+            own_econ[GEN ** 3] = ec_out[GEN ** 21]
+            for i in unroll(0, 8):
+                own_econ[GEN ** (4 + i)] = ec_out[GEN ** i]
+            own_econ[GEN ** 16] = ec_out[GEN ** 14]
+            own_econ[GEN ** 17] = ec_out[GEN ** 15]
+            own_econ[GEN ** 18] = ec_out[GEN ** 16]
+            own_econ[GEN ** 19] = ec_out[GEN ** 17]
+            own_econ[GEN ** 22] = ec_out[GEN ** 18]
+            own_econ[GEN ** 23] = ec_out[GEN ** 19]
+            own_econ[GEN ** 24] = ec_out[GEN ** 12]
+            own_econ[GEN ** 25] = ec_out[GEN ** 13]
+            for i in unroll(28, 32):
+                own_econ[GEN ** i] = 0
+            own_econ[GEN ** 32] = ec_out[GEN ** 10]
+            own_econ[GEN ** 33] = ec_out[GEN ** 11]
+            own_econ[GEN ** 36] = 0
+            own_econ[GEN ** 37] = 0
+            ec_act = ec_out[GEN ** 24]
+            if ec_act == 1:
+                own_econ[GEN ** 12] = 0
+                own_econ[GEN ** 13] = 0
+                own_econ[GEN ** 14] = ec_out[GEN ** 22]
+                own_econ[GEN ** 15] = ec_out[GEN ** 23]
+                own_econ[GEN ** 20] = 0
+                own_econ[GEN ** 21] = 0
+                own_econ[GEN ** 26] = ec_out[GEN ** 22]
+                own_econ[GEN ** 27] = ec_out[GEN ** 23]
+                own_econ[GEN ** 34] = HX_EMPTY[2 * HX_DEPTH]
+                own_econ[GEN ** 35] = HX_EMPTY[2 * HX_DEPTH + 1]
+            else:
+                ec_xc = hint_witness("ec_extends")
+                assert n_children_g != 1
+                assert log(ec_xc) < log(n_children_g)
+                ec_prev = child_vaults * ec_xc ** VS_ALL * GEN ** EC_OFF
+                assert ec_prev[GEN ** 0] == 3
+                assert ec_prev[GEN ** 1] == ec_out[GEN ** 8]
+                for i in unroll(2, 8):
+                    assert ec_prev[GEN ** i] == own_econ[GEN ** i]
+                assert ec_prev[GEN ** 10] == ec_out[GEN ** 4]
+                assert ec_prev[GEN ** 11] == ec_out[GEN ** 5]
+                assert ec_prev[GEN ** 32] == 0
+                assert ec_prev[GEN ** 33] == 0
+                own_econ[GEN ** 12] = ec_prev[GEN ** 30]
+                own_econ[GEN ** 13] = ec_prev[GEN ** 31]
+                own_econ[GEN ** 14] = ec_prev[GEN ** 28]
+                own_econ[GEN ** 15] = ec_prev[GEN ** 29]
+                own_econ[GEN ** 20] = ec_prev[GEN ** 24]
+                own_econ[GEN ** 21] = ec_prev[GEN ** 25]
+                ec_pi = ec_xc * ec_xc
+                own_econ[GEN ** 26] = child_pi[ec_pi]
+                own_econ[GEN ** 27] = child_pi[ec_pi * GEN]
+                own_econ[GEN ** 34] = ec_prev[GEN ** 34]
+                own_econ[GEN ** 35] = ec_prev[GEN ** 35]
+        else:
+            if ec_facts == 1:
+                fx_facts(child_vaults, n_children_g, own_econ, VS_ALL, EC_OFF)
+            else:
+                if ec_disch == 1:
+                    fx_discharge(child_vaults, n_children_g, own_econ, VS_ALL, EC_OFF)
+                else:
+                    if ec_sseg == 1:
+                        # A segment of successor evidence (guests/succ_seg.py): the evidence's first,
+                        # with no child, or one that extends the child that is the run of the segments
+                        # before it: a successor run (mark 7), not ended, whose end
+                        # digest is the digest of the state this segment starts from. The run it states
+                        # starts where the child's does. Every value taken from the child is a cell of
+                        # the statement this node verified it against.
+                        sg_f, sg_l, sg_i0, sg_i1, sg_o0, sg_o1 = ss_segment()
+                        own_econ[GEN ** 0] = 7
+                        own_econ[GEN ** 1] = 0
+                        if sg_f == 1:
+                            own_econ[GEN ** 2] = sg_i0
+                            own_econ[GEN ** 3] = sg_i1
+                            own_econ[GEN ** 6] = 1
+                        else:
+                            sg_x = hint_witness("sg_extends")
+                            assert n_children_g != 1
+                            assert log(sg_x) < log(n_children_g)
+                            sg_c = child_vaults * sg_x ** VS_ALL * GEN ** EC_OFF
+                            assert sg_c[GEN ** 0] == 7
+                            assert sg_c[GEN ** 7] == 0
+                            assert sg_c[GEN ** 4] == sg_i0
+                            assert sg_c[GEN ** 5] == sg_i1
+                            own_econ[GEN ** 2] = sg_c[GEN ** 2]
+                            own_econ[GEN ** 3] = sg_c[GEN ** 3]
+                            own_econ[GEN ** 6] = sg_c[GEN ** 6]
+                        own_econ[GEN ** 4] = sg_o0
+                        own_econ[GEN ** 5] = sg_o1
+                        own_econ[GEN ** 7] = sg_l
+                        for i in unroll(8, EC_CELLS):
+                            own_econ[GEN ** i] = 0
+                    else:
+                        for i in unroll(0, EC_CELLS):
+                            own_econ[GEN ** i] = 0
+"#;
+
+fn first_source() -> String {
+    {
+        let vs = vault_step::program::SOURCE;
+        let defs_at = vs
+            .find("\n# ======================================================================== tables")
+            .expect("tables");
+        let main_at = vs
+            .find("\n# ================================================================== main")
+            .expect("main");
+        let shared = ["from snark_lib", "Y_TOWER =", "B3_IV0 =", "B3_IV1 ="];
+        let consts: String = vs[..defs_at]
+            .lines()
+            .filter(|l| !shared.iter().any(|s| l.starts_with(s)))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let anchor = "B3_IV1 = B3_IV1_PLACEHOLDER\n";
+        let at = NODE_SOURCE.find(anchor).expect("the node's IV") + anchor.len();
+        let main = NODE_SOURCE.find("\ndef main():").expect("the node's main");
+        format!(
+            "{}{consts}{}{}\n{}",
+            &NODE_SOURCE[..at],
+            &NODE_SOURCE[at..main],
+            &vs[defs_at..main_at],
+            &NODE_SOURCE[main..]
+        )
+    }
+}
+
+/// The aggregation bytecode, compiled to a fixed point on its own size: the one fixed program every node proves, and
+/// whose stacked bytecode every node's bytecode claims are about.
+///
+/// The recursion placeholders are a function of the inner bytecode's log size,
+/// and here the inner bytecode is this one, so the size has to agree with
+/// itself. The guess converges in one or two rounds because the map's only
+/// size-dependent part is a handful of unrolled sumcheck rounds.
+pub fn unified_guest() -> &'static Program {
+    guest_of(GuestVersion::V1)
+}
+
+/// The program of `version`, compiled as [`unified_guest`] is: each is its own fixed point, and a proof of one
+/// verifies no proof of the other.
+pub fn guest_of(version: GuestVersion) -> &'static Program {
+    static FIRST: OnceLock<Program> = OnceLock::new();
+    static SECOND: OnceLock<Program> = OnceLock::new();
+    let guest = match version {
+        GuestVersion::V1 => &FIRST,
+        GuestVersion::V2 => &SECOND,
+    };
+    guest.get_or_init(|| {
+        // A guess at the guest's own size: right, it compiles once; wrong, one more round.
+        let mut guess = 20;
+        for _ in 0..8 {
+            let guest = compile_guest(version, guess);
+            let actual = guest.prog.len().trailing_zeros() as usize;
+            if actual == guess {
+                return Program::from(guest);
+            }
+            guess = actual;
+        }
+        panic!("the aggregation bytecode's self-referential compile did not converge");
+    })
+}
+
+/// The guest's Fiat-Shamir IV as the two words a statement carries it in.
+pub(super) fn fs_seed(version: GuestVersion) -> [F128; 2] {
+    hash_to_scalars(&guest_of(version).bytecode().fiat_shamir_iv())
+}
+
+pub(super) fn compile_guest(version: GuestVersion, kbc: usize) -> CompiledProgram {
+    let replacements = placeholder_map(version, kbc);
+    // `DBG_PLACEHOLDERS=path`: dump the baked guest constants, to read alongside
+    // a `DBG_PROF_DUMP` profile (the guest's shape is entirely in these).
+    if let Ok(path) = std::env::var("DBG_PLACEHOLDERS") {
+        let dump: String = replacements.iter().map(|(k, v)| format!("{k} = {v}\n")).collect();
+        std::fs::write(&path, dump).expect("write DBG_PLACEHOLDERS");
+    }
+    let ast = parse_with_replacements(guest_source(version), &replacements)
+        .expect("the repository aggregation guest must parse");
+    // The second program's patches take code out of `main` (`second_source`); the functions only it called go too.
+    // The first program is compiled as it always was.
+    let guest = match version {
+        GuestVersion::V1 => compile(&ast),
+        GuestVersion::V2 => compile(&ast.without_unreachable()),
+    };
+    // `DBG_DISASM=path`: dump the guest's disassembly, to read alongside a
+    // `DBG_PROF_DUMP` per-pc profile. Function boundaries lead the dump, so the
+    // pc a failed guest check reports can be resolved to a source function
+    // without re-deriving the layout by hand.
+    if let Ok(path) = std::env::var("DBG_DISASM") {
+        let mut ranges: Vec<_> = guest.fn_ranges.iter().collect();
+        ranges.sort_by_key(|(_, entry, _)| *entry);
+        let mut dump = String::new();
+        for (name, entry, len) in ranges {
+            dump += &format!("# fn {entry:>7}..{:<7} {name}\n", entry + len);
+        }
+        dump += &zkdsl_compiler::disassemble(&guest.prog);
+        std::fs::write(&path, dump).expect("write DBG_DISASM");
+    }
+    guest
+}
