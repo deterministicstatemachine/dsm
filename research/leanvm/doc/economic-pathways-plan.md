@@ -150,22 +150,25 @@ the new head (`walked_step` / `step_after`, 2217-2359).
 - at q' = q, the same claim and root;
 - at q' = q + 1, the new head's `claim_prev` and `root_prev` equal the kept claim and root.
 
-For q' > q + 1, the new head's statement as it stands names only its parent. The receiver can confirm the kept
-state lies on the history the new proof carries only if the statement commits to that history. I propose a
-history root in the carry statement:
-- a Merkle mountain range over (position, claim id), appended by each step in-guest;
-- about 2 log₂ q hashes a step;
-- the receiver checks the kept (q, a_q) against the new head's root natively, with log₂ q' hashes.
+For q' > q + 1 the receiver relies on the recursive proof, which stands for the history between q and q'. The
+owner, 2026-12-14, asked whether every proof should carry a running record of every earlier position and claim:
+"No. That would reintroduce unbounded historical growth, which we explicitly designed the recursive proof
+architecture to eliminate." So no statement field is added for this, and the proof stays the same size whatever
+the history's length.
 
-That is a new statement field in the research guest. It is not a Core change. It is the one design decision here
-that is not already in the approved plan, so I will put it to the owner before building it.
+The gap closes inside the recursion. The new head's carry proves every step from the register's first position to
+q', each from its own parent, and each step's finality was proven once, when its carry was made, and is inherited
+after that (2026-12-10). A position has one final successor. The state at q on the new head's history is therefore
+the final state at q, which is the state the receiver kept when it accepted the carry at q. So for q' > q + 1 the
+receiver checks the same network, genesis and device and that q' > q, and accepts the new head through
+`accept_head`. It walks nothing and keeps nothing beyond the kept head statement.
 
 ## Order and measurement
 
 1. Credits (the credit vector, `es_credit`, its owed facts, refusals, A16), then the EK-chain proof.
 2. Offline (vectors, `es_boundary`, `es_settle`, refusals, A16).
 3. Restore.
-4. Head comparison: the kept-state checks, and the history root if the owner approves it.
+4. Head comparison: the kept-state checks above; across a gap, the recursion alone (no history field).
 
 For every proof: the A16 at 4 s and 10⁹ bytes (peak RSS), as measured in §9, and positions 2 and 489 where the
 pathway has a history. Each pathway gets its own section in `economic-a46-equivalence.md` and its own commits. A
