@@ -8,7 +8,7 @@ use verifier::VerifierError;
 use verifier::keccak::{LANE_BITS, LOCAL_BITS, PRODUCT_BITS};
 
 use crate::batch_bench::{batch_transcript, open_commitment, output_claim};
-use crate::witness::{BLOCK, Shape, Witness, run_block};
+use crate::witness::{Shape, Witness};
 
 const LABEL: &[u8] = b"keccak-gkr-test";
 
@@ -133,15 +133,9 @@ fn proof_verifies_against_the_commitment() {
 
 /// The witness of every block run, the padding ones included.
 fn dense(shape: Shape, inputs: &[[u64; STATE_LANES]]) -> Witness {
-    let blocks = (0..shape.n_blocks())
-        .map(|g| {
-            let inputs = &inputs[(g * BLOCK).min(inputs.len())..((g + 1) * BLOCK).min(inputs.len())];
-            run_block(shape.depth(), inputs, true).1
-        })
-        .collect();
     Witness {
         shape,
-        blocks,
+        inputs: inputs.to_vec(),
         written: shape.n_blocks(),
     }
 }

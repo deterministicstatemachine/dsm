@@ -15,14 +15,14 @@ use verifier::keccak::{BITS, LOCAL_BITS, PRODUCT_BITS, along};
 
 use crate::protocol::{Claim, instance_weights, next_weights};
 use crate::table::{Summand, Tables};
-use crate::witness::Witness;
+use crate::witness::Window;
 use crate::{product, skip, table};
 
 /// Prove one layer: a claim on the states `step` layers below the outputs becomes one on the states a layer further
 /// down. `tables` is the table step 3 folds, allocated once for every layer.
 pub(crate) fn prove_layer(
     ps: &mut ProverState,
-    witness: &Witness,
+    witness: &Window,
     step: usize,
     claim: &Claim,
     tables: &mut Tables,
@@ -71,16 +71,16 @@ pub(crate) fn prove_layer(
 /// The states a layer's passes walk: a task per segment and block held by the witness, the blocks after the
 /// written ones all standing for the padding block, which is walked once.
 pub(crate) struct Layer<'a> {
-    witness: &'a Witness,
+    window: &'a Window<'a>,
     /// Per segment, the round whose `chi` its claim is on.
     rounds: Vec<usize>,
 }
 
 impl<'a> Layer<'a> {
-    fn new(witness: &'a Witness, step: usize) -> Self {
-        let shape = witness.shape;
+    fn new(window: &'a Window<'a>, step: usize) -> Self {
+        let shape = window.witness.shape;
         let rounds = (0..shape.segments()).map(|m| shape.round(m, step)).collect();
-        Self { witness, rounds }
+        Self { window, rounds }
     }
 
     pub fn segments(&self) -> usize {
@@ -88,26 +88,26 @@ impl<'a> Layer<'a> {
     }
 
     pub fn n_blocks(&self) -> usize {
-        self.witness.shape.n_blocks()
+        self.window.witness.shape.n_blocks()
     }
 
     /// The blocks holding inputs: every later one is the padding block.
     pub fn written(&self) -> usize {
-        self.witness.written
+        self.window.witness.written
     }
 
     pub fn n_tasks(&self) -> usize {
-        self.segments() * self.witness.held()
+        self.segments() * self.window.witness.held()
     }
 
     /// Block `g` of segment `segment`'s state, sliced: the padding block for every `g` past the written ones.
     pub fn state(&self, segment: usize, g: usize) -> &'a [u64] {
-        self.witness.layer(self.rounds[segment], g)
+        self.window.layer(self.rounds[segment], g)
     }
 
     /// Task `held * segment + g`'s block.
     pub fn task(&self, task: usize) -> &'a [u64] {
-        let held = self.witness.held();
+        let held = self.window.witness.held();
         self.state(task / held, task % held)
     }
 
