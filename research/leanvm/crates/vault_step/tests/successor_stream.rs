@@ -150,8 +150,8 @@ fn facts_today(c: &Case) -> [Option<D32>; 3] {
 
 /// On every existing vector the stream read agrees with today's readers: where one of them reads the evidence, the
 /// stream reads the same values; where one of them produces a fact, the stream's is the same fact; and the stream
-/// reads every evidence of the vectors (all of which Core accepted) but the token creation's, which it has no
-/// reference for.
+/// reads every evidence of the vectors (all of which Core accepted), the token creation's as a creation (its own
+/// fact, `create_successor_fact`, and none of the other three).
 #[test]
 fn the_stream_read_agrees_with_todays_readers_on_every_vector() {
     let cases = cases();
@@ -161,15 +161,13 @@ fn the_stream_read_agrees_with_todays_readers_on_every_vector() {
     for c in &cases {
         let new = read(c.evidence);
         if c.name.contains("shape_1_9_token.bin create_successor") {
-            // `Operation::CreateToken`: Core accepts it, and neither today's readers nor the stream read it.
-            assert_eq!(
-                new.as_ref().map_err(|e| e.0),
-                Err("an operation other than a transfer, a burn or a faucet claim has no reference here"),
-                "{}",
-                c.name
-            );
+            // `Operation::CreateToken`: Core accepts it; today's readers do not read it and the stream reads it as a
+            // creation, with no debit's, credit's or faucet claim's fact, only the creation's.
+            let summary = new.as_ref().unwrap_or_else(|e| panic!("{}: the stream refuses a creation: {}", c.name, e.0));
+            assert!(matches!(summary.operation, Operation::CreateToken { .. }), "{}", c.name);
             assert_eq!(facts_today(c), [None; 3]);
             assert_eq!(facts_new(c), [None; 3]);
+            assert!(stream::create_successor_fact(c.evidence, &c.genesis, &c.device, &c.key).is_some(), "{}", c.name);
             continue;
         }
         let new = match new {

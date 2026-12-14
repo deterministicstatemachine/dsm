@@ -13,7 +13,8 @@
 
 use crate::bundle_stream::cv_bytes;
 use crate::econ::{
-    OP_BURN, OP_FAUCET_CLAIM, OP_TRANSFER, TAG_CHAIN_TIP, TAG_OPERATION_DIGEST, TAG_POLICY, TAG_SUCCESSOR_EVIDENCE,
+    OP_BURN, OP_CREATE_TOKEN, OP_FAUCET_CLAIM, OP_TRANSFER, TAG_CHAIN_TIP, TAG_OPERATION_DIGEST, TAG_POLICY,
+    TAG_SUCCESSOR_EVIDENCE,
 };
 use crate::program::{cell, cells, gp, literal};
 use crate::reference::{D32, h};
@@ -166,7 +167,14 @@ pub mod arm {
     pub const POLICY_DECIMALS: u64 = 31;
     pub const POLICY_ICON: u64 = 32;
     pub const POLICY_ALLOW: u64 = 33;
-    pub const COUNT: u64 = 34;
+    /// Research build: a creation's tag, its fee and name's length, its symbol's length, its decimals and metadata
+    /// flag; an anchored policy's allowlist id that is its creator's device.
+    pub const CREATE: u64 = 34;
+    pub const FEE: u64 = 35;
+    pub const SYMBOL_LEN: u64 = 36;
+    pub const DEC_META: u64 = 37;
+    pub const HIT: u64 = 38;
+    pub const COUNT: u64 = 39;
 
     /// Whether the arm takes a piece of a run (its hint is the piece's bytes).
     pub fn is_piece(a: u64) -> bool {
@@ -204,6 +212,9 @@ fn at_code(at: At) -> u8 {
         At::PolDec => 21,
         At::PolIcon => 22,
         At::PolAllow => 23,
+        At::Fee => 24,
+        At::SymbolLen => 25,
+        At::DecMeta => 26,
     }
 }
 
@@ -229,6 +240,11 @@ const AT_P_ALIAS: u8 = 20;
 const AT_P_DEC: u8 = 21;
 const AT_P_ICON: u8 = 22;
 const AT_P_ALLOW: u8 = 23;
+const AT_FEE: u8 = 24;
+const AT_SYMBOL_LEN: u8 = 25;
+const AT_DEC_META: u8 = 26;
+/// Research build: an anchored policy read to its end (`guests/succ_seg.py`, SA_PDONE).
+const AT_P_DONE: u8 = 27;
 
 const RUN_NONE: u8 = 0;
 const RUN_OP_SIG: u8 = 2;
@@ -242,6 +258,13 @@ const RUN_ALIAS: u8 = 9;
 const RUN_DESCRIPTION: u8 = 10;
 const RUN_ICON: u8 = 11;
 const RUN_IDS: u8 = 12;
+const RUN_NAME: u8 = 13;
+const RUN_SYMBOL: u8 = 14;
+const RUN_META: u8 = 15;
+
+/// Research build: the operation kind an anchored policy's read holds (`guests/succ_seg.py`, SS_KPOLICY): no
+/// operation's tag.
+pub const KIND_POLICY: u8 = 255;
 
 fn run_code(run: Run) -> u8 {
     match run {
@@ -258,12 +281,15 @@ fn run_code(run: Run) -> u8 {
         Run::Description => RUN_DESCRIPTION,
         Run::Icon => RUN_ICON,
         Run::Ids => RUN_IDS,
+        Run::Name => RUN_NAME,
+        Run::Symbol => RUN_SYMBOL,
+        Run::Meta => RUN_META,
     }
 }
 
 /// A run's bytes are the operation's.
 fn run_in_op(k: u8) -> bool {
-    k == RUN_OP_SIG || (RUN_TOKEN_ID..=RUN_IDS).contains(&k)
+    k == RUN_OP_SIG || (RUN_TOKEN_ID..=RUN_META).contains(&k)
 }
 
 /// A run's bytes are the carried policy's.
@@ -273,7 +299,7 @@ fn run_in_policy(k: u8) -> bool {
 
 /// A run the parse reads byte by byte: a text, or a signer key.
 pub fn run_bytewise(k: u8) -> bool {
-    k == RUN_MESSAGE || (RUN_KEY..=RUN_ICON).contains(&k)
+    k == RUN_MESSAGE || (RUN_KEY..=RUN_ICON).contains(&k) || (RUN_NAME..=RUN_META).contains(&k)
 }
 
 /// The state between two steps as the program holds it: the reference's [`State`], less what only the reference's
@@ -380,10 +406,38 @@ impl Image {
     fn taking(&self) -> [bool; 3] {
         let run = self.at == AT_RUN;
         let in_op = (AT_OP_TAG..=AT_GENERATION).contains(&self.at)
-            || (AT_TOKEN_ID_LEN..=AT_P_ALLOW).contains(&self.at)
+            || (AT_TOKEN_ID_LEN..=AT_DEC_META).contains(&self.at)
             || (run && run_in_op(self.run_kind));
         let in_policy = (AT_P_HEAD..=AT_P_ALLOW).contains(&self.at) || (run && run_in_policy(self.run_kind));
+        if self.policy_mode() {
+            // An anchored policy's bytes are taken by the policy's digest alone.
+            return [false, false, in_policy];
+        }
         [(4..=6).contains(&self.last), in_op, in_policy]
+    }
+
+    /// Research build: the read of an anchored policy (`guests/succ_seg.py`, ss_pstart), not of successor evidence.
+    pub fn policy_mode(&self) -> bool {
+        self.kind == KIND_POLICY
+    }
+
+    /// Research build: before the first byte of an anchored policy of `len` bytes that must re-hash to `commit`
+    /// (`guests/succ_seg.py`, ss_pstart): its head next, the policy's digest begun, nothing else taking its bytes.
+    pub fn policy_start(commit: &D32, len: u64) -> Self {
+        let mut s = Self::start();
+        s.at = AT_P_HEAD;
+        s.op_end = len;
+        s.kind = KIND_POLICY;
+        s.policy_commit = *commit;
+        s.parse = crate::successor_stream::Parse { end: len, ..Default::default() };
+        s.policy = Hash::tagged(TAG_POLICY);
+        s
+    }
+
+    /// Research build: whether an anchored policy's allowlist has given its creator's device (`ss_hit`), as the
+    /// program holds it: the reserve id's first cell 1.
+    fn found(&self) -> bool {
+        self.reserve_id[0] == 1
     }
 
     /// The state's cells (`guests/succ_seg.py`, SQ_*), a stream's pointer as zero.
@@ -451,8 +505,10 @@ impl Image {
     /// inside the carried policy; the position after them.
     fn op_take(&mut self, e: &[u8], n: u64, policy: bool) -> Vec<u8> {
         let b = span(e, self.p, n);
-        self.tip.absorb(&b);
-        self.od.absorb(&b);
+        if !self.policy_mode() {
+            self.tip.absorb(&b);
+            self.od.absorb(&b);
+        }
         if policy {
             self.policy.absorb(&b);
         }
@@ -475,7 +531,12 @@ impl Image {
         use crate::successor_stream::{challenge, fingerprint};
         self.at = match self.run_kind {
             RUN_OP_SIG => AT_OP_END,
-            RUN_TOKEN_ID => AT_POLICY_COMMIT,
+            RUN_TOKEN_ID => {
+                if self.kind == OP_CREATE_TOKEN { AT_AMOUNT } else { AT_POLICY_COMMIT }
+            }
+            RUN_NAME => AT_SYMBOL_LEN,
+            RUN_SYMBOL => AT_DEC_META,
+            RUN_META => AT_SIG_LEN,
             RUN_MESSAGE => {
                 self.operation_digest = self.od.finalize();
                 AT_EVIDENCE
@@ -492,7 +553,13 @@ impl Image {
             RUN_DESCRIPTION => AT_P_ICON,
             RUN_ICON => AT_P_ALLOW,
             RUN_IDS => {
-                if self.kind == OP_BURN { AT_MSG_LEN } else { AT_SIG_LEN }
+                if self.policy_mode() {
+                    AT_P_DONE
+                } else if self.kind == OP_BURN {
+                    AT_MSG_LEN
+                } else {
+                    AT_SIG_LEN
+                }
             }
             _ => AT_EVIDENCE,
         };
@@ -516,7 +583,7 @@ impl Image {
     pub fn step(&mut self, e: &[u8], until: Option<u64>) -> Option<Step> {
         let end = e.len() as u64;
         let from = self.p;
-        if from >= end {
+        if from >= end || self.at == AT_P_DONE {
             return None;
         }
         let burn = self.kind == OP_BURN;
@@ -596,6 +663,11 @@ impl Image {
                         self.at = AT_AMOUNT;
                         arm::BURN
                     }
+                    OP_CREATE_TOKEN => {
+                        self.kind = OP_CREATE_TOKEN;
+                        self.at = AT_TOKEN_ID_LEN;
+                        arm::CREATE
+                    }
                     _ => {
                         self.kind = OP_TRANSFER;
                         self.at = AT_TO_DEVICE;
@@ -617,7 +689,14 @@ impl Image {
                     }
                     AT_POLICY_COMMIT => {
                         self.policy_commit = v;
-                        (arm::POLICY_COMMIT, if burn { AT_POLICY_LEN } else { AT_TERMS })
+                        let next = if burn {
+                            AT_POLICY_LEN
+                        } else if self.kind == OP_CREATE_TOKEN {
+                            AT_FEE
+                        } else {
+                            AT_TERMS
+                        };
+                        (arm::POLICY_COMMIT, next)
                     }
                     AT_TERMS => (arm::TERMS, AT_POLICY_LEN),
                     _ => {
@@ -694,6 +773,11 @@ impl Image {
             }
             AT_P_RULE => {
                 let b = self.op_take(e, 66, true);
+                if self.policy_mode() {
+                    // The creator, the anchored policy's fact names.
+                    self.to_genesis = d32(&b[..32]);
+                    self.to_device = d32(&b[32..64]);
+                }
                 self.parse.keys_left = b[65];
                 self.at = AT_P_KEY;
                 arm::POLICY_RULE
@@ -718,6 +802,10 @@ impl Image {
             }
             AT_P_DEC => {
                 let b = self.op_take(e, 19, true);
+                if self.policy_mode() {
+                    // The genesis supply's low eight bytes (its high eight zero in a policy the program reads).
+                    self.amount = u64::from_be_bytes(b[9..17].try_into().expect("eight bytes"));
+                }
                 self.text(RUN_DESCRIPTION, u64::from(b[17]) << 8 | u64::from(b[18]));
                 arm::POLICY_DECIMALS
             }
@@ -732,6 +820,38 @@ impl Image {
                 self.begin(RUN_IDS, 32 * count);
                 arm::POLICY_ALLOW
             }
+            AT_FEE => {
+                let b = self.op_take(e, 12, false);
+                self.text(RUN_NAME, u64::from(b[8]) | u64::from(b[9]) << 8 | u64::from(b[10]) << 16);
+                arm::FEE
+            }
+            AT_SYMBOL_LEN => {
+                let b = self.op_take(e, 4, false);
+                self.text(RUN_SYMBOL, u64::from(b[0]) | u64::from(b[1]) << 8 | u64::from(b[2]) << 16);
+                arm::SYMBOL_LEN
+            }
+            AT_DEC_META => {
+                if byte(e, from + 1) == 1 {
+                    let b = self.op_take(e, 6, false);
+                    self.text(RUN_META, u64::from(b[2]) | u64::from(b[3]) << 8 | u64::from(b[4]) << 16);
+                } else {
+                    self.op_take(e, 2, false);
+                    self.parse.dfa = crate::successor_stream::utf8::U0;
+                    self.parse.chars = 0;
+                    self.at = AT_SIG_LEN;
+                }
+                arm::DEC_META
+            }
+            AT_RUN if self.policy_mode() && self.run_kind == RUN_IDS && !self.found() && self.at_creator(e) => {
+                // The creator's device in the allowlist (`ss_hit`): one id, the run going on as a piece's.
+                self.p = from + 32;
+                self.run -= 32;
+                self.reserve_id[0] = 1;
+                if self.run == 0 {
+                    self.end_run();
+                }
+                arm::HIT
+            }
             _ => {
                 let k = self.run_kind;
                 take = self.run.min(end - from);
@@ -741,10 +861,18 @@ impl Image {
                 if let Some(u) = until {
                     take = take.min(u - from);
                 }
+                if self.policy_mode() && k == RUN_IDS && !self.found() {
+                    // An anchored policy's ids up to its creator's device, which `ss_hit` reads.
+                    if let Some(at) = self.creator_at(e) {
+                        take = take.min(at - from);
+                    }
+                }
                 let b = span(e, from, take);
-                self.tip.absorb(&b);
-                if run_in_op(k) {
-                    self.od.absorb(&b);
+                if !self.policy_mode() {
+                    self.tip.absorb(&b);
+                    if run_in_op(k) {
+                        self.od.absorb(&b);
+                    }
                 }
                 if run_in_policy(k) {
                     self.policy.absorb(&b);
@@ -774,8 +902,23 @@ impl Image {
                 }
             }
         };
-        self.addr.absorb(&span(e, from, self.p - from));
+        if !self.policy_mode() {
+            self.addr.absorb(&span(e, from, self.p - from));
+        }
         Some(Step { arm, take })
+    }
+
+    /// Research build: in an anchored policy's allowlist, where the first id equal to its creator's device begins
+    /// from the position on (an id begins where the bytes left in the run are a multiple of 32).
+    fn creator_at(&self, e: &[u8]) -> Option<u64> {
+        let first = self.p + self.run % 32;
+        let end = self.p + self.run;
+        (first..end).step_by(32).find(|&at| span(e, at, 32) == self.to_device[..])
+    }
+
+    /// Research build: the position is where the creator's device begins in an anchored policy's allowlist.
+    fn at_creator(&self, e: &[u8]) -> bool {
+        self.run % 32 == 0 && self.run >= 32 && span(e, self.p, 32) == self.to_device[..]
     }
 }
 
@@ -857,7 +1000,20 @@ fn placeholders(slots: usize) -> Vec<(String, String)> {
     out.push(("SS_TT_PLACEHOLDER".to_string(), cell_list(&trans)));
     out.push(("SS_LEAD_PLACEHOLDER".to_string(), cell_list(&lead)));
     out.extend(pair("SS_RESERVE", &crate::econ::era_reserve_id(crate::facts::NETWORK)));
+    out.extend(pair("SS_KCREATE", &h(crate::facts::TAG_CREATE_SUCCESSOR, &[])));
+    out.extend(pair("SS_KPOL", &h(crate::facts::TAG_POLICY_FACT, &[])));
+    out.extend(pair("SS_PSTART", &policy_start_digest()));
     out
+}
+
+/// Research build: the tag of the constant an anchored policy's first segment starts from.
+pub const TAG_POLICY_START: &[u8] = b"DSM/economic-proof/successor-stream/policy-start/v1";
+
+/// Research build: the constant an anchored policy's read starts from, as its first segment states it: no state's
+/// digest (the commit the policy must re-hash to is the start state's, hinted, and checked where the policy ends),
+/// but a mark that the read began at the policy's first byte, which no successor evidence's read states.
+pub fn policy_start_digest() -> D32 {
+    h(TAG_POLICY_START, &[])
 }
 
 /// One segment of a plan: the state it starts from, its steps, and the state after them. A last segment's steps
@@ -880,7 +1036,17 @@ impl Plan {
     /// other at the end of the step it falls in; a cut the read does not reach before the device's signature field
     /// is dropped. The last segment is the plan's last.
     pub fn new(e: &[u8], cuts: &[u64]) -> Plan {
-        let mut s = Image::start();
+        Self::from_start(Image::start(), e, cuts)
+    }
+
+    /// Research build: the read of the anchored policy `e` that must re-hash to `commit`, cut at `cuts` as
+    /// [`Plan::new`] cuts.
+    pub fn policy(e: &[u8], commit: &D32, cuts: &[u64]) -> Plan {
+        Self::from_start(Image::policy_start(commit, e.len() as u64), e, cuts)
+    }
+
+    fn from_start(start: Image, e: &[u8], cuts: &[u64]) -> Plan {
+        let mut s = start;
         let mut segments = Vec::new();
         let mut ended = false;
         for &cut in cuts {
@@ -955,8 +1121,12 @@ const SIGNATURE_FIELD_BYTES: u64 = 4 + SIG_BYTES;
 pub const PARSE_WEIGHT: u64 = 40;
 
 /// What one byte of a signer key weighs, in bytes hashed: its share of a 16-byte chunk's realignment and Horner step
-/// (`ss_key`).
-pub const KEY_WEIGHT: u64 = 1;
+/// (`ss_key`). Measured on the key-heavy policy of `token_range.bin` (g2, 998,369 bytes of signer keys): at weight 1 a
+/// policy segment of 300,044 key bytes was 67,954,688 committed words, about 113 words a key byte against about 11 a
+/// byte hashed; at 10 a middle segment of 54,552 key bytes over its child was 18,353,152; at 16 the first segment of
+/// g3 (the transfer carrying that policy, each key byte also in four more digests, cut to the first budget) was
+/// 18,507,776. 24 holds every segment of g2, g3 and g4 under 2^24.
+pub const KEY_WEIGHT: u64 = 24;
 
 /// What one step weighs ([`Budget`]'s measure): the bytes the digests take, and of a text's or a key's piece its
 /// bytes' parse.
@@ -1003,7 +1173,7 @@ pub fn hashed(e: &[u8], plan: &Plan) -> Vec<u64> {
                 }
                 sum += weight(&before, &s, step);
             }
-            if k == last { sum + SIGNATURE_FIELD_BYTES } else { sum }
+            if k == last && !seg.from.policy_mode() { sum + SIGNATURE_FIELD_BYTES } else { sum }
         })
         .collect()
 }
@@ -1096,7 +1266,69 @@ pub fn planned_cuts(e: &[u8], budget: &Budget) -> Vec<u64> {
     cuts
 }
 
+/// Research build: THE PLANNER'S RULE for an anchored policy `e` that must re-hash to `commit` (the policy mode,
+/// whose bytes only the policy's digest takes and whose last segment checks no signature): segments filled from its
+/// first byte, each to `budget.middle` (the first and the last too: every segment is a node of its own, and a facts
+/// node takes the whole run), a step never split unless it is a run, cut at the exact byte where the budget is reached
+/// (a signer key's piece that does not end it at a 16-byte chunk). A policy within `budget.single` is one segment (no
+/// cut).
+pub fn planned_policy_cuts(e: &[u8], commit: &D32, budget: &Budget) -> Vec<u64> {
+    assert!(budget.first >= 1024 && budget.middle >= 1024, "a segment holds a step");
+    let mut steps: Vec<(u64, Step, u64)> = Vec::new();
+    let mut s = Image::policy_start(commit, e.len() as u64);
+    loop {
+        let before = s.clone();
+        match s.step(e, None) {
+            Some(step) => steps.push((before.p, step, weight(&before, &s, &step))),
+            None => break,
+        }
+    }
+    let total: u64 = steps.iter().map(|(_, _, w)| w).sum();
+    if total <= budget.single {
+        return Vec::new();
+    }
+    let mut cuts = Vec::new();
+    // Every segment, the first too, to the middle budget: a policy's segments are mostly its parse (texts, keys),
+    // whose cost per unit of weight is above BLAKE3's, on which the first budget was measured (a 197,923-byte policy
+    // of texts cut to the first budget was 20,941,824 words in its first segment).
+    let (mut room, mut filled) = (budget.middle, 0u64);
+    for (from, step, w) in steps {
+        if !arm::is_piece(step.arm) || step.take == 0 {
+            if w > room && filled != 0 {
+                cuts.push(from);
+                (room, filled) = (budget.middle, 0);
+            }
+            room = room.saturating_sub(w);
+            filled += w;
+            continue;
+        }
+        assert!(w % step.take == 0, "every byte of a run is hashed by the same digests");
+        let each = (w / step.take).max(1);
+        let (mut at, mut bytes) = (from, step.take);
+        while bytes != 0 {
+            if room < each && filled != 0 {
+                cuts.push(at);
+                (room, filled) = (budget.middle, 0);
+            }
+            let mut take = (room / each).max(1).min(bytes);
+            if step.arm == arm::KEY && take < bytes {
+                take = ((take / 16).max(1) * 16).min(bytes);
+            }
+            at += take;
+            bytes -= take;
+            room = room.saturating_sub(take * each);
+            filled += take * each;
+        }
+    }
+    cuts
+}
+
 impl Plan {
+    /// Research build: the planner's plan of the anchored policy `e` ([`planned_policy_cuts`] under [`BUDGET`]).
+    pub fn planned_policy(e: &[u8], commit: &D32) -> Plan {
+        Plan::policy(e, commit, &planned_policy_cuts(e, commit, &BUDGET))
+    }
+
     /// The planner's plan of `e` ([`planned_cuts`] under [`BUDGET`]).
     pub fn planned(e: &[u8]) -> Plan {
         Plan::new(e, &planned_cuts(e, &BUDGET))
@@ -1121,9 +1353,23 @@ pub struct Signer<'a> {
 /// The address is of the evidence up to the end of its device's signature, 49,856 bytes after the field's key and
 /// length where the steps end (zero bytes where the evidence is shorter), as the program reads it.
 pub fn stated_fact(e: &[u8], to: &Image, signer: &Signer) -> D32 {
+    if to.policy_mode() {
+        // Research build: an anchored policy's fact names no address and no signer.
+        return crate::facts::anchored_policy(&to.policy_commit, &to.to_genesis, &to.to_device, to.amount);
+    }
     let read = span(e, 0, to.p + 4 + SIG_BYTES);
     let addr = h(TAG_SUCCESSOR_EVIDENCE, &[&read]);
-    if to.kind == OP_FAUCET_CLAIM {
+    if to.kind == OP_CREATE_TOKEN {
+        crate::facts::create_successor(
+            &addr,
+            &to.c_dsm_plus,
+            &to.operation_digest,
+            signer.key,
+            signer.signed,
+            &to.policy_commit,
+            to.amount,
+        )
+    } else if to.kind == OP_FAUCET_CLAIM {
         crate::facts::faucet_successor(
             &addr,
             &to.c_dsm_plus,
@@ -1168,7 +1414,9 @@ impl Plan {
     /// for the first, a state's digest between two segments, and for the last the fact [`stated_fact`] gives.
     pub fn digests(&self, e: &[u8], k: usize, signer: &Signer) -> (D32, D32) {
         let seg = &self.segments[k];
-        let from = if k == 0 {
+        let from = if k == 0 && seg.from.policy_mode() {
+            policy_start_digest()
+        } else if k == 0 {
             start_digest(crate::successor_stream::SLOTS)
         } else {
             seg.from.digest()
@@ -1222,6 +1470,15 @@ pub fn segment_hints(e: &[u8], seg: &Segment, first: bool, last: bool, signer: &
     w.push("ss_c0", one(gp(c0)));
     w.push("ss_nch", one(gp(nch)));
     w.push("ss_steps", one(gp(seg.steps.len() as u64)));
+    if first {
+        // Research build: which read the first segment begins, and of an anchored policy what it must re-hash to
+        // and where it ends.
+        w.push("ss_pmode", one(bit(seg.from.policy_mode())));
+        if seg.from.policy_mode() {
+            w.push("ss_pcommit", cells(&seg.from.policy_commit).to_vec());
+            w.push("ss_pend", one(gp(M_OFF + seg.from.parse.end)));
+        }
+    }
     for sixteen in src.chunks(16) {
         w.push("ss_src", sixteen.to_vec());
     }
@@ -1239,7 +1496,7 @@ pub fn segment_hints(e: &[u8], seg: &Segment, first: bool, last: bool, signer: &
             w.push("ss_take", one(gp(step.take)));
         }
     }
-    if last {
+    if last && !seg.from.policy_mode() {
         let mut signer_cells = byte_cells(signer.key);
         signer_cells.extend(cells(signer.signed));
         w.push("ss_signer", signer_cells);

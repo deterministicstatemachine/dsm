@@ -67,6 +67,15 @@ pub const MAX_KEY_OR_SIG_BYTES: usize = 65_535;
 pub const OP_TRANSFER: u8 = 39;
 /// `Operation::Burn`'s tag (`types/operations.rs`).
 pub const OP_BURN: u8 = 5;
+/// `Operation::CreateToken`'s tag (`types/operations.rs`).
+pub const OP_CREATE_TOKEN: u8 = 20;
+/// `core::token::TOKEN_CREATION_FEE_ERA`: the ERA a creation pays (`write_set.rs` CreateToken arm).
+pub const TOKEN_CREATION_FEE: u64 = 1_000;
+/// `EconomicTokenCreationState`'s envelope, and `CreditSource::GenesisRelease`'s.
+pub const CLASS_TOKEN_CREATION: u16 = 0x0060;
+pub const CLASS_GENESIS_RELEASE_SOURCE: u16 = 0x005F;
+/// `keys::token_creation_key`'s tag.
+pub const TAG_TOKEN_CREATION_KEY: &[u8] = b"DSM/economic-token-creation-key/v1";
 /// `core::token::era_policy::era_policy_bytes`: the native token's `TokenPolicyV3`. Its blob's flags byte is 3, burn
 /// and transferable, so `parse_token_policy` reads it as transferable.
 pub const ERA_POLICY: [u8; 40] = [
@@ -1616,4 +1625,290 @@ pub fn successor_pair(evidence: &[u8]) -> Checked<(D32, D32)> {
 /// The successor's `C_dsm+`, checked as [`successor_pair`] checks it.
 pub fn successor_commitment(evidence: &[u8]) -> Checked<D32> {
     successor_pair(evidence).map(|(_, c)| c)
+}
+
+// ── research build: token creation (types/operations.rs CreateToken; economic/write_set.rs, provenance.rs) ──────
+
+/// One of a creation's three mutations, by what it writes: the creator's ERA balance debited by the fee, the
+/// creation record inserted, the creator's balance of the new token credited with the supply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreateRole {
+    Fee = 0,
+    Record = 1,
+    Credit = 2,
+}
+
+/// A creation's transition witness (`decode_transition_witness`, as Core's verifier of a creation takes it: three
+/// mutations, two balances and one creation record, and one genesis-release source funding the credit).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreateWitness {
+    pub root_prev: D32,
+    pub root: D32,
+    pub operation_id: D32,
+    pub operation_digest: D32,
+    /// The token created: the record's commit, the credited balance's asset.
+    pub policy_commit: D32,
+    /// The creator's ERA balance before and after (zero when its leaf is removed).
+    pub fee_before: u64,
+    pub fee_after: u64,
+    /// The creator's balance of the token before (zero when absent) and after.
+    pub credit_before: u64,
+    pub credit_after: u64,
+    /// The roles in the witness's order (Core's key order).
+    pub order: [CreateRole; 3],
+    /// Each role's siblings, deepest first, by role.
+    pub siblings: [Vec<D32>; 3],
+    /// The source's credit mutation index: the credit's place in the order.
+    pub credit_index: u32,
+    pub addr: D32,
+}
+
+/// What one mutation's leaves are, as decoded: a balance's asset and amounts, or a creation record's commit.
+enum Leaves {
+    Balance { asset: D32, before: Option<u64>, after: Option<u64> },
+    /// Inserted from absent: a record before is refused as it is decoded.
+    Record { after: Option<D32> },
+}
+
+fn create_leaf(c: &mut Cursor<'_>) -> Checked<(u16, D32, u64)> {
+    let class = c.u16()?;
+    require(c.u16()? == 1, "the leaf's schema is unknown")?;
+    match class {
+        CLASS_BALANCE => {
+            let (asset, amount) = (c.digest()?, c.u64()?);
+            require(amount != 0, "ZeroBalanceLeafMustBeAbsent")?;
+            Ok((class, asset, amount))
+        }
+        CLASS_TOKEN_CREATION => Ok((class, c.digest()?, 0)),
+        _ => Err(Refused("a creation writes balances and its record only")),
+    }
+}
+
+/// `decode_transition_witness` and the shape `verify_operation_write_set` requires of a creation (write_set.rs, the
+/// CreateToken arm): three mutations, exactly one a creation record inserted from absent ("a token-creation record is
+/// insert-only"), two balances; one source, a genesis release, naming the credit's index.
+pub fn create_witness(bytes: &[u8]) -> Checked<CreateWitness> {
+    const WHAT: &str = "the witness does not decode";
+    let mut c = Cursor::new(bytes, WHAT);
+    c.envelope(CLASS_WITNESS, 2)?;
+    let (root_prev, root, operation_id, operation_digest) = (c.digest()?, c.digest()?, c.digest()?, c.digest()?);
+    require(c.u32()? == 3, "a creation is exactly three mutations")?;
+    let mut decoded = Vec::with_capacity(3);
+    for _ in 0..3 {
+        c.envelope(CLASS_MUTATION, 1)?;
+        let mut side = || -> Checked<Option<(u16, D32, u64)>> {
+            match c.u8()? {
+                0 => Ok(None),
+                1 => create_leaf(&mut c).map(Some),
+                _ => Err(Refused(WHAT)),
+            }
+        };
+        let (pre, post) = (side()?, side()?);
+        require(pre.is_some() || post.is_some(), "a mutation of nothing")?;
+        let leaves = match (pre, post) {
+            (Some((CLASS_TOKEN_CREATION, _, _)), _) => return Err(Refused("a token-creation record is insert-only")),
+            (None, Some((CLASS_TOKEN_CREATION, commit, _))) => Leaves::Record { after: Some(commit) },
+            (pre, post) => {
+                let asset = pre.or(post).expect("one side").1;
+                if let (Some(a), Some(b)) = (pre, post) {
+                    require(a.1 == b.1, "MutationClassMismatch")?;
+                }
+                require(post.is_none_or(|p| p.0 == CLASS_BALANCE), "MutationClassMismatch")?;
+                Leaves::Balance { asset, before: pre.map(|p| p.2), after: post.map(|p| p.2) }
+            }
+        };
+        let siblings = (0..HEIGHT).map(|_| c.digest()).collect::<Checked<Vec<D32>>>()?;
+        decoded.push((leaves, siblings));
+    }
+    require(c.u32()? == 1, "exactly one credit source")?;
+    c.envelope(CLASS_GENESIS_RELEASE_SOURCE, 1)?;
+    let credit_index = c.u32()?;
+    c.end()?;
+
+    let era = h(TAG_POLICY, &[&ERA_POLICY]);
+    let records = decoded.iter().filter(|(l, _)| matches!(l, Leaves::Record { .. })).count();
+    require(records == 1, "a creation inserts exactly one record")?;
+    let mut order = [CreateRole::Fee; 3];
+    let mut siblings: [Vec<D32>; 3] = Default::default();
+    let (mut fee, mut credit, mut record) = (None, None, None);
+    for (k, (leaves, path)) in decoded.into_iter().enumerate() {
+        let role = match leaves {
+            Leaves::Record { after } => {
+                record = after;
+                CreateRole::Record
+            }
+            Leaves::Balance { asset, before, after } if asset == era => {
+                require(fee.is_none(), "duplicate balance mutation for one asset")?;
+                fee = Some((before.unwrap_or(0), after.unwrap_or(0)));
+                CreateRole::Fee
+            }
+            Leaves::Balance { asset, before, after } => {
+                require(credit.is_none(), "duplicate balance mutation for one asset")?;
+                credit = Some((asset, before.unwrap_or(0), after.unwrap_or(0)));
+                CreateRole::Credit
+            }
+        };
+        order[k] = role;
+        siblings[role as usize] = path;
+    }
+    let (fee_before, fee_after) = fee.ok_or(Refused("a creation pays its fee in ERA"))?;
+    let (asset, credit_before, credit_after) = credit.ok_or(Refused("a creation credits its supply"))?;
+    let policy_commit = record.expect("one record");
+    require(policy_commit == asset, "the record and the credit name different tokens")?;
+    require(
+        order.get(credit_index as usize) == Some(&CreateRole::Credit),
+        "the genesis release does not fund the credit",
+    )?;
+    Ok(CreateWitness {
+        root_prev,
+        root,
+        operation_id,
+        operation_digest,
+        policy_commit,
+        fee_before,
+        fee_after,
+        credit_before,
+        credit_after,
+        order,
+        siblings,
+        credit_index,
+        addr: h(TAG_TRANSITION_WITNESS, &[bytes]),
+    })
+}
+
+/// `keys::token_creation_key`.
+pub fn token_creation_key(genesis: &D32, device: &D32, policy_commit: &D32) -> D32 {
+    h(TAG_TOKEN_CREATION_KEY, &[genesis, device, policy_commit])
+}
+
+/// A creation record's node: `econ_leaf` of its key and the leaf value of `0x0060 v1 ‖ commit`.
+pub fn record_leaf(key: &D32, policy_commit: &D32) -> D32 {
+    let mut state = Vec::with_capacity(36);
+    state.extend(CLASS_TOKEN_CREATION.to_be_bytes());
+    state.extend(1u16.to_be_bytes());
+    state.extend(policy_commit);
+    econ_leaf(key, &h(TAG_LEAF_STATE, &[&state]))
+}
+
+/// A creation step every check but the signatures and the anchored policy holds of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreateStep<'a> {
+    pub claim: Claim,
+    pub manifest: Manifest,
+    pub witness: CreateWitness,
+    pub successor: crate::successor_stream::Summary,
+    pub supply: u64,
+    pub authority: Authority,
+    /// The successor's signing digest.
+    pub sign_digest: D32,
+    pub owed: [Signed<'a>; 4],
+}
+
+/// Every check of a peer on a creator's `CreateToken` step but its four signatures and the anchored policy's
+/// (`verify_genesis_release`, owed as the policy fact): `authenticate`, `full_step`, `advance_validated`, then the
+/// CreateToken write set (fee 1,000 ERA debited, the record inserted, the supply credited) and the genesis-release
+/// source's shape.
+pub fn create_step_unsigned<'a>(i: &StepInputs<'a>) -> Checked<CreateStep<'a>> {
+    let step = create_step_decoded(i)?;
+    let (claim, manifest, witness, successor, authority) =
+        (&step.claim, &step.manifest, &step.witness, &step.successor, &step.authority);
+    let _ = authority;
+    let (policy_commit, supply) = (witness.policy_commit, step.supply);
+    require(claim.genesis == i.genesis && claim.device == i.device, "RegisteredClaimNamesAnotherTrader")?;
+    require(witness.root_prev == i.root_prev, "PreRootIsNotThePredecessor")?;
+    require(i.position_prev.checked_add(1) == Some(claim.position), "PositionIsNotSuccessor")?;
+    require(claim.root == witness.root, "RegisteredRootDiffersFromWitness")?;
+    require(successor.operation_digest == witness.operation_digest, "OperationDigestMismatch")?;
+    require(manifest.successor_addr == successor.addr, "SubstrateEvidenceMismatch")?;
+    require(
+        h(TAG_OPERATION_ID, &[&i.genesis, &i.device, &successor.c_dsm_plus]) == witness.operation_id,
+        "EconomicOperationIdMismatch",
+    )?;
+    let crate::successor_stream::Operation::CreateToken { policy_commit: created, .. } = successor.operation else {
+        unreachable!("a creation's decode")
+    };
+    require(created == policy_commit, "the creation record names another token")?;
+    require(
+        witness.fee_before.checked_sub(witness.fee_after) == Some(TOKEN_CREATION_FEE),
+        "a token creation pays the protocol's creation fee",
+    )?;
+    require(
+        witness.credit_after.checked_sub(witness.credit_before) == Some(supply),
+        "credit provenance: the source funds another amount",
+    )?;
+
+    // The write set, in Core's key order, each pre-state in the root standing before it.
+    let era = h(TAG_POLICY, &[&ERA_POLICY]);
+    let fee_key = balance_key(&i.genesis, &i.device, &era);
+    let credit_key = balance_key(&i.genesis, &i.device, &policy_commit);
+    let record_key = token_creation_key(&i.genesis, &i.device, &policy_commit);
+    let leaf = |key: &D32, asset: &D32, amount: u64| balance_leaf(key, asset, amount);
+    let mut standing = witness.root_prev;
+    let mut previous: Option<D32> = None;
+    for role in witness.order {
+        let (key, pre, post) = match role {
+            CreateRole::Fee => (fee_key, leaf(&fee_key, &era, witness.fee_before), leaf(&fee_key, &era, witness.fee_after)),
+            CreateRole::Record => (record_key, ABSENT_LEAF, record_leaf(&record_key, &policy_commit)),
+            CreateRole::Credit => (
+                credit_key,
+                leaf(&credit_key, &policy_commit, witness.credit_before),
+                leaf(&credit_key, &policy_commit, witness.credit_after),
+            ),
+        };
+        require(previous.is_none_or(|p| key > p), "KeysNotStrictlyAscending")?;
+        previous = Some(key);
+        let path = &witness.siblings[role as usize];
+        require(root_from_path(&key, pre, path) == standing, "PreStateNotInRoot")?;
+        standing = root_from_path(&key, post, path);
+    }
+    require(standing == witness.root, "PostRootMismatch")?;
+    Ok(step)
+}
+
+/// A creation step's objects decoded and bound by address (the claim, manifest, authority evidence, witness and
+/// successor evidence of one step), with none of `advance_validated`'s checks or the write set's: what a test builds a
+/// refused creation's hints from, so that the refusal is the program's own.
+pub fn create_step_decoded<'a>(i: &StepInputs<'a>) -> Checked<CreateStep<'a>> {
+    let (claim, claim_signature) = claim(i.claim)?;
+    let manifest = manifest(i.manifest)?;
+    require(manifest.addr == claim.manifest_addr, "ManifestAddrMismatch")?;
+    let (authority, [delegation_signature, transition_signature]) =
+        authority(i.authority, &i.genesis, &i.device, &manifest.authority_position)?;
+    require(authority.addr == manifest.authority_addr, "the authority evidence is not at the manifest's address")?;
+    require(authority.network == i.network, "RegisterNotResolvable")?;
+    require(claim.storage_set_id == i.storage_set_id, "the claim names another register")?;
+    require(claim.key == authority.key, "the claim's key is not the proven key")?;
+    let witness = create_witness(i.witness)?;
+    require(witness.addr == manifest.witness_addr, "the witness is not at the manifest's address")?;
+    let successor = crate::successor_stream::read(i.successor)?;
+    let crate::successor_stream::Operation::CreateToken { supply, .. } = successor.operation else {
+        return Err(Refused("not a creation"));
+    };
+
+    let sign_digest = crate::successor_stream::signed(&successor, &i.genesis, &i.device);
+    let successor_signature = crate::successor_stream::signature(i.successor, &successor);
+    let signed = |key, message, signature| Signed { key, message, signature };
+    let owed = [
+        signed(claim.key, claim.sign_digest, claim_signature),
+        signed(authority.root_key, authority.delegation_sign_digest, delegation_signature),
+        signed(authority.delegated_key, authority.transition_sign_digest, transition_signature),
+        signed(authority.key, sign_digest, successor_signature),
+    ];
+    Ok(CreateStep { claim, manifest, witness, successor, supply, authority, sign_digest, owed })
+}
+
+/// The creation as a peer decides it: `create_step_unsigned`, each owed signature verifies, and the anchored policy
+/// (`verify_genesis_release`) names this creator, admits its device and funds exactly the supply.
+pub fn create_step<'a>(i: &StepInputs<'a>, policy: &[u8]) -> Checked<CreateStep<'a>> {
+    let step = create_step_unsigned(i)?;
+    for owed in &step.owed {
+        require(spx::verifies(&owed.key, &owed.message, owed.signature), "SignatureInvalid")?;
+    }
+    let anchored = crate::successor_stream::anchored_policy(policy, &step.witness.policy_commit)?;
+    require(
+        (anchored.creator_genesis, anchored.creator_device) == (i.genesis, i.device),
+        "the token's policy names another creator",
+    )?;
+    require(anchored.supply == step.supply, "the source funds another amount than the credit adds")?;
+    Ok(step)
 }

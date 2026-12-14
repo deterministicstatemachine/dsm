@@ -4,6 +4,7 @@ pub mod credit_facts;
 pub mod econ;
 pub mod econ_final;
 pub mod econ_final_program;
+pub mod econ_create_program;
 pub mod econ_program;
 pub mod fact;
 pub mod facts;

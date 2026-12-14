@@ -581,8 +581,8 @@ fn a_last_segment_from_inside_a_run() {
 }
 
 /// The evidences the tests run are all there are: every successor evidence of every vector is one the program
-/// states the reference's fact of (the created token's transfer among them), or the token creation (an operation
-/// the reference has no read for and the program no arm).
+/// states the reference's fact of (the created token's transfer among them), or the token creation, whose creation
+/// fact the program states (`token_create_segments`, and through the node `core_shapes` SHAPE 9).
 #[test]
 fn every_vector_evidence_is_accounted_for() {
     let (native, other) = all_accepted();
@@ -591,13 +591,14 @@ fn every_vector_evidence_is_accounted_for() {
     let mut unread = Vec::new();
     for c in &cases {
         if !ran.contains(c.bytes) {
-            assert!(read(c.bytes).is_err(), "{}: read, and no register's fact", c.name);
+            let created = matches!(read(c.bytes).map(|s| s.operation), Ok(Operation::CreateToken { .. }));
+            assert!(created, "{}: read, and no register's fact", c.name);
             unread.push(c.name.clone());
         }
     }
     let distinct: BTreeSet<&[u8]> = cases.iter().map(|c| c.bytes).collect();
     println!(
-        "{} evidences in the vectors, {} distinct; {} read, {} of them of another token; not read: {unread:?}",
+        "{} evidences in the vectors, {} distinct; {} read, {} of them of another token; creations: {unread:?}",
         cases.len(),
         distinct.len(),
         native.len(),
@@ -724,25 +725,20 @@ fn outcome(e: &Evidence, plan: &Plan) -> Outcome {
     }
 }
 
-/// Every evidence Core refused, and the token creation (which the reference has no read for), at three
-/// segmentations: as one segment, cut after every step of the program's, and cut inside every run. Each fails in
-/// the program. The
+/// Every evidence Core refused, at three segmentations: as one segment, cut after every step of the program's, and
+/// cut inside every run. Each fails in the program. (The token creation, here until the read had a CreateToken arm,
+/// is now read and its creation fact stated: `token_create_segments`.) The
 /// exception is evidence whose only fault is bytes after the device's signature: the program reads the evidence to
 /// the signature's end and no further, so it states the fact of the evidence without those bytes, whose address is
 /// not the refused evidence's (the address is the digest of exactly the bytes read).
 #[test]
 fn every_evidence_core_refuses_fails() {
-    let mut controls: Vec<(Evidence, String)> = mutations()
+    let controls: Vec<(Evidence, String)> = mutations()
         .into_iter()
         .filter(|(_, verdict)| verdict != "accepted")
         .collect();
     assert!(controls.iter().all(|(_, v)| v.starts_with("refused: ")));
     assert_eq!(controls.len(), 31);
-    let create = cases()
-        .into_iter()
-        .find(|c| c.name == "shape_1_9_token.bin create_successor")
-        .expect("the creation");
-    controls.push((create, "accepted (a token creation: no reference read)".to_string()));
     let mut past_the_signature = Vec::new();
     for (e, verdict) in &controls {
         let reference = match read(e.bytes) {
