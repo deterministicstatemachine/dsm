@@ -297,6 +297,12 @@ pub struct RoundPair {
 }
 
 impl RoundPair {
+    /// No sums yet: what a pass adds its runs' to.
+    pub const ZERO: RoundPair = RoundPair {
+        first: (F128::ZERO, F128::ZERO),
+        second: [[F128::ZERO; 3]; 2],
+    };
+
     /// This pass's sums plus `weight` times `other`'s: every sum is linear in the terms it adds up.
     pub fn add_scaled(&mut self, other: &RoundPair, weight: F128) {
         self.first.0 += weight * other.first.0;
