@@ -273,6 +273,7 @@ def timings(p: Payment) -> dict[str, object]:
         "payer_job_ms": span(pe, r"^job-start", r"^job-end"),
         "payee_job_ms": span(qe, r"^job-start", r"^job-end"),
         "payee_fetch_ms": span(qe, r"^fetch-start", r"^fetch-end"),
+        "payee_carry_wait_ms": span(qe, r"^carry-wait-start", r"^carry-wait-end"),
         "payee_verify_ms": span(qe, r"^check-start payee .*payer-carry", r"^check-end payee .*payer-carry"),
         "payer_own_check_ms": span(pe, r"^check-start payer", r"^check-end payer"),
         "payee_own_check_ms": span(qe, r"^check-start payee .*own-carry", r"^check-end payee .*own-carry"),

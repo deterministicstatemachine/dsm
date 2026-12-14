@@ -232,7 +232,9 @@ fn native_debit(f: &BTreeMap<&'static str, &'static [u8]>, q: u64) -> NativeDebi
 }
 
 fn bundle_of(carry: &Node, debit: &RawStep) -> bind::Bundle {
-    bind::decode_bundle(&bind::encode_bundle(carry, debit).expect("the bundle encodes")).expect("the bundle decodes")
+    let (carry, carry_bytes) = bind::decode_carry(&bind::encode_carry(carry).expect("the carry encodes")).expect("the carry decodes");
+    let objects = bind::decode_objects(&bind::encode_objects(debit).expect("the objects encode")).expect("the objects decode");
+    bind::Bundle { carry, carry_bytes, objects }
 }
 
 /// Payment 1 of Core's vector (A pays B at A's position 2, B's position 1), carried through this module: A's carry
@@ -277,7 +279,7 @@ fn a_payment_carried_end_to_end_and_every_unbound_carry_refused() {
     // B's credit carry, from A's bound carry, checked against B's native post-state.
     let b1_raw = raw(&f, "b", 1);
     let mut rec = Recorder::new("payee position=1".into());
-    let b1 = engine::prove_credit(&credit_of(b1_raw.clone()), &payer_debit, &a2, None, &history::first(), &mut rec)
+    let b1 = engine::prove_credit(&credit_of(b1_raw.clone()), &payer_debit, || Ok(a2.clone()), None, &history::first(), &mut rec)
         .expect("B's credit carry");
     let names: Vec<&str> = rec.stages.iter().map(|s| s.stage.as_str()).collect();
     assert_eq!(names, ["credit step", "credit merge", "authority leaf", "credit facts", "fold", "discharge"]);
@@ -295,10 +297,11 @@ fn a_payment_carried_end_to_end_and_every_unbound_carry_refused() {
     let wrong = NativeOwn { root: root(&f, "b", 3), ..b1_own };
     bind::check_own_carry(&b1, &wrong).expect_err("a carry checked against another root");
 
-    // A valid carry of another payment: A's carry of payment 1, offered for payment 3 (A's debit at 4).
+    // A valid carry of another payment: A's carry of payment 1 with its objects, offered for payment 3 (A's debit at
+    // 4): its objects are refused before the payee proves anything from them.
     let native3 = native_debit(&f, 4);
     let why = bind::check_payer_bundle(&bundle_of(&a2, &a2_raw), &native3).expect_err("another payment's carry");
-    assert!(why.contains("another payment"), "{why}");
+    assert!(why.contains("not the claim Core accepted"), "{why}");
     // The same carry with payment 3's own objects: still another payment's carry.
     let why = bind::check_payer_bundle(&bundle_of(&a2, &raw(&f, "a", 4)), &native3).expect_err("another payment's carry");
     assert!(why.contains("another payment"), "{why}");
@@ -313,6 +316,9 @@ fn a_payment_carried_end_to_end_and_every_unbound_carry_refused() {
     // And A's carry where the payee's native acceptance names another device of the same register.
     let other_device = NativeDebit { device: [0x5A; 32], ..native1.clone() };
     let why = bind::check_payer_bundle(&bundle_of(&a2, &a2_raw), &other_device).expect_err("another device");
+    assert!(why.contains("names another position"), "{why}");
+    // The carry alone, against that device, with objects already bound: refused as another device's.
+    let why = bind::check_payer_carry(&a2, &other_device, &payer_debit).expect_err("another device's carry");
     assert!(why.contains("another device"), "{why}");
 
     // A carry whose objects are not the accepted claim's.
@@ -321,15 +327,16 @@ fn a_payment_carried_end_to_end_and_every_unbound_carry_refused() {
     bind::check_payer_bundle(&bundle_of(&a2, &swapped), &native1).expect_err("objects of another debit");
 
     // A carry altered after it was made: refused by the proof, or the bundle does not decode.
-    let mut bytes = bind::encode_bundle(&a2, &a2_raw).expect("the bundle encodes");
-    let at = bind::BUNDLE_MAGIC.len() + 4 + 4 + a2.0.to_bytes().len() + 4 + 1000;
+    let mut bytes = bind::encode_carry(&a2).expect("the carry encodes");
+    let at = bind::CARRY_MAGIC.len() + 4 + 4 + a2.0.to_bytes().len() + 4 + 1000;
     bytes[at] ^= 1;
-    if let Ok(altered) = bind::decode_bundle(&bytes) {
-        let why = bind::check_payer_bundle(&altered, &native1).expect_err("an altered carry");
+    if let Ok((altered, _)) = bind::decode_carry(&bytes) {
+        let why = bind::check_payer_carry(&altered, &native1, &payer_debit).expect_err("an altered carry");
         assert!(why.contains("does not verify"), "{why}");
     }
     // Missing: no bundle at all leaves nothing to bind (the job records it as a FAIL; see `job::fetch_bound`).
-    assert!(bind::decode_bundle(&[]).err().is_some(), "nothing is no bundle");
+    assert!(bind::decode_carry(&[]).err().is_some(), "nothing is no carry");
+    assert!(bind::decode_objects(&[]).err().is_some(), "nothing is no objects record");
 }
 
 #[test]

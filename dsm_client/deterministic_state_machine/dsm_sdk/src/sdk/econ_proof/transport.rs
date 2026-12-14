@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The payer's carry bundle on the storage nodes' generic immutable store, appended under a locator both sides compute
-//! from the payment itself: the payer's genesis, device and debit position. No node change: any `DSM/` namespace is
-//! an immutable object's, and the index takes an address the member holds.
+//! The payer's bundle on the storage nodes' generic immutable store, as two records appended under two locators both
+//! sides compute from the payment itself (the payer's genesis, device and debit position): the debit's objects, as
+//! soon as Core admits the debit, and the carry once it is proven. No node change: any `DSM/` namespace is an
+//! immutable object's, and the index takes an address the member holds.
 //!
-//! Anyone may append under a locator. A candidate counts only when its bytes are a bundle whose carry names that same
-//! payer and position; the payee then binds it to the native debit ([`super::bind`]) and takes the first that binds.
+//! Anyone may append under a locator. A carry candidate counts only when its bytes are a carry record whose carry
+//! names that same payer and position; the payee binds the objects and then the carry to the native debit
+//! ([`super::bind`]) and takes the first of each that binds.
 //! The bundles are read here, outside the process's object store, so they never push the native flow's kept objects
 //! out.
 //!
@@ -20,13 +22,18 @@ use dsm::types::error::DsmError;
 use crate::sdk::storage_node_sdk::{IndexRead, SetClient};
 use crate::sdk::storage_set::StorageSet;
 
-use super::bind::{decode_bundle, Bundle};
+use super::bind::{decode_carry, decode_objects, DebitObjects};
 use super::engine::{decode_node, encode_node, put, take, Node, D32};
 
-/// The bundle's object namespace.
-pub const NS_BUNDLE: TaggedHashDomain<'static> = TaggedHashDomain::from_static(b"DSM/economic-proof/carry-bundle/v1");
-/// The index namespace the bundle's address is appended under.
-pub const NS_LOCATOR: TaggedHashDomain<'static> = TaggedHashDomain::from_static(b"DSM/economic-proof/carry-locator/v1");
+/// The carry record's object namespace.
+pub const NS_BUNDLE: TaggedHashDomain<'static> = TaggedHashDomain::from_static(b"DSM/economic-proof/carry-record/v2");
+/// The index namespace the carry record's address is appended under.
+pub const NS_LOCATOR: TaggedHashDomain<'static> = TaggedHashDomain::from_static(b"DSM/economic-proof/carry-locator/v2");
+/// The debit objects record's object namespace.
+pub const NS_OBJECTS: TaggedHashDomain<'static> = TaggedHashDomain::from_static(b"DSM/economic-proof/debit-objects/v1");
+/// The index namespace the debit objects record's address is appended under.
+pub const NS_OBJECTS_LOCATOR: TaggedHashDomain<'static> =
+    TaggedHashDomain::from_static(b"DSM/economic-proof/debit-objects-locator/v1");
 
 /// The reserve-lineage bundle's object namespace.
 pub const NS_RESERVE_BUNDLE: TaggedHashDomain<'static> = TaggedHashDomain::from_static(b"DSM/economic-proof/reserve-carry/v1");
@@ -39,7 +46,16 @@ pub const CANDIDATES_AT_MOST: usize = 8;
 
 /// The locator of the payer's carry of its debit at `position`.
 pub fn locator(genesis: &D32, device: &D32, position: u64) -> D32 {
-    let mut h = dsm::crypto::blake3::dsm_domain_hasher(NS_LOCATOR);
+    locator_in(NS_LOCATOR, genesis, device, position)
+}
+
+/// The locator of the objects of the payer's debit at `position`.
+pub fn objects_locator(genesis: &D32, device: &D32, position: u64) -> D32 {
+    locator_in(NS_OBJECTS_LOCATOR, genesis, device, position)
+}
+
+fn locator_in(ns: TaggedHashDomain<'static>, genesis: &D32, device: &D32, position: u64) -> D32 {
+    let mut h = dsm::crypto::blake3::dsm_domain_hasher(ns);
     h.update(genesis);
     h.update(device);
     h.update(&position.to_be_bytes());
@@ -53,9 +69,14 @@ pub struct Published {
     pub took_index: u32,
 }
 
-/// Put the bundle at every member and append its address under the payer's locator.
-pub async fn publish(set: &StorageSet, locator: &D32, bundle: &[u8]) -> Result<Published, DsmError> {
-    publish_under(set, NS_BUNDLE, NS_LOCATOR, locator, bundle).await
+/// Put the carry record at every member and append its address under the payer's locator.
+pub async fn publish(set: &StorageSet, locator: &D32, record: &[u8]) -> Result<Published, DsmError> {
+    publish_under(set, NS_BUNDLE, NS_LOCATOR, locator, record).await
+}
+
+/// Put the debit objects record at every member and append its address under the payer's objects locator.
+pub async fn publish_objects(set: &StorageSet, locator: &D32, record: &[u8]) -> Result<Published, DsmError> {
+    publish_under(set, NS_OBJECTS, NS_OBJECTS_LOCATOR, locator, record).await
 }
 
 async fn publish_under(
@@ -101,38 +122,46 @@ async fn read_under(
 }
 
 /// What one read of a locator found.
-pub struct Found {
-    /// Every bundle whose carry names the payer and position the locator is computed from, in index order, with its
-    /// size in bytes.
-    pub bundles: Vec<(Bundle, usize)>,
+pub struct Found<T> {
+    /// Every candidate that decodes as the record read, in index order, with its size in bytes (of a carry record,
+    /// only those whose carry names the payer and position the locator is computed from).
+    pub records: Vec<(T, usize)>,
     /// How many candidates were read.
     pub read: usize,
     /// Why each other candidate was passed over.
     pub passed_over: Vec<String>,
 }
 
-/// The bundles under `locator`.
-pub async fn candidates(set: &StorageSet, locator: &D32) -> Result<Found, DsmError> {
+/// The carries under `locator`.
+pub async fn candidates(set: &StorageSet, locator: &D32) -> Result<Found<Node>, DsmError> {
     let (all, read, passed_over) = read_under(set, NS_LOCATOR, locator).await?;
-    let mut found = Found { bundles: Vec::new(), read, passed_over };
+    let mut found = Found { records: Vec::new(), read, passed_over };
     for bytes in all {
         let size = bytes.len();
-        let bundle = match decode_bundle(&bytes) {
-            Ok(bundle) => bundle,
+        let carry = match decode_carry(&bytes) {
+            Ok((carry, _)) => carry,
             Err(why) => {
-                found.passed_over.push(format!("not a bundle: {why}"));
+                found.passed_over.push(format!("not a carry record: {why}"));
                 continue;
             }
         };
-        let names_locator = bundle
-            .carry
-            .0
-            .economic
-            .is_some_and(|s| locator_of(&s) == *locator);
-        if names_locator {
-            found.bundles.push((bundle, size));
+        if carry.0.economic.is_some_and(|s| locator_of(&s) == *locator) {
+            found.records.push((carry, size));
         } else {
-            found.passed_over.push("a bundle of another payer or position".into());
+            found.passed_over.push("a carry of another payer or position".into());
+        }
+    }
+    Ok(found)
+}
+
+/// The debit objects records under `locator`.
+pub async fn objects_candidates(set: &StorageSet, locator: &D32) -> Result<Found<DebitObjects>, DsmError> {
+    let (all, read, passed_over) = read_under(set, NS_OBJECTS_LOCATOR, locator).await?;
+    let mut found = Found { records: Vec::new(), read, passed_over };
+    for bytes in all {
+        match decode_objects(&bytes) {
+            Ok(objects) => found.records.push((objects, bytes.len())),
+            Err(why) => found.passed_over.push(format!("not a debit objects record: {why}")),
         }
     }
     Ok(found)

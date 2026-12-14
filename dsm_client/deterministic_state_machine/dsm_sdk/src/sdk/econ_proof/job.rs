@@ -305,23 +305,42 @@ fn debit(job: &Job, own: Own) -> MetricsRow {
         let parent = parent_carry(position)?.ok_or("a debit at the register's first position")?;
         let witness = history_for(position)?;
         let raw = raw_step(job, &own, network);
+        // The debit's objects go out now, beside the proving: the payee proves its credit step and merge from them
+        // while this device proves the carry.
+        let objects = bind::encode_objects(&raw)?;
+        let objects_len = objects.len();
+        let objects_at = transport::objects_locator(&job.genesis, &job.device, position);
+        let objects_set = set.clone();
+        let objects_out =
+            job.runtime.spawn(async move { transport::publish_objects(&objects_set, &objects_at, &objects).await });
         let carry = engine::prove_debit(&raw, &parent, &witness, &mut rec)?;
         let s = own_check(&carry, &native_own(job, &own, set_id), "payer", &mut row)?;
         row.carry_bytes = keep(position, "debit", &carry, &witness, &s)?;
-        let bundle = bind::encode_bundle(&carry, &raw)?;
-        row.bundle_bytes = bundle.len() as u64;
+        let record = bind::encode_carry(&carry)?;
+        row.bundle_bytes = (objects_len + record.len()) as u64;
         let locator = transport::locator(&job.genesis, &job.device, position);
         let published = job
             .runtime
-            .block_on(transport::publish(&set, &locator, &bundle))
-            .map_err(|e| format!("publishing the bundle: {e}"))?;
+            .block_on(transport::publish(&set, &locator, &record))
+            .map_err(|e| format!("publishing the carry: {e}"))?;
+        let objects_published = job
+            .runtime
+            .block_on(objects_out)
+            .map_err(|e| format!("publishing the debit's objects: {e}"))?
+            .map_err(|e| format!("publishing the debit's objects: {e}"))?;
         log::info!(
-            "[econ-proof] published position={position} members_took_object={} members_took_index={}",
+            "[econ-proof] published position={position} members_took_object={} members_took_index={} objects_took_object={} objects_took_index={}",
             published.took_object,
-            published.took_index
+            published.took_index,
+            objects_published.took_object,
+            objects_published.took_index
         );
-        if published.took_object == 0 || published.took_index == 0 {
-            return Err("no member took the bundle or its index entry".into());
+        if published.took_object == 0
+            || published.took_index == 0
+            || objects_published.took_object == 0
+            || objects_published.took_index == 0
+        {
+            return Err("no member took the carry, the debit's objects or an index entry".into());
         }
         Ok(())
     })();
@@ -343,11 +362,23 @@ fn credit(job: &Job, own: Own, payer_genesis: D32, payer_device: D32, payer_posi
         let witness = history_for(position)?;
         let (root, claim_ref) = kept_payer_state(&payer_genesis, &payer_device, payer_position)?;
         let native = NativeDebit { network, set_id, genesis: payer_genesis, device: payer_device, position: payer_position, root, claim_ref };
-        let locator = transport::locator(&payer_genesis, &payer_device, payer_position);
+        let objects_at = transport::objects_locator(&payer_genesis, &payer_device, payer_position);
         log::info!("[econ-proof] fetch-start payee position={position} payer_position={payer_position}");
-        let (bundle, payer_debit) = fetch_bound(job, &set, &locator, &native, &mut row)?;
+        let (payer_debit, objects_len) = fetch_bound(
+            &mut row,
+            || job.runtime.block_on(transport::objects_candidates(&set, &objects_at)),
+            |objects, row| {
+                log::info!("[econ-proof] check-start payee position={position} payer-objects");
+                let checked = bind::check_payer_objects(objects, &native);
+                log::info!("[econ-proof] check-end payee position={position} payer-objects");
+                if let Err(why) = &checked {
+                    log::info!("[econ-proof] payee position={position} payer objects refused: {why}");
+                    row.payer_carry_verified = Some(Check::Refused);
+                }
+                checked
+            },
+        )?;
         log::info!("[econ-proof] fetch-end payee position={position} attempts={}", row.fetch_attempts);
-        row.bundle_bytes = bundle.1 as u64;
         let raw = RawCredit {
             genesis: job.genesis,
             device: job.device,
@@ -359,7 +390,27 @@ fn credit(job: &Job, own: Own, payer_genesis: D32, payer_device: D32, payer_posi
             successor: own.successor.clone(),
             authority: own.authority.clone(),
         };
-        let carry = engine::prove_credit(&raw, &payer_debit, &bundle.0.carry, parent.as_ref(), &witness, &mut rec)?;
+        let locator = transport::locator(&payer_genesis, &payer_device, payer_position);
+        let mut carry_len = 0;
+        let payer_carry = || {
+            log::info!("[econ-proof] carry-wait-start payee position={position}");
+            let (carry, len) = fetch_bound(
+                &mut row,
+                || job.runtime.block_on(transport::candidates(&set, &locator)),
+                |carry, row| {
+                    log::info!("[econ-proof] check-start payee position={position} payer-carry");
+                    let checked = bind::check_payer_carry(carry, &native, &payer_debit);
+                    log::info!("[econ-proof] check-end payee position={position} payer-carry");
+                    row.payer_carry_verified = Some(Check::of(&checked));
+                    checked.map(|()| carry.clone())
+                },
+            )?;
+            log::info!("[econ-proof] carry-wait-end payee position={position} attempts={}", row.fetch_attempts);
+            carry_len = len;
+            Ok(carry)
+        };
+        let carry = engine::prove_credit(&raw, &payer_debit, payer_carry, parent.as_ref(), &witness, &mut rec)?;
+        row.bundle_bytes = (objects_len + carry_len) as u64;
         let s = own_check(&carry, &native_own(job, &own, set_id), "payee", &mut row)?;
         row.carry_bytes = keep(position, "credit", &carry, &witness, &s)?;
         Ok(())
@@ -600,29 +651,23 @@ fn kept_payer_state(genesis: &D32, device: &D32, position: u64) -> Result<(D32, 
     Ok(kept)
 }
 
-/// The payer's bundle bound to the native debit: the first candidate under the locator that binds, read up to
-/// `FETCH_ATTEMPTS` times. Missing, late or unbound, the job fails with every candidate's reason.
-fn fetch_bound(
-    job: &Job,
-    set: &crate::sdk::storage_set::StorageSet,
-    locator: &D32,
-    native: &NativeDebit,
+/// The first record under a locator that binds (`bind`), with its size, read up to `FETCH_ATTEMPTS` times (`read`).
+/// Missing, late or unbound, the job fails with every candidate's reason.
+fn fetch_bound<T, R>(
     row: &mut MetricsRow,
-) -> Result<((bind::Bundle, usize), RawStep), String> {
+    read: impl Fn() -> Result<transport::Found<T>, dsm::types::error::DsmError>,
+    mut bind: impl FnMut(&T, &mut MetricsRow) -> Result<R, String>,
+) -> Result<(R, usize), String> {
     let mut reasons: Vec<String> = Vec::new();
     for attempt in 1..=FETCH_ATTEMPTS {
-        row.fetch_attempts = attempt;
-        match job.runtime.block_on(transport::candidates(set, locator)) {
+        row.fetch_attempts += 1;
+        match read() {
             Ok(found) => {
                 row.candidates_read += found.read as u64;
                 reasons.extend(found.passed_over);
-                for (bundle, size) in found.bundles {
-                    log::info!("[econ-proof] check-start payee position={} payer-carry", job.position);
-                    let checked = bind::check_payer_bundle(&bundle, native);
-                    log::info!("[econ-proof] check-end payee position={} payer-carry", job.position);
-                    row.payer_carry_verified = Some(Check::of(&checked));
-                    match checked {
-                        Ok(debit) => return Ok(((bundle, size), debit)),
+                for (record, size) in found.records {
+                    match bind(&record, row) {
+                        Ok(bound) => return Ok((bound, size)),
                         Err(why) => reasons.push(why),
                     }
                 }
@@ -635,8 +680,8 @@ fn fetch_bound(
     }
     reasons.dedup();
     Err(if reasons.is_empty() {
-        format!("the payer's carry is missing: nothing under its locator after {FETCH_ATTEMPTS} reads")
+        format!("the payer's record is missing: nothing under its locator after {FETCH_ATTEMPTS} reads")
     } else {
-        format!("no bound payer carry after {FETCH_ATTEMPTS} reads: {}", reasons.join("; "))
+        format!("no bound payer record after {FETCH_ATTEMPTS} reads: {}", reasons.join("; "))
     })
 }

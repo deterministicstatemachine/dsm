@@ -14,14 +14,15 @@ use super::engine::{self, Node, RawStep, D32};
 use econ_aggregation::{EconomicKind, EconomicStatement};
 use econ_vault_step as vs;
 
-/// The bundle's leading bytes: what it is and its layout's version.
-pub const BUNDLE_MAGIC: &[u8] = b"DSM/economic-proof/carry-bundle/v1";
+/// The carry record's leading bytes: what it is and its layout's version.
+pub const CARRY_MAGIC: &[u8] = b"DSM/economic-proof/carry-record/v2";
+/// The debit objects record's leading bytes.
+pub const OBJECTS_MAGIC: &[u8] = b"DSM/economic-proof/debit-objects/v1";
 
-/// What the payer publishes: its carry, owing nothing, and the exact claim and objects of the debit it proves (the
-/// payee's credit proof reads the payer's debit from them).
-pub struct Bundle {
-    pub carry: Node,
-    pub carry_bytes: usize,
+/// The exact claim and objects of the payer's debit, published as soon as Core admits the debit: the payee proves its
+/// own credit step from them while the payer is still proving its carry.
+#[derive(Clone)]
+pub struct DebitObjects {
     pub claim: Vec<u8>,
     pub manifest: Vec<u8>,
     pub witness: Vec<u8>,
@@ -29,29 +30,54 @@ pub struct Bundle {
     pub authority: Vec<u8>,
 }
 
-pub fn encode_bundle(carry: &Node, debit: &RawStep) -> Result<Vec<u8>, String> {
-    let node = engine::encode_node(carry)?;
-    let mut out = Vec::with_capacity(BUNDLE_MAGIC.len() + node.len() + debit.claim.len() + 300_000);
-    out.extend_from_slice(BUNDLE_MAGIC);
-    for field in [&node[..], &debit.claim, &debit.manifest, &debit.witness, &debit.successor, &debit.authority] {
+/// The payer's carry, owing nothing, with the objects of the debit it proves (the payee's credit proof reads the
+/// payer's debit from them). The two travel as two records, the objects first.
+pub struct Bundle {
+    pub carry: Node,
+    pub carry_bytes: usize,
+    pub objects: DebitObjects,
+}
+
+pub fn encode_objects(debit: &RawStep) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(OBJECTS_MAGIC.len() + debit.claim.len() + 300_000);
+    out.extend_from_slice(OBJECTS_MAGIC);
+    for field in [&debit.claim, &debit.manifest, &debit.witness, &debit.successor, &debit.authority] {
         engine::put(&mut out, field)?;
     }
     Ok(out)
 }
 
-pub fn decode_bundle(bytes: &[u8]) -> Result<Bundle, String> {
-    let mut rest = bytes.strip_prefix(BUNDLE_MAGIC).ok_or("not a carry bundle")?;
-    let mut field = |what: &str| engine::take(&mut rest).map(<[u8]>::to_vec).ok_or(format!("the bundle's {what} is cut short"));
-    let node = field("carry")?;
+pub fn decode_objects(bytes: &[u8]) -> Result<DebitObjects, String> {
+    let mut rest = bytes.strip_prefix(OBJECTS_MAGIC).ok_or("not a debit objects record")?;
+    let mut field =
+        |what: &str| engine::take(&mut rest).map(<[u8]>::to_vec).ok_or(format!("the objects record's {what} is cut short"));
     let claim = field("claim")?;
     let manifest = field("manifest")?;
     let witness = field("witness")?;
     let successor = field("successor evidence")?;
     let authority = field("authority evidence")?;
     if !rest.is_empty() {
-        return Err("the bundle has bytes past its last field".into());
+        return Err("the objects record has bytes past its last field".into());
     }
-    Ok(Bundle { carry: engine::decode_node(&node)?, carry_bytes: node.len(), claim, manifest, witness, successor, authority })
+    Ok(DebitObjects { claim, manifest, witness, successor, authority })
+}
+
+pub fn encode_carry(carry: &Node) -> Result<Vec<u8>, String> {
+    let node = engine::encode_node(carry)?;
+    let mut out = Vec::with_capacity(CARRY_MAGIC.len() + 4 + node.len());
+    out.extend_from_slice(CARRY_MAGIC);
+    engine::put(&mut out, &node)?;
+    Ok(out)
+}
+
+/// A carry record's carry, with its encoded size.
+pub fn decode_carry(bytes: &[u8]) -> Result<(Node, usize), String> {
+    let mut rest = bytes.strip_prefix(CARRY_MAGIC).ok_or("not a carry record")?;
+    let node = engine::take(&mut rest).ok_or("the carry record is cut short")?;
+    if !rest.is_empty() {
+        return Err("the carry record has bytes past its carry".into());
+    }
+    Ok((engine::decode_node(node)?, node.len()))
 }
 
 /// What this device's native acceptance holds of the payer's debit, independently of the bundle.
@@ -103,9 +129,74 @@ fn same(what: &str, carry: &D32, native: &D32) -> Result<(), String> {
 /// The payer's bundle checked against the debit Core accepted: the carry verifies, is a carry owing nothing, of the
 /// payer's genesis and device, at the debit's position, with the payer's post-debit root and the accepted claim; every
 /// object is the accepted claim's by address; the source fact the carry gives is the one recomputed from that debit's
-/// terms. Returns the payer's debit as the credit proof reads it.
+/// terms. Returns the payer's debit as the credit proof reads it. The payee runs the two halves apart, the objects
+/// before it proves its credit step from them and the carry once it arrives: [`check_payer_objects`], then
+/// [`check_payer_carry`].
 pub fn check_payer_bundle(b: &Bundle, n: &NativeDebit) -> Result<RawStep, String> {
-    let s = discharged_carry(&b.carry, "the payer's")?;
+    let debit = check_payer_objects(&b.objects, n)?;
+    check_payer_carry(&b.carry, n, &debit)?;
+    Ok(debit)
+}
+
+/// The debit's objects checked against the debit Core accepted, before anything reads them: the claim is the one Core
+/// accepted (its reference) at the payer's position and root, and every object is that claim's by address. Returns
+/// the payer's debit as the credit proof reads it.
+pub fn check_payer_objects(o: &DebitObjects, n: &NativeDebit) -> Result<RawStep, String> {
+    if dsm::economic::claim_envelope::economic_root_claim_envelope_digest(&o.claim) != n.claim_ref {
+        return Err("the bundle's claim is not the claim Core accepted".into());
+    }
+    let (claim, _) = vs::econ::claim(&o.claim).map_err(|e| format!("the bundle's claim: {e:?}"))?;
+    if claim.genesis != n.genesis || claim.device != n.device || claim.position != n.position || claim.root != n.root {
+        return Err("the accepted claim names another position".into());
+    }
+    let inner = dsm::storage_object::immutable_inner;
+    use dsm::common::domain_tags as tags;
+    if inner(tags::TAG_DSM_ECONOMIC_ADMISSION_MANIFEST, &o.manifest) != claim.manifest_addr {
+        return Err("the bundle's manifest is not the accepted claim's".into());
+    }
+    let manifest = dsm::economic::decode::decode_admission_manifest(&o.manifest)
+        .map_err(|e| format!("the bundle's manifest: {e:?}"))?;
+    if inner(tags::TAG_DSM_ECONOMIC_TRANSITION_WITNESS_OBJ, &o.witness) != manifest.transition_witness_addr {
+        return Err("the bundle's witness is not the manifest's".into());
+    }
+    if inner(tags::TAG_DSM_ECONOMIC_AUTHORITY_EVIDENCE, &o.authority) != manifest.authority_evidence_addr {
+        return Err("the bundle's authority evidence is not the manifest's".into());
+    }
+    match manifest.substrate {
+        dsm::economic::claim::AdmissionSubstrate::DsmSuccessor { evidence_addr } => {
+            if dsm::economic::successor_evidence::successor_evidence_addr(&o.successor) != evidence_addr {
+                return Err("the bundle's successor evidence is not the manifest's".into());
+            }
+        }
+        dsm::economic::claim::AdmissionSubstrate::OfflineBoundary { .. } => {
+            return Err("the accepted debit is not a successor step".into());
+        }
+    }
+    let witness = dsm::economic::decode::decode_transition_witness(&o.witness)
+        .map_err(|e| format!("the bundle's witness: {e:?}"))?;
+    if witness.post_economic_root != n.root {
+        return Err("the accepted witness ends at another root".into());
+    }
+    Ok(RawStep {
+        network: n.network.clone(),
+        genesis: n.genesis,
+        device: n.device,
+        position_prev: n.position.checked_sub(1).ok_or("a debit at position 0")?,
+        root_prev: witness.pre_economic_root,
+        claim: o.claim.clone(),
+        manifest: o.manifest.clone(),
+        witness: o.witness.clone(),
+        successor: o.successor.clone(),
+        authority: o.authority.clone(),
+    })
+}
+
+/// The payer's carry checked against the debit Core accepted and its objects, already checked
+/// ([`check_payer_objects`]): the carry verifies, is a carry owing nothing, of the payer's genesis and device, at the
+/// debit's position, from the debit's root before to the payer's post-debit root, names the accepted claim, and gives
+/// the source fact recomputed from that debit's terms.
+pub fn check_payer_carry(carry: &Node, n: &NativeDebit, debit: &RawStep) -> Result<(), String> {
+    let s = discharged_carry(carry, "the payer's")?;
     same("genesis", &s.genesis, &n.genesis).map_err(|e| format!("{e}: a carry of another register"))?;
     same("device", &s.device, &n.device).map_err(|e| format!("{e}: a carry of another device"))?;
     if s.position != n.position {
@@ -116,58 +207,8 @@ pub fn check_payer_bundle(b: &Bundle, n: &NativeDebit) -> Result<RawStep, String
     }
     same("root", &s.root, &n.root)?;
     same("register set", &s.network, &n.set_id)?;
-    // The claim: the bundle's envelope is the one Core accepted (its reference), and the carry names it (a carry
-    // names its claim by the digest a register member recognizes it by, `storage_cell::entry_digest`).
-    if dsm::economic::claim_envelope::economic_root_claim_envelope_digest(&b.claim) != n.claim_ref {
-        return Err("the bundle's claim is not the claim Core accepted".into());
-    }
-    same("claim", &s.claim, &dsm::storage_cell::entry_digest(&b.claim))?;
-
-    // The objects, each the accepted claim's by address.
-    let (claim, _) = vs::econ::claim(&b.claim).map_err(|e| format!("the bundle's claim: {e:?}"))?;
-    if claim.genesis != n.genesis || claim.device != n.device || claim.position != n.position || claim.root != n.root {
-        return Err("the accepted claim names another position".into());
-    }
-    let inner = dsm::storage_object::immutable_inner;
-    use dsm::common::domain_tags as tags;
-    if inner(tags::TAG_DSM_ECONOMIC_ADMISSION_MANIFEST, &b.manifest) != claim.manifest_addr {
-        return Err("the bundle's manifest is not the accepted claim's".into());
-    }
-    let manifest = dsm::economic::decode::decode_admission_manifest(&b.manifest)
-        .map_err(|e| format!("the bundle's manifest: {e:?}"))?;
-    if inner(tags::TAG_DSM_ECONOMIC_TRANSITION_WITNESS_OBJ, &b.witness) != manifest.transition_witness_addr {
-        return Err("the bundle's witness is not the manifest's".into());
-    }
-    if inner(tags::TAG_DSM_ECONOMIC_AUTHORITY_EVIDENCE, &b.authority) != manifest.authority_evidence_addr {
-        return Err("the bundle's authority evidence is not the manifest's".into());
-    }
-    match manifest.substrate {
-        dsm::economic::claim::AdmissionSubstrate::DsmSuccessor { evidence_addr } => {
-            if dsm::economic::successor_evidence::successor_evidence_addr(&b.successor) != evidence_addr {
-                return Err("the bundle's successor evidence is not the manifest's".into());
-            }
-        }
-        dsm::economic::claim::AdmissionSubstrate::OfflineBoundary { .. } => {
-            return Err("the accepted debit is not a successor step".into());
-        }
-    }
-    let witness = dsm::economic::decode::decode_transition_witness(&b.witness)
-        .map_err(|e| format!("the bundle's witness: {e:?}"))?;
-    if witness.post_economic_root != n.root {
-        return Err("the accepted witness ends at another root".into());
-    }
-    let debit = RawStep {
-        network: n.network.clone(),
-        genesis: n.genesis,
-        device: n.device,
-        position_prev: n.position.checked_sub(1).ok_or("a debit at position 0")?,
-        root_prev: witness.pre_economic_root,
-        claim: b.claim.clone(),
-        manifest: b.manifest.clone(),
-        witness: b.witness.clone(),
-        successor: b.successor.clone(),
-        authority: b.authority.clone(),
-    };
+    // The carry names its claim by the digest a register member recognizes it by, `storage_cell::entry_digest`.
+    same("claim", &s.claim, &dsm::storage_cell::entry_digest(&debit.claim))?;
     same("root before", &s.root_prev, &debit.root_prev)?;
 
     // The source fact, recomputed from the debit's own terms.
@@ -179,7 +220,7 @@ pub fn check_payer_bundle(b: &Bundle, n: &NativeDebit) -> Result<RawStep, String
     if given != owed {
         return Err("the carry's source fact is not the one this debit's terms give".into());
     }
-    Ok(debit)
+    Ok(())
 }
 
 /// What this device's native acceptance holds of its own position.

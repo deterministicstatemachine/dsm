@@ -410,7 +410,7 @@ val refreshDsmJniLibs = tasks.register("refreshDsmJniLibs") {
     // alone. Gradle packages whatever cargo-ndk last built, so the library itself is checked: the benchmark's bundle
     // namespace is in its bytes exactly when the feature was on. `-PdsmTestApp=test` packages only a library built
     // with it; every other build refuses one built with it.
-    val econProofMarker = "DSM/economic-proof/carry-bundle/v1".toByteArray(Charsets.US_ASCII)
+    val econProofMarker = "DSM/economic-proof/carry-record/v2".toByteArray(Charsets.US_ASCII)
     // Which wallet is built is an input: switching it reruns the check instead of finding the task up to date.
     inputs.property("dsmTestApp", dsmTestApp)
 

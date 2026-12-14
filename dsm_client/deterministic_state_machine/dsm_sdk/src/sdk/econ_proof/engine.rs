@@ -320,12 +320,13 @@ pub struct RawCredit {
 }
 
 /// The payee's carry of its credit, from its parent carry (none at its register's first position), the payer's
-/// debit (`payer`, as Core accepted it) and the payer's carry of it (`payer_carry`, owing nothing), and the payee's
-/// history witness.
+/// debit (`payer`, as Core accepted it) and the payer's carry of it (owing nothing), and the payee's history witness.
+/// The credit step and merge read only the payer's debit, so the payer's carry is asked of `payer_carry` after them:
+/// the payee proves both while the payer is still proving.
 pub fn prove_credit(
     own: &RawCredit,
     payer: &RawStep,
-    payer_carry: &Node,
+    payer_carry: impl FnOnce() -> Result<Node, String>,
     parent: Option<&Node>,
     history: &[D32],
     rec: &mut Recorder,
@@ -362,6 +363,7 @@ pub fn prove_credit(
     let owed = vs::econ_final_program::Owed::of_credit(&c).map_err(refused("the credit's owed values"))?;
     let merge = EconomicMerge { claim: own.claim.clone(), owed, history: history.to_vec() };
     let carry = rec.stage("credit merge", || work(&[step_proof], EconomicWork::Merge(&merge)))?;
+    let payer_carry = &payer_carry()?;
     let sign = vs::econ_program::credit_sign_digest(&c);
     let succ = Some((own.successor.clone(), c.authority.key, sign));
     let source_facts = EconomicFacts { credit_successor: succ, source: Some(0), ..facts(vec![]) };
