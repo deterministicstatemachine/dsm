@@ -901,3 +901,37 @@ fn core_gives_its_verdict_on_every_row_of_the_reserve_lineage() -> Result<(), St
     }
     kept_vector("reserve_lineage.bin", &out)
 }
+
+/// Research build: a long lineage for the release leaf's multi-byte widths, written outside the repository (about
+/// 200 KB a release). One register (seed 0x41) claims every generation from 1 to `DSM_LONG_LINEAGE_N` (300 when
+/// unset) at position g, so both the generation and the recipient position cross from one varint byte to two at 128.
+/// Core establishes each release from the lineage before it, and the row keeps Core's X_g and d_g. The file goes to
+/// `DSM_LONG_LINEAGE_OUT`; run with `--ignored`.
+#[test]
+#[ignore = "writes a long lineage outside the repository for aggregation's long-chain test"]
+fn core_establishes_a_long_lineage() -> Result<(), String> {
+    let out_path = std::env::var("DSM_LONG_LINEAGE_OUT").map_err(|_| "DSM_LONG_LINEAGE_OUT names no file".to_string())?;
+    let n: u64 = match std::env::var("DSM_LONG_LINEAGE_N") {
+        Ok(v) => v.parse().map_err(|e| format!("DSM_LONG_LINEAGE_N: {e}"))?,
+        Err(_) => 300,
+    };
+    let genesis = reserve_genesis()?;
+    let set = canonical_set_id()?;
+    let id = ident(0x41)?;
+    let mut lineage = ReserveLineage::from_genesis(&genesis).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    put(&mut out, "n", &n.to_be_bytes())?;
+    for g in 1..=n {
+        let parent = *lineage.head().state();
+        assert_eq!(parent.generation() + 1, g, "the lineage's next generation");
+        let op = dsm_operation_digest(&Operation::FaucetClaim { reserve_id: *genesis.reserve_id(), generation: g }.to_bytes());
+        let envelope = release_by(&id, &parent.root(), g, g, &op, &set)?;
+        let verdict = establish(&mut lineage, &envelope);
+        assert_eq!(verdict, "accepted", "generation {g}");
+        let row = format!("g{g}");
+        put(&mut out, &format!("{row}_release"), &envelope)?;
+        put(&mut out, &format!("{row}_x"), &lineage.head().state().root())?;
+        put(&mut out, &format!("{row}_d"), lineage.head().head().generation_digest())?;
+    }
+    std::fs::write(&out_path, &out).map_err(|e| format!("{out_path}: {e}"))
+}
