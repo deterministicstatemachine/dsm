@@ -1422,8 +1422,8 @@ pub fn history_entry(step: &Slot, claim: &Claim) -> crate::history::Entry {
     }
 }
 
-/// The carry's history root: the step's entry written into leaf q by `siblings`, the 32 siblings of leaf q under
-/// the step's history root before. The program checks the leaf was empty under that root; this does not.
+/// The carry's history root: the step's entry written into leaf q by `siblings`, the siblings of leaf q under the
+/// step's history root before (32 below 2^32, 64 from 2^32 on: `crate::history::height`). The program checks the leaf was empty under that root; this does not.
 pub fn carry_history(step: &Slot, claim: &Claim, siblings: &[D32]) -> D32 {
     crate::history::fold(crate::history::leaf(&history_entry(step, claim)), claim.position, siblings)
 }
@@ -1488,7 +1488,8 @@ impl Streams {
 /// The hints for merging `step` (statement digest `step_digest`) with the claim registered for it, and the carry's
 /// statement.
 ///
-/// `siblings` are the 32 siblings of leaf q in the register's history before (`crate::history::Fixed::siblings`).
+/// `siblings` are the siblings of leaf q in the register's history before (`crate::history::Fixed::siblings`: 32
+/// below 2^32, 64 from 2^32 on).
 /// Without them the merge has no witness and fails.
 pub fn hints(claim: &[u8], step: &Slot, step_digest: &D32, owed: &Owed, siblings: &[D32]) -> (Witness, [F128; 2]) {
     let (decoded, _) = crate::econ::claim(claim).expect("a single-root claim");
@@ -1502,11 +1503,12 @@ pub fn hints(claim: &[u8], step: &Slot, step_digest: &D32, owed: &Owed, siblings
 pub fn witness(claim: &[u8], step: &Slot, step_digest: &D32, owed: &Owed, siblings: &[D32]) -> Witness {
     assert_eq!(claim.len(), CLAIM_BYTES, "the claim length the program is written for");
     let mut s = Streams::default();
-    if let Ok((decoded, _)) = crate::econ::claim(claim) {
-        let bits = (0..32).map(|l| F128::from(u128::from((decoded.position >> l) & 1))).collect();
-        s.push("hx_bits", bits);
+    let q = crate::econ::claim(claim).map_or(0, |(decoded, _)| decoded.position);
+    for (name, entries) in crate::history::fixed_hints(q, siblings) {
+        for e in entries {
+            s.push(name, e);
+        }
     }
-    s.push("hx_sib", siblings.iter().flat_map(cells).collect());
     s.push("ef_step", step.to_vec());
     s.push("ef_step_digest", cells(step_digest).to_vec());
     let common = [&owed.c_dsm_plus, &owed.sign_digest, &owed.successor_addr, &owed.authority_addr, &owed.witness_addr];

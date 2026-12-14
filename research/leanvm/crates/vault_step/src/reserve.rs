@@ -424,8 +424,11 @@ pub fn step_hints(first: bool, r: &facts::Release, authority: &EntryAuthority, s
     au.extend(cells(&authority.delegation_sign_digest));
     au.extend(cells(&authority.transition_sign_digest));
     push("rs_au", au);
-    push("hx_bits", (0..32).map(|l| F128::from(u128::from((r.generation >> l) & 1))).collect());
-    push("hx_sib", siblings.iter().flat_map(cells).collect());
+    for (name, entries) in history::fixed_hints(r.generation, siblings) {
+        for e in entries {
+            push(name, e);
+        }
+    }
     w.into_iter().collect()
 }
 
