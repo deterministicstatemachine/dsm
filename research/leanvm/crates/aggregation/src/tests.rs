@@ -2798,9 +2798,11 @@ fn e_siblings(key: &[u8; 32], leaves: &[([u8; 32], [u8; 32])]) -> Vec<[u8; 32]> 
 }
 
 /// Research build: Core's first payment (A pays B 10) proven end to end with no acceptance bundle: A's faucet claim
-/// and debit to their carries K_1 and K_2, then B's credit at 1 (step, merge, B's authority leaf, one facts node over
-/// B's own successor evidence and A's K_2 as the source, discharge) to a carry owing nothing. Then each attack on
-/// the credit, each refused by the check named:
+/// and debit to their carries K_1 and K_2, then B's credit at 1 as a first credit is proven (step, merge, B's
+/// authority leaf, a facts node over B's own successor evidence and A's K_2 as the source, the fold of the two lists
+/// in the owed order, discharge) to a carry owing nothing. The one facts node holding all three (the authority
+/// leaf's list, the evidence, the source) states the same list. Then each attack on the credit, each refused by the
+/// check named:
 ///
 /// - a credit of a debit to another device (the recipient other than the payee): the credit program puts the
 ///   register's own device and genesis in the payer's terms it recomputes (`es_credit`), so it cannot state terms of
@@ -2851,17 +2853,31 @@ fn the_narrowed_credit_proves_end_to_end_and_refuses_each_attack() {
     let fa_b = vault_step::econ_final_program::authority_fact_of(&b_auth).expect("B's authority");
     let b_leaf = e_made("B authority leaf", e_work(&[], EconomicWork::Facts(&EconomicFacts { authority: Some(b_auth.clone()), ..e_facts(vec![]) })));
     let succ = || Some((b_succ.clone(), c.authority.key, credit_sign_digest(&c)));
-    let facts_with = |source: &ENode| {
-        e_work(&[b_leaf.clone(), source.clone()], EconomicWork::Facts(&EconomicFacts { credit_successor: succ(), source: Some(1), ..e_facts(vec![(0, vec![fa_b])]) }))
+    let fc = vault_step::econ_final_program::credit_successor_fact_unchecked(&b_succ, &c.authority.key, &credit_sign_digest(&c));
+    let src_of = |n: &ENode| {
+        let k = n.0.economic.expect("a carry");
+        vault_step::credit_facts::source(&k.network, &k.genesis, &k.device, k.position, &k.anchors)
     };
-    let b_facts = e_made("B facts (authority, credit successor, A's K_2 as the source)", facts_with(&a2.k));
-    assert_eq!(
-        b_facts.0.economic.expect("a list").network,
-        b_merge.0.economic.expect("the carry").owed,
-        "the facts proven are the list B's carry owes"
+    // The facts node a later credit proves: the successor's evidence and the payer's carry as the source.
+    let facts_with = |source: &ENode| {
+        e_work(std::slice::from_ref(source), EconomicWork::Facts(&EconomicFacts { credit_successor: succ(), source: Some(0), ..e_facts(vec![]) }))
+    };
+    // A first credit's fold: the authority leaf's list, then the facts node's.
+    let fold = |facts: &ENode, src: [u8; 32]| {
+        e_work(&[b_leaf.clone(), facts.clone()], EconomicWork::Facts(&e_facts(vec![(0, vec![fa_b]), (1, vec![fc, src])])))
+    };
+    let owes = b_merge.0.economic.expect("the carry").owed;
+    let b_facts = e_made("B facts (credit successor, A's K_2 as the source)", facts_with(&a2.k));
+    let b_fold = e_made("B fold (authority, then the facts' list)", fold(&b_facts, src_of(&a2.k)));
+    assert_eq!(b_fold.0.economic.expect("a list").network, owes, "the facts proven are the list B's carry owes");
+    let one = e_made(
+        "B facts in one node (the authority leaf's list, the evidence, the source)",
+        e_work(&[b_leaf.clone(), a2.k.clone()], EconomicWork::Facts(&EconomicFacts { credit_successor: succ(), source: Some(1), ..e_facts(vec![(0, vec![fa_b])]) })),
     );
+    assert_eq!(one.0.economic.expect("a list").network, owes, "one node states the same list");
     let discharge = |facts: &ENode| e_work(&[b_merge.clone(), facts.clone()], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 }));
-    let b1 = e_made("B discharge", discharge(&b_facts));
+    e_refused("ef_discharge: B's carry against the facts node without the fold (the authority's fact missing)", discharge(&b_facts));
+    let b1 = e_made("B discharge", discharge(&b_fold));
     let s = b1.0.economic.expect("B's K_1");
     assert_eq!((s.kind, s.position, s.root, s.owed, s.keys), (EconomicKind::Carry, 1, c.witness.root, [0; 32], [0; 32]), "B's K_1");
     eprintln!("NARROW the credit end to end in {:.1} s", t.elapsed().as_secs_f64());
@@ -2964,7 +2980,8 @@ fn the_narrowed_credit_proves_end_to_end_and_refuses_each_attack() {
         move || e_work(std::slice::from_ref(&bs), EconomicWork::Merge(&m)),
     );
     let other = e_made("B facts with A's K_1 as the source", facts_with(&a1));
-    assert_ne!(other.0.economic.expect("a list").network, b_merge.0.economic.expect("the carry").owed);
+    let other = e_made("B fold over them", fold(&other, src_of(&a1)));
+    assert_ne!(other.0.economic.expect("a list").network, owes);
     e_refused("ef_discharge: the facts of another payer carry (A's K_1: other terms, another position)", discharge(&other));
 
     // ---- a payer debit without the payer's successor signature ----
