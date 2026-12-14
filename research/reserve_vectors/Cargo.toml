@@ -1,0 +1,19 @@
+[package]
+name = "reserve_vectors"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Research: the faucet reserve's lineage, each row built with DSM Core's public API and given Core's verdict"
+
+# Its own workspace: it reads Core through Core's public API and writes nothing under Core.
+[workspace]
+
+[dependencies]
+dsm = { path = "../../dsm_client/deterministic_state_machine/dsm" }
+
+[dev-dependencies]
+prost = "0.14"
+
+[profile.release]
+overflow-checks = true
