@@ -451,6 +451,122 @@ fn core_accepts_a_step_only_through_its_own_bound_carry() {
     assert_eq!(verified_carry(&vault_record, &ga, &da, 2).expect_err("a vault proof"), CarryRefusal::DoesNotVerify);
 }
 
+/// A payee's credit through Core's own check (`dsm::economic::payer_carry::bind_to_credit`), on carries this module's
+/// prover made from Core's vector: B's credit carry of payment 1 is verified and bound to B's credit and to A's debit
+/// it was funded by; then each carry a sender checking B's release must refuse is refused by Core, each for its own
+/// reason: none at all, a debit carry offered for a credit (and a credit carry for a debit), another credit's carry, a
+/// stale carry, another device's carry, a tampered carry, and a credit bound to a debit it does not name.
+/// MUTATION CONTROL: dropping any one of `bind_to_credit`'s checks (claim, register set, roots, source, statement)
+/// turns its line red.
+#[test]
+fn core_accepts_a_credit_only_through_its_own_bound_carry() {
+    use dsm::economic::payer_carry::{bind_to_credit, bind_to_debit, verified_carry, CarryRefusal};
+    engine::init().expect("the engines");
+    let f = fields();
+    let a1 = vector_faucet_carry(&f);
+    let a2_raw = raw(&f, "a", 2);
+    let witness2 = history::next(&history::first(), &history::entry_of(&a1.0.economic.expect("A1 states"))).expect("A's witness for 2");
+    let a2 = engine::prove_debit(&a2_raw, &a1, &witness2, &mut Recorder::new("payer position=2".into())).expect("A's debit carry");
+    let b1_raw = raw(&f, "b", 1);
+    let b1 = engine::prove_credit(&credit_of(b1_raw.clone()), &a2_raw, || Ok(a2.clone()), None, &history::first(), &mut Recorder::new("payee position=1".into()))
+        .expect("B's credit carry");
+    // B pays A back (payment 2, B's debit at 2): B's debit carry, from its credit carry.
+    let b2_raw = raw(&f, "b", 2);
+    let witness_b2 = history::next(&history::first(), &history::entry_of(&b1.0.economic.expect("B1 states"))).expect("B's witness for 2");
+    let b2 = engine::prove_debit(&b2_raw, &b1, &witness_b2, &mut Recorder::new("payer position=2".into())).expect("B's debit carry");
+    let record = |n: &Node| bind::encode_carry(n).expect("the carry encodes");
+    let (ga, da) = (a2_raw.genesis, a2_raw.device);
+    let (gb, db) = (b1_raw.genesis, b1_raw.device);
+    let a_root_1 = root(&f, "a", 1);
+
+    // B's own credit carry: verified, bound to B's credit and to the debit of A's it names.
+    let carried = verified_carry(&record(&b1), &gb, &db, 1).expect("B's credit carry verifies");
+    assert_eq!((carried.position, carried.root_prev, carried.root), (1, root(&f, "b", 0), root(&f, "b", 1)));
+    assert_eq!(carried.claim, dsm::storage_cell::entry_digest(&b1_raw.claim));
+    bind_to_credit(&carried, &debit_objects(&b1_raw), &debit_objects(&a2_raw), &a_root_1)
+        .expect("the carry binds the credit Core accepts, funded by A's debit");
+
+    // 1. No carry: nothing is no carry record.
+    assert!(matches!(verified_carry(&[], &gb, &db, 1), Err(CarryRefusal::NotACarryRecord(_))));
+
+    // 2. A debit carry offered for a credit: B's debit carry at 2 is no carry of its credit at 1, and bound as a
+    // credit to its own step it is refused as no credit. A credit carry offered for a debit is refused the other way.
+    assert_eq!(
+        verified_carry(&record(&b2), &gb, &db, 1).expect_err("a debit carry for the credit"),
+        CarryRefusal::OtherPosition { carry: 2, debit: 1 }
+    );
+    let carried_b2 = verified_carry(&record(&b2), &gb, &db, 2).expect("B's debit carry verifies");
+    assert!(matches!(
+        bind_to_credit(&carried_b2, &debit_objects(&b2_raw), &debit_objects(&a2_raw), &a_root_1),
+        Err(CarryRefusal::NotACoveredCredit(_))
+    ));
+    assert!(matches!(bind_to_debit(&carried, &debit_objects(&b1_raw)), Err(CarryRefusal::NotACoveredDebit(_))));
+
+    // 3. Another credit's carry: B's carry of payment 1, offered for its credit of payment 3 (B's position 3).
+    let b3_raw = raw(&f, "b", 3);
+    let a4_raw = raw(&f, "a", 4);
+    assert_eq!(
+        verified_carry(&record(&b1), &gb, &db, 3).expect_err("another credit's carry"),
+        CarryRefusal::OtherPosition { carry: 1, debit: 3 }
+    );
+    assert_eq!(
+        bind_to_credit(&carried, &debit_objects(&b3_raw), &debit_objects(&a4_raw), &root(&f, "a", 3))
+            .expect_err("another credit's objects"),
+        CarryRefusal::OtherClaim
+    );
+
+    // 4. A stale carry: B's debit carry at 2, offered for its credit at 3.
+    assert_eq!(
+        verified_carry(&record(&b2), &gb, &db, 3).expect_err("a stale carry"),
+        CarryRefusal::OtherPosition { carry: 2, debit: 3 }
+    );
+
+    // 5. Another device's carry: A's carry offered as B's, and B's carry where the credit names another device.
+    assert_eq!(verified_carry(&record(&a2), &gb, &db, 2).expect_err("A's carry as B's"), CarryRefusal::OtherRegister);
+    assert_eq!(verified_carry(&record(&b1), &gb, &[0x5B; 32], 1).expect_err("another device"), CarryRefusal::OtherDevice);
+    assert_eq!(verified_carry(&record(&b1), &ga, &da, 1).expect_err("B's carry as A's"), CarryRefusal::OtherRegister);
+
+    // 6. A tampered carry: one bit of its proof flipped, or the credit statement it gives altered.
+    let mut bytes = record(&b1);
+    let at = bind::CARRY_MAGIC.len() + 4 + 4 + b1.0.to_bytes().len() + 4 + 1000;
+    bytes[at] ^= 1;
+    match verified_carry(&bytes, &gb, &db, 1) {
+        Err(CarryRefusal::DoesNotVerify | CarryRefusal::NotACarryRecord(_)) => {}
+        other => panic!("a tampered carry is refused, not {other:?}"),
+    }
+    let mut forged = b1.clone();
+    if let Some(s) = forged.0.economic.as_mut() {
+        s.anchors = [0x7E; 32];
+    }
+    assert_eq!(verified_carry(&record(&forged), &gb, &db, 1).expect_err("a forged statement"), CarryRefusal::DoesNotVerify);
+    // The statement Core recomputes is the carry's own: a carry whose statement names other terms is refused.
+    let reworded = dsm::economic::payer_carry::CarriedState { terms: [0x7E; 32], ..carried.clone() };
+    assert_eq!(
+        bind_to_credit(&reworded, &debit_objects(&b1_raw), &debit_objects(&a2_raw), &a_root_1)
+            .expect_err("other terms"),
+        CarryRefusal::OtherCreditStatement
+    );
+
+    // 7. The credit's source: bound to a debit of A's it does not name (A's debit of payment 3), or to its own debit
+    // from another root before it, it is refused.
+    assert_eq!(
+        bind_to_credit(&carried, &debit_objects(&b1_raw), &debit_objects(&a4_raw), &root(&f, "a", 3))
+            .expect_err("a debit the credit does not name"),
+        CarryRefusal::OtherSource
+    );
+    match bind_to_credit(&carried, &debit_objects(&b1_raw), &debit_objects(&a2_raw), &root(&f, "a", 2)) {
+        Err(CarryRefusal::NotACoveredCredit(_) | CarryRefusal::OtherCreditStatement) => {}
+        other => panic!("the payer's debit from another root is refused, not {other:?}"),
+    }
+    // Objects of another credit under this credit's claim: refused.
+    let mut swapped = b1_raw.clone();
+    swapped.successor = b3_raw.successor.clone();
+    match bind_to_credit(&carried, &debit_objects(&swapped), &debit_objects(&a2_raw), &a_root_1) {
+        Err(CarryRefusal::NotACoveredCredit(_) | CarryRefusal::OtherCreditStatement) => {}
+        other => panic!("objects of another credit are refused, not {other:?}"),
+    }
+}
+
 /// The statement a carry states.
 fn carried_statement(n: &Node) -> econ_aggregation::EconomicStatement {
     n.0.economic.expect("a carry states its step")

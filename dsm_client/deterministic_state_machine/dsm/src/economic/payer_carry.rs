@@ -24,6 +24,13 @@
 //! `peer_lineage::validate_peer_step`. Nothing reads a position before the one
 //! asked about.
 //!
+//! A payee's credit is taken the same way, through the payee's own carry
+//! (a sender verifying its payee's release): of the payee's genesis and device
+//! at the credit's position, naming the credit's claim, its register set and
+//! its roots before and after, and giving the credit statement recomputed here
+//! from the credit's own objects and the payer's debit, the one this check
+//! accepted through the payer's carry ([`bind_to_credit`]).
+//!
 //! A missing carry, or one that does not verify or bind, is refused with a
 //! [`CarryRefusal`]. There is no other way in.
 //!
@@ -83,6 +90,15 @@ pub enum CarryRefusal {
     NotACoveredDebit(String),
     /// The source fact the carry gives is not the one the debit's terms give.
     OtherSourceFact,
+    /// The step is not a peer credit the carry covers: its objects do not
+    /// decode as one (a debit carry offered for a credit lands here).
+    NotACoveredCredit(String),
+    /// The credit's source is not the payer's debit this check accepted
+    /// through the payer's own carry.
+    OtherSource,
+    /// The credit statement the carry gives is not the one the credit's
+    /// objects and the payer's debit give.
+    OtherCreditStatement,
     /// The carry does not continue the state this receiver kept of the payer.
     NotTheKeptHead(String),
     /// Every candidate under the payer's locator was refused, each for its
@@ -116,6 +132,17 @@ impl core::fmt::Display for CarryRefusal {
             Self::OtherSourceFact => {
                 write!(f, "the carry's source fact is not the one the debit's terms give")
             }
+            Self::NotACoveredCredit(why) => {
+                write!(f, "the step is not a peer credit the carry covers: {why}")
+            }
+            Self::OtherSource => write!(
+                f,
+                "the credit's source is not the payer's debit accepted through the payer's carry"
+            ),
+            Self::OtherCreditStatement => write!(
+                f,
+                "the carry's credit statement is not the one the credit and the payer's debit give"
+            ),
             Self::NotTheKeptHead(why) => {
                 write!(f, "the carry does not continue the state kept of the payer: {why}")
             }
@@ -340,6 +367,107 @@ pub fn bind_to_debit(c: &CarriedState, d: &DebitObjects<'_>) -> Result<(), Carry
     let owed = vs::credit_facts::source(&claim.storage_set_id, &c.genesis, &c.device, c.position, &terms);
     if given != owed {
         return Err(CarryRefusal::OtherSourceFact);
+    }
+    Ok(())
+}
+
+/// The exact credit Core is accepting: its claim envelope and the four objects
+/// its manifest names, read by address, and the network the receiver
+/// verifies. The same fields as a debit's.
+pub type CreditObjects<'a> = DebitObjects<'a>;
+
+/// A verified carry bound to the credit Core is accepting: the claim it names
+/// is the credit's, of the payee's genesis, device and position and the
+/// credit's register set, from the credit witness's root before to its root
+/// after, the post-credit root the claim installs; and the credit statement
+/// it gives is the one recomputed from the credit's own objects and `payer`,
+/// the payer's debit this check accepted through the payer's carry, from
+/// `payer_root_prev`, the root before that debit the payer's carry proved.
+/// The credit must name that very debit as its source. A step that is not a
+/// peer credit is refused.
+pub fn bind_to_credit(
+    c: &CarriedState,
+    d: &CreditObjects<'_>,
+    payer: &DebitObjects<'_>,
+    payer_root_prev: &D32,
+) -> Result<(), CarryRefusal> {
+    let not_credit = |what: &str, e: vs::econ::Refused| {
+        CarryRefusal::NotACoveredCredit(format!("{what}: {e:?}"))
+    };
+    if crate::storage_cell::entry_digest(d.claim) != c.claim {
+        return Err(CarryRefusal::OtherClaim);
+    }
+    let (claim, _) = vs::econ::claim(d.claim).map_err(|e| not_credit("the claim", e))?;
+    if claim.genesis != c.genesis || claim.device != c.device || claim.position != c.position {
+        return Err(CarryRefusal::OtherClaim);
+    }
+    if claim.storage_set_id != c.register_set {
+        return Err(CarryRefusal::OtherRegisterSet);
+    }
+    let witness = vs::econ::credit_witness(d.witness).map_err(|e| not_credit("the witness", e))?;
+    if witness.root_prev != c.root_prev {
+        return Err(CarryRefusal::OtherRootBefore);
+    }
+    if witness.root != c.root || claim.root != c.root {
+        return Err(CarryRefusal::OtherRoot);
+    }
+    let (manifest, acceptance_addr) =
+        vs::econ::faucet_manifest(d.manifest).map_err(|e| not_credit("the manifest", e))?;
+    let (embedded_parent, c_dsm_plus) =
+        vs::econ::successor_pair(d.successor).map_err(|e| not_credit("the successor", e))?;
+    let (authority, _) =
+        vs::econ::authority(d.authority, &c.genesis, &c.device, &manifest.authority_position)
+            .map_err(|e| not_credit("the authority evidence", e))?;
+    // The payer's debit, as this check bound the payer's carry to it.
+    let (payer_claim, _) =
+        vs::econ::claim(payer.claim).map_err(|e| not_credit("the payer's claim", e))?;
+    let src = &witness.source;
+    if (src.peer_genesis, src.peer_devid, src.peer_position)
+        != (payer_claim.genesis, payer_claim.device, payer_claim.position)
+    {
+        return Err(CarryRefusal::OtherSource);
+    }
+    let payer_position_prev = payer_claim
+        .position
+        .checked_sub(1)
+        .ok_or(CarryRefusal::OtherSource)?;
+    let payer_step = vs::econ::debit_step_unsigned(&vs::econ::StepInputs {
+        network: payer.network,
+        storage_set_id: payer_claim.storage_set_id,
+        genesis: payer_claim.genesis,
+        device: payer_claim.device,
+        position_prev: payer_position_prev,
+        root_prev: *payer_root_prev,
+        claim: payer.claim,
+        manifest: payer.manifest,
+        witness: payer.witness,
+        successor: payer.successor,
+        authority: payer.authority,
+    })
+    .map_err(|e| not_credit("the payer's debit", e))?;
+    let position_prev = c
+        .position
+        .checked_sub(1)
+        .ok_or_else(|| CarryRefusal::NotACoveredCredit("a credit at position 0".into()))?;
+    let inputs = vs::econ_program::CreditInputs {
+        genesis: c.genesis,
+        device: c.device,
+        storage_set_id: claim.storage_set_id,
+        position_prev,
+        root_prev: c.root_prev,
+        c_dsm_plus,
+        embedded_parent,
+        manifest,
+        acceptance_addr,
+        witness,
+        amount: payer_step.successor.amount,
+        payer: &payer_step,
+        payer_position_prev,
+        payer_root_prev: *payer_root_prev,
+        authority,
+    };
+    if vs::econ_program::credit_statement(&inputs) != c.terms {
+        return Err(CarryRefusal::OtherCreditStatement);
     }
     Ok(())
 }

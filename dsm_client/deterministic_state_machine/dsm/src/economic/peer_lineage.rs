@@ -22,9 +22,11 @@
 //!    authenticated (manifest by content address, the AK its authority
 //!    evidence proves, the committed network's register set), and validated
 //!    with the SAME `advance_validated` any device runs;
-//! 4. binds the carry to that exact debit: its claim, its roots before and
-//!    after, its register set, and the source fact recomputed from the debit's
-//!    own terms.
+//! 4. binds the carry to that exact step: its claim, its roots before and
+//!    after, its register set, and for a debit the source fact recomputed from
+//!    the debit's own terms; for a credit (a sender checking its payee's
+//!    release) the credit statement recomputed from the credit's objects and
+//!    the payer's debit, the one this check accepted through the payer's carry.
 //!
 //! The receiver then keeps the peer's new head, from the proof
 //! (`Checked::kept_states`), and the carry it accepted
@@ -994,6 +996,10 @@ struct Verifier<'a> {
     proved: std::cell::RefCell<ProvedStates>,
     /// Every carry this check accepted a peer's step through.
     accepted_carries: std::cell::RefCell<Vec<crate::economic::payer_carry::AcceptedCarry>>,
+    /// Every debit this check accepted through its payer's carry, with the
+    /// root before it the carry proved: what a credit funded by it is bound
+    /// to.
+    bound_debits: std::cell::RefCell<BoundDebits>,
     /// What each step this check validated changed: its witness, or the claim a
     /// conditional position's resolution accepted. A wallet restored from its
     /// phrase folds its own (`replay_own_lineage`).
@@ -1056,6 +1062,7 @@ impl<'a> Verifier<'a> {
             kept: None,
             proved: std::cell::RefCell::new(std::collections::BTreeMap::new()),
             accepted_carries: std::cell::RefCell::new(Vec::new()),
+            bound_debits: std::cell::RefCell::new(std::collections::BTreeMap::new()),
             replayed: std::cell::RefCell::new(std::collections::BTreeMap::new()),
         })
     }
@@ -1924,8 +1931,10 @@ impl Verifier<'_> {
     /// the position is verified under the pinned engine and held to the peer
     /// and position, then to the head this receiver kept of the peer; the
     /// claim final at the cell routed from the root before it the carry proves
-    /// is the one it names; the carry is bound to that exact debit; and the
-    /// step is validated natively from that root in `role`. The first carry
+    /// is the one it names; the carry is bound to that exact step (a debit's
+    /// before the step is validated; a credit's after, to the payer's debit
+    /// its validation accepted through the payer's carry); and the step is
+    /// validated natively from that root in `role`. The first carry
     /// that passes is the one the step is accepted through, and the peer's new
     /// head is kept from it. No position before `position` is read.
     fn carried_step(
@@ -1972,18 +1981,54 @@ impl Verifier<'_> {
                     continue;
                 }
             };
-            match self.carried_debit_binds(&carried, &claim) {
-                Ok(()) => {}
+            let objects = match self.step_objects(&claim) {
+                Ok(objects) => objects,
                 Err(PeerLineageFailure::CarryRefused(refusal)) => {
                     refusals.push(refusal);
                     continue;
                 }
                 Err(other) => return Err(other),
+            };
+            // A debit's carry is bound before its step is validated. A credit's
+            // is bound once its step is: its source, the payer's debit, is
+            // accepted through the payer's own carry as the step validates,
+            // and the credit statement the carry gives names that debit.
+            let source = match carried_kind(&objects.witness) {
+                Ok(source) => source,
+                Err(refusal) => {
+                    refusals.push(refusal);
+                    continue;
+                }
+            };
+            if source.is_none() {
+                if let Err(refusal) = payer_carry::bind_to_debit(
+                    &carried,
+                    &objects.as_objects(self.expected_network_id),
+                ) {
+                    refusals.push(refusal);
+                    continue;
+                }
             }
             let step = self.full_step(genesis, device_id, position, &parent, &claim, role)?;
             if step.validated_root().economic_root() != carried.root {
                 refusals.push(CarryRefusal::OtherRoot);
                 continue;
+            }
+            if let Some(source) = source {
+                let bound = self.bound_debits.borrow().get(&source).cloned();
+                let Some((payer, payer_root_prev)) = bound else {
+                    refusals.push(CarryRefusal::OtherSource);
+                    continue;
+                };
+                if let Err(refusal) = payer_carry::bind_to_credit(
+                    &carried,
+                    &objects.as_objects(self.expected_network_id),
+                    &payer.as_objects(self.expected_network_id),
+                    &payer_root_prev,
+                ) {
+                    refusals.push(refusal);
+                    continue;
+                }
             }
             let accepted = ParentClaimRef::SingleRoot {
                 claim_ref: step.accepted_claim().claim_ref(),
@@ -2013,6 +2058,11 @@ impl Verifier<'_> {
                     position,
                     record,
                 });
+            if source.is_none() {
+                self.bound_debits
+                    .borrow_mut()
+                    .insert((*genesis, *device_id, position), (objects, carried.root_prev));
+            }
             return Ok(step);
         }
         Err(PeerLineageFailure::CarryRefused(match refusals.len() {
@@ -2056,16 +2106,15 @@ impl Verifier<'_> {
         })
     }
 
-    /// The debit's objects, read by the addresses its claim and manifest name,
-    /// and the carry bound to them ([`crate::economic::payer_carry::bind_to_debit`]):
-    /// a refusal is [`PeerLineageFailure::CarryRefused`]; an object not read
-    /// keeps the class its read failed in.
-    fn carried_debit_binds(
+    /// The step's objects, read by the addresses its claim and manifest name,
+    /// for its carry to be bound to: a step that is not a successor step is
+    /// [`PeerLineageFailure::CarryRefused`]; an object not read keeps the class
+    /// its read failed in.
+    fn step_objects(
         &self,
-        carried: &crate::economic::payer_carry::CarriedState,
         claim: &VerifiedEconomicRootClaim,
-    ) -> Result<(), PeerLineageFailure> {
-        use crate::economic::payer_carry::{bind_to_debit, CarryRefusal, DebitObjects};
+    ) -> Result<StepObjects, PeerLineageFailure> {
+        use crate::economic::payer_carry::CarryRefusal;
         let refused = |r: CarryRefusal| PeerLineageFailure::CarryRefused(r);
         let manifest_bytes = self.fetcher.immutable(
             TAG_DSM_ECONOMIC_ADMISSION_MANIFEST,
@@ -2093,18 +2142,13 @@ impl Verifier<'_> {
             TAG_DSM_ECONOMIC_AUTHORITY_EVIDENCE,
             &manifest.authority_evidence_addr,
         )?;
-        bind_to_debit(
-            carried,
-            &DebitObjects {
-                network: self.expected_network_id,
-                claim: claim.envelope_bytes(),
-                manifest: &manifest_bytes,
-                witness: &witness,
-                successor: &successor,
-                authority: &authority,
-            },
-        )
-        .map_err(refused)
+        Ok(StepObjects {
+            claim: claim.envelope_bytes().to_vec(),
+            manifest: manifest_bytes,
+            witness,
+            successor,
+            authority,
+        })
     }
 
     /// Keep `point` as the state of `(genesis, device_id)` proved at `position`.
@@ -2542,6 +2586,60 @@ impl Verifier<'_> {
 /// is then validated from it. Never a root a peer merely states.
 fn authenticated_root(position: u64, root: [u8; 32]) -> ValidatedEconomicRoot {
     ValidatedEconomicRoot::from_verifier_memo(position, root)
+}
+
+/// A step's claim and the four objects its manifest names, exact bytes.
+#[derive(Clone)]
+struct StepObjects {
+    claim: Vec<u8>,
+    manifest: Vec<u8>,
+    witness: Vec<u8>,
+    successor: Vec<u8>,
+    authority: Vec<u8>,
+}
+
+impl StepObjects {
+    fn as_objects<'s>(
+        &'s self,
+        network: &'s [u8],
+    ) -> crate::economic::payer_carry::DebitObjects<'s> {
+        crate::economic::payer_carry::DebitObjects {
+            network,
+            claim: &self.claim,
+            manifest: &self.manifest,
+            witness: &self.witness,
+            successor: &self.successor,
+            authority: &self.authority,
+        }
+    }
+}
+
+/// The debits a check accepted through their payers' carries, by payer and
+/// position, with the root before each.
+type BoundDebits = std::collections::BTreeMap<([u8; 32], [u8; 32], u64), (StepObjects, [u8; 32])>;
+
+/// What a carried step is, from its witness: a debit (no credit source,
+/// `None`), or a peer credit funded by the debit it names (`Some` of the
+/// payer's genesis, device and position). Any other step is not one a carry
+/// covers.
+fn carried_kind(
+    witness: &[u8],
+) -> Result<Option<([u8; 32], [u8; 32], u64)>, crate::economic::payer_carry::CarryRefusal> {
+    use crate::economic::payer_carry::CarryRefusal;
+    use crate::economic::credit::CreditSource;
+    let decoded = crate::economic::decode::decode_transition_witness(witness)
+        .map_err(|e| CarryRefusal::NotACoveredDebit(format!("the witness: {e}")))?;
+    match decoded.credit_sources.as_slice() {
+        [] => Ok(None),
+        [CreditSource::ValidatedPeerDebit(src)] => Ok(Some((
+            src.peer_genesis,
+            src.peer_devid,
+            src.peer_economic_position,
+        ))),
+        _ => Err(CarryRefusal::NotACoveredCredit(
+            "a step whose credit sources are not one peer's debit".into(),
+        )),
+    }
 }
 
 /// The parent a carried step is validated from: the root before it the carry
