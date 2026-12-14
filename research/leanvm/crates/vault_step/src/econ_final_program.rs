@@ -64,9 +64,12 @@ pub fn source() -> String {
     // The successor segment program's, after them (it reads the stream functions and the SPX256f check): the facts
     // node reads successor evidence with it.
     let (ss_consts, ss_defs) = crate::successor_seg_program::parts();
+    // The authority segment program's, after those (it reads the stream functions, the successor program's stream
+    // feed and the SPX256f check): a node reads authority evidence of any layout Core accepts with it.
+    let (as_consts, as_defs) = crate::authority_seg_program::parts();
     format!(
-        "{fact_consts}\n{consts}\n{sx_consts}\n{hx_consts}\n{bs_consts}\n{ss_consts}\n{functions}{fact_defs}\n\
-         {sx_functions}{sx_defs}\n{hx_functions}{hx_defs}\n{bs_defs}\n{ss_defs}\n{own}{defs}"
+        "{fact_consts}\n{consts}\n{sx_consts}\n{hx_consts}\n{bs_consts}\n{ss_consts}\n{as_consts}\n{functions}{fact_defs}\n\
+         {sx_functions}{sx_defs}\n{hx_functions}{hx_defs}\n{bs_defs}\n{ss_defs}\n{as_defs}\n{own}{defs}"
     )
 }
 
@@ -1278,6 +1281,7 @@ pub fn placeholders() -> BTreeMap<String, String> {
     let mut p = fact::placeholders(NAMESPACE, MEMBER_LEN);
     p.extend(crate::history::placeholders(crate::history::Kind::Fixed));
     p.extend(crate::successor_seg_program::own_placeholders());
+    p.extend(crate::authority_seg_program::placeholders());
     // Where the programs read each signature: its offset in the message each holds (the tag, a zero byte, then the
     // evidence; the merge's claim copy puts the claim at byte 106).
     let prefix = |tag: &[u8]| tag.len() + 1;

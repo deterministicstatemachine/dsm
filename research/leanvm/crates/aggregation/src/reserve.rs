@@ -169,7 +169,8 @@ pub fn extend<P: Prover>(parent: Option<&Proven>, envelope: &[u8], siblings: &[D
     };
     let step = work::<P>("the reserve step", &children, EconomicWork::ReserveStep(&rs))?;
     let authority_leaf =
-        work::<P>("the entry's authority leaf", &[], EconomicWork::Facts(&EconomicFacts { authority: Some(parts.entry_evidence.to_vec()), ..facts_of() }))?;
+        crate::authority::leaf::<P>(parts.entry_evidence, &r.entry.genesis, &r.entry.device, &r.entry.authority_position)
+            .map_err(|e| ReserveError::Node("the entry's authority leaf", e))?;
     let carry = work::<P>(
         "the reserve discharge",
         &[step.clone(), authority_leaf.clone()],

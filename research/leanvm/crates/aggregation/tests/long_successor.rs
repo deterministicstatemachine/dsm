@@ -199,7 +199,7 @@ fn faucet_carry(name: &str, first: &StepInputs<'_>, release: &[u8], long: Option
     let c1 = carry.0.economic.expect("the carry");
     history.append(&entry_of(&c1));
     let o = &faucet.owed;
-    let authority = work(&format!("{name}: the authority leaf"), &[], EconomicWork::Facts(&EconomicFacts { authority: Some(first.authority.to_vec()), ..leaf_of() }));
+    let authority = aggregation::authority::leaf_of::<StableProver>(first).unwrap_or_else(|e| panic!("{name}: the authority leaf: {e}"));
     let fs = stream::faucet_successor_fact(first.successor, &first.genesis, &first.device, &o[3].key).expect("Core's claim");
     let successor = match long {
         Some(p) => {

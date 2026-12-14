@@ -156,8 +156,11 @@ pub struct EconomicMerge {
 #[derive(Clone)]
 pub struct EconomicFacts {
     pub kids: Vec<(usize, Vec<[u8; 32]>)>,
-    /// Authority evidence whose fact the node states last: hashed to its address and opened in the program.
-    pub authority: Option<Vec<u8>>,
+    /// Research build: the authority evidence's fact, from the child that is the run of all its segments
+    /// ([`EconomicWork::AuthoritySegment`], mark 10, from its first byte to its last): the evidence read as Core reads
+    /// it, whatever its layout (`guests/auth_seg.py`), each walked object's signature verified in the segment holding
+    /// its bytes (`crate::authority::prove`). Its fact is the first of the node's own.
+    pub authority: Option<usize>,
     /// Successor evidence whose fact the node states after it: read as Core reads it, whatever its layout
     /// (`guests/succ_seg.py`), hashed to its address, its chain tip and operation digests computed in the program,
     /// its device's signature verified in it under the key over the digest given. At most one of `successor`,
@@ -218,6 +221,22 @@ pub struct EconomicSuccessorSegment<'a> {
     pub child: Option<usize>,
 }
 
+/// Research build: one segment of authority evidence in a node of its own (`vault_step::authority_seg_program`): the
+/// read as Core reads the evidence over the segment's bytes, under the walk the plan names, from the digest of the
+/// state the previous segment ended at (or the evidence's start) to the digest of the state it ends at or, the last,
+/// the authority fact. The first segment has no child; any other extends the child that is the run of the segments
+/// before it, or stands alone (no child), stating its range from the state it starts at, for a join
+/// ([`EconomicWork::AuthorityJoin`]) to put after the run before it.
+pub struct EconomicAuthoritySegment<'a> {
+    pub evidence: &'a [u8],
+    pub plan: &'a vault_step::authority_seg_program::Plan,
+    pub index: usize,
+    /// The authority fact the last segment states (`vault_step::authority_seg_program::Resolved::fact`).
+    pub fact: [u8; 32],
+    /// The child that is the run of the segments before this one; none for the first, or for one standing alone.
+    pub child: Option<usize>,
+}
+
 /// Research build: a discharge node: the carry among its children, whose owed list is the list its facts child
 /// states, owing nothing.
 pub struct EconomicDischarge {
@@ -249,6 +268,12 @@ pub enum EconomicWork<'a> {
     Discharge(&'a EconomicDischarge),
     SuccessorSegment(&'a EconomicSuccessorSegment<'a>),
     ReserveStep(&'a EconomicReserveStep),
+    /// Research build: a segment of authority evidence (`guests/auth_seg.py`): mark 10.
+    AuthoritySegment(&'a EconomicAuthoritySegment<'a>),
+    /// Research build: the range of authority evidence's read two children state (mark 10), the first (`.0`) not
+    /// ended, ending where the second (`.1`), not at the evidence's start, starts: from the first's start to the
+    /// second's end. It reads nothing.
+    AuthorityJoin(usize, usize),
     /// Research build: the head of a reserve release (Core's envelope), no child (`guests/econ_final.py`
     /// `fx_release_head`): every byte but the release's signature's past the header's block, the entry's signature
     /// verified, the release's checks. Its statement is mark 9, which the release leaf ([`EconomicFacts::release`])
@@ -716,6 +741,10 @@ fn aggregate_node<P: Prover>(
         hints.push("ec_sseg", vec![bit(matches!(economic_work, Some(EconomicWork::SuccessorSegment(_))))]);
         hints.push("ec_rstep", vec![bit(matches!(economic_work, Some(EconomicWork::ReserveStep(_))))]);
         hints.push("ec_rhead", vec![bit(matches!(economic_work, Some(EconomicWork::ReleaseHead(_))))]);
+        hints.push(
+            "ec_aseg",
+            vec![bit(matches!(economic_work, Some(EconomicWork::AuthoritySegment(_) | EconomicWork::AuthorityJoin(..))))],
+        );
         #[cfg(feature = "bound-pad")]
         {
             let pad = std::env::var("DBG_PAD")
@@ -778,6 +807,82 @@ fn aggregate_node<P: Prover>(
             ..EconomicStatement::default()
         });
     }
+    // Research build: a segment of authority evidence, as a successor segment: the first with no child, any other
+    // extending the run before it, whose statement the program reads from the cells it verified the child against.
+    if let Some(EconomicWork::AuthoritySegment(seg)) = economic_work {
+        let plan = seg.plan;
+        if seg.index >= plan.segments.len() {
+            return Err(AggregateError::InvalidInput("a segment the plan does not have"));
+        }
+        let mut w = vault_step::authority_seg_program::Streams::default();
+        plan.hints(seg.evidence, seg.index, &mut w);
+        for (name, entries) in w.into_entries() {
+            for entry in entries {
+                hints.push(&name, entry);
+            }
+        }
+        hints.push("ag_join", vec![bit(false)]);
+        let (own_from, to) = plan.digests(seg.index, &seg.fact);
+        let mut flags = [0u8; 32];
+        let from = match (seg.index, seg.child) {
+            (0, None) => {
+                flags[0] = 1;
+                own_from
+            }
+            (0, Some(_)) => return Err(AggregateError::InvalidInput("the evidence's first segment extends no run")),
+            (_, None) => {
+                hints.push("ag_alone", vec![bit(true)]);
+                own_from
+            }
+            (_, Some(child)) => {
+                hints.push("ag_alone", vec![bit(false)]);
+                let run = child_economic
+                    .get(child)
+                    .copied()
+                    .flatten()
+                    .ok_or(AggregateError::InvalidInput("a segment extends a child with an economic statement"))?;
+                hints.push("ag_extends", vec![count(child)]);
+                flags[0] = run.device[0];
+                run.network
+            }
+        };
+        flags[16] = u8::from(seg.index + 1 == plan.segments.len());
+        economic = Some(EconomicStatement {
+            kind: EconomicKind::AuthoritySegment,
+            network: from,
+            genesis: to,
+            device: flags,
+            ..EconomicStatement::default()
+        });
+    }
+    // Research build: a join of two ranges of authority evidence's read, reading nothing.
+    if let Some(EconomicWork::AuthorityJoin(left, right)) = economic_work {
+        let side = |i: usize| {
+            child_economic
+                .get(i)
+                .copied()
+                .flatten()
+                .filter(|s| s.kind == EconomicKind::AuthoritySegment)
+                .ok_or(AggregateError::InvalidInput("a join takes two children stating ranges of authority evidence"))
+        };
+        let (l, r) = (side(left)?, side(right)?);
+        if l.device[16] != 0 || r.device[0] != 0 || l.genesis != r.network {
+            return Err(AggregateError::InvalidInput("a join takes a range not ended and the range from where it ends"));
+        }
+        hints.push("ag_join", vec![bit(true)]);
+        hints.push("ag_left", vec![count(left)]);
+        hints.push("ag_right", vec![count(right)]);
+        let mut flags = [0u8; 32];
+        flags[0] = l.device[0];
+        flags[16] = r.device[16];
+        economic = Some(EconomicStatement {
+            kind: EconomicKind::AuthoritySegment,
+            network: l.network,
+            genesis: r.genesis,
+            device: flags,
+            ..EconomicStatement::default()
+        });
+    }
     // Research build: a reserve release's head, no child: its statement (mark 9) is what the release leaf reads.
     if let Some(EconomicWork::ReleaseHead(envelope)) = economic_work {
         use vault_step::econ_final_program as efp;
@@ -833,16 +938,15 @@ fn aggregate_node<P: Prover>(
             }
         }
         hints.push("fx_auth_on", vec![bit(facts.authority.is_some())]);
-        if let Some(evidence) = &facts.authority {
-            if evidence.len() != vault_step::econ_final_program::AUTHORITY_BYTES {
-                return Err(AggregateError::InvalidInput("authority evidence of another layout than the program's"));
-            }
-            for (name, entries) in vault_step::econ_final_program::authority_hints(evidence) {
-                for entry in entries {
-                    hints.push(&name, entry);
-                }
-            }
-            all.push(vault_step::econ_final_program::authority_fact_unchecked(evidence));
+        if let Some(child) = facts.authority {
+            // The child's cells are read as they are: the program refuses a child that is not a whole run.
+            let run = child_economic
+                .get(child)
+                .copied()
+                .flatten()
+                .ok_or(AggregateError::InvalidInput("an authority run names a child with an economic statement"))?;
+            hints.push("fx_auth_kid", vec![count(child)]);
+            all.push(run.genesis);
         }
         // Successor evidence, read as Core reads it whatever its layout (`guests/succ_seg.py`): a transfer's, a
         // credit's own, or a faucet claim's. One a node: an owed list never names two.

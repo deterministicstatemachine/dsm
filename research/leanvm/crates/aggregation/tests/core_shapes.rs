@@ -9,7 +9,8 @@
 //!   `vault_step::econ_program`): `accepts`, or `refuses: ` and its own words;
 //! - the fact function of the evidence's kind: `a fact` or `no fact`. Of successor evidence it is the stream
 //!   reference's (`vault_step::successor_stream::*_fact`), which reads the evidence as Core does, with no layout of
-//!   its own; of an authority or a release, `vault_step::econ_final_program::*_fact_of`;
+//!   its own; of an authority, Core's resolver's walk (`vault_step::authority_seg_program::resolve`), with no layout
+//!   of its own either; of a release, `vault_step::econ_final_program::release_fact_of`;
 //! - the guest prover on a facts leaf opening that evidence (`aggregate_economic_work` with `EconomicWork::Facts`):
 //!   `proves the fact`, `proves another fact`, `not written: ` and the node's words when its witness writer returns
 //!   before any proving, or `no proof` when the witness was written and proving failed.
@@ -18,7 +19,9 @@
 //! `not written`, it is the node's length check that refused, not a constraint of the program: the program has no
 //! layout for that length at all. Successor evidence is never `not written`: the node writes the read of whatever
 //! bytes it is given (`guests/succ_seg.py`, the leaf that decodes the evidence as Core does), and a refusal is the
-//! program's.
+//! program's. Authority evidence is never `not written` either: it is read in segments (`guests/auth_seg.py`,
+//! statement mark 10, `aggregation::authority::prove`) as Core's resolver reads it, and a facts node over the whole
+//! run states its fact.
 //!
 //! Successor evidence is also read in more than one proof ([`chain`]): each segment of its read in a node of its
 //! own over the run of the segments before it (statement mark 7), and the fact stated by a facts node over the
@@ -267,24 +270,58 @@ fn successor_refusal_site(evidence: &[u8]) -> &'static str {
     }
 }
 
-/// An authority's row: the step reference, the authority reference alone, the authority fact function, the guest on
-/// the authority leaf.
+/// An authority's row: the step reference, the authority reference alone, the authority fact (Core's resolver's walk,
+/// `vault_step::authority_seg_program::resolve`), the guest on the authority leaf: the run of the evidence's segments
+/// (`aggregation::authority::prove`, each proof under 2^24 committed words) and the facts node over it.
 fn authority_row(f: &Fields, variant: &str) -> [String; 5] {
     let s = step(f, variant);
     let i = &s.inputs;
     let alone = econ::authority(i.authority, &i.genesis, &i.device, &s.authority_position);
-    let expected = efp::authority_fact_of(i.authority);
-    let facts = EconomicFacts {
-        authority: Some(i.authority.to_vec()),
-        ..leaf_of()
-    };
+    let expected = vault_step::authority_seg_program::resolve(i.authority, &i.genesis, &i.device, &s.authority_position)
+        .ok()
+        .filter(|r| r.network == vault_step::facts::NETWORK)
+        .map(|r| r.fact());
+    if let (Some(fixed), Some(general)) = (efp::authority_fact_of(i.authority), expected) {
+        assert_eq!(fixed, general, "{variant}: the two readers' facts");
+    }
     [
         variant.into(),
         verdict(econ::debit_step(i)),
         verdict(alone),
         fact(expected).into(),
-        leaf(facts, expected),
+        authority_leaf(i, &s.authority_position, expected),
     ]
+}
+
+/// The guest prover on an authority leaf: the run of the evidence's segments, then the facts node over it.
+fn authority_leaf(i: &econ::StepInputs<'_>, position: &D32, expected: Option<D32>) -> String {
+    StableProver::init();
+    let run = match aggregation::authority::prove::<StableProver>(i.authority, &i.genesis, &i.device, position) {
+        Ok(run) => run,
+        Err(AggregateError::InvalidInput(why)) => return format!("not written: {why}"),
+        Err(AggregateError::ProvingFailed) => return "no proof".into(),
+        Err(other) => panic!("the authority run: {other:?}"),
+    };
+    for (k, ((claims, proof), (stats, ms))) in run.proofs.iter().zip(&run.stats).enumerate() {
+        assert!(proof.verify_economic(claims), "proof {k} verifies");
+        assert!(stats.total_committed < 1 << 24, "proof {k}: {} committed words", stats.total_committed);
+        eprintln!("an authority proof proven: {:?}, committed={} prove_ms={ms}", run.parts[k], stats.total_committed);
+    }
+    let facts = EconomicFacts { authority: Some(0), ..leaf_of() };
+    match aggregate_economic_work::<StableProver>(&[run.run().clone()], 1, EconomicWork::Facts(&facts)) {
+        Ok((claims, proof, _)) => {
+            assert!(proof.verify_economic(&claims), "the leaf's proof verifies");
+            let stated = claims.economic.expect("a facts node's statement").network;
+            if expected.is_some_and(|f| stated == vault_step::facts::list(&[f])) {
+                "proves the fact".into()
+            } else {
+                "proves another fact".into()
+            }
+        }
+        Err(AggregateError::InvalidInput(why)) => format!("not written: {why}"),
+        Err(AggregateError::ProvingFailed) => "no proof".into(),
+        Err(other) => panic!("the authority leaf: {other:?}"),
+    }
 }
 
 /// A faucet claim's row: the step reference, the release fact function, the guest on the release leaf, the faucet
@@ -325,7 +362,6 @@ fn rows<const N: usize>(rows: &[[&str; N]]) -> Vec<[String; N]> {
     rows.iter().map(|row| row.map(String::from)).collect()
 }
 
-const NO_AUTHORITY_LAYOUT: &str = "not written: authority evidence of another layout than the program's";
 const NO_RELEASE_LAYOUT: &str = "not written: a release of another layout than the program's";
 const NO_WHOLE_READ: &str =
     "not written: successor evidence past one proof's budget is read in segments (aggregation::successor::prove)";
@@ -428,8 +464,7 @@ fn register_at_1() -> ((EconomicClaims, AggregateProof), vault_step::history::Fi
     let c1 = carry.0.economic.expect("the carry");
     history.append(&entry_of(&c1));
     let o = &faucet.owed;
-    let authority = work(&[], EconomicWork::Facts(&EconomicFacts { authority: Some(first.authority.to_vec()), ..leaf_of() }))
-        .expect("the authority leaf");
+    let authority = aggregation::authority::leaf_of::<StableProver>(&first).expect("the authority leaf");
     let successor = work(
         &[],
         EconomicWork::Facts(&EconomicFacts {
@@ -685,20 +720,19 @@ fn core_accepts_and_the_guest_proves_shapes_2_3_and_4_through_step_merge_facts_a
 // ── Shape 6 ─────────────────────────────────────────────────────────────────
 
 /// SHAPE 6. Core accepts authority evidence of a device not alone in its tree, of two transitions, and of two
-/// delegations and two transitions. The guest has no layout for any of them.
+/// delegations and two transitions. The step reference accepts each, and the guest proves each one's fact: the
+/// evidence read in segments as Core's resolver reads it (`guests/auth_seg.py`).
 #[test]
-fn core_accepts_guest_refuses_authority_evidence_of_more_than_one_delegation_transition_or_device() {
+fn core_accepts_and_the_guest_proves_authority_evidence_of_more_than_one_delegation_transition_or_device() {
     let f = fields(AUTHORITY);
-    const TRANSITIONS: &str = "refuses: authority evidence of other than one transition has no reference here";
-    const DELEGATIONS: &str = "refuses: authority evidence of other than one delegation has no reference here";
     assert_eq!(
         ["device", "transition", "delegation"]
             .map(|v| authority_row(&f, v))
             .to_vec(),
         rows(&[
-            ["device", "accepts", "accepts", "no fact", NO_AUTHORITY_LAYOUT],
-            ["transition", TRANSITIONS, TRANSITIONS, "no fact", NO_AUTHORITY_LAYOUT],
-            ["delegation", DELEGATIONS, DELEGATIONS, "no fact", NO_AUTHORITY_LAYOUT],
+            ["device", "accepts", "accepts", "a fact", "proves the fact"],
+            ["transition", "accepts", "accepts", "a fact", "proves the fact"],
+            ["delegation", "accepts", "accepts", "a fact", "proves the fact"],
         ])
     );
 }
@@ -706,20 +740,19 @@ fn core_accepts_guest_refuses_authority_evidence_of_more_than_one_delegation_tra
 // ── Shape 7 ─────────────────────────────────────────────────────────────────
 
 /// SHAPE 7. Core accepts authority evidence that carries a later transition (signed or not) or a later delegation
-/// it never consults. The reference refuses each and the guest has no layout for any of them.
+/// it never consults. The step reference accepts each, and the guest proves each one's fact: the entries no walk
+/// reads are decoded and stepped over.
 #[test]
-fn core_accepts_guest_refuses_authority_evidence_carrying_entries_core_does_not_consult() {
+fn core_accepts_and_the_guest_proves_authority_evidence_carrying_entries_core_does_not_consult() {
     let f = fields(AUTHORITY_UNCONSULTED);
-    const TRANSITIONS: &str = "refuses: authority evidence of other than one transition has no reference here";
-    const DELEGATIONS: &str = "refuses: authority evidence of other than one delegation has no reference here";
     assert_eq!(
         ["transition", "unsigned", "delegation"]
             .map(|v| authority_row(&f, v))
             .to_vec(),
         rows(&[
-            ["transition", TRANSITIONS, TRANSITIONS, "no fact", NO_AUTHORITY_LAYOUT],
-            ["unsigned", TRANSITIONS, TRANSITIONS, "no fact", NO_AUTHORITY_LAYOUT],
-            ["delegation", DELEGATIONS, DELEGATIONS, "no fact", NO_AUTHORITY_LAYOUT],
+            ["transition", "accepts", "accepts", "a fact", "proves the fact"],
+            ["unsigned", "accepts", "accepts", "a fact", "proves the fact"],
+            ["delegation", "accepts", "accepts", "a fact", "proves the fact"],
         ])
     );
 }

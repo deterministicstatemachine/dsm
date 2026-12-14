@@ -1619,12 +1619,21 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
             lb[GEN ** (2 * c + 3)] = lb[GEN ** (2 * c + 1)]
     lb[GEN ** (2 * FX_KIDS + 2)] = lb[GEN ** (2 * FX_KIDS)]
     lb[GEN ** (2 * FX_KIDS + 3)] = lb[GEN ** (2 * FX_KIDS + 1)]
-    # The authority evidence's fact, after it.
+    # The authority evidence's fact, after it: the child that is the run of all the evidence's segments
+    # (guests/auth_seg.py, mark 10), from its first byte to its last, its end the fact. The evidence is read as Core
+    # reads it, whatever its layout, each walked object's signature verified in the segment holding its bytes. The
+    # value taken from the child is a cell of the statement this node verified it against.
     au = hint_witness("fx_auth_on")
     assert au * au == au
     if au == 1:
-        fa = fx_authority()
-        a0, a1 = fx_append(lb[GEN ** (2 * FX_KIDS + 2)], lb[GEN ** (2 * FX_KIDS + 3)], fa[0], fa[1])
+        xa = hint_witness("fx_auth_kid")
+        assert ncg != 1
+        assert log(xa) < log(ncg)
+        ak = cv * xa ** stride * GEN ** off
+        assert ak[GEN ** 0] == 10
+        assert ak[GEN ** 6] == 1
+        assert ak[GEN ** 7] == 1
+        a0, a1 = fx_append(lb[GEN ** (2 * FX_KIDS + 2)], lb[GEN ** (2 * FX_KIDS + 3)], ak[GEN ** 4], ak[GEN ** 5])
         lb[GEN ** (2 * FX_KIDS + 4)] = a0
         lb[GEN ** (2 * FX_KIDS + 5)] = a1
     else:

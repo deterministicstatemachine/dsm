@@ -636,161 +636,31 @@ pub struct Authority {
     pub addr: D32,
 }
 
-fn signed_object<'a>(object: &'a [u8], what: &'static str) -> Checked<(&'a [u8], &'a [u8])> {
-    let fields = proto_fields(object, &[], what)?;
-    known(&fields, 2, what)?;
-    Ok((proto_bytes(&fields, 1, what)?, proto_bytes(&fields, 2, what)?))
-}
-
-fn spx_key(c: &mut Cursor<'_>) -> Checked<[u8; spx::PK_BYTES]> {
-    require(c.u16()? == SPX256F, "UnknownSignatureAlg")?;
-    c.bytes()?.try_into().map_err(|_| Refused("KeyLengthMismatch"))
-}
-
-/// `DevTreeProof::from_bytes` and `verify`: the device id's leaf folds to `root`.
-fn in_device_tree(proof: &[u8], device: &D32, root: &D32) -> Checked<()> {
-    const WHAT: &str = "inclusion proof does not parse";
-    let mut c = Cursor::new(proof, WHAT);
-    let count = c.u32_le()? as usize;
-    let leaf_to_root = match c.u8()? {
-        0 => 0u8,
-        1 => 1,
-        _ => return Err(Refused(WHAT)),
-    };
-    require(c.u32_le()? as usize == count, WHAT)?;
-    let packed = c.take(count.div_ceil(8))?;
-    require(
-        count.is_multiple_of(8) || packed[packed.len() - 1] >> (count % 8) == 0,
-        WHAT,
-    )?;
-    require(c.bytes.len() as u64 == count as u64 * 32, WHAT)?;
-    let mut siblings = (0..count).map(|_| c.digest()).collect::<Checked<Vec<D32>>>()?;
-    if leaf_to_root == 0 {
-        siblings.reverse();
-    }
-    let mut acc = h(TAG_DEV_LEAF, &[device]);
-    for (i, sibling) in siblings.iter().enumerate() {
-        acc = if packed[i / 8] >> (i % 8) & 1 == 1 {
-            h(TAG_DEV_MERKLE, &[sibling, &acc])
-        } else {
-            h(TAG_DEV_MERKLE, &[&acc, sibling])
-        };
-    }
-    require(acc == *root, "P4: the device is not in the tree at the position")
-}
-
-/// `verify_authority_evidence` at `position`, for evidence of one delegation and one transition, without its two
-/// signature checks: the delegation's by the root key and the transition's by the delegated key are returned as
-/// owed, in that order.
+/// `verify_authority_evidence` at `position`, for authority evidence of any layout Core accepts
+/// (`authority_seg_program::resolve`: the bag of delegations consulted lazily, the transitions folded by predecessor
+/// edge to the position, the inclusion proof in either order). Every signature the resolver checks is checked; the
+/// two the fact names, the delegation's of the delegation the position's transition binds (by the root key) and
+/// that transition's (by the delegated key), are also returned, in that order.
 pub fn authority<'a>(
     evidence: &'a [u8],
     genesis: &D32,
     device: &D32,
     position: &D32,
 ) -> Checked<(Authority, [&'a [u8]; 2])> {
-    const WHAT: &str = "the authority evidence does not decode";
-    let fields = proto_fields(evidence, &[2, 3], WHAT)?;
-    known(&fields, 6, WHAT)?;
-    let params = proto_bytes(&fields, 1, WHAT)?;
-    let one = |number: u8, what: &'static str| -> Checked<&'a [u8]> {
-        let mut found = fields.iter().filter(|(n, _)| *n == number);
-        match (found.next(), found.next()) {
-            (Some((_, object)), None) => Ok(object),
-            _ => Err(Refused(what)),
-        }
-    };
-    let (delegation, delegation_signature) = signed_object(
-        one(
-            2,
-            "authority evidence of other than one delegation has no reference here",
-        )?,
-        WHAT,
-    )?;
-    let (transition, transition_signature) = signed_object(
-        one(
-            3,
-            "authority evidence of other than one transition has no reference here",
-        )?,
-        WHAT,
-    )?;
-    let inclusion = proto_bytes(&fields, 4, WHAT)?;
-    let key = proto_bytes(&fields, 5, WHAT)?;
-    let att_a = d32(proto_bytes(&fields, 6, WHAT)?, "atta is not 32 bytes")?;
-
-    // P0: the genesis the parameters recompute to, and its root key.
-    let mut c = Cursor::new(params, "genesis params do not decode");
-    c.envelope(CLASS_GENESIS_PARAMS, 1)?;
-    let _nonce = c.digest()?;
-    let network = c.bytes()?.to_vec();
-    let _genesis_version = c.u32()?;
-    let root_key = spx_key(&mut c)?;
-    c.end()?;
-    require(
-        h(TAG_GENESIS, &[params]) == *genesis,
-        "P0: presented genesis parameters do not recompute to g_o",
-    )?;
-
-    // P1: delegation 0, the genesis's, chained from the sentinel and active from it.
-    let mut c = Cursor::new(delegation, "delegation does not decode");
-    c.envelope(CLASS_DELEGATION, 1)?;
-    require(c.digest()? == *genesis, "P1: delegation bound to a different genesis")?;
-    require(
-        (c.u16()?, c.u16()?) == ROLE_ROOT_PROGRESSION,
-        "P1: not a supported root-progression role",
-    )?;
-    let delegated_key = spx_key(&mut c)?;
-    require(
-        c.u64()? == 0,
-        "P1: no delegation at number 0 with a genesis-sentinel activation",
-    )?;
-    require(
-        c.digest()? == h(TAG_DELEGATION_SENTINEL, &[]),
-        "P1: delegation 0 does not chain its predecessor",
-    )?;
-    require(
-        c.digest()? == h(TAG_TRANSITION_SENTINEL, &[]),
-        "P1: no delegation at number 0 with a genesis-sentinel activation",
-    )?;
-    c.end()?;
-
-    // P2, P3: the transition extends the sentinel under that delegation, and is the position.
-    let mut c = Cursor::new(transition, "transition does not decode");
-    c.envelope(CLASS_TRANSITION, 1)?;
-    require(c.digest()? == *genesis, "P2: transition bound to a different genesis")?;
-    require(
-        c.digest()? == h(TAG_TRANSITION_SENTINEL, &[]),
-        "P2: no transition extends the genesis sentinel",
-    )?;
-    let new_root = c.digest()?;
-    let _version_number = c.u64()?;
-    require(
-        c.digest()? == h(TAG_DELEGATION, &[delegation]),
-        "P2: transition is not bound to the applicable delegation",
-    )?;
-    c.end()?;
-    require(
-        h(TAG_TRANSITION, &[transition]) == *position,
-        "P3: the position is not on the chain",
-    )?;
-
-    // P5, P4: the key's device id, in the tree the transition installs, and the device asked about.
-    let proven = h(TAG_DEVID, &[key, &att_a]);
-    in_device_tree(inclusion, &proven, &new_root)?;
-    require(proven == *device, "DeviceMismatch")?;
-    let key = key
-        .try_into()
-        .map_err(|_| Refused("the proven key is not a claim's key length"))?;
-
+    let r = crate::authority_seg_program::resolve(evidence, genesis, device, position).map_err(Refused)?;
+    let m = r.walk.transitions.last().expect("a transition");
+    let d = &r.walk.delegations[m.delegation as usize];
+    let at = |(o, n): (u64, u64)| &evidence[o as usize..(o + n) as usize];
     let authority = Authority {
-        key,
-        network,
-        root_key,
-        delegation_sign_digest: h(TAG_DELEGATION_SIGN, &[delegation]),
-        delegated_key,
-        transition_sign_digest: h(TAG_TRANSITION_SIGN, &[transition]),
-        addr: h(TAG_AUTHORITY_EVIDENCE, &[evidence]),
+        key: r.key,
+        network: r.network.clone(),
+        root_key: r.root_key,
+        delegation_sign_digest: d.sign_digest,
+        delegated_key: d.key,
+        transition_sign_digest: m.sign_digest,
+        addr: r.addr,
     };
-    Ok((authority, [delegation_signature, transition_signature]))
+    Ok((authority, [at(r.signatures[0]), at(r.signatures[1])]))
 }
 
 // ── economic/peer_lineage.rs, economic/lineage.rs ───────────────────────────

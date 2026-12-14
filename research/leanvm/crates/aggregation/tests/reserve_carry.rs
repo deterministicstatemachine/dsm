@@ -140,7 +140,7 @@ fn claim(f: &Fields, row: &str) -> Claim {
     let o = &faucet.owed[3];
     let fa = efp::authority_fact_of(i.authority).expect("Core's authority");
     let succ = efp::faucet_successor_fact_unchecked(i.successor, &o.key, &o.message);
-    let la = made(&format!("{row} authority leaf"), work(&[], EconomicWork::Facts(&EconomicFacts { authority: Some(i.authority.to_vec()), ..facts(vec![]) })));
+    let la = aggregation::authority::leaf_of::<StableProver>(&i).unwrap_or_else(|e| panic!("{row} authority leaf: {e:?}"));
     let ls = made(
         &format!("{row} faucet successor leaf"),
         work(&[], EconomicWork::Facts(&EconomicFacts { faucet_successor: Some((i.successor.to_vec(), o.key, o.message)), ..facts(vec![]) })),
@@ -270,7 +270,7 @@ fn the_reserve_lineage_carry_proves_cores_lineage() {
         (made("A's claim at position 2: facts", work(&[ls3], EconomicWork::Facts(&facts(vec![(0, vec![succ3])])))), vec![succ3])
     } else {
         let fa3 = efp::authority_fact_of(i3.authority).expect("Core's authority");
-        let la3 = made("A's claim at position 2: authority leaf", work(&[], EconomicWork::Facts(&EconomicFacts { authority: Some(i3.authority.to_vec()), ..facts(vec![]) })));
+        let la3 = aggregation::authority::leaf_of::<StableProver>(&i3).unwrap_or_else(|e| panic!("A's claim at position 2: authority leaf: {e:?}"));
         (made("A's claim at position 2: facts", work(&[la3, ls3], EconomicWork::Facts(&facts(vec![(0, vec![fa3]), (1, vec![succ3])])))), vec![fa3, succ3])
     };
     let c3 = Claim { merge: m3, f12: f3, list12: list3, list12_position: g3.manifest.authority_position };

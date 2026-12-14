@@ -196,6 +196,12 @@ const BOUND_PAD: &str = "    dbg_pad = StackBuf(5)
 /// the release leaf reads (F_rel's cells but the address, the address's chaining values at the cut, the shift). Only
 /// the release leaf (a facts node, `fx_release_tail`) takes a child of mark 9.
 ///
+/// A slot with an authority segment (`ec_aseg`, research build) holds a run of authority evidence's segments (kind 10,
+/// `claims::EconomicKind::AuthoritySegment`; `guests/auth_seg.py`), as a successor segment's slot: cells 2, 3 the
+/// digest of the state the run starts from, 4, 5 the digest of the state it ends at or, ended, the authority fact, 6
+/// whether it starts the evidence, 7 whether it ends it. Only a facts node takes a run that both starts and ends the
+/// evidence, as the evidence's fact (`fx_facts`).
+///
 /// A slot with a merge holds a **carry** (kind 3): the node verified a child stated as a step, and the registered
 /// claim names that step's fields (`ef_carry`). It takes no storage evidence: which claim DSM accepted is the
 /// receiving endpoint's reading of the head's cell. The carry is the step's fields, cell 20 zero, the digest this node
@@ -223,10 +229,13 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
     ec_rhead = hint_witness("ec_rhead")
     assert ec_rhead * ec_rhead == ec_rhead
     assert (ec_on + ec_merge + ec_facts + ec_disch + ec_sseg + ec_rstep) * ec_rhead == 0
+    ec_aseg = hint_witness("ec_aseg")
+    assert ec_aseg * ec_aseg == ec_aseg
+    assert (ec_on + ec_merge + ec_facts + ec_disch + ec_sseg + ec_rstep + ec_rhead) * ec_aseg == 0
     # The window tables (TAB), filled where a node reads them: T_0, the SPX constants and T_1..T_3 in a merge, a facts
-    # list, a successor evidence segment, a reserve step and a release's head. The flags are exclusive, so their sum
-    # is one or zero.
-    ec_tab = ec_merge + ec_facts + ec_sseg + ec_rstep + ec_rhead
+    # list, a successor evidence segment, a reserve step, a release's head and an authority evidence segment. The
+    # flags are exclusive, so their sum is one or zero.
+    ec_tab = ec_merge + ec_facts + ec_sseg + ec_rstep + ec_rhead + ec_aseg
     if ec_tab == 1:
         sx_tab_fill0(tabs)
         sx_tab_fill123(tabs)
@@ -349,8 +358,73 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
                                 # leaf takes as a child.
                                 fx_release_head(own_econ)
                             else:
-                                for i in unroll(0, EC_CELLS):
-                                    own_econ[GEN ** i] = 0
+                                if ec_aseg == 1:
+                                    # Research build: authority evidence read in segments (guests/auth_seg.py),
+                                    # each node stating a range of the read, mark 10: cells 2,3 the digest of the
+                                    # state it starts from, 4,5 the digest of the state it ends at (the fact at
+                                    # the evidence's end), 6 whether it starts at the evidence's start state, 7
+                                    # whether it ends the evidence. A segment node reads one segment: the
+                                    # evidence's first, with no child; one that extends the child that is the run
+                                    # before it (not ended, whose end digest is this segment's start); or one
+                                    # standing alone, from the state it starts at. A join node reads nothing and
+                                    # states the range of two children, the first not ended, ending at the digest
+                                    # the second, not at the start, starts from. Only a facts node takes a whole
+                                    # range (first and last) as the evidence's fact.
+                                    ag_j = hint_witness("ag_join")
+                                    own_econ[GEN ** 0] = 10
+                                    own_econ[GEN ** 1] = 0
+                                    if ag_j == 1:
+                                        ag_a = hint_witness("ag_left")
+                                        ag_b = hint_witness("ag_right")
+                                        assert n_children_g != 1
+                                        assert log(ag_a) < log(n_children_g)
+                                        assert log(ag_b) < log(n_children_g)
+                                        ag_ca = child_vaults * ag_a ** VS_ALL * GEN ** EC_OFF
+                                        ag_cb = child_vaults * ag_b ** VS_ALL * GEN ** EC_OFF
+                                        assert ag_ca[GEN ** 0] == 10
+                                        assert ag_cb[GEN ** 0] == 10
+                                        assert ag_ca[GEN ** 7] == 0
+                                        assert ag_cb[GEN ** 6] == 0
+                                        assert ag_ca[GEN ** 4] == ag_cb[GEN ** 2]
+                                        assert ag_ca[GEN ** 5] == ag_cb[GEN ** 3]
+                                        own_econ[GEN ** 2] = ag_ca[GEN ** 2]
+                                        own_econ[GEN ** 3] = ag_ca[GEN ** 3]
+                                        own_econ[GEN ** 6] = ag_ca[GEN ** 6]
+                                        own_econ[GEN ** 4] = ag_cb[GEN ** 4]
+                                        own_econ[GEN ** 5] = ag_cb[GEN ** 5]
+                                        own_econ[GEN ** 7] = ag_cb[GEN ** 7]
+                                    else:
+                                        ag_f, ag_l, ag_i0, ag_i1, ag_o0, ag_o1 = as_segment()
+                                        if ag_f == 1:
+                                            own_econ[GEN ** 2] = ag_i0
+                                            own_econ[GEN ** 3] = ag_i1
+                                            own_econ[GEN ** 6] = 1
+                                        else:
+                                            ag_alone = hint_witness("ag_alone")
+                                            if ag_alone == 1:
+                                                own_econ[GEN ** 2] = ag_i0
+                                                own_econ[GEN ** 3] = ag_i1
+                                                own_econ[GEN ** 6] = 0
+                                            else:
+                                                ag_x = hint_witness("ag_extends")
+                                                assert n_children_g != 1
+                                                assert log(ag_x) < log(n_children_g)
+                                                ag_c = child_vaults * ag_x ** VS_ALL * GEN ** EC_OFF
+                                                assert ag_c[GEN ** 0] == 10
+                                                assert ag_c[GEN ** 7] == 0
+                                                assert ag_c[GEN ** 4] == ag_i0
+                                                assert ag_c[GEN ** 5] == ag_i1
+                                                own_econ[GEN ** 2] = ag_c[GEN ** 2]
+                                                own_econ[GEN ** 3] = ag_c[GEN ** 3]
+                                                own_econ[GEN ** 6] = ag_c[GEN ** 6]
+                                        own_econ[GEN ** 4] = ag_o0
+                                        own_econ[GEN ** 5] = ag_o1
+                                        own_econ[GEN ** 7] = ag_l
+                                    for i in unroll(8, EC_CELLS):
+                                        own_econ[GEN ** i] = 0
+                                else:
+                                    for i in unroll(0, EC_CELLS):
+                                        own_econ[GEN ** i] = 0
 "#;
 
 fn first_source() -> String {

@@ -160,13 +160,20 @@ const FIRST_PROGRAM_IV: &str = "7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa
 /// step at any position (`es_faucet`): Core accepts a faucet claim from any state its register holds, onto an absent
 /// or a present ERA balance (`write_set.rs` Credit arm: `post - pre == ERA_FAUCET_PAYOUT`), where the step proved the
 /// claim from the activation root alone; the step now takes the activation flag and the balance before as the credit
-/// step does: every earlier proof of the second program is unverifiable under it.
+/// step does: every earlier proof of the second program is unverifiable under it. Changed again by authority
+/// evidence of every layout Core accepts (`guests/auth_seg.py`, kind 10, the authority segment): Core's resolver takes
+/// any number of delegations and transitions, entries it never consults, every device of a multi-device identity and
+/// an inclusion proof of any sibling count, up to the store's 1 MiB, where the facts node read one layout of 100,294
+/// bytes; the evidence is now read in segments, each walked object's signature verified in the segment holding its
+/// bytes (a segment verifying a signature in a node of its own, joined to the run before it by a node that reads
+/// nothing), and the facts node's authority fact comes from a child that is the whole run (`fx_auth_on` with
+/// `fx_auth_kid`): every earlier proof of the second program is unverifiable under it.
 #[test]
 fn the_economic_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V2), SECOND_PROGRAM_IV);
 }
 
-const SECOND_PROGRAM_IV: &str = "1c22f56b24a012cbb19559db3d7382159d61b872756a856b94280b4c1880ac8a";
+const SECOND_PROGRAM_IV: &str = "b0ea023ed76dd82887ff2b2fd26b3a8d0ff836653992a9b8a8dc6386ef581a68";
 
 /// Beta's vault program as the vault engine (`leanvm-b3`, main) computes its IV, measured on main's build.
 const BETA_VAULT_ENGINE_FIRST_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";
@@ -1727,37 +1734,41 @@ fn a_facts_node_takes_only_facts_children() {
     );
 }
 
-/// Research build: a facts node opens Core's authority evidence (100,294 bytes) and states its fact, the one the
-/// merge owes for Core's step: the evidence hashed to its address, its structure Core's, P0 to P5 checked. Changed
-/// where Core's checks read it, each stating the fact of the changed bytes, it does not prove.
+/// Research build: Core's authority evidence (100,294 bytes) read in segments (`guests/auth_seg.py`, mark 10) and a
+/// facts node over the run states its fact, the one the merge owes for Core's step: the evidence hashed to its
+/// address, its structure Core's, P0 to P5 checked, each signature verified in the segment holding its bytes. Changed
+/// where Core's checks read it, and read under the walk of the original (the reference has none for the changed
+/// bytes), the segment holding the change does not prove.
 #[test]
 fn an_authority_leaf_proves_cores_evidence() {
+    use vault_step::authority_seg_program as ap;
     StableProver::init();
     let fields = vault_step::econ::vector_fields(ECONOMIC_VECTOR).expect("the vector");
-    let evidence = fields["authority"].to_vec();
+    let first = vault_step::econ::vector_first(&fields).expect("position 1").0;
+    let evidence = first.authority.to_vec();
+    let position = crate::authority::position_of(first.manifest).expect("the manifest");
     let fact = vault_step::econ_final_program::authority_fact_of(&evidence).expect("Core accepts its evidence");
-    let node = |evidence: Vec<u8>| {
-        let t = std::time::Instant::now();
-        let facts = EconomicFacts { kids: vec![], authority: Some(evidence), successor: None, credit_successor: None, faucet_successor: None, release: None, release_head: None, source: None, successor_run: None, reserve: None };
-        let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts));
-        if let Ok((_, proof, stats)) = &out {
-            eprintln!(
-                "AUTHORITY leaf: {} ms, cycles={}, proof={} B",
-                t.elapsed().as_millis(),
-                stats.cycles,
-                proof.to_bytes().len()
-            );
-        }
-        out.map(|(claims, proof, _)| (claims, proof))
-    };
-    let (claims, proof) = node(evidence.clone()).expect("Core's evidence");
+    let t = std::time::Instant::now();
+    let (claims, proof) =
+        crate::authority::leaf::<StableProver>(&evidence, &first.genesis, &first.device, &position).expect("Core's evidence");
+    eprintln!("AUTHORITY leaf: {} ms with its run", t.elapsed().as_millis());
     assert_eq!(claims.economic.map(|e| e.network), Some(vault_step::facts::list(&[fact])));
     assert!(proof.verify_economic(&claims), "the authority leaf verifies");
+    let walk = ap::resolve(&evidence, &first.genesis, &first.device, &position).expect("Core's evidence").walk;
     let changed = |what: &str, at: usize, to: u8| {
         let mut e = evidence.clone();
         e[at] = to;
         assert_ne!(e, evidence);
-        assert_eq!(node(e).err(), Some(AggregateError::ProvingFailed), "{what}");
+        // Each segment alone (the first from the start): the changed byte lies in one, which does not prove.
+        let plan = ap::Plan::new(&e, &walk, &ap::planned_cuts(&e, &walk, &ap::BUDGET));
+        for index in 0..plan.segments.len() {
+            let seg = EconomicAuthoritySegment { evidence: &e, plan: &plan, index, fact, child: None };
+            if let Err(err) = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::AuthoritySegment(&seg)) {
+                assert_eq!(err, AggregateError::ProvingFailed, "{what}");
+                return;
+            }
+        }
+        panic!("{what}: every segment proved");
     };
     changed("another role than root progression", 134 + 36 + 1, 2);
     changed("a delegation number other than 0", 134 + 46 + 64 + 7, 1);
@@ -2039,24 +2050,8 @@ fn a_release_leaf_proves_cores_release() {
     e[rs + 5] ^= 1;
     let other_head = head_of(&e).expect("a head proves whatever the release's signature is: the leaf verifies it");
     assert_eq!(leaf_over(other_head, envelope.clone()).err(), Some(AggregateError::ProvingFailed), "the head of another signature's first bytes");
-    let not_a_head = aggregate_economic_work::<StableProver>(
-        &[],
-        1,
-        EconomicWork::Facts(&EconomicFacts {
-            kids: vec![],
-            authority: Some(vault_step::econ::vector_first(&fields).expect("position 1").0.authority.to_vec()),
-            successor: None,
-            credit_successor: None,
-            faucet_successor: None,
-            release: None,
-            release_head: None,
-            source: None,
-            reserve: None,
-            successor_run: None,
-        }),
-    )
-    .map(|(claims, proof, _)| (claims, proof))
-    .expect("an authority leaf");
+    let not_a_head =
+        crate::authority::leaf_of::<StableProver>(&vault_step::econ::vector_first(&fields).expect("position 1").0).expect("an authority leaf");
     assert_eq!(leaf_over(not_a_head, envelope.clone()).err(), Some(AggregateError::ProvingFailed), "a child that is no head");
 }
 
@@ -2138,7 +2133,7 @@ fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfe
     // under RC_1 the release's two, and F_res is RC_1's fact.
     // (the authority's two, the device's S2, the release's two), and the merge verified S1. No signature is a fact.
     let o = &faucet.owed;
-    let leaf_a = timed("authority leaf", work(&[], EconomicWork::Facts(&EconomicFacts { authority: Some(first.authority.to_vec()), ..facts(vec![]) })));
+    let leaf_a = crate::authority::leaf_of::<StableProver>(&first).expect("the authority leaf");
     let fa = list_of(&leaf_a);
     let fa_fact = vault_step::econ_final_program::authority_fact_of(first.authority).expect("Core's authority");
     assert_eq!(fa, vault_step::facts::list(&[fa_fact]));
@@ -2173,7 +2168,7 @@ fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfe
     refused("two of the three owed facts", &n2);
     let reordered = timed("facts reordered", work(&[r.clone(), n2.clone()], EconomicWork::Facts(&facts(vec![(0, vec![rel]), (1, l12.clone())]))));
     refused("the three owed facts in another order", &reordered);
-    let one = timed("authority leaf again", work(&[], EconomicWork::Facts(&EconomicFacts { authority: Some(first.authority.to_vec()), ..facts(vec![]) })));
+    let one = crate::authority::leaf_of::<StableProver>(&first).expect("the authority leaf again");
     let r_more = timed("fact 3 and one more", work(&[r.clone(), one], EconomicWork::Facts(&facts(vec![(0, vec![rel]), (1, vec![fa_fact])]))));
     let extra = timed("facts with one more", work(&[n2.clone(), r_more], EconomicWork::Facts(&facts(vec![(0, l12.clone()), (1, vec![rel, fa_fact])]))));
     refused("the three owed facts and one more", &extra);
@@ -2571,6 +2566,82 @@ fn the_node_program_size() {
     }
 }
 
+/// Research build: authority evidence read in segments (`guests/auth_seg.py`, statement mark 10). A segment standing
+/// alone states its range from the state it starts at, never from the evidence's start; a join takes a range not
+/// ended and the range starting where it ends, not at the start; a facts node takes only a range from the start to
+/// the end. Each forged below is refused by the program, not by the node's own checks.
+#[test]
+fn authority_ranges_join_only_where_one_ends_and_the_next_starts() {
+    use vault_step::authority_seg_program as ap;
+    const ROWS: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/authority_range.bin");
+    StableProver::init();
+    let f = vault_step::econ::vector_fields(ROWS).expect("the rows");
+    let row = |name: &str| {
+        let g = |k: &str| -> &'static [u8] { f[format!("{name}_{k}").as_str()] };
+        let d = |k: &str| -> [u8; 32] { g(k).try_into().expect("32 bytes") };
+        let e = g("evidence");
+        let r = ap::resolve(e, &d("genesis"), &d("device"), &d("position")).expect("Core accepts it");
+        let plan = ap::Plan::planned(e, &r.walk);
+        (e, plan, r.fact())
+    };
+    let work = |kids: &[(EconomicClaims, AggregateProof)], w: EconomicWork<'_>| {
+        aggregate_economic_work::<StableProver>(kids, 1, w).map(|(c, p, _)| (c, p))
+    };
+    let refused = |what: &str, out: Result<(EconomicClaims, AggregateProof), AggregateError>| {
+        assert_eq!(out.err(), Some(AggregateError::ProvingFailed), "{what}");
+    };
+    let forge = |name: &'static str, value: u128| {
+        FORGE.with(|forge| *forge.borrow_mut() = Some(Box::new(move |hints: &mut Hints| *hints.entry_mut(name, 0) = vec![F128::from(value)])));
+    };
+    let (e, plan, fact) = row("two_a");
+    // Another identity's evidence (two_a's other device, two_b, has two_a's first segment byte for byte, so its
+    // second segment does join onto two_a's first: that run is two_b's evidence, and states two_b's fact).
+    let (e_b, plan_b, fact_b) = row("single");
+    assert_eq!(plan.segments.len(), 2);
+    let seg = |index: usize, child: Option<usize>| EconomicAuthoritySegment { evidence: e, plan: &plan, index, fact, child };
+    let r0 = work(&[], EconomicWork::AuthoritySegment(&seg(0, None))).expect("segment 0");
+    let a1 = work(&[], EconomicWork::AuthoritySegment(&seg(1, None))).expect("segment 1 alone");
+    let seg_b = EconomicAuthoritySegment { evidence: e_b, plan: &plan_b, index: 1, fact: fact_b, child: None };
+    let b1 = work(&[], EconomicWork::AuthoritySegment(&seg_b)).expect("another identity's segment 1 alone");
+    let run = work(&[r0.clone(), a1.clone()], EconomicWork::AuthorityJoin(0, 1)).expect("the join");
+    let facts = EconomicFacts { authority: Some(0), ..e_facts(vec![]) };
+    let leaf = work(std::slice::from_ref(&run), EconomicWork::Facts(&facts)).expect("the facts node over the join");
+    assert_eq!(leaf.0.economic.expect("a list").network, vault_step::facts::list(&[fact]));
+    let st = |n: &(EconomicClaims, AggregateProof)| n.0.economic.expect("a statement");
+    assert_eq!((st(&a1).device[0], st(&a1).device[16]), (0, 1), "a segment alone: not from the start, ended");
+
+    // A segment alone told it is the first: the state it starts from is not the start state.
+    forge("as_first", 1);
+    let mut stated = st(&a1);
+    stated.device[0] = 1;
+    super::hints::STATES.set(Some(stated));
+    refused("segment 1 alone as the first", work(&[], EconomicWork::AuthoritySegment(&seg(1, None))));
+    // A segment alone stated as from the start.
+    super::hints::STATES.set(Some(stated));
+    refused("segment 1 alone stated as from the start", work(&[], EconomicWork::AuthoritySegment(&seg(1, None))));
+    // The facts node over a range not from the start.
+    refused("facts over segment 1 alone", work(std::slice::from_ref(&a1), EconomicWork::Facts(&facts)));
+    // Joins: the children swapped (the first ended), the second from the start, the second another evidence's.
+    FORGE.with(|forge| {
+        *forge.borrow_mut() = Some(Box::new(|hints: &mut Hints| {
+            *hints.entry_mut("ag_left", 0) = vec![count(1)];
+            *hints.entry_mut("ag_right", 0) = vec![count(0)];
+        }))
+    });
+    refused("the join's children swapped", work(&[r0.clone(), a1.clone()], EconomicWork::AuthorityJoin(0, 1)));
+    FORGE.with(|forge| *forge.borrow_mut() = Some(Box::new(|hints: &mut Hints| *hints.entry_mut("ag_right", 0) = vec![count(0)])));
+    refused("a join whose second range is from the start", work(&[r0.clone(), a1.clone()], EconomicWork::AuthorityJoin(0, 1)));
+    FORGE.with(|forge| *forge.borrow_mut() = Some(Box::new(|hints: &mut Hints| *hints.entry_mut("ag_right", 0) = vec![count(2)])));
+    refused("a join onto another identity's segment", work(&[r0.clone(), a1.clone(), b1.clone()], EconomicWork::AuthorityJoin(0, 1)));
+    // The node's own checks refuse these before proving.
+    for (what, kids, w) in [
+        ("swapped", vec![a1.clone(), r0.clone()], EconomicWork::AuthorityJoin(0, 1)),
+        ("onto another identity's segment", vec![r0.clone(), b1.clone()], EconomicWork::AuthorityJoin(0, 1)),
+    ] {
+        assert!(matches!(work(&kids, w).err(), Some(AggregateError::InvalidInput(_))), "a join {what}");
+    }
+}
+
 /// Research build: successor evidence read in a chain of segments (`guests/succ_seg.py`, statement mark 7). Each
 /// segment after the first is bound to the run before it by that run's own proven statement: the same mark, not
 /// ended, ending at the digest this segment starts from; the run's start and whether it starts at the evidence's
@@ -2841,7 +2912,7 @@ fn e_faucet(first: &vault_step::econ::StepInputs<'_>, release: &[u8]) -> ENode {
     let rc1 = crate::reserve::extend::<StableProver>(None, release, &vault_step::history::Fixed::default().siblings(1))
         .unwrap_or_else(|e| panic!("RC_1: {e:?}"))
         .carry;
-    let la = e_made("authority leaf", e_work(&[], EconomicWork::Facts(&EconomicFacts { authority: Some(first.authority.to_vec()), ..e_facts(vec![]) })));
+    let la = crate::authority::leaf_of::<StableProver>(&first).expect("the authority leaf");
     let ls = e_made("faucet successor leaf", e_work(&[], EconomicWork::Facts(&EconomicFacts { faucet_successor: Some((first.successor.to_vec(), o.key, o.message)), ..e_facts(vec![]) })));
     let n2 = e_made("facts 1-2", e_work(&[la, ls], EconomicWork::Facts(&e_facts(vec![(0, vec![fa]), (1, vec![succ])]))));
     let all = e_made("facts 1-3", e_work(&[n2, rc1], EconomicWork::Facts(&EconomicFacts { reserve: Some(1), ..e_facts(vec![(0, vec![fa, succ])]) })));
@@ -2954,7 +3025,7 @@ fn the_narrowed_credit_proves_end_to_end_and_refuses_each_attack() {
     let b_auth = object("DSM/economic-authority-evidence/v1", &c.manifest.authority_addr);
     let b_succ = object("DSM/economic-dsm-successor-evidence/v1", &c.manifest.successor_addr);
     let fa_b = vault_step::econ_final_program::authority_fact_of(&b_auth).expect("B's authority");
-    let b_leaf = e_made("B authority leaf", e_work(&[], EconomicWork::Facts(&EconomicFacts { authority: Some(b_auth.clone()), ..e_facts(vec![]) })));
+    let b_leaf = crate::authority::leaf_at::<StableProver>(&b_auth, &c.manifest.authority_position).expect("B's authority leaf");
     let succ = || Some((b_succ.clone(), c.authority.key, credit_sign_digest(&c)));
     let fc = vault_step::econ_final_program::credit_successor_fact_unchecked(&b_succ, &c.authority.key, &credit_sign_digest(&c));
     let src_of = |n: &ENode| {
@@ -3251,7 +3322,7 @@ fn e_first_payment() -> EFirstPayment {
     let b_auth = object("DSM/economic-authority-evidence/v1", &c.manifest.authority_addr);
     let b_succ = object("DSM/economic-dsm-successor-evidence/v1", &c.manifest.successor_addr);
     let fa_b = vault_step::econ_final_program::authority_fact_of(&b_auth).expect("B's authority");
-    let b_leaf = e_made("B authority leaf", e_work(&[], EconomicWork::Facts(&EconomicFacts { authority: Some(b_auth.clone()), ..e_facts(vec![]) })));
+    let b_leaf = crate::authority::leaf_at::<StableProver>(&b_auth, &c.manifest.authority_position).expect("B's authority leaf");
     EFirstPayment { a2, b_merge, b_leaf, b_succ, key: c.authority.key, signed: credit_sign_digest(&c), fa_b }
 }
 
