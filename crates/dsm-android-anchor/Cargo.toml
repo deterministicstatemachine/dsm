@@ -21,6 +21,10 @@ crate-type = ["rlib", "staticlib", "cdylib"]
 # OFF by default. Compiles the appliance-factory install for paying and receiving offline and the
 # board setup (install.rs), and its JNI trigger. A default build can neither pay nor receive offline.
 on_device_installs = []
+# OFF by default. The test wallet's build (-PdsmTestApp=test) turns it on: the SDK proves the narrowed economic carry of
+# each admitted payment after native acceptance, as a benchmark (dsm_sdk feature econ-proof). Native acceptance is
+# unchanged with it on or off.
+econ-proof = ["dsm_sdk/econ-proof"]
 
 [dependencies]
 # The firmware's own measurement of the Non-secure app (the monitor's `measurement_ok`), checked
