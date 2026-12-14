@@ -66,9 +66,9 @@ fn dot_par(a: &[F128], b: &[F128]) -> F128 {
     )
 }
 
-/// A committed oracle: its codeword, kept whole, a row per domain point, and the Merkle tree over the rows.
+/// A committed oracle: its codeword, a row per domain point, and the Merkle tree over the rows.
 pub(crate) struct ProverData {
-    codeword: Vec<F64>,
+    codeword: Codeword,
     row_words: usize,
     /// The leaf's width. At level 0, `2^ell_0` `K` words, the last lane first, of which the row holds the committed
     /// lanes and the rest are zero. A deeper level's row is its leaf: `E` lanes, lane 0 first, two words each.
@@ -78,18 +78,74 @@ pub(crate) struct ProverData {
     tree: MerkleTree,
 }
 
+/// A committed oracle's codeword, as its openings read it.
+enum Codeword {
+    /// A deeper level's, kept whole.
+    Held(Vec<F64>),
+    /// Level 0's, not kept: the openings encode the message again, a coset at a time, for the rows the queries read.
+    /// Level 0's codeword is the largest buffer of a proof, the message's size times the inverse rate, and would
+    /// otherwise be held from the commitment through every reduction to the queries. The rows are the same function
+    /// of the same message, so the proof is the same.
+    Encoded { log_inv_rate: usize },
+}
+
 impl ProverData {
     fn block_len(&self) -> usize {
-        self.codeword.len() / self.row_words
+        self.tree.num_leaves()
     }
 
     pub(crate) fn root(&self) -> Hash {
         self.tree.root()
     }
 
-    /// The Merkle paths of the rows at `queries`.
-    fn open(&self, queries: &[usize]) -> Vec<MerklePath> {
-        self.tree.open(queries, &self.codeword, self.row_words, self.leaf_words, &self.hasher)
+    /// The Merkle paths of the rows at `queries`; `message` is level 0's committed message, which its rows are
+    /// encoded from again.
+    fn open(&self, queries: &[usize], message: Option<&[F64]>) -> Vec<MerklePath> {
+        let (rw, n, tree) = (self.row_words, self.tree.group_len(), &self.tree);
+        match &self.codeword {
+            Codeword::Held(codeword) => {
+                tree.open_groups(queries, |g| &codeword[g * n * rw..][..n * rw], rw, self.leaf_words, &self.hasher)
+            }
+            &Codeword::Encoded { log_inv_rate } => {
+                let message = message.expect("level 0's message, its rows encoded from it");
+                let mut groups: Vec<usize> = queries.iter().map(|&q| q / n).collect();
+                groups.sort_unstable();
+                groups.dedup();
+                let rows = self.encoded_rows(message, log_inv_rate, &groups);
+                let group_rows = |g: usize| {
+                    let k = groups.binary_search(&g).expect("a path's group was encoded");
+                    &rows[k * n * rw..][..n * rw]
+                };
+                tree.open_groups(queries, group_rows, rw, self.leaf_words, &self.hasher)
+            }
+        }
+    }
+
+    /// Level 0's codeword rows of `groups` (sorted, of [`MerkleTree::group_len`] rows each), end to end: each coset
+    /// holding one of their rows encoded from `message` on its own, and its rows of the groups kept.
+    fn encoded_rows(&self, message: &[F64], log_inv_rate: usize, groups: &[usize]) -> Vec<F64> {
+        let (rw, n) = (self.row_words, self.tree.group_len());
+        let log_domain = self.block_len().ilog2() as usize;
+        let coset_rows = self.block_len() >> log_inv_rate;
+        let ntt = AdditiveNttF64::standard(log_domain);
+        let mut rows = vec![F64::ZERO; groups.len() * n * rw];
+        for coset in 0..1usize << log_inv_rate {
+            let held = coset * coset_rows..(coset + 1) * coset_rows;
+            let wanted = |g: usize| (g * n..(g + 1) * n).filter(|r| held.contains(r));
+            if groups.iter().all(|&g| wanted(g).next().is_none()) {
+                continue;
+            }
+            let codeword = tracing::info_span!("NTT", kind = "base rows", log_domain, coset).in_scope(|| {
+                ntt.encode_lane_major_coset(message, rw, log_inv_rate, coset, &mut vec![(); coset_rows], |_, _| {})
+            });
+            for (k, &g) in groups.iter().enumerate() {
+                for r in wanted(g) {
+                    let at = (k * n + r - g * n) * rw;
+                    rows[at..at + rw].copy_from_slice(&codeword[(r - held.start) * rw..][..rw]);
+                }
+            }
+        }
+        rows
     }
 }
 
@@ -111,18 +167,18 @@ pub(crate) fn commit(message: &[F64], log_n: usize, log_inv_rate: usize) -> Prov
     let log_domain = log_rows + log_inv_rate;
     let hasher = LeafHasher::new(n_lanes, 1 << INITIAL_FOLDING_FACTOR);
     let mut leaves = parallel::filled(1 << log_domain, [0u8; OUT_LEN]);
-    let codeword = tracing::info_span!("NTT", kind = "base encode", log_domain, lanes = n_lanes).in_scope(|| {
-        AdditiveNttF64::standard(log_domain).encode_lane_major(
-            message,
-            n_lanes,
-            log_inv_rate,
-            &mut leaves,
-            |rows, out| hasher.hash(rows, out),
-        )
+    // A coset at a time, each dropped once its rows are hashed ([`Codeword::Encoded`]).
+    tracing::info_span!("NTT", kind = "base encode", log_domain, lanes = n_lanes).in_scope(|| {
+        let ntt = AdditiveNttF64::standard(log_domain);
+        for (coset, leaves) in leaves.chunks_exact_mut(1 << log_rows).enumerate() {
+            ntt.encode_lane_major_coset(message, n_lanes, log_inv_rate, coset, leaves, |rows, out| {
+                hasher.hash(rows, out)
+            });
+        }
     });
     let tree = tracing::info_span!("Merkle").in_scope(|| MerkleTree::from_leaves(leaves));
     ProverData {
-        codeword,
+        codeword: Codeword::Encoded { log_inv_rate },
         row_words: n_lanes,
         leaf_words: 1 << INITIAL_FOLDING_FACTOR,
         hasher,
@@ -149,7 +205,7 @@ fn commit_ext(message: &[F128], log_msg_cols: usize, log_lanes: usize, log_inv_r
         });
     let tree = tracing::info_span!("Merkle").in_scope(|| MerkleTree::from_leaves(leaves));
     ProverData {
-        codeword,
+        codeword: Codeword::Held(codeword),
         row_words,
         leaf_words: row_words,
         hasher,
@@ -266,7 +322,9 @@ pub(crate) fn open(ps: &mut ProverState, config: &WhirConfig, mut level0: LaneRo
     let levels = config.folds.len();
     fold_rounds(ps, &mut level0, 0, config.folds[0]);
     // `p`: the folded lane `P`, its `2^mu` low coefficients then the high ones; `w`: the weight over the low ones.
-    let (mut p, mut w) = level0.finish();
+    // `message`: the committed stack, which level 0's queries read their rows from, and nothing after them.
+    let (mut p, mut w, message) = level0.finish();
+    let mut message = Some(message);
     let mut oracle = committed;
     for level in 0..levels {
         if level > 0 {
@@ -286,7 +344,7 @@ pub(crate) fn open(ps: &mut ProverState, config: &WhirConfig, mut level0: LaneRo
             ps.add_scalars(&p);
             ps.grind(QUERY_GRINDING_BITS);
             let queries = sample_queries(ps, block_len, config.queries[level]);
-            ps.hint_merkle(oracle.open(&queries));
+            ps.hint_merkle(oracle.open(&queries, message.take().as_deref()));
             p.truncate(1 << mu);
             tracing::info_span!("Tail").in_scope(|| product_sumcheck(ps, p, w, 1, F128::ONE));
             return;
@@ -309,7 +367,7 @@ pub(crate) fn open(ps: &mut ProverState, config: &WhirConfig, mut level0: LaneRo
         ps.grind(QUERY_GRINDING_BITS);
         let queries = sample_queries(ps, block_len, config.queries[level]);
         let lambda = ps.sample();
-        ps.hint_merkle(oracle.open(&queries));
+        ps.hint_merkle(oracle.open(&queries, message.take().as_deref()));
         oracle = next;
 
         // (next level) `W += lambda eq(z, .) + sum_q lambda^(q+2) W_(x_q)`.
@@ -451,7 +509,8 @@ mod tests {
             for q in (0..20).map(|_| rng.next_u64() as usize % oracle.block_len()) {
                 let x = F64(q as u64);
                 // The row's lanes, lane 0 first, two words each, folded pairwise round by round.
-                let lanes = oracle.codeword[q * oracle.row_words..][..oracle.row_words].as_chunks::<2>().0.iter();
+                let Codeword::Held(codeword) = &oracle.codeword else { panic!("a deeper level's codeword is held") };
+                let lanes = codeword[q * oracle.row_words..][..oracle.row_words].as_chunks::<2>().0.iter();
                 let mut vals: Vec<F128> = lanes.map(|&[lo, hi]| F128::new(lo.0, hi.0)).collect();
                 for ch in &rounds {
                     let pairs = vals.as_chunks::<2>().0.iter();
