@@ -1,5 +1,6 @@
 # Vendored copy of the economic proving engine (leanvm-e1): see VENDORED_FROM and scripts/vendor_leanvm_econ.sh.
-# SDK-only (feature econ-proof). Core links research/leanvm (leanvm-b3) and never this copy.
+# Core links its verifier side only (aggregation, vault_step, verifier; DSM Amendment A47); the SDK links its
+# prover (feature econ-proof). Beta's vault engine is research/leanvm (leanvm-b3), pinned apart.
 [workspace]
 members = [
     "crates/aggregation",

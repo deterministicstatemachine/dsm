@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT OR Apache-2.0
 # ci/acceptance_lock.py: the acceptance lock (owner, 2026-11-04; changed by the
-# owner, 2026-11-15). See specs/README.md.
+# owner, 2026-11-15 and 2026-12-14). See specs/README.md.
 #
-# On 2026-11-15 the owner ruled that a receiver keeps each payer's last proven
-# state and checks the payer's steps from that state forward ("Yes, lift it"),
-# and gave permission to change this file ("Okay, I'm giving you permission to
-# change it."). The checks that refused a kept frontier (the A19 names), a loop
-# over a payer's positions and a second step beside the one asked for are gone
-# with that ruling, as are the one-hop tests whose assertions it reverses.
+# On 2026-12-14 the owner made proof-carrying acceptance mandatory, the second
+# authorization ("Yes, that's the second authorization. Make proof-carrying
+# acceptance mandatory ... Remove the old history-walk rule entirely. No
+# fallbacks, no weakened verification"; "Missing or invalid proofs must result
+# in rejection. No fallback acceptance path."): DSM Amendment A47. A receiver
+# accepts a payer's step only through the payer's carry, held to the head it
+# kept of the payer; the history walk of 2026-11-15 (Amendment A36) is gone
+# from acceptance, and its identifiers now stay out of the code.
 #
 # What stays locked: the amendments the owner never made (A31, S35) and A28's
-# first-spend exception stay out of the specifications, and the A31 walk's and
-# the first-spend exception's identifiers stay out of the code; the explainer
-# keeps Amendment A14, which still defines how each step is validated; and
-# this file changes only with the owner's words, so a copy that differs from
-# the reference is refused.
+# first-spend exception stay out of the specifications, and the A31 walk's,
+# the first-spend exception's and the A36 walk's identifiers stay out of the
+# code; the explainer keeps Amendment A14, which still defines how each step
+# is validated, and Amendment A47; Core's peer step check reads the payer's
+# carries and verifies and binds one before any step is accepted; and this
+# file changes only with the owner's words, so a copy that differs from the
+# reference is refused.
 #
 #   python3 ci/acceptance_lock.py [--root DIR] [--reference REF]
 #
@@ -35,7 +39,6 @@ SELF = "ci/acceptance_lock.py"
 CORE = "dsm_client/deterministic_state_machine"
 SOURCE_TREES = (f"{CORE}/dsm/src", f"{CORE}/dsm_sdk/src")
 
-# Not lifted by the 2026-11-15 ruling.
 FORBIDDEN_IDENTIFIERS = (
     # The A31 walk.
     "validated_to",
@@ -45,7 +48,26 @@ FORBIDDEN_IDENTIFIERS = (
     "VALIDATION_STEP_BUDGET",
     # A28's exception: a step at position 2 held to the step before it.
     "FIRST_SPEND_POSITION",
+    # The A36 walk of a payer's positions, removed by Amendment A47.
+    "walk_peer_to_head",
+    "KEPT_WALK_POSITIONS",
+    "PeerWalk",
+    "walked_step",
+    "walked_full_step",
+    "proved_below",
+    "walk_contact",
+    "walk_contacts",
+    "start_contact_walks",
 )
+
+# Amendment A47: Core's peer step check takes the payer's carries, and verifies
+# and binds one, before it accepts a step.
+PEER_LINEAGE = f"{CORE}/dsm/src/economic/peer_lineage.rs"
+PAYER_CARRY = f"{CORE}/dsm/src/economic/payer_carry.rs"
+REQUIRED_IN_CORE = {
+    PEER_LINEAGE: ("fetcher.payer_carries(", "verified_carry(", "bind_to_debit(", "CarryRefusal::Missing"),
+    PAYER_CARRY: ("verify_economic(", "econ_verifier::TAG"),
+}
 
 FORBIDDEN_AMENDMENTS = re.compile(r"Amendment (A31|S35)\b")
 
@@ -76,10 +98,20 @@ def check_identifiers(root, problems):
                     problems.append(f"{where}:{number}: {found.group(1)}")
 
 
+def check_carry_acceptance(root, problems):
+    for path, needles in REQUIRED_IN_CORE.items():
+        text = read(root, path, problems)
+        for needle in needles:
+            if text and needle not in text:
+                problems.append(f"{path}: no longer contains '{needle}' (DSM Amendment A47)")
+
+
 def check_specifications(root, problems):
     explainer = read(root, EXPLAINER, problems)
     if "Amendment A14" not in explainer:
         problems.append(f"{EXPLAINER}: no longer states 'Amendment A14'")
+    if "Amendment A47" not in explainer:
+        problems.append(f"{EXPLAINER}: no longer states 'Amendment A47'")
     if FORBIDDEN_RULE in explainer:
         problems.append(f"{EXPLAINER}: states A28's first-spend exception")
     for path in (EXPLAINER, SOFI, REQUIREMENTS):
@@ -107,6 +139,7 @@ def main():
 
     problems = []
     check_identifiers(root, problems)
+    check_carry_acceptance(root, problems)
     check_specifications(root, problems)
     if args.reference:
         check_self(root, args.reference, problems)
@@ -120,7 +153,7 @@ def main():
             "naming the change."
         )
         sys.exit(1)
-    print("acceptance lock: holds as the owner set it on 2026-11-15")
+    print("acceptance lock: holds as the owner set it on 2026-12-14")
 
 
 if __name__ == "__main__":

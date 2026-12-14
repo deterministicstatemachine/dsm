@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Copies the economic proving engine (leanvm-e1) into research/leanvm_econ, as a second, SDK-only copy beside
-# research/leanvm (beta's vault engine, leanvm-b3, which Core links and which this script never touches).
+# Copies the economic proving engine (leanvm-e1) into research/leanvm_econ, a second copy beside research/leanvm
+# (beta's vault engine, leanvm-b3, which Core links for vaults and which this script never touches). Core links this
+# copy's verifier side only (aggregation, vault_step, verifier: DSM Amendment A47); the SDK links its prover.
 #
 #   scripts/vendor_leanvm_econ.sh <source worktree> <commit>
 #
@@ -14,8 +15,12 @@
 # - The workspace version becomes ECON_VERSION, so Cargo keeps these packages apart from research/leanvm's (same
 #   names, semver-incompatible versions). The SDK names them under renamed keys (econ_aggregation, ...).
 # - Writes research/leanvm_econ/VENDORED_FROM with the source branch and commit.
-# - Refuses to run over uncommitted changes in research/leanvm_econ, and checks afterwards that research/leanvm and
-#   Core are as origin/main has them.
+# - Refuses to run over uncommitted changes in research/leanvm_econ, and checks afterwards that research/leanvm is as
+#   origin/main has it and that Core names no crate of this copy but its verifier side.
+# - Re-vendoring is mechanical: the program IV the copy computes is pinned in two places, Core's
+#   dsm/src/economic/payer_carry.rs and the SDK's sdk/econ_proof/engine.rs (ECON_PROGRAM_IV); a copy whose program
+#   changed fails Core's `the_economic_engine_is_pinned_apart_from_the_vault_engine` and the SDK's
+#   `the_two_engines_are_pinned_apart` until both are re-pinned.
 set -euo pipefail
 
 ECON_VERSION="0.4.0"
@@ -105,7 +110,8 @@ assert n == 1, "the workspace version"
 text = re.sub(r'# The language bindings[^\n]*\nexclude = \["bindings"\]\n', "", text)
 header = (
     "# Vendored copy of the economic proving engine (leanvm-e1): see VENDORED_FROM and scripts/vendor_leanvm_econ.sh.\n"
-    "# SDK-only (feature econ-proof). Core links research/leanvm (leanvm-b3) and never this copy.\n"
+    "# Core links its verifier side only (aggregation, vault_step, verifier; DSM Amendment A47); the SDK links its\n"
+    "# prover (feature econ-proof). Beta's vault engine is research/leanvm (leanvm-b3), pinned apart.\n"
 )
 open(dst, "w").write(header + text)
 PY
@@ -121,8 +127,14 @@ also: guests/, the workspace manifest (members trimmed, version $ECON_VERSION), 
 script: scripts/vendor_leanvm_econ.sh
 EOF
 
-if [ -n "$(git -C "$repo" diff origin/main -- research/leanvm dsm_client/deterministic_state_machine/dsm)" ]; then
-    echo "research/leanvm or Core differs from origin/main" >&2
+if [ -n "$(git -C "$repo" diff origin/main -- research/leanvm)" ]; then
+    echo "research/leanvm differs from origin/main" >&2
+    exit 1
+fi
+core_manifest="$repo/dsm_client/deterministic_state_machine/dsm/Cargo.toml"
+named="$(grep -o 'research/leanvm_econ/crates/[a-z_/]*' "$core_manifest" | sort -u | tr '\n' ' ')"
+if [ "$named" != "research/leanvm_econ/crates/aggregation research/leanvm_econ/crates/vault_step research/leanvm_econ/crates/verifier " ]; then
+    echo "Core names crates of research/leanvm_econ other than its verifier side: $named" >&2
     exit 1
 fi
 echo "vendored $full ($branch) into research/leanvm_econ at $ECON_VERSION"
