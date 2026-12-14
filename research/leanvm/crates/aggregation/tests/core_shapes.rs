@@ -263,18 +263,6 @@ fn debit_row(f: &Fields, variant: &str) -> [String; 4] {
     ]
 }
 
-/// Where the successor leaf (`guests/succ_seg.py`) refuses evidence Core accepts of an operation it has no fact
-/// for, from the evidence's own bytes: an operation whose tag is not a transfer's, a burn's or a faucet claim's has
-/// no arm (`ss_optag` holds the tag to the arm the prover names, and there are those three).
-fn successor_refusal_site(evidence: &[u8]) -> &'static str {
-    let fields = proto(evidence);
-    let operation = fields.iter().find(|(n, _)| *n == 4).map(|(_, v)| *v).expect("the operation");
-    match operation.first() {
-        Some(&econ::OP_TRANSFER) | Some(&econ::OP_BURN) | Some(&econ::OP_FAUCET_CLAIM) => panic!("an operation with an arm"),
-        _ => "ss_optag: no arm reads this operation's tag",
-    }
-}
-
 /// An authority's row: the step reference, the authority reference alone, the authority fact (Core's resolver's walk,
 /// `vault_step::authority_seg_program::resolve`), the guest on the authority leaf: the run of the evidence's segments
 /// (`aggregation::authority::prove`, each proof under 2^24 committed words) and the facts node over it.
@@ -549,16 +537,57 @@ impl Chain {
 
 /// One node of a chain: proven, its committed words printed, or `no proof` and which node.
 fn link(what: &str, children: &[Proven], w: EconomicWork<'_>) -> Result<Proven, String> {
+    link_signed(what, children, w, None)
+}
+
+/// [`link`] for a proof that verifies the device's signature `signature` under `key` over `signed`: its words also at
+/// Core's signature bound (16,830 chain steps, `long_successor`'s formula through the prover's layout), held under
+/// 2^24.
+fn link_signed(what: &str, children: &[Proven], w: EconomicWork<'_>, signature: Option<(&[u8; PK_BYTES], &D32, &[u8])>) -> Result<Proven, String> {
     match aggregate_economic_work::<StableProver>(children, 1, w) {
         Ok((claims, proof, stats)) => {
             assert!(proof.verify_economic(&claims), "{what}: the proof verifies");
             assert!(stats.total_committed < 1 << 24, "{what}: {} committed words", stats.total_committed);
-            eprintln!("CHAIN {what}: cycles={} committed={} proof={} B", stats.cycles, stats.total_committed, proof.to_bytes().len());
+            let bound = signature.map(|(key, signed, sig)| at_bound(&stats, key, signed, sig));
+            if let Some(bound) = bound {
+                assert!(bound < 1 << 24, "{what}: {bound} committed words at the signature bound");
+            }
+            eprintln!(
+                "CHAIN {what}: cycles={} committed={} at_bound={bound:?} proof={} B",
+                stats.cycles,
+                stats.total_committed,
+                proof.to_bytes().len()
+            );
             Ok((claims, proof))
         }
         Err(AggregateError::ProvingFailed) => Err(format!("no proof: {what}")),
         Err(other) => panic!("{what}: {other:?}"),
     }
+}
+
+/// The committed words of a proof holding one signature at Core's signature bound: the rows its real chain steps
+/// leave short added to BLAKE3, its digits equal to 15 added back to JUMP and taken back from MUL
+/// (`long_successor::at_bound`).
+fn at_bound(s: &isa::Stats, key: &[u8; PK_BYTES], signed: &D32, signature: &[u8]) -> usize {
+    let walk = vault_step::spx::walk(key, signed, signature);
+    let (mut message, mut steps, mut d15) = (walk.fors_pk, 0u32, 0u32);
+    for root in &walk.roots {
+        let digits = vault_step::spx::wots_digits(&message);
+        steps += digits.iter().map(|d| 15 - d).sum::<u32>();
+        d15 += digits.iter().filter(|&&d| d == 15).count() as u32;
+        message = *root;
+    }
+    let committed_of = |memory: usize, rows: [usize; 7]| -> usize {
+        let l = lean_vm_core::cpu::layout_of(19, memory.next_power_of_two().trailing_zeros() as usize, rows);
+        l.placements.iter().filter(|p| p.n_vars != usize::MAX).map(|p| 1usize << p.n_vars).sum()
+    };
+    let mut r = s.table_heights;
+    r[6] += (16_830 - steps) as usize;
+    r[4] += d15 as usize;
+    r[1] -= 2 * d15 as usize;
+    let jump = committed_of(s.memory_used, r);
+    r[1] += 2 * 1088;
+    jump.max(committed_of(s.memory_used, r))
 }
 
 /// The evidence's read cut at `cuts` (`successor_seg_program::Plan`, which checks nothing) and proven as a chain:
@@ -580,7 +609,9 @@ fn chain(name: &str, evidence: &[u8], cuts: &[u64], key: [u8; PK_BYTES], signed:
         }
     }
     let before = [run.expect("the run before the last segment")];
-    let over_run = link(&format!("{name} segment {} of {n}", n - 1), &before, EconomicWork::SuccessorSegment(&seg(n - 1))).and_then(|whole| {
+    let sig = stream::read(evidence).ok().map(|summary| stream::signature(evidence, &summary).to_vec());
+    let signer = sig.as_deref().map(|s| (&key, &signed, s));
+    let over_run = link_signed(&format!("{name} segment {} of {n}", n - 1), &before, EconomicWork::SuccessorSegment(&seg(n - 1)), signer).and_then(|whole| {
         let st = whole.0.economic.expect("a run's statement");
         assert_eq!((st.kind, st.device[0], st.device[16]), (EconomicKind::Successor, 1, 1), "{name}: a run from the first byte to the last");
         link(
@@ -591,7 +622,7 @@ fn chain(name: &str, evidence: &[u8], cuts: &[u64], key: [u8; PK_BYTES], signed:
     });
     let here = Some((evidence.to_vec(), key, signed));
     let (successor, credit_successor) = if credit { (None, here) } else { (here, None) };
-    let with_last = link(
+    let with_last = link_signed(
         &format!("{name} facts with segment {} of {n}", n - 1),
         &before,
         EconomicWork::Facts(&EconomicFacts {
@@ -600,15 +631,49 @@ fn chain(name: &str, evidence: &[u8], cuts: &[u64], key: [u8; PK_BYTES], signed:
             successor_run: Some(SuccessorRun { child: 0, cuts: cuts.to_vec() }),
             ..leaf_of()
         }),
+        signer,
     );
     Chain { segments: n, over_run, with_last }
 }
 
-/// Cuts at a third and at two thirds of the bytes before the device's signature field: inside the longest run
-/// where the evidence has a long one.
-fn thirds(evidence: &[u8]) -> [u64; 2] {
+/// `cuts` with the last segment held to the planner's budget for a last segment (`sp::BUDGET.last`): the last segment
+/// verifies the device's signature, and past that budget it is over 2^24 at Core's signature bound
+/// (`signature_200000` cut at two thirds: 16,711,680 words, margin 65,536; cut once at 100,000: 19,038,208). When what
+/// is left after the last cut hashes more, the last cut moves to (or, if it falls before two thirds of what is left,
+/// one more cut is put at) the first place from which it does not. What is proven is the same evidence's fact; only
+/// where the read is cut changes.
+fn held_to_last(evidence: &[u8], cuts: &[u64]) -> Vec<u64> {
     let field = sp::Plan::new(evidence, &[]).segments.last().expect("a segment").to.p;
-    [field / 3, 2 * field / 3]
+    let last_of = |cut: u64, before: &[u64]| {
+        let mut all = before.to_vec();
+        all.push(cut);
+        *sp::hashed(evidence, &sp::Plan::new(evidence, &all)).last().expect("a last segment")
+    };
+    let (&after, before) = cuts.split_last().expect("a cut");
+    if last_of(after, before) <= sp::BUDGET.last {
+        return cuts.to_vec();
+    }
+    // The least cut after the last one given whose last segment is within the budget (the budget holds the signature
+    // field and more, so the cut just before the field is).
+    let (mut lo, mut hi) = (after, field);
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if last_of(mid, cuts) <= sp::BUDGET.last { hi = mid } else { lo = mid }
+    }
+    let mut held = cuts.to_vec();
+    if after >= 2 * field / 3 {
+        *held.last_mut().expect("a cut") = hi;
+    } else {
+        held.push(hi);
+    }
+    held
+}
+
+/// Cuts at a third and at two thirds of the bytes before the device's signature field (inside the longest run where
+/// the evidence has a long one), the last segment held to its budget ([`held_to_last`]).
+fn thirds(evidence: &[u8]) -> Vec<u64> {
+    let field = sp::Plan::new(evidence, &[]).segments.last().expect("a segment").to.p;
+    held_to_last(evidence, &[field / 3, 2 * field / 3])
 }
 
 /// SHAPES 2, 3 and 4, every variant, through the whole route of a step: Core's step at position 2 proven extending
@@ -785,25 +850,42 @@ fn core_accepts_guest_proves_a_release_with_another_entry() {
 /// SHAPE 9 and SHAPE 1. Core accepts a token's creation, which credits the whole supply from the token's genesis
 /// release, and then a transfer of that token.
 ///
-/// - `create`: no step kind takes a creation (the step reference refuses it) and no facts kind opens one. The
-///   successor read has three arms for an operation's tag, a transfer's, a burn's and a faucet claim's, and holds the
-///   tag to the arm (`ss_optag`): no proof, in segments or as the SDK proves it (the leaf refuses a whole read of it,
-///   being past one proof's budget). The stream reference has no read of it either.
+/// - `create`: the step reference accepts it as a creation (`econ::create_step`: the fee debit, the record inserted,
+///   the supply credited from the genesis release, its anchored policy naming the register as creator and its supply
+///   the credit's), and as a debit refuses it. Its two owed facts prove: the creation's successor fact (the read's
+///   CreateToken arm, the device's signature verified in the proof holding its bytes) as the SDK proves it, and the
+///   anchored policy's fact (the policy re-hashed to the token, parsed, releasing all its supply at creation) as the
+///   run of its segments. The step program on it is `vault_step`'s `token_create_steps`; its step, merge and
+///   discharge through the node on a register with its carry before it are `token_create.rs` (this vector holds no
+///   carry K_1 for its register).
 /// - `send`: the stream reference reads it and has its fact, as Core accepts it; the step reference accepts it; the
 ///   leaf parses the carried policy as Core's `parse_token_policy` does, hashes it to the operation's commit, finds
 ///   the token transferable, and proves the fact, whole, in segments and as the SDK proves it.
 #[test]
 fn core_accepts_a_token_creation_and_a_transfer_of_it_the_guest_proves_the_transfer() {
     let f = fields(TOKEN);
-    // The creation, read in segments: no proof, in the segment that holds the operation's tag, the first of three.
+    // The creation: the step reference accepts it, and its two owed facts prove.
     let s = step(&f, "create");
     let i = &s.inputs;
+    let policy = f["policy"];
+    let created = econ::create_step(i, policy).unwrap_or_else(|e| panic!("create: the step reference: {}", e.0));
+    assert_eq!(created.witness.policy_commit, d32(f["policy_commit"]), "create: the token created");
+    assert_eq!(created.witness.root, d32(f["create_root"]), "create: the root Core's witness names");
     let signed = signed_in(i.successor, &i.genesis, &i.device, &s.key);
-    let chained = chain("create", i.successor, &thirds(i.successor), s.key, signed, false);
-    let refused = Err("no proof: create segment 0 of 3".to_string());
-    assert_eq!(chained.lists(), [refused.clone(), refused], "create: read in segments");
-    let sdk = aggregation::successor::prove::<StableProver>(i.successor, s.key, signed, aggregation::successor::Of::Debit);
-    assert!(sdk.is_err(), "create: as the SDK proves it");
+    let fact_cs = stream::create_successor_fact(i.successor, &i.genesis, &i.device, &s.key).expect("the reference's fact");
+    let sdk = aggregation::successor::prove::<StableProver>(i.successor, s.key, signed, aggregation::successor::Of::Debit)
+        .unwrap_or_else(|e| panic!("create: as the SDK proves it: {e}"));
+    assert_eq!(sdk.facts.0.economic.expect("a list").network, vault_step::facts::list(&[fact_cs]), "create: its successor fact");
+    let fact_policy = stream::anchored_policy_fact(policy, &created.witness.policy_commit).expect("the reference's fact");
+    let (_, run, _) = aggregation::successor::prove_policy::<StableProver>(policy, created.witness.policy_commit)
+        .unwrap_or_else(|e| panic!("create: the anchored policy: {e}"));
+    let policy_facts = link(
+        "create: the anchored policy's facts",
+        &[run],
+        EconomicWork::Facts(&EconomicFacts { successor_run: Some(SuccessorRun { child: 0, cuts: vec![] }), ..leaf_of() }),
+    )
+    .expect("the anchored policy's fact");
+    assert_eq!(policy_facts.0.economic.expect("a list").network, vault_step::facts::list(&[fact_policy]), "create: its policy fact");
     // The transfer of the created token: its fact, in segments and as the SDK proves it.
     let s = step(&f, "send");
     let i = &s.inputs;
@@ -814,25 +896,21 @@ fn core_accepts_a_token_creation_and_a_transfer_of_it_the_guest_proves_the_trans
     assert_eq!(chained.lists(), [list.clone(), list], "send: read in segments");
     let sdk = aggregation::successor::prove::<StableProver>(i.successor, s.key, signed, aggregation::successor::Of::Debit);
     assert!(sdk.is_ok(), "send: as the SDK proves it");
-    let create = {
-        let [name, reference, fact, guest] = debit_row(&f, "create");
-        let site = successor_refusal_site(step(&f, "create").inputs.successor);
-        [name, reference, fact, guest, site.to_string()]
-    };
+    // As a debit: the step reference refuses the creation, and its evidence has no debit's fact.
+    let create = debit_row(&f, "create");
     let [name, reference, fact, guest] = debit_row(&f, "send");
     assert_eq!(
-        vec![create, [name, reference, fact, guest, String::new()]],
+        vec![create, [name, reference, fact, guest]],
         rows(&[
             [
                 "create",
                 "refuses: a pure debit is exactly one balance mutation",
                 "no fact",
-                // The creation's evidence is past one proof's budget, so the leaf refuses to read it whole before
-                // proving; read in segments it has no proof (above).
-                NO_WHOLE_READ,
-                "ss_optag: no arm reads this operation's tag",
+                // The leaf reads it as the creation it is and states the creation's fact (`create_successor`, its own
+                // tag), which no debit's carry owes: no debit's fact is proven of it.
+                "proves another fact",
             ],
-            ["send", "accepts", "a fact", "proves the fact", ""],
+            ["send", "accepts", "a fact", "proves the fact"],
         ])
     );
 }
@@ -1053,6 +1131,7 @@ fn the_guest_proves_the_fact_of_every_mutated_evidence_core_accepts_as_a_chain()
         let v = named(name);
         let fact = stream::successor_fact(v.evidence, &m.genesis, &m.device, &m.key).expect("the reference's fact");
         let list = vault_step::facts::list(&[fact]);
+        let cuts = held_to_last(v.evidence, &cuts);
         let chained = chain(&format!("{name} cut at {cuts:?}"), v.evidence, &cuts, m.key, as_read(&m, v.evidence).1, false);
         assert_eq!((chained.segments, chained.lists()), (cuts.len() + 1, [Ok(list), Ok(list)]), "{name} cut at {cuts:?}");
     }

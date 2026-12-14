@@ -5,12 +5,13 @@
 //! `parse_token_policy` parses it and hashed to the operation's commit in the proofs holding its bytes, each proof
 //! under 2^24 committed words, the device's signature verified in the proof holding its bytes.
 //!
-//! - Every accepted row whose evidence moves a token (`a3`, `a4`, `a5`, `a6`, `b4`, `c3`, `d4` as a debit's, `b2`,
+//! - Every accepted row whose evidence moves a token (`a3`, `a4`, `a5`, `a6`, `b4`, `c3`, `d4`, `g3` as a debit's
+//!   (`g3`: a key-heavy policy built with Core's producer, the evidence at the store's cap), `b2`,
 //!   `b3` as a credit's own evidence): the fact the stream reference states of it, its proofs, each one's committed
 //!   words (the last at Core's signature bound, 16,830 chain steps) and the margin under 2^24, and the time.
 //! - Every refused row whose evidence carries a token move (`r_*` of kind `debit` or `burn`): no proof of any fact.
 //!
-//! The creations (`create` rows) are not read here: no step kind takes a creation yet.
+//! The creations (`create` rows) are proven in `token_create.rs`.
 
 use aggregation::successor::{self as succ, Of};
 use isa::{Prover, Stats};
@@ -158,13 +159,12 @@ fn every_accepted_token_move_proves_its_fact() {
         let t = std::time::Instant::now();
         let p = succ::prove::<StableProver>(r.evidence, r.key, signed, of(&r)).unwrap_or_else(|e| panic!("{}: {e}", r.name));
         let ms = t.elapsed().as_millis();
-        let n = p.count();
         let (steps, d15) = steps_and_d15(&r.key, &signed, stream::signature(r.evidence, &summary));
         let mut worst = 0;
         for (k, (s, pms)) in p.stats.iter().enumerate() {
-            // The device's signature is verified in the last segment's proof: the facts node's when there is one proof,
-            // else the last segment's (the stats' second to last).
-            let holds_signature = if n == 1 { k == 0 } else { k + 2 == p.stats.len() };
+            // The device's signature is verified in the proof reading the last segment: the facts node's, the last
+            // proof (`successor::prove`: segments 0..n-2 as segment nodes, the facts node reading the last itself).
+            let holds_signature = k + 1 == p.stats.len();
             let bound = if holds_signature { at_bound(s, steps, d15) } else { s.total_committed };
             eprintln!(
                 "TOKEN {} proof {k} of {}: committed={} at_bound={bound} margin={} prove_ms={pms} rows={:?} memory={}",
@@ -196,7 +196,7 @@ fn every_accepted_token_move_proves_its_fact() {
         );
         proven.push(r.name);
     }
-    assert_eq!(proven, ["a3", "a4", "a5", "a6", "b2", "b3", "b4", "c3", "d4"]);
+    assert_eq!(proven, ["a3", "a4", "a5", "a6", "b2", "b3", "b4", "c3", "d4", "g3"]);
 }
 
 /// Every refused row whose evidence carries a token move: no proof, as a debit's or as a credit's.

@@ -187,12 +187,21 @@ const FIRST_PROGRAM_IV: &str = "7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa
 /// as Core's `parse_token_policy` does (UTF-8 texts, distinct signer keys, the allowlist) in the proofs holding its
 /// bytes, hashes it to the operation's commit and requires a transfer's token transferable, a burn's burnable, and
 /// reads a burn (tag 5, its message UTF-8): every earlier proof of the second program is unverifiable under it.
+/// Changed again by token creation (Core's `semantic_write_set` CreateToken arm and the genesis-release credit's
+/// provenance): the step takes a creation (`es_create`, `guests/econ_create.py`: the 1,000 ERA fee debited, the
+/// creation record inserted from absent, the supply credited, funded by the one GenesisRelease source at the credit's
+/// place, the three mutations in key order) and states the creation statement naming the token; the merge owes for
+/// it the creation's successor fact and its anchored policy's fact (`ef_create`); the successor segment reads a
+/// CreateToken (tag 20, the protocol's fee, its strings UTF-8) and, in its policy mode, the anchored policy alone
+/// (re-hashed to the token, parsed, releasing all its supply at creation, naming the creator, admitting its device,
+/// its supply), where no step, merge or segment took a creation: every earlier proof of the second program is
+/// unverifiable under it.
 #[test]
 fn the_economic_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V2), SECOND_PROGRAM_IV);
 }
 
-const SECOND_PROGRAM_IV: &str = "4b78e77f03b8a77b07a11acc6696c357222e273dbc731cb3ea12911d6818e3c7";
+const SECOND_PROGRAM_IV: &str = "cec73ac17f80872987c7b8b58e727d4ded36681634f9c8b0cafdb4f0002d5890";
 
 /// Beta's vault program as the vault engine (`leanvm-b3`, main) computes its IV, measured on main's build.
 const BETA_VAULT_ENGINE_FIRST_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";
@@ -1968,7 +1977,17 @@ fn a_faucet_successor_leaf_proves_cores_evidence() {
     let changed = |what: &str, at: usize| {
         let mut e = evidence.clone();
         e[at] ^= 1;
-        assert_eq!(node(e).err(), Some(AggregateError::ProvingFailed), "{what}");
+        match node(e.clone()).err() {
+            Some(AggregateError::ProvingFailed) => {}
+            // The planner weighs the changed bytes past one proof's budget (another operation's fields read as a
+            // transfer's, its carried policy's keys at the key weight), so the leaf refuses before proving; read in
+            // the planner's segments, as the SDK proves it, it has no proof either.
+            Some(AggregateError::InvalidInput(why)) if why.contains("past one proof's budget") => {
+                let r = crate::successor::prove::<StableProver>(&e, key, signed, crate::successor::Of::Faucet);
+                assert!(r.is_err(), "{what}: read in segments");
+            }
+            other => panic!("{what}: {other:?}"),
+        }
     };
     for at in [0, 25_000, vault_step::spx::SIG_BYTES - 1] {
         changed("a changed byte of the device's signature", vault_step::econ_final_program::FAUCET_SUCCESSOR_SIG_AT + at);
@@ -3246,14 +3265,15 @@ fn the_narrowed_credit_proves_end_to_end_and_refuses_each_attack() {
         e_work(&[a2.merge.clone(), b_leaf.clone()], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })),
     );
 
-    // ---- the policy byte told 1 for a transfer without the tail ----
+    // ---- the kind told OnlineChecked (the policy byte 1 before the debit statement v2) for a transfer without the
+    // tail ----
     let owed_a = vault_step::econ_final_program::Owed::of(&a_debit);
     let sa = a2.step.clone();
     let ha = hist.siblings(2);
     let claim_a = ai.claim.to_vec();
     e_forged(
-        "ef_carry: a debit merge told the policy byte 1 for a transfer without the tail",
-        |h: &mut Hints| h.entry_mut("ef_policy", 0)[0] = F128::from(1u128),
+        "ef_carry: a debit merge told the kind OnlineChecked for a transfer without the tail",
+        |h: &mut Hints| h.entry_mut("ef_opkind", 0)[0] = F128::from(u128::from(vault_step::facts::KIND_ONLINE_CHECKED)),
         move || e_work(std::slice::from_ref(&sa), EconomicWork::Merge(&EconomicMerge { claim: claim_a, owed: owed_a, history: ha })),
     );
     eprintln!("NARROW all in {:.1} s", t.elapsed().as_secs_f64());
