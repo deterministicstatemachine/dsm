@@ -12,12 +12,10 @@
 //! out, for the next round's `X F`, and takes `A`'s rows at `alpha`. After the last fold one lane is left, and the
 //! weight is lifted over it.
 //!
-//! The first [`READ_ROUNDS`] rounds' folds write nothing: round 1's lanes, `E` coefficients as many as the stack's `K`
-//! words, would be the largest buffer of the opening, beside the stack that level 0's queries keep, and each later
-//! round's half the one before. Round 2 reads round 1's lanes from the stack instead, each coefficient
-//! `G(c) + alpha F(c) + beta (X F)(c)` from the few words it is made of, and each round after it reads its lanes the
-//! same way from the lanes before them ([`Read`]), a run of coefficients at a time; the last such round's fold writes
-//! the first lanes held, `2^-READ_ROUNDS` of the stack's size. The coefficients are the same, so the rounds are.
+//! Round 1's fold writes nothing: its lanes, `E` coefficients as many as the stack's `K` words, would be the largest
+//! buffer of the opening, beside the stack that level 0's queries keep. Round 2 reads them from the stack instead,
+//! each coefficient `G(c) + alpha F(c) + beta (X F)(c)` from the few words it is made of, and its fold writes the
+//! first lanes held: half the stack's size. The coefficients are the same, so the rounds are.
 //!
 //! The stack's absent lanes are zero, so they take no projection, but `A` keeps a row for every lane: a claim's
 //! weight may reach past the committed lanes. A lane without a partner folds against zero.
@@ -49,123 +47,15 @@ fn folded_once(f: &[F64], g: &[F64], ch: &FoldChallenges, c: usize) -> F128 {
     (ch.alpha.mul_base_unreduced(at(f, c)) ^ ch.beta.mul_base_unreduced(x_at(f, c))).reduce() + F128::from(at(g, c))
 }
 
-/// Rounds whose folds write nothing, their lanes read from the stack by the rounds after them ([`Read`]).
-const READ_ROUNDS: usize = 3;
-
-/// Coefficients `c0..c0 + out.len()` of the stack's lanes `(F, G)` folded once by `ch` ([`folded_once`]).
-fn once_run(f: &[F64], g: &[F64], ch: &FoldChallenges, c0: usize, out: &mut [F128]) {
-    for (i, o) in out.iter_mut().enumerate() {
-        *o = folded_once(f, g, ch, c0 + i);
-    }
-}
-
-/// `(X h)(c0 + i)` into `out[i]`, from `h` on `c0 - 1..c0 + out.len()` in `run`, which starts at `c0 - 1` (at 0 for
-/// `c0 = 0`), and the coefficients it reads past the run, at most one, from `h` itself.
-fn x_run(run: &[F128], c0: usize, h: impl Fn(usize) -> F128, out: &mut [F128]) {
-    let lo = c0.saturating_sub(1);
-    let at = |i: usize| run.get(i.wrapping_sub(lo)).copied().unwrap_or_else(|| h(i));
-    for (i, o) in out.iter_mut().enumerate() {
-        *o = x_coef(at, c0 + i);
-    }
-}
-
-/// The stack's lanes folded by `chs` in turn, read where they are wanted: lane `m` folded `d` times is lanes `2m` and
-/// `2m + 1` folded `d - 1` times, folded by `chs[d - 1]`, down to the stack's lanes `m 2^d..(m + 1) 2^d`, the absent
-/// ones zero.
-struct Read<'a> {
-    words: &'a [F64],
-    len: usize,
-    chs: &'a [FoldChallenges],
-}
-
-/// The longest run [`Read::run`] writes at the top: a block and the coefficient before it.
-const RUN: usize = BLOCK + 1;
-
-impl Read<'_> {
-    /// Coefficient `c` of lane `m` folded `d >= 1` times, zero past the folded lane.
-    fn coef(&self, d: usize, m: usize, c: usize) -> F128 {
-        let ch = &self.chs[d - 1];
-        if d == 1 {
-            return folded_once(row(self.words, self.len, 2 * m), row(self.words, self.len, 2 * m + 1), ch, c);
-        }
-        let f = |i: usize| self.coef(d - 1, 2 * m, i);
-        self.coef(d - 1, 2 * m + 1, c) + ch.alpha * f(c) + ch.beta * x_coef(f, c)
-    }
-
-    /// Coefficients `c0..c0 + out.len()` of lane `m` folded `d >= 1` times: each coefficient of the lanes below read
-    /// once, in their own runs, which reach one coefficient further down per fold.
-    fn run(&self, d: usize, m: usize, c0: usize, out: &mut [F128]) {
-        assert!(out.len() + d <= RUN + READ_ROUNDS + 1, "a run of a block");
-        let ch = &self.chs[d - 1];
-        if d == 1 {
-            return once_run(row(self.words, self.len, 2 * m), row(self.words, self.len, 2 * m + 1), ch, c0, out);
-        }
-        let lo = c0.saturating_sub(1);
-        let (mut f, mut g) = ([F128::ZERO; RUN + READ_ROUNDS + 1], [F128::ZERO; RUN + READ_ROUNDS + 1]);
-        let (f, g) = (&mut f[..c0 + out.len() - lo], &mut g[..out.len()]);
-        self.run(d - 1, 2 * m, lo, f);
-        self.run(d - 1, 2 * m + 1, c0, g);
-        x_run(f, c0, |i| self.coef(d - 1, 2 * m, i), out);
-        for (i, (o, g)) in out.iter_mut().zip(g).enumerate() {
-            *o = *g + ch.alpha * f[c0 + i - lo] + ch.beta * *o;
-        }
-    }
-}
-
-/// The projections a round reads of lanes made from the stack where they are read, as [`Lanes::Folded`]'s are of
-/// lanes held: each lane's own onto what its pair reads and its row of `p` lacks (`held`), written into `p`, and each
-/// pair's `X F`, returned. `run(l, c0, out)` writes lane `l`'s coefficients from `c0`, at most `BLOCK + 1`, and
-/// `coef(l, c)` is one coefficient.
-fn project_read(
-    terms: &Terms,
-    held: &[Live],
-    live: &[Live],
-    p: &mut [F128],
-    run: impl Fn(usize, usize, &mut [F128]) + Sync,
-    coef: impl Fn(usize, usize) -> F128 + Sync,
-) -> Vec<F128> {
-    let nt = terms.n_terms();
-    let lacking: Vec<Live> = held.iter().enumerate().map(|(l, held)| live[l / 2].without(held)).collect();
-    if lacking.iter().any(|lacking| !lacking.is_empty()) {
-        let rows = terms.project(lacking.len(), |l| &lacking[l], |l, h, [lo, hi]| {
-            let mut f = [F128::ZERO; BLOCK];
-            run(l, h * BLOCK, &mut f);
-            for ((lo, hi), f) in lo.iter_mut().zip(hi).zip(f) {
-                [lo.0, hi.0] = f.to_limbs();
-            }
-        });
-        for ((p, limbs), lacking) in p.chunks_exact_mut(nt).zip(rows.chunks_exact(2 * nt)).zip(&lacking) {
-            let (lo, hi) = limbs.split_at(nt);
-            terms.terms_of(lacking).for_each(|t| p[t] = lo[t] + F128::Y * hi[t]);
-        }
-    }
-    let rows = terms.project(live.len(), |m| &live[m], |m, h, [lo, hi]| {
-        let (c0, mut f, mut xf) = (h * BLOCK, [F128::ZERO; BLOCK + 1], [F128::ZERO; BLOCK]);
-        let f = &mut f[..c0 + BLOCK - c0.saturating_sub(1)];
-        run(2 * m, c0.saturating_sub(1), f);
-        x_run(f, c0, |c| coef(2 * m, c), &mut xf);
-        for ((lo, hi), xf) in lo.iter_mut().zip(hi).zip(xf) {
-            [lo.0, hi.0] = xf.to_limbs();
-        }
-    });
-    rows.chunks_exact(2 * nt)
-        .flat_map(|r| {
-            let (lo, hi) = r.split_at(nt);
-            lo.iter().zip(hi).map(|(&lo, &hi)| lo + F128::Y * hi)
-        })
-        .collect()
-}
-
 /// The lanes that carry data.
 enum Lanes {
     /// Round 1's: the committed stack, lanes of `len` words end to end.
     Stack { words: Vec<F64>, len: usize },
-    /// A round's after round 1's, to the [`READ_ROUNDS`]th's fold: the stack's lanes folded by `chs` in turn, read
-    /// from the stack ([`Read`]), never written.
-    Read {
+    /// Round 2's: the stack's lanes folded once by `ch`, read from the stack ([`folded_once`]), never written.
+    Once {
         words: Vec<F64>,
         len: usize,
-        chs: Vec<FoldChallenges>,
+        ch: FoldChallenges,
     },
     /// A later round's: lanes of `len` coefficients, `stride` apart, zeros between.
     Folded {
@@ -179,7 +69,7 @@ impl Lanes {
     fn count(&self) -> usize {
         match self {
             Lanes::Stack { words, len } => words.len() / len,
-            Lanes::Read { words, len, chs } => (words.len() / len).div_ceil(1 << chs.len()),
+            Lanes::Once { words, len, .. } => (words.len() / len).div_ceil(2),
             Lanes::Folded { coefs, stride, .. } => coefs.len() / stride,
         }
     }
@@ -187,44 +77,40 @@ impl Lanes {
     fn len(&self) -> usize {
         match self {
             Lanes::Stack { len, .. } | Lanes::Folded { len, .. } => *len,
-            Lanes::Read { len, chs, .. } => chs.len() + len,
+            Lanes::Once { len, .. } => 1 + len,
         }
     }
 
-    /// The lanes `G + alpha F + beta X F`, one coefficient longer, written by the pool: a later round's, the first
-    /// rounds' being read from the stack ([`Lanes::Read`]).
+    /// The lanes `G + alpha F + beta X F`, one coefficient longer, written by the pool eight coefficients at a time: a
+    /// later round's, round 1's being read from the stack ([`Lanes::Once`]).
     fn fold(&self, ch: &FoldChallenges) -> Lanes {
+        let (alpha, beta) = (F128x8::splat(ch.alpha), F128x8::splat(ch.beta));
         let (n_pairs, len) = (self.count().div_ceil(2), 1 + self.len());
-        match self {
-            Lanes::Stack { .. } => unreachable!("round 1's fold keeps the stack"),
-            Lanes::Read { words, len: n, chs } => {
-                // A block of a folded lane at a time: the stack's lanes folded once more, by `ch`.
-                let chs = [&chs[..], &[*ch]].concat();
-                let read = Read { words, len: *n, chs: &chs };
-                let stride = len.next_multiple_of(BLOCK);
-                let coefs = parallel::map_collect(n_pairs * stride / BLOCK, |k| {
-                    let mut p = [F128::ZERO; BLOCK];
-                    read.run(chs.len(), k * BLOCK / stride, k * BLOCK % stride, &mut p);
-                    p
-                })
-                .into_flattened();
-                Lanes::Folded { coefs, len, stride }
-            }
-            Lanes::Folded { coefs: v, stride: s, .. } => {
-                // Eight coefficients at a time.
-                let (alpha, beta) = (F128x8::splat(ch.alpha), F128x8::splat(ch.beta));
-                let stride = len.next_multiple_of(8);
-                let coefs = parallel::map_collect(n_pairs * stride / 8, |k| {
-                    let (m, c) = (8 * k / stride, 8 * k % stride);
-                    let (f, g) = (row(v, *s, 2 * m), row(v, *s, 2 * m + 1));
+        let stride = len.next_multiple_of(8);
+        let coefs = parallel::map_collect(n_pairs * stride / 8, |k| {
+            let (m, c) = (8 * k / stride, 8 * k % stride);
+            let p = match self {
+                Lanes::Stack { .. } => unreachable!("round 1's fold keeps the stack"),
+                Lanes::Once { words, len, ch: once } => {
+                    let pair = |l: usize| (row(words, *len, 2 * l), row(words, *len, 2 * l + 1));
+                    let ((f0, g0), (f1, g1)) = (pair(2 * m), pair(2 * m + 1));
+                    let f = |i: usize| folded_once(f0, g0, once, i);
+                    let xf = F128x8::from_array(&core::array::from_fn(|j| x_coef(f, c + j)));
+                    let g = F128x8::from_array(&core::array::from_fn(|j| folded_once(f1, g1, once, c + j)));
+                    let f = F128x8::from_array(&core::array::from_fn(|j| f(c + j)));
+                    (alpha.mul_unreduced(f) + beta.mul_unreduced(xf)).reduce() + g
+                }
+                Lanes::Folded { coefs: v, stride, .. } => {
+                    let (f, g) = (row(v, *stride, 2 * m), row(v, *stride, 2 * m + 1));
                     let xf = F128x8::from_array(&core::array::from_fn(|j| x_at(f, c + j)));
                     let f = F128x8::from_array(&coefs(f, c));
-                    ((alpha.mul_unreduced(f) + beta.mul_unreduced(xf)).reduce() + F128x8::from_array(&coefs(g, c))).to_array()
-                })
-                .into_flattened();
-                Lanes::Folded { coefs, len, stride }
-            }
-        }
+                    (alpha.mul_unreduced(f) + beta.mul_unreduced(xf)).reduce() + F128x8::from_array(&coefs(g, c))
+                }
+            };
+            p.to_array()
+        })
+        .into_flattened();
+        Lanes::Folded { coefs, len, stride }
     }
 }
 
@@ -241,7 +127,7 @@ pub(crate) struct LaneRounds {
     held: Vec<Live>,
     /// What the round reads of each pair, which its fold leaves the folded lane holding.
     live: Vec<Live>,
-    /// The committed stack once the first lanes held are written, for level 0's queries ([`crate::whir`]'s `Codeword::Encoded`).
+    /// The committed stack once round 1 has folded it, for level 0's queries ([`crate::whir`]'s `Codeword::Encoded`).
     message: Vec<F64>,
 }
 
@@ -305,17 +191,35 @@ impl FoldRounds for LaneRounds {
                 self.p = rows.chunks_exact(3 * nt).flat_map(|r| &r[..2 * nt]).copied().collect();
                 self.pxf = rows.chunks_exact(3 * nt).flat_map(|r| &r[2 * nt..]).copied().collect();
             }
-            Lanes::Read { words, len, chs } => {
+            Lanes::Once { words, len, ch } => {
                 // As the `Folded` arm below, each coefficient made from the stack where it is read.
-                let (read, d) = (Read { words, len: *len, chs }, chs.len());
-                self.pxf = project_read(
-                    terms,
-                    &self.held,
-                    &live,
-                    &mut self.p,
-                    |l, c0, out| read.run(d, l, c0, out),
-                    |l, c| read.coef(d, l, c),
-                );
+                let pair = |l: usize| (row(words, *len, 2 * l), row(words, *len, 2 * l + 1));
+                let lacking: Vec<Live> = self.held.iter().enumerate().map(|(l, held)| live[l / 2].without(held)).collect();
+                if lacking.iter().any(|lacking| !lacking.is_empty()) {
+                    let rows = terms.project(lacking.len(), |l| &lacking[l], |l, h, [lo, hi]| {
+                        let (f, g) = pair(l);
+                        for (i, (lo, hi)) in lo.iter_mut().zip(hi).enumerate() {
+                            [lo.0, hi.0] = folded_once(f, g, ch, h * BLOCK + i).to_limbs();
+                        }
+                    });
+                    for ((p, limbs), lacking) in self.p.chunks_exact_mut(nt).zip(rows.chunks_exact(2 * nt)).zip(&lacking) {
+                        let (lo, hi) = limbs.split_at(nt);
+                        terms.terms_of(lacking).for_each(|t| p[t] = lo[t] + F128::Y * hi[t]);
+                    }
+                }
+                let rows = terms.project(n_pairs, |m| &live[m], |m, h, [lo, hi]| {
+                    let (f, g) = pair(2 * m);
+                    for (i, (lo, hi)) in lo.iter_mut().zip(hi).enumerate() {
+                        [lo.0, hi.0] = x_coef(|c| folded_once(f, g, ch, c), h * BLOCK + i).to_limbs();
+                    }
+                });
+                self.pxf = rows
+                    .chunks_exact(2 * nt)
+                    .flat_map(|r| {
+                        let (lo, hi) = r.split_at(nt);
+                        lo.iter().zip(hi).map(|(&lo, &hi)| lo + F128::Y * hi)
+                    })
+                    .collect();
             }
             Lanes::Folded { coefs, stride, .. } => {
                 // A lane's own projections onto what its pair reads and its row lacks: the terms that weigh the
@@ -382,17 +286,12 @@ impl FoldRounds for LaneRounds {
                 at(2 * m + 1) + alpha * at(2 * m) + beta * self.pxf[i]
             })
             .collect();
-        // The first rounds keep the stack and their challenges; the last of them writes the first folded lanes and
-        // gives the stack back.
+        // Round 1 keeps the stack and its challenges; round 2 writes the first folded lanes and gives the stack back.
         self.lanes = match std::mem::replace(&mut self.lanes, Lanes::Stack { words: Vec::new(), len: 1 }) {
-            Lanes::Stack { words, len } => Lanes::Read { words, len, chs: vec![*ch] },
-            Lanes::Read { words, len, mut chs } if chs.len() < READ_ROUNDS => {
-                chs.push(*ch);
-                Lanes::Read { words, len, chs }
-            }
+            Lanes::Stack { words, len } => Lanes::Once { words, len, ch: *ch },
             lanes => {
                 let folded = tracing::info_span!("Lanes").in_scope(|| lanes.fold(ch));
-                if let Lanes::Read { words, .. } = lanes {
+                if let Lanes::Once { words, .. } = lanes {
                     self.message = words;
                 }
                 folded
