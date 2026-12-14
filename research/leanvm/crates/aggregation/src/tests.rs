@@ -152,13 +152,17 @@ const FIRST_PROGRAM_IV: &str = "7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa
 /// and proven from RC_n): every earlier proof of the second program is unverifiable under it. Changed again by the
 /// release leaf's layouts (a release's generation and position each a varint of one to ten bytes, every width Core's
 /// encoding gives a `uint64`, where the leaf had one layout of one byte each): every earlier proof of the second
-/// program is unverifiable under it.
+/// program is unverifiable under it. Changed again by the release's head (kind 9, `fx_release_head`): a release is
+/// read in two proofs, each verifying the signature whose bytes it holds (the entry's in the head, the release's in
+/// the leaf over it), because at Core's signature bound the two signatures alone are more BLAKE3 rows than a proof
+/// under 2^24 committed words holds; the release's address message runs across the two as one hash, cut after the
+/// header's block: every earlier proof of the second program is unverifiable under it.
 #[test]
 fn the_economic_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V2), SECOND_PROGRAM_IV);
 }
 
-const SECOND_PROGRAM_IV: &str = "0c40189236d38cd68d055129662db1004905edad8c2cd2d34993e28866f7eb05";
+const SECOND_PROGRAM_IV: &str = "7e32d65fc2928b2240ecc0c9cc2c7ccc7150652790604adfaf51a7ecd4b71536";
 
 /// Beta's vault program as the vault engine (`leanvm-b3`, main) computes its IV, measured on main's build.
 const BETA_VAULT_ENGINE_FIRST_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";
@@ -1691,7 +1695,7 @@ fn a_facts_node_takes_only_facts_children() {
     let node = |children: &[(EconomicClaims, AggregateProof)], facts: EconomicFacts| {
         aggregate_economic_work::<StableProver>(children, 1, EconomicWork::Facts(&facts)).map(|(claims, proof, _)| (claims, proof))
     };
-    let none = EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, successor_run: None, reserve: None };
+    let none = EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, release_head: None, source: None, successor_run: None, reserve: None };
     let leaf = node(&[], EconomicFacts { credit_successor: Some((evidence, key, signed)), ..none.clone() }).expect("the credit successor leaf");
     let one = node(std::slice::from_ref(&leaf), EconomicFacts { kids: vec![(0, vec![fact])], ..none.clone() }).expect("the leaf's list");
     assert_eq!(one.0.economic.map(|e| (e.kind, e.network)), Some((EconomicKind::Facts, vault_step::facts::list(&[fact]))));
@@ -1730,7 +1734,7 @@ fn an_authority_leaf_proves_cores_evidence() {
     let fact = vault_step::econ_final_program::authority_fact_of(&evidence).expect("Core accepts its evidence");
     let node = |evidence: Vec<u8>| {
         let t = std::time::Instant::now();
-        let facts = EconomicFacts { kids: vec![], authority: Some(evidence), successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, successor_run: None, reserve: None };
+        let facts = EconomicFacts { kids: vec![], authority: Some(evidence), successor: None, credit_successor: None, faucet_successor: None, release: None, release_head: None, source: None, successor_run: None, reserve: None };
         let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts));
         if let Ok((_, proof, stats)) = &out {
             eprintln!(
@@ -1784,7 +1788,7 @@ fn a_successor_leaf_proves_cores_evidence() {
     assert_eq!(fact, vault_step::econ_final_program::successor_fact_unchecked(&evidence, &key, &signed));
     let signer = |evidence: Vec<u8>, key: [u8; vault_step::spx::PK_BYTES], signed: [u8; 32]| {
         let t = std::time::Instant::now();
-        let facts = EconomicFacts { kids: vec![], authority: None, successor: Some((evidence, key, signed)), credit_successor: None, faucet_successor: None, release: None, source: None, successor_run: None, reserve: None };
+        let facts = EconomicFacts { kids: vec![], authority: None, successor: Some((evidence, key, signed)), credit_successor: None, faucet_successor: None, release: None, release_head: None, source: None, successor_run: None, reserve: None };
         let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts));
         if let Ok((_, proof, stats)) = &out {
             eprintln!(
@@ -1860,7 +1864,7 @@ fn a_successor_leaf_proves_an_online_checked_transfer() {
     assert_eq!(fact, vault_step::econ_final_program::successor_fact_unchecked(&evidence, &key, &signed));
     let node = |evidence: Vec<u8>| {
         let t = std::time::Instant::now();
-        let facts = EconomicFacts { kids: vec![], authority: None, successor: Some((evidence, key, signed)), credit_successor: None, faucet_successor: None, release: None, source: None, successor_run: None, reserve: None };
+        let facts = EconomicFacts { kids: vec![], authority: None, successor: Some((evidence, key, signed)), credit_successor: None, faucet_successor: None, release: None, release_head: None, source: None, successor_run: None, reserve: None };
         let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts));
         if let Ok((_, _, stats)) = &out {
             eprintln!("SUCCESSOR leaf (OnlineChecked): {} ms, cycles={}, rows={:?}", t.elapsed().as_millis(), stats.cycles, stats.table_heights);
@@ -1908,6 +1912,7 @@ fn a_faucet_successor_leaf_proves_cores_evidence() {
             successor: None,
             credit_successor: None, faucet_successor: Some((evidence, key, signed)),
             release: None,
+            release_head: None,
             source: None,
             reserve: None,
             successor_run: None,
@@ -1954,7 +1959,13 @@ fn a_release_leaf_proves_cores_release() {
     let envelope = fields["first_release"].to_vec();
     let fact = vault_step::econ_final_program::release_fact_of(&envelope).expect("Core accepts it");
     assert_eq!(fact, vault_step::econ_final_program::release_fact_unchecked(&envelope));
-    let node = |envelope: Vec<u8>| {
+    let head_of = |envelope: &[u8]| {
+        aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::ReleaseHead(envelope)).map(|(claims, proof, stats)| {
+            eprintln!("RELEASE head: cycles={}, rows={:?}, committed={}", stats.cycles, stats.table_heights, stats.total_committed);
+            (claims, proof)
+        })
+    };
+    let leaf_over = |head: (EconomicClaims, AggregateProof), envelope: Vec<u8>| {
         let t = std::time::Instant::now();
         let facts = EconomicFacts {
             kids: vec![],
@@ -1962,22 +1973,26 @@ fn a_release_leaf_proves_cores_release() {
             successor: None,
             credit_successor: None, faucet_successor: None,
             release: Some(envelope),
+            release_head: Some(0),
             source: None,
             reserve: None,
             successor_run: None,
         };
-        let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts));
+        let out = aggregate_economic_work::<StableProver>(&[head], 1, EconomicWork::Facts(&facts));
         if let Ok((_, proof, stats)) = &out {
             eprintln!(
-                "RELEASE leaf: {} ms, cycles={}, proof={} B, rows={:?}",
+                "RELEASE leaf: {} ms, cycles={}, proof={} B, rows={:?}, committed={}",
                 t.elapsed().as_millis(),
                 stats.cycles,
                 proof.to_bytes().len(),
-                stats.table_heights
+                stats.table_heights,
+                stats.total_committed
             );
         }
         out.map(|(claims, proof, _)| (claims, proof))
     };
+    // The release in two proofs: its head, then its leaf over it.
+    let node = |envelope: Vec<u8>| leaf_over(head_of(&envelope)?, envelope);
     let (claims, proof) = node(envelope.clone()).expect("Core's release");
     assert_eq!(claims.economic.map(|e| e.network), Some(vault_step::facts::list(&[fact])));
     assert!(proof.verify_economic(&claims), "the release leaf verifies");
@@ -2014,6 +2029,31 @@ fn a_release_leaf_proves_cores_release() {
     let mut e = envelope.clone();
     e.copy_within(102_018..102_082, 102_084);
     assert_eq!(node(e).err(), Some(AggregateError::ProvingFailed), "a cell lock equal to the first-inbox lock");
+    // The leaf takes only the head of its own release: a head that hashed other first bytes of the release's
+    // signature (they are the head's, in the header's block), or a child that is no head, is refused.
+    let mut e = envelope.clone();
+    e[rs + 5] ^= 1;
+    let other_head = head_of(&e).expect("a head proves whatever the release's signature is: the leaf verifies it");
+    assert_eq!(leaf_over(other_head, envelope.clone()).err(), Some(AggregateError::ProvingFailed), "the head of another signature's first bytes");
+    let not_a_head = aggregate_economic_work::<StableProver>(
+        &[],
+        1,
+        EconomicWork::Facts(&EconomicFacts {
+            kids: vec![],
+            authority: Some(vault_step::econ::vector_first(&fields).expect("position 1").0.authority.to_vec()),
+            successor: None,
+            credit_successor: None,
+            faucet_successor: None,
+            release: None,
+            release_head: None,
+            source: None,
+            reserve: None,
+            successor_run: None,
+        }),
+    )
+    .map(|(claims, proof, _)| (claims, proof))
+    .expect("an authority leaf");
+    assert_eq!(leaf_over(not_a_head, envelope.clone()).err(), Some(AggregateError::ProvingFailed), "a child that is no head");
 }
 
 /// Research build: the recursive progression on Core's own evidence, on the vault model. Position 1 is Core's faucet
@@ -2054,6 +2094,7 @@ fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfe
         successor: None,
         credit_successor: None, faucet_successor: None,
         release: None,
+        release_head: None,
         source: None,
         reserve: None,
         successor_run: None,
@@ -2483,7 +2524,7 @@ fn a_credit_successor_leaf_states_the_fact_the_credit_owes() {
     assert_eq!(fact, vault_step::econ_final_program::credit_successor_fact_unchecked(&evidence, &key, &signed));
     let node = |evidence: Vec<u8>, key: [u8; vault_step::spx::PK_BYTES], signed: [u8; 32]| {
         let t = std::time::Instant::now();
-        let facts = EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: Some((evidence, key, signed)), faucet_successor: None, release: None, source: None, successor_run: None, reserve: None };
+        let facts = EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: Some((evidence, key, signed)), faucet_successor: None, release: None, release_head: None, source: None, successor_run: None, reserve: None };
         let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts));
         if let Ok((_, _, stats)) = &out {
             eprintln!("CREDIT SUCCESSOR leaf: {} ms, cycles={}", t.elapsed().as_millis(), stats.cycles);
@@ -2510,6 +2551,7 @@ fn a_credit_successor_leaf_states_the_fact_the_credit_owes() {
         credit_successor: Some((evidence, key, signed)),
         faucet_successor: None,
         release: None,
+        release_head: None,
         source: None,
         reserve: None,
         successor_run: None,
@@ -2558,7 +2600,7 @@ fn successor_segments_bind_to_the_run_before_them_and_to_nothing_else() {
     };
     let seg_of = |index: usize, credit: bool, child: Option<usize>| EconomicSuccessorSegment { evidence, plan: &plan, index, key, signed, credit, child };
     let seg = |index: usize, child: Option<usize>| seg_of(index, false, child);
-    let none = EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, successor_run: None, reserve: None };
+    let none = EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, release_head: None, source: None, successor_run: None, reserve: None };
     let here = Some((evidence.to_vec(), key, signed));
     let over = |child: usize| EconomicFacts { successor_run: Some(SuccessorRun { child, cuts: vec![] }), ..none.clone() };
     let last_over = |child: usize, cuts: &[u64]| EconomicFacts {
@@ -2771,7 +2813,7 @@ fn e_step(kids: &[ENode], step: &EconomicStep<'_>) -> EMade {
 }
 
 fn e_facts(kids: Vec<(usize, Vec<[u8; 32]>)>) -> EconomicFacts {
-    EconomicFacts { kids, authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, successor_run: None, reserve: None }
+    EconomicFacts { kids, authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, release_head: None, source: None, successor_run: None, reserve: None }
 }
 
 fn e_entry(n: &ENode) -> vault_step::history::Entry {

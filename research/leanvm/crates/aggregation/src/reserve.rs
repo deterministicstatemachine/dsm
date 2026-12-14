@@ -1,8 +1,8 @@
 //! Research build: the faucet reserve's lineage carry RC_g (`vault_step::reserve`) as the second program proves it,
 //! and the calls an SDK makes:
 //!
-//! - [`extend`]: build RC_n for a new release from RC_{n-1} (or from R_0 at n = 1): the release leaf, the reserve step,
-//!   the authority leaf over the release's entry's evidence, the reserve discharge. Four proofs.
+//! - [`extend`]: build RC_n for a new release from RC_{n-1} (or from R_0 at n = 1): the release's head and its leaf,
+//!   the reserve step, the authority leaf over the release's entry's evidence, the reserve discharge. Five proofs.
 //! - [`claim_fact`]: the facts node that proves a faucet claim's F_res from RC_n (and the claim's other owed facts
 //!   from a facts child): what discharges the claim's carry together with the register discharge.
 //! - [`verify`]: a carry's proof verified, a reserve-lineage carry owing nothing.
@@ -86,9 +86,10 @@ pub enum ReserveError {
     Node(&'static str, AggregateError),
 }
 
-/// The four proofs [`extend`] makes, each with its claims: the release leaf, the reserve step, the authority leaf, and
-/// RC_n.
+/// The five proofs [`extend`] makes, each with its claims: the release's head and its leaf, the reserve step, the
+/// authority leaf, and RC_n.
 pub struct Extended {
+    pub release_head: Proven,
     pub release_leaf: Proven,
     pub step: Proven,
     pub authority_leaf: Proven,
@@ -109,6 +110,7 @@ fn facts_of() -> EconomicFacts {
         credit_successor: None,
         faucet_successor: None,
         release: None,
+        release_head: None,
         source: None,
         successor_run: None,
         reserve: None,
@@ -149,7 +151,15 @@ pub fn extend<P: Prover>(parent: Option<&Proven>, envelope: &[u8], siblings: &[D
         }
     };
     rv::reserve_step(parent_carry.as_ref().map(|(c, d)| (c, d)), &read, &authority, siblings).map_err(|e| ReserveError::Refused(e.0))?;
-    let release_leaf = work::<P>("the release leaf", &[], EconomicWork::Facts(&EconomicFacts { release: Some(envelope.to_vec()), ..facts_of() }))?;
+    // The release in two proofs, each signature verified where its bytes are: the head (the entry's signature, every
+    // byte but the release's signature's past the header's block), then the leaf over it (the release's signature,
+    // the rest of the address, F_rel).
+    let release_head = work::<P>("the release's head", &[], EconomicWork::ReleaseHead(envelope))?;
+    let release_leaf = work::<P>(
+        "the release leaf",
+        std::slice::from_ref(&release_head),
+        EconomicWork::Facts(&EconomicFacts { release: Some(envelope.to_vec()), release_head: Some(0), ..facts_of() }),
+    )?;
     let (children, rs) = match parent {
         None => (vec![release_leaf.clone()], EconomicReserveStep { parent: None, facts: 0, release: read, authority, history: siblings.to_vec() }),
         Some(p) => (
@@ -165,7 +175,7 @@ pub fn extend<P: Prover>(parent: Option<&Proven>, envelope: &[u8], siblings: &[D
         &[step.clone(), authority_leaf.clone()],
         EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 }),
     )?;
-    Ok(Extended { release_leaf, step, authority_leaf, carry })
+    Ok(Extended { release_head, release_leaf, step, authority_leaf, carry })
 }
 
 /// The facts node that proves a faucet claim's F_res from `carry` (RC_n owing nothing), after the facts `kid` states

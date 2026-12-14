@@ -68,31 +68,47 @@ fn release_facts(envelope: &[u8]) -> EconomicFacts {
         credit_successor: None,
         faucet_successor: None,
         release: Some(envelope.to_vec()),
+        release_head: Some(0),
         source: None,
         successor_run: None,
         reserve: None,
     }
 }
 
-/// The release leaf over `envelope`: proven, verified, its list the reference's fact alone; its cycles and
-/// committed words, and the time to prove it.
+/// The release's head (mark 9) over `envelope`, then its leaf over the head: each proven, verified and under 2^24
+/// committed words, the leaf's list the reference's fact alone; the larger of their committed words, and the time to
+/// prove both.
 fn leaf(what: &str, envelope: &[u8]) -> (usize, usize, u128) {
     let fact = efp::release_fact(envelope).unwrap_or_else(|e| panic!("{what}: Core's checks accept it ({e:?})"));
+    let layout = efp::ReleaseLayout::of(envelope).expect("a layout");
     let t = std::time::Instant::now();
-    let (claims, proof, stats) = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&release_facts(envelope)))
-        .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+    let (hc, hp, hs) = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::ReleaseHead(envelope))
+        .unwrap_or_else(|e| panic!("{what}: the head: {e:?}"));
+    let head_ms = t.elapsed().as_millis();
+    assert!(hp.verify_economic(&hc), "{what}: the head's proof verifies");
+    let t = std::time::Instant::now();
+    let (claims, proof, stats) =
+        aggregate_economic_work::<StableProver>(&[(hc, hp)], 1, EconomicWork::Facts(&release_facts(envelope)))
+            .unwrap_or_else(|e| panic!("{what}: the leaf: {e:?}"));
     let ms = t.elapsed().as_millis();
     let verified = proof.verify_economic(&claims);
-    let layout = efp::ReleaseLayout::of(envelope).expect("a layout");
     eprintln!(
-        "RELEASE {what}: widths ({}, {}) cycles={} committed={} prove_ms={ms} verified={verified}",
-        layout.generation_width, layout.position_width, stats.cycles, stats.total_committed
+        "RELEASE {what}: widths ({}, {}) head cycles={} rows={:?} committed={} prove_ms={head_ms}; leaf cycles={} rows={:?} committed={} prove_ms={ms} verified={verified}",
+        layout.generation_width,
+        layout.position_width,
+        hs.cycles,
+        hs.table_heights,
+        hs.total_committed,
+        stats.cycles,
+        stats.table_heights,
+        stats.total_committed
     );
     assert!(verified, "{what}: the proof verifies");
     let list = vault_step::facts::append(&vault_step::facts::empty(), &fact);
     assert_eq!(claims.economic.expect("a facts node's statement").network, list, "{what}: its list is the fact alone");
-    assert!(stats.total_committed < 1 << 24, "{what}: {} committed words", stats.total_committed);
-    (stats.cycles, stats.total_committed, ms)
+    assert!(hs.total_committed < 1 << 24, "{what}: the head: {} committed words", hs.total_committed);
+    assert!(stats.total_committed < 1 << 24, "{what}: the leaf: {} committed words", stats.total_committed);
+    (hs.cycles + stats.cycles, hs.total_committed.max(stats.total_committed), head_ms + ms)
 }
 
 #[test]
@@ -113,8 +129,8 @@ fn the_release_leaf_proves_every_varint_width() {
     eprintln!("RELEASE most committed words: {worst}, under 2^24 by {}", (1 << 24) - worst);
 }
 
-/// A release Core refuses, its generation a ten-byte varint whose last byte is 2 (past 2^64): the node's leaf has
-/// no proof, and `reserve::extend` says it is in no layout of the leaf's before anything is proven.
+/// A release Core refuses, its generation a ten-byte varint whose last byte is 2 (past 2^64): its head (which reads
+/// the varints) has no proof, and `reserve::extend` says it is in no layout of the leaf's before anything is proven.
 #[test]
 fn a_release_past_two_to_the_sixty_four_has_no_leaf() {
     StableProver::init();
@@ -123,8 +139,8 @@ fn a_release_past_two_to_the_sixty_four_has_no_leaf() {
     past[9] = 2;
     let x = relaid(f["g1_release"], 50, &past, &[1]);
     assert_eq!(efp::release_fact(&x), Err(efp::ReleaseRefused::NotTheLayout));
-    let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&release_facts(&x)));
-    assert_eq!(out.err(), Some(AggregateError::ProvingFailed), "the leaf refuses it");
+    let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::ReleaseHead(&x));
+    assert_eq!(out.err(), Some(AggregateError::ProvingFailed), "the head refuses it");
     let siblings = vault_step::history::Fixed::default().siblings(1);
     assert!(matches!(reserve::extend::<StableProver>(None, &x, &siblings), Err(reserve::ReserveError::NotTheLayout)));
 }

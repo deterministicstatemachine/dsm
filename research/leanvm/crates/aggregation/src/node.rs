@@ -176,8 +176,13 @@ pub struct EconomicFacts {
     /// is the run of the segments before it; with no evidence given, the child is the run of all of them, and its
     /// end is the fact. The fact takes the successor's place in the list either way.
     pub successor_run: Option<SuccessorRun>,
-    /// A faucet claimant's reserve release, its fact after the faucet successor's.
+    /// A faucet claimant's reserve release, its fact after the faucet successor's: this node is its leaf, which
+    /// verifies the release's signature and hashes its address from the cut on, over the child `release_head` names.
     pub release: Option<Vec<u8>>,
+    /// Research build: with `release`, the child that is its head ([`EconomicWork::ReleaseHead`] of the same
+    /// envelope, mark 9), whose cells the leaf reads. A release is never read in one proof: at Core's signature bound
+    /// its two signatures alone are more BLAKE3 rows than a proof under 2^24 committed words holds.
+    pub release_head: Option<usize>,
     /// Research build: a credit's source, the child that is the payer's carry owing nothing; its fact after the
     /// release's.
     pub source: Option<usize>,
@@ -244,6 +249,11 @@ pub enum EconomicWork<'a> {
     Discharge(&'a EconomicDischarge),
     SuccessorSegment(&'a EconomicSuccessorSegment<'a>),
     ReserveStep(&'a EconomicReserveStep),
+    /// Research build: the head of a reserve release (Core's envelope), no child (`guests/econ_final.py`
+    /// `fx_release_head`): every byte but the release's signature's past the header's block, the entry's signature
+    /// verified, the release's checks. Its statement is mark 9, which the release leaf ([`EconomicFacts::release`])
+    /// takes as a child.
+    ReleaseHead(&'a [u8]),
 }
 
 /// [`aggregate`], and, with `vault`, the vault steps proven in the same node (research build): at most
@@ -705,6 +715,7 @@ fn aggregate_node<P: Prover>(
         hints.push("ec_discharge", vec![bit(matches!(economic_work, Some(EconomicWork::Discharge(_))))]);
         hints.push("ec_sseg", vec![bit(matches!(economic_work, Some(EconomicWork::SuccessorSegment(_))))]);
         hints.push("ec_rstep", vec![bit(matches!(economic_work, Some(EconomicWork::ReserveStep(_))))]);
+        hints.push("ec_rhead", vec![bit(matches!(economic_work, Some(EconomicWork::ReleaseHead(_))))]);
         #[cfg(feature = "bound-pad")]
         {
             let pad = std::env::var("DBG_PAD")
@@ -762,6 +773,41 @@ fn aggregate_node<P: Prover>(
             genesis: to,
             device: flags,
             ..EconomicStatement::default()
+        });
+    }
+    // Research build: a reserve release's head, no child: its statement (mark 9) is what the release leaf reads.
+    if let Some(EconomicWork::ReleaseHead(envelope)) = economic_work {
+        use vault_step::econ_final_program as efp;
+        if efp::ReleaseLayout::of(envelope).is_none() {
+            return Err(AggregateError::InvalidInput("a release of another layout than the program's"));
+        }
+        for (name, entries) in efp::release_head_hints(envelope) {
+            for entry in entries {
+                hints.push(&name, entry);
+            }
+        }
+        let d = efp::release_head_digests(envelope);
+        economic = Some(EconomicStatement {
+            kind: EconomicKind::ReleaseHead,
+            position: 0,
+            network: d[0],
+            genesis: d[1],
+            device: d[2],
+            root_prev: d[3],
+            root: d[4],
+            claim_prev: d[5],
+            proof_prev: d[6],
+            operation: d[7],
+            witness: d[8],
+            anchors: d[9],
+            manifest: d[10],
+            authority: d[11],
+            parent: d[12],
+            proof: d[13],
+            claim: d[14],
+            owed: d[15],
+            history: d[16],
+            keys: d[17],
         });
     }
     // Research build: a facts node. Its children's lists first, in the order given, then the facts of its evidence.
@@ -873,7 +919,13 @@ fn aggregate_node<P: Prover>(
             if vault_step::econ_final_program::ReleaseLayout::of(envelope).is_none() {
                 return Err(AggregateError::InvalidInput("a release of another layout than the program's"));
             }
-            for (name, entries) in vault_step::econ_final_program::release_hints(envelope) {
+            let head = facts.release_head.ok_or(AggregateError::InvalidInput("a release leaf takes its head as a child"))?;
+            if head >= children.len() {
+                return Err(AggregateError::InvalidInput("a release head names no child"));
+            }
+            // The child's cells are read as they are: the program refuses a child that is not this release's head.
+            hints.push("fx_rel_head", vec![count(head)]);
+            for (name, entries) in vault_step::econ_final_program::release_leaf_hints(envelope) {
                 for entry in entries {
                     hints.push(&name, entry);
                 }

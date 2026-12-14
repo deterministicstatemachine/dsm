@@ -872,7 +872,8 @@ fn differ(a: &[u8], b: &[u8]) -> (Vec<F128>, F128) {
     (bits, inv)
 }
 
-/// What the facts node pops to open a reserve release, in the layout its bytes are in.
+/// What the release's head and leaf pop together ([`release_head_hints`], then [`release_leaf_hints`]): the two in one
+/// program (`fx_release`, the review's harness), in the layout the bytes are in.
 ///
 /// # Panics
 ///
@@ -881,13 +882,48 @@ pub fn release_hints(envelope: &[u8]) -> Witness {
     release_hints_as(envelope, ReleaseLayout::of(envelope).expect("a release in one of the leaf's layouts"))
 }
 
-/// What the facts node pops to open a reserve release laid out as `layout`, whatever its bytes say: the honest hints
-/// in the release's own layout ([`release_hints`]), a lie in any other, which the program refuses.
+/// [`release_hints`] laid out as `layout`, whatever its bytes say: the honest hints in the release's own layout, a lie
+/// in any other, which the program refuses.
 ///
 /// # Panics
 ///
 /// If the release is not `layout`'s length.
 pub fn release_hints_as(envelope: &[u8], layout: ReleaseLayout) -> Witness {
+    let mut s = release_streams(envelope, layout);
+    release_leaf_streams(envelope, layout, &mut s);
+    s.witness()
+}
+
+/// What the release's head pops (`fx_release_head`, mark 9): every hint but the release's signature's parts.
+///
+/// # Panics
+///
+/// If the bytes are in no layout of the leaf's ([`ReleaseLayout::of`]).
+pub fn release_head_hints(envelope: &[u8]) -> Witness {
+    let layout = ReleaseLayout::of(envelope).expect("a release in one of the leaf's layouts");
+    release_streams(envelope, layout).witness()
+}
+
+/// What the release leaf pops over its head (`fx_release_tail`): the release's signature's parts.
+///
+/// # Panics
+///
+/// If the bytes are in no layout of the leaf's ([`ReleaseLayout::of`]).
+pub fn release_leaf_hints(envelope: &[u8]) -> Witness {
+    let layout = ReleaseLayout::of(envelope).expect("a release in one of the leaf's layouts");
+    let mut s = Streams::default();
+    release_leaf_streams(envelope, layout, &mut s);
+    s.witness()
+}
+
+fn release_leaf_streams(envelope: &[u8], layout: ReleaseLayout, s: &mut Streams) {
+    let k = layout.shift();
+    let key: [u8; crate::spx::PK_BYTES] = envelope[221 + k..285 + k].try_into().expect("the key");
+    let (rs, _) = release_signed(envelope, layout);
+    s.spx(&key, &rs, at_sig(envelope, layout.sig_at()));
+}
+
+fn release_streams(envelope: &[u8], layout: ReleaseLayout) -> Streams {
     assert_eq!(envelope.len(), layout.bytes(), "the release length of the layout");
     let k = layout.shift();
     let m = release_message(envelope);
@@ -914,13 +950,96 @@ pub fn release_hints_as(envelope: &[u8], layout: ReleaseLayout) -> Witness {
         s.push("rl_sel", bits);
         s.push("rl_inv", vec![inv]);
     }
-    // The claimant's key signed the entry's body and the release's. The program checks the entry's first: the
-    // release's signing digest reads the entry's signature from the cells that check wrote.
+    // The claimant's key signed the entry's body: the head checks it, and the body's signing digest reads the entry's
+    // signature from the cells that check wrote. The release's signature's first two cells, whose bytes the head
+    // hashes in the header's block; the leaf verifies the signature and that it begins with them.
     let key: [u8; crate::spx::PK_BYTES] = envelope[221 + k..285 + k].try_into().expect("the key");
-    let (rs, es) = release_signed(envelope, layout);
+    let (_, es) = release_signed(envelope, layout);
     s.spx(&key, &es, at_sig(envelope, layout.entry_sig_at()));
-    s.spx(&key, &rs, at_sig(envelope, layout.sig_at()));
-    s.witness()
+    let sr = at_sig(envelope, layout.sig_at());
+    s.push("rl_sr", vec![cell(&sr[..16]), cell(&sr[16..32])]);
+    s
+}
+
+/// Where the release head cuts the release's address message: the chunk the header's block is in, and how many of
+/// its blocks the head hashes (through that block). Every byte after the cut is the release's signature's.
+pub const RELEASE_CUT_CHUNK: usize = 148;
+pub const RELEASE_CUT_BLOCKS: usize = 8;
+
+/// The BLAKE3 chaining value of chunk `c` of `m` (not the root: `m` is longer than a chunk), or after its first
+/// `blocks` blocks.
+fn chunk_cv(m: &[u8], c: usize, blocks: usize) -> [u32; 8] {
+    use crate::bundle_stream::{CHUNK_END, CHUNK_START, IV, compress};
+    let chunk = &m[1024 * c..m.len().min(1024 * (c + 1))];
+    let n = chunk.len().div_ceil(64);
+    let mut cv = IV;
+    for (b, block) in chunk.chunks(64).enumerate().take(blocks) {
+        let mut buf = [0u8; 64];
+        buf[..block.len()].copy_from_slice(block);
+        let flags = if b == 0 { CHUNK_START } else { 0 } | if b + 1 == n { CHUNK_END } else { 0 };
+        cv = compress(&cv, &buf, c as u64, block.len() as u32, flags);
+    }
+    cv
+}
+
+/// The BLAKE3 subtree (not the root) over the chaining values of chunks `from .. from + n` of `m`, n a power of two.
+fn subtree_cv(m: &[u8], from: usize, n: usize) -> [u32; 8] {
+    use crate::bundle_stream::{IV, PARENT, compress, cv_bytes};
+    if n == 1 {
+        return chunk_cv(m, from, 16);
+    }
+    let (l, r) = (subtree_cv(m, from, n / 2), subtree_cv(m, from + n / 2, n / 2));
+    let mut block = [0u8; 64];
+    block[..32].copy_from_slice(&cv_bytes(&l));
+    block[32..].copy_from_slice(&cv_bytes(&r));
+    compress(&IV, &block, 0, 64, PARENT)
+}
+
+/// The statement of the release's head (mark 9, `fx_release_head`) as its eighteen digests in the slot's order: the
+/// release signature's first 32 bytes; F_rel's cells 4 .. 27 (the parent root, the generation and the position as
+/// two cells, the recipient's genesis and device, its operation digest, the set, the key, the entry's evidence address
+/// and authority position, the two signing digests); the address message's chaining values at the cut (chunks
+/// 0 .. 127, 128 .. 143 and 144 .. 147, and chunk 148 after its block 7); g to the layout's shift.
+///
+/// # Panics
+///
+/// If the bytes are in no layout of the leaf's ([`ReleaseLayout::of`]).
+pub fn release_head_digests(envelope: &[u8]) -> [D32; 18] {
+    use crate::bundle_stream::cv_bytes;
+    use crate::econ::*;
+    use crate::reference::h;
+    let layout = ReleaseLayout::of(envelope).expect("a release in one of the leaf's layouts");
+    let (j, k) = (layout.generation_width - 1, layout.shift());
+    let d = |at: usize| -> D32 { envelope[at..at + 32].try_into().expect("32 bytes") };
+    let (sign_digest, entry_sign_digest) = release_signed(envelope, layout);
+    let value = |at: usize, width: usize| varint_value(&envelope[at..at + width]);
+    let mut values = [0u8; 32];
+    values[..8].copy_from_slice(&value(RELEASE_GENERATION_AT, layout.generation_width).to_le_bytes());
+    values[16..24].copy_from_slice(&value(layout.position_at(), layout.position_width).to_le_bytes());
+    let m = release_message(envelope);
+    let mut shift = [0u8; 32];
+    shift[..16].copy_from_slice(&cell_bytes(gp(k as u64)));
+    let c = RELEASE_CUT_CHUNK;
+    [
+        d(layout.sig_at()),
+        d(40),
+        values,
+        d(79 + j),
+        d(113 + j),
+        d(149 + k),
+        d(183 + k),
+        d(221 + k),
+        d(253 + k),
+        h(TAG_AUTHORITY_EVIDENCE, &[&envelope[1722 + k..1722 + k + AUTHORITY_EVIDENCE_BYTES]]),
+        d(1686 + k),
+        sign_digest,
+        entry_sign_digest,
+        cv_bytes(&subtree_cv(&m, 0, 128)),
+        cv_bytes(&subtree_cv(&m, 128, 16)),
+        cv_bytes(&subtree_cv(&m, 144, 4)),
+        cv_bytes(&chunk_cv(&m, c, RELEASE_CUT_BLOCKS)),
+        shift,
+    ]
 }
 
 /// What a release's two signatures sign: its body, and its entry's body.
@@ -1084,6 +1203,17 @@ fn release_placeholders() -> BTreeMap<String, String> {
         assert_eq!(l.head_at() / 64, head_block_end / 64 - 1, "the entry's signature ends in the header's block");
         assert_eq!(release_sig / 64, head_block_end / 64 - 1, "the release's signature begins in it");
         assert!(head_block_end - release_sig <= 32, "its bytes there are in the release signature's first two cells");
+        assert_eq!(
+            (head_block_end / 1024, head_block_end % 1024 / 64),
+            (RELEASE_CUT_CHUNK, RELEASE_CUT_BLOCKS),
+            "the head cuts the address after the header's block"
+        );
+        assert_eq!(
+            (pre + l.entry_sig_at() + sig) / 1024,
+            RELEASE_CUT_CHUNK,
+            "the cut chunk is the one the entry's signature ends in"
+        );
+        assert_eq!(t.len().div_ceil(1024), 198, "the address's message has 198 chunks");
     }
     // The fixed bytes of every layout's message from the position's tail on to the cells, and of the second window,
     // and the header: the same in every layout, read from the tail and from the window.
@@ -1136,6 +1266,8 @@ fn release_placeholders() -> BTreeMap<String, String> {
         ("RL_WMAX", VARINT_WIDTH_MAX),
         ("RL_LAYOUTS", ReleaseLayout::COUNT),
         ("RL_SHIFTS", ReleaseLayout::SHIFT_MAX + 1),
+        ("RL_CUT_C", RELEASE_CUT_CHUNK),
+        ("RL_CUT_B", RELEASE_CUT_BLOCKS),
     ] {
         p.insert(format!("{k}_PLACEHOLDER"), v.to_string());
     }

@@ -135,11 +135,20 @@ pub enum EconomicKind {
     /// authority fact of its entry, `parent` the statement digest of the RC_{g-1} proof it extends, `owed` (zero
     /// once discharged), `history`; `proof`, `claim` and `keys` zero.
     Reserve,
+    /// Research build: the head of a faucet claimant's reserve release (`guests/econ_final.py` `fx_release_head`),
+    /// which only the release leaf takes as a child: `network` the first 32 bytes of the release's signature, then the
+    /// release fact's fields but its address (`genesis` the parent root, `device` the generation and the position as
+    /// two cells, `root_prev` and `root` the recipient's genesis and device, `claim_prev` its operation digest,
+    /// `proof_prev` the set, `operation` and `witness` the claimant's key, `anchors` the entry's evidence address,
+    /// `manifest` its authority position, `authority` and `parent` the release's and the entry's signing digests),
+    /// `proof`, `claim`, `owed` and `history` the chaining values of the release's address message at its cut, and
+    /// `keys` the layout's shift as g to it; `position` zero.
+    ReleaseHead,
 }
 
 impl EconomicKind {
     /// The statement's mark cell: a vault chain's is 1, an economic step's 2, a carry's 3, a facts list's 4, a run of
-    /// successor evidence's segments 7, a reserve-lineage carry's 8. Marks 5 and 6 (once a run of an acceptance bundle's segments, and a facts list
+    /// successor evidence's segments 7, a reserve-lineage carry's 8, a reserve release's head 9. Marks 5 and 6 (once a run of an acceptance bundle's segments, and a facts list
     /// with its source fact given) are no kind: the second program makes no statement with either, and none parses.
     pub fn mark(self) -> u8 {
         match self {
@@ -148,6 +157,7 @@ impl EconomicKind {
             Self::Facts => 4,
             Self::Successor => 7,
             Self::Reserve => 8,
+            Self::ReleaseHead => 9,
         }
     }
 
@@ -158,6 +168,7 @@ impl EconomicKind {
             4 => Some(Self::Facts),
             7 => Some(Self::Successor),
             8 => Some(Self::Reserve),
+            9 => Some(Self::ReleaseHead),
             _ => None,
         }
     }
@@ -442,13 +453,13 @@ mod tests {
         assert_eq!(bytes[1 + 13 * 32..1 + 14 * 32], [14; 32]);
         assert_eq!(EconomicStatement::from_bytes(&bytes), Some(chain));
         // Each kind's mark is its own, and reads back as that kind.
-        for kind in [EconomicKind::Step, EconomicKind::Carry, EconomicKind::Facts, EconomicKind::Successor, EconomicKind::Reserve] {
+        for kind in [EconomicKind::Step, EconomicKind::Carry, EconomicKind::Facts, EconomicKind::Successor, EconomicKind::Reserve, EconomicKind::ReleaseHead] {
             let mut other = bytes;
             other[0] = kind.mark();
             assert_eq!(EconomicStatement::from_bytes(&other).map(|s| s.kind), Some(kind));
         }
-        // A mark that is no kind's is no statement (the kinds are 2, 3, 4, 7 and 8; 5 and 6 are retired).
-        for mark in [0, 1, 5, 6, 9, 255] {
+        // A mark that is no kind's is no statement (the kinds are 2, 3, 4, 7, 8 and 9; 5 and 6 are retired).
+        for mark in [0, 1, 5, 6, 10, 255] {
             let mut other = bytes;
             other[0] = mark;
             assert_eq!(EconomicStatement::from_bytes(&other), None);

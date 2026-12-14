@@ -2,10 +2,10 @@
 //! release leaf's varint widths. The lineage is reserve_vectors' `core_establishes_a_long_lineage` (one register
 //! claiming generation g at position g, so the generation and the recipient position both cross from one varint byte
 //! to two at 128), written outside the repository at `DSM_LONG_LINEAGE` (about 200 KB a release). Each RC_g extends
-//! RC_{g-1} through `reserve::extend` (its four proofs), verifies, and states Core's X_g and d_g, generation g,
+//! RC_{g-1} through `reserve::extend` (its five proofs), verifies, and states Core's X_g and d_g, generation g,
 //! position g, its parent's statement and the history holding RC_1 .. RC_g.
 //!
-//! `CHAIN` lines: generation, widths, the four proofs' time, RC_g's proof bytes, the time to verify it.
+//! `CHAIN` lines: generation, widths, the five proofs' time, RC_g's proof bytes, the time to verify it.
 
 use aggregation::reserve;
 use isa::Prover;

@@ -594,6 +594,33 @@ proof:
   release leaf per signature, the planner in the facts path) are written up in the measurement notes and none is
   built. Moving a signature check away from the proof holding its bytes is not among them.
 
+**Since (`feat/reserve-lineage-carry`): the credit facts and the release leaf are under.** Each signature is still
+verified in the proof that holds its bytes, and no check is removed.
+
+- *Credit.* The credit successor's evidence is a leaf of its own (`csucc`, its signature verified there, as the debit
+  successor leaf is); the facts node takes two children, that leaf's list and the payer's carry as the source, and
+  reads no evidence. The program is unchanged by this.
+- *Release.* A release is two proofs: its head (kind 9, `fx_release_head`, no child) verifies the entry's signature and
+  runs every check, and the release leaf over it (`fx_release_tail`) verifies the release's signature. The release's
+  address message is one BLAKE3 hash across the two, cut after the header's block (chunk 148, block 7): the head
+  states the chaining values at the cut and the first 32 bytes of the release's signature (the bytes of it the header's
+  block holds, which the head hashes); the leaf hashes the rest from those values and checks that the signature it
+  verified begins with those bytes. No byte is hashed twice.
+
+| Proof | Words at the vector | Words at the bound | Margin under 2^24 |
+|---|---|---|---|
+| Credit successor leaf (`csucc`) | 8,566,784 | 10,893,312 | 5,883,904 |
+| Credit facts (two children) | 13,043,936 | 13,043,936 | 3,733,280 |
+| Fold, first credit | 13,043,936 | 13,043,936 | 3,733,280 |
+| Discharge, first and later credit | 13,043,084 | 13,043,084 | 3,734,132 |
+| Release head (kind 9) | 11,761,664 | 15,251,456 | 1,525,760 |
+| Release leaf | 12,271,616 | 14,598,144 | 2,179,072 |
+| Reserve step, generation 1 and 2 | 7,891,584 / 13,068,928 | same | 4,885,632 / 3,708,288 |
+
+  The head's MUL table is 2,005 rows under its next size at the vector. With the MUL bound (every message digit 15)
+  and the step bound taken together, which no signature reaches at once, the head is 16,103,424, still under. Long
+  successor evidence is unchanged by this.
+
 ## 12. Engine identity
 
 The economic proving engine has its own version, `TAG = leanvm-e1` (`crates/verifier/src/layout.rs`, mirrored in
@@ -609,11 +636,14 @@ program's IV, `Keccak-256(TAG ‖ bytecode)`, so two engines with different tags
   `a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab` (main). Nothing here changes it.
 - **Pins.** Under `leanvm-e1`, the vault program built here (V1) has IV
   `7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa1ac798b4f21b38d6` and the economic program (V2)
-  `0c40189236d38cd68d055129662db1004905edad8c2cd2d34993e28866f7eb05` (`the_first_program_is_the_one_earlier_proofs_were_made_with`,
+  `7e32d65fc2928b2240ecc0c9cc2c7ccc7150652790604adfaf51a7ecd4b71536` (`the_first_program_is_the_one_earlier_proofs_were_made_with`,
   `the_economic_program_is_pinned`). V2 was `3399ce81cdc184e4cc2c897d86e0a3b869a39bd0116b19214caa0edee033102c` before
   the faucet reserve-lineage carry changed the second program, and `37f44486f60753ee30483e45137716c2cfab08cd184147a5be63eab6a9055936`
-  before the release leaf read every varint width of a release's generation and position (one to ten bytes); no
-  proof made under an earlier IV verifies under this one. `the_economic_engine_is_its_own_version` holds that neither equals the vault
+  before the release leaf read every varint width of a release's generation and position (one to ten bytes), and
+  `0c40189236d38cd68d055129662db1004905edad8c2cd2d34993e28866f7eb05` before a release was read in two proofs, its head
+  (kind 9, the entry's signature) and its leaf over it (the release's signature), each signature verified where its
+  bytes are, so that each stays under 2^24 committed words at Core's signature bound; no proof made under an earlier
+  IV verifies under this one. `the_economic_engine_is_its_own_version` holds that neither equals the vault
   engine's IV or this build's earlier one (`leanvm-b4`, `7a92f6c0…`), and the verifier's
   `the_engine_has_its_own_version_and_iv` that the IV of one bytecode under `leanvm-e1` differs from its IV under
   `leanvm-b3` and `leanvm-b4`. The test that a proof of each engine is refused by the other, both built side by side,

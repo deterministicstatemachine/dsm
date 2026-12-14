@@ -103,6 +103,11 @@ RL_H0_IS = RL_H0_IS_PLACEHOLDER
 RL_HL_AT = RL_HL_AT_PLACEHOLDER
 RL_HL_IS = RL_HL_IS_PLACEHOLDER
 RL_HL_OFF = RL_HL_OFF_PLACEHOLDER
+# Research build: where the release's address message is cut between its head and its leaf (fx_release_head,
+# fx_release_tail): the chunk the header's block is in (RL_HEAD_END - 64 .. RL_HEAD_END), and the blocks of it the
+# head hashes, through that block. Every block after it is the release's signature's alone.
+RL_CUT_C = RL_CUT_C_PLACEHOLDER
+RL_CUT_B = RL_CUT_B_PLACEHOLDER
 # Research build: the reserve step's constants (crates/vault_step/src/reserve.rs, placeholders): the reserve state's
 # message before the remaining supply (its tag, the reserve id, the policy commit) and R_0's before its set (that,
 # the whole supply, generation 0); the generation digest's message before the generation and the genesis digest's
@@ -874,6 +879,66 @@ def fx_hash3(pc, ch, ct, ln: Const, s1, a1: Const, n1: Const, s2, a2: Const, n2:
     return
 
 
+def fx_edge_span(pc, po: Const, i0, i1, c: Const, ln: Const, kb: Const, ke: Const, s1, a1: Const, n1: Const, s2, a2: Const, n2: Const):
+    # Research build: blocks kb .. ke - 1 of chunk c of a message of ln bytes, each as fx_edge makes it (the
+    # message's own cells pc XOR, where a source lies in the block, the instruction's shifted read of the first such
+    # source), from the chaining value (i0, i1) the chunk has after its block kb - 1 (the IV at kb = 0). Returned: the
+    # chaining value after block ke - 1, the chunk's own when that block ends it. A message cut inside a chunk is
+    # hashed by two proofs from the chaining value at the cut, the bytes on each side in one proof only.
+    # The blocks are the chunk's: at most 16, from 0 (whole chunks only: ln reaches past chunk c).
+    if const((1024 * c + 1024 + 1099511627776 - ln) // 1099511627776 == 1):
+        assert i0 == 0
+        assert i0 == 1
+    if const((ke + 1099511627776 - 17) // 1099511627776 == 1):
+        assert i0 == 0
+        assert i0 == 1
+    cv = StackBuf(34)
+    cv[0] = i0
+    cv[1] = i1
+    for k in unroll(kb, ke):
+        mc = StackBuf(4)
+        for i in unroll(0, 4):
+            mc[i] = pc[GEN ** (64 * c + 4 * k + i - po)]
+        if const(((64 * (16 * c + k) + 63 + 1099511627776 - a1) // 1099511627776) * (1 - (64 * (16 * c + k) + 1099511627776 - a1 - 16 * n1) // 1099511627776) == 1):
+            wc = StackBuf(6)
+            for i in unroll(0, 5):
+                wc[i] = s1[GEN ** (4 * (16 * c + k) + 4 - (a1 + 15) // 16 + i)]
+            wc[5] = 0
+            blake3(mc[0:2], mc[2:4], cv[2 * (k - kb) : 2 * (k - kb) + 2], const(((64 * (1 - ((64 * (16 * c + k) + 64) // ln)) + ((64 * (16 * c + k) + 64) // ln) * (ln - 64 * (16 * c + k))) + BS_SHSEL[(16 - a1 % 16) % 16] + ((1 - (k + 15) // 16) + 2 * ((k + 1) // 16) + 2 * ((64 * (16 * c + k) + 64) // ln) * (1 - ((k + 1) // 16))) * TWO_32) * Y_TOWER + c), cv[2 * (k - kb) + 2 : 2 * (k - kb) + 4], x=wc[2:4], y=wc[4:6], w=wc[0:2])
+        elif const(((64 * (16 * c + k) + 63 + 1099511627776 - a2) // 1099511627776) * (1 - (64 * (16 * c + k) + 1099511627776 - a2 - 16 * n2) // 1099511627776) == 1):
+            wd = StackBuf(6)
+            for i in unroll(0, 5):
+                wd[i] = s2[GEN ** (4 * (16 * c + k) + 4 - (a2 + 15) // 16 + i)]
+            wd[5] = 0
+            blake3(mc[0:2], mc[2:4], cv[2 * (k - kb) : 2 * (k - kb) + 2], const(((64 * (1 - ((64 * (16 * c + k) + 64) // ln)) + ((64 * (16 * c + k) + 64) // ln) * (ln - 64 * (16 * c + k))) + BS_SHSEL[(16 - a2 % 16) % 16] + ((1 - (k + 15) // 16) + 2 * ((k + 1) // 16) + 2 * ((64 * (16 * c + k) + 64) // ln) * (1 - ((k + 1) // 16))) * TWO_32) * Y_TOWER + c), cv[2 * (k - kb) + 2 : 2 * (k - kb) + 4], x=wd[2:4], y=wd[4:6], w=wd[0:2])
+        else:
+            blake3(mc[0:2], mc[2:4], cv[2 * (k - kb) : 2 * (k - kb) + 2], const(((64 * (1 - ((64 * (16 * c + k) + 64) // ln)) + ((64 * (16 * c + k) + 64) // ln) * (ln - 64 * (16 * c + k))) + ((1 - (k + 15) // 16) + 2 * ((k + 1) // 16) + 2 * ((64 * (16 * c + k) + 64) // ln) * (1 - ((k + 1) // 16))) * TWO_32) * Y_TOWER + c), cv[2 * (k - kb) + 2 : 2 * (k - kb) + 4])
+    o = StackBuf(2)
+    o[0] = cv[2 * (ke - kb)]
+    o[1] = cv[2 * (ke - kb) + 1]
+    return o
+
+
+def fx_hash2_cut(pc, ch, ct, ln: Const, s1, a1: Const, n1: Const, s2, a2: Const, n2: Const, kb: Const):
+    # Research build: fx_hash3's chunks up to the one the second source ends in, and that chunk's first kb blocks
+    # (fx_edge_span): the release address's head. pc holds the chunks before the first's whole chunks, those between
+    # the two's, then the cut chunk's first kb blocks, as fx_hash3 lays them. Returned: the cut chunk's chaining value
+    # after its block kb - 1; the chunks before it are in ch.
+    if const(a2 // 64 == (a1 + 16 * n1 - 1) // 64):
+        assert ct == 0
+        assert ct == 1
+    if const(((a2 + 16 * n2) // 1024 + 1099511627776 - (a1 + 16 * n1 + 1023) // 1024) // 1099511627776 == 0):
+        assert ct == 0
+        assert ct == 1
+    for c in unroll(0, (a1 + 1023) // 1024):
+        fx_edge(pc, 0, ch, c, ln, s1, a1, n1, s2, a2, n2)
+    fx_inner(s1, ch, ct, a1, n1)
+    for c in unroll((a1 + 16 * n1) // 1024, (a2 + 1023) // 1024):
+        fx_edge(pc, 64 * ((a1 + 16 * n1) // 1024 - (a1 + 1023) // 1024), ch, c, ln, s1, a1, n1, s2, a2, n2)
+    fx_inner(s2, ch, ct, a2, n2)
+    o = fx_edge_span(pc, 64 * ((a1 + 16 * n1) // 1024 - (a1 + 1023) // 1024) + 64 * ((a2 + 16 * n2) // 1024 - (a2 + 1023) // 1024), B3_IV0, B3_IV1, (a2 + 16 * n2) // 1024, ln, 0, kb, s2, a2, n2, s2, 549755813888, 0)
+    return o
+
 def fx_authority():
     # The fact F_auth of the authority evidence at its address: its bytes hashed (the address), its structure
     # Core's, and what verify_authority_evidence checks of it: the genesis its parameters recompute to (P0), the
@@ -1149,41 +1214,67 @@ def fx_rl_body(me, w2e, bm, chb, ct, ub, se, k: Const):
     return rsd[0], rsd[1]
 
 
-def fx_rl_address(me, w2e, hs, am, cha, ct, ub, se, sr, k: Const):
-    # The address's message at shift k: 30 + 201,868 + k bytes, 198 chunks at every shift. The cells from its byte
-    # RL_CELLS_AT + k, the entry's signature from RL_ESIG_AT + k, the release's from RL_SIG_AT + k to its end. am's
-    # cells that depend on the shift: where the first window ends (cells 111 and 112), the second window (the
-    # message's cells 6,376 .. 6,388, am's 168 .. 180), and the block in which the entry's signature ends and the
-    # release's begins (bytes RL_HEAD_END - 64 .. RL_HEAD_END): it reads the entry's in place (fx_hash3), and its bytes
-    # from the entry's end are the message's own cells, the release signature's four header bytes and the first bytes
-    # of the release's signature, hs's from its byte 0 (am's cells 222 and 223); the caller writes the others.
-    # Returned: the message's BLAKE3 digest.
+def fx_rl_address_head(me, w2e, hs, am, cha, ct, ub, se, k: Const):
+    # The address's message at shift k (30 + 201,868 + k bytes, 198 chunks at every shift) up to its cut: its chunks
+    # 0 .. RL_CUT_C - 1 and its chunk RL_CUT_C's first RL_CUT_B blocks, through the header's block. The cells from its
+    # byte RL_CELLS_AT + k, the entry's signature from RL_ESIG_AT + k (both read in place, fx_hash2_cut). am's cells
+    # that depend on the shift: where the first window ends (cells 111 and 112), the second window (the message's cells
+    # 6,376 .. 6,388, am's 168 .. 180), and the header's block (bytes RL_HEAD_END - 64 .. RL_HEAD_END), which reads the
+    # entry's signature in place and whose bytes from the entry's end are the message's own cells: the release
+    # signature's four header bytes and the first bytes of the release's signature, hs's from its byte 0 (am's cells
+    # 222 and 223). The caller writes the others. Returned: the chaining values of chunks 0 .. 127, 128 .. 143 and
+    # 144 .. 147 (the subtrees the leaf's tree takes them as), and of chunk 148 after its block 7.
+    if const(RL_CUT_C != 148):
+        assert ct == 0
+        assert ct == 1
+    if const(RL_CUT_B != 8):
+        assert ct == 0
+        assert ct == 1
     am[GEN ** 111] = fx_wcell(me, 0, RL_CELLS_AT + k, 111)
     am[GEN ** 112] = fx_wcell(me, 0, RL_CELLS_AT + k, 112)
     for c in unroll(6376, 6388):
         am[GEN ** (c - 6208)] = fx_wcell(w2e, RL_ESIG_AT - 166 + k, RL_ESIG_AT + k, c)
     am[GEN ** 222] = fx_wcell(hs, RL_SIG_AT - 4 + k, RL_HEAD_END, 9502)
     am[GEN ** 223] = fx_wcell(hs, RL_SIG_AT - 4 + k, RL_HEAD_END, 9503)
-    fx_hash3(am, cha, ct, 201898 + k, ub, RL_CELLS_AT + k, 6265, se, RL_ESIG_AT + k, 3116, sr, RL_SIG_AT + k, 3116)
+    cut = fx_hash2_cut(am, cha, ct, 201898 + k, ub, RL_CELLS_AT + k, 6265, se, RL_ESIG_AT + k, 3116, RL_CUT_B)
     a0 = fx_tree(cha, 0, 5)
     a1 = fx_tree(cha, 32, 5)
     a2 = fx_tree(cha, 64, 5)
     a3 = fx_tree(cha, 96, 5)
-    a4 = fx_tree(cha, 128, 5)
-    a5 = fx_tree(cha, 160, 5)
-    a6 = fx_tree(cha, 192, 2)
-    a7 = fx_tree(cha, 196, 1)
     a01 = fx_parent(a0[0], a0[1], a1[0], a1[1], 0)
     a23 = fx_parent(a2[0], a2[1], a3[0], a3[1], 0)
     a03 = fx_parent(a01[0], a01[1], a23[0], a23[1], 0)
+    p16 = fx_tree(cha, 128, 4)
+    p4 = fx_tree(cha, 144, 2)
+    return a03[0], a03[1], p16[0], p16[1], p4[0], p4[1], cut[0], cut[1]
+
+
+def fx_rl_address_tail(hd, cha, ct, pz, sr, k: Const):
+    # The address's message at shift k from its cut on: chunk 148's blocks 8 .. 15, chunks 149 .. 197, every byte the
+    # release's signature's (from its byte RL_HEAD_END - RL_SIG_AT - k, read in place; it ends the message), from the
+    # chaining values the head states (hd cells 28 .. 35). pz: zero cells, the message's own cells under the
+    # signature. Returned: the message's BLAKE3 digest, the tree fx_hash3's chunks make.
+    o = fx_edge_span(pz, 64 * RL_CUT_C, hd[GEN ** 34], hd[GEN ** 35], RL_CUT_C, 201898 + k, RL_CUT_B, 16, sr, RL_SIG_AT + k, 3116, sr, 549755813888, 0)
+    cha[GEN ** (2 * RL_CUT_C)] = o[0]
+    cha[GEN ** (2 * RL_CUT_C + 1)] = o[1]
+    fx_inner(sr, cha, ct, RL_SIG_AT + k, 3116)
+    fx_edge(pz, 64 * ((201898 + k) // 1024), cha, (201898 + k) // 1024, 201898 + k, sr, RL_SIG_AT + k, 3116, sr, 549755813888, 0)
+    q4 = fx_tree(cha, 148, 2)
+    q8 = fx_parent(hd[GEN ** 32], hd[GEN ** 33], q4[0], q4[1], 0)
+    r8 = fx_tree(cha, 152, 3)
+    q16 = fx_parent(q8[0], q8[1], r8[0], r8[1], 0)
+    a4 = fx_parent(hd[GEN ** 30], hd[GEN ** 31], q16[0], q16[1], 0)
+    a5 = fx_tree(cha, 160, 5)
+    a6 = fx_tree(cha, 192, 2)
+    a7 = fx_tree(cha, 196, 1)
     a45 = fx_parent(a4[0], a4[1], a5[0], a5[1], 0)
     a67 = fx_parent(a6[0], a6[1], a7[0], a7[1], 0)
     a47 = fx_parent(a45[0], a45[1], a67[0], a67[1], 0)
-    inner = fx_parent(a03[0], a03[1], a47[0], a47[1], 1)
+    inner = fx_parent(hd[GEN ** 28], hd[GEN ** 29], a47[0], a47[1], 1)
     return inner[0], inner[1]
 
 
-def fx_release():
+def fx_release_head(hd):
     # Research build: the fact F_rel of a faucet claimant's reserve release at its address. Core's encoding writes
     # the release's generation and recipient position as varints of one to RL_WMAX bytes, so the release has a layout
     # for each pair of widths (RL_LAYOUTS): the prover names its layout (rl_layout), and the program reads the varints'
@@ -1199,13 +1290,24 @@ def fx_release():
     # that holds them and by the checks; no window byte lies under the cells or a signature. The entry's evidence and
     # entry's body sit after both varints, so their two messages are the same at every shift (one program for them);
     # the body's and the address's hold the varints, and each has a program for each shift (fx_rl_body,
-    # fx_rl_address). The fields as Core's encoding places them, by the template: the network's reserve, the payout, a
+    # fx_rl_address_head, fx_rl_address_tail). The fields as Core's encoding places them, by the template: the network's reserve, the payout, a
     # counter of 1, the lengths; the generation and the position read as values. Checked as release_constructible and
     # claimant_entitled check what is not about the parent: the claimant's device id the recipient's, the entry
     # naming the recipient and the claimant's key and AttA, the entry's three keys distinct. The parent root, the
     # generation and the set are stated in the fact, for the reserve step to check against the carry it extends. Its
     # two signatures, the release's and the entry's, both by the claimant's key; the entry's authority evidence is
     # owed.
+    #
+    # In two proofs, each signature verified in the proof that holds its bytes: this head (mark 9, no child) holds
+    # every byte but the release's signature's past the header's block (RL_HEAD_END), verifies the entry's signature,
+    # makes the entry's evidence's address, the entry's and the body's signing digests and the address's message up
+    # to its cut (fx_rl_address_head), and runs every check; the release leaf (fx_release_tail) verifies the release's
+    # signature over the body's digest, hashes the address's message from the cut on, and states F_rel. The head
+    # states what the leaf reads, in hd's cells: 0 its mark; 2, 3 the first 32 bytes of the release's signature (its
+    # bytes in the header's block, hinted here, rl_sr: the leaf verifies the signature and that it begins with
+    # them); 4 .. 27 F_rel's cells 4 .. 27 (all but its address); 28 .. 35 the address's chaining values at the cut;
+    # 36 g to the shift; 1 and 37 zero. Two proofs, one hash: no byte is hashed in both, and the address's message
+    # runs across them as one BLAKE3 hash, cut between two blocks of a chunk.
     d1 = HeapBuf(RL_CELLS_AT + RL_SHIFTS - 1)
     d2 = HeapBuf(166)
     me = HeapBuf(RL_CELLS_AT + RL_SHIFTS - 1)
@@ -1214,18 +1316,16 @@ def fx_release():
     hbc = HeapBuf(32)
     hbd = HeapBuf(48)
     hs = HeapBuf(36)
-    am = HeapBuf(268)
+    am = HeapBuf(224)
     bm = HeapBuf(224)
     cm = HeapBuf(160)
     dm = HeapBuf(128)
-    cha = HeapBuf(396)
+    cha = HeapBuf(296)
     chb = HeapBuf(298)
     chc = HeapBuf(200)
     chd = HeapBuf(196)
     ct = HeapBuf(198)
-    om = HeapBuf(80)
     im = HeapBuf(106)
-    fab = HeapBuf(28)
     # The second window: bytes RL_ESIG_AT - 166 + shift .. RL_ESIG_AT + shift of the address's message (the evidence's
     # last 30 bytes, the two lock keys, the entry signature's header), the same bytes at every shift.
     hint_witness(d2[0:166], "rl_w2")
@@ -1333,33 +1433,27 @@ def fx_release():
         bm[GEN ** i] = 0
     assert log(kx) < RL_SHIFTS
     r0, r1 = match(log(kx), range(0, RL_SHIFTS), lambda k: fx_rl_body(me, w2e, bm, chb, ct, ub, se, k))
-    # The release's signature by the claimant's key (the entry's AK: the entry names the claimant's, below) over
-    # that digest: the check writes the signature it verified to the cells the address then reads.
-    sr = fx_srcbuf(3116)
-    sx_verify(k0, k1, k2, k3, r0, r1, sr * GEN ** 3)
-    # The address's message (fx_rl_address): am holds chunks 0 and 1, then chunk 99 (the message's cells 6,336 on
-    # are its cells 128 on), chunk 148 (its cells 192 on) and chunk 197 (its cells 256 on): the first window; the
-    # second; the header block's bytes after the entry's signature; zero under the cells and the signatures. hs: the
-    # release signature's four header bytes (the template's) and the first 32 bytes of the release's signature, the
-    # bytes of the first two cells its check wrote (fx_cell_bytes). The cells every shift has alike here.
+    # The release's signature's first two cells (rl_sr): their bytes in the header's block are the address's, which
+    # the head hashes. The leaf verifies the release's signature, by the claimant's key (the entry's AK: the entry
+    # names the claimant's, below) over that digest, and that it begins with these cells.
+    srh = StackBuf(2)
+    hint_witness(srh, "rl_sr")
+    # The address's message to its cut (fx_rl_address_head): am holds chunks 0 and 1, then chunk 99 (the message's
+    # cells 6,336 on are its cells 128 on) and chunk 148's first eight blocks (its cells 192 on): the first window;
+    # the second; the header block's bytes after the entry's signature; zero under the cells and the signature. hs:
+    # the release signature's four header bytes (the template's) and the first 32 bytes of the release's signature,
+    # the bytes of srh's two cells (fx_cell_bytes). The cells every shift has alike here.
     for i in unroll(0, 4):
         hs[GEN ** i] = RL_HEAD[i]
-    fx_cell_bytes(sr[GEN ** 4], hs, 4)
-    fx_cell_bytes(sr[GEN ** 5], hs, 20)
+    fx_cell_bytes(srh[0], hs, 4)
+    fx_cell_bytes(srh[1], hs, 20)
     for i in unroll(0, 111):
         am[GEN ** i] = ef_cell(me, 16 * i)
     for i in unroll(113, 168):
         am[GEN ** i] = 0
     for i in unroll(180, 222):
         am[GEN ** i] = 0
-    for i in unroll(224, 268):
-        am[GEN ** i] = 0
-    n0, n1 = match(log(kx), range(0, RL_SHIFTS), lambda k: fx_rl_address(me, w2e, hs, am, cha, ct, ub, se, sr, k))
-    # The release's address: immutable_addr over the namespace and that digest.
-    for i in unroll(0, 48):
-        om[GEN ** i] = RL_TAG_OUT[i]
-    fo_put32(om, 48, n0, n1)
-    ad0, ad1 = fo_hash(om, 80)
+    x0, x1, x2, x3, x4, x5, x6, x7 = match(log(kx), range(0, RL_SHIFTS), lambda k: fx_rl_address_head(me, w2e, hs, am, cha, ct, ub, se, k))
     # The claimant's device id is the recipient's; the entry names the recipient, the key and the AttA.
     for i in unroll(0, 10):
         im[GEN ** i] = AU_TAG_DEVID[i]
@@ -1385,39 +1479,95 @@ def fx_release():
     fx_differ(i0, i1, i2, i3, k0, k1, k2, k3)
     fx_differ(l0, l1, l2, l3, k0, k1, k2, k3)
     fx_differ(l0, l1, l2, l3, i0, i1, i2, i3)
-    # F_rel': the address, the parent root, the generation and the position (each a cell of its integer bits), the
-    # recipient, its operation digest, the set, the key, the entry's evidence address and authority position, the
-    # two signing digests. Which state the release succeeds is the reserve step's (rs_step), from the parent root, the
-    # generation and the set named here.
+    # What the leaf reads: F_rel's cells but its address (the parent root, the generation and the position, each a
+    # cell of its integer bits, the recipient, its operation digest, the set, the key, the entry's evidence address
+    # and authority position, the two signing digests), the address's chaining values at the cut, the shift. Which
+    # state the release succeeds is the reserve step's (rs_step), from the parent root, the generation and the set
+    # named here.
+    hd[GEN ** 0] = 9
+    hd[GEN ** 1] = 0
+    hd[GEN ** 2] = srh[0]
+    hd[GEN ** 3] = srh[1]
+    hd[GEN ** 4] = ef_cell(me, 70)
+    hd[GEN ** 5] = ef_cell(me, 86)
+    hd[GEN ** 6] = gv
+    hd[GEN ** 7] = pv
+    hd[GEN ** 8] = ef_cell(s1, 5)
+    hd[GEN ** 9] = ef_cell(s1, 21)
+    hd[GEN ** 10] = ef_cell(s1, 39)
+    hd[GEN ** 11] = ef_cell(s1, 55)
+    hd[GEN ** 12] = ef_cell(s2, 2)
+    hd[GEN ** 13] = ef_cell(s2, 18)
+    hd[GEN ** 14] = ef_cell(s2, 36)
+    hd[GEN ** 15] = ef_cell(s2, 52)
+    hd[GEN ** 16] = k0
+    hd[GEN ** 17] = k1
+    hd[GEN ** 18] = k2
+    hd[GEN ** 19] = k3
+    hd[GEN ** 20] = eaddr[0]
+    hd[GEN ** 21] = eaddr[1]
+    hd[GEN ** 22] = ef_cell(s2, 1539)
+    hd[GEN ** 23] = ef_cell(s2, 1555)
+    hd[GEN ** 24] = r0
+    hd[GEN ** 25] = r1
+    hd[GEN ** 26] = esd[0]
+    hd[GEN ** 27] = esd[1]
+    hd[GEN ** 28] = x0
+    hd[GEN ** 29] = x1
+    hd[GEN ** 30] = x2
+    hd[GEN ** 31] = x3
+    hd[GEN ** 32] = x4
+    hd[GEN ** 33] = x5
+    hd[GEN ** 34] = x6
+    hd[GEN ** 35] = x7
+    hd[GEN ** 36] = kx
+    hd[GEN ** 37] = 0
+    return
+
+
+def fx_release_tail(hd):
+    # Research build: the release leaf's own work over its head's cells (hd, fx_release_head): the release's
+    # signature by the key the head names over the body's digest it names, verified into the cells the address then
+    # reads in place, its first two cells the head's (the bytes it hashed in the header's block); the address's
+    # message from the cut on, from the chaining values the head states (fx_rl_address_tail), at the head's shift;
+    # the release's address, immutable_addr over the namespace and that digest. Returned: F_rel', the address and
+    # the head's cells 4 .. 27.
+    kx = hd[GEN ** 36]
+    assert log(kx) < RL_SHIFTS
+    sr = fx_srcbuf(3116)
+    sx_verify(hd[GEN ** 16], hd[GEN ** 17], hd[GEN ** 18], hd[GEN ** 19], hd[GEN ** 24], hd[GEN ** 25], sr * GEN ** 3)
+    assert sr[GEN ** 4] == hd[GEN ** 2]
+    assert sr[GEN ** 5] == hd[GEN ** 3]
+    cha = HeapBuf(396)
+    ct = HeapBuf(198)
+    for c in unroll(149, 197):
+        ct[GEN ** c] = c
+    pz = HeapBuf(64)
+    for i in unroll(0, 64):
+        pz[GEN ** i] = 0
+    n0, n1 = match(log(kx), range(0, RL_SHIFTS), lambda k: fx_rl_address_tail(hd, cha, ct, pz, sr, k))
+    om = HeapBuf(80)
+    for i in unroll(0, 48):
+        om[GEN ** i] = RL_TAG_OUT[i]
+    fo_put32(om, 48, n0, n1)
+    ad0, ad1 = fo_hash(om, 80)
+    fab = HeapBuf(28)
     fab[1] = FX_KREL0
     fab[GEN] = FX_KREL1
     fab[GEN ** 2] = ad0
     fab[GEN ** 3] = ad1
-    fab[GEN ** 4] = ef_cell(me, 70)
-    fab[GEN ** 5] = ef_cell(me, 86)
-    fab[GEN ** 6] = gv
-    fab[GEN ** 7] = pv
-    fab[GEN ** 8] = ef_cell(s1, 5)
-    fab[GEN ** 9] = ef_cell(s1, 21)
-    fab[GEN ** 10] = ef_cell(s1, 39)
-    fab[GEN ** 11] = ef_cell(s1, 55)
-    fab[GEN ** 12] = ef_cell(s2, 2)
-    fab[GEN ** 13] = ef_cell(s2, 18)
-    fab[GEN ** 14] = ef_cell(s2, 36)
-    fab[GEN ** 15] = ef_cell(s2, 52)
-    fab[GEN ** 16] = k0
-    fab[GEN ** 17] = k1
-    fab[GEN ** 18] = k2
-    fab[GEN ** 19] = k3
-    fab[GEN ** 20] = eaddr[0]
-    fab[GEN ** 21] = eaddr[1]
-    fab[GEN ** 22] = ef_cell(s2, 1539)
-    fab[GEN ** 23] = ef_cell(s2, 1555)
-    fab[GEN ** 24] = r0
-    fab[GEN ** 25] = r1
-    fab[GEN ** 26] = esd[0]
-    fab[GEN ** 27] = esd[1]
+    for i in unroll(4, 28):
+        fab[GEN ** i] = hd[GEN ** i]
     f = ef_chunk(fab, 0, GEN ** 7, 64, 10)
+    return f
+
+
+def fx_release():
+    # The release's head and leaf in one program (the review's harness): the same fact, the head's cells handed over
+    # in memory rather than in a statement.
+    hd = HeapBuf(38)
+    fx_release_head(hd)
+    f = fx_release_tail(hd)
     return f
 
 
@@ -1536,11 +1686,17 @@ def fx_facts(cv, ncg, own, stride: Const, off: Const):
     else:
         lb[GEN ** (2 * FX_KIDS + 6)] = lb[GEN ** (2 * FX_KIDS + 4)]
         lb[GEN ** (2 * FX_KIDS + 7)] = lb[GEN ** (2 * FX_KIDS + 5)]
-    # A reserve release's fact, after it.
+    # A reserve release's fact, after it: the release leaf over the child that is its head (mark 9,
+    # fx_release_head), whose cells it reads; the release's signature verified here, where its bytes are.
     rl_on = hint_witness("fx_rel_on")
     assert rl_on * rl_on == rl_on
     if rl_on == 1:
-        fr = fx_release()
+        xh = hint_witness("fx_rel_head")
+        assert ncg != 1
+        assert log(xh) < log(ncg)
+        hd = cv * xh ** stride * GEN ** off
+        assert hd[GEN ** 0] == 9
+        fr = fx_release_tail(hd)
         q0, q1 = fx_append(lb[GEN ** (2 * FX_KIDS + 6)], lb[GEN ** (2 * FX_KIDS + 7)], fr[0], fr[1])
         lb[GEN ** (2 * FX_KIDS + 8)] = q0
         lb[GEN ** (2 * FX_KIDS + 9)] = q1

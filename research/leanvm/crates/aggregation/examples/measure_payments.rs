@@ -26,7 +26,8 @@
 //! - `reserve <lineage vector> <dir> <stage|all|sigs> [threads]`: the faucet reserve's lineage carry, from
 //!   `research/reserve_vectors/vectors/reserve_lineage.bin` (three releases in a row through Core: A's at generation 1,
 //!   B's at 2, C's at 3), one proof a process (its peak its own) or `all` in one: per generation g of 1, 2, 3 the
-//!   release leaf `rel{g}`, the reserve step `rs{g}` (from `rc{g-1}`), the entry's authority leaf `au{g}`, the reserve
+//!   release's head `rh{g}` (the entry's signature), the release leaf `rel{g}` over it (the release's signature), the
+//!   reserve step `rs{g}` (from `rc{g-1}`), the entry's authority leaf `au{g}`, the reserve
 //!   discharge `rc{g}`; then the claim at g (A's at 1, B's at 2, C's at 3, each its register's position 1): `cstep{g}`,
 //!   `cmerge{g}` (owing F_res), `cauth{g}`, `csucc{g}`, `cfas{g}`, `cres{g}` (the facts node over RC_g: F_res after
 //!   `cfas{g}`'s list) and `cdis{g}`. `sigs`: each signature's chain steps and the pad bringing it to the bound, and
@@ -294,7 +295,7 @@ fn entry_of(head: &Node) -> vault_step::history::Entry {
 }
 
 fn facts(kids: Vec<(usize, Vec<D32>)>) -> EconomicFacts {
-    EconomicFacts { kids, authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, successor_run: None, reserve: None }
+    EconomicFacts { kids, authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, release_head: None, source: None, successor_run: None, reserve: None }
 }
 
 /// The facts a merge leaves owed after the list its step started (the authority's unless inherited, then the
@@ -332,15 +333,19 @@ fn faucet(f: &BTreeMap<&str, &[u8]>, side: Side) -> Node {
     timed(&format!("{s}1 discharge"), || work(&[carry, all], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })))
 }
 
-/// The reserve-lineage carry the release `envelope` makes, extending `parent` (R_0 when none), each of its four proofs
-/// timed: the release leaf, the reserve step, the entry's authority leaf, the reserve discharge.
+/// The reserve-lineage carry the release `envelope` makes, extending `parent` (R_0 when none), each of its five proofs
+/// timed: the release's head, the release leaf over it, the reserve step, the entry's authority leaf, the reserve
+/// discharge.
 fn reserve_carry(s: &str, parent: Option<&Node>, envelope: &[u8], siblings: &[D32]) -> Node {
     let read = vault_step::reserve::release_read(envelope).expect("Core's release");
     let (r, parts) = vault_step::econ::release(envelope).expect("the release decodes");
     let (a, _) = vault_step::econ::authority(parts.entry_evidence, &r.entry.genesis, &r.entry.device, &r.entry.authority_position)
         .expect("the entry's evidence");
     let authority = vault_step::reserve::EntryAuthority::of(&a);
-    let rel = timed(&format!("{s} release leaf"), || work(&[], EconomicWork::Facts(&EconomicFacts { release: Some(envelope.to_vec()), ..facts(vec![]) })));
+    let head = timed(&format!("{s} release head"), || work(&[], EconomicWork::ReleaseHead(envelope)));
+    let rel = timed(&format!("{s} release leaf"), || {
+        work(&[head], EconomicWork::Facts(&EconomicFacts { release: Some(envelope.to_vec()), release_head: Some(0), ..facts(vec![]) }))
+    });
     let (kids, rs) = match parent {
         None => (vec![rel], aggregation::EconomicReserveStep { parent: None, facts: 0, release: read, authority, history: siblings.to_vec() }),
         Some(p) => (vec![p.clone(), rel], aggregation::EconomicReserveStep { parent: Some(0), facts: 1, release: read, authority, history: siblings.to_vec() }),
@@ -852,9 +857,10 @@ fn sigs(f: &BTreeMap<&str, &'static [u8]>) {
         use vault_step::econ::{TAG_DIRECTORY_ENTRY, TAG_RELEASE_SIGN};
         use vault_step::reference::h;
         let k = key(&release[221..285]);
-        let e = sig_line("a1 release (entry)", &k, &h(TAG_DIRECTORY_ENTRY, &[&release[327..102_148]]), at(release, fp::RELEASE_ENTRY_SIG_AT));
-        let r = sig_line("a1 release (release)", &k, &h(TAG_RELEASE_SIGN, &[&release[4..152_008]]), at(release, fp::RELEASE_SIG_AT));
-        println!("sig a1 release leaf: pad={}", e + r);
+        let e = sig_line("a1 release head (entry)", &k, &h(TAG_DIRECTORY_ENTRY, &[&release[327..102_148]]), at(release, fp::RELEASE_ENTRY_SIG_AT));
+        let r = sig_line("a1 release leaf (release)", &k, &h(TAG_RELEASE_SIGN, &[&release[4..152_008]]), at(release, fp::RELEASE_SIG_AT));
+        println!("sig a1 release head: pad={e}");
+        println!("sig a1 release leaf: pad={r}");
     }
     let debits: Vec<_> = REPEATED_PAYMENTS.iter().map(|p| vector_debit(f, p.payer, p.debit_at).expect("the debit's inputs")).collect();
     let steps: Vec<_> = debits.iter().map(|i| debit_step(i).expect("Core's debit")).collect();
@@ -1050,8 +1056,20 @@ fn main() {
             let (vector, kind) = (leak(&args[1]), args[2].as_str());
             threads(args.get(3));
             let f = vector_fields(vector).expect("the vector");
-            let leaf = |what: &str, facts_of: EconomicFacts| timed(&format!("leaf {what}"), || work(&[], EconomicWork::Facts(&facts_of)));
+            let leaf = |what: &str, facts_of: EconomicFacts| {
+                // A release is read by its head, then the leaf over it: each timed, the leaf's peak the process's.
+                let kids: Vec<Node> = match &facts_of.release {
+                    Some(envelope) => vec![timed("leaf release head", || work(&[], EconomicWork::ReleaseHead(envelope)))],
+                    None => vec![],
+                };
+                timed(&format!("leaf {what}"), || work(&kids, EconomicWork::Facts(&facts_of)))
+            };
             match kind {
+                // `rhead`: the release's head alone, the process's peak its own.
+                "rhead" => {
+                    let (_, release) = vector_faucet(&f, Side::A).expect("the faucet claim");
+                    timed("leaf release head", || work(&[], EconomicWork::ReleaseHead(release)));
+                }
                 "authority" | "faucet" | "release" => {
                     let (first, release) = vector_faucet(&f, Side::A).expect("the faucet claim");
                     let faucet = vault_step::econ::faucet_step(&first, release).expect("Core's faucet claim");
@@ -1059,7 +1077,7 @@ fn main() {
                     leaf(kind, match kind {
                         "authority" => EconomicFacts { authority: Some(first.authority.to_vec()), ..facts(vec![]) },
                         "faucet" => EconomicFacts { faucet_successor: Some((first.successor.to_vec(), o.key, o.message)), ..facts(vec![]) },
-                        _ => EconomicFacts { release: Some(release.to_vec()), ..facts(vec![]) },
+                        _ => EconomicFacts { release: Some(release.to_vec()), release_head: Some(0), ..facts(vec![]) },
                     });
                 }
                 // `first`: the authority and a successor in one proof, three signatures, as a register's first step
@@ -1145,7 +1163,7 @@ mod reserve {
     use vault_step::reserve as rv;
 
     /// The stages of one generation, in order.
-    pub const STAGES: [&str; 11] = ["rel", "rs", "au", "rc", "cstep", "cmerge", "cauth", "csucc", "cfas", "cres", "cdis"];
+    pub const STAGES: [&str; 12] = ["rh", "rel", "rs", "au", "rc", "cstep", "cmerge", "cauth", "csucc", "cfas", "cres", "cdis"];
 
     /// The vector's row of generation g: A's release and claim at 1, B's at 2, C's at 3.
     fn row(g: u64) -> &'static str {
@@ -1208,7 +1226,13 @@ mod reserve {
         let faucet = || vault_step::econ::faucet_step(&i, envelope).expect("Core's faucet claim");
         let what = format!("reserve {stage}");
         let node = match st {
-            "rel" => timed(&what, || work(&[], EconomicWork::Facts(&EconomicFacts { release: Some(envelope.to_vec()), ..facts(vec![]) }))),
+            "rh" => timed(&what, || work(&[], EconomicWork::ReleaseHead(envelope))),
+            "rel" => {
+                let head = at(dir, &format!("rh{g}"));
+                timed(&what, || {
+                    work(&[head], EconomicWork::Facts(&EconomicFacts { release: Some(envelope.to_vec()), release_head: Some(0), ..facts(vec![]) }))
+                })
+            }
             "rs" => {
                 let (read, authority, _) = release_of(envelope);
                 let history = history_before(dir, g).siblings(g);
@@ -1296,7 +1320,8 @@ mod reserve {
             let k = key(&release[221..285]);
             let e = sig_line(&format!("rel{g} (entry)"), &k, &h(TAG_DIRECTORY_ENTRY, &[&release[327..102_148]]), at(release, fp::RELEASE_ENTRY_SIG_AT));
             let r = sig_line(&format!("rel{g} (release)"), &k, &h(TAG_RELEASE_SIGN, &[&release[4..152_008]]), at(release, fp::RELEASE_SIG_AT));
-            println!("pad rel{g}: {} DBG_PAD={}", e + r, dbg_pad(e + r));
+            println!("pad rh{g}: {e} DBG_PAD={}", dbg_pad(e));
+            println!("pad rel{g}: {r} DBG_PAD={}", dbg_pad(r));
             let (_, _, ev) = release_of(release);
             let a = sig_line(&format!("au{g} (delegation)"), &key(&ev[63..127]), &h(TAG_DELEGATION_SIGN, &[&ev[134..316]]), at(ev, fp::AUTHORITY_SIG_AT[0]));
             let b = sig_line(&format!("au{g} (transition)"), &key(&ev[180..244]), &h(TAG_TRANSITION_SIGN, &[&ev[50_183..50_323]]), at(ev, fp::AUTHORITY_SIG_AT[1]));

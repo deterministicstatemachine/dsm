@@ -190,6 +190,12 @@ const BOUND_PAD: &str = "    dbg_pad = StackBuf(5)
 /// is RC_{n-1} owing nothing, or R_0 at n = 1; owing its release's entry's authority fact until a discharge proves it.
 /// No other arm takes a child of mark 8, and the reserve step takes no child of another mark.
 ///
+/// A slot with a release head (`ec_rhead`, research build) holds the head of a reserve release (kind 9,
+/// `claims::EconomicKind::ReleaseHead`; `guests/econ_final.py` `fx_release_head`): no child, every byte of the release
+/// but its own signature's past the header's block, the entry's signature verified, the release's checks, and what
+/// the release leaf reads (F_rel's cells but the address, the address's chaining values at the cut, the shift). Only
+/// the release leaf (a facts node, `fx_release_tail`) takes a child of mark 9.
+///
 /// A slot with a merge holds a **carry** (kind 3): the node verified a child stated as a step, and the registered
 /// claim names that step's fields (`ef_carry`). It takes no storage evidence: which claim DSM accepted is the
 /// receiving endpoint's reading of the head's cell. The carry is the step's fields, cell 20 zero, the digest this node
@@ -214,9 +220,13 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
     ec_rstep = hint_witness("ec_rstep")
     assert ec_rstep * ec_rstep == ec_rstep
     assert (ec_on + ec_merge + ec_facts + ec_disch + ec_sseg) * ec_rstep == 0
+    ec_rhead = hint_witness("ec_rhead")
+    assert ec_rhead * ec_rhead == ec_rhead
+    assert (ec_on + ec_merge + ec_facts + ec_disch + ec_sseg + ec_rstep) * ec_rhead == 0
     # The window tables (TAB), filled where a node reads them: T_0, the SPX constants and T_1..T_3 in a merge, a facts
-    # list, a successor evidence segment and a reserve step. The flags are exclusive, so their sum is one or zero.
-    ec_tab = ec_merge + ec_facts + ec_sseg + ec_rstep
+    # list, a successor evidence segment, a reserve step and a release's head. The flags are exclusive, so their sum
+    # is one or zero.
+    ec_tab = ec_merge + ec_facts + ec_sseg + ec_rstep + ec_rhead
     if ec_tab == 1:
         sx_tab_fill0(tabs)
         sx_tab_fill123(tabs)
@@ -331,8 +341,16 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
                             # among the children (mark 8) or R_0. It states mark 8.
                             rs_step(child_vaults, n_children_g, child_pi, own_econ, VS_ALL, EC_OFF)
                         else:
-                            for i in unroll(0, EC_CELLS):
-                                own_econ[GEN ** i] = 0
+                            if ec_rhead == 1:
+                                # Research build: a reserve release's head (econ_final.py,
+                                # fx_release_head), no child: every byte of the release but its
+                                # signature's past the header's block, the entry's signature
+                                # verified, the checks. It states mark 9, which only the release
+                                # leaf takes as a child.
+                                fx_release_head(own_econ)
+                            else:
+                                for i in unroll(0, EC_CELLS):
+                                    own_econ[GEN ** i] = 0
 "#;
 
 fn first_source() -> String {

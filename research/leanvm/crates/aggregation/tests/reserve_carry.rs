@@ -82,15 +82,18 @@ fn facts(kids: Vec<(usize, Vec<D32>)>) -> EconomicFacts {
         credit_successor: None,
         faucet_successor: None,
         release: None,
+        release_head: None,
         source: None,
         successor_run: None,
         reserve: None,
     }
 }
 
+/// The release leaf over `envelope`, over its head (mark 9), proven first.
 fn release_leaf(what: &str, envelope: &[u8]) -> Made {
     let _ = what;
-    work(&[], EconomicWork::Facts(&EconomicFacts { release: Some(envelope.to_vec()), ..facts(vec![]) }))
+    let (claims, proof, _) = work(&[], EconomicWork::ReleaseHead(envelope))?;
+    work(&[(claims, proof)], EconomicWork::Facts(&EconomicFacts { release: Some(envelope.to_vec()), release_head: Some(0), ..facts(vec![]) }))
 }
 
 fn entry_authority(envelope: &[u8]) -> rv::EntryAuthority {

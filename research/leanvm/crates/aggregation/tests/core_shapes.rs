@@ -174,6 +174,7 @@ fn leaf_of() -> EconomicFacts {
         credit_successor: None,
         faucet_successor: None,
         release: None,
+        release_head: None,
         source: None,
         reserve: None,
         successor_run: None,
@@ -184,7 +185,23 @@ fn leaf_of() -> EconomicFacts {
 /// writer returns before any proving, or `no proof` when the witness was written and proving failed.
 fn leaf_stating(facts: &EconomicFacts) -> Result<D32, String> {
     StableProver::init();
-    match aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(facts)) {
+    // A release is read in two proofs: its head (mark 9), then the leaf over it.
+    let mut kids = Vec::new();
+    let mut facts = facts.clone();
+    if let (Some(envelope), None) = (&facts.release, facts.release_head) {
+        match aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::ReleaseHead(envelope)) {
+            Ok((claims, proof, stats)) => {
+                assert!(proof.verify_economic(&claims), "the head's proof verifies");
+                assert!(stats.total_committed < 1 << 24, "the release's head: {} committed words", stats.total_committed);
+                kids.push((claims, proof));
+                facts.release_head = Some(0);
+            }
+            Err(AggregateError::InvalidInput(why)) => return Err(format!("not written: {why}")),
+            Err(AggregateError::ProvingFailed) => return Err("no proof".into()),
+            Err(other) => panic!("the release's head: {other:?}"),
+        }
+    }
+    match aggregate_economic_work::<StableProver>(&kids, 1, EconomicWork::Facts(&facts)) {
         Ok((claims, proof, stats)) => {
             assert!(proof.verify_economic(&claims), "the leaf's proof verifies");
             eprintln!(
