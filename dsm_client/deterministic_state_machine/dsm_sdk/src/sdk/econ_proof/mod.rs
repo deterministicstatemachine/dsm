@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The narrowed economic proof through the real payment flow (feature `econ-proof`, the test wallet only): an
+//! integration and performance benchmark, not proof-enforced acceptance. The proof is made and checked after native
+//! acceptance; native acceptance, bilateral authentication and finality are unchanged, and nothing here feeds back
+//! into them.
+//!
+//! - After Core admits a position of this device ([`admitted`], called from `finish_admission`), the prover thread
+//!   proves its carry ([`job`]): a debit's from its parent carry, then published for the payee ([`transport`]); a
+//!   credit's from the payer's carry, read under the payer's locator and bound to the debit Core accepted
+//!   ([`bind`]). Each device checks its own carry against its native post-state.
+//! - A missing, late, invalid or unbound carry is a FAIL row, never a fallback ([`store`]).
+//! - What each proof cost, what was read on each path and at which positions ([`meter`]), goes to the rows; times come
+//!   from the log's own stamps on the host (`scripts/econ_bench.py`), as no clock is read here.
+//! - The faucet claim's carry is the reserve-lineage carry, built apart: [`engine::prove_faucet`] is where it plugs
+//!   in, and until then a faucet position's row is a FAIL saying so.
+
+pub mod bind;
+pub mod engine;
+pub mod history;
+pub mod job;
+pub mod memory;
+pub mod meter;
+pub mod store;
+pub mod transport;
+
+#[cfg(test)]
+mod tests;
+
+/// Core admitted `position` for this device: its carry is proven on the prover thread, after the fact. A position
+/// already worked on (a resumed admission finishing again) is not worked on twice.
+pub(crate) fn admitted(core: &crate::sdk::core_sdk::CoreSDK, position: u64) {
+    meter::own_head(position);
+    log::info!("[econ-proof] mark admitted position={position}");
+    let Some(head) = core.device_head() else {
+        log::error!("[econ-proof] no device head after admitting {position}: no carry is proven for it");
+        return;
+    };
+    let runtime = match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            log::error!("[econ-proof] admitted {position} outside the runtime ({e}): no carry is proven for it");
+            return;
+        }
+    };
+    let worked = store::with(|s| s.job_verdict(position));
+    match worked {
+        Ok(Some(verdict)) => {
+            log::info!("[econ-proof] position {position} was worked on already ({verdict})");
+            return;
+        }
+        Ok(None) => {}
+        Err(why) => {
+            log::error!("[econ-proof] the store, before position {position}: {why}; no carry is proven for it");
+            return;
+        }
+    }
+    let job = job::Job { position, genesis: head.genesis_digest(), device: head.devid(), runtime };
+    if let Err(why) = job::enqueue(job) {
+        log::error!("[econ-proof] position {position} was not queued: {why}");
+    }
+}
+
+/// A point in a payment the host measures from the log's stamps: the payer's tap on Send.
+pub(crate) fn mark(event: &str) {
+    log::info!("[econ-proof] mark {event}");
+}

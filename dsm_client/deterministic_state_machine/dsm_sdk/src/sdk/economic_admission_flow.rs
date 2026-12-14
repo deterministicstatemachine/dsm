@@ -1508,6 +1508,11 @@ pub(crate) async fn finish_admission(
     )
     .await;
     drop(finishing);
+    // The benchmark's carry is proven after the fact, on its own thread; the outcome is returned unchanged.
+    #[cfg(feature = "econ-proof")]
+    if let Ok(admitted) = &outcome {
+        crate::sdk::econ_proof::admitted(core, admitted.economic_position);
+    }
     outcome
 }
 

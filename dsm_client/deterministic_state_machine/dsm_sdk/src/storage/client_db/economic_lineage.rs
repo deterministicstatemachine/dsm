@@ -58,6 +58,8 @@ pub fn discard_frozen_root_claim_with_conn(
 
 /// The frozen root-claim envelope for one position, exact bytes.
 pub fn get_frozen_root_claim(economic_position: u64) -> Result<Option<([u8; 32], Vec<u8>)>> {
+    #[cfg(feature = "econ-proof")]
+    crate::sdk::econ_proof::meter::own_read(economic_position, "economic_lineage::get_frozen_root_claim");
     let binding = get_connection()?;
     let conn = binding.lock().unwrap_or_else(|p| p.into_inner());
     let row = conn
@@ -303,6 +305,14 @@ pub fn kept_state_below(
             },
         )
         .optional()?;
+    #[cfg(feature = "econ-proof")]
+    if let Some((at, ..)) = &row {
+        crate::sdk::econ_proof::meter::peer_read(
+            at.unsigned_abs(),
+            position,
+            "economic_lineage::kept_state_below",
+        );
+    }
     row.map(|(at, root, kind, reference)| {
         let reference = digest32(reference, "kept state's accepted claim")?;
         let accepted = match kind {
@@ -321,6 +331,46 @@ pub fn kept_state_below(
             digest32(root, "kept state root")?,
             accepted,
         ))
+    })
+    .transpose()
+}
+
+/// The root and accepted claim reference Core kept of `(peer_genesis, peer_devid)` at exactly `position`, for an
+/// ordinary (single-root) position; `None` when it kept none there. The econ-proof benchmark binds a payer's carry to
+/// it.
+#[cfg(feature = "econ-proof")]
+pub fn kept_state_at(
+    peer_genesis: &[u8; 32],
+    peer_devid: &[u8; 32],
+    position: u64,
+) -> Result<Option<([u8; 32], [u8; 32])>> {
+    let binding = get_connection()?;
+    let conn = binding
+        .lock()
+        .map_err(|e| anyhow!("the client database lock: {e}"))?;
+    let at = i64::try_from(position).map_err(|e| anyhow!("position overflow: {e}"))?;
+    let row = conn
+        .query_row(
+            "SELECT economic_root, accepted_kind, accepted_ref FROM peer_kept_state
+             WHERE peer_genesis = ?1 AND peer_devid = ?2 AND economic_position = ?3",
+            params![peer_genesis.as_slice(), peer_devid.as_slice(), at],
+            |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    row.map(|(root, kind, reference)| match kind {
+        1 => Ok((
+            digest32(root, "kept state root")?,
+            digest32(reference, "kept state's accepted claim")?,
+        )),
+        other => Err(anyhow!(
+            "the state kept at {position} is of claim kind {other}, not a single-root claim"
+        )),
     })
     .transpose()
 }
@@ -433,6 +483,8 @@ pub fn get_admitted() -> Result<Option<AdmittedEconomicPosition>> {
 /// The position this device's lineage admitted at `economic_position`, if
 /// it admitted one there — WITH its claim kind.
 pub fn get_admitted_at(economic_position: u64) -> Result<Option<AdmittedEconomicPosition>> {
+    #[cfg(feature = "econ-proof")]
+    crate::sdk::econ_proof::meter::own_read(economic_position, "economic_lineage::get_admitted_at");
     let position =
         i64::try_from(economic_position).map_err(|e| anyhow!("position overflow: {e}"))?;
     let binding = get_connection()?;

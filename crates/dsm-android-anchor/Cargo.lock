@@ -58,21 +58,42 @@ dependencies = [
 name = "aggregation"
 version = "0.1.0"
 dependencies = [
- "claims",
- "fiat_shamir_prover",
- "flock",
- "isa",
- "keccak256",
- "lean_da",
- "lean_sphincs",
- "lean_xmss",
- "stable_lean_vm_core",
- "stable_pcs",
- "stable_primitives",
+ "claims 0.1.0",
+ "fiat_shamir_prover 0.1.0",
+ "flock 0.1.0",
+ "isa 0.1.0",
+ "keccak256 0.1.0",
+ "lean_da 0.1.0",
+ "lean_sphincs 0.1.0",
+ "lean_xmss 0.1.0",
+ "stable_lean_vm_core 0.1.0",
+ "stable_pcs 0.1.0",
+ "stable_primitives 0.1.0",
  "tracing",
- "vault_step",
- "verifier",
- "zkdsl_compiler",
+ "vault_step 0.1.0",
+ "verifier 0.1.0",
+ "zkdsl_compiler 0.1.0",
+]
+
+[[package]]
+name = "aggregation"
+version = "0.4.0"
+dependencies = [
+ "claims 0.4.0",
+ "fiat_shamir_prover 0.4.0",
+ "flock 0.4.0",
+ "isa 0.4.0",
+ "keccak256 0.4.0",
+ "lean_da 0.4.0",
+ "lean_sphincs 0.4.0",
+ "lean_xmss 0.4.0",
+ "stable_lean_vm_core 0.4.0",
+ "stable_pcs 0.4.0",
+ "stable_primitives 0.4.0",
+ "tracing",
+ "vault_step 0.4.0",
+ "verifier 0.4.0",
+ "zkdsl_compiler 0.4.0",
 ]
 
 [[package]]
@@ -575,8 +596,16 @@ dependencies = [
 name = "claims"
 version = "0.1.0"
 dependencies = [
- "lean_sphincs",
- "lean_xmss",
+ "lean_sphincs 0.1.0",
+ "lean_xmss 0.1.0",
+]
+
+[[package]]
+name = "claims"
+version = "0.4.0"
+dependencies = [
+ "lean_sphincs 0.4.0",
+ "lean_xmss 0.4.0",
 ]
 
 [[package]]
@@ -856,7 +885,7 @@ name = "dsm"
 version = "0.1.1-beta.5"
 dependencies = [
  "aes-gcm",
- "aggregation",
+ "aggregation 0.1.0",
  "anyhow",
  "arrayref",
  "async-trait",
@@ -880,7 +909,7 @@ dependencies = [
  "futures",
  "getrandom 0.4.3",
  "hmac",
- "isa",
+ "isa 0.1.0",
  "lazy_static",
  "log",
  "lru",
@@ -897,14 +926,14 @@ dependencies = [
  "rand 0.9.4",
  "serde",
  "sha2",
- "stable_lean_vm_core",
+ "stable_lean_vm_core 0.1.0",
  "subtle",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "uuid",
- "vault_step",
+ "vault_step 0.1.0",
  "x509-parser",
  "zerocopy",
  "zeroize",
@@ -949,6 +978,8 @@ name = "dsm_sdk"
 version = "0.1.1-beta.5"
 dependencies = [
  "aes-gcm",
+ "aggregation 0.1.0",
+ "aggregation 0.4.0",
  "android_logger",
  "anyhow",
  "argon2",
@@ -976,6 +1007,8 @@ dependencies = [
  "getrandom 0.4.3",
  "glob",
  "hmac",
+ "isa 0.1.0",
+ "isa 0.4.0",
  "jni",
  "lazy_static",
  "libc",
@@ -998,6 +1031,8 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "stable_lean_vm_core 0.1.0",
+ "stable_lean_vm_core 0.4.0",
  "subtle",
  "tempfile",
  "thiserror 2.0.18",
@@ -1013,6 +1048,10 @@ dependencies = [
  "url",
  "urlencoding",
  "uuid",
+ "vault_step 0.1.0",
+ "vault_step 0.4.0",
+ "verifier 0.1.0",
+ "verifier 0.4.0",
  "wildstate-duel",
  "zeroize",
 ]
@@ -1165,8 +1204,17 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 name = "fiat_shamir_prover"
 version = "0.1.0"
 dependencies = [
- "keccak256",
- "verifier",
+ "keccak256 0.1.0",
+ "verifier 0.1.0",
+]
+
+[[package]]
+name = "fiat_shamir_prover"
+version = "0.4.0"
+dependencies = [
+ "keccak256 0.4.0",
+ "tracing",
+ "verifier 0.4.0",
 ]
 
 [[package]]
@@ -1196,17 +1244,36 @@ dependencies = [
 name = "flock"
 version = "0.1.0"
 dependencies = [
- "fiat_shamir_prover",
- "flock_parallel",
- "stable_pcs",
- "stable_primitives",
+ "fiat_shamir_prover 0.1.0",
+ "flock_parallel 0.1.0",
+ "stable_pcs 0.1.0",
+ "stable_primitives 0.1.0",
  "tracing",
- "verifier",
+ "verifier 0.1.0",
+]
+
+[[package]]
+name = "flock"
+version = "0.4.0"
+dependencies = [
+ "fiat_shamir_prover 0.4.0",
+ "flock_parallel 0.4.0",
+ "stable_pcs 0.4.0",
+ "stable_primitives 0.4.0",
+ "tracing",
+ "verifier 0.4.0",
 ]
 
 [[package]]
 name = "flock_parallel"
 version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "flock_parallel"
+version = "0.4.0"
 dependencies = [
  "libc",
 ]
@@ -1748,7 +1815,14 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 name = "isa"
 version = "0.1.0"
 dependencies = [
- "verifier",
+ "verifier 0.1.0",
+]
+
+[[package]]
+name = "isa"
+version = "0.4.0"
+dependencies = [
+ "verifier 0.4.0",
 ]
 
 [[package]]
@@ -1880,6 +1954,10 @@ name = "keccak256"
 version = "0.1.0"
 
 [[package]]
+name = "keccak256"
+version = "0.4.0"
+
+[[package]]
 name = "kem"
 version = "0.3.0-pre.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1899,25 +1977,50 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 name = "lean_da"
 version = "0.1.0"
 dependencies = [
- "keccak256",
- "stable_pcs",
- "stable_primitives",
+ "keccak256 0.1.0",
+ "stable_pcs 0.1.0",
+ "stable_primitives 0.1.0",
  "tracing",
- "verifier",
+ "verifier 0.1.0",
+]
+
+[[package]]
+name = "lean_da"
+version = "0.4.0"
+dependencies = [
+ "keccak256 0.4.0",
+ "stable_pcs 0.4.0",
+ "stable_primitives 0.4.0",
+ "tracing",
+ "verifier 0.4.0",
 ]
 
 [[package]]
 name = "lean_sphincs"
 version = "0.1.0"
 dependencies = [
- "keccak256",
+ "keccak256 0.1.0",
+]
+
+[[package]]
+name = "lean_sphincs"
+version = "0.4.0"
+dependencies = [
+ "keccak256 0.4.0",
 ]
 
 [[package]]
 name = "lean_xmss"
 version = "0.1.0"
 dependencies = [
- "keccak256",
+ "keccak256 0.1.0",
+]
+
+[[package]]
+name = "lean_xmss"
+version = "0.4.0"
+dependencies = [
+ "keccak256 0.4.0",
 ]
 
 [[package]]
@@ -3062,27 +3165,54 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 name = "stable_keccak_gkr"
 version = "0.1.0"
 dependencies = [
- "fiat_shamir_prover",
- "stable_parallel",
- "stable_pcs",
- "stable_primitives",
+ "fiat_shamir_prover 0.1.0",
+ "stable_parallel 0.1.0",
+ "stable_pcs 0.1.0",
+ "stable_primitives 0.1.0",
  "tracing",
- "verifier",
+ "verifier 0.1.0",
+]
+
+[[package]]
+name = "stable_keccak_gkr"
+version = "0.4.0"
+dependencies = [
+ "fiat_shamir_prover 0.4.0",
+ "stable_parallel 0.4.0",
+ "stable_pcs 0.4.0",
+ "stable_primitives 0.4.0",
+ "tracing",
+ "verifier 0.4.0",
 ]
 
 [[package]]
 name = "stable_lean_vm_core"
 version = "0.1.0"
 dependencies = [
- "fiat_shamir_prover",
- "flock",
- "isa",
- "stable_keccak_gkr",
- "stable_parallel",
- "stable_pcs",
- "stable_primitives",
+ "fiat_shamir_prover 0.1.0",
+ "flock 0.1.0",
+ "isa 0.1.0",
+ "stable_keccak_gkr 0.1.0",
+ "stable_parallel 0.1.0",
+ "stable_pcs 0.1.0",
+ "stable_primitives 0.1.0",
  "tracing",
- "verifier",
+ "verifier 0.1.0",
+]
+
+[[package]]
+name = "stable_lean_vm_core"
+version = "0.4.0"
+dependencies = [
+ "fiat_shamir_prover 0.4.0",
+ "flock 0.4.0",
+ "isa 0.4.0",
+ "stable_keccak_gkr 0.4.0",
+ "stable_parallel 0.4.0",
+ "stable_pcs 0.4.0",
+ "stable_primitives 0.4.0",
+ "tracing",
+ "verifier 0.4.0",
 ]
 
 [[package]]
@@ -3090,24 +3220,49 @@ name = "stable_parallel"
 version = "0.1.0"
 
 [[package]]
+name = "stable_parallel"
+version = "0.4.0"
+
+[[package]]
 name = "stable_pcs"
 version = "0.1.0"
 dependencies = [
- "fiat_shamir_prover",
- "stable_parallel",
- "stable_primitives",
+ "fiat_shamir_prover 0.1.0",
+ "stable_parallel 0.1.0",
+ "stable_primitives 0.1.0",
  "tracing",
- "verifier",
+ "verifier 0.1.0",
+]
+
+[[package]]
+name = "stable_pcs"
+version = "0.4.0"
+dependencies = [
+ "fiat_shamir_prover 0.4.0",
+ "stable_parallel 0.4.0",
+ "stable_primitives 0.4.0",
+ "tracing",
+ "verifier 0.4.0",
 ]
 
 [[package]]
 name = "stable_primitives"
 version = "0.1.0"
 dependencies = [
- "fiat_shamir_prover",
- "isa",
- "keccak256",
- "stable_parallel",
+ "fiat_shamir_prover 0.1.0",
+ "isa 0.1.0",
+ "keccak256 0.1.0",
+ "stable_parallel 0.1.0",
+]
+
+[[package]]
+name = "stable_primitives"
+version = "0.4.0"
+dependencies = [
+ "fiat_shamir_prover 0.4.0",
+ "isa 0.4.0",
+ "keccak256 0.4.0",
+ "stable_parallel 0.4.0",
 ]
 
 [[package]]
@@ -3657,12 +3812,25 @@ name = "vault_step"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "isa",
+ "isa 0.1.0",
  "rand 0.9.4",
- "stable_lean_vm_core",
- "stable_primitives",
- "verifier",
- "zkdsl_compiler",
+ "stable_lean_vm_core 0.1.0",
+ "stable_primitives 0.1.0",
+ "verifier 0.1.0",
+ "zkdsl_compiler 0.1.0",
+]
+
+[[package]]
+name = "vault_step"
+version = "0.4.0"
+dependencies = [
+ "blake3",
+ "isa 0.4.0",
+ "rand 0.9.4",
+ "stable_lean_vm_core 0.4.0",
+ "stable_primitives 0.4.0",
+ "verifier 0.4.0",
+ "zkdsl_compiler 0.4.0",
 ]
 
 [[package]]
@@ -3674,6 +3842,10 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 [[package]]
 name = "verifier"
 version = "0.1.0"
+
+[[package]]
+name = "verifier"
+version = "0.4.0"
 
 [[package]]
 name = "version_check"
@@ -4154,9 +4326,18 @@ dependencies = [
 name = "zkdsl_compiler"
 version = "0.1.0"
 dependencies = [
- "isa",
- "keccak256",
- "verifier",
+ "isa 0.1.0",
+ "keccak256 0.1.0",
+ "verifier 0.1.0",
+]
+
+[[package]]
+name = "zkdsl_compiler"
+version = "0.4.0"
+dependencies = [
+ "isa 0.4.0",
+ "keccak256 0.4.0",
+ "verifier 0.4.0",
 ]
 
 [[package]]

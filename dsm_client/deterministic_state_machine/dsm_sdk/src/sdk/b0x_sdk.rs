@@ -773,6 +773,8 @@ pub(crate) async fn wait_on_member(
     .encoded_len();
     let url = format!("{}/api/v2/b0x/wait", endpoint.trim_end_matches('/'));
     log::info!("[node request] POST {url} -> sent (inbox)");
+    #[cfg(feature = "econ-proof")]
+    crate::sdk::econ_proof::meter::node_request(&format!("POST {url} (inbox)"));
     let resp = client
         .post(&url)
         .header("Content-Type", "application/protobuf")
@@ -2242,6 +2244,8 @@ impl B0xSDK {
     ) -> Result<(), Refused> {
         let url = format!("{}/api/v2/b0x/submit", endpoint);
         log::info!("[node request] POST {url} -> sent (inbox)");
+        #[cfg(feature = "econ-proof")]
+        crate::sdk::econ_proof::meter::node_request(&format!("POST {url} (inbox)"));
         let resp = self
             .client_for(endpoint)
             .map_err(Refused::Final)?
@@ -2523,6 +2527,8 @@ impl B0xSDK {
             let client = self.client_for(epc)?;
             let url = format!("{}/api/v2/b0x/retrieve/{}", epc, cursor);
             log::info!("[node request] GET {url} -> sent (inbox)");
+            #[cfg(feature = "econ-proof")]
+            crate::sdk::econ_proof::meter::node_request(&format!("GET {url} (inbox)"));
             let resp = client
                 .get(&url)
                 .header("Accept", "application/protobuf")

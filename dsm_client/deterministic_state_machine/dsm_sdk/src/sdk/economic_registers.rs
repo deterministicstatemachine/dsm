@@ -478,6 +478,8 @@ impl dsm::economic::peer_lineage::KeptPeerStates for StoredOfflineRecords {
 /// each position since the state kept of the peer (DSM Amendment A36), one
 /// step for each credit's source, one hop back for a conditional claim.
 fn log_cost(what: &str, devid: &[u8; 32], position: u64, cost: &StepCost) {
+    #[cfg(feature = "econ-proof")]
+    crate::sdk::econ_proof::meter::peer_check(u64::from(cost.register_probes), u64::from(cost.routed_reads));
     log::info!(
         "[A14] {what} of {} at position {position}: register_probes={} routed_reads={} \
          source_steps={} conditional_hops={}",

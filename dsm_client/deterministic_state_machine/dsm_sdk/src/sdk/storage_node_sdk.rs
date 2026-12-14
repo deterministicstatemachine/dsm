@@ -368,6 +368,8 @@ fn described(request: &reqwest::RequestBuilder) -> String {
 /// never inferred from the members' logs, which every client shares.
 fn log_request(what: &str, outcome: &str) {
     log::info!("[node request] {what} -> {outcome}");
+    #[cfg(feature = "econ-proof")]
+    crate::sdk::econ_proof::meter::node_request(what);
 }
 
 /// A member's answer: `Ok(Some)` for a `200`/`201` body read within `bound`

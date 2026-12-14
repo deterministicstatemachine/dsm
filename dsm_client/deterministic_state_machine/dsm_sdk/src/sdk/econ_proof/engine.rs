@@ -1,0 +1,379 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The narrowed economic proof, made and checked with the economic engine (leanvm-e1): a debit's carry (step, merge,
+//! successor leaf, the authority leaf and facts when the step does not inherit its authority, discharge) and a credit's
+//! carry (step, merge, facts with the payer's carry as the source, discharge; a register's first credit also proves
+//! its authority leaf and folds the two lists). The stages are the research build's (`measure_payments`, the `fold`
+//! layout), from the exact objects Core produced and accepted, which the caller supplies.
+//!
+//! Both engines are pinned here: the economic engine's version and program, and beta's vault engine's (the crates
+//! Core links), so a build that carries anything else refuses to prove.
+//!
+//! Pure: no storage, no network, no clock. Every stage is recorded as it ends (its cycles, committed words, proof bytes
+//! and the process's peak resident memory), and named in the log as it starts and ends, so the host measures its time
+//! from the log's own stamps.
+
+use econ_aggregation::{
+    aggregate_economic, aggregate_economic_work, AggregateProof, EconomicClaims, EconomicDischarge, EconomicFacts,
+    EconomicKind, EconomicMerge, EconomicStatement, EconomicStep, EconomicStepKind, EconomicWork, GuestVersion,
+    OutputClaims,
+};
+use econ_isa::Prover as _;
+use econ_prover::StableProver;
+use econ_vault_step as vs;
+
+pub type D32 = [u8; 32];
+
+/// A proof of the second program and what it states.
+pub type Node = (EconomicClaims, AggregateProof);
+
+/// The economic engine's version: its own, apart from beta's vault engine.
+pub const ECON_ENGINE_TAG: &[u8] = b"leanvm-e1";
+/// The economic program (the second program, the narrowed carry's) under the economic engine.
+pub const ECON_PROGRAM_IV: &str = "3399ce81cdc184e4cc2c897d86e0a3b869a39bd0116b19214caa0edee033102c";
+/// Beta's vault engine: the crates Core links (research/leanvm), unchanged.
+pub const VAULT_ENGINE_TAG: &[u8] = b"leanvm-b3";
+/// Beta's vault program (the first program) under the vault engine.
+pub const VAULT_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The economic program's IV as this build computes it (compiling the program the first time).
+pub fn econ_program_iv() -> String {
+    hex(&econ_aggregation::guest_of(GuestVersion::V2).bytecode().fiat_shamir_iv())
+}
+
+/// Beta's vault program's IV as the vault engine this build links computes it.
+pub fn vault_program_iv() -> String {
+    hex(&vault_aggregation::unified_guest().bytecode().fiat_shamir_iv())
+}
+
+/// Both engines are the pinned ones, or what differs.
+pub fn engines_pinned() -> Result<(), String> {
+    if econ_verifier::TAG != ECON_ENGINE_TAG {
+        return Err(format!("the economic engine is {:?}, not leanvm-e1", String::from_utf8_lossy(econ_verifier::TAG)));
+    }
+    if vault_verifier::TAG != VAULT_ENGINE_TAG {
+        return Err(format!("the vault engine is {:?}, not leanvm-b3", String::from_utf8_lossy(vault_verifier::TAG)));
+    }
+    let econ = econ_program_iv();
+    if econ != ECON_PROGRAM_IV {
+        return Err(format!("the economic program's IV is {econ}, not the pinned {ECON_PROGRAM_IV}"));
+    }
+    let vault = vault_program_iv();
+    if vault != VAULT_PROGRAM_IV {
+        return Err(format!("the vault program's IV is {vault}, not the pinned {VAULT_PROGRAM_IV}"));
+    }
+    Ok(())
+}
+
+/// Starts the economic prover's thread pool and compiles the economic program, once; the engines must be the pinned
+/// ones.
+pub fn init() -> Result<(), String> {
+    StableProver::init();
+    engines_pinned()
+}
+
+/// Whether `node` is a proof of the economic program of what it states.
+pub fn verify(node: &Node) -> bool {
+    node.1.verify_economic(&node.0)
+}
+
+/// The statement a proof makes, if it makes one.
+pub fn statement(node: &Node) -> Option<EconomicStatement> {
+    node.0.economic
+}
+
+/// A node's bytes: its claims, then its proof, each length-prefixed.
+pub fn encode_node(node: &Node) -> Result<Vec<u8>, String> {
+    let claims = node.0.to_bytes();
+    let proof = node.1.to_bytes();
+    let mut out = Vec::with_capacity(8 + claims.len() + proof.len());
+    put(&mut out, &claims)?;
+    put(&mut out, &proof)?;
+    Ok(out)
+}
+
+pub fn decode_node(bytes: &[u8]) -> Result<Node, String> {
+    let mut rest = bytes;
+    let claims = take(&mut rest).ok_or("a node's claims are cut short")?;
+    let proof = take(&mut rest).ok_or("a node's proof is cut short")?;
+    if !rest.is_empty() {
+        return Err("a node has bytes past its proof".into());
+    }
+    let claims = EconomicClaims::from_bytes(claims).ok_or("a node's claims do not decode")?;
+    let proof = AggregateProof::from_bytes_of(GuestVersion::V2, proof).ok_or("a node's proof does not decode")?;
+    Ok((claims, proof))
+}
+
+/// Appends `bytes` with a four-byte big-endian length.
+pub fn put(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), String> {
+    let n = u32::try_from(bytes.len()).map_err(|e| format!("a field of {} bytes: {e}", bytes.len()))?;
+    out.extend_from_slice(&n.to_be_bytes());
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+/// Takes one length-prefixed field off the front of `rest`.
+pub fn take<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let (len, tail) = rest.split_first_chunk::<4>()?;
+    // A u32 fits a usize on every target the SDK builds for (32 and 64 bits).
+    let len = u32::from_be_bytes(*len) as usize;
+    let (field, tail) = tail.split_at_checked(len)?;
+    *rest = tail;
+    Some(field)
+}
+
+// ── What each stage cost ────────────────────────────────────────────────────
+
+/// One proof made: its stage, cycles, committed words, proof bytes, and the process's peak resident memory after it
+/// (`None` where it could not be read, with why in `peak_note`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StageRecord {
+    pub stage: String,
+    pub cycles: u64,
+    pub committed_words: u64,
+    pub proof_bytes: u64,
+    pub peak_rss_kb: Option<u64>,
+    pub peak_note: String,
+}
+
+/// The stages of one carry, in order, and the label each log line carries.
+pub struct Recorder {
+    pub label: String,
+    pub stages: Vec<StageRecord>,
+}
+
+type Made = Result<(EconomicClaims, AggregateProof, econ_isa::Stats), econ_aggregation::AggregateError>;
+
+impl Recorder {
+    pub fn new(label: String) -> Self {
+        Recorder { label, stages: Vec::new() }
+    }
+
+    fn stage(&mut self, stage: &str, make: impl FnOnce() -> Made) -> Result<Node, String> {
+        let reset = super::memory::reset_peak();
+        log::info!("[econ-proof] stage-start {} {stage}", self.label);
+        let made = make();
+        log::info!("[econ-proof] stage-end {} {stage}", self.label);
+        let (claims, proof, stats) = made.map_err(|e| format!("{stage}: {e:?}"))?;
+        let (peak_rss_kb, peak_note) = match (reset, super::memory::peak_rss_kb()) {
+            (Ok(()), Ok(kb)) => (Some(kb), String::new()),
+            (Err(e), Ok(kb)) => (Some(kb), format!("the peak since the process started: {e}")),
+            (_, Err(e)) => (None, e),
+        };
+        let record = StageRecord {
+            stage: stage.to_string(),
+            cycles: stats.cycles as u64,
+            committed_words: stats.total_committed as u64,
+            proof_bytes: proof.to_bytes().len() as u64,
+            peak_rss_kb,
+            peak_note,
+        };
+        log::info!(
+            "[econ-proof] stage {} {stage} cycles={} words={} proof_bytes={} peak_kb={:?}",
+            self.label,
+            record.cycles,
+            record.committed_words,
+            record.proof_bytes,
+            record.peak_rss_kb
+        );
+        self.stages.push(record);
+        Ok((claims, proof))
+    }
+}
+
+// ── The inputs ──────────────────────────────────────────────────────────────
+
+/// One position of a register as Core produced it: the claim envelope registered at it and the four objects its
+/// manifest names, exact bytes, and the root before it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawStep {
+    pub network: Vec<u8>,
+    pub genesis: D32,
+    pub device: D32,
+    pub position_prev: u64,
+    pub root_prev: D32,
+    pub claim: Vec<u8>,
+    pub manifest: Vec<u8>,
+    pub witness: Vec<u8>,
+    pub successor: Vec<u8>,
+    pub authority: Vec<u8>,
+}
+
+impl RawStep {
+    pub fn inputs(&self) -> Result<vs::econ::StepInputs<'_>, String> {
+        let (claim, _) = vs::econ::claim(&self.claim).map_err(|e| format!("the claim: {e:?}"))?;
+        Ok(vs::econ::StepInputs {
+            network: &self.network,
+            storage_set_id: claim.storage_set_id,
+            genesis: self.genesis,
+            device: self.device,
+            position_prev: self.position_prev,
+            root_prev: self.root_prev,
+            claim: &self.claim,
+            manifest: &self.manifest,
+            witness: &self.witness,
+            successor: &self.successor,
+            authority: &self.authority,
+        })
+    }
+}
+
+fn refused(what: &'static str) -> impl Fn(vs::econ::Refused) -> String {
+    move |e| format!("{what}: {e:?}")
+}
+
+fn facts(kids: Vec<(usize, Vec<D32>)>) -> EconomicFacts {
+    EconomicFacts {
+        kids,
+        authority: None,
+        successor: None,
+        credit_successor: None,
+        faucet_successor: None,
+        release: None,
+        source: None,
+        successor_run: None,
+    }
+}
+
+fn work(kids: &[Node], w: EconomicWork<'_>) -> Made {
+    aggregate_economic_work::<StableProver>(kids, 1, w)
+}
+
+fn step_node(kids: &[Node], step: &EconomicStep<'_>) -> Made {
+    aggregate_economic::<StableProver>(kids, vec![], vec![], None, OutputClaims::All, 1, &[], Some(step))
+}
+
+/// The facts a merge leaves owed after the list its step started (the authority's unless inherited, then the
+/// successor's, and a credit's source).
+fn rest_owed(step: &Node, owed: &vs::econ_final_program::Owed, claim: &[u8]) -> Result<Vec<D32>, String> {
+    let s = step.0.economic.ok_or("the step states nothing")?;
+    let slot = vs::econ_final_program::slot_of(EconomicKind::Step.mark(), s.position, s.digests());
+    let (fin, _) = vs::econ::claim(claim).map_err(refused("the claim"))?;
+    Ok(vs::econ_final_program::owed_facts(&slot, owed, &fin))
+}
+
+// ── A debit ─────────────────────────────────────────────────────────────────
+
+/// The payer's carry of its debit at `raw.position_prev + 1`, from its parent carry and its history witness.
+pub fn prove_debit(raw: &RawStep, parent: &Node, history: &[D32], rec: &mut Recorder) -> Result<Node, String> {
+    let i = raw.inputs()?;
+    let d = vs::econ::debit_step(&i).map_err(refused("Core's debit"))?;
+    let step = EconomicStep { step: EconomicStepKind::Debit(d.clone()), position_prev: i.position_prev, root_prev: i.root_prev };
+    let stepped = rec.stage("debit step", || step_node(std::slice::from_ref(parent), &step))?;
+    let owed = vs::econ_final_program::Owed::of(&d);
+    let rest = rest_owed(&stepped, &owed, i.claim)?;
+    let merge = EconomicMerge { claim: i.claim.to_vec(), owed, history: history.to_vec() };
+    let carry = rec.stage("debit merge", || work(std::slice::from_ref(&stepped), EconomicWork::Merge(&merge)))?;
+    let s2 = &d.owed[3];
+    let fs = vs::econ_final_program::successor_fact_unchecked(i.successor, &s2.key, &s2.message);
+    let succ_facts = EconomicFacts { successor: Some((i.successor.to_vec(), s2.key, s2.message)), ..facts(vec![]) };
+    let succ = rec.stage("successor leaf", || work(&[], EconomicWork::Facts(&succ_facts)))?;
+    let all = if rest.len() == 2 {
+        let fa = vs::econ_final_program::authority_fact_of(i.authority).ok_or("Core's authority evidence")?;
+        if rest != [fa, fs] {
+            return Err("the facts the merge owes are not the authority's and the successor's".into());
+        }
+        let auth_facts = EconomicFacts { authority: Some(i.authority.to_vec()), ..facts(vec![]) };
+        let auth = rec.stage("authority leaf", || work(&[], EconomicWork::Facts(&auth_facts)))?;
+        let joined = facts(vec![(0, vec![fa]), (1, vec![fs])]);
+        rec.stage("facts", || work(&[auth, succ], EconomicWork::Facts(&joined)))?
+    } else {
+        if rest != [fs] {
+            return Err("the fact the merge owes is not the successor's".into());
+        }
+        succ
+    };
+    let discharge = EconomicDischarge { carry: 0, facts: 1 };
+    rec.stage("discharge", || work(&[carry, all], EconomicWork::Discharge(&discharge)))
+}
+
+// ── A credit ────────────────────────────────────────────────────────────────
+
+/// The payee's own position of a credit: its claim and the four objects, exact bytes, the root before it.
+pub struct RawCredit {
+    pub genesis: D32,
+    pub device: D32,
+    pub position_prev: u64,
+    pub root_prev: D32,
+    pub claim: Vec<u8>,
+    pub manifest: Vec<u8>,
+    pub witness: Vec<u8>,
+    pub successor: Vec<u8>,
+    pub authority: Vec<u8>,
+}
+
+/// The payee's carry of its credit, from its parent carry (none at its register's first position), the payer's
+/// debit (`payer`, as Core accepted it) and the payer's carry of it (`payer_carry`, owing nothing), and the payee's
+/// history witness.
+pub fn prove_credit(
+    own: &RawCredit,
+    payer: &RawStep,
+    payer_carry: &Node,
+    parent: Option<&Node>,
+    history: &[D32],
+    rec: &mut Recorder,
+) -> Result<Node, String> {
+    let payer_inputs = payer.inputs()?;
+    let payer_step = vs::econ::debit_step(&payer_inputs).map_err(refused("the payer's debit"))?;
+    let (claim, _) = vs::econ::claim(&own.claim).map_err(refused("the credit's claim"))?;
+    let (manifest, acceptance_addr) = vs::econ::faucet_manifest(&own.manifest).map_err(refused("the credit's manifest"))?;
+    let witness = vs::econ::credit_witness(&own.witness).map_err(refused("the credit's witness"))?;
+    let (embedded_parent, c_dsm_plus) = vs::econ::successor_pair(&own.successor).map_err(refused("the credit's successor"))?;
+    let (authority, _) = vs::econ::authority(&own.authority, &own.genesis, &own.device, &manifest.authority_position)
+        .map_err(refused("the credit's authority"))?;
+    let c = vs::econ_program::CreditInputs {
+        genesis: own.genesis,
+        device: own.device,
+        storage_set_id: claim.storage_set_id,
+        position_prev: own.position_prev,
+        root_prev: own.root_prev,
+        c_dsm_plus,
+        embedded_parent,
+        manifest,
+        acceptance_addr,
+        witness,
+        amount: payer_step.successor.amount,
+        payer: &payer_step,
+        payer_position_prev: payer.position_prev,
+        payer_root_prev: payer.root_prev,
+        authority,
+    };
+    let first = c.position_prev == 0;
+    let step = EconomicStep { step: EconomicStepKind::Credit(c.clone()), position_prev: c.position_prev, root_prev: c.root_prev };
+    let kids: Vec<Node> = parent.into_iter().cloned().collect();
+    let step_proof = rec.stage("credit step", || step_node(&kids, &step))?;
+    let owed = vs::econ_final_program::Owed::of_credit(&c).map_err(refused("the credit's owed values"))?;
+    let merge = EconomicMerge { claim: own.claim.clone(), owed, history: history.to_vec() };
+    let carry = rec.stage("credit merge", || work(&[step_proof], EconomicWork::Merge(&merge)))?;
+    let sign = vs::econ_program::credit_sign_digest(&c);
+    let succ = Some((own.successor.clone(), c.authority.key, sign));
+    let source_facts = EconomicFacts { credit_successor: succ, source: Some(0), ..facts(vec![]) };
+    let all = if first {
+        let fa = vs::econ_final_program::authority_fact_of(&own.authority).ok_or("Core's authority evidence")?;
+        let auth_facts = EconomicFacts { authority: Some(own.authority.clone()), ..facts(vec![]) };
+        let auth = rec.stage("authority leaf", || work(&[], EconomicWork::Facts(&auth_facts)))?;
+        let facts_node = rec.stage("credit facts", || work(std::slice::from_ref(payer_carry), EconomicWork::Facts(&source_facts)))?;
+        let p = payer_carry.0.economic.ok_or("the payer's carry states nothing")?;
+        let src = vs::credit_facts::source(&p.network, &p.genesis, &p.device, p.position, &p.anchors);
+        let fc = vs::econ_final_program::credit_successor_fact_unchecked(&own.successor, &c.authority.key, &sign);
+        let folded = facts(vec![(0, vec![fa]), (1, vec![fc, src])]);
+        rec.stage("fold", || work(&[auth, facts_node], EconomicWork::Facts(&folded)))?
+    } else {
+        rec.stage("credit facts", || work(std::slice::from_ref(payer_carry), EconomicWork::Facts(&source_facts)))?
+    };
+    let discharge = EconomicDischarge { carry: 0, facts: 1 };
+    rec.stage("discharge", || work(&[carry, all], EconomicWork::Discharge(&discharge)))
+}
+
+// ── A faucet claim ──────────────────────────────────────────────────────────
+
+/// INTEGRATION POINT, not wired: a faucet claim's carry is the reserve-lineage carry (built on its own branch). Until
+/// it is vendored here and wired, a faucet position has no carry and every proof that would rest on it fails; nothing
+/// else is proven in its place.
+pub fn prove_faucet(_raw: &RawStep, _release: &[u8], _rec: &mut Recorder) -> Result<Node, String> {
+    Err("no reserve carry: the reserve-lineage carry is not wired into this build".into())
+}

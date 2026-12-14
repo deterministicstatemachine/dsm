@@ -26,6 +26,9 @@ pub mod authored_objects;
 pub mod computed_flow;
 pub mod economic_admission_flow;
 pub mod economic_registers;
+/// The narrowed economic proof through the payment flow (test wallet benchmark, feature `econ-proof`).
+#[cfg(feature = "econ-proof")]
+pub mod econ_proof;
 /// Escrow vaults (SoFi §19.9): stakes released by a canonical verdict.
 pub mod escrow_flow;
 pub mod faucet_claim_flow;
