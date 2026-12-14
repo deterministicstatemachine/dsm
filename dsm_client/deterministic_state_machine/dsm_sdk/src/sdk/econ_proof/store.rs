@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The benchmark's own store, beside the wallet's database and apart from it (`econ_proof.db` in the app's storage
+//! The prover's own store, beside the wallet's database and apart from it (`econ_proof.db` in the app's storage
 //! directory): this device's latest carries and its history witness for the next merge, which positions have had a
-//! job, and one metrics row per job. The rows are also appended to `econ_metrics.tsv` there, which the host pulls with
+//! job, and one metrics row per job. Every later carry of this device rests on the carries kept here. The rows are
+//! also appended to `econ_metrics.tsv` there, which the host pulls with
 //! `adb exec-out run-as <package> cat files/...`.
 //!
-//! Nothing here is the wallet's state: the wallet neither reads nor backs it up, and native acceptance never consults
-//! it.
+//! One store per device ([`Files::of_this_device`]): a file of the device's own beside its database, so test devices
+//! sharing one process never read each other's carries. Native acceptance never consults it.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -23,24 +24,46 @@ pub const TSV_FILE: &str = "econ_metrics.tsv";
 /// Own carries kept: the latest and the one before it.
 const CARRIES_KEPT: u64 = 2;
 
+/// Stores held open at once, the most recently used kept: one in the wallet; one per test device in a test process.
+const STORES_OPEN: usize = 8;
+
 pub struct Store {
     conn: Connection,
     tsv: PathBuf,
 }
 
-static STORE: Mutex<Option<Store>> = Mutex::new(None);
+/// A device's store files: its database and its TSV.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Files {
+    pub db: PathBuf,
+    pub tsv: PathBuf,
+}
 
-/// Runs `f` on the app's store, opening it the first time.
-pub fn with<T>(f: impl FnOnce(&mut Store) -> Result<T, String>) -> Result<T, String> {
-    let mut held = match STORE.lock() {
+impl Files {
+    /// The store of the device whose database is open: beside that database.
+    pub fn of_this_device() -> Result<Self, String> {
+        let db = crate::storage::client_db::device_file_path(DB_FILE).map_err(|e| format!("the store's file: {e}"))?;
+        let tsv = crate::storage::client_db::device_file_path(TSV_FILE).map_err(|e| format!("the TSV's file: {e}"))?;
+        Ok(Files { db, tsv })
+    }
+}
+
+static STORES: Mutex<Vec<(Files, Store)>> = Mutex::new(Vec::new());
+
+/// Runs `f` on the store of `files`, opening it if it is not open.
+pub fn at<T>(files: &Files, f: impl FnOnce(&mut Store) -> Result<T, String>) -> Result<T, String> {
+    let mut held = match STORES.lock() {
         Ok(held) => held,
         Err(poisoned) => poisoned.into_inner(),
     };
-    if held.is_none() {
-        let dir = crate::storage_utils::get_storage_base_dir().ok_or("the app's storage directory is not set")?;
-        *held = Some(Store::open(&dir)?);
-    }
-    let store = held.as_mut().ok_or("the store did not open")?;
+    let open = match held.iter().position(|(at, _)| at == files) {
+        Some(i) => held.remove(i),
+        None => (files.clone(), Store::open_files(&files.db, &files.tsv)?),
+    };
+    held.push(open);
+    let over = held.len().saturating_sub(STORES_OPEN);
+    held.drain(..over);
+    let (_, store) = held.last_mut().ok_or("the store did not open")?;
     f(store)
 }
 
@@ -53,9 +76,18 @@ fn i64_of(n: u64) -> Result<i64, String> {
 }
 
 impl Store {
+    /// The store in `dir`, under its usual file names.
     pub fn open(dir: &Path) -> Result<Self, String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let conn = Connection::open(dir.join(DB_FILE)).map_err(sql)?;
+        Self::open_files(&dir.join(DB_FILE), &dir.join(TSV_FILE))
+    }
+
+    /// The store whose database is `db`, its rows appended to `tsv`.
+    pub fn open_files(db: &Path, tsv: &Path) -> Result<Self, String> {
+        if let Some(dir) = db.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        let conn = Connection::open(db).map_err(sql)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS econ_carry(
                  position INTEGER PRIMARY KEY,
@@ -98,7 +130,7 @@ impl Store {
                  native_register_probes INTEGER NOT NULL);",
         )
         .map_err(sql)?;
-        Ok(Store { conn, tsv: dir.join(TSV_FILE) })
+        Ok(Store { conn, tsv: tsv.to_path_buf() })
     }
 
     /// This device's carry at `position`, if it made one.

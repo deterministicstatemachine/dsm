@@ -351,6 +351,14 @@ pub fn get_db_size() -> Result<u64> {
 /// sets before anything touches storage. Under the SDK's unit tests each
 /// database generation and each two-device slot is a file of its own there.
 fn get_database_path() -> Result<PathBuf> {
+    device_file_path(DB_FILE_NAME)
+}
+
+/// A file of this device's own named `name`, beside its database in the
+/// storage base directory. Under the SDK's unit tests it is of the database's
+/// generation and two-device slot, as the database file is, so each test
+/// device has its own and a new generation starts without any.
+pub(crate) fn device_file_path(name: &str) -> Result<PathBuf> {
     let base = crate::storage_utils::get_storage_base_dir().ok_or_else(|| {
         anyhow!("Storage base directory not set. Call initStorageBaseDir() at startup.")
     })?;
@@ -363,12 +371,12 @@ fn get_database_path() -> Result<PathBuf> {
             .unwrap_or_else(|e| e.into_inner())
             .map(|s| format!("_{s}"))
             .unwrap_or_default();
-        Ok(base.join(format!("{gen}{slot}_{DB_FILE_NAME}")))
+        Ok(base.join(format!("{gen}{slot}_{name}")))
     }
 
     #[cfg(not(test))]
     {
-        Ok(base.join(DB_FILE_NAME))
+        Ok(base.join(name))
     }
 }
 

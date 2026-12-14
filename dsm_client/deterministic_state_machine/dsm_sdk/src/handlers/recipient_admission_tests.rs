@@ -486,3 +486,65 @@ async fn an_outage_holds_the_transfer_cleanly_and_it_recovers() {
         "the credit admitted"
     );
 }
+
+/// The verdict of the job that proved `device`'s carry at `position`, from the
+/// device's own prover store.
+#[cfg(feature = "econ-proof")]
+fn carry_verdict(device: &TestDevice, position: u64) -> Option<String> {
+    device.enter();
+    let files = crate::sdk::econ_proof::store::Files::of_this_device().expect("the device's store");
+    crate::sdk::econ_proof::store::at(&files, |s| s.job_verdict(position)).expect("the store reads")
+}
+
+/// REPEATED PAYMENTS, EACH THROUGH ITS CARRY (DSM Amendment A47). A pays B
+/// three times. Each payment is accepted only through A's carry of it, and
+/// B's credit carry extends that carry: A's carries at 2, 3 and 4 each rest on
+/// the one before (its faucet claim's at 1 under the first), and B's at 1, 2
+/// and 3 likewise. Every one of them is proven by the device's own prover,
+/// and passes. Each payment's times are printed, from A's Send: to A's carry
+/// published, to B's credit (the harness's tap-to-done), and to B's own carry
+/// kept.
+#[cfg(feature = "econ-proof")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn repeated_payments_are_each_accepted_through_their_carry() {
+    let p = Pair::boot(100, 0).await;
+    let mut credited = 0;
+    for (n, amount) in [(1u64, 10u64), (2, 7), (3, 5)] {
+        let tap = std::time::Instant::now();
+        let sent = p.a.send(&p.b, amount).await;
+        assert!(sent.success, "payment {n}: {:?}", sent.error_message);
+        let payer_carried = tap.elapsed().as_millis();
+        let b_sync = p.b.sync_unsettled().await;
+        assert!(b_sync.success, "payment {n}: {:?}", b_sync.errors);
+        let done = tap.elapsed().as_millis();
+        credited += amount;
+        assert_eq!(p.b.era_balance(), credited, "payment {n} credited once");
+        crate::test_support::two_device::carries_settled().await;
+        eprintln!(
+            "[tap-to-done] payment {n}: A's carry published {payer_carried} ms, \
+             B credited {done} ms, B's carry kept {} ms",
+            tap.elapsed().as_millis()
+        );
+        // A takes in B's acceptance and B the release, so the relationship
+        // is ready for the next payment.
+        let finalized = p.a.sync().await;
+        assert!(finalized.success, "payment {n}: {:?}", finalized.errors);
+        let released = p.b.sync().await;
+        assert!(released.success, "payment {n}: {:?}", released.errors);
+    }
+    for position in 1..=4 {
+        assert_eq!(
+            carry_verdict(&p.a, position).as_deref(),
+            Some("PASS"),
+            "A's carry at {position}"
+        );
+    }
+    for position in 1..=3 {
+        assert_eq!(
+            carry_verdict(&p.b, position).as_deref(),
+            Some("PASS"),
+            "B's carry at {position}"
+        );
+    }
+}

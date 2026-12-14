@@ -320,10 +320,10 @@ fn kept_of(receiver: &TestDevice, payer: &TestDevice) -> Option<u64> {
 
 /// NO CARRY, NO PAYMENT, NO WALK (DSM Amendment A47). A pays C, then pays B,
 /// and no carry of A's is published (C cannot take A's payment in either, so
-/// A's relationship with C waits). B does not take the payment
-/// in, keeps no state of A, and reads no position of A's register: not the
-/// paying one, and none before it. Asked directly, B refuses the step for
-/// want of a carry. The refusal is not terminal: the payment waits for its
+/// A's relationship with C waits). B does not take the payment in, keeps no
+/// state of A, and reads no position of A's register before the paying one;
+/// of the paying one, only the claim the payment's coordinates are held to.
+/// Asked directly, B refuses the step for want of a carry, reading nothing. The refusal is not terminal: the payment waits for its
 /// carry, and the next sync reads A again, still reading nothing behind it.
 /// MUTATION CONTROL: accepting a step on its own validation, or reading A's
 /// positions toward the step, turns this red.
@@ -331,6 +331,9 @@ fn kept_of(receiver: &TestDevice, payer: &TestDevice) -> Option<u64> {
 #[serial]
 async fn a_payment_without_its_carry_is_not_accepted_and_nothing_of_the_payer_is_read() {
     let (p, c) = three_devices().await;
+    // A's wallet makes no carries from here on: its funding claim's carry is
+    // kept, its payments' are never proven or published.
+    p.a.makes_no_carries();
     let sent = p.a.send(&c, 5).await;
     assert!(sent.success, "{:?}", sent.error_message);
     let with_c_at = admitted_position(&p.a);
@@ -347,10 +350,14 @@ async fn a_payment_without_its_carry_is_not_accepted_and_nothing_of_the_payer_is
         p.b.sync().await;
         let asked = crate::sdk::economic_registers::asked_cells::take();
         assert_eq!(p.b.era_balance(), 0, "sync {attempt}: B took in no payment without a carry");
-        assert_eq!(
-            read_of(&asked, &p.a, paid_at + 1),
-            Vec::<u64>::new(),
-            "sync {attempt}: B read none of A's positions"
+        // B holds the payment's coordinates to the claim at A's paying
+        // position before it asks for a carry, so that coordinates naming a
+        // debit A's step does not perform are refused for good: that position
+        // alone, never one behind it.
+        let read = read_of(&asked, &p.a, paid_at + 1);
+        assert!(
+            read.iter().all(|q| *q == paid_at),
+            "sync {attempt}: B read A's paying position and none behind it: {read:?}"
         );
         assert_eq!(kept_of(&p.b, &p.a), None, "sync {attempt}: B kept no state of A");
     }
@@ -378,6 +385,9 @@ async fn a_payment_without_its_carry_is_not_accepted_and_nothing_of_the_payer_is
 async fn bytes_appended_under_the_payers_locator_accept_nothing() {
     use crate::sdk::payer_carries::{locator, NS_BUNDLE, NS_LOCATOR};
     let p = Pair::boot(100, 0).await;
+    // A's wallet publishes no carry of its own: only what is appended below
+    // is under the locator.
+    p.a.makes_no_carries();
     let sent = p.a.send(&p.b, 10).await;
     assert!(sent.success, "{:?}", sent.error_message);
     let paid_at = admitted_position(&p.a);
@@ -688,6 +698,8 @@ async fn a_second_claim_off_the_proved_chain_is_never_read() {
         register_economic_root, root_cell, root_claim_settlement, RootClaimSettlement,
     };
     let p = Pair::boot(100, 0).await;
+    // A's wallet publishes no carry of its payment.
+    p.a.makes_no_carries();
     let sent = p.a.send(&p.b, 10).await;
     assert!(sent.success, "{:?}", sent.error_message);
     p.a.enter();

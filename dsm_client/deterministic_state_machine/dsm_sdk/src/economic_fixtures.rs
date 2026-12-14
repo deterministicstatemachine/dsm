@@ -114,6 +114,9 @@ pub fn point_sdk_at(members: &[(String, String, [u8; 32])], ca_pem: &[u8]) -> Fl
     // tests point no device at a node set.
     #[cfg(test)]
     crate::sdk::final_reads::forget_everything();
+    // Nor does any carry still to be proven for the last one's devices.
+    #[cfg(all(test, feature = "econ-proof"))]
+    crate::sdk::econ_proof::job::abandon_all();
     let config_path =
         std::env::temp_dir().join(format!("dsm_sdk_fleet_{}.toml", std::process::id()));
     let ca_pem = std::str::from_utf8(ca_pem).expect("the fleet's CA is PEM");
