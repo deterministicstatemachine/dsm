@@ -571,23 +571,58 @@ pub fn statement(first: bool, last: bool, from: &D32, to: &D32) -> [F128; 8] {
 
 // ── the planner ─────────────────────────────────────────────────────────────────────────────────────────────────
 
-/// The most entries one proof folds (each entry two 256-level folds of two leaves and its 8,196 bytes streamed).
-/// Measured (`aggregation` test `sofi_fold`): three relationships from a state's digest 16,646,144 committed words,
-/// three mutations 14,811,136; four mixed entries passed 2^24 (17,227,776).
-pub const ENTRIES_PER_SEGMENT: usize = 3;
+/// An entry's weight in the planner: a mutation or a read 3, a relationship 4 (its key and both leaf values hashed
+/// besides the two 256-level folds). Measured (`aggregation` test `sofi_fold`, committed words from a state's digest):
+/// three mutations 14,811,136; three relationships 16,646,144, only 131,072 under 2^24; four mixed entries passed 2^24
+/// (17,227,776).
+pub const WEIGHT_MUTATION: usize = 3;
+pub const WEIGHT_RELATIONSHIP: usize = 4;
+/// The most weight one proof folds: three mutations or reads, two relationships, or a relationship and one other.
+pub const SEGMENT_WEIGHT: usize = 9;
 
-/// THE PLANNER'S RULE: the head and up to `ENTRIES_PER_SEGMENT` entries in the first segment, then up to
-/// `ENTRIES_PER_SEGMENT` entries in each later one. A cut is a count of steps from the start.
-pub fn planned_cuts(r: &Resolved, per: usize) -> Vec<usize> {
-    let steps = 1 + r.entries.len();
-    (1..)
-        .map(|k| 1 + k * per)
-        .take_while(|&c| c < steps)
-        .collect()
+/// The class of each entry of `core` (0x4E mutation, 0x4F read, 0x50 relationship), in order, as the program reads
+/// them (`sf_class`). `core` is one the reference accepted.
+pub fn entry_classes(core: &[u8]) -> Vec<u8> {
+    let n = u32::from_be_bytes(span(core, 108, 4).try_into().expect("4")) as usize;
+    let mut at = 112u64;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let class = byte(core, at + 1);
+        let body = match class {
+            0x4E => 100,
+            0x4F => 68,
+            _ => 132,
+        };
+        out.push(class);
+        at += body + 4 + PATH_BYTES;
+    }
+    out
+}
+
+fn weight(class: u8) -> usize {
+    if class == 0x50 { WEIGHT_RELATIONSHIP } else { WEIGHT_MUTATION }
+}
+
+/// THE PLANNER'S RULE: the head and entries in order while their weights sum to at most `budget` in the first
+/// segment, then the same in each later one. A cut is a count of steps from the start.
+pub fn planned_cuts(core: &[u8], budget: usize) -> Vec<usize> {
+    let classes = entry_classes(core);
+    let mut cuts = Vec::new();
+    let mut load = 0;
+    for (i, &c) in classes.iter().enumerate() {
+        let w = weight(c);
+        if load + w > budget {
+            // Entry i starts a new segment: the cut is after the head and the i entries before it.
+            cuts.push(1 + i);
+            load = 0;
+        }
+        load += w;
+    }
+    cuts
 }
 
 impl Plan {
     pub fn planned(core: &[u8], r: &Resolved) -> Plan {
-        Plan::new(core, r, &planned_cuts(r, ENTRIES_PER_SEGMENT))
+        Plan::new(core, r, &planned_cuts(core, SEGMENT_WEIGHT))
     }
 }
