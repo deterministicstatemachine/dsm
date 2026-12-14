@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The narrowed economic proof through the real payment flow (feature `econ-proof`, the test wallet only): an
-//! integration and performance benchmark, not proof-enforced acceptance. The proof is made and checked after native
-//! acceptance; native acceptance, bilateral authentication and finality are unchanged, and nothing here feeds back
-//! into them.
+//! The prover side of proof-carrying acceptance (DSM Amendment A47; feature `econ-proof`). Core accepts a payer's
+//! step only through the payer's carry (`dsm::economic::peer_lineage`, `dsm::economic::payer_carry`), read before
+//! acceptance (`crate::sdk::payer_carries`); this module makes and publishes this device's own carries. Bilateral
+//! authentication and finality are unchanged. Without this feature a wallet's payments are accepted by no receiver:
+//! at the switch-over the prover is in every wallet build.
 //!
 //! - After Core admits a position of this device ([`admitted`], called from `finish_admission`), the prover thread
 //!   proves its carry ([`job`]): a debit's from its parent carry, then published for the payee ([`transport`]); a
-//!   credit's from the payer's carry, read under the payer's locator and bound to the debit Core accepted
-//!   ([`bind`]). Each device checks its own carry against its native post-state.
+//!   credit's from the payer's carry Core accepted the debit through, kept when Core accepted it
+//!   (`crate::sdk::payer_carries::accepted`), else read under the payer's locator and bound to the debit Core
+//!   accepted ([`bind`]). Each device checks its own carry against its native post-state.
 //! - A missing, late, invalid or unbound carry is a FAIL row, never a fallback ([`store`]).
 //! - What each proof cost, what was read on each path and at which positions ([`meter`]), goes to the rows; times come
 //!   from the log's own stamps on the host (`scripts/econ_bench.py`), as no clock is read here.

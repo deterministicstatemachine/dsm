@@ -19,16 +19,14 @@
 use dsm::crypto::domain::TaggedHashDomain;
 use dsm::types::error::DsmError;
 
-use crate::sdk::storage_node_sdk::{IndexRead, SetClient};
+use crate::sdk::storage_node_sdk::SetClient;
 use crate::sdk::storage_set::StorageSet;
 
 use super::bind::{decode_carry, decode_objects, DebitObjects};
 use super::engine::{decode_node, encode_node, put, take, Node, D32};
 
-/// The carry record's object namespace.
-pub const NS_BUNDLE: TaggedHashDomain<'static> = TaggedHashDomain::from_static(b"DSM/economic-proof/carry-record/v2");
-/// The index namespace the carry record's address is appended under.
-pub const NS_LOCATOR: TaggedHashDomain<'static> = TaggedHashDomain::from_static(b"DSM/economic-proof/carry-locator/v2");
+pub use crate::sdk::payer_carries::{locator, CANDIDATES_AT_MOST, NS_BUNDLE, NS_LOCATOR};
+use crate::sdk::payer_carries::locator_in;
 /// The debit objects record's object namespace.
 pub const NS_OBJECTS: TaggedHashDomain<'static> = TaggedHashDomain::from_static(b"DSM/economic-proof/debit-objects/v1");
 /// The index namespace the debit objects record's address is appended under.
@@ -41,25 +39,9 @@ pub const NS_RESERVE_BUNDLE: TaggedHashDomain<'static> = TaggedHashDomain::from_
 pub const NS_RESERVE_LOCATOR: TaggedHashDomain<'static> =
     TaggedHashDomain::from_static(b"DSM/economic-proof/reserve-locator/v1");
 
-/// Candidates read under one locator, at most: a flood of appends costs this many object reads and no more.
-pub const CANDIDATES_AT_MOST: usize = 8;
-
-/// The locator of the payer's carry of its debit at `position`.
-pub fn locator(genesis: &D32, device: &D32, position: u64) -> D32 {
-    locator_in(NS_LOCATOR, genesis, device, position)
-}
-
 /// The locator of the objects of the payer's debit at `position`.
 pub fn objects_locator(genesis: &D32, device: &D32, position: u64) -> D32 {
     locator_in(NS_OBJECTS_LOCATOR, genesis, device, position)
-}
-
-fn locator_in(ns: TaggedHashDomain<'static>, genesis: &D32, device: &D32, position: u64) -> D32 {
-    let mut h = dsm::crypto::blake3::dsm_domain_hasher(ns);
-    h.update(genesis);
-    h.update(device);
-    h.update(&position.to_be_bytes());
-    *h.finalize().as_bytes()
 }
 
 /// What a publish reached: the bundle's address and how many members took the bundle and the index entry.
@@ -93,32 +75,14 @@ async fn publish_under(
     Ok(Published { address, took_object, took_index })
 }
 
-/// The bytes of the candidates under `locator` in `index`, at most [`CANDIDATES_AT_MOST`], in index order; with how
-/// many were read and why each candidate whose bytes no member served was passed over.
+/// The bytes of the candidates under `locator` in `index` ([`crate::sdk::payer_carries::read_under`]).
 async fn read_under(
     set: &StorageSet,
     index: TaggedHashDomain<'static>,
     locator: &D32,
 ) -> Result<(Vec<Vec<u8>>, usize, Vec<String>), DsmError> {
-    let client = SetClient::new(set)?;
-    let reads = client.read_index_after(index.source_bytes(), locator, &[], CANDIDATES_AT_MOST).await;
-    let merged: Vec<Option<dsm::sofi::storage::MemberIndex>> =
-        reads.iter().map(|read| read.as_ref().map(IndexRead::member_index)).collect();
-    let addrs = match dsm::sofi::storage::merge_index_reads(&merged) {
-        dsm::sofi::storage::IndexCandidates::Candidates { addrs, .. } => addrs,
-        dsm::sofi::storage::IndexCandidates::Unavailable => {
-            return Err(DsmError::storage("no member answered the locator's index", None::<std::io::Error>))
-        }
-    };
-    let mut out = Vec::new();
-    let mut passed_over = Vec::new();
-    for addr in addrs.iter().take(CANDIDATES_AT_MOST) {
-        match dsm::sofi::storage::judge(addr, &client.get_immutable(addr).await) {
-            dsm::sofi::storage::Candidate::Stored(bytes) | dsm::sofi::storage::Candidate::Seen(bytes) => out.push(bytes),
-            dsm::sofi::storage::Candidate::Unestablished => passed_over.push("no member served its bytes".into()),
-        }
-    }
-    Ok((out, addrs.len().min(CANDIDATES_AT_MOST), passed_over))
+    let read = crate::sdk::payer_carries::read_under(set, index, locator).await?;
+    Ok((read.candidates, read.read, read.passed_over))
 }
 
 /// What one read of a locator found.

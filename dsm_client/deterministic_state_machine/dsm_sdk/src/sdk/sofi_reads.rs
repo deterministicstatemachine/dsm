@@ -354,6 +354,16 @@ impl PeerEvidenceFetcher for OnceFetcher<'_, '_> {
     ) -> Result<Option<Vec<u8>>, PeerLineageFailure> {
         self.live.held_ek_step(signer, addr)
     }
+
+    fn payer_carries(
+        &self,
+        genesis: &D32,
+        device_id: &D32,
+        position: u64,
+    ) -> Result<Vec<Vec<u8>>, PeerLineageFailure> {
+        // Read fresh, never kept: a carry published later is a candidate too.
+        self.live.payer_carries(genesis, device_id, position)
+    }
 }
 
 impl<'a> LiveSofiReads<'a> {

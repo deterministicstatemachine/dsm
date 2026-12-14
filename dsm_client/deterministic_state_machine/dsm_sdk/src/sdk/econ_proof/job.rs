@@ -410,6 +410,15 @@ fn credit(job: &Job, own: Own, payer_genesis: D32, payer_device: D32, payer_posi
         let locator = transport::locator(&payer_genesis, &payer_device, payer_position);
         let mut carry_len = 0;
         let payer_carry = || {
+            // The carry Core accepted the debit through (DSM Amendment A47): verified and bound there, so this
+            // credit extends those very bytes and never verifies them again.
+            if let Some(record) = crate::sdk::payer_carries::accepted(&payer_genesis, &payer_device, payer_position) {
+                let (carry, _) = bind::decode_carry(&record)?;
+                row.payer_carry_verified = Some(Check::Held);
+                carry_len = record.len();
+                log::info!("[econ-proof] payee position={position} extends the carry Core accepted");
+                return Ok(carry);
+            }
             log::info!("[econ-proof] carry-wait-start payee position={position}");
             let (carry, len) = fetch_bound(
                 &mut row,

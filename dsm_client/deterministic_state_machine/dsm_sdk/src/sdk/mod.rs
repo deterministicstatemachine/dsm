@@ -34,6 +34,7 @@ pub mod escrow_flow;
 pub mod faucet_claim_flow;
 pub mod native_reserve;
 pub mod origin_cell_flow; // offline origin cells (DSM Amendment A39)
+pub mod payer_carries; // a payer's carries, read before its step is accepted (DSM Amendment A47)
 pub mod outcome_programs;
 pub mod payment_finalization; // an admitted payment installed once (DSM Amendment A45)
 pub mod runtime_config;

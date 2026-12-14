@@ -299,12 +299,6 @@ pub(crate) async fn handle_restore_from_phrase(args: &[u8]) -> AppResult {
                 lineage.reached()
             ))
         }
-        dsm::economic::peer_lineage::HeadStop::Bound => {
-            return rolled_back_error(format!(
-                "{ROUTE}: this wallet's register did not reach its head (position {})",
-                lineage.reached()
-            ))
-        }
     }
 
     // 5. Its contacts: the backup its device keeps in its one slot on the nodes (DSM Amendment

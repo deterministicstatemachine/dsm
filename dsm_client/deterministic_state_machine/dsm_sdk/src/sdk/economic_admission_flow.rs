@@ -2306,10 +2306,10 @@ pub(crate) async fn prevalidate_incoming_transfer_admission(
         checkpoint: crate::sdk::native_reserve::Checkpoint::Sealed,
     };
     let recorder = crate::sdk::economic_registers::RecordingResolver::new(&live);
-    // DSM Amendment A36: the sender's step is validated from the state this
-    // device kept of the sender, every step since, and each credit's source
-    // the same way from the state kept of the source, so the recorder
-    // observes exactly the closure this acceptance depends on.
+    // DSM Amendment A47: the sender's step is accepted only through its
+    // carry, bound to the step and held to the head this device kept of the
+    // sender, and each credit's source the same way, so the recorder observes
+    // exactly the closure this acceptance depends on.
     let peer = {
         let sofi = crate::sdk::sofi_reads::VerifierContext::new(&set, None, None)
             .map_err(|e| incomplete(format!("SoFi reads: {e}")))?;
@@ -2337,6 +2337,13 @@ pub(crate) async fn prevalidate_incoming_transfer_admission(
         // the message says which it is rather than blaming a fetch.
         dsm::economic::provenance::PeerLineageFailure::Unresolved(m) => {
             incomplete(format!("sender lineage is undecided: {m}"))
+        }
+        // No carry that binds the sender's step (DSM Amendment A47): the
+        // transfer is not accepted. Read again, never terminal: the sender
+        // publishes its carry once it is proven, and anyone may append junk
+        // under its locator, which must not refuse an honest payment forever.
+        dsm::economic::provenance::PeerLineageFailure::CarryRefused(r) => {
+            incomplete(format!("sender step not accepted: {r}"))
         }
     })?;
 

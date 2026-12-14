@@ -118,6 +118,7 @@ fn walk_refused<T>(what: &str, failure: PeerLineageFailure) -> Result<T, CertRes
         PeerLineageFailure::Incomplete(e) | PeerLineageFailure::Unresolved(e) => {
             failed(format!("{what}: {e}"))
         }
+        PeerLineageFailure::CarryRefused(r) => failed(format!("{what}: {r}")),
     }
 }
 

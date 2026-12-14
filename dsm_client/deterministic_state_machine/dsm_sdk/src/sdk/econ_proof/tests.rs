@@ -339,6 +339,123 @@ fn a_payment_carried_end_to_end_and_every_unbound_carry_refused() {
     assert!(bind::decode_objects(&[]).err().is_some(), "nothing is no objects record");
 }
 
+/// The debit objects of `r`, as Core's acceptance reads them by address.
+fn debit_objects(r: &RawStep) -> dsm::economic::payer_carry::DebitObjects<'_> {
+    dsm::economic::payer_carry::DebitObjects {
+        network: &r.network,
+        claim: &r.claim,
+        manifest: &r.manifest,
+        witness: &r.witness,
+        successor: &r.successor,
+        authority: &r.authority,
+    }
+}
+
+/// DSM Amendment A47 through Core's own check (`dsm::economic::payer_carry`), on carries this module's prover made
+/// from Core's vector: A's carry of payment 1 is verified and bound to the debit Core accepts; then each carry the
+/// owner's "Missing or invalid proofs must result in rejection" covers is refused by Core, each for its own reason:
+/// none at all, a valid carry of another payment, a stale carry, another device's carry, a tampered carry, and a
+/// proof of the vault engine.
+/// MUTATION CONTROL: dropping any one of Core's checks (position, register, device, claim, source fact, the proof)
+/// turns its line red.
+#[test]
+fn core_accepts_a_step_only_through_its_own_bound_carry() {
+    use dsm::economic::payer_carry::{bind_to_debit, verified_carry, CarryRefusal};
+    engine::init().expect("the engines");
+    let f = fields();
+    let a1 = vector_faucet_carry(&f);
+    let a2_raw = raw(&f, "a", 2);
+    let witness2 = history::next(&history::first(), &history::entry_of(&a1.0.economic.expect("A1 states"))).expect("A's witness for 2");
+    let a2 = engine::prove_debit(&a2_raw, &a1, &witness2, &mut Recorder::new("payer position=2".into())).expect("A's debit carry");
+    let b1_raw = raw(&f, "b", 1);
+    let b1 = engine::prove_credit(&credit_of(b1_raw), &a2_raw, || Ok(a2.clone()), None, &history::first(), &mut Recorder::new("payee position=1".into()))
+        .expect("B's credit carry");
+    let record = |n: &Node| bind::encode_carry(n).expect("the carry encodes");
+    let (ga, da) = (a2_raw.genesis, a2_raw.device);
+
+    // The step's own carry: verified and bound by Core.
+    let carried = verified_carry(&record(&a2), &ga, &da, 2).expect("A's carry of payment 1 verifies");
+    assert_eq!((carried.position, carried.root_prev, carried.root), (2, root(&f, "a", 1), root(&f, "a", 2)));
+    assert_eq!(carried.claim, dsm::storage_cell::entry_digest(&a2_raw.claim));
+    bind_to_debit(&carried, &debit_objects(&a2_raw)).expect("the carry binds the debit Core accepts");
+
+    // 1. No carry: nothing is no carry record.
+    assert!(matches!(verified_carry(&[], &ga, &da, 2), Err(CarryRefusal::NotACarryRecord(_))));
+
+    // 2. A valid carry of another payment: A's carry of payment 1, offered for payment 3 (A's debit at 4).
+    assert_eq!(
+        verified_carry(&record(&a2), &ga, &da, 4).expect_err("another payment's carry"),
+        CarryRefusal::OtherPosition { carry: 2, debit: 4 }
+    );
+    let a4_raw = raw(&f, "a", 4);
+    assert_eq!(
+        bind_to_debit(&carried, &debit_objects(&a4_raw)).expect_err("another payment's debit"),
+        CarryRefusal::OtherClaim
+    );
+    // The same claim with another debit's objects: the terms are not the carry's.
+    let mut swapped = a2_raw.clone();
+    swapped.successor = a4_raw.successor.clone();
+    bind_to_debit(&carried, &debit_objects(&swapped)).expect_err("objects of another debit");
+
+    // 3. A stale carry: A's faucet carry at 1, offered for its debit at 2.
+    assert_eq!(
+        verified_carry(&record(&a1), &ga, &da, 2).expect_err("a stale carry"),
+        CarryRefusal::OtherPosition { carry: 1, debit: 2 }
+    );
+
+    // 4. Another device's carry: B's carry offered as A's, and A's carry where the step names another device.
+    assert_eq!(verified_carry(&record(&b1), &ga, &da, 2).expect_err("B's carry as A's"), CarryRefusal::OtherRegister);
+    assert_eq!(verified_carry(&record(&a2), &ga, &[0x5A; 32], 2).expect_err("another device"), CarryRefusal::OtherDevice);
+
+    // 5. A tampered carry: one bit of its proof flipped.
+    let mut bytes = record(&a2);
+    let at = bind::CARRY_MAGIC.len() + 4 + 4 + a2.0.to_bytes().len() + 4 + 1000;
+    bytes[at] ^= 1;
+    match verified_carry(&bytes, &ga, &da, 2) {
+        Err(CarryRefusal::DoesNotVerify | CarryRefusal::NotACarryRecord(_)) => {}
+        other => panic!("a tampered carry is refused, not {other:?}"),
+    }
+    // Its statement altered: the root it claims.
+    let mut forged = a2.clone();
+    if let Some(s) = forged.0.economic.as_mut() {
+        s.root = root(&f, "a", 3);
+    }
+    assert_eq!(verified_carry(&record(&forged), &ga, &da, 2).expect_err("a forged statement"), CarryRefusal::DoesNotVerify);
+
+    // 6. A proof of the vault engine, under a statement naming A's step as a carry owing nothing.
+    use vault_isa::Prover as _;
+    vault_prover::StableProver::init();
+    let v = &vault_step_b3::fixture::chain(11, 1)[0];
+    let (vault_claims, vault_proof, _) = vault_aggregation::aggregate_with_vault::<vault_prover::StableProver>(
+        &[],
+        Vec::new(),
+        Vec::new(),
+        None,
+        vault_aggregation::OutputClaims::All,
+        1,
+        &[vault_aggregation::VaultStep { witness: v.witness.clone(), r_prev: v.r_prev }],
+    )
+    .expect("the vault engine proves");
+    let claims = econ_aggregation::AggregateClaims::from_bytes(&vault_claims.to_bytes()).expect("the vault claims decode");
+    let mut statement = carried_statement(&a2);
+    statement.kind = econ_aggregation::EconomicKind::Carry;
+    let economic = econ_aggregation::EconomicClaims { claims, economic: Some(statement) };
+    let mut vault_record = bind::CARRY_MAGIC.to_vec();
+    let mut node = Vec::new();
+    for field in [economic.to_bytes(), vault_proof.to_bytes()] {
+        node.extend_from_slice(&u32::try_from(field.len()).expect("a field under 4 GiB").to_be_bytes());
+        node.extend_from_slice(&field);
+    }
+    vault_record.extend_from_slice(&u32::try_from(node.len()).expect("a node under 4 GiB").to_be_bytes());
+    vault_record.extend_from_slice(&node);
+    assert_eq!(verified_carry(&vault_record, &ga, &da, 2).expect_err("a vault proof"), CarryRefusal::DoesNotVerify);
+}
+
+/// The statement a carry states.
+fn carried_statement(n: &Node) -> econ_aggregation::EconomicStatement {
+    n.0.economic.expect("a carry states its step")
+}
+
 #[test]
 fn the_store_keeps_the_latest_carries_and_one_witness() {
     let dir = tempfile::tempdir().expect("a directory");

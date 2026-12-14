@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Verification from the receiver's kept state (the owner's ruling of
-//! 2026-11-15, specs/README.md; owner paper, Definition 57) on the storage
-//! nodes. A receiver keeps each payer's last proven state and checks every
-//! step of the payer after it: each at the cell routed from the root the
-//! receiver proved before it, validated from that root with the predicate any
-//! device runs (DSM Amendment A14). A credit's source is checked the same way,
-//! from the state kept of the source. The first check of a payer reads it from
-//! its start; every later one reads only the positions since.
+//! Acceptance through the payer's carry (DSM Amendment A47; the owner,
+//! 2026-12-14: "Missing or invalid proofs must result in rejection. No
+//! fallback acceptance path.") on the storage nodes. A payer's step is
+//! accepted only through a carry of the economic engine that binds it, held to
+//! the head the receiver kept of the payer; the step itself is validated from
+//! the root before it the carry proves, with the predicate any device runs
+//! (DSM Amendment A14). Nothing of the payer between the kept head and the
+//! step is read, ever. Without a carry that binds, the step is not accepted
+//! and nothing of the payer's register is read.
 
 use serial_test::serial;
 
@@ -16,6 +17,7 @@ use crate::storage::client_db;
 use crate::test_support::one_device::Device;
 use crate::test_support::two_device::{Pair, TestDevice};
 use dsm::economic::claim_envelope::RegisteredEconomicClaim;
+use dsm::economic::payer_carry::CarryRefusal;
 use dsm::economic::provenance::{PeerLineageFailure, ValidatedPeerTransition};
 /// `peer`'s step at `position`, verified one hop by the entered device, as
 /// its provenance checks verify it.
@@ -107,20 +109,6 @@ async fn three_devices() -> (Pair, TestDevice) {
     }
     c.fund_admitted(100).await;
     (p, c)
-}
-
-/// C pays A `amount`, A takes it in, and the position C admitted the debit
-/// at.
-async fn c_pays_a(p: &Pair, c: &TestDevice, amount: u64) -> u64 {
-    let sent = c.send(&p.a, amount).await;
-    assert!(sent.success, "{:?}", sent.error_message);
-    let credited = p.a.sync().await;
-    assert!(credited.success, "{:?}", credited.errors);
-    c.enter();
-    client_db::economic_lineage::get_admitted_coordinate()
-        .expect("read")
-        .expect("C admitted its debit to A")
-        .0
 }
 
 /// `receiver` takes in what was sent to it: the root cells its resolver was
@@ -218,16 +206,16 @@ async fn a_claim_whose_witness_names_another_parent_is_never_accepted() {
 
     crate::sdk::economic_registers::asked_cells::take();
     match verify(genesis, devid, 2).await {
-        Err(PeerLineageFailure::Invalid(why)) => assert!(
-            why.contains("at 2") && why.contains("does not start from the validated predecessor"),
-            "the claim final at the cell after root 1 is validated from root 1, and its \
-             witness was not built on it: {why}"
-        ),
+        Err(PeerLineageFailure::CarryRefused(CarryRefusal::Missing)) => {}
         other => panic!(
             "a claim whose witness was not built on the root proved before it is never \
-             accepted: {other:?}"
+             accepted: no carry covers it: {other:?}"
         ),
     }
+    assert!(
+        crate::sdk::economic_registers::asked_cells::take().is_empty(),
+        "without a carry no cell of the device was read"
+    );
 }
 
 /// A claim final only along a route other than its own witness's parent is
@@ -293,15 +281,10 @@ async fn a_claim_repeating_the_paying_step_at_the_next_position_is_never_accepte
 
     p.b.enter();
     match verify(p.a.genesis, p.a.device_id, again).await {
-        Err(PeerLineageFailure::Invalid(why)) => assert!(
-            why.contains(&format!("at {again}"))
-                && why.contains("does not start from the validated predecessor"),
-            "the claim at {again} is validated from A's paying root, and its witness was \
-             built on the root before it: {why}"
-        ),
+        Err(PeerLineageFailure::CarryRefused(CarryRefusal::Missing)) => {}
         other => panic!(
             "a claim repeating the paying step at the next position is never accepted: \
-             {other:?}"
+             no carry covers it: {other:?}"
         ),
     }
 }
@@ -327,148 +310,111 @@ fn admitted_position(device: &TestDevice) -> u64 {
         .0
 }
 
-/// A receiver reads a payer from its start once, then only what is new (the
-/// owner's ruling of 2026-11-15). A pays B three times. B's first acceptance
-/// reads every position of A up to A's paying one; each later acceptance reads
-/// A's new paying position alone, at the same cost.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
-async fn each_acceptance_reads_the_payer_from_what_the_receiver_kept() {
-    let p = Pair::boot(100, 0).await;
-    let mut per_acceptance = None;
-    for round in 1..=3u64 {
-        let sent = p.a.send(&p.b, 5).await;
-        assert!(sent.success, "{:?}", sent.error_message);
-        p.a.enter();
-        let (paid_at, _) = client_db::economic_lineage::get_admitted_coordinate()
-            .expect("read")
-            .expect("A admitted its debit");
-        let asked = accept(&p.b).await;
-        assert_eq!(p.b.era_balance(), 5 * round);
-        let read = positions_asked(&asked, &p.a, paid_at + 1);
-        let expected: Vec<u64> = if round == 1 {
-            (1..=paid_at).collect()
-        } else {
-            vec![paid_at]
-        };
-        assert_eq!(
-            read.iter()
-                .map(|(position, _)| *position)
-                .collect::<Vec<_>>(),
-            expected,
-            "acceptance {round} read A from what B kept, up to {paid_at}: {read:?}"
-        );
-        if round > 1 {
-            let cost = read.last().expect("the paying position").1;
-            assert_eq!(
-                *per_acceptance.get_or_insert(cost),
-                cost,
-                "acceptance {round} at position {paid_at} cost what the second one did"
-            );
-        }
-    }
+/// The kept head of `payer` the entered `receiver` holds, if any.
+fn kept_of(receiver: &TestDevice, payer: &TestDevice) -> Option<u64> {
+    receiver.enter();
+    client_db::economic_lineage::kept_state_below(&payer.genesis, &payer.device_id, u64::MAX)
+        .expect("the kept state reads")
+        .map(|kept| kept.economic_position())
 }
 
-/// A credit's source is checked from what the receiver kept of it (the owner's
-/// ruling of 2026-11-15). C pays A, and A pays B. B, holding nothing of either,
-/// reads A from its start, and C from its start up to the step that paid A.
-/// Asked again for A's credit step, B reads that step and C's paying step
-/// alone: it kept both payers' states.
+/// NO CARRY, NO PAYMENT, NO WALK (DSM Amendment A47). A pays C, then pays B,
+/// and no carry of A's is published (C cannot take A's payment in either, so
+/// A's relationship with C waits). B does not take the payment
+/// in, keeps no state of A, and reads no position of A's register: not the
+/// paying one, and none before it. Asked directly, B refuses the step for
+/// want of a carry. The refusal is not terminal: the payment waits for its
+/// carry, and the next sync reads A again, still reading nothing behind it.
+/// MUTATION CONTROL: accepting a step on its own validation, or reading A's
+/// positions toward the step, turns this red.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
-async fn a_credits_source_is_checked_from_what_the_receiver_kept() {
+async fn a_payment_without_its_carry_is_not_accepted_and_nothing_of_the_payer_is_read() {
     let (p, c) = three_devices().await;
-    let c_paid_at = c_pays_a(&p, &c, 30).await;
-    p.a.enter();
-    let (a_credited_at, _) = client_db::economic_lineage::get_admitted_coordinate()
-        .expect("read")
-        .expect("A admitted its credit");
-    let sent = p.a.send(&p.b, 20).await;
+    let sent = p.a.send(&c, 5).await;
     assert!(sent.success, "{:?}", sent.error_message);
-    p.a.enter();
-    let (a_paid_at, _) = client_db::economic_lineage::get_admitted_coordinate()
-        .expect("read")
-        .expect("A admitted its debit");
+    let with_c_at = admitted_position(&p.a);
+    let c_had = c.era_balance();
+    c.sync().await;
+    assert_eq!(c.era_balance(), c_had, "C took in no payment without a carry");
+    let sent = p.a.send(&p.b, 10).await;
+    assert!(sent.success, "{:?}", sent.error_message);
+    let paid_at = admitted_position(&p.a);
+    assert!(with_c_at < paid_at, "A's payment to B follows its step for C");
 
-    let asked = accept(&p.b).await;
-    assert_eq!(p.b.era_balance(), 20);
-    assert_eq!(
-        positions_asked(&asked, &p.a, a_paid_at + 1)
-            .iter()
-            .map(|(position, _)| *position)
-            .collect::<Vec<_>>(),
-        (1..=a_paid_at).collect::<Vec<_>>(),
-        "B read A from its start to its paying step"
-    );
-    assert_eq!(
-        positions_asked(&asked, &c, c_paid_at + 1)
-            .iter()
-            .map(|(position, _)| *position)
-            .collect::<Vec<_>>(),
-        (1..=c_paid_at).collect::<Vec<_>>(),
-        "B read C from its start to the step that paid A"
-    );
+    for attempt in 1..=2 {
+        crate::sdk::economic_registers::asked_cells::take();
+        p.b.sync().await;
+        let asked = crate::sdk::economic_registers::asked_cells::take();
+        assert_eq!(p.b.era_balance(), 0, "sync {attempt}: B took in no payment without a carry");
+        assert_eq!(
+            read_of(&asked, &p.a, paid_at + 1),
+            Vec::<u64>::new(),
+            "sync {attempt}: B read none of A's positions"
+        );
+        assert_eq!(kept_of(&p.b, &p.a), None, "sync {attempt}: B kept no state of A");
+    }
 
     p.b.enter();
     crate::sdk::economic_registers::asked_cells::take();
-    let credit = verify(p.a.genesis, p.a.device_id, a_credited_at)
-        .await
-        .expect("A's credit step validates from the state B kept, with its source");
-    assert_eq!(credit.validated_root().economic_position(), a_credited_at);
-    let asked = crate::sdk::economic_registers::asked_cells::take();
-    assert_eq!(
-        positions_asked(&asked, &p.a, a_paid_at + 1)
-            .iter()
-            .map(|(position, _)| *position)
-            .collect::<Vec<_>>(),
-        vec![a_credited_at],
-        "A's credit step alone: B kept A's state before it"
-    );
-    assert_eq!(
-        positions_asked(&asked, &c, c_paid_at + 1)
-            .iter()
-            .map(|(position, _)| *position)
-            .collect::<Vec<_>>(),
-        vec![c_paid_at],
-        "C's paying step only: B kept C's state before it"
+    match verify(p.a.genesis, p.a.device_id, paid_at).await {
+        Err(PeerLineageFailure::CarryRefused(CarryRefusal::Missing)) => {}
+        other => panic!("A's step is not accepted without its carry: {other:?}"),
+    }
+    assert!(
+        crate::sdk::economic_registers::asked_cells::take().is_empty(),
+        "the refusal read no cell"
     );
 }
 
-/// A contact with a history is walked when it is added (the owner's ruling of
-/// 2026-11-15). C is funded before B adds it. B's add walks C to its head and
-/// keeps what it proved, so when C pays B, B reads C's paying position alone,
-/// and the same when C pays B again.
+/// ANYONE MAY APPEND UNDER A LOCATOR, AND NOTHING APPENDED ACCEPTS A STEP.
+/// Bytes that are no carry, and a record that names A's position but carries
+/// no proof of the economic engine, are appended under the locator of A's
+/// paying step. B refuses the step, each candidate for its own reason, reads
+/// no cell of A's, keeps nothing, and the refusal stays a retry: junk under a
+/// locator never refuses an honest payment for good.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
-async fn a_contact_with_a_history_is_walked_when_it_is_added() {
+async fn bytes_appended_under_the_payers_locator_accept_nothing() {
+    use crate::sdk::payer_carries::{locator, NS_BUNDLE, NS_LOCATOR};
     let p = Pair::boot(100, 0).await;
-    let mut c = TestDevice::create("C", 0x0C);
-    c.boot(&p.fleet).await;
-    c.add_and_establish(&p.b).await;
-    c.fund_admitted(100).await;
-    p.b.add_and_establish(&c).await;
-
-    let sent = c.send(&p.b, 10).await;
+    let sent = p.a.send(&p.b, 10).await;
     assert!(sent.success, "{:?}", sent.error_message);
-    let paid_at = admitted_position(&c);
-    let asked = accept(&p.b).await;
-    assert_eq!(p.b.era_balance(), 10);
-    assert_eq!(
-        read_of(&asked, &c, paid_at + 1),
-        vec![paid_at],
-        "B walked C when it added it, and read C's paying position alone"
-    );
+    let paid_at = admitted_position(&p.a);
 
-    let sent = c.send(&p.b, 10).await;
-    assert!(sent.success, "{:?}", sent.error_message);
-    let paid_again = admitted_position(&c);
-    let asked = accept(&p.b).await;
-    assert_eq!(p.b.era_balance(), 20);
-    assert_eq!(
-        read_of(&asked, &c, paid_again + 1),
-        vec![paid_again],
-        "B read C's new paying position alone"
+    let set = crate::sdk::storage_set::canonical_set(NETWORK).expect("canonical set");
+    let client = crate::sdk::storage_node_sdk::SetClient::new(&set).expect("the set's client");
+    let at = locator(&p.a.genesis, &p.a.device_id, paid_at);
+    let mut cut_short = dsm::economic::payer_carry::CARRY_RECORD_MAGIC.to_vec();
+    cut_short.extend_from_slice(&[0, 0, 0, 9, 1, 2, 3]);
+    for junk in [b"no carry at all".to_vec(), cut_short] {
+        assert!(client.put_immutable(NS_BUNDLE, &junk).await > 0, "a member took the bytes");
+        let address = dsm::storage_object::immutable_addr(NS_BUNDLE, &junk);
+        assert!(
+            client.append_index(NS_LOCATOR.source_bytes(), &at, &address).await > 0,
+            "a member indexed the bytes under A's locator"
+        );
+    }
+
+    p.b.enter();
+    crate::sdk::economic_registers::asked_cells::take();
+    match verify(p.a.genesis, p.a.device_id, paid_at).await {
+        Err(PeerLineageFailure::CarryRefused(CarryRefusal::NoneBinds(each))) => {
+            assert_eq!(each.len(), 2, "{each:?}");
+            assert!(
+                each.iter().all(|r| matches!(r, CarryRefusal::NotACarryRecord(_))),
+                "{each:?}"
+            );
+        }
+        other => panic!("nothing appended under the locator accepts A's step: {other:?}"),
+    }
+    assert!(
+        crate::sdk::economic_registers::asked_cells::take().is_empty(),
+        "the refusal read no cell"
     );
+    p.b.sync().await;
+    assert_eq!(p.b.era_balance(), 0, "B took in no payment");
+    assert_eq!(kept_of(&p.b, &p.a), None, "B kept no state of A");
 }
 
 /// The request a member logs for a read of the native reserve's successor
@@ -729,11 +675,12 @@ async fn a_holdings_status_checks_the_root_one_hop_and_reads_the_next_cell_every
 }
 
 /// A second claim at a position, final only along the cell routed from a root
-/// the receiver never proved there, is never read (the owner's ruling of
-/// 2026-11-15). B validates A's paying step. A then registers a second claim at
-/// that position, final along the cell routed from the root two positions back.
-/// Asked again, B reads A's position at the cell routed from the root it
-/// proved before it, and finds A's payment, never the second claim.
+/// no carry proves there, is never accepted (DSM Amendment A47). A registers a
+/// second claim at its paying position, final along the cell routed from the
+/// root two positions back. With no carry of A's published, B accepts neither
+/// claim and reads neither cell. (Where A's carry is published, the carry names
+/// its claim by digest and its root before, so a claim off its chain binds no
+/// carry: Core's `payer_carry::bind_to_debit`.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_second_claim_off_the_proved_chain_is_never_read() {
@@ -748,11 +695,6 @@ async fn a_second_claim_off_the_proved_chain_is_never_read() {
         .expect("read")
         .expect("A admitted its debit");
     assert!(paid_at >= 2, "A's paying step follows its funding");
-
-    p.b.enter();
-    verify(p.a.genesis, p.a.device_id, paid_at)
-        .await
-        .expect("A's paying step is valid");
 
     // A's second claim at its paying position names the manifest of its step
     // before, whose witness was built on the root two positions back, and is
@@ -806,219 +748,17 @@ async fn a_second_claim_off_the_proved_chain_is_never_read() {
         RootClaimSettlement::Final
     );
 
-    p.a.enter();
-    let (paid_root, _) = admitted(paid_at);
-    p.b.enter();
-    let step = verify(p.a.genesis, p.a.device_id, paid_at)
-        .await
-        .expect("A's paying step, on the chain B proved, still validates");
-    assert_eq!(
-        step.validated_root().economic_root(),
-        paid_root,
-        "B reads A's payment at the position, never the claim off its chain"
-    );
-}
-
-/// A read walks a peer from what the reader kept (the owner's ruling of
-/// 2026-11-15). A pays C twice, and B, which accepts nothing from A, validates
-/// A's first paying step, then A's second. The first read walks A from its
-/// start; the second reads A's new step alone.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
-async fn a_read_walks_the_peer_from_what_the_reader_kept() {
-    let (p, c) = three_devices().await;
-    let sent = p.a.send(&c, 5).await;
-    assert!(sent.success, "{:?}", sent.error_message);
-    let paid_at = admitted_position(&p.a);
-
     p.b.enter();
     crate::sdk::economic_registers::asked_cells::take();
-    verify(p.a.genesis, p.a.device_id, paid_at)
-        .await
-        .expect("A's paying step is valid");
-    let first = read_of(
-        &crate::sdk::economic_registers::asked_cells::take(),
-        &p.a,
-        paid_at,
-    );
-    assert_eq!(
-        first,
-        (1..=paid_at).collect::<Vec<_>>(),
-        "the first read walks A from its start"
-    );
-
-    // C takes in A's first payment, which A's relationship with C waits for
-    // before it sends again.
-    accept(&c).await;
-    let sent = p.a.send(&c, 5).await;
-    assert!(sent.success, "{:?}", sent.error_message);
-    let paid_again = admitted_position(&p.a);
-    p.b.enter();
-    // A's own send logged the reads of its claim; only B's read counts.
-    crate::sdk::economic_registers::asked_cells::take();
-    verify(p.a.genesis, p.a.device_id, paid_again)
-        .await
-        .expect("A's second paying step is valid");
-    let again = read_of(
-        &crate::sdk::economic_registers::asked_cells::take(),
-        &p.a,
-        paid_again,
-    );
-    assert_eq!(
-        again,
-        vec![paid_again],
-        "the second read validates A's new step alone"
-    );
-}
-
-/// A payment that follows the payer's transactions in another relationship is
-/// accepted (plan R05). A pays C, C takes it in, then A pays B. B walks A from
-/// its start through A's step for C, which is valid, and accepts.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
-async fn a_payment_after_the_payers_dealings_with_others_is_accepted() {
-    let (p, c) = three_devices().await;
-    let sent = p.a.send(&c, 20).await;
-    assert!(sent.success, "{:?}", sent.error_message);
-    let with_c_at = admitted_position(&p.a);
-    accept(&c).await;
-    let sent = p.a.send(&p.b, 10).await;
-    assert!(sent.success, "{:?}", sent.error_message);
-    let paid_at = admitted_position(&p.a);
-    assert!(
-        with_c_at < paid_at,
-        "A's step for C precedes its payment to B"
-    );
-
-    let asked = accept(&p.b).await;
-    assert_eq!(p.b.era_balance(), 10, "B takes the payment in");
-    let read = read_of(&asked, &p.a, paid_at + 1);
-    assert_eq!(
-        read,
-        (1..=paid_at).collect::<Vec<_>>(),
-        "B walked A from its start, through A's step for C"
-    );
-}
-
-/// The same payment is accepted, with the same committed effect, whichever
-/// receiver takes it (plan R06). D adds A after A's funding; B added A before.
-/// A pays D, then pays B the same amount. Both accept, both admit their credit
-/// as their first position. D's add walked A through its funding, so D reads
-/// A's payment alone; B added A before it was funded, so B reads A from its
-/// start.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
-async fn every_receiver_walks_the_payer_from_what_it_kept() {
-    let p = Pair::boot(100, 0).await;
-    let mut d = TestDevice::create("D", 0x0D);
-    d.boot(&p.fleet).await;
-    d.add_and_establish(&p.a).await;
-    p.a.add_and_establish(&d).await;
-
-    let sent = p.a.send(&d, 10).await;
-    assert!(sent.success, "{:?}", sent.error_message);
-    let to_d_at = admitted_position(&p.a);
-    let asked = accept(&d).await;
-    let d_read = read_of(&asked, &p.a, to_d_at + 1);
-
-    let sent = p.a.send(&p.b, 10).await;
-    assert!(sent.success, "{:?}", sent.error_message);
-    let to_b_at = admitted_position(&p.a);
-    let asked = accept(&p.b).await;
-    let b_read = read_of(&asked, &p.a, to_b_at + 1);
-
-    assert_eq!(d.era_balance(), 10);
-    assert_eq!(p.b.era_balance(), 10);
-    assert_eq!(
-        admitted_position(&d),
-        admitted_position(&p.b),
-        "both admit the credit as the same position of their own"
-    );
-    assert_eq!(
-        d_read,
-        vec![to_d_at],
-        "D walked A when it added it, and reads A's payment alone"
-    );
-    assert_eq!(
-        b_read,
-        (1..=to_b_at).collect::<Vec<_>>(),
-        "B walks A from its start"
-    );
-}
-
-/// What an acceptance costs with the payer's history (the owner's ruling of
-/// 2026-11-15). A pays C `n` times, C taking each in, then pays B, which holds
-/// nothing of A. B's first acceptance walks A from its start; the next payment
-/// costs one position, and so does a second look at a position already
-/// accepted. `n` is `DSM_HISTORY_N`, six by default; the numbers print for the
-/// record.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
-async fn acceptance_walks_the_history_once_then_one_position() {
-    let unseen: u64 = match std::env::var("DSM_HISTORY_N") {
-        Ok(count) => count.parse().expect("DSM_HISTORY_N is a count"),
-        Err(std::env::VarError::NotPresent) => 6,
-        Err(e) => panic!("DSM_HISTORY_N is not readable: {e}"),
-    };
-    // Funding comes in multiples of the faucet payout.
-    let p = Pair::boot((unseen + 20).div_ceil(100) * 100, 0).await;
-    let mut c = TestDevice::create("C", 0x0C);
-    c.boot(&p.fleet).await;
-    c.add_and_establish(&p.a).await;
-    p.a.add_and_establish(&c).await;
-    for _ in 0..unseen {
-        let sent = p.a.send(&c, 1).await;
-        assert!(sent.success, "{:?}", sent.error_message);
-        accept(&c).await;
+    match verify(p.a.genesis, p.a.device_id, paid_at).await {
+        Err(PeerLineageFailure::CarryRefused(CarryRefusal::Missing)) => {}
+        other => panic!(
+            "neither A's payment nor the claim off its chain is accepted without a carry: \
+             {other:?}"
+        ),
     }
-    let sent = p.a.send(&p.b, 1).await;
-    assert!(sent.success, "{:?}", sent.error_message);
-    let paid_at = admitted_position(&p.a);
-
-    let started = std::time::Instant::now();
-    let asked = accept(&p.b).await;
-    let cold_ms = started.elapsed().as_millis();
-    let cold_reads: usize = asked.values().sum();
-    let cold = read_of(&asked, &p.a, paid_at + 1);
-    assert_eq!(p.b.era_balance(), 1);
-    assert_eq!(
-        cold,
-        (1..=paid_at).collect::<Vec<_>>(),
-        "B, holding nothing of A, walks A from its start"
-    );
-
-    let sent = p.a.send(&p.b, 1).await;
-    assert!(sent.success, "{:?}", sent.error_message);
-    let paid_again = admitted_position(&p.a);
-    let started = std::time::Instant::now();
-    let asked = accept(&p.b).await;
-    let warm_ms = started.elapsed().as_millis();
-    let warm_reads: usize = asked.values().sum();
-    assert_eq!(p.b.era_balance(), 2);
-    assert_eq!(
-        read_of(&asked, &p.a, paid_again + 1),
-        vec![paid_again],
-        "the next payment costs one position"
-    );
-
-    crate::sdk::economic_registers::asked_cells::take();
-    p.b.enter();
-    let started = std::time::Instant::now();
-    verify(p.a.genesis, p.a.device_id, paid_again)
-        .await
-        .expect("an accepted position verifies again");
-    let again_ms = started.elapsed().as_millis();
-    let again = crate::sdk::economic_registers::asked_cells::take();
-    let again_reads: usize = again.values().sum();
-    assert_eq!(
-        read_of(&again, &p.a, paid_again + 1),
-        vec![paid_again],
-        "a second look at an accepted position costs one position"
-    );
-    println!(
-        "[history] unseen={unseen} cold: positions={} reads={cold_reads} ms={cold_ms} | warm: \
-         positions=1 reads={warm_reads} ms={warm_ms} | repeated: positions=1 reads={again_reads} \
-         ms={again_ms}",
-        cold.len()
+    assert!(
+        crate::sdk::economic_registers::asked_cells::take().is_empty(),
+        "neither claim's cell was read"
     );
 }
