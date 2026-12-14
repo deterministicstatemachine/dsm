@@ -6,7 +6,8 @@
 //! the reserve step's refusals through the node (a parent owing, a generation that is not the parent's next, another
 //! set, another parent root, siblings not under the parent's history, a register carry as the parent); each claim at
 //! g discharged against RC_g and refused against a carry of another generation, recipient or position; the kind's
-//! cross refusals; the endpoint's outcomes from the head's cells.
+//! cross refusals; the endpoint's outcomes from the head's cells. Two tests that prove nothing: why `reserve::extend`
+//! refuses a release before proving, and the cells a wallet reads for a carry (none at generation 0).
 
 use aggregation::endpoint::{self, ReserveCell, ReserveHead, ReserveHeadRefused};
 use aggregation::reserve::{self, Proven};
@@ -245,7 +246,7 @@ fn the_reserve_lineage_carry_proves_cores_lineage() {
     // ---- The endpoint of the reserve's head ----
     let fin = |c: &rv::Carry| ReserveCell::Final { child_root: c.root, release_addr: c.step };
     let held = |c: &rv::Carry| ReserveCell::LeaderHeld { child_root: c.root, release_addr: c.step };
-    let to_read = endpoint::reserve_cells_to_read(&c2);
+    let to_read = endpoint::reserve_cells_to_read(&c2).expect("a carry at generation 2 has a parent cell");
     assert_eq!(to_read.parent, (1, c1.step));
     assert_eq!(to_read.head, (2, c2.step));
     assert_eq!(rv::root_at(&set, to_read.parent.0, &to_read.parent.1), Some(c1.root), "the parent cell is R_1's");
@@ -277,4 +278,52 @@ fn the_reserve_lineage_carry_proves_cores_lineage() {
     let mut h3a = h.clone();
     h3a.append(&c3a.entry());
     assert_eq!(from(&c3a, &rc3c, Some(&h3a.witness(3))), Err(ReserveHeadRefused::NotTheKeptHead));
+}
+
+/// `reserve::extend` says why a release has no carry before anything is proven: a flipped byte in the release's
+/// signature or the entry's is a bad signature, the release at generation 800,000,000 is not the leaf's layout, and
+/// bytes Core does not decode are not a release.
+#[test]
+fn extend_says_why_a_release_has_no_carry() {
+    let f = fields();
+    let e = field(&f, "g1", "release");
+    let at_1 = Fixed::default().siblings(1);
+    for at in [efp::RELEASE_SIG_AT + 100, efp::RELEASE_ENTRY_SIG_AT + 100] {
+        let mut x = e.to_vec();
+        x[at] ^= 1;
+        assert!(matches!(reserve::extend::<StableProver>(None, &x, &at_1), Err(reserve::ReserveError::SignatureInvalid)), "byte {at} flipped");
+    }
+    assert!(matches!(
+        reserve::extend::<StableProver>(None, field(&f, "at_800m", "release"), &at_1),
+        Err(reserve::ReserveError::NotTheLayout)
+    ));
+    assert!(matches!(reserve::extend::<StableProver>(None, &e[..1000], &at_1), Err(reserve::ReserveError::NotARelease)));
+}
+
+/// The cells a wallet reads for a carry at generation g: R_{g-1}'s and R_g's; at generation 0 (R_0 itself, never a
+/// carry) none, rather than a parent at generation 2^64 − 1.
+#[test]
+fn the_cells_to_read_start_at_generation_one() {
+    let c = rv::Carry {
+        generation: 1,
+        storage_set_id: [1; 32],
+        root: [2; 32],
+        digest: [3; 32],
+        step: [4; 32],
+        step_prev: [5; 32],
+        recipient_genesis: [6; 32],
+        recipient_device: [7; 32],
+        operation_digest: [8; 32],
+        position: 1,
+        key: [9; vault_step::spx::PK_BYTES],
+        authority: [10; 32],
+        parent: [0; 32],
+        owed: [0; 32],
+        history: [11; 32],
+    };
+    let at_1 = endpoint::reserve_cells_to_read(&c).expect("generation 1 has R_0's cell to read");
+    assert_eq!((at_1.parent, at_1.head), ((0, [5; 32]), (1, [4; 32])));
+    assert_eq!(endpoint::reserve_cells_to_read(&rv::Carry { generation: 0, ..c }), None);
+    let last = endpoint::reserve_cells_to_read(&rv::Carry { generation: u64::MAX, ..c }).expect("a parent cell");
+    assert_eq!(last.parent.0, u64::MAX - 1);
 }

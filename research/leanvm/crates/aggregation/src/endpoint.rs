@@ -124,9 +124,11 @@ pub struct ReserveCellsToRead {
     pub head: (u64, [u8; 32]),
 }
 
-/// What the wallet reads for a carry.
-pub fn reserve_cells_to_read(c: &vault_step::reserve::Carry) -> ReserveCellsToRead {
-    ReserveCellsToRead { parent: (c.generation - 1, c.step_prev), head: (c.generation, c.step) }
+/// What the wallet reads for a carry; None at generation 0, which is R_0 itself and never a carry (no proven carry
+/// has it, and `accept_reserve_head` refuses it), so it has no parent cell to read.
+pub fn reserve_cells_to_read(c: &vault_step::reserve::Carry) -> Option<ReserveCellsToRead> {
+    let parent = c.generation.checked_sub(1)?;
+    Some(ReserveCellsToRead { parent: (parent, c.step_prev), head: (c.generation, c.step) })
 }
 
 /// Why an endpoint refuses a reserve carry as a head.

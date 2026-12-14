@@ -2152,6 +2152,14 @@ fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfe
         economic(std::slice::from_ref(&k1), EconomicStep { step: EconomicStepKind::Debit(debit.clone()), position_prev: 1, root_prev: a.root_prev }),
     );
     assert_eq!(step2.0.economic.expect("step 2").parent, k1.1.commitment_economic(&k1.0), "the step names K_1");
+    // The reserve-lineage carry of this claim's own release (mark 8, position 1, owing nothing) is no register carry:
+    // the step's parent arm takes mark 3 alone.
+    assert_eq!(
+        economic(std::slice::from_ref(&rc1), EconomicStep { step: EconomicStepKind::Debit(debit.clone()), position_prev: 1, root_prev: a.root_prev })
+            .err(),
+        Some(AggregateError::ProvingFailed),
+        "RC_1 as the parent of the transfer at position 2"
+    );
 
     // Predecessor binding: a step names its predecessor by the pre-root its witness carries and the position it
     // extends, as Core's advance_validated does (lineage.rs 1074-1085); the claim names neither. Core's step at 3,
@@ -2315,6 +2323,12 @@ fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfe
     assert_eq!(accept_head(&step2_kept.0, &step2_kept.1, &reads("q2")).err(), Some(HeadRefused::NotACarry), "a step proof");
     assert_eq!(accept_head(&run2.0, &run2.1, &reads("q2")).err(), Some(HeadRefused::NotACarry), "a run of successor segments");
     assert!(matches!(accept_head(&k2.0, &k1.1, &reads("q2")).err(), Some(HeadRefused::ProofInvalid)), "another proof than the head's");
+    assert_eq!(accept_head(&rc1.0, &rc1.1, &reads("q1")).err(), Some(HeadRefused::NotACarry), "a reserve-lineage carry");
+    assert_eq!(
+        crate::endpoint::accept_head_from(&s1, &rc1.0, &rc1.1, &reads("q1"), None).err(),
+        Some(HeadRefused::NotACarry),
+        "a reserve-lineage carry, from the kept K_1"
+    );
     let head = |s: &EconomicStatement| vault_step::econ_final::Head {
         storage_set_id: s.network,
         genesis: s.genesis,

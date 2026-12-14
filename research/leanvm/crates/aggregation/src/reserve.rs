@@ -76,6 +76,10 @@ pub enum ReserveError {
     /// The release is not in the release leaf's one layout (generation and position each one varint byte, the entry's
     /// evidence of the program's length).
     NotTheLayout,
+    /// The release is of another reserve than the network's era reserve, or Core's `release_entitled` refuses it.
+    NotEntitled(&'static str),
+    /// The release's signature, or its entry's, does not verify.
+    SignatureInvalid,
     /// The reference refuses the step: Core's `release_constructible` refuses the release against the carry's state.
     Refused(&'static str),
     /// A node did not prove.
@@ -120,9 +124,13 @@ fn facts_of() -> EconomicFacts {
 pub fn extend<P: Prover>(parent: Option<&Proven>, envelope: &[u8], siblings: &[D32]) -> Result<Extended, ReserveError> {
     use vault_step::econ;
     use vault_step::econ_final_program as efp;
-    if envelope.len() != efp::RELEASE_BYTES || efp::release_fact_of(envelope).is_none() {
-        return Err(if econ::release(envelope).is_ok() { ReserveError::NotTheLayout } else { ReserveError::NotARelease });
-    }
+    efp::release_fact(envelope).map_err(|e| match e {
+        efp::ReleaseRefused::NotARelease => ReserveError::NotARelease,
+        efp::ReleaseRefused::NotTheEra => ReserveError::NotEntitled("the release is of another reserve than the era's"),
+        efp::ReleaseRefused::NotEntitled(why) => ReserveError::NotEntitled(why),
+        efp::ReleaseRefused::NotTheLayout => ReserveError::NotTheLayout,
+        efp::ReleaseRefused::SignatureInvalid => ReserveError::SignatureInvalid,
+    })?;
     let read = rv::release_read(envelope).ok_or(ReserveError::NotARelease)?;
     let (r, parts) = econ::release(envelope).map_err(|_| ReserveError::NotARelease)?;
     let (entry_authority, _) =
