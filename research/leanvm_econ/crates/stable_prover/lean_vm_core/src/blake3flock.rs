@@ -12,9 +12,7 @@
 //! its first half of the instances, then the next instances up to the second piece's size, each slot-major over its
 //! own instances. The instances past the second piece are padding and are not committed.
 
-use flock::hash::{
-    Blake2sSetup, Compression, SliceClaim, generate_witness_packed, generate_witness_with_ab_packed,
-};
+use flock::hash::{Blake2sSetup, Compression, SliceClaim, StreamedWitness};
 use pcs::RingSwitchOpen;
 use primitives::field::{F64, F128};
 use primitives::multilinear::eq_table_serial;
@@ -89,9 +87,9 @@ pub(crate) fn output(c: &Compression) -> [F128; 2] {
 /// What Flock's reduction of the run needs: the instance count and the compressions its witness is built from.
 pub(crate) struct Reduction {
     n_blocks: usize,
-    /// The compressions, from which [`Reduction::prove`] rebuilds Flock's witness when its turn comes: the witness
-    /// (four times `q_flock`'s size) is not held through the commitment, the bus and the table sumcheck, whose peak it
-    /// would raise. The rebuild is the same function of the same compressions, so the proof is the same.
+    /// The compressions, from which [`Reduction::prove`] builds Flock's witness where each pass reads it, a run of
+    /// instances at a time ([`StreamedWitness`]): the witness (four times `q_flock`'s size) is never held. The runs
+    /// are the same function of the same compressions, so the proof is the same.
     blocks: Vec<Compression>,
     /// Research build ([`crate::cpu::prove_padding_wires`]): the instances whose constant wire is left zero.
     unpinned: std::ops::Range<usize>,
@@ -102,6 +100,15 @@ fn unpin(words: &mut [u64]) {
     words[flock::hash::Z_CONST_POS / 64] &= !(1 << (flock::hash::Z_CONST_POS % 64));
 }
 
+/// Research build: the witness's edit that [`unpin`]s the instances of `unpinned`, none if it is empty.
+fn unpin_edit(unpinned: &std::ops::Range<usize>) -> Option<impl Fn(usize, &mut [u64]) + Sync + '_> {
+    (!unpinned.is_empty()).then_some(move |instance: usize, words: &mut [u64]| {
+        if unpinned.contains(&instance) {
+            unpin(words);
+        }
+    })
+}
+
 impl Reduction {
     /// Run Flock's zerocheck and lincheck, and return its 64 slices' claim as a ring-switched claim on `q_flock`: a
     /// term for each of its two pieces, `(offset in the stack, log2 of its instances)`. The claim's point is over the
@@ -109,13 +116,9 @@ impl Reduction {
     /// instance's low coordinates then the slot's, and the instance's high coordinates weigh the piece: their eq
     /// against where the piece starts, the first at instance 0 and the second right after it.
     pub(crate) fn prove(&self, ps: &mut ProverState, pieces: [(usize, usize); 2]) -> [RingSwitchOpen; 2] {
-        let (mut z_packed, mut a_packed, mut b_packed) = tracing::info_span!("Rebuild witness")
-            .in_scope(|| generate_witness_with_ab_packed(&self.blocks, self.n_blocks.trailing_zeros() as usize));
-        let slots = 1 << QFLOCK_SLOT_BITS;
-        for table in [&mut z_packed, &mut a_packed, &mut b_packed] {
-            self.unpinned.clone().for_each(|instance| unpin(&mut table[instance * slots..][..slots]));
-        }
-        let claim: SliceClaim = Blake2sSetup::new(self.n_blocks).prove_reduction_owned(z_packed, a_packed, b_packed, ps);
+        let edit = unpin_edit(&self.unpinned);
+        let witness = StreamedWitness::new(&self.blocks, self.n_blocks.trailing_zeros() as usize, edit.as_ref().map(|e| e as _));
+        let claim: SliceClaim = Blake2sSetup::new(self.n_blocks).prove_reduction_streamed(&witness, ps);
         let (slot, instance) = claim.suffix_point.split_at(QFLOCK_SLOT_BITS);
         let starts = [0, 1usize << pieces[0].1];
         std::array::from_fn(|p| {
@@ -129,6 +132,9 @@ impl Reduction {
         })
     }
 }
+
+/// `log_2` of the instances [`place`] builds `z` for at a time.
+const PLACE_RUN_LOG: usize = 12;
 
 /// Build Flock's witness of `blocks`, its instances past them zero, and write `q_flock`'s two pieces, each slot-major
 /// over its own instances: the first half of the `2^tau` instances, then the instances after it that the second
@@ -147,21 +153,48 @@ pub(crate) fn place(
     if crate::cpu::padding_compressions() {
         blocks.resize(held, flock::hash::pinned_compression([0; 16]));
     }
-    let mut z_packed = generate_witness_packed(&blocks, n.trailing_zeros() as usize);
     let slots = 1 << QFLOCK_SLOT_BITS;
-    assert_eq!(z_packed.len(), slots * n);
     let unpinned = if crate::cpu::padding_unpinned() { run..blocks.len() } else { 0..0 };
-    unpinned.clone().for_each(|instance| unpin(&mut z_packed[instance * slots..][..slots]));
-    // No walk across `z_packed` for the instances past the blocks: they are zero.
-    let live = blocks.len();
-    let word = |instance: usize, slot: usize| F64(if instance < live { z_packed[instance * slots + slot] } else { 0 });
+    let edit = unpin_edit(&unpinned);
+    let witness = StreamedWitness::new(&blocks, n.trailing_zeros() as usize, edit.as_ref().map(|e| e as _));
+    // The packed `z` a run of instances at a time, each run's words written where `q_flock` and the limbs hold them;
+    // the instances past the blocks are zero, and need no run. A run is 8 MiB of `z`: the pool that builds it is not
+    // the one that writes it out, and few runs keep the two from taking turns often.
+    let (live, run_log) = (blocks.len(), PLACE_RUN_LOG.min(n.trailing_zeros() as usize));
+    let mut limbs = limbs;
+    for (_, limb) in &limbs {
+        assert_eq!(limb.len(), n, "a value limb spans the table");
+    }
+    let mut z = vec![0u64; slots << run_log];
+    for first in (0..live).step_by(1 << run_log) {
+        witness.fill(first, run_log, &mut z, None);
+        let word = |instance: usize, slot: usize| F64(z[(instance - first) * slots + slot]);
+        let run = first..first + (1 << run_log);
+        for (start, piece) in [0, half].into_iter().zip(pieces.iter_mut()) {
+            // The run's instances in the piece, slot by slot: a run of each slot's words.
+            let instances = piece.len() >> QFLOCK_SLOT_BITS;
+            let (lo, hi) = (run.start.max(start), run.end.min(start + instances));
+            if lo < hi {
+                parallel::chunks_mut(piece, instances, |slot, words| {
+                    words[lo - start..hi - start].iter_mut().zip(lo..hi).for_each(|(w, i)| *w = word(i, slot));
+                });
+            }
+        }
+        parallel::chunks_mut(&mut limbs, 1, |_, limb| {
+            let (slot, limb) = &mut limb[0];
+            limb[run.clone()].iter_mut().zip(run.clone()).for_each(|(w, i)| *w = word(i, *slot));
+        });
+    }
+    drop(witness);
+    drop(edit);
+    let live_run_end = live.next_multiple_of(1 << run_log).min(n);
     for (start, piece) in [0, half].into_iter().zip(pieces.iter_mut()) {
         let instances = piece.len() >> QFLOCK_SLOT_BITS;
-        parallel::fill(piece, |i| word(start + i % instances, i / instances));
+        let lo = live_run_end.clamp(start, start + instances);
+        parallel::chunks_mut(piece, instances, |_, words| words[lo - start..].fill(F64::ZERO));
     }
-    for (slot, limb) in limbs {
-        assert_eq!(limb.len(), n, "a value limb spans the table");
-        parallel::fill(limb, |instance| word(instance, slot));
+    for (_, limb) in &mut limbs {
+        limb[live_run_end..].fill(F64::ZERO);
     }
     Reduction { n_blocks: n, blocks, unpinned }
 }

@@ -328,3 +328,68 @@ where
 
     (z, a, b, z_lincheck)
 }
+
+/// [`drive_witness_packed`] into buffers its caller holds, every word written: `z` and, with `ab`, `A·z` and `B·z`,
+/// for `2^n_blocks_log` instances, the first `initial_states.len()` of them blocks and the rest zero. A prover that
+/// reads the witness a run of blocks at a time builds each run into the same buffers, never the whole witness.
+pub(crate) fn drive_witness_packed_into<S: Sync, F>(
+    initial_states: &[S],
+    n_blocks_log: usize,
+    k_log: usize,
+    z: &mut [u64],
+    ab: Option<(&mut [u64], &mut [u64])>,
+    per_block: F,
+) where
+    F: Fn(&S, &mut [u64], &mut [u64], &mut [u64]) + Sync,
+{
+    let u64_per_block = (1usize << k_log) / 64;
+    let n_total = 1usize << n_blocks_log;
+    let n_blocks = initial_states.len();
+    assert!(n_blocks <= n_total, "{n_blocks} blocks > 2^{n_blocks_log} = {n_total} slots");
+    assert_eq!(z.len(), n_total * u64_per_block, "z holds every instance");
+    let group_blocks = n_total.min(8);
+    let (group_words, scratch_words) = (group_blocks * u64_per_block, 8 * u64_per_block);
+    let with_ab = ab.is_some();
+    let (a, b): (&mut [u64], &mut [u64]) = ab.unwrap_or((&mut [], &mut []));
+    assert!(!with_ab || (a.len() == z.len() && b.len() == z.len()), "A·z and B·z hold every instance");
+    let z_chunks = parallel::Chunks::new(z, group_words);
+    let a_chunks = parallel::Chunks::new(a, group_words);
+    let b_chunks = parallel::Chunks::new(b, group_words);
+    // As [`drive_witness_packed`]'s groups: built in the worker's scratch, then streamed out; a group past the
+    // blocks is zero.
+    parallel::map_reduce_with_state(
+        n_total / group_blocks,
+        || vec![0u64; 3 * scratch_words],
+        || (),
+        |scratch, (), g| {
+            // SAFETY: each group `g` takes chunk `g` of each table exactly once, and the tables stay borrowed for
+            // the whole dispatch.
+            let (zc, ac, bc) = unsafe { (z_chunks.get(g), with_ab.then(|| a_chunks.get(g)), with_ab.then(|| b_chunks.get(g))) };
+            if group_blocks * g >= n_blocks {
+                for out in [Some(zc), ac, bc].into_iter().flatten() {
+                    out.fill(0);
+                }
+                return;
+            }
+            scratch.fill(0);
+            let (z_grp, rest) = scratch.split_at_mut(scratch_words);
+            let (a_grp, b_grp) = rest.split_at_mut(scratch_words);
+            for k_in in 0..group_blocks.min(n_blocks - group_blocks * g) {
+                let range = k_in * u64_per_block..(k_in + 1) * u64_per_block;
+                per_block(
+                    &initial_states[group_blocks * g + k_in],
+                    &mut z_grp[range.clone()],
+                    &mut a_grp[range.clone()],
+                    &mut b_grp[range],
+                );
+            }
+            let stream = Stream::new();
+            stream.copy(zc, &z_grp[..group_words]);
+            if let (Some(ac), Some(bc)) = (ac, bc) {
+                stream.copy(ac, &a_grp[..group_words]);
+                stream.copy(bc, &b_grp[..group_words]);
+            }
+        },
+        |(), ()| (),
+    );
+}

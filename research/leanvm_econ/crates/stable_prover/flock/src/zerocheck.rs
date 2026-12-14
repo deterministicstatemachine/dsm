@@ -31,7 +31,7 @@ pub mod univariate_skip_optimized;
 use crate::compat::multilinear::lagrange_weights_naive;
 use bit_fold::BitFold;
 use multilinear::{
-    PackedWitness, bit_round_materialize, bit_round_pair, fold_and_compute_round_pair_into,
+    PackedWitness, RoundPair, bit_round_materialize, bit_round_pair, fold_and_compute_round_pair_into,
     fold_and_compute_round_single_into, fold_in_place_pair, fold_in_place_single, interpolate_at_z_combined,
     round_pair_naive, round_single_naive,
 };
@@ -149,7 +149,8 @@ struct RepeatedTail<'a> {
 }
 
 impl<'a> RepeatedTail<'a> {
-    fn of(a: &'a [u8], b: &'a [u8], c: &'a [u8], m: usize, padding: &PaddingSpec, r_rest: &[F128]) -> Option<Self> {
+    /// The run, `last` being the witness's last block.
+    fn of(last: PackedWitness<'a>, m: usize, padding: &PaddingSpec, r_rest: &[F128]) -> Option<Self> {
         let n_blocks = 1usize << (m - padding.k_log);
         if padding.live_blocks >= n_blocks {
             return None;
@@ -161,19 +162,87 @@ impl<'a> RepeatedTail<'a> {
             "blocks too small to sum the run from one"
         );
         let within = padding.k_log - K_SKIP;
-        let at = a.len() - (1usize << padding.k_log) / 8;
+        assert!(
+            [last.a, last.b, last.c].iter().all(|bits| bits.len() == (1usize << padding.k_log) / 8),
+            "the last block's bits"
+        );
         let weight = univariate_skip::build_eq(&r_rest[within..])[padding.live_blocks..]
             .iter()
             .fold(F128::ZERO, |sum, e| sum + *e);
         Some(Self {
-            bits: PackedWitness {
-                a: &a[at..],
-                b: &b[at..],
-                c: &c[at..],
-            },
+            bits: last,
             weight,
             one: PaddingSpec::blocks(padding.k_log, padding.useful_bits_per_block),
             within,
+        })
+    }
+}
+
+/// Where [`prove_bit_rounds_in_runs`] reads the packed bits: the witness's blocks in runs of `2^run_log`, in order.
+///
+/// Every round it sends sums `eq(r_block, block)` times a block's own sum over the blocks, as [`RepeatedTail`] says,
+/// so a run is a zerocheck witness of its own under the eq challenges of the variables inside it, and its sums,
+/// weighted by the eq of the variables above it at the run's index, add up to the witness's: the same sums, from
+/// bits a run at a time.
+pub(crate) trait BitRuns {
+    /// `log_2` of the blocks in a run.
+    fn run_log(&self) -> usize;
+    /// Hands `read` the packed `a`, `b`, `c` bits of run `i`.
+    fn read(&mut self, i: usize, read: &mut dyn FnMut(PackedWitness<'_>));
+}
+
+/// The packed bits held whole: one run.
+struct Held<'a> {
+    bits: PackedWitness<'a>,
+    run_log: usize,
+}
+
+impl BitRuns for Held<'_> {
+    fn run_log(&self) -> usize {
+        self.run_log
+    }
+
+    fn read(&mut self, i: usize, read: &mut dyn FnMut(PackedWitness<'_>)) {
+        assert_eq!(i, 0, "held bits are one run");
+        read(self.bits);
+    }
+}
+
+/// The runs a pass reads: the witness's blocks in runs of `2^run_log`, those holding a live block.
+struct Runs {
+    run_log: usize,
+    /// `eq(r, run)` over the eq challenges of the block variables above a run, run by run.
+    weights: Vec<F128>,
+    live_blocks: usize,
+}
+
+impl Runs {
+    /// The runs of a witness of `2^m` bits with blocks as `padding` says, under `r_rest`.
+    fn new(run_log: usize, m: usize, padding: &PaddingSpec, r_rest: &[F128]) -> Self {
+        let within = padding.k_log - K_SKIP;
+        assert!(run_log <= m - padding.k_log, "a run is blocks of the witness");
+        Self {
+            run_log,
+            weights: univariate_skip::build_eq(&r_rest[within + run_log..]),
+            live_blocks: padding.live_blocks,
+        }
+    }
+
+    /// The eq challenges of the variables inside a run, of `r_rest` from `from`.
+    fn inside<'r>(&self, r_rest: &'r [F128], from: usize, padding: &PaddingSpec) -> &'r [F128] {
+        &r_rest[from..padding.k_log - K_SKIP + self.run_log]
+    }
+
+    /// The runs holding a live block, with their weights and their own padding: the live blocks of the run.
+    fn live<'p>(&'p self, padding: &'p PaddingSpec) -> impl Iterator<Item = (usize, F128, PaddingSpec)> + 'p {
+        self.weights.iter().enumerate().map_while(move |(i, &weight)| {
+            let first = i << self.run_log;
+            let live = match self.live_blocks {
+                usize::MAX => usize::MAX,
+                live if live > first => (live - first).min(1 << self.run_log),
+                _ => return None,
+            };
+            Some((i, weight, padding.with_live_blocks(live)))
         })
     }
 }
@@ -213,17 +282,40 @@ pub(crate) fn prove_bit_rounds(
     padding: &PaddingSpec,
     ps: &mut ProverState,
 ) -> BitStage {
+    let expected_bytes = (1usize << m) / 8;
+    assert_eq!(a_packed.len(), expected_bytes);
+    assert_eq!(b_packed.len(), expected_bytes);
+    assert_eq!(c_packed.len(), expected_bytes);
+    let bits = PackedWitness {
+        a: a_packed,
+        b: b_packed,
+        c: c_packed,
+    };
+    let at = expected_bytes - (1usize << padding.k_log.min(m)) / 8;
+    let last = PackedWitness {
+        a: &a_packed[at..],
+        b: &b_packed[at..],
+        c: &c_packed[at..],
+    };
+    prove_bit_rounds_in_runs(&mut Held { bits, run_log: m - padding.k_log }, last, m, padding, ps)
+}
+
+/// [`prove_bit_rounds`] on bits read a run of blocks at a time ([`BitRuns`]), `last` the witness's last block.
+pub(crate) fn prove_bit_rounds_in_runs(
+    runs: &mut dyn BitRuns,
+    last: PackedWitness<'_>,
+    m: usize,
+    padding: &PaddingSpec,
+    ps: &mut ProverState,
+) -> BitStage {
     let k_skip = K_SKIP;
     assert!(
         m >= k_skip + N_INNER,
         "prove requires m >= k_skip + N_INNER (= {})",
         k_skip + N_INNER
     );
-    let expected_bytes = (1usize << m) / 8;
-    assert_eq!(a_packed.len(), expected_bytes);
-    assert_eq!(b_packed.len(), expected_bytes);
-    assert_eq!(c_packed.len(), expected_bytes);
     let n_mlv = m - k_skip;
+    let run_log = runs.run_log();
 
     // ---- Construct the equality tail (with fixed constants in the inner 7 dims) ----
     //
@@ -240,6 +332,8 @@ pub(crate) fn prove_bit_rounds(
         }
         ps.sample_vec(n)
     });
+    let pass = Runs::new(run_log, m, padding, &r_rest);
+    let run_m = padding.k_log + run_log;
 
     // ---- Round 1: URM (extract_c, parallel) ----
     //
@@ -252,10 +346,26 @@ pub(crate) fn prove_bit_rounds(
     let ntt_s = AdditiveNttGf8::new(k_skip, F8::ZERO);
     let ntt_l = AdditiveNttGf8::new(k_skip, F8(1u8 << k_skip));
     let inv_table = InvNttTableByteSingleGf8::new(&ntt_s, &ntt_l);
-    let (mut round1_ab_opt, mut round1_c_opt) = round1_shift_reduce_extract_c_packed_padded(
-        a_packed, b_packed, c_packed, m, k_skip, &r_rest, &inv_table, padding,
-    );
-    let tail = RepeatedTail::of(a_packed, b_packed, c_packed, m, padding, &r_rest);
+    let ell = 1usize << k_skip;
+    let (mut round1_ab_opt, mut round1_c_opt) = (vec![F128::ZERO; ell], vec![F128::ZERO; ell]);
+    for (i, weight, run_padding) in pass.live(padding) {
+        runs.read(i, &mut |bits| {
+            let (ab, c) = round1_shift_reduce_extract_c_packed_padded(
+                bits.a,
+                bits.b,
+                bits.c,
+                run_m,
+                k_skip,
+                pass.inside(&r_rest, 0, padding),
+                &inv_table,
+                &run_padding,
+            );
+            for (sum, run) in round1_ab_opt.iter_mut().zip(&ab).chain(round1_c_opt.iter_mut().zip(&c)) {
+                *sum += weight * *run;
+            }
+        });
+    }
+    let tail = RepeatedTail::of(last, m, padding, &r_rest);
     if let Some(tail) = &tail {
         let (ab, c) = round1_shift_reduce_extract_c_packed_padded(
             tail.bits.a,
@@ -301,11 +411,6 @@ pub(crate) fn prove_bit_rounds(
     // The kernels take the eq challenges of the variables they do not bind.
     // They return the bare `(G(1), G(inf))` that goes on the wire.
     let span = tracing::info_span!("Bit rounds").entered();
-    let bits = PackedWitness {
-        a: a_packed,
-        b: b_packed,
-        c: c_packed,
-    };
     let lagrange = lagrange_weights_naive(k_skip, z);
     // The running claim, mirrored from the verifier (same round-1 values, same z).
     // `(1 + r) G(0) + r G(1) = claim` lets the wire drop `G(0)`, so the prover needs it too.
@@ -313,7 +418,12 @@ pub(crate) fn prove_bit_rounds(
     let mut mlv_chis: Vec<F128> = Vec::with_capacity(n_mlv);
     for t in (0..(n_mlv - 1) & !1).step_by(2).take(PAIR_PASSES) {
         let fold = BitFold::at_level(&lagrange, &mlv_chis);
-        let mut pair = bit_round_pair(bits, &fold, &r_rest[t + 1..], padding);
+        let mut pair = RoundPair::ZERO;
+        for (i, weight, run_padding) in pass.live(padding) {
+            runs.read(i, &mut |bits| {
+                pair.add_scaled(&bit_round_pair(bits, &fold, pass.inside(&r_rest, t + 1, padding), &run_padding), weight);
+            });
+        }
         if let Some(tail) = &tail {
             pair.add_scaled(&bit_round_pair(tail.bits, &fold, &r_rest[t + 1..tail.within], &tail.one), tail.weight);
         }
@@ -324,14 +434,40 @@ pub(crate) fn prove_bit_rounds(
     }
     let materialize_level = mlv_chis.len();
     let fold = BitFold::at_level(&lagrange, &mlv_chis);
-    let ((mut g1, mut g_inf), mut tables) = bit_round_materialize(bits, &fold, &r_rest[materialize_level + 1..], padding);
+    // The tables are the runs' end to end: a run's positions are the witness's from the run's first.
+    let (mut g1, mut g_inf) = (F128::ZERO, F128::ZERO);
+    let mut tables: [Vec<F128>; 3] = Default::default();
+    let n_runs = pass.weights.len();
+    for (i, weight, run_padding) in pass.live(padding) {
+        runs.read(i, &mut |bits| {
+            let ((run_g1, run_g_inf), run_tables) =
+                bit_round_materialize(bits, &fold, pass.inside(&r_rest, materialize_level + 1, padding), &run_padding);
+            g1 += weight * run_g1;
+            g_inf += weight * run_g_inf;
+            if n_runs == 1 {
+                tables = run_tables;
+                return;
+            }
+            for (table, run) in tables.iter_mut().zip(run_tables) {
+                if table.is_empty() {
+                    *table = vec![F128::ZERO; run.len() * n_runs];
+                }
+                table[i * run.len()..][..run.len()].copy_from_slice(&run);
+            }
+        });
+    }
     if let Some(tail) = &tail {
         let ((block_g1, block_g_inf), block) =
             bit_round_materialize(tail.bits, &fold, &r_rest[materialize_level + 1..tail.within], &tail.one);
         g1 += tail.weight * block_g1;
         g_inf += tail.weight * block_g_inf;
-        // The kernel stored zeros for the run: every block of it folds to what its one block folds to.
         for (table, block) in tables.iter_mut().zip(&block) {
+            // A witness with no live block reads no run: its tables are the run's blocks alone.
+            if table.is_empty() {
+                *table = vec![F128::ZERO; block.len() << (m - padding.k_log)];
+            }
+            // The kernel stored zeros for the run, or no run read them: every block of it folds to what its one
+            // block folds to.
             for run in table[padding.live_blocks * block.len()..].chunks_exact_mut(block.len()) {
                 run.copy_from_slice(block);
             }

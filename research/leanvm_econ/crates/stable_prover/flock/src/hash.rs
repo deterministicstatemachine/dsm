@@ -907,6 +907,151 @@ pub fn generate_witness_packed(blocks: &[Compression], n_blocks_log: usize) -> V
     .0
 }
 
+/// `log_2` of the blocks of a run of [`StreamedWitness`]: 8 MiB of each table, few runs for the pool to take turns
+/// between and a peak under the commitment's.
+const RUN_LOG: usize = 12;
+
+/// An instance's packed words in one table, edited before anything reads them: see [`StreamedWitness::new`].
+pub type Edit<'a> = &'a (dyn Fn(usize, &mut [u64]) + Sync);
+
+/// The packed witness of `blocks`, `2^n_blocks_log` instances, the ones past the blocks zero, built where it is read,
+/// a run of [`RUN_LOG`] blocks at a time: the whole witness, `z`, `A·z` and `B·z` (three times the committed
+/// `q_flock`), is never held. A run is the same function of the same blocks as [`generate_witness_with_ab_packed`]'s
+/// words there, so whatever reads it reads the same bits.
+pub struct StreamedWitness<'a> {
+    blocks: &'a [Compression],
+    n_blocks_log: usize,
+    edit: Option<Edit<'a>>,
+}
+
+impl<'a> StreamedWitness<'a> {
+    /// `edit(instance, words)`, a research build's, edits each block's words in each table it builds.
+    pub fn new(blocks: &'a [Compression], n_blocks_log: usize, edit: Option<Edit<'a>>) -> Self {
+        assert!(blocks.len() <= 1 << n_blocks_log, "the instances hold the blocks");
+        Self {
+            blocks,
+            n_blocks_log,
+            edit,
+        }
+    }
+
+    /// `log_2` of the blocks of a run.
+    pub fn run_log(&self) -> usize {
+        RUN_LOG.min(self.n_blocks_log)
+    }
+
+    /// The `2^log` instances from `first`: `z` into `z` and, with `ab`, `A·z` and `B·z` into it, `K / 64` words an
+    /// instance.
+    pub fn fill(&self, first: usize, log: usize, z: &mut [u64], ab: Option<(&mut [u64], &mut [u64])>) {
+        let blocks = &self.blocks[first.min(self.blocks.len())..(first + (1 << log)).min(self.blocks.len())];
+        let mut ab = ab;
+        crate::witness::drive_witness_packed_into(
+            blocks,
+            log,
+            K_LOG,
+            z,
+            ab.as_mut().map(|(a, b)| (&mut **a, &mut **b)),
+            |&(ref h, ref m, t, f0, f1, ref xyw), z, a, b| build_block_witness_ab_packed_into(h, m, t, f0, f1, xyw, z, a, b),
+        );
+        if let Some(edit) = self.edit {
+            let words = K / 64;
+            for i in 0..blocks.len() {
+                edit(first + i, &mut z[i * words..][..words]);
+                if let Some((a, b)) = ab.as_mut() {
+                    edit(first + i, &mut a[i * words..][..words]);
+                    edit(first + i, &mut b[i * words..][..words]);
+                }
+            }
+        }
+    }
+
+    /// The last instance's `(z, A·z, B·z)`.
+    fn last(&self) -> [Vec<u64>; 3] {
+        let mut t: [Vec<u64>; 3] = std::array::from_fn(|_| vec![0u64; K / 64]);
+        let [z, a, b] = &mut t;
+        self.fill((1 << self.n_blocks_log) - 1, 0, z, Some((a, b)));
+        t
+    }
+
+    /// [`repeated_tail`] of the witness, its instances read backwards a run at a time from the last, as far as they
+    /// equal it.
+    fn repeated_tail(&self) -> usize {
+        let (words, n) = (K / 64, 1usize << self.n_blocks_log);
+        let [last, _, _] = self.last();
+        // The instances past the blocks are zero, and the last is one of them, or a block.
+        let mut first = if self.blocks.len() < n { self.blocks.len() } else { n - 1 };
+        let mut z = Vec::new();
+        'runs: while first > 0 {
+            // Instance `first - 1` and the ones before it in its run, or that one instance on its own first: the
+            // run of equal instances most often ends right there.
+            let log = if z.is_empty() { 0 } else { self.run_log() };
+            let start = (first - 1) >> log << log;
+            z.resize(words << log, 0);
+            self.fill(start, log, &mut z, None);
+            for i in (start..first).rev() {
+                if z[(i - start) * words..][..words] != *last {
+                    break 'runs;
+                }
+                first = i;
+            }
+        }
+        if first + 1 < n { first } else { usize::MAX }
+    }
+
+    /// `sum_i eq[i] z_i` over the instances, `z_i` the instance's `K` bits: the lincheck's fold of `z`, from each
+    /// run's stripe, its runs past the blocks being zero.
+    fn fold_z(&self, eq: &[F128]) -> Vec<F128> {
+        let (n_log, run_log) = (self.n_blocks_log, self.run_log());
+        let mut z = vec![0u64; (K / 64) << run_log];
+        if run_log == n_log || run_log < 3 {
+            // One run, the witness's stripe, as the held witness's lincheck folds it.
+            self.fill(0, n_log, &mut z, None);
+            let stripe = crate::witness::lincheck_stripe(&z, n_log, K_LOG);
+            return crate::lincheck::partial_fold_packed_z_best(&stripe, K_LOG + n_log.max(3), K_LOG, USEFUL_BITS, eq);
+        }
+        let mut sum = vec![F128::ZERO; K];
+        for start in (0..self.blocks.len()).step_by(1 << run_log) {
+            self.fill(start, run_log, &mut z, None);
+            let stripe = crate::witness::lincheck_stripe(&z, run_log, K_LOG);
+            let run = crate::lincheck::partial_fold_packed_z_best(
+                &stripe,
+                K_LOG + run_log,
+                K_LOG,
+                USEFUL_BITS,
+                &eq[start..start + (1 << run_log)],
+            );
+            sum.iter_mut().zip(run).for_each(|(s, r)| *s += r);
+        }
+        sum
+    }
+}
+
+/// [`StreamedWitness`]'s runs as the zerocheck reads them, built into buffers kept from one run to the next.
+struct WitnessRuns<'w, 'a> {
+    witness: &'w StreamedWitness<'a>,
+    tables: [Vec<u64>; 3],
+}
+
+impl crate::zerocheck::BitRuns for WitnessRuns<'_, '_> {
+    fn run_log(&self) -> usize {
+        self.witness.run_log()
+    }
+
+    fn read(&mut self, i: usize, read: &mut dyn FnMut(crate::zerocheck::multilinear::PackedWitness<'_>)) {
+        let log = self.run_log();
+        let [z, a, b] = &mut self.tables;
+        for t in [&mut *z, &mut *a, &mut *b] {
+            t.resize((K / 64) << log, 0);
+        }
+        self.witness.fill(i << log, log, z, Some((a, b)));
+        read(crate::zerocheck::multilinear::PackedWitness {
+            a: packed_bytes(a),
+            b: packed_bytes(b),
+            c: packed_bytes(z),
+        });
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Convenience API: Blake2sSetup
 // ---------------------------------------------------------------------------
@@ -1077,6 +1222,48 @@ impl Blake2sSetup {
             .in_scope(|| crate::witness::lincheck_stripe(&z_packed, self.n_blocks_log, K_LOG));
         drop(z_packed);
         self.prove_lincheck(stage, &stripe, ps)
+    }
+
+    /// [`Self::prove_reduction_owned`] on a witness built where it is read ([`StreamedWitness`]): the same
+    /// transcript and claim, the witness never held. Every pass of the zerocheck over the packed bits, and the
+    /// lincheck's fold of `z`, builds its runs again from the blocks.
+    pub fn prove_reduction_streamed(
+        &self,
+        witness: &StreamedWitness<'_>,
+        ps: &mut primitives::transcript::ProverState,
+    ) -> SliceClaim {
+        assert_eq!(witness.n_blocks_log, self.n_blocks_log, "the witness's instances");
+        let span = tracing::info_span!("Zerocheck").entered();
+        let padding = crate::zerocheck::PaddingSpec::blocks(K_LOG, USEFUL_BITS).with_live_blocks(witness.repeated_tail());
+        let [z, a, b] = witness.last();
+        let last = crate::zerocheck::multilinear::PackedWitness {
+            a: packed_bytes(&a),
+            b: packed_bytes(&b),
+            c: packed_bytes(&z),
+        };
+        let mut runs = WitnessRuns {
+            witness,
+            tables: Default::default(),
+        };
+        let bits = crate::zerocheck::prove_bit_rounds_in_runs(&mut runs, last, self.m(), &padding, ps);
+        drop(runs);
+        let zc_claim = crate::zerocheck::prove_table_rounds(bits, ps);
+        let stage = ZerocheckStage {
+            x_ab: x_ab_of(&zc_claim, K_LOG - K_SKIP),
+        };
+        drop(span);
+        let _span = tracing::info_span!("Lincheck").entered();
+        let lc_claim = crate::lincheck::prove_padded_folding_z(
+            self.m(),
+            K_LOG,
+            K_SKIP,
+            USEFUL_BITS,
+            &WalkLincheckCircuit,
+            &stage.x_ab,
+            &mut |eq| witness.fold_z(eq),
+            ps,
+        );
+        reduction_claim(&lc_claim, &stage.x_ab.x_outer)
     }
 
     /// **Flock reduction, first stage (prover): the zerocheck.** Reduces
