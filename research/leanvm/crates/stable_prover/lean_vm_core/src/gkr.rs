@@ -104,14 +104,25 @@ pub(crate) fn prove_products(
     );
     // Levels `0, 2, 4, …` of each tree, read as rows of four, up to the top, which has one node, or two when `μ` is
     // odd. A level's rows known to be the identity are the nodes two levels up made of identity leaves only.
+    //
+    // Level 2, the largest level held, a quarter of the leaves, is made from the leaves when its own layer comes, and
+    // level 4 is made from the leaves directly: held from here, level 2 would sit under every layer above it and
+    // beside the leaf layer's first fold, the bus's peak. Below the top, it is a placeholder until then.
+    let deferred = mu / 2 >= 2;
     let mut trees = leaves.into_iter().zip(ones);
     let mut levels: [Vec<(Source, Ones)>; N_BUS_TREES] = std::array::from_fn(|_| {
         let (leaves, ones) = trees.next().unwrap();
         let row_ones = |level: usize| coarsen(&ones, 4 << (2 * level));
         let mut levels = vec![(leaves, row_ones(0))];
         while levels.len() <= mu / 2 {
-            let (values, ones) = levels.last().unwrap();
-            let next = products(values, ones);
+            let next = match levels.len() {
+                1 if deferred => Vec::new(),
+                2 if deferred => products_twice(&levels[0].0, &row_ones(1)),
+                _ => {
+                    let (values, ones) = levels.last().unwrap();
+                    products(values, ones)
+                }
+            };
             levels.push((Source::Held(next), row_ones(levels.len())));
         }
         levels
@@ -146,7 +157,15 @@ pub(crate) fn prove_products(
         point = vec![u];
     }
     while !levels[0].is_empty() {
-        let layer = Layer::new(levels.each_mut().map(|levels| levels.pop().unwrap()));
+        let layer = Layer::new(levels.each_mut().map(|levels| {
+            let (mut rows, ones) = levels.pop().unwrap();
+            if deferred && levels.len() == 1 {
+                // Level 2's layer: its rows, the leaves' products, made now.
+                let (leaves, leaf_ones) = &levels[0];
+                rows = Source::Held(products(leaves, leaf_ones));
+            }
+            (rows, ones)
+        }));
         ps.grind(fiat_shamir::grinding_bits(N_BUS_TREES as u128 - 1));
         let lambda = ps.sample();
         let (chi, mut children) = layer.sumcheck(&point, lambda, ps);
@@ -200,6 +219,31 @@ fn products(values: &Source, ones: &[Range<usize>]) -> Vec<F128> {
     next
 }
 
+/// The level four above `values`: each value the product of sixteen, as [`products`] twice makes it, the values past
+/// the end and the rows of sixteen in `ones` the identity.
+fn products_twice(values: &Source, ones: &[Range<usize>]) -> Vec<F128> {
+    let n = values.len().div_ceil(16);
+    let eight = |k: usize| {
+        if known(ones, 8 * k, 8) {
+            return [F128::ONE; 8];
+        }
+        let v: [F128; 128] = values.run(128 * k);
+        let four = |q: usize| {
+            let child = |c: usize| lanes(|p| v[16 * p + 4 * q + c]);
+            (child(0) * child(1)) * (child(2) * child(3))
+        };
+        ((four(0) * four(1)) * (four(2) * four(3))).to_array()
+    };
+    let mut next = if n < 8 * crate::SERIAL_BELOW {
+        (0..n.div_ceil(8)).map(eight).collect::<Vec<_>>()
+    } else {
+        parallel::map_collect(n.div_ceil(8), eight)
+    }
+    .into_flattened();
+    next.truncate(n);
+    next
+}
+
 /// Eight lanes, lane `p` being `value(p)`.
 #[inline(always)]
 fn lanes(value: impl Fn(usize) -> F128) -> F128x8 {
@@ -229,8 +273,6 @@ struct Layer<'a> {
     rows: [Source<'a>; N_BUS_TREES],
     /// Each tree's rows known to be the identity.
     ones: [Ones; N_BUS_TREES],
-    /// Each tree's buffer the next fold writes, reused round after round.
-    spare: [Vec<F128>; N_BUS_TREES],
     /// The first round's challenge, which the rows are not yet folded by: the second round's fold applies both, so
     /// a layer is read three times and written once, at a quarter of its size, the second round's messages read
     /// through the pending fold.
@@ -246,7 +288,6 @@ impl<'a> Layer<'a> {
         Self {
             rows: [a.0, b.0, c.0],
             ones: [a.1, b.1, c.1],
-            spare: Default::default(),
             pending: None,
         }
     }
@@ -321,53 +362,49 @@ impl<'a> Layer<'a> {
         )
     }
 
-    /// Bind the lowest row variable to `r`, after the pending challenge if any, writing the folded rows over the
-    /// spare buffers, which then hold the rows they replace. With `next`, also the next round's messages, from the
-    /// folded rows while they are at hand.
+    /// Bind the lowest row variable to `r`, after the pending challenge if any: held rows folded in place
+    /// ([`fold_in_place`]), computed ones into a buffer of the folded size. With `next`, also the next round's
+    /// messages, from the folded rows while they are at hand.
     fn fold(&mut self, r: F128, next: Option<&SplitEq>) -> Messages {
         let folds = self.folds(Some(r));
         self.pending = None;
         let span = GROUP << folds.len();
-        for (rows, spare) in self.rows.iter().zip(&mut self.spare) {
-            let len = 4 * GROUP * rows.len().div_ceil(4 * span);
-            if spare.len() < len {
-                *spare = crate::filled(len, F128::ONE);
-            }
-            spare.truncate(len);
-        }
-        let chunk = crate::chunk(self.spare.iter().map(|spare| spare.len() / (4 * GROUP)).sum());
-        let (rows, ones) = (&self.rows, &self.ones);
-        let messages = parallel::map_reduce_chunks_mut(
-            self.spare.each_mut().map(|spare| spare.as_mut_slice()),
-            [4 * GROUP * chunk; N_BUS_TREES],
-            || [[F128::ZERO; 4]; N_BUS_TREES],
-            |messages, task, outs| {
-                for (t, out) in outs.into_iter().enumerate() {
-                    let mut acc = [Acc8::ZERO; 4];
-                    for (j, group) in out.as_chunks_mut().0.iter_mut().enumerate() {
-                        let k = task * chunk + j;
-                        if known(&ones[t], span * k, span) {
-                            *group = [F128::ONE; 4 * GROUP];
-                            continue;
-                        }
-                        fold_group(&rows[t], k, &folds, group);
-                        if let Some(eq) = next {
-                            add_message(group, eq.lanes(k), &mut acc);
-                        }
-                    }
-                    for (m, acc) in messages[t].iter_mut().zip(acc) {
-                        *m += acc.sum();
-                    }
+        let mut messages = [[F128::ZERO; 4]; N_BUS_TREES];
+        for ((rows, ones), messages) in self.rows.iter_mut().zip(&self.ones).zip(&mut messages) {
+            *messages = match rows {
+                Source::Held(values) => fold_in_place(values, ones, &folds, next),
+                Source::Computed { .. } => {
+                    let groups = rows.len().div_ceil(4 * span);
+                    let mut out = crate::filled(4 * GROUP * groups, F128::ONE);
+                    let chunk = crate::chunk(groups);
+                    let rows_in = &*rows;
+                    let m = parallel::map_reduce_chunks_mut(
+                        [out.as_mut_slice()],
+                        [4 * GROUP * chunk],
+                        || [F128::ZERO; 4],
+                        |messages, task, [out]| {
+                            let mut acc = [Acc8::ZERO; 4];
+                            for (j, group) in out.as_chunks_mut().0.iter_mut().enumerate() {
+                                let k = task * chunk + j;
+                                if known(ones, span * k, span) {
+                                    *group = [F128::ONE; 4 * GROUP];
+                                    continue;
+                                }
+                                fold_group(rows_in, k, &folds, group);
+                                if let Some(eq) = next {
+                                    add_message(group, eq.lanes(k), &mut acc);
+                                }
+                            }
+                            for (m, acc) in messages.iter_mut().zip(acc) {
+                                *m += acc.sum();
+                            }
+                        },
+                        add_message_sums,
+                    );
+                    *rows = Source::Held(out);
+                    m
                 }
-            },
-            add_messages,
-        );
-        // The folded rows are held from now on; held rows replaced become the next fold's spare.
-        for (rows, spare) in self.rows.iter_mut().zip(&mut self.spare) {
-            let folded = Source::Held(std::mem::take(spare));
-            if let Source::Held(old) = std::mem::replace(rows, folded) {
-                *spare = old;
-            }
+            };
         }
         for ones in &mut self.ones {
             *ones = coarsen(ones, 1 << folds.len());
@@ -376,18 +413,116 @@ impl<'a> Layer<'a> {
     }
 }
 
+fn add_message_sums(a: [F128; 4], b: [F128; 4]) -> [F128; 4] {
+    std::array::from_fn(|c| a[c] + b[c])
+}
+
+/// A held level's buffer, which tasks fold in place, each writing a group of it no other task reads or writes.
+struct Shared(*mut F128);
+
+// SAFETY: the tasks of one pass write disjoint groups, and read only rows no task of the pass writes.
+unsafe impl Send for Shared {}
+unsafe impl Sync for Shared {}
+
+impl Shared {
+    fn at(&self, i: usize) -> *mut F128 {
+        // SAFETY: the callers stay inside the buffer.
+        unsafe { self.0.add(i) }
+    }
+}
+
+/// [`fold_group`] over every group of held `values`, the folded rows written over the rows they are folded from, which
+/// the buffer then holds, at the folded length: no second buffer. Group `k`'s rows are `f = 2^folds.len()` times
+/// further in than the group it writes, so groups taken in order read only rows no group before them wrote, and the
+/// groups `[s, f s)`, once those below `s` are written, read only rows past every one of them and run together. The
+/// first groups run in order on one thread, the rest in such passes. With `next`, also the folded rows' message.
+fn fold_in_place(values: &mut Vec<F128>, ones: &[Range<usize>], folds: &[F128x8], next: Option<&SplitEq>) -> [F128; 4] {
+    let f = 1usize << folds.len();
+    let span = GROUP * f;
+    let groups = values.len().div_ceil(4 * span);
+    let out_len = 4 * GROUP * groups;
+    // The rows past the end are the identity either way.
+    if values.len() < out_len {
+        values.resize(out_len, F128::ONE);
+    }
+    let total = values.len();
+    let base = Shared(values.as_mut_ptr());
+    let group = |k: usize, acc: &mut [Acc8; 4]| {
+        let mut out = [F128::ONE; 4 * GROUP];
+        if !known(ones, span * k, span) {
+            let (start, end) = ((4 * span * k).min(total), (4 * span * (k + 1)).min(total));
+            // SAFETY: the rows group `k` reads, inside the buffer, which no task of this pass writes ([`Shared`]).
+            let rows = unsafe { std::slice::from_raw_parts(base.at(start), end - start) };
+            fold_group(rows, 0, folds, &mut out);
+            if let Some(eq) = next {
+                add_message(&out, eq.lanes(k), acc);
+            }
+        }
+        // SAFETY: group `k`, inside the buffer (`4 GROUP (k + 1) <= out_len`), which this task alone touches in this
+        // pass, its own rows read above.
+        unsafe { std::slice::from_raw_parts_mut(base.at(4 * GROUP * k), 4 * GROUP) }.copy_from_slice(&out);
+    };
+    // A small fold runs in order on one thread, as the pool would not pay; a large one's first groups, then passes.
+    let serial = if groups < crate::SERIAL_BELOW { groups } else { crate::SERIAL_BELOW / 4 };
+    let mut acc = [Acc8::ZERO; 4];
+    for k in 0..serial {
+        group(k, &mut acc);
+    }
+    let mut sums = acc.map(Acc8::sum);
+    let mut lo = serial;
+    while lo < groups {
+        let hi = (lo * f).min(groups);
+        let chunk = (hi - lo).div_ceil(4 * parallel::num_threads()).clamp(1, crate::chunk(groups));
+        let pass = parallel::map_reduce(
+            (hi - lo).div_ceil(chunk),
+            || [F128::ZERO; 4],
+            |task| {
+                let mut acc = [Acc8::ZERO; 4];
+                for k in lo + task * chunk..(lo + (task + 1) * chunk).min(hi) {
+                    group(k, &mut acc);
+                }
+                acc.map(Acc8::sum)
+            },
+            add_message_sums,
+        );
+        sums = add_message_sums(sums, pass);
+        lo = hi;
+    }
+    values.truncate(out_len);
+    sums
+}
+
+/// Runs of a level's rows, the identity past the end: a source's, or a held slice's.
+trait Rows {
+    fn read<const N: usize>(&self, start: usize) -> [F128; N];
+}
+
+impl Rows for Source<'_> {
+    #[inline(always)]
+    fn read<const N: usize>(&self, start: usize) -> [F128; N] {
+        self.run(start)
+    }
+}
+
+impl Rows for [F128] {
+    #[inline(always)]
+    fn read<const N: usize>(&self, start: usize) -> [F128; N] {
+        padded(self, start)
+    }
+}
+
 /// Group `k` of `rows` folded by each of `folds` in turn, written over `out`: the [`GROUP`] rows folded from the
 /// `GROUP << folds.len()` rows from `(GROUP << folds.len())·k`, the identity past the end of `rows`.
 #[inline(always)]
-fn fold_group(rows: &Source, k: usize, folds: &[F128x8], out: &mut [F128; 4 * GROUP]) {
+fn fold_group<R: Rows + ?Sized>(rows: &R, k: usize, folds: &[F128x8], out: &mut [F128; 4 * GROUP]) {
     match *folds {
-        [] => *out = rows.run(4 * GROUP * k),
+        [] => *out = rows.read(4 * GROUP * k),
         [r] => {
-            let rows: [F128; 8 * GROUP] = rows.run(8 * GROUP * k);
+            let rows: [F128; 8 * GROUP] = rows.read(8 * GROUP * k);
             fold_rows(&rows, r, out);
         }
         [r0, r1] => {
-            let rows: [F128; 16 * GROUP] = rows.run(16 * GROUP * k);
+            let rows: [F128; 16 * GROUP] = rows.read(16 * GROUP * k);
             let mut half = [F128::ONE; 8 * GROUP];
             fold_rows(&rows, r0, &mut half);
             fold_rows(&half, r1, out);
