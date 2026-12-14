@@ -93,6 +93,10 @@ fn run_queue(receive: mpsc::Receiver<Job>) {
     for job in receive {
         let position = job.position;
         let row = run(&job, &ready, &native_since);
+        // The job's freed heap goes back to the system now, not at the next proof.
+        if let Err(why) = super::memory::release_free() {
+            log::info!("[econ-proof] after position {position} the free pages were not released: {why}");
+        }
         native_since = meter::snapshot();
         let recorded = store::with(|s| s.record(&row));
         match recorded {

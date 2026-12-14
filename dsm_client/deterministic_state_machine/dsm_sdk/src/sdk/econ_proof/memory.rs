@@ -4,6 +4,32 @@
 //! lowered to the current resident set before each proof (`/proc/self/clear_refs`, value 5); elsewhere the process's
 //! lifetime maximum (`getrusage`), which never lowers.
 
+/// Hands the heap's free pages back to the system: after a proof the allocator keeps up to 0.9 GB it has freed
+/// (measured on the A16, 2026-12-14), which the next proof would reuse but which counts against the app the whole
+/// time. Bionic's `mallopt(M_PURGE, 0)` releases them; elsewhere there is nothing to do here. Returns whether the
+/// allocator took the request.
+pub fn release_free() -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        // bionic <malloc.h>: M_PURGE releases the allocator's free pages (API level 28 and later).
+        const M_PURGE: libc::c_int = -101;
+        extern "C" {
+            fn mallopt(param: libc::c_int, value: libc::c_int) -> libc::c_int;
+        }
+        // SAFETY: bionic's mallopt takes two ints and touches only the allocator's own state.
+        let took = unsafe { mallopt(M_PURGE, 0) };
+        if took == 1 {
+            Ok(())
+        } else {
+            Err(format!("mallopt(M_PURGE) returned {took}"))
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Err("only bionic's allocator is asked to release its free pages".to_string())
+    }
+}
+
 /// Lowers the high-water mark to what the process holds now, where the kernel allows it.
 pub fn reset_peak() -> Result<(), String> {
     #[cfg(any(target_os = "linux", target_os = "android"))]

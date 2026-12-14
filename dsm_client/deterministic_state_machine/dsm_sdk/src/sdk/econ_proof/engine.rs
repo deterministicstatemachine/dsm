@@ -159,7 +159,12 @@ impl Recorder {
     }
 
     fn stage(&mut self, stage: &str, make: impl FnOnce() -> Made) -> Result<Node, String> {
+        let released = super::memory::release_free();
         let reset = super::memory::reset_peak();
+        let release_note = match released {
+            Ok(()) => String::new(),
+            Err(e) => format!("the free pages were not released: {e}"),
+        };
         let (start_rss_kb, start_note) = match super::memory::current_rss_kb() {
             Ok(kb) => (Some(kb), String::new()),
             Err(e) => (None, format!("the start was not read: {e}")),
@@ -173,7 +178,7 @@ impl Recorder {
             (Err(e), Ok(kb)) => (Some(kb), format!("the peak since the process started: {e}")),
             (_, Err(e)) => (None, e),
         };
-        let peak_note = [peak_note, start_note].into_iter().filter(|n| !n.is_empty()).collect::<Vec<_>>().join("; ");
+        let peak_note = [peak_note, start_note, release_note].into_iter().filter(|n| !n.is_empty()).collect::<Vec<_>>().join("; ");
         let record = StageRecord {
             stage: stage.to_string(),
             cycles: stats.cycles as u64,
