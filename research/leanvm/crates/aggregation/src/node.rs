@@ -144,9 +144,9 @@ pub struct EconomicMerge {
     pub claim: Vec<u8>,
     /// The step's owed statement's other fields and its authority values, which the merge opens and lists.
     pub owed: vault_step::econ_final_program::Owed,
-    /// The 32 siblings of the step's position in the register's history before (`vault_step::history::Fixed`): the
-    /// merge writes the position's leaf, which must be empty under the step's history root, by them. Missing or
-    /// wrong, the merge fails.
+    /// The siblings of the step's position in the register's history before (`vault_step::history::Fixed`: 32 below
+    /// 2^32, 64 from 2^32 on, `vault_step::history::height`): the merge writes the position's leaf, which must be
+    /// empty under the step's history root, by them. Missing or wrong, the merge fails.
     pub history: Vec<[u8; 32]>,
 }
 

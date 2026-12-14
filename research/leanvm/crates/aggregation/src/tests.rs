@@ -174,13 +174,18 @@ const FIRST_PROGRAM_IV: &str = "7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa
 /// 9, retired) read one layout of a 100,294-byte evidence and a counter of 1; the release is now read in segments, each
 /// of its two signatures verified in the segment holding its bytes (in a node of its own, joined to the run before it
 /// by a node that reads nothing), and the facts node's release fact comes from a child that is the whole run
-/// (`fx_rel_on` with `fx_rel_kid`): every earlier proof of the second program is unverifiable under it.
+/// (`fx_rel_on` with `fx_rel_kid`): every earlier proof of the second program is unverifiable under it. Changed again
+/// by economic positions past 2^32 (`guests/history.py` `hx_fixed`): Core's economic position is a `u64` and Core
+/// accepts a step at any position after the state before it, where the history's fixed tree had 32 levels and refused
+/// a position at or past 2^32; the tree now has 32 levels while every position is below 2^32 (every root below 2^32
+/// as it was) and 64 from 2^32 on, widened by the append at 2^32 (`history::height`): every earlier proof of the
+/// second program is unverifiable under it.
 #[test]
 fn the_economic_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V2), SECOND_PROGRAM_IV);
 }
 
-const SECOND_PROGRAM_IV: &str = "4cc753d711813a9202bafea84dc1b10a8ac0959bd5c5727404a41c770c2d08a8";
+const SECOND_PROGRAM_IV: &str = "87df5292c79ebe210a7378917b30bd8a0898f9201830e9c8017d483954604bc1";
 
 /// Beta's vault program as the vault engine (`leanvm-b3`, main) computes its IV, measured on main's build.
 const BETA_VAULT_ENGINE_FIRST_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";
