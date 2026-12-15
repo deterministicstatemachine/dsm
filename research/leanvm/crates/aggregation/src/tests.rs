@@ -206,12 +206,18 @@ fn the_economic_program_is_pinned() {
 /// settles at 2^18 (260,102 instructions): `as_at` called once per piece instead of inlined in every arm, the state
 /// digests' stream cells copied in loops, and the claim's sorted-order check looping over the equal bytes instead of
 /// one specialised copy per first differing byte. Was 865c6932ae326dff86e508bbd2c0a178e96f222fa7343ead0ff2fc72f33f4509.
+///
+/// Re-pinned for the exercise reader's P(E) and closure objects: the settlement preimage decoded and E recomputed from
+/// it, the trader fold run on T° inside P(E) (T° hashed once), the canonical legs and shadows the witnesses', the
+/// witnesses' ids F's set and each closure object (a content address's, a single-root claim's) its reference's, by
+/// fingerprints, P's parent reference stated. The compile settles at 2^19 (264,817 instructions). Was
+/// 002a5811538a4a2f96b17bef336a5b41157a631ec0a63a0a8de6d03edc521a52.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "002a5811538a4a2f96b17bef336a5b41157a631ec0a63a0a8de6d03edc521a52";
+const THIRD_PROGRAM_IV: &str = "3b9dca976aca37438dd32a1ccbd008c2d7bf2273290110b4a34b03757485aea3";
 
 const SECOND_PROGRAM_IV: &str = "4b78e77f03b8a77b07a11acc6696c357222e273dbc731cb3ea12911d6818e3c7";
 

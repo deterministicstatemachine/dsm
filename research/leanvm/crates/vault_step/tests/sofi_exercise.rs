@@ -34,7 +34,13 @@ def main():
 
 fn program() -> &'static isa::Program {
     static P: OnceLock<isa::Program> = OnceLock::new();
-    P.get_or_init(|| program_with(MAIN))
+    P.get_or_init(|| {
+        // EX_DUMP names a file the program's source is written to (the lines an ExecError's site names).
+        if let Ok(path) = std::env::var("EX_DUMP") {
+            std::fs::write(path, ex::source_with(MAIN).0).expect("the dump");
+        }
+        program_with(MAIN)
+    })
 }
 
 struct Row {
@@ -74,8 +80,6 @@ fn rows() -> Vec<Row> {
 /// What this piece leaves to another (by row): the piece that refuses it.
 fn other_piece(name: &str) -> Option<&'static str> {
     match name {
-        "x_e" => Some("the preimage's piece (recompute_e)"),
-        "x_closure" => Some("the closure's piece (conformance item 8)"),
         "x_proof" => Some("acceptance's b3 check_records on the exercise the carry names"),
         _ => None,
     }
@@ -206,13 +210,22 @@ fn every_exercise_the_reader_refuses_the_program_refuses() {
     for r in rows() {
         let Err(why) = ex::resolve(r.exercise) else { continue };
         let real = vault_step::reference::h(vault_step::econ::TAG_CELL_ENTRY, &[r.exercise]);
-        let Some(image) = image_resolved(r.exercise, None) else {
+        // The setup refs hinted are the row's claim's legs', as an honest prover's would be: the program is to refuse
+        // the exercise for what it reads, not for setup refs it was never given.
+        let legs = r.claim.map(|c| cp::resolve(c).expect("the row's claim").legs).unwrap_or_default();
+        let Some(mut image) = image_resolved(r.exercise, None) else {
             eprintln!("EX {:18} refused ({why}); the read does not reach an end", r.name);
             continue;
         };
+        image.legs = legs;
+        let image = image_resolved(r.exercise, Some(&image)).map(|mut i| {
+            i.legs = image.legs.clone();
+            i
+        });
+        let Some(image) = image else { continue };
         let cuts = ex::planned_cuts(r.exercise, &image, &ex::BUDGET);
-        let plan = Plan::new_with(r.exercise, None, &cuts);
-        let ran = run_plan(r.exercise, None, &plan, &image.fact());
+        let plan = Plan::new_with(r.exercise, Some(&image), &cuts);
+        let ran = run_plan(r.exercise, Some(&image), &plan, &image.fact());
         match ran {
             Err(e) => eprintln!("EX {:18} refused ({why}); the program refuses it: {e}", r.name),
             Ok(_) => {

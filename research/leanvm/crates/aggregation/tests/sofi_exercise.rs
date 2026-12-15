@@ -6,10 +6,10 @@
 //! a node of the third program (the first alone; the one verifying F's signature alone and then joined to the run
 //! before it; any other over the run before it). Each proof is held under 2^24 committed words, the one that verifies
 //! F's signature at Core's signature bound (16,830 WOTS chain steps). The run's fact is the reader's. Every exercise
-//! the reader refuses has no proof. Rows Core refuses for what is checked elsewhere are proven here and refused there:
-//! `x_witness_count`, `x_witness_vault` and `x_record_key` by the conditional carry's comparison of this fact with
-//! F_claim's (`Resolved::binds`, run in `vault_step`'s `sofi_exercise` test), `x_e` and `x_closure` by the pieces
-//! reading P(E) and the closure, `x_proof` by acceptance's b3 `check_records`.
+//! the reader refuses has no proof (`x_e` and `x_closure` among them: the reader recomputes E from P(E) and checks
+//! each closure object against its reference). Rows Core refuses for what is checked elsewhere are proven here and
+//! refused there: `x_record_key` by the conditional carry's comparison of this fact with F_claim's
+//! (`Resolved::binds`, run in `vault_step`'s `sofi_exercise` test), `x_proof` by acceptance's b3 `check_records`.
 //!
 //! `SX_ROWS=a,b` proves only those rows; `SX_EVERY=1` prints every proof.
 

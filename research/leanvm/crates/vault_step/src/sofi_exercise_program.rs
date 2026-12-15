@@ -13,6 +13,7 @@ use crate::econ::TAG_CELL_ENTRY;
 use crate::program::{cells, gp, literal};
 use crate::reference::{D32, h};
 use crate::sofi_claim_program as claim;
+use crate::sofi_fold_program as fold;
 use crate::spx::{PK_BYTES, SIG_BYTES};
 pub use crate::successor_seg_program::Streams;
 use crate::successor_seg_program::{byte_cells, stream_cells};
@@ -30,7 +31,18 @@ pub const TAG_FACT: &[u8] = b"DSM/economic-proof/sofi-exercise/v1";
 /// The exercise's first byte in M (the cell-entry tag and its zero byte first).
 pub const M_OFF: u64 = TAG_CELL_ENTRY.len() as u64 + 1;
 /// The state's cells (`guests/sofi_exercise.py`, EX_STW).
-pub const STATE_CELLS: usize = 46;
+pub const STATE_CELLS: usize = 113;
+/// P(E)'s digests' tags (Core's `derive`): b, X_route, c_V, Gamma's, E's two forms; a witness's id; a single-root
+/// claim's envelope digest; the storage object's (a content address's outer hash).
+pub const TAG_SETTLEMENT_CORE: &[u8] = b"DSM/sofi/settlement-core/v3";
+pub const TAG_ROUTE_DIGEST: &[u8] = b"DSM/sofi/route-digest/v1";
+pub const TAG_DLV_CORE: &[u8] = b"DSM/sofi/dlv-core/v3";
+pub const TAG_ROUTE_LEG_SET: &[u8] = b"DSM/sofi/route-leg-set/v1";
+pub const TAG_ATOMIC_EXT_V4: &[u8] = b"DSM/sofi/atomic-ext/v4";
+pub const TAG_ATOMIC_EXT_V5: &[u8] = b"DSM/sofi/atomic-ext/multivault/v5";
+pub const TAG_DLV_POLICY_FULFILLMENT: &[u8] = b"DSM/sofi/dlv-policy-fulfillment/v1";
+pub const TAG_ROOT_CLAIM_ENVELOPE: &[u8] = b"DSM/economic-root-claim-envelope/v1";
+pub const TAG_STORAGE_OBJECT: &[u8] = b"DSM/storage-object";
 
 const CONSTANTS: &str =
     "# ======================================================================== sofi exercise: constants";
@@ -44,16 +56,25 @@ fn cell_bytes(c: &F128) -> [u8; 16] {
     b
 }
 
-/// The five lazy streams of the start state, in the state's order: the exercise's cell-entry id (taking from its
-/// first byte), F's identity, m_F, P's identity, a record's plain BLAKE3.
-fn start_streams() -> [Hash; 5] {
+/// The nine lazy streams of the start state, in the state's order: the exercise's cell-entry id (taking from its
+/// first byte), F's identity, m_F, P's identity, a record's plain BLAKE3; b's, X_route's (after a swap's envelope),
+/// c_V's, a closure object's (a single-root claim's envelope digest).
+fn start_streams() -> [Hash; 9] {
     [
         Hash::tagged(TAG_CELL_ENTRY),
         Hash::tagged(claim::TAG_FULFILLMENT_ID),
         Hash::tagged(claim::TAG_FULFILLMENT_SIGN),
         Hash::tagged(claim::TAG_PRECOMMIT_ID),
         Hash::default(),
+        Hash::tagged(TAG_SETTLEMENT_CORE),
+        tagged_with(TAG_ROUTE_DIGEST, &[0x00, 0x57, 0x00, 0x01]),
+        Hash::tagged(TAG_DLV_CORE),
+        Hash::tagged(TAG_ROOT_CLAIM_ENVELOPE),
     ]
+}
+
+fn cell_list(c: &[F128]) -> String {
+    format!("[{}]", c.iter().map(|c| literal(*c)).collect::<Vec<_>>().join(", "))
 }
 
 /// The program's constants and functions for another program to take in.
@@ -73,19 +94,106 @@ pub fn placeholders() -> BTreeMap<String, String> {
     out.extend(pair("EX_STATE", &h(TAG_STATE, &[])));
     out.extend(pair("EX_START", &Image::start().digest()));
     out.extend(pair("EX_KFACT", &h(TAG_FACT, &[])));
+    let mut list = |name: &str, st: Hash| {
+        out.insert(format!("{name}_PLACEHOLDER"), cell_list(&stream_cells(&st)));
+    };
+    list("EX_B0", Hash::tagged(TAG_SETTLEMENT_CORE));
+    list("EX_XS0", tagged_with(TAG_ROUTE_DIGEST, &[0x00, 0x57, 0x00, 0x01]));
+    list("EX_XC0", tagged_with(TAG_ROUTE_DIGEST, &[0x00, 0x58, 0x00, 0x01]));
+    list("EX_XR0", tagged_with(TAG_ROUTE_DIGEST, &[0x00, 0x66, 0x00, 0x01]));
+    list("EX_V0", Hash::tagged(TAG_DLV_CORE));
+    list("EX_G0", tagged_with(TAG_ROUTE_LEG_SET, &[0x00, 0x4A, 0x00, 0x01]));
+    list("EX_W0", Hash::tagged(TAG_DLV_POLICY_FULFILLMENT));
+    list("EX_E10", Hash::tagged(TAG_ATOMIC_EXT_V4));
+    list("EX_E20", Hash::tagged(TAG_ATOMIC_EXT_V5));
+    list("EX_OP0", Hash::tagged(crate::reference::TAG_RELEASE_OP));
+    list("EX_CL0", Hash::tagged(TAG_ROOT_CLAIM_ENVELOPE));
+    for (c, (_, ns)) in CONTENT_CLASSES.iter().enumerate() {
+        list(&format!("EX_CI{c}"), Hash::tagged(ns));
+        list(&format!("EX_CA{c}"), tagged_with(TAG_STORAGE_OBJECT, ns));
+    }
     out
 }
 
 /// The source of a program of this file's functions with `main`, and its placeholders: the claim program's source
 /// with this file's constants and functions after its own.
 pub fn source_with(main: &str) -> (String, BTreeMap<String, String>) {
+    // The trader fold (`guests/sofi_fold.py`) runs inside the exercise over T°: its pieces come before this one's, as
+    // in the third program.
     let (base, mut map) = claim::source_with(main);
+    let (mut fc, mut fd) = fold::parts();
+    // The fold uses functions and constants of the vault step and the economic step (`guests/vault_step.py`,
+    // `guests/econ_step.py`), which the third program holds through the second's source and this test program does
+    // not: taken from there unchanged, with what they use in turn.
+    let (more_c, more_d, more_map) = borrowed(&base, &format!("{fc}\n{fd}"));
+    fc = format!("{more_c}{fc}");
+    fd = format!("{more_d}\n{fd}");
+    map.extend(more_map);
     let (consts, defs) = parts();
     let main_at = base.find("\ndef main():").expect("the main");
     let fn_at = base.find("# ======================================================================== spx256f: functions").expect("the functions");
-    let source = format!("{}\n{consts}\n{}\n{defs}\n{}", &base[..fn_at], &base[fn_at..main_at], &base[main_at..]);
+    let source =
+        format!("{}\n{fc}\n{consts}\n{}\n{fd}\n{defs}\n{}", &base[..fn_at], &base[fn_at..main_at], &base[main_at..]);
+    map.extend(fold::placeholders());
     map.extend(placeholders());
     (source, map)
+}
+
+/// What `text` uses of the vault step's and the economic step's sources that `base` does not define: their functions
+/// (with an `@inline` before one), their constant lines, and the placeholders those constants name.
+fn borrowed(base: &str, text: &str) -> (String, String, BTreeMap<String, String>) {
+    let sources = [crate::program::SOURCE, crate::econ_program::ECON_SOURCE];
+    let mut ph = crate::program::placeholders();
+    ph.extend(crate::econ_program::econ_placeholders());
+    let word = |t: &str, k: &str| {
+        t.match_indices(k).any(|(i, _)| {
+            let ok = |c: Option<char>| c.is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+            ok(t[..i].chars().next_back()) && ok(t[i + k.len()..].chars().next())
+        })
+    };
+    let (mut consts, mut defs, mut map) = (String::new(), String::new(), BTreeMap::new());
+    let (mut have_c, mut have_f) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+    loop {
+        let all = format!("{text}\n{consts}\n{defs}");
+        let mut grew = false;
+        for src in sources {
+            for (i, _) in src.match_indices("\ndef ") {
+                let name: String = src[i + 5..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                if have_f.contains(&name) || base.contains(&format!("\ndef {name}(")) || !all.contains(&format!("{name}(")) {
+                    continue;
+                }
+                if !word(&all, &name) {
+                    continue;
+                }
+                let start = if src[..i].ends_with("@inline") { src[..i].rfind("\n@inline").unwrap_or(i) } else { i };
+                let end = src[i + 1..].find("\n\n\n").map_or(src.len(), |e| i + 1 + e);
+                defs += &format!("{}\n", &src[start..end]);
+                have_f.insert(name);
+                grew = true;
+            }
+            for line in src.lines() {
+                let Some((k, v)) = line.split_once(" = ") else { continue };
+                if k.is_empty() || !k.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_') {
+                    continue;
+                }
+                if have_c.contains(k) || base.contains(&format!("\n{k} = ")) || !word(&all, k) {
+                    continue;
+                }
+                consts = format!("{line}\n{consts}");
+                if let Some(p) = v.trim().strip_suffix("_PLACEHOLDER") {
+                    let p = format!("{p}_PLACEHOLDER");
+                    if let Some(x) = ph.get(&p) {
+                        map.insert(p, x.clone());
+                    }
+                }
+                have_c.insert(k.to_string());
+                grew = true;
+            }
+        }
+        if !grew {
+            return (consts, defs, map);
+        }
+    }
 }
 
 pub fn program_with(main: &str) -> Program {
@@ -104,14 +212,23 @@ pub const MAX_RECORD_BYTES: u64 = 131_072;
 pub const MAX_PROOF_BYTES: u64 = 524_288;
 pub const MAX_CLOSURE: u64 = 64;
 pub const VAULT_SLOTS: u64 = 2;
-/// Core's `MAX_EXERCISE_BYTES`.
+/// Core's `MAX_EXERCISE_BYTES`, `MAX_SETTLEMENT_PREIMAGE_BYTES`, `CANONICAL_MAX_LEGS`, `ESCROW_MAX_OUTCOME_BYTES`,
+/// `MAX_CORE_ENTRIES`.
 pub const MAX_EXERCISE_BYTES: usize = 1_114_112;
+pub const MAX_PREIMAGE_BYTES: u64 = 262_144;
+pub const MAX_LEGS: u64 = 2_730;
+pub const MAX_OUTCOME_BYTES: u64 = 64;
+pub const MAX_CORE_ENTRIES: u64 = 31;
 /// A record's head this reader reads: version, vault id, generation, r_prev, attempt, root.
 const RECORD_HEAD: u64 = 114;
 /// A vault chain's bytes (`claims::VaultChain::BYTES`).
 const CHAIN_BYTES: u64 = 232;
 /// A witness's bytes: `DlvPolicyFulfillmentBody`.
 const WITNESS_BYTES: u64 = 164;
+/// A hop's bytes: vault id, parent root, setup ref, token in, amount in, token out, amount out.
+const HOP_BYTES: u64 = 176;
+/// An entry's path: its count (256) and 256 siblings.
+const PATH_BYTES: u64 = 4 + 32 * 256;
 
 /// What the reader states of an exercise.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,34 +238,37 @@ pub struct Resolved {
     /// F's identity and P's identity over the exercise's own copies.
     pub fulfillment_id: D32,
     pub precommit_id: D32,
-    /// P's E.
+    /// P's E, which P(E) recomputes.
     pub external_commitment: D32,
-    /// The plain BLAKE3 of the witnesses' (vault id, parent root, setup ref) items, the setup refs P's legs'.
+    /// The plain BLAKE3 of the witnesses' (vault id, parent root, setup ref) items, the setup refs P's legs': the
+    /// canonical legs P(E) derives, in its cores' order.
     pub witness_legs: D32,
-    /// The plain BLAKE3 of the witnesses' shadow cores, in leg order.
-    pub shadows: D32,
     /// The plain BLAKE3 of the records' (vault id, r_prev, setup ref) items, of their (vault id, attempt) items, of
     /// their digests (each the plain BLAKE3 of the record's bytes), and of the chains' bytes.
     pub record_legs: D32,
     pub record_attempts: D32,
     pub record_digests: D32,
     pub chains: D32,
-    /// The chains' op digest (every chain's; zero without records).
+    /// The chains' op digest (every chain's, the settlement's; zero without records).
     pub op_digest: D32,
     /// The first record's attempt (zero without records).
     pub first_attempt: u64,
     pub records: u64,
     pub witnesses: u64,
-    pub closure: u64,
-    /// P(E)'s byte range in the exercise.
-    pub preimage: (u64, u64),
-    /// For the hints: P's legs (the setup refs), the witnesses' shadows, the records' (vault, r_prev, attempt).
+    /// T°'s fields and the root the trader fold gives (`realize_root(T°, E)`).
+    pub trader_genesis: D32,
+    pub trader_device: D32,
+    pub trader_position: u64,
+    pub trader_pre_root: D32,
+    pub realize_root: D32,
+    /// The plain BLAKE3 of the encoding of P's parent reference, as the closure index carries it.
+    pub parent_reference: D32,
+    /// For the hints: P's legs (the setup refs).
     pub legs: Vec<claim::Leg>,
-    pub witness_shadows: Vec<D32>,
 }
 
 impl Resolved {
-    /// The fact's 30 cells, as `ex_segment` writes them after its zero cell.
+    /// The fact's 36 cells, as `ex_segment` writes them after its zero cell.
     pub fn fact_cells(&self) -> Vec<F128> {
         let [k0, k1] = cells(&h(TAG_FACT, &[]));
         let mut c = vec![k0, k1];
@@ -158,7 +278,6 @@ impl Resolved {
             &self.precommit_id,
             &self.external_commitment,
             &self.witness_legs,
-            &self.shadows,
             &self.record_legs,
             &self.record_attempts,
             &self.record_digests,
@@ -170,10 +289,13 @@ impl Resolved {
         c.push(F128::new(self.first_attempt, 0));
         c.push(gp(self.records));
         c.push(gp(self.witnesses));
-        c.push(gp(self.closure));
-        c.push(gp(M_OFF + self.preimage.0));
-        c.push(gp(M_OFF + self.preimage.1));
-        debug_assert_eq!(c.len(), 30);
+        c.extend(cells(&self.trader_genesis));
+        c.extend(cells(&self.trader_device));
+        c.push(F128::new(self.trader_position, 0));
+        c.extend(cells(&self.trader_pre_root));
+        c.extend(cells(&self.realize_root));
+        c.extend(cells(&self.parent_reference));
+        debug_assert_eq!(c.len(), 36);
         c
     }
 
@@ -187,9 +309,10 @@ impl Resolved {
     }
 
     /// What the conditional carry compares between this exercise and the claim at `K_root(q)` (F_claim): the same F
-    /// body and P; witness j is leg j's; with records, record j is leg j's and names F's attempt for it (the attempts
-    /// are exactly the legs', conformance item 4, which every carry requires), and there are as many records as legs.
-    /// What the piece reading P(E) compares (the shadows, the op digest, the closure) is not here.
+    /// body and P; the canonical legs P(E) derives are P's (conformance item 7, and witness j is leg j's); with
+    /// records, record j is leg j's and names F's attempt for it (the attempts are exactly the legs', conformance
+    /// item 4, which every carry requires), and there are as many records as legs; P's parent reference is the one
+    /// the closure carries (conformance item 1); T° is P's trader's (piece 3's validation reads it further).
     pub fn binds(&self, c: &claim::Resolved) -> Result<(), Refused> {
         if self.fulfillment_id != c.fulfillment_id || self.precommit_id != c.precommit_id {
             return Err("the exercise's F or P is not the claim's");
@@ -200,7 +323,27 @@ impl Resolved {
         if self.records != 0 && (self.record_legs != c.legs_digest || self.record_attempts != c.attempts_digest) {
             return Err("the records are not the legs' at F's attempts");
         }
+        if self.parent_reference != *blake3::hash(&parent_reference(c)).as_bytes() {
+            return Err("the closure's parent reference is not P's");
+        }
         Ok(())
+    }
+}
+
+/// P's parent reference as the closure index encodes it (`TraderPrecommitBody::parent_reference`): a single-root
+/// claim's `00 3e 00 01 claim_ref`, a conditional claim's `00 3f 00 01 G DevID position fulfillment_id`.
+pub fn parent_reference(c: &claim::Resolved) -> Vec<u8> {
+    if c.parent_conditional {
+        let mut out = vec![0x00, 0x3F, 0x00, 0x01];
+        out.extend_from_slice(&c.genesis);
+        out.extend_from_slice(&c.device);
+        out.extend_from_slice(&c.precommit_position.to_be_bytes());
+        out.extend_from_slice(&c.parent_digest);
+        out
+    } else {
+        let mut out = vec![0x00, 0x3E, 0x00, 0x01];
+        out.extend_from_slice(&c.parent_digest);
+        out
     }
 }
 
@@ -217,15 +360,29 @@ impl<'a> Cursor<'a> {
         self.i = end;
         Ok(out)
     }
+    fn d32(&mut self) -> Result<D32, Refused> {
+        Ok(self.take(32)?.try_into().expect("32"))
+    }
     fn u32(&mut self) -> Result<u64, Refused> {
         Ok(u64::from(u32::from_be_bytes(self.take(4)?.try_into().expect("4"))))
     }
-    fn part(&mut self, min: u64, max: u64) -> Result<&'a [u8], Refused> {
+    fn count(&mut self, min: u64, max: u64) -> Result<u64, Refused> {
         let n = self.u32()?;
         if n < min || n > max {
-            return Err("a part outside its bounds");
+            return Err("a count outside its bounds");
         }
+        Ok(n)
+    }
+    fn part(&mut self, min: u64, max: u64) -> Result<&'a [u8], Refused> {
+        let n = self.count(min, max)?;
         self.take(n as usize)
+    }
+    fn env(&mut self, class: u16) -> Result<(), Refused> {
+        let [a, b] = class.to_be_bytes();
+        if self.take(4)? != [a, b, 0x00, 0x01] {
+            return Err("an envelope of another class");
+        }
+        Ok(())
     }
 }
 
@@ -233,12 +390,278 @@ fn d32(b: &[u8], at: usize) -> D32 {
     b[at..at + 32].try_into().expect("32")
 }
 
+/// A closure reference: its kind (0 a content address, 1 a single-root claim, 2 a conditional claim, 3 a setup), a
+/// content address's class index (`CONTENT_CLASSES`), its content, its encoding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reference {
+    pub kind: u8,
+    pub class: u8,
+    pub content: Vec<u8>,
+    pub encoding: Vec<u8>,
+}
+
+impl Reference {
+    /// The reference's element of the references' fingerprint: its position tag, its kind and its content's cells.
+    fn element(&self, al: F128, tag: F128) -> F128 {
+        let mut c = vec![tag, gp(u64::from(self.kind))];
+        match self.kind {
+            0 => {
+                c.push(gp(u64::from(self.class)));
+                c.extend(cells(&self.content[2..34].try_into().expect("32")));
+            }
+            2 => {
+                c.extend(cells(&self.content[..32].try_into().expect("32")));
+                c.extend(cells(&self.content[32..64].try_into().expect("32")));
+                c.push(F128::new(u64::from_be_bytes(self.content[64..72].try_into().expect("8")), 0));
+                c.extend(cells(&self.content[72..104].try_into().expect("32")));
+            }
+            _ => c.extend(cells(&self.content[..32].try_into().expect("32"))),
+        }
+        horner(al, &c)
+    }
+}
+
+/// The classes a closure content address may name, each with its own addressing rule (`closure_content_address`:
+/// the trader pre-balance object's, then `policy_object_address`'s three), in the program's order, with the
+/// namespaces their addresses are taken under.
+pub const CONTENT_CLASSES: [(u16, &[u8]); 4] = [
+    (0x0007, b"DSM/market-policy-object/v1"),
+    (0x0009, b"DSM/release-policy-object/v1"),
+    (0x000A, b"DSM/fee-policy-object/v1"),
+    (0x0061, b"DSM/sofi/trader-pre-balance-object/v1"),
+];
+
+/// `immutable_addr(namespace, payload)`: H(storage-object || namespace || H(namespace || payload)).
+pub fn content_address(namespace: &[u8], payload: &[u8]) -> D32 {
+    let inner = h(namespace, &[payload]);
+    h(TAG_STORAGE_OBJECT, &[namespace, &inner])
+}
+
+fn reference_at(c: &mut Cursor<'_>) -> Result<Reference, Refused> {
+    let at = c.i;
+    let head = c.take(4)?;
+    if head[0] != 0 || !(0x3D..=0x40).contains(&head[1]) || head[2] != 0 || head[3] != 1 {
+        return Err("a closure reference of no reference class");
+    }
+    let kind = head[1] - 0x3D;
+    let (class, n) = match kind {
+        0 => {
+            let cl = u16::from_be_bytes(c.b[c.i..].get(..2).ok_or("truncated")?.try_into().expect("2"));
+            let class = CONTENT_CLASSES.iter().position(|(k, _)| *k == cl).ok_or("a content address of a class with no addressing rule")?;
+            (class as u8, 34)
+        }
+        2 => (0, 104),
+        _ => (0, 32),
+    };
+    let content = c.take(n)?.to_vec();
+    Ok(Reference { kind, class, content, encoding: c.b[at..c.i].to_vec() })
+}
+
+/// The trader fold's T° and a DLV core's length from `at` (its entries' classes give their lengths).
+fn core_len(x: &[u8], at: usize, head: usize) -> Result<usize, Refused> {
+    let mut c = Cursor { b: x, i: at + head - 4 };
+    let n = c.count(1, MAX_CORE_ENTRIES)?;
+    for _ in 0..n {
+        let env = c.take(4)?;
+        let body = match env[1] {
+            0x4E => 96,
+            0x4F => 64,
+            0x50 => 128,
+            _ => return Err("an entry of no entry class"),
+        };
+        c.take(body + PATH_BYTES as usize)?;
+    }
+    Ok(c.i - at)
+}
+
+/// What P(E) gives the reader: the canonical legs and shadows, E recomputed, the settlement's op digest, the closure
+/// references, T°'s range.
+struct Preimage {
+    legs: Vec<(D32, D32, D32)>,
+    shadows: Vec<D32>,
+    e: D32,
+    op: D32,
+    refs: Vec<Reference>,
+    trader: (usize, usize),
+}
+
+/// `SettlementPreimage::decode` and `recompute_e` over `x`, as this reader reads them: the layout and bounds, B's
+/// three branches, the closure index (each reference of a reference class, a content address of a class with an
+/// addressing rule, strictly ascending), T° (read by the trader fold), the DLV cores (one a leg, strictly ascending
+/// by vault id, each entry of an entry class with its keys strictly ascending and a path of 256), the hops' vaults
+/// distinct, each core's vault a hop's on a route.
+fn preimage(x: &[u8]) -> Result<Preimage, Refused> {
+    if x.len() as u64 > MAX_PREIMAGE_BYTES {
+        return Err("a preimage past MAX_SETTLEMENT_PREIMAGE_BYTES");
+    }
+    let mut c = Cursor { b: x, i: 0 };
+    c.env(0x0059)?;
+    let b0 = c.i;
+    let class = *x.get(b0 + 1).ok_or("truncated")?;
+    let mut route = Hash::tagged(TAG_ROUTE_DIGEST);
+    let (hops, op, leg): (Vec<(D32, D32, D32)>, D32, Option<(D32, D32, D32)>) = match class {
+        0x53 => {
+            c.env(0x0053)?;
+            c.take(80)?;
+            let at = c.i;
+            let nh = c.count(1, MAX_LEGS)?;
+            let mut hops = Vec::with_capacity(nh as usize);
+            for _ in 0..nh {
+                let hop = c.take(HOP_BYTES as usize)?;
+                hops.push((d32(hop, 0), d32(hop, 32), d32(hop, 64)));
+            }
+            route.absorb(&[0x00, 0x57, 0x00, 0x01]);
+            route.absorb(&x[at..c.i]);
+            c.take(32)?;
+            let nd = c.count(1, MAX_LEGS)?;
+            c.take(32 * nd as usize)?;
+            let mut vaults: Vec<D32> = hops.iter().map(|h| h.0).collect();
+            vaults.sort();
+            if vaults.windows(2).any(|w| w[0] == w[1]) {
+                return Err("two hops of one vault");
+            }
+            (hops, [0; 32], None)
+        }
+        0x54 => {
+            c.env(0x0054)?;
+            let lg = (c.d32()?, c.d32()?, c.d32()?);
+            route.absorb(&[0x00, 0x58, 0x00, 0x01]);
+            route.absorb(&x[b0 + 4..b0 + 100]);
+            match x.get(c.i + 1) {
+                Some(0x55) => c.env(0x0055)?,
+                Some(0x56) => {
+                    c.env(0x0056)?;
+                    c.take(34)?;
+                }
+                _ => return Err("an owner authority of no authority class"),
+            }
+            let r = c.take(16)?;
+            route.absorb(r);
+            c.take(64)?;
+            (vec![], [0; 32], Some(lg))
+        }
+        0x65 => {
+            c.env(0x0065)?;
+            let lg = (c.d32()?, c.d32()?, c.d32()?);
+            let verdict = c.d32()?;
+            let outcome = c.part(1, MAX_OUTCOME_BYTES)?;
+            c.take(8)?;
+            route.absorb(&[0x00, 0x66, 0x00, 0x01]);
+            route.absorb(&x[b0 + 4..c.i]);
+            c.take(64)?;
+            (vec![], crate::reference::release_op_digest(&verdict, outcome), Some(lg))
+        }
+        _ => return Err("a settlement of no settlement class"),
+    };
+    // The closure index.
+    c.env(0x0041)?;
+    let nr = c.count(0, MAX_CLOSURE)?;
+    let mut refs: Vec<Reference> = Vec::with_capacity(nr as usize);
+    for _ in 0..nr {
+        let r = reference_at(&mut c)?;
+        if refs.last().is_some_and(|p| p.encoding >= r.encoding) {
+            return Err("the closure's references are not strictly ascending");
+        }
+        refs.push(r);
+    }
+    let b = h(TAG_SETTLEMENT_CORE, &[&x[b0..c.i]]);
+    let x_route = route.finalize();
+    // T°.
+    let t0 = c.i;
+    if x.get(t0..t0 + 4) != Some(&[0x00, 0x51, 0x00, 0x01][..]) {
+        return Err("not a trader core");
+    }
+    let tl = core_len(x, t0, 112)?;
+    let c_t = h(fold::TAG_TRADER_CORE, &[&x[t0..t0 + tl]]);
+    c.i = t0 + tl;
+    // The DLV cores.
+    let leg_count = if hops.is_empty() { 1 } else { hops.len() as u64 };
+    let n = c.count(1, MAX_LEGS)?;
+    if n != leg_count {
+        return Err("not one DLV core a leg");
+    }
+    let (mut legs, mut shadows) = (Vec::new(), Vec::new());
+    let mut prev: Option<D32> = None;
+    for _ in 0..n {
+        let v0 = c.i;
+        c.env(0x0052)?;
+        let v = c.d32()?;
+        if prev.is_some_and(|p| p >= v) {
+            return Err("the DLV cores are not strictly ascending");
+        }
+        prev = Some(v);
+        c.take(128)?;
+        let ne = c.count(1, MAX_CORE_ENTRIES)?;
+        let mut kp: Option<D32> = None;
+        for _ in 0..ne {
+            let env = c.take(4)?;
+            if env[0] != 0 || env[2] != 0 || env[3] != 1 {
+                return Err("an entry's envelope");
+            }
+            let key = match env[1] {
+                0x4E => {
+                    let k = c.d32()?;
+                    c.take(64)?;
+                    k
+                }
+                0x4F => {
+                    let k = c.d32()?;
+                    c.take(32)?;
+                    k
+                }
+                0x50 => {
+                    let (g, d, vault) = (c.d32()?, c.d32()?, c.d32()?);
+                    c.take(32)?;
+                    crate::reference::relationship_key(&g, &d, &vault)
+                }
+                _ => return Err("an entry of no entry class"),
+            };
+            if kp.is_some_and(|p| p >= key) {
+                return Err("a core's entries are not strictly ascending");
+            }
+            kp = Some(key);
+            if c.take(4)? != [0, 0, 1, 0] {
+                return Err("a path of another length");
+            }
+            c.take(32 * 256)?;
+        }
+        let shadow = h(TAG_DLV_CORE, &[&x[v0..c.i]]);
+        let lg = match leg {
+            Some(lg) => lg,
+            None if n == 1 => hops[0],
+            None => *hops.iter().find(|h| h.0 == v).ok_or("a DLV core of no hop's vault")?,
+        };
+        legs.push(lg);
+        shadows.push(shadow);
+    }
+    if c.i != x.len() {
+        return Err("trailing bytes in the preimage");
+    }
+    let e = if n == 1 {
+        let (v, r, rho) = legs[0];
+        h(TAG_ATOMIC_EXT_V4, &[&v, &r, &rho, &c_t, &shadows[0], &b, &x_route])
+    } else {
+        let mut gamma = vec![0x00, 0x4A, 0x00, 0x01];
+        gamma.extend_from_slice(&(n as u32).to_be_bytes());
+        for ((v, r, rho), s) in legs.iter().zip(&shadows) {
+            for d in [v, r, rho, s] {
+                gamma.extend_from_slice(d);
+            }
+        }
+        h(TAG_ATOMIC_EXT_V5, &[&c_t, &b, &x_route, &h(TAG_ROUTE_LEG_SET, &[&gamma])])
+    };
+    Ok(Preimage { legs, shadows, e, op, refs, trader: (t0, t0 + tl) })
+}
+
 /// What this reader accepts of `exercise`: `SofiExercise::decode`'s layout and bounds; F's envelope (class 0x005C,
-/// body 0x0039, SPX256f, a signature of 49,856 bytes) and its signature over `m_F` by the key at the body's tail; each
-/// witness 164 bytes of class 0x0038 naming P's id and P's E; the closure objects' count; each record's head; without
-/// records no proof, with them the proof's claims vault chains alone, one a record, at most `VAULT_SLOTS`, each with
-/// P's E and the first's op digest. F's body and P are F_claim's (bound by [`Resolved::binds`]): their fields are read
-/// at the places F_claim's layout gives them.
+/// body 0x0039, SPX256f, a signature of 49,856 bytes) and its signature over `m_F` by the key at the body's tail; P(E)
+/// ([`preimage`]) recomputing P's E, its legs P's (in its cores' order), the trader fold over T°; each witness 164
+/// bytes of class 0x0038 naming P's id, P's E and the canonical shadow of its leg, their ids sorted F's set; the
+/// closure objects one a reference, each the object its reference names (a content address's or a single-root
+/// claim's; a conditional claim's or a setup's is not read by this build), P's parent reference among them; each
+/// record's head; without records no proof, with them the proof's claims vault chains alone, one a record, at most
+/// `VAULT_SLOTS`, each with P's E and the settlement's op digest. F's body and P are F_claim's (bound by
+/// [`Resolved::binds`]): their fields are read at the places F_claim's layout gives them.
 pub fn resolve(exercise: &[u8]) -> Result<Resolved, Refused> {
     if exercise.len() > MAX_EXERCISE_BYTES {
         return Err("an exercise past MAX_EXERCISE_BYTES");
@@ -249,9 +672,7 @@ pub fn resolve(exercise: &[u8]) -> Result<Resolved, Refused> {
     }
     let f_env = c.part(1, claim::MAX_PART_BYTES)?;
     let p_body = c.part(1, claim::MAX_PART_BYTES)?;
-    let pre_at = c.i as u64 + 4;
-    let preimage = c.part(1, claim::MAX_PART_BYTES)?;
-    let pre_end = pre_at + preimage.len() as u64;
+    let pre = c.part(1, claim::MAX_PART_BYTES)?;
     // F's envelope.
     let mut f = Cursor { b: f_env, i: 0 };
     if f.take(6)? != [0x00, 0x5C, 0x00, 0x01, 0x00, 0x39] {
@@ -273,12 +694,19 @@ pub fn resolve(exercise: &[u8]) -> Result<Resolved, Refused> {
     if !crate::spx::verifies(&key, &m_f, signature) {
         return Err("F's signature does not verify");
     }
-    // P: E and the legs at their places (P is F_claim's by its identity; only its E is read here).
-    if p_body.len() < 144 {
+    // F's set (F_claim reads it strictly ascending, and its count's bounds).
+    let mut fs = Cursor { b: body, i: 36 };
+    let ns = fs.count(1, claim::MAX_ITEMS)?;
+    let set: Vec<D32> = (0..ns).map(|_| fs.d32()).collect::<Result<_, _>>()?;
+    if fs.i + 1 > body.len() - 110 {
+        return Err("F's set past its tail");
+    }
+    // P: E and the legs at their places (P is F_claim's by its identity).
+    if p_body.len() < 148 {
         return Err("P shorter than its head");
     }
     let e = d32(p_body, 112);
-    let nl = p_body.get(144..148).map_or(0, |b| u32::from_be_bytes(b.try_into().expect("4")) as usize);
+    let nl = u32::from_be_bytes(p_body[144..148].try_into().expect("4")) as usize;
     let legs: Vec<claim::Leg> = (0..nl)
         .map_while(|j| {
             let at = 148 + 96 * j;
@@ -288,13 +716,24 @@ pub fn resolve(exercise: &[u8]) -> Result<Resolved, Refused> {
         .collect();
     let pid = h(claim::TAG_PRECOMMIT_ID, &[p_body]);
     let setup = |j: usize| legs.get(j).map_or([0; 32], |l| l.setup_ref);
+    // P(E).
+    let pe = preimage(pre)?;
+    if pe.e != e {
+        return Err("recompute_e(P(E)) is not P's E");
+    }
+    let named: Vec<(D32, D32, D32)> = legs.iter().map(|l| (l.vault_id, l.parent_root, l.setup_ref)).collect();
+    if named != pe.legs {
+        return Err("P's legs are not the preimage's");
+    }
+    let tr = &pre[pe.trader.0..pe.trader.1];
+    let folded = fold::resolve(tr, &e)?;
     // Witnesses.
     let n = c.u32()?;
     if n == 0 || n > claim::MAX_ITEMS {
         return Err("the witnesses' count");
     }
-    let (mut lw, mut sh) = (blake3::Hasher::new(), blake3::Hasher::new());
-    let mut witness_shadows = Vec::with_capacity(n as usize);
+    let mut lw = blake3::Hasher::new();
+    let mut ids = Vec::with_capacity(n as usize);
     for j in 0..n as usize {
         let w = c.part(1, claim::MAX_PART_BYTES)?;
         if w.len() as u64 != WITNESS_BYTES || w[..4] != [0x00, 0x38, 0x00, 0x01] {
@@ -303,18 +742,52 @@ pub fn resolve(exercise: &[u8]) -> Result<Resolved, Refused> {
         if d32(w, 4) != pid || d32(w, 36) != e {
             return Err("a witness names another precommit or E");
         }
+        if pe.shadows.get(j) != Some(&d32(w, 132)) {
+            return Err("a witness's shadow is not its leg's canonical one");
+        }
         lw.update(&w[68..132]);
         lw.update(&setup(j));
-        sh.update(&w[132..164]);
-        witness_shadows.push(d32(w, 132));
+        ids.push(h(TAG_DLV_POLICY_FULFILLMENT, &[w]));
+    }
+    if n as usize != pe.legs.len() {
+        return Err("not one witness a leg");
+    }
+    ids.sort();
+    if ids != set {
+        return Err("the witnesses' ids are not F's set");
     }
     // Closure objects.
     let m = c.u32()?;
-    if m > MAX_CLOSURE {
-        return Err("the closure's count");
+    if m != pe.refs.len() as u64 {
+        return Err("not one closure object a reference");
     }
-    for _ in 0..m {
-        c.part(1, claim::MAX_PART_BYTES)?;
+    for r in &pe.refs {
+        let obj = c.part(1, claim::MAX_PART_BYTES)?;
+        let named = match r.kind {
+            0 => content_address(CONTENT_CLASSES[r.class as usize].1, obj).as_slice() == &r.content[2..34],
+            1 => h(TAG_ROOT_CLAIM_ENVELOPE, &[obj]).as_slice() == &r.content[..],
+            _ => return Err("a conditional claim's or a setup's closure object (not read by this build)"),
+        };
+        if !named {
+            return Err("a closure object is not its reference's");
+        }
+    }
+    // P's parent reference.
+    let mut pref = vec![0x00, 0x00, 0x00, 0x01];
+    match p_body[77] {
+        0x3B => {
+            pref[1] = 0x3E;
+            pref.extend_from_slice(&p_body[80..112]);
+        }
+        0x3C => {
+            pref[1] = 0x3F;
+            pref.extend_from_slice(&p_body[4..76]);
+            pref.extend_from_slice(&p_body[80..112]);
+        }
+        _ => return Err("P's parent of no parent class"),
+    }
+    if !pe.refs.iter().any(|r| r.encoding == pref) {
+        return Err("P's parent reference is not in the closure");
     }
     // Records.
     let k = c.u32()?;
@@ -379,6 +852,9 @@ pub fn resolve(exercise: &[u8]) -> Result<Resolved, Refused> {
             }
             ch.update(chain);
         }
+        if op_digest != pe.op {
+            return Err("the chains' op digest is not the settlement's");
+        }
         let inner = p.u32()?;
         if p.i as u64 + inner != proof.len() as u64 {
             return Err("the inner proof's length");
@@ -390,7 +866,6 @@ pub fn resolve(exercise: &[u8]) -> Result<Resolved, Refused> {
         precommit_id: pid,
         external_commitment: e,
         witness_legs: *lw.finalize().as_bytes(),
-        shadows: *sh.finalize().as_bytes(),
         record_legs: *lr.finalize().as_bytes(),
         record_attempts: *ar.finalize().as_bytes(),
         record_digests: *rl.finalize().as_bytes(),
@@ -399,11 +874,37 @@ pub fn resolve(exercise: &[u8]) -> Result<Resolved, Refused> {
         first_attempt,
         records: k,
         witnesses: n,
-        closure: m,
-        preimage: (pre_at, pre_end),
+        trader_genesis: folded.genesis,
+        trader_device: folded.device,
+        trader_position: folded.position,
+        trader_pre_root: folded.pre_root,
+        realize_root: folded.realize_root,
+        parent_reference: *blake3::hash(&pref).as_bytes(),
         legs,
-        witness_shadows,
     })
+}
+
+/// The fingerprints' challenge and weight: F's identity's two cells (zero when the exercise has no F body to read).
+pub fn challenge(e: &[u8]) -> (F128, F128) {
+    let body = || -> Option<&[u8]> {
+        let lf = u32_at_opt(e, 4)? as usize;
+        let f_env = e.get(8..8 + lf)?;
+        let lb = u32::from_be_bytes(f_env.get(6..10)?.try_into().ok()?) as usize;
+        f_env.get(10..10 + lb)
+    };
+    body().map_or((F128::new(0, 0), F128::new(0, 0)), |b| {
+        let [z, al] = cells(&h(claim::TAG_FULFILLMENT_ID, &[b]));
+        (z, al)
+    })
+}
+
+fn u32_at_opt(e: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from(u32::from_be_bytes(e.get(at..at + 4)?.try_into().ok()?)))
+}
+
+/// `x0 + al x1 + .. + al^(n-1) x(n-1)`.
+fn horner(al: F128, c: &[F128]) -> F128 {
+    c.iter().rev().fold(F128::new(0, 0), |acc, &x| acc * al + x)
 }
 
 // ── the program's side ─────────────────────────────────────────────────────────────────────────────────────────
@@ -426,7 +927,17 @@ pub mod arm {
     pub const PROOF_HEAD: u8 = 13;
     pub const CHAIN: u8 = 14;
     pub const PROOF_TAIL: u8 = 15;
-    pub const DONE: u8 = 16;
+    pub const F_SET: u8 = 16;
+    pub const PREIMAGE: u8 = 17;
+    pub const HOP: u8 = 18;
+    pub const SWAP_TAIL: u8 = 19;
+    pub const CLOSURE_INDEX: u8 = 20;
+    pub const TRADER: u8 = 21;
+    pub const CORES: u8 = 22;
+    pub const CORE: u8 = 23;
+    pub const ENTRY: u8 = 24;
+    pub const OBJECT_END: u8 = 25;
+    pub const DONE: u8 = 26;
 }
 
 /// The lazy streams, in the state's order.
@@ -435,6 +946,10 @@ const FID: usize = 1;
 const MF: usize = 2;
 const PID: usize = 3;
 const REC: usize = 4;
+const B: usize = 5;
+const X: usize = 6;
+const V: usize = 7;
+const OBJ: usize = 8;
 /// The value streams, in the state's order.
 const LW: usize = 0;
 const SH: usize = 1;
@@ -442,6 +957,44 @@ const LR: usize = 2;
 const AR: usize = 3;
 const RL: usize = 4;
 const CH: usize = 5;
+const GM: usize = 6;
+const LC: usize = 7;
+const SC: usize = 8;
+/// The fingerprints, in the state's order.
+const FPH: usize = 0;
+const FPC: usize = 1;
+const FPW: usize = 2;
+const FPF: usize = 3;
+const FPR: usize = 4;
+const FPO: usize = 5;
+
+/// A flag cell: zero, one, or g.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flag {
+    Zero,
+    One,
+    Gen,
+}
+
+impl Flag {
+    fn cell(self) -> F128 {
+        match self {
+            Flag::Zero => F128::new(0, 0),
+            Flag::One => gp(0),
+            Flag::Gen => gp(1),
+        }
+    }
+}
+
+/// The trader fold inside the read: T°'s first byte, the fold's own state over T°'s bytes, whether its c_T° stream
+/// still takes bytes, and the fold's reference reading (for its hints).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Trader {
+    pub at: u64,
+    pub image: fold::Image,
+    pub taking: bool,
+    pub reading: Option<fold::Resolved>,
+}
 
 /// The state between two steps (`guests/sofi_exercise.py`, EX_*), as the program holds it at a segment's end: every
 /// lazy stream taking bytes has taken them to the position. Offsets are the exercise's; `None` for one not yet set.
@@ -452,9 +1005,9 @@ pub struct Image {
     pub run: u64,
     pub end: Option<u64>,
     pub then: Option<u8>,
-    pub streams: [Hash; 5],
-    pub taking: [bool; 5],
-    pub values: [Hash; 6],
+    pub streams: [Hash; 9],
+    pub taking: [bool; 9],
+    pub values: [Hash; 9],
     pub f_end: Option<u64>,
     pub body_end: Option<u64>,
     pub p_end: Option<u64>,
@@ -471,6 +1024,30 @@ pub struct Image {
     pub closure: Option<u64>,
     pub x_end: Option<u64>,
     pub claims_end: Option<u64>,
+    pub nh: Option<u64>,
+    pub leg: [D32; 3],
+    pub vph: Flag,
+    pub vpv: D32,
+    pub kp: D32,
+    pub kh: Flag,
+    pub vrun: Option<u64>,
+    pub cv: D32,
+    pub xr: D32,
+    pub bb: D32,
+    pub fp: [F128; 6],
+    pub z: F128,
+    pub al: F128,
+    pub nr: Option<u64>,
+    pub pref: D32,
+    pub ops: D32,
+    pub ok: Option<u64>,
+    pub ocl: Option<u64>,
+    pub ct: D32,
+    pub trader: Option<Trader>,
+    /// For the hints: where P begins, B's hops (where they begin and how many), the closure's references.
+    pub p_at: u64,
+    pub hops: Option<(u64, u64)>,
+    pub refs: Vec<Reference>,
 }
 
 /// One step of a plan: its arm, and of a skip its count of bytes (0 otherwise).
@@ -496,10 +1073,49 @@ fn u32_at(e: &[u8], at: u64) -> u64 {
     u64::from(u32::from_be_bytes(span(e, at, 4).try_into().expect("4")))
 }
 
+/// The first byte at which `a` and `b` differ (their length when they do not).
+fn first_difference(a: &[u8], b: &[u8]) -> u64 {
+    (0..a.len().min(b.len())).find(|&j| a[j] != b[j]).unwrap_or(a.len().min(b.len())) as u64
+}
+
+fn tagged_with(tag: &[u8], more: &[u8]) -> Hash {
+    let mut s = Hash::tagged(tag);
+    s.absorb(more);
+    s
+}
+
+/// The fold's state cells as the exercise holds them (`EX_SFB` on): its positions the exercise's.
+fn trader_cells(t: Option<&Trader>) -> Vec<F128> {
+    let z = F128::new(0, 0);
+    match t {
+        None => {
+            let mut c = vec![z; fold::STATE_CELLS];
+            c[3] = gp(0);
+            c
+        }
+        Some(t) => {
+            let mut c = t.image.cells();
+            c[0] = gp(M_OFF + t.at + t.image.p);
+            c[3] = if t.taking { gp(M_OFF + t.at + t.image.p) } else { gp(0) };
+            c
+        }
+    }
+}
+
 impl Image {
-    /// The state before the exercise's first byte: its id taking from it, the other streams after their tags (a
-    /// record's a plain BLAKE3), not taking; the value streams plain BLAKE3s.
+    /// The state before the exercise's first byte, the fingerprints' challenge and weight zero: what a first segment
+    /// states it starts from (`EX_START`). The challenge and weight are hinted there and carried in every later state;
+    /// F's tail checks them against F's identity.
     pub fn start() -> Self {
+        Self::start_with(F128::new(0, 0), F128::new(0, 0))
+    }
+
+    /// The state before the exercise's first byte: its id taking from it, the other streams after their tags (a
+    /// record's a plain BLAKE3), not taking; the value streams plain BLAKE3s (Gamma's after its envelope); the
+    /// fingerprints one; the challenge and weight `z`, `al`.
+    pub fn start_with(z: F128, al: F128) -> Self {
+        let mut values: [Hash; 9] = Default::default();
+        values[GM] = tagged_with(TAG_ROUTE_LEG_SET, &[0x00, 0x4A, 0x00, 0x01]);
         Image {
             p: 0,
             at: arm::HEAD,
@@ -507,8 +1123,8 @@ impl Image {
             end: None,
             then: None,
             streams: start_streams(),
-            taking: [true, false, false, false, false],
-            values: Default::default(),
+            taking: [true, false, false, false, false, false, false, false, false],
+            values,
             f_end: None,
             body_end: None,
             p_end: None,
@@ -525,6 +1141,29 @@ impl Image {
             closure: None,
             x_end: None,
             claims_end: None,
+            nh: None,
+            leg: [[0; 32]; 3],
+            vph: Flag::Zero,
+            vpv: [0; 32],
+            kp: [0; 32],
+            kh: Flag::Zero,
+            vrun: None,
+            cv: [0; 32],
+            xr: [0; 32],
+            bb: [0; 32],
+            fp: [gp(0); 6],
+            z,
+            al,
+            nr: None,
+            pref: [0; 32],
+            ops: [0; 32],
+            ok: None,
+            ocl: None,
+            ct: [0; 32],
+            trader: None,
+            p_at: 0,
+            hops: None,
+            refs: Vec::new(),
         }
     }
 
@@ -534,7 +1173,7 @@ impl Image {
         let m = |x: u64| gp(M_OFF + x);
         let pos = |x: Option<u64>| x.map_or(z, m);
         let exp = |x: Option<u64>| x.map_or(z, gp);
-        let from = |k: usize| if self.taking[k] { m(self.p) } else { F128::new(1, 0) };
+        let from = |k: usize| if self.taking[k] { m(self.p) } else { gp(0) };
         let mut out = vec![m(self.p), gp(u64::from(self.at)), gp(self.run), pos(self.end), self.then.map_or(z, |t| gp(u64::from(t)))];
         for k in 0..5 {
             out.push(from(k));
@@ -555,20 +1194,50 @@ impl Image {
         out.push(exp(self.closure));
         out.push(pos(self.x_end));
         out.push(pos(self.claims_end));
+        debug_assert_eq!(out.len(), 46);
+        for k in 5..9 {
+            out.push(from(k));
+            out.push(z);
+        }
+        out.extend([z; 3]);
+        out.push(exp(self.nh));
+        for d in &self.leg {
+            out.extend(cells(d));
+        }
+        out.push(self.vph.cell());
+        out.extend(cells(&self.vpv));
+        out.extend(cells(&self.kp));
+        out.push(self.kh.cell());
+        out.push(exp(self.vrun));
+        for d in [&self.cv, &self.xr, &self.bb] {
+            out.extend(cells(d));
+        }
+        out.extend(self.fp);
+        out.push(self.z);
+        out.push(self.al);
+        out.push(exp(self.nr));
+        out.extend(cells(&self.pref));
+        out.extend(cells(&self.ops));
+        out.push(exp(self.ok));
+        out.push(exp(self.ocl));
+        out.extend(cells(&self.ct));
+        debug_assert_eq!(out.len(), 94);
+        let mut tc = trader_cells(self.trader.as_ref());
+        tc[4] = z;
+        out.extend(tc);
         debug_assert_eq!(out.len(), STATE_CELLS);
         out
     }
 
-    /// What the program states at the read's end, were every check to hold: the fields the read leaves in the state
-    /// (the exercise's id over the bytes read, to the proof's end). `None` before the end.
+    /// What the program states at the read's end, were every check to hold. `None` before the end.
     pub fn resolved(&self) -> Option<Resolved> {
+        let t = self.trader.as_ref()?;
         (self.at == arm::DONE).then(|| Resolved {
             exercise_id: self.streams[ID].finalize(),
             fulfillment_id: self.fid,
             precommit_id: self.pid,
             external_commitment: self.e,
             witness_legs: self.values[LW].finalize(),
-            shadows: self.values[SH].finalize(),
             record_legs: self.values[LR].finalize(),
             record_attempts: self.values[AR].finalize(),
             record_digests: self.values[RL].finalize(),
@@ -577,16 +1246,26 @@ impl Image {
             first_attempt: self.first_attempt,
             records: self.records.unwrap_or(0),
             witnesses: self.witnesses.unwrap_or(0),
-            closure: self.closure.unwrap_or(0),
-            preimage: self.pre.unwrap_or((0, 0)),
+            trader_genesis: t.image.genesis,
+            trader_device: t.image.device,
+            trader_position: t.image.position,
+            trader_pre_root: t.image.pre_root,
+            realize_root: t.image.running,
+            parent_reference: self.pref,
             legs: vec![],
-            witness_shadows: vec![],
         })
     }
 
-    /// The eleven streams' cells, the lazy ones then the value ones, as one list (`ex_sw`).
+    /// The nineteen streams' cells (`ex_sw`): the exercise's head's five lazy streams, P(E)'s four, the trader fold's
+    /// c_T°, the exercise's six value streams, P(E)'s three.
     pub fn stream_cells(&self) -> Vec<F128> {
-        self.streams.iter().chain(self.values.iter()).flat_map(stream_cells).collect()
+        let fold_stream = self.trader.as_ref().map_or_else(|| Hash::tagged(fold::TAG_TRADER_CORE), |t| t.image.stream.clone());
+        self.streams
+            .iter()
+            .chain(std::iter::once(&fold_stream))
+            .chain(self.values.iter())
+            .flat_map(stream_cells)
+            .collect()
     }
 
     /// The state's digest, as `ex_digest` hashes it.
@@ -599,11 +1278,11 @@ impl Image {
         *hasher.finalize().as_bytes()
     }
 
-    /// The bytes [from, to) taken by every lazy stream taking bytes.
+    /// The bytes [from, to) taken by every lazy stream taking bytes (the trader fold's takes its own).
     fn take(&mut self, e: &[u8], from: u64, to: u64) {
         if to > from {
             let bytes = span(e, from, to - from);
-            for k in 0..5 {
+            for k in 0..9 {
                 if self.taking[k] {
                     self.streams[k].absorb(&bytes);
                 }
@@ -618,10 +1297,24 @@ impl Image {
         self.then = Some(then);
     }
 
+    fn fingerprint(&mut self, k: usize, element: F128) {
+        self.fp[k] = self.fp[k] * (self.z + element);
+    }
+
+    fn digest_element(&self, d: &D32) -> F128 {
+        let [a, b] = cells(d);
+        a + self.al * b
+    }
+
+    fn leg_element(&self, leg: &[D32; 3]) -> F128 {
+        let c: Vec<F128> = leg.iter().flat_map(cells).collect();
+        horner(self.al, &c)
+    }
+
     /// The program's next step of the exercise `e`, with `r` the reference's reading (the setup refs the hints name);
     /// a skip stops at `until` (one byte at least). With `hints`, the step's hints as the program pops them. `None` at
     /// the exercise's end. It checks nothing.
-    pub fn step(&mut self, e: &[u8], r: Option<&Resolved>, until: Option<u64>, hints: Option<&mut Streams>) -> Option<Step> {
+    pub fn step(&mut self, e: &[u8], r: Option<&Resolved>, until: Option<u64>, mut hints: Option<&mut Streams>) -> Option<Step> {
         let from = self.p;
         let want = hints.is_some();
         let mut out: Vec<(String, Vec<F128>)> = Vec::new();
@@ -638,10 +1331,24 @@ impl Image {
                 self.take(e, from, b);
                 self.taking[FID] = true;
                 self.taking[MF] = true;
+                self.take(e, b, b + 40);
                 self.f_end = Some(from + 8 + lf);
                 self.body_end = Some(b + lb);
-                self.run = 0;
-                self.skip_to(b, (b + lb).saturating_sub(110), arm::F_TAIL);
+                self.run = u32_at(e, b + 36);
+                self.p = b + 40;
+                self.at = arm::F_SET;
+            }
+            arm::F_SET => {
+                let d = d32_at(e, from);
+                let el = self.digest_element(&d);
+                self.fingerprint(FPF, el);
+                self.take(e, from, from + 32);
+                self.run = self.run.saturating_sub(1);
+                if self.run == 0 {
+                    self.skip_to(from + 32, self.body_end.unwrap_or(0).saturating_sub(110), arm::F_TAIL);
+                } else {
+                    self.p = from + 32;
+                }
             }
             arm::SKIP => {
                 let end = self.end.unwrap_or(from);
@@ -685,6 +1392,7 @@ impl Image {
                 self.take(e, from, q);
                 self.taking[PID] = true;
                 self.p_end = Some(q + lp);
+                self.p_at = q;
                 self.skip_to(q, q + lp, arm::P_END);
             }
             arm::P_END => {
@@ -694,7 +1402,223 @@ impl Image {
                 let r0 = from + 4;
                 self.take(e, from, r0);
                 self.pre = Some((r0, r0 + lx));
-                self.skip_to(r0, r0 + lx, arm::WITNESSES_HEAD);
+                self.p = r0;
+                self.run = 0;
+                self.at = arm::PREIMAGE;
+            }
+            arm::PREIMAGE => {
+                let b0 = from + 4;
+                self.take(e, from, b0);
+                self.streams[B] = Hash::tagged(TAG_SETTLEMENT_CORE);
+                self.taking[B] = true;
+                match byte(e, b0 + 1) {
+                    0x65 => {
+                        push("ex_bk", vec![gp(2)]);
+                        let ol = u32_at(e, b0 + 132);
+                        let mut x = tagged_with(TAG_ROUTE_DIGEST, &[0x00, 0x66, 0x00, 0x01]);
+                        x.absorb(&span(e, b0 + 4, 140 + ol));
+                        self.xr = x.finalize();
+                        self.streams[X] = x;
+                        self.ops = tagged_with(crate::reference::TAG_RELEASE_OP, &span(e, b0 + 100, 36 + ol)).finalize();
+                        self.leg = [d32_at(e, b0 + 4), d32_at(e, b0 + 36), d32_at(e, b0 + 68)];
+                        self.nh = Some(1);
+                        let cl = b0 + 208 + ol;
+                        self.take(e, b0, cl);
+                        self.p = cl;
+                        self.at = arm::CLOSURE_INDEX;
+                    }
+                    0x54 => {
+                        push("ex_bk", vec![gp(1)]);
+                        let succ = byte(e, b0 + 101) == 0x56;
+                        push("ex_oa", vec![F128::new(u64::from(succ), 0)]);
+                        let q = if succ { b0 + 138 } else { b0 + 104 };
+                        let mut x = tagged_with(TAG_ROUTE_DIGEST, &[0x00, 0x58, 0x00, 0x01]);
+                        x.absorb(&span(e, b0 + 4, 96));
+                        x.absorb(&span(e, q, 16));
+                        self.xr = x.finalize();
+                        self.streams[X] = x;
+                        self.ops = [0; 32];
+                        self.leg = [d32_at(e, b0 + 4), d32_at(e, b0 + 36), d32_at(e, b0 + 68)];
+                        self.nh = Some(1);
+                        let cl = q + 80;
+                        self.take(e, b0, cl);
+                        self.p = cl;
+                        self.at = arm::CLOSURE_INDEX;
+                    }
+                    _ => {
+                        push("ex_bk", vec![gp(0)]);
+                        let nh = u32_at(e, b0 + 84);
+                        self.take(e, b0, b0 + 84);
+                        self.streams[X] = tagged_with(TAG_ROUTE_DIGEST, &[0x00, 0x57, 0x00, 0x01]);
+                        self.taking[X] = true;
+                        self.take(e, b0 + 84, b0 + 88);
+                        self.nh = Some(nh);
+                        self.hops = Some((b0 + 88, nh));
+                        self.leg = [[0; 32]; 3];
+                        self.xr = [0; 32];
+                        self.ops = [0; 32];
+                        self.run = nh;
+                        self.p = b0 + 88;
+                        self.at = arm::HOP;
+                    }
+                }
+            }
+            arm::HOP => {
+                let lg = [d32_at(e, from), d32_at(e, from + 32), d32_at(e, from + 64)];
+                let el = self.leg_element(&lg);
+                self.fingerprint(FPH, el);
+                if Some(self.run) == self.nh {
+                    self.leg = lg;
+                }
+                self.take(e, from, from + HOP_BYTES);
+                self.p = from + HOP_BYTES;
+                self.run = self.run.saturating_sub(1);
+                self.at = if self.run == 0 { arm::SWAP_TAIL } else { arm::HOP };
+            }
+            arm::SWAP_TAIL => {
+                self.taking[X] = false;
+                self.xr = self.streams[X].finalize();
+                let nd = u32_at(e, from + 32);
+                let q = from + 36;
+                self.take(e, from, q);
+                self.run = 0;
+                self.skip_to(q, q + 32 * nd, arm::CLOSURE_INDEX);
+            }
+            arm::CLOSURE_INDEX => {
+                let nr = u32_at(e, from + 4);
+                let mut c = Cursor { b: e, i: (from + 8) as usize };
+                let mut refs: Vec<Reference> = Vec::new();
+                for i in 0..nr {
+                    let Ok(rf) = reference_at(&mut c) else { break };
+                    push("ex_rk", vec![gp(u64::from(rf.kind))]);
+                    if rf.kind == 0 {
+                        push("ex_ci", vec![gp(u64::from(rf.class))]);
+                    }
+                    let el = rf.element(self.al, gp(nr - i));
+                    self.fingerprint(FPR, el);
+                    if let Some(prev) = refs.last() {
+                        if prev.kind == rf.kind {
+                            let j = first_difference(&prev.content, &rf.content);
+                            push("ex_jc", vec![gp(j / 16)]);
+                            push("ex_jb", vec![gp(j % 16)]);
+                        }
+                    }
+                    refs.push(rf);
+                }
+                let qe = c.i as u64;
+                self.take(e, from, qe);
+                self.taking[B] = false;
+                self.bb = self.streams[B].finalize();
+                // P's parent reference, as P names it.
+                let pa = self.p_at;
+                let mut pref = vec![0x00, 0x00, 0x00, 0x01];
+                if byte(e, pa + 77) == 0x3C {
+                    pref[1] = 0x3F;
+                    pref.extend(span(e, pa + 4, 72));
+                } else {
+                    pref[1] = 0x3E;
+                }
+                pref.extend(span(e, pa + 80, 32));
+                let jp = refs.iter().position(|rf| rf.encoding == pref).unwrap_or(0);
+                push("ex_jp", vec![gp(jp as u64)]);
+                self.pref = refs.get(jp).map_or([0; 32], |rf| *blake3::hash(&rf.encoding).as_bytes());
+                self.refs = refs;
+                self.nr = Some(nr);
+                let reading = core_len(e, qe as usize, 112).ok().and_then(|tl| fold::resolve(&e[qe as usize..qe as usize + tl], &self.e).ok());
+                self.trader = Some(Trader { at: qe, image: fold::Image::start(&self.e), taking: true, reading });
+                self.p = qe;
+                self.run = 0;
+                self.at = arm::TRADER;
+            }
+            arm::TRADER => {
+                let mut t = self.trader.take().expect("the trader fold");
+                let core = &e[(t.at as usize).min(e.len())..];
+                // The fold's hints are its own names (sf_*, es_meet), popped by its arms in this order.
+                t.image.step(core, t.reading.as_ref(), hints.as_deref_mut());
+                let np = t.at + t.image.p;
+                let done = t.image.at == fold::AT_DONE;
+                self.trader = Some(t);
+                self.take(e, from, np);
+                self.p = np;
+                self.at = if done { arm::CORES } else { arm::TRADER };
+            }
+            arm::CORES => {
+                if let Some(t) = self.trader.as_mut() {
+                    t.taking = false;
+                    self.ct = t.image.stream.finalize();
+                }
+                let n = u32_at(e, from);
+                self.values[GM].absorb(&span(e, from, 4));
+                self.take(e, from, from + 4);
+                self.vph = Flag::One;
+                self.vpv = [0; 32];
+                self.run = n;
+                self.p = from + 4;
+                self.at = arm::CORE;
+            }
+            arm::CORE => {
+                let v = d32_at(e, from + 4);
+                if self.vph == Flag::Gen {
+                    push("sc_j", vec![gp(first_difference(&self.vpv, &v).min(31))]);
+                }
+                let ne = u32_at(e, from + 164);
+                if self.nh != Some(1) {
+                    let hop = self.hops.and_then(|(h0, nh)| {
+                        (0..nh).map(|j| h0 + HOP_BYTES * j).find(|&at| d32_at(e, at) == v).map(|at| (d32_at(e, at + 32), d32_at(e, at + 64)))
+                    });
+                    let (pr, rho) = hop.unwrap_or(([0; 32], [0; 32]));
+                    let mut rr = cells(&pr).to_vec();
+                    rr.extend(cells(&rho));
+                    push("ex_rr", rr);
+                    self.leg = [v, pr, rho];
+                    let el = self.leg_element(&self.leg.clone());
+                    self.fingerprint(FPC, el);
+                }
+                self.streams[V] = Hash::tagged(TAG_DLV_CORE);
+                self.taking[V] = true;
+                self.take(e, from, from + 168);
+                self.vph = Flag::Gen;
+                self.vpv = v;
+                self.kp = [0; 32];
+                self.kh = Flag::One;
+                self.vrun = Some(ne);
+                self.p = from + 168;
+                self.at = arm::ENTRY;
+            }
+            arm::ENTRY => {
+                let class = byte(e, from + 1).wrapping_sub(0x4E);
+                push("ex_ec", vec![gp(u64::from(class))]);
+                let (key, pc) = match class {
+                    2 => (crate::reference::relationship_key(&d32_at(e, from + 4), &d32_at(e, from + 36), &d32_at(e, from + 68)), from + 132),
+                    1 => (d32_at(e, from + 4), from + 68),
+                    _ => (d32_at(e, from + 4), from + 100),
+                };
+                if self.kh == Flag::Gen {
+                    push("sc_j", vec![gp(first_difference(&self.kp, &key).min(31))]);
+                }
+                let np = pc + PATH_BYTES;
+                self.take(e, from, np);
+                self.kp = key;
+                self.kh = Flag::Gen;
+                let vr = self.vrun.unwrap_or(1).saturating_sub(1);
+                self.vrun = Some(vr);
+                self.p = np;
+                if vr == 0 {
+                    self.taking[V] = false;
+                    self.cv = self.streams[V].finalize();
+                    let mut legb = Vec::with_capacity(96);
+                    for d in &self.leg {
+                        legb.extend_from_slice(d);
+                    }
+                    self.values[LC].absorb(&legb);
+                    self.values[SC].absorb(&self.cv);
+                    self.values[GM].absorb(&legb);
+                    self.values[GM].absorb(&self.cv);
+                    self.run = self.run.saturating_sub(1);
+                    self.at = if self.run == 0 { arm::WITNESSES_HEAD } else { arm::CORE };
+                } else {
+                    self.at = arm::ENTRY;
+                }
             }
             arm::WITNESSES_HEAD => {
                 let n = u32_at(e, from);
@@ -711,6 +1635,9 @@ impl Image {
                 self.values[LW].absorb(&span(e, from + 72, 64));
                 self.values[LW].absorb(&s);
                 self.values[SH].absorb(&span(e, from + 136, 32));
+                let wid = h(TAG_DLV_POLICY_FULFILLMENT, &[&span(e, from + 4, WITNESS_BYTES)]);
+                let el = self.digest_element(&wid);
+                self.fingerprint(FPW, el);
                 self.take(e, from, from + 168);
                 self.p = from + 168;
                 self.run -= 1;
@@ -728,9 +1655,32 @@ impl Image {
                 let ln = u32_at(e, from);
                 let np = from + 4;
                 self.take(e, from, np);
-                self.run -= 1;
-                let then = if self.run == 0 { arm::RECORDS_HEAD } else { arm::CLOSURE };
-                self.skip_to(np, np + ln, then);
+                let j = self.closure.unwrap_or(0).saturating_sub(self.run) as usize;
+                let (kind, class) = self.refs.get(j).map_or((0, 0), |rf| (rf.kind, rf.class));
+                push("ex_ok", vec![gp(u64::from(kind))]);
+                push("ex_oc", vec![gp(u64::from(class))]);
+                self.streams[OBJ] = if kind == 0 { Hash::tagged(CONTENT_CLASSES[class as usize].1) } else { Hash::tagged(TAG_ROOT_CLAIM_ENVELOPE) };
+                self.taking[OBJ] = true;
+                self.ok = Some(u64::from(kind));
+                self.ocl = Some(u64::from(class));
+                self.skip_to(np, np + ln, arm::OBJECT_END);
+            }
+            arm::OBJECT_END => {
+                self.taking[OBJ] = false;
+                let d = self.streams[OBJ].finalize();
+                let (kind, class) = (self.ok.unwrap_or(0), self.ocl.unwrap_or(0));
+                let mut c = vec![gp(self.run), gp(kind)];
+                if kind == 0 {
+                    let ns = CONTENT_CLASSES[class as usize].1;
+                    c.push(gp(class));
+                    c.extend(cells(&h(TAG_STORAGE_OBJECT, &[ns, &d])));
+                } else {
+                    c.extend(cells(&d));
+                }
+                let el = horner(self.al, &c);
+                self.fingerprint(FPO, el);
+                self.run = self.run.saturating_sub(1);
+                self.at = if self.run == 0 { arm::RECORDS_HEAD } else { arm::CLOSURE };
             }
             arm::RECORDS_HEAD => {
                 let k = u32_at(e, from);
@@ -855,7 +1805,8 @@ impl Plan {
     /// [`Self::new`] with or without the reference's reading (without it, every setup ref hinted zero): the plan of an
     /// exercise the reference refuses, to show the program refuses it too.
     pub fn new_with(e: &[u8], r: Option<&Resolved>, cuts: &[u64]) -> Plan {
-        let mut s = Image::start();
+        let (z, al) = challenge(e);
+        let mut s = Image::start_with(z, al);
         let mut segments = Vec::new();
         for &cut in cuts {
             if s.at == arm::DONE || cut <= s.p {
@@ -924,7 +1875,9 @@ impl Plan {
         for sixteen in src.chunks(16) {
             w.push("ex_src", sixteen.to_vec());
         }
-        if !first {
+        if first {
+            w.push("ex_z", vec![seg.from.z, seg.from.al]);
+        } else {
             w.push("ex_s0", seg.from.cells());
             w.push("ex_sw", seg.from.stream_cells());
         }
@@ -969,8 +1922,12 @@ fn byte_units(bytes: u64) -> u64 {
 }
 
 fn streams_taking(s: &Image) -> u64 {
-    s.taking.iter().filter(|&&t| t).count() as u64
+    s.taking.iter().filter(|&&t| t).count() as u64 + u64::from(s.trader.as_ref().is_some_and(|t| t.taking))
 }
+
+/// A trader fold entry's fixed work (its two folds of 256 levels, its key's order), every entry counted as a
+/// relationship's, the heaviest: two a segment, as the fold's own planner places relationship entries (`f_rels`).
+const TRADER_ENTRY: u64 = 110_000;
 
 /// A step's units: its bytes, once for each lazy stream taking them, the value streams' bytes, and its fixed work.
 pub fn units(before: &Image, after: &Image, step: &Step) -> u64 {
@@ -982,7 +1939,24 @@ pub fn units(before: &Image, after: &Image, step: &Step) -> u64 {
         arm::F_TAIL => 6_000,
         arm::F_SIGNATURE => 0,
         arm::P_HEAD | arm::P_END => 4_000,
-        arm::WITNESS => 4_000 + byte_units(96 + 32),
+        arm::WITNESS => 5_000 + byte_units(96 + 32 + WITNESS_BYTES),
+        arm::F_SET => 2_500,
+        arm::PREIMAGE => 9_000,
+        arm::HOP => 3_500,
+        arm::SWAP_TAIL => 3_500,
+        arm::CLOSURE_INDEX => 14_000 + 5_000 * after.nr.unwrap_or(0),
+        arm::TRADER => {
+            if before.trader.as_ref().is_some_and(|t| t.image.at == 0) {
+                6_000
+            } else {
+                TRADER_ENTRY
+            }
+        }
+        arm::CORES => 3_500,
+        arm::CORE => 6_000,
+        arm::ENTRY => 5_000 + if after.at != arm::ENTRY { 12_000 } else { 0 },
+        arm::CLOSURE => 3_000,
+        arm::OBJECT_END => 5_000,
         arm::RECORD => 5_000 + byte_units(96 + 40),
         arm::RECORD_END => 3_000 + byte_units(32),
         arm::PROOF_HEAD => 4_000,
@@ -995,7 +1969,8 @@ pub fn units(before: &Image, after: &Image, step: &Step) -> u64 {
 /// the budget is reached, one byte at least); a segment holds at most one signature, and the segment that holds it
 /// holds no more than `budget.sig` other units.
 pub fn planned_cuts(e: &[u8], r: &Resolved, budget: &Budget) -> Vec<u64> {
-    let mut s = Image::start();
+    let (z, al) = challenge(e);
+    let mut s = Image::start_with(z, al);
     let mut cuts = Vec::new();
     let (mut used, mut has_sig) = (0u64, false);
     loop {
