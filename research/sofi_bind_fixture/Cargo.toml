@@ -1,0 +1,19 @@
+[package]
+name = "sofi_bind_fixture"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Research: the values Core's binding of a SoFi conditional carry is tested over, regenerated from the Core-built vectors through the third program's Rust reference"
+
+# Its own workspace: it reads the vectors (reserve_vectors/vectors) and vault_step's references, and writes nothing.
+[workspace]
+
+[dependencies]
+vault_step = { path = "../leanvm/crates/vault_step" }
+primitives = { package = "stable_primitives", path = "../leanvm/crates/stable_prover/primitives" }
+blake3 = { version = "1.8.7", default-features = false, features = ["pure"] }
+
+[profile.dev]
+opt-level = 1
+overflow-checks = true
