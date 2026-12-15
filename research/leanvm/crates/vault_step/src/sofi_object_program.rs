@@ -12,7 +12,12 @@
 //! whether they decode and what they decode to. It is checked against Core's decoders and, over a vault's three
 //! objects, against Core's `VaultTerms::resolve` on every row of `research/reserve_vectors/vectors/sofi_object.bin`
 //! ([`vault_terms`] is the reader's rule the carry applies to the three facts). Objects longer than [`MAX_OBJECT`]
-//! bytes have no proof.
+//! bytes have no proof, and need none: Core never holds one. Its evidence takes policy and terms bytes only through
+//! `stored_bytes` (`sofi::resolve` `gather`; the SDK's `read_stored_bytes_kept`), whose every member answer is read
+//! under `Bound::Limit(MAX_IMMUTABLE_PAYLOAD_BYTES)` (`storage_node_sdk.rs` `immutable_at`: an answer past 1 MiB is
+//! `Unavailable`), and a member refuses a longer put. Such an object is never `Stored`, so Core's verdict is
+//! `Missing::Policy` (Incomplete), never Invalid; the vector row `r_market_past_bound` reaches Invalid only by
+//! building the evidence directly.
 
 use crate::program::{cells, gp, literal};
 use crate::reference::{D32, h};
