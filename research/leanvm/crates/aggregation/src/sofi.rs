@@ -20,6 +20,7 @@ use vault_step::sofi_object_program as op;
 use vault_step::sofi_setups_program as sp;
 use vault_step::sofi_terms_program as tp;
 use vault_step::sofi_val_program as vp;
+use vault_step::sofi_ws_program as wp;
 
 type D32 = [u8; 32];
 
@@ -105,6 +106,12 @@ pub struct ValSegment<'a> {
     pub fid: D32,
 }
 
+/// The vault side of SoFi validation (mark 31), in one segment: one DLV core's elements and F's identity.
+pub struct WsSegment<'a> {
+    pub side: &'a wp::WsIn,
+    pub fid: D32,
+}
+
 /// One piece of SoFi work a node of the third program does.
 pub enum SofiWork<'a> {
     Claim(&'a ClaimSegment<'a>),
@@ -115,6 +122,7 @@ pub enum SofiWork<'a> {
     Object(&'a ObjectSegment<'a>),
     Terms(&'a TermsSegment<'a>),
     Val(&'a ValSegment<'a>),
+    Ws(&'a WsSegment<'a>),
     /// The range two children state, of the piece `kind` (one of the three SoFi segment kinds): the first (`left`) not
     /// ended, ending where the second (`right`), not at the start, starts. It reads nothing.
     Join { kind: EconomicKind, left: usize, right: usize },
@@ -131,6 +139,7 @@ impl SofiWork<'_> {
             Self::Object(_) => EconomicKind::SofiObjectSegment,
             Self::Terms(_) => EconomicKind::SofiTermsSegment,
             Self::Val(_) => EconomicKind::SofiValSegment,
+            Self::Ws(_) => EconomicKind::SofiWsSegment,
             Self::Join { kind, .. } => *kind,
         }
     }
@@ -155,6 +164,7 @@ pub(crate) fn hints(
             | EconomicKind::SofiObjectSegment
             | EconomicKind::SofiTermsSegment
             | EconomicKind::SofiValSegment
+            | EconomicKind::SofiWsSegment
     ) {
         return Err(AggregateError::InvalidInput("a SoFi join names a SoFi piece"));
     }
@@ -165,6 +175,7 @@ pub(crate) fn hints(
     push("sp_ob", vec![bit(kind == EconomicKind::SofiObjectSegment)]);
     push("sp_te", vec![bit(kind == EconomicKind::SofiTermsSegment)]);
     push("sp_va", vec![bit(kind == EconomicKind::SofiValSegment)]);
+    push("sp_ws", vec![bit(kind == EconomicKind::SofiWsSegment)]);
     let side = |i: usize| {
         child_economic
             .get(i)
@@ -256,6 +267,15 @@ pub(crate) fn hints(
                 }
             }
             (0, 1, None, vp::start(), resolved.fact())
+        }
+        SofiWork::Ws(seg) => {
+            let (streams, resolved) = wp::walk(seg.side, &seg.fid, None);
+            for (name, entries) in streams.into_entries() {
+                for entry in entries {
+                    w.push(&name, entry);
+                }
+            }
+            (0, 1, None, wp::start(), resolved.fact())
         }
         SofiWork::Join { .. } => unreachable!(),
     };
@@ -529,5 +549,17 @@ pub fn val<P: Prover>(op: &vp::Op, ev: &vp::Ev, fid: &D32) -> Result<(vp::Resolv
     let mut out = Proofs { parts: vec![], proofs: vec![], fact, stats: vec![] };
     let seg = ValSegment { op, ev, fid: *fid };
     node::<P>(&mut out, Part::Extends(0), vec![], SofiWork::Val(&seg))?;
+    Ok((resolved, out))
+}
+
+/// The vault side of SoFi validation for one DLV core (`side`) with F's identity `fid` (mark 31), one proof `P`'s
+/// stating F_ws: the side's code over the hinted elements. That FP_op and FP_ev are the products the elements' sources
+/// state, and that (20, the vault, g^code) is the element piece 4 takes, are the carry's comparisons.
+pub fn ws<P: Prover>(side: &wp::WsIn, fid: &D32) -> Result<(wp::Resolved, Proofs), AggregateError> {
+    let (_, resolved) = wp::walk(side, fid, None);
+    let fact = resolved.fact();
+    let mut out = Proofs { parts: vec![], proofs: vec![], fact, stats: vec![] };
+    let seg = WsSegment { side, fid: *fid };
+    node::<P>(&mut out, Part::Extends(0), vec![], SofiWork::Ws(&seg))?;
     Ok((resolved, out))
 }

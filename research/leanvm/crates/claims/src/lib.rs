@@ -172,6 +172,9 @@ pub enum EconomicKind {
     /// Research build, the third program: SoFi validation of a swap, a close or a release over the operation's values
     /// and the evidence's facts, in one segment (`guests/sofi_val.py`), as `AuthoritySegment`, ending with F_val.
     SofiValSegment,
+    /// Research build, the third program: the vault side of SoFi validation, one DLV core's post state and write set
+    /// over the hinted elements, in one segment (`guests/sofi_ws.py`), as `AuthoritySegment`, ending with F_ws.
+    SofiWsSegment,
 }
 
 impl EconomicKind {
@@ -197,6 +200,7 @@ impl EconomicKind {
             Self::SofiObjectSegment => 25,
             Self::SofiTermsSegment => 26,
             Self::SofiValSegment => 30,
+            Self::SofiWsSegment => 31,
         }
     }
 
@@ -217,6 +221,7 @@ impl EconomicKind {
             25 => Some(Self::SofiObjectSegment),
             26 => Some(Self::SofiTermsSegment),
             30 => Some(Self::SofiValSegment),
+            31 => Some(Self::SofiWsSegment),
             _ => None,
         }
     }
