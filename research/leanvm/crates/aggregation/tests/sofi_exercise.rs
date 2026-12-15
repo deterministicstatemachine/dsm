@@ -14,7 +14,12 @@
 //! `vectors/sofi_parent_ref.bin`'s `s_no_parent` (P's parent reference not in the closure: Core's verdict Invalid,
 //! `ParentReferenceNotInClosure`) is proven too, its fact stating the bit 0.
 //!
-//! `SX_ROWS=a,b` proves only those rows; `SX_EVERY=1` prints every proof.
+//! `vectors/sofi_exercise_arms.bin`'s rows are proven too: `a_not_fold` (T° does not fold: Core's `CoreDoesNotFold`,
+//! its fact stating the realize root zero), closes and releases (Valid and Invalid; a release's outcome of 4, 3 and 40
+//! bytes, `a_release_void` the shape of a computed escrow's void result).
+//!
+//! `SX_VECTOR=path` adds the rows of another vector file of the same layout (another branch's exercises, measured
+//! under this reader and planner); `SX_ROWS=a,b` proves only those rows; `SX_EVERY=1` prints every proof.
 
 use aggregation::AggregateError;
 use aggregation::sofi::Part;
@@ -26,9 +31,14 @@ use vault_step::sofi_exercise_program::{self as xp, Plan, arm};
 
 const VECTOR: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_resolution.bin");
 const PARENT_REF: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_parent_ref.bin");
+const ARMS: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_exercise_arms.bin");
 
 const STEP_BOUND: u32 = 16_830;
 const GATE: usize = 1 << 24;
+/// What the planner keeps every proof under the gate by (planner cuts only): a void release with a 4-byte label cut a
+/// segment 741,376 under 2^24 on an earlier planner (feat/sofi-carry, `sofi_release_keyed.bin` `r_void`, budget
+/// 250,000); at this planner's budget it is 2,576,384 under.
+const MARGIN: usize = 1_500_000;
 
 fn committed_of(memory: usize, rows: [usize; 7]) -> usize {
     let l = lean_vm_core::cpu::layout_of(19, memory.next_power_of_two().trailing_zeros() as usize, rows);
@@ -84,11 +94,13 @@ fn every_exercise_the_reader_accepts_is_proven_and_every_one_it_refuses_is_not()
     StableProver::init();
     let only: Option<Vec<String>> = std::env::var("SX_ROWS").ok().map(|v| v.split(',').map(str::to_string).collect());
     let mut exercises: Vec<(String, &[u8], String)> = vec![];
-    for vector in [VECTOR, PARENT_REF] {
+    let extra: Option<&'static [u8]> =
+        std::env::var("SX_VECTOR").ok().map(|p| &*Box::leak(std::fs::read(&p).unwrap_or_else(|e| panic!("{p}: {e}")).into_boxed_slice()));
+    for vector in [VECTOR, PARENT_REF, ARMS].into_iter().chain(extra) {
     let f = vector_fields(vector).expect("the vector's fields");
     let names: Vec<String> = std::str::from_utf8(f["rows"]).unwrap().split(',').map(str::to_string).collect();
     for name in &names {
-        let verdict = String::from_utf8_lossy(f[format!("{name}_verdict").as_str()]).to_string();
+        let verdict = String::from_utf8_lossy(f.get(format!("{name}_verdict").as_str()).copied().unwrap_or(b"")).to_string();
         exercises.push((name.clone(), f[format!("{name}_exercise").as_str()], verdict));
         if let Some(held) = f.get(format!("{name}_held_exercise").as_str()) {
             exercises.push((format!("{name}_held"), held, "held".into()));
@@ -117,6 +129,7 @@ fn every_exercise_the_reader_accepts_is_proven_and_every_one_it_refuses_is_not()
             };
             assert!(s.total_committed < GATE, "{name} {part:?}: {} committed words", s.total_committed);
             assert!(w < GATE, "{name} {part:?}: {w} committed words at the signature bound");
+            assert!(w + MARGIN <= GATE, "{name} {part:?}: {w} committed words, under 2^24 by less than {MARGIN}");
             sigs += usize::from(sig);
             if w > worst {
                 (worst, worst_at) = (w, part);
@@ -137,6 +150,7 @@ fn every_exercise_the_reader_accepts_is_proven_and_every_one_it_refuses_is_not()
         assert_eq!(run.network, xp::Image::start().digest(), "{name}: from the exercise's start");
         assert_eq!(run.genesis, r.fact(), "{name}: the run states the exercise's fact");
         assert_eq!(r.parent_in_closure, name != "s_no_parent", "{name}: the parent bit");
+        assert_eq!(r.realize_root == [0; 32], name == "a_not_fold", "{name}: the realize root zero exactly when T° does not fold");
         worst_all = worst_all.max(worst);
         eprintln!(
             "SX {name:18} bytes={} segments={} proofs={} worst_bound={worst} ({worst_at:?}) margin={} prove_ms_max={ms_max} run_ms={run_ms} core={verdict}",

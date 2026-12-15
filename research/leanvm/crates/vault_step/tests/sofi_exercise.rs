@@ -15,6 +15,11 @@
 //!   (`vectors/sofi_parent_ref.bin`) is a position whose parent reference is not in its closure (Core: Invalid,
 //!   `ParentReferenceNotInClosure`), read with the bit 0, and the bit 0 on `s_swap` is refused.
 //!
+//! - The exercise's arms the other vectors leave out (`vectors/sofi_exercise_arms.bin`, each made by Core with Core's
+//!   verdict): T° that does not fold (`a_not_fold`, Core: `CoreDoesNotFold`), read with the fold bit 0; closes and
+//!   releases (Valid and Invalid, a release's outcome of 4 and of 40 bytes), each read in segments and its operation
+//!   compared with Core's.
+//!
 //! `EX_ROWS` (comma separated) restricts the rows run.
 use std::sync::OnceLock;
 
@@ -28,6 +33,7 @@ use vault_step::sofi_exercise_program::{self as ex, Image, Plan, Streams, arm, p
 const VECTOR: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_resolution.bin");
 const PARENT_REF: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_parent_ref.bin");
 const OPS: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_exercise_op.bin");
+const ARMS: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_exercise_arms.bin");
 /// The vectors `OPS` names (`{vector}:{row}`), as `sofi_exercise_operations_as_core_reads_them` reads them.
 const EXERCISE_VECTORS: [(&str, &[u8]); 7] = [
     ("sofi_resolution", VECTOR),
@@ -462,4 +468,100 @@ fn the_parent_bit_0_on_an_exercise_whose_closure_carries_it_is_refused() {
         let err = run_map(w, io).expect_err("the bit 0 is refused");
         eprintln!("EX the bit 0 at insertion index {ix}: {err}");
     }
+}
+
+/// Every row of the arms' vector: its name, exercise, claim, Core's verdict, whether Core recognizes it (with its
+/// records), P(E)'s operation as Core reads it and the parent's membership.
+fn arms() -> Vec<(String, &'static [u8], &'static [u8], String, bool, &'static [u8], &'static [u8])> {
+    let only: Option<Vec<String>> = std::env::var("EX_ROWS").ok().map(|v| v.split(',').map(str::to_string).collect());
+    let f = vector_fields(ARMS).expect("the arms' fields");
+    std::str::from_utf8(f["rows"])
+        .expect("names")
+        .split(',')
+        .filter(|n| only.as_ref().is_none_or(|o| o.iter().any(|x| x == n)))
+        .map(|n| {
+            let g = |k: &str| f[format!("{n}_{k}").as_str()];
+            (n.to_string(), g("exercise"), g("claim"), String::from_utf8_lossy(g("verdict")).to_string(), g("recognized") == b"yes", g("op"), g("pin"))
+        })
+        .collect()
+}
+
+#[test]
+fn the_arms_core_reaches_are_read_as_core_reads_them() {
+    let rows = arms();
+    assert_eq!(
+        rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
+        ["a_not_fold", "a_close", "a_close_not_owner", "a_close_reserves", "a_release", "a_release_amount", "a_release_long", "a_release_void"]
+            .into_iter()
+            .filter(|n| std::env::var("EX_ROWS").map_or(true, |o| o.split(',').any(|x| x == *n)))
+            .collect::<Vec<_>>()
+    );
+    for (name, e, claim, verdict, recognized, op, pin) in rows {
+        let c = cp::resolve(claim).expect("the row's claim is one Core accepts");
+        let x = ex::resolve(e).unwrap_or_else(|why| panic!("{name}: the reader refuses it ({why}); Core: {verdict}"));
+        x.binds(&c).unwrap_or_else(|why| panic!("{name}: {why}"));
+        assert_eq!(x.records > 0, recognized, "{name}: Core recognizes it exactly when it carries its records");
+        assert_eq!(image_resolved(e, Some(&x)).map(|i| i.fact()), Some(x.fact()), "{name}: the image states the fact");
+        let core = core_operation(op);
+        assert_eq!(x.operation.as_ref(), Some(&core), "{name}: P(E)'s operation");
+        let (z, al) = ex::challenge(e);
+        assert_eq!(x.fp_op, ex::fingerprint(z, &core.elements(al)), "{name}: FP_op");
+        assert_eq!(x.core_products, ex::cells_digest(&core.core_products(z, al)), "{name}: the cores' products");
+        assert_eq!(&[u8::from(x.parent_in_closure)][..], pin, "{name}: the parent bit");
+        // T°'s fold: Core's realize_root refuses exactly a_not_fold's; the reader states the bit 0 and the root zero.
+        assert_eq!(core.fold.is_none(), name == "a_not_fold", "{name}: Core's fold");
+        assert_eq!(core.fold.is_none(), verdict.contains("CoreDoesNotFold"), "{name}: Core's verdict {verdict}");
+        if core.fold.is_none() {
+            assert_eq!(x.realize_root, [0; 32], "{name}: the realize root stated zero");
+        } else {
+            assert_eq!(Some(x.realize_root), core.fold, "{name}: the realize root");
+        }
+        eprintln!("EX {name:18} records={} fold={} core={verdict}", x.records, core.fold.is_some());
+    }
+}
+
+#[test]
+fn the_arms_are_read_in_segments() {
+    for (name, e, _, verdict, ..) in arms() {
+        let x = ex::resolve(e).expect("accepted");
+        let plan = Plan::planned(e, &x);
+        let costs = run_plan(e, Some(&x), &plan, &x.fact()).unwrap_or_else(|why| panic!("{name}: {why}"));
+        eprintln!(
+            "EX {name:18} bytes={} segments={} cycles_max={} memory_max={} core={verdict}",
+            e.len(),
+            plan.segments.len(),
+            costs.iter().map(|c| c.cycles).max().unwrap_or(0),
+            costs.iter().map(|c| c.memory).max().unwrap_or(0)
+        );
+    }
+}
+
+#[test]
+fn the_fold_bit_1_on_t_that_does_not_fold_is_refused() {
+    // a_not_fold's first T° entry's own path folds its pre leaf to another root: a prover stating it folds (ex_dok 1,
+    // with the updated path an honest prover of a folding T° would give) is refused by the pre-root's constraint.
+    let (_, e, ..) = arms().into_iter().find(|r| r.0 == "a_not_fold").expect("a_not_fold");
+    let x = ex::resolve(e).expect("accepted");
+    let plan = Plan::planned(e, &x);
+    let fact = x.fact();
+    let zero = F128::new(0, 0);
+    let k = (0..plan.segments.len())
+        .find(|&k| hints(e, Some(&x), &plan, k).into_entries().get("ex_dok").is_some_and(|d| d.iter().any(|v| v[0] == zero)))
+        .expect("the segment of the entry that does not fold");
+    let (from, to) = plan.digests(k, &fact);
+    let io = statement(k == 0, k + 1 == plan.segments.len(), &from, &to);
+    let honest = hints(e, Some(&x), &plan, k).into_entries();
+    // The entry that does not fold is T°'s first: no updated path is hinted before it in its segment.
+    assert!(honest.get("sf_upd").is_none_or(|u| u.is_empty()) || plan.segments[k].from.trader.as_ref().is_none_or(|t| t.image.entry == 0));
+    assert!(run_map(honest.clone(), io).is_ok(), "the honest segment");
+    let mut w = honest;
+    let doks = w.get_mut("ex_dok").expect("the fold bits");
+    let at = doks.iter().position(|v| v[0] == F128::new(0, 0)).expect("the entry that does not fold");
+    doks[at] = vec![F128::new(1, 0)];
+    // Its ex_dsl becomes its sf_upd (zeros: no updated path makes the pre leaf fold to a root it does not fold to).
+    let dsl = w.get_mut("ex_dsl").expect("the differing cell");
+    dsl.remove(0);
+    w.entry("sf_upd".into()).or_default().insert(0, vec![F128::new(0, 0); 512]);
+    let err = run_map(w, io).expect_err("the bit 1 is refused");
+    eprintln!("EX the fold bit 1 on a_not_fold: {err}");
 }

@@ -694,7 +694,7 @@ pub struct OpView {
     pub t_pre_root: D32,
     pub entries: Vec<OpEntry>,
     pub t_digest: D32,
-    /// `realize_root(T°, E)`: this reader checks T°'s fold, so it always has one.
+    /// `realize_root(T°, E)`, none when T°'s entries do not fold to its pre-root (Core's `CoreDoesNotFold`).
     pub fold: Option<D32>,
     pub cores: Vec<OpCore>,
     /// The `TraderPreBalance` addresses the closure names, in reference order.
@@ -904,8 +904,8 @@ fn op_entries(x: &[u8], mut at: usize, n: usize) -> Vec<OpEntry> {
 }
 
 /// P(E)'s part of piece 4's `Op` (the preimage `x`, which [`preimage`] accepted and gave `pe`; the fold
-/// `realize_root(T°, E)`).
-fn op_view(x: &[u8], pe: &Preimage, realize: D32) -> OpView {
+/// `realize_root(T°, E)`, none when T° does not fold).
+fn op_view(x: &[u8], pe: &Preimage, realize: Option<D32>) -> OpView {
     let b0 = 4;
     let lg = |at: usize| OpLeg { vault: d32_or_zero(x, at), parent: d32_or_zero(x, at + 32), setup: d32_or_zero(x, at + 64) };
     let body = match x[b0 + 1] {
@@ -986,7 +986,7 @@ fn op_view(x: &[u8], pe: &Preimage, realize: D32) -> OpView {
         t_pre_root: d32_or_zero(x, t0 + 76),
         entries: op_entries(x, t0 + 112, ne),
         t_digest: h(fold::TAG_TRADER_CORE, &[&x[t0..t1]]),
-        fold: Some(realize),
+        fold: realize,
         cores,
         named: pe.refs.iter().filter(|r| r.kind == 0 && r.class == 3).map(|r| r.content[2..34].try_into().expect("32")).collect(),
     }
@@ -1245,8 +1245,8 @@ pub fn resolve(exercise: &[u8]) -> Result<Resolved, Refused> {
         return Err("P's legs are not the preimage's");
     }
     let tr = &pre[pe.trader.0..pe.trader.1];
-    let folded = fold::resolve(tr, &e)?;
-    let view = op_view(pre, &pe, folded.realize_root);
+    let (folded, t_folds) = fold::read(tr, &e)?;
+    let view = op_view(pre, &pe, t_folds.then_some(folded.realize_root));
     let (z, al) = challenge(exercise);
     // Witnesses.
     let n = c.u32()?;
@@ -2583,7 +2583,7 @@ impl Image {
                 self.pref = *blake3::hash(&pref).as_bytes();
                 self.refs = refs;
                 self.nr = Some(nr);
-                let reading = core_len(e, qe as usize, 112).ok().and_then(|tl| fold::resolve(&e[qe as usize..qe as usize + tl], &self.e).ok());
+                let reading = core_len(e, qe as usize, 112).ok().and_then(|tl| fold::read(&e[qe as usize..qe as usize + tl], &self.e).ok()).map(|(r, _)| r);
                 self.trader = Some(Trader { at: qe, image: fold::Image::start(&self.e), taking: true, reading });
                 self.p = qe;
                 self.run = 0;
@@ -2610,8 +2610,12 @@ impl Image {
                     k[0] = k[0] * (self.z + horner(self.al, &c));
                 }
                 let core = &e[(t.at as usize).min(e.len())..];
-                // The fold's hints are its own names (sf_*, es_meet), popped by its arms in this order.
-                t.image.step(core, t.reading.as_ref(), hints.as_deref_mut());
+                // The fold's hints are its own names (sf_*, es_meet) and its fold's (ex_dok, ex_dsl), popped by its arms
+                // in this order. Whether every entry so far folds is EX_DO's (dead until the first DLV core).
+                if head {
+                    self.dok = Some(true);
+                }
+                t.image.step_folding(core, t.reading.as_ref(), hints.as_deref_mut(), &mut self.dok);
                 if head {
                     self.t_entries = t.image.run;
                     k[1] = gp(t.image.run);
@@ -2633,6 +2637,11 @@ impl Image {
                 self.bal = Some(self.values[RL].finalize());
                 self.values[RL] = Hash::default();
                 // T°'s head element (tag 6), a factor of FP_op; FP_op and the membership bit move to the fold's cells.
+                // T° that does not fold states the fold bit 0 and the realize root zero.
+                let t_folds = self.dok == Some(true);
+                if let Some(t) = self.trader.as_mut().filter(|_| !t_folds) {
+                    t.image.running = [0; 32];
+                }
                 if let Some(t) = self.trader.as_ref() {
                     let k = self.kx.unwrap_or_default();
                     let im = &t.image;
@@ -2642,7 +2651,7 @@ impl Image {
                     c.push(F128::new(im.position, 0));
                     c.extend(cells(&im.pre_root));
                     c.extend(cells(&self.ct));
-                    c.push(F128::new(1, 0));
+                    c.push(F128::new(u64::from(t_folds), 0));
                     c.extend(cells(&im.running));
                     c.extend([k[1], gp(n), k[2]]);
                     self.fpop = k[0] * (self.z + horner(self.al, &c));

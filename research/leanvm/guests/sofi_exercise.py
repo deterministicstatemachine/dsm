@@ -1096,9 +1096,93 @@ def ex_cidx(src, kb, s, t):
     return 1
 
 
+def ex_sfe(src, kb, s, t, xs, xt):
+    # One entry of T° (sofi_fold.py's sf_entry on the fold's cells s, t), its fold stated in EX_DO (xs, xt: the
+    # exercise's cells) instead of asserted, as a DLV core's is (ex_dfold): while every entry before it folds, its own
+    # path folds its pre leaf to the pre-root and by its path in the tree after the entries before it (hinted) its pre
+    # leaf folds to the running root and its post leaf to the next; or its own path folds its pre leaf to another root
+    # (Core's batch fold refuses the entries: CoreDoesNotFold) and nothing more is folded.
+    p = s[1]
+    assert s[GEN ** SF_AT] == GEN ** FT_ENTRY
+    up = HeapBuf(512)
+    nib = nib_table()
+    bt = bit_table()
+    node_m = HeapBuf(4)
+    leaf_m = HeapBuf(4)
+    for c in unroll(0, 4):
+        node_m[GEN ** c] = NODE_M[c]
+        leaf_m[GEN ** c] = LEAF_M[c]
+    w = sf_at(src, p)
+    cg = hint_witness("sf_class")
+    assert log(cg) < 3
+    assert w[0] == 1
+    assert w[1] == GEN ** 78 * cg
+    assert w[2] == 1
+    assert w[3] == GEN
+    e = HeapBuf(2)
+    e[1] = s[GEN ** SF_E]
+    e[GEN] = s[GEN ** (SF_E + 1)]
+    k0, k1, a0, a1, b0, b1, pc = match(log(cg), range(0, 3), lambda c: sf_entry_at(src, kb, p, e, leaf_m, c))
+    wc = sf_at(src, pc)
+    assert wc[0] == 1
+    assert wc[1] == 1
+    assert wc[2] == GEN
+    assert wc[3] == 1
+    kp, kd = value_nibbles(k0, k1, nib)
+    rb = es_key_bits(kd, bt)
+    if s[GEN ** SF_HAS] == GEN:
+        qp, qd = value_nibbles(s[GEN ** SF_PV], s[GEN ** (SF_PV + 1)], nib)
+        rq = es_key_bits(qd, bt)
+        es_order(rq, rb)
+    if xs[GEN ** EX_DO] == 1:
+        path = as_take(src, pc * GEN ** 4, GEN ** 512)
+        r0, r1, x0, x1 = es_fold(rb, path, a0, a1, b0, b1, node_m)
+        ok = hint_witness("ex_dok")
+        assert ok * ok == ok
+        if ok == 1:
+            assert r0 == s[GEN ** SF_PRE]
+            assert r1 == s[GEN ** (SF_PRE + 1)]
+            hint_witness(up[0:512], "sf_upd")
+            u0, u1, n0, n1 = es_fold(rb, up, a0, a1, b0, b1, node_m)
+            assert u0 == s[GEN ** SF_RR]
+            assert u1 == s[GEN ** (SF_RR + 1)]
+            t[GEN ** SF_RR] = n0
+            t[GEN ** (SF_RR + 1)] = n1
+            xt[GEN ** EX_DO] = 1
+        else:
+            done = ex_dne(r0, r1, s[GEN ** SF_PRE], s[GEN ** (SF_PRE + 1)])
+            t[GEN ** SF_RR] = s[GEN ** SF_RR]
+            t[GEN ** (SF_RR + 1)] = s[GEN ** (SF_RR + 1)]
+            xt[GEN ** EX_DO] = GEN
+    else:
+        t[GEN ** SF_RR] = s[GEN ** SF_RR]
+        t[GEN ** (SF_RR + 1)] = s[GEN ** (SF_RR + 1)]
+        xt[GEN ** EX_DO] = GEN
+    run = s[GEN ** SF_RUN] / GEN
+    if run == 1:
+        t[GEN ** SF_AT] = GEN ** FT_DONE
+    else:
+        t[GEN ** SF_AT] = GEN ** FT_ENTRY
+    t[1] = pc * GEN ** 8196
+    t[GEN ** SF_RUN] = run
+    t[GEN ** SF_PV] = k0
+    t[GEN ** (SF_PV + 1)] = k1
+    t[GEN ** SF_HAS] = GEN
+    sf_keep(s, t, SF_PV, SF_RR + 2, 0, 0)
+    return 1
+
+
+def ex_sfh(src, kb, s, t, xt):
+    # T°'s head (sf_head); every entry folds so far.
+    done = sf_head(src, kb, s, t)
+    xt[GEN ** EX_DO] = 1
+    return 1
+
+
 def ex_tc(src, kb, s, t):
-    # One step of the trader fold over T° (sofi_fold.py's head or entry, on the fold's own cells): c_T°'s stream, the
-    # entries' order, each path at the pre-root, the running root. The exercise's position follows the fold's.
+    # One step of the trader fold over T° (sofi_fold.py's head, or ex_sfe, on the fold's own cells): c_T°'s stream, the
+    # entries' order, each path at the pre-root or the first that is not (EX_DO), the running root. The exercise's
+    # position follows the fold's.
     p = s[1]
     assert s[GEN ** EX_AT] == GEN ** XT_TC
     sb = s * GEN ** EX_SFB
@@ -1107,7 +1191,7 @@ def ex_tc(src, kb, s, t):
     kf = kb[GEN ** XK_FOLD]
     sa = sb[GEN ** SF_AT]
     assert log(sa) < 2
-    done = match(log(sa), range(0, 1), lambda k: sf_head(src, kf, sb, tb), range(1, 2), lambda k: sf_entry(src, kf, sb, tb))
+    done = match(log(sa), range(0, 1), lambda k: ex_sfh(src, kf, sb, tb, t), range(1, 2), lambda k: ex_sfe(src, kf, sb, tb, s, t))
     # A mutation's or a read's (kind, key, pre, post), a read's value both, an item of the trader balances (piece 7);
     # its class is the one the fold's entry checked. Each entry's element a factor of FP_op: tag 7 of piece 4's
     # Op::elements, (7, g^k, g^kind, four values: a mutation's key, pre, post, zero; a read's key, value, zero, zero; a
@@ -1158,7 +1242,7 @@ def ex_tc(src, kb, s, t):
         ex_ctl(t, np, GEN ** XT_VN, s[GEN ** EX_RUN])
     else:
         ex_ctl(t, np, GEN ** XT_TC, s[GEN ** EX_RUN])
-    ex_keep(s, t, EX_SFB, EX_SFB + SF_STW, EX_RL, EX_RL + 1, EX_KEY, EX_KEY + 2, 0, 0, 0, 0, 0, 0)
+    ex_keep(s, t, EX_SFB, EX_SFB + SF_STW, EX_RL, EX_RL + 1, EX_KEY, EX_KEY + 2, EX_DO, EX_DO + 1, 0, 0, 0, 0)
     return 1
 
 
@@ -1181,7 +1265,8 @@ def ex_vn(src, kb, s, t):
     bd = ss_final(s[GEN ** EX_RL])
     t[GEN ** EX_RL] = kb * GEN ** XK_E0
     # T°'s head element, a factor of FP_op: tag 6 of piece 4's Op::elements, (6, G, DevID, position, pre-root, c_T°,
-    # folds (T°'s fold is checked, so 1), the fold, g^|entries|, g^|cores|, g^|named pre-balances|). FP_op and the
+    # folds (EX_DO: 1 when every entry folds, then the fold; else 0 and zero, the realize root stated zero too),
+    # g^|entries|, g^|cores|, g^|named pre-balances|). FP_op and the
     # membership bit move to the fold's entries-left and has-previous cells (dead from here on): the F key's cells
     # carry each DLV core's work.
     c6 = HeapBuf(16)
@@ -1190,9 +1275,18 @@ def ex_vn(src, kb, s, t):
         c6[GEN ** (1 + i)] = sb[GEN ** (SF_G + i)]
     c6[GEN ** 8] = ct[0]
     c6[GEN ** 9] = ct[1]
-    c6[GEN ** 10] = 1
-    c6[GEN ** 11] = sb[GEN ** SF_RR]
-    c6[GEN ** 12] = sb[GEN ** (SF_RR + 1)]
+    rr = StackBuf(2)
+    if s[GEN ** EX_DO] == 1:
+        c6[GEN ** 10] = 1
+        rr[0] = sb[GEN ** SF_RR]
+        rr[1] = sb[GEN ** (SF_RR + 1)]
+    else:
+        assert s[GEN ** EX_DO] == GEN
+        c6[GEN ** 10] = 0
+        rr[0] = 0
+        rr[1] = 0
+    c6[GEN ** 11] = rr[0]
+    c6[GEN ** 12] = rr[1]
     c6[GEN ** 13] = s[GEN ** (EX_KEY + 1)]
     c6[GEN ** 14] = n
     c6[GEN ** 15] = s[GEN ** (EX_KEY + 2)]
@@ -1217,6 +1311,10 @@ def ex_vn(src, kb, s, t):
             tb[GEN ** i] = fo
         elif const(i == SF_HAS):
             tb[GEN ** i] = s[GEN ** (EX_KEY + 3)]
+        elif const(i == SF_RR):
+            tb[GEN ** i] = rr[0]
+        elif const(i == SF_RR + 1):
+            tb[GEN ** i] = rr[1]
         else:
             tb[GEN ** i] = sb[GEN ** i]
     ex_keep(s, t, EX_GM, EX_GM + 1, EX_CT, EX_CT + 2, EX_VPH, EX_VPV + 2, EX_SFB, EX_SFB + SF_STW, EX_RL, EX_RL + 1, 0, 0)

@@ -300,12 +300,17 @@ fn the_economic_program_is_pinned() {
 /// the named pre-balances); each DLV core's product (its hop, its own and its entries' elements, piece 5's) an item of
 /// a value stream; whether P's parent reference is in the closure (non-membership by the closure's strict order). F_ex
 /// 47 cells. 324,763 instructions at 2^19. Was dd7b65524183e3aad7f459bc1e01c5577c40e7dd4752132ae80e17a9bc073b4d.
+///
+/// Re-pinned for T° that does not fold: the exercise states T°'s fold in EX_DO (`ex_sfe`, as a DLV core's) instead of
+/// asserting it, FP_op's tag-6 folds cell 0 and the realize root zero when an entry's own path folds its pre leaf to
+/// another root (Core's `CoreDoesNotFold`). 325,115 instructions at 2^19. Was
+/// 088a9162ba457dd02232e91dbdd2109b6273f0720e4eb995d4e5d2495dcedfd9.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "088a9162ba457dd02232e91dbdd2109b6273f0720e4eb995d4e5d2495dcedfd9";
+const THIRD_PROGRAM_IV: &str = "813345093284e4764156a2d497a0c7e612d857595a90f883fb2d7815dd604528";
 
 const SECOND_PROGRAM_IV: &str = "4b78e77f03b8a77b07a11acc6696c357222e273dbc731cb3ea12911d6818e3c7";
 

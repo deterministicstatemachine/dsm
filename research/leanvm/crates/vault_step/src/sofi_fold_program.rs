@@ -183,6 +183,18 @@ pub fn relationship_value(vault: &D32, leaf: &D32) -> D32 {
 /// `ECONOMIC_SMT_HEIGHT` siblings, nothing after), the keys strictly ascending, then the batch fold of
 /// `trader_fold_entries(T°, E)` checked against the pre-root, giving the root after.
 pub fn resolve(core: &[u8], e: &D32) -> Result<Resolved, Refused> {
+    let (r, folds) = read(core, e)?;
+    if !folds {
+        return Err("the entries do not fold to the pre-root");
+    }
+    Ok(r)
+}
+
+/// T° as [`resolve`] decodes it, and whether its entries fold to its pre-root (`fold_core`'s verdict): the exercise
+/// reader states this instead of refusing (Core's `CoreDoesNotFold` is then piece 4's). Every entry's own path folds
+/// its pre leaf to the pre-root exactly when Core's batch fold accepts the entries (one tree under collision
+/// resistance); when they do not fold the realize root is zero (no BLAKE3 output).
+pub fn read(core: &[u8], e: &D32) -> Result<(Resolved, bool), Refused> {
     let mut i = 0;
     if take(core, &mut i, 4)? != [0x00, 0x51, 0x00, 0x01] {
         return Err("not a trader core");
@@ -231,20 +243,39 @@ pub fn resolve(core: &[u8], e: &D32) -> Result<Resolved, Refused> {
     if i != core.len() {
         return Err("trailing bytes");
     }
-    let (pre, post) = crate::reference::batch_fold(&entries)?;
-    if pre != pre_root {
-        return Err("the entries do not fold to the pre-root");
+    let folds = entries.iter().all(|f| own_root(f) == pre_root);
+    let realize_root = if folds {
+        let (pre, post) = crate::reference::batch_fold(&entries)?;
+        if pre != pre_root {
+            return Err("the entries do not fold to the pre-root");
+        }
+        post
+    } else {
+        [0; 32]
+    };
+    Ok((
+        Resolved {
+            core_digest: h(TAG_TRADER_CORE, &[core]),
+            genesis,
+            device,
+            position,
+            pre_root,
+            external_commitment: *e,
+            realize_root,
+            entries,
+        },
+        folds,
+    ))
+}
+
+/// The root an entry's own path folds its pre leaf to.
+pub fn own_root(f: &FoldEntry) -> D32 {
+    let mut node = crate::reference::leaf_node(&f.key, f.pre.as_ref());
+    for level in (0..HEIGHT).rev() {
+        let sibling = f.path[HEIGHT - 1 - level];
+        node = if get_bit(&f.key, level) == 0 { crate::reference::econ_node(&node, &sibling) } else { crate::reference::econ_node(&sibling, &node) };
     }
-    Ok(Resolved {
-        core_digest: h(TAG_TRADER_CORE, &[core]),
-        genesis,
-        device,
-        position,
-        pre_root,
-        external_commitment: *e,
-        realize_root: post,
-        entries,
-    })
+    node
 }
 
 /// Entry `i`'s path in the tree after the entries before it took their post leaves (`sf_upd`), leaf to root: at a
@@ -374,6 +405,18 @@ impl Image {
     /// The program's next step over `core`, with `r` the reference's reading of it (for the leaves and the updated
     /// paths the hints name). `None` at the core's end.
     pub fn step(&mut self, core: &[u8], r: Option<&Resolved>, hints: Option<&mut Streams>) -> Option<Step> {
+        self.step_in(core, r, hints, None)
+    }
+
+    /// The exercise reader's step over T° (`ex_tc`, `ex_sfe`): as [`Self::step`], but each entry's fold is stated in
+    /// `folds` (`EX_DO`: `Some(true)` every entry so far folds to the pre-root) instead of asserted: while every entry
+    /// before it folds, an entry's own path folds its pre leaf to the pre-root (`ex_dok` 1, then its updated path) or
+    /// to another root (`ex_dok` 0, the cell that differs `ex_dsl`), and after one does not nothing more is folded.
+    pub fn step_folding(&mut self, core: &[u8], r: Option<&Resolved>, hints: Option<&mut Streams>, folds: &mut Option<bool>) -> Option<Step> {
+        self.step_in(core, r, hints, Some(folds))
+    }
+
+    fn step_in(&mut self, core: &[u8], r: Option<&Resolved>, hints: Option<&mut Streams>, folds: Option<&mut Option<bool>>) -> Option<Step> {
         let from = self.p;
         let mut out: Vec<(String, Vec<F128>)> = Vec::new();
         let mut push = |name: &str, v: Vec<F128>| out.push((name.to_string(), v));
@@ -422,12 +465,28 @@ impl Image {
                 if let Some(prev) = self.pv {
                     push("es_meet", meet(&prev, &entry_key));
                 }
+                let ok = match folds {
+                    None => true,
+                    Some(state) if *state == Some(true) => {
+                        let own = r.and_then(|r| r.entries.get(self.entry)).map_or(self.pre_root, own_root);
+                        let ok = own == self.pre_root;
+                        push("ex_dok", vec![bit(ok)]);
+                        if !ok {
+                            push("ex_dsl", vec![bit(own[..16] == self.pre_root[..16])]);
+                            *state = Some(false);
+                        }
+                        ok
+                    }
+                    Some(_) => false,
+                };
                 let up = match r {
-                    Some(r) if self.entry < r.entries.len() => updated_path(&r.entries, self.entry),
+                    Some(r) if ok && self.entry < r.entries.len() => updated_path(&r.entries, self.entry),
                     _ => vec![[0; 32]; HEIGHT],
                 };
-                push("sf_upd", path_cells(&up));
-                if let Some(f) = r.and_then(|r| r.entries.get(self.entry)) {
+                if ok {
+                    push("sf_upd", path_cells(&up));
+                }
+                if let Some(f) = r.and_then(|r| r.entries.get(self.entry)).filter(|_| ok) {
                     let mut leaf = crate::reference::leaf_node(&f.key, f.post.as_ref());
                     for level in (0..HEIGHT).rev() {
                         let sibling = up[HEIGHT - 1 - level];
