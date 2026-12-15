@@ -136,6 +136,18 @@ fn step_node(worst: &mut Worst, what: &str, parent: Option<&Proven>, step: &Econ
         .unwrap_or_else(|e| panic!("{what}: {e}"));
     assert!(proof.verify_economic(&claims), "{what}: the proof verifies");
     worst.take(what, &stats, t.elapsed().as_millis(), None);
+    if std::env::var_os("DBG_STEP_LAYOUT").is_some() {
+        let base = committed_of(stats.memory_used, stats.table_heights);
+        let down = |n: usize| if n.is_power_of_two() { n / 2 } else { n.next_power_of_two() / 2 };
+        let mut line = format!("LAYOUT {what}: memory={} rows={:?} committed={base}", stats.memory_used, stats.table_heights);
+        line += &format!(" mem_down={}", base as i64 - committed_of(down(stats.memory_used), stats.table_heights) as i64);
+        for t in 0..7 {
+            let mut r = stats.table_heights;
+            r[t] = down(r[t]);
+            line += &format!(" t{t}_down={}", base as i64 - committed_of(stats.memory_used, r) as i64);
+        }
+        eprintln!("{line}");
+    }
     (claims, proof)
 }
 
