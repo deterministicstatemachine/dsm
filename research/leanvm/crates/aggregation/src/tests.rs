@@ -251,6 +251,10 @@ const FIRST_PROGRAM_IV: &str = "7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa
 /// (9778b8cea); this program's source unchanged, 469,532 instructions. Was
 /// a5a640e82b5b3dc8d8359c0c1f65f4e021bbc62649eef4da3a52e0d4075af1b3 (and, on feat/sofi-proofs,
 /// 4b78e77f03b8a77b07a11acc6696c357222e273dbc731cb3ea12911d6818e3c7).
+///
+/// Re-pinned for the third program's seed after F_val states the release's outcome element and g^branch and F_ws the
+/// state's slots and the market (the ladder's facts); this program's source unchanged. Was
+/// 8c29dadb38434a13890b32f7ce44b827eb994b3f697202dce915677302f4f149.
 #[test]
 fn the_economic_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V2), SECOND_PROGRAM_IV);
@@ -439,14 +443,18 @@ fn the_economic_program_is_pinned() {
 /// beside each other, and the carry's facts node opening the exercise's 47 cells (was 39). 343,677 instructions
 /// (349,671 compiled for 2^19). Was 962b6aea9416726b65f5322d9fb3b9b9dab504daae37bd62db91b72e99ad447d on
 /// feat/sofi-proofs and 62807131868cb4e56cd30acb79482477864856444edfc961ccd194ee4e660933 on feat/sofi-carry.
+///
+/// Re-pinned for the ladder's facts: F_val's 10 cells (the release's outcome element, g^branch) and F_ws's 21 (the
+/// state's three slots, a swap's market). 343,725 instructions
+/// (349,719 compiled for 2^19). Was 1b273dfb5e2ae1407ea9f4d2c38db907b71dd942fba9fc3a53e47de85e6db8cc.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "1b273dfb5e2ae1407ea9f4d2c38db907b71dd942fba9fc3a53e47de85e6db8cc";
+const THIRD_PROGRAM_IV: &str = "e7254aeb038237e1106019b79c512030390a8571c4f59f1bbc4df1b9030b7da9";
 
-const SECOND_PROGRAM_IV: &str = "8c29dadb38434a13890b32f7ce44b827eb994b3f697202dce915677302f4f149";
+const SECOND_PROGRAM_IV: &str = "df15b722ffbf3eb539250796894c88eb0f0975af86a76f1ffaaf41dcc8f02233";
 
 /// Beta's vault program as the vault engine (`leanvm-b3`, main) computes its IV, measured on main's build.
 const BETA_VAULT_ENGINE_FIRST_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";

@@ -278,7 +278,7 @@ def ws_segment():
     hp = HeapBuf(13)
     tm = HeapBuf(5)
     en = HeapBuf(ne ** 16 * GEN ** 16)
-    fb = HeapBuf(12)
+    fb = HeapBuf(23)
     pe = HeapBuf(ne * GEN)
     zero = HeapBuf(16)
     g2 = HeapBuf(16)
@@ -397,6 +397,12 @@ def ws_segment():
     fb[GEN ** 8] = v0
     fb[GEN ** 9] = v1
     fb[GEN ** 10] = ws[1]
-    fb[GEN ** 11] = 0
-    e0, e1 = ss_hash(kw, fb, GEN ** (16 * 10))
+    # The state's three slots and a swap's market (token a, token b, fee; zeros otherwise), for the carry's ladder to
+    # hold to the policy objects' or the escrow terms' facts.
+    for i in unroll(0, 6):
+        fb[GEN ** (11 + i)] = st[GEN ** (5 + i)]
+    for i in unroll(0, 5):
+        fb[GEN ** (17 + i)] = tm[GEN ** i] * isw
+    fb[GEN ** 22] = 0
+    e0, e1 = ss_hash(kw, fb, GEN ** (16 * 21))
     return 1, 1, WS_START0, WS_START1, e0, e1

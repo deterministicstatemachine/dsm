@@ -1276,7 +1276,7 @@ def va_segment():
     nm = HeapBuf(nn ** 2 * GEN ** 2)
     vr = HeapBuf(nv ** 64 * GEN ** 64)
     pb = HeapBuf(np ** 16 * GEN ** 16)
-    fb = HeapBuf(10)
+    fb = HeapBuf(12)
     fp = HeapBuf(10)
     hint_witness(zz[0:2], "va_z")
     hint_witness(hd[0:12], "va_h")
@@ -1403,6 +1403,15 @@ def va_segment():
     fb[GEN ** 6] = a
     fb[GEN ** 7] = fo
     fb[GEN ** 8] = fe
-    fb[GEN ** 9] = 0
-    e0, e1 = ss_hash(kb, fb, GEN ** (16 * 8))
+    # The release's outcome element horner(al, [o0, o1, o2, o3, g^len]) (zero for a swap or a close), for the carry's
+    # ladder to hold to the terms' query or the duel's label; then g^branch.
+    oe = StackBuf(1)
+    if irl == 1:
+        oe[0] = bd[GEN ** 9] + al * (bd[GEN ** 10] + al * (bd[GEN ** 11] + al * (bd[GEN ** 12] + al * bd[GEN ** 13])))
+    else:
+        oe[0] = 0
+    fb[GEN ** 9] = oe[0]
+    fb[GEN ** 10] = bd[1]
+    fb[GEN ** 11] = 0
+    e0, e1 = ss_hash(kb, fb, GEN ** (16 * 10))
     return 1, 1, VA_START0, VA_START1, e0, e1

@@ -1124,18 +1124,41 @@ pub struct Resolved {
     pub outcome: Outcome,
     pub fp_op: F128,
     pub fp_ev: F128,
+    /// A release's outcome, `horner(al, [its first 64 bytes as four cells, g^len])` (zero for a swap or a close): the
+    /// conditional carry's ladder holds it to the escrow terms' query, or the duel's label, of the release's vault.
+    pub outcome_element: F128,
+    /// B's branch: 0 a swap, 1 a close, 2 a release.
+    pub branch: u8,
+}
+
+/// `horner(al, [o0, o1, o2, o3, g^len])` of a release's outcome (its first 64 bytes, zero-padded, and g^its length);
+/// zero for another branch.
+pub fn outcome_element(op: &Op, al: F128) -> F128 {
+    match &op.body {
+        Body::Release { outcome, .. } => horner(al, &outcome_cells(outcome)),
+        _ => F128::new(0, 0),
+    }
+}
+
+/// B's branch number.
+pub fn branch(op: &Op) -> u8 {
+    match &op.body {
+        Body::Swap { .. } => 0,
+        Body::Close { .. } => 1,
+        Body::Release { .. } => 2,
+    }
 }
 
 impl Resolved {
-    /// F_val's 8 cells: the key, z, al, valid (1) or not (0), the reason (Core's discriminant, 0 when valid), FP_op,
-    /// FP_ev.
+    /// F_val's 10 cells: the key, z, al, valid (1) or not (0), the reason (Core's discriminant, 0 when valid), FP_op,
+    /// FP_ev, the release's outcome element ([`outcome_element`]), g^branch.
     pub fn fact_cells(&self) -> Vec<F128> {
         let mut c = cells(&h(TAG_FACT, &[])).to_vec();
         let (valid, reason) = match self.outcome {
             Outcome::Invalid(r) => (0, u64::from(r)),
             _ => (1, 0),
         };
-        c.extend([self.z, self.al, int(valid), int(reason), self.fp_op, self.fp_ev]);
+        c.extend([self.z, self.al, int(valid), int(reason), self.fp_op, self.fp_ev, self.outcome_element, gp(u64::from(self.branch))]);
         c
     }
 
@@ -2176,6 +2199,8 @@ pub fn walk(op: &Op, ev: &Ev, fid: &D32, forge: Option<Forge>) -> (Streams, Reso
         outcome,
         fp_op: fingerprint(z, &op.elements(al)),
         fp_ev: fingerprint(z, &ev.elements(al, &vaults)),
+        outcome_element: outcome_element(op, al),
+        branch: branch(op),
     };
     (s, resolved)
 }

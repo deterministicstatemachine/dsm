@@ -404,15 +404,28 @@ pub struct Resolved {
     pub fp_ev: F128,
     pub vault: D32,
     pub code: u8,
+    /// The state's three slots (market, fee, release), as FP_ev's state element holds them: the conditional carry's
+    /// ladder holds each to the policy object's or the escrow terms' fact it takes for the vault.
+    pub slots: [D32; 3],
+    /// A swap's market (token a, token b, fee), as FP_ev's market element holds it; none for a close or a release.
+    pub market: Option<(D32, D32, u32)>,
 }
 
 impl Resolved {
-    /// F_ws's 10 cells: the key, z, al, g^branch, FP_op, FP_ev, the vault, g^code.
+    /// F_ws's 21 cells: the key, z, al, g^branch, FP_op, FP_ev, the vault, g^code, the state's three slots, the
+    /// market's token a, token b and fee (an integer cell; zeros without a market).
     pub fn fact_cells(&self) -> Vec<F128> {
         let mut c = cells(&h(TAG_FACT, &[])).to_vec();
         c.extend([self.z, self.al, gp(u64::from(self.branch)), self.fp_op, self.fp_ev]);
         c.extend(cells(&self.vault));
         c.push(gp(u64::from(self.code)));
+        for d in &self.slots {
+            c.extend(cells(d));
+        }
+        let (a, b, fee) = self.market.unwrap_or(([0; 32], [0; 32], 0));
+        c.extend(cells(&a));
+        c.extend(cells(&b));
+        c.push(int(u64::from(fee)));
         c
     }
 
@@ -692,6 +705,8 @@ pub fn walk(x: &WsIn, fid: &D32, forge: Option<Forge>) -> (Streams, Resolved) {
         fp_ev: fingerprint(z, &x.ev_elements(al)),
         vault: x.core.vault,
         code,
+        slots: x.state.slots,
+        market: if x.branch == 0 { x.market } else { None },
     };
     (s, resolved)
 }
