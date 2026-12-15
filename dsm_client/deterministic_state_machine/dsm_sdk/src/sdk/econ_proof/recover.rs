@@ -13,7 +13,9 @@
 //!   from the statement of the carry published under its locator whose root is the one the replay admitted there, and
 //!   the siblings rebuilt from them are kept only when they fold, with the next leaf empty, to the history root the
 //!   verified head carry states. That fold authenticates every entry read; an entry a carry did not publish cannot be
-//!   rebuilt, and the recovery says which position is missing.
+//!   rebuilt, and the recovery says which position is missing. Every step kind the prover carries publishes its carry
+//!   under the device's own locator (a debit or a burn with its objects, a credit, a faucet claim at any position, a
+//!   token creation), so the entries of all of them are read the same way, and the head may be any of them.
 //!
 //! Nothing here accepts anything: acceptance stays Core's, through carries, and a recovered carry is only the parent the
 //! device's next carry is proven from.

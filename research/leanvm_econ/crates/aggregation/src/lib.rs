@@ -42,6 +42,7 @@ mod child;
 mod claim_pool;
 mod coverage;
 mod deferred;
+pub mod authority;
 pub mod endpoint;
 mod error;
 mod guest;
@@ -49,10 +50,12 @@ mod hints;
 mod node;
 mod placeholders;
 mod proof;
+pub mod release;
 pub mod reserve;
 #[cfg(any(test, feature = "signers-cache"))]
 pub mod signers_cache;
 mod statement;
+pub mod successor;
 #[cfg(test)]
 mod tests;
 
@@ -62,7 +65,7 @@ pub use claims::{
 };
 pub use error::AggregateError;
 pub use guest::{guest_of, unified_guest};
-pub use node::{EconomicDischarge, EconomicFacts, EconomicMerge, EconomicReserveStep, EconomicStep, EconomicStepKind, EconomicSuccessorSegment, EconomicWork, SuccessorRun, aggregate_economic_work, VaultStep, aggregate, aggregate_economic, aggregate_economic_merge, aggregate_with_vault};
+pub use node::{EconomicAuthoritySegment, EconomicDischarge, EconomicFacts, EconomicMerge, EconomicReleaseSegment, EconomicReserveStep, EconomicStep, EconomicStepKind, EconomicSuccessorSegment, EconomicWork, SuccessorRun, aggregate_economic_work, VaultStep, aggregate, aggregate_economic, aggregate_economic_merge, aggregate_with_vault};
 pub use proof::AggregateProof;
 
 /// The maximum number of child proofs one [`aggregate`] call can take.

@@ -36,18 +36,21 @@ pub(super) fn guest_source(version: GuestVersion) -> &'static str {
 fn second_source(first: &str) -> String {
     let (econ_consts, econ_defs, _) = vault_step::econ_program::econ_parts();
     let (merge_consts, merge_defs) = vault_step::econ_final_program::parts();
+    // Research build: the creation step program (guests/econ_create.py), after the merge's functions, whose stream
+    // functions it reads.
+    let (create_consts, create_defs) = vault_step::econ_create_program::parts();
     let patches = [
         (
             "VS_ALL = VS_SLOTS * VS_CELLS\n".to_string(),
             format!("EC_CELLS = {ECON_CELLS}\nEC_OFF = VS_SLOTS * VS_CELLS\nVS_ALL = EC_OFF + EC_CELLS\n{econ_consts}"),
         ),
         // The merge's constants after the vault program's, whose `TWO_32` they use.
-        ("TWO_32 = 4294967296\n".to_string(), format!("TWO_32 = 4294967296\n{merge_consts}")),
+        ("TWO_32 = 4294967296\n".to_string(), format!("TWO_32 = 4294967296\n{merge_consts}\n{create_consts}")),
         // Main's first cells hold the window tables (TAB), which the economic slot fills where a node reads them.
         (
             "\ndef main():".to_string(),
             format!(
-                "{econ_defs}\n{merge_defs}\n\ndef main():\n    tabs = StackBuf(TAB_CELLS)\n    assert addr(tabs) == TAB"
+                "{econ_defs}\n{merge_defs}\n{create_defs}\n\ndef main():\n    tabs = StackBuf(TAB_CELLS)\n    assert addr(tabs) == TAB"
             ),
         ),
         (
@@ -190,6 +193,14 @@ const BOUND_PAD: &str = "    dbg_pad = StackBuf(5)
 /// is RC_{n-1} owing nothing, or R_0 at n = 1; owing its release's entry's authority fact until a discharge proves it.
 /// No other arm takes a child of mark 8, and the reserve step takes no child of another mark.
 ///
+/// A slot with an authority segment (`ec_aseg`, research build) holds a run of authority evidence's segments (kind 10,
+/// `claims::EconomicKind::AuthoritySegment`; `guests/auth_seg.py`), as a successor segment's slot: cells 2, 3 the
+/// digest of the state the run starts from, 4, 5 the digest of the state it ends at or, ended, the authority fact, 6
+/// whether it starts the evidence, 7 whether it ends it. With `ag_rel` the slot holds a run of a reserve release's
+/// segments instead (kind 11, `claims::EconomicKind::ReleaseSegment`; `guests/rel_seg.py`), the same cells, ended the
+/// release fact; a node's children are of its own mark. Only a facts node takes a run that both starts and ends the
+/// read, as its fact (`fx_facts`).
+///
 /// A slot with a merge holds a **carry** (kind 3): the node verified a child stated as a step, and the registered
 /// claim names that step's fields (`ef_carry`). It takes no storage evidence: which claim DSM accepted is the
 /// receiving endpoint's reading of the head's cell. The carry is the step's fields, cell 20 zero, the digest this node
@@ -214,9 +225,13 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
     ec_rstep = hint_witness("ec_rstep")
     assert ec_rstep * ec_rstep == ec_rstep
     assert (ec_on + ec_merge + ec_facts + ec_disch + ec_sseg) * ec_rstep == 0
+    ec_aseg = hint_witness("ec_aseg")
+    assert ec_aseg * ec_aseg == ec_aseg
+    assert (ec_on + ec_merge + ec_facts + ec_disch + ec_sseg + ec_rstep) * ec_aseg == 0
     # The window tables (TAB), filled where a node reads them: T_0, the SPX constants and T_1..T_3 in a merge, a facts
-    # list, a successor evidence segment and a reserve step. The flags are exclusive, so their sum is one or zero.
-    ec_tab = ec_merge + ec_facts + ec_sseg + ec_rstep
+    # list, a successor evidence segment, a reserve step, and an authority evidence or release segment. The flags are
+    # exclusive, so their sum is one or zero.
+    ec_tab = ec_merge + ec_facts + ec_sseg + ec_rstep + ec_aseg
     if ec_tab == 1:
         sx_tab_fill0(tabs)
         sx_tab_fill123(tabs)
@@ -229,7 +244,16 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
         ef_carry(ec_st, child_pi[ec_mi], child_pi[ec_mi * GEN], own_econ)
     else:
         if ec_on == 1:
-            es_step(ec_out)
+            # Research build: a token creation (es_create), which reads the stream functions and so the window
+            # tables, filled here (no other flag that fills them is set with ec_on); else a step of es_step's kinds.
+            ec_cr = hint_witness("ec_create")
+            assert ec_cr * ec_cr == ec_cr
+            if ec_cr == 1:
+                sx_tab_fill0(tabs)
+                sx_tab_fill123(tabs)
+                es_create(ec_out)
+            else:
+                es_step(ec_out)
             own_econ[GEN ** 0] = 2
             own_econ[GEN ** 1] = ec_out[GEN ** 9]
             own_econ[GEN ** 2] = ec_out[GEN ** 20]
@@ -331,8 +355,93 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
                             # among the children (mark 8) or R_0. It states mark 8.
                             rs_step(child_vaults, n_children_g, child_pi, own_econ, VS_ALL, EC_OFF)
                         else:
-                            for i in unroll(0, EC_CELLS):
-                                own_econ[GEN ** i] = 0
+                            if ec_aseg == 1:
+                                # Research build: authority evidence (guests/auth_seg.py, mark 10) or a reserve
+                                # release (guests/rel_seg.py, mark 11) read in segments, the prover naming which
+                                # (ag_rel), each node stating a range of the read: cells 2,3 the digest of the state
+                                # it starts from, 4,5 the digest of the state it ends at (the fact at the end), 6
+                                # whether it starts at the start state, 7 whether it ends the read. A segment node
+                                # reads one segment: the first, with no child; one that extends the child that is the
+                                # run before it (not ended, whose end digest is this segment's start); or one standing
+                                # alone, from the state it starts at. A join node reads nothing and states the range
+                                # of two children, the first not ended, ending at the digest the second, not at the
+                                # start, starts from. Every child is of the node's own mark. Only a facts node takes a
+                                # whole range (first and last) as the fact.
+                                ag_r = hint_witness("ag_rel")
+                                assert ag_r * ag_r == ag_r
+                                # 10 + ag_r: 10 or 11 (the field's sum of 1010 and 0001 is 1011).
+                                ag_m = 10 + ag_r
+                                ag_j = hint_witness("ag_join")
+                                own_econ[GEN ** 0] = ag_m
+                                own_econ[GEN ** 1] = 0
+                                if ag_j == 1:
+                                    ag_a = hint_witness("ag_left")
+                                    ag_b = hint_witness("ag_right")
+                                    assert n_children_g != 1
+                                    assert log(ag_a) < log(n_children_g)
+                                    assert log(ag_b) < log(n_children_g)
+                                    ag_ca = child_vaults * ag_a ** VS_ALL * GEN ** EC_OFF
+                                    ag_cb = child_vaults * ag_b ** VS_ALL * GEN ** EC_OFF
+                                    assert ag_ca[GEN ** 0] == ag_m
+                                    assert ag_cb[GEN ** 0] == ag_m
+                                    assert ag_ca[GEN ** 7] == 0
+                                    assert ag_cb[GEN ** 6] == 0
+                                    assert ag_ca[GEN ** 4] == ag_cb[GEN ** 2]
+                                    assert ag_ca[GEN ** 5] == ag_cb[GEN ** 3]
+                                    own_econ[GEN ** 2] = ag_ca[GEN ** 2]
+                                    own_econ[GEN ** 3] = ag_ca[GEN ** 3]
+                                    own_econ[GEN ** 6] = ag_ca[GEN ** 6]
+                                    own_econ[GEN ** 4] = ag_cb[GEN ** 4]
+                                    own_econ[GEN ** 5] = ag_cb[GEN ** 5]
+                                    own_econ[GEN ** 7] = ag_cb[GEN ** 7]
+                                else:
+                                    ag_o = StackBuf(6)
+                                    if ag_r == 1:
+                                        rg_f, rg_l, rg_i0, rg_i1, rg_o0, rg_o1 = rr_segment()
+                                        ag_o[0] = rg_f
+                                        ag_o[1] = rg_l
+                                        ag_o[2] = rg_i0
+                                        ag_o[3] = rg_i1
+                                        ag_o[4] = rg_o0
+                                        ag_o[5] = rg_o1
+                                    else:
+                                        as_f, as_l, as_i0, as_i1, as_o0, as_o1 = as_segment()
+                                        ag_o[0] = as_f
+                                        ag_o[1] = as_l
+                                        ag_o[2] = as_i0
+                                        ag_o[3] = as_i1
+                                        ag_o[4] = as_o0
+                                        ag_o[5] = as_o1
+                                    if ag_o[0] == 1:
+                                        own_econ[GEN ** 2] = ag_o[2]
+                                        own_econ[GEN ** 3] = ag_o[3]
+                                        own_econ[GEN ** 6] = 1
+                                    else:
+                                        ag_alone = hint_witness("ag_alone")
+                                        if ag_alone == 1:
+                                            own_econ[GEN ** 2] = ag_o[2]
+                                            own_econ[GEN ** 3] = ag_o[3]
+                                            own_econ[GEN ** 6] = 0
+                                        else:
+                                            ag_x = hint_witness("ag_extends")
+                                            assert n_children_g != 1
+                                            assert log(ag_x) < log(n_children_g)
+                                            ag_c = child_vaults * ag_x ** VS_ALL * GEN ** EC_OFF
+                                            assert ag_c[GEN ** 0] == ag_m
+                                            assert ag_c[GEN ** 7] == 0
+                                            assert ag_c[GEN ** 4] == ag_o[2]
+                                            assert ag_c[GEN ** 5] == ag_o[3]
+                                            own_econ[GEN ** 2] = ag_c[GEN ** 2]
+                                            own_econ[GEN ** 3] = ag_c[GEN ** 3]
+                                            own_econ[GEN ** 6] = ag_c[GEN ** 6]
+                                    own_econ[GEN ** 4] = ag_o[4]
+                                    own_econ[GEN ** 5] = ag_o[5]
+                                    own_econ[GEN ** 7] = ag_o[1]
+                                for i in unroll(8, EC_CELLS):
+                                    own_econ[GEN ** i] = 0
+                            else:
+                                for i in unroll(0, EC_CELLS):
+                                    own_econ[GEN ** i] = 0
 "#;
 
 fn first_source() -> String {

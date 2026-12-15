@@ -245,8 +245,8 @@ fn accepted(e: &Evidence) -> Option<Accepted> {
     })
 }
 
-/// Whether the evidence carries a transfer of a token other than the native one: the reference reads it, and the
-/// program refuses it at its one native-token assertion.
+/// Whether the evidence carries a transfer of a token other than the native one (the program parses its carried
+/// policy as it parses the native one's).
 fn of_another_token(e: &[u8]) -> bool {
     match read(e).map(|s| s.operation) {
         Ok(Operation::Transfer { policy_commit, .. }) => policy_commit != native_policy_commit(),
@@ -254,8 +254,8 @@ fn of_another_token(e: &[u8]) -> bool {
     }
 }
 
-/// Every evidence the reference states a fact of, each once: the vectors' and the mutations Core accepted. Those of
-/// the native token (which the program states the fact of) and those of another token (which it refuses).
+/// Every evidence the reference states a fact of, each once: the vectors' and the mutations Core accepted (the
+/// program states the fact of each); and of those, the ones of a token other than the native one.
 fn all_accepted() -> (Vec<Accepted>, Vec<Accepted>) {
     let mut seen = BTreeSet::new();
     let mut native = Vec::new();
@@ -271,10 +271,9 @@ fn all_accepted() -> (Vec<Accepted>, Vec<Accepted>) {
         if let Some(a) = accepted(e) {
             seen.insert(e.bytes);
             if of_another_token(e.bytes) {
-                other.push(a)
-            } else {
-                native.push(a)
+                other.push(accepted(e).expect("read once already"));
             }
+            native.push(a);
         }
     }
     (native, other)
@@ -470,10 +469,10 @@ fn every_accepted_evidence_whole_and_cut_after_every_step() {
 /// depend on the bytes it took before the run, so they differ from stream to stream).
 fn run_cuts(at_start: &State, kind: Run, first: u64, end: u64) -> Vec<u64> {
     let mut streams = vec![&at_start.addr, &at_start.tip];
-    match kind {
-        Run::Policy => streams.extend([&at_start.od, &at_start.cleared, &at_start.policy]),
-        Run::OpSig => streams.push(&at_start.od),
-        _ => {}
+    if kind.in_policy() {
+        streams.extend([&at_start.od, &at_start.policy]);
+    } else if matches!(kind, Run::OpSig | Run::TokenId | Run::Message) {
+        streams.push(&at_start.od);
     }
     let mut at = vec![first + 1, first + 2, (first + end) / 2, end - 2, end - 1];
     for s in streams {
@@ -484,6 +483,10 @@ fn run_cuts(at_start: &State, kind: Run, first: u64, end: u64) -> Vec<u64> {
         }
     }
     at.retain(|&c| first < c && c < end);
+    // A signer key is cut only between its 16-byte chunks (`ss_key`); a cut elsewhere is refused (below).
+    if kind == Run::Key {
+        at.retain(|&c| (c - first) % 16 == 0);
+    }
     at.sort_unstable();
     at.dedup();
     at
@@ -495,12 +498,12 @@ fn run_cuts(at_start: &State, kind: Run, first: u64, end: u64) -> Vec<u64> {
 #[test]
 fn every_run_cut_inside() {
     let (native, _) = all_accepted();
-    let (mut runs, mut tried) = ([0usize; 4], 0usize);
+    let (mut runs, mut tried) = ([0usize; 13], 0usize);
     for a in &native {
         let signer = signer_of(a);
         let e = a.e.bytes;
         for (kind, first, end) in reference_cuts(e).runs {
-            runs[kind as usize - 1] += 1;
+            runs[kind as usize] += 1;
             let at_start = reference_at(e, first);
             for c in run_cuts(&at_start, kind, first, end) {
                 let plan = Plan::new(e, &[first, c, end]);
@@ -531,11 +534,17 @@ fn every_run_cut_inside() {
             }
         }
     }
-    println!(
-        "{tried} cuts inside runs: {} policy runs, {} operation signature runs, {} entropy runs, {} encapsulated runs",
-        runs[0], runs[1], runs[2], runs[3]
+    let names = [
+        "none", "policy", "operation signature", "entropy", "encapsulated", "token id", "message", "signer key",
+        "ticker", "alias", "description", "icon", "allowlist id",
+    ];
+    let counts: Vec<String> = names.iter().zip(runs).filter(|(_, n)| *n != 0).map(|(k, n)| format!("{n} {k}")).collect();
+    println!("{tried} cuts inside runs: {}", counts.join(", "));
+    let at_least = |k: Run| runs[k as usize] >= 3;
+    assert!(
+        [Run::OpSig, Run::Entropy, Run::Encapsulated, Run::Ticker, Run::Alias].into_iter().all(at_least) && tried > 1_000,
+        "{runs:?} {tried}"
     );
-    assert!(runs.iter().all(|&n| n >= 3) && tried > 1_000, "{runs:?} {tried}");
 }
 
 /// A last segment that starts inside a run, and a chain of three with both cuts inside runs: the fact is the
@@ -546,7 +555,8 @@ fn a_last_segment_from_inside_a_run() {
     let mut tried = 0;
     for a in &native {
         let e = a.e.bytes;
-        let runs = reference_cuts(e).runs;
+        // Signer keys are cut only between their 16-byte chunks: the runs any cut may fall in.
+        let runs: Vec<_> = reference_cuts(e).runs.into_iter().filter(|(kind, ..)| *kind != Run::Key).collect();
         let Some(&(_, first, end)) = runs.iter().max_by_key(|(_, first, end)| end - first) else {
             continue;
         };
@@ -571,23 +581,24 @@ fn a_last_segment_from_inside_a_run() {
 }
 
 /// The evidences the tests run are all there are: every successor evidence of every vector is one the program
-/// states the reference's fact of, or the created token's transfer (refused at the native-token assertion), or the
-/// token creation (an operation the reference has no read for and the program no arm).
+/// states the reference's fact of (the created token's transfer among them), or the token creation, whose creation
+/// fact the program states (`token_create_segments`, and through the node `core_shapes` SHAPE 9).
 #[test]
 fn every_vector_evidence_is_accounted_for() {
     let (native, other) = all_accepted();
-    let ran: BTreeSet<&[u8]> = native.iter().chain(&other).map(|a| a.e.bytes).collect();
+    let ran: BTreeSet<&[u8]> = native.iter().map(|a| a.e.bytes).collect();
     let cases = cases();
     let mut unread = Vec::new();
     for c in &cases {
         if !ran.contains(c.bytes) {
-            assert!(read(c.bytes).is_err(), "{}: read, and no register's fact", c.name);
+            let created = matches!(read(c.bytes).map(|s| s.operation), Ok(Operation::CreateToken { .. }));
+            assert!(created, "{}: read, and no register's fact", c.name);
             unread.push(c.name.clone());
         }
     }
     let distinct: BTreeSet<&[u8]> = cases.iter().map(|c| c.bytes).collect();
     println!(
-        "{} evidences in the vectors, {} distinct; {} of the native token, {} of another; not read: {unread:?}",
+        "{} evidences in the vectors, {} distinct; {} read, {} of them of another token; creations: {unread:?}",
         cases.len(),
         distinct.len(),
         native.len(),
@@ -609,6 +620,19 @@ fn arm_name(a: u64) -> &'static str {
         ][a as usize],
         arm::TRANSFER => "the operation's tag (transfer)",
         arm::FAUCET_CLAIM => "the operation's tag (faucet claim)",
+        arm::BURN => "the operation's tag (burn)",
+        arm::TOKEN_ID_LEN => "the token id's length",
+        arm::MESSAGE_LEN => "the message's length",
+        arm::TEXT => "a text's piece",
+        arm::KEY => "a signer key's piece",
+        arm::POLICY_HEAD => "the policy's head",
+        arm::POLICY_RULE => "the policy's rule",
+        arm::POLICY_KEY => "a signer key's length",
+        arm::POLICY_TICKER => "the ticker's length",
+        arm::POLICY_ALIAS => "the alias's length",
+        arm::POLICY_DECIMALS => "decimals, supply, the description's length",
+        arm::POLICY_ICON => "the icon's length",
+        arm::POLICY_ALLOW => "the allowlist",
         arm::TO_DEVICE => "to_device",
         arm::TO_GENESIS => "to_genesis",
         arm::POLICY_COMMIT => "policy_commit",
@@ -620,7 +644,7 @@ fn arm_name(a: u64) -> &'static str {
         arm::TAIL => "the authority policy",
         arm::AMOUNT => "amount",
         arm::GENERATION => "generation",
-        arm::RUN => "a run's end",
+        arm::RUN => "a run's piece",
         _ => "no arm",
     }
 }
@@ -634,7 +658,7 @@ fn program_cuts(e: &[u8]) -> (Vec<u64>, Vec<(u64, u64)>) {
         let Some(step) = s.step(e, None) else {
             return (steps, runs);
         };
-        if step.arm == arm::RUN {
+        if arm::is_piece(step.arm) {
             runs.push((from, s.p));
         }
         if steps.last() != Some(&s.p) {
@@ -701,31 +725,20 @@ fn outcome(e: &Evidence, plan: &Plan) -> Outcome {
     }
 }
 
-/// Every evidence Core refused, and the two the reference has no native-token fact for, at three segmentations: as
-/// one segment, cut after every step of the program's, and cut inside every run. Each fails in the program. The
+/// Every evidence Core refused, at three segmentations: as one segment, cut after every step of the program's, and
+/// cut inside every run. Each fails in the program. (The token creation, here until the read had a CreateToken arm,
+/// is now read and its creation fact stated: `token_create_segments`.) The
 /// exception is evidence whose only fault is bytes after the device's signature: the program reads the evidence to
 /// the signature's end and no further, so it states the fact of the evidence without those bytes, whose address is
 /// not the refused evidence's (the address is the digest of exactly the bytes read).
 #[test]
 fn every_evidence_core_refuses_fails() {
-    let (_, other) = all_accepted();
-    let mut controls: Vec<(Evidence, String)> = mutations()
+    let controls: Vec<(Evidence, String)> = mutations()
         .into_iter()
         .filter(|(_, verdict)| verdict != "accepted")
         .collect();
     assert!(controls.iter().all(|(_, v)| v.starts_with("refused: ")));
     assert_eq!(controls.len(), 31);
-    controls.extend(other.iter().map(|a| {
-        (
-            a.e.clone(),
-            "accepted (a created token: no native-token fact)".to_string(),
-        )
-    }));
-    let create = cases()
-        .into_iter()
-        .find(|c| c.name == "shape_1_9_token.bin create_successor")
-        .expect("the creation");
-    controls.push((create, "accepted (a token creation: no reference read)".to_string()));
     let mut past_the_signature = Vec::new();
     for (e, verdict) in &controls {
         let reference = match read(e.bytes) {
@@ -795,10 +808,12 @@ fn stream_addr(e: &[u8]) -> D32 {
     vault_step::reference::h(econ::TAG_SUCCESSOR_EVIDENCE, &[e])
 }
 
-/// The three policy controls fail where the carried policy ends, and the two whose bytes do hash to the operation's
-/// commit fail at the native-token assertion alone: the hash check before it holds for them.
+/// The three policy controls fail inside the carried policy's parse: the one whose bytes do not hash to the
+/// operation's commit and the one that is not transferable at the policy's end (the hash and the flag are checked
+/// there, `ss_polfin`), the one that does not parse at the step that reads what does not parse.
 #[test]
 fn the_policy_controls_fail_at_the_policy() {
+    let policy_arm = |a: u64| (arm::POLICY_HEAD..=arm::POLICY_ALLOW).contains(&a) || arm::is_piece(a);
     for (name, hashes_to_commit) in [
         ("policy_not_its_commit", false),
         ("policy_does_not_parse", true),
@@ -813,17 +828,22 @@ fn the_policy_controls_fail_at_the_policy() {
         let Outcome::Refused { segment, .. } = outcome(&e, &plan) else {
             panic!("{name}: not refused");
         };
-        // The segment that refuses is the one whose step ends the carried policy.
+        // The carried policy: from the end of the step that reads its length to its end (the parse's).
+        let start = plan
+            .segments
+            .iter()
+            .find(|g| g.steps.iter().any(|t| t.arm == arm::POLICY_LEN))
+            .expect("the policy's length")
+            .to
+            .p;
         let seg: &Segment = &plan.segments[segment];
-        assert!(
-            seg.steps.contains(&Step {
-                arm: arm::RUN,
-                take: seg.to.p - seg.from.p
-            }),
-            "{name}: {:?}",
-            seg.steps
-        );
-        let policy = &e.bytes[seg.from.p as usize..seg.to.p as usize];
+        let end = seg.from.parse.end;
+        assert!(seg.steps.iter().all(|t| policy_arm(t.arm)), "{name}: {:?}", seg.steps);
+        assert!(start <= seg.from.p && seg.to.p <= end, "{name}: [{}, {}) in [{start}, {end})", seg.from.p, seg.to.p);
+        if name != "policy_does_not_parse" {
+            assert_eq!(seg.to.p, end, "{name}: refused at the policy's end");
+        }
+        let policy = &e.bytes[start as usize..end as usize];
         let commit = vault_step::reference::h(econ::TAG_POLICY, &[policy]);
         assert_eq!(commit == seg.to.policy_commit, hashes_to_commit, "{name}");
         assert_ne!(commit, native_policy_commit(), "{name}");
@@ -894,20 +914,19 @@ fn a_changed_state_is_refused() {
     for k in [1, 2] {
         let io = honest(&a, &plan, k);
         let w = entries(a.e.bytes, &plan, k, &signer);
-        // Any cell of the state or of one of its five streams, changed: the digest the segment starts from is no
-        // longer the one the segment before ended at. (Cells 10 to 13 of the state's hint are the streams' places,
+        // Any cell of the state or of one of its four streams, changed: the digest the segment starts from is no
+        // longer the one the segment before ended at. (Cells 9 to 11 of the state's hint are the streams' places,
         // which the program fills itself and does not read from the hint.)
         for (stream, cells) in [
-            ("ss_s0", 32),
+            ("ss_s0", vault_step::successor_seg_program::STATE_CELLS),
             ("ss_sa", 42),
             ("ss_s1", 42),
             ("ss_s2", 42),
             ("ss_s3", 42),
-            ("ss_s4", 42),
         ] {
             assert_eq!(w[stream][0].len(), cells);
             for c in 0..cells {
-                if stream == "ss_s0" && (10..14).contains(&c) {
+                if stream == "ss_s0" && (9..12).contains(&c) {
                     continue;
                 }
                 let mut lie = w.clone();
@@ -933,7 +952,7 @@ fn a_changed_state_is_refused() {
         with(&|s| s.last += 1);
         with(&|s| s.op_end += 1);
         with(&|s| s.run += 1);
-        with(&|s| s.at = (s.at + 1) % 13);
+        with(&|s| s.at = (s.at + 1) % 24);
         with(&|s| s.kind = if s.kind == 39 { 31 } else { 39 });
         with(&|s| s.amount += 1);
         with(&|s| s.online_checked = !s.online_checked);
@@ -941,12 +960,20 @@ fn a_changed_state_is_refused() {
         with(&|s| s.embedded_parent[0] ^= 1);
         with(&|s| s.to_device[31] ^= 0x80);
         with(&|s| s.policy_commit[5] ^= 4);
+        with(&|s| s.to_genesis[0] ^= 1);
+        with(&|s| s.parse.flags ^= 1);
+        with(&|s| s.parse.keys_left += 1);
+        with(&|s| s.parse.end += 1);
+        with(&|s| s.parse.chars += 1);
+        with(&|s| s.parse.acc = s.parse.acc + F128::new(1, 0));
+        with(&|s| s.parse.prints[15] = s.parse.prints[15] + F128::new(1, 0));
+        with(&|s| s.policy.absorb(&[0]));
         with(&|s| s.tip.absorb(&[0]));
         with(&|s| s.addr.absorb(&[0]));
         for other in &others {
             let mut lie = w.clone();
             lie.insert("ss_s0".to_string(), vec![other.cells()]);
-            for (name, cells) in ["ss_sa", "ss_s1", "ss_s2", "ss_s3", "ss_s4"]
+            for (name, cells) in ["ss_sa", "ss_s1", "ss_s2", "ss_s3"]
                 .iter()
                 .zip(other.streams())
             {
@@ -994,7 +1021,7 @@ fn a_state_from_another_evidence_is_refused() {
         );
         let mut w = entries(a.e.bytes, &plan, 2, &signer);
         w.insert("ss_s0".to_string(), vec![theirs.cells()]);
-        for (name, cells) in ["ss_sa", "ss_s1", "ss_s2", "ss_s3", "ss_s4"]
+        for (name, cells) in ["ss_sa", "ss_s1", "ss_s2", "ss_s3"]
             .iter()
             .zip(theirs.streams())
         {
@@ -1008,7 +1035,7 @@ fn a_state_from_another_evidence_is_refused() {
         // Nor does the segment run from it under any digest and for any fact: the tip it ends with is not field 7.
         let mut w = entries(a.e.bytes, &plan, 2, &signer);
         w.insert("ss_s0".to_string(), vec![theirs.cells()]);
-        for (name, cells) in ["ss_sa", "ss_s1", "ss_s2", "ss_s3", "ss_s4"]
+        for (name, cells) in ["ss_sa", "ss_s1", "ss_s2", "ss_s3"]
             .iter()
             .zip(theirs.streams())
         {
@@ -1118,6 +1145,28 @@ fn a_piece_of_a_run_is_within_the_run() {
             run_entries(program_any_end(), w, any).is_err(),
             "a piece of {take} bytes taken"
         );
+    }
+}
+
+/// A signer key cut off its 16-byte chunks is refused, by the reference and by the program in the segment that ends
+/// there (`ss_key`: a piece of a key that does not end it is whole chunks, so the key's Horner sum is the same however
+/// it is cut); cut between chunks, both read on.
+#[test]
+fn a_key_cut_off_its_chunks_is_refused() {
+    const TOKENS: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/token_range.bin");
+    let f = econ::vector_fields(TOKENS).expect("the token vector");
+    let e: &[u8] = f["c3_successor"];
+    let (_, first, end) = reference_cuts(e).runs.into_iter().find(|(k, ..)| *k == Run::Key).expect("a signer key");
+    assert!(end - first > 16);
+    let key = [0u8; PK_BYTES];
+    let signer = Signer { key: &key, signed: &[0; 32], credit: false };
+    for (c, whole_chunks) in [(first + 8, false), (first + 16, true), (first + 31, false), (first + 32, true)] {
+        let mut s = State::start();
+        assert_eq!(s.run_to(e, Some(c)).is_ok(), whole_chunks, "the reference cut at key byte {}", c - first);
+        let plan = Plan::new(e, &[c]);
+        let io = statement(true, false, &start_digest(SLOTS), &[0; 32]);
+        let ran = run_entries(program_any_end(), entries(e, &plan, 0, &signer), io);
+        assert_eq!(ran.is_ok(), whole_chunks, "the program cut at key byte {}: {ran:?}", c - first);
     }
 }
 

@@ -6,8 +6,10 @@
 //! Two accumulators, benchmarked before one is chosen (`guests/history.py` proves an append under each):
 //! - [`Mmr`], a Merkle mountain range: the peaks of the perfect trees over the leaves so far, bagged right to left,
 //!   then bound to the leaf count. An append costs about log₂ q compressions, a witness about 2 log₂ q digests.
-//! - [`Fixed`], a fixed-depth tree of [`DEPTH`] levels indexed by position: an append is always 2·DEPTH
-//!   compressions, a witness always DEPTH digests. Positions are bounded by 2^DEPTH.
+//! - [`Fixed`], a tree indexed by position, of [`height`] levels: [`DEPTH`] (32) while every position it holds is
+//!   below 2^32, [`TOP`] (64, every u64: Core's economic position is a u64) from position 2^32 on. An append is
+//!   2·height compressions (and 32 more at position 2^32, which widens the tree), a witness height digests. No
+//!   position Core can name is past it; a history below 2^32 has the root it had when the tree had 32 levels only.
 //!
 //! The hash is BLAKE3 throughout, one compression a Merkle node:
 //! - a **leaf** is BLAKE3(tag ‖ 0 ‖ N ‖ G ‖ DevID ‖ position ‖ claim ‖ root), 192 bytes, one chunk, flagged ROOT;
@@ -29,8 +31,15 @@ pub const SOURCE: &str = include_str!("../../../guests/history.py");
 
 /// A research tag: with its zero byte one cell. The protocol's own is chosen with the specs.
 pub const TAG: &[u8; 15] = b"RESEARCH/HIST/0";
-/// The fixed tree's depth: positions below 2^32.
+/// The fixed tree's height while every position it holds is below 2^32.
 pub const DEPTH: usize = 32;
+/// The fixed tree's height from position 2^32 on: every u64.
+pub const TOP: usize = 64;
+
+/// The fixed tree's height over positions up to `last`: [`DEPTH`] below 2^32, [`TOP`] from 2^32 on.
+pub fn height(last: u64) -> usize {
+    if last >> DEPTH == 0 { DEPTH } else { TOP }
+}
 
 const PARENT: u32 = 4;
 const ROOT: u32 = 8;
@@ -266,13 +275,13 @@ pub fn mmr_holds(root: &D32, e: &Entry, w: &MmrWitness) -> bool {
 
 // ------------------------------------------------------------------------------------------------- the fixed tree
 
-/// A fixed-depth tree of [`DEPTH`] levels over a register's positions: position q is leaf q, leaf 0 stays empty.
+/// The fixed tree over a register's positions, of [`height`] levels: position q is leaf q, leaf 0 stays empty.
 #[derive(Clone, Debug)]
 pub struct Fixed {
     levels: Levels,
 }
 
-/// An ancestry witness under the fixed tree: the DEPTH siblings from the leaf up, lowest first.
+/// An ancestry witness under the fixed tree: the siblings from the leaf up, lowest first, one a level of the tree.
 pub type FixedWitness = Vec<D32>;
 
 impl Default for Fixed {
@@ -301,31 +310,98 @@ impl Fixed {
         if l == 0 {
             return self.levels.at(0, i).copied().unwrap_or([0u8; 32]);
         }
-        if (i << l) > self.last() {
+        if if l < 64 { (i << l) > self.last() } else { i > 0 } {
             return empty(l);
         }
         node(&self.sibling(l - 1, 2 * i), &self.sibling(l - 1, 2 * i + 1))
     }
 
     pub fn root(&self) -> D32 {
-        self.partial(DEPTH, 0)
+        self.partial(height(self.last()), 0)
     }
 
-    /// The siblings of leaf q, lowest first: what an append at q is given, and the ancestry witness for q.
+    /// The siblings of leaf q, lowest first, in the tree of q's height: what an append at q is given, and the
+    /// ancestry witness for q under a root of that height.
     pub fn siblings(&self, q: u64) -> FixedWitness {
-        (0..DEPTH).map(|l| self.sibling(l, (q >> l) ^ 1)).collect()
+        (0..height(q)).map(|l| self.sibling(l, (q >> l) ^ 1)).collect()
     }
 
     /// Appends position `last + 1`.
     pub fn append(&mut self, e: &Entry) {
         assert_eq!(e.position, self.last() + 1, "positions in order from 1");
-        assert!(e.position >> DEPTH == 0, "a position the tree holds");
         self.levels.push(leaf(e));
     }
 
+    /// The ancestry witness for q under the root over every position appended.
     pub fn witness(&self, q: u64) -> FixedWitness {
         assert!((1..=self.last()).contains(&q), "a position the tree holds");
-        self.siblings(q)
+        (0..height(self.last())).map(|l| self.sibling(l, (q >> l) ^ 1)).collect()
+    }
+}
+
+/// The fixed tree held by its frontier rather than its leaves: the root over positions 1 ..= `last` and the siblings
+/// of leaf `last + 1` (64 of them: each set digit's the whole subtree to its left, each other an empty subtree). It
+/// appends as [`Fixed`] does, in 64 compressions, at any position: a history past 2^32 positions is never held whole.
+#[derive(Clone, Debug)]
+pub struct Frontier {
+    last: u64,
+    root: D32,
+    next: Option<FixedWitness>,
+}
+
+impl Frontier {
+    /// The frontier of `tree`.
+    pub fn of(tree: &Fixed) -> Self {
+        let last = tree.last();
+        let next = last.checked_add(1).map(|q| (0..TOP).map(|l| tree.sibling(l, (q >> l) ^ 1)).collect());
+        Frontier { last, root: tree.root(), next }
+    }
+
+    /// A history over positions 1 ..= `last` whose whole subtrees left of leaf `last + 1` are `subtree(l)` at each
+    /// level l where `last + 1` has a set digit, its root what they and empty subtrees fold to with leaf `last + 1`
+    /// empty (at `last` = 2^32 - 1, the subtree at level 32: the whole tree of 32 levels). For a history too long to hold (a stand-in for every whole subtree, as the merge reads none of them).
+    pub fn with_subtrees(last: u64, subtree: impl Fn(usize) -> D32) -> Self {
+        let q = last.checked_add(1).expect("a position after the last");
+        let next: FixedWitness = (0..TOP).map(|l| if q >> l & 1 == 1 { subtree(l) } else { empty(l) }).collect();
+        let h = height(last);
+        // At last = 2^32 - 1 leaf 2^32 is past the 32 levels: the whole subtree left of it is the history.
+        let root = if h == TOP || q >> h == 0 { fold([0u8; 32], q, &next[..h]) } else { next[h] };
+        Frontier { last, root, next: Some(next) }
+    }
+
+    pub fn last(&self) -> u64 {
+        self.last
+    }
+
+    pub fn root(&self) -> D32 {
+        self.root
+    }
+
+    /// The siblings an append at `last + 1` is given: as many as that position's height.
+    pub fn siblings(&self) -> FixedWitness {
+        let q = self.last + 1;
+        self.next.as_ref().expect("a position after the last")[..height(q)].to_vec()
+    }
+
+    /// Appends position `last + 1`.
+    pub fn append(&mut self, e: &Entry) {
+        let q = self.last.checked_add(1).expect("a position after the last");
+        assert_eq!(e.position, q, "positions in order");
+        let s = self.next.take().expect("a position after the last");
+        let cur = leaf(e);
+        self.root = fold(cur, q, &s[..height(q)]);
+        // Leaf q + 1: below q's lowest zero digit t its siblings are empty (to its right); at t, the whole subtree
+        // holding q (q's digits below t all set, so every sibling under it is to the left); above t, q's own.
+        self.next = q.checked_add(1).map(|_| {
+            let t = q.trailing_ones() as usize;
+            let mut n = s.clone();
+            for (l, x) in n.iter_mut().enumerate().take(t) {
+                *x = empty(l);
+            }
+            n[t] = fold(cur, q, &s[..t]);
+            n
+        });
+        self.last = q;
     }
 }
 
@@ -339,19 +415,30 @@ pub fn fold(mut cur: D32, i: u64, siblings: &[D32]) -> D32 {
 
 /// The witness for kept position `kept` once position `n` (past every position the witness was made over) is
 /// appended: the one sibling on `kept`'s path whose subtree holds leaf `n` becomes that subtree with leaf `n` written,
-/// folded from `n`'s leaf by `n`'s own siblings before the append. Every other sibling stays. So a payer keeps a
-/// witness current from what each append already gives it, without the tree.
+/// folded from `n`'s leaf by `n`'s own siblings before the append. Every other sibling stays; when `n` widens the
+/// tree (n = 2^32), the levels it adds are empty subtrees but that one. So a payer keeps a witness current from what
+/// each append already gives it, without the tree.
 pub fn advance_witness(w: &FixedWitness, kept: u64, n: u64, n_leaf: &D32, n_siblings: &[D32]) -> FixedWitness {
-    assert!(n > kept && w.len() == DEPTH && n_siblings.len() == DEPTH, "a later position and whole witnesses");
-    let meet = (0..DEPTH).find(|&l| (kept >> l) ^ 1 == n >> l).expect("two leaves of one tree meet below the root");
+    let h = height(n);
+    assert!(n > kept && n_siblings.len() == h && (w.len() == DEPTH || w.len() == TOP), "a later position and whole witnesses");
     let mut out = w.clone();
+    out.extend((out.len()..h).map(empty));
+    let meet = (0..h).find(|&l| (kept >> l) ^ 1 == n >> l).expect("two leaves of one tree meet below the root");
     out[meet] = fold(*n_leaf, n, &n_siblings[..meet]);
     out
 }
 
-/// Whether `e` is position `e.position` of the history whose fixed-tree root is `root`, by `w`.
+/// Whether `e` is position `e.position` of the history whose fixed-tree root is `root`, by `w`: a witness of 32
+/// siblings under a root of 32 levels (a position below 2^32), of 64 under one of 64. Leaves, nodes and the empty leaf
+/// are three different things (a chunk hash flagged ROOT, a compression flagged PARENT, zero bytes), so a witness of
+/// one height folds to no root of the other.
 pub fn fixed_holds(root: &D32, e: &Entry, w: &FixedWitness) -> bool {
-    e.position != 0 && e.position >> DEPTH == 0 && w.len() == DEPTH && fold(leaf(e), e.position, w) == *root
+    let fits = match w.len() {
+        DEPTH => e.position >> DEPTH == 0,
+        TOP => true,
+        _ => false,
+    };
+    e.position != 0 && fits && fold(leaf(e), e.position, w) == *root
 }
 
 // ------------------------------------------------------------------------------------------------- the program
@@ -375,7 +462,7 @@ pub fn placeholders(kind: Kind) -> BTreeMap<String, String> {
     let iv: Vec<u8> = IV.iter().flat_map(|w| w.to_le_bytes()).collect();
     let mut tag = [0u8; 16];
     tag[..15].copy_from_slice(TAG);
-    let empties: Vec<String> = (0..=DEPTH).flat_map(|h| cells(&empty(h))).map(literal).collect();
+    let empties: Vec<String> = (0..=TOP).flat_map(|h| cells(&empty(h))).map(literal).collect();
     [
         ("B3_IV0_PLACEHOLDER", literal(cell(&iv[..16]))),
         ("B3_IV1_PLACEHOLDER", literal(cell(&iv[16..]))),
@@ -407,15 +494,27 @@ pub fn entry_cells(e: &Entry) -> Vec<F128> {
 }
 
 /// The hints an append of `e` takes under each accumulator: its position's binary digits, then the peaks before or
-/// the siblings.
+/// the siblings. The fixed tree's are [`fixed_hints`].
 pub fn append_hints(e: &Entry, w: &AppendWitness) -> Vec<(&'static str, Vec<Vec<F128>>)> {
-    let bits: Vec<F128> = (0..32).map(|l| F128::from(u128::from((e.position >> l) & 1))).collect();
-    let mut out = vec![("hx_bits", vec![bits])];
     match w {
-        AppendWitness::Mmr(peaks) => out.push(("hx_peak", peaks.iter().map(|p| cells(p).to_vec()).collect())),
-        AppendWitness::Fixed(sib) => out.push(("hx_sib", vec![sib.iter().flat_map(cells).collect()])),
+        AppendWitness::Mmr(peaks) => vec![
+            ("hx_bits", vec![(0..32).map(|l| F128::from(u128::from((e.position >> l) & 1))).collect()]),
+            ("hx_peak", peaks.iter().map(|p| cells(p).to_vec()).collect()),
+        ],
+        AppendWitness::Fixed(sib) => fixed_hints(e.position, sib),
     }
-    out
+}
+
+/// The hints `hx_fixed` takes to append position `q` by `siblings`: the tree's height (`hx_hi`, 1 from 2^32 on),
+/// q's 32 or 64 binary digits, and the siblings, one a level.
+pub fn fixed_hints(q: u64, siblings: &[D32]) -> Vec<(&'static str, Vec<Vec<F128>>)> {
+    let hi = height(q) == TOP;
+    let bits: Vec<F128> = (0..height(q)).map(|l| F128::from(u128::from((q >> l) & 1))).collect();
+    vec![
+        ("hx_hi", vec![vec![F128::from(u128::from(hi))]]),
+        (if hi { "hx_bits64" } else { "hx_bits" }, vec![bits]),
+        ("hx_sib", vec![siblings.iter().flat_map(cells).collect()]),
+    ]
 }
 
 /// The standalone program's hints and its public statement: the compression (old ‖ new) flagged PARENT | ROOT.
@@ -542,6 +641,89 @@ mod tests {
             f.append(&entry(q));
             assert_eq!(fold(leaf(&entry(q)), q, &s), f.root(), "the same siblings after");
         }
+    }
+
+    /// The frontier appends as the whole tree does: the same roots and the same siblings at every position.
+    #[test]
+    fn the_frontier_is_the_tree() {
+        let mut f = Fixed::default();
+        let mut t = Frontier::of(&f);
+        for q in 1..=300u64 {
+            assert_eq!(t.siblings(), f.siblings(q), "siblings of {q}");
+            f.append(&entry(q));
+            t.append(&entry(q));
+            assert_eq!(t.root(), f.root(), "root after {q}");
+            assert_eq!(Frontier::of(&f).siblings(), t.siblings(), "frontier after {q}");
+        }
+    }
+
+    fn stand_in(l: usize) -> D32 {
+        *blake3::hash(&[b"test/history/subtree".as_slice(), &(l as u64).to_le_bytes()].concat()).as_bytes()
+    }
+
+    /// Across 2^32 the tree widens from 32 levels to 64: the root after position 2^32 is the root before under the
+    /// empty subtrees of heights 32 .. 63, with leaf 2^32 written beside it; a witness kept below 2^32 advances into
+    /// the tree of 64 levels; past 2^32 every append is in it.
+    #[test]
+    fn the_tree_widens_at_two_to_the_32() {
+        let q32 = 1u64 << 32;
+        let mut t = Frontier::with_subtrees(q32 - 3, stand_in);
+        assert_eq!(t.siblings().len(), DEPTH);
+        let s = t.siblings();
+        t.append(&entry(q32 - 2));
+        let mut kept = advance_witness(&s, q32 - 2, q32 - 1, &leaf(&entry(q32 - 1)), &t.siblings());
+        let s = t.siblings();
+        assert_eq!(s.len(), DEPTH, "2^32 - 1: the last position of 32 levels");
+        t.append(&entry(q32 - 1));
+        assert!(fixed_holds(&t.root(), &entry(q32 - 2), &kept));
+        assert!(fixed_holds(&t.root(), &entry(q32 - 1), &s));
+        let before = t.root();
+        let s = t.siblings();
+        assert_eq!(s.len(), TOP, "2^32: 64 levels");
+        assert_eq!(s[DEPTH], before, "the whole tree before, left of leaf 2^32");
+        assert!(s.iter().enumerate().all(|(l, x)| l == DEPTH || *x == empty(l)), "every other sibling empty");
+        kept = advance_witness(&kept, q32 - 2, q32, &leaf(&entry(q32)), &s);
+        t.append(&entry(q32));
+        let mut widened = node(&before, &fold(leaf(&entry(q32)), 0, &(0..DEPTH).map(empty).collect::<Vec<_>>()));
+        for l in DEPTH + 1..TOP {
+            widened = node(&widened, &empty(l));
+        }
+        assert_eq!(t.root(), widened);
+        assert_eq!(kept.len(), TOP);
+        assert!(fixed_holds(&t.root(), &entry(q32 - 2), &kept), "kept below 2^32, under the tree of 64 levels");
+        assert!(fixed_holds(&t.root(), &entry(q32), &s));
+        for q in [q32 + 1, q32 + 2, q32 + 3] {
+            let s = t.siblings();
+            assert_eq!(s.len(), TOP);
+            assert_eq!(fold([0; 32], q, &s), t.root(), "leaf {q} empty before");
+            kept = advance_witness(&kept, q32 - 2, q, &leaf(&entry(q)), &s);
+            t.append(&entry(q));
+            assert!(fixed_holds(&t.root(), &entry(q), &s), "{q}");
+            assert!(fixed_holds(&t.root(), &entry(q32 - 2), &kept), "kept, after {q}");
+        }
+        // A witness of the other height folds to no root: 32 siblings under the root of 64 levels, 64 under one of 32.
+        assert!(!fixed_holds(&t.root(), &entry(q32 - 2), &kept[..DEPTH].to_vec()));
+        let mut low = Fixed::default();
+        for q in 1..=5 {
+            low.append(&entry(q));
+        }
+        let mut w = low.witness(3);
+        w.extend((DEPTH..TOP).map(empty));
+        assert!(!fixed_holds(&low.root(), &entry(3), &w));
+        assert!(fixed_holds(&low.root(), &entry(3), &low.witness(3)));
+    }
+
+    /// The last u64: position 2^64 - 1 appends, and none follows it.
+    #[test]
+    fn the_tree_holds_the_last_u64() {
+        let mut t = Frontier::with_subtrees(u64::MAX - 1, stand_in);
+        let s = t.siblings();
+        assert_eq!(s.len(), TOP);
+        assert_eq!(fold([0; 32], u64::MAX, &s), t.root());
+        t.append(&entry(u64::MAX));
+        assert!(fixed_holds(&t.root(), &entry(u64::MAX), &s));
+        assert_eq!(t.last(), u64::MAX);
+        assert!(std::panic::catch_unwind(|| t.siblings()).is_err(), "no position after 2^64 - 1");
     }
 
     #[test]

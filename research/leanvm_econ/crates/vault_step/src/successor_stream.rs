@@ -16,15 +16,17 @@
 //!   the entropy behind its length (written also when the field is absent), and `00`, or `01`, the encapsulated
 //!   part's length and its bytes: equal to field 7.
 //! - `Operation::from_bytes` and `to_bytes() == operation_bytes`: a transfer (tag 39) is its seven fields, each
-//!   behind four little-endian length bytes, then nothing or the 74-byte authority policy; a faucet claim (tag 31)
-//!   is its reserve id behind its length and its generation, eight bytes. Both decoders consume the operation
-//!   exactly, and each encoder is its decoder's inverse, so the comparison refuses nothing the decoder accepts.
+//!   behind four little-endian length bytes, then nothing or the 74-byte authority policy; a burn (tag 5) is its
+//!   amount, token id, policy commit, token policy and message, each behind four little-endian length bytes, the
+//!   message UTF-8 (`get_str`); a faucet claim (tag 31) is its reserve id behind its length and its generation,
+//!   eight bytes. Each decoder consumes the operation exactly, and each encoder is its decoder's inverse, so the
+//!   comparison refuses nothing the decoder accepts.
 //! - `dsm_operation_digest` of the operation, `substrate_signing_digest` and the device's signature (field 8), which
 //!   `dsm_sphincs::verify` refuses at any length but SPX256f's 49,856 bytes. The signature check itself is returned
 //!   as owed, as `econ::successor` returns it: [`Summary::signature_at`] says where its bytes are.
 //! - `semantic_write_set`'s transfer arm: `moved_token_policy` (the carried policy hashes under `DSM/policy` to the
 //!   operation's `policy_commit`, `parse_token_policy` accepts it, it is transferable), no `OfflineBearerRequired`
-//!   policy, a recipient of 32 bytes.
+//!   policy, a recipient of 32 bytes; its burn arm: the same `moved_token_policy`, and `burn_enabled`.
 //!
 //! Core's predicate bounds none of the lengths read here. The one bound applied is the store's, not the predicate's:
 //! [`MAX_EVIDENCE_BYTES`], `storage_object::MAX_IMMUTABLE_PAYLOAD_BYTES`, on the evidence's whole length
@@ -33,15 +35,16 @@
 //! then bounded by the bytes left, as Core's decoders bound it. A stream's eleven subtree slots ([`SLOTS`]) are what
 //! the address of evidence of that length needs.
 //!
-//! Operations other than a transfer and a faucet claim are refused with "no reference here": Core decodes them, and
+//! Operations other than a transfer, a burn and a faucet claim are refused with "no reference here": Core decodes them, and
 //! this does not say what Core says of them.
 
 use crate::bundle_stream::{CHUNK_END, CHUNK_START, IV, PARENT, ROOT, compress, cv_bytes};
 use crate::econ::{
-    AUTHORITY_MODE_ONLINE_CHECKED, AUTHORITY_POLICY_TAG_V1, AUTHORITY_TAIL_BYTES, OP_FAUCET_CLAIM, OP_TRANSFER,
-    Refused, TAG_CHAIN_TIP, TAG_OPERATION_DIGEST, TAG_POLICY, TAG_SUCCESSOR_EVIDENCE,
+    AUTHORITY_MODE_ONLINE_CHECKED, AUTHORITY_POLICY_TAG_V1, AUTHORITY_TAIL_BYTES, OP_BURN, OP_CREATE_TOKEN, OP_FAUCET_CLAIM, OP_TRANSFER,
+    Refused, TAG_CHAIN_TIP, TAG_OPERATION_DIGEST, TAG_POLICY, TAG_SUCCESSOR_EVIDENCE, TOKEN_CREATION_FEE,
 };
 use crate::reference::D32;
+use primitives::field::F128;
 use crate::spx::PK_BYTES;
 
 type Checked<T> = Result<T, Refused>;
@@ -270,6 +273,173 @@ pub fn lets_a_transfer_move(policy_proto: &[u8]) -> Checked<()> {
     require(parse_token_policy(policy_proto)?.transferable, "TokenNotTransferable")
 }
 
+/// `moved_token_policy` and the burn arm's use of it: the bytes parse and the token's holders may burn it.
+pub fn lets_a_burn_destroy(policy_proto: &[u8]) -> Checked<()> {
+    require(parse_token_policy(policy_proto)?.burn_enabled, "TokenNotBurnable")
+}
+
+// ── the carried policy's parse, one step at a time ──────────────────────────────────────────────────────────────
+
+/// The UTF-8 automaton the parse runs over a text's bytes: Rust's `str::from_utf8` (no overlong form, no surrogate,
+/// nothing past U+10FFFF), with whether a character that is not `White_Space` (what `str::trim` removes) has been
+/// read. States `P*` are past such a character, states `U*` before one; `REJECT` takes every byte to itself.
+pub mod utf8 {
+    /// Between characters (P0), or inside one with 1, 2, 3 continuation bytes to come, or after E0, ED, F0, F4.
+    pub const P0: u8 = 0;
+    pub const P1: u8 = 1;
+    pub const P2: u8 = 2;
+    pub const P3: u8 = 3;
+    pub const PE0: u8 = 4;
+    pub const PED: u8 = 5;
+    pub const PF0: u8 = 6;
+    pub const PF4: u8 = 7;
+    /// Between characters, every one read so far white space; then inside a character that may yet be one of the
+    /// white space characters of more than one byte (U+0085, U+00A0, U+1680, U+2000..U+200A, U+2028, U+2029,
+    /// U+202F, U+205F, U+3000), after the bytes the name gives.
+    pub const U0: u8 = 8;
+    pub const UC2: u8 = 9;
+    pub const UE1: u8 = 10;
+    pub const UE19A: u8 = 11;
+    pub const UE2: u8 = 12;
+    pub const UE280: u8 = 13;
+    pub const UE281: u8 = 14;
+    pub const UE3: u8 = 15;
+    pub const UE380: u8 = 16;
+    pub const REJECT: u8 = 17;
+    pub const STATES: usize = 18;
+
+    /// The state after the byte `b` in the state `s`.
+    pub fn next(s: u8, b: u8) -> u8 {
+        let cont = (0x80..=0xBF).contains(&b);
+        // A lead byte from between characters: the state its character continues in.
+        let lead = |b: u8| match b {
+            0x00..=0x7F => P0,
+            0xC2..=0xDF => P1,
+            0xE0 => PE0,
+            0xE1..=0xEC | 0xEE | 0xEF => P2,
+            0xED => PED,
+            0xF0 => PF0,
+            0xF1..=0xF3 => P3,
+            0xF4 => PF4,
+            _ => REJECT,
+        };
+        match s {
+            P0 => lead(b),
+            P1 if cont => P0,
+            P2 if cont => P1,
+            P3 if cont => P2,
+            PE0 if (0xA0..=0xBF).contains(&b) => P1,
+            PED if (0x80..=0x9F).contains(&b) => P1,
+            PF0 if (0x90..=0xBF).contains(&b) => P2,
+            PF4 if (0x80..=0x8F).contains(&b) => P2,
+            U0 => match b {
+                0x09..=0x0D | 0x20 => U0,
+                0xC2 => UC2,
+                0xE1 => UE1,
+                0xE2 => UE2,
+                0xE3 => UE3,
+                _ => lead(b),
+            },
+            UC2 if b == 0x85 || b == 0xA0 => U0,
+            UC2 if cont => P0,
+            UE1 if b == 0x9A => UE19A,
+            UE1 if cont => P1,
+            UE19A if b == 0x80 => U0,
+            UE19A if cont => P0,
+            UE2 if b == 0x80 => UE280,
+            UE2 if b == 0x81 => UE281,
+            UE2 if cont => P1,
+            UE280 if (0x80..=0x8A).contains(&b) || b == 0xA8 || b == 0xA9 || b == 0xAF => U0,
+            UE280 if cont => P0,
+            UE281 if b == 0x9F => U0,
+            UE281 if cont => P0,
+            UE3 if b == 0x80 => UE380,
+            UE3 if cont => P1,
+            UE380 if b == 0x80 => U0,
+            UE380 if cont => P0,
+            _ => REJECT,
+        }
+    }
+
+    /// A text that is valid UTF-8 ends between characters.
+    pub fn complete(s: u8) -> bool {
+        s == P0 || s == U0
+    }
+
+    /// The bytes in classes of equal columns of [`next`]: each byte's class, and each class's column.
+    pub fn classes() -> ([u8; 256], Vec<[u8; STATES]>) {
+        let column = |b: u8| -> [u8; STATES] { std::array::from_fn(|s| next(s as u8, b)) };
+        let mut cols: Vec<[u8; STATES]> = Vec::new();
+        let mut class = [0u8; 256];
+        for b in 0..=255u8 {
+            let c = column(b);
+            let k = cols.iter().position(|x| *x == c).unwrap_or_else(|| {
+                cols.push(c);
+                cols.len() - 1
+            });
+            class[b as usize] = k as u8;
+        }
+        (class, cols)
+    }
+}
+
+/// The signer keys a policy names, at most 16: each key's fingerprint, `F(r) + g^len r^65536` with `F(r)` the
+/// key's bytes in order as Horner's polynomial at `r`, the first cell of the policy commit, and `len` its length.
+/// Two keys of different bytes give different polynomials of degree at most 65,536, so their fingerprints at the
+/// commit (fixed by the policy's bytes, these keys among them) differ but with probability 2^-112.
+pub const MAX_SIGNERS: usize = 16;
+
+/// The parse's own state, from the policy's length on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Parse {
+    /// Where the policy ends.
+    pub end: u64,
+    pub flags: u8,
+    /// Signer keys still to read.
+    pub keys_left: u8,
+    /// The UTF-8 automaton's state ([`utf8`]) in a text.
+    pub dfa: u8,
+    /// Characters of the text read (its bytes that are not continuation bytes).
+    pub chars: u64,
+    /// The key being read: its length, and its Horner sum so far.
+    pub key_len: u64,
+    pub acc: F128,
+    /// The fingerprints of the keys read, the latest first, zero where none.
+    pub prints: [F128; MAX_SIGNERS],
+}
+
+impl Default for Parse {
+    fn default() -> Self {
+        let z = F128::new(0, 0);
+        Parse { end: 0, flags: 0, keys_left: 0, dfa: 0, chars: 0, key_len: 0, acc: z, prints: [z; MAX_SIGNERS] }
+    }
+}
+
+/// A key's fingerprint from its Horner sum and its length, at the challenge `r`.
+pub fn fingerprint(acc: F128, len: u64, r: F128) -> F128 {
+    let mut r16 = r;
+    for _ in 0..16 {
+        r16 = r16.square();
+    }
+    acc + crate::program::gp(len) * r16
+}
+
+/// The key's Horner sum `acc` after the bytes `b` at `r`, a 16-byte chunk at a time, each chunk the cell of its bytes
+/// and the last zero-padded. A piece of a key that does not end it is whole chunks, so the sum of the key's pieces is
+/// the sum of the key.
+pub fn key_sum(acc: F128, r: F128, b: &[u8]) -> F128 {
+    b.chunks(16).fold(acc, |a, chunk| {
+        let mut c = [0u8; 16];
+        c[..chunk.len()].copy_from_slice(chunk);
+        a * r + crate::program::cell(&c)
+    })
+}
+
+/// The challenge: the policy commit's first cell.
+pub fn challenge(policy_commit: &D32) -> F128 {
+    crate::program::cell(&policy_commit[..16])
+}
+
 // ── the read ────────────────────────────────────────────────────────────────────────────────────────────────────
 
 /// `storage_object::MAX_IMMUTABLE_PAYLOAD_BYTES`: the longest successor evidence a storage node takes or answers
@@ -322,13 +492,40 @@ pub enum At {
     Run,
     /// The evidence is read.
     Done,
+    /// A burn's token id's length.
+    TokenIdLen,
+    /// A burn's message's length.
+    MsgLen,
+    /// The carried policy (`parse_token_policy`): its wrapper's key and length and the blob's version, kind, class,
+    /// flags and rule.
+    PolHead,
+    /// All at creation: the creator (64 bytes nothing reads here), the threshold and the signer count.
+    PolRule,
+    /// A signer key's length.
+    PolKey,
+    /// The ticker's length.
+    PolTicker,
+    /// The alias's length.
+    PolAlias,
+    /// The decimals, the supply, the description's length.
+    PolDec,
+    /// The icon's length.
+    PolIcon,
+    /// The allowlist's kind and count.
+    PolAllow,
+    /// A creation's fee (eight bytes, little-endian) and its name's length.
+    Fee,
+    /// A creation's symbol's length.
+    SymbolLen,
+    /// A creation's decimals and its metadata flag, and with the flag set the metadata's length.
+    DecMeta,
 }
 
 /// A run of bytes nothing reads but the digests: which digests take it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Run {
     None,
-    /// The carried token policy: the address, the tip, the operation digest, the cleared digest, the policy digest.
+    /// The carried token policy: the address, the tip, the operation digest, the policy digest.
     Policy,
     /// The operation's own signature field: the address, the tip, the operation digest.
     OpSig,
@@ -336,6 +533,38 @@ pub enum Run {
     Entropy,
     /// The encapsulated part: the address, the tip.
     Encapsulated,
+    /// A burn's token id: the address, the tip, the operation digest.
+    TokenId,
+    /// A burn's message, UTF-8: the address, the tip, the operation digest.
+    Message,
+    /// Parts of the carried policy, each taken by the address, the tip, the operation digest and the policy digest:
+    /// a signer key, the ticker, the alias, the description, the icon (each but the key UTF-8), the allowlist's ids.
+    Key,
+    Ticker,
+    Alias,
+    Description,
+    Icon,
+    Ids,
+    /// A creation's name, symbol and metadata (each UTF-8, `get_str`): the address, the tip, the operation digest.
+    Name,
+    Symbol,
+    Meta,
+}
+
+impl Run {
+    /// Whether the run's bytes are the carried policy's.
+    pub fn in_policy(self) -> bool {
+        matches!(self, Run::Policy | Run::Key | Run::Ticker | Run::Alias | Run::Description | Run::Icon | Run::Ids)
+    }
+
+    /// Whether the parse reads the run's bytes one at a time: the UTF-8 automaton's (a text) or the fingerprint's
+    /// (a key).
+    pub fn read_bytewise(self) -> bool {
+        matches!(
+            self,
+            Run::Key | Run::Ticker | Run::Alias | Run::Description | Run::Icon | Run::Message | Run::Name | Run::Symbol | Run::Meta
+        )
+    }
 }
 
 /// A transfer's authority policy.
@@ -355,17 +584,20 @@ pub struct Got {
     pub embedded_parent: D32,
     pub c_dsm_plus: D32,
     pub operation_digest: D32,
-    /// A transfer's digest with its signature field empty.
-    pub cleared_digest: D32,
     pub to_device: D32,
-    /// The value half of a transfer's amount.
+    pub to_genesis: D32,
+    /// The value half of a transfer's or a burn's amount, or of a creation's initial supply.
     pub amount: u64,
     pub policy_commit: D32,
-    /// Whether a transfer declares the `OnlineChecked` policy.
+    /// Whether a transfer declares the `OnlineChecked` policy, and its policy id and anchor set id.
     pub online_checked: bool,
+    pub authority_ids: (D32, D32),
     /// Where the carried policy's bytes are, and how many.
     pub policy_at: u64,
     pub policy_len: u64,
+    /// Where a burn's message's bytes are, and how many.
+    pub message_at: u64,
+    pub message_len: u64,
     pub reserve_id: D32,
     pub generation: u64,
     /// Where the device's signature begins.
@@ -391,11 +623,10 @@ pub struct State {
     pub tip: Hash,
     /// `dsm_operation_digest`.
     pub od: Hash,
-    /// The same of the transfer with its signature field empty.
-    pub cleared: Hash,
     /// `H(DSM/policy ‖ 0 ‖ token_policy)`.
     pub policy: Hash,
     pub got: Got,
+    pub parse: Parse,
 }
 
 /// What one step did.
@@ -419,6 +650,15 @@ pub enum Op {
     Reserve,
     /// A faucet claim's generation, and its end.
     Generation,
+    /// A burn's token id's length.
+    TokenIdLen,
+    /// A burn's message's length.
+    MsgLen,
+    /// A part of the carried policy that is not a run.
+    PolicyPart,
+    /// A part of a creation that is not a run: its fee and its name's length, its symbol's length, its decimals and
+    /// metadata flag (and the metadata's length).
+    CreatePart,
     /// A piece of the run the position is inside; `end` when it finishes the run.
     Run {
         kind: Run,
@@ -453,20 +693,39 @@ pub struct Summary {
 pub enum Operation {
     Transfer {
         to_device: D32,
+        to_genesis: D32,
         /// `amount.value()`.
         amount: u64,
         policy_commit: D32,
-        /// `dsm_operation_digest` of `with_cleared_signature().to_bytes()`.
-        cleared_digest: D32,
         tail: Tail,
+        /// Of `OnlineChecked`, its policy id and anchor set id (zero when none is declared).
+        authority_ids: (D32, D32),
         /// Where the carried policy's bytes are, and how many: they hash to `policy_commit`. That they parse and
         /// let the token move is not the stream's to say ([`lets_a_transfer_move`]).
         policy_at: u64,
         policy_len: u64,
     },
+    Burn {
+        /// `amount.value()`.
+        amount: u64,
+        policy_commit: D32,
+        /// Where the carried policy's bytes are, and how many ([`lets_a_burn_destroy`]).
+        policy_at: u64,
+        policy_len: u64,
+        /// Where the message's bytes are, and how many: they are UTF-8 (`get_str`; [`read`]'s check).
+        message_at: u64,
+        message_len: u64,
+    },
     FaucetClaim {
         reserve_id: D32,
         generation: u64,
+    },
+    /// `CreateToken`: the token created (its policy commit) and its initial supply's value half. Its fee is the
+    /// protocol's and its supply not zero (the read refuses otherwise: `semantic_write_set`'s CreateToken arm); its
+    /// name, symbol and metadata are UTF-8 (`get_str`).
+    CreateToken {
+        policy_commit: D32,
+        supply: u64,
     },
 }
 
@@ -487,9 +746,9 @@ impl State {
             addr: Hash::tagged(TAG_SUCCESSOR_EVIDENCE),
             tip: Hash::tagged(TAG_CHAIN_TIP),
             od: Hash::default(),
-            cleared: Hash::default(),
             policy: Hash::default(),
             got: Got::default(),
+            parse: Parse::default(),
         }
     }
 
@@ -509,15 +768,13 @@ impl State {
                 let tag = self.op_bytes(b, 1)?[0];
                 self.od.absorb(&[tag]);
                 match tag {
-                    OP_TRANSFER => {
-                        self.cleared = Hash::tagged(TAG_OPERATION_DIGEST);
-                        self.cleared.absorb(&[tag]);
-                        self.at = At::ToDevice;
-                    }
+                    OP_TRANSFER => self.at = At::ToDevice,
+                    OP_BURN => self.at = At::Amount,
                     OP_FAUCET_CLAIM => self.at = At::Reserve,
+                    OP_CREATE_TOKEN => self.at = At::TokenIdLen,
                     _ => {
                         return Err(Refused(
-                            "an operation other than a transfer or a faucet claim has no reference here",
+                            "an operation other than a transfer, a burn, a faucet claim or a creation has no reference here",
                         ));
                     }
                 }
@@ -531,7 +788,7 @@ impl State {
                 Ok(Op::ToDevice)
             }
             At::ToGenesis => {
-                self.op_fixed::<32>(b, "expected a 32-byte field")?;
+                self.got.to_genesis = self.op_fixed(b, "expected a 32-byte field")?;
                 self.at = At::Amount;
                 Ok(Op::ToGenesis)
             }
@@ -541,13 +798,32 @@ impl State {
                 let mut value = [0u8; 8];
                 value.copy_from_slice(&amount[..8]);
                 self.got.amount = u64::from_le_bytes(value);
-                self.at = At::PolicyCommit;
+                self.at = if self.got.kind == OP_BURN { At::TokenIdLen } else { At::PolicyCommit };
                 Ok(Op::Amount)
             }
             At::PolicyCommit => {
                 self.got.policy_commit = self.op_fixed(b, "transfer policy_commit must be 32 bytes")?;
-                self.at = At::Terms;
+                self.at = match self.got.kind {
+                    OP_BURN => At::PolicyLen,
+                    OP_CREATE_TOKEN => At::Fee,
+                    _ => At::Terms,
+                };
                 Ok(Op::PolicyCommit)
+            }
+            At::TokenIdLen => {
+                // A burn's token id, or a creation's.
+                let n = self.op_len(b)?;
+                self.begin(Run::TokenId, n)?;
+                Ok(Op::TokenIdLen)
+            }
+            At::MsgLen => {
+                let n = self.op_len(b)?;
+                self.got.message_at = self.p;
+                self.got.message_len = n;
+                self.parse.dfa = utf8::U0;
+                self.parse.chars = 0;
+                self.begin(Run::Message, n)?;
+                Ok(Op::MsgLen)
             }
             At::Terms => {
                 self.op_fixed::<32>(b, "expected a 32-byte field")?;
@@ -556,35 +832,139 @@ impl State {
             }
             At::PolicyLen => {
                 let n = self.op_len(b)?;
+                // `parse_token_policy` takes no empty policy.
+                require(n != 0, POLICY)?;
                 self.got.policy_at = self.p;
                 self.got.policy_len = n;
                 self.policy = Hash::tagged(TAG_POLICY);
-                self.begin(Run::Policy, n)?;
+                self.parse = Parse { end: self.p + n, ..Parse::default() };
+                self.at = At::PolHead;
                 Ok(Op::PolicyLen)
             }
+            At::PolHead => {
+                // `0a`, the blob's minimal length (of at most three bytes: a longer one is past the policy), the
+                // blob to the policy's end, not empty; then version 3, kind 0, class 0, the flags, the rule.
+                let key = self.pol_bytes(b, 1)?[0];
+                require(key == 0x0a, POLICY)?;
+                let end = self.parse.end;
+                let (len, read) = varint(b, self.p, end, POLICY)?;
+                require(read <= 3, POLICY)?;
+                self.pol_bytes(b, read)?;
+                require(len >= 1 && len == end - self.p, POLICY)?;
+                let h = self.pol_bytes(b, 5)?;
+                let (version, kind, class, flags, rule) = (h[0], h[1], h[2], h[3], h[4]);
+                require(version == 3 && kind == 0 && class == 0 && flags & !7 == 0, POLICY)?;
+                self.parse.flags = flags;
+                self.at = match rule {
+                    0 => At::PolRule,
+                    1 => At::PolTicker,
+                    _ => return Err(Refused(POLICY)),
+                };
+                Ok(Op::PolicyPart)
+            }
+            At::PolRule => {
+                let r = self.pol_bytes(b, 66)?;
+                let (threshold, count) = (r[64], r[65]);
+                require((1..=16).contains(&count) && threshold >= 1 && threshold <= count, POLICY)?;
+                self.parse.keys_left = count;
+                self.at = At::PolKey;
+                Ok(Op::PolicyPart)
+            }
+            At::PolKey => {
+                let n = self.pol_u16(b)?;
+                require(n != 0, POLICY)?;
+                self.parse.key_len = n;
+                self.parse.acc = F128::new(0, 0);
+                self.pol_run(Run::Key, n)?;
+                Ok(Op::PolicyPart)
+            }
+            At::PolTicker => {
+                let n = u64::from(self.pol_bytes(b, 1)?[0]);
+                self.text(Run::Ticker, n)?;
+                Ok(Op::PolicyPart)
+            }
+            At::PolAlias => {
+                let n = self.pol_u16(b)?;
+                self.text(Run::Alias, n)?;
+                Ok(Op::PolicyPart)
+            }
+            At::PolDec => {
+                let d = self.pol_bytes(b, 17)?;
+                require(d[0] <= 18 && d[1..].iter().any(|&x| x != 0), POLICY)?;
+                let n = self.pol_u16(b)?;
+                self.text(Run::Description, n)?;
+                Ok(Op::PolicyPart)
+            }
+            At::PolIcon => {
+                let n = self.pol_u16(b)?;
+                self.text(Run::Icon, n)?;
+                Ok(Op::PolicyPart)
+            }
+            At::PolAllow => {
+                let kind = self.pol_bytes(b, 1)?[0];
+                let count = self.pol_u16(b)?;
+                match kind {
+                    0 => require(count == 0, POLICY)?,
+                    1 => require(count != 0, POLICY)?,
+                    _ => return Err(Refused(POLICY)),
+                }
+                require((self.parse.flags & 4 != 0) == (count != 0), POLICY)?;
+                // The ids end the blob: nothing follows them.
+                require(self.parse.end - self.p == 32 * count, POLICY)?;
+                self.pol_run(Run::Ids, 32 * count)?;
+                Ok(Op::PolicyPart)
+            }
             At::SigLen => {
-                // The cleared operation has the field empty: its four length bytes zero, no bytes.
-                let len = self.op_bytes(b, 4)?;
-                let n = u64::from(u32::from_le_bytes([len[0], len[1], len[2], len[3]]));
-                require(n <= self.op_end - self.p, SHORT)?;
-                self.od.absorb(len);
-                self.cleared.absorb(&[0; 4]);
+                let n = self.op_len(b)?;
                 self.begin(Run::OpSig, n)?;
                 Ok(Op::SigLen)
+            }
+            At::Fee => {
+                let f = self.op_bytes(b, 8)?;
+                self.od.absorb(f);
+                let mut fee = [0u8; 8];
+                fee.copy_from_slice(f);
+                // `semantic_write_set`'s CreateToken arm, in its order: a supply, then the protocol's fee.
+                require(self.got.amount != 0, "NoEconomicWriteSet")?;
+                require(u64::from_le_bytes(fee) == TOKEN_CREATION_FEE, "CreationFeeNotTheProtocols")?;
+                let n = self.op_len(b)?;
+                self.op_text(Run::Name, n)?;
+                Ok(Op::CreatePart)
+            }
+            At::SymbolLen => {
+                let n = self.op_len(b)?;
+                self.op_text(Run::Symbol, n)?;
+                Ok(Op::CreatePart)
+            }
+            At::DecMeta => {
+                let d = self.op_bytes(b, 2)?;
+                self.od.absorb(d);
+                match d[1] {
+                    0 => self.at = At::SigLen,
+                    1 => {
+                        let n = self.op_len(b)?;
+                        self.op_text(Run::Meta, n)?;
+                    }
+                    _ => return Err(Refused("the operation does not decode: bad opt flag")),
+                }
+                Ok(Op::CreatePart)
             }
             At::OpEnd => {
                 let op = if self.p == self.op_end {
                     Op::NoTail
                 } else {
+                    // A creation ends with its signature field.
+                    require(self.got.kind != OP_CREATE_TOKEN, "the operation does not decode: trailing bytes")?;
                     // `AuthorityPolicy`: its tag, its mode, two 32-byte ids, each behind its length; then the end.
                     require(self.op_end - self.p >= 2, SHORT)?;
                     let head = self.op_bytes(b, 2)?;
                     let (tag, mode) = (head[0], head[1]);
                     require(tag == AUTHORITY_POLICY_TAG_V1, "unknown authority_policy tag")?;
                     require(mode <= 1, "bad authority_policy mode")?;
-                    self.op_digests(head);
-                    self.op_fixed::<32>(b, "authority_policy policy_id must be 32 bytes")?;
-                    self.op_fixed::<32>(b, "authority_policy anchor_set_id must be 32 bytes")?;
+                    self.od.absorb(head);
+                    let id = self.op_fixed::<32>(b, "authority_policy policy_id must be 32 bytes")?;
+                    let anchors = self.op_fixed::<32>(b, "authority_policy anchor_set_id must be 32 bytes")?;
+                    self.got.authority_ids = (id, anchors);
                     require(self.p == self.op_end, "the operation does not decode: trailing bytes")?;
                     // `OfflineBearerRequired` decodes, and has no economic write set.
                     require(mode == AUTHORITY_MODE_ONLINE_CHECKED, "NoEconomicWriteSet")?;
@@ -592,7 +972,6 @@ impl State {
                     Op::Tail
                 };
                 self.got.operation_digest = self.od.finalize();
-                self.got.cleared_digest = self.cleared.finalize();
                 self.at = At::Evidence;
                 Ok(op)
             }
@@ -626,31 +1005,56 @@ impl State {
         Ok(bytes)
     }
 
-    /// A field's four little-endian length bytes, into every digest of the operation: a length within the operation.
+    /// A field's four little-endian length bytes, into the operation digest: a length within the operation.
     fn op_len(&mut self, b: &[u8]) -> Checked<u64> {
         let len = self.op_bytes(b, 4)?;
-        self.op_digests(len);
+        self.od.absorb(len);
         let n = u64::from(u32::from_le_bytes([len[0], len[1], len[2], len[3]]));
         require(n <= self.op_end - self.p, SHORT)?;
         Ok(n)
     }
 
-    /// Bytes of the operation into its digest, and into a transfer's cleared digest (a faucet claim has none: its
-    /// stream stays as it began).
-    fn op_digests(&mut self, bytes: &[u8]) {
-        self.od.absorb(bytes);
-        if self.got.kind == OP_TRANSFER {
-            self.cleared.absorb(bytes);
-        }
-    }
-
-    /// A field of exactly `N` bytes behind its length, into every digest of the operation.
+    /// A field of exactly `N` bytes behind its length, into the operation digest.
     fn op_fixed<const N: usize>(&mut self, b: &[u8], what: &'static str) -> Checked<[u8; N]> {
         let n = self.op_len(b)?;
         require(n == N as u64, what)?;
         let bytes = self.op_bytes(b, n)?;
-        self.op_digests(bytes);
+        self.od.absorb(bytes);
         bytes.try_into().map_err(|_| Refused(what))
+    }
+
+    /// `n` bytes of the carried policy at the position, into the four digests that take them.
+    fn pol_bytes<'a>(&mut self, b: &'a [u8], n: u64) -> Checked<&'a [u8]> {
+        require(n <= self.parse.end - self.p, POLICY)?;
+        let bytes = self.op_bytes(b, n)?;
+        self.od.absorb(bytes);
+        self.policy.absorb(bytes);
+        Ok(bytes)
+    }
+
+    fn pol_u16(&mut self, b: &[u8]) -> Checked<u64> {
+        let v = self.pol_bytes(b, 2)?;
+        Ok(u64::from(v[0]) << 8 | u64::from(v[1]))
+    }
+
+    /// A run of `n` bytes of the policy, within it.
+    fn pol_run(&mut self, kind: Run, n: u64) -> Checked<()> {
+        require(n <= self.parse.end - self.p, POLICY)?;
+        self.begin(kind, n)
+    }
+
+    /// A text of `n` bytes of the policy: the automaton begins.
+    fn text(&mut self, kind: Run, n: u64) -> Checked<()> {
+        self.parse.dfa = utf8::U0;
+        self.parse.chars = 0;
+        self.pol_run(kind, n)
+    }
+
+    /// A text of `n` bytes of the operation (a creation's name, symbol or metadata): the automaton begins.
+    fn op_text(&mut self, kind: Run, n: u64) -> Checked<()> {
+        self.parse.dfa = utf8::U0;
+        self.parse.chars = 0;
+        self.begin(kind, n)
     }
 
     /// A run of `n` bytes begins, or, empty, has ended.
@@ -674,14 +1078,31 @@ impl State {
         self.addr.absorb(bytes);
         self.tip.absorb(bytes);
         match self.run_kind {
-            Run::Policy => {
+            k if k.in_policy() => {
                 self.od.absorb(bytes);
-                self.cleared.absorb(bytes);
                 self.policy.absorb(bytes);
             }
-            Run::OpSig => self.od.absorb(bytes),
+            Run::OpSig | Run::TokenId | Run::Message | Run::Name | Run::Symbol | Run::Meta => self.od.absorb(bytes),
             Run::Entropy | Run::Encapsulated => {}
-            Run::None => return Err(Refused("no run to take a piece of")),
+            _ => return Err(Refused("no run to take a piece of")),
+        }
+        match self.run_kind {
+            Run::Key => {
+                require(
+                    take == self.run || take % 16 == 0,
+                    "a piece of a signer key that does not end it is whole 16-byte chunks",
+                )?;
+                self.parse.acc = key_sum(self.parse.acc, challenge(&self.got.policy_commit), bytes);
+            }
+            k if k.read_bytewise() => {
+                for &x in bytes {
+                    self.parse.dfa = utf8::next(self.parse.dfa, x);
+                    if k == Run::Ticker && !(0x80..=0xBF).contains(&x) {
+                        self.parse.chars += 1;
+                    }
+                }
+            }
+            _ => {}
         }
         self.p += take;
         self.run -= take;
@@ -695,15 +1116,62 @@ impl State {
 
     fn end_run(&mut self) -> Checked<()> {
         match self.run_kind {
-            Run::Policy => {
-                // `moved_token_policy`: the carried bytes are the token's.
-                require(
-                    self.policy.finalize() == self.got.policy_commit,
-                    "TokenPolicyNotTheToken",
-                )?;
-                self.at = At::SigLen;
+            Run::Policy => return Err(Refused("the carried policy is read in its parts")),
+            Run::Key => {
+                let r = challenge(&self.got.policy_commit);
+                let f = fingerprint(self.parse.acc, self.parse.key_len, r);
+                require(self.parse.prints.iter().all(|x| *x != f), POLICY)?;
+                self.parse.prints.rotate_right(1);
+                self.parse.prints[0] = f;
+                self.parse.keys_left -= 1;
+                self.at = if self.parse.keys_left == 0 { At::PolTicker } else { At::PolKey };
+            }
+            Run::Ticker => {
+                require(utf8::complete(self.parse.dfa) && (2..=8).contains(&self.parse.chars), POLICY)?;
+                self.at = At::PolAlias;
+            }
+            Run::Alias => {
+                // Not blank under `str::trim`: a character that is not white space was read.
+                require(self.parse.dfa == utf8::P0, POLICY)?;
+                self.at = At::PolDec;
+            }
+            Run::Description => {
+                require(utf8::complete(self.parse.dfa), POLICY)?;
+                self.at = At::PolIcon;
+            }
+            Run::Icon => {
+                require(utf8::complete(self.parse.dfa), POLICY)?;
+                self.at = At::PolAllow;
+            }
+            Run::Ids => {
+                // The policy's end. `moved_token_policy`: the carried bytes are the token's; then the transfer
+                // arm's `transferable`, the burn arm's `burn_enabled`.
+                require(self.policy.finalize() == self.got.policy_commit, "TokenPolicyNotTheToken")?;
+                if self.got.kind == OP_BURN {
+                    require(self.parse.flags & 1 != 0, "TokenNotBurnable")?;
+                    self.at = At::MsgLen;
+                } else {
+                    require(self.parse.flags & 2 != 0, "TokenNotTransferable")?;
+                    self.at = At::SigLen;
+                }
             }
             Run::OpSig => self.at = At::OpEnd,
+            Run::TokenId => self.at = if self.got.kind == OP_CREATE_TOKEN { At::Amount } else { At::PolicyCommit },
+            Run::Name | Run::Symbol | Run::Meta => {
+                require(utf8::complete(self.parse.dfa), "the operation does not decode: string")?;
+                self.at = match self.run_kind {
+                    Run::Name => At::SymbolLen,
+                    Run::Symbol => At::DecMeta,
+                    _ => At::SigLen,
+                };
+            }
+            Run::Message => {
+                // A burn ends with its message, a string (`get_str`: UTF-8).
+                require(utf8::complete(self.parse.dfa), "the operation does not decode: string")?;
+                require(self.p == self.op_end, "the operation does not decode: trailing bytes")?;
+                self.got.operation_digest = self.od.finalize();
+                self.at = At::Evidence;
+            }
             Run::Entropy | Run::Encapsulated => self.at = At::Evidence,
             Run::None => return Err(Refused("no run to end")),
         }
@@ -803,21 +1271,31 @@ impl State {
         let operation = match g.kind {
             OP_TRANSFER => Operation::Transfer {
                 to_device: g.to_device,
+                to_genesis: g.to_genesis,
                 amount: g.amount,
                 policy_commit: g.policy_commit,
-                cleared_digest: g.cleared_digest,
                 tail: if g.online_checked {
                     Tail::OnlineChecked
                 } else {
                     Tail::Absent
                 },
+                authority_ids: g.authority_ids,
                 policy_at: g.policy_at,
                 policy_len: g.policy_len,
+            },
+            OP_BURN => Operation::Burn {
+                amount: g.amount,
+                policy_commit: g.policy_commit,
+                policy_at: g.policy_at,
+                policy_len: g.policy_len,
+                message_at: g.message_at,
+                message_len: g.message_len,
             },
             OP_FAUCET_CLAIM => Operation::FaucetClaim {
                 reserve_id: g.reserve_id,
                 generation: g.generation,
             },
+            OP_CREATE_TOKEN => Operation::CreateToken { policy_commit: g.policy_commit, supply: g.amount },
             _ => return Err(Refused("no operation read")),
         };
         Ok(Summary {
@@ -851,17 +1329,21 @@ impl State {
     }
 }
 
-/// The evidence's read to its end, and of a transfer `moved_token_policy`'s parse: everything Core's check of a step
-/// requires of the successor evidence's bytes but the device's signature, which is owed.
+/// The evidence's read to its end, a burn's message's UTF-8 (`get_str`), and of a transfer or a burn
+/// `moved_token_policy`'s parse and the flag its arm reads: everything Core's check of a step requires of the
+/// successor evidence's bytes but the device's signature, which is owed.
 pub fn read(evidence: &[u8]) -> Checked<Summary> {
     let mut s = State::start();
     s.run_to(evidence, None)?;
     let summary = s.finish()?;
-    if let Operation::Transfer {
-        policy_at, policy_len, ..
-    } = summary.operation
-    {
-        lets_a_transfer_move(&evidence[policy_at as usize..(policy_at + policy_len) as usize])?;
+    let at = |o: u64, n: u64| &evidence[o as usize..(o + n) as usize];
+    match summary.operation {
+        Operation::Transfer { policy_at, policy_len, .. } => lets_a_transfer_move(at(policy_at, policy_len))?,
+        Operation::Burn { policy_at, policy_len, message_at, message_len, .. } => {
+            require(std::str::from_utf8(at(message_at, message_len)).is_ok(), "the operation does not decode: string")?;
+            lets_a_burn_destroy(at(policy_at, policy_len))?;
+        }
+        Operation::FaucetClaim { .. } | Operation::CreateToken { .. } => {}
     }
     Ok(summary)
 }
@@ -911,25 +1393,39 @@ fn accepted(evidence: &[u8], genesis: &D32, device: &D32, key: &[u8; PK_BYTES]) 
     crate::spx::verifies(key, &digest, signature(evidence, &summary)).then_some((summary, digest))
 }
 
-/// `facts::successor` for evidence Core accepts as a debit's of the register (`genesis`, `device`) whose authority
-/// key is `key`: a transfer to another device. `None` when Core refuses the evidence, or it is not that.
-pub fn successor_fact(evidence: &[u8], genesis: &D32, device: &D32, key: &[u8; PK_BYTES]) -> Option<D32> {
-    let (s, digest) = accepted(evidence, genesis, device, key)?;
-    match s.operation {
-        Operation::Transfer {
-            to_device,
-            cleared_digest,
-            ..
-        } if to_device != *device => Some(crate::facts::successor(
-            &s.addr,
-            &s.c_dsm_plus,
-            &s.operation_digest,
-            &cleared_digest,
-            key,
-            &digest,
-        )),
+/// What a debit's successor fact states of the operation: its recipient (zero for a burn), its token, its amount and
+/// its kind (`facts::KIND_*`). `None` for an operation that is no debit of the register's device.
+pub fn debit_of(op: &Operation, device: &D32) -> Option<crate::facts::Debit> {
+    match *op {
+        Operation::Transfer { to_device, to_genesis, amount, policy_commit, tail, .. } if to_device != *device => {
+            Some(crate::facts::Debit {
+                to_device,
+                to_genesis,
+                policy_commit,
+                amount,
+                kind: match tail {
+                    Tail::Absent => crate::facts::KIND_TRANSFER,
+                    Tail::OnlineChecked => crate::facts::KIND_ONLINE_CHECKED,
+                },
+            })
+        }
+        Operation::Burn { amount, policy_commit, .. } => Some(crate::facts::Debit {
+            to_device: [0; 32],
+            to_genesis: [0; 32],
+            policy_commit,
+            amount,
+            kind: crate::facts::KIND_BURN,
+        }),
         _ => None,
     }
+}
+
+/// `facts::successor` for evidence Core accepts as a debit's of the register (`genesis`, `device`) whose authority
+/// key is `key`: a transfer to another device, or a burn. `None` when Core refuses the evidence, or it is not that.
+pub fn successor_fact(evidence: &[u8], genesis: &D32, device: &D32, key: &[u8; PK_BYTES]) -> Option<D32> {
+    let (s, digest) = accepted(evidence, genesis, device, key)?;
+    let d = debit_of(&s.operation, device)?;
+    Some(crate::facts::successor(&s.addr, &s.c_dsm_plus, &s.operation_digest, key, &digest, &d))
 }
 
 /// `facts::credit_successor` for evidence Core accepts as a credit's: a transfer to the register's own device.
@@ -975,6 +1471,84 @@ pub fn faucet_successor_fact(evidence: &[u8], genesis: &D32, device: &D32, key: 
         }
         _ => None,
     }
+}
+
+/// Research build: `facts::create_successor` for evidence Core accepts as the register's creation of a token.
+pub fn create_successor_fact(evidence: &[u8], genesis: &D32, device: &D32, key: &[u8; PK_BYTES]) -> Option<D32> {
+    let (s, digest) = accepted(evidence, genesis, device, key)?;
+    match s.operation {
+        Operation::CreateToken { policy_commit, supply } => Some(crate::facts::create_successor(
+            &s.addr,
+            &s.c_dsm_plus,
+            &s.operation_digest,
+            key,
+            &digest,
+            &policy_commit,
+            supply,
+        )),
+        _ => None,
+    }
+}
+
+// ── provenance.rs verify_genesis_release: the anchored policy ──────────────────────────────────────────────────
+
+/// What `verify_genesis_release` establishes of the anchored policy of a creation's commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnchoredPolicy {
+    pub creator_genesis: D32,
+    pub creator_device: D32,
+    /// The genesis supply, which fits a `u64`.
+    pub supply: u64,
+}
+
+/// `verify_genesis_release` on the bytes the store answers for `policy_commit` (`anchored_policy_bytes`, a fetch by
+/// the commit, at most a storage object long): they re-hash to the commit, parse (`parse_token_policy`), release
+/// all at creation, admit their own creator's device to issuance (`admits_issuance_to`: the allowlist empty or naming
+/// it), and their genesis supply fits a `u64`. The creator compared with the register, and the supply with the
+/// credit, are the caller's (the fact names them). ERA's own commit is answered from Core's bytes, which release
+/// through the reserve and so never pass here.
+pub fn anchored_policy(policy: &[u8], policy_commit: &D32) -> Checked<AnchoredPolicy> {
+    require(policy.len() as u64 <= MAX_EVIDENCE_BYTES, OVER)?;
+    let mut hash = Hash::tagged(TAG_POLICY);
+    hash.absorb(policy);
+    require(hash.finalize() == *policy_commit, "policy bytes do not re-hash to the token's policy commit")?;
+    parse_token_policy(policy)?;
+    // The parse holds the layout; read the fields it walked.
+    let (_, rest) = policy.split_first().ok_or(Refused(POLICY))?;
+    let (_, read) = varint(rest, 0, rest.len() as u64, POLICY)?;
+    let blob = &rest[read as usize..];
+    require(blob[4] == 0, "the token's release rule does not release its supply at creation")?;
+    let creator_genesis: D32 = blob[5..37].try_into().map_err(|_| Refused(POLICY))?;
+    let creator_device: D32 = blob[37..69].try_into().map_err(|_| Refused(POLICY))?;
+    let mut at = 69 + 1;
+    let count = usize::from(blob[at]);
+    at += 1;
+    for _ in 0..count {
+        at += 2 + (usize::from(blob[at]) << 8 | usize::from(blob[at + 1]));
+    }
+    at += 1 + usize::from(blob[at]);
+    at += 2 + (usize::from(blob[at]) << 8 | usize::from(blob[at + 1]));
+    at += 1;
+    let supply = u128::from_be_bytes(blob[at..at + 16].try_into().map_err(|_| Refused(POLICY))?);
+    at += 16;
+    at += 2 + (usize::from(blob[at]) << 8 | usize::from(blob[at + 1]));
+    at += 2 + (usize::from(blob[at]) << 8 | usize::from(blob[at + 1]));
+    let kind = blob[at];
+    let ids = &blob[at + 3..];
+    if kind == 1 {
+        require(
+            ids.chunks(32).any(|id| id == creator_device),
+            "the token's recipient allowlist does not name its creator",
+        )?;
+    }
+    let supply = u64::try_from(supply).map_err(|_| Refused("the genesis supply exceeds what one balance can hold"))?;
+    Ok(AnchoredPolicy { creator_genesis, creator_device, supply })
+}
+
+/// `facts::anchored_policy` of the bytes [`anchored_policy`] accepts for `policy_commit`.
+pub fn anchored_policy_fact(policy: &[u8], policy_commit: &D32) -> Option<D32> {
+    let a = anchored_policy(policy, policy_commit).ok()?;
+    Some(crate::facts::anchored_policy(policy_commit, &a.creator_genesis, &a.creator_device, a.supply))
 }
 
 /// The authority policy's length in a transfer's bytes.

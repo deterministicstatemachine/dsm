@@ -70,7 +70,8 @@ pub fn kept_entry(kept: &EconomicStatement) -> Entry {
 
 /// A newer head of a payer whose state at an earlier head the receiver kept: [`accept_head`], then the head checked
 /// forward from the kept state. Past the kept position, the kept state (its register, position, claim and root after)
-/// must be a leaf of the head's history root by `ancestry`, its 32 siblings, which the payer gives. So the receiver
+/// must be a leaf of the head's history root by `ancestry`, its siblings (32 while the head is below 2^32, 64 from
+/// 2^32 on), which the payer gives. So the receiver
 /// knows the head descends from what it kept without reading any position between. At the kept position the head
 /// must be the kept state itself. A missing or wrong witness refuses the head: there is no other way in.
 pub fn accept_head_from(

@@ -9,8 +9,8 @@
 #   the economic aggregation API needs (the aggregation crate's dependency closure, plus `allocator`, which two of
 #   them name as a dev-dependency), the guests the programs are compiled from, and the workspace manifest.
 # - Copies Core's repeated-payments vector (VECTORS, produced by Core's own tests on the source branch, whose Core
-#   source is main's) and the faucet reserve's lineage vector (RESERVE_VECTORS, Core's verdicts written outside Core
-#   by research/reserve_vectors) into research/leanvm_econ/vectors, for the SDK's econ-proof tests; Core's tree is
+#   source is main's) and the faucet reserve's lineage and token vectors (RESERVE_VECTORS, Core's verdicts written
+#   outside Core by research/reserve_vectors) into research/leanvm_econ/vectors, for the SDK's econ-proof tests; Core's tree is
 #   not touched.
 # - The workspace version becomes ECON_VERSION, so Cargo keeps these packages apart from research/leanvm's (same
 #   names, semver-incompatible versions). The SDK names them under renamed keys (econ_aggregation, ...).
@@ -25,8 +25,9 @@ set -euo pipefail
 
 ECON_VERSION="0.4.0"
 VECTORS=(economic_credit_repeated.bin)
-# The faucet reserve's lineage vector (Core's verdicts, written outside Core by research/reserve_vectors).
-RESERVE_VECTORS=(reserve_lineage.bin)
+# The faucet reserve's lineage vector and the token vector (token creations, transfers, credits and burns), each with
+# Core's verdicts, written outside Core by research/reserve_vectors.
+RESERVE_VECTORS=(reserve_lineage.bin token_range.bin)
 CRATES=(
     aggregation
     allocator

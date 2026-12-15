@@ -471,13 +471,11 @@ fn zz_two_sources_in_one_block_are_refused() {
 fn release_cfgs() -> Vec<Cfg> {
     use vault_step::econ::{TAG_AUTHORITY_EVIDENCE, TAG_DIRECTORY_ENTRY, TAG_RELEASE, TAG_RELEASE_SIGN};
     let sig = vault_step::spx::SIG_BYTES / 16;
-    let (cells_from, cells_to) = efp::RELEASE_CELLS;
-    let n = cells_to - cells_from;
+    let (cells, n) = efp::ReleaseLayout::NARROWEST.cells();
     // The address's message: the tag and a zero byte, then the envelope. The body from the envelope's byte 4, the
     // entry's body from 327, its evidence from 1,722 (crate::econ_final_program::release_fact_unchecked's ranges).
     let ad = TAG_RELEASE.len() + 1;
     let at = |tag: &[u8], from: usize, a: usize| a + tag.len() + 1 - (ad + from);
-    let cells = 16 * cells_from;
     let (es, rs) = (ad + efp::RELEASE_ENTRY_SIG_AT, ad + efp::RELEASE_SIG_AT);
     let out = vec![
         Cfg {
@@ -500,7 +498,7 @@ fn release_cfgs() -> Vec<Cfg> {
         },
         Cfg {
             name: "release address".into(),
-            ln: ad + efp::RELEASE_BYTES,
+            ln: ad + efp::ReleaseLayout::NARROWEST.bytes(),
             srcs: vec![(cells, n), (es, sig), (rs, sig)],
             first_in_block: true,
         },
@@ -1029,13 +1027,21 @@ fn zz_successor_region_bytes_under_and_beside_the_sources() {
             let stated = fact;
             let addr = h(vault_step::econ::TAG_SUCCESSOR_EVIDENCE, &[&e]);
             let op = &s.evidence[106..106 + 50_069 + t];
+            let d32 = |b: &[u8]| -> D32 { b.try_into().expect("32 bytes") };
+            let debit = vault_step::facts::Debit {
+                to_device: d32(&op[5..37]),
+                to_genesis: d32(&op[41..73]),
+                policy_commit: d32(&op[97..129]),
+                amount: u64::from_le_bytes(op[77..85].try_into().expect("8 bytes")),
+                kind: if t == 0 { vault_step::facts::KIND_TRANSFER } else { vault_step::facts::KIND_ONLINE_CHECKED },
+            };
             let at_addr = vault_step::facts::successor(
                 &addr,
                 &chain_tip(&s.evidence, t),
                 &h(vault_step::econ::TAG_OPERATION_DIGEST, &[op]),
-                &h(vault_step::econ::TAG_OPERATION_DIGEST, &[&op[..209], &[0; 4], &op[50_069..]]),
                 &s.key,
                 &s.signed,
+                &debit,
             );
             assert_ne!(cells(&at_addr), stated);
             let other = Succ { evidence: e, key: s.key, signed: s.signed };
@@ -1433,8 +1439,7 @@ fn zz_release_refuses_a_changed_cell() {
     let (e, _) = release_envelope();
     let fact = cells(&efp::release_fact_unchecked(&e));
     let w = efp::release_hints(&e);
-    let (from, to) = efp::RELEASE_CELLS;
-    for u in 0..to - from {
+    for u in 0..efp::RELEASE_CELLS {
         let bit = if u % 2 == 0 {
             F128::new(1 << (u % 64), 0)
         } else {
@@ -1453,7 +1458,7 @@ fn zz_release_every_window_byte_is_read() {
     let fact = cells(&efp::release_fact_unchecked(&e));
     let w = efp::release_hints(&e);
     let none: Vec<usize> = Vec::new();
-    for (_, n, stream) in efp::RELEASE_WINDOWS {
+    for (_, n, stream) in efp::ReleaseLayout::NARROWEST.windows() {
         assert_eq!(
             w.iter().find(|(name, _)| name == stream).expect("the stream").1[0].len(),
             n

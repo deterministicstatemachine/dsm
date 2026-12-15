@@ -290,7 +290,7 @@ fn load_history(path: &str) -> Vec<[u8; 32]> {
 
 /// The facts node with no work in it.
 fn no_facts() -> EconomicFacts {
-    EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: None, faucet_successor: None, release: None, source: None, successor_run: None, reserve: None }
+    EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: None, faucet_successor: None, release_run: None, source: None, successor_run: None, reserve: None }
 }
 
 /// A transfer's facts when its authority is inherited, [F_succ], in one proof: the successor leaf, which verifies the
@@ -309,6 +309,16 @@ fn discharge_node(carry: &Node, facts: &Node) -> Result<(EconomicClaims, Aggrega
     aggregate_economic_work::<StableProver>(&[carry.clone(), facts.clone()], 1, EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 }))
 }
 
+/// The authority leaf as the SDK proves it (`aggregation::authority::leaf`).
+fn authority_leaf(what: &str, evidence: &[u8], position: &D32) -> Node {
+    timed(what, || {
+        let (g, d) = vault_step::authority_seg_program::register_of(evidence).expect("authority evidence that decodes");
+        let p = aggregation::authority::prove::<StableProver>(evidence, &g, &d, position)?;
+        let facts = EconomicFacts { authority: Some(0), ..no_facts() };
+        aggregate_economic_work::<StableProver>(&[p.run().clone()], 1, EconomicWork::Facts(&facts))
+    })
+}
+
 /// K_1: the faucet claim, with its nine owed facts, as the progression test proves it.
 fn faucet(fields: &BTreeMap<&str, &[u8]>) -> Node {
     let (first, release) = vector_first(fields).expect("position 1");
@@ -320,7 +330,7 @@ fn faucet(fields: &BTreeMap<&str, &[u8]>) -> Node {
         authority: None,
         successor: None,
         credit_successor: None, faucet_successor: None,
-        release: None,
+        release_run: None,
         source: None,
         reserve: None,
         successor_run: None,
@@ -337,7 +347,7 @@ fn faucet(fields: &BTreeMap<&str, &[u8]>) -> Node {
     // from the reserve-lineage carry RC_1 the release makes (its release leaf verifies the release's two), and two
     // nodes joining their lists.
     let o = &faucet.owed;
-    let leaf_a = timed("faucet authority leaf", || work(&[], EconomicWork::Facts(&EconomicFacts { authority: Some(first.authority.to_vec()), ..facts(vec![]) })));
+    let leaf_a = authority_leaf("faucet authority leaf", first.authority, &aggregation::authority::position_of(first.manifest).expect("the manifest"));
     let fa = vault_step::econ_final_program::authority_fact_of(first.authority).expect("Core's authority");
     let succ = vault_step::econ_final_program::faucet_successor_fact_unchecked(first.successor, &o[3].key, &o[3].message);
     let b = timed(

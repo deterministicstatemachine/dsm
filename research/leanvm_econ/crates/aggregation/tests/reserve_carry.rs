@@ -5,7 +5,8 @@
 //! One test, the proofs made once: RC_1, RC_2 and RC_3 (`aggregation::reserve::extend`), each carry Core's X_g and d_g;
 //! the reserve step's refusals through the node (a parent owing, a generation that is not the parent's next, another
 //! set, another parent root, siblings not under the parent's history, a register carry as the parent); each claim at
-//! g discharged against RC_g and refused against a carry of another generation, recipient or position; the kind's
+//! g discharged against RC_g and refused against a carry of another generation, recipient or position; A's second
+//! claim (g3: position 2, onto its present balance) as a step extending K_1, merged and discharged against A's RC_3; the kind's
 //! cross refusals; the endpoint's outcomes from the head's cells. Two tests that prove nothing: why `reserve::extend`
 //! refuses a release before proving, and the cells a wallet reads for a carry (none at generation 0).
 
@@ -81,16 +82,19 @@ fn facts(kids: Vec<(usize, Vec<D32>)>) -> EconomicFacts {
         successor: None,
         credit_successor: None,
         faucet_successor: None,
-        release: None,
+        release_run: None,
         source: None,
         successor_run: None,
         reserve: None,
     }
 }
 
+/// The release leaf over `envelope`, over the run of its segments (mark 11, `aggregation::release::prove`), proven
+/// first.
 fn release_leaf(what: &str, envelope: &[u8]) -> Made {
     let _ = what;
-    work(&[], EconomicWork::Facts(&EconomicFacts { release: Some(envelope.to_vec()), ..facts(vec![]) }))
+    let run = aggregation::release::prove::<StableProver>(envelope)?;
+    work(std::slice::from_ref(run.run()), EconomicWork::Facts(&EconomicFacts { release_run: Some(0), ..facts(vec![]) }))
 }
 
 fn entry_authority(envelope: &[u8]) -> rv::EntryAuthority {
@@ -119,6 +123,8 @@ struct Claim {
     merge: Proven,
     f12: Proven,
     list12: Vec<D32>,
+    /// The authority position the claim's evidence proves its key at.
+    list12_position: D32,
 }
 
 fn claim(f: &Fields, row: &str) -> Claim {
@@ -134,13 +140,13 @@ fn claim(f: &Fields, row: &str) -> Claim {
     let o = &faucet.owed[3];
     let fa = efp::authority_fact_of(i.authority).expect("Core's authority");
     let succ = efp::faucet_successor_fact_unchecked(i.successor, &o.key, &o.message);
-    let la = made(&format!("{row} authority leaf"), work(&[], EconomicWork::Facts(&EconomicFacts { authority: Some(i.authority.to_vec()), ..facts(vec![]) })));
+    let la = aggregation::authority::leaf_of::<StableProver>(&i).unwrap_or_else(|e| panic!("{row} authority leaf: {e:?}"));
     let ls = made(
         &format!("{row} faucet successor leaf"),
         work(&[], EconomicWork::Facts(&EconomicFacts { faucet_successor: Some((i.successor.to_vec(), o.key, o.message)), ..facts(vec![]) })),
     );
     let f12 = made(&format!("{row} facts 1-2"), work(&[la, ls], EconomicWork::Facts(&facts(vec![(0, vec![fa]), (1, vec![succ])]))));
-    Claim { merge, f12, list12: vec![fa, succ] }
+    Claim { merge, f12, list12: vec![fa, succ], list12_position: faucet.manifest.authority_position }
 }
 
 fn discharge(c: &Claim, carry: &Proven) -> Made {
@@ -192,14 +198,14 @@ fn the_reserve_lineage_carry_proves_cores_lineage() {
     refused("generation 3 extending RC_1 (n is not g + 1)", reserve_step(&[rc1.clone(), rel3c.clone()], field(&f, "g3c", "release"), h1.siblings(3)));
     refused("generation 2 from R_0", reserve_step(&[rel2.clone()], field(&f, "g2", "release"), Fixed::default().siblings(2)));
     refused("RC_1's siblings under the empty history", reserve_step(&[rc1.clone(), rel2.clone()], field(&f, "g2", "release"), Fixed::default().siblings(2)));
-    let skip = efp::release_fact_of(field(&f, "skip", "release"));
+    let skip = vault_step::release_seg_program::resolve(field(&f, "skip", "release")).ok().map(|r| r.fact());
     let skip_leaf = skip.map(|_| rel("skip"));
     if let Some(leaf) = &skip_leaf {
         refused("a release skipping a generation from RC_2", reserve_step(&[rc2.clone(), leaf.clone()], field(&f, "skip", "release"), h.siblings(4)));
     }
     let other_parent = rel("other_parent");
     refused("a release of another parent root from RC_2", reserve_step(&[rc2.clone(), other_parent], field(&f, "other_parent", "release"), h.siblings(3)));
-    match efp::release_fact_of(field(&f, "other_set", "release")) {
+    match vault_step::release_seg_program::resolve(field(&f, "other_set", "release")).ok().map(|r| r.fact()) {
         Some(_) => {
             let leaf = rel("other_set");
             refused("a release of another set from RC_2", reserve_step(&[rc2.clone(), leaf], field(&f, "other_set", "release"), h.siblings(3)));
@@ -223,6 +229,56 @@ fn the_reserve_lineage_carry_proves_cores_lineage() {
     refused("B's claim (generation 2) against RC_3", discharge(&b, &rc3c));
     refused("C's claim against A's RC_3 (the same generation, another recipient and position)", discharge(&c, &rc3a));
     refused("A's claim against RC_2", discharge(&a, &rc2));
+
+    // ---- A's second claim (Core's g3): at position 2, onto its present balance, extending K_1 ----
+    let i3 = inputs(&f, "g3");
+    let g3 = econ::faucet_step(&i3, field(&f, "g3", "release")).expect("Core's claim at position 2");
+    assert_eq!((g3.position_prev, g3.witness.before, g3.witness.after), (1, 10_000, 20_000));
+    let a1 = a.merge.0.economic.expect("A's carry at position 1");
+    assert_eq!((i3.root_prev, a1.position), (a1.root, 1), "g3 advances A's position 1");
+    let mut ha = Fixed::default();
+    ha.append(&vault_step::history::Entry {
+        network: a1.network,
+        genesis: a1.genesis,
+        device: a1.device,
+        position: a1.position,
+        claim: a1.claim,
+        root: a1.root,
+    });
+    let step3 = EconomicStep { step: EconomicStepKind::Faucet(g3.clone()), position_prev: 1, root_prev: i3.root_prev };
+    let economic = |kids: &[Proven], s: &EconomicStep<'_>| {
+        aggregate_economic::<StableProver>(kids, vec![], vec![], None, OutputClaims::All, 1, &[], Some(s))
+    };
+    refused("A's claim at position 2 with no carry to extend", economic(&[], &step3));
+    refused("A's claim at position 2 extending B's K_2", economic(&[made("B's K_2", discharge(&b, &rc2))], &step3));
+    let s3 = made("A's claim at position 2: step", economic(std::slice::from_ref(&k1), &step3));
+    assert_eq!(s3.0.economic.expect("the step").parent, k1.1.commitment_economic(&k1.0), "the step names K_1");
+    let m3 = made(
+        "A's claim at position 2: merge",
+        work(&[s3], EconomicWork::Merge(&EconomicMerge { claim: i3.claim.to_vec(), owed: efp::Owed::of_faucet(&g3), history: ha.siblings(2) })),
+    );
+    // The same evidence at the same position proved A's key at position 1: the authority is inherited, and the claim
+    // owes its successor's fact and F_res.
+    let o3 = &g3.owed[3];
+    let succ3 = efp::faucet_successor_fact_unchecked(i3.successor, &o3.key, &o3.message);
+    let ls3 = made(
+        "A's claim at position 2: faucet successor leaf",
+        work(&[], EconomicWork::Facts(&EconomicFacts { faucet_successor: Some((i3.successor.to_vec(), o3.key, o3.message)), ..facts(vec![]) })),
+    );
+    let inherited = i3.authority == inputs(&f, "g1").authority && g3.manifest.authority_position == a.list12_position;
+    let (f3, list3) = if inherited {
+        (made("A's claim at position 2: facts", work(&[ls3], EconomicWork::Facts(&facts(vec![(0, vec![succ3])])))), vec![succ3])
+    } else {
+        let fa3 = efp::authority_fact_of(i3.authority).expect("Core's authority");
+        let la3 = aggregation::authority::leaf_of::<StableProver>(&i3).unwrap_or_else(|e| panic!("A's claim at position 2: authority leaf: {e:?}"));
+        (made("A's claim at position 2: facts", work(&[la3, ls3], EconomicWork::Facts(&facts(vec![(0, vec![fa3]), (1, vec![succ3])])))), vec![fa3, succ3])
+    };
+    let c3 = Claim { merge: m3, f12: f3, list12: list3, list12_position: g3.manifest.authority_position };
+    let k3 = made("A's claim at position 2 against A's RC_3", discharge(&c3, &rc3a));
+    let s3k = k3.0.economic.expect("K_2 of A");
+    assert_eq!((s3k.kind, s3k.position, s3k.root, s3k.owed), (EconomicKind::Carry, 2, g3.witness.root, [0; 32]));
+    refused("A's claim at position 2 against C's RC_3", discharge(&c3, &rc3c));
+    refused("A's claim at position 2 against RC_2", discharge(&c3, &rc2));
 
     // ---- The kind's cross refusals ----
     refused("a carry still owing as the reserve child of a facts node", work(std::slice::from_ref(&x2.step), EconomicWork::Facts(&EconomicFacts { reserve: Some(0), ..facts(vec![]) })));
@@ -281,8 +337,9 @@ fn the_reserve_lineage_carry_proves_cores_lineage() {
 }
 
 /// `reserve::extend` says why a release has no carry before anything is proven: a flipped byte in the release's
-/// signature or the entry's is a bad signature, the release at generation 800,000,000 is not the leaf's layout, and
-/// bytes Core does not decode are not a release.
+/// signature or the entry's is a bad signature, the release at generation 800,000,000 (a five-byte varint, in a
+/// layout of the leaf's) is refused by the reference as R_0's successor, and bytes Core does not decode are not a
+/// release. A release in no layout of the leaf's is `release_widths.rs`'s.
 #[test]
 fn extend_says_why_a_release_has_no_carry() {
     let f = fields();
@@ -295,7 +352,7 @@ fn extend_says_why_a_release_has_no_carry() {
     }
     assert!(matches!(
         reserve::extend::<StableProver>(None, field(&f, "at_800m", "release"), &at_1),
-        Err(reserve::ReserveError::NotTheLayout)
+        Err(reserve::ReserveError::Refused(_))
     ));
     assert!(matches!(reserve::extend::<StableProver>(None, &e[..1000], &at_1), Err(reserve::ReserveError::NotARelease)));
 }

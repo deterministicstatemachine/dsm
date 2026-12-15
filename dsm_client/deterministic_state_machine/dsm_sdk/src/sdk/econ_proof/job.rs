@@ -5,8 +5,12 @@
 //! so the proving overlaps the admission's own network round trips. Its carry is kept and published only once the
 //! position is admitted, and only if what was admitted is what was proven ([`wait_admitted`]).
 //!
-//! - A debit (a transfer this device paid): prove its carry from the parent carry, check it against the native
-//!   post-state, keep it, publish the bundle under the payer's locator.
+//! - A debit (a transfer this device paid, of any token, or a burn): prove its carry from the parent carry, check it
+//!   against the native post-state, keep it, publish the bundle under the payer's locator.
+//! - A token creation: prove its carry from the parent carry and the token's anchored policy (the bytes this device
+//!   adopted when it created the token, captured when the job is made, else read by their commit from the storage
+//!   nodes, which the proof re-hashes to the commit), check it against the native post-state, keep it, publish it
+//!   under this device's locator.
 //! - A credit (a peer's debit this device received): the payer's carry Core accepted the debit through (DSM Amendment
 //!   A47, held when the job was made), else read under its locator and bound to the debit Core accepted; prove this
 //!   device's own carry from it, check it against the native post-state, keep it, publish it under this device's
@@ -15,11 +19,13 @@
 //!   published under its generation's locator (authenticated by Core's reads of two reserve cells), catching up only
 //!   forward through releases Core reads final, or from R_0 when no carry is published below it within
 //!   [`RESERVE_CATCH_UP_AT_MOST`] generations of it; publish each RC built once its release reads final; then prove the
-//!   claim's carry from RC_g, check it against the native post-state, keep it.
+//!   claim's carry at any position from RC_g and the parent carry (none at the register's first position), check it
+//!   against the native post-state, keep it, publish it under this device's locator.
 //! - Every record a job publishes that no member takes is owed, kept in the store, and published again on the device's
 //!   prover thread under the SDK's retry schedule until it is taken ([`Retry`]): delivery only, never acceptance.
-//! - Any other position (no transfer debit, a credit source the carry does not cover): an `uncovered` row naming
-//!   what it is. The narrowed carry does not cover it, and every later carry of the register rests on it.
+//! - Any other position (no debit, a credit source the carry does not cover: a SoFi step, an offline boundary): an
+//!   `uncovered` row naming what it is. The narrowed carry does not cover it, and every later carry of the register
+//!   rests on it.
 //!
 //! Everything a job reads of the device (its frozen objects, the roots, the state Core kept of a payer, the carry Core
 //! accepted) is captured in the device's own context when the job is made, and each device has its own store
@@ -526,6 +532,9 @@ pub struct Own {
     authority: Vec<u8>,
     root: D32,
     root_prev: D32,
+    /// For a token creation: the token's commit, and its anchored policy if this device holds it (it adopted it when it
+    /// created the token).
+    created: Option<(D32, Option<Vec<u8>>)>,
 }
 
 impl Own {
@@ -589,7 +598,18 @@ pub fn own_frozen(position: u64, claim: Vec<u8>, root: D32, root_prev: D32) -> R
     };
     let successor = artifact(tags::TAG_DSM_ECONOMIC_SUCCESSOR_EVIDENCE, &successor_addr, "the successor evidence")?;
     let authority = artifact(tags::TAG_DSM_ECONOMIC_AUTHORITY_EVIDENCE, &manifest_decoded.authority_evidence_addr, "the authority evidence")?;
-    Ok(Own { claim, manifest, witness, witness_decoded, successor, authority, root, root_prev })
+    let created = match witness_decoded.credit_sources.as_slice() {
+        [CreditSource::GenesisRelease(_)] => {
+            let commit = econ_vault_step::econ::create_witness(&witness)
+                .map_err(|e| format!("the creation's witness at {position}: {e:?}"))?
+                .policy_commit;
+            let held = crate::storage::client_db::token_registry::load_policy_verified(&commit)
+                .map_err(|e| format!("the token policy store at {position}: {e}"))?;
+            Some((commit, held))
+        }
+        _ => None,
+    };
+    Ok(Own { claim, manifest, witness, witness_decoded, successor, authority, root, root_prev, created })
 }
 
 /// For a credit of a peer's debit, what Core kept of the payer when it accepted it; None for any other position.
@@ -700,12 +720,13 @@ fn prove(job: &Job) -> Outcome {
         return Outcome::Row(uncovered(position, format!("a position with {} credit sources", sources.len())));
     }
     match sources.first().cloned() {
-        None => match transfer_debit(job, own) {
+        None => match own_debit(job, own) {
             Ok(()) => debit(job, own),
-            Err(why) => Outcome::Row(uncovered(position, format!("no credit source and not a transfer debit ({why})"))),
+            Err(why) => Outcome::Row(uncovered(position, format!("no credit source and not a debit or a burn ({why})"))),
         },
         Some(CreditSource::ValidatedPeerDebit(src)) => credit(job, own, src.peer_genesis, src.peer_devid, src.peer_economic_position),
         Some(CreditSource::NativeReserveRelease(src)) => faucet(job, own, &src),
+        Some(CreditSource::GenesisRelease(_)) => creation(job, own),
         Some(other) => Outcome::Row(uncovered(position, format!("a credit source of class {:#06x}", other.class()))),
     }
 }
@@ -719,8 +740,9 @@ fn uncovered(position: u64, what: String) -> MetricsRow {
     row
 }
 
-/// Whether the position is a transfer debit as Core produced it (its decoding, without its signatures).
-fn transfer_debit(job: &Job, own: &Own) -> Result<(), String> {
+/// Whether the position is a debit (a transfer of any token, or a burn) as Core produced it (its decoding, without its
+/// signatures).
+fn own_debit(job: &Job, own: &Own) -> Result<(), String> {
     let raw = raw_step(job, own);
     econ_vault_step::econ::debit_step_unsigned(&raw.inputs()?).map(|_| ()).map_err(|e| format!("Core's debit: {e:?}"))
 }
@@ -878,6 +900,37 @@ fn credit(job: &Job, own: &Own, payer_genesis: D32, payer_device: D32, payer_pos
     settle(row, outcome)
 }
 
+// ── A token creation ────────────────────────────────────────────────────────
+
+fn creation(job: &Job, own: &Own) -> Outcome {
+    let position = job.position;
+    let mut row = MetricsRow::new("creator", position);
+    let mut rec = Recorder::new(format!("creator position={position}"));
+    let outcome = (|| -> Result<(), Stop> {
+        let (commit, held) = own.created.as_ref().ok_or("the creation's token was not captured")?;
+        let parent = parent_carry(job)?;
+        let witness = history_for(job)?;
+        // The anchored policy: as this device adopted it, else read by its commit from the storage nodes. Either way
+        // the creation's proof re-hashes it to the commit and parses it as Core does.
+        let policy = match held {
+            Some(bytes) => bytes.clone(),
+            None => crate::sdk::economic_registers::anchored_policy_bytes(&job.set, commit, &job.runtime)
+                .map_err(|e| format!("the token's anchored policy: {e:?}"))?,
+        };
+        let raw = raw_step(job, own);
+        let carry = engine::prove_create(&raw, &policy, parent.as_ref(), &witness, &mut rec)?;
+        // Nothing of the position is kept before it is admitted, as it was proven.
+        wait_admitted(job, own)?;
+        let s = own_check(&carry, &native_own(job, own), "creator", &mut row)?;
+        row.carry_bytes = keep(job, "creation", &carry, &witness, &s)?;
+        let record = bind::encode_carry(&carry)?;
+        row.reason = publish_kept(job, vec![own_carry_record(job, record)]);
+        Ok(())
+    })();
+    row.stages = rec.stages;
+    settle(row, outcome)
+}
+
 // ── A faucet claim ──────────────────────────────────────────────────────────
 
 fn faucet(job: &Job, own: &Own, src: &CreditSourceNativeReserveRelease) -> Outcome {
@@ -937,9 +990,11 @@ fn faucet(job: &Job, own: &Own, src: &CreditSourceNativeReserveRelease) -> Outco
             }
         }
         let reserve = parent.ok_or("no reserve carry at the claim's generation")?;
+        // This device's own parent carry: none at the register's first position.
+        let own_parent = parent_carry(job)?;
         let witness = history_for(job)?;
         let raw = raw_step(job, own);
-        let carry = engine::prove_faucet(&raw, &release_g, &reserve, &witness, &mut rec)?;
+        let carry = engine::prove_faucet(&raw, &release_g, &reserve, own_parent.as_ref(), &witness, &mut rec)?;
         // Nothing of the position is kept before it is admitted, as it was proven.
         wait_admitted(job, own)?;
         let s = own_check(&carry, &native_own(job, own), "faucet", &mut row)?;

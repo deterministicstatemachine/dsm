@@ -150,8 +150,8 @@ fn facts_today(c: &Case) -> [Option<D32>; 3] {
 
 /// On every existing vector the stream read agrees with today's readers: where one of them reads the evidence, the
 /// stream reads the same values; where one of them produces a fact, the stream's is the same fact; and the stream
-/// reads every evidence of the vectors (all of which Core accepted) but the token creation's, which it has no
-/// reference for.
+/// reads every evidence of the vectors (all of which Core accepted), the token creation's as a creation (its own
+/// fact, `create_successor_fact`, and none of the other three).
 #[test]
 fn the_stream_read_agrees_with_todays_readers_on_every_vector() {
     let cases = cases();
@@ -161,15 +161,13 @@ fn the_stream_read_agrees_with_todays_readers_on_every_vector() {
     for c in &cases {
         let new = read(c.evidence);
         if c.name.contains("shape_1_9_token.bin create_successor") {
-            // `Operation::CreateToken`: Core accepts it, and neither today's readers nor the stream read it.
-            assert_eq!(
-                new.as_ref().map_err(|e| e.0),
-                Err("an operation other than a transfer or a faucet claim has no reference here"),
-                "{}",
-                c.name
-            );
+            // `Operation::CreateToken`: Core accepts it; today's readers do not read it and the stream reads it as a
+            // creation, with no debit's, credit's or faucet claim's fact, only the creation's.
+            let summary = new.as_ref().unwrap_or_else(|e| panic!("{}: the stream refuses a creation: {}", c.name, e.0));
+            assert!(matches!(summary.operation, Operation::CreateToken { .. }), "{}", c.name);
             assert_eq!(facts_today(c), [None; 3]);
             assert_eq!(facts_new(c), [None; 3]);
+            assert!(stream::create_successor_fact(c.evidence, &c.genesis, &c.device, &c.key).is_some(), "{}", c.name);
             continue;
         }
         let new = match new {
@@ -184,18 +182,19 @@ fn the_stream_read_agrees_with_todays_readers_on_every_vector() {
             let Operation::Transfer {
                 to_device,
                 amount,
+                to_genesis,
                 policy_commit,
-                cleared_digest,
                 tail,
                 policy_at,
                 policy_len,
+                ..
             } = new.operation
             else {
                 panic!("{}: a transfer", c.name)
             };
             assert_eq!(
-                (to_device, amount, policy_commit, cleared_digest),
-                (s.to_device, s.amount, s.policy_commit, s.cleared_operation_digest),
+                (to_device, to_genesis, amount, policy_commit),
+                (s.to_device, s.to_genesis, s.amount, s.policy_commit),
                 "{}",
                 c.name
             );
@@ -205,10 +204,12 @@ fn the_stream_read_agrees_with_todays_readers_on_every_vector() {
             );
             assert_eq!(stream::signed(&new, &c.genesis, &c.device), s.sign_digest);
             assert_eq!(stream::signature(c.evidence, &new), sig);
-            assert_eq!(
-                &c.evidence[policy_at as usize..(policy_at + policy_len) as usize],
-                econ::ERA_POLICY.as_slice()
-            );
+            // The carried policy: the bytes the operation's commit names (the native one's, or the created token's).
+            let carried = &c.evidence[policy_at as usize..(policy_at + policy_len) as usize];
+            assert_eq!(vault_step::reference::h(econ::TAG_POLICY, &[carried]), policy_commit, "{}", c.name);
+            if policy_commit == vault_step::reference::h(econ::TAG_POLICY, &[&econ::ERA_POLICY]) {
+                assert_eq!(carried, econ::ERA_POLICY.as_slice());
+            }
             // The tail the evidence's length says it has, where `successor_tail` knows the length.
             match successor_tail(c.evidence) {
                 Some(0) => assert_eq!(tail, Tail::Absent, "{}", c.name),
@@ -332,17 +333,21 @@ fn the_read_is_the_same_at_every_cut() {
         assert_eq!(Ok(&summary), read(b).as_ref(), "{name}");
         let cuts = cuts(b).expect("the cuts");
 
-        // Every run a byte at a time: each position inside a run is a cut, and the state after the run is the state
-        // after the run taken whole.
+        // Every run a byte at a time (a signer key 16 bytes at a time: it is cut only between its chunks): each
+        // position inside a run is a cut, and the state after the run is the state after the run taken whole.
         let mut s = State::start();
         let mut one = State::start();
         while !s.done() {
             if s.at == At::Run {
                 let (kind, n) = (s.run_kind, s.run);
                 assert_eq!(s, one, "{name}");
-                for _ in 0..n {
-                    let op = one.step(b, Hint { take: Some(1) }).expect("a byte of a run");
-                    assert!(matches!(op, Op::Run { kind: k, take: 1, .. } if k == kind));
+                let piece = if kind == Run::Key { 16 } else { 1 };
+                let mut left = n;
+                while left != 0 {
+                    let t = left.min(piece);
+                    let op = one.step(b, Hint { take: Some(t) }).expect("a piece of a run");
+                    assert!(matches!(op, Op::Run { kind: k, take, .. } if k == kind && take == t));
+                    left -= t;
                     walked += 1;
                 }
                 s.step(b, Hint::default()).expect("the run whole");
@@ -368,7 +373,13 @@ fn the_read_is_the_same_at_every_cut() {
         // Cuts inside each run, and a second cut after the first.
         for &(kind, first, end) in &cuts.runs {
             assert_ne!(kind, Run::None);
-            for at in run_cuts(first, end) {
+            // A signer key is cut only between its 16-byte chunks: a cut elsewhere is refused.
+            let key = kind == Run::Key;
+            if key && end - first > 1 {
+                let mut head = State::start();
+                assert!(head.run_to(b, Some(first + 1)).is_err(), "{name}: a key cut off its chunks");
+            }
+            for at in run_cuts(first, end).into_iter().filter(|at| !key || (at - first) % 16 == 0) {
                 let mut head = State::start();
                 assert_eq!(
                     head.run_to(b, Some(at)).map(|_| ()).map_err(|e| e.0),
@@ -378,7 +389,7 @@ fn the_read_is_the_same_at_every_cut() {
                 assert_eq!((head.p, head.at, head.run), (at, At::Run, end - at));
                 let mut second = head.clone();
                 assert_eq!(to_the_end(head, b), whole, "{name}: cut at {at}");
-                let then = at + (end - at) / 2;
+                let then = if key { at + (end - at) / 32 * 16 } else { at + (end - at) / 2 };
                 second.run_to(b, Some(then)).expect("a second cut in the run");
                 assert_eq!(to_the_end(second, b), whole, "{name}: cuts at {at} and {then}");
                 run_cut_count += 1;
@@ -499,13 +510,13 @@ fn the_stream_read_agrees_with_core_verdict_for_verdict() {
             v.name
         );
 
-        // The same with every run a byte at a time.
+        // The same with every run a byte at a time (a signer key 16 bytes at a time).
         let mut s = State::start();
         let pieces = loop {
             if s.done() {
                 break s.finish();
             }
-            let take = (s.at == At::Run).then_some(1);
+            let take = (s.at == At::Run).then_some(if s.run_kind == Run::Key { s.run.min(16) } else { 1 });
             if let Err(e) = s.step(v.successor, Hint { take }) {
                 break Err(e);
             }

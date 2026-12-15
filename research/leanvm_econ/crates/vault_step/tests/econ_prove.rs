@@ -116,19 +116,8 @@ fn the_leaf_is_removed_exactly_when_the_balance_reaches_zero() {
     let (mut step, q, r) = cores_step();
     step.successor.amount = step.witness.before;
     step.witness.after = 0;
-    let t = &step.successor;
-    step.successor.cleared_operation_digest =
-        cleared_transfer_digest(&t.to_device, &t.to_genesis, t.amount, t.locked, &t.terms_commitment, t.authority_policy.as_ref());
-    let t = &step.successor;
-    step.successor.operation_digest = transfer_digest(
-        &t.to_device,
-        &t.to_genesis,
-        t.amount,
-        t.locked,
-        &t.terms_commitment,
-        &t.operation_signature,
-        t.authority_policy.as_ref(),
-    );
+    // The step never reads the operation's bytes (the successor segment proof hashes them and states the digest in
+    // the fact the merge owes): the digest is carried as it is.
     // What the device's key signs hashes the operation digest.
     step.successor.sign_digest = substrate_sign_digest(
         &step.claim.genesis,

@@ -9,13 +9,18 @@ use crate::spx::PK_BYTES;
 
 pub const TAG_LIST: &[u8] = b"DSM/economic-proof/facts/v1";
 pub const TAG_AUTHORITY: &[u8] = b"DSM/economic-proof/fact/authority/v1";
-pub const TAG_SUCCESSOR: &[u8] = b"DSM/economic-proof/fact/successor/v1";
+/// v2 names the debit's fields (recipient, token, amount, kind) in place of v1's cleared operation digest: a step names
+/// the token it debits, whose policy the evidence may carry at any length.
+pub const TAG_SUCCESSOR: &[u8] = b"DSM/economic-proof/fact/successor/v2";
 pub const TAG_FAUCET_SUCCESSOR: &[u8] = b"DSM/economic-proof/fact/faucet-successor/v1";
 /// The release leaf's fact (`release`): v2 names the parent root, the generation and the position it read.
 pub const TAG_RELEASE_FACT: &[u8] = b"DSM/economic-proof/fact/reserve-release/v2";
 /// A faucet claim's reserve fact (`reserve_claim`), proven from the reserve-lineage carry RC_n.
 pub const TAG_RESERVE_CLAIM_FACT: &[u8] = b"DSM/economic-proof/fact/reserve-claim/v1";
 pub const TAG_CREDIT_SUCCESSOR: &[u8] = b"DSM/economic-proof/fact/credit-successor/v1";
+/// Research build: a creation's successor fact, and the anchored policy's fact a creation owes.
+pub const TAG_CREATE_SUCCESSOR: &[u8] = b"DSM/economic-proof/fact/create-successor/v1";
+pub const TAG_POLICY_FACT: &[u8] = b"DSM/economic-proof/fact/anchored-policy/v1";
 pub const TAG_NETWORK: &[u8] = b"DSM/economic-proof/network/v1";
 /// The network the merge is built for (Core's vectors'): an authority fact names it by `network(NETWORK)`.
 pub const NETWORK: &[u8] = b"dsm-testnet";
@@ -66,11 +71,49 @@ pub fn authority(
     b3(&[&h(TAG_AUTHORITY, &[]), addr, g, d, position, network, key, root_key, delegated_key, dd, td])
 }
 
-/// The successor evidence at `addr` carries the relationship commitment `c` its fields hash to, and an operation
-/// of digest `od` and cleared digest `cleared`, and the device's signature in it, by `key` over `signed`, verifies.
-/// The evidence names no genesis or device: the step's own fields do.
-pub fn successor(addr: &D32, c: &D32, od: &D32, cleared: &D32, key: &[u8; PK_BYTES], signed: &D32) -> D32 {
-    b3(&[&h(TAG_SUCCESSOR, &[]), addr, c, od, cleared, key, signed])
+/// A debit's kind, as its successor fact and its statement name it (the statement's last byte): a transfer with no
+/// authority policy, one declaring `OnlineChecked`, a burn.
+pub const KIND_TRANSFER: u8 = 0;
+pub const KIND_ONLINE_CHECKED: u8 = 1;
+pub const KIND_BURN: u8 = 2;
+
+/// What a debit's operation is, as its successor fact states it: a transfer's recipient device and genesis (zero for a
+/// burn), the token (`policy_commit`), `amount.value()`, and the kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Debit {
+    pub to_device: D32,
+    pub to_genesis: D32,
+    pub policy_commit: D32,
+    pub amount: u64,
+    pub kind: u8,
+}
+
+/// The amount and the kind in one value: the amount's eight bytes big-endian, then zeros; the kind at byte 16 (each a
+/// cell's integer bits, as the program writes them).
+pub fn amount_kind(amount: u64, kind: u8) -> D32 {
+    let mut v = [0u8; 32];
+    v[..8].copy_from_slice(&amount.to_be_bytes());
+    v[16] = kind;
+    v
+}
+
+/// The successor evidence at `addr` carries the relationship commitment `c` its fields hash to, and an operation of
+/// digest `od` that is the debit `d` (Core's `semantic_write_set`: a transfer to another device whose carried policy
+/// parses and is transferable, or a burn whose carried policy parses and is burnable), and the device's signature in
+/// it, by `key` over `signed`, verifies. The evidence names no genesis or device: the step's own fields do.
+pub fn successor(addr: &D32, c: &D32, od: &D32, key: &[u8; PK_BYTES], signed: &D32, d: &Debit) -> D32 {
+    b3(&[
+        &h(TAG_SUCCESSOR, &[]),
+        addr,
+        c,
+        od,
+        key,
+        signed,
+        &d.to_device,
+        &d.to_genesis,
+        &d.policy_commit,
+        &amount_kind(d.amount, d.kind),
+    ])
 }
 
 /// Research build: a credit's successor evidence at `addr` carries the relationship commitment `c` its fields hash to,
@@ -110,6 +153,27 @@ pub fn faucet_successor(addr: &D32, c: &D32, od: &D32, generation: u64, key: &[u
     let mut g = [0u8; 32];
     g[..8].copy_from_slice(&generation.to_be_bytes());
     b3(&[&h(TAG_FAUCET_SUCCESSOR, &[]), addr, c, od, &g, key, signed])
+}
+
+/// Research build: the successor evidence at `addr` carries the relationship commitment `c` its fields hash to, and
+/// an operation of digest `od` that is a `CreateToken` of the token `policy_commit` with the initial supply `supply`
+/// (its value half), paying the protocol's fee, its strings UTF-8; the device's signature in it, by `key` over
+/// `signed`, verifies. What `semantic_write_set`'s CreateToken arm reads of the operation: the fee (held to the
+/// protocol's by the read itself), the token and the supply.
+pub fn create_successor(addr: &D32, c: &D32, od: &D32, key: &[u8; PK_BYTES], signed: &D32, policy_commit: &D32, supply: u64) -> D32 {
+    let mut a = [0u8; 32];
+    a[..8].copy_from_slice(&supply.to_be_bytes());
+    b3(&[&h(TAG_CREATE_SUCCESSOR, &[]), addr, c, od, key, signed, policy_commit, &a])
+}
+
+/// Research build: the anchored policy at the commit `policy_commit` (bytes that hash to it under `DSM/policy`) parses
+/// (`parse_token_policy`), releases all of its supply at creation to the creator (`creator_genesis`,
+/// `creator_device`), admits that device to issuance (its allowlist is empty or names it), and commits a genesis
+/// supply of `supply`, which fits a `u64`: what `verify_genesis_release` reads of it.
+pub fn anchored_policy(policy_commit: &D32, creator_genesis: &D32, creator_device: &D32, supply: u64) -> D32 {
+    let mut a = [0u8; 32];
+    a[..8].copy_from_slice(&supply.to_be_bytes());
+    b3(&[&h(TAG_POLICY_FACT, &[]), policy_commit, creator_genesis, creator_device, &a])
 }
 
 /// A value a fact names in one cell, then a zero cell: its 8 bytes little-endian, then 24 zero bytes (the cell is the

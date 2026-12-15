@@ -64,9 +64,15 @@ pub fn source() -> String {
     // The successor segment program's, after them (it reads the stream functions and the SPX256f check): the facts
     // node reads successor evidence with it.
     let (ss_consts, ss_defs) = crate::successor_seg_program::parts();
+    // The authority segment program's, after those (it reads the stream functions, the successor program's stream
+    // feed and the SPX256f check): a node reads authority evidence of any layout Core accepts with it.
+    let (as_consts, as_defs) = crate::authority_seg_program::parts();
+    // The release segment program's, after those (it reads the authority program's as_take and as_at too): a node
+    // reads a reserve release of any layout Core accepts with it.
+    let (rs_consts, rs_defs) = crate::release_seg_program::parts();
     format!(
-        "{fact_consts}\n{consts}\n{sx_consts}\n{hx_consts}\n{bs_consts}\n{ss_consts}\n{functions}{fact_defs}\n\
-         {sx_functions}{sx_defs}\n{hx_functions}{hx_defs}\n{bs_defs}\n{ss_defs}\n{own}{defs}"
+        "{fact_consts}\n{consts}\n{sx_consts}\n{hx_consts}\n{bs_consts}\n{ss_consts}\n{as_consts}\n{rs_consts}\n{functions}{fact_defs}\n\
+         {sx_functions}{sx_defs}\n{hx_functions}{hx_defs}\n{bs_defs}\n{ss_defs}\n{as_defs}\n{rs_defs}\n{own}{defs}"
     )
 }
 
@@ -97,20 +103,23 @@ pub struct Owed {
     pub successor_addr: D32,
     pub authority_addr: D32,
     pub witness_addr: D32,
-    pub cleared: D32,
+    /// The token a debit debits or a credit credits.
+    pub policy_commit: D32,
     pub to_device: D32,
     pub to_genesis: D32,
     pub amount: u64,
-    /// A transfer's: whether it carries the `OnlineChecked` authority policy's tail (its statement's last byte).
-    pub policy: bool,
+    /// A debit's kind (`facts::KIND_*`, its statement's last byte).
+    pub kind: u8,
     pub root_key: [u8; crate::spx::PK_BYTES],
     pub delegated_key: [u8; crate::spx::PK_BYTES],
     pub delegation_sign_digest: D32,
     pub transition_sign_digest: D32,
-    /// Research build: a faucet claim's, in place of a transfer's cleared digest, recipient and amount.
+    /// Research build: a faucet claim's, in place of a debit's token, recipient and amount.
     pub faucet: Option<FaucetOwed>,
-    /// Research build: a peer credit's, in place of a transfer's cleared digest, recipient and amount.
+    /// Research build: a peer credit's, in place of a debit's token, recipient and amount.
     pub credit: Option<CreditOwed>,
+    /// Research build: a token creation's (`policy_commit` the token created, `amount` its supply).
+    pub create: bool,
 }
 
 /// What a credit's statement and owed facts name beyond the common fields: the payer's terms (its debit's statement),
@@ -153,11 +162,11 @@ impl Owed {
             successor_addr: s.addr,
             authority_addr: step.manifest.authority_addr,
             witness_addr: step.manifest.witness_addr,
-            cleared: [0; 32],
+            policy_commit: [0; 32],
             to_device: [0; 32],
             to_genesis: [0; 32],
             amount: 0,
-            policy: false,
+            kind: 0,
             root_key: a.root_key,
             delegated_key: a.delegated_key,
             delegation_sign_digest: a.delegation_sign_digest,
@@ -167,6 +176,7 @@ impl Owed {
                 generation: step.witness.source.generation,
             }),
             credit: None,
+            create: false,
         }
     }
 
@@ -184,11 +194,11 @@ impl Owed {
             successor_addr: c.manifest.successor_addr,
             authority_addr: c.manifest.authority_addr,
             witness_addr: c.manifest.witness_addr,
-            cleared: [0; 32],
+            policy_commit: c.payer.successor.policy_commit,
             to_device: [0; 32],
             to_genesis: [0; 32],
             amount: 0,
-            policy: false,
+            kind: 0,
             root_key: a.root_key,
             delegated_key: a.delegated_key,
             delegation_sign_digest: a.delegation_sign_digest,
@@ -200,6 +210,7 @@ impl Owed {
                 amount: c.amount,
                 b_parent: c.embedded_parent,
             }),
+            create: false,
         })
     }
 
@@ -212,17 +223,45 @@ impl Owed {
             successor_addr: s.addr,
             authority_addr: step.manifest.authority_addr,
             witness_addr: step.manifest.witness_addr,
-            cleared: s.cleared_operation_digest,
+            policy_commit: s.policy_commit,
             to_device: s.to_device,
             to_genesis: s.to_genesis,
             amount: s.amount,
-            policy: s.authority_policy.is_some(),
+            kind: s.kind,
             root_key: a.root_key,
             delegated_key: a.delegated_key,
             delegation_sign_digest: a.delegation_sign_digest,
             transition_sign_digest: a.transition_sign_digest,
             faucet: None,
             credit: None,
+            create: false,
+        }
+    }
+}
+
+impl Owed {
+    /// Research build: a token creation's: the token it creates and its supply, which its successor fact and its
+    /// anchored policy's fact name.
+    pub fn of_create(step: &crate::econ::CreateStep<'_>) -> Self {
+        let a = &step.authority;
+        Self {
+            c_dsm_plus: step.successor.c_dsm_plus,
+            sign_digest: step.sign_digest,
+            successor_addr: step.successor.addr,
+            authority_addr: step.manifest.authority_addr,
+            witness_addr: step.manifest.witness_addr,
+            policy_commit: step.witness.policy_commit,
+            to_device: [0; 32],
+            to_genesis: [0; 32],
+            amount: step.supply,
+            kind: 0,
+            root_key: a.root_key,
+            delegated_key: a.delegated_key,
+            delegation_sign_digest: a.delegation_sign_digest,
+            transition_sign_digest: a.transition_sign_digest,
+            faucet: None,
+            credit: None,
+            create: true,
         }
     }
 }
@@ -249,8 +288,8 @@ pub fn inherits(step: &Slot, owed: &Owed, claim: &Claim) -> bool {
     digest_at(step, 20) == authority_fact(step, owed, claim)
 }
 
-/// The native token's policy commit (`H(DSM/policy, ERA's policy)`): the one asset the step program debits and
-/// credits (`ES_COMMIT` in `guests/econ_step.py`), and so the asset of every credit a carry is made of.
+/// The native token's policy commit (`H(DSM/policy, ERA's policy)`): the asset of a faucet claim (`ES_COMMIT` in
+/// `guests/econ_step.py`). A debit's and a credit's asset is the operation's own commit.
 pub fn native_policy_commit() -> D32 {
     crate::reference::h(crate::econ::TAG_POLICY, &[&crate::econ::ERA_POLICY])
 }
@@ -266,11 +305,27 @@ pub fn owed_facts(step: &Slot, owed: &Owed, claim: &Claim) -> Vec<D32> {
     if !inherits(step, owed, claim) {
         facts.push(authority_fact(step, owed, claim));
     }
+    if owed.create {
+        // Research build: a creation's: its successor (the token and supply the operation carries, its fee the
+        // protocol's), then its anchored policy's (re-hashing to the token, releasing all at creation, naming this
+        // register as creator, admitting its device, funding exactly the supply).
+        facts.push(fx::create_successor(
+            &owed.successor_addr,
+            &owed.c_dsm_plus,
+            &digest_at(step, 16),
+            key,
+            &owed.sign_digest,
+            &owed.policy_commit,
+            owed.amount,
+        ));
+        facts.push(fx::anchored_policy(&owed.policy_commit, &digest_at(step, 4), &digest_at(step, 6), owed.amount));
+        return facts;
+    }
     if let Some(c) = &owed.credit {
         // A credit's: its successor (with the evidence's own embedded parent), the payer's carry. Of the payee's own
         // operation the successor fact names what Core holds of it: a transfer to the register's own device (the
-        // step's), of the credit's asset (the step program's one token) and the credit's amount (the step's
-        // statement's, the balance's delta and the payer's terms' amount).
+        // step's), of the credit's token (the step's statement's, the payer's terms' and the balance's asset) and
+        // the credit's amount (the step's statement's, the balance's delta and the payer's terms' amount).
         facts.push(fx::credit_successor(
             &owed.successor_addr,
             &owed.c_dsm_plus,
@@ -279,14 +334,27 @@ pub fn owed_facts(step: &Slot, owed: &Owed, claim: &Claim) -> Vec<D32> {
             key,
             &owed.sign_digest,
             &digest_at(step, 6),
-            &native_policy_commit(),
+            &owed.policy_commit,
             c.amount,
         ));
         facts.push(c.source(&digest_at(step, 2)));
         return facts;
     }
     match &owed.faucet {
-        None => facts.push(fx::successor(&owed.successor_addr, &owed.c_dsm_plus, &digest_at(step, 16), &owed.cleared, key, &owed.sign_digest)),
+        None => facts.push(fx::successor(
+            &owed.successor_addr,
+            &owed.c_dsm_plus,
+            &digest_at(step, 16),
+            key,
+            &owed.sign_digest,
+            &fx::Debit {
+                to_device: owed.to_device,
+                to_genesis: owed.to_genesis,
+                policy_commit: owed.policy_commit,
+                amount: owed.amount,
+                kind: owed.kind,
+            },
+        )),
         // A faucet claim's: its successor, then F_res, the release at the address the step names being the reserve's
         // step at the step's generation, releasing to this register at this position for its operation, its
         // claimant the claim's key (proven from the reserve-lineage carry RC_n, `crate::reserve::claim_fact`).
@@ -432,7 +500,8 @@ fn authority_signed(evidence: &[u8]) -> ([u8; crate::spx::PK_BYTES], [u8; crate:
 
 /// Where each signature a program verifies in place sits in its evidence (tests/sig_offsets.rs pins them against
 /// Core's vectors): the authority evidence's delegation and transition signatures, the successor evidence's device
-/// signature (a transfer's, a faucet claim's), the release's own and its entry's, and the claim's.
+/// signature (a transfer's, a faucet claim's), the release's own and its entry's (in the release's layout of one-byte
+/// varints: [`ReleaseLayout::sig_at`] and [`ReleaseLayout::entry_sig_at`] give every layout's), and the claim's.
 pub const AUTHORITY_SIG_AT: [usize; 2] = [320, 50_327];
 pub const SUCCESSOR_SIG_AT: usize = 50_247;
 pub const FAUCET_SUCCESSOR_SIG_AT: usize = 221;
@@ -551,15 +620,17 @@ pub fn successor_fact_unchecked(evidence: &[u8], key: &[u8; crate::spx::PK_BYTES
     let t = successor_tail(evidence).expect("the evidence length the program is written for");
     let ([digest, tip, _], [nd, nt, _]) = successor_messages(evidence);
     let op = &evidence[106..106 + OP_BYTES + t];
-    let cleared = h(TAG_OPERATION_DIGEST, &[&op[..209], &[0; 4], &op[OP_BYTES..]]);
     let unpad = |m: &[u8], n: usize| *blake3::hash(&m[..n]).as_bytes();
+    let v = |o: usize| -> D32 { op[o..o + 32].try_into().expect("32 bytes") };
+    let amount = u64::from_le_bytes(op[77..85].try_into().expect("8 bytes"));
+    let kind = if t == 0 { crate::facts::KIND_TRANSFER } else { crate::facts::KIND_ONLINE_CHECKED };
     crate::facts::successor(
         &h(TAG_SUCCESSOR_EVIDENCE, &[evidence]),
         &unpad(&tip, nt),
         &unpad(&digest, nd),
-        &cleared,
         key,
         signed,
+        &crate::facts::Debit { to_device: v(5), to_genesis: v(41), policy_commit: v(97), amount, kind },
     )
 }
 
@@ -630,7 +701,14 @@ pub fn successor_fact_of(evidence: &[u8], genesis: &D32, device: &D32, key: &[u8
     successor_tail(evidence)?;
     let (s, sig) = crate::econ::successor(evidence, genesis, device).ok()?;
     crate::spx::verifies(key, &s.sign_digest, sig).then_some(())?;
-    Some(crate::facts::successor(&s.addr, &s.c_dsm_plus, &s.operation_digest, &s.cleared_operation_digest, key, &s.sign_digest))
+    let d = crate::facts::Debit {
+        to_device: s.to_device,
+        to_genesis: s.to_genesis,
+        policy_commit: s.policy_commit,
+        amount: s.amount,
+        kind: s.kind,
+    };
+    Some(crate::facts::successor(&s.addr, &s.c_dsm_plus, &s.operation_digest, key, &s.sign_digest, &d))
 }
 
 /// Research build: the ordinary successor evidence of a faucet claim, the one layout the two fact functions below
@@ -675,21 +753,141 @@ fn require_reserve(s: &crate::econ::FaucetSuccessor) -> Option<()> {
 }
 
 /// Research build: the reserve release a facts node opens: Core's encoding of a faucet claimant's release
-/// (`NativeReserveReleaseEnvelope`) of the network's reserve, the payout of ERA, its generation and recipient position
-/// each a varint of one byte (1 to 127), its claimant's directory entry carrying authority evidence of the length the
-/// program is written for.
-pub const RELEASE_BYTES: usize = 201_868;
-/// Where the release's generation and recipient position (each one varint byte) sit in the envelope.
-pub const RELEASE_GENERATION_AT: usize = 73;
-pub const RELEASE_POSITION_AT: usize = 146;
-/// The largest generation and position the release leaf's one layout holds: a varint of one byte.
-pub const RELEASE_VALUE_MAX: u64 = 127;
-/// The release's message for its address, `H(DSM/native-reserve-release/v1 || 0 || envelope)`, in cells: its first
-/// byte is the envelope's at 30.
-const RL_CELLS: usize = 12_619;
+/// (`NativeReserveReleaseEnvelope`) of the network's reserve, the payout of ERA, its claimant's directory entry
+/// carrying authority evidence of the length the program is written for. Its generation (body field 3) and its
+/// recipient position (field 7) are `uint64` fields, which Core's encoding writes as minimal varints of one to ten
+/// bytes: the release has a layout for each pair of widths, and the leaf reads every one. A byte after the generation
+/// sits `generation_width - 1` bytes later than in the layout of one-byte varints, a byte after the position
+/// [`ReleaseLayout::shift`] bytes later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReleaseLayout {
+    /// The generation's varint's bytes, 1 to [`VARINT_WIDTH_MAX`].
+    pub generation_width: usize,
+    /// The recipient position's varint's bytes, 1 to [`VARINT_WIDTH_MAX`].
+    pub position_width: usize,
+}
 
-/// The release's address message as Core's encoding fixes it (`None` where it varies), padded to whole cells.
-pub fn release_template() -> Vec<Option<u8>> {
+/// The bytes of the widest varint of a `uint64`: ten, the last holding the value's bit 63 alone (`prost` refuses a
+/// tenth byte above 1, and Core re-encodes what it decodes).
+pub const VARINT_WIDTH_MAX: usize = 10;
+
+/// Where the release's generation begins in the envelope, in every layout.
+pub const RELEASE_GENERATION_AT: usize = 73;
+
+/// The cells of the release's address message between its two windows ([`ReleaseLayout::cells`]).
+pub const RELEASE_CELLS: usize = 6265;
+
+/// Where the recipient position begins in the envelope of a one-byte generation.
+const RELEASE_POSITION_AT_NARROWEST: usize = 146;
+
+/// The release's length in the layout of one-byte varints.
+const RELEASE_BYTES_NARROWEST: usize = 201_868;
+
+impl ReleaseLayout {
+    /// The layout of one-byte varints: a generation and a position from 1 to 127.
+    pub const NARROWEST: Self = Self { generation_width: 1, position_width: 1 };
+    /// The number of layouts: one for each pair of widths.
+    pub const COUNT: usize = VARINT_WIDTH_MAX * VARINT_WIDTH_MAX;
+    /// The most bytes a layout moves its last fields by.
+    pub const SHIFT_MAX: usize = 2 * (VARINT_WIDTH_MAX - 1);
+
+    /// Every layout, in the order of [`Self::index`].
+    pub fn all() -> impl Iterator<Item = Self> {
+        (0..Self::COUNT).map(|i| Self { generation_width: i / VARINT_WIDTH_MAX + 1, position_width: i % VARINT_WIDTH_MAX + 1 })
+    }
+
+    /// The layout of a release whose generation and position are these values, as Core's encoding writes them.
+    pub fn of_values(generation: u64, position: u64) -> Self {
+        Self { generation_width: varint64(generation).len(), position_width: varint64(position).len() }
+    }
+
+    /// The layout the bytes are in: the widths their generation's and position's continuation bits give (at most
+    /// [`VARINT_WIDTH_MAX`] bytes each), when the envelope has that layout's length. Nothing else is checked: whether a
+    /// release is in its layout is [`release_fact`]'s to say, and the program's.
+    pub fn of(envelope: &[u8]) -> Option<Self> {
+        let width = |from: usize| -> Option<usize> {
+            envelope.get(from..)?.iter().take(VARINT_WIDTH_MAX).position(|b| b & 0x80 == 0).map(|i| i + 1)
+        };
+        let narrow = Self { generation_width: width(RELEASE_GENERATION_AT)?, position_width: 1 };
+        let layout = Self { position_width: width(narrow.position_at())?, ..narrow };
+        (envelope.len() == layout.bytes()).then_some(layout)
+    }
+
+    /// Its place among the layouts: the program dispatches on g to this power.
+    pub fn index(self) -> usize {
+        VARINT_WIDTH_MAX * (self.generation_width - 1) + self.position_width - 1
+    }
+
+    /// How many bytes later than in the layout of one-byte varints the fields after the position sit.
+    pub fn shift(self) -> usize {
+        self.generation_width + self.position_width - 2
+    }
+
+    /// The release's length.
+    pub fn bytes(self) -> usize {
+        RELEASE_BYTES_NARROWEST + self.shift()
+    }
+
+    /// Where the recipient position begins in the envelope.
+    pub fn position_at(self) -> usize {
+        RELEASE_POSITION_AT_NARROWEST + self.generation_width - 1
+    }
+
+    /// Where the release's signature begins in the envelope.
+    pub fn sig_at(self) -> usize {
+        RELEASE_SIG_AT + self.shift()
+    }
+
+    /// Where its entry's signature begins in the envelope.
+    pub fn entry_sig_at(self) -> usize {
+        RELEASE_ENTRY_SIG_AT + self.shift()
+    }
+
+    /// The byte windows of the release's address message the facts node takes as bytes: (first byte, length,
+    /// stream). The first holds every field before the entry's evidence and the evidence's first 24 bytes; the second
+    /// the evidence's last 30 bytes, the two lock keys and the entry signature's header, and ends where that
+    /// signature begins.
+    pub fn windows(self) -> [(usize, usize, &'static str); 2] {
+        let k = self.shift();
+        [(0, 1776 + k, "rl_w1"), (102_016 + k, 166, "rl_w2")]
+    }
+
+    /// The bytes of that message between the windows, hinted once as cells and read in place by all four hashes:
+    /// their first byte, and [`RELEASE_CELLS`] cells from it.
+    pub fn cells(self) -> (usize, usize) {
+        (1776 + self.shift(), RELEASE_CELLS)
+    }
+
+    /// Where the release signature's four header bytes sit in that message: after the entry's signature, before the
+    /// release's own. The template fixes all four, and the program hashes them as constants.
+    fn head_at(self) -> usize {
+        152_038 + self.shift()
+    }
+}
+
+/// Core's varint of a `uint64` (`prost`'s): seven bits a byte, least significant first, the continuation bit on all
+/// but the last.
+fn varint64(mut v: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(b);
+            return out;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+/// The value of the varint `bytes`, read as the program reads it: each byte's low seven bits, least significant
+/// first, nothing checked.
+fn varint_value(bytes: &[u8]) -> u64 {
+    bytes.iter().enumerate().fold(0, |v, (i, &b)| v | u64::from(b & 0x7f) << (7 * i))
+}
+
+/// The release's address message in `layout` as Core's encoding fixes it (`None` where it varies).
+pub fn release_template(layout: ReleaseLayout) -> Vec<Option<u8>> {
     use crate::econ::*;
     let free = |n: usize| vec![None; n];
     let fixed = |b: &[u8]| b.iter().map(|&x| Some(x)).collect::<Vec<_>>();
@@ -697,8 +895,8 @@ pub fn release_template() -> Vec<Option<u8>> {
         [fixed(&[number << 3 | 2]), fixed(&varint(body.len())), body].concat()
     };
     let int = |number: u8, v: usize| -> Vec<Option<u8>> { [fixed(&[number << 3]), fixed(&varint(v))].concat() };
-    // The generation and the recipient position: a varint of one byte, read as a value (1 to 127).
-    let free_int = |number: u8| -> Vec<Option<u8>> { [fixed(&[number << 3]), free(1)].concat() };
+    // The generation and the recipient position: varints of the layout's widths, read as values.
+    let free_int = |number: u8, width: usize| -> Vec<Option<u8>> { [fixed(&[number << 3]), free(width)].concat() };
     let entry_body = [
         field(1, free(32)),
         field(2, free(32)),
@@ -717,42 +915,26 @@ pub fn release_template() -> Vec<Option<u8>> {
     let body = [
         field(1, fixed(&era_reserve_id(crate::facts::NETWORK))),
         field(2, free(32)),
-        free_int(3),
+        free_int(3, layout.generation_width),
         int(4, ERA_FAUCET_PAYOUT as usize),
         field(5, free(32)),
         field(6, free(32)),
-        free_int(7),
+        free_int(7, layout.position_width),
         field(8, free(32)),
         field(9, free(32)),
         field(10, claimant),
     ]
     .concat();
     let envelope = [field(1, body), field(2, free(crate::spx::SIG_BYTES))].concat();
-    assert_eq!(envelope.len(), RELEASE_BYTES, "the release length the program is written for");
-    let mut m = [fixed(TAG_RELEASE), fixed(&[0]), envelope].concat();
-    m.resize(RL_CELLS * 16, Some(0));
-    m
+    assert_eq!(envelope.len(), layout.bytes(), "the release length of the layout");
+    [fixed(TAG_RELEASE), fixed(&[0]), envelope].concat()
 }
 
 /// The authority evidence's length the programs are written for (the vector's).
 pub const AUTHORITY_EVIDENCE_BYTES: usize = 100_294;
 
-/// The byte windows of the release's address message the facts node takes as bytes: (first byte, length, stream).
-/// The first holds every field before the entry's evidence and the evidence's first 24 bytes; the second the
-/// evidence's last 30 bytes, the two lock keys and the entry signature's header, and ends where that signature begins.
-pub const RELEASE_WINDOWS: [(usize, usize, &str); 2] = [(0, 1776, "rl_w1"), (102_016, 166, "rl_w2")];
-
-/// The cells of that message between the windows, hinted once as cells and read in place by all four hashes.
-pub const RELEASE_CELLS: (usize, usize) = (111, 6376);
-
-/// Where the release signature's four header bytes sit in that message: after the entry's signature, before the
-/// release's own. The template fixes all four, and the program hashes them as constants.
-const RELEASE_HEAD_AT: usize = 152_038;
-
 fn release_message(envelope: &[u8]) -> Vec<u8> {
-    let mut m = [crate::econ::TAG_RELEASE, &[0], envelope].concat();
-    m.resize(RL_CELLS * 16, 0);
-    m
+    [crate::econ::TAG_RELEASE, &[0], envelope].concat()
 }
 
 /// The two 64-byte keys differ: the first of their four cells that differs, as four bits, and the inverse of the two
@@ -767,63 +949,213 @@ fn differ(a: &[u8], b: &[u8]) -> (Vec<F128>, F128) {
     (bits, inv)
 }
 
-/// What the facts node pops to open a reserve release.
+/// What the release's head and leaf pop together ([`release_head_hints`], then [`release_leaf_hints`]): the two in one
+/// program (`fx_release`, the review's harness), in the layout the bytes are in.
+///
+/// # Panics
+///
+/// If the bytes are in no layout of the leaf's ([`ReleaseLayout::of`]).
 pub fn release_hints(envelope: &[u8]) -> Witness {
-    assert_eq!(envelope.len(), RELEASE_BYTES, "the release length the program is written for");
+    release_hints_as(envelope, ReleaseLayout::of(envelope).expect("a release in one of the leaf's layouts"))
+}
+
+/// [`release_hints`] laid out as `layout`, whatever its bytes say: the honest hints in the release's own layout, a lie
+/// in any other, which the program refuses.
+///
+/// # Panics
+///
+/// If the release is not `layout`'s length.
+pub fn release_hints_as(envelope: &[u8], layout: ReleaseLayout) -> Witness {
+    let mut s = release_streams(envelope, layout);
+    release_leaf_streams(envelope, layout, &mut s);
+    s.witness()
+}
+
+/// What the release's head pops (`fx_release_head`, mark 9): every hint but the release's signature's parts.
+///
+/// # Panics
+///
+/// If the bytes are in no layout of the leaf's ([`ReleaseLayout::of`]).
+pub fn release_head_hints(envelope: &[u8]) -> Witness {
+    let layout = ReleaseLayout::of(envelope).expect("a release in one of the leaf's layouts");
+    release_streams(envelope, layout).witness()
+}
+
+/// What the release leaf pops over its head (`fx_release_tail`): the release's signature's parts.
+///
+/// # Panics
+///
+/// If the bytes are in no layout of the leaf's ([`ReleaseLayout::of`]).
+pub fn release_leaf_hints(envelope: &[u8]) -> Witness {
+    let layout = ReleaseLayout::of(envelope).expect("a release in one of the leaf's layouts");
+    let mut s = Streams::default();
+    release_leaf_streams(envelope, layout, &mut s);
+    s.witness()
+}
+
+fn release_leaf_streams(envelope: &[u8], layout: ReleaseLayout, s: &mut Streams) {
+    let k = layout.shift();
+    let key: [u8; crate::spx::PK_BYTES] = envelope[221 + k..285 + k].try_into().expect("the key");
+    let (rs, _) = release_signed(envelope, layout);
+    s.spx(&key, &rs, at_sig(envelope, layout.sig_at()));
+}
+
+fn release_streams(envelope: &[u8], layout: ReleaseLayout) -> Streams {
+    assert_eq!(envelope.len(), layout.bytes(), "the release length of the layout");
+    let k = layout.shift();
     let m = release_message(envelope);
     let mut s = Streams::default();
-    for (at, n, name) in RELEASE_WINDOWS {
+    s.one("rl_layout", gp(layout.index() as u64));
+    for (at, n, name) in layout.windows() {
         s.push(name, m[at..at + n].iter().map(|&b| gp(u64::from(b))).collect());
     }
-    let (a, b) = RELEASE_CELLS;
-    s.push("rl_cells", m[16 * a..16 * b].chunks(16).map(cell).collect());
-    // The generation and the position are not zero (Core's decoding refuses a zero varint written out): each one's
-    // inverse; none (zero) for a zero, a lie the program refuses.
+    let (at, n) = layout.cells();
+    s.push("rl_cells", m[at..at + 16 * n].chunks(16).map(cell).collect());
+    // The last byte of the generation and of the position is not zero (Core's decoding refuses a zero written out,
+    // and a longer varint ending in zero is not minimal): each one's inverse; none (zero) for a zero, a lie the
+    // program refuses.
     let inv = |b: u8| if b == 0 { F128::from(0u128) } else { F128::from(u128::from(b)).inv() };
-    s.push("rl_nz", vec![inv(envelope[RELEASE_GENERATION_AT]), inv(envelope[RELEASE_POSITION_AT])]);
+    let last = |at: usize, width: usize| envelope[at + width - 1];
+    s.push(
+        "rl_nz",
+        vec![inv(last(RELEASE_GENERATION_AT, layout.generation_width)), inv(last(layout.position_at(), layout.position_width))],
+    );
     // The keys of the entry: the AK, the first-inbox lock, the cell lock; Core's three distinct.
-    let (ak, inbox, lock) = (&envelope[397..461], &envelope[102_018..102_082], &envelope[102_084..102_148]);
+    let (ak, inbox, lock) = (&envelope[397 + k..461 + k], &envelope[102_018 + k..102_082 + k], &envelope[102_084 + k..102_148 + k]);
     for (a, b) in [(inbox, ak), (lock, ak), (lock, inbox)] {
         let (bits, inv) = differ(a, b);
         s.push("rl_sel", bits);
         s.push("rl_inv", vec![inv]);
     }
-    // The claimant's key signed the entry's body and the release's. The program checks the entry's first: the
-    // release's signing digest reads the entry's signature from the cells that check wrote.
-    let key: [u8; crate::spx::PK_BYTES] = envelope[221..285].try_into().expect("the key");
-    let (rs, es) = release_signed(envelope);
-    s.spx(&key, &es, at_sig(envelope, RELEASE_ENTRY_SIG_AT));
-    s.spx(&key, &rs, at_sig(envelope, RELEASE_SIG_AT));
-    s.witness()
+    // The claimant's key signed the entry's body: the head checks it, and the body's signing digest reads the entry's
+    // signature from the cells that check wrote. The release's signature's first two cells, whose bytes the head
+    // hashes in the header's block; the leaf verifies the signature and that it begins with them.
+    let key: [u8; crate::spx::PK_BYTES] = envelope[221 + k..285 + k].try_into().expect("the key");
+    let (_, es) = release_signed(envelope, layout);
+    s.spx(&key, &es, at_sig(envelope, layout.entry_sig_at()));
+    let sr = at_sig(envelope, layout.sig_at());
+    s.push("rl_sr", vec![cell(&sr[..16]), cell(&sr[16..32])]);
+    s
+}
+
+/// Where the release head cuts the release's address message: the chunk the header's block is in, and how many of
+/// its blocks the head hashes (through that block). Every byte after the cut is the release's signature's.
+pub const RELEASE_CUT_CHUNK: usize = 148;
+pub const RELEASE_CUT_BLOCKS: usize = 8;
+
+/// The BLAKE3 chaining value of chunk `c` of `m` (not the root: `m` is longer than a chunk), or after its first
+/// `blocks` blocks.
+fn chunk_cv(m: &[u8], c: usize, blocks: usize) -> [u32; 8] {
+    use crate::bundle_stream::{CHUNK_END, CHUNK_START, IV, compress};
+    let chunk = &m[1024 * c..m.len().min(1024 * (c + 1))];
+    let n = chunk.len().div_ceil(64);
+    let mut cv = IV;
+    for (b, block) in chunk.chunks(64).enumerate().take(blocks) {
+        let mut buf = [0u8; 64];
+        buf[..block.len()].copy_from_slice(block);
+        let flags = if b == 0 { CHUNK_START } else { 0 } | if b + 1 == n { CHUNK_END } else { 0 };
+        cv = compress(&cv, &buf, c as u64, block.len() as u32, flags);
+    }
+    cv
+}
+
+/// The BLAKE3 subtree (not the root) over the chaining values of chunks `from .. from + n` of `m`, n a power of two.
+fn subtree_cv(m: &[u8], from: usize, n: usize) -> [u32; 8] {
+    use crate::bundle_stream::{IV, PARENT, compress, cv_bytes};
+    if n == 1 {
+        return chunk_cv(m, from, 16);
+    }
+    let (l, r) = (subtree_cv(m, from, n / 2), subtree_cv(m, from + n / 2, n / 2));
+    let mut block = [0u8; 64];
+    block[..32].copy_from_slice(&cv_bytes(&l));
+    block[32..].copy_from_slice(&cv_bytes(&r));
+    compress(&IV, &block, 0, 64, PARENT)
+}
+
+/// The statement of the release's head (mark 9, `fx_release_head`) as its eighteen digests in the slot's order: the
+/// release signature's first 32 bytes; F_rel's cells 4 .. 27 (the parent root, the generation and the position as
+/// two cells, the recipient's genesis and device, its operation digest, the set, the key, the entry's evidence address
+/// and authority position, the two signing digests); the address message's chaining values at the cut (chunks
+/// 0 .. 127, 128 .. 143 and 144 .. 147, and chunk 148 after its block 7); g to the layout's shift.
+///
+/// # Panics
+///
+/// If the bytes are in no layout of the leaf's ([`ReleaseLayout::of`]).
+pub fn release_head_digests(envelope: &[u8]) -> [D32; 18] {
+    use crate::bundle_stream::cv_bytes;
+    use crate::econ::*;
+    use crate::reference::h;
+    let layout = ReleaseLayout::of(envelope).expect("a release in one of the leaf's layouts");
+    let (j, k) = (layout.generation_width - 1, layout.shift());
+    let d = |at: usize| -> D32 { envelope[at..at + 32].try_into().expect("32 bytes") };
+    let (sign_digest, entry_sign_digest) = release_signed(envelope, layout);
+    let value = |at: usize, width: usize| varint_value(&envelope[at..at + width]);
+    let mut values = [0u8; 32];
+    values[..8].copy_from_slice(&value(RELEASE_GENERATION_AT, layout.generation_width).to_le_bytes());
+    values[16..24].copy_from_slice(&value(layout.position_at(), layout.position_width).to_le_bytes());
+    let m = release_message(envelope);
+    let mut shift = [0u8; 32];
+    shift[..16].copy_from_slice(&cell_bytes(gp(k as u64)));
+    let c = RELEASE_CUT_CHUNK;
+    [
+        d(layout.sig_at()),
+        d(40),
+        values,
+        d(79 + j),
+        d(113 + j),
+        d(149 + k),
+        d(183 + k),
+        d(221 + k),
+        d(253 + k),
+        h(TAG_AUTHORITY_EVIDENCE, &[&envelope[1722 + k..1722 + k + AUTHORITY_EVIDENCE_BYTES]]),
+        d(1686 + k),
+        sign_digest,
+        entry_sign_digest,
+        cv_bytes(&subtree_cv(&m, 0, 128)),
+        cv_bytes(&subtree_cv(&m, 128, 16)),
+        cv_bytes(&subtree_cv(&m, 144, 4)),
+        cv_bytes(&chunk_cv(&m, c, RELEASE_CUT_BLOCKS)),
+        shift,
+    ]
 }
 
 /// What a release's two signatures sign: its body, and its entry's body.
-fn release_signed(envelope: &[u8]) -> (D32, D32) {
+fn release_signed(envelope: &[u8], layout: ReleaseLayout) -> (D32, D32) {
     use crate::econ::*;
     use crate::reference::h;
-    (h(TAG_RELEASE_SIGN, &[&envelope[4..152_008]]), h(TAG_DIRECTORY_ENTRY, &[&envelope[327..102_148]]))
+    let k = layout.shift();
+    (h(TAG_RELEASE_SIGN, &[&envelope[4..152_008 + k]]), h(TAG_DIRECTORY_ENTRY, &[&envelope[327 + k..102_148 + k]]))
 }
 
-/// The fact the facts node states for a release, from its bytes without Core's checks.
+/// The fact the facts node states for a release, from its bytes without Core's checks, in the layout its bytes are
+/// in.
+///
+/// # Panics
+///
+/// If the bytes are in no layout of the leaf's ([`ReleaseLayout::of`]).
 pub fn release_fact_unchecked(envelope: &[u8]) -> D32 {
     use crate::econ::*;
     use crate::reference::h;
+    let layout = ReleaseLayout::of(envelope).expect("a release in one of the leaf's layouts");
+    let (j, k) = (layout.generation_width - 1, layout.shift());
     let d = |at: usize| -> D32 { envelope[at..at + 32].try_into().expect("32 bytes") };
-    let key: [u8; crate::spx::PK_BYTES] = envelope[221..285].try_into().expect("the key");
+    let key: [u8; crate::spx::PK_BYTES] = envelope[221 + k..285 + k].try_into().expect("the key");
+    let (sign_digest, entry_sign_digest) = release_signed(envelope, layout);
+    let value = |at: usize, width: usize| varint_value(&envelope[at..at + width]);
     crate::facts::release(&crate::facts::Release {
         addr: immutable_addr(TAG_RELEASE, envelope),
         parent_root: d(40),
-        generation: u64::from(envelope[RELEASE_GENERATION_AT]),
-        position: u64::from(envelope[RELEASE_POSITION_AT]),
-        genesis: d(79),
-        device: d(113),
-        operation_digest: d(149),
-        storage_set_id: d(183),
+        generation: value(RELEASE_GENERATION_AT, layout.generation_width),
+        position: value(layout.position_at(), layout.position_width),
+        genesis: d(79 + j),
+        device: d(113 + j),
+        operation_digest: d(149 + k),
+        storage_set_id: d(183 + k),
         key,
-        entry_evidence_addr: h(TAG_AUTHORITY_EVIDENCE, &[&envelope[1722..1722 + AUTHORITY_EVIDENCE_BYTES]]),
-        entry_authority_position: d(1686),
-        sign_digest: release_signed(envelope).0,
-        entry_sign_digest: release_signed(envelope).1,
+        entry_evidence_addr: h(TAG_AUTHORITY_EVIDENCE, &[&envelope[1722 + k..1722 + k + AUTHORITY_EVIDENCE_BYTES]]),
+        entry_authority_position: d(1686 + k),
+        sign_digest,
+        entry_sign_digest,
     })
 }
 
@@ -836,17 +1168,19 @@ pub enum ReleaseRefused {
     NotTheEra,
     /// Core's `release_entitled` refuses it, for the reason given.
     NotEntitled(&'static str),
-    /// It is not in the release leaf's one layout: its length, a generation or position that is not one varint byte
-    /// from 1 to [`RELEASE_VALUE_MAX`], or its entry's evidence of another length.
+    /// It is in no layout of the release leaf's: its generation or position is zero, or its bytes there are not
+    /// Core's varint of the value it decodes to, or its length is not the layout's, or its entry's evidence is of
+    /// another length.
     NotTheLayout,
     /// The release's signature, or its entry's, does not verify.
     SignatureInvalid,
 }
 
-/// The fact for a release of the network's reserve in the program's layout, every check of Core's that is not about
-/// the state it succeeds (`release_entitled`), its two signatures included, but the entry's authority (owed as its
-/// fact); refused when Core refuses it or the layout is not the program's, with the reason. Which state it succeeds
-/// is the reserve step's (`crate::reserve::reserve_step`), from the parent root, generation and set the fact names.
+/// The fact for a release of the network's reserve in a layout of the program's, every check of Core's that is not
+/// about the state it succeeds (`release_entitled`), its two signatures included, but the entry's authority (owed as
+/// its fact); refused when Core refuses it or it is in no layout of the program's, with the reason. Which state it
+/// succeeds is the reserve step's (`crate::reserve::reserve_step`), from the parent root, generation and set the
+/// fact names.
 pub fn release_fact(envelope: &[u8]) -> Result<D32, ReleaseRefused> {
     use crate::econ::*;
     let (r, parts) = release(envelope).map_err(|_| ReleaseRefused::NotARelease)?;
@@ -854,11 +1188,15 @@ pub fn release_fact(envelope: &[u8]) -> Result<D32, ReleaseRefused> {
         return Err(ReleaseRefused::NotTheEra);
     }
     release_entitled(&r).map_err(|e| ReleaseRefused::NotEntitled(e.0))?;
-    if !(envelope.len() == RELEASE_BYTES
-        && u64::from(envelope[RELEASE_GENERATION_AT]) == r.generation
-        && u64::from(envelope[RELEASE_POSITION_AT]) == r.recipient_position
-        && (1..=RELEASE_VALUE_MAX).contains(&r.generation)
-        && (1..=RELEASE_VALUE_MAX).contains(&r.recipient_position)
+    // The layout Core's encoding gives the two values: the bytes at the generation and at the position are exactly
+    // their varints (so each width and value is the bytes', minimal, below 2^64), and nothing else moves.
+    let layout = ReleaseLayout::of_values(r.generation, r.recipient_position);
+    let varint_at = |at: usize, v: u64| envelope[at..].starts_with(&varint64(v));
+    if !(r.generation != 0
+        && r.recipient_position != 0
+        && envelope.len() == layout.bytes()
+        && varint_at(RELEASE_GENERATION_AT, r.generation)
+        && varint_at(layout.position_at(), r.recipient_position)
         && parts.entry_evidence.len() == AUTHORITY_EVIDENCE_BYTES)
     {
         return Err(ReleaseRefused::NotTheLayout);
@@ -890,10 +1228,135 @@ pub fn release_fact_of(envelope: &[u8]) -> Option<D32> {
     release_fact(envelope).ok()
 }
 
+/// The release leaf's constants: where its fields sit, what Core's encoding fixes in each layout, and the places in
+/// every layout's four messages the program is written for, asserted here for every layout.
+fn release_placeholders() -> BTreeMap<String, String> {
+    let mut p = BTreeMap::new();
+    let pre = crate::econ::TAG_RELEASE.len() + 1;
+    let sig = crate::spx::SIG_BYTES;
+    let narrow = ReleaseLayout::NARROWEST;
+    // In the address message: the generation's first byte, the position's in the narrowest layout, and where the
+    // fields after the position begin in a layout (its tail).
+    let gen_at = pre + RELEASE_GENERATION_AT;
+    let pos_at = pre + RELEASE_POSITION_AT_NARROWEST;
+    let tail = |l: ReleaseLayout| pre + l.position_at() + l.position_width;
+    // The 64-byte block in which the entry's signature ends and the release's begins: its end.
+    let head_block_end = 64 * (narrow.head_at() / 64 + 1);
+    let templates: Vec<(ReleaseLayout, Vec<Option<u8>>)> = ReleaseLayout::all().map(|l| (l, release_template(l))).collect();
+    // A message's chunk boundaries at its sources, and its chunks: the program's small buffers and the chunks each
+    // hash reads in place are the narrowest layout's in every layout.
+    let chunks = |ln: usize, srcs: &[(usize, usize)]| -> Vec<usize> {
+        let mut v: Vec<usize> = srcs.iter().flat_map(|&(a, n)| [(a + 1023) / 1024, (a + 16 * n) / 1024]).collect();
+        v.push(ln.div_ceil(1024));
+        v
+    };
+    let shapes = |l: ReleaseLayout, ln: usize| -> [Vec<usize>; 2] {
+        let (cells_at, cells) = l.cells();
+        let (entry_sig, release_sig) = (pre + l.entry_sig_at(), pre + l.sig_at());
+        let body_len = l.head_at() + 1;
+        assert_eq!(entry_sig + sig + 1, body_len, "the entry's signature ends the body's message");
+        [
+            chunks(ln, &[(cells_at, cells), (entry_sig, sig / 16), (release_sig, sig / 16)]),
+            chunks(body_len, &[(cells_at + 1, cells), (entry_sig + 1, sig / 16)]),
+        ]
+    };
+    let narrow_shapes = shapes(narrow, templates[0].1.len());
+    for (l, t) in &templates {
+        let k = l.shift();
+        let [(w1, n1, _), (w2, n2, _)] = l.windows();
+        let (cells_at, cells) = l.cells();
+        let (entry_sig, release_sig) = (pre + l.entry_sig_at(), pre + l.sig_at());
+        assert_eq!((w1, n1), (0, cells_at), "the cells follow the first window");
+        assert_eq!(cells_at + 16 * cells, w2, "the second window follows the cells");
+        assert_eq!(w2 + n2, entry_sig, "the entry's signature follows the second window");
+        assert_eq!(entry_sig + sig, l.head_at(), "the header follows the entry's signature");
+        assert_eq!(l.head_at() + 4, release_sig, "the release's signature follows its header");
+        assert_eq!(release_sig + sig, t.len(), "and ends the message");
+        assert_eq!(pre + l.position_at(), gen_at + l.generation_width + (pos_at - gen_at - 1), "the position after the fields between");
+        assert_eq!(tail(*l), tail(narrow) + k, "the tail moves by the shift");
+        assert!(t[gen_at..gen_at + l.generation_width].iter().all(Option::is_none), "the generation is free");
+        assert!(t[pre + l.position_at()..tail(*l)].iter().all(Option::is_none), "the position is free");
+        assert_eq!(shapes(*l, t.len()), narrow_shapes, "the chunks of the address and of the body's message");
+        assert_eq!(l.head_at() / 64, head_block_end / 64 - 1, "the entry's signature ends in the header's block");
+        assert_eq!(release_sig / 64, head_block_end / 64 - 1, "the release's signature begins in it");
+        assert!(head_block_end - release_sig <= 32, "its bytes there are in the release signature's first two cells");
+        assert_eq!(
+            (head_block_end / 1024, head_block_end % 1024 / 64),
+            (RELEASE_CUT_CHUNK, RELEASE_CUT_BLOCKS),
+            "the head cuts the address after the header's block"
+        );
+        assert_eq!(
+            (pre + l.entry_sig_at() + sig) / 1024,
+            RELEASE_CUT_CHUNK,
+            "the cut chunk is the one the entry's signature ends in"
+        );
+        assert_eq!(t.len().div_ceil(1024), 198, "the address's message has 198 chunks");
+    }
+    // The fixed bytes of every layout's message from the position's tail on to the cells, and of the second window,
+    // and the header: the same in every layout, read from the tail and from the window.
+    let fixed_from = |t: &[Option<u8>], at: usize, n: usize| -> Vec<(usize, u8)> {
+        (0..n).filter_map(|i| t[at + i].map(|b| (i, b))).collect()
+    };
+    let narrow_t = &templates[0].1;
+    let w1 = fixed_from(narrow_t, tail(narrow), narrow.cells().0 - tail(narrow));
+    let w2 = fixed_from(narrow_t, narrow.windows()[1].0, narrow.windows()[1].1);
+    let head = fixed_from(narrow_t, narrow.head_at(), 4);
+    assert_eq!(head.len(), 4, "the template fixes the header");
+    for (l, t) in &templates {
+        assert_eq!(fixed_from(t, tail(*l), l.cells().0 - tail(*l)), w1, "the first window from the tail");
+        assert_eq!(fixed_from(t, l.windows()[1].0, l.windows()[1].1), w2, "the second window");
+        assert_eq!(fixed_from(t, l.head_at(), 4), head, "the header");
+    }
+    // The fixed bytes before the tail: those before the generation that every layout fixes alike, once; the rest
+    // for each layout (the fields between the two varints, the body's length), in the order of the layouts.
+    let common: Vec<(usize, u8)> = (0..gen_at)
+        .filter_map(|q| {
+            let b = narrow_t[q]?;
+            templates.iter().all(|(_, t)| t[q] == Some(b)).then_some((q, b))
+        })
+        .collect();
+    let (mut at, mut is, mut off) = (Vec::new(), Vec::new(), vec![0usize]);
+    for (l, t) in &templates {
+        for (q, b) in fixed_from(t, 0, tail(*l)) {
+            if !common.iter().any(|&(c, _)| c == q) {
+                at.push(q);
+                is.push(b);
+            }
+        }
+        off.push(at.len());
+    }
+    let pairs = |v: &[(usize, u8)]| -> (String, String) { (list(v.iter().map(|x| x.0)), list(v.iter().map(|x| x.1))) };
+    for (name, v) in [("W1", &w1), ("W2", &w2), ("H0", &common)] {
+        let (a, b) = pairs(v);
+        p.insert(format!("RL_{name}_AT_PLACEHOLDER"), a);
+        p.insert(format!("RL_{name}_IS_PLACEHOLDER"), b);
+    }
+    p.insert("RL_HL_AT_PLACEHOLDER".to_string(), list(at));
+    p.insert("RL_HL_IS_PLACEHOLDER".to_string(), list(is));
+    p.insert("RL_HL_OFF_PLACEHOLDER".to_string(), list(off));
+    p.insert("RL_HEAD_PLACEHOLDER".to_string(), list(head.iter().map(|x| x.1)));
+    for (k, v) in [
+        ("RL_GEN_AT", gen_at),
+        ("RL_POS_AT", pos_at),
+        ("RL_CELLS_AT", narrow.cells().0),
+        ("RL_HEAD_END", head_block_end),
+        ("RL_WMAX", VARINT_WIDTH_MAX),
+        ("RL_LAYOUTS", ReleaseLayout::COUNT),
+        ("RL_SHIFTS", ReleaseLayout::SHIFT_MAX + 1),
+        ("RL_CUT_C", RELEASE_CUT_CHUNK),
+        ("RL_CUT_B", RELEASE_CUT_BLOCKS),
+    ] {
+        p.insert(format!("{k}_PLACEHOLDER"), v.to_string());
+    }
+    p
+}
+
 pub fn placeholders() -> BTreeMap<String, String> {
     let mut p = fact::placeholders(NAMESPACE, MEMBER_LEN);
     p.extend(crate::history::placeholders(crate::history::Kind::Fixed));
     p.extend(crate::successor_seg_program::own_placeholders());
+    p.extend(crate::authority_seg_program::placeholders());
+    p.extend(crate::release_seg_program::placeholders());
     // Where the programs read each signature: its offset in the message each holds (the tag, a zero byte, then the
     // evidence; the merge's claim copy puts the claim at byte 106).
     let prefix = |tag: &[u8]| tag.len() + 1;
@@ -906,25 +1369,7 @@ pub fn placeholders() -> BTreeMap<String, String> {
     ] {
         p.insert(format!("{k}_PLACEHOLDER"), v.to_string());
     }
-    let rt = release_template();
-    for ((at, n, _), name) in RELEASE_WINDOWS.into_iter().zip(["W1", "W2"]) {
-        let fixed: Vec<(usize, u8)> = (0..n).filter_map(|i| rt[at + i].map(|b| (i, b))).collect();
-        p.insert(format!("RL_{name}_AT_PLACEHOLDER"), list(fixed.iter().map(|(i, _)| *i)));
-        p.insert(format!("RL_{name}_IS_PLACEHOLDER"), list(fixed.iter().map(|(_, b)| *b)));
-    }
-    {
-        // What the windows and the cells do not hold is the two signatures and the release signature's header.
-        let release_sig = prefix(crate::econ::TAG_RELEASE) + RELEASE_SIG_AT;
-        let entry_sig = prefix(crate::econ::TAG_RELEASE) + RELEASE_ENTRY_SIG_AT;
-        assert_eq!(RELEASE_WINDOWS[0].1, 16 * RELEASE_CELLS.0, "the cells follow the first window");
-        assert_eq!(RELEASE_WINDOWS[1].0, 16 * RELEASE_CELLS.1, "the second window follows the cells");
-        assert_eq!(RELEASE_WINDOWS[1].0 + RELEASE_WINDOWS[1].1, entry_sig, "the entry's signature follows the second window");
-        assert_eq!(entry_sig + crate::spx::SIG_BYTES, RELEASE_HEAD_AT, "the header follows the entry's signature");
-        assert_eq!(RELEASE_HEAD_AT + 4, release_sig, "the release's signature follows its header");
-        assert_eq!(release_sig + crate::spx::SIG_BYTES, prefix(crate::econ::TAG_RELEASE) + RELEASE_BYTES, "and ends the message");
-        let head: Vec<u8> = rt[RELEASE_HEAD_AT..release_sig].iter().map(|b| b.expect("the template fixes the header")).collect();
-        p.insert("RL_HEAD_PLACEHOLDER".to_string(), list(head));
-    }
+    p.extend(release_placeholders());
     {
         use crate::econ::*;
         p.insert("RL_TAG_B_PLACEHOLDER".to_string(), list(tagged(TAG_RELEASE_SIGN)));
@@ -967,7 +1412,12 @@ pub fn placeholders() -> BTreeMap<String, String> {
     let [n0, n1] = cells(&crate::facts::network(crate::facts::NETWORK));
     let [cs0, cs1] = cells(&crate::reference::h(crate::facts::TAG_CREDIT_SUCCESSOR, &[]));
     let [so0, so1] = cells(&crate::reference::h(crate::credit_facts::TAG_SOURCE_FACT, &[]));
-    let [era0, era1] = cells(&native_policy_commit());
+    let [cr0, cr1] = cells(&crate::reference::h(crate::facts::TAG_CREATE_SUCCESSOR, &[]));
+    let [po0, po1] = cells(&crate::reference::h(crate::facts::TAG_POLICY_FACT, &[]));
+    p.insert(
+        "EF_TAG_CREATE_PLACEHOLDER".to_string(),
+        list(tagged(crate::econ_create_program::TAG_CREATE_STATEMENT)),
+    );
     p.insert("EF_TAG_CREDIT_PLACEHOLDER".to_string(), list(tagged(crate::econ_program::TAG_CREDIT_STATEMENT)));
     p.insert("EF_TAG_DEBIT_PLACEHOLDER".to_string(), list(tagged(crate::econ_program::TAG_DEBIT_STATEMENT)));
     p.insert("EF_TAG_FAUCET_PLACEHOLDER".to_string(), list(tagged(crate::econ_program::TAG_FAUCET_STATEMENT)));
@@ -988,8 +1438,10 @@ pub fn placeholders() -> BTreeMap<String, String> {
         ("FX_KCSUCC1", cs1),
         ("FX_KSRC0", so0),
         ("FX_KSRC1", so1),
-        ("FX_ERA0", era0),
-        ("FX_ERA1", era1),
+        ("FX_KCREATE0", cr0),
+        ("FX_KCREATE1", cr1),
+        ("FX_KPOLICY0", po0),
+        ("FX_KPOLICY1", po1),
     ] {
         p.insert(format!("{k}_PLACEHOLDER"), crate::program::literal(v));
     }
@@ -1048,8 +1500,8 @@ pub fn history_entry(step: &Slot, claim: &Claim) -> crate::history::Entry {
     }
 }
 
-/// The carry's history root: the step's entry written into leaf q by `siblings`, the 32 siblings of leaf q under
-/// the step's history root before. The program checks the leaf was empty under that root; this does not.
+/// The carry's history root: the step's entry written into leaf q by `siblings`, the siblings of leaf q under the
+/// step's history root before (32 below 2^32, 64 from 2^32 on: `crate::history::height`). The program checks the leaf was empty under that root; this does not.
 pub fn carry_history(step: &Slot, claim: &Claim, siblings: &[D32]) -> D32 {
     crate::history::fold(crate::history::leaf(&history_entry(step, claim)), claim.position, siblings)
 }
@@ -1114,7 +1566,8 @@ impl Streams {
 /// The hints for merging `step` (statement digest `step_digest`) with the claim registered for it, and the carry's
 /// statement.
 ///
-/// `siblings` are the 32 siblings of leaf q in the register's history before (`crate::history::Fixed::siblings`).
+/// `siblings` are the siblings of leaf q in the register's history before (`crate::history::Fixed::siblings`: 32
+/// below 2^32, 64 from 2^32 on).
 /// Without them the merge has no witness and fails.
 pub fn hints(claim: &[u8], step: &Slot, step_digest: &D32, owed: &Owed, siblings: &[D32]) -> (Witness, [F128; 2]) {
     let (decoded, _) = crate::econ::claim(claim).expect("a single-root claim");
@@ -1128,17 +1581,26 @@ pub fn hints(claim: &[u8], step: &Slot, step_digest: &D32, owed: &Owed, siblings
 pub fn witness(claim: &[u8], step: &Slot, step_digest: &D32, owed: &Owed, siblings: &[D32]) -> Witness {
     assert_eq!(claim.len(), CLAIM_BYTES, "the claim length the program is written for");
     let mut s = Streams::default();
-    if let Ok((decoded, _)) = crate::econ::claim(claim) {
-        let bits = (0..32).map(|l| F128::from(u128::from((decoded.position >> l) & 1))).collect();
-        s.push("hx_bits", bits);
+    let q = crate::econ::claim(claim).map_or(0, |(decoded, _)| decoded.position);
+    for (name, entries) in crate::history::fixed_hints(q, siblings) {
+        for e in entries {
+            s.push(name, e);
+        }
     }
-    s.push("hx_sib", siblings.iter().flat_map(cells).collect());
     s.push("ef_step", step.to_vec());
     s.push("ef_step_digest", cells(step_digest).to_vec());
     let common = [&owed.c_dsm_plus, &owed.sign_digest, &owed.successor_addr, &owed.authority_addr, &owed.witness_addr];
+    s.one("ef_create", F128::from(u128::from(owed.create)));
     match (&owed.faucet, &owed.credit) {
+        (None, None) if owed.create => {
+            let rest = [&owed.policy_commit, &[0u8; 32], &[0u8; 32]];
+            s.push("ef_owed", common.into_iter().chain(rest).flat_map(cells).collect());
+            s.one("ef_kind", F128::from(0u128));
+            s.one("ef_credit", F128::from(0u128));
+            s.one("ef_amount", part(&owed.amount.to_be_bytes()));
+        }
         (None, Some(c)) => {
-            let rest = [&[0u8; 32], &[0u8; 32], &[0u8; 32]];
+            let rest = [&owed.policy_commit, &[0u8; 32], &[0u8; 32]];
             s.push("ef_owed", common.into_iter().chain(rest).flat_map(cells).collect());
             s.one("ef_kind", F128::from(0u128));
             s.one("ef_credit", F128::from(1u128));
@@ -1148,12 +1610,12 @@ pub fn witness(claim: &[u8], step: &Slot, step_digest: &D32, owed: &Owed, siblin
             s.push("ef_credit_parent", cells(&c.b_parent).to_vec());
         }
         (None, None) => {
-            let rest = [&owed.cleared, &owed.to_device, &owed.to_genesis];
+            let rest = [&owed.policy_commit, &owed.to_device, &owed.to_genesis];
             s.push("ef_owed", common.into_iter().chain(rest).flat_map(cells).collect());
             s.one("ef_kind", F128::from(0u128));
             s.one("ef_credit", F128::from(0u128));
             s.one("ef_amount", part(&owed.amount.to_be_bytes()));
-            s.one("ef_policy", F128::from(u128::from(owed.policy)));
+            s.one("ef_opkind", F128::from(u128::from(owed.kind)));
         }
         (Some(f), _) => {
             let rest = [&f.release_addr, &[0u8; 32], &[0u8; 32]];

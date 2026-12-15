@@ -8,7 +8,8 @@
 //!
 //! - Once Core validates a position of this device ([`validated`], called from `finish_admission` before the claim is
 //!   registered), its device's prover thread proves its carry ([`job`]): a debit's from its parent carry, published
-//!   for the payee ([`transport`]); a credit's from the payer's carry Core accepted the debit through, kept when Core
+//!   for the payee ([`transport`]), a burn's and a token creation's the same way from their parent carry; a credit's
+//!   from the payer's carry Core accepted the debit through, kept when Core
 //!   accepted it (`crate::sdk::payer_carries::accepted`), else read under the payer's locator and bound to the debit
 //!   Core accepted ([`bind`]). Nothing is kept or published until Core admits the position ([`admitted`]) with the
 //!   claim and root proven. Each device checks its own carry against its native post-state.
@@ -18,9 +19,11 @@
 //! - A faucet claim's carry rests on RC_g, the reserve-lineage carry of its release: built from the newest reserve
 //!   carry published under its generation's locator, authenticated by Core's reads of two reserve cells, extended
 //!   forward only, published for the next claimant once its release reads final ([`job`], [`transport`]).
-//! - A position the narrowed carry does not cover is an `uncovered` row; every later carry of the register fails on
-//!   it, naming it.
-//! - Every carry this device keeps (debit, credit, faucet claim) is published under its own locator, and published
+//! - A faucet claim at any position is carried from its parent carry (none at the register's first position) and RC_g.
+//! - A position the narrowed carry does not cover (a SoFi step, an offline boundary) is an `uncovered` row; every
+//!   later carry of the register fails on it, naming it.
+//! - Every carry this device keeps (debit, burn, token creation, credit, faucet claim) is published under its own
+//!   locator, and published
 //!   again until a member takes it ([`job`]): a payee accepts a debit through it, a payer checks its payee's release
 //!   through a credit's, and after a restore the device recovers its head carry and its next history witness from
 //!   them ([`recover`]).

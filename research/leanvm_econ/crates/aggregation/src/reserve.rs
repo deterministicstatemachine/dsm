@@ -1,8 +1,8 @@
 //! Research build: the faucet reserve's lineage carry RC_g (`vault_step::reserve`) as the second program proves it,
 //! and the calls an SDK makes:
 //!
-//! - [`extend`]: build RC_n for a new release from RC_{n-1} (or from R_0 at n = 1): the release leaf, the reserve step,
-//!   the authority leaf over the release's entry's evidence, the reserve discharge. Four proofs.
+//! - [`extend`]: build RC_n for a new release from RC_{n-1} (or from R_0 at n = 1): the release's head and its leaf,
+//!   the reserve step, the authority leaf over the release's entry's evidence, the reserve discharge. Five proofs.
 //! - [`claim_fact`]: the facts node that proves a faucet claim's F_res from RC_n (and the claim's other owed facts
 //!   from a facts child): what discharges the claim's carry together with the register discharge.
 //! - [`verify`]: a carry's proof verified, a reserve-lineage carry owing nothing.
@@ -73,9 +73,6 @@ pub enum ReserveError {
     /// The release does not decode as Core decodes a faucet claimant's release, or its entry's authority evidence does
     /// not decode for the entry.
     NotARelease,
-    /// The release is not in the release leaf's one layout (generation and position each one varint byte, the entry's
-    /// evidence of the program's length).
-    NotTheLayout,
     /// The release is of another reserve than the network's era reserve, or Core's `release_entitled` refuses it.
     NotEntitled(&'static str),
     /// The release's signature, or its entry's, does not verify.
@@ -86,9 +83,10 @@ pub enum ReserveError {
     Node(&'static str, AggregateError),
 }
 
-/// The four proofs [`extend`] makes, each with its claims: the release leaf, the reserve step, the authority leaf, and
-/// RC_n.
+/// The proofs [`extend`] makes, each with its claims: the release's run (its segments, `crate::release::prove`) and
+/// its leaf, the reserve step, the authority leaf, and RC_n.
 pub struct Extended {
+    pub release_run: crate::release::Proofs,
     pub release_leaf: Proven,
     pub step: Proven,
     pub authority_leaf: Proven,
@@ -108,7 +106,7 @@ fn facts_of() -> EconomicFacts {
         successor: None,
         credit_successor: None,
         faucet_successor: None,
-        release: None,
+        release_run: None,
         source: None,
         successor_run: None,
         reserve: None,
@@ -123,16 +121,18 @@ fn facts_of() -> EconomicFacts {
 /// release Core refuses is refused here before anything is proven.
 pub fn extend<P: Prover>(parent: Option<&Proven>, envelope: &[u8], siblings: &[D32]) -> Result<Extended, ReserveError> {
     use vault_step::econ;
-    use vault_step::econ_final_program as efp;
-    efp::release_fact(envelope).map_err(|e| match e {
-        efp::ReleaseRefused::NotARelease => ReserveError::NotARelease,
-        efp::ReleaseRefused::NotTheEra => ReserveError::NotEntitled("the release is of another reserve than the era's"),
-        efp::ReleaseRefused::NotEntitled(why) => ReserveError::NotEntitled(why),
-        efp::ReleaseRefused::NotTheLayout => ReserveError::NotTheLayout,
-        efp::ReleaseRefused::SignatureInvalid => ReserveError::SignatureInvalid,
-    })?;
-    let read = rv::release_read(envelope).ok_or(ReserveError::NotARelease)?;
     let (r, parts) = econ::release(envelope).map_err(|_| ReserveError::NotARelease)?;
+    if r.reserve_id != econ::era_reserve_id(facts::NETWORK) {
+        return Err(ReserveError::NotEntitled("the release is of another reserve than the era's"));
+    }
+    econ::release_entitled(&r).map_err(|e| ReserveError::NotEntitled(e.0))?;
+    if !(vault_step::spx::verifies(&r.claimant_key, &r.sign_digest, parts.signature)
+        && vault_step::spx::verifies(&r.entry.key, &r.entry.sign_digest, parts.entry_signature))
+    {
+        return Err(ReserveError::SignatureInvalid);
+    }
+    vault_step::release_seg_program::resolve(envelope).map_err(|_| ReserveError::NotARelease)?;
+    let read = rv::release_read(envelope).ok_or(ReserveError::NotARelease)?;
     let (entry_authority, _) =
         econ::authority(parts.entry_evidence, &r.entry.genesis, &r.entry.device, &r.entry.authority_position)
             .map_err(|_| ReserveError::NotARelease)?;
@@ -149,7 +149,14 @@ pub fn extend<P: Prover>(parent: Option<&Proven>, envelope: &[u8], siblings: &[D
         }
     };
     rv::reserve_step(parent_carry.as_ref().map(|(c, d)| (c, d)), &read, &authority, siblings).map_err(|e| ReserveError::Refused(e.0))?;
-    let release_leaf = work::<P>("the release leaf", &[], EconomicWork::Facts(&EconomicFacts { release: Some(envelope.to_vec()), ..facts_of() }))?;
+    // The release read in segments, each signature verified in the segment holding its bytes, then the leaf over the
+    // whole run (F_rel).
+    let release_run = crate::release::prove::<P>(envelope).map_err(|e| ReserveError::Node("the release's segments", e))?;
+    let release_leaf = work::<P>(
+        "the release leaf",
+        std::slice::from_ref(release_run.run()),
+        EconomicWork::Facts(&EconomicFacts { release_run: Some(0), ..facts_of() }),
+    )?;
     let (children, rs) = match parent {
         None => (vec![release_leaf.clone()], EconomicReserveStep { parent: None, facts: 0, release: read, authority, history: siblings.to_vec() }),
         Some(p) => (
@@ -159,13 +166,14 @@ pub fn extend<P: Prover>(parent: Option<&Proven>, envelope: &[u8], siblings: &[D
     };
     let step = work::<P>("the reserve step", &children, EconomicWork::ReserveStep(&rs))?;
     let authority_leaf =
-        work::<P>("the entry's authority leaf", &[], EconomicWork::Facts(&EconomicFacts { authority: Some(parts.entry_evidence.to_vec()), ..facts_of() }))?;
+        crate::authority::leaf::<P>(parts.entry_evidence, &r.entry.genesis, &r.entry.device, &r.entry.authority_position)
+            .map_err(|e| ReserveError::Node("the entry's authority leaf", e))?;
     let carry = work::<P>(
         "the reserve discharge",
         &[step.clone(), authority_leaf.clone()],
         EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 }),
     )?;
-    Ok(Extended { release_leaf, step, authority_leaf, carry })
+    Ok(Extended { release_run, release_leaf, step, authority_leaf, carry })
 }
 
 /// The facts node that proves a faucet claim's F_res from `carry` (RC_n owing nothing), after the facts `kid` states
