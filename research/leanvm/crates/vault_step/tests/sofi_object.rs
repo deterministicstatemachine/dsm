@@ -5,6 +5,12 @@
 //! (`resolve`), and the reader's rule over a vault's three facts (`vault_terms`) gives Core's verdict on every row the
 //! program has the objects of; the one row past the program's 1 MiB bound is named. Every object is read in segments
 //! by the program to its fact, and a head claiming the bytes decode when they do not, or the reverse, is refused.
+//!
+//! The row past the bound (`r_market_past_bound`) is not a case Core reaches in production: a storage node refuses a
+//! put over `MAX_IMMUTABLE_PAYLOAD_BYTES` (1 MiB, `dsm/src/storage_object.rs:47`) before hashing it
+//! (`dsm_storage_node/src/api/objects/immutable.rs:103`), and a reader refuses a longer answer before holding it
+//! (`storage_node_sdk.rs` `immutable_at`, `Bound::Limit(MAX_IMMUTABLE_PAYLOAD_BYTES)`). Its Invalid verdict comes from
+//! evidence the vector builds directly.
 use std::sync::OnceLock;
 
 use primitives::field::F128;

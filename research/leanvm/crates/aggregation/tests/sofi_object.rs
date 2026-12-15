@@ -7,6 +7,11 @@
 //! nothing has no fact). The one object past 1 MiB has no proof, and its row is named. Each proof is held under 2^24
 //! committed words (no signature in it).
 //!
+//! `r_market_past_bound` is not a case Core reaches in production: a storage node refuses a put over
+//! `MAX_IMMUTABLE_PAYLOAD_BYTES` (1 MiB, `dsm/src/storage_object.rs:47`) before hashing it, and a reader refuses a
+//! longer answer before holding it (`storage_node_sdk.rs` `immutable_at`). Its Invalid verdict comes from evidence the
+//! vector builds directly.
+//!
 //! `SO_ROWS=a,b` proves only those rows.
 use isa::Prover;
 use lean_vm_core::StableProver;
