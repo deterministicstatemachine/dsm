@@ -235,8 +235,17 @@ const FIRST_PROGRAM_IV: &str = "7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa
 /// program's source unchanged, 469,554 instructions. Was
 /// 5aa8f8555e23fb36acc135f3acfc08adc53d043965b46489bbda9b87c81bc346.
 ///
-/// Re-pinned for the third program's seed after S1c (the computed escrow consumer, marks 34-36); this program's source
-/// unchanged, 469,554 instructions. Was cf466f626268ae2c4453cd11b7a82787842a83592e8191efa7a8ba0a402680a4.
+/// Re-pinned for the merge of two changes:
+/// - each carried policy's parse beginning afresh in the successor read (`guests/succ_seg.py` `ss_len`, the policy's
+///   length: the parse's cells as `successor_stream::Parse::default`, no signer key's fingerprint kept). Core parses
+///   each carried policy on its own (`write_set.rs` `funded_tokens_permitted`, `parse_token_policy` per policy;
+///   `token_policy.rs` `creator_and_signers`, a key distinct within its own signer set), so a market vault creation
+///   whose two funding policies name one key (one owner's two tokens) is Core-valid and had no proof: the
+///   fingerprints were kept across both policies and `ss_key` refused the second. A key twice within one policy is
+///   still refused at the key's end. 469,532 instructions (was 469,554);
+/// - the third program's seed after S1c (the computed escrow consumer, marks 34-36), a constant of this program.
+/// Was 7ecd2a63cb979ad689bbd9a22e29993b85dea81bdea900ef23e5bbcf4ab38036 (S1c's seed, old successor read) and
+/// 0109cb2d9e39606efae2875b0b4b415de0ea8731dd380c2e364cc3090ccf1a33 (new successor read, the seed before S1c).
 #[test]
 fn the_economic_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V2), SECOND_PROGRAM_IV);
@@ -374,7 +383,7 @@ fn the_sofi_program_is_pinned() {
 
 const THIRD_PROGRAM_IV: &str = "62807131868cb4e56cd30acb79482477864856444edfc961ccd194ee4e660933";
 
-const SECOND_PROGRAM_IV: &str = "7ecd2a63cb979ad689bbd9a22e29993b85dea81bdea900ef23e5bbcf4ab38036";
+const SECOND_PROGRAM_IV: &str = "a5a640e82b5b3dc8d8359c0c1f65f4e021bbc62649eef4da3a52e0d4075af1b3";
 
 /// Beta's vault program as the vault engine (`leanvm-b3`, main) computes its IV, measured on main's build.
 const BETA_VAULT_ENGINE_FIRST_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";
