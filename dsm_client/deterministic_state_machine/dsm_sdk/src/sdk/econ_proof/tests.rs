@@ -380,6 +380,27 @@ fn core_accepts_a_step_only_through_its_own_bound_carry() {
     assert_eq!(carried.claim, dsm::storage_cell::entry_digest(&a2_raw.claim));
     bind_to_debit(&carried, &debit_objects(&a2_raw)).expect("the carry binds the debit Core accepts");
 
+    // What acceptance keeps of the carry for a conditional carry of A one position on: the history root and the
+    // authority fact the verified carry states, and the claim it names, from that claim's exact bytes. A claim whose
+    // bytes are not the one the carry names is no parent claim.
+    use dsm::economic::payer_carry::{ParentCarriedClaim, ParentCarry};
+    let stated = a2.0.economic.expect("A2 states");
+    assert_eq!((carried.history, carried.authority), (stated.history, stated.authority));
+    assert_eq!(
+        carried.as_parent(&a2_raw.claim).expect("the parent carry of position 3"),
+        ParentCarry {
+            position: 2,
+            root: root(&f, "a", 2),
+            history: stated.history,
+            authority: stated.authority,
+            claim: ParentCarriedClaim::SingleRoot { claim_ref: dsm::sofi::derive::claim_ref(&a2_raw.claim) },
+        }
+    );
+    assert_eq!(
+        carried.as_parent(&raw(&f, "a", 4).claim).expect_err("another position's claim"),
+        CarryRefusal::OtherParentReference
+    );
+
     // 1. No carry: nothing is no carry record.
     assert!(matches!(verified_carry(&[], &ga, &da, 2), Err(CarryRefusal::NotACarryRecord(_))));
 

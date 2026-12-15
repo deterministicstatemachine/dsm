@@ -35,8 +35,11 @@ pub fn kept(vault_id: &D32) -> Result<Option<KeptGenesis>> {
         .map_err(|e| anyhow!("vault genesis: the store is poisoned: {e}"))?;
     let row = conn
         .query_row(
-            "SELECT preimage, owner_genesis, owner_device_id, create_position, owner_operation \
-             FROM sofi_vault_genesis WHERE vault_id = ?1",
+            "SELECT g.preimage, g.owner_genesis, g.owner_device_id, g.create_position, \
+             g.owner_operation, t.owner_statement \
+             FROM sofi_vault_genesis g \
+             LEFT JOIN sofi_vault_genesis_statement t ON t.vault_id = g.vault_id \
+             WHERE g.vault_id = ?1",
             params![vault_id.as_slice()],
             |row| {
                 Ok((
@@ -45,11 +48,12 @@ pub fn kept(vault_id: &D32) -> Result<Option<KeptGenesis>> {
                     row.get::<_, Vec<u8>>(2)?,
                     row.get::<_, i64>(3)?,
                     row.get::<_, Vec<u8>>(4)?,
+                    row.get::<_, Option<Vec<u8>>>(5)?,
                 ))
             },
         )
         .optional()?;
-    let Some((preimage, genesis, device_id, position, operation)) = row else {
+    let Some((preimage, genesis, device_id, position, operation, owner_statement)) = row else {
         return Ok(None);
     };
     let mut statement = conn.prepare(
@@ -70,6 +74,9 @@ pub fn kept(vault_id: &D32) -> Result<Option<KeptGenesis>> {
             position: u64::try_from(position).map_err(|e| anyhow!("the creation position: {e}"))?,
             operation: Operation::from_bytes(&operation)
                 .map_err(|e| anyhow!("the owner's creation operation: {e}"))?,
+            statement: owner_statement
+                .map(|t| digest32(t, "the owner carry's statement"))
+                .transpose()?,
         },
         token_policies,
     }))
@@ -98,6 +105,13 @@ pub fn keep(vault_id: &D32, kept: &KeptGenesis) -> Result<()> {
             kept.owner.operation.to_bytes(),
         ],
     )?;
+    if let Some(statement) = &kept.owner.statement {
+        tx.execute(
+            "INSERT INTO sofi_vault_genesis_statement (vault_id, owner_statement) \
+             VALUES (?1, ?2) ON CONFLICT(vault_id) DO NOTHING",
+            params![vault_id.as_slice(), statement.as_slice()],
+        )?;
+    }
     for (commit, policy) in &kept.token_policies {
         tx.execute(
             "INSERT INTO sofi_vault_genesis_policy (vault_id, policy_commit, policy) \

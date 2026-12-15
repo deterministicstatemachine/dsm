@@ -262,13 +262,14 @@ pub trait SofiReads {
         Ok(())
     }
     /// The owner's transition at its creation position, validated by the
-    /// peer lineage walk.
+    /// peer lineage walk, with the step statement `T` of the carry it was
+    /// accepted through when the reads hold it ([`VaultOwner`]).
     fn vault_owner(
         &self,
         genesis: &D32,
         device_id: &D32,
         position: u64,
-    ) -> Result<ValidatedPeerTransition, PeerLineageFailure>;
+    ) -> Result<VaultOwner, PeerLineageFailure>;
     /// This device's own record of vault `vault_id`'s state leaf at the
     /// generation it established `root` at, or `None` when it established no
     /// generation there. Every other leaf an operation reads is proven by
@@ -722,6 +723,17 @@ impl core::fmt::Display for LegProofMissing {
 /// ([`Verifier::new`]). A verdict is reused only for those bytes.
 pub type AcceptedGeneses =
     std::sync::Arc<std::sync::Mutex<BTreeMap<(D32, D32), AcceptedVaultGenesis>>>;
+
+/// The owner's transition at its creation position as acceptance validated
+/// it, and the step statement `T` of the owner's carry it was accepted
+/// through (the verified carry's anchors, `payer_carry::CarriedState::terms`),
+/// when the reads hold that carry: what a conditional carry's witness W names
+/// for a leg on the vault. `None` is no verdict: nothing is read to fill it.
+#[derive(Debug, Clone)]
+pub struct VaultOwner {
+    pub transition: ValidatedPeerTransition,
+    pub statement: Option<D32>,
+}
 
 /// What a device keeps of a vault genesis it accepted (SoFi Amendment S43):
 /// the exact preimage bytes, the owner's creation operation the walk of the
@@ -2293,7 +2305,10 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
         let Some((first, ..)) = candidates.first() else {
             return not_published();
         };
-        let owner = match self.reads.vault_owner(
+        let VaultOwner {
+            transition: owner,
+            statement,
+        } = match self.reads.vault_owner(
             &first.owner_genesis,
             &first.owner_device_id,
             first.create_position,
@@ -2318,6 +2333,7 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
         for (.., bytes) in &candidates {
             match self.accept_with_policies(bytes, &owner)? {
                 Ok((accepted, token_policies)) => {
+                    let accepted = accepted.with_owner_statement(statement);
                     if let Some(operation) = owner.verified_operation() {
                         self.reads.keep_genesis(
                             vault_id,
@@ -2328,6 +2344,7 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
                                     device_id: *owner.peer_devid(),
                                     position: owner.validated_root().economic_position(),
                                     operation: operation.clone(),
+                                    statement,
                                 },
                                 token_policies,
                             },

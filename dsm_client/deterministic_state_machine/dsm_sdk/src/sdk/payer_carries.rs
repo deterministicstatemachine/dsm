@@ -136,12 +136,19 @@ pub fn keep_accepted(accepted: &[dsm::economic::payer_carry::AcceptedCarry]) {
 
 /// The carry record Core accepted for the payer's step at `position`, if this process accepted one.
 pub fn accepted(genesis: &[u8; 32], device: &[u8; 32], position: u64) -> Option<Vec<u8>> {
+    accepted_carry(genesis, device, position).map(|k| k.record)
+}
+
+/// The carry Core accepted the payer's step at `position` through, as Core kept it (what the verified carry states
+/// and the claim bytes it was bound to), if this process accepted one. In memory only: nothing is read.
+pub fn accepted_carry(
+    genesis: &[u8; 32],
+    device: &[u8; 32],
+    position: u64,
+) -> Option<dsm::economic::payer_carry::AcceptedCarry> {
     let kept = match ACCEPTED.lock() {
         Ok(kept) => kept,
         Err(poisoned) => poisoned.into_inner(),
     };
-    kept.iter()
-        .rev()
-        .find(|k| (&k.genesis, &k.device, k.position) == (genesis, device, position))
-        .map(|k| k.record.clone())
+    kept.iter().rev().find(|k| (&k.genesis, &k.device, k.position) == (genesis, device, position)).cloned()
 }

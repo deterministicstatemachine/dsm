@@ -678,6 +678,12 @@ pub(crate) fn device_file_path(name: &str) -> Result<PathBuf> {
 /// `sofi_vault_proof_owed`, the generations this device traded whose proof
 /// record it has not seen published, is a new table a database made at 49
 /// takes at its next open.
+///
+/// Still 49, additively: `peer_kept_carry`, the history root and authority
+/// fact of the carry a kept peer state was accepted through, and
+/// `sofi_vault_genesis_statement`, the owner carry's statement `T` a kept
+/// vault genesis was accepted beside, are new tables a database made at 49
+/// takes at its next open.
 pub const CLIENT_DB_SCHEMA_VERSION: i64 = 49;
 
 /// A 32-byte column, exactly. Any other length is a corrupt row and an error —
@@ -936,6 +942,14 @@ fn create_schema(conn: &Connection) -> Result<()> {
             policy        BLOB NOT NULL,
             PRIMARY KEY (vault_id, policy_commit)
         ) WITHOUT ROWID;
+        -- Still 49, additively: the step statement T of the owner's carry the
+        -- kept genesis's creation was accepted through, when acceptance held
+        -- it (a conditional carry's witness names it per leg). A genesis kept
+        -- without a row here was kept without it.
+        CREATE TABLE IF NOT EXISTS sofi_vault_genesis_statement(
+            vault_id        BLOB PRIMARY KEY CHECK (length(vault_id) = 32),
+            owner_statement BLOB NOT NULL CHECK (length(owner_statement) = 32)
+        ) WITHOUT ROWID;
         -- SoFi Amendment S44: the last entry this device put at a cell's
         -- leader alone (a vault's header cell), with the arrival index and
         -- running hash the leader answered for it. A later read of the
@@ -1162,6 +1176,19 @@ fn create_schema(conn: &Connection) -> Result<()> {
             economic_root       BLOB NOT NULL,      -- 32B
             accepted_kind       INTEGER NOT NULL,
             accepted_ref        BLOB NOT NULL,      -- 32B
+            PRIMARY KEY(peer_genesis, peer_devid, economic_position)
+        );
+        -- Still 49, additively: beside a kept state accepted through the
+        -- peer's carry, the history root and authority fact that verified
+        -- carry states, which a conditional carry of the peer one position on
+        -- names as its parent's. A state kept without a row here was kept
+        -- without them.
+        CREATE TABLE IF NOT EXISTS peer_kept_carry(
+            peer_genesis        BLOB NOT NULL,      -- 32B
+            peer_devid          BLOB NOT NULL,      -- 32B
+            economic_position   INTEGER NOT NULL,
+            history             BLOB NOT NULL CHECK (length(history) = 32),
+            authority           BLOB NOT NULL CHECK (length(authority) = 32),
             PRIMARY KEY(peer_genesis, peer_devid, economic_position)
         );
 

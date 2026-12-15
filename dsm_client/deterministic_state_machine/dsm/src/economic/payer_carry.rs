@@ -140,6 +140,13 @@ pub enum CarryRefusal {
     /// vault, token, `K_match` and the outcome's recipient) are not the ones
     /// Core read in the vaults' terms when it resolved the position.
     OtherComputedTerms,
+    /// The conditional carry's verdict digest Dv (cells 36-37) is not the one
+    /// Core's reading of the signed escrow leg gives: its `K_verdict` and the
+    /// outcome the release queries.
+    OtherSignedVerdict,
+    /// The conditional carry states a verdict digest Dv (cells 36-37) where
+    /// Core read no signed escrow leg: Dv is zero for a computed leg or none.
+    VerdictWithoutSignedLeg,
     /// Native resolution stood on an exercise rebuilt from public objects
     /// (SoFi Amendment S25), which no conditional carry reads.
     RebuiltExercise,
@@ -234,6 +241,15 @@ impl core::fmt::Display for CarryRefusal {
             Self::OtherComputedTerms => write!(
                 f,
                 "the conditional carry's computed legs' terms are not the ones Core read"
+            ),
+            Self::OtherSignedVerdict => write!(
+                f,
+                "the conditional carry's signed verdict digest is not the one Core's reading of the \
+                 signed leg gives"
+            ),
+            Self::VerdictWithoutSignedLeg => write!(
+                f,
+                "the conditional carry states a signed verdict digest where Core read no signed leg"
             ),
             Self::RebuiltExercise => write!(
                 f,
@@ -376,6 +392,30 @@ pub struct CarriedState {
     pub claim: D32,
     /// The step's terms, which a payee's credit opens as its source fact.
     pub terms: D32,
+    /// The register's history root with this position's leaf written (the
+    /// statement's history, cell 20 of the conditional carry that extends
+    /// it): what a conditional carry one position on names as its parent's.
+    pub history: D32,
+    /// The carry's authority fact (the statement's authority, cell 24 of the
+    /// conditional carry that extends it).
+    pub authority: D32,
+}
+
+impl CarriedState {
+    /// This carry as the parent carry of a conditional carry one position on
+    /// (`bind_to_conditional`; DSM Amendment A14, one hop): its position, the
+    /// root after it, its history root and authority fact, and the claim it
+    /// names, from that claim's exact envelope bytes (the bytes acceptance
+    /// bound it to). Data only: nothing is read.
+    pub fn as_parent(&self, claim: &[u8]) -> Result<ParentCarry, CarryRefusal> {
+        Ok(ParentCarry {
+            position: self.position,
+            root: self.root,
+            history: self.history,
+            authority: self.authority,
+            claim: ParentCarriedClaim::single_root(&self.claim, claim)?,
+        })
+    }
 }
 
 fn all_zero(d: &D32) -> bool {
@@ -428,6 +468,8 @@ pub fn verified_carry(
         claim_prev: s.claim_prev,
         claim: s.claim,
         terms: s.anchors,
+        history: s.history,
+        authority: s.authority,
     })
 }
 
@@ -758,6 +800,9 @@ const OUTCOME_LABEL_MAX: usize = 64;
 /// The key of W, the legs' vaults' creations digest: `H(tag || 0)`.
 const TAG_SOFI_CARRY_CREATIONS: &[u8] = b"DSM/economic-proof/sofi-carry/creations/v1";
 
+/// The key of Dv, a signed escrow leg's verdict digest: `H(tag || 0)`.
+const TAG_SOFI_CARRY_SIGNED_VERDICT: &[u8] = b"DSM/economic-proof/sofi-carry/signed-verdict/v1";
+
 /// The most legs a route has (Core's `ROUTE_MAX_LEGS`): W names one `T` a
 /// leg and zeros for an absent second leg.
 const CONDITIONAL_MAX_LEGS: usize = 2;
@@ -806,6 +851,8 @@ pub struct ConditionalCarryStatement {
     pub owed: D32,
     /// The history root with q's leaf written.
     pub history: D32,
+    /// Cells 36-37: Dv, a signed escrow leg's verdict digest
+    /// ([`SignedLegReading::verdict_digest`]); zero without a signed leg.
     pub keys: D32,
 }
 
@@ -895,6 +942,57 @@ impl<'a> ComputedLegReading<'a> {
     }
 }
 
+/// A signed escrow leg as Core's native resolution read it when it resolved
+/// the position (`read_release_cells`): the verdict cell `K_verdict` it read
+/// and the outcome the release queries there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SignedLegReading<'a> {
+    /// `K_verdict`, the key of the verdict cell Core read.
+    pub verdict_key: D32,
+    /// The outcome label the release queries.
+    pub outcome: &'a [u8],
+}
+
+impl<'a> SignedLegReading<'a> {
+    /// The signed leg of the release native resolution read (none when the
+    /// release's vault is no signed escrow vault).
+    pub fn of_release(release: &'a crate::sofi::resolve::ReleaseReading) -> Option<Self> {
+        match &release.read {
+            crate::sofi::escrow::EscrowCellRead::Signed(read) => Some(Self {
+                verdict_key: *read.key(),
+                outcome: &release.outcome,
+            }),
+            crate::sofi::escrow::EscrowCellRead::Computed(..)
+            | crate::sofi::escrow::EscrowCellRead::Unbound(..) => None,
+        }
+    }
+
+    /// Dv as the conditional carry states it (cells 36-37;
+    /// `sofi_ladder_program::verdict_digest`): the plain BLAKE3 of nine
+    /// 16-byte cells, each its `c0` then its `c1` little-endian: the key
+    /// `H(tag || 0)` (two cells), `K_verdict` (two), the outcome label
+    /// zero-padded to 64 bytes (four) and `g^len` (one). A label longer than
+    /// four cells is stated by no carry: refused.
+    pub fn verdict_digest(&self) -> Result<D32, CarryRefusal> {
+        use vs::program::{cell, cells, gp};
+        if self.outcome.len() > OUTCOME_LABEL_MAX {
+            return Err(CarryRefusal::OtherSignedVerdict);
+        }
+        let mut v = cells(&vs::reference::h(TAG_SOFI_CARRY_SIGNED_VERDICT, &[])).to_vec();
+        v.extend(cells(&self.verdict_key));
+        let mut label = [0u8; OUTCOME_LABEL_MAX];
+        label[..self.outcome.len()].copy_from_slice(self.outcome);
+        v.extend(label.chunks(16).map(cell));
+        v.push(gp(self.outcome.len() as u64));
+        let mut hasher = blake3::Hasher::new();
+        for c in v {
+            hasher.update(&c.c0.to_le_bytes());
+            hasher.update(&c.c1.to_le_bytes());
+        }
+        Ok(*hasher.finalize().as_bytes())
+    }
+}
+
 /// What Core's native resolution of the conditional position established,
 /// which the conditional carry is bound to: the payer's coordinate, `C_q`
 /// as Core read it at `K_root(q)` with that claim's cell-entry id, the root
@@ -916,6 +1014,9 @@ pub struct ConditionalReading<'a> {
     /// The parent `P` names, as Core decoded it (`PositionReading::parent`).
     pub named_parent: crate::sofi::wire::ParentClaimRef,
     pub computed: &'a [ComputedLegReading<'a>],
+    /// The signed escrow leg Core read, if the position has one
+    /// ([`SignedLegReading::of_release`]).
+    pub signed: Option<SignedLegReading<'a>>,
     /// The network's pinned storage set
     /// (`register::resolve_root_register_profile(network).storage_set_id`).
     pub pinned_set: D32,
@@ -1075,7 +1176,9 @@ fn computed_link_products(
 /// - its link products (cells 26 and 27) the ones Core's readings of each
 ///   computed leg give: the terms' token, `K_match` and the outcome's
 ///   recipient; `K_start`, the entry ids of the bytes Core read at the start
-///   and match cells, the vault and the release's outcome.
+///   and match cells, the vault and the release's outcome;
+/// - its verdict digest Dv (cells 36-37) the one Core's reading of a signed
+///   leg gives (`K_verdict` and the queried outcome), zero without one.
 ///
 /// Every mismatch is refused by name. The proof itself is the third
 /// program's verifier's, checked before this.
@@ -1198,11 +1301,26 @@ pub fn bind_to_conditional(
     if s.parent[16..] != products[16..] {
         return Err(CarryRefusal::OtherComputedCells);
     }
+
+    // Dv: the signed leg's verdict digest, zero without a signed leg.
+    match &n.signed {
+        Some(leg) => {
+            if s.keys != leg.verdict_digest()? {
+                return Err(CarryRefusal::OtherSignedVerdict);
+            }
+        }
+        None => {
+            if !all_zero(&s.keys) {
+                return Err(CarryRefusal::VerdictWithoutSignedLeg);
+            }
+        }
+    }
     Ok(())
 }
 
 /// A carry a receiver accepted a payer's step through: what it keeps of it,
-/// so that a later proof of its own (a credit's) can name it.
+/// so that a later proof of its own (a credit's) can name it, and a later
+/// conditional carry of the payer one position on can be bound to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcceptedCarry {
     pub genesis: D32,
@@ -1210,6 +1328,19 @@ pub struct AcceptedCarry {
     pub position: u64,
     /// The carry record, exact bytes.
     pub record: Vec<u8>,
+    /// What the verified carry states, as acceptance verified it.
+    pub carried: CarriedState,
+    /// The exact envelope bytes of the claim the carry named, as acceptance
+    /// bound it to them.
+    pub claim: Vec<u8>,
+}
+
+impl AcceptedCarry {
+    /// This carry as the parent carry of the payer's conditional carry one
+    /// position on ([`CarriedState::as_parent`]).
+    pub fn parent_carry(&self) -> Result<ParentCarry, CarryRefusal> {
+        self.carried.as_parent(&self.claim)
+    }
 }
 
 #[cfg(test)]
@@ -1230,8 +1361,10 @@ mod conditional_tests {
     //! real creation step (O's o6; s_void's vault has no creation in the
     //! vectors, and its T is a value of the test's own), W, the occupants' entry
     //! ids from the exact bytes Core read at the start and match cells, and the
-    //! link products as the carry states them. The vaults' terms are O's o6
-    //! terms objects, decoded here by Core.
+    //! link products as the carry states them, and a signed leg's verdict
+    //! digest Dv (research/sofi_bind_fixture at feat/sofi-proofs 2db0fa37b,
+    //! over 53442d8a2's vectors and ladder reference). The vaults' terms are
+    //! O's o6 terms objects, decoded here by Core.
     use super::*;
     use crate::sofi::wire::{ComputedEscrowTerms, EscrowKind, ParentClaimRef, SofiResolutionClaim};
 
@@ -1270,6 +1403,7 @@ mod conditional_tests {
         Signed {
             label: &'static [u8],
             k_verdict: &'static str,
+            verdict_digest: &'static str,
         },
         /// A swap: no escrow leg.
         Swap,
@@ -1416,6 +1550,7 @@ mod conditional_tests {
             leg: Leg::Signed {
                 label: b"a-win",
                 k_verdict: "233acb8fa8b86959fd649119593458577f48fb01709cd873a01834e859bd5f20",
+                verdict_digest: "636dfef096a49c7dca45ca9dd207a717492295d44c156a447e14db111fb9d7a5",
             },
         },
         Row {
@@ -1439,6 +1574,7 @@ mod conditional_tests {
             leg: Leg::Signed {
                 label: b"b-win",
                 k_verdict: "233acb8fa8b86959fd649119593458577f48fb01709cd873a01834e859bd5f20",
+                verdict_digest: "4c89a13f525eb960e6363b4d60b1b99577c0215aee8354cd8678e76ec8ea71a7",
             },
         },
         Row {
@@ -1508,6 +1644,27 @@ mod conditional_tests {
         })
     }
 
+    /// The row's signed leg as Core reads it: the verdict cell's key and the
+    /// outcome the release queries.
+    fn signed_leg(r: &Row) -> Option<SignedLegReading<'static>> {
+        let Leg::Signed { label, k_verdict, .. } = r.leg else {
+            return None;
+        };
+        Some(SignedLegReading {
+            verdict_key: d32(k_verdict),
+            outcome: label,
+        })
+    }
+
+    /// Dv as the row's carry states it: the third program's for a signed leg,
+    /// zero for any other.
+    fn stated_verdict(r: &Row) -> D32 {
+        match r.leg {
+            Leg::Signed { verdict_digest, .. } => d32(verdict_digest),
+            Leg::Computed { .. } | Leg::Swap => D32::default(),
+        }
+    }
+
     /// Everything one binding takes, owned: the carry's statement and W's
     /// preimage as its record gives them, Core's readings of the position,
     /// and the parent carry acceptance verified beside it.
@@ -1522,6 +1679,7 @@ mod conditional_tests {
         exercise: Option<D32>,
         named: ParentClaimRef,
         legs: Vec<ComputedLegReading<'static>>,
+        signed: Option<SignedLegReading<'static>>,
         pinned: D32,
         creations: Vec<D32>,
         parent: ParentCarry,
@@ -1556,6 +1714,7 @@ mod conditional_tests {
                 authority: d32(r.parent_authority),
                 parent: d32(r.links),
                 claim: d32(r.claim),
+                keys: stated_verdict(r),
                 ..ConditionalCarryStatement::default()
             };
             Self {
@@ -1569,6 +1728,7 @@ mod conditional_tests {
                     claim_ref: d32(r.parent_digest),
                 },
                 legs: computed_leg(r).into_iter().collect(),
+                signed: signed_leg(r),
                 pinned: d32(PINNED),
                 creations: vec![d32(r.creation)],
                 parent: ParentCarry {
@@ -1600,6 +1760,7 @@ mod conditional_tests {
                     exercise_entry: self.exercise,
                     named_parent: self.named,
                     computed: &self.legs,
+                    signed: self.signed,
                     pinned_set: self.pinned,
                     creations: &self.creations,
                 },
@@ -1634,7 +1795,11 @@ mod conditional_tests {
                         r.name
                     );
                 }
-                Leg::Signed { label, k_verdict } => {
+                Leg::Signed {
+                    label,
+                    k_verdict,
+                    verdict_digest,
+                } => {
                     let EscrowKind::Signed(terms) =
                         EscrowKind::decode(&bytes(O6_SIGNED_TERMS)).expect("o6's signed terms")
                     else {
@@ -1647,6 +1812,12 @@ mod conditional_tests {
                         r.name
                     );
                     assert!(terms.branch(label).is_some(), "{}: the outcome's branch", r.name);
+                    assert_eq!(
+                        signed_leg(r).expect("a signed leg").verdict_digest(),
+                        Ok(d32(verdict_digest)),
+                        "{}: Core's Dv is the third program's",
+                        r.name
+                    );
                 }
                 Leg::Swap => {}
             }
@@ -1844,6 +2015,37 @@ mod conditional_tests {
                     with(&|c| c.legs.push(a_computed_leg.clone())),
                     CarryRefusal::OtherComputedTerms,
                 ));
+            }
+            if signed_leg(r).is_some() {
+                // Dv other than Core's reading of the signed leg gives: the
+                // carry's, the verdict cell Core read, or the outcome the
+                // release queries; and Core reading no signed leg.
+                let signed = |f: &dyn Fn(&mut SignedLegReading<'static>)| {
+                    with(&|c| f(c.signed.as_mut().expect("the signed leg")))
+                };
+                cases.extend([
+                    (with(&|c| c.s.keys[0] ^= 1), CarryRefusal::OtherSignedVerdict),
+                    (with(&|c| c.s.keys = D32::default()), CarryRefusal::OtherSignedVerdict),
+                    (signed(&|l| l.verdict_key = other), CarryRefusal::OtherSignedVerdict),
+                    (
+                        signed(&|l| {
+                            l.outcome = if l.outcome == b"a-win" { &b"b-win"[..] } else { &b"a-win"[..] }
+                        }),
+                        CarryRefusal::OtherSignedVerdict,
+                    ),
+                    (signed(&|l| l.outcome = &[b'x'; 65][..]), CarryRefusal::OtherSignedVerdict),
+                    (with(&|c| c.signed = None), CarryRefusal::VerdictWithoutSignedLeg),
+                ]);
+            } else {
+                // A computed leg or none: Dv stated is refused, and so is a
+                // signed leg Core read where the carry states zero.
+                cases.extend([
+                    (with(&|c| c.s.keys = other), CarryRefusal::VerdictWithoutSignedLeg),
+                    (
+                        with(&|c| c.signed = signed_leg(&ROWS[4])),
+                        CarryRefusal::OtherSignedVerdict,
+                    ),
+                ]);
             }
             let (got, want): (Vec<_>, Vec<_>) = cases.into_iter().unzip();
             assert_eq!(got, want, "{}", r.name);

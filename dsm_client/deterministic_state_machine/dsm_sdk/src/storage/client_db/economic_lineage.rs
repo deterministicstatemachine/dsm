@@ -254,6 +254,21 @@ pub fn record_validated(
                 reference.as_slice(),
             ],
         )?;
+        if let Some(carry) = state.kept_carry() {
+            tx.execute(
+                "INSERT OR IGNORE INTO peer_kept_carry(
+                     peer_genesis, peer_devid, economic_position, history, authority)
+                 VALUES(?1, ?2, ?3, ?4, ?5)",
+                params![
+                    state.genesis().as_slice(),
+                    state.device_id().as_slice(),
+                    i64::try_from(state.economic_position())
+                        .map_err(|e| anyhow!("position overflow: {e}"))?,
+                    carry.history.as_slice(),
+                    carry.authority.as_slice(),
+                ],
+            )?;
+        }
     }
     for account in offline_accounts {
         record_offline_account_in_tx(&tx, account)?;
@@ -290,31 +305,46 @@ pub fn kept_state_below(
         .map_err(|e| anyhow!("position overflow: {e}"))?;
     let row = conn
         .query_row(
-            "SELECT economic_position, economic_root, accepted_kind, accepted_ref
-             FROM peer_kept_state
-             WHERE peer_genesis = ?1 AND peer_devid = ?2 AND economic_position < ?3
-             ORDER BY economic_position DESC LIMIT 1",
+            "SELECT s.economic_position, s.economic_root, s.accepted_kind, s.accepted_ref,
+                    c.history, c.authority
+             FROM peer_kept_state s
+             LEFT JOIN peer_kept_carry c
+               ON c.peer_genesis = s.peer_genesis AND c.peer_devid = s.peer_devid
+                  AND c.economic_position = s.economic_position
+             WHERE s.peer_genesis = ?1 AND s.peer_devid = ?2 AND s.economic_position < ?3
+             ORDER BY s.economic_position DESC LIMIT 1",
             params![peer_genesis.as_slice(), peer_devid.as_slice(), below],
             |r| {
                 Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, Vec<u8>>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, Vec<u8>>(3)?,
+                    (
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, Vec<u8>>(3)?,
+                    ),
+                    (r.get::<_, Option<Vec<u8>>>(4)?, r.get::<_, Option<Vec<u8>>>(5)?),
                 ))
             },
         )
         .optional()?;
     #[cfg(feature = "econ-proof")]
-    if let Some((at, ..)) = &row {
+    if let Some(((at, ..), _)) = &row {
         crate::sdk::econ_proof::meter::peer_read(
             at.unsigned_abs(),
             position,
             "economic_lineage::kept_state_below",
         );
     }
-    row.map(|(at, root, kind, reference)| {
+    row.map(|((at, root, kind, reference), carry)| {
         let reference = digest32(reference, "kept state's accepted claim")?;
+        let carry = match carry {
+            (Some(history), Some(authority)) => Some(dsm::economic::peer_lineage::KeptCarry {
+                history: digest32(history, "kept carry's history")?,
+                authority: digest32(authority, "kept carry's authority")?,
+            }),
+            (None, None) => None,
+            _ => return Err(anyhow!("a kept carry row holds one of its two digests")),
+        };
         let accepted = match kind {
             1 => dsm::sofi::wire::ParentClaimRef::SingleRoot {
                 claim_ref: reference,
@@ -324,13 +354,17 @@ pub fn kept_state_below(
             },
             other => return Err(anyhow!("a kept state names claim kind {other}")),
         };
-        Ok(dsm::economic::peer_lineage::KeptPeerState::rehydrate_kept(
+        let state = dsm::economic::peer_lineage::KeptPeerState::rehydrate_kept(
             *peer_genesis,
             *peer_devid,
             u64::try_from(at).map_err(|e| anyhow!("kept state position {at}: {e}"))?,
             digest32(root, "kept state root")?,
             accepted,
-        ))
+        );
+        Ok(match carry {
+            Some(carry) => state.with_kept_carry(carry),
+            None => state,
+        })
     })
     .transpose()
 }
@@ -1207,5 +1241,46 @@ mod admitted_row_tests {
             Some(b"walked key".to_vec())
         );
         assert_eq!(held_ek_step(&other, &addr).expect("read"), None);
+    }
+
+    /// A state kept with the carry it was accepted through reads back with
+    /// that carry's history and authority; one kept without reads back
+    /// without; the highest kept state below the asked position is the one
+    /// read, with its own carry or none.
+    #[test]
+    #[serial_test::serial]
+    fn a_kept_state_reads_back_with_the_carry_it_was_kept_with() {
+        use dsm::economic::peer_lineage::{KeptCarry, KeptPeerState};
+        crate::economic_fixtures::use_test_storage_dir();
+        crate::storage::client_db::reset_database_for_tests();
+        crate::storage::client_db::init_database().expect("init db");
+        let (g, d) = ([0x51; 32], [0x52; 32]);
+        let state = |position: u64, root: [u8; 32]| {
+            KeptPeerState::rehydrate_kept(
+                g,
+                d,
+                position,
+                root,
+                dsm::sofi::wire::ParentClaimRef::SingleRoot {
+                    claim_ref: [0xC1; 32],
+                },
+            )
+        };
+        let carry = KeptCarry {
+            history: [0x20; 32],
+            authority: [0x24; 32],
+        };
+        let with = state(4, [0x04; 32]).with_kept_carry(carry);
+        let without = state(6, [0x06; 32]);
+        record_validated(&[], &[], &[with, without]).expect("record the kept states");
+        assert_eq!(kept_state_below(&g, &d, 5).expect("read"), Some(with));
+        assert_eq!(kept_state_below(&g, &d, 7).expect("read"), Some(without));
+        assert_eq!(
+            kept_state_below(&g, &d, 5)
+                .expect("read")
+                .and_then(|kept| kept.parent_carry())
+                .map(|parent| (parent.position, parent.history, parent.authority)),
+            Some((4, [0x20; 32], [0x24; 32]))
+        );
     }
 }

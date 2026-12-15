@@ -303,6 +303,18 @@ pub struct KeptPeerState {
     economic_position: u64,
     economic_root: [u8; 32],
     accepted: ParentClaimRef,
+    carry: Option<KeptCarry>,
+}
+
+/// What a receiver keeps of the carry it accepted a peer's head through,
+/// beside the root and claim: the history root and authority fact the
+/// verified carry states (`payer_carry::CarriedState`), which a conditional
+/// carry of that peer one position on names as its parent's (cells 20 and
+/// 24). Data only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeptCarry {
+    pub history: [u8; 32],
+    pub authority: [u8; 32],
 }
 
 impl KeptPeerState {
@@ -323,7 +335,16 @@ impl KeptPeerState {
             economic_position,
             economic_root,
             accepted,
+            carry: None,
         }
+    }
+
+    /// A kept state with the carry it was accepted through, read back from
+    /// the receiver's own store. **Only the receiver's store may call this**,
+    /// as [`Self::rehydrate_kept`].
+    pub fn with_kept_carry(mut self, carry: KeptCarry) -> Self {
+        self.carry = Some(carry);
+        self
     }
 
     pub fn genesis(&self) -> &[u8; 32] {
@@ -341,6 +362,30 @@ impl KeptPeerState {
     /// The claim accepted at this state's position.
     pub fn accepted(&self) -> &ParentClaimRef {
         &self.accepted
+    }
+    /// The carry this state was accepted through, when it was accepted
+    /// through one and the receiver kept it.
+    pub fn kept_carry(&self) -> Option<&KeptCarry> {
+        self.carry.as_ref()
+    }
+    /// This state as the parent carry of the peer's conditional carry one
+    /// position on (`payer_carry::bind_to_conditional`), when it was kept
+    /// with its carry and of a single-root claim: the claim the carry named
+    /// was bound to the step's envelope when it was accepted, and the
+    /// accepted claim is named by that envelope's digest. Data only.
+    pub fn parent_carry(&self) -> Option<crate::economic::payer_carry::ParentCarry> {
+        use crate::economic::payer_carry::{ParentCarriedClaim, ParentCarry};
+        let carry = self.carry?;
+        let ParentClaimRef::SingleRoot { claim_ref } = self.accepted else {
+            return None;
+        };
+        Some(ParentCarry {
+            position: self.economic_position,
+            root: self.economic_root,
+            history: carry.history,
+            authority: carry.authority,
+            claim: ParentCarriedClaim::SingleRoot { claim_ref },
+        })
     }
 }
 
@@ -2077,6 +2122,15 @@ impl Verifier<'_> {
                     accepted: Some(accepted),
                 },
             );
+            self.keep_carry(
+                genesis,
+                device_id,
+                position,
+                KeptCarry {
+                    history: carried.history,
+                    authority: carried.authority,
+                },
+            );
             self.accepted_carries
                 .borrow_mut()
                 .push(payer_carry::AcceptedCarry {
@@ -2084,6 +2138,8 @@ impl Verifier<'_> {
                     device: *device_id,
                     position,
                     record,
+                    claim: objects.claim.clone(),
+                    carried: carried.clone(),
                 });
             if kind == CarriedKind::Debit {
                 self.bound_debits
@@ -2183,20 +2239,40 @@ impl Verifier<'_> {
         let Some(accepted) = point.accepted else {
             return;
         };
+        let state = KeptPeerState {
+            genesis: *genesis,
+            device_id: *device_id,
+            economic_position: position,
+            economic_root: point.root.economic_root(),
+            accepted,
+            carry: None,
+        };
+        // The same state proved again keeps the carry it was accepted
+        // through; another state replaces it, as before.
         self.proved
             .borrow_mut()
             .entry((*genesis, *device_id))
             .or_default()
-            .insert(
-                position,
-                KeptPeerState {
-                    genesis: *genesis,
-                    device_id: *device_id,
-                    economic_position: position,
-                    economic_root: point.root.economic_root(),
-                    accepted,
-                },
-            );
+            .entry(position)
+            .and_modify(|kept| {
+                if (kept.economic_root, kept.accepted) != (state.economic_root, state.accepted) {
+                    *kept = state;
+                }
+            })
+            .or_insert(state);
+    }
+
+    /// Keep, beside the state proved at `position`, the carry it was accepted
+    /// through. Data only.
+    fn keep_carry(&self, genesis: &[u8; 32], device_id: &[u8; 32], position: u64, carry: KeptCarry) {
+        if let Some(state) = self
+            .proved
+            .borrow_mut()
+            .get_mut(&(*genesis, *device_id))
+            .and_then(|states| states.get_mut(&position))
+        {
+            state.carry = Some(carry);
+        }
     }
 
     /// The claim final at `position` at the cell routed from `point`'s root,
@@ -4389,6 +4465,8 @@ mod tests {
             claim_prev: [0x0C; 32],
             claim: [0x0D; 32],
             terms: [0x0E; 32],
+            history: [0x0F; 32],
+            authority: [0x10; 32],
         }
     }
 
@@ -4454,6 +4532,48 @@ mod tests {
             },
         );
         assert!(refused(continues_kept(&carried(9, [0x08; 32], [0x09; 32]), Some(&other))));
+    }
+
+    /// A kept head is a conditional carry's parent carry only with the carry
+    /// it was accepted through, and only of a single-root claim: its
+    /// position, root, the carry's history and authority, and the claim it
+    /// accepted, as kept.
+    #[test]
+    fn a_kept_head_is_a_parent_carry_only_with_its_carry() {
+        use crate::economic::payer_carry::{ParentCarriedClaim, ParentCarry};
+        let carry = KeptCarry {
+            history: [0x20; 32],
+            authority: [0x24; 32],
+        };
+        assert_eq!(kept_head(8, [0x08; 32]).parent_carry(), None);
+        let kept = kept_head(8, [0x08; 32]).with_kept_carry(carry);
+        assert_eq!(kept.kept_carry(), Some(&carry));
+        assert_eq!(
+            kept.parent_carry(),
+            Some(ParentCarry {
+                position: 8,
+                root: [0x08; 32],
+                history: [0x20; 32],
+                authority: [0x24; 32],
+                claim: ParentCarriedClaim::SingleRoot {
+                    claim_ref: [0xC0; 32]
+                },
+            })
+        );
+        let conditional = KeptPeerState::rehydrate_kept(
+            PEER_G,
+            peer_d(),
+            8,
+            [0x08; 32],
+            ParentClaimRef::Conditional {
+                fulfillment_id: [0xF0; 32],
+            },
+        )
+        .with_kept_carry(carry);
+        assert_eq!(conditional.parent_carry(), None);
+        // The carry decides nothing of the kept-head checks.
+        continues_kept(&carried(9, [0x08; 32], [0x09; 32]), Some(&kept))
+            .expect("one position past the kept head, from it");
     }
 
     /// A carry at the register's first position must name the activation

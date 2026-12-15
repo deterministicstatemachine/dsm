@@ -219,6 +219,23 @@ async fn a_payer_who_paid_others_is_accepted_through_its_carry_reading_one_posit
     first.only_the_paying_step(&p.a, paid_at, paid_at + 1, "B, holding nothing of A");
     first.nothing_of(&c, c_head + 1, "B's first acceptance, of C");
     assert_eq!(kept_of(&p.b, &p.a), Some(paid_at), "B kept A's head from its carry");
+    // B kept, beside A's head, the history root and authority fact of the carry it accepted that head through: A's
+    // parent carry for a conditional carry of A one position on, the same as the carry's own (from the claim bytes
+    // it was bound to).
+    p.b.enter();
+    let kept = client_db::economic_lineage::kept_state_below(&p.a.genesis, &p.a.device_id, u64::MAX)
+        .expect("the kept state reads")
+        .expect("B kept A's head");
+    let carried = crate::sdk::payer_carries::accepted_carry(&p.a.genesis, &p.a.device_id, paid_at)
+        .expect("the carry B accepted A's step through");
+    assert_eq!(
+        kept.kept_carry(),
+        Some(&dsm::economic::peer_lineage::KeptCarry {
+            history: carried.carried.history,
+            authority: carried.carried.authority,
+        })
+    );
+    assert_eq!(kept.parent_carry(), Some(carried.parent_carry().expect("the carry's claim bytes name it")));
     let finalized = p.a.sync().await;
     assert!(finalized.success, "{:?}", finalized.errors);
     let released = p.b.sync().await;

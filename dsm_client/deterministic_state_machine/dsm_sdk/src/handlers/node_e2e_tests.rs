@@ -6795,10 +6795,7 @@ impl dsm::sofi::resolve::SofiReads for CountingReads<'_> {
         genesis: &[u8; 32],
         device_id: &[u8; 32],
         position: u64,
-    ) -> Result<
-        dsm::economic::provenance::ValidatedPeerTransition,
-        dsm::economic::provenance::PeerLineageFailure,
-    > {
+    ) -> Result<dsm::sofi::resolve::VaultOwner, dsm::economic::provenance::PeerLineageFailure> {
         self.owner_walks
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.live.vault_owner(genesis, device_id, position)
