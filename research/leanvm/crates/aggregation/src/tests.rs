@@ -275,12 +275,16 @@ fn the_economic_program_is_pinned() {
 /// layout's fixed bytes, distinct session keys, tau_c over the 268-byte table and K_match in K_verdict's cells, the
 /// query one of a-wins, b-wins, void or none; a decode refused by one named rule. 301,979 instructions compiled for
 /// 2^19. Was 683baf18af0d0abd529bcdb21ab48d5dafccddebbca8e0e5f5b3fe64c3dfa7f3.
+///
+/// Re-pinned for a token's policy by its commit (mark 27, `sp_tp`, `guests/sofi_tpol.py`): the successor read's own
+/// policy arms over the policy alone, the commit under `TAG_DSM_POLICY` and the transferable flag stated (F_tp).
+/// 318,321 instructions at 2^19. Was 6e5317143692fd13dca6ded6dd1bf47ccc0b4d887e1a480a645631a59a61a77a.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "6e5317143692fd13dca6ded6dd1bf47ccc0b4d887e1a480a645631a59a61a77a";
+const THIRD_PROGRAM_IV: &str = "992dbf05069f7d2e8f7dcba32851730dc3dc206f7e8162fc3463e63d9a120642";
 
 const SECOND_PROGRAM_IV: &str = "4b78e77f03b8a77b07a11acc6696c357222e273dbc731cb3ea12911d6818e3c7";
 

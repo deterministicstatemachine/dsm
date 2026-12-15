@@ -19,6 +19,7 @@ use vault_step::sofi_fold_program as fp;
 use vault_step::sofi_object_program as op;
 use vault_step::sofi_setups_program as sp;
 use vault_step::sofi_terms_program as tp;
+use vault_step::sofi_tpol_program as tq;
 
 type D32 = [u8; 32];
 
@@ -96,6 +97,17 @@ pub struct TermsSegment<'a> {
     pub child: Option<usize>,
 }
 
+/// A segment of a token's policy's read by its commit (mark 27), as [`ClaimSegment`].
+pub struct TokenPolicySegment<'a> {
+    /// The policy's bytes.
+    pub policy: &'a [u8],
+    pub plan: &'a tq::Plan,
+    pub index: usize,
+    /// F_tp, what the last segment states (`tq::Resolved::fact`).
+    pub fact: D32,
+    pub child: Option<usize>,
+}
+
 /// One piece of SoFi work a node of the third program does.
 pub enum SofiWork<'a> {
     Claim(&'a ClaimSegment<'a>),
@@ -105,6 +117,7 @@ pub enum SofiWork<'a> {
     Duel(&'a DuelSegment<'a>),
     Object(&'a ObjectSegment<'a>),
     Terms(&'a TermsSegment<'a>),
+    TokenPolicy(&'a TokenPolicySegment<'a>),
     /// The range two children state, of the piece `kind` (one of the three SoFi segment kinds): the first (`left`) not
     /// ended, ending where the second (`right`), not at the start, starts. It reads nothing.
     Join { kind: EconomicKind, left: usize, right: usize },
@@ -120,6 +133,7 @@ impl SofiWork<'_> {
             Self::Duel(_) => EconomicKind::SofiDuelSegment,
             Self::Object(_) => EconomicKind::SofiObjectSegment,
             Self::Terms(_) => EconomicKind::SofiTermsSegment,
+            Self::TokenPolicy(_) => EconomicKind::SofiTokenPolicySegment,
             Self::Join { kind, .. } => *kind,
         }
     }
@@ -143,6 +157,7 @@ pub(crate) fn hints(
             | EconomicKind::SofiDuelSegment
             | EconomicKind::SofiObjectSegment
             | EconomicKind::SofiTermsSegment
+            | EconomicKind::SofiTokenPolicySegment
     ) {
         return Err(AggregateError::InvalidInput("a SoFi join names a SoFi piece"));
     }
@@ -152,6 +167,7 @@ pub(crate) fn hints(
     push("sp_du", vec![bit(kind == EconomicKind::SofiDuelSegment)]);
     push("sp_ob", vec![bit(kind == EconomicKind::SofiObjectSegment)]);
     push("sp_te", vec![bit(kind == EconomicKind::SofiTermsSegment)]);
+    push("sp_tp", vec![bit(kind == EconomicKind::SofiTokenPolicySegment)]);
     let side = |i: usize| {
         child_economic
             .get(i)
@@ -229,6 +245,14 @@ pub(crate) fn hints(
                 return Err(AggregateError::InvalidInput("a segment the plan does not have"));
             }
             seg.plan.hints(seg.m, seg.index, &mut w);
+            let (from, to) = seg.plan.digests(seg.index, &seg.fact);
+            (seg.index, seg.plan.segments.len(), seg.child, from, to)
+        }
+        SofiWork::TokenPolicy(seg) => {
+            if seg.index >= seg.plan.segments.len() {
+                return Err(AggregateError::InvalidInput("a segment the plan does not have"));
+            }
+            seg.plan.hints(seg.policy, seg.index, &mut w);
             let (from, to) = seg.plan.digests(seg.index, &seg.fact);
             (seg.index, seg.plan.segments.len(), seg.child, from, to)
         }
@@ -487,6 +511,26 @@ pub fn terms<P: Prover>(m: &[u8], query: &[u8]) -> Result<(tp::Resolved, tp::Pla
         let seg = TermsSegment { m, plan: &plan, index, fact, child };
         let kids = run.take().into_iter().collect();
         run = Some(node::<P>(&mut out, Part::Extends(index), kids, SofiWork::Terms(&seg))?);
+    }
+    Ok((resolved, plan, out))
+}
+
+/// The run of a token's policy's segments over its bytes `policy`, each proof `P`'s and over the run before it, cut
+/// where the planner says, to F_tp: the commit the bytes hash to under `TAG_DSM_POLICY` and the transferable flag.
+/// Bytes the reader refuses (`tq::resolve`: none, past 1 MiB) are refused here; bytes that do not parse fail the
+/// node's run (no proof). That the commit is the token's, and that the flag is set (`tq::permitted`), are the fact's
+/// reader's.
+pub fn token_policy<P: Prover>(policy: &[u8]) -> Result<(tq::Resolved, tq::Plan, Proofs), AggregateError> {
+    let resolved = tq::resolve(policy).map_err(AggregateError::InvalidInput)?;
+    let fact = resolved.fact();
+    let plan = tq::Plan::planned(policy, &resolved.commit);
+    let mut out = Proofs { parts: vec![], proofs: vec![], fact, stats: vec![] };
+    let mut run: Option<Proven> = None;
+    for index in 0..plan.segments.len() {
+        let child = run.as_ref().map(|_| 0);
+        let seg = TokenPolicySegment { policy, plan: &plan, index, fact, child };
+        let kids = run.take().into_iter().collect();
+        run = Some(node::<P>(&mut out, Part::Extends(index), kids, SofiWork::TokenPolicy(&seg))?);
     }
     Ok((resolved, plan, out))
 }

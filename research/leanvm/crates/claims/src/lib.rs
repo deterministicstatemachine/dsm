@@ -169,6 +169,9 @@ pub enum EconomicKind {
     /// Research build, the third program: a range of an escrow vault's terms' read by their content address
     /// (`guests/sofi_terms.py`), as `AuthoritySegment`, ending with F_terms.
     SofiTermsSegment,
+    /// Research build, the third program: a range of a token's policy's read by its commit (`guests/sofi_tpol.py`),
+    /// as `AuthoritySegment`, ending with F_tp.
+    SofiTokenPolicySegment,
 }
 
 impl EconomicKind {
@@ -193,6 +196,7 @@ impl EconomicKind {
             Self::SofiDuelSegment => 24,
             Self::SofiObjectSegment => 25,
             Self::SofiTermsSegment => 26,
+            Self::SofiTokenPolicySegment => 27,
         }
     }
 
@@ -212,6 +216,7 @@ impl EconomicKind {
             24 => Some(Self::SofiDuelSegment),
             25 => Some(Self::SofiObjectSegment),
             26 => Some(Self::SofiTermsSegment),
+            27 => Some(Self::SofiTokenPolicySegment),
             _ => None,
         }
     }
