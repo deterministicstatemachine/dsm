@@ -132,6 +132,10 @@
 //! - `r_record_replaced`: the same re-creation with the record's mutation present before and after: a creation
 //!   record is insert-only.
 //!
+//! After every row the vector holds F's faucet claim as fields `f1_*` (the fields of an accepted faucet row, with
+//! `f1_release`), not named in `rows`: it is the reserve's generation 6, which G's claim (generation 7) extends, and
+//! it is appended so that every row before it is byte-identical.
+//!
 //! With `DSM_WRITE_RESERVE_VECTORS` set a run writes the vector; without it a run compares with the kept file.
 
 use std::cell::RefCell;
@@ -1882,6 +1886,13 @@ fn core_gives_its_verdicts_on_token_steps() -> Result<(), String> {
         return Err(format!("F's faucet claim: Core gives {verdict}"));
     }
     let at_one = at_one.ok_or("Core kept no state of F at 1")?;
+    // F's faucet claim is the reserve's generation 6, the release G's claim (generation 7) extends. It is written
+    // after every row, as fields `f1_*` not named in `rows`, so the rows before stay byte-identical.
+    let f1_start = book.out.len();
+    book.row("f1", "faucet", &f.id, &f1_step, &verdict, None)?;
+    let f1_fields = book.out.split_off(f1_start);
+    book.names.pop();
+    book.summary.pop();
     let base = Spec::plain(&f.id, POLICY_FLAG_BURN | POLICY_FLAG_TRANSFERABLE, "BAD", 1_000);
     let wrapper = {
         let blob = base.blob()?;
@@ -2011,6 +2022,7 @@ fn core_gives_its_verdicts_on_token_steps() -> Result<(), String> {
     put(&mut out, "storage_set_id", &canonical_set_id()?)?;
     put(&mut out, "rows", book.names.join(",").as_bytes())?;
     out.extend(book.out);
-    println!("token_range.bin: {} bytes, {} rows", out.len(), book.names.len());
+    out.extend(f1_fields);
+    println!("token_range.bin: {} bytes, {} rows (and F's faucet claim, f1)", out.len(), book.names.len());
     kept_vector("token_range.bin", &out)
 }

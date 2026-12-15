@@ -19,8 +19,10 @@
 //! - `register_a_…`: a1 faucet, a2 creation (Core's SHAPE 9 policy shape), a3 transfer, a4 burn of the token, a5 a6
 //!   transfer and burn of the native token.
 //! - `register_g_…`: the owed facts of g2 (a key-heavy policy, 998,369 bytes) and g4 (a policy at the cap), at the
-//!   planner's key weight (the register is not carried: the reserve generation before its release is not in the
-//!   vector).
+//!   planner's key weight; and g carried from its faucet claim (generation 7, over F's generation 6) through g2, g3
+//!   (a send at the store's cap) and g4.
+//! - `register_b_…`: b carried through its credits of a's debits (b2 of the created token, b3 of the native one),
+//!   a's carry at each debit the source fact.
 //! - `registers_c_d_and_e_…`: c (197,923-byte policy, created and sent), d (policies at the cap and 998,369 bytes,
 //!   created, the second sent at the cap), e (two small creations in a row).
 //! - Refused creations: no proof (`no_refused_creation_has_a_proof`).
@@ -196,8 +198,9 @@ fn successor_fact(worst: &mut Worst, what: &str, evidence: &[u8], key: [u8; PK_B
     p.facts
 }
 
-/// The faucet releases of the vector's registers in the reserve's order (generations 1 to 6).
-const RELEASES: [&str; 6] = ["a1", "b1", "c1", "d1", "e1", "g1"];
+/// The faucet releases of the vector's registers in the reserve's order (generations 1 to 7): F's faucet claim (f1,
+/// generation 6) is written after the vector's rows, as fields not named in its row list.
+const RELEASES: [&str; 7] = ["a1", "b1", "c1", "d1", "e1", "f1", "g1"];
 
 /// The reserve lineage's carry RC_g for the faucet claim `row`'s release (generation g): RC_1 from R_0, each later
 /// carry extending the one before it (`reserve::extend`), through the releases of the registers before it.
@@ -372,9 +375,11 @@ fn summary(worst: &Worst, what: &str, t: std::time::Instant) {
     );
 }
 
-/// A register's rows in order from its faucet claim: K_1, then each creation, transfer or burn proven from the carry
-/// before it to a carry owing nothing at the root Core's witness names, each step's root before the last carry's.
-fn register(rows: &[&str]) {
+/// A register's rows in order from its faucet claim: K_1, then each creation, transfer, burn or credit proven from
+/// the carry before it to a carry owing nothing at the root Core's witness names, each step's root before the last
+/// carry's. A credit's source is its payer's carry at the debit, looked up in `payers` (the carries of registers
+/// carried before). Answers every row's carry owing nothing.
+fn carried(rows: &[&str], payers: &[(String, Proven)]) -> Vec<(String, Proven)> {
     StableProver::init();
     let f = fields();
     let t = std::time::Instant::now();
@@ -382,6 +387,7 @@ fn register(rows: &[&str]) {
     let first = inputs(&f, rows[0]);
     let (mut carry, mut history, mut root) = faucet_carry(&mut all, &f, rows[0], &first, field(&f, rows[0], "release"));
     summary(&all, &format!("{} (the faucet claim, K_1)", rows[0]), t);
+    let mut out = vec![(rows[0].to_string(), carry.clone())];
     for row in &rows[1..] {
         let i = inputs(&f, row);
         assert_eq!(i.root_prev, root, "{row} extends the carry before it");
@@ -391,6 +397,11 @@ fn register(rows: &[&str]) {
         (carry, history) = match kind {
             "create" => creation(&mut w, &f, row, &carry, history),
             "debit" | "burn" => debit(&mut w, &f, row, &carry, history),
+            "credit" => {
+                let payer = std::str::from_utf8(field(&f, row, "payer")).expect("a payer row");
+                let source = &payers.iter().find(|(r, _)| r == payer).unwrap_or_else(|| panic!("{row}: {payer}'s carry")).1;
+                credit(&mut w, &f, row, &carry, history, source)
+            }
             other => panic!("{row}: a {other} row"),
         };
         let k = carry.0.economic.expect("the carry");
@@ -400,8 +411,97 @@ fn register(rows: &[&str]) {
         all.0 = all.0.max(w.0);
         all.1 += w.1;
         all.2 += w.2;
+        out.push((row.to_string(), carry.clone()));
     }
     summary(&all, &format!("register {}", &rows[0][..rows[0].len() - 1]), t);
+    out
+}
+
+fn register(rows: &[&str]) {
+    carried(rows, &[]);
+}
+
+/// A credit's program inputs from its row: the register before it, its own evidence, manifest and witness, and the
+/// payer's debit (its row `{row}_payer`), whose register before the debit holds the payer's terms.
+fn credit_inputs<'a>(f: &Fields, row: &str, payer_inputs: &StepInputs<'a>, payer: &'a econ::DebitStep<'a>) -> vault_step::econ_program::CreditInputs<'a> {
+    let i = inputs(f, row);
+    let (manifest, acceptance_addr) = econ::faucet_manifest(i.manifest).expect("the credit's manifest");
+    let witness = econ::credit_witness(i.witness).expect("the credit's witness");
+    let (embedded_parent, c_dsm_plus) = econ::successor_pair(i.successor).expect("the credit's evidence");
+    let (authority, _) = econ::authority(i.authority, &i.genesis, &i.device, &manifest.authority_position).expect("the credit's authority");
+    vault_step::econ_program::CreditInputs {
+        genesis: i.genesis,
+        device: i.device,
+        storage_set_id: i.storage_set_id,
+        position_prev: i.position_prev,
+        root_prev: i.root_prev,
+        c_dsm_plus,
+        embedded_parent,
+        manifest,
+        acceptance_addr,
+        witness,
+        amount: payer.successor.amount,
+        payer,
+        payer_position_prev: payer_inputs.position_prev,
+        payer_root_prev: payer_inputs.root_prev,
+        authority,
+    }
+}
+
+/// A credit (of any token) proven from the register's carry before it to its carry owing nothing: the step, the
+/// merge, the facts it owes (the authority's unless inherited, the credit's own successor fact, and the source: the
+/// payer's carry at its debit, owing nothing, taken by a facts node), the discharge.
+fn credit(
+    worst: &mut Worst,
+    f: &Fields,
+    row: &str,
+    parent: &Proven,
+    mut history: vault_step::history::Fixed,
+    source: &Proven,
+) -> (Proven, vault_step::history::Fixed) {
+    let i = inputs(f, row);
+    let payer_row = std::str::from_utf8(field(f, row, "payer")).expect("a payer row");
+    let pi = inputs(f, payer_row);
+    let payer = econ::debit_step(&pi).unwrap_or_else(|e| panic!("{row}: the payer's debit {payer_row}: {}", e.0));
+    let c = credit_inputs(f, row, &pi, &payer);
+    let at = i.position_prev + 1;
+    let node = EconomicStep { step: EconomicStepKind::Credit(c.clone()), position_prev: i.position_prev, root_prev: i.root_prev };
+    let s = step_node(worst, &format!("{row}: the credit step"), Some(parent), &node);
+    let owed = efp::Owed::of_credit(&c).unwrap_or_else(|e| panic!("{row}: the credit's owed values: {}", e.0));
+    let carry = merge(worst, &format!("{row}: the merge"), s, i.claim, owed, &history, at);
+    let k = carry.0.economic.expect("the carry");
+    history.append(&entry_of(&k));
+    let (key, signed) = (c.authority.key, vault_step::econ_program::credit_sign_digest(&c));
+    let fc = stream::credit_successor_fact(i.successor, &i.genesis, &i.device, &key).expect("Core's credit");
+    let own = successor_fact(worst, &format!("{row}: the credit's own successor"), i.successor, key, signed, Of::Credit);
+    let ps = source.0.economic.expect("the payer's carry");
+    assert_eq!((ps.kind, ps.position, ps.owed), (EconomicKind::Carry, pi.position_prev + 1, [0; 32]), "{row}: the source is the payer's carry at its debit");
+    let src = vault_step::credit_facts::source(&ps.network, &ps.genesis, &ps.device, ps.position, &ps.anchors);
+    let with_source = work(
+        worst,
+        &format!("{row}: facts (its successor, {payer_row}'s carry as the source)"),
+        &[own, source.clone()],
+        EconomicWork::Facts(&EconomicFacts { kids: vec![(0, vec![fc])], source: Some(1), ..leaf_of() }),
+        None,
+    );
+    let slot_owes = owed_of(&k, &i, &[fc, src]);
+    let all = if slot_owes.len() == 2 {
+        with_source
+    } else {
+        let authority = aggregation::authority::leaf_of::<StableProver>(&i).unwrap_or_else(|e| panic!("{row}: the authority leaf: {e}"));
+        work(
+            worst,
+            &format!("{row}: facts (the authority's, then the rest)"),
+            &[authority, with_source],
+            EconomicWork::Facts(&EconomicFacts { kids: vec![(0, vec![slot_owes[0]]), (1, vec![fc, src])], ..leaf_of() }),
+            None,
+        )
+    };
+    assert_eq!(all.0.economic.expect("a list").network, vault_step::facts::list(&slot_owes), "{row}: the facts proven are the owed list");
+    let kd = work(worst, &format!("{row}: the discharge"), &[carry, all], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 }), None);
+    let sk = kd.0.economic.expect("the carry");
+    assert_eq!((sk.kind, sk.position, sk.root, sk.owed), (EconomicKind::Carry, at, c.witness.root, [0; 32]), "{row}: the carry");
+    (kd, history)
 }
 
 /// Register `a`: K_1 from its faucet claim, its creation of a token (Core's SHAPE 9 policy shape, 113 bytes), a
@@ -412,14 +512,22 @@ fn register_a_is_carried_through_its_creation_a_send_and_a_burn() {
     register(&["a1", "a2", "a3", "a4", "a5", "a6"]);
 }
 
+/// Register `b`, carried from its faucet claim through its credits of register `a`'s debits, each with `a`'s carry at
+/// the debit as the source fact: b2 credits a3's 25 of the token `a` created (a credit of a device-created token, onto
+/// no balance of it), b3 a5's 10 of the native token (onto the faucet's balance). `a` is carried first, through its
+/// creation, to a5.
+#[test]
+fn register_b_credits_the_created_token_with_as_carry_as_the_source() {
+    let a = carried(&["a1", "a2", "a3", "a4", "a5"], &[]);
+    carried(&["b1", "b2", "b3"], &a);
+}
+
 /// Register `g`'s creations: a key-heavy policy built with Core's producer (998,369 bytes, g2) and a policy at the
 /// cap (1,048,576 bytes, g4), at the planner's key weight (`successor_seg_program::KEY_WEIGHT` = 24). Each one's owed
 /// facts are proven: the creation's successor fact as the SDK proves it, and the anchored policy's fact as the run of
-/// its segments, taken by a facts node. The register is not carried from its faucet claim here: its release is the
-/// reserve's generation 7, and generation 6 (a faucet claim the vector's producer makes for its malformed-policy rows,
-/// `token_range_vectors.rs`, trader F) is not written in the vector, so RC_7 has no parent to extend. g3, the
-/// transfer of g2's token at the store's cap, is proven in `token_range.rs`; the step program on g2 and g4 in
-/// `vault_step`'s `token_create_steps`.
+/// its segments, taken by a facts node. The register is carried from its faucet claim, through these creations and
+/// g3, in `register_g_is_carried_through_its_key_heavy_creations_and_a_send_at_the_cap`; g3's successor alone in
+/// `token_range.rs`; the step program on g2 and g4 in `vault_step`'s `token_create_steps`.
 #[test]
 fn register_g_creations_owed_facts_prove() {
     StableProver::init();
@@ -442,6 +550,14 @@ fn register_g_creations_owed_facts_prove() {
         assert_eq!(p.0.economic.expect("a list").network, vault_step::facts::list(&[fpol]), "{row}: its policy fact");
         summary(&w, &format!("{row} (a key-heavy creation's owed facts, {} policy bytes)", policy.len()), t);
     }
+}
+
+/// Register `g`, carried from its faucet claim (the reserve's generation 7, extending F's generation 6): g2 creates a
+/// key-heavy token (998,369 policy bytes, sixteen signer keys), g3 sends 10 of it at the store's cap (successor
+/// evidence of exactly 1,048,576 bytes carrying that policy), g4 creates a token whose anchored policy is at the cap.
+#[test]
+fn register_g_is_carried_through_its_key_heavy_creations_and_a_send_at_the_cap() {
+    register(&["g1", "g2", "g3", "g4"]);
 }
 
 /// Registers `c`, `d` and `e` (`TOKEN_REGISTERS`, default all three): a 197,923-byte policy created and sent (c); a
