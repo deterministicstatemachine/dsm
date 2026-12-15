@@ -51,6 +51,11 @@ pub const TAG_OWED: &[u8] = b"DSM/economic-proof/sofi-carry/owed/v1";
 /// The creations digest's key: `H(tag || 0)`.
 pub const TAG_CREATIONS: &[u8] = b"DSM/economic-proof/sofi-carry/creations/v1";
 
+/// The trader's parent block's key: `H(tag || 0)`. The legs' creations chain carries the trader's parent carry's
+/// network, G, DevID, root, authority fact and history as the plain BLAKE3 of this key and those twelve cells
+/// ([`trader_parent_digest`]), its position in the clear.
+pub const TAG_TRADER_PARENT: &[u8] = b"DSM/economic-proof/sofi-carry/trader-parent/v1";
+
 /// The most legs a route has (Core's `ROUTE_MAX_LEGS`; validation finds a longer route Invalid).
 pub const ROUTE_MAX_LEGS: usize = 2;
 
@@ -74,6 +79,7 @@ pub fn placeholders() -> BTreeMap<String, String> {
     out.extend(pair("CA_KOWED", &h(TAG_OWED, &[])));
     out.extend(pair("CA_KAUTH", &h(TAG_AUTHORITY, &[])));
     out.extend(pair("CA_KCRE", &h(TAG_CREATIONS, &[])));
+    out.extend(pair("CA_KPAR", &h(TAG_TRADER_PARENT, &[])));
     let tag = |t: &[u8]| {
         let mut d = [0u8; 32];
         d[..t.len()].copy_from_slice(t);
@@ -692,6 +698,17 @@ fn cell_bytes(c: &F128) -> [u8; 16] {
     b[..8].copy_from_slice(&c.c0.to_le_bytes());
     b[8..].copy_from_slice(&c.c1.to_le_bytes());
     b
+}
+
+/// The trader's parent block as the chain carries it: the plain BLAKE3 of [`TAG_TRADER_PARENT`]'s key and the
+/// parent carry's network, G, DevID (cells 2-7), root (10-11), authority fact (24-25) and history (34-35).
+pub fn trader_parent_digest(parent: &[F128]) -> D32 {
+    let mut v = cells(&h(TAG_TRADER_PARENT, &[])).to_vec();
+    v.extend_from_slice(&parent[2..8]);
+    v.extend_from_slice(&parent[10..12]);
+    v.extend_from_slice(&parent[24..26]);
+    v.extend_from_slice(&parent[34..36]);
+    plain(&v)
 }
 
 fn plain(cs: &[F128]) -> D32 {

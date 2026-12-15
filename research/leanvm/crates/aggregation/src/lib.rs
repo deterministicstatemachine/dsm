@@ -41,6 +41,7 @@ mod cells;
 mod child;
 mod claim_pool;
 mod coverage;
+pub mod cross;
 pub mod conditional;
 mod deferred;
 pub mod authority;

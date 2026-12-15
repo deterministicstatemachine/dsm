@@ -1,109 +1,61 @@
-//! Research build (S2): a step of the second program extending a conditional carry of the third (mark 18), which
-//! it names by the parent's statement digest under the third program's seed and does not verify. The parent here is
-//! a statement made for the test (the ladder that discharges a carry to owing nothing is not built), so acceptance's
-//! check beside the step, [`super::conditional::names_conditional_parent`], refuses it: it is no proof of the third
-//! program. The refusals are the program's: each forged parent cell is put to the guest with the node's own checks
-//! passed.
-use super::conditional::{names_conditional_parent, with_conditional_parent};
-use super::error::AggregateError;
-use super::hints::{FORGE, Hints};
+//! Research build: a step of the second program verifies its conditional parent (mark 18) as a recursion child of the
+//! third program (`conditional.rs`, `cross.rs`). The vectors hold no conditional carry owing nothing that a step of
+//! theirs extends (the ladder that discharges one is not built), so the refusals are shown here over A's carry K_1 (a
+//! proof of the second program, mark 3), each from a constraint of the program with forged hints; the cost of a step
+//! over a child of the third program is measured in tests/sofi_carry.rs.
+#![cfg(not(feature = "econ-unify"))]
+use super::cross::{bytes_without_cross, with_forged_child_x, with_forged_xseed, with_moved_cross_point, with_x_off};
+use super::hints::Hints;
+use super::tests::{REPEATED_VECTOR, e_faucet, e_forged, e_made, e_step};
 use super::*;
 use isa::Prover;
 use lean_vm_core::StableProver;
 use primitives::field::F128;
 
-const ECONOMIC_VECTOR: &[u8] =
-    include_bytes!("../../../../../dsm_client/deterministic_state_machine/dsm/tests/vectors/economic_debit_step.bin");
-
 #[test]
-fn a_step_names_a_conditional_parent_by_its_digest_under_the_third_program() {
+fn a_step_verifies_its_conditional_parent_as_a_child_of_the_third_program() {
+    use vault_step::econ_program::{Side, vector_debit, vector_faucet};
     StableProver::init();
-    let fields = vault_step::econ::vector_fields(ECONOMIC_VECTOR).expect("the vector");
-    let [a, _] = vault_step::econ::vector_steps(&fields).expect("two steps");
-    let debit = vault_step::econ::debit_step(&a).expect("Core's step at 2");
-    let c = &debit.claim;
-    let step = EconomicStep { step: EconomicStepKind::Debit(debit.clone()), position_prev: a.position_prev, root_prev: a.root_prev };
-    assert_eq!(a.position_prev, 1);
-    // A proof whose deferred points stand in for a proof of the third program's (both programs are 2^19 long).
-    let steps = vault_step::fixture::chain(11, 2);
-    let vs = VaultStep { witness: steps[0].witness.clone(), r_prev: steps[0].r_prev };
-    let (_, stand, _) = aggregate_economic::<StableProver>(&[], vec![], vec![], None, OutputClaims::All, 1, std::slice::from_ref(&vs), None)
-        .expect("a vault step");
-    let parent = EconomicStatement {
-        kind: EconomicKind::SofiCarry,
-        position: 1,
-        network: c.storage_set_id,
-        genesis: c.genesis,
-        device: c.device,
-        root_prev: [0x08; 32],
-        root: a.root_prev,
-        claim_prev: [0x12; 32],
-        operation: [0x16; 32],
-        anchors: [0x20; 32],
-        manifest: [0x22; 32],
-        authority: [0x24; 32],
-        claim: [0x30; 32],
-        history: [0x34; 32],
-        ..EconomicStatement::default()
-    };
-    let named = EconomicClaims { claims: AggregateClaims::default(), economic: Some(parent) };
-    let node = || {
-        with_conditional_parent((named.clone(), stand.clone()), || {
-            aggregate_economic::<StableProver>(&[], vec![], vec![], None, OutputClaims::All, 1, &[], Some(&step))
-                .map(|(claims, proof, _)| (claims, proof))
-        })
-    };
-    let t = std::time::Instant::now();
-    let (claims, proof) = node().expect("a step extending a conditional carry");
-    eprintln!("S2 the step over a conditional parent: {} ms", t.elapsed().as_millis());
+    let f = vault_step::econ::vector_fields(REPEATED_VECTOR).expect("the repeated vector");
+    let (first, release) = vector_faucet(&f, Side::A).expect("A's faucet claim");
+    let a1 = e_faucet(&first, release);
+    let ai = vector_debit(&f, Side::A, 2).expect("A's debit inputs");
+    let d = vault_step::econ::debit_step(&ai).expect("A's debit");
+    let es = EconomicStep { step: EconomicStepKind::Debit(d), position_prev: ai.position_prev, root_prev: ai.root_prev };
+    let kids = std::slice::from_ref(&a1);
+    let (claims, proof) = e_made("A's debit step over K_1", e_step(kids, &es));
+    // Both claims recomputed at the root: the proof's own program's and the other's.
     assert!(proof.verify_economic(&claims), "the step verifies");
-    let s = claims.economic.expect("the step");
-    assert_eq!(s.parent, stand.commitment_of(GuestVersion::V3, &named.claims, Some(&parent)), "the parent's digest under the third program");
-    assert_ne!(s.parent, stand.commitment_of(GuestVersion::V2, &named.claims, Some(&parent)), "not under the second's");
-    assert_eq!((s.kind, s.position, s.claim_prev, s.anchors, s.history), (EconomicKind::Step, 2, parent.claim, parent.authority, parent.history));
-    assert!(!names_conditional_parent(&claims, &(named.clone(), stand.clone())), "acceptance: no proof of the third program");
-
-    // Still owing, another mark, another root or position, another register: refused by the program.
+    assert!(!proof.verify_sofi(&claims), "the third program's verifier refuses a proof of the second");
+    assert!(!with_moved_cross_point(&proof).verify_economic(&claims), "another claim on the third program's bytecode");
+    assert!(AggregateProof::from_bytes_of(GuestVersion::V2, &bytes_without_cross(&proof)).is_none(), "no claim on it");
+    let read_as_conditional = |hints: &mut Hints| {
+        *hints.entry_mut("ec_cond", 0) = vec![F128::ONE];
+        hints.push("ec_cextends", vec![F128::ONE]);
+    };
     let mut refused = vec![];
-    for (what, cell, value) in [
-        ("a parent still owing", 32, F128::from(1u128)),
-        ("a parent of mark 3 named as conditional", 0, F128::from(3u128)),
-        ("a parent at another root", 10, F128::from(5u128)),
-        ("a parent at another position", 1, F128::from(7u128)),
-        ("a parent of another register", 4, F128::from(9u128)),
-    ] {
-        FORGE.with(|forge| {
-            *forge.borrow_mut() = Some(Box::new(move |hints: &mut Hints| {
-                hints.entry_mut("ec_cparent", 0)[cell] = value;
-            }))
-        });
-        assert_eq!(node().err(), Some(AggregateError::ProvingFailed), "{what}");
-        refused.push(what);
-    }
-    // Told there is no conditional parent: the step has no carry child and is refused.
-    FORGE.with(|forge| {
-        *forge.borrow_mut() = Some(Box::new(|hints: &mut Hints| {
-            *hints.entry_mut("ec_cond", 0) = vec![F128::from(0u128)];
-            hints.push("ec_extends", vec![F128::from(1u128)]);
-        }))
-    });
-    assert!(node().is_err(), "a conditional parent read as a carry child");
-    refused.push("a conditional parent read as a carry child");
+    let what = "K_1, a proof of this program, read as the step's conditional parent";
+    e_forged(what, read_as_conditional, || e_step(kids, &es));
+    refused.push(what);
+    let what = "K_1 hinted as a proof of the third program and read as the conditional parent";
+    with_forged_child_x(0, true, || e_forged(what, read_as_conditional, || e_step(kids, &es)));
+    refused.push(what);
+    let what = "K_1 hinted as a proof of the third program";
+    with_forged_child_x(0, true, || super::tests::e_refused(what, e_step(kids, &es)));
+    refused.push(what);
+    let what = "the third program's seed hinted as the first program's";
+    with_forged_xseed(GuestVersion::V1, || super::tests::e_refused(what, e_step(kids, &es)));
+    refused.push(what);
+    // With no child of the other program the other batch is off, and turning it off changes nothing.
+    let (c2, p2) = with_x_off(|| e_made("the step with the other batch forced off", e_step(kids, &es)));
+    assert!(p2.verify_economic(&c2));
     assert_eq!(
         refused,
         [
-            "a parent still owing",
-            "a parent of mark 3 named as conditional",
-            "a parent at another root",
-            "a parent at another position",
-            "a parent of another register",
-            "a conditional parent read as a carry child",
+            "K_1, a proof of this program, read as the step's conditional parent",
+            "K_1 hinted as a proof of the third program and read as the conditional parent",
+            "K_1 hinted as a proof of the third program",
+            "the third program's seed hinted as the first program's",
         ]
     );
-    // Owing something, it is not offered at all: the step has no parent and is refused.
-    let owing = EconomicClaims { economic: Some(EconomicStatement { owed: [1; 32], ..parent }), ..named.clone() };
-    let r = with_conditional_parent((owing, stand.clone()), || {
-        aggregate_economic::<StableProver>(&[], vec![], vec![], None, OutputClaims::All, 1, &[], Some(&step))
-    });
-    assert_eq!(r.err(), Some(AggregateError::ProvingFailed), "a conditional parent owing facts");
 }

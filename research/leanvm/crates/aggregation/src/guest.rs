@@ -20,12 +20,135 @@ pub(super) fn guest_source(version: GuestVersion) -> &'static str {
     static SECOND: OnceLock<String> = OnceLock::new();
     static THIRD: OnceLock<String> = OnceLock::new();
     let first = FIRST.get_or_init(first_source);
+    #[cfg(feature = "econ-unify")]
+    {
+        static UNIFIED: OnceLock<String> = OnceLock::new();
+        let _ = (&SECOND, &THIRD);
+        return match version {
+            GuestVersion::V1 => first,
+            GuestVersion::V2 | GuestVersion::V3 => UNIFIED.get_or_init(|| unified_source(&second_source(first))),
+        };
+    }
+    // Each economic program its own, each verifying a child of the other in the recursion (`cross.rs`).
+    #[cfg(not(feature = "econ-unify"))]
     match version {
         GuestVersion::V1 => first,
-        GuestVersion::V2 => SECOND.get_or_init(|| second_source(first)),
-        GuestVersion::V3 => THIRD.get_or_init(|| third_source(guest_source(GuestVersion::V2))),
+        GuestVersion::V2 => SECOND.get_or_init(|| super::cross::node_patches(cross_second(&second_source(first)))),
+        GuestVersion::V3 => THIRD.get_or_init(|| {
+            super::cross::third_patches(super::cross::node_patches(third_source(&second_source(first))))
+        }),
     }
 }
+
+/// Measurement only (feature `econ-unify`): one economic program with both slots, the second program's economic slot
+/// and the third's SoFi slot, dispatched by `u_sofi` (the mark a node states says which slot made it). One bytecode, one
+/// Fiat-Shamir IV: a step whose parent is a conditional carry (mark 18) verifies it as a recursion child of this
+/// bytecode, as it verifies a carry (mark 3), and the conditional carry may verify its trader's parent carry (mark 3 or
+/// 18) as a child the same way (`ca_pchild`). Both are the same fs_seed and the same deferred bytecode claim as every
+/// other child. Not shipped: `GuestVersion::V2` and `V3` both name this program while the feature is on.
+#[cfg(feature = "econ-unify")]
+fn unified_source(second: &str) -> String {
+    let mut consts = String::new();
+    let mut defs = String::new();
+    for (c, d) in sofi_parts() {
+        consts += &format!("{c}\n");
+        defs += &format!("{d}\n");
+    }
+    // The conditional carry's trader parent as a recursion child (prototype).
+    assert_eq!(defs.matches(CA_AU_AT).count(), 1, "the carry's authority hash");
+    let defs = defs.replacen(CA_AU_AT, &format!("{CA_AU_AT}{CA_PARENT_CHILD}"), 1);
+    assert_eq!(second.matches(EC_COND_DEF).count(), 1, "the second program's conditional parent");
+    let second = second.replacen(EC_COND_DEF, "", 1);
+    assert_eq!(second.matches(EC_COND_ARM).count(), 1, "the step's conditional parent arm");
+    let second = second.replacen(EC_COND_ARM, EC_COND_CHILD, 1);
+    let econ = ECON_SLOT.replacen(EC_COND_ARM, EC_COND_CHILD, 1);
+    assert_eq!(second.matches(econ.as_str()).count(), 1, "the economic slot");
+    let indent = |text: &str| -> String {
+        text.lines().map(|l| if l.is_empty() { "\n".to_string() } else { format!("    {l}\n") }).collect()
+    };
+    let head = "    # ---- the economic slot ----\n    own_econ = own_vault * GEN ** EC_OFF\n";
+    let econ_body = econ.strip_prefix(head).expect("the economic slot's head");
+    let sofi = sofi_slot();
+    let sofi_head = "    # ---- the SoFi slot ----\n    own_econ = own_vault * GEN ** EC_OFF\n";
+    let sofi_body = sofi.strip_prefix(sofi_head).expect("the SoFi slot's head");
+    let slot = format!(
+        "    # ---- the unified economic slot (econ-unify) ----\n    own_econ = own_vault * GEN ** EC_OFF\n    u_sofi = hint_witness(\"u_sofi\")\n    assert u_sofi * u_sofi == u_sofi\n    if u_sofi == 1:\n{}    else:\n{}",
+        indent(sofi_body),
+        indent(econ_body)
+    );
+    let mut source = second.replacen(econ.as_str(), &slot, 1);
+    for (at, with) in [
+        (SOFI_CONSTS_AT.to_string(), format!("{SOFI_CONSTS_AT}{consts}\n")),
+        ("\ndef main():".to_string(), format!("\n{defs}\n\ndef main():")),
+    ] {
+        assert_eq!(source.matches(&at).count(), 1, "the unified program's patch point: {at:?}");
+        source = source.replacen(&at, &with, 1);
+    }
+    source
+}
+
+/// The second program with its conditional parent a verified child of the third.
+#[cfg(not(feature = "econ-unify"))]
+fn cross_second(second: &str) -> String {
+    assert_eq!(second.matches(EC_COND_DEF).count(), 1, "the second program's conditional parent");
+    let second = second.replacen(EC_COND_DEF, "", 1);
+    assert_eq!(second.matches(super::cross::EC_COND_ARM).count(), 1, "the step's conditional parent arm");
+    second.replacen(super::cross::EC_COND_ARM, super::cross::EC_COND_CHILD, 1)
+}
+
+/// Where the carry's trader parent child goes: after the authority fact is hashed.
+#[cfg(feature = "econ-unify")]
+const CA_AU_AT: &str = "    au0, au1 = ss_hash(kb, fa, GEN ** (16 * 28))\n";
+
+/// The carry's trader parent as a recursion child (prototype): a carry (mark 3) or a conditional carry (mark 18) of
+/// this register and network, at the claim's parent position p, whose root is the void root (cell 8), whose history
+/// is the one the setups were read under (cell 20), whose authority fact is the one opened here (cell 24), owing
+/// nothing.
+#[cfg(feature = "econ-unify")]
+const CA_PARENT_CHILD: &str = "    pq_on = hint_witness(\"ca_pchild\")
+    assert pq_on * pq_on == pq_on
+    if pq_on == 1:
+        xq = hint_witness(\"ca_parent\")
+        assert log(xq) < log(ncg)
+        pq = cv * xq ** VS_ALL * GEN ** EC_OFF
+        assert (pq[GEN ** 0] + 3) * (pq[GEN ** 0] + 18) == 0
+        assert pq[GEN ** 1] == cp[GEN ** 28]
+        assert pq[GEN ** 2] == fs[GEN ** 3]
+        assert pq[GEN ** 3] == fs[GEN ** 4]
+        for i in unroll(0, 4):
+            assert pq[GEN ** (4 + i)] == cp[GEN ** (4 + i)]
+        assert pq[GEN ** 10] == cp[GEN ** 12]
+        assert pq[GEN ** 11] == cp[GEN ** 13]
+        assert pq[GEN ** 34] == fs[GEN ** 14]
+        assert pq[GEN ** 35] == fs[GEN ** 15]
+        assert pq[GEN ** 24] == au0
+        assert pq[GEN ** 25] == au1
+        assert pq[GEN ** 32] == 0
+        assert pq[GEN ** 33] == 0
+";
+
+/// The step's conditional parent arm as the second program has it (named by digest, not verified).
+#[cfg(feature = "econ-unify")]
+const EC_COND_ARM: &str = "                if ec_cond == 1:
+                    ec_p, ec_c0, ec_c1 = ec_conditional_parent()
+                    ec_pp[0] = ec_p
+                    ec_pp[1] = ec_c0
+                    ec_pp[2] = ec_c1
+";
+
+/// The unified program's: the conditional parent is a child of this bytecode (mark 18), verified as a carry child is.
+#[cfg(feature = "econ-unify")]
+const EC_COND_CHILD: &str = "                if ec_cond == 1:
+                    ec_xq = hint_witness(\"ec_cextends\")
+                    assert n_children_g != 1
+                    assert log(ec_xq) < log(n_children_g)
+                    ec_cq = child_vaults * ec_xq ** VS_ALL * GEN ** EC_OFF
+                    assert ec_cq[GEN ** 0] == 18
+                    ec_pp[0] = ec_cq
+                    ec_qi = ec_xq * ec_xq
+                    ec_pp[1] = child_pi[ec_qi]
+                    ec_pp[2] = child_pi[ec_qi * GEN]
+";
 
 /// Research build: the third program's source (SoFi conditional positions, design (b)): the second's, its node and
 /// statement as they are (a statement of the second's layout, the economic slot after the vault slots), with the
@@ -33,6 +156,7 @@ pub(super) fn guest_source(version: GuestVersion) -> &'static str {
 /// the SoFi slot ([`SOFI_SLOT`]). The second program's source is not touched, so the second program stays the program
 /// its proofs were made with; this one is compiled as the second is (`without_unreachable`), so of the second's
 /// economic functions only those the SoFi pieces call are in it.
+#[cfg_attr(feature = "econ-unify", allow(dead_code))]
 fn third_source(second: &str) -> String {
     let mut consts = String::new();
     let mut defs = String::new();
@@ -118,11 +242,14 @@ pub(super) fn sofi_placeholders() -> std::collections::BTreeMap<String, String> 
     map
 }
 
+#[cfg_attr(feature = "econ-unify", allow(dead_code))]
 const VAULT_STEPS: &str = "    # ---- research build: the vault steps ----\n";
+#[cfg_attr(feature = "econ-unify", allow(dead_code))]
 const STATEMENT: &str = "    own_0, own_1 = statement_digest(";
 const SOFI_CONSTS_AT: &str = "DA_REGION = DA_SUM + DA_CELLS + 1            # cells of one blob's tree and running sum\n";
 
 /// The third program proves no vault step: every vault slot of its statements is zeros.
+#[cfg_attr(feature = "econ-unify", allow(dead_code))]
 const NO_VAULT_STEP: &str = "    # ---- no vault step in this program (third_source): every vault slot zeros ----
     vs_on = StackBuf(VS_SLOTS)
     hint_witness(vs_on, \"vs_on\")
@@ -870,6 +997,11 @@ pub fn guest_of(version: GuestVersion) -> &'static Program {
         GuestVersion::V2 => &SECOND,
         GuestVersion::V3 => &THIRD,
     };
+    #[cfg(feature = "econ-unify")]
+    if version == GuestVersion::V3 {
+        let _ = &THIRD;
+        return guest_of(GuestVersion::V2);
+    }
     guest.get_or_init(|| {
         // A guess at the guest's own size: right, it compiles once; wrong, one more round.
         let mut guess = 20;
