@@ -1,0 +1,146 @@
+//! Research build: the successor evidence of SoFi setups, market vault creations and escrow vault creations in the
+//! successor segment program (`guests/succ_seg.py`), run by the interpreter on the steps DSM Core made and judged
+//! (`research/reserve_vectors/vectors/sofi_range.bin`, its `setup`, `vault` and `escrow` rows).
+//!
+//! The reference (`successor_stream`) reads every accepted row's evidence and states `facts::sofi_successor`: the
+//! digest of the operation's head; the program reads it where the planner cuts it and states the same fact. The
+//! program's read checks what only the evidence holds (the head's lengths, the funding policies' count and each
+//! funding policy, escrow terms' structure and address); what the head's values must satisfy the step's own proof
+//! checks as it lays the head out again from them (`econ_sofi`), so a row refused there is read here and its fact
+//! is one no step proves. Rows refused by what the read checks fail in the program too.
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
+use lean_vm_core::cpu::execute;
+use primitives::field::F128;
+use vault_step::econ;
+use vault_step::reference::D32;
+use vault_step::spx::PK_BYTES;
+use vault_step::successor_seg_program::{
+    BUDGET, Plan, Signer, Streams, hashed, planned_cuts, program_with, segment_hints, statement,
+};
+use vault_step::successor_stream::{self as stream, SLOTS};
+
+const SOFI: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_range.bin");
+
+const MAIN: &str = r#"
+def main():
+    w = HeapBuf(8)
+    o = HeapBuf(8)
+    hint_witness(w[0:8], "t_io")
+    ss_statement(o)
+    for i in unroll(0, 8):
+        assert o[GEN ** i] == w[GEN ** i]
+    return
+"#;
+
+fn program() -> &'static isa::Program {
+    static P: OnceLock<isa::Program> = OnceLock::new();
+    P.get_or_init(|| {
+        // A parse error names a line of the composed source: show it.
+        let (source, map) = vault_step::successor_seg_program::source_with(MAIN, SLOTS);
+        // `SOFI_DUMP=path`: the composed source, to read an execution fault's line against.
+        if let Ok(path) = std::env::var("SOFI_DUMP") {
+            std::fs::write(path, &source).expect("write SOFI_DUMP");
+        }
+        if let Err(e) = zkdsl_compiler::parse_with_replacements(&source, &map) {
+            let text = format!("{e:?}");
+            let line = text.split("line ").nth(1).and_then(|t| t.split(':').next()).and_then(|n| n.parse::<usize>().ok());
+            if let Some(n) = line {
+                for (i, l) in source.lines().enumerate().skip(n.saturating_sub(6)).take(10) {
+                    eprintln!("{:6} {l}", i + 1);
+                }
+            }
+            panic!("the successor segment program does not parse: {text}");
+        }
+        program_with(MAIN, SLOTS)
+    })
+}
+
+type Fields = BTreeMap<&'static str, &'static [u8]>;
+
+struct Row {
+    name: String,
+    verdict: String,
+    evidence: &'static [u8],
+    genesis: D32,
+    device: D32,
+    key: [u8; PK_BYTES],
+}
+
+fn rows(f: &Fields) -> Vec<Row> {
+    std::str::from_utf8(f["rows"])
+        .expect("row names")
+        .split(',')
+        .filter(|r| matches!(f[format!("{r}_kind").as_str()], b"setup" | b"vault" | b"escrow"))
+        .map(|r| {
+            let field = |n: &str| *f.get(format!("{r}_{n}").as_str()).unwrap_or_else(|| panic!("no {r}_{n}"));
+            Row {
+                name: r.to_string(),
+                verdict: String::from_utf8(field("verdict").to_vec()).expect("text"),
+                evidence: field("successor"),
+                genesis: field("genesis").try_into().expect("32 bytes"),
+                device: field("device").try_into().expect("32 bytes"),
+                key: field("ak").try_into().expect("a key"),
+            }
+        })
+        .collect()
+}
+
+fn run(e: &[u8], plan: &Plan, k: usize, signer: &Signer, from: &D32, to: &D32) -> Result<usize, String> {
+    let (first, last) = (k == 0, k + 1 == plan.segments.len());
+    let mut w = Streams::default();
+    segment_hints(e, &plan.segments[k], first, last, signer, &mut w);
+    let mut entries = w.into_entries();
+    entries.insert("t_io".to_string(), vec![statement(first, last, from, to).to_vec()]);
+    let witness: Vec<(String, Vec<Vec<F128>>)> = entries.into_iter().collect();
+    let r = execute(program(), &witness, [F128::new(0, 0); 2]).map_err(|e| format!("{e:?}"))?;
+    if !r.unconstrained_reads.is_empty() {
+        return Err(format!("{} cells read before anything wrote them", r.unconstrained_reads.len()));
+    }
+    Ok(r.cycles)
+}
+
+fn run_plan(e: &[u8], plan: &Plan, signer: &Signer) -> Result<Vec<usize>, String> {
+    (0..plan.segments.len())
+        .map(|k| {
+            let (from, to) = plan.digests(e, k, signer);
+            run(e, plan, k, signer, &from, &to).map_err(|why| format!("segment {k}: {}", &why[..why.len().min(300)]))
+        })
+        .collect()
+}
+
+/// Every accepted SoFi row's evidence: the program states the reference's fact; the two rows the read itself
+/// refuses (the funding policies' count, a funded token that is not transferable) fail in the program.
+#[test]
+fn every_accepted_sofi_successor_evidence_states_the_reference_fact() {
+    let f = econ::vector_fields(SOFI).expect("the SoFi vector");
+    let mut read = Vec::new();
+    for r in rows(&f) {
+        let cuts = planned_cuts(r.evidence, &BUDGET);
+        let plan = Plan::new(r.evidence, &cuts);
+        if r.verdict == "accepted" {
+            let summary = stream::read(r.evidence).unwrap_or_else(|e| panic!("{}: the reference refuses: {}", r.name, e.0));
+            let signed = stream::signed(&summary, &r.genesis, &r.device);
+            let signer = Signer { key: &r.key, signed: &signed, credit: false };
+            let fact = stream::sofi_successor_fact(r.evidence, &r.genesis, &r.device, &r.key)
+                .unwrap_or_else(|| panic!("{}: the reference's fact", r.name));
+            let n = plan.segments.len();
+            assert_eq!(plan.digests(r.evidence, n - 1, &signer).1, fact, "{}: the fact the plan states", r.name);
+            let cycles = run_plan(r.evidence, &plan, &signer).unwrap_or_else(|e| panic!("{}: {e}", r.name));
+            eprintln!(
+                "SOFI-SUCC {}: {} bytes, cuts {cuts:?}, hashed {:?}, cycles {cycles:?}",
+                r.name,
+                r.evidence.len(),
+                hashed(r.evidence, &plan)
+            );
+            read.push(r.name);
+        } else if matches!(r.name.as_str(), "r_vault_funding" | "r_vault_nontransferable") {
+            let signed = [0u8; 32];
+            let signer = Signer { key: &r.key, signed: &signed, credit: false };
+            let why = run_plan(r.evidence, &plan, &signer).expect_err("the program reads what its read refuses");
+            eprintln!("SOFI-SUCC {} refused by the read: {}", r.name, &why[..why.len().min(160)]);
+        }
+    }
+    assert_eq!(read, ["a3", "a4", "a5", "a6", "b2", "b3", "x_setup_sig", "x_vault_sig"]);
+}

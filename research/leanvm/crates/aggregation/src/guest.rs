@@ -39,18 +39,21 @@ fn second_source(first: &str) -> String {
     // Research build: the creation step program (guests/econ_create.py), after the merge's functions, whose stream
     // functions it reads.
     let (create_consts, create_defs) = vault_step::econ_create_program::parts();
+    // Research build: the SoFi step program (guests/econ_sofi.py), after the creation program, whose functions it
+    // calls.
+    let (sofi_consts, sofi_defs) = vault_step::econ_sofi_program::parts();
     let patches = [
         (
             "VS_ALL = VS_SLOTS * VS_CELLS\n".to_string(),
             format!("EC_CELLS = {ECON_CELLS}\nEC_OFF = VS_SLOTS * VS_CELLS\nVS_ALL = EC_OFF + EC_CELLS\n{econ_consts}"),
         ),
         // The merge's constants after the vault program's, whose `TWO_32` they use.
-        ("TWO_32 = 4294967296\n".to_string(), format!("TWO_32 = 4294967296\n{merge_consts}\n{create_consts}")),
+        ("TWO_32 = 4294967296\n".to_string(), format!("TWO_32 = 4294967296\n{merge_consts}\n{create_consts}\n{sofi_consts}")),
         // Main's first cells hold the window tables (TAB), which the economic slot fills where a node reads them.
         (
             "\ndef main():".to_string(),
             format!(
-                "{econ_defs}\n{merge_defs}\n{create_defs}\n\ndef main():\n    tabs = StackBuf(TAB_CELLS)\n    assert addr(tabs) == TAB"
+                "{econ_defs}\n{merge_defs}\n{create_defs}\n{sofi_defs}\n\ndef main():\n    tabs = StackBuf(TAB_CELLS)\n    assert addr(tabs) == TAB"
             ),
         ),
         (
@@ -248,12 +251,20 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
             # tables, filled here (no other flag that fills them is set with ec_on); else a step of es_step's kinds.
             ec_cr = hint_witness("ec_create")
             assert ec_cr * ec_cr == ec_cr
-            if ec_cr == 1:
+            # Research build: a SoFi setup or vault creation (es_sofi), which reads them too.
+            ec_sf = hint_witness("ec_sofi")
+            assert ec_sf * ec_sf == ec_sf
+            assert ec_cr * ec_sf == 0
+            if ec_cr + ec_sf == 1:
                 sx_tab_fill0(tabs)
                 sx_tab_fill123(tabs)
+            if ec_cr == 1:
                 es_create(ec_out)
             else:
-                es_step(ec_out)
+                if ec_sf == 1:
+                    es_sofi(ec_out)
+                else:
+                    es_step(ec_out)
             own_econ[GEN ** 0] = 2
             own_econ[GEN ** 1] = ec_out[GEN ** 9]
             own_econ[GEN ** 2] = ec_out[GEN ** 20]

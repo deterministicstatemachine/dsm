@@ -41,7 +41,8 @@
 use crate::bundle_stream::{CHUNK_END, CHUNK_START, IV, PARENT, ROOT, compress, cv_bytes};
 use crate::econ::{
     AUTHORITY_MODE_ONLINE_CHECKED, AUTHORITY_POLICY_TAG_V1, AUTHORITY_TAIL_BYTES, OP_BURN, OP_CREATE_TOKEN, OP_FAUCET_CLAIM, OP_TRANSFER,
-    Refused, TAG_CHAIN_TIP, TAG_OPERATION_DIGEST, TAG_POLICY, TAG_SUCCESSOR_EVIDENCE, TOKEN_CREATION_FEE,
+    Refused, TAG_CHAIN_TIP, TAG_OPERATION_DIGEST, TAG_POLICY, TAG_SUCCESSOR_EVIDENCE, TOKEN_CREATION_FEE, OP_SOFI_SETUP,
+    OP_SOFI_VAULT_CREATE, SofiSemantic, is_sofi,
 };
 use crate::reference::D32;
 use primitives::field::F128;
@@ -450,6 +451,8 @@ pub const SIG_BYTES: u64 = crate::spx::SIG_BYTES as u64;
 
 const DECODE: &str = "the successor evidence does not decode";
 const SHORT: &str = "the operation does not decode: short input";
+/// Research build: `EscrowKind::decode`'s refusal.
+const TERMS: &str = "the escrow vault creation's terms is not canonical";
 const OVER: &str = "successor evidence longer than a storage object (the store's cap, not the predicate's)";
 
 /// A varint at `p` before `end`, in the one form prost writes (minimal), of at most ten bytes as prost reads one.
@@ -519,6 +522,15 @@ pub enum At {
     SymbolLen,
     /// A creation's decimals and its metadata flag, and with the flag set the metadata's length.
     DecMeta,
+    /// Research build: a SoFi operation's head, one step: a setup's body; a market vault creation's preimage,
+    /// record, market policy, funded commits and its funding policies' count; an escrow vault creation's preimage,
+    /// record, and its terms' length, class, token and external commitment.
+    SofiHead,
+    /// Research build: signed escrow terms' branch count; one branch; the rest of computed escrow terms. The terms'
+    /// last step also reads the funding policies' count.
+    SofiBranches,
+    SofiBranch,
+    SofiComputed,
 }
 
 /// A run of bytes nothing reads but the digests: which digests take it.
@@ -602,6 +614,20 @@ pub struct Got {
     pub generation: u64,
     /// Where the device's signature begins.
     pub signature_at: u64,
+    /// Research build: a SoFi operation's semantic, once its head is read; the funded commits whose policies are
+    /// still to come after the one being read (`policy_commit`), in order.
+    pub sofi: Option<SofiSemantic>,
+    pub sofi_head: D32,
+    /// The head's span in the evidence.
+    pub sofi_span: (usize, usize),
+    pub sofi_next: Vec<D32>,
+    /// Research build: an escrow vault creation's terms while they are read: where they end, the object all three
+    /// of the genesis state's slots name (which they must be), the branches still to read, and the last branch's
+    /// label (`EscrowTerms::decode`'s ascending order).
+    pub terms_end: u64,
+    pub terms_slot: D32,
+    pub branches_left: u32,
+    pub last_label: Vec<u8>,
 }
 
 /// The read's state between two steps.
@@ -659,6 +685,9 @@ pub enum Op {
     /// A part of a creation that is not a run: its fee and its name's length, its symbol's length, its decimals and
     /// metadata flag (and the metadata's length).
     CreatePart,
+    /// Research build: a SoFi operation's head, and its escrow terms' parts.
+    SofiHead,
+    SofiTerms,
     /// A piece of the run the position is inside; `end` when it finishes the run.
     Run {
         kind: Run,
@@ -727,6 +756,16 @@ pub enum Operation {
         policy_commit: D32,
         supply: u64,
     },
+    /// Research build: a SoFi setup, market vault creation or escrow vault creation: what the read states of it for
+    /// the step (`econ::SofiSemantic`). Its funding policies hash to the funded commits, parse and are transferable
+    /// (`funded_tokens_permitted`); its own signature is read as operation bytes and not verified (a peer's check
+    /// does not verify it).
+    Sofi {
+        semantic: SofiSemantic,
+        head: D32,
+        /// Where the head lies in the evidence: its first byte and the byte after it.
+        span: (usize, usize),
+    },
 }
 
 fn le32(n: u64) -> [u8; 4] {
@@ -772,6 +811,7 @@ impl State {
                     OP_BURN => self.at = At::Amount,
                     OP_FAUCET_CLAIM => self.at = At::Reserve,
                     OP_CREATE_TOKEN => self.at = At::TokenIdLen,
+                    t if is_sofi(t) => self.at = At::SofiHead,
                     _ => {
                         return Err(Refused(
                             "an operation other than a transfer, a burn, a faucet claim or a creation has no reference here",
@@ -919,6 +959,120 @@ impl State {
                 self.begin(Run::OpSig, n)?;
                 Ok(Op::SigLen)
             }
+            At::SofiHead => {
+                // The head's bytes, from the operation's tag on, which the read states by their digest.
+                let head_at = self.p - 1;
+                let semantic = match self.got.kind {
+                    OP_SOFI_SETUP => {
+                        let s = crate::econ::sofi_setup_body(self.op_field(b)?)?;
+                        self.at = At::SigLen;
+                        s
+                    }
+                    OP_SOFI_VAULT_CREATE => {
+                        let (preimage, creation, market) = (self.op_field(b)?, self.op_field(b)?, self.op_field(b)?);
+                        let fa = self.op_fixed::<32>(b, "the operation does not decode: a funded commit is 32 bytes")?;
+                        let fb = self.op_fixed::<32>(b, "the operation does not decode: a funded commit is 32 bytes")?;
+                        let (s, policied) = crate::econ::sofi_vault_head(preimage, creation, market, &fa, &fb)?;
+                        self.funding(b, policied)?;
+                        s
+                    }
+                    _ => {
+                        let (preimage, creation) = (self.op_field(b)?, self.op_field(b)?);
+                        let state = crate::econ::vault_preimage(preimage)?;
+                        let (vault_id, root, amount_a, amount_b) = crate::econ::vault_creation(creation)?;
+                        let n = self.op_len(b)?;
+                        self.got.terms_end = self.p + n;
+                        self.policy = Hash::tagged(crate::econ::NS_ESCROW_TERMS);
+                        let head = self.terms_bytes(b, 68)?;
+                        let class = u16::from_be_bytes([head[0], head[1]]);
+                        let schema = u16::from_be_bytes([head[2], head[3]]);
+                        let token: D32 = head[4..36].try_into().expect("32 bytes");
+                        let terms_kind = match (class, schema) {
+                            (crate::econ::CLASS_ESCROW_TERMS, 1) => {
+                                self.at = At::SofiBranches;
+                                1
+                            }
+                            (crate::econ::CLASS_COMPUTED_ESCROW_TERMS, 2) => {
+                                self.at = At::SofiComputed;
+                                2
+                            }
+                            _ => return Err(Refused(TERMS)),
+                        };
+                        // All three slots name one object, the terms (checked against them where they end).
+                        require(
+                            state.fee_policy == state.market_policy && state.release_policy == state.market_policy,
+                            "the carried terms are not the object all three of the genesis state's slots name",
+                        )?;
+                        self.got.terms_slot = state.market_policy;
+                        SofiSemantic {
+                            kind: crate::econ::SofiKind::Escrow,
+                            owner_genesis: state.owner_genesis,
+                            owner_device: state.owner_device,
+                            position: state.create_position,
+                            vault_id,
+                            root,
+                            state,
+                            amount_a,
+                            amount_b,
+                            token_a: token,
+                            token_b: [0; 32],
+                            terms_kind,
+                        }
+                    }
+                };
+                self.got.sofi = Some(semantic);
+                self.got.sofi_head = crate::reference::h(crate::econ::TAG_SOFI_HEAD, &[&b[head_at as usize..self.p as usize]]);
+                self.got.sofi_span = (head_at as usize, self.p as usize);
+                Ok(Op::SofiHead)
+            }
+            At::SofiBranches => {
+                let n = self.terms_bytes(b, 4)?;
+                let n = u32::from_be_bytes([n[0], n[1], n[2], n[3]]);
+                require((1..=crate::econ::ESCROW_MAX_BRANCHES).contains(&n), TERMS)?;
+                self.got.branches_left = n;
+                self.got.last_label = Vec::new();
+                self.at = At::SofiBranch;
+                Ok(Op::SofiTerms)
+            }
+            At::SofiBranch => {
+                let l = self.terms_u32(b)?;
+                require((1..=crate::econ::ESCROW_MAX_OUTCOME_BYTES).contains(&l), TERMS)?;
+                let label = self.terms_bytes(b, u64::from(l))?.to_vec();
+                // Labels strictly ascending (byte order, a prefix first).
+                require(self.got.last_label.is_empty() || self.got.last_label < label, TERMS)?;
+                self.got.last_label = label;
+                let signers = self.terms_u32(b)?;
+                require((1..=crate::econ::ESCROW_MAX_SIGNERS).contains(&signers), TERMS)?;
+                let mut last: Option<Vec<u8>> = None;
+                for _ in 0..signers {
+                    let k = self.terms_bytes(b, 70)?.to_vec();
+                    require(k[..6] == [0, 2, 0, 0, 0, 64], TERMS)?;
+                    require(last.as_ref().is_none_or(|l| *l < k), TERMS)?;
+                    last = Some(k);
+                }
+                self.terms_bytes(b, 64)?;
+                self.got.branches_left -= 1;
+                if self.got.branches_left == 0 {
+                    self.terms_done(b)?;
+                }
+                Ok(Op::SofiTerms)
+            }
+            At::SofiComputed => {
+                let t = self.terms_bytes(b, 64)?;
+                let _ = t;
+                let a = self.terms_bytes(b, 70)?.to_vec();
+                let k = self.terms_bytes(b, 70)?.to_vec();
+                require(a[..6] == [0, 2, 0, 0, 0, 64] && k[..6] == [0, 2, 0, 0, 0, 64] && a != k, TERMS)?;
+                self.terms_bytes(b, 64)?;
+                require(self.terms_u32(b)? == 3, TERMS)?;
+                for label in crate::econ::COMPUTED_LABELS {
+                    require(self.terms_u32(b)? == label.len() as u32, TERMS)?;
+                    require(self.terms_bytes(b, label.len() as u64)? == label, TERMS)?;
+                    self.terms_bytes(b, 64)?;
+                }
+                self.terms_done(b)?;
+                Ok(Op::SofiTerms)
+            }
             At::Fee => {
                 let f = self.op_bytes(b, 8)?;
                 self.od.absorb(f);
@@ -953,8 +1107,11 @@ impl State {
                 let op = if self.p == self.op_end {
                     Op::NoTail
                 } else {
-                    // A creation ends with its signature field.
-                    require(self.got.kind != OP_CREATE_TOKEN, "the operation does not decode: trailing bytes")?;
+                    // A creation and the SoFi operations end with their signature field.
+                    require(
+                        self.got.kind != OP_CREATE_TOKEN && !is_sofi(self.got.kind),
+                        "the operation does not decode: trailing bytes",
+                    )?;
                     // `AuthorityPolicy`: its tag, its mode, two 32-byte ids, each behind its length; then the end.
                     require(self.op_end - self.p >= 2, SHORT)?;
                     let head = self.op_bytes(b, 2)?;
@@ -1012,6 +1169,58 @@ impl State {
         let n = u64::from(u32::from_le_bytes([len[0], len[1], len[2], len[3]]));
         require(n <= self.op_end - self.p, SHORT)?;
         Ok(n)
+    }
+
+    /// Research build: `n` bytes of escrow terms at the position, into the digests that take them (the terms' own
+    /// address's inner digest among them).
+    fn terms_bytes<'a>(&mut self, b: &'a [u8], n: u64) -> Checked<&'a [u8]> {
+        require(n <= self.got.terms_end.saturating_sub(self.p), TERMS)?;
+        let bytes = self.op_bytes(b, n)?;
+        self.od.absorb(bytes);
+        self.policy.absorb(bytes);
+        Ok(bytes)
+    }
+
+    fn terms_u32(&mut self, b: &[u8]) -> Checked<u32> {
+        let x = self.terms_bytes(b, 4)?;
+        Ok(u32::from_be_bytes([x[0], x[1], x[2], x[3]]))
+    }
+
+    /// Research build: escrow terms read to their last byte: nothing left of them, their address the object the
+    /// genesis state's slots name; then the funding policies (the terms' token's, unless pre-rooted).
+    fn terms_done(&mut self, b: &[u8]) -> Checked<()> {
+        require(self.p == self.got.terms_end, TERMS)?;
+        let inner = self.policy.finalize();
+        let addr = crate::reference::h(crate::econ::TAG_STORAGE_OBJECT, &[crate::econ::NS_ESCROW_TERMS, &inner]);
+        require(addr == self.got.terms_slot, "the carried terms are not the object all three of the genesis state's slots name")?;
+        let token = self.got.sofi.as_ref().map(|s| s.token_a).unwrap_or_default();
+        self.funding(b, crate::econ::carried_policy_commits(&[token]))
+    }
+
+    /// Research build: a creation's funding policies' count, exactly the funded commits not pre-rooted
+    /// (`funded_tokens_permitted`); then the first one's policy, or the operation's signature field.
+    fn funding(&mut self, b: &[u8], policied: Vec<D32>) -> Checked<()> {
+        let count = self.op_bytes(b, 4)?;
+        self.od.absorb(count);
+        let n = u64::from(u32::from_le_bytes([count[0], count[1], count[2], count[3]]));
+        require(n == policied.len() as u64, "FundingPoliciesNotTheFundedTokens")?;
+        match policied.split_first() {
+            None => self.at = At::SigLen,
+            Some((first, rest)) => {
+                self.got.policy_commit = *first;
+                self.got.sofi_next = rest.to_vec();
+                self.at = At::PolicyLen;
+            }
+        }
+        Ok(())
+    }
+
+    /// A field of any length behind its length, into the operation digest.
+    fn op_field<'a>(&mut self, b: &'a [u8]) -> Checked<&'a [u8]> {
+        let n = self.op_len(b)?;
+        let bytes = self.op_bytes(b, n)?;
+        self.od.absorb(bytes);
+        Ok(bytes)
     }
 
     /// A field of exactly `N` bytes behind its length, into the operation digest.
@@ -1147,7 +1356,17 @@ impl State {
                 // The policy's end. `moved_token_policy`: the carried bytes are the token's; then the transfer
                 // arm's `transferable`, the burn arm's `burn_enabled`.
                 require(self.policy.finalize() == self.got.policy_commit, "TokenPolicyNotTheToken")?;
-                if self.got.kind == OP_BURN {
+                if is_sofi(self.got.kind) {
+                    // `funded_tokens_permitted`: the funded token's policy, transferable (`check_market_leg_permitted`);
+                    // then the next funded token's, or the operation's own signature field.
+                    require(self.parse.flags & 2 != 0, "FundedTokenNotPermitted")?;
+                    if self.got.sofi_next.is_empty() {
+                        self.at = At::SigLen;
+                    } else {
+                        self.got.policy_commit = self.got.sofi_next.remove(0);
+                        self.at = At::PolicyLen;
+                    }
+                } else if self.got.kind == OP_BURN {
                     require(self.parse.flags & 1 != 0, "TokenNotBurnable")?;
                     self.at = At::MsgLen;
                 } else {
@@ -1296,6 +1515,11 @@ impl State {
                 generation: g.generation,
             },
             OP_CREATE_TOKEN => Operation::CreateToken { policy_commit: g.policy_commit, supply: g.amount },
+            t if is_sofi(t) => Operation::Sofi {
+                semantic: g.sofi.ok_or(Refused("no operation read"))?,
+                head: g.sofi_head,
+                span: g.sofi_span,
+            },
             _ => return Err(Refused("no operation read")),
         };
         Ok(Summary {
@@ -1343,7 +1567,7 @@ pub fn read(evidence: &[u8]) -> Checked<Summary> {
             require(std::str::from_utf8(at(message_at, message_len)).is_ok(), "the operation does not decode: string")?;
             lets_a_burn_destroy(at(policy_at, policy_len))?;
         }
-        Operation::FaucetClaim { .. } | Operation::CreateToken { .. } => {}
+        Operation::FaucetClaim { .. } | Operation::CreateToken { .. } | Operation::Sofi { .. } => {}
     }
     Ok(summary)
 }
@@ -1468,6 +1692,17 @@ pub fn faucet_successor_fact(evidence: &[u8], genesis: &D32, device: &D32, key: 
                 key,
                 &digest,
             ))
+        }
+        _ => None,
+    }
+}
+
+/// Research build: `facts::sofi_successor` for evidence Core accepts as the register's SoFi setup or vault creation.
+pub fn sofi_successor_fact(evidence: &[u8], genesis: &D32, device: &D32, key: &[u8; PK_BYTES]) -> Option<D32> {
+    let (s, digest) = accepted(evidence, genesis, device, key)?;
+    match s.operation {
+        Operation::Sofi { head, .. } => {
+            Some(crate::facts::sofi_successor(&s.addr, &s.c_dsm_plus, &s.operation_digest, key, &digest, &head))
         }
         _ => None,
     }

@@ -195,13 +195,22 @@ const FIRST_PROGRAM_IV: &str = "7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa
 /// CreateToken (tag 20, the protocol's fee, its strings UTF-8) and, in its policy mode, the anchored policy alone
 /// (re-hashed to the token, parsed, releasing all its supply at creation, naming the creator, admitting its device,
 /// its supply), where no step, merge or segment took a creation: every earlier proof of the second program is
-/// unverifiable under it.
+/// unverifiable under it. Changed again by SoFi setups, market vault creations and escrow vault creations (Core's
+/// `semantic_write_set` SofiSetup, SofiVaultCreate and EscrowVaultCreate arms): the step takes a SoFi step (`es_sofi`,
+/// `guests/econ_sofi.py`: the operation's head laid out again from the values it checks, a creation's vault and
+/// genesis root derived, a market vault's policy at the address its state names with its pair ordered, the funded
+/// balances debited by exactly their amounts, the record inserted from absent, the mutations in key order, no credit
+/// source) and states the SoFi statement naming the head's digest; the merge owes for it the SoFi successor fact
+/// (`ef_sofi`); the successor segment reads the three operations (tags 34, 35 and 38: the head's lengths and digest,
+/// a market vault's funding policies, each transferable, an escrow's terms decoded strictly, at the address its three
+/// slots name, and its token's policy), where no step, merge or segment took one: every earlier proof of the second
+/// program is unverifiable under it.
 #[test]
 fn the_economic_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V2), SECOND_PROGRAM_IV);
 }
 
-const SECOND_PROGRAM_IV: &str = "cec73ac17f80872987c7b8b58e727d4ded36681634f9c8b0cafdb4f0002d5890";
+const SECOND_PROGRAM_IV: &str = "5c2b9e4ac364e89364954f3cd5b97e38a7c6e3d041241d8b540ae35bb5a9a66c";
 
 /// Beta's vault program as the vault engine (`leanvm-b3`, main) computes its IV, measured on main's build.
 const BETA_VAULT_ENGINE_FIRST_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";
