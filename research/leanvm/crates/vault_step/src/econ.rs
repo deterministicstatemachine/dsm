@@ -1937,10 +1937,6 @@ pub const TAG_SOFI_VAULT_CREATION_KEY: &[u8] = b"DSM/sofi/vault-creation-key/v1"
 /// The namespaces of a market policy object and of escrow terms (`immutable_addr`).
 pub const NS_MARKET_POLICY: &[u8] = b"DSM/market-policy-object/v1";
 pub const NS_ESCROW_TERMS: &[u8] = b"DSM/escrow/terms-object/v1";
-/// Research build: the tag of the digest of a SoFi operation's head, its bytes from its tag through its
-/// fixed-layout fields, which the successor read computes (the one proof holding those bytes) and names inside the
-/// values it states ([`sofi_values`]), for the program that later reads the vault's fields (V3). No Core tag.
-pub const TAG_SOFI_HEAD: &[u8] = b"DSM/research/sofi-operation-head/v1";
 /// Research build: the tags of what the successor read states of a SoFi operation for the step, by kind (a setup,
 /// a market vault's creation, an escrow vault's creation): [`sofi_values`]. No Core tag.
 pub const TAG_SOFI_VALUES: [&[u8]; 3] =
@@ -2277,24 +2273,38 @@ pub fn sofi_escrow_head(preimage: &[u8], creation: &[u8], terms: &[u8]) -> Check
     Ok((semantic, carried_policy_commits(&[token])))
 }
 
-/// Research build: what the successor read states of a SoFi operation for the step, each computed from the head's
-/// bytes as they lie, in the read (the one proof holding them), so no other proof hashes a range of them again:
-/// - `head`: H(TAG_SOFI_HEAD ‖ 0 ‖ head), for the program that later reads the vault's fields;
+/// Research build: what the successor read states of a SoFi operation for the step and for the program that later
+/// reads the vault (V3), from the head's bytes as they lie, in the read (the one proof holding them). The address
+/// stream is the one hash over the whole head; the read takes no second digest of it. It computes only the digests
+/// Core defines over parts of it, and the values digest that states the fields:
 /// - `leaf`: the record's leaf value, H(TAG_LEAF_STATE ‖ 0 ‖ its state's bytes): a creation's the record's own bytes
 ///   (head 315..399), a setup's `00 4D 00 01 ‖ v ‖ h0`;
 /// - `aux`: a creation's state leaf value H(vault-leaf-state ‖ 0 ‖ head 81..311), a setup's `h0` =
 ///   H(rel-genesis ‖ 0 ‖ H(setup-id ‖ 0 ‖ head 9..113));
-/// - `x`: the one digest the read's fact names, H(TAG_SOFI_VALUES[kind] ‖ 0 ‖ G ‖ D ‖ p ‖ v ‖ root ‖ a ‖ b ‖ token_a
-///   ‖ token_b ‖ head ‖ leaf ‖ aux), every field as the head carries it: a creation's G ‖ D ‖ p (head 9..81),
-///   v ‖ R_0 ‖ a ‖ b (319..399), a market vault's funded commits (479, 515), an escrow's terms' token (407) and zeros;
-///   a setup's G ‖ D ‖ p ‖ v (9..113), R_T^setup (145) and zeros. The step builds the same digest from the values it
-///   checks ([`sofi_step_values`]); the merge holds the two equal.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// - `fields`: the head's fields the step does not otherwise hold, which V3 reads (a setup's claim reference and key,
+///   head 113..145 and 183..247; an escrow's terms' class and schema and external commitment, head 403..407 and
+///   439..471; zero past them);
+/// - `x`: the one digest the read's fact names, every field as the head carries it:
+///   - a market vault's: H(TAG_SOFI_VALUES[1] ‖ 0 ‖ G ‖ D ‖ p (head 9..81) ‖ v ‖ R_0 ‖ a ‖ b (319..399) ‖ the funded
+///     commits (479, 515) ‖ the genesis state (81..311) ‖ leaf ‖ aux), 510 bytes after the tag;
+///   - an escrow's: the same with the terms' token (407) and 32 zero bytes for the commits, and the terms' class and
+///     schema (403..407) and external commitment (439..471) after the state, 546 bytes after the tag;
+///   - a setup's: H(TAG_SOFI_VALUES[0] ‖ 0 ‖ G ‖ D ‖ p ‖ v ‖ claim_ref ‖ R_T^setup (head 9..177) ‖ the key (183..247)
+///     ‖ leaf ‖ h0), 296 bytes after the tag.
+///
+///   The step builds the same digest from the values it checks ([`sofi_step_values`]); the merge holds the two equal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SofiValues {
     pub x: D32,
-    pub head: D32,
     pub leaf: D32,
     pub aux: D32,
+    pub fields: [u8; 96],
+}
+
+impl Default for SofiValues {
+    fn default() -> Self {
+        Self { x: [0; 32], leaf: [0; 32], aux: [0; 32], fields: [0; 96] }
+    }
 }
 
 /// [`SofiValues`] of a SoFi operation's head (its tag first), as its bytes lie: nothing checked.
@@ -2302,23 +2312,25 @@ pub fn sofi_values(head: &[u8]) -> SofiValues {
     let mut padded = head.to_vec();
     padded.resize(SOFI_HEAD_MAX, 0);
     let at = |from: usize, n: usize| &padded[from..from + n];
-    let digest = h(TAG_SOFI_HEAD, &[head]);
-    let zeros = [0u8; 80];
+    let mut fields = [0u8; 96];
     if head.first() == Some(&OP_SOFI_SETUP) {
         let h0 = sofi_rel_genesis(&h(TAG_SOFI_SETUP_ID, &[at(9, 104)]));
         let leaf = h(TAG_LEAF_STATE, &[&CLASS_TRADER_RELATIONSHIP.to_be_bytes(), &1u16.to_be_bytes(), at(81, 32), &h0]);
-        let x = h(TAG_SOFI_VALUES[0], &[at(9, 104), at(145, 32), &zeros, &digest, &leaf, &h0]);
-        return SofiValues { x, head: digest, leaf, aux: h0 };
+        let x = h(TAG_SOFI_VALUES[0], &[at(9, 168), at(183, 64), &leaf, &h0]);
+        fields[..32].copy_from_slice(at(113, 32));
+        fields[32..].copy_from_slice(at(183, 64));
+        return SofiValues { x, leaf, aux: h0, fields };
     }
     let aux = h(TAG_SOFI_VAULT_LEAF_STATE, &[at(81, 230)]);
     let leaf = h(TAG_LEAF_STATE, &[at(315, 84)]);
-    let (k, tokens) = if head.first() == Some(&OP_SOFI_VAULT_CREATE) {
-        (1, [at(479, 32), at(515, 32)].concat())
+    let x = if head.first() == Some(&OP_SOFI_VAULT_CREATE) {
+        h(TAG_SOFI_VALUES[1], &[at(9, 72), at(319, 80), at(479, 32), at(515, 32), at(81, 230), &leaf, &aux])
     } else {
-        (2, [at(407, 32), &zeros[..32]].concat())
+        fields[..4].copy_from_slice(at(403, 4));
+        fields[4..36].copy_from_slice(at(439, 32));
+        h(TAG_SOFI_VALUES[2], &[at(9, 72), at(319, 80), at(407, 32), &[0u8; 32], at(81, 230), at(403, 4), at(439, 32), &leaf, &aux])
     };
-    let x = h(TAG_SOFI_VALUES[k], &[at(9, 72), at(319, 80), &tokens, &digest, &leaf, &aux]);
-    SofiValues { x, head: digest, leaf, aux }
+    SofiValues { x, leaf, aux, fields }
 }
 
 /// The longest SoFi head (a market vault's creation).
@@ -2643,31 +2655,48 @@ pub fn sofi_step_unsigned<'a>(i: &StepInputs<'a>) -> Checked<SofiStep<'a>> {
 
 /// Research build: the values digest the step program builds ([`sofi_values`]'s `x`) from what it checks: the
 /// register's genesis and device, the position it advances from (a setup) or lands at (a creation), its own root
-/// after (a setup's R_T^setup), and the read's vault, genesis root, amounts, funded commits, head digest, leaf value
-/// and aux, which it takes as hints. Equal to the read's `x` exactly when the head's owner, position and setup root
-/// are the register's, the position's and the transition's: the merge holds the step's equal to the read's fact.
+/// after (a setup's R_T^setup), and the read's vault, genesis root, amounts, funded commits, genesis state, leaf value,
+/// aux and other fields, which it takes as hints. Equal to the read's `x` exactly when the head's owner, position and
+/// setup root are the register's, the position's and the transition's: the merge holds the step's equal to the
+/// read's fact.
 pub fn sofi_step_values(step: &SofiStep<'_>, position_prev: u64) -> D32 {
     let s = &step.semantic;
     let v = &step.values;
     let (g, d) = (&step.claim.genesis, &step.claim.device);
+    let ab = [s.amount_a.to_be_bytes(), s.amount_b.to_be_bytes()].concat();
+    // The genesis state as the program lays it out: its owner and position the step's, its reserves the amounts (the
+    // read holds the head's to the preimage's and the record's), its other fields the read's.
+    let state = VaultState {
+        owner_genesis: *g,
+        owner_device: *d,
+        create_position: step.claim.position,
+        reserve_a: s.amount_a,
+        reserve_b: s.amount_b,
+        ..s.state
+    }
+    .bytes();
     match s.kind {
         SofiKind::Setup => h(
             TAG_SOFI_VALUES[0],
-            &[g, d, &position_prev.to_be_bytes(), &s.vault_id, &step.witness.root, &[0u8; 80], &v.head, &v.leaf, &v.aux],
+            &[g, d, &position_prev.to_be_bytes(), &s.vault_id, &v.fields[..32], &step.witness.root, &v.fields[32..], &v.leaf, &v.aux],
         ),
-        k => h(
-            TAG_SOFI_VALUES[k as usize],
+        SofiKind::Vault => h(
+            TAG_SOFI_VALUES[1],
+            &[g, d, &step.claim.position.to_be_bytes(), &s.vault_id, &s.root, &ab, &s.token_a, &s.token_b, &state, &v.leaf, &v.aux],
+        ),
+        SofiKind::Escrow => h(
+            TAG_SOFI_VALUES[2],
             &[
                 g,
                 d,
                 &step.claim.position.to_be_bytes(),
                 &s.vault_id,
                 &s.root,
-                &s.amount_a.to_be_bytes(),
-                &s.amount_b.to_be_bytes(),
+                &ab,
                 &s.token_a,
-                if k == SofiKind::Escrow { &[0u8; 32] } else { &s.token_b },
-                &v.head,
+                &[0u8; 32],
+                &state,
+                &v.fields[..36],
                 &v.leaf,
                 &v.aux,
             ],

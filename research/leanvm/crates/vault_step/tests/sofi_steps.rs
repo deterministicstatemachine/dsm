@@ -111,7 +111,7 @@ fn run(witness: &vault_step::program::Witness, public: [primitives::field::F128;
 #[test]
 fn the_sofi_program_states_every_accepted_step_and_no_refused_one() {
     let f = econ::vector_fields(SOFI).expect("the SoFi vector");
-    let mut proven = Vec::new();
+    let (mut proven, mut unbound) = (Vec::new(), Vec::new());
     for (row, kind, verdict) in sofi_rows(&f) {
         let i = inputs(&f, &row);
         if verdict == "accepted" {
@@ -132,14 +132,17 @@ fn the_sofi_program_states_every_accepted_step_and_no_refused_one() {
                 });
                 match r {
                     Ok(Ok(_)) => {
-                        let unbound = step.step_values != step.values.x;
-                        assert!(!refused_here || unbound, "{row}: the program states a step the reference refuses, its X the read's");
+                        let other = step.step_values != step.values.x;
+                        assert!(!refused_here || other, "{row}: the program states a step the reference refuses, its X the read's");
+                        if refused_here {
+                            unbound.push(row.clone());
+                        }
                         let said = if refused_here { "its X is not the read's: the owed fact is unprovable" } else { "the step holds; refused by a signature" };
                         eprintln!("SOFI-STEP {row} ({kind}): {said} ({verdict})");
                     }
                     Ok(Err(e)) => {
                         assert!(refused_here, "{row}: the program refuses a step the reference accepts: {}", &e[..e.len().min(300)]);
-                        eprintln!("SOFI-STEP {row} ({kind}): refused by the program");
+                        eprintln!("SOFI-STEP {row} ({kind}): refused by the program: {}", &e[..e.len().min(200)]);
                     }
                     Err(_) => {
                         assert!(refused_here, "{row}: no hints for a step the reference accepts");
@@ -150,6 +153,13 @@ fn the_sofi_program_states_every_accepted_step_and_no_refused_one() {
         }
     }
     assert_eq!(proven, ["a3", "a4", "a5", "a6", "b2", "b3", "x_setup_sig", "x_vault_sig"]);
+    // Exactly these refused steps does the program state (their X not the read's): any other it states fails here.
+    // `sofi_range::no_refused_sofi_step_has_a_proof` names each and shows its successor proves another fact.
+    assert_eq!(
+        unbound,
+        ["r_setup_foreign", "r_setup_position", "r_setup_root", "r_vault_position", "r_vault_owner"],
+        "the refused steps the program states"
+    );
 }
 
 /// A relationship leaf already present (Core: "a setup inserts a relationship leaf from zero; it never replaces

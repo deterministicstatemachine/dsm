@@ -474,5 +474,29 @@ fn no_refused_sofi_step_has_a_proof() {
         seen.push(format!("{row}: successor {said}"));
     }
     eprintln!("TOKEN refused SoFi steps: {seen:#?}");
-    assert_eq!(seen.len(), 16, "the refused rows");
+    // Each refused row by name and why it has no proof. The rows the step program states (`sofi_steps`:
+    // r_setup_foreign, r_setup_position, r_setup_root, r_vault_position, r_vault_owner) each owe a fact their
+    // successor's proof does not state.
+    assert_eq!(
+        seen,
+        [
+            "r_setup_twice: does not decode; its successor proves; the step program refuses the witness",
+            "r_setup_foreign: successor another fact than the owed one",
+            "r_setup_position: successor another fact than the owed one",
+            "r_setup_root: successor another fact than the owed one",
+            "r_vault_root: step program",
+            "r_vault_amounts: does not decode; its successor: no proof",
+            "r_vault_position: successor another fact than the owed one",
+            "r_vault_policy: does not decode; its successor: no proof",
+            "r_vault_pair: does not decode; its successor: no proof",
+            "r_vault_owner: successor another fact than the owed one",
+            "r_vault_funding: does not decode; its successor: no proof",
+            "r_vault_unordered: does not decode; its successor: no proof",
+            "r_vault_nontransferable: does not decode; its successor: no proof",
+            "r_escrow_reserve_b: step program",
+            "r_escrow_terms: does not decode; its successor: no proof",
+            "r_escrow_token: step program",
+        ],
+        "the refused rows"
+    );
 }

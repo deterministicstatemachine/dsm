@@ -14,7 +14,9 @@
 # root, the amounts, the funded commits as the head carries them, the head's digest, the record's leaf value and the
 # state leaf value (a setup's h0). This program builds X from the values it checks (econ.rs, sofi_step_values) and
 # names it in its statement; the merge holds it to the read's fact (facts::sofi_successor), so every value here is
-# the head's. Built from this program's own values, X requires:
+# the head's. X also carries the head's fields the program that later reads the vault (V3) needs (the genesis
+# state, an escrow's terms' class and external commitment, a setup's claim reference and key), so no proof takes a
+# second digest of the head: the address stream is the one hash over it. Built from this program's own values, X requires:
 # - the head's owner the register; a creation's position the one the step lands at, a setup's the one it advances
 #   from; a setup's R_T^setup the root its own transition produces;
 # and this program proves:
@@ -38,6 +40,8 @@ SF_ENV_REL = [0, 77, 0, 1]
 SF_ENV_CREATION = [0, 91, 0, 1]
 # The values digest's tags differ in one byte, the kind's letter (s, m, e).
 SF_KIND_AT = 25
+# A vault state's envelope (VaultStateLeaf 0x004B v1).
+SF_ENV_STATE = [0, 75, 0, 1]
 
 # ---- body ----
 
@@ -60,6 +64,55 @@ def sf_tag(m, at: Const, t: Const):
         for i in unroll(0, len(SF_TAG_CREATION_KEY)):
             es_nib(m, at + i, const(SF_TAG_CREATION_KEY[i]))
         es_nib(m, at + len(SF_TAG_CREATION_KEY), 0)
+    return
+
+
+def sf_put(m, at: Const, d, n: Const, nib):
+    # n bytes whose 2 n nibble digits (low first) d holds, at byte `at`.
+    for j in unroll(0, 2 * n):
+        m[GEN ** (2 * at + j)] = nib[d[GEN ** j]]
+    return
+
+
+def sf_xtag(m, lo: Const, hi: Const):
+    # The values tag with the kind's letter (its nibbles lo, hi) and the zero byte.
+    for i in unroll(0, len(SF_TAG_VALUES)):
+        if const(i != SF_KIND_AT):
+            es_nib(m, i, const(SF_TAG_VALUES[i]))
+    m[GEN ** (2 * SF_KIND_AT)] = lo
+    m[GEN ** (2 * SF_KIND_AT + 1)] = hi
+    es_nib(m, 29, 0)
+    return
+
+
+def sf_xc(m, lo: Const, hi: Const, gp, dvp, p2, vp, xrp, amount_a, amount_b, tap, tbp, msp, fsp, rsp, stp, generation, status, nib):
+    # A creation's values digest's bytes 0..476: the tag, G || D || p || v || R_0 || a || b || the funded commits ||
+    # the genesis state (its owner and position the creation's, its reserves the amounts).
+    sf_xtag(m, lo, hi)
+    put_value(m, 30, gp)
+    put_value(m, 62, dvp)
+    put_u64_be(m, 94, p2, nib)
+    put_value(m, 102, vp)
+    put_value(m, 134, xrp)
+    put_u64_be(m, 166, amount_a, nib)
+    put_u64_be(m, 174, amount_b, nib)
+    put_value(m, 182, tap)
+    put_value(m, 214, tbp)
+    for i in unroll(0, 4):
+        es_nib(m, 246 + i, const(SF_ENV_STATE[i]))
+    put_value(m, 250, gp)
+    put_value(m, 282, dvp)
+    put_u64_be(m, 314, p2, nib)
+    put_value(m, 322, msp)
+    put_value(m, 354, fsp)
+    put_value(m, 386, rsp)
+    put_value(m, 418, stp)
+    put_u64_be(m, 450, generation, nib)
+    put_u64_be(m, 458, amount_a, nib)
+    put_u64_be(m, 466, amount_b, nib)
+    es_nib(m, 474, 0)
+    m[GEN ** (2 * 475)] = 1 + status * 3
+    m[GEN ** (2 * 475 + 1)] = 0
     return
 
 
@@ -127,17 +180,29 @@ def es_sofi(out):
     ta0, ta1, tap, tad = es_value(nib)  # the funded commit a (a market vault's, an escrow's terms' token; a setup's 0)
     tb0, tb1, tbp, tbd = es_value(nib)  # the funded commit b (a market vault's; else 0)
     # What the read states of the head (econ.rs, sofi_values), named in X: the vault, a creation's genesis root R_0,
-    # the head's digest, the record's leaf value, and a creation's state leaf value or a setup's h0.
+    # the record's leaf value, a creation's state leaf value or a setup's h0; the genesis state's slots and storage
+    # set; an escrow's terms' external commitment; a setup's claim reference and key.
     v0, v1, vp, vd = es_value(nib)
     xr0, xr1, xrp, xrd = es_value(nib)
-    hh0, hh1, hhp, hhd = es_value(nib)
     lv0, lv1, lvp, lvd = es_value(nib)
     ax0, ax1, axp, axd = es_value(nib)
+    ms0, ms1, msp, msd = es_value(nib)
+    fs0, fs1, fsp, fsd = es_value(nib)
+    rs0, rs1, rsp, rsd = es_value(nib)
+    st0, st1, stp, std = es_value(nib)
+    y0, y1, yp, yd = es_value(nib)
+    cf0, cf1, cfp, cfd = es_value(nib)
+    ka0, ka1, kap, kad = es_value(nib)
+    kz0, kz1, kzp, kzd = es_value(nib)
     position = es_digits(16)  # the position before
     amount_a = es_digits(16)
     amount_b = es_digits(16)
     after_a = es_digits(16)  # the funded balances after
     after_b = es_digits(16)
+    generation = es_digits(16)
+    tclass = es_digits(8)  # an escrow's terms' class and schema: bytes as carried, two digits a byte, the low one first
+    status = hint_witness("sf_status")  # the state's status: 0 ACTIVE, 1 RETIRED
+    assert status * status == status
     gl = HeapBuf(2)
     hint_witness(gl[0:2], "sf_gone")  # the funded balance a, b is spent whole and its leaf removed
     gone_a = gl[1]
@@ -419,34 +484,47 @@ def es_sofi(out):
     signed = es_hash(sm, 159)
     sgp, sgd = value_nibbles(signed[0], signed[1], nib)
 
-    # ---- X (econ.rs, sofi_step_values): the kind's tag, G ‖ D ‖ p (a setup's the position it advances from, a
-    # creation's the one it lands at) ‖ v ‖ the root (a setup's its own root after, a creation's R_0) ‖ a ‖ b ‖ the
-    # funded commits ‖ the head's digest ‖ the leaf value ‖ aux. The merge holds it to the read's fact. ----
-    xm = HeapBuf(2 * 342)
-    for i in unroll(0, len(SF_TAG_VALUES)):
-        if const(i != SF_KIND_AT):
-            es_nib(xm, i, const(SF_TAG_VALUES[i]))
-    xm[GEN ** (2 * SF_KIND_AT)] = ks * 3 + kv * 13 + ke * 5
-    xm[GEN ** (2 * SF_KIND_AT + 1)] = ks * 7 + kc * 6
-    es_nib(xm, 29, 0)
-    put_value(xm, 30, gp)
-    put_value(xm, 62, dvp)
-    pd = HeapBuf(16)
-    for k in unroll(0, 16):
-        pd[GEN ** k] = ks * position[GEN ** k] + kc * position2[GEN ** k]
-    put_u64_be(xm, 94, pd, nib)
-    put_value(xm, 102, vp)
-    for k in unroll(0, 64):
-        xm[GEN ** (2 * 134 + k)] = ks * rnp[GEN ** k] + kc * xrp[GEN ** k]
-    put_u64_be(xm, 166, amount_a, nib)
-    put_u64_be(xm, 174, amount_b, nib)
-    put_value(xm, 182, tap)
-    put_value(xm, 214, tbp)
-    put_value(xm, 246, hhp)
-    put_value(xm, 278, lvp)
-    put_value(xm, 310, axp)
-    xv = es_hash(xm, 342)
-    xvp, xvd = value_nibbles(xv[0], xv[1], nib)
+    # ---- X (econ.rs, sofi_step_values), by kind: a setup's tag ‖ G ‖ D ‖ p (the position it advances from) ‖ v ‖
+    # claim_ref ‖ its own root after ‖ the key ‖ the leaf value ‖ h0; a creation's tag ‖ G ‖ D ‖ p (the position it
+    # lands at) ‖ v ‖ R_0 ‖ a ‖ b ‖ the funded commits ‖ the genesis state (‖ an escrow's terms' class and schema and
+    # external commitment) ‖ the leaf value ‖ the state leaf value. The merge holds it to the read's fact. ----
+    xs = HeapBuf(2 * 326)
+    sf_xtag(xs, 3, 7)
+    put_value(xs, 30, gp)
+    put_value(xs, 62, dvp)
+    put_u64_be(xs, 94, position, nib)
+    put_value(xs, 102, vp)
+    put_value(xs, 134, cfp)
+    put_value(xs, 166, rnp)
+    put_value(xs, 198, kap)
+    put_value(xs, 230, kzp)
+    put_value(xs, 262, lvp)
+    put_value(xs, 294, axp)
+    xk = HeapBuf(2 * 540)
+    sf_xc(xk, 13, 6, gp, dvp, position2, vp, xrp, amount_a, amount_b, tap, tbp, msp, fsp, rsp, stp, generation, status, nib)
+    put_value(xk, 476, lvp)
+    put_value(xk, 508, axp)
+    xe = HeapBuf(2 * 576)
+    sf_xc(xe, 5, 6, gp, dvp, position2, vp, xrp, amount_a, amount_b, tap, tbp, msp, fsp, rsp, stp, generation, status, nib)
+    sf_put(xe, 476, tclass, 4, nib)
+    put_value(xe, 480, yp)
+    put_value(xe, 512, lvp)
+    put_value(xe, 544, axp)
+    xx = HeapBuf(2)
+    if ks == 1:
+        x1 = es_hash(xs, 326)
+        xx[1] = x1[0]
+        xx[GEN] = x1[1]
+    else:
+        if kv == 1:
+            x2 = es_hash(xk, 540)
+            xx[1] = x2[0]
+            xx[GEN] = x2[1]
+        else:
+            x3 = es_hash(xe, 576)
+            xx[1] = x3[0]
+            xx[GEN] = x3[1]
+    xvp, xvd = value_nibbles(xx[1], xx[GEN], nib)
 
     # ---- the statement (econ_sofi_program::sofi_statement) ----
     sb2 = HeapBuf(2 * 455)

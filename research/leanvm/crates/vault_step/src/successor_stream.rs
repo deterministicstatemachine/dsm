@@ -617,7 +617,6 @@ pub struct Got {
     /// Research build: a SoFi operation's semantic, once its head is read; the funded commits whose policies are
     /// still to come after the one being read (`policy_commit`), in order.
     pub sofi: Option<SofiSemantic>,
-    pub sofi_head: D32,
     pub sofi_values: crate::econ::SofiValues,
     /// The head's span in the evidence.
     pub sofi_span: (usize, usize),
@@ -763,7 +762,6 @@ pub enum Operation {
     /// does not verify it).
     Sofi {
         semantic: SofiSemantic,
-        head: D32,
         /// What the read states of the head for the step (`econ::sofi_values`); its fact names `values.x`.
         values: crate::econ::SofiValues,
         /// Where the head lies in the evidence: its first byte and the byte after it.
@@ -1028,7 +1026,6 @@ impl State {
                 crate::econ::sofi_head_checks(&semantic, head)?;
                 self.got.sofi = Some(semantic);
                 self.got.sofi_values = crate::econ::sofi_values(head);
-                self.got.sofi_head = self.got.sofi_values.head;
                 self.got.sofi_span = (head_at as usize, self.p as usize);
                 Ok(Op::SofiHead)
             }
@@ -1524,7 +1521,6 @@ impl State {
             OP_CREATE_TOKEN => Operation::CreateToken { policy_commit: g.policy_commit, supply: g.amount },
             t if is_sofi(t) => Operation::Sofi {
                 semantic: g.sofi.ok_or(Refused("no operation read"))?,
-                head: g.sofi_head,
                 values: g.sofi_values,
                 span: g.sofi_span,
             },

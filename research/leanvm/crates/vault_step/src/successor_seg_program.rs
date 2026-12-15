@@ -271,12 +271,12 @@ const AT_SOFI_COMPUTED: u8 = 31;
 pub const SOFI_SETUP_HEAD: u64 = 247;
 pub const SOFI_VAULT_HEAD: u64 = 551;
 pub const SOFI_ESCROW_HEAD: u64 = 471;
-/// Research build: the bytes the head's step hashes beyond the head's digest (`econ::sofi_values`, and of a
+/// Research build: the bytes the head's step hashes beyond the address stream (`econ::sofi_values`, and of a
 /// creation `econ::sofi_head_checks`): a setup's setup id, h0, leaf value and values digest; a creation's vault id,
 /// state leaf value, record leaf value and values digest, and a market vault's policy's two digests.
-pub const SOFI_SETUP_DERIVED: u64 = 104 + 32 + 68 + 312;
-pub const SOFI_VAULT_DERIVED: u64 = 72 + 230 + 84 + 312 + 72 + 32;
-pub const SOFI_ESCROW_DERIVED: u64 = 72 + 230 + 84 + 312;
+pub const SOFI_SETUP_DERIVED: u64 = 104 + 32 + 68 + 296;
+pub const SOFI_VAULT_DERIVED: u64 = 72 + 230 + 84 + 510 + 72 + 32;
+pub const SOFI_ESCROW_DERIVED: u64 = 72 + 230 + 84 + 546;
 /// Where the genesis state's market slot lies in a creation's head (the escrow's terms' address must be it).
 pub const SOFI_SLOT_AT: u64 = 157;
 /// Computed escrow terms after their first 68 bytes: the table's rest, the branch count and three fixed branches.
@@ -1169,9 +1169,7 @@ fn placeholders(slots: usize) -> Vec<(String, String)> {
     out.extend(pair("SS_KCREATE", &h(crate::facts::TAG_CREATE_SUCCESSOR, &[])));
     out.extend(pair("SS_KPOL", &h(crate::facts::TAG_POLICY_FACT, &[])));
     out.extend(pair("SS_PSTART", &policy_start_digest()));
-    // Research build: SoFi (the head's digest, escrow terms' inner digest and address streams, the fact's tag, the
-    // pre-rooted commits).
-    out.push(("SS_SOFI0_PLACEHOLDER".to_string(), stream(Some(crate::econ::TAG_SOFI_HEAD))));
+    // Research build: SoFi (escrow terms' inner digest and address streams, the fact's tag, the pre-rooted commits).
     out.push(("SS_ESC0_PLACEHOLDER".to_string(), stream(Some(crate::econ::NS_ESCROW_TERMS))));
     let mut adt = Hash::tagged(crate::econ::TAG_STORAGE_OBJECT);
     adt.absorb(crate::econ::NS_ESCROW_TERMS);
@@ -1344,10 +1342,10 @@ fn weight(before: &Image, after: &Image, step: &Step) -> u64 {
     let parsed = match step.arm {
         arm::TEXT => PARSE_WEIGHT * step.take,
         arm::KEY => KEY_WEIGHT * step.take,
-        // Research build: a SoFi head's digest, a fifth digest of its bytes; a branch's label and signers compared.
-        arm::SOFI_SETUP => SOFI_SETUP_HEAD + SOFI_SETUP_DERIVED,
-        arm::SOFI_VAULT => SOFI_VAULT_HEAD + SOFI_VAULT_DERIVED,
-        arm::SOFI_ESCROW => SOFI_ESCROW_HEAD + SOFI_ESCROW_DERIVED,
+        // Research build: a SoFi head's derived digests; a branch's label and signers compared.
+        arm::SOFI_SETUP => SOFI_SETUP_DERIVED,
+        arm::SOFI_VAULT => SOFI_VAULT_DERIVED,
+        arm::SOFI_ESCROW => SOFI_ESCROW_DERIVED,
         arm::SOFI_BRANCH => PARSE_WEIGHT * 64,
         _ => 0,
     };

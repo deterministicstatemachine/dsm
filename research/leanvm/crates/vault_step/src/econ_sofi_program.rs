@@ -85,6 +85,11 @@ pub fn sofi_hints(step: &SofiStep<'_>, position_prev: u64, root_prev: &D32, witn
     let token_b = if setup || escrow { zero } else { se.token_b };
     let r0 = if setup { zero } else { se.root };
     let v = &step.values;
+    // The head's fields only X carries (`econ::sofi_values`): an escrow's terms' class and external commitment, a
+    // setup's claim reference and key.
+    let f32 = |from: usize| -> D32 { v.fields[from..from + 32].try_into().expect("32 bytes") };
+    let y = if escrow { f32(4) } else { zero };
+    let (claim_ref, key0, key1) = if setup { (f32(0), f32(32), f32(64)) } else { (zero, zero, zero) };
     for value in [
         g,
         d,
@@ -100,9 +105,16 @@ pub fn sofi_hints(step: &SofiStep<'_>, position_prev: u64, root_prev: &D32, witn
         &token_b,
         &se.vault_id,
         &r0,
-        &v.head,
         &v.leaf,
         &v.aux,
+        &se.state.market_policy,
+        &se.state.fee_policy,
+        &se.state.release_policy,
+        &se.state.storage_set_id,
+        &y,
+        &claim_ref,
+        &key0,
+        &key1,
     ] {
         put("es_value", cells(value).to_vec());
     }
@@ -118,9 +130,13 @@ pub fn sofi_hints(step: &SofiStep<'_>, position_prev: u64, root_prev: &D32, witn
     };
     let (after_a, after_b) = if setup { (0, 0) } else { (after(&se.token_a), if escrow { 0 } else { after(&se.token_b) }) };
     let (amount_a, amount_b) = if setup { (0, 0) } else { (se.amount_a, se.amount_b) };
-    for n in [position_prev, amount_a, amount_b, after_a, after_b] {
+    for n in [position_prev, amount_a, amount_b, after_a, after_b, se.state.generation] {
         put("es_digits", digits_u128(u128::from(n), 16));
     }
+    // The class and schema as carried: two digits a byte, the low one first.
+    let class = if escrow { u128::from(u32::from_le_bytes(v.fields[..4].try_into().expect("four bytes"))) } else { 0 };
+    put("es_digits", digits_u128(class, 8));
+    put("sf_status", vec![bit(se.state.status == crate::econ::VAULT_STATUS_RETIRED)]);
     // A balance after of zero is a leaf removed (for a leg a kind does not have, both are zero and never read).
     put("sf_gone", vec![bit(after_a == 0), bit(after_b == 0)]);
     // The role of each place: 0 the debit of a, 1 the debit of b, 2 the record.

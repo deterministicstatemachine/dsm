@@ -203,12 +203,10 @@ SK_POL0 = 192
 SK_Z = 240
 SK_TT = 248
 SK_LEAD = 4856
-# Research build: the streams a SoFi head's digest, escrow terms' inner digest and their address begin from.
-SK_SOFI0 = 5112
+# Research build: the streams escrow terms' inner digest and their address begin from (5112..5160 unused).
 SK_ESC0 = 5160
 SK_ADT0 = 5208
 SS_KB = 5256
-SS_SOFI0 = SS_SOFI0_PLACEHOLDER
 SS_ESC0 = SS_ESC0_PLACEHOLDER
 SS_ADT0 = SS_ADT0_PLACEHOLDER
 # Research build: the streams the digests a SoFi head's step computes of its bytes begin from (econ.rs, sofi_values
@@ -1909,8 +1907,9 @@ def ss_hit(src, kb, s, t):
 # computed here (econ.rs, sofi_head_checks and sofi_values): the envelopes and lengths, the state's owner and
 # position the preimage's, the status, the reserves the amounts, the vault id, a market vault's policy (its address
 # the market slot, its pair the funded commits, strictly ordered), an escrow's three slots one object; the state leaf
-# value, the record's leaf value, a setup's h0. What the step needs of the head the read states in one digest X
-# (econ.rs, sofi_values: the head's own byte runs and those digests, SQ_TOD), which the step builds from the values
+# value, the record's leaf value, a setup's h0. What the step and V3 need of the head the read states in one digest X
+# (econ.rs, sofi_values: the head's own byte runs and those digests, SQ_TOD); the address stream is the one hash over
+# the whole head, which the step builds from the values
 # it checks, so the step hashes no range of the operation's bytes. The read also checks the funding policies' count
 # and each funding policy (re-hashing to its funded commit, parsing, transferable), and of an escrow its terms'
 # structure (EscrowKind::decode, strict) and their address (the market slot).
@@ -1984,17 +1983,15 @@ def ss_one(d0, d1):
     return ab
 
 
-def ss_three(a0, a1, b0, b1, c0, c1):
-    # Three digests' 96 bytes at byte 16 of eight cells, the last written: the values digest's last run.
-    cm = HeapBuf(8)
+def ss_two(a0, a1, b0, b1):
+    # Two digests' 64 bytes at byte 16 of six cells, the last written: the values digest's last run.
+    cm = HeapBuf(6)
     cm[1] = 0
     cm[GEN] = a0
     cm[GEN ** 2] = a1
     cm[GEN ** 3] = b0
     cm[GEN ** 4] = b1
-    cm[GEN ** 5] = c0
-    cm[GEN ** 6] = c1
-    cm[GEN ** 7] = 0
+    cm[GEN ** 5] = 0
     return cm
 
 
@@ -2177,18 +2174,16 @@ def ss_sofi(src, kb, s, t, k: Const):
         assert w[19] == 0
         assert w[20] == 0
         assert w[21] == 64
-        hd = ss_final(ss_run(kb * GEN ** SK_SOFI0, src, x0, GEN ** SS_HSETUP))
         # h0 = H(rel-genesis || 0 || H(setup-id || 0 || G || D || p || v)); the relationship leaf's value
         # H(economic-leaf-state || 0 || 00 4D 00 01 || v || h0).
         sid = ss_final(ss_run(ss_vstate(5), src, x0 * GEN ** 9, GEN ** 104))
         h0 = ss_final(ss_run(ss_vstate(6), ss_one(sid[0], sid[1]), GEN ** 16, GEN ** 32))
         rl = ss_run(ss_vstate(7), src, x0 * GEN ** 81, GEN ** 32)
         rv = ss_final(ss_run(rl, ss_one(h0[0], h0[1]), GEN ** 16, GEN ** 32))
-        # X: G || D || p || v, R_T^setup, no amounts or tokens, H, the leaf value, h0.
-        x1 = ss_run(ss_vstate(8), src, x0 * GEN ** 9, GEN ** 104)
-        x2 = ss_run(x1, src, x0 * GEN ** 145, GEN ** 32)
-        x3 = ss_run(x2, kb * GEN ** SK_Z, GEN ** 16, GEN ** 80)
-        xd = ss_final(ss_run(x3, ss_three(hd[0], hd[1], rv[0], rv[1], h0[0], h0[1]), GEN ** 16, GEN ** 96))
+        # X: G || D || p || v || claim_ref || R_T^setup, the key, the leaf value, h0.
+        x1 = ss_run(ss_vstate(8), src, x0 * GEN ** 9, GEN ** 168)
+        x2 = ss_run(x1, src, x0 * GEN ** 183, GEN ** 64)
+        xd = ss_final(ss_run(x2, ss_two(rv[0], rv[1], h0[0], h0[1]), GEN ** 16, GEN ** 64))
         t[GEN ** SQ_TOD] = xd[0]
         t[GEN ** (SQ_TOD + 1)] = xd[1]
         ss_ctl(t, p2, GEN ** SA_SIGLEN, last, ope, 1, 1)
@@ -2240,7 +2235,6 @@ def ss_sofi(src, kb, s, t, k: Const):
                 c[0] = s[GEN ** SQ_PC]
                 c[1] = s[GEN ** (SQ_PC + 1)]
                 c[5] = GEN ** SA_SIGLEN
-        hd = ss_final(ss_run(kb * GEN ** SK_SOFI0, src, x0, GEN ** SS_HVAULT))
         sv0, sv1, rv0, rv1 = ss_creation(src, x0)
         # The market policy (decode_market_policy, strict: 0x0007 v1, the constant-product family, the beta
         # version) at the address the state's market slot names, its pair the funded commits, strictly ordered.
@@ -2265,12 +2259,14 @@ def ss_sofi(src, kb, s, t, k: Const):
             gb[GEN ** j] = 1
             pb[GEN ** j] = 0
         ss_lt(ga, pa, gb, pb, GEN ** 32, GEN ** 32)
-        # X: G || D || p, v || R_0 || a || b, the funded commits, H, the record's leaf value, the state leaf value.
+        # X: G || D || p, v || R_0 || a || b, the funded commits, the genesis state, the record's leaf value, the state
+        # leaf value.
         x1 = ss_run(ss_vstate(9), src, x0 * GEN ** 9, GEN ** 72)
         x2 = ss_run(x1, src, x0 * GEN ** 319, GEN ** 80)
         x3 = ss_run(x2, src, x0 * GEN ** 479, GEN ** 32)
         x4 = ss_run(x3, src, x0 * GEN ** 515, GEN ** 32)
-        xd = ss_final(ss_run(x4, ss_three(hd[0], hd[1], rv0, rv1, sv0, sv1), GEN ** 16, GEN ** 96))
+        x5 = ss_run(x4, src, x0 * GEN ** 81, GEN ** 230)
+        xd = ss_final(ss_run(x5, ss_two(rv0, rv1, sv0, sv1), GEN ** 16, GEN ** 64))
         t[GEN ** SQ_TOD] = xd[0]
         t[GEN ** (SQ_TOD + 1)] = xd[1]
         t[GEN ** SQ_PC] = c[0]
@@ -2316,18 +2312,21 @@ def ss_sofi(src, kb, s, t, k: Const):
         tk, jt, et = ss_take(src, xt * GEN ** 4, GEN ** 32, 1)
         sl, js, es = ss_take(src, x0 * GEN ** SS_SLOT, GEN ** 32, 1)
         pl = ss_run(kb * GEN ** SK_ESC0, src, xt, GEN ** 68)
-        hd = ss_final(ss_run(kb * GEN ** SK_SOFI0, src, x0, GEN ** SS_HESCROW))
         sv0, sv1, rv0, rv1 = ss_creation(src, x0)
         # All three of the genesis state's slots name one object (the terms, their address checked against the market
         # slot where they end).
         ss_eq(src, x0 * GEN ** 189, x0 * GEN ** 157, 32)
         ss_eq(src, x0 * GEN ** 221, x0 * GEN ** 157, 32)
-        # X: G || D || p, v || R_0 || a || b, the terms' token, no second token, H, the leaf value, the state leaf value.
+        # X: G || D || p, v || R_0 || a || b, the terms' token, no second token, the genesis state, the terms' class and
+        # schema and external commitment, the leaf value, the state leaf value.
         x1 = ss_run(ss_vstate(10), src, x0 * GEN ** 9, GEN ** 72)
         x2 = ss_run(x1, src, x0 * GEN ** 319, GEN ** 80)
         x3 = ss_run(x2, src, x0 * GEN ** 407, GEN ** 32)
         x4 = ss_run(x3, kb * GEN ** SK_Z, GEN ** 16, GEN ** 32)
-        xd = ss_final(ss_run(x4, ss_three(hd[0], hd[1], rv0, rv1, sv0, sv1), GEN ** 16, GEN ** 96))
+        x5 = ss_run(x4, src, x0 * GEN ** 81, GEN ** 230)
+        x6 = ss_run(x5, src, x0 * GEN ** 403, GEN ** 4)
+        x7 = ss_run(x6, src, x0 * GEN ** 439, GEN ** 32)
+        xd = ss_final(ss_run(x7, ss_two(rv0, rv1, sv0, sv1), GEN ** 16, GEN ** 64))
         t[GEN ** SQ_TOD] = xd[0]
         t[GEN ** (SQ_TOD + 1)] = xd[1]
         t[GEN ** SQ_TOG] = sl[1]
@@ -2522,7 +2521,6 @@ def ss_consts():
         kb[GEN ** (SK_TIP0 + i)] = SS_TIP0[i]
         kb[GEN ** (SK_OPD0 + i)] = SS_OPD0[i]
         kb[GEN ** (SK_POL0 + i)] = SS_POL0[i]
-        kb[GEN ** (SK_SOFI0 + i)] = SS_SOFI0[i]
         kb[GEN ** (SK_ESC0 + i)] = SS_ESC0[i]
         kb[GEN ** (SK_ADT0 + i)] = SS_ADT0[i]
     for i in unroll(0, 8):
