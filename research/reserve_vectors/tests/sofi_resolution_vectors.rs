@@ -1741,3 +1741,276 @@ fn sofi_routes_with_cores_verdicts() -> Result<(), String> {
     all.extend_from_slice(&out);
     kept_vector("sofi_route.bin", &all)
 }
+
+// ── Route validation (`vectors/sofi_rv.bin`) ──
+
+#[path = "common/sofi_val_enc.rs"]
+mod enc;
+
+/// What a route-validation row changes in what the verifier holds, beside the operation's own bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RvEdit {
+    /// The trader's lineage accepted another claim at the setup's position than the setup names.
+    OtherSetupClaim,
+    /// The verifier holds no accepted claim at the setup's position.
+    NoSetupLineage,
+    /// The setup fetched has its signature's last byte changed.
+    BadSetupSignature,
+    /// No setup was fetched under the leg's setup reference.
+    NoSetup,
+    /// The pre-balance the closure names was not fetched.
+    NoPreBalance,
+    /// The vault's state key holds a relationship leaf (`VaultLeafIsNotItsClass`).
+    StateOfAnotherClass,
+    /// `F` names attempt 1 for every leg (conformance item 5 then waits on `K^0`'s resolution, as AttemptLive's honest
+    /// leg does).
+    Attempt1,
+    /// `P` names a parent claim whose reference `𝒞_E^pre` does not carry (`ParentReferenceNotInClosure`).
+    ParentRef,
+}
+
+/// One route-validation row: P, F and its signature, P(E), the evidence validation reads, the closure conformance
+/// reads, and each leg's (setup position, the claim the lineage accepted there or none).
+struct RvRow {
+    precommit: TraderPrecommitBody,
+    fulfillment: TraderFulfillmentBody,
+    signature: Vec<u8>,
+    preimage: SettlementPreimage,
+    evidence: Evidence,
+    closure: BTreeMap<ValidationRef, Vec<u8>>,
+    lineage: Vec<(u64, Vec<u8>)>,
+}
+
+/// `edits` applied to what the verifier holds for P (t's), its F and the evidence: a new P (and its F) where the edit
+/// names one, the evidence and the lineage's claims otherwise (`other_claims`: each leg's other claim at its setup's
+/// position and that claim's reference, as the setups vector's `OtherSetupClaim`).
+fn rv_edited(t: &Trader, mut r: RvRow, edits: &[RvEdit], other_claims: &[(Vec<u8>, D32)], bad_setup: &dyn Fn(&[u8]) -> Vec<u8>) -> Result<RvRow, String> {
+    for e in edits {
+        match e {
+            RvEdit::OtherSetupClaim => {
+                let mut lineages = BTreeMap::new();
+                for ((pos, claim), (other, other_ref)) in r.lineage.iter_mut().zip(other_claims) {
+                    let accepted = AcceptedClaim::rehydrate_from_admitted_store(
+                        G,
+                        t.device,
+                        AdmittedEconomicPosition::SingleRoot { economic_position: *pos, economic_root: [0x9A; 32], claim_ref: *other_ref },
+                    )
+                    .map_err(why("another accepted claim"))?;
+                    lineages.insert(*pos, SetupLineage::Accepted(accepted));
+                    *claim = other.clone();
+                }
+                r.evidence.setup_lineages = lineages;
+            }
+            RvEdit::NoSetupLineage => {
+                r.evidence.setup_lineages = BTreeMap::new();
+                for (_, claim) in r.lineage.iter_mut() {
+                    claim.clear();
+                }
+            }
+            RvEdit::BadSetupSignature => {
+                for env in r.evidence.setups.values_mut() {
+                    *env = bad_setup(env);
+                }
+            }
+            RvEdit::NoSetup => r.evidence.setups = BTreeMap::new(),
+            RvEdit::NoPreBalance => {
+                let named = dsm::sofi::validation::named_pre_balances(&r.preimage);
+                r.evidence.objects.retain(|a, _| !named.contains(a));
+            }
+            RvEdit::StateOfAnotherClass => {
+                for c in r.preimage.dlv_cores() {
+                    let leaf = dsm::sofi::wire::VaultRelationshipLeaf { trader_genesis: G, trader_device_id: t.device, leaf: [0x5C; 32] };
+                    r.evidence.vault_leaves.insert((*c.vault_id(), derive::vault_state_key(c.vault_id())), VaultLeafPre::Relationship(leaf));
+                }
+            }
+            RvEdit::Attempt1 => {
+                r.fulfillment = fulfillment_of(t, &r.precommit, &r.preimage, 1)?;
+                r.signature = sphincs_sign(&t.sk, &derive::fulfillment_signing_digest(&r.fulfillment)).map_err(why("m_F"))?;
+            }
+            RvEdit::ParentRef => {
+                let p = &r.precommit;
+                r.precommit = TraderPrecommitBody::new(
+                    *p.genesis(),
+                    *p.device_id(),
+                    p.position(),
+                    ParentClaimRef::SingleRoot { claim_ref: OTHER_PARENT_CLAIM_REF },
+                    *p.external_commitment(),
+                    p.legs().to_vec(),
+                    *p.realize_root(),
+                    *p.void_root(),
+                    *p.storage_set_id(),
+                    p.signature_alg(),
+                    p.claimant_public_key(),
+                )
+                .map_err(why("P naming another parent"))?;
+                r.fulfillment = fulfillment_of(t, &r.precommit, &r.preimage, 0)?;
+                r.signature = sphincs_sign(&t.sk, &derive::fulfillment_signing_digest(&r.fulfillment)).map_err(why("m_F"))?;
+            }
+        }
+    }
+    Ok(r)
+}
+
+/// A route-validation row laid out, with Core's verdicts; Core's `route_validation` must start with `want`.
+fn rv_put(out: &mut Vec<u8>, name: &str, r: &RvRow, want: &str) -> Result<String, String> {
+    use dsm::sofi::conformance::{fulfillment_conformance, Validation};
+    use dsm::sofi::validation::{route_validation, validate, Refusal};
+    let (p, pe, ev) = (&r.precommit, &r.preimage, &r.evidence);
+    let fold = realize_root(pe.trader_core(), p.external_commitment()).ok();
+    let variant = |d: String| d.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or("").to_string();
+    let verdict = match route_validation(p, pe, ev) {
+        Ok(Validation::Valid) => "valid".to_string(),
+        Ok(Validation::Invalid) => "invalid".to_string(),
+        Err(m) => format!("incomplete: {}", variant(format!("{m:?}"))),
+    };
+    if !verdict.starts_with(want) {
+        return Err(format!("{name}: Core's route validation {verdict}, the row names {want}"));
+    }
+    let reason = match validate(p, pe, ev) {
+        Ok(()) => "valid".to_string(),
+        Err(Refusal::Invalid(i)) => format!("invalid: {}", variant(format!("{i:?}"))),
+        Err(Refusal::Incomplete(m)) => format!("incomplete: {}", variant(format!("{m:?}"))),
+    };
+    let conformance = ConformanceEvidence {
+        precommit: p.clone(),
+        preimage: pe.clone(),
+        closure: r.closure.clone(),
+        setups: ev.setups.clone(),
+        prior_attempts: BTreeMap::new(),
+        parent_fulfillment: None,
+    };
+    let conf = format!("{:?}", fulfillment_conformance(&r.fulfillment, &r.signature, &conformance));
+    // Conformance item 6 exactly as Core evaluates it: every leg's setup Stored under its ρ, re-derived from its bytes.
+    let item6 = p.legs().iter().all(|leg| {
+        conformance
+            .setups
+            .get(&leg.setup_ref)
+            .and_then(|b| dsm::sofi::publication::recognize_setup(b))
+            .is_some_and(|(rho, _)| rho == leg.setup_ref)
+    });
+    let member = pe.settlement().closure().refs().contains(&p.parent_reference());
+    let f_env = Publication::Fulfillment { body: &r.fulfillment, signature: &r.signature }.object_bytes().map_err(why("F's envelope"))?;
+    let claim = AuthorizedSofiResolutionClaim::new(f_env, p.encode()).map_err(why("the claim"))?.encode();
+    let mut fields = vec![
+        ("in".to_string(), enc::input(p, pe, fold)?),
+        ("ev".to_string(), enc::facts(p, pe, ev)?),
+        ("claim".to_string(), claim),
+        ("legs".to_string(), (p.legs().len() as u32).to_be_bytes().to_vec()),
+    ];
+    for (i, (leg, (pos, held))) in p.legs().iter().zip(&r.lineage).enumerate() {
+        fields.push((format!("setup{i}"), ev.setups.get(&leg.setup_ref).cloned().unwrap_or_default()));
+        fields.push((format!("setup_pos{i}"), pos.to_be_bytes().to_vec()));
+        fields.push((format!("setup_claim{i}"), held.clone()));
+        let carried = r.closure.contains_key(&ValidationRef::Setup { setup_ref: leg.setup_ref });
+        fields.push((format!("closure{i}"), vec![u8::from(carried)]));
+    }
+    fields.push(("member".to_string(), vec![u8::from(member)]));
+    fields.push(("item6".to_string(), if item6 { b"valid".to_vec() } else { b"missing".to_vec() }));
+    fields.push(("conformance".to_string(), conf.clone().into_bytes()));
+    fields.push(("reason".to_string(), reason.clone().into_bytes()));
+    fields.push(("verdict".to_string(), verdict.clone().into_bytes()));
+    for (field, value) in fields {
+        put(out, &format!("{name}_{field}"), &value);
+    }
+    Ok(format!("{name}: {verdict} ({reason}); item 6 {item6}, member {member}; conformance {conf}"))
+}
+
+/// The route-validation vector (`vectors/sofi_rv.bin`, piece 8): Core's `RouteValidation(P, G, E)` (`validation::
+/// route_validation`, the binary verdict the resolution ladder reads) on single-leg swaps (the `Swap` builder, each
+/// setup kind) and two-leg routes (the `Route` builder), with what the verifier holds changed by [`RvEdit`]s. Fields:
+/// `rows` once, then for each row `{row}_in` and `{row}_ev` (piece 4's inputs, `common/sofi_val_enc.rs`; the layout is
+/// `sofi_val_vectors.rs`'s), `{row}_claim` (the `0x007A` claim `K_root(q)` holds), `{row}_legs` (u32), for each leg
+/// `i` in P's order `{row}_setup{i}` (the envelope fetched under its setup reference, empty when none was),
+/// `{row}_setup_pos{i}` (u64), `{row}_setup_claim{i}` (the claim the lineage accepted at the setup's position, empty
+/// when it holds none), `{row}_closure{i}` (one byte: whether `𝒞_E^pre` carries the leg's setup); `{row}_member` (one
+/// byte: whether `𝒞_E^pre` carries P's parent reference, Core's `ParentReferenceNotInClosure` test), `{row}_item6`
+/// (conformance item 6 as Core evaluates it over the fetched setups: `valid` or `missing`), `{row}_conformance` (Core's
+/// `fulfillment_conformance`), `{row}_reason` (Core's `validate`, its first reason) and `{row}_verdict` (Core's
+/// `route_validation`: `valid`, `invalid` or `incomplete: {Missing}`).
+///
+/// Rows:
+/// - `rv_swap`, `rv_swap_closure` (the closure carrying the setup), `rv_sofi` (the setup at a resolved SoFi position):
+///   valid.
+/// - `rv_other_vault`, `rv_other_key`, `rv_other_trader` (AttemptLive's `al_conformance` setup), `rv_other_claim`,
+///   `rv_sofi_other_claim`: the setup Invalid, piece 4 valid; invalid.
+/// - `rv_late`: the setup at P's own position naming the claim accepted there; valid (conformance Invalid by item 7).
+/// - `rv_parent_ref`: P naming a parent the closure does not carry; invalid.
+/// - `rv_class`: the vault's state key holding a relationship leaf (piece 4 Invalid, the setup valid); invalid.
+/// - `rv_class_no_setup`: the same with no setup fetched; invalid (Invalid dominates the missing setup).
+/// - `rv_no_pb_other_claim`: the pre-balance not fetched and the setup Invalid; invalid (piece 4 has no verdict).
+/// - `rv_no_setup`, `rv_setup_sig`, `rv_no_lineage`, `rv_no_pb`: incomplete.
+/// - `rv_attempt1`, `rv_route_attempt1`: F at attempt 1; valid, conformance waiting on item 5 (AttemptLive's honest
+///   leg).
+/// - `rv_route`, `rv_route_closure`: valid; `rv_route_shared_setup`: both legs naming the first vault's setup; invalid.
+#[test]
+fn sofi_route_validations_with_cores_verdicts() -> Result<(), String> {
+    let t = trader(0xA1)?;
+    let mut out = Vec::new();
+    let mut names = Vec::new();
+    let mut summary = Vec::new();
+    use RvEdit::*;
+    let swaps: &[(&str, SetupKind, Extra, &[RvEdit], &str)] = &[
+        ("rv_swap", SetupKind::Honest, Extra::None, &[], "valid"),
+        ("rv_swap_closure", SetupKind::Honest, Extra::Setup, &[], "valid"),
+        ("rv_sofi", SetupKind::Sofi, Extra::None, &[], "valid"),
+        ("rv_other_vault", SetupKind::OtherVault, Extra::None, &[], "invalid"),
+        ("rv_other_key", SetupKind::OtherKey, Extra::None, &[], "invalid"),
+        ("rv_other_trader", SetupKind::OtherTrader, Extra::None, &[], "invalid"),
+        ("rv_other_claim", SetupKind::Honest, Extra::None, &[OtherSetupClaim], "invalid"),
+        ("rv_sofi_other_claim", SetupKind::Sofi, Extra::None, &[OtherSetupClaim], "invalid"),
+        ("rv_late", SetupKind::Late, Extra::None, &[], "valid"),
+        ("rv_parent_ref", SetupKind::Honest, Extra::None, &[ParentRef], "invalid"),
+        ("rv_class", SetupKind::Honest, Extra::None, &[StateOfAnotherClass], "invalid"),
+        ("rv_class_no_setup", SetupKind::Honest, Extra::None, &[StateOfAnotherClass, NoSetup], "invalid"),
+        ("rv_no_pb_other_claim", SetupKind::Honest, Extra::None, &[NoPreBalance, OtherSetupClaim], "invalid"),
+        ("rv_no_setup", SetupKind::Honest, Extra::None, &[NoSetup], "incomplete"),
+        ("rv_setup_sig", SetupKind::Honest, Extra::None, &[BadSetupSignature], "incomplete"),
+        ("rv_no_lineage", SetupKind::Honest, Extra::None, &[NoSetupLineage], "incomplete"),
+        ("rv_no_pb", SetupKind::Honest, Extra::None, &[NoPreBalance], "incomplete"),
+        ("rv_attempt1", SetupKind::Honest, Extra::None, &[Attempt1], "valid"),
+    ];
+    for (name, kind, extra, edits, want) in swaps {
+        let s = swap_with(&t, &t, 1_000, extra.clone(), *kind)?;
+        let row = RvRow {
+            precommit: s.precommit.clone(),
+            fulfillment: s.fulfillment.clone(),
+            signature: s.signature.clone(),
+            preimage: s.preimage.clone(),
+            evidence: s.evidence.clone(),
+            closure: s.closure.clone(),
+            lineage: vec![(s.setup_pos, s.setup_claim.clone())],
+        };
+        let bad = |_: &[u8]| s.setup_bytes(Variant::BadSetupSignature);
+        let row = rv_edited(&t, row, edits, &[(s.other_setup_claim.clone(), s.other_setup_ref)], &bad)?;
+        summary.push(rv_put(&mut out, name, &row, want)?);
+        names.push(*name);
+    }
+    let routes: &[(&str, RouteKind, &[RvEdit], &str)] = &[
+        ("rv_route", RouteKind::Honest, &[], "valid"),
+        ("rv_route_closure", RouteKind::ClosureSetups, &[], "valid"),
+        ("rv_route_shared_setup", RouteKind::SharedSetup, &[], "invalid"),
+        ("rv_route_attempt1", RouteKind::Honest, &[Attempt1], "valid"),
+    ];
+    for (name, kind, edits, want) in routes {
+        let r = route(&t, 1_000, *kind)?;
+        let row = RvRow {
+            precommit: r.precommit.clone(),
+            fulfillment: r.fulfillment.clone(),
+            signature: r.signature.clone(),
+            preimage: r.preimage.clone(),
+            evidence: r.evidence.clone(),
+            closure: r.closure.clone(),
+            lineage: r.setups.iter().map(|s| (s.pos, s.claim.clone())).collect(),
+        };
+        let row = rv_edited(&t, row, edits, &[], &|b: &[u8]| b.to_vec())?;
+        summary.push(rv_put(&mut out, name, &row, want)?);
+        names.push(*name);
+    }
+    for line in &summary {
+        eprintln!("RV {line}");
+    }
+    let mut all = Vec::new();
+    put(&mut all, "rows", names.join(",").as_bytes());
+    all.extend_from_slice(&out);
+    kept_vector("sofi_rv.bin", &all)
+}
