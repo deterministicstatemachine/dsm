@@ -21,6 +21,15 @@ use aggregation::sofi::{CarryFactsWork, CarryWork, SofiWork, aggregate_sofi_work
 
 include!("common/sofi_carry_rows.rs");
 
+/// The keyed owner's register (`reserve_vectors/vectors/sofi_route_owner.bin`) proven by the economic engine.
+#[allow(dead_code, unused_imports)]
+mod register {
+    include!("common/sofi_register.rs");
+}
+
+const OWNER: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_route_owner.bin");
+const KEYED: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_route_keyed.bin");
+
 #[test]
 fn a_realized_route_proves_its_carry_and_an_invalid_one_has_none() {
     StableProver::init();
@@ -125,5 +134,83 @@ fn the_legs_creations_chain_at_cores_worst_case() {
         assert!(x.1.verify_sofi(&x.0));
         chain_gate(what, &format!("values {leg}"), &st, ms);
         assert!(chain_node(&sr, &v, leg, true, x).is_err(), "{what}: no statement node while the consumer is owed");
+    }
+}
+
+/// Item 1 of the carry's creations: routes over a keyed owner's vaults (`reserve_vectors/vectors/sofi_route_keyed.bin`,
+/// Core-realized), each leg's vault created by register O (`sofi_route_owner.bin`), whose steps the economic engine
+/// proves from its faucet claim through both creations to carries owing nothing. Each leg's T is the real creation
+/// step's statement: T's ten other fields are the step's own (`econ::sofi_step`), and T equals the anchors of the
+/// owner's carry after the creation, as acceptance checks beside the carry. The chain and the carry prove over those
+/// creations, and the carry's witness is W of the real T's.
+#[test]
+fn a_route_over_a_keyed_owners_vaults_binds_each_leg_to_its_proven_creation() {
+    StableProver::init();
+    let o = vector_fields(OWNER).expect("the owner's vector");
+    let rows = ["o1", "o2", "o3", "o4", "o5"];
+    assert_eq!(std::str::from_utf8(o["rows"]).unwrap(), rows.join(","));
+    let carries: std::collections::BTreeMap<String, Proven> = register::carried_in(&o, &["o1"], &rows, &[]).into_iter().collect();
+    let real = |row: &str, head: &[u8]| -> ca::Creation {
+        let i = register::inputs(&o, row);
+        let step = vault_step::econ::sofi_step(&i).unwrap_or_else(|e| panic!("{row}: the step: {}", e.0));
+        let (m, sc) = (&step.manifest, &step.successor);
+        let rest = [
+            i.root_prev,
+            step.witness.root,
+            m.addr,
+            sc.operation_digest,
+            sc.c_dsm_plus,
+            step.sign_digest,
+            m.successor_addr,
+            m.authority_position,
+            m.authority_addr,
+            m.witness_addr,
+        ];
+        let cr = ca::Creation::of_head(head, rest);
+        assert_eq!(cr.values(), step.step_values, "{row}: X is the step's");
+        assert_eq!(cr.statement(), vault_step::econ_sofi_program::sofi_statement(&step, &i.root_prev), "{row}: T is the step's");
+        let k = carries[row].0.economic.expect("the owner's carry");
+        assert_eq!((k.kind, k.owed), (EconomicKind::Carry, [0; 32]), "{row}: a carry owing nothing");
+        assert_eq!(k.anchors, cr.statement(), "{row}: T is the anchors of the owner's carry after the creation");
+        cr
+    };
+    let f = vector_fields(KEYED).expect("the keyed routes vector");
+    assert_eq!(std::str::from_utf8(f["rows"]).unwrap(), "k_route,k_route_closure");
+    let pinned: D32 = o["storage_set_id"].try_into().expect("32");
+    assert_eq!(pinned, pinned_set(), "the network's pinned set");
+    for name in ["k_route", "k_route_closure"] {
+        let verdict = String::from_utf8_lossy(f[format!("{name}_verdict").as_str()]).into_owned();
+        assert_eq!(verdict, "realized", "{name}: Core's verdict");
+        let (cr, xr, sr, parent, [claim_run, exercise_run, setups_run], _) = runs(&f, name);
+        let creations = (0..cr.legs.len())
+            .map(|i| {
+                let row = std::str::from_utf8(f[format!("{name}_creation_row{i}").as_str()]).unwrap();
+                real(row, f[format!("{name}_creation_head{i}").as_str()])
+            })
+            .collect();
+        let vs = ca::Vaults { pinned, creations };
+        let fw = CarryFactsWork { claim: &cr, exercise: &xr, children: [0, 1] };
+        let (fclaims, fproof, fs) = aggregate_sofi_work::<StableProver>(&[claim_run, exercise_run], SofiWork::CarryFacts(&fw))
+            .unwrap_or_else(|err| panic!("{name}: the carry's facts: {err}"));
+        eprintln!("CA {name:16} facts: committed={} memory={} margin={}", fs.total_committed, fs.memory_used, GATE - fs.total_committed);
+        let end = chain(name, &sr, &vs, setups_run);
+        let work = CarryWork { claim: &cr, exercise: &xr, setups: &sr, vaults: &vs, parent: &parent, realized: true, children: [0, 1] };
+        let want = ca::check(&cr, &xr, &sr, &vs, &parent, true).unwrap_or_else(|why| panic!("{name}: {why}"));
+        let t = std::time::Instant::now();
+        let (claims, proof, s) = aggregate_sofi_work::<StableProver>(&[(fclaims, fproof), end], SofiWork::Carry(&work))
+            .unwrap_or_else(|err| panic!("{name}: the carry: {err}"));
+        assert!(proof.verify_sofi(&claims), "{name}: the carry verifies");
+        let st = claims.economic.expect("the carry's statement");
+        assert_eq!(st.witness, want.witness, "{name}: W");
+        assert_eq!(st.witness, ca::creations_digest(&vs), "{name}: W names each leg's real T");
+        assert_eq!((st.root, st.history, st.owed), (want.root, want.history, want.owed), "{name}");
+        assert!(s.total_committed < GATE, "{name}: the carry's words");
+        eprintln!(
+            "CA {name:16} carry: committed={} prove_ms={} memory={} margin={}",
+            s.total_committed,
+            t.elapsed().as_millis(),
+            s.memory_used,
+            GATE - s.total_committed
+        );
     }
 }

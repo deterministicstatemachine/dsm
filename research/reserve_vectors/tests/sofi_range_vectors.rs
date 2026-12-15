@@ -1815,3 +1815,75 @@ fn core_gives_its_verdicts_on_sofi_steps() -> Result<(), String> {
     println!("sofi_range.bin: {} bytes, {} rows", out.len(), book.names.len());
     kept_vector("sofi_range.bin", &out)
 }
+
+/// A keyed owner's register for the conditional carry's routes (`vectors/sofi_route_owner.bin`, the same layout as
+/// `sofi_range.bin`): register O (seed 0xA3) claims the faucet (`o1`), creates two tokens, burn | transferable, supply
+/// 1,000,000 each, their tickers the first whose commits fall either side of ERA's (`o2`, `o3`), and two market vaults
+/// of the pairs (token, ERA) and (ERA, token) in Core's order, each funded 2,000 and 3,000 with its one token's policy
+/// carried (`o4`, `o5`): the vaults the routes producer (`sofi_resolution_vectors.rs`,
+/// `sofi_routes_keyed_owner_with_cores_verdicts`) trades through. Each vault row also has `head` (the unsigned
+/// operation's bytes, `Operation::to_bytes`) and `genesis_preimage`; the vector names the tokens' policies
+/// (`token_policy{k}`, Core's order) once.
+///
+/// ERA sits between the two tokens so each vault carries one funding policy: a market creation carrying two policies
+/// with the same signer key (one owner creating both tokens) is Core-valid, but the successor read keeps the signer
+/// keys' fingerprints across both policies and refuses the second (`guests/succ_seg.py` `ss_key`), so it has no proof.
+#[test]
+fn sofi_route_owner_with_cores_verdicts() -> Result<(), String> {
+    const SUPPLY: u64 = 1_000_000;
+    let mut book = Book::default();
+    let mut o = Trader::new(ident(0xA3)?);
+    let fee = fee_policy_addr(30)?;
+    let release = release_policy_addr()?;
+    book.faucet("o1", &mut o)?;
+    let flags = POLICY_FLAG_BURN | POLICY_FLAG_TRANSFERABLE;
+    let policy_of = |id: &Ident, ticker: &str| Spec::plain(id, flags, ticker, u128::from(SUPPLY)).policy();
+    let (mut below, mut above) = (None, None);
+    for i in 0..64u32 {
+        let ticker = format!("R{i:02}");
+        let commit = Token::of(policy_of(&o.id, &ticker)?).commit;
+        if commit < era() && below.is_none() {
+            below = Some(ticker);
+        } else if commit > era() && above.is_none() {
+            above = Some(ticker);
+        }
+    }
+    let tickers = [below.ok_or("no ticker below ERA")?, above.ok_or("no ticker above ERA")?];
+    let mut tokens = Vec::new();
+    for (i, ticker) in tickers.iter().enumerate() {
+        let policy = policy_of(&o.id, ticker)?;
+        let (token, _) = book.creates(&format!("o{}", i + 2), &mut o, &policy, ticker, SUPPLY)?;
+        tokens.push(token);
+    }
+    let pairs = [((tokens[0].commit, Some(&tokens[0])), (era(), None)), ((era(), None), (tokens[1].commit, Some(&tokens[1])))];
+    for (j, ((ta, pa), (tb, pb))) in pairs.into_iter().enumerate() {
+        let market = market_policy(ta, tb)?;
+        let market_addr = policy_object_address(class::MARKET_POLICY, &market).ok_or("no market address")?;
+        let g = Genesis::of(&o.id, o.position + 1, [market_addr, fee, release], (2_000, 3_000))?;
+        let carried: Vec<Vec<u8>> = [pa, pb].into_iter().flatten().map(|t: &Token| t.policy.clone()).collect();
+        let unsigned = vault_create(&g.preimage, &g.creation(), &market, (ta, tb), carried)?;
+        let op = o.id.signs(&unsigned)?;
+        let step = o.admit_op(&mut book.world, &op, CreditSourceFacts::None, &Substrate::plain())?;
+        let preimage = g.preimage.encode().map_err(why("the genesis preimage"))?;
+        book.accepted(
+            &format!("o{}", j + 4),
+            "vault",
+            &o.id,
+            &step,
+            &[("vault_id", &g.vault_id), ("genesis_root", &g.root), ("head", &unsigned.to_bytes()), ("genesis_preimage", &preimage)],
+        )?;
+    }
+    for line in &book.summary {
+        println!("{line}");
+    }
+    let mut out = Vec::new();
+    put(&mut out, "network", NETWORK)?;
+    put(&mut out, "storage_set_id", &canonical_set_id()?)?;
+    put(&mut out, "rows", book.names.join(",").as_bytes())?;
+    for (k, t) in tokens.iter().enumerate() {
+        put(&mut out, &format!("token_policy{k}"), &t.policy)?;
+    }
+    out.extend(book.out);
+    println!("sofi_route_owner.bin: {} bytes, {} rows", out.len(), book.names.len());
+    kept_vector("sofi_route_owner.bin", &out)
+}

@@ -575,7 +575,7 @@ fn swap_with(issuer: &Trader, t: &Trader, amount_in: u64, extra: Extra, kind: Se
     objects_map.insert(derive::trader_pre_balance_addr(&pre_balance), pre_balance.encode());
     objects.push(pre_balance.encode());
     objects.push(setup_env.clone());
-    objects.extend(tokens.iter().map(|(_, b)| b.clone()));
+    objects.extend(tokens.iter().filter(|(_, b)| !b.is_empty()).map(|(_, b)| b.clone()));
     let admitted = match sofi_fid {
         Some(fulfillment_id) => AdmittedEconomicPosition::ResolvedSofi {
             economic_position: setup_pos,
@@ -1297,7 +1297,20 @@ struct Route {
     objects: Vec<Vec<u8>>,
 }
 
-fn route(t: &Trader, amount_in: u64, kind: RouteKind) -> Result<Route, String> {
+/// The route's vaults' owner and tokens: the fixture owner (no key) at `P_CREATE + j` with the trader's tokens, or a
+/// keyed owner whose register created the tokens and the vaults (`vectors/sofi_route_owner.bin`).
+struct RouteOwner {
+    genesis: D32,
+    device: D32,
+    /// Vault j's creation position.
+    create: [u64; 2],
+    /// The three tokens, Core's order: commit and policy bytes (none for a pre-rooted token, ERA).
+    tokens: Vec<(D32, Vec<u8>)>,
+    /// Vault j's genesis reserves.
+    reserves: [(u64, u64); 2],
+}
+
+fn fixture_owner(t: &Trader) -> RouteOwner {
     let mut tokens: Vec<(D32, Vec<u8>)> = (0..3u8)
         .map(|i| {
             let b = token_policy_bytes(t, i);
@@ -1305,9 +1318,19 @@ fn route(t: &Trader, amount_in: u64, kind: RouteKind) -> Result<Route, String> {
         })
         .collect();
     tokens.sort();
-    let token_policies: BTreeMap<D32, Vec<u8>> = tokens.iter().cloned().collect();
+    RouteOwner { genesis: OWNER_G, device: OWNER_DEV, create: [P_CREATE, P_CREATE + 1], tokens, reserves: [(RESERVE_A, RESERVE_B); 2] }
+}
 
-    // Vault j: the pair (token j, token j + 1), created by the owner at P_CREATE + j.
+fn route(t: &Trader, amount_in: u64, kind: RouteKind) -> Result<Route, String> {
+    route_with(t, amount_in, kind, &fixture_owner(t))
+}
+
+fn route_with(t: &Trader, amount_in: u64, kind: RouteKind, owner: &RouteOwner) -> Result<Route, String> {
+    let tokens = owner.tokens.clone();
+    let token_policies: BTreeMap<D32, Vec<u8>> = tokens.iter().filter(|t| !t.1.is_empty()).cloned().collect();
+    let (owner_g, owner_dev) = (owner.genesis, owner.device);
+
+    // Vault j: the pair (token j, token j + 1), created by the owner at its creation position j.
     let mut made = Vec::new();
     for j in 0..2usize {
         let (a, b) = (tokens[j].0, tokens[j + 1].0);
@@ -1315,38 +1338,38 @@ fn route(t: &Trader, amount_in: u64, kind: RouteKind) -> Result<Route, String> {
         let fee = FeePolicy::new(FEE_BPS).map_err(why("a fee policy"))?;
         let release = ReleasePolicy::beta_owner_local_full_close();
         let policies = [market.encode(), fee.encode(), release.encode()];
-        let create = P_CREATE + j as u64;
+        let create = owner.create[j];
         let state = VaultStateLeaf {
-            owner_genesis: OWNER_G,
-            owner_device_id: OWNER_DEV,
+            owner_genesis: owner_g,
+            owner_device_id: owner_dev,
             create_position: create,
             market_policy: policy_addr(class::MARKET_POLICY, &policies[0])?,
             fee_policy: policy_addr(class::FEE_POLICY, &policies[1])?,
             release_policy: policy_addr(class::RELEASE_POLICY, &policies[2])?,
             storage_set_id: set_id()?,
             generation: 0,
-            reserve_a: RESERVE_A,
-            reserve_b: RESERVE_B,
+            reserve_a: owner.reserves[j].0,
+            reserve_b: owner.reserves[j].1,
             status: VAULT_STATUS_ACTIVE,
         };
-        let gp = VaultGenesisPreimage { owner_genesis: OWNER_G, owner_device_id: OWNER_DEV, create_position: create, state: state.clone() };
+        let gp = VaultGenesisPreimage { owner_genesis: owner_g, owner_device_id: owner_dev, create_position: create, state: state.clone() };
         let vault_id = gp.vault_id();
         let genesis_root = dsm::sofi::lineage::genesis_root(&vault_id, &state).map_err(why("R_0"))?;
         let genesis_preimage = gp.encode().map_err(why("a genesis preimage"))?;
-        let creation = dsm::sofi::wire::VaultCreation { vault_id, genesis_root, amount_a: RESERVE_A, amount_b: RESERVE_B };
+        let creation = dsm::sofi::wire::VaultCreation { vault_id, genesis_root, amount_a: owner.reserves[j].0, amount_b: owner.reserves[j].1 };
         let owner_op = Operation::SofiVaultCreate {
             genesis_preimage: genesis_preimage.clone(),
             creation: creation.encode(),
             market_policy_preimage: policies[0].clone(),
             funding_a_policy_commit: a,
             funding_b_policy_commit: b,
-            funding_policies: vec![tokens[j].1.clone(), tokens[j + 1].1.clone()],
+            funding_policies: [&tokens[j].1, &tokens[j + 1].1].into_iter().filter(|p| !p.is_empty()).cloned().collect(),
             signature: Vec::new(),
         };
         let accepted = kept_genesis_accepted(
             NETWORK,
             &genesis_preimage,
-            &KeptOwnerCreation { genesis: OWNER_G, device_id: OWNER_DEV, position: create, operation: owner_op },
+            &KeptOwnerCreation { genesis: owner_g, device_id: owner_dev, position: create, operation: owner_op },
             &token_policies,
         )
         .map_err(why("a genesis Core accepts"))?;
@@ -1383,8 +1406,9 @@ fn route(t: &Trader, amount_in: u64, kind: RouteKind) -> Result<Route, String> {
         if tree.root() != v.genesis_root {
             return Err("a vault's one-leaf tree is not R_0".into());
         }
-        let out = constant_product_output_classified(amount, RESERVE_A, RESERVE_B, FEE_BPS).map_err(why("a hop's output"))?;
-        let post = VaultStateLeaf { generation: 1, reserve_a: RESERVE_A + amount, reserve_b: RESERVE_B - out, ..state.clone() };
+        let (ra, rb) = owner.reserves[j];
+        let out = constant_product_output_classified(amount, ra, rb, FEE_BPS).map_err(why("a hop's output"))?;
+        let post = VaultStateLeaf { generation: 1, reserve_a: ra + amount, reserve_b: rb - out, ..state.clone() };
         let mut entries = vec![
             CoreEntry::Mutation {
                 key: state_key,
@@ -1516,7 +1540,7 @@ fn route(t: &Trader, amount_in: u64, kind: RouteKind) -> Result<Route, String> {
     }
     objects_map.insert(derive::trader_pre_balance_addr(&pre_balance), pre_balance.encode());
     objects.push(pre_balance.encode());
-    objects.extend(tokens.iter().map(|(_, b)| b.clone()));
+    objects.extend(tokens.iter().filter(|(_, b)| !b.is_empty()).map(|(_, b)| b.clone()));
     let mut setups = BTreeMap::new();
     let mut setup_lineages = BTreeMap::new();
     for (setup_ref, s) in &named {
@@ -1679,9 +1703,60 @@ impl Route {
 /// - `m_route_closure`: the same with the closure carrying both setups; realized.
 /// - `m_shared_setup`: both legs naming the first vault's setup, which the closure carries; conformance Invalid (item
 ///   7: the second leg's setup names another vault), validation `Invalid(SetupNotThisVault)`, resolution invalid.
+/// One route row as the routes vector writes it: Core's recognition, conformance, validation and verdict (as `want`
+/// names), the exercise, the claim, T°, E, each leg's vault and setup, the objects validation reads; `extra` fields
+/// after.
+fn route_row(out: &mut Vec<u8>, name: &str, r: &Route, kind: RouteKind, want: &str, extra: &[(String, Vec<u8>)]) -> Result<(), String> {
+    use dsm::sofi::conformance::fulfillment_conformance;
+    let bytes = r.exercise()?.encode();
+    let recognized = recognize_exercise(&bytes).is_some();
+    let claim = r.claim()?;
+    let conformance = format!("{:?}", fulfillment_conformance(&r.fulfillment, &r.signature, &r.conformance_evidence()));
+    let validation = format!("{:?}", dsm::sofi::validation::validate(&r.precommit, &r.preimage, &r.evidence));
+    let (verdict, root_after) = r.verdict(&bytes, &claim)?;
+    eprintln!("SM {name}: recognized={recognized} conformance={conformance} validation={validation} verdict={verdict}");
+    if !recognized || !verdict.starts_with(want) {
+        return Err(format!("{name}: Core's verdict {verdict} (recognized {recognized}), the row names {want}"));
+    }
+    match (want, kind) {
+        ("realized", _) if root_after == Some(*r.precommit.realize_root()) && validation == "Ok(())" && conformance == "Ok(Valid)" => {}
+        ("invalid", RouteKind::SharedSetup)
+            if validation == "Err(Invalid(SetupNotThisVault))" && conformance.starts_with("Ok(Invalid(") => {}
+        _ => return Err(format!("{name}: Core's verdicts are not the row's: {conformance}, {validation}, {verdict}")),
+    }
+    let mut fields = vec![
+        ("kind".to_string(), b"position".to_vec()),
+        ("exercise".to_string(), bytes.clone()),
+        ("recognized".to_string(), b"yes".to_vec()),
+        ("claim".to_string(), claim),
+        ("core".to_string(), r.trader_core.encode().map_err(why("T°"))?),
+        ("e".to_string(), r.e.to_vec()),
+        ("legs".to_string(), (r.vaults.len() as u32).to_be_bytes().to_vec()),
+    ];
+    for (i, (v, s)) in r.vaults.iter().zip(&r.setups).enumerate() {
+        fields.push((format!("vault{i}"), v.vault_id.to_vec()));
+        fields.push((format!("genesis_root{i}"), v.genesis_root.to_vec()));
+        fields.push((format!("genesis_preimage{i}"), v.genesis_preimage.clone()));
+        fields.push((format!("setup{i}"), s.env.clone()));
+        fields.push((format!("setup_pos{i}"), s.pos.to_be_bytes().to_vec()));
+        fields.push((format!("setup_claim{i}"), s.claim.clone()));
+    }
+    fields.push(("objs".to_string(), (r.objects.len() as u32).to_be_bytes().to_vec()));
+    for (i, obj) in r.objects.iter().enumerate() {
+        fields.push((format!("obj{i}"), obj.clone()));
+    }
+    fields.push(("conformance".to_string(), conformance.into_bytes()));
+    fields.push(("validation".to_string(), validation.into_bytes()));
+    fields.push(("verdict".to_string(), verdict.into_bytes()));
+    fields.extend(extra.iter().cloned());
+    for (field, value) in fields {
+        put(out, &format!("{name}_{field}"), &value);
+    }
+    Ok(())
+}
+
 #[test]
 fn sofi_routes_with_cores_verdicts() -> Result<(), String> {
-    use dsm::sofi::conformance::fulfillment_conformance;
     let t = trader(0xA1)?;
     let mut out = Vec::new();
     let mut names = Vec::new();
@@ -1691,55 +1766,72 @@ fn sofi_routes_with_cores_verdicts() -> Result<(), String> {
         ("m_shared_setup", RouteKind::SharedSetup, "invalid"),
     ] {
         let r = route(&t, 1_000, kind)?;
-        let bytes = r.exercise()?.encode();
-        let recognized = recognize_exercise(&bytes).is_some();
-        let claim = r.claim()?;
-        let conformance = format!("{:?}", fulfillment_conformance(&r.fulfillment, &r.signature, &r.conformance_evidence()));
-        let validation = format!("{:?}", dsm::sofi::validation::validate(&r.precommit, &r.preimage, &r.evidence));
-        let (verdict, root_after) = r.verdict(&bytes, &claim)?;
-        eprintln!("SM {name}: recognized={recognized} conformance={conformance} validation={validation} verdict={verdict}");
-        if !recognized || !verdict.starts_with(want) {
-            return Err(format!("{name}: Core's verdict {verdict} (recognized {recognized}), the row names {want}"));
-        }
-        match (want, kind) {
-            ("realized", _) if root_after == Some(*r.precommit.realize_root()) && validation == "Ok(())" && conformance == "Ok(Valid)" => {}
-            ("invalid", RouteKind::SharedSetup)
-                if validation == "Err(Invalid(SetupNotThisVault))" && conformance.starts_with("Ok(Invalid(") => {}
-            _ => return Err(format!("{name}: Core's verdicts are not the row's: {conformance}, {validation}, {verdict}")),
-        }
-        let mut fields = vec![
-            ("kind".to_string(), b"position".to_vec()),
-            ("exercise".to_string(), bytes.clone()),
-            ("recognized".to_string(), b"yes".to_vec()),
-            ("claim".to_string(), claim),
-            ("core".to_string(), r.trader_core.encode().map_err(why("T°"))?),
-            ("e".to_string(), r.e.to_vec()),
-            ("legs".to_string(), (r.vaults.len() as u32).to_be_bytes().to_vec()),
-        ];
-        for (i, (v, s)) in r.vaults.iter().zip(&r.setups).enumerate() {
-            fields.push((format!("vault{i}"), v.vault_id.to_vec()));
-            fields.push((format!("genesis_root{i}"), v.genesis_root.to_vec()));
-            fields.push((format!("genesis_preimage{i}"), v.genesis_preimage.clone()));
-            fields.push((format!("setup{i}"), s.env.clone()));
-            fields.push((format!("setup_pos{i}"), s.pos.to_be_bytes().to_vec()));
-            fields.push((format!("setup_claim{i}"), s.claim.clone()));
-        }
-        fields.push(("objs".to_string(), (r.objects.len() as u32).to_be_bytes().to_vec()));
-        for (i, obj) in r.objects.iter().enumerate() {
-            fields.push((format!("obj{i}"), obj.clone()));
-        }
-        fields.push(("conformance".to_string(), conformance.into_bytes()));
-        fields.push(("validation".to_string(), validation.into_bytes()));
-        fields.push(("verdict".to_string(), verdict.into_bytes()));
-        for (field, value) in fields {
-            put(&mut out, &format!("{name}_{field}"), &value);
-        }
+        route_row(&mut out, name, &r, kind, want, &[])?;
         names.push(name);
     }
     let mut all = Vec::new();
     put(&mut all, "rows", names.join(",").as_bytes());
     all.extend_from_slice(&out);
     kept_vector("sofi_route.bin", &all)
+}
+
+/// The routes over a keyed owner's vaults (`vectors/sofi_route_keyed.bin`, the routes vector's layout): the vaults
+/// register O created at `o4` and `o5` of `vectors/sofi_route_owner.bin` (its two tokens and ERA between them, its
+/// genesis and device, its creation positions, the vaults' reserves), traded through as `m_route` (`k_route`) and `m_route_closure` (`k_route_closure`); both
+/// Core-realized. Each leg also names its vault's creation row of the owner's vector (`creation_row{i}`), whose step
+/// the economic engine proves, and its unsigned creation head (`creation_head{i}`).
+#[test]
+fn sofi_routes_keyed_owner_with_cores_verdicts() -> Result<(), String> {
+    let kept = std::fs::read(format!("{}/vectors/sofi_route_owner.bin", env!("CARGO_MANIFEST_DIR"))).map_err(why("the owner's vector"))?;
+    let o = fields_of(&kept)?;
+    let get = |k: &str| o.get(k).cloned().ok_or_else(|| format!("the owner's vector has no {k}"));
+    let d32 = |k: &str| -> Result<D32, String> { get(k)?.try_into().map_err(|_| format!("{k} is not 32 bytes")) };
+    // The tokens in Core's order: the owner's two (their policies carried) and ERA (pre-rooted) between them.
+    let era = dsm::core::token::token_state_manager::era_policy_commit();
+    let mut tokens = vec![(era, Vec::new())];
+    for k in 0..2 {
+        let b = get(&format!("token_policy{k}"))?;
+        tokens.push((domain_hash_bytes(TAG_DSM_POLICY, &b), b));
+    }
+    tokens.sort();
+    if tokens[1].0 != era || !tokens.windows(2).all(|w| w[0].0 < w[1].0) {
+        return Err("ERA is not between the owner's tokens".into());
+    }
+    let position = |row: &str| -> Result<u64, String> {
+        Ok(u64::from_be_bytes(get(&format!("{row}_position_prev"))?.try_into().map_err(|_| "a position")?) + 1)
+    };
+    let reserves = |row: &str| -> Result<(u64, u64), String> {
+        let preimage = VaultGenesisPreimage::decode(&get(&format!("{row}_genesis_preimage"))?).map_err(why("a genesis preimage"))?;
+        Ok((preimage.state.reserve_a, preimage.state.reserve_b))
+    };
+    let owner = RouteOwner {
+        genesis: d32("o4_genesis")?,
+        device: d32("o4_device")?,
+        create: [position("o4")?, position("o5")?],
+        tokens,
+        reserves: [reserves("o4")?, reserves("o5")?],
+    };
+    let t = trader(0xA1)?;
+    let mut out = Vec::new();
+    let mut names = Vec::new();
+    for (name, kind) in [("k_route", RouteKind::Honest), ("k_route_closure", RouteKind::ClosureSetups)] {
+        let r = route_with(&t, 1_000, kind, &owner)?;
+        let mut extra = Vec::new();
+        for (i, v) in r.vaults.iter().enumerate() {
+            let row = ["o4", "o5"].into_iter().find(|row| d32(&format!("{row}_vault_id")).ok() == Some(v.vault_id)).ok_or("a leg's vault the owner did not create")?;
+            if d32(&format!("{row}_genesis_root"))? != v.genesis_root {
+                return Err(format!("{row}: another genesis root"));
+            }
+            extra.push((format!("creation_row{i}"), row.as_bytes().to_vec()));
+            extra.push((format!("creation_head{i}"), get(&format!("{row}_head"))?));
+        }
+        route_row(&mut out, name, &r, kind, "realized", &extra)?;
+        names.push(name);
+    }
+    let mut all = Vec::new();
+    put(&mut all, "rows", names.join(",").as_bytes());
+    all.extend_from_slice(&out);
+    kept_vector("sofi_route_keyed.bin", &all)
 }
 
 // ── AttemptLive: pending the owner's decision (`vectors/sofi_attempt_live.bin`) ──
