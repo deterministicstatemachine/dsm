@@ -444,6 +444,29 @@ fn lt_hint(a: &[u8], b: &[u8]) -> Vec<F128> {
     (0..64).map(|k| F128::new(u64::from(k < d), 0)).collect()
 }
 
+/// `te_good`'s hints for the query against a branch's label: `te_eq`, and when they differ the first cell (or the
+/// length) that does, with its inverse.
+fn query_hints(label: &[u8], query: &[u8], out: &mut Vec<(String, Vec<F128>)>) {
+    let (z, one) = (F128::new(0, 0), F128::new(1, 0));
+    let eq = label == query;
+    out.push(("te_eq".into(), vec![F128::new(u64::from(eq), 0)]));
+    if !eq {
+        let lc = label_cells(label);
+        let qc = label_cells(query);
+        let mut sel = vec![z; 5];
+        let d = if label.len() != query.len() {
+            sel[0] = one;
+            inv(gp(label.len() as u64), gp(query.len() as u64))
+        } else {
+            let c = (0..4).find(|&c| lc[c] != qc[c]).expect("a cell differs");
+            sel[c + 1] = one;
+            inv(lc[c], qc[c])
+        };
+        out.push(("te_qs".into(), sel));
+        out.push(("te_inv".into(), vec![d]));
+    }
+}
+
 impl Image {
     pub fn start() -> Self {
         Image {
@@ -504,6 +527,29 @@ impl Image {
 
     pub fn digest(&self) -> D32 {
         state_digest(&self.cells(), [&self.address_stream(), &self.tau_stream()])
+    }
+
+    /// For the refusal tests only: the hints a branch step pops when the prover claims every rule of the branch holds
+    /// (stage 9), each taken from M's bytes as they stand (zero past M), the counts clamped to the ranges the claimed
+    /// path checks first. A branch that does not hold is then refused by a constraint of the claimed path, never by a
+    /// hint it lacks.
+    pub fn claimed_branch_hints(&self, mm: &[u8], query: &[u8]) -> Vec<(String, Vec<F128>)> {
+        let byte = |i: u64| mm.get(i as usize).copied().unwrap_or(0);
+        let bytes = |a: u64, n: u64| (a..a + n).map(byte).collect::<Vec<u8>>();
+        let u32_be = |a: u64| u32::from_be_bytes(bytes(a, 4).try_into().expect("4"));
+        let mut out: Vec<(String, Vec<F128>)> = vec![("te_fs".into(), vec![gp(9)])];
+        let ll = u64::from(u32_be(self.p).clamp(1, MAX_LABEL));
+        out.push(("te_mask".into(), (0..64).map(|k| F128::new(u64::from(k < ll), 0)).collect()));
+        let label = bytes(self.p + 4, ll);
+        out.push(("te_lt".into(), lt_hint(&self.prev, &label)));
+        let xs = self.p + 4 + ll;
+        let ns = u64::from(u32_be(xs).clamp(1, MAX_SIGNERS));
+        let key = |j: u64| bytes(xs + 4 + 70 * j + 6, 64);
+        for j in 1..ns {
+            out.push(("te_lt".into(), lt_hint(&key(j - 1), &key(j))));
+        }
+        query_hints(&label, query, &mut out);
+        out
     }
 
     fn fail_to_body(&mut self) {
@@ -655,24 +701,10 @@ impl Image {
                     let b = &branches[i];
                     let label = &o[b.label.clone()];
                     let eq = label == query;
-                    out.push(("te_eq".into(), vec![bit(eq)]));
+                    query_hints(label, query, &mut out);
                     if eq {
                         self.found =
                             Some((o[b.recipient..b.recipient + 32].try_into().expect("32"), o[b.recipient + 32..b.end].try_into().expect("32")));
-                    } else {
-                        let lc = label_cells(label);
-                        let qc = label_cells(query);
-                        let mut sel = vec![z; 5];
-                        let d = if label.len() != query.len() {
-                            sel[0] = one;
-                            inv(gp(label.len() as u64), gp(query.len() as u64))
-                        } else {
-                            let c = (0..4).find(|&c| lc[c] != qc[c]).expect("a cell differs");
-                            sel[c + 1] = one;
-                            inv(lc[c], qc[c])
-                        };
-                        out.push(("te_qs".into(), sel));
-                        out.push(("te_inv".into(), vec![d]));
                     }
                     let mut tau = self.tau.take().expect("tau runs");
                     tau.absorb(&o[b.at..b.label.end]);
@@ -837,14 +869,11 @@ impl Plan {
         for step in &seg.steps {
             w.push("te_op", one(gp(step.arm)));
             if let (Some(true), arm::BRANCH) = (self.forged, step.arm) {
-                // A branch that does not hold claimed to hold: its stage 9, then its honest hints.
-                let mut honest = Streams::default();
-                s.step(&mm, &self.query, step.to, Some(&mut honest)).expect("the plan's step");
-                for (name, entries) in honest.into_entries() {
-                    for e in entries {
-                        w.push(&name, if name == "te_fs" { vec![gp(9)] } else { e });
-                    }
+                // Every branch claimed to hold: stage 9's hints from the bytes as they stand.
+                for (name, e) in s.claimed_branch_hints(&mm, &self.query) {
+                    w.push(&name, e);
                 }
+                s.step(&mm, &self.query, step.to, None).expect("the plan's step");
                 continue;
             }
             if let (Some(claim), arm::HEAD) = (self.forged, step.arm) {

@@ -42,15 +42,26 @@ fn seg_program() -> &'static isa::Program {
     })
 }
 
-fn run_segment(m: &[u8], plan: &Plan, k: usize, io: [F128; 8]) -> Result<(usize, usize), String> {
+/// Why a segment has no run: refused by a constraint (`Constraint`), or for want of a hint or another reason
+/// (`Other`), which no refusal test counts.
+#[derive(Debug)]
+pub enum NoRun {
+    Constraint(String),
+    Other(String),
+}
+
+fn run_segment(m: &[u8], plan: &Plan, k: usize, io: [F128; 8]) -> Result<(usize, usize), NoRun> {
     let mut w = Streams::default();
     plan.hints(m, k, &mut w);
     let mut w = w.into_entries();
     w.insert("t_io".to_string(), vec![io.to_vec()]);
     let witness: Vec<(String, Vec<Vec<F128>>)> = w.into_iter().collect();
-    let run = lean_vm_core::cpu::execute(seg_program(), &witness, [F128::new(0, 0); 2]).map_err(|e| format!("{e:?}"))?;
+    let run = lean_vm_core::cpu::execute(seg_program(), &witness, [F128::new(0, 0); 2]).map_err(|e| match e.fault {
+        lean_vm_core::cpu::Fault::Witness(_) => NoRun::Other(format!("{e}")),
+        _ => NoRun::Constraint(format!("{e}")),
+    })?;
     if !run.unconstrained_reads.is_empty() {
-        return Err(format!("{} cells read before anything wrote them", run.unconstrained_reads.len()));
+        return Err(NoRun::Other(format!("{} cells read before anything wrote them", run.unconstrained_reads.len())));
     }
     Ok((run.cycles, run.mem_used))
 }
@@ -123,20 +134,29 @@ fn sofi_terms_every_object_is_read_in_segments_and_a_forged_read_is_refused() {
         for k in 0..plan.segments.len() {
             let (from, to) = plan.digests(k, &fact);
             let io = statement(k == 0, k + 1 == plan.segments.len(), &from, &to);
-            let (cycles, mem) = run_segment(m, &plan, k, io).unwrap_or_else(|e| panic!("{} segment {k}: {e}", row.name));
+            let (cycles, mem) = run_segment(m, &plan, k, io).unwrap_or_else(|e| panic!("{} segment {k}: {e:?}", row.name));
             worst_mem = worst_mem.max(mem);
             worst_cycles = worst_cycles.max(cycles);
         }
         read += 1;
-        // The read claiming the reverse of what the bytes say: no run of the segments.
+        // The read claiming the reverse of what the bytes say, with every hint its claimed path pops: a constraint
+        // refuses it, and no segment stops for want of a hint.
         let mut forged = plan.clone();
         forged.forged = Some(!r.decodes);
-        let ran = (0..forged.segments.len()).all(|k| {
+        let mut by_constraint = 0;
+        for k in 0..forged.segments.len() {
             let (from, to) = forged.digests(k, &fact);
             let io = statement(k == 0, k + 1 == forged.segments.len(), &from, &to);
-            std::panic::catch_unwind(|| run_segment(m, &forged, k, io)).map_or(false, |r| r.is_ok())
-        });
-        assert!(!ran, "{}: a read claiming decodes={} runs", row.name, !r.decodes);
+            match run_segment(m, &forged, k, io) {
+                Ok(_) => {}
+                Err(NoRun::Constraint(e)) => {
+                    eprintln!("ST {:18} forged decodes={} segment {k} refused: {e}", row.name, !r.decodes);
+                    by_constraint += 1;
+                }
+                Err(NoRun::Other(e)) => panic!("{}: a forged read stops on something other than a constraint: {e}", row.name),
+            }
+        }
+        assert!(by_constraint > 0, "{}: a read claiming decodes={} runs", row.name, !r.decodes);
         refused += 1;
         eprintln!("ST {:18} bytes={} segments={} decodes={} found={}", row.name, m.len() - 6, plan.segments.len(), r.decodes, r.recipient.is_some());
     }
