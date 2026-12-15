@@ -223,6 +223,59 @@ enum Mut {
     MissingState,
     /// The evidence lacks the pre-balance's bytes (Incomplete).
     MissingPb,
+    // The vault side's own rows (piece 5, `sofi_ws.bin`), each on the first vault.
+    /// The hop trades token b for token a.
+    InIsB,
+    /// The hop's input is a token outside the vault's pair.
+    Pair,
+    /// The second hop of a chain trades a token for itself.
+    PairSame,
+    /// The input is too small to move the pool: the price rounds to zero.
+    PriceZeroOut,
+    /// The price's product passes 2^128.
+    PriceOverflow,
+    /// The vault's output reserve is zero.
+    ReserveZero,
+    /// The hop's input is zero.
+    AmountInZero,
+    /// The input reserve plus the input passes 2^64.
+    ReserveInOverflow,
+    /// The vault's generation is the largest u64.
+    GenMax,
+    /// The core states another pre value for the vault's state leaf.
+    WsPre,
+    /// The core holds a third entry, a read of another key.
+    WsExtra,
+    /// The core holds the state mutation only.
+    WsOne,
+    /// The core reads the relationship key instead of advancing the relationship.
+    WsRead,
+    /// The core's relationship entry names another vault.
+    WsOtherRel,
+    /// The core's mutation is of another key.
+    WsOtherKey,
+    /// The core's relationship entry names another trader.
+    RelId,
+}
+
+impl Mut {
+    /// The first vault's reserves, the hop's input and whether the trader holds exactly what it spends.
+    fn reserves(self) -> (u64, u64) {
+        match self {
+            Mut::PriceZeroOut => (1 << 40, RESERVE_B),
+            Mut::PriceOverflow => (1 << 62, 1 << 63),
+            Mut::ReserveZero => (RESERVE_A, 0),
+            Mut::ReserveInOverflow => (u64::MAX - 10, RESERVE_B),
+            _ => (RESERVE_A, RESERVE_B),
+        }
+    }
+    fn amount_in(self) -> u64 {
+        match self {
+            Mut::PriceOverflow | Mut::ReserveInOverflow => 1 << 62,
+            Mut::AmountInZero => 0,
+            _ => 1_000,
+        }
+    }
 }
 
 struct Built {
@@ -264,6 +317,45 @@ fn escrow_terms(token: D32, recipient: (D32, D32)) -> Result<EscrowTerms, String
     let signer = EscrowSigner::new(SIG_ALG, &[0x42; 64]).map_err(why("a signer"))?;
     let outcome = EscrowOutcome::new(OUTCOME, vec![signer]).map_err(why("an outcome"))?;
     EscrowTerms::new(token, Y, vec![EscrowBranch::new(outcome, recipient.0, recipient.1)]).map_err(why("terms"))
+}
+
+/// The first vault's core entries as a vault side row changes them (state mutation first, relationship second).
+fn ws_entries(entries: &mut Vec<CoreEntry>, m: Mut, v: &Vault, other: &Trader) -> Result<(), String> {
+    let path = |k: &D32| v.tree.siblings(k).to_vec();
+    match m {
+        Mut::WsPre => {
+            if let CoreEntry::Mutation { pre, .. } = &mut entries[0] {
+                *pre = [0xEE; 32];
+            }
+        }
+        Mut::WsExtra => entries.push(CoreEntry::Read { key: [0x97; 32], value: ABSENT_LEAF, path: path(&[0x97; 32]) }),
+        Mut::WsOne => {
+            entries.pop();
+        }
+        Mut::WsRead => {
+            let key = entries[1].key();
+            entries[1] = CoreEntry::Read { key, value: ABSENT_LEAF, path: path(&key) };
+        }
+        Mut::WsOtherRel => {
+            if let CoreEntry::Relationship { genesis, device_id, base, .. } = entries[1].clone() {
+                let key = derive::relationship_key(&genesis, &device_id, &[0x99; 32]);
+                entries[1] = CoreEntry::Relationship { genesis, device_id, vault_id: [0x99; 32], base, path: path(&key) };
+            }
+        }
+        Mut::WsOtherKey => {
+            if let CoreEntry::Mutation { pre, post, .. } = entries[0].clone() {
+                entries[0] = CoreEntry::Mutation { key: [0x98; 32], pre, post, path: path(&[0x98; 32]) };
+            }
+        }
+        Mut::RelId => {
+            if let CoreEntry::Relationship { genesis, vault_id, base, .. } = entries[1].clone() {
+                let key = derive::relationship_key(&genesis, &other.device, &vault_id);
+                entries[1] = CoreEntry::Relationship { genesis, device_id: other.device, vault_id, base, path: path(&key) };
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_lines)]
@@ -329,7 +421,7 @@ fn build(t: &Trader, other: &Trader, shape: Shape, m: Mut) -> Result<Built, Stri
                 slots[k] = addr;
                 objs.push((addr, bytes));
             }
-            let reserves = if shape == Shape::Release { (ESCROWED, 0) } else { (RESERVE_A, RESERVE_B) };
+            let reserves = if shape == Shape::Release { (ESCROWED, 0) } else { m.reserves() };
             (objs, slots, vec![a, b], reserves)
         };
         let state = VaultStateLeaf {
@@ -340,7 +432,7 @@ fn build(t: &Trader, other: &Trader, shape: Shape, m: Mut) -> Result<Built, Stri
             fee_policy: slots[1],
             release_policy: slots[2],
             storage_set_id: if m == Mut::Scope { [0x5C; 32] } else { set },
-            generation: 3,
+            generation: if m == Mut::GenMax { u64::MAX } else { 3 },
             reserve_a: reserves.0,
             reserve_b: reserves.1,
             status: if m == Mut::Retired { VAULT_STATUS_RETIRED } else { VAULT_STATUS_ACTIVE },
@@ -381,32 +473,35 @@ fn build(t: &Trader, other: &Trader, shape: Shape, m: Mut) -> Result<Built, Stri
     // The movements: hops (swap), or the terminal credits.
     let mut hops = vec![];
     let mut posts = vec![];
-    let mut amount = 1_000u64;
+    let mut amount = m.amount_in();
     let amount_in = amount;
     for (k, &j) in hop_order.iter().enumerate() {
         let v = &vaults[j];
         if matches!(shape, Shape::Close | Shape::Release) {
             let s = &v.state;
-            let gen = s.generation + 1;
+            let gen = s.generation.wrapping_add(1);
             posts.push(VaultStateLeaf { generation: gen, reserve_a: 0, reserve_b: 0, status: VAULT_STATUS_RETIRED, ..s.clone() });
             continue;
         }
         let a_in = if shape == Shape::Split2 { amount_in } else { amount };
-        let mut out = constant_product_output_classified(a_in, RESERVE_A, RESERVE_B, FEE_BPS).map_err(why("a hop's output"))?;
+        let s = &v.state;
+        let in_b = m == Mut::InIsB;
+        let (r_in, r_out) = if in_b { (s.reserve_b, s.reserve_a) } else { (s.reserve_a, s.reserve_b) };
+        // A row whose price Core refuses states an output of 1.
+        let mut out = constant_product_output_classified(a_in, r_in, r_out, FEE_BPS).unwrap_or(1);
         if m == Mut::Price && k == 0 {
             out += 1;
         }
-        let s = &v.state;
-        posts.push(VaultStateLeaf { generation: s.generation + 1, reserve_a: RESERVE_A + a_in, reserve_b: RESERVE_B - out, ..s.clone() });
-        hops.push(SwapHop {
-            vault_id: v.id,
-            parent_root: v.root,
-            setup_ref: refs[j],
-            token_in: v.tokens[0],
-            amount_in: a_in,
-            token_out: v.tokens[1],
-            amount_out: out,
-        });
+        let (new_in, new_out) = (r_in.wrapping_add(a_in), r_out.wrapping_sub(out));
+        let (reserve_a, reserve_b) = if in_b { (new_out, new_in) } else { (new_in, new_out) };
+        posts.push(VaultStateLeaf { generation: s.generation.wrapping_add(1), reserve_a, reserve_b, ..s.clone() });
+        let (token_in, token_out) = match m {
+            Mut::InIsB => (v.tokens[1], v.tokens[0]),
+            Mut::Pair if k == 0 => (tokens[2].0, v.tokens[1]),
+            Mut::PairSame if k == 1 => (v.tokens[0], v.tokens[0]),
+            _ => (v.tokens[0], v.tokens[1]),
+        };
+        hops.push(SwapHop { vault_id: v.id, parent_root: v.root, setup_ref: refs[j], token_in, amount_in: a_in, token_out, amount_out: out });
         amount = out;
     }
     // posts are in hop order; map back to vault order.
@@ -431,6 +526,9 @@ fn build(t: &Trader, other: &Trader, shape: Shape, m: Mut) -> Result<Built, Stri
             },
             CoreEntry::Relationship { genesis: G, device_id: t.device, vault_id: v.id, base, path: v.tree.siblings(&rel_key).to_vec() },
         ];
+        if j == 0 {
+            ws_entries(&mut entries, m, v, other)?;
+        }
         entries.sort_by_key(|e| e.key());
         cores.push(DlvCore::new(v.id, v.root, G, t.device, base, entries).map_err(why("a DLV core"))?);
     }
@@ -445,7 +543,7 @@ fn build(t: &Trader, other: &Trader, shape: Shape, m: Mut) -> Result<Built, Stri
         Shape::Split2 => 2 * amount_in,
         _ => amount_in,
     };
-    let held_in = if m == Mut::Drain { spent } else { HELD };
+    let held_in = if m == Mut::Drain || spent > HELD { spent } else { HELD };
     // (token, pre amount, post amount)
     let mut moves: Vec<(D32, u64, u64)> = match shape {
         Shape::Close if escrow_vault => vec![(vaults[0].tokens[0], 0, vaults[0].state.reserve_a)],
@@ -1112,4 +1210,141 @@ fn sofi_validation_with_cores_verdicts() -> Result<(), String> {
         return Err(wrong.join("\n"));
     }
     kept_vector("sofi_val.bin", &out)
+}
+
+// ── piece 5: the vault side (`vectors/sofi_ws.bin`) ─────────────────────────────────────────────────────────────
+//
+// `rows` once, then for each row `{row}_ws` (the vault side's inputs and Core's side, one record for each DLV core
+// whose side Core computes: its vault's state is held and decodes, and in a swap the core's vault is a hop's and its
+// terms are a market) and `{row}_verdict` (Core's `validate`). A record, big-endian: B's branch (one byte: 0 swap,
+// 1 close, 2 release); a byte 1 and the hop (u32 index, vault, parent, setup, token in, amount in, token out, amount
+// out) for a swap, else a byte 0; the core (u32 index, vault, pre-root, G, DevID, relationship base, c_V) and its
+// entries (as `{row}_in`'s T° entries); the vault's state (as `{row}_ev`'s); a byte 1 and the market (token a,
+// token b, fee u32) for a swap, else a byte 0; the side's code: 0, or the first Invalid's discriminant of
+// `swap_vault_post` (or `retire_vault_post`) then of `check_vault_write_set` over the post state.
+
+/// The vault side's records of a row.
+fn ws_records(b: &Built) -> Result<Vec<u8>, String> {
+    let (pe, ev) = (&b.preimage, &b.evidence);
+    let (branch, hops) = match pe.settlement() {
+        SettlementBody::Swap { hops, .. } => (0u8, Some(hops)),
+        SettlementBody::Close { .. } => (1, None),
+        SettlementBody::Release { .. } => (2, None),
+    };
+    let mut w = W::default();
+    let mut n = 0;
+    for (j, c) in pe.dlv_cores().iter().enumerate() {
+        let Some(VaultLeafPre::State(s)) = ev.vault_leaves.get(&(*c.vault_id(), derive::vault_state_key(c.vault_id()))) else { continue };
+        let mut r = W::default();
+        r.b(branch);
+        let post = match hops {
+            Some(hops) => {
+                let Some((i, hop)) = hops.iter().enumerate().find(|(_, h)| h.vault_id == *c.vault_id()) else { continue };
+                let Ok(VaultTerms::Market(p)) = VaultTerms::resolve(ev, s) else { continue };
+                r.b(1);
+                r.u32(i);
+                for x in [&hop.vault_id, &hop.parent_root, &hop.setup_ref, &hop.token_in] {
+                    r.d(x);
+                }
+                r.u64(hop.amount_in);
+                r.d(&hop.token_out);
+                r.u64(hop.amount_out);
+                (dsm::sofi::validation::swap_vault_post(s, &p, hop, i), Some(p))
+            }
+            None => {
+                r.b(0);
+                (dsm::sofi::validation::retire_vault_post(s), None)
+            }
+        };
+        r.u32(j);
+        for x in [c.vault_id(), c.pre_root(), c.trader_genesis(), c.trader_device_id(), c.relationship_base()] {
+            r.d(x);
+        }
+        r.d(&derive::dlv_core_digest(&c.encode().map_err(why("V°"))?));
+        write_entries(&mut r, c.entries());
+        r.d(&s.owner_genesis);
+        r.d(&s.owner_device_id);
+        r.u64(s.create_position);
+        for x in [&s.market_policy, &s.fee_policy, &s.release_policy, &s.storage_set_id] {
+            r.d(x);
+        }
+        r.u64(s.generation);
+        r.u64(s.reserve_a);
+        r.u64(s.reserve_b);
+        r.0.extend_from_slice(&s.status.to_be_bytes());
+        match &post.1 {
+            Some(p) => {
+                r.b(1);
+                r.d(p.market.token_a());
+                r.d(p.market.token_b());
+                r.0.extend_from_slice(&p.fee.fee_bps().to_be_bytes());
+            }
+            None => r.b(0),
+        }
+        let code = match post.0 {
+            Ok(post) => write_set_code(c, &post, s)?,
+            Err(Refusal::Invalid(x)) => invalid_code(variant(&format!("{x:?}")))?,
+            Err(Refusal::Incomplete(m)) => return Err(format!("a side incomplete ({m:?})")),
+        };
+        r.b(code);
+        w.0.extend_from_slice(&r.0);
+        n += 1;
+    }
+    let mut out = W::default();
+    out.u32(n);
+    out.0.extend_from_slice(&w.0);
+    Ok(out.0)
+}
+
+/// The vault side's own rows: each changes the first vault's side (or a chain's second hop) from the honest
+/// operation, and Core's `validate` gives the side's reason first.
+const WS_ROWS: &[(&str, Shape, Mut, &str)] = &[
+    ("w_in_is_b", Shape::Swap1, Mut::InIsB, "valid"),
+    ("w_pair", Shape::Swap1, Mut::Pair, "invalid: TokenIsNotInTheVaultPair"),
+    ("w_pair_same", Shape::Chain2, Mut::PairSame, "invalid: TokenIsNotInTheVaultPair"),
+    ("w_price_zero_out", Shape::Swap1, Mut::PriceZeroOut, "invalid: PriceIsNotTheConstantProduct"),
+    ("w_price_overflow", Shape::Swap1, Mut::PriceOverflow, "invalid: PriceIsNotTheConstantProduct"),
+    ("w_reserve_zero", Shape::Swap1, Mut::ReserveZero, "invalid: PriceIsNotTheConstantProduct"),
+    ("w_amount_in_zero", Shape::Swap1, Mut::AmountInZero, "invalid: PriceIsNotTheConstantProduct"),
+    ("w_reserve_in_overflow", Shape::Swap1, Mut::ReserveInOverflow, "invalid: CheckedArithmetic"),
+    ("w_gen_max", Shape::Swap1, Mut::GenMax, "invalid: CheckedArithmetic"),
+    ("w_pre", Shape::Swap1, Mut::WsPre, "invalid: LeafPreValueMismatch"),
+    ("w_extra", Shape::Swap1, Mut::WsExtra, "invalid: WriteSetNotExact"),
+    ("w_one", Shape::Swap1, Mut::WsOne, "invalid: WriteSetNotExact"),
+    ("w_read", Shape::Swap1, Mut::WsRead, "invalid: WriteSetNotExact"),
+    ("w_other_rel", Shape::Swap1, Mut::WsOtherRel, "invalid: WriteSetNotExact"),
+    ("w_other_key", Shape::Swap1, Mut::WsOtherKey, "invalid: WriteSetNotExact"),
+    ("w_rel_id", Shape::Swap1, Mut::RelId, "invalid: RelationshipIdentityMismatch"),
+    ("w_chain2_post", Shape::Chain2, Mut::WsPost, "invalid: LeafPostValueMismatch"),
+    ("w_split2_pre", Shape::Split2, Mut::WsPre, "invalid: LeafPreValueMismatch"),
+    ("w_close_gen_max", Shape::Close, Mut::GenMax, "invalid: CheckedArithmetic"),
+    ("w_close_pre", Shape::Close, Mut::WsPre, "invalid: LeafPreValueMismatch"),
+    ("w_close_post", Shape::Close, Mut::WsPost, "invalid: LeafPostValueMismatch"),
+    ("w_close_extra", Shape::Close, Mut::WsExtra, "invalid: WriteSetNotExact"),
+    ("w_release_post", Shape::Release, Mut::WsPost, "invalid: LeafPostValueMismatch"),
+    ("w_release_rel_id", Shape::Release, Mut::RelId, "invalid: RelationshipIdentityMismatch"),
+];
+
+#[test]
+fn sofi_vault_sides_with_cores_verdicts() -> Result<(), String> {
+    let t = trader(0x31)?;
+    let other = trader(0x32)?;
+    let mut out = vec![];
+    let all: Vec<&(&str, Shape, Mut, &str)> = ROWS.iter().chain(WS_ROWS).collect();
+    let names: Vec<&str> = all.iter().map(|r| r.0).collect();
+    put(&mut out, "rows", names.join(",").as_bytes());
+    let mut wrong = vec![];
+    for (name, shape, m, want) in all {
+        let b = build(&t, &other, *shape, *m)?;
+        let got = verdict(&b);
+        if got != *want {
+            wrong.push(format!("{name}: Core gives {got}, the row wants {want}"));
+        }
+        put(&mut out, &format!("{name}_ws"), &ws_records(&b)?);
+        put(&mut out, &format!("{name}_verdict"), got.as_bytes());
+    }
+    if !wrong.is_empty() {
+        return Err(wrong.join("\n"));
+    }
+    kept_vector("sofi_ws.bin", &out)
 }

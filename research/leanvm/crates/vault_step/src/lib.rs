@@ -21,6 +21,7 @@ pub mod sofi_fold_program;
 pub mod sofi_object_program;
 pub mod sofi_terms_program;
 pub mod sofi_val_program;
+pub mod sofi_ws_program;
 pub mod sofi_setups_program;
 pub mod spx;
 pub mod authority_seg_program;
