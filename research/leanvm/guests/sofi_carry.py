@@ -428,8 +428,32 @@ def ca_pair(cv, ncg, own):
     own[GEN ** 28] = fc[GEN ** 16]
     own[GEN ** 29] = fx[GEN ** 39]
     own[GEN ** 30] = fc[GEN ** 17]
-    for i in unroll(31, EC_CELLS):
-        own[GEN ** i] = 0
+    # For the ladder (S1): F_val's FP_op less P's legs' elements (tag 2, which the ladder multiplies in from the legs'
+    # items the carry states), (z + E1) FP_op(exercise) (z + 11 + al), E1 = horner(al, [1, G, D, p, the void root, P's
+    # storage set, the realize root, g^legs]) from the claim and the exercise; the parent bit's element is a member's
+    # (1), so the ladder's equality with F_val's FP_op holds only when validation found P's parent reference in the
+    # closure (conformance item 1). Then the exercise's DLV folds, balances and cores' products, which the ladder opens.
+    z = fc[GEN ** 10]
+    al = fc[GEN ** 11]
+    eb = HeapBuf(14)
+    eb[1] = 1
+    for i in unroll(0, 4):
+        eb[GEN ** (1 + i)] = fc[GEN ** (6 + i)]
+    eb[GEN ** 5] = fc[GEN ** 16]
+    for i in unroll(0, 2):
+        eb[GEN ** (6 + i)] = fc[GEN ** (14 + i)]
+        eb[GEN ** (8 + i)] = fc[GEN ** (28 + i)]
+        eb[GEN ** (10 + i)] = fc[GEN ** (12 + i)]
+    eb[GEN ** 12] = fx[GEN ** 25]
+    ac = StackBuf(13)
+    ac[0] = eb[GEN ** 12]
+    for i in unroll(0, 12):
+        ac[i + 1] = eb[GEN ** (11 - i)] + al * ac[i]
+    own[GEN ** 31] = (z + ac[12]) * fx[GEN ** 44] * (z + 11 + al)
+    for i in unroll(0, 2):
+        own[GEN ** (32 + i)] = fx[GEN ** (40 + i)]
+        own[GEN ** (34 + i)] = fx[GEN ** (42 + i)]
+        own[GEN ** (36 + i)] = fx[GEN ** (45 + i)]
     return
 
 

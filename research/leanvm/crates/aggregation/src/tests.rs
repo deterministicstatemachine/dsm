@@ -255,6 +255,10 @@ const FIRST_PROGRAM_IV: &str = "7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa
 /// Re-pinned for the third program's seed after F_val states the release's outcome element and g^branch and F_ws the
 /// state's slots and the market (the ladder's facts); this program's source unchanged. Was
 /// 8c29dadb38434a13890b32f7ce44b827eb994b3f697202dce915677302f4f149.
+///
+/// Re-pinned for the third program's seed after the carry's facts node states the ladder's partial FP_op, the DLV
+/// folds, balances and cores' products (mark 19 cells 31-37); this program's source unchanged. Was
+/// df15b722ffbf3eb539250796894c88eb0f0975af86a76f1ffaaf41dcc8f02233.
 #[test]
 fn the_economic_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V2), SECOND_PROGRAM_IV);
@@ -447,14 +451,18 @@ fn the_economic_program_is_pinned() {
 /// Re-pinned for the ladder's facts: F_val's 10 cells (the release's outcome element, g^branch) and F_ws's 21 (the
 /// state's three slots, a swap's market). 343,725 instructions
 /// (349,719 compiled for 2^19). Was 1b273dfb5e2ae1407ea9f4d2c38db907b71dd942fba9fc3a53e47de85e6db8cc.
+///
+/// Re-pinned for the carry's facts node (mark 19) stating, for the ladder, F_val's FP_op less P's legs' elements and
+/// the exercise's DLV folds, balances and cores' products at cells 31-37. 343,779 instructions (349,773 compiled for
+/// 2^19). Was e7254aeb038237e1106019b79c512030390a8571c4f59f1bbc4df1b9030b7da9.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "e7254aeb038237e1106019b79c512030390a8571c4f59f1bbc4df1b9030b7da9";
+const THIRD_PROGRAM_IV: &str = "31396e79155e442e234f395cff34cb7bffcc0d2d8483cab0e4c712cd0c9a67ff";
 
-const SECOND_PROGRAM_IV: &str = "df15b722ffbf3eb539250796894c88eb0f0975af86a76f1ffaaf41dcc8f02233";
+const SECOND_PROGRAM_IV: &str = "528b84ad2d0b517a05434c99dd583fc715636dde771440a6e805eab65d75929e";
 
 /// Beta's vault program as the vault engine (`leanvm-b3`, main) computes its IV, measured on main's build.
 const BETA_VAULT_ENGINE_FIRST_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";

@@ -727,8 +727,29 @@ pub fn pair_cells(c: &claim::Resolved, x: &exercise::Resolved) -> Vec<F128> {
     v.push(F128::new(c.precommit_position, 0));
     v.push(x.setups_fingerprint);
     v.push(crate::program::gp(u64::from(c.parent_conditional)));
-    v.resize(36, F128::new(0, 0));
+    v.push(partial_fp_op(c, x));
+    for d in [&x.dlv_folds, &x.balances, &x.core_products] {
+        v.extend(cells(d));
+    }
+    debug_assert_eq!(v.len(), 36);
     v
+}
+
+/// F_val's FP_op less P's legs' elements (tag 2): `(z + E1) FP_op(exercise) (z + 11 + al)`, with E1 piece 4's tag 1
+/// element (`sofi_val_program::Op::elements`) from the claim and the exercise and the parent bit's element a
+/// member's.
+pub fn partial_fp_op(c: &claim::Resolved, x: &exercise::Resolved) -> F128 {
+    let [z, al] = cells(&c.fulfillment_id);
+    let mut e1 = vec![F128::new(1, 0)];
+    for d in [&c.genesis, &c.device] {
+        e1.extend(cells(d));
+    }
+    e1.push(F128::new(c.precommit_position, 0));
+    for d in [&c.void_root, &c.set_id, &c.realize_root] {
+        e1.extend(cells(d));
+    }
+    e1.push(crate::program::gp(x.witnesses));
+    (z + horner(al, &e1)) * x.fp_op * (z + horner(al, &[F128::new(11, 0), F128::new(1, 0)]))
 }
 
 /// The 32 bytes `cells` reads back to `(a, b)`.
