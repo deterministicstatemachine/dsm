@@ -46,6 +46,9 @@ const FUNCTIONS: &str =
 
 /// The anchor's key: `H(tag || 0)`.
 pub const TAG_ANCHOR: &[u8] = b"DSM/economic-proof/sofi-ladder/anchor/v1";
+
+/// Dv's key: `H(tag || 0)` ([`verdict_digest`]).
+pub const TAG_VERDICT: &[u8] = b"DSM/economic-proof/sofi-carry/signed-verdict/v1";
 /// AttemptLive's key: owed after the ladder when an attempt is above zero is `H(KAL || owed)`.
 pub const TAG_KAL: &[u8] = b"DSM/economic-proof/sofi-carry/attempt-live/v1";
 /// The ladder state's mark.
@@ -108,10 +111,22 @@ pub fn placeholders() -> BTreeMap<String, String> {
     };
     let mut out: BTreeMap<String, String> = BTreeMap::new();
     out.extend(pair("LD_KANC", &h(TAG_ANCHOR, &[])));
+    out.extend(pair("LD_KVER", &h(TAG_VERDICT, &[])));
     out.extend(pair("LD_KKAL", &h(TAG_KAL, &[])));
     out.extend(pair("LD_ERA", &era()));
     out.extend(pair("LD_EMPTY", blake3::hash(&[]).as_bytes()));
     out
+}
+
+/// Dv, a signed escrow leg's verdict digest (the carry's cells 36-37): the plain BLAKE3 of nine 16-byte cells, the
+/// key `H(TAG_VERDICT || 0)` (two cells), `K_verdict` (two cells, its 32 bytes in order), the queried outcome's
+/// label zero-padded to 64 bytes (four cells, in order) and `g^len` (one cell: the field element g to the label's
+/// length, as `F_terms` holds it). The ladder takes the same cells from `F_terms` (its cells 8-14).
+pub fn verdict_digest(f: &tp::Resolved) -> D32 {
+    let fc = f.fact_cells();
+    let mut v = cells(&h(TAG_VERDICT, &[])).to_vec();
+    v.extend_from_slice(&fc[8..15]);
+    plain(&v)
 }
 
 // ── the anchor (the carry's cells 14-15) ─────────────────────────────────────────────────────────────────────────
@@ -289,6 +304,8 @@ pub struct State {
     pub balances: D32,
     pub genesis: D32,
     pub device: D32,
+    /// The carry's Dv (cells 30-31).
+    pub verdict: D32,
 }
 
 impl State {
@@ -300,7 +317,7 @@ impl State {
         v.extend(self.products);
         v.extend([self.gcores, self.r_obj, self.s_obj, self.r_bal, self.s_bal]);
         v.extend([int(u64::from(self.rv)), int(u64::from(self.bal)), int(u64::from(self.az)), self.glegs, zero()]);
-        for d in [&self.balances, &self.genesis, &self.device] {
+        for d in [&self.balances, &self.genesis, &self.device, &self.verdict] {
             v.extend(cells(d));
         }
         v.resize(36, zero());
@@ -402,6 +419,7 @@ pub fn head(w: &Head<'_>) -> Result<State, Refused> {
         balances: x.balances,
         genesis: c.genesis,
         device: c.device,
+        verdict: k.verdict,
     })
 }
 
@@ -473,6 +491,9 @@ pub fn apply(s: &State, i: &Ingest) -> Result<State, Refused> {
             }
             if s.gbranch != gp(2) || query_element(al, f) != s.outcome {
                 return Err("the release's outcome is not the terms' query");
+            }
+            if verdict_digest(f) != s.verdict {
+                return Err("the carry's verdict digest (Dv) is not the signed terms' K_verdict and query");
             }
         }
         Ingest::Tp { .. } | Ingest::Era { .. } => {}

@@ -599,11 +599,12 @@ fn carry_hints(
     let unchecked = CARRY_UNCHECKED.get();
     #[cfg(not(test))]
     let unchecked = false;
-    let carry = match ca::check(w.claim, w.exercise, w.setups, w.vaults, w.parent, w.realized) {
+    let mut carry = match ca::check(w.claim, w.exercise, w.setups, w.vaults, w.parent, w.realized) {
         Ok(carry) => carry,
         Err(_) if unchecked => ca::statement(w.claim, w.exercise, w.setups, w.vaults, w.parent, w.realized),
         Err(why) => return Err(AggregateError::InvalidInput(why)),
     };
+    carry.verdict = signed_verdict();
     let unchecked_pair = unchecked;
     let want = carry_facts_statement(w.claim, w.exercise, unchecked_pair)?;
     let pair = child_economic.get(w.children[0]).copied().flatten();
@@ -662,6 +663,7 @@ pub fn carry_statement(carry: &ca::Carry) -> EconomicStatement {
         claim: carry.claim,
         owed: carry.owed,
         history: carry.history,
+        keys: carry.verdict,
         ..EconomicStatement::default()
     }
 }
@@ -724,6 +726,7 @@ fn ladder_forged_head(w: &ld::Head<'_>) -> ld::State {
         balances: w.exercise.balances,
         genesis: w.claim.genesis,
         device: w.claim.device,
+        verdict: w.carry.verdict,
     }
 }
 
@@ -882,7 +885,38 @@ fn chain_statement(s: &sp::Resolved, v: &ca::Vaults, leg: usize, statement: bool
     };
     #[cfg(not(feature = "econ-unify"))]
     let st = with_parent_cells(st, statement);
-    st
+    if statement { with_verdict_cells(st) } else { st }
+}
+
+thread_local! {
+    static SIGNED_VERDICT: std::cell::Cell<Option<[u8; 32]>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` (calls that prove a route's legs' creations chain and its carry) with `dv`
+/// (`sofi_ladder_program::verdict_digest` of its signed escrow leg's terms) as the Dv the signed leg's statement node
+/// states and the carry carries (cells 36-37); without it, zeros.
+pub fn with_signed_verdict<T>(dv: [u8; 32], f: impl FnOnce() -> T) -> T {
+    SIGNED_VERDICT.set(Some(dv));
+    let out = f();
+    SIGNED_VERDICT.set(None);
+    out
+}
+
+fn signed_verdict() -> [u8; 32] {
+    SIGNED_VERDICT.get().unwrap_or([0; 32])
+}
+
+/// A statement node's statement with Dv at cells 17-18.
+fn with_verdict_cells(st: EconomicStatement) -> EconomicStatement {
+    let dv = signed_verdict();
+    if dv == [0; 32] {
+        return st;
+    }
+    let mut c = crate::statement::econ_cells(&st);
+    let d = vault_step::program::cells(&dv);
+    c[17] = d[0];
+    c[18] = d[1];
+    cells_statement(st.kind, st.position, &c[2..])
 }
 
 /// The statement of a computed leg's binding node (`ca::bind_cells`).
@@ -1047,6 +1081,7 @@ fn carry_chain_hints(
         for (name, v) in ca::statement_hints(w.vaults, w.leg, ix) {
             push(&name, v);
         }
+        push("ca_tdv", vault_step::program::cells(&signed_verdict()).to_vec());
     } else {
         carry_flags(push, [false, false, true, false, false, false, false]);
         for (name, v) in ca::values_hints(w.vaults, [w.setups.trader.z, w.setups.trader.al], w.leg, ix) {

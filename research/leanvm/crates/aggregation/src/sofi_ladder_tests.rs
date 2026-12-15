@@ -393,15 +393,24 @@ fn a_keyed_owners_signed_release_discharges_through_the_terms_arm() {
         tally.worst = tally.worst.max(worst);
         assert_eq!(cr.legs.len(), 1, "{name}: one leg");
         let vs = ca::Vaults { pinned, creations: vec![real("o6", g("creation_head0"))] };
-        let end = chain(name, &sr, &vs, setups_run);
+        // Dv: the signed leg's verdict digest, K_verdict and the queried outcome of the terms the ladder takes.
+        let r = lr::row(name);
+        let dv = r.terms_verdict();
+        assert_ne!(dv, [0; 32], "{name}: a signed leg's Dv");
+        let setups_kept = setups_run.clone();
+        let end = crate::sofi::with_signed_verdict(dv, || chain(name, &sr, &vs, setups_run));
         let fw = CarryFactsWork { claim: &cr, exercise: &xr, children: [0, 1] };
         let (facts, s, ms) = node(vec![claim_run, exercise_run], SofiWork::CarryFacts(&fw), false).expect("the carry's facts");
         tally.add(name, "carry's facts", &s, ms);
-        let want = ca::check(&cr, &xr, &sr, &vs, &parent, true).unwrap_or_else(|why| panic!("{name}: {why}"));
+        let mut want = ca::check(&cr, &xr, &sr, &vs, &parent, true).unwrap_or_else(|why| panic!("{name}: {why}"));
+        want.verdict = dv;
         let work = CarryWork { claim: &cr, exercise: &xr, setups: &sr, vaults: &vs, parent: &parent, realized: true, children: [0, 1] };
-        let (kp, s, ms) = node(vec![facts, end], SofiWork::Carry(&work), false).unwrap_or_else(|e| panic!("{name}: the carry: {e}"));
+        let facts_kept = facts.clone();
+        let (kp, s, ms) = crate::sofi::with_signed_verdict(dv, || node(vec![facts, end], SofiWork::Carry(&work), false))
+            .unwrap_or_else(|e| panic!("{name}: the carry: {e}"));
         tally.add(name, "carry", &s, ms);
         let st = kp.0.economic.expect("the carry's statement");
+        assert_eq!(st.keys, dv, "{name}: the carry states Dv at cells 36-37");
         assert_eq!(st, carry_statement(&want), "{name}: the carry states the reference's carry");
         assert_eq!(st.witness, ca::creations_digest(&vs), "{name}: W names O's real T");
         let one = primitives::field::F128::new(1, 0);
@@ -411,7 +420,6 @@ fn a_keyed_owners_signed_release_discharges_through_the_terms_arm() {
         let k = want;
 
         // The ladder.
-        let r = lr::row(name);
         assert_eq!((r.claim.claim_id, r.exercise.exercise_id), (cr.claim_id, xr.exercise_id), "{name}: the ladder's row is the carry's");
         assert!(r.dc_terms.is_none(), "{name}: no computed leg");
         let fid = r.claim.fulfillment_id;
@@ -454,24 +462,38 @@ fn a_keyed_owners_signed_release_discharges_through_the_terms_arm() {
         let m7 = vault_step::sofi_terms_program::read_bytes(o["o7_terms"]);
         let f7 = vault_step::sofi_terms_program::resolve(&m7, label).expect("o7's terms read");
         assert!(f7.decodes && !f7.computed && f7.recipient == tf.recipient && f7.k_verdict != tf.k_verdict, "{name}: o7's terms");
-        let bad = Ingest::Terms { f: f7, vault: *vault, bal: true };
+        let bad = Ingest::Terms { f: f7.clone(), vault: *vault, bal: true };
         let run7 = fact_run(name, &fid, &bad, &Src::Terms(m7, label.clone()), &mut tally);
-        let (mut s_x, mut p_x) = states[ti].clone();
-        let (p, s, ms) = ingest(&s_x, p_x, &bad, run7, false).unwrap_or_else(|e| panic!("{name}: o7's terms' ingest: {e}"));
-        tally.add(name, "ingest o7's terms", &s, ms);
-        s_x = ld::apply(&s_x, &bad).expect("the ingest's own comparisons hold");
-        p_x = p;
-        for (j, (i, _)) in r.ingests.iter().enumerate().skip(ti + 1) {
-            let (p, s, ms) = ingest(&s_x, p_x, i, fact_runs[j].clone(), false).unwrap_or_else(|e| panic!("{name}: after o7's terms, ingest {j}: {e}"));
-            tally.add(name, &format!("ingest {j} after o7's"), &s, ms);
-            s_x = ld::apply(&s_x, i).expect("the reference");
-            p_x = p;
-        }
-        let why = ld::discharge(&k, &s_x).expect_err("o7's terms are not o6's");
-        let dw = LadderDischargeWork { carry: &k, state: &s_x, children: [0, 1] };
-        let out = node(vec![kp.clone(), p_x], SofiWork::LadderDischarge(&dw), true);
+        // Its K_verdict is not the carry's Dv: refused at its ingest (guests/sofi_ladder.py ld_terms, `assert v0 ==
+        // c[GEN ** 30]`).
+        let (s_x, p_x) = states[ti].clone();
+        let why = ld::apply(&s_x, &bad).expect_err("o7's terms are not o6's");
+        let out = ingest(&s_x, p_x, &bad, run7.clone(), true);
         assert!(matches!(out, Err(AggregateError::ProvingFailed)), "{name}: o7's terms: {:?}", out.err());
         refused.push(why);
+        // A carry stating another Dv (o7's terms'): the chain and the carry prove (Dv is the prover's for a signed
+        // leg), and the ladder refuses the terms it takes, o6's, at their ingest.
+        let dv7 = ld::verdict_digest(&f7);
+        assert_ne!(dv7, dv, "{name}: o7's Dv");
+        let end7 = crate::sofi::with_signed_verdict(dv7, || chain(name, &sr, &vs, setups_kept.clone()));
+        let (kp7, _, _) = crate::sofi::with_signed_verdict(dv7, || node(vec![facts_kept.clone(), end7], SofiWork::Carry(&work), false))
+            .unwrap_or_else(|e| panic!("{name}: the carry stating o7's Dv: {e}"));
+        let mut k7 = k.clone();
+        k7.verdict = dv7;
+        assert_eq!(kp7.0.economic.map(|e| e.keys), Some(dv7), "{name}: the carry states o7's Dv");
+        let h7 = LadderHeadWork { carry: &k7, claim: &r.claim, exercise: &r.exercise, val: &r.val, dc_terms: None, children: [0, 1] };
+        let (mut at7, _, _) = node(vec![kp7.clone(), vp.run().clone()], SofiWork::LadderHead(&h7), false).unwrap_or_else(|e| panic!("{name}: the head over o7's Dv: {e}"));
+        let mut s7 = ld::head(&ld::Head { carry: &k7, claim: &r.claim, exercise: &r.exercise, val: &r.val, dc_terms: None }).expect("the head");
+        for (j, (i, _)) in r.ingests.iter().enumerate().take(ti) {
+            let (p, _, _) = ingest(&s7, at7, i, fact_runs[j].clone(), false).unwrap_or_else(|e| panic!("{name}: over o7's Dv, ingest {j}: {e}"));
+            s7 = ld::apply(&s7, i).expect("the reference");
+            at7 = p;
+        }
+        let why = ld::apply(&s7, &r.ingests[ti].0).expect_err("o6's terms against o7's Dv");
+        let out = ingest(&s7, at7, &r.ingests[ti].0, fact_runs[ti].clone(), true);
+        assert!(matches!(out, Err(AggregateError::ProvingFailed)), "{name}: o6's terms against o7's Dv: {:?}", out.err());
+        refused.push(why);
+        eprintln!("LD {name:16} a carry stating o7's Dv: o6's terms refused at their ingest (ld_terms, Dv)");
         // o6's terms queried at the other outcome: refused at its ingest node.
         let other: &[u8] = if label.as_slice() == b"a-win" { b"b-win" } else { b"a-win" };
         let m6 = vault_step::sofi_terms_program::read_bytes(o["o6_terms"]);
@@ -487,9 +509,11 @@ fn a_keyed_owners_signed_release_discharges_through_the_terms_arm() {
     assert_eq!(
         refused,
         [
-            "the facts taken are not F_val's evidence (FP_ev)",
+            "the carry's verdict digest (Dv) is not the signed terms' K_verdict and query",
+            "the carry's verdict digest (Dv) is not the signed terms' K_verdict and query",
             "the release's outcome is not the terms' query",
-            "the facts taken are not F_val's evidence (FP_ev)",
+            "the carry's verdict digest (Dv) is not the signed terms' K_verdict and query",
+            "the carry's verdict digest (Dv) is not the signed terms' K_verdict and query",
             "the release's outcome is not the terms' query",
         ]
     );

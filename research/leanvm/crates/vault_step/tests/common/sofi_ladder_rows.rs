@@ -54,6 +54,19 @@ pub struct Row {
     pub ingests: Vec<(Ingest, Src)>,
 }
 
+impl Row {
+    /// Dv: the signed terms' verdict digest when the row takes signed terms, zeros otherwise.
+    pub fn terms_verdict(&self) -> D32 {
+        self.ingests
+            .iter()
+            .find_map(|(i, _)| match i {
+                Ingest::Terms { f, .. } => Some(ld::verdict_digest(f)),
+                _ => None,
+            })
+            .unwrap_or([0; 32])
+    }
+}
+
 pub fn carry_of(r: &Row) -> ca::Carry {
     let (c, x) = (&r.claim, &r.exercise);
     let [z, al] = cells(&c.fulfillment_id);
@@ -78,6 +91,7 @@ pub fn carry_of(r: &Row) -> ca::Carry {
         dc,
         claim: c.claim_id,
         owed: ca::owed(true, c, x),
+        verdict: r.terms_verdict(),
         history: [0; 32],
     }
 }

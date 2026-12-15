@@ -18,7 +18,8 @@
 #   history root, 22 F's identity, 24 the authority fact, 26 and 27 the chain's link products (S1c, 1 and 1 without a
 #   computed leg), 28 zero, 30 the claim's cell-entry id, 32 owed
 #   (the ladder's facts, never zero: acceptance takes no carry owing anything), 34 the history root with q's leaf
-#   written, 36 zero; 14 the ladder's anchor (sofi_ladder.py). The chain carries Dc, the computed leg's F_terms
+#   written, 36 Dv (a signed escrow leg's verdict digest, sofi_ladder_program::verdict_digest: the leg's statement node
+#   states it at 17-18, the ladder holds it to the signed terms it takes; zeros without a signed leg); 14 the ladder's anchor (sofi_ladder.py). The chain carries Dc, the computed leg's F_terms
 #   digest: the consumer states it (cells 23-24), its binding takes it (36-37, no computed leg before), the statement
 #   node at 32-33, the next values node at 36-37; the carry puts it in the anchor.
 #
@@ -341,6 +342,12 @@ def ca_tnode(cv, ncg, own):
     t14 = ss_run(t13, tb, GEN ** 304, GEN ** 32)
     t15 = ss_run(t14, tb, GEN ** 336, GEN ** 32)
     dt = ss_final(t15)
+    # Dv, a signed escrow leg's verdict digest (the ladder holds it to the signed terms it takes): the prover's for a
+    # signed leg (class 00 63 00 01), zeros for any other.
+    dv = StackBuf(2)
+    hint_witness(dv, "ca_tdv")
+    assert (c[GEN ** 23] + CA_CL_SIGNED) * dv[0] == 0
+    assert (c[GEN ** 23] + CA_CL_SIGNED) * dv[1] == 0
     own[GEN ** 0] = 33
     own[GEN ** 1] = 0
     own[GEN ** 2] = c[GEN ** 2]
@@ -359,7 +366,11 @@ def ca_tnode(cv, ncg, own):
         own[GEN ** 12] = c[GEN ** 12]
         own[GEN ** 13] = dt[0]
         own[GEN ** 14] = dt[1]
-    for i in unroll(15, 28):
+    for i in unroll(15, 17):
+        own[GEN ** i] = 0
+    own[GEN ** 17] = dv[0]
+    own[GEN ** 18] = dv[1]
+    for i in unroll(19, 28):
         own[GEN ** i] = 0
     for i in unroll(28, 32):
         own[GEN ** i] = c[GEN ** i]
@@ -642,8 +653,9 @@ def ca_carry(cv, ncg, own):
     own[GEN ** 33] = ow1
     own[GEN ** 34] = h0
     own[GEN ** 35] = h1
-    for i in unroll(36, EC_CELLS):
-        own[GEN ** i] = 0
+    # Dv, the chain's end's (a signed leg's verdict digest, zeros without one).
+    own[GEN ** 36] = ch[GEN ** 17]
+    own[GEN ** 37] = ch[GEN ** 18]
     return
 
 

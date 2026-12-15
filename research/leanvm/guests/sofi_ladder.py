@@ -18,10 +18,13 @@
 #
 # The state (mark 41): 2 owed, 4 the anchor, 6 z, 7 al, 8 acc, 9 F_val's FP_ev, 10 g^branch, 11 F_val's outcome
 # element, 12 P_0, 13 P_1, 14 g^cores, 15 objects required, 16 supplied, 17 F_bal's list, 18 facts taken, 19 F_rv
-# taken, 20 F_bal taken, 21 every attempt zero, 22 g^legs, 24 the balances digest, 26 G, 28 DevID; zeros at 23, 30-37.
+# taken, 20 F_bal taken, 21 every attempt zero, 22 g^legs, 24 the balances digest, 26 G, 28 DevID, 30 the carry's Dv
+# (its cells 36-37, held to signed terms taken); zeros at 23, 32-37.
 # ======================================================================== sofi ladder: constants
 LD_KANC0 = LD_KANC0_PLACEHOLDER
 LD_KANC1 = LD_KANC1_PLACEHOLDER
+LD_KVER0 = LD_KVER0_PLACEHOLDER
+LD_KVER1 = LD_KVER1_PLACEHOLDER
 LD_KKAL0 = LD_KKAL0_PLACEHOLDER
 LD_KKAL1 = LD_KKAL1_PLACEHOLDER
 LD_ERA0 = LD_ERA0_PLACEHOLDER
@@ -258,7 +261,9 @@ def ld_head(cv, ncg, own):
     own[GEN ** 25] = an[GEN ** 20]
     for i in unroll(0, 4):
         own[GEN ** (26 + i)] = k[GEN ** (4 + i)]
-    for i in unroll(30, EC_CELLS):
+    own[GEN ** 30] = k[GEN ** 36]
+    own[GEN ** 31] = k[GEN ** 37]
+    for i in unroll(32, EC_CELLS):
         own[GEN ** i] = 0
     return
 
@@ -478,6 +483,17 @@ def ld_terms(kb, cv, ncg, c, u):
         qb[GEN ** i] = ft[GEN ** (11 + i)]
     qb[GEN ** 5] = 0
     assert ca_horner(al, qb, 5) == c[GEN ** 11]
+    # Dv: the carry's verdict digest (state cells 30-31) is K_verdict and the query these terms hold.
+    vb = HeapBuf(11)
+    vb[1] = 0
+    vb[GEN] = LD_KVER0
+    vb[GEN ** 2] = LD_KVER1
+    for i in unroll(0, 7):
+        vb[GEN ** (3 + i)] = ft[GEN ** (9 + i)]
+    vb[GEN ** 10] = 0
+    v0, v1 = ss_hash(kb, vb, GEN ** (16 * 9))
+    assert v0 == c[GEN ** 30]
+    assert v1 == c[GEN ** 31]
     tv = StackBuf(2)
     hint_witness(tv, "ld_tv")
     e[1] = 17

@@ -495,12 +495,18 @@ fn the_economic_program_is_pinned() {
 /// cells 13-14 of a values or binding node, 15-16 of a statement node), which the carry recomputes from its own fields.
 /// 348,815 instructions (354,794 compiled for 2^19). Was afa4a024c87b4f397a4277f44dc4c6d9b3798d79d512ee2471a1383b729ea1fe
 /// on feat/sofi-proofs and 4899a305c4901ddce1a5965b7db2b30b9022885c237d09c604451f0e99b7cf6c on feat/econ-cross-measure.
+///
+/// Re-pinned for Dv, a signed escrow leg's verdict digest (`sofi_ladder_program::verdict_digest`): the leg's statement
+/// node states it at cells 17-18 (the prover's for a signed leg, zeros for any other), the carry at 36-37 (`keys`), the
+/// ladder's head at state cells 30-31, and the signed terms ingest (`ld_terms`) holds it to the K_verdict and query it
+/// takes. 348,853 instructions (354,832 compiled for 2^19). Was
+/// c49b92408eacc1bb0f2c95649f589e3a63f6cf653367a0ebb5f60f65d1ff6275.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "c49b92408eacc1bb0f2c95649f589e3a63f6cf653367a0ebb5f60f65d1ff6275";
+const THIRD_PROGRAM_IV: &str = "a84fa07d8eb2d687946f58e845074cd18e6e88c41b209d807f01d6f9afe939ea";
 
 const SECOND_PROGRAM_IV: &str = "e2991da8a2b620f20de3ec323c0fd5651f3295f9795c94fa3c80b70c4eedfddf";
 

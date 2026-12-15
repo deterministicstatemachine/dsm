@@ -292,8 +292,8 @@ pub(super) fn third_patches(source: String) -> String {
             "    own[GEN ** 0] = 33\n    own[GEN ** 1] = c[GEN ** 1]\n".into(),
         ),
         (
-            "    for i in unroll(15, 28):\n        own[GEN ** i] = 0\n    for i in unroll(28, 32):\n        own[GEN ** i] = c[GEN ** i]\n    own[GEN ** 32] = c[GEN ** 36]\n",
-            "    own[GEN ** 15] = c[GEN ** 13]\n    own[GEN ** 16] = c[GEN ** 14]\n    for i in unroll(17, 28):\n        own[GEN ** i] = 0\n    for i in unroll(28, 32):\n        own[GEN ** i] = c[GEN ** i]\n    own[GEN ** 32] = c[GEN ** 36]\n".into(),
+            "    for i in unroll(15, 17):\n        own[GEN ** i] = 0\n    own[GEN ** 17] = dv[0]\n",
+            "    own[GEN ** 15] = c[GEN ** 13]\n    own[GEN ** 16] = c[GEN ** 14]\n    own[GEN ** 17] = dv[0]\n".into(),
         ),
         // binding node: carries the position on (cells 13-14 it copies already).
         (

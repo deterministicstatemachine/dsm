@@ -691,6 +691,10 @@ pub struct Carry {
     pub claim: D32,
     pub owed: D32,
     pub history: D32,
+    /// Dv, a signed escrow leg's verdict digest (cells 36-37, the statement's `keys`;
+    /// `sofi_ladder_program::verdict_digest`): what the chain's statement node states for a signed leg, zeros
+    /// otherwise. The ladder holds it to the signed terms it takes.
+    pub verdict: D32,
 }
 
 fn cell_bytes(c: &F128) -> [u8; 16] {
@@ -877,6 +881,7 @@ pub fn statement(
         claim: c.claim_id,
         owed: owed(realized, c, x),
         history,
+        verdict: [0; 32],
     }
 }
 

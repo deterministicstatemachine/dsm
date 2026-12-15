@@ -50,8 +50,8 @@ fn every_ladder_row_discharges_its_carry_to_owing_nothing() {
 /// The signed escrow leg (`sofi_release_signed.bin`, `sofi_ladder_signed.bin`): each release Core realizes over O's
 /// signed escrow vault o6 discharges its carry through the signed terms arm (F_terms of o6's terms queried at the
 /// release's outcome, taken by F_bal); o7's terms in their place (a-win decided by 0xE3, not 0xE1: another address
-/// and K_verdict) leave the facts taken short of F_val's evidence, and o6's terms queried at the other outcome are
-/// refused at their ingest.
+/// and K_verdict) are refused at their ingest, their K_verdict not the carry's Dv; a carry stating o7's Dv has o6's
+/// terms refused there; and o6's terms queried at the other outcome are refused at their ingest.
 #[test]
 fn each_signed_release_discharges_through_the_terms_arm() {
     let o = vector_fields(OWNER_SIGNED).expect("the owner's vector");
@@ -66,8 +66,12 @@ fn each_signed_release_discharges_through_the_terms_arm() {
         let (Ingest::Terms { vault, .. }, Src::Terms(_, label)) = r.ingests[ti].clone() else { unreachable!() };
         let mut r7 = r.clone();
         let f7 = tp::resolve(&tp::read_bytes(o["o7_terms"]), &label).expect("o7's terms");
+        assert_ne!(k.verdict, [0; 32], "{name}: the carry's Dv");
+        let k7 = vault_step::sofi_carry_program::Carry { verdict: vault_step::sofi_ladder_program::verdict_digest(&f7), ..k.clone() };
         r7.ingests[ti].0 = Ingest::Terms { f: f7, vault, bal: true };
-        assert_eq!(run(&r7, &k).err(), Some("the facts taken are not F_val's evidence (FP_ev)"), "{name}: o7's terms");
+        let dv = "the carry's verdict digest (Dv) is not the signed terms' K_verdict and query";
+        assert_eq!(run(&r7, &k).err(), Some(dv), "{name}: o7's terms");
+        assert_eq!(run(&r, &k7).err(), Some(dv), "{name}: a carry stating o7's Dv");
         let other: &[u8] = if label.as_slice() == b"a-win" { b"b-win" } else { b"a-win" };
         let mut ro = r.clone();
         ro.ingests[ti].0 = Ingest::Terms { f: tp::resolve(&tp::read_bytes(o["o6_terms"]), other).expect("o6's terms"), vault, bal: true };
