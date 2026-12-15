@@ -2167,3 +2167,250 @@ fn sofi_dlv_folds_with_cores_verdicts() -> Result<(), String> {
     all.extend_from_slice(&out);
     kept_vector("sofi_dlv_fold.bin", &all)
 }
+
+// ── Trader balances (SoFi piece 7: `vectors/sofi_balance.bin`) ──
+
+/// `body` with `closure` as its closure index.
+fn with_closure(body: SettlementBody, closure: PreEClosureIndex) -> SettlementBody {
+    match body {
+        SettlementBody::Swap { token_in, amount_in, token_out, exact_out, hops, trader_core, dlv_cores, .. } => {
+            SettlementBody::Swap { token_in, amount_in, token_out, exact_out, hops, trader_core, dlv_cores, closure }
+        }
+        SettlementBody::Close { vault_id, parent_root, setup_ref, owner_authority, reserve_a, reserve_b, trader_core, dlv_core, .. } => {
+            SettlementBody::Close { vault_id, parent_root, setup_ref, owner_authority, reserve_a, reserve_b, trader_core, dlv_core, closure }
+        }
+        SettlementBody::Release { vault_id, parent_root, setup_ref, verdict_cell, outcome, amount, trader_core, dlv_core, .. } => {
+            SettlementBody::Release { vault_id, parent_root, setup_ref, verdict_cell, outcome, amount, trader_core, dlv_core, closure }
+        }
+    }
+}
+
+/// The preimage of `body` (its closure the swap's without its pre-balance references, with `named`'s), T° the swap's
+/// trader's at its position and pre-root with `entries`, the swap's DLV cores (a close's or a release's the first).
+fn balance_preimage(s: &Swap, body: SettlementBody, entries: Vec<CoreEntry>, named: &[Vec<u8>]) -> Result<SettlementPreimage, String> {
+    let mut refs: Vec<ValidationRef> = s
+        .preimage
+        .settlement()
+        .closure()
+        .refs()
+        .iter()
+        .filter(|r| !matches!(r, ValidationRef::ContentAddr { object_class, .. } if *object_class == class::SOFI_TRADER_PRE_BALANCE))
+        .cloned()
+        .collect();
+    for b in named {
+        refs.push(ValidationRef::ContentAddr {
+            object_class: class::SOFI_TRADER_PRE_BALANCE,
+            addr: derive::closure_content_address(class::SOFI_TRADER_PRE_BALANCE, b).ok_or("an address")?,
+        });
+    }
+    refs.sort_by_key(ValidationRef::encode);
+    let closure = PreEClosureIndex::new(refs).map_err(why("the closure"))?;
+    let tc = s.preimage.trader_core();
+    let mut entries = entries;
+    entries.sort_by_key(|e| e.key());
+    let core = TraderCore::new(*tc.genesis(), *tc.device_id(), tc.position(), *tc.pre_root(), entries).map_err(why("T°"))?;
+    let cores: Vec<DlvCore> = match &body {
+        SettlementBody::Swap { .. } => s.preimage.dlv_cores().to_vec(),
+        _ => s.preimage.dlv_cores()[..1].to_vec(),
+    };
+    SettlementPreimage::new(with_closure(body, closure), core, cores).map_err(why("P(E)"))
+}
+
+/// A balance mutation entry of `t`'s for `token`: pre `pre` (absent at zero), post `post` (absent at zero).
+fn balance_entry(t: &Trader, token: &D32, pre: u64, post: u64) -> Result<CoreEntry, String> {
+    let v = |a: u64| if a == 0 { Ok(ABSENT_LEAF) } else { balance_value(*token, a) };
+    Ok(CoreEntry::Mutation { key: balance_key(&G, &t.device, token), pre: v(pre)?, post: v(post)?, path: vec![[0; 32]; 256] })
+}
+
+/// SoFi piece 7: Core's `trader_balance_changes` (`trader_posts`: the movements, the pre-balances, then each T° entry's
+/// movement, balance before, checked arithmetic and post value), on the swap, the two-leg route, a close of the swap's
+/// market vault and a release of an escrow vault, rebuilt with Core's constructors.
+///
+/// The vector: `rows`; per row `{row}_preimage` (P(E)), `{row}_genesis`, `{row}_device` (P's trader), `{row}_pre{i}`
+/// for each named pre-balance address the bytes the evidence holds, `{row}_market` (a close's market policy object),
+/// `{row}_terms` and `{row}_outcome` (a release's escrow terms object and outcome), `{row}_exercise` (where the row
+/// is an exercise Core made), `{row}_verdict` (Core's `trader_balance_changes`, Debug) and, when Ok, `{row}_changes`
+/// (each change's token, before and after, 48 bytes).
+///
+/// Rows: `bl_swap`, `bl_route` (Ok, with their exercises); `bl_out_present` (the credited balance held before);
+/// `bl_drain` (the debited balance spent to zero, its post absent); `bl_close`, `bl_close_present`, `bl_release` (Ok);
+/// `bl_post` (a post value changed: LeafPostValueMismatch); `bl_checked` (the pre-balance below the debit) and
+/// `bl_overflow` (the credit past u64): CheckedArithmetic; `bl_write_set` (an entry no movement keys:
+/// WriteSetNotExact); `bl_missing` (the pre-balance not held: Incomplete) and `bl_other_trader` (another device's:
+/// TraderPreBalanceNotThisTrader), which are piece 3's and piece 4's.
+#[test]
+fn sofi_balances_with_cores_verdicts() -> Result<(), String> {
+    let t = trader(0xA1)?;
+    let s = swap(&t, &t, 1_000, Extra::None)?;
+    let r = route(&t, 1_000, RouteKind::Honest)?;
+    let u = trader(0xB2)?;
+    let SettlementBody::Swap { token_in, amount_in, token_out, exact_out, .. } = s.preimage.settlement().clone() else {
+        return Err("a swap".into());
+    };
+    let named0 = dsm::sofi::validation::named_pre_balances(&s.preimage);
+    let honest = s.evidence.objects.get(&named0[0]).ok_or("the honest pre-balance")?.clone();
+    let held = TraderPreBalance::decode(&honest).map_err(why("the pre-balance"))?.amount();
+    let rel: Vec<CoreEntry> = s.preimage.trader_core().entries().iter().filter(|e| matches!(e, CoreEntry::Relationship { .. })).cloned().collect();
+    let pb = |tok: D32, g: D32, d: D32, a: u64| TraderPreBalance::new(g, d, tok, a).map_err(why("a pre-balance")).map(|b| b.encode());
+    let addr = |b: &[u8]| derive::closure_content_address(class::SOFI_TRADER_PRE_BALANCE, b).expect("an address");
+    let swap_body = s.preimage.settlement().clone();
+    let entries = |pre_in: u64, post_in: u64, pre_out: u64, post_out: u64| -> Result<Vec<CoreEntry>, String> {
+        let mut es = rel.clone();
+        es.push(balance_entry(&t, &token_in, pre_in, post_in)?);
+        es.push(balance_entry(&t, &token_out, pre_out, post_out)?);
+        Ok(es)
+    };
+
+    struct Case {
+        name: &'static str,
+        pe: SettlementPreimage,
+        ev: Evidence,
+        exercise: Option<Vec<u8>>,
+        market: Option<Vec<u8>>,
+        terms: Option<(Vec<u8>, Vec<u8>)>,
+        want: &'static str,
+    }
+    let mut cases: Vec<Case> = Vec::new();
+    let ev_with = |objects: &[Vec<u8>]| {
+        let mut ev = s.evidence.clone();
+        for a in &named0 {
+            ev.objects.remove(a);
+        }
+        for b in objects {
+            ev.objects.insert(addr(b), b.clone());
+        }
+        ev
+    };
+
+    // The honest swap and route, with Core's exercises.
+    cases.push(Case { name: "bl_swap", pe: s.preimage.clone(), ev: s.evidence.clone(), exercise: Some(s.exercise(s.records(&s.fulfillment)?)?.encode()), market: None, terms: None, want: "Ok" });
+    cases.push(Case { name: "bl_route", pe: r.preimage.clone(), ev: r.evidence.clone(), exercise: Some(r.exercise()?.encode()), market: None, terms: None, want: "Ok" });
+    // The credited balance held before; the debited balance spent to zero.
+    let out_obj = pb(token_out, G, t.device, 500)?;
+    let pe = balance_preimage(&s, swap_body.clone(), entries(held, held - amount_in, 500, 500 + exact_out)?, &[honest.clone(), out_obj.clone()])?;
+    cases.push(Case { name: "bl_out_present", pe, ev: ev_with(&[honest.clone(), out_obj.clone()]), exercise: None, market: None, terms: None, want: "Ok" });
+    let drain = pb(token_in, G, t.device, amount_in)?;
+    let pe = balance_preimage(&s, swap_body.clone(), entries(amount_in, 0, 0, exact_out)?, &[drain.clone()])?;
+    cases.push(Case { name: "bl_drain", pe, ev: ev_with(&[drain.clone()]), exercise: None, market: None, terms: None, want: "Ok" });
+    // A post value changed; the pre-balance below the debit; the credit past u64; an entry no movement keys.
+    let pe = balance_preimage(&s, swap_body.clone(), entries(held, held - amount_in + 1, 0, exact_out)?, &[honest.clone()])?;
+    cases.push(Case { name: "bl_post", pe, ev: ev_with(&[honest.clone()]), exercise: None, market: None, terms: None, want: "Err(Invalid(LeafPostValueMismatch" });
+    let low = pb(token_in, G, t.device, amount_in - 1)?;
+    let pe = balance_preimage(&s, swap_body.clone(), entries(amount_in - 1, 1, 0, exact_out)?, &[low.clone()])?;
+    cases.push(Case { name: "bl_checked", pe, ev: ev_with(&[low.clone()]), exercise: None, market: None, terms: None, want: "Err(Invalid(CheckedArithmetic" });
+    let top = pb(token_out, G, t.device, u64::MAX)?;
+    let pe = balance_preimage(&s, swap_body.clone(), entries(held, held - amount_in, u64::MAX, 1)?, &[honest.clone(), top.clone()])?;
+    cases.push(Case { name: "bl_overflow", pe, ev: ev_with(&[honest.clone(), top.clone()]), exercise: None, market: None, terms: None, want: "Err(Invalid(CheckedArithmetic" });
+    let mut es = entries(held, held - amount_in, 0, exact_out)?;
+    es.push(balance_entry(&t, &[0x77; 32], 0, 5)?);
+    let pe = balance_preimage(&s, swap_body.clone(), es, &[honest.clone()])?;
+    cases.push(Case { name: "bl_write_set", pe, ev: ev_with(&[honest.clone()]), exercise: None, market: None, terms: None, want: "Err(Invalid(WriteSetNotExact" });
+    // Piece 3's and piece 4's: the pre-balance not held; another device's.
+    let pe = balance_preimage(&s, swap_body.clone(), entries(held, held - amount_in, 0, exact_out)?, &[honest.clone()])?;
+    cases.push(Case { name: "bl_missing", pe, ev: ev_with(&[]), exercise: None, market: None, terms: None, want: "Err(Incomplete(TraderPreBalance" });
+    let other = pb(token_in, G, u.device, held)?;
+    let pe = balance_preimage(&s, swap_body.clone(), entries(held, held - amount_in, 0, exact_out)?, &[other.clone()])?;
+    cases.push(Case { name: "bl_other_trader", pe, ev: ev_with(&[other.clone()]), exercise: None, market: None, terms: None, want: "Err(Invalid(TraderPreBalanceNotThisTrader" });
+
+    // A close of the swap's market vault: both reserves credited to the owner.
+    let leg = s.precommit.legs()[0].clone();
+    let close = |closure: PreEClosureIndex| SettlementBody::Close {
+        vault_id: leg.vault_id,
+        parent_root: leg.parent_root,
+        setup_ref: leg.setup_ref,
+        owner_authority: dsm::sofi::wire::OwnerAuthority::Origin,
+        reserve_a: RESERVE_A,
+        reserve_b: RESERVE_B,
+        trader_core: [0; 32],
+        dlv_core: [0; 32],
+        closure,
+    };
+    let probe = balance_preimage(&s, close(s.preimage.settlement().closure().clone()), rel.clone(), &[])?;
+    let moves = dsm::sofi::validation::trader_movements(&probe, &s.evidence).map_err(|e| format!("the close's movements: {e:?}"))?;
+    let (ta, tb) = (moves[0].0, moves[1].0);
+    let mut es = rel.clone();
+    es.push(balance_entry(&t, &ta, 0, RESERVE_A)?);
+    es.push(balance_entry(&t, &tb, 0, RESERVE_B)?);
+    let pe = balance_preimage(&s, close(s.preimage.settlement().closure().clone()), es, &[])?;
+    cases.push(Case { name: "bl_close", pe, ev: ev_with(&[]), exercise: None, market: Some(s.market_policy.clone()), terms: None, want: "Ok" });
+    let a_obj = pb(ta, G, t.device, 77)?;
+    let mut es = rel.clone();
+    es.push(balance_entry(&t, &ta, 77, 77 + RESERVE_A)?);
+    es.push(balance_entry(&t, &tb, 0, RESERVE_B)?);
+    let pe = balance_preimage(&s, close(s.preimage.settlement().closure().clone()), es, &[a_obj.clone()])?;
+    cases.push(Case { name: "bl_close_present", pe, ev: ev_with(&[a_obj.clone()]), exercise: None, market: Some(s.market_policy.clone()), terms: None, want: "Ok" });
+
+    // A release of an escrow vault (the swap's vault's state with its three slots the terms' address).
+    let signer = dsm::sofi::wire::EscrowSigner::new(SIG_ALG, &[0x42; 64]).map_err(why("a signer"))?;
+    let outcome = dsm::sofi::wire::EscrowOutcome::new(b"yes", vec![signer]).map_err(why("an outcome"))?;
+    let terms = dsm::sofi::wire::EscrowTerms::new(ta, [0x59; 32], vec![dsm::sofi::wire::EscrowBranch::new(outcome, G, t.device)]).map_err(why("terms"))?;
+    let tbytes = terms.encode();
+    let taddr = dsm::sofi::escrow::terms_address_of(&tbytes);
+    let mut ev = ev_with(&[]);
+    let state_key = derive::vault_state_key(&leg.vault_id);
+    let Some(VaultLeafPre::State(st)) = ev.vault_leaves.get(&(leg.vault_id, state_key)).cloned() else {
+        return Err("the swap's vault state".into());
+    };
+    ev.vault_leaves.insert((leg.vault_id, state_key), VaultLeafPre::State(VaultStateLeaf { market_policy: taddr, fee_policy: taddr, release_policy: taddr, ..st }));
+    ev.objects.insert(taddr, tbytes.clone());
+    let release = SettlementBody::Release {
+        vault_id: leg.vault_id,
+        parent_root: leg.parent_root,
+        setup_ref: leg.setup_ref,
+        verdict_cell: [0x5A; 32],
+        outcome: b"yes".to_vec(),
+        amount: 4_000,
+        trader_core: [0; 32],
+        dlv_core: [0; 32],
+        closure: s.preimage.settlement().closure().clone(),
+    };
+    let mut es = rel.clone();
+    es.push(balance_entry(&t, &ta, 0, 4_000)?);
+    let pe = balance_preimage(&s, release, es, &[])?;
+    cases.push(Case { name: "bl_release", pe, ev, exercise: None, market: None, terms: Some((tbytes.clone(), b"yes".to_vec())), want: "Ok" });
+
+    let mut out = Vec::new();
+    let mut names = Vec::new();
+    for c in cases {
+        let verdict = dsm::sofi::validation::trader_balance_changes(&s.precommit, &c.pe, &c.ev);
+        let shown = format!("{verdict:?}");
+        eprintln!("BL {:16} {}", c.name, shown.chars().take(160).collect::<String>());
+        if !shown.starts_with(c.want) {
+            return Err(format!("{}: Core's verdict {shown}, the row names {}", c.name, c.want));
+        }
+        let name = c.name;
+        put(&mut out, &format!("{name}_preimage"), &c.pe.encode().map_err(why("P(E)"))?);
+        put(&mut out, &format!("{name}_genesis"), s.precommit.genesis());
+        put(&mut out, &format!("{name}_device"), s.precommit.device_id());
+        for (i, a) in dsm::sofi::validation::named_pre_balances(&c.pe).iter().enumerate() {
+            if let Some(b) = c.ev.objects.get(a) {
+                put(&mut out, &format!("{name}_pre{i}"), b);
+            }
+        }
+        if let Some(m) = &c.market {
+            put(&mut out, &format!("{name}_market"), m);
+        }
+        if let Some((tb, o)) = &c.terms {
+            put(&mut out, &format!("{name}_terms"), tb);
+            put(&mut out, &format!("{name}_outcome"), o);
+        }
+        if let Some(x) = &c.exercise {
+            put(&mut out, &format!("{name}_exercise"), x);
+        }
+        put(&mut out, &format!("{name}_verdict"), shown.as_bytes());
+        if let Ok(changes) = verdict {
+            let mut cb = Vec::new();
+            for ch in changes {
+                cb.extend_from_slice(&ch.policy_commit);
+                cb.extend_from_slice(&ch.before.to_be_bytes());
+                cb.extend_from_slice(&ch.after.to_be_bytes());
+            }
+            put(&mut out, &format!("{name}_changes"), &cb);
+        }
+        names.push(name);
+    }
+    let mut all = Vec::new();
+    put(&mut all, "rows", names.join(",").as_bytes());
+    all.extend_from_slice(&out);
+    kept_vector("sofi_balance.bin", &all)
+}

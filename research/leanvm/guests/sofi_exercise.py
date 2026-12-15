@@ -499,6 +499,15 @@ def ex_phi9(al, c0, c1, c2, c3, c4, c5, c6, c7, c8):
     return x
 
 
+@inline
+def ex_u64(w, k: Const):
+    # The u64 of the 8 bytes from byte k of the window w (big-endian), as its bit pattern.
+    x = 0
+    for i in unroll(0, 8):
+        x = x + w[16 + k + i] * GEN ** (8 * (7 - i))
+    return x
+
+
 def ex_pek(src, kb, s, t, b0, k: Const):
     # B's head, of branch k (0 a swap, 1 a close, 2 a release; class 0x0053, 0x0054, 0x0065): b's stream begins at B.
     # A swap's hops follow (X_route's stream takes their count and bytes); a close's and a release's one leg is their
@@ -522,6 +531,22 @@ def ex_pek(src, kb, s, t, b0, k: Const):
         t[GEN ** (EX_XR + 1)] = 0
         t[GEN ** EX_OPS] = 0
         t[GEN ** (EX_OPS + 1)] = 0
+        # The trader balances' head (piece 7): branch 0, the intent's token in, amount in, token out, exact out.
+        ti = as_take(src, b0 * GEN ** 4, GEN ** 2)
+        to = as_take(src, b0 * GEN ** 44, GEN ** 2)
+        wi = ex_at(src, b0 * GEN ** 36)
+        wo = ex_at(src, b0 * GEN ** 76)
+        hb = HeapBuf(9)
+        hb[1] = 0
+        hb[GEN] = 0
+        hb[GEN ** 2] = ti[1]
+        hb[GEN ** 3] = ti[GEN]
+        hb[GEN ** 4] = ex_u64(wi, 0)
+        hb[GEN ** 5] = to[1]
+        hb[GEN ** 6] = to[GEN]
+        hb[GEN ** 7] = ex_u64(wo, 0)
+        hb[GEN ** 8] = 0
+        t[GEN ** EX_RL] = ss_run(s[GEN ** EX_RL], hb, GEN ** 16, GEN ** 112)
     if const(k == 1):
         assert w[1] == GEN ** 84
         lg = as_take(src, b0 * GEN ** 4, GEN ** 6)
@@ -552,6 +577,17 @@ def ex_pek(src, kb, s, t, b0, k: Const):
         t[GEN ** (EX_XR + 1)] = xr[1]
         t[GEN ** EX_OPS] = 0
         t[GEN ** (EX_OPS + 1)] = 0
+        # The trader balances' head: branch 1, the vault, reserve a, reserve b.
+        wr = ex_at(src, rq)
+        hb = HeapBuf(7)
+        hb[1] = 0
+        hb[GEN] = 1
+        hb[GEN ** 2] = lg[1]
+        hb[GEN ** 3] = lg[GEN]
+        hb[GEN ** 4] = ex_u64(wr, 0)
+        hb[GEN ** 5] = ex_u64(wr, 8)
+        hb[GEN ** 6] = 0
+        t[GEN ** EX_RL] = ss_run(s[GEN ** EX_RL], hb, GEN ** 16, GEN ** 80)
     if const(k == 2):
         assert w[1] == GEN ** 101
         lg = as_take(src, b0 * GEN ** 4, GEN ** 6)
@@ -571,9 +607,19 @@ def ex_pek(src, kb, s, t, b0, k: Const):
         t[GEN ** (EX_XR + 1)] = xr[1]
         t[GEN ** EX_OPS] = od[0]
         t[GEN ** (EX_OPS + 1)] = od[1]
+        # The trader balances' head: branch 2, the vault, the amount.
+        wm = ex_at(src, b0 * GEN ** 136 * ol)
+        hb = HeapBuf(6)
+        hb[1] = 0
+        hb[GEN] = 2
+        hb[GEN ** 2] = lg[1]
+        hb[GEN ** 3] = lg[GEN]
+        hb[GEN ** 4] = ex_u64(wm, 0)
+        hb[GEN ** 5] = 0
+        t[GEN ** EX_RL] = ss_run(s[GEN ** EX_RL], hb, GEN ** 16, GEN ** 64)
     t[GEN ** EX_BF] = b0
     t[GEN ** EX_BD] = kb * GEN ** XK_B0
-    ex_keep(s, t, EX_BF, EX_XD + 1, EX_NH, EX_LEG + 6, EX_XR, EX_XR + 2, EX_OPS, EX_OPS + 2, 0, 0, 0, 0)
+    ex_keep(s, t, EX_BF, EX_XD + 1, EX_NH, EX_LEG + 6, EX_XR, EX_XR + 2, EX_OPS, EX_OPS + 2, EX_RL, EX_RL + 1, 0, 0)
     return 1
 
 
@@ -818,12 +864,40 @@ def ex_tc(src, kb, s, t):
     sa = sb[GEN ** SF_AT]
     assert log(sa) < 2
     done = match(log(sa), range(0, 1), lambda k: sf_head(src, kf, sb, tb), range(1, 2), lambda k: sf_entry(src, kf, sb, tb))
+    # A mutation's or a read's (kind, key, pre, post), a read's value both, an item of the trader balances (piece 7);
+    # its class is the one the fold's entry checked.
+    hb = HeapBuf(9)
+    rl = StackBuf(1)
+    if sa == GEN ** FT_ENTRY:
+        w = ex_at(src, p)
+        cg = w[1] / GEN ** 78
+        hb[1] = 0
+        hb[GEN ** 8] = 0
+        if cg == 1:
+            v = as_take(src, p * GEN ** 4, GEN ** 6)
+            hb[GEN] = 0
+            for i in unroll(0, 6):
+                hb[GEN ** (2 + i)] = v[GEN ** i]
+            rl[0] = ss_run(s[GEN ** EX_RL], hb, GEN ** 16, GEN ** 112)
+        elif cg == GEN:
+            v = as_take(src, p * GEN ** 4, GEN ** 4)
+            hb[GEN] = 1
+            for i in unroll(0, 4):
+                hb[GEN ** (2 + i)] = v[GEN ** i]
+            hb[GEN ** 6] = v[GEN ** 2]
+            hb[GEN ** 7] = v[GEN ** 3]
+            rl[0] = ss_run(s[GEN ** EX_RL], hb, GEN ** 16, GEN ** 112)
+        else:
+            rl[0] = s[GEN ** EX_RL]
+    else:
+        rl[0] = s[GEN ** EX_RL]
+    t[GEN ** EX_RL] = rl[0]
     np = tb[1]
     if tb[GEN ** SF_AT] == GEN ** FT_DONE:
         ex_ctl(t, np, GEN ** XT_VN, s[GEN ** EX_RUN])
     else:
         ex_ctl(t, np, GEN ** XT_TC, s[GEN ** EX_RUN])
-    ex_keep(s, t, EX_SFB, EX_SFB + SF_STW, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    ex_keep(s, t, EX_SFB, EX_SFB + SF_STW, EX_RL, EX_RL + 1, 0, 0, 0, 0, 0, 0, 0, 0)
     return 1
 
 
@@ -841,6 +915,10 @@ def ex_vn(src, kb, s, t):
     n = sc_count(w, 0, SC_MAXN)
     assert n == s[GEN ** EX_NH]
     gm = ss_run(s[GEN ** EX_GM], src, p, GEN ** 4)
+    # The trader balances end with T°: their digest in the fold's position and arm cells, dead from here on (the fold
+    # is done); the records' digests' stream, which carried them, empty again (no record is read before this).
+    bd = ss_final(s[GEN ** EX_RL])
+    t[GEN ** EX_RL] = kb * GEN ** XK_E0
     ex_ctl(t, p * GEN ** 4, GEN ** XT_VC, n)
     t[GEN ** EX_GM] = gm
     t[GEN ** EX_CT] = ct[0]
@@ -853,9 +931,13 @@ def ex_vn(src, kb, s, t):
             tb[GEN ** i] = 1
         elif const(i == SF_CD):
             tb[GEN ** i] = cd
+        elif const(i == SF_P):
+            tb[GEN ** i] = bd[0]
+        elif const(i == SF_AT):
+            tb[GEN ** i] = bd[1]
         else:
             tb[GEN ** i] = sb[GEN ** i]
-    ex_keep(s, t, EX_GM, EX_GM + 1, EX_CT, EX_CT + 2, EX_VPH, EX_VPV + 2, EX_SFB, EX_SFB + SF_STW, 0, 0, 0, 0)
+    ex_keep(s, t, EX_GM, EX_GM + 1, EX_CT, EX_CT + 2, EX_VPH, EX_VPV + 2, EX_SFB, EX_SFB + SF_STW, EX_RL, EX_RL + 1, 0, 0)
     return 1
 
 
@@ -1791,7 +1873,7 @@ def ex_segment():
     raw = HeapBuf(EX_STW)
     sw = HeapBuf(EX_NSTR * SS_SW)
     fs = HeapBuf(EX_STW)
-    fb = HeapBuf(43)
+    fb = HeapBuf(45)
     io = StackBuf(2)
     oo = StackBuf(2)
     kb = ex_consts()
@@ -1938,8 +2020,10 @@ def ex_segment():
         dsd = ss_final(f[GEN ** EX_DS])
         fb[GEN ** 40] = dsd[0]
         fb[GEN ** 41] = dsd[1]
-        fb[GEN ** 42] = 0
-        e0, e1 = ss_hash(kb, fb, GEN ** (16 * 41))
+        fb[GEN ** 42] = sb[GEN ** SF_P]
+        fb[GEN ** 43] = sb[GEN ** SF_AT]
+        fb[GEN ** 44] = 0
+        e0, e1 = ss_hash(kb, fb, GEN ** (16 * 43))
         oo[0] = e0
         oo[1] = e1
     else:

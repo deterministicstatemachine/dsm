@@ -285,6 +285,10 @@ pub struct Resolved {
     /// The plain BLAKE3 of the DLV folds' items ([`DlvFold::item`]), one a core in P(E)'s order: what each core's fold
     /// gives under Core's `dlv_fold_entries` and `fold_core`.
     pub dlv_folds: D32,
+    /// The plain BLAKE3 of the trader balances' items ([`balance_head`], [`balance_entry`]): the settlement's
+    /// movement source, then each mutation and read entry of T° in its order. The trader balances' program (piece 7,
+    /// mark 29) takes the same list and states the same digest.
+    pub balances: D32,
     /// For the reader and the tests: those folds ([`DlvFold::verdict`]).
     pub folds: Vec<DlvFold>,
     /// For the carry and the tests: those claims (cell-entry id, G, DevID, position, fulfillment id).
@@ -294,7 +298,7 @@ pub struct Resolved {
 }
 
 impl Resolved {
-    /// The fact's 41 cells, as `ex_segment` writes them after its zero cell.
+    /// The fact's 43 cells, as `ex_segment` writes them after its zero cell.
     pub fn fact_cells(&self) -> Vec<F128> {
         let [k0, k1] = cells(&h(TAG_FACT, &[]));
         let mut c = vec![k0, k1];
@@ -324,7 +328,8 @@ impl Resolved {
         c.extend(cells(&self.conditional_claims));
         c.push(self.setups_fingerprint);
         c.extend(cells(&self.dlv_folds));
-        debug_assert_eq!(c.len(), 41);
+        c.extend(cells(&self.balances));
+        debug_assert_eq!(c.len(), 43);
         c
     }
 
@@ -513,6 +518,112 @@ struct Preimage {
     refs: Vec<Reference>,
     trader: (usize, usize),
     folds: Vec<DlvFold>,
+    balances: D32,
+}
+
+// ── the trader balances' items (SoFi piece 7) ────────────────────────────────────────────────────────────────────
+
+fn u64_be(x: &[u8], at: usize) -> u64 {
+    let mut b = [0u8; 8];
+    for (i, v) in b.iter_mut().enumerate() {
+        *v = x.get(at + i).copied().unwrap_or(0);
+    }
+    u64::from_be_bytes(b)
+}
+
+fn d32_or_zero(x: &[u8], at: usize) -> D32 {
+    let mut b = [0u8; 32];
+    for (i, v) in b.iter_mut().enumerate() {
+        *v = x.get(at + i).copied().unwrap_or(0);
+    }
+    b
+}
+
+/// The trader balances' head (`ex_pek`) of the settlement whose envelope begins at `b0` of `x`: a swap's (0, token in,
+/// amount in, token out, exact out), a close's (1, vault, reserve a, reserve b), a release's (2, vault, amount); every
+/// integer its cell (`F128::new(v, 0)`).
+pub fn balance_head(x: &[u8], b0: usize) -> Vec<F128> {
+    let int = |v: u64| F128::new(v, 0);
+    let mut out = vec![];
+    match x.get(b0 + 1) {
+        Some(0x54) => {
+            out.push(int(1));
+            out.extend(cells(&d32_or_zero(x, b0 + 4)));
+            let q = if x.get(b0 + 101) == Some(&0x56) { b0 + 138 } else { b0 + 104 };
+            out.push(int(u64_be(x, q)));
+            out.push(int(u64_be(x, q + 8)));
+        }
+        Some(0x65) => {
+            out.push(int(2));
+            out.extend(cells(&d32_or_zero(x, b0 + 4)));
+            let ol = u32::from_be_bytes([0, 1, 2, 3].map(|i| x.get(b0 + 132 + i).copied().unwrap_or(0))) as usize;
+            out.push(int(u64_be(x, b0 + 136 + ol)));
+        }
+        _ => {
+            out.push(int(0));
+            out.extend(cells(&d32_or_zero(x, b0 + 4)));
+            out.push(int(u64_be(x, b0 + 36)));
+            out.extend(cells(&d32_or_zero(x, b0 + 44)));
+            out.push(int(u64_be(x, b0 + 76)));
+        }
+    }
+    out
+}
+
+/// A trader core entry's item (`ex_tc`) at `at` of `x`: a mutation's (0, key, pre, post), a read's (1, key, value,
+/// value); none for a relationship.
+pub fn balance_entry(x: &[u8], at: usize) -> Option<Vec<F128>> {
+    let mut out = vec![];
+    match x.get(at + 1) {
+        Some(0x4E) => {
+            out.push(F128::new(0, 0));
+            for k in 0..3 {
+                out.extend(cells(&d32_or_zero(x, at + 4 + 32 * k)));
+            }
+        }
+        Some(0x4F) => {
+            out.push(F128::new(1, 0));
+            out.extend(cells(&d32_or_zero(x, at + 4)));
+            out.extend(cells(&d32_or_zero(x, at + 36)));
+            out.extend(cells(&d32_or_zero(x, at + 36)));
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+/// The trader balances' items of the preimage `x` as the reader streams them, or why it has no read of `x`.
+pub fn balance_items_of(x: &[u8]) -> Result<Vec<F128>, Refused> {
+    let pe = preimage(x)?;
+    Ok(balance_items(x, pe.trader.0))
+}
+
+/// The trader balances' items of the preimage `x` (whose T° begins at `t0`), each cell's bytes in order.
+pub fn balance_items(x: &[u8], t0: usize) -> Vec<F128> {
+    let mut out = balance_head(x, 4);
+    let n = u32::from_be_bytes([0, 1, 2, 3].map(|i| x.get(t0 + 108 + i).copied().unwrap_or(0))) as usize;
+    let mut at = t0 + 112;
+    for _ in 0..n {
+        if let Some(c) = balance_entry(x, at) {
+            out.extend(c);
+        }
+        let pc = match x.get(at + 1) {
+            Some(0x4E) => at + 100,
+            Some(0x4F) => at + 68,
+            _ => at + 132,
+        };
+        at = pc + PATH_BYTES as usize;
+    }
+    out
+}
+
+/// The plain BLAKE3 of the cells' bytes.
+pub fn cells_digest(c: &[F128]) -> D32 {
+    let mut hasher = blake3::Hasher::new();
+    for x in c {
+        hasher.update(&cell_bytes(x));
+    }
+    *hasher.finalize().as_bytes()
 }
 
 /// `SettlementPreimage::decode` and `recompute_e` over `x`, as this reader reads them: the layout and bounds, B's
@@ -682,7 +793,8 @@ fn preimage(x: &[u8]) -> Result<Preimage, Refused> {
         h(TAG_ATOMIC_EXT_V5, &[&c_t, &b, &x_route, &h(TAG_ROUTE_LEG_SET, &[&gamma])])
     };
     let folds = ranges.iter().map(|&(a, b)| dlv_core(&x[a..b], &e).map(|(f, _)| f)).collect::<Result<Vec<_>, _>>()?;
-    Ok(Preimage { legs, shadows, e, op, refs, trader: (t0, t0 + tl), folds })
+    let balances = cells_digest(&balance_items(x, t0));
+    Ok(Preimage { legs, shadows, e, op, refs, trader: (t0, t0 + tl), folds, balances })
 }
 
 /// What this reader accepts of `exercise`: `SofiExercise::decode`'s layout and bounds; F's envelope (class 0x005C,
@@ -946,6 +1058,7 @@ pub fn resolve(exercise: &[u8]) -> Result<Resolved, Refused> {
             }
             *d.finalize().as_bytes()
         },
+        balances: pe.balances,
         folds: pe.folds.clone(),
         conditional_list,
         legs,
@@ -1382,6 +1495,8 @@ pub struct Image {
     pub p_at: u64,
     pub hops: Option<(u64, u64)>,
     pub refs: Vec<Reference>,
+    /// The trader balances' digest once T° ends (`ex_vn`): it is then in the fold's position and arm cells.
+    pub bal: Option<D32>,
 }
 
 /// One step of a plan: its arm, and of a skip its count of bytes (0 otherwise).
@@ -1419,7 +1534,7 @@ fn tagged_with(tag: &[u8], more: &[u8]) -> Hash {
 }
 
 /// The fold's state cells as the exercise holds them (`EX_SFB` on): its positions the exercise's.
-fn trader_cells(t: Option<&Trader>) -> Vec<F128> {
+fn trader_cells(t: Option<&Trader>, bal: Option<&D32>) -> Vec<F128> {
     let z = F128::new(0, 0);
     match t {
         None => {
@@ -1431,6 +1546,11 @@ fn trader_cells(t: Option<&Trader>) -> Vec<F128> {
             let mut c = t.image.cells();
             c[0] = gp(M_OFF + t.at + t.image.p);
             c[3] = if t.taking { gp(M_OFF + t.at + t.image.p) } else { gp(0) };
+            if let Some(b) = bal {
+                let [b0, b1] = cells(b);
+                c[0] = b0;
+                c[1] = b1;
+            }
             c
         }
     }
@@ -1509,6 +1629,7 @@ impl Image {
             p_at: 0,
             hops: None,
             refs: Vec::new(),
+            bal: None,
         }
     }
 
@@ -1567,7 +1688,7 @@ impl Image {
         out.push(exp(self.ocl));
         out.extend(cells(&self.ct));
         debug_assert_eq!(out.len(), 94);
-        let mut tc = trader_cells(self.trader.as_ref());
+        let mut tc = trader_cells(self.trader.as_ref(), self.bal.as_ref());
         tc[4] = z;
         out.extend(tc);
         out.extend(cells(&self.rho));
@@ -1611,6 +1732,7 @@ impl Image {
             conditional_claims: self.values[CQ].finalize(),
             setups_fingerprint: self.fps,
             dlv_folds: self.values[DS].finalize(),
+            balances: self.bal.unwrap_or([0; 32]),
             folds: vec![],
             conditional_list: vec![],
             legs: vec![],
@@ -1827,7 +1949,13 @@ impl Image {
                 self.at = arm::PREIMAGE;
             }
             arm::PREIMAGE => {
+                // EX_RL is dead here: the records' digests stream it holds after T° has not begun (it is emptied
+                // again at CORES, before the first record).
+                assert_eq!(self.values[RL], Hash::default(), "EX_RL is empty when P(E) begins");
                 let b0 = from + 4;
+                for c in balance_head(e, b0 as usize) {
+                    self.values[RL].absorb(&cell_bytes(&c));
+                }
                 self.take(e, from, b0);
                 self.streams[B] = Hash::tagged(TAG_SETTLEMENT_CORE);
                 self.taking[B] = true;
@@ -1951,7 +2079,14 @@ impl Image {
                 self.at = arm::TRADER;
             }
             arm::TRADER => {
+                // SF_P and SF_AT carry the balances' digest once it is set (CORES): no trader step follows.
+                assert!(self.bal.is_none(), "no trader step after the balances' digest takes SF_P and SF_AT");
                 let mut t = self.trader.take().expect("the trader fold");
+                if t.image.at == 1 {
+                    for c in balance_entry(e, from as usize).unwrap_or_default() {
+                        self.values[RL].absorb(&cell_bytes(&c));
+                    }
+                }
                 let core = &e[(t.at as usize).min(e.len())..];
                 // The fold's hints are its own names (sf_*, es_meet), popped by its arms in this order.
                 t.image.step(core, t.reading.as_ref(), hints.as_deref_mut());
@@ -1968,6 +2103,8 @@ impl Image {
                     self.ct = t.image.stream.finalize();
                 }
                 let n = u32_at(e, from);
+                self.bal = Some(self.values[RL].finalize());
+                self.values[RL] = Hash::default();
                 self.values[GM].absorb(&span(e, from, 4));
                 self.take(e, from, from + 4);
                 self.vph = Flag::One;
