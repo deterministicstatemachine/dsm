@@ -8,9 +8,13 @@
 //! installs nothing, so no carry is made; the reference refuses it by name and nothing is proven. Every proof is held
 //! under 2^24 committed words, each that verifies a signature at Core's signature bound (16,830 WOTS chain steps).
 //!
+//! Each leg's vault is bound to its creation (S1b): the creations Core accepted of the route's two vaults
+//! (`reserve_vectors/vectors/sofi_creation.bin`), T and X opened in the setups and legs' vaults node (mark 32, over the
+//! setups' run), which the carry takes in the setups' run's place; W is the carry's witness.
+//!
 //! `CA_ROWS=a,b` proves only those rows.
 use aggregation::EconomicKind;
-use aggregation::sofi::{CarryFactsWork, CarryWork, SofiWork, aggregate_sofi_work};
+use aggregation::sofi::{CarryFactsWork, CarryVaultsWork, CarryWork, SofiWork, aggregate_sofi_work};
 
 include!("common/sofi_carry_rows.rs");
 
@@ -39,17 +43,30 @@ fn a_realized_route_proves_its_carry_and_an_invalid_one_has_none() {
         assert!(fs.total_committed < GATE, "{name}: the facts node's words {}", fs.total_committed);
         worst_all = worst_all.max(fs.total_committed);
         eprintln!("CA {name:16} facts: committed={} prove_ms={fms} memory={} margin={}", fs.total_committed, fs.memory_used, GATE - fs.total_committed);
-        let pair_and_setups = [(fclaims, fproof), setups_run];
-        let work = CarryWork { claim: &cr, exercise: &xr, setups: &sr, parent: &parent, realized, children: [0, 1] };
+        // The setups and the legs' vaults (mark 32): the setups' run, each leg's vault bound to its creation.
+        let vs = vaults(&cr);
+        let vw = CarryVaultsWork { claim: &cr, setups: &sr, vaults: &vs, child: 0 };
+        let t = std::time::Instant::now();
+        let (vclaims, vproof, vst) = aggregate_sofi_work::<StableProver>(&[setups_run], SofiWork::CarryVaults(&vw))
+            .unwrap_or_else(|err| panic!("{name}: the setups and legs' vaults: {err}"));
+        let vms = t.elapsed().as_millis();
+        assert!(vproof.verify_sofi(&vclaims), "{name}: the vaults node verifies");
+        // W at cells 26 and 27: the statement's `parent` field in the carry layout.
+        assert_eq!(vclaims.economic.map(|e| (e.kind, e.parent)), Some((EconomicKind::SofiCarryVaults, ca::creations_digest(&vs))), "{name}");
+        assert!(vst.total_committed < GATE, "{name}: the vaults node's words {}", vst.total_committed);
+        worst_all = worst_all.max(vst.total_committed);
+        eprintln!("CA {name:16} vaults: committed={} prove_ms={vms} memory={} margin={}", vst.total_committed, vst.memory_used, GATE - vst.total_committed);
+        let pair_and_setups = [(fclaims, fproof), (vclaims, vproof)];
+        let work = CarryWork { claim: &cr, exercise: &xr, setups: &sr, vaults: &vs, parent: &parent, realized, children: [0, 1] };
         if name == "m_shared_setup" {
             assert!(verdict.contains("invalid"), "{name}: Core's verdict {verdict}");
-            assert_eq!(ca::check(&cr, &xr, &sr, &parent, false), Err("an Invalid position has no carry"), "{name}");
+            assert_eq!(ca::check(&cr, &xr, &sr, &vs, &parent, false), Err("an Invalid position has no carry"), "{name}");
             assert!(aggregate_sofi_work::<StableProver>(&pair_and_setups, SofiWork::Carry(&work)).is_err(), "{name}: no carry is made");
             eprintln!("CA {name:16} carry refused, no proof ({verdict})");
             continue;
         }
         assert!(realized, "{name}: Core's verdict {verdict}");
-        let want = ca::check(&cr, &xr, &sr, &parent, true).unwrap_or_else(|why| panic!("{name}: {why}"));
+        let want = ca::check(&cr, &xr, &sr, &vs, &parent, true).unwrap_or_else(|why| panic!("{name}: {why}"));
         let t = std::time::Instant::now();
         let (claims, proof, s) = aggregate_sofi_work::<StableProver>(&pair_and_setups, SofiWork::Carry(&work)).unwrap_or_else(|err| panic!("{name}: the carry: {err}"));
         let ms = t.elapsed().as_millis();
@@ -68,8 +85,10 @@ fn a_realized_route_proves_its_carry_and_an_invalid_one_has_none() {
             "{name}"
         );
         assert_eq!(st.root, cr.realize_root, "{name}: the root after is C_q's realize root");
+        assert_eq!(st.witness, want.witness, "{name}: W");
+        assert_eq!(st.witness, ca::creations_digest(&vs), "{name}: W names each leg's creation");
         assert_ne!(st.owed, [0; 32], "{name}: the ladder's facts are owed");
-        assert_eq!((st.witness, st.parent, st.proof, st.keys, st.proof_prev), ([0; 32], [0; 32], [0; 32], [0; 32], [0; 32]), "{name}");
+        assert_eq!((st.parent, st.proof, st.keys, st.proof_prev), ([0; 32], [0; 32], [0; 32], [0; 32]), "{name}");
         eprintln!("CA {name:16} carry: committed={} memory={} rows={:?}", s.total_committed, s.memory_used, s.table_heights);
         assert!(s.total_committed < GATE, "{name}: the carry's words");
         worst_all = worst_all.max(s.total_committed);

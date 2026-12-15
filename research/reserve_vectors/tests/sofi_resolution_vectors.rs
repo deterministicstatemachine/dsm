@@ -1966,3 +1966,106 @@ fn sofi_attempt_live_pending_with_cores_verdicts() -> Result<(), String> {
     all.extend_from_slice(&out);
     kept_vector("sofi_attempt_live.bin", &all)
 }
+
+// ── The route's vaults' creations (`vectors/sofi_creation.bin`) ──
+
+/// The creations vector (`vectors/sofi_creation.bin`): the two vaults of the routes vector's legs as their owner
+/// created them (each `Operation::SofiVaultCreate` exactly as `route` builds it, its bytes `Operation::to_bytes`, the
+/// head the economic engine reads), and three creations of the first vault Core refuses at genesis acceptance, each
+/// a head the economic engine's creation step proves (it does not check generation, status or storage set, as Core's
+/// peer check does not), so the conditional carry must refuse a leg on it. Fields: `rows` once, `pinned_set` (the
+/// network's pinned storage set, `resolve_root_register_profile`), then for each row `{row}_head`, `{row}_vault` and
+/// `{row}_verdict` (Core's `kept_genesis_accepted`: `accepted`, or its refusal).
+///
+/// Rows:
+/// - `c_route0`, `c_route1`: the routes vector's vaults 0 and 1; accepted.
+/// - `c_generation`: vault 0 with its genesis state at generation 1; `NotGenerationZero`.
+/// - `c_paused`: vault 0 with status 2; `NotActive`.
+/// - `c_other_set`: vault 0 pinned to another storage set; `NotThePinnedSet`.
+#[test]
+fn sofi_creations_with_cores_verdicts() -> Result<(), String> {
+    let t = trader(0xA1)?;
+    let mut tokens: Vec<(D32, Vec<u8>)> = (0..3u8)
+        .map(|i| {
+            let b = token_policy_bytes(&t, i);
+            (domain_hash_bytes(TAG_DSM_POLICY, &b), b)
+        })
+        .collect();
+    tokens.sort();
+    let token_policies: BTreeMap<D32, Vec<u8>> = tokens.iter().cloned().collect();
+    let pinned = set_id()?;
+    let made = |j: usize, edit: &dyn Fn(&mut VaultStateLeaf)| -> Result<(Vec<u8>, D32, String), String> {
+        let (a, b) = (tokens[j].0, tokens[j + 1].0);
+        let market = MarketPolicy::beta_constant_product(a, b).map_err(why("a market policy"))?;
+        let fee = FeePolicy::new(FEE_BPS).map_err(why("a fee policy"))?;
+        let release = ReleasePolicy::beta_owner_local_full_close();
+        let policies = [market.encode(), fee.encode(), release.encode()];
+        let create = P_CREATE + j as u64;
+        let mut state = VaultStateLeaf {
+            owner_genesis: OWNER_G,
+            owner_device_id: OWNER_DEV,
+            create_position: create,
+            market_policy: policy_addr(class::MARKET_POLICY, &policies[0])?,
+            fee_policy: policy_addr(class::FEE_POLICY, &policies[1])?,
+            release_policy: policy_addr(class::RELEASE_POLICY, &policies[2])?,
+            storage_set_id: pinned,
+            generation: 0,
+            reserve_a: RESERVE_A,
+            reserve_b: RESERVE_B,
+            status: VAULT_STATUS_ACTIVE,
+        };
+        edit(&mut state);
+        let gp = VaultGenesisPreimage { owner_genesis: OWNER_G, owner_device_id: OWNER_DEV, create_position: create, state: state.clone() };
+        let vault_id = gp.vault_id();
+        let genesis_root = dsm::sofi::lineage::genesis_root(&vault_id, &state).map_err(why("R_0"))?;
+        let genesis_preimage = gp.encode().map_err(why("a genesis preimage"))?;
+        let creation = dsm::sofi::wire::VaultCreation { vault_id, genesis_root, amount_a: RESERVE_A, amount_b: RESERVE_B };
+        let owner_op = Operation::SofiVaultCreate {
+            genesis_preimage: genesis_preimage.clone(),
+            creation: creation.encode(),
+            market_policy_preimage: policies[0].clone(),
+            funding_a_policy_commit: a,
+            funding_b_policy_commit: b,
+            funding_policies: vec![tokens[j].1.clone(), tokens[j + 1].1.clone()],
+            signature: Vec::new(),
+        };
+        let head = owner_op.to_bytes();
+        if head.first() != Some(&35) {
+            return Err("a market vault's creation does not start with its tag".into());
+        }
+        let verdict = match kept_genesis_accepted(
+            NETWORK,
+            &genesis_preimage,
+            &KeptOwnerCreation { genesis: OWNER_G, device_id: OWNER_DEV, position: create, operation: owner_op },
+            &token_policies,
+        ) {
+            Ok(_) => "accepted".to_string(),
+            Err(e) => format!("{e:?}"),
+        };
+        Ok((head, vault_id, verdict))
+    };
+    let rows: [(&str, usize, &dyn Fn(&mut VaultStateLeaf), &str); 5] = [
+        ("c_route0", 0, &|_| {}, "accepted"),
+        ("c_route1", 1, &|_| {}, "accepted"),
+        ("c_generation", 0, &|s| s.generation = 1, "NotGenerationZero"),
+        ("c_paused", 0, &|s| s.status = 2, "NotActive"),
+        ("c_other_set", 0, &|s| s.storage_set_id = [0x7F; 32], "NotThePinnedSet"),
+    ];
+    let mut out = Vec::new();
+    let mut names = Vec::new();
+    for (name, j, edit, want) in rows {
+        let (head, vault, verdict) = made(j, edit)?;
+        if !verdict.contains(want) {
+            return Err(format!("{name}: Core's verdict {verdict}, not {want}"));
+        }
+        put(&mut out, &format!("{name}_head"), &head);
+        put(&mut out, &format!("{name}_vault"), &vault);
+        put(&mut out, &format!("{name}_verdict"), verdict.as_bytes());
+        names.push(name);
+    }
+    let mut all = Vec::new();
+    put(&mut all, "rows", names.join(",").as_bytes());
+    put(&mut all, "pinned_set", &pinned);
+    all.extend_from_slice(&out);
+    kept_vector("sofi_creation.bin", &all)
+}

@@ -11,7 +11,17 @@
 //! both be Valid. Which of Realized and Void, and the facts that decide it (each leg's attempt cell final on E for
 //! Realized, the lost fact for Void, the rest of validation: policy objects, escrow terms, computed escrow), are the
 //! ladder's: the carry owes them in `owed`, never zero, and acceptance takes no carry owing anything.
+//!
+//! Each leg's vault is bound to its creation (S1b, `vault_creation_interface.md` sections 2 and 2a): the carry opens
+//! the creation step's statement `T` (the anchors of the owner's carry after the creation) with its preimage, and the
+//! values digest `X` inside it with X's preimage, the head's own fields; the leg's vault is X's, and the genesis state
+//! is generation zero, active and pinned to the network's set (what Core's genesis acceptance checks and the creation
+//! step does not). The carry states `W` = the plain BLAKE3 of its key, the pinned set and each leg's `T` (zeros for an
+//! absent second leg) as its witness: acceptance holds each `T` to the anchors of an owner carry it verifies and the
+//! pinned set to the network's.
 
+use crate::econ::TAG_SOFI_VALUES;
+use crate::econ_sofi_program::TAG_SOFI_STATEMENT;
 use crate::facts::TAG_AUTHORITY;
 use crate::history::{self, Entry, FixedWitness};
 use crate::program::{cells, literal};
@@ -33,6 +43,12 @@ const FUNCTIONS: &str =
 /// The owed digest's key: `H(tag || 0)`.
 pub const TAG_OWED: &[u8] = b"DSM/economic-proof/sofi-carry/owed/v1";
 
+/// The creations digest's key: `H(tag || 0)`.
+pub const TAG_CREATIONS: &[u8] = b"DSM/economic-proof/sofi-carry/creations/v1";
+
+/// The most legs a route has (Core's `ROUTE_MAX_LEGS`; validation finds a longer route Invalid).
+pub const ROUTE_MAX_LEGS: usize = 2;
+
 /// Why the carry has no proof.
 pub type Refused = &'static str;
 
@@ -52,6 +68,15 @@ pub fn placeholders() -> BTreeMap<String, String> {
     let mut out: BTreeMap<String, String> = BTreeMap::new();
     out.extend(pair("CA_KOWED", &h(TAG_OWED, &[])));
     out.extend(pair("CA_KAUTH", &h(TAG_AUTHORITY, &[])));
+    out.extend(pair("CA_KCRE", &h(TAG_CREATIONS, &[])));
+    let tag = |t: &[u8]| {
+        let mut d = [0u8; 32];
+        d[..t.len()].copy_from_slice(t);
+        d
+    };
+    out.extend(pair("CA_XM", &tag(TAG_SOFI_VALUES[1])));
+    out.extend(pair("CA_XE", &tag(TAG_SOFI_VALUES[2])));
+    out.extend(pair("CA_TS", &tag(TAG_SOFI_STATEMENT)));
     out
 }
 
@@ -112,6 +137,218 @@ pub struct Parent {
     pub authority: Authority,
 }
 
+/// A leg's vault's creation as the owner's carry after it names it (`vault_creation_interface.md` 2 and 2a): the
+/// values digest X's body (the read's, the head's own fields) and the step statement T's other fields.
+#[derive(Clone, Debug)]
+pub struct Creation {
+    /// A market vault's (X's tag `m`, a 510-byte body) or an escrow vault's (`e`, 546 bytes).
+    pub market: bool,
+    pub body: Vec<u8>,
+    /// T's fields other than G, D, the position and X, in T's order: root_prev, root, manifest, od, C, signed,
+    /// successor_addr, authority_position, authority_addr, witness_addr.
+    pub rest: [D32; 10],
+}
+
+fn byte_cell(b: &[u8]) -> F128 {
+    let mut p = [0u8; 16];
+    p[..b.len()].copy_from_slice(b);
+    F128::new(u64::from_le_bytes(p[..8].try_into().expect("8")), u64::from_le_bytes(p[8..].try_into().expect("8")))
+}
+
+impl Creation {
+    /// The creation of the vault whose creating operation's head is `head` (its bytes from the tag, section 3), X's body
+    /// laid out as the successor read lays it (`econ::sofi_values`), T's other fields given.
+    pub fn of_head(head: &[u8], rest: [D32; 10]) -> Self {
+        let v = crate::econ::sofi_values(head);
+        let market = head.first() == Some(&crate::econ::OP_SOFI_VAULT_CREATE);
+        let at = |from: usize, n: usize| &head[from..from + n];
+        let body = if market {
+            [at(9, 72), at(319, 80), at(479, 32), at(515, 32), at(81, 230), &v.leaf, &v.aux].concat()
+        } else {
+            [at(9, 72), at(319, 80), at(407, 32), &[0u8; 32], at(81, 230), at(403, 4), at(439, 32), &v.leaf, &v.aux].concat()
+        };
+        Self { market, body, rest }
+    }
+
+    fn at(&self, from: usize, n: usize) -> &[u8] {
+        &self.body[from..from + n]
+    }
+
+    fn d32(&self, from: usize) -> D32 {
+        self.at(from, 32).try_into().expect("32")
+    }
+
+    /// X: `H(tag_k || 0 || body_k)`.
+    pub fn values(&self) -> D32 {
+        h(TAG_SOFI_VALUES[if self.market { 1 } else { 2 }], &[&self.body])
+    }
+
+    /// T, the creation step's statement (`econ_sofi_program::sofi_statement`): what the owner's carry after the
+    /// creation names as its anchors.
+    pub fn statement(&self) -> D32 {
+        let r = &self.rest;
+        let x = self.values();
+        h(
+            TAG_SOFI_STATEMENT,
+            &[self.at(0, 32), self.at(32, 32), self.at(64, 8), &r[0], &r[1], &r[2], &r[3], &x, &r[4], &r[5], &r[6], &r[7], &r[8], &r[9]],
+        )
+    }
+
+    pub fn vault_id(&self) -> D32 {
+        self.d32(72)
+    }
+
+    pub fn storage_set(&self) -> D32 {
+        self.d32(388)
+    }
+
+    pub fn generation(&self) -> u64 {
+        u64::from_be_bytes(self.at(420, 8).try_into().expect("8"))
+    }
+
+    pub fn status(&self) -> u16 {
+        u16::from_be_bytes(self.at(444, 2).try_into().expect("2"))
+    }
+
+    /// Whether the body is laid out as the creation step builds X: its length the kind's, the genesis state's envelope
+    /// VaultStateLeaf v1, its owner and position X's, its reserves the amounts (the guest takes each from one cell).
+    fn laid_out(&self) -> bool {
+        self.body.len() == if self.market { 510 } else { 546 }
+            && self.at(216, 4) == [0, 0x4B, 0, 1]
+            && self.at(220, 72) == self.at(0, 72)
+            && self.at(428, 16) == self.at(136, 16)
+    }
+
+    /// X's cells as the guest holds them: `ca_vx` (cells 3 ..= 17: G, D, p, v, R_0, a, b, the funded commits) and
+    /// `ca_vy` (cells 19 ..= 35: the three slots, the storage set, generation, status, an escrow's class and Y, the leaf
+    /// value and the state leaf value).
+    pub fn cells(&self) -> (Vec<F128>, Vec<F128>) {
+        let mut x = Vec::new();
+        for (from, n) in [(0, 32), (32, 32)] {
+            x.extend(cells(&self.at(from, n).try_into().expect("32")));
+        }
+        x.push(byte_cell(self.at(64, 8)));
+        for from in [72, 104] {
+            x.extend(cells(&self.d32(from)));
+        }
+        x.push(byte_cell(self.at(136, 8)));
+        x.push(byte_cell(self.at(144, 8)));
+        for from in [152, 184] {
+            x.extend(cells(&self.d32(from)));
+        }
+        let mut y = Vec::new();
+        for from in [292, 324, 356, 388] {
+            y.extend(cells(&self.d32(from)));
+        }
+        y.push(byte_cell(self.at(420, 8)));
+        y.push(byte_cell(self.at(444, 2)));
+        let tail = if self.market { 446 } else { 482 };
+        if self.market {
+            y.push(F128::new(0, 0));
+            y.extend([F128::new(0, 0); 2]);
+        } else {
+            y.push(byte_cell(self.at(446, 4)));
+            y.extend(cells(&self.d32(450)));
+        }
+        y.extend(cells(&self.d32(tail)));
+        y.extend(cells(&self.d32(tail + 32)));
+        (x, y)
+    }
+}
+
+/// The legs' vaults' creations, in P's leg order, and the network's pinned storage set.
+#[derive(Clone, Debug)]
+pub struct Vaults {
+    pub pinned: D32,
+    pub creations: Vec<Creation>,
+}
+
+/// The creations digest W: the plain BLAKE3 of its key's cells, the pinned set and each leg's T (zeros for an absent
+/// second leg).
+pub fn creations_digest(v: &Vaults) -> D32 {
+    let mut cs = cells(&h(TAG_CREATIONS, &[])).to_vec();
+    cs.extend(cells(&v.pinned));
+    for j in 0..ROUTE_MAX_LEGS {
+        cs.extend(cells(&v.creations.get(j).map_or([0u8; 32], Creation::statement)));
+    }
+    plain(&cs)
+}
+
+/// The comparisons the carry makes between P's legs and their vaults' creations.
+pub fn check_vaults(c: &claim::Resolved, v: &Vaults) -> Result<(), Refused> {
+    if c.legs.is_empty() || c.legs.len() > ROUTE_MAX_LEGS {
+        return Err("more legs than a route runs (Core: ROUTE_MAX_LEGS)");
+    }
+    if v.creations.len() != c.legs.len() {
+        return Err("a leg without its vault's creation");
+    }
+    for (leg, cr) in c.legs.iter().zip(&v.creations) {
+        if !cr.laid_out() {
+            return Err("X is not laid out as a creation's values");
+        }
+        if cr.vault_id() != leg.vault_id {
+            return Err("a leg's vault is not its creation's");
+        }
+        if cr.generation() != 0 {
+            return Err("the vault's genesis is not generation zero (Core: NotGenerationZero)");
+        }
+        if cr.status() != 1 {
+            return Err("the vault's genesis is not active (Core: NotActive)");
+        }
+        if cr.storage_set() != v.pinned {
+            return Err("the vault's genesis is not pinned to the network's set (Core: NotThePinnedSet)");
+        }
+    }
+    Ok(())
+}
+
+/// The comparisons the setups and legs' vaults node (mark 32) makes: P's legs' items open the setups' legs digest, and
+/// each leg's vault is bound to its creation ([`check_vaults`]).
+pub fn check_vault_node(c: &claim::Resolved, s: &setups::Resolved, v: &Vaults) -> Result<(), Refused> {
+    if s.legs_digest != c.legs_digest || s.legs != c.legs.len() as u64 {
+        return Err("the setups are not the ones P's legs name");
+    }
+    check_vaults(c, v)
+}
+
+/// The cells the setups and legs' vaults node (mark 32, `ca_vnode`) states after its mark and its cell 1 (zero): cell 2
+/// zero, the setups' fact's cells 3 ..= 25 at their own indices, W at 26 and 27; zeros after.
+pub fn vault_node_cells(s: &setups::Resolved, v: &Vaults) -> Vec<F128> {
+    let mut out = vec![F128::new(0, 0)];
+    out.extend_from_slice(&s.fact_cells()[2..]);
+    out.extend(cells(&creations_digest(v)));
+    out.resize(36, F128::new(0, 0));
+    out
+}
+
+/// The setups and legs' vaults node's hints (`ca_vnode`), the setups' run's index given.
+pub fn vault_node_hints(c: &claim::Resolved, s: &setups::Resolved, v: &Vaults, child: F128) -> Vec<(String, Vec<F128>)> {
+    let mut out = vec![("ca_setups".to_string(), vec![child]), ("ca_fsetups".to_string(), s.fact_cells())];
+    out.extend(vault_hints(c, v));
+    out
+}
+
+/// The hints of the legs' vaults (`ca_vaults`): P's legs' items, the pinned set, and each creation's kind,
+/// X's cells and T's other fields.
+pub fn vault_hints(c: &claim::Resolved, v: &Vaults) -> Vec<(String, Vec<F128>)> {
+    let mut legs = Vec::new();
+    for l in &c.legs {
+        for d in [&l.vault_id, &l.parent_root, &l.setup_ref] {
+            legs.extend(cells(d));
+        }
+    }
+    legs.resize(6 * ROUTE_MAX_LEGS, F128::new(0, 0));
+    let mut out = vec![("ca_legs".to_string(), legs), ("ca_pin".to_string(), cells(&v.pinned).to_vec())];
+    for cr in &v.creations {
+        let (x, y) = cr.cells();
+        out.push(("ca_vk".to_string(), vec![F128::new(u64::from(cr.market), 0)]));
+        out.push(("ca_vx".to_string(), x));
+        out.push(("ca_vy".to_string(), y));
+        out.push(("ca_vt".to_string(), cr.rest.iter().flat_map(cells).collect()));
+    }
+    out
+}
+
 /// The carry's statement, the second program's carry layout (`claims::EconomicStatement`): position q, network, G,
 /// DevID, the root before (the parent's), the root after, P's parent digest (claim_prev), the exercise's cell-entry
 /// id (operation), the parent's history root (anchors), F's identity (manifest), the authority fact, the claim's
@@ -126,6 +363,8 @@ pub struct Carry {
     pub root: D32,
     pub claim_prev: D32,
     pub operation: D32,
+    /// W, the legs' vaults' creations digest ([`creations_digest`]).
+    pub witness: D32,
     pub anchors: D32,
     pub manifest: D32,
     pub authority: D32,
@@ -214,6 +453,7 @@ pub fn check(
     c: &claim::Resolved,
     x: &exercise::Resolved,
     s: &setups::Resolved,
+    vaults: &Vaults,
     parent: &Parent,
     realized: bool,
 ) -> Result<Carry, Refused> {
@@ -235,6 +475,7 @@ pub fn check(
     if s.conformance_invalid || s.validation_invalid {
         return Err("an Invalid position has no carry");
     }
+    check_vaults(c, vaults)?;
     if parent.history != p.history {
         return Err("the parent's history is not the one the setups were read under");
     }
@@ -245,7 +486,7 @@ pub fn check(
     if history::fold([0u8; 32], c.position, &parent.siblings) != parent.history {
         return Err("leaf q is not empty under the parent's history");
     }
-    Ok(statement(c, x, s, parent, realized))
+    Ok(statement(c, x, s, vaults, parent, realized))
 }
 
 /// The statement the carry makes of these facts, checked or not (a test that forges a carry the guest refuses builds
@@ -254,6 +495,7 @@ pub fn statement(
     c: &claim::Resolved,
     x: &exercise::Resolved,
     s: &setups::Resolved,
+    vaults: &Vaults,
     parent: &Parent,
     realized: bool,
 ) -> Carry {
@@ -270,6 +512,7 @@ pub fn statement(
         root,
         claim_prev: c.parent_digest,
         operation: x.exercise_id,
+        witness: creations_digest(vaults),
         anchors: parent.history,
         manifest: c.fulfillment_id,
         authority: parent.authority.fact(),
@@ -289,13 +532,10 @@ pub fn pair_hints(c: &claim::Resolved, x: &exercise::Resolved, children: [F128; 
     ]
 }
 
-/// The carry node's hints (`ca_carry`), the children's indices (the facts node, the setups' run) given.
-pub fn hints(c: &claim::Resolved, s: &setups::Resolved, parent: &Parent, realized: bool, children: [F128; 2]) -> Vec<(String, Vec<F128>)> {
-    let mut out = vec![
-        ("ca_pair".to_string(), vec![children[0]]),
-        ("ca_setups".to_string(), vec![children[1]]),
-        ("ca_fsetups".to_string(), s.fact_cells()),
-    ];
+/// The carry node's hints (`ca_carry`), the children's indices (the facts node, the setups and legs' vaults node)
+/// given.
+pub fn hints(c: &claim::Resolved, parent: &Parent, realized: bool, children: [F128; 2]) -> Vec<(String, Vec<F128>)> {
+    let mut out = vec![("ca_pair".to_string(), vec![children[0]]), ("ca_vnode".to_string(), vec![children[1]])];
     out.push(("ca_history".to_string(), cells(&parent.history).to_vec()));
     out.push(("ca_fauth".to_string(), parent.authority.cells()));
     out.push(("ca_realized".to_string(), vec![F128::new(u64::from(realized), 0)]));

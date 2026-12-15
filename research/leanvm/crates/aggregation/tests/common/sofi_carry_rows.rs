@@ -13,6 +13,7 @@ use vault_step::sofi_exercise_program::{self as xp, Plan, arm};
 use vault_step::sofi_setups_program::{self as sp, LegFetch, Trader};
 
 const VECTOR: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_route.bin");
+const CREATIONS: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_creation.bin");
 const STEP_BOUND: u32 = 16_830;
 const GATE: usize = 1 << 24;
 const NETWORK: D32 = [0x4E; 32];
@@ -113,6 +114,45 @@ pub fn fetch(f: &Fields, name: &str, closure: bool) -> (Trader, Vec<LegFetch>, P
     };
     let parent = Parent { history: t.root(), siblings: t.siblings(c.position), authority };
     (p, legs, parent)
+}
+
+/// The owner carry's fields of a creation step that T holds besides G, D, the position and X (root_prev, root,
+/// manifest, od, C, signed, successor_addr, authority_position, authority_addr, witness_addr): the routes vector's
+/// vault owner has no key, so no creation step of it is proven here; these stand for the step's own values, which T
+/// carries through unread and acceptance holds to the anchors of the owner carry it verifies.
+pub fn creation_rest(vault: &D32) -> [D32; 10] {
+    std::array::from_fn(|i| h(b"the owner carry's creation step field", &[vault, &[i as u8]]))
+}
+
+/// The creation of `row` of the creations vector (Core's head, its verdict).
+pub fn creation(row: &str) -> (ca::Creation, String) {
+    let f = vector_fields(CREATIONS).expect("the creations vector's fields");
+    let head = f[format!("{row}_head").as_str()];
+    let vault: D32 = f[format!("{row}_vault").as_str()].try_into().expect("32");
+    let c = ca::Creation::of_head(head, creation_rest(&vault));
+    assert_eq!(c.values(), vault_step::econ::sofi_values(head).x, "{row}: X is the read's");
+    assert_eq!(c.vault_id(), vault, "{row}");
+    (c, String::from_utf8_lossy(f[format!("{row}_verdict").as_str()]).into_owned())
+}
+
+/// The network's pinned set, as the creations vector names it.
+pub fn pinned_set() -> D32 {
+    vector_fields(CREATIONS).expect("the creations vector's fields")["pinned_set"].try_into().expect("32")
+}
+
+/// The legs' vaults of `c`: each leg's the creation Core accepted of its vault (the routes vector's vaults 0 and 1).
+pub fn vaults(c: &cp::Resolved) -> ca::Vaults {
+    let accepted = [creation("c_route0"), creation("c_route1")];
+    let creations = c
+        .legs
+        .iter()
+        .map(|l| {
+            let (cr, verdict) = accepted.iter().find(|(cr, _)| cr.vault_id() == l.vault_id).expect("a creation of the leg's vault");
+            assert_eq!(verdict, "accepted");
+            cr.clone()
+        })
+        .collect();
+    ca::Vaults { pinned: pinned_set(), creations }
 }
 
 /// The three whole runs of a row, each proof checked under 2^24 at the bound; the worst words.

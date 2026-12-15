@@ -58,13 +58,13 @@ fn third_source(second: &str) -> String {
     source
 }
 
-/// The SoFi slot with the conditional carry (mark 18, `sp_ca`) and its facts node (mark 19, `sp_cp`,
-/// `guests/sofi_carry.py`) beside the segment pieces: neither reads bytes or states a range; every other node of the slot is [`SOFI_SLOT`]'s, unchanged.
+/// The SoFi slot with the conditional carry (mark 18, `sp_ca`), its facts node (mark 19, `sp_cp`) and its setups and
+/// legs' vaults node (mark 32, `sp_cv`, `guests/sofi_carry.py`) beside the segment pieces: neither reads bytes or states a range; every other node of the slot is [`SOFI_SLOT`]'s, unchanged.
 fn sofi_slot() -> String {
     let head = "    # ---- the SoFi slot ----\n    own_econ = own_vault * GEN ** EC_OFF\n    sx_tab_fill0(tabs)\n    sx_tab_fill123(tabs)\n";
     let rest = SOFI_SLOT.strip_prefix(head).expect("the SoFi slot's head");
     let mut out = format!(
-        "{head}    sp_ca = hint_witness(\"sp_ca\")\n    assert sp_ca * sp_ca == sp_ca\n    sp_cp = hint_witness(\"sp_cp\")\n    assert sp_cp * sp_cp == sp_cp\n    assert sp_ca * sp_cp == 0\n    if sp_ca == 1:\n        ca_carry(child_vaults, n_children_g, own_econ)\n    elif sp_cp == 1:\n        ca_pair(child_vaults, n_children_g, own_econ)\n    else:\n"
+        "{head}    sp_ca = hint_witness(\"sp_ca\")\n    assert sp_ca * sp_ca == sp_ca\n    sp_cp = hint_witness(\"sp_cp\")\n    assert sp_cp * sp_cp == sp_cp\n    assert sp_ca * sp_cp == 0\n    sp_cv = hint_witness(\"sp_cv\")\n    assert sp_cv * sp_cv == sp_cv\n    assert sp_cv * (sp_ca + sp_cp) == 0\n    if sp_ca == 1:\n        ca_carry(child_vaults, n_children_g, own_econ)\n    elif sp_cp == 1:\n        ca_pair(child_vaults, n_children_g, own_econ)\n    elif sp_cv == 1:\n        ca_vnode(child_vaults, n_children_g, own_econ)\n    else:\n"
     );
     for line in rest.lines() {
         if line.is_empty() {

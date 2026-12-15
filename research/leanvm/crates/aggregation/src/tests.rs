@@ -227,6 +227,9 @@ const FIRST_PROGRAM_IV: &str = "7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa
 /// Re-pinned for the third program's seed after the merge of feat/sofi-proofs up to 904097d12 (signed and computed
 /// escrow terms, mark 26); this program's source otherwise unchanged, 469,554 instructions. Was
 /// e992a14841a37e315f250299337817fce7881f4449867d5e4212482d3307dbe6.
+///
+/// Re-pinned for the third program's seed after S1b (each leg's vault bound to its creation, mark 32); this program's
+/// source unchanged, 469,554 instructions. Was 2525805f800ba2173ad1c8a56e4e89120d92da523e2f844f3ba2befcabc4f06d.
 #[test]
 fn the_economic_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V2), SECOND_PROGRAM_IV);
@@ -332,14 +335,21 @@ fn the_economic_program_is_pinned() {
 /// together. 301,850 instructions (307,844 compiled for 2^19). Was
 /// 269983555dfe9fec07cfbe533ff382d20d1edc8c48805b6a5675abb18afc824a on feat/sofi-carry and
 /// 6e5317143692fd13dca6ded6dd1bf47ccc0b4d887e1a480a645631a59a61a77a on feat/sofi-proofs.
+///
+/// Re-pinned for S1b (`guests/sofi_carry.py`): the setups and legs' vaults node (mark 32, `sp_cv`, `ca_vnode`) takes
+/// the setups' run in the carry's place, opens P's legs' items to the setups' legs digest, and for each leg opens the
+/// creation step's statement T and the values digest X inside it (the head's own fields), the leg's vault X's, the
+/// genesis state generation zero, active and pinned to the set named; it states W (its key, the set, each leg's T),
+/// which the carry names as its witness. 302,929 instructions (308,923 compiled for 2^19). Was
+/// b448e05fdec24d1060dfcd7c165ad46a1516a1b69c200f4ba281df0c8bb14119.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "b448e05fdec24d1060dfcd7c165ad46a1516a1b69c200f4ba281df0c8bb14119";
+const THIRD_PROGRAM_IV: &str = "f1794ee213ae9a4163ef1002a288429944443efea1aeb37083df5cb1c82ec595";
 
-const SECOND_PROGRAM_IV: &str = "2525805f800ba2173ad1c8a56e4e89120d92da523e2f844f3ba2befcabc4f06d";
+const SECOND_PROGRAM_IV: &str = "5aa8f8555e23fb36acc135f3acfc08adc53d043965b46489bbda9b87c81bc346";
 
 /// Beta's vault program as the vault engine (`leanvm-b3`, main) computes its IV, measured on main's build.
 const BETA_VAULT_ENGINE_FIRST_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";
