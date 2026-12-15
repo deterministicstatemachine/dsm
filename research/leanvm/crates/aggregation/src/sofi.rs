@@ -25,6 +25,7 @@ use vault_step::sofi_tpol_program as tq;
 use vault_step::sofi_val_program as vp;
 use vault_step::sofi_ws_program as wp;
 use vault_step::sofi_rv_program as rp;
+use vault_step::sofi_ladder_program as ld;
 
 type D32 = [u8; 32];
 
@@ -139,6 +140,35 @@ pub struct ConsumerWork<'a> {
     pub children: [usize; 2],
 }
 
+/// The ladder's head (mark 41): the carry (mark 18) and F_val's whole run; the claim and exercise the carry was made of
+/// and the computed leg's F_terms (with Dc).
+pub struct LadderHeadWork<'a> {
+    pub carry: &'a ca::Carry,
+    pub claim: &'a cp::Resolved,
+    pub exercise: &'a xp::Resolved,
+    pub val: &'a vp::Resolved,
+    pub dc_terms: Option<&'a tp::Resolved>,
+    /// The children's indices: the carry, F_val's whole run.
+    pub children: [usize; 2],
+}
+
+/// A ladder ingest node (mark 41): the ladder state before it and, except for ERA's verdict, the fact's whole run.
+pub struct LadderIngestWork<'a> {
+    pub state: &'a ld::State,
+    pub ingest: &'a ld::Ingest,
+    /// The children's indices: the state's node, the fact's whole run (none for ERA).
+    pub children: (usize, Option<usize>),
+}
+
+/// The ladder's discharge: the carry and the ladder's last state; it states the carry owing nothing (or AttemptLive's
+/// owed).
+pub struct LadderDischargeWork<'a> {
+    pub carry: &'a ca::Carry,
+    pub state: &'a ld::State,
+    /// The children's indices: the carry, the last state's node.
+    pub children: [usize; 2],
+}
+
 /// S1c: a computed leg's binding (mark 34): leg `leg`'s values node and its consumer node.
 pub struct CarryBindWork<'a> {
     pub setups: &'a sp::Resolved,
@@ -225,6 +255,12 @@ pub enum SofiWork<'a> {
     DuelPair(&'a DuelPairWork<'a>),
     /// A computed escrow's consumer (mark 36), reading nothing of its own.
     Consumer(&'a ConsumerWork<'a>),
+    /// The ladder's head (mark 41), reading nothing of its own.
+    LadderHead(&'a LadderHeadWork<'a>),
+    /// A ladder ingest node (mark 41), reading nothing of its own.
+    LadderIngest(&'a LadderIngestWork<'a>),
+    /// The ladder's discharge (a carry, mark 18), reading nothing of its own.
+    LadderDischarge(&'a LadderDischargeWork<'a>),
     /// The range two children state, of the piece `kind` (one of the three SoFi segment kinds): the first (`left`) not
     /// ended, ending where the second (`right`), not at the start, starts. It reads nothing.
     Join { kind: EconomicKind, left: usize, right: usize },
@@ -252,6 +288,8 @@ impl SofiWork<'_> {
             Self::CarryBind(_) => EconomicKind::SofiCarryBind,
             Self::DuelPair(_) => EconomicKind::SofiDuelPair,
             Self::Consumer(_) => EconomicKind::SofiConsumer,
+            Self::LadderHead(_) | Self::LadderIngest(_) => EconomicKind::SofiLadder,
+            Self::LadderDischarge(_) => EconomicKind::SofiCarry,
             Self::Join { kind, .. } => *kind,
         }
     }
@@ -285,6 +323,15 @@ pub(crate) fn hints(
     }
     if let SofiWork::Consumer(w) = work {
         return consumer_hints(w, child_economic, push);
+    }
+    if let SofiWork::LadderHead(w) = work {
+        return ladder_head_hints(w, child_economic, push);
+    }
+    if let SofiWork::LadderIngest(w) = work {
+        return ladder_ingest_hints(w, child_economic, push);
+    }
+    if let SofiWork::LadderDischarge(w) = work {
+        return ladder_discharge_hints(w, child_economic, push);
     }
     carry_flags(push, [false; 7]);
     let kind = work.kind();
@@ -453,7 +500,10 @@ pub(crate) fn hints(
         | SofiWork::CarryStatement(_)
         | SofiWork::CarryBind(_)
         | SofiWork::DuelPair(_)
-        | SofiWork::Consumer(_) => unreachable!(),
+        | SofiWork::Consumer(_)
+        | SofiWork::LadderHead(_)
+        | SofiWork::LadderIngest(_)
+        | SofiWork::LadderDischarge(_) => unreachable!(),
     };
     for (name, entries) in w.into_entries() {
         for entry in entries {
@@ -522,7 +572,12 @@ fn carry_hints(
     for (name, v) in ca::hints(w.claim, w.setups, w.parent, w.realized, ix) {
         push(&name, v);
     }
-    Ok(EconomicStatement {
+    Ok(carry_statement(&carry))
+}
+
+/// A carry's statement (mark 18): its fields, the ladder's anchor at cells 14-15.
+pub fn carry_statement(carry: &ca::Carry) -> EconomicStatement {
+    EconomicStatement {
         kind: EconomicKind::SofiCarry,
         network: carry.network,
         genesis: carry.genesis,
@@ -531,6 +586,7 @@ fn carry_hints(
         root_prev: carry.root_prev,
         root: carry.root,
         claim_prev: carry.claim_prev,
+        proof_prev: carry.anchor,
         operation: carry.operation,
         witness: carry.witness,
         anchors: carry.anchors,
@@ -541,7 +597,136 @@ fn carry_hints(
         owed: carry.owed,
         history: carry.history,
         ..EconomicStatement::default()
+    }
+}
+
+/// A ladder state's statement (mark 41).
+pub fn ladder_statement(s: &ld::State) -> EconomicStatement {
+    cells_statement(EconomicKind::SofiLadder, 0, &s.cells())
+}
+
+/// The ladder's head: its hints and the state it starts; the head's comparisons (`ld::head`) checked unless the test
+/// says the prover forges.
+fn ladder_head_hints(
+    w: &LadderHeadWork<'_>,
+    child_economic: &[Option<EconomicStatement>],
+    push: &mut dyn FnMut(&str, Vec<F128>),
+) -> Result<EconomicStatement, AggregateError> {
+    let head = ld::Head { carry: w.carry, claim: w.claim, exercise: w.exercise, val: w.val, dc_terms: w.dc_terms };
+    let state = match ld::head(&head) {
+        Ok(s) => s,
+        Err(why) if !unchecked_now() => return Err(AggregateError::InvalidInput(why)),
+        Err(_) => ladder_forged_head(&head),
+    };
+    if child_economic.get(w.children[0]).copied().flatten() != Some(carry_statement(w.carry))
+        || !whole_run(child_economic, w.children[1], EconomicKind::SofiValSegment, &w.val.fact())
+    {
+        return Err(AggregateError::InvalidInput("a ladder head's children are the carry and F_val's whole run"));
+    }
+    slot_flags(push, [false; 7], [true, false, false]);
+    for (name, v) in ld::head_hints(&head, w.children.map(crate::cells::count)) {
+        push(&name, v);
+    }
+    Ok(ladder_statement(&state))
+}
+
+/// The state a forging prover claims from a head the reference refuses: the honest state's cells as the facts give
+/// them, for a test to see the guest refuse it.
+fn ladder_forged_head(w: &ld::Head<'_>) -> ld::State {
+    let [z, al] = vault_step::program::cells(&w.carry.manifest);
+    let one = F128::new(1, 0);
+    let pc = ld::product_cells(w.exercise);
+    ld::State {
+        owed: w.carry.owed,
+        anchor: w.carry.anchor,
+        z,
+        al,
+        acc: one,
+        fp_ev: w.val.fp_ev,
+        gbranch: vault_step::program::gp(u64::from(w.val.branch)),
+        outcome: w.val.outcome_element,
+        products: [pc.get(1).copied().unwrap_or(one), pc.get(3).copied().unwrap_or(F128::new(0, 0))],
+        gcores: vault_step::program::gp(w.exercise.folds.len() as u64),
+        r_obj: one,
+        s_obj: one,
+        r_bal: one,
+        s_bal: one,
+        rv: false,
+        bal: false,
+        az: w.claim.attempts.iter().all(|a| a.1 == 0),
+        glegs: vault_step::program::gp(w.claim.legs.len() as u64),
+        balances: w.exercise.balances,
+        genesis: w.claim.genesis,
+        device: w.claim.device,
+    }
+}
+
+/// The economic kind of the whole run an ingest takes.
+fn ingest_kind(i: &ld::Ingest) -> Option<EconomicKind> {
+    Some(match i {
+        ld::Ingest::Rv(_) => EconomicKind::SofiRvSegment,
+        ld::Ingest::Ws { .. } => EconomicKind::SofiWsSegment,
+        ld::Ingest::Obj { .. } => EconomicKind::SofiObjectSegment,
+        ld::Ingest::Terms { .. } => EconomicKind::SofiTermsSegment,
+        ld::Ingest::Tp { .. } => EconomicKind::SofiTokenPolicySegment,
+        ld::Ingest::Era { .. } => return None,
+        ld::Ingest::Bal { .. } => EconomicKind::SofiBalancesSegment,
     })
+}
+
+/// A ladder ingest node: its hints and the state after; `ld::apply`'s comparisons checked unless the test says the
+/// prover forges (then the state is the one the hints claim: `ld::apply` without its refusals).
+fn ladder_ingest_hints(
+    w: &LadderIngestWork<'_>,
+    child_economic: &[Option<EconomicStatement>],
+    push: &mut dyn FnMut(&str, Vec<F128>),
+) -> Result<EconomicStatement, AggregateError> {
+    let next = match ld::apply(w.state, w.ingest) {
+        Ok(s) => s,
+        Err(why) if !unchecked_now() => return Err(AggregateError::InvalidInput(why)),
+        Err(_) => ld::apply_unchecked(w.state, w.ingest),
+    };
+    if child_economic.get(w.children.0).copied().flatten() != Some(ladder_statement(w.state)) {
+        return Err(AggregateError::InvalidInput("a ladder ingest node's first child is the ladder state before it"));
+    }
+    let fact_ok = match (ingest_kind(w.ingest), ld::fact_of(w.ingest), w.children.1) {
+        (Some(kind), Some(fact), Some(i)) => whole_run(child_economic, i, kind, &fact),
+        (None, None, None) => true,
+        _ => false,
+    };
+    if !fact_ok {
+        return Err(AggregateError::InvalidInput("a ladder ingest node's second child is its fact's whole run"));
+    }
+    slot_flags(push, [false; 7], [false, true, false]);
+    let ix = crate::cells::count(w.children.0);
+    for (name, v) in ld::ingest_hints(w.ingest, ix, w.children.1.map(crate::cells::count)) {
+        push(&name, v);
+    }
+    Ok(ladder_statement(&next))
+}
+
+/// The ladder's discharge: its hints and the carry it states; `ld::discharge`'s comparisons checked unless the test
+/// says the prover forges.
+fn ladder_discharge_hints(
+    w: &LadderDischargeWork<'_>,
+    child_economic: &[Option<EconomicStatement>],
+    push: &mut dyn FnMut(&str, Vec<F128>),
+) -> Result<EconomicStatement, AggregateError> {
+    let out = match ld::discharge(w.carry, w.state) {
+        Ok(k) => k,
+        Err(why) if !unchecked_now() => return Err(AggregateError::InvalidInput(why)),
+        Err(_) => ca::Carry { owed: if w.state.az { [0; 32] } else { ld::kal(&w.carry.owed) }, ..w.carry.clone() },
+    };
+    if child_economic.get(w.children[0]).copied().flatten() != Some(carry_statement(w.carry))
+        || child_economic.get(w.children[1]).copied().flatten() != Some(ladder_statement(w.state))
+    {
+        return Err(AggregateError::InvalidInput("a discharge's children are the carry and the ladder's last state"));
+    }
+    slot_flags(push, [false; 7], [false, false, true]);
+    for (name, v) in ld::discharge_hints(w.children.map(crate::cells::count)) {
+        push(&name, v);
+    }
+    Ok(carry_statement(&out))
 }
 
 /// The statement of the carry's facts node over `claim` and `exercise` (`ca::pair_cells`), its comparisons checked
@@ -608,7 +793,15 @@ fn cells_statement(kind: EconomicKind, position: u64, v: &[F128]) -> EconomicSta
 /// The carry slot's flags: the carry (`sp_ca`), its facts node (`sp_cp`), a leg's values node (`sp_cx`), a leg's
 /// statement node (`sp_ct`), a computed leg's binding (`sp_cb`), duel pair (`sp_cd`) and consumer (`sp_cc`).
 fn carry_flags(push: &mut dyn FnMut(&str, Vec<F128>), on: [bool; 7]) {
+    slot_flags(push, on, [false; 3]);
+}
+
+/// The carry slot's flags and the ladder's: its head (`sp_lh`), an ingest node (`sp_li`), the discharge (`sp_ld`).
+fn slot_flags(push: &mut dyn FnMut(&str, Vec<F128>), on: [bool; 7], ladder: [bool; 3]) {
     for (name, b) in ["sp_ca", "sp_cp", "sp_cx", "sp_ct", "sp_cb", "sp_cd", "sp_cc"].into_iter().zip(on) {
+        push(name, vec![F128::from(u128::from(b))]);
+    }
+    for (name, b) in ["sp_lh", "sp_li", "sp_ld"].into_iter().zip(ladder) {
         push(name, vec![F128::from(u128::from(b))]);
     }
 }

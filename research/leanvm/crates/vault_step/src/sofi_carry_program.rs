@@ -390,8 +390,26 @@ fn chain_cells(fact: &D32, za: [F128; 2], v: &Vaults, done: usize, values: usize
         let (_, y) = cr.cells();
         out.extend_from_slice(&y[2..6]);
     }
+    // Dc, the computed leg's F_terms digest: a statement node's at 32-33, a values or binding node's at 36-37 (a
+    // values node's the legs' before it, a binding's its own leg's).
+    let dc = dc_upto(v, if bind || pending.is_none() { upto.max(done) } else { done });
+    if pending.is_none() {
+        out.resize(30, z);
+    } else {
+        out.resize(34, z);
+    }
+    out.extend(cells(&dc));
     out.resize(36, z);
     out
+}
+
+/// Dc over the first `upto` legs: the F_terms digest of the computed leg among them whose consumer is held, zeros
+/// when there is none.
+pub fn dc_upto(v: &Vaults, upto: usize) -> D32 {
+    v.creations[..upto.min(v.creations.len())]
+        .iter()
+        .find_map(|cr| if cr.computed() { cr.consumer.as_ref().map(|c| c.terms.fact()) } else { None })
+        .unwrap_or([0; 32])
 }
 
 /// What leg `j`'s values node (mark 32, `ca_xnode`) states: the chain with legs before `j` done and leg `j`'s values
@@ -529,6 +547,7 @@ pub fn consumer_cells(c: &Consumer, label: &[u8]) -> Vec<F128> {
     let (g, d) = c.terms.recipient.unwrap_or(([0; 32], [0; 32]));
     out.extend(cells(&g));
     out.extend(cells(&d));
+    out.extend(cells(&c.terms.fact()));
     out.resize(36, F128::new(0, 0));
     out
 }
@@ -659,6 +678,10 @@ pub struct Carry {
     pub authority: D32,
     /// The chain's link products (S1c, [`links`]) as cells 26 and 27.
     pub links: D32,
+    /// The ladder's anchor (cells 14-15, `sofi_ladder_program::anchor`) and the Dc it holds (the computed leg's
+    /// F_terms digest, zeros without one).
+    pub anchor: D32,
+    pub dc: D32,
     pub claim: D32,
     pub owed: D32,
     pub history: D32,
@@ -735,9 +758,9 @@ pub fn pair_cells(c: &claim::Resolved, x: &exercise::Resolved) -> Vec<F128> {
     v
 }
 
-/// F_val's FP_op less P's legs' elements (tag 2): `(z + E1) FP_op(exercise) (z + 11 + al)`, with E1 piece 4's tag 1
-/// element (`sofi_val_program::Op::elements`) from the claim and the exercise and the parent bit's element a
-/// member's.
+/// F_val's FP_op less P's legs' elements (tag 2): `(z + E1) FP_op(exercise) (z + 11 + al b)`, with E1 piece 4's tag 1
+/// element (`sofi_val_program::Op::elements`) from the claim and the exercise and b the exercise's parent bit (its
+/// 47th cell), so F_val's member is the exercise's.
 pub fn partial_fp_op(c: &claim::Resolved, x: &exercise::Resolved) -> F128 {
     let [z, al] = cells(&c.fulfillment_id);
     let mut e1 = vec![F128::new(1, 0)];
@@ -749,7 +772,7 @@ pub fn partial_fp_op(c: &claim::Resolved, x: &exercise::Resolved) -> F128 {
         e1.extend(cells(d));
     }
     e1.push(crate::program::gp(x.witnesses));
-    (z + horner(al, &e1)) * x.fp_op * (z + horner(al, &[F128::new(11, 0), F128::new(1, 0)]))
+    (z + horner(al, &e1)) * x.fp_op * (z + horner(al, &[F128::new(11, 0), F128::new(u64::from(x.parent_in_closure), 0)]))
 }
 
 /// The 32 bytes `cells` reads back to `(a, b)`.
@@ -832,6 +855,8 @@ pub fn statement(
             let (p1, p2) = links(cells(&c.fulfillment_id), &vaults.creations);
             d32_of(p1, p2)
         },
+        anchor: crate::sofi_ladder_program::anchor(c, x, &dc_upto(vaults, vaults.creations.len())),
+        dc: dc_upto(vaults, vaults.creations.len()),
         claim: c.claim_id,
         owed: owed(realized, c, x),
         history,

@@ -22,6 +22,7 @@ pub mod sofi_claim_program;
 pub mod sofi_duel_program;
 pub mod sofi_exercise_program;
 pub mod sofi_fold_program;
+pub mod sofi_ladder_program;
 pub mod sofi_object_program;
 pub mod sofi_terms_program;
 pub mod sofi_tpol_program;

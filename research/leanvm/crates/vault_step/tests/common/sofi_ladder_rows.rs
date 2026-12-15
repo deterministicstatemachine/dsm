@@ -1,0 +1,183 @@
+// Shared by the SoFi ladder's tests (vault_step's tests/sofi_ladder.rs and aggregation's `sofi_ladder_tests`): each
+// ladder row's facts (`reserve_vectors/vectors/sofi_ladder.bin`, Core-built) as the pieces' references state them, in
+// the order the ladder takes them, with what each fact's whole run is proven from.
+#[allow(unused_imports)]
+use primitives::field::F128;
+use vault_step::econ::vector_fields;
+use vault_step::program::cells;
+use vault_step::reference::D32;
+use vault_step::sofi_bal_program as bl;
+use vault_step::sofi_carry_program as ca;
+use vault_step::sofi_claim_program as cp;
+use vault_step::sofi_exercise_program as xp;
+use vault_step::sofi_ladder_program::{self as ld, Ingest};
+use vault_step::sofi_object_program as obj;
+use vault_step::sofi_rv_program as rv;
+use vault_step::sofi_terms_program as tp;
+use vault_step::sofi_tpol_program as tq;
+use vault_step::sofi_val_program::{self as vp, Terms};
+use vault_step::sofi_ws_program as ws;
+
+const LADDER: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_ladder.bin");
+const KEYED: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_route_keyed.bin");
+const RELEASES: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_release_keyed.bin");
+const OWNER_COMPUTED: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_route_owner_computed.bin");
+
+/// What a fact's whole run is proven from: each piece's input.
+#[derive(Clone)]
+pub enum Src {
+    Rv(rv::RvIn),
+    Ws(ws::WsIn),
+    /// The object read's bytes (`obj::read_bytes`).
+    Obj(Vec<u8>),
+    /// The token policy's bytes.
+    Tp(Vec<u8>),
+    Era,
+    Bal(bl::Input),
+}
+
+/// One row's facts as the pieces' references state them, in the order the ladder takes them, and what each is proven
+/// from.
+#[derive(Clone)]
+pub struct Row {
+    pub claim: cp::Resolved,
+    pub exercise: xp::Resolved,
+    pub op: vp::Op,
+    pub ev: vp::Ev,
+    pub val: vp::Resolved,
+    pub dc_terms: Option<tp::Resolved>,
+    pub ingests: Vec<(Ingest, Src)>,
+}
+
+pub fn carry_of(r: &Row) -> ca::Carry {
+    let (c, x) = (&r.claim, &r.exercise);
+    let [z, al] = cells(&c.fulfillment_id);
+    let one = F128::new(1, 0);
+    let dc = r.dc_terms.as_ref().map_or([0; 32], tp::Resolved::fact);
+    let p1 = r.dc_terms.as_ref().map_or(one, |t| z + ld::escrow_element(al, &c.legs[0].vault_id, t));
+    ca::Carry {
+        position: c.position,
+        network: [0; 32],
+        genesis: c.genesis,
+        device: c.device,
+        root_prev: c.void_root,
+        root: c.realize_root,
+        claim_prev: c.parent_digest,
+        operation: x.exercise_id,
+        witness: [0; 32],
+        anchors: [0; 32],
+        manifest: c.fulfillment_id,
+        authority: [0; 32],
+        links: ca::d32_of(p1, one),
+        anchor: ld::anchor(c, x, &dc),
+        dc,
+        claim: c.claim_id,
+        owed: ca::owed(true, c, x),
+        history: [0; 32],
+    }
+}
+
+pub fn row(name: &str) -> Row {
+    let l = vector_fields(LADDER).expect("the ladder vector");
+    let release = name.starts_with("r_");
+    let routes = vector_fields(if release { RELEASES } else { KEYED }).expect("the route vector");
+    let g = |k: &str| l[format!("{name}_{k}").as_str()];
+    let era: D32 = l["era"].try_into().expect("32");
+    assert_eq!(era, ld::era(), "ERA's commit is Core's");
+    let claim = cp::resolve(routes[format!("{name}_claim").as_str()]).expect("Core accepts the claim");
+    let e = routes[format!("{name}_exercise").as_str()];
+    let exercise = xp::resolve(e).expect("the exercise reads");
+    let fid = claim.fulfillment_id;
+    let member = g("member") == [1];
+    assert!(member && exercise.parent_in_closure, "{name}: the closure carries P's parent reference");
+    let op = vp::op_of(g("in"), member).expect("the operation");
+    let ev = vp::ev_of(g("ev")).expect("the evidence");
+    let val = vp::walk(&op, &ev, &fid, None).1;
+    assert_eq!(val.outcome, vp::Outcome::Valid, "{name}: piece 4 says Valid, as Core's validate");
+    let mut ingests = vec![];
+    let rin = rv::RvIn { val: Some((true, 0)), setups: Some(rv::Setups { legs: claim.legs.len() as u64, conformance_invalid: false, validation_invalid: false }), member: Some(true) };
+    ingests.push((Ingest::Rv(rv::walk(&rin, &fid, None).1), Src::Rv(rin)));
+    // The policy objects and pre-balances.
+    let mut market_of: std::collections::BTreeMap<D32, obj::Resolved> = Default::default();
+    let mut pres = vec![];
+    let mut objs = vec![];
+    let mut reads = vec![];
+    for (k, addr, bytes) in ld::objs_of(g("objs")).expect("objs") {
+        let class = [0x0007u16, 0x0009, 0x000A, 0x0061][usize::from(k)];
+        let m = obj::read_bytes(class, &bytes);
+        let f = obj::resolve(&m).expect("the object reads");
+        reads.push(m);
+        assert_eq!(f.address, addr, "{name}: the object's address");
+        if f.class == 0 {
+            market_of.insert(addr, f.clone());
+        }
+        if f.class == 3 {
+            pres.push(f.clone());
+        }
+        objs.push(f);
+    }
+    // Each core's side.
+    let close = matches!(op.body, vp::Body::Close { .. });
+    let mut market_fact = None;
+    for (x, code) in ws::sides_of(g("ws")).expect("the sides") {
+        assert_eq!(code, 0, "{name}: Core's side");
+        let f = ws::walk(&x, &fid, None).1;
+        let escrow = x.state.slots[0] == x.state.slots[1] && x.state.slots[1] == x.state.slots[2];
+        let market = (close && !escrow).then(|| {
+            let m = &market_of[&x.state.slots[0]];
+            market_fact = Some(m.clone());
+            (m.token_a, m.token_b, objs.iter().find(|o| o.address == x.state.slots[1]).expect("the fee").fee_bps)
+        });
+        ingests.push((Ingest::Ws { f, k: x.core_index, escrow, market }, Src::Ws(x.clone())));
+    }
+    for (f, m) in objs.iter().zip(&reads) {
+        let bal = f.class == 3 || (close && market_fact.as_ref() == Some(f));
+        ingests.push((Ingest::Obj { f: f.clone(), bal }, Src::Obj(m.clone())));
+    }
+    // Each token of each vault's terms piece 4 takes.
+    let tpols = ld::tpols_of(g("tpols")).expect("tpols");
+    for (v, t) in &ev.terms {
+        let toks = match t {
+            Terms::Market { token_a, token_b, .. } => vec![*token_a, *token_b],
+            Terms::Escrow { token, .. } => vec![*token],
+            _ => vec![],
+        };
+        for tk in toks.into_iter().filter(|tk| ev.tokens.contains_key(tk)) {
+            if tk == era {
+                ingests.push((Ingest::Era { vault: *v }, Src::Era));
+            } else {
+                let bytes = &tpols.iter().find(|p| p.0 == tk).expect("the token's policy").1;
+                ingests.push((Ingest::Tp { f: tq::resolve(bytes).expect("the policy parses"), vault: *v }, Src::Tp(bytes.clone())));
+            }
+        }
+    }
+    // The computed leg's terms (Dc).
+    let dc_terms = release.then(|| {
+        let o = vector_fields(OWNER_COMPUTED).expect("the owner's vector");
+        let label = match &op.body {
+            vp::Body::Release { outcome, .. } => outcome.clone(),
+            _ => unreachable!(),
+        };
+        let vault_row = std::str::from_utf8(routes[format!("{name}_creation_row0").as_str()]).expect("the vault's row");
+        tp::resolve(&tp::read_bytes(o[format!("{vault_row}_terms").as_str()]), &label).expect("the terms read")
+    });
+    // F_bal.
+    let pe = xp::preimage_bytes(e).expect("P(E)");
+    let items = xp::balance_items_of(pe).expect("the items");
+    let input = bl::Input::from_items(claim.genesis, claim.device, &items, market_fact, dc_terms.clone(), pres).expect("the items");
+    let (_, list) = bl::rule(&input).expect("F_bal");
+    let f = bl::Resolved::new(&input).expect("F_bal");
+    ingests.push((Ingest::Bal { f, list }, Src::Bal(input)));
+    Row { claim, exercise, op, ev, val, dc_terms, ingests }
+}
+
+pub fn run(r: &Row, carry: &ca::Carry) -> Result<ca::Carry, &'static str> {
+    let mut s = ld::head(&ld::Head { carry, claim: &r.claim, exercise: &r.exercise, val: &r.val, dc_terms: r.dc_terms.as_ref() })?;
+    for (i, _) in &r.ingests {
+        s = ld::apply(&s, i)?;
+    }
+    ld::discharge(carry, &s)
+}
+
+/// The six rows Core realizes whose ladders discharge their carries.
+pub const LADDER_ROWS: [&str; 6] = ["k_route", "k_route_closure", "r_a_wins", "r_b_wins", "r_void", "r_b_wins_x"];

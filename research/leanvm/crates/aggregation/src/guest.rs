@@ -60,13 +60,14 @@ fn third_source(second: &str) -> String {
 
 /// The SoFi slot with the conditional carry (mark 18, `sp_ca`), its facts node (mark 19, `sp_cp`) and the legs'
 /// creations chain (a leg's values, mark 32, `sp_cx`; its statement, mark 33, `sp_ct`; a computed leg's binding, mark
-/// 34, `sp_cb`, over its duel pair, mark 35, `sp_cd`, and consumer, mark 36, `sp_cc`; `guests/sofi_carry.py`) beside
+/// 34, `sp_cb`, over its duel pair, mark 35, `sp_cd`, and consumer, mark 36, `sp_cc`; `guests/sofi_carry.py`), the
+/// ladder (mark 41: its head `sp_lh`, an ingest node `sp_li`, the discharge `sp_ld`; `guests/sofi_ladder.py`) beside
 /// the segment pieces: none reads bytes or states a range; every other node of the slot is [`SOFI_SLOT`]'s, unchanged.
 fn sofi_slot() -> String {
     let head = "    # ---- the SoFi slot ----\n    own_econ = own_vault * GEN ** EC_OFF\n    sx_tab_fill0(tabs)\n    sx_tab_fill123(tabs)\n";
     let rest = SOFI_SLOT.strip_prefix(head).expect("the SoFi slot's head");
     let mut out = format!(
-        "{head}    sp_ca = hint_witness(\"sp_ca\")\n    assert sp_ca * sp_ca == sp_ca\n    sp_cp = hint_witness(\"sp_cp\")\n    assert sp_cp * sp_cp == sp_cp\n    assert sp_ca * sp_cp == 0\n    sp_cx = hint_witness(\"sp_cx\")\n    assert sp_cx * sp_cx == sp_cx\n    assert sp_cx * (sp_ca + sp_cp) == 0\n    sp_ct = hint_witness(\"sp_ct\")\n    assert sp_ct * sp_ct == sp_ct\n    assert sp_ct * (sp_ca + sp_cp + sp_cx) == 0\n    sp_cb = hint_witness(\"sp_cb\")\n    assert sp_cb * sp_cb == sp_cb\n    assert sp_cb * (sp_ca + sp_cp + sp_cx + sp_ct) == 0\n    sp_cd = hint_witness(\"sp_cd\")\n    assert sp_cd * sp_cd == sp_cd\n    assert sp_cd * (sp_ca + sp_cp + sp_cx + sp_ct + sp_cb) == 0\n    sp_cc = hint_witness(\"sp_cc\")\n    assert sp_cc * sp_cc == sp_cc\n    assert sp_cc * (sp_ca + sp_cp + sp_cx + sp_ct + sp_cb + sp_cd) == 0\n    if sp_ca == 1:\n        ca_carry(child_vaults, n_children_g, own_econ)\n    elif sp_cp == 1:\n        ca_pair(child_vaults, n_children_g, own_econ)\n    elif sp_cx == 1:\n        ca_xnode(child_vaults, n_children_g, own_econ)\n    elif sp_ct == 1:\n        ca_tnode(child_vaults, n_children_g, own_econ)\n    elif sp_cb == 1:\n        ca_bind(child_vaults, n_children_g, own_econ)\n    elif sp_cd == 1:\n        ca_dpair(child_vaults, n_children_g, own_econ)\n    elif sp_cc == 1:\n        ca_cons(child_vaults, n_children_g, own_econ)\n    else:\n"
+        "{head}    sp_ca = hint_witness(\"sp_ca\")\n    assert sp_ca * sp_ca == sp_ca\n    sp_cp = hint_witness(\"sp_cp\")\n    assert sp_cp * sp_cp == sp_cp\n    assert sp_ca * sp_cp == 0\n    sp_cx = hint_witness(\"sp_cx\")\n    assert sp_cx * sp_cx == sp_cx\n    assert sp_cx * (sp_ca + sp_cp) == 0\n    sp_ct = hint_witness(\"sp_ct\")\n    assert sp_ct * sp_ct == sp_ct\n    assert sp_ct * (sp_ca + sp_cp + sp_cx) == 0\n    sp_cb = hint_witness(\"sp_cb\")\n    assert sp_cb * sp_cb == sp_cb\n    assert sp_cb * (sp_ca + sp_cp + sp_cx + sp_ct) == 0\n    sp_cd = hint_witness(\"sp_cd\")\n    assert sp_cd * sp_cd == sp_cd\n    assert sp_cd * (sp_ca + sp_cp + sp_cx + sp_ct + sp_cb) == 0\n    sp_cc = hint_witness(\"sp_cc\")\n    assert sp_cc * sp_cc == sp_cc\n    assert sp_cc * (sp_ca + sp_cp + sp_cx + sp_ct + sp_cb + sp_cd) == 0\n    sp_lh = hint_witness(\"sp_lh\")\n    assert sp_lh * sp_lh == sp_lh\n    assert sp_lh * (sp_ca + sp_cp + sp_cx + sp_ct + sp_cb + sp_cd + sp_cc) == 0\n    sp_li = hint_witness(\"sp_li\")\n    assert sp_li * sp_li == sp_li\n    assert sp_li * (sp_ca + sp_cp + sp_cx + sp_ct + sp_cb + sp_cd + sp_cc + sp_lh) == 0\n    sp_ld = hint_witness(\"sp_ld\")\n    assert sp_ld * sp_ld == sp_ld\n    assert sp_ld * (sp_ca + sp_cp + sp_cx + sp_ct + sp_cb + sp_cd + sp_cc + sp_lh + sp_li) == 0\n    if sp_ca == 1:\n        ca_carry(child_vaults, n_children_g, own_econ)\n    elif sp_cp == 1:\n        ca_pair(child_vaults, n_children_g, own_econ)\n    elif sp_cx == 1:\n        ca_xnode(child_vaults, n_children_g, own_econ)\n    elif sp_ct == 1:\n        ca_tnode(child_vaults, n_children_g, own_econ)\n    elif sp_cb == 1:\n        ca_bind(child_vaults, n_children_g, own_econ)\n    elif sp_cd == 1:\n        ca_dpair(child_vaults, n_children_g, own_econ)\n    elif sp_cc == 1:\n        ca_cons(child_vaults, n_children_g, own_econ)\n    elif sp_lh == 1:\n        ld_head(child_vaults, n_children_g, own_econ)\n    elif sp_li == 1:\n        ld_ingest(child_vaults, n_children_g, own_econ)\n    elif sp_ld == 1:\n        ld_disch(child_vaults, n_children_g, own_econ)\n    else:\n"
     );
     for line in rest.lines() {
         if line.is_empty() {
@@ -94,6 +95,7 @@ fn sofi_parts() -> Vec<(String, String)> {
         vault_step::sofi_val_program::parts(),
         vault_step::sofi_ws_program::parts(),
         vault_step::sofi_rv_program::parts(),
+        vault_step::sofi_ladder_program::parts(),
     ]
 }
 
@@ -112,6 +114,7 @@ pub(super) fn sofi_placeholders() -> std::collections::BTreeMap<String, String> 
     map.extend(vault_step::sofi_val_program::placeholders());
     map.extend(vault_step::sofi_ws_program::placeholders());
     map.extend(vault_step::sofi_rv_program::placeholders());
+    map.extend(vault_step::sofi_ladder_program::placeholders());
     map
 }
 

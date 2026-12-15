@@ -259,6 +259,9 @@ const FIRST_PROGRAM_IV: &str = "7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa
 /// Re-pinned for the third program's seed after the carry's facts node states the ladder's partial FP_op, the DLV
 /// folds, balances and cores' products (mark 19 cells 31-37); this program's source unchanged. Was
 /// df15b722ffbf3eb539250796894c88eb0f0975af86a76f1ffaaf41dcc8f02233.
+///
+/// Re-pinned for the third program's seed after the ladder (mark 41) and the carry's anchor; this program's source
+/// unchanged, 469,532 instructions. Was 528b84ad2d0b517a05434c99dd583fc715636dde771440a6e805eab65d75929e.
 #[test]
 fn the_economic_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V2), SECOND_PROGRAM_IV);
@@ -455,14 +458,19 @@ fn the_economic_program_is_pinned() {
 /// Re-pinned for the carry's facts node (mark 19) stating, for the ladder, F_val's FP_op less P's legs' elements and
 /// the exercise's DLV folds, balances and cores' products at cells 31-37. 343,779 instructions (349,773 compiled for
 /// 2^19). Was e7254aeb038237e1106019b79c512030390a8571c4f59f1bbc4df1b9030b7da9.
+///
+/// Re-pinned for the ladder (mark 41, `guests/sofi_ladder.py`: its head, ingest node and discharge), the carry's
+/// anchor at cells 14-15, the facts node's P* with the exercise's parent bit (cell 47), and the legs' creations chain
+/// carrying Dc (the computed leg's F_terms digest). 347,955 instructions (353,949 compiled for 2^19). Was
+/// 31396e79155e442e234f395cff34cb7bffcc0d2d8483cab0e4c712cd0c9a67ff.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "31396e79155e442e234f395cff34cb7bffcc0d2d8483cab0e4c712cd0c9a67ff";
+const THIRD_PROGRAM_IV: &str = "afa4a024c87b4f397a4277f44dc4c6d9b3798d79d512ee2471a1383b729ea1fe";
 
-const SECOND_PROGRAM_IV: &str = "528b84ad2d0b517a05434c99dd583fc715636dde771440a6e805eab65d75929e";
+const SECOND_PROGRAM_IV: &str = "88e690a96269fbf1a84469aa9a4aa2b984d2d15f6dc686b6ccf24faf0120c86a";
 
 /// Beta's vault program as the vault engine (`leanvm-b3`, main) computes its IV, measured on main's build.
 const BETA_VAULT_ENGINE_FIRST_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";

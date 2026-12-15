@@ -503,7 +503,8 @@ fn a_keyed_owners_computed_release_proves_its_carry_through_the_consumer() {
         let one = primitives::field::F128::new(1, 0);
         assert_eq!(st.parent, want.links, "{name}: the link products");
         assert_ne!(st.parent, ca::d32_of(one, one), "{name}: a computed leg's links");
-        assert_eq!((st.proof, st.keys, st.proof_prev), ([0; 32], [0; 32], [0; 32]), "{name}");
+        assert_eq!((st.proof, st.keys), ([0; 32], [0; 32]), "{name}");
+        assert_eq!(st.proof_prev, want.anchor, "{name}: the ladder's anchor at cells 14-15");
         assert!(s.total_committed < GATE, "{name}: the carry's words");
         worst_all = worst_all.max(s.total_committed);
         eprintln!("REL {name:12} carry: committed={} prove_ms={ms} memory={} margin={}", s.total_committed, s.memory_used, GATE - s.total_committed);

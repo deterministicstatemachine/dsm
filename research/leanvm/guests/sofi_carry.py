@@ -18,7 +18,9 @@
 #   history root, 22 F's identity, 24 the authority fact, 26 and 27 the chain's link products (S1c, 1 and 1 without a
 #   computed leg), 28 zero, 30 the claim's cell-entry id, 32 owed
 #   (the ladder's facts, never zero: acceptance takes no carry owing anything), 34 the history root with q's leaf
-#   written, 36 zero (reserved for an AttemptLive section; none is built).
+#   written, 36 zero; 14 the ladder's anchor (sofi_ladder.py). The chain carries Dc, the computed leg's F_terms
+#   digest: the consumer states it (cells 23-24), its binding takes it (36-37, no computed leg before), the statement
+#   node at 32-33, the next values node at 36-37; the carry puts it in the anchor.
 #
 # Each leg's vault is bound to its creation (S1b, vault_creation_interface.md 2 and 2a) in the legs' creations chain,
 # each node verifying one child (a node per leg was about 3% under 2^19 memory cells; Core's worst case is
@@ -226,6 +228,8 @@ def ca_xnode(cv, ncg, own):
         own[GEN ** 29] = za[1]
         own[GEN ** 30] = 1
         own[GEN ** 31] = 1
+        own[GEN ** 36] = 0
+        own[GEN ** 37] = 0
     else:
         assert c[GEN ** 0] == 33
         assert c[GEN ** 4] == GEN
@@ -243,6 +247,8 @@ def ca_xnode(cv, ncg, own):
         own[GEN ** 14] = 0
         for i in unroll(28, 32):
             own[GEN ** i] = c[GEN ** i]
+        own[GEN ** 36] = c[GEN ** 32]
+        own[GEN ** 37] = c[GEN ** 33]
     assert xb[GEN ** 25] == pv[0]
     assert xb[GEN ** 26] == pv[1]
     own[GEN ** 5] = pv[0]
@@ -288,8 +294,6 @@ def ca_xnode(cv, ncg, own):
     own[GEN ** 27] = xb[GEN ** 20]
     for i in unroll(0, 4):
         own[GEN ** (32 + i)] = xb[GEN ** (21 + i)]
-    for i in unroll(36, EC_CELLS):
-        own[GEN ** i] = 0
     return
 
 
@@ -359,7 +363,9 @@ def ca_tnode(cv, ncg, own):
         own[GEN ** i] = 0
     for i in unroll(28, 32):
         own[GEN ** i] = c[GEN ** i]
-    for i in unroll(32, EC_CELLS):
+    own[GEN ** 32] = c[GEN ** 36]
+    own[GEN ** 33] = c[GEN ** 37]
+    for i in unroll(34, EC_CELLS):
         own[GEN ** i] = 0
     return
 
@@ -431,8 +437,9 @@ def ca_pair(cv, ncg, own):
     # For the ladder (S1): F_val's FP_op less P's legs' elements (tag 2, which the ladder multiplies in from the legs'
     # items the carry states), (z + E1) FP_op(exercise) (z + 11 + al), E1 = horner(al, [1, G, D, p, the void root, P's
     # storage set, the realize root, g^legs]) from the claim and the exercise; the parent bit's element is a member's
-    # (1), so the ladder's equality with F_val's FP_op holds only when validation found P's parent reference in the
-    # closure (conformance item 1). Then the exercise's DLV folds, balances and cores' products, which the ladder opens.
+    # the exercise's bit (its 47th cell), so F_val's member is the exercise's: F_val with a clear bit is Invalid
+    # (ParentReferenceNotInClosure), and no Valid F_val's FP_op matches a clear bit. Then the exercise's DLV folds,
+    # balances and cores' products, which the ladder opens.
     z = fc[GEN ** 10]
     al = fc[GEN ** 11]
     eb = HeapBuf(14)
@@ -449,7 +456,7 @@ def ca_pair(cv, ncg, own):
     ac[0] = eb[GEN ** 12]
     for i in unroll(0, 12):
         ac[i + 1] = eb[GEN ** (11 - i)] + al * ac[i]
-    own[GEN ** 31] = (z + ac[12]) * fx[GEN ** 44] * (z + 11 + al)
+    own[GEN ** 31] = (z + ac[12]) * fx[GEN ** 44] * (z + 11 + al * fx[GEN ** 47])
     for i in unroll(0, 2):
         own[GEN ** (32 + i)] = fx[GEN ** (40 + i)]
         own[GEN ** (34 + i)] = fx[GEN ** (42 + i)]
@@ -463,6 +470,7 @@ def ca_carry(cv, ncg, own):
     # The facts' cells: 1 q, 2 claim id, 4 G, 6 DevID, 8 F's identity, 10 realize root, 12 void root, 14 parent digest,
     # 16 E, 18 legs, 20 attempts, 22 key (4), 26 exercise id, 28 p, 29 the closure setups' fingerprint.
     kb = HeapBuf(SS_SW)
+    an = HeapBuf(28)
     for i in unroll(0, SS_SW):
         kb[GEN ** (SK_E0 + i)] = SS_E0[i]
     xp = hint_witness("ca_pair")
@@ -595,8 +603,25 @@ def ca_carry(cv, ncg, own):
     own[GEN ** 11] = r1
     own[GEN ** 12] = cp[GEN ** 14]
     own[GEN ** 13] = cp[GEN ** 15]
-    own[GEN ** 14] = 0
-    own[GEN ** 15] = 0
+    # The ladder's anchor (sofi_ladder.py): its key, P*, g^legs, P's legs' items, the DLV folds, balances, cores'
+    # products, Dc (the chain's) and F's attempts.
+    an[1] = 0
+    an[GEN] = LD_KANC0
+    an[GEN ** 2] = LD_KANC1
+    an[GEN ** 3] = cp[GEN ** 31]
+    an[GEN ** 4] = fs[GEN ** 18]
+    for i in unroll(0, 12):
+        an[GEN ** (5 + i)] = lb[GEN ** (1 + i)]
+    for i in unroll(0, 6):
+        an[GEN ** (17 + i)] = cp[GEN ** (32 + i)]
+    an[GEN ** 23] = ch[GEN ** 32]
+    an[GEN ** 24] = ch[GEN ** 33]
+    an[GEN ** 25] = cp[GEN ** 20]
+    an[GEN ** 26] = cp[GEN ** 21]
+    an[GEN ** 27] = 0
+    n0, n1 = ss_hash(kb, an, GEN ** (16 * 26))
+    own[GEN ** 14] = n0
+    own[GEN ** 15] = n1
     own[GEN ** 16] = cp[GEN ** 26]
     own[GEN ** 17] = cp[GEN ** 27]
     own[GEN ** 18] = cw0
@@ -753,7 +778,10 @@ def ca_cons(cv, ncg, own):
         own[GEN ** (14 + i)] = cd[GEN ** (10 + i)]
     for i in unroll(0, 4):
         own[GEN ** (19 + i)] = ft[GEN ** (17 + i)]
-    for i in unroll(23, EC_CELLS):
+    # F_terms's digest, which the binding carries as Dc for the ladder.
+    own[GEN ** 23] = ct[GEN ** 4]
+    own[GEN ** 24] = ct[GEN ** 5]
+    for i in unroll(25, EC_CELLS):
         own[GEN ** i] = 0
     return
 
@@ -822,6 +850,9 @@ def ca_bind(cv, ncg, own):
     own[GEN ** 31] = c[GEN ** 31] * (z + h2)
     for i in unroll(32, 36):
         own[GEN ** i] = c[GEN ** i]
-    for i in unroll(36, EC_CELLS):
-        own[GEN ** i] = 0
+    # Dc: this leg's F_terms digest, no computed leg before it.
+    assert c[GEN ** 36] == 0
+    assert c[GEN ** 37] == 0
+    own[GEN ** 36] = k[GEN ** 23]
+    own[GEN ** 37] = k[GEN ** 24]
     return

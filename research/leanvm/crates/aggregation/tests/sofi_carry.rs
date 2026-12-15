@@ -94,7 +94,8 @@ fn a_realized_route_proves_its_carry_and_an_invalid_one_has_none() {
         let one = primitives::field::F128::new(1, 0);
         assert_eq!(st.parent, want.links, "{name}: the link products");
         assert_eq!(st.parent, ca::d32_of(one, one), "{name}: no computed leg, no link");
-        assert_eq!((st.proof, st.keys, st.proof_prev), ([0; 32], [0; 32], [0; 32]), "{name}");
+        assert_eq!((st.proof, st.keys), ([0; 32], [0; 32]), "{name}");
+        assert_eq!(st.proof_prev, want.anchor, "{name}: the ladder's anchor at cells 14-15");
         eprintln!("CA {name:16} carry: committed={} memory={} rows={:?}", s.total_committed, s.memory_used, s.table_heights);
         assert!(s.total_committed < GATE, "{name}: the carry's words");
         worst_all = worst_all.max(s.total_committed);

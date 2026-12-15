@@ -1181,6 +1181,17 @@ fn preimage(x: &[u8]) -> Result<Preimage, Refused> {
 /// record's head; without records no proof, with them the proof's claims vault chains alone, one a record, at most
 /// `VAULT_SLOTS`, each with P's E and the settlement's op digest. F's body and P are F_claim's (bound by
 /// [`Resolved::binds`]): their fields are read at the places F_claim's layout gives them.
+/// P(E)'s bytes inside an exercise (its third part), for the readers that take P(E) itself (the trader balances).
+pub fn preimage_bytes(exercise: &[u8]) -> Result<&[u8], Refused> {
+    let mut c = Cursor { b: exercise, i: 0 };
+    if c.take(4)? != [0x00, 0x5E, 0x00, 0x04] {
+        return Err("not an exercise");
+    }
+    c.part(1, claim::MAX_PART_BYTES)?;
+    c.part(1, claim::MAX_PART_BYTES)?;
+    c.part(1, claim::MAX_PART_BYTES)
+}
+
 pub fn resolve(exercise: &[u8]) -> Result<Resolved, Refused> {
     if exercise.len() > MAX_EXERCISE_BYTES {
         return Err("an exercise past MAX_EXERCISE_BYTES");
