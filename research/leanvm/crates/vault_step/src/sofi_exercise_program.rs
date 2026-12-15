@@ -2049,13 +2049,16 @@ pub fn statement(first: bool, last: bool, from: &D32, to: &D32) -> [F128; 8] {
 /// What a proof may hold, in the planner's units (bytes hashed by each stream taking them, a step's fixed work
 /// counted as the bytes it is worth): a segment that verifies the signature holds that and `sig` units; any other
 /// `plain` units. The claim program's measured budgets (`claim::BUDGET`) to start from.
+///
+/// `plain` 210,000 (was 250,000): a setup or conditional claim in the closure put a 250,000-unit segment at 679,903
+/// memory cells (past 2^19), 16,326,656 committed words; at 210,000 the worst segment is 14,385,152 (margin 2,392,064).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget {
     pub sig: u64,
     pub plain: u64,
 }
 
-pub const BUDGET: Budget = Budget { sig: 120_000, plain: 250_000 };
+pub const BUDGET: Budget = Budget { sig: 120_000, plain: 210_000 };
 
 const PER_BYTE_NUM: u64 = 31;
 const PER_BYTE_DEN: u64 = 100;
