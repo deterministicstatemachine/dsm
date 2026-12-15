@@ -1984,6 +1984,76 @@ fn sofi_route_owner_computed_with_cores_verdicts() -> Result<(), String> {
     kept_vector("sofi_route_owner_computed.bin", &out)
 }
 
+/// A signer of the signed escrow vaults `o6`, `o7` of `sofi_route_owner_signed.bin`: an SPX256f key pair from a fixed
+/// seed (the signed release producer derives the same pair to sign the verdict).
+fn verdict_signer(seed: u8) -> Result<EscrowSigner, String> {
+    use dsm::crypto::sphincs::{generate_keypair_from_seed, SphincsVariant};
+    let kp = generate_keypair_from_seed(SphincsVariant::SPX256f, &[seed; 32]).map_err(why("a key pair"))?;
+    EscrowSigner::new(sigalg::SPHINCS_PLUS_SPX256F, &kp.public_key).map_err(why("a signer"))
+}
+
+/// Register O's signed escrow vaults (`vectors/sofi_route_owner_signed.bin`, `sofi_range.bin`'s layout): O's rows
+/// `o1`..`o5` exactly as `sofi_route_owner.bin` holds them (checked byte for byte), then `o6`, O's signed escrow vault
+/// (`EscrowVaultCreate`, terms class 00 63 00 01) holding 1,000 ERA, at O's position 6: Y = [0x5B; 32], two outcomes,
+/// `a-win` decided by signer 0xE1 and `b-win` by signer 0xE2 (SPX256f keys from those seeds, [`verdict_signer`]), each
+/// branch paying the routes producer's trader ([`release_recipient`]). Then `o7`, the same but `a-win` decided by
+/// signer 0xE3: another vault's terms, another table, so another address and K_verdict. Core accepts both. Each row
+/// also has `head`, `genesis_preimage` and `terms` (the terms' bytes); the signed release producer
+/// (`sofi_resolution_vectors.rs`, `sofi_signed_release_routes_with_cores_verdicts`) releases o6.
+#[test]
+fn sofi_route_owner_signed_with_cores_verdicts() -> Result<(), String> {
+    use dsm::sofi::wire::{EscrowBranch, EscrowOutcome, EscrowTerms};
+    let (mut book, mut o, tokens) = route_owner_book()?;
+    let kept = std::fs::read(format!("{}/vectors/sofi_route_owner.bin", env!("CARGO_MANIFEST_DIR"))).map_err(why("sofi_route_owner.bin"))?;
+    if !kept.ends_with(&book.out) {
+        return Err("o1..o5 are not sofi_route_owner.bin's rows".into());
+    }
+    let (rg, rd) = release_recipient()?;
+    for (row, a_signer) in [("o6", 0xE1u8), ("o7", 0xE3)] {
+        let mut branches = Vec::new();
+        for (label, seed) in [(&b"a-win"[..], a_signer), (b"b-win", 0xE2)] {
+            let outcome = EscrowOutcome::new(label, vec![verdict_signer(seed)?]).map_err(why("an outcome"))?;
+            branches.push(EscrowBranch::new(outcome, rg, rd));
+        }
+        let terms = EscrowTerms::new(era(), [0x5B; 32], branches).map_err(why("signed terms"))?.encode();
+        let addr = terms_address_of(&terms);
+        let g = Genesis::of(&o.id, o.position + 1, [addr; 3], (1_000, 0))?;
+        let unsigned = escrow_create(&g.preimage, &g.creation(), &terms, Vec::new())?;
+        let op = o.id.signs(&unsigned)?;
+        let step = o.admit_op(&mut book.world, &op, CreditSourceFacts::None, &Substrate::plain())?;
+        let preimage = g.preimage.encode().map_err(why("the genesis preimage"))?;
+        book.accepted(
+            row,
+            "escrow",
+            &o.id,
+            &step,
+            &[
+                ("vault_id", &g.vault_id),
+                ("genesis_root", &g.root),
+                ("head", &unsigned.to_bytes()),
+                ("genesis_preimage", &preimage),
+                ("terms", &terms),
+            ],
+        )?;
+    }
+    for line in &book.summary {
+        println!("{line}");
+    }
+    if !book.mismatches.is_empty() {
+        return Err(book.mismatches.join("\n"));
+    }
+    let mut out = Vec::new();
+    put(&mut out, "network", NETWORK)?;
+    put(&mut out, "storage_set_id", &canonical_set_id()?)?;
+    put(&mut out, "rows", book.names.join(",").as_bytes())?;
+    for (k, t) in tokens.iter().enumerate() {
+        put(&mut out, &format!("token_policy{k}"), &t.policy)?;
+    }
+    out.extend(book.out);
+    println!("sofi_route_owner_signed.bin: {} bytes, {} rows", out.len(), book.names.len());
+    kept_vector("sofi_route_owner_signed.bin", &out)
+}
+
 /// One owner's two tokens funding one market vault (`vectors/sofi_shared_signer.bin`, `sofi_range.bin`'s layout):
 /// register S (seed 0xA4) claims the faucet (`s1`), creates two tokens whose policies name the same signer key, S's own
 /// (burn | transferable, supply 1,000,000 each, tickers `SHA` and `SHB`: `s2`, `s3`), and a market vault of the pair in

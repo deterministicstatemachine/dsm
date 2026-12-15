@@ -2447,7 +2447,8 @@ fn sofi_duel_route_with_cores_verdicts() -> Result<(), String> {
 
 // ── Item 2: Release routes over a keyed owner's computed escrow vault (`vectors/sofi_release_keyed.bin`) ──
 
-/// The computed escrow vault register O created at `o6` of `vectors/sofi_route_owner_computed.bin`.
+/// The escrow vault register O created at `o6` of `vectors/sofi_route_owner_computed.bin` (computed terms) or of
+/// `vectors/sofi_route_owner_signed.bin` (signed terms).
 struct ReleaseVault {
     genesis: D32,
     device: D32,
@@ -2456,7 +2457,7 @@ struct ReleaseVault {
     terms: Vec<u8>,
 }
 
-/// A Release of the whole stake of O's computed escrow vault along `outcome`, by the trader (the recipient of every
+/// A Release of the whole stake of O's escrow vault (computed or signed terms) along `outcome`, by the trader (the recipient of every
 /// branch), built the way a trader builds one (Core's `escrow_fixture_of`, here at the vault's accepted genesis): the
 /// vault retires, the trader takes the stake in the vault's one token and is debited nothing. One leg, its setup at
 /// `SETUP_POS - 1` fetched under its reference. Also O's unsigned creation head.
@@ -2499,8 +2500,19 @@ fn release_route(t: &Trader, owner: &ReleaseVault, outcome: &[u8]) -> Result<(Ro
     )
     .map_err(why("a genesis Core accepts"))?;
     genesis_tree(&accepted).map_err(why("a genesis tree"))?;
-    let terms = accepted.computed().cloned().ok_or("O's vault is not a computed escrow vault")?;
-    let token = *terms.token();
+    // The cell the release names: K_match for computed terms, K_verdict for signed ones.
+    let (token, verdict_cell) = match dsm::sofi::wire::EscrowKind::decode(&owner.terms).map_err(why("O's terms"))? {
+        dsm::sofi::wire::EscrowKind::Computed(_) => {
+            let terms = accepted.computed().cloned().ok_or("O's vault is not a computed escrow vault")?;
+            (*terms.token(), match_cell_of(&terms))
+        }
+        dsm::sofi::wire::EscrowKind::Signed(terms) => {
+            if accepted.computed().is_some() {
+                return Err("O's signed vault is accepted as a computed one".into());
+            }
+            (*terms.token(), dsm::sofi::escrow::verdict_cell_of(&terms))
+        }
+    };
 
     // The setup at SETUP_POS - 1, naming the claim the lineage accepted there.
     let pos = SETUP_POS - 1;
@@ -2554,7 +2566,7 @@ fn release_route(t: &Trader, owner: &ReleaseVault, outcome: &[u8]) -> Result<(Ro
         vault_id,
         parent_root: genesis_root,
         setup_ref,
-        verdict_cell: match_cell_of(&terms),
+        verdict_cell,
         outcome: outcome.to_vec(),
         amount: owner.stake,
         trader_core: derive::trader_core_digest(&trader_core.encode().map_err(why("T°"))?),
@@ -2782,6 +2794,115 @@ fn sofi_release_routes_with_cores_verdicts() -> Result<(), String> {
     all.extend_from_slice(&out);
     all.extend_from_slice(&tail);
     kept_vector("sofi_release_keyed.bin", &all)
+}
+
+// ── Signed escrow leg: Release routes over a keyed owner's signed escrow vault (`vectors/sofi_release_signed.bin`,
+// and the ladder's inputs for its realized rows, `vectors/sofi_ladder_signed.bin`) ──
+
+/// A signer of O's signed escrow vaults and its secret key, from the seed `sofi_route_owner_signed.bin`'s producer
+/// derives it from (`sofi_range_vectors.rs` `verdict_signer`).
+fn verdict_party(seed: u8) -> Result<(dsm::sofi::wire::EscrowSigner, Vec<u8>), String> {
+    let kp = generate_keypair_from_seed(SphincsVariant::SPX256f, &[seed; 32]).map_err(why("a key pair"))?;
+    Ok((dsm::sofi::wire::EscrowSigner::new(SIG_ALG, &kp.public_key).map_err(why("a signer"))?, kp.secret_key.clone()))
+}
+
+/// The signed escrow leg end to end: Release routes over register O's signed escrow vault `o6` of
+/// `vectors/sofi_route_owner_signed.bin` (Y = [0x5B; 32]; `a-win` decided by signer 0xE1, `b-win` by 0xE2, every branch
+/// paying the trader), the routes vector's layout, one leg, its setup fetched. Each row releases the whole stake along
+/// one label, and Core resolves it reading the vault's verdict cell K_verdict (`EscrowCellRead::Signed`): a verdict on
+/// the label, signed over m(label) by the key the row names, written final along the cell's whole route and read as
+/// `read_verdict_cell` reads it (`verdict_resolution`, keeping what the cell's recognizer takes):
+/// - `s_a_win`: the verdict on `a-win` by 0xE1 (the table's signer of it); realized;
+/// - `s_b_win`: the verdict on `b-win` by 0xE2; realized;
+/// - `s_wrong_signer`: a verdict on `a-win` by 0xE3 (o7's signer of it, not o6's): its signature verifies under its own
+///   key, but the table assigns `a-win` to 0xE1, so the cell's recognizer takes nothing (Core: NotTheOutcomesSigners)
+///   and the cell reads open. Valid and conformant, resolution `invalid: FactsIncomplete(StorageNotFinal)`: no position
+///   is installed, so there is no carry.
+/// Each row also has `creation_row0`, `creation_head0` (O's unsigned head), `label`, `verdict_bytes` and
+/// `verdict_occupying` (Core's `verdict_occupying` of those bytes at o6's K_verdict), and `o6_verdict_cell` once.
+/// Then `vectors/sofi_ladder_signed.bin`: for `s_a_win` and `s_b_win`, the ladder's inputs as
+/// `sofi_ladder_inputs_with_cores_verdicts` lays them out (`ladder_put`), and `era`.
+#[test]
+fn sofi_signed_release_routes_with_cores_verdicts() -> Result<(), String> {
+    use dsm::sofi::escrow::{assemble_verdict, sign_statement, verdict_cell_of, verdict_occupying, verdict_resolution, VerdictCell};
+    use dsm::sofi::wire::{EscrowKind, EscrowVerdict};
+    let kept = std::fs::read(format!("{}/vectors/sofi_route_owner_signed.bin", env!("CARGO_MANIFEST_DIR"))).map_err(why("the owner's vector"))?;
+    let o = fields_of(&kept)?;
+    let get = |k: &str| o.get(k).cloned().ok_or_else(|| format!("the owner's vector has no {k}"));
+    let d32 = |k: &str| -> Result<D32, String> { get(k)?.try_into().map_err(|_| format!("{k} is not 32 bytes")) };
+    let preimage = VaultGenesisPreimage::decode(&get("o6_genesis_preimage")?).map_err(why("a genesis preimage"))?;
+    let o6 = ReleaseVault {
+        genesis: d32("o6_genesis")?,
+        device: d32("o6_device")?,
+        create: u64::from_be_bytes(get("o6_position_prev")?.try_into().map_err(|_| "a position")?) + 1,
+        stake: preimage.state.reserve_a,
+        terms: get("o6_terms")?,
+    };
+    let EscrowKind::Signed(terms) = EscrowKind::decode(&o6.terms).map_err(why("o6's terms"))? else {
+        return Err("o6 holds no signed terms".into());
+    };
+    let k = verdict_cell_of(&terms);
+    let cell = VerdictCell::new(&k, &members()?, &set_id()?).map_err(why("the verdict cell"))?;
+    let t = trader(0xA1)?;
+    let mut out = Vec::new();
+    let mut names = Vec::new();
+    let mut ladder = Vec::new();
+    let mut ladder_names = Vec::new();
+    let mut routes = Vec::new();
+    for (name, label, seed, realized) in [
+        ("s_a_win", &b"a-win"[..], 0xE1u8, true),
+        ("s_b_win", b"b-win", 0xE2, true),
+        ("s_wrong_signer", b"a-win", 0xE3, false),
+    ] {
+        let (r, head) = release_route(&t, &o6, label)?;
+        let v = &r.vaults[0];
+        if v.vault_id != d32("o6_vault_id")? || v.genesis_root != d32("o6_genesis_root")? || head != get("o6_head")? {
+            return Err(format!("{name}: the vault is not the one O created at o6"));
+        }
+        let (signer, sk) = verdict_party(seed)?;
+        let signature = sign_statement(&signer, &sk, &k, label).map_err(why("a signature"))?;
+        let verdict = if realized {
+            assemble_verdict(*terms.external_commitment(), terms.outcome_table(), label, vec![signature]).map_err(why("the verdict"))?
+        } else {
+            EscrowVerdict::new(*terms.external_commitment(), terms.outcome_table(), label, vec![signature]).map_err(why("the verdict"))?
+        };
+        let bytes = verdict.encode();
+        let occupying = match verdict_occupying(&bytes, &k) {
+            Ok(v) => format!("accepted: {}", String::from_utf8_lossy(v.outcome())),
+            Err(e) => format!("refused: {e:?}"),
+        };
+        eprintln!("SV {name:16} verdict at o6's K_verdict: {occupying}");
+        let read = verdict_resolution(&cell, &written_read(cell.routed(), &cell.keeps(), &bytes)?).map_err(why("the verdict cell"))?;
+        let read = EscrowCellRead::Signed(read);
+        let extra = vec![
+            ("creation_row0".to_string(), b"o6".to_vec()),
+            ("creation_head0".to_string(), head),
+            ("label".to_string(), label.to_vec()),
+            ("verdict_bytes".to_string(), bytes),
+            ("verdict_occupying".to_string(), occupying.into_bytes()),
+        ];
+        route_row(&mut out, name, &r, RouteKind::Honest, if realized { "realized" } else { "invalid: FactsIncomplete(StorageNotFinal)" }, &extra, Some(&read))?;
+        names.push(name);
+        if realized {
+            routes.push((name, r));
+        }
+    }
+    let mut all = Vec::new();
+    put(&mut all, "rows", names.join(",").as_bytes());
+    all.extend_from_slice(&out);
+    put(&mut all, "o6_verdict_cell", &k);
+    let kept_routes = fields_of(&all)?;
+    for (name, r) in &routes {
+        ladder_put(&mut ladder, name, r, &kept_routes)?;
+        ladder_names.push(*name);
+    }
+    kept_vector("sofi_release_signed.bin", &all)?;
+    let era = dsm::core::token::token_state_manager::era_policy_commit();
+    let mut l = Vec::new();
+    put(&mut l, "rows", ladder_names.join(",").as_bytes());
+    put(&mut l, "era", &era);
+    l.extend_from_slice(&ladder);
+    kept_vector("sofi_ladder_signed.bin", &l)
 }
 
 // ── Trader pre-balance objects (SoFi piece 3: `vectors/sofi_pre_balance.bin`) ──
