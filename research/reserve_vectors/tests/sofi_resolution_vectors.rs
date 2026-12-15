@@ -1741,3 +1741,228 @@ fn sofi_routes_with_cores_verdicts() -> Result<(), String> {
     all.extend_from_slice(&out);
     kept_vector("sofi_route.bin", &all)
 }
+
+// ── AttemptLive: pending the owner's decision (`vectors/sofi_attempt_live.bin`) ──
+//
+// Core keeps its walk over a leg's earlier attempt keys (2026-12-14 decision, kept for now). These rows record what
+// that walk decides where an earlier key is held by an exercise that makes no conditional carry: Core's verdict at
+// the earlier exercise's own position, why the walk skips its key, and Core's verdict on the honest exercise at the
+// next key, accepted through the walk. Nothing here is proven; the rows are for the owner's decision.
+
+/// What one position of a swap reads: its pair (F's envelope at its cell, `root_bytes` at `K_root(q)`), its attempt
+/// cell holding `held_x` final, the position's own exercise recognized, and the leg's chain from its genesis.
+struct AtReads {
+    registration: dsm::sofi::registration::RegistrationRead,
+    cell: dsm::sofi::exercise::AttemptCellRead,
+    exercise: dsm::sofi::exercise::RecognizedExercise,
+    chain: VaultChain,
+}
+
+impl Swap {
+    fn reads_at(&self, own: &[u8], held_x: &[u8], root_bytes: &[u8]) -> Result<AtReads, String> {
+        let members = members()?;
+        let set = set_id()?;
+        let cells = PositionCells::new(&G, self.precommit.device_id(), self.fulfillment.position(), self.precommit.void_root(), &members, &set)
+            .map_err(why("the position's cells"))?;
+        let f_env = self.f_envelope(&self.signature)?;
+        let keep_f = cells.keeps_fulfillment();
+        let ful = written(cells.fulfillment(), &keep_f, &f_env)?;
+        let keep_r = cells.root().keeps();
+        let root = written(cells.root().routed(), &keep_r, root_bytes)?;
+        let registration = fulfillment_registered(&cells, &ful, &root).map_err(|m| format!("the registration is not established: {m:?}"))?;
+        let leg = &self.precommit.legs()[0];
+        let attempt = self.fulfillment.attempts()[0].attempt;
+        let cell = AttemptCell::new(&leg.vault_id, &leg.parent_root, attempt, &members, &set).map_err(why("the attempt cell"))?;
+        let keep_a = cell.keeps();
+        let held = written(cell.routed(), &keep_a, held_x)?;
+        let read = attempt_resolution(&cell, &held).map_err(|m| format!("the attempt cell is not established: {m:?}"))?;
+        let exercise = recognize_exercise(own).ok_or("the position's own exercise is not recognized")?;
+        Ok(AtReads { registration, cell: read, exercise, chain: VaultChain::from_genesis(&self.accepted) })
+    }
+
+    fn conformance_with(&self, prior: BTreeMap<(D32, u64), dsm::route_chain::CellFact>) -> ConformanceEvidence {
+        ConformanceEvidence {
+            precommit: self.precommit.clone(),
+            preimage: self.preimage.clone(),
+            closure: self.closure.clone(),
+            setups: self.evidence.setups.clone(),
+            prior_attempts: prior,
+            parent_fulfillment: None,
+        }
+    }
+
+    fn held_parent(&self) -> TraderAtParent {
+        TraderAtParent::Held(ResolvedParent {
+            economic_position: self.precommit.position(),
+            selected_root: *self.precommit.void_root(),
+            named: *self.precommit.parent_claim_ref(),
+        })
+    }
+
+    /// Core's verdict at this position over `r`, with `conformance`, the leg's walk `walk` (none at attempt zero):
+    /// `facts::establish`, then `lineage::advance_peer_resolved` from the root kept at `P_POS`.
+    fn verdict_over(
+        &self,
+        r: &AtReads,
+        conformance: &ConformanceEvidence,
+        walk: Option<&dsm::sofi::resolution::AttemptWalk>,
+    ) -> Result<String, String> {
+        let legs = [LegReads { cell: &r.cell, chain: Some(&r.chain), walk, parent_state: None }];
+        let facts = match establish(&ExerciseReads {
+            exercise: &r.exercise,
+            registration: &r.registration,
+            conformance,
+            evidence: &self.evidence,
+            parent: Some(self.held_parent()),
+            legs: &legs,
+            verdict: None,
+        }) {
+            Ok(f) => f,
+            Err(n) => return Ok(format!("refused: not established: {n:?}")),
+        };
+        let previous = ValidatedEconomicRoot::rehydrate_from_admitted_store(AdmittedEconomicPosition::SingleRoot {
+            economic_position: self.precommit.position(),
+            economic_root: *self.precommit.void_root(),
+            claim_ref: derive::claim_ref(&self.parent_claim),
+        })
+        .map_err(why("the kept root at p"))?;
+        Ok(match advance_peer_resolved(&previous, &self.precommit, &self.fulfillment, self.precommit.parent_claim_ref(), &Established::Facts(Box::new(facts))) {
+            Ok(a) => match a.resolution {
+                Resolution::Realized => "realized".into(),
+                Resolution::Void => "void".into(),
+                Resolution::Invalid => "invalid".into(),
+            },
+            Err(e) => format!("invalid: {e:?}"),
+        })
+    }
+
+    /// This swap at attempt `attempt` of its one leg: F re-made and re-signed.
+    fn at_attempt(mut self, t: &Trader, attempt: u64) -> Result<Swap, String> {
+        self.fulfillment = fulfillment_of(t, &self.precommit, &self.preimage, attempt)?;
+        self.signature = sphincs_sign(&t.sk, &derive::fulfillment_signing_digest(&self.fulfillment)).map_err(why("m_F"))?;
+        Ok(self)
+    }
+}
+
+/// The AttemptLive rows (`vectors/sofi_attempt_live.bin`), each with Core's verdicts. Fields as the routes vector's,
+/// prefixed by the row: `k0_*` the exercise holding the leg's attempt-0 key `K^0 = (v, R, 0)` (its exercise, the claim
+/// at its `K_root`, its conformance, Core's verdict at its own position, why Core's walk skips `K^0`), `walk` and
+/// `live` the walk from `K^0` and the liveness it gives attempt 1, then the honest trader's exercise at attempt 1 on
+/// the same `(v, R)` (`exercise`, `claim`, `verdict`: Core's, through the walk) and the vault.
+///
+/// - `al_conformance`: `T'`'s exercise at `K^0` is final, its setup naming another trader (conformance Invalid,
+///   `SetupNamesAnotherTraderOrVault`); Core skips `K^0` (`RejectedFinalConformance`) and accepts the honest leg at
+///   attempt 1. `T'`'s position resolves Invalid at conformance: no Void, so no conditional carry.
+/// - `al_lost`: `T''`'s `F''` never registers: another claim is final at its `K_root(q'')` (pair Lost); Core skips
+///   `K^0` (`RejectedFinalInadmissible`) and accepts the honest leg at attempt 1. `q''` resolves through the claim
+///   that holds it: no carry of `F''`.
+///
+/// Recorded under "AttemptLive: pending the owner's decision" in `research/leanvm/.../range/inventory.md`; the
+/// attempt-1 leg's AttemptLive is not proven.
+#[test]
+fn sofi_attempt_live_pending_with_cores_verdicts() -> Result<(), String> {
+    use dsm::route_chain::{CellFact, ChainState};
+    use dsm::sofi::conformance::fulfillment_conformance;
+    use dsm::sofi::facts::{establish_key_ground, KeyGroundReads};
+    use dsm::sofi::resolution::{walk, KeyFacts};
+    let t = trader(0xA1)?;
+    let honest_t = trader(0xB2)?;
+    let honest = swap(&t, &honest_t, 1_000, Extra::None)?.at_attempt(&honest_t, 1)?;
+    let honest_x = honest.exercise(honest.records(&honest.fulfillment)?)?.encode();
+    let honest_claim = honest.claim()?;
+    let (v, root) = (honest.vault_id, honest.genesis_root);
+    let mut out = Vec::new();
+    let mut names = Vec::new();
+    for name in ["al_conformance", "al_lost"] {
+        let other_t = trader(if name == "al_conformance" { 0xD1 } else { 0xD2 })?;
+        let kind = if name == "al_conformance" { SetupKind::OtherTrader } else { SetupKind::Legacy };
+        let k0 = swap_with(&t, &other_t, 1_500, Extra::None, kind)?;
+        if k0.vault_id != v || k0.genesis_root != root || k0.fulfillment.attempts()[0].attempt != 0 {
+            return Err(format!("{name}: K^0's exercise is not on the leg's first key"));
+        }
+        let k0_x = k0.exercise(k0.records(&k0.fulfillment)?)?.encode();
+        // Its K_root: its own claim, or (al_lost) another claim of the same trader at q'', final there.
+        let k0_root = if name == "al_lost" { root_claim(&other_t, k0.fulfillment.position(), [0x5A; 32])? } else { k0.claim()? };
+        let conformance = format!("{:?}", fulfillment_conformance(&k0.fulfillment, &k0.signature, &k0.conformance_with(BTreeMap::new())));
+        let r0 = k0.reads_at(&k0_x, &k0_x, &k0_root)?;
+        let k0_verdict = k0.verdict_over(&r0, &k0.conformance_with(BTreeMap::new()), None)?;
+        let standing = format!("{:?}", r0.registration.standing_of(&k0.precommit, &k0.fulfillment));
+        // The walk from K^0 over what Core establishes of the exercise holding it: its complete facts
+        // (al_conformance), or the facts that need no validation evidence (al_lost: the pair lost).
+        let conf0 = k0.conformance_with(BTreeMap::new());
+        let legs0 = [LegReads { cell: &r0.cell, chain: Some(&r0.chain), walk: None, parent_state: None }];
+        let complete = establish(&ExerciseReads {
+            exercise: &r0.exercise,
+            registration: &r0.registration,
+            conformance: &conf0,
+            evidence: &k0.evidence,
+            parent: Some(k0.held_parent()),
+            legs: &legs0,
+            verdict: None,
+        });
+        let ground = establish_key_ground(&KeyGroundReads {
+            exercise: &r0.exercise,
+            registration: &r0.registration,
+            parent: Some(k0.held_parent()),
+            key: legs0[0],
+            verdict: None,
+        });
+        let w = walk(&v, &root, 0, 16, |a| {
+            if a != 0 {
+                return None;
+            }
+            match (name, &complete, &ground) {
+                ("al_conformance", Ok(f), _) => KeyFacts::of(&r0.cell, f),
+                ("al_lost", _, Ok(g)) => KeyFacts::ground(&r0.cell, g),
+                _ => None,
+            }
+        });
+        let outcome = format!("{:?}", w.outcome());
+        let skip = match (name, outcome.as_str()) {
+            ("al_conformance", "Unresolved { attempt: 1 }") if conformance.starts_with("Ok(Invalid(") => {
+                "RejectedFinalConformance: K^0 final on E', FulfillmentConformance(F') Invalid (resolution.rs classify_attempt)"
+            }
+            ("al_lost", "Unresolved { attempt: 1 }") if standing == "Lost" => {
+                "RejectedFinalInadmissible: K^0 final on E'', F'' can never register, the pair Lost (resolution.rs skip_without_evidence)"
+            }
+            _ => return Err(format!("{name}: Core's walk {outcome} (conformance {conformance}, standing {standing}, complete {:?}, ground {:?})", complete.as_ref().err(), ground.as_ref().err())),
+        };
+        // The honest leg at attempt 1: conformance item 5 reads K^0 final, the leg's liveness is the walk.
+        let e0 = *r0.exercise.external_commitment();
+        let prior = BTreeMap::from([((v, 0), CellFact::Held { id: e0, state: ChainState::Final })]);
+        let r1 = honest.reads_at(&honest_x, &honest_x, &honest_claim)?;
+        let verdict = honest.verdict_over(&r1, &honest.conformance_with(prior.clone()), Some(&w))?;
+        let without = honest.verdict_over(&r1, &honest.conformance_with(prior), None)?;
+        eprintln!("AL {name}: K^0 conformance={conformance} standing={standing} verdict={k0_verdict}; walk {outcome}; attempt 1 {verdict} (no walk: {without})");
+        if verdict != "realized" || !without.starts_with("refused: not established: AttemptLiveness") {
+            return Err(format!("{name}: Core's verdicts at attempt 1: {verdict}, without the walk {without}"));
+        }
+        let fields = vec![
+            ("k0_exercise", k0_x.clone()),
+            ("k0_claim", k0_root.clone()),
+            ("k0_setup", k0.setup_env.clone()),
+            ("k0_conformance", conformance.into_bytes()),
+            ("k0_standing", standing.into_bytes()),
+            ("k0_verdict", k0_verdict.into_bytes()),
+            ("k0_skip", skip.as_bytes().to_vec()),
+            ("walk", outcome.into_bytes()),
+            ("live", b"attempt 1 live: K^0 skipped".to_vec()),
+            ("exercise", honest_x.clone()),
+            ("claim", honest_claim.clone()),
+            ("setup", honest.setup_env.clone()),
+            ("vault", v.to_vec()),
+            ("genesis_root", root.to_vec()),
+            ("genesis_preimage", honest.genesis_preimage.clone()),
+            ("verdict", verdict.into_bytes()),
+            ("verdict_without_walk", without.into_bytes()),
+        ];
+        for (field, value) in fields {
+            put(&mut out, &format!("{name}_{field}"), &value);
+        }
+        names.push(name);
+    }
+    let mut all = Vec::new();
+    put(&mut all, "rows", names.join(",").as_bytes());
+    all.extend_from_slice(&out);
+    kept_vector("sofi_attempt_live.bin", &all)
+}
