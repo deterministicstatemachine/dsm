@@ -702,34 +702,14 @@ async fn a_holdings_status_checks_the_root_one_hop_and_reads_the_next_cell_every
     );
 }
 
-/// A second claim at a position, final only along the cell routed from a root
-/// no carry proves there, is never accepted (DSM Amendment A47). A registers a
-/// second claim at its paying position, final along the cell routed from the
-/// root two positions back. With no carry of A's published, B accepts neither
-/// claim and reads neither cell. (Where A's carry is published, the carry names
-/// its claim by digest and its root before, so a claim off its chain binds no
-/// carry: Core's `payer_carry::bind_to_debit`.)
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
-async fn a_second_claim_off_the_proved_chain_is_never_read() {
+/// `payer`'s second claim at `paid_at`, signed by it: it names the manifest of
+/// its step before, whose witness was built on the root two positions back, and is
+/// final along the cell routed from that root.
+async fn a_second_claim_off_the_chain(payer: &TestDevice, paid_at: u64) {
     use crate::sdk::economic_registers::{
         register_economic_root, root_cell, root_claim_settlement, RootClaimSettlement,
     };
-    let p = Pair::boot(100, 0).await;
-    // A's wallet publishes no carry of its payment.
-    p.a.makes_no_carries();
-    let sent = p.a.send(&p.b, 10).await;
-    assert!(sent.success, "{:?}", sent.error_message);
-    p.a.enter();
-    let (paid_at, _) = client_db::economic_lineage::get_admitted_coordinate()
-        .expect("read")
-        .expect("A admitted its debit");
-    assert!(paid_at >= 2, "A's paying step follows its funding");
-
-    // A's second claim at its paying position names the manifest of its step
-    // before, whose witness was built on the root two positions back, and is
-    // final along the cell routed from that root.
-    p.a.enter();
+    payer.enter();
     let (_, earlier_manifest) = admitted(paid_at - 1);
     let two_back = match paid_at - 2 {
         0 => dsm::economic::tree::empty_economic_root(),
@@ -743,31 +723,24 @@ async fn a_second_claim_off_the_proved_chain_is_never_read() {
     let profile =
         dsm::economic::register::resolve_root_register_profile(NETWORK).expect("register profile");
     let body = dsm::economic::claim::EconomicRootClaimBody::new(
-        p.a.genesis,
-        p.a.device_id,
+        payer.genesis,
+        payer.device_id,
         paid_at,
         invented,
         earlier_manifest,
         profile.storage_set_id,
         dsm::ccb::genesis::sigalg::SPHINCS_PLUS_SPX256F,
-        &crate::sdk::signing_authority::current_public_key().expect("A's AK"),
-        crate::sdk::signing_authority::current_att_a().expect("A's AttA"),
+        &crate::sdk::signing_authority::current_public_key().expect("the payer's AK"),
+        crate::sdk::signing_authority::current_att_a().expect("the payer's AttA"),
     )
     .expect("a claim body");
     let claim = dsm::economic::claim_envelope::sign_economic_root_claim(
         &body,
-        &crate::sdk::signing_authority::current_secret_key().expect("A's AK secret"),
+        &crate::sdk::signing_authority::current_secret_key().expect("the payer's AK secret"),
     )
-    .expect("A signs it");
-    let cell = root_cell(
-        &set,
-        NETWORK,
-        &p.a.genesis,
-        &p.a.device_id,
-        paid_at,
-        &two_back,
-    )
-    .expect("the cell routed from the root two back");
+    .expect("the payer signs it");
+    let cell = root_cell(&set, NETWORK, &payer.genesis, &payer.device_id, paid_at, &two_back)
+        .expect("the cell routed from the root two back");
     register_economic_root(&set, &cell, &claim)
         .await
         .expect("the claim is written along its route");
@@ -777,13 +750,83 @@ async fn a_second_claim_off_the_proved_chain_is_never_read() {
             .expect("the cell reads"),
         RootClaimSettlement::Final
     );
+}
+
+/// A second claim at a position, final only along the cell routed from a root
+/// the carry does not prove there, is never read (the owner's ruling of
+/// 2026-11-15; DSM Amendment A47). A pays B, its carry published by its own
+/// prover. B validates A's paying step through that carry. A then registers a
+/// second claim at that position, final along the cell routed from the root
+/// two positions back. Asked again, B reads A's position at the cell routed
+/// from the root before it the carry proves, and finds A's payment, never the
+/// second claim, reading no carry of A's but this payment's. Then B, its wallet
+/// making no carries, pays A and registers a second claim at its paying
+/// position the same way: A accepts neither claim and reads neither cell.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_second_claim_off_the_proved_chain_is_never_read() {
+    use crate::sdk::payer_carries::carry_reads;
+    let p = Pair::boot(100, 0).await;
+    let sent = p.a.send(&p.b, 10).await;
+    assert!(sent.success, "{:?}", sent.error_message);
+    let paid_at = admitted_position(&p.a);
+    assert!(paid_at >= 2, "A's paying step follows its funding");
+    let (paid_root, _) = admitted(paid_at);
 
     p.b.enter();
+    let step = verify(p.a.genesis, p.a.device_id, paid_at)
+        .await
+        .expect("A's paying step is valid through its carry");
+    assert_eq!(step.validated_root().economic_root(), paid_root);
+
+    a_second_claim_off_the_chain(&p.a, paid_at).await;
+
+    p.b.enter();
+    carry_reads::take();
+    let step = verify(p.a.genesis, p.a.device_id, paid_at)
+        .await
+        .expect("A's paying step, on the chain its carry proves, still validates");
+    assert_eq!(
+        step.validated_root().economic_root(),
+        paid_root,
+        "B reads A's payment at the position, never the claim off its chain"
+    );
+    let carries: Vec<u64> = carry_reads::take()
+        .into_iter()
+        .filter(|(g, d, _)| (*g, *d) == (p.a.genesis, p.a.device_id))
+        .map(|(_, _, q)| q)
+        .collect();
+    assert!(!carries.is_empty(), "B read the carry of A's payment");
+    assert!(
+        carries.iter().all(|q| *q == paid_at),
+        "B read no carry of A's but the one of this payment: {carries:?}"
+    );
+
+    // B takes the payment in and A the acceptance, so A can pay again.
+    let credited = p.b.sync().await;
+    assert!(credited.success, "{:?}", credited.errors);
+    assert_eq!(p.b.era_balance(), 10, "B took A's payment in through its carry");
+    let finalized = p.a.sync().await;
+    assert!(finalized.success, "{:?}", finalized.errors);
+    let released = p.b.sync().await;
+    assert!(released.success, "{:?}", released.errors);
+
+    // B pays A back, its wallet making no carries, and registers a second
+    // claim at its paying position the same way: A accepts neither claim and
+    // reads neither cell.
+    p.b.makes_no_carries();
+    let sent = p.b.send(&p.a, 5).await;
+    assert!(sent.success, "{:?}", sent.error_message);
+    let b_paid_at = admitted_position(&p.b);
+    assert!(b_paid_at >= 2, "B's paying step follows its credit");
+    a_second_claim_off_the_chain(&p.b, b_paid_at).await;
+
+    p.a.enter();
     crate::sdk::economic_registers::asked_cells::take();
-    match verify(p.a.genesis, p.a.device_id, paid_at).await {
+    match verify(p.b.genesis, p.b.device_id, b_paid_at).await {
         Err(PeerLineageFailure::CarryRefused(CarryRefusal::Missing)) => {}
         other => panic!(
-            "neither A's payment nor the claim off its chain is accepted without a carry: \
+            "neither B's payment nor the claim off its chain is accepted without a carry: \
              {other:?}"
         ),
     }
