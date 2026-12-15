@@ -3680,3 +3680,132 @@ fn a_payer_carry_on_another_network_is_no_source() {
     let on_b = vault_step::credit_facts::source(&b.network, &k2.genesis, &k2.device, k2.position, &k2.anchors);
     assert_ne!(theirs, on_b, "the network is in the source fact");
 }
+
+/// Measurement, not a check (econ-unify): the plain payment set, timed per proof. A's debit from K_1 (step, merge,
+/// successor leaf, discharge: K_2), then B's first credit with K_2 as the source (step, merge, authority leaf, credit
+/// successor leaf, facts, fold, discharge: B's K_1). K_1 is made once, untimed. `PAY_REPS` rounds (default 5); each
+/// proof's median, the set's median, each proof's committed words and memory cells, and the process's peak resident
+/// set where the OS reports it in-process (Linux/Android `VmHWM`; on the Mac run under `/usr/bin/time -l`). Run with
+/// and without `--features econ-unify` to compare today's V2 with the unified program.
+#[test]
+#[ignore = "benchmark"]
+fn payment_bench() {
+    use vault_step::econ_program::{REPEATED_PAYMENTS, Side, credit_sign_digest, vector_credit, vector_debit, vector_faucet};
+    StableProver::init();
+    let reps: usize = std::env::var("PAY_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+    let kbc = crate::guest::guest_of(GuestVersion::V2).prog.len().trailing_zeros();
+    let code = crate::guest::compile_guest(GuestVersion::V2, kbc as usize).code_len();
+    println!("PAY program: unified={} instructions={code} bin=2^{kbc}", cfg!(feature = "econ-unify"));
+    let f = vault_step::econ::vector_fields(REPEATED_VECTOR).expect("the repeated vector");
+    let pay = REPEATED_PAYMENTS[0];
+    let (first, release) = vector_faucet(&f, Side::A).expect("A's faucet claim");
+    let a1 = e_faucet(&first, release);
+    let mut hist = vault_step::history::Fixed::default();
+    hist.append(&e_entry(&a1));
+    let ai = vector_debit(&f, Side::A, 2).expect("A's debit inputs");
+    let d = vault_step::econ::debit_step(&ai).expect("A's debit");
+    let c = vector_credit(&f, &pay, &d).expect("B's credit inputs");
+    let object = |ns: &str, addr: &[u8; 32]| vault_step::econ_program::credit_vector_object(&f, ns, addr).expect("an object Core read").to_vec();
+    let b_auth = object("DSM/economic-authority-evidence/v1", &c.manifest.authority_addr);
+    let b_succ = object("DSM/economic-dsm-successor-evidence/v1", &c.manifest.successor_addr);
+    let fa_b = vault_step::econ_final_program::authority_fact_of(&b_auth).expect("B's authority");
+    let fc = vault_step::econ_final_program::credit_successor_fact_unchecked(&b_succ, &c.authority.key, &credit_sign_digest(&c));
+    let mut times: std::collections::BTreeMap<&'static str, Vec<f64>> = Default::default();
+    let mut stats: std::collections::BTreeMap<&'static str, (usize, usize, usize)> = Default::default();
+    let mut totals = vec![];
+    let mut order: Vec<&'static str> = vec![];
+    for _ in 0..reps {
+        let mut total = 0.0;
+        let mut run = |name: &'static str, f: &mut dyn FnMut() -> EMade| -> ENode {
+            let t = std::time::Instant::now();
+            let (claims, proof, s) = f().unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            total += ms;
+            times.entry(name).or_default().push(ms);
+            stats.insert(name, (s.total_committed, s.memory_used, s.cycles));
+            if !order.contains(&name) {
+                order.push(name);
+            }
+            (claims, proof)
+        };
+        let es = EconomicStep { step: EconomicStepKind::Debit(d.clone()), position_prev: ai.position_prev, root_prev: ai.root_prev };
+        let step = run("A debit step", &mut || e_step(std::slice::from_ref(&a1), &es));
+        let owed = vault_step::econ_final_program::Owed::of(&d);
+        let merge = run("A debit merge", &mut || {
+            e_work(std::slice::from_ref(&step), EconomicWork::Merge(&EconomicMerge { claim: ai.claim.to_vec(), owed: owed.clone(), history: hist.siblings(2) }))
+        });
+        let s2 = &d.owed[3];
+        let leaf = run("A successor leaf", &mut || {
+            e_work(&[], EconomicWork::Facts(&EconomicFacts { successor: Some((ai.successor.to_vec(), s2.key, s2.message)), ..e_facts(vec![]) }))
+        });
+        let k2 = run("A discharge (K_2)", &mut || e_work(&[merge.clone(), leaf.clone()], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })));
+        let bes = EconomicStep { step: EconomicStepKind::Credit(c.clone()), position_prev: 0, root_prev: c.root_prev };
+        let b_step = run("B credit step", &mut || e_step(&[], &bes));
+        let bowed = vault_step::econ_final_program::Owed::of_credit(&c).expect("the credit's owed values");
+        let b_merge = run("B credit merge", &mut || {
+            e_work(
+                std::slice::from_ref(&b_step),
+                EconomicWork::Merge(&EconomicMerge { claim: f["b_claim_1"].to_vec(), owed: bowed.clone(), history: vault_step::history::Fixed::default().siblings(1) }),
+            )
+        });
+        let b_leaf = run("B authority leaf", &mut || {
+            let n = crate::authority::leaf_at::<StableProver>(&b_auth, &c.manifest.authority_position).expect("B's authority leaf");
+            Ok((n.0, n.1, isa::Stats::default()))
+        });
+        let b_csucc = run("B credit successor leaf", &mut || {
+            e_work(&[], EconomicWork::Facts(&EconomicFacts { credit_successor: Some((b_succ.clone(), c.authority.key, credit_sign_digest(&c))), ..e_facts(vec![]) }))
+        });
+        let b_facts = run("B facts (source K_2)", &mut || {
+            e_work(&[b_csucc.clone(), k2.clone()], EconomicWork::Facts(&EconomicFacts { source: Some(1), ..e_facts(vec![(0, vec![fc])]) }))
+        });
+        let k = k2.0.economic.expect("K_2");
+        let src = vault_step::credit_facts::source(&k.network, &k.genesis, &k.device, k.position, &k.anchors);
+        let b_fold = run("B fold", &mut || e_work(&[b_leaf.clone(), b_facts.clone()], EconomicWork::Facts(&e_facts(vec![(0, vec![fa_b]), (1, vec![fc, src])]))));
+        let b1 = run("B discharge (K_1)", &mut || e_work(&[b_merge.clone(), b_fold.clone()], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })));
+        assert_eq!(b1.0.economic.expect("B's K_1").owed, [0; 32]);
+        totals.push(total);
+    }
+    let median = |v: &mut Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    for name in &order {
+        let (w, m, cy) = stats[name];
+        let mut v = times[name].clone();
+        println!("PAY {name:28} median_ms={:9.1} committed={w:>9} memory={m:>8} cycles={cy:>8}", median(&mut v));
+    }
+    let hwm = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| s.lines().find(|l| l.starts_with("VmHWM:")).map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")))
+        .unwrap_or_default();
+    let all: Vec<String> = totals.iter().map(|t| format!("{t:.0}")).collect();
+    println!("PAY set median_ms={:.1} rounds=[{}] {hwm}", median(&mut totals), all.join(","));
+}
+
+/// Measurement only (econ-unify): in the unified program a step's conditional parent is a recursion child of the one
+/// bytecode (`ec_cextends`), read from the cells the node verified it against. A's debit at 2 proves over its parent
+/// carry K_1 (mark 3); told that K_1 is its conditional parent, the program reads the child's mark and refuses it (a
+/// carry is not a conditional carry). No real conditional carry owes nothing until the ladder exists, so no honest
+/// step over one is proven here.
+#[cfg(feature = "econ-unify")]
+#[test]
+fn unified_conditional_parent_is_a_verified_child() {
+    use vault_step::econ_program::{Side, vector_debit, vector_faucet};
+    StableProver::init();
+    let f = vault_step::econ::vector_fields(REPEATED_VECTOR).expect("the repeated vector");
+    let (first, release) = vector_faucet(&f, Side::A).expect("A's faucet claim");
+    let a1 = e_faucet(&first, release);
+    let ai = vector_debit(&f, Side::A, 2).expect("A's debit inputs");
+    let d = vault_step::econ::debit_step(&ai).expect("A's debit");
+    let es = EconomicStep { step: EconomicStepKind::Debit(d.clone()), position_prev: ai.position_prev, root_prev: ai.root_prev };
+    let ok = e_made("A debit step (unified)", e_step(std::slice::from_ref(&a1), &es));
+    assert!(ok.1.verify_economic(&ok.0));
+    e_forged(
+        "K_1 (mark 3) read as the step's conditional parent (mark 18)",
+        |hints: &mut Hints| {
+            *hints.entry_mut("ec_cond", 0) = vec![F128::ONE];
+            hints.push("ec_cextends", vec![F128::ONE]);
+        },
+        || e_step(std::slice::from_ref(&a1), &es),
+    );
+}

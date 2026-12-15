@@ -193,7 +193,11 @@ fn a_route_over_a_keyed_owners_vaults_binds_each_leg_to_its_proven_creation() {
         let (fclaims, fproof, fs) = aggregate_sofi_work::<StableProver>(&[claim_run, exercise_run], SofiWork::CarryFacts(&fw))
             .unwrap_or_else(|err| panic!("{name}: the carry's facts: {err}"));
         eprintln!("CA {name:16} facts: committed={} memory={} margin={}", fs.total_committed, fs.memory_used, GATE - fs.total_committed);
+        #[cfg(feature = "econ-unify")]
+        let setups_kept = setups_run.clone();
         let end = chain(name, &sr, &vs, setups_run);
+        #[cfg(feature = "econ-unify")]
+        let (fclaims_kept, fproof_kept, end_kept) = (fclaims.clone(), fproof.clone(), end.clone());
         let work = CarryWork { claim: &cr, exercise: &xr, setups: &sr, vaults: &vs, parent: &parent, realized: true, children: [0, 1] };
         let want = ca::check(&cr, &xr, &sr, &vs, &parent, true).unwrap_or_else(|why| panic!("{name}: {why}"));
         let t = std::time::Instant::now();
@@ -212,5 +216,45 @@ fn a_route_over_a_keyed_owners_vaults_binds_each_leg_to_its_proven_creation() {
             s.memory_used,
             GATE - s.total_committed
         );
+        // Measurement only (econ-unify): the carry verifying the trader's parent carry as a third recursion child of
+        // the one bytecode. The route's trader has no proven register in these vectors, so the child here is a real V2
+        // carry of another register (O's K_1): its verification costs what the trader's would (the node verifies every
+        // child; the slot's comparisons are a few dozen instructions). Named as the trader's parent (ca_pchild), it is
+        // refused by the program's comparisons: another register, root and history.
+        #[cfg(feature = "econ-unify")]
+        {
+            let pf = &(fclaims_kept.clone(), fproof_kept.clone());
+            let kids = [pf.clone(), end_kept.clone(), carries["o1"].clone()];
+            let t = std::time::Instant::now();
+            let (c3, p3, s3) = aggregate_sofi_work::<StableProver>(&kids, SofiWork::Carry(&work))
+                .unwrap_or_else(|err| panic!("{name}: the carry with a third child: {err}"));
+            assert!(p3.verify_sofi(&c3), "{name}: the carry with a third child verifies");
+            assert_eq!(c3.economic, Some(st), "{name}: the same statement");
+            eprintln!(
+                "UNIFY {name:16} carry + parent child (unread): committed={} prove_ms={} memory={} margin={} cells_margin_2^20={}",
+                s3.total_committed,
+                t.elapsed().as_millis(),
+                s3.memory_used,
+                GATE as i64 - s3.total_committed as i64,
+                (1i64 << 20) - s3.memory_used as i64
+            );
+            // Where the parent child fits instead: the first leg's values node (one child, the setups' run, whose fact
+            // it opens: the history, network, G, DevID and p the parent is held to) with the parent as a second child.
+            let w = aggregation::sofi::CarryChainWork { setups: &sr, vaults: &vs, leg: 0, child: 0 };
+            let t = std::time::Instant::now();
+            let (_, _, sx) = aggregate_sofi_work::<StableProver>(&[setups_kept.clone(), carries["o1"].clone()], SofiWork::CarryValues(&w))
+                .unwrap_or_else(|err| panic!("{name}: values 0 with a second child: {err}"));
+            eprintln!(
+                "UNIFY {name:16} values 0 + parent child (unread): committed={} prove_ms={} memory={} margin={} cells_margin_2^20={}",
+                sx.total_committed,
+                t.elapsed().as_millis(),
+                sx.memory_used,
+                GATE as i64 - sx.total_committed as i64,
+                (1i64 << 20) - sx.memory_used as i64
+            );
+            let named = aggregation::sofi::with_trader_parent(2, || aggregate_sofi_work::<StableProver>(&kids, SofiWork::Carry(&work)));
+            assert_eq!(named.err(), Some(aggregation::AggregateError::ProvingFailed), "{name}: another register's carry named as the trader's parent is refused");
+            eprintln!("UNIFY {name:16} another register's carry named as the trader's parent: refused (ProvingFailed)");
+        }
     }
 }

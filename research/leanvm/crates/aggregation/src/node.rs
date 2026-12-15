@@ -794,6 +794,11 @@ fn aggregate_node<P: Prover>(
     }
 
     let mut economic = None;
+    // Measurement only (econ-unify): which of the unified program's slots this node runs.
+    #[cfg(feature = "econ-unify")]
+    if version != GuestVersion::V1 {
+        hints.push("u_sofi", vec![bit(sofi.is_some())]);
+    }
     // Research build: the economic step (DSM Amendment A46, not in force). The first step, from the activation root
     // at position 0, names A46's `c_0`; every other extends the carry one of the children is, of the same register at
     // the step's position and root before, whatever its authority. A step is never a parent: the program reads
@@ -1358,6 +1363,43 @@ fn aggregate_node<P: Prover>(
                 && c.owed == [0; 32];
             extends.then(|| (c, proof.commitment_of(GuestVersion::V3, &claims.claims, Some(&c)), super::conditional::defer_cells(&proof)))
         });
+        // Measurement only (econ-unify): the conditional parent is a child of this bytecode (mark 18), verified as a
+        // carry child is; the caller's named parent (`conditional.rs`) is not used.
+        #[cfg(feature = "econ-unify")]
+        let conditional_child = (!first)
+            .then(|| {
+                children.iter().enumerate().find_map(|(child, (claims, proof))| {
+                    let c = child_economic[child].as_ref()?;
+                    let extends = c.kind == EconomicKind::SofiCarry
+                        && c.network == network
+                        && c.genesis == step.genesis()
+                        && c.device == step.device()
+                        && c.root == *root_prev
+                        && c.position == *position_prev;
+                    extends.then(|| (child, *c, proof.commitment_of(version, claims, Some(c))))
+                })
+            })
+            .flatten();
+        #[cfg(feature = "econ-unify")]
+        let conditional: Option<(EconomicStatement, [u8; 32], Vec<F128>)> = {
+            let _ = conditional;
+            None
+        };
+        #[cfg(feature = "econ-unify")]
+        let parent = match conditional_child {
+            Some((child, c, commitment)) => {
+                hints.push("ec_cond", vec![F128::ONE]);
+                hints.push("ec_cextends", vec![count(child)]);
+                Some(Some((child, c, commitment)))
+            }
+            None => {
+                if !first {
+                    hints.push("ec_cond", vec![F128::ZERO]);
+                }
+                parent
+            }
+        };
+        #[cfg(not(feature = "econ-unify"))]
         if !first {
             hints.push("ec_cond", vec![F128::from(u128::from(conditional.is_some()))]);
         }

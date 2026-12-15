@@ -172,6 +172,21 @@ impl SofiWork<'_> {
     }
 }
 
+#[cfg(feature = "econ-unify")]
+thread_local! {
+    static TRADER_PARENT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Measurement only (econ-unify): runs `f` (a call that proves a conditional carry) with the child at `index` named as
+/// the trader's parent carry, which the carry then verifies as a recursion child and holds to its parent fields.
+#[cfg(feature = "econ-unify")]
+pub fn with_trader_parent<T>(index: usize, f: impl FnOnce() -> T) -> T {
+    TRADER_PARENT.set(Some(index));
+    let out = f();
+    TRADER_PARENT.set(None);
+    out
+}
+
 /// The SoFi slot's hints for `work` and the statement the node makes (`guest.rs` `SOFI_SLOT`).
 pub(crate) fn hints(
     work: &SofiWork<'_>,
@@ -362,6 +377,15 @@ fn carry_hints(
     let ix = w.children.map(crate::cells::count);
     for (name, v) in ca::hints(w.claim, w.setups, w.parent, w.realized, ix) {
         push(&name, v);
+    }
+    // Measurement only (econ-unify): the trader's parent carry as a recursion child, when the caller names one.
+    #[cfg(feature = "econ-unify")]
+    match TRADER_PARENT.get() {
+        Some(i) => {
+            push("ca_pchild", vec![F128::ONE]);
+            push("ca_parent", vec![crate::cells::count(i)]);
+        }
+        None => push("ca_pchild", vec![F128::ZERO]),
     }
     Ok(EconomicStatement {
         kind: EconomicKind::SofiCarry,

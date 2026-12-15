@@ -34,6 +34,8 @@ signers-cache = ["dep:rand"]
 # `bound-pad`: measurement only. The economic node runs extra rows named by DBG_PAD (BLAKE3, SET, XOR and MUL blocks of 64),
 # to size a proof as it would be at a resource bound; a separate program from the one built without it.
 bound-pad = []
+# `econ-unify`: measurement only. V2 and V3 name one program with both economic slots (guest.rs `unified_source`).
+econ-unify = []
 
 [dev-dependencies]
 rand.workspace = true
