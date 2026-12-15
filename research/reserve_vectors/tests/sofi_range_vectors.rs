@@ -2138,3 +2138,264 @@ fn sofi_shared_signer_with_cores_verdicts() -> Result<(), String> {
     println!("sofi_shared_signer.bin: {} bytes, {} rows", out.len(), book.names.len());
     kept_vector("sofi_shared_signer.bin", &out)
 }
+
+// ── The routes' trader with a register Core admits (`vectors/sofi_route_trader.bin`) ──
+
+/// The step a device's own advance produced.
+fn substrate_of(state: &dsm::types::device_state::RelationshipChainState) -> Substrate {
+    Substrate {
+        rel_key: state.rel_key,
+        embedded_parent: state.embedded_parent,
+        counterparty: state.counterparty_devid,
+        entropy: state.entropy.clone(),
+        encapsulated: state.encapsulated_entropy.clone(),
+    }
+}
+
+/// The acceptance bundle of `a`'s transfer `signed` (its cleared bytes `unsigned`) to `b`, as `outcome` advanced
+/// `a`'s device: the receipt of A's step as the one producer builds it, signed by A's per-step EK, and B's
+/// countersignature over the pair of B's own successor on `b_substrate`, which carries `signed`
+/// (`token_range_vectors.rs` `acceptance_bundle`, the same construction).
+fn acceptance_bundle(
+    a: &Ident,
+    b: &Ident,
+    outcome: &dsm::types::device_state::AdvanceOutcome,
+    signed: &Operation,
+    unsigned: &Operation,
+    b_substrate: &Substrate,
+    ek_seeds: (u8, u8),
+) -> Result<Vec<u8>, String> {
+    use dsm::crypto::ephemeral_key::sign_ek_cert;
+    use dsm::crypto::sphincs::{generate_keypair_from_seed, SphincsVariant};
+    use dsm::types::receipt_types::{
+        compute_receipt_b_canonical_target, compute_receipt_challenge_response_target,
+        DeviceTreeAcceptanceCommitment, StitchedReceiptV2,
+    };
+    let mut receipt = StitchedReceiptV2::of_step(
+        a.genesis,
+        a.devid,
+        b.devid,
+        outcome,
+        None,
+        &DeviceTreeAcceptanceCommitment::from_root(DeviceTree::single(a.devid).root()),
+    )
+    .map_err(why("the receipt"))?;
+    if receipt.child_tip != substrate_of(&outcome.new_chain_state).tip(&signed.to_bytes()) {
+        return Err("the receipt is not of the step admitted".into());
+    }
+    let ek_a = generate_keypair_from_seed(SphincsVariant::SPX256f, &[ek_seeds.0; 32]).map_err(why("EK_A"))?;
+    let ek_b = generate_keypair_from_seed(SphincsVariant::SPX256f, &[ek_seeds.1; 32]).map_err(why("EK_B"))?;
+    let parent_tip = receipt.parent_tip;
+    receipt.ek_pk_a = ek_a.public_key.clone();
+    receipt.ek_cert_a = sign_ek_cert(&a.sk, &ek_a.public_key, &parent_tip).map_err(why("A certifies its EK"))?;
+    let commitment = receipt.compute_commitment().map_err(why("the receipt's commitment"))?;
+    receipt.sig_a = sphincs_sign(&ek_a.secret_key, &compute_receipt_challenge_response_target(&commitment, &commitment))
+        .map_err(why("A signs the receipt"))?;
+    let evidence_a = receipt.to_full_protobuf().map_err(why("the receipt's bytes"))?;
+    let cleared = unsigned.to_bytes();
+    let request = proto::OnlineTransferRequest {
+        signature: sphincs_sign(&a.sk, &cleared).map_err(why("A signs the transfer"))?,
+        canonical_operation_bytes: cleared,
+        ..Default::default()
+    };
+    let b_pair = (b_substrate.embedded_parent, b_substrate.tip(&signed.to_bytes()));
+    let countersign = proto::ReceiptCountersignB {
+        commitment: commitment.to_vec(),
+        receipt_evidence_digest_a: domain_hash_bytes(dsm::common::domain_tags::TAG_DSM_RECEIPT_EVIDENCE_A, &evidence_a)
+            .to_vec(),
+        sig_b: sphincs_sign(
+            &ek_b.secret_key,
+            &compute_receipt_b_canonical_target(&commitment, &commitment, &b_pair.0, &b_pair.1),
+        )
+        .map_err(why("B countersigns"))?,
+        ek_cert_b: sign_ek_cert(&b.sk, &ek_b.public_key, &parent_tip).map_err(why("B certifies its EK"))?,
+        ek_pk_b: ek_b.public_key.clone(),
+        b_parent_tip: b_pair.0.to_vec(),
+        b_child_tip: b_pair.1.to_vec(),
+        recipient_economic_release_addr: Vec::new(),
+    };
+    Ok(proto::PeerTransferAcceptanceEvidenceV1 {
+        transfer_request_bytes: request.encode_to_vec(),
+        receipt_evidence_a_bytes: evidence_a,
+        receipt_countersign_b_bytes: countersign.encode_to_vec(),
+        a_prior_step_addr: None,
+        b_prior_step_addr: None,
+    }
+    .encode_to_vec())
+}
+
+/// The seed of the routes' trader T, whose register Core admits.
+const ROUTE_TRADER_SEED: u8 = 0xA6;
+/// What O sends T of its token below ERA, the token the routes spend (`sofi_resolution_vectors.rs` `HELD`).
+const ROUTE_TRADER_HELD: u64 = 50_000;
+
+/// The routes' trader with a register Core admits (`vectors/sofi_route_trader.bin`, `sofi_route_owner.bin`'s layout):
+/// O's rows `o1`..`o5` exactly as `sofi_route_owner.bin` holds them (checked byte for byte), then `o6`, O's online
+/// transfer of 50,000 of its token below ERA (the token the routes spend) to T, on O's relationship with T (O's
+/// device's own advance, `DeviceState::advance`). Register T (seed 0xA6) claims the faucet (`t1`, the reserve's
+/// generation 2), credits `o6` (`t2`, its source O's debit at 6 and the acceptance bundle of it), and sets up its
+/// relationship with O's vault `o4` (`t3`, naming `t2`'s claim) then with `o5` (`t4`, naming `t3`'s claim). Core accepts
+/// every step from the receiver's kept state. `o6` and `t2` also have `policy` and `policy_commit` (the token's);
+/// `t2` has `payer` (`o6`) and `acceptance` (the bundle); `t3` and `t4` have `vault_id`, `setup_body` and
+/// `setup_signature` (the setup's envelope is Publication::Setup of these). The routes producer
+/// (`sofi_resolution_vectors.rs`, `sofi_routes_keyed_trader_with_cores_verdicts`) trades T through `o4` and `o5`
+/// from its state after `t4`.
+#[test]
+fn sofi_route_trader_with_cores_verdicts() -> Result<(), String> {
+    use dsm::core::bilateral_transaction_manager::compute_smt_key;
+    use dsm::economic::peer_acceptance::acceptance_evidence_addr;
+    use dsm::types::device_state::{BalanceDelta, BalanceDirection, DeviceState};
+    use dsm::types::operations::{TransactionMode, TransferTerms};
+    let (mut book, mut o, tokens) = route_owner_book()?;
+    let kept = std::fs::read(format!("{}/vectors/sofi_route_owner.bin", env!("CARGO_MANIFEST_DIR"))).map_err(why("sofi_route_owner.bin"))?;
+    if !kept.ends_with(&book.out) {
+        return Err("o1..o5 are not sofi_route_owner.bin's rows".into());
+    }
+    let mut t = Trader::new(ident(ROUTE_TRADER_SEED)?);
+    let (o_dev, t_dev) = (o.id.devid, t.id.devid);
+    // The ticker O's token below ERA was created under (`route_owner_book`'s rule).
+    let below = tokens[0].clone();
+    if below.commit >= era() {
+        return Err("O's first token is not below ERA".into());
+    }
+    let ticker = (0..64u32)
+        .map(|i| format!("R{i:02}"))
+        .find(|tk| {
+            Spec::plain(&o.id, POLICY_FLAG_BURN | POLICY_FLAG_TRANSFERABLE, tk, 1_000_000)
+                .policy()
+                .is_ok_and(|p| Token::of(p).commit == below.commit)
+        })
+        .ok_or("no ticker of O's first token")?;
+
+    // o6: O sends T 50,000 of its token below ERA, on O's own relationship with T.
+    let unsigned = Operation::Transfer {
+        to_device_id: t_dev.to_vec(),
+        to_genesis: t.id.genesis,
+        amount: Balance::amount(ROUTE_TRADER_HELD),
+        policy_commit: below.commit,
+        token_policy: below.policy.clone(),
+        terms_commitment: TransferTerms {
+            token_id: ticker.as_bytes().to_vec(),
+            nonce: vec![0x06; 32],
+            mode: TransactionMode::Unilateral,
+            memo: String::new(),
+            salt: vec![0x5A; 32],
+        }
+        .commitment(),
+        signature: Vec::new(),
+        authority_policy: None,
+    };
+    let signed = o.id.signs(&unsigned)?;
+    let o_to_t = compute_smt_key(&o_dev, &t_dev);
+    // O's device holds the token by its own advances (the device checks a debit against its balance): its faucet
+    // claim (the reserve's generation 1, o1's) and its creation of the token (o2's operation), on its own relationship.
+    let delta = |policy_commit: [u8; 32], direction: BalanceDirection, amount: u64| BalanceDelta { policy_commit, direction, amount };
+    let o_self = compute_smt_key(&o_dev, &o_dev);
+    let claim1 = Operation::FaucetClaim { reserve_id: *reserve_genesis()?.reserve_id(), generation: 1 };
+    let prepared = dsm::economic::admission::PendingEconomicAdmission::prepared(
+        dsm::economic::admission::PendingAdmissionKind::DsmBacked,
+        1,
+        empty_economic_root(),
+        dsm_operation_digest(&claim1.to_bytes()),
+    );
+    let fee = dsm::core::token::TOKEN_CREATION_FEE_ERA;
+    let created = DeviceState::genesis_head(o.id.genesis, o_dev, o.id.pk.clone())
+        .with_pending_economic_admission(Some(prepared))
+        .advance(o_self, o_dev, claim1, &[delta(era(), BalanceDirection::Credit, ERA_FAUCET_PAYOUT)], None)
+        .map_err(why("O's claim advances"))?
+        .new_device_state
+        .with_pending_economic_admission(None)
+        .advance(
+            o_self,
+            o_dev,
+            o.id.signs(&create(&ticker, 1_000_000, below.commit, fee))?,
+            &[delta(era(), BalanceDirection::Debit, fee), delta(below.commit, BalanceDirection::Credit, 1_000_000)],
+            None,
+        )
+        .map_err(why("O's creation advances"))?;
+    let sent = created
+        .new_device_state
+        .relationship_established_by_fixture(t_dev)
+        .map_err(why("O's relationship with T"))?
+        .advance(
+            o_to_t,
+            t_dev,
+            signed.clone(),
+            &[delta(below.commit, BalanceDirection::Debit, ROUTE_TRADER_HELD)],
+            None,
+        )
+        .map_err(why("O's transfer advances"))?;
+    let o6 = o.admit_op(&mut book.world, &signed, CreditSourceFacts::None, &substrate_of(&sent.new_chain_state))?;
+    book.accepted("o6", "debit", &o.id, &o6, &[("policy", &below.policy), ("policy_commit", &below.commit)])?;
+
+    // t1, then T's credit of o6.
+    let t1 = book.faucet("t1", &mut t)?;
+    let t_side = Substrate {
+        rel_key: compute_smt_key(&t_dev, &o_dev),
+        embedded_parent: [0xBE; 32],
+        counterparty: o_dev,
+        entropy: vec![0xB6; 32],
+        encapsulated: None,
+    };
+    let bundle = acceptance_bundle(&o.id, &t.id, &sent, &signed, &unsigned, &t_side, (0xE6, 0xE7))?;
+    book.world.objects.insert(acceptance_evidence_addr(&bundle), bundle.clone());
+    let facts = CreditSourceFacts::PeerDebit {
+        peer_genesis: o.id.genesis,
+        peer_devid: o_dev,
+        peer_economic_position: o6.position,
+        peer_debit_mutation_index: 0,
+        acceptance_evidence_addr: acceptance_evidence_addr(&bundle),
+    };
+    let t2 = t.admit_op(&mut book.world, &signed, facts, &t_side)?;
+    book.accepted(
+        "t2",
+        "credit",
+        &t.id,
+        &t2,
+        &[("policy", &below.policy), ("policy_commit", &below.commit), ("payer", b"o6"), ("acceptance", &bundle)],
+    )?;
+    if t.balances.get(&below.commit) != Some(&ROUTE_TRADER_HELD) {
+        return Err("T does not hold what O sent".into());
+    }
+
+    // t3, t4: T's relationships with O's vaults o4 and o5, each setup naming the claim T's register holds before it.
+    let fields = fields_of(&book.out)?;
+    let mut claim = t2.claim.clone();
+    for (row, vault_row) in [("t3", "o4"), ("t4", "o5")] {
+        let vault_id: [u8; 32] = fields
+            .get(&format!("{vault_row}_vault_id"))
+            .ok_or("an owner's vault")?
+            .as_slice()
+            .try_into()
+            .map_err(why("a vault id"))?;
+        let setup = t.setup(&vault_id, &claim)?;
+        let op = t.setup_op(&setup.body, &setup.body)?;
+        let Operation::SofiSetup { signature, .. } = &op else {
+            return Err("a setup that is not one".into());
+        };
+        let signature = signature.clone();
+        let step = t.admit_op(&mut book.world, &op, CreditSourceFacts::None, &Substrate::plain())?;
+        book.accepted(
+            row,
+            "setup",
+            &t.id,
+            &step,
+            &[("vault_id", &vault_id), ("setup_body", &setup.body.encode()), ("setup_signature", &signature)],
+        )?;
+        claim = step.claim.clone();
+    }
+    let _ = t1;
+    for line in &book.summary {
+        println!("{line}");
+    }
+    let mut out = Vec::new();
+    put(&mut out, "network", NETWORK)?;
+    put(&mut out, "storage_set_id", &canonical_set_id()?)?;
+    put(&mut out, "rows", book.names.join(",").as_bytes())?;
+    for (k, tk) in tokens.iter().enumerate() {
+        put(&mut out, &format!("token_policy{k}"), &tk.policy)?;
+    }
+    out.extend(book.out);
+    println!("sofi_route_trader.bin: {} bytes, {} rows", out.len(), book.names.len());
+    kept_vector("sofi_route_trader.bin", &out)
+}
