@@ -57,6 +57,10 @@
 //! - `x_record_key`: records proven for `F`'s attempt 1 beside an `F` naming attempt 0 (the header names another key).
 //! - `x_trailing`: a byte after the exercise.
 //! - `x_proof`: the proof with one byte changed (b3's verifier refuses it; acceptance runs that check, not e1).
+//! - `s_closure_setup`: the swap with its closure carrying the trader's setup envelope; `realized`.
+//! - `s_closure_claim`: the swap with its closure carrying the other trader's conditional claim (`s_void`'s); `realized`.
+//! - `x_setup_sig`: `s_closure_setup`'s exercise with the setup's signature's last byte changed.
+//! - `x_claim_object`: `s_closure_claim`'s exercise with the conditional claim's last byte changed.
 //!
 //! Not built: a computed escrow leg (the registered `wildstate-duel` v1 program).
 //!
@@ -141,6 +145,16 @@ enum Variant {
     /// The trader's lineage holds another claim at `P.p` than `P` names.
     OtherParentClaim,
 }
+/// What the swap's closure carries beside its parent claim and its pre-balance.
+#[derive(Clone)]
+enum Extra {
+    None,
+    /// The trader's setup envelope, under its setup reference.
+    Setup,
+    /// Another position's conditional claim, under its reference.
+    Claim(ValidationRef, Vec<u8>),
+}
+
 const FEE_BPS: u32 = 30;
 const RESERVE_A: u64 = 10_000;
 const RESERVE_B: u64 = 20_000;
@@ -266,7 +280,7 @@ fn fulfillment_of(t: &Trader, p: &TraderPrecommitBody, preimage: &SettlementPrei
         .map_err(why("F"))
 }
 
-fn swap(issuer: &Trader, t: &Trader, amount_in: u64) -> Result<Swap, String> {
+fn swap(issuer: &Trader, t: &Trader, amount_in: u64, extra: Extra) -> Result<Swap, String> {
     // The tokens, ascending by commit as a market pair must be.
     let mut tokens: Vec<(D32, Vec<u8>)> = (0..2u8)
         .map(|i| {
@@ -385,9 +399,21 @@ fn swap(issuer: &Trader, t: &Trader, amount_in: u64) -> Result<Swap, String> {
         addr: derive::trader_pre_balance_addr(&pre_balance),
     };
     let mut refs = vec![parent_ref.clone(), pre_ref.clone()];
+    let mut closure = BTreeMap::from([(parent_ref, parent_claim.clone()), (pre_ref, pre_balance.encode())]);
+    match extra {
+        Extra::None => {}
+        Extra::Setup => {
+            let r = ValidationRef::Setup { setup_ref };
+            refs.push(r.clone());
+            closure.insert(r, setup_env.clone());
+        }
+        Extra::Claim(r, bytes) => {
+            refs.push(r.clone());
+            closure.insert(r, bytes);
+        }
+    }
     refs.sort_by_key(ValidationRef::encode);
     let closure_index = PreEClosureIndex::new(refs).map_err(why("the closure"))?;
-    let closure = BTreeMap::from([(parent_ref, parent_claim.clone()), (pre_ref, pre_balance.encode())]);
 
     let core_id = derive::dlv_core_digest(&dlv.encode().map_err(why("the DLV core"))?);
     let settlement = SettlementBody::Swap {
@@ -746,34 +772,25 @@ impl Book {
     }
 }
 
-#[test]
-fn sofi_resolutions_with_cores_verdicts() -> Result<(), String> {
-    let t = trader(0xA1)?;
-    let s = swap(&t, &t, 1_000)?;
-    let records = s.records(&s.fulfillment)?;
-    let exercise = s.exercise(records)?;
-    let bytes = exercise.encode();
-    let claim = s.claim()?;
-    // Another trader's swap through the same vault from the same root, at the same attempt: it names the same key.
-    let u = trader(0xB2)?;
-    let o = swap(&t, &u, 2_000)?;
-    if o.vault_id != s.vault_id || o.genesis_root != s.genesis_root {
-        return Err("the other swap is not through the same vault at the same root".into());
-    }
-    let other = o.exercise(o.records(&o.fulfillment)?)?.encode();
-    let mut b = Book { out: Vec::new(), names: Vec::new(), summary: Vec::new() };
-
-    // Whole positions, each with Core's verdict.
-    for (name, held, v, want) in [
-        ("s_swap", &bytes, Variant::Honest, "realized"),
-        ("s_void", &other, Variant::Honest, "void"),
-        ("s_invalid_setup", &bytes, Variant::OtherSetupClaim, "invalid"),
-        ("s_invalid_parent", &bytes, Variant::OtherParentClaim, "invalid"),
-    ] {
-        if !b.exercise_row(name, "position", &bytes, None)? {
+impl Book {
+    /// A whole position's row: its exercise (`bytes`, which Core must recognize), the exercise the leg's key holds
+    /// (`held`), the claim at `K_root(q)`, what the verifier established beside them, and Core's verdict, which must
+    /// be `want`.
+    #[allow(clippy::too_many_arguments)]
+    fn position_row(
+        &mut self,
+        name: &str,
+        s: &Swap,
+        bytes: &Vec<u8>,
+        held: &Vec<u8>,
+        claim: &Vec<u8>,
+        v: Variant,
+        want: &str,
+    ) -> Result<(), String> {
+        if !self.exercise_row(name, "position", bytes, None)? {
             return Err(format!("{name}: Core does not recognize the swap's own exercise"));
         }
-        let (verdict, root_after) = s.verdict(&bytes, held, &claim, v)?;
+        let (verdict, root_after) = s.verdict(bytes, held, claim, v)?;
         if !verdict.starts_with(want) {
             return Err(format!("{name}: Core's verdict {verdict}, the row names {want}"));
         }
@@ -809,17 +826,63 @@ fn sofi_resolutions_with_cores_verdicts() -> Result<(), String> {
         if let Some(r) = root_after {
             fields.push(("root_after", r.to_vec()));
         }
-        if held != &bytes {
+        if held != bytes {
             fields.push(("held_exercise", held.clone()));
         }
         for (field, value) in fields {
-            put(&mut b.out, &format!("{name}_{field}"), &value);
+            put(&mut self.out, &format!("{name}_{field}"), &value);
         }
         for (i, obj) in s.objects.iter().enumerate() {
-            put(&mut b.out, &format!("{name}_obj{i}"), obj);
+            put(&mut self.out, &format!("{name}_obj{i}"), obj);
         }
-        b.summary.push(format!("{name}: {verdict}; exercise {} bytes, held {} bytes, claim {} bytes", bytes.len(), held.len(), claim.len()));
+        self.summary.push(format!("{name}: {verdict}; exercise {} bytes, held {} bytes, claim {} bytes", bytes.len(), held.len(), claim.len()));
+        Ok(())
     }
+}
+
+#[test]
+fn sofi_resolutions_with_cores_verdicts() -> Result<(), String> {
+    let t = trader(0xA1)?;
+    let s = swap(&t, &t, 1_000, Extra::None)?;
+    let records = s.records(&s.fulfillment)?;
+    let exercise = s.exercise(records)?;
+    let bytes = exercise.encode();
+    let claim = s.claim()?;
+    // Another trader's swap through the same vault from the same root, at the same attempt: it names the same key.
+    let u = trader(0xB2)?;
+    let o = swap(&t, &u, 2_000, Extra::None)?;
+    if o.vault_id != s.vault_id || o.genesis_root != s.genesis_root {
+        return Err("the other swap is not through the same vault at the same root".into());
+    }
+    let other = o.exercise(o.records(&o.fulfillment)?)?.encode();
+    let mut b = Book { out: Vec::new(), names: Vec::new(), summary: Vec::new() };
+
+    // Whole positions, each with Core's verdict.
+    for (name, held, v, want) in [
+        ("s_swap", &bytes, Variant::Honest, "realized"),
+        ("s_void", &other, Variant::Honest, "void"),
+        ("s_invalid_setup", &bytes, Variant::OtherSetupClaim, "invalid"),
+        ("s_invalid_parent", &bytes, Variant::OtherParentClaim, "invalid"),
+    ] {
+        b.position_row(name, &s, &bytes, held, &claim, v, want)?;
+    }
+    // The swap with its closure carrying the trader's setup, and with it carrying another position's conditional
+    // claim (the other trader's, at its own K_root): each recognized, each realized.
+    let with_setup = swap(&t, &t, 1_000, Extra::Setup)?;
+    let setup_x = with_setup.exercise(with_setup.records(&with_setup.fulfillment)?)?;
+    let setup_bytes = setup_x.encode();
+    b.position_row("s_closure_setup", &with_setup, &setup_bytes, &setup_bytes, &with_setup.claim()?, Variant::Honest, "realized")?;
+    let other_claim = o.claim()?;
+    let cond_ref = ValidationRef::ConditionalClaim {
+        genesis: G,
+        device_id: u.device,
+        position: o.fulfillment.position(),
+        fulfillment_id: derive::fulfillment_id(&o.fulfillment),
+    };
+    let with_claim = swap(&t, &t, 1_000, Extra::Claim(cond_ref, other_claim))?;
+    let claim_x = with_claim.exercise(with_claim.records(&with_claim.fulfillment)?)?;
+    let claim_bytes = claim_x.encode();
+    b.position_row("s_closure_claim", &with_claim, &claim_bytes, &claim_bytes, &with_claim.claim()?, Variant::Honest, "realized")?;
 
     // The exercise alone, each changed in one place.
     let base = parts_of(&exercise);
@@ -891,6 +954,19 @@ fn sofi_resolutions_with_cores_verdicts() -> Result<(), String> {
     let mid = p.6.len() / 2;
     p.6[mid] ^= 1;
     b.exercise_row("x_proof", "exercise", &rebuilt(p)?, Some("the records' proof does not verify (b3's verifier)"))?;
+
+    // The setup in the closure with its signature's last byte changed, and the conditional claim in the closure with
+    // its last byte changed (its F's signature then fails).
+    let mut p = parts_of(&setup_x);
+    let at = with_setup.preimage.settlement().closure().refs().iter().position(|r| matches!(r, ValidationRef::Setup { .. })).ok_or("the setup's reference")?;
+    let last = p.4[at].len() - 1;
+    p.4[at][last] ^= 1;
+    b.exercise_row("x_setup_sig", "exercise", &rebuilt(p)?, Some("the closure's setup does not verify"))?;
+    let mut p = parts_of(&claim_x);
+    let at = with_claim.preimage.settlement().closure().refs().iter().position(|r| matches!(r, ValidationRef::ConditionalClaim { .. })).ok_or("the claim's reference")?;
+    let last = p.4[at].len() - 1;
+    p.4[at][last] ^= 1;
+    b.exercise_row("x_claim_object", "exercise", &rebuilt(p)?, Some("the closure's conditional claim does not verify"))?;
 
     let mut out = Vec::new();
     put(&mut out, "rows", b.names.join(",").as_bytes());

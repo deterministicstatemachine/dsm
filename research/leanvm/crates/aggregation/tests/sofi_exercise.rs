@@ -18,8 +18,7 @@ use aggregation::sofi::Part;
 use isa::{Prover, Stats};
 use lean_vm_core::StableProver;
 use vault_step::econ::vector_fields;
-use vault_step::reference::{D32, h};
-use vault_step::sofi_claim_program as cp;
+use vault_step::reference::D32;
 use vault_step::sofi_exercise_program::{self as xp, Plan, arm};
 
 const VECTOR: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_resolution.bin");
@@ -44,23 +43,29 @@ fn steps_and_d15(key: &[u8; 64], signed: &D32, signature: &[u8]) -> (u32, u32) {
     (steps, d15)
 }
 
-/// F's key, m_F and signature in the exercise: F's body at byte 18, its key 96 bytes before its end, the signature
-/// after its algorithm and length.
-fn f_signature(e: &[u8]) -> ([u8; 64], D32, &[u8]) {
-    let lb = u32::from_be_bytes(e[14..18].try_into().unwrap()) as usize;
-    let body = &e[18..18 + lb];
-    let key: [u8; 64] = body[lb - 96..lb - 32].try_into().unwrap();
-    let at = 18 + lb + 6;
-    (key, h(cp::TAG_FULFILLMENT_SIGN, &[body]), &e[at..at + vault_step::spx::SIG_BYTES])
+/// The key, the signed digest and the signature's first byte of the signature segment `k` verifies (F's, or a
+/// setup's in the closure): the segment's steps replayed from the state it starts at to its signature step.
+fn signature_in(e: &[u8], plan: &Plan, k: usize) -> Option<([u8; 64], D32, usize)> {
+    let seg = &plan.segments[k];
+    let mut s = seg.from.clone();
+    for t in &seg.steps {
+        if s.at == arm::F_SIGNATURE {
+            return Some((s.key, s.m_f, s.p as usize));
+        }
+        let until = (t.arm == arm::SKIP).then_some(s.p + t.take);
+        s.step(e, None, until, None)?;
+    }
+    None
 }
 
 /// A proof's words, at the signature bound when its segment verifies F's signature.
 fn words(e: &[u8], plan: &Plan, k: usize, s: &Stats) -> (usize, bool) {
-    if !plan.segments[k].steps.iter().any(|t| t.arm == arm::F_SIGNATURE) {
+    let signs = plan.segments[k].steps.iter().filter(|t| t.arm == arm::F_SIGNATURE).count();
+    assert!(signs <= 1, "segment {k}: {signs} signatures");
+    let Some((key, m, at)) = signature_in(e, plan, k) else {
         return (s.total_committed, false);
-    }
-    let (key, m, sig) = f_signature(e);
-    let (steps, d15) = steps_and_d15(&key, &m, sig);
+    };
+    let (steps, d15) = steps_and_d15(&key, &m, &e[at..at + vault_step::spx::SIG_BYTES]);
     let mut rows = s.table_heights;
     rows[6] += (STEP_BOUND - steps) as usize;
     rows[4] += d15 as usize;
@@ -118,7 +123,8 @@ fn every_exercise_the_reader_accepts_is_proven_and_every_one_it_refuses_is_not()
                 );
             }
         }
-        assert_eq!(sigs, 1, "{name}: F's signature in a segment of its own");
+        let setups = xp::closure_objects(e).map_or(0, |o| o.iter().filter(|b| xp::setup_object(b).is_some()).count());
+        assert_eq!(sigs, 1 + setups, "{name}: F's signature, and each setup's in the closure, in a segment of its own");
         let run = p.run().0.economic.expect("a run's statement");
         assert_eq!(run.kind, aggregation::EconomicKind::SofiExerciseSegment);
         assert_eq!((run.device[0], run.device[16]), (1, 1), "{name}: the run is the whole exercise");

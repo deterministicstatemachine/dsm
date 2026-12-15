@@ -178,6 +178,9 @@ fn every_exercise_the_reader_accepts_is_read_in_segments() {
         );
         for (k, c) in costs.iter().enumerate() {
             eprintln!("EX {:18}   segment {k}: p {}..{} steps {} cost {c:?}", r.name, plan.segments[k].from.p, plan.segments[k].to.p, plan.segments[k].steps.len());
+            if std::env::var_os("EX_STEPS").is_some() {
+                eprintln!("EX {:18}     steps {:?}", r.name, plan.segments[k].steps.iter().map(|t| (t.arm, t.take)).collect::<Vec<_>>());
+            }
         }
     }
 }
@@ -228,6 +231,18 @@ fn every_exercise_the_reader_refuses_the_program_refuses() {
         let ran = run_plan(r.exercise, Some(&image), &plan, &image.fact());
         match ran {
             Err(e) => eprintln!("EX {:18} refused ({why}); the program refuses it: {e}", r.name),
+            Ok(_) if why == "a closure conditional claim F_claim refuses" => {
+                // The program states the claim's cell-entry id among the conditional claims; the carry names F_claim's
+                // reading of that claim, and F_claim refuses these bytes, so no fact names it.
+                let objects = ex::closure_objects(r.exercise).expect("the exercise's closure objects");
+                let refused: Vec<D32> = objects
+                    .iter()
+                    .filter(|o| cp::resolve(o).is_err())
+                    .map(|o| vault_step::reference::h(vault_step::econ::TAG_CELL_ENTRY, &[o]))
+                    .collect();
+                assert!(!refused.is_empty(), "{}: a closure claim F_claim refuses", r.name);
+                eprintln!("EX {:18} refused ({why}); the program states the claim's id, which no F_claim fact names", r.name);
+            }
             Ok(_) => {
                 assert_ne!(image.exercise_id, real, "{}: the program states this exercise, which the reader refuses ({why})", r.name);
                 eprintln!("EX {:18} refused ({why}); the program states only another exercise's id", r.name);

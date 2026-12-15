@@ -212,12 +212,17 @@ fn the_economic_program_is_pinned() {
 /// witnesses' ids F's set and each closure object (a content address's, a single-root claim's) its reference's, by
 /// fingerprints, P's parent reference stated. The compile settles at 2^19 (264,817 instructions). Was
 /// 002a5811538a4a2f96b17bef336a5b41157a631ec0a63a0a8de6d03edc521a52.
+///
+/// Re-pinned for the remaining closure objects: a setup's (its rho over its body, its signature verified in its own
+/// segment) and a conditional claim's (its cell-entry id and the reference's fields stated, the carry naming the
+/// claim's own reading). 265,943 instructions at 2^19. Was
+/// 3b9dca976aca37438dd32a1ccbd008c2d7bf2273290110b4a34b03757485aea3.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "3b9dca976aca37438dd32a1ccbd008c2d7bf2273290110b4a34b03757485aea3";
+const THIRD_PROGRAM_IV: &str = "247beea662368e29de52ff4037469b6f00a3a78a9cbbe7f0c3abbd3f2f3298c7";
 
 const SECOND_PROGRAM_IV: &str = "4b78e77f03b8a77b07a11acc6696c357222e273dbc731cb3ea12911d6818e3c7";
 

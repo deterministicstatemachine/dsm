@@ -124,7 +124,10 @@ EX_OK = 90
 EX_OCL = 91
 EX_CT = 92
 EX_SFB = 94
-EX_STW = 113
+# A setup closure object's rho; the conditional claims' value stream (claim id, G, DevID, position, fulfillment id).
+EX_RHO = 113
+EX_CQ = 115
+EX_STW = 116
 # What the next step reads (g^code).
 XT_HEAD = 0
 XT_SKIP = 1
@@ -152,8 +155,10 @@ XT_VN = 22
 XT_VC = 23
 XT_VE = 24
 XT_CLOE = 25
-XT_DONE = 26
-EX_NARMS = 26
+XT_STAIL = 26
+XT_SEND = 27
+XT_DONE = 28
+EX_NARMS = 28
 # Core's bounds: MAX_EXERCISE_RECORD_BYTES, MAX_EXERCISE_PROOF_BYTES, MAX_CLOSURE_REFS; claims::VAULT_SLOTS.
 EX_RECMAX = 131072
 EX_PROOFMAX = 524288
@@ -189,8 +194,11 @@ XK_CL0 = 728
 XK_CI0 = 776
 XK_CA0 = 968
 XK_FOLD = 1160
-EX_KB = 1168
-EX_NSTR = 19
+# A setup's rho and m_setup streams after their tags.
+XK_SR0 = 1168
+XK_SS0 = 1216
+EX_KB = 1264
+EX_NSTR = 20
 EX_DW = 2 + EX_STW + EX_NSTR * SS_SW
 EX_STATE0 = EX_STATE0_PLACEHOLDER
 EX_STATE1 = EX_STATE1_PLACEHOLDER
@@ -215,6 +223,8 @@ EX_CA0 = EX_CA0_PLACEHOLDER
 EX_CA1 = EX_CA1_PLACEHOLDER
 EX_CA2 = EX_CA2_PLACEHOLDER
 EX_CA3 = EX_CA3_PLACEHOLDER
+EX_SR0 = EX_SR0_PLACEHOLDER
+EX_SS0 = EX_SS0_PLACEHOLDER
 # The fact's key: H(DSM/economic-proof/sofi-exercise/v1 || 0).
 EX_KFACT0 = EX_KFACT0_PLACEHOLDER
 EX_KFACT1 = EX_KFACT1_PLACEHOLDER
@@ -374,6 +384,7 @@ def ex_ftail(src, kb, s, t):
     assert w2[4] == GEN ** 194
     assert w2[5] == GEN ** 192
     ex_ctl(t, x * GEN ** 6, GEN ** XT_FSIG, s[GEN ** EX_RUN])
+    t[GEN ** EX_THEN] = GEN ** XT_PHEAD
     t[GEN ** EX_FF] = 1
     t[GEN ** EX_FD] = fd
     t[GEN ** EX_MF] = 1
@@ -384,14 +395,15 @@ def ex_ftail(src, kb, s, t):
     t[GEN ** (EX_MFD + 1)] = mf[1]
     t[GEN ** EX_FID] = fid[0]
     t[GEN ** (EX_FID + 1)] = fid[1]
-    ex_keep(s, t, EX_FF, EX_MD + 1, EX_KEY, EX_FID + 2, 0, 0, 0, 0, 0, 0, 0, 0)
+    ex_keep(s, t, EX_FF, EX_MD + 1, EX_KEY, EX_FID + 2, EX_THEN, EX_THEN + 1, 0, 0, 0, 0, 0, 0)
     return 1
 
 
 def ex_fsig(src, kb, s, t):
-    # F's signature in the exercise's envelope, by F's key over m_F, verified where its bytes are: the exercise's id
-    # takes the bytes before it from the exercise's cells and its bytes from the cells the check wrote. F's envelope
-    # ends with it, where its length said.
+    # A signature by the key in the state over the digest in the state, verified where its bytes are: F's in the
+    # exercise's envelope (over m_F), or a setup's in the closure (over m_setup). The exercise's id takes the bytes
+    # before it from the exercise's cells and its bytes from the cells the check wrote. The envelope ends with it,
+    # where its length said; then the arm the state names (P's head after F's, the setup's end after a setup's).
     p = s[1]
     assert s[GEN ** EX_AT] == GEN ** XT_FSIG
     i1 = ss_flush(s[GEN ** EX_ID], src, s[GEN ** EX_IF], p)
@@ -400,7 +412,7 @@ def ex_fsig(src, kb, s, t):
     i2 = ss_run(i1, so / GEN ** 4, GEN ** 64, GEN ** SC_SIG)
     p2 = p * GEN ** SC_SIG
     assert p2 == s[GEN ** EX_FE]
-    ex_ctl(t, p2, GEN ** XT_PHEAD, s[GEN ** EX_RUN])
+    ex_ctl(t, p2, s[GEN ** EX_THEN], s[GEN ** EX_RUN])
     t[GEN ** EX_IF] = p2
     t[GEN ** EX_ID] = i2
     ex_keep(s, t, EX_IF, EX_ID + 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
@@ -1015,6 +1027,8 @@ def ex_cloe(src, kb, s, t):
     # Its element (its position tag, its kind, the address) is a factor of the objects' fingerprint, which the
     # references' must equal: object j is the object reference j names.
     ib = HeapBuf(4)
+    qb = HeapBuf(7)
+    cb = HeapBuf(11)
     p = s[1]
     run = s[GEN ** EX_RUN]
     assert s[GEN ** EX_AT] == GEN ** XT_CLOE
@@ -1024,6 +1038,7 @@ def ex_cloe(src, kb, s, t):
     oc = s[GEN ** EX_OCL]
     al = s[GEN ** EX_AL]
     fo = StackBuf(1)
+    cq = StackBuf(1)
     if ok == 1:
         ib[1] = 0
         ib[GEN] = d[0]
@@ -1032,8 +1047,23 @@ def ex_cloe(src, kb, s, t):
         a0 = ss_run(kb * GEN ** XK_CA0 * oc ** 48, ib, GEN ** 16, GEN ** 32)
         a = ss_final(a0)
         fo[0] = ex_phi9(al, run, ok, oc, a[0], a[1], 0, 0, 0, 0)
-    else:
+        cq[0] = s[GEN ** EX_CQ]
+    elif ok == GEN:
         fo[0] = ex_phi9(al, run, ok, d[0], d[1], 0, 0, 0, 0, 0)
+        cq[0] = s[GEN ** EX_CQ]
+    else:
+        # A conditional claim: its cell-entry id, and the fields its reference names (G, DevID, position, fulfillment
+        # id, the prover's, the fingerprint checks them), an item of the conditional claims' stream. The claim's own
+        # reading (F_claim, mark 16), which verifies its signature, states the same id and fields: the carry names it.
+        hint_witness(qb[0:7], "ex_cq")
+        fo[0] = ex_phi9(al, run, ok, qb[1], qb[GEN], qb[GEN ** 2], qb[GEN ** 3], qb[GEN ** 4], qb[GEN ** 5], qb[GEN ** 6])
+        cb[1] = 0
+        cb[GEN] = d[0]
+        cb[GEN ** 2] = d[1]
+        for i in unroll(0, 7):
+            cb[GEN ** (3 + i)] = qb[GEN ** i]
+        cb[GEN ** 10] = 0
+        cq[0] = ss_run(s[GEN ** EX_CQ], cb, GEN ** 16, GEN ** 144)
     r2 = run / GEN
     if r2 == 1:
         ex_ctl(t, p, GEN ** XT_RHEAD, 1)
@@ -1042,7 +1072,8 @@ def ex_cloe(src, kb, s, t):
     t[GEN ** EX_OF] = 1
     t[GEN ** EX_OD] = od
     t[GEN ** EX_FPO] = s[GEN ** EX_FPO] * (s[GEN ** EX_Z] + fo[0])
-    ex_keep(s, t, EX_OF, EX_OD + 1, EX_FPO, EX_FPO + 1, 0, 0, 0, 0, 0, 0, 0, 0)
+    t[GEN ** EX_CQ] = cq[0]
+    ex_keep(s, t, EX_OF, EX_OD + 1, EX_FPO, EX_FPO + 1, EX_CQ, EX_CQ + 1, 0, 0, 0, 0, 0, 0)
     return 1
 
 
@@ -1116,31 +1147,117 @@ def ex_chead(src, kb, s, t):
 
 
 def ex_clo(src, kb, s, t):
-    # One closure object's length; the object is skipped.
+    # One closure object's length and kind, its reference's (the prover's, the objects' fingerprint checks it): a
+    # content address (0, with its class, one of the four with an addressing rule), a single-root claim (1), a
+    # conditional claim (2: its cell-entry id, the id the claim's own reading states) or a setup (3: a signed SoFi
+    # object of a setup body, its rho and m_setup taken over its body, its signature verified after it).
     p = s[1]
     run = s[GEN ** EX_RUN]
     assert s[GEN ** EX_AT] == GEN ** XT_CLO
     w = ex_at(src, p)
     ln = sc_count(w, 0, SC_PART)
     np = p * GEN ** 4
-    # The object's kind, its reference's (a content address, 0, or a single-root claim, 1; a conditional claim or a
-    # setup is not read by this build), and for a content address its class (one of the four with an addressing rule).
     ok = hint_witness("ex_ok")
-    assert log(ok) < 2
+    assert log(ok) < 4
     oc = hint_witness("ex_oc")
     assert log(oc) < 4
-    sd = StackBuf(1)
-    if ok == 1:
-        sd[0] = kb * GEN ** XK_CI0 * oc ** 48
+    if ok == GEN ** 3:
+        # 0x005c, schema 1; a setup body (0x0036) of 242 bytes; the envelope ends with SPX256f's signature.
+        wo = ex_at(src, np)
+        assert wo[0] == 1
+        assert wo[1] == GEN ** 92
+        assert wo[2] == 1
+        assert wo[3] == GEN
+        assert wo[4] == 1
+        assert wo[5] == GEN ** 54
+        bl = sc_u32(wo, 6)
+        assert bl == GEN ** 242
+        assert ln == GEN ** (10 + 242 + 6 + SC_SIG)
+        b0 = np * GEN ** 10
+        ex_skip_to(t, b0, b0 * GEN ** 172, GEN ** XT_STAIL)
+        t[GEN ** EX_OF] = b0
+        t[GEN ** EX_OD] = kb * GEN ** XK_SR0
+        t[GEN ** EX_MF] = b0
+        t[GEN ** EX_MD] = kb * GEN ** XK_SS0
+        t[GEN ** EX_FE] = np * ln
     else:
-        sd[0] = kb * GEN ** XK_CL0
-    ex_skip_to(t, np, np * ln, GEN ** XT_CLOE)
+        sd = StackBuf(1)
+        if ok == 1:
+            sd[0] = kb * GEN ** XK_CI0 * oc ** 48
+        elif ok == GEN:
+            sd[0] = kb * GEN ** XK_CL0
+        else:
+            sd[0] = kb * GEN ** XK_ID0
+        ex_skip_to(t, np, np * ln, GEN ** XT_CLOE)
+        t[GEN ** EX_OF] = np
+        t[GEN ** EX_OD] = sd[0]
+        t[GEN ** EX_MF] = s[GEN ** EX_MF]
+        t[GEN ** EX_MD] = s[GEN ** EX_MD]
+        t[GEN ** EX_FE] = s[GEN ** EX_FE]
     t[GEN ** EX_RUN] = run
-    t[GEN ** EX_OF] = np
-    t[GEN ** EX_OD] = sd[0]
     t[GEN ** EX_OK] = ok
     t[GEN ** EX_OCL] = oc
-    ex_keep(s, t, EX_END, EX_THEN + 1, EX_OF, EX_OD + 1, EX_OK, EX_OCL + 1, 0, 0, 0, 0, 0, 0)
+    ex_keep(s, t, EX_END, EX_THEN + 1, EX_OF, EX_OD + 1, EX_OK, EX_OCL + 1, EX_MF, EX_MD + 1, EX_FE, EX_FE + 1, 0, 0)
+    return 1
+
+
+def ex_stail(src, kb, s, t):
+    # A setup body's tail: SPX256f's algorithm, a key of 64 bytes; the body ends with it, and rho and m_setup with it.
+    # Then the envelope's algorithm and its signature's length, and the signature (the signature arm, then the end).
+    p = s[1]
+    assert s[GEN ** EX_AT] == GEN ** XT_STAIL
+    w = ex_at(src, p)
+    assert w[0] == 1
+    assert w[1] == GEN ** 2
+    assert w[2] == 1
+    assert w[3] == 1
+    assert w[4] == 1
+    assert w[5] == GEN ** 64
+    key = as_take(src, p * GEN ** 6, GEN ** 4)
+    x = p * GEN ** 70
+    od = ss_flush(s[GEN ** EX_OD], src, s[GEN ** EX_OF], x)
+    rho = ss_final(od)
+    md = ss_flush(s[GEN ** EX_MD], src, s[GEN ** EX_MF], x)
+    ms = ss_final(md)
+    w2 = ex_at(src, x)
+    assert w2[0] == 1
+    assert w2[1] == GEN ** 2
+    assert w2[2] == 1
+    assert w2[3] == 1
+    assert w2[4] == GEN ** 194
+    assert w2[5] == GEN ** 192
+    assert x * GEN ** (6 + SC_SIG) == s[GEN ** EX_FE]
+    ex_ctl(t, x * GEN ** 6, GEN ** XT_FSIG, s[GEN ** EX_RUN])
+    t[GEN ** EX_THEN] = GEN ** XT_SEND
+    t[GEN ** EX_OF] = 1
+    t[GEN ** EX_OD] = od
+    t[GEN ** EX_MF] = 1
+    t[GEN ** EX_MD] = md
+    for i in unroll(0, 4):
+        t[GEN ** (EX_KEY + i)] = key[GEN ** i]
+    t[GEN ** EX_MFD] = ms[0]
+    t[GEN ** (EX_MFD + 1)] = ms[1]
+    t[GEN ** EX_RHO] = rho[0]
+    t[GEN ** (EX_RHO + 1)] = rho[1]
+    ex_keep(s, t, EX_THEN, EX_THEN + 1, EX_MF, EX_MD + 1, EX_OF, EX_OD + 1, EX_KEY, EX_MFD + 2, EX_RHO, EX_RHO + 2, 0, 0)
+    return 1
+
+
+def ex_send(src, kb, s, t):
+    # A setup object ends with its signature: its element (its position tag, kind 3, rho) a factor of the objects'
+    # fingerprint, which the references' must equal.
+    p = s[1]
+    run = s[GEN ** EX_RUN]
+    assert s[GEN ** EX_AT] == GEN ** XT_SEND
+    assert p == s[GEN ** EX_FE]
+    fo = ex_phi9(s[GEN ** EX_AL], run, GEN ** 3, s[GEN ** EX_RHO], s[GEN ** (EX_RHO + 1)], 0, 0, 0, 0, 0)
+    r2 = run / GEN
+    if r2 == 1:
+        ex_ctl(t, p, GEN ** XT_RHEAD, 1)
+    else:
+        ex_ctl(t, p, GEN ** XT_CLO, r2)
+    t[GEN ** EX_FPO] = s[GEN ** EX_FPO] * (s[GEN ** EX_Z] + fo)
+    ex_keep(s, t, EX_FPO, EX_FPO + 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
     return 1
 
 
@@ -1327,7 +1444,7 @@ def ex_steps(src, kb, sts, n):
         t = s * GEN ** 128
         op = hint_witness("ex_op")
         assert log(op) < EX_NARMS
-        done = match(log(op), range(0, 1), lambda k: ex_head(src, kb, s, t), range(1, 2), lambda k: ex_skip(src, kb, s, t), range(2, 3), lambda k: ex_ftail(src, kb, s, t), range(3, 4), lambda k: ex_fsig(src, kb, s, t), range(4, 5), lambda k: ex_phead(src, kb, s, t), range(5, 6), lambda k: ex_pend(src, kb, s, t), range(6, 7), lambda k: ex_whead(src, kb, s, t), range(7, 8), lambda k: ex_wit(src, kb, s, t), range(8, 9), lambda k: ex_chead(src, kb, s, t), range(9, 10), lambda k: ex_clo(src, kb, s, t), range(10, 11), lambda k: ex_rhead(src, kb, s, t), range(11, 12), lambda k: ex_rec(src, kb, s, t), range(12, 13), lambda k: ex_rece(src, kb, s, t), range(13, 14), lambda k: ex_proofh(src, kb, s, t), range(14, 15), lambda k: ex_chain(src, kb, s, t), range(15, 16), lambda k: ex_ptail(src, kb, s, t), range(16, 17), lambda k: ex_fset(src, kb, s, t), range(17, 18), lambda k: ex_pe(src, kb, s, t), range(18, 19), lambda k: ex_hop(src, kb, s, t), range(19, 20), lambda k: ex_swt(src, kb, s, t), range(20, 21), lambda k: ex_cidx(src, kb, s, t), range(21, 22), lambda k: ex_tc(src, kb, s, t), range(22, 23), lambda k: ex_vn(src, kb, s, t), range(23, 24), lambda k: ex_vc(src, kb, s, t), range(24, 25), lambda k: ex_ve(src, kb, s, t), range(25, 26), lambda k: ex_cloe(src, kb, s, t))
+        done = match(log(op), range(0, 1), lambda k: ex_head(src, kb, s, t), range(1, 2), lambda k: ex_skip(src, kb, s, t), range(2, 3), lambda k: ex_ftail(src, kb, s, t), range(3, 4), lambda k: ex_fsig(src, kb, s, t), range(4, 5), lambda k: ex_phead(src, kb, s, t), range(5, 6), lambda k: ex_pend(src, kb, s, t), range(6, 7), lambda k: ex_whead(src, kb, s, t), range(7, 8), lambda k: ex_wit(src, kb, s, t), range(8, 9), lambda k: ex_chead(src, kb, s, t), range(9, 10), lambda k: ex_clo(src, kb, s, t), range(10, 11), lambda k: ex_rhead(src, kb, s, t), range(11, 12), lambda k: ex_rec(src, kb, s, t), range(12, 13), lambda k: ex_rece(src, kb, s, t), range(13, 14), lambda k: ex_proofh(src, kb, s, t), range(14, 15), lambda k: ex_chain(src, kb, s, t), range(15, 16), lambda k: ex_ptail(src, kb, s, t), range(16, 17), lambda k: ex_fset(src, kb, s, t), range(17, 18), lambda k: ex_pe(src, kb, s, t), range(18, 19), lambda k: ex_hop(src, kb, s, t), range(19, 20), lambda k: ex_swt(src, kb, s, t), range(20, 21), lambda k: ex_cidx(src, kb, s, t), range(21, 22), lambda k: ex_tc(src, kb, s, t), range(22, 23), lambda k: ex_vn(src, kb, s, t), range(23, 24), lambda k: ex_vc(src, kb, s, t), range(24, 25), lambda k: ex_ve(src, kb, s, t), range(25, 26), lambda k: ex_cloe(src, kb, s, t), range(26, 27), lambda k: ex_stail(src, kb, s, t), range(27, 28), lambda k: ex_send(src, kb, s, t))
     return 1
 
 
@@ -1358,6 +1475,8 @@ def ex_consts():
         kb[GEN ** (XK_CA0 + 48 + i)] = EX_CA1[i]
         kb[GEN ** (XK_CA0 + 96 + i)] = EX_CA2[i]
         kb[GEN ** (XK_CA0 + 144 + i)] = EX_CA3[i]
+        kb[GEN ** (XK_SR0 + i)] = EX_SR0[i]
+        kb[GEN ** (XK_SS0 + i)] = EX_SS0[i]
     for i in unroll(0, 8):
         kb[GEN ** (XK_Z + i)] = 0
     kb[GEN ** XK_FOLD] = sf_consts()
@@ -1371,7 +1490,7 @@ def ex_digest(kb, s):
     b[GEN] = EX_STATE0
     b[GEN ** 2] = EX_STATE1
     for i in unroll(0, EX_STW):
-        if const(((i + 256 - 6) // 256) * (1 - (i + 255 - 6) // 256) + ((i + 256 - 8) // 256) * (1 - (i + 255 - 8) // 256) + ((i + 256 - 10) // 256) * (1 - (i + 255 - 10) // 256) + ((i + 256 - 12) // 256) * (1 - (i + 255 - 12) // 256) + ((i + 256 - 14) // 256) * (1 - (i + 255 - 14) // 256) + ((i + 256 - 15) // 256) * (1 - (i + 255 - 15) // 256) + ((i + 256 - 16) // 256) * (1 - (i + 255 - 16) // 256) + ((i + 256 - 17) // 256) * (1 - (i + 255 - 17) // 256) + ((i + 256 - 18) // 256) * (1 - (i + 255 - 18) // 256) + ((i + 256 - 19) // 256) * (1 - (i + 255 - 19) // 256) + ((i + 256 - 20) // 256) * (1 - (i + 255 - 20) // 256) + ((i + 256 - 47) // 256) * (1 - (i + 255 - 47) // 256) + ((i + 256 - 49) // 256) * (1 - (i + 255 - 49) // 256) + ((i + 256 - 51) // 256) * (1 - (i + 255 - 51) // 256) + ((i + 256 - 53) // 256) * (1 - (i + 255 - 53) // 256) + ((i + 256 - 54) // 256) * (1 - (i + 255 - 54) // 256) + ((i + 256 - 55) // 256) * (1 - (i + 255 - 55) // 256) + ((i + 256 - 56) // 256) * (1 - (i + 255 - 56) // 256) + ((i + 256 - 98) // 256) * (1 - (i + 255 - 98) // 256) == 1):
+        if const(((i + 256 - 6) // 256) * (1 - (i + 255 - 6) // 256) + ((i + 256 - 8) // 256) * (1 - (i + 255 - 8) // 256) + ((i + 256 - 10) // 256) * (1 - (i + 255 - 10) // 256) + ((i + 256 - 12) // 256) * (1 - (i + 255 - 12) // 256) + ((i + 256 - 14) // 256) * (1 - (i + 255 - 14) // 256) + ((i + 256 - 15) // 256) * (1 - (i + 255 - 15) // 256) + ((i + 256 - 16) // 256) * (1 - (i + 255 - 16) // 256) + ((i + 256 - 17) // 256) * (1 - (i + 255 - 17) // 256) + ((i + 256 - 18) // 256) * (1 - (i + 255 - 18) // 256) + ((i + 256 - 19) // 256) * (1 - (i + 255 - 19) // 256) + ((i + 256 - 20) // 256) * (1 - (i + 255 - 20) // 256) + ((i + 256 - 47) // 256) * (1 - (i + 255 - 47) // 256) + ((i + 256 - 49) // 256) * (1 - (i + 255 - 49) // 256) + ((i + 256 - 51) // 256) * (1 - (i + 255 - 51) // 256) + ((i + 256 - 53) // 256) * (1 - (i + 255 - 53) // 256) + ((i + 256 - 54) // 256) * (1 - (i + 255 - 54) // 256) + ((i + 256 - 55) // 256) * (1 - (i + 255 - 55) // 256) + ((i + 256 - 56) // 256) * (1 - (i + 255 - 56) // 256) + ((i + 256 - 98) // 256) * (1 - (i + 255 - 98) // 256) + ((i + 256 - 115) // 256) * (1 - (i + 255 - 115) // 256) == 1):
             b[GEN ** (3 + i)] = 0
         else:
             b[GEN ** (3 + i)] = s[GEN ** i]
@@ -1384,8 +1503,10 @@ def ex_digest(kb, s):
             sk = s[GEN ** (EX_SFB + SF_CD)]
         elif const(k // 16 == 0):
             sk = s[GEN ** (EX_LW + k - 10)]
-        else:
+        elif const(k // 19 == 0):
             sk = s[GEN ** (EX_GM + k - 16)]
+        else:
+            sk = s[GEN ** EX_CQ]
         bk = b * GEN ** (3 + EX_STW + k * SS_SW)
         for xi in mul_range(1, GEN ** SS_SW):
             bk[xi] = sk[xi]
@@ -1422,7 +1543,7 @@ def ex_segment():
     raw = HeapBuf(EX_STW)
     sw = HeapBuf(EX_NSTR * SS_SW)
     fs = HeapBuf(EX_STW)
-    fb = HeapBuf(38)
+    fb = HeapBuf(40)
     io = StackBuf(2)
     oo = StackBuf(2)
     kb = ex_consts()
@@ -1470,6 +1591,8 @@ def ex_segment():
                 sts[GEN ** i] = kf * GEN ** FK_CORE0
             elif const(((i + 256 - EX_LW) // 256) * (1 - (i + 256 - EX_CH - 1) // 256) + ((i + 256 - EX_LC) // 256) * (1 - (i + 256 - EX_SC - 1) // 256) == 1):
                 sts[GEN ** i] = kb * GEN ** XK_E0
+            elif const(i == EX_CQ):
+                sts[GEN ** i] = kb * GEN ** XK_E0
             elif const(((i + 256 - 5) // 256) * (1 - (i + 255 - 5) // 256) + ((i + 256 - 7) // 256) * (1 - (i + 255 - 7) // 256) + ((i + 256 - 9) // 256) * (1 - (i + 255 - 9) // 256) + ((i + 256 - 11) // 256) * (1 - (i + 255 - 11) // 256) + ((i + 256 - 13) // 256) * (1 - (i + 255 - 13) // 256) + ((i + 256 - 46) // 256) * (1 - (i + 255 - 46) // 256) + ((i + 256 - 48) // 256) * (1 - (i + 255 - 48) // 256) + ((i + 256 - 50) // 256) * (1 - (i + 255 - 50) // 256) + ((i + 256 - 52) // 256) * (1 - (i + 255 - 52) // 256) + ((i + 256 - 97) // 256) * (1 - (i + 255 - 97) // 256) == 1):
                 sts[GEN ** i] = 1
             elif const(((i + 256 - EX_FPH) // 256) * (1 - (i + 256 - EX_FPO - 1) // 256) == 1):
@@ -1496,6 +1619,8 @@ def ex_segment():
                 sts[GEN ** i] = sw * GEN ** ((10 + i - EX_LW) * SS_SW)
             elif const(((i + 256 - EX_GM) // 256) * (1 - (i + 256 - EX_SC - 1) // 256) == 1):
                 sts[GEN ** i] = sw * GEN ** ((16 + i - EX_GM) * SS_SW)
+            elif const(i == EX_CQ):
+                sts[GEN ** i] = sw * GEN ** (19 * SS_SW)
             else:
                 sts[GEN ** i] = raw[GEN ** i]
         d0, d1 = ex_digest(kb, sts)
@@ -1552,8 +1677,11 @@ def ex_segment():
             fb[GEN ** (26 + i)] = sb[GEN ** (SF_G + i)]
         fb[GEN ** 33] = sb[GEN ** SF_RR]
         fb[GEN ** 34] = sb[GEN ** (SF_RR + 1)]
-        fb[GEN ** 37] = 0
-        e0, e1 = ss_hash(kb, fb, GEN ** (16 * 36))
+        cqd = ss_final(f[GEN ** EX_CQ])
+        fb[GEN ** 37] = cqd[0]
+        fb[GEN ** 38] = cqd[1]
+        fb[GEN ** 39] = 0
+        e0, e1 = ss_hash(kb, fb, GEN ** (16 * 38))
         oo[0] = e0
         oo[1] = e1
     else:

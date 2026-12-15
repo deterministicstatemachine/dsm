@@ -31,7 +31,7 @@ pub const TAG_FACT: &[u8] = b"DSM/economic-proof/sofi-exercise/v1";
 /// The exercise's first byte in M (the cell-entry tag and its zero byte first).
 pub const M_OFF: u64 = TAG_CELL_ENTRY.len() as u64 + 1;
 /// The state's cells (`guests/sofi_exercise.py`, EX_STW).
-pub const STATE_CELLS: usize = 113;
+pub const STATE_CELLS: usize = 116;
 /// P(E)'s digests' tags (Core's `derive`): b, X_route, c_V, Gamma's, E's two forms; a witness's id; a single-root
 /// claim's envelope digest; the storage object's (a content address's outer hash).
 pub const TAG_SETTLEMENT_CORE: &[u8] = b"DSM/sofi/settlement-core/v3";
@@ -43,6 +43,13 @@ pub const TAG_ATOMIC_EXT_V5: &[u8] = b"DSM/sofi/atomic-ext/multivault/v5";
 pub const TAG_DLV_POLICY_FULFILLMENT: &[u8] = b"DSM/sofi/dlv-policy-fulfillment/v1";
 pub const TAG_ROOT_CLAIM_ENVELOPE: &[u8] = b"DSM/economic-root-claim-envelope/v1";
 pub const TAG_STORAGE_OBJECT: &[u8] = b"DSM/storage-object";
+/// A setup's reference and its signing digest over its body (`derive::setup_ref`, `derive::setup_signing_digest`).
+pub const TAG_SETUP_REF: &[u8] = b"DSM/sofi/setup-ref/v1";
+pub const TAG_SETUP_SIGN: &[u8] = b"DSM/sofi/setup-sign/v1";
+/// A setup closure object's bytes: the signed object's head (10), a setup body (242), the algorithm and the
+/// signature's length (6), the signature.
+const SETUP_BODY: u64 = 242;
+const SETUP_OBJECT: u64 = 10 + SETUP_BODY + 6 + SIG_BYTES as u64;
 
 const CONSTANTS: &str =
     "# ======================================================================== sofi exercise: constants";
@@ -112,6 +119,8 @@ pub fn placeholders() -> BTreeMap<String, String> {
         list(&format!("EX_CI{c}"), Hash::tagged(ns));
         list(&format!("EX_CA{c}"), tagged_with(TAG_STORAGE_OBJECT, ns));
     }
+    list("EX_SR0", Hash::tagged(TAG_SETUP_REF));
+    list("EX_SS0", Hash::tagged(TAG_SETUP_SIGN));
     out
 }
 
@@ -263,12 +272,18 @@ pub struct Resolved {
     pub realize_root: D32,
     /// The plain BLAKE3 of the encoding of P's parent reference, as the closure index carries it.
     pub parent_reference: D32,
+    /// The plain BLAKE3 of the conditional claims in the closure, each its cell-entry id's, G's, DevID's, position's
+    /// and fulfillment id's cells' bytes, in the closure's order: each a claim whose own reading (F_claim, mark 16,
+    /// which verifies its signature) the carry names with these fields.
+    pub conditional_claims: D32,
+    /// For the carry and the tests: those claims (cell-entry id, G, DevID, position, fulfillment id).
+    pub conditional_list: Vec<(D32, D32, D32, u64, D32)>,
     /// For the hints: P's legs (the setup refs).
     pub legs: Vec<claim::Leg>,
 }
 
 impl Resolved {
-    /// The fact's 36 cells, as `ex_segment` writes them after its zero cell.
+    /// The fact's 38 cells, as `ex_segment` writes them after its zero cell.
     pub fn fact_cells(&self) -> Vec<F128> {
         let [k0, k1] = cells(&h(TAG_FACT, &[]));
         let mut c = vec![k0, k1];
@@ -295,7 +310,8 @@ impl Resolved {
         c.extend(cells(&self.trader_pre_root));
         c.extend(cells(&self.realize_root));
         c.extend(cells(&self.parent_reference));
-        debug_assert_eq!(c.len(), 36);
+        c.extend(cells(&self.conditional_claims));
+        debug_assert_eq!(c.len(), 38);
         c
     }
 
@@ -757,6 +773,8 @@ pub fn resolve(exercise: &[u8]) -> Result<Resolved, Refused> {
         return Err("the witnesses' ids are not F's set");
     }
     // Closure objects.
+    let mut cq = blake3::Hasher::new();
+    let mut conditional_list = Vec::new();
     let m = c.u32()?;
     if m != pe.refs.len() as u64 {
         return Err("not one closure object a reference");
@@ -766,7 +784,22 @@ pub fn resolve(exercise: &[u8]) -> Result<Resolved, Refused> {
         let named = match r.kind {
             0 => content_address(CONTENT_CLASSES[r.class as usize].1, obj).as_slice() == &r.content[2..34],
             1 => h(TAG_ROOT_CLAIM_ENVELOPE, &[obj]).as_slice() == &r.content[..],
-            _ => return Err("a conditional claim's or a setup's closure object (not read by this build)"),
+            2 => {
+                // decode_registered_economic_claim's ConditionalSofi: F_claim's reading, with the reference's fields.
+                let c = claim::resolve(obj).map_err(|_| "a closure conditional claim F_claim refuses")?;
+                let (g, d, pos, fid) = conditional_fields(&r.content);
+                if c.genesis == g && c.device == d && c.position == pos && c.fulfillment_id == fid {
+                    let id = h(TAG_CELL_ENTRY, &[obj]);
+                    for x in conditional_cells(&id, &g, &d, pos, &fid) {
+                        cq.update(&cell_bytes(&x));
+                    }
+                    conditional_list.push((id, g, d, pos, fid));
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => setup_object(obj).is_some_and(|rho| rho.as_slice() == &r.content[..]),
         };
         if !named {
             return Err("a closure object is not its reference's");
@@ -880,8 +913,67 @@ pub fn resolve(exercise: &[u8]) -> Result<Resolved, Refused> {
         trader_pre_root: folded.pre_root,
         realize_root: folded.realize_root,
         parent_reference: *blake3::hash(&pref).as_bytes(),
+        conditional_claims: *cq.finalize().as_bytes(),
+        conditional_list,
         legs,
     })
+}
+
+/// The exercise's closure objects, as `SofiExercise::decode` reads them (for the tests and the carry's producer).
+pub fn closure_objects(exercise: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let mut c = Cursor { b: exercise, i: 4 };
+    for _ in 0..3 {
+        c.part(1, claim::MAX_PART_BYTES).ok()?;
+    }
+    let n = c.u32().ok()?;
+    for _ in 0..n {
+        c.part(1, claim::MAX_PART_BYTES).ok()?;
+    }
+    let m = c.u32().ok()?;
+    (0..m).map(|_| c.part(1, claim::MAX_PART_BYTES).ok().map(<[u8]>::to_vec)).collect()
+}
+
+/// A conditional reference's content: G, DevID, position, fulfillment id.
+fn conditional_fields(content: &[u8]) -> (D32, D32, u64, D32) {
+    (
+        content[..32].try_into().expect("32"),
+        content[32..64].try_into().expect("32"),
+        u64::from_be_bytes(content[64..72].try_into().expect("8")),
+        content[72..104].try_into().expect("32"),
+    )
+}
+
+/// A conditional claim's item of the conditional claims' stream: its id's, G's, DevID's, position's and fulfillment
+/// id's cells.
+fn conditional_cells(id: &D32, g: &D32, d: &D32, pos: u64, fid: &D32) -> Vec<F128> {
+    let mut c = cells(id).to_vec();
+    c.extend(cells(g));
+    c.extend(cells(d));
+    c.push(F128::new(pos, 0));
+    c.extend(cells(fid));
+    c
+}
+
+/// `recognize_setup`: a signed SoFi object (0x005c) of a setup body (0x0036, 242 bytes: the key SPX256f's), its
+/// signature SPX256f's over m_setup by the body's key; its rho.
+pub fn setup_object(obj: &[u8]) -> Option<D32> {
+    if obj.len() as u64 != SETUP_OBJECT || obj[..6] != [0x00, 0x5C, 0x00, 0x01, 0x00, 0x36] {
+        return None;
+    }
+    if u32::from_be_bytes(obj[6..10].try_into().ok()?) as u64 != SETUP_BODY {
+        return None;
+    }
+    let body = &obj[10..10 + SETUP_BODY as usize];
+    if body[..4] != [0x00, 0x36, 0x00, 0x01] || body[172..178] != [0x00, 0x02, 0x00, 0x00, 0x00, 0x40] {
+        return None;
+    }
+    let tail = &obj[10 + SETUP_BODY as usize..];
+    if tail[..6] != [0x00, 0x02, 0x00, 0x00, 0xC2, 0xC0] {
+        return None;
+    }
+    let key: [u8; PK_BYTES] = body[178..242].try_into().ok()?;
+    let m = h(TAG_SETUP_SIGN, &[body]);
+    crate::spx::verifies(&key, &m, &tail[6..]).then(|| h(TAG_SETUP_REF, &[body]))
 }
 
 /// The fingerprints' challenge and weight: F's identity's two cells (zero when the exercise has no F body to read).
@@ -937,7 +1029,9 @@ pub mod arm {
     pub const CORE: u8 = 23;
     pub const ENTRY: u8 = 24;
     pub const OBJECT_END: u8 = 25;
-    pub const DONE: u8 = 26;
+    pub const SETUP_TAIL: u8 = 26;
+    pub const SETUP_END: u8 = 27;
+    pub const DONE: u8 = 28;
 }
 
 /// The lazy streams, in the state's order.
@@ -960,6 +1054,7 @@ const CH: usize = 5;
 const GM: usize = 6;
 const LC: usize = 7;
 const SC: usize = 8;
+const CQ: usize = 9;
 /// The fingerprints, in the state's order.
 const FPH: usize = 0;
 const FPC: usize = 1;
@@ -1007,7 +1102,7 @@ pub struct Image {
     pub then: Option<u8>,
     pub streams: [Hash; 9],
     pub taking: [bool; 9],
-    pub values: [Hash; 9],
+    pub values: [Hash; 10],
     pub f_end: Option<u64>,
     pub body_end: Option<u64>,
     pub p_end: Option<u64>,
@@ -1044,6 +1139,7 @@ pub struct Image {
     pub ocl: Option<u64>,
     pub ct: D32,
     pub trader: Option<Trader>,
+    pub rho: D32,
     /// For the hints: where P begins, B's hops (where they begin and how many), the closure's references.
     pub p_at: u64,
     pub hops: Option<(u64, u64)>,
@@ -1114,7 +1210,7 @@ impl Image {
     /// record's a plain BLAKE3), not taking; the value streams plain BLAKE3s (Gamma's after its envelope); the
     /// fingerprints one; the challenge and weight `z`, `al`.
     pub fn start_with(z: F128, al: F128) -> Self {
-        let mut values: [Hash; 9] = Default::default();
+        let mut values: [Hash; 10] = Default::default();
         values[GM] = tagged_with(TAG_ROUTE_LEG_SET, &[0x00, 0x4A, 0x00, 0x01]);
         Image {
             p: 0,
@@ -1161,6 +1257,7 @@ impl Image {
             ocl: None,
             ct: [0; 32],
             trader: None,
+            rho: [0; 32],
             p_at: 0,
             hops: None,
             refs: Vec::new(),
@@ -1225,6 +1322,8 @@ impl Image {
         let mut tc = trader_cells(self.trader.as_ref());
         tc[4] = z;
         out.extend(tc);
+        out.extend(cells(&self.rho));
+        out.push(z);
         debug_assert_eq!(out.len(), STATE_CELLS);
         out
     }
@@ -1252,12 +1351,14 @@ impl Image {
             trader_pre_root: t.image.pre_root,
             realize_root: t.image.running,
             parent_reference: self.pref,
+            conditional_claims: self.values[CQ].finalize(),
+            conditional_list: vec![],
             legs: vec![],
         })
     }
 
-    /// The nineteen streams' cells (`ex_sw`): the exercise's head's five lazy streams, P(E)'s four, the trader fold's
-    /// c_T°, the exercise's six value streams, P(E)'s three.
+    /// The twenty streams' cells (`ex_sw`): the exercise's head's five lazy streams, P(E)'s four, the trader fold's
+    /// c_T°, the exercise's six value streams, P(E)'s three, the conditional claims'.
     pub fn stream_cells(&self) -> Vec<F128> {
         let fold_stream = self.trader.as_ref().map_or_else(|| Hash::tagged(fold::TAG_TRADER_CORE), |t| t.image.stream.clone());
         self.streams
@@ -1374,6 +1475,7 @@ impl Image {
                 self.taking[MF] = false;
                 self.take(e, x, x + 6);
                 self.p = x + 6;
+                self.then = Some(arm::P_HEAD);
                 self.at = arm::F_SIGNATURE;
             }
             arm::F_SIGNATURE => {
@@ -1383,7 +1485,7 @@ impl Image {
                 }
                 self.take(e, from, from + SIG_BYTES as u64);
                 self.p = from + SIG_BYTES as u64;
-                self.at = arm::P_HEAD;
+                self.at = self.then.unwrap_or(arm::P_HEAD);
             }
             arm::P_HEAD => {
                 let lp = u32_at(e, from);
@@ -1659,11 +1761,26 @@ impl Image {
                 let (kind, class) = self.refs.get(j).map_or((0, 0), |rf| (rf.kind, rf.class));
                 push("ex_ok", vec![gp(u64::from(kind))]);
                 push("ex_oc", vec![gp(u64::from(class))]);
-                self.streams[OBJ] = if kind == 0 { Hash::tagged(CONTENT_CLASSES[class as usize].1) } else { Hash::tagged(TAG_ROOT_CLAIM_ENVELOPE) };
-                self.taking[OBJ] = true;
                 self.ok = Some(u64::from(kind));
                 self.ocl = Some(u64::from(class));
-                self.skip_to(np, np + ln, arm::OBJECT_END);
+                if kind == 3 {
+                    let b0 = np + 10;
+                    self.take(e, np, b0);
+                    self.streams[OBJ] = Hash::tagged(TAG_SETUP_REF);
+                    self.streams[MF] = Hash::tagged(TAG_SETUP_SIGN);
+                    self.taking[OBJ] = true;
+                    self.taking[MF] = true;
+                    self.f_end = Some(np + ln);
+                    self.skip_to(b0, b0 + 172, arm::SETUP_TAIL);
+                } else {
+                    self.streams[OBJ] = match kind {
+                        0 => Hash::tagged(CONTENT_CLASSES[class as usize].1),
+                        1 => Hash::tagged(TAG_ROOT_CLAIM_ENVELOPE),
+                        _ => Hash::tagged(TAG_CELL_ENTRY),
+                    };
+                    self.taking[OBJ] = true;
+                    self.skip_to(np, np + ln, arm::OBJECT_END);
+                }
             }
             arm::OBJECT_END => {
                 self.taking[OBJ] = false;
@@ -1674,10 +1791,38 @@ impl Image {
                     let ns = CONTENT_CLASSES[class as usize].1;
                     c.push(gp(class));
                     c.extend(cells(&h(TAG_STORAGE_OBJECT, &[ns, &d])));
-                } else {
+                } else if kind == 1 {
                     c.extend(cells(&d));
+                } else {
+                    let j = self.closure.unwrap_or(0).saturating_sub(self.run) as usize;
+                    let (g, dv, pos, fid) = self.refs.get(j).map_or(([0; 32], [0; 32], 0, [0; 32]), |rf| conditional_fields(&rf.content));
+                    let q = conditional_cells(&d, &g, &dv, pos, &fid);
+                    push("ex_cq", q[2..].to_vec());
+                    c.extend_from_slice(&q[2..]);
+                    for x in &q {
+                        self.values[CQ].absorb(&cell_bytes(x));
+                    }
                 }
                 let el = horner(self.al, &c);
+                self.fingerprint(FPO, el);
+                self.run = self.run.saturating_sub(1);
+                self.at = if self.run == 0 { arm::RECORDS_HEAD } else { arm::CLOSURE };
+            }
+            arm::SETUP_TAIL => {
+                self.key = span(e, from + 6, PK_BYTES as u64).try_into().expect("64");
+                let x = from + 70;
+                self.take(e, from, x);
+                self.rho = self.streams[OBJ].finalize();
+                self.m_f = self.streams[MF].finalize();
+                self.taking[OBJ] = false;
+                self.taking[MF] = false;
+                self.take(e, x, x + 6);
+                self.p = x + 6;
+                self.then = Some(arm::SETUP_END);
+                self.at = arm::F_SIGNATURE;
+            }
+            arm::SETUP_END => {
+                let el = horner(self.al, &[gp(self.run), gp(3), cells(&self.rho)[0], cells(&self.rho)[1]]);
                 self.fingerprint(FPO, el);
                 self.run = self.run.saturating_sub(1);
                 self.at = if self.run == 0 { arm::RECORDS_HEAD } else { arm::CLOSURE };
@@ -1926,8 +2071,10 @@ fn streams_taking(s: &Image) -> u64 {
 }
 
 /// A trader fold entry's fixed work (its two folds of 256 levels, its key's order), every entry counted as a
-/// relationship's, the heaviest: two a segment, as the fold's own planner places relationship entries (`f_rels`).
-const TRADER_ENTRY: u64 = 110_000;
+/// relationship's, the heaviest, at the costliest placement of its bytes in the exercise's cells: one a segment beside
+/// little else (two cost 318,536 cycles and 700,822 memory cells inside the third program at one placement, past the
+/// 2^19 memory the gate allows).
+const TRADER_ENTRY: u64 = 130_000;
 
 /// A step's units: its bytes, once for each lazy stream taking them, the value streams' bytes, and its fixed work.
 pub fn units(before: &Image, after: &Image, step: &Step) -> u64 {
@@ -1956,7 +2103,9 @@ pub fn units(before: &Image, after: &Image, step: &Step) -> u64 {
         arm::CORE => 6_000,
         arm::ENTRY => 5_000 + if after.at != arm::ENTRY { 12_000 } else { 0 },
         arm::CLOSURE => 3_000,
-        arm::OBJECT_END => 5_000,
+        arm::OBJECT_END => 9_000,
+        arm::SETUP_TAIL => 8_000,
+        arm::SETUP_END => 3_000,
         arm::RECORD => 5_000 + byte_units(96 + 40),
         arm::RECORD_END => 3_000 + byte_units(32),
         arm::PROOF_HEAD => 4_000,
