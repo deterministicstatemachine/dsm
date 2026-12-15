@@ -234,6 +234,9 @@ const FIRST_PROGRAM_IV: &str = "7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa
 /// Re-pinned for the third program's seed after the legs' creations chain (mark 32 split into marks 32 and 33); this
 /// program's source unchanged, 469,554 instructions. Was
 /// 5aa8f8555e23fb36acc135f3acfc08adc53d043965b46489bbda9b87c81bc346.
+///
+/// Re-pinned for the third program's seed after S1c (the computed escrow consumer, marks 34-36); this program's source
+/// unchanged, 469,554 instructions. Was cf466f626268ae2c4453cd11b7a82787842a83592e8191efa7a8ba0a402680a4.
 #[test]
 fn the_economic_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V2), SECOND_PROGRAM_IV);
@@ -355,14 +358,23 @@ fn the_economic_program_is_pinned() {
 /// while a consumer is owed); the carry takes the chain's end, opens the setups' fact and P's legs, holds each leg's
 /// vault to the chain's and states W. 302,795 instructions (308,789 compiled for 2^19). Was
 /// f1794ee213ae9a4163ef1002a288429944443efea1aeb37083df5cb1c82ec595.
+///
+/// Re-pinned for S1c, the computed escrow consumer: a computed leg's duel pair (mark 35, `sp_cd`, `ca_dpair`: the
+/// start cell's F_duel and, after a Start, the match cell's; Core's `standing_for` label; K_start computed), consumer
+/// (mark 36, `sp_cc`, `ca_cons`: F_terms computed, K_match and label the pair's, the branch found) and binding (mark 34,
+/// `sp_cb`, `ca_bind`: the values node owing its consumer, class 00 67 00 02, the terms' address the three slots; cell
+/// 15 cleared, the link products multiplied); the statement node takes a values or binding node; the chain carries z,
+/// al and the link products at cells 28-31 (the values node the other slots at 32-35) and the carry checks z, al
+/// against F's identity and states the products at cells 26-27. 303,556 instructions (309,550 compiled for 2^19). Was
+/// fddf6183e136d7afe6eb1a4ba8d8a2333f80b7cb65eb406ed858550f83e0aee9.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "fddf6183e136d7afe6eb1a4ba8d8a2333f80b7cb65eb406ed858550f83e0aee9";
+const THIRD_PROGRAM_IV: &str = "62807131868cb4e56cd30acb79482477864856444edfc961ccd194ee4e660933";
 
-const SECOND_PROGRAM_IV: &str = "cf466f626268ae2c4453cd11b7a82787842a83592e8191efa7a8ba0a402680a4";
+const SECOND_PROGRAM_IV: &str = "7ecd2a63cb979ad689bbd9a22e29993b85dea81bdea900ef23e5bbcf4ab38036";
 
 /// Beta's vault program as the vault engine (`leanvm-b3`, main) computes its IV, measured on main's build.
 const BETA_VAULT_ENGINE_FIRST_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";

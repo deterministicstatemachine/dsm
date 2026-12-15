@@ -2274,3 +2274,150 @@ fn sofi_escrow_creations_with_cores_verdicts() -> Result<(), String> {
     all.extend_from_slice(&out);
     kept_vector("sofi_creation_escrow.bin", &all)
 }
+
+/// The fields of a kept vector (`put`'s layout).
+fn kept_fields(b: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let mut out = BTreeMap::new();
+    let mut i = 0;
+    while i < b.len() {
+        let n = b[i] as usize;
+        let name = String::from_utf8(b.get(i + 1..i + 1 + n).ok_or("a name")?.to_vec()).map_err(why("a name"))?;
+        i += 1 + n;
+        let len = u32::from_be_bytes(b.get(i..i + 4).ok_or("a length")?.try_into().map_err(why("4"))?) as usize;
+        out.insert(name, b.get(i + 4..i + 4 + len).ok_or("a field")?.to_vec());
+        i += 4 + len;
+    }
+    Ok(out)
+}
+
+/// S1c (the computed escrow consumer) over Core-built computed escrow vaults whose terms bind them to the duel
+/// vectors' matches (`vectors/sofi_duel_route.bin`): vault `b` of the base game (`sofi_duel_start.bin`'s `s_base`,
+/// `w_a`, `r_cell`, `w_cell`; `sofi_duel.bin`'s `e_equiv_a`, `e_equiv_b` at its match cell) and vault `x` at the cell
+/// `sofi_duel.bin`'s `x_cell` row names (`Y` = d(0x59, 999), the base game's table). For each vault: the terms
+/// (`ComputedEscrowTerms::new` over the table the occupants carry, wildstate-duel's three labels), Core's
+/// `match_cell_of` (`{v}_match`, checked against the duel vectors' cells), the owner's `EscrowVaultCreate` head and
+/// Core's genesis verdict (`kept_genesis_accepted`, the fixture owner at P_CREATE + 20 + j), and Core's verdict on each
+/// duel occupant at this vault's start cell (`start_occupant`) or match cell (`match_occupant` under the production
+/// registry): `{v}_{row}_verdict`.
+#[test]
+fn sofi_duel_route_with_cores_verdicts() -> Result<(), String> {
+    use dsm::sofi::computed::{match_cell_of, match_occupant, start_cell_key, start_occupant};
+    use dsm::sofi::escrow::terms_address_of;
+    use dsm::sofi::wire::{ComputedBranch, ComputedEscrowTerms, ComputedTable, EscrowSigner};
+    let duel = kept_fields(include_bytes!("../vectors/sofi_duel.bin"))?;
+    let start = kept_fields(include_bytes!("../vectors/sofi_duel_start.bin"))?;
+    let field = |m: &BTreeMap<String, Vec<u8>>, k: &str| m.get(k).cloned().ok_or(format!("the duel vectors' {k}"));
+    let t = trader(0xA1)?;
+    let token = {
+        let b = token_policy_bytes(&t, 0);
+        (domain_hash_bytes(TAG_DSM_POLICY, &b), b)
+    };
+    let token_policies: BTreeMap<D32, Vec<u8>> = [token.clone()].into_iter().collect();
+    let pinned = set_id()?;
+    // The base game's Y and table, as its Start lays them out (class 00 6B 00 02, Y, the 268-byte table, the kind).
+    let s_base = field(&start, "s_base_bytes")?;
+    let y_base: D32 = s_base[4..36].try_into().map_err(why("Y"))?;
+    let table = &s_base[36..304];
+    let d32 = |b: &[u8]| -> Result<D32, String> { b.try_into().map_err(why("32 bytes")) };
+    let core_table = ComputedTable::new(
+        d32(&table[0..32])?,
+        d32(&table[32..64])?,
+        EscrowSigner::new(u16::from_be_bytes([table[64], table[65]]), &table[70..134]).map_err(why("signer a"))?,
+        EscrowSigner::new(u16::from_be_bytes([table[134], table[135]]), &table[140..204]).map_err(why("signer b"))?,
+        d32(&table[204..236])?,
+        d32(&table[236..268])?,
+    )
+    .map_err(why("the base game's table"))?;
+    let mut y_x = [0x59u8; 32];
+    y_x[28..].copy_from_slice(&999u32.to_be_bytes());
+    let terms_of = |y: D32| -> Result<ComputedEscrowTerms, String> {
+        let branches = vec![
+            ComputedBranch::new(b"a-wins", [0xA1; 32], [0xA2; 32]),
+            ComputedBranch::new(b"b-wins", [0xB1; 32], [0xB2; 32]),
+            ComputedBranch::new(b"void", [0xC1; 32], [0xC2; 32]),
+        ];
+        ComputedEscrowTerms::new(token.0, y, core_table.clone(), branches).map_err(why("computed terms"))
+    };
+    let vaults = [("b", y_base, field(&start, "s_base_cell")?, true), ("x", y_x, field(&duel, "x_cell_cell")?, false)];
+    let starts = ["s_base", "w_a", "r_cell", "w_cell"];
+    let matches = ["e_equiv_a", "e_equiv_b", "x_cell"];
+    let mut out = Vec::new();
+    let mut names = Vec::new();
+    for (j, (name, y, cell, by_start)) in vaults.into_iter().enumerate() {
+        let terms = terms_of(y)?;
+        let k_match = match_cell_of(&terms);
+        let k_start = start_cell_key(&k_match);
+        if (by_start && k_start.as_slice() != cell.as_slice()) || (!by_start && k_match.as_slice() != cell.as_slice()) {
+            return Err(format!("{name}: the terms' match cell is not the duel vectors' cell"));
+        }
+        let bytes = terms.encode();
+        let addr = terms_address_of(&bytes);
+        let create = P_CREATE + 20 + j as u64;
+        let state = VaultStateLeaf {
+            owner_genesis: OWNER_G,
+            owner_device_id: OWNER_DEV,
+            create_position: create,
+            market_policy: addr,
+            fee_policy: addr,
+            release_policy: addr,
+            storage_set_id: pinned,
+            generation: 0,
+            reserve_a: RESERVE_A,
+            reserve_b: 0,
+            status: VAULT_STATUS_ACTIVE,
+        };
+        let gp = VaultGenesisPreimage { owner_genesis: OWNER_G, owner_device_id: OWNER_DEV, create_position: create, state: state.clone() };
+        let vault_id = gp.vault_id();
+        let genesis_root = dsm::sofi::lineage::genesis_root(&vault_id, &state).map_err(why("R_0"))?;
+        let genesis_preimage = gp.encode().map_err(why("a genesis preimage"))?;
+        let creation = dsm::sofi::wire::VaultCreation { vault_id, genesis_root, amount_a: RESERVE_A, amount_b: 0 };
+        let owner_op = Operation::EscrowVaultCreate {
+            genesis_preimage: genesis_preimage.clone(),
+            creation: creation.encode(),
+            terms: bytes.clone(),
+            funding_policies: vec![token.1.clone()],
+            signature: Vec::new(),
+        };
+        let head = owner_op.to_bytes();
+        let verdict = match kept_genesis_accepted(
+            NETWORK,
+            &genesis_preimage,
+            &KeptOwnerCreation { genesis: OWNER_G, device_id: OWNER_DEV, position: create, operation: owner_op },
+            &token_policies,
+        ) {
+            Ok(_) => "accepted".to_string(),
+            Err(e) => format!("{e:?}"),
+        };
+        if verdict != "accepted" {
+            return Err(format!("{name}: Core's genesis verdict {verdict}"));
+        }
+        put(&mut out, &format!("{name}_terms"), &bytes);
+        put(&mut out, &format!("{name}_match"), &k_match);
+        put(&mut out, &format!("{name}_head"), &head);
+        put(&mut out, &format!("{name}_vault"), &vault_id);
+        put(&mut out, &format!("{name}_creation_verdict"), verdict.as_bytes());
+        for row in starts {
+            let v = match start_occupant(&field(&start, &format!("{row}_bytes"))?, &k_start) {
+                Ok(dsm::sofi::wire::StartKind::Start) => "accepted: start".to_string(),
+                Ok(dsm::sofi::wire::StartKind::Withdraw) => "accepted: withdraw".to_string(),
+                Err(e) => format!("refused: {e:?}"),
+            };
+            eprintln!("{name} {row:10} {v}");
+            put(&mut out, &format!("{name}_{row}_verdict"), v.as_bytes());
+        }
+        for row in matches {
+            let v = match match_occupant(&field(&duel, &format!("{row}_bytes"))?, &k_match, dsm_sdk::sdk::outcome_programs::registry()) {
+                Ok(o) => format!("accepted: {}", String::from_utf8_lossy(o.label())),
+                Err(e) => format!("refused: {e:?}"),
+            };
+            eprintln!("{name} {row:10} {v}");
+            put(&mut out, &format!("{name}_{row}_verdict"), v.as_bytes());
+        }
+        names.push(name);
+    }
+    let mut all = Vec::new();
+    put(&mut all, "rows", names.join(",").as_bytes());
+    put(&mut all, "pinned_set", &pinned);
+    all.extend_from_slice(&out);
+    kept_vector("sofi_duel_route.bin", &all)
+}

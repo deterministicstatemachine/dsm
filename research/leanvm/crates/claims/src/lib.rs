@@ -187,6 +187,18 @@ pub enum EconomicKind {
     /// Research build, the third program: a leg's creation statement T in the legs' creations chain (`ca_tnode`,
     /// `vault_step::sofi_carry_program::statement_cells`), from the leg's values node; the leg done.
     SofiCarryStatement,
+    /// Research build, the third program (S1c): a computed escrow leg's binding (`ca_bind`,
+    /// `vault_step::sofi_carry_program::bind_cells`): its values node with its consumer owed and its consumer, the
+    /// terms' address the three slots; the values node's cells with the consumer cleared and the link products
+    /// multiplied.
+    SofiCarryBind,
+    /// Research build, the third program (S1c): a computed escrow's duel pair (`ca_dpair`,
+    /// `vault_step::sofi_carry_program::pair_label`): the start cell's F_duel and, after a Start, the match cell's;
+    /// K_match, K_start, both cell-entry ids and the label Core's `standing_for` releases along.
+    SofiDuelPair,
+    /// Research build, the third program (S1c): a computed escrow's consumer (`ca_cons`,
+    /// `vault_step::sofi_carry_program::consumer_cells`): the duel pair and F_terms queried at its label.
+    SofiConsumer,
     /// Research build, the third program: a range of an escrow vault's terms' read by their content address
     /// (`guests/sofi_terms.py`), as `AuthoritySegment`, ending with F_terms.
     SofiTermsSegment,
@@ -217,6 +229,9 @@ impl EconomicKind {
             Self::SofiCarryFacts => 19,
             Self::SofiCarryValues => 32,
             Self::SofiCarryStatement => 33,
+            Self::SofiCarryBind => 34,
+            Self::SofiDuelPair => 35,
+            Self::SofiConsumer => 36,
             Self::SofiTermsSegment => 26,
         }
     }
@@ -240,6 +255,9 @@ impl EconomicKind {
             19 => Some(Self::SofiCarryFacts),
             32 => Some(Self::SofiCarryValues),
             33 => Some(Self::SofiCarryStatement),
+            34 => Some(Self::SofiCarryBind),
+            35 => Some(Self::SofiDuelPair),
+            36 => Some(Self::SofiConsumer),
             26 => Some(Self::SofiTermsSegment),
             _ => None,
         }

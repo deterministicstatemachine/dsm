@@ -90,7 +90,11 @@ fn a_realized_route_proves_its_carry_and_an_invalid_one_has_none() {
         assert_eq!(st.witness, want.witness, "{name}: W");
         assert_eq!(st.witness, ca::creations_digest(&vs), "{name}: W names each leg's creation");
         assert_ne!(st.owed, [0; 32], "{name}: the ladder's facts are owed");
-        assert_eq!((st.parent, st.proof, st.keys, st.proof_prev), ([0; 32], [0; 32], [0; 32], [0; 32]), "{name}");
+        // Cells 26-27: the chain's link products (S1c); a route of market legs has no computed leg, so 1 and 1.
+        let one = primitives::field::F128::new(1, 0);
+        assert_eq!(st.parent, want.links, "{name}: the link products");
+        assert_eq!(st.parent, ca::d32_of(one, one), "{name}: no computed leg, no link");
+        assert_eq!((st.proof, st.keys, st.proof_prev), ([0; 32], [0; 32], [0; 32]), "{name}");
         eprintln!("CA {name:16} carry: committed={} memory={} rows={:?}", s.total_committed, s.memory_used, s.table_heights);
         assert!(s.total_committed < GATE, "{name}: the carry's words");
         worst_all = worst_all.max(s.total_committed);

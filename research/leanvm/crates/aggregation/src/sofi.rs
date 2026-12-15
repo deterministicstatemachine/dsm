@@ -120,6 +120,29 @@ pub struct CarryChainWork<'a> {
     pub child: usize,
 }
 
+/// S1c: a computed escrow's duel pair (mark 35): the start cell's F_duel run and, after a Start, the match cell's.
+pub struct DuelPairWork<'a> {
+    pub consumer: &'a ca::Consumer,
+    /// The children's indices: the start cell's whole run, the match cell's (after a Start).
+    pub children: (usize, Option<usize>),
+}
+
+/// S1c: a computed escrow's consumer (mark 36): the duel pair node and the terms' whole run.
+pub struct ConsumerWork<'a> {
+    pub consumer: &'a ca::Consumer,
+    /// The children's indices: the duel pair node, the terms' whole run.
+    pub children: [usize; 2],
+}
+
+/// S1c: a computed leg's binding (mark 34): leg `leg`'s values node and its consumer node.
+pub struct CarryBindWork<'a> {
+    pub setups: &'a sp::Resolved,
+    pub vaults: &'a ca::Vaults,
+    pub leg: usize,
+    /// The children's indices: the leg's values node, its consumer node.
+    pub children: [usize; 2],
+}
+
 /// A segment of an escrow vault's terms' read by their content address (mark 26), as [`ClaimSegment`].
 pub struct TermsSegment<'a> {
     /// The read's bytes (`tp::read_bytes`).
@@ -148,6 +171,12 @@ pub enum SofiWork<'a> {
     /// A leg's creation statement in the legs' creations chain (mark 33), reading nothing of its own.
     CarryStatement(&'a CarryChainWork<'a>),
     Terms(&'a TermsSegment<'a>),
+    /// A computed leg's binding (mark 34), reading nothing of its own.
+    CarryBind(&'a CarryBindWork<'a>),
+    /// A computed escrow's duel pair (mark 35), reading nothing of its own.
+    DuelPair(&'a DuelPairWork<'a>),
+    /// A computed escrow's consumer (mark 36), reading nothing of its own.
+    Consumer(&'a ConsumerWork<'a>),
     /// The range two children state, of the piece `kind` (one of the three SoFi segment kinds): the first (`left`) not
     /// ended, ending where the second (`right`), not at the start, starts. It reads nothing.
     Join { kind: EconomicKind, left: usize, right: usize },
@@ -167,6 +196,9 @@ impl SofiWork<'_> {
             Self::CarryValues(_) => EconomicKind::SofiCarryValues,
             Self::CarryStatement(_) => EconomicKind::SofiCarryStatement,
             Self::Terms(_) => EconomicKind::SofiTermsSegment,
+            Self::CarryBind(_) => EconomicKind::SofiCarryBind,
+            Self::DuelPair(_) => EconomicKind::SofiDuelPair,
+            Self::Consumer(_) => EconomicKind::SofiConsumer,
             Self::Join { kind, .. } => *kind,
         }
     }
@@ -192,7 +224,16 @@ pub(crate) fn hints(
     if let SofiWork::CarryStatement(w) = work {
         return carry_chain_hints(w, true, child_economic, push);
     }
-    carry_flags(push, [false; 4]);
+    if let SofiWork::CarryBind(w) = work {
+        return bind_hints(w, child_economic, push);
+    }
+    if let SofiWork::DuelPair(w) = work {
+        return duel_pair_hints(w, child_economic, push);
+    }
+    if let SofiWork::Consumer(w) = work {
+        return consumer_hints(w, child_economic, push);
+    }
+    carry_flags(push, [false; 7]);
     let kind = work.kind();
     if !matches!(
         kind,
@@ -292,9 +333,14 @@ pub(crate) fn hints(
             let (from, to) = seg.plan.digests(seg.index, &seg.fact);
             (seg.index, seg.plan.segments.len(), seg.child, from, to)
         }
-        SofiWork::Join { .. } | SofiWork::Carry(_) | SofiWork::CarryFacts(_) | SofiWork::CarryValues(_) | SofiWork::CarryStatement(_) => {
-            unreachable!()
-        }
+        SofiWork::Join { .. }
+        | SofiWork::Carry(_)
+        | SofiWork::CarryFacts(_)
+        | SofiWork::CarryValues(_)
+        | SofiWork::CarryStatement(_)
+        | SofiWork::CarryBind(_)
+        | SofiWork::DuelPair(_)
+        | SofiWork::Consumer(_) => unreachable!(),
     };
     for (name, entries) in w.into_entries() {
         for entry in entries {
@@ -358,7 +404,7 @@ fn carry_hints(
     if want.is_none() || child_economic.get(w.children[1]).copied().flatten() != want {
         return Err(AggregateError::InvalidInput("a carry's second child is the end of its legs' creations chain"));
     }
-    carry_flags(push, [true, false, false, false]);
+    carry_flags(push, [true, false, false, false, false, false, false]);
     let ix = w.children.map(crate::cells::count);
     for (name, v) in ca::hints(w.claim, w.setups, w.parent, w.realized, ix) {
         push(&name, v);
@@ -377,6 +423,7 @@ fn carry_hints(
         anchors: carry.anchors,
         manifest: carry.manifest,
         authority: carry.authority,
+        parent: carry.links,
         claim: carry.claim,
         owed: carry.owed,
         history: carry.history,
@@ -445,21 +492,133 @@ fn cells_statement(kind: EconomicKind, position: u64, v: &[F128]) -> EconomicSta
     }
 }
 
-/// The carry slot's flags: the carry (`sp_ca`), its facts node (`sp_cp`), a leg's values node (`sp_cx`) and a leg's
-/// statement node (`sp_ct`).
-fn carry_flags(push: &mut dyn FnMut(&str, Vec<F128>), on: [bool; 4]) {
-    for (name, b) in ["sp_ca", "sp_cp", "sp_cx", "sp_ct"].into_iter().zip(on) {
+/// The carry slot's flags: the carry (`sp_ca`), its facts node (`sp_cp`), a leg's values node (`sp_cx`), a leg's
+/// statement node (`sp_ct`), a computed leg's binding (`sp_cb`), duel pair (`sp_cd`) and consumer (`sp_cc`).
+fn carry_flags(push: &mut dyn FnMut(&str, Vec<F128>), on: [bool; 7]) {
+    for (name, b) in ["sp_ca", "sp_cp", "sp_cx", "sp_ct", "sp_cb", "sp_cd", "sp_cc"].into_iter().zip(on) {
         push(name, vec![F128::from(u128::from(b))]);
     }
 }
 
 /// The statement of leg `leg`'s values node (`ca::values_cells`) or statement node (`ca::statement_cells`).
 fn chain_statement(s: &sp::Resolved, v: &ca::Vaults, leg: usize, statement: bool) -> EconomicStatement {
+    let za = [s.trader.z, s.trader.al];
     if statement {
-        cells_statement(EconomicKind::SofiCarryStatement, 0, &ca::statement_cells(&s.fact(), v, leg))
+        cells_statement(EconomicKind::SofiCarryStatement, 0, &ca::statement_cells(&s.fact(), za, v, leg))
     } else {
-        cells_statement(EconomicKind::SofiCarryValues, 0, &ca::values_cells(&s.fact(), v, leg))
+        cells_statement(EconomicKind::SofiCarryValues, 0, &ca::values_cells(&s.fact(), za, v, leg))
     }
+}
+
+/// The statement of a computed leg's binding node (`ca::bind_cells`).
+fn bind_statement(s: &sp::Resolved, v: &ca::Vaults, leg: usize) -> EconomicStatement {
+    cells_statement(EconomicKind::SofiCarryBind, 0, &ca::bind_cells(&s.fact(), [s.trader.z, s.trader.al], v, leg))
+}
+
+/// The statement of a duel pair node (`ca::duel_pair_cells`).
+fn duel_pair_statement(c: &ca::Consumer, label: &[u8]) -> EconomicStatement {
+    cells_statement(EconomicKind::SofiDuelPair, 0, &ca::duel_pair_cells(&c.start, c.matched.as_ref(), label))
+}
+
+/// The statement of a consumer node (`ca::consumer_cells`).
+fn consumer_statement(c: &ca::Consumer, label: &[u8]) -> EconomicStatement {
+    cells_statement(EconomicKind::SofiConsumer, 0, &ca::consumer_cells(c, label))
+}
+
+fn unchecked_now() -> bool {
+    #[cfg(test)]
+    return CARRY_UNCHECKED.get();
+    #[cfg(not(test))]
+    false
+}
+
+/// A whole run of `kind` ending with `fact` among the children.
+fn whole_run(child_economic: &[Option<EconomicStatement>], i: usize, kind: EconomicKind, fact: &D32) -> bool {
+    child_economic.get(i).copied().flatten().is_some_and(|r| r.kind == kind && r.device[0] == 1 && r.device[16] == 1 && r.genesis == *fact)
+}
+
+/// The duel pair's hints and statement: the start's whole run and, after a Start, the match's; the label checked
+/// (`ca::pair_label`) unless the test says the prover forges.
+fn duel_pair_hints(
+    w: &DuelPairWork<'_>,
+    child_economic: &[Option<EconomicStatement>],
+    push: &mut dyn FnMut(&str, Vec<F128>),
+) -> Result<EconomicStatement, AggregateError> {
+    let c = w.consumer;
+    let label = match ca::pair_label(&c.start, c.matched.as_ref()) {
+        Ok(l) => l,
+        Err(_) if unchecked_now() => {
+            if c.matched.as_ref().is_some_and(|m| m.winner == 1) { ca::LABEL_B } else if c.matched.is_some() { ca::LABEL_A } else { ca::LABEL_VOID }
+        }
+        Err(why) => return Err(AggregateError::InvalidInput(why)),
+    };
+    let mut ok = whole_run(child_economic, w.children.0, EconomicKind::SofiDuelSegment, &c.start.fact());
+    if let (Some(m), Some(i)) = (&c.matched, w.children.1) {
+        ok &= whole_run(child_economic, i, EconomicKind::SofiDuelSegment, &m.fact());
+    }
+    if !ok || c.matched.is_some() != w.children.1.is_some() {
+        return Err(AggregateError::InvalidInput("a duel pair's children are the whole runs of its facts"));
+    }
+    carry_flags(push, [false, false, false, false, false, true, false]);
+    for (name, v) in ca::duel_pair_hints(c, (crate::cells::count(w.children.0), w.children.1.map(crate::cells::count))) {
+        push(&name, v);
+    }
+    Ok(duel_pair_statement(c, label))
+}
+
+/// The consumer's hints and statement: the duel pair node and the terms' whole run; checked (`ca::check_consumer`)
+/// unless the test says the prover forges.
+fn consumer_hints(
+    w: &ConsumerWork<'_>,
+    child_economic: &[Option<EconomicStatement>],
+    push: &mut dyn FnMut(&str, Vec<F128>),
+) -> Result<EconomicStatement, AggregateError> {
+    let c = w.consumer;
+    let label = match ca::check_consumer(c) {
+        Ok(l) => l,
+        Err(_) if unchecked_now() => {
+            let l = c.terms.query.as_slice();
+            [ca::LABEL_A, ca::LABEL_B, ca::LABEL_VOID].into_iter().find(|x| *x == l).unwrap_or(ca::LABEL_VOID)
+        }
+        Err(why) => return Err(AggregateError::InvalidInput(why)),
+    };
+    let pair_label = ca::pair_label(&c.start, c.matched.as_ref()).unwrap_or(label);
+    if child_economic.get(w.children[0]).copied().flatten() != Some(duel_pair_statement(c, pair_label))
+        || !whole_run(child_economic, w.children[1], EconomicKind::SofiTermsSegment, &c.terms.fact())
+    {
+        return Err(AggregateError::InvalidInput("a consumer's children are its duel pair and the terms' whole run"));
+    }
+    carry_flags(push, [false, false, false, false, false, false, true]);
+    for (name, v) in ca::consumer_hints(c, w.children.map(crate::cells::count)) {
+        push(&name, v);
+    }
+    Ok(consumer_statement(c, label))
+}
+
+/// The binding's hints and statement: the leg's values node and its consumer node; checked (`ca::check_bind`) unless
+/// the test says the prover forges.
+fn bind_hints(
+    w: &CarryBindWork<'_>,
+    child_economic: &[Option<EconomicStatement>],
+    push: &mut dyn FnMut(&str, Vec<F128>),
+) -> Result<EconomicStatement, AggregateError> {
+    let cr = w.vaults.creations.get(w.leg).ok_or(AggregateError::InvalidInput("a binding names a leg with a creation"))?;
+    let c = cr.consumer.as_ref().ok_or(AggregateError::InvalidInput("a binding names a leg with a consumer"))?;
+    let label = match ca::check_bind(cr) {
+        Ok(l) => l,
+        Err(_) if unchecked_now() => ca::pair_label(&c.start, c.matched.as_ref()).unwrap_or(ca::LABEL_VOID),
+        Err(why) => return Err(AggregateError::InvalidInput(why)),
+    };
+    if child_economic.get(w.children[0]).copied().flatten() != Some(chain_statement(w.setups, w.vaults, w.leg, false))
+        || child_economic.get(w.children[1]).copied().flatten() != Some(consumer_statement(c, label))
+    {
+        return Err(AggregateError::InvalidInput("a binding's children are its leg's values node and consumer"));
+    }
+    carry_flags(push, [false, false, false, false, true, false, false]);
+    for (name, v) in ca::bind_hints(w.children.map(crate::cells::count)) {
+        push(&name, v);
+    }
+    Ok(bind_statement(w.setups, w.vaults, w.leg))
 }
 
 /// A node of the legs' creations chain: its hints and its statement. A values node's child is the setups' whole run
@@ -481,7 +640,7 @@ fn carry_chain_hints(
         return Err(AggregateError::InvalidInput("more legs than a route runs (Core: ROUTE_MAX_LEGS)"));
     }
     let checked = if statement {
-        if cr.computed() { Err("a computed escrow leg without its consumer") } else { Ok(()) }
+        if cr.computed() { ca::check_bind(cr).map(|_| ()) } else { Ok(()) }
     } else {
         ca::check_creation(cr, &w.vaults.pinned)
     };
@@ -492,7 +651,10 @@ fn carry_chain_hints(
     }
     let run = child_economic.get(w.child).copied().flatten();
     let child_ok = match (statement, w.leg) {
-        (true, j) => run == Some(chain_statement(w.setups, w.vaults, j, false)),
+        (true, j) => {
+            (cr.computed() && run == Some(bind_statement(w.setups, w.vaults, j)))
+                || ((!cr.computed() || unchecked) && run == Some(chain_statement(w.setups, w.vaults, j, false)))
+        }
         (false, 0) => run.is_some_and(|r| {
             r.kind == EconomicKind::SofiSetupsSegment && r.device[0] == 1 && r.device[16] == 1 && r.genesis == w.setups.fact()
         }),
@@ -503,13 +665,13 @@ fn carry_chain_hints(
     }
     let ix = crate::cells::count(w.child);
     if statement {
-        carry_flags(push, [false, false, false, true]);
+        carry_flags(push, [false, false, false, true, false, false, false]);
         for (name, v) in ca::statement_hints(w.vaults, w.leg, ix) {
             push(&name, v);
         }
     } else {
-        carry_flags(push, [false, false, true, false]);
-        for (name, v) in ca::values_hints(w.vaults, w.leg, ix) {
+        carry_flags(push, [false, false, true, false, false, false, false]);
+        for (name, v) in ca::values_hints(w.vaults, [w.setups.trader.z, w.setups.trader.al], w.leg, ix) {
             push(&name, v);
         }
     }
@@ -535,7 +697,7 @@ fn carry_facts_hints(
             return Err(AggregateError::InvalidInput("a carry's facts node's child is the whole run of its piece ending with its fact"));
         }
     }
-    carry_flags(push, [false, true, false, false]);
+    carry_flags(push, [false, true, false, false, false, false, false]);
     for (name, v) in ca::pair_hints(w.claim, w.exercise, w.children.map(crate::cells::count)) {
         push(&name, v);
     }

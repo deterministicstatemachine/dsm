@@ -144,3 +144,177 @@ fn a_carry_the_reference_refuses_is_refused_by_the_program() {
         ]
     );
 }
+
+const DUEL: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_duel.bin");
+const DUEL_START: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_duel_start.bin");
+const DUEL_ROUTE: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_duel_route.bin");
+
+/// A two-child node's gate (settled: in the 2^20 memory bin, its words at least 1.5M under 2^24 at the bound).
+fn pair_gate(name: &str, st: &Stats, ms: u128) {
+    eprintln!(
+        "S1C {name:28}: memory={} committed={} margin={} prove_ms={ms}",
+        st.memory_used,
+        st.total_committed,
+        GATE - st.total_committed
+    );
+    assert!(st.memory_used <= 1 << 20, "{name}: {} memory cells, past 2^20", st.memory_used);
+    assert!(st.total_committed <= WORDS_GATE, "{name}: {} words, past 1.5M under 2^24", st.total_committed);
+}
+
+fn s1c_node(kids: Vec<Proven>, work: SofiWork<'_>, forged: bool) -> Result<(Proven, Stats, u128), AggregateError> {
+    let t = std::time::Instant::now();
+    let run = || aggregate_sofi_work::<StableProver>(&kids, work);
+    let (claims, proof, st) = if forged { unchecked(run)? } else { run()? };
+    assert!(proof.verify_sofi(&claims));
+    Ok(((claims, proof), st, t.elapsed().as_millis()))
+}
+
+/// S1c end to end over the legs' creations chain (`reserve_vectors/vectors/sofi_duel_route.bin`, Core-built): a computed
+/// escrow leg (the base game's vault `b`, or vault `x` at the cell `sofi_duel.bin`'s `x_cell` names) is done only
+/// through its binding (mark 34) over its consumer (mark 36) over its duel pair (mark 35) and F_terms (mark 26). The
+/// honest legs prove for each label Core's `standing_for` gives (a Start and a match result: `a-wins`, `b-wins`; a
+/// Withdraw: `void`), each node reported and held under its gate, and the leg's statement node (mark 33) takes the
+/// binding. `x_cell`, `r_cell` and `w_cell` (Core: `NotThisCell` at the vault's cells) and the other refusals are each
+/// refused by a constraint, the hints forged, so no statement node, and no carry, is made from them.
+#[test]
+fn a_computed_leg_is_done_only_through_its_consumer() {
+    StableProver::init();
+    let f = vector_fields(VECTOR).expect("the vector's fields");
+    let (_cr, _xr, sr, _parent, [_, _, s_run], _) = runs(&f, "m_route");
+    let duel = vector_fields(DUEL).expect("sofi_duel.bin");
+    let start = vector_fields(DUEL_START).expect("sofi_duel_start.bin");
+    let route = vector_fields(DUEL_ROUTE).expect("sofi_duel_route.bin");
+    assert_eq!(route["pinned_set"], pinned_set(), "one pinned set");
+    // Core's verdicts at each vault's cells.
+    let verdict = |v: &str, row: &str| String::from_utf8_lossy(route[format!("{v}_{row}_verdict").as_str()]).into_owned();
+    for (v, row, want) in [
+        ("b", "s_base", "accepted: start"),
+        ("b", "w_a", "accepted: withdraw"),
+        ("b", "e_equiv_a", "accepted: b-wins"),
+        ("b", "e_equiv_b", "accepted: a-wins"),
+        ("b", "r_cell", "refused: NotThisCell"),
+        ("b", "w_cell", "refused: NotThisCell"),
+        ("x", "x_cell", "refused: NotThisCell"),
+    ] {
+        assert_eq!(verdict(v, row), want, "Core at vault {v}'s cell: {row}");
+    }
+    let occupant = |row: &str| -> &'static [u8] {
+        duel.get(format!("{row}_bytes").as_str()).or_else(|| start.get(format!("{row}_bytes").as_str())).copied().expect("a duel row")
+    };
+    let mut runs_d = std::collections::BTreeMap::new();
+    for row in ["s_base", "w_a", "r_cell", "w_cell", "e_equiv_a", "e_equiv_b", "x_cell"] {
+        let (r, _, p) = crate::sofi::duel::<StableProver>(occupant(row)).expect("the duel piece proves the occupant");
+        runs_d.insert(row, (r, p.run().clone()));
+    }
+    let leg = |v: &str| {
+        let head = route[format!("{v}_head").as_str()];
+        let vault: D32 = route[format!("{v}_vault").as_str()].try_into().expect("32");
+        assert_eq!(route[format!("{v}_creation_verdict").as_str()], b"accepted");
+        let c = ca::Creation::of_head(head, creation_rest(&vault));
+        assert!(c.computed());
+        assert_eq!(ca::check_creation(&c, &pinned_set()), Ok(()));
+        c
+    };
+    let terms_runs = std::cell::RefCell::new(std::collections::BTreeMap::new());
+    let terms_of = |v: &str, label: &'static [u8]| {
+        terms_runs
+            .borrow_mut()
+            .entry((v.to_string(), label))
+            .or_insert_with(|| {
+                let m = vault_step::sofi_terms_program::read_bytes(route[format!("{v}_terms").as_str()]);
+                let (r, _, p) = crate::sofi::terms::<StableProver>(&m, label).expect("the terms piece proves");
+                assert_eq!(r.k_verdict.as_slice(), route[format!("{v}_match").as_str()], "the proven K_match is Core's");
+                (r, p.run().clone())
+            })
+            .clone()
+    };
+    // The leg's chain through its consumer: the duel pair, the consumer, the values node, the binding, the statement
+    // node. `forged` skips the reference's checks (the hints built from the facts as they are).
+    let leg_chain = |name: &str, v: &str, st: &str, mt: Option<&str>, label: &'static [u8], forged: bool| {
+        let (sres, srun) = runs_d[st].clone();
+        let mres = mt.map(|m| runs_d[m].clone());
+        let (tres, trun) = terms_of(v, label);
+        let consumer = ca::Consumer { start: sres, matched: mres.as_ref().map(|m| m.0.clone()), terms: tres };
+        let mut cr = leg(v);
+        cr.consumer = Some(consumer.clone());
+        let vs = ca::Vaults { pinned: pinned_set(), creations: vec![cr] };
+        let mut kids = vec![srun];
+        kids.extend(mres.map(|m| m.1));
+        let pw = crate::sofi::DuelPairWork { consumer: &consumer, children: (0, mt.map(|_| 1)) };
+        let (pair, st1, ms) = s1c_node(kids, SofiWork::DuelPair(&pw), forged)?;
+        if mt.is_some() { pair_gate(&format!("{name} duel pair"), &st1, ms) } else { chain_gate(name, "duel pair", &st1, ms) }
+        let cw = crate::sofi::ConsumerWork { consumer: &consumer, children: [0, 1] };
+        let (cons, st2, ms) = s1c_node(vec![pair, trun], SofiWork::Consumer(&cw), forged)?;
+        pair_gate(&format!("{name} consumer"), &st2, ms);
+        let (values, st3, ms) = chain_node(&sr, &vs, 0, false, s_run.clone())?;
+        chain_gate(name, "values 0", &st3, ms);
+        let bw = crate::sofi::CarryBindWork { setups: &sr, vaults: &vs, leg: 0, children: [0, 1] };
+        let (bind, st4, ms) = s1c_node(vec![values, cons], SofiWork::CarryBind(&bw), forged)?;
+        pair_gate(&format!("{name} binding"), &st4, ms);
+        let (stmt, st5, ms) = if forged { unchecked(|| chain_node(&sr, &vs, 0, true, bind))? } else { chain_node(&sr, &vs, 0, true, bind)? };
+        chain_gate(name, "statement 0", &st5, ms);
+        let want = ca::statement_cells(&sr.fact(), [sr.trader.z, sr.trader.al], &vs, 0);
+        let (p1, p2) = ca::links([sr.trader.z, sr.trader.al], &vs.creations);
+        assert_eq!(&want[26..30], &[sr.trader.z, sr.trader.al, p1, p2], "{name}: the links the chain carries");
+        Ok::<(Proven, ca::Vaults), AggregateError>((stmt, vs))
+    };
+
+    // The honest legs, one for each label.
+    for (name, st, mt, label) in [
+        ("b start + e_equiv_a", "s_base", Some("e_equiv_a"), ca::LABEL_B),
+        ("b start + e_equiv_b", "s_base", Some("e_equiv_b"), ca::LABEL_A),
+        ("b withdraw", "w_a", None, ca::LABEL_VOID),
+    ] {
+        let (end, vs) = leg_chain(name, "b", st, mt, label, false).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(end.0.economic.map(|e| e.kind), Some(crate::EconomicKind::SofiCarryStatement));
+        assert_eq!(ca::check_bind(&vs.creations[0]), Ok(label), "{name}");
+    }
+
+    // Each refusal: the reference names it, and the program, its hints forged, proves nothing from it.
+    let mut refused = vec![];
+    let consumer = |st: &str, mt: Option<&str>, v: &str, label: &'static [u8]| {
+        let mut cr = leg(v);
+        cr.consumer = Some(ca::Consumer {
+            start: runs_d[st].0.clone(),
+            matched: mt.map(|m| runs_d[m].0.clone()),
+            terms: terms_of(v, label).0,
+        });
+        cr
+    };
+    for (what, v, st, mt, label, why) in [
+        // x_cell (Core: NotThisCell at vault x's match cell): the base game's result at x's cell, after the base
+        // game's Start; the pair names the base game's K_match, the terms x's.
+        ("x_cell", "x", "s_base", Some("x_cell"), ca::LABEL_B, "the duel facts name another match than the vault's terms (Core: NotThisCell)"),
+        // r_cell (Core: NotThisCell at vault b's start cell): another match's Start beside b's result.
+        ("r_cell", "b", "r_cell", Some("e_equiv_a"), ca::LABEL_B, "the match cell's fact names another match than the Start (Core: NotThisMatch)"),
+        // w_cell (Core: NotThisCell at vault b's start cell): another match's Withdraw.
+        ("w_cell", "b", "w_cell", None, ca::LABEL_VOID, "the duel facts name another match than the vault's terms (Core: NotThisCell)"),
+        // x_cell alone, read as the start cell's fact: no match fact counts without a Start.
+        ("x_cell without a Start", "b", "x_cell", Some("e_equiv_a"), ca::LABEL_B, "no match fact counts without a Start (Core: MatchReadBeforeStart)"),
+        // The terms queried at another label than the duel decides.
+        ("another label", "b", "s_base", Some("e_equiv_a"), ca::LABEL_A, "the terms are not queried at the label the duel facts decide"),
+    ] {
+        let cr = consumer(st, mt, v, label);
+        assert_eq!(ca::check_bind(&cr), Err(why), "{what}");
+        let out = leg_chain(what, v, st, mt, label, true);
+        assert!(matches!(out, Err(AggregateError::ProvingFailed)), "{what}: no statement node: {:?}", out.err());
+        refused.push(why);
+    }
+    // A statement node over a computed leg's values node, no binding: refused while the consumer is owed.
+    let vs = ca::Vaults { pinned: pinned_set(), creations: vec![leg("b")] };
+    assert_eq!(ca::check_bind(&vs.creations[0]), Err("a computed escrow leg without its consumer"));
+    let (values, _, _) = chain_node(&sr, &vs, 0, false, s_run.clone()).expect("the values node proves, owing its consumer");
+    assert!(matches!(unchecked(|| chain_node(&sr, &vs, 0, true, values)), Err(AggregateError::ProvingFailed)));
+    refused.push("a computed escrow leg without its consumer");
+    assert_eq!(
+        refused,
+        [
+            "the duel facts name another match than the vault's terms (Core: NotThisCell)",
+            "the match cell's fact names another match than the Start (Core: NotThisMatch)",
+            "the duel facts name another match than the vault's terms (Core: NotThisCell)",
+            "no match fact counts without a Start (Core: MatchReadBeforeStart)",
+            "the terms are not queried at the label the duel facts decide",
+            "a computed escrow leg without its consumer",
+        ]
+    );
+}

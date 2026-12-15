@@ -15,7 +15,8 @@
 #   0 mark 18, 1 q, 2 network, 4 G, 6 DevID, 8 the root before (the parent's, C_q's void root), 10 the root after
 #   (C_q's realize root or its void root, as the prover says), 12 P's parent reference digest (C_q's parent digest),
 #   14 zero, 16 the exercise's cell-entry id, 18 W (the legs' vaults' creations, below), 20 the parent's
-#   history root, 22 F's identity, 24 the authority fact, 26 zero, 28 zero, 30 the claim's cell-entry id, 32 owed
+#   history root, 22 F's identity, 24 the authority fact, 26 and 27 the chain's link products (S1c, 1 and 1 without a
+#   computed leg), 28 zero, 30 the claim's cell-entry id, 32 owed
 #   (the ladder's facts, never zero: acceptance takes no carry owing anything), 34 the history root with q's leaf
 #   written, 36 zero (reserved for an AttemptLive section; none is built).
 #
@@ -57,6 +58,13 @@ CA_ACTIVE = 256
 # An escrow's class and schema as a cell: signed 00 63 00 01, computed 00 67 00 02.
 CA_CL_SIGNED = 16802560
 CA_CL_COMP = 33580800
+# S1c, a computed escrow leg's consumer: K_start's tag (DSM/escrow/computed-start/v1, its zero byte) zero-padded to two
+# cells; the first cell of each wildstate-duel label (a-wins, b-wins, void) zero-padded, as F_terms holds a query.
+CA_KST0 = CA_KST0_PLACEHOLDER
+CA_KST1 = CA_KST1_PLACEHOLDER
+CA_LAW = CA_LAW_PLACEHOLDER
+CA_LBW = CA_LBW_PLACEHOLDER
+CA_LVD = CA_LVD_PLACEHOLDER
 # ======================================================================== sofi carry: functions
 
 
@@ -173,9 +181,11 @@ def ca_xnode(cv, ncg, own):
     # the state leaf value); the genesis state generation zero, active, pinned to the set the chain names. Its child is
     # the setups' whole run (the chain's first: the setups' fact taken from it, the pinned set named) or the statement
     # node of the leg before (one leg done). States the chain (cells 2-3 the setups' fact, 4 g^(legs done), 5-6 the
-    # pinned set, 7-10 the legs' vaults, 11-14 the done legs' T) and this leg's pending values: 15 whether a computed
-    # escrow's consumer is owed, 16-17 X, 18-22 X's G, D and p (T's), 23 the escrow's class, 24-25 its Y, 26-27 its
-    # terms address (the market slot; the read holds all three slots to it).
+    # pinned set, 7-10 the legs' vaults, 11-14 the done legs' T, 28-29 z and al, F's identity's cells as the first leg's
+    # prover says and the carry checks, 30-31 the link products of the computed legs done, S1c) and this leg's pending
+    # values: 15 whether a computed escrow's consumer is owed, 16-17 X, 18-22 X's G, D and p (T's), 23 the escrow's
+    # class, 24-25 its Y, 26-27 its terms address (the market slot; the read holds all three slots to it), 32-35 the
+    # other two slots.
     kb = HeapBuf(SS_SW)
     for i in unroll(0, SS_SW):
         kb[GEN ** (SK_E0 + i)] = SS_E0[i]
@@ -210,6 +220,12 @@ def ca_xnode(cv, ncg, own):
         own[GEN ** 10] = 0
         for i in unroll(11, 15):
             own[GEN ** i] = 0
+        za = StackBuf(2)
+        hint_witness(za, "ca_zal")
+        own[GEN ** 28] = za[0]
+        own[GEN ** 29] = za[1]
+        own[GEN ** 30] = 1
+        own[GEN ** 31] = 1
     else:
         assert c[GEN ** 0] == 33
         assert c[GEN ** 4] == GEN
@@ -225,6 +241,8 @@ def ca_xnode(cv, ncg, own):
         own[GEN ** 12] = c[GEN ** 12]
         own[GEN ** 13] = 0
         own[GEN ** 14] = 0
+        for i in unroll(28, 32):
+            own[GEN ** i] = c[GEN ** i]
     assert xb[GEN ** 25] == pv[0]
     assert xb[GEN ** 26] == pv[1]
     own[GEN ** 5] = pv[0]
@@ -268,7 +286,9 @@ def ca_xnode(cv, ncg, own):
     own[GEN ** 25] = xb[GEN ** 31]
     own[GEN ** 26] = xb[GEN ** 19]
     own[GEN ** 27] = xb[GEN ** 20]
-    for i in unroll(28, EC_CELLS):
+    for i in unroll(0, 4):
+        own[GEN ** (32 + i)] = xb[GEN ** (21 + i)]
+    for i in unroll(36, EC_CELLS):
         own[GEN ** i] = 0
     return
 
@@ -284,7 +304,7 @@ def ca_tnode(cv, ncg, own):
     assert ncg != 1
     assert log(xc) < log(ncg)
     c = cv * xc ** VS_ALL * GEN ** EC_OFF
-    assert c[GEN ** 0] == 32
+    assert (c[GEN ** 0] + 32) * (c[GEN ** 0] + 34) == 0
     assert c[GEN ** 15] == 0
     gb = HeapBuf(9)
     for i in unroll(0, 3):
@@ -335,7 +355,11 @@ def ca_tnode(cv, ncg, own):
         own[GEN ** 12] = c[GEN ** 12]
         own[GEN ** 13] = dt[0]
         own[GEN ** 14] = dt[1]
-    for i in unroll(15, EC_CELLS):
+    for i in unroll(15, 28):
+        own[GEN ** i] = 0
+    for i in unroll(28, 32):
+        own[GEN ** i] = c[GEN ** i]
+    for i in unroll(32, EC_CELLS):
         own[GEN ** i] = 0
     return
 
@@ -425,6 +449,9 @@ def ca_carry(cv, ncg, own):
     assert log(xs) < log(ncg)
     ch = cv * xs ** VS_ALL * GEN ** EC_OFF
     assert ch[GEN ** 0] == 33
+    # The chain's link products (S1c) are over F's identity's cells as z and al, as piece 4's fingerprints are.
+    assert ch[GEN ** 28] == cp[GEN ** 8]
+    assert ch[GEN ** 29] == cp[GEN ** 9]
     # The setups' fact the chain took from the setups' whole run, opened (sofi_setups_program::Resolved::fact_cells):
     # 3 network, 5 G, 7 DevID, 9 position, 10 key (4), 14 history, 16 legs, 18 g^legs, 19 conformance invalid,
     # 20 validation invalid, 21 setups digest, 23 z, 24 al, 25 fingerprint.
@@ -555,14 +582,221 @@ def ca_carry(cv, ncg, own):
     own[GEN ** 23] = cp[GEN ** 9]
     own[GEN ** 24] = au0
     own[GEN ** 25] = au1
-    for i in unroll(26, 30):
-        own[GEN ** i] = 0
+    own[GEN ** 26] = ch[GEN ** 30]
+    own[GEN ** 27] = ch[GEN ** 31]
+    own[GEN ** 28] = 0
+    own[GEN ** 29] = 0
     own[GEN ** 30] = cp[GEN ** 2]
     own[GEN ** 31] = cp[GEN ** 3]
     own[GEN ** 32] = ow0
     own[GEN ** 33] = ow1
     own[GEN ** 34] = h0
     own[GEN ** 35] = h1
+    for i in unroll(36, EC_CELLS):
+        own[GEN ** i] = 0
+    return
+
+
+# ======================================================================== S1c: a computed escrow leg's consumer
+# A computed escrow leg (its values node owing its consumer, cell 15) is done only through three nodes reading no bytes
+# of their own, each child a whole run or a node of this program:
+# - the duel pair (mark 35, `ca_dpair`): the start cell's F_duel (mark 24) and, after a Start, the match cell's. Core's
+#   `standing_for`: a Withdraw (kind 3) settles `void`; a Start (kind 2) lets the match cell decide, its fact (kind 0
+#   a transcript, 1 an equivocation proof) naming the same K_match, its winner `a-wins` or `b-wins`; a match-cell fact
+#   counts for nothing without a Start, so the first child is always a start-cell fact. K_start =
+#   H(computed-start || K_match) is computed, never read. States K_match, K_start, both cell-entry ids (the match's
+#   zeros after a Withdraw) and the label as F_terms holds a query (four cells, g^len).
+# - the consumer (mark 36, `ca_cons`): the duel pair and the terms' whole run (mark 26) whose F_terms decodes as
+#   computed terms (kind g^2), its K_match the pair's, its query the pair's label, the branch found. States the terms'
+#   address, the token, the pair's cells and the branch's recipient.
+# - the binding (mark 34, `ca_bind`): the leg's values node (cell 15 set, the class computed) and the consumer, the
+#   terms' address the genesis state's three slots. States the values node's cells with cell 15 cleared, so the leg's
+#   statement node takes it, and multiplies the chain's link products (cells 30, 31 over z, al at 28, 29) by
+#   (z + piece 4's terms element of the leg's vault, Ev tag 17) and (z + the outcome element, tag 64: the vault, the
+#   label, K_start and both entry ids), for the ladder to hold to F_val's FP_ev and to the release's outcome and the
+#   cells' readings.
+
+
+def ca_horner(al, e, n: Const):
+    # e's cells 0 .. n - 1 as x0 + al x1 + .. + al^(n - 1) x(n - 1) (piece 4's `horner`).
+    acc = 0
+    for i in unroll(0, n):
+        acc = acc * al + e[GEN ** (n - 1 - i)]
+    return acc
+
+
+def ca_dpair(cv, ncg, own):
+    kb = HeapBuf(SS_SW)
+    for i in unroll(0, SS_SW):
+        kb[GEN ** (SK_E0 + i)] = SS_E0[i]
+    wd = hint_witness("ca_dwd")
+    assert wd * wd == wd
+    xs = hint_witness("ca_dstart")
+    cs = ca_child(cv, ncg, xs, 24)
+    # F_duel's 8 cells (sofi_duel_program::Resolved::fact_cells): 1 key, 3 cell-entry id, 5 K_match, 7 kind, 8 side.
+    fs = HeapBuf(10)
+    hint_witness(fs[1:9], "ca_fds")
+    ca_open(kb, cs, fs, 8, DQ_KFACT0, DQ_KFACT1)
+    fm = HeapBuf(10)
+    lb = StackBuf(4)
+    if wd == 1:
+        assert fs[GEN ** 7] == 3
+        lb[0] = CA_LVD
+        lb[1] = GEN ** 4
+        lb[2] = 0
+        lb[3] = 0
+    else:
+        assert fs[GEN ** 7] == 2
+        xm = hint_witness("ca_dmatch")
+        cm = ca_child(cv, ncg, xm, 24)
+        hint_witness(fm[1:9], "ca_fdm")
+        ca_open(kb, cm, fm, 8, DQ_KFACT0, DQ_KFACT1)
+        assert fm[GEN ** 5] == fs[GEN ** 5]
+        assert fm[GEN ** 6] == fs[GEN ** 6]
+        mk = fm[GEN ** 7]
+        assert mk * mk == mk
+        sd = fm[GEN ** 8]
+        assert sd * sd == sd
+        lb[0] = CA_LAW + sd * (CA_LBW + CA_LAW)
+        lb[1] = GEN ** 6
+        lb[2] = fm[GEN ** 3]
+        lb[3] = fm[GEN ** 4]
+    # K_start = H(computed-start/v1 || K_match).
+    kt = HeapBuf(6)
+    kt[1] = 0
+    kt[GEN] = CA_KST0
+    kt[GEN ** 2] = CA_KST1
+    kt[GEN ** 3] = fs[GEN ** 5]
+    kt[GEN ** 4] = fs[GEN ** 6]
+    kt[GEN ** 5] = 0
+    st = kb * GEN ** SK_E0
+    k1 = ss_run(st, kt, GEN ** 16, GEN ** 29)
+    k2 = ss_run(k1, kt, GEN ** 48, GEN ** 32)
+    ks = ss_final(k2)
+    own[GEN ** 0] = 35
+    own[GEN ** 1] = 0
+    own[GEN ** 2] = fs[GEN ** 5]
+    own[GEN ** 3] = fs[GEN ** 6]
+    own[GEN ** 4] = ks[0]
+    own[GEN ** 5] = ks[1]
+    own[GEN ** 6] = fs[GEN ** 3]
+    own[GEN ** 7] = fs[GEN ** 4]
+    own[GEN ** 8] = lb[2]
+    own[GEN ** 9] = lb[3]
+    own[GEN ** 10] = lb[0]
+    for i in unroll(11, 14):
+        own[GEN ** i] = 0
+    own[GEN ** 14] = lb[1]
+    for i in unroll(15, EC_CELLS):
+        own[GEN ** i] = 0
+    return
+
+
+def ca_cons(cv, ncg, own):
+    kb = HeapBuf(SS_SW)
+    for i in unroll(0, SS_SW):
+        kb[GEN ** (SK_E0 + i)] = SS_E0[i]
+    xd = hint_witness("ca_cpair")
+    assert ncg != 1
+    assert log(xd) < log(ncg)
+    cd = cv * xd ** VS_ALL * GEN ** EC_OFF
+    assert cd[GEN ** 0] == 35
+    xt = hint_witness("ca_cterms")
+    ct = ca_child(cv, ncg, xt, 26)
+    # F_terms's 20 cells (sofi_terms_program::Resolved::fact_cells): 1 key, 3 address, 5 decodes, 6 g^(decodes +
+    # computed), 7 token, 9 K_verdict (K_match for computed terms), 11 the query (four cells), 15 g^|query|, 16 found,
+    # 17 the recipient's G, 19 its DevID.
+    ft = HeapBuf(22)
+    hint_witness(ft[1:21], "ca_fterms")
+    ca_open(kb, ct, ft, 20, TE_KFACT0, TE_KFACT1)
+    assert ft[GEN ** 5] == 1
+    assert ft[GEN ** 6] == GEN ** 2
+    assert ft[GEN ** 9] == cd[GEN ** 2]
+    assert ft[GEN ** 10] == cd[GEN ** 3]
+    for i in unroll(0, 5):
+        assert ft[GEN ** (11 + i)] == cd[GEN ** (10 + i)]
+    assert ft[GEN ** 16] == 1
+    own[GEN ** 0] = 36
+    own[GEN ** 1] = 0
+    own[GEN ** 2] = ft[GEN ** 3]
+    own[GEN ** 3] = ft[GEN ** 4]
+    own[GEN ** 4] = ft[GEN ** 7]
+    own[GEN ** 5] = ft[GEN ** 8]
+    for i in unroll(0, 8):
+        own[GEN ** (6 + i)] = cd[GEN ** (2 + i)]
+    for i in unroll(0, 5):
+        own[GEN ** (14 + i)] = cd[GEN ** (10 + i)]
+    for i in unroll(0, 4):
+        own[GEN ** (19 + i)] = ft[GEN ** (17 + i)]
+    for i in unroll(23, EC_CELLS):
+        own[GEN ** i] = 0
+    return
+
+
+def ca_bind(cv, ncg, own):
+    xv = hint_witness("ca_bvalues")
+    assert ncg != 1
+    assert log(xv) < log(ncg)
+    c = cv * xv ** VS_ALL * GEN ** EC_OFF
+    assert c[GEN ** 0] == 32
+    assert c[GEN ** 15] == 1
+    assert c[GEN ** 23] == CA_CL_COMP
+    xk = hint_witness("ca_bcons")
+    assert log(xk) < log(ncg)
+    k = cv * xk ** VS_ALL * GEN ** EC_OFF
+    assert k[GEN ** 0] == 36
+    # The terms' address is the genesis state's three slots.
+    for i in unroll(0, 2):
+        assert k[GEN ** (2 + i)] == c[GEN ** (26 + i)]
+        assert k[GEN ** (2 + i)] == c[GEN ** (32 + i)]
+        assert k[GEN ** (2 + i)] == c[GEN ** (34 + i)]
+    vv = StackBuf(2)
+    if c[GEN ** 4] == 1:
+        vv[0] = c[GEN ** 7]
+        vv[1] = c[GEN ** 8]
+    else:
+        assert c[GEN ** 4] == GEN
+        vv[0] = c[GEN ** 9]
+        vv[1] = c[GEN ** 10]
+    z = c[GEN ** 28]
+    al = c[GEN ** 29]
+    # Piece 4's terms element (Ev tag 17): the vault, g^1 (escrow), the token, the cell (K_match), 0, found, the
+    # recipient's G and DevID.
+    e = HeapBuf(15)
+    e[1] = 17
+    e[GEN] = vv[0]
+    e[GEN ** 2] = vv[1]
+    e[GEN ** 3] = GEN
+    e[GEN ** 4] = k[GEN ** 4]
+    e[GEN ** 5] = k[GEN ** 5]
+    e[GEN ** 6] = k[GEN ** 6]
+    e[GEN ** 7] = k[GEN ** 7]
+    e[GEN ** 8] = 0
+    e[GEN ** 9] = 1
+    for i in unroll(0, 4):
+        e[GEN ** (10 + i)] = k[GEN ** (19 + i)]
+    h1 = ca_horner(al, e, 14)
+    # The outcome element (tag 64): the vault, the label (four cells, g^len), K_start, both cell-entry ids.
+    o = HeapBuf(15)
+    o[1] = 64
+    o[GEN] = vv[0]
+    o[GEN ** 2] = vv[1]
+    for i in unroll(0, 5):
+        o[GEN ** (3 + i)] = k[GEN ** (14 + i)]
+    for i in unroll(0, 6):
+        o[GEN ** (8 + i)] = k[GEN ** (8 + i)]
+    h2 = ca_horner(al, o, 14)
+    own[GEN ** 0] = 34
+    own[GEN ** 1] = 0
+    for i in unroll(2, 15):
+        own[GEN ** i] = c[GEN ** i]
+    own[GEN ** 15] = 0
+    for i in unroll(16, 30):
+        own[GEN ** i] = c[GEN ** i]
+    own[GEN ** 30] = c[GEN ** 30] * (z + h1)
+    own[GEN ** 31] = c[GEN ** 31] * (z + h2)
+    for i in unroll(32, 36):
+        own[GEN ** i] = c[GEN ** i]
     for i in unroll(36, EC_CELLS):
         own[GEN ** i] = 0
     return
