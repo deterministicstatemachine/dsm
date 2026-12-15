@@ -166,6 +166,19 @@ pub enum EconomicKind {
     /// Research build, the third program: a range of a policy object's read by its content address
     /// (`guests/sofi_object.py`), as `AuthoritySegment`, ending with F_obj.
     SofiObjectSegment,
+    /// Research build, the third program: the SoFi conditional carry at a conditional position q
+    /// (`guests/sofi_carry.py`, `vault_step::sofi_carry_program`): `position` q, `network`, `genesis`, `device`,
+    /// `root_prev` the parent's root (C_q's void root), `root` the root after, `claim_prev` P's parent digest,
+    /// `operation` the exercise's cell-entry id, `anchors` the parent's history root, `manifest` F's identity,
+    /// `authority` the authority fact, `claim` the 0x007A claim's cell-entry id, `owed` the ladder's facts (never zero
+    /// yet), `history` the history root with q's leaf; `witness`, `parent`, `proof` and `keys` zero (`keys` reserved).
+    SofiCarry,
+    /// Research build, the third program: the carry's facts (`ca_pair`, `vault_step::sofi_carry_program::pair_cells`):
+    /// F_claim and the exercise at the first leg's attempt cell, each opened once and compared, the cells the carry
+    /// reads stated as they are (`position` q, the digests in order the claim's id, G, DevID, F's identity, the
+    /// realize and void roots, P's parent digest, E, the legs' and attempts' digests, the key's two halves, the
+    /// exercise's id, then p with the closure setups' fingerprint, and g^(parent conditional) with zero).
+    SofiCarryFacts,
 }
 
 impl EconomicKind {
@@ -189,6 +202,8 @@ impl EconomicKind {
             Self::SofiSetupsSegment => 21,
             Self::SofiDuelSegment => 24,
             Self::SofiObjectSegment => 25,
+            Self::SofiCarry => 18,
+            Self::SofiCarryFacts => 19,
         }
     }
 
@@ -207,6 +222,8 @@ impl EconomicKind {
             21 => Some(Self::SofiSetupsSegment),
             24 => Some(Self::SofiDuelSegment),
             25 => Some(Self::SofiObjectSegment),
+            18 => Some(Self::SofiCarry),
+            19 => Some(Self::SofiCarryFacts),
             _ => None,
         }
     }

@@ -43,7 +43,7 @@ fn third_source(second: &str) -> String {
     let at = second.find(VAULT_STEPS).expect("the vault steps");
     let end = second.find(STATEMENT).expect("the node's statement");
     assert!(at < end && second.matches(VAULT_STEPS).count() == 1 && second.matches(STATEMENT).count() == 1);
-    let mut source = format!("{}{NO_VAULT_STEP}{SOFI_SLOT}{}", &second[..at], &second[end..]);
+    let mut source = format!("{}{NO_VAULT_STEP}{}{}", &second[..at], sofi_slot(), &second[end..]);
     for (at, with) in [
         (SOFI_CONSTS_AT.to_string(), format!("{SOFI_CONSTS_AT}{consts}\n")),
         ("\ndef main():".to_string(), format!("\n{defs}\n\ndef main():")),
@@ -52,6 +52,24 @@ fn third_source(second: &str) -> String {
         source = source.replacen(&at, &with, 1);
     }
     source
+}
+
+/// The SoFi slot with the conditional carry (mark 18, `sp_ca`) and its facts node (mark 19, `sp_cp`,
+/// `guests/sofi_carry.py`) beside the segment pieces: neither reads bytes or states a range; every other node of the slot is [`SOFI_SLOT`]'s, unchanged.
+fn sofi_slot() -> String {
+    let head = "    # ---- the SoFi slot ----\n    own_econ = own_vault * GEN ** EC_OFF\n    sx_tab_fill0(tabs)\n    sx_tab_fill123(tabs)\n";
+    let rest = SOFI_SLOT.strip_prefix(head).expect("the SoFi slot's head");
+    let mut out = format!(
+        "{head}    sp_ca = hint_witness(\"sp_ca\")\n    assert sp_ca * sp_ca == sp_ca\n    sp_cp = hint_witness(\"sp_cp\")\n    assert sp_cp * sp_cp == sp_cp\n    assert sp_ca * sp_cp == 0\n    if sp_ca == 1:\n        ca_carry(child_vaults, n_children_g, own_econ)\n    elif sp_cp == 1:\n        ca_pair(child_vaults, n_children_g, own_econ)\n    else:\n"
+    );
+    for line in rest.lines() {
+        if line.is_empty() {
+            out.push('\n');
+        } else {
+            out += &format!("    {line}\n");
+        }
+    }
+    out
 }
 
 /// The SoFi pieces' constants and functions, in the order they build on each other.
@@ -63,6 +81,7 @@ fn sofi_parts() -> Vec<(String, String)> {
         vault_step::sofi_setups_program::parts(),
         vault_step::sofi_duel_program::parts(),
         vault_step::sofi_object_program::parts(),
+        vault_step::sofi_carry_program::parts(),
     ]
 }
 
@@ -74,6 +93,7 @@ pub(super) fn sofi_placeholders() -> std::collections::BTreeMap<String, String> 
     map.extend(vault_step::sofi_setups_program::placeholders());
     map.extend(vault_step::sofi_duel_program::placeholders());
     map.extend(vault_step::sofi_object_program::placeholders());
+    map.extend(vault_step::sofi_carry_program::placeholders());
     map
 }
 

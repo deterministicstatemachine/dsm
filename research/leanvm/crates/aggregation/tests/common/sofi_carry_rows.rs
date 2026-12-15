@@ -1,0 +1,169 @@
+// Shared by the conditional carry's tests (tests/sofi_carry.rs and the crate's own `sofi_carry_tests`): the rows'
+// three runs over `reserve_vectors/vectors/sofi_route.bin` and the parent each carry names.
+use aggregation::sofi::{Part, Proven};
+use isa::{Prover, Stats};
+use lean_vm_core::StableProver;
+use vault_step::econ::vector_fields;
+use vault_step::history::{Entry, Fixed};
+use vault_step::program::cells;
+use vault_step::reference::{D32, h};
+use vault_step::sofi_carry_program::{self as ca, Authority, Parent};
+use vault_step::sofi_claim_program as cp;
+use vault_step::sofi_exercise_program::{self as xp, Plan, arm};
+use vault_step::sofi_setups_program::{self as sp, LegFetch, Trader};
+
+const VECTOR: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_route.bin");
+const STEP_BOUND: u32 = 16_830;
+const GATE: usize = 1 << 24;
+const NETWORK: D32 = [0x4E; 32];
+
+type Fields = std::collections::BTreeMap<&'static str, &'static [u8]>;
+
+fn committed_of(memory: usize, rows: [usize; 7]) -> usize {
+    let l = lean_vm_core::cpu::layout_of(19, memory.next_power_of_two().trailing_zeros() as usize, rows);
+    l.placements.iter().filter(|p| p.n_vars != usize::MAX).map(|p| 1usize << p.n_vars).sum()
+}
+
+fn at_bound(s: &Stats, key: &[u8; 64], m: &D32, sig: &[u8]) -> usize {
+    let walk = vault_step::spx::walk(key, m, sig);
+    let (mut message, mut steps, mut d15) = (walk.fors_pk, 0u32, 0u32);
+    for root in &walk.roots {
+        let digits = vault_step::spx::wots_digits(&message);
+        steps += digits.iter().map(|d| 15 - d).sum::<u32>();
+        d15 += digits.iter().filter(|&&d| d == 15).count() as u32;
+        message = *root;
+    }
+    let mut rows = s.table_heights;
+    rows[6] += (STEP_BOUND - steps) as usize;
+    rows[4] += d15 as usize;
+    rows[1] -= 2 * d15 as usize;
+    let jump = committed_of(s.memory_used, rows);
+    rows[1] += 2 * 1088;
+    jump.max(committed_of(s.memory_used, rows))
+}
+
+/// The key, signed digest and signature's first byte of the signature exercise segment `k` verifies, if any.
+fn x_signature_in(e: &[u8], plan: &Plan, k: usize) -> Option<([u8; 64], D32, usize)> {
+    let seg = &plan.segments[k];
+    let mut s = seg.from.clone();
+    for t in &seg.steps {
+        if s.at == arm::F_SIGNATURE {
+            return Some((s.key, s.m_f, s.p as usize));
+        }
+        let until = (t.arm == arm::SKIP).then_some(s.p + t.take);
+        s.step(e, None, until, None)?;
+    }
+    None
+}
+
+/// F's signature's bytes in the claim: after F's body, its algorithm and its length.
+fn f_signature(claim: &[u8]) -> &[u8] {
+    let lb = u32::from_be_bytes(claim[14..18].try_into().unwrap()) as usize;
+    let at = 18 + lb + 6;
+    &claim[at..at + vault_step::spx::SIG_BYTES]
+}
+
+/// The trader's history over positions 1 ..= p (the claims at the setups' positions among them), the fetch the
+/// validation makes under it, and the parent named by its fields: that history, leaf q's siblings and an authority
+/// fact of F's key for this register.
+pub fn fetch(f: &Fields, name: &str, closure: bool) -> (Trader, Vec<LegFetch>, Parent) {
+    let g = |k: String| f[format!("{name}_{k}").as_str()];
+    let c = cp::resolve(g("claim".into())).expect("the row's claim is one Core accepts");
+    let n = u32::from_be_bytes(g("legs".into()).try_into().expect("a u32")) as usize;
+    let held: Vec<(u64, Vec<u8>)> = (0..n)
+        .map(|i| (u64::from_be_bytes(g(format!("setup_pos{i}")).try_into().expect("a u64")), g(format!("setup_claim{i}")).to_vec()))
+        .collect();
+    let entry = |q: u64| -> Entry {
+        let (cid, root) = match held.iter().find(|(p, _)| *p == q) {
+            Some((_, b)) => (h(vault_step::econ::TAG_CELL_ENTRY, &[b]), vault_step::econ::claim(b).expect("a claim").0.root),
+            None => (h(b"another claim", &[&q.to_be_bytes()]), [q as u8; 32]),
+        };
+        Entry { network: NETWORK, genesis: c.genesis, device: c.device, position: q, claim: cid, root }
+    };
+    let mut t = Fixed::default();
+    for q in 1..=c.precommit_position {
+        t.append(&entry(q));
+    }
+    let [z, al] = cells(&c.fulfillment_id);
+    let p = Trader { network: NETWORK, genesis: c.genesis, device: c.device, position: c.precommit_position, key: c.key, history: t.root(), z, al };
+    let legs = c
+        .legs
+        .iter()
+        .enumerate()
+        .map(|(i, l)| LegFetch {
+            vault_id: l.vault_id,
+            parent_root: l.parent_root,
+            setup: g(format!("setup{i}")).to_vec(),
+            claim: Some(held[i].1.clone()),
+            siblings: t.siblings(held[i].0),
+            closure,
+        })
+        .collect();
+    let authority = Authority {
+        addr: [0xA1; 32],
+        genesis: c.genesis,
+        device: c.device,
+        position: [0xA2; 32],
+        network: NETWORK,
+        key: c.key,
+        root_key: [0xA3; 64],
+        delegated_key: [0xA4; 64],
+        dd: [0xA5; 32],
+        td: [0xA6; 32],
+    };
+    let parent = Parent { history: t.root(), siblings: t.siblings(c.position), authority };
+    (p, legs, parent)
+}
+
+/// The three whole runs of a row, each proof checked under 2^24 at the bound; the worst words.
+pub fn runs(f: &Fields, name: &str) -> (cp::Resolved, xp::Resolved, sp::Resolved, Parent, [Proven; 3], usize) {
+    let claim = f[format!("{name}_claim").as_str()];
+    let e = f[format!("{name}_exercise").as_str()];
+    let mut worst = 0;
+    let mut check = |what: &str, part: Part, s: &Stats, w: usize, ms: u128| {
+        assert!(s.total_committed < GATE && w < GATE, "{name} {what} {part:?}: {w} committed words at the bound");
+        worst = worst.max(w);
+        eprintln!("CA {name:16} {what:8} {part:?}: committed={} bound={w} prove_ms={ms}", s.total_committed);
+    };
+    let cr = cp::resolve(claim).expect("Core accepts the row's claim");
+    let (cplan, co) = aggregation::sofi::claim::<StableProver>(claim).unwrap_or_else(|err| panic!("{name}: the claim: {err}"));
+    for (k, (s, ms)) in co.stats.iter().enumerate() {
+        let part = co.parts[k];
+        let signs = matches!(part, Part::Extends(i) | Part::Alone(i) if cplan.segments[i].steps.iter().any(|t| t.arm == cp::arm::F_SIGNATURE));
+        let w = if signs { at_bound(s, &cr.key, &cr.signing_digest, f_signature(claim)) } else { s.total_committed };
+        check("claim", part, s, w, *ms);
+    }
+    let (xr, xplan, xo) = aggregation::sofi::exercise::<StableProver>(e).unwrap_or_else(|err| panic!("{name}: the exercise: {err}"));
+    for (k, (s, ms)) in xo.stats.iter().enumerate() {
+        let part = xo.parts[k];
+        let w = match part {
+            Part::Extends(i) | Part::Alone(i) => match x_signature_in(e, &xplan, i) {
+                Some((key, m, at)) => at_bound(s, &key, &m, &e[at..at + vault_step::spx::SIG_BYTES]),
+                None => s.total_committed,
+            },
+            Part::Join(_) => s.total_committed,
+        };
+        check("exercise", part, s, w, *ms);
+    }
+    let (p, legs, parent) = fetch(f, name, name != "m_route");
+    let (sr, splan, so) = aggregation::sofi::setups::<StableProver>(&p, &legs).unwrap_or_else(|err| panic!("{name}: the setups: {err}"));
+    for (k, (s, ms)) in so.stats.iter().enumerate() {
+        let part = so.parts[k];
+        let w = match part {
+            Part::Extends(i) | Part::Alone(i) if matches!(splan.segs[i], sp::Seg::Leg(_)) => {
+                let read = &sr.reads[splan.leg_of(i)];
+                if read.closure {
+                    s.total_committed
+                } else {
+                    at_bound(s, &read.body.key, &sp::signing_digest(&read.body.bytes), &read.body.signature)
+                }
+            }
+            _ => s.total_committed,
+        };
+        check("setups", part, s, w, *ms);
+    }
+    eprintln!("CA {name:16} runs: claim {} proofs, exercise {}, setups {}", co.proofs.len(), xo.proofs.len(), so.proofs.len());
+    let kids = [co.run().clone(), xo.run().clone(), so.run().clone()];
+    (cr, xr, sr, parent, kids, worst)
+}
+

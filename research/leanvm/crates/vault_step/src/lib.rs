@@ -16,6 +16,7 @@ pub mod program;
 pub mod reference;
 pub mod release_seg_program;
 pub mod reserve;
+pub mod sofi_carry_program;
 pub mod sofi_claim_program;
 pub mod sofi_duel_program;
 pub mod sofi_exercise_program;

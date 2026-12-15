@@ -58,6 +58,8 @@ mod statement;
 pub mod successor;
 pub mod sofi;
 #[cfg(test)]
+mod sofi_carry_tests;
+#[cfg(test)]
 mod sofi_size;
 #[cfg(test)]
 mod tests;

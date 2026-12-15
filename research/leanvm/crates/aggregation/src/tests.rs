@@ -293,12 +293,22 @@ fn the_economic_program_is_pinned() {
 /// and release objects SoFi validation reads, each read to F_obj (class, address, decodes, content).
 /// `sp_m = 16 + sp_fold + 4 sp_ex + 5 sp_su + 8 sp_du + 9 sp_ob`, at most one piece. 292,699 instructions at 2^19.
 /// Was b4bb24fd8b9ebb93806502656e34684f854375e41766bde6c6e0470e621cfb3d.
+///
+/// On feat/sofi-carry, after the merge of feat/reserve-lineage-carry (5c6e9f4d8, which left this program as it was):
+///
+/// Re-pinned for the conditional carry (S1, `guests/sofi_carry.py`): the carry's facts node (mark 19, `sp_cp`), F_claim
+/// and the exercise each opened once and compared (F, P, E, the legs, the records at F's attempts, P's parent
+/// reference, T° at q with C_q's void root, the fold's root C_q's realize root), and the carry (mark 18, `sp_ca`)
+/// over it and the setups' run (P's trader, key and legs, the closure setups' fingerprints with z and al F's identity,
+/// both Invalid bits clear, the parent's history and authority fact named, F's key the authority's, q's history leaf
+/// written, the ladder's facts owed). 292,570 instructions (298,564 compiled for 2^19). Was
+/// 4c1c7ca5c3e4e196d1005fab24978cd8ddf42cbd7e8b6760afbb496232311f1e.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "4c1c7ca5c3e4e196d1005fab24978cd8ddf42cbd7e8b6760afbb496232311f1e";
+const THIRD_PROGRAM_IV: &str = "269983555dfe9fec07cfbe533ff382d20d1edc8c48805b6a5675abb18afc824a";
 
 const SECOND_PROGRAM_IV: &str = "9e7375520cf08d3d07a917c11c306bc80bd668df1ac4aeabb35318a08d3100bb";
 
