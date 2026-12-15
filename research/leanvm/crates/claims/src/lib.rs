@@ -160,6 +160,9 @@ pub enum EconomicKind {
     /// Research build, the third program: a range of the setups a conditional position's validation fetches, one leg
     /// a segment (`guests/sofi_setups.py`), as `AuthoritySegment`, ending with the setups' fact.
     SofiSetupsSegment,
+    /// Research build, the third program: a range of the computed-escrow match cell's read (`guests/sofi_duel.py`),
+    /// as `AuthoritySegment`, ending with F_duel.
+    SofiDuelSegment,
 }
 
 impl EconomicKind {
@@ -181,6 +184,7 @@ impl EconomicKind {
             Self::SofiFoldSegment => 17,
             Self::SofiExerciseSegment => 20,
             Self::SofiSetupsSegment => 21,
+            Self::SofiDuelSegment => 24,
         }
     }
 
@@ -197,6 +201,7 @@ impl EconomicKind {
             17 => Some(Self::SofiFoldSegment),
             20 => Some(Self::SofiExerciseSegment),
             21 => Some(Self::SofiSetupsSegment),
+            24 => Some(Self::SofiDuelSegment),
             _ => None,
         }
     }

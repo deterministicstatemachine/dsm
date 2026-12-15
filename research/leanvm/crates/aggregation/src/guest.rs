@@ -61,6 +61,7 @@ fn sofi_parts() -> Vec<(String, String)> {
         vault_step::sofi_fold_program::parts(),
         vault_step::sofi_exercise_program::parts(),
         vault_step::sofi_setups_program::parts(),
+        vault_step::sofi_duel_program::parts(),
     ]
 }
 
@@ -70,6 +71,7 @@ pub(super) fn sofi_placeholders() -> std::collections::BTreeMap<String, String> 
     map.extend(vault_step::sofi_fold_program::placeholders());
     map.extend(vault_step::sofi_exercise_program::placeholders());
     map.extend(vault_step::sofi_setups_program::placeholders());
+    map.extend(vault_step::sofi_duel_program::placeholders());
     map
 }
 
@@ -110,8 +112,13 @@ const SOFI_SLOT: &str = r#"    # ---- the SoFi slot ----
     sp_su = hint_witness("sp_su")
     assert sp_su * sp_su == sp_su
     assert sp_su * (sp_fold + sp_ex) == 0
-    # 16 + sp_fold + 4 sp_ex + 5 sp_su: 16, 17, 20 or 21 (the field's sums of 10000 with 00001, 00100 or 00101).
-    sp_m = 16 + sp_fold + 4 * sp_ex + 5 * sp_su
+    sp_du = hint_witness("sp_du")
+    assert sp_du * sp_du == sp_du
+    assert sp_du * (sp_fold + sp_ex) == 0
+    assert sp_du * sp_su == 0
+    # 16 + sp_fold + 4 sp_ex + 5 sp_su + 8 sp_du: 16, 17, 20, 21 or 24 (the field's sums of 10000 with 00001, 00100,
+    # 00101 or 01000).
+    sp_m = 16 + sp_fold + 4 * sp_ex + 5 * sp_su + 8 * sp_du
     sp_j = hint_witness("sp_join")
     own_econ[GEN ** 0] = sp_m
     own_econ[GEN ** 1] = 0
@@ -145,6 +152,14 @@ const SOFI_SLOT: &str = r#"    # ---- the SoFi slot ----
             sp_o[3] = su_i1
             sp_o[4] = su_o0
             sp_o[5] = su_o1
+        elif sp_du == 1:
+            dq_f, dq_l, dq_i0, dq_i1, dq_o0, dq_o1 = dq_segment()
+            sp_o[0] = dq_f
+            sp_o[1] = dq_l
+            sp_o[2] = dq_i0
+            sp_o[3] = dq_i1
+            sp_o[4] = dq_o0
+            sp_o[5] = dq_o1
         elif sp_ex == 1:
             ex_f, ex_l, ex_i0, ex_i1, ex_o0, ex_o1 = ex_segment()
             sp_o[0] = ex_f

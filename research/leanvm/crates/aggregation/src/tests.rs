@@ -238,12 +238,29 @@ fn the_economic_program_is_pinned() {
 /// leg's (the claim program's steps and lazy streams over a variable source buffer, F''s signature not verified
 /// again, the claim's membership in the history at its end) and C_q's reference derived from it as Core derives it.
 /// 272,378 instructions at 2^19. Was 2ab7edf7ca16696e7b25cba82ef675545293c313a00889f00b8910803cc4745b.
+///
+/// On feat/sofi-duel, from the same 247beea6... base:
+///
+/// Re-pinned for computed escrow (`guests/sofi_duel.py`, mark 24, the slot's piece named by `sp_du`): the match
+/// cell's occupant read in segments, `wildstate-duel` v1 played in the proof, each signature verified in the segment
+/// holding its bytes, F_duel stated. 282,172 instructions at 2^19. Was
+/// 247beea662368e29de52ff4037469b6f00a3a78a9cbbe7f0c3abbd3f2f3298c7.
+///
+/// Re-pinned for the start cell's `0x006B MatchStart` (a Start's two readies and reveals, a Withdraw's signature,
+/// each signature in its own segment; F_duel's kind 2 or 3) and for the equivocation proof reading no program (Core's
+/// `equivocation_authority` reads none; the program pin is the transcript's alone). 283,781 instructions at 2^19.
+/// Was f91561c8345f346a110e58818bd02bf930b3b8f5aff40ea7eb27d2f12361759e.
+///
+/// Re-pinned for the merge of feat/sofi-duel (9e3da4d9d) into feat/sofi-proofs: the slot holds both the setups
+/// (mark 21, `sp_su`) and computed escrow (mark 24, `sp_du`), `sp_m = 16 + sp_fold + 4 sp_ex + 5 sp_su + 8 sp_du`,
+/// at most one of them. 290,217 instructions at 2^19. Was 6238f65cc27e200f3c667056ca1fa4ee3b5606cb177b663facd5372c06d0bb64
+/// (feat/sofi-proofs) and bb7a15013bde19dc6cde2ecf5d375468cafcd1ab4b7f50aa5f8f9e6440134975 (feat/sofi-duel).
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "6238f65cc27e200f3c667056ca1fa4ee3b5606cb177b663facd5372c06d0bb64";
+const THIRD_PROGRAM_IV: &str = "920f8ada1f058e820e6863a573ec8aa517cfcf519006a1806ac75818269067c5";
 
 const SECOND_PROGRAM_IV: &str = "4b78e77f03b8a77b07a11acc6696c357222e273dbc731cb3ea12911d6818e3c7";
 
