@@ -270,12 +270,17 @@ fn the_economic_program_is_pinned() {
 /// each read to F_terms (address, decodes, token, K_verdict, the queried outcome's branch and recipient), every
 /// refusal of Core's decoder named by the prover and checked. `sp_m = ... + 9 sp_ob + 10 sp_te`, at most one piece.
 /// 300,228 instructions compiled for 2^19. Was 4c1c7ca5c3e4e196d1005fab24978cd8ddf42cbd7e8b6760afbb496232311f1e.
+///
+/// Re-pinned for computed escrow terms (0x0067) as the terms program's second kind (mark 26, kind g^2): the 560-byte
+/// layout's fixed bytes, distinct session keys, tau_c over the 268-byte table and K_match in K_verdict's cells, the
+/// query one of a-wins, b-wins, void or none; a decode refused by one named rule. 301,979 instructions compiled for
+/// 2^19. Was 683baf18af0d0abd529bcdb21ab48d5dafccddebbca8e0e5f5b3fe64c3dfa7f3.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "683baf18af0d0abd529bcdb21ab48d5dafccddebbca8e0e5f5b3fe64c3dfa7f3";
+const THIRD_PROGRAM_IV: &str = "6e5317143692fd13dca6ded6dd1bf47ccc0b4d887e1a480a645631a59a61a77a";
 
 const SECOND_PROGRAM_IV: &str = "4b78e77f03b8a77b07a11acc6696c357222e273dbc731cb3ea12911d6818e3c7";
 

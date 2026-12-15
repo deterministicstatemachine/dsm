@@ -1,6 +1,7 @@
 //! Research build: the SoFi escrow-terms program (`guests/sofi_terms.py`, `vault_step::sofi_terms_program`).
 //!
-//! The rows are `reserve_vectors/vectors/sofi_terms.bin`'s, each an escrow vault's slots, the bytes Core's evidence
+//! The rows are `reserve_vectors/vectors/sofi_terms.bin`'s (signed terms) and `sofi_computed_terms.bin`'s (computed
+//! terms, 0x0067), each an escrow vault's slots, the bytes Core's evidence
 //! holds under them, the operation and the outcome a release names, with Core's verdict. The reference states each
 //! object's fact (`resolve`), and the reader's rule over it (`terms_rule`) gives Core's verdict on every row. Every
 //! object is read in segments by the program to its fact, and a read claiming the bytes decode when they do not, or the
@@ -12,6 +13,8 @@ use vault_step::econ::vector_fields;
 use vault_step::sofi_terms_program::{self as tp, Plan, Streams, read_bytes, resolve, statement, terms_rule};
 
 const VECTOR: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_terms.bin");
+const COMPUTED: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_computed_terms.bin");
+const DUEL: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_duel.bin");
 
 const SEG_MAIN: &str = r#"
 def main():
@@ -76,7 +79,11 @@ pub struct Row {
 }
 
 fn rows() -> Vec<Row> {
-    let f = vector_fields(VECTOR).expect("the vector's fields");
+    rows_of(VECTOR)
+}
+
+fn rows_of(vector: &[u8]) -> Vec<Row> {
+    let f = vector_fields(vector).expect("the vector's fields");
     let names: Vec<String> = std::str::from_utf8(f["rows"]).unwrap().split(',').map(str::to_string).collect();
     names
         .into_iter()
@@ -123,10 +130,53 @@ fn sofi_terms_reference_gives_cores_verdict_on_every_row() {
 }
 
 #[test]
+fn sofi_computed_terms_reference_gives_cores_verdict_on_every_row() {
+    let all = rows_of(COMPUTED);
+    assert_eq!(all.len(), 23);
+    for row in &all {
+        let fact = row.m.as_ref().map(|m| resolve(m, &row.query).expect("a fact"));
+        eprintln!("SC {:18} reader: {:?}  Core: {}", row.name, terms_rule(row.slots, fact.as_ref(), row.release), row.core);
+        assert!(agrees(row, fact.as_ref()), "{}: the reader's verdict is Core's", row.name);
+        if let Some(f) = &fact {
+            assert_eq!(f.computed, f.decodes, "{}: a decoding row of computed terms is computed", row.name);
+        }
+    }
+}
+
+/// The computed terms' `K_match` is the match cell a duel fact names (mark 24): row `c_duel` carries the `Y` and the
+/// table of `sofi_duel.bin`'s row `v00`, and the reference's `K_match` is that row's cell, Core's, and the duel
+/// program's `match_cell` of the match's own bytes.
+#[test]
+fn sofi_computed_terms_k_match_is_the_duel_facts_match_cell() {
+    let f = vector_fields(COMPUTED).expect("the vector's fields");
+    let duel = vector_fields(DUEL).expect("the duel vector's fields");
+    let row = rows_of(COMPUTED).into_iter().find(|r| r.name == "c_duel").expect("the row");
+    let terms = resolve(row.m.as_ref().expect("bytes"), &row.query).expect("a fact");
+    assert!(terms.decodes && terms.computed);
+    let duel_row = std::str::from_utf8(f["c_duel_row"]).expect("a row name");
+    let fact = vault_step::sofi_duel_program::resolve(duel[format!("{duel_row}_bytes").as_str()]).expect("a duel fact");
+    assert_eq!(terms.k_verdict.as_slice(), f["c_duel_match"], "Core's K_match");
+    assert_eq!(terms.k_verdict.as_slice(), duel[format!("{duel_row}_cell").as_str()], "the duel row's cell");
+    assert_eq!(terms.k_verdict, fact.match_cell, "the duel fact's K_match");
+    let others: Vec<_> = rows_of(COMPUTED).into_iter().filter(|r| r.name == "c_a").collect();
+    let other = resolve(others[0].m.as_ref().expect("bytes"), &others[0].query).expect("a fact");
+    assert_ne!(other.k_verdict, fact.match_cell, "another match's terms name another cell");
+}
+
+#[test]
 fn sofi_terms_every_object_is_read_in_segments_and_a_forged_read_is_refused() {
+    read_all(rows(), "ST");
+}
+
+#[test]
+fn sofi_computed_terms_every_object_is_read_in_segments_and_a_forged_read_is_refused() {
+    read_all(rows_of(COMPUTED), "SC");
+}
+
+fn read_all(all: Vec<Row>, tag: &str) {
     let only: Option<Vec<String>> = std::env::var("ST_ROWS").ok().map(|v| v.split(',').map(str::to_string).collect());
     let (mut read, mut refused, mut worst_mem, mut worst_cycles) = (0, 0, 0, 0);
-    for row in rows().iter().filter(|r| only.as_ref().is_none_or(|o| o.contains(&r.name))) {
+    for row in all.iter().filter(|r| only.as_ref().is_none_or(|o| o.contains(&r.name))) {
         let Some(m) = &row.m else { continue };
         let r = resolve(m, &row.query).expect("a fact");
         let plan = Plan::planned(m, &row.query);
@@ -150,7 +200,7 @@ fn sofi_terms_every_object_is_read_in_segments_and_a_forged_read_is_refused() {
             match run_segment(m, &forged, k, io) {
                 Ok(_) => {}
                 Err(NoRun::Constraint(e)) => {
-                    eprintln!("ST {:18} forged decodes={} segment {k} refused: {e}", row.name, !r.decodes);
+                    eprintln!("{tag} {:18} forged decodes={} segment {k} refused: {e}", row.name, !r.decodes);
                     by_constraint += 1;
                 }
                 Err(NoRun::Other(e)) => panic!("{}: a forged read stops on something other than a constraint: {e}", row.name),
@@ -158,7 +208,7 @@ fn sofi_terms_every_object_is_read_in_segments_and_a_forged_read_is_refused() {
         }
         assert!(by_constraint > 0, "{}: a read claiming decodes={} runs", row.name, !r.decodes);
         refused += 1;
-        eprintln!("ST {:18} bytes={} segments={} decodes={} found={}", row.name, m.len() - 6, plan.segments.len(), r.decodes, r.recipient.is_some());
+        eprintln!("{tag} {:18} bytes={} segments={} decodes={} found={}", row.name, m.len() - 6, plan.segments.len(), r.decodes, r.recipient.is_some());
     }
-    eprintln!("ST {read} objects read, {refused} forged reads refused; worst segment cycles={worst_cycles} memory={worst_mem}");
+    eprintln!("{tag} {read} objects read, {refused} forged reads refused; worst segment cycles={worst_cycles} memory={worst_mem}");
 }

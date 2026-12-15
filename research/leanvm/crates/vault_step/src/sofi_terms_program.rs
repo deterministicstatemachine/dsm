@@ -11,12 +11,16 @@
 //!
 //! The reference here, [`resolve`], is what the program states of one object and one queried outcome: the address
 //! its bytes take, whether they decode, the token, `K_verdict`, whether a branch has the outcome and its recipient.
-//! It is checked against Core on every row of `research/reserve_vectors/vectors/sofi_terms.bin`; [`terms_rule`] is the
-//! fact's reader's rule. Computed terms (0x0067) are piece 1c's: no proof yet. Objects longer than 1 MiB need no
-//! proof: Core never holds one (`sofi_object_program`'s module comment).
+//! It is checked against Core on every row of `research/reserve_vectors/vectors/sofi_terms.bin` (signed terms) and
+//! `sofi_computed_terms.bin` (computed terms, 0x0067: `K_match` in `K_verdict`'s place, `computed::match_cell_of`);
+//! [`terms_rule`] is the fact's reader's rule. Objects longer than 1 MiB need no proof: Core never holds one
+//! (`sofi_object_program`'s module comment).
 
 use crate::program::{cells, gp, literal};
-use crate::reference::{D32, TAG_ESCROW_OUTCOME_TABLE, TAG_ESCROW_TERMS_OBJECT, TAG_ESCROW_VERDICT_CELL, h};
+use crate::reference::{
+    COMPUTED_LABELS, D32, TAG_ESCROW_COMPUTED_MATCH, TAG_ESCROW_COMPUTED_TABLE, TAG_ESCROW_OUTCOME_TABLE, TAG_ESCROW_TERMS_OBJECT,
+    TAG_ESCROW_VERDICT_CELL, h,
+};
 pub use crate::successor_seg_program::Streams;
 use crate::successor_seg_program::{byte_cells, stream_cells};
 use crate::successor_stream::Hash;
@@ -46,6 +50,57 @@ const MAX_BRANCHES: u32 = 16;
 const MAX_LABEL: u32 = 64;
 const MAX_SIGNERS: u32 = 4;
 const SIGNER_HEAD: [u8; 6] = [0x00, 0x02, 0x00, 0x00, 0x00, 0x40];
+/// Computed terms' one length: the head 68, the table 268, the count, `a-wins`, `b-wins` and `void` with recipients.
+pub const COMPUTED_LEN: usize = 560;
+/// Where computed terms' recipients start, by branch.
+const COMPUTED_RECIPIENT: [usize; 3] = [350, 424, 496];
+
+/// Computed terms' 48 fixed-place bytes, in the program's order (`TE_CFB`): (offset, byte).
+fn computed_fixed() -> Vec<(usize, u8)> {
+    let mut f = vec![];
+    let mut at = |o: usize, b: &[u8]| f.extend(b.iter().enumerate().map(|(j, x)| (o + j, *x)));
+    at(0, &[0x00, 0x67, 0x00, 0x02]);
+    at(132, &SIGNER_HEAD);
+    at(202, &SIGNER_HEAD);
+    at(336, &[0, 0, 0, 3, 0, 0, 0, 6]);
+    at(344, b"a-wins");
+    at(414, &[0, 0, 0, 6]);
+    at(418, b"b-wins");
+    at(488, &[0, 0, 0, 4]);
+    at(492, b"void");
+    f
+}
+
+/// The rule of computed terms (the class 00 67) that does not hold, if one does not: the length (0), the first fixed
+/// byte after the class that is not its own (1, its index in [`computed_fixed`]), the session keys equal (2).
+fn computed_fail(o: &[u8]) -> Option<(u64, usize)> {
+    if o.len() != COMPUTED_LEN {
+        return Some((0, 0));
+    }
+    if let Some(k) = computed_fixed().iter().enumerate().skip(2).find(|(_, (at, b))| o[*at] != *b).map(|(k, _)| k) {
+        return Some((1, k));
+    }
+    if o[138..202] == o[208..272] {
+        return Some((2, 0));
+    }
+    None
+}
+
+/// Whether `o` has computed terms' class (its first two bytes 00 67).
+fn is_computed(o: &[u8]) -> bool {
+    o.len() >= 2 && o[0] == 0 && o[1] == 0x67
+}
+
+/// Decoding computed terms' token, `K_match` and the branch `query` names.
+fn computed_values(o: &[u8], query: &[u8]) -> (D32, D32, Option<(D32, D32)>) {
+    let y: D32 = o[36..68].try_into().expect("32");
+    let tau_c = h(TAG_ESCROW_COMPUTED_TABLE, &[&o[68..336]]);
+    let found = COMPUTED_LABELS.iter().position(|l| *l == query).map(|i| {
+        let r = COMPUTED_RECIPIENT[i];
+        (o[r..r + 32].try_into().expect("32"), o[r + 32..r + 64].try_into().expect("32"))
+    });
+    (o[4..36].try_into().expect("32"), h(TAG_ESCROW_COMPUTED_MATCH, &[&y, &tau_c]), found)
+}
 
 /// What the read states of one object and one queried outcome.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,7 +108,10 @@ pub struct Resolved {
     /// `terms_address_of(bytes)`.
     pub address: D32,
     pub decodes: bool,
+    /// Computed terms (0x0067) that decode: `k_verdict` holds `K_match`.
+    pub computed: bool,
     pub token: D32,
+    /// `K_verdict`, or for computed terms `K_match` (`computed::match_cell_of`).
     pub k_verdict: D32,
     /// The queried outcome (at most 64 bytes).
     pub query: Vec<u8>,
@@ -208,12 +266,18 @@ pub fn resolve(m: &[u8], query: &[u8]) -> Result<Resolved, Refused> {
         return Err("a query longer than any label");
     }
     let o = &m[6..];
-    if o.len() >= 2 && u16::from_be_bytes([o[0], o[1]]) == COMPUTED {
-        return Err("computed terms (piece 1c)");
-    }
     let address = h(crate::sofi_exercise_program::TAG_STORAGE_OBJECT, &[TAG_ESCROW_TERMS_OBJECT, &h(TAG_ESCROW_TERMS_OBJECT, &[o])]);
+    let mut r =
+        Resolved { address, decodes: false, computed: false, token: [0; 32], k_verdict: [0; 32], query: query.to_vec(), recipient: None };
+    if is_computed(o) {
+        if computed_fail(o).is_none() {
+            (r.token, r.k_verdict, r.recipient) = computed_values(o, query);
+            r.decodes = true;
+            r.computed = true;
+        }
+        return Ok(r);
+    }
     let (_, branches, fail) = walk(o);
-    let mut r = Resolved { address, decodes: false, token: [0; 32], k_verdict: [0; 32], query: query.to_vec(), recipient: None };
     if fail.is_none() {
         r.decodes = true;
         r.token = o[4..36].try_into().expect("32");
@@ -251,7 +315,7 @@ impl Resolved {
         let mut c = cells(&h(TAG_FACT, &[])).to_vec();
         c.extend(cells(&self.address));
         c.push(F128::new(u64::from(self.decodes), 0));
-        c.push(gp(u64::from(self.decodes)));
+        c.push(gp(u64::from(self.decodes) + u64::from(self.computed)));
         c.extend(cells(&self.token));
         c.extend(cells(&self.k_verdict));
         c.extend(label_cells(&self.query));
@@ -336,6 +400,9 @@ pub fn placeholders() -> BTreeMap<String, String> {
     );
     out.insert("TE_T0_PLACEHOLDER".into(), cell_list(&stream_cells(&Hash::tagged(TAG_ESCROW_OUTCOME_TABLE))));
     out.insert("TE_K0_PLACEHOLDER".into(), cell_list(&stream_cells(&Hash::tagged(TAG_ESCROW_VERDICT_CELL))));
+    out.insert("TE_C0_PLACEHOLDER".into(), cell_list(&stream_cells(&Hash::tagged(TAG_ESCROW_COMPUTED_TABLE))));
+    out.insert("TE_M0_PLACEHOLDER".into(), cell_list(&stream_cells(&Hash::tagged(TAG_ESCROW_COMPUTED_MATCH))));
+    out.insert("TE_LW_PLACEHOLDER".into(), cell_list(&COMPUTED_LABELS.iter().map(|l| label_cells(l)[0]).collect::<Vec<_>>()));
     out
 }
 
@@ -444,27 +511,55 @@ fn lt_hint(a: &[u8], b: &[u8]) -> Vec<F128> {
     (0..64).map(|k| F128::new(u64::from(k < d), 0)).collect()
 }
 
+/// `te_chead`'s hints for computed terms' bytes `o` (zero past their end) and `query`: the session keys' first cell
+/// that differs (cell 0 and no inverse there is when they agree: a claimed read of such bytes is refused there); the
+/// query's label, or none of the three with each one's difference.
+fn computed_hints(o: &[u8], query: &[u8], out: &mut Vec<(String, Vec<F128>)>) {
+    let (z, one) = (F128::new(0, 0), F128::new(1, 0));
+    let at = |a: usize| -> Vec<u8> { (a..a + 64).map(|i| o.get(i).copied().unwrap_or(0)).collect() };
+    let (ka, kb) = (byte_cells(&at(138)), byte_cells(&at(208)));
+    let c = (0..4).find(|&c| ka[c] != kb[c]);
+    let mut sel = vec![z; 4];
+    sel[c.unwrap_or(0)] = one;
+    out.push(("te_ks".into(), sel));
+    out.push(("te_inv".into(), vec![c.map_or(one, |c| inv(ka[c], kb[c]))]));
+    match COMPUTED_LABELS.iter().position(|l| *l == query) {
+        Some(i) => out.push(("te_cq".into(), vec![gp(i as u64)])),
+        None => {
+            out.push(("te_cq".into(), vec![gp(3)]));
+            for l in COMPUTED_LABELS {
+                qne_hints(l, query, out);
+            }
+        }
+    }
+}
+
 /// `te_good`'s hints for the query against a branch's label: `te_eq`, and when they differ the first cell (or the
 /// length) that does, with its inverse.
 fn query_hints(label: &[u8], query: &[u8], out: &mut Vec<(String, Vec<F128>)>) {
-    let (z, one) = (F128::new(0, 0), F128::new(1, 0));
     let eq = label == query;
     out.push(("te_eq".into(), vec![F128::new(u64::from(eq), 0)]));
     if !eq {
-        let lc = label_cells(label);
-        let qc = label_cells(query);
-        let mut sel = vec![z; 5];
-        let d = if label.len() != query.len() {
-            sel[0] = one;
-            inv(gp(label.len() as u64), gp(query.len() as u64))
-        } else {
-            let c = (0..4).find(|&c| lc[c] != qc[c]).expect("a cell differs");
-            sel[c + 1] = one;
-            inv(lc[c], qc[c])
-        };
-        out.push(("te_qs".into(), sel));
-        out.push(("te_inv".into(), vec![d]));
+        qne_hints(label, query, out);
     }
+}
+
+/// `te_qs` and `te_inv` for a query that is not `label`: the length, else the first cell, that differs.
+fn qne_hints(label: &[u8], query: &[u8], out: &mut Vec<(String, Vec<F128>)>) {
+    let (z, one) = (F128::new(0, 0), F128::new(1, 0));
+    let lc = label_cells(label);
+    let qc = label_cells(query);
+    let mut sel = vec![z; 5];
+    let d = if label.len() != query.len() {
+        sel[0] = one;
+        inv(gp(label.len() as u64), gp(query.len() as u64))
+    } else {
+        let c = (0..4).find(|&c| lc[c] != qc[c]).expect("a cell differs");
+        sel[c + 1] = one;
+        inv(lc[c], qc[c])
+    };
+    out.push(("te_qs".into(), sel));
+    out.push(("te_inv".into(), vec![d]));
 }
 
 impl Image {
@@ -552,6 +647,67 @@ impl Image {
         out
     }
 
+    /// The head step over computed terms `o` (the class 00 67): when they decode the whole object is read here
+    /// (`te_chead`), else the prover names a rule that fails (`te_cfail`, reason 6).
+    fn computed_head(&mut self, o: &[u8], query: &[u8], out: &mut Vec<(String, Vec<F128>)>) {
+        let (z, one) = (F128::new(0, 0), F128::new(1, 0));
+        let obj = M_OFF + 6;
+        match computed_fail(o) {
+            None => {
+                out.push(("te_ok".into(), vec![one]));
+                out.push(("te_ck".into(), vec![one]));
+                computed_hints(o, query, out);
+                let (token, k, found) = computed_values(o, query);
+                self.p = self.end;
+                self.at = at::BODY;
+                self.ok = true;
+                self.left = 0;
+                self.tau = None;
+                self.yk = k;
+                self.token = token;
+                self.found = found;
+                self.kind = 2;
+                self.stream.absorb(o);
+            }
+            Some((cw, k)) => {
+                out.push(("te_ok".into(), vec![z]));
+                out.push(("te_why".into(), vec![gp(6)]));
+                out.push(("te_cw".into(), vec![gp(cw)]));
+                match cw {
+                    0 => out.push(("te_inv".into(), vec![inv(gp(o.len() as u64), gp(COMPUTED_LEN as u64))])),
+                    1 => {
+                        let (at, b) = computed_fixed()[k];
+                        let mut sel = vec![z; 48];
+                        sel[k] = one;
+                        out.push(("te_cb".into(), sel));
+                        out.push(("te_inv".into(), vec![inv(gp(u64::from(o[at])), gp(u64::from(b)))]));
+                    }
+                    _ => {}
+                }
+                self.p = obj;
+                self.fail_to_body();
+            }
+        }
+    }
+
+    /// For the refusal tests only: the head's hints claiming the bytes decode, each of the claimed path's taken from
+    /// M's bytes as they stand (the kind by the class bytes).
+    pub fn claimed_head_hints(&self, mm: &[u8], query: &[u8]) -> Vec<(String, Vec<F128>)> {
+        let byte = |i: u64| mm.get(i as usize).copied().unwrap_or(0);
+        let obj = M_OFF + 6;
+        let len = u64::from(u32::from_be_bytes([byte(18), byte(19), byte(20), byte(21)]));
+        let o: Vec<u8> = (obj..obj + len).map(byte).collect();
+        let one = F128::new(1, 0);
+        let mut out: Vec<(String, Vec<F128>)> =
+            vec![("te_q".into(), label_cells(query)), ("te_ql".into(), vec![gp(query.len() as u64)]), ("te_ok".into(), vec![one])];
+        let computed = is_computed(&o);
+        out.push(("te_ck".into(), vec![F128::new(u64::from(computed), 0)]));
+        if computed {
+            computed_hints(&o, query, &mut out);
+        }
+        out
+    }
+
     fn fail_to_body(&mut self) {
         self.at = at::BODY;
         self.ok = false;
@@ -583,6 +739,15 @@ impl Image {
                 self.query = query.to_vec();
                 out.push(("te_q".into(), label_cells(query)));
                 out.push(("te_ql".into(), vec![gp(query.len() as u64)]));
+                if is_computed(&o) {
+                    self.computed_head(&o, query, &mut out);
+                    if let Some(w) = hints {
+                        for (name, entry) in out {
+                            w.push(&name, entry);
+                        }
+                    }
+                    return Some(Step { arm: arm::HEAD, to: self.p });
+                }
                 let (n, _, fail) = walk(&o);
                 let head_fail = match &fail {
                     Some(Fail::Head(r)) => Some(*r),
@@ -591,6 +756,7 @@ impl Image {
                 out.push(("te_ok".into(), vec![bit(head_fail.is_none())]));
                 match head_fail {
                     None => {
+                        out.push(("te_ck".into(), vec![z]));
                         self.p = obj + 72;
                         self.at = at::BRANCH;
                         self.ok = true;
@@ -877,16 +1043,22 @@ impl Plan {
                 continue;
             }
             if let (Some(claim), arm::HEAD) = (self.forged, step.arm) {
-                // The honest hints but the claim: decodes (no reason) or does not (reason 0, the length below 2).
-                let mut honest = Streams::default();
-                s.step(&mm, &self.query, step.to, Some(&mut honest)).expect("the plan's step");
-                let entries = honest.into_entries();
-                w.push("te_q", entries["te_q"][0].clone());
-                w.push("te_ql", entries["te_ql"][0].clone());
-                w.push("te_ok", vec![bit(claim)]);
-                if !claim {
-                    w.push("te_why", vec![gp(0)]);
+                // The claim: decodes (the claimed path's hints from the bytes as they stand) or does not (reason 0,
+                // the length below 2).
+                let claimed = if claim {
+                    s.claimed_head_hints(&mm, &self.query)
+                } else {
+                    vec![
+                        ("te_q".to_string(), label_cells(&self.query)),
+                        ("te_ql".to_string(), vec![gp(self.query.len() as u64)]),
+                        ("te_ok".to_string(), vec![bit(false)]),
+                        ("te_why".to_string(), vec![gp(0)]),
+                    ]
+                };
+                for (name, e) in claimed {
+                    w.push(&name, e);
                 }
+                s.step(&mm, &self.query, step.to, None).expect("the plan's step");
                 continue;
             }
             let taken = s.step(&mm, &self.query, step.to, Some(w)).expect("the plan's step");

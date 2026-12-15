@@ -24,15 +24,25 @@
 # Whether the bytes decode is the prover's to say: when they do, every rule above is checked; when they do not, the
 # prover names the first step whose rules do not all hold and a rule of it that does not (a field past the object's
 # end, a count out of range, a signer's head not SPX256f's, two signers or two labels out of order, bytes after the
-# last branch, a class or schema that is not signed terms'), every rule before it in that step holding. Computed terms
-# (0x0067) are piece 1c's: this program has no proof of them yet.
+# last branch, a class or schema that is not signed terms'), every rule before it in that step holding.
+#
+# Computed terms (0x0067, schema 2; ComputedEscrowTerms::decode) are read in the head step, as a second kind. Their
+# layout is fixed but for the bytes it carries: the envelope 00 67 00 02, the token, Y, the 268-byte table (the
+# program, the setup digest, two signers each 00 02 00 00 00 40 and a 64-byte key, two start commitments), the count
+# 00 00 00 03, then exactly the branches a-wins, b-wins and void (each its u32 length, its label and a recipient), and
+# nothing after: 560 bytes. So they decode exactly when the object is 560 bytes, its 48 fixed bytes are those, and the
+# two session keys differ (ComputedTable::new). When they decode, tau_c = H(DSM/escrow/computed-table/v1 || the 268
+# table bytes) and K_match = H(DSM/escrow/computed-match/v1 || Y || tau_c) take K_verdict's cells (the kind tells them
+# apart), and the query is one of the three labels or none. When they do not, the prover names one rule that fails
+# (the length is not 560; one fixed byte after the class is not its own; the keys are equal); for a boolean fact any
+# failing rule refuses the decode.
 #
 # The query: the prover names an outcome label (up to 64 bytes, its cells and length), and the fact says whether a
 # branch has that label and, when one does, its recipient (Core's EscrowKind::recipient). The label is the fact's
 # reader's to compare with the release's outcome.
 #
-# The fact (F_terms): the address, whether the bytes decode, the kind (g^1 signed; 1 when they do not decode), the
-# token, K_verdict, the query (four cells and g^length), whether a branch has it, its recipient (genesis, device).
+# The fact (F_terms): the address, whether the bytes decode, the kind (g^1 signed, g^2 computed; 1 when they do not
+# decode), the token, K_verdict (K_match for computed terms), the query (four cells and g^length), whether a branch has it, its recipient (genesis, device).
 # When the bytes do not decode the token, K_verdict, the found bit and the recipient are zero. It names the address and
 # never the slots: that the address is the one all three slots name, and Core's order (slots equal -> terms, never a
 # market read; a Close or a Swap against terms TermsAreNotAMarket; a Release against a market TermsAreNotEscrow), are
@@ -74,12 +84,27 @@ XT_A0 = 96
 XT_T0 = 144
 XT_K0 = 192
 XT_Z = 240
-TE_KB = 248
+XT_C0 = 248
+XT_M0 = 296
+TE_KB = 344
+# Computed terms: their length; the 48 fixed bytes (the envelope, the two signers' heads, the count and the three
+# branches' lengths and labels), at TE_CF_AT[r] + j for the read r's TE_CF_N[r] bytes, in that order; the labels'
+# lengths and cells; where each branch's recipient starts.
+TE_CLEN = 560
+TE_CF_AT = [0, 132, 202, 336, 414, 488]
+TE_CF_N = [4, 6, 6, 14, 10, 8]
+TE_CF_BASE = [0, 4, 10, 16, 30, 40]
+TE_CFB = [0, 103, 0, 2, 0, 2, 0, 0, 0, 64, 0, 2, 0, 0, 0, 64, 0, 0, 0, 3, 0, 0, 0, 6, 97, 45, 119, 105, 110, 115, 0, 0, 0, 6, 98, 45, 119, 105, 110, 115, 0, 0, 0, 4, 118, 111, 105, 100]
+TE_CLL = [6, 6, 4]
+TE_CRO = [350, 424, 496]
+TE_LW = TE_LW_PLACEHOLDER
 TE_DW = 2 + TE_STW + 2 * SS_SW
 TE_I0 = TE_I0_PLACEHOLDER
 TE_AD0 = TE_AD0_PLACEHOLDER
 TE_T0 = TE_T0_PLACEHOLDER
 TE_K0 = TE_K0_PLACEHOLDER
+TE_C0 = TE_C0_PLACEHOLDER
+TE_M0 = TE_M0_PLACEHOLDER
 TE_STATE0 = TE_STATE0_PLACEHOLDER
 TE_STATE1 = TE_STATE1_PLACEHOLDER
 TE_START0 = TE_START0_PLACEHOLDER
@@ -98,6 +123,8 @@ def te_consts():
         kb[GEN ** (XT_A0 + i)] = TE_AD0[i]
         kb[GEN ** (XT_T0 + i)] = TE_T0[i]
         kb[GEN ** (XT_K0 + i)] = TE_K0[i]
+        kb[GEN ** (XT_C0 + i)] = TE_C0[i]
+        kb[GEN ** (XT_M0 + i)] = TE_M0[i]
     for i in unroll(0, 8):
         kb[GEN ** (XT_Z + i)] = 0
     return kb
@@ -330,6 +357,131 @@ def te_fail(kb, s, t, p):
     return 1
 
 
+def te_cfb(src, obj, fb):
+    # Computed terms' 48 fixed-place bytes (g^byte) into fb, in TE_CFB's order: six reads.
+    for r in unroll(0, 6):
+        w = as_at(src, obj * GEN ** TE_CF_AT[r])
+        for j in unroll(0, TE_CF_N[r]):
+            fb[GEN ** (TE_CF_BASE[r] + j)] = w[j]
+    return 1
+
+
+def te_qne(qb, ql, lc, gl):
+    # The query (cells qb, ql = g^length) is not the label whose first cell is lc (its other cells zero), gl =
+    # g^length: the prover names the length or a cell that differs.
+    sel = StackBuf(5)
+    hint_witness(sel, "te_qs")
+    sm = 0
+    for i in unroll(0, 5):
+        assert sel[i] * sel[i] == sel[i]
+        sm = sm + sel[i]
+    assert sm == 1
+    d = sel[0] * (gl + ql) + sel[1] * (lc + qb[1])
+    for c in unroll(1, 4):
+        d = d + sel[c + 1] * qb[GEN ** c]
+    te_ne(d, 0)
+    return 1
+
+
+def te_cpick(src, t, obj, qb, ql, i: Const):
+    # The query is computed terms' label i: its length and cells; the branch's recipient.
+    assert ql == GEN ** TE_CLL[i]
+    assert qb[1] == TE_LW[i]
+    for c in unroll(1, 4):
+        assert qb[GEN ** c] == 0
+    gd = as_take(src, obj * GEN ** TE_CRO[i], GEN ** 4)
+    t[GEN ** TE_FOUND] = 1
+    t[GEN ** TE_G] = gd[1]
+    t[GEN ** (TE_G + 1)] = gd[GEN]
+    t[GEN ** TE_D] = gd[GEN ** 2]
+    t[GEN ** (TE_D + 1)] = gd[GEN ** 3]
+    return 1
+
+
+def te_chead(src, kb, t, obj, end, qb, ql):
+    # Computed terms that decode: 560 bytes, every fixed byte its own, the two session keys distinct; the token, tau_c
+    # over the table, K_match; the query's branch, or none of the three. The whole object is read here: the next step
+    # is the address's, at the end.
+    fb = HeapBuf(48)
+    kbuf = HeapBuf(6)
+    assert end == obj * GEN ** TE_CLEN
+    te_cfb(src, obj, fb)
+    for k in unroll(0, 48):
+        assert fb[GEN ** k] == GEN ** TE_CFB[k]
+    ka = as_take(src, obj * GEN ** 138, GEN ** 4)
+    kk = as_take(src, obj * GEN ** 208, GEN ** 4)
+    sel = StackBuf(4)
+    hint_witness(sel, "te_ks")
+    sm = 0
+    d = 0
+    for c in unroll(0, 4):
+        assert sel[c] * sel[c] == sel[c]
+        sm = sm + sel[c]
+        d = d + sel[c] * (ka[GEN ** c] + kk[GEN ** c])
+    assert sm == 1
+    te_ne(d, 0)
+    tk = as_take(src, obj * GEN ** 4, GEN ** 4)
+    tc = ss_final(ss_run(kb * GEN ** XT_C0, src, obj * GEN ** 68, GEN ** 268))
+    kbuf[1] = 0
+    kbuf[GEN] = tk[GEN ** 2]
+    kbuf[GEN ** 2] = tk[GEN ** 3]
+    kbuf[GEN ** 3] = tc[0]
+    kbuf[GEN ** 4] = tc[1]
+    kbuf[GEN ** 5] = 0
+    km = ss_final(ss_run(kb * GEN ** XT_M0, kbuf, GEN ** 16, GEN ** 64))
+    cq = hint_witness("te_cq")
+    assert log(cq) < 4
+    if cq == GEN ** 3:
+        for i in unroll(0, 3):
+            te_qne(qb, ql, TE_LW[i], GEN ** TE_CLL[i])
+        t[GEN ** TE_FOUND] = 0
+        te_zero(t, TE_G, TE_KIND)
+    else:
+        done = match(log(cq), range(0, 3), lambda i: te_cpick(src, t, obj, qb, ql, i))
+    t[1] = end
+    t[GEN ** TE_AT] = GEN ** TT_BODY
+    t[GEN ** TE_OK] = 1
+    t[GEN ** TE_LEFT] = 1
+    t[GEN ** TE_TAU] = kb * GEN ** XT_T0
+    t[GEN ** TE_YK] = km[0]
+    t[GEN ** (TE_YK + 1)] = km[1]
+    t[GEN ** TE_TOK] = tk[1]
+    t[GEN ** (TE_TOK + 1)] = tk[GEN]
+    t[GEN ** TE_KIND] = GEN ** 2
+    return 1
+
+
+def te_cfail(src, obj, end, gl):
+    # Computed terms (the class 00 67) that do not decode: the prover names a rule that fails: the object is not 560
+    # bytes (0), or it is and a fixed byte after the class is not its own (1) or the two session keys are equal (2).
+    fb = HeapBuf(48)
+    sel = HeapBuf(48)
+    cw = hint_witness("te_cw")
+    assert log(cw) < 3
+    if cw == 1:
+        te_ne(gl, GEN ** TE_CLEN)
+    else:
+        assert end == obj * GEN ** TE_CLEN
+        if cw == GEN:
+            te_cfb(src, obj, fb)
+            hint_witness(sel[0:48], "te_cb")
+            sm = 0
+            d = 0
+            for k in unroll(2, 48):
+                assert sel[GEN ** k] * sel[GEN ** k] == sel[GEN ** k]
+                sm = sm + sel[GEN ** k]
+                d = d + sel[GEN ** k] * (fb[GEN ** k] + GEN ** TE_CFB[k])
+            assert sm == 1
+            te_ne(d, 0)
+        else:
+            assert cw == GEN ** 2
+            ka = as_take(src, obj * GEN ** 138, GEN ** 4)
+            kk = as_take(src, obj * GEN ** 208, GEN ** 4)
+            for c in unroll(0, 4):
+                assert ka[GEN ** c] == kk[GEN ** c]
+    return 1
+
+
 def te_head(src, kb, s, t):
     # M's namespace (00 63) and the object's length; the query; signed terms' head (envelope 00 63 00 01, the token,
     # Y, the branch count n, 1 to 16; tau begins with u8(n)), or the reason the bytes do not decode.
@@ -360,9 +512,18 @@ def te_head(src, kb, s, t):
     te_zero(t, TE_A, TE_LEFT)
     te_zero(t, TE_PREV, TE_PLEN)
     t[GEN ** TE_PLEN] = 1
-    t[GEN ** TE_FOUND] = 0
-    te_zero(t, TE_G, TE_KIND)
+    ck = StackBuf(1)
     if ok == 1:
+        c1 = hint_witness("te_ck")
+        assert c1 * c1 == c1
+        ck[0] = c1
+    else:
+        ck[0] = 0
+    if ck[0] == 1:
+        te_chead(src, kb, t, obj, end, qb, ql)
+    elif ok == 1:
+        t[GEN ** TE_FOUND] = 0
+        te_zero(t, TE_G, TE_KIND)
         ss_le(obj * GEN ** 72, end)
         assert wo[0] == 1
         assert wo[1] == GEN ** 99
@@ -388,13 +549,19 @@ def te_head(src, kb, s, t):
         t[GEN ** (TE_TOK + 1)] = tk[GEN]
         t[GEN ** TE_KIND] = GEN
     else:
+        t[GEN ** TE_FOUND] = 0
+        te_zero(t, TE_G, TE_KIND)
         r = hint_witness("te_why")
-        assert log(r) < 6
+        assert log(r) < 7
         if r == 1:
             ss_le(end * GEN, obj * GEN ** 2)
         else:
             ss_le(obj * GEN ** 2, end)
-            if r == GEN:
+            if r == GEN ** 6:
+                assert wo[0] == 1
+                assert wo[1] == GEN ** 103
+                te_cfail(src, obj, end, gl)
+            elif r == GEN:
                 h = StackBuf(4)
                 hint_witness(h, "te_cls")
                 assert (wo[0] + 1) * h[0] + (wo[1] + GEN ** 99) * h[1] == 1

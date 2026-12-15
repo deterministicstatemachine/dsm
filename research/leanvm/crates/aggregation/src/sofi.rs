@@ -473,8 +473,8 @@ pub fn object<P: Prover>(m: &[u8]) -> Result<(op::Resolved, op::Plan, Proofs), A
 
 /// The run of an escrow vault's terms' segments over `m` (`tp::read_bytes`: the terms' namespace, the object's length,
 /// its bytes) with the outcome `query` a release names, each proof `P`'s and over the run before it, cut where the
-/// planner says. Bytes the reader refuses (`tp::resolve`: an object past 1 MiB, computed terms until piece 1c, a query
-/// past 64 bytes) are refused here before anything is proven. That the fact's address is the one all three of a
+/// planner says, signed terms (0x0063) or computed terms (0x0067) alike. Bytes the reader refuses (`tp::resolve`: an
+/// object past 1 MiB, a query past 64 bytes) are refused here before anything is proven. That the fact's address is the one all three of a
 /// vault's slots name, and Core's rule over it (`tp::terms_rule`), are the fact's reader's.
 pub fn terms<P: Prover>(m: &[u8], query: &[u8]) -> Result<(tp::Resolved, tp::Plan, Proofs), AggregateError> {
     let resolved = tp::resolve(m, query).map_err(AggregateError::InvalidInput)?;
