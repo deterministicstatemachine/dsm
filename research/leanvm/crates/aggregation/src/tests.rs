@@ -217,12 +217,17 @@ fn the_economic_program_is_pinned() {
 /// segment) and a conditional claim's (its cell-entry id and the reference's fields stated, the carry naming the
 /// claim's own reading). 265,943 instructions at 2^19. Was
 /// 3b9dca976aca37438dd32a1ccbd008c2d7bf2273290110b4a34b03757485aea3.
+///
+/// Re-pinned for computed escrow (`guests/sofi_duel.py`, mark 24, the slot's piece named by `sp_du`): the match
+/// cell's occupant read in segments, `wildstate-duel` v1 played in the proof, each signature verified in the segment
+/// holding its bytes, F_duel stated. 282,172 instructions at 2^19. Was
+/// 247beea662368e29de52ff4037469b6f00a3a78a9cbbe7f0c3abbd3f2f3298c7.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "247beea662368e29de52ff4037469b6f00a3a78a9cbbe7f0c3abbd3f2f3298c7";
+const THIRD_PROGRAM_IV: &str = "f91561c8345f346a110e58818bd02bf930b3b8f5aff40ea7eb27d2f12361759e";
 
 const SECOND_PROGRAM_IV: &str = "4b78e77f03b8a77b07a11acc6696c357222e273dbc731cb3ea12911d6818e3c7";
 

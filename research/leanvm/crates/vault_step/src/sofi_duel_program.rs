@@ -1413,18 +1413,8 @@ impl Image {
                 arm::SIGHEAD
             }
             at::SIG => {
-                let side = usize::from(self.c[sq::SGN] == gp(1));
-                let key: [u8; PK_BYTES] = self.c[sq::KEY + 4 * side..sq::KEY + 4 * side + 4]
-                    .iter()
-                    .flat_map(cell_bytes)
-                    .collect::<Vec<_>>()
-                    .try_into()
-                    .expect("64");
-                let ix = self.last_of(side);
-                let head: D32 = self.c[sq::HS + 2 * side..sq::HS + 2 * side + 2].iter().flat_map(cell_bytes).collect::<Vec<_>>().try_into().expect("32");
-                let cell: D32 = self.c[sq::K..sq::K + 2].iter().flat_map(cell_bytes).collect::<Vec<_>>().try_into().expect("32");
-                let m = head_statement(&cell, ix, &head);
-                let sig = span(o, p + 5, SIG_BYTES as u64);
+                let (key, m, at) = self.signature(o).expect("a signature");
+                let sig = span(o, at, SIG_BYTES as u64);
                 signature_hints(&key, &m, &sig, &mut |n, v| out.push((n.to_string(), v)));
                 self.absorb(o, p, p + 5 + SIG_BYTES as u64);
                 self.c[sq::SGN] = gp(1);
@@ -1443,18 +1433,8 @@ impl Image {
                 arm::EHEAD
             }
             at::ESIG1 | at::ESIG2 => {
-                let side = usize::from(self.c[sq::EQS] == F128::new(1, 0));
-                let key: [u8; PK_BYTES] = self.c[sq::KEY + 4 * side..sq::KEY + 4 * side + 4]
-                    .iter()
-                    .flat_map(cell_bytes)
-                    .collect::<Vec<_>>()
-                    .try_into()
-                    .expect("64");
-                let cell: D32 = self.c[sq::K..sq::K + 2].iter().flat_map(cell_bytes).collect::<Vec<_>>().try_into().expect("32");
-                let head: D32 = self.c[sq::EQH..sq::EQH + 2].iter().flat_map(cell_bytes).collect::<Vec<_>>().try_into().expect("32");
-                let idx = be32(o, 305);
-                let m = head_statement(&cell, idx as u32, &head);
-                let sig = span(o, p, SIG_BYTES as u64);
+                let (key, m, at) = self.signature(o).expect("a signature");
+                let sig = span(o, at, SIG_BYTES as u64);
                 signature_hints(&key, &m, &sig, &mut |n, v| out.push((n.to_string(), v)));
                 let x = p + SIG_BYTES as u64;
                 if self.at == at::ESIG1 {
@@ -1475,6 +1455,26 @@ impl Image {
             }
         }
         Some(Step { arm })
+    }
+
+    /// The key, the signed digest and the signature's first byte of the signature the next step verifies, if it
+    /// verifies one: a side's over the head of its last entry, or an equivocation proof's over a head at its index.
+    pub fn signature(&self, o: &[u8]) -> Option<([u8; PK_BYTES], D32, u64)> {
+        let two = |at: usize| -> D32 { self.c[at..at + 2].iter().flat_map(cell_bytes).collect::<Vec<_>>().try_into().expect("32") };
+        let (side, ix, head, at) = match self.at {
+            at::SIG => {
+                let side = usize::from(self.c[sq::SGN] == gp(1));
+                (side, self.last_of(side), two(sq::HS + 2 * side), self.p + 5)
+            }
+            at::ESIG1 | at::ESIG2 => {
+                let side = usize::from(self.c[sq::EQS] == F128::new(1, 0));
+                (side, be32(o, 305) as u32, two(sq::EQH), self.p)
+            }
+            _ => return None,
+        };
+        let key: [u8; PK_BYTES] =
+            self.c[sq::KEY + 4 * side..sq::KEY + 4 * side + 4].iter().flat_map(cell_bytes).collect::<Vec<_>>().try_into().expect("64");
+        Some((key, head_statement(&two(sq::K), ix, &head), at))
     }
 
     fn last_of(&self, side: usize) -> u32 {
@@ -1678,6 +1678,19 @@ impl Plan {
         (from, to)
     }
 
+    /// The key, the signed digest and the signature's first byte of the signature segment `k` verifies, if any.
+    pub fn signature_in(&self, o: &[u8], k: usize) -> Option<([u8; PK_BYTES], D32, usize)> {
+        let seg = &self.segments[k];
+        let mut s = seg.from.clone();
+        for _ in &seg.steps {
+            if let Some((key, m, at)) = s.signature(o) {
+                return Some((key, m, at as usize));
+            }
+            s.step(o, None)?;
+        }
+        None
+    }
+
     /// Whether segment `k` verifies a signature.
     pub fn signs(&self, k: usize) -> bool {
         self.segments[k].steps.iter().any(|s| s.arm == arm::SIG || s.arm == arm::ESIG)
@@ -1726,10 +1739,10 @@ impl Plan {
 /// The most weight one segment reads (a signature's step always alone).
 pub const SEGMENT_WEIGHT: usize = 64;
 
-/// A segment's statement cells: 21, 0, the digest it starts from, the digest it ends at or, the last, the fact,
+/// A segment's statement cells: 24, 0, the digest it starts from, the digest it ends at or, the last, the fact,
 /// first, last.
 pub fn statement(first: bool, last: bool, from: &D32, to: &D32) -> [F128; 8] {
     let bit = |x: bool| F128::new(u64::from(x), 0);
     let ([i0, i1], [o0, o1]) = (cells(from), cells(to));
-    [F128::new(21, 0), F128::new(0, 0), i0, i1, o0, o1, bit(first), bit(last)]
+    [F128::new(24, 0), F128::new(0, 0), i0, i1, o0, o1, bit(first), bit(last)]
 }
