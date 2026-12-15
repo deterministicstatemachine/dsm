@@ -2180,6 +2180,48 @@ fn a_successor_leaf_proves_cores_evidence() {
     assert_eq!(node(e).err(), Some(AggregateError::ProvingFailed), "an operation that is not a transfer");
 }
 
+/// Research build: a transfer's operation tag (byte 106 of Core's successor evidence, 39) forged to a SoFi operation's
+/// (34 a setup, 35 a market vault creation, 38 an escrow vault creation), read in segments. The hints are a forging
+/// prover's: the planner follows the bytes, so the read takes the SoFi tag arm (`ss_optag` k 4, which takes 34, 35
+/// and 38) and then the SoFi head arm of that kind (`ss_sofi`). The head's first check is its length behind the tag,
+/// `ss_b4(src, p, 242, 0, 0, 0)` (guests/succ_seg.py:2176, a setup's body) or `ss_b4(src, p, 50, 1, 0, 0)` (2209, a
+/// market vault creation's preimage; 2298, an escrow vault creation's), whose first assertion `assert w[16] == b0`
+/// (succ_seg.py:1932) refuses: the transfer's bytes there are its recipient device's length, 32. The segment holding
+/// the tag does not prove; the honest evidence's does. The executor names it: a write-once conflict in `ss_b4`, the
+/// constant 0xf2 (242) or 0x32 (50) against the evidence's 0x20 (32).
+#[test]
+fn a_transfer_whose_tag_is_forged_to_a_sofi_tag_is_refused_in_segments() {
+    use vault_step::successor_seg_program as sp;
+    StableProver::init();
+    let fields = vault_step::econ::vector_fields(ECONOMIC_VECTOR).expect("the vector");
+    let [a, _] = vault_step::econ::vector_steps(&fields).expect("two steps");
+    let debit = vault_step::econ::debit_step(&a).expect("Core's step at 2");
+    let (key, signed) = (debit.owed[3].key, debit.owed[3].message);
+    let evidence = a.successor.to_vec();
+    assert_eq!(evidence[106], 39, "a transfer's tag");
+    // The bytes the SoFi head arm's first check reads: the recipient device's length, not a SoFi head's.
+    assert_eq!(evidence[107..111], [32, 0, 0, 0], "the transfer's recipient device's length");
+    let cuts = [20_000u64, 40_000];
+    let segment0 = |e: &[u8]| {
+        let plan = sp::Plan::new(e, &cuts);
+        assert!(plan.segments[0].to.p > 111, "segment 0 holds the tag and the head's length");
+        let seg = EconomicSuccessorSegment { evidence: e, plan: &plan, index: 0, key, signed, credit: false, child: None };
+        aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::SuccessorSegment(&seg)).map(|(claims, proof, _)| (claims, proof))
+    };
+    let (claims, proof) = segment0(&evidence).expect("the honest transfer's segment 0");
+    assert!(proof.verify_economic(&claims), "the honest segment verifies");
+    for (tag, check) in [
+        (34u8, "ss_b4(src, p, 242, 0, 0, 0) at succ_seg.py:2176: assert w[16] == b0 (succ_seg.py:1932), 32 is not 242"),
+        (35, "ss_b4(src, p, 50, 1, 0, 0) at succ_seg.py:2209: assert w[16] == b0 (succ_seg.py:1932), 32 is not 50"),
+        (38, "ss_b4(src, p, 50, 1, 0, 0) at succ_seg.py:2298: assert w[16] == b0 (succ_seg.py:1932), 32 is not 50"),
+    ] {
+        let mut e = evidence.clone();
+        e[106] = tag;
+        assert_eq!(segment0(&e).err(), Some(AggregateError::ProvingFailed), "tag {tag}: refused by {check}");
+        eprintln!("SUCCESSOR transfer tag forged to {tag}: segment 0 refused by {check}");
+    }
+}
+
 const ONLINE_CHECKED_VECTOR: &[u8] = include_bytes!(
     "../../../../../dsm_client/deterministic_state_machine/dsm/tests/vectors/economic_debit_online_checked.bin"
 );
