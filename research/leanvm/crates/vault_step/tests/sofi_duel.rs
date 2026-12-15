@@ -248,4 +248,133 @@ fn sofi_duel_turn_size() {
     let with = len(&TURN_MAIN.replace("def main():\n", "def main():\n    w = HeapBuf(8)\n    rr_statement(w)\n"));
     eprintln!("the duel's turn adds {} instructions (base {base}, with it {with})", with - base);
     assert!(with > base);
+    let seg = len("\ndef main():\n    w = HeapBuf(8)\n    rr_statement(w)\n    o = HeapBuf(8)\n    dq_statement(o)\n    return\n");
+    eprintln!("the occupant's read in segments adds {} instructions (base {base}, with it {seg})", seg - base);
+    assert!(seg > with);
+}
+
+// ── the occupant's read in segments ─────────────────────────────────────────────────────────────────────────────
+
+use primitives::field::F128;
+use std::sync::OnceLock;
+use vault_step::sofi_duel_program::{Plan, Streams, statement};
+
+const SEG_MAIN: &str = r#"
+def main():
+    w = HeapBuf(8)
+    o = HeapBuf(8)
+    hint_witness(w[0:8], "t_io")
+    dq_statement(o)
+    for i in unroll(0, 8):
+        assert o[GEN ** i] == w[GEN ** i]
+    return
+"#;
+
+fn seg_program() -> &'static isa::Program {
+    static P: OnceLock<isa::Program> = OnceLock::new();
+    P.get_or_init(|| {
+        // SD_DUMP names a file the program's source is written to (the lines an ExecError's site names).
+        if let Ok(path) = std::env::var("SD_DUMP") {
+            std::fs::write(path, vault_step::sofi_duel_program::source_with(SEG_MAIN).0).expect("the dump");
+        }
+        vault_step::sofi_duel_program::program_with(SEG_MAIN)
+    })
+}
+
+fn run_segment(o: &[u8], plan: &Plan, k: usize, io: [F128; 8]) -> Result<usize, String> {
+    let mut w = Streams::default();
+    plan.hints(o, k, &mut w);
+    let mut w = w.into_entries();
+    w.insert("t_io".to_string(), vec![io.to_vec()]);
+    let witness: Vec<(String, Vec<Vec<F128>>)> = w.into_iter().collect();
+    let run = lean_vm_core::cpu::execute(seg_program(), &witness, [F128::new(0, 0); 2]).map_err(|e| format!("{e:?}"))?;
+    if !run.unconstrained_reads.is_empty() {
+        return Err(format!("{} cells read before anything wrote them", run.unconstrained_reads.len()));
+    }
+    Ok(run.cycles)
+}
+
+fn seg_rows() -> Vec<(String, &'static [u8], [u8; 32], bool)> {
+    let f = vector_fields(VECTOR).expect("the vector's fields");
+    let only: Option<Vec<String>> = std::env::var("SD_ROWS").ok().map(|v| v.split(',').map(str::to_string).collect());
+    std::str::from_utf8(f["rows"])
+        .expect("names")
+        .split(',')
+        .filter(|n| only.as_ref().is_none_or(|o| o.iter().any(|x| x == n)))
+        .map(|row| {
+            let bytes = f[format!("{row}_bytes").as_str()];
+            let cell: [u8; 32] = f[format!("{row}_cell").as_str()].try_into().expect("a cell");
+            let verdict = f[format!("{row}_verdict").as_str()];
+            (row.to_string(), bytes, cell, verdict.starts_with(b"accepted"))
+        })
+        .collect()
+}
+
+/// Every accepted row read in the planner's segments, each from the digest of the state the previous one ends in,
+/// the last stating the reference's fact; the fact names the row's cell. `SD_ROWS` (comma separated) restricts
+/// the rows run.
+#[test]
+fn sofi_duel_every_accepted_occupant_is_read_in_segments() {
+    let mut n = 0;
+    for (row, o, cell, accepted) in seg_rows() {
+        if !accepted {
+            continue;
+        }
+        let r = resolve(o).expect("accepted");
+        assert_eq!(r.match_cell, cell, "{row}");
+        let fact = r.fact();
+        let plan = Plan::planned(o);
+        let t = std::time::Instant::now();
+        let mut cycles = vec![];
+        for k in 0..plan.segments.len() {
+            let (from, to) = plan.digests(k, &fact);
+            let io = statement(k == 0, k + 1 == plan.segments.len(), &from, &to);
+            cycles.push(run_segment(o, &plan, k, io).unwrap_or_else(|e| panic!("{row} segment {k}: {e}")));
+        }
+        eprintln!("{row}: {} segments, most cycles {}, {:?}", cycles.len(), cycles.iter().max().unwrap(), t.elapsed());
+        n += 1;
+    }
+    eprintln!("{n} accepted occupants read in segments");
+}
+
+/// The plan of each refused row, where the planner can make one (the read to its end, the reference's fact hinted
+/// as Core would have it accept), is refused by the program in some segment. The one row Core refuses for the cell
+/// alone (an occupant of another match's cell, `NotThisCell`) is read to a fact naming that other cell: the fact's
+/// reader holds `K_match` to the vault's.
+#[test]
+fn sofi_duel_every_refused_occupant_is_refused_by_the_program() {
+    let mut n = 0;
+    for (row, o, cell, accepted) in seg_rows() {
+        if accepted {
+            continue;
+        }
+        if let Ok(r) = resolve(o) {
+            assert_ne!(r.match_cell, cell, "{row}");
+            let plan = Plan::planned(o);
+            let fact = r.fact();
+            for k in 0..plan.segments.len() {
+                let (from, to) = plan.digests(k, &fact);
+                let io = statement(k == 0, k + 1 == plan.segments.len(), &from, &to);
+                run_segment(o, &plan, k, io).unwrap_or_else(|e| panic!("{row} segment {k}: {e}"));
+            }
+            eprintln!("{row}: read to a fact naming another cell than the row's");
+            n += 1;
+            continue;
+        }
+        let plan = std::panic::catch_unwind(|| Plan::planned(o));
+        let Ok(plan) = plan else {
+            eprintln!("{row}: no plan reaches the end");
+            n += 1;
+            continue;
+        };
+        let fact = resolve(o).map(|r| r.fact()).unwrap_or([0; 32]);
+        let refused = (0..plan.segments.len()).any(|k| {
+            let (from, to) = plan.digests(k, &fact);
+            let io = statement(k == 0, k + 1 == plan.segments.len(), &from, &to);
+            std::panic::catch_unwind(|| run_segment(o, &plan, k, io)).map_or(true, |r| r.is_err())
+        });
+        assert!(refused, "{row}: every segment ran");
+        n += 1;
+    }
+    eprintln!("{n} refused occupants have no run");
 }

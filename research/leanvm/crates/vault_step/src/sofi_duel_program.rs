@@ -17,7 +17,8 @@ use crate::econ::TAG_CELL_ENTRY;
 use crate::program::{cells, gp, literal};
 use crate::reference::{D32, h};
 use crate::spx::{self, PK_BYTES, SIG_BYTES};
-use crate::successor_seg_program::stream_cells;
+pub use crate::successor_seg_program::Streams;
+use crate::successor_seg_program::{byte_cells, stream_cells};
 use crate::successor_stream::Hash;
 use isa::Program;
 use primitives::field::F128;
@@ -751,6 +752,12 @@ impl Duel {
 /// `DuelSetupV2::decode` (canonical by construction), pinning `wildstate-duel` v1, `match_of` on the reveals: the
 /// duel before turn 0.
 fn start(setup: &[u8], reveals: &[D32; 2]) -> Result<Duel, Refused> {
+    start_as(setup, reveals, true)
+}
+
+/// `start`, or with `checked` false the setup's decode alone (the planner's, for a setup the rules refuse: the program
+/// is then the one that refuses it).
+fn start_as(setup: &[u8], reveals: &[D32; 2], checked: bool) -> Result<Duel, Refused> {
     let mut c = Cursor { b: setup, i: 0 };
     c.envelope(0x5703, 2)?;
     let program = c.d32()?;
@@ -772,18 +779,18 @@ fn start(setup: &[u8], reveals: &[D32; 2]) -> Result<Duel, Refused> {
             let species = c.u8()?;
             let xp = c.u32()?;
             let hp = c.u16()?;
-            if species as usize >= SPECIES.len() {
+            if checked && species as usize >= SPECIES.len() {
                 return Err("an unknown species");
             }
-            if c.u32()? != 4 {
+            if c.u32()? != 4 && checked {
                 return Err("not one charge count per move");
             }
             let charges: [u8; 4] = c.take(4)?.try_into().expect("4");
-            if hp > max_hp(xp) {
+            if checked && hp > max_hp(xp) {
                 return Err("hp above the level's maximum");
             }
-            for (m, ch) in SPECIES[species as usize].1.iter().zip(charges.iter()) {
-                if *ch > max_charges(m, level(xp)) {
+            for (m, ch) in SPECIES.get(species as usize).map_or(&[][..], |s| &s.1[..]).iter().zip(charges.iter()) {
+                if checked && *ch > max_charges(m, level(xp)) {
                     return Err("charges above the move's maximum");
                 }
             }
@@ -791,7 +798,15 @@ fn start(setup: &[u8], reveals: &[D32; 2]) -> Result<Duel, Refused> {
         }
         sides.push(SideState { items, active: 0, ko: 0, team });
     }
-    c.end()?;
+    if checked {
+        c.end()?;
+    }
+    if !checked {
+        let len = |k: &[u8]| (k.len() as u32).to_be_bytes();
+        let seed = h(TAG_TIEBREAK, &[&nonce, &reveals[0], &reveals[1], &len(keys[0]), keys[0], &len(keys[1]), keys[1]]);
+        let [a, b]: [SideState; 2] = sides.try_into().expect("two sides");
+        return Ok(Duel { nonce, seed, turn: 0, winner: None, sides: [a, b] });
+    }
     if turn_cap != 60 {
         return Err("not the table's turn cap");
     }
@@ -970,6 +985,19 @@ pub fn placeholders() -> BTreeMap<String, String> {
     let mut out: BTreeMap<String, String> = BTreeMap::new();
     out.insert("SD_FA0_PLACEHOLDER".into(), cell_list(&stream_cells(&Hash::tagged(TAG_FIRST_ACTOR))));
     out.insert("SD_TABLE_PLACEHOLDER".into(), cell_list(&table_cells()));
+    let mut lvl: Vec<F128> = (0..256u32).map(|b| gp(u64::from(level(b)))).collect();
+    lvl.extend((0..=10u16).map(|l| gp(u64::from(40 + 4 * l.saturating_sub(1)))));
+    out.insert("SD_LVL_PLACEHOLDER".into(), cell_list(&lvl));
+    let streams: Vec<F128> = STREAM_TAGS.iter().flat_map(|t| stream_cells(&Hash::tagged(t))).collect();
+    out.insert("DQ_STREAMS_PLACEHOLDER".into(), cell_list(&streams));
+    let pair = |name: &str, v: &D32| {
+        let [a, b] = cells(v);
+        [(format!("{name}0_PLACEHOLDER"), literal(a)), (format!("{name}1_PLACEHOLDER"), literal(b))]
+    };
+    out.extend(pair("DQ_PROG", &PROGRAM));
+    out.extend(pair("DQ_STATE", &h(TAG_STATE, &[])));
+    out.extend(pair("DQ_START", &start_digest()));
+    out.extend(pair("DQ_KFACT", &h(TAG_FACT, &[])));
     out
 }
 
@@ -1053,4 +1081,655 @@ pub fn turn_cases(setup: &[u8], reveals: &[D32; 2], turns: &[[&[u8]; 2]]) -> Res
         out.push((before, move_cells(m[0]), move_cells(m[1]), d.cells()));
     }
     Ok(out)
+}
+
+// ── the read of the occupant ───────────────────────────────────────────────────────────────────────────────────
+
+/// The tag of a state's digest.
+pub const TAG_STATE: &[u8] = b"DSM/economic-proof/sofi-duel-stream/state/v1";
+/// The fact's key: `H(tag || 0)`.
+pub const TAG_FACT: &[u8] = b"DSM/economic-proof/sofi-duel/v1";
+/// The occupant's first byte in M (the cell-entry tag and its zero byte first).
+pub const M_OFF: u64 = TAG_CELL_ENTRY.len() as u64 + 1;
+/// The state's cells (`guests/sofi_duel.py`, DQ_STW).
+pub const STATE_CELLS: usize = 174;
+/// The streams of the read's constants block after their tags (`DC_ID0` on), in its order.
+pub const STREAM_TAGS: [&[u8]; 10] =
+    [TAG_CELL_ENTRY, TAG_TABLE, TAG_MATCH, TAG_SETUP, TAG_START_COMMIT, TAG_TIEBREAK, TAG_TRANSCRIPT, TAG_STEP, TAG_MOVE_COMMIT, TAG_HEAD];
+
+/// The arms of a step (`dq_steps`).
+pub mod arm {
+    pub const THEAD: u64 = 0;
+    pub const SIDE_A: u64 = 1;
+    pub const SIDE_B: u64 = 2;
+    pub const REVEALS: u64 = 3;
+    pub const COMMIT: u64 = 4;
+    pub const REVEAL: u64 = 5;
+    pub const RESIGN: u64 = 6;
+    pub const SIGHEAD: u64 = 7;
+    pub const SIG: u64 = 8;
+    pub const EHEAD: u64 = 9;
+    pub const ESIG: u64 = 10;
+}
+
+/// What the next step reads (`DT_*`).
+pub mod at {
+    pub const HEAD: u8 = 0;
+    pub const SIDE_A: u8 = 1;
+    pub const SIDE_B: u8 = 2;
+    pub const REVEALS: u8 = 3;
+    pub const ENTRY: u8 = 4;
+    pub const SIGHEAD: u8 = 5;
+    pub const SIG: u8 = 6;
+    pub const ESIG1: u8 = 7;
+    pub const ESIG2: u8 = 8;
+    pub const DONE: u8 = 9;
+}
+
+/// The duel's side cells (`SD_SIDE`, `SD_SW`).
+const SD_SIDE: usize = 6;
+const SD_SW: usize = 43;
+
+mod sq {
+    pub const K: usize = 10;
+    pub const SDT: usize = 12;
+    pub const CA: usize = 14;
+    pub const KEY: usize = 18;
+    pub const RV: usize = 26;
+    pub const SE: usize = 30;
+    pub const AN: usize = 32;
+    pub const E: usize = 44;
+    pub const H: usize = 45;
+    pub const LO: usize = 47;
+    pub const HS: usize = 49;
+    pub const OP: usize = 53;
+    pub const RES: usize = 61;
+    pub const LOPEN: usize = 62;
+    pub const FL: usize = 63;
+    pub const PD: usize = 64;
+    pub const SGN: usize = 76;
+    pub const EQS: usize = 78;
+    pub const IDX: usize = 79;
+    pub const EQH: usize = 80;
+    pub const DU: usize = 82;
+}
+
+fn cell_bytes(c: &F128) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    b[..8].copy_from_slice(&c.c0.to_le_bytes());
+    b[8..].copy_from_slice(&c.c1.to_le_bytes());
+    b
+}
+
+fn state_digest(c: &[F128], streams: &[Hash; 3]) -> D32 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&h(TAG_STATE, &[]));
+    for x in c {
+        hasher.update(&cell_bytes(x));
+    }
+    for s in streams {
+        for x in stream_cells(s) {
+            hasher.update(&cell_bytes(&x));
+        }
+    }
+    *hasher.finalize().as_bytes()
+}
+
+/// The start state's cells (`dq_segment`'s first segment), its stream pointers as zero.
+fn start_cells() -> Vec<F128> {
+    let z = F128::new(0, 0);
+    let one = gp(0);
+    let mut c = vec![z; STATE_CELLS];
+    c[0] = gp(M_OFF);
+    c[1] = one;
+    c[2] = one;
+    c[3] = gp(M_OFF);
+    c[5] = one;
+    c[7] = one;
+    c[sq::LO] = one;
+    c[sq::LO + 1] = one;
+    c[sq::OP + 1] = one;
+    c[sq::OP + 5] = one;
+    c[sq::FL] = one;
+    c[sq::SGN] = one;
+    for i in sq::PD..sq::PD + 12 {
+        c[i] = if i == sq::PD || i == sq::PD + 6 { z } else { one };
+    }
+    c
+}
+
+fn start_streams() -> [Hash; 3] {
+    [Hash::tagged(TAG_CELL_ENTRY), Hash::tagged(TAG_SETUP), Hash::tagged(TAG_TIEBREAK)]
+}
+
+/// The digest of the start state, as `dq_digest` hashes it.
+pub fn start_digest() -> D32 {
+    state_digest(&start_cells(), &start_streams())
+}
+
+impl Resolved {
+    /// F_duel's 8 cells, as `dq_segment` writes them after its zero cell: the key, the cell-entry id, K_match, the
+    /// kind (0 a transcript, 1 an equivocation), the winner (0 side A, 1 side B).
+    pub fn fact_cells(&self) -> Vec<F128> {
+        let mut c = cells(&h(TAG_FACT, &[])).to_vec();
+        c.extend(cells(&self.entry_id));
+        c.extend(cells(&self.match_cell));
+        c.push(F128::new(u64::from(self.kind == Kind::Equivocation), 0));
+        c.push(F128::new(u64::from(self.winner), 0));
+        c
+    }
+
+    /// F_duel: the plain BLAKE3 of its cells' bytes.
+    pub fn fact(&self) -> D32 {
+        let mut hasher = blake3::Hasher::new();
+        for c in self.fact_cells() {
+            hasher.update(&cell_bytes(&c));
+        }
+        *hasher.finalize().as_bytes()
+    }
+}
+
+/// The state between two steps, at a segment's end (every stream has taken every byte to the position).
+#[derive(Clone, Debug)]
+pub struct Image {
+    pub p: u64,
+    pub at: u8,
+    pub run: u64,
+    /// The cells from DQ_IF on as the program holds them (the stream pointers as zero); 0..3 rewritten by `cells`.
+    c: Vec<F128>,
+    streams: [Hash; 3],
+    /// Whether the setup's digest is taking bytes.
+    sd_taking: bool,
+    duel: Option<Duel>,
+    pending: [Option<(u32, u32, Move)>; 2],
+    open: [Option<u32>; 2],
+    floor: u32,
+    entry: u32,
+    /// The setup's bytes [setup_from, setup_to) of the occupant.
+    setup_from: u64,
+    setup_to: u64,
+}
+
+/// One step: its arm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Step {
+    pub arm: u64,
+}
+
+fn byte(c: &[u8], i: u64) -> u8 {
+    c.get(i as usize).copied().unwrap_or(0)
+}
+
+fn span(c: &[u8], from: u64, n: u64) -> Vec<u8> {
+    (from..from + n).map(|i| byte(c, i)).collect()
+}
+
+fn d32(c: &[u8], at: u64) -> D32 {
+    span(c, at, 32).try_into().expect("32 bytes")
+}
+
+fn be32(c: &[u8], at: u64) -> u64 {
+    u64::from(u32::from_be_bytes(span(c, at, 4).try_into().expect("4")))
+}
+
+fn cell16(c: &[u8], at: u64) -> F128 {
+    crate::program::cell(&span(c, at, 16))
+}
+
+impl Image {
+    pub fn start() -> Self {
+        Image {
+            p: 0,
+            at: at::HEAD,
+            run: 0,
+            c: start_cells(),
+            streams: start_streams(),
+            sd_taking: false,
+            duel: None,
+            pending: [None, None],
+            open: [None, None],
+            floor: 0,
+            entry: 1,
+            setup_from: 0,
+            setup_to: 0,
+        }
+    }
+
+    /// The state's cells (DQ_*), its stream pointers as zero.
+    pub fn cells(&self) -> Vec<F128> {
+        let mut c = self.c.clone();
+        c[0] = gp(M_OFF + self.p);
+        c[1] = gp(u64::from(self.at));
+        c[2] = gp(self.run);
+        c[3] = gp(M_OFF + self.p);
+        c[4] = F128::new(0, 0);
+        c[5] = if self.sd_taking { gp(M_OFF + self.p) } else { gp(0) };
+        c[6] = F128::new(0, 0);
+        c[7] = gp(0);
+        c[8] = F128::new(0, 0);
+        c
+    }
+
+    pub fn stream_cells(&self) -> Vec<F128> {
+        self.streams.iter().flat_map(stream_cells).collect()
+    }
+
+    pub fn digest(&self) -> D32 {
+        state_digest(&self.cells(), &self.streams)
+    }
+
+    fn put(&mut self, at: usize, v: &D32) {
+        let [a, b] = cells(v);
+        self.c[at] = a;
+        self.c[at + 1] = b;
+    }
+
+    fn duel_cells(&mut self, from: usize, to: usize) {
+        let dc = self.duel.as_ref().expect("the duel").cells();
+        self.c[sq::DU + from..sq::DU + to].copy_from_slice(&dc[from..to]);
+    }
+
+    /// The program's next step over the occupant `o`; `None` at its end. Hints go to `hints`.
+    pub fn step(&mut self, o: &[u8], hints: Option<&mut Streams>) -> Option<Step> {
+        let p = self.p;
+        let mut out: Vec<(String, Vec<F128>)> = Vec::new();
+        let bit = |x: bool| F128::new(u64::from(x), 0);
+        let arm = match self.at {
+            at::DONE => return None,
+            at::HEAD if byte(o, 1) == 0x69 => {
+                let s = p + 308;
+                let ls = be32(o, p + 304);
+                out.push(self.table(o, p));
+                self.c[9] = F128::new(0, 0);
+                let ra = d32(o, s + ls);
+                let rb = d32(o, s + ls + 32);
+                let mut rv = cells(&ra).to_vec();
+                rv.extend(cells(&rb));
+                out.push(("dq_rv".into(), rv.clone()));
+                self.c[sq::RV..sq::RV + 4].copy_from_slice(&rv);
+                self.c[sq::SE] = gp(M_OFF + s + ls);
+                self.setup_from = s;
+                self.setup_to = s + ls;
+                self.streams[2] = Hash::tagged(TAG_TIEBREAK);
+                self.streams[2].absorb(&span(o, s + 36, 32));
+                self.streams[2].absorb(&ra);
+                self.streams[2].absorb(&rb);
+                self.streams[1] = Hash::tagged(TAG_SETUP);
+                self.sd_taking = true;
+                let setup = span(o, s, ls);
+                self.duel = start_as(&setup, &[ra, rb], false).ok();
+                self.absorb(o, p, s + 134);
+                self.at = at::SIDE_A;
+                arm::THEAD
+            }
+            at::SIDE_A | at::SIDE_B => {
+                let sd = usize::from(self.at - at::SIDE_A);
+                let k = be32(o, p + 64);
+                self.streams[2].absorb(&span(o, p + 64, 4 + k));
+                let q = p + 68 + k;
+                let n = be32(o, q + 2);
+                let c = q + 6;
+                for f in 0..3u64 {
+                    let a = if f < n { d32(o, c + 51 * f + 4) } else { [0; 32] };
+                    self.put(sq::AN + 6 * sd + 2 * f as usize, &a);
+                }
+                if sd == 1 {
+                    let an = |k: usize| [self.c[sq::AN + 2 * k], self.c[sq::AN + 2 * k + 1]];
+                    for i in 0..6 {
+                        for j in i + 1..6 {
+                            out.push(("dq_ne".into(), vec![gp(u64::from(an(i)[0] == an(j)[0]))]));
+                        }
+                    }
+                }
+                let base = SD_SIDE + SD_SW * sd;
+                self.duel_cells(base, base + SD_SW);
+                self.absorb(o, p, c + 51 * n);
+                self.at += 1;
+                if sd == 0 { arm::SIDE_A } else { arm::SIDE_B }
+            }
+            at::REVEALS => {
+                let n = be32(o, p + 64);
+                self.absorb(o, p, p);
+                self.sd_taking = false;
+                let k: D32 = [self.c[sq::K], self.c[sq::K + 1]].iter().flat_map(cell_bytes).collect::<Vec<_>>().try_into().expect("32");
+                let sdt: D32 = [self.c[sq::SDT], self.c[sq::SDT + 1]].iter().flat_map(cell_bytes).collect::<Vec<_>>().try_into().expect("32");
+                let h0 = h(TAG_TRANSCRIPT, &[&k, &sdt]);
+                self.c[sq::E] = gp(1);
+                self.put(sq::H, &h0);
+                self.duel_cells(0, SD_SIDE);
+                self.absorb(o, p, p + 68);
+                self.run = n;
+                self.at = at::ENTRY;
+                arm::REVEALS
+            }
+            at::ENTRY => self.entry_step(o, p),
+            at::SIGHEAD => {
+                let m = be32(o, p);
+                let pa = self.c[sq::LO] != gp(0);
+                self.c[sq::SGN] = if pa { gp(0) } else { gp(1) };
+                self.absorb(o, p, p + 4);
+                self.run = m;
+                self.at = at::SIG;
+                arm::SIGHEAD
+            }
+            at::SIG => {
+                let side = usize::from(self.c[sq::SGN] == gp(1));
+                let key: [u8; PK_BYTES] = self.c[sq::KEY + 4 * side..sq::KEY + 4 * side + 4]
+                    .iter()
+                    .flat_map(cell_bytes)
+                    .collect::<Vec<_>>()
+                    .try_into()
+                    .expect("64");
+                let ix = self.last_of(side);
+                let head: D32 = self.c[sq::HS + 2 * side..sq::HS + 2 * side + 2].iter().flat_map(cell_bytes).collect::<Vec<_>>().try_into().expect("32");
+                let cell: D32 = self.c[sq::K..sq::K + 2].iter().flat_map(cell_bytes).collect::<Vec<_>>().try_into().expect("32");
+                let m = head_statement(&cell, ix, &head);
+                let sig = span(o, p + 5, SIG_BYTES as u64);
+                signature_hints(&key, &m, &sig, &mut |n, v| out.push((n.to_string(), v)));
+                self.absorb(o, p, p + 5 + SIG_BYTES as u64);
+                self.c[sq::SGN] = gp(1);
+                self.run -= 1;
+                self.at = if self.run == 0 { at::DONE } else { at::SIG };
+                arm::SIG
+            }
+            at::HEAD => {
+                out.push(self.table(o, p));
+                self.c[9] = F128::new(1, 0);
+                self.c[sq::EQS] = bit(byte(o, p + 304) == 2);
+                self.c[sq::IDX] = cell16(o, p + 305);
+                self.put(sq::EQH, &d32(o, p + 309));
+                self.absorb(o, p, p + 345);
+                self.at = at::ESIG1;
+                arm::EHEAD
+            }
+            at::ESIG1 | at::ESIG2 => {
+                let side = usize::from(self.c[sq::EQS] == F128::new(1, 0));
+                let key: [u8; PK_BYTES] = self.c[sq::KEY + 4 * side..sq::KEY + 4 * side + 4]
+                    .iter()
+                    .flat_map(cell_bytes)
+                    .collect::<Vec<_>>()
+                    .try_into()
+                    .expect("64");
+                let cell: D32 = self.c[sq::K..sq::K + 2].iter().flat_map(cell_bytes).collect::<Vec<_>>().try_into().expect("32");
+                let head: D32 = self.c[sq::EQH..sq::EQH + 2].iter().flat_map(cell_bytes).collect::<Vec<_>>().try_into().expect("32");
+                let idx = be32(o, 305);
+                let m = head_statement(&cell, idx as u32, &head);
+                let sig = span(o, p, SIG_BYTES as u64);
+                signature_hints(&key, &m, &sig, &mut |n, v| out.push((n.to_string(), v)));
+                let x = p + SIG_BYTES as u64;
+                if self.at == at::ESIG1 {
+                    self.put(sq::EQH, &d32(o, x));
+                    self.absorb(o, p, x + 36);
+                    self.at = at::ESIG2;
+                } else {
+                    self.absorb(o, p, x);
+                    self.at = at::DONE;
+                }
+                arm::ESIG
+            }
+            _ => return None,
+        };
+        if let Some(hs) = hints {
+            for (name, v) in out {
+                hs.push(&name, v);
+            }
+        }
+        Some(Step { arm })
+    }
+
+    fn last_of(&self, side: usize) -> u32 {
+        let c = self.c[sq::LO + side];
+        (0..=MAX_ENTRIES as u64).find(|i| gp(*i) == c).expect("an index") as u32
+    }
+
+    /// The streams take the bytes [p, to): the cell-entry id always, the setup's digest while it is taking.
+    fn absorb(&mut self, o: &[u8], p: u64, to: u64) {
+        let b = span(o, p, to - p);
+        self.streams[0].absorb(&b);
+        if self.sd_taking {
+            let s_from = p.max(self.setup_from);
+            let s_to = to.min(self.setup_to);
+            if s_to > s_from {
+                self.streams[1].absorb(&span(o, s_from, s_to - s_from));
+            }
+        }
+        self.p = to;
+    }
+
+    fn table(&mut self, o: &[u8], p: u64) -> (String, Vec<F128>) {
+        self.put(sq::K, &match_cell(&d32(o, p + 4), &span(o, p + 36, TABLE_BYTES as u64)));
+        self.put(sq::SDT, &d32(o, p + 68));
+        self.put(sq::CA, &d32(o, p + 240));
+        self.put(sq::CA + 2, &d32(o, p + 272));
+        for (j, at) in [(0usize, p + 106), (1, p + 176)] {
+            for i in 0..4 {
+                self.c[sq::KEY + 4 * j + i] = cell16(o, at + 16 * i as u64);
+            }
+        }
+        let ne = (0..4).find(|i| self.c[sq::KEY + i] != self.c[sq::KEY + 4 + i]).unwrap_or(0);
+        ("dq_ne".into(), vec![gp(ne as u64)])
+    }
+
+    fn entry_step(&mut self, o: &[u8], p: u64) -> u64 {
+        let ln = be32(o, p);
+        let e = p + 4;
+        let ix = self.entry;
+        let side = usize::from(byte(o, e + 8) == 2);
+        let kind = byte(o, e + 9);
+        let prev: D32 = self.c[sq::H..sq::H + 2].iter().flat_map(cell_bytes).collect::<Vec<_>>().try_into().expect("32");
+        let head = h(TAG_STEP, &[&prev, &span(o, e, ln)]);
+        let arm = match kind {
+            1 => {
+                self.open[side] = Some(ix);
+                self.c[sq::OP + 4 * side] = F128::new(1, 0);
+                self.c[sq::OP + 4 * side + 1] = gp(u64::from(ix));
+                self.put(sq::OP + 4 * side + 2, &d32(o, e + 10));
+                self.c[sq::LOPEN] = F128::new(0, 0);
+                arm::COMMIT
+            }
+            2 => {
+                let ml = be32(o, e + 42);
+                let cat = self.open[side].take().unwrap_or(0);
+                self.c[sq::OP + 4 * side] = F128::new(0, 0);
+                self.c[sq::OP + 4 * side + 1] = gp(0);
+                self.c[sq::OP + 4 * side + 2] = F128::new(0, 0);
+                self.c[sq::OP + 4 * side + 3] = F128::new(0, 0);
+                let mv = played(&span(o, e + 46, ml));
+                self.pending[side] = Some((cat, ix, mv));
+                if let [Some(a), Some(b)] = self.pending {
+                    if let Some(d) = self.duel.as_mut() {
+                        let _ = d.step([a.2, b.2]);
+                    }
+                    self.pending = [None, None];
+                    self.floor = ix;
+                }
+                self.c[sq::LOPEN] = F128::new(1, 0);
+                arm::REVEAL
+            }
+            _ => {
+                let other = self.pending[1 - side].map_or(Move::Pass, |x| x.2);
+                let mut moves = [other, other];
+                moves[side] = Move::Resign;
+                if let Some(d) = self.duel.as_mut() {
+                    let _ = d.step(moves);
+                }
+                self.pending = [None, None];
+                self.floor = ix;
+                self.c[sq::RES] = F128::new(1, 0);
+                self.c[sq::LOPEN] = F128::new(1, 0);
+                arm::RESIGN
+            }
+        };
+        for j in 0..2 {
+            let b = sq::PD + 6 * j;
+            match self.pending[j] {
+                Some((c, r, m)) => {
+                    self.c[b] = F128::new(1, 0);
+                    self.c[b + 1] = gp(u64::from(c));
+                    self.c[b + 2] = gp(u64::from(r));
+                    self.c[b + 3..b + 6].copy_from_slice(&move_cells(m));
+                }
+                None => {
+                    self.c[b] = F128::new(0, 0);
+                    for k in 1..6 {
+                        self.c[b + k] = gp(0);
+                    }
+                }
+            }
+        }
+        self.c[sq::FL] = gp(u64::from(self.floor));
+        if kind != 1 {
+            self.duel_cells(0, DUEL_CELLS);
+        }
+        self.c[sq::E] = gp(u64::from(ix + 1));
+        self.put(sq::H, &head);
+        self.c[sq::LO + side] = gp(u64::from(ix));
+        self.put(sq::HS + 2 * side, &head);
+        self.entry += 1;
+        self.absorb(o, p, e + ln);
+        self.run -= 1;
+        self.at = if self.run == 0 { at::SIGHEAD } else { at::ENTRY };
+        arm
+    }
+}
+
+fn signature_hints(key: &[u8; PK_BYTES], digest: &D32, sig: &[u8], push: &mut dyn FnMut(&str, Vec<F128>)) {
+    for (name, entries) in crate::spx::hints(key, digest, sig).0 {
+        if matches!(name.as_str(), "sx_r" | "sx_fors_sk" | "sx_kids" | "sx_wots") {
+            for entry in entries {
+                push(&name, entry);
+            }
+        }
+    }
+}
+
+/// One segment of a plan: the state it starts from, its steps, the state after them.
+#[derive(Clone, Debug)]
+pub struct Segment {
+    pub from: Image,
+    pub steps: Vec<Step>,
+    pub to: Image,
+}
+
+/// The occupant's read in segments.
+#[derive(Clone, Debug)]
+pub struct Plan {
+    pub segments: Vec<Segment>,
+}
+
+/// A step's weight in the planner: a signature alone in its segment; others by what they hash and play.
+fn weight(arm: u64) -> usize {
+    match arm {
+        arm::SIG | arm::ESIG => usize::MAX / 4,
+        arm::THEAD | arm::EHEAD => 6,
+        arm::SIDE_A | arm::SIDE_B => 4,
+        arm::REVEALS => 3,
+        arm::REVEAL | arm::RESIGN => 2,
+        _ => 1,
+    }
+}
+
+impl Plan {
+    /// The read of `o` with at most `budget` weight in a segment, a signature's step alone in its own.
+    pub fn new(o: &[u8], budget: usize) -> Plan {
+        let mut s = Image::start();
+        let mut steps_all = Vec::new();
+        let mut probe = s.clone();
+        loop {
+            let p = probe.p;
+            let Some(st) = probe.step(o, None) else { break };
+            assert!(probe.p > p && probe.p <= o.len() as u64, "the read does not advance within the occupant");
+            steps_all.push(st);
+        }
+        assert_eq!(probe.at, at::DONE, "the read does not end");
+        let mut segments = Vec::new();
+        let mut i = 0;
+        while i < steps_all.len() {
+            let from = s.clone();
+            let mut steps = Vec::new();
+            let mut load = 0;
+            while i < steps_all.len() {
+                let w = weight(steps_all[i].arm);
+                if !steps.is_empty() && (load + w > budget || w > budget) {
+                    break;
+                }
+                let st = s.step(o, None).expect("a step");
+                steps.push(st);
+                load += w;
+                i += 1;
+                if w > budget {
+                    break;
+                }
+            }
+            segments.push(Segment { from, steps, to: s.clone() });
+        }
+        Plan { segments }
+    }
+
+    pub fn planned(o: &[u8]) -> Plan {
+        Plan::new(o, SEGMENT_WEIGHT)
+    }
+
+    /// The digests segment `k` starts from and ends at.
+    pub fn digests(&self, k: usize, fact: &D32) -> (D32, D32) {
+        let seg = &self.segments[k];
+        let from = if k == 0 { start_digest() } else { seg.from.digest() };
+        let to = if k + 1 == self.segments.len() { *fact } else { seg.to.digest() };
+        (from, to)
+    }
+
+    /// Whether segment `k` verifies a signature.
+    pub fn signs(&self, k: usize) -> bool {
+        self.segments[k].steps.iter().any(|s| s.arm == arm::SIG || s.arm == arm::ESIG)
+    }
+
+    /// The hints of segment `k`, as `dq_segment` pops them.
+    pub fn hints(&self, o: &[u8], k: usize, w: &mut Streams) {
+        let seg = &self.segments[k];
+        let (first, last) = (k == 0, k + 1 == self.segments.len());
+        let one = |v: F128| vec![v];
+        let bit = |x: bool| F128::new(u64::from(x), 0);
+        let mut m = TAG_CELL_ENTRY.to_vec();
+        m.push(0);
+        m.extend_from_slice(o);
+        let c0 = (M_OFF + seg.from.p) / 16 - 1;
+        let c1 = (M_OFF + seg.to.p + 128) / 16 + 2;
+        let nch = (c1 - c0).div_ceil(16);
+        let mut src = vec![F128::new(0, 0); (16 * nch) as usize];
+        let lo = (16 * c0) as usize;
+        if lo < m.len() {
+            let hi = m.len().min(lo + 16 * src.len());
+            for (c, v) in byte_cells(&m[lo..hi]).into_iter().enumerate() {
+                src[c] = v;
+            }
+        }
+        w.push("dq_first", one(bit(first)));
+        w.push("dq_last", one(bit(last)));
+        w.push("dq_c0", one(gp(c0)));
+        w.push("dq_nch", one(gp(nch)));
+        w.push("dq_steps", one(gp(seg.steps.len() as u64)));
+        for sixteen in src.chunks(16) {
+            w.push("dq_src", sixteen.to_vec());
+        }
+        if !first {
+            w.push("dq_s0", seg.from.cells());
+            w.push("dq_sw", seg.from.stream_cells());
+        }
+        let mut s = seg.from.clone();
+        for step in &seg.steps {
+            w.push("dq_op", one(gp(step.arm)));
+            s.step(o, Some(w));
+        }
+    }
+}
+
+/// The most weight one segment reads (a signature's step always alone).
+pub const SEGMENT_WEIGHT: usize = 64;
+
+/// A segment's statement cells: 21, 0, the digest it starts from, the digest it ends at or, the last, the fact,
+/// first, last.
+pub fn statement(first: bool, last: bool, from: &D32, to: &D32) -> [F128; 8] {
+    let bit = |x: bool| F128::new(u64::from(x), 0);
+    let ([i0, i1], [o0, o1]) = (cells(from), cells(to));
+    [F128::new(21, 0), F128::new(0, 0), i0, i1, o0, o1, bit(first), bit(last)]
 }
