@@ -214,7 +214,15 @@ const FIRST_PROGRAM_IV: &str = "7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa
 /// digest from X: a second digest over the head's bytes in the read is still those bytes hashed twice, the address
 /// stream being the one hash over them; X carries instead, as the head's own byte runs, the fields the program that
 /// later reads the vault needs (the genesis state, an escrow's terms' class and external commitment, a setup's claim
-/// reference and key).
+/// reference and key). Was 9e7375520cf08d3d07a917c11c306bc80bd668df1ac4aeabb35318a08d3100bb (feat/reserve-lineage-carry
+/// 5c6e9f4d8, merged into feat/sofi-carry).
+///
+/// Changed for S2 on feat/sofi-carry (`conditional.rs`): a step's parent may be a conditional carry of the third
+/// program (mark 18, owing nothing), which this program does not verify: it rebuilds the parent's statement digest
+/// under the third program's seed (a constant of this program, so this IV now follows the third program's), over the
+/// parent's cells and its proof's deferred cells, hinted, and names it as the step's parent; the parent's cells are
+/// compared as a carry child's are. Acceptance verifies the named proof beside the step
+/// (`conditional::names_conditional_parent`). 469,554 instructions.
 #[test]
 fn the_economic_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V2), SECOND_PROGRAM_IV);
@@ -310,7 +318,7 @@ fn the_sofi_program_is_pinned() {
 
 const THIRD_PROGRAM_IV: &str = "269983555dfe9fec07cfbe533ff382d20d1edc8c48805b6a5675abb18afc824a";
 
-const SECOND_PROGRAM_IV: &str = "9e7375520cf08d3d07a917c11c306bc80bd668df1ac4aeabb35318a08d3100bb";
+const SECOND_PROGRAM_IV: &str = "e992a14841a37e315f250299337817fce7881f4449867d5e4212482d3307dbe6";
 
 /// Beta's vault program as the vault engine (`leanvm-b3`, main) computes its IV, measured on main's build.
 const BETA_VAULT_ENGINE_FIRST_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";

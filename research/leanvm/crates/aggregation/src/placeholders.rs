@@ -216,6 +216,15 @@ pub(super) fn placeholder_map(version: GuestVersion, kbc: usize) -> BTreeMap<Str
     bytecode_placeholders(&mut ph, &sides, kbc);
     da_placeholders(&mut ph);
     signature_placeholders(&mut ph);
+    // Research build (S2): the second program names a conditional carry of the third as a step's parent by the
+    // parent's statement digest, rebuilt under the third program's seed with an economic node's header
+    // (`conditional::third_header`). The third program's source has none of these (the economic slot is not in it).
+    if version == GuestVersion::V2 {
+        let h = super::conditional::third_header();
+        for (name, cell) in ["V3_SEED_0", "V3_SEED_1", "V3_XD_0", "V3_XD_1", "V3_DA_0", "V3_DA_1"].into_iter().zip(h) {
+            ph.set(name, cell);
+        }
+    }
     let mut map = ph.0;
     for (k, v) in vault_step::program::placeholders() {
         map.entry(k).or_insert(v);

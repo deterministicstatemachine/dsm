@@ -40,10 +40,14 @@ fn third_source(second: &str) -> String {
         consts += &format!("{c}\n");
         defs += &format!("{d}\n");
     }
+    assert_eq!(second.matches(EC_COND_DEF).count(), 1, "the second program's conditional parent");
+    let second = &second.replacen(EC_COND_DEF, "", 1);
     let at = second.find(VAULT_STEPS).expect("the vault steps");
     let end = second.find(STATEMENT).expect("the node's statement");
     assert!(at < end && second.matches(VAULT_STEPS).count() == 1 && second.matches(STATEMENT).count() == 1);
     let mut source = format!("{}{NO_VAULT_STEP}{}{}", &second[..at], sofi_slot(), &second[end..]);
+    // The second program's name for a conditional parent (S2) is in its economic slot, which is not in this one.
+    assert!(!source.contains("V3_SEED_"), "the third program names no seed of its own");
     for (at, with) in [
         (SOFI_CONSTS_AT.to_string(), format!("{SOFI_CONSTS_AT}{consts}\n")),
         ("\ndef main():".to_string(), format!("\n{defs}\n\ndef main():")),
@@ -276,7 +280,7 @@ fn second_source(first: &str) -> String {
         (
             "\ndef main():".to_string(),
             format!(
-                "{econ_defs}\n{merge_defs}\n{create_defs}\n{sofi_defs}\n\ndef main():\n    tabs = StackBuf(TAB_CELLS)\n    assert addr(tabs) == TAB"
+                "{econ_defs}\n{merge_defs}\n{create_defs}\n{sofi_defs}\n{EC_COND_DEF}\n\ndef main():\n    tabs = StackBuf(TAB_CELLS)\n    assert addr(tabs) == TAB"
             ),
         ),
         (
@@ -432,6 +436,25 @@ const BOUND_PAD: &str = "    dbg_pad = StackBuf(5)
 /// receiving endpoint's reading of the head's cell. The carry is the step's fields, cell 20 zero, the digest this node
 /// rebuilt for the step child as its proof, the claim's entry digest as its claim, and as owed the step's owed with
 /// the claim's signature.
+/// Research build (S2, `conditional.rs`): a step's conditional parent, a conditional carry of the third program (mark
+/// 18), which this program does not verify. Its cells are hinted (no vault chains, then the economic cells) with the
+/// deferred cells of its proof, and its statement digest is rebuilt under the third program's seed with an economic
+/// node's header (the empty claim lists, no DA). Returns where its economic cells are and the digest, which the step
+/// names as its parent. Only the second program has it: [`third_source`] takes it out with the economic slot.
+const EC_COND_DEF: &str = r#"
+def ec_conditional_parent():
+    cv = HeapBuf(VS_ALL)
+    cd = HeapBuf(DEFER_STMT_CELLS)
+    for i in unroll(0, EC_OFF):
+        cv[GEN ** i] = 0
+    hint_witness(cv[EC_OFF:VS_ALL], "ec_cparent")
+    hint_witness(cd[0:DEFER_STMT_CELLS], "ec_cdefer")
+    p = cv * GEN ** EC_OFF
+    assert p[GEN ** 0] == 18
+    c0, c1 = statement_digest(V3_SEED_0_PLACEHOLDER, V3_SEED_1_PLACEHOLDER, V3_XD_0_PLACEHOLDER, V3_XD_1_PLACEHOLDER, V3_XD_0_PLACEHOLDER, V3_XD_1_PLACEHOLDER, V3_DA_0_PLACEHOLDER, V3_DA_1_PLACEHOLDER, cd, cv)
+    return p, c0, c1
+"#;
+
 const ECON_SLOT: &str = r#"    # ---- the economic slot ----
     own_econ = own_vault * GEN ** EC_OFF
     ec_on = hint_witness("ec_on")
@@ -521,11 +544,30 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
                 own_econ[GEN ** 34] = HX_EMPTY[2 * HX_DEPTH]
                 own_econ[GEN ** 35] = HX_EMPTY[2 * HX_DEPTH + 1]
             else:
-                ec_xc = hint_witness("ec_extends")
-                assert n_children_g != 1
-                assert log(ec_xc) < log(n_children_g)
-                ec_prev = child_vaults * ec_xc ** VS_ALL * GEN ** EC_OFF
-                assert ec_prev[GEN ** 0] == 3
+                # The parent: a carry among the children (mark 3), its digest the child's statement; or (research
+                # build, S2, `conditional.rs`) a conditional carry of the third program (mark 18), which this program
+                # does not verify: it rebuilds the parent's statement digest under the third program's seed, over the
+                # parent's cells hinted (no vault chains, an economic node's header), and names it. Acceptance verifies
+                # the named proof beside the step. The parent's cells are compared the same way in both.
+                ec_cond = hint_witness("ec_cond")
+                assert ec_cond * ec_cond == ec_cond
+                ec_pp = StackBuf(3)
+                if ec_cond == 1:
+                    ec_p, ec_c0, ec_c1 = ec_conditional_parent()
+                    ec_pp[0] = ec_p
+                    ec_pp[1] = ec_c0
+                    ec_pp[2] = ec_c1
+                else:
+                    ec_xc = hint_witness("ec_extends")
+                    assert n_children_g != 1
+                    assert log(ec_xc) < log(n_children_g)
+                    ec_ch = child_vaults * ec_xc ** VS_ALL * GEN ** EC_OFF
+                    assert ec_ch[GEN ** 0] == 3
+                    ec_pp[0] = ec_ch
+                    ec_pi = ec_xc * ec_xc
+                    ec_pp[1] = child_pi[ec_pi]
+                    ec_pp[2] = child_pi[ec_pi * GEN]
+                ec_prev = ec_pp[0]
                 assert ec_prev[GEN ** 1] == ec_out[GEN ** 8]
                 for i in unroll(2, 8):
                     assert ec_prev[GEN ** i] == own_econ[GEN ** i]
@@ -539,9 +581,8 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
                 own_econ[GEN ** 15] = ec_prev[GEN ** 29]
                 own_econ[GEN ** 20] = ec_prev[GEN ** 24]
                 own_econ[GEN ** 21] = ec_prev[GEN ** 25]
-                ec_pi = ec_xc * ec_xc
-                own_econ[GEN ** 26] = child_pi[ec_pi]
-                own_econ[GEN ** 27] = child_pi[ec_pi * GEN]
+                own_econ[GEN ** 26] = ec_pp[1]
+                own_econ[GEN ** 27] = ec_pp[2]
                 own_econ[GEN ** 34] = ec_prev[GEN ** 34]
                 own_econ[GEN ** 35] = ec_prev[GEN ** 35]
         else:

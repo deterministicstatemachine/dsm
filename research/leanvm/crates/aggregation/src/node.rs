@@ -1345,8 +1345,34 @@ fn aggregate_node<P: Prover>(
         // A step names its parent carry's authority fact in cell 20 (zero in a carry): the merge owes the
         // authority's facts again only when the step's differs.
         // And its parent's history root: at the first step, the empty tree's.
+        // Research build (S2): a conditional carry of the third program the caller names (`conditional.rs`), of this
+        // register at this position and root, owing nothing; the program names it by its statement digest.
+        let conditional = (!first).then(super::conditional::parent).flatten().and_then(|(claims, proof)| {
+            let c = claims.economic?;
+            let extends = c.kind == EconomicKind::SofiCarry
+                && c.network == network
+                && c.genesis == step.genesis()
+                && c.device == step.device()
+                && c.root == *root_prev
+                && c.position == *position_prev
+                && c.owed == [0; 32];
+            extends.then(|| (c, proof.commitment_of(GuestVersion::V3, &claims.claims, Some(&c)), super::conditional::defer_cells(&proof)))
+        });
+        if !first {
+            hints.push("ec_cond", vec![F128::from(u128::from(conditional.is_some()))]);
+        }
+        let parent = match conditional {
+            Some((c, commitment, defer)) => {
+                let cells = super::statement::slot_cells(GuestVersion::V3, &[], Some(&c));
+                hints.push("ec_cparent", cells[cells.len() - super::statement::ECON_CELLS..].to_vec());
+                hints.push("ec_cdefer", defer);
+                Some(Some((usize::MAX, c, commitment)))
+            }
+            None => parent,
+        };
         let (claim_prev, proof_prev, anchors, parent_digest, history) = match parent {
             None => ([0; 32], c0, [0; 32], c0, vault_step::history::empty(vault_step::history::DEPTH)),
+            Some(Some((usize::MAX, carry, commitment))) => (carry.claim, carry.proof, carry.authority, commitment, carry.history),
             Some(None) => {
                 // No carry to extend: the program is told the first child, which is none, and refuses the run.
                 hints.push("ec_extends", vec![count(0)]);

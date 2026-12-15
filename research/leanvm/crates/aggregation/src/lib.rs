@@ -41,6 +41,7 @@ mod cells;
 mod child;
 mod claim_pool;
 mod coverage;
+pub mod conditional;
 mod deferred;
 pub mod authority;
 pub mod endpoint;
@@ -57,6 +58,8 @@ pub mod signers_cache;
 mod statement;
 pub mod successor;
 pub mod sofi;
+#[cfg(test)]
+mod conditional_tests;
 #[cfg(test)]
 mod sofi_carry_tests;
 #[cfg(test)]
