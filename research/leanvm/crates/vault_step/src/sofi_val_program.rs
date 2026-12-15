@@ -16,8 +16,16 @@
 //! - P's values are F_claim's and P(E)'s the exercise reader's (mark 20). Neither is hashed here: both enter one
 //!   fingerprint, FP_op, the product of (z + element) over the operation's elements, z and al F's identity's cells,
 //!   and the evidence's enter FP_ev the same way. The carry compares each with the product its sources state.
-//! - Not decided here (Core decides them, and an operation failing them has no proof: the exercise reader refuses
-//!   it): `PreimageTooLarge`, `ExternalCommitmentMismatch`, `ParentReferenceNotInClosure`.
+//! - Not decided here: `PreimageTooLarge`, `ExternalCommitmentMismatch`, `ParentReferenceNotInClosure`. The first two
+//!   cannot arise in production: `SettlementPreimage::new` and `decode` refuse a preimage past
+//!   `MAX_SETTLEMENT_PREIMAGE_BYTES` (`sofi/wire/objects.rs` `check_preimage_bytes`), and validation is reached only
+//!   through `facts::establish` on an exercise `exercise::recognize` accepted, which it does only when
+//!   `recompute_e(P(E))` is P's E. The third can: the exercise reader takes the parent's reference by the prover's
+//!   index, so an operation whose parent reference is not in the closure has no exercise fact the carry matches, and
+//!   no proof, where Core's verdict is Invalid (if nothing earlier fires). Proving it needs the exercise to state
+//!   the membership and this piece to take it as an operation element (not built).
+//! - The program (`guests/sofi_val.py`, mark 30) states F_val in one segment: [`walk`] gives its hints and is
+//!   [`rule`] on every row; [`Resolved::fact`] is what it states.
 use crate::econ::{balance_key, CLASS_BALANCE, TAG_LEAF_STATE};
 use crate::program::{cells, gp};
 use crate::reference::{D32, h, vault_id};
