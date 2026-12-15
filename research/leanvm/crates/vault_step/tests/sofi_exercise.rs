@@ -151,9 +151,18 @@ fn the_reference_agrees_with_core_on_every_exercise() {
         if let Ok(x) = got {
             assert_eq!(x.exercise_id, vault_step::reference::h(vault_step::econ::TAG_CELL_ENTRY, &[r.exercise]));
             assert_eq!(image_resolved(r.exercise, Some(&x)).map(|i| i.fact()), Some(x.fact()), "{}: the image states the fact", r.name);
-            // The closure setups' fingerprint: a factor for each setup the closure carries, none without one.
-            let setups = ex::closure_objects(r.exercise).unwrap_or_default().iter().filter(|o| ex::setup_object(o).is_some()).count();
-            assert_eq!(x.setups_fingerprint == F128::new(1, 0), setups == 0, "{}: {setups} closure setups", r.name);
+            // The closure setups' fingerprint: a factor for each leg naming a setup the closure carries (none for a
+            // carried setup no leg names, s_closure_unnamed_setup's).
+            let named = ex::closure_objects(r.exercise)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|o| ex::setup_object(o))
+                .map(|rho| ex::setup_multiplicity(&x.legs, &rho))
+                .sum::<u64>();
+            assert_eq!(x.setups_fingerprint == F128::new(1, 0), named == 0, "{}: {named} legs name a closure setup", r.name);
+            if r.name == "s_closure_unnamed_setup" || r.name == "s_closure_setup" {
+                assert_eq!(named, u64::from(r.name == "s_closure_setup"), "{}", r.name);
+            }
         }
     }
 }

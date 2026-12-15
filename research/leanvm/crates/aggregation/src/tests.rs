@@ -255,12 +255,17 @@ fn the_economic_program_is_pinned() {
 /// (mark 21, `sp_su`) and computed escrow (mark 24, `sp_du`), `sp_m = 16 + sp_fold + 4 sp_ex + 5 sp_su + 8 sp_du`,
 /// at most one of them. 290,217 instructions at 2^19. Was 6238f65cc27e200f3c667056ca1fa4ee3b5606cb177b663facd5372c06d0bb64
 /// (feat/sofi-proofs) and bb7a15013bde19dc6cde2ecf5d375468cafcd1ab4b7f50aa5f8f9e6440134975 (feat/sofi-duel).
+///
+/// Re-pinned for the closure matching rule Core's code gives (a closure may carry a setup no leg names, and two legs
+/// may name one setup): each closure setup's factor in the exercise's fingerprint is raised to the prover's m, twelve
+/// bits, which the honest prover gives as the number of P's legs naming it. 290,302 instructions at 2^19. Was
+/// 920f8ada1f058e820e6863a573ec8aa517cfcf519006a1806ac75818269067c5.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "920f8ada1f058e820e6863a573ec8aa517cfcf519006a1806ac75818269067c5";
+const THIRD_PROGRAM_IV: &str = "b4bb24fd8b9ebb93806502656e34684f854375e41766bde6c6e0470e621cfb3d";
 
 const SECOND_PROGRAM_IV: &str = "4b78e77f03b8a77b07a11acc6696c357222e273dbc731cb3ea12911d6818e3c7";
 

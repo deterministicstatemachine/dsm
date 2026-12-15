@@ -1278,7 +1278,20 @@ def ex_send(src, kb, s, t):
     al = s[GEN ** EX_AL]
     a2 = al * al
     el = ex_phi6(al, s[GEN ** EX_RHO], s[GEN ** (EX_RHO + 1)], s[GEN ** EX_KEY], s[GEN ** (EX_KEY + 1)], s[GEN ** (EX_KEY + 2)], s[GEN ** (EX_KEY + 3)]) + a2 * a2 * a2 * s[GEN ** EX_SPH]
-    t[GEN ** EX_FPS] = s[GEN ** EX_FPS] * (s[GEN ** EX_Z] + el)
+    # Its factor to the power m, the prover's twelve bits (below 4,096, past Core's 2,730 legs): Core lets a closure
+    # carry a setup no leg names (m = 0) and two legs name one setup (m = 2); the fetch's product over the legs it
+    # takes from the closure is equal only if each of them is one of these setups (unique factorization).
+    mb = StackBuf(12)
+    hint_witness(mb, "ex_sm")
+    xp = StackBuf(13)
+    ac = StackBuf(13)
+    xp[0] = s[GEN ** EX_Z] + el
+    ac[0] = 1
+    for i in unroll(0, 12):
+        assert mb[i] * mb[i] == mb[i]
+        ac[i + 1] = ac[i] * (1 + mb[i] * (xp[i] + 1))
+        xp[i + 1] = xp[i] * xp[i]
+    t[GEN ** EX_FPS] = s[GEN ** EX_FPS] * ac[12]
     ex_keep(s, t, EX_FPO, EX_FPO + 1, EX_FPS, EX_FPS + 1, 0, 0, 0, 0, 0, 0, 0, 0)
     return 1
 

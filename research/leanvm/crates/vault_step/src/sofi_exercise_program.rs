@@ -276,8 +276,9 @@ pub struct Resolved {
     /// and fulfillment id's cells' bytes, in the closure's order: each a claim whose own reading (F_claim, mark 16,
     /// which verifies its signature) the carry names with these fields.
     pub conditional_claims: D32,
-    /// The closure setups' fingerprint: the product of (z + a setup's element) over every setup the closure carries
-    /// ([`setup_element`]), z and al F's identity's cells. The setups fetch states the product of the same elements
+    /// The closure setups' fingerprint: the product of (z + a setup's element)^m over every setup the closure carries
+    /// ([`setup_element`]), m the number of P's legs naming it ([`setup_multiplicity`], zero for a setup no leg
+    /// names), z and al F's identity's cells. The setups fetch states the product of the same elements
     /// over the legs whose setup the closure carries; the carry compares the two (an S1 obligation).
     pub setups_fingerprint: F128,
     /// For the carry and the tests: those claims (cell-entry id, G, DevID, position, fulfillment id).
@@ -922,7 +923,9 @@ pub fn resolve(exercise: &[u8]) -> Result<Resolved, Refused> {
         setups_fingerprint: {
             let (z, al) = challenge(exercise);
             closure_objects(exercise).unwrap_or_default().iter().fold(F128::new(1, 0), |fp, obj| match setup_object(obj) {
-                Some(rho) => fp * (z + setup_element(al, &obj[10..10 + SETUP_BODY as usize], &rho)),
+                Some(rho) => {
+                    fp * pow(z + setup_element(al, &obj[10..10 + SETUP_BODY as usize], &rho), setup_multiplicity(&legs, &rho))
+                }
                 None => fp,
             })
         },
@@ -986,6 +989,16 @@ pub fn setup_object(obj: &[u8]) -> Option<D32> {
     let key: [u8; PK_BYTES] = body[178..242].try_into().ok()?;
     let m = h(TAG_SETUP_SIGN, &[body]);
     crate::spx::verifies(&key, &m, &tail[6..]).then(|| h(TAG_SETUP_REF, &[body]))
+}
+
+/// How many of P's legs name the setup `rho` (Core lets a closure carry a setup no leg names, and two legs name one).
+pub fn setup_multiplicity(legs: &[claim::Leg], rho: &D32) -> u64 {
+    legs.iter().filter(|l| l.setup_ref == *rho).count() as u64
+}
+
+/// x^m.
+pub fn pow(x: F128, m: u64) -> F128 {
+    (0..64).rev().fold(F128::new(1, 0), |acc, i| if (m >> i) & 1 == 1 { acc * acc * x } else { acc * acc })
 }
 
 /// A setup's element in the closure setups' fingerprint, over its body (242 bytes) and rho: rho's cells, the key's
@@ -1867,7 +1880,9 @@ impl Image {
                 let k = byte_cells(&self.key);
                 let a2 = self.al * self.al;
                 let el = horner(self.al, &[r0, r1, k[0], k[1], k[2], k[3]]) + a2 * a2 * a2 * self.sph;
-                self.fps = self.fps * (self.z + el);
+                let m = r.map_or(0, |r| setup_multiplicity(&r.legs, &self.rho));
+                push("ex_sm", (0..12).map(|i| F128::new((m >> i) & 1, 0)).collect());
+                self.fps = self.fps * pow(self.z + el, m);
                 self.run = self.run.saturating_sub(1);
                 self.at = if self.run == 0 { arm::RECORDS_HEAD } else { arm::CLOSURE };
             }

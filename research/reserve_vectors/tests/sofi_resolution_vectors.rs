@@ -59,6 +59,8 @@
 //! - `x_proof`: the proof with one byte changed (b3's verifier refuses it; acceptance runs that check, not e1).
 //! - `s_closure_setup`: the swap with its closure carrying the trader's setup envelope; `realized`.
 //! - `s_closure_claim`: the swap with its closure carrying the other trader's conditional claim (`s_void`'s); `realized`.
+//! - `s_closure_unnamed_setup`: the swap with its closure carrying a setup no leg names (the other trader's);
+//!   `realized`.
 //! - `x_setup_sig`: `s_closure_setup`'s exercise with the setup's signature's last byte changed.
 //! - `x_claim_object`: `s_closure_claim`'s exercise with the conditional claim's last byte changed.
 //!
@@ -1072,6 +1074,22 @@ fn sofi_resolutions_with_cores_verdicts() -> Result<(), String> {
     let claim_x = with_claim.exercise(with_claim.records(&with_claim.fulfillment)?)?;
     let claim_bytes = claim_x.encode();
     b.position_row("s_closure_claim", &with_claim, &claim_bytes, &claim_bytes, &with_claim.claim()?, Variant::Honest, "realized")?;
+
+    // The swap with its closure carrying a setup no leg names (the other trader's, under its own reference): Core
+    // checks only that the bytes are the setup the reference names (conformance item 8), so it is realized.
+    let unnamed_ref = ValidationRef::Setup { setup_ref: o.precommit.legs()[0].setup_ref };
+    let with_unnamed = swap(&t, &t, 1_000, Extra::Claim(unnamed_ref, o.setup_env.clone()))?;
+    let unnamed_x = with_unnamed.exercise(with_unnamed.records(&with_unnamed.fulfillment)?)?;
+    let unnamed_bytes = unnamed_x.encode();
+    b.position_row(
+        "s_closure_unnamed_setup",
+        &with_unnamed,
+        &unnamed_bytes,
+        &unnamed_bytes,
+        &with_unnamed.claim()?,
+        Variant::Honest,
+        "realized",
+    )?;
 
     // The exercise alone, each changed in one place.
     let base = parts_of(&exercise);

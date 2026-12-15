@@ -256,13 +256,32 @@ fn rows_all() -> Vec<Row> {
         .collect()
 }
 
-/// The exercise's closure setups' fingerprint over the setups the closure carries, one for each leg: each verified by
-/// the exercise's own reader (`setup_object`), its element `setup_element`.
+/// The exercise's closure setups' fingerprint, its closure carrying each distinct setup of `legs` once: each verified
+/// by the exercise's own reader (`setup_object`), its element `setup_element` to the power of the legs naming it.
 fn exercise_fingerprint(p: &Trader, legs: &[LegFetch]) -> F128 {
-    legs.iter().fold(F128::new(1, 0), |fp, l| {
-        let rho = ex::setup_object(&l.setup).expect("a setup the exercise's reader accepts");
-        fp * (p.z + ex::setup_element(p.al, &l.setup[10..10 + su::SETUP_BODY], &rho))
+    let mut carried: Vec<&Vec<u8>> = legs.iter().map(|l| &l.setup).collect();
+    carried.dedup();
+    carried.iter().fold(F128::new(1, 0), |fp, env| {
+        let rho = ex::setup_object(env).expect("a setup the exercise's reader accepts");
+        let m = legs.iter().filter(|l| &&l.setup == env).count() as u64;
+        fp * ex::pow(p.z + ex::setup_element(p.al, &env[10..10 + su::SETUP_BODY], &rho), m)
     })
+}
+
+/// Two legs naming one setup the closure carries once (Core allows it; the second leg's vault is not the setup's, so
+/// validation is Invalid): the fetch takes both from the closure, and its product is the exercise's, the setup's
+/// factor squared.
+#[test]
+fn two_legs_naming_one_closure_setup_match_the_exercises_square() {
+    let row = rows_all().into_iter().find(|r| r.name == "u_honest").expect("u_honest");
+    let (p, mut legs) = fetch(&row, row.setup_claim.clone(), true);
+    let mut second = legs[0].clone();
+    second.vault_id[31] ^= 1;
+    legs.push(second);
+    let r = su::resolve(&p, &legs).expect("the fetch");
+    assert_eq!((r.conformance_invalid, r.validation_invalid), (true, true));
+    assert_eq!(r.setups_fingerprint, exercise_fingerprint(&p, &legs));
+    run_plan(&p, &legs, &r.reads, &r.fact()).unwrap_or_else(|e| panic!("no proof: {e}"));
 }
 
 /// The fetch's hint differing from the exercise's setup in one field (rho kept as the exercise's): the program proves
