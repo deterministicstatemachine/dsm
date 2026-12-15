@@ -962,6 +962,12 @@ impl MatchCellRead {
         self.held.as_ref().map(|(occupant, _)| occupant)
     }
 
+    /// The exact bytes of the occupant holding the cell: what a relay
+    /// carries.
+    pub fn value(&self) -> Option<&[u8]> {
+        self.held.as_ref().map(|(_, value)| value.as_slice())
+    }
+
     /// Why each value ahead of the one holding the cell counts as nothing.
     pub fn passed_over(&self) -> &[ComputedRefusal] {
         &self.passed_over
@@ -2775,6 +2781,58 @@ mod tests {
         assert_eq!(
             read.matched().map(|r| r.passed_over().to_vec()),
             Some(vec![ComputedRefusal::MatchNotEnded])
+        );
+    }
+
+    /// The reads keep the exact bytes each cell holds, and a conditional
+    /// carry's computed leg is read from them: `K_start` the start cell's
+    /// key, the cell-entry ids of the Start (or Withdraw) and of the match
+    /// cell's occupant, zeros where the match cell is not read.
+    #[test]
+    fn a_computed_legs_reading_is_the_bytes_core_read_at_both_cells() {
+        use crate::economic::payer_carry::ComputedLegReading;
+        use crate::storage_cell::entry_digest;
+        let m = the_match();
+        let mut seats = Seats::new(&m);
+        let start = start_of(&m).encode();
+        let outcome = m.outcome(a_wins()).encode();
+        seats.start.write(&start, 2, &[]);
+        seats.matched.write(&outcome, 2, &[]);
+        let read = seats.read();
+        assert_eq!(read.start().value(), Some(start.as_slice()));
+        assert_eq!(read.matched().and_then(MatchCellRead::value), Some(outcome.as_slice()));
+        assert_eq!(
+            ComputedLegReading::of([0x3D; 32], COMPUTED_LABEL_A_WINS, &read),
+            Ok(ComputedLegReading {
+                vault: [0x3D; 32],
+                outcome: COMPUTED_LABEL_A_WINS,
+                start_key: start_cell_key(&m.key()),
+                start_entry: entry_digest(&start),
+                match_entry: Some(entry_digest(&outcome)),
+            })
+        );
+
+        let mut seats = Seats::new(&m);
+        let withdraw = withdraw_by(&m, MatchSide::A).encode();
+        seats.start.write(&withdraw, 2, &[]);
+        let read = seats.read();
+        assert_eq!(read.matched(), None);
+        assert_eq!(
+            ComputedLegReading::of([0x3D; 32], COMPUTED_LABEL_VOID, &read),
+            Ok(ComputedLegReading {
+                vault: [0x3D; 32],
+                outcome: COMPUTED_LABEL_VOID,
+                start_key: start_cell_key(&m.key()),
+                start_entry: entry_digest(&withdraw),
+                match_entry: None,
+            })
+        );
+
+        // A start cell holding nothing is no reading a release stands on.
+        let read = Seats::new(&m).read();
+        assert_eq!(
+            ComputedLegReading::of([0x3D; 32], COMPUTED_LABEL_VOID, &read),
+            Err(crate::economic::payer_carry::CarryRefusal::OtherComputedCells)
         );
     }
 
