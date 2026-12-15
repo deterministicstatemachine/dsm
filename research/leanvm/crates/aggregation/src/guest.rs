@@ -60,6 +60,7 @@ fn sofi_parts() -> Vec<(String, String)> {
         vault_step::sofi_claim_program::parts(),
         vault_step::sofi_fold_program::parts(),
         vault_step::sofi_exercise_program::parts(),
+        vault_step::sofi_setups_program::parts(),
     ]
 }
 
@@ -68,6 +69,7 @@ pub(super) fn sofi_placeholders() -> std::collections::BTreeMap<String, String> 
     let mut map = vault_step::sofi_claim_program::placeholders();
     map.extend(vault_step::sofi_fold_program::placeholders());
     map.extend(vault_step::sofi_exercise_program::placeholders());
+    map.extend(vault_step::sofi_setups_program::placeholders());
     map
 }
 
@@ -105,8 +107,11 @@ const SOFI_SLOT: &str = r#"    # ---- the SoFi slot ----
     sp_ex = hint_witness("sp_ex")
     assert sp_ex * sp_ex == sp_ex
     assert sp_fold * sp_ex == 0
-    # 16 + sp_fold + 4 sp_ex: 16, 17 or 20 (the field's sums of 10000 with 00001 or 00100).
-    sp_m = 16 + sp_fold + 4 * sp_ex
+    sp_su = hint_witness("sp_su")
+    assert sp_su * sp_su == sp_su
+    assert sp_su * (sp_fold + sp_ex) == 0
+    # 16 + sp_fold + 4 sp_ex + 5 sp_su: 16, 17, 20 or 21 (the field's sums of 10000 with 00001, 00100 or 00101).
+    sp_m = 16 + sp_fold + 4 * sp_ex + 5 * sp_su
     sp_j = hint_witness("sp_join")
     own_econ[GEN ** 0] = sp_m
     own_econ[GEN ** 1] = 0
@@ -132,7 +137,15 @@ const SOFI_SLOT: &str = r#"    # ---- the SoFi slot ----
         own_econ[GEN ** 7] = sp_cb[GEN ** 7]
     else:
         sp_o = StackBuf(6)
-        if sp_ex == 1:
+        if sp_su == 1:
+            su_f, su_l, su_i0, su_i1, su_o0, su_o1 = su_segment()
+            sp_o[0] = su_f
+            sp_o[1] = su_l
+            sp_o[2] = su_i0
+            sp_o[3] = su_i1
+            sp_o[4] = su_o0
+            sp_o[5] = su_o1
+        elif sp_ex == 1:
             ex_f, ex_l, ex_i0, ex_i1, ex_o0, ex_o1 = ex_segment()
             sp_o[0] = ex_f
             sp_o[1] = ex_l

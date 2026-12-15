@@ -17,6 +17,7 @@ pub mod reserve;
 pub mod sofi_claim_program;
 pub mod sofi_exercise_program;
 pub mod sofi_fold_program;
+pub mod sofi_setups_program;
 pub mod spx;
 pub mod authority_seg_program;
 pub mod successor_seg_program;

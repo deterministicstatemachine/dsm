@@ -217,12 +217,17 @@ fn the_economic_program_is_pinned() {
 /// segment) and a conditional claim's (its cell-entry id and the reference's fields stated, the carry naming the
 /// claim's own reading). 265,943 instructions at 2^19. Was
 /// 3b9dca976aca37438dd32a1ccbd008c2d7bf2273290110b4a34b03757485aea3.
+///
+/// Re-pinned for the setups the validation fetches (mark 21, `guests/sofi_setups.py`): one leg a segment, the setup's
+/// signature verified under its own key, conformance item 7's and validation's setup checks, and the claim at the
+/// setup's position read against the carry's history root. 268,421 instructions at 2^19. Was
+/// 247beea662368e29de52ff4037469b6f00a3a78a9cbbe7f0c3abbd3f2f3298c7.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "247beea662368e29de52ff4037469b6f00a3a78a9cbbe7f0c3abbd3f2f3298c7";
+const THIRD_PROGRAM_IV: &str = "5e1a300b5024af5473af5d225eb2fd31549266df605bfde9059bda384b3c163c";
 
 const SECOND_PROGRAM_IV: &str = "4b78e77f03b8a77b07a11acc6696c357222e273dbc731cb3ea12911d6818e3c7";
 

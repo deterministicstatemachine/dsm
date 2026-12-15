@@ -144,6 +144,10 @@ enum Variant {
     OtherSetupClaim,
     /// The trader's lineage holds another claim at `P.p` than `P` names.
     OtherParentClaim,
+    /// The setup fetched has its signature's last byte changed (`setup_bytes` gives it).
+    BadSetupSignature,
+    /// The verifier holds no accepted claim at the setup's position.
+    NoSetupLineage,
 }
 /// What the swap's closure carries beside its parent claim and its pre-balance.
 #[derive(Clone)]
@@ -153,6 +157,24 @@ enum Extra {
     Setup,
     /// Another position's conditional claim, under its reference.
     Claim(ValidationRef, Vec<u8>),
+}
+
+/// The trader's setup and the claim its lineage accepted at the setup's position. `Legacy` is the setup the
+/// resolution rows were made with (it names a claim reference that no claim's bytes have); every other kind names a
+/// signed single-root claim of the trader's, whose bytes the setups vector carries (`vectors/sofi_setups.bin`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SetupKind {
+    Legacy,
+    /// The setup names the claim at its position, under the trader's own key.
+    Honest,
+    /// The setup names another vault than the leg's (conformance item 7; validation's `SetupNotThisVault`).
+    OtherVault,
+    /// The setup is signed by another key than P's, its body naming that key (validation's `SetupSignature`).
+    OtherKey,
+    /// The setup names another device than P's trader (item 7; `SetupNotThisTrader`).
+    OtherTrader,
+    /// The setup is at P's own position (item 7 requires a setup before P).
+    Late,
 }
 
 const FEE_BPS: u32 = 30;
@@ -260,6 +282,20 @@ struct Swap {
     genesis_root: D32,
     accepted: dsm::sofi::lineage::AcceptedVaultGenesis,
     objects: Vec<Vec<u8>>,
+    /// The setup's envelope and position; the claim the lineage accepted there and another claim there (each empty
+    /// for `SetupKind::Legacy`), and the other claim's reference (`s_invalid_setup`'s lineage).
+    setup_env: Vec<u8>,
+    setup_pos: u64,
+    setup_claim: Vec<u8>,
+    other_setup_claim: Vec<u8>,
+    other_setup_ref: D32,
+}
+
+/// A single-root claim of `t`'s at `position` over `root` (the claims a setup's lineage accepted).
+fn root_claim(t: &Trader, position: u64, root: D32) -> Result<Vec<u8>, String> {
+    let body = EconomicRootClaimBody::new(G, t.device, position, root, [0x78; 32], set_id()?, SIG_ALG, &t.pk, t.att)
+        .map_err(why("a setup position's claim body"))?;
+    sign_economic_root_claim(&body, &t.sk).map_err(why("a setup position's claim"))
 }
 
 fn fulfillment_of(t: &Trader, p: &TraderPrecommitBody, preimage: &SettlementPreimage, attempt: u64) -> Result<TraderFulfillmentBody, String> {
@@ -281,6 +317,10 @@ fn fulfillment_of(t: &Trader, p: &TraderPrecommitBody, preimage: &SettlementPrei
 }
 
 fn swap(issuer: &Trader, t: &Trader, amount_in: u64, extra: Extra) -> Result<Swap, String> {
+    swap_with(issuer, t, amount_in, extra, SetupKind::Legacy)
+}
+
+fn swap_with(issuer: &Trader, t: &Trader, amount_in: u64, extra: Extra, kind: SetupKind) -> Result<Swap, String> {
     // The tokens, ascending by commit as a market pair must be.
     let mut tokens: Vec<(D32, Vec<u8>)> = (0..2u8)
         .map(|i| {
@@ -334,12 +374,30 @@ fn swap(issuer: &Trader, t: &Trader, amount_in: u64, extra: Extra) -> Result<Swa
     genesis_tree(&accepted).map_err(why("the genesis tree"))?;
 
     // The trader's setup with the vault, and the relationship base it inserts.
-    let setup = SofiSetupBody::new(G, t.device, SETUP_POS, vault_id, SETUP_CLAIM_REF, [0xB0; 32], SIG_ALG, &t.pk)
+    let setup_pos = if kind == SetupKind::Late { P_POS } else { SETUP_POS };
+    let (setup_claim, other_setup_claim) = if kind == SetupKind::Legacy {
+        (Vec::new(), Vec::new())
+    } else {
+        (root_claim(t, setup_pos, [0x9A; 32])?, root_claim(t, setup_pos, [0x9B; 32])?)
+    };
+    let (setup_claim_ref, other_setup_ref) = if kind == SetupKind::Legacy {
+        (SETUP_CLAIM_REF, OTHER_SETUP_CLAIM_REF)
+    } else {
+        (derive::claim_ref(&setup_claim), derive::claim_ref(&other_setup_claim))
+    };
+    let other_signer = if kind == SetupKind::OtherKey { Some(trader(0xC3)?) } else { None };
+    let signer = other_signer.as_ref().unwrap_or(t);
+    let (setup_device, setup_vault) = match kind {
+        SetupKind::OtherTrader => ([0x6D; 32], vault_id),
+        SetupKind::OtherVault => (t.device, [0x5E; 32]),
+        _ => (t.device, vault_id),
+    };
+    let setup = SofiSetupBody::new(G, setup_device, setup_pos, setup_vault, setup_claim_ref, [0xB0; 32], SIG_ALG, &signer.pk)
         .map_err(why("the setup"))?;
-    let setup_sig = sphincs_sign(&t.sk, &derive::setup_signing_digest(&setup)).map_err(why("m_setup"))?;
+    let setup_sig = sphincs_sign(&signer.sk, &derive::setup_signing_digest(&setup)).map_err(why("m_setup"))?;
     let setup_env = Publication::Setup { body: &setup, signature: &setup_sig }.object_bytes().map_err(why("the setup envelope"))?;
     let setup_ref = derive::setup_ref(&setup);
-    let base = derive::relationship_leaf_genesis(&derive::setup_id(&G, &t.device, SETUP_POS, &vault_id));
+    let base = derive::relationship_leaf_genesis(&derive::setup_id(&G, &t.device, setup_pos, &vault_id));
 
     // The vault's side: its tree at genesis holds the state leaf alone, so the trader's relationship is absent.
     let state_key = derive::vault_state_key(&vault_id);
@@ -460,7 +518,7 @@ fn swap(issuer: &Trader, t: &Trader, amount_in: u64, extra: Extra) -> Result<Swa
     let accepted_setup = AcceptedClaim::rehydrate_from_admitted_store(
         G,
         t.device,
-        AdmittedEconomicPosition::SingleRoot { economic_position: SETUP_POS, economic_root: [0x9A; 32], claim_ref: SETUP_CLAIM_REF },
+        AdmittedEconomicPosition::SingleRoot { economic_position: setup_pos, economic_root: [0x9A; 32], claim_ref: setup_claim_ref },
     )
     .map_err(why("the setup's accepted claim"))?;
     let evidence = Evidence {
@@ -469,9 +527,9 @@ fn swap(issuer: &Trader, t: &Trader, amount_in: u64, extra: Extra) -> Result<Swa
             ((vault_id, state_key), VaultLeafPre::State(state.clone())),
             ((vault_id, rel_key), VaultLeafPre::Absent),
         ]),
-        setups: BTreeMap::from([(setup_ref, setup_env)]),
+        setups: BTreeMap::from([(setup_ref, setup_env.clone())]),
         token_policies,
-        setup_lineages: BTreeMap::from([(SETUP_POS, SetupLineage::Accepted(accepted_setup))]),
+        setup_lineages: BTreeMap::from([(setup_pos, SetupLineage::Accepted(accepted_setup))]),
     };
     Ok(Swap {
         precommit,
@@ -489,10 +547,34 @@ fn swap(issuer: &Trader, t: &Trader, amount_in: u64, extra: Extra) -> Result<Swa
         genesis_root,
         accepted,
         objects,
+        setup_env,
+        setup_pos,
+        setup_claim,
+        other_setup_claim,
+        other_setup_ref,
     })
 }
 
 impl Swap {
+    /// The setup envelope the verifier fetches under `v`.
+    fn setup_bytes(&self, v: Variant) -> Vec<u8> {
+        let mut env = self.setup_env.clone();
+        if v == Variant::BadSetupSignature {
+            let last = env.len() - 1;
+            env[last] ^= 1;
+        }
+        env
+    }
+
+    /// The claim the verifier's lineage holds at the setup's position under `v` (none without one).
+    fn lineage_claim(&self, v: Variant) -> Vec<u8> {
+        match v {
+            Variant::OtherSetupClaim => self.other_setup_claim.clone(),
+            Variant::NoSetupLineage => Vec::new(),
+            _ => self.setup_claim.clone(),
+        }
+    }
+
     /// Each leg's record and the one proof of them, for F `f`, from the vault's genesis.
     fn records(&self, f: &TraderFulfillmentBody) -> Result<LegRecords, String> {
         let accepted = &self.accepted;
@@ -656,10 +738,18 @@ impl Swap {
             let other = AcceptedClaim::rehydrate_from_admitted_store(
                 G,
                 *self.precommit.device_id(),
-                AdmittedEconomicPosition::SingleRoot { economic_position: SETUP_POS, economic_root: [0x9A; 32], claim_ref: OTHER_SETUP_CLAIM_REF },
+                AdmittedEconomicPosition::SingleRoot { economic_position: self.setup_pos, economic_root: [0x9A; 32], claim_ref: self.other_setup_ref },
             )
             .map_err(why("another accepted claim"))?;
-            evidence.setup_lineages = BTreeMap::from([(SETUP_POS, SetupLineage::Accepted(other))]);
+            evidence.setup_lineages = BTreeMap::from([(self.setup_pos, SetupLineage::Accepted(other))]);
+        }
+        if v == Variant::NoSetupLineage {
+            evidence.setup_lineages = BTreeMap::new();
+        }
+        if v == Variant::BadSetupSignature {
+            for env in evidence.setups.values_mut() {
+                *env = self.setup_bytes(v);
+            }
         }
         let chain = VaultChain::from_genesis(&self.accepted);
         let legs = [LegReads { cell: &read, chain: Some(&chain), walk: None, parent_state: None }];
@@ -667,7 +757,7 @@ impl Swap {
             precommit: self.precommit.clone(),
             preimage: self.preimage.clone(),
             closure: self.closure.clone(),
-            setups: self.evidence.setups.clone(),
+            setups: evidence.setups.clone(),
             prior_attempts: BTreeMap::new(),
             parent_fulfillment: None,
         };
@@ -975,4 +1065,51 @@ fn sofi_resolutions_with_cores_verdicts() -> Result<(), String> {
         eprintln!("SR {line}");
     }
     kept_vector("sofi_resolution.bin", &out)
+}
+
+/// The setups vector (`vectors/sofi_setups.bin`): positions whose setup names a signed single-root claim of the
+/// trader's, each with Core's verdict over the whole position (`Swap::verdict`). The fields as the resolution
+/// vector's: `rows` once, then for each row `{row}_claim` (what `K_root(q)` holds), `{row}_precommit` (`P`'s body),
+/// `{row}_setup` (the setup envelope the verifier fetches under the setup's reference), `{row}_setup_pos` (u64
+/// big-endian), `{row}_setup_claim` (the claim the verifier's lineage accepted at the setup's position; empty when it
+/// holds none), `{row}_verdict` (Core's: `realized`, `invalid...` or `refused: ...`).
+#[test]
+fn sofi_setups_with_cores_verdicts() -> Result<(), String> {
+    let t = trader(0xA1)?;
+    let mut out = Vec::new();
+    let mut names = Vec::new();
+    for (name, kind, v, want) in [
+        ("u_honest", SetupKind::Honest, Variant::Honest, "realized"),
+        ("u_other_claim", SetupKind::Honest, Variant::OtherSetupClaim, "invalid"),
+        ("u_other_vault", SetupKind::OtherVault, Variant::Honest, "invalid"),
+        ("u_other_key", SetupKind::OtherKey, Variant::Honest, "invalid"),
+        ("u_other_trader", SetupKind::OtherTrader, Variant::Honest, "invalid"),
+        ("u_late", SetupKind::Late, Variant::Honest, "invalid"),
+        ("x_setup_sig", SetupKind::Honest, Variant::BadSetupSignature, "refused"),
+        ("x_no_lineage", SetupKind::Honest, Variant::NoSetupLineage, "refused"),
+    ] {
+        let s = swap_with(&t, &t, 1_000, Extra::None, kind)?;
+        let bytes = s.exercise(s.records(&s.fulfillment)?)?.encode();
+        let claim = s.claim()?;
+        let (verdict, _) = s.verdict(&bytes, &bytes, &claim, v)?;
+        eprintln!("SU {name}: {verdict}");
+        if !verdict.starts_with(want) {
+            return Err(format!("{name}: Core's verdict {verdict}, the row names {want}"));
+        }
+        for (field, value) in [
+            ("claim", claim),
+            ("precommit", s.precommit.encode()),
+            ("setup", s.setup_bytes(v)),
+            ("setup_pos", s.setup_pos.to_be_bytes().to_vec()),
+            ("setup_claim", s.lineage_claim(v)),
+            ("verdict", verdict.into_bytes()),
+        ] {
+            put(&mut out, &format!("{name}_{field}"), &value);
+        }
+        names.push(name);
+    }
+    let mut all = Vec::new();
+    put(&mut all, "rows", names.join(",").as_bytes());
+    all.extend_from_slice(&out);
+    kept_vector("sofi_setups.bin", &all)
 }

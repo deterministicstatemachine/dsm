@@ -15,6 +15,7 @@ use primitives::field::F128;
 use vault_step::sofi_claim_program as cp;
 use vault_step::sofi_exercise_program as xp;
 use vault_step::sofi_fold_program as fp;
+use vault_step::sofi_setups_program as sp;
 
 type D32 = [u8; 32];
 
@@ -50,11 +51,21 @@ pub struct ExerciseSegment<'a> {
     pub child: Option<usize>,
 }
 
+/// A segment of the setups the validation fetches (mark 21), one leg a segment, as [`ClaimSegment`].
+pub struct SetupsSegment<'a> {
+    pub legs: &'a [sp::LegFetch],
+    pub resolved: &'a sp::Resolved,
+    pub plan: &'a sp::Plan,
+    pub index: usize,
+    pub child: Option<usize>,
+}
+
 /// One piece of SoFi work a node of the third program does.
 pub enum SofiWork<'a> {
     Claim(&'a ClaimSegment<'a>),
     Fold(&'a FoldSegment<'a>),
     Exercise(&'a ExerciseSegment<'a>),
+    Setups(&'a SetupsSegment<'a>),
     /// The range two children state, of the piece `kind` (one of the three SoFi segment kinds): the first (`left`) not
     /// ended, ending where the second (`right`), not at the start, starts. It reads nothing.
     Join { kind: EconomicKind, left: usize, right: usize },
@@ -66,6 +77,7 @@ impl SofiWork<'_> {
             Self::Claim(_) => EconomicKind::SofiClaimSegment,
             Self::Fold(_) => EconomicKind::SofiFoldSegment,
             Self::Exercise(_) => EconomicKind::SofiExerciseSegment,
+            Self::Setups(_) => EconomicKind::SofiSetupsSegment,
             Self::Join { kind, .. } => *kind,
         }
     }
@@ -80,11 +92,18 @@ pub(crate) fn hints(
     let bit = |b: bool| F128::from(u128::from(b));
     let count = crate::cells::count;
     let kind = work.kind();
-    if !matches!(kind, EconomicKind::SofiClaimSegment | EconomicKind::SofiFoldSegment | EconomicKind::SofiExerciseSegment) {
+    if !matches!(
+        kind,
+        EconomicKind::SofiClaimSegment
+            | EconomicKind::SofiFoldSegment
+            | EconomicKind::SofiExerciseSegment
+            | EconomicKind::SofiSetupsSegment
+    ) {
         return Err(AggregateError::InvalidInput("a SoFi join names a SoFi piece"));
     }
     push("sp_fold", vec![bit(kind == EconomicKind::SofiFoldSegment)]);
     push("sp_ex", vec![bit(kind == EconomicKind::SofiExerciseSegment)]);
+    push("sp_su", vec![bit(kind == EconomicKind::SofiSetupsSegment)]);
     let side = |i: usize| {
         child_economic
             .get(i)
@@ -132,6 +151,14 @@ pub(crate) fn hints(
             seg.plan.hints(seg.exercise, Some(seg.resolved), seg.index, &mut w);
             let (from, to) = seg.plan.digests(seg.index, &seg.resolved.fact());
             (seg.index, seg.plan.segments.len(), seg.child, from, to)
+        }
+        SofiWork::Setups(seg) => {
+            if seg.index >= seg.plan.segments() || seg.index >= seg.legs.len() || seg.index >= seg.resolved.reads.len() {
+                return Err(AggregateError::InvalidInput("a segment the plan does not have"));
+            }
+            seg.plan.hints(seg.index, &seg.legs[seg.index], &seg.resolved.reads[seg.index], &mut w);
+            let (from, to) = seg.plan.digests(seg.index, &seg.resolved.fact());
+            (seg.index, seg.plan.segments(), seg.child, from, to)
         }
         SofiWork::Join { .. } => unreachable!(),
     };
@@ -281,6 +308,34 @@ pub fn exercise<P: Prover>(exercise: &[u8]) -> Result<(xp::Resolved, xp::Plan, P
             Some(before) => {
                 let seg = ExerciseSegment { exercise, resolved: &resolved, plan: &plan, index, child: Some(0) };
                 node::<P>(&mut out, Part::Extends(index), vec![before], SofiWork::Exercise(&seg))?
+            }
+        });
+    }
+    Ok((resolved, plan, out))
+}
+
+/// The run of the setups' segments, one leg a segment, each proof `P`'s: every segment verifies a setup's signature,
+/// so each after the first stands alone and is joined to the run before it. A fetch the reader refuses
+/// (`sp::resolve`) is refused here before anything is proven; the program refuses it too. What the carry compares
+/// between the setups and the position's claim (`sp::Resolved::binds`) is not checked here.
+pub fn setups<P: Prover>(trader: &sp::Trader, legs: &[sp::LegFetch]) -> Result<(sp::Resolved, sp::Plan, Proofs), AggregateError> {
+    let resolved = sp::resolve(trader, legs).map_err(AggregateError::InvalidInput)?;
+    let fact = resolved.fact();
+    let plan = sp::Plan::new(trader, legs, &resolved.reads);
+    let mut out = Proofs { parts: vec![], proofs: vec![], fact, stats: vec![] };
+    let mut run: Option<Proven> = None;
+    for index in 0..plan.segments() {
+        let seg = SetupsSegment { legs, resolved: &resolved, plan: &plan, index, child: None };
+        run = Some(match run.take() {
+            None => node::<P>(&mut out, Part::Extends(index), vec![], SofiWork::Setups(&seg))?,
+            Some(before) => {
+                let alone = node::<P>(&mut out, Part::Alone(index), vec![], SofiWork::Setups(&seg))?;
+                node::<P>(
+                    &mut out,
+                    Part::Join(index),
+                    vec![before, alone],
+                    SofiWork::Join { kind: EconomicKind::SofiSetupsSegment, left: 0, right: 1 },
+                )?
             }
         });
     }

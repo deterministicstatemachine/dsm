@@ -157,6 +157,9 @@ pub enum EconomicKind {
     /// Research build, the third program: a range of the exercise reader's read at a conditional position's first
     /// leg's attempt cell (`guests/sofi_exercise.py`), as `AuthoritySegment`, ending with the exercise's fact.
     SofiExerciseSegment,
+    /// Research build, the third program: a range of the setups a conditional position's validation fetches, one leg
+    /// a segment (`guests/sofi_setups.py`), as `AuthoritySegment`, ending with the setups' fact.
+    SofiSetupsSegment,
 }
 
 impl EconomicKind {
@@ -177,6 +180,7 @@ impl EconomicKind {
             Self::SofiClaimSegment => 16,
             Self::SofiFoldSegment => 17,
             Self::SofiExerciseSegment => 20,
+            Self::SofiSetupsSegment => 21,
         }
     }
 
@@ -192,6 +196,7 @@ impl EconomicKind {
             16 => Some(Self::SofiClaimSegment),
             17 => Some(Self::SofiFoldSegment),
             20 => Some(Self::SofiExerciseSegment),
+            21 => Some(Self::SofiSetupsSegment),
             _ => None,
         }
     }
