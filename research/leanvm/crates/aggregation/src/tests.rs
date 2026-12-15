@@ -2051,7 +2051,13 @@ fn a_successor_leaf_proves_cores_evidence() {
     changed("another relationship key", 2);
     changed("another entropy", 50_177 + 5);
     changed("another token policy", 106 + 169 + 3);
-    changed("an operation that is not a transfer", 106);
+    // The transfer's tag 39 made 37, a tag no arm of the read takes: the read goes on as a transfer's and the
+    // transfer arm's tag check (guests/succ_seg.py:1083, `assert w[16] == 39`) refuses it. 39 ^ 1 is 38, an escrow
+    // vault creation's tag, which the SoFi arm takes since a711ff959; that read is not this check's.
+    let mut e = evidence.clone();
+    e[106] ^= 2;
+    assert_eq!(e[106], 37);
+    assert_eq!(node(e).err(), Some(AggregateError::ProvingFailed), "an operation that is not a transfer");
 }
 
 const ONLINE_CHECKED_VECTOR: &[u8] = include_bytes!(
