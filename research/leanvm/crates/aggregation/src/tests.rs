@@ -234,6 +234,17 @@ const FIRST_PROGRAM_IV: &str = "7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa
 /// Re-pinned for the third program's seed after the legs' creations chain (mark 32 split into marks 32 and 33); this
 /// program's source unchanged, 469,554 instructions. Was
 /// 5aa8f8555e23fb36acc135f3acfc08adc53d043965b46489bbda9b87c81bc346.
+///
+/// Changed so that this program verifies a child of the third inside the recursion (`cross.rs`), closing the S2 gap
+/// in which a conditional parent was named and never verified: each statement carries, after its deferred cells, the
+/// third program's seed and a second deferred claim, on the third program's bytecode. A node is hinted which
+/// children are of the third program (`child_x`); their fresh and own claims are batched in that second claim, and
+/// this program's children's second claims in it too, while the third program's children's claims on this program's
+/// bytecode join the node's own batch. The root recomputes both claims against both pinned programs. A step's
+/// conditional parent (mark 18) is such a child, compared as a carry child is. The third program's seed is a hint
+/// the root fixes, not a constant here, so this IV no longer follows the third program's. 470,238 instructions
+/// (476,217 as the payment benchmark compiles it, from 475,548). Was
+/// cf466f626268ae2c4453cd11b7a82787842a83592e8191efa7a8ba0a402680a4.
 #[test]
 fn the_economic_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V2), SECOND_PROGRAM_IV);
@@ -355,14 +366,23 @@ fn the_economic_program_is_pinned() {
 /// while a consumer is owed); the carry takes the chain's end, opens the setups' fact and P's legs, holds each leg's
 /// vault to the chain's and states W. 302,795 instructions (308,789 compiled for 2^19). Was
 /// f1794ee213ae9a4163ef1002a288429944443efea1aeb37083df5cb1c82ec595.
+///
+/// Changed so that this program and the second verify each other's children inside the recursion (`cross.rs`): each
+/// statement carries the second program's seed and a second deferred claim, on the second program's bytecode, which
+/// the root recomputes against the pinned second program. The first leg's values node may verify the trader's parent
+/// carry as a second child (a carry of the second program, mark 3, or a conditional carry of this one, mark 18,
+/// owing nothing) and states its position, network, G, DevID, root, authority fact and history; the chain carries
+/// them to its end, and the carry holds them to its claim's parent position, register, void root, authority fact and
+/// history whenever the chain states a parent. 303,646 instructions (309,625 compiled for 2^19). Was
+/// fddf6183e136d7afe6eb1a4ba8d8a2333f80b7cb65eb406ed858550f83e0aee9.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "fddf6183e136d7afe6eb1a4ba8d8a2333f80b7cb65eb406ed858550f83e0aee9";
+const THIRD_PROGRAM_IV: &str = "4899a305c4901ddce1a5965b7db2b30b9022885c237d09c604451f0e99b7cf6c";
 
-const SECOND_PROGRAM_IV: &str = "cf466f626268ae2c4453cd11b7a82787842a83592e8191efa7a8ba0a402680a4";
+const SECOND_PROGRAM_IV: &str = "6438ab106fda884bac154d91a25e07b09a60b6807c48a16ea562e3a55f9a1c4f";
 
 /// Beta's vault program as the vault engine (`leanvm-b3`, main) computes its IV, measured on main's build.
 const BETA_VAULT_ENGINE_FIRST_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";
@@ -3112,14 +3132,14 @@ fn successor_segments_bind_to_the_run_before_them_and_to_nothing_else() {
 // the source) and the discharge. Each attack below is refused by a named check of the programs, through the node
 // that proves and verifies every proof.
 
-const REPEATED_VECTOR: &[u8] =
+pub(super) const REPEATED_VECTOR: &[u8] =
     include_bytes!("../../../../../dsm_client/deterministic_state_machine/dsm/tests/vectors/economic_credit_repeated.bin");
 
-type ENode = (EconomicClaims, AggregateProof);
-type EMade = Result<(EconomicClaims, AggregateProof, isa::Stats), AggregateError>;
+pub(super) type ENode = (EconomicClaims, AggregateProof);
+pub(super) type EMade = Result<(EconomicClaims, AggregateProof, isa::Stats), AggregateError>;
 
 /// The node's proof made and verified.
-fn e_made(what: &str, out: EMade) -> ENode {
+pub(super) fn e_made(what: &str, out: EMade) -> ENode {
     let (claims, proof, stats) = out.unwrap_or_else(|e| panic!("{what}: {e:?}"));
     assert!(proof.verify_economic(&claims), "{what} verifies");
     eprintln!("NARROW {what}: cycles={}", stats.cycles);
@@ -3127,13 +3147,13 @@ fn e_made(what: &str, out: EMade) -> ENode {
 }
 
 /// The node refuses: its program's run fails a check, so no proof is made.
-fn e_refused(what: &str, out: EMade) {
+pub(super) fn e_refused(what: &str, out: EMade) {
     assert_eq!(out.err(), Some(AggregateError::ProvingFailed), "{what}");
     eprintln!("NARROW refused: {what}");
 }
 
 /// The node refuses once `forge` edits the hints an honest prover gives.
-fn e_forged(what: &str, forge: impl FnOnce(&mut Hints) + 'static, run: impl FnOnce() -> EMade) {
+pub(super) fn e_forged(what: &str, forge: impl FnOnce(&mut Hints) + 'static, run: impl FnOnce() -> EMade) {
     FORGE.with(|f| *f.borrow_mut() = Some(Box::new(forge)));
     e_refused(what, run());
 }
@@ -3142,7 +3162,7 @@ fn e_work(kids: &[ENode], w: EconomicWork<'_>) -> EMade {
     aggregate_economic_work::<StableProver>(kids, 1, w)
 }
 
-fn e_step(kids: &[ENode], step: &EconomicStep<'_>) -> EMade {
+pub(super) fn e_step(kids: &[ENode], step: &EconomicStep<'_>) -> EMade {
     aggregate_economic::<StableProver>(kids, vec![], vec![], None, OutputClaims::All, 1, &[], Some(step))
 }
 
@@ -3156,7 +3176,7 @@ fn e_entry(n: &ENode) -> vault_step::history::Entry {
 }
 
 /// A register's faucet claim at 1 proven to its carry K_1, owing nothing.
-fn e_faucet(first: &vault_step::econ::StepInputs<'_>, release: &[u8]) -> ENode {
+pub(super) fn e_faucet(first: &vault_step::econ::StepInputs<'_>, release: &[u8]) -> ENode {
     let faucet = vault_step::econ::faucet_step(first, release).expect("Core's faucet claim");
     let step = EconomicStep { step: EconomicStepKind::Faucet(faucet.clone()), position_prev: 0, root_prev: first.root_prev };
     let s1 = e_made("faucet step", e_step(&[], &step));

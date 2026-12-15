@@ -1,4 +1,4 @@
-//! Measurement only (feature `econ-cross`): two economic programs, each with its own bytecode, each verifying a child
+//! Two economic programs (V2 and V3), each with its own bytecode, each verifying a child
 //! of the other inside the recursion.
 //!
 //! - A statement of the second or third program carries, after its own deferred claims, the other program's
@@ -14,8 +14,8 @@
 //! - A child of the other program is of one mark only: the second program takes a conditional carry (mark 18) of
 //!   the third, the third a carry (mark 3) of the second.
 //!
-//! With the feature off nothing here is compiled into any program: V1, V2 and V3 are unchanged.
-#![cfg(feature = "econ-cross")]
+//! The first program has none of this. Under `econ-unify` (measurement only) none of it is compiled.
+#![cfg(not(feature = "econ-unify"))]
 
 use claims::GuestVersion;
 
@@ -135,7 +135,7 @@ pub(super) fn node_patches(source: String) -> String {
         ),
         ("    msp = fs_cap(fs0, fs1, fs2, fs3, fs4)\n", X_BATCH.into()),
     ];
-    patch(source, &p, "econ-cross")
+    patch(source, &p, "cross")
 }
 
 /// A child's statement under the program it is of: this program's seed first for a child of this program, the
@@ -169,7 +169,7 @@ const X_OFF: &str = "    if x_on == 0:
 /// The other batch, after the own one and before the matrix batch, on the same transcript: a grind, a challenge, and
 /// the sumcheck over the other bytecode's claims (a child of the other program's fresh claim, and every child's other
 /// claim). Skipped whole with the selector off.
-const X_BATCH: &str = "    # ---- econ-cross: the other program's bytecode batch ----
+const X_BATCH: &str = "    # ---- cross: the other program's bytecode batch ----
     xst = StackBuf(5)
     x_msgs = HeapBuf(BC_LAM_WORDS + BC_ROUND_WORDS * BYTECODE_VARS)
     x_point = HeapBuf(BYTECODE_VARS)
@@ -298,7 +298,7 @@ pub(super) fn third_patches(source: String) -> String {
             format!("    au0, au1 = ss_hash(kb, fa, GEN ** (16 * 28))\n{CA_PCHECK}"),
         ),
     ];
-    patch(source, &p, "econ-cross (third)")
+    patch(source, &p, "cross (third)")
 }
 
 /// The first leg's values node: the trader's parent carry as a second child, when named: a carry of the second program
@@ -329,11 +329,13 @@ const XN_PARENT: &str = "        pq_on = hint_witness(\"ca_pchild\")
                 pb[i] = 0
 ";
 
-/// The carry's check of the trader's parent the chain's end states (prototype: when `ca_pcheck`): at the claim's
-/// parent position p, of this network, G and DevID, its root the void root (cell 8), its authority fact the one opened
-/// here (cell 24), its history the setups' (cell 20).
+/// The carry's check of the trader's parent the chain's end states, made whenever the chain states one (its position,
+/// cell 1, is not zero: a parent is at position 1 or later): at the claim's parent position p, of this network, G and
+/// DevID, its root the void root (cell 8), its authority fact the one opened here (cell 24), its history the setups'
+/// (cell 20). `ca_pcheck` is not the prover's choice: zero only when no parent is stated.
 const CA_PCHECK: &str = "    pc_on = hint_witness(\"ca_pcheck\")
     assert pc_on * pc_on == pc_on
+    assert (1 + pc_on) * ch[GEN ** 1] == 0
     if pc_on == 1:
         assert ch[GEN ** 1] == cp[GEN ** 28]
         assert ch[GEN ** 28] == fs[GEN ** 3]
@@ -444,4 +446,21 @@ pub fn with_forged_child_cross<T>(child: usize, f: impl FnOnce() -> T) -> T {
 
 pub(super) fn forged_child_cross(child: usize) -> bool {
     FORGED_CHILD_CROSS.get() == Some(child)
+}
+
+thread_local! {
+    static PCHECK_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test hook: runs `f` (a call that proves a conditional carry) with the carry's parent check hinted off while its
+/// chain states the trader's parent: the carry must then be refused.
+pub fn with_pcheck_forged_off<T>(f: impl FnOnce() -> T) -> T {
+    PCHECK_OFF.set(true);
+    let out = f();
+    PCHECK_OFF.set(false);
+    out
+}
+
+pub(super) fn pcheck_forged_off() -> bool {
+    PCHECK_OFF.get()
 }

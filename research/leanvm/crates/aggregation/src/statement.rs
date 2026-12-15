@@ -186,12 +186,12 @@ pub(super) fn statement_digest(
         claim_list_digest(claims.lean_sphincs.iter().map(lean_sphincs_claim_cells)),
         hash_to_scalars(&verifier::da::digest(claims.da_commitment)),
     ];
-    // Measurement only (econ-cross): the other program's seed and the claim on its bytecode, after the deferred cells.
+    // The second and third programs: the other program's seed and the claim on its bytecode, after the deferred cells.
     let cross: Vec<F128> = match &defer.cross {
-        #[cfg(feature = "econ-cross")]
+        #[cfg(not(feature = "econ-unify"))]
         Some(x) => fs_seed(super::cross::other(version)).into_iter().chain(x.cells()).collect(),
-        #[cfg(not(feature = "econ-cross"))]
-        Some(_) => unreachable!("a cross claim without econ-cross"),
+        #[cfg(feature = "econ-unify")]
+        Some(_) => unreachable!("no cross claim under econ-unify"),
         None => vec![],
     };
     cell_hash(

@@ -216,17 +216,6 @@ pub(super) fn placeholder_map(version: GuestVersion, kbc: usize) -> BTreeMap<Str
     bytecode_placeholders(&mut ph, &sides, kbc, version);
     da_placeholders(&mut ph);
     signature_placeholders(&mut ph);
-    // Research build (S2): the second program names a conditional carry of the third as a step's parent by the
-    // parent's statement digest, rebuilt under the third program's seed with an economic node's header
-    // (`conditional::third_header`). The third program's source has none of these (the economic slot is not in it).
-    // Measurement only (econ-unify): one program, no third seed (the conditional parent is a verified child).
-    // Measurement only (econ-cross): the conditional parent is a verified child of the third program; no third seed.
-    if version == GuestVersion::V2 && !cfg!(feature = "econ-unify") && !cfg!(feature = "econ-cross") {
-        let h = super::conditional::third_header();
-        for (name, cell) in ["V3_SEED_0", "V3_SEED_1", "V3_XD_0", "V3_XD_1", "V3_DA_0", "V3_DA_1"].into_iter().zip(h) {
-            ph.set(name, cell);
-        }
-    }
     let mut map = ph.0;
     for (k, v) in vault_step::program::placeholders() {
         map.entry(k).or_insert(v);
@@ -923,16 +912,16 @@ fn bytecode_placeholders(ph: &mut Placeholders, sides: &[Vec<Block>; 3], kbc: us
     }
     // A child's words: its statement's two, its fresh claims, and its carried claims' cells (the bytecode's, then the
     // matrix point and its two values).
-    #[cfg_attr(not(feature = "econ-cross"), allow(unused_mut))]
+    #[cfg_attr(feature = "econ-unify", allow(unused_mut))]
     let mut child_words = 2 + defer_size + kbc + BUS_BITS + 1 + super::deferred::MATRIX_VARS + 2;
-    // Measurement only (econ-cross): the other bytecode claim (point, value) and whether the child is of the other
-    // program, in the second and third programs (`cross.rs`).
-    #[cfg(feature = "econ-cross")]
+    // In the second and third programs (`cross.rs`): the other bytecode claim (point, value) and whether the child is
+    // of the other program.
+    #[cfg(not(feature = "econ-unify"))]
     if super::cross::on(version) {
         child_words += kbc + BUS_BITS + 1 + 1;
         ph.set("XP_CROSS_MARK", super::cross::cross_mark(version));
     }
-    #[cfg(not(feature = "econ-cross"))]
+    #[cfg(feature = "econ-unify")]
     let _ = version;
     ph.set(
         "AGG_CHILD_PAD",

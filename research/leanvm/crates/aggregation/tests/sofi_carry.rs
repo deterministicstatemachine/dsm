@@ -194,12 +194,11 @@ fn a_route_over_a_keyed_owners_vaults_binds_each_leg_to_its_proven_creation() {
         let (fclaims, fproof, fs) = aggregate_sofi_work::<StableProver>(&[claim_run, exercise_run], SofiWork::CarryFacts(&fw))
             .unwrap_or_else(|err| panic!("{name}: the carry's facts: {err}"));
         eprintln!("CA {name:16} facts: committed={} memory={} margin={}", fs.total_committed, fs.memory_used, GATE - fs.total_committed);
-        #[cfg(any(feature = "econ-unify", feature = "econ-cross"))]
         let setups_kept = setups_run.clone();
         let end = chain(name, &sr, &vs, setups_run);
         #[cfg(feature = "econ-unify")]
         let (fclaims_kept, fproof_kept, end_kept) = (fclaims.clone(), fproof.clone(), end.clone());
-        #[cfg(feature = "econ-cross")]
+        #[cfg(not(feature = "econ-unify"))]
         let facts_kept = (fclaims.clone(), fproof.clone());
         let work = CarryWork { claim: &cr, exercise: &xr, setups: &sr, vaults: &vs, parent: &parent, realized: true, children: [0, 1] };
         let want = ca::check(&cr, &xr, &sr, &vs, &parent, true).unwrap_or_else(|why| panic!("{name}: {why}"));
@@ -207,7 +206,7 @@ fn a_route_over_a_keyed_owners_vaults_binds_each_leg_to_its_proven_creation() {
         let (claims, proof, s) = aggregate_sofi_work::<StableProver>(&[(fclaims, fproof), end], SofiWork::Carry(&work))
             .unwrap_or_else(|err| panic!("{name}: the carry: {err}"));
         assert!(proof.verify_sofi(&claims), "{name}: the carry verifies");
-        #[cfg(feature = "econ-cross")]
+        #[cfg(not(feature = "econ-unify"))]
         let v3_carry = (claims.clone(), proof.clone());
         let st = claims.economic.expect("the carry's statement");
         assert_eq!(st.witness, want.witness, "{name}: W");
@@ -261,17 +260,18 @@ fn a_route_over_a_keyed_owners_vaults_binds_each_leg_to_its_proven_creation() {
             assert_eq!(named.err(), Some(aggregation::AggregateError::ProvingFailed), "{name}: another register's carry named as the trader's parent is refused");
             eprintln!("UNIFY {name:16} another register's carry named as the trader's parent: refused (ProvingFailed)");
         }
-        #[cfg(feature = "econ-cross")]
+        #[cfg(not(feature = "econ-unify"))]
         cross::measure(name, &o, &carries, &sr, &vs, &cr, &xr, &parent, setups_kept, facts_kept, v3_carry);
     }
 }
 
-/// Measurement only (econ-cross): each program keeps its own bytecode; a node verifies a child of the other program
-/// inside the recursion, batching its claims on the other bytecode in a second claim the root checks natively.
-#[cfg(feature = "econ-cross")]
+/// Each economic program keeps its own bytecode; a node verifies a child of the other program inside the recursion,
+/// batching its claims on the other bytecode in a second claim the root checks natively. Each case a forged prover
+/// could try is refused by a constraint of the program (forged hints) or by the root.
+#[cfg(not(feature = "econ-unify"))]
 mod cross {
     use super::*;
-    use aggregation::cross::{with_forced_conditional, with_forged_child_cross, with_forged_child_x, with_forged_xseed, with_moved_cross_point, with_x_off, bytes_without_cross};
+    use aggregation::cross::{with_forced_conditional, with_forged_child_cross, with_forged_child_x, with_pcheck_forged_off, with_forged_xseed, with_moved_cross_point, with_x_off, bytes_without_cross};
     use aggregation::sofi::{CarryChainWork, with_trader_parent};
     use aggregation::{AggregateError, AggregateProof, EconomicStep, EconomicStepKind, GuestVersion, OutputClaims, aggregate_economic};
 
@@ -380,7 +380,7 @@ mod cross {
         let w = CarryChainWork { setups: sr, vaults: vs, leg: 0, child: 0 };
         let kids = [setups_run.clone(), k1.clone()];
         let t = std::time::Instant::now();
-        let x0 = with_trader_parent(1, k1s, false, || aggregate_sofi_work::<StableProver>(&kids, SofiWork::CarryValues(&w)))
+        let x0 = with_trader_parent(1, k1s, || aggregate_sofi_work::<StableProver>(&kids, SofiWork::CarryValues(&w)))
             .unwrap_or_else(|e| panic!("{name}: values 0 over the parent: {e}"));
         report(&format!("{name} V3 values 0 + trader's parent (V2 K_1) child"), &x0.2, t.elapsed().as_millis());
         assert!(x0.1.verify_sofi(&x0.0), "{name}: a V3 proof with a V2 child verifies at the root");
@@ -389,10 +389,10 @@ mod cross {
         report(&format!("{name} V3 values 0 (today's shape)"), &plain.2, t.elapsed().as_millis());
         refused(
             &format!("{name}: the trader's parent (V2) hinted as a proof of this program"),
-            with_forged_child_x(1, false, || with_trader_parent(1, k1s, false, || aggregate_sofi_work::<StableProver>(&kids, SofiWork::CarryValues(&w)))),
+            with_forged_child_x(1, false, || with_trader_parent(1, k1s, || aggregate_sofi_work::<StableProver>(&kids, SofiWork::CarryValues(&w)))),
         );
         // The rest of the chain carries the parent's cells; the carry holds them to its own.
-        let end = with_trader_parent(1, k1s, false, || {
+        let end = with_trader_parent(1, k1s, || {
             let mut at = (x0.0.clone(), x0.1.clone());
             for leg in 0..vs.creations.len() {
                 for statement in [false, true] {
@@ -409,14 +409,13 @@ mod cross {
         });
         let work = CarryWork { claim: cr, exercise: xr, setups: sr, vaults: vs, parent, realized: true, children: [0, 1] };
         let pair = [facts.clone(), end.clone()];
-        let t = std::time::Instant::now();
-        let kept = with_trader_parent(1, k1s, false, || aggregate_sofi_work::<StableProver>(&pair, SofiWork::Carry(&work)))
-            .unwrap_or_else(|e| panic!("{name}: the carry over the chain: {e}"));
-        report(&format!("{name} V3 carry over the chain with the parent's cells (check off)"), &kept.2, t.elapsed().as_millis());
-        assert!(kept.1.verify_sofi(&kept.0));
         refused(
             &format!("{name}: another register's carry (O's K_1) held as the route trader's parent"),
-            with_trader_parent(1, k1s, true, || aggregate_sofi_work::<StableProver>(&pair, SofiWork::Carry(&work))),
+            with_trader_parent(1, k1s, || aggregate_sofi_work::<StableProver>(&pair, SofiWork::Carry(&work))),
+        );
+        refused(
+            &format!("{name}: the carry's parent check hinted off while its chain states a parent"),
+            with_pcheck_forged_off(|| with_trader_parent(1, k1s, || aggregate_sofi_work::<StableProver>(&pair, SofiWork::Carry(&work)))),
         );
     }
 }

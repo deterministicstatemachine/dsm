@@ -169,7 +169,7 @@ impl DeferredMatrixClaim {
     }
 }
 
-/// Everything a node defers: the bytecode claim, then the matrix claim; and (measurement only, econ-cross) the claim
+/// Everything a node defers: the bytecode claim, then the matrix claim; and (V2 and V3, `cross.rs`) the claim
 /// on the other economic program's bytecode, which the statement carries after the other program's seed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct DeferredClaim {
@@ -205,7 +205,7 @@ impl DeferredClaim {
 
 /// The all-zeros claim on the other economic program's bytecode, where a statement of `version` carries one.
 pub(super) fn cross_leaf(version: GuestVersion) -> Option<DeferredBytecodeClaim> {
-    #[cfg(feature = "econ-cross")]
+    #[cfg(not(feature = "econ-unify"))]
     if super::cross::on(version) {
         return Some(DeferredBytecodeClaim::leaf(super::cross::other(version)));
     }
@@ -499,10 +499,10 @@ fn bytecode_batch<P: Prover>(
     )
 }
 
-/// One child of a node of the second or third program (measurement only, econ-cross): whether it is of the other
+/// One child of a node of the second or third program (`cross.rs`): whether it is of the other
 /// program, its fresh claim (on the bytecode it is a proof of), its own deferred claim (the same bytecode) and its
 /// other one, each with its sums over its own bytecode.
-#[cfg(feature = "econ-cross")]
+#[cfg(not(feature = "econ-unify"))]
 pub(super) struct CrossChild {
     pub(super) cross: bool,
     pub(super) fresh: (DeferredBytecodeClaim, Vec<F128>),
@@ -510,13 +510,13 @@ pub(super) struct CrossChild {
     pub(super) other: (DeferredBytecodeClaim, Vec<F128>),
 }
 
-/// [`aggregate_deferred_claims`] for a node of the second or third program (measurement only, econ-cross), in the
+/// [`aggregate_deferred_claims`] for a node of the second or third program (`cross.rs`), in the
 /// guest's order: each child's words (its statement, its fresh claims, its carried ones: its own bytecode claim and
 /// matrices, then its other bytecode claim, then whether it is of the other program); the batch of this program's
 /// bytecode (a child of this program's fresh and own claims, a child of the other's other claim); with `x_on` the
 /// batch of the other's (the other way round); then the matrices. Returns the hints and the claims they reduce to,
 /// the other claim the all-zeros point's without `x_on`.
-#[cfg(feature = "econ-cross")]
+#[cfg(not(feature = "econ-unify"))]
 pub(super) fn aggregate_deferred_claims_cross<P: Prover>(
     version: GuestVersion,
     public_inputs: &[[F128; 2]],

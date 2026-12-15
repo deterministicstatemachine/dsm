@@ -16,7 +16,7 @@ pub struct AggregateProof {
     /// The point of the deferred matrix claim, `MATRIX_VARS` long; its values are computed from it.
     pub(super) matrix_point: Vec<F128>,
     pub(super) proof: verifier::Proof,
-    /// Measurement only (econ-cross): the point of the deferred claim on the other economic program's bytecode, in a
+    /// The second and third programs: the point of the deferred claim on the other economic program's bytecode, in a
     /// proof of the second or third program; empty otherwise.
     pub(super) cross_point: Vec<F128>,
     /// The program this is a proof of: the one it was made with or decoded as.
@@ -53,9 +53,9 @@ pub(super) fn is_sorted(claims: &AggregateClaims) -> bool {
 }
 
 /// Coordinates of the cross claim's point in a proof of `version`: the other economic program's bytecode's
-/// (measurement only, econ-cross), none otherwise.
+/// (`cross.rs`), none otherwise.
 pub(super) fn cross_vars(version: GuestVersion) -> usize {
-    #[cfg(feature = "econ-cross")]
+    #[cfg(not(feature = "econ-unify"))]
     if super::cross::on(version) {
         return bytecode_vars(super::cross::other(version));
     }
@@ -66,9 +66,9 @@ pub(super) fn cross_vars(version: GuestVersion) -> usize {
 impl AggregateProof {
     /// Everything this proof deferred, recomputed from its points as a proof of `version`.
     pub(super) fn defer(&self, version: GuestVersion) -> DeferredClaim {
-        #[cfg_attr(not(feature = "econ-cross"), allow(unused_mut))]
+        #[cfg_attr(feature = "econ-unify", allow(unused_mut))]
         let mut defer = DeferredClaim::recompute(version, self.bytecode_point.clone(), self.matrix_point.clone());
-        #[cfg(feature = "econ-cross")]
+        #[cfg(not(feature = "econ-unify"))]
         if super::cross::on(version) {
             defer.cross = Some(super::deferred::DeferredBytecodeClaim::recompute(
                 super::cross::other(version),
@@ -173,7 +173,7 @@ impl AggregateProof {
             return false;
         }
         // Both claims recomputed against both pinned programs: this program's bytecode at its own point, and
-        // (econ-cross) the other economic program's at the cross point; the statement then names both seeds.
+        // (V2 and V3) the other economic program's at the cross point; the statement then names both seeds.
         let defer = self.defer(version);
         let pi = statement_digest(version, claims, economic, &defer);
         let verdict = verifier::verify_execution(guest_of(version).bytecode(), &public_input_bytes(&pi), &self.proof);

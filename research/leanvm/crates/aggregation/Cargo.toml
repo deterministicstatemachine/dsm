@@ -36,9 +36,6 @@ signers-cache = ["dep:rand"]
 bound-pad = []
 # `econ-unify`: measurement only. V2 and V3 name one program with both economic slots (guest.rs `unified_source`).
 econ-unify = []
-# `econ-cross`: measurement only. V2 and V3 keep their own bytecodes and each verifies a child of the other inside the
-# recursion: the other program's seed and a second deferred bytecode claim ride every statement (`src/cross.rs`).
-econ-cross = []
 
 [dev-dependencies]
 rand.workspace = true
