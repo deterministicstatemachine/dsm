@@ -1024,3 +1024,1132 @@ impl Ev {
         out
     }
 }
+
+// ── the program (`guests/sofi_val.py`, mark 30) ─────────────────────────────────────────────────────────────────
+
+pub use crate::successor_seg_program::Streams;
+use crate::successor_seg_program::stream_cells;
+use crate::successor_stream::Hash;
+
+pub const SOURCE: &str = include_str!("../../../guests/sofi_val.py");
+
+const CONSTANTS: &str = "# ======================================================================== sofi val: constants";
+const FUNCTIONS: &str = "# ======================================================================== sofi val: functions";
+
+/// The fact's key: `H(tag || 0)`.
+pub const TAG_FACT: &[u8] = b"DSM/economic-proof/sofi-val/v1";
+/// The digest the one segment states it starts from.
+pub const TAG_START: &[u8] = b"DSM/economic-proof/sofi-val/start/v1";
+/// The economic kind's mark.
+pub const MARK: u64 = 30;
+
+/// The program's constants and functions for another program to take in.
+pub fn parts() -> (String, String) {
+    let (_, own) = SOURCE.split_once(CONSTANTS).expect("this program's constants");
+    let (consts, defs) = own.split_once(FUNCTIONS).expect("this program's functions");
+    (format!("{CONSTANTS}{consts}"), format!("{FUNCTIONS}{defs}"))
+}
+
+fn cell_list(c: &[F128]) -> String {
+    format!("[{}]", c.iter().map(|c| crate::program::literal(*c)).collect::<Vec<_>>().join(", "))
+}
+
+fn leaf_value_stream() -> Hash {
+    let mut s = Hash::tagged(TAG_LEAF_STATE);
+    s.absorb(&[&CLASS_BALANCE.to_be_bytes()[..], &1u16.to_be_bytes()].concat());
+    s
+}
+
+/// The program's own placeholders.
+pub fn placeholders() -> BTreeMap<String, String> {
+    let pair = |name: &str, v: &D32| {
+        let [a, b] = cells(v);
+        [(format!("{name}0_PLACEHOLDER"), crate::program::literal(a)), (format!("{name}1_PLACEHOLDER"), crate::program::literal(b))]
+    };
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
+    out.extend(pair("VA_START", &h(TAG_START, &[])));
+    out.extend(pair("VA_KFACT", &h(TAG_FACT, &[])));
+    out.insert("VA_BK0_PLACEHOLDER".into(), cell_list(&stream_cells(&Hash::tagged(crate::econ::TAG_BALANCE_KEY))));
+    out.insert("VA_LV0_PLACEHOLDER".into(), cell_list(&stream_cells(&leaf_value_stream())));
+    out.insert("VA_VI0_PLACEHOLDER".into(), cell_list(&stream_cells(&Hash::tagged(crate::reference::TAG_VAULT_ID))));
+    out
+}
+
+/// The source of a program of this file's functions with `main`, and its placeholders: the policy-object program's
+/// source with this file's constants and functions after its own.
+pub fn source_with(main: &str) -> (String, BTreeMap<String, String>) {
+    let (base, mut map) = crate::sofi_object_program::source_with(main);
+    let (consts, defs) = parts();
+    let main_at = base.find("\ndef main():").expect("the main");
+    let fn_at = base.find("# ======================================================================== spx256f: functions").expect("the functions");
+    let source = format!("{}\n{consts}\n{}\n{defs}\n{}", &base[..fn_at], &base[fn_at..main_at], &base[main_at..]);
+    map.extend(placeholders());
+    (source, map)
+}
+
+pub fn program_with(main: &str) -> isa::Program {
+    let (source, map) = source_with(main);
+    let ast = zkdsl_compiler::parse_with_replacements(&source, &map).expect("the SoFi validation program parses");
+    isa::Program::from(zkdsl_compiler::compile(&ast))
+}
+
+fn cell_bytes(c: &F128) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    b[..8].copy_from_slice(&c.c0.to_le_bytes());
+    b[8..].copy_from_slice(&c.c1.to_le_bytes());
+    b
+}
+
+/// What the program states: F's identity's cells (z, al), the outcome (Valid or Invalid), FP_op and FP_ev.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Resolved {
+    pub z: F128,
+    pub al: F128,
+    pub outcome: Outcome,
+    pub fp_op: F128,
+    pub fp_ev: F128,
+}
+
+impl Resolved {
+    /// F_val's 8 cells: the key, z, al, valid (1) or not (0), the reason (Core's discriminant, 0 when valid), FP_op,
+    /// FP_ev.
+    pub fn fact_cells(&self) -> Vec<F128> {
+        let mut c = cells(&h(TAG_FACT, &[])).to_vec();
+        let (valid, reason) = match self.outcome {
+            Outcome::Invalid(r) => (0, u64::from(r)),
+            _ => (1, 0),
+        };
+        c.extend([self.z, self.al, int(valid), int(reason), self.fp_op, self.fp_ev]);
+        c
+    }
+
+    /// F_val: the plain BLAKE3 of its cells' bytes.
+    pub fn fact(&self) -> D32 {
+        let mut hasher = blake3::Hasher::new();
+        for c in self.fact_cells() {
+            hasher.update(&cell_bytes(&c));
+        }
+        *hasher.finalize().as_bytes()
+    }
+}
+
+/// The segment's statement cells: 30, 0, the start digest, the fact, first, last.
+pub fn statement(fact: &D32) -> [F128; 8] {
+    let ([i0, i1], [o0, o1]) = (cells(&h(TAG_START, &[])), cells(fact));
+    [int(MARK), int(0), i0, i1, o0, o1, int(1), int(1)]
+}
+
+/// The vault records in the program's order (every vault any fact names, ascending), each the program's 41 cells.
+pub fn records(ev: &Ev) -> Vec<(D32, [F128; 41])> {
+    let mut vaults: Vec<D32> = ev.states.keys().chain(ev.terms.keys()).chain(ev.vault_sides.keys()).chain(ev.folds.keys()).copied().collect();
+    vaults.sort();
+    vaults.dedup();
+    let z = int(0);
+    vaults
+        .into_iter()
+        .map(|v| {
+            let mut r = [z; 41];
+            r[..2].copy_from_slice(&cells(&v));
+            match ev.states.get(&v) {
+                Some(Some(s)) => {
+                    r[20] = int(1);
+                    r[3..5].copy_from_slice(&cells(&s.owner_genesis));
+                    r[5..7].copy_from_slice(&cells(&s.owner_device));
+                    r[7] = int(s.create_position);
+                    for (k, sl) in s.slots.iter().enumerate() {
+                        r[8 + 2 * k..10 + 2 * k].copy_from_slice(&cells(sl));
+                    }
+                    r[14..16].copy_from_slice(&cells(&s.storage_set));
+                    r[16] = int(s.generation);
+                    r[17] = int(s.reserve_a);
+                    r[18] = int(s.reserve_b);
+                    r[19] = int(u64::from(s.status));
+                }
+                Some(None) => {
+                    r[20] = int(1);
+                    r[2] = int(1);
+                }
+                None => {}
+            }
+            r[21] = gp(0);
+            r[34] = gp(0);
+            r[36] = gp(0);
+            r[38] = gp(0);
+            r[40] = gp(0);
+            if let Some(t) = ev.terms.get(&v) {
+                let (kind, a, b, x, found, rg, rd) = match t {
+                    Terms::Market { token_a, token_b, fee_bps } => (0, *token_a, *token_b, u64::from(*fee_bps), false, [0; 32], [0; 32]),
+                    Terms::Escrow { token, cell, recipient } => {
+                        let (g, d) = recipient.unwrap_or(([0; 32], [0; 32]));
+                        (1, *token, *cell, 0, recipient.is_some(), g, d)
+                    }
+                    Terms::PolicyDoesNotDecode { class } => (2, [0; 32], [0; 32], u64::from(*class), false, [0; 32], [0; 32]),
+                    Terms::TermsDoNotDecode => (3, [0; 32], [0; 32], 0, false, [0; 32], [0; 32]),
+                };
+                r[32] = int(1);
+                r[21] = gp(kind);
+                r[22..24].copy_from_slice(&cells(&a));
+                r[24..26].copy_from_slice(&cells(&b));
+                r[26] = int(x);
+                r[27] = int(u64::from(found));
+                r[28..30].copy_from_slice(&cells(&rg));
+                r[30..32].copy_from_slice(&cells(&rd));
+                let toks: Vec<D32> = match kind {
+                    0 => vec![a, b],
+                    1 => vec![a],
+                    _ => vec![],
+                };
+                for (i, tk) in toks.iter().enumerate() {
+                    if let Some(code) = ev.tokens.get(tk) {
+                        r[33 + 2 * i] = int(1);
+                        r[34 + 2 * i] = gp(u64::from(*code));
+                    }
+                }
+            }
+            if let Some(&(.., code)) = ev.vault_sides.get(&v) {
+                r[37] = int(1);
+                r[38] = gp(u64::from(code));
+            }
+            if let Some(code) = ev.folds.get(&v) {
+                r[39] = int(1);
+                r[40] = gp(u64::from(*code));
+            }
+            (v, r)
+        })
+        .collect()
+}
+
+/// The pre-balance records, ascending by address, each the program's 10 cells.
+pub fn pre_balance_records(ev: &Ev) -> Vec<(D32, [F128; 10])> {
+    ev.pre_balances
+        .iter()
+        .map(|(a, pb)| {
+            let mut r = [int(0); 10];
+            r[..2].copy_from_slice(&cells(a));
+            match pb {
+                Some(pb) => {
+                    r[3..5].copy_from_slice(&cells(&pb.genesis));
+                    r[5..7].copy_from_slice(&cells(&pb.device));
+                    r[7..9].copy_from_slice(&cells(&pb.token));
+                    r[9] = int(pb.amount);
+                }
+                None => r[2] = int(1),
+            }
+            (*a, r)
+        })
+        .collect()
+}
+
+/// A forged hint, for the refusal tests: the k-th comparison's bit flipped (a which-cell bit is not one: either
+/// differing cell is a true witness), or the k-th lookup's index moved.
+#[derive(Clone, Copy, Debug)]
+pub enum Forge {
+    Bit(usize),
+    Index(usize),
+}
+
+/// The hints' bit and index streams as the program pops them.
+#[derive(Default)]
+struct W {
+    b: Vec<Vec<F128>>,
+    j: Vec<Vec<F128>>,
+    forge: Option<Forge>,
+    /// The comparisons' bits so far.
+    nv: usize,
+}
+
+/// Core's Verdict as the program keeps it.
+#[derive(Clone, Copy, Default)]
+struct V {
+    s: bool,
+    a: u8,
+    m: bool,
+}
+
+impl V {
+    fn note(&mut self, ok: bool, c: u8) {
+        if !ok && !self.s {
+            self.s = true;
+            self.a = c;
+        }
+    }
+    fn miss(&mut self, x: bool) {
+        self.m |= x;
+    }
+    /// A `?` chain's result.
+    fn res(&mut self, r: Check) {
+        match r {
+            Ok(()) => {}
+            Err(Some(c)) => self.note(false, c),
+            Err(None) => self.m = true,
+        }
+    }
+}
+
+/// A `?` chain as the program runs it.
+#[derive(Clone, Copy)]
+struct Q(Check);
+
+impl Q {
+    fn new() -> Self {
+        Q(Ok(()))
+    }
+    fn done(&self) -> bool {
+        self.0.is_err()
+    }
+    fn si(&mut self, ok: bool, c: u8) {
+        if !self.done() && !ok {
+            self.0 = Err(Some(c));
+        }
+    }
+    fn sm(&mut self, miss: bool) {
+        if !self.done() && miss {
+            self.0 = Err(None);
+        }
+    }
+}
+
+fn glog(x: F128) -> u64 {
+    (0..4096).find(|&k| gp(k) == x).unwrap_or(0)
+}
+
+fn dd(c: &[F128]) -> D32 {
+    let mut out = [0u8; 32];
+    out[..16].copy_from_slice(&cell_bytes(&c[0]));
+    out[16..].copy_from_slice(&cell_bytes(&c[1]));
+    out
+}
+
+impl W {
+    /// A comparison's bit.
+    fn bit(&mut self, x: bool) {
+        let mut v = x;
+        if matches!(self.forge, Some(Forge::Bit(k)) if k == self.nv) {
+            v = !v;
+        }
+        self.nv += 1;
+        self.b.push(vec![int(u64::from(v))]);
+    }
+    fn eq1(&mut self, a: F128, b: F128) -> bool {
+        let e = a == b;
+        self.bit(e);
+        e
+    }
+    /// Which cell differs.
+    fn ne2(&mut self, a: &[F128], b: &[F128]) {
+        self.b.push(vec![int(u64::from(a[0] == b[0]))]);
+    }
+    fn eq2(&mut self, a: &[F128], b: &[F128]) -> bool {
+        let e = a[..2] == b[..2];
+        self.bit(e);
+        if !e {
+            self.ne2(a, b);
+        }
+        e
+    }
+    fn idx(&mut self, j: usize) {
+        let mut v = j as u64;
+        if matches!(self.forge, Some(Forge::Index(k)) if k == self.j.len()) {
+            v = if v == 0 { 1 } else { 0 };
+        }
+        self.j.push(vec![gp(v)]);
+    }
+    /// `va_find`: the row whose first two cells are `k`, or none (each differs).
+    fn find<const N: usize>(&mut self, rows: &[[F128; N]], k: &[F128]) -> Option<usize> {
+        match rows.iter().position(|r| r[..2] == k[..2]) {
+            Some(j) => {
+                self.idx(j);
+                Some(j)
+            }
+            None => {
+                self.idx(rows.len());
+                for r in rows {
+                    self.ne2(&r[..2], k);
+                }
+                None
+            }
+        }
+    }
+    fn get<const N: usize>(&mut self, rows: &[[F128; N]], k: &[F128]) -> usize {
+        let j = rows.iter().position(|r| r[..2] == k[..2]).expect("a row the program reads");
+        self.idx(j);
+        j
+    }
+    /// `va_norel` from entry `st` on.
+    fn norel(&mut self, en: &[[F128; 9]], st: usize, v: &[F128]) {
+        for e in &en[st..] {
+            if e[0] == gp(2) {
+                self.ne2(&e[5..7], v);
+            }
+        }
+    }
+    /// `va_lastrel`.
+    fn lastrel(&mut self, en: &[[F128; 9]], v: &[F128]) -> Option<usize> {
+        match en.iter().rposition(|e| e[0] == gp(2) && e[5..7] == v[..2]) {
+            Some(j) => {
+                self.idx(j);
+                self.norel(en, j + 1, v);
+                Some(j)
+            }
+            None => {
+                self.idx(en.len());
+                self.norel(en, 0, v);
+                None
+            }
+        }
+    }
+    /// `va_ekey`.
+    fn ekey(&mut self, en: &[[F128; 9]], k: &[F128]) -> Option<usize> {
+        match en.iter().position(|e| e[0] != gp(2) && e[1..3] == k[..2]) {
+            Some(j) => {
+                self.idx(j);
+                Some(j)
+            }
+            None => {
+                self.idx(en.len());
+                for e in en {
+                    if e[0] != gp(2) {
+                        self.ne2(&e[1..3], k);
+                    }
+                }
+                None
+            }
+        }
+    }
+    /// `va_relcount`.
+    fn relcount(&mut self, en: &[[F128; 9]]) -> u64 {
+        let mut n = 0;
+        for (k, e) in en.iter().enumerate() {
+            if e[0] == gp(2) {
+                let mut last = true;
+                for l in &en[k + 1..] {
+                    if l[0] == gp(2) && self.eq2(&l[5..7], &e[5..7]) {
+                        last = false;
+                    }
+                }
+                n += u64::from(last);
+            }
+        }
+        n
+    }
+    /// `va_side`: (bad, code, missing).
+    fn side(&mut self, r: &[F128; 41]) -> (bool, u8, bool) {
+        let ok = self.eq1(r[38], gp(0));
+        let w = r[37] == int(1);
+        (w && !ok, glog(r[38]) as u8, !w)
+    }
+    /// `va_fold`.
+    fn fold(&mut self, r: &[F128; 41]) -> (bool, u8, bool) {
+        let lm = self.eq1(r[40], gp(255));
+        let ok = self.eq1(r[40], gp(0));
+        let miss = !(r[39] == int(1) && !lm);
+        (!miss && !ok, glog(r[40]) as u8, miss)
+    }
+}
+
+/// `va_market` (no hints).
+fn market(r: &[F128; 41]) -> (bool, u8, bool) {
+    let th = r[32] == int(1);
+    let k = glog(r[21]);
+    let c = [0, code::NOT_A_MARKET, code::POLICY_DOES_NOT_DECODE, code::TERMS_DO_NOT_DECODE][k as usize & 3];
+    (th && k != 0, c, !th)
+}
+
+/// `va_tokens` (no hints).
+fn tokens(r: &[F128; 41]) -> Check {
+    let mut q = Q::new();
+    let one = int(1);
+    q.sm(r[20] != one);
+    q.si(r[2] != one, code::NOT_ITS_CLASS);
+    q.sm(r[32] != one);
+    let k = glog(r[21]);
+    q.si(k != 2, code::POLICY_DOES_NOT_DECODE);
+    q.si(k != 3, code::TERMS_DO_NOT_DECODE);
+    let me = k <= 1;
+    for (i, on) in [(0, me), (1, k == 0)] {
+        let has = r[33 + 2 * i] == one;
+        let c = glog(r[34 + 2 * i]);
+        q.sm(on && !has);
+        q.si(!(on && has && c == 1), code::TOKEN_DOES_NOT_PARSE);
+        q.si(!(on && has && c == 2), code::NOT_TRANSFERABLE);
+    }
+    q.0
+}
+
+/// The operation's rows as the program holds them.
+struct Rows {
+    hd: [F128; 12],
+    bd: [F128; 20],
+    tt: [F128; 15],
+    legs: Vec<[F128; 6]>,
+    hops: Vec<[F128; 12]>,
+    crefs: Vec<[F128; 2]>,
+    entries: Vec<[F128; 9]>,
+    cores: Vec<[F128; 12]>,
+    named: Vec<[F128; 2]>,
+    recs: Vec<[F128; 41]>,
+    pbs: Vec<[F128; 10]>,
+}
+
+fn put(dst: &mut [F128], at: usize, d: &D32) {
+    dst[at..at + 2].copy_from_slice(&cells(d));
+}
+
+fn rows_of(op: &Op, ev: &Ev) -> Rows {
+    let z = int(0);
+    let mut hd = [z; 12];
+    put(&mut hd, 0, &op.genesis);
+    put(&mut hd, 2, &op.device);
+    hd[4] = int(op.position);
+    put(&mut hd, 5, &op.void_root);
+    put(&mut hd, 7, &op.storage_set);
+    put(&mut hd, 9, &op.realize_root);
+    hd[11] = gp(op.legs.len() as u64);
+    let leg = |l: &Leg| {
+        let mut r = [z; 6];
+        put(&mut r, 0, &l.vault);
+        put(&mut r, 2, &l.parent);
+        put(&mut r, 4, &l.setup);
+        r
+    };
+    let mut bd = [z; 20];
+    let (mut hops, mut crefs) = (vec![], vec![]);
+    match &op.body {
+        Body::Swap { token_in, amount_in, token_out, exact_out, hops: hs, trader_ref, core_refs } => {
+            bd[0] = gp(0);
+            put(&mut bd, 1, token_in);
+            bd[3] = int(*amount_in);
+            put(&mut bd, 4, token_out);
+            bd[6] = int(*exact_out);
+            bd[7] = gp(hs.len() as u64);
+            put(&mut bd, 8, trader_ref);
+            bd[10] = gp(core_refs.len() as u64);
+            for hp in hs {
+                let mut r = [z; 12];
+                r[..6].copy_from_slice(&leg(&hp.leg));
+                put(&mut r, 6, &hp.token_in);
+                r[8] = int(hp.amount_in);
+                put(&mut r, 9, &hp.token_out);
+                r[11] = int(hp.amount_out);
+                hops.push(r);
+            }
+            crefs = core_refs.iter().map(cells).collect();
+        }
+        Body::Close { leg: l, activated, reserve_a, reserve_b, trader_ref, core_ref } => {
+            bd[0] = gp(1);
+            bd[1..7].copy_from_slice(&leg(l));
+            bd[7] = int(u64::from(*activated));
+            bd[8] = int(*reserve_a);
+            bd[9] = int(*reserve_b);
+            put(&mut bd, 10, trader_ref);
+            put(&mut bd, 12, core_ref);
+        }
+        Body::Release { leg: l, cell, outcome, amount, trader_ref, core_ref } => {
+            bd[0] = gp(2);
+            bd[1..7].copy_from_slice(&leg(l));
+            put(&mut bd, 7, cell);
+            bd[9..14].copy_from_slice(&outcome_cells(outcome));
+            bd[14] = int(*amount);
+            put(&mut bd, 15, trader_ref);
+            put(&mut bd, 17, core_ref);
+        }
+    }
+    let mut tt = [z; 15];
+    put(&mut tt, 0, &op.t_genesis);
+    put(&mut tt, 2, &op.t_device);
+    tt[4] = int(op.t_position);
+    put(&mut tt, 5, &op.t_pre_root);
+    put(&mut tt, 7, &op.t_digest);
+    tt[9] = int(u64::from(op.fold.is_some()));
+    put(&mut tt, 10, &op.fold.unwrap_or([0; 32]));
+    tt[12] = gp(op.entries.len() as u64);
+    tt[13] = gp(op.cores.len() as u64);
+    tt[14] = gp(op.named.len() as u64);
+    let entries = op
+        .entries
+        .iter()
+        .map(|e| {
+            let (kind, vals) = match e {
+                Entry::Mutation { key, pre, post } => (0, [*key, *pre, *post, [0; 32]]),
+                Entry::Read { key, value } => (1, [*key, *value, [0; 32], [0; 32]]),
+                Entry::Relationship { genesis, device, vault, base } => (2, [*genesis, *device, *vault, *base]),
+            };
+            let mut r = [z; 9];
+            r[0] = gp(kind);
+            for (k, v) in vals.iter().enumerate() {
+                put(&mut r, 1 + 2 * k, v);
+            }
+            r
+        })
+        .collect();
+    let cores = op
+        .cores
+        .iter()
+        .map(|c| {
+            let mut r = [z; 12];
+            for (k, v) in [&c.vault, &c.pre_root, &c.genesis, &c.device, &c.base, &c.digest].into_iter().enumerate() {
+                put(&mut r, 2 * k, v);
+            }
+            r
+        })
+        .collect();
+    Rows {
+        hd,
+        bd,
+        tt,
+        legs: op.legs.iter().map(leg).collect(),
+        hops,
+        crefs,
+        entries,
+        cores,
+        named: op.named.iter().map(cells).collect(),
+        recs: records(ev).into_iter().map(|(_, r)| r).collect(),
+        pbs: pre_balance_records(ev).into_iter().map(|(_, r)| r).collect(),
+    }
+}
+
+fn zero_rec() -> [F128; 41] {
+    [int(0); 41]
+}
+
+/// The program's walk over the rows: its hints, in order, and the outcome it reaches.
+struct Walk<'a> {
+    w: W,
+    r: &'a Rows,
+}
+
+impl Walk<'_> {
+    fn rec(&mut self, v: &[F128]) -> [F128; 41] {
+        let r = self.r;
+        self.w.find(&r.recs, v).map_or_else(zero_rec, |j| r.recs[j])
+    }
+
+    fn g(&self) -> (D32, D32) {
+        (dd(&self.r.hd[0..2]), dd(&self.r.hd[2..4]))
+    }
+
+    /// `va_named`: (invalid code, missing), and each named's (key, token, amount) when it decodes and is the trader's.
+    fn named(&mut self) -> (Option<u8>, bool, Vec<Option<(D32, D32, u64)>>) {
+        let (g, d) = self.g();
+        let mut acc = V::default();
+        let mut out = vec![];
+        for a in self.r.named.clone() {
+            let found = self.w.find(&self.r.pbs, &a);
+            let rec = found.map(|j| self.r.pbs[j]);
+            let decodes = rec.is_some_and(|r| r[2] == int(0));
+            let mut this = false;
+            if decodes {
+                let r = rec.expect("held");
+                let x = self.w.eq2(&r[3..5], &self.r.hd[0..2]);
+                let y = self.w.eq2(&r[5..7], &self.r.hd[2..4]);
+                this = x && y;
+            }
+            if this {
+                let r = rec.expect("held");
+                let t = dd(&r[7..9]);
+                out.push(Some((balance_key(&g, &d, &t), t, r[9].c0)));
+            } else {
+                out.push(None);
+            }
+            acc.note(!(found.is_some() && !decodes), code::PB_DOES_NOT_DECODE);
+            acc.note(!(decodes && !this), code::PB_NOT_THIS_TRADER);
+            acc.miss(found.is_none());
+        }
+        (acc.s.then_some(acc.a), acc.m, out)
+    }
+
+    /// `va_balances`.
+    fn balances(&mut self, moves: &[(D32, u64, u64)], want: u64) -> Check {
+        let en = self.r.entries.clone();
+        let mut pr = vec![];
+        for e in &en {
+            pr.push(e[0] != gp(2) && !self.w.eq2(&e[3..5], &[int(0), int(0)]));
+        }
+        let present = pr.iter().filter(|p| **p).count() as u64;
+        let mut q = Q::new();
+        q.si(self.w.eq1(gp(present), gp(self.r.named.len() as u64)), code::PB_SET);
+        if q.done() {
+            return q.0;
+        }
+        let (inv, miss, nk) = self.named();
+        q.si(inv.is_none(), inv.unwrap_or(0));
+        q.sm(miss);
+        if q.done() {
+            return q.0;
+        }
+        let keys: Vec<[F128; 2]> = nk.iter().map(|x| x.map_or([int(0); 2], |(k, ..)| cells(&k))).collect();
+        let mut held = true;
+        for (k, e) in en.iter().enumerate() {
+            if !held {
+                break;
+            }
+            if e[0] != gp(2) {
+                held = self.w.find(&keys, &e[1..3]).is_some() == pr[k];
+            }
+        }
+        q.si(held, code::PB_SET);
+        q.si(self.w.eq1(gp(en.len() as u64), gp(want)), code::WRITE_SET);
+        let (g, d) = self.g();
+        for (token, credit, debit) in moves {
+            if q.done() {
+                break;
+            }
+            let key = balance_key(&g, &d, token);
+            let kc = cells(&key);
+            let je = self.w.ekey(&en, &kc);
+            q.si(je.is_some(), code::WRITE_SET);
+            if q.done() {
+                break;
+            }
+            let e = en[je.expect("found")];
+            let p = pr[je.expect("found")];
+            let (mut before, mut bv) = (0u64, [int(0); 2]);
+            let mut tok_ok = true;
+            if p {
+                let jn = self.w.get(&keys, &kc);
+                let (_, t, a) = nk[jn].expect("a held pre-balance");
+                tok_ok = self.w.eq2(&cells(&t), &cells(token));
+                before = a;
+                bv = cells(&balance_value(&t, a));
+            }
+            q.si(tok_ok, code::LEAF_PRE);
+            let after = before.checked_add(*credit).and_then(|v| v.checked_sub(*debit));
+            q.si(after.is_some(), code::CHECKED);
+            if !q.done() && p {
+                let ok = self.w.eq2(&e[3..5], &bv);
+                q.si(ok, code::LEAF_PRE);
+            }
+            if !q.done() {
+                let after = after.expect("checked");
+                let got = if e[0] == gp(1) { &e[3..5] } else { &e[5..7] };
+                let az = self.w.eq1(int(after), int(0));
+                let want = if az { [int(0); 2] } else { cells(&balance_value(token, after)) };
+                let ok = self.w.eq2(got, &want);
+                q.si(ok, code::LEAF_POST);
+            }
+        }
+        q.0
+    }
+
+    fn realize(&mut self, v: &mut V) {
+        let fo = self.r.tt[9] == int(1);
+        let e = fo && self.w.eq2(&self.r.tt[10..12], &self.r.hd[9..11]);
+        v.note(fo, code::CORE_DOES_NOT_FOLD);
+        v.note(!fo || e, code::REALIZE_ROOT);
+    }
+
+    fn coreref(&mut self, isw: bool, trp: usize, cfp: usize) -> Check {
+        let r = self.r;
+        let (bd, tt, co) = (&r.bd, &r.tt, &r.cores);
+        let mut q = Q::new();
+        let x = self.w.eq2(&bd[trp..trp + 2], &tt[7..9]);
+        q.si(x, code::CORE_REFERENCE);
+        if isw {
+            let (nh, ncr, nc) = (r.hops.len(), r.crefs.len(), co.len());
+            if !q.done() {
+                let a = self.w.eq1(gp(ncr as u64), gp(nc as u64));
+                let b = self.w.eq1(gp(ncr as u64), gp(nh as u64));
+                q.si(a && b, code::CORE_REFERENCE);
+            }
+            if !q.done() && nh >= 1 {
+                let e = self.w.eq2(&r.crefs[0], &co[0][10..12]);
+                q.si(e, code::CORE_REFERENCE);
+            }
+            if !q.done() && nh == 2 {
+                let e = self.w.eq2(&r.crefs[1], &co[1][10..12]);
+                q.si(e, code::CORE_REFERENCE);
+            }
+        } else {
+            if !q.done() {
+                let a = self.w.eq1(gp(co.len() as u64), gp(1));
+                let b = self.w.eq2(&bd[cfp..cfp + 2], &co[0][10..12]);
+                q.si(a && b, code::CORE_REFERENCE);
+            }
+            if !q.done() {
+                let e = self.w.eq2(&co[0][0..2], &bd[1..3]);
+                q.si(e, code::CORE_REFERENCE);
+            }
+            let mut jl = None;
+            if !q.done() {
+                jl = self.w.find(&r.legs, &bd[1..3]);
+                q.si(jl.is_some(), code::LEGS);
+            }
+            if !q.done() {
+                let p = r.legs[jl.expect("found")];
+                let a = self.w.eq2(&bd[3..5], &p[2..4]);
+                let b = self.w.eq2(&bd[5..7], &p[4..6]);
+                q.si(a && b, code::CORE_REFERENCE);
+            }
+            if !q.done() {
+                let e = self.w.eq2(&co[0][2..4], &bd[3..5]);
+                q.si(e, code::CORE_REFERENCE);
+            }
+        }
+        q.0
+    }
+
+    fn hop_legs(&mut self, v: &mut V, h: &[F128; 12]) {
+        let r = self.r;
+        let e = match self.w.find(&r.legs, &h[0..2]) {
+            Some(j) => {
+                let a = self.w.eq2(&r.legs[j][2..4], &h[2..4]);
+                let b = self.w.eq2(&r.legs[j][4..6], &h[4..6]);
+                a && b
+            }
+            None => false,
+        };
+        v.note(e, code::LEGS);
+    }
+
+    fn hop_core(&mut self, v: &mut V, h: &[F128; 12]) {
+        let r = self.r;
+        let Some(j) = self.w.find(&r.cores, &h[0..2]) else {
+            v.note(false, code::LEGS);
+            return;
+        };
+        let c = r.cores[j];
+        let x1 = self.w.eq2(&c[4..6], &r.hd[0..2]);
+        let x2 = self.w.eq2(&c[6..8], &r.hd[2..4]);
+        v.note(x1 && x2, code::CORE_IDENTITY);
+        let y = self.w.eq2(&c[2..4], &h[2..4]);
+        v.note(y, code::LEGS);
+        let rc = self.rec(&h[0..2]);
+        let (sh, so) = (rc[20] == int(1), rc[2] == int(1));
+        let st = sh && !so;
+        let (mut q0, mut q1, mut mk3) = (true, true, (false, 0, false));
+        if st {
+            q0 = self.w.eq1(rc[19], int(1));
+            q1 = self.w.eq2(&rc[14..16], &r.hd[7..9]);
+            mk3 = market(&rc);
+        }
+        v.note(!(sh && so), code::NOT_ITS_CLASS);
+        v.note(q0, code::NOT_ACTIVE);
+        v.note(q1, code::SCOPE);
+        let mk = st && !mk3.0 && !mk3.2;
+        let mut w = (false, 0, false);
+        if mk {
+            w = self.w.side(&rc);
+        }
+        v.note(!mk3.0, mk3.1);
+        v.note(!w.0, w.1);
+        v.miss(!sh || (st && mk3.2) || (mk && w.2));
+        let f = self.w.fold(&rc);
+        v.note(!f.0, f.1);
+        v.miss(f.2);
+    }
+
+    fn hop_base(&mut self, v: &mut V, h: &[F128; 12]) {
+        let r = self.r;
+        match self.w.lastrel(&r.entries, &h[0..2]) {
+            Some(j) => {
+                let e = r.entries[j];
+                let x1 = self.w.eq2(&e[1..3], &r.hd[0..2]);
+                let x2 = self.w.eq2(&e[3..5], &r.hd[2..4]);
+                v.note(x1 && x2, code::CORE_IDENTITY);
+                let jc = self.w.find(&r.cores, &h[0..2]);
+                let y = match jc {
+                    Some(jc) => self.w.eq2(&r.cores[jc][8..10], &e[7..9]),
+                    None => true,
+                };
+                v.note(jc.is_some(), code::LEGS);
+                v.note(y, code::REL_BASE);
+            }
+            None => v.note(false, code::WRITE_SET),
+        }
+    }
+
+    fn swap(&mut self, v: &mut V) {
+        let r = self.r;
+        let bd = r.bd;
+        let x = self.w.eq2(&bd[1..3], &bd[4..6]);
+        v.note(!x, code::ROUTE_DOES_NOT_CHAIN);
+        let nh = r.hops.len();
+        let split = if nh == 2 {
+            let (h0, h1) = (r.hops[0], r.hops[1]);
+            let a = self.w.eq2(&h0[6..8], &bd[1..3]);
+            let b = self.w.eq2(&h0[9..11], &bd[4..6]);
+            let c = self.w.eq2(&h1[6..8], &bd[1..3]);
+            let d = self.w.eq2(&h1[9..11], &bd[4..6]);
+            a && b && c && d
+        } else {
+            false
+        };
+        if split {
+            let (h0, h1) = (r.hops[0], r.hops[1]);
+            let si = h0[8].c0.checked_add(h1[8].c0);
+            let so = h0[11].c0.checked_add(h1[11].c0);
+            let ov = si.is_none() || so.is_none();
+            let mut q = true;
+            if !ov {
+                let a = self.w.eq1(int(si.expect("sum")), bd[3]);
+                let b = self.w.eq1(int(so.expect("sum")), bd[6]);
+                q = a && b;
+            }
+            v.note(!ov, code::CHECKED);
+            v.note(q, code::SPLIT_DOES_NOT_SUM);
+        } else if nh >= 1 {
+            let (h0, hl) = (r.hops[0], r.hops[nh - 1]);
+            let a = self.w.eq2(&h0[6..8], &bd[1..3]);
+            let b = self.w.eq1(h0[8], bd[3]);
+            v.note(a && b, code::ROUTE_DOES_NOT_CHAIN);
+            let a = self.w.eq2(&hl[9..11], &bd[4..6]);
+            let b = self.w.eq1(hl[11], bd[6]);
+            v.note(a && b, code::ROUTE_DOES_NOT_CHAIN);
+            let mut wn = true;
+            if nh == 2 {
+                let h1 = r.hops[1];
+                let a = self.w.eq2(&h0[9..11], &h1[6..8]);
+                let b = self.w.eq1(h0[11], h1[8]);
+                wn = a && b;
+            }
+            v.note(wn, code::ROUTE_DOES_NOT_CHAIN);
+        } else {
+            v.note(false, code::ROUTE_DOES_NOT_CHAIN);
+            return;
+        }
+        let e = self.w.eq1(gp(r.legs.len() as u64), gp(nh as u64));
+        v.note(e, code::LEGS);
+        for h in &r.hops {
+            self.hop_legs(v, h);
+        }
+        for h in &r.hops {
+            self.hop_core(v, h);
+        }
+        let n = self.w.relcount(&r.entries);
+        let e = self.w.eq1(gp(n), gp(nh as u64));
+        v.note(e, code::WRITE_SET);
+        for h in &r.hops {
+            self.hop_base(v, h);
+        }
+        let (tin, tout) = (dd(&bd[1..3]), dd(&bd[4..6]));
+        let res = self.balances(&[(tout, bd[6].c0, 0), (tin, 0, bd[3].c0)], nh as u64 + 2);
+        v.res(res);
+        self.realize(v);
+    }
+
+    fn relationship(&mut self, v: &mut V) {
+        let r = self.r;
+        match self.w.lastrel(&r.entries, &r.bd[1..3]) {
+            Some(j) => {
+                let e = r.entries[j];
+                let x1 = self.w.eq2(&e[1..3], &r.hd[0..2]);
+                let x2 = self.w.eq2(&e[3..5], &r.hd[2..4]);
+                v.note(x1 && x2, code::CORE_IDENTITY);
+                let c = r.cores[0];
+                let y1 = self.w.eq2(&c[4..6], &r.hd[0..2]);
+                let y2 = self.w.eq2(&c[6..8], &r.hd[2..4]);
+                v.note(y1 && y2, code::CORE_IDENTITY);
+                let w = self.w.eq2(&c[8..10], &e[7..9]);
+                v.note(w, code::REL_BASE);
+            }
+            None => v.note(false, code::WRITE_SET),
+        }
+    }
+
+    fn terminal(&mut self, v: &mut V, rel: bool) {
+        let r = self.r;
+        let (bd, hd) = (r.bd, r.hd);
+        let a = self.w.eq1(gp(r.legs.len() as u64), gp(1));
+        let b = self.w.eq2(&r.legs[0][0..2], &bd[1..3]);
+        v.note(a && b, code::LEGS);
+        let rc = self.rec(&bd[1..3]);
+        let (sh, so) = (rc[20] == int(1), rc[2] == int(1));
+        let st = sh && !so;
+        v.miss(!sh);
+        v.note(!(sh && so), code::NOT_ITS_CLASS);
+        let mut q = [true; 5];
+        if st {
+            if !rel {
+                let x = self.w.eq2(&hd[0..2], &rc[3..5]);
+                let y = self.w.eq2(&hd[2..4], &rc[5..7]);
+                q[0] = x && y;
+            }
+            let id = vault_id(&dd(&rc[3..5]), &dd(&rc[5..7]), rc[7].c0);
+            q[1] = self.w.eq2(&cells(&id), &bd[1..3]);
+            q[2] = self.w.eq2(&rc[14..16], &hd[7..9]);
+            q[3] = self.w.eq1(rc[19], int(1));
+            q[4] = if !rel {
+                let x = self.w.eq1(bd[8], rc[17]);
+                let y = self.w.eq1(bd[9], rc[18]);
+                x && y
+            } else {
+                let x = self.w.eq1(bd[14], int(0));
+                let y = self.w.eq1(rc[17], bd[14]);
+                let z = self.w.eq1(rc[18], int(0));
+                !x && y && z
+            };
+        }
+        v.note(q[0], code::NOT_THE_OWNER);
+        v.note(q[1], code::VAULT_ID);
+        v.note(q[2], code::SCOPE);
+        v.note(q[3], code::NOT_ACTIVE);
+        v.note(q[4], if rel { code::NOT_WHOLE } else { code::CLOSE_NOT_EXACT });
+        if rel && st {
+            let th = rc[32] == int(1);
+            let k = glog(rc[21]);
+            let bad = th && k != 1;
+            let c = [code::NOT_ESCROW, 0, code::POLICY_DOES_NOT_DECODE, code::TERMS_DO_NOT_DECODE][k as usize & 3];
+            v.note(!bad, c);
+            if th && k == 1 {
+                let e0 = self.w.eq2(&rc[24..26], &bd[7..9]);
+                let fd = rc[27] == int(1);
+                let mut e1 = true;
+                if fd {
+                    let x = self.w.eq2(&rc[28..30], &hd[0..2]);
+                    let y = self.w.eq2(&rc[30..32], &hd[2..4]);
+                    e1 = x && y;
+                }
+                let res = self.balances(&[(dd(&rc[22..24]), bd[14].c0, 0)], 2);
+                v.note(e0, code::CELL);
+                v.note(fd, code::NO_BRANCH);
+                v.note(e1, code::NOT_RECIPIENT);
+                v.res(res);
+            } else {
+                v.miss(!th);
+            }
+        }
+        let co = r.cores[0];
+        if st {
+            let y = self.w.eq2(&co[0..2], &bd[1..3]);
+            v.note(y, code::LEGS);
+            let cr = self.rec(&co[0..2]);
+            let w = self.w.side(&cr);
+            v.note(!w.0, w.1);
+            v.miss(w.2);
+        }
+        let fr = self.rec(&co[0..2]);
+        let f = self.w.fold(&fr);
+        v.note(!f.0, f.1);
+        v.miss(f.2);
+        if !rel && st {
+            let (mb, mc, mm) = market(&rc);
+            v.note(!mb, mc);
+            if !mb && !mm {
+                let res = self.balances(&[(dd(&rc[22..24]), bd[8].c0, 0), (dd(&rc[24..26]), bd[9].c0, 0)], 3);
+                v.res(res);
+            } else {
+                v.miss(mm);
+            }
+        }
+        self.relationship(v);
+        self.realize(v);
+    }
+
+    fn rule(&mut self) -> Outcome {
+        let r = self.r;
+        let (hd, bd, tt) = (r.hd, r.bd, r.tt);
+        let branch = glog(bd[0]);
+        let (isw, icl) = (branch == 0, branch == 1);
+        let (trp, cfp) = match branch {
+            0 => (8, 8),
+            1 => (10, 12),
+            _ => (15, 17),
+        };
+        let tm = isw && r.hops.len() > ROUTE_MAX_LEGS;
+        self.w.bit(tm);
+        if tm {
+            return Outcome::Invalid(code::TOO_MANY_LEGS);
+        }
+        let mut v = V::default();
+        v.note(!icl || bd[7] == int(1), code::AUTHORITY);
+        let pos = hd[4].c0;
+        let x1 = self.w.eq2(&tt[0..2], &hd[0..2]);
+        let x2 = self.w.eq2(&tt[2..4], &hd[2..4]);
+        let y = match pos.checked_add(1) {
+            Some(p) => self.w.eq1(int(p), tt[4]),
+            None => {
+                self.w.eq1(int(0), tt[4]);
+                false
+            }
+        };
+        v.note(x1 && x2 && y, code::CORE_IDENTITY);
+        let e = self.w.eq2(&tt[5..7], &hd[5..7]);
+        v.note(e, code::VOID_ROOT);
+        let c = self.coreref(isw, trp, cfp);
+        v.res(c);
+        let rc = self.rec(&r.cores[0][0..2]);
+        v.res(tokens(&rc));
+        if r.cores.len() == 2 {
+            let rc = self.rec(&r.cores[1][0..2]);
+            v.res(tokens(&rc));
+        }
+        if isw {
+            self.swap(&mut v);
+        } else {
+            self.terminal(&mut v, !icl);
+        }
+        match v {
+            V { s: true, a, .. } => Outcome::Invalid(a),
+            V { m: true, .. } => Outcome::Missing,
+            _ => Outcome::Valid,
+        }
+    }
+}
+
+/// How many comparisons' bits and lookups' indices the program takes for `op` and `ev`.
+pub fn forgeable(op: &Op, ev: &Ev) -> (usize, usize) {
+    let rows = rows_of(op, ev);
+    let mut wk = Walk { w: W::default(), r: &rows };
+    wk.rule();
+    (wk.w.nv, wk.w.j.len())
+}
+
+/// The program's hints for `op` and `ev` with F's identity `fid` (z, al its cells), the outcome its rule reaches, and
+/// what it states. `forge` (refusal tests only) forges one hint.
+pub fn walk(op: &Op, ev: &Ev, fid: &D32, forge: Option<Forge>) -> (Streams, Resolved) {
+    let rows = rows_of(op, ev);
+    let [z, al] = cells(fid);
+    let mut wk = Walk { w: W { forge, ..W::default() }, r: &rows };
+    let outcome = wk.rule();
+    let mut s = Streams::default();
+    let r = &rows;
+    let n = |x: usize| gp(x as u64);
+    s.push(
+        "va_n",
+        vec![n(r.legs.len()), n(r.hops.len()), n(r.crefs.len()), n(r.entries.len()), n(r.cores.len()), n(r.named.len()), n(r.recs.len()), n(r.pbs.len())],
+    );
+    s.push("va_z", vec![z, al]);
+    s.push("va_h", r.hd.to_vec());
+    s.push("va_body", r.bd.to_vec());
+    s.push("va_t", r.tt.to_vec());
+    for x in &r.legs {
+        s.push("va_leg", x.to_vec());
+    }
+    for x in &r.hops {
+        s.push("va_hop", x.to_vec());
+    }
+    for x in &r.crefs {
+        s.push("va_cr", x.to_vec());
+    }
+    for x in &r.entries {
+        s.push("va_e", x.to_vec());
+    }
+    for x in &r.cores {
+        s.push("va_c", x.to_vec());
+    }
+    for x in &r.named {
+        s.push("va_nm", x.to_vec());
+    }
+    for x in &r.recs {
+        s.push("va_v", x.to_vec());
+    }
+    for x in &r.pbs {
+        s.push("va_p", x.to_vec());
+    }
+    let W { b, j, .. } = wk.w;
+    for x in b {
+        s.push("va_b", x);
+    }
+    for x in j {
+        s.push("va_j", x);
+    }
+    let vaults: Vec<D32> = records(ev).into_iter().map(|(v, _)| v).collect();
+    let resolved = Resolved {
+        z,
+        al,
+        outcome,
+        fp_op: fingerprint(z, &op.elements(al)),
+        fp_ev: fingerprint(z, &ev.elements(al, &vaults)),
+    };
+    (s, resolved)
+}
