@@ -20,7 +20,9 @@
 //!   `creation_rest` is);
 //! - a computed leg's terms element inputs (token, K_match, the outcome's recipient) and E64's (K_start, the start's
 //!   and the match's entry ids), and both link products (cells 26, 27);
-//! - a signed leg's K_verdict, the verdict's entry id and F_terms' digest.
+//! - a signed leg's K_verdict, the verdict's entry id and F_terms' digest, and Dv (the carry's cells 36-37,
+//!   `sofi_ladder_program::verdict_digest`), held equal to the plain BLAKE3 of its nine cells' bytes from K_verdict and
+//!   the queried label (Core's formula).
 //!
 //! Every value is asserted against Core's verdict in the vector or against the reference before it is printed.
 use std::collections::BTreeMap;
@@ -283,7 +285,26 @@ fn main() {
             Leg::Signed { label, k_verdict, verdict_entry, terms } => {
                 println!("        leg: Leg::Signed {{");
                 println!("            label: b{:?},", String::from_utf8_lossy(&label));
-                for (k, v) in [("k_verdict", k_verdict), ("verdict_entry", verdict_entry), ("terms_fact", terms.fact())] {
+                // Dv as the ladder states it, and as the plain BLAKE3 of its cells' bytes (Core's formula): the key's
+                // two cells, K_verdict's two, the label zero-padded to 64 bytes (four) and g^len.
+                let dv = vault_step::sofi_ladder_program::verdict_digest(&terms);
+                let formula = {
+                    let mut label64 = [0u8; 64];
+                    label64[..label.len()].copy_from_slice(&label);
+                    let mut cs = cells(&h(vault_step::sofi_ladder_program::TAG_VERDICT, &[])).to_vec();
+                    cs.extend(cells(&k_verdict));
+                    cs.extend(label64.chunks(16).map(vault_step::program::cell));
+                    cs.push(vault_step::program::gp(label.len() as u64));
+                    let mut hasher = blake3::Hasher::new();
+                    for c in cs {
+                        hasher.update(&c.c0.to_le_bytes());
+                        hasher.update(&c.c1.to_le_bytes());
+                    }
+                    *hasher.finalize().as_bytes()
+                };
+                assert_eq!(dv, formula, "{name}: Dv is the plain BLAKE3 of its nine cells");
+                assert_eq!(terms.query, label, "{name}: the terms' query is the release's label");
+                for (k, v) in [("k_verdict", k_verdict), ("verdict_entry", verdict_entry), ("terms_fact", terms.fact()), ("verdict_digest", dv)] {
                     println!("            {k}: \"{}\",", hex(&v));
                 }
                 println!("        }},");

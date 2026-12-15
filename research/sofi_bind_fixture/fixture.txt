@@ -152,6 +152,7 @@ const ROWS: [Row; 7] = [
             k_verdict: "233acb8fa8b86959fd649119593458577f48fb01709cd873a01834e859bd5f20",
             verdict_entry: "f94236035c47028f877e07f95908962c277c1768e10cf45de662fbfe42af5881",
             terms_fact: "610dc391db8071a1c2d4e1f837748b20e822721976827b5d86e9bc2f52768e2a",
+            verdict_digest: "636dfef096a49c7dca45ca9dd207a717492295d44c156a447e14db111fb9d7a5",
         },
     },
     Row {
@@ -179,6 +180,7 @@ const ROWS: [Row; 7] = [
             k_verdict: "233acb8fa8b86959fd649119593458577f48fb01709cd873a01834e859bd5f20",
             verdict_entry: "4470a16034fff01f4c7ecb990107b6b5c2b2f3e96097f295d8376471b15df918",
             terms_fact: "9a2b0cceafefca4d8f6cb2b226f9bbb50882d761e157911fc83e0445a1beb001",
+            verdict_digest: "4c89a13f525eb960e6363b4d60b1b99577c0215aee8354cd8678e76ec8ea71a7",
         },
     },
     Row {
