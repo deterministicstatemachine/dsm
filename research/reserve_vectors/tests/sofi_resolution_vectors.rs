@@ -4153,3 +4153,159 @@ fn sofi_route_validations_with_cores_verdicts() -> Result<(), String> {
     all.extend_from_slice(&out);
     kept_vector("sofi_rv.bin", &all)
 }
+
+// ── The ladder's inputs over the keyed routes (`vectors/sofi_ladder.bin`) ──
+//
+// For each Core-realized route of `sofi_route_keyed.bin` (k_route, k_route_closure: market legs over keyed owner O's
+// vaults) and each realized release of `sofi_release_keyed.bin` (r_a_wins, r_b_wins, r_void, r_b_wins_x: O's computed
+// escrow vault o6), what the conditional carry's ladder takes beside the carry's own runs, each from Core's own
+// objects: `{row}_in`, `{row}_ev` and `{row}_member` (piece 4's inputs, `sofi_val_enc`), `{row}_ws` (piece 5's sides),
+// `{row}_objs` (u32 count, each u16 class, the address, u32 length and the bytes: every market vault's three policy
+// objects in its slots' order, then each pre-balance `𝒞_E^pre` names), `{row}_tpols` (u32 count, each commit, u32
+// length and the bytes: each terms token's policy that is not pre-rooted), `{row}_validate` (Core's `validate`) and
+// `{row}_route_validation` (Core's `route_validation`); `era` once, the pre-rooted ERA commit. Each row's exercise is
+// checked byte for byte against the kept route vector's, so the ladder's inputs are those routes'.
+
+fn ladder_put(out: &mut Vec<u8>, name: &str, r: &Route, kept: &BTreeMap<String, Vec<u8>>) -> Result<(), String> {
+    use dsm::sofi::conformance::Validation;
+    use dsm::sofi::validation::{route_validation, validate, Refusal, VaultLeafPre, VaultTerms};
+    let (p, pe, ev) = (&r.precommit, &r.preimage, &r.evidence);
+    if kept.get(&format!("{name}_exercise")) != Some(&r.exercise()?.encode()) {
+        return Err(format!("{name}: the exercise is not the kept route's"));
+    }
+    let fold = realize_root(pe.trader_core(), p.external_commitment()).ok();
+    let reason = match validate(p, pe, ev) {
+        Ok(()) => "valid".to_string(),
+        Err(Refusal::Invalid(i)) => format!("invalid: {i:?}"),
+        Err(Refusal::Incomplete(m)) => format!("incomplete: {m:?}"),
+    };
+    let rv = match route_validation(p, pe, ev) {
+        Ok(Validation::Valid) => "valid".to_string(),
+        Ok(Validation::Invalid) => "invalid".to_string(),
+        Err(m) => format!("incomplete: {m:?}"),
+    };
+    if reason != "valid" || rv != "valid" {
+        return Err(format!("{name}: Core's validate {reason}, route validation {rv}"));
+    }
+    let member = pe.settlement().closure().refs().contains(&p.parent_reference());
+    let mut objs = enc::W::default();
+    let mut n = 0;
+    let mut tpols = enc::W::default();
+    let mut nt = 0;
+    for c in pe.dlv_cores() {
+        let v = c.vault_id();
+        let Some(VaultLeafPre::State(s)) = ev.vault_leaves.get(&(*v, derive::vault_state_key(v))) else {
+            return Err(format!("{name}: a core's vault state is not held"));
+        };
+        let terms = VaultTerms::resolve(ev, s).map_err(|e| format!("{name}: terms {e:?}"))?;
+        if let VaultTerms::Market(_) = terms {
+            for (k, addr) in [(0u16, &s.market_policy), (2, &s.fee_policy), (1, &s.release_policy)] {
+                let bytes = ev.objects.get(addr).ok_or(format!("{name}: a policy object is not held"))?;
+                objs.0.extend_from_slice(&k.to_be_bytes());
+                objs.d(addr);
+                objs.u32(bytes.len());
+                objs.0.extend_from_slice(bytes);
+                n += 1;
+            }
+        }
+        for tk in terms.tokens() {
+            if dsm::core::token::builtin_token_id_for_policy_commit(&tk).is_some() {
+                continue;
+            }
+            let bytes = ev.token_policies.get(&tk).ok_or(format!("{name}: a token policy is not held"))?;
+            tpols.d(&tk);
+            tpols.u32(bytes.len());
+            tpols.0.extend_from_slice(bytes);
+            nt += 1;
+        }
+    }
+    for a in dsm::sofi::validation::named_pre_balances(pe) {
+        let bytes = ev.objects.get(&a).ok_or(format!("{name}: a named pre-balance is not held"))?;
+        objs.0.extend_from_slice(&3u16.to_be_bytes());
+        objs.d(&a);
+        objs.u32(bytes.len());
+        objs.0.extend_from_slice(bytes);
+        n += 1;
+    }
+    let mut on = enc::W::default();
+    on.u32(n);
+    on.0.extend_from_slice(&objs.0);
+    let mut tn = enc::W::default();
+    tn.u32(nt);
+    tn.0.extend_from_slice(&tpols.0);
+    for (field, value) in [
+        ("in", enc::input(p, pe, fold)?),
+        ("ev", enc::facts(p, pe, ev)?),
+        ("member", vec![u8::from(member)]),
+        ("ws", enc::ws_records(pe, ev)?),
+        ("objs", on.0),
+        ("tpols", tn.0),
+        ("validate", reason.into_bytes()),
+        ("route_validation", rv.into_bytes()),
+    ] {
+        put(out, &format!("{name}_{field}"), &value);
+    }
+    Ok(())
+}
+
+#[test]
+fn sofi_ladder_inputs_with_cores_verdicts() -> Result<(), String> {
+    let mut out = Vec::new();
+    let mut names = Vec::new();
+    // The keyed market routes, rebuilt as sofi_routes_keyed_owner_with_cores_verdicts builds them.
+    let kept_owner = std::fs::read(format!("{}/vectors/sofi_route_owner.bin", env!("CARGO_MANIFEST_DIR"))).map_err(why("the owner's vector"))?;
+    let o = fields_of(&kept_owner)?;
+    let get = |k: &str| o.get(k).cloned().ok_or_else(|| format!("the owner's vector has no {k}"));
+    let d32 = |k: &str| -> Result<D32, String> { get(k)?.try_into().map_err(|_| format!("{k} is not 32 bytes")) };
+    let era = dsm::core::token::token_state_manager::era_policy_commit();
+    let mut tokens = vec![(era, Vec::new())];
+    for k in 0..2 {
+        let b = get(&format!("token_policy{k}"))?;
+        tokens.push((domain_hash_bytes(TAG_DSM_POLICY, &b), b));
+    }
+    tokens.sort();
+    let position = |row: &str| -> Result<u64, String> {
+        Ok(u64::from_be_bytes(get(&format!("{row}_position_prev"))?.try_into().map_err(|_| "a position")?) + 1)
+    };
+    let reserves = |row: &str| -> Result<(u64, u64), String> {
+        let preimage = VaultGenesisPreimage::decode(&get(&format!("{row}_genesis_preimage"))?).map_err(why("a genesis preimage"))?;
+        Ok((preimage.state.reserve_a, preimage.state.reserve_b))
+    };
+    let owner = RouteOwner {
+        genesis: d32("o4_genesis")?,
+        device: d32("o4_device")?,
+        create: [position("o4")?, position("o5")?],
+        tokens,
+        reserves: [reserves("o4")?, reserves("o5")?],
+    };
+    let t = trader(0xA1)?;
+    let keyed = kept_fields(include_bytes!("../vectors/sofi_route_keyed.bin"))?;
+    for (name, kind) in [("k_route", RouteKind::Honest), ("k_route_closure", RouteKind::ClosureSetups)] {
+        let r = route_with(&t, 1_000, kind, &owner)?;
+        ladder_put(&mut out, name, &r, &keyed)?;
+        names.push(name);
+    }
+    // The realized releases over O's computed escrow vault o6, rebuilt as sofi_release_routes_with_cores_verdicts does.
+    let kept_c = std::fs::read(format!("{}/vectors/sofi_route_owner_computed.bin", env!("CARGO_MANIFEST_DIR"))).map_err(why("the owner's vector"))?;
+    let oc = fields_of(&kept_c)?;
+    let getc = |k: &str| oc.get(k).cloned().ok_or_else(|| format!("the owner's vector has no {k}"));
+    let preimage = VaultGenesisPreimage::decode(&getc("o6_genesis_preimage")?).map_err(why("a genesis preimage"))?;
+    let o6 = ReleaseVault {
+        genesis: getc("o6_genesis")?.try_into().map_err(|_| "32 bytes")?,
+        device: getc("o6_device")?.try_into().map_err(|_| "32 bytes")?,
+        create: u64::from_be_bytes(getc("o6_position_prev")?.try_into().map_err(|_| "a position")?) + 1,
+        stake: preimage.state.reserve_a,
+        terms: getc("o6_terms")?,
+    };
+    let releases = kept_fields(include_bytes!("../vectors/sofi_release_keyed.bin"))?;
+    for (name, label) in [("r_a_wins", &b"a-wins"[..]), ("r_b_wins", b"b-wins"), ("r_void", b"void"), ("r_b_wins_x", b"b-wins")] {
+        let (r, _) = release_route(&t, &o6, label)?;
+        ladder_put(&mut out, name, &r, &releases)?;
+        names.push(name);
+    }
+    let mut all = Vec::new();
+    put(&mut all, "rows", names.join(",").as_bytes());
+    put(&mut all, "era", &era);
+    all.extend_from_slice(&out);
+    kept_vector("sofi_ladder.bin", &all)
+}

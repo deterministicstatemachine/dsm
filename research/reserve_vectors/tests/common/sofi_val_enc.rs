@@ -342,7 +342,20 @@ pub fn facts(precommit: &TraderPrecommitBody, pe: &SettlementPreimage, ev: &Evid
                 terms.d(&g);
                 terms.d(&d);
             }
-            Ok(VaultTerms::Computed(_)) => return Err("computed terms are piece 1c's".into()),
+            Ok(VaultTerms::Computed(t)) => {
+                // Computed terms, as the conditional carry's binding states them (S1c, piece 4's terms element): the
+                // token, the match cell, and the branch of the release's outcome.
+                terms.d(v);
+                terms.b(1);
+                terms.d(t.token());
+                terms.d(&dsm::sofi::computed::match_cell_of(&t));
+                let r = dsm::sofi::wire::EscrowKind::Computed(t.clone());
+                let rec = outcome.and_then(|o| r.recipient(o).map(|(g, d)| (*g, *d)));
+                terms.b(u8::from(rec.is_some()));
+                let (g, d) = rec.unwrap_or(([0; 32], [0; 32]));
+                terms.d(&g);
+                terms.d(&d);
+            }
             Err(Refusal::Invalid(dsm::sofi::validation::Invalid::PolicyDoesNotDecode { class })) => {
                 terms.d(v);
                 terms.b(2);
@@ -448,4 +461,77 @@ pub fn facts(precommit: &TraderPrecommitBody, pe: &SettlementPreimage, ev: &Evid
         w.b(fold_code(c, &e, ev)?);
     }
     Ok(w.0)
+}
+
+/// Each DLV core's vault side as piece 5 (mark 31) reads it (`sofi_ws_program::sides_of`): the branch, a swap's hop,
+/// the core with its entries, the vault's state at the core's pre-root, a swap's market, and Core's side code.
+pub fn ws_records(pe: &SettlementPreimage, ev: &Evidence) -> Result<Vec<u8>, String> {
+    let (branch, hops) = match pe.settlement() {
+        SettlementBody::Swap { hops, .. } => (0u8, Some(hops)),
+        SettlementBody::Close { .. } => (1, None),
+        SettlementBody::Release { .. } => (2, None),
+    };
+    let mut w = W::default();
+    let mut n = 0;
+    for (j, c) in pe.dlv_cores().iter().enumerate() {
+        let Some(VaultLeafPre::State(s)) = ev.vault_leaves.get(&(*c.vault_id(), derive::vault_state_key(c.vault_id()))) else { continue };
+        let mut r = W::default();
+        r.b(branch);
+        let post = match hops {
+            Some(hops) => {
+                let Some((i, hop)) = hops.iter().enumerate().find(|(_, h)| h.vault_id == *c.vault_id()) else { continue };
+                let Ok(VaultTerms::Market(p)) = VaultTerms::resolve(ev, s) else { continue };
+                r.b(1);
+                r.u32(i);
+                for x in [&hop.vault_id, &hop.parent_root, &hop.setup_ref, &hop.token_in] {
+                    r.d(x);
+                }
+                r.u64(hop.amount_in);
+                r.d(&hop.token_out);
+                r.u64(hop.amount_out);
+                (dsm::sofi::validation::swap_vault_post(s, &p, hop, i), Some(p))
+            }
+            None => {
+                r.b(0);
+                (dsm::sofi::validation::retire_vault_post(s), None)
+            }
+        };
+        r.u32(j);
+        for x in [c.vault_id(), c.pre_root(), c.trader_genesis(), c.trader_device_id(), c.relationship_base()] {
+            r.d(x);
+        }
+        r.d(&derive::dlv_core_digest(&c.encode().map_err(why("V°"))?));
+        write_entries(&mut r, c.entries());
+        r.d(&s.owner_genesis);
+        r.d(&s.owner_device_id);
+        r.u64(s.create_position);
+        for x in [&s.market_policy, &s.fee_policy, &s.release_policy, &s.storage_set_id] {
+            r.d(x);
+        }
+        r.u64(s.generation);
+        r.u64(s.reserve_a);
+        r.u64(s.reserve_b);
+        r.0.extend_from_slice(&s.status.to_be_bytes());
+        match &post.1 {
+            Some(p) => {
+                r.b(1);
+                r.d(p.market.token_a());
+                r.d(p.market.token_b());
+                r.0.extend_from_slice(&p.fee.fee_bps().to_be_bytes());
+            }
+            None => r.b(0),
+        }
+        let code = match post.0 {
+            Ok(post) => write_set_code(c, &post, s)?,
+            Err(Refusal::Invalid(x)) => invalid_code(variant(&format!("{x:?}")))?,
+            Err(Refusal::Incomplete(m)) => return Err(format!("a side incomplete ({m:?})")),
+        };
+        r.b(code);
+        w.0.extend_from_slice(&r.0);
+        n += 1;
+    }
+    let mut out = W::default();
+    out.u32(n);
+    out.0.extend_from_slice(&w.0);
+    Ok(out.0)
 }
