@@ -177,6 +177,10 @@ fn fact_run(name: &str, fid: &D32, i: &Ingest, src: &Src, tally: &mut Tally) -> 
             let (r, p) = crate::sofi::balances::<StableProver>(x).expect("F_bal");
             (r.fact(), p)
         }
+        Src::Terms(m, q) => {
+            let (r, _, p) = crate::sofi::terms::<StableProver>(m, q).expect("F_terms");
+            (r.fact(), p)
+        }
         Src::Era => return None,
     };
     assert_eq!(Some(got), fact, "{name}: the piece's fact is the reference's");
@@ -299,6 +303,198 @@ fn each_realized_rows_ladder_discharges_its_carry_to_owing_nothing() {
     }
     eprintln!(
         "LD {} proofs, worst {} (at the bound for signing proofs), under 2^24 by {}; proving {} s, {} s in all",
+        tally.proofs,
+        tally.worst,
+        GATE.saturating_sub(tally.worst),
+        tally.ms / 1000,
+        t0.elapsed().as_secs()
+    );
+}
+
+const OWNER_SIGNED: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_route_owner_signed.bin");
+const RELEASE_SIGNED: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_release_signed.bin");
+
+/// The keyed owner's register through its signed escrow vaults (`sofi_route_owner_signed.bin`), proven by the economic
+/// engine.
+#[allow(dead_code, unused_imports)]
+mod register {
+    use crate as aggregation;
+    include!("../tests/common/sofi_register.rs");
+}
+
+/// The signed escrow leg end to end: Core-realized Releases over register O's signed escrow vault o6
+/// (`sofi_release_signed.bin`: s_a_win, s_b_win; one leg). O is proven by V2 from its faucet claim through both signed
+/// escrow creations (o6, o7) to carries owing nothing; the leg's T is o6's real creation step's and equals the anchors
+/// of O's carry after it. Per row: the three runs, the legs' creations chain (values node of class 00 63 00 01, no
+/// consumer owed; statement node), the carry's facts node and the carry (W of O's real T, link products 1, 1, Dc zero);
+/// then the ladder: the head over the carry and F_val's whole run, one ingest node per fact (F_rv, F_ws, ERA's verdict,
+/// F_terms through the signed terms arm: piece 4's terms element with K_verdict, the query and the recipient into acc,
+/// and o6's terms address supplied for the slots F_ws requires; then F_bal, which took the terms' fact), and the
+/// discharge, which states the carry owing nothing.
+///
+/// Refused by a constraint over the same route: o7's terms in o6's place (the table's signer of `a-win` 0xE3, not
+/// 0xE1: another vault's terms, another address and K_verdict): the ingest node proves (signed terms that decode,
+/// queried at the outcome) and the discharge is refused, so there is no carry owing nothing; and o6's terms queried at
+/// the other outcome, refused at its ingest node (hints forged). Core's own refusal of a verdict by the wrong signer
+/// (`s_wrong_signer`: NotTheOutcomesSigners at the cell, `invalid: FactsIncomplete(StorageNotFinal)`) installs no
+/// position, so it has no carry to refuse.
+#[test]
+fn a_keyed_owners_signed_release_discharges_through_the_terms_arm() {
+    StableProver::init();
+    let t0 = std::time::Instant::now();
+    let mut tally = Tally::default();
+    let o = vector_fields(OWNER_SIGNED).expect("the owner's vector");
+    let rows = ["o1", "o2", "o3", "o4", "o5", "o6", "o7"];
+    assert_eq!(std::str::from_utf8(o["rows"]).unwrap(), rows.join(","));
+    let carries: std::collections::BTreeMap<String, Proven> = register::carried_in(&o, &["o1"], &rows, &[]).into_iter().collect();
+    let real = |row: &str, head: &[u8]| -> ca::Creation {
+        let i = register::inputs(&o, row);
+        let step = vault_step::econ::sofi_step(&i).unwrap_or_else(|e| panic!("{row}: the step: {}", e.0));
+        let (m, sc) = (&step.manifest, &step.successor);
+        let rest = [
+            i.root_prev,
+            step.witness.root,
+            m.addr,
+            sc.operation_digest,
+            sc.c_dsm_plus,
+            step.sign_digest,
+            m.successor_addr,
+            m.authority_position,
+            m.authority_addr,
+            m.witness_addr,
+        ];
+        let cr = ca::Creation::of_head(head, rest);
+        assert_eq!(cr.values(), step.step_values, "{row}: X is the step's");
+        assert_eq!(cr.statement(), vault_step::econ_sofi_program::sofi_statement(&step, &i.root_prev), "{row}: T is the step's");
+        let k = carries[row].0.economic.expect("the owner's carry");
+        assert_eq!((k.kind, k.owed), (crate::EconomicKind::Carry, [0; 32]), "{row}: a carry owing nothing");
+        assert_eq!(k.anchors, cr.statement(), "{row}: T is the anchors of the owner's carry after the creation");
+        assert!(!cr.computed(), "{row}: a signed escrow vault");
+        assert_eq!(ca::check_creation(&cr, &pinned_set()), Ok(()), "{row}");
+        cr
+    };
+    let f = vector_fields(RELEASE_SIGNED).expect("the signed release routes vector");
+    assert_eq!(std::str::from_utf8(f["rows"]).unwrap(), "s_a_win,s_b_win,s_wrong_signer");
+    for (name, verdict, occupying) in [
+        ("s_a_win", "realized", "accepted: a-win"),
+        ("s_b_win", "realized", "accepted: b-win"),
+        ("s_wrong_signer", "invalid: FactsIncomplete(StorageNotFinal)", "refused: NotTheOutcomesSigners"),
+    ] {
+        assert_eq!(f[format!("{name}_verdict").as_str()], verdict.as_bytes(), "{name}: Core's verdict");
+        assert_eq!(f[format!("{name}_verdict_occupying").as_str()], occupying.as_bytes(), "{name}: Core at o6's K_verdict");
+    }
+    let pinned: D32 = o["storage_set_id"].try_into().expect("32");
+    assert_eq!(pinned, pinned_set(), "the network's pinned set");
+    let mut refused = vec![];
+    for name in lr::SIGNED_ROWS {
+        let g = |k: &str| f[format!("{name}_{k}").as_str()];
+        assert_eq!(g("creation_row0"), b"o6");
+        let (cr, xr, sr, parent, [claim_run, exercise_run, setups_run], worst) = runs(&f, name);
+        tally.worst = tally.worst.max(worst);
+        assert_eq!(cr.legs.len(), 1, "{name}: one leg");
+        let vs = ca::Vaults { pinned, creations: vec![real("o6", g("creation_head0"))] };
+        let end = chain(name, &sr, &vs, setups_run);
+        let fw = CarryFactsWork { claim: &cr, exercise: &xr, children: [0, 1] };
+        let (facts, s, ms) = node(vec![claim_run, exercise_run], SofiWork::CarryFacts(&fw), false).expect("the carry's facts");
+        tally.add(name, "carry's facts", &s, ms);
+        let want = ca::check(&cr, &xr, &sr, &vs, &parent, true).unwrap_or_else(|why| panic!("{name}: {why}"));
+        let work = CarryWork { claim: &cr, exercise: &xr, setups: &sr, vaults: &vs, parent: &parent, realized: true, children: [0, 1] };
+        let (kp, s, ms) = node(vec![facts, end], SofiWork::Carry(&work), false).unwrap_or_else(|e| panic!("{name}: the carry: {e}"));
+        tally.add(name, "carry", &s, ms);
+        let st = kp.0.economic.expect("the carry's statement");
+        assert_eq!(st, carry_statement(&want), "{name}: the carry states the reference's carry");
+        assert_eq!(st.witness, ca::creations_digest(&vs), "{name}: W names O's real T");
+        let one = primitives::field::F128::new(1, 0);
+        assert_eq!(st.parent, ca::d32_of(one, one), "{name}: no computed leg's links");
+        assert_eq!(want.dc, [0; 32], "{name}: no Dc");
+        assert_ne!(st.owed, [0; 32], "{name}: the ladder's facts are owed");
+        let k = want;
+
+        // The ladder.
+        let r = lr::row(name);
+        assert_eq!((r.claim.claim_id, r.exercise.exercise_id), (cr.claim_id, xr.exercise_id), "{name}: the ladder's row is the carry's");
+        assert!(r.dc_terms.is_none(), "{name}: no computed leg");
+        let fid = r.claim.fulfillment_id;
+        let (vres, vp) = crate::sofi::val::<StableProver>(&r.op, &r.ev, &fid).expect("F_val");
+        assert_eq!(vres, r.val, "{name}: F_val is the reference's");
+        tally.runs(name, "run F_val", &vp);
+        let head = LadderHeadWork { carry: &k, claim: &r.claim, exercise: &r.exercise, val: &r.val, dc_terms: None, children: [0, 1] };
+        let (mut at, s, ms) = node(vec![kp.clone(), vp.run().clone()], SofiWork::LadderHead(&head), false).unwrap_or_else(|e| panic!("{name}: the head: {e}"));
+        tally.add(name, "head", &s, ms);
+        let mut state = ld::head(&ld::Head { carry: &k, claim: &r.claim, exercise: &r.exercise, val: &r.val, dc_terms: None }).expect("the head");
+        assert_eq!(at.0.economic, Some(ladder_statement(&state)), "{name}: the head's state");
+        let ti = r.ingests.iter().position(|(i, _)| matches!(i, Ingest::Terms { .. })).expect("the signed terms' ingest");
+        let Ingest::Terms { f: tf, vault, .. } = &r.ingests[ti].0 else { unreachable!() };
+        assert!(tf.decodes && !tf.computed, "{name}: signed terms that decode");
+        assert_eq!(tf.k_verdict.as_slice(), f["o6_verdict_cell"], "{name}: the proven K_verdict is Core's");
+        assert_eq!(vault.as_slice(), g("vault0"), "{name}: the leg's vault");
+        let mut states = vec![(state.clone(), at.clone())];
+        let mut fact_runs = vec![];
+        for (j, (i, src)) in r.ingests.iter().enumerate() {
+            let run = fact_run(name, &fid, i, src, &mut tally);
+            fact_runs.push(run.clone());
+            let (p, s, ms) = ingest(&state, at, i, run, false).unwrap_or_else(|e| panic!("{name}: ingest {j}: {e}"));
+            tally.add(name, &format!("ingest {j}"), &s, ms);
+            state = ld::apply(&state, i).expect("the reference");
+            assert_eq!(p.0.economic, Some(ladder_statement(&state)), "{name}: ingest {j}'s state");
+            at = p;
+            states.push((state.clone(), at.clone()));
+        }
+        let dw = LadderDischargeWork { carry: &k, state: &state, children: [0, 1] };
+        let (out, s, ms) = node(vec![kp.clone(), at.clone()], SofiWork::LadderDischarge(&dw), false).unwrap_or_else(|e| panic!("{name}: the discharge: {e}"));
+        tally.add(name, "discharge", &s, ms);
+        let st = out.0.economic.expect("the discharged carry");
+        let mut owe_nothing = carry_statement(&k);
+        owe_nothing.owed = [0; 32];
+        assert_eq!(st, owe_nothing, "{name}: the carry, owing nothing");
+        eprintln!("LD {name:16} the carry owes nothing ({} facts after the head, F_terms at {ti})", r.ingests.len());
+
+        // o7's terms in o6's place: the ingest node proves, the discharge is refused.
+        let Src::Terms(_, label) = &r.ingests[ti].1 else { unreachable!() };
+        let m7 = vault_step::sofi_terms_program::read_bytes(o["o7_terms"]);
+        let f7 = vault_step::sofi_terms_program::resolve(&m7, label).expect("o7's terms read");
+        assert!(f7.decodes && !f7.computed && f7.recipient == tf.recipient && f7.k_verdict != tf.k_verdict, "{name}: o7's terms");
+        let bad = Ingest::Terms { f: f7, vault: *vault, bal: true };
+        let run7 = fact_run(name, &fid, &bad, &Src::Terms(m7, label.clone()), &mut tally);
+        let (mut s_x, mut p_x) = states[ti].clone();
+        let (p, s, ms) = ingest(&s_x, p_x, &bad, run7, false).unwrap_or_else(|e| panic!("{name}: o7's terms' ingest: {e}"));
+        tally.add(name, "ingest o7's terms", &s, ms);
+        s_x = ld::apply(&s_x, &bad).expect("the ingest's own comparisons hold");
+        p_x = p;
+        for (j, (i, _)) in r.ingests.iter().enumerate().skip(ti + 1) {
+            let (p, s, ms) = ingest(&s_x, p_x, i, fact_runs[j].clone(), false).unwrap_or_else(|e| panic!("{name}: after o7's terms, ingest {j}: {e}"));
+            tally.add(name, &format!("ingest {j} after o7's"), &s, ms);
+            s_x = ld::apply(&s_x, i).expect("the reference");
+            p_x = p;
+        }
+        let why = ld::discharge(&k, &s_x).expect_err("o7's terms are not o6's");
+        let dw = LadderDischargeWork { carry: &k, state: &s_x, children: [0, 1] };
+        let out = node(vec![kp.clone(), p_x], SofiWork::LadderDischarge(&dw), true);
+        assert!(matches!(out, Err(AggregateError::ProvingFailed)), "{name}: o7's terms: {:?}", out.err());
+        refused.push(why);
+        // o6's terms queried at the other outcome: refused at its ingest node.
+        let other: &[u8] = if label.as_slice() == b"a-win" { b"b-win" } else { b"a-win" };
+        let m6 = vault_step::sofi_terms_program::read_bytes(o["o6_terms"]);
+        let fo = vault_step::sofi_terms_program::resolve(&m6, other).expect("o6's terms read");
+        let bad = Ingest::Terms { f: fo, vault: *vault, bal: true };
+        let run_o = fact_run(name, &fid, &bad, &Src::Terms(m6, other.to_vec()), &mut tally);
+        let (s_t, p_t) = states[ti].clone();
+        let why = ld::apply(&s_t, &bad).expect_err("another outcome's query");
+        let out = ingest(&s_t, p_t, &bad, run_o, true);
+        assert!(matches!(out, Err(AggregateError::ProvingFailed)), "{name}: the other outcome's query: {:?}", out.err());
+        refused.push(why);
+    }
+    assert_eq!(
+        refused,
+        [
+            "the facts taken are not F_val's evidence (FP_ev)",
+            "the release's outcome is not the terms' query",
+            "the facts taken are not F_val's evidence (FP_ev)",
+            "the release's outcome is not the terms' query",
+        ]
+    );
+    eprintln!(
+        "LD signed: {} carry and ladder proofs (beside the runs and the chain), worst {} (at the bound for signing proofs), under 2^24 by {}; proving {} s, {} s in all",
         tally.proofs,
         tally.worst,
         GATE.saturating_sub(tally.worst),

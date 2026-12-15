@@ -22,6 +22,9 @@ const LADDER: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sof
 const KEYED: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_route_keyed.bin");
 const RELEASES: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_release_keyed.bin");
 const OWNER_COMPUTED: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_route_owner_computed.bin");
+const LADDER_SIGNED: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_ladder_signed.bin");
+const RELEASES_SIGNED: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_release_signed.bin");
+const OWNER_SIGNED: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_route_owner_signed.bin");
 
 /// What a fact's whole run is proven from: each piece's input.
 #[derive(Clone)]
@@ -34,6 +37,8 @@ pub enum Src {
     Tp(Vec<u8>),
     Era,
     Bal(bl::Input),
+    /// Signed escrow terms: the terms read's bytes (`tp::read_bytes`) and the query (the release's outcome).
+    Terms(Vec<u8>, Vec<u8>),
 }
 
 /// One row's facts as the pieces' references state them, in the order the ladder takes them, and what each is proven
@@ -78,9 +83,18 @@ pub fn carry_of(r: &Row) -> ca::Carry {
 }
 
 pub fn row(name: &str) -> Row {
-    let l = vector_fields(LADDER).expect("the ladder vector");
+    // `s_…`: the releases over O's signed escrow vault o6 (`sofi_release_signed.bin`, `sofi_ladder_signed.bin`).
+    let signed = name.starts_with("s_");
+    let l = vector_fields(if signed { LADDER_SIGNED } else { LADDER }).expect("the ladder vector");
     let release = name.starts_with("r_");
-    let routes = vector_fields(if release { RELEASES } else { KEYED }).expect("the route vector");
+    let routes = vector_fields(if signed {
+        RELEASES_SIGNED
+    } else if release {
+        RELEASES
+    } else {
+        KEYED
+    })
+    .expect("the route vector");
     let g = |k: &str| l[format!("{name}_{k}").as_str()];
     let era: D32 = l["era"].try_into().expect("32");
     assert_eq!(era, ld::era(), "ERA's commit is Core's");
@@ -161,10 +175,24 @@ pub fn row(name: &str) -> Row {
         let vault_row = std::str::from_utf8(routes[format!("{name}_creation_row0").as_str()]).expect("the vault's row");
         tp::resolve(&tp::read_bytes(o[format!("{vault_row}_terms").as_str()]), &label).expect("the terms read")
     });
+    // The signed leg's terms (F_terms, taken by an ingest node and by F_bal).
+    let signed_terms = signed.then(|| {
+        let o = vector_fields(OWNER_SIGNED).expect("the owner's vector");
+        let (vault, label) = match &op.body {
+            vp::Body::Release { leg, outcome, .. } => (leg.vault, outcome.clone()),
+            _ => unreachable!(),
+        };
+        let vault_row = std::str::from_utf8(routes[format!("{name}_creation_row0").as_str()]).expect("the vault's row");
+        let m = tp::read_bytes(o[format!("{vault_row}_terms").as_str()]);
+        let f = tp::resolve(&m, &label).expect("the terms read");
+        ingests.push((Ingest::Terms { f: f.clone(), vault, bal: true }, Src::Terms(m, label)));
+        f
+    });
     // F_bal.
     let pe = xp::preimage_bytes(e).expect("P(E)");
     let items = xp::balance_items_of(pe).expect("the items");
-    let input = bl::Input::from_items(claim.genesis, claim.device, &items, market_fact, dc_terms.clone(), pres).expect("the items");
+    let escrow = dc_terms.clone().or(signed_terms);
+    let input = bl::Input::from_items(claim.genesis, claim.device, &items, market_fact, escrow, pres).expect("the items");
     let (_, list) = bl::rule(&input).expect("F_bal");
     let f = bl::Resolved::new(&input).expect("F_bal");
     ingests.push((Ingest::Bal { f, list }, Src::Bal(input)));
@@ -181,3 +209,7 @@ pub fn run(r: &Row, carry: &ca::Carry) -> Result<ca::Carry, &'static str> {
 
 /// The six rows Core realizes whose ladders discharge their carries.
 pub const LADDER_ROWS: [&str; 6] = ["k_route", "k_route_closure", "r_a_wins", "r_b_wins", "r_void", "r_b_wins_x"];
+
+/// The two rows Core realizes over O's signed escrow vault o6 (`sofi_release_signed.bin`), each discharged through the
+/// ladder's signed terms arm.
+pub const SIGNED_ROWS: [&str; 2] = ["s_a_win", "s_b_win"];

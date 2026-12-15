@@ -248,8 +248,8 @@ pub fn runs(f: &Fields, name: &str) -> (cp::Resolved, xp::Resolved, sp::Resolved
         check("exercise", part, s, w, *ms);
     }
     // The rows whose setups are fetched under their references (the closure carries none): m_route, k_route and the
-    // release routes (`sofi_release_keyed.bin`, rows `r_…`).
-    let (p, legs, parent) = fetch(f, name, !(matches!(name, "m_route" | "k_route") || name.starts_with("r_")));
+    // release routes (`sofi_release_keyed.bin`, rows `r_…`; `sofi_release_signed.bin`, rows `s_…`).
+    let (p, legs, parent) = fetch(f, name, !(matches!(name, "m_route" | "k_route") || name.starts_with("r_") || name.starts_with("s_")));
     let (sr, splan, so) = aggregation::sofi::setups::<StableProver>(&p, &legs).unwrap_or_else(|err| panic!("{name}: the setups: {err}"));
     for (k, (s, ms)) in so.stats.iter().enumerate() {
         let part = so.parts[k];
