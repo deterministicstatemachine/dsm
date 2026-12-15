@@ -25,6 +25,17 @@ const GATE: usize = 1 << 24;
 const NETWORK: D32 = [0x4E; 32];
 const LAST: u64 = 5;
 
+/// The trader's history root and the setup position's witness. Below 2^32: the fixed tree of positions 1 .. LAST.
+/// From 2^32 (a history of 64 levels, which no test can fill position by position): the tree holding the setup
+/// position's entry alone, its siblings the empty subtrees.
+fn witness(t: &Fixed, setup_pos: u64, entry: Entry) -> (D32, Vec<D32>) {
+    if setup_pos < 1 << 32 {
+        return (t.root(), t.siblings(setup_pos));
+    }
+    let sib: Vec<D32> = (0..vault_step::history::TOP).map(vault_step::history::empty).collect();
+    (vault_step::history::fold(vault_step::history::leaf(&entry), setup_pos, &sib), sib)
+}
+
 fn committed_of(memory: usize, rows: [usize; 7]) -> usize {
     let l = lean_vm_core::cpu::layout_of(19, memory.next_power_of_two().trailing_zeros() as usize, rows);
     l.placements.iter().filter(|p| p.n_vars != usize::MAX).map(|p| 1usize << p.n_vars).sum()
@@ -70,7 +81,13 @@ fn fetch(f: &std::collections::BTreeMap<&str, &'static [u8]>, name: &str) -> (Tr
         };
         t.append(&Entry { network: NETWORK, genesis: c.genesis, device: c.device, position: q, claim: cid, root });
     }
-    let p = Trader { network: NETWORK, genesis: c.genesis, device: c.device, position: c.precommit_position, key: c.key, history: t.root() };
+    let (claim_id, root) = claim
+        .as_ref()
+        .map(|b| (h(vault_step::econ::TAG_CELL_ENTRY, &[b]), vault_step::econ::claim(b).expect("a claim").0.root))
+        .unwrap_or(([0; 32], [0; 32]));
+    let at = Entry { network: NETWORK, genesis: c.genesis, device: c.device, position: setup_pos, claim: claim_id, root };
+    let (root, siblings) = witness(&t, setup_pos, at);
+    let p = Trader { network: NETWORK, genesis: c.genesis, device: c.device, position: c.precommit_position, key: c.key, history: root };
     let legs = c
         .legs
         .iter()
@@ -79,7 +96,7 @@ fn fetch(f: &std::collections::BTreeMap<&str, &'static [u8]>, name: &str) -> (Tr
             parent_root: l.parent_root,
             setup: g("setup").to_vec(),
             claim: claim.clone(),
-            siblings: t.siblings(setup_pos),
+            siblings: siblings.clone(),
         })
         .collect();
     (p, legs)

@@ -30,9 +30,9 @@ pub const TAG_START: &[u8] = b"DSM/economic-proof/sofi-setups-stream/start/v1";
 pub const TAG_FACT: &[u8] = b"DSM/economic-proof/sofi-setups/v1";
 /// The state's cells (`SU_STW`) and a segment's (`SU_NB`); where the claim starts in them and its length (a
 /// single-root claim with a SPX256f signature, `econ_final_program::CLAIM_BYTES`).
-pub const STATE_CELLS: usize = 17;
-pub const SRC_CELLS: usize = 3152;
-pub const CLAIM_AT: usize = 272;
+pub const STATE_CELLS: usize = 18;
+pub const SRC_CELLS: usize = 3154;
+pub const CLAIM_AT: usize = 288;
 pub const CLAIM_BYTES: usize = crate::econ_final_program::CLAIM_BYTES;
 /// A setup body's length, and the setup envelope's: the signed object's head (10), the body, the algorithm and the
 /// signature's length (6), the signature.
@@ -145,6 +145,8 @@ pub struct LegFetch {
 /// A setup body's fields.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SetupBody {
+    /// The whole envelope, and the body's bytes.
+    pub envelope: Vec<u8>,
     pub bytes: Vec<u8>,
     pub genesis: D32,
     pub device: D32,
@@ -186,9 +188,20 @@ pub fn parse(env: &[u8]) -> Option<SetupBody> {
     if tail[..2] != [0x00, 0x02] || tail[2..] != (SIG_BYTES as u32).to_be_bytes() {
         return NO;
     }
+    loose(env)
+}
+
+/// The fields at a setup envelope's fixed offsets, whatever its head, tail and length say (at least its head, body
+/// and tail): what a prover hands the program for an envelope the reference refuses.
+pub fn loose(env: &[u8]) -> Option<SetupBody> {
+    if env.len() < 16 + SETUP_BODY {
+        return None;
+    }
+    let body = &env[10..10 + SETUP_BODY];
     let key: [u8; PK_BYTES] = body[178..242].try_into().expect("64");
     let signature = env[16 + SETUP_BODY..].to_vec();
     Some(SetupBody {
+        envelope: env.to_vec(),
         bytes: body.to_vec(),
         genesis: d32(&body[4..36]),
         device: d32(&body[36..68]),
@@ -214,6 +227,8 @@ pub fn signing_digest(body: &[u8]) -> D32 {
 pub struct LegRead {
     pub body: SetupBody,
     pub rho: D32,
+    /// The setup's cell-entry id over its whole envelope.
+    pub entry_id: D32,
     /// Another trader, another vault, another key than P's; the setup not before P.
     pub other_trader: bool,
     pub other_vault: bool,
@@ -240,7 +255,7 @@ impl LegRead {
 /// unchecked; the claim's root from its bytes, its history leaf unchecked): to show the program refuses what the
 /// reference refuses.
 pub fn prover_read(p: &Trader, leg: &LegFetch) -> Option<LegRead> {
-    let body = parse(&leg.setup)?;
+    let body = loose(&leg.setup)?;
     let mut r = flags(p, leg, body);
     if r.needs_claim() {
         let claim = leg.claim.as_ref()?;
@@ -253,6 +268,7 @@ pub fn prover_read(p: &Trader, leg: &LegFetch) -> Option<LegRead> {
 fn flags(p: &Trader, leg: &LegFetch, body: SetupBody) -> LegRead {
     let rho = setup_ref(&body.bytes);
     LegRead {
+        entry_id: h(TAG_CELL_ENTRY, &[&body.envelope]),
         other_trader: body.genesis != p.genesis || body.device != p.device,
         other_vault: body.vault_id != leg.vault_id,
         other_key: body.key != p.key,
@@ -274,8 +290,13 @@ pub fn read_leg(p: &Trader, leg: &LegFetch) -> Result<LegRead, Refused> {
             return Err("the claim at the setup's position is not a single-root claim");
         }
         let (decoded, _) = crate::econ::claim(claim).map_err(|_| "the claim at the setup's position does not decode")?;
-        if r.body.position >= 1 << 32 || leg.siblings.len() != history::DEPTH {
-            return Err("the setup's position is past the history's 32 levels");
+        let fits = match leg.siblings.len() {
+            history::DEPTH => r.body.position < 1 << 32,
+            history::TOP => true,
+            _ => false,
+        };
+        if !fits {
+            return Err("the witness is not of the history's 32 or 64 levels at the setup's position");
         }
         let entry = Entry {
             network: p.network,
@@ -302,6 +323,9 @@ pub struct Resolved {
     /// the ones P's legs name.
     pub legs_digest: D32,
     pub legs: u64,
+    /// The plain BLAKE3 of the setups' cell-entry ids, in P's leg order: what acceptance compares with the bytes the
+    /// storage nodes hold under each setup reference.
+    pub setups_digest: D32,
     pub conformance_invalid: bool,
     pub validation_invalid: bool,
     pub reads: Vec<LegRead>,
@@ -312,25 +336,33 @@ pub fn resolve(p: &Trader, legs: &[LegFetch]) -> Result<Resolved, Refused> {
     if legs.is_empty() {
         return Err("no legs");
     }
-    let mut ls = Hash::default();
     let mut reads = Vec::new();
     for leg in legs {
-        let r = read_leg(p, leg)?;
-        ls.absorb(&[leg.vault_id, leg.parent_root, r.rho].concat());
-        reads.push(r);
+        reads.push(read_leg(p, leg)?);
     }
-    Ok(Resolved {
+    Ok(resolved_of(p, legs, reads))
+}
+
+/// The fact of `legs` read as `reads`, whether or not the reference accepts them.
+pub fn resolved_of(p: &Trader, legs: &[LegFetch], reads: Vec<LegRead>) -> Resolved {
+    let (mut ls, mut se) = (Hash::default(), Hash::default());
+    for (leg, r) in legs.iter().zip(&reads) {
+        ls.absorb(&[leg.vault_id, leg.parent_root, r.rho].concat());
+        se.absorb(&r.entry_id);
+    }
+    Resolved {
         trader: p.clone(),
         legs_digest: ls.finalize(),
+        setups_digest: se.finalize(),
         legs: legs.len() as u64,
         conformance_invalid: reads.iter().any(LegRead::conformance_invalid),
         validation_invalid: reads.iter().any(LegRead::validation_invalid),
         reads,
-    })
+    }
 }
 
 impl Resolved {
-    /// The fact's 20 cells, as `su_segment` writes them after its zero cell.
+    /// The fact's 22 cells, as `su_segment` writes them after its zero cell.
     pub fn fact_cells(&self) -> Vec<F128> {
         let p = &self.trader;
         let mut c = cells(&h(TAG_FACT, &[])).to_vec();
@@ -344,7 +376,8 @@ impl Resolved {
         c.push(gp(self.legs));
         c.push(bit(self.conformance_invalid));
         c.push(bit(self.validation_invalid));
-        debug_assert_eq!(c.len(), 20);
+        c.extend(cells(&self.setups_digest));
+        debug_assert_eq!(c.len(), 22);
         c
     }
 
@@ -385,11 +418,12 @@ pub struct State {
     pub conformance_invalid: bool,
     pub validation_invalid: bool,
     pub legs: Hash,
+    pub setups: Hash,
 }
 
 impl State {
     pub fn start(p: &Trader) -> State {
-        State { trader: p.clone(), j: 0, conformance_invalid: false, validation_invalid: false, legs: Hash::default() }
+        State { trader: p.clone(), j: 0, conformance_invalid: false, validation_invalid: false, legs: Hash::default(), setups: Hash::default() }
     }
 
     /// The state's cells, the legs' stream pointer zero.
@@ -405,6 +439,7 @@ impl State {
         c.push(bit(self.conformance_invalid));
         c.push(bit(self.validation_invalid));
         c.push(F128::new(0, 0));
+        c.push(F128::new(0, 0));
         debug_assert_eq!(c.len(), STATE_CELLS);
         c
     }
@@ -415,7 +450,9 @@ impl State {
     }
 
     pub fn stream_cells(&self) -> Vec<F128> {
-        stream_cells(&self.legs)
+        let mut c = stream_cells(&self.legs);
+        c.extend(stream_cells(&self.setups));
+        c
     }
 
     pub fn digest(&self) -> D32 {
@@ -433,6 +470,7 @@ impl State {
         s.conformance_invalid |= r.conformance_invalid();
         s.validation_invalid |= r.validation_invalid();
         s.legs.absorb(&[leg.vault_id, leg.parent_root, r.rho].concat());
+        s.setups.absorb(&r.entry_id);
         s
     }
 }
@@ -486,12 +524,14 @@ impl Plan {
             w.push("su_sw", s.stream_cells());
         }
         let mut m = vec![0u8; 16 * SRC_CELLS];
-        m[16..16 + SETUP_BODY].copy_from_slice(&r.body.bytes);
+        m[16..16 + SETUP_BODY + 16].copy_from_slice(&r.body.envelope[..SETUP_BODY + 16]);
         if let Some(c) = leg.claim.as_ref().filter(|_| r.needs_claim()) {
             m[CLAIM_AT..CLAIM_AT + c.len().min(CLAIM_BYTES)].copy_from_slice(&c[..c.len().min(CLAIM_BYTES)]);
         }
         w.push("su_src", byte_cells(&m));
-        for (name, entries) in crate::spx::hints(&r.body.key, &signing_digest(&r.body.bytes), &r.body.signature).0 {
+        let mut sig = r.body.signature.clone();
+        sig.resize(SIG_BYTES, 0);
+        for (name, entries) in crate::spx::hints(&r.body.key, &signing_digest(&r.body.bytes), &sig).0 {
             if matches!(name.as_str(), "sx_r" | "sx_fors_sk" | "sx_kids" | "sx_wots") {
                 for entry in entries {
                     w.push(&name, entry);
@@ -522,7 +562,10 @@ impl Plan {
             }
             w.push("su_root", cells(&r.claim_root.unwrap_or([0; 32])).to_vec());
             let q = r.body.position;
-            w.push("hx_bits", (0..history::DEPTH).map(|l| F128::from(u128::from((q >> l) & 1))).collect());
+            let levels = leg.siblings.len();
+            w.push("su_hi", vec![bit(levels == history::TOP)]);
+            let bits = (0..levels).map(|l| F128::from(u128::from((q >> l) & 1))).collect();
+            w.push(if levels == history::TOP { "hx_bits64" } else { "hx_bits" }, bits);
             w.push("su_sib", leg.siblings.iter().flat_map(cells).collect());
         }
     }

@@ -18,6 +18,17 @@ const NETWORK: D32 = [0x4E; 32];
 /// The trader's positions its history holds (P's parent claim's is 5).
 const LAST: u64 = 5;
 
+/// The trader's history root and the setup position's witness. Below 2^32: the fixed tree of positions 1 .. LAST.
+/// From 2^32 (a history of 64 levels, which no test can fill position by position): the tree holding the setup
+/// position's entry alone, its siblings the empty subtrees.
+fn witness(t: &Fixed, setup_pos: u64, entry: Entry) -> (D32, Vec<D32>) {
+    if setup_pos < 1 << 32 {
+        return (t.root(), t.siblings(setup_pos));
+    }
+    let sib: Vec<D32> = (0..vault_step::history::TOP).map(vault_step::history::empty).collect();
+    (vault_step::history::fold(vault_step::history::leaf(&entry), setup_pos, &sib), sib)
+}
+
 const MAIN: &str = r#"
 def main():
     w = HeapBuf(8)
@@ -85,13 +96,20 @@ fn history(row: &Row) -> Fixed {
 fn fetch(row: &Row, claim: Option<Vec<u8>>) -> (Trader, Vec<LegFetch>) {
     let t = history(row);
     let c = &row.claim;
+    let (claim_id, root) = row
+        .setup_claim
+        .as_ref()
+        .map(|b| (h(vault_step::econ::TAG_CELL_ENTRY, &[b]), vault_step::econ::claim(b).expect("a claim").0.root))
+        .unwrap_or(([0; 32], [0; 32]));
+    let at = Entry { network: NETWORK, genesis: c.genesis, device: c.device, position: row.setup_pos, claim: claim_id, root };
+    let (root, siblings) = witness(&t, row.setup_pos, at);
     let p = Trader {
         network: NETWORK,
         genesis: c.genesis,
         device: c.device,
         position: c.precommit_position,
         key: c.key,
-        history: t.root(),
+        history: root,
     };
     let legs = c
         .legs
@@ -101,7 +119,7 @@ fn fetch(row: &Row, claim: Option<Vec<u8>>) -> (Trader, Vec<LegFetch>) {
             parent_root: l.parent_root,
             setup: row.setup.clone(),
             claim: claim.clone(),
-            siblings: t.siblings(row.setup_pos),
+            siblings: siblings.clone(),
         })
         .collect();
     (p, legs)
@@ -146,6 +164,7 @@ fn expected(name: &str) -> Option<(bool, bool)> {
         "u_other_key" => Some((false, true)),
         "u_other_trader" => Some((true, true)),
         "u_late" => Some((true, false)),
+        "u_high" => Some((false, false)),
         _ => None,
     }
 }
@@ -155,6 +174,8 @@ fn refused(name: &str) -> Option<&'static str> {
     match name {
         "x_setup_sig" => Some("the setup is not recognized"),
         "x_no_lineage" => Some("the claim is not the one the history holds at the setup's position"),
+        "x_body_class" | "x_body_schema" | "x_key_alg" | "x_key_len" | "x_trailing" | "x_env_alg" | "x_env_schema"
+        | "x_sig_len" => Some("the setup is not recognized"),
         _ => None,
     }
 }
@@ -186,19 +207,7 @@ fn every_row_core_resolves_proves_and_every_row_it_refuses_does_not() {
             let (p, legs) = fetch(&row, row.setup_claim.clone().or(Some(honest_claim.clone())));
             assert_eq!(su::resolve(&p, &legs).map(|_| ()), Err(why), "{}", row.name);
             let reads: Vec<_> = legs.iter().map(|l| su::prover_read(&p, l).expect("a prover's read")).collect();
-            let mut ls = vault_step::successor_stream::Hash::default();
-            for (l, r) in legs.iter().zip(&reads) {
-                ls.absorb(&[l.vault_id, l.parent_root, r.rho].concat());
-            }
-            let fact = su::Resolved {
-                trader: p.clone(),
-                legs_digest: ls.finalize(),
-                legs: legs.len() as u64,
-                conformance_invalid: reads.iter().any(su::LegRead::conformance_invalid),
-                validation_invalid: reads.iter().any(su::LegRead::validation_invalid),
-                reads: reads.clone(),
-            }
-            .fact();
+            let fact = su::resolved_of(&p, &legs, reads.clone()).fact();
             let got = run_plan(&p, &legs, &reads, &fact);
             assert!(got.is_err(), "{}: a proof of a fetch Core refuses", row.name);
             eprintln!("SU {}: no proof ({})", row.name, got.err().unwrap_or_default());

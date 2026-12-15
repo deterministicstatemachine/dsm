@@ -222,12 +222,17 @@ fn the_economic_program_is_pinned() {
 /// signature verified under its own key, conformance item 7's and validation's setup checks, and the claim at the
 /// setup's position read against the carry's history root. 268,421 instructions at 2^19. Was
 /// 247beea662368e29de52ff4037469b6f00a3a78a9cbbe7f0c3abbd3f2f3298c7.
+///
+/// Re-pinned for the setups' exact recognition: the whole envelope in the proof (every rule of `recognize_setup` and
+/// `SofiSetupBody::decode`), its cell-entry id over it once (the signature's bytes from the cells the check wrote)
+/// stated for acceptance, and history witnesses of 64 levels from 2^32. 270,503 instructions at 2^19. Was
+/// 5e1a300b5024af5473af5d225eb2fd31549266df605bfde9059bda384b3c163c.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "5e1a300b5024af5473af5d225eb2fd31549266df605bfde9059bda384b3c163c";
+const THIRD_PROGRAM_IV: &str = "942de6c1bf29f64eaf7ff6d69604a7552c9a19dfbfc90285560dddf505e02e2d";
 
 const SECOND_PROGRAM_IV: &str = "4b78e77f03b8a77b07a11acc6696c357222e273dbc731cb3ea12911d6818e3c7";
 

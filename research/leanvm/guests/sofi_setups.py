@@ -8,15 +8,22 @@
 #
 # A segment reads one leg, P's legs in P's order. Its bytes, hinted into one copy of cells (src, byte 0 at cell 0's
 # first byte, cell 0 zero):
-#   bytes 16 .. 258:     the setup body (242 bytes): 00 36 00 01, G, DevID, position u64, vault id, claim ref, setup
-#                        root, 00 02 (SPX256f), 00 00 00 40, the key (64 bytes)
-#   bytes 272 .. 50,409: the single-root claim the trader's lineage accepted at the setup's position (50,137 bytes,
+#   bytes 16 .. 274:     the setup envelope's head, body and tail: 00 5c 00 01, 00 36 (the body's class), 242 (the
+#                        body's length), the body: 00 36 00 01, G, DevID, position u64, vault id, claim ref, setup root,
+#                        00 02 (SPX256f, the one algorithm Core's sigalg::public_key_len knows), 00 00 00 40 (its key's
+#                        length), the key; then 00 02 and 49,856, the signature's algorithm and length
+#   bytes 288 .. 50,425: the single-root claim the trader's lineage accepted at the setup's position (50,137 bytes,
 #                        a SPX256f claim's length), read when the checks before it pass and the setup is before P
-# The setup's signature is verified in the segment (SPX256f under the body's own key over m_setup, the body's
-# signing digest): a setup whose signature does not verify is not recognized (Core's Missing), and has no proof. The
-# setup reference rho is the body's; the leg's (vault id, parent root, rho) item, the vault id and parent root hinted,
-# goes into the legs' plain BLAKE3, which the fact states for the carry to compare with P's (F_claim's legs digest):
-# so the setup read for leg j is the one P's leg j names.
+# Every rule recognize_setup and SofiSetupBody::decode apply is checked here: the signed object's class and schema,
+# its body class, the body's length (the body's fields are fixed, so 242 is the only length that decodes without
+# trailing bytes), the body's class and schema, the key's algorithm (known) and length (that algorithm's), the
+# envelope's algorithm (the body's), the signature's length and the signature, verified in the segment under the
+# body's own key over m_setup. The signature's bytes are the ones the check writes; the setup's cell-entry id takes
+# the envelope's bytes before them from src and theirs from those cells, so the envelope is hashed once, whole: the
+# setups' entry ids go into a plain BLAKE3 the fact states, for acceptance to compare with the bytes the storage
+# nodes hold under each setup reference. The setup reference rho is the body's; the leg's (vault id, parent root,
+# rho) item, the vault id and parent root hinted, goes into the legs' plain BLAKE3, which the fact states for the
+# carry to compare with P's (F_claim's legs digest): so the setup read for leg j is the one P's leg j names.
 #
 # What each leg sets, as Core decides it:
 #   conformance (item 7): the setup names another genesis or device than P's, another vault than the leg's, or a
@@ -26,11 +33,15 @@
 #     setup's position (its history leaf (network, G, DevID, position, its cell-entry id, its root) under the history
 #     root P's trader's carry states, an ancestry witness of 32 levels) has another reference than the setup names.
 # The validation bit means something only when the conformance bit is clear (Core's ladder takes conformance first).
-# The claim's two digests are the two names Core and the history give it: its cell-entry id (the history leaf's) and
-# its envelope digest (the reference the setup names).
+# The claim's two digests are two names Core defines over the same bytes, neither derived from the other: its
+# cell-entry id (what the history leaf holds) and its envelope digest (the reference the setup names). As rho and
+# m_setup over a setup body, each is taken once.
+# The history is the fixed tree of 32 levels while its positions are below 2^32, of 64 from 2^32 on: the prover says
+# which, and the witness of one height folds to no root of the other.
 # ======================================================================== sofi setups: constants
 # The state between two segments, SU_STW cells: the legs read (g^j), G, DevID, P's position (its cell), P's key, the
-# network, the history root, the conformance bit, the validation bit, the legs' stream.
+# network, the history root, the conformance bit, the validation bit, the legs' stream, the setups' entry ids'
+# stream.
 SU_J = 0
 SU_G = 1
 SU_D = 3
@@ -41,12 +52,13 @@ SU_H = 12
 SU_CF = 14
 SU_VB = 15
 SU_LS = 16
-SU_STW = 17
+SU_SE = 17
+SU_STW = 18
 # The state's fields the first segment takes from the prover (G .. the history root).
 SU_PF = 13
 # The cells of a segment's bytes; the claim's first byte and its length.
-SU_NB = 3152
-SU_CLAIM_AT = 272
+SU_NB = 3154
+SU_CLAIM_AT = 288
 SU_CLAIM = 50137
 # The constants block: a plain BLAKE3's stream, the cell-entry id's, a single-root claim's envelope digest's, rho's,
 # m_setup's.
@@ -56,7 +68,7 @@ XU_CL0 = 96
 XU_SR0 = 144
 XU_SS0 = 192
 SU_KB = 240
-SU_DW = 2 + SU_STW + SS_SW
+SU_DW = 2 + SU_STW + 2 * SS_SW
 SU_STATE0 = SU_STATE0_PLACEHOLDER
 SU_STATE1 = SU_STATE1_PLACEHOLDER
 SU_START0 = SU_START0_PLACEHOLDER
@@ -130,27 +142,68 @@ def su_items(st, a0, a1, b0, b1, c0, c1):
     return o
 
 
+def su_bits64(q):
+    # q's 64 binary digits, low first, each pinned Boolean; they rebuild q's position cell.
+    b = HeapBuf(64)
+    hint_witness(b[0:64], "hx_bits64")
+    for l in unroll(0, 64):
+        b[GEN ** l] = b[GEN ** l] * b[GEN ** l]
+    p = 0
+    for k in unroll(0, 16):
+        p = p + (b[GEN ** (4 * k)] + b[GEN ** (4 * k + 1)] * 2 + b[GEN ** (4 * k + 2)] * 4 + b[GEN ** (4 * k + 3)] * 8) * GEN ** (4 * k)
+    assert p == q
+    return b
+
+
+def su_item1(st, a0, a1):
+    # The stream st after the 32 bytes of the digest (a0, a1).
+    lb = HeapBuf(4)
+    lb[1] = 0
+    lb[GEN] = a0
+    lb[GEN ** 2] = a1
+    lb[GEN ** 3] = 0
+    o = ss_run(st, lb, GEN ** 16, GEN ** 32)
+    return o
+
+
 def su_member(e, h0, h1):
-    # The history leaf of the entry e (eleven cells) at its position q < 2^32 is under the root (h0, h1): the 32
-    # siblings from the leaf up, hinted.
-    s = HeapBuf(64)
-    b = hx_bits(e[GEN ** 6])
-    hint_witness(s[0:64], "su_sib")
-    n = StackBuf(2 * HX_DEPTH + 2)
+    # The history leaf of the entry e (eleven cells) at its position q is under the root (h0, h1): the tree of 32
+    # levels (q < 2^32) or of 64, as the prover says, the siblings from the leaf up hinted.
+    s = HeapBuf(2 * HX_TOP)
+    n = StackBuf(2 * HX_TOP + 2)
+    hi = hint_witness("su_hi")
+    assert hi * hi == hi
     t0, t1 = hx_leaf(e)
     n[0] = t0
     n[1] = t1
-    for l in unroll(0, HX_DEPTH):
-        bl = b[GEN ** l]
-        s0 = s[GEN ** (2 * l)]
-        s1 = s[GEN ** (2 * l + 1)]
-        y0 = n[2 * l] + s0
-        y1 = n[2 * l + 1] + s1
-        t0, t1 = hx_node(n[2 * l] + bl * y0, n[2 * l + 1] + bl * y1, s0 + bl * y0, s1 + bl * y1)
-        n[2 * l + 2] = t0
-        n[2 * l + 3] = t1
-    assert n[2 * HX_DEPTH] == h0
-    assert n[2 * HX_DEPTH + 1] == h1
+    if hi == 0:
+        b = hx_bits(e[GEN ** 6])
+        hint_witness(s[0:64], "su_sib")
+        for l in unroll(0, HX_DEPTH):
+            bl = b[GEN ** l]
+            s0 = s[GEN ** (2 * l)]
+            s1 = s[GEN ** (2 * l + 1)]
+            y0 = n[2 * l] + s0
+            y1 = n[2 * l + 1] + s1
+            t0, t1 = hx_node(n[2 * l] + bl * y0, n[2 * l + 1] + bl * y1, s0 + bl * y0, s1 + bl * y1)
+            n[2 * l + 2] = t0
+            n[2 * l + 3] = t1
+        assert n[2 * HX_DEPTH] == h0
+        assert n[2 * HX_DEPTH + 1] == h1
+    else:
+        b = su_bits64(e[GEN ** 6])
+        hint_witness(s[0 : 2 * HX_TOP], "su_sib")
+        for l in unroll(0, HX_TOP):
+            bl = b[GEN ** l]
+            s0 = s[GEN ** (2 * l)]
+            s1 = s[GEN ** (2 * l + 1)]
+            y0 = n[2 * l] + s0
+            y1 = n[2 * l + 1] + s1
+            t0, t1 = hx_node(n[2 * l] + bl * y0, n[2 * l + 1] + bl * y1, s0 + bl * y0, s1 + bl * y1)
+            n[2 * l + 2] = t0
+            n[2 * l + 3] = t1
+        assert n[2 * HX_TOP] == h0
+        assert n[2 * HX_TOP + 1] == h1
     return 1
 
 
@@ -161,14 +214,15 @@ def su_digest(kb, s):
     b[GEN] = SU_STATE0
     b[GEN ** 2] = SU_STATE1
     for i in unroll(0, SU_STW):
-        if const(i == SU_LS):
+        if const(((i + 256 - SU_LS) // 256) * (1 - (i + 256 - SU_SE - 1) // 256) == 1):
             b[GEN ** (3 + i)] = 0
         else:
             b[GEN ** (3 + i)] = s[GEN ** i]
-    sk = s[GEN ** SU_LS]
-    bk = b * GEN ** (3 + SU_STW)
-    for xi in mul_range(1, GEN ** SS_SW):
-        bk[xi] = sk[xi]
+    for k in unroll(0, 2):
+        sk = s[GEN ** (SU_LS + k)]
+        bk = b * GEN ** (3 + SU_STW + k * SS_SW)
+        for xi in mul_range(1, GEN ** SS_SW):
+            bk[xi] = sk[xi]
     b[GEN ** (SU_DW + 1)] = 0
     d0, d1 = ss_hash(kb, b, GEN ** (16 * SU_DW))
     return d0, d1
@@ -186,13 +240,13 @@ def su_segment():
     t = HeapBuf(SU_STW)
     pf = HeapBuf(SU_PF)
     raw = HeapBuf(SU_STW)
-    sw = HeapBuf(SS_SW)
+    sw = HeapBuf(2 * SS_SW)
     src = HeapBuf(SU_NB)
     lg = HeapBuf(4)
     sa = HeapBuf(8)
     sb = HeapBuf(8)
     e = HeapBuf(11)
-    fb = HeapBuf(22)
+    fb = HeapBuf(24)
     io = StackBuf(2)
     oo = StackBuf(2)
     kb = su_consts()
@@ -201,7 +255,7 @@ def su_segment():
         for i in unroll(0, SU_STW):
             if const(i == SU_J):
                 s[GEN ** i] = 1
-            elif const(i == SU_LS):
+            elif const(((i + 256 - SU_LS) // 256) * (1 - (i + 256 - SU_SE - 1) // 256) == 1):
                 s[GEN ** i] = kb * GEN ** XU_E0
             elif const(((i + 256 - SU_CF) // 256) * (1 - (i + 256 - SU_VB - 1) // 256) == 1):
                 s[GEN ** i] = 0
@@ -211,10 +265,12 @@ def su_segment():
         io[1] = SU_START1
     else:
         hint_witness(raw[0:SU_STW], "su_s0")
-        hint_witness(sw[0:SS_SW], "su_sw")
+        hint_witness(sw[0 : 2 * SS_SW], "su_sw")
         for i in unroll(0, SU_STW):
             if const(i == SU_LS):
                 s[GEN ** i] = sw
+            elif const(i == SU_SE):
+                s[GEN ** i] = sw * GEN ** SS_SW
             else:
                 s[GEN ** i] = raw[GEN ** i]
         d0, d1 = su_digest(kb, s)
@@ -222,30 +278,50 @@ def su_segment():
         io[1] = d1
     hint_witness(src[0:SU_NB], "su_src")
     assert src[1] == 0
-    # The setup body: its class and schema, G, DevID, its position, its vault, the claim it names, SPX256f's
-    # algorithm and a key of 64 bytes; rho and m_setup over it; its signature under its own key.
+    # The signed object's head (0x005c, schema 1, a setup body of 242 bytes), the body's class and schema, G, DevID,
+    # its position, its vault, the claim it names, SPX256f's algorithm and a key of 64 bytes, the object's tail (the
+    # body's algorithm, SPX256f's signature length); rho and m_setup over the body; the signature under the body's own
+    # key, written to the cells the setup's entry id reads.
     w0 = as_at(src, GEN ** 16)
     assert w0[0] == 1
-    assert w0[1] == GEN ** 54
+    assert w0[1] == GEN ** 92
     assert w0[2] == 1
     assert w0[3] == GEN
-    g = as_take(src, GEN ** 20, GEN ** 2)
-    d = as_take(src, GEN ** 52, GEN ** 2)
-    wp = as_at(src, GEN ** 84)
-    vt = as_take(src, GEN ** 92, GEN ** 2)
-    cr = as_take(src, GEN ** 124, GEN ** 2)
-    wa = as_at(src, GEN ** 188)
+    assert w0[4] == 1
+    assert w0[5] == GEN ** 54
+    bl = sc_u32(w0, 6)
+    assert bl == GEN ** 242
+    assert w0[10] == 1
+    assert w0[11] == GEN ** 54
+    assert w0[12] == 1
+    assert w0[13] == GEN
+    g = as_take(src, GEN ** 30, GEN ** 2)
+    d = as_take(src, GEN ** 62, GEN ** 2)
+    wp = as_at(src, GEN ** 94)
+    vt = as_take(src, GEN ** 102, GEN ** 2)
+    cr = as_take(src, GEN ** 134, GEN ** 2)
+    wa = as_at(src, GEN ** 198)
     assert wa[0] == 1
     assert wa[1] == GEN ** 2
     assert wa[2] == 1
     assert wa[3] == 1
     assert wa[4] == 1
     assert wa[5] == GEN ** 64
-    ky = as_take(src, GEN ** 194, GEN ** 4)
-    rho = as_d(kb, XU_SR0, src, GEN ** 16, 242)
-    ms = as_d(kb, XU_SS0, src, GEN ** 16, 242)
+    ky = as_take(src, GEN ** 204, GEN ** 4)
+    wt = as_at(src, GEN ** 268)
+    assert wt[0] == 1
+    assert wt[1] == GEN ** 2
+    assert wt[2] == 1
+    assert wt[3] == 1
+    assert wt[4] == GEN ** 194
+    assert wt[5] == GEN ** 192
+    rho = as_d(kb, XU_SR0, src, GEN ** 26, 242)
+    ms = as_d(kb, XU_SS0, src, GEN ** 26, 242)
     so = bs_sigbuf()
     sx_verify(ky[1], ky[GEN], ky[GEN ** 2], ky[GEN ** 3], ms[0], ms[1], so / GEN)
+    es = ss_run(kb * GEN ** XU_ID0, src, GEN ** 16, GEN ** 258)
+    es2 = ss_run(es, so / GEN ** 4, GEN ** 64, GEN ** SC_SIG)
+    eid = ss_final(es2)
     # The leg: its vault id and parent root (the prover's; the legs' digest the carry compares with P's binds them).
     hint_witness(lg[0:4], "su_leg")
     # The checks against P and the leg.
@@ -293,6 +369,7 @@ def su_segment():
     else:
         cm[0] = 0
     ls = su_items(s[GEN ** SU_LS], lg[1], lg[GEN], lg[GEN ** 2], lg[GEN ** 3], rho[0], rho[1])
+    se = su_item1(s[GEN ** SU_SE], eid[0], eid[1])
     for i in unroll(0, SU_STW):
         if const(i == SU_J):
             t[GEN ** i] = s[GEN ** i] * GEN
@@ -302,10 +379,13 @@ def su_segment():
             t[GEN ** i] = su_or(s[GEN ** i], su_or(su_or(tb, vb), su_or(kx, cm[0])))
         elif const(i == SU_LS):
             t[GEN ** i] = ls
+        elif const(i == SU_SE):
+            t[GEN ** i] = se
         else:
             t[GEN ** i] = s[GEN ** i]
     if la == 1:
         ld = ss_final(ls)
+        sd = ss_final(se)
         fb[1] = 0
         fb[GEN] = SU_KFACT0
         fb[GEN ** 2] = SU_KFACT1
@@ -321,8 +401,10 @@ def su_segment():
         fb[GEN ** 18] = t[GEN ** SU_J]
         fb[GEN ** 19] = t[GEN ** SU_CF]
         fb[GEN ** 20] = t[GEN ** SU_VB]
-        fb[GEN ** 21] = 0
-        e0, e1 = ss_hash(kb, fb, GEN ** (16 * 20))
+        fb[GEN ** 21] = sd[0]
+        fb[GEN ** 22] = sd[1]
+        fb[GEN ** 23] = 0
+        e0, e1 = ss_hash(kb, fb, GEN ** (16 * 22))
         oo[0] = e0
         oo[1] = e1
     else:

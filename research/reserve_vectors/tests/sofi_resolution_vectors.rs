@@ -148,7 +148,16 @@ enum Variant {
     BadSetupSignature,
     /// The verifier holds no accepted claim at the setup's position.
     NoSetupLineage,
+    /// The setup fetched is malformed in one rule `recognize_setup` or `SofiSetupBody::decode` enforces (`MALFORMED`),
+    /// a body change signed again by the trader's key.
+    Malformed(u8),
 }
+
+/// The rules a malformed setup breaks, each alone: the body's class, its schema, an unknown key algorithm (the body's
+/// and the envelope's both), a key length not the algorithm's, a trailing byte after the body, the envelope's
+/// algorithm not the body's, the envelope's schema, the signature's length.
+const MALFORMED: [&str; 8] =
+    ["body_class", "body_schema", "key_alg", "key_len", "trailing", "env_alg", "env_schema", "sig_len"];
 /// What the swap's closure carries beside its parent claim and its pre-balance.
 #[derive(Clone)]
 enum Extra {
@@ -175,6 +184,8 @@ enum SetupKind {
     OtherTrader,
     /// The setup is at P's own position (item 7 requires a setup before P).
     Late,
+    /// `Honest` with every position of the trader's 2^32 higher (its history a tree of 64 levels).
+    High,
 }
 
 const FEE_BPS: u32 = 30;
@@ -289,6 +300,9 @@ struct Swap {
     setup_claim: Vec<u8>,
     other_setup_claim: Vec<u8>,
     other_setup_ref: D32,
+    /// The setup's body and its signer's secret key (to sign a malformed body again).
+    setup_body: Vec<u8>,
+    setup_sk: Vec<u8>,
 }
 
 /// A single-root claim of `t`'s at `position` over `root` (the claims a setup's lineage accepted).
@@ -374,7 +388,9 @@ fn swap_with(issuer: &Trader, t: &Trader, amount_in: u64, extra: Extra, kind: Se
     genesis_tree(&accepted).map_err(why("the genesis tree"))?;
 
     // The trader's setup with the vault, and the relationship base it inserts.
-    let setup_pos = if kind == SetupKind::Late { P_POS } else { SETUP_POS };
+    let base = if kind == SetupKind::High { 1u64 << 32 } else { 0 };
+    let p_pos = base + P_POS;
+    let setup_pos = base + if kind == SetupKind::Late { P_POS } else { SETUP_POS };
     let (setup_claim, other_setup_claim) = if kind == SetupKind::Legacy {
         (Vec::new(), Vec::new())
     } else {
@@ -445,10 +461,10 @@ fn swap_with(issuer: &Trader, t: &Trader, amount_in: u64, extra: Extra, kind: Se
         CoreEntry::Relationship { genesis: G, device_id: t.device, vault_id, base, path: trader_tree.siblings(&rel_key).to_vec() },
     ];
     trader_entries.sort_by_key(|e| e.key());
-    let trader_core = TraderCore::new(G, t.device, P_POS + 1, trader_tree.root(), trader_entries).map_err(why("T°"))?;
+    let trader_core = TraderCore::new(G, t.device, p_pos + 1, trader_tree.root(), trader_entries).map_err(why("T°"))?;
 
     // The parent claim P names, and the closure: it and the pre-balance (SoFi Amendment S12).
-    let parent_body = EconomicRootClaimBody::new(G, t.device, P_POS, trader_tree.root(), [0x78; 32], set_id()?, SIG_ALG, &t.pk, t.att)
+    let parent_body = EconomicRootClaimBody::new(G, t.device, p_pos, trader_tree.root(), [0x78; 32], set_id()?, SIG_ALG, &t.pk, t.att)
         .map_err(why("the parent claim's body"))?;
     let parent_claim = sign_economic_root_claim(&parent_body, &t.sk).map_err(why("the parent claim"))?;
     let parent_ref = ValidationRef::SingleRootClaim { claim_ref: derive::claim_ref(&parent_claim) };
@@ -490,7 +506,7 @@ fn swap_with(issuer: &Trader, t: &Trader, amount_in: u64, extra: Extra, kind: Se
     let precommit = TraderPrecommitBody::new(
         G,
         t.device,
-        P_POS,
+        p_pos,
         ParentClaimRef::SingleRoot { claim_ref: derive::claim_ref(&parent_claim) },
         e,
         vec![PrecommitLeg { vault_id, parent_root: genesis_root, setup_ref }],
@@ -552,6 +568,8 @@ fn swap_with(issuer: &Trader, t: &Trader, amount_in: u64, extra: Extra, kind: Se
         setup_claim,
         other_setup_claim,
         other_setup_ref,
+        setup_body: setup.encode(),
+        setup_sk: signer.sk.clone(),
     })
 }
 
@@ -562,6 +580,39 @@ impl Swap {
         if v == Variant::BadSetupSignature {
             let last = env.len() - 1;
             env[last] ^= 1;
+        }
+        if let Variant::Malformed(k) = v {
+            let mut body = self.setup_body.clone();
+            let (mut env_alg, mut env_schema) = ([0x00, 0x02], [0x00, 0x01]);
+            match MALFORMED[k as usize] {
+                "body_class" => body[1] = 0x37,
+                "body_schema" => body[3] = 0x02,
+                "key_alg" => {
+                    body[173] = 0x03;
+                    env_alg = [0x00, 0x03];
+                }
+                "key_len" => {
+                    body[177] = 0x41;
+                    body.push(0);
+                }
+                "trailing" => body.push(0),
+                "env_alg" => env_alg = [0x00, 0x03],
+                "env_schema" => env_schema = [0x00, 0x02],
+                _ => {}
+            }
+            let signed = domain_hash_bytes(dsm::common::domain_tags::TAG_DSM_SOFI_SETUP_SIGN, &body);
+            let mut sig = sphincs_sign(&self.setup_sk, &signed).expect("a signature");
+            if MALFORMED[k as usize] == "sig_len" {
+                sig.pop();
+            }
+            env = vec![0x00, 0x5c];
+            env.extend_from_slice(&env_schema);
+            env.extend_from_slice(&[0x00, 0x36]);
+            env.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            env.extend_from_slice(&body);
+            env.extend_from_slice(&env_alg);
+            env.extend_from_slice(&(sig.len() as u32).to_be_bytes());
+            env.extend_from_slice(&sig);
         }
         env
     }
@@ -746,7 +797,7 @@ impl Swap {
         if v == Variant::NoSetupLineage {
             evidence.setup_lineages = BTreeMap::new();
         }
-        if v == Variant::BadSetupSignature {
+        if matches!(v, Variant::BadSetupSignature | Variant::Malformed(_)) {
             for env in evidence.setups.values_mut() {
                 *env = self.setup_bytes(v);
             }
@@ -762,7 +813,7 @@ impl Swap {
             parent_fulfillment: None,
         };
         let parent = TraderAtParent::Held(ResolvedParent {
-            economic_position: P_POS,
+            economic_position: self.precommit.position(),
             selected_root: *self.precommit.void_root(),
             named: if v == Variant::OtherParentClaim {
                 ParentClaimRef::SingleRoot { claim_ref: OTHER_PARENT_CLAIM_REF }
@@ -783,7 +834,7 @@ impl Swap {
             Err(n) => return Ok((format!("refused: not established: {n:?}"), None)),
         };
         let previous = ValidatedEconomicRoot::rehydrate_from_admitted_store(AdmittedEconomicPosition::SingleRoot {
-            economic_position: P_POS,
+            economic_position: self.precommit.position(),
             economic_root: *self.precommit.void_root(),
             claim_ref: derive::claim_ref(&self.parent_claim),
         })
@@ -1085,10 +1136,23 @@ fn sofi_setups_with_cores_verdicts() -> Result<(), String> {
         ("u_other_key", SetupKind::OtherKey, Variant::Honest, "invalid"),
         ("u_other_trader", SetupKind::OtherTrader, Variant::Honest, "invalid"),
         ("u_late", SetupKind::Late, Variant::Honest, "invalid"),
+        ("u_high", SetupKind::High, Variant::Honest, "realized"),
         ("x_setup_sig", SetupKind::Honest, Variant::BadSetupSignature, "refused"),
         ("x_no_lineage", SetupKind::Honest, Variant::NoSetupLineage, "refused"),
+        ("x_body_class", SetupKind::Honest, Variant::Malformed(0), "refused"),
+        ("x_body_schema", SetupKind::Honest, Variant::Malformed(1), "refused"),
+        ("x_key_alg", SetupKind::Honest, Variant::Malformed(2), "refused"),
+        ("x_key_len", SetupKind::Honest, Variant::Malformed(3), "refused"),
+        ("x_trailing", SetupKind::Honest, Variant::Malformed(4), "refused"),
+        ("x_env_alg", SetupKind::Honest, Variant::Malformed(5), "refused"),
+        ("x_env_schema", SetupKind::Honest, Variant::Malformed(6), "refused"),
+        ("x_sig_len", SetupKind::Honest, Variant::Malformed(7), "refused"),
     ] {
         let s = swap_with(&t, &t, 1_000, Extra::None, kind)?;
+        let body = SofiSetupBody::decode(&s.setup_body).map_err(why("the setup body"))?;
+        if domain_hash_bytes(dsm::common::domain_tags::TAG_DSM_SOFI_SETUP_SIGN, &s.setup_body) != derive::setup_signing_digest(&body) {
+            return Err("a malformed body's signing digest is not m_setup's rule".into());
+        }
         let bytes = s.exercise(s.records(&s.fulfillment)?)?.encode();
         let claim = s.claim()?;
         let (verdict, _) = s.verdict(&bytes, &bytes, &claim, v)?;
