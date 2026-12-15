@@ -445,12 +445,16 @@ pub fn pending_state(
 /// A foreign walk of `position` of this device's lineage. A device records
 /// no frontier for itself, so the walk starts at its activation root, as a
 /// verifier meeting it first would, and nothing below reads local admission
-/// state.
+/// state. The verifier is another device: it meets the step once the
+/// device's own prover has published its carry, so the walk waits for the
+/// carries the admissions owe, as `Device::funded` and `Pair::send` do.
 pub async fn foreign_walk(
     genesis: [u8; 32],
     devid: [u8; 32],
     position: u64,
 ) -> dsm::economic::provenance::ValidatedPeerTransition {
+    #[cfg(test)]
+    crate::test_support::two_device::carries_settled().await;
     let handle = tokio::runtime::Handle::current();
     let walked = tokio::task::spawn_blocking(move || {
         use dsm::economic::provenance::ProvenanceResolver;
