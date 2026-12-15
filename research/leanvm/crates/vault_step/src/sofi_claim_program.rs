@@ -926,9 +926,11 @@ pub struct Budget {
 }
 
 /// The planner's budgets. Measured (`aggregation` test `sofi_claim`): at 250,000 plain units a segment of the
-/// largest claim Core takes is at most 14,078,976 committed words (400,000 gave 18,353,152, past 2^24); the
-/// signature's segment, alone, 11,646,976 at the signature bound.
-pub const BUDGET: Budget = Budget { sig: 120_000, plain: 250_000 };
+/// largest claim Core takes was at most 14,078,976 committed words (400,000 gave 18,353,152, past 2^24); the
+/// signature's segment, alone, 11,646,976 at the signature bound. Since the sorted-order check loops over the equal
+/// bytes (one copy of its code, V3 re-pinned), a segment extending a run passes 2^18 rows in its second table at
+/// 239 keys (17,945,600 words at 225,000 units, 264,314 rows), so the plain budget is 200,000.
+pub const BUDGET: Budget = Budget { sig: 120_000, plain: 200_000 };
 
 const PER_BYTE_NUM: u64 = 31;
 const PER_BYTE_DEN: u64 = 100;

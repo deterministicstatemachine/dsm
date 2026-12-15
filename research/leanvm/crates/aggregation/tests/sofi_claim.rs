@@ -99,6 +99,12 @@ fn every_claim_core_accepts_is_proven_and_every_claim_it_refuses_is_not() {
                 Part::Extends(i) | Part::Alone(i) => words(claim, &r, &plan, i, s),
                 Part::Join(_) => (s.total_committed, false),
             };
+            if std::env::var_os("SC_EVERY").is_some() {
+                eprintln!(
+                    "SC {name:10} {part:?}: committed={} bound={w} sig={sig} prove_ms={ms} cycles={} rows={:?} memory={}",
+                    s.total_committed, s.cycles, s.table_heights, s.memory_used
+                );
+            }
             assert!(s.total_committed < GATE, "{name} {part:?}: {} committed words", s.total_committed);
             assert!(w < GATE, "{name} {part:?}: {w} committed words at the signature bound");
             sigs += usize::from(sig);
@@ -106,12 +112,6 @@ fn every_claim_core_accepts_is_proven_and_every_claim_it_refuses_is_not() {
                 (worst, worst_at) = (w, part);
             }
             ms_max = ms_max.max(*ms);
-            if std::env::var_os("SC_EVERY").is_some() {
-                eprintln!(
-                    "SC {name:10} {part:?}: committed={} bound={w} sig={sig} prove_ms={ms} cycles={} rows={:?} memory={}",
-                    s.total_committed, s.cycles, s.table_heights, s.memory_used
-                );
-            }
         }
         assert_eq!(sigs, 1, "{name}: F's signature in a segment of its own");
         let run = p.run().0.economic.expect("a run's statement");

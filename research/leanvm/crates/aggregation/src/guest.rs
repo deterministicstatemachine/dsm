@@ -56,13 +56,18 @@ fn third_source(second: &str) -> String {
 
 /// The SoFi pieces' constants and functions, in the order they build on each other.
 fn sofi_parts() -> Vec<(String, String)> {
-    vec![vault_step::sofi_claim_program::parts(), vault_step::sofi_fold_program::parts()]
+    vec![
+        vault_step::sofi_claim_program::parts(),
+        vault_step::sofi_fold_program::parts(),
+        vault_step::sofi_exercise_program::parts(),
+    ]
 }
 
 /// The SoFi pieces' placeholders.
 pub(super) fn sofi_placeholders() -> std::collections::BTreeMap<String, String> {
     let mut map = vault_step::sofi_claim_program::placeholders();
     map.extend(vault_step::sofi_fold_program::placeholders());
+    map.extend(vault_step::sofi_exercise_program::placeholders());
     map
 }
 
@@ -82,8 +87,9 @@ const NO_VAULT_STEP: &str = "    # ---- no vault step in this program (third_sou
 ";
 
 /// The third program's economic slot, the SoFi slot. A node reads one range of a SoFi piece's read in segments, as
-/// the second program's authority and release segments do (the prover naming the piece, `sp_fold`): the `0x007A`
-/// claim (mark 16, `guests/sofi_claim.py`) or the trader fold over `CCB(T°)` (mark 17, `guests/sofi_fold.py`). Cells
+/// the second program's authority and release segments do (the prover naming the piece, `sp_fold` and `sp_ex`): the
+/// `0x007A` claim (mark 16, `guests/sofi_claim.py`), the trader fold over `CCB(T°)` (mark 17, `guests/sofi_fold.py`)
+/// or the exercise at the first leg's attempt cell (mark 20, `guests/sofi_exercise.py`). Cells
 /// 2, 3 the digest of the state the range starts from, 4, 5 the digest of the state it ends at (the fact at the end),
 /// 6 whether it starts at the start state, 7 whether it ends the read. A segment node reads one segment: the first,
 /// with no child; one that extends the child that is the run before it (not ended, whose end digest is this
@@ -96,8 +102,11 @@ const SOFI_SLOT: &str = r#"    # ---- the SoFi slot ----
     sx_tab_fill123(tabs)
     sp_fold = hint_witness("sp_fold")
     assert sp_fold * sp_fold == sp_fold
-    # 16 + sp_fold: 16 or 17 (the field's sum of 10000 and 00001 is 10001).
-    sp_m = 16 + sp_fold
+    sp_ex = hint_witness("sp_ex")
+    assert sp_ex * sp_ex == sp_ex
+    assert sp_fold * sp_ex == 0
+    # 16 + sp_fold + 4 sp_ex: 16, 17 or 20 (the field's sums of 10000 with 00001 or 00100).
+    sp_m = 16 + sp_fold + 4 * sp_ex
     sp_j = hint_witness("sp_join")
     own_econ[GEN ** 0] = sp_m
     own_econ[GEN ** 1] = 0
@@ -123,22 +132,31 @@ const SOFI_SLOT: &str = r#"    # ---- the SoFi slot ----
         own_econ[GEN ** 7] = sp_cb[GEN ** 7]
     else:
         sp_o = StackBuf(6)
-        if sp_fold == 1:
-            sf_f, sf_l, sf_i0, sf_i1, sf_o0, sf_o1 = sf_segment()
-            sp_o[0] = sf_f
-            sp_o[1] = sf_l
-            sp_o[2] = sf_i0
-            sp_o[3] = sf_i1
-            sp_o[4] = sf_o0
-            sp_o[5] = sf_o1
+        if sp_ex == 1:
+            ex_f, ex_l, ex_i0, ex_i1, ex_o0, ex_o1 = ex_segment()
+            sp_o[0] = ex_f
+            sp_o[1] = ex_l
+            sp_o[2] = ex_i0
+            sp_o[3] = ex_i1
+            sp_o[4] = ex_o0
+            sp_o[5] = ex_o1
         else:
-            sc_f, sc_l, sc_i0, sc_i1, sc_o0, sc_o1 = sc_segment()
-            sp_o[0] = sc_f
-            sp_o[1] = sc_l
-            sp_o[2] = sc_i0
-            sp_o[3] = sc_i1
-            sp_o[4] = sc_o0
-            sp_o[5] = sc_o1
+            if sp_fold == 1:
+                sf_f, sf_l, sf_i0, sf_i1, sf_o0, sf_o1 = sf_segment()
+                sp_o[0] = sf_f
+                sp_o[1] = sf_l
+                sp_o[2] = sf_i0
+                sp_o[3] = sf_i1
+                sp_o[4] = sf_o0
+                sp_o[5] = sf_o1
+            else:
+                sc_f, sc_l, sc_i0, sc_i1, sc_o0, sc_o1 = sc_segment()
+                sp_o[0] = sc_f
+                sp_o[1] = sc_l
+                sp_o[2] = sc_i0
+                sp_o[3] = sc_i1
+                sp_o[4] = sc_o0
+                sp_o[5] = sc_o1
         if sp_o[0] == 1:
             own_econ[GEN ** 2] = sp_o[2]
             own_econ[GEN ** 3] = sp_o[3]

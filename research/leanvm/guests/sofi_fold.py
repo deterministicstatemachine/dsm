@@ -71,6 +71,12 @@ SF_KFACT1 = SF_KFACT1_PLACEHOLDER
 # ======================================================================== sofi fold: functions
 
 
+def sf_at(src, x):
+    # as_at, called rather than inlined: one copy of its byte split for every arm.
+    w = as_at(src, x)
+    return w
+
+
 @inline
 def sf_keep(s, t, a1: Const, b1: Const, a2: Const, b2: Const):
     # The cells from SF_CF on, outside [a1, b1) and [a2, b2), as they were.
@@ -177,19 +183,19 @@ def sf_head(src, kb, s, t):
     # the running root begins at the pre-root.
     p = s[1]
     assert s[GEN ** SF_AT] == GEN ** FT_HEAD
-    w = as_at(src, p)
+    w = sf_at(src, p)
     assert w[0] == 1
     assert w[1] == GEN ** 81
     assert w[2] == 1
     assert w[3] == GEN
     g = as_take(src, p * GEN ** 4, GEN ** 2)
     dv = as_take(src, p * GEN ** 36, GEN ** 2)
-    w2 = as_at(src, p * GEN ** 68)
+    w2 = sf_at(src, p * GEN ** 68)
     pos = 0
     for i in unroll(0, 8):
         pos = pos + w2[16 + i] * GEN ** (8 * (7 - i))
     pr = as_take(src, p * GEN ** 76, GEN ** 2)
-    w3 = as_at(src, p * GEN ** 108)
+    w3 = sf_at(src, p * GEN ** 108)
     n = sc_count(w3, 0, SF_MAXN)
     t[1] = p * GEN ** 112
     t[GEN ** SF_AT] = GEN ** FT_ENTRY
@@ -223,7 +229,7 @@ def sf_entry(src, kb, s, t):
     for c in unroll(0, 4):
         node_m[GEN ** c] = NODE_M[c]
         leaf_m[GEN ** c] = LEAF_M[c]
-    w = as_at(src, p)
+    w = sf_at(src, p)
     cg = hint_witness("sf_class")
     assert log(cg) < 3
     assert w[0] == 1
@@ -234,7 +240,7 @@ def sf_entry(src, kb, s, t):
     e[1] = s[GEN ** SF_E]
     e[GEN] = s[GEN ** (SF_E + 1)]
     k0, k1, a0, a1, b0, b1, pc = match(log(cg), range(0, 3), lambda c: sf_entry_at(src, kb, p, e, leaf_m, c))
-    wc = as_at(src, pc)
+    wc = sf_at(src, pc)
     assert wc[0] == 1
     assert wc[1] == 1
     assert wc[2] == GEN
@@ -310,8 +316,9 @@ def sf_digest(kb, s):
         else:
             b[GEN ** (3 + i)] = s[GEN ** i]
     sc = s[GEN ** SF_CD]
-    for i in unroll(0, SS_SW):
-        b[GEN ** (3 + SF_STW + i)] = sc[GEN ** i]
+    bc = b * GEN ** (3 + SF_STW)
+    for xi in mul_range(1, GEN ** SS_SW):
+        bc[xi] = sc[xi]
     b[GEN ** (SF_DW + 1)] = 0
     d0, d1 = ss_hash(kb * GEN ** FK_E0, b, GEN ** (16 * SF_DW))
     return d0, d1

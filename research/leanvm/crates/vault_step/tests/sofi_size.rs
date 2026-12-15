@@ -68,5 +68,11 @@ fn sofi_piece_sizes() {
         "sc_statement(o)",
         vault_step::sofi_claim_program::source_with,
     );
-    eprintln!("SoFi pieces measured: F_claim {claim}");
+    let exercise = measure(
+        "exercise reader (guests/sofi_exercise.py)",
+        vault_step::sofi_exercise_program::SOURCE,
+        "ex_statement(o)",
+        vault_step::sofi_exercise_program::source_with,
+    );
+    eprintln!("SoFi pieces measured: F_claim {claim}, exercise reader {exercise}");
 }

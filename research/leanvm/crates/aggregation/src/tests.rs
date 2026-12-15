@@ -196,14 +196,22 @@ fn the_economic_program_is_pinned() {
 /// and second are, so a change to it is said as such. Built from the second program's node and statement (the same
 /// layout: the economic slot after the vault slots), with no vault step and the SoFi slot in place of the economic
 /// slot: the `0x007A` claim at a conditional position's root cell read in segments (`guests/sofi_claim.py`, mark 16,
-/// F's signature verified in the segment holding its bytes) and the trader fold over `CCB(T°)` (`guests/sofi_fold.py`,
-/// mark 17). A proof of it verifies under neither other program, and neither other program's proof verifies under it.
+/// F's signature verified in the segment holding its bytes), the trader fold over `CCB(T°)` (`guests/sofi_fold.py`,
+/// mark 17) and the exercise at the first leg's attempt cell read in segments (`guests/sofi_exercise.py`, mark 20, F's
+/// signature in the exercise verified in the segment holding its bytes). A proof of it verifies under neither other
+/// program, and neither other program's proof verifies under it.
+///
+/// Re-pinned for the exercise reader (mark 20, the slot's piece named by `sp_fold` and `sp_ex`), and for three changes
+/// that keep what the claim and fold pieces check and only shrink their code, so the program's self-referential compile
+/// settles at 2^18 (260,102 instructions): `as_at` called once per piece instead of inlined in every arm, the state
+/// digests' stream cells copied in loops, and the claim's sorted-order check looping over the equal bytes instead of
+/// one specialised copy per first differing byte. Was 865c6932ae326dff86e508bbd2c0a178e96f222fa7343ead0ff2fc72f33f4509.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "865c6932ae326dff86e508bbd2c0a178e96f222fa7343ead0ff2fc72f33f4509";
+const THIRD_PROGRAM_IV: &str = "002a5811538a4a2f96b17bef336a5b41157a631ec0a63a0a8de6d03edc521a52";
 
 const SECOND_PROGRAM_IV: &str = "4b78e77f03b8a77b07a11acc6696c357222e273dbc731cb3ea12911d6818e3c7";
 
@@ -2649,6 +2657,11 @@ fn the_node_program_size() {
     for v in [GuestVersion::V1, GuestVersion::V2, GuestVersion::V3] {
         let c = crate::guest::compile_guest(v, 20);
         eprintln!("{v:?}: {} instructions (padded {})", c.code_len(), c.prog.len());
+    }
+    // The third program at each size its own compile may assume (its bytecode's log size is baked into it).
+    for kbc in [18, 19] {
+        let c = crate::guest::compile_guest(GuestVersion::V3, kbc);
+        eprintln!("V3 compiled for 2^{kbc}: {} instructions (padded {})", c.code_len(), c.prog.len());
     }
 }
 

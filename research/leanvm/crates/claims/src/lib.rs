@@ -154,6 +154,9 @@ pub enum EconomicKind {
     /// Research build, the third program: a range of the trader fold's read over `CCB(T°)` (`guests/sofi_fold.py`),
     /// as `AuthoritySegment`, ending with the fold's fact.
     SofiFoldSegment,
+    /// Research build, the third program: a range of the exercise reader's read at a conditional position's first
+    /// leg's attempt cell (`guests/sofi_exercise.py`), as `AuthoritySegment`, ending with the exercise's fact.
+    SofiExerciseSegment,
 }
 
 impl EconomicKind {
@@ -173,6 +176,7 @@ impl EconomicKind {
             Self::ReleaseSegment => 11,
             Self::SofiClaimSegment => 16,
             Self::SofiFoldSegment => 17,
+            Self::SofiExerciseSegment => 20,
         }
     }
 
@@ -187,6 +191,7 @@ impl EconomicKind {
             11 => Some(Self::ReleaseSegment),
             16 => Some(Self::SofiClaimSegment),
             17 => Some(Self::SofiFoldSegment),
+            20 => Some(Self::SofiExerciseSegment),
             _ => None,
         }
     }

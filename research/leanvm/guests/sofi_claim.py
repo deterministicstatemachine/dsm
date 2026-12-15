@@ -114,6 +114,12 @@ SC_KFACT1 = SC_KFACT1_PLACEHOLDER
 # ======================================================================== sofi claim: functions
 
 
+def sc_at(src, x):
+    # as_at, called rather than inlined: one copy of its byte split for every arm.
+    w = as_at(src, x)
+    return w
+
+
 @inline
 def sc_ctl(t, p, at, run):
     t[1] = p
@@ -171,14 +177,6 @@ def sc_key_head(w, k: Const):
     return
 
 
-def sc_lt_at(a, b, j: Const):
-    # The digests whose 32 bytes (g^byte) a and b hold first differ at byte j, a's the smaller there.
-    for i in unroll(0, j):
-        assert a[GEN ** i] == b[GEN ** i]
-    ss_le(a[GEN ** j] * GEN, b[GEN ** j])
-    return 1
-
-
 def sc_lt(a0, a1, b0, b1):
     # The digest of cells (a0, a1) is below (b0, b1) as 32 big-endian bytes (Core's Ord on [u8; 32]): the prover
     # names the first byte they differ at.
@@ -195,8 +193,12 @@ def sc_lt(a0, a1, b0, b1):
         b[GEN ** (16 + i)] = wd[i]
     jg = hint_witness("sc_j")
     assert log(jg) < 32
-    r = match(log(jg), range(0, 32), lambda j: sc_lt_at(a, b, j))
-    return r
+    # The bytes before it equal (a loop, not one copy of the check for each byte it may be), a's the smaller there.
+    if jg != 1:
+        for ig in mul_range(1, jg):
+            assert a[ig] == b[ig]
+    ss_le(a[jg] * GEN, b[jg])
+    return 1
 
 
 def sc_list(src, s, t, sz: Const, code: Const, next: Const):
@@ -236,18 +238,18 @@ def sc_head(src, kb, s, t):
     # precommit id, the set's count and its first digest. F's identity, m_F and the set's stream begin.
     p = s[1]
     assert s[GEN ** SC_AT] == GEN ** ST_HEAD
-    w = as_at(src, p)
+    w = sc_at(src, p)
     sc_cls(w, 0, 0, 122)
     lf = sc_count(w, 4, SC_PART)
     sc_cls(w, 8, 0, 92)
     assert w[12] == 1
     assert w[13] == GEN ** 57
-    w2 = as_at(src, p * GEN ** 14)
+    w2 = sc_at(src, p * GEN ** 14)
     lb = sc_count(w2, 0, SC_BODY)
     b = p * GEN ** 18
     sc_cls(w2, 4, 0, 57)
     pid = as_take(src, b * GEN ** 4, GEN ** 2)
-    w3 = as_at(src, b * GEN ** 36)
+    w3 = sc_at(src, b * GEN ** 36)
     n = sc_count(w3, 0, SC_MAXN)
     f1 = as_take(src, b * GEN ** 40, GEN ** 2)
     r = n / GEN
@@ -277,7 +279,7 @@ def sc_lhead(src, kb, s, t, sz: Const, d: Const, code: Const, next: Const):
     p = s[1]
     ld = ss_flush(s[GEN ** SC_LD], src, s[GEN ** SC_LF], p)
     dg = ss_final(ld)
-    w = as_at(src, p)
+    w = sc_at(src, p)
     n = sc_count(w, 0, SC_MAXN)
     f1 = as_take(src, p * GEN ** 4, GEN ** 2)
     r = n / GEN
@@ -310,7 +312,7 @@ def sc_ftail(src, kb, s, t):
     assert s[GEN ** SC_AT] == GEN ** ST_FTAIL
     ld = ss_flush(s[GEN ** SC_LD], src, s[GEN ** SC_LF], p)
     ad = ss_final(ld)
-    w = as_at(src, p)
+    w = sc_at(src, p)
     sc_key_head(w, 8)
     key = as_take(src, p * GEN ** 14, GEN ** 4)
     att = as_take(src, p * GEN ** 78, GEN ** 2)
@@ -323,7 +325,7 @@ def sc_ftail(src, kb, s, t):
     dv0 = ss_run(kb * GEN ** CK_DEV0, src, p * GEN ** 14, GEN ** 64)
     dv1 = ss_run(dv0, src, p * GEN ** 78, GEN ** 32)
     dv = ss_final(dv1)
-    w2 = as_at(src, x)
+    w2 = sc_at(src, x)
     assert w2[0] == 1
     assert w2[1] == GEN ** 2
     assert w2[2] == 1
@@ -399,13 +401,13 @@ def sc_phead(src, kb, s, t):
     # the first leg's vault id and parent root. P's identity and the legs' stream begin.
     p = s[1]
     assert s[GEN ** SC_AT] == GEN ** ST_PHEAD
-    w = as_at(src, p)
+    w = sc_at(src, p)
     lp = sc_count(w, 0, SC_PART)
     q = p * GEN ** 4
     sc_cls(w, 4, 0, 55)
     g = as_take(src, q * GEN ** 4, GEN ** 2)
     dv = as_take(src, q * GEN ** 36, GEN ** 2)
-    w2 = as_at(src, q * GEN ** 68)
+    w2 = sc_at(src, q * GEN ** 68)
     pb = HeapBuf(8)
     fb = HeapBuf(8)
     for i in unroll(0, 8):
@@ -423,7 +425,7 @@ def sc_phead(src, kb, s, t):
         pos = pos + w2[16 + i] * GEN ** (8 * (7 - i))
     pr = as_take(src, q * GEN ** 80, GEN ** 2)
     e = as_take(src, q * GEN ** 112, GEN ** 2)
-    w3 = as_at(src, q * GEN ** 144)
+    w3 = sc_at(src, q * GEN ** 144)
     n = sc_count(w3, 0, SC_MAXN)
     v0 = as_take(src, q * GEN ** 148, GEN ** 2)
     r0 = as_take(src, q * GEN ** 180, GEN ** 2)
@@ -471,7 +473,7 @@ def sc_ptail(src, kb, s, t):
     re = as_take(src, p, GEN ** 2)
     vo = as_take(src, p * GEN ** 32, GEN ** 2)
     st = as_take(src, p * GEN ** 64, GEN ** 2)
-    w = as_at(src, p * GEN ** 96)
+    w = sc_at(src, p * GEN ** 96)
     sc_key_head(w, 0)
     ky = as_take(src, p * GEN ** 102, GEN ** 4)
     for i in unroll(0, 4):
@@ -553,8 +555,9 @@ def sc_digest(kb, s):
             b[GEN ** (3 + i)] = s[GEN ** i]
     for k in unroll(0, 5):
         sk = s[GEN ** (SC_ID + 2 * k)]
-        for i in unroll(0, SS_SW):
-            b[GEN ** (3 + SC_STW + k * SS_SW + i)] = sk[GEN ** i]
+        bk = b * GEN ** (3 + SC_STW + k * SS_SW)
+        for xi in mul_range(1, GEN ** SS_SW):
+            bk[xi] = sk[xi]
     b[GEN ** (SC_DW + 1)] = 0
     d0, d1 = ss_hash(kb, b, GEN ** (16 * SC_DW))
     return d0, d1
