@@ -19,11 +19,14 @@ use vault_step::econ;
 use vault_step::reference::D32;
 use vault_step::spx::PK_BYTES;
 use vault_step::successor_seg_program::{
-    BUDGET, Plan, Signer, Streams, hashed, planned_cuts, program_with, segment_hints, statement,
+    BUDGET, Image, Plan, Signer, Streams, arm, hashed, planned_cuts, program_with, segment_hints, statement,
 };
 use vault_step::successor_stream::{self as stream, SLOTS};
 
 const SOFI: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_range.bin");
+/// One owner's two tokens, their policies naming one signer key, funding one market vault
+/// (`reserve_vectors/tests/sofi_range_vectors.rs`, `sofi_shared_signer_with_cores_verdicts`).
+const SHARED: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_shared_signer.bin");
 
 const MAIN: &str = r#"
 def main():
@@ -182,5 +185,74 @@ fn an_escrow_whose_fee_or_release_slot_differs_is_refused_by_the_read() {
         let why = run_plan(&e, &plan, &signer).expect_err("the program reads an escrow whose slots differ");
         assert!(why.contains("ss_eq"), "{slot}: refused elsewhere than at the slots' equality: {why}");
         eprintln!("SOFI-SUCC a4, {slot} slot changed: refused by the read: {}", &why[..why.len().min(160)]);
+    }
+}
+
+/// The cuts after every step of the program's, and inside every run of at least two bytes (its middle), by the
+/// planner's own stepping (`Image::step`).
+fn every_cut(e: &[u8]) -> (Vec<u64>, Vec<u64>) {
+    let mut s = Image::start();
+    let (mut steps, mut inside) = (Vec::new(), Vec::new());
+    loop {
+        let from = s.p;
+        let Some(step) = s.step(e, None) else {
+            return (steps, inside);
+        };
+        if arm::is_piece(step.arm) && s.p - from >= 2 {
+            inside.push((from + s.p) / 2);
+        }
+        if steps.last() != Some(&s.p) {
+            steps.push(s.p);
+        }
+    }
+}
+
+/// A market vault creation carrying two funding policies that name the same signer key (one owner's two tokens):
+/// Core accepts it (`s4`), since it parses each carried policy on its own (`write_set.rs` `funded_tokens_permitted`;
+/// `token_policy.rs` `creator_and_signers`, a key distinct within its own signer set). The program states the
+/// reference's fact, as the planner cuts it, cut after every step and cut inside every run (so states inside the
+/// second policy, between its keys, are carried from segment to segment). A creation whose second policy names one key
+/// twice (`r_shared_dup`, Core: "names a signer twice") is refused by the reference and, on the planner's hints (the
+/// planner reads past the key), by the program at the key's end (`ss_key`), at every segmentation.
+#[test]
+fn one_owners_two_funding_policies_are_read_and_a_key_twice_in_one_is_refused() {
+    let f = econ::vector_fields(SHARED).expect("the shared-signer vector");
+    let all = rows(&f);
+    let names: Vec<&str> = all.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["r_shared_dup", "s4"]);
+    for r in &all {
+        let (steps, inside) = every_cut(r.evidence);
+        let plans = [
+            ("planned", Plan::new(r.evidence, &planned_cuts(r.evidence, &BUDGET))),
+            ("cut after every step", Plan::new(r.evidence, &steps)),
+            ("cut inside every run", Plan::new(r.evidence, &inside)),
+        ];
+        if r.name == "s4" {
+            assert_eq!(r.verdict, "accepted");
+            let summary = stream::read(r.evidence).unwrap_or_else(|e| panic!("s4: the reference refuses: {}", e.0));
+            let stream::Operation::Sofi { .. } = summary.operation else { panic!("s4 is a SoFi step") };
+            let signed = stream::signed(&summary, &r.genesis, &r.device);
+            let signer = Signer { key: &r.key, signed: &signed, credit: false };
+            let fact = stream::sofi_successor_fact(r.evidence, &r.genesis, &r.device, &r.key).expect("s4: the reference's fact");
+            for (what, plan) in &plans {
+                let n = plan.segments.len();
+                assert_eq!(plan.digests(r.evidence, n - 1, &signer).1, fact, "s4 {what}: the fact the plan states");
+                let cycles = run_plan(r.evidence, plan, &signer).unwrap_or_else(|e| panic!("s4 {what}: {e}"));
+                eprintln!("SOFI-SUCC s4 {what}: {} segments, {} cycles", n, cycles.iter().sum::<usize>());
+            }
+        } else {
+            assert!(r.verdict.starts_with("refused: ") && r.verdict.contains("names a signer twice"), "{}: {}", r.name, r.verdict);
+            let why = stream::read(r.evidence).expect_err("the reference reads a policy naming a key twice");
+            eprintln!("SOFI-SUCC {}: the reference refuses: {}", r.name, why.0);
+            for (what, plan) in &plans {
+                // The digest the device signed, of what the planner reads (past the key named twice).
+                let end = &plan.segments[plan.segments.len() - 1].to;
+                let signed = econ::substrate_sign_digest(&r.genesis, &r.device, &end.c_dsm_plus, &end.operation_digest);
+                let signer = Signer { key: &r.key, signed: &signed, credit: false };
+                let why = run_plan(r.evidence, plan, &signer).expect_err("the program reads a policy naming a key twice");
+                assert!(why.contains("ss_key"), "{} {what}: refused elsewhere than at the key's end: {why}", r.name);
+                eprintln!("SOFI-SUCC {} {what}: refused: {}", r.name, &why[..why.len().min(160)]);
+            }
+        }
     }
 }

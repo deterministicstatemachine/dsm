@@ -72,6 +72,12 @@
 //! Core verifies these signatures when a device advances its own chain (`device_state.rs`,
 //! `sofi::signature::verify_operation`); these rows record what Core's check of a peer gives.
 //!
+//! ### One owner's two tokens in one vault (`vectors/sofi_shared_signer.bin`, the same layout)
+//!
+//! - `s1`: register S (seed 0xA4) claims the faucet. `s2`, `s3`: S creates two tokens whose policies name S's own key
+//!   as their one signer. `s4`: a market vault of the two, both policies carried (Core parses each on its own).
+//! - `r_shared_dup`: the same creation with a third token, whose policy names S's key twice, in the second's place.
+//!
 //! With `DSM_WRITE_RESERVE_VECTORS` set a run writes the vector; without it a run compares with the kept file.
 
 use std::cell::RefCell;
@@ -1825,9 +1831,9 @@ fn core_gives_its_verdicts_on_sofi_steps() -> Result<(), String> {
 /// operation's bytes, `Operation::to_bytes`) and `genesis_preimage`; the vector names the tokens' policies
 /// (`token_policy{k}`, Core's order) once.
 ///
-/// ERA sits between the two tokens so each vault carries one funding policy: a market creation carrying two policies
-/// with the same signer key (one owner creating both tokens) is Core-valid, but the successor read keeps the signer
-/// keys' fingerprints across both policies and refuses the second (`guests/succ_seg.py` `ss_key`), so it has no proof.
+/// ERA sits between the two tokens so each vault carries one funding policy (when this vector was made, the successor
+/// read kept the signer keys' fingerprints across both policies and refused a second policy naming the same key; it
+/// now begins each policy's parse afresh, and `sofi_shared_signer.bin` has a creation carrying both).
 #[test]
 fn sofi_route_owner_with_cores_verdicts() -> Result<(), String> {
     const SUPPLY: u64 = 1_000_000;
@@ -1886,4 +1892,89 @@ fn sofi_route_owner_with_cores_verdicts() -> Result<(), String> {
     out.extend(book.out);
     println!("sofi_route_owner.bin: {} bytes, {} rows", out.len(), book.names.len());
     kept_vector("sofi_route_owner.bin", &out)
+}
+
+/// One owner's two tokens funding one market vault (`vectors/sofi_shared_signer.bin`, `sofi_range.bin`'s layout):
+/// register S (seed 0xA4) claims the faucet (`s1`), creates two tokens whose policies name the same signer key, S's own
+/// (burn | transferable, supply 1,000,000 each, tickers `SHA` and `SHB`: `s2`, `s3`), and a market vault of the pair in
+/// Core's order, funded 2,000 and 3,000 with both policies carried (`s4`, with `head` and `genesis_preimage`). Core
+/// accepts each step: it parses each carried policy on its own (`write_set.rs` `funded_tokens_permitted`,
+/// `parse_token_policy` per policy), so a signer key is distinct within its own policy's signer set
+/// (`token_policy.rs` `creator_and_signers`) and two policies may name one key.
+///
+/// Refused, from S's state kept at 3: `r_shared_dup`, a market vault of `SHA` and a third token whose policy names S's
+/// key twice, both policies carried (S holds a balance of it by hand: no creation of it can be accepted). Core
+/// refuses the second policy ("names a signer twice"). The vector names the tokens' policies (`token_policy{k}`, in
+/// creation order) once.
+#[test]
+fn sofi_shared_signer_with_cores_verdicts() -> Result<(), String> {
+    const SUPPLY: u64 = 1_000_000;
+    let mut book = Book::default();
+    let mut s = Trader::new(ident(0xA4)?);
+    let fee = fee_policy_addr(30)?;
+    let release = release_policy_addr()?;
+    book.faucet("s1", &mut s)?;
+    let flags = POLICY_FLAG_BURN | POLICY_FLAG_TRANSFERABLE;
+    let key = s.id.pk.clone();
+    let policy_of = |id: &Ident, ticker: &str, signers: Vec<Vec<u8>>| {
+        Spec { signers, ..Spec::plain(id, flags, ticker, u128::from(SUPPLY)) }.policy()
+    };
+    let mut tokens = Vec::new();
+    for (i, ticker) in ["SHA", "SHB"].iter().enumerate() {
+        let policy = policy_of(&s.id, ticker, vec![key.clone()])?;
+        let (token, _) = book.creates(&format!("s{}", i + 2), &mut s, &policy, ticker, SUPPLY)?;
+        tokens.push(token);
+    }
+    let p = s.position + 1;
+    let vault = |s: &Trader, x: &Token, y: &Token| -> Result<(Genesis, Operation, Vec<u8>), String> {
+        let ((ta, amount_a), (tb, amount_b)) = ordered((x.commit, 2_000), (y.commit, 3_000));
+        let carried = if ta == x.commit { vec![x.policy.clone(), y.policy.clone()] } else { vec![y.policy.clone(), x.policy.clone()] };
+        let market = market_policy(ta, tb)?;
+        let market_addr = policy_object_address(class::MARKET_POLICY, &market).ok_or("no market address")?;
+        let g = Genesis::of(&s.id, p, [market_addr, fee, release], (amount_a, amount_b))?;
+        let unsigned = vault_create(&g.preimage, &g.creation(), &market, (ta, tb), carried)?;
+        Ok((g, unsigned, market))
+    };
+
+    // r_shared_dup first, from S's state kept at 3 (refused rows restore it).
+    let saved = s.save();
+    let dup = Token::of(policy_of(&s.id, "SHD", vec![key.clone(), key.clone()])?);
+    s.balances.insert(dup.commit, 3_000);
+    let (g, unsigned, _) = vault(&s, &tokens[0], &dup)?;
+    let op = s.id.signs(&unsigned)?;
+    let creation = g.creation();
+    let state = EconomicLeafState::VaultCreation(creation.clone());
+    let record = Leaf { key: state.leaf_key(&s.id.genesis, &s.id.devid), pre: None, post: Some(state) };
+    let funded = ordered((tokens[0].commit, 2_000), (dup.commit, 3_000));
+    let leaves = vec![s.debit_leaf(funded.0 .0, funded.0 .1)?, s.debit_leaf(funded.1 .0, funded.1 .1)?, record];
+    let step = s.admit(&mut book.world, &op.to_bytes(), Plan::Hand(leaves), &Substrate::plain())?;
+    book.refused("r_shared_dup", "vault", &mut s, saved, &step, "names a signer twice")?;
+
+    let (g, unsigned, _) = vault(&s, &tokens[0], &tokens[1])?;
+    let op = s.id.signs(&unsigned)?;
+    let step = s.admit_op(&mut book.world, &op, CreditSourceFacts::None, &Substrate::plain())?;
+    let preimage = g.preimage.encode().map_err(why("the genesis preimage"))?;
+    book.accepted(
+        "s4",
+        "vault",
+        &s.id,
+        &step,
+        &[("vault_id", &g.vault_id), ("genesis_root", &g.root), ("head", &unsigned.to_bytes()), ("genesis_preimage", &preimage)],
+    )?;
+    for line in &book.summary {
+        println!("{line}");
+    }
+    if !book.mismatches.is_empty() {
+        return Err(book.mismatches.join("\n"));
+    }
+    let mut out = Vec::new();
+    put(&mut out, "network", NETWORK)?;
+    put(&mut out, "storage_set_id", &canonical_set_id()?)?;
+    put(&mut out, "rows", book.names.join(",").as_bytes())?;
+    for (k, t) in tokens.iter().enumerate() {
+        put(&mut out, &format!("token_policy{k}"), &t.policy)?;
+    }
+    out.extend(book.out);
+    println!("sofi_shared_signer.bin: {} bytes, {} rows", out.len(), book.names.len());
+    kept_vector("sofi_shared_signer.bin", &out)
 }

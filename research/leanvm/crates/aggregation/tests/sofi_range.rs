@@ -16,6 +16,11 @@
 //!   a6 setup with its own market vault, a7 creation of NT; then x_setup_sig and x_vault_sig, each from a7's carry.
 //! - `register_b_…`: b1 faucet, b2 and b3 setups with A's market vault and A's ERA escrow vault.
 //! - Refused rows: no proof of what they owe (`no_refused_sofi_step_has_a_proof`).
+//! - `register_s_…` (`reserve_vectors/vectors/sofi_shared_signer.bin`): s1 faucet, s2 and s3 creations of two tokens
+//!   whose policies name the same signer key, s4 a market vault of the two, both policies carried. Core parses each
+//!   carried policy on its own, so the key is distinct within each policy's signer set; the successor read begins each
+//!   policy's parse afresh (`guests/succ_seg.py` `ss_len`). `r_shared_dup` (the second policy naming the key twice,
+//!   Core: "names a signer twice"): no proof.
 
 include!("common/sofi_register.rs");
 
@@ -26,6 +31,9 @@ const RELEASES: [&str; 2] = ["a1", "b1"];
 fn fields() -> Fields {
     econ::vector_fields(TOKENS).expect("a vector of named fields")
 }
+
+/// One owner's two tokens, their policies naming one signer key, funding one market vault.
+const SHARED: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_shared_signer.bin");
 
 fn carried(rows: &[&str], then: &[&str]) -> Vec<(String, Proven)> {
     carried_in(&fields(), &RELEASES, rows, then)
@@ -39,6 +47,40 @@ fn register_a_is_carried_through_its_vault_creations_and_setup() {
 #[test]
 fn register_b_is_carried_through_its_setups() {
     carried(&["b1", "b2", "b3"], &[]);
+}
+
+/// Register S: its faucet claim, its two tokens' creations (one signer key in both policies) and the market vault of
+/// the two carrying both policies, each proven from the carry before it to a carry owing nothing. The creation that
+/// carries a second policy naming the key twice (`r_shared_dup`, refused by Core) has no proof of its successor, as a
+/// debit's or a credit's, and the step reference refuses it.
+#[test]
+fn register_s_is_carried_through_a_vault_of_one_owners_two_tokens() {
+    let f = econ::vector_fields(SHARED).expect("a vector of named fields");
+    let rows: Vec<&str> = std::str::from_utf8(f["rows"]).expect("row names").split(',').collect();
+    assert_eq!(rows, ["s1", "s2", "s3", "r_shared_dup", "s4"]);
+    for row in ["s1", "s2", "s3", "s4"] {
+        assert_eq!(field(&f, row, "verdict"), b"accepted", "{row}");
+    }
+    let dup = "r_shared_dup";
+    let verdict = std::str::from_utf8(field(&f, dup, "verdict")).expect("words");
+    assert!(verdict.starts_with("refused: ") && verdict.contains("names a signer twice"), "{dup}: {verdict}");
+    let i = inputs(&f, dup);
+    assert!(econ::sofi_step(&i).is_err(), "{dup}: the reference accepts a step Core refused");
+    let key: [u8; PK_BYTES] = econ::claim(i.claim).expect("Core's claim").0.key;
+    assert!(stream::read(i.successor).is_err(), "{dup}: the reference reads its successor");
+    // The digest the device signed, of what the planner reads (it reads past the key named twice), so the refusal is
+    // the read's, not the signature's.
+    let plan = vault_step::successor_seg_program::Plan::new(i.successor, &[]);
+    let end = &plan.segments[plan.segments.len() - 1].to;
+    let signed = econ::substrate_sign_digest(&i.genesis, &i.device, &end.c_dsm_plus, &end.operation_digest);
+    StableProver::init();
+    for of in [Of::Debit, Of::Credit] {
+        assert!(succ::prove::<StableProver>(i.successor, key, signed, of).is_err(), "{dup}: a proof of its successor");
+    }
+    eprintln!("TOKEN {dup}: refused by Core ({verdict}), its successor: no proof");
+    let carries = carried_in(&f, &["s1"], &["s1", "s2", "s3", "s4"], &[]);
+    let k = carries.last().expect("s4's carry").1 .0.economic.expect("the carry");
+    assert_eq!((k.kind, k.position, k.root, k.owed), (EconomicKind::Carry, 4, d32(field(&f, "s4", "root")), [0; 32]));
 }
 
 /// Every SoFi step Core refused: no proof of what it owes. Its step program refuses it (no step proof, so nothing is

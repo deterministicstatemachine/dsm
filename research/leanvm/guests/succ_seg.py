@@ -1209,12 +1209,21 @@ def ss_len(src, kb, s, t, k: Const):
     n = w[0] * ss_p256(w[1] * y)
     ss_le(p2 * n, ope)
     if const(k == 0):
-        # The policy's digest begins; the operation digest goes on taking the bytes.
+        # The policy's digest begins; the operation digest goes on taking the bytes. Its parse begins afresh
+        # (successor_stream.rs, Parse::default): each policy is parsed on its own (parse_token_policy, its signer
+        # keys distinct within its own signer set, creator_and_signers), so the keys' fingerprints are this policy's
+        # alone. A market vault creation's second funding policy may name a key its first names (one owner's two
+        # tokens); a key twice within one policy is still refused at the key's end (ss_key).
         assert n != 1
         ss_ctl(t, p2, GEN ** SA_PHEAD, last, ope, 1, 1)
         ss_strs(t, s[GEN ** SQ_TIPF], s[GEN ** SQ_ODF], p2, s[GEN ** SQ_TIP], s[GEN ** SQ_OD], kb * GEN ** SK_POL0)
         t[GEN ** SQ_PEND] = p2 * n
-        ss_keep(s, t, SQ_PEND, SQ_PEND + 1, 0, 0)
+        for i in unroll(SQ_FLG, SQ_ACC):
+            t[GEN ** i] = 1
+        t[GEN ** SQ_ACC] = 0
+        for i in unroll(0, 16):
+            t[GEN ** (SQ_FP + i)] = 0
+        ss_keep(s, t, SQ_PEND, SS_STW, 0, 0)
     if const(k == 1):
         if n == 1:
             ss_ctl(t, p2, GEN ** SA_OPEND, last, ope, 1, 1)
@@ -1526,9 +1535,10 @@ def ss_keysum(o, jn, em, a0, r, r2):
 def ss_key(src, kb, s, t):
     # A piece of a signer key: at most 65,536 bytes, one at least and no more than are left, into the key's Horner
     # sum at r, the policy commit's first cell. When the piece ends the key, its fingerprint (successor_stream.rs,
-    # fingerprint: the sum, plus g^len r^65536) differs from every fingerprint kept (parse_token_policy refuses a
-    # signer set with a key twice; a key's bytes, and so its fingerprint, differ from another key's but with
-    # probability 2^-112 at the commit, which the policy's bytes fix), and is kept first.
+    # fingerprint: the sum, plus g^len r^65536) differs from every fingerprint kept of this policy's keys (ss_len
+    # begins each policy with none kept; parse_token_policy refuses a signer set with a key twice; a key's bytes,
+    # and so its fingerprint, differ from another key's but with probability 2^-112 at the commit, which the
+    # policy's bytes fix), and is kept first.
     p = s[1]
     run = s[GEN ** SQ_RUN]
     rk = s[GEN ** SQ_RK]

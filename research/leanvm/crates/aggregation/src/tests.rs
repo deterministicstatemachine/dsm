@@ -234,6 +234,15 @@ const FIRST_PROGRAM_IV: &str = "7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa
 /// Re-pinned for the third program's seed after the legs' creations chain (mark 32 split into marks 32 and 33); this
 /// program's source unchanged, 469,554 instructions. Was
 /// 5aa8f8555e23fb36acc135f3acfc08adc53d043965b46489bbda9b87c81bc346.
+///
+/// Re-pinned for each carried policy's parse beginning afresh in the successor read (`guests/succ_seg.py` `ss_len`,
+/// the policy's length: the parse's cells as `successor_stream::Parse::default`, no signer key's fingerprint kept).
+/// Core parses each carried policy on its own (`write_set.rs` `funded_tokens_permitted`, `parse_token_policy` per
+/// policy; `token_policy.rs` `creator_and_signers`, a key distinct within its own signer set), so a market vault
+/// creation whose two funding policies name one key (one owner's two tokens) is Core-valid and had no proof: the
+/// fingerprints were kept across both policies and `ss_key` refused the second. A key twice within one policy is
+/// still refused at the key's end. 469,532 instructions. The third program is unchanged (it has no successor
+/// read). Was cf466f626268ae2c4453cd11b7a82787842a83592e8191efa7a8ba0a402680a4.
 #[test]
 fn the_economic_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V2), SECOND_PROGRAM_IV);
@@ -362,7 +371,7 @@ fn the_sofi_program_is_pinned() {
 
 const THIRD_PROGRAM_IV: &str = "fddf6183e136d7afe6eb1a4ba8d8a2333f80b7cb65eb406ed858550f83e0aee9";
 
-const SECOND_PROGRAM_IV: &str = "cf466f626268ae2c4453cd11b7a82787842a83592e8191efa7a8ba0a402680a4";
+const SECOND_PROGRAM_IV: &str = "0109cb2d9e39606efae2875b0b4b415de0ea8731dd380c2e364cc3090ccf1a33";
 
 /// Beta's vault program as the vault engine (`leanvm-b3`, main) computes its IV, measured on main's build.
 const BETA_VAULT_ENGINE_FIRST_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";
