@@ -294,12 +294,18 @@ fn the_economic_program_is_pinned() {
 /// over the items the exercise now streams in EX_RL (its digest F_ex's 43rd cell, in SF_P and SF_AT after `ex_vn`),
 /// with the market policy, escrow terms and pre-balance facts, F_bal stated. 322,283 instructions at 2^19. Was
 /// 0deb4f02ed68c96ea24289ccb88d8a7a4be48a96561b49bcd68ac54f74528b59.
+///
+/// Re-pinned for the exercise's operation (pieces 4 and 5) and P's parent reference: FP_op over P(E)'s elements of
+/// piece 4's `Op::elements`, tags 3 to 9 (B's head, hops, a swap's core references, T°'s head and entries, the cores,
+/// the named pre-balances); each DLV core's product (its hop, its own and its entries' elements, piece 5's) an item of
+/// a value stream; whether P's parent reference is in the closure (non-membership by the closure's strict order). F_ex
+/// 47 cells. 324,763 instructions at 2^19. Was dd7b65524183e3aad7f459bc1e01c5577c40e7dd4752132ae80e17a9bc073b4d.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "dd7b65524183e3aad7f459bc1e01c5577c40e7dd4752132ae80e17a9bc073b4d";
+const THIRD_PROGRAM_IV: &str = "088a9162ba457dd02232e91dbdd2109b6273f0720e4eb995d4e5d2495dcedfd9";
 
 const SECOND_PROGRAM_IV: &str = "4b78e77f03b8a77b07a11acc6696c357222e273dbc731cb3ea12911d6818e3c7";
 

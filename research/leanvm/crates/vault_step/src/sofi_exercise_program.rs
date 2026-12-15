@@ -289,6 +289,16 @@ pub struct Resolved {
     /// movement source, then each mutation and read entry of T° in its order. The trader balances' program (piece 7,
     /// mark 29) takes the same list and states the same digest.
     pub balances: D32,
+    /// The operation's fingerprint over P(E)'s elements (piece 4's `Op::elements`, tags 3 to 9: [`OpView::elements`]),
+    /// z and al F's identity's cells: what piece 4's FP_op is, times F_claim's product over tags 1 and 2.
+    pub fp_op: F128,
+    /// The plain BLAKE3 of the cores' products' items ([`OpView::core_products`]): per DLV core j, g^j and the product
+    /// piece 5's F_ws of core j states as its FP_op (its hop's, its own and its entries' elements).
+    pub core_products: D32,
+    /// Whether P's parent reference is in the closure (Core's `ParentReferenceNotInClosure` when it is not).
+    pub parent_in_closure: bool,
+    /// For the tests: P(E)'s operation those two are over (none in the image's).
+    pub operation: Option<OpView>,
     /// For the reader and the tests: those folds ([`DlvFold::verdict`]).
     pub folds: Vec<DlvFold>,
     /// For the carry and the tests: those claims (cell-entry id, G, DevID, position, fulfillment id).
@@ -298,7 +308,7 @@ pub struct Resolved {
 }
 
 impl Resolved {
-    /// The fact's 43 cells, as `ex_segment` writes them after its zero cell.
+    /// The fact's 47 cells, as `ex_segment` writes them after its zero cell.
     pub fn fact_cells(&self) -> Vec<F128> {
         let [k0, k1] = cells(&h(TAG_FACT, &[]));
         let mut c = vec![k0, k1];
@@ -329,7 +339,10 @@ impl Resolved {
         c.push(self.setups_fingerprint);
         c.extend(cells(&self.dlv_folds));
         c.extend(cells(&self.balances));
-        debug_assert_eq!(c.len(), 43);
+        c.push(self.fp_op);
+        c.extend(cells(&self.core_products));
+        c.push(F128::new(u64::from(self.parent_in_closure), 0));
+        debug_assert_eq!(c.len(), 47);
         c
     }
 
@@ -617,6 +630,368 @@ pub fn balance_items(x: &[u8], t0: usize) -> Vec<F128> {
     out
 }
 
+// ── the operation's fingerprint (piece 4's Op::elements, tags 3 to 9) and the cores' products (piece 5) ───────────
+//
+// The structures and the element code below are piece 4's (`sofi_val_program`, feat/sofi-val2: `Leg`, `Hop`, `Body`,
+// `Entry`, `Core`, `Op::elements` from tag 3 on) and piece 5's (`sofi_ws_program::WsIn::op_elements`), taken over
+// unchanged but for the names, so the elements this reader states are theirs cell for cell. Tags 1 and 2 (P's head and
+// legs) are F_claim's.
+
+/// A leg as piece 4 reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpLeg {
+    pub vault: D32,
+    pub parent: D32,
+    pub setup: D32,
+}
+
+/// A swap's hop as piece 4 reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpHop {
+    pub leg: OpLeg,
+    pub token_in: D32,
+    pub amount_in: u64,
+    pub token_out: D32,
+    pub amount_out: u64,
+}
+
+/// B as piece 4 reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpBody {
+    Swap { token_in: D32, amount_in: u64, token_out: D32, exact_out: u64, hops: Vec<OpHop>, trader_ref: D32, core_refs: Vec<D32> },
+    Close { leg: OpLeg, activated: bool, reserve_a: u64, reserve_b: u64, trader_ref: D32, core_ref: D32 },
+    Release { leg: OpLeg, cell: D32, outcome: Vec<u8>, amount: u64, trader_ref: D32, core_ref: D32 },
+}
+
+/// A core entry as piece 4 reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpEntry {
+    Mutation { key: D32, pre: D32, post: D32 },
+    Read { key: D32, value: D32 },
+    Relationship { genesis: D32, device: D32, vault: D32, base: D32 },
+}
+
+/// A DLV core as piece 4 reads it, with its entries (piece 5's).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpCore {
+    pub vault: D32,
+    pub pre_root: D32,
+    pub genesis: D32,
+    pub device: D32,
+    pub base: D32,
+    /// `dlv_core_digest` of its encoding (c_V).
+    pub digest: D32,
+    pub entries: Vec<OpEntry>,
+}
+
+/// P(E)'s part of piece 4's `Op`, as this reader reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpView {
+    pub body: OpBody,
+    pub t_genesis: D32,
+    pub t_device: D32,
+    pub t_position: u64,
+    pub t_pre_root: D32,
+    pub entries: Vec<OpEntry>,
+    pub t_digest: D32,
+    /// `realize_root(T°, E)`: this reader checks T°'s fold, so it always has one.
+    pub fold: Option<D32>,
+    pub cores: Vec<OpCore>,
+    /// The `TraderPreBalance` addresses the closure names, in reference order.
+    pub named: Vec<D32>,
+}
+
+fn op_int(v: u64) -> F128 {
+    F128::new(v, 0)
+}
+
+fn op_d2(out: &mut Vec<F128>, d: &D32) {
+    out.extend(cells(d));
+}
+
+/// The product of (z + element) over `elements` (piece 4's `fingerprint`).
+pub fn fingerprint(z: F128, elements: &[F128]) -> F128 {
+    elements.iter().fold(F128::new(1, 0), |acc, &e| acc * (z + e))
+}
+
+/// The outcome's first 64 bytes as four cells, zero-padded, and g^(its length) (piece 4's `outcome_cells`).
+fn outcome_cells(o: &[u8]) -> Vec<F128> {
+    let mut b = [0u8; 64];
+    let n = o.len().min(64);
+    b[..n].copy_from_slice(&o[..n]);
+    let mut out: Vec<F128> = b.chunks(16).map(crate::program::cell).collect();
+    out.push(gp(o.len() as u64));
+    out
+}
+
+/// An entry's kind and four values (piece 4's tag 7, piece 5's `entry_cells`).
+fn entry_cells(e: &OpEntry) -> (u64, [D32; 4]) {
+    match e {
+        OpEntry::Mutation { key, pre, post } => (0, [*key, *pre, *post, [0; 32]]),
+        OpEntry::Read { key, value } => (1, [*key, *value, [0; 32], [0; 32]]),
+        OpEntry::Relationship { genesis, device, vault, base } => (2, [*genesis, *device, *vault, *base]),
+    }
+}
+
+fn hop_element(al: F128, i: usize, hp: &OpHop) -> F128 {
+    let mut c = vec![op_int(4), gp(i as u64)];
+    for d in [&hp.leg.vault, &hp.leg.parent, &hp.leg.setup, &hp.token_in] {
+        op_d2(&mut c, d);
+    }
+    c.push(op_int(hp.amount_in));
+    op_d2(&mut c, &hp.token_out);
+    c.push(op_int(hp.amount_out));
+    horner(al, &c)
+}
+
+/// The hop at `at` of the exercise `e` (176 bytes: vault, parent, setup, token in, amount in, token out, amount out).
+fn hop_at(e: &[u8], at: u64) -> OpHop {
+    let u = |k: u64| u64::from_be_bytes(span(e, at + k, 8).try_into().expect("8"));
+    OpHop {
+        leg: OpLeg { vault: d32_at(e, at), parent: d32_at(e, at + 32), setup: d32_at(e, at + 64) },
+        token_in: d32_at(e, at + 96),
+        amount_in: u(128),
+        token_out: d32_at(e, at + 136),
+        amount_out: u(168),
+    }
+}
+
+fn core_element(al: F128, j: usize, co: &OpCore) -> F128 {
+    let mut c = vec![op_int(8), gp(j as u64)];
+    for d in [&co.vault, &co.pre_root, &co.genesis, &co.device, &co.base, &co.digest] {
+        op_d2(&mut c, d);
+    }
+    horner(al, &c)
+}
+
+impl OpView {
+    /// Piece 4's `Op::elements` from tag 3 on: B's head (by branch), each hop, each of a swap's core references, T°'s
+    /// head, each entry, each core, each named pre-balance.
+    pub fn elements(&self, al: F128) -> Vec<F128> {
+        let mut out = vec![];
+        let mut e = |c: Vec<F128>| out.push(horner(al, &c));
+        let mut c = vec![op_int(3)];
+        match &self.body {
+            OpBody::Swap { token_in, amount_in, token_out, exact_out, hops, trader_ref, core_refs } => {
+                c.push(gp(0));
+                op_d2(&mut c, token_in);
+                c.push(op_int(*amount_in));
+                op_d2(&mut c, token_out);
+                c.push(op_int(*exact_out));
+                c.push(gp(hops.len() as u64));
+                op_d2(&mut c, trader_ref);
+                c.push(gp(core_refs.len() as u64));
+                e(c);
+                for (i, hp) in hops.iter().enumerate() {
+                    let mut c = vec![op_int(4), gp(i as u64)];
+                    for d in [&hp.leg.vault, &hp.leg.parent, &hp.leg.setup, &hp.token_in] {
+                        op_d2(&mut c, d);
+                    }
+                    c.push(op_int(hp.amount_in));
+                    op_d2(&mut c, &hp.token_out);
+                    c.push(op_int(hp.amount_out));
+                    e(c);
+                }
+                for (i, r) in core_refs.iter().enumerate() {
+                    let mut c = vec![op_int(5), gp(i as u64)];
+                    op_d2(&mut c, r);
+                    e(c);
+                }
+            }
+            OpBody::Close { leg, activated, reserve_a, reserve_b, trader_ref, core_ref } => {
+                c.push(gp(1));
+                for d in [&leg.vault, &leg.parent, &leg.setup] {
+                    op_d2(&mut c, d);
+                }
+                c.push(op_int(u64::from(*activated)));
+                c.push(op_int(*reserve_a));
+                c.push(op_int(*reserve_b));
+                op_d2(&mut c, trader_ref);
+                op_d2(&mut c, core_ref);
+                e(c);
+            }
+            OpBody::Release { leg, cell, outcome, amount, trader_ref, core_ref } => {
+                c.push(gp(2));
+                for d in [&leg.vault, &leg.parent, &leg.setup, cell] {
+                    op_d2(&mut c, d);
+                }
+                c.extend(outcome_cells(outcome));
+                c.push(op_int(*amount));
+                op_d2(&mut c, trader_ref);
+                op_d2(&mut c, core_ref);
+                e(c);
+            }
+        }
+        let mut c = vec![op_int(6)];
+        op_d2(&mut c, &self.t_genesis);
+        op_d2(&mut c, &self.t_device);
+        c.push(op_int(self.t_position));
+        op_d2(&mut c, &self.t_pre_root);
+        op_d2(&mut c, &self.t_digest);
+        c.push(op_int(u64::from(self.fold.is_some())));
+        op_d2(&mut c, &self.fold.unwrap_or([0; 32]));
+        c.push(gp(self.entries.len() as u64));
+        c.push(gp(self.cores.len() as u64));
+        c.push(gp(self.named.len() as u64));
+        e(c);
+        for (k, en) in self.entries.iter().enumerate() {
+            let (kind, vals) = entry_cells(en);
+            let mut c = vec![op_int(7), gp(k as u64), gp(kind)];
+            for d in &vals {
+                op_d2(&mut c, d);
+            }
+            e(c);
+        }
+        for (j, co) in self.cores.iter().enumerate() {
+            let mut c = vec![op_int(8), gp(j as u64)];
+            for d in [&co.vault, &co.pre_root, &co.genesis, &co.device, &co.base, &co.digest] {
+                op_d2(&mut c, d);
+            }
+            e(c);
+        }
+        for (j, a) in self.named.iter().enumerate() {
+            let mut c = vec![op_int(9), gp(j as u64)];
+            op_d2(&mut c, a);
+            e(c);
+        }
+        out
+    }
+
+    /// Piece 5's `op_elements` for core j: the swap's hop of the core (tag 4; a one-hop swap's one hop, as Core's
+    /// `canonical_legs` takes it; none for a close or a release), the core (tag 8), each of its entries (tag 10: g^j,
+    /// g^k, g^kind, four values).
+    pub fn core_elements(&self, al: F128, j: usize) -> Vec<F128> {
+        let mut out = vec![];
+        let co = &self.cores[j];
+        if let OpBody::Swap { hops, .. } = &self.body {
+            let at = if hops.len() == 1 { Some(0) } else { hops.iter().position(|h| h.leg.vault == co.vault) };
+            if let Some(i) = at {
+                out.push(hop_element(al, i, &hops[i]));
+            }
+        }
+        out.push(core_element(al, j, co));
+        let gj = gp(j as u64);
+        for (k, e) in co.entries.iter().enumerate() {
+            let (kind, vals) = entry_cells(e);
+            let mut c = vec![op_int(10), gj, gp(k as u64), gp(kind)];
+            for d in &vals {
+                op_d2(&mut c, d);
+            }
+            out.push(horner(al, &c));
+        }
+        out
+    }
+
+    /// The cores' products' items: per core j, [g^j, the product of (z + element) over its elements].
+    pub fn core_products(&self, z: F128, al: F128) -> Vec<F128> {
+        (0..self.cores.len()).flat_map(|j| [gp(j as u64), fingerprint(z, &self.core_elements(al, j))]).collect()
+    }
+}
+
+fn op_entries(x: &[u8], mut at: usize, n: usize) -> Vec<OpEntry> {
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let d = |k: usize| d32_or_zero(x, at + 4 + 32 * k);
+        let (en, pc) = match x.get(at + 1) {
+            Some(0x4E) => (OpEntry::Mutation { key: d(0), pre: d(1), post: d(2) }, at + 100),
+            Some(0x4F) => (OpEntry::Read { key: d(0), value: d(1) }, at + 68),
+            _ => (OpEntry::Relationship { genesis: d(0), device: d(1), vault: d(2), base: d(3) }, at + 132),
+        };
+        out.push(en);
+        at = pc + PATH_BYTES as usize;
+    }
+    out
+}
+
+/// P(E)'s part of piece 4's `Op` (the preimage `x`, which [`preimage`] accepted and gave `pe`; the fold
+/// `realize_root(T°, E)`).
+fn op_view(x: &[u8], pe: &Preimage, realize: D32) -> OpView {
+    let b0 = 4;
+    let lg = |at: usize| OpLeg { vault: d32_or_zero(x, at), parent: d32_or_zero(x, at + 32), setup: d32_or_zero(x, at + 64) };
+    let body = match x[b0 + 1] {
+        0x54 => {
+            let succ = x[b0 + 101] == 0x56;
+            let r = if succ { b0 + 138 } else { b0 + 104 };
+            OpBody::Close {
+                leg: lg(b0 + 4),
+                activated: !succ,
+                reserve_a: u64_be(x, r),
+                reserve_b: u64_be(x, r + 8),
+                trader_ref: d32_or_zero(x, r + 16),
+                core_ref: d32_or_zero(x, r + 48),
+            }
+        }
+        0x65 => {
+            let ol = u32::from_be_bytes(x[b0 + 132..b0 + 136].try_into().expect("4")) as usize;
+            OpBody::Release {
+                leg: lg(b0 + 4),
+                cell: d32_or_zero(x, b0 + 100),
+                outcome: x[b0 + 136..b0 + 136 + ol].to_vec(),
+                amount: u64_be(x, b0 + 136 + ol),
+                trader_ref: d32_or_zero(x, b0 + 144 + ol),
+                core_ref: d32_or_zero(x, b0 + 176 + ol),
+            }
+        }
+        _ => {
+            let nh = u32::from_be_bytes(x[b0 + 84..b0 + 88].try_into().expect("4")) as usize;
+            let hops: Vec<OpHop> = (0..nh)
+                .map(|i| {
+                    let at = b0 + 88 + HOP_BYTES as usize * i;
+                    OpHop {
+                        leg: lg(at),
+                        token_in: d32_or_zero(x, at + 96),
+                        amount_in: u64_be(x, at + 128),
+                        token_out: d32_or_zero(x, at + 136),
+                        amount_out: u64_be(x, at + 168),
+                    }
+                })
+                .collect();
+            let t = b0 + 88 + HOP_BYTES as usize * nh;
+            let nd = u32::from_be_bytes(x[t + 32..t + 36].try_into().expect("4")) as usize;
+            let core_refs = (0..nd).map(|i| d32_or_zero(x, t + 36 + 32 * i)).collect();
+            OpBody::Swap {
+                token_in: d32_or_zero(x, b0 + 4),
+                amount_in: u64_be(x, b0 + 36),
+                token_out: d32_or_zero(x, b0 + 44),
+                exact_out: u64_be(x, b0 + 76),
+                hops,
+                trader_ref: d32_or_zero(x, t),
+                core_refs,
+            }
+        }
+    };
+    let (t0, t1) = pe.trader;
+    let ne = u32::from_be_bytes(x[t0 + 108..t0 + 112].try_into().expect("4")) as usize;
+    let mut cores = Vec::new();
+    let mut at = t1 + 4;
+    for shadow in &pe.shadows {
+        let n = u32::from_be_bytes(x[at + 164..at + 168].try_into().expect("4")) as usize;
+        let len = core_len(x, at, 168).expect("a core the preimage read");
+        cores.push(OpCore {
+            vault: d32_or_zero(x, at + 4),
+            pre_root: d32_or_zero(x, at + 36),
+            genesis: d32_or_zero(x, at + 68),
+            device: d32_or_zero(x, at + 100),
+            base: d32_or_zero(x, at + 132),
+            digest: *shadow,
+            entries: op_entries(x, at + 168, n),
+        });
+        at += len;
+    }
+    OpView {
+        body,
+        t_genesis: d32_or_zero(x, t0 + 4),
+        t_device: d32_or_zero(x, t0 + 36),
+        t_position: u64_be(x, t0 + 68),
+        t_pre_root: d32_or_zero(x, t0 + 76),
+        entries: op_entries(x, t0 + 112, ne),
+        t_digest: h(fold::TAG_TRADER_CORE, &[&x[t0..t1]]),
+        fold: Some(realize),
+        cores,
+        named: pe.refs.iter().filter(|r| r.kind == 0 && r.class == 3).map(|r| r.content[2..34].try_into().expect("32")).collect(),
+    }
+}
+
 /// The plain BLAKE3 of the cells' bytes.
 pub fn cells_digest(c: &[F128]) -> D32 {
     let mut hasher = blake3::Hasher::new();
@@ -871,6 +1246,8 @@ pub fn resolve(exercise: &[u8]) -> Result<Resolved, Refused> {
     }
     let tr = &pre[pe.trader.0..pe.trader.1];
     let folded = fold::resolve(tr, &e)?;
+    let view = op_view(pre, &pe, folded.realize_root);
+    let (z, al) = challenge(exercise);
     // Witnesses.
     let n = c.u32()?;
     if n == 0 || n > claim::MAX_ITEMS {
@@ -947,9 +1324,8 @@ pub fn resolve(exercise: &[u8]) -> Result<Resolved, Refused> {
         }
         _ => return Err("P's parent of no parent class"),
     }
-    if !pe.refs.iter().any(|r| r.encoding == pref) {
-        return Err("P's parent reference is not in the closure");
-    }
+    // In the closure or not, the reader states which (Core's ParentReferenceNotInClosure is validation's verdict).
+    let parent_in_closure = pe.refs.iter().any(|r| r.encoding == pref);
     // Records.
     let k = c.u32()?;
     if k > claim::MAX_ITEMS {
@@ -1043,7 +1419,6 @@ pub fn resolve(exercise: &[u8]) -> Result<Resolved, Refused> {
         parent_reference: *blake3::hash(&pref).as_bytes(),
         conditional_claims: *cq.finalize().as_bytes(),
         setups_fingerprint: {
-            let (z, al) = challenge(exercise);
             closure_objects(exercise).unwrap_or_default().iter().fold(F128::new(1, 0), |fp, obj| match setup_object(obj) {
                 Some(rho) => {
                     fp * pow(z + setup_element(al, &obj[10..10 + SETUP_BODY as usize], &rho), setup_multiplicity(&legs, &rho))
@@ -1059,6 +1434,10 @@ pub fn resolve(exercise: &[u8]) -> Result<Resolved, Refused> {
             *d.finalize().as_bytes()
         },
         balances: pe.balances,
+        fp_op: fingerprint(z, &view.elements(al)),
+        core_products: cells_digest(&view.core_products(z, al)),
+        parent_in_closure,
+        operation: Some(view),
         folds: pe.folds.clone(),
         conditional_list,
         legs,
@@ -1367,7 +1746,8 @@ pub mod arm {
     pub const OBJECT_END: u8 = 25;
     pub const SETUP_TAIL: u8 = 26;
     pub const SETUP_END: u8 = 27;
-    pub const DONE: u8 = 28;
+    pub const CORE_REFS: u8 = 28;
+    pub const DONE: u8 = 29;
 }
 
 /// The lazy streams, in the state's order.
@@ -1497,6 +1877,20 @@ pub struct Image {
     pub refs: Vec<Reference>,
     /// The trader balances' digest once T° ends (`ex_vn`): it is then in the fold's position and arm cells.
     pub bal: Option<D32>,
+    /// The F key's cells while FP_op's work holds them (from P(E)'s first step to a closure setup's tail, where they
+    /// are dead): before T°'s end FP_op, then B's head's partial element (a swap's, to its tail), g^|core references|
+    /// or g^|T° entries|, g^|named pre-balances|, the membership bit; in each DLV core g^|its entries|, its element
+    /// without c_V, its product so far.
+    pub kx: Option<[F128; 4]>,
+    /// Once T° ends (`ex_vn`): FP_op and the membership bit, in the fold's entries-left and has-previous cells; after
+    /// the last core the cores' products' digest, in its previous-key cells.
+    pub fpop: F128,
+    pub mbit: F128,
+    pub products: Option<D32>,
+    /// For the steps: a swap's core references, T°'s entries, the current core's entries.
+    pub ncr: u64,
+    pub t_entries: u64,
+    pub ne: u64,
 }
 
 /// One step of a plan: its arm, and of a skip its count of bytes (0 otherwise).
@@ -1630,6 +2024,13 @@ impl Image {
             hops: None,
             refs: Vec::new(),
             bal: None,
+            kx: None,
+            fpop: F128::new(0, 0),
+            mbit: F128::new(0, 0),
+            products: None,
+            ncr: 0,
+            t_entries: 0,
+            ne: 0,
         }
     }
 
@@ -1647,7 +2048,10 @@ impl Image {
         }
         out.extend([z; 6]);
         out.extend([pos(self.f_end), pos(self.body_end), pos(self.p_end)]);
-        out.extend(byte_cells(&self.key));
+        match self.kx {
+            Some(k) => out.extend(k),
+            None => out.extend(byte_cells(&self.key)),
+        }
         for d in [&self.m_f, &self.fid, &self.pid, &self.e] {
             out.extend(cells(d));
         }
@@ -1690,6 +2094,15 @@ impl Image {
         debug_assert_eq!(out.len(), 94);
         let mut tc = trader_cells(self.trader.as_ref(), self.bal.as_ref());
         tc[4] = z;
+        if self.bal.is_some() {
+            tc[2] = self.fpop;
+            tc[7] = self.mbit;
+            if let Some(d) = &self.products {
+                let [d0, d1] = cells(d);
+                tc[5] = d0;
+                tc[6] = d1;
+            }
+        }
         out.extend(tc);
         out.extend(cells(&self.rho));
         out.push(z);
@@ -1733,6 +2146,10 @@ impl Image {
             setups_fingerprint: self.fps,
             dlv_folds: self.values[DS].finalize(),
             balances: self.bal.unwrap_or([0; 32]),
+            fp_op: self.fpop,
+            core_products: self.products.unwrap_or([0; 32]),
+            parent_in_closure: self.mbit == gp(0),
+            operation: None,
             folds: vec![],
             conditional_list: vec![],
             legs: vec![],
@@ -1787,11 +2204,6 @@ impl Image {
     fn digest_element(&self, d: &D32) -> F128 {
         let [a, b] = cells(d);
         a + self.al * b
-    }
-
-    fn leg_element(&self, leg: &[D32; 3]) -> F128 {
-        let c: Vec<F128> = leg.iter().flat_map(cells).collect();
-        horner(self.al, &c)
     }
 
     /// A DLV core entry's leaves and fold (`ex_dleaf`, `ex_dfold`) at `from` of class `class`, its path's count at
@@ -1970,6 +2382,18 @@ impl Image {
                         self.ops = tagged_with(crate::reference::TAG_RELEASE_OP, &span(e, b0 + 100, 36 + ol)).finalize();
                         self.leg = [d32_at(e, b0 + 4), d32_at(e, b0 + 36), d32_at(e, b0 + 68)];
                         self.nh = Some(1);
+                        // B's head (tag 3): the outcome's bits, one a byte of it among the first 64.
+                        push("ex_ob", (0..64u64).map(|i| F128::new(u64::from(i < ol), 0)).collect());
+                        let mut c = vec![F128::new(3, 0), gp(2)];
+                        for at in [b0 + 4, b0 + 36, b0 + 68, b0 + 100] {
+                            c.extend(cells(&d32_at(e, at)));
+                        }
+                        c.extend(outcome_cells(&span(e, b0 + 136, ol.min(64))));
+                        c.push(F128::new(u64::from_be_bytes(span(e, b0 + 136 + ol, 8).try_into().expect("8")), 0));
+                        c.extend(cells(&d32_at(e, b0 + 144 + ol)));
+                        c.extend(cells(&d32_at(e, b0 + 176 + ol)));
+                        let z0 = F128::new(0, 0);
+                        self.kx = Some([self.z + horner(self.al, &c), z0, z0, z0]);
                         let cl = b0 + 208 + ol;
                         self.take(e, b0, cl);
                         self.p = cl;
@@ -1988,6 +2412,18 @@ impl Image {
                         self.ops = [0; 32];
                         self.leg = [d32_at(e, b0 + 4), d32_at(e, b0 + 36), d32_at(e, b0 + 68)];
                         self.nh = Some(1);
+                        // B's head (tag 3).
+                        let mut c = vec![F128::new(3, 0), gp(1)];
+                        for at in [b0 + 4, b0 + 36, b0 + 68] {
+                            c.extend(cells(&d32_at(e, at)));
+                        }
+                        c.push(F128::new(u64::from(!succ), 0));
+                        c.push(F128::new(u64::from_be_bytes(span(e, q, 8).try_into().expect("8")), 0));
+                        c.push(F128::new(u64::from_be_bytes(span(e, q + 8, 8).try_into().expect("8")), 0));
+                        c.extend(cells(&d32_at(e, q + 16)));
+                        c.extend(cells(&d32_at(e, q + 48)));
+                        let z0 = F128::new(0, 0);
+                        self.kx = Some([self.z + horner(self.al, &c), z0, z0, z0]);
                         let cl = q + 80;
                         self.take(e, b0, cl);
                         self.p = cl;
@@ -2008,12 +2444,22 @@ impl Image {
                         self.run = nh;
                         self.p = b0 + 88;
                         self.at = arm::HOP;
+                        // B's head (tag 3): its first nine cells; the rest at the swap's tail.
+                        let mut c = vec![F128::new(3, 0), gp(0)];
+                        c.extend(cells(&d32_at(e, b0 + 4)));
+                        c.push(F128::new(u64::from_be_bytes(span(e, b0 + 36, 8).try_into().expect("8")), 0));
+                        c.extend(cells(&d32_at(e, b0 + 44)));
+                        c.push(F128::new(u64::from_be_bytes(span(e, b0 + 76, 8).try_into().expect("8")), 0));
+                        c.push(gp(nh));
+                        let z0 = F128::new(0, 0);
+                        self.kx = Some([gp(0), horner(self.al, &c), z0, z0]);
                     }
                 }
             }
             arm::HOP => {
                 let lg = [d32_at(e, from), d32_at(e, from + 32), d32_at(e, from + 64)];
-                let el = self.leg_element(&lg);
+                let i = self.nh.unwrap_or(0) - self.run;
+                let el = hop_element(self.al, i as usize, &hop_at(e, from));
                 self.fingerprint(FPH, el);
                 if Some(self.run) == self.nh {
                     self.leg = lg;
@@ -2029,13 +2475,40 @@ impl Image {
                 let nd = u32_at(e, from + 32);
                 let q = from + 36;
                 self.take(e, from, q);
-                self.run = 0;
-                self.skip_to(q, q + 32 * nd, arm::CLOSURE_INDEX);
+                let [t0, t1] = cells(&d32_at(e, from));
+                let al = self.al;
+                let a9 = al * al * al * al * al * al * al * al * al;
+                let mut k = self.kx.unwrap_or_default();
+                let e3 = k[1] + a9 * (t0 + al * (t1 + al * gp(nd)));
+                k[0] = k[0] * (self.z + e3) * self.fp[FPH];
+                k[1] = gp(nd);
+                self.kx = Some(k);
+                self.ncr = nd;
+                self.run = nd;
+                self.p = q;
+                self.at = arm::CORE_REFS;
+            }
+            arm::CORE_REFS => {
+                let c = self.run.min(64);
+                push("ex_nb", vec![gp(c)]);
+                let mut k = self.kx.unwrap_or_default();
+                for j in 0..c {
+                    let i = self.ncr - self.run + j;
+                    let [d0, d1] = cells(&d32_at(e, from + 32 * j));
+                    k[0] = k[0] * (self.z + horner(self.al, &[F128::new(5, 0), gp(i), d0, d1]));
+                }
+                self.kx = Some(k);
+                self.take(e, from, from + 32 * c);
+                self.p = from + 32 * c;
+                self.run -= c;
+                self.at = if self.run == 0 { arm::CLOSURE_INDEX } else { arm::CORE_REFS };
             }
             arm::CLOSURE_INDEX => {
                 let nr = u32_at(e, from + 4);
                 let mut c = Cursor { b: e, i: (from + 8) as usize };
                 let mut refs: Vec<Reference> = Vec::new();
+                let mut k = self.kx.unwrap_or_default();
+                let mut named = 0;
                 for i in 0..nr {
                     let Ok(rf) = reference_at(&mut c) else { break };
                     push("ex_rk", vec![gp(u64::from(rf.kind))]);
@@ -2044,6 +2517,11 @@ impl Image {
                     }
                     let el = rf.element(self.al, gp(nr - i));
                     self.fingerprint(FPR, el);
+                    if rf.kind == 0 && rf.class == 3 {
+                        let [a0, a1] = cells(&rf.content[2..34].try_into().expect("32"));
+                        k[0] = k[0] * (self.z + horner(self.al, &[F128::new(9, 0), gp(named), a0, a1]));
+                        named += 1;
+                    }
                     if let Some(prev) = refs.last() {
                         if prev.kind == rf.kind {
                             let j = first_difference(&prev.content, &rf.content);
@@ -2067,9 +2545,42 @@ impl Image {
                     pref[1] = 0x3E;
                 }
                 pref.extend(span(e, pa + 80, 32));
-                let jp = refs.iter().position(|rf| rf.encoding == pref).unwrap_or(0);
-                push("ex_jp", vec![gp(jp as u64)]);
-                self.pref = refs.get(jp).map_or([0; 32], |rf| *blake3::hash(&rf.encoding).as_bytes());
+                let jp = refs.iter().position(|rf| rf.encoding == pref);
+                push("ex_mb", vec![F128::new(u64::from(jp.is_some()), 0)]);
+                match jp {
+                    Some(jp) => push("ex_jp", vec![gp(jp as u64)]),
+                    None => {
+                        // Not in the closure: the encoding in a buffer of its own (byte 16 on), its kind, where it
+                        // would go among the references, and the two comparisons' first differences.
+                        let mut pb = vec![F128::new(0, 0)];
+                        pb.extend(byte_cells(&pref));
+                        pb.resize(10, F128::new(0, 0));
+                        push("ex_pb", pb);
+                        let pk = u64::from(pref[1] - 0x3D);
+                        push("ex_pk", vec![gp(pk)]);
+                        let ix = refs.iter().filter(|rf| rf.encoding < pref).count();
+                        push("ex_ix", vec![gp(ix as u64)]);
+                        let pc = &pref[4..];
+                        let mut cmp = |rf: &Reference| {
+                            if u64::from(rf.kind) == pk {
+                                let j = first_difference(&rf.content, pc);
+                                push("ex_jc", vec![gp(j / 16)]);
+                                push("ex_jb", vec![gp(j % 16)]);
+                            }
+                        };
+                        if ix > 0 {
+                            cmp(&refs[ix - 1]);
+                        }
+                        if ix < refs.len() {
+                            cmp(&refs[ix]);
+                        }
+                    }
+                }
+                k[2] = gp(named);
+                k[3] = F128::new(u64::from(jp.is_some()), 0);
+                self.kx = Some(k);
+                self.mbit = k[3];
+                self.pref = *blake3::hash(&pref).as_bytes();
                 self.refs = refs;
                 self.nr = Some(nr);
                 let reading = core_len(e, qe as usize, 112).ok().and_then(|tl| fold::resolve(&e[qe as usize..qe as usize + tl], &self.e).ok());
@@ -2082,14 +2593,30 @@ impl Image {
                 // SF_P and SF_AT carry the balances' digest once it is set (CORES): no trader step follows.
                 assert!(self.bal.is_none(), "no trader step after the balances' digest takes SF_P and SF_AT");
                 let mut t = self.trader.take().expect("the trader fold");
+                let mut k = self.kx.unwrap_or_default();
+                let head = t.image.at == 0;
                 if t.image.at == 1 {
                     for c in balance_entry(e, from as usize).unwrap_or_default() {
                         self.values[RL].absorb(&cell_bytes(&c));
                     }
+                    // The entry's element (tag 7), a factor of FP_op.
+                    let ki = self.t_entries.saturating_sub(t.image.run);
+                    let en = op_entries(e, from as usize, 1);
+                    let (kind, vals) = entry_cells(&en[0]);
+                    let mut c = vec![F128::new(7, 0), gp(ki), gp(kind)];
+                    for d in &vals {
+                        c.extend(cells(d));
+                    }
+                    k[0] = k[0] * (self.z + horner(self.al, &c));
                 }
                 let core = &e[(t.at as usize).min(e.len())..];
                 // The fold's hints are its own names (sf_*, es_meet), popped by its arms in this order.
                 t.image.step(core, t.reading.as_ref(), hints.as_deref_mut());
+                if head {
+                    self.t_entries = t.image.run;
+                    k[1] = gp(t.image.run);
+                }
+                self.kx = Some(k);
                 let np = t.at + t.image.p;
                 let done = t.image.at == fold::AT_DONE;
                 self.trader = Some(t);
@@ -2105,6 +2632,22 @@ impl Image {
                 let n = u32_at(e, from);
                 self.bal = Some(self.values[RL].finalize());
                 self.values[RL] = Hash::default();
+                // T°'s head element (tag 6), a factor of FP_op; FP_op and the membership bit move to the fold's cells.
+                if let Some(t) = self.trader.as_ref() {
+                    let k = self.kx.unwrap_or_default();
+                    let im = &t.image;
+                    let mut c = vec![F128::new(6, 0)];
+                    c.extend(cells(&im.genesis));
+                    c.extend(cells(&im.device));
+                    c.push(F128::new(im.position, 0));
+                    c.extend(cells(&im.pre_root));
+                    c.extend(cells(&self.ct));
+                    c.push(F128::new(1, 0));
+                    c.extend(cells(&im.running));
+                    c.extend([k[1], gp(n), k[2]]);
+                    self.fpop = k[0] * (self.z + horner(self.al, &c));
+                    self.mbit = k[3];
+                }
                 self.values[GM].absorb(&span(e, from, 4));
                 self.take(e, from, from + 4);
                 self.vph = Flag::One;
@@ -2119,18 +2662,36 @@ impl Image {
                     push("sc_j", vec![gp(first_difference(&self.vpv, &v).min(31))]);
                 }
                 let ne = u32_at(e, from + 164);
+                let mut k = self.kx.unwrap_or_default();
                 if self.nh != Some(1) {
-                    let hop = self.hops.and_then(|(h0, nh)| {
-                        (0..nh).map(|j| h0 + HOP_BYTES * j).find(|&at| d32_at(e, at) == v).map(|at| (d32_at(e, at + 32), d32_at(e, at + 64)))
-                    });
-                    let (pr, rho) = hop.unwrap_or(([0; 32], [0; 32]));
-                    let mut rr = cells(&pr).to_vec();
-                    rr.extend(cells(&rho));
+                    let hop = self.hops.and_then(|(h0, nh)| (0..nh).find(|&i| d32_at(e, h0 + HOP_BYTES * i) == v).map(|i| (i, hop_at(e, h0 + HOP_BYTES * i))));
+                    let (i, hp) = hop.unwrap_or((0, OpHop { leg: OpLeg { vault: v, parent: [0; 32], setup: [0; 32] }, token_in: [0; 32], amount_in: 0, token_out: [0; 32], amount_out: 0 }));
+                    let mut rr = vec![gp(i)];
+                    for d in [&hp.leg.parent, &hp.leg.setup, &hp.token_in] {
+                        rr.extend(cells(d));
+                    }
+                    rr.push(F128::new(hp.amount_in, 0));
+                    rr.extend(cells(&hp.token_out));
+                    rr.push(F128::new(hp.amount_out, 0));
                     push("ex_rr", rr);
-                    self.leg = [v, pr, rho];
-                    let el = self.leg_element(&self.leg.clone());
+                    self.leg = [v, hp.leg.parent, hp.leg.setup];
+                    let hp = OpHop { leg: OpLeg { vault: v, ..hp.leg }, ..hp };
+                    let el = hop_element(self.al, i as usize, &hp);
                     self.fingerprint(FPC, el);
+                    k[2] = self.z + el;
+                } else {
+                    k[2] = self.fp[FPH];
                 }
+                // The core's element without c_V (tag 8), g^|its entries|.
+                let j = self.nh.unwrap_or(1) - self.run;
+                let mut c = vec![F128::new(8, 0), gp(j)];
+                for at in [from + 4, from + 36, from + 68, from + 100, from + 132] {
+                    c.extend(cells(&d32_at(e, at)));
+                }
+                k[0] = gp(ne);
+                k[1] = horner(self.al, &c);
+                self.kx = Some(k);
+                self.ne = ne;
                 self.dp = d32_at(e, from + 36);
                 let gd: Vec<F128> = [d32_at(e, from + 68), d32_at(e, from + 100)].iter().flat_map(cells).collect();
                 self.di = horner(self.al, &gd);
@@ -2164,6 +2725,17 @@ impl Image {
                     push("sc_j", vec![gp(first_difference(&self.kp, &key).min(31))]);
                 }
                 self.dlv_entry(e, from, class, pc, &mut push);
+                // The entry's element (tag 10), a factor of the core's product.
+                let j = self.nh.unwrap_or(1) - self.run;
+                let ki = self.ne - self.vrun.unwrap_or(1);
+                let en = op_entries(e, from as usize, 1);
+                let (kind, vals) = entry_cells(&en[0]);
+                let mut c = vec![F128::new(10, 0), gp(j), gp(ki), gp(kind)];
+                for d in &vals {
+                    c.extend(cells(d));
+                }
+                let mut k = self.kx.unwrap_or_default();
+                k[2] = k[2] * (self.z + horner(self.al, &c));
                 let np = pc + PATH_BYTES;
                 self.take(e, from, np);
                 self.kp = key;
@@ -2191,11 +2763,25 @@ impl Image {
                         folds: ok,
                     };
                     self.values[DS].absorb(&item.item());
+                    // The core's element completed (al^12 c_V), a factor of FP_op and of its product; [g^j, product]
+                    // an item of the cores' products, whose digest the last core sets.
+                    let [c0, c1] = cells(&self.cv);
+                    let a4 = self.al * self.al * self.al * self.al;
+                    let e8 = k[1] + a4 * a4 * a4 * (c0 + self.al * c1);
+                    k[2] = k[2] * (self.z + e8);
+                    self.fpop = self.fpop * (self.z + e8);
+                    self.values[RL].absorb(&cell_bytes(&gp(j)));
+                    self.values[RL].absorb(&cell_bytes(&k[2]));
                     self.run = self.run.saturating_sub(1);
+                    if self.run == 0 {
+                        self.products = Some(self.values[RL].finalize());
+                        self.values[RL] = Hash::default();
+                    }
                     self.at = if self.run == 0 { arm::WITNESSES_HEAD } else { arm::CORE };
                 } else {
                     self.at = arm::ENTRY;
                 }
+                self.kx = Some(k);
             }
             arm::WITNESSES_HEAD => {
                 let n = u32_at(e, from);
@@ -2285,6 +2871,7 @@ impl Image {
                 self.at = if self.run == 0 { arm::RECORDS_HEAD } else { arm::CLOSURE };
             }
             arm::SETUP_TAIL => {
+                self.kx = None;
                 self.key = span(e, from + 6, PK_BYTES as u64).try_into().expect("64");
                 let x = from + 70;
                 self.take(e, from, x);
@@ -2563,6 +3150,9 @@ fn streams_taking(s: &Image) -> u64 {
 const TRADER_ENTRY: u64 = 130_000;
 
 /// A step's units: its bytes, once for each lazy stream taking them, the value streams' bytes, and its fixed work.
+/// FP_op's and the cores' products' elements add to the arms that state them: B's head (`PREIMAGE`, a release's
+/// outcome bits the most), a hop, a swap's tail and each core reference, each closure reference (a named pre-balance)
+/// and the parent's non-membership, T°'s head (`CORES`) and each entry, each core and each core entry.
 pub fn units(before: &Image, after: &Image, step: &Step) -> u64 {
     let n = after.p - before.p;
     let lazy = byte_units(streams_taking(before).max(streams_taking(after)) * n);
@@ -2574,19 +3164,20 @@ pub fn units(before: &Image, after: &Image, step: &Step) -> u64 {
         arm::P_HEAD | arm::P_END => 4_000,
         arm::WITNESS => 5_000 + byte_units(96 + 32 + WITNESS_BYTES),
         arm::F_SET => 2_500,
-        arm::PREIMAGE => 9_000,
-        arm::HOP => 3_500,
-        arm::SWAP_TAIL => 3_500,
-        arm::CLOSURE_INDEX => 14_000 + 5_000 * after.nr.unwrap_or(0),
+        arm::PREIMAGE => 13_000,
+        arm::HOP => 4_500,
+        arm::SWAP_TAIL => 4_500,
+        arm::CORE_REFS => 2_000 + 500 * (n / 32),
+        arm::CLOSURE_INDEX => 24_000 + 5_500 * after.nr.unwrap_or(0),
         arm::TRADER => {
             if before.trader.as_ref().is_some_and(|t| t.image.at == 0) {
                 6_000
             } else {
-                TRADER_ENTRY
+                TRADER_ENTRY + 1_500
             }
         }
-        arm::CORES => 3_500,
-        arm::CORE => 6_000,
+        arm::CORES => 6_000,
+        arm::CORE => 8_000,
         // A DLV core's entry folds as a trader fold entry does (`ex_dfold`), while every entry before it folds; the one
         // that does not fold folds once more for a relationship's other reading.
         arm::ENTRY => {
@@ -2595,7 +3186,7 @@ pub fn units(before: &Image, after: &Image, step: &Step) -> u64 {
                 (Some(true), _) => TRADER_ENTRY + TRADER_ENTRY / 2,
                 _ => 0,
             };
-            5_000 + fold + if after.at != arm::ENTRY { 12_000 } else { 0 }
+            6_500 + fold + if after.at != arm::ENTRY { 15_000 } else { 0 }
         }
         arm::CLOSURE => 3_000,
         arm::OBJECT_END => 9_000,

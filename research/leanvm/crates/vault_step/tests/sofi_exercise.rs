@@ -9,6 +9,12 @@
 //!   in, the last stating the reference's fact; a changed byte, a changed handed-over state and a segment marked last
 //!   that does not end the read are refused. Every exercise the reader refuses is refused by the program too.
 //!
+//! - The operation the reader states (FP_op over piece 4's `Op::elements` tags 3 to 9, the cores' products piece 5
+//!   compares, whether P's parent reference is in the closure) is over P(E) as Core reads it
+//!   (`vectors/sofi_exercise_op.bin`), on every exercise of the vectors that carry them; `s_no_parent`
+//!   (`vectors/sofi_parent_ref.bin`) is a position whose parent reference is not in its closure (Core: Invalid,
+//!   `ParentReferenceNotInClosure`), read with the bit 0, and the bit 0 on `s_swap` is refused.
+//!
 //! `EX_ROWS` (comma separated) restricts the rows run.
 use std::sync::OnceLock;
 
@@ -20,6 +26,18 @@ use vault_step::sofi_claim_program as cp;
 use vault_step::sofi_exercise_program::{self as ex, Image, Plan, Streams, arm, program_with, statement};
 
 const VECTOR: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_resolution.bin");
+const PARENT_REF: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_parent_ref.bin");
+const OPS: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_exercise_op.bin");
+/// The vectors `OPS` names (`{vector}:{row}`), as `sofi_exercise_operations_as_core_reads_them` reads them.
+const EXERCISE_VECTORS: [(&str, &[u8]); 7] = [
+    ("sofi_resolution", VECTOR),
+    ("sofi_parent_ref", PARENT_REF),
+    ("sofi_setups", include_bytes!("../../../../reserve_vectors/vectors/sofi_setups.bin")),
+    ("sofi_route", include_bytes!("../../../../reserve_vectors/vectors/sofi_route.bin")),
+    ("sofi_pre_balance", include_bytes!("../../../../reserve_vectors/vectors/sofi_pre_balance.bin")),
+    ("sofi_dlv_fold", include_bytes!("../../../../reserve_vectors/vectors/sofi_dlv_fold.bin")),
+    ("sofi_balance", include_bytes!("../../../../reserve_vectors/vectors/sofi_balance.bin")),
+];
 
 const MAIN: &str = r#"
 def main():
@@ -56,13 +74,15 @@ struct Row {
 /// Every exercise of the vector: each row's, and the void row's held exercise. A row without a claim of its own (the
 /// exercise refusal rows, all built from `s_swap`'s exercise) is bound against `s_swap`'s claim.
 fn rows() -> Vec<Row> {
-    let f = vector_fields(VECTOR).expect("the vector's fields");
-    let names = std::str::from_utf8(f["rows"]).expect("names").split(',').map(str::to_string);
     let only: Option<Vec<String>> = std::env::var("EX_ROWS").ok().map(|v| v.split(',').map(str::to_string).collect());
     let mut out = vec![];
+    let base = vector_fields(VECTOR).expect("the vector's fields");
+    for vector in [VECTOR, PARENT_REF] {
+    let f = vector_fields(vector).expect("the vector's fields");
+    let names = std::str::from_utf8(f["rows"]).expect("names").split(',').map(str::to_string);
     for name in names.filter(|n| only.as_ref().is_none_or(|o| o.contains(n))) {
         let g = |k: &str| -> Option<&'static [u8]> { f.get(format!("{name}_{k}").as_str()).copied() };
-        let claim = Some(g("claim").unwrap_or(f["s_swap_claim"]));
+        let claim = Some(g("claim").unwrap_or(base["s_swap_claim"]));
         out.push(Row {
             exercise: g("exercise").expect("an exercise"),
             claim,
@@ -74,7 +94,88 @@ fn rows() -> Vec<Row> {
             out.push(Row { exercise: held, claim: None, recognized: true, verdict: "held".into(), name: format!("{name}_held") });
         }
     }
+    }
     out
+}
+
+/// Core's reading of P(E) (`{vector}:{row}_op`, piece 4's `{row}_in` from B's branch byte on, each core with its
+/// entries) as the reader's [`ex::OpView`].
+fn core_operation(b: &[u8]) -> ex::OpView {
+    struct R<'a>(&'a [u8], usize);
+    impl R<'_> {
+        fn take(&mut self, n: usize) -> &[u8] {
+            self.1 += n;
+            &self.0[self.1 - n..self.1]
+        }
+        fn d(&mut self) -> D32 {
+            self.take(32).try_into().expect("32")
+        }
+        fn u64(&mut self) -> u64 {
+            u64::from_be_bytes(self.take(8).try_into().expect("8"))
+        }
+        fn u32(&mut self) -> usize {
+            u32::from_be_bytes(self.take(4).try_into().expect("4")) as usize
+        }
+        fn b(&mut self) -> u8 {
+            self.take(1)[0]
+        }
+        fn leg(&mut self) -> ex::OpLeg {
+            ex::OpLeg { vault: self.d(), parent: self.d(), setup: self.d() }
+        }
+        fn entries(&mut self) -> Vec<ex::OpEntry> {
+            (0..self.u32())
+                .map(|_| match self.b() {
+                    0 => ex::OpEntry::Mutation { key: self.d(), pre: self.d(), post: self.d() },
+                    1 => ex::OpEntry::Read { key: self.d(), value: self.d() },
+                    _ => ex::OpEntry::Relationship { genesis: self.d(), device: self.d(), vault: self.d(), base: self.d() },
+                })
+                .collect()
+        }
+    }
+    let mut r = R(b, 0);
+    let body = match r.b() {
+        0 => {
+            let (token_in, amount_in, token_out, exact_out) = (r.d(), r.u64(), r.d(), r.u64());
+            let hops = (0..r.u32())
+                .map(|_| ex::OpHop { leg: r.leg(), token_in: r.d(), amount_in: r.u64(), token_out: r.d(), amount_out: r.u64() })
+                .collect();
+            let trader_ref = r.d();
+            let core_refs = (0..r.u32()).map(|_| r.d()).collect();
+            ex::OpBody::Swap { token_in, amount_in, token_out, exact_out, hops, trader_ref, core_refs }
+        }
+        1 => ex::OpBody::Close {
+            leg: r.leg(),
+            activated: r.b() == 1,
+            reserve_a: r.u64(),
+            reserve_b: r.u64(),
+            trader_ref: r.d(),
+            core_ref: r.d(),
+        },
+        _ => {
+            let (leg, cell) = (r.leg(), r.d());
+            let n = r.u32();
+            let outcome = r.take(n).to_vec();
+            ex::OpBody::Release { leg, cell, outcome, amount: r.u64(), trader_ref: r.d(), core_ref: r.d() }
+        }
+    };
+    let (t_genesis, t_device, t_position, t_pre_root) = (r.d(), r.d(), r.u64(), r.d());
+    let entries = r.entries();
+    let t_digest = r.d();
+    let fold = if r.b() == 1 { Some(r.d()) } else { None };
+    let cores = (0..r.u32())
+        .map(|_| ex::OpCore {
+            vault: r.d(),
+            pre_root: r.d(),
+            genesis: r.d(),
+            device: r.d(),
+            base: r.d(),
+            digest: r.d(),
+            entries: r.entries(),
+        })
+        .collect();
+    let named = (0..r.u32()).map(|_| r.d()).collect();
+    assert_eq!(r.1, b.len(), "Core's operation read to its end");
+    ex::OpView { body, t_genesis, t_device, t_position, t_pre_root, entries, t_digest, fold, cores, named }
 }
 
 /// What this piece leaves to another (by row): the piece that refuses it.
@@ -93,7 +194,10 @@ struct Cost {
 }
 
 fn run_entries(w: Streams, io: [F128; 8]) -> Result<Cost, String> {
-    let mut w = w.into_entries();
+    run_map(w.into_entries(), io)
+}
+
+fn run_map(mut w: std::collections::BTreeMap<String, Vec<Vec<F128>>>, io: [F128; 8]) -> Result<Cost, String> {
     w.insert("t_io".to_string(), vec![io.to_vec()]);
     let witness: Vec<(String, Vec<Vec<F128>>)> = w.into_iter().collect();
     let run = execute(program(), &witness, [F128::new(0, 0); 2]).map_err(|e| format!("{e:?}"))?;
@@ -262,5 +366,100 @@ fn every_exercise_the_reader_refuses_the_program_refuses() {
                 eprintln!("EX {:18} refused ({why}); the program states only another exercise's id", r.name);
             }
         }
+    }
+}
+
+#[test]
+fn the_operation_and_the_parent_bit_are_over_p_e_as_core_reads_it() {
+    let ops = vector_fields(OPS).expect("the operations' fields");
+    let (mut compared, mut refused) = (vec![], vec![]);
+    for key in std::str::from_utf8(ops["rows"]).expect("names").split(',') {
+        let (vector, row) = key.split_once(':').expect("vector:row");
+        let fields = vector_fields(EXERCISE_VECTORS.iter().find(|(n, _)| *n == vector).expect("a vector").1).expect("fields");
+        let exercise = fields[format!("{row}_exercise").as_str()];
+        let Ok(x) = ex::resolve(exercise) else {
+            refused.push(key.to_string());
+            continue;
+        };
+        let core = core_operation(ops[format!("{key}_op").as_str()]);
+        assert_eq!(x.operation.as_ref(), Some(&core), "{key}: P(E)'s operation");
+        let (z, al) = ex::challenge(exercise);
+        assert_eq!(x.fp_op, ex::fingerprint(z, &core.elements(al)), "{key}: FP_op");
+        assert_eq!(x.core_products, ex::cells_digest(&core.core_products(z, al)), "{key}: the cores' products");
+        assert_eq!(&[u8::from(x.parent_in_closure)][..], ops[format!("{key}_pin").as_str()], "{key}: the parent bit");
+        compared.push(key.to_string());
+    }
+    eprintln!("EX compared {} operations with Core's: {compared:?}; the reader refuses {refused:?}", compared.len());
+    // The rows the reader refuses: the resolution vector's exercises changed in one place, each refused for it.
+    assert_eq!(
+        refused,
+        [
+            "sofi_resolution:x_claim_object",
+            "sofi_resolution:x_closure",
+            "sofi_resolution:x_e",
+            "sofi_resolution:x_records_count",
+            "sofi_resolution:x_setup_sig",
+            "sofi_resolution:x_sig",
+            "sofi_resolution:x_witness_count",
+            "sofi_resolution:x_witness_vault"
+        ]
+    );
+    let no_parent = ex::resolve(PARENT_REF_EXERCISE()).expect("s_no_parent is read");
+    assert!(!no_parent.parent_in_closure, "s_no_parent: its parent reference is not in its closure");
+}
+
+#[allow(non_snake_case)]
+fn PARENT_REF_EXERCISE() -> &'static [u8] {
+    vector_fields(PARENT_REF).expect("fields")["s_no_parent_exercise"]
+}
+
+#[test]
+fn the_parent_bit_0_on_an_exercise_whose_closure_carries_it_is_refused() {
+    // s_swap's closure carries P's parent reference; a prover stating it is not there (the bit 0, the reference's
+    // encoding, its kind and an insertion index among the references) is refused by the closure's strict order: the
+    // reference at that index is the parent's own, not above it. Each insertion index is tried.
+    let r = rows().into_iter().find(|r| r.name == "s_swap").expect("s_swap");
+    let x = ex::resolve(r.exercise).expect("accepted");
+    assert!(x.parent_in_closure);
+    let plan = Plan::planned(r.exercise, &x);
+    let fact = x.fact();
+    let k = (0..plan.segments.len()).find(|&k| plan.segments[k].steps.iter().any(|t| t.arm == arm::CLOSURE_INDEX)).expect("the closure index's segment");
+    let (from, to) = plan.digests(k, &fact);
+    let io = statement(k == 0, k + 1 == plan.segments.len(), &from, &to);
+    let honest = hints(r.exercise, Some(&x), &plan, k).into_entries();
+    assert!(run_map(honest.clone(), io).is_ok(), "the honest segment");
+    // The references and P's parent reference as the reader holds them after the closure index.
+    let mut s = plan.segments[k].from.clone();
+    while s.at != arm::CLOSURE_INDEX {
+        s.step(r.exercise, Some(&x), None, None);
+    }
+    let pending = s.p;
+    s.step(r.exercise, Some(&x), None, None);
+    assert!(s.p > pending);
+    let refs = s.refs.clone();
+    let pref = refs.iter().find(|rf| *blake3::hash(&rf.encoding).as_bytes() == x.parent_reference).expect("the parent's reference").encoding.clone();
+    let pk = u64::from(pref[1] - 0x3D);
+    for ix in 0..=refs.len() {
+        let mut w = honest.clone();
+        w.insert("ex_mb".into(), vec![vec![F128::new(0, 0)]]);
+        w.remove("ex_jp");
+        let mut pb = vec![F128::new(0, 0)];
+        pb.extend(vault_step::successor_seg_program::byte_cells(&pref));
+        pb.resize(10, F128::new(0, 0));
+        w.insert("ex_pb".into(), vec![pb]);
+        w.insert("ex_pk".into(), vec![vec![vault_step::program::gp(pk)]]);
+        w.insert("ex_ix".into(), vec![vec![vault_step::program::gp(ix as u64)]]);
+        // The comparisons an honest prover would hint: the first difference of the contents (none where equal: the
+        // content's length, past what the order admits).
+        for at in [ix.checked_sub(1), (ix < refs.len()).then_some(ix)].into_iter().flatten() {
+            if u64::from(refs[at].kind) == pk {
+                let (a, b) = (&refs[at].content, &pref[4..]);
+                let j = (0..a.len().min(b.len())).find(|&j| a[j] != b[j]).unwrap_or(a.len().min(b.len())) as u64;
+                w.entry("ex_jc".into()).or_default().push(vec![vault_step::program::gp(j / 16)]);
+                w.entry("ex_jb".into()).or_default().push(vec![vault_step::program::gp(j % 16)]);
+            }
+        }
+        let err = run_map(w, io).expect_err("the bit 0 is refused");
+        eprintln!("EX the bit 0 at insertion index {ix}: {err}");
     }
 }

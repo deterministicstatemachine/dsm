@@ -168,6 +168,9 @@ enum Extra {
     Setup,
     /// Another position's conditional claim, under its reference.
     Claim(ValidationRef, Vec<u8>),
+    /// No parent claim: the closure carries the pre-balance only, so P's parent reference is not in it
+    /// (validation's `ParentReferenceNotInClosure`).
+    NoParent,
 }
 
 /// The trader's setup and the claim its lineage accepted at the setup's position. `Legacy` is the setup the
@@ -518,9 +521,13 @@ fn swap_with(issuer: &Trader, t: &Trader, amount_in: u64, extra: Extra, kind: Se
         addr: derive::trader_pre_balance_addr(&pre_balance),
     };
     let mut refs = vec![parent_ref.clone(), pre_ref.clone()];
-    let mut closure = BTreeMap::from([(parent_ref, parent_claim.clone()), (pre_ref, pre_balance.encode())]);
+    let mut closure = BTreeMap::from([(parent_ref.clone(), parent_claim.clone()), (pre_ref, pre_balance.encode())]);
     match extra {
         Extra::None => {}
+        Extra::NoParent => {
+            refs.retain(|r| *r != parent_ref);
+            closure.remove(&parent_ref);
+        }
         Extra::Setup => {
             let r = ValidationRef::Setup { setup_ref };
             refs.push(r.clone());
@@ -2413,4 +2420,187 @@ fn sofi_balances_with_cores_verdicts() -> Result<(), String> {
     put(&mut all, "rows", names.join(",").as_bytes());
     all.extend_from_slice(&out);
     kept_vector("sofi_balance.bin", &all)
+}
+
+// ── P's parent reference not in the closure (`vectors/sofi_parent_ref.bin`) ──
+
+/// The swap with its closure carrying no parent claim: Core recognizes the exercise and its verdict is Invalid
+/// (`ParentReferenceNotInClosure`). Fields as the resolution vector's position rows.
+#[test]
+fn sofi_parent_reference_with_cores_verdicts() -> Result<(), String> {
+    let t = trader(0xA1)?;
+    let s = swap(&t, &t, 1_000, Extra::NoParent)?;
+    let bytes = s.exercise(s.records(&s.fulfillment)?)?.encode();
+    let mut b = Book { out: Vec::new(), names: Vec::new(), summary: Vec::new() };
+    b.position_row("s_no_parent", &s, &bytes, &bytes, &s.claim()?, Variant::Honest, "invalid")?;
+    // The Invalid Core's validation names (the advance reports only that the lineage is terminal).
+    let why_invalid = format!("{:?}", dsm::sofi::validation::validate(&s.precommit, &s.preimage, &s.evidence));
+    if why_invalid != "Err(Invalid(ParentReferenceNotInClosure))" {
+        return Err(format!("s_no_parent: Core's validation gives {why_invalid}"));
+    }
+    put(&mut b.out, "s_no_parent_invalid", why_invalid.as_bytes());
+    let mut out = Vec::new();
+    put(&mut out, "rows", b.names.join(",").as_bytes());
+    out.extend_from_slice(&b.out);
+    for line in &b.summary {
+        eprintln!("SR {line}");
+    }
+    kept_vector("sofi_parent_ref.bin", &out)
+}
+
+// ── The exercise's operation as Core reads it (`vectors/sofi_exercise_op.bin`) ──
+
+/// The vectors whose rows carry exercises.
+const EXERCISE_VECTORS: [&str; 7] = [
+    "sofi_resolution.bin",
+    "sofi_parent_ref.bin",
+    "sofi_setups.bin",
+    "sofi_route.bin",
+    "sofi_pre_balance.bin",
+    "sofi_dlv_fold.bin",
+    "sofi_balance.bin",
+];
+
+fn op_d(out: &mut Vec<u8>, d: &D32) {
+    out.extend_from_slice(d);
+}
+
+fn op_entries(out: &mut Vec<u8>, entries: &[CoreEntry]) {
+    out.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+    for e in entries {
+        match e {
+            CoreEntry::Mutation { key, pre, post, .. } => {
+                out.push(0);
+                for d in [key, pre, post] {
+                    op_d(out, d);
+                }
+            }
+            CoreEntry::Read { key, value, .. } => {
+                out.push(1);
+                op_d(out, key);
+                op_d(out, value);
+            }
+            CoreEntry::Relationship { genesis, device_id, vault_id, base, .. } => {
+                out.push(2);
+                for d in [genesis, device_id, vault_id, base] {
+                    op_d(out, d);
+                }
+            }
+        }
+    }
+}
+
+/// P(E)'s part of piece 4's `{row}_in` (`sofi_val_enc::input` from B's branch byte on): B, T°'s fields and entries,
+/// `trader_core_digest(T°)`, the fold `realize_root(T°, E)` (a byte 1 and it, or 0), the cores (vault, pre-root, G,
+/// DevID, base, `dlv_core_digest`) each with its entries (piece 5's), and `named_pre_balances(P(E))`.
+fn op_of_preimage(pe: &SettlementPreimage, e: &D32) -> Result<Vec<u8>, String> {
+    let mut w = Vec::new();
+    let u64b = |w: &mut Vec<u8>, v: u64| w.extend_from_slice(&v.to_be_bytes());
+    let u32b = |w: &mut Vec<u8>, v: usize| w.extend_from_slice(&(v as u32).to_be_bytes());
+    match pe.settlement() {
+        SettlementBody::Swap { token_in, amount_in, token_out, exact_out, hops, trader_core, dlv_cores, .. } => {
+            w.push(0);
+            op_d(&mut w, token_in);
+            u64b(&mut w, *amount_in);
+            op_d(&mut w, token_out);
+            u64b(&mut w, *exact_out);
+            u32b(&mut w, hops.len());
+            for h in hops {
+                for x in [&h.vault_id, &h.parent_root, &h.setup_ref, &h.token_in] {
+                    op_d(&mut w, x);
+                }
+                u64b(&mut w, h.amount_in);
+                op_d(&mut w, &h.token_out);
+                u64b(&mut w, h.amount_out);
+            }
+            op_d(&mut w, trader_core);
+            u32b(&mut w, dlv_cores.len());
+            for c in dlv_cores {
+                op_d(&mut w, c);
+            }
+        }
+        SettlementBody::Close { vault_id, parent_root, setup_ref, owner_authority, reserve_a, reserve_b, trader_core, dlv_core, .. } => {
+            w.push(1);
+            for x in [vault_id, parent_root, setup_ref] {
+                op_d(&mut w, x);
+            }
+            w.push(u8::from(owner_authority.is_activated()));
+            u64b(&mut w, *reserve_a);
+            u64b(&mut w, *reserve_b);
+            op_d(&mut w, trader_core);
+            op_d(&mut w, dlv_core);
+        }
+        SettlementBody::Release { vault_id, parent_root, setup_ref, verdict_cell, outcome, amount, trader_core, dlv_core, .. } => {
+            w.push(2);
+            for x in [vault_id, parent_root, setup_ref, verdict_cell] {
+                op_d(&mut w, x);
+            }
+            u32b(&mut w, outcome.len());
+            w.extend_from_slice(outcome);
+            u64b(&mut w, *amount);
+            op_d(&mut w, trader_core);
+            op_d(&mut w, dlv_core);
+        }
+    }
+    let tc = pe.trader_core();
+    op_d(&mut w, tc.genesis());
+    op_d(&mut w, tc.device_id());
+    u64b(&mut w, tc.position());
+    op_d(&mut w, tc.pre_root());
+    op_entries(&mut w, tc.entries());
+    op_d(&mut w, &derive::trader_core_digest(&tc.encode().map_err(why("T°"))?));
+    match realize_root(tc, e) {
+        Ok(r) => {
+            w.push(1);
+            op_d(&mut w, &r);
+        }
+        Err(_) => w.push(0),
+    }
+    u32b(&mut w, pe.dlv_cores().len());
+    for c in pe.dlv_cores() {
+        for x in [c.vault_id(), c.pre_root(), c.trader_genesis(), c.trader_device_id(), c.relationship_base()] {
+            op_d(&mut w, x);
+        }
+        op_d(&mut w, &derive::dlv_core_digest(&c.encode().map_err(why("V°"))?));
+        op_entries(&mut w, c.entries());
+    }
+    let named = dsm::sofi::validation::named_pre_balances(pe);
+    u32b(&mut w, named.len());
+    for a in &named {
+        op_d(&mut w, a);
+    }
+    Ok(w)
+}
+
+/// For every exercise in the vectors that carry exercises (each `{row}_exercise` and `{row}_held_exercise`) whose
+/// P(E) Core's codec decodes, recognized or not: `{vector}:{row}_op`, P(E)'s operation as Core reads it
+/// ([`op_of_preimage`], E `recompute_e(P(E))`), and, when P decodes too, `{vector}:{row}_pin`, a byte 1 when P's parent
+/// reference is in the closure (validation's `ParentReferenceNotInClosure` check), 0 when not. Read from the kept
+/// vectors, never written to them.
+#[test]
+fn sofi_exercise_operations_as_core_reads_them() -> Result<(), String> {
+    let mut out = Vec::new();
+    let mut names = Vec::new();
+    for file in EXERCISE_VECTORS {
+        let path = format!("{}/vectors/{file}", env!("CARGO_MANIFEST_DIR"));
+        let fields = fields_of(&std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?)?;
+        for (name, bytes) in &fields {
+            let Some(row) = name.strip_suffix("_exercise") else { continue };
+            let Ok(x) = SofiExercise::decode(bytes) else { continue };
+            let Ok(pe) = SettlementPreimage::decode(x.preimage()) else { continue };
+            let Ok(e) = derive::recompute_e(&pe) else { continue };
+            let key = format!("{}:{row}", file.trim_end_matches(".bin"));
+            put(&mut out, &format!("{key}_op"), &op_of_preimage(&pe, &e)?);
+            if let Ok(p) = TraderPrecommitBody::decode(x.precommit()) {
+                let pin = pe.settlement().closure().refs().contains(&p.parent_reference());
+                put(&mut out, &format!("{key}_pin"), &[u8::from(pin)]);
+            }
+            names.push(key);
+        }
+    }
+    let mut all = Vec::new();
+    put(&mut all, "rows", names.join(",").as_bytes());
+    all.extend_from_slice(&out);
+    eprintln!("SO {} exercises whose P(E) Core decodes", names.len());
+    kept_vector("sofi_exercise_op.bin", &all)
 }

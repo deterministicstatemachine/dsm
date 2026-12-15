@@ -11,6 +11,9 @@
 //! refused there: `x_record_key` by the conditional carry's comparison of this fact with F_claim's
 //! (`Resolved::binds`, run in `vault_step`'s `sofi_exercise` test), `x_proof` by acceptance's b3 `check_records`.
 //!
+//! `vectors/sofi_parent_ref.bin`'s `s_no_parent` (P's parent reference not in the closure: Core's verdict Invalid,
+//! `ParentReferenceNotInClosure`) is proven too, its fact stating the bit 0.
+//!
 //! `SX_ROWS=a,b` proves only those rows; `SX_EVERY=1` prints every proof.
 
 use aggregation::AggregateError;
@@ -22,6 +25,7 @@ use vault_step::reference::D32;
 use vault_step::sofi_exercise_program::{self as xp, Plan, arm};
 
 const VECTOR: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_resolution.bin");
+const PARENT_REF: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_parent_ref.bin");
 
 const STEP_BOUND: u32 = 16_830;
 const GATE: usize = 1 << 24;
@@ -78,16 +82,18 @@ fn words(e: &[u8], plan: &Plan, k: usize, s: &Stats) -> (usize, bool) {
 #[test]
 fn every_exercise_the_reader_accepts_is_proven_and_every_one_it_refuses_is_not() {
     StableProver::init();
-    let f = vector_fields(VECTOR).expect("the vector's fields");
     let only: Option<Vec<String>> = std::env::var("SX_ROWS").ok().map(|v| v.split(',').map(str::to_string).collect());
-    let names: Vec<String> = std::str::from_utf8(f["rows"]).unwrap().split(',').map(str::to_string).collect();
     let mut exercises: Vec<(String, &[u8], String)> = vec![];
+    for vector in [VECTOR, PARENT_REF] {
+    let f = vector_fields(vector).expect("the vector's fields");
+    let names: Vec<String> = std::str::from_utf8(f["rows"]).unwrap().split(',').map(str::to_string).collect();
     for name in &names {
         let verdict = String::from_utf8_lossy(f[format!("{name}_verdict").as_str()]).to_string();
         exercises.push((name.clone(), f[format!("{name}_exercise").as_str()], verdict));
         if let Some(held) = f.get(format!("{name}_held_exercise").as_str()) {
             exercises.push((format!("{name}_held"), held, "held".into()));
         }
+    }
     }
     let mut worst_all = 0;
     for (name, e, verdict) in exercises.iter().filter(|(n, ..)| only.as_ref().is_none_or(|o| o.contains(n))) {
@@ -130,6 +136,7 @@ fn every_exercise_the_reader_accepts_is_proven_and_every_one_it_refuses_is_not()
         assert_eq!((run.device[0], run.device[16]), (1, 1), "{name}: the run is the whole exercise");
         assert_eq!(run.network, xp::Image::start().digest(), "{name}: from the exercise's start");
         assert_eq!(run.genesis, r.fact(), "{name}: the run states the exercise's fact");
+        assert_eq!(r.parent_in_closure, name != "s_no_parent", "{name}: the parent bit");
         worst_all = worst_all.max(worst);
         eprintln!(
             "SX {name:18} bytes={} segments={} proofs={} worst_bound={worst} ({worst_at:?}) margin={} prove_ms_max={ms_max} run_ms={run_ms} core={verdict}",

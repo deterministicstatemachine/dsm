@@ -174,8 +174,9 @@ XT_VE = 24
 XT_CLOE = 25
 XT_STAIL = 26
 XT_SEND = 27
-XT_DONE = 28
-EX_NARMS = 28
+XT_CREF = 28
+XT_DONE = 29
+EX_NARMS = 29
 # Core's bounds: MAX_EXERCISE_RECORD_BYTES, MAX_EXERCISE_PROOF_BYTES, MAX_CLOSURE_REFS; claims::VAULT_SLOTS.
 EX_RECMAX = 131072
 EX_PROOFMAX = 524288
@@ -259,6 +260,53 @@ def ex_keep(s, t, a1: Const, b1: Const, a2: Const, b2: Const, a3: Const, b3: Con
         if const(((i + 256 - a1) // 256) * (1 - (i + 256 - b1) // 256) + ((i + 256 - a2) // 256) * (1 - (i + 256 - b2) // 256) + ((i + 256 - a3) // 256) * (1 - (i + 256 - b3) // 256) + ((i + 256 - a4) // 256) * (1 - (i + 256 - b4) // 256) + ((i + 256 - a5) // 256) * (1 - (i + 256 - b5) // 256) + ((i + 256 - a6) // 256) * (1 - (i + 256 - b6) // 256) == 0):
             t[GEN ** i] = s[GEN ** i]
     return
+
+
+@inline
+def ex_keep9(s, t, a1: Const, b1: Const, a2: Const, b2: Const, a3: Const, b3: Const, a4: Const, b4: Const, a5: Const, b5: Const, a6: Const, b6: Const, a7: Const, b7: Const, a8: Const, b8: Const, a9: Const, b9: Const):
+    # ex_keep with nine ranges.
+    for i in unroll(EX_END, EX_STW):
+        if const(((i + 256 - a1) // 256) * (1 - (i + 256 - b1) // 256) + ((i + 256 - a2) // 256) * (1 - (i + 256 - b2) // 256) + ((i + 256 - a3) // 256) * (1 - (i + 256 - b3) // 256) + ((i + 256 - a4) // 256) * (1 - (i + 256 - b4) // 256) + ((i + 256 - a5) // 256) * (1 - (i + 256 - b5) // 256) + ((i + 256 - a6) // 256) * (1 - (i + 256 - b6) // 256) + ((i + 256 - a7) // 256) * (1 - (i + 256 - b7) // 256) + ((i + 256 - a8) // 256) * (1 - (i + 256 - b8) // 256) + ((i + 256 - a9) // 256) * (1 - (i + 256 - b9) // 256) == 0):
+            t[GEN ** i] = s[GEN ** i]
+    return
+
+
+@inline
+def ex_hz(al, c, n: Const):
+    # The operation's element of the n cells at c: c0 + al c1 + .. + al^(n-1) c(n-1) (piece 4's Op::elements).
+    x = 0
+    for i in unroll(0, n):
+        x = x * al + c[GEN ** (n - 1 - i)]
+    return x
+
+
+def ex_pad(oc, ol):
+    # A release's outcome as piece 4 takes it: its first 64 bytes zero-padded, four cells, from the 64 bytes at oc (the
+    # outcome's and what follows it). The prover's 64 bits, each one at most its predecessor, their count the outcome's
+    # length (g^len), keep the outcome's bytes and zero the rest.
+    mb = StackBuf(64)
+    hint_witness(mb, "ex_ob")
+    pr = 1
+    for i in unroll(0, 64):
+        assert mb[i] * mb[i] == mb[i]
+        if const(i == 0):
+            pr = pr * (1 + mb[i] * (GEN + 1))
+        else:
+            assert mb[i] * (mb[i - 1] + 1) == 0
+            pr = pr * (1 + mb[i] * (GEN + 1))
+    assert pr == ol
+    o = StackBuf(4)
+    for c in unroll(0, 4):
+        w = ss_bytes(oc[GEN ** c])
+        lo = 0
+        hi = 0
+        for k in unroll(0, 16):
+            if const(k // 8 == 0):
+                lo = lo + mb[16 * c + k] * w[16 + k] * GEN ** (8 * k)
+            else:
+                hi = hi + mb[16 * c + k] * w[16 + k] * GEN ** (8 * (k - 8))
+        o[c] = lo + Y_TOWER * hi
+    return o[0], o[1], o[2], o[3]
 
 
 @inline
@@ -547,6 +595,20 @@ def ex_pek(src, kb, s, t, b0, k: Const):
         hb[GEN ** 7] = ex_u64(wo, 0)
         hb[GEN ** 8] = 0
         t[GEN ** EX_RL] = ss_run(s[GEN ** EX_RL], hb, GEN ** 16, GEN ** 112)
+        # The operation's fingerprint (FP_op, tags 3 to 9 of piece 4's Op::elements) begins: B's head (tag 3), its
+        # first nine cells here (3, g^0, the intent, g^|hops|), the rest at the swap's tail (ex_swt).
+        c3 = HeapBuf(9)
+        c3[1] = 3
+        c3[GEN] = 1
+        c3[GEN ** 2] = ti[1]
+        c3[GEN ** 3] = ti[GEN]
+        c3[GEN ** 4] = hb[GEN ** 4]
+        c3[GEN ** 5] = to[1]
+        c3[GEN ** 6] = to[GEN]
+        c3[GEN ** 7] = hb[GEN ** 7]
+        c3[GEN ** 8] = nh
+        t[GEN ** EX_KEY] = 1
+        t[GEN ** (EX_KEY + 1)] = ex_hz(s[GEN ** EX_AL], c3, 9)
     if const(k == 1):
         assert w[1] == GEN ** 84
         lg = as_take(src, b0 * GEN ** 4, GEN ** 6)
@@ -588,6 +650,21 @@ def ex_pek(src, kb, s, t, b0, k: Const):
         hb[GEN ** 5] = ex_u64(wr, 8)
         hb[GEN ** 6] = 0
         t[GEN ** EX_RL] = ss_run(s[GEN ** EX_RL], hb, GEN ** 16, GEN ** 80)
+        # B's head (tag 3): 3, g^1, the leg, whether the owner authority is the activated one (Origin, oa 0), the
+        # reserves, B's T° and V° references.
+        rf = as_take(src, rq * GEN ** 16, GEN ** 4)
+        c3 = HeapBuf(15)
+        c3[1] = 3
+        c3[GEN] = GEN
+        for i in unroll(0, 6):
+            c3[GEN ** (2 + i)] = lg[GEN ** i]
+        c3[GEN ** 8] = oa + 1
+        c3[GEN ** 9] = hb[GEN ** 4]
+        c3[GEN ** 10] = hb[GEN ** 5]
+        for i in unroll(0, 4):
+            c3[GEN ** (11 + i)] = rf[GEN ** i]
+        t[GEN ** EX_KEY] = s[GEN ** EX_Z] + ex_hz(s[GEN ** EX_AL], c3, 15)
+        t[GEN ** (EX_KEY + 1)] = 0
     if const(k == 2):
         assert w[1] == GEN ** 101
         lg = as_take(src, b0 * GEN ** 4, GEN ** 6)
@@ -617,9 +694,36 @@ def ex_pek(src, kb, s, t, b0, k: Const):
         hb[GEN ** 4] = ex_u64(wm, 0)
         hb[GEN ** 5] = 0
         t[GEN ** EX_RL] = ss_run(s[GEN ** EX_RL], hb, GEN ** 16, GEN ** 64)
+        # B's head (tag 3): 3, g^2, the leg, the verdict cell, the outcome's first 64 bytes zero-padded and g^len, the
+        # amount, B's T° and V° references.
+        vc = as_take(src, b0 * GEN ** 100, GEN ** 2)
+        oc = as_take(src, b0 * GEN ** 136, GEN ** 4)
+        m0, m1, m2, m3 = ex_pad(oc, ol)
+        rf = as_take(src, b0 * GEN ** 144 * ol, GEN ** 4)
+        c3 = HeapBuf(20)
+        c3[1] = 3
+        c3[GEN] = GEN ** 2
+        for i in unroll(0, 6):
+            c3[GEN ** (2 + i)] = lg[GEN ** i]
+        c3[GEN ** 8] = vc[1]
+        c3[GEN ** 9] = vc[GEN]
+        c3[GEN ** 10] = m0
+        c3[GEN ** 11] = m1
+        c3[GEN ** 12] = m2
+        c3[GEN ** 13] = m3
+        c3[GEN ** 14] = ol
+        c3[GEN ** 15] = hb[GEN ** 4]
+        for i in unroll(0, 4):
+            c3[GEN ** (16 + i)] = rf[GEN ** i]
+        t[GEN ** EX_KEY] = s[GEN ** EX_Z] + ex_hz(s[GEN ** EX_AL], c3, 20)
+        t[GEN ** (EX_KEY + 1)] = 0
     t[GEN ** EX_BF] = b0
     t[GEN ** EX_BD] = kb * GEN ** XK_B0
-    ex_keep(s, t, EX_BF, EX_XD + 1, EX_NH, EX_LEG + 6, EX_XR, EX_XR + 2, EX_OPS, EX_OPS + 2, EX_RL, EX_RL + 1, 0, 0)
+    # The other cells FP_op's work takes (the F key's, dead from F's signature to a closure setup's tail): the named
+    # pre-balances' count and the membership bit, set at the closure index.
+    t[GEN ** (EX_KEY + 2)] = 0
+    t[GEN ** (EX_KEY + 3)] = 0
+    ex_keep9(s, t, EX_BF, EX_XD + 1, EX_NH, EX_LEG + 6, EX_XR, EX_XR + 2, EX_OPS, EX_OPS + 2, EX_RL, EX_RL + 1, EX_KEY, EX_KEY + 4, 0, 0, 0, 0, 0, 0)
     return 1
 
 
@@ -637,14 +741,29 @@ def ex_pe(src, kb, s, t):
 
 
 def ex_hop(src, kb, s, t):
-    # One hop (176 bytes): its (vault id, parent root, setup ref), a factor of the hops' fingerprint; the first hop's
-    # kept, the leg of a one-hop swap.
+    # One hop (176 bytes): its element (tag 4 of piece 4's Op::elements: 4, g^i, vault id, parent root, setup ref, token
+    # in, amount in, token out, amount out), a factor of the hops' fingerprint (FP_op's tag-4 factors, and what the
+    # cores' hops must equal); the first hop's leg kept.
     p = s[1]
     run = s[GEN ** EX_RUN]
     assert s[GEN ** EX_AT] == GEN ** XT_HOP
     lg = as_take(src, p, GEN ** 6)
-    f = ex_phi6(s[GEN ** EX_AL], lg[1], lg[GEN], lg[GEN ** 2], lg[GEN ** 3], lg[GEN ** 4], lg[GEN ** 5])
-    t[GEN ** EX_FPH] = s[GEN ** EX_FPH] * (s[GEN ** EX_Z] + f)
+    ti = as_take(src, p * GEN ** 96, GEN ** 2)
+    to = as_take(src, p * GEN ** 136, GEN ** 2)
+    wa = ex_at(src, p * GEN ** 128)
+    wo = ex_at(src, p * GEN ** 168)
+    c4 = HeapBuf(14)
+    c4[1] = 4
+    c4[GEN] = s[GEN ** EX_NH] / run
+    for i in unroll(0, 6):
+        c4[GEN ** (2 + i)] = lg[GEN ** i]
+    c4[GEN ** 8] = ti[1]
+    c4[GEN ** 9] = ti[GEN]
+    c4[GEN ** 10] = ex_u64(wa, 0)
+    c4[GEN ** 11] = to[1]
+    c4[GEN ** 12] = to[GEN]
+    c4[GEN ** 13] = ex_u64(wo, 0)
+    t[GEN ** EX_FPH] = s[GEN ** EX_FPH] * (s[GEN ** EX_Z] + ex_hz(s[GEN ** EX_AL], c4, 14))
     if run == s[GEN ** EX_NH]:
         for i in unroll(0, 6):
             t[GEN ** (EX_LEG + i)] = lg[GEN ** i]
@@ -663,21 +782,59 @@ def ex_hop(src, kb, s, t):
 
 def ex_swt(src, kb, s, t):
     # A swap's tail: X_route ends with the hops; the trader core's reference, the DLV cores' count (one at least, at
-    # most CANONICAL_MAX_LEGS) and references, skipped to the closure index.
+    # most CANONICAL_MAX_LEGS); B's head element completed (its T° reference, g^|core references|) and FP_op takes it
+    # and the hops' elements; the core references follow (ex_cref).
     p = s[1]
     assert s[GEN ** EX_AT] == GEN ** XT_SWT
     xd = ss_flush(s[GEN ** EX_XD], src, s[GEN ** EX_XF], p)
     xr = ss_final(xd)
+    tr = as_take(src, p, GEN ** 2)
     w = ex_at(src, p * GEN ** 32)
     nd = sc_count(w, 0, SC_MAXN)
     q = p * GEN ** 36
-    ex_skip_to(t, q, q * nd ** 32, GEN ** XT_CIDX)
-    t[GEN ** EX_RUN] = 1
+    al = s[GEN ** EX_AL]
+    a2 = al * al
+    a4 = a2 * a2
+    a9 = a4 * a4 * al
+    e3 = s[GEN ** (EX_KEY + 1)] + a9 * (tr[1] + al * (tr[GEN] + al * nd))
+    ex_ctl(t, q, GEN ** XT_CREF, nd)
     t[GEN ** EX_XF] = 1
     t[GEN ** EX_XD] = xd
     t[GEN ** EX_XR] = xr[0]
     t[GEN ** (EX_XR + 1)] = xr[1]
-    ex_keep(s, t, EX_END, EX_THEN + 1, EX_XF, EX_XD + 1, EX_XR, EX_XR + 2, 0, 0, 0, 0, 0, 0)
+    t[GEN ** EX_KEY] = s[GEN ** EX_KEY] * (s[GEN ** EX_Z] + e3) * s[GEN ** EX_FPH]
+    t[GEN ** (EX_KEY + 1)] = nd
+    ex_keep(s, t, EX_XF, EX_XD + 1, EX_XR, EX_XR + 2, EX_KEY, EX_KEY + 2, 0, 0, 0, 0, 0, 0)
+    return 1
+
+
+def ex_cref(src, kb, s, t):
+    # The prover's count of a swap's core references (one at least, at most 64 and those left), each a factor of
+    # FP_op: tag 5 of piece 4's Op::elements, (5, g^i, the reference), i its index (g^|refs| / those left, then up).
+    p = s[1]
+    run = s[GEN ** EX_RUN]
+    assert s[GEN ** EX_AT] == GEN ** XT_CREF
+    nb = hint_witness("ex_nb")
+    assert log(nb) < 65
+    ss_le(GEN, nb)
+    ss_le(nb, run)
+    al = s[GEN ** EX_AL]
+    z = s[GEN ** EX_Z]
+    i0 = s[GEN ** (EX_KEY + 1)] / run
+    fp = HeapBuf(66)
+    fp[1] = s[GEN ** EX_KEY]
+    for ig in mul_range(1, nb):
+        d = as_take(src, p * ig ** 32, GEN ** 2)
+        e5 = ((d[GEN] * al + d[1]) * al + i0 * ig) * al + 5
+        fp[ig * GEN] = fp[ig] * (z + e5)
+    np = p * nb ** 32
+    r2 = run / nb
+    if r2 == 1:
+        ex_ctl(t, np, GEN ** XT_CIDX, 1)
+    else:
+        ex_ctl(t, np, GEN ** XT_CREF, r2)
+    t[GEN ** EX_KEY] = fp[nb]
+    ex_keep(s, t, EX_KEY, EX_KEY + 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
     return 1
 
 
@@ -697,8 +854,9 @@ def ex_lo(c: Const):
 
 def ex_refk(src, q, tag, kg, al, k: Const):
     # The reference at q of kind k: its content's length, its element (position tag, kind, content), where the next
-    # begins. A content address names a class with an addressing rule (none of them forbidden in the closure).
-    o = StackBuf(3)
+    # begins; whether it names a trader pre-balance (a content address of class 0x0061), and its address. A content
+    # address names a class with an addressing rule (none of them forbidden in the closure).
+    o = StackBuf(6)
     if const(k == 0):
         w = ex_at(src, q)
         assert w[4] == 1
@@ -710,11 +868,22 @@ def ex_refk(src, q, tag, kg, al, k: Const):
         o[0] = GEN ** 34
         o[1] = ex_phi9(al, tag, kg, ci, a[1], a[GEN], 0, 0, 0, 0)
         o[2] = q * GEN ** 38
+        if ci == GEN ** 3:
+            o[3] = 1
+            o[4] = a[1]
+            o[5] = a[GEN]
+        else:
+            o[3] = 0
+            o[4] = 0
+            o[5] = 0
     if const(k == 1):
         d = as_take(src, q * GEN ** 4, GEN ** 2)
         o[0] = GEN ** 32
         o[1] = ex_phi9(al, tag, kg, d[1], d[GEN], 0, 0, 0, 0, 0)
         o[2] = q * GEN ** 36
+        o[3] = 0
+        o[4] = 0
+        o[5] = 0
     if const(k == 2):
         g = as_take(src, q * GEN ** 4, GEN ** 2)
         dv = as_take(src, q * GEN ** 36, GEN ** 2)
@@ -726,12 +895,18 @@ def ex_refk(src, q, tag, kg, al, k: Const):
         o[0] = GEN ** 104
         o[1] = ex_phi9(al, tag, kg, g[1], g[GEN], dv[1], dv[GEN], pos, fd[1], fd[GEN])
         o[2] = q * GEN ** 108
+        o[3] = 0
+        o[4] = 0
+        o[5] = 0
     if const(k == 3):
         d = as_take(src, q * GEN ** 4, GEN ** 2)
         o[0] = GEN ** 32
         o[1] = ex_phi9(al, tag, kg, d[1], d[GEN], 0, 0, 0, 0, 0)
         o[2] = q * GEN ** 36
-    return o[0], o[1], o[2]
+        o[3] = 0
+        o[4] = 0
+        o[5] = 0
+    return o[0], o[1], o[2], o[3], o[4], o[5]
 
 
 def ex_ref(src, q, tag, al):
@@ -743,18 +918,19 @@ def ex_ref(src, q, tag, al):
     assert w[1] == GEN ** 61 * kg
     assert w[2] == 1
     assert w[3] == GEN
-    ln, f, nq = match(log(kg), range(0, 4), lambda k: ex_refk(src, q, tag, kg, al, k))
-    return kg, ln, f, nq
+    ln, f, nq, nm, n0, n1 = match(log(kg), range(0, 4), lambda k: ex_refk(src, q, tag, kg, al, k))
+    return kg, ln, f, nq, nm, n0, n1
 
 
-def ex_order(src, qa, ka, qb, kg, ln):
-    # The reference at qa is below the one at qb as encoded bytes (PreEClosureIndex's strict order): a smaller kind,
-    # or the same kind and its content smaller at the first byte they differ (the prover's cell and byte), within it.
+def ex_order(sa, qa, ka, sb, qb, kg, ln):
+    # The reference at qa of sa is below the one at qb of sb as encoded bytes (PreEClosureIndex's strict order): a
+    # smaller kind, or the same kind and its content smaller at the first byte they differ (the prover's cell and
+    # byte), within it.
     ha = HeapBuf(16)
     hb = HeapBuf(16)
     if ka == kg:
-        a = as_take(src, qa * GEN ** 4, GEN ** 7)
-        b = as_take(src, qb * GEN ** 4, GEN ** 7)
+        a = as_take(sa, qa * GEN ** 4, GEN ** 7)
+        b = as_take(sb, qb * GEN ** 4, GEN ** 7)
         jc = hint_witness("ex_jc")
         assert log(jc) < 7
         if jc != 1:
@@ -777,37 +953,44 @@ def ex_order(src, qa, ka, qb, kg, ln):
     return 1
 
 
-def ex_cidx(src, kb, s, t):
-    # The closure index (0x0041): at most MAX_CLOSURE_REFS references, strictly ascending, each a factor of the
-    # references' fingerprint; B ends with it, and b with it. The parent's reference (the prover's index), a
-    # single-root or a conditional claim's, its encoding's plain BLAKE3 stated. T° begins: the trader fold's cells.
-    p = s[1]
-    assert s[GEN ** EX_AT] == GEN ** XT_CIDX
-    w = ex_at(src, p)
-    sc_cls(w, 0, 0, 65)
-    nr = sc_u32(w, 4)
-    ss_le(nr, GEN ** EX_CLOMAX)
-    al = s[GEN ** EX_AL]
-    z = s[GEN ** EX_Z]
-    rp = HeapBuf(66)
-    rk = HeapBuf(66)
-    rl = HeapBuf(66)
-    fr = HeapBuf(66)
-    rp[1] = p * GEN ** 8
-    fr[1] = s[GEN ** EX_FPR]
-    if nr != 1:
-        for ig in mul_range(1, nr):
-            q = rp[ig]
-            kg, ln, f, nq = ex_ref(src, q, nr / ig, al)
-            rk[ig] = kg
-            rl[ig] = ln
-            fr[ig * GEN] = fr[ig] * (z + f)
-            rp[ig * GEN] = nq
-            if ig != 1:
-                done = ex_order(src, rp[ig / GEN], rk[ig / GEN], q, kg, ln)
-    qe = rp[nr]
-    bd = ss_flush(s[GEN ** EX_BD], src, s[GEN ** EX_BF], qe)
-    bb = ss_final(bd)
+def ex_pnot(src, kb, rp, rk, rl, nr):
+    # P's parent reference is not in the closure (Core's ParentReferenceNotInClosure): its encoding (a single-root
+    # claim's 00 3e 00 01 claim_ref, or a conditional claim's 00 3f 00 01 G DevID position fulfillment_id) the prover's,
+    # at byte 16 of a buffer of its own, its envelope checked and its plain BLAKE3 stated (the carry compares it with
+    # F_claim's); the prover's insertion index ix in 0..nr, the reference before it below it and the one at it above
+    # it in the closure's strict order: with the references strictly ascending, none is it.
+    pb = HeapBuf(10)
+    hint_witness(pb[0:10], "ex_pb")
+    assert pb[1] == 0
+    kp = hint_witness("ex_pk")
+    assert (kp + GEN) * (kp + GEN ** 2) == 0
+    w = ex_at(pb, GEN ** 16)
+    assert w[0] == 1
+    assert w[1] == GEN ** 61 * kp
+    assert w[2] == 1
+    assert w[3] == GEN
+    lb = StackBuf(2)
+    if kp == GEN:
+        lb[0] = GEN ** 36
+        lb[1] = GEN ** 32
+    else:
+        lb[0] = GEN ** 108
+        lb[1] = GEN ** 104
+    pr0 = ss_run(kb * GEN ** XK_E0, pb, GEN ** 16, lb[0])
+    pr = ss_final(pr0)
+    ix = hint_witness("ex_ix")
+    assert log(ix) < 65
+    ss_le(ix, nr)
+    if ix != 1:
+        done = ex_order(src, rp[ix / GEN], rk[ix / GEN], pb, GEN ** 16, kp, lb[1])
+    if ix != nr:
+        done2 = ex_order(pb, GEN ** 16, kp, src, rp[ix], rk[ix], rl[ix])
+    return pr[0], pr[1]
+
+
+def ex_pin(src, kb, rp, rk, nr):
+    # P's parent reference is in the closure: the reference at the prover's index jp, a single-root or a conditional
+    # claim's, its encoding's plain BLAKE3 stated (the carry compares it with F_claim's).
     jp = hint_witness("ex_jp")
     assert log(jp) < 64
     ss_le(jp * GEN, nr)
@@ -820,6 +1003,67 @@ def ex_cidx(src, kb, s, t):
         lb[0] = GEN ** 108
     pr0 = ss_run(kb * GEN ** XK_E0, src, rp[jp], lb[0])
     pr = ss_final(pr0)
+    return pr[0], pr[1]
+
+
+def ex_cidx(src, kb, s, t):
+    # The closure index (0x0041): at most MAX_CLOSURE_REFS references, strictly ascending, each a factor of the
+    # references' fingerprint; B ends with it, and b with it. Each content address of class 0x0061 (a trader
+    # pre-balance) a factor of FP_op: tag 9 of piece 4's Op::elements, (9, g^j, its address), j its index among them.
+    # Whether P's parent reference is among the references (the prover's bit, ex_pin or ex_pnot), its encoding's plain
+    # BLAKE3 stated. T° begins: the trader fold's cells.
+    p = s[1]
+    assert s[GEN ** EX_AT] == GEN ** XT_CIDX
+    w = ex_at(src, p)
+    sc_cls(w, 0, 0, 65)
+    nr = sc_u32(w, 4)
+    ss_le(nr, GEN ** EX_CLOMAX)
+    al = s[GEN ** EX_AL]
+    z = s[GEN ** EX_Z]
+    rp = HeapBuf(66)
+    rk = HeapBuf(66)
+    rl = HeapBuf(66)
+    fr = HeapBuf(66)
+    fn = HeapBuf(66)
+    nn = HeapBuf(66)
+    rp[1] = p * GEN ** 8
+    fr[1] = s[GEN ** EX_FPR]
+    fn[1] = s[GEN ** EX_KEY]
+    nn[1] = 1
+    if nr != 1:
+        for ig in mul_range(1, nr):
+            q = rp[ig]
+            kg, ln, f, nq, nm, n0, n1 = ex_ref(src, q, nr / ig, al)
+            rk[ig] = kg
+            rl[ig] = ln
+            fr[ig * GEN] = fr[ig] * (z + f)
+            rp[ig * GEN] = nq
+            if nm == 1:
+                fn[ig * GEN] = fn[ig] * (z + ((n1 * al + n0) * al + nn[ig]) * al + 9)
+                nn[ig * GEN] = nn[ig] * GEN
+            else:
+                fn[ig * GEN] = fn[ig]
+                nn[ig * GEN] = nn[ig]
+            if ig != 1:
+                done = ex_order(src, rp[ig / GEN], rk[ig / GEN], src, q, kg, ln)
+    qe = rp[nr]
+    bd = ss_flush(s[GEN ** EX_BD], src, s[GEN ** EX_BF], qe)
+    bb = ss_final(bd)
+    mb = hint_witness("ex_mb")
+    assert mb * mb == mb
+    pr = StackBuf(2)
+    if mb == 1:
+        a0, a1 = ex_pin(src, kb, rp, rk, nr)
+        pr[0] = a0
+        pr[1] = a1
+    else:
+        b0, b1 = ex_pnot(src, kb, rp, rk, rl, nr)
+        pr[0] = b0
+        pr[1] = b1
+    t[GEN ** EX_KEY] = fn[nr]
+    t[GEN ** (EX_KEY + 1)] = s[GEN ** (EX_KEY + 1)]
+    t[GEN ** (EX_KEY + 2)] = nn[nr]
+    t[GEN ** (EX_KEY + 3)] = mb
     ex_ctl(t, qe, GEN ** XT_TC, 1)
     t[GEN ** EX_BF] = 1
     t[GEN ** EX_BD] = bd
@@ -848,7 +1092,7 @@ def ex_cidx(src, kb, s, t):
             sb[GEN ** i] = s[GEN ** (EX_E + 1)]
         else:
             sb[GEN ** i] = 0
-    ex_keep(s, t, EX_BF, EX_BD + 1, EX_BB, EX_BB + 2, EX_FPR, EX_FPR + 1, EX_NR, EX_PREF + 2, EX_SFB, EX_SFB + SF_STW, 0, 0)
+    ex_keep(s, t, EX_BF, EX_BD + 1, EX_BB, EX_BB + 2, EX_FPR, EX_FPR + 1, EX_NR, EX_PREF + 2, EX_SFB, EX_SFB + SF_STW, EX_KEY, EX_KEY + 4)
     return 1
 
 
@@ -865,39 +1109,56 @@ def ex_tc(src, kb, s, t):
     assert log(sa) < 2
     done = match(log(sa), range(0, 1), lambda k: sf_head(src, kf, sb, tb), range(1, 2), lambda k: sf_entry(src, kf, sb, tb))
     # A mutation's or a read's (kind, key, pre, post), a read's value both, an item of the trader balances (piece 7);
-    # its class is the one the fold's entry checked.
+    # its class is the one the fold's entry checked. Each entry's element a factor of FP_op: tag 7 of piece 4's
+    # Op::elements, (7, g^k, g^kind, four values: a mutation's key, pre, post, zero; a read's key, value, zero, zero; a
+    # relationship's G, DevID, vault, base), k its index (g^|entries| / those left). T°'s head gives g^|entries|.
     hb = HeapBuf(9)
+    c7 = HeapBuf(11)
     rl = StackBuf(1)
     if sa == GEN ** FT_ENTRY:
         w = ex_at(src, p)
         cg = w[1] / GEN ** 78
+        v = as_take(src, p * GEN ** 4, GEN ** 8)
+        c7[1] = 7
+        c7[GEN] = s[GEN ** (EX_KEY + 1)] / sb[GEN ** SF_RUN]
+        c7[GEN ** 2] = cg
         hb[1] = 0
         hb[GEN ** 8] = 0
         if cg == 1:
-            v = as_take(src, p * GEN ** 4, GEN ** 6)
             hb[GEN] = 0
             for i in unroll(0, 6):
                 hb[GEN ** (2 + i)] = v[GEN ** i]
+                c7[GEN ** (3 + i)] = v[GEN ** i]
+            c7[GEN ** 9] = 0
+            c7[GEN ** 10] = 0
             rl[0] = ss_run(s[GEN ** EX_RL], hb, GEN ** 16, GEN ** 112)
         elif cg == GEN:
-            v = as_take(src, p * GEN ** 4, GEN ** 4)
             hb[GEN] = 1
             for i in unroll(0, 4):
                 hb[GEN ** (2 + i)] = v[GEN ** i]
+                c7[GEN ** (3 + i)] = v[GEN ** i]
             hb[GEN ** 6] = v[GEN ** 2]
             hb[GEN ** 7] = v[GEN ** 3]
+            for i in unroll(0, 4):
+                c7[GEN ** (7 + i)] = 0
             rl[0] = ss_run(s[GEN ** EX_RL], hb, GEN ** 16, GEN ** 112)
         else:
+            for i in unroll(0, 8):
+                c7[GEN ** (3 + i)] = v[GEN ** i]
             rl[0] = s[GEN ** EX_RL]
+        t[GEN ** EX_KEY] = s[GEN ** EX_KEY] * (s[GEN ** EX_Z] + ex_hz(s[GEN ** EX_AL], c7, 11))
+        t[GEN ** (EX_KEY + 1)] = s[GEN ** (EX_KEY + 1)]
     else:
         rl[0] = s[GEN ** EX_RL]
+        t[GEN ** EX_KEY] = s[GEN ** EX_KEY]
+        t[GEN ** (EX_KEY + 1)] = tb[GEN ** SF_RUN]
     t[GEN ** EX_RL] = rl[0]
     np = tb[1]
     if tb[GEN ** SF_AT] == GEN ** FT_DONE:
         ex_ctl(t, np, GEN ** XT_VN, s[GEN ** EX_RUN])
     else:
         ex_ctl(t, np, GEN ** XT_TC, s[GEN ** EX_RUN])
-    ex_keep(s, t, EX_SFB, EX_SFB + SF_STW, EX_RL, EX_RL + 1, 0, 0, 0, 0, 0, 0, 0, 0)
+    ex_keep(s, t, EX_SFB, EX_SFB + SF_STW, EX_RL, EX_RL + 1, EX_KEY, EX_KEY + 2, 0, 0, 0, 0, 0, 0)
     return 1
 
 
@@ -919,6 +1180,23 @@ def ex_vn(src, kb, s, t):
     # is done); the records' digests' stream, which carried them, empty again (no record is read before this).
     bd = ss_final(s[GEN ** EX_RL])
     t[GEN ** EX_RL] = kb * GEN ** XK_E0
+    # T°'s head element, a factor of FP_op: tag 6 of piece 4's Op::elements, (6, G, DevID, position, pre-root, c_T°,
+    # folds (T°'s fold is checked, so 1), the fold, g^|entries|, g^|cores|, g^|named pre-balances|). FP_op and the
+    # membership bit move to the fold's entries-left and has-previous cells (dead from here on): the F key's cells
+    # carry each DLV core's work.
+    c6 = HeapBuf(16)
+    c6[1] = 6
+    for i in unroll(0, 7):
+        c6[GEN ** (1 + i)] = sb[GEN ** (SF_G + i)]
+    c6[GEN ** 8] = ct[0]
+    c6[GEN ** 9] = ct[1]
+    c6[GEN ** 10] = 1
+    c6[GEN ** 11] = sb[GEN ** SF_RR]
+    c6[GEN ** 12] = sb[GEN ** (SF_RR + 1)]
+    c6[GEN ** 13] = s[GEN ** (EX_KEY + 1)]
+    c6[GEN ** 14] = n
+    c6[GEN ** 15] = s[GEN ** (EX_KEY + 2)]
+    fo = s[GEN ** EX_KEY] * (s[GEN ** EX_Z] + ex_hz(s[GEN ** EX_AL], c6, 16))
     ex_ctl(t, p * GEN ** 4, GEN ** XT_VC, n)
     t[GEN ** EX_GM] = gm
     t[GEN ** EX_CT] = ct[0]
@@ -935,6 +1213,10 @@ def ex_vn(src, kb, s, t):
             tb[GEN ** i] = bd[0]
         elif const(i == SF_AT):
             tb[GEN ** i] = bd[1]
+        elif const(i == SF_RUN):
+            tb[GEN ** i] = fo
+        elif const(i == SF_HAS):
+            tb[GEN ** i] = s[GEN ** (EX_KEY + 3)]
         else:
             tb[GEN ** i] = sb[GEN ** i]
     ex_keep(s, t, EX_GM, EX_GM + 1, EX_CT, EX_CT + 2, EX_VPH, EX_VPV + 2, EX_SFB, EX_SFB + SF_STW, EX_RL, EX_RL + 1, 0, 0)
@@ -944,8 +1226,12 @@ def ex_vn(src, kb, s, t):
 def ex_vc(src, kb, s, t):
     # A DLV core's head (0x0052): its vault id above the previous core's; its entries' count (one at least, at most
     # MAX_CORE_ENTRIES); c_V's stream begins. Its leg: a one-leg operation's (the settlement's own), or, on a route,
-    # this vault's hop (the parent root and setup ref the prover's), a factor of the cores' fingerprint.
-    rr = HeapBuf(4)
+    # this vault's hop (its index and fields the prover's), its element a factor of the cores' hop fingerprint, which
+    # the hops' must equal (ex_pee). The core's product (piece 5's FP_op of its vault side) begins with its hop's
+    # element (a one-hop swap's the hops' fingerprint, its one factor; a close's or a release's none: one); its
+    # element (tag 8 of piece 4's Op::elements) without c_V; g^|entries|.
+    rr = HeapBuf(11)
+    c4 = HeapBuf(14)
     p = s[1]
     assert s[GEN ** EX_AT] == GEN ** XT_VC
     w = ex_at(src, p)
@@ -956,25 +1242,48 @@ def ex_vc(src, kb, s, t):
     w2 = ex_at(src, p * GEN ** 164)
     ne = sc_count(w2, 0, SF_MAXN)
     lg = HeapBuf(6)
+    pj = StackBuf(1)
+    al = s[GEN ** EX_AL]
     if s[GEN ** EX_NH] == GEN:
         for i in unroll(0, 6):
             lg[GEN ** i] = s[GEN ** (EX_LEG + i)]
         t[GEN ** EX_FPC] = s[GEN ** EX_FPC]
+        pj[0] = s[GEN ** EX_FPH]
     else:
-        hint_witness(rr[0:4], "ex_rr")
+        hint_witness(rr[0:11], "ex_rr")
         lg[1] = v[1]
         lg[GEN] = v[GEN]
         for i in unroll(0, 4):
-            lg[GEN ** (2 + i)] = rr[GEN ** i]
-        f = ex_phi6(s[GEN ** EX_AL], lg[1], lg[GEN], lg[GEN ** 2], lg[GEN ** 3], lg[GEN ** 4], lg[GEN ** 5])
-        t[GEN ** EX_FPC] = s[GEN ** EX_FPC] * (s[GEN ** EX_Z] + f)
+            lg[GEN ** (2 + i)] = rr[GEN ** (1 + i)]
+        c4[1] = 4
+        c4[GEN] = rr[1]
+        c4[GEN ** 2] = v[1]
+        c4[GEN ** 3] = v[GEN]
+        for i in unroll(0, 10):
+            c4[GEN ** (4 + i)] = rr[GEN ** (1 + i)]
+        f = s[GEN ** EX_Z] + ex_hz(al, c4, 14)
+        t[GEN ** EX_FPC] = s[GEN ** EX_FPC] * f
+        pj[0] = f
     for i in unroll(0, 6):
         t[GEN ** (EX_LEG + i)] = lg[GEN ** i]
     # The fold's start: the pre-root, the trader and the base as elements, nothing failed yet.
     pr = as_take(src, p * GEN ** 36, GEN ** 2)
     gd = as_take(src, p * GEN ** 68, GEN ** 4)
     bs = as_take(src, p * GEN ** 132, GEN ** 2)
-    al = s[GEN ** EX_AL]
+    c8 = HeapBuf(12)
+    c8[1] = 8
+    c8[GEN] = s[GEN ** EX_NH] / s[GEN ** EX_RUN]
+    c8[GEN ** 2] = v[1]
+    c8[GEN ** 3] = v[GEN]
+    c8[GEN ** 4] = pr[1]
+    c8[GEN ** 5] = pr[GEN]
+    for i in unroll(0, 4):
+        c8[GEN ** (6 + i)] = gd[GEN ** i]
+    c8[GEN ** 10] = bs[1]
+    c8[GEN ** 11] = bs[GEN]
+    t[GEN ** EX_KEY] = ne
+    t[GEN ** (EX_KEY + 1)] = ex_hz(al, c8, 12)
+    t[GEN ** (EX_KEY + 2)] = pj[0]
     t[GEN ** EX_DP] = pr[1]
     t[GEN ** (EX_DP + 1)] = pr[GEN]
     t[GEN ** EX_DI] = ((gd[GEN ** 3] * al + gd[GEN ** 2]) * al + gd[GEN]) * al + gd[1]
@@ -993,7 +1302,7 @@ def ex_vc(src, kb, s, t):
     t[GEN ** (EX_KP + 1)] = 0
     t[GEN ** EX_KH] = 1
     t[GEN ** EX_VRUN] = ne
-    ex_keep(s, t, EX_VF, EX_VD + 1, EX_LEG, EX_LEG + 6, EX_VPH, EX_VRUN + 1, EX_FPC, EX_FPC + 1, EX_DP, EX_DO + 1, 0, 0)
+    ex_keep(s, t, EX_VF, EX_VD + 1, EX_LEG, EX_LEG + 6, EX_VPH, EX_VRUN + 1, EX_FPC, EX_FPC + 1, EX_DP, EX_DO + 1, EX_KEY, EX_KEY + 3)
     return 1
 
 
@@ -1177,7 +1486,7 @@ def ex_dfold(src, kb, s, t, k0, k1, pc, cg, a0, a1, b0, b1, o0, o1):
 
 def ex_pee(kb, s, x, cv0, cv1, gm):
     # P(E) ends where its length said; E recomputed (RecomputeE: the single-vault form for one leg, the route form
-    # for two or more, over b, c_T°, X_route and the legs) is P's. On a route the cores' legs are the hops'.
+    # for two or more, over b, c_T°, X_route and the legs) is P's. On a route the cores' hops are the hops.
     assert x == s[GEN ** EX_PRE1]
     eb = HeapBuf(16)
     eb[1] = 0
@@ -1226,6 +1535,8 @@ def ex_ve(src, kb, s, t):
     cb = HeapBuf(4)
     db = HeapBuf(10)
     leaf_m = HeapBuf(4)
+    c10 = HeapBuf(12)
+    pb = HeapBuf(4)
     p = s[1]
     run = s[GEN ** EX_RUN]
     vr = s[GEN ** EX_VRUN]
@@ -1253,6 +1564,36 @@ def ex_ve(src, kb, s, t):
     t[GEN ** EX_DV] = rv
     np = pc * GEN ** 8196
     v2 = vr / GEN
+    # The entry's element (piece 5's tag 10: 10, g^j, g^k, g^kind, four values as T°'s entries), a factor of the core's
+    # product; j the core's index (g^|cores| / those left), k the entry's (g^|entries| / those left).
+    al = s[GEN ** EX_AL]
+    z = s[GEN ** EX_Z]
+    gj = s[GEN ** EX_NH] / run
+    ev = as_take(src, p * GEN ** 4, GEN ** 8)
+    c10[1] = 10
+    c10[GEN] = gj
+    c10[GEN ** 2] = s[GEN ** EX_KEY] / vr
+    c10[GEN ** 3] = cg
+    if cg == 1:
+        for i in unroll(0, 6):
+            c10[GEN ** (4 + i)] = ev[GEN ** i]
+        c10[GEN ** 10] = 0
+        c10[GEN ** 11] = 0
+    elif cg == GEN:
+        for i in unroll(0, 4):
+            c10[GEN ** (4 + i)] = ev[GEN ** i]
+        for i in unroll(0, 4):
+            c10[GEN ** (8 + i)] = 0
+    else:
+        for i in unroll(0, 8):
+            c10[GEN ** (4 + i)] = ev[GEN ** i]
+    pj = s[GEN ** (EX_KEY + 2)] * (z + ex_hz(al, c10, 12))
+    sb = s * GEN ** EX_SFB
+    tb = t * GEN ** EX_SFB
+    t[GEN ** EX_KEY] = s[GEN ** EX_KEY]
+    t[GEN ** (EX_KEY + 1)] = s[GEN ** (EX_KEY + 1)]
+    tb[GEN ** SF_CF] = sb[GEN ** SF_CF]
+    tb[GEN ** SF_CD] = sb[GEN ** SF_CD]
     t[GEN ** EX_KP] = k0
     t[GEN ** (EX_KP + 1)] = k1
     t[GEN ** EX_KH] = GEN
@@ -1291,12 +1632,33 @@ def ex_ve(src, kb, s, t):
         db[GEN ** 8] = t[GEN ** EX_DO]
         db[GEN ** 9] = 0
         t[GEN ** EX_DS] = ss_run(s[GEN ** EX_DS], db, GEN ** 16, GEN ** 128)
+        # The core's element completed with c_V (tag 8: al^12 c_V's cells), a factor of FP_op and of the core's
+        # product; [g^j, the product] an item of the cores' products, in the records' digests' stream (empty from T°'s
+        # end to the first record). After the last core their digest moves to the fold's previous-key cells.
+        a2 = al * al
+        a4 = a2 * a2
+        e8 = s[GEN ** (EX_KEY + 1)] + a4 * a4 * a4 * (cv[0] + al * cv[1])
+        pf = pj * (z + e8)
+        tb[GEN ** SF_RUN] = sb[GEN ** SF_RUN] * (z + e8)
+        t[GEN ** (EX_KEY + 2)] = pf
+        pb[1] = 0
+        pb[GEN] = gj
+        pb[GEN ** 2] = pf
+        pb[GEN ** 3] = 0
+        pl = ss_run(s[GEN ** EX_RL], pb, GEN ** 16, GEN ** 32)
         r2 = run / GEN
         if r2 == 1:
             done = ex_pee(kb, s, np, cv[0], cv[1], gm)
             ex_ctl(t, np, GEN ** XT_WHEAD, 1)
+            pd = ss_final(pl)
+            tb[GEN ** SF_PV] = pd[0]
+            tb[GEN ** (SF_PV + 1)] = pd[1]
+            t[GEN ** EX_RL] = kb * GEN ** XK_E0
         else:
             ex_ctl(t, np, GEN ** XT_VC, r2)
+            tb[GEN ** SF_PV] = sb[GEN ** SF_PV]
+            tb[GEN ** (SF_PV + 1)] = sb[GEN ** (SF_PV + 1)]
+            t[GEN ** EX_RL] = pl
         t[GEN ** EX_VF] = 1
         t[GEN ** EX_VD] = vd
         t[GEN ** EX_CV] = cv[0]
@@ -1314,7 +1676,12 @@ def ex_ve(src, kb, s, t):
         t[GEN ** EX_SC] = s[GEN ** EX_SC]
         t[GEN ** EX_GM] = s[GEN ** EX_GM]
         t[GEN ** EX_DS] = s[GEN ** EX_DS]
-    ex_keep(s, t, EX_VF, EX_VD + 1, EX_GM, EX_SC + 1, EX_KP, EX_VRUN + 1, EX_CV, EX_CV + 2, EX_DR, EX_DS + 1, 0, 0)
+        t[GEN ** (EX_KEY + 2)] = pj
+        tb[GEN ** SF_RUN] = sb[GEN ** SF_RUN]
+        tb[GEN ** SF_PV] = sb[GEN ** SF_PV]
+        tb[GEN ** (SF_PV + 1)] = sb[GEN ** (SF_PV + 1)]
+        t[GEN ** EX_RL] = s[GEN ** EX_RL]
+    ex_keep9(s, t, EX_VF, EX_VD + 1, EX_GM, EX_SC + 1, EX_KP, EX_VRUN + 1, EX_CV, EX_CV + 2, EX_DR, EX_DS + 1, EX_RL, EX_RL + 1, EX_KEY, EX_KEY + 3, EX_SFB + SF_RUN, EX_SFB + SF_PV + 2, 0, 0)
     return 1
 
 
@@ -1771,7 +2138,7 @@ def ex_steps(src, kb, sts, n):
         t = s * GEN ** 128
         op = hint_witness("ex_op")
         assert log(op) < EX_NARMS
-        done = match(log(op), range(0, 1), lambda k: ex_head(src, kb, s, t), range(1, 2), lambda k: ex_skip(src, kb, s, t), range(2, 3), lambda k: ex_ftail(src, kb, s, t), range(3, 4), lambda k: ex_fsig(src, kb, s, t), range(4, 5), lambda k: ex_phead(src, kb, s, t), range(5, 6), lambda k: ex_pend(src, kb, s, t), range(6, 7), lambda k: ex_whead(src, kb, s, t), range(7, 8), lambda k: ex_wit(src, kb, s, t), range(8, 9), lambda k: ex_chead(src, kb, s, t), range(9, 10), lambda k: ex_clo(src, kb, s, t), range(10, 11), lambda k: ex_rhead(src, kb, s, t), range(11, 12), lambda k: ex_rec(src, kb, s, t), range(12, 13), lambda k: ex_rece(src, kb, s, t), range(13, 14), lambda k: ex_proofh(src, kb, s, t), range(14, 15), lambda k: ex_chain(src, kb, s, t), range(15, 16), lambda k: ex_ptail(src, kb, s, t), range(16, 17), lambda k: ex_fset(src, kb, s, t), range(17, 18), lambda k: ex_pe(src, kb, s, t), range(18, 19), lambda k: ex_hop(src, kb, s, t), range(19, 20), lambda k: ex_swt(src, kb, s, t), range(20, 21), lambda k: ex_cidx(src, kb, s, t), range(21, 22), lambda k: ex_tc(src, kb, s, t), range(22, 23), lambda k: ex_vn(src, kb, s, t), range(23, 24), lambda k: ex_vc(src, kb, s, t), range(24, 25), lambda k: ex_ve(src, kb, s, t), range(25, 26), lambda k: ex_cloe(src, kb, s, t), range(26, 27), lambda k: ex_stail(src, kb, s, t), range(27, 28), lambda k: ex_send(src, kb, s, t))
+        done = match(log(op), range(0, 1), lambda k: ex_head(src, kb, s, t), range(1, 2), lambda k: ex_skip(src, kb, s, t), range(2, 3), lambda k: ex_ftail(src, kb, s, t), range(3, 4), lambda k: ex_fsig(src, kb, s, t), range(4, 5), lambda k: ex_phead(src, kb, s, t), range(5, 6), lambda k: ex_pend(src, kb, s, t), range(6, 7), lambda k: ex_whead(src, kb, s, t), range(7, 8), lambda k: ex_wit(src, kb, s, t), range(8, 9), lambda k: ex_chead(src, kb, s, t), range(9, 10), lambda k: ex_clo(src, kb, s, t), range(10, 11), lambda k: ex_rhead(src, kb, s, t), range(11, 12), lambda k: ex_rec(src, kb, s, t), range(12, 13), lambda k: ex_rece(src, kb, s, t), range(13, 14), lambda k: ex_proofh(src, kb, s, t), range(14, 15), lambda k: ex_chain(src, kb, s, t), range(15, 16), lambda k: ex_ptail(src, kb, s, t), range(16, 17), lambda k: ex_fset(src, kb, s, t), range(17, 18), lambda k: ex_pe(src, kb, s, t), range(18, 19), lambda k: ex_hop(src, kb, s, t), range(19, 20), lambda k: ex_swt(src, kb, s, t), range(20, 21), lambda k: ex_cidx(src, kb, s, t), range(21, 22), lambda k: ex_tc(src, kb, s, t), range(22, 23), lambda k: ex_vn(src, kb, s, t), range(23, 24), lambda k: ex_vc(src, kb, s, t), range(24, 25), lambda k: ex_ve(src, kb, s, t), range(25, 26), lambda k: ex_cloe(src, kb, s, t), range(26, 27), lambda k: ex_stail(src, kb, s, t), range(27, 28), lambda k: ex_send(src, kb, s, t), range(28, 29), lambda k: ex_cref(src, kb, s, t))
     return 1
 
 
@@ -1873,7 +2240,7 @@ def ex_segment():
     raw = HeapBuf(EX_STW)
     sw = HeapBuf(EX_NSTR * SS_SW)
     fs = HeapBuf(EX_STW)
-    fb = HeapBuf(45)
+    fb = HeapBuf(49)
     io = StackBuf(2)
     oo = StackBuf(2)
     kb = ex_consts()
@@ -2022,8 +2389,13 @@ def ex_segment():
         fb[GEN ** 41] = dsd[1]
         fb[GEN ** 42] = sb[GEN ** SF_P]
         fb[GEN ** 43] = sb[GEN ** SF_AT]
-        fb[GEN ** 44] = 0
-        e0, e1 = ss_hash(kb, fb, GEN ** (16 * 43))
+        # FP_op (tags 3 to 9), the cores' products' digest, whether P's parent reference is in the closure.
+        fb[GEN ** 44] = sb[GEN ** SF_RUN]
+        fb[GEN ** 45] = sb[GEN ** SF_PV]
+        fb[GEN ** 46] = sb[GEN ** (SF_PV + 1)]
+        fb[GEN ** 47] = sb[GEN ** SF_HAS]
+        fb[GEN ** 48] = 0
+        e0, e1 = ss_hash(kb, fb, GEN ** (16 * 47))
         oo[0] = e0
         oo[1] = e1
     else:
