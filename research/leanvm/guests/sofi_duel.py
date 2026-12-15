@@ -1556,10 +1556,10 @@ def dq_segment():
 
 
 def dq_statement(o):
-    # A segment's statement cells at o (eight): 21, the mark of a SoFi computed-escrow segment; 0; the digest it
+    # A segment's statement cells at o (eight): 24, the mark of a SoFi computed-escrow segment; 0; the digest it
     # starts from; the digest it ends at or, the last, the fact; first; last.
     fi, la, i0, i1, o0, o1 = dq_segment()
-    o[1] = 21
+    o[1] = 24
     o[GEN] = 0
     o[GEN ** 2] = i0
     o[GEN ** 3] = i1
