@@ -119,3 +119,38 @@ fn every_occupant_core_accepts_is_proven_and_every_one_it_refuses_is_not() {
     }
     eprintln!("SD worst at the bound: {worst_all}, under 2^24 by {}", GATE.saturating_sub(worst_all));
 }
+
+/// `x_cell`: a transcript outcome that is valid for another match, put at this vault's match cell. Core refuses it
+/// there (`NotThisCell`); this piece cannot, because the vault's cell is not in the bytes it reads. It proves here,
+/// and the proven F_duel names the other match's cell (the `K_match` its own `Y` and table derive), never the
+/// vault's.
+///
+/// Obligation on the consumer (the validation and ladder that read F_duel): its end-to-end test must refuse this
+/// exact row, comparing F_duel's `K_match` with the vault's match cell, with no SoFi position proof made from it.
+/// Until that test exists and passes, mandatory acceptance is not ready for game-settled (computed) escrow.
+#[test]
+fn a_result_from_another_matchs_cell_proves_naming_that_cell_and_the_consumer_must_refuse_it() {
+    StableProver::init();
+    let f = vector_fields(VECTOR).expect("the vector's fields");
+    let o = f["x_cell_bytes"];
+    let vault_cell: D32 = f["x_cell_cell"].try_into().expect("a cell");
+    let verdict = String::from_utf8_lossy(f["x_cell_verdict"]).to_string();
+    assert_eq!(verdict, "refused: NotThisCell", "Core refuses the row at the vault's cell");
+    let y: D32 = o[4..36].try_into().expect("Y");
+    let other_cell = dp::match_cell(&y, &o[36..36 + dp::TABLE_BYTES]);
+    assert_ne!(other_cell, vault_cell, "the row is another match's result");
+    let (r, _, p) = aggregation::sofi::duel::<StableProver>(o).expect("the occupant proves here");
+    let run = p.run().0.economic.expect("a run's statement");
+    assert!(p.run().1.verify_sofi(&p.run().0), "the run verifies");
+    assert_eq!((run.device[0], run.device[16]), (1, 1), "the run is the whole occupant");
+    assert_eq!(run.genesis, r.fact(), "the run states F_duel");
+    assert_eq!(r.match_cell, other_cell, "F_duel's K_match is the other match's cell");
+    assert_ne!(r.match_cell, vault_cell, "F_duel's K_match is not the vault's cell");
+    let cells = r.fact_cells();
+    let named: Vec<u8> = cells[4..6].iter().flat_map(|c| {
+        let mut b = c.c0.to_le_bytes().to_vec();
+        b.extend(c.c1.to_le_bytes());
+        b
+    }).collect();
+    assert_eq!(named, other_cell.to_vec(), "the fact's K_match cells are the other match's cell");
+}
