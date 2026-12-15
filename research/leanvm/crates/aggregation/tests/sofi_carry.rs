@@ -9,12 +9,15 @@
 //! under 2^24 committed words, each that verifies a signature at Core's signature bound (16,830 WOTS chain steps).
 //!
 //! Each leg's vault is bound to its creation (S1b): the creations Core accepted of the route's two vaults
-//! (`reserve_vectors/vectors/sofi_creation.bin`), T and X opened in the setups and legs' vaults node (mark 32, over the
-//! setups' run), which the carry takes in the setups' run's place; W is the carry's witness.
+//! (`reserve_vectors/vectors/sofi_creation.bin`), opened in the legs' creations chain over the setups' run, one child a
+//! node: each leg's values node (mark 32, X) then its statement node (mark 33, T). The carry takes the chain's end in
+//! the setups' run's place, opens the setups' fact and P's legs, and names W as its witness. Each chain node is held at
+//! least about 10% under 2^19 memory cells and 1.5M words under 2^24; `the_legs_creations_chain_at_cores_worst_case`
+//! measures the chain at ROUTE_MAX_LEGS escrow legs (`reserve_vectors/vectors/sofi_creation_escrow.bin`).
 //!
 //! `CA_ROWS=a,b` proves only those rows.
 use aggregation::EconomicKind;
-use aggregation::sofi::{CarryFactsWork, CarryVaultsWork, CarryWork, SofiWork, aggregate_sofi_work};
+use aggregation::sofi::{CarryFactsWork, CarryWork, SofiWork, aggregate_sofi_work};
 
 include!("common/sofi_carry_rows.rs");
 
@@ -43,20 +46,10 @@ fn a_realized_route_proves_its_carry_and_an_invalid_one_has_none() {
         assert!(fs.total_committed < GATE, "{name}: the facts node's words {}", fs.total_committed);
         worst_all = worst_all.max(fs.total_committed);
         eprintln!("CA {name:16} facts: committed={} prove_ms={fms} memory={} margin={}", fs.total_committed, fs.memory_used, GATE - fs.total_committed);
-        // The setups and the legs' vaults (mark 32): the setups' run, each leg's vault bound to its creation.
+        // The legs' creations chain over the setups' run: each leg's values (mark 32), then its statement (mark 33).
         let vs = vaults(&cr);
-        let vw = CarryVaultsWork { claim: &cr, setups: &sr, vaults: &vs, child: 0 };
-        let t = std::time::Instant::now();
-        let (vclaims, vproof, vst) = aggregate_sofi_work::<StableProver>(&[setups_run], SofiWork::CarryVaults(&vw))
-            .unwrap_or_else(|err| panic!("{name}: the setups and legs' vaults: {err}"));
-        let vms = t.elapsed().as_millis();
-        assert!(vproof.verify_sofi(&vclaims), "{name}: the vaults node verifies");
-        // W at cells 26 and 27: the statement's `parent` field in the carry layout.
-        assert_eq!(vclaims.economic.map(|e| (e.kind, e.parent)), Some((EconomicKind::SofiCarryVaults, ca::creations_digest(&vs))), "{name}");
-        assert!(vst.total_committed < GATE, "{name}: the vaults node's words {}", vst.total_committed);
-        worst_all = worst_all.max(vst.total_committed);
-        eprintln!("CA {name:16} vaults: committed={} prove_ms={vms} memory={} margin={}", vst.total_committed, vst.memory_used, GATE - vst.total_committed);
-        let pair_and_setups = [(fclaims, fproof), (vclaims, vproof)];
+        let end = chain(name, &sr, &vs, setups_run);
+        let pair_and_setups = [(fclaims, fproof), end];
         let work = CarryWork { claim: &cr, exercise: &xr, setups: &sr, vaults: &vs, parent: &parent, realized, children: [0, 1] };
         if name == "m_shared_setup" {
             assert!(verdict.contains("invalid"), "{name}: Core's verdict {verdict}");
@@ -95,4 +88,42 @@ fn a_realized_route_proves_its_carry_and_an_invalid_one_has_none() {
         eprintln!("CA {name:16} carry: committed={} prove_ms={ms} memory={} margin={}", s.total_committed, s.memory_used, GATE - s.total_committed);
     }
     eprintln!("CA worst at the bound: {worst_all}, under 2^24 by {}", GATE.saturating_sub(worst_all));
+}
+
+/// The legs' creations chain at Core's worst case: ROUTE_MAX_LEGS legs, each an escrow vault (signed terms at Core's
+/// largest, computed terms), over the setups' whole run of `m_route`. The chain's nodes read no object: X holds the
+/// terms' first 68 bytes (class, token, Y) whatever their length (the successor read and the terms' run read the rest,
+/// up to the 1 MiB cap), so the escrow legs are the chain's largest work. Every node is held at least about 10% under
+/// 2^19 memory cells and 1.5M words under 2^24, and reported. A computed leg's values node proves, owing its consumer,
+/// and its statement node is refused until a consumer clears it.
+#[test]
+fn the_legs_creations_chain_at_cores_worst_case() {
+    StableProver::init();
+    let f = vector_fields(VECTOR).expect("the vector's fields");
+    let (_cr, _xr, sr, _parent, [_, _, setups_run], _) = runs(&f, "m_route");
+    let [s0, s1, c0, c1] = ["e_signed0", "e_signed1", "e_computed0", "e_computed1"].map(|row| {
+        let (c, verdict) = escrow_creation(row);
+        assert_eq!(verdict, "accepted", "{row}");
+        c
+    });
+    assert!(!s0.market && !s0.computed() && c0.computed() && c1.computed());
+    // Two escrow legs of signed terms: the whole chain.
+    let signed = ca::Vaults { pinned: pinned_set(), creations: vec![s0.clone(), s1.clone()] };
+    let end = chain("worst signed", &sr, &signed, setups_run.clone());
+    assert_eq!(end.0.economic.map(|e| e.kind), Some(EconomicKind::SofiCarryStatement));
+    // Computed legs: each values node, first and second (the second over the first leg's statement node), proves and
+    // owes its consumer; the statement node over it is refused.
+    for (what, v, leg, child) in [
+        ("worst computed", ca::Vaults { pinned: pinned_set(), creations: vec![c0.clone(), s1.clone()] }, 0, setups_run.clone()),
+        ("worst computed", ca::Vaults { pinned: pinned_set(), creations: vec![s0.clone(), c1.clone()] }, 1, {
+            let v = ca::Vaults { pinned: pinned_set(), creations: vec![s0.clone(), c1.clone()] };
+            let (x, _, _) = chain_node(&sr, &v, 0, false, setups_run.clone()).expect("leg 0's values");
+            chain_node(&sr, &v, 0, true, x).expect("leg 0's statement").0
+        }),
+    ] {
+        let (x, st, ms) = chain_node(&sr, &v, leg, false, child).unwrap_or_else(|err| panic!("{what} values {leg}: {err}"));
+        assert!(x.1.verify_sofi(&x.0));
+        chain_gate(what, &format!("values {leg}"), &st, ms);
+        assert!(chain_node(&sr, &v, leg, true, x).is_err(), "{what}: no statement node while the consumer is owed");
+    }
 }

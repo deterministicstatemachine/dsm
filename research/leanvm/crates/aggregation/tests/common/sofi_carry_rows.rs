@@ -14,6 +14,11 @@ use vault_step::sofi_setups_program::{self as sp, LegFetch, Trader};
 
 const VECTOR: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_route.bin");
 const CREATIONS: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_creation.bin");
+const ESCROWS: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_creation_escrow.bin");
+/// A chain node's memory, held at least about 10% under 2^19 cells.
+const MEMORY_GATE: usize = (1 << 19) - (1 << 19) / 10;
+/// A chain node's committed words, held at least 1.5M under 2^24.
+const WORDS_GATE: usize = GATE - 1_500_000;
 const STEP_BOUND: u32 = 16_830;
 const GATE: usize = 1 << 24;
 const NETWORK: D32 = [0x4E; 32];
@@ -133,6 +138,63 @@ pub fn creation(row: &str) -> (ca::Creation, String) {
     assert_eq!(c.values(), vault_step::econ::sofi_values(head).x, "{row}: X is the read's");
     assert_eq!(c.vault_id(), vault, "{row}");
     (c, String::from_utf8_lossy(f[format!("{row}_verdict").as_str()]).into_owned())
+}
+
+/// The escrow vault's creation of `row` of the escrow creations vector (Core's head, its verdict).
+pub fn escrow_creation(row: &str) -> (ca::Creation, String) {
+    let f = vector_fields(ESCROWS).expect("the escrow creations vector's fields");
+    let head = f[format!("{row}_head").as_str()];
+    let vault: D32 = f[format!("{row}_vault").as_str()].try_into().expect("32");
+    let c = ca::Creation::of_head(head, creation_rest(&vault));
+    assert_eq!(c.values(), vault_step::econ::sofi_values(head).x, "{row}: X is the read's");
+    assert_eq!(c.vault_id(), vault, "{row}");
+    assert_eq!(f["pinned_set"], pinned_set(), "{row}: the same pinned set");
+    (c, String::from_utf8_lossy(f[format!("{row}_verdict").as_str()]).into_owned())
+}
+
+/// One node of the legs' creations chain over `child`: leg `leg`'s values node, or its statement node.
+pub fn chain_node(
+    s: &sp::Resolved,
+    v: &ca::Vaults,
+    leg: usize,
+    statement: bool,
+    child: Proven,
+) -> Result<(Proven, Stats, u128), aggregation::AggregateError> {
+    let w = aggregation::sofi::CarryChainWork { setups: s, vaults: v, leg, child: 0 };
+    let work = if statement { aggregation::sofi::SofiWork::CarryStatement(&w) } else { aggregation::sofi::SofiWork::CarryValues(&w) };
+    let t = std::time::Instant::now();
+    let (claims, proof, st) = aggregation::sofi::aggregate_sofi_work::<StableProver>(&[child], work)?;
+    Ok(((claims, proof), st, t.elapsed().as_millis()))
+}
+
+/// The memory and words of a chain node, held under the gates (about 10% under 2^19 cells, 1.5M words under 2^24)
+/// and reported.
+pub fn chain_gate(name: &str, what: &str, st: &Stats, ms: u128) {
+    eprintln!(
+        "CA {name:16} {what:10}: memory={} ({:.1}% under 2^19) committed={} margin={} prove_ms={ms}",
+        st.memory_used,
+        100.0 * ((1usize << 19) as f64 - st.memory_used as f64) / (1usize << 19) as f64,
+        st.total_committed,
+        GATE - st.total_committed
+    );
+    assert!(st.memory_used <= MEMORY_GATE, "{name} {what}: {} memory cells, past about 10% under 2^19", st.memory_used);
+    assert!(st.total_committed <= WORDS_GATE, "{name} {what}: {} words, past 1.5M under 2^24", st.total_committed);
+}
+
+/// The legs' creations chain over the setups' whole run (each leg's values node, then its statement node), each node
+/// held under the gates; the last statement node.
+pub fn chain(name: &str, s: &sp::Resolved, v: &ca::Vaults, setups_run: Proven) -> Proven {
+    let mut at = setups_run;
+    for leg in 0..v.creations.len() {
+        for statement in [false, true] {
+            let (p, st, ms) = chain_node(s, v, leg, statement, at).unwrap_or_else(|err| panic!("{name}: leg {leg}: {err}"));
+            assert!(p.1.verify_sofi(&p.0), "{name}: leg {leg}: the chain node verifies");
+            let what = format!("{} {leg}", if statement { "statement" } else { "values" });
+            chain_gate(name, &what, &st, ms);
+            at = p;
+        }
+    }
+    at
 }
 
 /// The network's pinned set, as the creations vector names it.

@@ -12,13 +12,16 @@
 //! Realized, the lost fact for Void, the rest of validation: policy objects, escrow terms, computed escrow), are the
 //! ladder's: the carry owes them in `owed`, never zero, and acceptance takes no carry owing anything.
 //!
-//! Each leg's vault is bound to its creation (S1b, `vault_creation_interface.md` sections 2 and 2a): the carry opens
-//! the creation step's statement `T` (the anchors of the owner's carry after the creation) with its preimage, and the
-//! values digest `X` inside it with X's preimage, the head's own fields; the leg's vault is X's, and the genesis state
-//! is generation zero, active and pinned to the network's set (what Core's genesis acceptance checks and the creation
-//! step does not). The carry states `W` = the plain BLAKE3 of its key, the pinned set and each leg's `T` (zeros for an
-//! absent second leg) as its witness: acceptance holds each `T` to the anchors of an owner carry it verifies and the
-//! pinned set to the network's.
+//! Each leg's vault is bound to its creation (S1b, `vault_creation_interface.md` sections 2 and 2a) in the legs'
+//! creations chain, one child a node, sized for Core's worst case (ROUTE_MAX_LEGS escrow legs): leg j's values node
+//! (mark 32, [`values_cells`]) opens the values digest `X` with its preimage, the head's own fields, and checks the
+//! genesis state generation zero, active and pinned to the network's set (what Core's genesis acceptance checks and the
+//! creation step does not) and an escrow's class ([`check_creation`]); leg j's statement node (mark 33,
+//! [`statement_cells`]) opens the creation step's statement `T` (the anchors of the owner's carry after the creation)
+//! over it. A computed escrow leg owes its consumer (S1c) and has no statement node until one clears it. The carry
+//! takes the chain's end, holds each leg's vault to `X`'s, and states `W` = the plain BLAKE3 of its key, the pinned set
+//! and each leg's `T` (zeros for an absent second leg) as its witness: acceptance holds each `T` to the anchors of an
+//! owner carry it verifies and the pinned set to the network's.
 
 use crate::econ::TAG_SOFI_VALUES;
 use crate::econ_sofi_program::TAG_SOFI_STATEMENT;
@@ -274,7 +277,56 @@ pub fn creations_digest(v: &Vaults) -> D32 {
     plain(&cs)
 }
 
-/// The comparisons the carry makes between P's legs and their vaults' creations.
+/// An escrow's class and schema: signed (`EscrowTerms`) and computed (`ComputedEscrowTerms`).
+pub const CLASS_SIGNED: [u8; 4] = [0x00, 0x63, 0x00, 0x01];
+pub const CLASS_COMPUTED: [u8; 4] = [0x00, 0x67, 0x00, 0x02];
+
+impl Creation {
+    /// An escrow's class and schema (none for a market vault).
+    pub fn class(&self) -> Option<[u8; 4]> {
+        (!self.market).then(|| self.at(446, 4).try_into().expect("4"))
+    }
+
+    /// Whether this is a computed escrow vault (its consumer, S1c, is owed before its leg is done).
+    pub fn computed(&self) -> bool {
+        self.class() == Some(CLASS_COMPUTED)
+    }
+
+    /// An escrow's external commitment Y (zeros for a market vault).
+    pub fn commitment(&self) -> D32 {
+        if self.market { [0; 32] } else { self.d32(450) }
+    }
+
+    /// The genesis state's market slot: an escrow's terms address (the read holds all three slots to it).
+    pub fn terms_address(&self) -> D32 {
+        self.d32(292)
+    }
+}
+
+/// The comparisons a leg's values node (mark 32) makes of its creation: X laid out as the creation step lays it, the
+/// genesis state generation zero, active and pinned to the network's set (Core's genesis acceptance; the creation step
+/// does not check these), an escrow's class signed or computed.
+pub fn check_creation(cr: &Creation, pinned: &D32) -> Result<(), Refused> {
+    if !cr.laid_out() {
+        return Err("X is not laid out as a creation's values");
+    }
+    if cr.generation() != 0 {
+        return Err("the vault's genesis is not generation zero (Core: NotGenerationZero)");
+    }
+    if cr.status() != 1 {
+        return Err("the vault's genesis is not active (Core: NotActive)");
+    }
+    if cr.storage_set() != *pinned {
+        return Err("the vault's genesis is not pinned to the network's set (Core: NotThePinnedSet)");
+    }
+    match cr.class() {
+        None | Some(CLASS_SIGNED) | Some(CLASS_COMPUTED) => Ok(()),
+        Some(_) => Err("an escrow's class is neither signed nor computed terms"),
+    }
+}
+
+/// The comparisons the carry makes between P's legs and their vaults' creations (with the chain's: each creation
+/// checked, no computed escrow's consumer left owed).
 pub fn check_vaults(c: &claim::Resolved, v: &Vaults) -> Result<(), Refused> {
     if c.legs.is_empty() || c.legs.len() > ROUTE_MAX_LEGS {
         return Err("more legs than a route runs (Core: ROUTE_MAX_LEGS)");
@@ -283,54 +335,81 @@ pub fn check_vaults(c: &claim::Resolved, v: &Vaults) -> Result<(), Refused> {
         return Err("a leg without its vault's creation");
     }
     for (leg, cr) in c.legs.iter().zip(&v.creations) {
-        if !cr.laid_out() {
-            return Err("X is not laid out as a creation's values");
+        check_creation(cr, &v.pinned)?;
+        if cr.computed() {
+            return Err("a computed escrow leg without its consumer");
         }
         if cr.vault_id() != leg.vault_id {
             return Err("a leg's vault is not its creation's");
-        }
-        if cr.generation() != 0 {
-            return Err("the vault's genesis is not generation zero (Core: NotGenerationZero)");
-        }
-        if cr.status() != 1 {
-            return Err("the vault's genesis is not active (Core: NotActive)");
-        }
-        if cr.storage_set() != v.pinned {
-            return Err("the vault's genesis is not pinned to the network's set (Core: NotThePinnedSet)");
         }
     }
     Ok(())
 }
 
-/// The comparisons the setups and legs' vaults node (mark 32) makes: P's legs' items open the setups' legs digest, and
-/// each leg's vault is bound to its creation ([`check_vaults`]).
-pub fn check_vault_node(c: &claim::Resolved, s: &setups::Resolved, v: &Vaults) -> Result<(), Refused> {
-    if s.legs_digest != c.legs_digest || s.legs != c.legs.len() as u64 {
-        return Err("the setups are not the ones P's legs name");
+/// The legs' creations chain's cells (marks 32 and 33) after their mark and cell 1 (zero), from cell 2: the setups'
+/// fact, g^(legs done), the pinned set, the legs' vaults (the first `values` legs'), the done legs' T, then for a values
+/// node its leg's pending values (whether its consumer is owed, X, X's G, D and p, an escrow's class, Y and terms
+/// address); zeros after.
+fn chain_cells(fact: &D32, v: &Vaults, done: usize, values: usize, pending: Option<&Creation>) -> Vec<F128> {
+    let z = F128::new(0, 0);
+    let mut out = cells(fact).to_vec();
+    out.push(crate::program::gp(done as u64));
+    out.extend(cells(&v.pinned));
+    for j in 0..ROUTE_MAX_LEGS {
+        out.extend(cells(&if j < values { v.creations[j].vault_id() } else { [0; 32] }));
     }
-    check_vaults(c, v)
-}
-
-/// The cells the setups and legs' vaults node (mark 32, `ca_vnode`) states after its mark and its cell 1 (zero): cell 2
-/// zero, the setups' fact's cells 3 ..= 25 at their own indices, W at 26 and 27; zeros after.
-pub fn vault_node_cells(s: &setups::Resolved, v: &Vaults) -> Vec<F128> {
-    let mut out = vec![F128::new(0, 0)];
-    out.extend_from_slice(&s.fact_cells()[2..]);
-    out.extend(cells(&creations_digest(v)));
-    out.resize(36, F128::new(0, 0));
+    for j in 0..ROUTE_MAX_LEGS {
+        out.extend(cells(&if j < done { v.creations[j].statement() } else { [0; 32] }));
+    }
+    if let Some(cr) = pending {
+        out.push(F128::new(u64::from(cr.computed()), 0));
+        out.extend(cells(&cr.values()));
+        let (x, y) = cr.cells();
+        out.extend_from_slice(&x[..5]);
+        out.extend_from_slice(&y[10..13]);
+        out.extend_from_slice(&y[..2]);
+    }
+    out.resize(36, z);
     out
 }
 
-/// The setups and legs' vaults node's hints (`ca_vnode`), the setups' run's index given.
-pub fn vault_node_hints(c: &claim::Resolved, s: &setups::Resolved, v: &Vaults, child: F128) -> Vec<(String, Vec<F128>)> {
-    let mut out = vec![("ca_setups".to_string(), vec![child]), ("ca_fsetups".to_string(), s.fact_cells())];
-    out.extend(vault_hints(c, v));
+/// What leg `j`'s values node (mark 32, `ca_xnode`) states: the chain with legs before `j` done and leg `j`'s values
+/// pending.
+pub fn values_cells(fact: &D32, v: &Vaults, j: usize) -> Vec<F128> {
+    chain_cells(fact, v, j, j + 1, Some(&v.creations[j]))
+}
+
+/// What leg `j`'s statement node (mark 33, `ca_tnode`) states: the chain with legs `0 ..= j` done.
+pub fn statement_cells(fact: &D32, v: &Vaults, j: usize) -> Vec<F128> {
+    chain_cells(fact, v, j + 1, j + 1, None)
+}
+
+/// Leg `j`'s values node's hints (`ca_xnode`), its child's index given (the setups' whole run for the first leg,
+/// leg `j - 1`'s statement node after).
+pub fn values_hints(v: &Vaults, j: usize, child: F128) -> Vec<(String, Vec<F128>)> {
+    let cr = &v.creations[j];
+    let (x, y) = cr.cells();
+    let mut out = vec![
+        ("ca_xprev".to_string(), vec![child]),
+        ("ca_vk".to_string(), vec![F128::new(u64::from(cr.market), 0)]),
+        ("ca_vx".to_string(), x),
+        ("ca_vy".to_string(), y),
+        ("ca_vcomp".to_string(), vec![F128::new(u64::from(cr.computed()), 0)]),
+    ];
+    if j == 0 {
+        out.push(("ca_pin".to_string(), cells(&v.pinned).to_vec()));
+    }
     out
 }
 
-/// The hints of the legs' vaults (`ca_vaults`): P's legs' items, the pinned set, and each creation's kind,
-/// X's cells and T's other fields.
-pub fn vault_hints(c: &claim::Resolved, v: &Vaults) -> Vec<(String, Vec<F128>)> {
+/// Leg `j`'s statement node's hints (`ca_tnode`), its child's index (leg `j`'s values node) given.
+pub fn statement_hints(v: &Vaults, j: usize, child: F128) -> Vec<(String, Vec<F128>)> {
+    vec![("ca_tprev".to_string(), vec![child]), ("ca_vt".to_string(), v.creations[j].rest.iter().flat_map(cells).collect())]
+}
+
+/// P's legs' items as the carry opens them (`ca_legs`): each leg's vault id, parent root and setup reference, zeros for
+/// an absent second leg.
+pub fn legs_cells(c: &claim::Resolved) -> Vec<F128> {
     let mut legs = Vec::new();
     for l in &c.legs {
         for d in [&l.vault_id, &l.parent_root, &l.setup_ref] {
@@ -338,15 +417,7 @@ pub fn vault_hints(c: &claim::Resolved, v: &Vaults) -> Vec<(String, Vec<F128>)> 
         }
     }
     legs.resize(6 * ROUTE_MAX_LEGS, F128::new(0, 0));
-    let mut out = vec![("ca_legs".to_string(), legs), ("ca_pin".to_string(), cells(&v.pinned).to_vec())];
-    for cr in &v.creations {
-        let (x, y) = cr.cells();
-        out.push(("ca_vk".to_string(), vec![F128::new(u64::from(cr.market), 0)]));
-        out.push(("ca_vx".to_string(), x));
-        out.push(("ca_vy".to_string(), y));
-        out.push(("ca_vt".to_string(), cr.rest.iter().flat_map(cells).collect()));
-    }
-    out
+    legs
 }
 
 /// The carry's statement, the second program's carry layout (`claims::EconomicStatement`): position q, network, G,
@@ -532,10 +603,18 @@ pub fn pair_hints(c: &claim::Resolved, x: &exercise::Resolved, children: [F128; 
     ]
 }
 
-/// The carry node's hints (`ca_carry`), the children's indices (the facts node, the setups and legs' vaults node)
+/// The carry node's hints (`ca_carry`), the children's indices (the facts node, the end of the legs' creations chain)
 /// given.
-pub fn hints(c: &claim::Resolved, parent: &Parent, realized: bool, children: [F128; 2]) -> Vec<(String, Vec<F128>)> {
-    let mut out = vec![("ca_pair".to_string(), vec![children[0]]), ("ca_vnode".to_string(), vec![children[1]])];
+pub fn hints(
+    c: &claim::Resolved,
+    s: &setups::Resolved,
+    parent: &Parent,
+    realized: bool,
+    children: [F128; 2],
+) -> Vec<(String, Vec<F128>)> {
+    let mut out = vec![("ca_pair".to_string(), vec![children[0]]), ("ca_chain".to_string(), vec![children[1]])];
+    out.push(("ca_fsetups".to_string(), s.fact_cells()));
+    out.push(("ca_legs".to_string(), legs_cells(c)));
     out.push(("ca_history".to_string(), cells(&parent.history).to_vec()));
     out.push(("ca_fauth".to_string(), parent.authority.cells()));
     out.push(("ca_realized".to_string(), vec![F128::new(u64::from(realized), 0)]));

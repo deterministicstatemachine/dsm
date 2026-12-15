@@ -2069,3 +2069,116 @@ fn sofi_creations_with_cores_verdicts() -> Result<(), String> {
     all.extend_from_slice(&out);
     kept_vector("sofi_creation.bin", &all)
 }
+
+/// Escrow vaults' creations as Core builds and judges them at genesis (SoFi Amendments S21, S22): for the worst case of
+/// the conditional carry's legs' creations chain (ROUTE_MAX_LEGS legs, every one an escrow vault): two of signed
+/// terms at Core's largest (ESCROW_MAX_BRANCHES branches, each label ESCROW_MAX_OUTCOME_BYTES long with
+/// ESCROW_MAX_SIGNERS signers) and two of computed terms (wildstate-duel's three labels), each the head
+/// `Operation::to_bytes` lays out and Core's `kept_genesis_accepted` verdict.
+#[test]
+fn sofi_escrow_creations_with_cores_verdicts() -> Result<(), String> {
+    use dsm::sofi::escrow::terms_address_of;
+    use dsm::sofi::wire::{
+        ComputedBranch, ComputedEscrowTerms, ComputedTable, EscrowBranch, EscrowOutcome, EscrowSigner, EscrowTerms,
+        ESCROW_MAX_BRANCHES, ESCROW_MAX_OUTCOME_BYTES, ESCROW_MAX_SIGNERS,
+    };
+    let t = trader(0xA1)?;
+    let token = {
+        let b = token_policy_bytes(&t, 0);
+        (domain_hash_bytes(TAG_DSM_POLICY, &b), b)
+    };
+    let token_policies: BTreeMap<D32, Vec<u8>> = [token.clone()].into_iter().collect();
+    let pinned = set_id()?;
+    let signer = |seed: u8| {
+        let k: Vec<u8> = (0..64u8).map(|i| seed.wrapping_mul(37).wrapping_add(i)).collect();
+        EscrowSigner::new(SIG_ALG, &k).map_err(why("a signer"))
+    };
+    let signed = |y: u8| -> Result<Vec<u8>, String> {
+        let mut branches = Vec::new();
+        for b in 0..ESCROW_MAX_BRANCHES as u8 {
+            let mut label = vec![b'a' + b; ESCROW_MAX_OUTCOME_BYTES];
+            label[0] = b'a' + b;
+            let mut signers = (0..ESCROW_MAX_SIGNERS as u8).map(|s| signer(b * 8 + s + 1)).collect::<Result<Vec<_>, _>>()?;
+            signers.sort_by_key(|x| x.canonical());
+            let outcome = EscrowOutcome::new(&label, signers).map_err(why("an outcome"))?;
+            branches.push(EscrowBranch::new(outcome, [0xB0 + b; 32], [0xC0 + b; 32]));
+        }
+        Ok(EscrowTerms::new(token.0, [y; 32], branches).map_err(why("signed terms"))?.encode())
+    };
+    let computed = |y: u8| -> Result<Vec<u8>, String> {
+        let table = ComputedTable::new([0x50; 32], [0x51; 32], signer(0x61)?, signer(0x62)?, [0x63; 32], [0x64; 32])
+            .map_err(why("a table"))?;
+        let branches = vec![
+            ComputedBranch::new(b"a-wins", [0xA1; 32], [0xA2; 32]),
+            ComputedBranch::new(b"b-wins", [0xB1; 32], [0xB2; 32]),
+            ComputedBranch::new(b"void", [0xC1; 32], [0xC2; 32]),
+        ];
+        Ok(ComputedEscrowTerms::new(token.0, [y; 32], table, branches).map_err(why("computed terms"))?.encode())
+    };
+    let made = |j: u64, terms: Vec<u8>| -> Result<(Vec<u8>, D32, String), String> {
+        let addr = terms_address_of(&terms);
+        let create = P_CREATE + j;
+        let state = VaultStateLeaf {
+            owner_genesis: OWNER_G,
+            owner_device_id: OWNER_DEV,
+            create_position: create,
+            market_policy: addr,
+            fee_policy: addr,
+            release_policy: addr,
+            storage_set_id: pinned,
+            generation: 0,
+            reserve_a: RESERVE_A,
+            reserve_b: 0,
+            status: VAULT_STATUS_ACTIVE,
+        };
+        let gp = VaultGenesisPreimage { owner_genesis: OWNER_G, owner_device_id: OWNER_DEV, create_position: create, state: state.clone() };
+        let vault_id = gp.vault_id();
+        let genesis_root = dsm::sofi::lineage::genesis_root(&vault_id, &state).map_err(why("R_0"))?;
+        let genesis_preimage = gp.encode().map_err(why("a genesis preimage"))?;
+        let creation = dsm::sofi::wire::VaultCreation { vault_id, genesis_root, amount_a: RESERVE_A, amount_b: 0 };
+        let owner_op = Operation::EscrowVaultCreate {
+            genesis_preimage: genesis_preimage.clone(),
+            creation: creation.encode(),
+            terms,
+            funding_policies: vec![token.1.clone()],
+            signature: Vec::new(),
+        };
+        let head = owner_op.to_bytes();
+        if head.first() != Some(&38) {
+            return Err("an escrow vault's creation does not start with its tag".into());
+        }
+        let verdict = match kept_genesis_accepted(
+            NETWORK,
+            &genesis_preimage,
+            &KeptOwnerCreation { genesis: OWNER_G, device_id: OWNER_DEV, position: create, operation: owner_op },
+            &token_policies,
+        ) {
+            Ok(_) => "accepted".to_string(),
+            Err(e) => format!("{e:?}"),
+        };
+        Ok((head, vault_id, verdict))
+    };
+    let rows: [(&str, u64, Vec<u8>); 4] = [
+        ("e_signed0", 10, signed(0x59)?),
+        ("e_signed1", 11, signed(0x5A)?),
+        ("e_computed0", 12, computed(0x5B)?),
+        ("e_computed1", 13, computed(0x5C)?),
+    ];
+    let mut out = Vec::new();
+    let mut names = Vec::new();
+    for (name, j, terms) in rows {
+        let (head, vault, verdict) = made(j, terms)?;
+        if verdict != "accepted" {
+            return Err(format!("{name}: Core's verdict {verdict}"));
+        }
+        put(&mut out, &format!("{name}_head"), &head);
+        put(&mut out, &format!("{name}_vault"), &vault);
+        put(&mut out, &format!("{name}_verdict"), verdict.as_bytes());
+        names.push(name);
+    }
+    let mut all = Vec::new();
+    put(&mut all, "rows", names.join(",").as_bytes());
+    put(&mut all, "pinned_set", &pinned);
+    all.extend_from_slice(&out);
+    kept_vector("sofi_creation_escrow.bin", &all)
+}

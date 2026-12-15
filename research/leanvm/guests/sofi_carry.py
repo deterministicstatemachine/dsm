@@ -2,10 +2,10 @@
 # bytes of their own (a node verifying three children is past 2^24 committed words, two fit). The carry's facts
 # (mark 19) takes two whole runs (started and ended) whose ends are facts: F_claim (mark 16, the 0x007A claim at
 # K_root(G, DevID, q)) and the exercise at the first leg's attempt cell (mark 20); it opens each fact with its cells
-# (hinted, hashed to the fact the child states), compares them and states the cells the carry reads. The carry
-# (mark 18) takes that node and the whole run of the setups the validation fetches (mark 21), opens the setups' fact,
-# compares, and states the carry. Each fact is opened once. Together they compare what
-# `vault_step::sofi_carry_program::check` compares.
+# (hinted, hashed to the fact the child states), compares them and states the cells the carry reads.
+# The carry (mark 18) takes that node and the end of the legs' creations chain (below), opens the setups' fact the
+# chain took from the setups' whole run (mark 21) and P's legs, compares, and states the carry. Each fact is opened
+# once. Together they compare what `vault_step::sofi_carry_program::check` compares.
 #
 # Nothing here verifies a proof of the second program: the trader's parent at p = q - 1 (DSM Amendment A14, one hop)
 # is named by its fields, which acceptance compares with the parent carry it checks beside this one (root, history,
@@ -19,13 +19,17 @@
 #   (the ladder's facts, never zero: acceptance takes no carry owing anything), 34 the history root with q's leaf
 #   written, 36 zero (reserved for an AttemptLive section; none is built).
 #
-# Each leg's vault is bound to its creation (S1b, vault_creation_interface.md 2 and 2a), in a third node (mark 32,
-# `ca_vnode`) over the setups' run, which the carry takes in that run's place: the creation step's statement
-# T (the anchors of the owner's carry after it) opened with its preimage, the values digest X inside it opened with
-# its preimage (the head's own fields, each in its own cells, hashed where X lays it); the leg's vault is X's; the
-# genesis state is generation zero, active and pinned to the set the prover names (Core's genesis acceptance; the
-# creation step does not check them). W = BLAKE3 of its key, the pinned set and each leg's T (zeros for an absent
-# second leg): acceptance holds each T to the anchors of an owner carry it verifies and the set to the network's.
+# Each leg's vault is bound to its creation (S1b, vault_creation_interface.md 2 and 2a) in the legs' creations chain,
+# each node verifying one child (a node per leg was about 3% under 2^19 memory cells; Core's worst case is
+# ROUTE_MAX_LEGS escrow legs): leg j's values node (mark 32, `ca_xnode`) opens the values digest X from the head's own
+# fields, each in its own cells, hashed where X lays it, and checks the genesis state generation zero, active and
+# pinned to the set the chain names (Core's genesis acceptance; the creation step does not check them), an escrow's
+# class signed or computed (a computed leg owes its consumer, S1c); its child is the setups' whole run (the first leg:
+# the setups' fact taken from it, the pinned set named) or the statement node of the leg before. Leg j's statement node
+# (mark 33, `ca_tnode`) opens the creation step's statement T (the anchors of the owner's carry after it) over the
+# values node's X, G, D and p and T's other fields, and is refused while a consumer is owed. The carry holds each leg's
+# vault to X's, and states W = BLAKE3 of its key, the pinned set and each leg's T (zeros for an absent second leg):
+# acceptance holds each T to the anchors of an owner carry it verifies and the set to the network's.
 #
 # A carry exists only for a position that resolves Realized or Void (Core's `effect_of`: Invalid installs nothing),
 # so the setups' conformance and validation bits must both be clear.
@@ -50,6 +54,9 @@ CA_TS1 = CA_TS1_PLACEHOLDER
 # A vault state's envelope 00 4B 00 01 as a cell; status ACTIVE (00 01) as a cell.
 CA_ENV_STATE = 16796416
 CA_ACTIVE = 256
+# An escrow's class and schema as a cell: signed 00 63 00 01, computed 00 67 00 02.
+CA_CL_SIGNED = 16802560
+CA_CL_COMP = 33580800
 # ======================================================================== sofi carry: functions
 
 
@@ -159,11 +166,23 @@ def ca_xhead(st, xb):
     return s22
 
 
-def ca_vault(kb, lb, at: Const, ps0, ps1):
-    # The leg whose items are lb's cells at + 1 .. at + 6 bound to its vault's creation: X opened from its fields
-    # (cells of xb: 1-2 the tag, 3-4 G, 5-6 D, 7 p, 8-9 v, 10-11 R_0, 12 a, 13 b, 14-17 the funded commits, 18 the
-    # state's envelope, 19-24 the three slots, 25-26 the storage set, 27 generation, 28 status, 29 an escrow's class,
-    # 30-31 its Y, 32-33 the leaf value, 34-35 the state leaf value), then T from X and its other fields. Returns T.
+def ca_xnode(cv, ncg, own):
+    # A leg's vault's values (mark 32): X opened from the head's own fields (cells of xb: 1-2 the tag, 3-4 G, 5-6 D,
+    # 7 p, 8-9 v, 10-11 R_0, 12 a, 13 b, 14-17 the funded commits, 18 the state's envelope, 19-24 the three slots,
+    # 25-26 the storage set, 27 generation, 28 status, 29 an escrow's class, 30-31 its Y, 32-33 the leaf value, 34-35
+    # the state leaf value); the genesis state generation zero, active, pinned to the set the chain names. Its child is
+    # the setups' whole run (the chain's first: the setups' fact taken from it, the pinned set named) or the statement
+    # node of the leg before (one leg done). States the chain (cells 2-3 the setups' fact, 4 g^(legs done), 5-6 the
+    # pinned set, 7-10 the legs' vaults, 11-14 the done legs' T) and this leg's pending values: 15 whether a computed
+    # escrow's consumer is owed, 16-17 X, 18-22 X's G, D and p (T's), 23 the escrow's class, 24-25 its Y, 26-27 its
+    # terms address (the market slot; the read holds all three slots to it).
+    kb = HeapBuf(SS_SW)
+    for i in unroll(0, SS_SW):
+        kb[GEN ** (SK_E0 + i)] = SS_E0[i]
+    xc = hint_witness("ca_xprev")
+    assert ncg != 1
+    assert log(xc) < log(ncg)
+    c = cv * xc ** VS_ALL * GEN ** EC_OFF
     km = hint_witness("ca_vk")
     assert km * km == km
     xb = HeapBuf(37)
@@ -172,16 +191,51 @@ def ca_vault(kb, lb, at: Const, ps0, ps1):
     xb[GEN ** 18] = CA_ENV_STATE
     hint_witness(xb[19:36], "ca_vy")
     xb[GEN ** 36] = 0
-    # The leg's vault is the creation's; the genesis state generation zero, active, pinned to the set named.
-    assert xb[GEN ** 8] == lb[GEN ** (at + 1)]
-    assert xb[GEN ** 9] == lb[GEN ** (at + 2)]
+    # Core's genesis acceptance (`creation_accepted`): generation zero, active, the pinned set.
     assert xb[GEN ** 27] == 0
     assert xb[GEN ** 28] == CA_ACTIVE
-    assert xb[GEN ** 25] == ps0
-    assert xb[GEN ** 26] == ps1
+    pv = StackBuf(2)
+    own[GEN ** 0] = 32
+    own[GEN ** 1] = 0
+    if c[GEN ** 0] == 21:
+        assert c[GEN ** 6] == 1
+        assert c[GEN ** 7] == 1
+        hint_witness(pv, "ca_pin")
+        own[GEN ** 2] = c[GEN ** 4]
+        own[GEN ** 3] = c[GEN ** 5]
+        own[GEN ** 4] = 1
+        own[GEN ** 7] = xb[GEN ** 8]
+        own[GEN ** 8] = xb[GEN ** 9]
+        own[GEN ** 9] = 0
+        own[GEN ** 10] = 0
+        for i in unroll(11, 15):
+            own[GEN ** i] = 0
+    else:
+        assert c[GEN ** 0] == 33
+        assert c[GEN ** 4] == GEN
+        pv[0] = c[GEN ** 5]
+        pv[1] = c[GEN ** 6]
+        for i in unroll(2, 5):
+            own[GEN ** i] = c[GEN ** i]
+        own[GEN ** 7] = c[GEN ** 7]
+        own[GEN ** 8] = c[GEN ** 8]
+        own[GEN ** 9] = xb[GEN ** 8]
+        own[GEN ** 10] = xb[GEN ** 9]
+        own[GEN ** 11] = c[GEN ** 11]
+        own[GEN ** 12] = c[GEN ** 12]
+        own[GEN ** 13] = 0
+        own[GEN ** 14] = 0
+    assert xb[GEN ** 25] == pv[0]
+    assert xb[GEN ** 26] == pv[1]
+    own[GEN ** 5] = pv[0]
+    own[GEN ** 6] = pv[1]
+    # An escrow's class: signed (00 63 00 01) or computed (00 67 00 02, whose consumer is owed); a market vault's none.
+    cb = hint_witness("ca_vcomp")
+    assert cb * cb == cb
     st = kb * GEN ** SK_E0
     xd = StackBuf(2)
     if km == 1:
+        assert cb == 0
         xb[GEN] = CA_XM0
         xb[GEN ** 2] = CA_XM1
         for i in unroll(29, 32):
@@ -193,6 +247,7 @@ def ca_vault(kb, lb, at: Const, ps0, ps1):
         xd[0] = dm[0]
         xd[1] = dm[1]
     else:
+        assert xb[GEN ** 29] == CA_CL_SIGNED + cb * (CA_CL_COMP + CA_CL_SIGNED)
         xb[GEN] = CA_XE0
         xb[GEN ** 2] = CA_XE1
         e1 = ca_xhead(st, xb)
@@ -203,21 +258,53 @@ def ca_vault(kb, lb, at: Const, ps0, ps1):
         de = ss_final(e5)
         xd[0] = de[0]
         xd[1] = de[1]
-    # T (econ_sofi_program::sofi_statement): its tag, G, D, the position, root_prev, root, manifest, od, X, C, signed,
-    # successor_addr, authority_position, authority_addr, witness_addr (tb's cells 3-22 the ten after the position, X
-    # at 23-24).
+    own[GEN ** 15] = cb
+    own[GEN ** 16] = xd[0]
+    own[GEN ** 17] = xd[1]
+    for i in unroll(0, 5):
+        own[GEN ** (18 + i)] = xb[GEN ** (3 + i)]
+    own[GEN ** 23] = xb[GEN ** 29]
+    own[GEN ** 24] = xb[GEN ** 30]
+    own[GEN ** 25] = xb[GEN ** 31]
+    own[GEN ** 26] = xb[GEN ** 19]
+    own[GEN ** 27] = xb[GEN ** 20]
+    for i in unroll(28, EC_CELLS):
+        own[GEN ** i] = 0
+    return
+
+
+def ca_tnode(cv, ncg, own):
+    # A leg's creation statement (mark 33): T (econ_sofi_program::sofi_statement: its tag, G, D, the position,
+    # root_prev, root, manifest, od, X, C, signed, successor_addr, authority_position, authority_addr, witness_addr)
+    # from the values node of the same leg (no computed escrow's consumer owed) and T's ten other fields; the leg done.
+    kb = HeapBuf(SS_SW)
+    for i in unroll(0, SS_SW):
+        kb[GEN ** (SK_E0 + i)] = SS_E0[i]
+    xc = hint_witness("ca_tprev")
+    assert ncg != 1
+    assert log(xc) < log(ncg)
+    c = cv * xc ** VS_ALL * GEN ** EC_OFF
+    assert c[GEN ** 0] == 32
+    assert c[GEN ** 15] == 0
+    gb = HeapBuf(9)
+    for i in unroll(0, 3):
+        gb[GEN ** i] = 0
+    for i in unroll(0, 5):
+        gb[GEN ** (3 + i)] = c[GEN ** (18 + i)]
+    gb[GEN ** 8] = 0
     tb = HeapBuf(26)
     tb[1] = 0
     tb[GEN] = CA_TS0
     tb[GEN ** 2] = CA_TS1
     hint_witness(tb[3:23], "ca_vt")
-    tb[GEN ** 23] = xd[0]
-    tb[GEN ** 24] = xd[1]
+    tb[GEN ** 23] = c[GEN ** 16]
+    tb[GEN ** 24] = c[GEN ** 17]
     tb[GEN ** 25] = 0
+    st = kb * GEN ** SK_E0
     t1 = ss_run(st, tb, GEN ** 16, GEN ** 31)
-    t2 = ss_run(t1, xb, GEN ** 48, GEN ** 32)
-    t3 = ss_run(t2, xb, GEN ** 80, GEN ** 32)
-    t4 = ss_run(t3, xb, GEN ** 112, GEN ** 8)
+    t2 = ss_run(t1, gb, GEN ** 48, GEN ** 32)
+    t3 = ss_run(t2, gb, GEN ** 80, GEN ** 32)
+    t4 = ss_run(t3, gb, GEN ** 112, GEN ** 8)
     t5 = ss_run(t4, tb, GEN ** 48, GEN ** 32)
     t6 = ss_run(t5, tb, GEN ** 80, GEN ** 32)
     t7 = ss_run(t6, tb, GEN ** 112, GEN ** 32)
@@ -230,70 +317,25 @@ def ca_vault(kb, lb, at: Const, ps0, ps1):
     t14 = ss_run(t13, tb, GEN ** 304, GEN ** 32)
     t15 = ss_run(t14, tb, GEN ** 336, GEN ** 32)
     dt = ss_final(t15)
-    return dt[0], dt[1]
-
-
-def ca_vaults(kb, fs):
-    # P's legs (one or two, the setups' count), their items opened to the setups' legs digest (the carry holds it to
-    # F_claim's), each leg's vault bound to its creation; W.
-    lb = HeapBuf(14)
-    lb[1] = 0
-    hint_witness(lb[1:13], "ca_legs")
-    lb[GEN ** 13] = 0
-    ps = StackBuf(2)
-    hint_witness(ps, "ca_pin")
-    wb = HeapBuf(10)
-    wb[1] = 0
-    wb[GEN] = CA_KCRE0
-    wb[GEN ** 2] = CA_KCRE1
-    wb[GEN ** 3] = ps[0]
-    wb[GEN ** 4] = ps[1]
-    wb[GEN ** 9] = 0
-    ta, tb = ca_vault(kb, lb, 0, ps[0], ps[1])
-    wb[GEN ** 5] = ta
-    wb[GEN ** 6] = tb
-    if fs[GEN ** 18] == GEN:
-        la, lb1 = ss_hash(kb, lb, GEN ** (16 * 6))
-        assert la == fs[GEN ** 16]
-        assert lb1 == fs[GEN ** 17]
-        wb[GEN ** 7] = 0
-        wb[GEN ** 8] = 0
-    else:
-        assert fs[GEN ** 18] == GEN ** 2
-        lc, ld = ss_hash(kb, lb, GEN ** (16 * 12))
-        assert lc == fs[GEN ** 16]
-        assert ld == fs[GEN ** 17]
-        tc, td = ca_vault(kb, lb, 6, ps[0], ps[1])
-        wb[GEN ** 7] = tc
-        wb[GEN ** 8] = td
-    w0, w1 = ss_hash(kb, wb, GEN ** (16 * 8))
-    return w0, w1
-
-
-def ca_vnode(cv, ncg, own):
-    # The setups and the legs' vaults (mark 32): the setups' whole run (mark 21), its fact opened, each leg's vault
-    # bound to its creation. States the fact's cells 3 ..= 25 at their own indices and W at 26, 27 (one child: the
-    # carry, which verifies this node and the carry's facts, would be past 2^24 committed words doing this itself).
-    kb = HeapBuf(SS_SW)
-    for i in unroll(0, SS_SW):
-        kb[GEN ** (SK_E0 + i)] = SS_E0[i]
-    xs = hint_witness("ca_setups")
-    cs = ca_child(cv, ncg, xs, 21)
-    # The setups' 25 cells (sofi_setups_program::Resolved::fact_cells): 3 network, 5 G, 7 DevID, 9 position, 10 key
-    # (4), 14 history, 16 legs, 18 g^legs, 19 conformance invalid, 20 validation invalid, 21 setups digest, 23 z,
-    # 24 al, 25 fingerprint.
-    fs = HeapBuf(27)
-    hint_witness(fs[1:26], "ca_fsetups")
-    ca_open(kb, cs, fs, 25, SU_KFACT0, SU_KFACT1)
-    cw0, cw1 = ca_vaults(kb, fs)
-    own[GEN ** 0] = 32
+    own[GEN ** 0] = 33
     own[GEN ** 1] = 0
-    own[GEN ** 2] = 0
-    for i in unroll(3, 26):
-        own[GEN ** i] = fs[GEN ** i]
-    own[GEN ** 26] = cw0
-    own[GEN ** 27] = cw1
-    for i in unroll(28, EC_CELLS):
+    own[GEN ** 2] = c[GEN ** 2]
+    own[GEN ** 3] = c[GEN ** 3]
+    own[GEN ** 4] = c[GEN ** 4] * GEN
+    for i in unroll(5, 11):
+        own[GEN ** i] = c[GEN ** i]
+    if c[GEN ** 4] == 1:
+        own[GEN ** 11] = dt[0]
+        own[GEN ** 12] = dt[1]
+        own[GEN ** 13] = 0
+        own[GEN ** 14] = 0
+    else:
+        assert c[GEN ** 4] == GEN
+        own[GEN ** 11] = c[GEN ** 11]
+        own[GEN ** 12] = c[GEN ** 12]
+        own[GEN ** 13] = dt[0]
+        own[GEN ** 14] = dt[1]
+    for i in unroll(15, EC_CELLS):
         own[GEN ** i] = 0
     return
 
@@ -367,22 +409,64 @@ def ca_pair(cv, ncg, own):
 
 
 def ca_carry(cv, ncg, own):
-    # The conditional carry (mark 18) from its two children: the carry's facts (mark 19) and the setups and the legs'
-    # vaults (mark 32, the setups' fact's cells at their own indices, W at 26, 27).
+    # The conditional carry (mark 18) from its two children: the carry's facts (mark 19) and the end of the legs'
+    # creations chain (mark 33: the setups' fact, every leg done, the legs' vaults, the pinned set, each leg's T).
     # The facts' cells: 1 q, 2 claim id, 4 G, 6 DevID, 8 F's identity, 10 realize root, 12 void root, 14 parent digest,
     # 16 E, 18 legs, 20 attempts, 22 key (4), 26 exercise id, 28 p, 29 the closure setups' fingerprint.
     kb = HeapBuf(SS_SW)
     for i in unroll(0, SS_SW):
         kb[GEN ** (SK_E0 + i)] = SS_E0[i]
     xp = hint_witness("ca_pair")
-    xs = hint_witness("ca_vnode")
+    xs = hint_witness("ca_chain")
     assert ncg != 1
     assert log(xp) < log(ncg)
     cp = cv * xp ** VS_ALL * GEN ** EC_OFF
     assert cp[GEN ** 0] == 19
     assert log(xs) < log(ncg)
-    fs = cv * xs ** VS_ALL * GEN ** EC_OFF
-    assert fs[GEN ** 0] == 32
+    ch = cv * xs ** VS_ALL * GEN ** EC_OFF
+    assert ch[GEN ** 0] == 33
+    # The setups' fact the chain took from the setups' whole run, opened (sofi_setups_program::Resolved::fact_cells):
+    # 3 network, 5 G, 7 DevID, 9 position, 10 key (4), 14 history, 16 legs, 18 g^legs, 19 conformance invalid,
+    # 20 validation invalid, 21 setups digest, 23 z, 24 al, 25 fingerprint.
+    fs = HeapBuf(27)
+    hint_witness(fs[1:26], "ca_fsetups")
+    fs[1] = 0
+    fs[GEN ** 26] = 0
+    assert fs[GEN] == SU_KFACT0
+    assert fs[GEN ** 2] == SU_KFACT1
+    sd0, sd1 = ss_hash(kb, fs, GEN ** (16 * 25))
+    assert sd0 == ch[GEN ** 2]
+    assert sd1 == ch[GEN ** 3]
+    # P's legs (one or two, the setups' count), their items opened to the setups' legs digest; the chain did every
+    # leg, each leg's vault the one its creation's X names; W.
+    lb = HeapBuf(14)
+    lb[1] = 0
+    hint_witness(lb[1:13], "ca_legs")
+    lb[GEN ** 13] = 0
+    assert ch[GEN ** 4] == fs[GEN ** 18]
+    assert lb[GEN] == ch[GEN ** 7]
+    assert lb[GEN ** 2] == ch[GEN ** 8]
+    if fs[GEN ** 18] == GEN:
+        la, lb1 = ss_hash(kb, lb, GEN ** (16 * 6))
+        assert la == fs[GEN ** 16]
+        assert lb1 == fs[GEN ** 17]
+    else:
+        assert fs[GEN ** 18] == GEN ** 2
+        lc, ld = ss_hash(kb, lb, GEN ** (16 * 12))
+        assert lc == fs[GEN ** 16]
+        assert ld == fs[GEN ** 17]
+        assert lb[GEN ** 7] == ch[GEN ** 9]
+        assert lb[GEN ** 8] == ch[GEN ** 10]
+    wb = HeapBuf(10)
+    wb[1] = 0
+    wb[GEN] = CA_KCRE0
+    wb[GEN ** 2] = CA_KCRE1
+    for i in unroll(0, 2):
+        wb[GEN ** (3 + i)] = ch[GEN ** (5 + i)]
+    for i in unroll(0, 4):
+        wb[GEN ** (5 + i)] = ch[GEN ** (11 + i)]
+    wb[GEN ** 9] = 0
+    cw0, cw1 = ss_hash(kb, wb, GEN ** (16 * 8))
     # The setups are of P's trader, position, key and legs (`sofi_setups_program::Resolved::binds`).
     for i in unroll(0, 4):
         assert fs[GEN ** (5 + i)] == cp[GEN ** (4 + i)]
@@ -463,8 +547,8 @@ def ca_carry(cv, ncg, own):
     own[GEN ** 15] = 0
     own[GEN ** 16] = cp[GEN ** 26]
     own[GEN ** 17] = cp[GEN ** 27]
-    own[GEN ** 18] = fs[GEN ** 26]
-    own[GEN ** 19] = fs[GEN ** 27]
+    own[GEN ** 18] = cw0
+    own[GEN ** 19] = cw1
     own[GEN ** 20] = hp[0]
     own[GEN ** 21] = hp[1]
     own[GEN ** 22] = cp[GEN ** 8]

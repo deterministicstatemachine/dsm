@@ -5,7 +5,7 @@
 #![allow(dead_code)]
 use crate as aggregation;
 use crate::AggregateError;
-use crate::sofi::{CARRY_UNCHECKED, CarryFactsWork, CarryVaultsWork, CarryWork, SofiWork, aggregate_sofi_work};
+use crate::sofi::{CARRY_UNCHECKED, CarryFactsWork, CarryWork, SofiWork, aggregate_sofi_work};
 
 include!("../tests/common/sofi_carry_rows.rs");
 
@@ -40,13 +40,18 @@ fn a_carry_the_reference_refuses_is_refused_by_the_program() {
     let pair2 = facts(&cr2, &xr2, [c_run2.clone(), x_run2.clone()]).expect("m_shared_setup's facts prove");
     let vs = vaults(&cr);
     let vs2 = vaults(&cr2);
-    let vnode = |c: &cp::Resolved, s: &sp::Resolved, v: &ca::Vaults, run: Proven| {
-        let w = CarryVaultsWork { claim: c, setups: s, vaults: v, child: 0 };
-        let (claims, proof, _) = unchecked(|| aggregate_sofi_work::<StableProver>(&[run], SofiWork::CarryVaults(&w)))?;
-        Ok::<Proven, AggregateError>((claims, proof))
+    // The legs' creations chain, every node's reference checks skipped: the chain's end, or the first refusal.
+    let chain_of = |s: &sp::Resolved, v: &ca::Vaults, run: Proven| {
+        let mut at = run;
+        for leg in 0..v.creations.len() {
+            for statement in [false, true] {
+                at = unchecked(|| chain_node(s, v, leg, statement, at.clone()))?.0;
+            }
+        }
+        Ok::<Proven, AggregateError>(at)
     };
-    let vn = vnode(&cr, &sr, &vs, s_run.clone()).expect("m_route's vaults node proves");
-    let vn2 = vnode(&cr2, &sr2, &vs2, s_run2.clone()).expect("m_shared_setup's vaults node proves");
+    let vn = chain_of(&sr, &vs, s_run.clone()).expect("m_route's chain proves");
+    let vn2 = chain_of(&sr2, &vs2, s_run2.clone()).expect("m_shared_setup's chain proves");
     let carry_with = |c: &cp::Resolved, x: &xp::Resolved, s: &sp::Resolved, v: &ca::Vaults, p: &Parent, kids: [Proven; 2]| {
         let w = CarryWork { claim: c, exercise: x, setups: s, vaults: v, parent: p, realized: true, children: [0, 1] };
         unchecked(|| aggregate_sofi_work::<StableProver>(&kids, SofiWork::Carry(&w)))
@@ -89,24 +94,32 @@ fn a_carry_the_reference_refuses_is_refused_by_the_program() {
     refused.push("leaf q is not empty under the parent's history");
 
     // A leg's vault bound to a creation Core refuses at genesis acceptance (the creation step proves each: it does not
-    // check generation, status or storage set), or to another vault's creation: the creation of the leg on the routes
+    // check generation, status or storage set): the leg's values node is refused. The creation of the leg on the routes
     // vector's vault 0 replaced.
     let j0 = vs.creations.iter().position(|c| c.vault_id() == creation("c_route0").0.vault_id()).expect("a leg on vault 0");
     for (row, why) in [
         ("c_generation", "the vault's genesis is not generation zero (Core: NotGenerationZero)"),
         ("c_paused", "the vault's genesis is not active (Core: NotActive)"),
         ("c_other_set", "the vault's genesis is not pinned to the network's set (Core: NotThePinnedSet)"),
-        ("c_route1", "a leg's vault is not its creation's"),
     ] {
         let (bad, verdict) = creation(row);
         eprintln!("CAF {row}: Core's genesis verdict {verdict}");
         let mut v = vs.clone();
         v.creations[j0] = bad;
         assert_eq!(ca::check(&cr, &xr, &sr, &v, &parent, true), Err(why), "{row}");
-        assert_eq!(ca::check_vault_node(&cr, &sr, &v), Err(why), "{row}");
-        assert!(matches!(vnode(&cr, &sr, &v, s_run.clone()), Err(AggregateError::ProvingFailed)), "{row}");
+        assert_eq!(ca::check_creation(&v.creations[j0], &v.pinned), Err(why), "{row}");
+        assert!(matches!(chain_of(&sr, &v, s_run.clone()), Err(AggregateError::ProvingFailed)), "{row}");
         refused.push(why);
     }
+    // Another vault's creation at the leg: the chain proves (it is a creation Core accepted), and the carry, comparing
+    // P's legs with the chain's vaults, is refused.
+    let (other, _) = creation("c_route1");
+    let mut v = vs.clone();
+    v.creations[j0] = other;
+    assert_eq!(ca::check(&cr, &xr, &sr, &v, &parent, true), Err("a leg's vault is not its creation's"));
+    let wrong = chain_of(&sr, &v, s_run.clone()).expect("a chain of creations Core accepted proves");
+    assert!(matches!(carry_with(&cr, &xr, &sr, &v, &parent, [pair.clone(), wrong]), Err(AggregateError::ProvingFailed)));
+    refused.push("a leg's vault is not its creation's");
     // A creation whose X is not laid out as the creation step lays it (its state's owner not X's): the program takes
     // the state's owner from X's own cells, so the T it opens is not this one's; the reference refuses it by name.
     let mut v = vs.clone();
