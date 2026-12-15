@@ -194,7 +194,9 @@ fn carry_verdict(position: u64) -> Option<String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn a_restored_wallet_proves_its_next_payment_from_its_published_carries() {
-    let pair = Pair::boot(200, 0).await;
+    // One faucet claim: the narrowed carry proves a faucet claim at a
+    // register's first position only.
+    let pair = Pair::boot(100, 0).await;
     let paid = pair.a.send(&pair.b, era(50)).await;
     assert!(paid.success, "A pays B: {:?}", paid.error_message);
     pair.b.sync().await;
@@ -215,7 +217,7 @@ async fn a_restored_wallet_proves_its_next_payment_from_its_published_carries() 
     let answer = restore(&economic_fixtures::test_mnemonic(pair.a.seed)).await;
     assert!(answer.success, "the restore: {:?}", answer.error_message);
     restored.start(&pair.fleet);
-    assert_eq!(restored.era_balance(), era(170));
+    assert_eq!(restored.era_balance(), era(70));
     restored.enter();
     let files = crate::sdk::econ_proof::store::Files::of_this_device().expect("the store");
     let kept = crate::sdk::econ_proof::store::at(&files, |s| {
@@ -263,7 +265,7 @@ async fn a_restored_wallet_proves_its_next_payment_from_its_published_carries() 
     restored.sync().await;
     pair.b.sync().await;
     restored.sync().await;
-    assert_eq!(restored.era_balance(), era(145));
+    assert_eq!(restored.era_balance(), era(45));
     restored.enter();
     assert_eq!(
         carry_verdict(head + 2).as_deref(),
