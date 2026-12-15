@@ -223,6 +223,10 @@ const FIRST_PROGRAM_IV: &str = "7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa
 /// parent's cells and its proof's deferred cells, hinted, and names it as the step's parent; the parent's cells are
 /// compared as a carry child's are. Acceptance verifies the named proof beside the step
 /// (`conditional::names_conditional_parent`). 469,554 instructions.
+///
+/// Re-pinned for the third program's seed after the merge of feat/sofi-proofs up to 904097d12 (signed and computed
+/// escrow terms, mark 26); this program's source otherwise unchanged, 469,554 instructions. Was
+/// e992a14841a37e315f250299337817fce7881f4449867d5e4212482d3307dbe6.
 #[test]
 fn the_economic_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V2), SECOND_PROGRAM_IV);
@@ -311,14 +315,31 @@ fn the_economic_program_is_pinned() {
 /// both Invalid bits clear, the parent's history and authority fact named, F's key the authority's, q's history leaf
 /// written, the ladder's facts owed). 292,570 instructions (298,564 compiled for 2^19). Was
 /// 4c1c7ca5c3e4e196d1005fab24978cd8ddf42cbd7e8b6760afbb496232311f1e.
+///
+/// From feat/sofi-proofs (merged up to 904097d12):
+///
+/// Re-pinned for an escrow vault's signed terms by their content address (mark 26, `sp_te`, `guests/sofi_terms.py`):
+/// each read to F_terms (address, decodes, token, K_verdict, the queried outcome's branch and recipient), every
+/// refusal of Core's decoder named by the prover and checked. `sp_m = ... + 9 sp_ob + 10 sp_te`, at most one piece.
+/// 300,228 instructions compiled for 2^19. Was 4c1c7ca5c3e4e196d1005fab24978cd8ddf42cbd7e8b6760afbb496232311f1e.
+///
+/// Re-pinned for computed escrow terms (0x0067) as the terms program's second kind (mark 26, kind g^2): the 560-byte
+/// layout's fixed bytes, distinct session keys, tau_c over the 268-byte table and K_match in K_verdict's cells, the
+/// query one of a-wins, b-wins, void or none; a decode refused by one named rule. 301,979 instructions compiled for
+/// 2^19. Was 683baf18af0d0abd529bcdb21ab48d5dafccddebbca8e0e5f5b3fe64c3dfa7f3.
+///
+/// The merge of the two (feat/sofi-carry and feat/sofi-proofs at 904097d12): the carry nodes and the terms piece
+/// together. 301,850 instructions (307,844 compiled for 2^19). Was
+/// 269983555dfe9fec07cfbe533ff382d20d1edc8c48805b6a5675abb18afc824a on feat/sofi-carry and
+/// 6e5317143692fd13dca6ded6dd1bf47ccc0b4d887e1a480a645631a59a61a77a on feat/sofi-proofs.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "269983555dfe9fec07cfbe533ff382d20d1edc8c48805b6a5675abb18afc824a";
+const THIRD_PROGRAM_IV: &str = "b448e05fdec24d1060dfcd7c165ad46a1516a1b69c200f4ba281df0c8bb14119";
 
-const SECOND_PROGRAM_IV: &str = "e992a14841a37e315f250299337817fce7881f4449867d5e4212482d3307dbe6";
+const SECOND_PROGRAM_IV: &str = "2525805f800ba2173ad1c8a56e4e89120d92da523e2f844f3ba2befcabc4f06d";
 
 /// Beta's vault program as the vault engine (`leanvm-b3`, main) computes its IV, measured on main's build.
 const BETA_VAULT_ENGINE_FIRST_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";

@@ -86,6 +86,7 @@ fn sofi_parts() -> Vec<(String, String)> {
         vault_step::sofi_duel_program::parts(),
         vault_step::sofi_object_program::parts(),
         vault_step::sofi_carry_program::parts(),
+        vault_step::sofi_terms_program::parts(),
     ]
 }
 
@@ -98,6 +99,7 @@ pub(super) fn sofi_placeholders() -> std::collections::BTreeMap<String, String> 
     map.extend(vault_step::sofi_duel_program::placeholders());
     map.extend(vault_step::sofi_object_program::placeholders());
     map.extend(vault_step::sofi_carry_program::placeholders());
+    map.extend(vault_step::sofi_terms_program::placeholders());
     map
 }
 
@@ -146,9 +148,14 @@ const SOFI_SLOT: &str = r#"    # ---- the SoFi slot ----
     assert sp_ob * sp_ob == sp_ob
     assert sp_ob * (sp_fold + sp_ex) == 0
     assert sp_ob * (sp_su + sp_du) == 0
-    # 16 + sp_fold + 4 sp_ex + 5 sp_su + 8 sp_du + 9 sp_ob: 16, 17, 20, 21, 24 or 25 (the field's sums of 10000 with
-    # 00001, 00100, 00101, 01000 or 01001).
-    sp_m = 16 + sp_fold + 4 * sp_ex + 5 * sp_su + 8 * sp_du + 9 * sp_ob
+    sp_te = hint_witness("sp_te")
+    assert sp_te * sp_te == sp_te
+    assert sp_te * (sp_fold + sp_ex) == 0
+    assert sp_te * (sp_su + sp_du) == 0
+    assert sp_te * sp_ob == 0
+    # 16 + sp_fold + 4 sp_ex + 5 sp_su + 8 sp_du + 9 sp_ob + 10 sp_te: 16, 17, 20, 21, 24, 25 or 26 (the field's sums
+    # of 10000 with 00001, 00100, 00101, 01000, 01001 or 01010).
+    sp_m = 16 + sp_fold + 4 * sp_ex + 5 * sp_su + 8 * sp_du + 9 * sp_ob + 10 * sp_te
     sp_j = hint_witness("sp_join")
     own_econ[GEN ** 0] = sp_m
     own_econ[GEN ** 1] = 0
@@ -174,7 +181,15 @@ const SOFI_SLOT: &str = r#"    # ---- the SoFi slot ----
         own_econ[GEN ** 7] = sp_cb[GEN ** 7]
     else:
         sp_o = StackBuf(6)
-        if sp_ob == 1:
+        if sp_te == 1:
+            te_f, te_l, te_i0, te_i1, te_o0, te_o1 = te_segment()
+            sp_o[0] = te_f
+            sp_o[1] = te_l
+            sp_o[2] = te_i0
+            sp_o[3] = te_i1
+            sp_o[4] = te_o0
+            sp_o[5] = te_o1
+        elif sp_ob == 1:
             so_f, so_l, so_i0, so_i1, so_o0, so_o1 = so_segment()
             sp_o[0] = so_f
             sp_o[1] = so_l

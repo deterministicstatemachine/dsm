@@ -34,7 +34,9 @@
 //!   it; `refused: NonVerifyingObject`.
 //! - `r_fee_missing`: the fee object not held; `refused: Policy`.
 //! - `r_market_past_bound`: the market's 72 bytes followed by zeros to 1 MiB + 1; Core `invalid: 0x0007`, past the
-//!   program's 1 MiB bound (no proof).
+//!   program's 1 MiB bound (no proof). This evidence is built here directly: in production Core never holds such an
+//!   object (every member answer is read under `MAX_IMMUTABLE_PAYLOAD_BYTES`, and a member refuses a longer put), so
+//!   its verdict there is `Missing::Policy`, Incomplete.
 //!
 //! With `DSM_WRITE_RESERVE_VECTORS` set a run writes the vector; without it a run compares with the kept file.
 

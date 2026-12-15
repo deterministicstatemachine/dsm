@@ -19,6 +19,7 @@ use vault_step::sofi_exercise_program as xp;
 use vault_step::sofi_fold_program as fp;
 use vault_step::sofi_object_program as op;
 use vault_step::sofi_setups_program as sp;
+use vault_step::sofi_terms_program as tp;
 
 type D32 = [u8; 32];
 
@@ -105,6 +106,17 @@ pub struct CarryWork<'a> {
     pub children: [usize; 2],
 }
 
+/// A segment of an escrow vault's terms' read by their content address (mark 26), as [`ClaimSegment`].
+pub struct TermsSegment<'a> {
+    /// The read's bytes (`tp::read_bytes`).
+    pub m: &'a [u8],
+    pub plan: &'a tp::Plan,
+    pub index: usize,
+    /// F_terms, what the last segment states (`tp::Resolved::fact`).
+    pub fact: D32,
+    pub child: Option<usize>,
+}
+
 /// One piece of SoFi work a node of the third program does.
 pub enum SofiWork<'a> {
     Claim(&'a ClaimSegment<'a>),
@@ -117,6 +129,7 @@ pub enum SofiWork<'a> {
     Carry(&'a CarryWork<'a>),
     /// The carry's facts (mark 19), reading nothing of its own.
     CarryFacts(&'a CarryFactsWork<'a>),
+    Terms(&'a TermsSegment<'a>),
     /// The range two children state, of the piece `kind` (one of the three SoFi segment kinds): the first (`left`) not
     /// ended, ending where the second (`right`), not at the start, starts. It reads nothing.
     Join { kind: EconomicKind, left: usize, right: usize },
@@ -133,6 +146,7 @@ impl SofiWork<'_> {
             Self::Object(_) => EconomicKind::SofiObjectSegment,
             Self::Carry(_) => EconomicKind::SofiCarry,
             Self::CarryFacts(_) => EconomicKind::SofiCarryFacts,
+            Self::Terms(_) => EconomicKind::SofiTermsSegment,
             Self::Join { kind, .. } => *kind,
         }
     }
@@ -163,6 +177,7 @@ pub(crate) fn hints(
             | EconomicKind::SofiSetupsSegment
             | EconomicKind::SofiDuelSegment
             | EconomicKind::SofiObjectSegment
+            | EconomicKind::SofiTermsSegment
     ) {
         return Err(AggregateError::InvalidInput("a SoFi join names a SoFi piece"));
     }
@@ -171,6 +186,7 @@ pub(crate) fn hints(
     push("sp_su", vec![bit(kind == EconomicKind::SofiSetupsSegment)]);
     push("sp_du", vec![bit(kind == EconomicKind::SofiDuelSegment)]);
     push("sp_ob", vec![bit(kind == EconomicKind::SofiObjectSegment)]);
+    push("sp_te", vec![bit(kind == EconomicKind::SofiTermsSegment)]);
     let side = |i: usize| {
         child_economic
             .get(i)
@@ -236,6 +252,14 @@ pub(crate) fn hints(
             (seg.index, seg.plan.segments.len(), seg.child, from, to)
         }
         SofiWork::Object(seg) => {
+            if seg.index >= seg.plan.segments.len() {
+                return Err(AggregateError::InvalidInput("a segment the plan does not have"));
+            }
+            seg.plan.hints(seg.m, seg.index, &mut w);
+            let (from, to) = seg.plan.digests(seg.index, &seg.fact);
+            (seg.index, seg.plan.segments.len(), seg.child, from, to)
+        }
+        SofiWork::Terms(seg) => {
             if seg.index >= seg.plan.segments.len() {
                 return Err(AggregateError::InvalidInput("a segment the plan does not have"));
             }
@@ -598,6 +622,26 @@ pub fn object<P: Prover>(m: &[u8]) -> Result<(op::Resolved, op::Plan, Proofs), A
         let seg = ObjectSegment { m, plan: &plan, index, fact, child };
         let kids = run.take().into_iter().collect();
         run = Some(node::<P>(&mut out, Part::Extends(index), kids, SofiWork::Object(&seg))?);
+    }
+    Ok((resolved, plan, out))
+}
+
+/// The run of an escrow vault's terms' segments over `m` (`tp::read_bytes`: the terms' namespace, the object's length,
+/// its bytes) with the outcome `query` a release names, each proof `P`'s and over the run before it, cut where the
+/// planner says, signed terms (0x0063) or computed terms (0x0067) alike. Bytes the reader refuses (`tp::resolve`: an
+/// object past 1 MiB, a query past 64 bytes) are refused here before anything is proven. That the fact's address is the one all three of a
+/// vault's slots name, and Core's rule over it (`tp::terms_rule`), are the fact's reader's.
+pub fn terms<P: Prover>(m: &[u8], query: &[u8]) -> Result<(tp::Resolved, tp::Plan, Proofs), AggregateError> {
+    let resolved = tp::resolve(m, query).map_err(AggregateError::InvalidInput)?;
+    let fact = resolved.fact();
+    let plan = tp::Plan::planned(m, query);
+    let mut out = Proofs { parts: vec![], proofs: vec![], fact, stats: vec![] };
+    let mut run: Option<Proven> = None;
+    for index in 0..plan.segments.len() {
+        let child = run.as_ref().map(|_| 0);
+        let seg = TermsSegment { m, plan: &plan, index, fact, child };
+        let kids = run.take().into_iter().collect();
+        run = Some(node::<P>(&mut out, Part::Extends(index), kids, SofiWork::Terms(&seg))?);
     }
     Ok((resolved, plan, out))
 }

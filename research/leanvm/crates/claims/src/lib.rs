@@ -179,6 +179,9 @@ pub enum EconomicKind {
     /// realize and void roots, P's parent digest, E, the legs' and attempts' digests, the key's two halves, the
     /// exercise's id, then p with the closure setups' fingerprint, and g^(parent conditional) with zero).
     SofiCarryFacts,
+    /// Research build, the third program: a range of an escrow vault's terms' read by their content address
+    /// (`guests/sofi_terms.py`), as `AuthoritySegment`, ending with F_terms.
+    SofiTermsSegment,
 }
 
 impl EconomicKind {
@@ -204,6 +207,7 @@ impl EconomicKind {
             Self::SofiObjectSegment => 25,
             Self::SofiCarry => 18,
             Self::SofiCarryFacts => 19,
+            Self::SofiTermsSegment => 26,
         }
     }
 
@@ -224,6 +228,7 @@ impl EconomicKind {
             25 => Some(Self::SofiObjectSegment),
             18 => Some(Self::SofiCarry),
             19 => Some(Self::SofiCarryFacts),
+            26 => Some(Self::SofiTermsSegment),
             _ => None,
         }
     }
