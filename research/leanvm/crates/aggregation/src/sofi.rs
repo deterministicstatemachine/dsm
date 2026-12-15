@@ -21,6 +21,7 @@ use vault_step::sofi_setups_program as sp;
 use vault_step::sofi_terms_program as tp;
 use vault_step::sofi_val_program as vp;
 use vault_step::sofi_ws_program as wp;
+use vault_step::sofi_rv_program as rp;
 
 type D32 = [u8; 32];
 
@@ -112,6 +113,12 @@ pub struct WsSegment<'a> {
     pub fid: D32,
 }
 
+/// SoFi route validation (mark 40), in one segment: the facts taken and F's identity.
+pub struct RvSegment<'a> {
+    pub input: &'a rp::RvIn,
+    pub fid: D32,
+}
+
 /// One piece of SoFi work a node of the third program does.
 pub enum SofiWork<'a> {
     Claim(&'a ClaimSegment<'a>),
@@ -123,6 +130,7 @@ pub enum SofiWork<'a> {
     Terms(&'a TermsSegment<'a>),
     Val(&'a ValSegment<'a>),
     Ws(&'a WsSegment<'a>),
+    Rv(&'a RvSegment<'a>),
     /// The range two children state, of the piece `kind` (one of the three SoFi segment kinds): the first (`left`) not
     /// ended, ending where the second (`right`), not at the start, starts. It reads nothing.
     Join { kind: EconomicKind, left: usize, right: usize },
@@ -140,6 +148,7 @@ impl SofiWork<'_> {
             Self::Terms(_) => EconomicKind::SofiTermsSegment,
             Self::Val(_) => EconomicKind::SofiValSegment,
             Self::Ws(_) => EconomicKind::SofiWsSegment,
+            Self::Rv(_) => EconomicKind::SofiRvSegment,
             Self::Join { kind, .. } => *kind,
         }
     }
@@ -165,6 +174,7 @@ pub(crate) fn hints(
             | EconomicKind::SofiTermsSegment
             | EconomicKind::SofiValSegment
             | EconomicKind::SofiWsSegment
+            | EconomicKind::SofiRvSegment
     ) {
         return Err(AggregateError::InvalidInput("a SoFi join names a SoFi piece"));
     }
@@ -176,6 +186,7 @@ pub(crate) fn hints(
     push("sp_te", vec![bit(kind == EconomicKind::SofiTermsSegment)]);
     push("sp_va", vec![bit(kind == EconomicKind::SofiValSegment)]);
     push("sp_ws", vec![bit(kind == EconomicKind::SofiWsSegment)]);
+    push("sp_rv", vec![bit(kind == EconomicKind::SofiRvSegment)]);
     let side = |i: usize| {
         child_economic
             .get(i)
@@ -276,6 +287,18 @@ pub(crate) fn hints(
                 }
             }
             (0, 1, None, wp::start(), resolved.fact())
+        }
+        SofiWork::Rv(seg) => {
+            if rp::rule(seg.input).is_none() {
+                return Err(AggregateError::InvalidInput("the facts taken give route validation no verdict"));
+            }
+            let (streams, resolved) = rp::walk(seg.input, &seg.fid, None);
+            for (name, entries) in streams.into_entries() {
+                for entry in entries {
+                    w.push(&name, entry);
+                }
+            }
+            (0, 1, None, rp::start(), resolved.fact())
         }
         SofiWork::Join { .. } => unreachable!(),
     };
@@ -561,5 +584,22 @@ pub fn ws<P: Prover>(side: &wp::WsIn, fid: &D32) -> Result<(wp::Resolved, Proofs
     let mut out = Proofs { parts: vec![], proofs: vec![], fact, stats: vec![] };
     let seg = WsSegment { side, fid: *fid };
     node::<P>(&mut out, Part::Extends(0), vec![], SofiWork::Ws(&seg))?;
+    Ok((resolved, out))
+}
+
+/// SoFi route validation over the facts `input` takes, with F's identity `fid` (mark 40), one proof `P`'s stating F_rv:
+/// Core's `route_validation` verdict and conformance item 6. Facts that give no verdict (Core's Incomplete, or a setup
+/// not before P whose `setup_valid` mark 21 does not state) are refused here before anything is proven; the program
+/// refuses them too. That each element is the one its source states (F_val, the setups' fact, the exercise's
+/// membership) is the carry's comparison.
+pub fn rv<P: Prover>(input: &rp::RvIn, fid: &D32) -> Result<(rp::Resolved, Proofs), AggregateError> {
+    if rp::rule(input).is_none() {
+        return Err(AggregateError::InvalidInput("the facts taken give route validation no verdict"));
+    }
+    let (_, resolved) = rp::walk(input, fid, None);
+    let fact = resolved.fact();
+    let mut out = Proofs { parts: vec![], proofs: vec![], fact, stats: vec![] };
+    let seg = RvSegment { input, fid: *fid };
+    node::<P>(&mut out, Part::Extends(0), vec![], SofiWork::Rv(&seg))?;
     Ok((resolved, out))
 }

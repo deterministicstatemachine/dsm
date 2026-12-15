@@ -66,6 +66,7 @@ fn sofi_parts() -> Vec<(String, String)> {
         vault_step::sofi_terms_program::parts(),
         vault_step::sofi_val_program::parts(),
         vault_step::sofi_ws_program::parts(),
+        vault_step::sofi_rv_program::parts(),
     ]
 }
 
@@ -80,6 +81,7 @@ pub(super) fn sofi_placeholders() -> std::collections::BTreeMap<String, String> 
     map.extend(vault_step::sofi_terms_program::placeholders());
     map.extend(vault_step::sofi_val_program::placeholders());
     map.extend(vault_step::sofi_ws_program::placeholders());
+    map.extend(vault_step::sofi_rv_program::placeholders());
     map
 }
 
@@ -144,9 +146,16 @@ const SOFI_SLOT: &str = r#"    # ---- the SoFi slot ----
     assert sp_ws * (sp_su + sp_du) == 0
     assert sp_ws * (sp_ob + sp_te) == 0
     assert sp_ws * sp_va == 0
-    # 16 + sp_fold + 4 sp_ex + 5 sp_su + 8 sp_du + 9 sp_ob + 10 sp_te + 14 sp_va + 15 sp_ws: 16, 17, 20, 21, 24, 25,
-    # 26, 30 or 31 (the field's sums of 10000 with 00001, 00100, 00101, 01000, 01001, 01010, 01110 or 01111).
-    sp_m = 16 + sp_fold + 4 * sp_ex + 5 * sp_su + 8 * sp_du + 9 * sp_ob + 10 * sp_te + 14 * sp_va + 15 * sp_ws
+    sp_rv = hint_witness("sp_rv")
+    assert sp_rv * sp_rv == sp_rv
+    assert sp_rv * (sp_fold + sp_ex) == 0
+    assert sp_rv * (sp_su + sp_du) == 0
+    assert sp_rv * (sp_ob + sp_te) == 0
+    assert sp_rv * (sp_va + sp_ws) == 0
+    # 16 + sp_fold + 4 sp_ex + 5 sp_su + 8 sp_du + 9 sp_ob + 10 sp_te + 14 sp_va + 15 sp_ws + 56 sp_rv: 16, 17, 20,
+    # 21, 24, 25, 26, 30, 31 or 40 (the field's sums of 010000 with 000001, 000100, 000101, 001000, 001001, 001010,
+    # 001110, 001111 or 111000).
+    sp_m = 16 + sp_fold + 4 * sp_ex + 5 * sp_su + 8 * sp_du + 9 * sp_ob + 10 * sp_te + 14 * sp_va + 15 * sp_ws + 56 * sp_rv
     sp_j = hint_witness("sp_join")
     own_econ[GEN ** 0] = sp_m
     own_econ[GEN ** 1] = 0
@@ -172,7 +181,15 @@ const SOFI_SLOT: &str = r#"    # ---- the SoFi slot ----
         own_econ[GEN ** 7] = sp_cb[GEN ** 7]
     else:
         sp_o = StackBuf(6)
-        if sp_ws == 1:
+        if sp_rv == 1:
+            rv_f, rv_l, rv_i0, rv_i1, rv_o0, rv_o1 = rv_segment()
+            sp_o[0] = rv_f
+            sp_o[1] = rv_l
+            sp_o[2] = rv_i0
+            sp_o[3] = rv_i1
+            sp_o[4] = rv_o0
+            sp_o[5] = rv_o1
+        elif sp_ws == 1:
             ws_f, ws_l, ws_i0, ws_i1, ws_o0, ws_o1 = ws_segment()
             sp_o[0] = ws_f
             sp_o[1] = ws_l

@@ -280,12 +280,17 @@ fn the_economic_program_is_pinned() {
 /// (F's identity, B's branch, FP_op, FP_ev, the vault and its side's code) over one DLV core's hinted elements, the
 /// price in digits and the state key and leaf values hashed. `sp_m = ... + 14 sp_va + 15 sp_ws`, at most one piece.
 /// 316,394 instructions compiled for 2^19. Was 7ef21e032417c5313d4e454ce5c209af8c926ca333b400cf3f43a8255322c80c.
+///
+/// Re-pinned for SoFi route validation (mark 40, `sp_rv`, `guests/sofi_rv.py`): one segment stating F_rv (F's
+/// identity, Core's `route_validation` verdict, conformance item 6, item 5's cell at zero, FP_in) over the facts taken
+/// (F_val's, the setups' and the closure's membership). `sp_m = ... + 15 sp_ws + 56 sp_rv`, at most one piece.
+/// 316,615 instructions compiled for 2^19. Was 52a63a4b57ab011897f0d48b9be9dd81687213252f58e7abc65e51b675a9449e.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "52a63a4b57ab011897f0d48b9be9dd81687213252f58e7abc65e51b675a9449e";
+const THIRD_PROGRAM_IV: &str = "407a3d4d0906d27941581b6f1f49a1efec353f2adb90dd68033e7bf8333414ef";
 
 const SECOND_PROGRAM_IV: &str = "4b78e77f03b8a77b07a11acc6696c357222e273dbc731cb3ea12911d6818e3c7";
 
