@@ -1094,7 +1094,7 @@ impl Plan {
 /// | the whole evidence, no child | 651,148 (1.6 budgets) | 15,136,768 |
 /// | the first segment, no child | 1,440,000 | 13,907,968 |
 /// | a middle segment over the run before it | 600,000 | 14,966,784 |
-/// | the last segment over the run before it | 60,000 | 16,171,008 |
+/// | the last segment over the run before it | 50,116 | 14,598,144 |
 ///
 /// The first and the middle were measured with the long run the carried policy, the operation's signature field
 /// and the entropy in turn; the middle and the last over a child whose tables were padded to 16 million words.
@@ -1111,7 +1111,16 @@ pub struct Budget {
 }
 
 /// The planner's budgets.
-pub const BUDGET: Budget = Budget { single: 400_000, first: 1_440_000, middle: 600_000, last: 60_000 };
+///
+/// The last budget was 60,000 until 2026-12-14: at it the facts node of `token_range.bin`'s d4 and g3 (a transfer at
+/// the store's cap, the last segment's run before the signature field an allowlist's ids or a signer key) used
+/// 525,759 words of memory, just over 2^19, and was 16,171,008 committed words at the signature bound, a margin of
+/// 606,208. 50,116 is the signature field and 256 bytes hashed before it (the least [`planned_cuts`] takes), so the
+/// up to 9,884 more bytes of keys or ids the last segment hashed at 60,000 go into the segment before it (a
+/// middle segment, within its own budget). The cut moves; nothing read or checked changes. At 50,116 d4's and g3's
+/// facts nodes are 14,598,144 committed words at the bound (margin 2,179,072), memory 517,392 and 518,039 words,
+/// under 2^19 (`aggregation` tests `token_range`, `token_create`).
+pub const BUDGET: Budget = Budget { single: 400_000, first: 1_440_000, middle: 600_000, last: 50_116 };
 
 /// The device's signature field as the address takes it: its key, its length, its 49,856 bytes.
 const SIGNATURE_FIELD_BYTES: u64 = 4 + SIG_BYTES;
