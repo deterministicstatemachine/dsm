@@ -52,6 +52,8 @@
 
 pub mod admission;
 pub mod authority_evidence;
+#[cfg(test)]
+mod carry_property_tests;
 pub mod claim;
 pub mod claim_envelope;
 pub mod classifier;
