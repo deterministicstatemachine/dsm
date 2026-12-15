@@ -369,7 +369,7 @@ pub fn credit_statement(c: &CreditInputs<'_>) -> D32 {
 }
 
 /// The one-hot over fold order (entry i is level 255 - i) at the first level where `first` and `second` differ.
-fn meet(first: &D32, second: &D32) -> Vec<F128> {
+pub(crate) fn meet(first: &D32, second: &D32) -> Vec<F128> {
     use crate::reference::{HEIGHT, get_bit};
     let level = (0..HEIGHT).find(|&l| get_bit(first, l) != get_bit(second, l)).expect("two distinct keys");
     (0..HEIGHT).map(|i| F128::from(u128::from(i == HEIGHT - 1 - level))).collect()

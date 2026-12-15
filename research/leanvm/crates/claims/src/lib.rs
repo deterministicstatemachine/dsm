@@ -166,6 +166,39 @@ pub enum EconomicKind {
     /// Research build, the third program: a range of a policy object's read by its content address
     /// (`guests/sofi_object.py`), as `AuthoritySegment`, ending with F_obj.
     SofiObjectSegment,
+    /// Research build, the third program: the SoFi conditional carry at a conditional position q
+    /// (`guests/sofi_carry.py`, `vault_step::sofi_carry_program`): `position` q, `network`, `genesis`, `device`,
+    /// `root_prev` the parent's root (C_q's void root), `root` the root after, `claim_prev` P's parent digest,
+    /// `operation` the exercise's cell-entry id, `anchors` the parent's history root, `manifest` F's identity,
+    /// `authority` the authority fact, `claim` the 0x007A claim's cell-entry id, `owed` the ladder's facts (never zero
+    /// yet), `history` the history root with q's leaf; `witness`, `parent`, `proof` and `keys` zero (`keys` reserved).
+    SofiCarry,
+    /// Research build, the third program: the carry's facts (`ca_pair`, `vault_step::sofi_carry_program::pair_cells`):
+    /// F_claim and the exercise at the first leg's attempt cell, each opened once and compared, the cells the carry
+    /// reads stated as they are (`position` q, the digests in order the claim's id, G, DevID, F's identity, the
+    /// realize and void roots, P's parent digest, E, the legs' and attempts' digests, the key's two halves, the
+    /// exercise's id, then p with the closure setups' fingerprint, and g^(parent conditional) with zero).
+    SofiCarryFacts,
+    /// Research build, the third program: a leg's vault's values in the conditional carry's legs' creations chain
+    /// (`ca_xnode`, `vault_step::sofi_carry_program::values_cells`): X opened from the head's fields, the genesis state
+    /// checked, the chain carried (the setups' fact, legs done, pinned set, legs' vaults, done legs' T) and the leg's
+    /// values pending (S1b).
+    SofiCarryValues,
+    /// Research build, the third program: a leg's creation statement T in the legs' creations chain (`ca_tnode`,
+    /// `vault_step::sofi_carry_program::statement_cells`), from the leg's values node; the leg done.
+    SofiCarryStatement,
+    /// Research build, the third program (S1c): a computed escrow leg's binding (`ca_bind`,
+    /// `vault_step::sofi_carry_program::bind_cells`): its values node with its consumer owed and its consumer, the
+    /// terms' address the three slots; the values node's cells with the consumer cleared and the link products
+    /// multiplied.
+    SofiCarryBind,
+    /// Research build, the third program (S1c): a computed escrow's duel pair (`ca_dpair`,
+    /// `vault_step::sofi_carry_program::pair_label`): the start cell's F_duel and, after a Start, the match cell's;
+    /// K_match, K_start, both cell-entry ids and the label Core's `standing_for` releases along.
+    SofiDuelPair,
+    /// Research build, the third program (S1c): a computed escrow's consumer (`ca_cons`,
+    /// `vault_step::sofi_carry_program::consumer_cells`): the duel pair and F_terms queried at its label.
+    SofiConsumer,
     /// Research build, the third program: a range of an escrow vault's terms' read by their content address
     /// (`guests/sofi_terms.py`), as `AuthoritySegment`, ending with F_terms.
     SofiTermsSegment,
@@ -207,6 +240,13 @@ impl EconomicKind {
             Self::SofiSetupsSegment => 21,
             Self::SofiDuelSegment => 24,
             Self::SofiObjectSegment => 25,
+            Self::SofiCarry => 18,
+            Self::SofiCarryFacts => 19,
+            Self::SofiCarryValues => 32,
+            Self::SofiCarryStatement => 33,
+            Self::SofiCarryBind => 34,
+            Self::SofiDuelPair => 35,
+            Self::SofiConsumer => 36,
             Self::SofiTermsSegment => 26,
             Self::SofiTokenPolicySegment => 27,
             Self::SofiBalancesSegment => 29,
@@ -231,6 +271,13 @@ impl EconomicKind {
             21 => Some(Self::SofiSetupsSegment),
             24 => Some(Self::SofiDuelSegment),
             25 => Some(Self::SofiObjectSegment),
+            18 => Some(Self::SofiCarry),
+            19 => Some(Self::SofiCarryFacts),
+            32 => Some(Self::SofiCarryValues),
+            33 => Some(Self::SofiCarryStatement),
+            34 => Some(Self::SofiCarryBind),
+            35 => Some(Self::SofiDuelPair),
+            36 => Some(Self::SofiConsumer),
             26 => Some(Self::SofiTermsSegment),
             27 => Some(Self::SofiTokenPolicySegment),
             29 => Some(Self::SofiBalancesSegment),

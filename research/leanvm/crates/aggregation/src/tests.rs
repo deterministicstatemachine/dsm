@@ -187,6 +187,70 @@ const FIRST_PROGRAM_IV: &str = "7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa
 /// as Core's `parse_token_policy` does (UTF-8 texts, distinct signer keys, the allowlist) in the proofs holding its
 /// bytes, hashes it to the operation's commit and requires a transfer's token transferable, a burn's burnable, and
 /// reads a burn (tag 5, its message UTF-8): every earlier proof of the second program is unverifiable under it.
+/// Changed again by token creation (Core's `semantic_write_set` CreateToken arm and the genesis-release credit's
+/// provenance): the step takes a creation (`es_create`, `guests/econ_create.py`: the 1,000 ERA fee debited, the
+/// creation record inserted from absent, the supply credited, funded by the one GenesisRelease source at the credit's
+/// place, the three mutations in key order) and states the creation statement naming the token; the merge owes for
+/// it the creation's successor fact and its anchored policy's fact (`ef_create`); the successor segment reads a
+/// CreateToken (tag 20, the protocol's fee, its strings UTF-8) and, in its policy mode, the anchored policy alone
+/// (re-hashed to the token, parsed, releasing all its supply at creation, naming the creator, admitting its device,
+/// its supply), where no step, merge or segment took a creation: every earlier proof of the second program is
+/// unverifiable under it. Changed again by SoFi setups, market vault creations and escrow vault creations (Core's
+/// `semantic_write_set` SofiSetup, SofiVaultCreate and EscrowVaultCreate arms): the step takes a SoFi step (`es_sofi`,
+/// `guests/econ_sofi.py`: the operation's head laid out again from the values it checks, a creation's vault and
+/// genesis root derived, a market vault's policy at the address its state names with its pair ordered, the funded
+/// balances debited by exactly their amounts, the record inserted from absent, the mutations in key order, no credit
+/// source) and states the SoFi statement naming the head's digest; the merge owes for it the SoFi successor fact
+/// (`ef_sofi`); the successor segment reads the three operations (tags 34, 35 and 38: the head's lengths and digest,
+/// a market vault's funding policies, each transferable, an escrow's terms decoded strictly, at the address its three
+/// slots name, and its token's policy), where no step, merge or segment took one: every earlier proof of the second
+/// program is unverifiable under it. Changed again so that no byte of a SoFi operation is hashed twice: the
+/// successor read, the one proof holding the head's bytes, checks every rule they hold (`econ::sofi_head_checks`:
+/// envelopes, the state's owner and position, status, reserves, vault id, a market vault's policy and pair, an
+/// escrow's three slots, which nothing required equal before) and computes the Core digests over them (the state and
+/// record leaf values, a setup's h0), and states one values digest X (`econ::sofi_values`) where it stated the head's
+/// digest; the step no longer lays the head out or hashes it, and builds X from the values it checks
+/// (`econ::sofi_step_values`); the merge owes X where it owed the head's digest. Changed again to drop the head's
+/// digest from X: a second digest over the head's bytes in the read is still those bytes hashed twice, the address
+/// stream being the one hash over them; X carries instead, as the head's own byte runs, the fields the program that
+/// later reads the vault needs (the genesis state, an escrow's terms' class and external commitment, a setup's claim
+/// reference and key). Was 9e7375520cf08d3d07a917c11c306bc80bd668df1ac4aeabb35318a08d3100bb (feat/reserve-lineage-carry
+/// 5c6e9f4d8, merged into feat/sofi-carry).
+///
+/// Changed for S2 on feat/sofi-carry (`conditional.rs`): a step's parent may be a conditional carry of the third
+/// program (mark 18, owing nothing), which this program does not verify: it rebuilds the parent's statement digest
+/// under the third program's seed (a constant of this program, so this IV now follows the third program's), over the
+/// parent's cells and its proof's deferred cells, hinted, and names it as the step's parent; the parent's cells are
+/// compared as a carry child's are. Acceptance verifies the named proof beside the step
+/// (`conditional::names_conditional_parent`). 469,554 instructions.
+///
+/// Re-pinned for the third program's seed after the merge of feat/sofi-proofs up to 904097d12 (signed and computed
+/// escrow terms, mark 26); this program's source otherwise unchanged, 469,554 instructions. Was
+/// e992a14841a37e315f250299337817fce7881f4449867d5e4212482d3307dbe6.
+///
+/// Re-pinned for the third program's seed after S1b (each leg's vault bound to its creation, mark 32); this program's
+/// source unchanged, 469,554 instructions. Was 2525805f800ba2173ad1c8a56e4e89120d92da523e2f844f3ba2befcabc4f06d.
+///
+/// Re-pinned for the third program's seed after the legs' creations chain (mark 32 split into marks 32 and 33); this
+/// program's source unchanged, 469,554 instructions. Was
+/// 5aa8f8555e23fb36acc135f3acfc08adc53d043965b46489bbda9b87c81bc346.
+///
+/// Re-pinned for the merge of two changes:
+/// - each carried policy's parse beginning afresh in the successor read (`guests/succ_seg.py` `ss_len`, the policy's
+///   length: the parse's cells as `successor_stream::Parse::default`, no signer key's fingerprint kept). Core parses
+///   each carried policy on its own (`write_set.rs` `funded_tokens_permitted`, `parse_token_policy` per policy;
+///   `token_policy.rs` `creator_and_signers`, a key distinct within its own signer set), so a market vault creation
+///   whose two funding policies name one key (one owner's two tokens) is Core-valid and had no proof: the
+///   fingerprints were kept across both policies and `ss_key` refused the second. A key twice within one policy is
+///   still refused at the key's end. 469,532 instructions (was 469,554);
+/// - the third program's seed after S1c (the computed escrow consumer, marks 34-36), a constant of this program.
+/// Was 7ecd2a63cb979ad689bbd9a22e29993b85dea81bdea900ef23e5bbcf4ab38036 (S1c's seed, old successor read) and
+/// 0109cb2d9e39606efae2875b0b4b415de0ea8731dd380c2e364cc3090ccf1a33 (new successor read, the seed before S1c).
+///
+/// Re-pinned for the third program's seed after the merge of feat/sofi-carry (d6b24550d) into feat/sofi-proofs
+/// (9778b8cea); this program's source unchanged, 469,532 instructions. Was
+/// a5a640e82b5b3dc8d8359c0c1f65f4e021bbc62649eef4da3a52e0d4075af1b3 (and, on feat/sofi-proofs,
+/// 4b78e77f03b8a77b07a11acc6696c357222e273dbc731cb3ea12911d6818e3c7).
 #[test]
 fn the_economic_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V2), SECOND_PROGRAM_IV);
@@ -266,6 +330,18 @@ fn the_economic_program_is_pinned() {
 /// `sp_m = 16 + sp_fold + 4 sp_ex + 5 sp_su + 8 sp_du + 9 sp_ob`, at most one piece. 292,699 instructions at 2^19.
 /// Was b4bb24fd8b9ebb93806502656e34684f854375e41766bde6c6e0470e621cfb3d.
 ///
+/// On feat/sofi-carry, after the merge of feat/reserve-lineage-carry (5c6e9f4d8, which left this program as it was):
+///
+/// Re-pinned for the conditional carry (S1, `guests/sofi_carry.py`): the carry's facts node (mark 19, `sp_cp`), F_claim
+/// and the exercise each opened once and compared (F, P, E, the legs, the records at F's attempts, P's parent
+/// reference, T° at q with C_q's void root, the fold's root C_q's realize root), and the carry (mark 18, `sp_ca`)
+/// over it and the setups' run (P's trader, key and legs, the closure setups' fingerprints with z and al F's identity,
+/// both Invalid bits clear, the parent's history and authority fact named, F's key the authority's, q's history leaf
+/// written, the ladder's facts owed). 292,570 instructions (298,564 compiled for 2^19). Was
+/// 4c1c7ca5c3e4e196d1005fab24978cd8ddf42cbd7e8b6760afbb496232311f1e.
+///
+/// From feat/sofi-proofs (merged up to 904097d12):
+///
 /// Re-pinned for an escrow vault's signed terms by their content address (mark 26, `sp_te`, `guests/sofi_terms.py`):
 /// each read to F_terms (address, decodes, token, K_verdict, the queried outcome's branch and recipient), every
 /// refusal of Core's decoder named by the prover and checked. `sp_m = ... + 9 sp_ob + 10 sp_te`, at most one piece.
@@ -275,6 +351,36 @@ fn the_economic_program_is_pinned() {
 /// layout's fixed bytes, distinct session keys, tau_c over the 268-byte table and K_match in K_verdict's cells, the
 /// query one of a-wins, b-wins, void or none; a decode refused by one named rule. 301,979 instructions compiled for
 /// 2^19. Was 683baf18af0d0abd529bcdb21ab48d5dafccddebbca8e0e5f5b3fe64c3dfa7f3.
+///
+/// The merge of the two (feat/sofi-carry and feat/sofi-proofs at 904097d12): the carry nodes and the terms piece
+/// together. 301,850 instructions (307,844 compiled for 2^19). Was
+/// 269983555dfe9fec07cfbe533ff382d20d1edc8c48805b6a5675abb18afc824a on feat/sofi-carry and
+/// 6e5317143692fd13dca6ded6dd1bf47ccc0b4d887e1a480a645631a59a61a77a on feat/sofi-proofs.
+///
+/// Re-pinned for S1b (`guests/sofi_carry.py`): the setups and legs' vaults node (mark 32, `sp_cv`, `ca_vnode`) takes
+/// the setups' run in the carry's place, opens P's legs' items to the setups' legs digest, and for each leg opens the
+/// creation step's statement T and the values digest X inside it (the head's own fields), the leg's vault X's, the
+/// genesis state generation zero, active and pinned to the set named; it states W (its key, the set, each leg's T),
+/// which the carry names as its witness. 302,929 instructions (308,923 compiled for 2^19). Was
+/// b448e05fdec24d1060dfcd7c165ad46a1516a1b69c200f4ba281df0c8bb14119.
+///
+/// Re-pinned for the legs' creations chain, sized for Core's worst case (ROUTE_MAX_LEGS escrow legs): mark 32 split so
+/// that every node verifies one child and stays about 20% under 2^19 memory cells. Each leg's values node (mark 32,
+/// `sp_cx`, `ca_xnode`: X opened from the head's fields, the genesis state generation zero, active and pinned, an
+/// escrow's class signed or computed, a computed leg owing its consumer; its child the setups' whole run or the leg
+/// before's statement node) and statement node (mark 33, `sp_ct`, `ca_tnode`: T over the leg's X, G, D and p, refused
+/// while a consumer is owed); the carry takes the chain's end, opens the setups' fact and P's legs, holds each leg's
+/// vault to the chain's and states W. 302,795 instructions (308,789 compiled for 2^19). Was
+/// f1794ee213ae9a4163ef1002a288429944443efea1aeb37083df5cb1c82ec595.
+///
+/// Re-pinned for S1c, the computed escrow consumer: a computed leg's duel pair (mark 35, `sp_cd`, `ca_dpair`: the
+/// start cell's F_duel and, after a Start, the match cell's; Core's `standing_for` label; K_start computed), consumer
+/// (mark 36, `sp_cc`, `ca_cons`: F_terms computed, K_match and label the pair's, the branch found) and binding (mark 34,
+/// `sp_cb`, `ca_bind`: the values node owing its consumer, class 00 67 00 02, the terms' address the three slots; cell
+/// 15 cleared, the link products multiplied); the statement node takes a values or binding node; the chain carries z,
+/// al and the link products at cells 28-31 (the values node the other slots at 32-35) and the carry checks z, al
+/// against F's identity and states the products at cells 26-27. 303,556 instructions (309,550 compiled for 2^19). Was
+/// fddf6183e136d7afe6eb1a4ba8d8a2333f80b7cb65eb406ed858550f83e0aee9.
 ///
 /// Re-pinned for a token's policy by its commit (mark 27, `sp_tp`, `guests/sofi_tpol.py`): the successor read's own
 /// policy arms over the policy alone, the commit under `TAG_DSM_POLICY` and the transferable flag stated (F_tp).
@@ -327,14 +433,20 @@ fn the_economic_program_is_pinned() {
 /// references, the bit FP_op's element of tag 11, and route validation's tag 3 that bit. 341,527 instructions at 2^19.
 /// Was 813345093284e4764156a2d497a0c7e612d857595a90f883fb2d7815dd604528 (and, on feat/sofi-val2,
 /// 407a3d4d0906d27941581b6f1f49a1efec353f2adb90dd68033e7bf8333414ef).
+///
+/// Re-pinned for the merge of feat/sofi-carry (d6b24550d: the carry, marks 18 and 19, the legs' creations chain, marks
+/// 32 and 33, and the computed escrow consumer, marks 34 to 36) into feat/sofi-proofs (9778b8cea): both slots' pieces
+/// beside each other, and the carry's facts node opening the exercise's 47 cells (was 39). 343,677 instructions
+/// (349,671 compiled for 2^19). Was 962b6aea9416726b65f5322d9fb3b9b9dab504daae37bd62db91b72e99ad447d on
+/// feat/sofi-proofs and 62807131868cb4e56cd30acb79482477864856444edfc961ccd194ee4e660933 on feat/sofi-carry.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "962b6aea9416726b65f5322d9fb3b9b9dab504daae37bd62db91b72e99ad447d";
+const THIRD_PROGRAM_IV: &str = "1b273dfb5e2ae1407ea9f4d2c38db907b71dd942fba9fc3a53e47de85e6db8cc";
 
-const SECOND_PROGRAM_IV: &str = "4b78e77f03b8a77b07a11acc6696c357222e273dbc731cb3ea12911d6818e3c7";
+const SECOND_PROGRAM_IV: &str = "8c29dadb38434a13890b32f7ce44b827eb994b3f697202dce915677302f4f149";
 
 /// Beta's vault program as the vault engine (`leanvm-b3`, main) computes its IV, measured on main's build.
 const BETA_VAULT_ENGINE_FIRST_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";
@@ -2112,7 +2224,17 @@ fn a_faucet_successor_leaf_proves_cores_evidence() {
     let changed = |what: &str, at: usize| {
         let mut e = evidence.clone();
         e[at] ^= 1;
-        assert_eq!(node(e).err(), Some(AggregateError::ProvingFailed), "{what}");
+        match node(e.clone()).err() {
+            Some(AggregateError::ProvingFailed) => {}
+            // The planner weighs the changed bytes past one proof's budget (another operation's fields read as a
+            // transfer's, its carried policy's keys at the key weight), so the leaf refuses before proving; read in
+            // the planner's segments, as the SDK proves it, it has no proof either.
+            Some(AggregateError::InvalidInput(why)) if why.contains("past one proof's budget") => {
+                let r = crate::successor::prove::<StableProver>(&e, key, signed, crate::successor::Of::Faucet);
+                assert!(r.is_err(), "{what}: read in segments");
+            }
+            other => panic!("{what}: {other:?}"),
+        }
     };
     for at in [0, 25_000, vault_step::spx::SIG_BYTES - 1] {
         changed("a changed byte of the device's signature", vault_step::econ_final_program::FAUCET_SUCCESSOR_SIG_AT + at);
@@ -3395,14 +3517,15 @@ fn the_narrowed_credit_proves_end_to_end_and_refuses_each_attack() {
         e_work(&[a2.merge.clone(), b_leaf.clone()], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })),
     );
 
-    // ---- the policy byte told 1 for a transfer without the tail ----
+    // ---- the kind told OnlineChecked (the policy byte 1 before the debit statement v2) for a transfer without the
+    // tail ----
     let owed_a = vault_step::econ_final_program::Owed::of(&a_debit);
     let sa = a2.step.clone();
     let ha = hist.siblings(2);
     let claim_a = ai.claim.to_vec();
     e_forged(
-        "ef_carry: a debit merge told the policy byte 1 for a transfer without the tail",
-        |h: &mut Hints| h.entry_mut("ef_policy", 0)[0] = F128::from(1u128),
+        "ef_carry: a debit merge told the kind OnlineChecked for a transfer without the tail",
+        |h: &mut Hints| h.entry_mut("ef_opkind", 0)[0] = F128::from(u128::from(vault_step::facts::KIND_ONLINE_CHECKED)),
         move || e_work(std::slice::from_ref(&sa), EconomicWork::Merge(&EconomicMerge { claim: claim_a, owed: owed_a, history: ha })),
     );
     eprintln!("NARROW all in {:.1} s", t.elapsed().as_secs_f64());

@@ -40,10 +40,14 @@ fn third_source(second: &str) -> String {
         consts += &format!("{c}\n");
         defs += &format!("{d}\n");
     }
+    assert_eq!(second.matches(EC_COND_DEF).count(), 1, "the second program's conditional parent");
+    let second = &second.replacen(EC_COND_DEF, "", 1);
     let at = second.find(VAULT_STEPS).expect("the vault steps");
     let end = second.find(STATEMENT).expect("the node's statement");
     assert!(at < end && second.matches(VAULT_STEPS).count() == 1 && second.matches(STATEMENT).count() == 1);
-    let mut source = format!("{}{NO_VAULT_STEP}{SOFI_SLOT}{}", &second[..at], &second[end..]);
+    let mut source = format!("{}{NO_VAULT_STEP}{}{}", &second[..at], sofi_slot(), &second[end..]);
+    // The second program's name for a conditional parent (S2) is in its economic slot, which is not in this one.
+    assert!(!source.contains("V3_SEED_"), "the third program names no seed of its own");
     for (at, with) in [
         (SOFI_CONSTS_AT.to_string(), format!("{SOFI_CONSTS_AT}{consts}\n")),
         ("\ndef main():".to_string(), format!("\n{defs}\n\ndef main():")),
@@ -52,6 +56,26 @@ fn third_source(second: &str) -> String {
         source = source.replacen(&at, &with, 1);
     }
     source
+}
+
+/// The SoFi slot with the conditional carry (mark 18, `sp_ca`), its facts node (mark 19, `sp_cp`) and the legs'
+/// creations chain (a leg's values, mark 32, `sp_cx`; its statement, mark 33, `sp_ct`; a computed leg's binding, mark
+/// 34, `sp_cb`, over its duel pair, mark 35, `sp_cd`, and consumer, mark 36, `sp_cc`; `guests/sofi_carry.py`) beside
+/// the segment pieces: none reads bytes or states a range; every other node of the slot is [`SOFI_SLOT`]'s, unchanged.
+fn sofi_slot() -> String {
+    let head = "    # ---- the SoFi slot ----\n    own_econ = own_vault * GEN ** EC_OFF\n    sx_tab_fill0(tabs)\n    sx_tab_fill123(tabs)\n";
+    let rest = SOFI_SLOT.strip_prefix(head).expect("the SoFi slot's head");
+    let mut out = format!(
+        "{head}    sp_ca = hint_witness(\"sp_ca\")\n    assert sp_ca * sp_ca == sp_ca\n    sp_cp = hint_witness(\"sp_cp\")\n    assert sp_cp * sp_cp == sp_cp\n    assert sp_ca * sp_cp == 0\n    sp_cx = hint_witness(\"sp_cx\")\n    assert sp_cx * sp_cx == sp_cx\n    assert sp_cx * (sp_ca + sp_cp) == 0\n    sp_ct = hint_witness(\"sp_ct\")\n    assert sp_ct * sp_ct == sp_ct\n    assert sp_ct * (sp_ca + sp_cp + sp_cx) == 0\n    sp_cb = hint_witness(\"sp_cb\")\n    assert sp_cb * sp_cb == sp_cb\n    assert sp_cb * (sp_ca + sp_cp + sp_cx + sp_ct) == 0\n    sp_cd = hint_witness(\"sp_cd\")\n    assert sp_cd * sp_cd == sp_cd\n    assert sp_cd * (sp_ca + sp_cp + sp_cx + sp_ct + sp_cb) == 0\n    sp_cc = hint_witness(\"sp_cc\")\n    assert sp_cc * sp_cc == sp_cc\n    assert sp_cc * (sp_ca + sp_cp + sp_cx + sp_ct + sp_cb + sp_cd) == 0\n    if sp_ca == 1:\n        ca_carry(child_vaults, n_children_g, own_econ)\n    elif sp_cp == 1:\n        ca_pair(child_vaults, n_children_g, own_econ)\n    elif sp_cx == 1:\n        ca_xnode(child_vaults, n_children_g, own_econ)\n    elif sp_ct == 1:\n        ca_tnode(child_vaults, n_children_g, own_econ)\n    elif sp_cb == 1:\n        ca_bind(child_vaults, n_children_g, own_econ)\n    elif sp_cd == 1:\n        ca_dpair(child_vaults, n_children_g, own_econ)\n    elif sp_cc == 1:\n        ca_cons(child_vaults, n_children_g, own_econ)\n    else:\n"
+    );
+    for line in rest.lines() {
+        if line.is_empty() {
+            out.push('\n');
+        } else {
+            out += &format!("    {line}\n");
+        }
+    }
+    out
 }
 
 /// The SoFi pieces' constants and functions, in the order they build on each other.
@@ -63,6 +87,7 @@ fn sofi_parts() -> Vec<(String, String)> {
         vault_step::sofi_setups_program::parts(),
         vault_step::sofi_duel_program::parts(),
         vault_step::sofi_object_program::parts(),
+        vault_step::sofi_carry_program::parts(),
         vault_step::sofi_terms_program::parts(),
         vault_step::sofi_tpol_program::parts(),
         vault_step::sofi_bal_program::parts(),
@@ -80,6 +105,7 @@ pub(super) fn sofi_placeholders() -> std::collections::BTreeMap<String, String> 
     map.extend(vault_step::sofi_setups_program::placeholders());
     map.extend(vault_step::sofi_duel_program::placeholders());
     map.extend(vault_step::sofi_object_program::placeholders());
+    map.extend(vault_step::sofi_carry_program::placeholders());
     map.extend(vault_step::sofi_terms_program::placeholders());
     map.extend(vault_step::sofi_tpol_program::placeholders());
     map.extend(vault_step::sofi_bal_program::placeholders());
@@ -335,18 +361,24 @@ const SOFI_SLOT: &str = r#"    # ---- the SoFi slot ----
 fn second_source(first: &str) -> String {
     let (econ_consts, econ_defs, _) = vault_step::econ_program::econ_parts();
     let (merge_consts, merge_defs) = vault_step::econ_final_program::parts();
+    // Research build: the creation step program (guests/econ_create.py), after the merge's functions, whose stream
+    // functions it reads.
+    let (create_consts, create_defs) = vault_step::econ_create_program::parts();
+    // Research build: the SoFi step program (guests/econ_sofi.py), after the creation program, whose functions it
+    // calls.
+    let (sofi_consts, sofi_defs) = vault_step::econ_sofi_program::parts();
     let patches = [
         (
             "VS_ALL = VS_SLOTS * VS_CELLS\n".to_string(),
             format!("EC_CELLS = {ECON_CELLS}\nEC_OFF = VS_SLOTS * VS_CELLS\nVS_ALL = EC_OFF + EC_CELLS\n{econ_consts}"),
         ),
         // The merge's constants after the vault program's, whose `TWO_32` they use.
-        ("TWO_32 = 4294967296\n".to_string(), format!("TWO_32 = 4294967296\n{merge_consts}")),
+        ("TWO_32 = 4294967296\n".to_string(), format!("TWO_32 = 4294967296\n{merge_consts}\n{create_consts}\n{sofi_consts}")),
         // Main's first cells hold the window tables (TAB), which the economic slot fills where a node reads them.
         (
             "\ndef main():".to_string(),
             format!(
-                "{econ_defs}\n{merge_defs}\n\ndef main():\n    tabs = StackBuf(TAB_CELLS)\n    assert addr(tabs) == TAB"
+                "{econ_defs}\n{merge_defs}\n{create_defs}\n{sofi_defs}\n{EC_COND_DEF}\n\ndef main():\n    tabs = StackBuf(TAB_CELLS)\n    assert addr(tabs) == TAB"
             ),
         ),
         (
@@ -502,6 +534,25 @@ const BOUND_PAD: &str = "    dbg_pad = StackBuf(5)
 /// receiving endpoint's reading of the head's cell. The carry is the step's fields, cell 20 zero, the digest this node
 /// rebuilt for the step child as its proof, the claim's entry digest as its claim, and as owed the step's owed with
 /// the claim's signature.
+/// Research build (S2, `conditional.rs`): a step's conditional parent, a conditional carry of the third program (mark
+/// 18), which this program does not verify. Its cells are hinted (no vault chains, then the economic cells) with the
+/// deferred cells of its proof, and its statement digest is rebuilt under the third program's seed with an economic
+/// node's header (the empty claim lists, no DA). Returns where its economic cells are and the digest, which the step
+/// names as its parent. Only the second program has it: [`third_source`] takes it out with the economic slot.
+const EC_COND_DEF: &str = r#"
+def ec_conditional_parent():
+    cv = HeapBuf(VS_ALL)
+    cd = HeapBuf(DEFER_STMT_CELLS)
+    for i in unroll(0, EC_OFF):
+        cv[GEN ** i] = 0
+    hint_witness(cv[EC_OFF:VS_ALL], "ec_cparent")
+    hint_witness(cd[0:DEFER_STMT_CELLS], "ec_cdefer")
+    p = cv * GEN ** EC_OFF
+    assert p[GEN ** 0] == 18
+    c0, c1 = statement_digest(V3_SEED_0_PLACEHOLDER, V3_SEED_1_PLACEHOLDER, V3_XD_0_PLACEHOLDER, V3_XD_1_PLACEHOLDER, V3_XD_0_PLACEHOLDER, V3_XD_1_PLACEHOLDER, V3_DA_0_PLACEHOLDER, V3_DA_1_PLACEHOLDER, cd, cv)
+    return p, c0, c1
+"#;
+
 const ECON_SLOT: &str = r#"    # ---- the economic slot ----
     own_econ = own_vault * GEN ** EC_OFF
     ec_on = hint_witness("ec_on")
@@ -540,7 +591,24 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
         ef_carry(ec_st, child_pi[ec_mi], child_pi[ec_mi * GEN], own_econ)
     else:
         if ec_on == 1:
-            es_step(ec_out)
+            # Research build: a token creation (es_create), which reads the stream functions and so the window
+            # tables, filled here (no other flag that fills them is set with ec_on); else a step of es_step's kinds.
+            ec_cr = hint_witness("ec_create")
+            assert ec_cr * ec_cr == ec_cr
+            # Research build: a SoFi setup or vault creation (es_sofi), which reads them too.
+            ec_sf = hint_witness("ec_sofi")
+            assert ec_sf * ec_sf == ec_sf
+            assert ec_cr * ec_sf == 0
+            if ec_cr + ec_sf == 1:
+                sx_tab_fill0(tabs)
+                sx_tab_fill123(tabs)
+            if ec_cr == 1:
+                es_create(ec_out)
+            else:
+                if ec_sf == 1:
+                    es_sofi(ec_out)
+                else:
+                    es_step(ec_out)
             own_econ[GEN ** 0] = 2
             own_econ[GEN ** 1] = ec_out[GEN ** 9]
             own_econ[GEN ** 2] = ec_out[GEN ** 20]
@@ -574,11 +642,30 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
                 own_econ[GEN ** 34] = HX_EMPTY[2 * HX_DEPTH]
                 own_econ[GEN ** 35] = HX_EMPTY[2 * HX_DEPTH + 1]
             else:
-                ec_xc = hint_witness("ec_extends")
-                assert n_children_g != 1
-                assert log(ec_xc) < log(n_children_g)
-                ec_prev = child_vaults * ec_xc ** VS_ALL * GEN ** EC_OFF
-                assert ec_prev[GEN ** 0] == 3
+                # The parent: a carry among the children (mark 3), its digest the child's statement; or (research
+                # build, S2, `conditional.rs`) a conditional carry of the third program (mark 18), which this program
+                # does not verify: it rebuilds the parent's statement digest under the third program's seed, over the
+                # parent's cells hinted (no vault chains, an economic node's header), and names it. Acceptance verifies
+                # the named proof beside the step. The parent's cells are compared the same way in both.
+                ec_cond = hint_witness("ec_cond")
+                assert ec_cond * ec_cond == ec_cond
+                ec_pp = StackBuf(3)
+                if ec_cond == 1:
+                    ec_p, ec_c0, ec_c1 = ec_conditional_parent()
+                    ec_pp[0] = ec_p
+                    ec_pp[1] = ec_c0
+                    ec_pp[2] = ec_c1
+                else:
+                    ec_xc = hint_witness("ec_extends")
+                    assert n_children_g != 1
+                    assert log(ec_xc) < log(n_children_g)
+                    ec_ch = child_vaults * ec_xc ** VS_ALL * GEN ** EC_OFF
+                    assert ec_ch[GEN ** 0] == 3
+                    ec_pp[0] = ec_ch
+                    ec_pi = ec_xc * ec_xc
+                    ec_pp[1] = child_pi[ec_pi]
+                    ec_pp[2] = child_pi[ec_pi * GEN]
+                ec_prev = ec_pp[0]
                 assert ec_prev[GEN ** 1] == ec_out[GEN ** 8]
                 for i in unroll(2, 8):
                     assert ec_prev[GEN ** i] == own_econ[GEN ** i]
@@ -592,9 +679,8 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
                 own_econ[GEN ** 15] = ec_prev[GEN ** 29]
                 own_econ[GEN ** 20] = ec_prev[GEN ** 24]
                 own_econ[GEN ** 21] = ec_prev[GEN ** 25]
-                ec_pi = ec_xc * ec_xc
-                own_econ[GEN ** 26] = child_pi[ec_pi]
-                own_econ[GEN ** 27] = child_pi[ec_pi * GEN]
+                own_econ[GEN ** 26] = ec_pp[1]
+                own_econ[GEN ** 27] = ec_pp[2]
                 own_econ[GEN ** 34] = ec_prev[GEN ** 34]
                 own_econ[GEN ** 35] = ec_prev[GEN ** 35]
         else:

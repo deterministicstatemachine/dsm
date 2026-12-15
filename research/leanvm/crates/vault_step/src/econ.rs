@@ -67,6 +67,15 @@ pub const MAX_KEY_OR_SIG_BYTES: usize = 65_535;
 pub const OP_TRANSFER: u8 = 39;
 /// `Operation::Burn`'s tag (`types/operations.rs`).
 pub const OP_BURN: u8 = 5;
+/// `Operation::CreateToken`'s tag (`types/operations.rs`).
+pub const OP_CREATE_TOKEN: u8 = 20;
+/// `core::token::TOKEN_CREATION_FEE_ERA`: the ERA a creation pays (`write_set.rs` CreateToken arm).
+pub const TOKEN_CREATION_FEE: u64 = 1_000;
+/// `EconomicTokenCreationState`'s envelope, and `CreditSource::GenesisRelease`'s.
+pub const CLASS_TOKEN_CREATION: u16 = 0x0060;
+pub const CLASS_GENESIS_RELEASE_SOURCE: u16 = 0x005F;
+/// `keys::token_creation_key`'s tag.
+pub const TAG_TOKEN_CREATION_KEY: &[u8] = b"DSM/economic-token-creation-key/v1";
 /// `core::token::era_policy::era_policy_bytes`: the native token's `TokenPolicyV3`. Its blob's flags byte is 3, burn
 /// and transferable, so `parse_token_policy` reads it as transferable.
 pub const ERA_POLICY: [u8; 40] = [
@@ -1616,4 +1625,1091 @@ pub fn successor_pair(evidence: &[u8]) -> Checked<(D32, D32)> {
 /// The successor's `C_dsm+`, checked as [`successor_pair`] checks it.
 pub fn successor_commitment(evidence: &[u8]) -> Checked<D32> {
     successor_pair(evidence).map(|(_, c)| c)
+}
+
+// ── research build: token creation (types/operations.rs CreateToken; economic/write_set.rs, provenance.rs) ──────
+
+/// One of a creation's three mutations, by what it writes: the creator's ERA balance debited by the fee, the
+/// creation record inserted, the creator's balance of the new token credited with the supply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreateRole {
+    Fee = 0,
+    Record = 1,
+    Credit = 2,
+}
+
+/// A creation's transition witness (`decode_transition_witness`, as Core's verifier of a creation takes it: three
+/// mutations, two balances and one creation record, and one genesis-release source funding the credit).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreateWitness {
+    pub root_prev: D32,
+    pub root: D32,
+    pub operation_id: D32,
+    pub operation_digest: D32,
+    /// The token created: the record's commit, the credited balance's asset.
+    pub policy_commit: D32,
+    /// The creator's ERA balance before and after (zero when its leaf is removed).
+    pub fee_before: u64,
+    pub fee_after: u64,
+    /// The creator's balance of the token before (zero when absent) and after.
+    pub credit_before: u64,
+    pub credit_after: u64,
+    /// The roles in the witness's order (Core's key order).
+    pub order: [CreateRole; 3],
+    /// Each role's siblings, deepest first, by role.
+    pub siblings: [Vec<D32>; 3],
+    /// The source's credit mutation index: the credit's place in the order.
+    pub credit_index: u32,
+    pub addr: D32,
+}
+
+/// What one mutation's leaves are, as decoded: a balance's asset and amounts, or a creation record's commit.
+enum Leaves {
+    Balance { asset: D32, before: Option<u64>, after: Option<u64> },
+    /// Inserted from absent: a record before is refused as it is decoded.
+    Record { after: Option<D32> },
+}
+
+fn create_leaf(c: &mut Cursor<'_>) -> Checked<(u16, D32, u64)> {
+    let class = c.u16()?;
+    require(c.u16()? == 1, "the leaf's schema is unknown")?;
+    match class {
+        CLASS_BALANCE => {
+            let (asset, amount) = (c.digest()?, c.u64()?);
+            require(amount != 0, "ZeroBalanceLeafMustBeAbsent")?;
+            Ok((class, asset, amount))
+        }
+        CLASS_TOKEN_CREATION => Ok((class, c.digest()?, 0)),
+        _ => Err(Refused("a creation writes balances and its record only")),
+    }
+}
+
+/// `decode_transition_witness` and the shape `verify_operation_write_set` requires of a creation (write_set.rs, the
+/// CreateToken arm): three mutations, exactly one a creation record inserted from absent ("a token-creation record is
+/// insert-only"), two balances; one source, a genesis release, naming the credit's index.
+pub fn create_witness(bytes: &[u8]) -> Checked<CreateWitness> {
+    const WHAT: &str = "the witness does not decode";
+    let mut c = Cursor::new(bytes, WHAT);
+    c.envelope(CLASS_WITNESS, 2)?;
+    let (root_prev, root, operation_id, operation_digest) = (c.digest()?, c.digest()?, c.digest()?, c.digest()?);
+    require(c.u32()? == 3, "a creation is exactly three mutations")?;
+    let mut decoded = Vec::with_capacity(3);
+    for _ in 0..3 {
+        c.envelope(CLASS_MUTATION, 1)?;
+        let mut side = || -> Checked<Option<(u16, D32, u64)>> {
+            match c.u8()? {
+                0 => Ok(None),
+                1 => create_leaf(&mut c).map(Some),
+                _ => Err(Refused(WHAT)),
+            }
+        };
+        let (pre, post) = (side()?, side()?);
+        require(pre.is_some() || post.is_some(), "a mutation of nothing")?;
+        let leaves = match (pre, post) {
+            (Some((CLASS_TOKEN_CREATION, _, _)), _) => return Err(Refused("a token-creation record is insert-only")),
+            (None, Some((CLASS_TOKEN_CREATION, commit, _))) => Leaves::Record { after: Some(commit) },
+            (pre, post) => {
+                let asset = pre.or(post).expect("one side").1;
+                if let (Some(a), Some(b)) = (pre, post) {
+                    require(a.1 == b.1, "MutationClassMismatch")?;
+                }
+                require(post.is_none_or(|p| p.0 == CLASS_BALANCE), "MutationClassMismatch")?;
+                Leaves::Balance { asset, before: pre.map(|p| p.2), after: post.map(|p| p.2) }
+            }
+        };
+        let siblings = (0..HEIGHT).map(|_| c.digest()).collect::<Checked<Vec<D32>>>()?;
+        decoded.push((leaves, siblings));
+    }
+    require(c.u32()? == 1, "exactly one credit source")?;
+    c.envelope(CLASS_GENESIS_RELEASE_SOURCE, 1)?;
+    let credit_index = c.u32()?;
+    c.end()?;
+
+    let era = h(TAG_POLICY, &[&ERA_POLICY]);
+    let records = decoded.iter().filter(|(l, _)| matches!(l, Leaves::Record { .. })).count();
+    require(records == 1, "a creation inserts exactly one record")?;
+    let mut order = [CreateRole::Fee; 3];
+    let mut siblings: [Vec<D32>; 3] = Default::default();
+    let (mut fee, mut credit, mut record) = (None, None, None);
+    for (k, (leaves, path)) in decoded.into_iter().enumerate() {
+        let role = match leaves {
+            Leaves::Record { after } => {
+                record = after;
+                CreateRole::Record
+            }
+            Leaves::Balance { asset, before, after } if asset == era => {
+                require(fee.is_none(), "duplicate balance mutation for one asset")?;
+                fee = Some((before.unwrap_or(0), after.unwrap_or(0)));
+                CreateRole::Fee
+            }
+            Leaves::Balance { asset, before, after } => {
+                require(credit.is_none(), "duplicate balance mutation for one asset")?;
+                credit = Some((asset, before.unwrap_or(0), after.unwrap_or(0)));
+                CreateRole::Credit
+            }
+        };
+        order[k] = role;
+        siblings[role as usize] = path;
+    }
+    let (fee_before, fee_after) = fee.ok_or(Refused("a creation pays its fee in ERA"))?;
+    let (asset, credit_before, credit_after) = credit.ok_or(Refused("a creation credits its supply"))?;
+    let policy_commit = record.expect("one record");
+    require(policy_commit == asset, "the record and the credit name different tokens")?;
+    require(
+        order.get(credit_index as usize) == Some(&CreateRole::Credit),
+        "the genesis release does not fund the credit",
+    )?;
+    Ok(CreateWitness {
+        root_prev,
+        root,
+        operation_id,
+        operation_digest,
+        policy_commit,
+        fee_before,
+        fee_after,
+        credit_before,
+        credit_after,
+        order,
+        siblings,
+        credit_index,
+        addr: h(TAG_TRANSITION_WITNESS, &[bytes]),
+    })
+}
+
+/// `keys::token_creation_key`.
+pub fn token_creation_key(genesis: &D32, device: &D32, policy_commit: &D32) -> D32 {
+    h(TAG_TOKEN_CREATION_KEY, &[genesis, device, policy_commit])
+}
+
+/// A creation record's node: `econ_leaf` of its key and the leaf value of `0x0060 v1 ‖ commit`.
+pub fn record_leaf(key: &D32, policy_commit: &D32) -> D32 {
+    let mut state = Vec::with_capacity(36);
+    state.extend(CLASS_TOKEN_CREATION.to_be_bytes());
+    state.extend(1u16.to_be_bytes());
+    state.extend(policy_commit);
+    econ_leaf(key, &h(TAG_LEAF_STATE, &[&state]))
+}
+
+/// A creation step every check but the signatures and the anchored policy holds of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreateStep<'a> {
+    pub claim: Claim,
+    pub manifest: Manifest,
+    pub witness: CreateWitness,
+    pub successor: crate::successor_stream::Summary,
+    pub supply: u64,
+    pub authority: Authority,
+    /// The successor's signing digest.
+    pub sign_digest: D32,
+    pub owed: [Signed<'a>; 4],
+}
+
+/// Every check of a peer on a creator's `CreateToken` step but its four signatures and the anchored policy's
+/// (`verify_genesis_release`, owed as the policy fact): `authenticate`, `full_step`, `advance_validated`, then the
+/// CreateToken write set (fee 1,000 ERA debited, the record inserted, the supply credited) and the genesis-release
+/// source's shape.
+pub fn create_step_unsigned<'a>(i: &StepInputs<'a>) -> Checked<CreateStep<'a>> {
+    let step = create_step_decoded(i)?;
+    let (claim, manifest, witness, successor, authority) =
+        (&step.claim, &step.manifest, &step.witness, &step.successor, &step.authority);
+    let _ = authority;
+    let (policy_commit, supply) = (witness.policy_commit, step.supply);
+    require(claim.genesis == i.genesis && claim.device == i.device, "RegisteredClaimNamesAnotherTrader")?;
+    require(witness.root_prev == i.root_prev, "PreRootIsNotThePredecessor")?;
+    require(i.position_prev.checked_add(1) == Some(claim.position), "PositionIsNotSuccessor")?;
+    require(claim.root == witness.root, "RegisteredRootDiffersFromWitness")?;
+    require(successor.operation_digest == witness.operation_digest, "OperationDigestMismatch")?;
+    require(manifest.successor_addr == successor.addr, "SubstrateEvidenceMismatch")?;
+    require(
+        h(TAG_OPERATION_ID, &[&i.genesis, &i.device, &successor.c_dsm_plus]) == witness.operation_id,
+        "EconomicOperationIdMismatch",
+    )?;
+    let crate::successor_stream::Operation::CreateToken { policy_commit: created, .. } = successor.operation else {
+        unreachable!("a creation's decode")
+    };
+    require(created == policy_commit, "the creation record names another token")?;
+    require(
+        witness.fee_before.checked_sub(witness.fee_after) == Some(TOKEN_CREATION_FEE),
+        "a token creation pays the protocol's creation fee",
+    )?;
+    require(
+        witness.credit_after.checked_sub(witness.credit_before) == Some(supply),
+        "credit provenance: the source funds another amount",
+    )?;
+
+    // The write set, in Core's key order, each pre-state in the root standing before it.
+    let era = h(TAG_POLICY, &[&ERA_POLICY]);
+    let fee_key = balance_key(&i.genesis, &i.device, &era);
+    let credit_key = balance_key(&i.genesis, &i.device, &policy_commit);
+    let record_key = token_creation_key(&i.genesis, &i.device, &policy_commit);
+    let leaf = |key: &D32, asset: &D32, amount: u64| balance_leaf(key, asset, amount);
+    let mut standing = witness.root_prev;
+    let mut previous: Option<D32> = None;
+    for role in witness.order {
+        let (key, pre, post) = match role {
+            CreateRole::Fee => (fee_key, leaf(&fee_key, &era, witness.fee_before), leaf(&fee_key, &era, witness.fee_after)),
+            CreateRole::Record => (record_key, ABSENT_LEAF, record_leaf(&record_key, &policy_commit)),
+            CreateRole::Credit => (
+                credit_key,
+                leaf(&credit_key, &policy_commit, witness.credit_before),
+                leaf(&credit_key, &policy_commit, witness.credit_after),
+            ),
+        };
+        require(previous.is_none_or(|p| key > p), "KeysNotStrictlyAscending")?;
+        previous = Some(key);
+        let path = &witness.siblings[role as usize];
+        require(root_from_path(&key, pre, path) == standing, "PreStateNotInRoot")?;
+        standing = root_from_path(&key, post, path);
+    }
+    require(standing == witness.root, "PostRootMismatch")?;
+    Ok(step)
+}
+
+/// A creation step's objects decoded and bound by address (the claim, manifest, authority evidence, witness and
+/// successor evidence of one step), with none of `advance_validated`'s checks or the write set's: what a test builds a
+/// refused creation's hints from, so that the refusal is the program's own.
+pub fn create_step_decoded<'a>(i: &StepInputs<'a>) -> Checked<CreateStep<'a>> {
+    let (claim, claim_signature) = claim(i.claim)?;
+    let manifest = manifest(i.manifest)?;
+    require(manifest.addr == claim.manifest_addr, "ManifestAddrMismatch")?;
+    let (authority, [delegation_signature, transition_signature]) =
+        authority(i.authority, &i.genesis, &i.device, &manifest.authority_position)?;
+    require(authority.addr == manifest.authority_addr, "the authority evidence is not at the manifest's address")?;
+    require(authority.network == i.network, "RegisterNotResolvable")?;
+    require(claim.storage_set_id == i.storage_set_id, "the claim names another register")?;
+    require(claim.key == authority.key, "the claim's key is not the proven key")?;
+    let witness = create_witness(i.witness)?;
+    require(witness.addr == manifest.witness_addr, "the witness is not at the manifest's address")?;
+    let successor = crate::successor_stream::read(i.successor)?;
+    let crate::successor_stream::Operation::CreateToken { supply, .. } = successor.operation else {
+        return Err(Refused("not a creation"));
+    };
+
+    let sign_digest = crate::successor_stream::signed(&successor, &i.genesis, &i.device);
+    let successor_signature = crate::successor_stream::signature(i.successor, &successor);
+    let signed = |key, message, signature| Signed { key, message, signature };
+    let owed = [
+        signed(claim.key, claim.sign_digest, claim_signature),
+        signed(authority.root_key, authority.delegation_sign_digest, delegation_signature),
+        signed(authority.delegated_key, authority.transition_sign_digest, transition_signature),
+        signed(authority.key, sign_digest, successor_signature),
+    ];
+    Ok(CreateStep { claim, manifest, witness, successor, supply, authority, sign_digest, owed })
+}
+
+/// The creation as a peer decides it: `create_step_unsigned`, each owed signature verifies, and the anchored policy
+/// (`verify_genesis_release`) names this creator, admits its device and funds exactly the supply.
+pub fn create_step<'a>(i: &StepInputs<'a>, policy: &[u8]) -> Checked<CreateStep<'a>> {
+    let step = create_step_unsigned(i)?;
+    for owed in &step.owed {
+        require(spx::verifies(&owed.key, &owed.message, owed.signature), "SignatureInvalid")?;
+    }
+    let anchored = crate::successor_stream::anchored_policy(policy, &step.witness.policy_commit)?;
+    require(
+        (anchored.creator_genesis, anchored.creator_device) == (i.genesis, i.device),
+        "the token's policy names another creator",
+    )?;
+    require(anchored.supply == step.supply, "the source funds another amount than the credit adds")?;
+    Ok(step)
+}
+
+// ── research build: SoFi setup, market vault creation and escrow vault creation (types/operations.rs SofiSetup,
+// SofiVaultCreate, EscrowVaultCreate; economic/write_set.rs semantic_write_set, verify_operation_write_set;
+// economic/lineage.rs advance_validated) ──────────────────────────────────────────────────────────────────────────
+
+/// The three operations' tags (`types/operations.rs`).
+pub const OP_SOFI_SETUP: u8 = 34;
+pub const OP_SOFI_VAULT_CREATE: u8 = 35;
+pub const OP_ESCROW_VAULT_CREATE: u8 = 38;
+
+/// Whether `tag` is one of the three SoFi operations proven here.
+pub fn is_sofi(tag: u8) -> bool {
+    matches!(tag, OP_SOFI_SETUP | OP_SOFI_VAULT_CREATE | OP_ESCROW_VAULT_CREATE)
+}
+
+pub const TAG_SOFI_SETUP_ID: &[u8] = b"DSM/sofi/setup-id/v1";
+pub const TAG_SOFI_REL_GENESIS: &[u8] = b"DSM/sofi/rel-genesis/v1";
+pub const TAG_SOFI_REL_KEY: &[u8] = b"DSM/sofi/rel-key/v1";
+pub const TAG_SOFI_VAULT_ID: &[u8] = b"DSM/sofi/vault-id/v1";
+pub const TAG_SOFI_VAULT_STATE_KEY: &[u8] = b"DSM/sofi/vault-state-key/v1";
+pub const TAG_SOFI_VAULT_LEAF_STATE: &[u8] = b"DSM/sofi/vault-leaf-state/v1";
+pub const TAG_SOFI_VAULT_CREATION_KEY: &[u8] = b"DSM/sofi/vault-creation-key/v1";
+/// The namespaces of a market policy object and of escrow terms (`immutable_addr`).
+pub const NS_MARKET_POLICY: &[u8] = b"DSM/market-policy-object/v1";
+pub const NS_ESCROW_TERMS: &[u8] = b"DSM/escrow/terms-object/v1";
+/// Research build: the tags of what the successor read states of a SoFi operation for the step, by kind (a setup,
+/// a market vault's creation, an escrow vault's creation): [`sofi_values`]. No Core tag.
+pub const TAG_SOFI_VALUES: [&[u8]; 3] =
+    [b"DSM/economic-sofi-values/s/v1", b"DSM/economic-sofi-values/m/v1", b"DSM/economic-sofi-values/e/v1"];
+
+pub const CLASS_SOFI_SETUP_BODY: u16 = 0x0036;
+pub const CLASS_VAULT_GENESIS_PREIMAGE: u16 = 0x005A;
+pub const CLASS_VAULT_STATE_LEAF: u16 = 0x004B;
+pub const CLASS_VAULT_CREATION: u16 = 0x005B;
+pub const CLASS_TRADER_RELATIONSHIP: u16 = 0x004D;
+pub const CLASS_MARKET_POLICY: u16 = 0x0007;
+pub const CLASS_ESCROW_TERMS: u16 = 0x0063;
+pub const CLASS_COMPUTED_ESCROW_TERMS: u16 = 0x0067;
+/// `sigalg::SPHINCS_PLUS_SPX256F`, the one algorithm `sigalg::public_key_len` knows (64-byte keys).
+pub const SIGALG_SPX256F: u16 = 0x0002;
+/// The market family and version a market policy must name (`ccb/decode.rs` `market_policy_at`).
+pub const MARKET_FAMILY_CONSTANT_PRODUCT: u16 = 0x0001;
+pub const MARKET_VERSION_BETA: u16 = 0x0001;
+/// `VAULT_STATUS_ACTIVE`, `VAULT_STATUS_RETIRED`: the statuses a vault state decodes with.
+pub const VAULT_STATUS_ACTIVE: u16 = 0x0001;
+pub const VAULT_STATUS_RETIRED: u16 = 0x0002;
+/// `ESCROW_MAX_BRANCHES`, `ESCROW_MAX_SIGNERS`, `ESCROW_MAX_OUTCOME_BYTES`, `COMPUTED_LABELS`.
+pub const ESCROW_MAX_BRANCHES: u32 = 16;
+pub const ESCROW_MAX_SIGNERS: u32 = 4;
+pub const ESCROW_MAX_OUTCOME_BYTES: u32 = 64;
+pub const COMPUTED_LABELS: [&[u8]; 3] = [b"a-wins", b"b-wins", b"void"];
+/// The commits `builtin_token_id_for_policy_commit` knows (`core/token/token_state_manager.rs`): a funded token of
+/// either consults no policy (`carried_policy_commits`). The first is the native token's.
+pub const PRE_ROOTED: [D32; 2] = [
+    [
+        0xad, 0x60, 0x13, 0x9b, 0x1f, 0x32, 0x99, 0xae, 0x31, 0xb6, 0xc5, 0x7d, 0x1e, 0xfe, 0x62, 0x6b, 0x3e, 0x71, 0x66,
+        0xca, 0x4d, 0xcd, 0xde, 0x43, 0x10, 0xba, 0x65, 0x09, 0xff, 0xda, 0x76, 0x60,
+    ],
+    [
+        0x03, 0xa4, 0x2b, 0x67, 0x19, 0x17, 0xaf, 0x84, 0x2f, 0x07, 0x3d, 0x87, 0xcf, 0xa4, 0x59, 0xd8, 0x45, 0xb9, 0x68,
+        0xfd, 0xb1, 0xab, 0xcb, 0x03, 0x31, 0x2d, 0x91, 0x4e, 0x35, 0x01, 0x62, 0x22,
+    ],
+];
+
+/// Which of the three a SoFi step is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SofiKind {
+    Setup = 0,
+    Vault = 1,
+    Escrow = 2,
+}
+
+/// A vault's genesis state (`VaultStateLeaf`, 0x004B v1) as its preimage carries it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VaultState {
+    pub owner_genesis: D32,
+    pub owner_device: D32,
+    pub create_position: u64,
+    pub market_policy: D32,
+    pub fee_policy: D32,
+    pub release_policy: D32,
+    pub storage_set_id: D32,
+    pub generation: u64,
+    pub reserve_a: u64,
+    pub reserve_b: u64,
+    pub status: u16,
+}
+
+impl VaultState {
+    /// Its CCB bytes (230).
+    pub fn bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(230);
+        out.extend(CLASS_VAULT_STATE_LEAF.to_be_bytes());
+        out.extend(1u16.to_be_bytes());
+        out.extend(self.owner_genesis);
+        out.extend(self.owner_device);
+        out.extend(self.create_position.to_be_bytes());
+        for d in [&self.market_policy, &self.fee_policy, &self.release_policy, &self.storage_set_id] {
+            out.extend(d);
+        }
+        for v in [self.generation, self.reserve_a, self.reserve_b] {
+            out.extend(v.to_be_bytes());
+        }
+        out.extend(self.status.to_be_bytes());
+        out
+    }
+}
+
+/// What a SoFi operation's head carries for the semantic write set (the inputs Core takes from the operation's
+/// bytes), each value as the operation carries it:
+///
+/// - a setup: the body's genesis, device, position, vault and `R_T^setup` (`owner_*`, `position`, `vault_id`,
+///   `root`); the rest zero;
+/// - a market vault's creation: the preimage's owner and `p_create`, the creation record's vault, genesis root and
+///   amounts, the genesis state's fields, the two funded commits (`token_a`, `token_b`, which the read holds to the
+///   market policy's pair, its address the state's `market_policy`);
+/// - an escrow vault's creation: the same, `token_a` the terms' token, `token_b` zero, and the terms' kind (1
+///   signed, 2 computed), their address being all three of the state's policy slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SofiSemantic {
+    pub kind: SofiKind,
+    pub owner_genesis: D32,
+    pub owner_device: D32,
+    pub position: u64,
+    pub vault_id: D32,
+    pub root: D32,
+    pub state: VaultState,
+    pub amount_a: u64,
+    pub amount_b: u64,
+    pub token_a: D32,
+    pub token_b: D32,
+    pub terms_kind: u8,
+}
+
+
+/// `SofiSetupBody::decode` (0x0036 v1, strict): its genesis, device, position, vault and `R_T^setup`; `claim_ref`
+/// and the key are read and nothing on a peer's path checks them (a key of a known algorithm at its width).
+pub fn sofi_setup_body(bytes: &[u8]) -> Checked<SofiSemantic> {
+    const WHAT: &str = "the DLV operation cannot state a write set: setup body";
+    let mut c = Cursor::new(bytes, WHAT);
+    c.envelope(CLASS_SOFI_SETUP_BODY, 1)?;
+    let (owner_genesis, owner_device) = (c.digest()?, c.digest()?);
+    let position = c.u64()?;
+    let vault_id = c.digest()?;
+    let _claim_ref = c.digest()?;
+    let root = c.digest()?;
+    require(c.u16()? == SIGALG_SPX256F, WHAT)?;
+    require(c.u32()? == 64, WHAT)?;
+    c.take(64)?;
+    c.end()?;
+    Ok(SofiSemantic {
+        kind: SofiKind::Setup,
+        owner_genesis,
+        owner_device,
+        position,
+        vault_id,
+        root,
+        state: VaultState::default(),
+        amount_a: 0,
+        amount_b: 0,
+        token_a: [0; 32],
+        token_b: [0; 32],
+        terms_kind: 0,
+    })
+}
+
+/// `VaultGenesisPreimage::decode` (0x005A v1, strict, its state 0x004B v1 with a known status), and the state
+/// agreeing with the preimage's owner and position (`semantic_write_set`, both creations).
+pub fn vault_preimage(bytes: &[u8]) -> Checked<VaultState> {
+    const WHAT: &str = "the DLV operation cannot state a write set: genesis preimage";
+    let mut c = Cursor::new(bytes, WHAT);
+    c.envelope(CLASS_VAULT_GENESIS_PREIMAGE, 1)?;
+    let (g, d, p) = (c.digest()?, c.digest()?, c.u64()?);
+    c.envelope(CLASS_VAULT_STATE_LEAF, 1)?;
+    let s = VaultState {
+        owner_genesis: c.digest()?,
+        owner_device: c.digest()?,
+        create_position: c.u64()?,
+        market_policy: c.digest()?,
+        fee_policy: c.digest()?,
+        release_policy: c.digest()?,
+        storage_set_id: c.digest()?,
+        generation: c.u64()?,
+        reserve_a: c.u64()?,
+        reserve_b: c.u64()?,
+        status: c.u16()?,
+    };
+    require(s.status == VAULT_STATUS_ACTIVE || s.status == VAULT_STATUS_RETIRED, WHAT)?;
+    c.end()?;
+    require(
+        (s.owner_genesis, s.owner_device, s.create_position) == (g, d, p),
+        "the genesis state disagrees with its preimage's owner or position",
+    )?;
+    Ok(s)
+}
+
+/// `VaultCreation::decode` (0x005B v1, strict): the vault, its genesis root, the two amounts.
+pub fn vault_creation(bytes: &[u8]) -> Checked<(D32, D32, u64, u64)> {
+    const WHAT: &str = "the DLV operation cannot state a write set: creation record";
+    let mut c = Cursor::new(bytes, WHAT);
+    c.envelope(CLASS_VAULT_CREATION, 1)?;
+    let r = (c.digest()?, c.digest()?, c.u64()?, c.u64()?);
+    c.end()?;
+    Ok(r)
+}
+
+/// `decode_market_policy` (0x0007 v1, strict, the beta constant-product profile, its pair strictly ordered).
+pub fn market_pair(bytes: &[u8]) -> Checked<(D32, D32)> {
+    const WHAT: &str = "a market policy that is not canonical authorizes no pair";
+    let mut c = Cursor::new(bytes, WHAT);
+    c.envelope(CLASS_MARKET_POLICY, 1)?;
+    require(c.u16()? == MARKET_FAMILY_CONSTANT_PRODUCT && c.u16()? == MARKET_VERSION_BETA, WHAT)?;
+    let (a, b) = (c.digest()?, c.digest()?);
+    c.end()?;
+    require(a < b, WHAT)?;
+    Ok((a, b))
+}
+
+/// A signer (`read_key`): a known algorithm, a key of its width. Answers its canonical bytes.
+fn escrow_signer(c: &mut Cursor<'_>) -> Checked<Vec<u8>> {
+    let alg = c.u16()?;
+    let len = c.u32()?;
+    require(alg == SIGALG_SPX256F && len == 64, "the escrow vault creation's terms is not canonical")?;
+    let mut out = Vec::with_capacity(70);
+    out.extend(alg.to_be_bytes());
+    out.extend(len.to_be_bytes());
+    out.extend(c.take(64)?);
+    Ok(out)
+}
+
+/// `read_var_bytes(c, ESCROW_MAX_OUTCOME_BYTES)`.
+fn escrow_label<'a>(c: &mut Cursor<'a>) -> Checked<&'a [u8]> {
+    let n = c.u32()?;
+    require((1..=ESCROW_MAX_OUTCOME_BYTES).contains(&n), "the escrow vault creation's terms is not canonical")?;
+    c.take(n as usize)
+}
+
+/// `EscrowKind::decode` (signed 0x0063 v1 or computed 0x0067 v2, strict): the token, and 1 or 2 for the kind.
+pub fn escrow_terms(bytes: &[u8]) -> Checked<(D32, u8)> {
+    const WHAT: &str = "the escrow vault creation's terms is not canonical";
+    let mut c = Cursor::new(bytes, WHAT);
+    let class = c.u16()?;
+    let schema = c.u16()?;
+    let token = c.digest()?;
+    let _external = c.digest()?;
+    let kind = match (class, schema) {
+        (CLASS_ESCROW_TERMS, 1) => {
+            let n = c.u32()?;
+            require((1..=ESCROW_MAX_BRANCHES).contains(&n), WHAT)?;
+            let mut labels: Vec<&[u8]> = Vec::new();
+            for _ in 0..n {
+                labels.push(escrow_label(&mut c)?);
+                let s = c.u32()?;
+                require((1..=ESCROW_MAX_SIGNERS).contains(&s), WHAT)?;
+                let mut signers = Vec::new();
+                for _ in 0..s {
+                    signers.push(escrow_signer(&mut c)?);
+                }
+                require(signers.windows(2).all(|w| w[0] < w[1]), WHAT)?;
+                c.digest()?;
+                c.digest()?;
+            }
+            require(labels.windows(2).all(|w| w[0] < w[1]), WHAT)?;
+            1
+        }
+        (CLASS_COMPUTED_ESCROW_TERMS, 2) => {
+            c.digest()?;
+            c.digest()?;
+            let a = escrow_signer(&mut c)?;
+            let b = escrow_signer(&mut c)?;
+            c.digest()?;
+            c.digest()?;
+            let n = c.u32()?;
+            require(n == 3, WHAT)?;
+            let mut labels: Vec<&[u8]> = Vec::new();
+            for _ in 0..n {
+                labels.push(escrow_label(&mut c)?);
+                c.digest()?;
+                c.digest()?;
+            }
+            require(a != b, WHAT)?;
+            require(labels == COMPUTED_LABELS, WHAT)?;
+            2
+        }
+        _ => return Err(Refused(WHAT)),
+    };
+    c.end()?;
+    Ok((token, kind))
+}
+
+/// The funded commits that carry a policy (`carried_policy_commits`): those that are not pre-rooted, in order.
+pub fn carried_policy_commits(funded: &[D32]) -> Vec<D32> {
+    funded.iter().filter(|c| !PRE_ROOTED.contains(c)).copied().collect()
+}
+
+/// What the successor read states of a market vault's creation from its operation's fields up to its funding
+/// policies (`semantic_write_set`'s SofiVaultCreate arm): the preimage and the record decode. The rest of the head's
+/// checks are [`sofi_head_checks`]'s. Answers the semantic and the commits whose policies must follow.
+pub fn sofi_vault_head(preimage: &[u8], creation: &[u8], _market: &[u8], fa: &D32, fb: &D32) -> Checked<(SofiSemantic, Vec<D32>)> {
+    let state = vault_preimage(preimage)?;
+    let (vault_id, root, amount_a, amount_b) = vault_creation(creation)?;
+    let semantic = SofiSemantic {
+        kind: SofiKind::Vault,
+        owner_genesis: state.owner_genesis,
+        owner_device: state.owner_device,
+        position: state.create_position,
+        vault_id,
+        root,
+        state,
+        amount_a,
+        amount_b,
+        token_a: *fa,
+        token_b: *fb,
+        terms_kind: 0,
+    };
+    Ok((semantic, carried_policy_commits(&[*fa, *fb])))
+}
+
+/// A market vault creation's carried market policy (the head's bytes 403..475, behind their length at 399): the
+/// object the genesis state's market slot commits, canonical, its pair the funded commits (`semantic_write_set`'s
+/// SofiVaultCreate arm, `market_policy_at`).
+pub fn sofi_market(s: &SofiSemantic, head: &[u8]) -> Checked<()> {
+    let market = head.get(403..475).ok_or(Refused("the DLV operation cannot state a write set: market policy"))?;
+    require(
+        immutable_addr(NS_MARKET_POLICY, market) == s.state.market_policy,
+        "the carried market policy is not the one the genesis state commits",
+    )?;
+    let (a, b) = market_pair(market)?;
+    require((s.token_a, s.token_b) == (a, b), "the funded assets are not the pair the market policy authorizes")
+}
+
+/// The same for an escrow vault's creation (`escrow_creation_write_set`): the preimage, the record and the terms
+/// decode; the state agrees with the preimage; an escrow funds a non-zero stake in `reserve_a` and nothing else;
+/// the carried terms are the object all three of the state's slots name. Answers the semantic and the commits
+/// whose policies must follow (the terms' token unless pre-rooted).
+pub fn sofi_escrow_head(preimage: &[u8], creation: &[u8], terms: &[u8]) -> Checked<(SofiSemantic, Vec<D32>)> {
+    let state = vault_preimage(preimage)?;
+    let (vault_id, root, amount_a, amount_b) = vault_creation(creation)?;
+    let (token, terms_kind) = escrow_terms(terms)?;
+    let addr = immutable_addr(NS_ESCROW_TERMS, terms);
+    require(
+        (state.market_policy, state.fee_policy, state.release_policy) == (addr, addr, addr),
+        "the carried terms are not the object all three of the genesis state's slots name",
+    )?;
+    let semantic = SofiSemantic {
+        kind: SofiKind::Escrow,
+        owner_genesis: state.owner_genesis,
+        owner_device: state.owner_device,
+        position: state.create_position,
+        vault_id,
+        root,
+        state,
+        amount_a,
+        amount_b,
+        token_a: token,
+        token_b: [0; 32],
+        terms_kind,
+    };
+    Ok((semantic, carried_policy_commits(&[token])))
+}
+
+/// Research build: what the successor read states of a SoFi operation for the step and for the program that later
+/// reads the vault (V3), from the head's bytes as they lie, in the read (the one proof holding them). The address
+/// stream is the one hash over the whole head; the read takes no second digest of it. It computes only the digests
+/// Core defines over parts of it, and the values digest that states the fields:
+/// - `leaf`: the record's leaf value, H(TAG_LEAF_STATE ‖ 0 ‖ its state's bytes): a creation's the record's own bytes
+///   (head 315..399), a setup's `00 4D 00 01 ‖ v ‖ h0`;
+/// - `aux`: a creation's state leaf value H(vault-leaf-state ‖ 0 ‖ head 81..311), a setup's `h0` =
+///   H(rel-genesis ‖ 0 ‖ H(setup-id ‖ 0 ‖ head 9..113));
+/// - `fields`: the head's fields the step does not otherwise hold, which V3 reads (a setup's claim reference and key,
+///   head 113..145 and 183..247; an escrow's terms' class and schema and external commitment, head 403..407 and
+///   439..471; zero past them);
+/// - `x`: the one digest the read's fact names, every field as the head carries it:
+///   - a market vault's: H(TAG_SOFI_VALUES[1] ‖ 0 ‖ G ‖ D ‖ p (head 9..81) ‖ v ‖ R_0 ‖ a ‖ b (319..399) ‖ the funded
+///     commits (479, 515) ‖ the genesis state (81..311) ‖ leaf ‖ aux), 510 bytes after the tag;
+///   - an escrow's: the same with the terms' token (407) and 32 zero bytes for the commits, and the terms' class and
+///     schema (403..407) and external commitment (439..471) after the state, 546 bytes after the tag;
+///   - a setup's: H(TAG_SOFI_VALUES[0] ‖ 0 ‖ G ‖ D ‖ p ‖ v ‖ claim_ref ‖ R_T^setup (head 9..177) ‖ the key (183..247)
+///     ‖ leaf ‖ h0), 296 bytes after the tag.
+///
+///   The step builds the same digest from the values it checks ([`sofi_step_values`]); the merge holds the two equal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SofiValues {
+    pub x: D32,
+    pub leaf: D32,
+    pub aux: D32,
+    pub fields: [u8; 96],
+}
+
+impl Default for SofiValues {
+    fn default() -> Self {
+        Self { x: [0; 32], leaf: [0; 32], aux: [0; 32], fields: [0; 96] }
+    }
+}
+
+/// [`SofiValues`] of a SoFi operation's head (its tag first), as its bytes lie: nothing checked.
+pub fn sofi_values(head: &[u8]) -> SofiValues {
+    let mut padded = head.to_vec();
+    padded.resize(SOFI_HEAD_MAX, 0);
+    let at = |from: usize, n: usize| &padded[from..from + n];
+    let mut fields = [0u8; 96];
+    if head.first() == Some(&OP_SOFI_SETUP) {
+        let h0 = sofi_rel_genesis(&h(TAG_SOFI_SETUP_ID, &[at(9, 104)]));
+        let leaf = h(TAG_LEAF_STATE, &[&CLASS_TRADER_RELATIONSHIP.to_be_bytes(), &1u16.to_be_bytes(), at(81, 32), &h0]);
+        let x = h(TAG_SOFI_VALUES[0], &[at(9, 168), at(183, 64), &leaf, &h0]);
+        fields[..32].copy_from_slice(at(113, 32));
+        fields[32..].copy_from_slice(at(183, 64));
+        return SofiValues { x, leaf, aux: h0, fields };
+    }
+    let aux = h(TAG_SOFI_VAULT_LEAF_STATE, &[at(81, 230)]);
+    let leaf = h(TAG_LEAF_STATE, &[at(315, 84)]);
+    let x = if head.first() == Some(&OP_SOFI_VAULT_CREATE) {
+        h(TAG_SOFI_VALUES[1], &[at(9, 72), at(319, 80), at(479, 32), at(515, 32), at(81, 230), &leaf, &aux])
+    } else {
+        fields[..4].copy_from_slice(at(403, 4));
+        fields[4..36].copy_from_slice(at(439, 32));
+        h(TAG_SOFI_VALUES[2], &[at(9, 72), at(319, 80), at(407, 32), &[0u8; 32], at(81, 230), at(403, 4), at(439, 32), &leaf, &aux])
+    };
+    SofiValues { x, leaf, aux, fields }
+}
+
+/// The longest SoFi head (a market vault's creation).
+pub const SOFI_HEAD_MAX: usize = 551;
+
+/// What the successor read checks of a creation's head beyond its decoding, every rule whose bytes the head holds
+/// (`semantic_write_set`'s SofiVaultCreate and EscrowVaultCreate arms): the vault is H(vault-id ‖ 0 ‖ G ‖ D ‖ p) of
+/// the head's own owner and position; the record's amounts are the genesis reserves; a market vault's carried policy
+/// is the object the state's market slot names, canonical, its pair the funded commits ([`sofi_market`]). A setup's
+/// head has none.
+pub fn sofi_head_checks(s: &SofiSemantic, head: &[u8]) -> Checked<()> {
+    if s.kind == SofiKind::Setup {
+        return Ok(());
+    }
+    require(
+        s.vault_id == sofi_vault_id(&s.owner_genesis, &s.owner_device, s.position),
+        "the creation record names another vault",
+    )?;
+    require((s.amount_a, s.amount_b) == (s.state.reserve_a, s.state.reserve_b), "the funded amounts are not the genesis reserves")?;
+    if s.kind == SofiKind::Vault {
+        sofi_market(s, head)?;
+    }
+    Ok(())
+}
+
+/// `sofi::derive::setup_id`, `rel_genesis`, `rel_key`, `vault_id`, `vault_state_key`, `vault_creation_key`.
+pub fn sofi_setup_id(genesis: &D32, device: &D32, position: u64, vault: &D32) -> D32 {
+    h(TAG_SOFI_SETUP_ID, &[genesis, device, &position.to_be_bytes(), vault])
+}
+pub fn sofi_rel_genesis(setup_id: &D32) -> D32 {
+    h(TAG_SOFI_REL_GENESIS, &[setup_id])
+}
+pub fn sofi_rel_key(genesis: &D32, device: &D32, vault: &D32) -> D32 {
+    h(TAG_SOFI_REL_KEY, &[genesis, device, vault])
+}
+pub fn sofi_vault_id(genesis: &D32, device: &D32, create_position: u64) -> D32 {
+    h(TAG_SOFI_VAULT_ID, &[genesis, device, &create_position.to_be_bytes()])
+}
+pub fn sofi_vault_creation_key(genesis: &D32, device: &D32, vault: &D32) -> D32 {
+    h(TAG_SOFI_VAULT_CREATION_KEY, &[genesis, device, vault])
+}
+
+/// `sofi::lineage::genesis_root`: the root of the economic tree holding exactly the vault's state leaf.
+pub fn sofi_genesis_root(vault: &D32, state: &VaultState) -> D32 {
+    let key = h(TAG_SOFI_VAULT_STATE_KEY, &[vault]);
+    let value = h(TAG_SOFI_VAULT_LEAF_STATE, &[&state.bytes()]);
+    let mut defaults = Vec::with_capacity(HEIGHT);
+    let mut node = ABSENT_LEAF;
+    for _ in 0..HEIGHT {
+        defaults.push(node);
+        node = econ_node(&node, &node);
+    }
+    root_from_path(&key, econ_leaf(&key, &value), &defaults)
+}
+
+/// A relationship leaf's node (`TraderRelationshipLeaf`, 0x004D v1: the vault and `h⁰`).
+pub fn sofi_relationship_leaf(key: &D32, vault: &D32, leaf: &D32) -> D32 {
+    let mut state = Vec::with_capacity(68);
+    state.extend(CLASS_TRADER_RELATIONSHIP.to_be_bytes());
+    state.extend(1u16.to_be_bytes());
+    state.extend(vault);
+    state.extend(leaf);
+    econ_leaf(key, &h(TAG_LEAF_STATE, &[&state]))
+}
+
+/// A creation record's node (`VaultCreation`, 0x005B v1).
+pub fn sofi_creation_leaf(key: &D32, vault: &D32, root: &D32, a: u64, b: u64) -> D32 {
+    let mut state = Vec::with_capacity(84);
+    state.extend(CLASS_VAULT_CREATION.to_be_bytes());
+    state.extend(1u16.to_be_bytes());
+    state.extend(vault);
+    state.extend(root);
+    state.extend(a.to_be_bytes());
+    state.extend(b.to_be_bytes());
+    econ_leaf(key, &h(TAG_LEAF_STATE, &[&state]))
+}
+
+/// One of a SoFi step's mutations as decoded: a balance (its asset, the amounts before and after, zero when absent),
+/// or a record inserted from absent (a relationship leaf's vault and `h⁰`, or a creation record's fields).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SofiLeaf {
+    Balance { asset: D32, before: u64, after: u64 },
+    Relationship { vault: D32, leaf: D32 },
+    Creation { vault: D32, root: D32, a: u64, b: u64 },
+}
+
+/// A SoFi step's transition witness (`decode_transition_witness` and `verify_operation_write_set`'s classification
+/// loop for the three operations): one to three mutations, balances and records inserted from absent, no source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SofiWitness {
+    pub root_prev: D32,
+    pub root: D32,
+    pub operation_id: D32,
+    pub operation_digest: D32,
+    /// The mutations in the witness's order, each with its siblings.
+    pub mutations: Vec<(SofiLeaf, Vec<D32>)>,
+    pub addr: D32,
+}
+
+fn sofi_leaf(c: &mut Cursor<'_>) -> Checked<SofiLeaf> {
+    const WHAT: &str = "UnexpectedLeafClass";
+    let class = c.u16()?;
+    require(c.u16()? == 1, "the leaf's schema is unknown")?;
+    match class {
+        CLASS_BALANCE => {
+            let (asset, amount) = (c.digest()?, c.u64()?);
+            require(amount != 0, "ZeroBalanceLeafMustBeAbsent")?;
+            Ok(SofiLeaf::Balance { asset, before: amount, after: amount })
+        }
+        CLASS_TRADER_RELATIONSHIP => Ok(SofiLeaf::Relationship { vault: c.digest()?, leaf: c.digest()? }),
+        CLASS_VAULT_CREATION => Ok(SofiLeaf::Creation { vault: c.digest()?, root: c.digest()?, a: c.u64()?, b: c.u64()? }),
+        _ => Err(Refused(WHAT)),
+    }
+}
+
+/// `decode_transition_witness`, then the shapes the three operations' classification admits: a balance before and
+/// after or removed, a record (relationship or creation) inserted from absent ("a setup inserts a relationship leaf
+/// from zero; it never replaces one", "a creation record is insert-only"), no credit source (the operations credit
+/// nothing). A balance inserted from absent is a debit of nothing and is refused where the write set's amounts are
+/// checked.
+pub fn sofi_witness(bytes: &[u8]) -> Checked<SofiWitness> {
+    const WHAT: &str = "the witness does not decode";
+    let mut c = Cursor::new(bytes, WHAT);
+    c.envelope(CLASS_WITNESS, 2)?;
+    let (root_prev, root, operation_id, operation_digest) = (c.digest()?, c.digest()?, c.digest()?, c.digest()?);
+    let n = c.u32()?;
+    require((1..=3).contains(&n), "a SoFi step writes one to three leaves")?;
+    let mut mutations = Vec::new();
+    for _ in 0..n {
+        c.envelope(CLASS_MUTATION, 1)?;
+        let side = |c: &mut Cursor<'_>| -> Checked<Option<SofiLeaf>> {
+            match c.u8()? {
+                0 => Ok(None),
+                1 => sofi_leaf(c).map(Some),
+                _ => Err(Refused(WHAT)),
+            }
+        };
+        let (pre, post) = (side(&mut c)?, side(&mut c)?);
+        let leaf = match (pre, post) {
+            (None, None) => return Err(Refused("a mutation of nothing")),
+            (Some(SofiLeaf::Relationship { .. }), _) => {
+                return Err(Refused("a setup inserts a relationship leaf from zero; it never replaces one"));
+            }
+            (Some(SofiLeaf::Creation { .. }), _) => return Err(Refused("a creation record is insert-only")),
+            (None, Some(record @ (SofiLeaf::Relationship { .. } | SofiLeaf::Creation { .. }))) => record,
+            (Some(SofiLeaf::Balance { asset, before, .. }), None) => SofiLeaf::Balance { asset, before, after: 0 },
+            (Some(SofiLeaf::Balance { asset, before, .. }), Some(SofiLeaf::Balance { asset: a2, after, .. })) => {
+                require(asset == a2, "MutationClassMismatch")?;
+                SofiLeaf::Balance { asset, before, after }
+            }
+            (None, Some(SofiLeaf::Balance { asset, after, .. })) => SofiLeaf::Balance { asset, before: 0, after },
+            (Some(SofiLeaf::Balance { .. }), Some(_)) => return Err(Refused("UnexpectedLeafClass")),
+        };
+        let siblings = (0..HEIGHT).map(|_| c.digest()).collect::<Checked<Vec<D32>>>()?;
+        mutations.push((leaf, siblings));
+    }
+    require(c.u32()? == 0, "a SoFi step names no credit source")?;
+    c.end()?;
+    Ok(SofiWitness { root_prev, root, operation_id, operation_digest, mutations, addr: h(TAG_TRANSITION_WITNESS, &[bytes]) })
+}
+
+/// A SoFi step every check but the signatures holds of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SofiStep<'a> {
+    pub claim: Claim,
+    pub manifest: Manifest,
+    pub witness: SofiWitness,
+    pub successor: crate::successor_stream::Summary,
+    pub semantic: SofiSemantic,
+    /// What the successor read states of the operation's head ([`sofi_values`]).
+    pub values: SofiValues,
+    /// The values digest the step program builds from what it checks ([`sofi_step_values`]): its statement's and
+    /// its owed successor fact's; equal to `values.x` exactly when the head is the step's.
+    pub step_values: D32,
+    pub authority: Authority,
+    pub sign_digest: D32,
+    pub owed: [Signed<'a>; 4],
+}
+
+/// A SoFi step's objects decoded and bound by address, with none of `advance_validated`'s checks or the write set's.
+pub fn sofi_step_decoded<'a>(i: &StepInputs<'a>) -> Checked<SofiStep<'a>> {
+    let (claim, claim_signature) = claim(i.claim)?;
+    let manifest = manifest(i.manifest)?;
+    require(manifest.addr == claim.manifest_addr, "ManifestAddrMismatch")?;
+    let (authority, [delegation_signature, transition_signature]) =
+        authority(i.authority, &i.genesis, &i.device, &manifest.authority_position)?;
+    require(authority.addr == manifest.authority_addr, "the authority evidence is not at the manifest's address")?;
+    require(authority.network == i.network, "RegisterNotResolvable")?;
+    require(claim.storage_set_id == i.storage_set_id, "the claim names another register")?;
+    require(claim.key == authority.key, "the claim's key is not the proven key")?;
+    let witness = sofi_witness(i.witness)?;
+    require(witness.addr == manifest.witness_addr, "the witness is not at the manifest's address")?;
+    let successor = crate::successor_stream::read(i.successor)?;
+    let crate::successor_stream::Operation::Sofi { semantic, values, .. } = successor.operation else {
+        return Err(Refused("not a SoFi step"));
+    };
+    let sign_digest = crate::successor_stream::signed(&successor, &i.genesis, &i.device);
+    let successor_signature = crate::successor_stream::signature(i.successor, &successor);
+    let signed = |key, message, signature| Signed { key, message, signature };
+    let owed = [
+        signed(claim.key, claim.sign_digest, claim_signature),
+        signed(authority.root_key, authority.delegation_sign_digest, delegation_signature),
+        signed(authority.delegated_key, authority.transition_sign_digest, transition_signature),
+        signed(authority.key, sign_digest, successor_signature),
+    ];
+    let mut step = SofiStep { claim, manifest, witness, successor, semantic, values, step_values: [0; 32], authority, sign_digest, owed };
+    step.step_values = sofi_step_values(&step, i.position_prev);
+    Ok(step)
+}
+
+/// The leaves the semantic write set writes, as (key, node before, node after) for each expected mutation, by role:
+/// the debit of `token_a`, the debit of `token_b`, the record. A role a kind does not write is `None`. The balances
+/// before are the witness's (the write set holds only their difference).
+pub fn sofi_write_set(s: &SofiSemantic, genesis: &D32, device: &D32, w: &SofiWitness) -> Checked<Vec<(D32, D32, D32)>> {
+    // Every mutation of the witness, matched to its role by what it writes (balances by asset, never by place).
+    let mut out = Vec::new();
+    let mut seen = [false; 3];
+    let record_key = match s.kind {
+        SofiKind::Setup => sofi_rel_key(genesis, device, &s.vault_id),
+        _ => sofi_vault_creation_key(genesis, device, &s.vault_id),
+    };
+    for (leaf, _) in &w.mutations {
+        match leaf {
+            SofiLeaf::Balance { asset, before, after } => {
+                let (role, amount) = if s.kind != SofiKind::Setup && *asset == s.token_a {
+                    (0, s.amount_a)
+                } else if s.kind == SofiKind::Vault && *asset == s.token_b {
+                    (1, s.amount_b)
+                } else {
+                    return Err(Refused("a balance mutation outside the operation's legs"));
+                };
+                require(!seen[role], "duplicate balance mutation for one asset")?;
+                seen[role] = true;
+                require(before.checked_sub(amount) == Some(*after), "a leg's balance does not fall by its amount")?;
+                let key = balance_key(genesis, device, asset);
+                out.push((key, balance_leaf(&key, asset, *before), balance_leaf(&key, asset, *after)));
+            }
+            SofiLeaf::Relationship { vault, leaf } => {
+                require(s.kind == SofiKind::Setup && !seen[2], "UnexpectedLeafClass")?;
+                seen[2] = true;
+                let h0 = sofi_rel_genesis(&sofi_setup_id(&s.owner_genesis, &s.owner_device, s.position, &s.vault_id));
+                require(*vault == s.vault_id && *leaf == h0, "the relationship leaf is not the setup's")?;
+                out.push((record_key, ABSENT_LEAF, sofi_relationship_leaf(&record_key, vault, leaf)));
+            }
+            SofiLeaf::Creation { vault, root, a, b } => {
+                require(s.kind != SofiKind::Setup && !seen[2], "UnexpectedLeafClass")?;
+                seen[2] = true;
+                require(
+                    (*vault, *root, *a, *b) == (s.vault_id, s.root, s.amount_a, s.amount_b),
+                    "the inserted record is not the creation's",
+                )?;
+                out.push((record_key, ABSENT_LEAF, sofi_creation_leaf(&record_key, vault, root, *a, *b)));
+            }
+        }
+    }
+    let expected = match s.kind {
+        SofiKind::Setup => [false, false, true],
+        SofiKind::Vault => [true, true, true],
+        SofiKind::Escrow => [true, false, true],
+    };
+    require(seen == expected, "the witness is not the exact economic effect of the operation")?;
+    Ok(out)
+}
+
+/// Every check of a peer on a SoFi step but its four signatures: `authenticate`, `full_step`, `advance_validated`
+/// (with a setup's position and `R_T^setup`), and the operation's semantic write set: the identity bindings, the
+/// position the creation names, the derived vault and genesis root, the reserves, and the exact mutations, in
+/// Core's strictly ascending key order, each pre-state in the root standing before it. What Core does not check on
+/// this path is not checked: a setup's claim reference, its key against the device's, and its own signature; a
+/// creation's generation, status and storage set, and its own signature.
+pub fn sofi_step_unsigned<'a>(i: &StepInputs<'a>) -> Checked<SofiStep<'a>> {
+    let step = sofi_step_decoded(i)?;
+    let (claim, manifest, witness, successor, s) = (&step.claim, &step.manifest, &step.witness, &step.successor, &step.semantic);
+    require(claim.genesis == i.genesis && claim.device == i.device, "RegisteredClaimNamesAnotherTrader")?;
+    require(witness.root_prev == i.root_prev, "PreRootIsNotThePredecessor")?;
+    require(i.position_prev.checked_add(1) == Some(claim.position), "PositionIsNotSuccessor")?;
+    require(claim.root == witness.root, "RegisteredRootDiffersFromWitness")?;
+    require(successor.operation_digest == witness.operation_digest, "OperationDigestMismatch")?;
+    require(manifest.successor_addr == successor.addr, "SubstrateEvidenceMismatch")?;
+    require(
+        h(TAG_OPERATION_ID, &[&i.genesis, &i.device, &successor.c_dsm_plus]) == witness.operation_id,
+        "EconomicOperationIdMismatch",
+    )?;
+    // The semantic write set's bindings.
+    match s.kind {
+        SofiKind::Setup => {
+            require((s.owner_genesis, s.owner_device) == (i.genesis, i.device), "a setup writes into its own identity's tree")?;
+        }
+        SofiKind::Vault | SofiKind::Escrow => {
+            require((s.owner_genesis, s.owner_device) == (i.genesis, i.device), "a creation debits its own owner's balances")?;
+            // The vault id, the reserves and a market vault's policy are the read's ([`sofi_head_checks`]).
+            if s.kind == SofiKind::Escrow {
+                require(
+                    s.amount_a != 0 && s.amount_b == 0,
+                    "an escrow creation funds a non-zero stake in reserve_a and nothing else",
+                )?;
+            }
+            require(s.position == claim.position, "the creation names a position other than the one it lands at")?;
+            require(s.root == sofi_genesis_root(&s.vault_id, &s.state), "the creation record states a genesis root the state does not derive")?;
+            if s.kind == SofiKind::Vault {
+                require(s.amount_a != 0 && s.amount_b != 0, "a market vault's legs")?;
+            }
+        }
+    }
+    // The write set, in Core's key order.
+    let leaves = sofi_write_set(s, &i.genesis, &i.device, witness)?;
+    let mut standing = witness.root_prev;
+    let mut previous: Option<D32> = None;
+    for ((key, pre, post), (_, path)) in leaves.iter().zip(&witness.mutations) {
+        require(previous.is_none_or(|p| *key > p), "KeysNotStrictlyAscending")?;
+        previous = Some(*key);
+        require(root_from_path(key, *pre, path) == standing, "PreStateNotInRoot")?;
+        standing = root_from_path(key, *post, path);
+    }
+    require(standing == witness.root, "PostRootMismatch")?;
+    if s.kind == SofiKind::Setup {
+        require(s.position == i.position_prev, "SetupPositionIsNotThePredecessor")?;
+        require(s.root == witness.root, "the setup's R_T^setup is not the root its own transition produces")?;
+    }
+    Ok(step)
+}
+
+/// Research build: the values digest the step program builds ([`sofi_values`]'s `x`) from what it checks: the
+/// register's genesis and device, the position it advances from (a setup) or lands at (a creation), its own root
+/// after (a setup's R_T^setup), and the read's vault, genesis root, amounts, funded commits, genesis state, leaf value,
+/// aux and other fields, which it takes as hints. Equal to the read's `x` exactly when the head's owner, position and
+/// setup root are the register's, the position's and the transition's: the merge holds the step's equal to the
+/// read's fact.
+pub fn sofi_step_values(step: &SofiStep<'_>, position_prev: u64) -> D32 {
+    let s = &step.semantic;
+    let v = &step.values;
+    let (g, d) = (&step.claim.genesis, &step.claim.device);
+    let ab = [s.amount_a.to_be_bytes(), s.amount_b.to_be_bytes()].concat();
+    // The genesis state as the program lays it out: its owner and position the step's, its reserves the amounts (the
+    // read holds the head's to the preimage's and the record's), its other fields the read's.
+    let state = VaultState {
+        owner_genesis: *g,
+        owner_device: *d,
+        create_position: step.claim.position,
+        reserve_a: s.amount_a,
+        reserve_b: s.amount_b,
+        ..s.state
+    }
+    .bytes();
+    match s.kind {
+        SofiKind::Setup => h(
+            TAG_SOFI_VALUES[0],
+            &[g, d, &position_prev.to_be_bytes(), &s.vault_id, &v.fields[..32], &step.witness.root, &v.fields[32..], &v.leaf, &v.aux],
+        ),
+        SofiKind::Vault => h(
+            TAG_SOFI_VALUES[1],
+            &[g, d, &step.claim.position.to_be_bytes(), &s.vault_id, &s.root, &ab, &s.token_a, &s.token_b, &state, &v.leaf, &v.aux],
+        ),
+        SofiKind::Escrow => h(
+            TAG_SOFI_VALUES[2],
+            &[
+                g,
+                d,
+                &step.claim.position.to_be_bytes(),
+                &s.vault_id,
+                &s.root,
+                &ab,
+                &s.token_a,
+                &[0u8; 32],
+                &state,
+                &v.fields[..36],
+                &v.leaf,
+                &v.aux,
+            ],
+        ),
+    }
+}
+
+/// The SoFi step as a peer decides it: `sofi_step_unsigned`, and each owed signature verifies (the device's over the
+/// successor evidence, whose operation bytes hold the operation's own signature, which a peer does not verify).
+pub fn sofi_step<'a>(i: &StepInputs<'a>) -> Checked<SofiStep<'a>> {
+    let step = sofi_step_unsigned(i)?;
+    for owed in &step.owed {
+        require(spx::verifies(&owed.key, &owed.message, owed.signature), "SignatureInvalid")?;
+    }
+    Ok(step)
 }
