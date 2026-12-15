@@ -305,12 +305,34 @@ fn the_economic_program_is_pinned() {
 /// asserting it, FP_op's tag-6 folds cell 0 and the realize root zero when an entry's own path folds its pre leaf to
 /// another root (Core's `CoreDoesNotFold`). 325,115 instructions at 2^19. Was
 /// 088a9162ba457dd02232e91dbdd2109b6273f0720e4eb995d4e5d2495dcedfd9.
+///
+/// Re-pinned for SoFi validation of a swap, a close and a release (mark 30, `sp_va`, `guests/sofi_val.py`): one
+/// segment stating F_val (F's identity, Core's verdict and first reason, FP_op, FP_ev) over the hinted values and
+/// facts, Core's checks in Core's order. `sp_m = ... + 10 sp_te + 14 sp_va`, at most one piece. 307,370 instructions
+/// compiled for 2^19. Was 683baf18af0d0abd529bcdb21ab48d5dafccddebbca8e0e5f5b3fe64c3dfa7f3.
+///
+/// Re-pinned for the vault side of SoFi validation (mark 31, `sp_ws`, `guests/sofi_ws.py`): one segment stating F_ws
+/// (F's identity, B's branch, FP_op, FP_ev, the vault and its side's code) over one DLV core's hinted elements, the
+/// price in digits and the state key and leaf values hashed. `sp_m = ... + 14 sp_va + 15 sp_ws`, at most one piece.
+/// 316,394 instructions compiled for 2^19. Was 7ef21e032417c5313d4e454ce5c209af8c926ca333b400cf3f43a8255322c80c.
+///
+/// Re-pinned for SoFi route validation (mark 40, `sp_rv`, `guests/sofi_rv.py`): one segment stating F_rv (F's
+/// identity, Core's `route_validation` verdict, conformance item 6, item 5's cell at zero, FP_in) over the facts taken
+/// (F_val's, the setups' and the closure's membership). `sp_m = ... + 15 sp_ws + 56 sp_rv`, at most one piece.
+/// 316,615 instructions compiled for 2^19. Was 52a63a4b57ab011897f0d48b9be9dd81687213252f58e7abc65e51b675a9449e.
+///
+/// Re-pinned for the merge of SoFi validation (marks 30, 31 and 40) with T° that does not fold (`sp_m = ... + 11 sp_tp +
+/// 13 sp_bl + 14 sp_va + 15 sp_ws + 56 sp_rv`, at most one piece) and for piece 4 taking the exercise's parent bit
+/// (`va_m`): Core's `ParentReferenceNotInClosure` noted after `VoidRootIsNotThePreRoot` and before the core
+/// references, the bit FP_op's element of tag 11, and route validation's tag 3 that bit. 341,527 instructions at 2^19.
+/// Was 813345093284e4764156a2d497a0c7e612d857595a90f883fb2d7815dd604528 (and, on feat/sofi-val2,
+/// 407a3d4d0906d27941581b6f1f49a1efec353f2adb90dd68033e7bf8333414ef).
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "813345093284e4764156a2d497a0c7e612d857595a90f883fb2d7815dd604528";
+const THIRD_PROGRAM_IV: &str = "962b6aea9416726b65f5322d9fb3b9b9dab504daae37bd62db91b72e99ad447d";
 
 const SECOND_PROGRAM_IV: &str = "4b78e77f03b8a77b07a11acc6696c357222e273dbc731cb3ea12911d6818e3c7";
 

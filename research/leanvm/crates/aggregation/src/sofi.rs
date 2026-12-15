@@ -21,6 +21,9 @@ use vault_step::sofi_object_program as op;
 use vault_step::sofi_setups_program as sp;
 use vault_step::sofi_terms_program as tp;
 use vault_step::sofi_tpol_program as tq;
+use vault_step::sofi_val_program as vp;
+use vault_step::sofi_ws_program as wp;
+use vault_step::sofi_rv_program as rp;
 
 type D32 = [u8; 32];
 
@@ -116,6 +119,26 @@ pub struct BalancesSegment<'a> {
     pub fact: D32,
 }
 
+/// SoFi validation of a swap, a close or a release (mark 30), in one segment: the operation's values, the evidence's
+/// facts and F's identity.
+pub struct ValSegment<'a> {
+    pub op: &'a vp::Op,
+    pub ev: &'a vp::Ev,
+    pub fid: D32,
+}
+
+/// The vault side of SoFi validation (mark 31), in one segment: one DLV core's elements and F's identity.
+pub struct WsSegment<'a> {
+    pub side: &'a wp::WsIn,
+    pub fid: D32,
+}
+
+/// SoFi route validation (mark 40), in one segment: the facts taken and F's identity.
+pub struct RvSegment<'a> {
+    pub input: &'a rp::RvIn,
+    pub fid: D32,
+}
+
 /// One piece of SoFi work a node of the third program does.
 pub enum SofiWork<'a> {
     Claim(&'a ClaimSegment<'a>),
@@ -127,6 +150,9 @@ pub enum SofiWork<'a> {
     Terms(&'a TermsSegment<'a>),
     TokenPolicy(&'a TokenPolicySegment<'a>),
     Balances(&'a BalancesSegment<'a>),
+    Val(&'a ValSegment<'a>),
+    Ws(&'a WsSegment<'a>),
+    Rv(&'a RvSegment<'a>),
     /// The range two children state, of the piece `kind` (one of the three SoFi segment kinds): the first (`left`) not
     /// ended, ending where the second (`right`), not at the start, starts. It reads nothing.
     Join { kind: EconomicKind, left: usize, right: usize },
@@ -144,6 +170,9 @@ impl SofiWork<'_> {
             Self::Terms(_) => EconomicKind::SofiTermsSegment,
             Self::TokenPolicy(_) => EconomicKind::SofiTokenPolicySegment,
             Self::Balances(_) => EconomicKind::SofiBalancesSegment,
+            Self::Val(_) => EconomicKind::SofiValSegment,
+            Self::Ws(_) => EconomicKind::SofiWsSegment,
+            Self::Rv(_) => EconomicKind::SofiRvSegment,
             Self::Join { kind, .. } => *kind,
         }
     }
@@ -169,6 +198,9 @@ pub(crate) fn hints(
             | EconomicKind::SofiTermsSegment
             | EconomicKind::SofiTokenPolicySegment
             | EconomicKind::SofiBalancesSegment
+            | EconomicKind::SofiValSegment
+            | EconomicKind::SofiWsSegment
+            | EconomicKind::SofiRvSegment
     ) {
         return Err(AggregateError::InvalidInput("a SoFi join names a SoFi piece"));
     }
@@ -180,6 +212,9 @@ pub(crate) fn hints(
     push("sp_te", vec![bit(kind == EconomicKind::SofiTermsSegment)]);
     push("sp_tp", vec![bit(kind == EconomicKind::SofiTokenPolicySegment)]);
     push("sp_bl", vec![bit(kind == EconomicKind::SofiBalancesSegment)]);
+    push("sp_va", vec![bit(kind == EconomicKind::SofiValSegment)]);
+    push("sp_ws", vec![bit(kind == EconomicKind::SofiWsSegment)]);
+    push("sp_rv", vec![bit(kind == EconomicKind::SofiRvSegment)]);
     let side = |i: usize| {
         child_economic
             .get(i)
@@ -276,6 +311,39 @@ pub(crate) fn hints(
                 }
             }
             (0, 1, None, bl::start(), seg.fact)
+        }
+        SofiWork::Val(seg) => {
+            let (streams, resolved) = vp::walk(seg.op, seg.ev, &seg.fid, None);
+            if resolved.outcome == vp::Outcome::Missing {
+                return Err(AggregateError::InvalidInput("a fact the verdict needs is not held: no verdict"));
+            }
+            for (name, entries) in streams.into_entries() {
+                for entry in entries {
+                    w.push(&name, entry);
+                }
+            }
+            (0, 1, None, vp::start(), resolved.fact())
+        }
+        SofiWork::Ws(seg) => {
+            let (streams, resolved) = wp::walk(seg.side, &seg.fid, None);
+            for (name, entries) in streams.into_entries() {
+                for entry in entries {
+                    w.push(&name, entry);
+                }
+            }
+            (0, 1, None, wp::start(), resolved.fact())
+        }
+        SofiWork::Rv(seg) => {
+            if rp::rule(seg.input).is_none() {
+                return Err(AggregateError::InvalidInput("the facts taken give route validation no verdict"));
+            }
+            let (streams, resolved) = rp::walk(seg.input, &seg.fid, None);
+            for (name, entries) in streams.into_entries() {
+                for entry in entries {
+                    w.push(&name, entry);
+                }
+            }
+            (0, 1, None, rp::start(), resolved.fact())
         }
         SofiWork::Join { .. } => unreachable!(),
     };
@@ -564,5 +632,50 @@ pub fn balances<P: Prover>(input: &bl::Input) -> Result<(bl::Resolved, Proofs), 
     let mut out = Proofs { parts: vec![], proofs: vec![], fact, stats: vec![] };
     let seg = BalancesSegment { input, fact };
     node::<P>(&mut out, Part::Extends(0), vec![], SofiWork::Balances(&seg))?;
+    Ok((resolved, out))
+}
+
+/// SoFi validation of a swap, a close or a release over `op` and `ev` with F's identity `fid` (mark 30), one proof
+/// `P`'s stating F_val. An outcome with no verdict (a fact missing, Core's Incomplete) is refused here before anything
+/// is proven; the program refuses it too. That FP_op is the product the operation's sources state and FP_ev the
+/// product of the facts their pieces state is the carry's comparison.
+pub fn val<P: Prover>(op: &vp::Op, ev: &vp::Ev, fid: &D32) -> Result<(vp::Resolved, Proofs), AggregateError> {
+    let (_, resolved) = vp::walk(op, ev, fid, None);
+    if resolved.outcome == vp::Outcome::Missing {
+        return Err(AggregateError::InvalidInput("a fact the verdict needs is not held: no verdict"));
+    }
+    let fact = resolved.fact();
+    let mut out = Proofs { parts: vec![], proofs: vec![], fact, stats: vec![] };
+    let seg = ValSegment { op, ev, fid: *fid };
+    node::<P>(&mut out, Part::Extends(0), vec![], SofiWork::Val(&seg))?;
+    Ok((resolved, out))
+}
+
+/// The vault side of SoFi validation for one DLV core (`side`) with F's identity `fid` (mark 31), one proof `P`'s
+/// stating F_ws: the side's code over the hinted elements. That FP_op and FP_ev are the products the elements' sources
+/// state, and that (20, the vault, g^code) is the element piece 4 takes, are the carry's comparisons.
+pub fn ws<P: Prover>(side: &wp::WsIn, fid: &D32) -> Result<(wp::Resolved, Proofs), AggregateError> {
+    let (_, resolved) = wp::walk(side, fid, None);
+    let fact = resolved.fact();
+    let mut out = Proofs { parts: vec![], proofs: vec![], fact, stats: vec![] };
+    let seg = WsSegment { side, fid: *fid };
+    node::<P>(&mut out, Part::Extends(0), vec![], SofiWork::Ws(&seg))?;
+    Ok((resolved, out))
+}
+
+/// SoFi route validation over the facts `input` takes, with F's identity `fid` (mark 40), one proof `P`'s stating F_rv:
+/// Core's `route_validation` verdict and conformance item 6. Facts that give no verdict (Core's Incomplete, or a setup
+/// not before P whose `setup_valid` mark 21 does not state) are refused here before anything is proven; the program
+/// refuses them too. That each element is the one its source states (F_val, the setups' fact, the exercise's
+/// membership) is the carry's comparison.
+pub fn rv<P: Prover>(input: &rp::RvIn, fid: &D32) -> Result<(rp::Resolved, Proofs), AggregateError> {
+    if rp::rule(input).is_none() {
+        return Err(AggregateError::InvalidInput("the facts taken give route validation no verdict"));
+    }
+    let (_, resolved) = rp::walk(input, fid, None);
+    let fact = resolved.fact();
+    let mut out = Proofs { parts: vec![], proofs: vec![], fact, stats: vec![] };
+    let seg = RvSegment { input, fid: *fid };
+    node::<P>(&mut out, Part::Extends(0), vec![], SofiWork::Rv(&seg))?;
     Ok((resolved, out))
 }

@@ -174,6 +174,16 @@ pub enum EconomicKind {
     SofiTokenPolicySegment,
     /// Research build, the third program: the trader balances (`guests/sofi_bal.py`), one segment ending with F_bal.
     SofiBalancesSegment,
+    /// Research build, the third program: SoFi validation of a swap, a close or a release over the operation's values
+    /// and the evidence's facts, in one segment (`guests/sofi_val.py`), as `AuthoritySegment`, ending with F_val.
+    SofiValSegment,
+    /// Research build, the third program: the vault side of SoFi validation, one DLV core's post state and write set
+    /// over the hinted elements, in one segment (`guests/sofi_ws.py`), as `AuthoritySegment`, ending with F_ws.
+    SofiWsSegment,
+    /// Research build, the third program: SoFi route validation, Core's binary `route_validation` and conformance item
+    /// 6 over the facts other proofs state, in one segment (`guests/sofi_rv.py`), as `AuthoritySegment`, ending with
+    /// F_rv.
+    SofiRvSegment,
 }
 
 impl EconomicKind {
@@ -200,6 +210,9 @@ impl EconomicKind {
             Self::SofiTermsSegment => 26,
             Self::SofiTokenPolicySegment => 27,
             Self::SofiBalancesSegment => 29,
+            Self::SofiValSegment => 30,
+            Self::SofiWsSegment => 31,
+            Self::SofiRvSegment => 40,
         }
     }
 
@@ -221,6 +234,9 @@ impl EconomicKind {
             26 => Some(Self::SofiTermsSegment),
             27 => Some(Self::SofiTokenPolicySegment),
             29 => Some(Self::SofiBalancesSegment),
+            30 => Some(Self::SofiValSegment),
+            31 => Some(Self::SofiWsSegment),
+            40 => Some(Self::SofiRvSegment),
             _ => None,
         }
     }
