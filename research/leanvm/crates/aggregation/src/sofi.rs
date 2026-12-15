@@ -16,6 +16,7 @@ use vault_step::sofi_claim_program as cp;
 use vault_step::sofi_duel_program as dp;
 use vault_step::sofi_exercise_program as xp;
 use vault_step::sofi_fold_program as fp;
+use vault_step::sofi_object_program as op;
 use vault_step::sofi_setups_program as sp;
 
 type D32 = [u8; 32];
@@ -72,6 +73,17 @@ pub struct DuelSegment<'a> {
     pub child: Option<usize>,
 }
 
+/// A segment of a policy object's read by its content address (mark 25), as [`ClaimSegment`].
+pub struct ObjectSegment<'a> {
+    /// The read's bytes (`op::read_bytes`).
+    pub m: &'a [u8],
+    pub plan: &'a op::Plan,
+    pub index: usize,
+    /// F_obj, what the last segment states (`op::Resolved::fact`).
+    pub fact: D32,
+    pub child: Option<usize>,
+}
+
 /// One piece of SoFi work a node of the third program does.
 pub enum SofiWork<'a> {
     Claim(&'a ClaimSegment<'a>),
@@ -79,6 +91,7 @@ pub enum SofiWork<'a> {
     Exercise(&'a ExerciseSegment<'a>),
     Setups(&'a SetupsSegment<'a>),
     Duel(&'a DuelSegment<'a>),
+    Object(&'a ObjectSegment<'a>),
     /// The range two children state, of the piece `kind` (one of the three SoFi segment kinds): the first (`left`) not
     /// ended, ending where the second (`right`), not at the start, starts. It reads nothing.
     Join { kind: EconomicKind, left: usize, right: usize },
@@ -92,6 +105,7 @@ impl SofiWork<'_> {
             Self::Exercise(_) => EconomicKind::SofiExerciseSegment,
             Self::Setups(_) => EconomicKind::SofiSetupsSegment,
             Self::Duel(_) => EconomicKind::SofiDuelSegment,
+            Self::Object(_) => EconomicKind::SofiObjectSegment,
             Self::Join { kind, .. } => *kind,
         }
     }
@@ -113,6 +127,7 @@ pub(crate) fn hints(
             | EconomicKind::SofiExerciseSegment
             | EconomicKind::SofiSetupsSegment
             | EconomicKind::SofiDuelSegment
+            | EconomicKind::SofiObjectSegment
     ) {
         return Err(AggregateError::InvalidInput("a SoFi join names a SoFi piece"));
     }
@@ -120,6 +135,7 @@ pub(crate) fn hints(
     push("sp_ex", vec![bit(kind == EconomicKind::SofiExerciseSegment)]);
     push("sp_su", vec![bit(kind == EconomicKind::SofiSetupsSegment)]);
     push("sp_du", vec![bit(kind == EconomicKind::SofiDuelSegment)]);
+    push("sp_ob", vec![bit(kind == EconomicKind::SofiObjectSegment)]);
     let side = |i: usize| {
         child_economic
             .get(i)
@@ -181,6 +197,14 @@ pub(crate) fn hints(
                 return Err(AggregateError::InvalidInput("a segment the plan does not have"));
             }
             seg.plan.hints(seg.occupant, seg.index, &mut w);
+            let (from, to) = seg.plan.digests(seg.index, &seg.fact);
+            (seg.index, seg.plan.segments.len(), seg.child, from, to)
+        }
+        SofiWork::Object(seg) => {
+            if seg.index >= seg.plan.segments.len() {
+                return Err(AggregateError::InvalidInput("a segment the plan does not have"));
+            }
+            seg.plan.hints(seg.m, seg.index, &mut w);
             let (from, to) = seg.plan.digests(seg.index, &seg.fact);
             (seg.index, seg.plan.segments.len(), seg.child, from, to)
         }
@@ -399,6 +423,26 @@ pub fn duel<P: Prover>(occupant: &[u8]) -> Result<(dp::Resolved, dp::Plan, Proof
                 node::<P>(&mut out, Part::Extends(index), vec![before], SofiWork::Duel(&seg))?
             }
         });
+    }
+    Ok((resolved, plan, out))
+}
+
+/// The run of a policy object's segments over `m` (`op::read_bytes`: the class whose namespace addresses it, its
+/// length, its bytes), each proof `P`'s and over the run before it, cut where the planner says. Bytes the reader
+/// refuses (`op::resolve`: an unknown class, an object past 1 MiB) are refused here before anything is proven. That
+/// the fact's address is the one a vault's slot names, and Core's order over a vault's three slots
+/// (`op::vault_terms`), are the fact's reader's.
+pub fn object<P: Prover>(m: &[u8]) -> Result<(op::Resolved, op::Plan, Proofs), AggregateError> {
+    let resolved = op::resolve(m).map_err(AggregateError::InvalidInput)?;
+    let fact = resolved.fact();
+    let plan = op::Plan::planned(m);
+    let mut out = Proofs { parts: vec![], proofs: vec![], fact, stats: vec![] };
+    let mut run: Option<Proven> = None;
+    for index in 0..plan.segments.len() {
+        let child = run.as_ref().map(|_| 0);
+        let seg = ObjectSegment { m, plan: &plan, index, fact, child };
+        let kids = run.take().into_iter().collect();
+        run = Some(node::<P>(&mut out, Part::Extends(index), kids, SofiWork::Object(&seg))?);
     }
     Ok((resolved, plan, out))
 }

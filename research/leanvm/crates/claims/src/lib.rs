@@ -163,6 +163,9 @@ pub enum EconomicKind {
     /// Research build, the third program: a range of the computed-escrow match cell's read (`guests/sofi_duel.py`),
     /// as `AuthoritySegment`, ending with F_duel.
     SofiDuelSegment,
+    /// Research build, the third program: a range of a policy object's read by its content address
+    /// (`guests/sofi_object.py`), as `AuthoritySegment`, ending with F_obj.
+    SofiObjectSegment,
 }
 
 impl EconomicKind {
@@ -185,6 +188,7 @@ impl EconomicKind {
             Self::SofiExerciseSegment => 20,
             Self::SofiSetupsSegment => 21,
             Self::SofiDuelSegment => 24,
+            Self::SofiObjectSegment => 25,
         }
     }
 
@@ -202,6 +206,7 @@ impl EconomicKind {
             20 => Some(Self::SofiExerciseSegment),
             21 => Some(Self::SofiSetupsSegment),
             24 => Some(Self::SofiDuelSegment),
+            25 => Some(Self::SofiObjectSegment),
             _ => None,
         }
     }

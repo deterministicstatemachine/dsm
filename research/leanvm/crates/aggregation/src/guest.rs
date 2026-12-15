@@ -62,6 +62,7 @@ fn sofi_parts() -> Vec<(String, String)> {
         vault_step::sofi_exercise_program::parts(),
         vault_step::sofi_setups_program::parts(),
         vault_step::sofi_duel_program::parts(),
+        vault_step::sofi_object_program::parts(),
     ]
 }
 
@@ -72,6 +73,7 @@ pub(super) fn sofi_placeholders() -> std::collections::BTreeMap<String, String> 
     map.extend(vault_step::sofi_exercise_program::placeholders());
     map.extend(vault_step::sofi_setups_program::placeholders());
     map.extend(vault_step::sofi_duel_program::placeholders());
+    map.extend(vault_step::sofi_object_program::placeholders());
     map
 }
 
@@ -116,9 +118,13 @@ const SOFI_SLOT: &str = r#"    # ---- the SoFi slot ----
     assert sp_du * sp_du == sp_du
     assert sp_du * (sp_fold + sp_ex) == 0
     assert sp_du * sp_su == 0
-    # 16 + sp_fold + 4 sp_ex + 5 sp_su + 8 sp_du: 16, 17, 20, 21 or 24 (the field's sums of 10000 with 00001, 00100,
-    # 00101 or 01000).
-    sp_m = 16 + sp_fold + 4 * sp_ex + 5 * sp_su + 8 * sp_du
+    sp_ob = hint_witness("sp_ob")
+    assert sp_ob * sp_ob == sp_ob
+    assert sp_ob * (sp_fold + sp_ex) == 0
+    assert sp_ob * (sp_su + sp_du) == 0
+    # 16 + sp_fold + 4 sp_ex + 5 sp_su + 8 sp_du + 9 sp_ob: 16, 17, 20, 21, 24 or 25 (the field's sums of 10000 with
+    # 00001, 00100, 00101, 01000 or 01001).
+    sp_m = 16 + sp_fold + 4 * sp_ex + 5 * sp_su + 8 * sp_du + 9 * sp_ob
     sp_j = hint_witness("sp_join")
     own_econ[GEN ** 0] = sp_m
     own_econ[GEN ** 1] = 0
@@ -144,7 +150,15 @@ const SOFI_SLOT: &str = r#"    # ---- the SoFi slot ----
         own_econ[GEN ** 7] = sp_cb[GEN ** 7]
     else:
         sp_o = StackBuf(6)
-        if sp_su == 1:
+        if sp_ob == 1:
+            so_f, so_l, so_i0, so_i1, so_o0, so_o1 = so_segment()
+            sp_o[0] = so_f
+            sp_o[1] = so_l
+            sp_o[2] = so_i0
+            sp_o[3] = so_i1
+            sp_o[4] = so_o0
+            sp_o[5] = so_o1
+        elif sp_su == 1:
             su_f, su_l, su_i0, su_i1, su_o0, su_o1 = su_segment()
             sp_o[0] = su_f
             sp_o[1] = su_l

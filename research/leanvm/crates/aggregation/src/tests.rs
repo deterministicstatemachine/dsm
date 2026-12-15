@@ -260,12 +260,17 @@ fn the_economic_program_is_pinned() {
 /// may name one setup): each closure setup's factor in the exercise's fingerprint is raised to the prover's m, twelve
 /// bits, which the honest prover gives as the number of P's legs naming it. 290,302 instructions at 2^19. Was
 /// 920f8ada1f058e820e6863a573ec8aa517cfcf519006a1806ac75818269067c5.
+///
+/// Re-pinned for a policy object by its content address (mark 25, `sp_ob`, `guests/sofi_object.py`): the market, fee
+/// and release objects SoFi validation reads, each read to F_obj (class, address, decodes, content).
+/// `sp_m = 16 + sp_fold + 4 sp_ex + 5 sp_su + 8 sp_du + 9 sp_ob`, at most one piece. 292,699 instructions at 2^19.
+/// Was b4bb24fd8b9ebb93806502656e34684f854375e41766bde6c6e0470e621cfb3d.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "b4bb24fd8b9ebb93806502656e34684f854375e41766bde6c6e0470e621cfb3d";
+const THIRD_PROGRAM_IV: &str = "4c1c7ca5c3e4e196d1005fab24978cd8ddf42cbd7e8b6760afbb496232311f1e";
 
 const SECOND_PROGRAM_IV: &str = "4b78e77f03b8a77b07a11acc6696c357222e273dbc731cb3ea12911d6818e3c7";
 
