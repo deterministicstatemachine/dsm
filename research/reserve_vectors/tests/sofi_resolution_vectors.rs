@@ -1741,3 +1741,137 @@ fn sofi_routes_with_cores_verdicts() -> Result<(), String> {
     all.extend_from_slice(&out);
     kept_vector("sofi_route.bin", &all)
 }
+
+// ── Trader pre-balance objects (SoFi piece 3: `vectors/sofi_pre_balance.bin`) ──
+
+/// The swap `s` again with its closure naming `named` pre-balance objects in place of its own (P(E), E, the realize
+/// root and P rebuilt with Core's constructors), and evidence holding `held` (address, bytes) in place of the
+/// pre-balance it held.
+fn with_pre_balances(s: &Swap, named: &[Vec<u8>], held: &[(D32, Vec<u8>)]) -> Result<(TraderPrecommitBody, SettlementPreimage, Evidence), String> {
+    let pre_addr = |b: &[u8]| derive::closure_content_address(class::SOFI_TRADER_PRE_BALANCE, b).ok_or("an address");
+    let SettlementBody::Swap { token_in, amount_in, token_out, exact_out, hops, trader_core, dlv_cores, closure } = s.preimage.settlement().clone() else {
+        return Err("the swap's settlement".into());
+    };
+    let mut refs: Vec<ValidationRef> = closure
+        .refs()
+        .iter()
+        .filter(|r| !matches!(r, ValidationRef::ContentAddr { object_class, .. } if *object_class == class::SOFI_TRADER_PRE_BALANCE))
+        .cloned()
+        .collect();
+    for b in named {
+        refs.push(ValidationRef::ContentAddr { object_class: class::SOFI_TRADER_PRE_BALANCE, addr: pre_addr(b)? });
+    }
+    refs.sort_by_key(ValidationRef::encode);
+    let closure = PreEClosureIndex::new(refs).map_err(why("the closure"))?;
+    let settlement = SettlementBody::Swap { token_in, amount_in, token_out, exact_out, hops, trader_core, dlv_cores, closure };
+    let preimage = SettlementPreimage::new(settlement, s.preimage.trader_core().clone(), s.preimage.dlv_cores().to_vec()).map_err(why("P(E)"))?;
+    let e = derive::recompute_e(&preimage).map_err(why("E"))?;
+    let realize = realize_root(preimage.trader_core(), &e).map_err(why("the realize root"))?;
+    let p = &s.precommit;
+    let precommit = TraderPrecommitBody::new(
+        *p.genesis(),
+        *p.device_id(),
+        p.position(),
+        p.parent_claim_ref().clone(),
+        e,
+        p.legs().to_vec(),
+        realize,
+        *p.void_root(),
+        *p.storage_set_id(),
+        p.signature_alg(),
+        p.claimant_public_key(),
+    )
+    .map_err(why("P"))?;
+    let mut evidence = s.evidence.clone();
+    for addr in dsm::sofi::validation::named_pre_balances(&s.preimage) {
+        evidence.objects.remove(&addr);
+    }
+    for (addr, b) in held {
+        evidence.objects.insert(*addr, b.clone());
+    }
+    Ok((precommit, preimage, evidence))
+}
+
+/// SoFi piece 3: the swap's trader pre-balance objects varied, each row's verdict Core's public `validate` over the
+/// rebuilt precommit, preimage and evidence (`trader_pre_balances`: named count == present balances, each object held,
+/// re-addressed under DSM/sofi/trader-pre-balance-object/v1, decoded (exactly 108 bytes, 00 61 00 01, genesis,
+/// device, commit, u64 amount not zero), this trader's, keyed to exactly one present balance).
+///
+/// The vector: `rows`; per row `{row}_genesis`, `{row}_device` (P's trader), `{row}_present` (the present balance
+/// keys T° states, 32 bytes each), `{row}_named` (the addresses P(E)'s closure names, 32 bytes each), `{row}_held{i}`
+/// for each named address the bytes the evidence holds under it (absent when none), `{row}_verdict` (Core's
+/// `validate`, Debug).
+///
+/// Rows: `b_ok` (Ok); `b_absent` (not held: Incomplete); `b_nonverifying` (another object's bytes under the address:
+/// Incomplete); `b_short`, `b_trailing`, `b_head`, `b_zero` (the closure naming bytes that do not decode: 107 bytes,
+/// 109, the class byte changed, a zero amount); `b_other_trader` (another device's); `b_other_token` (keyed to an
+/// absent balance); `b_extra` (two named for one present balance).
+#[test]
+fn sofi_pre_balances_with_cores_verdicts() -> Result<(), String> {
+    let t = trader(0xA1)?;
+    let s = swap(&t, &t, 1_000, Extra::None)?;
+    let named0 = dsm::sofi::validation::named_pre_balances(&s.preimage);
+    let honest = s.evidence.objects.get(&named0[0]).ok_or("the honest pre-balance")?.clone();
+    let token_in = *TraderPreBalance::decode(&honest).map_err(why("the honest pre-balance"))?.policy_commit();
+    let SettlementBody::Swap { token_out, .. } = s.preimage.settlement().clone() else { return Err("a swap".into()) };
+    let other = TraderPreBalance::new(G, t.device, token_in, HELD + 1).map_err(why("a pre-balance"))?.encode();
+    let mut zero = honest.clone();
+    zero[100..108].copy_from_slice(&[0; 8]);
+    let mut head = honest.clone();
+    head[1] = 0x62;
+    let u = trader(0xB2)?;
+    let other_trader = TraderPreBalance::new(G, u.device, token_in, HELD).map_err(why("a pre-balance"))?.encode();
+    let other_token = TraderPreBalance::new(G, t.device, token_out, HELD).map_err(why("a pre-balance"))?.encode();
+    let addr = |b: &[u8]| derive::closure_content_address(class::SOFI_TRADER_PRE_BALANCE, b).expect("an address");
+    let rows: Vec<(&str, Vec<Vec<u8>>, Vec<(D32, Vec<u8>)>, &str)> = vec![
+        ("b_ok", vec![honest.clone()], vec![(addr(&honest), honest.clone())], "Ok(())"),
+        ("b_absent", vec![honest.clone()], vec![], "Err(Incomplete(TraderPreBalance"),
+        ("b_nonverifying", vec![honest.clone()], vec![(addr(&honest), other.clone())], "Err(Incomplete(NonVerifyingObject"),
+        ("b_short", vec![honest[..107].to_vec()], vec![(addr(&honest[..107]), honest[..107].to_vec())], "Err(Invalid(TraderPreBalanceDoesNotDecode"),
+        ("b_trailing", vec![[honest.clone(), vec![0]].concat()], vec![(addr(&[honest.clone(), vec![0]].concat()), [honest.clone(), vec![0]].concat())], "Err(Invalid(TraderPreBalanceDoesNotDecode"),
+        ("b_head", vec![head.clone()], vec![(addr(&head), head.clone())], "Err(Invalid(TraderPreBalanceDoesNotDecode"),
+        ("b_zero", vec![zero.clone()], vec![(addr(&zero), zero.clone())], "Err(Invalid(TraderPreBalanceDoesNotDecode"),
+        ("b_other_trader", vec![other_trader.clone()], vec![(addr(&other_trader), other_trader.clone())], "Err(Invalid(TraderPreBalanceNotThisTrader"),
+        ("b_other_token", vec![other_token.clone()], vec![(addr(&other_token), other_token.clone())], "Err(Invalid(TraderPreBalanceSetNotExact"),
+        (
+            "b_extra",
+            vec![honest.clone(), other_token.clone()],
+            vec![(addr(&honest), honest.clone()), (addr(&other_token), other_token.clone())],
+            "Err(Invalid(TraderPreBalanceSetNotExact",
+        ),
+    ];
+    let mut out = Vec::new();
+    let mut names = Vec::new();
+    for (name, named, held, want) in rows {
+        let (p, pe, ev) = with_pre_balances(&s, &named, &held)?;
+        let verdict = format!("{:?}", dsm::sofi::validation::validate(&p, &pe, &ev));
+        eprintln!("PB {name:16} {verdict}");
+        if !verdict.starts_with(want) {
+            return Err(format!("{name}: Core's verdict {verdict}, the row names {want}"));
+        }
+        let mut present = Vec::new();
+        for entry in pe.trader_core().entries() {
+            if let CoreEntry::Mutation { key, pre, .. } = entry {
+                if *pre != ABSENT_LEAF {
+                    present.extend_from_slice(key);
+                }
+            }
+        }
+        let named_addrs = dsm::sofi::validation::named_pre_balances(&pe);
+        put(&mut out, &format!("{name}_genesis"), p.genesis());
+        put(&mut out, &format!("{name}_device"), p.device_id());
+        put(&mut out, &format!("{name}_present"), &present);
+        put(&mut out, &format!("{name}_named"), &named_addrs.concat());
+        for (i, a) in named_addrs.iter().enumerate() {
+            if let Some(b) = ev.objects.get(a) {
+                put(&mut out, &format!("{name}_held{i}"), b);
+            }
+        }
+        put(&mut out, &format!("{name}_verdict"), verdict.as_bytes());
+        names.push(name);
+    }
+    let mut all = Vec::new();
+    put(&mut all, "rows", names.join(",").as_bytes());
+    all.extend_from_slice(&out);
+    kept_vector("sofi_pre_balance.bin", &all)
+}

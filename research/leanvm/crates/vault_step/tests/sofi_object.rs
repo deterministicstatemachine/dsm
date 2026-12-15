@@ -136,3 +136,74 @@ fn sofi_object_every_object_is_read_in_segments_and_a_forged_head_is_refused() {
     }
     eprintln!("SO {read} objects read, {refused} forged heads refused; worst segment cycles={worst_cycles} memory={worst_mem}");
 }
+
+// ── Trader pre-balance objects (class g^3, piece 3) ──
+
+const PRE_VECTOR: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_pre_balance.bin");
+
+/// Every pre-balance row (`sofi_resolution_vectors.rs` `sofi_pre_balances_with_cores_verdicts`, each Core's public
+/// `validate` over a swap whose closure names the row's objects): name, P's genesis and device, the present keys, the
+/// named addresses, the read's bytes of what is held under each (by name), Core's verdict.
+#[allow(clippy::type_complexity)]
+pub fn pre_rows() -> Vec<(String, [u8; 32], [u8; 32], Vec<[u8; 32]>, Vec<[u8; 32]>, Vec<Option<Vec<u8>>>, String)> {
+    let f = vector_fields(PRE_VECTOR).expect("the vector's fields");
+    let names: Vec<String> = std::str::from_utf8(f["rows"]).unwrap().split(',').map(str::to_string).collect();
+    let d32s = |b: &[u8]| b.chunks(32).map(|c| c.try_into().expect("32")).collect::<Vec<[u8; 32]>>();
+    names
+        .into_iter()
+        .map(|n| {
+            let g: [u8; 32] = f[format!("{n}_genesis").as_str()].try_into().expect("32");
+            let d: [u8; 32] = f[format!("{n}_device").as_str()].try_into().expect("32");
+            let present = d32s(f[format!("{n}_present").as_str()]);
+            let named = d32s(f[format!("{n}_named").as_str()]);
+            let held = (0..named.len()).map(|i| f.get(format!("{n}_held{i}").as_str()).map(|o| read_bytes(0x0061, o))).collect();
+            let v = String::from_utf8_lossy(f[format!("{n}_verdict").as_str()]).to_string();
+            (n, g, d, present, named, held, v)
+        })
+        .collect()
+}
+
+/// The reader's verdict against Core's `validate` Debug.
+pub fn pre_agrees(ours: &Result<Result<std::collections::BTreeMap<[u8; 32], ([u8; 32], u64)>, &str>, &str>, core: &str) -> bool {
+    match ours {
+        Ok(Ok(_)) => core == "Ok(())",
+        Ok(Err(v)) => core.starts_with(&format!("Err(Invalid({v}")),
+        Err(_) => core.starts_with("Err(Incomplete("),
+    }
+}
+
+#[test]
+fn sofi_object_pre_balance_rows_give_cores_verdict_and_every_object_is_read() {
+    let (mut read, mut worst_mem, mut worst_cycles) = (0, 0, 0);
+    let mut verdicts = vec![];
+    for (name, g, d, present, named, held, core) in pre_rows() {
+        let facts: Vec<Option<op::Resolved>> = held.iter().map(|m| m.as_ref().map(|m| resolve(m).expect("a pre-balance the program reads"))).collect();
+        for (m, f) in held.iter().zip(&facts) {
+            let (Some(m), Some(r)) = (m, f) else { continue };
+            assert_eq!(r.class, 3, "{name}");
+            let plan = Plan::planned(m);
+            let fact = r.fact();
+            for k in 0..plan.segments.len() {
+                let (from, to) = plan.digests(k, &fact);
+                let io = statement(k == 0, k + 1 == plan.segments.len(), &from, &to);
+                let (cycles, mem) = run_segment(m, &plan, k, io).unwrap_or_else(|e| panic!("{name} segment {k}: {e}"));
+                worst_mem = worst_mem.max(mem);
+                worst_cycles = worst_cycles.max(cycles);
+            }
+            let mut forged = plan.clone();
+            forged.forged = Some(!r.decodes);
+            let (from, to) = forged.digests(0, &fact);
+            let io = statement(true, forged.segments.len() == 1, &from, &to);
+            let ran = std::panic::catch_unwind(|| run_segment(m, &forged, 0, io)).map_or(false, |r| r.is_ok());
+            assert!(!ran, "{name}: a head claiming decodes={} runs", !r.decodes);
+            read += 1;
+        }
+        let refs: Vec<Option<&op::Resolved>> = facts.iter().map(Option::as_ref).collect();
+        let ours = op::pre_balance_rule(&g, &d, &present, &named, &refs);
+        eprintln!("SO {name:16} reader: {:?}  Core: {}", ours.as_ref().map(|r| r.as_ref().map(|h| h.len())), &core[..core.len().min(60)]);
+        assert!(pre_agrees(&ours, &core), "{name}: the reader's verdict is Core's");
+        verdicts.push(name);
+    }
+    assert_eq!(verdicts.len(), 10);
+    eprintln!("SO {read} pre-balance objects read, forged heads refused; worst segment cycles={worst_cycles} memory={worst_mem}");
+}

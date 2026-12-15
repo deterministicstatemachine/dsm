@@ -48,11 +48,12 @@ pub const STATE_CELLS: usize = 17;
 pub const FEE_DENOMINATOR: u32 = 10_000;
 
 /// The classes the program reads, in the program's order (`SO_CL` = g^index), with their namespaces: the exercise's
-/// first three content classes.
-pub const CLASSES: [(u16, &[u8]); 3] = [
+/// four content classes (the three policy objects, and a trader pre-balance, `Evidence::pre_balance`).
+pub const CLASSES: [(u16, &[u8]); 4] = [
     (0x0007, b"DSM/market-policy-object/v1"),
     (0x0009, b"DSM/release-policy-object/v1"),
     (0x000A, b"DSM/fee-policy-object/v1"),
+    (0x0061, b"DSM/sofi/trader-pre-balance-object/v1"),
 ];
 
 /// The head a class's object begins with when it decodes, and its exact length.
@@ -60,7 +61,8 @@ fn head_of(k: usize) -> (&'static [u8], usize) {
     match k {
         0 => (&[0x00, 0x07, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01], 72),
         1 => (&[0x00, 0x09, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01], 8),
-        _ => (&[0x00, 0x0A, 0x00, 0x01], 8),
+        2 => (&[0x00, 0x0A, 0x00, 0x01], 8),
+        _ => (&[0x00, 0x61, 0x00, 0x01], 108),
     }
 }
 
@@ -76,6 +78,11 @@ pub struct Resolved {
     pub token_a: D32,
     pub token_b: D32,
     pub fee_bps: u32,
+    /// A trader pre-balance's genesis, device, policy commit and amount (`TraderPreBalance::decode`).
+    pub genesis: D32,
+    pub device: D32,
+    pub commit: D32,
+    pub amount: u64,
 }
 
 /// Why the program has no proof of these bytes.
@@ -103,6 +110,7 @@ fn reason(k: usize, o: &[u8]) -> Option<(u64, usize)> {
     match k {
         0 if o[8..40] >= o[40..72] => Some((2, 0)),
         2 if u32::from_be_bytes(o[4..8].try_into().expect("4")) >= FEE_DENOMINATOR => Some((2, 0)),
+        3 if o[100..108] == [0; 8] => Some((2, 0)),
         _ => None,
     }
 }
@@ -123,18 +131,9 @@ pub fn resolve(m: &[u8]) -> Result<Resolved, Refused> {
     }
     let o = &m[6..];
     let decodes = reason(k, o).is_none();
-    let (mut token_a, mut token_b, mut fee_bps) = ([0; 32], [0; 32], 0);
-    if decodes {
-        match k {
-            0 => {
-                token_a = o[8..40].try_into().expect("32");
-                token_b = o[40..72].try_into().expect("32");
-            }
-            2 => fee_bps = u32::from_be_bytes(o[4..8].try_into().expect("4")),
-            _ => {}
-        }
-    }
-    Ok(Resolved { class: k, address: content_address(CLASSES[k].1, o), decodes, token_a, token_b, fee_bps })
+    let mut r = Resolved::content_of(k, o, decodes);
+    r.address = content_address(CLASSES[k].1, o);
+    Ok(r)
 }
 
 /// `immutable_addr(namespace, payload)`.
@@ -150,6 +149,35 @@ fn cell_bytes(c: &F128) -> [u8; 16] {
 }
 
 impl Resolved {
+    /// What the object `o` of class `k` decodes to (zeros when it does not), the address left zero.
+    fn content_of(k: usize, o: &[u8], decodes: bool) -> Resolved {
+        let d32 = |a: usize| -> D32 { o[a..a + 32].try_into().expect("32") };
+        let mut r = Resolved {
+            class: k,
+            address: [0; 32],
+            decodes,
+            token_a: [0; 32],
+            token_b: [0; 32],
+            fee_bps: 0,
+            genesis: [0; 32],
+            device: [0; 32],
+            commit: [0; 32],
+            amount: 0,
+        };
+        if decodes {
+            match k {
+                0 => (r.token_a, r.token_b) = (d32(8), d32(40)),
+                2 => r.fee_bps = u32::from_be_bytes(o[4..8].try_into().expect("4")),
+                3 => {
+                    (r.genesis, r.device, r.commit) = (d32(4), d32(36), d32(68));
+                    r.amount = u64::from_be_bytes(o[100..108].try_into().expect("8"));
+                }
+                _ => {}
+            }
+        }
+        r
+    }
+
     fn content(&self) -> [F128; 8] {
         let z = F128::new(0, 0);
         let mut c = [z; 8];
@@ -161,6 +189,16 @@ impl Resolved {
                     c[..4].copy_from_slice(&[a0, a1, b0, b1]);
                 }
                 2 => c[0] = gp(u64::from(self.fee_bps)),
+                3 => {
+                    for (i, d) in [self.genesis, self.device, self.commit].iter().enumerate() {
+                        let [x0, x1] = cells(d);
+                        c[2 * i] = x0;
+                        c[2 * i + 1] = x1;
+                    }
+                    let mut am = [0u8; 16];
+                    am[..8].copy_from_slice(&self.amount.to_be_bytes());
+                    c[6] = crate::program::cell(&am);
+                }
                 _ => {}
             }
         }
@@ -379,14 +417,7 @@ impl Image {
                     Some(_) if k == 0 => out.push(("so_j".into(), vec![gp(lt(&o[8..40], &o[40..72]) as u64)])),
                     Some(_) => {}
                 }
-                let probe = Resolved {
-                    class: k,
-                    address: [0; 32],
-                    decodes: r.is_none(),
-                    token_a: if r.is_none() && k == 0 { o[8..40].try_into().expect("32") } else { [0; 32] },
-                    token_b: if r.is_none() && k == 0 { o[40..72].try_into().expect("32") } else { [0; 32] },
-                    fee_bps: if r.is_none() && k == 2 { u32::from_be_bytes(o[4..8].try_into().expect("4")) } else { 0 },
-                };
+                let probe = Resolved::content_of(k, &o, r.is_none());
                 self.content = probe.content();
                 self.class = k;
                 self.ok = r.is_none();
@@ -558,4 +589,62 @@ pub fn statement(first: bool, last: bool, from: &D32, to: &D32) -> [F128; 8] {
     let bit = |x: bool| F128::new(u64::from(x), 0);
     let ([i0, i1], [o0, o1]) = (cells(from), cells(to));
     [F128::new(25, 0), F128::new(0, 0), i0, i1, o0, o1, bit(first), bit(last)]
+}
+
+/// What Core's `trader_pre_balances` (validation.rs 1385-1446) decides of the trader pre-balance objects P(E)'s
+/// closure names, from their facts, as the fact's reader decides it: `named` the addresses in closure order,
+/// `facts[i]` the fact of the bytes held under `named[i]` (none when none are held), `present` the balance keys T°
+/// states present, (`genesis`, `device`) P's trader. The named count must be the present count (SetNotExact); then
+/// each object in order: a fact naming another address or no fact is Incomplete (Core: NonVerifyingObject,
+/// Missing::TraderPreBalance), bytes that do not decode `TraderPreBalanceDoesNotDecode`, another trader's
+/// `NotThisTrader`, the first Invalid kept over any Incomplete (`Verdict`); then each present key must have exactly one
+/// object keyed to it by `balance_key(G, D, commit)` and none beside them (SetNotExact). `Ok(Ok(held))` gives each
+/// key's (commit, amount), for the trader-balance check.
+#[allow(clippy::type_complexity)]
+pub fn pre_balance_rule(
+    genesis: &D32,
+    device: &D32,
+    present: &[D32],
+    named: &[D32],
+    facts: &[Option<&Resolved>],
+) -> Result<Result<BTreeMap<D32, (D32, u64)>, &'static str>, Refused> {
+    if named.len() != present.len() {
+        return Ok(Err("TraderPreBalanceSetNotExact"));
+    }
+    let (mut invalid, mut missing): (Option<&'static str>, Option<Refused>) = (None, None);
+    let mut held: BTreeMap<D32, (D32, u64)> = BTreeMap::new();
+    let mut keyed = 0;
+    for (i, addr) in named.iter().enumerate() {
+        let f = match facts.get(i).copied().flatten() {
+            Some(f) if f.class == 3 && f.address == *addr => f,
+            Some(_) => {
+                missing.get_or_insert("a fact naming another address (Core: NonVerifyingObject)");
+                continue;
+            }
+            None => {
+                missing.get_or_insert("an object the reader has no fact of (Core: Missing::TraderPreBalance)");
+                continue;
+            }
+        };
+        if !f.decodes {
+            invalid.get_or_insert("TraderPreBalanceDoesNotDecode");
+            continue;
+        }
+        if f.genesis != *genesis || f.device != *device {
+            invalid.get_or_insert("TraderPreBalanceNotThisTrader");
+            continue;
+        }
+        held.insert(crate::econ::balance_key(genesis, device, &f.commit), (f.commit, f.amount));
+        keyed += 1;
+    }
+    if let Some(v) = invalid {
+        return Ok(Err(v));
+    }
+    if let Some(m) = missing {
+        return Err(m);
+    }
+    if held.len() != keyed || present.iter().any(|k| !held.contains_key(k)) || held.len() != present.len() {
+        return Ok(Err("TraderPreBalanceSetNotExact"));
+    }
+    Ok(Ok(held))
 }

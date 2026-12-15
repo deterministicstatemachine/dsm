@@ -90,3 +90,65 @@ fn every_object_row_proves_to_cores_verdict() {
     }
     eprintln!("SO worst={worst_all} margin={}", GATE - worst_all);
 }
+
+/// Research build: trader pre-balance objects (class g^3; `reserve_vectors/vectors/sofi_pre_balance.bin`, each row
+/// Core's public `validate` over a swap whose closure names the row's objects), each held object proven through the
+/// node to F_obj; the reader's rule over the proven facts (`op::pre_balance_rule`: the named count, held, re-addressed,
+/// decoded, this trader's, keyed to exactly one present balance) gives Core's verdict on every row. `SO_ROWS` as above.
+#[test]
+fn every_pre_balance_row_proves_to_cores_verdict() {
+    StableProver::init();
+    let f = vector_fields(include_bytes!("../../../../reserve_vectors/vectors/sofi_pre_balance.bin")).expect("the vector's fields");
+    let only: Option<Vec<String>> = std::env::var("SO_ROWS").ok().map(|v| v.split(',').map(str::to_string).collect());
+    let names: Vec<String> = std::str::from_utf8(f["rows"]).unwrap().split(',').map(str::to_string).collect();
+    assert_eq!(names.len(), 10);
+    let d32s = |b: &[u8]| b.chunks(32).map(|c| c.try_into().expect("32")).collect::<Vec<[u8; 32]>>();
+    let mut worst_all = 0;
+    for name in names.iter().filter(|n| only.as_ref().is_none_or(|o| o.contains(n))) {
+        let core = String::from_utf8_lossy(f[format!("{name}_verdict").as_str()]).to_string();
+        let g: [u8; 32] = f[format!("{name}_genesis").as_str()].try_into().expect("32");
+        let d: [u8; 32] = f[format!("{name}_device").as_str()].try_into().expect("32");
+        let present = d32s(f[format!("{name}_present").as_str()]);
+        let named = d32s(f[format!("{name}_named").as_str()]);
+        let started = std::time::Instant::now();
+        let (mut proofs, mut worst) = (0, 0);
+        let mut facts: Vec<Option<op::Resolved>> = vec![];
+        for i in 0..named.len() {
+            let Some(o) = f.get(format!("{name}_held{i}").as_str()) else {
+                facts.push(None);
+                continue;
+            };
+            let m = read_bytes(0x0061, o);
+            let (r, _plan, out) = aggregation::sofi::object::<StableProver>(&m).unwrap_or_else(|e| panic!("{name} object {i}: {e}"));
+            for (claims, proof) in &out.proofs {
+                assert!(proof.verify_sofi(claims), "{name} object {i} verifies");
+            }
+            for (s, _) in &out.stats {
+                assert!(s.total_committed < GATE, "{name} object {i}: {} committed words", s.total_committed);
+                worst = worst.max(s.total_committed);
+            }
+            let run = out.run().0.economic.expect("a run's statement");
+            assert_eq!((run.device[0], run.device[16]), (1, 1), "{name} object {i}: the run is the whole read");
+            assert_eq!(run.genesis, r.fact(), "{name} object {i}: the run states F_obj");
+            proofs += out.proofs.len();
+            facts.push(Some(r));
+        }
+        let refs: Vec<Option<&op::Resolved>> = facts.iter().map(Option::as_ref).collect();
+        let ours = op::pre_balance_rule(&g, &d, &present, &named, &refs);
+        let agrees = match &ours {
+            Ok(Ok(_)) => core == "Ok(())",
+            Ok(Err(v)) => core.starts_with(&format!("Err(Invalid({v}")),
+            Err(_) => core.starts_with("Err(Incomplete("),
+        };
+        assert!(agrees, "{name}: the reader over the proven facts gives Core's verdict ({core})");
+        worst_all = worst_all.max(worst);
+        eprintln!(
+            "SO {name:16} proofs={proofs} worst={worst} margin={} ms={} reader={:?} Core={}",
+            GATE - worst,
+            started.elapsed().as_millis(),
+            ours.as_ref().map(|r| r.as_ref().map(|h| h.len())),
+            &core[..core.len().min(60)]
+        );
+    }
+    eprintln!("SO pre-balance worst={worst_all} margin={}", GATE - worst_all);
+}

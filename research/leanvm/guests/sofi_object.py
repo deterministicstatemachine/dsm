@@ -9,7 +9,8 @@
 # functions after it.
 #
 # The read's bytes M, one hinted copy of cells (src, byte 0 at cell 0's first byte, cell 0 zero):
-#   bytes 16, 17   the class whose namespace addresses the object: 00 07 (market), 00 09 (release), 00 0a (fee)
+#   bytes 16, 17   the class whose namespace addresses the object: 00 07 (market), 00 09 (release), 00 0a (fee),
+#                  00 61 (a trader pre-balance, validation.rs Evidence::pre_balance)
 #   bytes 18 .. 22 L, the object's length (u32 big-endian), at most 2^20 (1 MiB)
 #   bytes 22 ..    the object's L bytes
 # The object is hashed once, in one stream (its inner digest under the namespace), across as many segments as its
@@ -19,10 +20,12 @@
 # full-close family 0x0001, the beta version). The prover says whether the bytes decode; when it says they do not, it names
 # a reason that is true of them: the length is not the class's, a byte of the head differs from the class's (the byte
 # inside the object), or (with the class's length) the tokens are not strictly ordered or the fee is not below the
-# denominator.
+# denominator. A trader pre-balance is exactly 108 bytes (00 61 00 01, genesis, device, policy commit, a u64 amount,
+# big-endian, not zero: TraderPreBalance::decode); its reasons are the length, a byte of the head, the amount zero.
 #
 # The fact (F_obj): the class, the address the bytes take, whether they decode, and what they decode to (a market's
-# token a and token b, a fee's g^bps). It names the address and never the slot: that the address is the one a vault's
+# token a and token b, a fee's g^bps, a pre-balance's genesis, device, commit and amount, the amount's 8 bytes the
+# low lane of one cell). It names the address and never the slot: that the address is the one a vault's
 # slot names, and Core's order over a vault's three slots (market, fee, release: the first that does not decode is the
 # vault's Invalid; slots that do not name three objects of these classes are escrow terms), are the fact's reader's.
 # Bytes that do not take the slot's address are Core's NonVerifyingObject (Incomplete, never Invalid): they prove to a
@@ -30,7 +33,7 @@
 # ======================================================================== sofi object: constants
 # The state between two steps, SO_STW cells: the position (g^p), what the next step reads (g^at), the object's end
 # (g^end), the inner stream (where it takes bytes from, g^x or 1, and its state), the class (g^k: 0 market, 1 release,
-# 2 fee, the namespace streams' order in the exercise's constants block), whether the object decodes, its address
+# 2 fee, 3 trader pre-balance, the namespace streams' order in the exercise's constants block), whether the object decodes, its address
 # (two cells, at its end), what it decodes to (eight cells).
 SO_P = 0
 SO_AT = 1
@@ -50,12 +53,13 @@ SO_NARMS = 3
 SO_M_OFF = 16
 SO_MAXL = 1048576
 # The constants block: a plain BLAKE3's stream, each namespace's inner stream, each namespace's address stream after
-# the storage-object tag and the namespace's bytes (the exercise's, 0x0007, 0x0009, 0x000a in that order), zero cells.
+# the storage-object tag and the namespace's bytes (the exercise's, 0x0007, 0x0009, 0x000a, 0x0061 in that order),
+# zero cells.
 XO_E0 = 0
 XO_CI0 = 48
-XO_CA0 = 192
-XO_Z = 336
-SO_KB = 344
+XO_CA0 = 240
+XO_Z = 432
+SO_KB = 440
 SO_DW = 2 + SO_STW + SS_SW
 SO_STATE0 = SO_STATE0_PLACEHOLDER
 SO_STATE1 = SO_STATE1_PLACEHOLDER
@@ -74,9 +78,11 @@ def so_consts():
         kb[GEN ** (XO_CI0 + i)] = EX_CI0[i]
         kb[GEN ** (XO_CI0 + 48 + i)] = EX_CI1[i]
         kb[GEN ** (XO_CI0 + 96 + i)] = EX_CI2[i]
+        kb[GEN ** (XO_CI0 + 144 + i)] = EX_CI3[i]
         kb[GEN ** (XO_CA0 + i)] = EX_CA0[i]
         kb[GEN ** (XO_CA0 + 48 + i)] = EX_CA1[i]
         kb[GEN ** (XO_CA0 + 96 + i)] = EX_CA2[i]
+        kb[GEN ** (XO_CA0 + 144 + i)] = EX_CA3[i]
     for i in unroll(0, 8):
         kb[GEN ** (XO_Z + i)] = 0
     return kb
@@ -217,9 +223,8 @@ def so_decode(src, t, cl, ok, gl, obj):
                 assert s == 1
                 ss_le(GEN ** 8, gl)
                 so_ne(d, 0)
-    else:
+    elif cl == GEN ** 2:
         # Fee: 00 0a 00 01, a u32 below FEE_DENOMINATOR (10,000).
-        assert cl == GEN ** 2
         so_zero(t, 1)
         s, d = so_head(w, 0, 10, 0, 1, 0, 0, 0, 0, 4, ok)
         fe = so_u32(w, 4)
@@ -241,6 +246,37 @@ def so_decode(src, t, cl, ok, gl, obj):
                 assert s == 0
                 assert gl == GEN ** 8
                 ss_le(GEN ** 10000, fe)
+    else:
+        # Trader pre-balance: 00 61 00 01, genesis, device, policy commit (32 bytes each), a u64 amount (big-endian)
+        # not zero, nothing after it.
+        assert cl == GEN ** 3
+        s, d = so_head(w, 0, 97, 0, 1, 0, 0, 0, 0, 4, ok)
+        if ok == 1:
+            assert gl == GEN ** 108
+            assert s == 0
+            gd = as_take(src, obj * GEN ** 4, GEN ** 6)
+            am = as_take(src, obj * GEN ** 100, GEN)
+            amc = ss_head_of(am[1], 8)
+            assert amc != 0
+            for i in unroll(0, 6):
+                t[GEN ** (SO_C + i)] = gd[GEN ** i]
+            t[GEN ** (SO_C + 6)] = amc
+            so_zero(t, 7)
+        else:
+            so_zero(t, 0)
+            if r == 1:
+                assert s == 0
+                so_ne(gl, GEN ** 108)
+            elif r == GEN:
+                assert s == 1
+                ss_le(GEN ** 4, gl)
+                so_ne(d, 0)
+            else:
+                assert s == 0
+                assert gl == GEN ** 108
+                az = as_take(src, obj * GEN ** 100, GEN)
+                azc = ss_head_of(az[1], 8)
+                assert azc == 0
     return 1
 
 
@@ -251,14 +287,16 @@ def so_head_arm(src, kb, s, t):
     assert s[GEN ** SO_AT] == GEN ** OT_HEAD
     w = as_at(src, p)
     cl = hint_witness("so_cl")
-    assert log(cl) < 3
+    assert log(cl) < 4
     assert w[0] == 1
     if cl == 1:
         assert w[1] == GEN ** 7
     elif cl == GEN:
         assert w[1] == GEN ** 9
-    else:
+    elif cl == GEN ** 2:
         assert w[1] == GEN ** 10
+    else:
+        assert w[1] == GEN ** 97
     gl = so_u32(w, 2)
     ss_le(gl, GEN ** SO_MAXL)
     obj = p * GEN ** 6
