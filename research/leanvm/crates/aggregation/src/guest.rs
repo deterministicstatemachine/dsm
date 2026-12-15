@@ -65,6 +65,7 @@ fn sofi_parts() -> Vec<(String, String)> {
         vault_step::sofi_object_program::parts(),
         vault_step::sofi_terms_program::parts(),
         vault_step::sofi_tpol_program::parts(),
+        vault_step::sofi_bal_program::parts(),
     ]
 }
 
@@ -78,6 +79,7 @@ pub(super) fn sofi_placeholders() -> std::collections::BTreeMap<String, String> 
     map.extend(vault_step::sofi_object_program::placeholders());
     map.extend(vault_step::sofi_terms_program::placeholders());
     map.extend(vault_step::sofi_tpol_program::placeholders());
+    map.extend(vault_step::sofi_bal_program::placeholders());
     map
 }
 
@@ -136,9 +138,14 @@ const SOFI_SLOT: &str = r#"    # ---- the SoFi slot ----
     assert sp_tp * (sp_fold + sp_ex) == 0
     assert sp_tp * (sp_su + sp_du) == 0
     assert sp_tp * (sp_ob + sp_te) == 0
-    # 16 + sp_fold + 4 sp_ex + 5 sp_su + 8 sp_du + 9 sp_ob + 10 sp_te + 11 sp_tp: 16, 17, 20, 21, 24, 25, 26 or 27 (the
-    # field's sums of 10000 with 00001, 00100, 00101, 01000, 01001, 01010 or 01011).
-    sp_m = 16 + sp_fold + 4 * sp_ex + 5 * sp_su + 8 * sp_du + 9 * sp_ob + 10 * sp_te + 11 * sp_tp
+    sp_bl = hint_witness("sp_bl")
+    assert sp_bl * sp_bl == sp_bl
+    assert sp_bl * (sp_fold + sp_ex) == 0
+    assert sp_bl * (sp_su + sp_du) == 0
+    assert sp_bl * (sp_ob + sp_te + sp_tp) == 0
+    # 16 + sp_fold + 4 sp_ex + 5 sp_su + 8 sp_du + 9 sp_ob + 10 sp_te + 11 sp_tp + 13 sp_bl: 16, 17, 20, 21, 24, 25, 26,
+    # 27 or 29 (the field's sums of 10000 with 00001, 00100, 00101, 01000, 01001, 01010, 01011 or 01101).
+    sp_m = 16 + sp_fold + 4 * sp_ex + 5 * sp_su + 8 * sp_du + 9 * sp_ob + 10 * sp_te + 11 * sp_tp + 13 * sp_bl
     sp_j = hint_witness("sp_join")
     own_econ[GEN ** 0] = sp_m
     own_econ[GEN ** 1] = 0
@@ -164,7 +171,15 @@ const SOFI_SLOT: &str = r#"    # ---- the SoFi slot ----
         own_econ[GEN ** 7] = sp_cb[GEN ** 7]
     else:
         sp_o = StackBuf(6)
-        if sp_tp == 1:
+        if sp_bl == 1:
+            bl_f, bl_l, bl_i0, bl_i1, bl_o0, bl_o1 = bl_segment()
+            sp_o[0] = bl_f
+            sp_o[1] = bl_l
+            sp_o[2] = bl_i0
+            sp_o[3] = bl_i1
+            sp_o[4] = bl_o0
+            sp_o[5] = bl_o1
+        elif sp_tp == 1:
             tp_f, tp_l, tp_i0, tp_i1, tp_o0, tp_o1 = tp_segment()
             sp_o[0] = tp_f
             sp_o[1] = tp_l

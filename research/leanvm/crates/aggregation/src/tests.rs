@@ -289,12 +289,17 @@ fn the_economic_program_is_pinned() {
 /// `dlv_fold_entries` with the leaves `vault_leaves_from_core` gives and `fold_core`, each core's (vault id, pre-root,
 /// root after, relationship checks, fold) an item of a value stream whose digest the fact states. 319,893
 /// instructions at 2^19. Was dab042197a0f13825ae050ead0dc2537953b49f82692371f58cb43d8e8c43c8a.
+///
+/// Re-pinned for the trader balances (SoFi piece 7, mark 29, `sp_bl`, `guests/sofi_bal.py`): Core's `trader_posts`
+/// over the items the exercise now streams in EX_RL (its digest F_ex's 43rd cell, in SF_P and SF_AT after `ex_vn`),
+/// with the market policy, escrow terms and pre-balance facts, F_bal stated. 322,283 instructions at 2^19. Was
+/// 0deb4f02ed68c96ea24289ccb88d8a7a4be48a96561b49bcd68ac54f74528b59.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "0deb4f02ed68c96ea24289ccb88d8a7a4be48a96561b49bcd68ac54f74528b59";
+const THIRD_PROGRAM_IV: &str = "dd7b65524183e3aad7f459bc1e01c5577c40e7dd4752132ae80e17a9bc073b4d";
 
 const SECOND_PROGRAM_IV: &str = "4b78e77f03b8a77b07a11acc6696c357222e273dbc731cb3ea12911d6818e3c7";
 

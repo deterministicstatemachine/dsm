@@ -12,6 +12,7 @@
 use crate::{AggregateError, AggregateProof, EconomicClaims, EconomicKind, EconomicStatement};
 use isa::{Prover, Stats};
 use primitives::field::F128;
+use vault_step::sofi_bal_program as bl;
 use vault_step::sofi_claim_program as cp;
 use vault_step::sofi_duel_program as dp;
 use vault_step::sofi_exercise_program as xp;
@@ -108,6 +109,13 @@ pub struct TokenPolicySegment<'a> {
     pub child: Option<usize>,
 }
 
+/// The trader balances (mark 29): one segment, with no child, stating F_bal.
+pub struct BalancesSegment<'a> {
+    pub input: &'a bl::Input,
+    /// F_bal (`bl::Resolved::fact`).
+    pub fact: D32,
+}
+
 /// One piece of SoFi work a node of the third program does.
 pub enum SofiWork<'a> {
     Claim(&'a ClaimSegment<'a>),
@@ -118,6 +126,7 @@ pub enum SofiWork<'a> {
     Object(&'a ObjectSegment<'a>),
     Terms(&'a TermsSegment<'a>),
     TokenPolicy(&'a TokenPolicySegment<'a>),
+    Balances(&'a BalancesSegment<'a>),
     /// The range two children state, of the piece `kind` (one of the three SoFi segment kinds): the first (`left`) not
     /// ended, ending where the second (`right`), not at the start, starts. It reads nothing.
     Join { kind: EconomicKind, left: usize, right: usize },
@@ -134,6 +143,7 @@ impl SofiWork<'_> {
             Self::Object(_) => EconomicKind::SofiObjectSegment,
             Self::Terms(_) => EconomicKind::SofiTermsSegment,
             Self::TokenPolicy(_) => EconomicKind::SofiTokenPolicySegment,
+            Self::Balances(_) => EconomicKind::SofiBalancesSegment,
             Self::Join { kind, .. } => *kind,
         }
     }
@@ -158,6 +168,7 @@ pub(crate) fn hints(
             | EconomicKind::SofiObjectSegment
             | EconomicKind::SofiTermsSegment
             | EconomicKind::SofiTokenPolicySegment
+            | EconomicKind::SofiBalancesSegment
     ) {
         return Err(AggregateError::InvalidInput("a SoFi join names a SoFi piece"));
     }
@@ -168,6 +179,7 @@ pub(crate) fn hints(
     push("sp_ob", vec![bit(kind == EconomicKind::SofiObjectSegment)]);
     push("sp_te", vec![bit(kind == EconomicKind::SofiTermsSegment)]);
     push("sp_tp", vec![bit(kind == EconomicKind::SofiTokenPolicySegment)]);
+    push("sp_bl", vec![bit(kind == EconomicKind::SofiBalancesSegment)]);
     let side = |i: usize| {
         child_economic
             .get(i)
@@ -255,6 +267,15 @@ pub(crate) fn hints(
             seg.plan.hints(seg.policy, seg.index, &mut w);
             let (from, to) = seg.plan.digests(seg.index, &seg.fact);
             (seg.index, seg.plan.segments.len(), seg.child, from, to)
+        }
+        SofiWork::Balances(seg) => {
+            let (bw, _) = bl::walk(seg.input, bl::Forge::None).map_err(AggregateError::InvalidInput)?;
+            for (name, entries) in bw.into_entries() {
+                for entry in entries {
+                    push(&name, entry);
+                }
+            }
+            (0, 1, None, bl::start(), seg.fact)
         }
         SofiWork::Join { .. } => unreachable!(),
     };
@@ -533,4 +554,15 @@ pub fn token_policy<P: Prover>(policy: &[u8]) -> Result<(tq::Resolved, tq::Plan,
         run = Some(node::<P>(&mut out, Part::Extends(index), kids, SofiWork::TokenPolicy(&seg))?);
     }
     Ok((resolved, plan, out))
+}
+
+/// The trader balances' one proof, `P`'s, to F_bal. An input with no proof (`bl::rule`: a verdict that is piece 3's
+/// or piece 4's, a fact missing) is refused here; the program refuses it too.
+pub fn balances<P: Prover>(input: &bl::Input) -> Result<(bl::Resolved, Proofs), AggregateError> {
+    let resolved = bl::Resolved::new(input).map_err(AggregateError::InvalidInput)?;
+    let fact = resolved.fact();
+    let mut out = Proofs { parts: vec![], proofs: vec![], fact, stats: vec![] };
+    let seg = BalancesSegment { input, fact };
+    node::<P>(&mut out, Part::Extends(0), vec![], SofiWork::Balances(&seg))?;
+    Ok((resolved, out))
 }
