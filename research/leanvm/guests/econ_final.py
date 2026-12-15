@@ -38,6 +38,16 @@ FX_KSRC0 = FX_KSRC0_PLACEHOLDER
 FX_KSRC1 = FX_KSRC1_PLACEHOLDER
 FX_KSUCC0 = FX_KSUCC0_PLACEHOLDER
 FX_KSUCC1 = FX_KSUCC1_PLACEHOLDER
+# Research build: a token creation's statement's tag (32 bytes and its zero byte), its successor fact's and its
+# anchored policy fact's kind keys.
+EF_TAG_CREATE = EF_TAG_CREATE_PLACEHOLDER
+FX_KCREATE0 = FX_KCREATE0_PLACEHOLDER
+FX_KCREATE1 = FX_KCREATE1_PLACEHOLDER
+EF_TAG_SOFI = EF_TAG_SOFI_PLACEHOLDER
+FX_KSOFI0 = FX_KSOFI0_PLACEHOLDER
+FX_KSOFI1 = FX_KSOFI1_PLACEHOLDER
+FX_KPOLICY0 = FX_KPOLICY0_PLACEHOLDER
+FX_KPOLICY1 = FX_KPOLICY1_PLACEHOLDER
 # Facts (crates/vault_step/src/facts.rs): the empty list's digest, two cells; a 64-byte message hashed alone
 # (CHUNK_START | CHUNK_END | ROOT); a facts node's facts children, and the most facts a child's list replays.
 FX_L0_0 = FX_L0_0_PLACEHOLDER
@@ -377,6 +387,14 @@ def ef_carry(step, sd0, sd1, carry):
     credit = hint_witness("ef_credit")
     assert credit * credit == credit
     assert credit * kind == 0
+    # Research build: a token creation (es_create), neither a faucet claim nor a credit.
+    cre = hint_witness("ef_create")
+    assert cre * cre == cre
+    assert cre * (kind + credit) == 0
+    # Research build: a SoFi setup or vault creation (es_sofi), none of the others.
+    sofi = hint_witness("ef_sofi")
+    assert sofi * sofi == sofi
+    assert sofi * (kind + credit + cre) == 0
     # The claim's key, as cells; the authority's root key, delegated key and the two signing digests, hinted (au)
     # and bound by the authority fact.
     hint_witness(au[0:12], "ef_authority")
@@ -573,72 +591,196 @@ def ef_carry(step, sd0, sd1, carry):
                 oh[1] = a0
                 oh[GEN] = a1
         else:
-            for k in unroll(0, 32):
-                om[GEN ** k] = EF_TAG_DEBIT[k]
-            fo_put32(om, 32, step[GEN ** 4], step[GEN ** 5])
-            fo_put32(om, 64, step[GEN ** 6], step[GEN ** 7])
-            ef_copy(om, 96, cm, 71, 8)
-            fo_put32(om, 104, step[GEN ** 8], step[GEN ** 9])
-            fo_put32(om, 136, step[GEN ** 10], step[GEN ** 11])
-            fo_put32(om, 168, step[GEN ** 22], step[GEN ** 23])
-            fo_put32(om, 200, step[GEN ** 16], step[GEN ** 17])
-            fo_put32(om, 232, ov[GEN ** 10], ov[GEN ** 11])
-            fo_put32(om, 264, ov[1], ov[GEN])
-            fo_put32(om, 296, ov[GEN ** 2], ov[GEN ** 3])
-            fo_put32(om, 328, ov[GEN ** 4], ov[GEN ** 5])
-            fo_put32(om, 360, step[GEN ** 24], step[GEN ** 25])
-            fo_put32(om, 392, ov[GEN ** 6], ov[GEN ** 7])
-            fo_put32(om, 424, step[GEN ** 18], step[GEN ** 19])
-            fo_put32(om, 456, ov[GEN ** 12], ov[GEN ** 13])
-            fo_put32(om, 488, ov[GEN ** 14], ov[GEN ** 15])
-            amt = hint_witness("ef_amount")
-            fo_put_bytes(om, 520, amt, 8)
-            # The statement's last byte: the debit's kind (es_debit): 0 a transfer, 1 one declaring OnlineChecked,
-            # 2 a burn.
-            okd = hint_witness("ef_opkind")
-            assert okd * (okd + 1) * (okd + 2) == 0
-            om[GEN ** 528] = okd
-            st0, st1 = fo_hash(om, 529)
-            assert st0 == step[GEN ** 32]
-            assert st1 == step[GEN ** 33]
-            # F_succ (facts::successor, v2): the evidence at the successor address carries C and the step's
-            # operation digest, and that operation is the debit the statement holds: to its device and genesis, of
-            # its token, of its amount, of its kind.
-            fub[1] = FX_KSUCC0
-            fub[GEN] = FX_KSUCC1
-            fub[GEN ** 2] = ov[GEN ** 4]
-            fub[GEN ** 3] = ov[GEN ** 5]
-            fub[GEN ** 4] = ov[1]
-            fub[GEN ** 5] = ov[GEN]
-            fub[GEN ** 6] = step[GEN ** 16]
-            fub[GEN ** 7] = step[GEN ** 17]
-            for k in unroll(0, 4):
-                fub[GEN ** (8 + k)] = ky[k]
-            fub[GEN ** 12] = ov[GEN ** 2]
-            fub[GEN ** 13] = ov[GEN ** 3]
-            fub[GEN ** 14] = ov[GEN ** 12]
-            fub[GEN ** 15] = ov[GEN ** 13]
-            fub[GEN ** 16] = ov[GEN ** 14]
-            fub[GEN ** 17] = ov[GEN ** 15]
-            fub[GEN ** 18] = ov[GEN ** 10]
-            fub[GEN ** 19] = ov[GEN ** 11]
-            fub[GEN ** 20] = amt
-            fub[GEN ** 21] = okd
-            for k in unroll(22, 24):
-                fub[GEN ** k] = 0
-            f5 = ef_chunk(fub, 0, GEN ** 6, 32, 10)
-            # A transfer's own fact: F_succ (its leaf verified the device's signature).
-            if inh == 1:
-                assert fa[0] == step[GEN ** 20]
-                assert fa[1] == step[GEN ** 21]
-                b0, b1 = fx_append(FX_L0_0, FX_L0_1, f5[0], f5[1])
-                oh[1] = b0
-                oh[GEN] = b1
+            if cre == 1:
+                # A creation's statement (econ_create_program::create_statement): the common fields, the token and
+                # the supply (opened from the hints, bound by the hash).
+                for k in unroll(0, 33):
+                    fm[GEN ** k] = EF_TAG_CREATE[k]
+                fo_put32(fm, 33, step[GEN ** 4], step[GEN ** 5])
+                fo_put32(fm, 65, step[GEN ** 6], step[GEN ** 7])
+                ef_copy(fm, 97, cm, 71, 8)
+                fo_put32(fm, 105, step[GEN ** 8], step[GEN ** 9])
+                fo_put32(fm, 137, step[GEN ** 10], step[GEN ** 11])
+                fo_put32(fm, 169, step[GEN ** 22], step[GEN ** 23])
+                fo_put32(fm, 201, step[GEN ** 16], step[GEN ** 17])
+                fo_put32(fm, 233, ov[GEN ** 10], ov[GEN ** 11])
+                fo_put32(fm, 265, ov[1], ov[GEN])
+                fo_put32(fm, 297, ov[GEN ** 2], ov[GEN ** 3])
+                fo_put32(fm, 329, ov[GEN ** 4], ov[GEN ** 5])
+                fo_put32(fm, 361, step[GEN ** 24], step[GEN ** 25])
+                fo_put32(fm, 393, ov[GEN ** 6], ov[GEN ** 7])
+                fo_put32(fm, 425, step[GEN ** 18], step[GEN ** 19])
+                sup = hint_witness("ef_amount")
+                fo_put_bytes(fm, 457, sup, 8)
+                cr0, cr1 = fo_hash(fm, 465)
+                assert cr0 == step[GEN ** 32]
+                assert cr1 == step[GEN ** 33]
+                # F_succ of a creation (facts::create_successor): the evidence at the successor address carries C and
+                # the step's operation digest, a creation of this token with this supply paying the protocol's fee.
+                fub[1] = FX_KCREATE0
+                fub[GEN] = FX_KCREATE1
+                fub[GEN ** 2] = ov[GEN ** 4]
+                fub[GEN ** 3] = ov[GEN ** 5]
+                fub[GEN ** 4] = ov[1]
+                fub[GEN ** 5] = ov[GEN]
+                fub[GEN ** 6] = step[GEN ** 16]
+                fub[GEN ** 7] = step[GEN ** 17]
+                for k in unroll(0, 4):
+                    fub[GEN ** (8 + k)] = ky[k]
+                fub[GEN ** 12] = ov[GEN ** 2]
+                fub[GEN ** 13] = ov[GEN ** 3]
+                fub[GEN ** 14] = ov[GEN ** 10]
+                fub[GEN ** 15] = ov[GEN ** 11]
+                fub[GEN ** 16] = sup
+                for k in unroll(17, 20):
+                    fub[GEN ** k] = 0
+                fcr = ef_chunk(fub, 0, GEN ** 5, 32, 10)
+                # F_policy (facts::anchored_policy): the policy anchored at the token re-hashes to it, releases all its
+                # supply at creation, names this register (the step's genesis and device) as its creator, admits its
+                # device, and its genesis supply is this supply.
+                frb[1] = FX_KPOLICY0
+                frb[GEN] = FX_KPOLICY1
+                frb[GEN ** 2] = ov[GEN ** 10]
+                frb[GEN ** 3] = ov[GEN ** 11]
+                for i in unroll(4, 8):
+                    frb[GEN ** i] = step[GEN ** i]
+                frb[GEN ** 8] = sup
+                for k in unroll(9, 12):
+                    frb[GEN ** k] = 0
+                fpo = ef_chunk(frb, 0, GEN ** 3, 32, 10)
+                if inh == 1:
+                    assert fa[0] == step[GEN ** 20]
+                    assert fa[1] == step[GEN ** 21]
+                    b0, b1 = fx_append(FX_L0_0, FX_L0_1, fcr[0], fcr[1])
+                    b0, b1 = fx_append(b0, b1, fpo[0], fpo[1])
+                    oh[1] = b0
+                    oh[GEN] = b1
+                else:
+                    a0, a1 = fx_append(FX_L0_0, FX_L0_1, fa[0], fa[1])
+                    a0, a1 = fx_append(a0, a1, fcr[0], fcr[1])
+                    a0, a1 = fx_append(a0, a1, fpo[0], fpo[1])
+                    oh[1] = a0
+                    oh[GEN] = a1
             else:
-                a0, a1 = fx_append(FX_L0_0, FX_L0_1, fa[0], fa[1])
-                a0, a1 = fx_append(a0, a1, f5[0], f5[1])
-                oh[1] = a0
-                oh[GEN] = a1
+                if sofi == 1:
+                    # A SoFi step's statement (econ_sofi_program::sofi_statement): the common fields and the values
+                    # digest X (econ.rs, sofi_step_values; ov cells 10-11, bound by the hash).
+                    for k in unroll(0, 31):
+                        fm[GEN ** k] = EF_TAG_SOFI[k]
+                    fo_put32(fm, 31, step[GEN ** 4], step[GEN ** 5])
+                    fo_put32(fm, 63, step[GEN ** 6], step[GEN ** 7])
+                    ef_copy(fm, 95, cm, 71, 8)
+                    fo_put32(fm, 103, step[GEN ** 8], step[GEN ** 9])
+                    fo_put32(fm, 135, step[GEN ** 10], step[GEN ** 11])
+                    fo_put32(fm, 167, step[GEN ** 22], step[GEN ** 23])
+                    fo_put32(fm, 199, step[GEN ** 16], step[GEN ** 17])
+                    fo_put32(fm, 231, ov[GEN ** 10], ov[GEN ** 11])
+                    fo_put32(fm, 263, ov[1], ov[GEN])
+                    fo_put32(fm, 295, ov[GEN ** 2], ov[GEN ** 3])
+                    fo_put32(fm, 327, ov[GEN ** 4], ov[GEN ** 5])
+                    fo_put32(fm, 359, step[GEN ** 24], step[GEN ** 25])
+                    fo_put32(fm, 391, ov[GEN ** 6], ov[GEN ** 7])
+                    fo_put32(fm, 423, step[GEN ** 18], step[GEN ** 19])
+                    so0, so1 = fo_hash(fm, 455)
+                    assert so0 == step[GEN ** 32]
+                    assert so1 == step[GEN ** 33]
+                    # F_ss (facts::sofi_successor): the evidence at the successor address carries C and the step's
+                    # operation digest, and that operation's head states the X the statement names (the read computes
+                    # it from the head's bytes, the step from the values it checks), its funding policies and an
+                    # escrow's terms as the operation needs them.
+                    fub[1] = FX_KSOFI0
+                    fub[GEN] = FX_KSOFI1
+                    fub[GEN ** 2] = ov[GEN ** 4]
+                    fub[GEN ** 3] = ov[GEN ** 5]
+                    fub[GEN ** 4] = ov[1]
+                    fub[GEN ** 5] = ov[GEN]
+                    fub[GEN ** 6] = step[GEN ** 16]
+                    fub[GEN ** 7] = step[GEN ** 17]
+                    for k in unroll(0, 4):
+                        fub[GEN ** (8 + k)] = ky[k]
+                    fub[GEN ** 12] = ov[GEN ** 2]
+                    fub[GEN ** 13] = ov[GEN ** 3]
+                    fub[GEN ** 14] = ov[GEN ** 10]
+                    fub[GEN ** 15] = ov[GEN ** 11]
+                    fsf = ef_chunk(fub, 0, GEN ** 4, 64, 10)
+                    if inh == 1:
+                        assert fa[0] == step[GEN ** 20]
+                        assert fa[1] == step[GEN ** 21]
+                        b0, b1 = fx_append(FX_L0_0, FX_L0_1, fsf[0], fsf[1])
+                        oh[1] = b0
+                        oh[GEN] = b1
+                    else:
+                        a0, a1 = fx_append(FX_L0_0, FX_L0_1, fa[0], fa[1])
+                        a0, a1 = fx_append(a0, a1, fsf[0], fsf[1])
+                        oh[1] = a0
+                        oh[GEN] = a1
+                else:
+                    for k in unroll(0, 32):
+                        om[GEN ** k] = EF_TAG_DEBIT[k]
+                    fo_put32(om, 32, step[GEN ** 4], step[GEN ** 5])
+                    fo_put32(om, 64, step[GEN ** 6], step[GEN ** 7])
+                    ef_copy(om, 96, cm, 71, 8)
+                    fo_put32(om, 104, step[GEN ** 8], step[GEN ** 9])
+                    fo_put32(om, 136, step[GEN ** 10], step[GEN ** 11])
+                    fo_put32(om, 168, step[GEN ** 22], step[GEN ** 23])
+                    fo_put32(om, 200, step[GEN ** 16], step[GEN ** 17])
+                    fo_put32(om, 232, ov[GEN ** 10], ov[GEN ** 11])
+                    fo_put32(om, 264, ov[1], ov[GEN])
+                    fo_put32(om, 296, ov[GEN ** 2], ov[GEN ** 3])
+                    fo_put32(om, 328, ov[GEN ** 4], ov[GEN ** 5])
+                    fo_put32(om, 360, step[GEN ** 24], step[GEN ** 25])
+                    fo_put32(om, 392, ov[GEN ** 6], ov[GEN ** 7])
+                    fo_put32(om, 424, step[GEN ** 18], step[GEN ** 19])
+                    fo_put32(om, 456, ov[GEN ** 12], ov[GEN ** 13])
+                    fo_put32(om, 488, ov[GEN ** 14], ov[GEN ** 15])
+                    amt = hint_witness("ef_amount")
+                    fo_put_bytes(om, 520, amt, 8)
+                    # The statement's last byte: the debit's kind (es_debit): 0 a transfer, 1 one declaring OnlineChecked,
+                    # 2 a burn.
+                    okd = hint_witness("ef_opkind")
+                    assert okd * (okd + 1) * (okd + 2) == 0
+                    om[GEN ** 528] = okd
+                    st0, st1 = fo_hash(om, 529)
+                    assert st0 == step[GEN ** 32]
+                    assert st1 == step[GEN ** 33]
+                    # F_succ (facts::successor, v2): the evidence at the successor address carries C and the step's
+                    # operation digest, and that operation is the debit the statement holds: to its device and genesis, of
+                    # its token, of its amount, of its kind.
+                    fub[1] = FX_KSUCC0
+                    fub[GEN] = FX_KSUCC1
+                    fub[GEN ** 2] = ov[GEN ** 4]
+                    fub[GEN ** 3] = ov[GEN ** 5]
+                    fub[GEN ** 4] = ov[1]
+                    fub[GEN ** 5] = ov[GEN]
+                    fub[GEN ** 6] = step[GEN ** 16]
+                    fub[GEN ** 7] = step[GEN ** 17]
+                    for k in unroll(0, 4):
+                        fub[GEN ** (8 + k)] = ky[k]
+                    fub[GEN ** 12] = ov[GEN ** 2]
+                    fub[GEN ** 13] = ov[GEN ** 3]
+                    fub[GEN ** 14] = ov[GEN ** 12]
+                    fub[GEN ** 15] = ov[GEN ** 13]
+                    fub[GEN ** 16] = ov[GEN ** 14]
+                    fub[GEN ** 17] = ov[GEN ** 15]
+                    fub[GEN ** 18] = ov[GEN ** 10]
+                    fub[GEN ** 19] = ov[GEN ** 11]
+                    fub[GEN ** 20] = amt
+                    fub[GEN ** 21] = okd
+                    for k in unroll(22, 24):
+                        fub[GEN ** k] = 0
+                    f5 = ef_chunk(fub, 0, GEN ** 6, 32, 10)
+                    # A transfer's own fact: F_succ (its leaf verified the device's signature).
+                    if inh == 1:
+                        assert fa[0] == step[GEN ** 20]
+                        assert fa[1] == step[GEN ** 21]
+                        b0, b1 = fx_append(FX_L0_0, FX_L0_1, f5[0], f5[1])
+                        oh[1] = b0
+                        oh[GEN] = b1
+                    else:
+                        a0, a1 = fx_append(FX_L0_0, FX_L0_1, fa[0], fa[1])
+                        a0, a1 = fx_append(a0, a1, f5[0], f5[1])
+                        oh[1] = a0
+                        oh[GEN] = a1
     ow0 = oh[1]
     ow1 = oh[GEN]
 

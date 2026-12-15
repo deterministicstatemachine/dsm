@@ -63,7 +63,7 @@ fn every_accepted_token_debit_and_burn_step_proves() {
         eprintln!("TOKEN-STEP {row} ({kind}): cycles={} prove_ms={}", stats.cycles, t.elapsed().as_millis());
         proven.push(row);
     }
-    assert_eq!(proven, ["a3", "a4", "a5", "a6", "b4", "c3", "d4"]);
+    assert_eq!(proven, ["a3", "a4", "a5", "a6", "b4", "c3", "d4", "g3"]);
 }
 
 /// Every refused debit and burn row: the reference refuses the step.

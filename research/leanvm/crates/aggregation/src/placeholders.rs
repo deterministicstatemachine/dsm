@@ -227,6 +227,12 @@ pub(super) fn placeholder_map(version: GuestVersion, kbc: usize) -> BTreeMap<Str
         for (k, v) in vault_step::econ_final_program::placeholders() {
             map.entry(k).or_insert(v);
         }
+        for (k, v) in vault_step::econ_create_program::placeholders() {
+            map.entry(k).or_insert(v);
+        }
+        for (k, v) in vault_step::econ_sofi_program::placeholders() {
+            map.entry(k).or_insert(v);
+        }
     }
     if version == GuestVersion::V3 {
         for (k, v) in super::guest::sofi_placeholders() {

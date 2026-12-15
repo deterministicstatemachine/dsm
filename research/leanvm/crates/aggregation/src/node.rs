@@ -88,6 +88,12 @@ pub enum EconomicStepKind<'a> {
     Debit(vault_step::econ::DebitStep<'a>),
     Faucet(vault_step::econ::FaucetStep<'a>),
     Credit(vault_step::econ_program::CreditInputs<'a>),
+    /// Research build: a token creation (`vault_step::econ::create_step_unsigned`), with its witness's bytes, which
+    /// the creation program hashes.
+    Create(vault_step::econ::CreateStep<'a>, &'a [u8]),
+    /// Research build: a SoFi setup, market vault creation or escrow vault creation
+    /// (`vault_step::econ::sofi_step_unsigned`), with its witness's bytes, which the SoFi program hashes.
+    Sofi(vault_step::econ::SofiStep<'a>, &'a [u8]),
 }
 
 impl EconomicStepKind<'_> {
@@ -96,6 +102,8 @@ impl EconomicStepKind<'_> {
             Self::Debit(s) => s.claim.storage_set_id,
             Self::Faucet(s) => s.claim.storage_set_id,
             Self::Credit(c) => c.storage_set_id,
+            Self::Create(s, _) => s.claim.storage_set_id,
+            Self::Sofi(s, _) => s.claim.storage_set_id,
         }
     }
     fn genesis(&self) -> [u8; 32] {
@@ -103,6 +111,8 @@ impl EconomicStepKind<'_> {
             Self::Debit(s) => s.claim.genesis,
             Self::Faucet(s) => s.claim.genesis,
             Self::Credit(c) => c.genesis,
+            Self::Create(s, _) => s.claim.genesis,
+            Self::Sofi(s, _) => s.claim.genesis,
         }
     }
     fn device(&self) -> [u8; 32] {
@@ -110,6 +120,8 @@ impl EconomicStepKind<'_> {
             Self::Debit(s) => s.claim.device,
             Self::Faucet(s) => s.claim.device,
             Self::Credit(c) => c.device,
+            Self::Create(s, _) => s.claim.device,
+            Self::Sofi(s, _) => s.claim.device,
         }
     }
     fn manifest(&self) -> &vault_step::econ::Manifest {
@@ -117,6 +129,8 @@ impl EconomicStepKind<'_> {
             Self::Debit(s) => &s.manifest,
             Self::Faucet(s) => &s.manifest,
             Self::Credit(c) => &c.manifest,
+            Self::Create(s, _) => &s.manifest,
+            Self::Sofi(s, _) => &s.manifest,
         }
     }
     fn root(&self) -> [u8; 32] {
@@ -124,6 +138,8 @@ impl EconomicStepKind<'_> {
             Self::Debit(s) => s.witness.root,
             Self::Faucet(s) => s.witness.root,
             Self::Credit(c) => c.witness.root,
+            Self::Create(s, _) => s.witness.root,
+            Self::Sofi(s, _) => s.witness.root,
         }
     }
     fn operation_digest(&self) -> [u8; 32] {
@@ -131,6 +147,8 @@ impl EconomicStepKind<'_> {
             Self::Debit(s) => s.successor.operation_digest,
             Self::Faucet(s) => s.successor.operation_digest,
             Self::Credit(c) => c.witness.operation_digest,
+            Self::Create(s, _) => s.successor.operation_digest,
+            Self::Sofi(s, _) => s.successor.operation_digest,
         }
     }
 }
@@ -826,7 +844,15 @@ fn aggregate_node<P: Prover>(
             return Err(AggregateError::InvalidInput("a segment the plan does not have"));
         }
         if plan.segments.len() == 1 {
-            whole_read_fits(seg.evidence, plan)?;
+            if plan.segments[0].from.policy_mode() {
+                // Research build: an anchored policy's lone segment, held to the budget the planner holds each of
+                // a policy's segments to (`planned_policy_cuts`).
+                if sp::hashed(seg.evidence, plan)[0] > sp::BUDGET.middle {
+                    return Err(AggregateError::InvalidInput("an anchored policy past a segment's budget is cut"));
+                }
+            } else {
+                whole_read_fits(seg.evidence, plan)?;
+            }
         }
         let signer = sp::Signer { key: &seg.key, signed: &seg.signed, credit: seg.credit };
         let mut w = sp::Streams::default();
@@ -1284,7 +1310,17 @@ fn aggregate_node<P: Prover>(
             ),
             EconomicStepKind::Faucet(f) => (vault_step::econ_program::faucet_hints(f).0, vault_step::econ_program::faucet_statement(f)),
             EconomicStepKind::Credit(c) => (vault_step::econ_program::credit_hints(c).0, vault_step::econ_program::credit_statement(c)),
+            EconomicStepKind::Create(s, witness) => (
+                vault_step::econ_create_program::create_hints(s, *position_prev, root_prev, witness).0,
+                vault_step::econ_create_program::create_statement(s, root_prev),
+            ),
+            EconomicStepKind::Sofi(s, witness) => (
+                vault_step::econ_sofi_program::sofi_hints(s, *position_prev, root_prev, witness).0,
+                vault_step::econ_sofi_program::sofi_statement(s, root_prev),
+            ),
         };
+        hints.push("ec_create", vec![F128::from(u128::from(matches!(step, EconomicStepKind::Create(..))))]);
+        hints.push("ec_sofi", vec![F128::from(u128::from(matches!(step, EconomicStepKind::Sofi(..))))]);
         for (name, entries) in streams {
             for entry in entries {
                 hints.push(&name, entry);

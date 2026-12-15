@@ -115,3 +115,33 @@ pub fn prove<P: Prover>(evidence: &[u8], key: [u8; PK_BYTES], signed: D32, of: O
     let facts = work(&kids, EconomicWork::Facts(&facts))?;
     Ok(Proofs { cuts, segments, facts, stats })
 }
+
+/// Research build: the anchored policy fact (`vault_step::facts::anchored_policy`) of the policy bytes `policy` that
+/// must re-hash to `commit`, proven as the run of its segments, each a node of its own (the first alone, any other over
+/// the run before it), cut where [`sp::planned_policy_cuts`] says: the last proof's statement is the run, from the
+/// policy's first byte to its end, ending in the fact. A facts node takes it whole (`SuccessorRun` with no evidence
+/// given). Nothing is checked here that the program does not check: a policy Core refuses makes a segment fail.
+pub fn prove_policy<P: Prover>(policy: &[u8], commit: D32) -> Result<(Vec<u64>, Proven, Vec<(Stats, u128)>), AggregateError> {
+    let cuts = sp::planned_policy_cuts(policy, &commit, &sp::BUDGET);
+    let plan = sp::Plan::policy(policy, &commit, &cuts);
+    let n = plan.segments.len();
+    let mut stats = Vec::with_capacity(n);
+    let mut run: Option<Proven> = None;
+    for index in 0..n {
+        let segment = EconomicSuccessorSegment {
+            evidence: policy,
+            plan: &plan,
+            index,
+            key: [0; PK_BYTES],
+            signed: [0; 32],
+            credit: false,
+            child: (index > 0).then_some(0),
+        };
+        let kids: Vec<Proven> = run.take().into_iter().collect();
+        let t = std::time::Instant::now();
+        let (claims, proof, s) = aggregate_economic_work::<P>(&kids, 1, EconomicWork::SuccessorSegment(&segment))?;
+        stats.push((s, t.elapsed().as_millis()));
+        run = Some((claims, proof));
+    }
+    Ok((cuts, run.expect("a policy has a segment"), stats))
+}

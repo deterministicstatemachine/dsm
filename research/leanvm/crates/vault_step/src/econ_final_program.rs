@@ -118,6 +118,11 @@ pub struct Owed {
     pub faucet: Option<FaucetOwed>,
     /// Research build: a peer credit's, in place of a debit's token, recipient and amount.
     pub credit: Option<CreditOwed>,
+    /// Research build: a token creation's (`policy_commit` the token created, `amount` its supply).
+    pub create: bool,
+    /// Research build: a SoFi setup's or vault creation's (`policy_commit` the digest of the operation's head,
+    /// which its statement and its successor fact name).
+    pub sofi: bool,
 }
 
 /// What a credit's statement and owed facts name beyond the common fields: the payer's terms (its debit's statement),
@@ -174,6 +179,8 @@ impl Owed {
                 generation: step.witness.source.generation,
             }),
             credit: None,
+            create: false,
+            sofi: false,
         }
     }
 
@@ -207,6 +214,8 @@ impl Owed {
                 amount: c.amount,
                 b_parent: c.embedded_parent,
             }),
+            create: false,
+            sofi: false,
         })
     }
 
@@ -230,6 +239,64 @@ impl Owed {
             transition_sign_digest: a.transition_sign_digest,
             faucet: None,
             credit: None,
+            create: false,
+            sofi: false,
+        }
+    }
+}
+
+impl Owed {
+    /// Research build: a token creation's: the token it creates and its supply, which its successor fact and its
+    /// anchored policy's fact name.
+    pub fn of_create(step: &crate::econ::CreateStep<'_>) -> Self {
+        let a = &step.authority;
+        Self {
+            c_dsm_plus: step.successor.c_dsm_plus,
+            sign_digest: step.sign_digest,
+            successor_addr: step.successor.addr,
+            authority_addr: step.manifest.authority_addr,
+            witness_addr: step.manifest.witness_addr,
+            policy_commit: step.witness.policy_commit,
+            to_device: [0; 32],
+            to_genesis: [0; 32],
+            amount: step.supply,
+            kind: 0,
+            root_key: a.root_key,
+            delegated_key: a.delegated_key,
+            delegation_sign_digest: a.delegation_sign_digest,
+            transition_sign_digest: a.transition_sign_digest,
+            faucet: None,
+            credit: None,
+            create: true,
+            sofi: false,
+        }
+    }
+}
+
+impl Owed {
+    /// Research build: a SoFi setup's, market vault creation's or escrow vault creation's: the values digest X
+    /// (`econ::sofi_step_values`), which its statement and its successor fact name.
+    pub fn of_sofi(step: &crate::econ::SofiStep<'_>) -> Self {
+        let a = &step.authority;
+        Self {
+            c_dsm_plus: step.successor.c_dsm_plus,
+            sign_digest: step.sign_digest,
+            successor_addr: step.successor.addr,
+            authority_addr: step.manifest.authority_addr,
+            witness_addr: step.manifest.witness_addr,
+            policy_commit: step.step_values,
+            to_device: [0; 32],
+            to_genesis: [0; 32],
+            amount: 0,
+            kind: 0,
+            root_key: a.root_key,
+            delegated_key: a.delegated_key,
+            delegation_sign_digest: a.delegation_sign_digest,
+            transition_sign_digest: a.transition_sign_digest,
+            faucet: None,
+            credit: None,
+            create: false,
+            sofi: true,
         }
     }
 }
@@ -272,6 +339,35 @@ pub fn owed_facts(step: &Slot, owed: &Owed, claim: &Claim) -> Vec<D32> {
     let mut facts = Vec::with_capacity(3);
     if !inherits(step, owed, claim) {
         facts.push(authority_fact(step, owed, claim));
+    }
+    if owed.sofi {
+        // Research build: a SoFi step's: its successor (the operation's head, whose values the step proved, and
+        // what only the evidence holds: the funding policies, an escrow's terms).
+        facts.push(fx::sofi_successor(
+            &owed.successor_addr,
+            &owed.c_dsm_plus,
+            &digest_at(step, 16),
+            key,
+            &owed.sign_digest,
+            &owed.policy_commit,
+        ));
+        return facts;
+    }
+    if owed.create {
+        // Research build: a creation's: its successor (the token and supply the operation carries, its fee the
+        // protocol's), then its anchored policy's (re-hashing to the token, releasing all at creation, naming this
+        // register as creator, admitting its device, funding exactly the supply).
+        facts.push(fx::create_successor(
+            &owed.successor_addr,
+            &owed.c_dsm_plus,
+            &digest_at(step, 16),
+            key,
+            &owed.sign_digest,
+            &owed.policy_commit,
+            owed.amount,
+        ));
+        facts.push(fx::anchored_policy(&owed.policy_commit, &digest_at(step, 4), &digest_at(step, 6), owed.amount));
+        return facts;
     }
     if let Some(c) = &owed.credit {
         // A credit's: its successor (with the evidence's own embedded parent), the payer's carry. Of the payee's own
@@ -1364,6 +1460,14 @@ pub fn placeholders() -> BTreeMap<String, String> {
     let [n0, n1] = cells(&crate::facts::network(crate::facts::NETWORK));
     let [cs0, cs1] = cells(&crate::reference::h(crate::facts::TAG_CREDIT_SUCCESSOR, &[]));
     let [so0, so1] = cells(&crate::reference::h(crate::credit_facts::TAG_SOURCE_FACT, &[]));
+    let [cr0, cr1] = cells(&crate::reference::h(crate::facts::TAG_CREATE_SUCCESSOR, &[]));
+    let [po0, po1] = cells(&crate::reference::h(crate::facts::TAG_POLICY_FACT, &[]));
+    let [sf0, sf1] = cells(&crate::reference::h(crate::facts::TAG_SOFI_SUCCESSOR, &[]));
+    p.insert("EF_TAG_SOFI_PLACEHOLDER".to_string(), list(tagged(crate::econ_sofi_program::TAG_SOFI_STATEMENT)));
+    p.insert(
+        "EF_TAG_CREATE_PLACEHOLDER".to_string(),
+        list(tagged(crate::econ_create_program::TAG_CREATE_STATEMENT)),
+    );
     p.insert("EF_TAG_CREDIT_PLACEHOLDER".to_string(), list(tagged(crate::econ_program::TAG_CREDIT_STATEMENT)));
     p.insert("EF_TAG_DEBIT_PLACEHOLDER".to_string(), list(tagged(crate::econ_program::TAG_DEBIT_STATEMENT)));
     p.insert("EF_TAG_FAUCET_PLACEHOLDER".to_string(), list(tagged(crate::econ_program::TAG_FAUCET_STATEMENT)));
@@ -1384,6 +1488,12 @@ pub fn placeholders() -> BTreeMap<String, String> {
         ("FX_KCSUCC1", cs1),
         ("FX_KSRC0", so0),
         ("FX_KSRC1", so1),
+        ("FX_KCREATE0", cr0),
+        ("FX_KCREATE1", cr1),
+        ("FX_KPOLICY0", po0),
+        ("FX_KPOLICY1", po1),
+        ("FX_KSOFI0", sf0),
+        ("FX_KSOFI1", sf1),
     ] {
         p.insert(format!("{k}_PLACEHOLDER"), crate::program::literal(v));
     }
@@ -1532,7 +1642,22 @@ pub fn witness(claim: &[u8], step: &Slot, step_digest: &D32, owed: &Owed, siblin
     s.push("ef_step", step.to_vec());
     s.push("ef_step_digest", cells(step_digest).to_vec());
     let common = [&owed.c_dsm_plus, &owed.sign_digest, &owed.successor_addr, &owed.authority_addr, &owed.witness_addr];
+    s.one("ef_create", F128::from(u128::from(owed.create)));
+    s.one("ef_sofi", F128::from(u128::from(owed.sofi)));
     match (&owed.faucet, &owed.credit) {
+        (None, None) if owed.sofi => {
+            let rest = [&owed.policy_commit, &[0u8; 32], &[0u8; 32]];
+            s.push("ef_owed", common.into_iter().chain(rest).flat_map(cells).collect());
+            s.one("ef_kind", F128::from(0u128));
+            s.one("ef_credit", F128::from(0u128));
+        }
+        (None, None) if owed.create => {
+            let rest = [&owed.policy_commit, &[0u8; 32], &[0u8; 32]];
+            s.push("ef_owed", common.into_iter().chain(rest).flat_map(cells).collect());
+            s.one("ef_kind", F128::from(0u128));
+            s.one("ef_credit", F128::from(0u128));
+            s.one("ef_amount", part(&owed.amount.to_be_bytes()));
+        }
         (None, Some(c)) => {
             let rest = [&owed.policy_commit, &[0u8; 32], &[0u8; 32]];
             s.push("ef_owed", common.into_iter().chain(rest).flat_map(cells).collect());

@@ -187,6 +187,34 @@ const FIRST_PROGRAM_IV: &str = "7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa
 /// as Core's `parse_token_policy` does (UTF-8 texts, distinct signer keys, the allowlist) in the proofs holding its
 /// bytes, hashes it to the operation's commit and requires a transfer's token transferable, a burn's burnable, and
 /// reads a burn (tag 5, its message UTF-8): every earlier proof of the second program is unverifiable under it.
+/// Changed again by token creation (Core's `semantic_write_set` CreateToken arm and the genesis-release credit's
+/// provenance): the step takes a creation (`es_create`, `guests/econ_create.py`: the 1,000 ERA fee debited, the
+/// creation record inserted from absent, the supply credited, funded by the one GenesisRelease source at the credit's
+/// place, the three mutations in key order) and states the creation statement naming the token; the merge owes for
+/// it the creation's successor fact and its anchored policy's fact (`ef_create`); the successor segment reads a
+/// CreateToken (tag 20, the protocol's fee, its strings UTF-8) and, in its policy mode, the anchored policy alone
+/// (re-hashed to the token, parsed, releasing all its supply at creation, naming the creator, admitting its device,
+/// its supply), where no step, merge or segment took a creation: every earlier proof of the second program is
+/// unverifiable under it. Changed again by SoFi setups, market vault creations and escrow vault creations (Core's
+/// `semantic_write_set` SofiSetup, SofiVaultCreate and EscrowVaultCreate arms): the step takes a SoFi step (`es_sofi`,
+/// `guests/econ_sofi.py`: the operation's head laid out again from the values it checks, a creation's vault and
+/// genesis root derived, a market vault's policy at the address its state names with its pair ordered, the funded
+/// balances debited by exactly their amounts, the record inserted from absent, the mutations in key order, no credit
+/// source) and states the SoFi statement naming the head's digest; the merge owes for it the SoFi successor fact
+/// (`ef_sofi`); the successor segment reads the three operations (tags 34, 35 and 38: the head's lengths and digest,
+/// a market vault's funding policies, each transferable, an escrow's terms decoded strictly, at the address its three
+/// slots name, and its token's policy), where no step, merge or segment took one: every earlier proof of the second
+/// program is unverifiable under it. Changed again so that no byte of a SoFi operation is hashed twice: the
+/// successor read, the one proof holding the head's bytes, checks every rule they hold (`econ::sofi_head_checks`:
+/// envelopes, the state's owner and position, status, reserves, vault id, a market vault's policy and pair, an
+/// escrow's three slots, which nothing required equal before) and computes the Core digests over them (the state and
+/// record leaf values, a setup's h0), and states one values digest X (`econ::sofi_values`) where it stated the head's
+/// digest; the step no longer lays the head out or hashes it, and builds X from the values it checks
+/// (`econ::sofi_step_values`); the merge owes X where it owed the head's digest. Changed again to drop the head's
+/// digest from X: a second digest over the head's bytes in the read is still those bytes hashed twice, the address
+/// stream being the one hash over them; X carries instead, as the head's own byte runs, the fields the program that
+/// later reads the vault needs (the genesis state, an escrow's terms' class and external commitment, a setup's claim
+/// reference and key).
 #[test]
 fn the_economic_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V2), SECOND_PROGRAM_IV);
@@ -272,7 +300,7 @@ fn the_sofi_program_is_pinned() {
 
 const THIRD_PROGRAM_IV: &str = "4c1c7ca5c3e4e196d1005fab24978cd8ddf42cbd7e8b6760afbb496232311f1e";
 
-const SECOND_PROGRAM_IV: &str = "4b78e77f03b8a77b07a11acc6696c357222e273dbc731cb3ea12911d6818e3c7";
+const SECOND_PROGRAM_IV: &str = "9e7375520cf08d3d07a917c11c306bc80bd668df1ac4aeabb35318a08d3100bb";
 
 /// Beta's vault program as the vault engine (`leanvm-b3`, main) computes its IV, measured on main's build.
 const BETA_VAULT_ENGINE_FIRST_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";
@@ -2050,7 +2078,17 @@ fn a_faucet_successor_leaf_proves_cores_evidence() {
     let changed = |what: &str, at: usize| {
         let mut e = evidence.clone();
         e[at] ^= 1;
-        assert_eq!(node(e).err(), Some(AggregateError::ProvingFailed), "{what}");
+        match node(e.clone()).err() {
+            Some(AggregateError::ProvingFailed) => {}
+            // The planner weighs the changed bytes past one proof's budget (another operation's fields read as a
+            // transfer's, its carried policy's keys at the key weight), so the leaf refuses before proving; read in
+            // the planner's segments, as the SDK proves it, it has no proof either.
+            Some(AggregateError::InvalidInput(why)) if why.contains("past one proof's budget") => {
+                let r = crate::successor::prove::<StableProver>(&e, key, signed, crate::successor::Of::Faucet);
+                assert!(r.is_err(), "{what}: read in segments");
+            }
+            other => panic!("{what}: {other:?}"),
+        }
     };
     for at in [0, 25_000, vault_step::spx::SIG_BYTES - 1] {
         changed("a changed byte of the device's signature", vault_step::econ_final_program::FAUCET_SUCCESSOR_SIG_AT + at);
@@ -3333,14 +3371,15 @@ fn the_narrowed_credit_proves_end_to_end_and_refuses_each_attack() {
         e_work(&[a2.merge.clone(), b_leaf.clone()], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })),
     );
 
-    // ---- the policy byte told 1 for a transfer without the tail ----
+    // ---- the kind told OnlineChecked (the policy byte 1 before the debit statement v2) for a transfer without the
+    // tail ----
     let owed_a = vault_step::econ_final_program::Owed::of(&a_debit);
     let sa = a2.step.clone();
     let ha = hist.siblings(2);
     let claim_a = ai.claim.to_vec();
     e_forged(
-        "ef_carry: a debit merge told the policy byte 1 for a transfer without the tail",
-        |h: &mut Hints| h.entry_mut("ef_policy", 0)[0] = F128::from(1u128),
+        "ef_carry: a debit merge told the kind OnlineChecked for a transfer without the tail",
+        |h: &mut Hints| h.entry_mut("ef_opkind", 0)[0] = F128::from(u128::from(vault_step::facts::KIND_ONLINE_CHECKED)),
         move || e_work(std::slice::from_ref(&sa), EconomicWork::Merge(&EconomicMerge { claim: claim_a, owed: owed_a, history: ha })),
     );
     eprintln!("NARROW all in {:.1} s", t.elapsed().as_secs_f64());
