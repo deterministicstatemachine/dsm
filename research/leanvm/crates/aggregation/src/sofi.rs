@@ -19,6 +19,7 @@ use vault_step::sofi_fold_program as fp;
 use vault_step::sofi_object_program as op;
 use vault_step::sofi_setups_program as sp;
 use vault_step::sofi_terms_program as tp;
+use vault_step::sofi_val_program as vp;
 
 type D32 = [u8; 32];
 
@@ -96,6 +97,14 @@ pub struct TermsSegment<'a> {
     pub child: Option<usize>,
 }
 
+/// SoFi validation of a swap, a close or a release (mark 30), in one segment: the operation's values, the evidence's
+/// facts and F's identity.
+pub struct ValSegment<'a> {
+    pub op: &'a vp::Op,
+    pub ev: &'a vp::Ev,
+    pub fid: D32,
+}
+
 /// One piece of SoFi work a node of the third program does.
 pub enum SofiWork<'a> {
     Claim(&'a ClaimSegment<'a>),
@@ -105,6 +114,7 @@ pub enum SofiWork<'a> {
     Duel(&'a DuelSegment<'a>),
     Object(&'a ObjectSegment<'a>),
     Terms(&'a TermsSegment<'a>),
+    Val(&'a ValSegment<'a>),
     /// The range two children state, of the piece `kind` (one of the three SoFi segment kinds): the first (`left`) not
     /// ended, ending where the second (`right`), not at the start, starts. It reads nothing.
     Join { kind: EconomicKind, left: usize, right: usize },
@@ -120,6 +130,7 @@ impl SofiWork<'_> {
             Self::Duel(_) => EconomicKind::SofiDuelSegment,
             Self::Object(_) => EconomicKind::SofiObjectSegment,
             Self::Terms(_) => EconomicKind::SofiTermsSegment,
+            Self::Val(_) => EconomicKind::SofiValSegment,
             Self::Join { kind, .. } => *kind,
         }
     }
@@ -143,6 +154,7 @@ pub(crate) fn hints(
             | EconomicKind::SofiDuelSegment
             | EconomicKind::SofiObjectSegment
             | EconomicKind::SofiTermsSegment
+            | EconomicKind::SofiValSegment
     ) {
         return Err(AggregateError::InvalidInput("a SoFi join names a SoFi piece"));
     }
@@ -152,6 +164,7 @@ pub(crate) fn hints(
     push("sp_du", vec![bit(kind == EconomicKind::SofiDuelSegment)]);
     push("sp_ob", vec![bit(kind == EconomicKind::SofiObjectSegment)]);
     push("sp_te", vec![bit(kind == EconomicKind::SofiTermsSegment)]);
+    push("sp_va", vec![bit(kind == EconomicKind::SofiValSegment)]);
     let side = |i: usize| {
         child_economic
             .get(i)
@@ -231,6 +244,18 @@ pub(crate) fn hints(
             seg.plan.hints(seg.m, seg.index, &mut w);
             let (from, to) = seg.plan.digests(seg.index, &seg.fact);
             (seg.index, seg.plan.segments.len(), seg.child, from, to)
+        }
+        SofiWork::Val(seg) => {
+            let (streams, resolved) = vp::walk(seg.op, seg.ev, &seg.fid, None);
+            if resolved.outcome == vp::Outcome::Missing {
+                return Err(AggregateError::InvalidInput("a fact the verdict needs is not held: no verdict"));
+            }
+            for (name, entries) in streams.into_entries() {
+                for entry in entries {
+                    w.push(&name, entry);
+                }
+            }
+            (0, 1, None, vp::start(), resolved.fact())
         }
         SofiWork::Join { .. } => unreachable!(),
     };
@@ -489,4 +514,20 @@ pub fn terms<P: Prover>(m: &[u8], query: &[u8]) -> Result<(tp::Resolved, tp::Pla
         run = Some(node::<P>(&mut out, Part::Extends(index), kids, SofiWork::Terms(&seg))?);
     }
     Ok((resolved, plan, out))
+}
+
+/// SoFi validation of a swap, a close or a release over `op` and `ev` with F's identity `fid` (mark 30), one proof
+/// `P`'s stating F_val. An outcome with no verdict (a fact missing, Core's Incomplete) is refused here before anything
+/// is proven; the program refuses it too. That FP_op is the product the operation's sources state and FP_ev the
+/// product of the facts their pieces state is the carry's comparison.
+pub fn val<P: Prover>(op: &vp::Op, ev: &vp::Ev, fid: &D32) -> Result<(vp::Resolved, Proofs), AggregateError> {
+    let (_, resolved) = vp::walk(op, ev, fid, None);
+    if resolved.outcome == vp::Outcome::Missing {
+        return Err(AggregateError::InvalidInput("a fact the verdict needs is not held: no verdict"));
+    }
+    let fact = resolved.fact();
+    let mut out = Proofs { parts: vec![], proofs: vec![], fact, stats: vec![] };
+    let seg = ValSegment { op, ev, fid: *fid };
+    node::<P>(&mut out, Part::Extends(0), vec![], SofiWork::Val(&seg))?;
+    Ok((resolved, out))
 }

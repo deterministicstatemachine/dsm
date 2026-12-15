@@ -270,12 +270,17 @@ fn the_economic_program_is_pinned() {
 /// each read to F_terms (address, decodes, token, K_verdict, the queried outcome's branch and recipient), every
 /// refusal of Core's decoder named by the prover and checked. `sp_m = ... + 9 sp_ob + 10 sp_te`, at most one piece.
 /// 300,228 instructions compiled for 2^19. Was 4c1c7ca5c3e4e196d1005fab24978cd8ddf42cbd7e8b6760afbb496232311f1e.
+///
+/// Re-pinned for SoFi validation of a swap, a close and a release (mark 30, `sp_va`, `guests/sofi_val.py`): one
+/// segment stating F_val (F's identity, Core's verdict and first reason, FP_op, FP_ev) over the hinted values and
+/// facts, Core's checks in Core's order. `sp_m = ... + 10 sp_te + 14 sp_va`, at most one piece. 307,370 instructions
+/// compiled for 2^19. Was 683baf18af0d0abd529bcdb21ab48d5dafccddebbca8e0e5f5b3fe64c3dfa7f3.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "683baf18af0d0abd529bcdb21ab48d5dafccddebbca8e0e5f5b3fe64c3dfa7f3";
+const THIRD_PROGRAM_IV: &str = "7ef21e032417c5313d4e454ce5c209af8c926ca333b400cf3f43a8255322c80c";
 
 const SECOND_PROGRAM_IV: &str = "4b78e77f03b8a77b07a11acc6696c357222e273dbc731cb3ea12911d6818e3c7";
 

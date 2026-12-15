@@ -1133,6 +1133,11 @@ impl Resolved {
     }
 }
 
+/// The digest the one segment starts from.
+pub fn start() -> D32 {
+    h(TAG_START, &[])
+}
+
 /// The segment's statement cells: 30, 0, the start digest, the fact, first, last.
 pub fn statement(fact: &D32) -> [F128; 8] {
     let ([i0, i1], [o0, o1]) = (cells(&h(TAG_START, &[])), cells(fact));
