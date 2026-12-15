@@ -194,8 +194,8 @@ fn carry_verdict(position: u64) -> Option<String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn a_restored_wallet_proves_its_next_payment_from_its_published_carries() {
-    // One faucet claim: the narrowed carry proves a faucet claim at a
-    // register's first position only.
+    // One faucet claim, so A's register is its claim, a debit and a credit
+    // (head 3, asserted below).
     let pair = Pair::boot(100, 0).await;
     let paid = pair.a.send(&pair.b, era(50)).await;
     assert!(paid.success, "A pays B: {:?}", paid.error_message);
