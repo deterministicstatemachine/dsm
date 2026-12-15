@@ -1931,10 +1931,12 @@ impl Verifier<'_> {
     /// the position is verified under the pinned engine and held to the peer
     /// and position, then to the head this receiver kept of the peer; the
     /// claim final at the cell routed from the root before it the carry proves
-    /// is the one it names; the carry is bound to that exact step (a debit's
-    /// before the step is validated; a credit's after, to the payer's debit
-    /// its validation accepted through the payer's carry); and the step is
-    /// validated natively from that root in `role`. The first carry
+    /// is the one it names; the carry is bound to that exact step (a debit's,
+    /// a burn's or a token creation's before the step is validated; a
+    /// credit's after, to the payer's debit its validation accepted through
+    /// the payer's carry; a faucet claim's after, to the release its
+    /// validation established final); and the step is validated natively from
+    /// that root in `role`. The first carry
     /// that passes is the one the step is accepted through, and the peer's new
     /// head is kept from it. No position before `position` is read.
     fn carried_step(
@@ -1989,32 +1991,57 @@ impl Verifier<'_> {
                 }
                 Err(other) => return Err(other),
             };
-            // A debit's carry is bound before its step is validated. A credit's
-            // is bound once its step is: its source, the payer's debit, is
-            // accepted through the payer's own carry as the step validates,
-            // and the credit statement the carry gives names that debit.
-            let source = match carried_kind(&objects.witness) {
-                Ok(source) => source,
+            // A debit's, a burn's and a creation's carry is bound before its
+            // step is validated: each statement is its own objects'. A
+            // credit's is bound once its step is: its source, the payer's
+            // debit, is accepted through the payer's own carry as the step
+            // validates, and the credit statement the carry gives names that
+            // debit. A faucet claim's is bound once its step is: its
+            // validation establishes the release final, and the faucet
+            // statement the carry gives names that release.
+            let kind = match carried_kind(&objects.witness) {
+                Ok(kind) => kind,
                 Err(refusal) => {
                     refusals.push(refusal);
                     continue;
                 }
             };
-            if source.is_none() {
-                if let Err(refusal) = payer_carry::bind_to_debit(
+            let before = match kind {
+                CarriedKind::Debit => payer_carry::bind_to_debit(
                     &carried,
                     &objects.as_objects(self.expected_network_id),
-                ) {
-                    refusals.push(refusal);
-                    continue;
-                }
+                ),
+                CarriedKind::Creation => payer_carry::bind_to_creation(
+                    &carried,
+                    &objects.as_objects(self.expected_network_id),
+                ),
+                CarriedKind::Credit(_) | CarriedKind::Faucet { .. } => Ok(()),
+            };
+            if let Err(refusal) = before {
+                refusals.push(refusal);
+                continue;
             }
             let step = self.full_step(genesis, device_id, position, &parent, &claim, role)?;
             if step.validated_root().economic_root() != carried.root {
                 refusals.push(CarryRefusal::OtherRoot);
                 continue;
             }
-            if let Some(source) = source {
+            if let CarriedKind::Faucet {
+                reserve_id,
+                generation,
+            } = kind
+            {
+                let release = self.fetcher.native_reserve_release(&reserve_id, generation)?;
+                if let Err(refusal) = payer_carry::bind_to_faucet(
+                    &carried,
+                    &objects.as_objects(self.expected_network_id),
+                    &release.envelope_bytes,
+                ) {
+                    refusals.push(refusal);
+                    continue;
+                }
+            }
+            if let CarriedKind::Credit(source) = kind {
                 let bound = self.bound_debits.borrow().get(&source).cloned();
                 let Some((payer, payer_root_prev)) = bound else {
                     refusals.push(CarryRefusal::OtherSource);
@@ -2058,7 +2085,7 @@ impl Verifier<'_> {
                     position,
                     record,
                 });
-            if source.is_none() {
+            if kind == CarriedKind::Debit {
                 self.bound_debits
                     .borrow_mut()
                     .insert((*genesis, *device_id, position), (objects, carried.root_prev));
@@ -2618,26 +2645,45 @@ impl StepObjects {
 /// position, with the root before each.
 type BoundDebits = std::collections::BTreeMap<([u8; 32], [u8; 32], u64), (StepObjects, [u8; 32])>;
 
-/// What a carried step is, from its witness: a debit (no credit source,
-/// `None`), or a peer credit funded by the debit it names (`Some` of the
-/// payer's genesis, device and position). Any other step is not one a carry
-/// covers.
+/// What a carried step is, from its witness's credit sources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CarriedKind {
+    /// No credit source: a transfer debit or a burn.
+    Debit,
+    /// A peer credit funded by the debit it names: the payer's genesis,
+    /// device and position.
+    Credit(([u8; 32], [u8; 32], u64)),
+    /// A faucet claim funded by the native reserve's release at `generation`.
+    Faucet { reserve_id: [u8; 32], generation: u64 },
+    /// A token creation, its supply funded by its genesis release.
+    Creation,
+}
+
+/// What a carried step is, from its witness. Any other step (more than one
+/// credit source, an offline boundary's debit) is not one a carry covers.
 fn carried_kind(
     witness: &[u8],
-) -> Result<Option<([u8; 32], [u8; 32], u64)>, crate::economic::payer_carry::CarryRefusal> {
+) -> Result<CarriedKind, crate::economic::payer_carry::CarryRefusal> {
     use crate::economic::payer_carry::CarryRefusal;
     use crate::economic::credit::CreditSource;
     let decoded = crate::economic::decode::decode_transition_witness(witness)
         .map_err(|e| CarryRefusal::NotACoveredDebit(format!("the witness: {e}")))?;
     match decoded.credit_sources.as_slice() {
-        [] => Ok(None),
-        [CreditSource::ValidatedPeerDebit(src)] => Ok(Some((
+        [] => Ok(CarriedKind::Debit),
+        [CreditSource::ValidatedPeerDebit(src)] => Ok(CarriedKind::Credit((
             src.peer_genesis,
             src.peer_devid,
             src.peer_economic_position,
         ))),
+        [CreditSource::NativeReserveRelease(src)] => Ok(CarriedKind::Faucet {
+            reserve_id: src.reserve_id,
+            generation: src.generation,
+        }),
+        [CreditSource::GenesisRelease(_)] => Ok(CarriedKind::Creation),
         _ => Err(CarryRefusal::NotACoveredCredit(
-            "a step whose credit sources are not one peer's debit".into(),
+            "a step whose credit sources are not one peer's debit, one reserve release or one \
+             genesis release"
+                .into(),
         )),
     }
 }

@@ -31,6 +31,15 @@
 //! from the credit's own objects and the payer's debit, the one this check
 //! accepted through the payer's carry ([`bind_to_credit`]).
 //!
+//! Every other step kind the economic program proves is bound the same way,
+//! to its own statement recomputed here from the step's own objects: a burn
+//! ([`bind_to_debit`], the burn's token and amount), a token creation
+//! ([`bind_to_creation`], the token's commit and supply), and a faucet claim
+//! at any position ([`bind_to_faucet`], the release's generation and address,
+//! from the release Core established final). Each is of the step's genesis,
+//! device and position, names its claim and register set, its roots before
+//! and after, and gives the statement its own objects give.
+//!
 //! A missing carry, or one that does not verify or bind, is refused with a
 //! [`CarryRefusal`]. There is no other way in.
 //!
@@ -49,8 +58,12 @@ pub const CARRY_RECORD_MAGIC: &[u8] = b"DSM/economic-proof/carry-record/v2";
 /// The economic engine's version: its own, apart from beta's vault engine.
 pub const ECON_ENGINE_TAG: &[u8] = b"leanvm-e1";
 /// The economic program (the narrowed carry's) under the economic engine: the
-/// Fiat-Shamir digest of its bytecode.
-pub const ECON_PROGRAM_IV: &str = "37f44486f60753ee30483e45137716c2cfab08cd184147a5be63eab6a9055936";
+/// Fiat-Shamir digest of its bytecode. Re-pinned from 37f44486... to the
+/// program vendored from feat/reserve-lineage-carry 0e41dedca, which proves a
+/// faucet claim at any position, transfers, credits and burns of any token,
+/// and token creation with its anchored policy, so that every step kind a
+/// payer's lineage holds outside SoFi has a carry.
+pub const ECON_PROGRAM_IV: &str = "cec73ac17f80872987c7b8b58e727d4ded36681634f9c8b0cafdb4f0002d5890";
 
 /// Why a payer's carry is refused. Each is a refusal: the step is not
 /// accepted through that carry, and nothing accepts it without one.
@@ -85,9 +98,18 @@ pub enum CarryRefusal {
     OtherRootBefore,
     /// The carry's root after the debit is not the debit's.
     OtherRoot,
-    /// The step is not a transfer debit the carry covers (a kind whose proof
-    /// is not built is refused here).
+    /// The step is not a transfer debit or a burn the carry covers (a kind
+    /// whose proof is not built is refused here).
     NotACoveredDebit(String),
+    /// The step is not a token creation the carry covers: its objects do not
+    /// decode as one.
+    NotACoveredCreation(String),
+    /// The step is not a faucet claim the carry covers: its objects, or the
+    /// release it names, do not decode as one.
+    NotACoveredFaucet(String),
+    /// The step statement the carry gives (a burn's, a creation's, a faucet
+    /// claim's) is not the one the step's own objects give.
+    OtherStepStatement,
     /// The source fact the carry gives is not the one the debit's terms give.
     OtherSourceFact,
     /// The step is not a peer credit the carry covers: its objects do not
@@ -127,8 +149,18 @@ impl core::fmt::Display for CarryRefusal {
             Self::OtherRootBefore => write!(f, "the carry's root before is not the debit's"),
             Self::OtherRoot => write!(f, "the carry's root is not the debit's"),
             Self::NotACoveredDebit(why) => {
-                write!(f, "the step is not a transfer debit the carry covers: {why}")
+                write!(f, "the step is not a transfer debit or a burn the carry covers: {why}")
             }
+            Self::NotACoveredCreation(why) => {
+                write!(f, "the step is not a token creation the carry covers: {why}")
+            }
+            Self::NotACoveredFaucet(why) => {
+                write!(f, "the step is not a faucet claim the carry covers: {why}")
+            }
+            Self::OtherStepStatement => write!(
+                f,
+                "the carry's step statement is not the one the step's own objects give"
+            ),
             Self::OtherSourceFact => {
                 write!(f, "the carry's source fact is not the one the debit's terms give")
             }
@@ -318,9 +350,10 @@ pub struct DebitObjects<'a> {
 
 /// A verified carry bound to the debit Core is accepting: the claim it names
 /// is the debit's, of the debit's register set, from the debit's root before
-/// to its root after, and the source fact it gives is the one the debit's own
-/// terms give. A step that is not a transfer debit the carry covers is
-/// refused.
+/// to its root after; for a transfer, the source fact it gives is the one the
+/// debit's own terms give; for a burn, the statement it gives is the burn's
+/// own (its token, amount and kind). A step that is not a transfer debit or a
+/// burn the carry covers is refused.
 pub fn bind_to_debit(c: &CarriedState, d: &DebitObjects<'_>) -> Result<(), CarryRefusal> {
     if crate::storage_cell::entry_digest(d.claim) != c.claim {
         return Err(CarryRefusal::OtherClaim);
@@ -362,11 +395,147 @@ pub fn bind_to_debit(c: &CarriedState, d: &DebitObjects<'_>) -> Result<(), Carry
     // the caller validates; the terms need only the decoding.
     let step = vs::econ::debit_step_unsigned(&inputs)
         .map_err(|e| CarryRefusal::NotACoveredDebit(format!("{e:?}")))?;
+    if step.successor.kind == vs::facts::KIND_BURN {
+        // A burn is no credit's source: its carry is bound to the burn's own
+        // statement, which names the token burned, the amount and the kind.
+        if vs::econ_program::debit_statement(&step, position_prev, &c.root_prev) != c.terms {
+            return Err(CarryRefusal::OtherStepStatement);
+        }
+        return Ok(());
+    }
     let terms = vs::econ_program::credit_terms(&step, position_prev, &c.root_prev);
     let given = vs::credit_facts::source(&c.register_set, &c.genesis, &c.device, c.position, &c.terms);
     let owed = vs::credit_facts::source(&claim.storage_set_id, &c.genesis, &c.device, c.position, &terms);
     if given != owed {
         return Err(CarryRefusal::OtherSourceFact);
+    }
+    Ok(())
+}
+
+/// The claim a carry names, held to the step: the step's own envelope (by the
+/// entry digest the register knows it by), of the carry's genesis, device and
+/// position and register set. `not_covered` names the kind a claim that does
+/// not decode is not.
+fn bound_claim(
+    c: &CarriedState,
+    claim: &[u8],
+    not_covered: impl Fn(String) -> CarryRefusal,
+) -> Result<(), CarryRefusal> {
+    if crate::storage_cell::entry_digest(claim) != c.claim {
+        return Err(CarryRefusal::OtherClaim);
+    }
+    let (decoded, _) =
+        vs::econ::claim(claim).map_err(|e| not_covered(format!("the claim: {e:?}")))?;
+    if decoded.genesis != c.genesis || decoded.device != c.device || decoded.position != c.position {
+        return Err(CarryRefusal::OtherClaim);
+    }
+    if decoded.storage_set_id != c.register_set {
+        return Err(CarryRefusal::OtherRegisterSet);
+    }
+    if decoded.root != c.root {
+        return Err(CarryRefusal::OtherRoot);
+    }
+    Ok(())
+}
+
+/// The step's inputs as the economic program's reference reads them, from the
+/// root before it the carry proves.
+fn step_inputs<'a>(
+    c: &CarriedState,
+    d: &DebitObjects<'a>,
+    position_prev: u64,
+) -> vs::econ::StepInputs<'a> {
+    vs::econ::StepInputs {
+        network: d.network,
+        storage_set_id: c.register_set,
+        genesis: c.genesis,
+        device: c.device,
+        position_prev,
+        root_prev: c.root_prev,
+        claim: d.claim,
+        manifest: d.manifest,
+        witness: d.witness,
+        successor: d.successor,
+        authority: d.authority,
+    }
+}
+
+/// The exact token creation Core is accepting: its claim envelope and the
+/// four objects its manifest names, read by address. The same fields as a
+/// debit's.
+pub type CreationObjects<'a> = DebitObjects<'a>;
+
+/// A verified carry bound to the token creation Core is accepting: the claim
+/// it names is the creation's, of the creator's genesis, device and position
+/// and the creation's register set, from the creation witness's root before
+/// to its root after; and the creation statement it gives is the one the
+/// creation's own objects give (the token's commit and supply, the fee and
+/// the record and credit its write set makes). The anchored policy's own
+/// checks are the carry's (it owes the policy's fact and discharged it) and
+/// the native step's. A step that is not a token creation is refused.
+pub fn bind_to_creation(c: &CarriedState, d: &CreationObjects<'_>) -> Result<(), CarryRefusal> {
+    let not_creation = CarryRefusal::NotACoveredCreation;
+    bound_claim(c, d.claim, not_creation)?;
+    let witness = vs::econ::create_witness(d.witness)
+        .map_err(|e| CarryRefusal::NotACoveredCreation(format!("the witness: {e:?}")))?;
+    if witness.root_prev != c.root_prev {
+        return Err(CarryRefusal::OtherRootBefore);
+    }
+    if witness.root != c.root {
+        return Err(CarryRefusal::OtherRoot);
+    }
+    let position_prev = c
+        .position
+        .checked_sub(1)
+        .ok_or_else(|| CarryRefusal::NotACoveredCreation("a creation at position 0".into()))?;
+    // The signatures and the anchored policy are verified where their bytes
+    // are, in the native step the caller validates; the statement needs only
+    // the decoding and the write set.
+    let step = vs::econ::create_step_unsigned(&step_inputs(c, d, position_prev))
+        .map_err(|e| CarryRefusal::NotACoveredCreation(format!("{e:?}")))?;
+    if vs::econ_create_program::create_statement(&step, &c.root_prev) != c.terms {
+        return Err(CarryRefusal::OtherStepStatement);
+    }
+    Ok(())
+}
+
+/// The exact faucet claim Core is accepting: its claim envelope and the four
+/// objects its manifest names, read by address. The same fields as a debit's.
+pub type FaucetObjects<'a> = DebitObjects<'a>;
+
+/// A verified carry bound to the faucet claim Core is accepting, at any
+/// position: the claim it names is the claim's, of the claimant's genesis,
+/// device and position and the claim's register set, from the faucet
+/// witness's root before to its root after; and the faucet statement it gives
+/// is the one the claim's own objects and `release` give (the release Core
+/// established final at the generation the claim's source names, exact
+/// bytes): the claim's generation and release address, its manifest, its
+/// successor's digests. Which reserve state the release succeeds is the
+/// carry's (it owes F_res and discharged it against the reserve's lineage
+/// carry). A step that is not a faucet claim is refused.
+pub fn bind_to_faucet(
+    c: &CarriedState,
+    d: &FaucetObjects<'_>,
+    release: &[u8],
+) -> Result<(), CarryRefusal> {
+    let not_faucet = CarryRefusal::NotACoveredFaucet;
+    bound_claim(c, d.claim, not_faucet)?;
+    let witness = vs::econ::faucet_witness(d.witness)
+        .map_err(|e| CarryRefusal::NotACoveredFaucet(format!("the witness: {e:?}")))?;
+    if witness.root_prev != c.root_prev {
+        return Err(CarryRefusal::OtherRootBefore);
+    }
+    if witness.root != c.root {
+        return Err(CarryRefusal::OtherRoot);
+    }
+    let position_prev = c
+        .position
+        .checked_sub(1)
+        .ok_or_else(|| CarryRefusal::NotACoveredFaucet("a claim at position 0".into()))?;
+    let step = vs::econ::faucet_step_unsigned(&step_inputs(c, d, position_prev), release)
+        .map_err(|e| CarryRefusal::NotACoveredFaucet(format!("{e:?}")))?;
+    if vs::econ_program::faucet_statement(&step) != c.terms {
+        return Err(CarryRefusal::OtherStepStatement);
     }
     Ok(())
 }
