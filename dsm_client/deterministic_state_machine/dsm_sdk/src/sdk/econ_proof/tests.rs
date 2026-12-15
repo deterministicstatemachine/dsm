@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 
 const VECTOR: &[u8] = include_bytes!("../../../../../../research/leanvm_econ/vectors/economic_credit_repeated.bin");
 const RESERVE_VECTOR: &[u8] = include_bytes!("../../../../../../research/leanvm_econ/vectors/reserve_lineage.bin");
+const TOKEN_VECTOR: &[u8] = include_bytes!("../../../../../../research/leanvm_econ/vectors/token_range.bin");
 
 const NS_MANIFEST: &str = "DSM/economic-admission-manifest/v1";
 const NS_WITNESS: &str = "DSM/economic-transition-witness/v1";
@@ -188,7 +189,7 @@ fn vector_faucet_carry(f: &BTreeMap<&'static str, &'static [u8]>) -> Node {
     let (_, release) = vs::econ_program::vector_faucet(f, vs::econ_program::Side::A).expect("the faucet claim");
     let mut rec = Recorder::new("faucet position=1".into());
     let rc1 = engine::extend_reserve(None, release, &history::first(), &mut rec).expect("RC_1 from R_0");
-    let a1 = engine::prove_faucet(&raw(f, "a", 1), release, &rc1, &history::first(), &mut rec).expect("A's faucet carry");
+    let a1 = engine::prove_faucet(&raw(f, "a", 1), release, &rc1, None, &history::first(), &mut rec).expect("A's faucet carry");
     let names: Vec<&str> = rec.stages.iter().map(|s| s.stage.as_str()).collect();
     assert_eq!(
         names,
@@ -282,7 +283,7 @@ fn a_payment_carried_end_to_end_and_every_unbound_carry_refused() {
     let b1 = engine::prove_credit(&credit_of(b1_raw.clone()), &payer_debit, || Ok(a2.clone()), None, &history::first(), &mut rec)
         .expect("B's credit carry");
     let names: Vec<&str> = rec.stages.iter().map(|s| s.stage.as_str()).collect();
-    assert_eq!(names, ["credit step", "credit merge", "authority leaf", "credit facts", "fold", "discharge"]);
+    assert_eq!(names, ["credit step", "credit merge", "credit successor leaf", "authority leaf", "credit facts", "fold", "discharge"]);
     let b1_own = NativeOwn {
         set_id: set_id(&b1_raw),
         genesis: b1_raw.genesis,
@@ -678,10 +679,10 @@ fn the_reserve_lineage_carried_forward_and_each_claim_bound_to_its_release() {
 
     // B's claim, bound to its own release's carry.
     let mut rec = Recorder::new("faucet position=1".into());
-    let why = engine::prove_faucet(&g2, rel2, &rc1, &history::first(), &mut rec).expect_err("RC_1 is another release's carry");
+    let why = engine::prove_faucet(&g2, rel2, &rc1, None, &history::first(), &mut rec).expect_err("RC_1 is another release's carry");
     assert!(why.contains("reserve carry's"), "{why}");
-    engine::prove_faucet(&g2, rel1, &rc2, &history::first(), &mut rec).expect_err("another release than the claim's");
-    let b = engine::prove_faucet(&g2, rel2, &rc2, &history::first(), &mut rec).expect("B's faucet carry from RC_2");
+    engine::prove_faucet(&g2, rel1, &rc2, None, &history::first(), &mut rec).expect_err("another release than the claim's");
+    let b = engine::prove_faucet(&g2, rel2, &rc2, None, &history::first(), &mut rec).expect("B's faucet carry from RC_2");
     let own = NativeOwn {
         set_id,
         genesis: g2.genesis,
@@ -691,8 +692,220 @@ fn the_reserve_lineage_carried_forward_and_each_claim_bound_to_its_release() {
         claim_entry: dsm::storage_cell::entry_digest(&g2.claim),
     };
     bind::check_own_carry(&b, &own).expect("B's carry is its native post-state");
-    // A claim at a later position is refused: the step proves the activation state only.
+    // The same claim read as if it stood at a later position: its claim names position 1, so it is refused (a real
+    // claim at a later position is carried from its parent: see the next test).
     let later = RawStep { position_prev: 1, ..g2 };
-    let why = engine::prove_faucet(&later, rel2, &rc2, &history::first(), &mut rec).expect_err("a claim at position 2");
-    assert!(why.contains("first position only"), "{why}");
+    engine::prove_faucet(&later, rel2, &rc2, Some(&b), &history::first(), &mut rec).expect_err("a claim read at another position");
+}
+
+// ── Every other step kind the economic program proves, through Core's own check ──
+
+/// The carry record of `n`.
+fn record_of(n: &Node) -> Vec<u8> {
+    bind::encode_carry(n).expect("the carry encodes")
+}
+
+/// `n`'s carry record with one bit of its proof flipped: refused by the proof, or no carry record at all.
+fn tampered(n: &Node) -> Vec<u8> {
+    let mut bytes = record_of(n);
+    let at = bind::CARRY_MAGIC.len() + 4 + 4 + n.0.to_bytes().len() + 4 + 1000;
+    bytes[at] ^= 1;
+    bytes
+}
+
+/// `n` with the step statement it states replaced: its proof no longer verifies what it states.
+fn forged(n: &Node) -> Vec<u8> {
+    let mut forged = n.clone();
+    if let Some(s) = forged.0.economic.as_mut() {
+        s.anchors = [0x7E; 32];
+    }
+    record_of(&forged)
+}
+
+/// A faucet claim at a register's second position, onto its present balance, through Core's own check
+/// (`dsm::economic::payer_carry::bind_to_faucet`), on carries this module's prover made from the faucet reserve's
+/// lineage vector (Core's g3: A's second claim, generation 3, from position 1 to 2): A's carry of it, proven from its
+/// first claim's carry and RC_3, is verified and bound to the claim and the release Core established; then each carry
+/// the owner's "Missing or invalid proofs must result in rejection" covers is refused by Core, each for its own reason:
+/// none at all, another step's carry, a stale carry, another device's carry, a tampered carry, and a release of
+/// another generation.
+/// MUTATION CONTROL: dropping any one of `bind_to_faucet`'s checks (claim, roots, statement) turns its line red.
+#[test]
+fn core_accepts_a_faucet_claim_at_any_position_only_through_its_own_bound_carry() {
+    use dsm::economic::payer_carry::{bind_to_debit, bind_to_faucet, verified_carry, CarriedState, CarryRefusal};
+    engine::init().expect("the engines");
+    let f = vs::econ::vector_fields(RESERVE_VECTOR).expect("the reserve vector");
+    let (g1, rel1) = reserve_row(&f, "g1");
+    let (g2, rel2) = reserve_row(&f, "g2");
+    let (g3, rel3) = reserve_row(&f, "g3");
+    assert_eq!((g1.position_prev, g3.position_prev), (0, 1), "A's claims at its positions 1 and 2");
+    assert_eq!((g1.genesis, g1.device), (g3.genesis, g3.device), "both claims are A's");
+
+    // The reserve's lineage to generation 3, A's release at 1 and at 3, B's at 2.
+    let mut rec = Recorder::new("reserve".into());
+    let rc1 = engine::extend_reserve(None, rel1, &history::first(), &mut rec).expect("RC_1");
+    let s2 = history::next(&history::first(), &engine::reserve_carry_of(&rc1).expect("RC_1").entry()).expect("leaf 2");
+    let rc2 = engine::extend_reserve(Some(&rc1), rel2, &s2, &mut rec).expect("RC_2");
+    let s3 = history::next(&s2, &engine::reserve_carry_of(&rc2).expect("RC_2").entry()).expect("leaf 3");
+    let rc3 = engine::extend_reserve(Some(&rc2), rel3, &s3, &mut rec).expect("RC_3 of A's second release");
+
+    // A's first claim, K_1, then its second, extending K_1, discharged against RC_3.
+    let mut rec = Recorder::new("faucet position=1".into());
+    let k1 = engine::prove_faucet(&g1, rel1, &rc1, None, &history::first(), &mut rec).expect("A's first claim");
+    let w2 = history::next(&history::first(), &history::entry_of(&carried_statement(&k1))).expect("A's witness for 2");
+    let mut rec = Recorder::new("faucet position=2".into());
+    engine::prove_faucet(&g3, rel3, &rc3, None, &w2, &mut rec).expect_err("a later claim with no parent carry");
+    engine::prove_faucet(&g3, rel3, &rc2, Some(&k1), &w2, &mut rec).expect_err("RC_2 is another release's carry");
+    let k2 = engine::prove_faucet(&g3, rel3, &rc3, Some(&k1), &w2, &mut rec).expect("A's second claim from K_1 and RC_3");
+    let names: Vec<&str> = rec.stages.iter().map(|s| s.stage.as_str()).collect();
+    assert!(names.ends_with(&["reserve fact", "discharge"]), "{names:?}");
+    let s = carried_statement(&k2);
+    assert_eq!((s.position, s.root_prev), (2, g3.root_prev), "K_2 extends K_1");
+
+    let (ga, da) = (g3.genesis, g3.device);
+    let carried = verified_carry(&record_of(&k2), &ga, &da, 2).expect("A's second claim's carry verifies");
+    assert_eq!(carried.claim, dsm::storage_cell::entry_digest(&g3.claim));
+    bind_to_faucet(&carried, &debit_objects(&g3), rel3).expect("the carry binds the claim Core accepts");
+    let carried1 = verified_carry(&record_of(&k1), &ga, &da, 1).expect("K_1 verifies");
+    bind_to_faucet(&carried1, &debit_objects(&g1), rel1).expect("K_1 binds A's first claim");
+
+    // 1. No carry.
+    assert!(matches!(verified_carry(&[], &ga, &da, 2), Err(CarryRefusal::NotACarryRecord(_))));
+
+    // 2. Another step's carry: K_2's carry bound to A's first claim, K_1's to the second, and K_2's bound as a
+    // debit.
+    assert_eq!(bind_to_faucet(&carried, &debit_objects(&g1), rel1).expect_err("the first claim"), CarryRefusal::OtherClaim);
+    assert_eq!(bind_to_faucet(&carried1, &debit_objects(&g3), rel3).expect_err("the second claim"), CarryRefusal::OtherClaim);
+    assert!(matches!(bind_to_debit(&carried, &debit_objects(&g3)), Err(CarryRefusal::NotACoveredDebit(_))));
+
+    // 3. A stale carry: K_1 offered for position 2.
+    assert_eq!(verified_carry(&record_of(&k1), &ga, &da, 2).expect_err("a stale carry"), CarryRefusal::OtherPosition { carry: 1, debit: 2 });
+
+    // 4. Another device's carry: B's claim's carry offered as A's, and A's where the claim names another device.
+    let kb = engine::prove_faucet(&g2, rel2, &rc2, None, &history::first(), &mut Recorder::new("faucet position=1".into()))
+        .expect("B's claim");
+    assert_eq!(verified_carry(&record_of(&kb), &ga, &da, 1).expect_err("B's carry as A's"), CarryRefusal::OtherRegister);
+    assert_eq!(verified_carry(&record_of(&k2), &ga, &[0x5A; 32], 2).expect_err("another device"), CarryRefusal::OtherDevice);
+
+    // 5. A tampered carry: its proof, its statement, or the statement Core recomputes.
+    match verified_carry(&tampered(&k2), &ga, &da, 2) {
+        Err(CarryRefusal::DoesNotVerify | CarryRefusal::NotACarryRecord(_)) => {}
+        other => panic!("a tampered carry is refused, not {other:?}"),
+    }
+    assert_eq!(verified_carry(&forged(&k2), &ga, &da, 2).expect_err("a forged statement"), CarryRefusal::DoesNotVerify);
+    let reworded = CarriedState { terms: [0x7E; 32], ..carried.clone() };
+    assert_eq!(bind_to_faucet(&reworded, &debit_objects(&g3), rel3).expect_err("other terms"), CarryRefusal::OtherStepStatement);
+    let reworded = CarriedState { root_prev: g1.root_prev, ..carried.clone() };
+    assert_eq!(bind_to_faucet(&reworded, &debit_objects(&g3), rel3).expect_err("another root before"), CarryRefusal::OtherRootBefore);
+
+    // 6. The release: another generation's than the one the claim names.
+    assert!(matches!(bind_to_faucet(&carried, &debit_objects(&g3), rel2), Err(CarryRefusal::NotACoveredFaucet(_))));
+}
+
+/// The token vector's register `a`: its faucet claim, its creation of a token, a transfer of the token and a burn of
+/// it, as the SDK reads each position off the device.
+fn token_row(f: &BTreeMap<&'static str, &'static [u8]>, row: &str) -> RawStep {
+    let field = |name: &str| -> &'static [u8] { f[format!("{row}_{name}").as_str()] };
+    let d = |name: &str| -> D32 { field(name).try_into().expect("32 bytes") };
+    RawStep {
+        network: f["network"].to_vec(),
+        genesis: d("genesis"),
+        device: d("device"),
+        position_prev: u64::from_be_bytes(field("position_prev").try_into().expect("8 bytes")),
+        root_prev: d("root_prev"),
+        claim: field("claim").to_vec(),
+        manifest: field("manifest").to_vec(),
+        witness: field("witness").to_vec(),
+        successor: field("successor").to_vec(),
+        authority: field("authority").to_vec(),
+    }
+}
+
+/// A token creation and a burn of the token, through Core's own check (`bind_to_creation`, and `bind_to_debit` for a
+/// burn), on carries this module's prover made from the token vector (Core's register `a`: a1 faucet claim, a2 the
+/// creation, a3 a transfer of the token, a4 its burn): each carry, proven from the one before it, is verified and
+/// bound to the step Core accepts; then each carry the owner's "Missing or invalid proofs must result in rejection"
+/// covers is refused by Core, each for its own reason: none at all, another step's carry, a stale carry, another
+/// device's carry, a tampered carry.
+/// MUTATION CONTROL: dropping any one of the checks (claim, roots, the creation's statement, the burn's statement)
+/// turns its line red.
+#[test]
+fn core_accepts_a_creation_and_a_burn_only_through_their_own_bound_carries() {
+    use dsm::economic::payer_carry::{bind_to_creation, bind_to_debit, bind_to_faucet, verified_carry, CarriedState, CarryRefusal};
+    engine::init().expect("the engines");
+    let f = vs::econ::vector_fields(TOKEN_VECTOR).expect("the token vector");
+    let kind = |row: &str| std::str::from_utf8(f[format!("{row}_kind").as_str()]).expect("a kind").to_string();
+    assert_eq!([kind("a2"), kind("a3"), kind("a4")], ["create", "debit", "burn"]);
+    let (a1, a2, a3, a4) = (token_row(&f, "a1"), token_row(&f, "a2"), token_row(&f, "a3"), token_row(&f, "a4"));
+    let release = f["a1_release"];
+    let policy = f["a2_policy"];
+
+    // K_1 from RC_1, then the creation, the transfer and the burn, each from the carry before it.
+    let mut rec = Recorder::new("register a".into());
+    let rc1 = engine::extend_reserve(None, release, &history::first(), &mut rec).expect("RC_1");
+    let k1 = engine::prove_faucet(&a1, release, &rc1, None, &history::first(), &mut rec).expect("K_1");
+    let next = |w: &[D32], k: &Node| history::next(w, &history::entry_of(&carried_statement(k))).expect("the next witness");
+    let w2 = next(&history::first(), &k1);
+    let mut rec = Recorder::new("creator position=2".into());
+    let mut wrong_policy = policy.to_vec();
+    if let Some(last) = wrong_policy.last_mut() {
+        *last ^= 1;
+    }
+    engine::prove_create(&a2, &wrong_policy, Some(&k1), &w2, &mut rec).expect_err("a policy that is not the token's");
+    assert!(rec.stages.is_empty(), "nothing was proven for a policy that is not the token's");
+    let k2 = engine::prove_create(&a2, policy, Some(&k1), &w2, &mut rec).expect("the creation's carry");
+    let names: Vec<&str> = rec.stages.iter().map(|s| s.stage.as_str()).collect();
+    assert!(names.contains(&"anchored policy") && names.ends_with(&["discharge"]), "{names:?}");
+    let w3 = next(&w2, &k2);
+    let k3 = engine::prove_debit(&a3, &k2, &w3, &mut Recorder::new("payer position=3".into())).expect("the transfer's carry");
+    let w4 = next(&w3, &k3);
+    let mut rec = Recorder::new("payer position=4".into());
+    let k4 = engine::prove_debit(&a4, &k3, &w4, &mut rec).expect("the burn's carry");
+    assert_eq!(rec.stages.first().map(|s| s.stage.as_str()), Some("burn step"));
+
+    let (ga, da) = (a2.genesis, a2.device);
+    let created = verified_carry(&record_of(&k2), &ga, &da, 2).expect("the creation's carry verifies");
+    assert_eq!((created.root_prev, created.claim), (a2.root_prev, dsm::storage_cell::entry_digest(&a2.claim)));
+    bind_to_creation(&created, &debit_objects(&a2)).expect("the carry binds the creation Core accepts");
+    let sent = verified_carry(&record_of(&k3), &ga, &da, 3).expect("the transfer's carry verifies");
+    bind_to_debit(&sent, &debit_objects(&a3)).expect("the carry binds the token's transfer");
+    let burnt = verified_carry(&record_of(&k4), &ga, &da, 4).expect("the burn's carry verifies");
+    bind_to_debit(&burnt, &debit_objects(&a4)).expect("the carry binds the burn Core accepts");
+
+    // 1. No carry.
+    assert!(matches!(verified_carry(&[], &ga, &da, 2), Err(CarryRefusal::NotACarryRecord(_))));
+    assert!(matches!(verified_carry(&[], &ga, &da, 4), Err(CarryRefusal::NotACarryRecord(_))));
+
+    // 2. Another step's carry: the transfer's carry bound to the creation, the creation's to the burn, the burn's to
+    // the transfer; and each bound as another kind.
+    assert_eq!(bind_to_creation(&sent, &debit_objects(&a2)).expect_err("a transfer's carry"), CarryRefusal::OtherClaim);
+    assert_eq!(bind_to_debit(&created, &debit_objects(&a4)).expect_err("a creation's carry"), CarryRefusal::OtherClaim);
+    assert_eq!(bind_to_debit(&burnt, &debit_objects(&a3)).expect_err("a burn's carry"), CarryRefusal::OtherClaim);
+    assert!(matches!(bind_to_debit(&created, &debit_objects(&a2)), Err(CarryRefusal::NotACoveredDebit(_))));
+    assert!(matches!(bind_to_creation(&burnt, &debit_objects(&a4)), Err(CarryRefusal::NotACoveredCreation(_))));
+    assert!(matches!(bind_to_faucet(&created, &debit_objects(&a2), release), Err(CarryRefusal::NotACoveredFaucet(_))));
+
+    // 3. A stale carry: K_1 for the creation, the transfer's for the burn.
+    assert_eq!(verified_carry(&record_of(&k1), &ga, &da, 2).expect_err("a stale carry"), CarryRefusal::OtherPosition { carry: 1, debit: 2 });
+    assert_eq!(verified_carry(&record_of(&k3), &ga, &da, 4).expect_err("a stale carry"), CarryRefusal::OtherPosition { carry: 3, debit: 4 });
+
+    // 4. Another device's carry.
+    assert_eq!(verified_carry(&record_of(&k2), &ga, &[0x5A; 32], 2).expect_err("another device"), CarryRefusal::OtherDevice);
+    assert_eq!(verified_carry(&record_of(&k4), &[0x5A; 32], &da, 4).expect_err("another register"), CarryRefusal::OtherRegister);
+
+    // 5. A tampered carry: its proof, its statement, or the statement Core recomputes from the step's objects.
+    for (k, q) in [(&k2, 2), (&k4, 4)] {
+        match verified_carry(&tampered(k), &ga, &da, q) {
+            Err(CarryRefusal::DoesNotVerify | CarryRefusal::NotACarryRecord(_)) => {}
+            other => panic!("a tampered carry is refused, not {other:?}"),
+        }
+        assert_eq!(verified_carry(&forged(k), &ga, &da, q).expect_err("a forged statement"), CarryRefusal::DoesNotVerify);
+    }
+    let reworded = CarriedState { terms: [0x7E; 32], ..created.clone() };
+    assert_eq!(bind_to_creation(&reworded, &debit_objects(&a2)).expect_err("other terms"), CarryRefusal::OtherStepStatement);
+    // A burn's carry stating the transfer's terms (the token, amount and kind of another step): refused.
+    let reworded = CarriedState { terms: sent.terms, ..burnt.clone() };
+    assert_eq!(bind_to_debit(&reworded, &debit_objects(&a4)).expect_err("other terms"), CarryRefusal::OtherStepStatement);
+    let reworded = CarriedState { root_prev: a1.root_prev, ..created.clone() };
+    assert_eq!(bind_to_creation(&reworded, &debit_objects(&a2)).expect_err("another root before"), CarryRefusal::OtherRootBefore);
 }
