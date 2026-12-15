@@ -916,6 +916,9 @@ struct LegsRead {
     /// cell (SoFi Amendment S21) or the start and match cells (Amendment
     /// S22).
     verdict: Option<EscrowCellRead>,
+    /// For a Release against an accepted computed escrow vault, the terms
+    /// its accepted genesis commits, which `verdict` was read under.
+    computed_terms: Option<super::wire::ComputedEscrowTerms>,
 }
 
 impl LegsRead {
@@ -1322,6 +1325,18 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
         vault_id: &D32,
         verdict_cell: &D32,
     ) -> Result<Result<EscrowCellRead, NotEstablished>, VerifierFailure> {
+        Ok(self
+            .release_cells(vault_id, verdict_cell)?
+            .map(|(read, _)| read))
+    }
+
+    /// [`Self::read_release_cells`], with the computed terms the read stood
+    /// on handed back beside it: the same reads, in the same order.
+    fn release_cells(
+        &self,
+        vault_id: &D32,
+        verdict_cell: &D32,
+    ) -> Result<Result<ReleaseCells, NotEstablished>, VerifierFailure> {
         let computed = match self.vault_genesis(vault_id) {
             Ok(VaultGenesis::Accepted(accepted)) => accepted.computed().cloned(),
             Ok(
@@ -1334,13 +1349,13 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
         };
         Ok(match computed {
             Some(terms) => match UnboundCell::of(&terms, verdict_cell) {
-                Some(unbound) => Ok(EscrowCellRead::Unbound(unbound)),
+                Some(unbound) => Ok((EscrowCellRead::Unbound(unbound), Some(terms))),
                 None => self
                     .read_computed_cells(&terms)?
-                    .map(EscrowCellRead::Computed),
+                    .map(|read| (EscrowCellRead::Computed(read), Some(terms))),
             },
             None => match self.read_verdict_cell(verdict_cell)? {
-                Ok(read) => Ok(EscrowCellRead::Signed(read)),
+                Ok(read) => Ok((EscrowCellRead::Signed(read), None)),
                 Err(missing) => Err(NotEstablished::VerdictCell {
                     verdict_cell: *verdict_cell,
                     missing,
@@ -2795,12 +2810,29 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
         recognized: &RecognizedExercise,
         registration: &RegistrationRead,
     ) -> Result<Result<Established, NotEstablished>, VerifierFailure> {
+        Ok(self
+            .establish_own_read(chains, recognized, registration)?
+            .map(|(established, _)| established))
+    }
+
+    /// [`Self::establish_own`], with what the release's cells read handed
+    /// back beside the facts (none for a swap, a close, or an exercise
+    /// refuted in hand): the same reads, in the same order, and the same
+    /// facts.
+    fn establish_own_read(
+        &self,
+        chains: &BTreeMap<D32, VaultChain>,
+        recognized: &RecognizedExercise,
+        registration: &RegistrationRead,
+    ) -> Result<Result<(Established, Option<ReleaseReading>), NotEstablished>, VerifierFailure>
+    {
         if let Some(refutation) = refuted_in_hand(recognized) {
             log::info!(
                 "[sofi verifier] the exercise is refuted in hand: {:?}",
                 refutation.refuted()
             );
-            return Ok(Established::refuted(recognized, &refutation, registration));
+            return Ok(Established::refuted(recognized, &refutation, registration)
+                .map(|established| (established, None)));
         }
         let at_parents = self.chains_at_parents(chains, recognized.precommit())?;
         let chains = &at_parents;
@@ -2810,9 +2842,9 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
                 Err(why) => return Ok(Err(why)),
             };
         let legs = read.legs(recognized.precommit(), chains);
-        Ok(self
-            .complete_facts(recognized, &read, &legs)?
-            .map(|facts| Established::Facts(Box::new(facts))))
+        let facts = self.complete_facts(recognized, &read, &legs)?;
+        let release = ReleaseReading::of(recognized.preimage().settlement(), read);
+        Ok(facts.map(|facts| (Established::Facts(Box::new(facts)), release)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3236,16 +3268,16 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
         // A Release stands on the cell its vault's kind binds it to (SoFi
         // Amendments S21, S22): the verdict cell, or the start and match
         // cells. Nothing is read for any other operation.
-        let verdict = match exercise.preimage().settlement() {
+        let (verdict, computed_terms) = match exercise.preimage().settlement() {
             SettlementBody::Release {
                 vault_id,
                 verdict_cell,
                 ..
-            } => match self.read_release_cells(vault_id, verdict_cell)? {
-                Ok(read) => Some(read),
+            } => match self.release_cells(vault_id, verdict_cell)? {
+                Ok((read, terms)) => (Some(read), terms),
                 Err(why) => return Ok(Err(why)),
             },
-            SettlementBody::Swap { .. } | SettlementBody::Close { .. } => None,
+            SettlementBody::Swap { .. } | SettlementBody::Close { .. } => (None, None),
         };
         Ok(Ok(LegsRead {
             registration,
@@ -3253,6 +3285,7 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
             walks,
             parent_states,
             verdict,
+            computed_terms,
         }))
     }
 
@@ -3505,15 +3538,29 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
         parent_claim: &ParentClaimRef,
         held: &SofiResolutionClaim,
     ) -> Result<PeerResolvedAdvance, PeerLineageFailure> {
+        Ok(self.peer_position_read(previous, parent_claim, held)?.0)
+    }
+
+    /// [`Self::peer_position`], with what its native resolution read handed
+    /// back beside the advance ([`PositionReading`]): the same reads, in the
+    /// same order, and the same answer. What a conditional carry of the
+    /// position is bound to (`payer_carry::bind_to_conditional`).
+    pub fn peer_position_read(
+        &self,
+        previous: &crate::economic::lineage::ValidatedEconomicRoot,
+        parent_claim: &ParentClaimRef,
+        held: &SofiResolutionClaim,
+    ) -> Result<(PeerResolvedAdvance, PositionReading), PeerLineageFailure> {
         let facts = self.position_facts(previous, held)?;
-        advance_peer_resolved(
+        let advanced = advance_peer_resolved(
             previous,
             &facts.precommit,
             &facts.fulfillment,
             parent_claim,
             &facts.established,
         )
-        .map_err(|e| advance_failure(held.position, e))
+        .map_err(|e| advance_failure(held.position, e))?;
+        Ok((advanced, facts.reading))
     }
 
     /// The trader's OWN position `q`, replayed by a wallet restored from its
@@ -3617,23 +3664,25 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
             .map_err(read)?
             .map_err(|missing| {
                 Incomplete(format!("position {q}: the first leg's cell: {missing:?}"))
-            })?
-            .into_exercise();
-        let exercise = match in_cell {
-            Some(exercise)
+            })?;
+        // The cell-entry id of the exact bytes the cell holds: what a
+        // conditional carry names as the exercise.
+        let in_cell_entry = in_cell.value().map(crate::storage_cell::entry_digest);
+        let (exercise, exercise_entry) = match (in_cell.into_exercise(), in_cell_entry) {
+            (Some(exercise), entry)
                 if derive::fulfillment_id(&exercise.fulfillment().body) == held.fulfillment_id =>
             {
-                exercise
+                (exercise, entry)
             }
             // Another exercise holds the key F names, or none does yet: the
             // position's own exercise is rebuilt from its public objects, and
             // the ladder decides over it exactly as over the exercise in hand
             // (SoFi Amendment S25).
-            Some(..) | None => match self
+            (Some(..) | None, _) => match self
                 .rebuild_exercise(&precommit, &fulfillment)
                 .map_err(read)?
             {
-                Ok(rebuilt) => rebuilt,
+                Ok(rebuilt) => (rebuilt, None),
                 Err(missing) => {
                     return Err(Incomplete(format!(
                         "position {q}: its exercise is not rebuilt from public objects yet: \
@@ -3654,8 +3703,8 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
                 );
             }
         }
-        let established = self
-            .establish_own(&chains, &exercise, &registration)
+        let (established, release) = self
+            .establish_own_read(&chains, &exercise, &registration)
             .map_err(read)?
             .map_err(|why| match why {
                 NotEstablished::Registration(..)
@@ -3674,6 +3723,11 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
                 }
             })?;
         Ok(PositionFacts {
+            reading: PositionReading {
+                exercise_entry,
+                parent: *precommit.parent_claim_ref(),
+                release,
+            },
             precommit,
             fulfillment: fulfillment.body,
             established,
@@ -3681,11 +3735,66 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
     }
 }
 
+/// A Release's cell read, and the computed terms it was read under (none for
+/// a signed escrow vault's verdict cell).
+type ReleaseCells = (EscrowCellRead, Option<super::wire::ComputedEscrowTerms>);
+
 /// What [`Verifier::position_facts`] establishes of one position.
 struct PositionFacts {
     precommit: TraderPrecommitBody,
     fulfillment: TraderFulfillmentBody,
     established: Established,
+    reading: PositionReading,
+}
+
+/// What native resolution read of a conditional position while it resolved
+/// it, handed back as data ([`Verifier::peer_position_read`]): nothing here is
+/// read for it, and nothing decides on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PositionReading {
+    /// The cell-entry id (`storage_cell::entry_digest`) of the exact bytes
+    /// of the exercise the first leg's attempt cell holds, when resolution
+    /// stood on that exercise; none when it stood on one rebuilt from public
+    /// objects (SoFi Amendment S25).
+    pub exercise_entry: Option<D32>,
+    /// The parent `P` names, as Core decoded it from `P`.
+    pub parent: ParentClaimRef,
+    /// For a Release, what its vault's cells read.
+    pub release: Option<ReleaseReading>,
+}
+
+/// What a Release's cells read when native resolution stood on them: the
+/// release's vault and outcome, the read of the cell its vault's kind binds
+/// it to (the verdict cell, or the start and match cells), and for a
+/// computed escrow vault the terms its accepted genesis commits, which the
+/// cells were read under.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseReading {
+    pub vault_id: D32,
+    pub outcome: Vec<u8>,
+    pub read: EscrowCellRead,
+    pub computed_terms: Option<super::wire::ComputedEscrowTerms>,
+}
+
+impl ReleaseReading {
+    /// A Release's reading out of `read`, the reads its facts stood on; none
+    /// for a swap or a close.
+    fn of(settlement: &SettlementBody, read: LegsRead) -> Option<Self> {
+        match (settlement, read.verdict) {
+            (
+                SettlementBody::Release {
+                    vault_id, outcome, ..
+                },
+                Some(cells),
+            ) => Some(Self {
+                vault_id: *vault_id,
+                outcome: outcome.clone(),
+                read: cells,
+                computed_terms: read.computed_terms,
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// Why the advance at `q` refused, as a walk of the trader's lineage reads it.
