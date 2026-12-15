@@ -20,3 +20,5 @@ zkdsl_compiler.workspace = true
 prost = "0.14"
 # The scheme DSM's devices sign with: the reference in src/spx.rs and the program are tested against it.
 dsm-sphincs = { path = "../../../../crates/dsm-sphincs" }
+# The outcome program the production registry runs: the duel port in src/sofi_duel_program.rs is tested against it.
+wildstate-duel = { path = "../../../../crates/wildstate-duel" }
