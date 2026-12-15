@@ -3,10 +3,12 @@
 //! (`research/reserve_vectors/vectors/sofi_range.bin`, its `setup`, `vault` and `escrow` rows).
 //!
 //! The reference (`successor_stream`) reads every accepted row's evidence and states `facts::sofi_successor`: the
-//! digest of the operation's head; the program reads it where the planner cuts it and states the same fact. The
-//! program's read checks what only the evidence holds (the head's lengths, the funding policies' count and each
-//! funding policy, escrow terms' structure and address); what the head's values must satisfy the step's own proof
-//! checks as it lays the head out again from them (`econ_sofi`), so a row refused there is read here and its fact
+//! values digest X of the operation's head (`econ::sofi_values`); the program reads it where the planner cuts it and
+//! states the same fact. The read is the one proof that hashes the head's bytes, so it checks every rule whose bytes
+//! the head holds (`econ::sofi_head_checks`: the envelopes, the state's owner and position, the status, the
+//! reserves, the vault id, a market vault's policy and pair, an escrow's slots), the funding policies' count and each
+//! funding policy, and escrow terms' structure and address. What ties the head to the step (its owner, position and
+//! a setup's root) the step's proof checks through X (`econ_sofi`), so a row refused there is read here and its fact
 //! is one no step proves. Rows refused by what the read checks fail in the program too.
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -110,12 +112,14 @@ fn run_plan(e: &[u8], plan: &Plan, signer: &Signer) -> Result<Vec<usize>, String
         .collect()
 }
 
-/// Every accepted SoFi row's evidence: the program states the reference's fact; the two rows the read itself
-/// refuses (the funding policies' count, a funded token that is not transferable) fail in the program.
+/// Every accepted SoFi row's evidence: the program states the reference's fact; the rows the read itself refuses
+/// (the funding policies' count, a funded token that is not transferable, the reserves not the amounts, a market
+/// policy not the state's, its pair not the funded commits or unordered, escrow terms not at the slots) fail in the
+/// program.
 #[test]
 fn every_accepted_sofi_successor_evidence_states_the_reference_fact() {
     let f = econ::vector_fields(SOFI).expect("the SoFi vector");
-    let mut read = Vec::new();
+    let (mut read, mut refused) = (Vec::new(), Vec::new());
     for r in rows(&f) {
         let cuts = planned_cuts(r.evidence, &BUDGET);
         let plan = Plan::new(r.evidence, &cuts);
@@ -135,12 +139,48 @@ fn every_accepted_sofi_successor_evidence_states_the_reference_fact() {
                 hashed(r.evidence, &plan)
             );
             read.push(r.name);
-        } else if matches!(r.name.as_str(), "r_vault_funding" | "r_vault_nontransferable") {
+        } else if stream::read(r.evidence).is_err() {
             let signed = [0u8; 32];
             let signer = Signer { key: &r.key, signed: &signed, credit: false };
             let why = run_plan(r.evidence, &plan, &signer).expect_err("the program reads what its read refuses");
             eprintln!("SOFI-SUCC {} refused by the read: {}", r.name, &why[..why.len().min(160)]);
+            refused.push(r.name);
         }
     }
     assert_eq!(read, ["a3", "a4", "a5", "a6", "b2", "b3", "x_setup_sig", "x_vault_sig"]);
+    assert_eq!(
+        refused,
+        [
+            "r_vault_amounts",
+            "r_vault_policy",
+            "r_vault_pair",
+            "r_vault_funding",
+            "r_vault_unordered",
+            "r_vault_nontransferable",
+            "r_escrow_terms"
+        ],
+        "the rows the read refuses"
+    );
+}
+
+/// An escrow vault's creation whose genesis state's fee or release slot is not the object its market slot names
+/// (Core: `escrow_creation_write_set`, all three slots the terms): the reference refuses it and the program's read
+/// refuses it at the slots' equality. No vector row has it: an accepted escrow's evidence with one slot byte changed.
+#[test]
+fn an_escrow_whose_fee_or_release_slot_differs_is_refused_by_the_read() {
+    let f = econ::vector_fields(SOFI).expect("the SoFi vector");
+    let row = rows(&f).into_iter().find(|r| r.name == "a4").expect("a4");
+    let summary = stream::read(row.evidence).expect("a4 reads");
+    let stream::Operation::Sofi { span, .. } = summary.operation else { panic!("a4 is a SoFi step") };
+    for (slot, at) in [("fee", 189), ("release", 221)] {
+        let mut e = row.evidence.to_vec();
+        e[span.0 + at + 7] ^= 1;
+        assert!(stream::read(&e).is_err(), "the reference reads an escrow whose {slot} slot differs");
+        let plan = Plan::new(&e, &planned_cuts(&e, &BUDGET));
+        let signed = [0u8; 32];
+        let signer = Signer { key: &row.key, signed: &signed, credit: false };
+        let why = run_plan(&e, &plan, &signer).expect_err("the program reads an escrow whose slots differ");
+        assert!(why.contains("ss_eq"), "{slot}: refused elsewhere than at the slots' equality: {why}");
+        eprintln!("SOFI-SUCC a4, {slot} slot changed: refused by the read: {}", &why[..why.len().min(160)]);
+    }
 }

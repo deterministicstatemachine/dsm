@@ -168,12 +168,13 @@ pub fn create_successor(addr: &D32, c: &D32, od: &D32, key: &[u8; PK_BYTES], sig
 }
 
 /// Research build: the successor evidence at `addr` carries the relationship commitment `c` its fields hash to, and
-/// an operation of digest `od` that is a SoFi setup, market vault creation or escrow vault creation whose head the
-/// read states as `semantic` (`econ::SofiSemantic::digest`: the values `semantic_write_set` takes from the
-/// operation's bytes), its funding policies those of the funded commits, each parsing and transferable; the device's
-/// signature in it, by `key` over `signed`, verifies.
-pub fn sofi_successor(addr: &D32, c: &D32, od: &D32, key: &[u8; PK_BYTES], signed: &D32, semantic: &D32) -> D32 {
-    b3(&[&h(TAG_SOFI_SUCCESSOR, &[]), addr, c, od, key, signed, semantic])
+/// an operation of digest `od` that is a SoFi setup, market vault creation or escrow vault creation whose head meets
+/// every rule whose bytes it holds (`econ::sofi_head_checks`) and states `values` (`econ::sofi_values`: the head's
+/// owner, position, vault, root, amounts and tokens as they lie, its digest, the record's leaf value and the state
+/// leaf value or h0), its funding policies those of the funded commits, each parsing and transferable, an escrow's
+/// terms strict and at its slots' address; the device's signature in it, by `key` over `signed`, verifies.
+pub fn sofi_successor(addr: &D32, c: &D32, od: &D32, key: &[u8; PK_BYTES], signed: &D32, values: &D32) -> D32 {
+    b3(&[&h(TAG_SOFI_SUCCESSOR, &[]), addr, c, od, key, signed, values])
 }
 
 /// Research build: the anchored policy at the commit `policy_commit` (bytes that hash to it under `DSM/policy`) parses

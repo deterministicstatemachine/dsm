@@ -61,6 +61,7 @@ fn the_reference_decides_every_sofi_step_as_core_does() {
                     _ => SofiKind::Escrow,
                 };
                 assert_eq!(s.kind, want, "{row}: the kind");
+                assert_eq!(step.step_values, step.values.x, "{row}: the step's values digest is not the one its read states");
                 assert_eq!(&step.witness.root[..], f[format!("{row}_root").as_str()], "{row}: the root");
                 if let Some(v) = f.get(format!("{row}_vault_id").as_str()) {
                     assert_eq!(&s.vault_id[..], *v, "{row}: the vault");
@@ -68,7 +69,7 @@ fn the_reference_decides_every_sofi_step_as_core_does() {
                 if let Some(r) = f.get(format!("{row}_genesis_root").as_str()) {
                     assert_eq!(&s.root[..], *r, "{row}: the genesis root");
                 }
-                eprintln!("SOFI {row} ({kind}): accepted, {} mutations, head {:02x?}", step.witness.mutations.len(), &step.head[..4]);
+                eprintln!("SOFI {row} ({kind}): accepted, {} mutations, values {:02x?}", step.witness.mutations.len(), &step.values.x[..4]);
                 accepted.push(row);
             }
             Err(why) => {
@@ -103,9 +104,10 @@ fn run(witness: &vault_step::program::Witness, public: [primitives::field::F128;
 }
 
 /// Every accepted SoFi step: the program states the reference's statement. Every step Core refused whose objects
-/// decode, the reference's checks skipped: the program refuses it when the reference's write-set and binding checks
-/// refuse it; otherwise the refusal is the successor read's (the funding policies, the terms) or a signature's, and
-/// the fact the step owes is one no successor evidence proves.
+/// decode, the reference's checks skipped: the program refuses it when the reference's write-set checks refuse it;
+/// when it runs on a step the reference refuses, the values digest X it states is not the one the successor read
+/// states of the head (the head's owner, position or root is not the step's), so the fact it owes is one no
+/// successor evidence proves (`sofi_range`); otherwise the refusal is a signature's.
 #[test]
 fn the_sofi_program_states_every_accepted_step_and_no_refused_one() {
     let f = econ::vector_fields(SOFI).expect("the SoFi vector");
@@ -130,8 +132,10 @@ fn the_sofi_program_states_every_accepted_step_and_no_refused_one() {
                 });
                 match r {
                     Ok(Ok(_)) => {
-                        assert!(!refused_here, "{row}: the program states a step the reference refuses");
-                        eprintln!("SOFI-STEP {row} ({kind}): the step holds; refused by the read or a signature ({verdict})");
+                        let unbound = step.step_values != step.values.x;
+                        assert!(!refused_here || unbound, "{row}: the program states a step the reference refuses, its X the read's");
+                        let said = if refused_here { "its X is not the read's: the owed fact is unprovable" } else { "the step holds; refused by a signature" };
+                        eprintln!("SOFI-STEP {row} ({kind}): {said} ({verdict})");
                     }
                     Ok(Err(e)) => {
                         assert!(refused_here, "{row}: the program refuses a step the reference accepts: {}", &e[..e.len().min(300)]);

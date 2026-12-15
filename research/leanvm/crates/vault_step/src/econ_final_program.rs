@@ -274,8 +274,8 @@ impl Owed {
 }
 
 impl Owed {
-    /// Research build: a SoFi setup's, market vault creation's or escrow vault creation's: the digest of the
-    /// operation's head, which its statement and its successor fact name.
+    /// Research build: a SoFi setup's, market vault creation's or escrow vault creation's: the values digest X
+    /// (`econ::sofi_step_values`), which its statement and its successor fact name.
     pub fn of_sofi(step: &crate::econ::SofiStep<'_>) -> Self {
         let a = &step.authority;
         Self {
@@ -284,7 +284,7 @@ impl Owed {
             successor_addr: step.successor.addr,
             authority_addr: step.manifest.authority_addr,
             witness_addr: step.manifest.witness_addr,
-            policy_commit: step.head,
+            policy_commit: step.step_values,
             to_device: [0; 32],
             to_genesis: [0; 32],
             amount: 0,

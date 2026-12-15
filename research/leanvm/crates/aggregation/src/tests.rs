@@ -204,13 +204,19 @@ const FIRST_PROGRAM_IV: &str = "7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa
 /// (`ef_sofi`); the successor segment reads the three operations (tags 34, 35 and 38: the head's lengths and digest,
 /// a market vault's funding policies, each transferable, an escrow's terms decoded strictly, at the address its three
 /// slots name, and its token's policy), where no step, merge or segment took one: every earlier proof of the second
-/// program is unverifiable under it.
+/// program is unverifiable under it. Changed again so that no byte of a SoFi operation is hashed twice: the
+/// successor read, the one proof holding the head's bytes, checks every rule they hold (`econ::sofi_head_checks`:
+/// envelopes, the state's owner and position, status, reserves, vault id, a market vault's policy and pair, an
+/// escrow's three slots, which nothing required equal before) and computes the Core digests over them (the state and
+/// record leaf values, a setup's h0), and states one values digest X (`econ::sofi_values`) where it stated the head's
+/// digest; the step no longer lays the head out or hashes it, and builds X from the values it checks
+/// (`econ::sofi_step_values`); the merge owes X where it owed the head's digest.
 #[test]
 fn the_economic_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V2), SECOND_PROGRAM_IV);
 }
 
-const SECOND_PROGRAM_IV: &str = "5c2b9e4ac364e89364954f3cd5b97e38a7c6e3d041241d8b540ae35bb5a9a66c";
+const SECOND_PROGRAM_IV: &str = "084cb235571e9cb64ce29011900572c09401dd46bbe353b78ecdb6cba88f86c1";
 
 /// Beta's vault program as the vault engine (`leanvm-b3`, main) computes its IV, measured on main's build.
 const BETA_VAULT_ENGINE_FIRST_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";

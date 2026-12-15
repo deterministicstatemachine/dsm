@@ -271,6 +271,12 @@ const AT_SOFI_COMPUTED: u8 = 31;
 pub const SOFI_SETUP_HEAD: u64 = 247;
 pub const SOFI_VAULT_HEAD: u64 = 551;
 pub const SOFI_ESCROW_HEAD: u64 = 471;
+/// Research build: the bytes the head's step hashes beyond the head's digest (`econ::sofi_values`, and of a
+/// creation `econ::sofi_head_checks`): a setup's setup id, h0, leaf value and values digest; a creation's vault id,
+/// state leaf value, record leaf value and values digest, and a market vault's policy's two digests.
+pub const SOFI_SETUP_DERIVED: u64 = 104 + 32 + 68 + 312;
+pub const SOFI_VAULT_DERIVED: u64 = 72 + 230 + 84 + 312 + 72 + 32;
+pub const SOFI_ESCROW_DERIVED: u64 = 72 + 230 + 84 + 312;
 /// Where the genesis state's market slot lies in a creation's head (the escrow's terms' address must be it).
 pub const SOFI_SLOT_AT: u64 = 157;
 /// Computed escrow terms after their first 68 bytes: the table's rest, the branch count and three fixed branches.
@@ -411,7 +417,7 @@ impl Image {
     pub fn of(s: &State) -> Self {
         let mut image = Self::of_read(s);
         if crate::econ::is_sofi(s.got.kind) && s.got.sofi.is_some() {
-            image.to_device = s.got.sofi_head;
+            image.to_device = s.got.sofi_values.x;
             if matches!(s.at, At::SofiBranches | At::SofiBranch | At::SofiComputed) {
                 image.to_genesis = s.got.terms_slot;
                 image.parse.end = s.got.terms_end;
@@ -967,7 +973,7 @@ impl Image {
                         arm::SOFI_ESCROW
                     }
                 };
-                self.to_device = h(crate::econ::TAG_SOFI_HEAD, &[&span(e, at, self.p - at)]);
+                self.to_device = crate::econ::sofi_values(&span(e, at, self.p - at)).x;
                 arm
             }
             AT_SOFI_BRANCHES => {
@@ -1171,6 +1177,31 @@ fn placeholders(slots: usize) -> Vec<(String, String)> {
     adt.absorb(crate::econ::NS_ESCROW_TERMS);
     out.push(("SS_ADT0_PLACEHOLDER".to_string(), cell_list(&short_stream(&adt, slots))));
     out.extend(pair("SS_KSOFI", &h(crate::facts::TAG_SOFI_SUCCESSOR, &[])));
+    // Research build: the streams of the digests a SoFi head's step computes (econ::sofi_values, sofi_head_checks).
+    let after = |tag: &[u8], more: &[&[u8]]| {
+        let mut x = Hash::tagged(tag);
+        for m in more {
+            x.absorb(m);
+        }
+        cell_list(&short_stream(&x, slots))
+    };
+    use crate::econ as e;
+    let rel_env = [crate::econ::CLASS_TRADER_RELATIONSHIP.to_be_bytes(), 1u16.to_be_bytes()].concat();
+    for (name, tag, more) in [
+        ("SS_VID0", e::TAG_SOFI_VAULT_ID, vec![]),
+        ("SS_VLS0", e::TAG_SOFI_VAULT_LEAF_STATE, vec![]),
+        ("SS_LST0", e::TAG_LEAF_STATE, vec![]),
+        ("SS_MKT0", e::NS_MARKET_POLICY, vec![]),
+        ("SS_MADT0", e::TAG_STORAGE_OBJECT, vec![e::NS_MARKET_POLICY]),
+        ("SS_SID0", e::TAG_SOFI_SETUP_ID, vec![]),
+        ("SS_RG0", e::TAG_SOFI_REL_GENESIS, vec![]),
+        ("SS_RLS0", e::TAG_LEAF_STATE, vec![&rel_env[..]]),
+        ("SS_XS0", e::TAG_SOFI_VALUES[0], vec![]),
+        ("SS_XV0", e::TAG_SOFI_VALUES[1], vec![]),
+        ("SS_XE0", e::TAG_SOFI_VALUES[2], vec![]),
+    ] {
+        out.push((format!("{name}_PLACEHOLDER"), after(tag, &more)));
+    }
     out.extend(pair("SS_PRE0", &crate::econ::PRE_ROOTED[0]));
     out.extend(pair("SS_PRE1", &crate::econ::PRE_ROOTED[1]));
     out
@@ -1314,9 +1345,9 @@ fn weight(before: &Image, after: &Image, step: &Step) -> u64 {
         arm::TEXT => PARSE_WEIGHT * step.take,
         arm::KEY => KEY_WEIGHT * step.take,
         // Research build: a SoFi head's digest, a fifth digest of its bytes; a branch's label and signers compared.
-        arm::SOFI_SETUP => SOFI_SETUP_HEAD,
-        arm::SOFI_VAULT => SOFI_VAULT_HEAD,
-        arm::SOFI_ESCROW => SOFI_ESCROW_HEAD,
+        arm::SOFI_SETUP => SOFI_SETUP_HEAD + SOFI_SETUP_DERIVED,
+        arm::SOFI_VAULT => SOFI_VAULT_HEAD + SOFI_VAULT_DERIVED,
+        arm::SOFI_ESCROW => SOFI_ESCROW_HEAD + SOFI_ESCROW_DERIVED,
         arm::SOFI_BRANCH => PARSE_WEIGHT * 64,
         _ => 0,
     };
@@ -1569,10 +1600,14 @@ fn sofi_hints(e: &[u8], s: &Image, a: u64, w: &mut Streams) {
     // The pre-rooted checks: a market vault's two funded commits; an escrow's terms' token where its terms end (the
     // last signed branch, or the computed terms).
     if a == arm::SOFI_VAULT {
-        for at in [478, 514] {
+        let mut funded = [[0u8; 64]; 2];
+        for (k, at) in [478, 514].into_iter().enumerate() {
             let c: D32 = span(e, s.p + at, 32).try_into().expect("a commit");
             w.push("ss_pre", pre_hint(&c));
+            funded[k][..32].copy_from_slice(&c);
         }
+        // The funded pair strictly ordered.
+        w.push("ss_lt", lt_hint(&funded[0], &funded[1]));
     }
     if a == arm::SOFI_COMPUTED || (a == arm::SOFI_BRANCH && s.parse.chars == 1) {
         w.push("ss_pre", pre_hint(&s.policy_commit));
@@ -1619,7 +1654,7 @@ pub fn stated_fact(e: &[u8], to: &Image, signer: &Signer) -> D32 {
     let read = span(e, 0, to.p + 4 + SIG_BYTES);
     let addr = h(TAG_SUCCESSOR_EVIDENCE, &[&read]);
     if crate::econ::is_sofi(to.kind) {
-        // Research build: a SoFi operation's head's digest (`to_device`).
+        // Research build: what the read states of a SoFi operation for the step (`to_device`, `econ::sofi_values`).
         crate::facts::sofi_successor(&addr, &to.c_dsm_plus, &to.operation_digest, signer.key, signer.signed, &to.to_device)
     } else if to.kind == OP_CREATE_TOKEN {
         crate::facts::create_successor(

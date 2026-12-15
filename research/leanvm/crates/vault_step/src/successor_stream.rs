@@ -618,6 +618,7 @@ pub struct Got {
     /// still to come after the one being read (`policy_commit`), in order.
     pub sofi: Option<SofiSemantic>,
     pub sofi_head: D32,
+    pub sofi_values: crate::econ::SofiValues,
     /// The head's span in the evidence.
     pub sofi_span: (usize, usize),
     pub sofi_next: Vec<D32>,
@@ -763,6 +764,8 @@ pub enum Operation {
     Sofi {
         semantic: SofiSemantic,
         head: D32,
+        /// What the read states of the head for the step (`econ::sofi_values`); its fact names `values.x`.
+        values: crate::econ::SofiValues,
         /// Where the head lies in the evidence: its first byte and the byte after it.
         span: (usize, usize),
     },
@@ -1020,8 +1023,12 @@ impl State {
                         }
                     }
                 };
+                // The head's rules whose bytes it holds, and what the read states of it for the step.
+                let head = &b[head_at as usize..self.p as usize];
+                crate::econ::sofi_head_checks(&semantic, head)?;
                 self.got.sofi = Some(semantic);
-                self.got.sofi_head = crate::reference::h(crate::econ::TAG_SOFI_HEAD, &[&b[head_at as usize..self.p as usize]]);
+                self.got.sofi_values = crate::econ::sofi_values(head);
+                self.got.sofi_head = self.got.sofi_values.head;
                 self.got.sofi_span = (head_at as usize, self.p as usize);
                 Ok(Op::SofiHead)
             }
@@ -1518,6 +1525,7 @@ impl State {
             t if is_sofi(t) => Operation::Sofi {
                 semantic: g.sofi.ok_or(Refused("no operation read"))?,
                 head: g.sofi_head,
+                values: g.sofi_values,
                 span: g.sofi_span,
             },
             _ => return Err(Refused("no operation read")),
@@ -1701,8 +1709,8 @@ pub fn faucet_successor_fact(evidence: &[u8], genesis: &D32, device: &D32, key: 
 pub fn sofi_successor_fact(evidence: &[u8], genesis: &D32, device: &D32, key: &[u8; PK_BYTES]) -> Option<D32> {
     let (s, digest) = accepted(evidence, genesis, device, key)?;
     match s.operation {
-        Operation::Sofi { head, .. } => {
-            Some(crate::facts::sofi_successor(&s.addr, &s.c_dsm_plus, &s.operation_digest, key, &digest, &head))
+        Operation::Sofi { values, .. } => {
+            Some(crate::facts::sofi_successor(&s.addr, &s.c_dsm_plus, &s.operation_digest, key, &digest, &values.x))
         }
         _ => None,
     }

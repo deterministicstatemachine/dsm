@@ -1937,10 +1937,14 @@ pub const TAG_SOFI_VAULT_CREATION_KEY: &[u8] = b"DSM/sofi/vault-creation-key/v1"
 /// The namespaces of a market policy object and of escrow terms (`immutable_addr`).
 pub const NS_MARKET_POLICY: &[u8] = b"DSM/market-policy-object/v1";
 pub const NS_ESCROW_TERMS: &[u8] = b"DSM/escrow/terms-object/v1";
-/// Research build: the tag of what the successor read states of a SoFi operation for the step: the digest of the
-/// operation's head, its bytes from its tag through its fixed-layout fields (`sofi_head_bytes`). No Core tag: the
-/// bytes are Core's, the digest is the proofs' binding of them.
+/// Research build: the tag of the digest of a SoFi operation's head, its bytes from its tag through its
+/// fixed-layout fields, which the successor read computes (the one proof holding those bytes) and names inside the
+/// values it states ([`sofi_values`]), for the program that later reads the vault's fields (V3). No Core tag.
 pub const TAG_SOFI_HEAD: &[u8] = b"DSM/research/sofi-operation-head/v1";
+/// Research build: the tags of what the successor read states of a SoFi operation for the step, by kind (a setup,
+/// a market vault's creation, an escrow vault's creation): [`sofi_values`]. No Core tag.
+pub const TAG_SOFI_VALUES: [&[u8]; 3] =
+    [b"DSM/economic-sofi-values/s/v1", b"DSM/economic-sofi-values/m/v1", b"DSM/economic-sofi-values/e/v1"];
 
 pub const CLASS_SOFI_SETUP_BODY: u16 = 0x0036;
 pub const CLASS_VAULT_GENESIS_PREIMAGE: u16 = 0x005A;
@@ -2208,10 +2212,8 @@ pub fn carried_policy_commits(funded: &[D32]) -> Vec<D32> {
 }
 
 /// What the successor read states of a market vault's creation from its operation's fields up to its funding
-/// policies (`semantic_write_set`'s SofiVaultCreate arm): the preimage and the record decode. The carried market
-/// policy's checks (the object the state commits, canonical, its pair the funded commits) are the step's
-/// ([`sofi_market`]): the step program lays the policy out from the funded commits and computes its address, as
-/// the successor read does not. Answers the semantic and the commits whose policies must follow.
+/// policies (`semantic_write_set`'s SofiVaultCreate arm): the preimage and the record decode. The rest of the head's
+/// checks are [`sofi_head_checks`]'s. Answers the semantic and the commits whose policies must follow.
 pub fn sofi_vault_head(preimage: &[u8], creation: &[u8], _market: &[u8], fa: &D32, fb: &D32) -> Checked<(SofiSemantic, Vec<D32>)> {
     let state = vault_preimage(preimage)?;
     let (vault_id, root, amount_a, amount_b) = vault_creation(creation)?;
@@ -2273,6 +2275,73 @@ pub fn sofi_escrow_head(preimage: &[u8], creation: &[u8], terms: &[u8]) -> Check
         terms_kind,
     };
     Ok((semantic, carried_policy_commits(&[token])))
+}
+
+/// Research build: what the successor read states of a SoFi operation for the step, each computed from the head's
+/// bytes as they lie, in the read (the one proof holding them), so no other proof hashes a range of them again:
+/// - `head`: H(TAG_SOFI_HEAD ‖ 0 ‖ head), for the program that later reads the vault's fields;
+/// - `leaf`: the record's leaf value, H(TAG_LEAF_STATE ‖ 0 ‖ its state's bytes): a creation's the record's own bytes
+///   (head 315..399), a setup's `00 4D 00 01 ‖ v ‖ h0`;
+/// - `aux`: a creation's state leaf value H(vault-leaf-state ‖ 0 ‖ head 81..311), a setup's `h0` =
+///   H(rel-genesis ‖ 0 ‖ H(setup-id ‖ 0 ‖ head 9..113));
+/// - `x`: the one digest the read's fact names, H(TAG_SOFI_VALUES[kind] ‖ 0 ‖ G ‖ D ‖ p ‖ v ‖ root ‖ a ‖ b ‖ token_a
+///   ‖ token_b ‖ head ‖ leaf ‖ aux), every field as the head carries it: a creation's G ‖ D ‖ p (head 9..81),
+///   v ‖ R_0 ‖ a ‖ b (319..399), a market vault's funded commits (479, 515), an escrow's terms' token (407) and zeros;
+///   a setup's G ‖ D ‖ p ‖ v (9..113), R_T^setup (145) and zeros. The step builds the same digest from the values it
+///   checks ([`sofi_step_values`]); the merge holds the two equal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SofiValues {
+    pub x: D32,
+    pub head: D32,
+    pub leaf: D32,
+    pub aux: D32,
+}
+
+/// [`SofiValues`] of a SoFi operation's head (its tag first), as its bytes lie: nothing checked.
+pub fn sofi_values(head: &[u8]) -> SofiValues {
+    let mut padded = head.to_vec();
+    padded.resize(SOFI_HEAD_MAX, 0);
+    let at = |from: usize, n: usize| &padded[from..from + n];
+    let digest = h(TAG_SOFI_HEAD, &[head]);
+    let zeros = [0u8; 80];
+    if head.first() == Some(&OP_SOFI_SETUP) {
+        let h0 = sofi_rel_genesis(&h(TAG_SOFI_SETUP_ID, &[at(9, 104)]));
+        let leaf = h(TAG_LEAF_STATE, &[&CLASS_TRADER_RELATIONSHIP.to_be_bytes(), &1u16.to_be_bytes(), at(81, 32), &h0]);
+        let x = h(TAG_SOFI_VALUES[0], &[at(9, 104), at(145, 32), &zeros, &digest, &leaf, &h0]);
+        return SofiValues { x, head: digest, leaf, aux: h0 };
+    }
+    let aux = h(TAG_SOFI_VAULT_LEAF_STATE, &[at(81, 230)]);
+    let leaf = h(TAG_LEAF_STATE, &[at(315, 84)]);
+    let (k, tokens) = if head.first() == Some(&OP_SOFI_VAULT_CREATE) {
+        (1, [at(479, 32), at(515, 32)].concat())
+    } else {
+        (2, [at(407, 32), &zeros[..32]].concat())
+    };
+    let x = h(TAG_SOFI_VALUES[k], &[at(9, 72), at(319, 80), &tokens, &digest, &leaf, &aux]);
+    SofiValues { x, head: digest, leaf, aux }
+}
+
+/// The longest SoFi head (a market vault's creation).
+pub const SOFI_HEAD_MAX: usize = 551;
+
+/// What the successor read checks of a creation's head beyond its decoding, every rule whose bytes the head holds
+/// (`semantic_write_set`'s SofiVaultCreate and EscrowVaultCreate arms): the vault is H(vault-id ‖ 0 ‖ G ‖ D ‖ p) of
+/// the head's own owner and position; the record's amounts are the genesis reserves; a market vault's carried policy
+/// is the object the state's market slot names, canonical, its pair the funded commits ([`sofi_market`]). A setup's
+/// head has none.
+pub fn sofi_head_checks(s: &SofiSemantic, head: &[u8]) -> Checked<()> {
+    if s.kind == SofiKind::Setup {
+        return Ok(());
+    }
+    require(
+        s.vault_id == sofi_vault_id(&s.owner_genesis, &s.owner_device, s.position),
+        "the creation record names another vault",
+    )?;
+    require((s.amount_a, s.amount_b) == (s.state.reserve_a, s.state.reserve_b), "the funded amounts are not the genesis reserves")?;
+    if s.kind == SofiKind::Vault {
+        sofi_market(s, head)?;
+    }
+    Ok(())
 }
 
 /// `sofi::derive::setup_id`, `rel_genesis`, `rel_key`, `vault_id`, `vault_state_key`, `vault_creation_key`.
@@ -2419,10 +2488,11 @@ pub struct SofiStep<'a> {
     pub witness: SofiWitness,
     pub successor: crate::successor_stream::Summary,
     pub semantic: SofiSemantic,
-    /// `H(TAG_SOFI_HEAD ‖ 0 ‖ the operation's head)`, as the read states it.
-    pub head: D32,
-    /// The head's bytes, from the successor evidence: the step program lays them out again.
-    pub head_bytes: &'a [u8],
+    /// What the successor read states of the operation's head ([`sofi_values`]).
+    pub values: SofiValues,
+    /// The values digest the step program builds from what it checks ([`sofi_step_values`]): its statement's and
+    /// its owed successor fact's; equal to `values.x` exactly when the head is the step's.
+    pub step_values: D32,
     pub authority: Authority,
     pub sign_digest: D32,
     pub owed: [Signed<'a>; 4],
@@ -2442,7 +2512,7 @@ pub fn sofi_step_decoded<'a>(i: &StepInputs<'a>) -> Checked<SofiStep<'a>> {
     let witness = sofi_witness(i.witness)?;
     require(witness.addr == manifest.witness_addr, "the witness is not at the manifest's address")?;
     let successor = crate::successor_stream::read(i.successor)?;
-    let crate::successor_stream::Operation::Sofi { semantic, head, span } = successor.operation else {
+    let crate::successor_stream::Operation::Sofi { semantic, values, .. } = successor.operation else {
         return Err(Refused("not a SoFi step"));
     };
     let sign_digest = crate::successor_stream::signed(&successor, &i.genesis, &i.device);
@@ -2454,8 +2524,9 @@ pub fn sofi_step_decoded<'a>(i: &StepInputs<'a>) -> Checked<SofiStep<'a>> {
         signed(authority.delegated_key, authority.transition_sign_digest, transition_signature),
         signed(authority.key, sign_digest, successor_signature),
     ];
-    let head_bytes = &i.successor[span.0..span.1];
-    Ok(SofiStep { claim, manifest, witness, successor, semantic, head, head_bytes, authority, sign_digest, owed })
+    let mut step = SofiStep { claim, manifest, witness, successor, semantic, values, step_values: [0; 32], authority, sign_digest, owed };
+    step.step_values = sofi_step_values(&step, i.position_prev);
+    Ok(step)
 }
 
 /// The leaves the semantic write set writes, as (key, node before, node after) for each expected mutation, by role:
@@ -2538,20 +2609,17 @@ pub fn sofi_step_unsigned<'a>(i: &StepInputs<'a>) -> Checked<SofiStep<'a>> {
         }
         SofiKind::Vault | SofiKind::Escrow => {
             require((s.owner_genesis, s.owner_device) == (i.genesis, i.device), "a creation debits its own owner's balances")?;
-            require(s.vault_id == sofi_vault_id(&i.genesis, &i.device, s.position), "the creation record names another vault")?;
-            if s.kind == SofiKind::Vault {
-                require((s.amount_a, s.amount_b) == (s.state.reserve_a, s.state.reserve_b), "the funded amounts are not the genesis reserves")?;
-            } else {
+            // The vault id, the reserves and a market vault's policy are the read's ([`sofi_head_checks`]).
+            if s.kind == SofiKind::Escrow {
                 require(
-                    s.amount_a != 0 && s.amount_a == s.state.reserve_a && s.amount_b == 0 && s.state.reserve_b == 0,
+                    s.amount_a != 0 && s.amount_b == 0,
                     "an escrow creation funds a non-zero stake in reserve_a and nothing else",
                 )?;
             }
             require(s.position == claim.position, "the creation names a position other than the one it lands at")?;
             require(s.root == sofi_genesis_root(&s.vault_id, &s.state), "the creation record states a genesis root the state does not derive")?;
             if s.kind == SofiKind::Vault {
-                sofi_market(s, step.head_bytes)?;
-                require(s.token_a < s.token_b && s.amount_a != 0 && s.amount_b != 0, "a market vault's legs")?;
+                require(s.amount_a != 0 && s.amount_b != 0, "a market vault's legs")?;
             }
         }
     }
@@ -2571,6 +2639,40 @@ pub fn sofi_step_unsigned<'a>(i: &StepInputs<'a>) -> Checked<SofiStep<'a>> {
         require(s.root == witness.root, "the setup's R_T^setup is not the root its own transition produces")?;
     }
     Ok(step)
+}
+
+/// Research build: the values digest the step program builds ([`sofi_values`]'s `x`) from what it checks: the
+/// register's genesis and device, the position it advances from (a setup) or lands at (a creation), its own root
+/// after (a setup's R_T^setup), and the read's vault, genesis root, amounts, funded commits, head digest, leaf value
+/// and aux, which it takes as hints. Equal to the read's `x` exactly when the head's owner, position and setup root
+/// are the register's, the position's and the transition's: the merge holds the step's equal to the read's fact.
+pub fn sofi_step_values(step: &SofiStep<'_>, position_prev: u64) -> D32 {
+    let s = &step.semantic;
+    let v = &step.values;
+    let (g, d) = (&step.claim.genesis, &step.claim.device);
+    match s.kind {
+        SofiKind::Setup => h(
+            TAG_SOFI_VALUES[0],
+            &[g, d, &position_prev.to_be_bytes(), &s.vault_id, &step.witness.root, &[0u8; 80], &v.head, &v.leaf, &v.aux],
+        ),
+        k => h(
+            TAG_SOFI_VALUES[k as usize],
+            &[
+                g,
+                d,
+                &step.claim.position.to_be_bytes(),
+                &s.vault_id,
+                &s.root,
+                &s.amount_a.to_be_bytes(),
+                &s.amount_b.to_be_bytes(),
+                &s.token_a,
+                if k == SofiKind::Escrow { &[0u8; 32] } else { &s.token_b },
+                &v.head,
+                &v.leaf,
+                &v.aux,
+            ],
+        ),
+    }
 }
 
 /// The SoFi step as a peer decides it: `sofi_step_unsigned`, and each owed signature verifies (the device's over the

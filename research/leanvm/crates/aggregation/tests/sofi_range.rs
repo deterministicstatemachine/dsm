@@ -464,7 +464,7 @@ fn no_refused_sofi_step_has_a_proof() {
             &step.successor.operation_digest,
             &key,
             &signed,
-            &step.head,
+            &step.step_values,
         );
         let r = succ::prove::<StableProver>(i.successor, key, signed, Of::Debit).map(|p| p.facts.0.economic.expect("a list").network);
         let owed_proven = r.as_ref().ok() == Some(&vault_step::facts::list(&[owed]));

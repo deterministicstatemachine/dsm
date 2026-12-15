@@ -5,8 +5,9 @@
 //! the step's facts as the reference (`econ::sofi_step_unsigned`) derives them:
 //! `H("DSM/economic-sofi-statement/v1", genesis ‖ device ‖ u64_be(position) ‖ root_prev ‖ root ‖ manifest_addr ‖
 //! operation_digest ‖ head ‖ C_dsm+ ‖ substrate_sign_digest ‖ successor_addr ‖ authority_position ‖ authority_addr ‖
-//! witness_addr)`, `head` the digest of the operation's head (`econ::TAG_SOFI_HEAD`), which the step's successor fact
-//! names (`facts::sofi_successor`).
+//! witness_addr)`, `head` here the values digest X (`econ::sofi_step_values`), which the step's successor fact names
+//! (`facts::sofi_successor`): the successor read computes it from the operation's bytes (`econ::sofi_values`), the
+//! one proof that hashes them, and this program from the values it checks, so it hashes none of them.
 use crate::econ::{SofiKind, SofiLeaf, SofiStep};
 use crate::program::{Witness, cells, digits_u128};
 use crate::reference::{D32, h};
@@ -26,31 +27,21 @@ pub fn parts() -> (String, String) {
 pub fn placeholders() -> BTreeMap<String, String> {
     use crate::econ as e;
     assert_eq!(TAG_SOFI_STATEMENT.len(), 30, "the statement's offsets are fixed by its tag's length");
-    assert_eq!(e::TAG_SOFI_HEAD.len(), 35, "the head's offset is fixed by its tag's length");
-    for (tag, n) in [
-        (e::TAG_SOFI_SETUP_ID, 20),
-        (e::TAG_SOFI_REL_GENESIS, 23),
-        (e::TAG_SOFI_VAULT_ID, 20),
-        (e::TAG_SOFI_VAULT_STATE_KEY, 27),
-        (e::TAG_SOFI_VAULT_LEAF_STATE, 28),
-        (e::NS_MARKET_POLICY, 27),
-        (e::TAG_STORAGE_OBJECT, 18),
-    ] {
+    for (tag, n) in [(e::TAG_SOFI_VAULT_STATE_KEY, 27), (e::TAG_SOFI_VALUES[0], 29)] {
         assert_eq!(tag.len(), n, "the program's offsets are fixed by its tags' lengths");
+    }
+    // The values tags differ only in the kind's letter, at byte 25 (`SF_KIND_AT`): s, m, e.
+    for (k, letter) in [b's', b'm', b'e'].into_iter().enumerate() {
+        let (t, t0) = (e::TAG_SOFI_VALUES[k], e::TAG_SOFI_VALUES[0]);
+        assert!(t.len() == t0.len() && t[25] == letter && (0..t.len()).all(|i| i == 25 || t[i] == t0[i]), "the values tags");
     }
     let list = crate::program::byte_list;
     BTreeMap::from([
         ("SF_TAG_STATEMENT_PLACEHOLDER".to_string(), list(TAG_SOFI_STATEMENT)),
-        ("SF_TAG_HEAD_PLACEHOLDER".to_string(), list(e::TAG_SOFI_HEAD)),
-        ("SF_TAG_SETUP_ID_PLACEHOLDER".to_string(), list(e::TAG_SOFI_SETUP_ID)),
-        ("SF_TAG_REL_GENESIS_PLACEHOLDER".to_string(), list(e::TAG_SOFI_REL_GENESIS)),
+        ("SF_TAG_VALUES_PLACEHOLDER".to_string(), list(e::TAG_SOFI_VALUES[0])),
         ("SF_TAG_REL_KEY_PLACEHOLDER".to_string(), list(e::TAG_SOFI_REL_KEY)),
-        ("SF_TAG_VAULT_ID_PLACEHOLDER".to_string(), list(e::TAG_SOFI_VAULT_ID)),
         ("SF_TAG_STATE_KEY_PLACEHOLDER".to_string(), list(e::TAG_SOFI_VAULT_STATE_KEY)),
-        ("SF_TAG_STATE_LEAF_PLACEHOLDER".to_string(), list(e::TAG_SOFI_VAULT_LEAF_STATE)),
         ("SF_TAG_CREATION_KEY_PLACEHOLDER".to_string(), list(e::TAG_SOFI_VAULT_CREATION_KEY)),
-        ("SF_NS_MARKET_PLACEHOLDER".to_string(), list(e::NS_MARKET_POLICY)),
-        ("SF_TAG_OBJECT_PLACEHOLDER".to_string(), list(e::TAG_STORAGE_OBJECT)),
     ])
 }
 
@@ -67,7 +58,7 @@ pub fn sofi_statement(step: &SofiStep<'_>, root_prev: &D32) -> D32 {
             &step.witness.root,
             &m.addr,
             &s.operation_digest,
-            &step.head,
+            &step.step_values,
             &s.c_dsm_plus,
             &step.sign_digest,
             &m.successor_addr,
@@ -78,20 +69,9 @@ pub fn sofi_statement(step: &SofiStep<'_>, root_prev: &D32) -> D32 {
     )
 }
 
-fn d32(bytes: &[u8]) -> D32 {
-    bytes.try_into().expect("32 bytes")
-}
-
-/// The digits of bytes as the operation carries them (two a byte, the low one first).
-fn byte_digits(bytes: &[u8]) -> Vec<F128> {
-    let v = bytes.iter().rev().fold(0u128, |a, b| (a << 8) | u128::from(*b));
-    digits_u128(v, 2 * bytes.len())
-}
-
 /// A SoFi step's hint streams, in the order the program pops them, and its public input.
 pub fn sofi_hints(step: &SofiStep<'_>, position_prev: u64, root_prev: &D32, witness: &[u8]) -> (Witness, [F128; 2]) {
     let (s, m, w, se) = (&step.successor, &step.manifest, &step.witness, &step.semantic);
-    let hb = step.head_bytes;
     let (g, d) = (&step.claim.genesis, &step.claim.device);
     let mut streams: BTreeMap<&str, Vec<Vec<F128>>> = BTreeMap::new();
     let mut put = |name: &'static str, v: Vec<F128>| streams.entry(name).or_default().push(v);
@@ -100,9 +80,11 @@ pub fn sofi_hints(step: &SofiStep<'_>, position_prev: u64, root_prev: &D32, witn
     let zero = [0u8; 32];
     let setup = se.kind == SofiKind::Setup;
     let escrow = se.kind == SofiKind::Escrow;
-    let at = |from: usize, n: usize| -> &[u8] { &hb[from..from + n] };
-    let (claim_ref, key0, key1) = if setup { (d32(at(113, 32)), d32(at(183, 32)), d32(at(215, 32))) } else { (zero, zero, zero) };
-    let y = if escrow { d32(at(439, 32)) } else { zero };
+    // A setup funds nothing; an escrow no b (X carries zeros there).
+    let token_a = if setup { zero } else { se.token_a };
+    let token_b = if setup || escrow { zero } else { se.token_b };
+    let r0 = if setup { zero } else { se.root };
+    let v = &step.values;
     for value in [
         g,
         d,
@@ -114,17 +96,13 @@ pub fn sofi_hints(step: &SofiStep<'_>, position_prev: u64, root_prev: &D32, witn
         &m.witness_addr,
         &step.claim.storage_set_id,
         &s.operation_digest,
-        &se.token_a,
-        &se.token_b,
+        &token_a,
+        &token_b,
         &se.vault_id,
-        &claim_ref,
-        &key0,
-        &key1,
-        &se.state.market_policy,
-        &se.state.fee_policy,
-        &se.state.release_policy,
-        &se.state.storage_set_id,
-        &y,
+        &r0,
+        &v.head,
+        &v.leaf,
+        &v.aux,
     ] {
         put("es_value", cells(value).to_vec());
     }
@@ -139,16 +117,12 @@ pub fn sofi_hints(step: &SofiStep<'_>, position_prev: u64, root_prev: &D32, witn
             .unwrap_or(0)
     };
     let (after_a, after_b) = if setup { (0, 0) } else { (after(&se.token_a), if escrow { 0 } else { after(&se.token_b) }) };
-    for v in [position_prev, se.amount_a, se.amount_b, after_a, after_b, se.state.generation] {
-        put("es_digits", digits_u128(u128::from(v), 16));
+    let (amount_a, amount_b) = if setup { (0, 0) } else { (se.amount_a, se.amount_b) };
+    for n in [position_prev, amount_a, amount_b, after_a, after_b] {
+        put("es_digits", digits_u128(u128::from(n), 16));
     }
-    let four = |from: usize, on: bool| byte_digits(if on { at(from, 4) } else { &[0u8; 4] });
-    put("es_digits", four(399, escrow));
-    put("es_digits", four(547, se.kind == SofiKind::Vault));
-    put("es_digits", four(403, escrow));
     // A balance after of zero is a leaf removed (for a leg a kind does not have, both are zero and never read).
     put("sf_gone", vec![bit(after_a == 0), bit(after_b == 0)]);
-    put("sf_status", vec![bit(se.state.status == crate::econ::VAULT_STATUS_RETIRED)]);
     // The role of each place: 0 the debit of a, 1 the debit of b, 2 the record.
     let role = |leaf: &SofiLeaf| match leaf {
         SofiLeaf::Balance { asset, .. } if *asset == se.token_a && !setup => 0usize,
@@ -171,9 +145,6 @@ pub fn sofi_hints(step: &SofiStep<'_>, position_prev: u64, root_prev: &D32, witn
         1 => crate::econ::balance_key(g, d, &se.token_b),
         _ => record_key,
     };
-    if se.kind == SofiKind::Vault {
-        put("es_meet", crate::econ_program::meet(&se.token_a, &se.token_b));
-    }
     for k in 1..roles.len() {
         put("es_meet", crate::econ_program::meet(&key(roles[k - 1]), &key(roles[k])));
     }

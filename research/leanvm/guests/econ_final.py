@@ -663,8 +663,8 @@ def ef_carry(step, sd0, sd1, carry):
                     oh[GEN] = a1
             else:
                 if sofi == 1:
-                    # A SoFi step's statement (econ_sofi_program::sofi_statement): the common fields and the digest
-                    # of the operation's head (ov cells 10-11, bound by the hash).
+                    # A SoFi step's statement (econ_sofi_program::sofi_statement): the common fields and the values
+                    # digest X (econ.rs, sofi_step_values; ov cells 10-11, bound by the hash).
                     for k in unroll(0, 31):
                         fm[GEN ** k] = EF_TAG_SOFI[k]
                     fo_put32(fm, 31, step[GEN ** 4], step[GEN ** 5])
@@ -685,8 +685,9 @@ def ef_carry(step, sd0, sd1, carry):
                     assert so0 == step[GEN ** 32]
                     assert so1 == step[GEN ** 33]
                     # F_ss (facts::sofi_successor): the evidence at the successor address carries C and the step's
-                    # operation digest, and that operation's head is the one the statement names, its funding
-                    # policies and an escrow's terms as the operation needs them.
+                    # operation digest, and that operation's head states the X the statement names (the read computes
+                    # it from the head's bytes, the step from the values it checks), its funding policies and an
+                    # escrow's terms as the operation needs them.
                     fub[1] = FX_KSOFI0
                     fub[GEN] = FX_KSOFI1
                     fub[GEN ** 2] = ov[GEN ** 4]
