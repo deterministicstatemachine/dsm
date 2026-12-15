@@ -93,7 +93,7 @@ pub(super) fn vault_cells(vaults: &[claims::VaultChain]) -> Vec<F128> {
 /// digests in [`claims::EconomicStatement::digests`]' order.
 pub(super) const ECON_CELLS: usize = 2 + 18 * 2;
 
-fn econ_cells(e: &EconomicStatement) -> Vec<F128> {
+pub(super) fn econ_cells(e: &EconomicStatement) -> Vec<F128> {
     use vault_step::program::cells;
     [F128::from(u128::from(e.kind.mark())), digits_cell(e.position)]
         .into_iter()
@@ -186,11 +186,20 @@ pub(super) fn statement_digest(
         claim_list_digest(claims.lean_sphincs.iter().map(lean_sphincs_claim_cells)),
         hash_to_scalars(&verifier::da::digest(claims.da_commitment)),
     ];
+    // Measurement only (econ-cross): the other program's seed and the claim on its bytecode, after the deferred cells.
+    let cross: Vec<F128> = match &defer.cross {
+        #[cfg(feature = "econ-cross")]
+        Some(x) => fs_seed(super::cross::other(version)).into_iter().chain(x.cells()).collect(),
+        #[cfg(not(feature = "econ-cross"))]
+        Some(_) => unreachable!("a cross claim without econ-cross"),
+        None => vec![],
+    };
     cell_hash(
         header
             .into_iter()
             .flatten()
             .chain(slot_cells(version, &claims.vaults, economic))
-            .chain(defer.cells()),
+            .chain(defer.cells())
+            .chain(cross),
     )
 }

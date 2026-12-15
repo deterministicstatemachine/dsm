@@ -29,7 +29,18 @@ pub(super) fn guest_source(version: GuestVersion) -> &'static str {
             GuestVersion::V2 | GuestVersion::V3 => UNIFIED.get_or_init(|| unified_source(&second_source(first))),
         };
     }
-    #[cfg(not(feature = "econ-unify"))]
+    // Measurement only (econ-cross): each program its own, the other's child verified in the recursion (`cross.rs`).
+    #[cfg(feature = "econ-cross")]
+    {
+        return match version {
+            GuestVersion::V1 => first,
+            GuestVersion::V2 => SECOND.get_or_init(|| super::cross::node_patches(cross_second(&second_source(first)))),
+            GuestVersion::V3 => THIRD.get_or_init(|| {
+                super::cross::third_patches(super::cross::node_patches(third_source(&second_source(first))))
+            }),
+        };
+    }
+    #[cfg(not(any(feature = "econ-unify", feature = "econ-cross")))]
     match version {
         GuestVersion::V1 => first,
         GuestVersion::V2 => SECOND.get_or_init(|| second_source(first)),
@@ -83,6 +94,18 @@ fn unified_source(second: &str) -> String {
     }
     source
 }
+
+/// Measurement only (econ-cross): the second program with its conditional parent a verified child of the third.
+#[cfg(feature = "econ-cross")]
+fn cross_second(second: &str) -> String {
+    assert_eq!(second.matches(EC_COND_DEF).count(), 1, "the second program's conditional parent");
+    let second = second.replacen(EC_COND_DEF, "", 1);
+    assert_eq!(second.matches(super::cross::EC_COND_ARM).count(), 1, "the step's conditional parent arm");
+    second.replacen(super::cross::EC_COND_ARM, super::cross::EC_COND_CHILD, 1)
+}
+
+#[cfg(all(feature = "econ-unify", feature = "econ-cross"))]
+compile_error!("econ-unify and econ-cross measure two different designs: enable one");
 
 /// Where the carry's trader parent child goes: after the authority fact is hashed.
 #[cfg(feature = "econ-unify")]

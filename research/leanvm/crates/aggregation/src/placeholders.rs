@@ -213,14 +213,15 @@ pub(super) fn placeholder_map(version: GuestVersion, kbc: usize) -> BTreeMap<Str
     ph.set("BUS_MIN_MU", bus_min_mu);
     field_placeholders(&mut ph);
     opening_placeholders(&mut ph, kbc, max_log_inv_rate(version));
-    bytecode_placeholders(&mut ph, &sides, kbc);
+    bytecode_placeholders(&mut ph, &sides, kbc, version);
     da_placeholders(&mut ph);
     signature_placeholders(&mut ph);
     // Research build (S2): the second program names a conditional carry of the third as a step's parent by the
     // parent's statement digest, rebuilt under the third program's seed with an economic node's header
     // (`conditional::third_header`). The third program's source has none of these (the economic slot is not in it).
     // Measurement only (econ-unify): one program, no third seed (the conditional parent is a verified child).
-    if version == GuestVersion::V2 && !cfg!(feature = "econ-unify") {
+    // Measurement only (econ-cross): the conditional parent is a verified child of the third program; no third seed.
+    if version == GuestVersion::V2 && !cfg!(feature = "econ-unify") && !cfg!(feature = "econ-cross") {
         let h = super::conditional::third_header();
         for (name, cell) in ["V3_SEED_0", "V3_SEED_1", "V3_XD_0", "V3_XD_1", "V3_DA_0", "V3_DA_1"].into_iter().zip(h) {
             ph.set(name, cell);
@@ -901,7 +902,7 @@ fn opening_placeholders(ph: &mut Placeholders, kbc: usize, max_rate: usize) {
 }
 
 /// The stacked bytecode's claim, the batch's seed, and the statement's layout.
-fn bytecode_placeholders(ph: &mut Placeholders, sides: &[Vec<Block>; 3], kbc: usize) {
+fn bytecode_placeholders(ph: &mut Placeholders, sides: &[Vec<Block>; 3], kbc: usize, version: GuestVersion) {
     ph.set("BYTECODE_LOG", kbc);
     // The stacked bytecode: an encoding column per side for each two public coordinates, aligned with the bus
     // tuple, so their slots span the fingerprint's own bits. The defer region is
@@ -922,7 +923,17 @@ fn bytecode_placeholders(ph: &mut Placeholders, sides: &[Vec<Block>; 3], kbc: us
     }
     // A child's words: its statement's two, its fresh claims, and its carried claims' cells (the bytecode's, then the
     // matrix point and its two values).
-    let child_words = 2 + defer_size + kbc + BUS_BITS + 1 + super::deferred::MATRIX_VARS + 2;
+    #[cfg_attr(not(feature = "econ-cross"), allow(unused_mut))]
+    let mut child_words = 2 + defer_size + kbc + BUS_BITS + 1 + super::deferred::MATRIX_VARS + 2;
+    // Measurement only (econ-cross): the other bytecode claim (point, value) and whether the child is of the other
+    // program, in the second and third programs (`cross.rs`).
+    #[cfg(feature = "econ-cross")]
+    if super::cross::on(version) {
+        child_words += kbc + BUS_BITS + 1 + 1;
+        ph.set("XP_CROSS_MARK", super::cross::cross_mark(version));
+    }
+    #[cfg(not(feature = "econ-cross"))]
+    let _ = version;
     ph.set(
         "AGG_CHILD_PAD",
         child_words.next_multiple_of(RATE_SCALARS) - child_words,

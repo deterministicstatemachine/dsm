@@ -475,6 +475,23 @@ fn aggregate_node<P: Prover>(
         return Err(AggregateError::InvalidChild);
     }
     assert!(version != GuestVersion::V1 || child_economic.iter().all(Option::is_none));
+    // Each child is a proof of this program or (econ-cross) of the other economic program.
+    let program_of = |i: usize| children[i].1.program;
+    #[cfg(feature = "econ-cross")]
+    let cross_on = super::cross::on(version);
+    #[cfg(not(feature = "econ-cross"))]
+    let cross_on = false;
+    let is_cross = |i: usize| program_of(i) != version;
+    #[cfg(feature = "econ-cross")]
+    if children.iter().any(|(_, p)| {
+        p.program != version && (!cross_on || p.program != super::cross::other(version))
+            || p.cross_point.len() != super::proof::cross_vars(p.program)
+    }) {
+        return Err(AggregateError::InvalidChild);
+    }
+    if !cross_on && (0..children.len()).any(is_cross) {
+        return Err(AggregateError::InvalidChild);
+    }
     // The third program does SoFi work and nothing else; no other program does any.
     assert_eq!(version == GuestVersion::V3, sofi.is_some());
     // Two proofs at once would share the pool and hold both proofs' memory.
@@ -541,29 +558,56 @@ fn aggregate_node<P: Prover>(
     // builds the guest's witness from, and fails only on a proof it cannot walk.
     let _span = tracing::info_span!("Replay children").entered();
     let carried_points: Vec<Vec<F128>> = children.iter().map(|(_, proof)| proof.bytecode_point.clone()).collect();
-    let carried_sums = bytecode_sums::<P>(version, &carried_points);
+    // Each child's sums over the bytecode of the program it is a proof of.
+    let sums_of = |of: &dyn Fn(usize) -> GuestVersion, points: &[Vec<F128>]| -> Vec<Vec<F128>> {
+        points
+            .iter()
+            .enumerate()
+            .map(|(i, point)| bytecode_sums::<P>(of(i), std::slice::from_ref(point)).remove(0))
+            .collect()
+    };
+    let carried_sums = if cross_on {
+        sums_of(&program_of, &carried_points)
+    } else {
+        bytecode_sums::<P>(version, &carried_points)
+    };
     let carried_matrix: Vec<DeferredMatrixClaim> = P::map_collect(children.len(), |i| {
         DeferredMatrixClaim::recompute(children[i].1.matrix_point.clone())
     });
+    // Measurement only (econ-cross): each child's claim on the other bytecode of its own program's pair, with sums.
+    #[cfg(feature = "econ-cross")]
+    let cross_claims: Vec<(DeferredBytecodeClaim, Vec<F128>)> = if cross_on {
+        let other_of = |i: usize| super::cross::other(program_of(i));
+        let points: Vec<Vec<F128>> = children.iter().map(|(_, proof)| proof.cross_point.clone()).collect();
+        let sums = sums_of(&other_of, &points);
+        points.into_iter().zip(sums).map(|(point, sums)| (DeferredBytecodeClaim::from_sums(point, &sums), sums)).collect()
+    } else {
+        vec![]
+    };
+    #[cfg(not(feature = "econ-cross"))]
+    let cross_claims: Vec<(DeferredBytecodeClaim, Vec<F128>)> = vec![];
     let carried: Vec<DeferredClaim> = carried_points
         .into_iter()
         .zip(&carried_sums)
         .zip(carried_matrix)
-        .map(|((point, sums), matrix)| DeferredClaim {
+        .enumerate()
+        .map(|(i, ((point, sums), matrix))| DeferredClaim {
             bytecode: DeferredBytecodeClaim::from_sums(point, sums),
             matrix,
+            cross: cross_claims.get(i).map(|(c, _)| c.clone()),
         })
         .collect();
     let public_inputs: Vec<[F128; 2]> = children
         .iter()
         .zip(&carried)
         .zip(child_economic)
-        .map(|(((claims, _), defer), economic)| statement_digest(version, claims, economic.as_ref(), defer))
+        .enumerate()
+        .map(|(i, (((claims, _), defer), economic))| statement_digest(program_of(i), claims, economic.as_ref(), defer))
         .collect();
     // One single-threaded replay per worker: nothing inside dispatches.
     let summaries = P::map_collect(children.len(), |i| {
         let pi = public_input_bytes(&public_inputs[i]);
-        verifier::replay_unchecked(guest_of(version).bytecode(), &pi, &children[i].1.proof)
+        verifier::replay_unchecked(guest_of(program_of(i)).bytecode(), &pi, &children[i].1.proof)
     });
     let summaries: Vec<verifier::Summary> = summaries
         .into_iter()
@@ -587,6 +631,18 @@ fn aggregate_node<P: Prover>(
         ],
     );
     hints.push("fs_seed", fs_seed(version).to_vec());
+    // Measurement only (econ-cross): the other program's seed; whether the other batch runs (a child of the other
+    // program, or a child whose other claim is not the all-zeros point's); the all-zeros claim's value.
+    #[cfg(feature = "econ-cross")]
+    let x_on = cross_on
+        && (0..children.len()).any(|i| is_cross(i) || cross_claims[i].0.bytecode_point.iter().any(|x| *x != F128::ZERO));
+    #[cfg(feature = "econ-cross")]
+    if cross_on {
+        let other = super::cross::other(version);
+        hints.push("fs_xseed", fs_seed(super::cross::xseed_of(other)).to_vec());
+        hints.push("x_on", vec![F128::from(u128::from(x_on && !super::cross::x_forced_off()))]);
+        hints.push("x_val", vec![DeferredBytecodeClaim::leaf(other).bytecode_value]);
+    }
     // Both lists in the guest's order, leanXMSS first: each one's split, its declared claims, then its duplicates.
     let lean_xmss_cells: Vec<[F128; 4]> = cover.lean_xmss.signers.iter().map(lean_xmss_claim_cells).collect();
     let lean_sphincs_cells: Vec<[F128; 4]> = cover
@@ -639,7 +695,11 @@ fn aggregate_node<P: Prover>(
         .iter()
         .map(|summary| summary.bytecode_point.iter().copied().map(from_scalar).collect())
         .collect();
-    let fresh_sums = bytecode_sums::<P>(version, &fresh_points);
+    let fresh_sums = if cross_on {
+        sums_of(&program_of, &fresh_points)
+    } else {
+        bytecode_sums::<P>(version, &fresh_points)
+    };
     let kbc = guest_of(version).prog.len().trailing_zeros() as usize;
     // Each child's witness is its own, one child per worker: nothing inside dispatches.
     let verified = P::map_collect(children.len(), |i| gen_verify(kbc, &children[i].1.proof, &summaries[i]));
@@ -668,7 +728,18 @@ fn aggregate_node<P: Prover>(
                 }
             }
         }
-        hints.push("child_defer", carried[i].cells());
+        let mut defer_cells = carried[i].cells();
+        if let Some(x) = &carried[i].cross {
+            defer_cells.extend(x.cells());
+            #[cfg(feature = "econ-cross")]
+            if super::cross::forged_child_cross(i) {
+                let at = defer_cells.len() - x.cells().len();
+                defer_cells[at] += F128::ONE;
+            }
+            #[cfg(feature = "econ-cross")]
+            hints.push("child_x", vec![F128::from(u128::from(super::cross::forged_child_x(i, is_cross(i))))]);
+        }
+        hints.push("child_defer", defer_cells);
         // The lincheck's matrix part, which the guest's `verify_flock` takes as advice and defers.
         hints.push("flock_matrix", vec![from_scalar(summaries[i].flock.matrix)]);
         let child_da = verifier::da::digest(claims.da_commitment);
@@ -688,6 +759,33 @@ fn aggregate_node<P: Prover>(
             vec![leaf.bytecode.bytecode_value, leaf.matrix.a, leaf.matrix.b],
         );
         leaf
+    } else if cross_on {
+        #[cfg(feature = "econ-cross")]
+        {
+            let _span = tracing::info_span!("Batch deferred claims").entered();
+            let kids: Vec<super::deferred::CrossChild> = (0..children.len())
+                .map(|i| super::deferred::CrossChild {
+                    cross: is_cross(i),
+                    fresh: (DeferredBytecodeClaim::from_sums(fresh_points[i].clone(), &fresh_sums[i]), fresh_sums[i].clone()),
+                    own: (carried[i].bytecode.clone(), carried_sums[i].clone()),
+                    other: cross_claims[i].clone(),
+                })
+                .collect();
+            let carried_matrix: Vec<DeferredMatrixClaim> = carried.iter().map(|c| c.matrix.clone()).collect();
+            let fresh_flock: Vec<FreshFlockClaim> = summaries.iter().map(|s| FreshFlockClaim::of(&s.flock)).collect();
+            let (batch_hints, reduced) = super::deferred::aggregate_deferred_claims_cross::<P>(
+                version,
+                &public_inputs,
+                &kids,
+                &fresh_flock,
+                &carried_matrix,
+                x_on,
+            );
+            hints.extend(batch_hints);
+            reduced
+        }
+        #[cfg(not(feature = "econ-cross"))]
+        unreachable!("econ-cross is off")
     } else {
         let _span = tracing::info_span!("Batch deferred claims").entered();
         // Each child's fresh claim, then its carried one: the batch's order.
@@ -1365,27 +1463,38 @@ fn aggregate_node<P: Prover>(
         });
         // Measurement only (econ-unify): the conditional parent is a child of this bytecode (mark 18), verified as a
         // carry child is; the caller's named parent (`conditional.rs`) is not used.
-        #[cfg(feature = "econ-unify")]
+        #[cfg(any(feature = "econ-unify", feature = "econ-cross"))]
         let conditional_child = (!first)
             .then(|| {
                 children.iter().enumerate().find_map(|(child, (claims, proof))| {
                     let c = child_economic[child].as_ref()?;
+                    // econ-cross: a child of the third program, its statement rebuilt under that program.
+                    let of = if cfg!(feature = "econ-cross") { GuestVersion::V3 } else { version };
                     let extends = c.kind == EconomicKind::SofiCarry
+                        && proof.program == of
                         && c.network == network
                         && c.genesis == step.genesis()
                         && c.device == step.device()
                         && c.root == *root_prev
                         && c.position == *position_prev;
-                    extends.then(|| (child, *c, proof.commitment_of(version, claims, Some(c))))
+                    extends.then(|| (child, *c, proof.commitment_of(of, claims, Some(c))))
                 })
             })
             .flatten();
-        #[cfg(feature = "econ-unify")]
+        #[cfg(any(feature = "econ-unify", feature = "econ-cross"))]
         let conditional: Option<(EconomicStatement, [u8; 32], Vec<F128>)> = {
             let _ = conditional;
             None
         };
-        #[cfg(feature = "econ-unify")]
+        #[cfg(feature = "econ-cross")]
+        let conditional_child = match super::cross::forced_conditional() {
+            Some(child) => children.get(child).and_then(|(claims, proof)| {
+                let c = child_economic[child]?;
+                Some((child, c, proof.commitment_of(GuestVersion::V3, claims, Some(&c))))
+            }),
+            None => conditional_child,
+        };
+        #[cfg(any(feature = "econ-unify", feature = "econ-cross"))]
         let parent = match conditional_child {
             Some((child, c, commitment)) => {
                 hints.push("ec_cond", vec![F128::ONE]);
@@ -1399,7 +1508,7 @@ fn aggregate_node<P: Prover>(
                 parent
             }
         };
-        #[cfg(not(feature = "econ-unify"))]
+        #[cfg(not(any(feature = "econ-unify", feature = "econ-cross")))]
         if !first {
             hints.push("ec_cond", vec![F128::from(u128::from(conditional.is_some()))]);
         }
@@ -1481,6 +1590,8 @@ fn aggregate_node<P: Prover>(
         bytecode_point: defer.bytecode.bytecode_point,
         matrix_point: defer.matrix.point,
         proof,
+        cross_point: defer.cross.map(|x| x.bytecode_point).unwrap_or_default(),
+        program: version,
     };
     Ok((claims, proof, stats))
 }

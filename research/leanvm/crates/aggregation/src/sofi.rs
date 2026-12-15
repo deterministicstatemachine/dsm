@@ -187,6 +187,40 @@ pub fn with_trader_parent<T>(index: usize, f: impl FnOnce() -> T) -> T {
     out
 }
 
+#[cfg(feature = "econ-cross")]
+thread_local! {
+    static CROSS_PARENT: std::cell::RefCell<Option<(usize, EconomicStatement, bool)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Measurement only (econ-cross): runs `f` (calls that prove a conditional carry's legs' creations chain and the carry)
+/// with `parent`, a carry of the second program or a conditional carry of the third, as the trader's parent carry:
+/// the first leg's values node verifies the child at `index` as it (a recursion child, of the other program for a
+/// carry) and states its fields, the chain carries them, and with `check` the carry holds them to its own.
+#[cfg(feature = "econ-cross")]
+pub fn with_trader_parent<T>(index: usize, parent: EconomicStatement, check: bool, f: impl FnOnce() -> T) -> T {
+    CROSS_PARENT.set(Some((index, parent, check)));
+    let out = f();
+    CROSS_PARENT.set(None);
+    out
+}
+
+/// A chain node's statement with the trader's parent's thirteen cells (`cross.rs` `third_patches`): its position at
+/// cell 1; network, G, DevID, root and authority at 28-37; history at 13-14 (values) or 15-16 (statement).
+#[cfg(feature = "econ-cross")]
+fn with_parent_cells(st: EconomicStatement, statement: bool) -> EconomicStatement {
+    let Some((_, parent, _)) = CROSS_PARENT.with(|p| p.borrow().clone()) else {
+        return st;
+    };
+    let pc = crate::statement::econ_cells(&parent);
+    let mut c = crate::statement::econ_cells(&st);
+    let block: Vec<F128> = [&pc[2..8], &pc[10..12], &pc[24..26]].concat();
+    c[28..38].copy_from_slice(&block);
+    let h = if statement { 15 } else { 13 };
+    c[h] = pc[34];
+    c[h + 1] = pc[35];
+    cells_statement(st.kind, parent.position, &c[2..])
+}
+
 /// The SoFi slot's hints for `work` and the statement the node makes (`guest.rs` `SOFI_SLOT`).
 pub(crate) fn hints(
     work: &SofiWork<'_>,
@@ -387,6 +421,9 @@ fn carry_hints(
         }
         None => push("ca_pchild", vec![F128::ZERO]),
     }
+    // Measurement only (econ-cross): the carry holds the trader's parent the chain states to its own fields.
+    #[cfg(feature = "econ-cross")]
+    push("ca_pcheck", vec![F128::from(u128::from(CROSS_PARENT.with(|p| p.borrow().as_ref().is_some_and(|(_, _, c)| *c))))]);
     Ok(EconomicStatement {
         kind: EconomicKind::SofiCarry,
         network: carry.network,
@@ -479,11 +516,14 @@ fn carry_flags(push: &mut dyn FnMut(&str, Vec<F128>), on: [bool; 4]) {
 
 /// The statement of leg `leg`'s values node (`ca::values_cells`) or statement node (`ca::statement_cells`).
 fn chain_statement(s: &sp::Resolved, v: &ca::Vaults, leg: usize, statement: bool) -> EconomicStatement {
-    if statement {
+    let st = if statement {
         cells_statement(EconomicKind::SofiCarryStatement, 0, &ca::statement_cells(&s.fact(), v, leg))
     } else {
         cells_statement(EconomicKind::SofiCarryValues, 0, &ca::values_cells(&s.fact(), v, leg))
-    }
+    };
+    #[cfg(feature = "econ-cross")]
+    let st = with_parent_cells(st, statement);
+    st
 }
 
 /// A node of the legs' creations chain: its hints and its statement. A values node's child is the setups' whole run
@@ -535,6 +575,17 @@ fn carry_chain_hints(
         carry_flags(push, [false, false, true, false]);
         for (name, v) in ca::values_hints(w.vaults, w.leg, ix) {
             push(&name, v);
+        }
+        // Measurement only (econ-cross): the first leg's values node names the trader's parent child, or none.
+        #[cfg(feature = "econ-cross")]
+        if w.leg == 0 {
+            match CROSS_PARENT.with(|p| p.borrow().clone()) {
+                Some((i, _, _)) => {
+                    push("ca_pchild", vec![F128::ONE]);
+                    push("ca_parent", vec![crate::cells::count(i)]);
+                }
+                None => push("ca_pchild", vec![F128::ZERO]),
+            }
         }
     }
     Ok(chain_statement(w.setups, w.vaults, w.leg, statement))

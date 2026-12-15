@@ -8,7 +8,6 @@
 //! ([`names_conditional_parent`]), as a credit names its payer's carry.
 //!
 //! A conditional parent is extended only once it owes nothing (cell 32, as a carry child of mark 3).
-use super::deferred::DeferredClaim;
 use super::proof::AggregateProof;
 use super::statement::claim_list_digest;
 use claims::{EconomicClaims, EconomicKind, GuestVersion};
@@ -46,7 +45,7 @@ pub(super) fn third_header() -> [F128; 6] {
 
 /// The deferred cells of `proof`, a proof of the third program, as its statement absorbs them.
 pub(super) fn defer_cells(proof: &AggregateProof) -> Vec<F128> {
-    DeferredClaim::recompute(GuestVersion::V3, proof.bytecode_point.clone(), proof.matrix_point.clone()).cells()
+    proof.defer(GuestVersion::V3).cells()
 }
 
 /// Acceptance's check beside a step whose parent is a conditional carry: `parent` is a proof of the third program, of
