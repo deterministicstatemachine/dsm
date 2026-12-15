@@ -16,7 +16,10 @@ use lean_vm_core::StableProver;
 use vault_step::econ::vector_fields;
 use vault_step::history::{Entry, Fixed};
 use vault_step::reference::{D32, h};
+use primitives::field::F128;
+use vault_step::program::cells;
 use vault_step::sofi_claim_program as cp;
+use vault_step::sofi_exercise_program as ex;
 use vault_step::sofi_setups_program::{self as sp, LegFetch, Trader};
 
 const VECTOR: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_setups.bin");
@@ -53,8 +56,12 @@ fn steps_and_d15(key: &[u8; 64], signed: &D32, signature: &[u8]) -> (u32, u32) {
     (steps, d15)
 }
 
-/// A segment proof's words at the signature bound (every segment verifies its setup's signature).
+/// A segment proof's words at the signature bound (a segment verifies its setup's signature unless the closure carries
+/// the setup, when it verifies none).
 fn words(read: &sp::LegRead, s: &Stats) -> usize {
+    if read.closure {
+        return s.total_committed;
+    }
     let b = &read.body;
     let (steps, d15) = steps_and_d15(&b.key, &sp::signing_digest(&b.bytes), &b.signature);
     let mut rows = s.table_heights;
@@ -68,7 +75,7 @@ fn words(read: &sp::LegRead, s: &Stats) -> usize {
 
 /// The fetch of a row: P's fields from the row's claim, each leg's setup, the lineage's claim at the setup's position
 /// and its witness under a history of positions 1 .. LAST holding it.
-fn fetch(f: &std::collections::BTreeMap<&str, &'static [u8]>, name: &str) -> (Trader, Vec<LegFetch>) {
+fn fetch(f: &std::collections::BTreeMap<&str, &'static [u8]>, name: &str, closure: bool) -> (Trader, Vec<LegFetch>) {
     let g = |k: &str| f[format!("{name}_{k}").as_str()];
     let c = cp::resolve(g("claim")).expect("the row's claim is one Core accepts");
     let setup_pos = u64::from_be_bytes(g("setup_pos").try_into().expect("a u64"));
@@ -87,7 +94,8 @@ fn fetch(f: &std::collections::BTreeMap<&str, &'static [u8]>, name: &str) -> (Tr
         .unwrap_or(([0; 32], [0; 32]));
     let at = Entry { network: NETWORK, genesis: c.genesis, device: c.device, position: setup_pos, claim: claim_id, root };
     let (root, siblings) = witness(&t, setup_pos, at);
-    let p = Trader { network: NETWORK, genesis: c.genesis, device: c.device, position: c.precommit_position, key: c.key, history: root };
+    let [z, al] = cells(&c.fulfillment_id);
+    let p = Trader { network: NETWORK, genesis: c.genesis, device: c.device, position: c.precommit_position, key: c.key, history: root, z, al };
     let legs = c
         .legs
         .iter()
@@ -97,6 +105,7 @@ fn fetch(f: &std::collections::BTreeMap<&str, &'static [u8]>, name: &str) -> (Tr
             setup: g("setup").to_vec(),
             claim: claim.clone(),
             siblings: siblings.clone(),
+            closure,
         })
         .collect();
     (p, legs)
@@ -111,7 +120,7 @@ fn every_setups_row_core_resolves_is_proven_and_every_one_it_refuses_is_not() {
     let mut worst_all = 0;
     for name in names.iter().filter(|n| only.as_ref().is_none_or(|o| o.contains(n))) {
         let verdict = String::from_utf8_lossy(f[format!("{name}_verdict").as_str()]).to_string();
-        let (p, legs) = fetch(&f, name);
+        let (p, legs) = fetch(&f, name, false);
         let proven = aggregation::sofi::setups::<StableProver>(&p, &legs);
         if verdict.starts_with("refused") {
             assert!(matches!(proven, Err(AggregateError::InvalidInput(_))), "{name}: no proof of a fetch Core refuses");
@@ -155,4 +164,60 @@ fn every_setups_row_core_resolves_is_proven_and_every_one_it_refuses_is_not() {
         );
     }
     eprintln!("SU worst at the bound: {worst_all}, under 2^24 by {}", GATE.saturating_sub(worst_all));
+}
+
+/// The exercise's closure setups' fingerprint over the setups the closure carries, one for each leg: each verified by
+/// the exercise's own reader (`setup_object`), its element `setup_element`.
+fn exercise_fingerprint(p: &Trader, legs: &[LegFetch]) -> F128 {
+    legs.iter().fold(F128::new(1, 0), |fp, l| {
+        let rho = ex::setup_object(&l.setup).expect("a setup the exercise's reader accepts");
+        fp * (p.z + ex::setup_element(p.al, &l.setup[10..10 + sp::SETUP_BODY], &rho))
+    })
+}
+
+/// The closure carrying every leg's setup (the exercise verified and hashed it): the fetch proven through the node,
+/// its fingerprint compared with the exercise's as the carry will (an S1 obligation). The honest fetch's is equal; a
+/// fetch differing from the exercise's setup in any one field proves, but its fingerprint is another, so the
+/// comparison leaves it no proof.
+#[test]
+fn closure_setups_prove_and_the_fingerprint_comparison_refuses_a_differing_hint() {
+    StableProver::init();
+    let f = vector_fields(VECTOR).expect("the vector's fields");
+    let compare = |p: &Trader, legs: &[LegFetch], want: F128| -> Result<usize, String> {
+        let (r, _, out) = aggregation::sofi::setups::<StableProver>(p, legs).map_err(|e| format!("{e}"))?;
+        let mut worst = 0;
+        for (k, ((claims, proof), (s, _))) in out.proofs.iter().zip(&out.stats).enumerate() {
+            assert!(proof.verify_sofi(claims), "{:?} verifies", out.parts[k]);
+            assert!(s.total_committed < GATE);
+            worst = worst.max(s.total_committed);
+        }
+        assert_eq!(out.run().0.economic.expect("a run").genesis, r.fact());
+        if r.setups_fingerprint != want {
+            return Err("the fingerprint is not the exercise's".to_string());
+        }
+        Ok(worst)
+    };
+    let (p, legs) = fetch(&f, "u_honest", true);
+    let want = exercise_fingerprint(&p, &legs);
+    let worst = compare(&p, &legs, want).expect("the honest closure fetch");
+    eprintln!("SU u_honest (closure) legs={} worst={worst} margin={}", legs.len(), GATE - worst);
+    let fields: [(&str, usize, usize); 6] =
+        [("genesis", 4, 32), ("device", 36, 32), ("position", 68, 8), ("vault", 76, 32), ("claim_ref", 108, 32), ("key", 178, 64)];
+    let mut refused = vec![];
+    for (name, at, n) in fields {
+        let mut legs = legs.clone();
+        for l in &mut legs {
+            if name == "position" {
+                l.setup[10 + at..10 + at + n].copy_from_slice(&(p.position + 1).to_be_bytes());
+            } else {
+                l.setup[10 + at + n - 1] ^= 1;
+            }
+        }
+        let got = compare(&p, &legs, want);
+        eprintln!("SU closure hint differing in {name}: {got:?}");
+        if got == Err("the fingerprint is not the exercise's".to_string()) {
+            refused.push(name);
+        }
+    }
+    assert_eq!(refused, ["genesis", "device", "position", "vault", "claim_ref", "key"]);
 }

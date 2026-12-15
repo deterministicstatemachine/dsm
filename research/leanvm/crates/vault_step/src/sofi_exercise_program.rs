@@ -31,7 +31,7 @@ pub const TAG_FACT: &[u8] = b"DSM/economic-proof/sofi-exercise/v1";
 /// The exercise's first byte in M (the cell-entry tag and its zero byte first).
 pub const M_OFF: u64 = TAG_CELL_ENTRY.len() as u64 + 1;
 /// The state's cells (`guests/sofi_exercise.py`, EX_STW).
-pub const STATE_CELLS: usize = 116;
+pub const STATE_CELLS: usize = 118;
 /// P(E)'s digests' tags (Core's `derive`): b, X_route, c_V, Gamma's, E's two forms; a witness's id; a single-root
 /// claim's envelope digest; the storage object's (a content address's outer hash).
 pub const TAG_SETTLEMENT_CORE: &[u8] = b"DSM/sofi/settlement-core/v3";
@@ -276,6 +276,10 @@ pub struct Resolved {
     /// and fulfillment id's cells' bytes, in the closure's order: each a claim whose own reading (F_claim, mark 16,
     /// which verifies its signature) the carry names with these fields.
     pub conditional_claims: D32,
+    /// The closure setups' fingerprint: the product of (z + a setup's element) over every setup the closure carries
+    /// ([`setup_element`]), z and al F's identity's cells. The setups fetch states the product of the same elements
+    /// over the legs whose setup the closure carries; the carry compares the two (an S1 obligation).
+    pub setups_fingerprint: F128,
     /// For the carry and the tests: those claims (cell-entry id, G, DevID, position, fulfillment id).
     pub conditional_list: Vec<(D32, D32, D32, u64, D32)>,
     /// For the hints: P's legs (the setup refs).
@@ -283,7 +287,7 @@ pub struct Resolved {
 }
 
 impl Resolved {
-    /// The fact's 38 cells, as `ex_segment` writes them after its zero cell.
+    /// The fact's 39 cells, as `ex_segment` writes them after its zero cell.
     pub fn fact_cells(&self) -> Vec<F128> {
         let [k0, k1] = cells(&h(TAG_FACT, &[]));
         let mut c = vec![k0, k1];
@@ -311,7 +315,8 @@ impl Resolved {
         c.extend(cells(&self.realize_root));
         c.extend(cells(&self.parent_reference));
         c.extend(cells(&self.conditional_claims));
-        debug_assert_eq!(c.len(), 38);
+        c.push(self.setups_fingerprint);
+        debug_assert_eq!(c.len(), 39);
         c
     }
 
@@ -914,6 +919,13 @@ pub fn resolve(exercise: &[u8]) -> Result<Resolved, Refused> {
         realize_root: folded.realize_root,
         parent_reference: *blake3::hash(&pref).as_bytes(),
         conditional_claims: *cq.finalize().as_bytes(),
+        setups_fingerprint: {
+            let (z, al) = challenge(exercise);
+            closure_objects(exercise).unwrap_or_default().iter().fold(F128::new(1, 0), |fp, obj| match setup_object(obj) {
+                Some(rho) => fp * (z + setup_element(al, &obj[10..10 + SETUP_BODY as usize], &rho)),
+                None => fp,
+            })
+        },
         conditional_list,
         legs,
     })
@@ -974,6 +986,24 @@ pub fn setup_object(obj: &[u8]) -> Option<D32> {
     let key: [u8; PK_BYTES] = body[178..242].try_into().ok()?;
     let m = h(TAG_SETUP_SIGN, &[body]);
     crate::spx::verifies(&key, &m, &tail[6..]).then(|| h(TAG_SETUP_REF, &[body]))
+}
+
+/// A setup's element in the closure setups' fingerprint, over its body (242 bytes) and rho: rho's cells, the key's
+/// four, then the body's fields' ([`setup_fields_element`]) weighted al^6.
+pub fn setup_element(al: F128, body: &[u8], rho: &D32) -> F128 {
+    let [r0, r1] = cells(rho);
+    let k = byte_cells(&body[178..242]);
+    let a2 = al * al;
+    horner(al, &[r0, r1, k[0], k[1], k[2], k[3]]) + a2 * a2 * a2 * setup_fields_element(al, body)
+}
+
+/// A setup body's fields as a partial element: G's cells, DevID's, its position's cell, its vault's, its claim
+/// reference's.
+pub fn setup_fields_element(al: F128, body: &[u8]) -> F128 {
+    let d = |a: usize| -> [F128; 2] { cells(&body[a..a + 32].try_into().expect("32")) };
+    let (g, dv, v, c) = (d(4), d(36), d(76), d(108));
+    let pos = F128::new(u64::from_be_bytes(body[68..76].try_into().expect("8")), 0);
+    horner(al, &[g[0], g[1], dv[0], dv[1], pos, v[0], v[1], c[0], c[1]])
 }
 
 /// The fingerprints' challenge and weight: F's identity's two cells (zero when the exercise has no F body to read).
@@ -1140,6 +1170,9 @@ pub struct Image {
     pub ct: D32,
     pub trader: Option<Trader>,
     pub rho: D32,
+    /// A closure setup's partial element over its body's fields, and the closure setups' fingerprint.
+    pub sph: F128,
+    pub fps: F128,
     /// For the hints: where P begins, B's hops (where they begin and how many), the closure's references.
     pub p_at: u64,
     pub hops: Option<(u64, u64)>,
@@ -1258,6 +1291,8 @@ impl Image {
             ct: [0; 32],
             trader: None,
             rho: [0; 32],
+            sph: F128::new(0, 0),
+            fps: F128::new(1, 0),
             p_at: 0,
             hops: None,
             refs: Vec::new(),
@@ -1324,6 +1359,8 @@ impl Image {
         out.extend(tc);
         out.extend(cells(&self.rho));
         out.push(z);
+        out.push(self.sph);
+        out.push(self.fps);
         debug_assert_eq!(out.len(), STATE_CELLS);
         out
     }
@@ -1352,6 +1389,7 @@ impl Image {
             realize_root: t.image.running,
             parent_reference: self.pref,
             conditional_claims: self.values[CQ].finalize(),
+            setups_fingerprint: self.fps,
             conditional_list: vec![],
             legs: vec![],
         })
@@ -1765,6 +1803,7 @@ impl Image {
                 self.ocl = Some(u64::from(class));
                 if kind == 3 {
                     let b0 = np + 10;
+                    self.sph = setup_fields_element(self.al, &span(e, b0, SETUP_BODY));
                     self.take(e, np, b0);
                     self.streams[OBJ] = Hash::tagged(TAG_SETUP_REF);
                     self.streams[MF] = Hash::tagged(TAG_SETUP_SIGN);
@@ -1824,6 +1863,11 @@ impl Image {
             arm::SETUP_END => {
                 let el = horner(self.al, &[gp(self.run), gp(3), cells(&self.rho)[0], cells(&self.rho)[1]]);
                 self.fingerprint(FPO, el);
+                let [r0, r1] = cells(&self.rho);
+                let k = byte_cells(&self.key);
+                let a2 = self.al * self.al;
+                let el = horner(self.al, &[r0, r1, k[0], k[1], k[2], k[3]]) + a2 * a2 * a2 * self.sph;
+                self.fps = self.fps * (self.z + el);
                 self.run = self.run.saturating_sub(1);
                 self.at = if self.run == 0 { arm::RECORDS_HEAD } else { arm::CLOSURE };
             }

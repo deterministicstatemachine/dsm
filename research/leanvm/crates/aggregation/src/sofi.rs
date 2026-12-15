@@ -314,7 +314,7 @@ pub fn exercise<P: Prover>(exercise: &[u8]) -> Result<(xp::Resolved, xp::Plan, P
     Ok((resolved, plan, out))
 }
 
-/// The run of the setups' segments, one leg a segment, each proof `P`'s: every segment verifies a setup's signature,
+/// The run of the setups' segments, one leg a segment, each proof `P`'s: a segment verifies its setup's signature (unless the closure carries it),
 /// so each after the first stands alone and is joined to the run before it. A fetch the reader refuses
 /// (`sp::resolve`) is refused here before anything is proven; the program refuses it too. What the carry compares
 /// between the setups and the position's claim (`sp::Resolved::binds`) is not checked here.

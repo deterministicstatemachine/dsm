@@ -30,7 +30,7 @@ pub const TAG_START: &[u8] = b"DSM/economic-proof/sofi-setups-stream/start/v1";
 pub const TAG_FACT: &[u8] = b"DSM/economic-proof/sofi-setups/v1";
 /// The state's cells (`SU_STW`) and a segment's (`SU_NB`); where the claim starts in them and its length (a
 /// single-root claim with a SPX256f signature, `econ_final_program::CLAIM_BYTES`).
-pub const STATE_CELLS: usize = 18;
+pub const STATE_CELLS: usize = 21;
 pub const SRC_CELLS: usize = 3154;
 pub const CLAIM_AT: usize = 288;
 pub const CLAIM_BYTES: usize = crate::econ_final_program::CLAIM_BYTES;
@@ -128,6 +128,9 @@ pub struct Trader {
     pub position: u64,
     pub key: [u8; PK_BYTES],
     pub history: D32,
+    /// F's identity's two cells (the exercise's challenge and weight): the closure setups' fingerprint's.
+    pub z: F128,
+    pub al: F128,
 }
 
 /// One leg's fetch: the leg's vault id and parent root (P's), the setup envelope fetched under its setup reference,
@@ -140,6 +143,9 @@ pub struct LegFetch {
     pub setup: Vec<u8>,
     pub claim: Option<Vec<u8>>,
     pub siblings: Vec<D32>,
+    /// Whether the exercise's closure carries this setup: the exercise reader then verified and hashed it, and this
+    /// reader takes its fields into the closure setups' fingerprint instead of verifying or hashing it again.
+    pub closure: bool,
 }
 
 /// A setup body's fields.
@@ -227,8 +233,10 @@ pub fn signing_digest(body: &[u8]) -> D32 {
 pub struct LegRead {
     pub body: SetupBody,
     pub rho: D32,
-    /// The setup's cell-entry id over its whole envelope.
+    /// The setup's cell-entry id over its whole envelope (zero for a setup the closure carries: the exercise holds
+    /// its bytes and the fingerprint binds them).
     pub entry_id: D32,
+    pub closure: bool,
     /// Another trader, another vault, another key than P's; the setup not before P.
     pub other_trader: bool,
     pub other_vault: bool,
@@ -268,7 +276,8 @@ pub fn prover_read(p: &Trader, leg: &LegFetch) -> Option<LegRead> {
 fn flags(p: &Trader, leg: &LegFetch, body: SetupBody) -> LegRead {
     let rho = setup_ref(&body.bytes);
     LegRead {
-        entry_id: h(TAG_CELL_ENTRY, &[&body.envelope]),
+        entry_id: if leg.closure { [0; 32] } else { h(TAG_CELL_ENTRY, &[&body.envelope]) },
+        closure: leg.closure,
         other_trader: body.genesis != p.genesis || body.device != p.device,
         other_vault: body.vault_id != leg.vault_id,
         other_key: body.key != p.key,
@@ -282,7 +291,8 @@ fn flags(p: &Trader, leg: &LegFetch, body: SetupBody) -> LegRead {
 
 /// Reads one leg against P.
 pub fn read_leg(p: &Trader, leg: &LegFetch) -> Result<LegRead, Refused> {
-    let body = recognize(&leg.setup)?;
+    // A setup the closure carries is verified by the exercise reader; here its layout and fields only.
+    let body = if leg.closure { parse(&leg.setup).ok_or("the setup is not recognized")? } else { recognize(&leg.setup)? };
     let mut r = flags(p, leg, body);
     if r.needs_claim() {
         let claim = leg.claim.as_ref().ok_or("no claim accepted at the setup's position")?;
@@ -328,7 +338,15 @@ pub struct Resolved {
     pub setups_digest: D32,
     pub conformance_invalid: bool,
     pub validation_invalid: bool,
+    /// The product of (z + a setup's element, `exercise::setup_element`) over the legs whose setup the closure
+    /// carries: the carry compares it with the exercise's closure setups' fingerprint (an S1 obligation).
+    pub setups_fingerprint: F128,
     pub reads: Vec<LegRead>,
+}
+
+/// A leg's factor in the closure setups' fingerprint: one unless the closure carries its setup.
+pub fn fingerprint_factor(p: &Trader, r: &LegRead) -> F128 {
+    if r.closure { p.z + exercise::setup_element(p.al, &r.body.bytes, &r.rho) } else { F128::new(1, 0) }
 }
 
 /// The fetch read in P's leg order.
@@ -357,12 +375,13 @@ pub fn resolved_of(p: &Trader, legs: &[LegFetch], reads: Vec<LegRead>) -> Resolv
         legs: legs.len() as u64,
         conformance_invalid: reads.iter().any(LegRead::conformance_invalid),
         validation_invalid: reads.iter().any(LegRead::validation_invalid),
+        setups_fingerprint: reads.iter().fold(F128::new(1, 0), |fp, r| fp * fingerprint_factor(p, r)),
         reads,
     }
 }
 
 impl Resolved {
-    /// The fact's 22 cells, as `su_segment` writes them after its zero cell.
+    /// The fact's 25 cells, as `su_segment` writes them after its zero cell.
     pub fn fact_cells(&self) -> Vec<F128> {
         let p = &self.trader;
         let mut c = cells(&h(TAG_FACT, &[])).to_vec();
@@ -377,7 +396,8 @@ impl Resolved {
         c.push(bit(self.conformance_invalid));
         c.push(bit(self.validation_invalid));
         c.extend(cells(&self.setups_digest));
-        debug_assert_eq!(c.len(), 22);
+        c.extend([p.z, p.al, self.setups_fingerprint]);
+        debug_assert_eq!(c.len(), 25);
         c
     }
 
@@ -419,11 +439,20 @@ pub struct State {
     pub validation_invalid: bool,
     pub legs: Hash,
     pub setups: Hash,
+    pub fingerprint: F128,
 }
 
 impl State {
     pub fn start(p: &Trader) -> State {
-        State { trader: p.clone(), j: 0, conformance_invalid: false, validation_invalid: false, legs: Hash::default(), setups: Hash::default() }
+        State {
+            trader: p.clone(),
+            j: 0,
+            conformance_invalid: false,
+            validation_invalid: false,
+            legs: Hash::default(),
+            setups: Hash::default(),
+            fingerprint: F128::new(1, 0),
+        }
     }
 
     /// The state's cells, the legs' stream pointer zero.
@@ -440,13 +469,15 @@ impl State {
         c.push(bit(self.validation_invalid));
         c.push(F128::new(0, 0));
         c.push(F128::new(0, 0));
+        c.extend([p.z, p.al, self.fingerprint]);
         debug_assert_eq!(c.len(), STATE_CELLS);
         c
     }
 
     /// P's fields as the first segment takes them (`su_p`).
     pub fn trader_cells(&self) -> Vec<F128> {
-        self.cells()[1..14].to_vec()
+        let c = self.cells();
+        [&c[1..14], &c[18..20]].concat()
     }
 
     pub fn stream_cells(&self) -> Vec<F128> {
@@ -471,6 +502,7 @@ impl State {
         s.validation_invalid |= r.validation_invalid();
         s.legs.absorb(&[leg.vault_id, leg.parent_root, r.rho].concat());
         s.setups.absorb(&r.entry_id);
+        s.fingerprint = s.fingerprint * fingerprint_factor(&self.trader, r);
         s
     }
 }
@@ -529,12 +561,17 @@ impl Plan {
             m[CLAIM_AT..CLAIM_AT + c.len().min(CLAIM_BYTES)].copy_from_slice(&c[..c.len().min(CLAIM_BYTES)]);
         }
         w.push("su_src", byte_cells(&m));
-        let mut sig = r.body.signature.clone();
-        sig.resize(SIG_BYTES, 0);
-        for (name, entries) in crate::spx::hints(&r.body.key, &signing_digest(&r.body.bytes), &sig).0 {
-            if matches!(name.as_str(), "sx_r" | "sx_fors_sk" | "sx_kids" | "sx_wots") {
-                for entry in entries {
-                    w.push(&name, entry);
+        w.push("su_cl", vec![bit(r.closure)]);
+        if r.closure {
+            w.push("su_rho", cells(&r.rho).to_vec());
+        } else {
+            let mut sig = r.body.signature.clone();
+            sig.resize(SIG_BYTES, 0);
+            for (name, entries) in crate::spx::hints(&r.body.key, &signing_digest(&r.body.bytes), &sig).0 {
+                if matches!(name.as_str(), "sx_r" | "sx_fors_sk" | "sx_kids" | "sx_wots") {
+                    for entry in entries {
+                        w.push(&name, entry);
+                    }
                 }
             }
         }

@@ -119,9 +119,11 @@ fn run_plan(e: &[u8], r: Option<&ex::Resolved>, plan: &Plan, fact: &D32) -> Resu
         .collect()
 }
 
-/// The read to its end without checks, and what it would state (the setup refs hinted from `r`, zero without it).
+/// The read to its end without checks, and what it would state (the setup refs hinted from `r`, zero without it),
+/// its fingerprints' challenge and weight F's identity's.
 fn image_resolved(e: &[u8], r: Option<&ex::Resolved>) -> Option<ex::Resolved> {
-    let mut s = Image::start();
+    let (z, al) = ex::challenge(e);
+    let mut s = Image::start_with(z, al);
     let mut n = 0;
     while s.at != arm::DONE && n < 1 << 20 {
         let p = s.p;
@@ -149,6 +151,9 @@ fn the_reference_agrees_with_core_on_every_exercise() {
         if let Ok(x) = got {
             assert_eq!(x.exercise_id, vault_step::reference::h(vault_step::econ::TAG_CELL_ENTRY, &[r.exercise]));
             assert_eq!(image_resolved(r.exercise, Some(&x)).map(|i| i.fact()), Some(x.fact()), "{}: the image states the fact", r.name);
+            // The closure setups' fingerprint: a factor for each setup the closure carries, none without one.
+            let setups = ex::closure_objects(r.exercise).unwrap_or_default().iter().filter(|o| ex::setup_object(o).is_some()).count();
+            assert_eq!(x.setups_fingerprint == F128::new(1, 0), setups == 0, "{}: {setups} closure setups", r.name);
         }
     }
 }

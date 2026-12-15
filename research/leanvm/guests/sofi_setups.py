@@ -41,7 +41,7 @@
 # ======================================================================== sofi setups: constants
 # The state between two segments, SU_STW cells: the legs read (g^j), G, DevID, P's position (its cell), P's key, the
 # network, the history root, the conformance bit, the validation bit, the legs' stream, the setups' entry ids'
-# stream.
+# stream; F's identity's two cells (the challenge and weight of the closure setups' fingerprint) and that fingerprint.
 SU_J = 0
 SU_G = 1
 SU_D = 3
@@ -53,9 +53,12 @@ SU_CF = 14
 SU_VB = 15
 SU_LS = 16
 SU_SE = 17
-SU_STW = 18
+SU_Z = 18
+SU_AL = 19
+SU_FPS = 20
+SU_STW = 21
 # The state's fields the first segment takes from the prover (G .. the history root).
-SU_PF = 13
+SU_PF = 15
 # The cells of a segment's bytes; the claim's first byte and its length.
 SU_NB = 3154
 SU_CLAIM_AT = 288
@@ -246,7 +249,7 @@ def su_segment():
     sa = HeapBuf(8)
     sb = HeapBuf(8)
     e = HeapBuf(11)
-    fb = HeapBuf(24)
+    fb = HeapBuf(27)
     io = StackBuf(2)
     oo = StackBuf(2)
     kb = su_consts()
@@ -259,6 +262,10 @@ def su_segment():
                 s[GEN ** i] = kb * GEN ** XU_E0
             elif const(((i + 256 - SU_CF) // 256) * (1 - (i + 256 - SU_VB - 1) // 256) == 1):
                 s[GEN ** i] = 0
+            elif const(i == SU_FPS):
+                s[GEN ** i] = 1
+            elif const(((i + 256 - SU_Z) // 256) * (1 - (i + 256 - SU_AL - 1) // 256) == 1):
+                s[GEN ** i] = pf[GEN ** (i - 5)]
             else:
                 s[GEN ** i] = pf[GEN ** (i - 1)]
         io[0] = SU_START0
@@ -315,13 +322,29 @@ def su_segment():
     assert wt[3] == 1
     assert wt[4] == GEN ** 194
     assert wt[5] == GEN ** 192
-    rho = as_d(kb, XU_SR0, src, GEN ** 26, 242)
-    ms = as_d(kb, XU_SS0, src, GEN ** 26, 242)
-    so = bs_sigbuf()
-    sx_verify(ky[1], ky[GEN], ky[GEN ** 2], ky[GEN ** 3], ms[0], ms[1], so / GEN)
-    es = ss_run(kb * GEN ** XU_ID0, src, GEN ** 16, GEN ** 258)
-    es2 = ss_run(es, so / GEN ** 4, GEN ** 64, GEN ** SC_SIG)
-    eid = ss_final(es2)
+    # A setup the closure carries (su_cl) the exercise reader verified and hashed: its rho is the prover's here, and
+    # its element goes into the closure setups' fingerprint, which the carry compares with the exercise's. Any other
+    # is verified and hashed here.
+    cl = hint_witness("su_cl")
+    assert cl * cl == cl
+    rho = StackBuf(2)
+    eid = StackBuf(2)
+    if cl == 0:
+        rh = as_d(kb, XU_SR0, src, GEN ** 26, 242)
+        ms = as_d(kb, XU_SS0, src, GEN ** 26, 242)
+        so = bs_sigbuf()
+        sx_verify(ky[1], ky[GEN], ky[GEN ** 2], ky[GEN ** 3], ms[0], ms[1], so / GEN)
+        es = ss_run(kb * GEN ** XU_ID0, src, GEN ** 16, GEN ** 258)
+        es2 = ss_run(es, so / GEN ** 4, GEN ** 64, GEN ** SC_SIG)
+        ed = ss_final(es2)
+        rho[0] = rh[0]
+        rho[1] = rh[1]
+        eid[0] = ed[0]
+        eid[1] = ed[1]
+    else:
+        hint_witness(rho, "su_rho")
+        eid[0] = 0
+        eid[1] = 0
     # The leg: its vault id and parent root (the prover's; the legs' digest the carry compares with P's binds them).
     hint_witness(lg[0:4], "su_leg")
     # The checks against P and the leg.
@@ -344,6 +367,10 @@ def su_segment():
     pc = 0
     for i in unroll(0, 8):
         pc = pc + wp[16 + i] * GEN ** (8 * (7 - i))
+    al = s[GEN ** SU_AL]
+    a2 = al * al
+    el = ex_phi6(al, rho[0], rho[1], ky[1], ky[GEN], ky[GEN ** 2], ky[GEN ** 3]) + a2 * a2 * a2 * ex_phi9(al, g[1], g[GEN], d[1], d[GEN], pc, vt[1], vt[GEN], cr[1], cr[GEN])
+    fq = 1 + cl * (s[GEN ** SU_Z] + el + 1)
     need = (1 + tb) * (1 + vb) * (1 + kx) * (1 + late)
     cm = StackBuf(1)
     if need == 1:
@@ -381,6 +408,8 @@ def su_segment():
             t[GEN ** i] = ls
         elif const(i == SU_SE):
             t[GEN ** i] = se
+        elif const(i == SU_FPS):
+            t[GEN ** i] = s[GEN ** i] * fq
         else:
             t[GEN ** i] = s[GEN ** i]
     if la == 1:
@@ -403,8 +432,11 @@ def su_segment():
         fb[GEN ** 20] = t[GEN ** SU_VB]
         fb[GEN ** 21] = sd[0]
         fb[GEN ** 22] = sd[1]
-        fb[GEN ** 23] = 0
-        e0, e1 = ss_hash(kb, fb, GEN ** (16 * 22))
+        fb[GEN ** 23] = t[GEN ** SU_Z]
+        fb[GEN ** 24] = t[GEN ** SU_AL]
+        fb[GEN ** 25] = t[GEN ** SU_FPS]
+        fb[GEN ** 26] = 0
+        e0, e1 = ss_hash(kb, fb, GEN ** (16 * 25))
         oo[0] = e0
         oo[1] = e1
     else:

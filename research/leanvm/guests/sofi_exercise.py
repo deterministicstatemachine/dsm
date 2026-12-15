@@ -127,7 +127,12 @@ EX_SFB = 94
 # A setup closure object's rho; the conditional claims' value stream (claim id, G, DevID, position, fulfillment id).
 EX_RHO = 113
 EX_CQ = 115
-EX_STW = 116
+# The closure setups' fingerprint (Item 1: the exercise is the one reader of a setup the closure carries; the setups
+# fetch puts a leg's hinted fields into the same product, the carry compares the two): a setup's partial element over
+# its body's fields, and the product.
+EX_SPH = 116
+EX_FPS = 117
+EX_STW = 118
 # What the next step reads (g^code).
 XT_HEAD = 0
 XT_SKIP = 1
@@ -1180,7 +1185,19 @@ def ex_clo(src, kb, s, t):
         t[GEN ** EX_MF] = b0
         t[GEN ** EX_MD] = kb * GEN ** XK_SS0
         t[GEN ** EX_FE] = np * ln
+        # The setup's fields for its element (ex_send completes it with rho and the key): G, DevID, its position,
+        # its vault, the claim it names.
+        gq = as_take(src, np * GEN ** 14, GEN ** 2)
+        dq = as_take(src, np * GEN ** 46, GEN ** 2)
+        wq = ex_at(src, np * GEN ** 78)
+        vq = as_take(src, np * GEN ** 86, GEN ** 2)
+        cq = as_take(src, np * GEN ** 118, GEN ** 2)
+        pq = 0
+        for i in unroll(0, 8):
+            pq = pq + wq[16 + i] * GEN ** (8 * (7 - i))
+        t[GEN ** EX_SPH] = ex_phi9(s[GEN ** EX_AL], gq[1], gq[GEN], dq[1], dq[GEN], pq, vq[1], vq[GEN], cq[1], cq[GEN])
     else:
+        t[GEN ** EX_SPH] = s[GEN ** EX_SPH]
         sd = StackBuf(1)
         if ok == 1:
             sd[0] = kb * GEN ** XK_CI0 * oc ** 48
@@ -1197,7 +1214,7 @@ def ex_clo(src, kb, s, t):
     t[GEN ** EX_RUN] = run
     t[GEN ** EX_OK] = ok
     t[GEN ** EX_OCL] = oc
-    ex_keep(s, t, EX_END, EX_THEN + 1, EX_OF, EX_OD + 1, EX_OK, EX_OCL + 1, EX_MF, EX_MD + 1, EX_FE, EX_FE + 1, 0, 0)
+    ex_keep(s, t, EX_END, EX_THEN + 1, EX_OF, EX_OD + 1, EX_OK, EX_OCL + 1, EX_MF, EX_MD + 1, EX_FE, EX_FE + 1, EX_SPH, EX_SPH + 1)
     return 1
 
 
@@ -1257,7 +1274,12 @@ def ex_send(src, kb, s, t):
     else:
         ex_ctl(t, p, GEN ** XT_CLO, r2)
     t[GEN ** EX_FPO] = s[GEN ** EX_FPO] * (s[GEN ** EX_Z] + fo)
-    ex_keep(s, t, EX_FPO, EX_FPO + 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    # The setup's element: rho, the key, then its body's fields (ex_clo's partial element) weighted al^6.
+    al = s[GEN ** EX_AL]
+    a2 = al * al
+    el = ex_phi6(al, s[GEN ** EX_RHO], s[GEN ** (EX_RHO + 1)], s[GEN ** EX_KEY], s[GEN ** (EX_KEY + 1)], s[GEN ** (EX_KEY + 2)], s[GEN ** (EX_KEY + 3)]) + a2 * a2 * a2 * s[GEN ** EX_SPH]
+    t[GEN ** EX_FPS] = s[GEN ** EX_FPS] * (s[GEN ** EX_Z] + el)
+    ex_keep(s, t, EX_FPO, EX_FPO + 1, EX_FPS, EX_FPS + 1, 0, 0, 0, 0, 0, 0, 0, 0)
     return 1
 
 
@@ -1543,7 +1565,7 @@ def ex_segment():
     raw = HeapBuf(EX_STW)
     sw = HeapBuf(EX_NSTR * SS_SW)
     fs = HeapBuf(EX_STW)
-    fb = HeapBuf(40)
+    fb = HeapBuf(41)
     io = StackBuf(2)
     oo = StackBuf(2)
     kb = ex_consts()
@@ -1593,6 +1615,8 @@ def ex_segment():
                 sts[GEN ** i] = kb * GEN ** XK_E0
             elif const(i == EX_CQ):
                 sts[GEN ** i] = kb * GEN ** XK_E0
+            elif const(i == EX_FPS):
+                sts[GEN ** i] = 1
             elif const(((i + 256 - 5) // 256) * (1 - (i + 255 - 5) // 256) + ((i + 256 - 7) // 256) * (1 - (i + 255 - 7) // 256) + ((i + 256 - 9) // 256) * (1 - (i + 255 - 9) // 256) + ((i + 256 - 11) // 256) * (1 - (i + 255 - 11) // 256) + ((i + 256 - 13) // 256) * (1 - (i + 255 - 13) // 256) + ((i + 256 - 46) // 256) * (1 - (i + 255 - 46) // 256) + ((i + 256 - 48) // 256) * (1 - (i + 255 - 48) // 256) + ((i + 256 - 50) // 256) * (1 - (i + 255 - 50) // 256) + ((i + 256 - 52) // 256) * (1 - (i + 255 - 52) // 256) + ((i + 256 - 97) // 256) * (1 - (i + 255 - 97) // 256) == 1):
                 sts[GEN ** i] = 1
             elif const(((i + 256 - EX_FPH) // 256) * (1 - (i + 256 - EX_FPO - 1) // 256) == 1):
@@ -1680,8 +1704,9 @@ def ex_segment():
         cqd = ss_final(f[GEN ** EX_CQ])
         fb[GEN ** 37] = cqd[0]
         fb[GEN ** 38] = cqd[1]
-        fb[GEN ** 39] = 0
-        e0, e1 = ss_hash(kb, fb, GEN ** (16 * 38))
+        fb[GEN ** 39] = f[GEN ** EX_FPS]
+        fb[GEN ** 40] = 0
+        e0, e1 = ss_hash(kb, fb, GEN ** (16 * 39))
         oo[0] = e0
         oo[1] = e1
     else:

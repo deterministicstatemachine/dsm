@@ -10,7 +10,9 @@ use primitives::field::F128;
 use vault_step::econ::vector_fields;
 use vault_step::history::{Entry, Fixed};
 use vault_step::reference::{D32, h};
+use vault_step::program::cells;
 use vault_step::sofi_claim_program as cp;
+use vault_step::sofi_exercise_program as ex;
 use vault_step::sofi_setups_program::{self as su, LegFetch, Plan, Streams, Trader, program_with, statement};
 
 const VECTOR: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_setups.bin");
@@ -93,7 +95,7 @@ fn history(row: &Row) -> Fixed {
     t
 }
 
-fn fetch(row: &Row, claim: Option<Vec<u8>>) -> (Trader, Vec<LegFetch>) {
+fn fetch(row: &Row, claim: Option<Vec<u8>>, closure: bool) -> (Trader, Vec<LegFetch>) {
     let t = history(row);
     let c = &row.claim;
     let (claim_id, root) = row
@@ -110,6 +112,8 @@ fn fetch(row: &Row, claim: Option<Vec<u8>>) -> (Trader, Vec<LegFetch>) {
         position: c.precommit_position,
         key: c.key,
         history: root,
+        z: cells(&c.fulfillment_id)[0],
+        al: cells(&c.fulfillment_id)[1],
     };
     let legs = c
         .legs
@@ -120,6 +124,7 @@ fn fetch(row: &Row, claim: Option<Vec<u8>>) -> (Trader, Vec<LegFetch>) {
             setup: row.setup.clone(),
             claim: claim.clone(),
             siblings: siblings.clone(),
+            closure,
         })
         .collect();
     (p, legs)
@@ -188,7 +193,7 @@ fn every_row_core_resolves_proves_and_every_row_it_refuses_does_not() {
         if let Some((conf, val)) = expected(&row.name) {
             assert!(row.verdict.starts_with("realized") || row.verdict.starts_with("invalid"), "{}: {}", row.name, row.verdict);
             assert_eq!(row.verdict.starts_with("invalid"), conf || val, "{}: Core's verdict {}", row.name, row.verdict);
-            let (p, legs) = fetch(&row, row.setup_claim.clone());
+            let (p, legs) = fetch(&row, row.setup_claim.clone(), false);
             let r = su::resolve(&p, &legs).unwrap_or_else(|e| panic!("{}: the reference refuses: {e}", row.name));
             assert_eq!((r.conformance_invalid, r.validation_invalid), (conf, val), "{}", row.name);
             assert_eq!(r.binds(&row.claim), Ok(()), "{}", row.name);
@@ -200,11 +205,25 @@ fn every_row_core_resolves_proves_and_every_row_it_refuses_does_not() {
             let mut other = r.clone();
             other.validation_invalid = !other.validation_invalid;
             assert!(run_plan(&p, &legs, &r.reads, &other.fact()).is_err(), "{}: a proof of another fact", row.name);
+            assert_eq!(r.setups_fingerprint, F128::new(1, 0), "{}: no setup the closure carries", row.name);
+            // The same fetch, the closure carrying every leg's setup: the exercise verified and hashed it, this
+            // reader takes its fields into the fingerprint, which is the exercise's over the same setups.
+            let (p, legs) = fetch(&row, row.setup_claim.clone(), true);
+            let rc = su::resolve(&p, &legs).unwrap_or_else(|e| panic!("{}: the reference refuses the closure's: {e}", row.name));
+            assert_eq!((rc.conformance_invalid, rc.validation_invalid), (conf, val), "{} (closure)", row.name);
+            assert_eq!(rc.setups_fingerprint, exercise_fingerprint(&p, &legs), "{} (closure)", row.name);
+            let costs = run_plan(&p, &legs, &rc.reads, &rc.fact()).unwrap_or_else(|e| panic!("{} (closure): no proof: {e}", row.name));
+            for (k, c) in costs.iter().enumerate() {
+                eprintln!("SU {} (closure) segment {k}: {} cycles, {} memory cells", row.name, c.cycles, c.memory);
+            }
+            let mut other = rc.clone();
+            other.setups_fingerprint = other.setups_fingerprint * (p.z + F128::new(1, 0));
+            assert!(run_plan(&p, &legs, &rc.reads, &other.fact()).is_err(), "{} (closure): a proof of another fingerprint", row.name);
         } else {
             let why = refused(&row.name).unwrap_or_else(|| panic!("{}: a row this test does not know", row.name));
             assert!(row.verdict.starts_with("refused"), "{}: Core's verdict {}", row.name, row.verdict);
             // The prover gives the claim the lineage holds or, holding none, the setup's own claim.
-            let (p, legs) = fetch(&row, row.setup_claim.clone().or(Some(honest_claim.clone())));
+            let (p, legs) = fetch(&row, row.setup_claim.clone().or(Some(honest_claim.clone())), false);
             assert_eq!(su::resolve(&p, &legs).map(|_| ()), Err(why), "{}", row.name);
             let reads: Vec<_> = legs.iter().map(|l| su::prover_read(&p, l).expect("a prover's read")).collect();
             let fact = su::resolved_of(&p, &legs, reads.clone()).fact();
@@ -233,4 +252,59 @@ fn rows_all() -> Vec<Row> {
             }
         })
         .collect()
+}
+
+/// The exercise's closure setups' fingerprint over the setups the closure carries, one for each leg: each verified by
+/// the exercise's own reader (`setup_object`), its element `setup_element`.
+fn exercise_fingerprint(p: &Trader, legs: &[LegFetch]) -> F128 {
+    legs.iter().fold(F128::new(1, 0), |fp, l| {
+        let rho = ex::setup_object(&l.setup).expect("a setup the exercise's reader accepts");
+        fp * (p.z + ex::setup_element(p.al, &l.setup[10..10 + su::SETUP_BODY], &rho))
+    })
+}
+
+/// The fetch's hint differing from the exercise's setup in one field (rho kept as the exercise's): the program proves
+/// it, its fingerprint is another than the exercise's, so the carry's comparison leaves it no proof.
+#[test]
+fn a_closure_leg_hint_differing_from_the_exercises_setup_is_caught_by_the_fingerprint() {
+    let row = rows_all().into_iter().find(|r| r.name == "u_honest").expect("u_honest");
+    let (p, legs) = fetch(&row, row.setup_claim.clone(), true);
+    let honest = su::resolve(&p, &legs).expect("the honest fetch");
+    let want = exercise_fingerprint(&p, &legs);
+    assert_eq!(honest.setups_fingerprint, want);
+    // Each field's body offset and length: G, DevID, the position, the vault, the claim reference, the key.
+    let fields: [(&str, usize, usize); 6] =
+        [("genesis", 4, 32), ("device", 36, 32), ("position", 68, 8), ("vault", 76, 32), ("claim_ref", 108, 32), ("key", 178, 64)];
+    let mut caught = vec![];
+    for (name, at, n) in fields {
+        let mut legs = legs.clone();
+        for l in &mut legs {
+            // The position past P's (late, so no claim is read there); every other field's last byte flipped.
+            if name == "position" {
+                l.setup[10 + at..10 + at + n].copy_from_slice(&(p.position + 1).to_be_bytes());
+            } else {
+                l.setup[10 + at + n - 1] ^= 1;
+            }
+        }
+        let mut reads: Vec<_> = legs.iter().map(|l| su::prover_read(&p, l).expect("a prover's read")).collect();
+        for (r, h) in reads.iter_mut().zip(&honest.reads) {
+            r.rho = h.rho;
+        }
+        let got = su::resolved_of(&p, &legs, reads.clone());
+        run_plan(&p, &legs, &reads, &got.fact()).unwrap_or_else(|e| panic!("{name}: the program refuses the hint itself: {e}"));
+        if got.setups_fingerprint != want {
+            caught.push(name);
+        }
+    }
+    // rho alone the prover's.
+    let mut reads = honest.reads.clone();
+    for r in &mut reads {
+        r.rho[31] ^= 1;
+    }
+    let got = su::resolved_of(&p, &legs, reads.clone());
+    run_plan(&p, &legs, &reads, &got.fact()).unwrap_or_else(|e| panic!("rho: the program refuses the hint itself: {e}"));
+    if got.setups_fingerprint != want {
+        caught.push("rho");
+    }
+    assert_eq!(caught, ["genesis", "device", "position", "vault", "claim_ref", "key", "rho"]);
 }
