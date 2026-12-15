@@ -14,8 +14,21 @@
 //! it to the vault's.
 
 use crate::econ::TAG_CELL_ENTRY;
+use crate::program::{cells, gp, literal};
 use crate::reference::{D32, h};
 use crate::spx::{self, PK_BYTES, SIG_BYTES};
+use crate::successor_seg_program::stream_cells;
+use crate::successor_stream::Hash;
+use isa::Program;
+use primitives::field::F128;
+use std::collections::BTreeMap;
+
+pub const SOURCE: &str = include_str!("../../../guests/sofi_duel.py");
+
+const CONSTANTS: &str =
+    "# ======================================================================== sofi duel: constants";
+const FUNCTIONS: &str =
+    "# ======================================================================== sofi duel: functions";
 
 /// `DSM/escrow/computed-table/v1`: `τ_c = H(tag || 0 || table)`.
 pub const TAG_TABLE: &[u8] = b"DSM/escrow/computed-table/v1";
@@ -896,6 +909,148 @@ pub fn play_turns(setup: &[u8], reveals: &[D32; 2], turns: &[[&[u8]; 2]]) -> Res
     for t in turns {
         d.step([played(t[0]), played(t[1])])?;
         out.push(d.encode());
+    }
+    Ok(out)
+}
+
+// ── the program's side ─────────────────────────────────────────────────────────────────────────────────────────
+
+/// The duel's cells (`guests/sofi_duel.py`, SD_W).
+pub const DUEL_CELLS: usize = 92;
+/// The duel's constants block before its first-actor stream (`KD_FA0`): the move table, the species' elements, the
+/// multipliers, the charge bonuses, the statuses' turns.
+pub const TABLE_CELLS: usize = 187;
+
+fn cell_list(c: &[F128]) -> String {
+    format!("[{}]", c.iter().map(|c| literal(*c)).collect::<Vec<_>>().join(", "))
+}
+
+/// The duel's tables as the program's constants block holds them (`KD_*`).
+pub fn table_cells() -> Vec<F128> {
+    let mut c = Vec::with_capacity(TABLE_CELLS);
+    for (_, moves) in SPECIES.iter() {
+        for m in moves {
+            let (kind, power, status) = match m.effect {
+                Effect::Damage { power, status } => (0, power, status.unwrap_or(4)),
+                Effect::Guard => (1, 0, 4),
+                Effect::Heal { amount } => (2, amount, 4),
+            };
+            for v in [m.element, kind, power, status, m.max] {
+                c.push(gp(u64::from(v)));
+            }
+        }
+    }
+    for (element, _) in SPECIES.iter() {
+        c.push(gp(u64::from(*element)));
+    }
+    for a in 0..5 {
+        for d in 0..5 {
+            c.push(gp(u64::from(multiplier_x4(a, d))));
+        }
+    }
+    for l in 0..=10u8 {
+        c.push(gp(u64::from(u8::from(l >= 4) + u8::from(l >= 7))));
+    }
+    for t in STATUS_TURNS {
+        c.push(gp(u64::from(t)));
+    }
+    debug_assert_eq!(c.len(), TABLE_CELLS);
+    c
+}
+
+/// The program's constants and functions for another program to take in.
+pub fn parts() -> (String, String) {
+    let (_, own) = SOURCE.split_once(CONSTANTS).expect("this program's constants");
+    let (consts, defs) = own.split_once(FUNCTIONS).expect("this program's functions");
+    (format!("{CONSTANTS}{consts}"), format!("{FUNCTIONS}{defs}"))
+}
+
+/// The program's own placeholders.
+pub fn placeholders() -> BTreeMap<String, String> {
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
+    out.insert("SD_FA0_PLACEHOLDER".into(), cell_list(&stream_cells(&Hash::tagged(TAG_FIRST_ACTOR))));
+    out.insert("SD_TABLE_PLACEHOLDER".into(), cell_list(&table_cells()));
+    out
+}
+
+/// The source of a program of this file's functions with `main`, and the placeholders it is parsed with: the release
+/// segment program's source (the successor program's streams, the SPX256f check, `as_take`, `as_at`) with this file's
+/// constants and functions after its own.
+pub fn source_with(main: &str) -> (String, BTreeMap<String, String>) {
+    let (base, mut map) = crate::release_seg_program::source_with(main);
+    let (consts, defs) = parts();
+    let main_at = base.find("\ndef main():").expect("the main");
+    let fn_at = base.find("# ======================================================================== spx256f: functions").expect("the functions");
+    let source = format!("{}\n{consts}\n{}\n{defs}\n{}", &base[..fn_at], &base[fn_at..main_at], &base[main_at..]);
+    map.extend(placeholders());
+    (source, map)
+}
+
+pub fn program_with(main: &str) -> Program {
+    let (source, map) = source_with(main);
+    let ast = zkdsl_compiler::parse_with_replacements(&source, &map).expect("the SoFi duel program parses");
+    Program::from(zkdsl_compiler::compile(&ast))
+}
+
+impl Duel {
+    /// The duel's cells as the program holds them (`guests/sofi_duel.py`, SD_*).
+    fn cells(&self) -> Vec<F128> {
+        let z = F128::new(0, 0);
+        let bit = |b: bool| F128::new(u64::from(b), 0);
+        let mut c = cells(&self.seed).to_vec();
+        c.push(bit(self.seed[31] & 1 == 1));
+        c.push(gp(u64::from(self.turn)));
+        c.push(bit(self.winner.is_some()));
+        c.push(bit(self.winner.is_some_and(|w| w.0 == 1)));
+        for s in &self.sides {
+            c.extend([gp(u64::from(s.items[0])), gp(u64::from(s.items[1])), gp(u64::from(s.active)), z]);
+            for f in 0..3 {
+                match s.team.get(f) {
+                    Some(f) => {
+                        let max = max_hp(f.xp);
+                        c.extend([gp(u64::from(f.species)), gp(u64::from(f.level())), gp(u64::from(f.hp)), gp(u64::from(max))]);
+                        c.extend(f.charges.iter().map(|n| gp(u64::from(*n))));
+                        c.push(bit(f.guard));
+                        for id in 0..4u8 {
+                            c.push(gp(u64::from(f.statuses.iter().find(|s| s.0 == id).map_or(0, |s| s.1))));
+                        }
+                    }
+                    None => {
+                        c.extend([gp(0); 8]);
+                        c.push(z);
+                        c.extend([gp(0); 4]);
+                    }
+                }
+            }
+        }
+        debug_assert_eq!(c.len(), DUEL_CELLS);
+        c
+    }
+}
+
+/// A move's cells as the program reads it: g^kind (0 a move, 1 an item, 2 a pass, 3 a resignation), g^a, g^b.
+fn move_cells(m: Move) -> [F128; 3] {
+    match m {
+        Move::Move(i) => [gp(0), gp(u64::from(i)), gp(0)],
+        Move::Item(i, t) => [gp(1), gp(u64::from(i)), gp(u64::from(t))],
+        Move::Pass => [gp(2), gp(0), gp(0)],
+        Move::Resign => [gp(3), gp(0), gp(0)],
+    }
+}
+
+/// One turn as the program plays it: the duel's cells before, both moves' cells, the duel's cells after.
+pub type TurnCase = (Vec<F128>, [F128; 3], [F128; 3], Vec<F128>);
+
+/// The turns of the duel `setup` describes, started on `reveals`, on whole turns of opened move bytes, each as the
+/// program plays it (`sd_turn`).
+pub fn turn_cases(setup: &[u8], reveals: &[D32; 2], turns: &[[&[u8]; 2]]) -> Result<Vec<TurnCase>, Refused> {
+    let mut d = start(setup, reveals)?;
+    let mut out = Vec::new();
+    for t in turns {
+        let before = d.cells();
+        let m = [played(t[0]), played(t[1])];
+        d.step(m)?;
+        out.push((before, move_cells(m[0]), move_cells(m[1]), d.cells()));
     }
     Ok(out)
 }

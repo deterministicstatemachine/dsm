@@ -141,3 +141,111 @@ fn sofi_duel_port_plays_as_the_crate_on_random_matches() {
     eprintln!("decided by knockouts, resign, HP, tiebreak: {decided:?}");
     assert!(decided.iter().all(|n| *n > 0));
 }
+
+const TURN_MAIN: &str = r#"
+def main():
+    kb = sd_consts()
+    n = hint_witness("t_n")
+    for ig in mul_range(1, n):
+        d = HeapBuf(SD_W)
+        e = HeapBuf(SD_W)
+        x = HeapBuf(SD_W)
+        ma = HeapBuf(3)
+        mb = HeapBuf(3)
+        hint_witness(d[0:SD_W], "t_d")
+        hint_witness(ma[0:3], "t_ma")
+        hint_witness(mb[0:3], "t_mb")
+        hint_witness(x[0:SD_W], "t_x")
+        r = sd_turn(kb, d, e, ma, mb)
+        for i in unroll(0, SD_W):
+            assert e[GEN ** i] == x[GEN ** i]
+    return
+"#;
+
+/// Random matches' turns, as the reference plays them (`turn_cases`).
+fn random_turn_cases(games: u32, seed: u64) -> Vec<vault_step::sofi_duel_program::TurnCase> {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut out = Vec::new();
+    for game in 0..games {
+        let (ra, rb): ([u8; 32], [u8; 32]) = (rng.random(), rng.random());
+        let setup = DuelSetupV2::new(
+            PROGRAM,
+            rng.random(),
+            60,
+            wildstate_duel::start_commitment(&ra),
+            wildstate_duel::start_commitment(&rb),
+            side(&mut rng, 2 * game + 1),
+            side(&mut rng, 2 * game + 2),
+        )
+        .expect("a setup")
+        .encode();
+        let quiet = game % 8 == 0;
+        let mut turns: Vec<[Vec<u8>; 2]> = Vec::new();
+        let mut state = wildstate_duel::start(&setup, &ra, &rb).expect("the crate starts it");
+        while state.winner().is_none() {
+            let t = [opened_move(&mut rng, quiet), opened_move(&mut rng, quiet)];
+            state = wildstate_duel::step(&state, &DuelTurnV1 { a: DuelMoveV1::played(&t[0]), b: DuelMoveV1::played(&t[1]) })
+                .expect("a turn");
+            turns.push(t);
+        }
+        let refs: Vec<[&[u8]; 2]> = turns.iter().map(|t| [&t[0][..], &t[1][..]]).collect();
+        out.extend(vault_step::sofi_duel_program::turn_cases(&setup, &[ra, rb], &refs).expect("the port plays it"));
+    }
+    out
+}
+
+fn run_turns(program: &isa::Program, cases: &[vault_step::sofi_duel_program::TurnCase]) -> Result<usize, String> {
+    use primitives::field::F128;
+    let mut w: std::collections::BTreeMap<String, Vec<Vec<F128>>> = Default::default();
+    w.insert("t_n".into(), vec![vec![vault_step::program::gp(cases.len() as u64)]]);
+    for (d, ma, mb, x) in cases {
+        w.entry("t_d".into()).or_default().push(d.clone());
+        w.entry("t_ma".into()).or_default().push(ma.to_vec());
+        w.entry("t_mb".into()).or_default().push(mb.to_vec());
+        w.entry("t_x".into()).or_default().push(x.clone());
+    }
+    let witness: Vec<(String, Vec<Vec<F128>>)> = w.into_iter().collect();
+    let run = lean_vm_core::cpu::execute(program, &witness, [F128::new(0, 0); 2]).map_err(|e| format!("{e:?}"))?;
+    if !run.unconstrained_reads.is_empty() {
+        return Err(format!("{} cells read before anything wrote them", run.unconstrained_reads.len()));
+    }
+    Ok(run.cycles)
+}
+
+#[test]
+fn sofi_duel_turn_in_the_program_is_the_reference_turn() {
+    if let Ok(path) = std::env::var("SD_DUMP") {
+        std::fs::write(path, vault_step::sofi_duel_program::source_with(TURN_MAIN).0).expect("the dump");
+    }
+    let program = vault_step::sofi_duel_program::program_with(TURN_MAIN);
+    let one = random_turn_cases(1, 7);
+    let base = run_turns(&program, &one[..0]).expect("no turn");
+    let c1 = run_turns(&program, &one[..1]).expect("one turn");
+    eprintln!("the turn: {} cycles", c1 - base);
+    let cases = random_turn_cases(400, 0x7e57);
+    // Each case alone first while it fails, to name the one that does.
+    if let Err(e) = run_turns(&program, &cases) {
+        for (i, c) in cases.iter().enumerate() {
+            if let Err(e1) = run_turns(&program, std::slice::from_ref(c)) {
+                panic!("turn case {i} (turn {:?}, moves {:?} {:?}): {e1}", c.0[3], c.1, c.2);
+            }
+        }
+        panic!("{e}");
+    }
+    eprintln!("{} turns of 400 random matches played by the program as the reference plays them", cases.len());
+}
+
+/// What the turn adds to a program that holds the shared functions (the release segment program's source, as
+/// `tests/sofi_size.rs` measures the SoFi pieces): `cargo test --release -p vault_step --test sofi_duel sofi_duel_turn_size -- --nocapture`.
+#[test]
+fn sofi_duel_turn_size() {
+    let len = |main: &str| {
+        let (src, map) = vault_step::sofi_duel_program::source_with(main);
+        let ast = zkdsl_compiler::parse_with_replacements(&src, &map).expect("parses");
+        zkdsl_compiler::compile(&ast.without_unreachable()).code_len()
+    };
+    let base = len("\ndef main():\n    w = HeapBuf(8)\n    rr_statement(w)\n    return\n");
+    let with = len(&TURN_MAIN.replace("def main():\n", "def main():\n    w = HeapBuf(8)\n    rr_statement(w)\n"));
+    eprintln!("the duel's turn adds {} instructions (base {base}, with it {with})", with - base);
+    assert!(with > base);
+}
