@@ -87,7 +87,7 @@ fn history(row: &Row) -> Fixed {
     let mut t = Fixed::default();
     for q in 1..=LAST {
         let (claim, root) = match (&row.setup_claim, q == row.setup_pos) {
-            (Some(c), true) => (h(vault_step::econ::TAG_CELL_ENTRY, &[c]), vault_step::econ::claim(c).expect("a claim").0.root),
+            (Some(c), true) => (h(vault_step::econ::TAG_CELL_ENTRY, &[c]), leaf_root(c)),
             _ => (h(b"another claim", &[&q.to_be_bytes()]), [q as u8; 32]),
         };
         t.append(&Entry { network: NETWORK, genesis: row.claim.genesis, device: row.claim.device, position: q, claim, root });
@@ -101,7 +101,7 @@ fn fetch(row: &Row, claim: Option<Vec<u8>>, closure: bool) -> (Trader, Vec<LegFe
     let (claim_id, root) = row
         .setup_claim
         .as_ref()
-        .map(|b| (h(vault_step::econ::TAG_CELL_ENTRY, &[b]), vault_step::econ::claim(b).expect("a claim").0.root))
+        .map(|b| (h(vault_step::econ::TAG_CELL_ENTRY, &[b]), leaf_root(b)))
         .unwrap_or(([0; 32], [0; 32]));
     let at = Entry { network: NETWORK, genesis: c.genesis, device: c.device, position: row.setup_pos, claim: claim_id, root };
     let (root, siblings) = witness(&t, row.setup_pos, at);
@@ -153,7 +153,7 @@ fn run_plan(p: &Trader, legs: &[LegFetch], reads: &[su::LegRead], fact: &D32) ->
     (0..plan.segments())
         .map(|k| {
             let mut w = Streams::default();
-            plan.hints(k, &legs[k], &reads[k], &mut w);
+            plan.hints(k, legs, reads, &mut w);
             let (from, to) = plan.digests(k, fact);
             run(w, statement(k == 0, k + 1 == plan.segments(), &from, &to)).map_err(|e| format!("segment {k}: {e}"))
         })
@@ -170,6 +170,8 @@ fn expected(name: &str) -> Option<(bool, bool)> {
         "u_other_trader" => Some((true, true)),
         "u_late" => Some((true, false)),
         "u_high" => Some((false, false)),
+        "u_sofi" => Some((false, false)),
+        "u_sofi_other_claim" => Some((false, true)),
         _ => None,
     }
 }
@@ -307,4 +309,79 @@ fn a_closure_leg_hint_differing_from_the_exercises_setup_is_caught_by_the_finger
         caught.push("rho");
     }
     assert_eq!(caught, ["genesis", "device", "position", "vault", "claim_ref", "key", "rho"]);
+}
+
+/// The root the history leaf at the setup's position holds: a single-root claim's, or at a resolved SoFi position the
+/// one it selected (the producer's rows realize).
+fn leaf_root(c: &[u8]) -> D32 {
+    if vault_step::sofi_setups_program::is_sofi_claim(c) {
+        cp::resolve(c).expect("a 0x007A claim Core accepts").realize_root
+    } else {
+        vault_step::econ::claim(c).expect("a claim").0.root
+    }
+}
+
+/// A setup at a resolved SoFi position: the 0x007A claim its K_root holds read across segments (cut inside F's
+/// lists, before F's signature and inside P), its lazy streams carried between them, C_q derived as Core derives it.
+/// What has no proof: another 0x007A claim than the one the history holds, the leaf's other root (the one q did not
+/// select), C_q's bytes differing from the claim's in any field, another reference comparison than the bytes give.
+#[test]
+fn a_sofi_setup_position_reads_its_claim_across_segments_and_refuses_what_core_would_not_derive() {
+    let all = rows_all();
+    let row = all.iter().find(|r| r.name == "u_sofi").expect("u_sofi");
+    let other = all.iter().find(|r| r.name == "u_sofi_other_claim").expect("u_sofi_other_claim");
+    let (p, legs) = fetch(row, row.setup_claim.clone(), false);
+    let r = su::resolve(&p, &legs).expect("the honest fetch");
+    assert_eq!((r.conformance_invalid, r.validation_invalid), (false, false));
+    let claim = legs[0].claim.clone().expect("the claim");
+    let cuts = [60, 400, claim.len() as u64 - 200];
+    let cut = |c: &[u8]| cp::Plan::new(c, &cuts);
+    let plan = Plan::with_claim_plans(&p, &legs, &r.reads, &cut);
+    assert!(plan.segments() >= 4, "{} segments", plan.segments());
+    let run_cut = |legs: &[LegFetch], reads: &[su::LegRead], fact: &D32| -> Result<usize, String> {
+        let plan = Plan::with_claim_plans(&p, legs, reads, &cut);
+        for k in 0..plan.segments() {
+            let mut w = Streams::default();
+            plan.hints(k, legs, reads, &mut w);
+            let (from, to) = plan.digests(k, fact);
+            run(w, statement(k == 0, k + 1 == plan.segments(), &from, &to)).map_err(|e| format!("segment {k}: {e}"))?;
+        }
+        Ok(plan.segments())
+    };
+    let n = run_cut(&legs, &r.reads, &r.fact()).unwrap_or_else(|e| panic!("no proof of the honest read: {e}"));
+    eprintln!("SU u_sofi cut: {n} segments");
+    let mut refused = vec![];
+    // Another 0x007A claim than the history holds at q (the other row's, with this history).
+    let mut wrong = legs.clone();
+    wrong[0].claim = other.setup_claim.clone();
+    assert_eq!(su::resolve(&p, &wrong).map(|_| ()), Err("the claim is not the one the history holds at the setup's position"));
+    let reads: Vec<_> = wrong.iter().map(|l| su::prover_read(&p, l).expect("a read")).collect();
+    if run_cut(&wrong, &reads, &su::resolved_of(&p, &wrong, reads.clone()).fact()).is_err() {
+        refused.push("another claim");
+    }
+    // The leaf's other root.
+    let mut reads = r.reads.clone();
+    let c = cp::resolve(&claim).expect("the claim");
+    reads[0].claim_root = Some(c.void_root);
+    if run_cut(&legs, &reads, &r.fact()).is_err() {
+        refused.push("the root q did not select");
+    }
+    // C_q's bytes differing in each field: class, G, DevID, position, F's identity, the realize root, the void root.
+    for (name, at) in [("class", 1), ("genesis", 4), ("device", 36), ("position", 75), ("fulfillment", 76), ("realize", 108), ("void", 140)] {
+        let mut reads = r.reads.clone();
+        reads[0].resolution_claim.as_mut().expect("C_q")[at] ^= 1;
+        if run_cut(&legs, &reads, &r.fact()).is_err() {
+            refused.push(name);
+        }
+    }
+    // The comparison stated the other way.
+    let mut flipped = r.clone();
+    flipped.validation_invalid = true;
+    if run_cut(&legs, &r.reads, &flipped.fact()).is_err() {
+        refused.push("another comparison");
+    }
+    assert_eq!(
+        refused,
+        ["another claim", "the root q did not select", "class", "genesis", "device", "position", "fulfillment", "realize", "void", "another comparison"]
+    );
 }

@@ -38,10 +38,25 @@
 # m_setup over a setup body, each is taken once.
 # The history is the fixed tree of 32 levels while its positions are below 2^32, of 64 from 2^32 on: the prover says
 # which, and the witness of one height folds to no root of the other.
+#
+# A setup at a resolved conditional SoFi position (SoFi Amendment S40): the lineage accepted there C_q =
+# derive::resolution_claim(P', F'), which Core derives from the 0x007A claim K_root(q) holds and never reads out of a
+# register (sofi::lineage::derive_resolved); the setup's claim reference is compared with claim_ref(C_q). The leg's
+# segment leaves the read pending, and the segments after it (su_cseg) read the 0x007A claim as the claim program
+# reads it (its steps, its five lazy streams, a variable source buffer of hinted chunks, the claim's length the bytes'
+# own), its state's digest carried in this state between them. F''s signature is not verified again: the claim is the
+# one the history holds at q (its cell-entry id in the history leaf, checked at the read's end), which Core accepted
+# with it verified; its bytes go into the claim's cell-entry id from the claim's cells. At the read's end C_q's 172
+# bytes (hinted) are checked field by field against the read (G, DevID, F''s position, F''s identity, the realize and
+# void roots, after the class 0x003A and schema 1) and their envelope digest compared with the setup's reference.
+# That q is resolved (not UnresolvedSofi, which Core reports as PredecessorHasNotSelected) and the root its leaf holds
+# the one it selected are S1's: the carry that admitted q.
 # ======================================================================== sofi setups: constants
 # The state between two segments, SU_STW cells: the legs read (g^j), G, DevID, P's position (its cell), P's key, the
 # network, the history root, the conformance bit, the validation bit, the legs' stream, the setups' entry ids'
-# stream; F's identity's two cells (the challenge and weight of the closure setups' fingerprint) and that fingerprint.
+# stream; F's identity's two cells (the challenge and weight of the closure setups' fingerprint) and that fingerprint;
+# while a claim at a resolved SoFi position is read (in the segments after its leg's): the pending bit, the claim
+# reference the setup names, the setup's position (its cell) and the claim read's state digest (the claim program's).
 SU_J = 0
 SU_G = 1
 SU_D = 3
@@ -56,10 +71,16 @@ SU_SE = 17
 SU_Z = 18
 SU_AL = 19
 SU_FPS = 20
-SU_STW = 21
+SU_PQ = 21
+SU_CR = 22
+SU_QP = 24
+SU_SCD = 25
+SU_STW = 27
 # The state's fields the first segment takes from the prover (G .. the history root).
 SU_PF = 15
-# The cells of a segment's bytes; the claim's first byte and its length.
+# The cells of a segment's bytes; the claim's first byte and its length; C_q's buffer's cells (its 172 bytes from byte
+# 16, cell 0 zero, room for the realignment's reads past it).
+SU_CQC = 14
 SU_NB = 3154
 SU_CLAIM_AT = 288
 SU_CLAIM = 50137
@@ -231,7 +252,7 @@ def su_digest(kb, s):
     return d0, d1
 
 
-def su_segment():
+def su_lseg():
     # One segment proof's work: leg j's setup and, when its checks before it pass, the claim at its position, from
     # the state the previous segment's digest names (or the start, P's fields the prover's), to the digest of the
     # state after it or, the last, the fact.
@@ -249,9 +270,7 @@ def su_segment():
     sa = HeapBuf(8)
     sb = HeapBuf(8)
     e = HeapBuf(11)
-    fb = HeapBuf(27)
     io = StackBuf(2)
-    oo = StackBuf(2)
     kb = su_consts()
     if fi == 1:
         hint_witness(pf[0:SU_PF], "su_p")
@@ -266,6 +285,8 @@ def su_segment():
                 s[GEN ** i] = 1
             elif const(((i + 256 - SU_Z) // 256) * (1 - (i + 256 - SU_AL - 1) // 256) == 1):
                 s[GEN ** i] = pf[GEN ** (i - 5)]
+            elif const(((i + 256 - SU_PQ) // 256) * (1 - (i + 256 - SU_SCD - 2) // 256) == 1):
+                s[GEN ** i] = 0
             else:
                 s[GEN ** i] = pf[GEN ** (i - 1)]
         io[0] = SU_START0
@@ -285,6 +306,8 @@ def su_segment():
         io[1] = d1
     hint_witness(src[0:SU_NB], "su_src")
     assert src[1] == 0
+    # No claim read pending from the leg before.
+    assert s[GEN ** SU_PQ] == 0
     # The signed object's head (0x005c, schema 1, a setup body of 242 bytes), the body's class and schema, G, DevID,
     # its position, its vault, the claim it names, SPX256f's algorithm and a key of 64 bytes, the object's tail (the
     # body's algorithm, SPX256f's signature length); rho and m_setup over the body; the signature under the body's own
@@ -373,7 +396,14 @@ def su_segment():
     fq = 1 + cl * (s[GEN ** SU_Z] + el + 1)
     need = (1 + tb) * (1 + vb) * (1 + kx) * (1 + late)
     cm = StackBuf(1)
+    pq = StackBuf(1)
     if need == 1:
+        cq = hint_witness("su_cq")
+        assert cq * cq == cq
+        pq[0] = cq
+    else:
+        pq[0] = 0
+    if need * (1 + pq[0]) == 1:
         # The claim the lineage accepted at the setup's position: its history leaf under the carry's history root,
         # and its reference against the one the setup names.
         cid = as_d(kb, XU_ID0, src, GEN ** SU_CLAIM_AT, SU_CLAIM)
@@ -410,11 +440,32 @@ def su_segment():
             t[GEN ** i] = se
         elif const(i == SU_FPS):
             t[GEN ** i] = s[GEN ** i] * fq
+        elif const(i == SU_PQ):
+            t[GEN ** i] = pq[0]
+        elif const(i == SU_CR):
+            t[GEN ** i] = pq[0] * cr[1]
+        elif const(i == SU_CR + 1):
+            t[GEN ** i] = pq[0] * cr[GEN]
+        elif const(i == SU_QP):
+            t[GEN ** i] = pq[0] * pc
+        elif const(i == SU_SCD):
+            t[GEN ** i] = pq[0] * SC_START0
+        elif const(i == SU_SCD + 1):
+            t[GEN ** i] = pq[0] * SC_START1
         else:
             t[GEN ** i] = s[GEN ** i]
+    oa, ob = su_out(kb, t, la)
+    return fi, la, io[0], io[1], oa, ob
+
+
+def su_out(kb, t, la):
+    # The digest of the state t or, the last segment, the fact (no claim read pending).
+    fb = HeapBuf(27)
+    oo = StackBuf(2)
     if la == 1:
-        ld = ss_final(ls)
-        sd = ss_final(se)
+        assert t[GEN ** SU_PQ] == 0
+        ld = ss_final(t[GEN ** SU_LS])
+        sd = ss_final(t[GEN ** SU_SE])
         fb[1] = 0
         fb[GEN] = SU_KFACT0
         fb[GEN ** 2] = SU_KFACT1
@@ -443,7 +494,274 @@ def su_segment():
         o0, o1 = su_digest(kb, t)
         oo[0] = o0
         oo[1] = o1
-    return fi, la, io[0], io[1], oo[0], oo[1]
+    return oo[0], oo[1]
+
+
+def su_fsig(src, kb, s, t):
+    # The claim at a setup's SoFi position: F''s signature, its bytes left to the claim's cell-entry id's lazy stream
+    # (from the claim's cells) and not verified again (the history holds the claim Core accepted with it verified).
+    # F''s envelope ends with it, where its length said.
+    p = s[1]
+    assert s[GEN ** SC_AT] == GEN ** ST_FSIG
+    p2 = p * GEN ** SC_SIG
+    assert p2 == s[GEN ** SC_FE]
+    sc_ctl(t, p2, GEN ** ST_PHEAD, 1)
+    sc_keep(s, t, 0, 0, 0, 0, 0, 0)
+    return 1
+
+
+def su_csteps(src, kb, sts, n):
+    # The claim program's steps (sc_steps), F''s signature's arm su_fsig's.
+    for ig in mul_range(1, n):
+        i2 = ig * ig
+        i4 = i2 * i2
+        i8 = i4 * i4
+        i16 = i8 * i8
+        i32 = i16 * i16
+        i64 = i32 * i32
+        s = sts * i64 * i64
+        t = s * GEN ** 128
+        op = hint_witness("sc_op")
+        assert log(op) < SC_NARMS
+        done = match(log(op), range(0, 1), lambda k: sc_head(src, kb, s, t), range(1, 2), lambda k: sc_list(src, s, t, 32, ST_SET, ST_ATTH), range(2, 3), lambda k: sc_atth(src, kb, s, t), range(3, 4), lambda k: sc_list(src, s, t, 40, ST_ATT, ST_FTAIL), range(4, 5), lambda k: sc_ftail(src, kb, s, t), range(5, 6), lambda k: su_fsig(src, kb, s, t), range(6, 7), lambda k: sc_phead(src, kb, s, t), range(7, 8), lambda k: sc_list(src, s, t, 96, ST_LEGS, ST_PTAIL), range(8, 9), lambda k: sc_ptail(src, kb, s, t))
+    return 1
+
+
+def su_cseg():
+    # One segment proof's work reading the claim at a SoFi setup position (the read su_lseg left pending): the claim
+    # program's steps from the read's state this state names (or the claim's start), over the claim's bytes from
+    # there, to the read's next state or, at the claim's end, its membership in the history and C_q's reference
+    # against the setup's.
+    la = hint_witness("su_last")
+    c0 = hint_witness("sc_c0")
+    nch = hint_witness("sc_nch")
+    n = hint_witness("sc_steps")
+    cf = hint_witness("su_cfirst")
+    dn = hint_witness("su_cdone")
+    assert la * la == la
+    assert cf * cf == cf
+    assert dn * dn == dn
+    assert log(nch) < 65536
+    assert log(n) < 8192
+    q2 = nch * nch
+    q4 = q2 * q2
+    q8 = q4 * q4
+    buf = HeapBuf(q8 * q8)
+    n2 = n * n
+    n4 = n2 * n2
+    n8 = n4 * n4
+    n16 = n8 * n8
+    n32 = n16 * n16
+    n64 = n32 * n32
+    n128 = n64 * n64
+    sts = HeapBuf(n128 * GEN ** 128)
+    s = HeapBuf(SU_STW)
+    t = HeapBuf(SU_STW)
+    raw = HeapBuf(SU_STW)
+    sw = HeapBuf(2 * SS_SW)
+    craw = HeapBuf(SC_STW)
+    csw = HeapBuf(5 * SS_SW)
+    fs = HeapBuf(SC_STW)
+    e = HeapBuf(11)
+    cqb = HeapBuf(SU_CQC)
+    nx = StackBuf(7)
+    kb = su_consts()
+    kc = sc_consts()
+    for cg in mul_range(1, nch):
+        g2 = cg * cg
+        g4 = g2 * g2
+        g8 = g4 * g4
+        g16 = g8 * g8
+        hint_witness(buf[g16 : g16 + 16], "sc_src")
+    src = buf / c0
+    hint_witness(raw[0:SU_STW], "su_s0")
+    hint_witness(sw[0 : 2 * SS_SW], "su_sw")
+    for i in unroll(0, SU_STW):
+        if const(i == SU_LS):
+            s[GEN ** i] = sw
+        elif const(i == SU_SE):
+            s[GEN ** i] = sw * GEN ** SS_SW
+        else:
+            s[GEN ** i] = raw[GEN ** i]
+    i0, i1 = su_digest(kb, s)
+    assert s[GEN ** SU_PQ] == 1
+    if cf == 1:
+        assert s[GEN ** SU_SCD] == SC_START0
+        assert s[GEN ** (SU_SCD + 1)] == SC_START1
+        for i in unroll(0, SC_STW):
+            if const(i == SC_P):
+                sts[GEN ** i] = GEN ** SC_M_OFF
+            elif const(i == SC_AT):
+                sts[GEN ** i] = GEN ** ST_HEAD
+            elif const(i == SC_RUN):
+                sts[GEN ** i] = 1
+            elif const(i == SC_IF):
+                sts[GEN ** i] = GEN ** SC_M_OFF
+            elif const(i == SC_ID):
+                sts[GEN ** i] = kc * GEN ** CK_ID0
+            elif const(i == SC_FF):
+                sts[GEN ** i] = 1
+            elif const(i == SC_FD):
+                sts[GEN ** i] = kc * GEN ** CK_FID0
+            elif const(i == SC_MF):
+                sts[GEN ** i] = 1
+            elif const(i == SC_MD):
+                sts[GEN ** i] = kc * GEN ** CK_MF0
+            elif const(i == SC_PF):
+                sts[GEN ** i] = 1
+            elif const(i == SC_PD):
+                sts[GEN ** i] = kc * GEN ** CK_PID0
+            elif const(i == SC_LF):
+                sts[GEN ** i] = 1
+            elif const(i == SC_LD):
+                sts[GEN ** i] = kc * GEN ** CK_E0
+            else:
+                sts[GEN ** i] = 0
+    else:
+        hint_witness(craw[0:SC_STW], "sc_s0")
+        hint_witness(csw[0 : 5 * SS_SW], "sc_sw")
+        for i in unroll(0, SC_STW):
+            if const(i == SC_ID):
+                sts[GEN ** i] = csw
+            elif const(i == SC_FD):
+                sts[GEN ** i] = csw * GEN ** SS_SW
+            elif const(i == SC_MD):
+                sts[GEN ** i] = csw * GEN ** (2 * SS_SW)
+            elif const(i == SC_PD):
+                sts[GEN ** i] = csw * GEN ** (3 * SS_SW)
+            elif const(i == SC_LD):
+                sts[GEN ** i] = csw * GEN ** (4 * SS_SW)
+            else:
+                sts[GEN ** i] = craw[GEN ** i]
+        cd0, cd1 = sc_digest(kc, sts)
+        assert cd0 == s[GEN ** SU_SCD]
+        assert cd1 == s[GEN ** (SU_SCD + 1)]
+    p0 = sts[1]
+    done = su_csteps(src, kc, sts, n)
+    f = sts * n128
+    x1 = f[1]
+    assert x1 != p0
+    if dn == 1:
+        # The claim's end: its cell-entry id; its leaf under the history root; C_q's bytes against the read and their
+        # envelope digest against the setup's reference.
+        assert f[GEN ** SC_AT] == GEN ** ST_DONE
+        idd = ss_flush(f[GEN ** SC_ID], src, f[GEN ** SC_IF], x1)
+        cid = ss_final(idd)
+        fpos = 0
+        for i in unroll(0, 8):
+            fpos = fpos + TAB[f[GEN ** (SC_FPB + i)]] * GEN ** (8 * (7 - i))
+        rt = StackBuf(2)
+        hint_witness(rt, "su_root")
+        e[1] = s[GEN ** SU_N]
+        e[GEN] = s[GEN ** (SU_N + 1)]
+        e[GEN ** 2] = s[GEN ** SU_G]
+        e[GEN ** 3] = s[GEN ** (SU_G + 1)]
+        e[GEN ** 4] = s[GEN ** SU_D]
+        e[GEN ** 5] = s[GEN ** (SU_D + 1)]
+        e[GEN ** 6] = s[GEN ** SU_QP]
+        e[GEN ** 7] = cid[0]
+        e[GEN ** 8] = cid[1]
+        e[GEN ** 9] = rt[0]
+        e[GEN ** 10] = rt[1]
+        mb = su_member(e, s[GEN ** SU_H], s[GEN ** (SU_H + 1)])
+        hint_witness(cqb[0:SU_CQC], "su_cqb")
+        assert cqb[1] == 0
+        wh = as_at(cqb, GEN ** 16)
+        assert wh[0] == 1
+        assert wh[1] == GEN ** 58
+        assert wh[2] == 1
+        assert wh[3] == GEN
+        cgq = as_take(cqb, GEN ** 20, GEN ** 2)
+        assert cgq[1] == f[GEN ** SC_G]
+        assert cgq[GEN] == f[GEN ** (SC_G + 1)]
+        cd = as_take(cqb, GEN ** 52, GEN ** 2)
+        assert cd[1] == f[GEN ** SC_DEV]
+        assert cd[GEN] == f[GEN ** (SC_DEV + 1)]
+        wq = as_at(cqb, GEN ** 84)
+        qc = 0
+        for i in unroll(0, 8):
+            qc = qc + wq[16 + i] * GEN ** (8 * (7 - i))
+        assert qc == fpos
+        cfd = as_take(cqb, GEN ** 92, GEN ** 2)
+        assert cfd[1] == f[GEN ** SC_FID]
+        assert cfd[GEN] == f[GEN ** (SC_FID + 1)]
+        crr = as_take(cqb, GEN ** 124, GEN ** 4)
+        for i in unroll(0, 4):
+            assert crr[GEN ** i] == f[GEN ** (SC_REAL + i)]
+        crf = as_d(kb, XU_CL0, cqb, GEN ** 16, 172)
+        nx[0] = su_or(s[GEN ** SU_VB], su_ne2(crf[0], crf[1], s[GEN ** SU_CR], s[GEN ** (SU_CR + 1)]))
+        nx[1] = 0
+        nx[2] = 0
+        nx[3] = 0
+        nx[4] = 0
+        nx[5] = 0
+        nx[6] = 0
+    else:
+        # Every stream taking bytes takes them to the segment's end, and from there in the next.
+        for k in unroll(0, 5):
+            fr = f[GEN ** (SC_IF + 2 * k)]
+            st = f[GEN ** (SC_ID + 2 * k)]
+            if fr == 1:
+                fs[GEN ** (SC_IF + 2 * k)] = 1
+                fs[GEN ** (SC_ID + 2 * k)] = st
+            else:
+                nf = ss_flush(st, src, fr, x1)
+                fs[GEN ** (SC_IF + 2 * k)] = x1
+                fs[GEN ** (SC_ID + 2 * k)] = nf
+        for i in unroll(0, SC_STW):
+            if const(((i + 256 - SC_IF) // 256) * (1 - (i + 256 - SC_PV) // 256) == 0):
+                fs[GEN ** i] = f[GEN ** i]
+        nd0, nd1 = sc_digest(kc, fs)
+        nx[0] = s[GEN ** SU_VB]
+        nx[1] = 1
+        nx[2] = s[GEN ** SU_CR]
+        nx[3] = s[GEN ** (SU_CR + 1)]
+        nx[4] = s[GEN ** SU_QP]
+        nx[5] = nd0
+        nx[6] = nd1
+    for i in unroll(0, SU_STW):
+        if const(i == SU_VB):
+            t[GEN ** i] = nx[0]
+        elif const(i == SU_PQ):
+            t[GEN ** i] = nx[1]
+        elif const(i == SU_CR):
+            t[GEN ** i] = nx[2]
+        elif const(i == SU_CR + 1):
+            t[GEN ** i] = nx[3]
+        elif const(i == SU_QP):
+            t[GEN ** i] = nx[4]
+        elif const(i == SU_SCD):
+            t[GEN ** i] = nx[5]
+        elif const(i == SU_SCD + 1):
+            t[GEN ** i] = nx[6]
+        else:
+            t[GEN ** i] = s[GEN ** i]
+    oa, ob = su_out(kb, t, la)
+    return 0, la, i0, i1, oa, ob
+
+
+def su_segment():
+    # A leg's segment (su_lseg) or one reading the claim at a SoFi setup position (su_cseg): the prover says which.
+    k = hint_witness("su_k")
+    assert k * k == k
+    r = StackBuf(6)
+    if k == 0:
+        a0, a1, a2, a3, a4, a5 = su_lseg()
+        r[0] = a0
+        r[1] = a1
+        r[2] = a2
+        r[3] = a3
+        r[4] = a4
+        r[5] = a5
+    else:
+        b0, b1, b2, b3, b4, b5 = su_cseg()
+        r[0] = b0
+        r[1] = b1
+        r[2] = b2
+        r[3] = b3
+        r[4] = b4
+        r[5] = b5
+    return r[0], r[1], r[2], r[3], r[4], r[5]
 
 
 def su_statement(o):

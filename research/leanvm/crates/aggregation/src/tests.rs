@@ -233,12 +233,17 @@ fn the_economic_program_is_pinned() {
 /// F's identity's; the setups fetch takes such a setup's fields from the bytes it holds without verifying or hashing
 /// it again and states the same product over those legs, for the carry to compare. 270,861 instructions at 2^19. Was
 /// 942de6c1bf29f64eaf7ff6d69604a7552c9a19dfbfc90285560dddf505e02e2d.
+///
+/// Re-pinned for a setup at a resolved SoFi position: the 0x007A claim its K_root holds read in segments after the
+/// leg's (the claim program's steps and lazy streams over a variable source buffer, F''s signature not verified
+/// again, the claim's membership in the history at its end) and C_q's reference derived from it as Core derives it.
+/// 272,378 instructions at 2^19. Was 2ab7edf7ca16696e7b25cba82ef675545293c313a00889f00b8910803cc4745b.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "2ab7edf7ca16696e7b25cba82ef675545293c313a00889f00b8910803cc4745b";
+const THIRD_PROGRAM_IV: &str = "6238f65cc27e200f3c667056ca1fa4ee3b5606cb177b663facd5372c06d0bb64";
 
 const SECOND_PROGRAM_IV: &str = "4b78e77f03b8a77b07a11acc6696c357222e273dbc731cb3ea12911d6818e3c7";
 

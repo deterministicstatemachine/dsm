@@ -30,7 +30,7 @@ pub const TAG_START: &[u8] = b"DSM/economic-proof/sofi-setups-stream/start/v1";
 pub const TAG_FACT: &[u8] = b"DSM/economic-proof/sofi-setups/v1";
 /// The state's cells (`SU_STW`) and a segment's (`SU_NB`); where the claim starts in them and its length (a
 /// single-root claim with a SPX256f signature, `econ_final_program::CLAIM_BYTES`).
-pub const STATE_CELLS: usize = 21;
+pub const STATE_CELLS: usize = 27;
 pub const SRC_CELLS: usize = 3154;
 pub const CLAIM_AT: usize = 288;
 pub const CLAIM_BYTES: usize = crate::econ_final_program::CLAIM_BYTES;
@@ -242,9 +242,12 @@ pub struct LegRead {
     pub other_vault: bool,
     pub other_key: bool,
     pub late: bool,
-    /// With the claim read: its root, and whether its reference is another than the setup names.
+    /// With the claim read: the root its history leaf holds, and whether its reference is another than the setup
+    /// names.
     pub claim_root: Option<D32>,
     pub other_claim: bool,
+    /// With the claim read at a resolved SoFi position: C_q's canonical bytes (`derive::resolution_claim(P', F')`).
+    pub resolution_claim: Option<Vec<u8>>,
 }
 
 impl LegRead {
@@ -267,8 +270,16 @@ pub fn prover_read(p: &Trader, leg: &LegFetch) -> Option<LegRead> {
     let mut r = flags(p, leg, body);
     if r.needs_claim() {
         let claim = leg.claim.as_ref()?;
-        r.claim_root = Some(crate::econ::claim(claim).ok()?.0.root);
-        r.other_claim = h(exercise::TAG_ROOT_CLAIM_ENVELOPE, &[claim]) != r.body.claim_ref;
+        if is_sofi_claim(claim) {
+            let c = claim::resolve_unsigned(claim).ok()?;
+            let root = sofi_at(p, r.body.position, claim, &leg.siblings).map_or(c.realize_root, |(_, root)| root);
+            r.claim_root = Some(root);
+            r.other_claim = c.claim_ref() != r.body.claim_ref;
+            r.resolution_claim = Some(c.resolution_claim());
+        } else {
+            r.claim_root = Some(crate::econ::claim(claim).ok()?.0.root);
+            r.other_claim = h(exercise::TAG_ROOT_CLAIM_ENVELOPE, &[claim]) != r.body.claim_ref;
+        }
     }
     Some(r)
 }
@@ -286,7 +297,35 @@ fn flags(p: &Trader, leg: &LegFetch, body: SetupBody) -> LegRead {
         rho,
         claim_root: None,
         other_claim: false,
+        resolution_claim: None,
     }
+}
+
+/// Whether a claim's bytes are a 0x007A claim (a SoFi conditional position's root cell) rather than a single-root one.
+pub fn is_sofi_claim(claim: &[u8]) -> bool {
+    claim.starts_with(&[0x00, 0x7A])
+}
+
+/// The claim the lineage accepted at a resolved SoFi position: C_q from the 0x007A claim `claim` (F''s signature not
+/// checked again), and the root its leaf holds of the two C_q commits (the one the position selected), found by the
+/// witness folding to `history`.
+fn sofi_at(p: &Trader, position: u64, claim: &[u8], siblings: &[D32]) -> Result<(claim::Resolved, D32), Refused> {
+    let c = claim::resolve_unsigned(claim).map_err(|_| "the claim at the setup's position does not decode")?;
+    let leaf = |root: D32| {
+        history::leaf(&Entry {
+            network: p.network,
+            genesis: p.genesis,
+            device: p.device,
+            position,
+            claim: h(TAG_CELL_ENTRY, &[claim]),
+            root,
+        })
+    };
+    [c.realize_root, c.void_root]
+        .into_iter()
+        .find(|&r| history::fold(leaf(r), position, siblings) == p.history)
+        .map(|r| (c.clone(), r))
+        .ok_or("the claim is not the one the history holds at the setup's position")
 }
 
 /// Reads one leg against P.
@@ -296,15 +335,25 @@ pub fn read_leg(p: &Trader, leg: &LegFetch) -> Result<LegRead, Refused> {
     let mut r = flags(p, leg, body);
     if r.needs_claim() {
         let claim = leg.claim.as_ref().ok_or("no claim accepted at the setup's position")?;
-        if claim.len() != CLAIM_BYTES {
-            return Err("the claim at the setup's position is not a single-root claim");
-        }
-        let (decoded, _) = crate::econ::claim(claim).map_err(|_| "the claim at the setup's position does not decode")?;
         let fits = match leg.siblings.len() {
             history::DEPTH => r.body.position < 1 << 32,
             history::TOP => true,
             _ => false,
         };
+        if is_sofi_claim(claim) {
+            if !fits {
+                return Err("the witness is not of the history's 32 or 64 levels at the setup's position");
+            }
+            let (c, root) = sofi_at(p, r.body.position, claim, &leg.siblings)?;
+            r.claim_root = Some(root);
+            r.other_claim = c.claim_ref() != r.body.claim_ref;
+            r.resolution_claim = Some(c.resolution_claim());
+            return Ok(r);
+        }
+        if claim.len() != CLAIM_BYTES {
+            return Err("the claim at the setup's position is not a single-root claim");
+        }
+        let (decoded, _) = crate::econ::claim(claim).map_err(|_| "the claim at the setup's position does not decode")?;
         if !fits {
             return Err("the witness is not of the history's 32 or 64 levels at the setup's position");
         }
@@ -440,6 +489,9 @@ pub struct State {
     pub legs: Hash,
     pub setups: Hash,
     pub fingerprint: F128,
+    /// A claim read at a SoFi setup position pending: the reference the setup names, the setup's position, and the
+    /// claim read's state digest (the claim program's start digest before its first segment).
+    pub pending: Option<(D32, u64, D32)>,
 }
 
 impl State {
@@ -452,6 +504,7 @@ impl State {
             legs: Hash::default(),
             setups: Hash::default(),
             fingerprint: F128::new(1, 0),
+            pending: None,
         }
     }
 
@@ -470,6 +523,11 @@ impl State {
         c.push(F128::new(0, 0));
         c.push(F128::new(0, 0));
         c.extend([p.z, p.al, self.fingerprint]);
+        let (cr, qp, scd) = self.pending.unwrap_or(([0; 32], 0, [0; 32]));
+        c.push(bit(self.pending.is_some()));
+        c.extend(cells(&cr));
+        c.push(F128::new(qp, 0));
+        c.extend(cells(&scd));
         debug_assert_eq!(c.len(), STATE_CELLS);
         c
     }
@@ -499,12 +557,37 @@ impl State {
         let mut s = self.clone();
         s.j += 1;
         s.conformance_invalid |= r.conformance_invalid();
-        s.validation_invalid |= r.validation_invalid();
+        // A claim at a SoFi position is compared at its read's end.
+        let sofi = r.needs_claim() && r.resolution_claim.is_some();
+        s.validation_invalid |= if sofi { r.other_trader || r.other_vault || r.other_key } else { r.validation_invalid() };
+        if sofi {
+            s.pending = Some((r.body.claim_ref, r.body.position, claim::start_digest()));
+        }
         s.legs.absorb(&[leg.vault_id, leg.parent_root, r.rho].concat());
         s.setups.absorb(&r.entry_id);
         s.fingerprint = s.fingerprint * fingerprint_factor(&self.trader, r);
         s
     }
+
+    /// The state after claim segment `k` of `plan` (the claim at leg `r`'s SoFi position).
+    fn after_claim(&self, plan: &claim::Plan, k: usize, r: &LegRead) -> State {
+        let mut s = self.clone();
+        let (cr, qp, _) = s.pending.expect("a claim read pending");
+        if k + 1 == plan.segments.len() {
+            s.pending = None;
+            s.validation_invalid |= r.other_claim;
+        } else {
+            s.pending = Some((cr, qp, plan.segments[k].to.digest()));
+        }
+        s
+    }
+}
+
+/// A segment of the fetch: leg `j`'s, or segment `k` of the read of the claim at leg `j`'s SoFi setup position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seg {
+    Leg(usize),
+    Claim(usize, usize),
 }
 
 // ── plans ───────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -512,7 +595,10 @@ impl State {
 /// The fetch's read, one leg a segment: the states between them.
 #[derive(Clone, Debug)]
 pub struct Plan {
+    pub segs: Vec<Seg>,
     pub states: Vec<State>,
+    /// The claim program's plan of each leg's SoFi claim (none for any other leg).
+    pub claims: Vec<Option<claim::Plan>>,
 }
 
 /// The first byte at which the eight big-endian bytes a and b differ (8 when none does).
@@ -522,16 +608,44 @@ fn first_difference(a: u64, b: u64) -> u64 {
 
 impl Plan {
     pub fn new(p: &Trader, legs: &[LegFetch], reads: &[LegRead]) -> Plan {
+        Plan::with_claim_plans(p, legs, reads, &claim::Plan::planned)
+    }
+
+    /// [`Plan::new`] with each SoFi claim's read cut as `plan_of` plans it (the claim program's planner in
+    /// [`Plan::new`]).
+    pub fn with_claim_plans(p: &Trader, legs: &[LegFetch], reads: &[LegRead], plan_of: &dyn Fn(&[u8]) -> claim::Plan) -> Plan {
         let mut states = vec![State::start(p)];
-        for (leg, r) in legs.iter().zip(reads) {
+        let (mut segs, mut claims) = (vec![], vec![]);
+        for (j, (leg, r)) in legs.iter().zip(reads).enumerate() {
             let next = states.last().expect("a state").after(leg, r);
             states.push(next);
+            segs.push(Seg::Leg(j));
+            let plan = leg
+                .claim
+                .as_ref()
+                .filter(|_| r.needs_claim() && r.resolution_claim.is_some())
+                .map(|c| plan_of(c));
+            if let Some(plan) = &plan {
+                for k in 0..plan.segments.len() {
+                    let next = states.last().expect("a state").after_claim(plan, k, r);
+                    states.push(next);
+                    segs.push(Seg::Claim(j, k));
+                }
+            }
+            claims.push(plan);
         }
-        Plan { states }
+        Plan { segs, states, claims }
     }
 
     pub fn segments(&self) -> usize {
-        self.states.len() - 1
+        self.segs.len()
+    }
+
+    /// The leg segment `k` reads (its setup or the claim at its position).
+    pub fn leg_of(&self, k: usize) -> usize {
+        match self.segs[k] {
+            Seg::Leg(j) | Seg::Claim(j, _) => j,
+        }
     }
 
     /// The digests segment `k` starts from and ends at: the start's for the first, a state's between two segments,
@@ -542,11 +656,17 @@ impl Plan {
         (from, to)
     }
 
-    /// Segment `k`'s hints, as `su_segment` pops them: leg `k` of `legs`, read as `r` (which a refused fetch's prover
-    /// gives as an honest one would, to show the program refuses it too).
-    pub fn hints(&self, k: usize, leg: &LegFetch, r: &LegRead, w: &mut Streams) {
+    /// Segment `k`'s hints, as `su_segment` pops them: its leg of `legs`, read as in `reads` (which a refused fetch's
+    /// prover gives as an honest one would, to show the program refuses it too).
+    pub fn hints(&self, k: usize, legs: &[LegFetch], reads: &[LegRead], w: &mut Streams) {
+        let j = self.leg_of(k);
+        let (leg, r) = (&legs[j], &reads[j]);
+        if let Seg::Claim(_, c) = self.segs[k] {
+            return self.claim_hints(k, c, leg, r, w);
+        }
         let (first, last) = (k == 0, k + 1 == self.segments());
         let s = &self.states[k];
+        w.push("su_k", vec![bit(false)]);
         w.push("su_first", vec![bit(first)]);
         w.push("su_last", vec![bit(last)]);
         if first {
@@ -594,18 +714,62 @@ impl Plan {
         let (a, b) = if r.late { (s.trader.position, r.body.position) } else { (r.body.position, s.trader.position) };
         w.push("su_j", vec![gp(first_difference(a, b))]);
         if r.needs_claim() {
-            if let Some(c) = &leg.claim {
-                ne_hints(cells(&h(exercise::TAG_ROOT_CLAIM_ENVELOPE, &[c])), cells(&r.body.claim_ref), w);
+            let sofi = r.resolution_claim.is_some();
+            w.push("su_cq", vec![bit(sofi)]);
+            if !sofi {
+                if let Some(c) = &leg.claim {
+                    ne_hints(cells(&h(exercise::TAG_ROOT_CLAIM_ENVELOPE, &[c])), cells(&r.body.claim_ref), w);
+                }
+                membership_hints(leg, r, w);
             }
-            w.push("su_root", cells(&r.claim_root.unwrap_or([0; 32])).to_vec());
-            let q = r.body.position;
-            let levels = leg.siblings.len();
-            w.push("su_hi", vec![bit(levels == history::TOP)]);
-            let bits = (0..levels).map(|l| F128::from(u128::from((q >> l) & 1))).collect();
-            w.push(if levels == history::TOP { "hx_bits64" } else { "hx_bits" }, bits);
-            w.push("su_sib", leg.siblings.iter().flat_map(cells).collect());
         }
     }
+
+    /// The hints of segment `k`, segment `c` of the read of the claim at leg `r`'s SoFi position: the claim program's
+    /// (`claim::Plan::hints`) but F''s signature's check and that program's first and last bits; this state; at the
+    /// read's end the claim's membership, C_q's bytes and the reference comparison.
+    fn claim_hints(&self, k: usize, c: usize, leg: &LegFetch, r: &LegRead, w: &mut Streams) {
+        let plan = self.claims[self.leg_of(k)].as_ref().expect("the claim's plan");
+        let bytes = leg.claim.as_ref().expect("the claim");
+        let done = c + 1 == plan.segments.len();
+        let s = &self.states[k];
+        w.push("su_k", vec![bit(true)]);
+        w.push("su_last", vec![bit(k + 1 == self.segments())]);
+        let mut cw = Streams::default();
+        plan.hints(bytes, c, &mut cw);
+        for (name, entries) in cw.into_entries() {
+            if name == "sc_first" || name == "sc_last" || name.starts_with("sx_") {
+                continue;
+            }
+            for entry in entries {
+                w.push(&name, entry);
+            }
+        }
+        w.push("su_cfirst", vec![bit(c == 0)]);
+        w.push("su_cdone", vec![bit(done)]);
+        w.push("su_s0", s.cells());
+        w.push("su_sw", s.stream_cells());
+        if done {
+            membership_hints(leg, r, w);
+            let q = r.resolution_claim.as_ref().expect("C_q");
+            let mut b = vec![0u8; 16 * 14];
+            b[16..16 + q.len()].copy_from_slice(q);
+            w.push("su_cqb", byte_cells(&b));
+            ne_hints(cells(&h(exercise::TAG_ROOT_CLAIM_ENVELOPE, &[q])), cells(&r.body.claim_ref), w);
+        }
+    }
+}
+
+/// The hints of the claim's membership: the root its leaf holds, the history's height, the position's bits and the
+/// witness.
+fn membership_hints(leg: &LegFetch, r: &LegRead, w: &mut Streams) {
+    w.push("su_root", cells(&r.claim_root.unwrap_or([0; 32])).to_vec());
+    let q = r.body.position;
+    let levels = leg.siblings.len();
+    w.push("su_hi", vec![bit(levels == history::TOP)]);
+    let bits = (0..levels).map(|l| F128::from(u128::from((q >> l) & 1))).collect();
+    w.push(if levels == history::TOP { "hx_bits64" } else { "hx_bits" }, bits);
+    w.push("su_sib", leg.siblings.iter().flat_map(cells).collect());
 }
 
 /// su_ne2's hints for the digests a and b (their cells): whether they differ, and if so the first cell that does and

@@ -314,6 +314,16 @@ fn ascending(keys: &[D32]) -> Result<(), Refused> {
 /// F's AttA deriving P's DevID, F's signature over `m_F`), then `derive_resolved`'s position rule (P not at
 /// `u64::MAX`, F at P's next position).
 pub fn resolve(claim: &[u8]) -> Result<Resolved, Refused> {
+    read(claim, true)
+}
+
+/// [`resolve`] without F's signature: what the setups fetch reads of the claim the history holds at a SoFi setup
+/// position (Core accepted it there with the signature verified).
+pub fn resolve_unsigned(claim: &[u8]) -> Result<Resolved, Refused> {
+    read(claim, false)
+}
+
+fn read(claim: &[u8], verify: bool) -> Result<Resolved, Refused> {
     let mut c = Cursor { b: claim, i: 0 };
     c.envelope(0x007A)?;
     let f_env = c.part(MAX_PART_BYTES)?;
@@ -400,7 +410,7 @@ pub fn resolve(claim: &[u8]) -> Result<Resolved, Refused> {
         return Err("F's key and AttA do not derive P's device");
     }
     let signing_digest = h(TAG_FULFILLMENT_SIGN, &[body]);
-    if alg != 2 || !crate::spx::verifies(&key, &signing_digest, signature) {
+    if alg != 2 || (verify && !crate::spx::verifies(&key, &signing_digest, signature)) {
         return Err("F's signature does not verify");
     }
     if position != precommit_position + 1 {

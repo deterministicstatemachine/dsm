@@ -186,6 +186,9 @@ enum SetupKind {
     Late,
     /// `Honest` with every position of the trader's 2^32 higher (its history a tree of 64 levels).
     High,
+    /// `Honest` with the setup's position a resolved conditional SoFi position: the claim the lineage accepted there is
+    /// C_q, derived from the 0x007A claim its K_root(q) holds.
+    Sofi,
 }
 
 const FEE_BPS: u32 = 30;
@@ -305,6 +308,41 @@ struct Swap {
     setup_sk: Vec<u8>,
 }
 
+/// A resolved conditional SoFi position of `t`'s at `position`: the 0x007A claim its K_root holds (F' at `position`,
+/// P' at the one before, realizing `realize`), C_q's reference (`derive::claim_ref(resolution_claim(P', F'))`) and F''s
+/// identity.
+fn sofi_claim(t: &Trader, position: u64, realize: D32) -> Result<(Vec<u8>, D32, D32), String> {
+    let leg = PrecommitLeg { vault_id: [0x73; 32], parent_root: [0x74; 32], setup_ref: [0x75; 32] };
+    let p = TraderPrecommitBody::new(
+        G,
+        t.device,
+        position - 1,
+        ParentClaimRef::SingleRoot { claim_ref: [0x71; 32] },
+        [0x72; 32],
+        vec![leg],
+        realize,
+        [0x76; 32],
+        set_id()?,
+        SIG_ALG,
+        &t.pk,
+    )
+    .map_err(why("an earlier P"))?;
+    let f = TraderFulfillmentBody::new(
+        derive::precommit_id(&p),
+        vec![[0x77; 32]],
+        vec![AttemptEntry { vault_id: [0x73; 32], attempt: 0 }],
+        position,
+        SIG_ALG,
+        &t.pk,
+        t.att,
+    )
+    .map_err(why("an earlier F"))?;
+    let sig = sphincs_sign(&t.sk, &derive::fulfillment_signing_digest(&f)).map_err(why("an earlier m_F"))?;
+    let env = Publication::Fulfillment { body: &f, signature: &sig }.object_bytes().map_err(why("an earlier F's envelope"))?;
+    let claim = AuthorizedSofiResolutionClaim::new(env, p.encode()).map_err(why("an earlier claim"))?.encode();
+    Ok((claim, derive::claim_ref(&derive::resolution_claim(&p, &f).encode()), derive::fulfillment_id(&f)))
+}
+
 /// A single-root claim of `t`'s at `position` over `root` (the claims a setup's lineage accepted).
 fn root_claim(t: &Trader, position: u64, root: D32) -> Result<Vec<u8>, String> {
     let body = EconomicRootClaimBody::new(G, t.device, position, root, [0x78; 32], set_id()?, SIG_ALG, &t.pk, t.att)
@@ -391,15 +429,20 @@ fn swap_with(issuer: &Trader, t: &Trader, amount_in: u64, extra: Extra, kind: Se
     let base = if kind == SetupKind::High { 1u64 << 32 } else { 0 };
     let p_pos = base + P_POS;
     let setup_pos = base + if kind == SetupKind::Late { P_POS } else { SETUP_POS };
-    let (setup_claim, other_setup_claim) = if kind == SetupKind::Legacy {
-        (Vec::new(), Vec::new())
-    } else {
-        (root_claim(t, setup_pos, [0x9A; 32])?, root_claim(t, setup_pos, [0x9B; 32])?)
-    };
-    let (setup_claim_ref, other_setup_ref) = if kind == SetupKind::Legacy {
-        (SETUP_CLAIM_REF, OTHER_SETUP_CLAIM_REF)
-    } else {
-        (derive::claim_ref(&setup_claim), derive::claim_ref(&other_setup_claim))
+    let mut sofi_fid = None;
+    let (setup_claim, other_setup_claim, setup_claim_ref, other_setup_ref) = match kind {
+        SetupKind::Legacy => (Vec::new(), Vec::new(), SETUP_CLAIM_REF, OTHER_SETUP_CLAIM_REF),
+        SetupKind::Sofi => {
+            let (a, ra, fid) = sofi_claim(t, setup_pos, [0x9A; 32])?;
+            let (b, rb, _) = sofi_claim(t, setup_pos, [0x9B; 32])?;
+            sofi_fid = Some(fid);
+            (a, b, ra, rb)
+        }
+        _ => {
+            let (a, b) = (root_claim(t, setup_pos, [0x9A; 32])?, root_claim(t, setup_pos, [0x9B; 32])?);
+            let (ra, rb) = (derive::claim_ref(&a), derive::claim_ref(&b));
+            (a, b, ra, rb)
+        }
     };
     let other_signer = if kind == SetupKind::OtherKey { Some(trader(0xC3)?) } else { None };
     let signer = other_signer.as_ref().unwrap_or(t);
@@ -531,11 +574,16 @@ fn swap_with(issuer: &Trader, t: &Trader, amount_in: u64, extra: Extra, kind: Se
     objects.push(pre_balance.encode());
     objects.push(setup_env.clone());
     objects.extend(tokens.iter().map(|(_, b)| b.clone()));
-    let accepted_setup = AcceptedClaim::rehydrate_from_admitted_store(
-        G,
-        t.device,
-        AdmittedEconomicPosition::SingleRoot { economic_position: setup_pos, economic_root: [0x9A; 32], claim_ref: setup_claim_ref },
-    )
+    let admitted = match sofi_fid {
+        Some(fulfillment_id) => AdmittedEconomicPosition::ResolvedSofi {
+            economic_position: setup_pos,
+            selected_root: [0x9A; 32],
+            fulfillment_id,
+            claim_ref: setup_claim_ref,
+        },
+        None => AdmittedEconomicPosition::SingleRoot { economic_position: setup_pos, economic_root: [0x9A; 32], claim_ref: setup_claim_ref },
+    };
+    let accepted_setup = AcceptedClaim::rehydrate_from_admitted_store(G, t.device, admitted)
     .map_err(why("the setup's accepted claim"))?;
     let evidence = Evidence {
         objects: objects_map,
@@ -1137,6 +1185,8 @@ fn sofi_setups_with_cores_verdicts() -> Result<(), String> {
         ("u_other_trader", SetupKind::OtherTrader, Variant::Honest, "invalid"),
         ("u_late", SetupKind::Late, Variant::Honest, "invalid"),
         ("u_high", SetupKind::High, Variant::Honest, "realized"),
+        ("u_sofi", SetupKind::Sofi, Variant::Honest, "realized"),
+        ("u_sofi_other_claim", SetupKind::Sofi, Variant::OtherSetupClaim, "invalid"),
         ("x_setup_sig", SetupKind::Honest, Variant::BadSetupSignature, "refused"),
         ("x_no_lineage", SetupKind::Honest, Variant::NoSetupLineage, "refused"),
         ("x_body_class", SetupKind::Honest, Variant::Malformed(0), "refused"),

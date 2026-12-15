@@ -83,14 +83,14 @@ fn fetch(f: &std::collections::BTreeMap<&str, &'static [u8]>, name: &str, closur
     let mut t = Fixed::default();
     for q in 1..=LAST {
         let (cid, root) = match (&claim, q == setup_pos) {
-            (Some(b), true) => (h(vault_step::econ::TAG_CELL_ENTRY, &[b]), vault_step::econ::claim(b).expect("a claim").0.root),
+            (Some(b), true) => (h(vault_step::econ::TAG_CELL_ENTRY, &[b]), leaf_root(b)),
             _ => (h(b"another claim", &[&q.to_be_bytes()]), [q as u8; 32]),
         };
         t.append(&Entry { network: NETWORK, genesis: c.genesis, device: c.device, position: q, claim: cid, root });
     }
     let (claim_id, root) = claim
         .as_ref()
-        .map(|b| (h(vault_step::econ::TAG_CELL_ENTRY, &[b]), vault_step::econ::claim(b).expect("a claim").0.root))
+        .map(|b| (h(vault_step::econ::TAG_CELL_ENTRY, &[b]), leaf_root(b)))
         .unwrap_or(([0; 32], [0; 32]));
     let at = Entry { network: NETWORK, genesis: c.genesis, device: c.device, position: setup_pos, claim: claim_id, root };
     let (root, siblings) = witness(&t, setup_pos, at);
@@ -134,9 +134,10 @@ fn every_setups_row_core_resolves_is_proven_and_every_one_it_refuses_is_not() {
             let part = out.parts[k];
             assert!(proof.verify_sofi(claims), "{name} {part:?} verifies");
             assert!(!proof.verify_economic(claims), "{name} {part:?}: the second program's verifier refuses it");
+            // A leg's segment verifies its setup's signature; a segment reading the claim at a SoFi position none.
             let w = match part {
-                Part::Extends(i) | Part::Alone(i) => words(&r.reads[i], s),
-                Part::Join(_) => s.total_committed,
+                Part::Extends(i) | Part::Alone(i) if matches!(plan.segs[i], sp::Seg::Leg(_)) => words(&r.reads[plan.leg_of(i)], s),
+                _ => s.total_committed,
             };
             assert!(s.total_committed < GATE, "{name} {part:?}: {} committed words", s.total_committed);
             assert!(w < GATE, "{name} {part:?}: {w} committed words at the signature bound");
@@ -152,7 +153,7 @@ fn every_setups_row_core_resolves_is_proven_and_every_one_it_refuses_is_not() {
         assert_eq!((run.device[0], run.device[16]), (1, 1), "{name}: the run is every leg");
         assert_eq!(run.network, h(sp::TAG_START, &[]), "{name}: from the setups' start");
         assert_eq!(run.genesis, r.fact(), "{name}: the run states the setups' fact");
-        assert_eq!(plan.segments(), legs.len());
+        assert_eq!(plan.segs.iter().filter(|g| matches!(g, sp::Seg::Leg(_))).count(), legs.len());
         worst_all = worst_all.max(worst);
         eprintln!(
             "SU {name:16} legs={} proofs={} conformance_invalid={} validation_invalid={} worst_bound={worst} margin={} prove_ms_max={ms_max} run_ms={run_ms} core={verdict}",
@@ -220,4 +221,14 @@ fn closure_setups_prove_and_the_fingerprint_comparison_refuses_a_differing_hint(
         }
     }
     assert_eq!(refused, ["genesis", "device", "position", "vault", "claim_ref", "key"]);
+}
+
+/// The root the history leaf at the setup's position holds: a single-root claim's, or at a resolved SoFi position the
+/// one it selected (the producer's rows realize).
+fn leaf_root(c: &[u8]) -> D32 {
+    if vault_step::sofi_setups_program::is_sofi_claim(c) {
+        cp::resolve(c).expect("a 0x007A claim Core accepts").realize_root
+    } else {
+        vault_step::econ::claim(c).expect("a claim").0.root
+    }
 }

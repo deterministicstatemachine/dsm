@@ -51,7 +51,8 @@ pub struct ExerciseSegment<'a> {
     pub child: Option<usize>,
 }
 
-/// A segment of the setups the validation fetches (mark 21), one leg a segment, as [`ClaimSegment`].
+/// A segment of the setups the validation fetches (mark 21), a leg's or one reading the claim at a leg's SoFi setup
+/// position, as [`ClaimSegment`].
 pub struct SetupsSegment<'a> {
     pub legs: &'a [sp::LegFetch],
     pub resolved: &'a sp::Resolved,
@@ -153,10 +154,10 @@ pub(crate) fn hints(
             (seg.index, seg.plan.segments.len(), seg.child, from, to)
         }
         SofiWork::Setups(seg) => {
-            if seg.index >= seg.plan.segments() || seg.index >= seg.legs.len() || seg.index >= seg.resolved.reads.len() {
+            if seg.index >= seg.plan.segments() || seg.legs.len() != seg.resolved.reads.len() || seg.plan.leg_of(seg.index) >= seg.legs.len() {
                 return Err(AggregateError::InvalidInput("a segment the plan does not have"));
             }
-            seg.plan.hints(seg.index, &seg.legs[seg.index], &seg.resolved.reads[seg.index], &mut w);
+            seg.plan.hints(seg.index, seg.legs, &seg.resolved.reads, &mut w);
             let (from, to) = seg.plan.digests(seg.index, &seg.resolved.fact());
             (seg.index, seg.plan.segments(), seg.child, from, to)
         }
@@ -314,7 +315,8 @@ pub fn exercise<P: Prover>(exercise: &[u8]) -> Result<(xp::Resolved, xp::Plan, P
     Ok((resolved, plan, out))
 }
 
-/// The run of the setups' segments, one leg a segment, each proof `P`'s: a segment verifies its setup's signature (unless the closure carries it),
+/// The run of the setups' segments (a leg's, and after it those reading the claim at its SoFi setup position, if any),
+/// each proof `P`'s: a segment verifies its setup's signature (unless the closure carries it),
 /// so each after the first stands alone and is joined to the run before it. A fetch the reader refuses
 /// (`sp::resolve`) is refused here before anything is proven; the program refuses it too. What the carry compares
 /// between the setups and the position's claim (`sp::Resolved::binds`) is not checked here.
