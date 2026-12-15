@@ -58,8 +58,22 @@ fn words(o: &[u8], plan: &Plan, k: usize, s: &Stats) -> (usize, bool) {
 
 #[test]
 fn every_occupant_core_accepts_is_proven_and_every_one_it_refuses_is_not() {
+    prove_rows(VECTOR, |k| k);
+}
+
+/// The start cell's rows (`sofi_duel_start.bin`, Core's `start_occupant`): every Start and Withdraw Core accepts
+/// proven, every one it refuses not, but `r_cell` and `w_cell` (another match's Start and Withdraw), proven to a fact
+/// naming that match's cell, which the consumer refuses as it refuses `x_cell`.
+#[test]
+fn every_start_occupant_core_accepts_is_proven_and_every_one_it_refuses_is_not() {
+    prove_rows(START_VECTOR, |k| dp::start_cell(&k));
+}
+
+const START_VECTOR: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_duel_start.bin");
+
+fn prove_rows(vector: &[u8], cell_of: fn(D32) -> D32) {
     StableProver::init();
-    let f = vector_fields(VECTOR).expect("the vector's fields");
+    let f = vector_fields(vector).expect("the vector's fields");
     let only: Option<Vec<String>> = std::env::var("SD_ROWS").ok().map(|v| v.split(',').map(str::to_string).collect());
     let names: Vec<String> = std::str::from_utf8(f["rows"]).unwrap().split(',').map(str::to_string).collect();
     let mut worst_all = 0;
@@ -75,7 +89,7 @@ fn every_occupant_core_accepts_is_proven_and_every_one_it_refuses_is_not() {
             eprintln!("SD {name:16} refused before proving ({}), Core: {verdict}", reference.unwrap_err());
             continue;
         };
-        assert_eq!(verdict.starts_with("accepted"), r.match_cell == cell, "{name}: Core's verdict, the cell aside");
+        assert_eq!(verdict.starts_with("accepted"), cell_of(r.match_cell) == cell, "{name}: Core's verdict, the cell aside");
         let (_, plan, p) = proven.unwrap_or_else(|e| panic!("{name}: {e}"));
         let run_ms: u128 = p.stats.iter().map(|(_, ms)| ms).sum();
         let (mut worst, mut worst_at, mut sigs, mut ms_max) = (0, Part::Extends(0), 0, 0);

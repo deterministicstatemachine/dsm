@@ -295,7 +295,11 @@ fn run_segment(o: &[u8], plan: &Plan, k: usize, io: [F128; 8]) -> Result<usize, 
 }
 
 fn seg_rows() -> Vec<(String, &'static [u8], [u8; 32], bool)> {
-    let f = vector_fields(VECTOR).expect("the vector's fields");
+    rows_of(VECTOR)
+}
+
+fn rows_of(vector: &'static [u8]) -> Vec<(String, &'static [u8], [u8; 32], bool)> {
+    let f = vector_fields(vector).expect("the vector's fields");
     let only: Option<Vec<String>> = std::env::var("SD_ROWS").ok().map(|v| v.split(',').map(str::to_string).collect());
     std::str::from_utf8(f["rows"])
         .expect("names")
@@ -315,13 +319,20 @@ fn seg_rows() -> Vec<(String, &'static [u8], [u8; 32], bool)> {
 /// the rows run.
 #[test]
 fn sofi_duel_every_accepted_occupant_is_read_in_segments() {
+    read_accepted(seg_rows(), |k| k);
+}
+
+/// The cell an occupant's `K_match` names, as the vector keys it: the match cell itself, or its start cell.
+type CellOf = fn([u8; 32]) -> [u8; 32];
+
+fn read_accepted(rows: Vec<(String, &'static [u8], [u8; 32], bool)>, cell_of: CellOf) {
     let mut n = 0;
-    for (row, o, cell, accepted) in seg_rows() {
+    for (row, o, cell, accepted) in rows {
         if !accepted {
             continue;
         }
         let r = resolve(o).expect("accepted");
-        assert_eq!(r.match_cell, cell, "{row}");
+        assert_eq!(cell_of(r.match_cell), cell, "{row}");
         let fact = r.fact();
         let plan = Plan::planned(o);
         let t = std::time::Instant::now();
@@ -343,13 +354,17 @@ fn sofi_duel_every_accepted_occupant_is_read_in_segments() {
 /// reader holds `K_match` to the vault's.
 #[test]
 fn sofi_duel_every_refused_occupant_is_refused_by_the_program() {
+    refused_by_the_program(seg_rows(), |k| k);
+}
+
+fn refused_by_the_program(rows: Vec<(String, &'static [u8], [u8; 32], bool)>, cell_of: CellOf) {
     let mut n = 0;
-    for (row, o, cell, accepted) in seg_rows() {
+    for (row, o, cell, accepted) in rows {
         if accepted {
             continue;
         }
         if let Ok(r) = resolve(o) {
-            assert_ne!(r.match_cell, cell, "{row}");
+            assert_ne!(cell_of(r.match_cell), cell, "{row}");
             let plan = Plan::planned(o);
             let fact = r.fact();
             for k in 0..plan.segments.len() {
@@ -377,4 +392,45 @@ fn sofi_duel_every_refused_occupant_is_refused_by_the_program() {
         n += 1;
     }
     eprintln!("{n} refused occupants have no run");
+}
+
+
+// ── the start cell ──────────────────────────────────────────────────────────────────────────────────────────────
+
+const START_VECTOR: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_duel_start.bin");
+
+/// The reference against Core's `start_occupant` at the start cell on every row of `sofi_duel_start.bin`: it accepts
+/// what Core accepts, with Core's label, `K_start` the start cell of the `K_match` it names.
+#[test]
+fn sofi_duel_start_reference_gives_cores_verdict_on_every_row() {
+    let (mut accepted, mut refused) = (0, 0);
+    let f = vector_fields(START_VECTOR).expect("the vector's fields");
+    for (row, o, cell, ok) in rows_of(START_VECTOR) {
+        let verdict = std::str::from_utf8(f[format!("{row}_verdict").as_str()]).expect("a verdict");
+        let ours = match resolve(o) {
+            Ok(r) if vault_step::sofi_duel_program::start_cell(&r.match_cell) == cell => {
+                format!("accepted: {}", String::from_utf8_lossy(r.label()))
+            }
+            Ok(_) => "refused: another cell".to_string(),
+            Err(e) => format!("refused: {e}"),
+        };
+        if ok {
+            assert_eq!(ours, verdict, "{row}");
+            accepted += 1;
+        } else {
+            assert!(ours.starts_with("refused"), "{row}: Core {verdict}, the reference {ours}");
+            refused += 1;
+        }
+    }
+    eprintln!("{accepted} accepted start rows and {refused} refused start rows agree with Core");
+    assert!(accepted >= 8 && refused >= 25);
+}
+
+/// Every Start and Withdraw Core accepts read in the planner's segments to F_duel; every one it refuses refused by
+/// the program (`r_cell`, `w_cell`: read to a fact naming the other match's cell, as `x_cell`).
+#[test]
+fn sofi_duel_every_start_occupant_is_read_or_refused_as_core_does() {
+    let cell_of: CellOf = |k| vault_step::sofi_duel_program::start_cell(&k);
+    read_accepted(rows_of(START_VECTOR), cell_of);
+    refused_by_the_program(rows_of(START_VECTOR), cell_of);
 }

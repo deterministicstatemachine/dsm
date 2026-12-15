@@ -77,8 +77,10 @@ SD_LVL = SD_LVL_PLACEHOLDER
 #   49..52 the head at each side's last entry   53..60 each side's open commitment (0/1, g^index, 2 cells)
 #   61 1 after a resignation   62 1 when the last entry opened   63 g^(the floor: the last turn's last reveal)
 #   64..75 each side's revealed move of the turn in play (0/1, g^committed_at, g^revealed_at, its 3 cells)
-#   76 g^(the side whose signature is next)   78 an equivocation's side (0, 1)   79 the cell holding its index's
-#   bytes first   80, 81 its first head (then its second)   82..174 the duel (SD_*)
+#   76 g^(the side whose signature is next)   77 the fact's side when the kind is not a transcript (1 + the
+#   equivocating side, a Withdraw's side, 0 for a Start)   78 the side whose key signs here (0, 1): an equivocation's,
+#   a ready's, a Withdraw's   79 the cell holding an equivocation's index's bytes first   80, 81 its first head
+#   (then its second)   82..174 the duel (SD_*)
 DQ_P = 0
 DQ_AT = 1
 DQ_RUN = 2
@@ -107,6 +109,7 @@ DQ_LOPEN = 62
 DQ_FL = 63
 DQ_PD = 64
 DQ_SGN = 76
+DQ_FS = 77
 DQ_EQS = 78
 DQ_IDX = 79
 DQ_EQH = 80
@@ -123,12 +126,14 @@ DT_SIG = 6
 DT_ESIG1 = 7
 DT_ESIG2 = 8
 DT_DONE = 9
-DQ_NARMS = 11
+DT_SSIG = 10
+DT_SREV = 11
+DQ_NARMS = 14
 DQ_M_OFF = 26
 DQ_SIG = 49856
 # The read's constants block: a plain BLAKE3's stream, then the streams after their tags: the cell-entry id, tau_c,
 # K_match, the setup digest, a start commitment, the tiebreak seed, h_0, a head step, a move commitment, a head
-# statement; eight zero cells.
+# statement, K_start, m_ready, m_withdraw; eight zero cells.
 DC_E0 = 0
 DC_ID0 = SS_SW
 DC_TAU0 = 2 * SS_SW
@@ -140,7 +145,10 @@ DC_TR0 = 7 * SS_SW
 DC_STP0 = 8 * SS_SW
 DC_MC0 = 9 * SS_SW
 DC_HD0 = 10 * SS_SW
-DC_Z = 11 * SS_SW
+DC_KST0 = 11 * SS_SW
+DC_RDY0 = 12 * SS_SW
+DC_WD0 = 13 * SS_SW
+DC_Z = 14 * SS_SW
 DQ_KB = DC_Z + 8
 DQ_STREAMS = DQ_STREAMS_PLACEHOLDER
 DQ_PROG0 = DQ_PROG0_PLACEHOLDER
@@ -725,12 +733,9 @@ def dq_buf(a, b, c, d):
 
 
 def dq_table(src, kq, s, t, p):
-    # The occupant's Y and table (36 bytes on): P, wildstate-duel v1's; the setup digest; two SPX256f keys (00 02,
+    # The occupant's Y and table (36 bytes on): P (read here by no rule); the setup digest; two SPX256f keys (00 02,
     # 64), not one; the start commitments. tau_c over the table's 268 bytes, K_match = H(computed-match/v1 || 0 || Y ||
     # tau_c).
-    pr = as_take(src, p * GEN ** 36, GEN ** 2)
-    assert pr[1] == DQ_PROG0
-    assert pr[GEN] == DQ_PROG1
     sdt = as_take(src, p * GEN ** 68, GEN ** 2)
     for j in unroll(0, 2):
         w = dq_at(src, p * GEN ** (100 + 70 * j))
@@ -776,6 +781,10 @@ def dq_thead(src, kq, s, t):
     w = dq_at(src, p)
     dq_env(w, 0, 0, 105, 2)
     r = dq_table(src, kq, s, t, p)
+    # The table pins wildstate-duel v1, the program the registry runs.
+    tp = as_take(src, p * GEN ** 36, GEN ** 2)
+    assert tp[1] == DQ_PROG0
+    assert tp[GEN] == DQ_PROG1
     w2 = dq_at(src, p * GEN ** 304)
     ls = dq_count(w2, 0, 16384)
     sb = p * GEN ** 308
@@ -1304,11 +1313,13 @@ def dq_ehd(src, kq, s, t):
     assert w3[3] == GEN ** 192
     dq_ctl(t, p * GEN ** 345, GEN ** DT_ESIG1, 1)
     t[GEN ** DQ_KIND] = 1
-    t[GEN ** DQ_EQS] = sd_eq(sb, GEN ** 2)
+    eqs = sd_eq(sb, GEN ** 2)
+    t[GEN ** DQ_FS] = 1 + eqs
+    t[GEN ** DQ_EQS] = eqs
     t[GEN ** DQ_IDX] = ic[1]
     t[GEN ** DQ_EQH] = h[1]
     t[GEN ** (DQ_EQH + 1)] = h[GEN]
-    dq_keep(s, t, DQ_KIND, DQ_KIND + 1, DQ_K, DQ_KEY + 8, DQ_EQS, DQ_EQH + 2, 0, 0)
+    dq_keep(s, t, DQ_KIND, DQ_KIND + 1, DQ_K, DQ_KEY + 8, DQ_FS, DQ_EQH + 2, 0, 0)
     return 1
 
 
@@ -1361,7 +1372,7 @@ def dq_steps(src, kq, kd, sts, n):
         t = s * GEN ** 256
         op = hint_witness("dq_op")
         assert log(op) < DQ_NARMS
-        done = match(log(op), range(0, 1), lambda k: dq_thead(src, kq, s, t), range(1, 2), lambda k: dq_side(src, kq, kd, s, t, 0), range(2, 3), lambda k: dq_side(src, kq, kd, s, t, 1), range(3, 4), lambda k: dq_rev(src, kq, s, t), range(4, 5), lambda k: dq_commit(src, kq, s, t), range(5, 6), lambda k: dq_reveal(src, kq, kd, s, t), range(6, 7), lambda k: dq_resign(src, kq, kd, s, t), range(7, 8), lambda k: dq_sighead(src, s, t), range(8, 9), lambda k: dq_sig(src, kq, s, t), range(9, 10), lambda k: dq_ehd(src, kq, s, t), range(10, 11), lambda k: dq_esig2(src, kq, s, t))
+        done = match(log(op), range(0, 1), lambda k: dq_thead(src, kq, s, t), range(1, 2), lambda k: dq_side(src, kq, kd, s, t, 0), range(2, 3), lambda k: dq_side(src, kq, kd, s, t, 1), range(3, 4), lambda k: dq_rev(src, kq, s, t), range(4, 5), lambda k: dq_commit(src, kq, s, t), range(5, 6), lambda k: dq_reveal(src, kq, kd, s, t), range(6, 7), lambda k: dq_resign(src, kq, kd, s, t), range(7, 8), lambda k: dq_sighead(src, s, t), range(8, 9), lambda k: dq_sig(src, kq, s, t), range(9, 10), lambda k: dq_ehd(src, kq, s, t), range(10, 11), lambda k: dq_esig2(src, kq, s, t), range(11, 12), lambda k: dq_shead(src, kq, s, t), range(12, 13), lambda k: dq_ssig(src, kq, s, t), range(13, 14), lambda k: dq_srev(src, kq, s, t))
     return 1
 
 
@@ -1375,11 +1386,104 @@ def dq_esig2(src, kq, s, t):
     return 1
 
 
+def dq_shead(src, kq, s, t):
+    # A MatchStart's head (00 6b 00 02, Y and the table), its kind: a Start (1), whose side A ready signature's
+    # length is next; or a Withdraw (2), its side (1, 2), whose signature's length is next. No program is read.
+    p = s[1]
+    assert s[GEN ** DQ_AT] == GEN ** DT_HEAD
+    w = dq_at(src, p)
+    dq_env(w, 0, 0, 107, 2)
+    r = dq_table(src, kq, s, t, p)
+    w2 = dq_at(src, p * GEN ** 304)
+    kb = w2[0]
+    if kb == GEN:
+        dq_ctl(t, p * GEN ** 305, GEN ** DT_SSIG, 1)
+        t[GEN ** DQ_KIND] = 2
+        t[GEN ** DQ_FS] = 0
+        t[GEN ** DQ_EQS] = 0
+    else:
+        assert kb == GEN ** 2
+        sb = w2[1]
+        assert log(sb) < 3
+        assert sb != 1
+        side = sd_eq(sb, GEN ** 2)
+        dq_ctl(t, p * GEN ** 306, GEN ** DT_SSIG, 1)
+        t[GEN ** DQ_KIND] = 3
+        t[GEN ** DQ_FS] = side
+        t[GEN ** DQ_EQS] = side
+    dq_keep(s, t, DQ_KIND, DQ_KIND + 1, DQ_K, DQ_KEY + 8, DQ_FS, DQ_EQS + 1, 0, 0)
+    return 1
+
+
+def dq_ssig(src, kq, s, t):
+    # A MatchStart signature (its length 49,856, the bytes) under the key of side DQ_EQS: a Start's ready over m_ready
+    # = H(computed-ready/v1 || 0 || K_match), side A's then side B's, then the reveals; or a Withdraw's over m_withdraw
+    # = H(computed-start-statement/v1 || 0 || K_start || 02), K_start = H(computed-start/v1 || 0 || K_match), then the
+    # end. Verified where its bytes are; the cell-entry id takes them from the cells the check wrote.
+    p = s[1]
+    assert s[GEN ** DQ_AT] == GEN ** DT_SSIG
+    w = dq_at(src, p)
+    assert w[0] == 1
+    assert w[1] == 1
+    assert w[2] == GEN ** 194
+    assert w[3] == GEN ** 192
+    side = s[GEN ** DQ_EQS]
+    kn = s[GEN ** DQ_KIND]
+    m = StackBuf(2)
+    kc = dq_buf(s[GEN ** DQ_K], s[GEN ** (DQ_K + 1)], 0, 0)
+    if kn == 3:
+        ks = dq_d(kq, DC_KST0, kc, GEN ** 64, GEN ** 32)
+        wb = dq_buf(ks[0], ks[1], 2, 0)
+        mw = dq_d(kq, DC_WD0, wb, GEN ** 64, GEN ** 33)
+        m[0] = mw[0]
+        m[1] = mw[1]
+    else:
+        mr = dq_d(kq, DC_RDY0, kc, GEN ** 64, GEN ** 32)
+        m[0] = mr[0]
+        m[1] = mr[1]
+    ky = HeapBuf(4)
+    for i in unroll(0, 4):
+        ky[GEN ** i] = sd_sel(side, s[GEN ** (DQ_KEY + 4 + i)], s[GEN ** (DQ_KEY + i)])
+    x = p * GEN ** 4
+    i1 = ss_flush(s[GEN ** DQ_ID], src, s[GEN ** DQ_IF], x)
+    so = bs_sigbuf()
+    sx_verify(ky[1], ky[GEN], ky[GEN ** 2], ky[GEN ** 3], m[0], m[1], so / GEN)
+    i2 = ss_run(i1, so / GEN ** 4, GEN ** 64, GEN ** DQ_SIG)
+    x2 = x * GEN ** DQ_SIG
+    if kn == 3:
+        dq_ctl(t, x2, GEN ** DT_DONE, 1)
+        t[GEN ** DQ_EQS] = side
+    else:
+        if side == 0:
+            dq_ctl(t, x2, GEN ** DT_SSIG, 1)
+            t[GEN ** DQ_EQS] = 1
+        else:
+            dq_ctl(t, x2, GEN ** DT_SREV, 1)
+            t[GEN ** DQ_EQS] = side
+    t[GEN ** DQ_IF] = x2
+    t[GEN ** DQ_ID] = i2
+    dq_keep(s, t, DQ_IF, DQ_ID + 1, DQ_EQS, DQ_EQS + 1, 0, 0, 0, 0)
+    return 1
+
+
+def dq_srev(src, kq, s, t):
+    # A Start's two start reveals, each opening its side's commitment in the table; then the end.
+    p = s[1]
+    assert s[GEN ** DQ_AT] == GEN ** DT_SREV
+    for j in unroll(0, 2):
+        c = dq_d(kq, DC_ST0, src, p * GEN ** (32 * j), GEN ** 32)
+        assert c[0] == s[GEN ** (DQ_CA + 2 * j)]
+        assert c[1] == s[GEN ** (DQ_CA + 2 * j + 1)]
+    dq_ctl(t, p * GEN ** 64, GEN ** DT_DONE, 1)
+    dq_keep(s, t, 0, 0, 0, 0, 0, 0, 0, 0)
+    return 1
+
+
 def dq_consts():
     kq = HeapBuf(DQ_KB)
     for i in unroll(0, SS_SW):
         kq[GEN ** (DC_E0 + i)] = SS_E0[i]
-    for i in unroll(0, 10 * SS_SW):
+    for i in unroll(0, 13 * SS_SW):
         kq[GEN ** (DC_ID0 + i)] = DQ_STREAMS[i]
     for i in unroll(0, 8):
         kq[GEN ** (DC_Z + i)] = 0
@@ -1529,7 +1633,7 @@ def dq_segment():
         fb[GEN ** 5] = f[GEN ** DQ_K]
         fb[GEN ** 6] = f[GEN ** (DQ_K + 1)]
         fb[GEN ** 7] = kn
-        fb[GEN ** 8] = sd_sel(kn, 1 + f[GEN ** DQ_EQS], f[GEN ** (DQ_DU + SD_WIN)])
+        fb[GEN ** 8] = sd_sel(sd_eq(kn, 0), f[GEN ** (DQ_DU + SD_WIN)], f[GEN ** DQ_FS])
         fb[GEN ** 9] = 0
         e0, e1 = ss_hash(kq, fb, GEN ** (16 * 8))
         oo[0] = e0

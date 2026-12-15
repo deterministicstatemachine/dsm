@@ -29,6 +29,8 @@
 //! - `t_largest`: the largest transcript Core accepts: the widest setup (both duel session keys 4,096 bytes, three
 //!   creatures a side), sixty turns of 64-byte reveals (240 entries).
 //! - `e_equiv_a`, `e_equiv_b`: an equivocation proof of each side's key: the other side wins.
+//! - `e_other_program`: an equivocation proof whose table pins a program no registry runs: Core's
+//!   `equivocation_authority` reads no program, so side A wins.
 //!
 //! ### Refused rows
 //!
@@ -617,6 +619,17 @@ fn computed_escrow_match_cells_with_cores_verdicts() -> Result<(), String> {
         rows.push(("x_commit_late".into(), signed(&e), cell));
     }
 
+    // ── an equivocation proof whose table pins another program: Core's equivocation_authority reads no program ──
+    {
+        let mut g = base_game();
+        g.program = d(0x50, 1);
+        let table = g.table();
+        let cell = g.cell();
+        let (h1, h2) = (d(0x68, 1), d(0x68, 2));
+        let (s1, s2) = (sign(&g.kb, &cell, 3, &h1), sign(&g.kb, &cell, 3, &h2));
+        rows.push(("e_other_program".into(), equivocation_bytes(&g.y, &table, 2, 3, [(&h1, &s1), (&h2, &s2)]), cell));
+    }
+
     let mut out = Vec::new();
     let names: Vec<&str> = rows.iter().map(|(n, ..)| n.as_str()).collect();
     put(&mut out, "rows", names.join(",").as_bytes());
@@ -630,4 +643,212 @@ fn computed_escrow_match_cells_with_cores_verdicts() -> Result<(), String> {
         put(&mut out, &format!("{name}_verdict"), v.as_bytes());
     }
     kept_vector("sofi_duel.bin", &out)
+}
+
+
+// ── the start cell: 0x006B MatchStart ──────────────────────────────────────────────────────────────────────────
+
+use dsm::sofi::computed::{assemble_start, sign_ready, sign_withdraw, start_cell_key, start_occupant};
+use dsm::sofi::wire::{MatchStart, StartBody};
+
+/// A `MatchStart` laid out by hand (Core's `MatchStart::encode`): a Start (`kind` 1, both ready signatures, both
+/// start reveals) or a Withdraw (`kind` 2, the side byte, its signature).
+fn start_bytes(y: &D32, table: &[u8], kind: u8, body: &[&[u8]]) -> Vec<u8> {
+    let mut out = vec![0x00, 0x6B, 0x00, 0x02];
+    out.extend_from_slice(y);
+    out.extend_from_slice(table);
+    out.push(kind);
+    for b in body {
+        out.extend_from_slice(b);
+    }
+    out
+}
+
+fn part(b: &[u8]) -> Vec<u8> {
+    let mut out = u32b(b.len()).to_vec();
+    out.extend_from_slice(b);
+    out
+}
+
+impl Game {
+    fn core_table(&self) -> ComputedTable {
+        ComputedTable::new(
+            self.program,
+            setup_digest(&self.setup),
+            EscrowSigner::new(sigalg::SPHINCS_PLUS_SPX256F, &self.ka.pk).expect("a signer"),
+            EscrowSigner::new(sigalg::SPHINCS_PLUS_SPX256F, &self.kb.pk).expect("a signer"),
+            start_commitment(&self.ra),
+            start_commitment(&self.rb),
+        )
+        .expect("Core's table")
+    }
+
+    fn start_cell(&self) -> D32 {
+        start_cell_key(&self.cell())
+    }
+
+    fn ready(&self, side: MatchSide) -> Vec<u8> {
+        let k = if side == MatchSide::A { &self.ka } else { &self.kb };
+        sign_ready(&self.y, &self.core_table(), side, &k.sk).expect("a ready signature")
+    }
+
+    /// The honest Start, as Core's `assemble_start` makes it (it refuses one that does not prove its authority).
+    fn start(&self) -> Vec<u8> {
+        let s = assemble_start(
+            &self.y,
+            &self.core_table(),
+            &self.ready(MatchSide::A),
+            &self.ready(MatchSide::B),
+            StartReveals::new(self.ra, self.rb),
+        )
+        .expect("Core assembles the Start");
+        let bytes = s.encode();
+        let mut reveals = self.ra.to_vec();
+        reveals.extend_from_slice(&self.rb);
+        let by_hand = start_bytes(&self.y, &self.table(), 1, &[&part(&self.ready(MatchSide::A)), &part(&self.ready(MatchSide::B)), &reveals]);
+        assert_eq!(bytes, by_hand, "the Start as Core lays it out");
+        bytes
+    }
+
+    /// The honest Withdraw of `side`, as Core's `sign_withdraw` makes it.
+    fn withdraw(&self, side: MatchSide) -> Vec<u8> {
+        let k = if side == MatchSide::A { &self.ka } else { &self.kb };
+        let w: MatchStart = sign_withdraw(&self.y, &self.core_table(), side, &k.sk).expect("a withdraw");
+        let StartBody::Withdraw { signature, .. } = w.body() else { panic!("a withdraw") };
+        let bytes = w.encode();
+        assert_eq!(bytes, start_bytes(&self.y, &self.table(), 2, &[&[side.byte()], &part(signature)]), "the Withdraw as Core lays it out");
+        bytes
+    }
+}
+
+fn start_verdict(bytes: &[u8], start_cell: &D32) -> String {
+    match start_occupant(bytes, start_cell) {
+        Ok(kind) => format!("accepted: {}", match kind {
+            dsm::sofi::wire::StartKind::Start => "start",
+            dsm::sofi::wire::StartKind::Withdraw => "withdraw",
+        }),
+        Err(e) => format!("refused: {e:?}"),
+    }
+}
+
+/// `sofi_duel_start.bin`: occupants of a computed vault's start cell `K_start = H(computed-start/v1 ‖ K_match)`, each
+/// with Core's verdict there (`start_occupant`).
+///
+/// Accepted: `s_base` and `s_v00`..`s_v03` (Starts of the base game and of four frozen vectors' games), `w_a`, `w_b`
+/// (each side's Withdraw), `s_other_program` (a Start whose table pins a program no registry runs: Core's
+/// `start_authority` reads no program).
+///
+/// Refused, each with only the named rule failing: `r_cell`, `w_cell` (honest bytes of another match);
+/// `r_ready_b_by_a` (B's slot holds A's ready), `r_ready_swapped`, `r_ready_forged`, `r_ready_other_match` (readies
+/// over another match's `K_match`), `r_ready_withdraw_stmt` (readies over `m_withdraw`), `r_ready_short` (49,855
+/// bytes), `r_ready_empty`, `r_ready_long` (65,537 bytes); `r_reveal_a`, `r_reveal_b` (a reveal opening nothing);
+/// `r_kind0`, `r_kind3`; `r_trailing`, `r_truncated`; `r_class` (a transcript's class), `r_schema` (schema 1);
+/// `r_same_keys`, `r_table_alg`; `w_by_other_key`, `w_ready_stmt` (a Withdraw over `m_ready`), `w_forged`,
+/// `w_side0`, `w_side3`, `w_trailing`.
+#[test]
+fn computed_escrow_start_cells_with_cores_verdicts() -> Result<(), String> {
+    let p = wildstate_duel::program_hash();
+    let mut rows: Vec<(String, Vec<u8>, D32)> = Vec::new();
+    let g = base_game();
+    let (cell, kst) = (g.cell(), g.start_cell());
+    rows.push(("s_base".into(), g.start(), kst));
+    let set = DuelVectorSetV1::decode(wildstate_duel::VECTORS_V1).map_err(|e| format!("{e}"))?;
+    for (i, v) in set.vectors.iter().take(4).enumerate() {
+        let (setup, reveals) = staked_setup(p, v)?;
+        let gi = game(i as u32, setup, *reveals.side(MatchSide::A), *reveals.side(MatchSide::B));
+        rows.push((format!("s_v{i:02}"), gi.start(), gi.start_cell()));
+    }
+    rows.push(("w_a".into(), g.withdraw(MatchSide::A), kst));
+    rows.push(("w_b".into(), g.withdraw(MatchSide::B), kst));
+    {
+        let mut go = base_game();
+        go.program = d(0x50, 1);
+        rows.push(("s_other_program".into(), go.start(), go.start_cell()));
+    }
+
+    // ── refusals ──
+    let table = g.table();
+    let (ra_sig, rb_sig) = (g.ready(MatchSide::A), g.ready(MatchSide::B));
+    let mut reveals = g.ra.to_vec();
+    reveals.extend_from_slice(&g.rb);
+    let start = |a: &[u8], b: &[u8], rv: &[u8]| start_bytes(&g.y, &table, 1, &[&part(a), &part(b), rv]);
+    let other = game(2000, g.setup.clone(), g.ra, g.rb);
+    rows.push(("r_cell".into(), other.start(), kst));
+    rows.push(("w_cell".into(), other.withdraw(MatchSide::A), kst));
+    rows.push(("r_ready_b_by_a".into(), start(&ra_sig, &ra_sig, &reveals), kst));
+    rows.push(("r_ready_swapped".into(), start(&rb_sig, &ra_sig, &reveals), kst));
+    let mut forged = ra_sig.clone();
+    forged[1000] ^= 1;
+    rows.push(("r_ready_forged".into(), start(&forged, &rb_sig, &reveals), kst));
+    let other_cell = other.cell();
+    let ready_other = |k: &Keys| sphincs_sign(&k.sk, &hash(dsm::common::domain_tags::TAG_DSM_ESCROW_COMPUTED_READY, &[&other_cell])).expect("a signature");
+    rows.push(("r_ready_other_match".into(), start(&ready_other(&g.ka), &ready_other(&g.kb), &reveals), kst));
+    let m_withdraw = hash(dsm::common::domain_tags::TAG_DSM_ESCROW_COMPUTED_START_STATEMENT, &[&kst, &[2]]);
+    let wd = |k: &Keys| sphincs_sign(&k.sk, &m_withdraw).expect("a signature");
+    rows.push(("r_ready_withdraw_stmt".into(), start(&wd(&g.ka), &wd(&g.kb), &reveals), kst));
+    rows.push(("r_ready_short".into(), start(&ra_sig[..ra_sig.len() - 1], &rb_sig, &reveals), kst));
+    rows.push(("r_ready_empty".into(), start_bytes(&g.y, &table, 1, &[&u32b(0), &part(&rb_sig), &reveals]), kst));
+    let mut long = ra_sig.clone();
+    long.resize(65_537, 0);
+    rows.push(("r_ready_long".into(), start(&long, &rb_sig, &reveals), kst));
+    let mut bad = reveals.clone();
+    bad[0] ^= 1;
+    rows.push(("r_reveal_a".into(), start(&ra_sig, &rb_sig, &bad), kst));
+    let mut bad = reveals.clone();
+    bad[63] ^= 1;
+    rows.push(("r_reveal_b".into(), start(&ra_sig, &rb_sig, &bad), kst));
+    let honest = g.start();
+    let mut k0 = honest.clone();
+    k0[304] = 0;
+    rows.push(("r_kind0".into(), k0, kst));
+    let mut k3 = honest.clone();
+    k3[304] = 3;
+    rows.push(("r_kind3".into(), k3, kst));
+    let mut tr = honest.clone();
+    tr.push(0);
+    rows.push(("r_trailing".into(), tr, kst));
+    rows.push(("r_truncated".into(), honest[..honest.len() - 1].to_vec(), kst));
+    let mut cl = honest.clone();
+    cl[1] = 0x69;
+    rows.push(("r_class".into(), cl, kst));
+    let mut sc = honest.clone();
+    sc[3] = 1;
+    rows.push(("r_schema".into(), sc, kst));
+    {
+        let same = table_bytes(&g.program, &setup_digest(&g.setup), &g.ka.pk, &g.ka.pk, &start_commitment(&g.ra), &start_commitment(&g.rb));
+        let c = start_cell_key(&cell_of(&g.y, &same));
+        let r = |k: &Keys| sphincs_sign(&k.sk, &hash(dsm::common::domain_tags::TAG_DSM_ESCROW_COMPUTED_READY, &[&cell_of(&g.y, &same)])).expect("a signature");
+        rows.push(("r_same_keys".into(), start_bytes(&g.y, &same, 1, &[&part(&r(&g.ka)), &part(&r(&g.ka)), &reveals]), c));
+        let mut alg = table.clone();
+        alg[65] = 0x03;
+        let c = start_cell_key(&cell_of(&g.y, &alg));
+        let r2 = |k: &Keys| sphincs_sign(&k.sk, &hash(dsm::common::domain_tags::TAG_DSM_ESCROW_COMPUTED_READY, &[&cell_of(&g.y, &alg)])).expect("a signature");
+        rows.push(("r_table_alg".into(), start_bytes(&g.y, &alg, 1, &[&part(&r2(&g.ka)), &part(&r2(&g.kb)), &reveals]), c));
+    }
+    let wd_b = wd(&g.kb);
+    rows.push(("w_by_other_key".into(), start_bytes(&g.y, &table, 2, &[&[1], &part(&wd_b)]), kst));
+    rows.push(("w_ready_stmt".into(), start_bytes(&g.y, &table, 2, &[&[1], &part(&ra_sig)]), kst));
+    let mut wf = wd(&g.ka);
+    wf[5000] ^= 1;
+    rows.push(("w_forged".into(), start_bytes(&g.y, &table, 2, &[&[1], &part(&wf)]), kst));
+    rows.push(("w_side0".into(), start_bytes(&g.y, &table, 2, &[&[0], &part(&wd(&g.ka))]), kst));
+    rows.push(("w_side3".into(), start_bytes(&g.y, &table, 2, &[&[3], &part(&wd(&g.ka))]), kst));
+    let mut wt = g.withdraw(MatchSide::B);
+    wt.push(0);
+    rows.push(("w_trailing".into(), wt, kst));
+    let _ = cell;
+
+    let mut out = Vec::new();
+    let names: Vec<&str> = rows.iter().map(|(n, ..)| n.as_str()).collect();
+    put(&mut out, "rows", names.join(",").as_bytes());
+    for (name, bytes, cell) in &rows {
+        let v = start_verdict(bytes, cell);
+        let accepted = !name.starts_with("r_") && !matches!(name.as_str(), "w_cell" | "w_by_other_key" | "w_ready_stmt" | "w_forged" | "w_side0" | "w_side3" | "w_trailing");
+        assert_eq!(v.starts_with("accepted"), accepted, "{name}: {v}");
+        eprintln!("{name:22} {:>7} bytes  {v}", bytes.len());
+        put(&mut out, &format!("{name}_bytes"), bytes);
+        put(&mut out, &format!("{name}_cell"), cell);
+        put(&mut out, &format!("{name}_verdict"), v.as_bytes());
+    }
+    kept_vector("sofi_duel_start.bin", &out)
 }

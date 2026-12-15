@@ -222,12 +222,17 @@ fn the_economic_program_is_pinned() {
 /// cell's occupant read in segments, `wildstate-duel` v1 played in the proof, each signature verified in the segment
 /// holding its bytes, F_duel stated. 282,172 instructions at 2^19. Was
 /// 247beea662368e29de52ff4037469b6f00a3a78a9cbbe7f0c3abbd3f2f3298c7.
+///
+/// Re-pinned for the start cell's `0x006B MatchStart` (a Start's two readies and reveals, a Withdraw's signature,
+/// each signature in its own segment; F_duel's kind 2 or 3) and for the equivocation proof reading no program (Core's
+/// `equivocation_authority` reads none; the program pin is the transcript's alone). 283,781 instructions at 2^19.
+/// Was f91561c8345f346a110e58818bd02bf930b3b8f5aff40ea7eb27d2f12361759e.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "f91561c8345f346a110e58818bd02bf930b3b8f5aff40ea7eb27d2f12361759e";
+const THIRD_PROGRAM_IV: &str = "bb7a15013bde19dc6cde2ecf5d375468cafcd1ab4b7f50aa5f8f9e6440134975";
 
 const SECOND_PROGRAM_IV: &str = "4b78e77f03b8a77b07a11acc6696c357222e273dbc731cb3ea12911d6818e3c7";
 

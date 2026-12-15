@@ -51,6 +51,12 @@ pub const TAG_MOVE_COMMIT: &[u8] = b"DSM/escrow/move-commit/v1";
 pub const TAG_TIEBREAK: &[u8] = b"DSM/wildstate-duel/tiebreak/v2";
 /// `DSM/wildstate-duel/first-actor/v1`: who acts first on a level tie.
 pub const TAG_FIRST_ACTOR: &[u8] = b"DSM/wildstate-duel/first-actor/v1";
+/// `K_start = H(tag ‖ K_match)`.
+pub const TAG_START: &[u8] = b"DSM/escrow/computed-start/v1";
+/// `m_ready = H(tag ‖ K_match)`.
+pub const TAG_READY: &[u8] = b"DSM/escrow/computed-ready/v1";
+/// `m_withdraw = H(tag ‖ K_start ‖ u8(2))`.
+pub const TAG_START_STATEMENT: &[u8] = b"DSM/escrow/computed-start-statement/v1";
 
 /// `P` of `wildstate-duel` v1 (`wildstate_duel::program_hash()`), the one program the production registry runs.
 pub const PROGRAM: D32 = [
@@ -83,9 +89,25 @@ pub enum Kind {
     Transcript,
     /// Two heads one side's key signed at one index.
     Equivocation,
+    /// A `MatchStart` Start at the start cell: both sides ready, both start reveals open; the match cell decides.
+    Start,
+    /// A `MatchStart` Withdraw at the start cell: the vault is `void`.
+    Withdraw,
 }
 
-/// What a match-cell occupant Core accepts gives, as F_duel states it.
+impl Kind {
+    /// The fact's kind cell: 0 a transcript, 1 an equivocation proof, 2 a Start, 3 a Withdraw.
+    pub fn code(self) -> u64 {
+        match self {
+            Self::Transcript => 0,
+            Self::Equivocation => 1,
+            Self::Start => 2,
+            Self::Withdraw => 3,
+        }
+    }
+}
+
+/// What a match-cell or start-cell occupant Core accepts gives, as F_duel states it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Resolved {
     /// The occupant's cell-entry id: what the match cell holds.
@@ -93,15 +115,27 @@ pub struct Resolved {
     /// `K_match`, the cell its `Y` and table derive.
     pub match_cell: D32,
     pub kind: Kind,
-    /// The side that wins: 0 for side A (`a-wins`), 1 for side B (`b-wins`).
+    /// A transcript's or an equivocation proof's winner (0 side A, `a-wins`; 1 side B, `b-wins`); a Withdraw's
+    /// withdrawing side (0 A, 1 B); 0 for a Start.
     pub winner: u8,
 }
 
 impl Resolved {
-    /// The label Core gives (`COMPUTED_LABEL_A_WINS`, `COMPUTED_LABEL_B_WINS`).
+    /// The label Core gives: `a-wins` or `b-wins` at the match cell (`MatchOccupant::label`), `start` or
+    /// `withdraw` at the start cell (`start_label`).
     pub fn label(&self) -> &'static [u8] {
-        if self.winner == 0 { b"a-wins" } else { b"b-wins" }
+        match (self.kind, self.winner) {
+            (Kind::Start, _) => b"start",
+            (Kind::Withdraw, _) => b"withdraw",
+            (_, 0) => b"a-wins",
+            _ => b"b-wins",
+        }
     }
+}
+
+/// `K_start = H(computed-start/v1 ‖ K_match)`: the start cell of the match `K_match` names.
+pub fn start_cell(match_cell: &D32) -> D32 {
+    h(TAG_START, &[match_cell])
 }
 
 /// Core's `Cursor`: big-endian, every read bounded.
@@ -209,6 +243,7 @@ pub fn resolve(bytes: &[u8]) -> Result<Resolved, Refused> {
     let (match_cell, kind, winner) = match class {
         0x0069 => transcript(bytes)?,
         0x006A => equivocation(bytes)?,
+        0x006B => match_start(bytes)?,
         _ => return Err("not an occupant class"),
     };
     Ok(Resolved { entry_id, match_cell, kind, winner })
@@ -240,6 +275,46 @@ fn equivocation(bytes: &[u8]) -> Result<(D32, Kind, u8), Refused> {
         verifies(&t.keys[side], &head_statement(&cell, index, &head), sig)?;
     }
     Ok((cell, Kind::Equivocation, 1 - side as u8))
+}
+
+/// `MatchStart::decode` and `start_authority`, but for the cell (F_duel names `K_match`; `K_start` is
+/// [`start_cell`] of it): a Start's readies under each side's key over `m_ready` and both reveals opening their
+/// commitments, or a Withdraw's signature under the named side's key over `m_withdraw`. No program is read.
+fn match_start(bytes: &[u8]) -> Result<(D32, Kind, u8), Refused> {
+    let mut c = Cursor { b: bytes, i: 0 };
+    c.envelope(0x006B, 2)?;
+    let y = c.d32()?;
+    let t = table(&mut c)?;
+    let cell = match_cell(&y, t.bytes);
+    match c.u8()? {
+        1 => {
+            let ready = [c.part(1, MAX_SIGNATURE_BYTES)?, c.part(1, MAX_SIGNATURE_BYTES)?];
+            let reveals = [c.d32()?, c.d32()?];
+            c.end()?;
+            let m = h(TAG_READY, &[&cell]);
+            for s in 0..2 {
+                verifies(&t.keys[s], &m, ready[s])?;
+            }
+            for s in 0..2 {
+                if h(TAG_START_COMMIT, &[&reveals[s]]) != t.commitments[s] {
+                    return Err("a start reveal opens nothing");
+                }
+            }
+            Ok((cell, Kind::Start, 0))
+        }
+        2 => {
+            let side = match c.u8()? {
+                1 => 0usize,
+                2 => 1,
+                _ => return Err("not a side"),
+            };
+            let sig = c.part(1, MAX_SIGNATURE_BYTES)?;
+            c.end()?;
+            verifies(&t.keys[side], &h(TAG_START_STATEMENT, &[&start_cell(&cell), &[2]]), sig)?;
+            Ok((cell, Kind::Withdraw, side as u8))
+        }
+        _ => Err("not a start kind"),
+    }
 }
 
 /// An opened entry, as the program sees it.
@@ -1094,8 +1169,8 @@ pub const M_OFF: u64 = TAG_CELL_ENTRY.len() as u64 + 1;
 /// The state's cells (`guests/sofi_duel.py`, DQ_STW).
 pub const STATE_CELLS: usize = 174;
 /// The streams of the read's constants block after their tags (`DC_ID0` on), in its order.
-pub const STREAM_TAGS: [&[u8]; 10] =
-    [TAG_CELL_ENTRY, TAG_TABLE, TAG_MATCH, TAG_SETUP, TAG_START_COMMIT, TAG_TIEBREAK, TAG_TRANSCRIPT, TAG_STEP, TAG_MOVE_COMMIT, TAG_HEAD];
+pub const STREAM_TAGS: [&[u8]; 13] =
+    [TAG_CELL_ENTRY, TAG_TABLE, TAG_MATCH, TAG_SETUP, TAG_START_COMMIT, TAG_TIEBREAK, TAG_TRANSCRIPT, TAG_STEP, TAG_MOVE_COMMIT, TAG_HEAD, TAG_START, TAG_READY, TAG_START_STATEMENT];
 
 /// The arms of a step (`dq_steps`).
 pub mod arm {
@@ -1110,6 +1185,9 @@ pub mod arm {
     pub const SIG: u64 = 8;
     pub const EHEAD: u64 = 9;
     pub const ESIG: u64 = 10;
+    pub const SHEAD: u64 = 11;
+    pub const SSIG: u64 = 12;
+    pub const SREV: u64 = 13;
 }
 
 /// What the next step reads (`DT_*`).
@@ -1124,6 +1202,8 @@ pub mod at {
     pub const ESIG1: u8 = 7;
     pub const ESIG2: u8 = 8;
     pub const DONE: u8 = 9;
+    pub const SSIG: u8 = 10;
+    pub const SREV: u8 = 11;
 }
 
 /// The duel's side cells (`SD_SIDE`, `SD_SW`).
@@ -1148,6 +1228,7 @@ mod sq {
     pub const FL: usize = 63;
     pub const PD: usize = 64;
     pub const SGN: usize = 76;
+    pub const FS: usize = 77;
     pub const EQS: usize = 78;
     pub const IDX: usize = 79;
     pub const EQH: usize = 80;
@@ -1209,12 +1290,12 @@ pub fn start_digest() -> D32 {
 
 impl Resolved {
     /// F_duel's 8 cells, as `dq_segment` writes them after its zero cell: the key, the cell-entry id, K_match, the
-    /// kind (0 a transcript, 1 an equivocation), the winner (0 side A, 1 side B).
+    /// kind ([`Kind::code`]), the side ([`Resolved::winner`]: a winner, a Withdraw's side, 0 for a Start).
     pub fn fact_cells(&self) -> Vec<F128> {
         let mut c = cells(&h(TAG_FACT, &[])).to_vec();
         c.extend(cells(&self.entry_id));
         c.extend(cells(&self.match_cell));
-        c.push(F128::new(u64::from(self.kind == Kind::Equivocation), 0));
+        c.push(F128::new(self.kind.code(), 0));
         c.push(F128::new(u64::from(self.winner), 0));
         c
     }
@@ -1422,10 +1503,50 @@ impl Image {
                 self.at = if self.run == 0 { at::DONE } else { at::SIG };
                 arm::SIG
             }
+            at::HEAD if byte(o, 1) == 0x6B => {
+                out.push(self.table(o, p));
+                if byte(o, p + 304) == 1 {
+                    self.c[9] = F128::new(2, 0);
+                    self.c[sq::FS] = bit(false);
+                    self.c[sq::EQS] = bit(false);
+                    self.absorb(o, p, p + 305);
+                } else {
+                    let side = byte(o, p + 305) == 2;
+                    self.c[9] = F128::new(3, 0);
+                    self.c[sq::FS] = bit(side);
+                    self.c[sq::EQS] = bit(side);
+                    self.absorb(o, p, p + 306);
+                }
+                self.at = at::SSIG;
+                arm::SHEAD
+            }
+            at::SSIG => {
+                let (key, m, at) = self.signature(o).expect("a signature");
+                let sig = span(o, at, SIG_BYTES as u64);
+                signature_hints(&key, &m, &sig, &mut |n, v| out.push((n.to_string(), v)));
+                self.absorb(o, p, at + SIG_BYTES as u64);
+                let withdraw = self.c[9] == F128::new(3, 0);
+                let side_b = self.c[sq::EQS] == F128::new(1, 0);
+                self.at = if withdraw {
+                    at::DONE
+                } else if side_b {
+                    at::SREV
+                } else {
+                    self.c[sq::EQS] = bit(true);
+                    at::SSIG
+                };
+                arm::SSIG
+            }
+            at::SREV => {
+                self.absorb(o, p, p + 64);
+                self.at = at::DONE;
+                arm::SREV
+            }
             at::HEAD => {
                 out.push(self.table(o, p));
                 self.c[9] = F128::new(1, 0);
                 self.c[sq::EQS] = bit(byte(o, p + 304) == 2);
+                self.c[sq::FS] = bit(byte(o, p + 304) != 2);
                 self.c[sq::IDX] = cell16(o, p + 305);
                 self.put(sq::EQH, &d32(o, p + 309));
                 self.absorb(o, p, p + 345);
@@ -1469,6 +1590,22 @@ impl Image {
             at::ESIG1 | at::ESIG2 => {
                 let side = usize::from(self.c[sq::EQS] == F128::new(1, 0));
                 (side, be32(o, 305) as u32, two(sq::EQH), self.p)
+            }
+            at::SSIG => {
+                let side = usize::from(self.c[sq::EQS] == F128::new(1, 0));
+                let key: [u8; PK_BYTES] = self.c[sq::KEY + 4 * side..sq::KEY + 4 * side + 4]
+                    .iter()
+                    .flat_map(cell_bytes)
+                    .collect::<Vec<_>>()
+                    .try_into()
+                    .expect("64");
+                let k = two(sq::K);
+                let m = if self.c[9] == F128::new(3, 0) {
+                    h(TAG_START_STATEMENT, &[&start_cell(&k), &[2]])
+                } else {
+                    h(TAG_READY, &[&k])
+                };
+                return Some((key, m, self.p + 4));
             }
             _ => return None,
         };
@@ -1620,8 +1757,9 @@ pub struct Plan {
 /// A step's weight in the planner: a signature alone in its segment; others by what they hash and play.
 fn weight(arm: u64) -> usize {
     match arm {
-        arm::SIG | arm::ESIG => usize::MAX / 4,
-        arm::THEAD | arm::EHEAD => 6,
+        arm::SIG | arm::ESIG | arm::SSIG => usize::MAX / 4,
+        arm::THEAD | arm::EHEAD | arm::SHEAD => 6,
+        arm::SREV => 2,
         arm::SIDE_A | arm::SIDE_B => 4,
         arm::REVEALS => 3,
         arm::REVEAL | arm::RESIGN => 2,
@@ -1693,7 +1831,7 @@ impl Plan {
 
     /// Whether segment `k` verifies a signature.
     pub fn signs(&self, k: usize) -> bool {
-        self.segments[k].steps.iter().any(|s| s.arm == arm::SIG || s.arm == arm::ESIG)
+        self.segments[k].steps.iter().any(|s| matches!(s.arm, arm::SIG | arm::ESIG | arm::SSIG))
     }
 
     /// The hints of segment `k`, as `dq_segment` pops them.
