@@ -284,12 +284,17 @@ fn the_economic_program_is_pinned() {
 /// 00 61 00 01, the amount not zero, addressed under DSM/sofi/trader-pre-balance-object/v1; F_obj's content its genesis,
 /// device, commit and amount. 318,606 instructions at 2^19. Was
 /// 992dbf05069f7d2e8f7dcba32851730dc3dc206f7e8162fc3463e63d9a120642.
+///
+/// Re-pinned for each DLV core's fold inside the exercise (SoFi validation piece 6, `ex_dleaf`, `ex_dfold`): Core's
+/// `dlv_fold_entries` with the leaves `vault_leaves_from_core` gives and `fold_core`, each core's (vault id, pre-root,
+/// root after, relationship checks, fold) an item of a value stream whose digest the fact states. 319,893
+/// instructions at 2^19. Was dab042197a0f13825ae050ead0dc2537953b49f82692371f58cb43d8e8c43c8a.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "dab042197a0f13825ae050ead0dc2537953b49f82692371f58cb43d8e8c43c8a";
+const THIRD_PROGRAM_IV: &str = "0deb4f02ed68c96ea24289ccb88d8a7a4be48a96561b49bcd68ac54f74528b59";
 
 const SECOND_PROGRAM_IV: &str = "4b78e77f03b8a77b07a11acc6696c357222e273dbc731cb3ea12911d6818e3c7";
 

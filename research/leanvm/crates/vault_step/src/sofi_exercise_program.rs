@@ -31,7 +31,7 @@ pub const TAG_FACT: &[u8] = b"DSM/economic-proof/sofi-exercise/v1";
 /// The exercise's first byte in M (the cell-entry tag and its zero byte first).
 pub const M_OFF: u64 = TAG_CELL_ENTRY.len() as u64 + 1;
 /// The state's cells (`guests/sofi_exercise.py`, EX_STW).
-pub const STATE_CELLS: usize = 118;
+pub const STATE_CELLS: usize = 127;
 /// P(E)'s digests' tags (Core's `derive`): b, X_route, c_V, Gamma's, E's two forms; a witness's id; a single-root
 /// claim's envelope digest; the storage object's (a content address's outer hash).
 pub const TAG_SETTLEMENT_CORE: &[u8] = b"DSM/sofi/settlement-core/v3";
@@ -121,6 +121,7 @@ pub fn placeholders() -> BTreeMap<String, String> {
     }
     list("EX_SR0", Hash::tagged(TAG_SETUP_REF));
     list("EX_SS0", Hash::tagged(TAG_SETUP_SIGN));
+    list("EX_VL0", tagged_with(crate::reference::TAG_VAULT_LEAF_STATE, &VAULT_RELATIONSHIP_LEAF_ENV));
     out
 }
 
@@ -281,6 +282,11 @@ pub struct Resolved {
     /// names), z and al F's identity's cells. The setups fetch states the product of the same elements
     /// over the legs whose setup the closure carries; the carry compares the two (an S1 obligation).
     pub setups_fingerprint: F128,
+    /// The plain BLAKE3 of the DLV folds' items ([`DlvFold::item`]), one a core in P(E)'s order: what each core's fold
+    /// gives under Core's `dlv_fold_entries` and `fold_core`.
+    pub dlv_folds: D32,
+    /// For the reader and the tests: those folds ([`DlvFold::verdict`]).
+    pub folds: Vec<DlvFold>,
     /// For the carry and the tests: those claims (cell-entry id, G, DevID, position, fulfillment id).
     pub conditional_list: Vec<(D32, D32, D32, u64, D32)>,
     /// For the hints: P's legs (the setup refs).
@@ -288,7 +294,7 @@ pub struct Resolved {
 }
 
 impl Resolved {
-    /// The fact's 39 cells, as `ex_segment` writes them after its zero cell.
+    /// The fact's 41 cells, as `ex_segment` writes them after its zero cell.
     pub fn fact_cells(&self) -> Vec<F128> {
         let [k0, k1] = cells(&h(TAG_FACT, &[]));
         let mut c = vec![k0, k1];
@@ -317,7 +323,8 @@ impl Resolved {
         c.extend(cells(&self.parent_reference));
         c.extend(cells(&self.conditional_claims));
         c.push(self.setups_fingerprint);
-        debug_assert_eq!(c.len(), 39);
+        c.extend(cells(&self.dlv_folds));
+        debug_assert_eq!(c.len(), 41);
         c
     }
 
@@ -505,6 +512,7 @@ struct Preimage {
     op: D32,
     refs: Vec<Reference>,
     trader: (usize, usize),
+    folds: Vec<DlvFold>,
 }
 
 /// `SettlementPreimage::decode` and `recompute_e` over `x`, as this reader reads them: the layout and bounds, B's
@@ -602,7 +610,7 @@ fn preimage(x: &[u8]) -> Result<Preimage, Refused> {
     if n != leg_count {
         return Err("not one DLV core a leg");
     }
-    let (mut legs, mut shadows) = (Vec::new(), Vec::new());
+    let (mut legs, mut shadows, mut ranges) = (Vec::new(), Vec::new(), Vec::new());
     let mut prev: Option<D32> = None;
     for _ in 0..n {
         let v0 = c.i;
@@ -648,6 +656,7 @@ fn preimage(x: &[u8]) -> Result<Preimage, Refused> {
             c.take(32 * 256)?;
         }
         let shadow = h(TAG_DLV_CORE, &[&x[v0..c.i]]);
+        ranges.push((v0, c.i));
         let lg = match leg {
             Some(lg) => lg,
             None if n == 1 => hops[0],
@@ -672,7 +681,8 @@ fn preimage(x: &[u8]) -> Result<Preimage, Refused> {
         }
         h(TAG_ATOMIC_EXT_V5, &[&c_t, &b, &x_route, &h(TAG_ROUTE_LEG_SET, &[&gamma])])
     };
-    Ok(Preimage { legs, shadows, e, op, refs, trader: (t0, t0 + tl) })
+    let folds = ranges.iter().map(|&(a, b)| dlv_core(&x[a..b], &e).map(|(f, _)| f)).collect::<Result<Vec<_>, _>>()?;
+    Ok(Preimage { legs, shadows, e, op, refs, trader: (t0, t0 + tl), folds })
 }
 
 /// What this reader accepts of `exercise`: `SofiExercise::decode`'s layout and bounds; F's envelope (class 0x005C,
@@ -929,9 +939,179 @@ pub fn resolve(exercise: &[u8]) -> Result<Resolved, Refused> {
                 None => fp,
             })
         },
+        dlv_folds: {
+            let mut d = blake3::Hasher::new();
+            for f in &pe.folds {
+                d.update(&f.item());
+            }
+            *d.finalize().as_bytes()
+        },
+        folds: pe.folds.clone(),
         conditional_list,
         legs,
     })
+}
+
+// ── the DLV folds (SoFi validation piece 6) ────────────────────────────────────────────────────────────────────
+
+/// A vault relationship leaf's envelope (class 0x004C, schema 1).
+pub const VAULT_RELATIONSHIP_LEAF_ENV: [u8; 4] = [0x00, 0x4C, 0x00, 0x01];
+
+/// One DLV core's fold, as the exercise states it: an item of the DLV folds (`ex_ve`, EX_DS).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DlvFold {
+    pub vault_id: D32,
+    pub pre_root: D32,
+    /// The root after the core's entries; zero when they do not fold.
+    pub post_root: D32,
+    /// The relationship checks' state, as g's exponent: 0 no relationship entry; 1 one passed its checks and none
+    /// failed; 2, 3 the first failure its identity, its base, before any passed; 4, 5 the same after one passed.
+    pub relationships: u8,
+    /// Every entry's own path folds its pre leaf to the core's pre-root (Core's batch fold accepts the entries).
+    pub folds: bool,
+}
+
+/// What Core gives a core's fold (`dlv_fold_entries` then `fold_core`, as validation notes it per core).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DlvVerdict {
+    /// The root after the entries (the vault's post root).
+    Folds(D32),
+    RelationshipIdentityMismatch,
+    RelationshipBaseMismatch,
+    /// `Incomplete(VaultLeaf)`: a relationship entry reached the vault leaf the verifier does not hold.
+    VaultLeafMissing,
+    CoreDoesNotFold,
+}
+
+impl DlvFold {
+    /// The item's bytes: the vault id, the pre-root, the post root, then the relationship state's cell and the fold's
+    /// (1 folds, g does not).
+    pub fn item(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(128);
+        out.extend_from_slice(&self.vault_id);
+        out.extend_from_slice(&self.pre_root);
+        out.extend_from_slice(&self.post_root);
+        out.extend_from_slice(&cell_bytes(&gp(u64::from(self.relationships))));
+        out.extend_from_slice(&cell_bytes(&gp(u64::from(!self.folds))));
+        out
+    }
+
+    /// THE READER'S RULE for one core: its verdict, `held` whether the verifier holds the vault's leaves (the vault's
+    /// state at the core's pre-root, which `vault_leaves_from_core` turns into every relationship leaf's pre value).
+    /// Core runs every relationship entry's identity, base and leaf checks in entry order before it folds, and stops
+    /// at the first that fails.
+    pub fn verdict(&self, held: bool) -> DlvVerdict {
+        let passed_one = matches!(self.relationships, 1 | 4 | 5);
+        let failure = match self.relationships {
+            2 | 4 => Some(DlvVerdict::RelationshipIdentityMismatch),
+            3 | 5 => Some(DlvVerdict::RelationshipBaseMismatch),
+            _ => None,
+        };
+        match failure {
+            Some(f) if !passed_one => f,
+            _ if passed_one && !held => DlvVerdict::VaultLeafMissing,
+            Some(f) => f,
+            None if !self.folds => DlvVerdict::CoreDoesNotFold,
+            None => DlvVerdict::Folds(self.post_root),
+        }
+    }
+}
+
+/// A DLV core's entry as the fold reads it (the hints): its class, its fold entry (key, the pre value Core folds, its
+/// post value, its path), and for a relationship the pre value of the other reading (`None` absent), whether its
+/// identity and its base differ from the core's, and whether its leaf is absent at the pre-root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DlvEntry {
+    pub class: u8,
+    pub entry: crate::reference::FoldEntry,
+    pub other: Option<D32>,
+    pub identity_differs: bool,
+    pub base_differs: bool,
+    pub absent: bool,
+}
+
+fn root_from(key: &D32, value: Option<&D32>, path: &[D32]) -> D32 {
+    use crate::reference::{econ_node, get_bit, leaf_node};
+    let mut node = leaf_node(key, value);
+    for level in (0..crate::reference::HEIGHT).rev() {
+        let sibling = path[crate::reference::HEIGHT - 1 - level];
+        node = if get_bit(key, level) == 0 { econ_node(&node, &sibling) } else { econ_node(&sibling, &node) };
+    }
+    node
+}
+
+/// A DLV core's fold under `e` (P's E), as the exercise reads it: Core's `dlv_fold_entries` with the vault leaves
+/// `vault_leaves_from_core` gives (the verifier's authenticated-root mode, SoFi Amendment S24: a relationship's leaf
+/// absent exactly when the absent leaf folds to the pre-root by the entry's path, else the core's trader's leaf at
+/// the entry's base), then `fold_core`. A relationship entry's values are over its own genesis and device (the
+/// core's when its identity check passes, which is all Core reads). The bytes are a DLV core P(E)'s reader accepted.
+pub fn dlv_core(core: &[u8], e: &D32) -> Result<(DlvFold, Vec<DlvEntry>), Refused> {
+    use crate::reference::{FoldEntry, relationship_key, relationship_leaf_next, vault_relationship_leaf_value};
+    let present = |v: D32| (v != [0; 32]).then_some(v);
+    let mut c = Cursor { b: core, i: 0 };
+    c.env(0x0052)?;
+    let vault_id = c.d32()?;
+    let pre_root = c.d32()?;
+    let (g, dev, base) = (c.d32()?, c.d32()?, c.d32()?);
+    let n = c.count(1, MAX_CORE_ENTRIES)?;
+    let mut entries = Vec::new();
+    let mut rel: u8 = 0;
+    for _ in 0..n {
+        let env = c.take(4)?;
+        let class = env[1].wrapping_sub(0x4E);
+        let (key, pre, post, other, im, bm) = match class {
+            0 => {
+                let key = c.d32()?;
+                (key, present(c.d32()?), present(c.d32()?), None, false, false)
+            }
+            1 => {
+                let key = c.d32()?;
+                let v = present(c.d32()?);
+                (key, v, v, None, false, false)
+            }
+            _ => {
+                let (g1, d1, v1, b1) = (c.d32()?, c.d32()?, c.d32()?, c.d32()?);
+                let key = relationship_key(&g1, &d1, &v1);
+                let value = vault_relationship_leaf_value(&g1, &d1, &b1);
+                let post = vault_relationship_leaf_value(&g1, &d1, &relationship_leaf_next(&b1, e));
+                (key, Some(value), Some(post), None, (g1, d1) != (g, dev), b1 != base)
+            }
+        };
+        if c.take(4)? != [0, 0, 1, 0] {
+            return Err("a path of another length");
+        }
+        let path = (0..crate::reference::HEIGHT).map(|_| c.d32()).collect::<Result<Vec<_>, _>>()?;
+        let (pre, other, absent) = if class == 2 {
+            let absent = root_from(&key, None, &path) == pre_root;
+            if absent { (None, pre, true) } else { (pre, None, false) }
+        } else {
+            (pre, other, false)
+        };
+        if class == 2 && rel <= 1 {
+            rel = if im { 2 + 2 * rel } else if bm { 3 + 2 * rel } else { 1 };
+        }
+        entries.push(DlvEntry {
+            class,
+            entry: FoldEntry { key, pre, post, path },
+            other,
+            identity_differs: im,
+            base_differs: bm,
+            absent,
+        });
+    }
+    if c.i != core.len() {
+        return Err("trailing bytes in a DLV core");
+    }
+    let refs: Vec<FoldEntry> = entries.iter().map(|d| d.entry.clone()).collect();
+    let folds = refs.iter().all(|f| root_from(&f.key, f.pre.as_ref(), &f.path) == pre_root);
+    let post_root = if folds {
+        let (pre, post) = crate::reference::batch_fold(&refs)?;
+        debug_assert_eq!(pre, pre_root);
+        post
+    } else {
+        [0; 32]
+    };
+    Ok((DlvFold { vault_id, pre_root, post_root, relationships: rel, folds }, entries))
 }
 
 /// The exercise's closure objects, as `SofiExercise::decode` reads them (for the tests and the carry's producer).
@@ -1098,6 +1278,7 @@ const GM: usize = 6;
 const LC: usize = 7;
 const SC: usize = 8;
 const CQ: usize = 9;
+const DS: usize = 10;
 /// The fingerprints, in the state's order.
 const FPH: usize = 0;
 const FPC: usize = 1;
@@ -1145,7 +1326,7 @@ pub struct Image {
     pub then: Option<u8>,
     pub streams: [Hash; 9],
     pub taking: [bool; 9],
-    pub values: [Hash; 10],
+    pub values: [Hash; 11],
     pub f_end: Option<u64>,
     pub body_end: Option<u64>,
     pub p_end: Option<u64>,
@@ -1186,6 +1367,17 @@ pub struct Image {
     /// A closure setup's partial element over its body's fields, and the closure setups' fingerprint.
     pub sph: F128,
     pub fps: F128,
+    /// The current DLV core's fold (EX_DP on): its pre-root, its trader's and its base's elements, the running root,
+    /// the relationship checks' state (g's exponent, [`DlvFold::relationships`]), whether every entry so far folds;
+    /// and for the hints its entries as the reference reads them and the next one's index.
+    pub dp: D32,
+    pub di: F128,
+    pub db: F128,
+    pub dr: D32,
+    pub dv: Option<u8>,
+    pub dok: Option<bool>,
+    pub dlv: Vec<DlvEntry>,
+    pub dent: usize,
     /// For the hints: where P begins, B's hops (where they begin and how many), the closure's references.
     pub p_at: u64,
     pub hops: Option<(u64, u64)>,
@@ -1256,7 +1448,7 @@ impl Image {
     /// record's a plain BLAKE3), not taking; the value streams plain BLAKE3s (Gamma's after its envelope); the
     /// fingerprints one; the challenge and weight `z`, `al`.
     pub fn start_with(z: F128, al: F128) -> Self {
-        let mut values: [Hash; 10] = Default::default();
+        let mut values: [Hash; 11] = Default::default();
         values[GM] = tagged_with(TAG_ROUTE_LEG_SET, &[0x00, 0x4A, 0x00, 0x01]);
         Image {
             p: 0,
@@ -1306,6 +1498,14 @@ impl Image {
             rho: [0; 32],
             sph: F128::new(0, 0),
             fps: F128::new(1, 0),
+            dp: [0; 32],
+            di: F128::new(0, 0),
+            db: F128::new(0, 0),
+            dr: [0; 32],
+            dv: None,
+            dok: None,
+            dlv: Vec::new(),
+            dent: 0,
             p_at: 0,
             hops: None,
             refs: Vec::new(),
@@ -1374,6 +1574,13 @@ impl Image {
         out.push(z);
         out.push(self.sph);
         out.push(self.fps);
+        out.extend(cells(&self.dp));
+        out.push(self.di);
+        out.push(self.db);
+        out.extend(cells(&self.dr));
+        out.push(self.dv.map_or(z, |v| gp(u64::from(v))));
+        out.push(self.dok.map_or(z, |ok| gp(u64::from(!ok))));
+        out.push(z);
         debug_assert_eq!(out.len(), STATE_CELLS);
         out
     }
@@ -1403,6 +1610,8 @@ impl Image {
             parent_reference: self.pref,
             conditional_claims: self.values[CQ].finalize(),
             setups_fingerprint: self.fps,
+            dlv_folds: self.values[DS].finalize(),
+            folds: vec![],
             conditional_list: vec![],
             legs: vec![],
         })
@@ -1461,6 +1670,64 @@ impl Image {
     fn leg_element(&self, leg: &[D32; 3]) -> F128 {
         let c: Vec<F128> = leg.iter().flat_map(cells).collect();
         horner(self.al, &c)
+    }
+
+    /// A DLV core entry's leaves and fold (`ex_dleaf`, `ex_dfold`) at `from` of class `class`, its path's count at
+    /// `pc`: the hints they pop, and the fold's state after it.
+    fn dlv_entry(&mut self, e: &[u8], from: u64, class: u8, pc: u64, push: &mut dyn FnMut(&str, Vec<F128>)) {
+        let bit = |x: bool| F128::new(u64::from(x), 0);
+        let stated = |push: &mut dyn FnMut(&str, Vec<F128>), v: D32| {
+            let absent = v == [0; 32];
+            push("sf_absent", vec![bit(absent)]);
+            if !absent {
+                push("sf_nz", vec![bit(v[..16] == [0; 16])]);
+            }
+        };
+        let d = self.dlv.get(self.dent).cloned();
+        self.dent += 1;
+        match class {
+            0 => {
+                stated(push, d32_at(e, from + 36));
+                stated(push, d32_at(e, from + 68));
+            }
+            1 => stated(push, d32_at(e, from + 36)),
+            _ => {
+                let (im, bm, za) = d.as_ref().map_or((false, false, false), |d| (d.identity_differs, d.base_differs, d.absent));
+                push("ex_dim", vec![bit(im)]);
+                push("ex_dbm", vec![bit(bm)]);
+                push("ex_dza", vec![bit(za)]);
+                let rv = self.dv.unwrap_or(0);
+                if rv <= 1 {
+                    self.dv = Some(if im { 2 + 2 * rv } else if bm { 3 + 2 * rv } else { 1 });
+                }
+            }
+        }
+        let _ = pc;
+        if self.dok != Some(true) {
+            return;
+        }
+        let Some(d) = d else {
+            push("ex_dok", vec![bit(true)]);
+            push("ex_dup", vec![F128::new(0, 0); 512]);
+            return;
+        };
+        let f = &d.entry;
+        let r = root_from(&f.key, f.pre.as_ref(), &f.path);
+        let ok = r == self.dp;
+        push("ex_dok", vec![bit(ok)]);
+        if ok {
+            let refs: Vec<crate::reference::FoldEntry> = self.dlv.iter().map(|d| d.entry.clone()).collect();
+            let up = fold::updated_path(&refs, self.dent - 1);
+            push("ex_dup", up.iter().flat_map(cells).collect());
+            self.dr = root_from(&f.key, f.post.as_ref(), &up);
+        } else {
+            push("ex_dsl", vec![bit(r[..16] == self.dp[..16])]);
+            if class == 2 {
+                let q = root_from(&f.key, d.other.as_ref(), &f.path);
+                push("ex_dsl", vec![bit(q[..16] == self.dp[..16])]);
+            }
+            self.dok = Some(false);
+        }
     }
 
     /// The program's next step of the exercise `e`, with `r` the reference's reading (the setup refs the hints name);
@@ -1727,6 +1994,16 @@ impl Image {
                     let el = self.leg_element(&self.leg.clone());
                     self.fingerprint(FPC, el);
                 }
+                self.dp = d32_at(e, from + 36);
+                let gd: Vec<F128> = [d32_at(e, from + 68), d32_at(e, from + 100)].iter().flat_map(cells).collect();
+                self.di = horner(self.al, &gd);
+                self.db = self.digest_element(&d32_at(e, from + 132));
+                self.dr = self.dp;
+                self.dv = Some(0);
+                self.dok = Some(true);
+                let end = core_len(e, from as usize, 168).map(|l| from as usize + l).ok();
+                self.dlv = end.and_then(|end| dlv_core(&e[from as usize..end], &self.e).ok()).map_or_else(Vec::new, |(_, d)| d);
+                self.dent = 0;
                 self.streams[V] = Hash::tagged(TAG_DLV_CORE);
                 self.taking[V] = true;
                 self.take(e, from, from + 168);
@@ -1749,6 +2026,7 @@ impl Image {
                 if self.kh == Flag::Gen {
                     push("sc_j", vec![gp(first_difference(&self.kp, &key).min(31))]);
                 }
+                self.dlv_entry(e, from, class, pc, &mut push);
                 let np = pc + PATH_BYTES;
                 self.take(e, from, np);
                 self.kp = key;
@@ -1767,6 +2045,15 @@ impl Image {
                     self.values[SC].absorb(&self.cv);
                     self.values[GM].absorb(&legb);
                     self.values[GM].absorb(&self.cv);
+                    let ok = self.dok == Some(true);
+                    let item = DlvFold {
+                        vault_id: self.vpv,
+                        pre_root: self.dp,
+                        post_root: if ok { self.dr } else { [0; 32] },
+                        relationships: self.dv.unwrap_or(0),
+                        folds: ok,
+                    };
+                    self.values[DS].absorb(&item.item());
                     self.run = self.run.saturating_sub(1);
                     self.at = if self.run == 0 { arm::WITNESSES_HEAD } else { arm::CORE };
                 } else {
@@ -2163,7 +2450,16 @@ pub fn units(before: &Image, after: &Image, step: &Step) -> u64 {
         }
         arm::CORES => 3_500,
         arm::CORE => 6_000,
-        arm::ENTRY => 5_000 + if after.at != arm::ENTRY { 12_000 } else { 0 },
+        // A DLV core's entry folds as a trader fold entry does (`ex_dfold`), while every entry before it folds; the one
+        // that does not fold folds once more for a relationship's other reading.
+        arm::ENTRY => {
+            let fold = match (before.dok, after.dok) {
+                (Some(true), Some(true)) => TRADER_ENTRY,
+                (Some(true), _) => TRADER_ENTRY + TRADER_ENTRY / 2,
+                _ => 0,
+            };
+            5_000 + fold + if after.at != arm::ENTRY { 12_000 } else { 0 }
+        }
         arm::CLOSURE => 3_000,
         arm::OBJECT_END => 9_000,
         arm::SETUP_TAIL => 8_000,

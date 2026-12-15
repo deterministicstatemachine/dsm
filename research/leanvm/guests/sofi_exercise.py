@@ -132,7 +132,19 @@ EX_CQ = 115
 # its body's fields, and the product.
 EX_SPH = 116
 EX_FPS = 117
-EX_STW = 118
+# Each DLV core's fold (Core's dlv_fold_entries and fold_core, checked per core in validation): the core's pre-root,
+# its trader's (G, DevID) and its relationship base each as one element (c0 + al c1 + ..; compared with a relationship
+# entry's own), the running root, the relationship checks' state (1 none yet; g a relationship entry passed them;
+# g^2, g^3 the first failure its identity, its base, before any passed; g^4, g^5 the same after one passed), the fold's
+# (1 every entry so far folds to the pre-root, g one does not), and the DLV folds' value stream.
+EX_DP = 118
+EX_DI = 120
+EX_DB = 121
+EX_DR = 122
+EX_DV = 124
+EX_DO = 125
+EX_DS = 126
+EX_STW = 127
 # What the next step reads (g^code).
 XT_HEAD = 0
 XT_SKIP = 1
@@ -202,8 +214,10 @@ XK_FOLD = 1160
 # A setup's rho and m_setup streams after their tags.
 XK_SR0 = 1168
 XK_SS0 = 1216
-EX_KB = 1264
-EX_NSTR = 20
+# A vault relationship leaf's value stream after its tag, its zero byte and the leaf's envelope 00 4c 00 01.
+XK_VL0 = 1264
+EX_KB = 1312
+EX_NSTR = 21
 EX_DW = 2 + EX_STW + EX_NSTR * SS_SW
 EX_STATE0 = EX_STATE0_PLACEHOLDER
 EX_STATE1 = EX_STATE1_PLACEHOLDER
@@ -230,6 +244,7 @@ EX_CA2 = EX_CA2_PLACEHOLDER
 EX_CA3 = EX_CA3_PLACEHOLDER
 EX_SR0 = EX_SR0_PLACEHOLDER
 EX_SS0 = EX_SS0_PLACEHOLDER
+EX_VL0 = EX_VL0_PLACEHOLDER
 # The fact's key: H(DSM/economic-proof/sofi-exercise/v1 || 0).
 EX_KFACT0 = EX_KFACT0_PLACEHOLDER
 EX_KFACT1 = EX_KFACT1_PLACEHOLDER
@@ -873,6 +888,19 @@ def ex_vc(src, kb, s, t):
         t[GEN ** EX_FPC] = s[GEN ** EX_FPC] * (s[GEN ** EX_Z] + f)
     for i in unroll(0, 6):
         t[GEN ** (EX_LEG + i)] = lg[GEN ** i]
+    # The fold's start: the pre-root, the trader and the base as elements, nothing failed yet.
+    pr = as_take(src, p * GEN ** 36, GEN ** 2)
+    gd = as_take(src, p * GEN ** 68, GEN ** 4)
+    bs = as_take(src, p * GEN ** 132, GEN ** 2)
+    al = s[GEN ** EX_AL]
+    t[GEN ** EX_DP] = pr[1]
+    t[GEN ** (EX_DP + 1)] = pr[GEN]
+    t[GEN ** EX_DI] = ((gd[GEN ** 3] * al + gd[GEN ** 2]) * al + gd[GEN]) * al + gd[1]
+    t[GEN ** EX_DB] = bs[GEN] * al + bs[1]
+    t[GEN ** EX_DR] = pr[1]
+    t[GEN ** (EX_DR + 1)] = pr[GEN]
+    t[GEN ** EX_DV] = 1
+    t[GEN ** EX_DO] = 1
     ex_ctl(t, p * GEN ** 168, GEN ** XT_VE, s[GEN ** EX_RUN])
     t[GEN ** EX_VF] = p
     t[GEN ** EX_VD] = kb * GEN ** XK_V0
@@ -883,7 +911,7 @@ def ex_vc(src, kb, s, t):
     t[GEN ** (EX_KP + 1)] = 0
     t[GEN ** EX_KH] = 1
     t[GEN ** EX_VRUN] = ne
-    ex_keep(s, t, EX_VF, EX_VD + 1, EX_LEG, EX_LEG + 6, EX_VPH, EX_VRUN + 1, EX_FPC, EX_FPC + 1, 0, 0, 0, 0)
+    ex_keep(s, t, EX_VF, EX_VD + 1, EX_LEG, EX_LEG + 6, EX_VPH, EX_VRUN + 1, EX_FPC, EX_FPC + 1, EX_DP, EX_DO + 1, 0, 0)
     return 1
 
 
@@ -906,6 +934,163 @@ def ex_vkey(src, kf, p, c: Const):
         else:
             o[2] = p * GEN ** 68
     return o[0], o[1], o[2]
+
+
+def ex_dleaf(src, kb, s, p, k0, k1, leaf_m, c: Const):
+    # A DLV core's entry of class 0x004e + c at p, keyed k (dlv_fold_entries): its pre leaf as Core folds it, its post
+    # leaf, the pre leaf the other reading of a relationship's would give (the entry's own pre leaf otherwise), and the
+    # relationship checks' state after it. A mutation's and a read's leaves are stated (sf_leaf). A relationship's: its
+    # genesis and device the core's trader's (else RelationshipIdentityMismatch), its base the core's (else
+    # RelationshipBaseMismatch), each compared as an element; its pre leaf the vault leaf the core's own path proves
+    # (vault_leaves_from_core: absent when the absent leaf folds to the pre-root by the entry's path, else the leaf of
+    # the core's trader at the base; the prover says which, the fold checks it), its post leaf the trader's leaf at
+    # H(rel-leaf/v1 || base || E) (P's E), each value H(vault-leaf-state/v1 || 0 || 00 4c 00 01 || G || DevID || leaf).
+    o = StackBuf(7)
+    key = HeapBuf(2)
+    key[1] = k0
+    key[GEN] = k1
+    if const(c == 0):
+        pre = as_take(src, p * GEN ** 36, GEN ** 2)
+        post = as_take(src, p * GEN ** 68, GEN ** 2)
+        a0, a1 = sf_leaf(key, pre, leaf_m)
+        b0, b1 = sf_leaf(key, post, leaf_m)
+        o[0] = a0
+        o[1] = a1
+        o[2] = b0
+        o[3] = b1
+        o[4] = a0
+        o[5] = a1
+        o[6] = s[GEN ** EX_DV]
+    if const(c == 1):
+        val = as_take(src, p * GEN ** 36, GEN ** 2)
+        a0, a1 = sf_leaf(key, val, leaf_m)
+        o[0] = a0
+        o[1] = a1
+        o[2] = a0
+        o[3] = a1
+        o[4] = a0
+        o[5] = a1
+        o[6] = s[GEN ** EX_DV]
+    if const(c == 2):
+        al = s[GEN ** EX_AL]
+        gd = as_take(src, p * GEN ** 4, GEN ** 4)
+        bs = as_take(src, p * GEN ** 100, GEN ** 2)
+        fi = ((gd[GEN ** 3] * al + gd[GEN ** 2]) * al + gd[GEN]) * al + gd[1]
+        fb = bs[GEN] * al + bs[1]
+        im = hint_witness("ex_dim")
+        bm = hint_witness("ex_dbm")
+        assert im * im == im
+        assert bm * bm == bm
+        if im == 1:
+            assert fi + s[GEN ** EX_DI] != 0
+        else:
+            assert fi == s[GEN ** EX_DI]
+        if bm == 1:
+            assert fb + s[GEN ** EX_DB] != 0
+        else:
+            assert fb == s[GEN ** EX_DB]
+        rv0 = s[GEN ** EX_DV]
+        rv = StackBuf(1)
+        if (rv0 + 1) * (rv0 + GEN) == 0:
+            if im == 1:
+                rv[0] = GEN ** 2 * rv0 * rv0
+            elif bm == 1:
+                rv[0] = GEN ** 3 * rv0 * rv0
+            else:
+                rv[0] = GEN
+        else:
+            rv[0] = rv0
+        kf = kb[GEN ** XK_FOLD]
+        v0 = ss_run(kb * GEN ** XK_VL0, src, p * GEN ** 4, GEN ** 64)
+        v1 = ss_run(v0, src, p * GEN ** 100, GEN ** 32)
+        vp = ss_final(v1)
+        mb = HeapBuf(6)
+        mb[1] = 0
+        mb[GEN] = bs[1]
+        mb[GEN ** 2] = bs[GEN]
+        mb[GEN ** 3] = s[GEN ** EX_E]
+        mb[GEN ** 4] = s[GEN ** (EX_E + 1)]
+        mb[GEN ** 5] = 0
+        n0 = ss_run(kf * GEN ** FK_RNX0, mb, GEN ** 16, GEN ** 64)
+        nx = ss_final(n0)
+        pb = HeapBuf(4)
+        pb[1] = 0
+        pb[GEN] = nx[0]
+        pb[GEN ** 2] = nx[1]
+        pb[GEN ** 3] = 0
+        q1 = ss_run(v0, pb, GEN ** 16, GEN ** 32)
+        vq = ss_final(q1)
+        lp = tree_node(0, k0, k1, vp[0], vp[1], leaf_m)
+        lq = tree_node(0, k0, k1, vq[0], vq[1], leaf_m)
+        za = hint_witness("ex_dza")
+        assert za * za == za
+        if za == 1:
+            o[0] = 0
+            o[1] = 0
+            o[4] = lp[0]
+            o[5] = lp[1]
+        else:
+            o[0] = lp[0]
+            o[1] = lp[1]
+            o[4] = 0
+            o[5] = 0
+        o[2] = lq[0]
+        o[3] = lq[1]
+        o[6] = rv[0]
+    return o[0], o[1], o[2], o[3], o[4], o[5], o[6]
+
+
+def ex_dne(r0, r1, d0, d1):
+    # (r0, r1) is not (d0, d1): the prover names the cell that differs.
+    sel = hint_witness("ex_dsl")
+    assert sel * sel == sel
+    x = (r0 + d0) + sel * ((r0 + d0) + (r1 + d1))
+    assert x != 0
+    return 1
+
+
+def ex_dfold(src, kb, s, t, k0, k1, pc, cg, a0, a1, b0, b1, o0, o1):
+    # The entry's fold (fold_core, Core's batch fold against the core's pre-root): with every entry before it folding,
+    # its own path folds its pre leaf to the pre-root, and by its path in the tree after the entries before it (hinted)
+    # its pre leaf folds to the running root and its post leaf to the next (as the trader fold); or it does not fold,
+    # its own path folding its pre leaf, and a relationship's other reading's, to another root, and the core does not
+    # fold. After an entry that does not fold, nothing more is folded.
+    node_m = HeapBuf(4)
+    up = HeapBuf(512)
+    for c in unroll(0, 4):
+        node_m[GEN ** c] = NODE_M[c]
+    if s[GEN ** EX_DO] == 1:
+        nib = nib_table()
+        bt = bit_table()
+        path = as_take(src, pc * GEN ** 4, GEN ** 512)
+        kp, kd = value_nibbles(k0, k1, nib)
+        rb = es_key_bits(kd, bt)
+        r0, r1, x0, x1 = es_fold(rb, path, a0, a1, b0, b1, node_m)
+        ok = hint_witness("ex_dok")
+        assert ok * ok == ok
+        if ok == 1:
+            assert r0 == s[GEN ** EX_DP]
+            assert r1 == s[GEN ** (EX_DP + 1)]
+            hint_witness(up[0:512], "ex_dup")
+            u0, u1, n0, n1 = es_fold(rb, up, a0, a1, b0, b1, node_m)
+            assert u0 == s[GEN ** EX_DR]
+            assert u1 == s[GEN ** (EX_DR + 1)]
+            t[GEN ** EX_DR] = n0
+            t[GEN ** (EX_DR + 1)] = n1
+            t[GEN ** EX_DO] = 1
+        else:
+            done = ex_dne(r0, r1, s[GEN ** EX_DP], s[GEN ** (EX_DP + 1)])
+            if cg == GEN ** 2:
+                q0, q1, y0, y1 = es_fold(rb, path, o0, o1, o0, o1, node_m)
+                done2 = ex_dne(q0, q1, s[GEN ** EX_DP], s[GEN ** (EX_DP + 1)])
+            t[GEN ** EX_DR] = s[GEN ** EX_DR]
+            t[GEN ** (EX_DR + 1)] = s[GEN ** (EX_DR + 1)]
+            t[GEN ** EX_DO] = GEN
+    else:
+        t[GEN ** EX_DR] = s[GEN ** EX_DR]
+        t[GEN ** (EX_DR + 1)] = s[GEN ** (EX_DR + 1)]
+        t[GEN ** EX_DO] = GEN
+    return 1
 
 
 def ex_pee(kb, s, x, cv0, cv1, gm):
@@ -950,13 +1135,15 @@ def ex_pee(kb, s, x, cv0, cv1, gm):
 
 
 def ex_ve(src, kb, s, t):
-    # One entry of a DLV core: its class (0x004e, 0x004f, 0x0050), its key above the previous entry's, its path of
-    # 256 siblings (skipped). After the core's last: c_V; the leg (vault id, parent root, setup ref) an item of the
+    # One entry of a DLV core: its class (0x004e, 0x004f, 0x0050), its key above the previous entry's, its leaves and
+    # its path of 256 siblings folded (ex_dleaf, ex_dfold). After the core's last: its fold an item of the DLV folds: c_V; the leg (vault id, parent root, setup ref) an item of the
     # canonical legs, c_V one of the canonical shadows, the two one of Gamma's. After the last core, P(E)'s end.
     la = HeapBuf(2)
     lb = HeapBuf(2)
     lc = HeapBuf(2)
     cb = HeapBuf(4)
+    db = HeapBuf(10)
+    leaf_m = HeapBuf(4)
     p = s[1]
     run = s[GEN ** EX_RUN]
     vr = s[GEN ** EX_VRUN]
@@ -977,6 +1164,11 @@ def ex_ve(src, kb, s, t):
     assert wc[1] == 1
     assert wc[2] == GEN
     assert wc[3] == 1
+    for c in unroll(0, 4):
+        leaf_m[GEN ** c] = LEAF_M[c]
+    a0, a1, b0, b1, o0, o1, rv = match(log(cg), range(0, 3), lambda c: ex_dleaf(src, kb, s, p, k0, k1, leaf_m, c))
+    done3 = ex_dfold(src, kb, s, t, k0, k1, pc, cg, a0, a1, b0, b1, o0, o1)
+    t[GEN ** EX_DV] = rv
     np = pc * GEN ** 8196
     v2 = vr / GEN
     t[GEN ** EX_KP] = k0
@@ -1000,6 +1192,23 @@ def ex_ve(src, kb, s, t):
         scs = ss_run(s[GEN ** EX_SC], cb, GEN ** 16, GEN ** 32)
         g1 = ex_items(s[GEN ** EX_GM], la, lb, lc)
         gm = ss_run(g1, cb, GEN ** 16, GEN ** 32)
+        # The core's fold, an item of the DLV folds: its vault id, its pre-root, the root after its entries (zero when
+        # they do not fold), the relationship checks' state, the fold's.
+        db[1] = 0
+        db[GEN] = s[GEN ** EX_VPV]
+        db[GEN ** 2] = s[GEN ** (EX_VPV + 1)]
+        db[GEN ** 3] = s[GEN ** EX_DP]
+        db[GEN ** 4] = s[GEN ** (EX_DP + 1)]
+        if t[GEN ** EX_DO] == 1:
+            db[GEN ** 5] = t[GEN ** EX_DR]
+            db[GEN ** 6] = t[GEN ** (EX_DR + 1)]
+        else:
+            db[GEN ** 5] = 0
+            db[GEN ** 6] = 0
+        db[GEN ** 7] = rv
+        db[GEN ** 8] = t[GEN ** EX_DO]
+        db[GEN ** 9] = 0
+        t[GEN ** EX_DS] = ss_run(s[GEN ** EX_DS], db, GEN ** 16, GEN ** 128)
         r2 = run / GEN
         if r2 == 1:
             done = ex_pee(kb, s, np, cv[0], cv[1], gm)
@@ -1022,7 +1231,8 @@ def ex_ve(src, kb, s, t):
         t[GEN ** EX_LC] = s[GEN ** EX_LC]
         t[GEN ** EX_SC] = s[GEN ** EX_SC]
         t[GEN ** EX_GM] = s[GEN ** EX_GM]
-    ex_keep(s, t, EX_VF, EX_VD + 1, EX_GM, EX_SC + 1, EX_KP, EX_VRUN + 1, EX_CV, EX_CV + 2, 0, 0, 0, 0)
+        t[GEN ** EX_DS] = s[GEN ** EX_DS]
+    ex_keep(s, t, EX_VF, EX_VD + 1, EX_GM, EX_SC + 1, EX_KP, EX_VRUN + 1, EX_CV, EX_CV + 2, EX_DR, EX_DS + 1, 0, 0)
     return 1
 
 
@@ -1512,6 +1722,7 @@ def ex_consts():
         kb[GEN ** (XK_CA0 + 144 + i)] = EX_CA3[i]
         kb[GEN ** (XK_SR0 + i)] = EX_SR0[i]
         kb[GEN ** (XK_SS0 + i)] = EX_SS0[i]
+        kb[GEN ** (XK_VL0 + i)] = EX_VL0[i]
     for i in unroll(0, 8):
         kb[GEN ** (XK_Z + i)] = 0
     kb[GEN ** XK_FOLD] = sf_consts()
@@ -1525,7 +1736,7 @@ def ex_digest(kb, s):
     b[GEN] = EX_STATE0
     b[GEN ** 2] = EX_STATE1
     for i in unroll(0, EX_STW):
-        if const(((i + 256 - 6) // 256) * (1 - (i + 255 - 6) // 256) + ((i + 256 - 8) // 256) * (1 - (i + 255 - 8) // 256) + ((i + 256 - 10) // 256) * (1 - (i + 255 - 10) // 256) + ((i + 256 - 12) // 256) * (1 - (i + 255 - 12) // 256) + ((i + 256 - 14) // 256) * (1 - (i + 255 - 14) // 256) + ((i + 256 - 15) // 256) * (1 - (i + 255 - 15) // 256) + ((i + 256 - 16) // 256) * (1 - (i + 255 - 16) // 256) + ((i + 256 - 17) // 256) * (1 - (i + 255 - 17) // 256) + ((i + 256 - 18) // 256) * (1 - (i + 255 - 18) // 256) + ((i + 256 - 19) // 256) * (1 - (i + 255 - 19) // 256) + ((i + 256 - 20) // 256) * (1 - (i + 255 - 20) // 256) + ((i + 256 - 47) // 256) * (1 - (i + 255 - 47) // 256) + ((i + 256 - 49) // 256) * (1 - (i + 255 - 49) // 256) + ((i + 256 - 51) // 256) * (1 - (i + 255 - 51) // 256) + ((i + 256 - 53) // 256) * (1 - (i + 255 - 53) // 256) + ((i + 256 - 54) // 256) * (1 - (i + 255 - 54) // 256) + ((i + 256 - 55) // 256) * (1 - (i + 255 - 55) // 256) + ((i + 256 - 56) // 256) * (1 - (i + 255 - 56) // 256) + ((i + 256 - 98) // 256) * (1 - (i + 255 - 98) // 256) + ((i + 256 - 115) // 256) * (1 - (i + 255 - 115) // 256) == 1):
+        if const(((i + 256 - 6) // 256) * (1 - (i + 255 - 6) // 256) + ((i + 256 - 8) // 256) * (1 - (i + 255 - 8) // 256) + ((i + 256 - 10) // 256) * (1 - (i + 255 - 10) // 256) + ((i + 256 - 12) // 256) * (1 - (i + 255 - 12) // 256) + ((i + 256 - 14) // 256) * (1 - (i + 255 - 14) // 256) + ((i + 256 - 15) // 256) * (1 - (i + 255 - 15) // 256) + ((i + 256 - 16) // 256) * (1 - (i + 255 - 16) // 256) + ((i + 256 - 17) // 256) * (1 - (i + 255 - 17) // 256) + ((i + 256 - 18) // 256) * (1 - (i + 255 - 18) // 256) + ((i + 256 - 19) // 256) * (1 - (i + 255 - 19) // 256) + ((i + 256 - 20) // 256) * (1 - (i + 255 - 20) // 256) + ((i + 256 - 47) // 256) * (1 - (i + 255 - 47) // 256) + ((i + 256 - 49) // 256) * (1 - (i + 255 - 49) // 256) + ((i + 256 - 51) // 256) * (1 - (i + 255 - 51) // 256) + ((i + 256 - 53) // 256) * (1 - (i + 255 - 53) // 256) + ((i + 256 - 54) // 256) * (1 - (i + 255 - 54) // 256) + ((i + 256 - 55) // 256) * (1 - (i + 255 - 55) // 256) + ((i + 256 - 56) // 256) * (1 - (i + 255 - 56) // 256) + ((i + 256 - 98) // 256) * (1 - (i + 255 - 98) // 256) + ((i + 256 - 115) // 256) * (1 - (i + 255 - 115) // 256) + ((i + 256 - EX_DS) // 256) * (1 - (i + 255 - EX_DS) // 256) == 1):
             b[GEN ** (3 + i)] = 0
         else:
             b[GEN ** (3 + i)] = s[GEN ** i]
@@ -1540,8 +1751,10 @@ def ex_digest(kb, s):
             sk = s[GEN ** (EX_LW + k - 10)]
         elif const(k // 19 == 0):
             sk = s[GEN ** (EX_GM + k - 16)]
-        else:
+        elif const(k == 19):
             sk = s[GEN ** EX_CQ]
+        else:
+            sk = s[GEN ** EX_DS]
         bk = b * GEN ** (3 + EX_STW + k * SS_SW)
         for xi in mul_range(1, GEN ** SS_SW):
             bk[xi] = sk[xi]
@@ -1578,7 +1791,7 @@ def ex_segment():
     raw = HeapBuf(EX_STW)
     sw = HeapBuf(EX_NSTR * SS_SW)
     fs = HeapBuf(EX_STW)
-    fb = HeapBuf(41)
+    fb = HeapBuf(43)
     io = StackBuf(2)
     oo = StackBuf(2)
     kb = ex_consts()
@@ -1628,6 +1841,8 @@ def ex_segment():
                 sts[GEN ** i] = kb * GEN ** XK_E0
             elif const(i == EX_CQ):
                 sts[GEN ** i] = kb * GEN ** XK_E0
+            elif const(i == EX_DS):
+                sts[GEN ** i] = kb * GEN ** XK_E0
             elif const(i == EX_FPS):
                 sts[GEN ** i] = 1
             elif const(((i + 256 - 5) // 256) * (1 - (i + 255 - 5) // 256) + ((i + 256 - 7) // 256) * (1 - (i + 255 - 7) // 256) + ((i + 256 - 9) // 256) * (1 - (i + 255 - 9) // 256) + ((i + 256 - 11) // 256) * (1 - (i + 255 - 11) // 256) + ((i + 256 - 13) // 256) * (1 - (i + 255 - 13) // 256) + ((i + 256 - 46) // 256) * (1 - (i + 255 - 46) // 256) + ((i + 256 - 48) // 256) * (1 - (i + 255 - 48) // 256) + ((i + 256 - 50) // 256) * (1 - (i + 255 - 50) // 256) + ((i + 256 - 52) // 256) * (1 - (i + 255 - 52) // 256) + ((i + 256 - 97) // 256) * (1 - (i + 255 - 97) // 256) == 1):
@@ -1658,6 +1873,8 @@ def ex_segment():
                 sts[GEN ** i] = sw * GEN ** ((16 + i - EX_GM) * SS_SW)
             elif const(i == EX_CQ):
                 sts[GEN ** i] = sw * GEN ** (19 * SS_SW)
+            elif const(i == EX_DS):
+                sts[GEN ** i] = sw * GEN ** (20 * SS_SW)
             else:
                 sts[GEN ** i] = raw[GEN ** i]
         d0, d1 = ex_digest(kb, sts)
@@ -1718,8 +1935,11 @@ def ex_segment():
         fb[GEN ** 37] = cqd[0]
         fb[GEN ** 38] = cqd[1]
         fb[GEN ** 39] = f[GEN ** EX_FPS]
-        fb[GEN ** 40] = 0
-        e0, e1 = ss_hash(kb, fb, GEN ** (16 * 39))
+        dsd = ss_final(f[GEN ** EX_DS])
+        fb[GEN ** 40] = dsd[0]
+        fb[GEN ** 41] = dsd[1]
+        fb[GEN ** 42] = 0
+        e0, e1 = ss_hash(kb, fb, GEN ** (16 * 41))
         oo[0] = e0
         oo[1] = e1
     else:

@@ -1875,3 +1875,295 @@ fn sofi_pre_balances_with_cores_verdicts() -> Result<(), String> {
     all.extend_from_slice(&out);
     kept_vector("sofi_pre_balance.bin", &all)
 }
+
+// ── DLV folds (SoFi validation piece 6: `vectors/sofi_dlv_fold.bin`) ──
+
+/// The operation `(precommit, preimage, evidence)` of trader `t` again with `cores` as its DLV cores (and, where named,
+/// its legs' and hops' parent roots), P(E), E, the realize root, P, F and F's signature rebuilt with Core's
+/// constructors; the evidence's vault leaves the ones the verifier derives from each core (`vault_leaves_from_core`
+/// over the vault state it held), none for the vault `unheld` names; and the exercise of it without records.
+#[allow(clippy::type_complexity)]
+fn with_cores(
+    t: &Trader,
+    precommit: &TraderPrecommitBody,
+    preimage: &SettlementPreimage,
+    evidence: &Evidence,
+    closure: &BTreeMap<ValidationRef, Vec<u8>>,
+    cores: Vec<DlvCore>,
+    parents: &BTreeMap<D32, D32>,
+    unheld: Option<D32>,
+) -> Result<(TraderPrecommitBody, TraderFulfillmentBody, SettlementPreimage, Evidence, Vec<u8>), String> {
+    let SettlementBody::Swap { token_in, amount_in, token_out, exact_out, hops, trader_core, closure: index, .. } = preimage.settlement().clone() else {
+        return Err("a swap".into());
+    };
+    let hops: Vec<SwapHop> = hops.into_iter().map(|mut h| {
+        if let Some(r) = parents.get(&h.vault_id) {
+            h.parent_root = *r;
+        }
+        h
+    }).collect();
+    let dlv_cores = cores.iter().map(|c| Ok(derive::dlv_core_digest(&c.encode().map_err(why("V°"))?))).collect::<Result<Vec<_>, String>>()?;
+    let settlement = SettlementBody::Swap { token_in, amount_in, token_out, exact_out, hops, trader_core, dlv_cores, closure: index };
+    let pe = SettlementPreimage::new(settlement, preimage.trader_core().clone(), cores.clone()).map_err(why("P(E)"))?;
+    let e = derive::recompute_e(&pe).map_err(why("E"))?;
+    let realize = realize_root(pe.trader_core(), &e).map_err(why("the realize root"))?;
+    let legs: Vec<PrecommitLeg> = precommit.legs().iter().map(|l| PrecommitLeg { parent_root: *parents.get(&l.vault_id).unwrap_or(&l.parent_root), ..l.clone() }).collect();
+    let p = TraderPrecommitBody::new(
+        *precommit.genesis(),
+        *precommit.device_id(),
+        precommit.position(),
+        precommit.parent_claim_ref().clone(),
+        e,
+        legs,
+        realize,
+        *precommit.void_root(),
+        *precommit.storage_set_id(),
+        precommit.signature_alg(),
+        precommit.claimant_public_key(),
+    )
+    .map_err(why("P"))?;
+    let f = fulfillment_of(t, &p, &pe, 0)?;
+    let sig = sphincs_sign(&t.sk, &derive::fulfillment_signing_digest(&f)).map_err(why("m_F"))?;
+    let mut ev = evidence.clone();
+    for core in &cores {
+        let v = *core.vault_id();
+        let state = match ev.vault_leaves.get(&(v, derive::vault_state_key(&v))) {
+            Some(VaultLeafPre::State(s)) => s.clone(),
+            _ => return Err("the vault's state".into()),
+        };
+        ev.vault_leaves.retain(|(vault, _), _| *vault != v);
+        if unheld != Some(v) {
+            ev.vault_leaves.extend(dsm::sofi::validation::vault_leaves_from_core(core, &state));
+        }
+    }
+    let own = BTreeMap::new();
+    let x = exercise_from_objects(
+        &ExerciseObjects { precommit: &p, preimage: &pe, fulfillment: &f, fulfillment_signature: &sig, own_objects: &own },
+        &ConformanceEvidence {
+            precommit: p.clone(),
+            preimage: pe.clone(),
+            closure: closure.clone(),
+            setups: ev.setups.clone(),
+            prior_attempts: BTreeMap::new(),
+            parent_fulfillment: None,
+        },
+        LegRecords { records: vec![], proof: vec![] },
+    )
+    .map_err(why("the exercise"))?;
+    Ok((p, f, pe, ev, x.encode()))
+}
+
+/// `core` again with its entries changed by `edit` (re-sorted by key) and its relationship base `base` when named.
+fn core_with(core: &DlvCore, base: Option<D32>, edit: &dyn Fn(Vec<CoreEntry>) -> Vec<CoreEntry>) -> Result<DlvCore, String> {
+    let mut entries = edit(core.entries().to_vec());
+    entries.sort_by_key(|e| e.key());
+    DlvCore::new(
+        *core.vault_id(),
+        *core.pre_root(),
+        *core.trader_genesis(),
+        *core.trader_device_id(),
+        base.unwrap_or(*core.relationship_base()),
+        entries,
+    )
+    .map_err(why("V°"))
+}
+
+/// One sibling of `entry`'s path changed (the one next to the root).
+fn path_changed(entry: CoreEntry) -> CoreEntry {
+    let flip = |path: &[D32]| {
+        let mut p = path.to_vec();
+        let last = p.len() - 1;
+        p[last][0] ^= 1;
+        p
+    };
+    match entry {
+        CoreEntry::Mutation { key, pre, post, path } => CoreEntry::Mutation { key, pre, post, path: flip(&path) },
+        CoreEntry::Read { key, value, path } => CoreEntry::Read { key, value, path: flip(&path) },
+        CoreEntry::Relationship { genesis, device_id, vault_id, base, path } => {
+            CoreEntry::Relationship { genesis, device_id, vault_id, base, path: flip(&path) }
+        }
+    }
+}
+
+/// SoFi piece 6: each DLV core's fold (`dlv_fold_entries` then `fold_core`, validation's per-core check), on the swap
+/// and the two-leg route rebuilt with Core's constructors. Per row Core's public `validate` and `leg_steps` (whose
+/// `vault_post_states` runs each core's state checks and then its fold, in core order, stopping at the first refusal:
+/// with the state checks passing, the first core's fold refusal), and for a row whose cores fold the root after each
+/// core's entries: the record's root Core proved (an honest row's exercise carries the records), or the root of
+/// Core's tree after the writes.
+///
+/// The vector: `rows`; per row `{row}_exercise`, `{row}_cores` (u32), `{row}_held` (one byte a core: whether the
+/// verifier holds the vault's leaves), `{row}_post{i}` (each core's root after, when they fold), `{row}_fold`
+/// (`leg_steps`: `Ok` or its refusal, Debug), `{row}_validate` (Debug).
+///
+/// Rows: `d_swap`, `d_route` (honest: Ok); `d_not_fold` (a sibling of the state entry's path changed:
+/// CoreDoesNotFold); `d_not_fold_rel` (a sibling of the relationship entry's path changed, so neither the absent leaf
+/// nor the trader's leaf folds: CoreDoesNotFold); `d_identity` (the relationship entry another device's:
+/// RelationshipIdentityMismatch); `d_base` (the relationship entry's base not the core's: RelationshipBaseMismatch);
+/// `d_unheld` (the vault's leaves not held: Incomplete VaultLeaf); `d_rel_present` (the vault's tree already holds the
+/// trader's relationship leaf at the base, the parent root that tree's: the relationship's pre value the leaf, Ok);
+/// `d_route_second` (the route's second core's state entry path changed: CoreDoesNotFold, the first core folding).
+#[test]
+fn sofi_dlv_folds_with_cores_verdicts() -> Result<(), String> {
+    let t = trader(0xA1)?;
+    let s = swap(&t, &t, 1_000, Extra::None)?;
+    let r = route(&t, 1_000, RouteKind::Honest)?;
+    let u = trader(0xB2)?;
+    let core = s.preimage.dlv_cores()[0].clone();
+    let v = *core.vault_id();
+    let state_key = derive::vault_state_key(&v);
+    let state = match s.evidence.vault_leaves.get(&(v, state_key)) {
+        Some(VaultLeafPre::State(st)) => st.clone(),
+        _ => return Err("the swap's vault state".into()),
+    };
+    let none = BTreeMap::new();
+    let parent = |accepted: &dsm::sofi::lineage::AcceptedVaultGenesis| genesis_tree(accepted).ok().map(|tree| LegParent::Genesis(Box::new(tree)));
+    let fold_of = |p: &TraderPrecommitBody, f: &TraderFulfillmentBody, pe: &SettlementPreimage, ev: &Evidence| match leg_steps(p, f, pe, ev, &|_, _| parent(&s.accepted)) {
+        Ok(_) => "Ok".to_string(),
+        Err(e) => format!("{e:?}"),
+    };
+    let record_roots = |x: &[u8]| -> Result<Vec<D32>, String> {
+        let x = SofiExercise::decode(x).map_err(why("the exercise"))?;
+        Ok(x.records().iter().map(|rec| rec[82..114].try_into().expect("32")).collect())
+    };
+    // The vault's tree at a root that already holds the trader's relationship leaf at the core's base.
+    let rel_key = derive::relationship_key(&G, &t.device, &v);
+    let mut tree = EconomicSmt::new();
+    tree.insert(state_key, derive::vault_state_leaf_value(&state).map_err(why("V_0"))?);
+    let held_leaf = dsm::sofi::wire::VaultRelationshipLeaf { trader_genesis: G, trader_device_id: t.device, leaf: *core.relationship_base() };
+    tree.insert(rel_key, derive::vault_relationship_leaf_value(&held_leaf));
+    let present_root = tree.root();
+    let present = DlvCore::new(v, present_root, G, t.device, *core.relationship_base(), {
+        let mut es: Vec<CoreEntry> = core
+            .entries()
+            .iter()
+            .map(|e| match e.clone() {
+                CoreEntry::Mutation { key, pre, post, .. } => CoreEntry::Mutation { key, pre, post, path: tree.siblings(&key).to_vec() },
+                CoreEntry::Relationship { genesis, device_id, vault_id, base, .. } => {
+                    CoreEntry::Relationship { genesis, device_id, vault_id, base, path: tree.siblings(&rel_key).to_vec() }
+                }
+                other => other,
+            })
+            .collect();
+        es.sort_by_key(|e| e.key());
+        es
+    })
+    .map_err(why("V°"))?;
+
+    let mut out = Vec::new();
+    let mut names = Vec::new();
+    let mut row = |name: &str, x: Vec<u8>, cores: usize, held: Vec<u8>, posts: Vec<D32>, fold: String, validate: String, want: &str| -> Result<(), String> {
+        eprintln!("DF {name:16} fold={fold} validate={validate}");
+        if !fold.contains(want) || !(validate.contains(want) || (want == "Ok" && validate == "Ok(())")) {
+            return Err(format!("{name}: Core's verdicts {fold}, {validate}; the row names {want}"));
+        }
+        put(&mut out, &format!("{name}_exercise"), &x);
+        put(&mut out, &format!("{name}_cores"), &(cores as u32).to_be_bytes());
+        put(&mut out, &format!("{name}_held"), &held);
+        for (i, p) in posts.iter().enumerate() {
+            put(&mut out, &format!("{name}_post{i}"), p);
+        }
+        put(&mut out, &format!("{name}_fold"), fold.as_bytes());
+        put(&mut out, &format!("{name}_validate"), validate.as_bytes());
+        names.push(name.to_string());
+        Ok(())
+    };
+    let validate = |p: &TraderPrecommitBody, pe: &SettlementPreimage, ev: &Evidence| format!("{:?}", dsm::sofi::validation::validate(p, pe, ev));
+
+    // The honest swap and route, their exercises with Core's records.
+    let x = s.exercise(s.records(&s.fulfillment)?)?.encode();
+    let posts = record_roots(&x)?;
+    row("d_swap", x, 1, vec![1], posts, fold_of(&s.precommit, &s.fulfillment, &s.preimage, &s.evidence), validate(&s.precommit, &s.preimage, &s.evidence), "Ok")?;
+    let x = r.exercise()?.encode();
+    let posts = record_roots(&x)?;
+    let rv = |p: &TraderPrecommitBody, f: &TraderFulfillmentBody, pe: &SettlementPreimage, ev: &Evidence| match leg_steps(p, f, pe, ev, &|vault_id, _| {
+        r.vaults.iter().find(|w| w.vault_id == *vault_id).and_then(|w| parent(&w.accepted))
+    }) {
+        Ok(_) => "Ok".to_string(),
+        Err(e) => format!("{e:?}"),
+    };
+    row("d_route", x, 2, vec![1, 1], posts, rv(&r.precommit, &r.fulfillment, &r.preimage, &r.evidence), validate(&r.precommit, &r.preimage, &r.evidence), "Ok")?;
+
+    // The swap's core changed.
+    let changed: Vec<(&str, DlvCore, BTreeMap<D32, D32>, Option<D32>, &str)> = vec![
+        (
+            "d_not_fold",
+            core_with(&core, None, &|es| es.into_iter().map(|e| if matches!(e, CoreEntry::Mutation { .. }) { path_changed(e) } else { e }).collect())?,
+            none.clone(),
+            None,
+            "CoreDoesNotFold",
+        ),
+        (
+            "d_not_fold_rel",
+            core_with(&core, None, &|es| es.into_iter().map(|e| if matches!(e, CoreEntry::Relationship { .. }) { path_changed(e) } else { e }).collect())?,
+            none.clone(),
+            None,
+            "CoreDoesNotFold",
+        ),
+        (
+            "d_identity",
+            core_with(&core, None, &|es| {
+                es.into_iter()
+                    .map(|e| match e {
+                        CoreEntry::Relationship { genesis, vault_id, base, path, .. } => CoreEntry::Relationship { genesis, device_id: u.device, vault_id, base, path },
+                        e => e,
+                    })
+                    .collect()
+            })?,
+            none.clone(),
+            None,
+            "RelationshipIdentityMismatch",
+        ),
+        (
+            "d_base",
+            core_with(&core, None, &|es| {
+                es.into_iter()
+                    .map(|e| match e {
+                        CoreEntry::Relationship { genesis, device_id, vault_id, path, .. } => CoreEntry::Relationship { genesis, device_id, vault_id, base: [0x5B; 32], path },
+                        e => e,
+                    })
+                    .collect()
+            })?,
+            none.clone(),
+            None,
+            "RelationshipBaseMismatch",
+        ),
+        ("d_unheld", core.clone(), none.clone(), Some(v), "Incomplete(VaultLeaf"),
+        ("d_rel_present", present.clone(), BTreeMap::from([(v, present_root)]), None, "Ok"),
+    ];
+    for (name, c, parents, unheld, want) in changed {
+        let (p, f, pe, ev, x) = with_cores(&t, &s.precommit, &s.preimage, &s.evidence, &s.closure, vec![c.clone()], &parents, unheld)?;
+        let posts = if want == "Ok" {
+            // Core's tree after the writes: each entry's post value at its key.
+            let mut after = tree.clone();
+            for e in c.entries() {
+                match e {
+                    CoreEntry::Mutation { key, post, .. } => {
+                        after.insert(*key, *post);
+                    }
+                    CoreEntry::Relationship { base, .. } => {
+                        let next = dsm::sofi::wire::VaultRelationshipLeaf { trader_genesis: G, trader_device_id: t.device, leaf: derive::relationship_leaf_next(base, p.external_commitment()) };
+                        after.insert(rel_key, derive::vault_relationship_leaf_value(&next));
+                    }
+                    CoreEntry::Read { .. } => {}
+                }
+            }
+            vec![after.root()]
+        } else {
+            vec![]
+        };
+        let held = vec![u8::from(unheld.is_none())];
+        row(name, x, 1, held, posts, fold_of(&p, &f, &pe, &ev), validate(&p, &pe, &ev), want)?;
+    }
+
+    // The route's second core changed.
+    let rc: Vec<DlvCore> = r.preimage.dlv_cores().to_vec();
+    let second = core_with(&rc[1], None, &|es| es.into_iter().map(|e| if matches!(e, CoreEntry::Mutation { .. }) { path_changed(e) } else { e }).collect())?;
+    let (p, f, pe, ev, x) = with_cores(&t, &r.precommit, &r.preimage, &r.evidence, &r.closure, vec![rc[0].clone(), second], &none, None)?;
+    row("d_route_second", x, 2, vec![1, 1], vec![], rv(&p, &f, &pe, &ev), validate(&p, &pe, &ev), "CoreDoesNotFold")?;
+
+    let mut all = Vec::new();
+    put(&mut all, "rows", names.join(",").as_bytes());
+    all.extend_from_slice(&out);
+    kept_vector("sofi_dlv_fold.bin", &all)
+}
