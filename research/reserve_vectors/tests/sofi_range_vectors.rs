@@ -1836,6 +1836,25 @@ fn core_gives_its_verdicts_on_sofi_steps() -> Result<(), String> {
 /// now begins each policy's parse afresh, and `sofi_shared_signer.bin` has a creation carrying both).
 #[test]
 fn sofi_route_owner_with_cores_verdicts() -> Result<(), String> {
+    let (book, _o, tokens) = route_owner_book()?;
+    for line in &book.summary {
+        println!("{line}");
+    }
+    let mut out = Vec::new();
+    put(&mut out, "network", NETWORK)?;
+    put(&mut out, "storage_set_id", &canonical_set_id()?)?;
+    put(&mut out, "rows", book.names.join(",").as_bytes())?;
+    for (k, t) in tokens.iter().enumerate() {
+        put(&mut out, &format!("token_policy{k}"), &t.policy)?;
+    }
+    out.extend(book.out);
+    println!("sofi_route_owner.bin: {} bytes, {} rows", out.len(), book.names.len());
+    kept_vector("sofi_route_owner.bin", &out)
+}
+
+/// Register O's rows `o1`..`o5` of `sofi_route_owner.bin`, built with Core's producer: the book, O after `o5`, and its
+/// two tokens in creation order.
+fn route_owner_book() -> Result<(Book, Trader, Vec<Token>), String> {
     const SUPPLY: u64 = 1_000_000;
     let mut book = Book::default();
     let mut o = Trader::new(ident(0xA3)?);
@@ -1879,6 +1898,77 @@ fn sofi_route_owner_with_cores_verdicts() -> Result<(), String> {
             &[("vault_id", &g.vault_id), ("genesis_root", &g.root), ("head", &unsigned.to_bytes()), ("genesis_preimage", &preimage)],
         )?;
     }
+    Ok((book, o, tokens))
+}
+
+/// The release recipient of the computed escrow vault `o6`: the routes producer's trader (`sofi_resolution_vectors.rs`
+/// `trader(0xA1)` at its fixed genesis `[0x11; 32]`), its DevID derived as that producer derives it.
+fn release_recipient() -> Result<([u8; 32], [u8; 32]), String> {
+    use dsm::core::identity::genesis_v2::derive_devid;
+    use dsm::crypto::sphincs::{generate_keypair_from_seed, SphincsVariant};
+    let kp = generate_keypair_from_seed(SphincsVariant::SPX256f, &[0xA1; 32]).map_err(why("a key pair"))?;
+    Ok(([0x11; 32], derive_devid(&kp.public_key, &[0xA1 ^ 0x5a; 32])))
+}
+
+/// Register O's computed escrow vault (`vectors/sofi_route_owner_computed.bin`, `sofi_range.bin`'s layout): O's rows
+/// `o1`..`o5` exactly as `sofi_route_owner.bin` holds them (checked byte for byte), then `o6`, O's computed escrow vault
+/// (`EscrowVaultCreate`, terms class 00 67 00 02) holding 1,000 ERA, at O's position 6: Y and the table the base game's Start carries
+/// (`sofi_duel_start.bin` `s_base`), so its start and match cells are the duel vectors' (K_match depends on Y and the
+/// table alone); wildstate-duel's three labels, each branch paying the routes producer's trader
+/// ([`release_recipient`]). Then `o7`, the same at the Y whose match cell `sofi_duel.bin`'s `x_cell` row names
+/// (d(0x59, 999), `sofi_duel_route.bin`'s vault `x`): no duel occupant holds its cells. Core accepts both. Each row
+/// also has `head`, `genesis_preimage` and `terms` (the terms' bytes); the release routes producer
+/// (`sofi_resolution_vectors.rs`, `sofi_release_routes_with_cores_verdicts`) releases them.
+#[test]
+fn sofi_route_owner_computed_with_cores_verdicts() -> Result<(), String> {
+    use dsm::sofi::wire::{ComputedBranch, ComputedEscrowTerms, ComputedTable};
+    let (mut book, mut o, tokens) = route_owner_book()?;
+    let kept = std::fs::read(format!("{}/vectors/sofi_route_owner.bin", env!("CARGO_MANIFEST_DIR"))).map_err(why("sofi_route_owner.bin"))?;
+    if !kept.ends_with(&book.out) {
+        return Err("o1..o5 are not sofi_route_owner.bin's rows".into());
+    }
+    let start = fields_of(include_bytes!("../vectors/sofi_duel_start.bin"))?;
+    let s_base = start.get("s_base_bytes").ok_or("sofi_duel_start.bin has no s_base")?;
+    // The base game's Start: class 00 6B 00 02, Y, the 268-byte table, the kind.
+    let d32 = |b: &[u8]| -> Result<[u8; 32], String> { b.try_into().map_err(why("32 bytes")) };
+    let y = d32(&s_base[4..36])?;
+    let table = &s_base[36..304];
+    let table = ComputedTable::new(
+        d32(&table[0..32])?,
+        d32(&table[32..64])?,
+        EscrowSigner::new(u16::from_be_bytes([table[64], table[65]]), &table[70..134]).map_err(why("signer a"))?,
+        EscrowSigner::new(u16::from_be_bytes([table[134], table[135]]), &table[140..204]).map_err(why("signer b"))?,
+        d32(&table[204..236])?,
+        d32(&table[236..268])?,
+    )
+    .map_err(why("the base game's table"))?;
+    let (rg, rd) = release_recipient()?;
+    // o6 at the base game's Y; o7 at the Y whose match cell `sofi_duel.bin`'s x_cell names (d(0x59, 999)).
+    let mut y_x = [0x59u8; 32];
+    y_x[28..].copy_from_slice(&999u32.to_be_bytes());
+    for (row, y) in [("o6", y), ("o7", y_x)] {
+        let branches = [&b"a-wins"[..], b"b-wins", b"void"].into_iter().map(|l| ComputedBranch::new(l, rg, rd)).collect();
+        let terms = ComputedEscrowTerms::new(era(), y, table.clone(), branches).map_err(why("computed terms"))?.encode();
+        let addr = terms_address_of(&terms);
+        let g = Genesis::of(&o.id, o.position + 1, [addr; 3], (1_000, 0))?;
+        let unsigned = escrow_create(&g.preimage, &g.creation(), &terms, Vec::new())?;
+        let op = o.id.signs(&unsigned)?;
+        let step = o.admit_op(&mut book.world, &op, CreditSourceFacts::None, &Substrate::plain())?;
+        let preimage = g.preimage.encode().map_err(why("the genesis preimage"))?;
+        book.accepted(
+            row,
+            "escrow",
+            &o.id,
+            &step,
+            &[
+                ("vault_id", &g.vault_id),
+                ("genesis_root", &g.root),
+                ("head", &unsigned.to_bytes()),
+                ("genesis_preimage", &preimage),
+                ("terms", &terms),
+            ],
+        )?;
+    }
     for line in &book.summary {
         println!("{line}");
     }
@@ -1890,8 +1980,8 @@ fn sofi_route_owner_with_cores_verdicts() -> Result<(), String> {
         put(&mut out, &format!("token_policy{k}"), &t.policy)?;
     }
     out.extend(book.out);
-    println!("sofi_route_owner.bin: {} bytes, {} rows", out.len(), book.names.len());
-    kept_vector("sofi_route_owner.bin", &out)
+    println!("sofi_route_owner_computed.bin: {} bytes, {} rows", out.len(), book.names.len());
+    kept_vector("sofi_route_owner_computed.bin", &out)
 }
 
 /// One owner's two tokens funding one market vault (`vectors/sofi_shared_signer.bin`, `sofi_range.bin`'s layout):

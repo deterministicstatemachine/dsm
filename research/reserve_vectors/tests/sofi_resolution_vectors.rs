@@ -87,6 +87,7 @@ use dsm::route_chain::{
     leader_copy, leader_copy_record, CellEvidence, ChainSlot, CommittedAt, HeldLog, RouteEntry, RoutedCell, SeatEvidence,
     ROUTE_LEN,
 };
+use dsm::sofi::escrow::EscrowCellRead;
 use dsm::sofi::exercise::{attempt_resolution, AttemptCell};
 use dsm::sofi::facts::{establish, Established, ExerciseReads, LegReads, ResolvedParent, TraderAtParent};
 use dsm::sofi::lineage::advance_peer_resolved;
@@ -1613,8 +1614,8 @@ impl Route {
     }
 
     /// Core's verdict at q over the exercise `x` held at every leg's key, as `Swap::verdict` (each leg's chain from its
-    /// vault's accepted genesis).
-    fn verdict(&self, x: &[u8], claim: &[u8]) -> Result<(String, Option<D32>), String> {
+    /// vault's accepted genesis); a Release reads `release_cells`, what its vault's kind binds it to.
+    fn verdict(&self, x: &[u8], claim: &[u8], release_cells: Option<&EscrowCellRead>) -> Result<(String, Option<D32>), String> {
         let members = members()?;
         let set = set_id()?;
         let cells = PositionCells::new(&G, self.precommit.device_id(), self.fulfillment.position(), self.precommit.void_root(), &members, &set)
@@ -1657,7 +1658,7 @@ impl Route {
             evidence: &self.evidence,
             parent: Some(parent),
             legs: &legs,
-            verdict: None,
+            verdict: release_cells,
         }) {
             Ok(f) => f,
             Err(n) => return Ok((format!("refused: not established: {n:?}"), None)),
@@ -1706,14 +1707,22 @@ impl Route {
 /// One route row as the routes vector writes it: Core's recognition, conformance, validation and verdict (as `want`
 /// names), the exercise, the claim, T°, E, each leg's vault and setup, the objects validation reads; `extra` fields
 /// after.
-fn route_row(out: &mut Vec<u8>, name: &str, r: &Route, kind: RouteKind, want: &str, extra: &[(String, Vec<u8>)]) -> Result<(), String> {
+fn route_row(
+    out: &mut Vec<u8>,
+    name: &str,
+    r: &Route,
+    kind: RouteKind,
+    want: &str,
+    extra: &[(String, Vec<u8>)],
+    release_cells: Option<&EscrowCellRead>,
+) -> Result<(), String> {
     use dsm::sofi::conformance::fulfillment_conformance;
     let bytes = r.exercise()?.encode();
     let recognized = recognize_exercise(&bytes).is_some();
     let claim = r.claim()?;
     let conformance = format!("{:?}", fulfillment_conformance(&r.fulfillment, &r.signature, &r.conformance_evidence()));
     let validation = format!("{:?}", dsm::sofi::validation::validate(&r.precommit, &r.preimage, &r.evidence));
-    let (verdict, root_after) = r.verdict(&bytes, &claim)?;
+    let (verdict, root_after) = r.verdict(&bytes, &claim, release_cells)?;
     eprintln!("SM {name}: recognized={recognized} conformance={conformance} validation={validation} verdict={verdict}");
     if !recognized || !verdict.starts_with(want) {
         return Err(format!("{name}: Core's verdict {verdict} (recognized {recognized}), the row names {want}"));
@@ -1722,6 +1731,9 @@ fn route_row(out: &mut Vec<u8>, name: &str, r: &Route, kind: RouteKind, want: &s
         ("realized", _) if root_after == Some(*r.precommit.realize_root()) && validation == "Ok(())" && conformance == "Ok(Valid)" => {}
         ("invalid", RouteKind::SharedSetup)
             if validation == "Err(Invalid(SetupNotThisVault))" && conformance.starts_with("Ok(Invalid(") => {}
+        // A release whose computed cells hold nothing on its outcome: valid, conformant, never final (Unsettled).
+        ("invalid: FactsIncomplete(StorageNotFinal)", RouteKind::Honest)
+            if release_cells.is_some() && validation == "Ok(())" && conformance == "Ok(Valid)" => {}
         _ => return Err(format!("{name}: Core's verdicts are not the row's: {conformance}, {validation}, {verdict}")),
     }
     let mut fields = vec![
@@ -1766,7 +1778,7 @@ fn sofi_routes_with_cores_verdicts() -> Result<(), String> {
         ("m_shared_setup", RouteKind::SharedSetup, "invalid"),
     ] {
         let r = route(&t, 1_000, kind)?;
-        route_row(&mut out, name, &r, kind, want, &[])?;
+        route_row(&mut out, name, &r, kind, want, &[], None)?;
         names.push(name);
     }
     let mut all = Vec::new();
@@ -1825,7 +1837,7 @@ fn sofi_routes_keyed_owner_with_cores_verdicts() -> Result<(), String> {
             extra.push((format!("creation_row{i}"), row.as_bytes().to_vec()));
             extra.push((format!("creation_head{i}"), get(&format!("{row}_head"))?));
         }
-        route_row(&mut out, name, &r, kind, "realized", &extra)?;
+        route_row(&mut out, name, &r, kind, "realized", &extra, None)?;
         names.push(name);
     }
     let mut all = Vec::new();
@@ -2420,4 +2432,343 @@ fn sofi_duel_route_with_cores_verdicts() -> Result<(), String> {
     put(&mut all, "pinned_set", &pinned);
     all.extend_from_slice(&out);
     kept_vector("sofi_duel_route.bin", &all)
+}
+
+// ── Item 2: Release routes over a keyed owner's computed escrow vault (`vectors/sofi_release_keyed.bin`) ──
+
+/// The computed escrow vault register O created at `o6` of `vectors/sofi_route_owner_computed.bin`.
+struct ReleaseVault {
+    genesis: D32,
+    device: D32,
+    create: u64,
+    stake: u64,
+    terms: Vec<u8>,
+}
+
+/// A Release of the whole stake of O's computed escrow vault along `outcome`, by the trader (the recipient of every
+/// branch), built the way a trader builds one (Core's `escrow_fixture_of`, here at the vault's accepted genesis): the
+/// vault retires, the trader takes the stake in the vault's one token and is debited nothing. One leg, its setup at
+/// `SETUP_POS - 1` fetched under its reference. Also O's unsigned creation head.
+fn release_route(t: &Trader, owner: &ReleaseVault, outcome: &[u8]) -> Result<(Route, Vec<u8>), String> {
+    use dsm::sofi::computed::match_cell_of;
+    use dsm::sofi::escrow::terms_address_of;
+    use dsm::sofi::validation::retire_vault_post;
+    let addr = terms_address_of(&owner.terms);
+    let state = VaultStateLeaf {
+        owner_genesis: owner.genesis,
+        owner_device_id: owner.device,
+        create_position: owner.create,
+        market_policy: addr,
+        fee_policy: addr,
+        release_policy: addr,
+        storage_set_id: set_id()?,
+        generation: 0,
+        reserve_a: owner.stake,
+        reserve_b: 0,
+        status: VAULT_STATUS_ACTIVE,
+    };
+    let gp = VaultGenesisPreimage { owner_genesis: owner.genesis, owner_device_id: owner.device, create_position: owner.create, state: state.clone() };
+    let vault_id = gp.vault_id();
+    let genesis_root = dsm::sofi::lineage::genesis_root(&vault_id, &state).map_err(why("R_0"))?;
+    let genesis_preimage = gp.encode().map_err(why("a genesis preimage"))?;
+    let creation = dsm::sofi::wire::VaultCreation { vault_id, genesis_root, amount_a: owner.stake, amount_b: 0 };
+    let owner_op = Operation::EscrowVaultCreate {
+        genesis_preimage: genesis_preimage.clone(),
+        creation: creation.encode(),
+        terms: owner.terms.clone(),
+        funding_policies: Vec::new(),
+        signature: Vec::new(),
+    };
+    let head = owner_op.to_bytes();
+    let accepted = kept_genesis_accepted(
+        NETWORK,
+        &genesis_preimage,
+        &KeptOwnerCreation { genesis: owner.genesis, device_id: owner.device, position: owner.create, operation: owner_op },
+        &BTreeMap::new(),
+    )
+    .map_err(why("a genesis Core accepts"))?;
+    genesis_tree(&accepted).map_err(why("a genesis tree"))?;
+    let terms = accepted.computed().cloned().ok_or("O's vault is not a computed escrow vault")?;
+    let token = *terms.token();
+
+    // The setup at SETUP_POS - 1, naming the claim the lineage accepted there.
+    let pos = SETUP_POS - 1;
+    let claim = root_claim(t, pos, [0x9A; 32])?;
+    let body = SofiSetupBody::new(G, t.device, pos, vault_id, derive::claim_ref(&claim), [0xB0; 32], SIG_ALG, &t.pk).map_err(why("a setup"))?;
+    let sig = sphincs_sign(&t.sk, &derive::setup_signing_digest(&body)).map_err(why("m_setup"))?;
+    let env = Publication::Setup { body: &body, signature: &sig }.object_bytes().map_err(why("a setup envelope"))?;
+    let setup_ref = derive::setup_ref(&body);
+    let setup = RouteSetup { env, pos, claim };
+
+    // The vault's core: the state retires, the relationship is inserted.
+    let base = derive::relationship_leaf_genesis(&derive::setup_id(&G, &t.device, pos, &vault_id));
+    let state_key = derive::vault_state_key(&vault_id);
+    let rel_key = derive::relationship_key(&G, &t.device, &vault_id);
+    let mut tree = EconomicSmt::new();
+    tree.insert(state_key, derive::vault_state_leaf_value(&state).map_err(why("V_0"))?);
+    if tree.root() != genesis_root {
+        return Err("the vault's one-leaf tree is not R_0".into());
+    }
+    let retired = retire_vault_post(&state).map_err(why("the retired state"))?;
+    let mut entries = vec![
+        CoreEntry::Mutation {
+            key: state_key,
+            pre: derive::vault_state_leaf_value(&state).map_err(why("V_0"))?,
+            post: derive::vault_state_leaf_value(&retired).map_err(why("V_1"))?,
+            path: tree.siblings(&state_key).to_vec(),
+        },
+        CoreEntry::Relationship { genesis: G, device_id: t.device, vault_id, base, path: tree.siblings(&rel_key).to_vec() },
+    ];
+    entries.sort_by_key(|e| e.key());
+    let dlv_core = DlvCore::new(vault_id, genesis_root, G, t.device, base, entries).map_err(why("a DLV core"))?;
+
+    // The trader's side: the stake credited (no balance before), a relationship with the vault.
+    let out_key = balance_key(&G, &t.device, &token);
+    let mut trader_tree = EconomicSmt::new();
+    trader_tree.insert(rel_key, derive::trader_relationship_leaf_value(&TraderRelationshipLeaf { vault_id, leaf: base }));
+    let mut trader_entries = vec![
+        CoreEntry::Mutation { key: out_key, pre: ABSENT_LEAF, post: balance_value(token, owner.stake)?, path: trader_tree.siblings(&out_key).to_vec() },
+        CoreEntry::Relationship { genesis: G, device_id: t.device, vault_id, base, path: trader_tree.siblings(&rel_key).to_vec() },
+    ];
+    trader_entries.sort_by_key(|e| e.key());
+    let trader_core = TraderCore::new(G, t.device, P_POS + 1, trader_tree.root(), trader_entries).map_err(why("T°"))?;
+    let parent_body = EconomicRootClaimBody::new(G, t.device, P_POS, trader_tree.root(), [0x78; 32], set_id()?, SIG_ALG, &t.pk, t.att)
+        .map_err(why("the parent claim's body"))?;
+    let parent_claim = sign_economic_root_claim(&parent_body, &t.sk).map_err(why("the parent claim"))?;
+    let parent_ref = ValidationRef::SingleRootClaim { claim_ref: derive::claim_ref(&parent_claim) };
+    let closure = BTreeMap::from([(parent_ref.clone(), parent_claim.clone())]);
+    let closure_index = PreEClosureIndex::new(vec![parent_ref]).map_err(why("the closure"))?;
+
+    let settlement = SettlementBody::Release {
+        vault_id,
+        parent_root: genesis_root,
+        setup_ref,
+        verdict_cell: match_cell_of(&terms),
+        outcome: outcome.to_vec(),
+        amount: owner.stake,
+        trader_core: derive::trader_core_digest(&trader_core.encode().map_err(why("T°"))?),
+        dlv_core: derive::dlv_core_digest(&dlv_core.encode().map_err(why("a DLV core"))?),
+        closure: closure_index,
+    };
+    let preimage = SettlementPreimage::new(settlement, trader_core.clone(), vec![dlv_core]).map_err(why("P(E)"))?;
+    let e = derive::recompute_e(&preimage).map_err(why("E"))?;
+    let realize = realize_root(&trader_core, &e).map_err(why("the realize root"))?;
+    let precommit = TraderPrecommitBody::new(
+        G,
+        t.device,
+        P_POS,
+        ParentClaimRef::SingleRoot { claim_ref: derive::claim_ref(&parent_claim) },
+        e,
+        vec![PrecommitLeg { vault_id, parent_root: genesis_root, setup_ref }],
+        realize,
+        trader_tree.root(),
+        set_id()?,
+        SIG_ALG,
+        &t.pk,
+    )
+    .map_err(why("P"))?;
+    let fulfillment = fulfillment_of(t, &precommit, &preimage, 0)?;
+    let signature = sphincs_sign(&t.sk, &derive::fulfillment_signing_digest(&fulfillment)).map_err(why("m_F"))?;
+
+    // What validation reads: the terms (all three slots name them), the vault's state, no pre-balance (the credited
+    // leaf is absent before), the setup.
+    let objects_map = BTreeMap::from([(addr, owner.terms.clone())]);
+    let vault_leaves = BTreeMap::from([
+        ((vault_id, state_key), VaultLeafPre::State(state.clone())),
+        ((vault_id, rel_key), VaultLeafPre::Absent),
+    ]);
+    let accepted_setup = AcceptedClaim::rehydrate_from_admitted_store(
+        G,
+        t.device,
+        AdmittedEconomicPosition::SingleRoot { economic_position: pos, economic_root: [0x9A; 32], claim_ref: derive::claim_ref(&setup.claim) },
+    )
+    .map_err(why("a setup's accepted claim"))?;
+    let evidence = Evidence {
+        objects: objects_map,
+        vault_leaves,
+        setups: BTreeMap::from([(setup_ref, setup.env.clone())]),
+        token_policies: BTreeMap::new(),
+        setup_lineages: BTreeMap::from([(pos, SetupLineage::Accepted(accepted_setup))]),
+    };
+    let vault = RouteVault {
+        vault_id,
+        genesis_root,
+        accepted,
+        genesis_preimage,
+        policies: [owner.terms.clone(), owner.terms.clone(), owner.terms.clone()],
+    };
+    Ok((
+        Route {
+            precommit,
+            fulfillment,
+            signature,
+            preimage,
+            trader_core,
+            e,
+            evidence,
+            closure,
+            parent_claim,
+            vaults: vec![vault],
+            setups: vec![setup],
+            objects: vec![owner.terms.clone()],
+        },
+        head,
+    ))
+}
+
+/// The evidence of `value` written at `cell` and copied along its whole route, every seat committed, read by a reader
+/// keeping only what `keep` keeps: a value the cell's recognizer does not take is in every seat's log, and the reading
+/// counts nothing of it.
+fn written_read(cell: &RoutedCell, keep: &dyn Fn(&RouteEntry) -> bool, value: &[u8]) -> Result<CellEvidence, String> {
+    let all = |_: &RouteEntry| true;
+    let route = cell.route();
+    let leader = leader_copy(cell, value);
+    let leader_log = vec![leader.encode()];
+    let record = leader_copy_record(cell, value, &HeldLog::of(cell, &leader_log, &all)).ok_or("no leader record")?;
+    let mut logs = vec![leader_log];
+    for position in 1..ROUTE_LEN {
+        let copy = leader.after_leader(position, ChainSlot::Link(record.clone()), route).ok_or("no route position")?;
+        logs.push(vec![copy.encode()]);
+    }
+    let mut committed = Vec::new();
+    for (log, seat) in logs.iter().zip(route.seats()) {
+        committed.push(closed(seat, cell.namespace(), cell.key(), log)?);
+    }
+    let lead = committed[0].clone();
+    Ok(CellEvidence {
+        seats: logs
+            .iter()
+            .zip(committed)
+            .enumerate()
+            .map(|(position, (log, c))| SeatEvidence {
+                values: Some(HeldLog::of(cell, log, keep)),
+                committed: Some(c),
+                leader_seen: (position > 0).then(|| lead.clone()),
+            })
+            .collect(),
+    })
+}
+
+/// Item 2 (the computed escrow consumer end to end): Release routes over register O's computed escrow vaults
+/// (`vectors/sofi_release_keyed.bin`, the routes vector's layout, one leg). O created them at `o6` (Y and the table
+/// the base game's Start carries, so its start and match cells are the duel vectors') and `o7` (the Y of the cell
+/// `sofi_duel.bin`'s `x_cell` names) of `vectors/sofi_route_owner_computed.bin`, every branch paying the trader. Each
+/// row releases the whole stake along one label, its setup fetched, and Core resolves it reading the vault's start and
+/// match cells (`EscrowCellRead::Computed`, each occupant written final along its whole route and read as
+/// `read_computed_cells` reads it, keeping what the cell's recognizer takes):
+/// - `r_a_wins` (o6): `s_base` (Start) at K_start, `e_equiv_b` at K_match (Core: `a-wins`); realized;
+/// - `r_b_wins` (o6): `s_base`, `e_equiv_a` (`b-wins`); realized;
+/// - `r_void` (o6): `w_a` (Withdraw) at K_start, the match cell unread; realized;
+/// - `r_b_wins_x` (o6): `s_base`, `x_cell` at K_match: x_cell's bytes are a `b-wins` result of the base game's match,
+///   which is o6's (Core's `match_occupant` takes it there); realized;
+/// - `r_x_cell` (o7): `s_base` at o7's K_start, `x_cell` at its K_match (Core: NotThisCell at both, so the start cell
+///   holds nothing and the match cell is not read);
+/// - `r_r_cell` (o6, label b-wins): `r_cell` (another match's Start) at K_start (NotThisCell);
+/// - `r_w_cell` (o6, label void): `w_cell` (another match's Withdraw) at K_start (NotThisCell).
+/// The last three are valid and conformant, and Core's resolution is `invalid: FactsIncomplete(StorageNotFinal)` (the
+/// release's standing Unsettled): no position is installed, so there is no carry.
+/// Each row also has `creation_row0`, `creation_head0` (O's unsigned head), `label`, `start_row` and (when the match
+/// cell is read or placed) `match_row`. Then Core's verdict on each duel occupant at each vault's start cell
+/// (`start_occupant`) or match cell (`match_occupant` under the production registry), `{vault}_occupant_{row}_verdict`
+/// for s_base, w_a, r_cell, w_cell, e_equiv_a, e_equiv_b, x_cell, and `{vault}_match` (K_match).
+#[test]
+fn sofi_release_routes_with_cores_verdicts() -> Result<(), String> {
+    use dsm::sofi::computed::{
+        match_cell_of, match_occupant, match_resolution, start_occupant, start_resolution, ComputedCellRead, ComputedCells,
+    };
+    let kept = std::fs::read(format!("{}/vectors/sofi_route_owner_computed.bin", env!("CARGO_MANIFEST_DIR"))).map_err(why("the owner's vector"))?;
+    let o = fields_of(&kept)?;
+    let get = |k: &str| o.get(k).cloned().ok_or_else(|| format!("the owner's vector has no {k}"));
+    let d32 = |k: &str| -> Result<D32, String> { get(k)?.try_into().map_err(|_| format!("{k} is not 32 bytes")) };
+    let owner = |row: &str| -> Result<ReleaseVault, String> {
+        let preimage = VaultGenesisPreimage::decode(&get(&format!("{row}_genesis_preimage"))?).map_err(why("a genesis preimage"))?;
+        Ok(ReleaseVault {
+            genesis: d32(&format!("{row}_genesis"))?,
+            device: d32(&format!("{row}_device"))?,
+            create: u64::from_be_bytes(get(&format!("{row}_position_prev"))?.try_into().map_err(|_| "a position")?) + 1,
+            stake: preimage.state.reserve_a,
+            terms: get(&format!("{row}_terms"))?,
+        })
+    };
+    let duel = kept_fields(include_bytes!("../vectors/sofi_duel.bin"))?;
+    let start = kept_fields(include_bytes!("../vectors/sofi_duel_start.bin"))?;
+    let occupant = |row: &str| -> Result<Vec<u8>, String> {
+        duel.get(&format!("{row}_bytes")).or_else(|| start.get(&format!("{row}_bytes"))).cloned().ok_or(format!("no duel row {row}"))
+    };
+    let registry = dsm_sdk::sdk::outcome_programs::registry();
+    let (members, set) = (members()?, set_id()?);
+    let t = trader(0xA1)?;
+    let mut out = Vec::new();
+    let mut names = Vec::new();
+    let mut tail = Vec::new();
+    for (name, vault_row, label, st, mt, realized) in [
+        ("r_a_wins", "o6", &b"a-wins"[..], "s_base", Some("e_equiv_b"), true),
+        ("r_b_wins", "o6", b"b-wins", "s_base", Some("e_equiv_a"), true),
+        ("r_void", "o6", b"void", "w_a", None, true),
+        ("r_b_wins_x", "o6", b"b-wins", "s_base", Some("x_cell"), true),
+        ("r_x_cell", "o7", b"b-wins", "s_base", Some("x_cell"), false),
+        ("r_r_cell", "o6", b"b-wins", "r_cell", Some("e_equiv_a"), false),
+        ("r_w_cell", "o6", b"void", "w_cell", None, false),
+    ] {
+        let (r, head) = release_route(&t, &owner(vault_row)?, label)?;
+        let v = &r.vaults[0];
+        if v.vault_id != d32(&format!("{vault_row}_vault_id"))?
+            || v.genesis_root != d32(&format!("{vault_row}_genesis_root"))?
+            || head != get(&format!("{vault_row}_head"))?
+        {
+            return Err(format!("{name}: the vault is not the one O created at {vault_row}"));
+        }
+        let terms = v.accepted.computed().cloned().ok_or("a computed vault")?;
+        let cells = ComputedCells::new(&terms, &members, &set).map_err(why("the computed cells"))?;
+        let start_read = start_resolution(&cells, &written_read(cells.start_routed(), &cells.keeps_start(), &occupant(st)?)?)
+            .map_err(why("the start cell"))?;
+        // The match cell is read once a Start holds the start cell, and not before (`read_computed_cells`).
+        let started = matches!(start_read.held(), Some(dsm::sofi::wire::StartKind::Start));
+        let match_read = match mt {
+            Some(m) if started => Some(
+                match_resolution(&cells, &written_read(cells.match_routed(), &cells.keeps_match(registry), &occupant(m)?)?, registry)
+                    .map_err(why("the match cell"))?,
+            ),
+            _ => None,
+        };
+        let read = EscrowCellRead::Computed(ComputedCellRead::of(start_read, match_read).map_err(why("the computed cells' read"))?);
+        let mut extra = vec![
+            ("creation_row0".to_string(), vault_row.as_bytes().to_vec()),
+            ("creation_head0".to_string(), head),
+            ("label".to_string(), label.to_vec()),
+            ("start_row".to_string(), st.as_bytes().to_vec()),
+        ];
+        if let Some(m) = mt {
+            extra.push(("match_row".to_string(), m.as_bytes().to_vec()));
+        }
+        route_row(&mut out, name, &r, RouteKind::Honest, if realized { "realized" } else { "invalid: FactsIncomplete(StorageNotFinal)" }, &extra, Some(&read))?;
+        names.push(name);
+        if !tail.windows(vault_row.len() + 6).any(|w: &[u8]| w == format!("{vault_row}_match").as_bytes()) {
+            let k_match = match_cell_of(&terms);
+            let k_start = dsm::sofi::computed::start_cell_key(&k_match);
+            put(&mut tail, &format!("{vault_row}_match"), &k_match);
+            for row in ["s_base", "w_a", "r_cell", "w_cell"] {
+                let v = match start_occupant(&occupant(row)?, &k_start) {
+                    Ok(dsm::sofi::wire::StartKind::Start) => "accepted: start".to_string(),
+                    Ok(dsm::sofi::wire::StartKind::Withdraw) => "accepted: withdraw".to_string(),
+                    Err(e) => format!("refused: {e:?}"),
+                };
+                eprintln!("{vault_row} {row:10} {v}");
+                put(&mut tail, &format!("{vault_row}_occupant_{row}_verdict"), v.as_bytes());
+            }
+            for row in ["e_equiv_a", "e_equiv_b", "x_cell"] {
+                let v = match match_occupant(&occupant(row)?, &k_match, registry) {
+                    Ok(o) => format!("accepted: {}", String::from_utf8_lossy(o.label())),
+                    Err(e) => format!("refused: {e:?}"),
+                };
+                eprintln!("{vault_row} {row:10} {v}");
+                put(&mut tail, &format!("{vault_row}_occupant_{row}_verdict"), v.as_bytes());
+            }
+        }
+    }
+    let mut all = Vec::new();
+    put(&mut all, "rows", names.join(",").as_bytes());
+    all.extend_from_slice(&out);
+    all.extend_from_slice(&tail);
+    kept_vector("sofi_release_keyed.bin", &all)
 }
