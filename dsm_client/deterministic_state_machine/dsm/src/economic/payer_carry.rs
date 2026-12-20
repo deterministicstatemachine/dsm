@@ -137,8 +137,8 @@ pub enum CarryRefusal {
     /// The credit statement the carry gives is not the one the credit's
     /// objects and the payer's debit give.
     OtherCreditStatement,
-    /// The carry does not continue the state this receiver kept of the payer.
-    NotTheKeptHead(String),
+    /// The carry does not continue the state this check proved of the payer.
+    NotTheProvedHead(String),
     /// Every candidate under the payer's locator was refused, each for its
     /// own reason.
     NoneBinds(Vec<CarryRefusal>),
@@ -250,8 +250,8 @@ impl core::fmt::Display for CarryRefusal {
                 f,
                 "the carry's credit statement is not the one the credit and the payer's debit give"
             ),
-            Self::NotTheKeptHead(why) => {
-                write!(f, "the carry does not continue the state kept of the payer: {why}")
+            Self::NotTheProvedHead(why) => {
+                write!(f, "the carry does not continue the state this check proved of the payer: {why}")
             }
             Self::NotAConditionalCarry(why) => write!(f, "not a conditional carry: {why}"),
             Self::OtherFulfillment => write!(

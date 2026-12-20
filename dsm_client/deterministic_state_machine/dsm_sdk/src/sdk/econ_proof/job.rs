@@ -646,7 +646,8 @@ pub fn own_frozen(position: u64, claim: Vec<u8>, root: D32, root_prev: D32) -> R
     Ok(Own { claim, manifest, witness, witness_decoded, successor, authority, root, root_prev, created })
 }
 
-/// For a credit of a peer's debit, what Core kept of the payer when it accepted it; None for any other position.
+/// For a credit of a peer's debit, the payer's carry Core accepted the debit through in this process; None for any
+/// other position.
 pub fn payer_held(own: &Result<Own, String>) -> Option<Result<PayerHeld, String>> {
     let Ok(own) = own else {
         return None;
@@ -655,14 +656,18 @@ pub fn payer_held(own: &Result<Own, String>) -> Option<Result<PayerHeld, String>
         return None;
     };
     let (genesis, device, position) = (src.peer_genesis, src.peer_devid, src.peer_economic_position);
-    Some(kept_payer_state(&genesis, &device, position).map(|(root, claim_ref)| PayerHeld {
-        genesis,
-        device,
-        position,
-        root,
-        claim_ref,
-        carry: crate::sdk::payer_carries::accepted(&genesis, &device, position),
-    }))
+    Some(
+        crate::sdk::payer_carries::accepted_carry(&genesis, &device, position)
+            .map(|accepted| PayerHeld {
+                genesis,
+                device,
+                position,
+                root: accepted.carried.root,
+                claim_ref: dsm::sofi::derive::claim_ref(&accepted.claim),
+                carry: Some(accepted.record),
+            })
+            .ok_or(format!("no carry of the payer at {position} was accepted")),
+    )
 }
 
 /// Waits until the job's position is admitted, and checks it was admitted with the claim and root the job proved.
@@ -1426,15 +1431,6 @@ fn settle(mut row: MetricsRow, outcome: Result<(), Stop>) -> Outcome {
         Err(Stop::LetGo(why)) => return Outcome::LetGo(why),
     }
     Outcome::Row(row)
-}
-
-/// The payer's root and accepted claim at `position`, as Core kept them when it validated the debit.
-fn kept_payer_state(genesis: &D32, device: &D32, position: u64) -> Result<(D32, D32), String> {
-    let kept = crate::storage::client_db::economic_lineage::kept_state_at(genesis, device, position)
-        .map_err(|e| format!("the state kept of the payer: {e}"))?
-        .ok_or(format!("Core kept no state of the payer at {position}"))?;
-    meter::peer_read(position, position, "econ_proof::job::kept_payer_state");
-    Ok(kept)
 }
 
 /// The first record under a locator that binds (`bind`), with its size, read up to `FETCH_ATTEMPTS` times (`read`).

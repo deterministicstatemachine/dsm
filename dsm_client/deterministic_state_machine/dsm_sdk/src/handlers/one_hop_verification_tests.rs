@@ -310,13 +310,6 @@ fn admitted_position(device: &TestDevice) -> u64 {
         .0
 }
 
-/// The kept head of `payer` the entered `receiver` holds, if any.
-fn kept_of(receiver: &TestDevice, payer: &TestDevice) -> Option<u64> {
-    receiver.enter();
-    client_db::economic_lineage::kept_state_below(&payer.genesis, &payer.device_id, u64::MAX)
-        .expect("the kept state reads")
-        .map(|kept| kept.economic_position())
-}
 
 /// NO CARRY, NO PAYMENT, NO WALK (DSM Amendment A47). A pays C, then pays B,
 /// and no carry of A's is published (C cannot take A's payment in either, so
@@ -375,7 +368,6 @@ async fn a_payment_without_its_carry_is_not_accepted_and_nothing_of_the_payer_is
             "sync {attempt}: B read none of A's positions"
         );
         only_this_carry(&carries, &format!("sync {attempt}"));
-        assert_eq!(kept_of(&p.b, &p.a), None, "sync {attempt}: B kept no state of A");
     }
 
     p.b.enter();
@@ -442,7 +434,6 @@ async fn bytes_appended_under_the_payers_locator_accept_nothing() {
     );
     p.b.sync().await;
     assert_eq!(p.b.era_balance(), 0, "B took in no payment");
-    assert_eq!(kept_of(&p.b, &p.a), None, "B kept no state of A");
 }
 
 /// The request a member logs for a read of the native reserve's successor

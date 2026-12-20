@@ -473,22 +473,6 @@ impl OfflineRecords for StoredOfflineRecords {
     }
 }
 
-/// The states of its peers this receiver proved and kept, as its store holds
-/// them (the owner's ruling of 2026-11-15, specs/README.md).
-impl dsm::economic::peer_lineage::KeptPeerStates for StoredOfflineRecords {
-    fn kept_below(
-        &self,
-        genesis: &[u8; 32],
-        device_id: &[u8; 32],
-        position: u64,
-    ) -> Result<Option<dsm::economic::peer_lineage::KeptPeerState>, PeerLineageFailure> {
-        crate::storage::client_db::economic_lineage::kept_state_below(genesis, device_id, position)
-            .map_err(|e| {
-                PeerLineageFailure::Incomplete(format!("the kept state store is unreadable: {e}"))
-            })
-    }
-}
-
 /// What one check of a peer cost, logged where it ran: the carries checked,
 /// one routed read for the step a carry covers (DSM Amendment A47), one step
 /// for each credit's source, one hop back for a conditional claim.
@@ -523,7 +507,6 @@ fn record_established<T>(
     crate::storage::client_db::economic_lineage::record_validated(
         checked.offline_accounts(),
         checked.ek_steps(),
-        checked.kept_states(),
     )
     .map_err(|e| {
         PeerLineageFailure::Incomplete(format!("recording what this check validated: {e}"))
@@ -535,13 +518,11 @@ fn record_established<T>(
 /// A peer's step at `peer_economic_position`, accepted only through the
 /// peer's carry (DSM Amendment A47), over WHATEVER fetcher the caller
 /// supplies: the carry verified by the economic engine and bound to the step,
-/// held to the head this device kept of the peer, and the step itself
-/// validated from the root before it the carry proves, with the predicate any
-/// device runs (A14's step). No carry that binds, no step: nothing between the
-/// kept head and the step is read.
+/// and the step itself validated from the root before it the carry proves,
+/// with the predicate any device runs (A14's step). No carry that binds, no
+/// step: nothing before the step is read.
 ///
-/// The states the check proves are recorded with what else it validated, and
-/// what a validation read is kept as evidence (`final_reads`: final cells and
+/// What a validation read is kept as evidence (`final_reads`: final cells and
 /// immutable objects). One SoFi operation's contexts keep the
 /// answers they were given for that operation alone (`sofi_reads`).
 pub(crate) fn resolve_peer<F: PeerEvidenceFetcher>(
@@ -562,15 +543,7 @@ pub(crate) fn resolve_peer<F: PeerEvidenceFetcher>(
         conditional,
     ) {
         Ok(checked) => checked,
-        Err(none) => {
-            // A conditional position bound through its conditional carry has
-            // no transition, and its head is kept as any other.
-            let (failure, kept) = none.into_parts();
-            if let Some(kept) = kept {
-                record_established("conditional head", peer_devid, peer_economic_position, kept)?;
-            }
-            return Err(failure);
-        }
+        Err(failure) => return Err(failure),
     };
     record_established("step", peer_devid, peer_economic_position, checked)
 }

@@ -97,8 +97,6 @@ pub const BACKUP_TABLES: &[&str] = &[
     "cert_resync_state",
     "counterparty_canonical_heads",
     "relationship_passed_tips",
-    "peer_kept_state",
-    "peer_kept_carry",
     "peer_offline_account",
     "peer_ek_step",
     "acceptance_fold_journal",

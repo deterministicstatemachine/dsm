@@ -648,10 +648,7 @@ pub(crate) fn device_file_path(name: &str) -> Result<PathBuf> {
 /// adds `inbox_route`, the route digest and lock of each inbox address this
 /// device writes to (DSM Amendment A34); a database made at 46 is refused.
 ///
-/// v48: `peer_kept_state`, each state of a peer this receiver proved: a
-/// receiver keeps each payer's last proven state and checks the payer's steps
-/// from it forward (the owner's ruling of 2026-11-15, specs/README.md). A
-/// database made at 47 is refused at open.
+/// v48: a database made at 47 is refused at open.
 ///
 /// v49: `contact_first_inbox_lock`, the first-inbox lock each contact's
 /// directory entry publishes, which the relationship's first inbox from that
@@ -679,9 +676,7 @@ pub(crate) fn device_file_path(name: &str) -> Result<PathBuf> {
 /// record it has not seen published, is a new table a database made at 49
 /// takes at its next open.
 ///
-/// Still 49, additively: `peer_kept_carry`, the history root and authority
-/// fact of the carry a kept peer state was accepted through, and
-/// `sofi_vault_genesis_statement`, the owner carry's statement `T` a kept
+/// Still 49, additively: `sofi_vault_genesis_statement`, the owner carry's statement `T` a kept
 /// vault genesis was accepted beside, are new tables a database made at 49
 /// takes at its next open.
 pub const CLIENT_DB_SCHEMA_VERSION: i64 = 49;
@@ -1163,35 +1158,6 @@ fn create_schema(conn: &Connection) -> Result<()> {
         -- one of its offline boundaries left it, validated by this receiver's
         -- own walk of the peer's online history, named by the anchor bundle.
         -- Offline acceptance trusts only what is recorded here.
-        -- Each state of a peer this receiver proved, each from the state before
-        -- it: the root the peer's step at that position installed and the
-        -- claim accepted there (kind 1: a single-root claim by its envelope
-        -- digest; kind 2: a conditional SoFi position by its fulfillment). A
-        -- check of that peer starts from the highest state kept below the step
-        -- it is asked about (the owner's ruling of 2026-11-15).
-        CREATE TABLE IF NOT EXISTS peer_kept_state(
-            peer_genesis        BLOB NOT NULL,      -- 32B
-            peer_devid          BLOB NOT NULL,      -- 32B
-            economic_position   INTEGER NOT NULL,
-            economic_root       BLOB NOT NULL,      -- 32B
-            accepted_kind       INTEGER NOT NULL,
-            accepted_ref        BLOB NOT NULL,      -- 32B
-            PRIMARY KEY(peer_genesis, peer_devid, economic_position)
-        );
-        -- Still 49, additively: beside a kept state accepted through the
-        -- peer's carry, the history root and authority fact that verified
-        -- carry states, which a conditional carry of the peer one position on
-        -- names as its parent's. A state kept without a row here was kept
-        -- without them.
-        CREATE TABLE IF NOT EXISTS peer_kept_carry(
-            peer_genesis        BLOB NOT NULL,      -- 32B
-            peer_devid          BLOB NOT NULL,      -- 32B
-            economic_position   INTEGER NOT NULL,
-            history             BLOB NOT NULL CHECK (length(history) = 32),
-            authority           BLOB NOT NULL CHECK (length(authority) = 32),
-            PRIMARY KEY(peer_genesis, peer_devid, economic_position)
-        );
-
         CREATE TABLE IF NOT EXISTS peer_offline_account(
             peer_genesis        BLOB NOT NULL,      -- 32B
             peer_devid          BLOB NOT NULL,      -- 32B

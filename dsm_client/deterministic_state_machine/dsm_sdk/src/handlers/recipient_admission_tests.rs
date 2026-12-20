@@ -549,15 +549,6 @@ async fn repeated_payments_are_each_accepted_through_their_carry() {
     }
 }
 
-/// The head `receiver` keeps of `payer`, entered: its position, if any.
-#[cfg(feature = "econ-proof")]
-fn kept_head(receiver: &TestDevice, payer: &TestDevice) -> Option<u64> {
-    receiver.enter();
-    client_db::economic_lineage::kept_state_below(&payer.genesis, &payer.device_id, u64::MAX)
-        .expect("the kept state reads")
-        .map(|kept| kept.economic_position())
-}
-
 /// `payee`'s credit of `one` built again at the write-set builder over the
 /// payee's real tree after the credit: the refusal a second credit of the same
 /// debit meets.
@@ -719,18 +710,6 @@ async fn payments_both_ways_are_each_accepted_through_their_carries() {
             // and keeps the payee's head from it.
             let finalized = payer.sync().await;
             assert!(finalized.success, "round {round}: {:?}", finalized.errors);
-            payee.enter();
-            let credit_at = client_db::economic_lineage::get_admitted_coordinate()
-                .expect("read")
-                .expect("the payee's credit is admitted")
-                .0;
-            assert_eq!(
-                kept_head(payer, payee),
-                Some(credit_at),
-                "round {round}: {} kept {}'s head at its credit, through its carry",
-                payer.slot,
-                payee.slot
-            );
             let released = payee.sync().await;
             assert!(released.success, "round {round}: {:?}", released.errors);
             if let Some(one) = one {

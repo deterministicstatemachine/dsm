@@ -179,14 +179,6 @@ fn admitted_position(device: &TestDevice) -> u64 {
         .0
 }
 
-/// The head of `payer` the entered `receiver` keeps, if any.
-fn kept_of(receiver: &TestDevice, payer: &TestDevice) -> Option<u64> {
-    receiver.enter();
-    client_db::economic_lineage::kept_state_below(&payer.genesis, &payer.device_id, u64::MAX)
-        .expect("the kept state reads")
-        .map(|kept| kept.economic_position())
-}
-
 /// A PAYER WHO PAID OTHERS IS ACCEPTED THROUGH ITS CARRY, READING ONE POSITION
 /// (carries the properties of the removed
 /// `a_payment_after_the_payers_dealings_with_others_is_accepted`,
@@ -208,7 +200,6 @@ async fn a_payer_who_paid_others_is_accepted_through_its_carry_reading_one_posit
         pays(&p.a, &c, 1).await;
     }
     let c_head = admitted_position(&c);
-    assert_eq!(kept_of(&p.b, &p.a), None, "B kept nothing of A");
 
     let sent = p.a.send(&p.b, 1).await;
     assert!(sent.success, "{:?}", sent.error_message);
@@ -218,24 +209,6 @@ async fn a_payer_who_paid_others_is_accepted_through_its_carry_reading_one_posit
     assert_eq!(p.b.era_balance(), 1, "B took A's payment in");
     first.only_the_paying_step(&p.a, paid_at, paid_at + 1, "B, holding nothing of A");
     first.nothing_of(&c, c_head + 1, "B's first acceptance, of C");
-    assert_eq!(kept_of(&p.b, &p.a), Some(paid_at), "B kept A's head from its carry");
-    // B kept, beside A's head, the history root and authority fact of the carry it accepted that head through: A's
-    // parent carry for a conditional carry of A one position on, the same as the carry's own (from the claim bytes
-    // it was bound to).
-    p.b.enter();
-    let kept = client_db::economic_lineage::kept_state_below(&p.a.genesis, &p.a.device_id, u64::MAX)
-        .expect("the kept state reads")
-        .expect("B kept A's head");
-    let carried = crate::sdk::payer_carries::accepted_carry(&p.a.genesis, &p.a.device_id, paid_at)
-        .expect("the carry B accepted A's step through");
-    assert_eq!(
-        kept.kept_carry(),
-        Some(&dsm::economic::peer_lineage::KeptCarry {
-            history: carried.carried.history,
-            authority: carried.carried.authority,
-        })
-    );
-    assert_eq!(kept.parent_carry(), Some(carried.parent_carry().expect("the carry's claim bytes name it")));
     let finalized = p.a.sync().await;
     assert!(finalized.success, "{:?}", finalized.errors);
     let released = p.b.sync().await;
@@ -245,7 +218,6 @@ async fn a_payer_who_paid_others_is_accepted_through_its_carry_reading_one_posit
         pays(&p.a, &c, 1).await;
     }
     let c_head = admitted_position(&c);
-    assert_eq!(kept_of(&p.b, &p.a), Some(paid_at), "B was idle while A paid C");
 
     let sent = p.a.send(&p.b, 1).await;
     assert!(sent.success, "{:?}", sent.error_message);
@@ -255,7 +227,6 @@ async fn a_payer_who_paid_others_is_accepted_through_its_carry_reading_one_posit
     assert_eq!(p.b.era_balance(), 2, "B took A's second payment in");
     second.only_the_paying_step(&p.a, paid_again, paid_again + 1, "B, holding A's older head");
     second.nothing_of(&c, c_head + 1, "B's second acceptance, of C");
-    assert_eq!(kept_of(&p.b, &p.a), Some(paid_again), "B's head of A advanced");
     let cost = |r: &Reads, at: u64| r.positions_of(&p.a, at + 1).last().expect("the paying position").1;
     assert_eq!(
         cost(&second, paid_again),
@@ -339,8 +310,6 @@ async fn every_receiver_accepts_the_payer_alike_through_its_carry() {
     );
     d_read.only_the_paying_step(&p.a, to_d_at, to_d_at + 1, "D, added after A's funding");
     b_read.only_the_paying_step(&p.a, to_b_at, to_b_at + 1, "B, added before it");
-    assert_eq!(kept_of(&d, &p.a), Some(to_d_at));
-    assert_eq!(kept_of(&p.b, &p.a), Some(to_b_at));
 }
 
 /// A READER CHECKS A PEER'S STEP THROUGH ITS CARRY ALONE (carries the

@@ -101,8 +101,6 @@ mod sender_admission_tests;
 pub mod session_routes;
 #[cfg(test)]
 mod sofi_restore_e2e_tests;
-#[cfg(all(test, feature = "econ-proof"))]
-mod sofi_carry_e2e_tests;
 pub mod sofi_routes;
 pub mod storage_routes;
 pub mod system_routes;
