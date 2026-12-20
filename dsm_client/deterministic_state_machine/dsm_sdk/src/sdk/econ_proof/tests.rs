@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 const VECTOR: &[u8] = include_bytes!("../../../../../../research/leanvm_econ/vectors/economic_credit_repeated.bin");
 const RESERVE_VECTOR: &[u8] = include_bytes!("../../../../../../research/leanvm_econ/vectors/reserve_lineage.bin");
 const TOKEN_VECTOR: &[u8] = include_bytes!("../../../../../../research/leanvm_econ/vectors/token_range.bin");
+const SOFI_VECTOR: &[u8] = include_bytes!("../../../../../../research/leanvm_econ/vectors/sofi_range.bin");
 
 const NS_MANIFEST: &str = "DSM/economic-admission-manifest/v1";
 const NS_WITNESS: &str = "DSM/economic-transition-witness/v1";
@@ -81,21 +82,26 @@ fn each_engine_refuses_the_others_proof() {
     .expect("the economic engine proves");
     assert!(econ_node.1.verify_economic(&econ_node.0), "the economic engine accepts its own proof");
 
-    // The economic proof, read by the vault engine: its bytes decode, and the proof is refused.
-    let proof = vault_aggregation::AggregateProof::from_bytes(&econ_node.1.to_bytes())
-        .expect("the economic proof's bytes decode for the vault engine");
-    let claims = vault_aggregation::AggregateClaims::from_bytes(&econ_node.0.claims.to_bytes())
+    // The economic proof, read by the vault engine: the economic program's proofs (feat/sofi-proofs 31bdcd276) carry
+    // the point of their cross claim on the third program's bytecode, so its bytes do not even decode as a vault
+    // proof.
+    assert!(
+        vault_aggregation::AggregateProof::from_bytes(&econ_node.1.to_bytes()).is_none(),
+        "the economic proof's bytes decode for the vault engine"
+    );
+    vault_aggregation::AggregateClaims::from_bytes(&econ_node.0.claims.to_bytes())
         .expect("the economic claims' bytes decode for the vault engine");
-    assert!(!proof.verify(&claims), "the vault engine accepted an economic proof");
     // The vault proof, read by the economic engine, as either of its programs: the bytes decode, and it is refused.
     let vault_bytes = vault_proof.to_bytes();
     let claims_bytes = vault_claims.to_bytes();
     let proof = econ_aggregation::AggregateProof::from_bytes(&vault_bytes).expect("the vault proof decodes as V1");
     let claims = econ_aggregation::AggregateClaims::from_bytes(&claims_bytes).expect("the vault claims decode");
     assert!(!proof.verify(&claims), "the economic engine's first program accepted a vault proof");
-    let proof = econ_aggregation::AggregateProof::from_bytes_of(GuestVersion::V2, &vault_bytes).expect("the vault proof decodes as V2");
-    let economic = econ_aggregation::EconomicClaims { claims, economic: None };
-    assert!(!proof.verify_economic(&economic), "the economic engine accepted a vault proof");
+    // As the second program: a vault proof has no cross point, so it does not decode as one.
+    assert!(
+        econ_aggregation::AggregateProof::from_bytes_of(GuestVersion::V2, &vault_bytes).is_none(),
+        "the vault proof decodes as V2"
+    );
 }
 
 // ── The history witness ─────────────────────────────────────────────────────
@@ -470,7 +476,11 @@ fn core_accepts_a_step_only_through_its_own_bound_carry() {
     }
     vault_record.extend_from_slice(&u32::try_from(node.len()).expect("a node under 4 GiB").to_be_bytes());
     vault_record.extend_from_slice(&node);
-    assert_eq!(verified_carry(&vault_record, &ga, &da, 2).expect_err("a vault proof"), CarryRefusal::DoesNotVerify);
+    // The economic program's proofs carry a cross point a vault proof lacks: refused as no carry proof at all.
+    assert_eq!(
+        verified_carry(&vault_record, &ga, &da, 2).expect_err("a vault proof"),
+        CarryRefusal::NotACarryRecord("the carry's proof does not decode".into())
+    );
 }
 
 /// A payee's credit through Core's own check (`dsm::economic::payer_carry::bind_to_credit`), on carries this module's
@@ -929,4 +939,115 @@ fn core_accepts_a_creation_and_a_burn_only_through_their_own_bound_carries() {
     assert_eq!(bind_to_debit(&reworded, &debit_objects(&a4)).expect_err("other terms"), CarryRefusal::OtherStepStatement);
     let reworded = CarriedState { root_prev: a1.root_prev, ..created.clone() };
     assert_eq!(bind_to_creation(&reworded, &debit_objects(&a2)).expect_err("another root before"), CarryRefusal::OtherRootBefore);
+}
+
+/// The single-root SoFi steps through Core's own check (`bind_to_sofi_step`), on carries this module's prover made
+/// from the SoFi step vector (Core's register `a`: a1 faucet claim, a2 a token creation, a3 a market vault creation,
+/// a4 and a5 escrow vault creations, a6 a setup with its own market vault, each accepted by Core): each carry, proven
+/// from the one before it, is verified and bound to the step Core accepts, the kind it binds being the step's; then
+/// each carry the owner's "Missing or invalid proofs must result in rejection" covers is refused by Core, each by name:
+/// a statement of another kind or still owing facts, another register's or device's, another position's, a tampered
+/// or forged carry, another step's carry, a step bound as another kind, and each bound field changed.
+#[test]
+fn core_accepts_each_sofi_step_only_through_its_own_bound_carry() {
+    use dsm::economic::payer_carry::{
+        bind_to_creation, bind_to_debit, bind_to_sofi_step, verified_carry, CarriedState, CarryRefusal,
+    };
+    use vs::econ::SofiKind;
+    engine::init().expect("the engines");
+    let f = vs::econ::vector_fields(SOFI_VECTOR).expect("the SoFi step vector");
+    let kind = |row: &str| std::str::from_utf8(f[format!("{row}_kind").as_str()]).expect("a kind").to_string();
+    assert_eq!(
+        ["a1", "a2", "a3", "a4", "a5", "a6"].map(kind),
+        ["faucet", "create", "vault", "escrow", "escrow", "setup"]
+    );
+    let rows = ["a1", "a2", "a3", "a4", "a5", "a6"].map(|r| token_row(&f, r));
+    let release = f["a1_release"];
+
+    // K_1 from RC_1, the creation, then each SoFi step, each from the carry before it.
+    let mut rec = Recorder::new("register a".into());
+    let rc1 = engine::extend_reserve(None, release, &history::first(), &mut rec).expect("RC_1");
+    let k1 = engine::prove_faucet(&rows[0], release, &rc1, None, &history::first(), &mut rec).expect("K_1");
+    let next = |w: &[D32], k: &Node| history::next(w, &history::entry_of(&carried_statement(k))).expect("the next witness");
+    let w2 = next(&history::first(), &k1);
+    let k2 = engine::prove_create(&rows[1], f["a2_policy"], Some(&k1), &w2, &mut Recorder::new("creator position=2".into()))
+        .expect("the creation's carry");
+    let mut carries = vec![k1, k2];
+    let mut witness = w2;
+    for (q, raw) in rows.iter().enumerate().skip(2) {
+        witness = next(&witness, &carries[q - 1]);
+        let mut rec = Recorder::new(format!("sofi position={}", q + 1));
+        let k = engine::prove_sofi(raw, Some(&carries[q - 1]), &witness, &mut rec).expect("the SoFi step's carry");
+        let names: Vec<&str> = rec.stages.iter().map(|s| s.stage.as_str()).collect();
+        assert!(names.first() == Some(&"sofi step") && names.ends_with(&["discharge"]), "{names:?}");
+        carries.push(k);
+    }
+
+    let (ga, da) = (rows[0].genesis, rows[0].device);
+    let expected = [(2, SofiKind::Vault), (3, SofiKind::Escrow), (4, SofiKind::Escrow), (5, SofiKind::Setup)];
+    let mut verified = Vec::new();
+    for (i, kind) in expected {
+        let q = i as u64 + 1;
+        let c = verified_carry(&record_of(&carries[i]), &ga, &da, q).expect("the SoFi step's carry verifies");
+        assert_eq!((c.position, c.root_prev, c.root), (q, rows[i].root_prev, carried_statement(&carries[i]).root));
+        assert_eq!(c.claim, dsm::storage_cell::entry_digest(&rows[i].claim));
+        assert_eq!(bind_to_sofi_step(&c, &debit_objects(&rows[i])), Ok(kind), "position {q}");
+        assert!(dsm::economic::payer_carry::carries_sofi_operation(&rows[i].successor));
+        verified.push(c);
+    }
+    let (vault, escrow, setup) = (&verified[0], &verified[1], &verified[3]);
+
+    // 1. No carry.
+    assert!(matches!(verified_carry(&[], &ga, &da, 3), Err(CarryRefusal::NotACarryRecord(_))));
+
+    // 2. A statement of another kind, or one still owing facts: refused before the proof is evaluated.
+    for (i, k) in [(2usize, &carries[2]), (3, &carries[3]), (5, &carries[5])] {
+        let q = i as u64 + 1;
+        let mut step = k.clone();
+        if let Some(s) = step.0.economic.as_mut() {
+            s.kind = econ_aggregation::EconomicKind::Step;
+        }
+        assert!(matches!(verified_carry(&record_of(&step), &ga, &da, q), Err(CarryRefusal::NotACarry(_))));
+        let mut owing = k.clone();
+        if let Some(s) = owing.0.economic.as_mut() {
+            s.owed = [0x0F; 32];
+        }
+        assert_eq!(verified_carry(&record_of(&owing), &ga, &da, q).expect_err("a carry owing facts"), CarryRefusal::OwesFacts);
+        // 3. Another register's, another device's, another position's.
+        assert_eq!(verified_carry(&record_of(k), &[0x5A; 32], &da, q).expect_err("another register"), CarryRefusal::OtherRegister);
+        assert_eq!(verified_carry(&record_of(k), &ga, &[0x5A; 32], q).expect_err("another device"), CarryRefusal::OtherDevice);
+        assert_eq!(
+            verified_carry(&record_of(k), &ga, &da, q + 1).expect_err("another position"),
+            CarryRefusal::OtherPosition { carry: q, debit: q + 1 }
+        );
+        // 4. A tampered carry, and a forged statement.
+        match verified_carry(&tampered(k), &ga, &da, q) {
+            Err(CarryRefusal::DoesNotVerify | CarryRefusal::NotACarryRecord(_)) => {}
+            other => panic!("a tampered carry is refused, not {other:?}"),
+        }
+        assert_eq!(verified_carry(&forged(k), &ga, &da, q).expect_err("a forged statement"), CarryRefusal::DoesNotVerify);
+    }
+
+    // 5. Another step's carry, and each step bound as another kind.
+    assert_eq!(bind_to_sofi_step(vault, &debit_objects(&rows[3])), Err(CarryRefusal::OtherClaim));
+    assert_eq!(bind_to_sofi_step(setup, &debit_objects(&rows[2])), Err(CarryRefusal::OtherClaim));
+    let created = verified_carry(&record_of(&carries[1]), &ga, &da, 2).expect("the creation's carry verifies");
+    assert!(matches!(bind_to_sofi_step(&created, &debit_objects(&rows[1])), Err(CarryRefusal::NotACoveredSofiStep(_))));
+    assert!(matches!(bind_to_debit(vault, &debit_objects(&rows[2])), Err(CarryRefusal::NotACoveredDebit(_))));
+    assert!(matches!(bind_to_creation(escrow, &debit_objects(&rows[3])), Err(CarryRefusal::NotACoveredCreation(_))));
+
+    // 6. Each bound field changed, for each kind.
+    for (c, i) in [(vault, 2usize), (escrow, 3), (setup, 5)] {
+        let d = debit_objects(&rows[i]);
+        let with = |change: &dyn Fn(&mut CarriedState)| {
+            let mut changed = c.clone();
+            change(&mut changed);
+            bind_to_sofi_step(&changed, &d)
+        };
+        assert_eq!(with(&|x| x.claim = [0x5A; 32]), Err(CarryRefusal::OtherClaim));
+        assert_eq!(with(&|x| x.register_set = [0x5A; 32]), Err(CarryRefusal::OtherRegisterSet));
+        assert_eq!(with(&|x| x.root = [0x5A; 32]), Err(CarryRefusal::OtherRoot));
+        assert_eq!(with(&|x| x.root_prev = [0x5A; 32]), Err(CarryRefusal::OtherRootBefore));
+        assert_eq!(with(&|x| x.terms = [0x5A; 32]), Err(CarryRefusal::OtherStepStatement));
+    }
 }
