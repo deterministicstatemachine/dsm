@@ -526,12 +526,18 @@ fn the_economic_program_is_pinned() {
 /// the route at counters M gives, the value into the entry id's and the copies' streams, the leader's link and two
 /// later links with their openings, ending with F_cell. `sp_m` adds `58 sp_ce` (42), at most one piece. 359,395
 /// instructions (365,374 compiled for 2^19). Was 4f2304848c3f25d5c0c5f7fa1110306f9cbcf5e99932768a51c0f8ab1b1358d7.
+///
+/// Re-pinned for the SoFi cell reader's before-entry arm (mark 42, `guests/sofi_cell.py`): every entry the leader
+/// holds before its copy read in full, its entry digest in a stream of its own (segmented), the leader's running hash
+/// folded over them, each with its proof of no copy (too short, prefix, tail, field byte, no varint fits) or, for a
+/// copy, its value's id owed refused (F_cell's refusals owed). 361,476 instructions (367,455 compiled for 2^19). Was
+/// 0a508882140e00ace5fbdcabad8c45d0e1fd78f5a19099929cc94cf4f83b8b52.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "0a508882140e00ace5fbdcabad8c45d0e1fd78f5a19099929cc94cf4f83b8b52";
+const THIRD_PROGRAM_IV: &str = "435a4935e497e7979d3b5ef1c0e68305df12e5b4c276a9d42204e065ed5ffdd3";
 
 const SECOND_PROGRAM_IV: &str = "e2991da8a2b620f20de3ec323c0fd5651f3295f9795c94fa3c80b70c4eedfddf";
 
