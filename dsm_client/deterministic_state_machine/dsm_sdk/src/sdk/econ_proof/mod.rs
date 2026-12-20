@@ -29,6 +29,7 @@
 //!   them ([`recover`]).
 
 pub mod bind;
+pub mod conditional;
 pub mod engine;
 pub mod history;
 pub mod job;
@@ -38,6 +39,8 @@ pub mod recover;
 pub mod store;
 pub mod transport;
 
+#[cfg(test)]
+mod conditional_tests;
 #[cfg(test)]
 mod tests;
 

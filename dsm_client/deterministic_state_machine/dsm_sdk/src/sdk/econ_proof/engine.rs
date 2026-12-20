@@ -173,11 +173,11 @@ pub struct Recorder {
     pub stages: Vec<StageRecord>,
 }
 
-type Made = Result<(EconomicClaims, AggregateProof, econ_isa::Stats), econ_aggregation::AggregateError>;
+pub(super) type Made = Result<(EconomicClaims, AggregateProof, econ_isa::Stats), econ_aggregation::AggregateError>;
 
 /// What a producer of several proofs made: the last proof (the one carried on), its cycles summed over its proofs, its
 /// most committed words of any one of them (the figure each proof is held to), and its proofs' bytes summed.
-struct Many<T> {
+pub(super) struct Many<T> {
     made: T,
     cycles: u64,
     committed_words: u64,
@@ -185,7 +185,7 @@ struct Many<T> {
 }
 
 impl<T> Many<T> {
-    fn of(made: T, stats: &[(econ_isa::Stats, u128)], proofs: &[&Node]) -> Self {
+    pub(super) fn of(made: T, stats: &[(econ_isa::Stats, u128)], proofs: &[&Node]) -> Self {
         Many {
             made,
             cycles: stats.iter().map(|(s, _)| s.cycles as u64).sum(),
@@ -208,7 +208,7 @@ impl Recorder {
         Recorder { label, stages: Vec::new() }
     }
 
-    fn stage(&mut self, stage: &str, make: impl FnOnce() -> Made) -> Result<Node, String> {
+    pub(super) fn stage(&mut self, stage: &str, make: impl FnOnce() -> Made) -> Result<Node, String> {
         self.stages_of(stage, || {
             let (claims, proof, stats) = make().map_err(|e| format!("{e:?}"))?;
             let proof_bytes = proof.to_bytes().len() as u64;
@@ -217,7 +217,7 @@ impl Recorder {
     }
 
     /// A stage that makes one proof or several (a read cut in segments), recorded as one stage.
-    fn stages_of<T>(&mut self, stage: &str, make: impl FnOnce() -> Result<Many<T>, String>) -> Result<T, String> {
+    pub(super) fn stages_of<T>(&mut self, stage: &str, make: impl FnOnce() -> Result<Many<T>, String>) -> Result<T, String> {
         let released = super::memory::release_free();
         let reset = super::memory::reset_peak();
         let release_note = match released {
