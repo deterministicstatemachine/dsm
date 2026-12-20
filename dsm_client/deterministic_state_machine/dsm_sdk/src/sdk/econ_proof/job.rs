@@ -1077,7 +1077,6 @@ fn leg_of(job: &Job, l: &super::resolved::LegCapture) -> Result<super::condition
         closure: l.closure,
         creation_head,
         creation_rest,
-        computed: l.computed.clone(),
     })
 }
 

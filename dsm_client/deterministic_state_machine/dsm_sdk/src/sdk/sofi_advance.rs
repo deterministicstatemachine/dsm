@@ -1177,7 +1177,8 @@ pub async fn resolve_pending_position(
         &set.id(),
     )?;
     // The position is admitted: its conditional carry is proven on the prover thread from the objects this
-    // resolution stood on, captured now (a Void resolution and an attempt above zero are left unproven by name).
+    // resolution stood on, captured now (a computed escrow release, a Void other than by a signed escrow verdict on
+    // another outcome, and an attempt above zero are left unproven by name).
     #[cfg(feature = "econ-proof")]
     {
         let made = crate::sdk::econ_proof::resolved::capture(

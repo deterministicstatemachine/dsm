@@ -6,9 +6,11 @@
 //! (`sofi_release_trader.bin`, Core's verdict Realized; its ladder inputs `sofi_ladder_trader.bin`) proven to a
 //! conditional carry owing nothing, published in Core's record and verified by Core; then T's payment after it
 //! (`sofi_after_resolved.bin` `s_a_win_pay`, Core-accepted) proven by the second program over that carry as its
-//! conditional parent, and verified by Core as a carry at q + 1 extending it.
+//! conditional parent, and verified by Core as a carry at q + 1 extending it. And s_a_win_void, the same release with
+//! o8's verdict cell holding the verdict on another outcome (`sofi_void_trader.bin`, Core's verdict Void), proven to a
+//! conditional carry owing nothing at C_q's void root.
 
-use super::conditional::{self, ConditionalInputs, LadderObjects, Leg};
+use super::conditional::{self, ConditionalInputs, LadderObjects, Leg, SignedLeg};
 use super::engine::{self, Node, RawCredit, RawStep, Recorder, D32};
 use super::history;
 use econ_vault_step as vs;
@@ -18,6 +20,7 @@ const TRADER: &[u8] = include_bytes!("../../../../../../research/leanvm_econ/vec
 const RELEASES: &[u8] = include_bytes!("../../../../../../research/leanvm_econ/vectors/sofi_release_trader.bin");
 const LADDER: &[u8] = include_bytes!("../../../../../../research/leanvm_econ/vectors/sofi_ladder_trader.bin");
 const AFTER: &[u8] = include_bytes!("../../../../../../research/leanvm_econ/vectors/sofi_after_resolved.bin");
+const VOID: &[u8] = include_bytes!("../../../../../../research/leanvm_econ/vectors/sofi_void_trader.bin");
 
 type Fields = BTreeMap<&'static str, &'static [u8]>;
 
@@ -129,24 +132,22 @@ fn creation_rest(f: &Fields, r: &str) -> [D32; 10] {
     [i.root_prev, step.witness.root, m.addr, sc.operation_digest, sc.c_dsm_plus, step.sign_digest, m.successor_addr, m.authority_position, m.authority_addr, m.witness_addr]
 }
 
-/// s_a_win's inputs as T holds them: the claim at K_root(q), the exercise, each leg's setup and creation, T's history
-/// through P from its own carries, its authority at P and its carry there, the ladder's objects and o8's terms.
-fn s_a_win_inputs(carries: &BTreeMap<String, Node>) -> ConditionalInputs {
-    let (o, fr, fl) = (fields(TRADER), fields(RELEASES), fields(LADDER));
-    let name = "s_a_win";
-    assert_eq!(field(&fr, name, "verdict"), b"realized", "Core resolves s_a_win Realized");
-    let legs = u32::from_be_bytes(field(&fr, name, "legs").try_into().expect("a u32")) as usize;
+/// A signed release's inputs as T holds them (`name` of `routes`, its ladder objects in `ladder`): the claim at
+/// K_root(q), the exercise, each leg's setup and creation, T's history through P from its own carries, its authority
+/// at P and its carry there, the ladder's objects, o8's terms and the verdict holding o8's verdict cell.
+fn signed_inputs(carries: &BTreeMap<String, Node>, name: &str, fr: &Fields, fl: &Fields) -> ConditionalInputs {
+    let o = fields(TRADER);
+    let legs = u32::from_be_bytes(field(fr, name, "legs").try_into().expect("a u32")) as usize;
     let legs = (0..legs)
         .map(|i| {
-            let vault_row = std::str::from_utf8(field(&fr, name, &format!("creation_row{i}"))).expect("a row").to_string();
+            let vault_row = std::str::from_utf8(field(fr, name, &format!("creation_row{i}"))).expect("a row").to_string();
             Leg {
-                setup: field(&fr, name, &format!("setup{i}")).to_vec(),
-                setup_position: u64_of(field(&fr, name, &format!("setup_pos{i}"))),
-                setup_claim: field(&fr, name, &format!("setup_claim{i}")).to_vec(),
+                setup: field(fr, name, &format!("setup{i}")).to_vec(),
+                setup_position: u64_of(field(fr, name, &format!("setup_pos{i}"))),
+                setup_claim: field(fr, name, &format!("setup_claim{i}")).to_vec(),
                 closure: name.starts_with("k_route_closure"),
-                creation_head: field(&fr, name, &format!("creation_head{i}")).to_vec(),
+                creation_head: field(fr, name, &format!("creation_head{i}")).to_vec(),
                 creation_rest: creation_rest(&o, &vault_row),
-                computed: None,
             }
         })
         .collect();
@@ -155,26 +156,37 @@ fn s_a_win_inputs(carries: &BTreeMap<String, Node>) -> ConditionalInputs {
     let t7 = row(&o, "t7");
     let authority =
         conditional::authority_of(&t7.authority, &t7.genesis, &t7.device, &d32(field(&o, "t7", "authority_position"))).expect("T's authority");
-    let vault_row = std::str::from_utf8(field(&fr, name, "creation_row0")).expect("a row");
+    let vault_row = std::str::from_utf8(field(fr, name, "creation_row0")).expect("a row");
     ConditionalInputs {
-        claim: field(&fr, name, "claim").to_vec(),
-        exercise: field(&fr, name, "exercise").to_vec(),
+        claim: field(fr, name, "claim").to_vec(),
+        exercise: field(fr, name, "exercise").to_vec(),
         pinned: d32(o["storage_set_id"]),
         history,
         authority,
         parent: carries["t7"].clone(),
         legs,
         ladder: LadderObjects {
-            input: field(&fl, name, "in").to_vec(),
-            evidence: field(&fl, name, "ev").to_vec(),
-            member: field(&fl, name, "member") == [1],
-            ws: field(&fl, name, "ws").to_vec(),
-            objs: field(&fl, name, "objs").to_vec(),
-            tpols: field(&fl, name, "tpols").to_vec(),
-            escrow_terms: Some(field(&o, vault_row, "terms").to_vec()),
+            input: field(fl, name, "in").to_vec(),
+            evidence: field(fl, name, "ev").to_vec(),
+            member: field(fl, name, "member") == [1],
+            ws: field(fl, name, "ws").to_vec(),
+            objs: field(fl, name, "objs").to_vec(),
+            tpols: field(fl, name, "tpols").to_vec(),
+            signed: Some(SignedLeg {
+                terms: field(&o, vault_row, "terms").to_vec(),
+                verdict: field(fr, name, "verdict_bytes").to_vec(),
+                verdict_cell: d32(field(fr, vault_row, "verdict_cell")),
+            }),
         },
-        realized: field(&fr, name, "verdict") == b"realized",
+        realized: field(fr, name, "verdict") == b"realized",
     }
+}
+
+/// s_a_win's inputs (`sofi_release_trader.bin`, `sofi_ladder_trader.bin`).
+fn s_a_win_inputs(carries: &BTreeMap<String, Node>) -> ConditionalInputs {
+    let fr = fields(RELEASES);
+    assert_eq!(field(&fr, "s_a_win", "verdict"), b"realized", "Core resolves s_a_win Realized");
+    signed_inputs(carries, "s_a_win", &fr, &fields(LADDER))
 }
 
 /// T's signed escrow release s_a_win proven to a conditional carry owing nothing, in Core's record, verified by Core;
@@ -226,10 +238,10 @@ fn a_resolved_position_is_carried_and_the_payment_after_it_extends_its_carry() {
         verified_conditional_carry(&record_of(&carries["t7"]), &d.genesis, &d.device, d.position),
         Err(CarryRefusal::NotACarryRecord(_))
     ));
-    // A Void resolution has no conditional carry here: refused by name before anything is proven.
+    // Void over s_a_win's facts (its verdict is on the release's outcome): refused by name before anything is proven.
     let void = ConditionalInputs { realized: !c.realized, ..c.clone() };
     let refused = conditional::prove_conditional(&void, &mut Recorder::new("void".into())).expect_err("no void carry");
-    assert!(refused.starts_with("q did not resolve Realized"), "{refused}");
+    assert_eq!(refused, "q resolved Void, which the third program proves only from a signed escrow verdict on another outcome");
 
     // T's payment after q, over the discharged carry as its conditional parent.
     let fa = fields(AFTER);
@@ -247,4 +259,36 @@ fn a_resolved_position_is_carried_and_the_payment_after_it_extends_its_carry() {
     // The same payment over T's carry at P in the conditional carry's place: refused by the step.
     let w7 = history::next(&after_t7, &history::entry_of(&d)).expect("the witness");
     engine::prove_debit(&pay, &carries["t7"], &w7, &mut Recorder::new("payer over P".into())).expect_err("the payment over T's carry at P");
+}
+
+/// s_a_win_void: T's release of o8 along a-win, o8's verdict cell holding the verdict on b-win (`sofi_void_trader.bin`,
+/// Core's verdict Void at rung 5, the verdict lost), proven to a conditional carry owing nothing at C_q's void root, in
+/// Core's record, verified by Core. Realized over its facts is refused by name before anything is proven.
+#[test]
+fn a_signed_escrow_position_resolved_void_is_carried_at_its_void_root() {
+    use dsm::economic::payer_carry::verified_conditional_carry;
+    engine::init().expect("the engines");
+    let (carries, _) = trader_carries();
+    let fv = fields(VOID);
+    let name = "s_a_win_void";
+    assert_eq!(field(&fv, name, "verdict"), b"void", "Core resolves s_a_win_void Void");
+    let c = signed_inputs(&carries, name, &fv, &fv);
+    let held = vs::sofi_claim_program::resolve(&c.claim).expect("the claim at K_root(q)");
+    let t0 = std::time::Instant::now();
+    let mut rec = Recorder::new("conditional void position=8".into());
+    let (discharged, witness) = conditional::prove_conditional(&c, &mut rec).expect("the Void conditional carry");
+    let proving_ms = t0.elapsed().as_millis();
+    let d = statement(&discharged);
+    assert_eq!((d.kind, d.owed), (econ_aggregation::EconomicKind::SofiCarry, D32::default()), "a conditional carry owing nothing");
+    assert!(conditional::verify_v3(&discharged), "a proof of the third program");
+    assert_eq!((d.root_prev, d.root), (held.void_root, held.void_root), "Void: from C_q's void root to its void root");
+    let record = conditional::encode_record(&discharged, &witness).expect("the record");
+    eprintln!("CONDITIONAL {name}: {} stages, record {} bytes, {proving_ms} ms proving", rec.stages.len(), record.len());
+    assert!(record.len() <= dsm::storage_object::MAX_IMMUTABLE_PAYLOAD_BYTES, "the record fits under the node's cap");
+    let (s, cw) = verified_conditional_carry(&record, &d.genesis, &d.device, d.position).expect("Core verifies the record");
+    assert_eq!((s.position, s.root, cw.digest()), (d.position, held.void_root, d.witness), "Core reads the Void carry and W");
+
+    let realized = ConditionalInputs { realized: !c.realized, ..c.clone() };
+    let refused = conditional::prove_conditional(&realized, &mut Recorder::new("realized".into())).expect_err("no realized carry");
+    assert_eq!(refused, "q resolved Realized over a signed escrow verdict on another outcome");
 }

@@ -7,21 +7,22 @@
 //!
 //! The stages are the research build's (`aggregation::sofi_trader_tests`): the three runs (the claim at `K_root(q)`,
 //! the exercise, the setups read under the trader's history), the first leg's values node verifying the trader's carry
-//! at P as its parent child, the legs' creations chain (a computed escrow leg through its duel pair and consumer, a
-//! signed escrow leg stating Dv), the carry's facts, the carry, then the ladder: its head over F_val, one ingest node
-//! per fact (each fact's whole run proven by its piece), and the discharge. Every input is an exact byte string Core
-//! produced or read; the pieces' references are checked as each node is made, and a refusal is an error naming it.
+//! at P as its parent child, the legs' creations chain (a signed escrow leg stating Dv), the carry's facts, the carry,
+//! then the ladder: its head over F_val, one ingest node per fact (each fact's whole run proven by its piece, a signed
+//! escrow leg's terms and the verdict holding its verdict cell among them), and the discharge. Every input is an exact
+//! byte string Core produced or read; the pieces' references are checked as each node is made, and a refusal is an
+//! error naming it.
 //!
-//! Only a Realized resolution is proven: the third program's ladder discharges a realized carry only, so a Void
-//! position has no conditional carry here (its row says so). Attempts above 0 are not proven either (the AttemptLive
-//! decision is pending with the owner): the caller leaves those positions unproven.
+//! The ladder's branch is Core's `resolve_position` over the kept facts: Realized, or Void when a signed escrow leg's
+//! verdict is on another outcome than the release's (taken once). A computed escrow leg has no carry (its branch is
+//! its outcome program's to decide, and the third program's creation check refuses it), and no other Void is proven
+//! here: the caller leaves those positions unproven by name, as it does attempts above 0 (AttemptLive).
 //!
 //! Pure: no storage, no network, no clock.
 
 use econ_aggregation::sofi::{
-    self as sofi, aggregate_sofi_work, carry_statement, ladder_statement, with_signed_verdict, with_trader_parent, CarryBindWork,
-    CarryChainWork, CarryFactsWork, CarryWork, ConsumerWork, DuelPairWork, LadderDischargeWork, LadderHeadWork,
-    LadderIngestWork, SofiWork,
+    self as sofi, aggregate_sofi_work, carry_statement, ladder_statement, with_signed_verdict, with_trader_parent, CarryChainWork,
+    CarryFactsWork, CarryWork, LadderDischargeWork, LadderHeadWork, LadderIngestWork, SofiWork,
 };
 use econ_aggregation::{AggregateProof, EconomicClaims, EconomicKind, GuestVersion};
 use econ_prover::StableProver;
@@ -38,6 +39,7 @@ use vs::sofi_setups_program::{LegFetch, Trader};
 use vs::sofi_terms_program as tp;
 use vs::sofi_tpol_program as tq;
 use vs::sofi_val_program::{self as vp, Terms};
+use vs::sofi_verdict_program as vd;
 use vs::sofi_ws_program as ws;
 
 use super::engine::{put, take, Many, Node, Recorder, D32};
@@ -64,22 +66,13 @@ pub struct Leg {
     /// The owner's creation step statement's fields other than G, D, the position and X, in T's order: root_prev,
     /// root, manifest, od, C, signed, successor_addr, authority_position, authority_addr, witness_addr.
     pub creation_rest: [D32; 10],
-    /// A computed escrow leg's consumer inputs.
-    pub computed: Option<Computed>,
-}
-
-/// A computed escrow leg's consumer, as Core read it: the start cell's occupant, the match cell's (absent after a
-/// Withdraw), each exact bytes.
-#[derive(Clone, Debug)]
-pub struct Computed {
-    pub start: Vec<u8>,
-    pub matched: Option<Vec<u8>>,
 }
 
 /// What the ladder takes beside the carry's runs, each from Core's own objects, encoded as the research build's
 /// producer encodes them (`reserve_vectors` `ladder_put`): piece 4's inputs (`input`, `evidence`, `member`), each
 /// core's side (`ws`), the market vaults' policy objects and the named pre-balances (`objs`), each terms token's policy
-/// that is not pre-rooted (`tpols`), and the escrow leg's terms object (a computed or signed escrow release).
+/// that is not pre-rooted (`tpols`), and a signed escrow release's leg: its terms object and the verdict holding its
+/// verdict cell.
 #[derive(Clone, Debug)]
 pub struct LadderObjects {
     pub input: Vec<u8>,
@@ -88,7 +81,16 @@ pub struct LadderObjects {
     pub ws: Vec<u8>,
     pub objs: Vec<u8>,
     pub tpols: Vec<u8>,
-    pub escrow_terms: Option<Vec<u8>>,
+    pub signed: Option<SignedLeg>,
+}
+
+/// A signed escrow release's leg as Core read it: the vault's terms object, and the verdict holding the vault's
+/// verdict cell `K_verdict` with that cell's key, exact bytes.
+#[derive(Clone, Debug)]
+pub struct SignedLeg {
+    pub terms: Vec<u8>,
+    pub verdict: Vec<u8>,
+    pub verdict_cell: D32,
 }
 
 /// Everything a conditional carry at q is proven from.
@@ -109,16 +111,8 @@ pub struct ConditionalInputs {
     /// P's legs, in P's order.
     pub legs: Vec<Leg>,
     pub ladder: LadderObjects,
-    /// Whether Core resolved q Realized: only a realized carry is discharged by the ladder.
+    /// Whether Core resolved q Realized; else Void, proven only from a signed escrow verdict on another outcome.
     pub realized: bool,
-}
-
-/// P's escrow leg, if it names one: a computed one (its terms are Dc) or a signed one (its terms are an ingest of
-/// their own and F_bal's, and the leg's statement states Dv).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EscrowLeg {
-    Computed,
-    Signed,
 }
 
 /// A node of the legs' creations chain: a leg's values, or its statement.
@@ -160,7 +154,6 @@ struct Row {
     op: vp::Op,
     ev: vp::Ev,
     val: vp::Resolved,
-    dc_terms: Option<tp::Resolved>,
     ingests: Vec<(Ingest, Src)>,
 }
 
@@ -173,6 +166,7 @@ enum Src {
     Era,
     Bal(bl::Input),
     Terms(Vec<u8>, Vec<u8>),
+    Verdict(Vec<u8>, D32),
 }
 
 impl Row {
@@ -188,17 +182,16 @@ impl Row {
         }
     }
 
-    fn outcome(&self) -> Result<Vec<u8>, String> {
-        match &self.op.body {
-            vp::Body::Release { outcome, .. } => Ok(outcome.clone()),
-            _ => Err("an escrow leg's terms beside an operation that is not a release".into()),
-        }
+    /// Whether the row takes a signed escrow verdict on another outcome than the release's (`VerdictStanding::Lost`):
+    /// the one Void the ladder discharges.
+    fn verdict_lost(&self) -> bool {
+        self.ingests.iter().any(|(i, _)| matches!(i, Ingest::VerdictLost { .. }))
     }
 }
 
 /// The ladder's row from its objects (the research build's `sofi_ladder_rows::row_in`), refusing what the pieces'
 /// references refuse.
-fn row_of(claim: cp::Resolved, exercise_bytes: &[u8], l: &LadderObjects, escrow: Option<EscrowLeg>) -> Result<Row, String> {
+fn row_of(claim: cp::Resolved, exercise_bytes: &[u8], l: &LadderObjects) -> Result<Row, String> {
     let exercise = xp::resolve(exercise_bytes).map_err(|e| format!("the exercise: {e}"))?;
     let fid = claim.fulfillment_id;
     if !(l.member && exercise.parent_in_closure) {
@@ -276,32 +269,35 @@ fn row_of(claim: cp::Resolved, exercise_bytes: &[u8], l: &LadderObjects, escrow:
             }
         }
     }
-    let mut row = Row { claim, exercise, op, ev, val, dc_terms: None, ingests };
-    let mut signed_terms = None;
-    match (escrow, &l.escrow_terms) {
-        (None, None) => {}
-        (Some(leg), Some(terms)) => {
-            let label = row.outcome()?;
-            let m = tp::read_bytes(terms);
+    let mut row = Row { claim, exercise, op, ev, val, ingests };
+    let signed_terms = match &l.signed {
+        None => None,
+        Some(leg) => {
+            let (vault, label) = match &row.op.body {
+                vp::Body::Release { leg, outcome, .. } => (leg.vault, outcome.clone()),
+                _ => return Err("a signed escrow leg beside an operation that is not a release".into()),
+            };
+            let m = tp::read_bytes(&leg.terms);
             let f = tp::resolve(&m, &label).map_err(|e| format!("the escrow leg's terms: {e}"))?;
-            let signed = leg == EscrowLeg::Signed;
-            if signed {
-                let vault = match &row.op.body {
-                    vp::Body::Release { leg, .. } => leg.vault,
-                    _ => return Err("a signed escrow leg beside an operation that is not a release".into()),
-                };
-                row.ingests.push((Ingest::Terms { f: f.clone(), vault, bal: signed }, Src::Terms(m, label)));
-                signed_terms = Some(f);
+            // F_bal takes a signed leg's terms (they are its escrow terms below).
+            let bal = l.signed.is_some();
+            row.ingests.push((Ingest::Terms { f: f.clone(), vault, bal }, Src::Terms(m, label.clone())));
+            // The verdict holding the vault's verdict cell, its signatures verified: on the release's outcome
+            // (`VerdictStanding::Final`), or on another (`Lost`), then held to Dv through the release's outcome as
+            // F_terms holds it (its cells 10-14).
+            let v = vd::resolve(&leg.verdict, &leg.verdict_cell).map_err(|e| format!("the verdict at K_verdict: {e}"))?;
+            let i = if v.outcome == label {
+                Ingest::Verdict(v)
             } else {
-                row.dc_terms = Some(f);
-            }
+                Ingest::VerdictLost { f: v, release: f.fact_cells()[10..15].to_vec() }
+            };
+            row.ingests.push((i, Src::Verdict(leg.verdict.clone(), leg.verdict_cell)));
+            Some(f)
         }
-        _ => return Err("an escrow leg's terms without an escrow leg, or the other way".into()),
-    }
+    };
     let pe = xp::preimage_bytes(exercise_bytes).map_err(|e| format!("P(E): {e}"))?;
     let items = xp::balance_items_of(pe).map_err(|e| format!("the balance items: {e}"))?;
-    let escrow_terms = row.dc_terms.clone().or(signed_terms);
-    let input = bl::Input::from_items(row.claim.genesis, row.claim.device, &items, market_fact, escrow_terms, pres)
+    let input = bl::Input::from_items(row.claim.genesis, row.claim.device, &items, market_fact, signed_terms, pres)
         .map_err(|e| format!("F_bal's input: {e}"))?;
     let (_, list) = bl::rule(&input).map_err(|e| format!("F_bal: {e}"))?;
     let f = bl::Resolved::new(&input).map_err(|e| format!("F_bal: {e}"))?;
@@ -363,6 +359,11 @@ fn fact_run(rec: &mut Recorder, fid: &D32, i: &Ingest, src: &Src) -> Result<Opti
             got = Some(r.fact());
             Ok(p)
         })?,
+        Src::Verdict(b, cell) => run_of(rec, "ladder F_verdict", || {
+            let (r, _, p) = sofi::verdict::<StableProver>(b, cell).map_err(agg)?;
+            got = Some(r.fact());
+            Ok(p)
+        })?,
     };
     if got != fact {
         return Err("a piece's fact is not the reference's".into());
@@ -415,13 +416,10 @@ fn fetch(c: &ConditionalInputs, claim: &cp::Resolved) -> Result<(Trader, Vec<Leg
     Ok((trader, legs, parent))
 }
 
-/// The conditional carry at q of a Realized resolution, proven and discharged through its ladder to a carry owing
-/// nothing; with W's preimage for its record.
+/// The conditional carry at q, Realized or Void by Core's rule, proven and discharged through its ladder to a carry
+/// owing nothing; with W's preimage for its record.
 pub fn prove_conditional(c: &ConditionalInputs, rec: &mut Recorder) -> Result<(Node, Witness), String> {
     let claim = cp::resolve(&c.claim).map_err(|e| format!("the claim at K_root(q): {e}"))?;
-    if !c.realized {
-        return Err("q did not resolve Realized: the third program's ladder discharges a realized carry only".into());
-    }
     let ps = c.parent.0.economic.ok_or("the trader's carry at P states nothing")?;
     if (ps.kind, ps.owed, ps.position) != (EconomicKind::Carry, D32::default(), claim.precommit_position) {
         return Err("the trader's parent is not its carry at P owing nothing".into());
@@ -429,16 +427,14 @@ pub fn prove_conditional(c: &ConditionalInputs, rec: &mut Recorder) -> Result<(N
     if c.legs.is_empty() || c.legs.len() > MAX_LEGS {
         return Err(format!("{} legs", c.legs.len()));
     }
-    let computed = c.legs.iter().filter(|l| l.computed.is_some()).count();
-    if computed > 1 || (computed == 1 && c.legs[0].computed.is_none()) {
-        return Err("a computed escrow leg other than the first".into());
+    let row = row_of(claim.clone(), &c.exercise, &c.ladder)?;
+    if c.realized == row.verdict_lost() {
+        return Err(if c.realized {
+            "q resolved Realized over a signed escrow verdict on another outcome".into()
+        } else {
+            "q resolved Void, which the third program proves only from a signed escrow verdict on another outcome".into()
+        });
     }
-    let escrow = match (computed, &c.ladder.escrow_terms) {
-        (1, _) => Some(EscrowLeg::Computed),
-        (_, Some(_)) => Some(EscrowLeg::Signed),
-        (_, None) => None,
-    };
-    let row = row_of(claim.clone(), &c.exercise, &c.ladder, escrow)?;
     let dv = row.terms_verdict();
 
     // The three runs.
@@ -462,86 +458,33 @@ pub fn prove_conditional(c: &ConditionalInputs, rec: &mut Recorder) -> Result<(N
         return Err("the setups are not read under the trader's history at P".into());
     }
 
-    // The legs' creations, each T the owner's creation step's; a computed leg's consumer.
-    let mut creations: Vec<ca::Creation> = c.legs.iter().map(|l| ca::Creation::of_head(&l.creation_head, l.creation_rest)).collect();
+    // The legs' creations, each T the owner's creation step's.
+    let creations: Vec<ca::Creation> = c.legs.iter().map(|l| ca::Creation::of_head(&l.creation_head, l.creation_rest)).collect();
     for cr in &creations {
         ca::check_creation(cr, &c.pinned).map_err(|e| format!("a leg's creation: {e}"))?;
     }
-    let parent_carry = c.parent.clone();
-    let end = with_trader_parent(1, ps, || -> Result<Node, String> {
-        let values0 = |rec: &mut Recorder, vs: &ca::Vaults| {
-            let w = CarryChainWork { setups: &sr, vaults: vs, leg: 0, child: 0 };
-            node(rec, "conditional values 0+P", &[setups_run.clone(), parent_carry.clone()], SofiWork::CarryValues(&w))
-        };
-        match &c.legs[0].computed {
-            Some(given) => {
-                let label = row.outcome()?;
-                let terms = c.ladder.escrow_terms.as_ref().ok_or("a computed leg without its terms")?;
-                let duel = |rec: &mut Recorder, occupant: &[u8]| {
-                    let mut res = None;
-                    let run = run_of(rec, "conditional duel", || {
-                        let (r, _, p) = sofi::duel::<StableProver>(occupant).map_err(agg)?;
-                        res = Some(r);
-                        Ok(p)
-                    })?;
-                    Ok::<_, String>((res.ok_or("the duel")?, run))
-                };
-                let (sres, srun) = duel(rec, &given.start)?;
-                let mres = match &given.matched {
-                    Some(m) => Some(duel(rec, m)?),
-                    None => None,
-                };
-                let m = tp::read_bytes(terms);
-                let mut tres = None;
-                let trun = run_of(rec, "conditional terms", || {
-                    let (r, _, p) = sofi::terms::<StableProver>(&m, &label).map_err(agg)?;
-                    tres = Some(r);
-                    Ok(p)
-                })?;
-                let consumer = ca::Consumer { start: sres, matched: mres.as_ref().map(|m| m.0.clone()), terms: tres.ok_or("the terms")? };
-                creations[0].consumer = Some(consumer.clone());
-                let vs = ca::Vaults { pinned: c.pinned, creations: creations.clone() };
-                let mut kids = vec![srun];
-                let matched = mres.map(|m| m.1);
-                let has_match = matched.is_some();
-                kids.extend(matched);
-                let pw = DuelPairWork { consumer: &consumer, children: (0, has_match.then_some(1)) };
-                let pair = node(rec, "conditional duel pair", &kids, SofiWork::DuelPair(&pw))?;
-                let cw = ConsumerWork { consumer: &consumer, children: [0, 1] };
-                let cons = node(rec, "conditional consumer", &[pair, trun], SofiWork::Consumer(&cw))?;
-                let values = values0(rec, &vs)?;
-                let bw = CarryBindWork { setups: &sr, vaults: &vs, leg: 0, children: [0, 1] };
-                let bind = node(rec, "conditional binding", &[values, cons], SofiWork::CarryBind(&bw))?;
-                let w = CarryChainWork { setups: &sr, vaults: &vs, leg: 0, child: 0 };
-                node(rec, "conditional statement 0", &[bind], SofiWork::CarryStatement(&w))
-            }
-            None => {
-                let vs = ca::Vaults { pinned: c.pinned, creations: creations.clone() };
-                let chain = |rec: &mut Recorder| -> Result<Node, String> {
-                    // The first leg's values node is the one over the parent; each leg after it has its own.
-                    let mut at = values0(rec, &vs)?;
-                    let nodes = (0..vs.creations.len()).flat_map(|leg| {
-                        let values = (leg > 0).then_some((leg, ChainNode::Values));
-                        values.into_iter().chain([(leg, ChainNode::Statement)])
-                    });
-                    for (leg, which) in nodes {
-                        let w = CarryChainWork { setups: &sr, vaults: &vs, leg, child: 0 };
-                        let (work, stage) = match which {
-                            ChainNode::Statement => (SofiWork::CarryStatement(&w), format!("conditional statement {leg}")),
-                            ChainNode::Values => (SofiWork::CarryValues(&w), format!("conditional values {leg}")),
-                        };
-                        at = node(rec, &stage, &[at], work)?;
-                    }
-                    Ok(at)
-                };
-                match escrow {
-                    Some(EscrowLeg::Signed) => with_signed_verdict(dv, || chain(rec)),
-                    _ => chain(rec),
-                }
-            }
-        }
-    })?;
     let vs = ca::Vaults { pinned: c.pinned, creations };
+    let parent_carry = c.parent.clone();
+    let end = with_trader_parent(1, ps, || {
+        with_signed_verdict(dv, || -> Result<Node, String> {
+            // The first leg's values node is the one over the parent; each leg after it has its own.
+            let w = CarryChainWork { setups: &sr, vaults: &vs, leg: 0, child: 0 };
+            let mut at = node(rec, "conditional values 0+P", &[setups_run.clone(), parent_carry.clone()], SofiWork::CarryValues(&w))?;
+            let nodes = (0..vs.creations.len()).flat_map(|leg| {
+                let values = (leg > 0).then_some((leg, ChainNode::Values));
+                values.into_iter().chain([(leg, ChainNode::Statement)])
+            });
+            for (leg, which) in nodes {
+                let w = CarryChainWork { setups: &sr, vaults: &vs, leg, child: 0 };
+                let (work, stage) = match which {
+                    ChainNode::Statement => (SofiWork::CarryStatement(&w), format!("conditional statement {leg}")),
+                    ChainNode::Values => (SofiWork::CarryValues(&w), format!("conditional values {leg}")),
+                };
+                at = node(rec, &stage, &[at], work)?;
+            }
+            Ok(at)
+        })
+    })?;
 
     // The carry.
     let fw = CarryFactsWork { claim: &claim, exercise: &xr, children: [0, 1] };
@@ -569,9 +512,9 @@ pub fn prove_conditional(c: &ConditionalInputs, rec: &mut Recorder) -> Result<(N
         return Err("F_val is not the reference's".into());
     }
     let k = want;
-    let head = LadderHeadWork { carry: &k, claim: &row.claim, exercise: &row.exercise, val: &row.val, dc_terms: row.dc_terms.as_ref(), children: [0, 1] };
+    let head = LadderHeadWork { carry: &k, claim: &row.claim, exercise: &row.exercise, val: &row.val, children: [0, 1] };
     let mut at = node(rec, "ladder head", &[kp.clone(), vrun], SofiWork::LadderHead(&head))?;
-    let mut state = ld::head(&ld::Head { carry: &k, claim: &row.claim, exercise: &row.exercise, val: &row.val, dc_terms: row.dc_terms.as_ref() })
+    let mut state = ld::head(&ld::Head { carry: &k, claim: &row.claim, exercise: &row.exercise, val: &row.val })
         .map_err(|e| format!("the ladder's head: {e}"))?;
     if at.0.economic != Some(ladder_statement(&state)) {
         return Err("the ladder's head is not the reference's state".into());

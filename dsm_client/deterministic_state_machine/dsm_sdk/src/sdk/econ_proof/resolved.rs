@@ -4,10 +4,14 @@
 //! admits the position (`sofi_advance::resolve_pending_position`, right after `admit_resolved_sofi_position`): the
 //! claim this device registered at `K_root(q)` (F, signed, and the P it names), the exercise its resolution stood on,
 //! each leg's setup as Core's evidence holds it and the claim this device registered at the setup's position, each
-//! leg's vault's owner, creation position and `T` as the accepted genesis keeps them, a computed escrow leg's start
-//! and match occupants as native resolution read them, and the ladder's objects from the evidence Core established the
-//! facts over ([`super::sofi_enc`]). Nothing here is read from the network except a computed leg's cells, through the
-//! same verifier call native resolution made, whose final reads it kept.
+//! leg's vault's owner, creation position and `T` as the accepted genesis keeps them, a signed escrow release's terms
+//! and the verdict holding its verdict cell as native resolution read it, and the ladder's objects from the evidence
+//! Core established the facts over ([`super::sofi_enc`]). Nothing here is read from the network: the verdict cell is
+//! read through the same verifier call native resolution made, whose final reads it kept.
+//!
+//! Proven: Realized, and Void when a signed escrow leg's verdict is on another outcome than the release's. Left
+//! unproven by name: a computed escrow release (no carry: its branch is its outcome program's to decide), any other
+//! Void, and an attempt above zero (AttemptLive).
 //!
 //! What the job adds on the prover thread ([`super::job`]): the trader's carry at P, its history entries and authority,
 //! and each leg's owner's creation step fields, read by the addresses the owner's carry and manifest name, as Core's
@@ -20,7 +24,7 @@ use dsm::sofi::resolve::{SofiReads, Verifier};
 use dsm::sofi::validation::{VaultLeafPre, VaultTerms};
 use dsm::sofi::wire::{SettlementBody, TraderFulfillmentBody, TraderPrecommitBody, ValidationRef};
 
-use super::conditional::{Computed, LadderObjects};
+use super::conditional::{LadderObjects, SignedLeg};
 use super::engine::D32;
 use super::sofi_enc;
 
@@ -41,7 +45,6 @@ pub struct LegCapture {
     pub create_position: u64,
     /// `T`, the step statement of the owner's carry the genesis was accepted through, as kept with the genesis.
     pub statement: D32,
-    pub computed: Option<Computed>,
 }
 
 /// Everything captured at the admission of a resolved SoFi position, or why its carry is left unproven.
@@ -54,16 +57,19 @@ pub struct Capture {
     pub precommit_position: u64,
     pub legs: Vec<LegCapture>,
     pub ladder: LadderObjects,
-    /// Whether Core resolved the position Realized (a capture is made of no other).
+    /// Whether Core resolved the position Realized; else Void by a signed escrow verdict on another outcome.
     pub realized: bool,
 }
 
 /// Why a resolved position's carry is not proven: a position the third program does not carry here, by name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Unproven {
-    /// Core resolved the position Void: only a Realized resolution is proven (the AttemptLive and Void decisions are
-    /// the owner's).
-    Void,
+    /// The release's vault is a computed escrow vault: a computed escrow position has no conditional carry (its branch
+    /// is its outcome program's to decide, which no carry proves), and a receiver refuses it.
+    ComputedEscrow { vault_id: D32 },
+    /// Core resolved the position Void other than by a signed escrow verdict on another outcome, the one Void the
+    /// third program proves.
+    VoidNotByVerdict,
     /// F names an attempt above zero for a leg: AttemptLive is pending with the owner.
     AttemptAboveZero { vault_id: D32, attempt: u64 },
 }
@@ -71,7 +77,14 @@ pub enum Unproven {
 impl core::fmt::Display for Unproven {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Void => f.write_str("a SoFi position Core resolved Void, which the conditional carry is not proven for"),
+            Self::ComputedEscrow { .. } => f.write_str(
+                "a SoFi position releasing a computed escrow vault, which has no conditional carry: its branch is its \
+                 outcome program's to decide, which no carry proves",
+            ),
+            Self::VoidNotByVerdict => f.write_str(
+                "a SoFi position Core resolved Void other than by a signed escrow verdict on another outcome, the one \
+                 Void the conditional carry is proven for",
+            ),
             Self::AttemptAboveZero { attempt, .. } => write!(
                 f,
                 "a SoFi position whose fulfillment names attempt {attempt} for a leg (AttemptLive, pending with the owner)"
@@ -115,20 +128,8 @@ fn setup_claim(position: u64, claim_ref: &D32) -> Result<Vec<u8>, String> {
     Ok(claim)
 }
 
-/// A computed escrow leg's start and match occupants, through the verifier call native resolution made for the
-/// release (`read_computed_cells`): the cells it read final are kept, so nothing is read again.
-fn computed_of<R: SofiReads + ?Sized>(verifier: &Verifier<'_, R>, terms: &dsm::sofi::wire::ComputedEscrowTerms) -> Result<Computed, String> {
-    let read = verifier
-        .read_computed_cells(terms)
-        .map_err(|e| format!("the computed cells: {e:?}"))?
-        .map_err(|e| format!("the computed cells are not established: {e:?}"))?;
-    let start = read.start().value().ok_or("no occupant holds the start cell")?.to_vec();
-    let matched = read.matched().map(|m| m.value().map(<[u8]>::to_vec).ok_or("no occupant holds the match cell")).transpose()?;
-    Ok(Computed { start, matched })
-}
-
-/// The capture of a position Core resolved, from the objects its resolution stood on; Void and attempts above zero
-/// are left unproven by name.
+/// The capture of a position Core resolved, from the objects its resolution stood on; a computed escrow release, a
+/// Void not by a signed escrow verdict on another outcome, and attempts above zero are left unproven by name.
 pub fn capture<R: SofiReads + ?Sized>(
     verifier: &Verifier<'_, R>,
     pinned: D32,
@@ -138,19 +139,30 @@ pub fn capture<R: SofiReads + ?Sized>(
     established: &Established,
     realized: bool,
 ) -> Made {
-    if !realized {
-        return Made::Unproven(Unproven::Void);
-    }
     if let Some(a) = fulfillment.body.attempts().iter().find(|a| a.attempt > 0) {
         return Made::Unproven(Unproven::AttemptAboveZero { vault_id: a.vault_id, attempt: a.attempt });
     }
-    match capture_realized(verifier, pinned, precommit, fulfillment, exercise, established, realized) {
-        Ok(c) => Made::Capture(Box::new(c)),
+    match capture_resolved(verifier, pinned, precommit, fulfillment, exercise, established, realized) {
+        Ok(Ok(c)) => Made::Capture(Box::new(c)),
+        Ok(Err(why)) => Made::Unproven(why),
         Err(why) => Made::Failed(why),
     }
 }
 
-fn capture_realized<R: SofiReads + ?Sized>(
+/// The verdict holding a signed escrow release's verdict cell, through the verifier call native resolution made for
+/// the release (`read_verdict_cell`): the cell it read final is kept, so nothing is read again. Its exact bytes and
+/// its outcome.
+fn verdict_of<R: SofiReads + ?Sized>(verifier: &Verifier<'_, R>, verdict_cell: &D32) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let read = verifier
+        .read_verdict_cell(verdict_cell)
+        .map_err(|e| format!("the verdict cell: {e:?}"))?
+        .map_err(|e| format!("the verdict cell is not established: {e:?}"))?;
+    let bytes = read.value().ok_or("no verdict holds the verdict cell")?.to_vec();
+    let outcome = read.verdict().ok_or("no verdict holds the verdict cell")?.outcome().to_vec();
+    Ok((bytes, outcome))
+}
+
+fn capture_resolved<R: SofiReads + ?Sized>(
     verifier: &Verifier<'_, R>,
     pinned: D32,
     precommit: &TraderPrecommitBody,
@@ -158,18 +170,21 @@ fn capture_realized<R: SofiReads + ?Sized>(
     exercise: &RecognizedExercise,
     established: &Established,
     realized: bool,
-) -> Result<Capture, String> {
+) -> Result<Result<Capture, Unproven>, String> {
     let Established::Facts(facts) = established else {
-        return Err("a realized position whose exercise was refuted in hand".into());
+        if realized {
+            return Err("a realized position whose exercise was refuted in hand".into());
+        }
+        return Ok(Err(Unproven::VoidNotByVerdict));
     };
     let (pe, ev) = (facts.preimage(), facts.evidence());
     let claim = registered_claim(precommit, fulfillment)?;
     let closure = pe.settlement().closure().refs();
-    let release_vault = match pe.settlement() {
-        SettlementBody::Release { vault_id, .. } => Some(*vault_id),
+    let release = match pe.settlement() {
+        SettlementBody::Release { vault_id, verdict_cell, outcome, .. } => Some((*vault_id, *verdict_cell, outcome.clone())),
         _ => None,
     };
-    let mut escrow_terms = None;
+    let mut signed = None;
     let mut legs = Vec::with_capacity(precommit.legs().len());
     for leg in precommit.legs() {
         let setup = ev.setups.get(&leg.setup_ref).ok_or("a leg's setup is not in Core's evidence")?.clone();
@@ -184,16 +199,24 @@ fn capture_realized<R: SofiReads + ?Sized>(
         {
             return Err("the kept genesis names another creation than its owner's".into());
         }
-        let mut computed = None;
-        if release_vault == Some(leg.vault_id) {
+        if let Some((vault_id, verdict_cell, outcome)) = release.as_ref().filter(|(v, ..)| *v == leg.vault_id) {
             let Some(VaultLeafPre::State(s)) = ev.vault_leaves.get(&(leg.vault_id, dsm::sofi::derive::vault_state_key(&leg.vault_id))) else {
                 return Err("the release's vault state is not in Core's evidence".into());
             };
-            let terms = VaultTerms::resolve(ev, s).map_err(|e| format!("the release's terms: {e:?}"))?;
-            escrow_terms = Some(ev.objects.get(&s.release_policy).ok_or("the release's terms object is not in Core's evidence")?.clone());
-            if let VaultTerms::Computed(t) = terms {
-                computed = Some(computed_of(verifier, &t)?);
+            match VaultTerms::resolve(ev, s).map_err(|e| format!("the release's terms: {e:?}"))? {
+                VaultTerms::Computed(_) => return Ok(Err(Unproven::ComputedEscrow { vault_id: *vault_id })),
+                VaultTerms::Market(_) => return Err("a release against a market vault".into()),
+                VaultTerms::Escrow(_) => {}
             }
+            let terms = ev.objects.get(&s.release_policy).ok_or("the release's terms object is not in Core's evidence")?.clone();
+            let (verdict, held) = verdict_of(verifier, verdict_cell)?;
+            if realized != (held == *outcome) {
+                if realized {
+                    return Err("a realized release whose verdict cell holds a verdict on another outcome".into());
+                }
+                return Ok(Err(Unproven::VoidNotByVerdict));
+            }
+            signed = Some(SignedLeg { terms, verdict, verdict_cell: *verdict_cell });
         }
         legs.push(LegCapture {
             vault_id: leg.vault_id,
@@ -205,10 +228,13 @@ fn capture_realized<R: SofiReads + ?Sized>(
             owner_device: kept.owner.device_id,
             create_position: kept.owner.position,
             statement: kept.owner.statement,
-            computed,
         });
     }
-    // A realized position's trader core folds (else Core's validation is Invalid: RealizeRootIsNotTheFold).
+    // A Void the third program proves is a signed escrow verdict on another outcome.
+    if !realized && signed.is_none() {
+        return Ok(Err(Unproven::VoidNotByVerdict));
+    }
+    // A resolved position's trader core folds (else Core's validation is Invalid: RealizeRootIsNotTheFold).
     let fold = dsm::sofi::validation::realize_root(pe.trader_core(), precommit.external_commitment())
         .map_err(|e| format!("the trader core's fold: {e:?}"))?;
     let (objs, tpols) = sofi_enc::ladder_objects(pe, ev)?;
@@ -219,9 +245,9 @@ fn capture_realized<R: SofiReads + ?Sized>(
         ws: sofi_enc::ws_records(pe, ev)?,
         objs,
         tpols,
-        escrow_terms,
+        signed,
     };
-    Ok(Capture {
+    Ok(Ok(Capture {
         claim,
         exercise: exercise.bytes().to_vec(),
         pinned,
@@ -229,5 +255,5 @@ fn capture_realized<R: SofiReads + ?Sized>(
         legs,
         ladder,
         realized,
-    })
+    }))
 }
