@@ -257,9 +257,40 @@ pub struct Finality {
     pub seed: D32,
     /// `entry_digest(value)`.
     pub value_id: D32,
-    /// The entry digests of the values of the position-0 copies the leader holds before the link, in arrival order:
-    /// each must be refused by the cell's recognizer.
-    pub refused_owed: Vec<D32>,
+    /// The position-0 copies the leader holds before the link, in arrival order, each its value's entry digest and
+    /// leading bytes: each must be refused by the cell's recognizer (the ladder's refusal ingest checks the bytes).
+    pub refused_owed: Vec<Owed>,
+}
+
+/// A refused copy F_cell owes: its value's entry id and its leading bytes (at most two), the bytes every recognizer
+/// reads the value's class from first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Owed {
+    pub id: D32,
+    pub head: Vec<u8>,
+}
+
+impl Owed {
+    pub fn of(value: &[u8]) -> Self {
+        Owed { id: fact::entry_digest(value), head: value[..value.len().min(2)].to_vec() }
+    }
+
+    /// The leading bytes as one cell's 16 bytes: the bytes (zero past them), their count at byte 2, zeros.
+    pub fn head_bytes(&self) -> [u8; 16] {
+        let mut b = [0u8; 16];
+        b[..self.head.len()].copy_from_slice(&self.head);
+        b[2] = self.head.len() as u8;
+        b
+    }
+
+    pub fn head_cell(&self) -> F128 {
+        cell(&self.head_bytes())
+    }
+}
+
+/// The refusals owed after `o` and one more: `H(TAG_OWED || 0 || o || id || head bytes)`.
+pub fn owed_next(o: &D32, w: &Owed) -> D32 {
+    h(TAG_OWED, &[o, &w.id, &w.head_bytes()])
 }
 
 /// The running hashes after each entry, from `h_0` of the cell, over the entries' digests.
@@ -290,9 +321,9 @@ pub fn reading(r: &Reading) -> Checked<Finality> {
     let mut refused_owed = Vec::new();
     for e in &r.leader.before {
         if let Some(v) = leader_copy_value(ns, key, seat(0), e) {
-            let id = fact::entry_digest(v);
-            require(id != value_id, "an earlier copy at the leader carries the value")?;
-            refused_owed.push(id);
+            let owed = Owed::of(v);
+            require(owed.id != value_id, "an earlier copy at the leader carries the value")?;
+            refused_owed.push(owed);
         }
     }
     let leader_copy = copy_bytes(ns, key, &r.value, seat(0), 0, None);
@@ -571,8 +602,8 @@ const TAG_LEAF_KEY: &[u8] = b"DSM/storage/cell-leaf-key/v1";
 const TAG_COMMIT: &[u8] = b"DSM/storage/bytecommit/v1";
 /// The read's first byte in M (cell 0 zero).
 pub const M_OFF: u64 = 16;
-/// The tag of the refusals owed: `o_(k+1) = H(tag || 0 || o_k || id_k)`, `o_0` zero.
-pub const TAG_OWED: &[u8] = b"DSM/economic-proof/sofi-cell/refused-owed/v1";
+/// The tag of the refusals owed: `o_(k+1) = H(tag || 0 || o_k || id_k || head_k)` ([`owed_next`]), `o_0` zero.
+pub const TAG_OWED: &[u8] = b"DSM/economic-proof/sofi-cell/refused-owed/v2";
 /// The state's cells (`CE_STW`).
 pub const STATE_CELLS: usize = 60;
 /// The most value bytes one segment reads (two streams take each).
@@ -665,9 +696,9 @@ pub mod at {
     pub const DONE: u8 = 6;
 }
 
-/// The refusals owed over `ids` in order: zero for none, else `H(TAG_OWED || 0 || previous || id)` folded.
-pub fn owed_digest(ids: &[D32]) -> D32 {
-    ids.iter().fold([0; 32], |o, id| h(TAG_OWED, &[&o, id]))
+/// The refusals owed over `owed` in order: zero for none, else [`owed_next`] folded.
+pub fn owed_digest(owed: &[Owed]) -> D32 {
+    owed.iter().fold([0; 32], |o, w| owed_next(&o, w))
 }
 
 /// F_cell's digest of a reading: BLAKE3 of the fact's key, the set's id, the namespace's BLAKE3, key, seed, the
@@ -959,7 +990,7 @@ pub fn read_bytes_as(r: &Reading, classes: Option<&[Class]>) -> Option<Cell> {
         rh.push(fact::running_hash_next(rh.last()?, &fact::entry_digest(e)));
         let o = *ow.last()?;
         ow.push(match (class, leader_copy_value(ns, key, seat(0), e)) {
-            (Class::Copy | Class::Empty, Some(v)) => h(TAG_OWED, &[&o, &fact::entry_digest(v)]),
+            (Class::Copy | Class::Empty, Some(v)) => owed_next(&o, &Owed::of(v)),
             _ => o,
         });
     }

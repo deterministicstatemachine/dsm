@@ -564,12 +564,18 @@ fn the_economic_program_is_pinned() {
 /// 10): F_refusal's id folded into state cells 35-36 as F_cell folds its refusals owed, its kind in cell 37; `ld_cell`
 /// requires F_cell's refusals owed to equal that fold, of its kind, and clears both. 366,664 instructions (372,643
 /// compiled for 2^19). Was 09d1f97acdb9227047302cb072fab24b16d9b23932615e871a8187ac878f4fc3.
+///
+/// Re-pinned with the refusal reader taken out (no mark 44, no `sp_rf`): the cell reader folds each refused copy's
+/// value's head cell (its first bytes, at most two, and their count) beside its id into F_cell's refusals owed, the
+/// value read once; `ld_refusal` takes one owed copy with no child, its id and head cell hinted, `rf_refused`
+/// (`guests/sofi_refusal.py`) holding the head to no head of the kind's, folded as F_cell folds. 366,205 instructions
+/// (372,184 compiled for 2^19). Was 712e485cecb46896909302c6c195c7377ff54c56701ff8812ea9a71afda11429.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "712e485cecb46896909302c6c195c7377ff54c56701ff8812ea9a71afda11429";
+const THIRD_PROGRAM_IV: &str = "76b981ede2c29b115d880074f178746e2c442f2def1d046b5f209356b8b825b6";
 
 const SECOND_PROGRAM_IV: &str = "e2991da8a2b620f20de3ec323c0fd5651f3295f9795c94fa3c80b70c4eedfddf";
 

@@ -292,10 +292,19 @@ fn forged_discharge(name: &str, k: &ca::Carry, kp: &Proven, state: &ld::State, a
 /// The ladder's state after the head and the facts (`states[n]`, n facts), then `cells` (each with its run) taken by
 /// honest ingests: the last state and its node.
 fn with_cells(name: &str, from: &(ld::State, Proven), cells: &[(Ingest, Proven)]) -> (ld::State, Proven) {
+    let ingests: Vec<(Ingest, Option<Proven>)> = cells.iter().map(|(i, p)| (i.clone(), Some(p.clone()))).collect();
+    with_ingests(name, from, &ingests)
+}
+
+/// As [`with_cells`], each ingest with its fact's run or none (a refusal).
+fn with_ingests(name: &str, from: &(ld::State, Proven), ingests: &[(Ingest, Option<Proven>)]) -> (ld::State, Proven) {
     let (mut s, mut at) = from.clone();
-    for (j, (i, run)) in cells.iter().enumerate() {
-        let (p, _, _) = ingest(&s, at, i, Some(run.clone()), false).unwrap_or_else(|e| panic!("{name}: cell {j}: {e}"));
-        s = ld::apply(&s, i).expect("the reference takes the cell");
+    for (j, (i, run)) in ingests.iter().enumerate() {
+        let (p, st, ms) = ingest(&s, at, i, run.clone(), false).unwrap_or_else(|e| panic!("{name}: ingest {j}: {e}"));
+        if matches!(i, Ingest::Refusal(_)) {
+            eprintln!("TR {name:16} refusal ingest: committed={} margin={} memory={} prove_ms={ms}", st.total_committed, GATE - st.total_committed, st.memory_used);
+        }
+        s = ld::apply(&s, i).expect("the reference takes the ingest");
         at = p;
     }
     (s, at)
@@ -304,12 +313,13 @@ fn with_cells(name: &str, from: &(ld::State, Proven), cells: &[(Ingest, Proven)]
 /// Busy leaders over the ladder after its facts (`from`, the state before the cells):
 /// - every cell's busy reading with its refused copy replaced by another seat's copy (`lr::busy_unowed`, owing nothing)
 ///   proven by the cell reader and taken: the carry discharges owing nothing;
-/// - Core's own busy reading of every cell (each owing its refused copy) proven by the cell reader, each taken after
-///   F_refusal of its refused copy's value (the refusal reader, mark 44): the carry discharges owing nothing;
-/// - the cell with the shortest value: its busy reading taken without its refusal is refused by constraint at its
-///   ingest (`ld_cell`); its refusal's run offered in place of its F_cell is refused by constraint (`ca_child`: its
-///   mark is 44, not 42); a
-///   refusal of the value Core reads there (forged, either byte named) has no proof.
+/// - Core's own busy reading of every cell (each owing its refused copy, its id and head) proven by the cell reader,
+///   each taken after the refusal ingest of that copy (no child; its head no head of the cell kind's): the carry
+///   discharges owing nothing;
+/// - the cell with the shortest value, refused by constraint: its busy reading taken without its refusal (`ld_cell`);
+///   its refusal taken in place of the cell and the rest (the discharge: the cells still owed); its refusal with another head named
+///   (refused at its kind too: the cell's ingest, `ld_cell`, the fold not F_cell's); its refusal naming a head of its
+///   kind's, the head of the value Core accepts there, either byte named (`rf_refused`).
 /// Returns the reference's refusal of the busy cell taken without its refusal.
 fn busy_cells(name: &str, r: &lr::Row, k: &ca::Carry, kp: &Proven, from: &(ld::State, Proven), tally: &mut Tally) -> &'static str {
     let un: Vec<(Ingest, Proven)> = r
@@ -334,56 +344,71 @@ fn busy_cells(name: &str, r: &lr::Row, k: &ca::Carry, kp: &Proven, from: &(ld::S
 
     // Core's own busy readings, each taken after its refusal.
     let mut owing: Vec<(Ingest, Proven)> = Vec::new();
-    let mut refusals: Vec<(Ingest, Proven)> = Vec::new();
+    let mut refusals: Vec<rf::Refusal> = Vec::new();
     for (j, b) in r.busy.iter().enumerate() {
         let (fin, _, p) = crate::sofi::cell::<StableProver>(b).unwrap_or_else(|e| panic!("{name}: Core's busy cell {j}: {e}"));
         assert_eq!(fin.refused_owed.len(), 1, "{name}: Core's busy cell {j} owes its refused copy");
         tally.runs(name, "run F_cell (busy, owing)", &p);
         let kind = ld::cell_kind(&fin.namespace).expect("a kind");
         let owed = rf::owed_values(b).expect("the leader's route");
-        let (refusal, _, rp) = crate::sofi::refusal::<StableProver>(kind, &owed[0]).unwrap_or_else(|e| panic!("{name}: busy cell {j}'s refusal: {e}"));
-        assert_eq!(refusal.value_id, fin.refused_owed[0], "{name}: busy cell {j}'s refusal is of the id it owes");
-        tally.runs(name, "run F_refusal", &rp);
-        refusals.push((Ingest::Refusal(refusal), rp.run().clone()));
+        let refusal = rf::refused(kind, &owed[0]).unwrap_or_else(|e| panic!("{name}: busy cell {j}'s refusal: {e:?}"));
+        assert_eq!(refusal.owed, fin.refused_owed[0], "{name}: busy cell {j}'s refusal is of the copy it owes");
+        refusals.push(refusal);
         owing.push((Ingest::Cell(fin), p.run().clone()));
     }
-    let mut taken: Vec<(Ingest, Proven)> = Vec::new();
-    for (x, c) in refusals.iter().zip(&owing) {
-        taken.push(x.clone());
-        taken.push(c.clone());
+    let mut taken: Vec<(Ingest, Option<Proven>)> = Vec::new();
+    for (x, (c, p)) in refusals.iter().zip(&owing) {
+        taken.push((Ingest::Refusal(x.clone()), None));
+        taken.push((c.clone(), Some(p.clone())));
     }
-    let (st, at) = with_cells(name, from, &taken);
+    let (st, at) = with_ingests(name, from, &taken);
     let dw = LadderDischargeWork { carry: k, state: &st, children: [0, 1] };
     let (out, s, ms) = node(vec![kp.clone(), at], SofiWork::LadderDischarge(&dw), false).unwrap_or_else(|e| panic!("{name}: the discharge over Core's busy cells: {e}"));
     tally.add(name, "discharge (Core's busy cells, refusals taken)", &s, ms);
     assert_eq!(out.0.economic, Some(want), "{name}: over Core's busy cells, each refusal taken, the carry owes nothing");
 
-    // The cell with the shortest value: without its refusal; its refusal's run as its F_cell; a forged refusal of its
-    // value.
+    // The cell with the shortest value.
     let j = (0..r.busy.len()).min_by_key(|&j| r.busy[j].value.len()).expect("a cell");
     let (s0, a0) = with_cells(name, from, &un[..j]);
+    let refused_at = |what: &str, out: Result<(Proven, Stats, u128), AggregateError>, place: &str| {
+        assert!(matches!(out, Err(AggregateError::ProvingFailed)), "{name}: busy cell {j}, {what}: {:?}", out.err());
+        let fault = crate::node::take_last_proving_error().expect("the prover's words");
+        assert!(fault.contains(place), "{name}: busy cell {j}, {what}: refused in {place}: {fault}");
+    };
+    let _ = crate::node::take_last_proving_error();
+    // Without its refusal.
     let bad = owing[j].0.clone();
     let why = ld::apply(&s0, &bad).expect_err("a refusal owed");
-    let _ = crate::node::take_last_proving_error();
-    let out = ingest(&s0, a0.clone(), &bad, Some(owing[j].1.clone()), true);
-    assert!(matches!(out, Err(AggregateError::ProvingFailed)), "{name}: Core's busy cell {j}: {:?}", out.err());
-    let fault = crate::node::take_last_proving_error().expect("the prover's words");
-    assert!(fault.contains("in ld_cell"), "{name}: Core's busy cell {j} refused in ld_cell: {fault}");
-    let (s1, a1) = with_cells(name, &(s0, a0), &refusals[j..=j]);
-    assert!(ld::apply(&s1, &bad).is_ok(), "{name}: the reference takes the cell after its refusal");
-    let out = ingest(&s1, a1, &bad, Some(refusals[j].1.clone()), true);
-    assert!(matches!(out, Err(AggregateError::ProvingFailed)), "{name}: busy cell {j}'s refusal as its F_cell: {:?}", out.err());
-    let fault = crate::node::take_last_proving_error().expect("the prover's words");
-    assert!(fault.contains("in ca_child"), "{name}: busy cell {j}'s refusal as its F_cell refused in ca_child (mark 44, not 42): {fault}");
-    let kind = ld::cell_kind(&r.busy[j].namespace).expect("a kind");
-    let value = &r.busy[j].value;
-    let fact = rf::Refusal { kind, value_id: vault_step::fact::entry_digest(value) }.fact();
-    for d in [0, 1] {
-        let out = crate::sofi::refusal_claimed::<StableProver>(kind, value, fact, Some(d));
-        assert!(matches!(out, Err(AggregateError::ProvingFailed)), "{name}: a forged refusal of Core's value at cell {j} (d {d}): {:?}", out.err());
+    refused_at("without its refusal", ingest(&s0, a0.clone(), &bad, Some(owing[j].1.clone()), true), "in ld_cell");
+    // Its refusal in place of the cell: the cell still owed at the discharge.
+    let mine = Ingest::Refusal(refusals[j].clone());
+    let (s1, a1) = with_ingests(name, &(s0.clone(), a0.clone()), &[(mine, None)]);
+    assert_eq!(forged_discharge(name, k, kp, &s1, a1, "a busy cell's refusal taken in place of the cell"), CELLS, "{name}: busy cell {j}'s refusal for the cell");
+    // Another head named (refused at its kind too): the cell's ingest finds the fold not F_cell's.
+    let mut named = refusals[j].clone();
+    named.owed.head = vec![0x44, 0x44];
+    let (s3, a3) = with_ingests(name, &(s0.clone(), a0.clone()), &[(Ingest::Refusal(named), None)]);
+    assert_eq!(ld::apply(&s3, &bad).err(), Some("F_cell owes refusals"), "{name}: busy cell {j}, another head named");
+    refused_at("another head named", ingest(&s3, a3, &bad, Some(owing[j].1.clone()), true), "in ld_cell");
+    // A head of its kind's (the head of the value Core accepts there), either byte named: no refusal.
+    let kind = refusals[j].kind;
+    let core = vault_step::sofi_cell_program::Owed::of(&r.busy[j].value).head;
+    assert!(rf::HEADS[usize::from(kind)].iter().any(|h| core.starts_with(h)), "{name}: Core's value at cell {j} begins with its kind's head");
+    for h in rf::HEADS[usize::from(kind)] {
+        let mut forged = refusals[j].clone();
+        forged.owed.head = h.to_vec();
+        let x = Ingest::Refusal(forged);
+        assert_eq!(ld::apply(&s0, &x).err(), Some("the value begins with a head the kind's recognizer reads on"), "{name}: a head of its kind's");
+        let names: &[Option<u64>] = if h.len() == 2 { &[Some(0), Some(1)] } else { &[None] };
+        for d in names {
+            crate::sofi::REFUSAL_BYTE_NAMED.set(*d);
+            let out = ingest(&s0, a0.clone(), &x, None, true);
+            crate::sofi::REFUSAL_BYTE_NAMED.set(None);
+            refused_at(&format!("a refusal of its kind's head {h:02x?}, byte {d:?} named"), out, "in rf_refused");
+        }
     }
     eprintln!(
-        "TR {name:16} busy cells owing nothing discharge; Core's busy cells, each refusal taken, discharge; cell {j} without its refusal, its refusal as its F_cell, a forged refusal of its value: refused by constraint"
+        "TR {name:16} busy cells owing nothing discharge; Core's busy cells, each refusal taken, discharge; cell {j} without its refusal, its refusal in place of the cell, another head named, a head of its kind's (either byte named): refused by constraint"
     );
     why
 }
@@ -1073,7 +1098,7 @@ fn every_row_by_a_trader_with_a_proven_register_proves_its_carry_over_its_parent
                 CELLS,
             ]
         );
-        // Every realized row discharges over Core's busy readings, each refused copy discharged by its F_refusal; a busy
+        // Every realized row discharges over Core's busy readings, each refused copy discharged by its refusal; a busy
         // cell taken without its refusal is refused, on every row.
         assert_eq!(
             blocked,

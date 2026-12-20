@@ -23,7 +23,6 @@ use vault_step::sofi_object_program as op;
 use vault_step::sofi_setups_program as sp;
 use vault_step::sofi_terms_program as tp;
 use vault_step::sofi_verdict_program as vd;
-use vault_step::sofi_refusal_program as rf;
 use vault_step::sofi_tpol_program as tq;
 use vault_step::sofi_val_program as vp;
 use vault_step::sofi_ws_program as wp;
@@ -206,18 +205,6 @@ pub struct VerdictSegment<'a> {
     pub child: Option<usize>,
 }
 
-/// A segment of a value's refusal at a cell kind (mark 44, `guests/sofi_refusal.py`), as [`VerdictSegment`]; `d` the
-/// byte the prover names as no head's (a forging prover's choice, `None` for the honest one).
-pub struct RefusalSegment<'a> {
-    pub value: &'a [u8],
-    pub plan: &'a rf::Plan,
-    pub index: usize,
-    /// F_refusal, what the last segment states.
-    pub fact: D32,
-    pub d: Option<u64>,
-    pub child: Option<usize>,
-}
-
 /// A segment of a token's policy's read by its commit (mark 27), as [`ClaimSegment`].
 pub struct TokenPolicySegment<'a> {
     /// The policy's bytes.
@@ -287,7 +274,6 @@ pub enum SofiWork<'a> {
     Rv(&'a RvSegment<'a>),
     Cell(&'a CellSegment<'a>),
     Verdict(&'a VerdictSegment<'a>),
-    Refusal(&'a RefusalSegment<'a>),
     /// A computed leg's binding (mark 34), reading nothing of its own.
     CarryBind(&'a CarryBindWork<'a>),
     /// A computed escrow's duel pair (mark 35), reading nothing of its own.
@@ -326,7 +312,6 @@ impl SofiWork<'_> {
             Self::Rv(_) => EconomicKind::SofiRvSegment,
             Self::Cell(_) => EconomicKind::SofiCellSegment,
             Self::Verdict(_) => EconomicKind::SofiVerdictSegment,
-            Self::Refusal(_) => EconomicKind::SofiRefusalSegment,
             Self::CarryBind(_) => EconomicKind::SofiCarryBind,
             Self::DuelPair(_) => EconomicKind::SofiDuelPair,
             Self::Consumer(_) => EconomicKind::SofiConsumer,
@@ -441,7 +426,6 @@ pub(crate) fn hints(
             | EconomicKind::SofiRvSegment
             | EconomicKind::SofiCellSegment
             | EconomicKind::SofiVerdictSegment
-            | EconomicKind::SofiRefusalSegment
     ) {
         return Err(AggregateError::InvalidInput("a SoFi join names a SoFi piece"));
     }
@@ -458,7 +442,6 @@ pub(crate) fn hints(
     push("sp_rv", vec![bit(kind == EconomicKind::SofiRvSegment)]);
     push("sp_ce", vec![bit(kind == EconomicKind::SofiCellSegment)]);
     push("sp_vd", vec![bit(kind == EconomicKind::SofiVerdictSegment)]);
-    push("sp_rf", vec![bit(kind == EconomicKind::SofiRefusalSegment)]);
     let side = |i: usize| {
         child_economic
             .get(i)
@@ -546,14 +529,6 @@ pub(crate) fn hints(
             seg.plan.hints(seg.bytes, seg.index, &mut w);
             let (from, to) = seg.plan.digests(seg.index, &seg.fact);
             (seg.index, seg.plan.segments.len(), seg.child, from, to)
-        }
-        SofiWork::Refusal(seg) => {
-            if seg.index >= seg.plan.ends.len() {
-                return Err(AggregateError::InvalidInput("a segment the plan does not have"));
-            }
-            seg.plan.hints(seg.value, seg.index, seg.d, &mut w);
-            let (from, to) = seg.plan.digests(seg.value, seg.index, &seg.fact);
-            (seg.index, seg.plan.ends.len(), seg.child, from, to)
         }
         SofiWork::TokenPolicy(seg) => {
             if seg.index >= seg.plan.segments.len() {
@@ -663,6 +638,23 @@ thread_local! {
 #[cfg(test)]
 fn cell_kind_claimed() -> Option<u8> {
     CELL_KIND_CLAIMED.get()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The byte of a two-byte head the next refusal ingests this thread hint name (`ld_rfd`), whatever the honest
+    /// prover names: for a test to see the guest refuse a head of its kind's whichever byte is named.
+    pub(crate) static REFUSAL_BYTE_NAMED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn refusal_byte_named() -> Option<u64> {
+    REFUSAL_BYTE_NAMED.get()
+}
+
+#[cfg(not(test))]
+fn refusal_byte_named() -> Option<u64> {
+    None
 }
 
 #[cfg(not(test))]
@@ -837,7 +829,7 @@ fn ingest_kind(i: &ld::Ingest) -> Option<EconomicKind> {
         ld::Ingest::Cell(_) => EconomicKind::SofiCellSegment,
         ld::Ingest::Verdict(_) => EconomicKind::SofiVerdictSegment,
         ld::Ingest::Claim(_) => EconomicKind::SofiClaimSegment,
-        ld::Ingest::Refusal(_) => EconomicKind::SofiRefusalSegment,
+        ld::Ingest::Refusal(_) => return None,
     })
 }
 
@@ -861,8 +853,7 @@ fn ladder_ingest_hints(
         (None, None, None) => true,
         _ => false,
     };
-    // A forging prover hands any child (a test sees the guest refuse it).
-    if !fact_ok && !unchecked_now() {
+    if !fact_ok {
         return Err(AggregateError::InvalidInput("a ladder ingest node's second child is its fact's whole run"));
     }
     slot_flags(push, [false; 7], [false, true, false]);
@@ -870,6 +861,9 @@ fn ladder_ingest_hints(
     for (name, mut v) in ld::ingest_hints(w.ingest, ix, w.children.1.map(crate::cells::count)) {
         if let (true, Some(kind)) = (name == "ld_cek", cell_kind_claimed()) {
             v = vec![vault_step::program::gp(u64::from(kind))];
+        }
+        if let (true, Some(d)) = (name == "ld_rfd", refusal_byte_named()) {
+            v = vec![F128::new(d, 0)];
         }
         push(&name, v);
     }
@@ -1497,30 +1491,6 @@ pub fn verdict_claimed<P: Prover>(bytes: &[u8], outcome: &[u8], fact: D32) -> Re
                 node::<P>(&mut out, Part::Extends(index), vec![before], SofiWork::Verdict(&seg))?
             }
         });
-    }
-    Ok((plan, out))
-}
-
-/// The run of a value's refusal at a cell of `kind` (mark 44), each segment's proof over the run before it, to
-/// F_refusal: the value's leading bytes are no head its kind's recognizer reads on. A value the reference does not
-/// state refused (`rf::refused`) is refused here, before any proof.
-pub fn refusal<P: Prover>(kind: u8, value: &[u8]) -> Result<(rf::Refusal, rf::Plan, Proofs), AggregateError> {
-    let resolved = rf::refused(kind, value).map_err(|e| AggregateError::InvalidInput(e.0))?;
-    let (plan, out) = refusal_claimed::<P>(kind, value, resolved.fact(), None)?;
-    Ok((resolved, plan, out))
-}
-
-/// The run a prover claims of `value`'s refusal at `kind` stating `fact`, naming byte `d` (`None`: the honest one),
-/// the reference not asked: for a test to see the program refuse a forged refusal.
-pub fn refusal_claimed<P: Prover>(kind: u8, value: &[u8], fact: D32, d: Option<u64>) -> Result<(rf::Plan, Proofs), AggregateError> {
-    let plan = rf::Plan::planned(kind, value);
-    let mut out = Proofs { parts: vec![], proofs: vec![], fact, stats: vec![] };
-    let mut run: Option<Proven> = None;
-    for index in 0..plan.ends.len() {
-        let child = run.as_ref().map(|_| 0);
-        let seg = RefusalSegment { value, plan: &plan, index, fact, d, child };
-        let kids = run.take().into_iter().collect();
-        run = Some(node::<P>(&mut out, Part::Extends(index), kids, SofiWork::Refusal(&seg))?);
     }
     Ok((plan, out))
 }

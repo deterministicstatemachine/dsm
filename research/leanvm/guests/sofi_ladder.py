@@ -64,9 +64,7 @@ LD_TKS = LD_TKS_PLACEHOLDER
 LD_TST = LD_TST_PLACEHOLDER
 LD_TMS = LD_TMS_PLACEHOLDER
 LD_TVS = LD_TVS_PLACEHOLDER
-# Mark 44: F_refusal's key; the refusals-owed tag (F_cell's fold) and its zero byte, zero-padded to whole cells.
-LD_KRF0 = LD_KRF0_PLACEHOLDER
-LD_KRF1 = LD_KRF1_PLACEHOLDER
+# The refusals-owed tag (F_cell's fold) and its zero byte, zero-padded to whole cells.
 LD_TOW = LD_TOW_PLACEHOLDER
 # ======================================================================== sofi ladder: functions
 
@@ -989,53 +987,29 @@ def ld_cell(kb, cv, ncg, c, u):
     return 1 / (ce * vs[2])
 
 
-def ld_ns(kd, n0, n1):
-    # The namespace (n0, n1) is the kind g^kd's, one of the six.
-    if kd == 1:
-        assert n0 == LD_NS[0]
-        assert n1 == LD_NS[1]
-    elif kd == GEN:
-        assert n0 == LD_NS[2]
-        assert n1 == LD_NS[3]
-    elif kd == GEN ** 2:
-        assert n0 == LD_NS[4]
-        assert n1 == LD_NS[5]
-    elif kd == GEN ** 3:
-        assert n0 == LD_NS[6]
-        assert n1 == LD_NS[7]
-    elif kd == GEN ** 4:
-        assert n0 == LD_NS[8]
-        assert n1 == LD_NS[9]
-    else:
-        assert kd == GEN ** 5
-        assert n0 == LD_NS[10]
-        assert n1 == LD_NS[11]
-    return
-
-
-def ld_refusal(kb, cv, ncg, c, u):
-    # F_refusal (mark 44; 6 cells: 1 key, 3 the namespace's BLAKE3, 5 the value's entry id): a value Core's recognizer
-    # refuses at a cell of the kind g^kind (hinted, its namespace), every refusal since the last cell of that kind (state
-    # cell 37 zero or g^kind). Returns the refusals taken after it, F_cell's fold H(refused-owed || 0 || before || id)
-    # (state cells 35-36), and g^kind. It gives piece 4 nothing and the cells owed nothing.
-    fr = HeapBuf(8)
-    x = hint_witness("ld_fact")
-    cf = ca_child(cv, ncg, x, 44)
-    hint_witness(fr[1:7], "ld_frf")
-    ca_open(kb, cf, fr, 6, LD_KRF0, LD_KRF1)
+def ld_refusal(kb, c, u):
+    # One refused copy F_cell owes (no child): its value's entry id and head cell (hinted), the head no head of the
+    # kind g^kind's (hinted; rf_refused), every refusal since the last cell of that kind (state cell 37 zero or
+    # g^kind). Returns the refusals taken after it, F_cell's fold H(refused-owed || 0 || before || id || head) (state
+    # cells 35-36), and g^kind; the cell's ingest holds them to F_cell's. It gives piece 4 nothing and the cells owed
+    # nothing.
     kd = hint_witness("ld_rfk")
-    ld_ns(kd, fr[GEN ** 3], fr[GEN ** 4])
+    assert log(kd) < 6
     assert c[GEN ** 37] * (c[GEN ** 37] + kd) == 0
-    b = HeapBuf(9)
+    rd = HeapBuf(3)
+    hint_witness(rd[0:3], "ld_rid")
+    rf_refused(kd, rd[GEN ** 2])
+    b = HeapBuf(10)
     b[1] = 0
     for i in unroll(0, 3):
         b[GEN ** (1 + i)] = LD_TOW[i]
     b[GEN ** 4] = c[GEN ** 35]
     b[GEN ** 5] = c[GEN ** 36]
-    b[GEN ** 6] = fr[GEN ** 5]
-    b[GEN ** 7] = fr[GEN ** 6]
-    b[GEN ** 8] = 0
-    o0, o1 = ld_th(kb, b, 3, 45, 64)
+    b[GEN ** 6] = rd[1]
+    b[GEN ** 7] = rd[GEN]
+    b[GEN ** 8] = rd[GEN ** 2]
+    b[GEN ** 9] = 0
+    o0, o1 = ld_th(kb, b, 3, 45, 80)
     for i in unroll(0, 5):
         u[GEN ** i] = 1
     u[GEN ** 5] = 0
@@ -1122,7 +1096,7 @@ def ld_ingest(cv, ncg, own):
     elif icl == 1:
         dv[0] = ld_claim(kb, cv, ncg, c, u)
     elif irf == 1:
-        r0, r1, r2 = ld_refusal(kb, cv, ncg, c, u)
+        r0, r1, r2 = ld_refusal(kb, c, u)
         rq[0] = r0
         rq[1] = r1
         rq[2] = r2

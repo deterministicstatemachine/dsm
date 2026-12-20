@@ -25,12 +25,13 @@
 //! envelope, `Ingest::Claim`; F_verdict's verdict, `Ingest::Verdict`) multiplies `(z + tie)` into the cells owed and
 //! the cell's ingest divides `(z + tie)` of its value id out, so the discharge holds the two ids equal.
 //!
-//! Refusals (mark 44): a cell whose leader holds earlier position-0 copies owes their values refused (F_cell's
-//! refusals owed, folded in arrival order). Each is discharged by F_refusal of that value at the cell's kind
-//! (`Ingest::Refusal`, the refusal reader: its leading bytes are no head the kind's recognizer reads on), taken just
-//! before the cell: the refusals taken fold into state cells 35-36 as F_cell folds them, their kind in cell 37, and the
-//! cell's ingest requires its refusals owed to be exactly those, of its kind, then clears them. A refusal never counts
-//! as a cell's value: the cell's own F_cell still binds the value Core accepts.
+//! Refusals: a cell whose leader holds earlier position-0 copies owes their values refused (F_cell's refusals owed,
+//! each copy's value's entry id and leading bytes folded in arrival order, the value read once, by the cell reader).
+//! Each is discharged by a refusal ingest of no child (`Ingest::Refusal`, `ld_refusal`) taken just before the cell:
+//! the copy's id and head cell, the head no head of the cell kind's (`sofi_refusal_program`, `rf_refused`), folded into
+//! state cells 35-36 as F_cell folds them, their kind in cell 37; the cell's ingest requires its refusals owed to be
+//! exactly those, of its kind, then clears them. A refusal never counts as a cell's value: the cell's own F_cell still
+//! binds the value Core accepts.
 //!
 //! The ladder state (mark 41, cells after mark and cell 1): 2 owed, 4 the anchor (the carry's, by which the
 //! discharge finds it), 6 z, 7 al, 8 acc, 9 F_val's FP_ev, 10 g^branch, 11 F_val's outcome element, 12 P_0, 13 P_1,
@@ -135,7 +136,6 @@ pub fn placeholders() -> BTreeMap<String, String> {
     out.extend(pair("LD_ERA", &era()));
     out.extend(pair("LD_EMPTY", blake3::hash(&[]).as_bytes()));
     out.extend(pair("LD_KCE", &h(sc::TAG_FACT, &[])));
-    out.extend(pair("LD_KRF", &h(rf::TAG_FACT, &[])));
     let list = |cs: Vec<F128>| format!("[{}]", cs.into_iter().map(literal).collect::<Vec<_>>().join(", "));
     out.insert("LD_NS_PLACEHOLDER".to_string(), list(CELL_NAMESPACES.iter().flat_map(|n| cells(blake3::hash(n).as_bytes())).collect()));
     out.insert("LD_TOW_PLACEHOLDER".to_string(), list(tag_cells(sc::TAG_OWED)));
@@ -524,8 +524,8 @@ pub enum Ingest {
     Verdict(vd::Resolved),
     /// The carry's claim (F_claim, mark 16), for F's envelope's entry id (the fulfillment cell's value).
     Claim(claim::Resolved),
-    /// F_refusal (mark 44): a value Core's recognizer refuses at a cell of its kind, one the next cell's leader holds
-    /// before its link (F_cell's refusals owed).
+    /// A refused copy the next cell's leader holds before its link (one of F_cell's refusals owed: its value's id and
+    /// head), its head no head of the cell kind's; no fact, no child.
     Refusal(rf::Refusal),
 }
 
@@ -597,9 +597,7 @@ pub fn apply(s: &State, i: &Ingest) -> Result<State, Refused> {
             }
         }
         Ingest::Refusal(f) => {
-            if usize::from(f.kind) >= CELL_NAMESPACES.len() {
-                return Err("F_refusal is of no cell kind the ladder reads");
-            }
+            rf::refused_head(f.kind, &f.owed.head).map_err(|e| e.0)?;
             if s.rkind != zero() && s.rkind != gp(u64::from(f.kind)) {
                 return Err("a refusal taken is of another cell kind");
             }
@@ -700,7 +698,7 @@ pub fn apply_unchecked(s: &State, i: &Ingest) -> State {
             n.rkind = zero();
         }
         Ingest::Refusal(f) => {
-            n.refusals = h(sc::TAG_OWED, &[&s.refusals, &f.value_id]);
+            n.refusals = sc::owed_next(&s.refusals, &f.owed);
             n.rkind = gp(u64::from(f.kind));
         }
         Ingest::Verdict(f) => {
@@ -1043,7 +1041,7 @@ pub fn fact_of(i: &Ingest) -> Option<D32> {
         Ingest::Cell(f) => cell_fact(f),
         Ingest::Verdict(f) => f.fact(),
         Ingest::Claim(f) => f.fact(),
-        Ingest::Refusal(f) => f.fact(),
+        Ingest::Refusal(_) => return None,
     })
 }
 
@@ -1060,7 +1058,7 @@ pub fn fact_mark(i: &Ingest) -> Option<u64> {
         Ingest::Cell(_) => 42,
         Ingest::Verdict(_) => vd::MARK,
         Ingest::Claim(_) => 16,
-        Ingest::Refusal(_) => rf::MARK,
+        Ingest::Refusal(_) => return None,
     })
 }
 
@@ -1123,8 +1121,13 @@ pub fn ingest_hints(i: &Ingest, prev: F128, fact: Option<F128>) -> Vec<(String, 
         Ingest::Verdict(f) => out.push(("ld_fvd".to_string(), f.fact_cells())),
         Ingest::Claim(f) => out.push(("ld_fcl".to_string(), f.fact_cells())),
         Ingest::Refusal(f) => {
-            out.push(("ld_frf".to_string(), f.fact_cells()));
             out.push(("ld_rfk".to_string(), vec![gp(u64::from(f.kind))]));
+            let mut rd = cells(&f.owed.id).to_vec();
+            rd.push(f.owed.head_cell());
+            out.push(("ld_rid".to_string(), rd));
+            if f.owed.head.len() == 2 {
+                out.push(("ld_rfd".to_string(), vec![int(rf::named_byte(&f.owed.head))]));
+            }
         }
     }
     out

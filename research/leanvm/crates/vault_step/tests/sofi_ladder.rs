@@ -75,7 +75,7 @@ fn every_trader_row_discharges_through_its_cells() {
         let cs = finals(&r);
         eprintln!("LD {name:16} {} facts and {} cells after the head: owes nothing", r.ingests.len(), cs.len());
 
-        // Busy leaders: Core's busy readings each owe their refused copy. With F_refusal of that copy's value (its
+        // Busy leaders: Core's busy readings each owe their refused copy (its id and head). With its refusal (its
         // kind's recognizer refuses it at its leading bytes) taken just before the cell, the carry discharges; with it
         // left out, it does not.
         assert_eq!(r.busy.len(), cs.len(), "{name}: a busy reading per cell");
@@ -87,7 +87,7 @@ fn every_trader_row_discharges_through_its_cells() {
             let owed = rf::owed_values(b).expect("the leader's route");
             assert_eq!(owed.len(), 1, "{name}: busy cell {j}, one owed value");
             let refusal = rf::refused(kind, &owed[0]).expect("Core's refused copy is refused at its leading bytes");
-            assert_eq!(refusal.value_id, fb.refused_owed[0], "{name}: busy cell {j}, the refusal is of the owed id");
+            assert_eq!(refusal.owed, fb.refused_owed[0], "{name}: busy cell {j}, the refusal is of the owed copy");
             let mut c = cs.clone();
             c[j] = fb.clone();
             assert_eq!(run_cells(&r, &k, &c).err(), Some("F_cell owes refusals"), "{name}: busy cell {j}, owing");
@@ -107,12 +107,22 @@ fn every_trader_row_discharges_through_its_cells() {
             );
             let wrong = rf::Refusal { kind: (kind + 1) % 6, ..refusal.clone() };
             assert_eq!(run_refusals(&r, &k, &c, &refusals(j, vec![wrong])).err(), Some("a refusal taken is of another cell kind"), "{name}: busy cell {j}, a refusal of another kind");
-            // A refusal of the value Core accepts there cannot be stated: the value begins with its kind's head.
-            assert_eq!(rf::refused(kind, &b.value).err(), Some(Refused("the value begins with a head the kind's recognizer reads on")), "{name}: busy cell {j}, its value");
+            // A head named wrongly: the copy's id with another head its kind refuses; with its kind's own head (the
+            // head of the value Core accepts there), or the head of Core's value, is no refusal at all.
+            let mut named = refusal.clone();
+            named.owed.head = vec![0x44, 0x44];
+            assert_eq!(run_refusals(&r, &k, &c, &refusals(j, vec![named])).err(), Some("F_cell owes refusals"), "{name}: busy cell {j}, another head named");
+            let headed = Refused("the value begins with a head the kind's recognizer reads on");
+            for h in rf::HEADS[usize::from(kind)] {
+                let mut forged = refusal.clone();
+                forged.owed.head = h.to_vec();
+                assert_eq!(run_refusals(&r, &k, &c, &refusals(j, vec![forged])).err(), Some(headed.0), "{name}: busy cell {j}, a head of its kind's");
+            }
+            assert_eq!(rf::refused(kind, &b.value).err(), Some(headed), "{name}: busy cell {j}, its value");
             // A refusal offered as the cell's value: the refused copy's reading as the cell's, owing nothing, does not
             // discharge, the refusal taken or not.
             let mut c2 = cs.clone();
-            c2[j] = Finality { value_id: refusal.value_id, refused_owed: vec![], ..fb.clone() };
+            c2[j] = Finality { value_id: refusal.owed.id, refused_owed: vec![], ..fb.clone() };
             assert_eq!(run_cells(&r, &k, &c2).err(), Some(CELLS), "{name}: busy cell {j}, the refused value as the cell's");
             assert_eq!(run_refusals(&r, &k, &c2, &refusals(j, vec![refusal.clone()])).err(), Some("F_cell owes refusals"), "{name}: busy cell {j}, the refused value as the cell's, its refusal taken");
         }
@@ -158,7 +168,7 @@ fn every_trader_row_discharges_through_its_cells() {
         c[ri].namespace = b"DSM/sofi/no-such-cell/v1".to_vec();
         assert_eq!(run_cells(&r, &k, &c).err(), Some("F_cell is of no cell kind the ladder reads"), "{name}");
         let mut c = cs.clone();
-        c[ri].refused_owed.push([9; 32]);
+        c[ri].refused_owed.push(vault_step::sofi_cell_program::Owed { id: [9; 32], head: vec![] });
         assert_eq!(run_cells(&r, &k, &c).err(), Some("F_cell owes refusals"), "{name}");
         // A cell taken twice.
         let mut c = cs.clone();

@@ -224,9 +224,6 @@ pub enum EconomicKind {
     /// (`guests/sofi_verdict.py`), each SPX256f signature in the segment holding its bytes, as `AuthoritySegment`,
     /// ending with F_verdict.
     SofiVerdictSegment,
-    /// Research build, the third program: a value's refusal at a cell kind the ladder reads (`guests/sofi_refusal.py`):
-    /// the value's leading bytes are no head its kind's recognizer reads on, ending with F_refusal.
-    SofiRefusalSegment,
     /// Research build, the third program: a SoFi ladder state (`guests/sofi_ladder.py`): the facts a conditional
     /// carry's ladder took so far, from its head (the carry and F_val) through each ingest node; reading nothing.
     SofiLadder,
@@ -269,7 +266,6 @@ impl EconomicKind {
             Self::SofiVerdictSegment => 43,
             Self::SofiLadder => 41,
             Self::SofiCellSegment => 42,
-            Self::SofiRefusalSegment => 44,
         }
     }
 
@@ -304,7 +300,6 @@ impl EconomicKind {
             43 => Some(Self::SofiVerdictSegment),
             41 => Some(Self::SofiLadder),
             42 => Some(Self::SofiCellSegment),
-            44 => Some(Self::SofiRefusalSegment),
             _ => None,
         }
     }
