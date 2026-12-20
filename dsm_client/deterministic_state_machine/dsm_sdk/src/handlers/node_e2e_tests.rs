@@ -893,6 +893,9 @@ pub(super) async fn create_labelled_vault(
         Payload::SofiVaultCreatedResponse(v) => v.vault_id,
         other => panic!("sofi.createVault answered {other:?}"),
     };
+    // A peer meets the vault's genesis through the owner's carry of its creation (DSM Amendment A47): the owner's
+    // prover publishes it before a peer trades on the vault, as `Pair::send` waits for the payer's carry.
+    crate::test_support::two_device::carries_settled().await;
     vault_id
         .as_slice()
         .try_into()

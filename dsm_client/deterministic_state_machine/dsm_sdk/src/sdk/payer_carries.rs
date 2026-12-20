@@ -134,6 +134,15 @@ pub fn keep_accepted(accepted: &[dsm::economic::payer_carry::AcceptedCarry]) {
     kept.drain(..over);
 }
 
+/// Forget every carry kept here, as a process that kept none: what acceptance decides must not depend on it.
+#[cfg(test)]
+pub(crate) fn forget_accepted() {
+    match ACCEPTED.lock() {
+        Ok(mut kept) => kept.clear(),
+        Err(poisoned) => poisoned.into_inner().clear(),
+    }
+}
+
 /// The carry record Core accepted for the payer's step at `position`, if this process accepted one.
 pub fn accepted(genesis: &[u8; 32], device: &[u8; 32], position: u64) -> Option<Vec<u8>> {
     accepted_carry(genesis, device, position).map(|k| k.record)
