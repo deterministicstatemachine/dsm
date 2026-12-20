@@ -369,6 +369,18 @@ fn debit(worst: &mut Worst, f: &Fields, row: &str, parent: &Proven, mut history:
     (k, history)
 }
 
+/// A debit of `f`'s row `row` proven from `parent`, a carry owing nothing of either program (a carry of this one, or a
+/// SoFi conditional carry the ladder discharged, mark 18, a child of the third program), with the register's history
+/// `history` over positions 1 ..= the parent's: the step, the merge, the successor fact, the discharge. Answers the
+/// carry owing nothing, the worst words at the signature bound, the proofs made and the proving ms.
+pub fn debit_over(f: &Fields, row: &str, parent: &Proven, history: vault_step::history::Fixed) -> (Proven, usize, usize, u128) {
+    let mut w = Worst::default();
+    let t = std::time::Instant::now();
+    let (k, _) = debit(&mut w, f, row, parent, history);
+    summary(&w, &format!("{row} (a debit)"), t);
+    (k, w.0, w.1, w.2)
+}
+
 fn summary(worst: &Worst, what: &str, t: std::time::Instant) {
     eprintln!(
         "TOKEN {what}: {} proofs, worst {} committed words at the bound, margin {}, {} ms proving, {} ms in all",

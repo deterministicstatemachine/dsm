@@ -15,6 +15,14 @@
 //! NotTheOutcomesSigners at the cell, resolution `invalid: FactsIncomplete(StorageNotFinal)`) installs no position, so
 //! it has no carry.
 //!
+//! T's payment after a resolved position (`sofi_after_resolved.bin`: for k_route, r_a_wins and s_a_win, T pays O 1,000
+//! of O's token below ERA at q + 1, built and accepted by Core with q resolved by Core's own verdict): the second
+//! program proves the debit with its parent the carry the ladder discharged (mark 18, owing nothing, a child of the
+//! third program), over T's history through q, to a carry owing nothing at q + 1. Refused by the step's constraints
+//! (forced as its conditional parent): the carry before the discharge (owing its facts), the ladder's last state (mark
+//! 41), T's carry of the other release at the same q (another root), and, for O's step at 9 (o9), T's discharged carry
+//! (another register's).
+//!
 //! `TR_ROWS=a,b` proves only those rows.
 #![allow(dead_code)]
 use crate as aggregation;
@@ -44,6 +52,10 @@ const KEYED_TRADER: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/
 const RELEASE_TRADER: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_release_trader.bin");
 const DUEL: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_duel.bin");
 const DUEL_START: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_duel_start.bin");
+/// T's payment after each resolved position, Core-built and Core-accepted (`sofi_after_resolved.bin`).
+const AFTER: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_after_resolved.bin");
+/// The rows whose resolved position T pays after.
+const PAY_ROWS: [&str; 3] = ["k_route", "r_a_wins", "s_a_win"];
 
 const O_ROWS: [&str; 10] = ["o1", "o2", "o3", "o4", "o5", "o6", "o7", "o8", "o9", "o10"];
 const T_ROWS: [&str; 7] = ["t1", "t2", "t3", "t4", "t5", "t6", "t7"];
@@ -231,6 +243,87 @@ fn ladder(name: &str, r: &lr::Row, k: &ca::Carry, kp: &Proven, tally: &mut Tally
     (states, runs, out)
 }
 
+/// The step of the second program for `f`'s row `row` (a debit or a SoFi step) over `kids`, the child at 0 forced as
+/// the step's conditional parent (the hook makes the node read it as the parent whatever its fields): a refusal by the
+/// step's own constraints.
+fn forced_step(f: &Fields, row: &str, kids: &[Proven]) -> Result<Proven, AggregateError> {
+    use crate::{EconomicStep, EconomicStepKind, OutputClaims, aggregate_economic};
+    let i = register::inputs(f, row);
+    let step = match register::field(f, row, "kind") {
+        b"debit" => EconomicStepKind::Debit(vault_step::econ::debit_step(&i).unwrap_or_else(|e| panic!("{row}: {}", e.0))),
+        _ => EconomicStepKind::Sofi(vault_step::econ::sofi_step(&i).unwrap_or_else(|e| panic!("{row}: {}", e.0)), i.witness),
+    };
+    let node = EconomicStep { step, position_prev: i.position_prev, root_prev: i.root_prev };
+    crate::cross::with_forced_conditional(0, || aggregate_economic::<StableProver>(kids, vec![], vec![], None, OutputClaims::All, 1, &[], Some(&node)))
+        .map(|(c, p, _)| (c, p))
+}
+
+/// T's history through q: t1 .. P from its V2 carries, then q's entry as the conditional carry `d` states it.
+fn history_through(carries: &std::collections::BTreeMap<String, Proven>, d: &crate::EconomicStatement) -> Fixed {
+    let mut history = Fixed::default();
+    for r in &T_ROWS[..(d.position - 1) as usize] {
+        let c = carries[*r].0.economic.expect("T's carry");
+        history.append(&Entry { network: c.network, genesis: c.genesis, device: c.device, position: c.position, claim: c.claim, root: c.root });
+    }
+    history.append(&Entry { network: d.network, genesis: d.genesis, device: d.device, position: d.position, claim: d.claim, root: d.root });
+    history
+}
+
+/// T's payment after its resolved position `name` (`sofi_after_resolved.bin`'s `{name}_pay`, Core-accepted), proven
+/// by the second program from the carry the ladder discharged (`discharged`, mark 18, owing nothing), a child of the
+/// third program, as the step's conditional parent, over T's history through q: the step, the merge, the successor
+/// fact, the discharge, to a carry owing nothing at q + 1. Refused by the step's constraints: the same step over the
+/// carry before the ladder discharged it (`kp`, owing its facts), and over a statement of the third program that is not
+/// mark 18 (the ladder's last state, mark 41).
+fn pay_after(
+    name: &str,
+    carries: &std::collections::BTreeMap<String, Proven>,
+    kp: &Proven,
+    discharged: &Proven,
+    ladder_state: &Proven,
+    refused: &mut Vec<String>,
+) -> Proven {
+    let f = vector_fields(AFTER).expect("sofi_after_resolved.bin");
+    let row: &'static str = Box::leak(format!("{name}_pay").into_boxed_str());
+    assert_eq!(register::field(&f, row, "verdict"), b"accepted", "{row}: Core accepts the payment");
+    assert_eq!(register::field(&f, row, "resolved_from"), name.as_bytes(), "{row}");
+    let d = discharged.0.economic.expect("the discharged carry");
+    assert_eq!((d.kind, d.owed), (crate::EconomicKind::SofiCarry, [0; 32]), "{row}: the parent is a conditional carry owing nothing");
+    assert_eq!(discharged.1.program, crate::GuestVersion::V3, "{row}: the parent is a proof of the third program");
+    let i = register::inputs(&f, row);
+    assert_eq!((i.position_prev, i.root_prev, i.genesis, i.device), (d.position, d.root, d.genesis, d.device), "{row}: the payment extends the carry at q");
+    // The carry names the claim at K_root(q) by its cell-entry id; Core keeps C_q's reference (`q_claim_id`).
+    assert_eq!(&d.claim, &vault_step::sofi_claim_program::resolve(register::field(&f, row, "q_claim")).expect("the claim at K_root(q)").claim_id, "{row}: the carry names the claim Core read at K_root(q)");
+    let history = history_through(carries, &d);
+    assert_eq!(history.root(), d.history, "{row}: T's history through q is the carry's");
+    let t = std::time::Instant::now();
+    let (k, worst, proofs, ms) = register::debit_over(&f, row, discharged, history);
+    let c = k.0.economic.expect("the payment's carry");
+    let root: D32 = register::field(&f, row, "root").try_into().expect("32");
+    assert_eq!((c.kind, c.position, c.root, c.owed), (crate::EconomicKind::Carry, d.position + 1, root, [0; 32]), "{row}: a carry owing nothing at q + 1");
+    eprintln!(
+        "TR {row:16} the payment over the discharged conditional carry: {proofs} proofs, worst {worst} at the bound, margin {}, {ms} ms proving, {} ms in all",
+        GATE - worst,
+        t.elapsed().as_millis()
+    );
+    // The same step over the carry still owing the ladder's facts: the node reads it as the conditional parent (its
+    // fields are the discharged carry's), and the step's assertion of owed zero refuses it.
+    let kps = kp.0.economic.expect("the carry before the ladder");
+    assert_eq!((kps.kind, kps.position, kps.root), (d.kind, d.position, d.root), "{row}: the carry before the ladder");
+    assert_ne!(kps.owed, [0; 32], "{row}: it owes the ladder's facts");
+    let out = forced_step(&f, row, std::slice::from_ref(kp));
+    assert_eq!(out.err(), Some(AggregateError::ProvingFailed), "{row}: over the carry owing its facts");
+    refused.push(format!("{row}: the same step over the carry still owing its facts (before the ladder's discharge)"));
+    // Over a statement of the third program that is not mark 18: the ladder's last state (mark 41).
+    let ls = ladder_state.0.economic.expect("the ladder's state");
+    assert_eq!(ls.kind, crate::EconomicKind::SofiLadder, "{row}: mark 41");
+    assert_eq!(ladder_state.1.program, crate::GuestVersion::V3);
+    let out = forced_step(&f, row, std::slice::from_ref(ladder_state));
+    assert_eq!(out.err(), Some(AggregateError::ProvingFailed), "{row}: over the ladder's state");
+    refused.push(format!("{row}: the same step over a statement of the third program that is not mark 18 (the ladder's state, mark 41)"));
+    k
+}
+
 /// The label constant the carry's consumer names.
 fn label_of(b: &[u8]) -> &'static [u8] {
     match b {
@@ -252,6 +345,8 @@ fn every_row_by_a_trader_with_a_proven_register_proves_its_carry_over_its_parent
     let carries = registers(&o);
     let mut tally = Tally::default();
     let mut refused: Vec<&'static str> = vec![];
+    let mut pay_refused: Vec<String> = vec![];
+    let mut paid: std::collections::BTreeMap<&str, (Proven, Proven)> = Default::default();
 
     // Core's verdicts on the duel occupants at the computed vaults' cells: o7 at the base game's, o9 at x_cell's Y.
     let fr = vector_fields(RELEASE_TRADER).expect("the release routes vector");
@@ -433,7 +528,26 @@ fn every_row_by_a_trader_with_a_proven_register_proves_its_carry_over_its_parent
         let r = r.expect("a realized row's ladder inputs");
         assert_eq!((r.claim.claim_id, r.exercise.exercise_id), (cr.claim_id, xr.exercise_id), "{name}: the ladder's row is the carry's");
         let k = want;
-        let (states, fact_runs, _) = ladder(name, &r, &k, &kp, &mut tally);
+        let (states, fact_runs, discharged) = ladder(name, &r, &k, &kp, &mut tally);
+        if PAY_ROWS.contains(&name) {
+            let pay = pay_after(name, &carries, &kp, &discharged, &states.last().expect("a state").1, &mut pay_refused);
+            paid.insert(name, (discharged.clone(), pay));
+        }
+        if name == "s_a_win" && paid.contains_key("r_a_wins") {
+            // T's payment after s_a_win over T's conditional carry at the same position from the other release
+            // (r_a_wins': another root), and O's step at 9 (o9, an escrow creation) over T's discharged carry at 8,
+            // another register's carry, each read as the step's conditional parent: refused by the step's comparisons.
+            let f = vector_fields(AFTER).expect("sofi_after_resolved.bin");
+            let other = paid["r_a_wins"].0.clone();
+            assert_ne!(other.0.economic.map(|e| e.root), discharged.0.economic.map(|e| e.root), "another root at q");
+            let out = forced_step(&f, "s_a_win_pay", std::slice::from_ref(&other));
+            assert_eq!(out.err(), Some(AggregateError::ProvingFailed), "s_a_win_pay over r_a_wins' carry");
+            pay_refused.push("s_a_win_pay: the same step over T's conditional carry of another resolution at q (r_a_wins', another root)".into());
+            assert_eq!(register::inputs(&o, "o9").position_prev, 8, "o9 at O's position 9");
+            let out = forced_step(&o, "o9", std::slice::from_ref(&discharged));
+            assert_eq!(out.err(), Some(AggregateError::ProvingFailed), "o9 over T's carry");
+            pay_refused.push("o9: O's step at 9 over T's discharged conditional carry at 8 (another register's carry)".into());
+        }
         if name == "k_route" {
             // The setups' network held to the chain's pinned set: each leg's vault head pinned to another set X (the
             // chain's own constraints take it: every vault is pinned to the set the chain names, X), over T's real
@@ -608,6 +722,21 @@ fn every_row_by_a_trader_with_a_proven_register_proves_its_carry_over_its_parent
         let out = ingest(&s_t, p_t, &bad, run_o, true);
         assert!(matches!(out, Err(AggregateError::ProvingFailed)), "{name}: the other outcome's query: {:?}", out.err());
         refused.push(why);
+    }
+    if PAY_ROWS.iter().all(|r| paid.contains_key(r)) {
+        assert_eq!(
+            pay_refused,
+            [
+                "k_route_pay: the same step over the carry still owing its facts (before the ladder's discharge)",
+                "k_route_pay: the same step over a statement of the third program that is not mark 18 (the ladder's state, mark 41)",
+                "r_a_wins_pay: the same step over the carry still owing its facts (before the ladder's discharge)",
+                "r_a_wins_pay: the same step over a statement of the third program that is not mark 18 (the ladder's state, mark 41)",
+                "s_a_win_pay: the same step over the carry still owing its facts (before the ladder's discharge)",
+                "s_a_win_pay: the same step over a statement of the third program that is not mark 18 (the ladder's state, mark 41)",
+                "s_a_win_pay: the same step over T's conditional carry of another resolution at q (r_a_wins', another root)",
+                "o9: O's step at 9 over T's discharged conditional carry at 8 (another register's carry)",
+            ]
+        );
     }
     if only.is_none() {
         assert_eq!(
