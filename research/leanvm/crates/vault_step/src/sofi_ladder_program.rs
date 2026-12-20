@@ -21,13 +21,15 @@
 //! Cells (mark 42): the head also names every cell Core relies on for the position ([`required_cells`]) and starts
 //! the cells owed (state cell 23) at the product of their elements; an ingest node taking F_cell's whole run
 //! (`Ingest::Cell`) divides its element out; the discharge requires none owed. The fulfillment cell's and the verdict
-//! cell's value ids are slots ([`SLOT_KINDS`]).
+//! cell's value ids are bound by tie elements ([`TIED_KINDS`]): the fact stating the value's entry id (F_claim's F's
+//! envelope, `Ingest::Claim`; F_verdict's verdict, `Ingest::Verdict`) multiplies `(z + tie)` into the cells owed and
+//! the cell's ingest divides `(z + tie)` of its value id out, so the discharge holds the two ids equal.
 //!
 //! The ladder state (mark 41, cells after mark and cell 1): 2 owed, 4 the anchor (the carry's, by which the
 //! discharge finds it), 6 z, 7 al, 8 acc, 9 F_val's FP_ev, 10 g^branch, 11 F_val's outcome element, 12 P_0, 13 P_1,
 //! 14 g^cores, 15 objects required, 16 supplied, 17 F_bal's facts (its list), 18 facts supplied, 19 F_rv taken, 20
 //! F_bal taken, 21 every attempt zero, 22 g^legs, 23 the cells owed, 24 the balances digest, 26 G, 28 DevID, 30 the
-//! carry's Dv; zeros from 32.
+//! carry's Dv, 32 the verdict taken, 33 the carry's claim (its cell-entry id, K_root's value); zeros from 35.
 use crate::program::{cells, gp, literal};
 use crate::reference::{D32, h};
 use crate::sofi_bal_program as bl;
@@ -353,6 +355,8 @@ pub struct State {
     pub cells: F128,
     /// Whether F_verdict was taken (cell 32; taken twice is not taken).
     pub vtaken: bool,
+    /// The carry's claim's cell-entry id (cells 33-34, the carry's 30-31): F_claim's ingest is this claim's.
+    pub claim: D32,
 }
 
 impl State {
@@ -368,6 +372,7 @@ impl State {
             v.extend(cells(d));
         }
         v.push(int(u64::from(self.vtaken)));
+        v.extend(cells(&self.claim));
         v.resize(36, zero());
         v
     }
@@ -473,6 +478,7 @@ pub fn head(w: &Head<'_>) -> Result<State, Refused> {
         verdict: k.verdict,
         cells: owed_cells,
         vtaken: false,
+        claim: k.claim,
     })
 }
 
@@ -496,6 +502,8 @@ pub enum Ingest {
     Cell(sc::Finality),
     /// A signed escrow leg's verdict (F_verdict, mark 43).
     Verdict(vd::Resolved),
+    /// The carry's claim (F_claim, mark 16), for F's envelope's entry id (the fulfillment cell's value).
+    Claim(claim::Resolved),
 }
 
 /// Every comparison an ingest node makes, in the guest's order, and the state after it.
@@ -565,6 +573,11 @@ pub fn apply(s: &State, i: &Ingest) -> Result<State, Refused> {
         Ingest::Verdict(f) => {
             if verdict_digest_of_verdict(f) != s.verdict {
                 return Err("the carry's verdict digest (Dv) is not the verdict's K_verdict and outcome");
+            }
+        }
+        Ingest::Claim(f) => {
+            if f.claim_id != s.claim {
+                return Err("F_claim is not the carry's claim");
             }
         }
         Ingest::Bal { f, list } => {
@@ -645,10 +658,16 @@ pub fn apply_unchecked(s: &State, i: &Ingest) -> State {
         Ingest::Cell(f) => {
             // A namespace of no kind: the guest has no arm for it (the reference refuses it in `apply`).
             let kind = cell_kind(&f.namespace).unwrap_or(0);
-            let need = Need { kind, key: f.key, seed: f.seed, value: (!SLOT_KINDS.contains(&kind)).then_some(f.value_id) };
-            n.cells = s.cells * (z + cell_element(al, &f.set_id, &need)).inv();
+            let tag = tie_tag(kind);
+            let need = Need { kind, key: f.key, seed: f.seed, value: tag.is_none().then_some(f.value_id) };
+            let tie = tag.map_or(one(), |t| z + tie_element(al, t, &f.value_id));
+            n.cells = s.cells * ((z + cell_element(al, &f.set_id, &need)) * tie).inv();
         }
-        Ingest::Verdict(_) => n.vtaken = !s.vtaken,
+        Ingest::Verdict(f) => {
+            n.vtaken = !s.vtaken;
+            n.cells = s.cells * (z + tie_element(al, TAG_TIE_VERDICT, &f.entry_id));
+        }
+        Ingest::Claim(f) => n.cells = s.cells * (z + tie_element(al, TAG_TIE_FULFILLMENT, &f.envelope_id)),
     }
     n
 }
@@ -670,14 +689,14 @@ pub fn discharge(k: &ca::Carry, s: &State) -> Result<ca::Carry, Refused> {
     if !s.rv || !s.bal {
         return Err("F_rv and F_bal are taken");
     }
-    if s.cells != one() {
-        return Err("the cells the position relies on are not those proven final (F_cell)");
-    }
     if s.verdict != k.verdict {
         return Err("the ladder is another carry's");
     }
     if s.verdict != [0; 32] && !s.vtaken {
         return Err("a signed escrow leg's verdict is taken once");
+    }
+    if s.cells != one() {
+        return Err("the cells the position relies on are not those proven final (F_cell)");
     }
     let mut out = k.clone();
     out.owed = if s.az { [0; 32] } else { kal(&k.owed) };
@@ -736,13 +755,34 @@ pub const CELL_ATTEMPT: u8 = 2;
 pub const CELL_START: u8 = 3;
 pub const CELL_MATCH: u8 = 4;
 pub const CELL_VERDICT: u8 = 5;
-/// The kinds whose value id the ladder does not bind yet: their element carries zeros in its place (a named slot).
-/// - the verdict cell: the verdict reader (mark 43, feat/sofi-verdict) states the verdict's entry id; binding it to
-///   the cell's value id lands with that merge;
-/// - the fulfillment cell: its value is F's envelope, which F_claim holds inside the root claim's bytes but does not
-///   state the entry id of; binding it needs F_claim (mark 16) to state `entry_digest(F's envelope)`.
-/// The cell is required all the same: its key, seed and set are bound, and its finality is proven.
-pub const SLOT_KINDS: [u8; 2] = [CELL_FULFILLMENT, CELL_VERDICT];
+/// The kinds whose value id the head cannot name: their element carries zeros in its place, and a tie element binds
+/// the value id instead ([`tie_element`], [`tie_tag`]):
+/// - the fulfillment cell: its value is F's envelope, whose entry id F_claim (mark 16) states; `Ingest::Claim` (F_claim
+///   of the carry's claim, K_root's value) multiplies `(z + tie(55, the envelope's id))` into the cells owed;
+/// - the verdict cell: its value is the verdict, whose entry id F_verdict (mark 43) states; `Ingest::Verdict` (held to
+///   Dv) multiplies `(z + tie(54, the verdict's id))`.
+/// The cell's ingest divides `(z + tie)` of its own value id out besides its element (key, seed and set bound), so the
+/// cells owed are one only when the fact's id is the cell's value id.
+pub const TIED_KINDS: [u8; 2] = [CELL_FULFILLMENT, CELL_VERDICT];
+/// The tie elements' tags: the verdict cell's, the fulfillment cell's.
+pub const TAG_TIE_VERDICT: u64 = 54;
+pub const TAG_TIE_FULFILLMENT: u64 = 55;
+
+/// A tied kind's tag ([`TIED_KINDS`]).
+pub fn tie_tag(kind: u8) -> Option<u64> {
+    match kind {
+        CELL_FULFILLMENT => Some(TAG_TIE_FULFILLMENT),
+        CELL_VERDICT => Some(TAG_TIE_VERDICT),
+        _ => None,
+    }
+}
+
+/// A tie element: `horner(al, [tag, value id])`.
+pub fn tie_element(al: F128, tag: u64, value: &D32) -> F128 {
+    let mut e = vec![int(tag)];
+    e.extend(cells(value));
+    horner(al, &e)
+}
 /// A cell's element's tag, outside piece 4's and the ladder's other tags.
 pub const TAG_CELL: u64 = 53;
 
@@ -786,7 +826,7 @@ pub fn storage_seed(vault: &D32, parent_root: &D32) -> D32 {
     h(TAG_STORAGE_SEED, &[vault, parent_root])
 }
 
-/// One cell the ladder requires: its kind, key, seed and the value id it must hold (`None` for a slot kind).
+/// One cell the ladder requires: its kind, key, seed and the value id it must hold (`None` for a tied kind).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Need {
     pub kind: u8,
@@ -804,7 +844,7 @@ pub struct Needs {
     pub signed: Option<tp::Resolved>,
 }
 
-/// The cell element (tag 53): g^kind, the pinned set's id, the key, the seed, the value id (zeros for a slot kind).
+/// The cell element (tag 53): g^kind, the pinned set's id, the key, the seed, the value id (zeros for a tied kind).
 pub fn cell_element(al: F128, set: &D32, n: &Need) -> F128 {
     let mut e = vec![int(TAG_CELL), gp(u64::from(n.kind))];
     for d in [set, &n.key, &n.seed, &n.value.unwrap_or([0; 32])] {
@@ -814,10 +854,10 @@ pub fn cell_element(al: F128, set: &D32, n: &Need) -> F128 {
 }
 
 /// F_cell's 14 cells as `Plan::fact` hashes them: its key, the set's id, the namespace's plain BLAKE3, the key, the
-/// seed, the value's entry id, the refusals owed (zeros: none).
+/// seed, the value's entry id, the refusals owed (`sofi_cell_program::owed_digest`, zeros for none).
 pub fn cell_fact_cells(f: &sc::Finality) -> Vec<F128> {
     let mut v = cells(&h(sc::TAG_FACT, &[])).to_vec();
-    for d in [&f.set_id, blake3::hash(&f.namespace).as_bytes(), &f.key, &f.seed, &f.value_id, &[0u8; 32]] {
+    for d in [&f.set_id, blake3::hash(&f.namespace).as_bytes(), &f.key, &f.seed, &f.value_id, &sc::owed_digest(&f.refused_owed)] {
         v.extend(cells(d));
     }
     v
@@ -933,7 +973,7 @@ pub fn head_hints(w: &Head<'_>, children: [F128; 2]) -> Vec<(String, Vec<F128>)>
     out
 }
 
-/// The arm bits, in the guest's order: rv, ws, obj, terms, tp, era, bal, cell, verdict.
+/// The arm bits, in the guest's order: rv, ws, obj, terms, tp, era, bal, cell, verdict, claim.
 fn arm(i: &Ingest) -> usize {
     match i {
         Ingest::Rv(_) => 0,
@@ -945,6 +985,7 @@ fn arm(i: &Ingest) -> usize {
         Ingest::Bal { .. } => 6,
         Ingest::Cell(_) => 7,
         Ingest::Verdict(_) => 8,
+        Ingest::Claim(_) => 9,
     }
 }
 
@@ -960,6 +1001,7 @@ pub fn fact_of(i: &Ingest) -> Option<D32> {
         Ingest::Bal { f, .. } => f.fact(),
         Ingest::Cell(f) => cell_fact(f),
         Ingest::Verdict(f) => f.fact(),
+        Ingest::Claim(f) => f.fact(),
     })
 }
 
@@ -975,15 +1017,16 @@ pub fn fact_mark(i: &Ingest) -> Option<u64> {
         Ingest::Bal { .. } => bl::MARK,
         Ingest::Cell(_) => 42,
         Ingest::Verdict(_) => vd::MARK,
+        Ingest::Claim(_) => 16,
     })
 }
 
 /// An ingest node's hints (`ld_ingest`), the children's indices (the ladder state, the fact's run) given.
 pub fn ingest_hints(i: &Ingest, prev: F128, fact: Option<F128>) -> Vec<(String, Vec<F128>)> {
-    let mut bits = vec![zero(); 9];
+    let mut bits = vec![zero(); 10];
     bits[arm(i)] = one();
     let mut out: Vec<(String, Vec<F128>)> =
-        ["ld_irv", "ld_iws", "ld_iob", "ld_ite", "ld_itp", "ld_iera", "ld_ibal", "ld_ice", "ld_ivd"].iter().zip(bits).map(|(n, b)| (n.to_string(), vec![b])).collect();
+        ["ld_irv", "ld_iws", "ld_iob", "ld_ite", "ld_itp", "ld_iera", "ld_ibal", "ld_ice", "ld_ivd", "ld_icl"].iter().zip(bits).map(|(n, b)| (n.to_string(), vec![b])).collect();
     out.push(("ld_prev".to_string(), vec![prev]));
     if let Some(x) = fact {
         out.push(("ld_fact".to_string(), vec![x]));
@@ -1035,6 +1078,7 @@ pub fn ingest_hints(i: &Ingest, prev: F128, fact: Option<F128>) -> Vec<(String, 
             out.push(("ld_cek".to_string(), vec![gp(u64::from(cell_kind(&f.namespace).unwrap_or(0)))]));
         }
         Ingest::Verdict(f) => out.push(("ld_fvd".to_string(), f.fact_cells())),
+        Ingest::Claim(f) => out.push(("ld_fcl".to_string(), f.fact_cells())),
     }
     out
 }

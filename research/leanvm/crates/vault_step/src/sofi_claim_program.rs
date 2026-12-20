@@ -37,7 +37,10 @@ pub const TAG_FACT: &[u8] = b"DSM/economic-proof/sofi-claim/v1";
 /// The claim's first byte in M (the cell-entry tag and its zero byte first).
 pub const M_OFF: u64 = TAG_CELL_ENTRY.len() as u64 + 1;
 /// The state's cells (`guests/sofi_claim.py`, SC_STW).
-pub const STATE_CELLS: usize = 66;
+pub const STATE_CELLS: usize = 70;
+/// Where F's signed envelope begins in the claim (after `00 7a 00 01` and its length): its entry id's stream takes
+/// from there.
+pub const F_ENV_AT: u64 = 8;
 
 const CONSTANTS: &str =
     "# ======================================================================== sofi claim: constants";
@@ -55,21 +58,23 @@ fn cell_bytes(c: &F128) -> [u8; 16] {
     b
 }
 
-/// The five streams of the start state, in the state's order: the claim's cell-entry id (taking bytes from the
-/// claim's first), F's identity, m_F, P's identity (each after its tag, not yet taking), a plain BLAKE3 (the lists').
-fn start_streams() -> [Hash; 5] {
+/// The six streams of the start state, in the state's order: the claim's cell-entry id (taking bytes from the
+/// claim's first), F's identity, m_F, P's identity (each after its tag, not yet taking), a plain BLAKE3 (the lists'),
+/// and F's envelope's cell-entry id (taking bytes from the claim's byte [`F_ENV_AT`], where the envelope begins).
+fn start_streams() -> [Hash; 6] {
     [
         Hash::tagged(TAG_CELL_ENTRY),
         Hash::tagged(TAG_FULFILLMENT_ID),
         Hash::tagged(TAG_FULFILLMENT_SIGN),
         Hash::tagged(TAG_PRECOMMIT_ID),
         Hash::default(),
+        Hash::tagged(TAG_CELL_ENTRY),
     ]
 }
 
 /// The digest of the start state, as `sc_digest` hashes it: the state's cells (the claim's position and its id's
-/// `from` at M's byte `M_OFF`, the arm the head, the run and every other `from` g^0, the stream pointers and every
-/// value zero), then the five streams' cells.
+/// `from` at M's byte `M_OFF`, the arm the head, the run and every other `from` g^0 but F's envelope's, at M's byte
+/// `M_OFF + F_ENV_AT`, the stream pointers and every value zero), then the six streams' cells.
 pub fn start_digest() -> D32 {
     let z = F128::new(0, 0);
     let one = gp(0);
@@ -81,6 +86,7 @@ pub fn start_digest() -> D32 {
     for from in [5, 7, 9, 11] {
         c[from] = one;
     }
+    c[66] = gp(M_OFF + F_ENV_AT);
     let mut hasher = blake3::Hasher::new();
     hasher.update(&h(TAG_STATE, &[]));
     for x in c.iter() {
@@ -192,10 +198,13 @@ pub struct Resolved {
     pub att: D32,
     /// `m_F`.
     pub signing_digest: D32,
+    /// F's signed envelope's cell-entry id, `H(DSM/storage/cell-entry/v1 || 0 || F's envelope)`: what the fulfillment
+    /// cell at `K_ful(G, DevID, q)` holds.
+    pub envelope_id: D32,
 }
 
 impl Resolved {
-    /// F_claim's 41 cells, as `sc_segment` writes them after its zero cell.
+    /// F_claim's 43 cells, as `sc_segment` writes them after its zero cell.
     pub fn fact_cells(&self) -> Vec<F128> {
         let [k0, k1] = cells(&h(TAG_FACT, &[]));
         let mut c = vec![k0, k1];
@@ -221,7 +230,8 @@ impl Resolved {
         }
         c.extend(byte_cells(&self.key));
         c.extend(cells(&self.att));
-        debug_assert_eq!(c.len(), 41);
+        c.extend(cells(&self.envelope_id));
+        debug_assert_eq!(c.len(), 43);
         c
     }
 
@@ -439,6 +449,7 @@ fn read(claim: &[u8], verify: bool) -> Result<Resolved, Refused> {
         key,
         att,
         signing_digest,
+        envelope_id: h(TAG_CELL_ENTRY, &[f_env]),
     })
 }
 
@@ -460,12 +471,13 @@ pub mod arm {
 /// What the next step reads (ST_*).
 pub const AT_DONE: u8 = 9;
 
-/// The five streams, in the state's order.
+/// The six streams, in the state's order.
 const ID: usize = 0;
 const FID: usize = 1;
 const MF: usize = 2;
 const PID: usize = 3;
 const LIST: usize = 4;
+const ENV: usize = 5;
 
 /// The state between two steps (`guests/sofi_claim.py`, SC_*), as the program holds it at a segment's end: every
 /// stream taking bytes has taken them to the position. Offsets are the claim's; 0 for an end not yet read.
@@ -474,8 +486,8 @@ pub struct Image {
     pub p: u64,
     pub at: u8,
     pub run: u64,
-    pub streams: [Hash; 5],
-    pub taking: [bool; 5],
+    pub streams: [Hash; 6],
+    pub taking: [bool; 6],
     pub pv: D32,
     pub f_end: u64,
     pub body_end: u64,
@@ -501,6 +513,8 @@ pub struct Image {
     pub realize: D32,
     pub void: D32,
     pub set: D32,
+    /// F's envelope's cell-entry id, once its signature (the envelope's last bytes) is read.
+    pub envelope_id: D32,
 }
 
 /// One step of a plan: its arm, and of a list its count of items (0 otherwise).
@@ -532,15 +546,15 @@ fn first_difference(a: &D32, b: &D32) -> u64 {
 }
 
 impl Image {
-    /// The state before the claim's first byte: the claim's id taking from it, the other streams after their tags
-    /// (the lists' a plain BLAKE3), not taking.
+    /// The state before the claim's first byte: the claim's id taking from it, F's envelope's id taking from its
+    /// byte [`F_ENV_AT`], the other streams after their tags (the lists' a plain BLAKE3), not taking.
     pub fn start() -> Self {
         Image {
             p: 0,
             at: 0,
             run: 0,
             streams: start_streams(),
-            taking: [true, false, false, false, false],
+            taking: [true, false, false, false, false, true],
             pv: [0; 32],
             f_end: 0,
             body_end: 0,
@@ -566,6 +580,7 @@ impl Image {
             realize: [0; 32],
             void: [0; 32],
             set: [0; 32],
+            envelope_id: [0; 32],
         }
     }
 
@@ -574,7 +589,11 @@ impl Image {
         let z = F128::new(0, 0);
         let m = |x: u64| gp(M_OFF + x);
         let end = |x: u64| if x == 0 { z } else { m(x) };
-        let from = |k: usize| if self.taking[k] { m(self.p) } else { F128::new(1, 0) };
+        let from = |k: usize| match (self.taking[k], k) {
+            (true, ENV) => m(self.p.max(F_ENV_AT)),
+            (true, _) => m(self.p),
+            _ => F128::new(1, 0),
+        };
         let mut out = vec![m(self.p), gp(u64::from(self.at)), gp(self.run)];
         for k in 0..5 {
             out.push(from(k));
@@ -598,11 +617,14 @@ impl Image {
         for d in [&self.parent, &self.e, &self.legs_digest, &self.v0, &self.r0, &self.realize, &self.void, &self.set] {
             out.extend(cells(d));
         }
+        out.push(from(ENV));
+        out.push(z);
+        out.extend(cells(&self.envelope_id));
         debug_assert_eq!(out.len(), STATE_CELLS);
         out
     }
 
-    /// The five streams' cells, in the state's order, as one list (`sc_sw`).
+    /// The six streams' cells, in the state's order, as one list (`sc_sw`).
     pub fn stream_cells(&self) -> Vec<F128> {
         self.streams.iter().flat_map(stream_cells).collect()
     }
@@ -617,14 +639,12 @@ impl Image {
         *hasher.finalize().as_bytes()
     }
 
-    /// The bytes [from, to) taken by every stream taking bytes.
+    /// The bytes [from, to) taken by every stream taking bytes (F's envelope's from [`F_ENV_AT`] on).
     fn take(&mut self, e: &[u8], from: u64, to: u64) {
-        if to > from {
-            let bytes = span(e, from, to - from);
-            for k in 0..5 {
-                if self.taking[k] {
-                    self.streams[k].absorb(&bytes);
-                }
+        for k in 0..6 {
+            let lo = if k == ENV { from.max(F_ENV_AT) } else { from };
+            if self.taking[k] && to > lo {
+                self.streams[k].absorb(&span(e, lo, to - lo));
             }
         }
     }
@@ -736,6 +756,8 @@ impl Image {
                     signature_hints(&self.key, &self.m_f, &sig, &mut push);
                 }
                 self.take(e, from, from + SIG_BYTES as u64);
+                self.envelope_id = self.streams[ENV].finalize();
+                self.taking[ENV] = false;
                 self.p = from + SIG_BYTES as u64;
                 self.at = 6;
                 arm::F_SIGNATURE
@@ -972,13 +994,13 @@ fn list_size(at: u8) -> Option<u64> {
 pub fn units(before: &Image, after: &Image, step: &Step) -> u64 {
     let n = after.p - before.p;
     match step.arm {
-        arm::HEAD => byte_units(4 * n) + 8_000,
+        arm::HEAD => byte_units(5 * n) + 8_000,
         arm::SET => step.take * item_units(before, 32) + 300,
         arm::ATTEMPTS => step.take * item_units(before, 40) + 300,
         arm::LEGS => step.take * item_units(before, 96) + 300,
-        arm::ATTEMPTS_HEAD => byte_units(4 * n) + 3_000,
-        arm::F_TAIL => byte_units(4 * n) + 6_000,
-        arm::F_SIGNATURE => byte_units(SIG_BYTES as u64),
+        arm::ATTEMPTS_HEAD => byte_units(5 * n) + 3_000,
+        arm::F_TAIL => byte_units(5 * n) + 6_000,
+        arm::F_SIGNATURE => byte_units(2 * SIG_BYTES as u64),
         arm::P_HEAD => byte_units(3 * n) + 8_000,
         _ => byte_units(3 * n) + 5_000,
     }

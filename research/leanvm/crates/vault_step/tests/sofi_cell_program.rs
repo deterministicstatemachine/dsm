@@ -138,66 +138,11 @@ fn busy() -> Reading {
 }
 
 fn leader_id(r: &Reading) -> Vec<u8> {
-    r.members[sc::route(&r.seed, &r.counters).expect("the route")[0]].0.clone()
+    sc::leader_id(r)
 }
 
-/// `r` with the leader's entries before its copy replaced by `before` (as many as it held, so every index stays), the
-/// leader's ByteCommits re-rooted over its new log (a cycle-2 ByteCommit following the re-rooted cycle-1 one).
 fn with_before(r: &Reading, before: Vec<Vec<u8>>) -> Reading {
-    assert_eq!(before.len(), r.leader.before.len());
-    let mut x = r.clone();
-    x.leader.before = before;
-    let copy = sc::copy_bytes(&x.namespace, &x.key, &x.value, &leader_id(&x), 0, None);
-    let mut at = fact::running_hash_init(&x.namespace, &x.key);
-    let digests = x.leader.before.iter().map(|e| fact::entry_digest(e)).chain([fact::entry_digest(&copy)]).chain(x.leader.after.iter().copied());
-    let hashes: Vec<[u8; 32]> = digests
-        .map(|d| {
-            at = fact::running_hash_next(&at, &d);
-            at
-        })
-        .collect();
-    let lk = fact::leaf_key(&x.namespace, &x.key);
-    let root = |o: &sc::Opening| fact::fold(&lk, fact::smt_leaf(&fact::leaf_value(o.index, &hashes[o.index as usize - 1])), &o.siblings);
-    // Each later copy carries the leader's record: the later seats' ByteCommits are re-rooted over their copies too.
-    let seats = sc::route(&x.seed, &x.counters).expect("the route");
-    let at_copy = x.leader.before.len();
-    let record = sc::Record { member_id: leader_id(&x), index: at_copy as u64 + 1, running_hash: hashes[at_copy] };
-    for l in &mut x.later {
-        let copy = sc::copy_bytes(&x.namespace, &x.key, &x.value, &x.members[seats[l.position]].0, l.position, Some(&record));
-        let mut at = fact::running_hash_init(&x.namespace, &x.key);
-        let seat: Vec<[u8; 32]> = l
-            .before
-            .iter()
-            .copied()
-            .chain([fact::entry_digest(&copy)])
-            .chain(l.after.iter().copied())
-            .map(|d| {
-                at = fact::running_hash_next(&at, &d);
-                at
-            })
-            .collect();
-        let o = &mut l.committed;
-        assert!(o.parent.is_none(), "a later seat's ByteCommit at cycle 1");
-        o.commit.smt_root = fact::fold(&lk, fact::smt_leaf(&fact::leaf_value(o.index, &seat[o.index as usize - 1])), &o.siblings);
-    }
-    let [a, b] = &mut x.later;
-    let mut first = None;
-    for o in [&mut x.leader.committed, &mut a.leader_seen, &mut b.leader_seen] {
-        if o.parent.is_none() {
-            o.commit.smt_root = root(o);
-            first = Some(o.commit.clone());
-        }
-    }
-    for o in [&mut x.leader.committed, &mut a.leader_seen, &mut b.leader_seen] {
-        if o.parent.is_some() {
-            o.commit.smt_root = root(o);
-            if let Some(c) = &first {
-                o.parent = Some(c.clone());
-            }
-            o.commit.parent_digest = o.parent.as_ref().expect("a parent").digest();
-        }
-    }
-    x
+    sc::with_before(r, before)
 }
 
 #[test]

@@ -188,6 +188,10 @@ fn fact_run(name: &str, fid: &D32, i: &Ingest, src: &Src, tally: &mut Tally) -> 
             let (r, _, p) = crate::sofi::verdict::<StableProver>(b, cell).expect("F_verdict");
             (r.fact(), p)
         }
+        Src::Claim(b) => {
+            let (_, p) = crate::sofi::claim::<StableProver>(b).expect("F_claim");
+            (p.fact, p)
+        }
         Src::Era => return None,
     };
     assert_eq!(Some(got), fact, "{name}: the piece's fact is the reference's");

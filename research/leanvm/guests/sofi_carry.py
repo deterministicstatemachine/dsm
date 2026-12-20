@@ -393,12 +393,13 @@ def ca_pair(cv, ncg, own):
     xx = hint_witness("ca_exercise")
     cc = ca_child(cv, ncg, xc, 16)
     cx = ca_child(cv, ncg, xx, 20)
-    # F_claim's 41 cells (sofi_claim_program::Resolved::fact_cells): 3 claim id, 5 q, 6 G, 8 DevID, 10 F's identity,
+    # F_claim's 43 cells (sofi_claim_program::Resolved::fact_cells): 3 claim id, 5 q, 6 G, 8 DevID, 10 F's identity,
     # 12 realize root, 14 void root, 16 p, 17 g^(parent conditional), 18 parent digest, 20 E, 22 legs, 24 set,
-    # 26 attempts, 28 set id, 30 first vault, 32 first parent root, 34 P's identity, 36 key (4), 40 AttA.
-    fc = HeapBuf(43)
-    hint_witness(fc[1:42], "ca_fclaim")
-    ca_open(kb, cc, fc, 41, SC_KFACT0, SC_KFACT1)
+    # 26 attempts, 28 set id, 30 first vault, 32 first parent root, 34 P's identity, 36 key (4), 40 AttA, 42 F's
+    # envelope's cell-entry id (the ladder's, not the carry's).
+    fc = HeapBuf(45)
+    hint_witness(fc[1:44], "ca_fclaim")
+    ca_open(kb, cc, fc, 43, SC_KFACT0, SC_KFACT1)
     # The exercise's 47 cells (sofi_exercise_program::Resolved::fact_cells): 3 exercise id, 5 F's identity, 7 P's,
     # 9 E, 11 witness legs, 13 record legs, 15 record attempts, 17 record digests, 19 chains, 21 op digest, 23 first
     # attempt, 24 g^records, 25 g^witnesses, 26 T° genesis, 28 T° device, 30 T° position, 31 T° pre-root, 33 realize

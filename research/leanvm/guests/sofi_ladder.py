@@ -20,17 +20,20 @@
 # element, 12 P_0, 13 P_1, 14 g^cores, 15 objects required, 16 supplied, 17 F_bal's list, 18 facts taken, 19 F_rv
 # taken, 20 F_bal taken, 21 every attempt zero, 22 g^legs, 23 the cells owed, 24 the balances digest, 26 G, 28 DevID,
 # 30 the carry's Dv (its cells 36-37, held to signed terms taken), 32 the verdict taken (F_verdict held to Dv,
-# `ld_verdict`); zeros at 33-37. The discharge requires the verdict taken whenever Dv is not zero (a signed escrow leg).
+# `ld_verdict`), 33 the carry's claim (its cells 30-31, K_root's value); zeros at 35-37. The discharge requires the
+# verdict taken whenever Dv is not zero (a signed escrow leg).
 #
 # Cells (mark 42's F_cell, `Ingest::Cell`): the head names every cell Core relies on for the position, each as its
 # element (53, g^kind, the pinned set's id (the carry's cells 2-3), key, seed, value id) into the cells owed (cell 23):
 # K_ful(q) and K_root(q) of the trader (G, DevID, q) at the seed from the root before (cells 8-9), K_root holding the
 # claim's cell-entry id (cell 30); each leg's attempt cell K^(a) at its storage seed, holding the exercise (cell 16);
 # for the computed leg the start cell (K_start from Dc's K_match) and, unless it was withdrawn, the match cell, their
-# ids E64's (the carry's cell 27); for the signed leg the verdict cell (K_verdict, Dv's). The fulfillment cell's and the
-# verdict cell's value ids are slots (zeros in the element): the verdict's lands with mark 43's verdict reader, the
-# fulfillment's needs F_claim to state F's envelope's entry id. An ingest of F_cell (no refusal owed, a namespace of
-# the six kinds') divides its element out; the discharge requires the cells owed to be one.
+# ids E64's (the carry's cell 27); for the signed leg the verdict cell (K_verdict, Dv's). An ingest of F_cell (no
+# refusal owed, a namespace of the six kinds') divides its element out; the discharge requires the cells owed to be one.
+# The fulfillment cell's and the verdict cell's value ids are zeros in their elements and bound by tie elements
+# instead: F_claim's ingest (`ld_claim`, F_claim of the carry's claim, cell 33) multiplies (z + horner(al, [55, F's
+# envelope's id])) into the cells owed, F_verdict's (`ld_verdict`) (z + horner(al, [54, the verdict's id])), and the
+# fulfillment or verdict cell's ingest divides (z + the tie of its value id) out besides its element.
 # ======================================================================== sofi ladder: constants
 LD_KANC0 = LD_KANC0_PLACEHOLDER
 LD_KANC1 = LD_KANC1_PLACEHOLDER
@@ -72,6 +75,11 @@ def ld_th(kb, b, nt: Const, tl: Const, dl: Const):
     s2 = ss_run(s1, b, GEN ** (16 * (1 + nt)), GEN ** dl)
     dg = ss_final(s2)
     return dg[0], dg[1]
+
+
+def ld_tie(z, al, tag: Const, v0, v1):
+    # (z + horner(al, [tag, v0, v1])): a tied cell's value id (54 the verdict cell's, 55 the fulfillment cell's).
+    return z + tag + al * (v0 + al * v1)
 
 
 def ld_cel(z, al, kd, s0, s1, k0, k1, e0, e1, v0, v1):
@@ -232,7 +240,7 @@ def ld_cells(kb, k, an, a0, a1, ea2, eb2, dcb, ft, z, al):
     else:
         assert k[GEN ** 27] == 1
         cl[1] = cl[0]
-    # The signed leg: the verdict cell K_verdict, Dv's (the carry's cells 36-37); its value id a slot (mark 43).
+    # The signed leg: the verdict cell K_verdict, Dv's (the carry's cells 36-37); its value id tied to F_verdict's.
     sg = hint_witness("ld_csg")
     assert sg * sg == sg
     if sg == 1:
@@ -485,7 +493,10 @@ def ld_head(cv, ncg, own):
         own[GEN ** (26 + i)] = k[GEN ** (4 + i)]
     own[GEN ** 30] = k[GEN ** 36]
     own[GEN ** 31] = k[GEN ** 37]
-    for i in unroll(32, EC_CELLS):
+    own[GEN ** 32] = 0
+    own[GEN ** 33] = k[GEN ** 30]
+    own[GEN ** 34] = k[GEN ** 31]
+    for i in unroll(35, EC_CELLS):
         own[GEN ** i] = 0
     return
 
@@ -772,7 +783,27 @@ def ld_verdict(kb, cv, ncg, c, u):
         u[GEN ** i] = 1
     u[GEN ** 5] = 0
     u[GEN ** 6] = 0
-    return
+    # The verdict cell's tie (returned): (z + horner(al, [54, the verdict's entry id])), which the verdict cell's
+    # ingest divides out with its value id.
+    return ld_tie(c[GEN ** 6], c[GEN ** 7], 54, fv[GEN ** 3], fv[GEN ** 4])
+
+
+def ld_claim(kb, cv, ncg, c, u):
+    # F_claim (mark 16, 43 cells: 3 the claim's cell-entry id, 42 F's envelope's cell-entry id): the carry's claim
+    # (state cells 33-34, the carry's K_root value); returns the fulfillment cell's tie (z + horner(al, [55, F's
+    # envelope's id])), which the fulfillment cell's ingest divides out with its value id. It gives piece 4 nothing.
+    fc = HeapBuf(45)
+    x = hint_witness("ld_fact")
+    cf = ca_child(cv, ncg, x, 16)
+    hint_witness(fc[1:44], "ld_fcl")
+    ca_open(kb, cf, fc, 43, SC_KFACT0, SC_KFACT1)
+    assert fc[GEN ** 3] == c[GEN ** 33]
+    assert fc[GEN ** 4] == c[GEN ** 34]
+    for i in unroll(0, 5):
+        u[GEN ** i] = 1
+    u[GEN ** 5] = 0
+    u[GEN ** 6] = 0
+    return ld_tie(c[GEN ** 6], c[GEN ** 7], 55, fc[GEN ** 42], fc[GEN ** 43])
 
 
 def ld_tp(kb, cv, ncg, c, u):
@@ -893,8 +924,9 @@ def ld_bal(kb, cv, ncg, c, u):
 
 def ld_cell(kb, cv, ncg, c, u):
     # F_cell (mark 42; 14 cells: 1 key, 3 the set's id, 5 the namespace's BLAKE3, 7 the key, 9 the seed, 11 the value
-    # id, 13 the refusals owed): none owed, the namespace the kind's; its element (the value id zeros for a slot kind)
-    # is divided out of the cells owed (returned: 1 / (z + element)).
+    # id, 13 the refusals owed): none owed, the namespace the kind's; its element (the value id zeros for a tied kind,
+    # the fulfillment cell's or the verdict cell's) and, for a tied kind, the tie of its value id are divided out of the
+    # cells owed (returned: 1 / ((z + element) (z + tie))).
     fc = HeapBuf(16)
     x = hint_witness("ld_fact")
     cf = ca_child(cv, ncg, x, 42)
@@ -905,44 +937,50 @@ def ld_cell(kb, cv, ncg, c, u):
     z = c[GEN ** 6]
     al = c[GEN ** 7]
     kd = hint_witness("ld_cek")
-    vs = StackBuf(2)
+    vs = StackBuf(3)
     if kd == 1:
         assert fc[GEN ** 5] == LD_NS[0]
         assert fc[GEN ** 6] == LD_NS[1]
         vs[0] = 0
         vs[1] = 0
+        vs[2] = ld_tie(z, al, 55, fc[GEN ** 11], fc[GEN ** 12])
     elif kd == GEN:
         assert fc[GEN ** 5] == LD_NS[2]
         assert fc[GEN ** 6] == LD_NS[3]
         vs[0] = fc[GEN ** 11]
         vs[1] = fc[GEN ** 12]
+        vs[2] = 1
     elif kd == GEN ** 2:
         assert fc[GEN ** 5] == LD_NS[4]
         assert fc[GEN ** 6] == LD_NS[5]
         vs[0] = fc[GEN ** 11]
         vs[1] = fc[GEN ** 12]
+        vs[2] = 1
     elif kd == GEN ** 3:
         assert fc[GEN ** 5] == LD_NS[6]
         assert fc[GEN ** 6] == LD_NS[7]
         vs[0] = fc[GEN ** 11]
         vs[1] = fc[GEN ** 12]
+        vs[2] = 1
     elif kd == GEN ** 4:
         assert fc[GEN ** 5] == LD_NS[8]
         assert fc[GEN ** 6] == LD_NS[9]
         vs[0] = fc[GEN ** 11]
         vs[1] = fc[GEN ** 12]
+        vs[2] = 1
     else:
         assert kd == GEN ** 5
         assert fc[GEN ** 5] == LD_NS[10]
         assert fc[GEN ** 6] == LD_NS[11]
         vs[0] = 0
         vs[1] = 0
+        vs[2] = ld_tie(z, al, 54, fc[GEN ** 11], fc[GEN ** 12])
     ce = ld_cel(z, al, kd, fc[GEN ** 3], fc[GEN ** 4], fc[GEN ** 7], fc[GEN ** 8], fc[GEN ** 9], fc[GEN ** 10], vs[0], vs[1])
     for i in unroll(0, 5):
         u[GEN ** i] = 1
     u[GEN ** 5] = 0
     u[GEN ** 6] = 0
-    return 1 / ce
+    return 1 / (ce * vs[2])
 
 
 def ld_ingest(cv, ncg, own):
@@ -982,10 +1020,15 @@ def ld_ingest(cv, ncg, own):
     assert ivd * ivd == ivd
     assert ivd * (irv + iws + iob + ite + itp + iera + ibal) == 0
     assert ivd * ice == 0
-    assert irv + iws + iob + ite + itp + iera + ibal + ice + ivd == 1
+    icl = hint_witness("ld_icl")
+    assert icl * icl == icl
+    assert icl * (irv + iws + iob + ite + itp + iera + ibal) == 0
+    assert icl * (ice + ivd) == 0
+    assert irv + iws + iob + ite + itp + iera + ibal + ice + ivd + icl == 1
     # What the fact multiplies in: 0 acc, 1 objects required, 2 supplied, 3 F_bal's list, 4 facts taken; 5 F_rv
     # taken, 6 F_bal taken.
-    # dv: what the cells owed (cell 23) are multiplied by: 1 / (z + its element) for F_cell, else 1.
+    # dv: what the cells owed (cell 23) are multiplied by: 1 / ((z + its element) (z + tie)) for F_cell, a tie for
+    # F_verdict and F_claim, else 1.
     dv = StackBuf(1)
     if irv == 1:
         ld_rv(kb, cv, ncg, c, u)
@@ -1009,8 +1052,9 @@ def ld_ingest(cv, ncg, own):
         ld_bal(kb, cv, ncg, c, u)
         dv[0] = 1
     elif ivd == 1:
-        ld_verdict(kb, cv, ncg, c, u)
-        dv[0] = 1
+        dv[0] = ld_verdict(kb, cv, ncg, c, u)
+    elif icl == 1:
+        dv[0] = ld_claim(kb, cv, ncg, c, u)
     else:
         dv[0] = ld_cell(kb, cv, ncg, c, u)
     own[GEN ** 0] = 41

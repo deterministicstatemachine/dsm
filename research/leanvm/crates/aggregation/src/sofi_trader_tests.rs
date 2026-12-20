@@ -199,6 +199,10 @@ fn fact_run(name: &str, fid: &D32, i: &Ingest, src: &Src, tally: &mut Tally) -> 
             let (r, _, p) = crate::sofi::verdict::<StableProver>(b, cell).expect("F_verdict");
             (r.fact(), p)
         }
+        Src::Claim(b) => {
+            let (_, p) = crate::sofi::claim::<StableProver>(b).expect("F_claim");
+            (p.fact, p)
+        }
         Src::Era => return None,
     };
     assert_eq!(Some(got), fact, "{name}: the piece's fact is the reference's");
@@ -294,6 +298,47 @@ fn with_cells(name: &str, from: &(ld::State, Proven), cells: &[(Ingest, Proven)]
         at = p;
     }
     (s, at)
+}
+
+/// Busy leaders over the ladder after its facts (`from`, the state before the cells): every cell's busy reading with
+/// its refused copy replaced by another seat's copy (`lr::busy_unowed`, owing nothing) proven by the cell reader and
+/// taken, the carry discharges owing nothing. Core's own busy reading of the cell with the shortest value (owing its
+/// refused copy: no value reader states a refusal yet) proven by the cell reader and taken: refused by constraint at its
+/// ingest (`ld_cell`, refusals owed zero). Returns the reference's refusal of it.
+fn busy_cells(name: &str, r: &lr::Row, k: &ca::Carry, kp: &Proven, from: &(ld::State, Proven), tally: &mut Tally) -> &'static str {
+    let un: Vec<(Ingest, Proven)> = r
+        .busy
+        .iter()
+        .zip(&r.cells)
+        .enumerate()
+        .map(|(j, (b, (honest, _)))| {
+            let (fin, _, p) = crate::sofi::cell::<StableProver>(&lr::busy_unowed(b)).unwrap_or_else(|e| panic!("{name}: busy cell {j}: {e}"));
+            assert_eq!(&fin, honest, "{name}: busy cell {j}, owing nothing, reads as the honest one");
+            tally.runs(name, "run F_cell (busy, owing nothing)", &p);
+            (Ingest::Cell(fin), p.run().clone())
+        })
+        .collect();
+    let (st, at) = with_cells(name, from, &un);
+    let dw = LadderDischargeWork { carry: k, state: &st, children: [0, 1] };
+    let (out, s, ms) = node(vec![kp.clone(), at], SofiWork::LadderDischarge(&dw), false).unwrap_or_else(|e| panic!("{name}: the discharge over busy cells: {e}"));
+    tally.add(name, "discharge (busy cells)", &s, ms);
+    let mut want = carry_statement(k);
+    want.owed = [0; 32];
+    assert_eq!(out.0.economic, Some(want), "{name}: over busy cells owing nothing, the carry owes nothing");
+    let j = (0..r.busy.len()).min_by_key(|&j| r.busy[j].value.len()).expect("a cell");
+    let (fin, _, p) = crate::sofi::cell::<StableProver>(&r.busy[j]).unwrap_or_else(|e| panic!("{name}: Core's busy cell {j}: {e}"));
+    assert_eq!(fin.refused_owed.len(), 1, "{name}: Core's busy cell {j} owes its refused copy");
+    tally.runs(name, "run F_cell (busy, owing)", &p);
+    let (s0, a0) = with_cells(name, from, &un[..j]);
+    let bad = Ingest::Cell(fin);
+    let why = ld::apply(&s0, &bad).expect_err("a refusal owed");
+    let _ = crate::node::take_last_proving_error();
+    let out = ingest(&s0, a0, &bad, Some(p.run().clone()), true);
+    assert!(matches!(out, Err(AggregateError::ProvingFailed)), "{name}: Core's busy cell {j}: {:?}", out.err());
+    let fault = crate::node::take_last_proving_error().expect("the prover's words");
+    assert!(fault.contains("in ld_cell"), "{name}: Core's busy cell {j} refused in ld_cell: {fault}");
+    eprintln!("TR {name:16} busy cells owing nothing discharge; Core's busy cell {j} (owing its refused copy) refused by constraint");
+    why
 }
 
 /// The step of the second program for `f`'s row `row` (a debit or a SoFi step) over `kids`, the child at 0 forced as
@@ -399,6 +444,7 @@ fn every_row_by_a_trader_with_a_proven_register_proves_its_carry_over_its_parent
     let mut tally = Tally::default();
     let mut refused: Vec<&'static str> = vec![];
     let mut pay_refused: Vec<String> = vec![];
+    let mut blocked: Vec<String> = vec![];
     let mut paid: std::collections::BTreeMap<&str, (Proven, Proven)> = Default::default();
 
     // Core's verdicts on the duel occupants at the computed vaults' cells: o7 at the base game's, o9 at x_cell's Y.
@@ -582,6 +628,7 @@ fn every_row_by_a_trader_with_a_proven_register_proves_its_carry_over_its_parent
         assert_eq!((r.claim.claim_id, r.exercise.exercise_id), (cr.claim_id, xr.exercise_id), "{name}: the ladder's row is the carry's");
         let k = want;
         let (states, fact_runs, discharged, cruns) = ladder(name, &r, &k, &kp, &mut tally);
+        blocked.push(format!("{name}: {}", busy_cells(name, &r, &k, &kp, &states[r.ingests.len()], &mut tally)));
         if PAY_ROWS.contains(&name) {
             let pay = pay_after(name, &carries, &kp, &discharged, &states.last().expect("a state").1, &mut pay_refused);
             paid.insert(name, (discharged.clone(), pay));
@@ -762,6 +809,43 @@ fn every_row_by_a_trader_with_a_proven_register_proves_its_carry_over_its_parent
                 assert!(matches!(out, Err(AggregateError::ProvingFailed)), "{name}: another namespace: {:?}", out.err());
                 eprintln!("TR {name:16} refused by constraint: the root cell's F_cell taken as the fulfillment cell's");
                 refused.push("F_cell's namespace is not its kind's");
+                // Another envelope at K_ful: the fulfillment cell read Final holding r_b_wins' F's envelope (the reading
+                // re-rooted over it), refused at the discharge (its value id is not F_claim's envelope id: the tie).
+                let fi = kind_at(ld::CELL_FULFILLMENT);
+                let rb = lr::row_trader("r_b_wins");
+                let bi = rb.cells.iter().position(|(f, _)| ld::cell_kind(&f.namespace) == Some(ld::CELL_FULFILLMENT)).expect("r_b_wins' fulfillment cell");
+                let mut x = r.cells[fi].1.clone();
+                x.value = rb.cells[bi].1.value.clone();
+                let x = vault_step::sofi_cell_program::with_before(&x, x.leader.before.clone());
+                let fx = vault_step::sofi_cell_program::reading(&x).expect("the reference reads it Final");
+                assert_eq!(fx.key, r.cells[fi].0.key, "{name}: at K_ful");
+                assert_ne!(fx.value_id, r.cells[fi].0.value_id, "{name}: another envelope");
+                assert_eq!(fx.value_id, rb.claim.envelope_id, "{name}: r_b_wins' F's envelope");
+                let mut cs = honest.clone();
+                cs[fi] = prove(&x, &mut tally);
+                let (st, at) = with_cells(name, &base, &cs);
+                refused.push(forged_discharge(name, &k, &kp, &st, at, "another envelope (r_b_wins' F's) at K_ful"));
+                // F_claim of another claim (r_b_wins'): refused at its ingest (ld_claim: not the carry's claim).
+                let ci = r.ingests.iter().position(|(i, _)| matches!(i, Ingest::Claim(_))).expect("F_claim's ingest");
+                let (bad, bsrc) = rb.ingests.iter().find(|(i, _)| matches!(i, Ingest::Claim(_))).cloned().expect("r_b_wins' F_claim");
+                let run_b = fact_run(name, &r.claim.fulfillment_id, &bad, &bsrc, &mut tally);
+                let (s_c, p_c) = states[ci].clone();
+                let why = ld::apply(&s_c, &bad).expect_err("another claim's F_claim");
+                let _ = crate::node::take_last_proving_error();
+                let out = ingest(&s_c, p_c, &bad, run_b, true);
+                assert!(matches!(out, Err(AggregateError::ProvingFailed)), "{name}: r_b_wins' F_claim: {:?}", out.err());
+                let fault = crate::node::take_last_proving_error().expect("the prover's words");
+                assert!(fault.contains("in ld_claim"), "{name}: r_b_wins' F_claim refused in ld_claim: {fault}");
+                eprintln!("TR {name:16} refused by constraint: r_b_wins' F_claim (another claim)");
+                refused.push(why);
+                // F_claim left out: the fulfillment cell's tie is not discharged.
+                let mut s_x = states[ci].clone();
+                for (j, (i, _)) in r.ingests.iter().enumerate().skip(ci + 1) {
+                    let (p, _, _) = ingest(&s_x.0, s_x.1, i, fact_runs[j].clone(), false).unwrap_or_else(|e| panic!("{name}: without F_claim, ingest {j}: {e}"));
+                    s_x = (ld::apply(&s_x.0, i).expect("the reference"), p);
+                }
+                let (st, at) = with_cells(name, &s_x, &honest);
+                refused.push(forged_discharge(name, &k, &kp, &st, at, "F_claim left out"));
             } else {
                 // After a Withdraw no match cell: r_a_wins' match cell (the same vault's) taken beside r_void's cells.
                 let mut cs = honest.clone();
@@ -871,7 +955,21 @@ fn every_row_by_a_trader_with_a_proven_register_proves_its_carry_over_its_parent
         let fault = crate::node::take_last_proving_error().expect("the prover's words");
         assert!(fault.contains("in ld_disch"), "{name}: the verdict left out refused in ld_disch: {fault}");
         refused.push(why);
-        eprintln!("TR {name:16} the signed verdict's refusals by constraint: the other release's verdict (ld_verdict), none (ld_disch)");
+        // s_wrong_signer's verdict cell (Core reads it Final at s_a_win's K_verdict; its bytes a verdict by the wrong
+        // signer) in place of the verdict cell: refused at the discharge (its value id is not F_verdict's entry id).
+        let fc = vector_fields(CELLS_RELEASE_TRADER).expect("the release cells");
+        let ws = vault_step::sofi_cell_program::vector_reading(&fc, "s_wrong_signer_c0", "honest").expect("s_wrong_signer's verdict cell");
+        let (fw, _, pw) = crate::sofi::cell::<StableProver>(&ws).expect("the cell reader reads it");
+        tally.runs(name, "run F_cell (s_wrong_signer)", &pw);
+        let vc = honest_cells.iter().position(|(i, _)| matches!(i, Ingest::Cell(f) if ld::cell_kind(&f.namespace) == Some(ld::CELL_VERDICT))).expect("the verdict cell");
+        let Ingest::Cell(hv) = &honest_cells[vc].0 else { unreachable!() };
+        assert_eq!((fw.key, ld::cell_kind(&fw.namespace)), (hv.key, Some(ld::CELL_VERDICT)), "{name}: s_wrong_signer's verdict cell is at K_verdict");
+        assert_ne!(fw.value_id, hv.value_id, "{name}: other bytes");
+        let mut cs = honest_cells.clone();
+        cs[vc] = (Ingest::Cell(fw), pw.run().clone());
+        let (st, at) = with_cells(name, &states[r.ingests.len()], &cs);
+        refused.push(forged_discharge(name, &k, &kp, &st, at, "s_wrong_signer's verdict cell (s_a_win's K_verdict, other bytes) in place of the verdict cell"));
+        eprintln!("TR {name:16} the signed verdict's refusals by constraint: the other release's verdict (ld_verdict), none (ld_disch), s_wrong_signer's verdict cell (ld_disch)");
     }
     if PAY_ROWS.iter().all(|r| paid.contains_key(r)) {
         assert_eq!(
@@ -900,6 +998,9 @@ fn every_row_by_a_trader_with_a_proven_register_proves_its_carry_over_its_parent
                 CELLS,
                 CELLS,
                 "F_cell's namespace is not its kind's",
+                CELLS,
+                "F_claim is not the carry's claim",
+                CELLS,
                 "F_val is not Valid",
                 "F_rv is not Valid with item 6 for F",
                 "F_bal is not of P's trader over the exercise's balances",
@@ -916,12 +1017,20 @@ fn every_row_by_a_trader_with_a_proven_register_proves_its_carry_over_its_parent
                 "the release's outcome is not the terms' query",
                 "the carry's verdict digest (Dv) is not the verdict's K_verdict and outcome",
                 "a signed escrow leg's verdict is taken once",
+                CELLS,
                 "the carry's verdict digest (Dv) is not the signed terms' K_verdict and query",
                 "the carry's verdict digest (Dv) is not the signed terms' K_verdict and query",
                 "the release's outcome is not the terms' query",
                 "the carry's verdict digest (Dv) is not the verdict's K_verdict and outcome",
                 "a signed escrow leg's verdict is taken once",
+                CELLS,
             ]
+        );
+        // Every realized row's busy cells owing nothing discharge; Core's busy readings each owe a refused copy, which
+        // no value reader states yet: every row is blocked over them (liveness; refusal statements come next).
+        assert_eq!(
+            blocked,
+            ["k_route", "k_route_closure", "r_a_wins", "r_b_wins", "r_void", "r_b_wins_x", "s_a_win", "s_b_win"].map(|n| format!("{n}: F_cell owes refusals"))
         );
     }
     eprintln!(
@@ -1042,7 +1151,8 @@ fn t_s_payment_over_another_registers_discharged_conditional_carry_is_refused_by
     assert_eq!(st.witness, ca::creations_digest(&vs), "U's k_route: W names O's real T");
     assert_ne!(st.owed, [0; 32], "U's k_route: the ladder's facts are owed");
     assert_eq!((r.claim.claim_id, r.exercise.exercise_id), (cr.claim_id, xr.exercise_id), "U's k_route: the ladder's row is the carry's");
-    let (_, _, discharged, _) = ladder("U k_route", &r, &want, &kp, &mut tally);
+    let (states, _, discharged, _) = ladder("U k_route", &r, &want, &kp, &mut tally);
+    assert_eq!(busy_cells("U k_route", &r, &want, &kp, &states[r.ingests.len()], &mut tally), "F_cell owes refusals", "U's k_route: blocked over Core's busy cells");
     let d = discharged.0.economic.expect("U's discharged carry");
     assert_eq!((d.kind, d.position, d.owed), (crate::EconomicKind::SofiCarry, 5, [0; 32]), "U's carry at q 5, owing nothing");
     assert_eq!(discharged.1.program, crate::GuestVersion::V3, "a proof of the third program");

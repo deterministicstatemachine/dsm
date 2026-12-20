@@ -70,6 +70,8 @@ pub enum Src {
     Terms(Vec<u8>, Vec<u8>),
     /// A signed escrow leg's verdict: its bytes and its verdict cell.
     Verdict(Vec<u8>, D32),
+    /// The claim's bytes (F_claim).
+    Claim(Vec<u8>),
 }
 
 /// One row's facts as the pieces' references state them, in the order the ladder takes them, and what each is proven
@@ -88,6 +90,9 @@ pub struct Row {
     /// The honest readings of every cell the position reads, each with the F_cell the cell reader states: the ladder
     /// takes them after the other facts (`Ingest::Cell`). None for a fixture trader (no cells kept).
     pub cells: Vec<(sc::Finality, sc::Reading)>,
+    /// The same cells' busy readings (`busy` in the cell vector), in the same order: Core's leader holds three entries
+    /// before its copy, the third a position-0 copy of the cell with a refused value. None for a fixture trader.
+    pub busy: Vec<sc::Reading>,
 }
 
 impl Row {
@@ -288,6 +293,9 @@ fn row_in(name: &str, files: &Files) -> Row {
         ingests.push((Ingest::Verdict(v), Src::Verdict(bytes, cell)));
         f
     });
+    // F_claim, for F's envelope's entry id (the fulfillment cell's value).
+    let cb = routes[format!("{name}_claim").as_str()].to_vec();
+    ingests.push((Ingest::Claim(claim.clone()), Src::Claim(cb)));
     // F_bal.
     let pe = xp::preimage_bytes(e).expect("P(E)");
     let items = xp::balance_items_of(pe).expect("the items");
@@ -310,7 +318,8 @@ fn row_in(name: &str, files: &Files) -> Row {
     });
     let needs = ld::Needs { duel, signed: signed_need };
     let cells = files.cells.map_or_else(Vec::new, |b| cells_of(b, name));
-    Row { claim, exercise, op, ev, val, dc_terms, ingests, needs, cells }
+    let busy = files.cells.map_or_else(Vec::new, |b| busy_of(b, name));
+    Row { claim, exercise, op, ev, val, dc_terms, ingests, needs, cells, busy }
 }
 
 /// The honest readings of every cell of `row` a cell vector keeps, each with the F_cell Core's reading states.
@@ -323,6 +332,25 @@ pub fn cells_of(b: &[u8], row: &str) -> Vec<(sc::Finality, sc::Reading)> {
             (sc::reading(&r).expect("Core reads it Final"), r)
         })
         .collect()
+}
+
+/// The busy readings of every cell of `row` a cell vector keeps.
+pub fn busy_of(b: &[u8], row: &str) -> Vec<sc::Reading> {
+    let f = vector_fields(b).expect("the cell vector");
+    let n = u32::from_be_bytes(f[format!("{row}_cells").as_str()].try_into().expect("a count"));
+    (0..n).map(|c| sc::vector_reading(&f, &format!("{row}_c{c}"), "busy").expect("a busy reading")).collect()
+}
+
+/// `b` (a busy reading) with its refused copy (the third entry before the leader's copy) replaced by another seat's
+/// copy of the cell (class Tail): a busy leader owing no refusal, the leader's and later seats' ByteCommits re-rooted
+/// (`sofi_cell_program::with_before`; no Core vector).
+#[allow(dead_code)]
+pub fn busy_unowed(b: &sc::Reading) -> sc::Reading {
+    let mut before = b.leader.before.clone();
+    let mut seat = sc::leader_id(b);
+    seat[0] ^= 1;
+    before[2] = sc::copy_bytes(&b.namespace, &b.key, b"another seat's copy", &seat, 0, None);
+    sc::with_before(b, before)
 }
 
 pub fn run(r: &Row, carry: &ca::Carry) -> Result<ca::Carry, &'static str> {

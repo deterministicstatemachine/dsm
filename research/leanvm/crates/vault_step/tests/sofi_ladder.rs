@@ -50,13 +50,29 @@ fn every_trader_row_discharges_through_its_cells() {
         assert_eq!(need.len(), r.cells.len(), "{name}: every cell Core read is required, and no other");
         for (f, _) in &r.cells {
             let kind = ld::cell_kind(&f.namespace).expect("a kind");
-            let value = (!ld::SLOT_KINDS.contains(&kind)).then_some(f.value_id);
+            let value = (!ld::TIED_KINDS.contains(&kind)).then_some(f.value_id);
             assert!(need.contains(&ld::Need { kind, key: f.key, seed: f.seed, value }), "{name}: {} is required", String::from_utf8_lossy(&f.namespace));
         }
         let out = run(&r, &k).unwrap_or_else(|why| panic!("{name}: {why}"));
         assert_eq!(out.owed, [0; 32], "{name}: owes nothing");
         let cs = finals(&r);
         eprintln!("LD {name:16} {} facts and {} cells after the head: owes nothing", r.ingests.len(), cs.len());
+
+        // Busy leaders: Core's busy readings each owe their refused copy (no value reader states a refusal yet), so the
+        // carry does not discharge over any of them; with the refused copy replaced by another seat's copy, the busy
+        // readings read as the honest ones and the carry discharges.
+        assert_eq!(r.busy.len(), cs.len(), "{name}: a busy reading per cell");
+        for (j, b) in r.busy.iter().enumerate() {
+            let fb = sc::reading(b).expect("Core reads the busy leader Final");
+            assert_eq!(fb.refused_owed.len(), 1, "{name}: busy cell {j} owes its refused copy");
+            assert_eq!(Finality { refused_owed: vec![], ..fb.clone() }, cs[j], "{name}: busy cell {j} is the honest one's");
+            let mut c = cs.clone();
+            c[j] = fb;
+            assert_eq!(run_cells(&r, &k, &c).err(), Some("F_cell owes refusals"), "{name}: busy cell {j}, owing");
+        }
+        let unowed: Vec<Finality> = r.busy.iter().map(|b| sc::reading(&busy_unowed(b)).expect("the reference reads it Final")).collect();
+        assert_eq!(unowed, cs, "{name}: busy leaders owing nothing read as the honest ones");
+        assert_eq!(run_cells(&r, &k, &unowed).map(|o| o.owed), Ok([0; 32]), "{name}: busy cells owing nothing discharge");
 
         // A cell left out.
         for drop in 0..cs.len() {
@@ -93,6 +109,25 @@ fn every_trader_row_discharges_through_its_cells() {
         let mut c = cs.clone();
         c.push(cs[0].clone());
         assert_eq!(run_cells(&r, &k, &c).err(), Some(CELLS), "{name}: a cell twice");
+        // The fulfillment cell holds F's envelope, whose id F_claim states (the tie): another envelope at K_ful, F_claim
+        // left out or taken twice, do not discharge; F_claim of another claim is refused at its ingest.
+        let fi = cs.iter().position(|f| ld::cell_kind(&f.namespace) == Some(ld::CELL_FULFILLMENT)).expect("the fulfillment cell");
+        assert_eq!(cs[fi].value_id, r.claim.envelope_id, "{name}: K_ful holds F's envelope (Core's cell)");
+        let mut c = cs.clone();
+        c[fi].value_id[0] ^= 1;
+        assert_eq!(run_cells(&r, &k, &c).err(), Some(CELLS), "{name}: another envelope at K_ful");
+        let ci = r.ingests.iter().position(|(i, _)| matches!(i, Ingest::Claim(_))).expect("F_claim's ingest");
+        let mut rn = r.clone();
+        rn.ingests.remove(ci);
+        assert_eq!(run(&rn, &k).err(), Some(CELLS), "{name}: F_claim left out");
+        let mut r2 = r.clone();
+        r2.ingests.insert(ci, r.ingests[ci].clone());
+        assert_eq!(run(&r2, &k).err(), Some(CELLS), "{name}: F_claim taken twice");
+        let mut ro = r.clone();
+        if let Ingest::Claim(f) = &mut ro.ingests[ci].0 {
+            f.claim_id[0] ^= 1;
+        }
+        assert_eq!(run(&ro, &k).err(), Some("F_claim is not the carry's claim"), "{name}: another claim's F_claim");
 
         // An attempt above zero: the leg's attempt cell is K^(1); with a reading of it the carry owes AttemptLive's
         // H(KAL || owed), never zero; with K^(0)'s reading, no discharge.
@@ -207,6 +242,20 @@ fn each_signed_release_discharges_through_the_terms_arm() {
         let mut r2 = r.clone();
         r2.ingests.push(r.ingests[vi].clone());
         assert_eq!(run(&r2, &k).err(), Some(taken), "{name}: the verdict taken twice");
+        // The verdict cell holds the verdict F_verdict states (the tie): another value at K_verdict does not discharge,
+        // nor s_wrong_signer's verdict cell (Core final at s_a_win's K_verdict, its verdict by the wrong signer).
+        let cs = finals(&r);
+        let vc = cs.iter().position(|f| ld::cell_kind(&f.namespace) == Some(ld::CELL_VERDICT)).expect("the verdict cell");
+        let mut c = cs.clone();
+        c[vc].value_id[0] ^= 1;
+        assert_eq!(run_cells(&r, &k, &c).err(), Some(CELLS), "{name}: another value at the verdict cell");
+        let fc = vector_fields(CELLS_RELEASE_TRADER).expect("the release cells");
+        let ws = sc::reading(&sc::vector_reading(&fc, "s_wrong_signer_c0", "honest").expect("s_wrong_signer's verdict cell")).expect("Core reads it Final");
+        assert_eq!((ws.key, ld::cell_kind(&ws.namespace)), (cs[vc].key, Some(ld::CELL_VERDICT)), "{name}: s_wrong_signer's verdict cell is at K_verdict");
+        assert_ne!(ws.value_id, cs[vc].value_id, "{name}: other bytes");
+        let mut c = cs.clone();
+        c[vc] = ws;
+        assert_eq!(run_cells(&r, &k, &c).err(), Some(CELLS), "{name}: s_wrong_signer's verdict cell");
         // The other release's verdict (the other outcome): its K_verdict and outcome are not the carry's Dv.
         let (Ingest::Verdict(v), Src::Verdict(..)) = r.ingests[vi].clone() else { unreachable!() };
         let other_name = if name == "s_a_win" { "s_b_win" } else { "s_a_win" };

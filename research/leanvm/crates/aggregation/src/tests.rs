@@ -548,12 +548,21 @@ fn the_economic_program_is_pinned() {
 /// folded over them, each with its proof of no copy (too short, prefix, tail, field byte, no varint fits) or, for a
 /// copy, its value's id owed refused (F_cell's refusals owed). 361,476 instructions (367,455 compiled for 2^19). Was
 /// 0a508882140e00ace5fbdcabad8c45d0e1fd78f5a19099929cc94cf4f83b8b52.
+///
+/// Re-pinned once after merging the verdict reader (feat/sofi-verdict) and the before-entry arm (feat/sofi-cell-before)
+/// and closing the ladder's two value-id slots: `sp_vd` excluded with `sp_ce` (`sp_m` 42 or 43); the ladder's arms
+/// `ld_ice` (7), `ld_ivd` (8), `ld_icl` (9, F_claim, mark 16: the carry's claim, state cells 33-34); F_verdict's and
+/// F_claim's ingests multiply a tie `(z + horner(al, [54 or 55, the entry id]))` into the cells owed, the verdict or
+/// fulfillment cell's ingest divides the tie of its value id out; F_claim states F's envelope's cell-entry id (a sixth
+/// stream in `guests/sofi_claim.py`, 43 cells), the carry opening its 43 cells. 365,687 instructions (371,666 compiled
+/// for 2^19). Was 3dcb9e09b1a5f332d9ada95453672bec6b617ba709fb0782bb9a23c42c21a9c7 on feat/sofi-proofs (e704758a on
+/// feat/sofi-verdict, 435a4935 on feat/sofi-cell-before).
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "3dcb9e09b1a5f332d9ada95453672bec6b617ba709fb0782bb9a23c42c21a9c7";
+const THIRD_PROGRAM_IV: &str = "09d1f97acdb9227047302cb072fab24b16d9b23932615e871a8187ac878f4fc3";
 
 const SECOND_PROGRAM_IV: &str = "e2991da8a2b620f20de3ec323c0fd5651f3295f9795c94fa3c80b70c4eedfddf";
 
