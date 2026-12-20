@@ -1724,6 +1724,12 @@ impl Route {
     /// Core's verdict at q over the exercise `x` held at every leg's key, as `Swap::verdict` (each leg's chain from its
     /// vault's accepted genesis); a Release reads `release_cells`, what its vault's kind binds it to.
     fn verdict(&self, x: &[u8], claim: &[u8], release_cells: Option<&EscrowCellRead>) -> Result<(String, Option<D32>), String> {
+        self.verdict_held(x, x, claim, release_cells)
+    }
+
+    /// The same verdict with every leg's key holding `held` (another operation's exercise, for a key lost) in place of
+    /// the position's own exercise `x`.
+    fn verdict_held(&self, x: &[u8], held: &[u8], claim: &[u8], release_cells: Option<&EscrowCellRead>) -> Result<(String, Option<D32>), String> {
         let members = members()?;
         let set = set_id()?;
         let cells = PositionCells::new(&self.genesis, self.precommit.device_id(), self.fulfillment.position(), self.precommit.void_root(), &members, &set)
@@ -1737,7 +1743,7 @@ impl Route {
         let mut reads = Vec::new();
         for (leg, attempt) in self.precommit.legs().iter().zip(self.fulfillment.attempts()) {
             let cell = AttemptCell::new(&leg.vault_id, &leg.parent_root, attempt.attempt, &members, &set).map_err(why("an attempt cell"))?;
-            let held = written(cell.routed(), &cell.keeps(), x)?;
+            let held = written(cell.routed(), &cell.keeps(), held)?;
             match attempt_resolution(&cell, &held) {
                 Ok(r) if r.exercise().is_some() => reads.push(r),
                 Ok(_) => return Ok(("refused: an attempt cell holds no exercise of this key".into(), None)),
@@ -1824,19 +1830,36 @@ fn route_row(
     extra: &[(String, Vec<u8>)],
     release_cells: Option<&EscrowCellRead>,
 ) -> Result<(), String> {
+    route_row_held(out, name, r, kind, want, extra, release_cells, None)
+}
+
+/// [`route_row`] with every leg's key holding `held` (another operation's exercise) when given, for a key lost.
+#[allow(clippy::too_many_arguments)]
+fn route_row_held(
+    out: &mut Vec<u8>,
+    name: &str,
+    r: &Route,
+    kind: RouteKind,
+    want: &str,
+    extra: &[(String, Vec<u8>)],
+    release_cells: Option<&EscrowCellRead>,
+    held: Option<&[u8]>,
+) -> Result<(), String> {
     use dsm::sofi::conformance::fulfillment_conformance;
     let bytes = r.exercise()?.encode();
     let recognized = recognize_exercise(&bytes).is_some();
     let claim = r.claim()?;
     let conformance = format!("{:?}", fulfillment_conformance(&r.fulfillment, &r.signature, &r.conformance_evidence()));
     let validation = format!("{:?}", dsm::sofi::validation::validate(&r.precommit, &r.preimage, &r.evidence));
-    let (verdict, root_after) = r.verdict(&bytes, &claim, release_cells)?;
+    let (verdict, root_after) = r.verdict_held(&bytes, held.unwrap_or(&bytes), &claim, release_cells)?;
     eprintln!("SM {name}: recognized={recognized} conformance={conformance} validation={validation} verdict={verdict}");
     if !recognized || !verdict.starts_with(want) {
         return Err(format!("{name}: Core's verdict {verdict} (recognized {recognized}), the row names {want}"));
     }
     match (want, kind) {
         ("realized", _) if root_after == Some(*r.precommit.realize_root()) && validation == "Ok(())" && conformance == "Ok(Valid)" => {}
+        // Valid, conformant, storage-resolved and lost (a key, or a release's verdict): Void installs the void root.
+        ("void", RouteKind::Honest) if root_after == Some(*r.precommit.void_root()) && validation == "Ok(())" && conformance == "Ok(Valid)" => {}
         ("invalid", RouteKind::SharedSetup)
             if validation == "Err(Invalid(SetupNotThisVault))" && conformance.starts_with("Ok(Invalid(") => {}
         // A release whose computed cells hold nothing on its outcome: valid, conformant, never final (Unsettled).
@@ -5038,6 +5061,134 @@ fn sofi_release_trader_routes_with_cores_verdicts() -> Result<(), String> {
     put(&mut l, "era", &era);
     l.extend_from_slice(&ladder);
     kept_vector("sofi_ladder_trader.bin", &l)
+}
+
+// ── Void over T's real register (`vectors/sofi_void_trader.bin`) ──
+
+/// Releases onto register T that Core resolves Void (`vectors/sofi_void_trader.bin`, the layout of
+/// `sofi_release_trader.bin`; their cells in `vectors/sofi_cell_void_trader.bin`). Each is a release of
+/// `sofi_release_trader_routes_with_cores_verdicts` (P at T's position 7, the same route, exercise and claim), every
+/// position cell final, with one thing lost, so `resolve_position` passes rungs 0-4 and stops at rung 5
+/// (`storage_resolved` and a reserved key or a release's verdict lost):
+/// - `s_a_win_void`: `s_a_win` (a-win over o8) with o8's verdict cell holding the verdict on `b-win` by 0xE2 (the
+///   table's signer of it), final: `VerdictStanding::Lost`;
+/// - `s_a_win_key_lost`: `s_a_win` with its attempt key K^(0)(o8, R) holding `s_b_win`'s exercise (another E), final,
+///   and the verdict cell holding a-win's verdict: `a_reserved_key_is_lost`;
+/// - `r_a_wins_match_lost`: `r_a_wins` (a-wins over o7) with o7's match cell holding `e_equiv_a` (b-wins) after the
+///   start `s_base`: `VerdictStanding::Lost` (computed);
+/// - `r_a_wins_withdrawn`: `r_a_wins` with o7's start cell holding the Withdraw `w_a` (settles `void`): Lost.
+/// A parent lost (orphaned, or consumed by another E) is not reachable on these routes: every leg names its vault's
+/// genesis root at attempt 0 (Core's `leg_facts`: `parent_consumed_elsewhere` only past attempt 0; a chain from the
+/// accepted genesis names the parent, `Canonical`). Then the ladder's inputs (`ladder_put`) for the signed rows.
+#[test]
+fn sofi_void_trader_routes_with_cores_verdicts() -> Result<(), String> {
+    use dsm::sofi::computed::{match_resolution, start_resolution, ComputedCellRead, ComputedCells};
+    use dsm::sofi::escrow::{assemble_verdict, sign_statement, verdict_cell_of, verdict_occupying, verdict_resolution, VerdictCell};
+    use dsm::sofi::wire::EscrowKind;
+    let kept = std::fs::read(format!("{}/vectors/sofi_route_trader_escrow.bin", env!("CARGO_MANIFEST_DIR"))).map_err(why("the trader's vector"))?;
+    let o = fields_of(&kept)?;
+    let (t, tg, real) = real_trader(&o, &["t1", "t2", "t3", "t4", "t5", "t6", "t7"], &["o7", "o8", "o9"])?;
+    if real.p_pos != 7 {
+        return Err("P is not at T's position 7".into());
+    }
+    let duel = kept_fields(include_bytes!("../vectors/sofi_duel.bin"))?;
+    let start = kept_fields(include_bytes!("../vectors/sofi_duel_start.bin"))?;
+    let occupant = |row: &str| -> Result<Vec<u8>, String> {
+        duel.get(&format!("{row}_bytes")).or_else(|| start.get(&format!("{row}_bytes"))).cloned().ok_or(format!("no duel row {row}"))
+    };
+    let released = kept_fields(include_bytes!("../vectors/sofi_release_trader.bin"))?;
+    let registry = dsm_sdk::sdk::outcome_programs::registry();
+    let (members, set) = (members()?, set_id()?);
+    let (mut out, mut names, mut tail, mut captured, mut ladder_rows) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    // The signed releases over o8.
+    let o8 = escrow_vault(&o, "o8")?;
+    let EscrowKind::Signed(terms) = EscrowKind::decode(&o8.terms).map_err(why("o8's terms"))? else {
+        return Err("o8 holds no signed terms".into());
+    };
+    let k = verdict_cell_of(&terms);
+    let cell = VerdictCell::new(&k, &members, &set).map_err(why("the verdict cell"))?;
+    let (b_win, _) = release_route_of(&t, tg, &o8, b"b-win", Some(&real))?;
+    let b_win_x = b_win.exercise()?.encode();
+    if released.get("s_b_win_exercise") != Some(&b_win_x) {
+        return Err("s_b_win's exercise is not the kept one".into());
+    }
+    for (name, held_seed, held_label, key_lost) in [("s_a_win_void", 0xE2u8, &b"b-win"[..], false), ("s_a_win_key_lost", 0xE1, b"a-win", true)] {
+        let (r, head) = release_route_of(&t, tg, &o8, b"a-win", Some(&real))?;
+        if released.get("s_a_win_exercise") != Some(&r.exercise()?.encode()) || released.get("s_a_win_claim") != Some(&r.claim()?) {
+            return Err(format!("{name}: the route is not s_a_win's"));
+        }
+        cells::start();
+        let (signer, sk) = verdict_party(held_seed)?;
+        let signature = sign_statement(&signer, &sk, &k, held_label).map_err(why("a signature"))?;
+        let verdict = assemble_verdict(*terms.external_commitment(), terms.outcome_table(), held_label, vec![signature]).map_err(why("the verdict"))?;
+        let bytes = verdict.encode();
+        let occupying = match verdict_occupying(&bytes, &k) {
+            Ok(v) => format!("accepted: {}", String::from_utf8_lossy(v.outcome())),
+            Err(e) => format!("refused: {e:?}"),
+        };
+        let read = EscrowCellRead::Signed(verdict_resolution(&cell, &written_read(cell.routed(), &cell.keeps(), &bytes)?).map_err(why("the verdict cell"))?);
+        let mut extra = vec![
+            ("creation_row0".to_string(), b"o8".to_vec()),
+            ("creation_head0".to_string(), head),
+            ("label".to_string(), b"a-win".to_vec()),
+            ("verdict_bytes".to_string(), bytes),
+            ("verdict_occupying".to_string(), occupying.into_bytes()),
+        ];
+        if key_lost {
+            extra.push(("held_exercise_of".to_string(), b"s_b_win".to_vec()));
+        }
+        route_row_held(&mut out, name, &r, RouteKind::Honest, "void", &extra, Some(&read), key_lost.then_some(&b_win_x[..]))?;
+        captured.push((name.to_string(), cells::take()));
+        names.push(name);
+        ladder_rows.push((name, r));
+    }
+    put(&mut tail, "o8_verdict_cell", &k);
+    // The computed releases over o7.
+    let o7 = escrow_vault(&o, "o7")?;
+    for (name, st, mt) in [("r_a_wins_match_lost", "s_base", Some("e_equiv_a")), ("r_a_wins_withdrawn", "w_a", None)] {
+        let (r, head) = release_route_of(&t, tg, &o7, b"a-wins", Some(&real))?;
+        if released.get("r_a_wins_exercise") != Some(&r.exercise()?.encode()) {
+            return Err(format!("{name}: the route is not r_a_wins'"));
+        }
+        cells::start();
+        let terms = r.vaults[0].accepted.computed().cloned().ok_or("a computed vault")?;
+        let cc = ComputedCells::new(&terms, &members, &set).map_err(why("the computed cells"))?;
+        let start_read = start_resolution(&cc, &written_read(cc.start_routed(), &cc.keeps_start(), &occupant(st)?)?).map_err(why("the start cell"))?;
+        let match_read = match mt {
+            Some(m) => Some(match_resolution(&cc, &written_read(cc.match_routed(), &cc.keeps_match(registry), &occupant(m)?)?, registry).map_err(why("the match cell"))?),
+            None => None,
+        };
+        let read = EscrowCellRead::Computed(ComputedCellRead::of(start_read, match_read).map_err(why("the computed cells' read"))?);
+        let mut extra = vec![
+            ("creation_row0".to_string(), b"o7".to_vec()),
+            ("creation_head0".to_string(), head),
+            ("label".to_string(), b"a-wins".to_vec()),
+            ("start_row".to_string(), st.as_bytes().to_vec()),
+        ];
+        if let Some(m) = mt {
+            extra.push(("match_row".to_string(), m.as_bytes().to_vec()));
+        }
+        route_row(&mut out, name, &r, RouteKind::Honest, "void", &extra, Some(&read))?;
+        captured.push((name.to_string(), cells::take()));
+        names.push(name);
+    }
+    put(&mut tail, "o7_match", released.get("o7_match").ok_or("o7's K_match")?);
+    let mut all = Vec::new();
+    put(&mut all, "rows", names.join(",").as_bytes());
+    all.extend_from_slice(&out);
+    all.extend_from_slice(&tail);
+    let kept_routes = fields_of(&all)?;
+    // The ladder's inputs for the signed rows (static facts: the same as s_a_win's).
+    let mut l = Vec::new();
+    let ln: Vec<&str> = ladder_rows.iter().map(|(n, _)| *n).collect();
+    put(&mut l, "ladder_rows", ln.join(",").as_bytes());
+    put(&mut l, "era", &dsm::core::token::token_state_manager::era_policy_commit());
+    for (name, r) in &ladder_rows {
+        ladder_put(&mut l, name, r, &kept_routes)?;
+    }
+    all.extend_from_slice(&l);
+    kept_vector("sofi_void_trader.bin", &all)?;
+    kept_vector("sofi_cell_void_trader.bin", &cells_vector(&captured)?)
 }
 
 // ── T's step after a resolved position (`vectors/sofi_after_resolved.bin`) ──
