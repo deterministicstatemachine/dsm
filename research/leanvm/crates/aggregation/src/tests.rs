@@ -521,12 +521,17 @@ fn the_economic_program_is_pinned() {
 /// parent the chain states to its own fields (`pc_on == 1`), so a carry without its trader's parent, or with another
 /// register's carry, is refused by constraint. 348,853 instructions (354,832 compiled for 2^19). Was
 /// fd4fc6152cbf3a0fc10d6d4207fa6576746002de3e6aa1138ebbbf6a6d36598a.
+///
+/// Re-pinned for the SoFi cell reader (mark 42, `sp_ce`, `guests/sofi_cell.py`): a cell's Final reading in segments,
+/// the route at counters M gives, the value into the entry id's and the copies' streams, the leader's link and two
+/// later links with their openings, ending with F_cell. `sp_m` adds `58 sp_ce` (42), at most one piece. 359,395
+/// instructions (365,374 compiled for 2^19). Was 4f2304848c3f25d5c0c5f7fa1110306f9cbcf5e99932768a51c0f8ab1b1358d7.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "4f2304848c3f25d5c0c5f7fa1110306f9cbcf5e99932768a51c0f8ab1b1358d7";
+const THIRD_PROGRAM_IV: &str = "0a508882140e00ace5fbdcabad8c45d0e1fd78f5a19099929cc94cf4f83b8b52";
 
 const SECOND_PROGRAM_IV: &str = "e2991da8a2b620f20de3ec323c0fd5651f3295f9795c94fa3c80b70c4eedfddf";
 

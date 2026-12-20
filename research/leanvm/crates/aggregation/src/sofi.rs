@@ -14,6 +14,7 @@ use isa::{Prover, Stats};
 use primitives::field::F128;
 use vault_step::sofi_bal_program as bl;
 use vault_step::sofi_carry_program as ca;
+use vault_step::sofi_cell_program as cep;
 use vault_step::sofi_claim_program as cp;
 use vault_step::sofi_duel_program as dp;
 use vault_step::sofi_exercise_program as xp;
@@ -227,6 +228,13 @@ pub struct RvSegment<'a> {
     pub fid: D32,
 }
 
+/// A segment of a cell's Final reading (mark 42), as [`ClaimSegment`].
+pub struct CellSegment<'a> {
+    pub plan: &'a cep::Plan,
+    pub index: usize,
+    pub child: Option<usize>,
+}
+
 /// One piece of SoFi work a node of the third program does.
 pub enum SofiWork<'a> {
     Claim(&'a ClaimSegment<'a>),
@@ -249,6 +257,7 @@ pub enum SofiWork<'a> {
     Val(&'a ValSegment<'a>),
     Ws(&'a WsSegment<'a>),
     Rv(&'a RvSegment<'a>),
+    Cell(&'a CellSegment<'a>),
     /// A computed leg's binding (mark 34), reading nothing of its own.
     CarryBind(&'a CarryBindWork<'a>),
     /// A computed escrow's duel pair (mark 35), reading nothing of its own.
@@ -285,6 +294,7 @@ impl SofiWork<'_> {
             Self::Val(_) => EconomicKind::SofiValSegment,
             Self::Ws(_) => EconomicKind::SofiWsSegment,
             Self::Rv(_) => EconomicKind::SofiRvSegment,
+            Self::Cell(_) => EconomicKind::SofiCellSegment,
             Self::CarryBind(_) => EconomicKind::SofiCarryBind,
             Self::DuelPair(_) => EconomicKind::SofiDuelPair,
             Self::Consumer(_) => EconomicKind::SofiConsumer,
@@ -397,6 +407,7 @@ pub(crate) fn hints(
             | EconomicKind::SofiValSegment
             | EconomicKind::SofiWsSegment
             | EconomicKind::SofiRvSegment
+            | EconomicKind::SofiCellSegment
     ) {
         return Err(AggregateError::InvalidInput("a SoFi join names a SoFi piece"));
     }
@@ -411,6 +422,7 @@ pub(crate) fn hints(
     push("sp_va", vec![bit(kind == EconomicKind::SofiValSegment)]);
     push("sp_ws", vec![bit(kind == EconomicKind::SofiWsSegment)]);
     push("sp_rv", vec![bit(kind == EconomicKind::SofiRvSegment)]);
+    push("sp_ce", vec![bit(kind == EconomicKind::SofiCellSegment)]);
     let side = |i: usize| {
         child_economic
             .get(i)
@@ -540,6 +552,14 @@ pub(crate) fn hints(
                 }
             }
             (0, 1, None, rp::start(), resolved.fact())
+        }
+        SofiWork::Cell(seg) => {
+            if seg.index >= seg.plan.segments.len() {
+                return Err(AggregateError::InvalidInput("a segment the plan does not have"));
+            }
+            seg.plan.hints(seg.index, &mut w);
+            let (from, to) = seg.plan.digests(seg.index);
+            (seg.index, seg.plan.segments.len(), seg.child, from, to)
         }
         SofiWork::Join { .. }
         | SofiWork::Carry(_)
@@ -1431,4 +1451,23 @@ pub fn rv<P: Prover>(input: &rp::RvIn, fid: &D32) -> Result<(rp::Resolved, Proof
     let seg = RvSegment { input, fid: *fid };
     node::<P>(&mut out, Part::Extends(0), vec![], SofiWork::Rv(&seg))?;
     Ok((resolved, out))
+}
+
+/// The run of a cell's Final reading's segments (mark 42) over the reads a prover holds (`cep::Reading`), each proof
+/// `P`'s and over the run before it, cut where the planner says, the last stating F_cell. Reads the reference does not
+/// read Final are refused here before anything is proven; so are reads the program does not read (a leader holding
+/// entries before its copy: a delay, never a weaker reading).
+pub fn cell<P: Prover>(r: &cep::Reading) -> Result<(cep::Finality, cep::Plan, Proofs), AggregateError> {
+    let fin = cep::reading(r).map_err(|e| AggregateError::InvalidInput(e.0))?;
+    let plan = cep::Plan::planned(r).ok_or(AggregateError::InvalidInput("a read the cell program does not read"))?;
+    let fact = plan.fact();
+    let mut out = Proofs { parts: vec![], proofs: vec![], fact, stats: vec![] };
+    let mut run: Option<Proven> = None;
+    for index in 0..plan.segments.len() {
+        let child = run.as_ref().map(|_| 0);
+        let seg = CellSegment { plan: &plan, index, child };
+        let kids = run.take().into_iter().collect();
+        run = Some(node::<P>(&mut out, Part::Extends(index), kids, SofiWork::Cell(&seg))?);
+    }
+    Ok((fin, plan, out))
 }

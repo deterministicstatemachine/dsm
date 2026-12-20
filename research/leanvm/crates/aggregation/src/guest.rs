@@ -220,6 +220,7 @@ fn sofi_parts() -> Vec<(String, String)> {
         vault_step::sofi_ws_program::parts(),
         vault_step::sofi_rv_program::parts(),
         vault_step::sofi_ladder_program::parts(),
+        vault_step::sofi_cell_program::parts(),
     ]
 }
 
@@ -239,6 +240,7 @@ pub(super) fn sofi_placeholders() -> std::collections::BTreeMap<String, String> 
     map.extend(vault_step::sofi_ws_program::placeholders());
     map.extend(vault_step::sofi_rv_program::placeholders());
     map.extend(vault_step::sofi_ladder_program::placeholders());
+    map.extend(vault_step::sofi_cell_program::placeholders());
     map
 }
 
@@ -325,10 +327,23 @@ const SOFI_SLOT: &str = r#"    # ---- the SoFi slot ----
     assert sp_rv * (sp_ob + sp_te) == 0
     assert sp_rv * (sp_tp + sp_bl) == 0
     assert sp_rv * (sp_va + sp_ws) == 0
+    sp_ce = hint_witness("sp_ce")
+    assert sp_ce * sp_ce == sp_ce
+    assert sp_ce * sp_fold == 0
+    assert sp_ce * sp_ex == 0
+    assert sp_ce * sp_su == 0
+    assert sp_ce * sp_du == 0
+    assert sp_ce * sp_ob == 0
+    assert sp_ce * sp_te == 0
+    assert sp_ce * sp_tp == 0
+    assert sp_ce * sp_bl == 0
+    assert sp_ce * sp_va == 0
+    assert sp_ce * sp_ws == 0
+    assert sp_ce * sp_rv == 0
     # 16 + sp_fold + 4 sp_ex + 5 sp_su + 8 sp_du + 9 sp_ob + 10 sp_te + 11 sp_tp + 13 sp_bl + 14 sp_va + 15 sp_ws +
-    # 56 sp_rv: 16, 17, 20, 21, 24, 25, 26, 27, 29, 30, 31 or 40 (the field's sums of 010000 with 000001, 000100,
-    # 000101, 001000, 001001, 001010, 001011, 001101, 001110, 001111 or 111000).
-    sp_m = 16 + sp_fold + 4 * sp_ex + 5 * sp_su + 8 * sp_du + 9 * sp_ob + 10 * sp_te + 11 * sp_tp + 13 * sp_bl + 14 * sp_va + 15 * sp_ws + 56 * sp_rv
+    # 56 sp_rv + 58 sp_ce: 16, 17, 20, 21, 24, 25, 26, 27, 29, 30, 31, 40 or 42 (the field's sums of 010000 with
+    # 000001, 000100, 000101, 001000, 001001, 001010, 001011, 001101, 001110, 001111, 111000 or 111010).
+    sp_m = 16 + sp_fold + 4 * sp_ex + 5 * sp_su + 8 * sp_du + 9 * sp_ob + 10 * sp_te + 11 * sp_tp + 13 * sp_bl + 14 * sp_va + 15 * sp_ws + 56 * sp_rv + 58 * sp_ce
     sp_j = hint_witness("sp_join")
     own_econ[GEN ** 0] = sp_m
     own_econ[GEN ** 1] = 0
@@ -354,7 +369,15 @@ const SOFI_SLOT: &str = r#"    # ---- the SoFi slot ----
         own_econ[GEN ** 7] = sp_cb[GEN ** 7]
     else:
         sp_o = StackBuf(6)
-        if sp_rv == 1:
+        if sp_ce == 1:
+            ce_f, ce_l, ce_i0, ce_i1, ce_o0, ce_o1 = ce_segment()
+            sp_o[0] = ce_f
+            sp_o[1] = ce_l
+            sp_o[2] = ce_i0
+            sp_o[3] = ce_i1
+            sp_o[4] = ce_o0
+            sp_o[5] = ce_o1
+        elif sp_rv == 1:
             rv_f, rv_l, rv_i0, rv_i1, rv_o0, rv_o1 = rv_segment()
             sp_o[0] = rv_f
             sp_o[1] = rv_l
