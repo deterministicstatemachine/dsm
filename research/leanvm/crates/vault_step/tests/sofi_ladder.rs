@@ -8,7 +8,9 @@
 //! discharge.
 include!("common/sofi_ladder_rows.rs");
 
+use vault_step::econ::Refused;
 use vault_step::sofi_cell_program::Finality;
+use vault_step::sofi_refusal_program as rf;
 
 const CELLS: &str = "the cells the position relies on are not those proven final (F_cell)";
 
@@ -24,6 +26,21 @@ fn run_cells(r: &Row, carry: &ca::Carry, cells: &[Finality]) -> Result<ca::Carry
         s = ld::apply(&s, i)?;
     }
     for f in cells {
+        s = ld::apply(&s, &Ingest::Cell(f.clone()))?;
+    }
+    ld::discharge(carry, &s)
+}
+
+/// The row's run with its cells replaced by `cells`, each refusal `(j, f)` taken just before cell `j`, in order.
+fn run_refusals(r: &Row, carry: &ca::Carry, cells: &[Finality], refusals: &[(usize, rf::Refusal)]) -> Result<ca::Carry, &'static str> {
+    let mut s = ld::head(&ld::Head { carry, claim: &r.claim, exercise: &r.exercise, val: &r.val, dc_terms: r.dc_terms.as_ref(), needs: &r.needs })?;
+    for (i, _) in &r.ingests {
+        s = ld::apply(&s, i)?;
+    }
+    for (j, f) in cells.iter().enumerate() {
+        for (_, x) in refusals.iter().filter(|(at, _)| *at == j) {
+            s = ld::apply(&s, &Ingest::Refusal(x.clone()))?;
+        }
         s = ld::apply(&s, &Ingest::Cell(f.clone()))?;
     }
     ld::discharge(carry, &s)
@@ -58,21 +75,59 @@ fn every_trader_row_discharges_through_its_cells() {
         let cs = finals(&r);
         eprintln!("LD {name:16} {} facts and {} cells after the head: owes nothing", r.ingests.len(), cs.len());
 
-        // Busy leaders: Core's busy readings each owe their refused copy (no value reader states a refusal yet), so the
-        // carry does not discharge over any of them; with the refused copy replaced by another seat's copy, the busy
-        // readings read as the honest ones and the carry discharges.
+        // Busy leaders: Core's busy readings each owe their refused copy. With F_refusal of that copy's value (its
+        // kind's recognizer refuses it at its leading bytes) taken just before the cell, the carry discharges; with it
+        // left out, it does not.
         assert_eq!(r.busy.len(), cs.len(), "{name}: a busy reading per cell");
         for (j, b) in r.busy.iter().enumerate() {
             let fb = sc::reading(b).expect("Core reads the busy leader Final");
             assert_eq!(fb.refused_owed.len(), 1, "{name}: busy cell {j} owes its refused copy");
             assert_eq!(Finality { refused_owed: vec![], ..fb.clone() }, cs[j], "{name}: busy cell {j} is the honest one's");
+            let kind = ld::cell_kind(&fb.namespace).expect("a kind");
+            let owed = rf::owed_values(b).expect("the leader's route");
+            assert_eq!(owed.len(), 1, "{name}: busy cell {j}, one owed value");
+            let refusal = rf::refused(kind, &owed[0]).expect("Core's refused copy is refused at its leading bytes");
+            assert_eq!(refusal.value_id, fb.refused_owed[0], "{name}: busy cell {j}, the refusal is of the owed id");
             let mut c = cs.clone();
-            c[j] = fb;
+            c[j] = fb.clone();
             assert_eq!(run_cells(&r, &k, &c).err(), Some("F_cell owes refusals"), "{name}: busy cell {j}, owing");
+            let refusals = |at: usize, fs: Vec<rf::Refusal>| -> Vec<(usize, rf::Refusal)> { fs.into_iter().map(|f| (at, f)).collect() };
+            assert_eq!(
+                run_refusals(&r, &k, &c, &refusals(j, vec![refusal.clone()])).map(|o| o.owed),
+                Ok([0; 32]),
+                "{name}: busy cell {j}, its refusal taken"
+            );
+            // The refusal taken before another cell, or twice, or of another kind: refused.
+            let other = (j + 1) % c.len();
+            assert_eq!(run_refusals(&r, &k, &c, &refusals(other, vec![refusal.clone()])).err(), Some("F_cell owes refusals"), "{name}: busy cell {j}, its refusal before another cell");
+            assert_eq!(
+                run_refusals(&r, &k, &c, &refusals(j, vec![refusal.clone(), refusal.clone()])).err(),
+                Some("F_cell owes refusals"),
+                "{name}: busy cell {j}, its refusal twice"
+            );
+            let wrong = rf::Refusal { kind: (kind + 1) % 6, ..refusal.clone() };
+            assert_eq!(run_refusals(&r, &k, &c, &refusals(j, vec![wrong])).err(), Some("a refusal taken is of another cell kind"), "{name}: busy cell {j}, a refusal of another kind");
+            // A refusal of the value Core accepts there cannot be stated: the value begins with its kind's head.
+            assert_eq!(rf::refused(kind, &b.value).err(), Some(Refused("the value begins with a head the kind's recognizer reads on")), "{name}: busy cell {j}, its value");
+            // A refusal offered as the cell's value: the refused copy's reading as the cell's, owing nothing, does not
+            // discharge, the refusal taken or not.
+            let mut c2 = cs.clone();
+            c2[j] = Finality { value_id: refusal.value_id, refused_owed: vec![], ..fb.clone() };
+            assert_eq!(run_cells(&r, &k, &c2).err(), Some(CELLS), "{name}: busy cell {j}, the refused value as the cell's");
+            assert_eq!(run_refusals(&r, &k, &c2, &refusals(j, vec![refusal.clone()])).err(), Some("F_cell owes refusals"), "{name}: busy cell {j}, the refused value as the cell's, its refusal taken");
         }
         let unowed: Vec<Finality> = r.busy.iter().map(|b| sc::reading(&busy_unowed(b)).expect("the reference reads it Final")).collect();
         assert_eq!(unowed, cs, "{name}: busy leaders owing nothing read as the honest ones");
         assert_eq!(run_cells(&r, &k, &unowed).map(|o| o.owed), Ok([0; 32]), "{name}: busy cells owing nothing discharge");
+        // Every busy cell at once, each with its refusal.
+        let all: Vec<Finality> = r.busy.iter().map(|b| sc::reading(b).expect("Final")).collect();
+        let rs: Vec<(usize, rf::Refusal)> = r
+            .busy
+            .iter()
+            .enumerate()
+            .map(|(j, b)| (j, rf::refused(ld::cell_kind(&b.namespace).expect("a kind"), &rf::owed_values(b).expect("route")[0]).expect("refused")))
+            .collect();
+        assert_eq!(run_refusals(&r, &k, &all, &rs).map(|o| o.owed), Ok([0; 32]), "{name}: every cell busy, each refusal taken");
 
         // A cell left out.
         for drop in 0..cs.len() {

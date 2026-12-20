@@ -794,6 +794,8 @@ fn ladder_forged_head(w: &ld::Head<'_>) -> ld::State {
         cells: ld::required_cells(w).map_or(one, |n| n.iter().fold(one, |p, c| p * (z + ld::cell_element(al, &w.carry.network, c)))),
         vtaken: false,
         claim: w.carry.claim,
+        refusals: [0; 32],
+        rkind: F128::new(0, 0),
     }
 }
 
@@ -810,6 +812,7 @@ fn ingest_kind(i: &ld::Ingest) -> Option<EconomicKind> {
         ld::Ingest::Cell(_) => EconomicKind::SofiCellSegment,
         ld::Ingest::Verdict(_) => EconomicKind::SofiVerdictSegment,
         ld::Ingest::Claim(_) => EconomicKind::SofiClaimSegment,
+        ld::Ingest::Refusal(_) => EconomicKind::SofiRefusalSegment,
     })
 }
 

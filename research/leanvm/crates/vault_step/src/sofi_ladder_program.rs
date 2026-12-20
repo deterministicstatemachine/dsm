@@ -36,6 +36,7 @@ use crate::sofi_bal_program as bl;
 use crate::sofi_carry_program as ca;
 use crate::sofi_cell_program as sc;
 use crate::sofi_claim_program as claim;
+use crate::sofi_refusal_program as rf;
 use crate::sofi_exercise_program as exercise;
 use crate::sofi_object_program as obj;
 use crate::sofi_rv_program as rv;
@@ -357,6 +358,11 @@ pub struct State {
     pub vtaken: bool,
     /// The carry's claim's cell-entry id (cells 33-34, the carry's 30-31): F_claim's ingest is this claim's.
     pub claim: D32,
+    /// Cells 35-36: the refusals taken since the last cell, folded in arrival order as F_cell folds the refusals it
+    /// owes (`sofi_cell_program::owed_digest`); zero for none. The next cell's ingest owes exactly these.
+    pub refusals: D32,
+    /// Cell 37: g^kind of the refusals taken (zero for none): every refusal the next cell takes is of its kind.
+    pub rkind: F128,
 }
 
 impl State {
@@ -373,6 +379,8 @@ impl State {
         }
         v.push(int(u64::from(self.vtaken)));
         v.extend(cells(&self.claim));
+        v.extend(cells(&self.refusals));
+        v.push(self.rkind);
         v.resize(36, zero());
         v
     }
@@ -479,6 +487,8 @@ pub fn head(w: &Head<'_>) -> Result<State, Refused> {
         cells: owed_cells,
         vtaken: false,
         claim: k.claim,
+        refusals: [0; 32],
+        rkind: zero(),
     })
 }
 
@@ -504,6 +514,9 @@ pub enum Ingest {
     Verdict(vd::Resolved),
     /// The carry's claim (F_claim, mark 16), for F's envelope's entry id (the fulfillment cell's value).
     Claim(claim::Resolved),
+    /// F_refusal (mark 44): a value Core's recognizer refuses at a cell of its kind, one the next cell's leader holds
+    /// before its link (F_cell's refusals owed).
+    Refusal(rf::Refusal),
 }
 
 /// Every comparison an ingest node makes, in the guest's order, and the state after it.
@@ -563,11 +576,22 @@ pub fn apply(s: &State, i: &Ingest) -> Result<State, Refused> {
         }
         Ingest::Tp { .. } | Ingest::Era { .. } => {}
         Ingest::Cell(f) => {
-            if !f.refused_owed.is_empty() {
+            let Some(kind) = cell_kind(&f.namespace) else {
+                return Err("F_cell is of no cell kind the ladder reads");
+            };
+            if sc::owed_digest(&f.refused_owed) != s.refusals {
                 return Err("F_cell owes refusals");
             }
-            if cell_kind(&f.namespace).is_none() {
-                return Err("F_cell is of no cell kind the ladder reads");
+            if s.rkind != zero() && s.rkind != gp(u64::from(kind)) {
+                return Err("a refusal taken is of another cell kind");
+            }
+        }
+        Ingest::Refusal(f) => {
+            if usize::from(f.kind) >= CELL_NAMESPACES.len() {
+                return Err("F_refusal is of no cell kind the ladder reads");
+            }
+            if s.rkind != zero() && s.rkind != gp(u64::from(f.kind)) {
+                return Err("a refusal taken is of another cell kind");
             }
         }
         Ingest::Verdict(f) => {
@@ -662,6 +686,12 @@ pub fn apply_unchecked(s: &State, i: &Ingest) -> State {
             let need = Need { kind, key: f.key, seed: f.seed, value: tag.is_none().then_some(f.value_id) };
             let tie = tag.map_or(one(), |t| z + tie_element(al, t, &f.value_id));
             n.cells = s.cells * ((z + cell_element(al, &f.set_id, &need)) * tie).inv();
+            n.refusals = [0; 32];
+            n.rkind = zero();
+        }
+        Ingest::Refusal(f) => {
+            n.refusals = h(sc::TAG_OWED, &[&s.refusals, &f.value_id]);
+            n.rkind = gp(u64::from(f.kind));
         }
         Ingest::Verdict(f) => {
             n.vtaken = !s.vtaken;
@@ -973,7 +1003,7 @@ pub fn head_hints(w: &Head<'_>, children: [F128; 2]) -> Vec<(String, Vec<F128>)>
     out
 }
 
-/// The arm bits, in the guest's order: rv, ws, obj, terms, tp, era, bal, cell, verdict, claim.
+/// The arm bits, in the guest's order: rv, ws, obj, terms, tp, era, bal, cell, verdict, claim, refusal.
 fn arm(i: &Ingest) -> usize {
     match i {
         Ingest::Rv(_) => 0,
@@ -986,6 +1016,7 @@ fn arm(i: &Ingest) -> usize {
         Ingest::Cell(_) => 7,
         Ingest::Verdict(_) => 8,
         Ingest::Claim(_) => 9,
+        Ingest::Refusal(_) => 10,
     }
 }
 
@@ -1002,6 +1033,7 @@ pub fn fact_of(i: &Ingest) -> Option<D32> {
         Ingest::Cell(f) => cell_fact(f),
         Ingest::Verdict(f) => f.fact(),
         Ingest::Claim(f) => f.fact(),
+        Ingest::Refusal(f) => f.fact(),
     })
 }
 
@@ -1018,15 +1050,16 @@ pub fn fact_mark(i: &Ingest) -> Option<u64> {
         Ingest::Cell(_) => 42,
         Ingest::Verdict(_) => vd::MARK,
         Ingest::Claim(_) => 16,
+        Ingest::Refusal(_) => rf::MARK,
     })
 }
 
 /// An ingest node's hints (`ld_ingest`), the children's indices (the ladder state, the fact's run) given.
 pub fn ingest_hints(i: &Ingest, prev: F128, fact: Option<F128>) -> Vec<(String, Vec<F128>)> {
-    let mut bits = vec![zero(); 10];
+    let mut bits = vec![zero(); 11];
     bits[arm(i)] = one();
     let mut out: Vec<(String, Vec<F128>)> =
-        ["ld_irv", "ld_iws", "ld_iob", "ld_ite", "ld_itp", "ld_iera", "ld_ibal", "ld_ice", "ld_ivd", "ld_icl"].iter().zip(bits).map(|(n, b)| (n.to_string(), vec![b])).collect();
+        ["ld_irv", "ld_iws", "ld_iob", "ld_ite", "ld_itp", "ld_iera", "ld_ibal", "ld_ice", "ld_ivd", "ld_icl", "ld_irf"].iter().zip(bits).map(|(n, b)| (n.to_string(), vec![b])).collect();
     out.push(("ld_prev".to_string(), vec![prev]));
     if let Some(x) = fact {
         out.push(("ld_fact".to_string(), vec![x]));
@@ -1079,6 +1112,10 @@ pub fn ingest_hints(i: &Ingest, prev: F128, fact: Option<F128>) -> Vec<(String, 
         }
         Ingest::Verdict(f) => out.push(("ld_fvd".to_string(), f.fact_cells())),
         Ingest::Claim(f) => out.push(("ld_fcl".to_string(), f.fact_cells())),
+        Ingest::Refusal(f) => {
+            out.push(("ld_frf".to_string(), f.fact_cells()));
+            out.push(("ld_rfk".to_string(), vec![gp(u64::from(f.kind))]));
+        }
     }
     out
 }
