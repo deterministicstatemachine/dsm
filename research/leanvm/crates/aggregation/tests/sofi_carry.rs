@@ -30,76 +30,35 @@ mod register {
 const OWNER: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_route_owner.bin");
 const KEYED: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_route_keyed.bin");
 
+/// The fixture trader's routes (`sofi_route.bin`; its trader G [0x11; 32] has no register the economic engine proves)
+/// get no carry: their runs and the carry's facts prove, and the first leg's values node, which must verify the
+/// trader's parent carry, is refused by constraint (`no_carry_without_a_parent`). `m_shared_setup` (Core: conformance
+/// Invalid by item 7) has none either way: the reference refuses it by name.
 #[test]
-fn a_realized_route_proves_its_carry_and_an_invalid_one_has_none() {
+fn a_fixture_traders_route_has_no_carry() {
     StableProver::init();
     let f = vector_fields(VECTOR).expect("the vector's fields");
-    let only: Option<Vec<String>> = std::env::var("CA_ROWS").ok().map(|v| v.split(',').map(str::to_string).collect());
     let names: Vec<String> = std::str::from_utf8(f["rows"]).unwrap().split(',').map(str::to_string).collect();
     assert_eq!(names, ["m_route", "m_route_closure", "m_shared_setup"]);
     let mut worst_all = 0;
-    for name in names.iter().filter(|n| only.as_ref().is_none_or(|o| o.contains(n))) {
+    for name in &names {
         let verdict = String::from_utf8_lossy(f[format!("{name}_verdict").as_str()]).to_lowercase();
-        let (cr, xr, sr, parent, kids, worst) = runs(&f, name);
+        let (cr, xr, sr, parent, [claim_run, exercise_run, setups_run], worst) = runs(&f, name);
         worst_all = worst_all.max(worst);
-        let realized = verdict.contains("realized");
-        // The carry's facts: F_claim's run and the exercise's.
-        let [claim_run, exercise_run, setups_run] = kids;
         let fw = CarryFactsWork { claim: &cr, exercise: &xr, children: [0, 1] };
-        let t = std::time::Instant::now();
         let (fclaims, fproof, fs) = aggregate_sofi_work::<StableProver>(&[claim_run, exercise_run], SofiWork::CarryFacts(&fw))
             .unwrap_or_else(|err| panic!("{name}: the carry's facts: {err}"));
-        let fms = t.elapsed().as_millis();
         assert!(fproof.verify_sofi(&fclaims), "{name}: the carry's facts verify");
         assert_eq!(fclaims.economic.map(|e| e.kind), Some(EconomicKind::SofiCarryFacts), "{name}");
-        assert!(fs.total_committed < GATE, "{name}: the facts node's words {}", fs.total_committed);
         worst_all = worst_all.max(fs.total_committed);
-        eprintln!("CA {name:16} facts: committed={} prove_ms={fms} memory={} margin={}", fs.total_committed, fs.memory_used, GATE - fs.total_committed);
-        // The legs' creations chain over the setups' run: each leg's values (mark 32), then its statement (mark 33).
         let vs = vaults(&cr);
-        let end = chain(name, &sr, &vs, setups_run);
-        let pair_and_setups = [(fclaims, fproof), end];
-        let work = CarryWork { claim: &cr, exercise: &xr, setups: &sr, vaults: &vs, parent: &parent, realized, children: [0, 1] };
         if name == "m_shared_setup" {
             assert!(verdict.contains("invalid"), "{name}: Core's verdict {verdict}");
             assert_eq!(ca::check(&cr, &xr, &sr, &vs, &parent, false), Err("an Invalid position has no carry"), "{name}");
-            assert!(aggregate_sofi_work::<StableProver>(&pair_and_setups, SofiWork::Carry(&work)).is_err(), "{name}: no carry is made");
-            eprintln!("CA {name:16} carry refused, no proof ({verdict})");
-            continue;
+        } else {
+            assert!(verdict.contains("realized"), "{name}: Core's verdict {verdict}");
         }
-        assert!(realized, "{name}: Core's verdict {verdict}");
-        let want = ca::check(&cr, &xr, &sr, &vs, &parent, true).unwrap_or_else(|why| panic!("{name}: {why}"));
-        let t = std::time::Instant::now();
-        let (claims, proof, s) = aggregate_sofi_work::<StableProver>(&pair_and_setups, SofiWork::Carry(&work)).unwrap_or_else(|err| panic!("{name}: the carry: {err}"));
-        let ms = t.elapsed().as_millis();
-        assert!(proof.verify_sofi(&claims), "{name}: the carry verifies");
-        assert!(!proof.verify_economic(&claims), "{name}: the second program's verifier refuses it");
-        let st = claims.economic.expect("the carry's statement");
-        assert_eq!(st.kind, EconomicKind::SofiCarry);
-        assert_eq!(
-            (st.position, st.network, st.genesis, st.device, st.root_prev, st.root, st.claim_prev, st.operation),
-            (want.position, want.network, want.genesis, want.device, want.root_prev, want.root, want.claim_prev, want.operation),
-            "{name}"
-        );
-        assert_eq!(
-            (st.anchors, st.manifest, st.authority, st.claim, st.owed, st.history),
-            (want.anchors, want.manifest, want.authority, want.claim, want.owed, want.history),
-            "{name}"
-        );
-        assert_eq!(st.root, cr.realize_root, "{name}: the root after is C_q's realize root");
-        assert_eq!(st.witness, want.witness, "{name}: W");
-        assert_eq!(st.witness, ca::creations_digest(&vs), "{name}: W names each leg's creation");
-        assert_ne!(st.owed, [0; 32], "{name}: the ladder's facts are owed");
-        // Cells 26-27: the chain's link products (S1c); a route of market legs has no computed leg, so 1 and 1.
-        let one = primitives::field::F128::new(1, 0);
-        assert_eq!(st.parent, want.links, "{name}: the link products");
-        assert_eq!(st.parent, ca::d32_of(one, one), "{name}: no computed leg, no link");
-        assert_eq!((st.proof, st.keys), ([0; 32], [0; 32]), "{name}");
-        assert_eq!(st.proof_prev, want.anchor, "{name}: the ladder's anchor at cells 14-15");
-        eprintln!("CA {name:16} carry: committed={} memory={} rows={:?}", s.total_committed, s.memory_used, s.table_heights);
-        assert!(s.total_committed < GATE, "{name}: the carry's words");
-        worst_all = worst_all.max(s.total_committed);
-        eprintln!("CA {name:16} carry: committed={} prove_ms={ms} memory={} margin={}", s.total_committed, s.memory_used, GATE - s.total_committed);
+        no_carry_without_a_parent(name, &sr, &vs, setups_run);
     }
     eprintln!("CA worst at the bound: {worst_all}, under 2^24 by {}", GATE.saturating_sub(worst_all));
 }
@@ -107,11 +66,15 @@ fn a_realized_route_proves_its_carry_and_an_invalid_one_has_none() {
 /// The legs' creations chain at Core's worst case: ROUTE_MAX_LEGS legs, each an escrow vault (signed terms at Core's
 /// largest, computed terms), over the setups' whole run of `m_route`. The chain's nodes read no object: X holds the
 /// terms' first 68 bytes (class, token, Y) whatever their length (the successor read and the terms' run read the rest,
-/// up to the 1 MiB cap), so the escrow legs are the chain's largest work. Every node is held at least about 10% under
-/// 2^19 memory cells and 1.5M words under 2^24, and reported. A computed leg's values node proves, owing its consumer,
-/// and its statement node is refused until a consumer clears it.
+/// up to the 1 MiB cap), so the escrow legs are the chain's largest work. The first values node verifies the trader's
+/// parent carry (always: without one it is refused, so this fixture route has no carry), a two-child node held in the
+/// 2^20 memory bin and 1.5M words under 2^24; every other node is held at least about 10% under 2^19 memory cells and
+/// 1.5M words under 2^24, and reported. A computed leg's values node proves, owing its consumer, and its statement node
+/// is refused until a consumer clears it.
 #[test]
+#[cfg(not(feature = "econ-unify"))]
 fn the_legs_creations_chain_at_cores_worst_case() {
+    use aggregation::sofi::with_trader_parent;
     StableProver::init();
     let f = vector_fields(VECTOR).expect("the vector's fields");
     let (_cr, _xr, sr, _parent, [_, _, setups_run], _) = runs(&f, "m_route");
@@ -121,25 +84,35 @@ fn the_legs_creations_chain_at_cores_worst_case() {
         c
     });
     assert!(!s0.market && !s0.computed() && c0.computed() && c1.computed());
-    // Two escrow legs of signed terms: the whole chain.
+    // The first values node must verify a trader's parent carry: without one it is refused, so m_route (a fixture
+    // trader) has no chain and no carry. For the measurement, T's carry at 4 (`sofi_route_trader.bin`, proven here)
+    // is the parent child: the chain's nodes do not compare it to the setups' trader (the carry does, and would refuse
+    // it here), so the chain's work at the worst case is measured with the parent child the first values node always
+    // verifies.
     let signed = ca::Vaults { pinned: pinned_set(), creations: vec![s0.clone(), s1.clone()] };
-    let end = chain("worst signed", &sr, &signed, setups_run.clone());
+    no_carry_without_a_parent("worst signed", &sr, &signed, setups_run.clone());
+    let o = vector_fields(include_bytes!("../../../../reserve_vectors/vectors/sofi_route_trader.bin")).expect("the trader's vector");
+    let oc = register::carried_with(&o, &["o1"], &["o1", "o2", "o3", "o4", "o5", "o6"], &[], &[]);
+    let tc = register::carried_with(&o, &["o1", "t1"], &["t1", "t2", "t3", "t4"], &[], &oc);
+    let k4 = tc.iter().find(|(r, _)| r == "t4").expect("T's carry at 4").1.clone();
+    let s4 = k4.0.economic.expect("T's carry");
+    // Two escrow legs of signed terms: the whole chain.
+    let end = chain_over("worst signed", &sr, &signed, setups_run.clone(), &k4);
     assert_eq!(end.0.economic.map(|e| e.kind), Some(EconomicKind::SofiCarryStatement));
-    // Computed legs: each values node, first and second (the second over the first leg's statement node), proves and
-    // owes its consumer; the statement node over it is refused.
-    for (what, v, leg, child) in [
-        ("worst computed", ca::Vaults { pinned: pinned_set(), creations: vec![c0.clone(), s1.clone()] }, 0, setups_run.clone()),
-        ("worst computed", ca::Vaults { pinned: pinned_set(), creations: vec![s0.clone(), c1.clone()] }, 1, {
-            let v = ca::Vaults { pinned: pinned_set(), creations: vec![s0.clone(), c1.clone()] };
-            let (x, _, _) = chain_node(&sr, &v, 0, false, setups_run.clone()).expect("leg 0's values");
-            chain_node(&sr, &v, 0, true, x).expect("leg 0's statement").0
-        }),
-    ] {
-        let (x, st, ms) = chain_node(&sr, &v, leg, false, child).unwrap_or_else(|err| panic!("{what} values {leg}: {err}"));
+    // Computed legs: each values node, first (with the parent child) and second (over the first leg's statement
+    // node), proves and owes its consumer; the statement node over it is refused.
+    with_trader_parent(1, s4, || {
+        let v = ca::Vaults { pinned: pinned_set(), creations: vec![c0.clone(), s1.clone()] };
+        let (x, _, _) = values_over("worst computed", &sr, &v, setups_run.clone(), &k4).expect("values 0 of a computed leg");
+        assert!(chain_node(&sr, &v, 0, true, x).is_err(), "worst computed: no statement node while the consumer is owed");
+        let v = ca::Vaults { pinned: pinned_set(), creations: vec![s0.clone(), c1.clone()] };
+        let (x, _, _) = values_over("worst computed", &sr, &v, setups_run.clone(), &k4).expect("leg 0's values");
+        let at = chain_node(&sr, &v, 0, true, x).expect("leg 0's statement").0;
+        let (x, st, ms) = chain_node(&sr, &v, 1, false, at).unwrap_or_else(|err| panic!("worst computed values 1: {err}"));
         assert!(x.1.verify_sofi(&x.0));
-        chain_gate(what, &format!("values {leg}"), &st, ms);
-        assert!(chain_node(&sr, &v, leg, true, x).is_err(), "{what}: no statement node while the consumer is owed");
-    }
+        chain_gate("worst computed", "values 1", &st, ms);
+        assert!(chain_node(&sr, &v, 1, true, x).is_err(), "worst computed: no statement node while the consumer is owed");
+    });
 }
 
 /// Item 1 of the carry's creations: routes over a keyed owner's vaults (`reserve_vectors/vectors/sofi_route_keyed.bin`,
@@ -199,74 +172,78 @@ fn a_route_over_a_keyed_owners_vaults_binds_each_leg_to_its_proven_creation() {
         let (fclaims, fproof, fs) = aggregate_sofi_work::<StableProver>(&[claim_run, exercise_run], SofiWork::CarryFacts(&fw))
             .unwrap_or_else(|err| panic!("{name}: the carry's facts: {err}"));
         eprintln!("CA {name:16} facts: committed={} memory={} margin={}", fs.total_committed, fs.memory_used, GATE - fs.total_committed);
-        let setups_kept = setups_run.clone();
-        let end = chain(name, &sr, &vs, setups_run);
-        #[cfg(feature = "econ-unify")]
-        let (fclaims_kept, fproof_kept, end_kept) = (fclaims.clone(), fproof.clone(), end.clone());
+        // The fixture-keyed routes' trader (G [0x11; 32]) has no register the economic engine proves, so no trader's
+        // parent: no carry (the first values node is refused by constraint). The same routes by T, whose register V2
+        // proves, carry over its parent (`a_route_by_a_trader_with_a_proven_register_proves_its_carry_over_its_parent`).
         #[cfg(not(feature = "econ-unify"))]
-        let facts_kept = (fclaims.clone(), fproof.clone());
-        let work = CarryWork { claim: &cr, exercise: &xr, setups: &sr, vaults: &vs, parent: &parent, realized: true, children: [0, 1] };
-        let want = ca::check(&cr, &xr, &sr, &vs, &parent, true).unwrap_or_else(|why| panic!("{name}: {why}"));
-        let t = std::time::Instant::now();
-        let (claims, proof, s) = aggregate_sofi_work::<StableProver>(&[(fclaims, fproof), end], SofiWork::Carry(&work))
-            .unwrap_or_else(|err| panic!("{name}: the carry: {err}"));
-        assert!(proof.verify_sofi(&claims), "{name}: the carry verifies");
-        #[cfg(not(feature = "econ-unify"))]
-        let v3_carry = (claims.clone(), proof.clone());
-        let st = claims.economic.expect("the carry's statement");
-        assert_eq!(st.witness, want.witness, "{name}: W");
-        assert_eq!(st.witness, ca::creations_digest(&vs), "{name}: W names each leg's real T");
-        assert_eq!((st.root, st.history, st.owed), (want.root, want.history, want.owed), "{name}");
-        assert!(s.total_committed < GATE, "{name}: the carry's words");
-        eprintln!(
-            "CA {name:16} carry: committed={} prove_ms={} memory={} margin={}",
-            s.total_committed,
-            t.elapsed().as_millis(),
-            s.memory_used,
-            GATE - s.total_committed
-        );
-        // Measurement only (econ-unify): the carry verifying the trader's parent carry as a third recursion child of
-        // the one bytecode. The route's trader has no proven register in these vectors, so the child here is a real V2
-        // carry of another register (O's K_1): its verification costs what the trader's would (the node verifies every
-        // child; the slot's comparisons are a few dozen instructions). Named as the trader's parent (ca_pchild), it is
-        // refused by the program's comparisons: another register, root and history.
+        {
+            let _ = (&parent, &fclaims, &fproof, &carries);
+            no_carry_without_a_parent(name, &sr, &vs, setups_run);
+        }
+        // Measurement only (econ-unify, whose patches do not make the parent mandatory).
         #[cfg(feature = "econ-unify")]
         {
-            let pf = &(fclaims_kept.clone(), fproof_kept.clone());
-            let kids = [pf.clone(), end_kept.clone(), carries["o1"].clone()];
+            let setups_kept = setups_run.clone();
+            let end = chain(name, &sr, &vs, setups_run);
+            let (fclaims_kept, fproof_kept, end_kept) = (fclaims.clone(), fproof.clone(), end.clone());
+            let work = CarryWork { claim: &cr, exercise: &xr, setups: &sr, vaults: &vs, parent: &parent, realized: true, children: [0, 1] };
+            let want = ca::check(&cr, &xr, &sr, &vs, &parent, true).unwrap_or_else(|why| panic!("{name}: {why}"));
             let t = std::time::Instant::now();
-            let (c3, p3, s3) = aggregate_sofi_work::<StableProver>(&kids, SofiWork::Carry(&work))
-                .unwrap_or_else(|err| panic!("{name}: the carry with a third child: {err}"));
-            assert!(p3.verify_sofi(&c3), "{name}: the carry with a third child verifies");
-            assert_eq!(c3.economic, Some(st), "{name}: the same statement");
+            let (claims, proof, s) = aggregate_sofi_work::<StableProver>(&[(fclaims, fproof), end], SofiWork::Carry(&work))
+                .unwrap_or_else(|err| panic!("{name}: the carry: {err}"));
+            assert!(proof.verify_sofi(&claims), "{name}: the carry verifies");
+            let st = claims.economic.expect("the carry's statement");
+            assert_eq!(st.witness, want.witness, "{name}: W");
+            assert_eq!(st.witness, ca::creations_digest(&vs), "{name}: W names each leg's real T");
+            assert_eq!((st.root, st.history, st.owed), (want.root, want.history, want.owed), "{name}");
+            assert!(s.total_committed < GATE, "{name}: the carry's words");
             eprintln!(
-                "UNIFY {name:16} carry + parent child (unread): committed={} prove_ms={} memory={} margin={} cells_margin_2^20={}",
-                s3.total_committed,
+                "CA {name:16} carry: committed={} prove_ms={} memory={} margin={}",
+                s.total_committed,
                 t.elapsed().as_millis(),
-                s3.memory_used,
-                GATE as i64 - s3.total_committed as i64,
-                (1i64 << 20) - s3.memory_used as i64
+                s.memory_used,
+                GATE - s.total_committed
             );
-            // Where the parent child fits instead: the first leg's values node (one child, the setups' run, whose fact
-            // it opens: the history, network, G, DevID and p the parent is held to) with the parent as a second child.
-            let w = aggregation::sofi::CarryChainWork { setups: &sr, vaults: &vs, leg: 0, child: 0 };
-            let t = std::time::Instant::now();
-            let (_, _, sx) = aggregate_sofi_work::<StableProver>(&[setups_kept.clone(), carries["o1"].clone()], SofiWork::CarryValues(&w))
-                .unwrap_or_else(|err| panic!("{name}: values 0 with a second child: {err}"));
-            eprintln!(
-                "UNIFY {name:16} values 0 + parent child (unread): committed={} prove_ms={} memory={} margin={} cells_margin_2^20={}",
-                sx.total_committed,
-                t.elapsed().as_millis(),
-                sx.memory_used,
-                GATE as i64 - sx.total_committed as i64,
-                (1i64 << 20) - sx.memory_used as i64
-            );
-            let named = aggregation::sofi::with_trader_parent(2, || aggregate_sofi_work::<StableProver>(&kids, SofiWork::Carry(&work)));
-            assert_eq!(named.err(), Some(aggregation::AggregateError::ProvingFailed), "{name}: another register's carry named as the trader's parent is refused");
-            eprintln!("UNIFY {name:16} another register's carry named as the trader's parent: refused (ProvingFailed)");
+            // Measurement only (econ-unify): the carry verifying the trader's parent carry as a third recursion child of
+            // the one bytecode. The route's trader has no proven register in these vectors, so the child here is a real V2
+            // carry of another register (O's K_1): its verification costs what the trader's would (the node verifies every
+            // child; the slot's comparisons are a few dozen instructions). Named as the trader's parent (ca_pchild), it is
+            // refused by the program's comparisons: another register, root and history.
+            {
+                let pf = &(fclaims_kept.clone(), fproof_kept.clone());
+                let kids = [pf.clone(), end_kept.clone(), carries["o1"].clone()];
+                let t = std::time::Instant::now();
+                let (c3, p3, s3) = aggregate_sofi_work::<StableProver>(&kids, SofiWork::Carry(&work))
+                    .unwrap_or_else(|err| panic!("{name}: the carry with a third child: {err}"));
+                assert!(p3.verify_sofi(&c3), "{name}: the carry with a third child verifies");
+                assert_eq!(c3.economic, Some(st), "{name}: the same statement");
+                eprintln!(
+                    "UNIFY {name:16} carry + parent child (unread): committed={} prove_ms={} memory={} margin={} cells_margin_2^20={}",
+                    s3.total_committed,
+                    t.elapsed().as_millis(),
+                    s3.memory_used,
+                    GATE as i64 - s3.total_committed as i64,
+                    (1i64 << 20) - s3.memory_used as i64
+                );
+                // Where the parent child fits instead: the first leg's values node (one child, the setups' run, whose fact
+                // it opens: the history, network, G, DevID and p the parent is held to) with the parent as a second child.
+                let w = aggregation::sofi::CarryChainWork { setups: &sr, vaults: &vs, leg: 0, child: 0 };
+                let t = std::time::Instant::now();
+                let (_, _, sx) = aggregate_sofi_work::<StableProver>(&[setups_kept.clone(), carries["o1"].clone()], SofiWork::CarryValues(&w))
+                    .unwrap_or_else(|err| panic!("{name}: values 0 with a second child: {err}"));
+                eprintln!(
+                    "UNIFY {name:16} values 0 + parent child (unread): committed={} prove_ms={} memory={} margin={} cells_margin_2^20={}",
+                    sx.total_committed,
+                    t.elapsed().as_millis(),
+                    sx.memory_used,
+                    GATE as i64 - sx.total_committed as i64,
+                    (1i64 << 20) - sx.memory_used as i64
+                );
+                let named = aggregation::sofi::with_trader_parent(2, || aggregate_sofi_work::<StableProver>(&kids, SofiWork::Carry(&work)));
+                assert_eq!(named.err(), Some(aggregation::AggregateError::ProvingFailed), "{name}: another register's carry named as the trader's parent is refused");
+                eprintln!("UNIFY {name:16} another register's carry named as the trader's parent: refused (ProvingFailed)");
+            }
         }
-        #[cfg(not(feature = "econ-unify"))]
-        cross::measure(name, &o, &carries, &sr, &vs, &cr, &xr, &parent, setups_kept, facts_kept, v3_carry);
     }
 }
 
@@ -389,9 +366,11 @@ mod cross {
             .unwrap_or_else(|e| panic!("{name}: values 0 over the parent: {e}"));
         report(&format!("{name} V3 values 0 + trader's parent (V2 K_1) child"), &x0.2, t.elapsed().as_millis());
         assert!(x0.1.verify_sofi(&x0.0), "{name}: a V3 proof with a V2 child verifies at the root");
-        let t = std::time::Instant::now();
-        let plain = aggregate_sofi_work::<StableProver>(std::slice::from_ref(&setups_run), SofiWork::CarryValues(&w)).expect("values 0");
-        report(&format!("{name} V3 values 0 (today's shape)"), &plain.2, t.elapsed().as_millis());
+        // Without the trader's parent child the first values node is refused (`pq_on == 1`).
+        refused(
+            &format!("{name}: values 0 without the trader's parent child"),
+            aggregate_sofi_work::<StableProver>(std::slice::from_ref(&setups_run), SofiWork::CarryValues(&w)),
+        );
         refused(
             &format!("{name}: the trader's parent (V2) hinted as a proof of this program"),
             with_forged_child_x(1, false, || with_trader_parent(1, k1s, || aggregate_sofi_work::<StableProver>(&kids, SofiWork::CarryValues(&w)))),
@@ -560,6 +539,7 @@ fn a_route_by_a_trader_with_a_proven_register_proves_its_carry_over_its_parent()
                 at
             })
         };
+        let setups_kept = setups_run.clone();
         let end = chain_over(&k4);
         let ec = econ_cells(&end.0.economic.expect("the chain's end"));
         assert_eq!((ec[1], ec[15], ec[16]), (digits(4), want_pd[0], want_pd[1]), "{name}: the chain states T's carry at 4: its position and its block's digest");
@@ -585,6 +565,9 @@ fn a_route_by_a_trader_with_a_proven_register_proves_its_carry_over_its_parent()
             t.elapsed().as_millis()
         );
         assert!(cs.memory_used <= 1 << 20 && cs.total_committed <= GATE - 1_500_000, "{name}: the carry over T's parent");
+        // The cross verification's measurements and refusals over this carry (a V2 step verifying it as a child, the
+        // first values node verifying a V2 carry as the trader's parent), O's register from the same vector.
+        cross::measure(name, &o, &carries, &sr, &vs, &cr, &xr, &parent, setups_kept.clone(), (fclaims.clone(), fproof.clone()), (cc.clone(), cpf.clone()));
         let refused = |what: &str, out: Result<(aggregation::EconomicClaims, aggregation::AggregateProof, isa::Stats), AggregateError>| {
             assert_eq!(out.err(), Some(AggregateError::ProvingFailed), "{name}: {what}: refused by the program's constraints");
             eprintln!("CA {name:16} refused by constraint: {what}");

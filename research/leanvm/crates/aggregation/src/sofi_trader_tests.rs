@@ -413,6 +413,21 @@ fn every_row_by_a_trader_with_a_proven_register_proves_its_carry_over_its_parent
         assert_eq!(st.witness, ca::creations_digest(&vs), "{name}: W names O's real T");
         assert_eq!(st.keys, dv, "{name}: Dv");
         assert_ne!(st.owed, [0; 32], "{name}: the ladder's facts are owed");
+        assert!(!kp.1.verify_economic(&kp.0), "{name}: the second program's verifier refuses it");
+        if signed {
+            let one = primitives::field::F128::new(1, 0);
+            assert_eq!(st.parent, ca::d32_of(one, one), "{name}: no computed leg's links");
+            assert_eq!(want.dc, [0; 32], "{name}: no Dc");
+        }
+        if name.starts_with("r_") {
+            // A computed release: the root after is C_q's realize root, it owes only the ladder's facts (nothing of the
+            // consumer), and its link products are the computed leg's.
+            let one = primitives::field::F128::new(1, 0);
+            assert_eq!(st.root, cr.realize_root, "{name}: the root after is C_q's realize root");
+            assert_eq!(st.owed, ca::owed(true, &cr, &xr), "{name}: owes only the ladder's facts");
+            assert_ne!(st.parent, ca::d32_of(one, one), "{name}: a computed leg's links");
+            assert_eq!((st.proof, st.keys), ([0; 32], [0; 32]), "{name}");
+        }
 
         // The ladder.
         let r = r.expect("a realized row's ladder inputs");
@@ -449,6 +464,88 @@ fn every_row_by_a_trader_with_a_proven_register_proves_its_carry_over_its_parent
             assert!(matches!(out, Err(AggregateError::ProvingFailed)), "{name}: vaults pinned to another set: {:?}", out.err());
             eprintln!("TR {name:16} refused by constraint: the setups' network is not the chain's pinned set");
             refused.push(why);
+
+            // The trader's parent is mandatory (`cross.rs`: `pq_on == 1`, `pc_on == 1`). A first values node without the
+            // parent child is refused (its hints forged), so there is no chain and no carry.
+            let w = aggregation::sofi::CarryChainWork { setups: &sr, vaults: &vs, leg: 0, child: 0 };
+            let out = with_trader_parent(1, ps, || node(vec![setups_run.clone()], SofiWork::CarryValues(&w), true));
+            assert!(matches!(out, Err(AggregateError::ProvingFailed)), "{name}: values 0 without the parent child: {:?}", out.err());
+            eprintln!("TR {name:16} refused by constraint: a carry without the trader's parent carry");
+            refused.push("a carry without the trader's parent carry");
+            // Another register's carry as the parent child: O's carry at o10 (owing nothing, proven by V2). The chain
+            // proves (it states the parent it verified), and the carry, holding that parent to T's (its position and
+            // block digest against the parent's history), is refused (its hints forged).
+            let ok = carries["o10"].clone();
+            let os = ok.0.economic.expect("O's carry at o10");
+            assert_eq!((os.kind, os.owed), (crate::EconomicKind::Carry, [0; 32]), "O's carry at o10 owes nothing");
+            let endo = with_trader_parent(1, os, || -> Result<Proven, AggregateError> {
+                let (mut at, _, _) = node(vec![setups_run.clone(), ok.clone()], SofiWork::CarryValues(&w), false)?;
+                for leg in 0..vs.creations.len() {
+                    for statement in [false, true] {
+                        if leg == 0 && !statement {
+                            continue;
+                        }
+                        at = chain_node(&sr, &vs, leg, statement, at)?.0;
+                    }
+                }
+                Ok(at)
+            })
+            .unwrap_or_else(|e| panic!("{name}: the chain over O's carry as the parent child: {e}"));
+            let out = with_trader_parent(1, os, || node(vec![facts_kept.clone(), endo], SofiWork::Carry(&work), true));
+            assert!(matches!(out, Err(AggregateError::ProvingFailed)), "{name}: another register's carry as the parent: {:?}", out.err());
+            eprintln!("TR {name:16} refused by constraint: another register's carry as the trader's parent");
+            refused.push("another register's carry as the trader's parent");
+        }
+        if name == "r_void" {
+            // The ladder's refusals over T's real route and parent, each by a constraint (hints forged). A head over
+            // F_val of the operation with its parent bit clear: Invalid (Core: ParentReferenceNotInClosure).
+            let fid = r.claim.fulfillment_id;
+            let f = vector_fields(include_bytes!("../../../../reserve_vectors/vectors/sofi_ladder_trader.bin")).expect("the ladder vector");
+            let op0 = vault_step::sofi_val_program::op_of(f[format!("{name}_in").as_str()], false).expect("the operation");
+            let (v0, vp0) = crate::sofi::val::<StableProver>(&op0, &r.ev, &fid).expect("F_val of the bit clear");
+            assert_eq!(v0.outcome, vault_step::sofi_val_program::Outcome::Invalid(5), "{name}: ParentReferenceNotInClosure");
+            let h0 = ld::Head { carry: &k, claim: &r.claim, exercise: &r.exercise, val: &v0, dc_terms: r.dc_terms.as_ref() };
+            let why = ld::head(&h0).expect_err("the reference refuses it");
+            let w0 = LadderHeadWork { carry: &k, claim: &r.claim, exercise: &r.exercise, val: &v0, dc_terms: r.dc_terms.as_ref(), children: [0, 1] };
+            let out = node(vec![kp.clone(), vp0.run().clone()], SofiWork::LadderHead(&w0), true);
+            assert!(matches!(out, Err(AggregateError::ProvingFailed)), "{name}: a head over F_val Invalid: {:?}", out.err());
+            refused.push(why);
+            // F_rv taken twice, F_bal taken twice.
+            let (s_end, p_end) = states.last().unwrap().clone();
+            for want in [0usize, r.ingests.len() - 1] {
+                let (i, _) = &r.ingests[want];
+                let why = ld::apply(&s_end, i).expect_err("the reference refuses a fact taken twice");
+                let out = ingest(&s_end, p_end.clone(), i, fact_runs[want].clone(), true);
+                assert!(matches!(out, Err(AggregateError::ProvingFailed)), "{name}: fact {want} twice: {:?}", out.err());
+                refused.push(why);
+            }
+            // An F_ws of a core the exercise does not have (core 1 of one).
+            let (wi, (wsi, _)) = r.ingests.iter().enumerate().find(|(_, (i, _))| matches!(i, Ingest::Ws { .. })).expect("an F_ws");
+            let Ingest::Ws { f: wf, escrow, market, .. } = wsi else { unreachable!() };
+            let bad = Ingest::Ws { f: wf.clone(), k: 1, escrow: *escrow, market: *market };
+            let (s_before, p_before) = states[wi].clone();
+            let why = ld::apply(&s_before, &bad).expect_err("no such core");
+            let out = ingest(&s_before, p_before, &bad, fact_runs[wi].clone(), true);
+            assert!(matches!(out, Err(AggregateError::ProvingFailed)), "{name}: core 1: {:?}", out.err());
+            refused.push(why);
+            // A discharge with F_bal left out (the state before it), and with the F_ws left out.
+            let (s_nobal, p_nobal) = states[states.len() - 2].clone();
+            let why = ld::discharge(&k, &s_nobal).expect_err("F_bal left out");
+            let dw = LadderDischargeWork { carry: &k, state: &s_nobal, children: [0, 1] };
+            let out = node(vec![kp.clone(), p_nobal], SofiWork::LadderDischarge(&dw), true);
+            assert!(matches!(out, Err(AggregateError::ProvingFailed)), "{name}: F_bal left out: {:?}", out.err());
+            refused.push(why);
+            let mut s_x = states[wi].clone();
+            for (j, (i, _)) in r.ingests.iter().enumerate().skip(wi + 1) {
+                let (p, _, _) = ingest(&s_x.0, s_x.1, i, fact_runs[j].clone(), false).unwrap_or_else(|e| panic!("{name}: without the F_ws, ingest {j}: {e}"));
+                s_x = (ld::apply(&s_x.0, i).expect("the reference"), p);
+            }
+            let why = ld::discharge(&k, &s_x.0).expect_err("the F_ws left out");
+            let dw = LadderDischargeWork { carry: &k, state: &s_x.0, children: [0, 1] };
+            let out = node(vec![kp.clone(), s_x.1], SofiWork::LadderDischarge(&dw), true);
+            assert!(matches!(out, Err(AggregateError::ProvingFailed)), "{name}: the F_ws left out: {:?}", out.err());
+            refused.push(why);
+            eprintln!("TR {name:16} the ladder's refusals by constraint over T's real route");
         }
         if !signed {
             continue;
@@ -517,6 +614,14 @@ fn every_row_by_a_trader_with_a_proven_register_proves_its_carry_over_its_parent
             refused,
             [
                 "the setups' network is not the chain's pinned set",
+                "a carry without the trader's parent carry",
+                "another register's carry as the trader's parent",
+                "F_val is not Valid",
+                "F_rv is not Valid with item 6 for F",
+                "F_bal is not of P's trader over the exercise's balances",
+                "no such core",
+                "F_bal's facts are not facts the ladder took",
+                "the facts taken are not F_val's evidence (FP_ev)",
                 "the duel facts name another match than the vault's terms (Core: NotThisCell)",
                 "the match cell's fact names another match than the Start (Core: NotThisMatch)",
                 "the duel facts name another match than the vault's terms (Core: NotThisCell)",

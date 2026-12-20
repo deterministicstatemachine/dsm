@@ -309,11 +309,12 @@ pub(super) fn third_patches(source: String) -> String {
     patch(source, &p, "cross (third)")
 }
 
-/// The first leg's values node: the trader's parent carry as a second child, when named: a carry of the second program
-/// (mark 3, a child of the other program) or a conditional carry of this one (mark 18), owing nothing. Its position
-/// and its block's digest are stated; the carry compares them.
+/// The first leg's values node: the trader's parent carry as a second child, always (`ca_pchild` must be one: a carry
+/// without its trader's parent is refused here): a carry of the second program (mark 3, a child of the other program)
+/// or a conditional carry of this one (mark 18), owing nothing. Its position and its block's digest are stated; the
+/// carry compares them.
 const XN_PARENT: &str = "        pq_on = hint_witness(\"ca_pchild\")
-        assert pq_on * pq_on == pq_on
+        assert pq_on == 1
         if pq_on == 1:
             xq = hint_witness(\"ca_parent\")
             assert log(xq) < log(ncg)
@@ -347,10 +348,10 @@ const XN_PARENT: &str = "        pq_on = hint_witness(\"ca_pchild\")
 /// The carry's check of the trader's parent the chain's end states, made whenever the chain states one (its position,
 /// cell 1, is not zero: a parent is at position 1 or later): at the claim's parent position p, its block's digest
 /// that of this network, G and DevID, the void root (cell 8), the authority fact opened here (cell 24) and the
-/// setups' history (cell 20). `ca_pcheck` is not the prover's choice: zero only when no parent is stated.
+/// setups' history (cell 20). Always made (`ca_pcheck` must be one): a chain that states no parent (its position zero)
+/// fails the position comparison, so no carry is made without the trader's parent.
 const CA_PCHECK: &str = "    pc_on = hint_witness(\"ca_pcheck\")
-    assert pc_on * pc_on == pc_on
-    assert (1 + pc_on) * ch[GEN ** 1] == 0
+    assert pc_on == 1
     pcb = HeapBuf(16)
     if pc_on == 1:
         assert ch[GEN ** 1] == cp[GEN ** 28]

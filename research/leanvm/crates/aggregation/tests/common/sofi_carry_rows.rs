@@ -307,3 +307,123 @@ pub fn runs_with(f: &Fields, name: &str, real: Option<&RealParent>) -> (cp::Reso
     (cr, xr, sr, parent, kids, worst)
 }
 
+
+/// A fixture trader's row gets no carry: its trader has no register the economic engine proves, so it has no trader's
+/// parent carry, and the first leg's values node, which must verify one (`cross.rs` `XN_PARENT`, `pq_on == 1`), is
+/// refused by constraint. Without that node there is no chain, so no carry.
+#[allow(dead_code)]
+pub fn no_carry_without_a_parent(name: &str, s: &sp::Resolved, v: &ca::Vaults, setups_run: Proven) {
+    let out = chain_node(s, v, 0, false, setups_run);
+    assert!(
+        matches!(out, Err(aggregation::AggregateError::ProvingFailed)),
+        "{name}: the first leg's values node without the trader's parent: {:?}",
+        out.err()
+    );
+    eprintln!("CA {name:16} no carry: a fixture trader, no proven register; the first values node without the trader's parent is refused by constraint");
+}
+
+/// The first leg's values node over `setups_run` with the trader's parent carry `parent` as its second child (a
+/// two-child node: the 2^20 memory bin, its words 1.5M under 2^24), reported. Call within `with_trader_parent`.
+#[allow(dead_code)]
+#[cfg(not(feature = "econ-unify"))]
+pub fn values_over(name: &str, s: &sp::Resolved, v: &ca::Vaults, setups_run: Proven, parent: &Proven) -> Result<(Proven, Stats, u128), aggregation::AggregateError> {
+    let w = aggregation::sofi::CarryChainWork { setups: s, vaults: v, leg: 0, child: 0 };
+    let t = std::time::Instant::now();
+    let (c, p, st) = aggregation::sofi::aggregate_sofi_work::<StableProver>(&[setups_run, parent.clone()], aggregation::sofi::SofiWork::CarryValues(&w))?;
+    let ms = t.elapsed().as_millis();
+    assert!(p.verify_sofi(&c), "{name}: values 0 with the parent child verifies");
+    eprintln!(
+        "CA {name:16} values 0+P : memory={} (under 2^20 by {}) committed={} margin={} prove_ms={ms}",
+        st.memory_used,
+        (1usize << 20) - st.memory_used,
+        st.total_committed,
+        GATE - st.total_committed
+    );
+    assert!(st.memory_used <= 1 << 20 && st.total_committed <= WORDS_GATE, "{name}: values 0 over the parent");
+    Ok(((c, p), st, ms))
+}
+
+/// The legs' creations chain with the trader's parent carry `parent` (the first leg's values node's second child), every
+/// other node under the chain's gates; the last statement node.
+#[allow(dead_code)]
+#[cfg(not(feature = "econ-unify"))]
+pub fn chain_over(name: &str, s: &sp::Resolved, v: &ca::Vaults, setups_run: Proven, parent: &Proven) -> Proven {
+    let ps = parent.0.economic.expect("the parent's statement");
+    aggregation::sofi::with_trader_parent(1, ps, || {
+        let mut at = values_over(name, s, v, setups_run, parent).unwrap_or_else(|e| panic!("{name}: values 0 over the parent: {e}")).0;
+        for leg in 0..v.creations.len() {
+            for statement in [false, true] {
+                if leg == 0 && !statement {
+                    continue;
+                }
+                let (p, st, ms) = chain_node(s, v, leg, statement, at).unwrap_or_else(|err| panic!("{name}: leg {leg}: {err}"));
+                assert!(p.1.verify_sofi(&p.0), "{name}: leg {leg}: the chain node verifies");
+                chain_gate(name, &format!("{} {leg}", if statement { "statement" } else { "values" }), &st, ms);
+                at = p;
+            }
+        }
+        at
+    })
+}
+
+/// The routes' trader T as the trader's parent at its row `rows`' last (its carry there, in `carries`): its history
+/// entries over `rows` (from t1, in order) as its carries state them, and its authority fact (`o`: a vector holding T's
+/// rows). Every includer of this file has the register harness as `register`.
+#[allow(dead_code)]
+pub fn real_parent_of(o: &Fields, carries: &std::collections::BTreeMap<String, Proven>, rows: &[&str]) -> RealParent {
+    let entries: Vec<Entry> = rows
+        .iter()
+        .map(|r| {
+            let c = carries[*r].0.economic.expect("a carry");
+            Entry { network: c.network, genesis: c.genesis, device: c.device, position: c.position, claim: c.claim, root: c.root }
+        })
+        .collect();
+    let last = rows.last().expect("a row");
+    let i = register::inputs(o, last);
+    let position: D32 = register::field(o, last, "authority_position").try_into().expect("32");
+    let (a, _) = vault_step::econ::authority(i.authority, &i.genesis, &i.device, &position).expect("T's authority");
+    let authority = Authority {
+        addr: a.addr,
+        genesis: i.genesis,
+        device: i.device,
+        position,
+        network: vault_step::facts::network(&a.network),
+        key: a.key,
+        root_key: a.root_key,
+        delegated_key: a.delegated_key,
+        dd: a.delegation_sign_digest,
+        td: a.transition_sign_digest,
+    };
+    let k = carries[*last].0.economic.expect("T's carry");
+    RealParent { network: k.network, entries, authority }
+}
+
+/// The leg's T of O's creation `row` (its real step, from `o`), held to the anchors of O's carry after it.
+#[allow(dead_code)]
+pub fn real_creation_of(o: &Fields, carries: &std::collections::BTreeMap<String, Proven>, row: &str, head: &[u8]) -> ca::Creation {
+    let i = register::inputs(o, row);
+    let step = vault_step::econ::sofi_step(&i).unwrap_or_else(|e| panic!("{row}: the step: {}", e.0));
+    let (m, sc) = (&step.manifest, &step.successor);
+    let rest = [i.root_prev, step.witness.root, m.addr, sc.operation_digest, sc.c_dsm_plus, step.sign_digest, m.successor_addr, m.authority_position, m.authority_addr, m.witness_addr];
+    let cr = ca::Creation::of_head(head, rest);
+    let k = carries[row].0.economic.expect("the owner's carry");
+    assert_eq!(k.anchors, cr.statement(), "{row}: T is the anchors of O's carry after the creation");
+    cr
+}
+
+/// O and T of `vectors/sofi_route_trader.bin` proven by V2 (O o1..o6, T t1..t4), each step's carry by row.
+#[allow(dead_code)]
+pub fn route_trader_carries(o: &Fields) -> std::collections::BTreeMap<String, Proven> {
+    let oc = register::carried_with(o, &["o1"], &["o1", "o2", "o3", "o4", "o5", "o6"], &[], &[]);
+    let tc = register::carried_with(o, &["o1", "t1"], &["t1", "t2", "t3", "t4"], &[], &oc);
+    oc.into_iter().chain(tc).collect()
+}
+
+/// T's carry at 4 (`sofi_route_trader.bin`, O and T proven by V2): the parent child a fixture trader's chain is measured
+/// over. The chain's nodes do not compare the parent child with the setups' trader; the carry does, so a fixture
+/// trader's route, whose trader has no register the economic engine proves, never has a carry.
+#[allow(dead_code)]
+pub fn measuring_parent() -> Proven {
+    let o = vector_fields(include_bytes!("../../../../../reserve_vectors/vectors/sofi_route_trader.bin")).expect("the trader's vector");
+    route_trader_carries(&o)["t4"].clone()
+}
