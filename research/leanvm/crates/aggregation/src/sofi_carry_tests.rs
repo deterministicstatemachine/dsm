@@ -309,6 +309,17 @@ fn a_computed_leg_is_done_only_through_its_consumer() {
         assert_eq!(end.0.economic.map(|e| e.kind), Some(crate::EconomicKind::SofiCarryStatement));
         assert_eq!(ca::check_bind(&vs.creations[0]), Ok(label), "{name}");
     }
+    // The terms queried at another outcome than the duel's label (a release on `a-wins` after `e_equiv_a`, b-wins):
+    // Core reads the release's verdict lost (`ComputedCellRead::standing_for`, rung 5: Void), so the consumer states
+    // both, the duel's label in the outcome element (E64) and the terms (Dc) queried at the release's outcome. The
+    // branch is the ladder's: Realized over a label that is not the release's outcome is refused at its discharge
+    // (`sofi_trader_tests::void_rows_by_a_trader_with_a_proven_register_discharge_by_cores_rule`, ld_disch).
+    {
+        let name = "another label";
+        let (end, vs) = with_parent(&|| leg_chain(name, "b", "s_base", Some("e_equiv_a"), ca::LABEL_A, false)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(end.0.economic.map(|e| e.kind), Some(crate::EconomicKind::SofiCarryStatement));
+        assert_eq!(ca::check_bind(&vs.creations[0]), Ok(ca::LABEL_B), "{name}: the duel's label, the terms queried at a-wins");
+    }
 
     // Each refusal: the reference names it, and the program, its hints forged, proves nothing from it.
     let mut refused = vec![];
@@ -331,8 +342,6 @@ fn a_computed_leg_is_done_only_through_its_consumer() {
         ("w_cell", "b", "w_cell", None, ca::LABEL_VOID, "the duel facts name another match than the vault's terms (Core: NotThisCell)"),
         // x_cell alone, read as the start cell's fact: no match fact counts without a Start.
         ("x_cell without a Start", "b", "x_cell", Some("e_equiv_a"), ca::LABEL_B, "no match fact counts without a Start (Core: MatchReadBeforeStart)"),
-        // The terms queried at another label than the duel decides.
-        ("another label", "b", "s_base", Some("e_equiv_a"), ca::LABEL_A, "the terms are not queried at the label the duel facts decide"),
     ] {
         let cr = consumer(st, mt, v, label);
         assert_eq!(ca::check_bind(&cr), Err(why), "{what}");
@@ -358,7 +367,6 @@ fn a_computed_leg_is_done_only_through_its_consumer() {
             "the match cell's fact names another match than the Start (Core: NotThisMatch)",
             "the duel facts name another match than the vault's terms (Core: NotThisCell)",
             "no match fact counts without a Start (Core: MatchReadBeforeStart)",
-            "the terms are not queried at the label the duel facts decide",
             "a computed escrow leg without its consumer",
         ]
     );

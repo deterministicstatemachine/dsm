@@ -58,6 +58,9 @@ struct Files {
     owner: &'static [u8],
     /// The cells the row's position reads (`sofi_cell_*.bin`), for a trader whose cells Core kept.
     cells: Option<&'static [u8]>,
+    /// The row whose ladder inputs (the static facts) the row takes, when they are another row's of the same route,
+    /// exercise and claim (a computed release Core resolves Void: `r_a_wins`').
+    ladder_as: Option<&'static str>,
 }
 
 /// What a fact's whole run is proven from: each piece's input.
@@ -129,8 +132,8 @@ pub fn carry_branch(r: &Row, realized: bool) -> ca::Carry {
     let one = F128::new(1, 0);
     let dc = r.dc_terms.as_ref().map_or([0; 32], tp::Resolved::fact);
     let p1 = r.dc_terms.as_ref().map_or(one, |t| z + ld::escrow_element(al, &c.legs[0].vault_id, t));
-    let p2 = match (r.dc_terms.as_ref(), r.needs.duel) {
-        (Some(t), Some((s, m))) => z + ld::e64(al, &c.legs[0].vault_id, t, &s, &m.unwrap_or([0; 32])),
+    let p2 = match (r.dc_terms.as_ref(), r.needs.duel, r.needs.label.as_ref()) {
+        (Some(t), Some((s, m)), Some(l)) => z + ld::e64(al, &c.legs[0].vault_id, t, l, &s, &m.unwrap_or([0; 32])),
         _ => one,
     };
     ca::Carry {
@@ -172,6 +175,7 @@ pub fn row(name: &str) -> Row {
         },
         owner: if signed { OWNER_SIGNED } else { OWNER_COMPUTED },
         cells: None,
+        ladder_as: None,
     };
     row_in(name, &files)
 }
@@ -189,22 +193,34 @@ pub fn row_trader(name: &str) -> Row {
             routes: if release { RELEASES_TRADER } else { KEYED_TRADER },
             owner: OWNER_TRADER_ESCROW,
             cells: Some(if release { CELLS_RELEASE_TRADER } else { CELLS_TRADER }),
+            ladder_as: None,
         },
     )
 }
 
 /// The row `name` by T that Core resolves Void (`sofi_void_trader.bin`): `s_a_win_void` (o8's verdict cell holding
-/// the verdict on another outcome), `s_a_win_key_lost` (the attempt key holding another exercise).
+/// the verdict on another outcome), `s_a_win_key_lost` (the attempt key holding another exercise), and the computed
+/// releases `r_a_wins_match_lost` (o7's match cell holding `e_equiv_a`, b-wins) and `r_a_wins_withdrawn` (o7's start
+/// cell holding the Withdraw `w_a`, void). The computed rows are `r_a_wins`' route, exercise and claim (Core's producer
+/// checks it, and this checks the kept bytes), so their static facts are `r_a_wins`' ladder inputs
+/// (`sofi_ladder_trader.bin`); their duel facts and cells are their own.
 #[allow(dead_code)]
 pub fn row_void(name: &str) -> Row {
-    row_in(name, &Files { ladder: VOID_TRADER, routes: VOID_TRADER, owner: OWNER_TRADER_ESCROW, cells: Some(CELLS_VOID_TRADER) })
+    if name.starts_with("r_") {
+        let (v, r) = (vector_fields(VOID_TRADER).expect("the Void vector"), vector_fields(RELEASES_TRADER).expect("the releases"));
+        for k in ["claim", "exercise", "creation_row0", "creation_head0", "label"] {
+            assert_eq!(v[format!("{name}_{k}").as_str()], r[format!("r_a_wins_{k}").as_str()], "{name}: r_a_wins' {k}");
+        }
+        return row_in(name, &Files { ladder: LADDER_TRADER, routes: VOID_TRADER, owner: OWNER_TRADER_ESCROW, cells: Some(CELLS_VOID_TRADER), ladder_as: Some("r_a_wins") });
+    }
+    row_in(name, &Files { ladder: VOID_TRADER, routes: VOID_TRADER, owner: OWNER_TRADER_ESCROW, cells: Some(CELLS_VOID_TRADER), ladder_as: None })
 }
 
 /// The row `name` by the second trader U over its real register (`sofi_ladder_trader_u.bin`): `k_route` of
 /// `sofi_route_keyed_trader_u.bin`, over O's market vaults of `sofi_route_trader_u.bin`.
 #[allow(dead_code)]
 pub fn row_trader_u(name: &str) -> Row {
-    row_in(name, &Files { ladder: LADDER_TRADER_U, routes: KEYED_TRADER_U, owner: OWNER_TRADER_U, cells: Some(CELLS_TRADER_U) })
+    row_in(name, &Files { ladder: LADDER_TRADER_U, routes: KEYED_TRADER_U, owner: OWNER_TRADER_U, cells: Some(CELLS_TRADER_U), ladder_as: None })
 }
 
 fn row_in(name: &str, files: &Files) -> Row {
@@ -212,7 +228,8 @@ fn row_in(name: &str, files: &Files) -> Row {
     let release = name.starts_with("r_");
     let l = vector_fields(files.ladder).expect("the ladder vector");
     let routes = vector_fields(files.routes).expect("the route vector");
-    let g = |k: &str| l[format!("{name}_{k}").as_str()];
+    let lname = files.ladder_as.unwrap_or(name);
+    let g = |k: &str| l[format!("{lname}_{k}").as_str()];
     let era: D32 = l["era"].try_into().expect("32");
     assert_eq!(era, ld::era(), "ERA's commit is Core's");
     let claim = cp::resolve(routes[format!("{name}_claim").as_str()]).expect("Core accepts the claim");
@@ -327,16 +344,23 @@ fn row_in(name: &str, files: &Files) -> Row {
     ingests.push((Ingest::Bal { f, list }, Src::Bal(input)));
     // The computed leg's start and match cells' entry ids: the occupants Core read there (the match's none after a
     // Withdraw).
-    let duel = release.then(|| {
-        let (dv, ds) = (vector_fields(DUEL).expect("sofi_duel.bin"), vector_fields(DUEL_START).expect("sofi_duel_start.bin"));
-        let occupant = |row: &[u8]| -> D32 {
-            let row = std::str::from_utf8(row).expect("a row");
-            let b = dv.get(format!("{row}_bytes").as_str()).or_else(|| ds.get(format!("{row}_bytes").as_str())).expect("a duel row");
-            vault_step::reference::h(vault_step::econ::TAG_CELL_ENTRY, &[b])
-        };
-        (occupant(routes[format!("{name}_start_row").as_str()]), routes.get(format!("{name}_match_row").as_str()).map(|m| occupant(m)))
+    // The duel's label (Core's `ComputedCellRead::standing_for`: a Withdraw settles `void`, a Start lets the match cell's
+    // occupant decide), from the occupants' duel facts.
+    let (dv, ds) = (vector_fields(DUEL).expect("sofi_duel.bin"), vector_fields(DUEL_START).expect("sofi_duel_start.bin"));
+    let occupant = |row: &[u8]| -> &[u8] {
+        let row = std::str::from_utf8(row).expect("a row");
+        dv.get(format!("{row}_bytes").as_str()).or_else(|| ds.get(format!("{row}_bytes").as_str())).copied().expect("a duel row")
+    };
+    let id = |b: &[u8]| -> D32 { vault_step::reference::h(vault_step::econ::TAG_CELL_ENTRY, &[b]) };
+    let starts = release.then(|| occupant(routes[format!("{name}_start_row").as_str()]));
+    let matches = release.then(|| routes.get(format!("{name}_match_row").as_str()).map(|m| occupant(m))).flatten();
+    let duel = starts.map(|s| (id(s), matches.map(id)));
+    let label = starts.map(|s| {
+        let st = vault_step::sofi_duel_program::resolve(s).expect("the start cell's occupant");
+        let mt = matches.map(|m| vault_step::sofi_duel_program::resolve(m).expect("the match cell's occupant"));
+        ca::pair_label(&st, mt.as_ref()).expect("the duel decides a label").to_vec()
     });
-    let needs = ld::Needs { duel, signed: signed_need };
+    let needs = ld::Needs { duel, signed: signed_need, label, claim_lost: None };
     let cells = files.cells.map_or_else(Vec::new, |b| cells_of(b, name));
     let busy = files.cells.map_or_else(Vec::new, |b| busy_of(b, name));
     Row { claim, exercise, op, ev, val, dc_terms, ingests, needs, cells, busy }
@@ -394,6 +418,6 @@ pub const SIGNED_ROWS: [&str; 2] = ["s_a_win", "s_b_win"];
 pub const TRADER_ROWS: [&str; 8] = ["k_route", "k_route_closure", "r_a_wins", "r_b_wins", "r_void", "r_b_wins_x", "s_a_win", "s_b_win"];
 
 /// The rows by T Core resolves Void whose ladders discharge their Void carries (`sofi_void_trader.bin`): a release's
-/// verdict lost.
+/// verdict lost, signed (`s_…`) or computed (`r_…`).
 #[allow(dead_code)]
-pub const VOID_ROWS: [&str; 1] = ["s_a_win_void"];
+pub const VOID_ROWS: [&str; 3] = ["s_a_win_void", "r_a_wins_match_lost", "r_a_wins_withdrawn"];

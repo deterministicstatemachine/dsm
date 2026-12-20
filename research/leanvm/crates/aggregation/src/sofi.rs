@@ -796,6 +796,7 @@ fn ladder_forged_head(w: &ld::Head<'_>) -> ld::State {
         claim: w.carry.claim,
         realized: ld::branch_of(w.carry, w.claim, w.exercise).unwrap_or(true),
         lost: false,
+        clost: w.needs.claim_lost.unwrap_or_else(|| ld::computed_lost(w).unwrap_or(false)),
     }
 }
 

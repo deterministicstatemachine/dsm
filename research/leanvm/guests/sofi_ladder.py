@@ -21,15 +21,20 @@
 # taken, 20 F_bal taken, 21 every attempt zero, 22 g^legs, 23 the cells owed, 24 the balances digest, 26 G, 28 DevID,
 # 30 the carry's Dv (its cells 36-37, held to signed terms taken), 32 the verdict taken (F_verdict held to Dv,
 # `ld_verdict`), 33 the carry's claim (its cells 30-31, K_root's value), 35 the branch the carry states (1 Realized, its
-# root C_q's realize root; 0 Void, its void root), 36 a verdict lost taken; zero at 37. The discharge requires the
-# verdict taken whenever Dv is not zero (a signed escrow leg).
+# root C_q's realize root; 0 Void, its void root), 36 a verdict lost taken, 37 the computed leg's verdict lost (its
+# duel's label, E64's, not the release's outcome). The discharge requires the verdict taken whenever Dv is not zero (a
+# signed escrow leg).
 #
 # The branch, by Core's rule (`resolve_position`, dsm/src/sofi/resolution.rs 603-637), never the prover's: the head opens
 # the carry's owed digest (sofi_carry.py's `ow`) to the branch it states. Both branches take every static fact (rungs
 # 1, 2, 4) and every cell the head names, final (the attempt cells on this exercise: registration, rung 0, and
 # `storage_resolved`, facts.rs 520-521). A Release's verdict decides (`standing_for`, escrow.rs 410-423): on the
 # release's outcome (Dv's) it permits the consumption (rung 3, Realized); on another outcome, `ld_verdict`'s lost arm, it
-# is lost (rung 5, Void). The discharge: Realized with no verdict lost, Void with exactly one.
+# is lost (rung 5, Void). A computed leg's verdict is its duel's label (`ComputedCellRead::standing_for`, computed.rs
+# 1035-1064), which the carry's E64 holds (the consumer, mark 36, states it beside the terms queried at the release's
+# outcome): the head reads it (`ld_clab`) and it is lost when it is not Dc's query (`ld_clost`: zero only when the five
+# cells are the query's, one only when their Horner forms differ). The discharge: Realized with no verdict lost, Void
+# with one.
 #
 # Cells (mark 42's F_cell, `Ingest::Cell`): the head names every cell Core relies on for the position, each as its
 # element (53, g^kind, the pinned set's id (the carry's cells 2-3), key, seed, value id) into the cells owed (cell 23):
@@ -156,6 +161,9 @@ def ld_cells(kb, k, an, a0, a1, ea2, eb2, dcb, ft, z, al):
     bm = HeapBuf(7)
     vb = HeapBuf(11)
     bv = HeapBuf(6)
+    lb = HeapBuf(6)
+    db = HeapBuf(6)
+    lz = StackBuf(1)
     qb = ca_be8(k[GEN ** 1])
     # K_root(q) = H(root-register-key || G || DevID || u64be(q)).
     br[1] = 0
@@ -201,11 +209,24 @@ def ld_cells(kb, k, an, a0, a1, ea2, eb2, dcb, ft, z, al):
     else:
         cl[0] = cr
     # The computed leg: K_start = H(computed-start || K_match), the start and match ids E64's (the carry's cell 27);
-    # no match cell after a Withdraw (its id zero).
+    # no match cell after a Withdraw (its id zero). E64's label is the duel's (hinted, held to E64): lost (`lz`) when
+    # it is not Dc's query, the release's outcome.
     if dcb == 1:
         hint_witness(di[0:4], "ld_cdid")
         wd = hint_witness("ld_cwd")
         assert wd * wd == wd
+        hint_witness(lb[0:5], "ld_clab")
+        cz = hint_witness("ld_clost")
+        assert cz * cz == cz
+        if cz == 0:
+            for i in unroll(0, 5):
+                assert lb[GEN ** i] == ft[GEN ** (11 + i)]
+        else:
+            for i in unroll(0, 5):
+                db[GEN ** i] = lb[GEN ** i] + ft[GEN ** (11 + i)]
+            db[GEN ** 5] = 0
+            assert ca_horner(al, db, 5) != 0
+        lz[0] = cz
         bk[1] = 0
         bk[GEN] = LD_TKS[0]
         bk[GEN ** 2] = LD_TKS[1]
@@ -217,7 +238,7 @@ def ld_cells(kb, k, an, a0, a1, ea2, eb2, dcb, ft, z, al):
         eo[GEN] = an[GEN ** 5]
         eo[GEN ** 2] = an[GEN ** 6]
         for i in unroll(0, 5):
-            eo[GEN ** (3 + i)] = ft[GEN ** (11 + i)]
+            eo[GEN ** (3 + i)] = lb[GEN ** i]
         eo[GEN ** 8] = ks0
         eo[GEN ** 9] = ks1
         for i in unroll(0, 4):
@@ -248,6 +269,7 @@ def ld_cells(kb, k, an, a0, a1, ea2, eb2, dcb, ft, z, al):
     else:
         assert k[GEN ** 27] == 1
         cl[1] = cl[0]
+        lz[0] = 0
     # The signed leg: the verdict cell K_verdict, Dv's (the carry's cells 36-37); its value id tied to F_verdict's.
     sg = hint_witness("ld_csg")
     assert sg * sg == sg
@@ -272,7 +294,7 @@ def ld_cells(kb, k, an, a0, a1, ea2, eb2, dcb, ft, z, al):
         assert k[GEN ** 36] == 0
         assert k[GEN ** 37] == 0
         cl[2] = cl[1]
-    return cl[2]
+    return cl[2], lz[0]
 
 
 def ld_head(cv, ncg, own):
@@ -470,7 +492,7 @@ def ld_head(cv, ncg, own):
     if az == 1:
         assert av[0] == 0
         assert av[1] == 0
-    cwd = ld_cells(kb, k, an, av[0], av[1], ea2, eb2, dcb, ft, z, al)
+    cwd, clz = ld_cells(kb, k, an, av[0], av[1], ea2, eb2, dcb, ft, z, al)
     # The branch the carry states: its owed digest (key, branch, E, the exercise's id, F's attempts' digest, P's legs'
     # digest; sofi_carry_program::owed) opened, E and the legs' digest hinted.
     ow = HeapBuf(13)
@@ -528,8 +550,8 @@ def ld_head(cv, ncg, own):
     own[GEN ** 33] = k[GEN ** 30]
     own[GEN ** 34] = k[GEN ** 31]
     own[GEN ** 35] = rl
-    for i in unroll(36, EC_CELLS):
-        own[GEN ** i] = 0
+    own[GEN ** 36] = 0
+    own[GEN ** 37] = clz
     return
 
 
@@ -1169,12 +1191,14 @@ def ld_disch(cv, ncg, own):
     assert l[GEN ** 31] == k[GEN ** 37]
     assert (l[GEN ** 32] + 1) * l[GEN ** 30] == 0
     assert (l[GEN ** 32] + 1) * l[GEN ** 31] == 0
-    # The branch, by Core's rule: Realized (rung 3) with no verdict lost; Void (rung 5), its own path, with one lost.
+    # The branch, by Core's rule: Realized (rung 3) with no verdict lost, signed (36) or computed (37); Void (rung 5),
+    # its own path, with one lost.
     if l[GEN ** 35] == 1:
         assert l[GEN ** 36] == 0
+        assert l[GEN ** 37] == 0
     else:
         assert l[GEN ** 35] == 0
-        assert l[GEN ** 36] == 1
+        assert (l[GEN ** 36] + 1) * (l[GEN ** 37] + 1) == 0
     ow = StackBuf(2)
     if l[GEN ** 21] == 1:
         ow[0] = 0

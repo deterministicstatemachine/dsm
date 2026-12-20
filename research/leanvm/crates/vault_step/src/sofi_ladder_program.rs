@@ -30,7 +30,8 @@
 //! 14 g^cores, 15 objects required, 16 supplied, 17 F_bal's facts (its list), 18 facts supplied, 19 F_rv taken, 20
 //! F_bal taken, 21 every attempt zero, 22 g^legs, 23 the cells owed, 24 the balances digest, 26 G, 28 DevID, 30 the
 //! carry's Dv, 32 the verdict taken, 33 the carry's claim (its cell-entry id, K_root's value), 35 the branch the carry
-//! states (1 Realized: C_q's realize root; 0 Void: its void root), 36 a verdict lost taken; zero at 37.
+//! states (1 Realized: C_q's realize root; 0 Void: its void root), 36 a verdict lost taken, 37 the computed leg's verdict
+//! lost (its duel's label not the release's outcome).
 //!
 //! The branch (Core's `resolve_position`, dsm/src/sofi/resolution.rs 603-637): the head opens the carry's owed digest
 //! (`sofi_carry_program::owed`) to the branch it states. Both branches need every static fact (rungs 1, 2 and 4:
@@ -38,7 +39,11 @@
 //! exercise (rung 0's registration; rung 5's `storage_resolved`, `facts.rs` 520-521). A Release's verdict decides
 //! between them (`VerdictStanding`, escrow.rs 410-423): on the release's outcome (`Ingest::Verdict`, Dv's) it permits
 //! the consumption (rung 3, `consumed_route` 503-517: Realized); on another outcome (`Ingest::VerdictLost`) it is lost
-//! (rung 5: Void). The discharge holds the stated branch to it: Realized with no verdict lost, Void with one.
+//! (rung 5: Void). A computed leg's verdict is its duel's label (`ComputedCellRead::standing_for`, computed.rs
+//! 1035-1064: a Withdraw settles `void`, a Start lets the match cell's occupant decide), which the carry's E64 holds
+//! (the consumer, mark 36, states it beside the terms queried at the release's outcome): the head reads it, and it is
+//! lost when it is not the release's outcome (state cell 37). The discharge holds the stated branch to them: Realized
+//! with no verdict lost, Void with one.
 use crate::program::{cells, gp, literal};
 use crate::reference::{D32, h};
 use crate::sofi_bal_program as bl;
@@ -371,6 +376,9 @@ pub struct State {
     /// Cell 36: a verdict on another outcome than the release's was taken (`VerdictStanding::Lost`; taken twice is
     /// not taken).
     pub lost: bool,
+    /// Cell 37: the computed leg's duel decides another label than the release's outcome (`VerdictStanding::Lost`,
+    /// computed.rs 1035-1064), read by the head from the carry's E64.
+    pub clost: bool,
 }
 
 impl State {
@@ -387,8 +395,8 @@ impl State {
         }
         v.push(int(u64::from(self.vtaken)));
         v.extend(cells(&self.claim));
-        v.extend([int(u64::from(self.realized)), int(u64::from(self.lost))]);
-        v.resize(36, zero());
+        v.extend([int(u64::from(self.realized)), int(u64::from(self.lost)), int(u64::from(self.clost))]);
+        debug_assert_eq!(v.len(), 36);
         v
     }
 }
@@ -468,6 +476,12 @@ pub fn head(w: &Head<'_>) -> Result<State, Refused> {
         s_bal = z + bal_element(al, &k.dc);
     }
     let owed_cells = required_cells(w)?.iter().fold(one(), |p, n| p * (z + cell_element(al, &k.network, n)));
+    let clost = computed_lost(w)?;
+    match w.needs.claim_lost {
+        Some(false) if clost => return Err("a computed verdict lost read as not lost (its label is not the release's outcome)"),
+        Some(true) if !clost => return Err("a computed verdict read as lost on the release's own outcome"),
+        _ => {}
+    }
     let realized = branch_of(k, c, x)?;
     Ok(State {
         owed: k.owed,
@@ -497,7 +511,20 @@ pub fn head(w: &Head<'_>) -> Result<State, Refused> {
         claim: k.claim,
         realized,
         lost: false,
+        clost,
     })
+}
+
+/// Whether the computed leg's verdict is lost (`ComputedCellRead::standing_for`, computed.rs 1035-1064): the duel's
+/// label, as E64 holds it, is not the release's outcome (Dc's query, held to F_val's outcome element). False without a
+/// computed leg.
+pub fn computed_lost(w: &Head<'_>) -> Result<bool, Refused> {
+    if w.carry.dc == [0; 32] {
+        return Ok(false);
+    }
+    let t = w.dc_terms.ok_or("Dc names an F_terms not held")?;
+    let l = w.needs.label.as_ref().ok_or("a computed leg names its duel's label")?;
+    Ok(ca::label_cells(l) != t.fact_cells()[10..15])
 }
 
 /// The branch the carry states, opened from its owed digest: `owed(true, ..)` Realized, `owed(false, ..)` Void.
@@ -751,11 +778,12 @@ pub fn discharge(k: &ca::Carry, s: &State) -> Result<ca::Carry, Refused> {
     if s.cells != one() {
         return Err("the cells the position relies on are not those proven final (F_cell)");
     }
-    // The branch, by Core's rule: Realized (rung 3) never with a verdict lost; Void (rung 5) only with one.
-    if s.realized && s.lost {
+    // The branch, by Core's rule: Realized (rung 3) never with a verdict lost (signed or computed); Void (rung 5) only
+    // with one.
+    if s.realized && (s.lost || s.clost) {
         return Err("a carry stating Realized over a verdict lost (Core: Void, rung 5)");
     }
-    if !s.realized && !s.lost {
+    if !s.realized && !s.lost && !s.clost {
         return Err("a carry stating Void with nothing lost (Core: Realized at rung 3, or no position)");
     }
     let mut out = k.clone();
@@ -902,6 +930,11 @@ pub struct Need {
 pub struct Needs {
     pub duel: Option<(D32, Option<D32>)>,
     pub signed: Option<tp::Resolved>,
+    /// The computed leg's duel's label (`sofi_carry_program::pair_label` of its duel facts), which E64 holds.
+    pub label: Option<Vec<u8>>,
+    /// A prover's claim of the computed leg's lost bit (`ld_clost`) in place of the one the facts give: forged hints
+    /// for a test to see the guest refuse them. None for an honest prover.
+    pub claim_lost: Option<bool>,
 }
 
 /// The cell element (tag 53): g^kind, the pinned set's id, the key, the seed, the value id (zeros for a tied kind).
@@ -927,12 +960,12 @@ pub fn cell_fact(f: &sc::Finality) -> D32 {
     plain(&cell_fact_cells(f))
 }
 
-/// The computed leg's outcome element (E64, the carry's cell 27 factor): the vault, the label (as the terms' query
-/// cells), K_start, the start's and match's entry ids.
-pub fn e64(al: F128, vault: &D32, t: &tp::Resolved, start: &D32, matched: &D32) -> F128 {
+/// The computed leg's outcome element (E64, the carry's cell 27 factor): the vault, the duel's label (four cells and
+/// g^len, `sofi_carry_program::label_cells`), K_start, the start's and match's entry ids.
+pub fn e64(al: F128, vault: &D32, t: &tp::Resolved, label: &[u8], start: &D32, matched: &D32) -> F128 {
     let mut e = vec![int(ca::TAG_OUTCOME_ELEMENT)];
     e.extend(cells(vault));
-    e.extend_from_slice(&t.fact_cells()[10..15]);
+    e.extend(ca::label_cells(label));
     for d in [&crate::sofi_duel_program::start_cell(&t.k_verdict), start, matched] {
         e.extend(cells(d));
     }
@@ -962,7 +995,8 @@ pub fn required_cells(w: &Head<'_>) -> Result<Vec<Need>, Refused> {
     if k.dc != [0; 32] {
         let t = w.dc_terms.ok_or("Dc names an F_terms not held")?;
         let (start, matched) = w.needs.duel.ok_or("a computed leg names its start and match cells")?;
-        if p2 != z + e64(al, &c.legs[0].vault_id, t, &start, &matched.unwrap_or([0; 32])) {
+        let label = w.needs.label.as_ref().ok_or("a computed leg names its duel's label")?;
+        if p2 != z + e64(al, &c.legs[0].vault_id, t, label, &start, &matched.unwrap_or([0; 32])) {
             return Err("the start and match cells are not the carry's (E64)");
         }
         let ks = crate::sofi_duel_program::start_cell(&t.k_verdict);
@@ -993,6 +1027,10 @@ pub fn cells_hints(w: &Head<'_>) -> Vec<(String, Vec<F128>)> {
         v.extend(cells(&m.unwrap_or([0; 32])));
         out.push(("ld_cdid".to_string(), v));
         out.push(("ld_cwd".to_string(), vec![int(u64::from(m.is_none()))]));
+        let l = w.needs.label.clone().unwrap_or_default();
+        out.push(("ld_clab".to_string(), ca::label_cells(&l)));
+        let lost = w.needs.claim_lost.unwrap_or_else(|| computed_lost(w).unwrap_or(false));
+        out.push(("ld_clost".to_string(), vec![int(u64::from(lost))]));
     }
     let sg = w.carry.verdict != [0; 32];
     out.push(("ld_csg".to_string(), vec![int(u64::from(sg))]));

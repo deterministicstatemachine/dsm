@@ -563,12 +563,18 @@ fn the_economic_program_is_pinned() {
 /// outcome is Dv, its outcome another) sets state cell 36, and the discharge holds Realized to no verdict lost and Void
 /// to one. 365,777 instructions (371,756 compiled for 2^19). Was
 /// 09d1f97acdb9227047302cb072fab24b16d9b23932615e871a8187ac878f4fc3.
+///
+/// Re-pinned for a computed leg's verdict lost (Core's `ComputedCellRead::standing_for`): the consumer (mark 36) no
+/// longer holds the terms' query to the duel's label; the ladder's head reads the label E64 holds (`ld_clab`) and sets
+/// state cell 37 when it is not Dc's query (`ld_clost`), and the discharge holds Realized to neither verdict lost and
+/// Void to one. 365,829 instructions (371,808 compiled for 2^19). Was
+/// c667a50d245c0158b0de43350dda1a584d2578d69031f3c6e7d0dbef6382f323.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "c667a50d245c0158b0de43350dda1a584d2578d69031f3c6e7d0dbef6382f323";
+const THIRD_PROGRAM_IV: &str = "098d020fad18b2a477efe0899426dc543c262d86d97bd33036f2e80c80017a1c";
 
 const SECOND_PROGRAM_IV: &str = "e2991da8a2b620f20de3ec323c0fd5651f3295f9795c94fa3c80b70c4eedfddf";
 

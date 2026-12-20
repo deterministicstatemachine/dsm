@@ -681,8 +681,9 @@ def ca_carry(cv, ncg, own):
 #   H(computed-start || K_match) is computed, never read. States K_match, K_start, both cell-entry ids (the match's
 #   zeros after a Withdraw) and the label as F_terms holds a query (four cells, g^len).
 # - the consumer (mark 36, `ca_cons`): the duel pair and the terms' whole run (mark 26) whose F_terms decodes as
-#   computed terms (kind g^2), its K_match the pair's, its query the pair's label, the branch found. States the terms'
-#   address, the token, the pair's cells and the branch's recipient.
+#   computed terms (kind g^2), its K_match the pair's, the branch of its query found (the query is the release's
+#   outcome, held there by the ladder's head; it need not be the pair's label, which the ladder compares with it).
+#   States the terms' address, the token, the pair's cells and the branch's recipient.
 # - the binding (mark 34, `ca_bind`): the leg's values node (cell 15 set, the class computed) and the consumer, the
 #   terms' address the genesis state's three slots. States the values node's cells with cell 15 cleared, so the leg's
 #   statement node takes it, and multiplies the chain's link products (cells 30, 31 over z, al at 28, 29) by
@@ -787,8 +788,9 @@ def ca_cons(cv, ncg, own):
     assert ft[GEN ** 6] == GEN ** 2
     assert ft[GEN ** 9] == cd[GEN ** 2]
     assert ft[GEN ** 10] == cd[GEN ** 3]
-    for i in unroll(0, 5):
-        assert ft[GEN ** (11 + i)] == cd[GEN ** (10 + i)]
+    # The terms are queried at the release's outcome, which need not be the duel's label: Core reads a release on
+    # another outcome than the label as lost (`ComputedCellRead::standing_for`, rung 5). The consumer states both, the
+    # label (cells 14-18) and the terms (Dc); the ladder's head decides the branch from them.
     assert ft[GEN ** 16] == 1
     own[GEN ** 0] = 36
     own[GEN ** 1] = 0

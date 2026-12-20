@@ -901,7 +901,7 @@ fn every_row_by_a_trader_with_a_proven_register_proves_its_carry_over_its_parent
         assert_eq!(kp10.0.economic.map(|e| e.keys), Some(dv10), "{name}: the carry states o10's Dv");
         let (vres, vp) = crate::sofi::val::<StableProver>(&r.op, &r.ev, &fid).expect("F_val");
         assert_eq!(vres, r.val);
-        let needs10 = ld::Needs { duel: None, signed: Some(f10.clone()) };
+        let needs10 = ld::Needs { duel: None, signed: Some(f10.clone()), label: None, claim_lost: None };
         let h10 = LadderHeadWork { carry: &k10, claim: &r.claim, exercise: &r.exercise, val: &r.val, dc_terms: None, needs: &needs10, children: [0, 1] };
         let (mut at10, _, _) = node(vec![kp10.clone(), vp.run().clone()], SofiWork::LadderHead(&h10), false).unwrap_or_else(|e| panic!("{name}: the head over o10's Dv: {e}"));
         let mut s10 = ld::head(&ld::Head { carry: &k10, claim: &r.claim, exercise: &r.exercise, val: &r.val, dc_terms: None, needs: &needs10 }).expect("the head");
@@ -1238,6 +1238,14 @@ fn ladder_refused(name: &str, r: &lr::Row, k: &ca::Carry, kp: &Proven, runs: Opt
 /// - `s_a_win` (Core realizes it): a carry stating Void over its facts (ld_disch: nothing lost).
 /// - `s_a_win_key_lost` (the attempt key final on `s_b_win`'s exercise: a reserved key lost, rung 5): its Void carry is
 ///   not discharged (ld_disch: the attempt cell is not this exercise's; no arm reads another operation's exercise).
+/// - `r_a_wins_match_lost` (o7's match cell final on `e_equiv_a`, b-wins) and `r_a_wins_withdrawn` (o7's start cell
+///   final on the Withdraw `w_a`, void), the release `a-wins` over r_a_wins' route (computed, `VerdictStanding::Lost`,
+///   computed.rs 1035-1064, rung 5): each leg's chain through its consumer (the duel's label in E64, the terms queried
+///   at the release's outcome), its Void carry discharges owing nothing at the void root. Refused by constraint: a
+///   carry stating Realized over the same facts (ld_disch), the lost bit claimed clear and the release's outcome
+///   claimed as the duel's label (ld_cells, the head).
+/// - `r_a_wins` (Core realizes it): a carry stating Void over its facts (ld_disch), and its lost bit claimed set
+///   (ld_cells).
 #[test]
 fn void_rows_by_a_trader_with_a_proven_register_discharge_by_cores_rule() {
     StableProver::init();
@@ -1323,6 +1331,115 @@ fn void_rows_by_a_trader_with_a_proven_register_discharge_by_cores_rule() {
     refused.push(ladder_refused("s_a_win", &rs, &kv, &kpv, None, "a carry stating Void over Realized facts", &mut tally));
     // s_a_win_key_lost: no carry on its own branch.
     refused.push(ladder_refused("s_a_win_key_lost", &rk, &kv, &kpv, None, "a Void carry over a key lost (the attempt cell holds another exercise)", &mut tally));
+
+    // The computed releases over o7: r_a_wins' route, exercise and claim, the duel's label lost (Void) or the release's
+    // outcome (r_a_wins, Realized).
+    let duel = vector_fields(DUEL).expect("sofi_duel.bin");
+    let start = vector_fields(DUEL_START).expect("sofi_duel_start.bin");
+    let occupant = |row: &str| -> &'static [u8] {
+        duel.get(format!("{row}_bytes").as_str()).or_else(|| start.get(format!("{row}_bytes").as_str())).copied().expect("a duel row")
+    };
+    for row in ["r_a_wins_match_lost", "r_a_wins_withdrawn"] {
+        for k in ["claim", "exercise", "setup0", "creation_row0", "creation_head0", "label"] {
+            assert_eq!(fv[format!("{row}_{k}").as_str()], fr[format!("r_a_wins_{k}").as_str()], "{row}: r_a_wins' {k}");
+        }
+    }
+    assert_eq!(fr["r_a_wins_verdict"], b"realized", "r_a_wins: Core's verdict");
+    // The leg's chain through its consumer and the carry stating each branch, over T's real parent.
+    let computed = |name: &str, f: &Fields, tally: &mut Tally| -> [(ca::Carry, Proven); 2] {
+        let g = |k: &str| f[format!("{name}_{k}").as_str()];
+        let (cr, xr, sr, parent, [claim_run, exercise_run, setups_run], worst) = runs_with(f, name, Some(&rp));
+        tally.worst = tally.worst.max(worst);
+        let mut creations = vec![real_creation(&o, &carries, "o7", g("creation_head0"))];
+        let st = std::str::from_utf8(g("start_row")).unwrap();
+        let mt = f.get(format!("{name}_match_row").as_str()).map(|m| std::str::from_utf8(m).unwrap());
+        let duel_run = |row: &str| {
+            let (r, _, p) = crate::sofi::duel::<StableProver>(occupant(row)).expect("the duel piece proves the occupant");
+            (r, p.run().clone())
+        };
+        let (sres, srun) = duel_run(st);
+        let mres = mt.map(duel_run);
+        let m = vault_step::sofi_terms_program::read_bytes(o["o7_terms"]);
+        let (tres, _, tp) = crate::sofi::terms::<StableProver>(&m, label_of(g("label"))).expect("the terms piece proves");
+        let consumer = ca::Consumer { start: sres, matched: mres.as_ref().map(|m| m.0.clone()), terms: tres };
+        creations[0].consumer = Some(consumer.clone());
+        let vs = ca::Vaults { pinned, creations };
+        let end = with_trader_parent(1, ps, || -> Result<Proven, AggregateError> {
+            let mut kids = vec![srun];
+            kids.extend(mres.map(|m| m.1));
+            let pw = crate::sofi::DuelPairWork { consumer: &consumer, children: (0, mt.map(|_| 1)) };
+            let (pair, s, ms) = node(kids, SofiWork::DuelPair(&pw), false)?;
+            tally.add(name, "duel pair", &s, ms);
+            let cw = crate::sofi::ConsumerWork { consumer: &consumer, children: [0, 1] };
+            let (cons, s, ms) = node(vec![pair, tp.run().clone()], SofiWork::Consumer(&cw), false)?;
+            tally.add(name, "consumer", &s, ms);
+            pair_gate(name, "consumer", &s);
+            let w = aggregation::sofi::CarryChainWork { setups: &sr, vaults: &vs, leg: 0, child: 0 };
+            let (values, s, ms) = node(vec![setups_run.clone(), carries["t7"].clone()], SofiWork::CarryValues(&w), false)?;
+            tally.add(name, "values 0+P", &s, ms);
+            pair_gate(name, "values 0+P", &s);
+            let bw = crate::sofi::CarryBindWork { setups: &sr, vaults: &vs, leg: 0, children: [0, 1] };
+            let (bind, s, ms) = node(vec![values, cons], SofiWork::CarryBind(&bw), false)?;
+            tally.add(name, "binding", &s, ms);
+            pair_gate(name, "binding", &s);
+            let (stmt, s, ms) = chain_node(&sr, &vs, 0, true, bind)?;
+            tally.add(name, "statement 0", &s, ms);
+            Ok(stmt)
+        })
+        .unwrap_or_else(|e| panic!("{name}: the chain: {e}"));
+        let fw = CarryFactsWork { claim: &cr, exercise: &xr, children: [0, 1] };
+        let (facts, s, ms) = node(vec![claim_run, exercise_run], SofiWork::CarryFacts(&fw), false).expect("the carry's facts");
+        tally.add(name, "carry's facts", &s, ms);
+        [false, true].map(|realized| {
+            let want = ca::check(&cr, &xr, &sr, &vs, &parent, realized).unwrap_or_else(|why| panic!("{name}: the carry's reference: {why}"));
+            let work = CarryWork { claim: &cr, exercise: &xr, setups: &sr, vaults: &vs, parent: &parent, realized, children: [0, 1] };
+            let (kp, s, ms) = with_trader_parent(1, ps, || node(vec![facts.clone(), end.clone()], SofiWork::Carry(&work), false))
+                .unwrap_or_else(|e| panic!("{name}: the carry (realized {realized}): {e}"));
+            tally.add(name, if realized { "carry (Realized)" } else { "carry (Void)" }, &s, ms);
+            assert_eq!(kp.0.economic, Some(carry_statement(&want)), "{name}: the carry states the reference's (realized {realized})");
+            assert_eq!(want.root, if realized { cr.realize_root } else { cr.void_root }, "{name}: the root after (realized {realized})");
+            (want, kp)
+        })
+    };
+    // A head whose hints the prover forges (`needs`): refused by a constraint in ld_cells.
+    let forged_head = |name: &str, r: &lr::Row, needs: &ld::Needs, k: &ca::Carry, kp: &Proven, what: &str| -> &'static str {
+        let h = ld::Head { carry: k, claim: &r.claim, exercise: &r.exercise, val: &r.val, dc_terms: r.dc_terms.as_ref(), needs };
+        let why = ld::head(&h).expect_err("the reference refuses the head");
+        let (_, vp) = crate::sofi::val::<StableProver>(&r.op, &r.ev, &r.claim.fulfillment_id).expect("F_val");
+        let _ = crate::node::take_last_proving_error();
+        let head = LadderHeadWork { carry: k, claim: &r.claim, exercise: &r.exercise, val: &r.val, dc_terms: r.dc_terms.as_ref(), needs, children: [0, 1] };
+        let out = node(vec![kp.clone(), vp.run().clone()], SofiWork::LadderHead(&head), true);
+        assert!(matches!(out, Err(AggregateError::ProvingFailed)), "{name}: {what}: {:?}", out.err());
+        let fault = crate::node::take_last_proving_error().expect("the prover's words");
+        assert!(fault.contains("in ld_cells"), "{name}: {what}: refused in ld_cells: {fault}");
+        eprintln!("TR {name:20} refused by constraint (ld_cells): {what}");
+        why
+    };
+    for name in ["r_a_wins_match_lost", "r_a_wins_withdrawn"] {
+        let r = lr::row_void(name);
+        let [(kv, kpv), (kr, kpr)] = computed(name, &fv, &mut tally);
+        assert_eq!(kv.links, lr::carry_branch(&r, false).links, "{name}: the chain's links are the row's (E64 with the duel's label)");
+        let (_, fact_runs, discharged, cruns) = ladder(name, &r, &kv, &kpv, &mut tally);
+        let d = discharged.0.economic.expect("the discharged carry");
+        assert_eq!((d.owed, d.root, d.position), ([0; 32], r.claim.void_root, r.claim.position), "{name}: Void, owing nothing, at the void root");
+        eprintln!("TR {name:20} Void carry discharged owing nothing at the void root");
+        refused.push(ladder_refused(name, &r, &kr, &kpr, Some((&fact_runs, &cruns)), "a carry stating Realized over a computed verdict lost", &mut tally));
+        let mut n = r.needs.clone();
+        n.claim_lost = Some(false);
+        refused.push(forged_head(name, &r, &n, &kv, &kpv, "the computed verdict's lost bit claimed clear"));
+        let mut n = r.needs.clone();
+        n.label = Some(b"a-wins".to_vec());
+        refused.push(forged_head(name, &r, &n, &kv, &kpv, "the release's outcome claimed as the duel's label"));
+    }
+    {
+        let name = "r_a_wins";
+        let r = lr::row_trader(name);
+        let [(kv, kpv), _] = computed(name, &fr, &mut tally);
+        refused.push(ladder_refused(name, &r, &kv, &kpv, None, "a carry stating Void over Realized facts (computed)", &mut tally));
+        let mut n = r.needs.clone();
+        n.claim_lost = Some(true);
+        refused.push(forged_head(name, &r, &n, &kv, &kpv, "the computed verdict's lost bit claimed set on the release's own outcome"));
+    }
     assert_eq!(
         refused,
         [
@@ -1330,6 +1447,14 @@ fn void_rows_by_a_trader_with_a_proven_register_discharge_by_cores_rule() {
             "the carry's verdict digest (Dv) is not the verdict's K_verdict and outcome",
             "a carry stating Void with nothing lost (Core: Realized at rung 3, or no position)",
             CELLS,
+            "a carry stating Realized over a verdict lost (Core: Void, rung 5)",
+            "a computed verdict lost read as not lost (its label is not the release's outcome)",
+            "the start and match cells are not the carry's (E64)",
+            "a carry stating Realized over a verdict lost (Core: Void, rung 5)",
+            "a computed verdict lost read as not lost (its label is not the release's outcome)",
+            "the start and match cells are not the carry's (E64)",
+            "a carry stating Void with nothing lost (Core: Realized at rung 3, or no position)",
+            "a computed verdict read as lost on the release's own outcome",
         ]
     );
     eprintln!(

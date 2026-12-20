@@ -504,7 +504,8 @@ pub fn pair_label(start: &dp::Resolved, matched: Option<&dp::Resolved>) -> Resul
     }
 }
 
-fn label_cells(l: &[u8]) -> Vec<F128> {
+/// A label as the duel pair and the outcome element hold it: zero-padded to 64 bytes (four cells) and g^len.
+pub fn label_cells(l: &[u8]) -> Vec<F128> {
     let mut b = [0u8; 64];
     b[..l.len()].copy_from_slice(l);
     let mut out: Vec<F128> = b.chunks(16).map(byte_cell).collect();
@@ -525,6 +526,12 @@ pub fn duel_pair_cells(start: &dp::Resolved, matched: Option<&dp::Resolved>, lab
 }
 
 /// Every comparison the consumer's two nodes make (the duel pair, then the consumer over F_terms), and the label.
+///
+/// The terms are queried at the release's outcome (the ladder's head holds their query to F_val's outcome element),
+/// which need not be the label the duel facts decide: Core's `ComputedCellRead::standing_for` (computed.rs 1035-1064)
+/// reads a release whose outcome is not the duel's label as `VerdictStanding::Lost` (rung 5, Void), and one whose
+/// outcome is the label as `Final` (rung 3, Realized). The consumer states both, the label (cells 14-18, the outcome
+/// element's) and the terms (Dc); the ladder decides the branch from them (`sofi_ladder_program::head`, `clost`).
 pub fn check_consumer(c: &Consumer) -> Result<&'static [u8], Refused> {
     let label = pair_label(&c.start, c.matched.as_ref())?;
     let t = &c.terms;
@@ -533,9 +540,6 @@ pub fn check_consumer(c: &Consumer) -> Result<&'static [u8], Refused> {
     }
     if t.k_verdict != c.start.match_cell {
         return Err("the duel facts name another match than the vault's terms (Core: NotThisCell)");
-    }
-    if t.query != label {
-        return Err("the terms are not queried at the label the duel facts decide");
     }
     if t.recipient.is_none() {
         return Err("the label has no branch in the terms (Core: OutcomeHasNoBranch)");

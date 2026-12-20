@@ -280,8 +280,12 @@ fn each_signed_release_discharges_through_the_terms_arm() {
 /// - `s_a_win_key_lost` (the attempt key final on `s_b_win`'s exercise, rung 5 by a reserved key lost): no carry on
 ///   either branch (the attempt cell is not this exercise's; the ladder has no arm reading another operation's
 ///   exercise at the key).
-/// - `r_a_wins_match_lost`, `r_a_wins_withdrawn` (computed, verdict lost): Core's Void, kept; their carries are not
-///   built (the consumer holds the release's outcome to the duel's label).
+/// - `r_a_wins_match_lost` (o7's match cell final on `e_equiv_a`, b-wins) and `r_a_wins_withdrawn` (o7's start cell
+///   final on the Withdraw `w_a`, void), the release `a-wins` (computed, `VerdictStanding::Lost`, rung 5): each Void
+///   carry discharges owing nothing at the void root; Realized over the same facts is refused at the discharge; the
+///   lost bit claimed clear, and the duel's label claimed to be the release's outcome, are refused at the head (the
+///   bit by its comparison with Dc's query, the label by E64).
+/// - every computed row Core realizes: its lost bit claimed set is refused at the head.
 #[test]
 fn void_rows_discharge_by_cores_rule_and_the_wrong_branch_does_not() {
     let fv = vector_fields(VOID_TRADER).expect("the Void vector");
@@ -291,7 +295,7 @@ fn void_rows_discharge_by_cores_rule_and_the_wrong_branch_does_not() {
     }
     let realize_lost = "a carry stating Realized over a verdict lost (Core: Void, rung 5)";
     let void_nothing = "a carry stating Void with nothing lost (Core: Realized at rung 3, or no position)";
-    for name in VOID_ROWS {
+    for name in VOID_ROWS.iter().copied().filter(|n| n.starts_with("s_")) {
         let r = row_void(name);
         let kv = carry_branch(&r, false);
         assert_eq!(kv.network, pinned(), "{name}: the pinned set");
@@ -317,6 +321,28 @@ fn void_rows_discharge_by_cores_rule_and_the_wrong_branch_does_not() {
             rl.ingests[vi].0 = Ingest::VerdictLost { f, release: t.fact_cells()[10..15].to_vec() };
             assert_eq!(run(&rl, &carry_branch(&r, false)).err(), Some("a verdict lost on the release's own outcome"), "{name}: its verdict as lost");
         }
+    }
+    for name in VOID_ROWS.iter().copied().filter(|n| n.starts_with("r_")) {
+        let r = row_void(name);
+        assert_ne!(r.needs.label.as_deref(), Some(&b"a-wins"[..]), "{name}: the duel decides another label than the release's");
+        let kv = carry_branch(&r, false);
+        assert_eq!(kv.network, pinned(), "{name}: the pinned set");
+        let out = run(&r, &kv).unwrap_or_else(|why| panic!("{name}: the Void carry: {why}"));
+        assert_eq!((out.owed, out.root, out.root_prev), ([0; 32], r.claim.void_root, r.claim.void_root), "{name}: Void owes nothing at the void root");
+        assert_eq!(run(&r, &carry_branch(&r, true)).err(), Some(realize_lost), "{name}: Realized over Void's facts");
+        let mut rf = r.clone();
+        rf.needs.claim_lost = Some(false);
+        assert_eq!(run(&rf, &kv).err(), Some("a computed verdict lost read as not lost (its label is not the release's outcome)"), "{name}: lost claimed clear");
+        let mut rl = r.clone();
+        rl.needs.label = Some(b"a-wins".to_vec());
+        assert_eq!(run(&rl, &kv).err(), Some("the start and match cells are not the carry's (E64)"), "{name}: the release's outcome claimed as the duel's label");
+        eprintln!("LD {name:20} Void: owes nothing at the void root; Realized refused; lost claimed clear refused; label claimed refused");
+    }
+    for name in ["r_a_wins", "r_b_wins", "r_void", "r_b_wins_x"] {
+        let r = row_trader(name);
+        let mut rf = r.clone();
+        rf.needs.claim_lost = Some(true);
+        assert_eq!(run(&rf, &carry_branch(&r, false)).err(), Some("a computed verdict read as lost on the release's own outcome"), "{name}: lost claimed set");
     }
     let u = row_trader_u("k_route");
     assert_eq!(run(&u, &carry_branch(&u, false)).err(), Some(void_nothing), "U k_route: Void over Realized facts");
