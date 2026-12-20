@@ -114,9 +114,6 @@ impl Store {
              CREATE TABLE IF NOT EXISTS econ_history(
                  position INTEGER PRIMARY KEY,
                  siblings BLOB NOT NULL);
-             CREATE TABLE IF NOT EXISTS econ_setup(
-                 position INTEGER PRIMARY KEY,
-                 siblings BLOB NOT NULL);
              CREATE TABLE IF NOT EXISTS econ_job(
                  position INTEGER PRIMARY KEY,
                  verdict TEXT NOT NULL);
@@ -180,23 +177,6 @@ impl Store {
             .map_err(sql)
     }
 
-    /// The siblings kept for this device's setup at `position`, under the history of its last written position
-    /// ([`Store::put_carry`] brings them up to date as each later position is written).
-    pub fn setup_siblings(&self, position: u64) -> Result<Option<Vec<u8>>, String> {
-        self.conn
-            .query_row("SELECT siblings FROM econ_setup WHERE position = ?1", params![i64_of(position)?], |r| r.get(0))
-            .optional()
-            .map_err(sql)
-    }
-
-    /// Lets go of the siblings kept for setups a conditional carry has read.
-    pub fn release_setups(&mut self, positions: &[u64]) -> Result<(), String> {
-        for p in positions {
-            self.conn.execute("DELETE FROM econ_setup WHERE position = ?1", params![i64_of(*p)?]).map_err(sql)?;
-        }
-        Ok(())
-    }
-
     /// The history witness for this device's merge at `position`.
     pub fn history_for(&self, position: u64) -> Result<Option<Vec<u8>>, String> {
         super::meter::own_read(position, "econ_proof::store::history_for");
@@ -207,44 +187,9 @@ impl Store {
     }
 
     /// Keeps this device's carry at `position` and the history witness for `position + 1`, and lets go of carries
-    /// and witnesses no later merge or setup reads.
-    /// `path` is the nodes on `position`'s path once its leaf is written (none after a restore, which keeps no setup): every kept setup's siblings are brought up
-    /// to date with it; `setup` (the leaf a setup step names, the position before it, with its siblings already brought up
-    /// to date with `position`) is kept from here on. The witness this position's merge used is kept beside the next
-    /// one, for a setup at the next position to name this one.
-    pub fn put_carry(
-        &mut self,
-        position: u64,
-        kind: &str,
-        node: &[u8],
-        next_history: &[u8],
-        path: Option<&[[u8; 32]]>,
-        setup: Option<(u64, &[u8])>,
-    ) -> Result<(), String> {
+    /// and witnesses no later merge reads.
+    pub fn put_carry(&mut self, position: u64, kind: &str, node: &[u8], next_history: &[u8]) -> Result<(), String> {
         let tx = self.conn.transaction().map_err(sql)?;
-        let kept: Vec<(i64, Vec<u8>)> = {
-            let mut stmt = tx.prepare("SELECT position, siblings FROM econ_setup WHERE position < ?1").map_err(sql)?;
-            let rows = stmt.query_map(params![i64_of(position)?], |r| Ok((r.get(0)?, r.get(1)?))).map_err(sql)?;
-            rows.collect::<Result<_, _>>().map_err(sql)?
-        };
-        for (at, bytes) in &kept {
-            let path = path.ok_or(format!("no path of position {position} to bring the {} kept setups up to date with", kept.len()))?;
-            let at_u = u64::try_from(*at).map_err(|e| format!("a kept setup's position {at}: {e}"))?;
-            let mut siblings = super::history::from_bytes(bytes)?;
-            super::history::track(&mut siblings, at_u, position, path);
-            tx.execute(
-                "UPDATE econ_setup SET siblings = ?2 WHERE position = ?1",
-                params![*at, super::history::to_bytes(&siblings)],
-            )
-            .map_err(sql)?;
-        }
-        if let Some((at, own)) = setup {
-            tx.execute(
-                "INSERT OR REPLACE INTO econ_setup(position, siblings) VALUES(?1, ?2)",
-                params![i64_of(at)?, own],
-            )
-            .map_err(sql)?;
-        }
         tx.execute(
             "INSERT OR REPLACE INTO econ_carry(position, kind, node) VALUES(?1, ?2, ?3)",
             params![i64_of(position)?, kind, node],

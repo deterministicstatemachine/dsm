@@ -196,12 +196,6 @@ pub fn insert_token_with_conn(conn: &Connection, row: &TokenRegistryRow) -> Resu
     Ok(())
 }
 
-pub fn insert_token(row: &TokenRegistryRow) -> Result<()> {
-    let binding = get_connection()?;
-    let conn = binding.lock().unwrap_or_else(|p| p.into_inner());
-    insert_token_with_conn(&conn, row)
-}
-
 pub fn get_token(token_id: &str) -> Result<Option<TokenRegistryRow>> {
     let binding = get_connection()?;
     let conn = binding.lock().unwrap_or_else(|p| p.into_inner());
@@ -259,6 +253,12 @@ pub fn all_tokens() -> Result<Vec<TokenRegistryRow>> {
 mod tests {
     use super::*;
     use crate::storage::client_db::reset_database_for_tests;
+
+    fn insert_token(row: &crate::storage::client_db::token_registry::TokenRegistryRow) -> anyhow::Result<()> {
+        let binding = crate::storage::client_db::get_connection()?;
+        let conn = binding.lock().expect("lock");
+        crate::storage::client_db::token_registry::insert_token_with_conn(&conn, row)
+    }
 
     fn policy_bytes(tag: u8) -> Vec<u8> {
         vec![tag; 48]

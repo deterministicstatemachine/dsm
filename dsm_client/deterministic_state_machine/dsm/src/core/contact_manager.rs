@@ -27,12 +27,6 @@ pub struct DsmContactManager {
     pub own_device_id: [u8; 32],
 }
 
-#[derive(Debug)]
-pub enum ContactAddResult {
-    Success(DsmVerifiedContact),
-    AlreadyExists(DsmVerifiedContact),
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum ContactError {
     #[error("Genesis verification failed: {0}")]

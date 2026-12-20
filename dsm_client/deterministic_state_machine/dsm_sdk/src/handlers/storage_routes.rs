@@ -3488,6 +3488,17 @@ mod tests {
             .status
     }
 
+    fn outbox_column(commitment: &[u8; 32], column: &str) -> String {
+        let binding = crate::storage::client_db::get_connection().expect("conn");
+        let conn = binding.lock().expect("lock");
+        conn.query_row(
+            &format!("SELECT {column} FROM sender_outbox WHERE commitment = ?1"),
+            rusqlite::params![commitment.as_slice()],
+            |row| row.get(0),
+        )
+        .expect("the outbox row")
+    }
+
     /// A poisoned delta — B's countersignature over a DIFFERENT recipient
     /// pair (R5), or naming A bytes this sender never retained, or carrying
     /// no release — is refused and PARKS the step in a state it can leave;
@@ -3550,10 +3561,7 @@ mod tests {
         );
         assert_eq!(status(&commitment), PROPOSAL_FINALIZED);
         assert_eq!(
-            client_db::get_sender_outbox_by_commitment(&commitment)
-                .expect("outbox")
-                .expect("present")
-                .status,
+            outbox_column(&commitment, "status"),
             client_db::OUTBOX_FINALIZATION_CHECKPOINT_PENDING,
             "finalized locally; the certificate still has to reach quorum"
         );
@@ -3671,10 +3679,7 @@ mod tests {
         assert!(finalized.success, "{:?}", finalized.errors);
         p.a.enter();
         assert_eq!(status(&commitment), PROPOSAL_FINALIZED);
-        let transfer_id = client_db::get_sender_outbox_by_commitment(&commitment)
-            .expect("outbox")
-            .expect("present")
-            .submission_id;
+        let transfer_id = outbox_column(&commitment, "submission_id");
         let holders = p.holders_of(&transfer_id).await;
         let copies = |spools: Vec<Vec<crate::test_support::nodes::Spooled>>| {
             spools

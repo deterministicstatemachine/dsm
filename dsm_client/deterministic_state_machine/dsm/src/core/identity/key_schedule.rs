@@ -61,9 +61,6 @@ use crate::common::domain_tags::{
 use crate::crypto::domain::TaggedHashDomain;
 use crate::crypto::hkdf;
 
-/// The identifier of this key schedule.
-pub const KEY_SCHEDULE: &str = "KS1";
-
 /// A pseudorandom key: the output of one HKDF-Extract. Only ever used as the
 /// HMAC key of Expand.
 #[derive(Zeroize, ZeroizeOnDrop)]

@@ -12,15 +12,6 @@ pub const TAG_DSM_DEVICE_FINGERPRINT: TaggedHashDomain<'static> =
 pub const TAG_DSM_DEVICE_ID_GEN: TaggedHashDomain<'static> =
     crate::tagged_domain!(b"DSM/device-id-gen");
 pub const TAG_DSM_DEVID: TaggedHashDomain<'static> = TaggedHashDomain::from_static(b"DSM/devid");
-/// Canonical signing-payload domain for the GATE half of an `AddDeviceAdmission`
-/// (additional-device enrollment) — the existing authorized device signs this with its device key.
-pub const TAG_DSM_ADD_DEVICE_ADMISSION: TaggedHashDomain<'static> =
-    crate::tagged_domain!(b"DSM/add-device-admission");
-/// Canonical signing-payload domain for the NEW-DEVICE self-attestation half of an
-/// `AddDeviceAdmission` — the joining device signs this with its device signing key to prove
-/// physical possession of its claimed identity (without revealing the raw key).
-pub const TAG_DSM_ADD_DEVICE_SELF_ATTEST: TaggedHashDomain<'static> =
-    crate::tagged_domain!(b"DSM/add-device-self-attest");
 pub const TAG_DSM_GENESIS_DEVICE_COMMIT: TaggedHashDomain<'static> =
     crate::tagged_domain!(b"DSM/genesis-device-commit");
 pub const TAG_DSM_GENESIS_DEVICE_ENTROPY: TaggedHashDomain<'static> =

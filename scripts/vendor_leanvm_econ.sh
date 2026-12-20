@@ -35,7 +35,7 @@ VECTORS=(economic_credit_repeated.bin)
 # of the payment over one), the routes' trader's register and the releases Core resolves Void (for the SDK's proofs of a
 # resolved position's conditional carry, Realized and Void), each with Core's verdicts, written outside Core by
 # research/reserve_vectors.
-RESERVE_VECTORS=(reserve_lineage.bin token_range.bin sofi_range.bin sofi_after_resolved.bin sofi_ladder_trader.bin sofi_release_trader.bin sofi_route_trader_escrow.bin sofi_void_trader.bin)
+RESERVE_VECTORS=(reserve_lineage.bin token_range.bin sofi_range.bin)
 CRATES=(
     aggregation
     allocator

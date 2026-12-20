@@ -38,14 +38,8 @@ pub type Node = (EconomicClaims, AggregateProof);
 /// The economic engine's version: its own, apart from beta's vault engine.
 pub const ECON_ENGINE_TAG: &[u8] = b"leanvm-e1";
 /// The economic program (the second program, the narrowed carry's) under the economic engine. Re-pinned from
-/// cec73ac1... (feat/reserve-lineage-carry 0e41dedca) to the program vendored from feat/sofi-proofs 31bdcd276: it
-/// proves a faucet claim at any position, transfers, credits and burns of any token, token creation with its anchored
-/// policy, and the single-root SoFi steps (a setup, a market vault creation, an escrow vault creation).
-pub const ECON_PROGRAM_IV: &str = "e2991da8a2b620f20de3ec323c0fd5651f3295f9795c94fa3c80b70c4eedfddf";
-/// The third program (SoFi conditional carries and their ladder) under the economic engine, stripped to what DSM
-/// needs (feat/sofi-proofs 8d106f546, vendored at 7dff6ad47; was 4f230484...); the second program verifies its proofs
-/// as a step's conditional parent. Core pins the same digest (payer_carry.rs SOFI_PROGRAM_IV).
-pub const SOFI_PROGRAM_IV: &str = "ca4b912961f29b070bba9e2bcce3761d2eacc3b4bf76f4d46d7d4cbda9c7e09c";
+/// e2991da8... after the third program was removed.
+pub const ECON_PROGRAM_IV: &str = "a244922e7233b121c36a79cfc811c90056f53c57dcb2477d83b4d1ba0d3bd833";
 /// Beta's vault engine: the crates Core links (research/leanvm), unchanged.
 pub const VAULT_ENGINE_TAG: &[u8] = b"leanvm-b3";
 /// Beta's vault program (the first program) under the vault engine.
@@ -58,11 +52,6 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 /// The economic program's IV as this build computes it (compiling the program the first time).
 pub fn econ_program_iv() -> String {
     hex(&econ_aggregation::guest_of(GuestVersion::V2).bytecode().fiat_shamir_iv())
-}
-
-/// The third program's IV as this build computes it (compiling the program the first time).
-pub fn sofi_program_iv() -> String {
-    hex(&econ_aggregation::guest_of(GuestVersion::V3).bytecode().fiat_shamir_iv())
 }
 
 /// Beta's vault program's IV as the vault engine this build links computes it. The program is compiled for the check
@@ -82,10 +71,6 @@ pub fn engines_pinned() -> Result<(), String> {
     let econ = econ_program_iv();
     if econ != ECON_PROGRAM_IV {
         return Err(format!("the economic program's IV is {econ}, not the pinned {ECON_PROGRAM_IV}"));
-    }
-    let sofi = sofi_program_iv();
-    if sofi != SOFI_PROGRAM_IV {
-        return Err(format!("the third program's IV is {sofi}, not the pinned {SOFI_PROGRAM_IV}"));
     }
     let vault = vault_program_iv();
     if vault != VAULT_PROGRAM_IV {

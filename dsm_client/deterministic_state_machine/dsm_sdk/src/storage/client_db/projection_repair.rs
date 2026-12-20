@@ -18,7 +18,7 @@
 //! wrong balance.
 
 use anyhow::Result;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::params;
 
 use super::get_connection;
 
@@ -78,18 +78,6 @@ pub fn clear_projection_repair(device_id: &str, token_id: &str) -> Result<bool> 
         params![device_id, token_id],
     )?;
     Ok(n > 0)
-}
-
-/// True while this device owes a projection rebuild.
-pub fn has_pending_projection_repairs() -> Result<bool> {
-    let binding = get_connection()?;
-    let conn = binding.lock().unwrap_or_else(|p| p.into_inner());
-    let found: Option<i64> = conn
-        .query_row("SELECT 1 FROM projection_repair_queue LIMIT 1", [], |r| {
-            r.get(0)
-        })
-        .optional()?;
-    Ok(found.is_some())
 }
 
 /// Drain the queue by rebuilding each stale projection from CANONICAL state.
@@ -372,7 +360,7 @@ mod tests {
             "precondition: projection is empty, like 8XK"
         );
         // Nothing was ever queued — the queue-driven drain cannot help here.
-        assert!(!has_pending_projection_repairs().unwrap());
+        assert!(pending_projection_repairs().unwrap().is_empty());
 
         let (rebuilt, checked) = reconcile_projections_against_head(&devid).unwrap();
         assert_eq!((rebuilt, checked), (1, 1));
@@ -437,7 +425,11 @@ mod tests {
             token_id: "ERA".into(),
             status: crate::storage::client_db::PROPOSAL_FINALIZED.into(),
         };
-        crate::storage::client_db::insert_sender_proposal(&proposal).unwrap();
+        {
+            let binding = crate::storage::client_db::get_connection().unwrap();
+            let conn = binding.lock().expect("lock");
+            crate::storage::client_db::insert_sender_proposal_with_conn(&conn, &proposal).unwrap();
+        }
 
         assert_eq!(
             reconcile_diverged_projection_tips().unwrap(),
@@ -468,10 +460,10 @@ mod tests {
     #[serial]
     fn a_queued_repair_survives_and_is_drainable() {
         init();
-        assert!(!has_pending_projection_repairs().unwrap());
+        assert!(pending_projection_repairs().unwrap().is_empty());
 
         enqueue_projection_repair("devA", "ERA", "post-commit projection sync failed").unwrap();
-        assert!(has_pending_projection_repairs().unwrap());
+        assert!(!pending_projection_repairs().unwrap().is_empty());
 
         let pending = pending_projection_repairs().unwrap();
         assert_eq!(pending.len(), 1);
@@ -479,7 +471,7 @@ mod tests {
         assert_eq!(pending[0].token_id, "ERA");
 
         assert!(clear_projection_repair("devA", "ERA").unwrap());
-        assert!(!has_pending_projection_repairs().unwrap());
+        assert!(pending_projection_repairs().unwrap().is_empty());
         assert!(
             !clear_projection_repair("devA", "ERA").unwrap(),
             "clearing twice is a no-op, not an error"
@@ -505,7 +497,7 @@ mod tests {
             "nothing could be rebuilt without a canonical head"
         );
         assert_eq!(remaining, 1, "the repair MUST be retained");
-        assert!(has_pending_projection_repairs().unwrap());
+        assert!(!pending_projection_repairs().unwrap().is_empty());
     }
 
     /// A repair for a token this device has not installed is retained too:
@@ -519,7 +511,7 @@ mod tests {
         enqueue_projection_repair(&self_txt, "NOTHERE", "post-commit sync failed").unwrap();
         let (repaired, remaining) = drain_projection_repairs(&d.router.device_id_bytes).unwrap();
         assert_eq!((repaired, remaining), (0, 1));
-        assert!(has_pending_projection_repairs().unwrap());
+        assert!(!pending_projection_repairs().unwrap().is_empty());
     }
 
     /// A queued repair for a DIFFERENT device is not rebuildable from this

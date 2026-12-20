@@ -1,4 +1,4 @@
-// Shared by the SoFi register tests (tests/sofi_range.rs, tests/sofi_carry.rs): a register's steps of a vector in
+// Used by tests/sofi_range.rs: a register's steps of a vector in
 // sofi_range.bin's layout proven through the economic node, each from its carry before it to a carry owing nothing.
 use aggregation::successor::{self as succ, Of};
 use aggregation::{
@@ -381,18 +381,6 @@ fn debit(worst: &mut Worst, f: &Fields, row: &str, parent: &Proven, mut history:
     let sk = k.0.economic.expect("the carry");
     assert_eq!((sk.kind, sk.position, sk.root, sk.owed), (EconomicKind::Carry, at, step.witness.root, [0; 32]), "{row}: the carry");
     (k, history)
-}
-
-/// A debit of `f`'s row `row` proven from `parent`, a carry owing nothing of either program (a carry of this one, or a
-/// SoFi conditional carry the ladder discharged, mark 18, a child of the third program), with the register's history
-/// `history` over positions 1 ..= the parent's: the step, the merge, the successor fact, the discharge. Answers the
-/// carry owing nothing, the worst words at the signature bound, the proofs made and the proving ms.
-pub fn debit_over(f: &Fields, row: &str, parent: &Proven, history: vault_step::history::Fixed) -> (Proven, usize, usize, u128) {
-    let mut w = Worst::default();
-    let t = std::time::Instant::now();
-    let (k, _) = debit(&mut w, f, row, parent, history);
-    summary(&w, &format!("{row} (a debit)"), t);
-    (k, w.0, w.1, w.2)
 }
 
 fn summary(worst: &Worst, what: &str, t: std::time::Instant) {

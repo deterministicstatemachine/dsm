@@ -130,15 +130,6 @@ impl CertChainSide {
     }
 }
 
-/// Snapshot of a chain head row.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CertChainHead {
-    pub relationship_key: Vec<u8>,
-    pub side: CertChainSide,
-    pub chain_head_pubkey: Vec<u8>,
-    pub step_count: u64,
-}
-
 /// Initialize a chain head for a relationship. Idempotent: if a row already
 /// exists for `(relationship_key, side)` it is left unchanged. Returns `true`
 /// if a new row was inserted, `false` if the row already existed.
@@ -536,77 +527,8 @@ pub fn pending_local_head_signer(
     }
 }
 
-/// Wipe the local chain head's secret key after consumption. Sets
-/// `chain_head_sk_encrypted` to NULL. Pubkey and step_count are
-/// untouched — only the SK is removed.
-pub fn wipe_local_chain_head_sk(relationship_key: &[u8; 32]) -> Result<()> {
-    let binding = get_connection()?;
-    let conn = binding.lock().unwrap_or_else(|p| p.into_inner());
-    conn.execute(
-        "UPDATE cert_chain_heads
-         SET chain_head_sk_encrypted = NULL
-         WHERE relationship_key = ?1 AND side = 0",
-        params![relationship_key.as_slice()],
-    )?;
-    Ok(())
-}
-
-/// Initialize both sides of a relationship's cert chain in one call.
-/// This is the common entry point invoked when a relationship is first
-/// established: local side anchored at the device's `AK_pk`, counterparty
-/// side anchored at the peer's `AK_pk` (looked up via Device Tree
-/// inclusion at receipt-verification time).
-///
-/// Idempotent: returns `(local_inserted, cp_inserted)` indicating whether
-/// each side actually wrote a new row. Existing rows are left unchanged.
-pub fn init_cert_chain_for_relationship(
-    relationship_key: &[u8; 32],
-    local_ak_pubkey: &[u8],
-    counterparty_ak_pubkey: &[u8],
-) -> Result<(bool, bool)> {
-    let local_inserted =
-        init_cert_chain_head(relationship_key, CertChainSide::Local, local_ak_pubkey)?;
-    let cp_inserted = init_cert_chain_head(
-        relationship_key,
-        CertChainSide::Counterparty,
-        counterparty_ak_pubkey,
-    )?;
-    Ok((local_inserted, cp_inserted))
-}
-
-/// Stash a freshly-derived per-step EK as a PENDING Local chain-head
-/// advance for one bilateral commitment (§11.1 sender side). The SK is
-/// AEAD-encrypted under the same chain-head wrap key scheme as
-/// `cert_chain_heads`. Nothing in `cert_chain_heads` changes until
-/// `promote_pending_local_head` runs at commit-response time — a confirm
-/// the receiver rejects or never sees therefore never moves the Local
-/// head, and the next transfer signs from the same prior head the
-/// receiver still expects.
-///
-/// Idempotent per commitment: a rebuild of the same confirm re-derives
-/// the same deterministic EK and simply replaces the row.
-pub fn stash_pending_local_head(
-    relationship_key: &[u8; 32],
-    commitment_hash: &[u8; 32],
-    ek_pubkey: &[u8],
-    ek_secret_key: &[u8],
-    chain_head_wrap_key: &[u8; 32],
-    is_init: bool,
-) -> Result<()> {
-    let binding = get_connection()?;
-    let conn = binding.lock().unwrap_or_else(|p| p.into_inner());
-    stash_pending_local_head_with_conn(
-        &conn,
-        relationship_key,
-        commitment_hash,
-        ek_pubkey,
-        ek_secret_key,
-        chain_head_wrap_key,
-        is_init,
-    )
-}
-
-/// Same stash, INSIDE a caller-owned transaction.
+/// Stash a freshly-derived per-step EK as a PENDING Local chain-head advance
+/// for one bilateral commitment, INSIDE a caller-owned transaction.
 ///
 /// defect zero: the pending EK head is committed together with the
 /// canonical advance so a signed-but-unrecorded step cannot exist. Takes
@@ -892,65 +814,6 @@ pub fn promote_pending_local_head_with_conn(
     Ok(step.map(|s| s as u64))
 }
 
-/// Drop a pending Local chain-head advance whose confirm terminally
-/// failed (receiver rejected, or the session was abandoned on restore).
-/// Returns `true` if a row was deleted.
-pub fn drop_pending_local_head(
-    relationship_key: &[u8; 32],
-    commitment_hash: &[u8; 32],
-) -> Result<bool> {
-    let binding = get_connection()?;
-    let conn = binding.lock().unwrap_or_else(|p| p.into_inner());
-    let deleted = conn.execute(
-        "DELETE FROM pending_local_cert_heads
-         WHERE relationship_key = ?1 AND commitment_hash = ?2",
-        params![relationship_key.as_slice(), commitment_hash.as_slice()],
-    )?;
-    Ok(deleted > 0)
-}
-
-/// Drop every pending Local head for a relationship — used on a terminal
-/// send-failure rollback where the specific commitment isn't threaded through
-/// but the in-flight transfer for this relationship is being abandoned. Leaves
-/// the committed `cert_chain_heads` row untouched. Returns rows deleted.
-pub fn drop_pending_local_heads_for_relationship(relationship_key: &[u8; 32]) -> Result<usize> {
-    let binding = get_connection()?;
-    let conn = binding.lock().unwrap_or_else(|p| p.into_inner());
-    let deleted = conn.execute(
-        "DELETE FROM pending_local_cert_heads WHERE relationship_key = ?1",
-        params![relationship_key.as_slice()],
-    )?;
-    Ok(deleted)
-}
-
-/// Load the full chain head record (pubkey + step_count).
-pub fn load_cert_chain_head(
-    relationship_key: &[u8; 32],
-    side: CertChainSide,
-) -> Result<Option<CertChainHead>> {
-    let binding = get_connection()?;
-    let conn = binding.lock().unwrap_or_else(|p| p.into_inner());
-    let row = conn
-        .query_row(
-            "SELECT chain_head_pubkey, step_count
-             FROM cert_chain_heads
-             WHERE relationship_key = ?1 AND side = ?2",
-            params![relationship_key.as_slice(), side.as_i64()],
-            |row| {
-                let pk: Vec<u8> = row.get(0)?;
-                let step: i64 = row.get(1)?;
-                Ok((pk, step))
-            },
-        )
-        .optional()?;
-    Ok(row.map(|(pk, step)| CertChainHead {
-        relationship_key: relationship_key.to_vec(),
-        side,
-        chain_head_pubkey: pk,
-        step_count: step as u64,
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -958,6 +821,43 @@ mod tests {
 
     fn rel(b: u8) -> [u8; 32] {
         [b; 32]
+    }
+
+    struct Head {
+        chain_head_pubkey: Vec<u8>,
+        step_count: u64,
+    }
+
+    fn load_cert_chain_head(r: &[u8; 32], side: CertChainSide) -> Result<Option<Head>> {
+        let binding = get_connection()?;
+        let conn = binding.lock().expect("lock");
+        let row = conn
+            .query_row(
+                "SELECT chain_head_pubkey, step_count FROM cert_chain_heads
+                 WHERE relationship_key = ?1 AND side = ?2",
+                params![r.as_slice(), side.as_i64()],
+                |row| {
+                    Ok(Head {
+                        chain_head_pubkey: row.get(0)?,
+                        step_count: row.get::<_, i64>(1)? as u64,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    fn stash_pending_local_head(
+        r: &[u8; 32],
+        commitment: &[u8; 32],
+        ek_pk: &[u8],
+        ek_sk: &[u8],
+        wrap: &[u8; 32],
+        is_init: bool,
+    ) -> Result<()> {
+        let binding = get_connection()?;
+        let conn = binding.lock().expect("lock");
+        stash_pending_local_head_with_conn(&conn, r, commitment, ek_pk, ek_sk, wrap, is_init)
     }
 
     #[test]
@@ -1053,7 +953,7 @@ mod tests {
             cas_advance_counterparty_cert_chain_head(&r, Some(&[0xAB; 64]), &[0xEE; 64]).unwrap(),
             CasHeadOutcome::Conflict { current: None }
         );
-        assert!(load_cert_chain_head(&r, CertChainSide::Counterparty)
+        assert!(load_cert_chain_head_pubkey(&r, CertChainSide::Counterparty)
             .unwrap()
             .is_none());
     }
@@ -1067,44 +967,6 @@ mod tests {
         assert!(load_cert_chain_head_pubkey(&r, CertChainSide::Local)
             .unwrap()
             .is_none());
-        assert!(load_cert_chain_head(&r, CertChainSide::Local)
-            .unwrap()
-            .is_none());
-    }
-
-    /// `init_cert_chain_for_relationship` initializes both sides of a
-    /// relationship from a single call. Subsequent advancement on each side
-    /// is independent.
-    #[test]
-    #[serial_test::serial]
-    fn init_for_relationship_seeds_both_sides() {
-        crate::economic_fixtures::use_test_storage_dir();
-        reset_database_for_tests();
-        let r = rel(0xA1);
-        let local_ak = vec![0x01; 64];
-        let cp_ak = vec![0x02; 64];
-
-        let (li, ci) = init_cert_chain_for_relationship(&r, &local_ak, &cp_ak).unwrap();
-        assert!(li, "local side must be inserted on first call");
-        assert!(ci, "counterparty side must be inserted on first call");
-
-        assert_eq!(
-            load_cert_chain_head_pubkey(&r, CertChainSide::Local)
-                .unwrap()
-                .unwrap(),
-            local_ak
-        );
-        assert_eq!(
-            load_cert_chain_head_pubkey(&r, CertChainSide::Counterparty)
-                .unwrap()
-                .unwrap(),
-            cp_ak
-        );
-
-        // Second call is idempotent.
-        let (li2, ci2) = init_cert_chain_for_relationship(&r, &local_ak, &cp_ak).unwrap();
-        assert!(!li2);
-        assert!(!ci2);
     }
 
     // ── Encrypted SK helpers (Phase C) ──
@@ -1224,36 +1086,6 @@ mod tests {
         assert_eq!(loaded_pk, pk1);
     }
 
-    /// Wipe-after-consumption nulls out the SK column without touching
-    /// the pubkey or step count. Subsequent loads return None.
-    #[test]
-    #[serial_test::serial]
-    fn local_chain_head_sk_wipe_clears_only_sk() {
-        crate::economic_fixtures::use_test_storage_dir();
-        reset_database_for_tests();
-        let r = rel(0xB3);
-        let pk = vec![0x44; 64];
-        let sk = vec![0x55; 96];
-        let chain_head_wrap_key = [0x66; 32];
-
-        init_local_cert_chain_head_with_sk(&r, &pk, &sk, &chain_head_wrap_key).unwrap();
-        assert!(load_local_chain_head_sk(&r, &chain_head_wrap_key)
-            .unwrap()
-            .is_some());
-
-        wipe_local_chain_head_sk(&r).unwrap();
-
-        // SK is gone.
-        assert!(load_local_chain_head_sk(&r, &chain_head_wrap_key)
-            .unwrap()
-            .is_none());
-        // Pubkey is still there.
-        let pk_after = load_cert_chain_head_pubkey(&r, CertChainSide::Local)
-            .unwrap()
-            .unwrap();
-        assert_eq!(pk_after, pk);
-    }
-
     /// A Local head move from a named head fails closed when no head exists.
     #[test]
     #[serial_test::serial]
@@ -1337,35 +1169,6 @@ mod tests {
             ek_pk
         );
         assert_eq!(load_local_chain_head_sk(&r, &wrap).unwrap(), Some(ek_sk));
-    }
-
-    /// Rejected confirm: drop removes the pending row and the Local head
-    /// never moves — the divergence-on-failure hazard this table exists
-    /// to prevent.
-    #[test]
-    #[serial_test::serial]
-    fn pending_local_head_drop_on_failure_leaves_head_untouched() {
-        crate::economic_fixtures::use_test_storage_dir();
-        reset_database_for_tests();
-        let r = rel(0xC3);
-        let wrap = [0x31; 32];
-        let ak_pk = vec![0xA0; 64];
-        init_local_cert_chain_head_with_sk(&r, &ak_pk, &[0xA1; 96], &wrap).unwrap();
-
-        let commitment = [0xD3; 32];
-        stash_pending_local_head(&r, &commitment, &[0xB0; 64], &[0xB1; 96], &wrap, false).unwrap();
-        assert!(drop_pending_local_head(&r, &commitment).unwrap());
-
-        // Head unchanged; promote after drop is a no-op.
-        assert_eq!(
-            load_cert_chain_head_pubkey(&r, CertChainSide::Local)
-                .unwrap()
-                .unwrap(),
-            ak_pk
-        );
-        assert_eq!(promote_by_commitment(&r, &commitment), None);
-        // Dropping again reports nothing deleted.
-        assert!(!drop_pending_local_head(&r, &commitment).unwrap());
     }
 
     /// Re-stash for the same commitment replaces the row (idempotent
@@ -1548,26 +1351,6 @@ mod tests {
                 .unwrap(),
             ak
         );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn drop_for_relationship_leaves_committed_head() {
-        // Rejection / timeout / BLE failure: drop the stash, committed head stays.
-        crate::economic_fixtures::use_test_storage_dir();
-        reset_database_for_tests();
-        let r = rel(0xE4);
-        let wrap = [0x77u8; 32];
-        let ak = vec![0xA0u8; 64];
-        init_cert_chain_head(&r, CertChainSide::Local, &ak).unwrap();
-        stash_pending_local_head(&r, &commit(1), &ek(1), &[0x55u8; 128], &wrap, false).unwrap();
-        assert_eq!(drop_pending_local_heads_for_relationship(&r).unwrap(), 1);
-        assert_eq!(pending_count(&r), 0);
-        let h = load_cert_chain_head(&r, CertChainSide::Local)
-            .unwrap()
-            .unwrap();
-        assert_eq!(h.chain_head_pubkey, ak, "committed head must be untouched");
-        assert_eq!(h.step_count, 0);
     }
 
     #[test]

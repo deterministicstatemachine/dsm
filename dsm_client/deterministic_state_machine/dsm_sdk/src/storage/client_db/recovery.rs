@@ -14,70 +14,8 @@ use super::get_connection;
 use dsm::recovery::BearerAssetLockState;
 use dsm::types::operations::{EgressAsset, Operation};
 
-/// Ensure the recovery tables exist (called from schema migration path).
-pub fn ensure_recovery_tables() -> Result<()> {
-    let binding = get_connection()?;
-    let conn = binding
-        .lock()
-        .map_err(|_| anyhow!("Database lock poisoned"))?;
-
-    conn.execute_batch(
-        r#"
-        CREATE TABLE IF NOT EXISTS recovery_prefs(
-            key   TEXT PRIMARY KEY,
-            value BLOB NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS recovery_sync_status(
-            device_id   BLOB NOT NULL PRIMARY KEY,
-            synced      INTEGER NOT NULL DEFAULT 0
-        );
-
-        CREATE TABLE IF NOT EXISTS recovered_chain_tips(
-            device_id   BLOB NOT NULL PRIMARY KEY,
-            height      INTEGER NOT NULL,
-            head_hash   BLOB NOT NULL
-        );
-
-        -- P5 bearer-asset reconciliation registry (spec §0.4). Keyed by token_id.
-        -- state: BearerAssetLockState wire tag (1..=6). frontier_cap: reconciled spendable
-        -- cap (used for Reduced). is_dbtc: 1 marks an asset that MUST NOT be reconciled via
-        -- the generic token path (stays LockedRecovery until the dedicated dBTC replay pass).
-        CREATE TABLE IF NOT EXISTS recovery_locked_assets(
-            token_id     BLOB NOT NULL PRIMARY KEY,
-            state        INTEGER NOT NULL,
-            frontier_cap INTEGER NOT NULL DEFAULT 0,
-            is_dbtc      INTEGER NOT NULL DEFAULT 0
-        );
-        "#,
-    )?;
-
-    // Builds before SA-17's fix stored a recovery key here wrapped under a key derived
-    // from the device id and genesis hash, both public. That fix stopped writing it but
-    // left the row on upgraded devices (SA-118). Nothing reads the row; it is removed
-    // whenever the tables open.
-    conn.execute(
-        "DELETE FROM recovery_prefs WHERE key = ?1",
-        params![STALE_PUBLICLY_WRAPPED_RECOVERY_KEY],
-    )?;
-
-    // A build with no platform key seals nothing. Earlier builds sealed the wallet seed
-    // here under a key derived from a constant, which anyone holding the store could
-    // open. Nothing reads the row off a device; it is removed whenever the tables open.
-    #[cfg(not(any(all(target_os = "android", feature = "jni"), feature = "ffi")))]
-    conn.execute(
-        "DELETE FROM recovery_prefs WHERE key = ?1",
-        params![SEALED_WALLET_SEED],
-    )?;
-
-    Ok(())
-}
-
-/// The `recovery_prefs` key under which builds before SA-17's fix kept a recovery key
-/// wrapped under public values.
-const STALE_PUBLICLY_WRAPPED_RECOVERY_KEY: &str = "encrypted_recovery_key";
-
 /// The `recovery_prefs` key of the wallet seed sealed at rest.
+#[cfg(any(all(target_os = "android", feature = "jni"), feature = "ffi", test))]
 pub(crate) const SEALED_WALLET_SEED: &str = "encrypted_wallet_seed";
 
 /// Set a recovery preference (binary value).
@@ -251,33 +189,12 @@ pub fn value_egress_block_reason() -> Option<&'static str> {
     None
 }
 
-/// Convenience guard: errors when value egress is currently blocked.
-pub fn precheck_value_egress() -> Result<()> {
-    if let Some(reason) = value_egress_block_reason() {
-        return Err(anyhow!(reason));
-    }
-    Ok(())
-}
-
 const RECOVERED_SUCCESSOR_KEY: &str = "recovered_successor";
 const RECOVERY_ACTIVATED_KEY: &str = "recovery_activated";
-
-/// True if this device was produced by a recovery succession (it replaced an old
-/// device). Such a device is spend-frozen until a valid recovery activation seal
-/// is recorded (T4.4). Defaults to false (swallow read errors here; the gate
-/// re-reads fail-closed).
-pub fn is_recovered_successor() -> bool {
-    matches!(get_recovery_pref(RECOVERED_SUCCESSOR_KEY), Ok(Some(v)) if v == [1u8])
-}
 
 /// Mark (or clear) this device as a recovery successor.
 pub fn set_recovered_successor(value: bool) -> Result<()> {
     set_recovery_pref(RECOVERED_SUCCESSOR_KEY, &[u8::from(value)])
-}
-
-/// True once a valid `RecoveryActivationSeal` has been verified and recorded.
-pub fn is_recovery_activated() -> bool {
-    matches!(get_recovery_pref(RECOVERY_ACTIVATED_KEY), Ok(Some(v)) if v == [1u8])
 }
 
 /// Record recovery activation. The ONLY caller is the audited verify-and-record
@@ -326,25 +243,6 @@ use rusqlite::OptionalExtension;
 // ============================================================================
 // Recovery Sync Gate — tombstone must reach ALL contacts before resume
 // ============================================================================
-
-/// Ensure the recovery_sync_status table exists.
-pub fn ensure_recovery_sync_table() -> Result<()> {
-    let binding = get_connection()?;
-    let conn = binding
-        .lock()
-        .map_err(|_| anyhow!("Database lock poisoned"))?;
-
-    conn.execute_batch(
-        r#"
-        CREATE TABLE IF NOT EXISTS recovery_sync_status(
-            device_id   BLOB NOT NULL PRIMARY KEY,
-            synced      INTEGER NOT NULL DEFAULT 0
-        );
-        "#,
-    )?;
-
-    Ok(())
-}
 
 /// Initialize sync tracking for all counterparties from a recovered capsule.
 /// Sets all to synced=0 (pending).
@@ -461,37 +359,8 @@ pub struct RecoveredChainTip {
     pub head_hash: [u8; 32],
 }
 
-/// Replace the staged recovered chain tips with the newly imported capsule tips.
-pub fn store_recovered_chain_tips(tips: &[RecoveredChainTip]) -> Result<()> {
-    ensure_recovery_tables()?;
-    let binding = get_connection()?;
-    let mut conn = binding
-        .lock()
-        .map_err(|_| anyhow!("Database lock poisoned"))?;
-
-    let tx = conn.transaction()?;
-    tx.execute("DELETE FROM recovered_chain_tips", [])?;
-
-    if !tips.is_empty() {
-        let mut stmt = tx.prepare(
-            "INSERT INTO recovered_chain_tips(device_id, height, head_hash) VALUES (?1, ?2, ?3)",
-        )?;
-        for tip in tips {
-            stmt.execute(params![
-                tip.device_id.as_slice(),
-                tip.height as i64,
-                tip.head_hash.as_slice()
-            ])?;
-        }
-    }
-
-    tx.commit()?;
-    Ok(())
-}
-
 /// Return all staged recovered chain tips from the most recently imported capsule.
 pub fn get_recovered_chain_tips() -> Result<Vec<RecoveredChainTip>> {
-    ensure_recovery_tables()?;
     let binding = get_connection()?;
     let conn = binding
         .lock()
@@ -541,7 +410,6 @@ pub fn get_recovered_chain_tips() -> Result<Vec<RecoveredChainTip>> {
 
 /// Clear all staged recovered chain tips.
 pub fn clear_recovered_chain_tips() -> Result<()> {
-    ensure_recovery_tables()?;
     let binding = get_connection()?;
     let conn = binding
         .lock()
@@ -554,25 +422,6 @@ pub fn clear_recovered_chain_tips() -> Result<()> {
 // ============================================================================
 // Tombstone Persistence — store receipts and track tombstoned devices
 // ============================================================================
-
-/// Ensure the tombstoned_devices table exists (called from schema migration path).
-pub fn ensure_tombstone_tables() -> Result<()> {
-    let binding = get_connection()?;
-    let conn = binding
-        .lock()
-        .map_err(|_| anyhow!("Database lock poisoned"))?;
-
-    conn.execute_batch(
-        r#"
-        CREATE TABLE IF NOT EXISTS tombstoned_devices(
-            device_id       BLOB NOT NULL PRIMARY KEY,
-            tombstone_hash  BLOB NOT NULL
-        );
-        "#,
-    )?;
-
-    Ok(())
-}
 
 /// Store the tombstone receipt bytes for later relay to counterparties.
 pub fn store_tombstone_receipt(receipt_bytes: &[u8]) -> Result<()> {
@@ -630,7 +479,6 @@ pub fn get_succession_receipt() -> Result<Option<Vec<u8>>> {
 
 /// Record a device ID as tombstoned (rejected for future bilateral interactions).
 pub fn store_tombstoned_device(device_id: &[u8; 32], tombstone_hash: &[u8]) -> Result<()> {
-    ensure_tombstone_tables()?;
     let binding = get_connection()?;
     let conn = binding
         .lock()
@@ -644,21 +492,6 @@ pub fn store_tombstoned_device(device_id: &[u8; 32], tombstone_hash: &[u8]) -> R
 
     debug!("[CLIENT_DB] Stored tombstoned device");
     Ok(())
-}
-
-pub fn is_device_tombstoned(device_id: &[u8; 32]) -> Result<bool> {
-    ensure_tombstone_tables()?;
-    let binding = get_connection()?;
-    let conn = binding
-        .lock()
-        .map_err(|_| anyhow!("Database lock poisoned"))?;
-
-    let count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM tombstoned_devices WHERE device_id = ?1",
-        params![device_id.as_slice()],
-        |row| row.get(0),
-    )?;
-    Ok(count > 0)
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -694,7 +527,6 @@ pub fn set_asset_lock(
     frontier_cap: u64,
     is_dbtc: bool,
 ) -> Result<()> {
-    ensure_recovery_tables()?;
     let binding = get_connection()?;
     let conn = binding
         .lock()
@@ -720,7 +552,6 @@ pub fn set_asset_lock(
 /// corrupt/invalid state tag (returns `Err`; the gate treats `Err` as "locked").
 pub fn get_asset_lock(token_id: &[u8]) -> Result<Option<BearerAssetLock>> {
     use rusqlite::OptionalExtension;
-    ensure_recovery_tables()?;
     let binding = get_connection()?;
     let conn = binding
         .lock()
@@ -759,7 +590,6 @@ pub fn get_asset_lock(token_id: &[u8]) -> Result<Option<BearerAssetLock>> {
 /// (A NEW recovery cycle starts with [`clear_asset_locks`] so stale reconciliations don't
 /// carry over.)
 pub fn lock_restored_bearer_asset(token_id: &[u8]) -> Result<()> {
-    ensure_recovery_tables()?;
     let binding = get_connection()?;
     let conn = binding
         .lock()
@@ -781,7 +611,6 @@ pub fn lock_restored_bearer_asset(token_id: &[u8]) -> Result<()> {
 /// fresh recovery re-locks everything and stale reconciliations from a prior cycle don't
 /// leave an asset spendable.
 pub fn clear_asset_locks() -> Result<()> {
-    ensure_recovery_tables()?;
     let binding = get_connection()?;
     let conn = binding
         .lock()
@@ -793,7 +622,6 @@ pub fn clear_asset_locks() -> Result<()> {
 /// Whether any bearer asset is still recovery-locked (state != `Spendable`). Used by the gate
 /// for egress ops whose asset can't be identified — fail closed while anything is locked.
 pub fn any_recovery_locked_assets() -> Result<bool> {
-    ensure_recovery_tables()?;
     let binding = get_connection()?;
     let conn = binding
         .lock()
@@ -937,26 +765,18 @@ mod tests {
         crate::economic_fixtures::use_test_storage_dir();
         crate::storage::client_db::reset_database_for_tests();
         crate::storage::client_db::init_database().expect("init db");
-        ensure_recovery_tables().expect("ensure recovery tables");
     }
 
-    /// Owner, 2026-10-04: "No seal off Android". A seed an earlier build sealed under a
-    /// key every build carries does not outlive the next start.
-    ///
-    /// MUTATION CONTROL: removing the delete from `ensure_recovery_tables` leaves the
-    /// row: red.
-    #[cfg(not(any(all(target_os = "android", feature = "jni"), feature = "ffi")))]
-    #[test]
-    #[serial]
-    fn off_a_device_a_seed_an_earlier_build_sealed_is_removed_when_the_tables_open() {
-        setup_test_db();
-        set_recovery_pref(SEALED_WALLET_SEED, b"an earlier build's blob").expect("the row");
-        ensure_recovery_tables().expect("the tables open");
-        assert_eq!(
-            get_recovery_pref(SEALED_WALLET_SEED).expect("read the store"),
-            None,
-            "the earlier build's blob is gone"
-        );
+    fn stage_recovered_chain_tips(tips: &[RecoveredChainTip]) {
+        let binding = get_connection().expect("conn");
+        let conn = binding.lock().expect("lock");
+        for tip in tips {
+            conn.execute(
+                "INSERT INTO recovered_chain_tips(device_id, height, head_hash) VALUES (?1, ?2, ?3)",
+                params![tip.device_id.as_slice(), tip.height as i64, tip.head_hash.as_slice()],
+            )
+            .expect("stage tip");
+        }
     }
 
     #[test]
@@ -1012,7 +832,6 @@ mod tests {
         // No recovery in progress: egress is allowed.
         assert_eq!(recovery_state(), RecoveryState::None);
         assert!(value_egress_block_reason().is_none());
-        assert!(precheck_value_egress().is_ok());
 
         // Each in-progress phase blocks value egress (fail-closed).
         for s in [
@@ -1025,7 +844,6 @@ mod tests {
             set_recovery_state(s).expect("set state");
             assert_eq!(recovery_state(), s);
             assert!(value_egress_block_reason().is_some(), "{s:?} must block");
-            assert!(precheck_value_egress().is_err(), "{s:?} must block");
         }
 
         // Terminal states do not block via this in-progress gate; the
@@ -1052,21 +870,15 @@ mod tests {
         set_recovery_state(RecoveryState::None).expect("state");
 
         // Normal (non-recovered) device: the successor-freeze branch does not apply.
-        assert!(!is_recovered_successor());
         assert!(value_egress_block_reason().is_none());
 
         // A recovery successor that has not been activated is spend-frozen (T4.4).
         set_recovered_successor(true).expect("mark successor");
-        assert!(is_recovered_successor());
-        assert!(!is_recovery_activated());
         assert!(value_egress_block_reason().is_some());
-        assert!(precheck_value_egress().is_err());
 
         // Only after a valid activation seal is recorded is egress permitted.
         set_recovery_activated(true).expect("activate");
-        assert!(is_recovery_activated());
         assert!(value_egress_block_reason().is_none());
-        assert!(precheck_value_egress().is_ok());
     }
 
     #[test]
@@ -1079,12 +891,11 @@ mod tests {
         // No floor staged for this counterparty → never reported as divergent.
         assert!(!resume_tip_diverges_from_floor(&cp, &floor_tip).expect("no floor"));
 
-        store_recovered_chain_tips(&[RecoveredChainTip {
+        stage_recovered_chain_tips(&[RecoveredChainTip {
             device_id: cp,
             height: 7,
             head_hash: floor_tip,
-        }])
-        .expect("stage floor");
+        }]);
 
         // Tip confirming the floor is accepted.
         assert!(!resume_tip_diverges_from_floor(&cp, &floor_tip).expect("confirm"));
@@ -1112,7 +923,7 @@ mod tests {
             },
         ];
 
-        store_recovered_chain_tips(&tips).expect("store tips");
+        stage_recovered_chain_tips(&tips);
         let stored = get_recovered_chain_tips().expect("read tips");
         assert_eq!(stored, tips);
 

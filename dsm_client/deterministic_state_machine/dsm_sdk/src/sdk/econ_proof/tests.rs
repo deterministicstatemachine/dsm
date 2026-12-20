@@ -38,10 +38,6 @@ fn the_two_engines_are_pinned_apart() {
     // computes it: the digest main's build gives.
     assert_eq!(engine::vault_program_iv(), engine::VAULT_PROGRAM_IV);
     assert_eq!(engine::econ_program_iv(), engine::ECON_PROGRAM_IV);
-    // The third program (SoFi conditional carries), pinned beside the second and the same digest Core pins.
-    assert_eq!(engine::sofi_program_iv(), engine::SOFI_PROGRAM_IV);
-    assert_eq!(engine::SOFI_PROGRAM_IV, dsm::economic::payer_carry::SOFI_PROGRAM_IV);
-    assert_ne!(engine::SOFI_PROGRAM_IV, engine::ECON_PROGRAM_IV);
     // The economic engine's own first program is not beta's vault program: e1 changed it, so a vault proof Core
     // makes is never a proof of either of the economic engine's programs.
     let e1_v1 = engine::hex(&econ_aggregation::guest_of(GuestVersion::V1).bytecode().fiat_shamir_iv());
@@ -86,26 +82,18 @@ fn each_engine_refuses_the_others_proof() {
     .expect("the economic engine proves");
     assert!(econ_node.1.verify_economic(&econ_node.0), "the economic engine accepts its own proof");
 
-    // The economic proof, read by the vault engine: the economic program's proofs (feat/sofi-proofs 31bdcd276) carry
-    // the point of their cross claim on the third program's bytecode, so its bytes do not even decode as a vault
-    // proof.
-    assert!(
-        vault_aggregation::AggregateProof::from_bytes(&econ_node.1.to_bytes()).is_none(),
-        "the economic proof's bytes decode for the vault engine"
-    );
-    vault_aggregation::AggregateClaims::from_bytes(&econ_node.0.claims.to_bytes())
+    // The economic proof, read by the vault engine: the bytes decode, and it is refused.
+    let econ_as_vault = vault_aggregation::AggregateProof::from_bytes(&econ_node.1.to_bytes())
+        .expect("the economic proof's bytes decode for the vault engine");
+    let econ_claims_as_vault = vault_aggregation::AggregateClaims::from_bytes(&econ_node.0.claims.to_bytes())
         .expect("the economic claims' bytes decode for the vault engine");
+    assert!(!econ_as_vault.verify(&econ_claims_as_vault), "the vault engine accepted an economic proof");
     // The vault proof, read by the economic engine, as either of its programs: the bytes decode, and it is refused.
     let vault_bytes = vault_proof.to_bytes();
     let claims_bytes = vault_claims.to_bytes();
     let proof = econ_aggregation::AggregateProof::from_bytes(&vault_bytes).expect("the vault proof decodes as V1");
     let claims = econ_aggregation::AggregateClaims::from_bytes(&claims_bytes).expect("the vault claims decode");
     assert!(!proof.verify(&claims), "the economic engine's first program accepted a vault proof");
-    // As the second program: a vault proof has no cross point, so it does not decode as one.
-    assert!(
-        econ_aggregation::AggregateProof::from_bytes_of(GuestVersion::V2, &vault_bytes).is_none(),
-        "the vault proof decodes as V2"
-    );
 }
 
 // ── The history witness ─────────────────────────────────────────────────────
@@ -430,26 +418,8 @@ fn core_accepts_a_step_only_through_its_own_bound_carry() {
     assert_eq!(carried.claim, dsm::storage_cell::entry_digest(&a2_raw.claim));
     bind_to_debit(&carried, &debit_objects(&a2_raw)).expect("the carry binds the debit Core accepts");
 
-    // What acceptance keeps of the carry for a conditional carry of A one position on: the history root and the
-    // authority fact the verified carry states, and the claim it names, from that claim's exact bytes. A claim whose
-    // bytes are not the one the carry names is no parent claim.
-    use dsm::economic::payer_carry::{ParentCarriedClaim, ParentCarry};
     let stated = a2.0.economic.expect("A2 states");
     assert_eq!((carried.history, carried.authority), (stated.history, stated.authority));
-    assert_eq!(
-        carried.as_parent(&a2_raw.claim).expect("the parent carry of position 3"),
-        ParentCarry {
-            position: 2,
-            root: root(&f, "a", 2),
-            history: stated.history,
-            authority: stated.authority,
-            claim: ParentCarriedClaim::SingleRoot { claim_ref: dsm::sofi::derive::claim_ref(&a2_raw.claim) },
-        }
-    );
-    assert_eq!(
-        carried.as_parent(&raw(&f, "a", 4).claim).expect_err("another position's claim"),
-        CarryRefusal::OtherParentReference
-    );
 
     // 1. No carry: nothing is no carry record.
     assert!(matches!(verified_carry(&[], &ga, &da, 2), Err(CarryRefusal::NotACarryRecord(_))));
@@ -520,11 +490,8 @@ fn core_accepts_a_step_only_through_its_own_bound_carry() {
     }
     vault_record.extend_from_slice(&u32::try_from(node.len()).expect("a node under 4 GiB").to_be_bytes());
     vault_record.extend_from_slice(&node);
-    // The economic program's proofs carry a cross point a vault proof lacks: refused as no carry proof at all.
-    assert_eq!(
-        verified_carry(&vault_record, &ga, &da, 2).expect_err("a vault proof"),
-        CarryRefusal::NotACarryRecord("the carry's proof does not decode".into())
-    );
+    // A vault proof as a carry: it decodes and does not verify under the economic program.
+    assert_eq!(verified_carry(&vault_record, &ga, &da, 2).expect_err("a vault proof"), CarryRefusal::DoesNotVerify);
 }
 
 /// A payee's credit through Core's own check (`dsm::economic::payer_carry::bind_to_credit`), on carries this module's
@@ -654,7 +621,7 @@ fn the_store_keeps_the_latest_carries_and_the_last_two_witnesses() {
     let mut store = super::store::Store::open(dir.path()).expect("the store");
     let witness = history::to_bytes(&history::first());
     for q in 1..=5u64 {
-        store.put_carry(q, "debit", &[q as u8; 4], &witness, None, None).expect("kept");
+        store.put_carry(q, "debit", &[q as u8; 4], &witness).expect("kept");
     }
     assert_eq!(store.carry_at(5).expect("read"), Some(vec![5; 4]));
     assert_eq!(store.carry_at(4).expect("read"), Some(vec![4; 4]));

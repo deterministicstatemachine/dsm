@@ -98,108 +98,6 @@ pub enum HtlcErrorType {
     AmountMismatch,
 }
 
-/// Specific error types for storage node operations.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StorageNodeErrorType {
-    /// Storage node capacity exceeded.
-    CapacityExceeded,
-    /// Object not found in storage.
-    ObjectNotFound,
-    /// Invalid object address or identifier.
-    InvalidObjectAddress,
-    /// Storage node replication failure.
-    ReplicationFailure,
-    /// A storage read or write that could not be made final (storage nodes run no consensus).
-    ConsensusFailure,
-    /// Invalid partition or slot assignment.
-    InvalidPartition,
-    /// Storage node authentication failure.
-    AuthenticationFailure,
-    /// Rate limit exceeded.
-    RateLimitExceeded,
-    /// Storage node maintenance mode.
-    MaintenanceMode,
-    /// Invalid request format.
-    InvalidRequestFormat,
-}
-
-/// Specific error types for vault operations.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum VaultErrorType {
-    /// Vault not found.
-    VaultNotFound,
-    /// Vault already exists.
-    VaultAlreadyExists,
-    /// Invalid vault state for operation.
-    InvalidVaultState,
-    /// Vault fulfillment condition not met.
-    FulfillmentConditionNotMet,
-    /// Vault timeout exceeded.
-    TimeoutExceeded,
-    /// Invalid vault content.
-    InvalidContent,
-    /// Vault encryption/decryption failure.
-    EncryptionError,
-    /// Vault signature verification failure.
-    SignatureVerificationError,
-    /// Vault capacity exceeded.
-    CapacityExceeded,
-}
-
-/// Specific error types for replication operations.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReplicationErrorType {
-    /// Replication partner unavailable.
-    PartnerUnavailable,
-    /// Replication data inconsistency.
-    DataInconsistency,
-    /// Replication timeout.
-    Timeout,
-    /// Replication authentication failure.
-    AuthenticationFailure,
-    /// Replication network error.
-    NetworkError,
-    /// Replication configuration error.
-    ConfigurationError,
-    /// Replication queue full.
-    QueueFull,
-}
-
-/// Types of resources that can hit capacity limits.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ResourceType {
-    /// Storage space in bytes.
-    StorageSpace,
-    /// Number of objects.
-    ObjectCount,
-    /// Network bandwidth.
-    Bandwidth,
-    /// CPU processing time.
-    CpuTime,
-    /// Memory usage.
-    Memory,
-    /// Database connections.
-    DatabaseConnections,
-}
-
-/// Error kinds for a storage operation that did not complete. Storage nodes run no
-/// consensus; these name why a write or read was not final.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConsensusErrorType {
-    /// Consensus timeout.
-    Timeout,
-    /// Insufficient consensus participants.
-    InsufficientParticipants,
-    /// Consensus conflict detected.
-    Conflict,
-    /// Consensus validation failure.
-    ValidationFailure,
-    /// Consensus state divergence.
-    StateDivergence,
-    /// Consensus protocol violation.
-    ProtocolViolation,
-}
-
 impl BitcoinErrorType {
     pub const fn as_str(&self) -> &'static str {
         match self {
@@ -239,79 +137,6 @@ impl HtlcErrorType {
     }
 }
 
-impl StorageNodeErrorType {
-    pub const fn as_str(&self) -> &'static str {
-        match self {
-            StorageNodeErrorType::CapacityExceeded => "CapacityExceeded",
-            StorageNodeErrorType::ObjectNotFound => "ObjectNotFound",
-            StorageNodeErrorType::InvalidObjectAddress => "InvalidObjectAddress",
-            StorageNodeErrorType::ReplicationFailure => "ReplicationFailure",
-            StorageNodeErrorType::ConsensusFailure => "ConsensusFailure",
-            StorageNodeErrorType::InvalidPartition => "InvalidPartition",
-            StorageNodeErrorType::AuthenticationFailure => "AuthenticationFailure",
-            StorageNodeErrorType::RateLimitExceeded => "RateLimitExceeded",
-            StorageNodeErrorType::MaintenanceMode => "MaintenanceMode",
-            StorageNodeErrorType::InvalidRequestFormat => "InvalidRequestFormat",
-        }
-    }
-}
-
-impl VaultErrorType {
-    pub const fn as_str(&self) -> &'static str {
-        match self {
-            VaultErrorType::VaultNotFound => "VaultNotFound",
-            VaultErrorType::VaultAlreadyExists => "VaultAlreadyExists",
-            VaultErrorType::InvalidVaultState => "InvalidVaultState",
-            VaultErrorType::FulfillmentConditionNotMet => "FulfillmentConditionNotMet",
-            VaultErrorType::TimeoutExceeded => "TimeoutExceeded",
-            VaultErrorType::InvalidContent => "InvalidContent",
-            VaultErrorType::EncryptionError => "EncryptionError",
-            VaultErrorType::SignatureVerificationError => "SignatureVerificationError",
-            VaultErrorType::CapacityExceeded => "CapacityExceeded",
-        }
-    }
-}
-
-impl ReplicationErrorType {
-    pub const fn as_str(&self) -> &'static str {
-        match self {
-            ReplicationErrorType::PartnerUnavailable => "PartnerUnavailable",
-            ReplicationErrorType::DataInconsistency => "DataInconsistency",
-            ReplicationErrorType::Timeout => "Timeout",
-            ReplicationErrorType::AuthenticationFailure => "AuthenticationFailure",
-            ReplicationErrorType::NetworkError => "NetworkError",
-            ReplicationErrorType::ConfigurationError => "ConfigurationError",
-            ReplicationErrorType::QueueFull => "QueueFull",
-        }
-    }
-}
-
-impl ResourceType {
-    pub const fn as_str(&self) -> &'static str {
-        match self {
-            ResourceType::StorageSpace => "StorageSpace",
-            ResourceType::ObjectCount => "ObjectCount",
-            ResourceType::Bandwidth => "Bandwidth",
-            ResourceType::CpuTime => "CpuTime",
-            ResourceType::Memory => "Memory",
-            ResourceType::DatabaseConnections => "DatabaseConnections",
-        }
-    }
-}
-
-impl ConsensusErrorType {
-    pub const fn as_str(&self) -> &'static str {
-        match self {
-            ConsensusErrorType::Timeout => "Timeout",
-            ConsensusErrorType::InsufficientParticipants => "InsufficientParticipants",
-            ConsensusErrorType::Conflict => "Conflict",
-            ConsensusErrorType::ValidationFailure => "ValidationFailure",
-            ConsensusErrorType::StateDivergence => "StateDivergence",
-            ConsensusErrorType::ProtocolViolation => "ProtocolViolation",
-        }
-    }
-}
-
 /// Comprehensive error type for DSM operations
 #[derive(Debug)]
 pub enum DsmError {
@@ -346,8 +171,6 @@ pub enum DsmError {
     InvalidArgument(String),
     /// The entity being created already exists (e.g., duplicate contact, token).
     AlreadyExists(String),
-    /// An operation exceeded its allowed duration.
-    Timeout(String),
     /// Standard I/O error wrapper.
     Io(std::io::Error),
     /// Uncategorized error with a descriptive message.
@@ -423,50 +246,8 @@ pub enum DsmError {
     State(String),
     /// Sparse Merkle Tree proof generation or verification failure.
     Merkle(String),
-    /// Hash chain integrity violation (broken link, missing parent).
-    HashChain(String),
-    /// Bilateral transaction protocol error.
-    Transaction(String),
-    /// Pre-commitment phase failure in bilateral protocol.
-    PreCommitment(String),
-    /// Genesis state creation or validation failure.
-    Genesis(String),
-    /// Device hierarchy (Device Tree) operation failure.
-    DeviceHierarchy(String),
     /// Bilateral relationship management error.
     Relationship(String),
-    /// External commitment (cross-chain or DLV) error.
-    ExternalCommitment(String),
-    /// Identity anchor or claim operation failure.
-    Identity(String),
-    /// Inter-node or inter-device communication failure.
-    Communication {
-        /// Description of the communication failure.
-        context: String,
-        /// Underlying cause, if any.
-        source: Option<Box<dyn Error + Send + Sync>>,
-    },
-    /// A required subsystem has not been initialized yet.
-    NotInitialized {
-        /// Description of what is not initialized.
-        context: String,
-        /// Underlying cause, if any.
-        source: Option<Box<dyn Error + Send + Sync>>,
-    },
-    /// Transport layer error (BLE framing, envelope encoding).
-    Transport {
-        /// Description of the transport failure.
-        context: String,
-        /// Underlying cause, if any.
-        source: Option<Box<dyn Error + Send + Sync>>,
-    },
-    /// External blockchain interaction error (dBTC tap).
-    Blockchain {
-        /// Description of the blockchain operation that failed.
-        context: String,
-        /// Underlying cause, if any.
-        source: Option<Box<dyn Error + Send + Sync>>,
-    },
     /// dBTC tap safety violation (policy-enforced, §12).
     /// These are hard rejections — the operation cannot proceed because it
     /// would create an unredeemable vault or violate a protocol invariant.
@@ -480,13 +261,6 @@ pub enum DsmError {
     /// Configuration loading or validation error.
     Configuration {
         /// Description of the configuration issue.
-        context: String,
-        /// Underlying cause, if any.
-        source: Option<Box<dyn Error + Send + Sync>>,
-    },
-    /// Async runtime error (tokio, task spawn failure).
-    Runtime {
-        /// Description of the runtime failure.
         context: String,
         /// Underlying cause, if any.
         source: Option<Box<dyn Error + Send + Sync>>,
@@ -505,13 +279,6 @@ pub enum DsmError {
     /// A transition whose operation does nothing (MR-DSM-0201): a zero-effect
     /// transition is not a transition, so Core advances no relationship by it.
     ZeroEffectTransition,
-    /// Token subsystem error (creation, transfer, policy).
-    TokenError {
-        /// Description of the token operation that failed.
-        context: String,
-        /// Underlying cause, if any.
-        source: Option<Box<dyn Error + Send + Sync>>,
-    },
     /// A token policy (CPTA) was violated during a state transition.
     PolicyViolation {
         /// The token whose policy was violated.
@@ -612,53 +379,6 @@ pub enum DsmError {
         /// Underlying cause, if any.
         source: Option<Box<dyn Error + Send + Sync>>,
     },
-    /// Storage node operation errors.
-    StorageNode {
-        /// Description of the storage node operation that failed.
-        context: String,
-        /// The specific storage node error type.
-        error_type: StorageNodeErrorType,
-        /// Underlying cause, if any.
-        source: Option<Box<dyn Error + Send + Sync>>,
-    },
-    /// Vault operation errors specific to DLV (Deterministic Limbo Vaults).
-    VaultOperation {
-        /// Description of the vault operation that failed.
-        context: String,
-        /// The specific vault error type.
-        error_type: VaultErrorType,
-        /// Underlying cause, if any.
-        source: Option<Box<dyn Error + Send + Sync>>,
-    },
-    /// Replication and consensus errors for storage nodes.
-    Replication {
-        /// Description of the replication operation that failed.
-        context: String,
-        /// The specific replication error type.
-        error_type: ReplicationErrorType,
-        /// Underlying cause, if any.
-        source: Option<Box<dyn Error + Send + Sync>>,
-    },
-    /// Capacity and resource limit errors.
-    CapacityLimit {
-        /// Description of the capacity limit that was exceeded.
-        context: String,
-        /// The type of resource that hit its limit.
-        resource_type: ResourceType,
-        /// Current usage level.
-        current_usage: u64,
-        /// Maximum allowed usage.
-        limit: u64,
-    },
-    /// Consensus and validation errors for storage node operations.
-    Consensus {
-        /// Description of the consensus operation that failed.
-        context: String,
-        /// The specific consensus error type.
-        error_type: ConsensusErrorType,
-        /// Additional diagnostic information.
-        details: Option<String>,
-    },
 }
 
 impl DsmError {
@@ -674,22 +394,6 @@ impl DsmError {
         DsmError::Crypto(CryptoError {
             context: context.into(),
             operation: "crypto_op".to_string(),
-            source: source.map(|e| e.to_string()),
-        })
-    }
-
-    /// Creates a new crypto error with operation
-    pub fn crypto_op<E>(
-        operation: impl Into<String>,
-        context: impl Into<String>,
-        source: Option<E>,
-    ) -> Self
-    where
-        E: std::fmt::Display,
-    {
-        DsmError::Crypto(CryptoError {
-            context: context.into(),
-            operation: operation.into(),
             source: source.map(|e| e.to_string()),
         })
     }
@@ -742,14 +446,6 @@ impl DsmError {
         }
     }
 
-    /// Creates a not found error specifically for tokens
-    ///
-    /// # Arguments
-    /// * `token_id` - The ID of the token that wasn't found
-    pub fn token_not_found(token_id: String) -> Self {
-        Self::not_found("Token", Some(token_id))
-    }
-
     /// Creates a new internal error
     ///
     /// # Arguments
@@ -797,46 +493,6 @@ impl DsmError {
         DsmError::Merkle(message.into())
     }
 
-    /// Creates a new hash chain error
-    ///
-    /// # Arguments
-    /// * `message` - Description of the hash chain error
-    pub fn hash_chain(message: impl Into<String>) -> Self {
-        DsmError::HashChain(message.into())
-    }
-
-    /// Creates a new transaction error
-    ///
-    /// # Arguments
-    /// * `message` - Description of the transaction error
-    pub fn transaction(message: impl Into<String>) -> Self {
-        DsmError::Transaction(message.into())
-    }
-
-    /// Creates a new pre-commitment error
-    ///
-    /// # Arguments
-    /// * `message` - Description of the pre-commitment error
-    pub fn pre_commitment(message: impl Into<String>) -> Self {
-        DsmError::PreCommitment(message.into())
-    }
-
-    /// Creates a new genesis error
-    ///
-    /// # Arguments
-    /// * `message` - Description of the genesis error
-    pub fn genesis(message: impl Into<String>) -> Self {
-        DsmError::Genesis(message.into())
-    }
-
-    /// Creates a new device hierarchy error
-    ///
-    /// # Arguments
-    /// * `message` - Description of the device hierarchy error
-    pub fn device_hierarchy(message: impl Into<String>) -> Self {
-        DsmError::DeviceHierarchy(message.into())
-    }
-
     /// Creates a new relationship error
     ///
     /// # Arguments
@@ -860,108 +516,6 @@ impl DsmError {
         }
     }
 
-    /// Creates a new external commitment error
-    ///
-    /// # Arguments
-    /// * `message` - Description of the external commitment error
-    pub fn external_commitment(message: impl Into<String>) -> Self {
-        DsmError::ExternalCommitment(message.into())
-    }
-
-    /// Creates a new identity error
-    ///
-    /// # Arguments
-    /// * `message` - Description of the identity error
-    pub fn identity(message: impl Into<String>) -> Self {
-        DsmError::Identity(message.into())
-    }
-
-    /// Creates a new communication error
-    ///
-    /// # Arguments
-    /// * `context` - Descriptive context for the error
-    /// * `source` - Optional source error that caused this error
-    pub fn communication<E>(context: impl Into<String>, source: Option<E>) -> Self
-    where
-        E: Error + Send + Sync + 'static,
-    {
-        DsmError::Communication {
-            context: context.into(),
-            source: source.map(|e| Box::new(e) as Box<dyn Error + Send + Sync>),
-        }
-    }
-
-    /// Creates a new not initialized error
-    ///
-    /// # Arguments
-    /// * `context` - Descriptive context for what was not initialized
-    /// * `source` - Optional source error that caused this error
-    pub fn not_initialized<E>(context: impl Into<String>, source: Option<E>) -> Self
-    where
-        E: Error + Send + Sync + 'static,
-    {
-        DsmError::NotInitialized {
-            context: context.into(),
-            source: source.map(|e| Box::new(e) as Box<dyn Error + Send + Sync>),
-        }
-    }
-
-    /// Creates a new transport error
-    ///
-    /// # Arguments
-    /// * `context` - Descriptive context for the transport error
-    /// * `source` - Optional source error that caused this error
-    pub fn transport<E>(context: impl Into<String>, source: Option<E>) -> Self
-    where
-        E: Error + Send + Sync + 'static,
-    {
-        DsmError::Transport {
-            context: context.into(),
-            source: source.map(|e| Box::new(e) as Box<dyn Error + Send + Sync>),
-        }
-    }
-
-    /// Creates a new blockchain error
-    ///
-    /// # Arguments
-    /// * `context` - Descriptive context for the blockchain error
-    /// * `source` - Optional source error that caused this error
-    pub fn blockchain<E>(context: impl Into<String>, source: Option<E>) -> Self
-    where
-        E: Error + Send + Sync + 'static,
-    {
-        DsmError::Blockchain {
-            context: context.into(),
-            source: source.map(|e| Box::new(e) as Box<dyn Error + Send + Sync>),
-        }
-    }
-
-    /// Creates a new configuration error
-    ///
-    /// # Arguments
-    /// * `context` - Descriptive context for the configuration error
-    /// * `source` - Optional source error that caused this error
-    pub fn config<E>(context: impl Into<String>, source: Option<E>) -> Self
-    where
-        E: Error + Send + Sync + 'static,
-    {
-        DsmError::Configuration {
-            context: context.into(),
-            source: source.map(|e| Box::new(e) as Box<dyn Error + Send + Sync>),
-        }
-    }
-
-    /// Creates a new configuration error with just a message
-    ///
-    /// # Arguments
-    /// * `message` - Error message
-    pub fn config_simple(message: impl Into<String>) -> Self {
-        DsmError::Configuration {
-            context: message.into(),
-            source: None,
-        }
-    }
-
     /// Creates a new generic error
     ///
     /// # Arguments
@@ -980,50 +534,6 @@ impl DsmError {
     /// Creates a new lock error
     pub fn lock_error() -> Self {
         DsmError::LockError
-    }
-
-    /// Creates a new time-related error (used for timeout/clock failures).
-    ///
-    /// Note: returns `DsmError::TimeError`, not the `DsmError::Timeout` variant
-    /// (which is never constructed).
-    ///
-    /// # Arguments
-    /// * `message` - Description of the error
-    pub fn timeout(message: impl Into<String>) -> Self {
-        DsmError::TimeError(message.into())
-    }
-
-    /// Creates a new runtime error
-    ///
-    /// # Arguments
-    /// * `context` - Descriptive context for the runtime error
-    /// * `source` - Optional source error that caused this error
-    pub fn runtime<E>(context: impl Into<String>, source: Option<E>) -> Self
-    where
-        E: Error + Send + Sync + 'static,
-    {
-        DsmError::Runtime {
-            context: context.into(),
-            source: source.map(|e| Box::new(e) as Box<dyn Error + Send + Sync>),
-        }
-    }
-
-    /// Creates a new insufficient balance error
-    ///
-    /// # Arguments
-    /// * `token_id` - Token ID that has insufficient balance
-    /// * `available` - Current available balance
-    /// * `requested` - Attempted transaction amount
-    pub fn insufficient_balance(
-        token_id: impl Into<String>,
-        available: u64,
-        requested: u64,
-    ) -> Self {
-        DsmError::InsufficientBalance {
-            token_id: token_id.into(),
-            available,
-            requested,
-        }
     }
 
     /// Creates a new serialization error
@@ -1066,21 +576,6 @@ impl DsmError {
         DsmError::DeterministicSafety {
             classification,
             message: message.into(),
-        }
-    }
-
-    /// Creates a new token error
-    ///
-    /// # Arguments
-    /// * `context` - Descriptive context for the token error
-    /// * `source` - Optional source error that caused this error
-    pub fn token_error<E>(context: impl Into<String>, source: Option<E>) -> Self
-    where
-        E: Error + Send + Sync + 'static,
-    {
-        DsmError::TokenError {
-            context: context.into(),
-            source: source.map(|e| Box::new(e) as Box<dyn Error + Send + Sync>),
         }
     }
 
@@ -1183,108 +678,6 @@ impl DsmError {
         }
     }
 
-    /// Creates a new storage node error
-    ///
-    /// # Arguments
-    /// * `context` - Descriptive context for the storage node error
-    /// * `error_type` - Specific type of storage node error
-    /// * `source` - Optional source error that caused this error
-    pub fn storage_node<E>(
-        context: impl Into<String>,
-        error_type: StorageNodeErrorType,
-        source: Option<E>,
-    ) -> Self
-    where
-        E: Error + Send + Sync + 'static,
-    {
-        DsmError::StorageNode {
-            context: context.into(),
-            error_type,
-            source: source.map(|e| Box::new(e) as Box<dyn Error + Send + Sync>),
-        }
-    }
-
-    /// Creates a new vault operation error
-    ///
-    /// # Arguments
-    /// * `context` - Descriptive context for the vault operation error
-    /// * `error_type` - Specific type of vault error
-    /// * `source` - Optional source error that caused this error
-    pub fn vault_operation<E>(
-        context: impl Into<String>,
-        error_type: VaultErrorType,
-        source: Option<E>,
-    ) -> Self
-    where
-        E: Error + Send + Sync + 'static,
-    {
-        DsmError::VaultOperation {
-            context: context.into(),
-            error_type,
-            source: source.map(|e| Box::new(e) as Box<dyn Error + Send + Sync>),
-        }
-    }
-
-    /// Creates a new replication error
-    ///
-    /// # Arguments
-    /// * `context` - Descriptive context for the replication error
-    /// * `error_type` - Specific type of replication error
-    /// * `source` - Optional source error that caused this error
-    pub fn replication<E>(
-        context: impl Into<String>,
-        error_type: ReplicationErrorType,
-        source: Option<E>,
-    ) -> Self
-    where
-        E: Error + Send + Sync + 'static,
-    {
-        DsmError::Replication {
-            context: context.into(),
-            error_type,
-            source: source.map(|e| Box::new(e) as Box<dyn Error + Send + Sync>),
-        }
-    }
-
-    /// Creates a new capacity limit error
-    ///
-    /// # Arguments
-    /// * `context` - Descriptive context for the capacity limit error
-    /// * `resource_type` - Type of resource that hit its limit
-    /// * `current_usage` - Current usage level
-    /// * `limit` - Maximum allowed usage
-    pub fn capacity_limit(
-        context: impl Into<String>,
-        resource_type: ResourceType,
-        current_usage: u64,
-        limit: u64,
-    ) -> Self {
-        DsmError::CapacityLimit {
-            context: context.into(),
-            resource_type,
-            current_usage,
-            limit,
-        }
-    }
-
-    /// Creates a new consensus error
-    ///
-    /// # Arguments
-    /// * `context` - Descriptive context for the consensus error
-    /// * `error_type` - Specific type of consensus error
-    /// * `details` - Optional additional diagnostic details
-    pub fn consensus(
-        context: impl Into<String>,
-        error_type: ConsensusErrorType,
-        details: Option<impl Into<String>>,
-    ) -> Self {
-        DsmError::Consensus {
-            context: context.into(),
-            error_type,
-            details: details.map(|d| d.into()),
-        }
-    }
-
     /// Determines if an error represents a recoverable condition
     ///
     /// # Returns
@@ -1301,13 +694,7 @@ impl DsmError {
             // ...existing arms...
             DsmError::Network { .. } => true,
             DsmError::Storage { .. } => true,
-            DsmError::Transport { .. } => true,
-            DsmError::Communication { .. } => true,
-            DsmError::Timeout(_) => true,
-            DsmError::Runtime { .. } => true,
             DsmError::LockError => true,
-            DsmError::NotInitialized { .. } => true,
-            DsmError::Blockchain { .. } => true,
             _ => false,
         }
     }
@@ -1351,7 +738,6 @@ impl Display for DsmError {
             DsmError::InvalidState(msg) => write!(f, "Invalid state: {msg}"),
             DsmError::InvalidArgument(msg) => write!(f, "Invalid argument: {msg}"),
             DsmError::AlreadyExists(msg) => write!(f, "Already exists: {msg}"),
-            DsmError::Timeout(msg) => write!(f, "Timeout error: {msg}"),
             DsmError::Io(err) => write!(f, "I/O error: {err}"),
             DsmError::Other(msg) => write!(f, "Other error: {msg}"),
             DsmError::LockError => write!(f, "Failed to acquire lock"),
@@ -1409,54 +795,12 @@ impl Display for DsmError {
             DsmError::Verification(msg) => write!(f, "Verification error: {msg}"),
             DsmError::State(msg) => write!(f, "State error: {msg}"),
             DsmError::Merkle(msg) => write!(f, "Merkle tree error: {msg}"),
-            DsmError::HashChain(msg) => write!(f, "Hash chain error: {msg}"),
-            DsmError::Transaction(msg) => write!(f, "Transaction error: {msg}"),
-            DsmError::PreCommitment(msg) => write!(f, "Pre-commitment error: {msg}"),
-            DsmError::Genesis(msg) => write!(f, "Genesis error: {msg}"),
-            DsmError::DeviceHierarchy(msg) => write!(f, "Device hierarchy error: {msg}"),
             DsmError::Relationship(msg) => write!(f, "Relationship error: {msg}"),
-            DsmError::ExternalCommitment(msg) => write!(f, "External commitment error: {msg}"),
-            DsmError::Identity(msg) => write!(f, "Identity error: {msg}"),
-            DsmError::Communication { context, source } => {
-                write!(f, "Communication error: {context}")?;
-                if let Some(s) = source {
-                    write!(f, " - caused by: {s}")?;
-                }
-                Ok(())
-            }
-            DsmError::NotInitialized { context, source } => {
-                write!(f, "Not initialized: {context}")?;
-                if let Some(s) = source {
-                    write!(f, " - caused by: {s}")?;
-                }
-                Ok(())
-            }
-            DsmError::Transport { context, source } => {
-                write!(f, "Transport error: {context}")?;
-                if let Some(s) = source {
-                    write!(f, " - caused by: {s}")?;
-                }
-                Ok(())
-            }
-            DsmError::Blockchain { context, source } => {
-                write!(f, "Blockchain error: {context}")?;
-                if let Some(s) = source {
-                    write!(f, " - caused by: {s}")?;
-                }
-                Ok(())
-            }
             DsmError::BitcoinTapSafety { invariant, message } => {
                 write!(f, "Bitcoin tap safety violation [{invariant}]: {message}")
             }
             DsmError::Configuration { context, source } => {
                 write!(f, "Configuration error: {context}")?;
-                if let Some(s) = source {
-                    write!(f, " - caused by: {s}")?;
-                }
-                Ok(())
-            }
-            DsmError::Runtime { context, source } => {
-                write!(f, "Runtime error: {context}")?;
                 if let Some(s) = source {
                     write!(f, " - caused by: {s}")?;
                 }
@@ -1478,13 +822,6 @@ impl Display for DsmError {
                 "Zero-effect transition: an operation that does nothing is no transition \
                  (MR-DSM-0201)"
             ),
-            DsmError::TokenError { context, source } => {
-                write!(f, "Token error: {context}")?;
-                if let Some(s) = source {
-                    write!(f, " - caused by: {s}")?;
-                }
-                Ok(())
-            }
             DsmError::PolicyViolation {
                 token_id,
                 message,
@@ -1599,68 +936,6 @@ impl Display for DsmError {
                 }
                 Ok(())
             }
-            DsmError::StorageNode {
-                context,
-                error_type,
-                source,
-            } => {
-                write!(f, "Storage node error [{}]: {context}", error_type.as_str())?;
-                if let Some(s) = source {
-                    write!(f, " - caused by: {s}")?;
-                }
-                Ok(())
-            }
-            DsmError::VaultOperation {
-                context,
-                error_type,
-                source,
-            } => {
-                write!(
-                    f,
-                    "Vault operation error [{}]: {context}",
-                    error_type.as_str()
-                )?;
-                if let Some(s) = source {
-                    write!(f, " - caused by: {s}")?;
-                }
-                Ok(())
-            }
-            DsmError::Replication {
-                context,
-                error_type,
-                source,
-            } => {
-                write!(f, "Replication error [{}]: {context}", error_type.as_str())?;
-                if let Some(s) = source {
-                    write!(f, " - caused by: {s}")?;
-                }
-                Ok(())
-            }
-            DsmError::CapacityLimit {
-                context,
-                resource_type,
-                current_usage,
-                limit,
-            } => {
-                write!(
-                    f,
-                    "Capacity limit exceeded [{}]: {context} - current: {}, limit: {}",
-                    resource_type.as_str(),
-                    current_usage,
-                    limit
-                )
-            }
-            DsmError::Consensus {
-                context,
-                error_type,
-                details,
-            } => {
-                write!(f, "Consensus error [{}]: {context}", error_type.as_str())?;
-                if let Some(d) = details {
-                    write!(f, " - details: {d}")?;
-                }
-                Ok(())
-            }
         }
     }
 }
@@ -1668,11 +943,9 @@ impl Display for DsmError {
 impl Error for DsmError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            DsmError::Timeout(_) => None,
             DsmError::Io(_) => None,
             DsmError::Other(_) => None,
             DsmError::InvalidToken { .. } => None,
-            DsmError::Runtime { source: None, .. } => None,
             DsmError::Bluetooth(_) => None,
             DsmError::InvalidOperation(_) => None,
             DsmError::ZeroEffectTransition => None,
@@ -1696,33 +969,12 @@ impl Error for DsmError {
             DsmError::InvalidParameter(_) => None,
             DsmError::Verification(_) => None,
             DsmError::Merkle(_) => None,
-            DsmError::HashChain(_) => None,
-            DsmError::Transaction(_) => None,
-            DsmError::PreCommitment(_) => None,
-            DsmError::Genesis(_) => None,
-            DsmError::DeviceHierarchy(_) => None,
             DsmError::Relationship(_) => None,
-            DsmError::ExternalCommitment(_) => None,
-            DsmError::Identity(_) => None,
-            DsmError::Communication { source, .. } => {
-                source.as_ref().map(|s| s.as_ref() as &dyn Error)
-            }
-            DsmError::NotInitialized { source, .. } => {
-                source.as_ref().map(|s| s.as_ref() as &dyn Error)
-            }
-            DsmError::Transport { source, .. } => source.as_ref().map(|s| s.as_ref() as &dyn Error),
-            DsmError::Blockchain { source, .. } => {
-                source.as_ref().map(|s| s.as_ref() as &dyn Error)
-            }
             DsmError::BitcoinTapSafety { .. } => None,
             DsmError::Configuration { source, .. } => {
                 source.as_ref().map(|s| s.as_ref() as &dyn Error)
             }
-            DsmError::Runtime { source, .. } => source.as_ref().map(|s| s.as_ref() as &dyn Error),
             DsmError::InsufficientBalance { .. } => None,
-            DsmError::TokenError { source, .. } => {
-                source.as_ref().map(|s| s.as_ref() as &dyn Error)
-            }
             DsmError::PolicyViolation { source, .. } => {
                 source.as_ref().map(|s| s.as_ref() as &dyn Error)
             }
@@ -1760,17 +1012,6 @@ impl Error for DsmError {
                 source.as_ref().map(|s| s.as_ref() as &dyn Error)
             }
             DsmError::HtlcError { source, .. } => source.as_ref().map(|s| s.as_ref() as &dyn Error),
-            DsmError::StorageNode { source, .. } => {
-                source.as_ref().map(|s| s.as_ref() as &dyn Error)
-            }
-            DsmError::VaultOperation { source, .. } => {
-                source.as_ref().map(|s| s.as_ref() as &dyn Error)
-            }
-            DsmError::Replication { source, .. } => {
-                source.as_ref().map(|s| s.as_ref() as &dyn Error)
-            }
-            DsmError::CapacityLimit { .. } => None,
-            DsmError::Consensus { .. } => None,
         }
     }
 }
@@ -1925,48 +1166,6 @@ mod tests {
         assert_eq!(HtlcErrorType::AmountMismatch.as_str(), "AmountMismatch");
     }
 
-    #[test]
-    fn storage_node_error_type_as_str() {
-        assert_eq!(
-            StorageNodeErrorType::CapacityExceeded.as_str(),
-            "CapacityExceeded"
-        );
-        assert_eq!(
-            StorageNodeErrorType::MaintenanceMode.as_str(),
-            "MaintenanceMode"
-        );
-    }
-
-    #[test]
-    fn vault_error_type_as_str() {
-        assert_eq!(VaultErrorType::VaultNotFound.as_str(), "VaultNotFound");
-        assert_eq!(VaultErrorType::EncryptionError.as_str(), "EncryptionError");
-    }
-
-    #[test]
-    fn replication_error_type_as_str() {
-        assert_eq!(
-            ReplicationErrorType::PartnerUnavailable.as_str(),
-            "PartnerUnavailable"
-        );
-        assert_eq!(ReplicationErrorType::QueueFull.as_str(), "QueueFull");
-    }
-
-    #[test]
-    fn resource_type_as_str() {
-        assert_eq!(ResourceType::StorageSpace.as_str(), "StorageSpace");
-        assert_eq!(ResourceType::Memory.as_str(), "Memory");
-    }
-
-    #[test]
-    fn consensus_error_type_as_str() {
-        assert_eq!(ConsensusErrorType::Timeout.as_str(), "Timeout");
-        assert_eq!(
-            ConsensusErrorType::ProtocolViolation.as_str(),
-            "ProtocolViolation"
-        );
-    }
-
     // --- DsmError constructors ---
 
     #[test]
@@ -1974,13 +1173,6 @@ mod tests {
         let err = DsmError::crypto("bad key", None::<String>);
         let msg = format!("{err}");
         assert!(msg.contains("bad key"));
-    }
-
-    #[test]
-    fn crypto_op_constructor() {
-        let err = DsmError::crypto_op("sphincs_sign", "signature failed", Some("oops"));
-        let msg = format!("{err}");
-        assert!(msg.contains("signature failed"));
     }
 
     #[test]
@@ -1998,14 +1190,6 @@ mod tests {
     }
 
     #[test]
-    fn token_not_found_constructor() {
-        let err = DsmError::token_not_found("ERA".to_string());
-        let msg = format!("{err}");
-        assert!(msg.contains("Token"));
-        assert!(msg.contains("ERA"));
-    }
-
-    #[test]
     fn internal_constructor_with_source() {
         let err = DsmError::internal("bug", Some("root cause"));
         let msg = format!("{err}");
@@ -2017,15 +1201,6 @@ mod tests {
     fn invalid_parameter_constructor() {
         let err = DsmError::invalid_parameter("negative amount");
         assert!(matches!(err, DsmError::InvalidParameter(ref m) if m == "negative amount"));
-    }
-
-    #[test]
-    fn insufficient_balance_constructor() {
-        let err = DsmError::insufficient_balance("ERA", 50, 100);
-        let msg = format!("{err}");
-        assert!(msg.contains("ERA"));
-        assert!(msg.contains("50"));
-        assert!(msg.contains("100"));
     }
 
     #[test]
@@ -2042,40 +1217,6 @@ mod tests {
         let err = DsmError::lock_error();
         assert!(matches!(err, DsmError::LockError));
         assert_eq!(format!("{err}"), "Failed to acquire lock");
-    }
-
-    #[test]
-    fn timeout_constructor() {
-        let err = DsmError::timeout("5s exceeded");
-        assert!(matches!(err, DsmError::TimeError(ref m) if m == "5s exceeded"));
-    }
-
-    #[test]
-    fn config_simple_constructor() {
-        let err = DsmError::config_simple("missing key");
-        let msg = format!("{err}");
-        assert!(msg.contains("Configuration error"));
-        assert!(msg.contains("missing key"));
-    }
-
-    #[test]
-    fn capacity_limit_constructor() {
-        let err = DsmError::capacity_limit("objects full", ResourceType::ObjectCount, 1000, 1000);
-        let msg = format!("{err}");
-        assert!(msg.contains("ObjectCount"));
-        assert!(msg.contains("1000"));
-    }
-
-    #[test]
-    fn consensus_constructor() {
-        let err = DsmError::consensus(
-            "round failed",
-            ConsensusErrorType::Conflict,
-            Some("two proposals"),
-        );
-        let msg = format!("{err}");
-        assert!(msg.contains("Conflict"));
-        assert!(msg.contains("two proposals"));
     }
 
     // --- is_recoverable ---

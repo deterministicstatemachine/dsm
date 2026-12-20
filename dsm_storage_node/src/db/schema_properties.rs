@@ -144,62 +144,15 @@ async fn as_version_4(pool: &db::DBPool) {
     .await;
 }
 
-/// A database at 4 is brought up to the schema version in place: the backup
-/// slot tables are added and every cell it held is held exactly as it was,
-/// arrival record and all. One at 4 whose layout drifted is refused, and left
-/// at 4 with nothing added.
-/// MUTATION CONTROL: refusing version 4 in `init_db` as before (no
-/// `upgrade_in_place`) turns the first half red; committing before the layout
-/// check turns the second half red.
+/// A database at 4 is refused, not brought up: nothing is added to it and its
+/// version row stays at 4.
 #[tokio::test]
-async fn a_database_at_4_is_brought_up_in_place_keeping_every_cell() {
+async fn a_database_at_4_is_refused_and_left_as_it_was() {
     let (pool, admin, schema) = isolated_schema(0x55).await;
     db::init_db(&pool).await.expect("created");
-    let key = [0x3C; 32];
-    let record = db::put_cell(
-        &pool,
-        b"DSM/test/kept",
-        &key,
-        b"a board account's cell",
-        &|ns, k, l, v| {
-            dsm::owned_cell::admit_cell_append(ns, k, l, v).map_err(|why| why.to_string())
-        },
-    )
-    .await
-    .expect("a cell");
     as_version_4(&pool).await;
-    db::init_db(&pool).await.expect("brought up in place");
-    let client = pool.get().await.expect("connection");
-    let version: i32 = client
-        .query_one("SELECT version FROM schema_version WHERE only_row = 1", &[])
-        .await
-        .expect("the version row")
-        .get(0);
-    assert_eq!(version, SCHEMA_VERSION);
-    let held = client
-        .query_one(
-            "SELECT value, arrival_index, running_hash FROM cells WHERE cell_key = $1",
-            &[&key.as_slice()],
-        )
-        .await
-        .expect("the cell is still held");
-    assert_eq!(
-        held.get::<_, Vec<u8>>(0),
-        b"a board account's cell".to_vec()
-    );
-    assert_eq!(
-        (held.get::<_, i64>(1), held.get::<_, Vec<u8>>(2)),
-        (i64::try_from(record.0).expect("index"), record.1.to_vec()),
-        "its arrival record as it was"
-    );
-    drop(client);
-
-    as_version_4(&pool).await;
-    exec(&pool, "ALTER TABLE cells ADD COLUMN acked BOOLEAN").await;
-    let err = db::init_db(&pool)
-        .await
-        .expect_err("a drifted version 4 is refused");
-    assert!(err.to_string().contains("columns are not those"), "{err}");
+    let err = db::init_db(&pool).await.expect_err("version 4 is refused");
+    assert!(err.to_string().contains("schema version 4"), "{err}");
     let client = pool.get().await.expect("connection");
     let version: i32 = client
         .query_one("SELECT version FROM schema_version WHERE only_row = 1", &[])

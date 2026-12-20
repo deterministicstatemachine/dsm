@@ -65,12 +65,12 @@ dsm_client/deterministic_state_machine/dsm/src/crypto/sphincs.rs	51	sign	sign	eb
 dsm_client/deterministic_state_machine/dsm/src/crypto/sphincs.rs	57	verify	verify	eb8d98a71c250712058f88e66fe24ccfda57027b
 dsm_client/deterministic_state_machine/dsm/src/crypto/sphincs.rs	74	sphincs_sign	sign(.spx256f)	eb8d98a71c250712058f88e66fe24ccfda57027b
 dsm_client/deterministic_state_machine/dsm/src/crypto/sphincs.rs	80	sphincs_verify	verify(.spx256f)	eb8d98a71c250712058f88e66fe24ccfda57027b
-dsm_client/deterministic_state_machine/dsm/src/crypto/signatures.rs	79	generate_from_entropy	entropy normalization; unproved	cebdcfeec9f6fea5dee658e64f27dc4037f00490
-dsm_client/deterministic_state_machine/dsm/src/crypto/signatures.rs	84	generate_from_entropy_with_params	H(DSM/sphincs-seed,entropy) then generateKeypair; unproved	cebdcfeec9f6fea5dee658e64f27dc4037f00490
-dsm_client/deterministic_state_machine/dsm/src/crypto/signatures.rs	114	sign	raw-byte forwarding; unproved	cebdcfeec9f6fea5dee658e64f27dc4037f00490
-dsm_client/deterministic_state_machine/dsm/src/crypto/signatures.rs	134	verify	raw-byte forwarding; unproved	cebdcfeec9f6fea5dee658e64f27dc4037f00490
-dsm_client/deterministic_state_machine/dsm/src/crypto/signatures.rs	185	sign_message_with_params	raw-byte forwarding; unproved	cebdcfeec9f6fea5dee658e64f27dc4037f00490
-dsm_client/deterministic_state_machine/dsm/src/crypto/signatures.rs	209	verify_message_with_params	raw-byte forwarding; unproved	cebdcfeec9f6fea5dee658e64f27dc4037f00490
+dsm_client/deterministic_state_machine/dsm/src/crypto/signatures.rs	79	generate_from_entropy	entropy normalization; unproved	61dfb2b63d615ec20865ed25d2faea1a813b5278
+dsm_client/deterministic_state_machine/dsm/src/crypto/signatures.rs	84	generate_from_entropy_with_params	H(DSM/sphincs-seed,entropy) then generateKeypair; unproved	61dfb2b63d615ec20865ed25d2faea1a813b5278
+dsm_client/deterministic_state_machine/dsm/src/crypto/signatures.rs	114	sign	raw-byte forwarding; unproved	61dfb2b63d615ec20865ed25d2faea1a813b5278
+dsm_client/deterministic_state_machine/dsm/src/crypto/signatures.rs	134	verify	raw-byte forwarding; unproved	61dfb2b63d615ec20865ed25d2faea1a813b5278
+dsm_client/deterministic_state_machine/dsm/src/crypto/signatures.rs	185	sign_message_with_params	raw-byte forwarding; unproved	61dfb2b63d615ec20865ed25d2faea1a813b5278
+dsm_client/deterministic_state_machine/dsm/src/crypto/signatures.rs	209	verify_message_with_params	raw-byte forwarding; unproved	61dfb2b63d615ec20865ed25d2faea1a813b5278
 dsm_client/deterministic_state_machine/dsm/src/crypto/ephemeral_key.rs	42	derive_ephemeral_seed	ekSeedInput (tested encoding)	c41b7bea862fd715b7c8266c09db29ee9dfd7589
 dsm_client/deterministic_state_machine/dsm/src/crypto/ephemeral_key.rs	121	derive_ek_cert_hash	ekCertInput / cert_preimage_binding	c41b7bea862fd715b7c8266c09db29ee9dfd7589
 dsm_client/deterministic_state_machine/dsm/src/crypto/ephemeral_key.rs	130	sign_ek_cert	sign(.spx256f) on hash of ekCertInput	c41b7bea862fd715b7c8266c09db29ee9dfd7589
@@ -95,9 +95,9 @@ dsm_client/deterministic_state_machine/dsm_sdk/src/handlers/core_bridge_adapters
 dsm_client/deterministic_state_machine/dsm/src/connect.rs	114	statement	WrapperInjective.lean: connect_signing_injective / signing_domain_separation	9d10f603184127243bfd203ff9c4e45908f954da
 dsm_client/deterministic_state_machine/dsm/src/connect.rs	120	verify	sphincs_verify on statement; unproved	9d10f603184127243bfd203ff9c4e45908f954da
 dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/connect/signed.rs	16	sign_own	AK sphincs_sign on dsm::connect::statement; unproved	7a29b33e781803d3373406aff3af4bb27d4ec669
-dsm_client/deterministic_state_machine/dsm/src/sofi/escrow.rs	101	statement	WrapperInjective.lean: escrow_statement_injective / signing_domain_separation	05f341f104e208d6bc30e6645135e246b6c4095f
-dsm_client/deterministic_state_machine/dsm/src/sofi/escrow.rs	128	sign_statement	sphincs_sign on statement digest; unproved	05f341f104e208d6bc30e6645135e246b6c4095f
-dsm_client/deterministic_state_machine/dsm/src/sofi/escrow.rs	181	verdict_authority	signer set + verify per signature; tested, unproved	05f341f104e208d6bc30e6645135e246b6c4095f
+dsm_client/deterministic_state_machine/dsm/src/sofi/escrow.rs	101	statement	WrapperInjective.lean: escrow_statement_injective / signing_domain_separation	0735522f14f644dee1dd4941d291394e84f39cf2
+dsm_client/deterministic_state_machine/dsm/src/sofi/escrow.rs	128	sign_statement	sphincs_sign on statement digest; unproved	0735522f14f644dee1dd4941d291394e84f39cf2
+dsm_client/deterministic_state_machine/dsm/src/sofi/escrow.rs	181	verdict_authority	signer set + verify per signature; tested, unproved	0735522f14f644dee1dd4941d291394e84f39cf2
 dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/sofi_flow.rs	1	module boundary	unproved	92defdd274f59256e8e97bcf5e7be14f3407c041
 crates/dsm-anchor-secure-monitor/src/anchor_glue.rs	1	module boundary	unproved	a317375b02f43f197648e56836695330b5bcd35c
 dsm_client/deterministic_state_machine/dsm_sdk/src/bluetooth/anchor_accept.rs	1	module boundary	unproved	a9448185250e167fc745c9ef0e7ed09f64b82c7d

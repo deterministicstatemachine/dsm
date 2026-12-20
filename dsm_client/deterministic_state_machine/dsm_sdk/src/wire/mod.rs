@@ -135,32 +135,18 @@ fn map_error_code(error: &DsmError) -> ErrorCode {
         | DsmError::InvalidPublicKey
         | DsmError::InvalidSecretKey
         | DsmError::InvalidKeyLength
-        | DsmError::InvalidCiphertext
-        | DsmError::HashChain(_)
-        | DsmError::Genesis(_)
-        | DsmError::DeviceHierarchy(_)
-        | DsmError::ExternalCommitment(_)
-        | DsmError::Identity(_)
-        | DsmError::TokenError { .. } => ErrorCode::Crypto,
+        | DsmError::InvalidCiphertext => ErrorCode::Crypto,
 
         DsmError::Security { .. } => ErrorCode::Crypto,
 
         DsmError::Storage { .. } => ErrorCode::Storage,
 
-        DsmError::Network { .. }
-        | DsmError::Transport { .. }
-        | DsmError::Communication { .. }
-        | DsmError::Blockchain { .. }
-        | DsmError::Runtime { .. } => ErrorCode::Network,
-
-        DsmError::Timeout(_) => ErrorCode::Timeout,
+        DsmError::Network { .. } => ErrorCode::Network,
 
         DsmError::DeterministicSafety { .. } => ErrorCode::Preconditions,
 
         DsmError::Validation { .. }
         | DsmError::State(_)
-        | DsmError::Transaction(_)
-        | DsmError::PreCommitment(_)
         | DsmError::StateMachine(_)
         | DsmError::Configuration { .. }
         | DsmError::TimeError(_)
@@ -176,20 +162,12 @@ fn map_error_code(error: &DsmError) -> ErrorCode {
         | DsmError::Generic { .. }
         | DsmError::Relationship(_)
         | DsmError::NotImplemented(_)
-        | DsmError::NotInitialized { .. }
         | DsmError::ClockDrift { .. }
-        | DsmError::BitcoinTapSafety { .. }
-        | DsmError::VaultOperation { .. } => ErrorCode::Preconditions,
+        | DsmError::BitcoinTapSafety { .. } => ErrorCode::Preconditions,
 
         DsmError::BitcoinDeposit { .. }
         | DsmError::BitcoinWithdrawal { .. }
         | DsmError::HtlcError { .. } => ErrorCode::Crypto,
-
-        DsmError::StorageNode { .. }
-        | DsmError::Replication { .. }
-        | DsmError::CapacityLimit { .. } => ErrorCode::Storage,
-
-        DsmError::Consensus { .. } => ErrorCode::Network,
     }
 }
 
@@ -213,14 +191,9 @@ fn error_context_bytes(error: &DsmError) -> Vec<u8> {
         )
         .into_bytes(),
         DsmError::Storage { context, .. } => context.as_bytes().to_vec(),
-        DsmError::Communication { context, .. }
-        | DsmError::Transport { context, .. }
-        | DsmError::Blockchain { context, .. }
-        | DsmError::Configuration { context, .. }
-        | DsmError::Runtime { context, .. }
+        DsmError::Configuration { context, .. }
         | DsmError::Validation { context, .. }
         | DsmError::Integrity { context, .. }
-        | DsmError::TokenError { context, .. }
         | DsmError::Unauthorized { context, .. }
         | DsmError::PolicyViolation {
             message: context, ..
@@ -289,8 +262,6 @@ impl From<&DsmError> for pb::Error {
             // Storage / network / transport / comms
             DsmError::Storage { .. } => 20,
             DsmError::Network { .. } => 21,
-            DsmError::Transport { .. } => 22,
-            DsmError::Communication { .. } => 23,
 
             // Bluetooth / platform boundary
             DsmError::Bluetooth(_) => 30,

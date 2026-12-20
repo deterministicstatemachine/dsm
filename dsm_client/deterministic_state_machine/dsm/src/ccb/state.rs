@@ -107,17 +107,6 @@ impl StorageSetMembers {
         &self.entries
     }
 
-    /// The incarnation this set commits for `member_id`, if it is a member.
-    ///
-    /// A reader resolves an endpoint by member id and then requires THIS
-    /// value back from whatever answers there.
-    pub fn register_incarnation_of(&self, member_id: &[u8]) -> Option<[u8; 32]> {
-        self.entries
-            .iter()
-            .find(|e| e.member_id == member_id)
-            .map(|e| e.register_incarnation_id)
-    }
-
     /// `envelope ‖ u32_be(count) ‖ for each entry in ascending member-id
     /// order: u32_be(len) ‖ member_id ‖ register_incarnation_id`.
     pub fn encode(&self) -> Result<Vec<u8>, CcbError> {

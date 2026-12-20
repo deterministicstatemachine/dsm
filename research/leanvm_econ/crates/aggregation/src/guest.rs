@@ -18,470 +18,12 @@ const NODE_SOURCE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../
 pub(super) fn guest_source(version: GuestVersion) -> &'static str {
     static FIRST: OnceLock<String> = OnceLock::new();
     static SECOND: OnceLock<String> = OnceLock::new();
-    static THIRD: OnceLock<String> = OnceLock::new();
     let first = FIRST.get_or_init(first_source);
-    #[cfg(feature = "econ-unify")]
-    {
-        static UNIFIED: OnceLock<String> = OnceLock::new();
-        let _ = (&SECOND, &THIRD);
-        return match version {
-            GuestVersion::V1 => first,
-            GuestVersion::V2 | GuestVersion::V3 => UNIFIED.get_or_init(|| unified_source(&second_source(first))),
-        };
-    }
-    // Each economic program its own, each verifying a child of the other in the recursion (`cross.rs`).
-    #[cfg(not(feature = "econ-unify"))]
     match version {
         GuestVersion::V1 => first,
-        GuestVersion::V2 => SECOND.get_or_init(|| super::cross::node_patches(cross_second(&second_source(first)))),
-        GuestVersion::V3 => THIRD.get_or_init(|| {
-            super::cross::third_patches(super::cross::node_patches(third_source(&second_source(first))))
-        }),
+        GuestVersion::V2 => SECOND.get_or_init(|| second_source(first)),
     }
 }
-
-/// Measurement only (feature `econ-unify`): one economic program with both slots, the second program's economic slot
-/// and the third's SoFi slot, dispatched by `u_sofi` (the mark a node states says which slot made it). One bytecode, one
-/// Fiat-Shamir IV: a step whose parent is a conditional carry (mark 18) verifies it as a recursion child of this
-/// bytecode, as it verifies a carry (mark 3), and the conditional carry may verify its trader's parent carry (mark 3 or
-/// 18) as a child the same way (`ca_pchild`). Both are the same fs_seed and the same deferred bytecode claim as every
-/// other child. Not shipped: `GuestVersion::V2` and `V3` both name this program while the feature is on.
-#[cfg(feature = "econ-unify")]
-fn unified_source(second: &str) -> String {
-    let mut consts = String::new();
-    let mut defs = String::new();
-    for (c, d) in sofi_parts() {
-        consts += &format!("{c}\n");
-        defs += &format!("{d}\n");
-    }
-    // The conditional carry's trader parent as a recursion child (prototype).
-    assert_eq!(defs.matches(CA_AU_AT).count(), 1, "the carry's authority hash");
-    let defs = defs.replacen(CA_AU_AT, &format!("{CA_AU_AT}{CA_PARENT_CHILD}"), 1);
-    assert_eq!(second.matches(EC_COND_DEF).count(), 1, "the second program's conditional parent");
-    let second = second.replacen(EC_COND_DEF, "", 1);
-    assert_eq!(second.matches(EC_COND_ARM).count(), 1, "the step's conditional parent arm");
-    let second = second.replacen(EC_COND_ARM, EC_COND_CHILD, 1);
-    let econ = ECON_SLOT.replacen(EC_COND_ARM, EC_COND_CHILD, 1);
-    assert_eq!(second.matches(econ.as_str()).count(), 1, "the economic slot");
-    let indent = |text: &str| -> String {
-        text.lines().map(|l| if l.is_empty() { "\n".to_string() } else { format!("    {l}\n") }).collect()
-    };
-    let head = "    # ---- the economic slot ----\n    own_econ = own_vault * GEN ** EC_OFF\n";
-    let econ_body = econ.strip_prefix(head).expect("the economic slot's head");
-    let sofi = sofi_slot();
-    let sofi_head = "    # ---- the SoFi slot ----\n    own_econ = own_vault * GEN ** EC_OFF\n";
-    let sofi_body = sofi.strip_prefix(sofi_head).expect("the SoFi slot's head");
-    let slot = format!(
-        "    # ---- the unified economic slot (econ-unify) ----\n    own_econ = own_vault * GEN ** EC_OFF\n    u_sofi = hint_witness(\"u_sofi\")\n    assert u_sofi * u_sofi == u_sofi\n    if u_sofi == 1:\n{}    else:\n{}",
-        indent(sofi_body),
-        indent(econ_body)
-    );
-    let mut source = second.replacen(econ.as_str(), &slot, 1);
-    for (at, with) in [
-        (SOFI_CONSTS_AT.to_string(), format!("{SOFI_CONSTS_AT}{consts}\n")),
-        ("\ndef main():".to_string(), format!("\n{defs}\n\ndef main():")),
-    ] {
-        assert_eq!(source.matches(&at).count(), 1, "the unified program's patch point: {at:?}");
-        source = source.replacen(&at, &with, 1);
-    }
-    source
-}
-
-/// The second program with its conditional parent a verified child of the third.
-#[cfg(not(feature = "econ-unify"))]
-fn cross_second(second: &str) -> String {
-    assert_eq!(second.matches(EC_COND_DEF).count(), 1, "the second program's conditional parent");
-    let second = second.replacen(EC_COND_DEF, "", 1);
-    assert_eq!(second.matches(super::cross::EC_COND_ARM).count(), 1, "the step's conditional parent arm");
-    second.replacen(super::cross::EC_COND_ARM, super::cross::EC_COND_CHILD, 1)
-}
-
-/// Where the carry's trader parent child goes: after the authority fact is hashed.
-#[cfg(feature = "econ-unify")]
-const CA_AU_AT: &str = "    au0, au1 = ss_hash(kb, fa, GEN ** (16 * 28))\n";
-
-/// The carry's trader parent as a recursion child (prototype): a carry (mark 3) or a conditional carry (mark 18) of
-/// this register and network, at the claim's parent position p, whose root is the void root (cell 8), whose history
-/// is the one the setups were read under (cell 20), whose authority fact is the one opened here (cell 24), owing
-/// nothing.
-#[cfg(feature = "econ-unify")]
-const CA_PARENT_CHILD: &str = "    pq_on = hint_witness(\"ca_pchild\")
-    assert pq_on * pq_on == pq_on
-    if pq_on == 1:
-        xq = hint_witness(\"ca_parent\")
-        assert log(xq) < log(ncg)
-        pq = cv * xq ** VS_ALL * GEN ** EC_OFF
-        assert (pq[GEN ** 0] + 3) * (pq[GEN ** 0] + 18) == 0
-        assert pq[GEN ** 1] == cp[GEN ** 28]
-        assert pq[GEN ** 2] == fs[GEN ** 3]
-        assert pq[GEN ** 3] == fs[GEN ** 4]
-        for i in unroll(0, 4):
-            assert pq[GEN ** (4 + i)] == cp[GEN ** (4 + i)]
-        assert pq[GEN ** 10] == cp[GEN ** 12]
-        assert pq[GEN ** 11] == cp[GEN ** 13]
-        assert pq[GEN ** 34] == fs[GEN ** 14]
-        assert pq[GEN ** 35] == fs[GEN ** 15]
-        assert pq[GEN ** 24] == au0
-        assert pq[GEN ** 25] == au1
-        assert pq[GEN ** 32] == 0
-        assert pq[GEN ** 33] == 0
-";
-
-/// The step's conditional parent arm as the second program has it (named by digest, not verified).
-#[cfg(feature = "econ-unify")]
-const EC_COND_ARM: &str = "                if ec_cond == 1:
-                    ec_p, ec_c0, ec_c1 = ec_conditional_parent()
-                    ec_pp[0] = ec_p
-                    ec_pp[1] = ec_c0
-                    ec_pp[2] = ec_c1
-";
-
-/// The unified program's: the conditional parent is a child of this bytecode (mark 18), verified as a carry child is.
-#[cfg(feature = "econ-unify")]
-const EC_COND_CHILD: &str = "                if ec_cond == 1:
-                    ec_xq = hint_witness(\"ec_cextends\")
-                    assert n_children_g != 1
-                    assert log(ec_xq) < log(n_children_g)
-                    ec_cq = child_vaults * ec_xq ** VS_ALL * GEN ** EC_OFF
-                    assert ec_cq[GEN ** 0] == 18
-                    ec_pp[0] = ec_cq
-                    ec_qi = ec_xq * ec_xq
-                    ec_pp[1] = child_pi[ec_qi]
-                    ec_pp[2] = child_pi[ec_qi * GEN]
-";
-
-/// Research build: the third program's source (SoFi conditional positions, design (b)): the second's, its node and
-/// statement as they are (a statement of the second's layout, the economic slot after the vault slots), with the
-/// SoFi pieces' constants and functions added, no vault step (its slots are zeros), and the economic slot replaced by
-/// the SoFi slot ([`SOFI_SLOT`]). The second program's source is not touched, so the second program stays the program
-/// its proofs were made with; this one is compiled as the second is (`without_unreachable`), so of the second's
-/// economic functions only those the SoFi pieces call are in it.
-#[cfg_attr(feature = "econ-unify", allow(dead_code))]
-fn third_source(second: &str) -> String {
-    let mut consts = String::new();
-    let mut defs = String::new();
-    for (c, d) in sofi_parts() {
-        consts += &format!("{c}\n");
-        defs += &format!("{d}\n");
-    }
-    assert_eq!(second.matches(EC_COND_DEF).count(), 1, "the second program's conditional parent");
-    let second = &second.replacen(EC_COND_DEF, "", 1);
-    let at = second.find(VAULT_STEPS).expect("the vault steps");
-    let end = second.find(STATEMENT).expect("the node's statement");
-    assert!(at < end && second.matches(VAULT_STEPS).count() == 1 && second.matches(STATEMENT).count() == 1);
-    let mut source = format!("{}{NO_VAULT_STEP}{}{}", &second[..at], sofi_slot(), &second[end..]);
-    // The second program's name for a conditional parent (S2) is in its economic slot, which is not in this one.
-    assert!(!source.contains("V3_SEED_"), "the third program names no seed of its own");
-    for (at, with) in [
-        (SOFI_CONSTS_AT.to_string(), format!("{SOFI_CONSTS_AT}{consts}\n")),
-        ("\ndef main():".to_string(), format!("\n{defs}\n\ndef main():")),
-    ] {
-        assert_eq!(source.matches(&at).count(), 1, "the third program's patch point: {at:?}");
-        source = source.replacen(&at, &with, 1);
-    }
-    source
-}
-
-/// The SoFi slot with the conditional carry (mark 18, `sp_ca`), its facts node (mark 19, `sp_cp`) and the legs'
-/// creations chain (a leg's values, mark 32, `sp_cx`; its statement, mark 33, `sp_ct`; `guests/sofi_carry.py`), the
-/// ladder (mark 41: its head `sp_lh`, an ingest node `sp_li`, the discharge `sp_ld`; `guests/sofi_ladder.py`) beside
-/// the segment pieces: none reads bytes or states a range; every other node of the slot is [`SOFI_SLOT`]'s, unchanged.
-fn sofi_slot() -> String {
-    let head = "    # ---- the SoFi slot ----\n    own_econ = own_vault * GEN ** EC_OFF\n    sx_tab_fill0(tabs)\n    sx_tab_fill123(tabs)\n";
-    let rest = SOFI_SLOT.strip_prefix(head).expect("the SoFi slot's head");
-    let mut out = format!(
-        "{head}    sp_ca = hint_witness(\"sp_ca\")\n    assert sp_ca * sp_ca == sp_ca\n    sp_cp = hint_witness(\"sp_cp\")\n    assert sp_cp * sp_cp == sp_cp\n    assert sp_ca * sp_cp == 0\n    sp_cx = hint_witness(\"sp_cx\")\n    assert sp_cx * sp_cx == sp_cx\n    assert sp_cx * (sp_ca + sp_cp) == 0\n    sp_ct = hint_witness(\"sp_ct\")\n    assert sp_ct * sp_ct == sp_ct\n    assert sp_ct * (sp_ca + sp_cp + sp_cx) == 0\n    sp_lh = hint_witness(\"sp_lh\")\n    assert sp_lh * sp_lh == sp_lh\n    assert sp_lh * (sp_ca + sp_cp + sp_cx + sp_ct) == 0\n    sp_li = hint_witness(\"sp_li\")\n    assert sp_li * sp_li == sp_li\n    assert sp_li * (sp_ca + sp_cp + sp_cx + sp_ct + sp_lh) == 0\n    sp_ld = hint_witness(\"sp_ld\")\n    assert sp_ld * sp_ld == sp_ld\n    assert sp_ld * (sp_ca + sp_cp + sp_cx + sp_ct + sp_lh + sp_li) == 0\n    if sp_ca == 1:\n        ca_carry(child_vaults, n_children_g, own_econ)\n    elif sp_cp == 1:\n        ca_pair(child_vaults, n_children_g, own_econ)\n    elif sp_cx == 1:\n        ca_xnode(child_vaults, n_children_g, own_econ)\n    elif sp_ct == 1:\n        ca_tnode(child_vaults, n_children_g, own_econ)\n    elif sp_lh == 1:\n        ld_head(child_vaults, n_children_g, own_econ)\n    elif sp_li == 1:\n        ld_ingest(child_vaults, n_children_g, own_econ)\n    elif sp_ld == 1:\n        ld_disch(child_vaults, n_children_g, own_econ)\n    else:\n"
-    );
-    for line in rest.lines() {
-        if line.is_empty() {
-            out.push('\n');
-        } else {
-            out += &format!("    {line}\n");
-        }
-    }
-    out
-}
-
-/// The SoFi pieces' constants and functions, in the order they build on each other.
-fn sofi_parts() -> Vec<(String, String)> {
-    vec![
-        vault_step::sofi_claim_program::parts(),
-        vault_step::sofi_fold_program::parts(),
-        vault_step::sofi_exercise_program::parts(),
-        vault_step::sofi_setups_program::parts(),
-        vault_step::sofi_object_program::parts(),
-        vault_step::sofi_carry_program::parts(),
-        vault_step::sofi_terms_program::parts(),
-        vault_step::sofi_verdict_program::parts(),
-        vault_step::sofi_tpol_program::parts(),
-        vault_step::sofi_bal_program::parts(),
-        vault_step::sofi_val_program::parts(),
-        vault_step::sofi_ws_program::parts(),
-        vault_step::sofi_rv_program::parts(),
-        vault_step::sofi_ladder_program::parts(),
-    ]
-}
-
-/// The SoFi pieces' placeholders.
-pub(super) fn sofi_placeholders() -> std::collections::BTreeMap<String, String> {
-    let mut map = vault_step::sofi_claim_program::placeholders();
-    map.extend(vault_step::sofi_fold_program::placeholders());
-    map.extend(vault_step::sofi_exercise_program::placeholders());
-    map.extend(vault_step::sofi_setups_program::placeholders());
-    map.extend(vault_step::sofi_object_program::placeholders());
-    map.extend(vault_step::sofi_carry_program::placeholders());
-    map.extend(vault_step::sofi_terms_program::placeholders());
-    map.extend(vault_step::sofi_verdict_program::placeholders());
-    map.extend(vault_step::sofi_tpol_program::placeholders());
-    map.extend(vault_step::sofi_bal_program::placeholders());
-    map.extend(vault_step::sofi_val_program::placeholders());
-    map.extend(vault_step::sofi_ws_program::placeholders());
-    map.extend(vault_step::sofi_rv_program::placeholders());
-    map.extend(vault_step::sofi_ladder_program::placeholders());
-    map
-}
-
-#[cfg_attr(feature = "econ-unify", allow(dead_code))]
-const VAULT_STEPS: &str = "    # ---- research build: the vault steps ----\n";
-#[cfg_attr(feature = "econ-unify", allow(dead_code))]
-const STATEMENT: &str = "    own_0, own_1 = statement_digest(";
-const SOFI_CONSTS_AT: &str = "DA_REGION = DA_SUM + DA_CELLS + 1            # cells of one blob's tree and running sum\n";
-
-/// The third program proves no vault step: every vault slot of its statements is zeros.
-#[cfg_attr(feature = "econ-unify", allow(dead_code))]
-const NO_VAULT_STEP: &str = "    # ---- no vault step in this program (third_source): every vault slot zeros ----
-    vs_on = StackBuf(VS_SLOTS)
-    hint_witness(vs_on, \"vs_on\")
-    for at in unroll(0, VS_SLOTS):
-        assert vs_on[at] == 0
-        own = own_vault * GEN ** (VS_CELLS * at)
-        for i in unroll(0, VS_CELLS):
-            own[GEN ** i] = 0
-";
-
-/// The third program's economic slot, the SoFi slot. A node reads one range of a SoFi piece's read in segments, as
-/// the second program's authority and release segments do (the prover naming the piece, `sp_fold` and `sp_ex`): the
-/// `0x007A` claim (mark 16, `guests/sofi_claim.py`), the trader fold over `CCB(T°)` (mark 17, `guests/sofi_fold.py`)
-/// or the exercise at the first leg's attempt cell (mark 20, `guests/sofi_exercise.py`). Cells
-/// 2, 3 the digest of the state the range starts from, 4, 5 the digest of the state it ends at (the fact at the end),
-/// 6 whether it starts at the start state, 7 whether it ends the read. A segment node reads one segment: the first,
-/// with no child; one that extends the child that is the run before it (not ended, whose end digest is this
-/// segment's start); or one standing alone, from the state it starts at. A join node reads nothing and states the
-/// range of two children, the first not ended, ending at the digest the second, not at the start, starts from. Every
-/// child is of the node's own mark.
-const SOFI_SLOT: &str = r#"    # ---- the SoFi slot ----
-    own_econ = own_vault * GEN ** EC_OFF
-    sx_tab_fill0(tabs)
-    sx_tab_fill123(tabs)
-    sp_fold = hint_witness("sp_fold")
-    assert sp_fold * sp_fold == sp_fold
-    sp_ex = hint_witness("sp_ex")
-    assert sp_ex * sp_ex == sp_ex
-    assert sp_fold * sp_ex == 0
-    sp_su = hint_witness("sp_su")
-    assert sp_su * sp_su == sp_su
-    assert sp_su * (sp_fold + sp_ex) == 0
-    sp_ob = hint_witness("sp_ob")
-    assert sp_ob * sp_ob == sp_ob
-    assert sp_ob * (sp_fold + sp_ex) == 0
-    assert sp_ob * sp_su == 0
-    sp_te = hint_witness("sp_te")
-    assert sp_te * sp_te == sp_te
-    assert sp_te * (sp_fold + sp_ex) == 0
-    assert sp_te * sp_su == 0
-    assert sp_te * sp_ob == 0
-    sp_tp = hint_witness("sp_tp")
-    assert sp_tp * sp_tp == sp_tp
-    assert sp_tp * (sp_fold + sp_ex) == 0
-    assert sp_tp * sp_su == 0
-    assert sp_tp * (sp_ob + sp_te) == 0
-    sp_bl = hint_witness("sp_bl")
-    assert sp_bl * sp_bl == sp_bl
-    assert sp_bl * (sp_fold + sp_ex) == 0
-    assert sp_bl * sp_su == 0
-    assert sp_bl * (sp_ob + sp_te + sp_tp) == 0
-    sp_va = hint_witness("sp_va")
-    assert sp_va * sp_va == sp_va
-    assert sp_va * (sp_fold + sp_ex) == 0
-    assert sp_va * sp_su == 0
-    assert sp_va * (sp_ob + sp_te) == 0
-    assert sp_va * (sp_tp + sp_bl) == 0
-    sp_ws = hint_witness("sp_ws")
-    assert sp_ws * sp_ws == sp_ws
-    assert sp_ws * (sp_fold + sp_ex) == 0
-    assert sp_ws * sp_su == 0
-    assert sp_ws * (sp_ob + sp_te) == 0
-    assert sp_ws * (sp_tp + sp_bl) == 0
-    assert sp_ws * sp_va == 0
-    sp_rv = hint_witness("sp_rv")
-    assert sp_rv * sp_rv == sp_rv
-    assert sp_rv * (sp_fold + sp_ex) == 0
-    assert sp_rv * sp_su == 0
-    assert sp_rv * (sp_ob + sp_te) == 0
-    assert sp_rv * (sp_tp + sp_bl) == 0
-    assert sp_rv * (sp_va + sp_ws) == 0
-    sp_vd = hint_witness("sp_vd")
-    assert sp_vd * sp_vd == sp_vd
-    assert sp_vd * (sp_fold + sp_ex) == 0
-    assert sp_vd * sp_su == 0
-    assert sp_vd * (sp_ob + sp_te) == 0
-    assert sp_vd * (sp_tp + sp_bl) == 0
-    assert sp_vd * (sp_va + sp_ws) == 0
-    assert sp_vd * sp_rv == 0
-    # 16 + sp_fold + 4 sp_ex + 5 sp_su + 9 sp_ob + 10 sp_te + 11 sp_tp + 13 sp_bl + 14 sp_va + 15 sp_ws + 56 sp_rv +
-    # 59 sp_vd: 16, 17, 20, 21, 25, 26, 27, 29, 30, 31, 40 or 43 (the field's sums of 010000 with 000001, 000100,
-    # 000101, 001001, 001010, 001011, 001101, 001110, 001111, 111000 or 111011).
-    sp_m = 16 + sp_fold + 4 * sp_ex + 5 * sp_su + 9 * sp_ob + 10 * sp_te + 11 * sp_tp + 13 * sp_bl + 14 * sp_va + 15 * sp_ws + 56 * sp_rv + 59 * sp_vd
-    sp_j = hint_witness("sp_join")
-    own_econ[GEN ** 0] = sp_m
-    own_econ[GEN ** 1] = 0
-    if sp_j == 1:
-        sp_a = hint_witness("sp_left")
-        sp_b = hint_witness("sp_right")
-        assert n_children_g != 1
-        assert log(sp_a) < log(n_children_g)
-        assert log(sp_b) < log(n_children_g)
-        sp_ca = child_vaults * sp_a ** VS_ALL * GEN ** EC_OFF
-        sp_cb = child_vaults * sp_b ** VS_ALL * GEN ** EC_OFF
-        assert sp_ca[GEN ** 0] == sp_m
-        assert sp_cb[GEN ** 0] == sp_m
-        assert sp_ca[GEN ** 7] == 0
-        assert sp_cb[GEN ** 6] == 0
-        assert sp_ca[GEN ** 4] == sp_cb[GEN ** 2]
-        assert sp_ca[GEN ** 5] == sp_cb[GEN ** 3]
-        own_econ[GEN ** 2] = sp_ca[GEN ** 2]
-        own_econ[GEN ** 3] = sp_ca[GEN ** 3]
-        own_econ[GEN ** 6] = sp_ca[GEN ** 6]
-        own_econ[GEN ** 4] = sp_cb[GEN ** 4]
-        own_econ[GEN ** 5] = sp_cb[GEN ** 5]
-        own_econ[GEN ** 7] = sp_cb[GEN ** 7]
-    else:
-        sp_o = StackBuf(6)
-        if sp_vd == 1:
-            vd_f, vd_l, vd_i0, vd_i1, vd_o0, vd_o1 = vd_segment()
-            sp_o[0] = vd_f
-            sp_o[1] = vd_l
-            sp_o[2] = vd_i0
-            sp_o[3] = vd_i1
-            sp_o[4] = vd_o0
-            sp_o[5] = vd_o1
-        elif sp_rv == 1:
-            rv_f, rv_l, rv_i0, rv_i1, rv_o0, rv_o1 = rv_segment()
-            sp_o[0] = rv_f
-            sp_o[1] = rv_l
-            sp_o[2] = rv_i0
-            sp_o[3] = rv_i1
-            sp_o[4] = rv_o0
-            sp_o[5] = rv_o1
-        elif sp_ws == 1:
-            ws_f, ws_l, ws_i0, ws_i1, ws_o0, ws_o1 = ws_segment()
-            sp_o[0] = ws_f
-            sp_o[1] = ws_l
-            sp_o[2] = ws_i0
-            sp_o[3] = ws_i1
-            sp_o[4] = ws_o0
-            sp_o[5] = ws_o1
-        elif sp_va == 1:
-            va_f, va_l, va_i0, va_i1, va_o0, va_o1 = va_segment()
-            sp_o[0] = va_f
-            sp_o[1] = va_l
-            sp_o[2] = va_i0
-            sp_o[3] = va_i1
-            sp_o[4] = va_o0
-            sp_o[5] = va_o1
-        elif sp_bl == 1:
-            bl_f, bl_l, bl_i0, bl_i1, bl_o0, bl_o1 = bl_segment()
-            sp_o[0] = bl_f
-            sp_o[1] = bl_l
-            sp_o[2] = bl_i0
-            sp_o[3] = bl_i1
-            sp_o[4] = bl_o0
-            sp_o[5] = bl_o1
-        elif sp_tp == 1:
-            tp_f, tp_l, tp_i0, tp_i1, tp_o0, tp_o1 = tp_segment()
-            sp_o[0] = tp_f
-            sp_o[1] = tp_l
-            sp_o[2] = tp_i0
-            sp_o[3] = tp_i1
-            sp_o[4] = tp_o0
-            sp_o[5] = tp_o1
-        elif sp_te == 1:
-            te_f, te_l, te_i0, te_i1, te_o0, te_o1 = te_segment()
-            sp_o[0] = te_f
-            sp_o[1] = te_l
-            sp_o[2] = te_i0
-            sp_o[3] = te_i1
-            sp_o[4] = te_o0
-            sp_o[5] = te_o1
-        elif sp_ob == 1:
-            so_f, so_l, so_i0, so_i1, so_o0, so_o1 = so_segment()
-            sp_o[0] = so_f
-            sp_o[1] = so_l
-            sp_o[2] = so_i0
-            sp_o[3] = so_i1
-            sp_o[4] = so_o0
-            sp_o[5] = so_o1
-        elif sp_su == 1:
-            su_f, su_l, su_i0, su_i1, su_o0, su_o1 = su_segment()
-            sp_o[0] = su_f
-            sp_o[1] = su_l
-            sp_o[2] = su_i0
-            sp_o[3] = su_i1
-            sp_o[4] = su_o0
-            sp_o[5] = su_o1
-        elif sp_ex == 1:
-            ex_f, ex_l, ex_i0, ex_i1, ex_o0, ex_o1 = ex_segment()
-            sp_o[0] = ex_f
-            sp_o[1] = ex_l
-            sp_o[2] = ex_i0
-            sp_o[3] = ex_i1
-            sp_o[4] = ex_o0
-            sp_o[5] = ex_o1
-        else:
-            if sp_fold == 1:
-                sf_f, sf_l, sf_i0, sf_i1, sf_o0, sf_o1 = sf_segment()
-                sp_o[0] = sf_f
-                sp_o[1] = sf_l
-                sp_o[2] = sf_i0
-                sp_o[3] = sf_i1
-                sp_o[4] = sf_o0
-                sp_o[5] = sf_o1
-            else:
-                sc_f, sc_l, sc_i0, sc_i1, sc_o0, sc_o1 = sc_segment()
-                sp_o[0] = sc_f
-                sp_o[1] = sc_l
-                sp_o[2] = sc_i0
-                sp_o[3] = sc_i1
-                sp_o[4] = sc_o0
-                sp_o[5] = sc_o1
-        if sp_o[0] == 1:
-            own_econ[GEN ** 2] = sp_o[2]
-            own_econ[GEN ** 3] = sp_o[3]
-            own_econ[GEN ** 6] = 1
-        else:
-            sp_alone = hint_witness("sp_alone")
-            if sp_alone == 1:
-                own_econ[GEN ** 2] = sp_o[2]
-                own_econ[GEN ** 3] = sp_o[3]
-                own_econ[GEN ** 6] = 0
-            else:
-                sp_x = hint_witness("sp_extends")
-                assert n_children_g != 1
-                assert log(sp_x) < log(n_children_g)
-                sp_c = child_vaults * sp_x ** VS_ALL * GEN ** EC_OFF
-                assert sp_c[GEN ** 0] == sp_m
-                assert sp_c[GEN ** 7] == 0
-                assert sp_c[GEN ** 4] == sp_o[2]
-                assert sp_c[GEN ** 5] == sp_o[3]
-                own_econ[GEN ** 2] = sp_c[GEN ** 2]
-                own_econ[GEN ** 3] = sp_c[GEN ** 3]
-                own_econ[GEN ** 6] = sp_c[GEN ** 6]
-        own_econ[GEN ** 4] = sp_o[4]
-        own_econ[GEN ** 5] = sp_o[5]
-        own_econ[GEN ** 7] = sp_o[1]
-    for i in unroll(8, EC_CELLS):
-        own_econ[GEN ** i] = 0
-"#;
 
 /// The second program's source: the first's, with a slot for one economic chain after the vault chains in every
 /// statement. The first program's source is not touched, so the first program stays the program its proofs were
@@ -511,7 +53,7 @@ fn second_source(first: &str) -> String {
         (
             "\ndef main():".to_string(),
             format!(
-                "{econ_defs}\n{merge_defs}\n{create_defs}\n{sofi_defs}\n{EC_COND_DEF}\n\ndef main():\n    tabs = StackBuf(TAB_CELLS)\n    assert addr(tabs) == TAB"
+                "{econ_defs}\n{merge_defs}\n{create_defs}\n{sofi_defs}\n\ndef main():\n    tabs = StackBuf(TAB_CELLS)\n    assert addr(tabs) == TAB"
             ),
         ),
         (
@@ -667,25 +209,6 @@ const BOUND_PAD: &str = "    dbg_pad = StackBuf(5)
 /// receiving endpoint's reading of the head's cell. The carry is the step's fields, cell 20 zero, the digest this node
 /// rebuilt for the step child as its proof, the claim's entry digest as its claim, and as owed the step's owed with
 /// the claim's signature.
-/// Research build (S2, `conditional.rs`): a step's conditional parent, a conditional carry of the third program (mark
-/// 18), which this program does not verify. Its cells are hinted (no vault chains, then the economic cells) with the
-/// deferred cells of its proof, and its statement digest is rebuilt under the third program's seed with an economic
-/// node's header (the empty claim lists, no DA). Returns where its economic cells are and the digest, which the step
-/// names as its parent. Only the second program has it: [`third_source`] takes it out with the economic slot.
-const EC_COND_DEF: &str = r#"
-def ec_conditional_parent():
-    cv = HeapBuf(VS_ALL)
-    cd = HeapBuf(DEFER_STMT_CELLS)
-    for i in unroll(0, EC_OFF):
-        cv[GEN ** i] = 0
-    hint_witness(cv[EC_OFF:VS_ALL], "ec_cparent")
-    hint_witness(cd[0:DEFER_STMT_CELLS], "ec_cdefer")
-    p = cv * GEN ** EC_OFF
-    assert p[GEN ** 0] == 18
-    c0, c1 = statement_digest(V3_SEED_0_PLACEHOLDER, V3_SEED_1_PLACEHOLDER, V3_XD_0_PLACEHOLDER, V3_XD_1_PLACEHOLDER, V3_XD_0_PLACEHOLDER, V3_XD_1_PLACEHOLDER, V3_DA_0_PLACEHOLDER, V3_DA_1_PLACEHOLDER, cd, cv)
-    return p, c0, c1
-"#;
-
 const ECON_SLOT: &str = r#"    # ---- the economic slot ----
     own_econ = own_vault * GEN ** EC_OFF
     ec_on = hint_witness("ec_on")
@@ -775,30 +298,11 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
                 own_econ[GEN ** 34] = HX_EMPTY[2 * HX_DEPTH]
                 own_econ[GEN ** 35] = HX_EMPTY[2 * HX_DEPTH + 1]
             else:
-                # The parent: a carry among the children (mark 3), its digest the child's statement; or (research
-                # build, S2, `conditional.rs`) a conditional carry of the third program (mark 18), which this program
-                # does not verify: it rebuilds the parent's statement digest under the third program's seed, over the
-                # parent's cells hinted (no vault chains, an economic node's header), and names it. Acceptance verifies
-                # the named proof beside the step. The parent's cells are compared the same way in both.
-                ec_cond = hint_witness("ec_cond")
-                assert ec_cond * ec_cond == ec_cond
-                ec_pp = StackBuf(3)
-                if ec_cond == 1:
-                    ec_p, ec_c0, ec_c1 = ec_conditional_parent()
-                    ec_pp[0] = ec_p
-                    ec_pp[1] = ec_c0
-                    ec_pp[2] = ec_c1
-                else:
-                    ec_xc = hint_witness("ec_extends")
-                    assert n_children_g != 1
-                    assert log(ec_xc) < log(n_children_g)
-                    ec_ch = child_vaults * ec_xc ** VS_ALL * GEN ** EC_OFF
-                    assert ec_ch[GEN ** 0] == 3
-                    ec_pp[0] = ec_ch
-                    ec_pi = ec_xc * ec_xc
-                    ec_pp[1] = child_pi[ec_pi]
-                    ec_pp[2] = child_pi[ec_pi * GEN]
-                ec_prev = ec_pp[0]
+                ec_xc = hint_witness("ec_extends")
+                assert n_children_g != 1
+                assert log(ec_xc) < log(n_children_g)
+                ec_prev = child_vaults * ec_xc ** VS_ALL * GEN ** EC_OFF
+                assert ec_prev[GEN ** 0] == 3
                 assert ec_prev[GEN ** 1] == ec_out[GEN ** 8]
                 for i in unroll(2, 8):
                     assert ec_prev[GEN ** i] == own_econ[GEN ** i]
@@ -812,8 +316,9 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
                 own_econ[GEN ** 15] = ec_prev[GEN ** 29]
                 own_econ[GEN ** 20] = ec_prev[GEN ** 24]
                 own_econ[GEN ** 21] = ec_prev[GEN ** 25]
-                own_econ[GEN ** 26] = ec_pp[1]
-                own_econ[GEN ** 27] = ec_pp[2]
+                ec_pi = ec_xc * ec_xc
+                own_econ[GEN ** 26] = child_pi[ec_pi]
+                own_econ[GEN ** 27] = child_pi[ec_pi * GEN]
                 own_econ[GEN ** 34] = ec_prev[GEN ** 34]
                 own_econ[GEN ** 35] = ec_prev[GEN ** 35]
         else:
@@ -991,7 +496,6 @@ pub fn unified_guest() -> &'static Program {
 
 static FIRST: OnceLock<Program> = OnceLock::new();
 static SECOND: OnceLock<Program> = OnceLock::new();
-static THIRD: OnceLock<Program> = OnceLock::new();
 
 /// The program of `version`, compiled as [`unified_guest`] is: each is its own fixed point, and a proof of one
 /// verifies no proof of the other.
@@ -999,13 +503,7 @@ pub fn guest_of(version: GuestVersion) -> &'static Program {
     let guest = match version {
         GuestVersion::V1 => &FIRST,
         GuestVersion::V2 => &SECOND,
-        GuestVersion::V3 => &THIRD,
     };
-    #[cfg(feature = "econ-unify")]
-    if version == GuestVersion::V3 {
-        let _ = &THIRD;
-        return guest_of(GuestVersion::V2);
-    }
     guest.get_or_init(|| compile_program(version))
 }
 
@@ -1051,7 +549,7 @@ pub(super) fn compile_guest(version: GuestVersion, kbc: usize) -> CompiledProgra
     // The first program is compiled as it always was.
     let guest = match version {
         GuestVersion::V1 => compile(&ast),
-        GuestVersion::V2 | GuestVersion::V3 => compile(&ast.without_unreachable()),
+        GuestVersion::V2 => compile(&ast.without_unreachable()),
     };
     // `DBG_DISASM=path`: dump the guest's disassembly, to read alongside a
     // `DBG_PROF_DUMP` per-pc profile. Function boundaries lead the dump, so the

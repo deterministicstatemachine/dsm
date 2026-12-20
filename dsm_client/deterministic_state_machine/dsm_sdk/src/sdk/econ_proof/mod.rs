@@ -20,11 +20,8 @@
 //!   carry published under its generation's locator, authenticated by Core's reads of two reserve cells, extended
 //!   forward only, published for the next claimant once its release reads final ([`job`], [`transport`]).
 //! - A faucet claim at any position is carried from its parent carry (none at the register's first position) and RC_g.
-//! - A SoFi position this device resolved Realized is carried by the third program from the objects its resolution
-//!   held ([`resolved`], [`sofi_enc`]), kept as `conditional` and published under locator(G, D, q); a payment after
-//!   it is proven over that carry as its parent.
-//! - A position the narrowed carry does not cover (a SoFi position resolved Void or with an attempt above 0, another
-//!   SoFi step, an offline boundary) is an `uncovered` row; every later carry of the register fails on it, naming it.
+//! - A position the narrowed carry does not cover (a resolved SoFi position, whose proof is the escrow relation still
+//!   to be built, or an offline boundary) is an `uncovered` row; every later carry of the register fails on it, naming it.
 //! - Every carry this device keeps (debit, burn, token creation, credit, faucet claim) is published under its own
 //!   locator, and published
 //!   again until a member takes it ([`job`]): a payee accepts a debit through it, a payer checks its payee's release
@@ -32,20 +29,15 @@
 //!   them ([`recover`]).
 
 pub mod bind;
-pub mod conditional;
 pub mod engine;
 pub mod history;
 pub mod job;
 pub mod memory;
 pub mod meter;
 pub mod recover;
-pub mod resolved;
-pub mod sofi_enc;
 pub mod store;
 pub mod transport;
 
-#[cfg(test)]
-mod conditional_tests;
 #[cfg(test)]
 mod tests;
 
@@ -112,62 +104,6 @@ pub(crate) fn admitted(core: &crate::sdk::core_sdk::CoreSDK, position: u64) {
     make_job(core, files, network, set, position, job::own_admitted(position));
 }
 
-/// Core admitted `q`, a SoFi position of this device it resolved (`admit_resolved_sofi_position`): the job proving
-/// its conditional carry is made now from `made`, what was captured of the position's own objects at the admission
-/// ([`resolved::capture`]), and runs on the device's prover thread after every earlier position's, as a payment's carry
-/// does; its record is published under locator(G, D, q) and owed until a member takes it. A Void resolution or an
-/// attempt above zero is made a row naming why its carry is not proven.
-pub(crate) fn resolved_sofi(core: &crate::sdk::core_sdk::CoreSDK, set: &crate::sdk::storage_set::StorageSet, q: u64, made: resolved::Made) {
-    meter::own_head(q);
-    log::info!("[econ-proof] mark admitted position={q} (resolved SoFi)");
-    let Some(files) = files_or_log(q) else {
-        return;
-    };
-    if let Some(why) = no_job_because(&files, q) {
-        log::info!("[econ-proof] position {q}: {why}");
-        return;
-    }
-    let network = match crate::sdk::economic_admission_flow::committed_network_id() {
-        Ok(network) => network,
-        Err(e) => {
-            log::error!("[econ-proof] the network, after admitting {q} ({e}): no carry is proven for it");
-            return;
-        }
-    };
-    let Some(head) = core.device_head() else {
-        log::error!("[econ-proof] no device head at position {q}: no carry is proven for it");
-        return;
-    };
-    #[cfg(test)]
-    if let Some(why) = job::withheld(&head.devid()) {
-        log::info!("[econ-proof] position {q}: {why}");
-        return;
-    }
-    let runtime = match tokio::runtime::Handle::try_current() {
-        Ok(runtime) => runtime,
-        Err(e) => {
-            log::error!("[econ-proof] position {q} outside the runtime ({e}): no carry is proven for it");
-            return;
-        }
-    };
-    let job = job::Job {
-        position: q,
-        genesis: head.genesis_digest(),
-        device: head.devid(),
-        runtime,
-        store: files,
-        network,
-        set: set.clone(),
-        own: Err(format!("position {q} is a resolved SoFi position: its objects are the capture")),
-        payer: None,
-        resolved: Some(made),
-        epoch: job::epoch(),
-    };
-    if let Err(why) = job::enqueue(job) {
-        log::error!("[econ-proof] position {q} was not queued: {why}");
-    }
-}
-
 /// This device's store, or why there is none (logged).
 fn files_or_log(position: u64) -> Option<store::Files> {
     match store::Files::of_this_device() {
@@ -228,7 +164,6 @@ fn make_job(
         set,
         own,
         payer,
-        resolved: None,
         epoch: job::epoch(),
     };
     if let Err(why) = job::enqueue(job) {

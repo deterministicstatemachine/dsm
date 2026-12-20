@@ -9,9 +9,6 @@
 //! - No hex/json/base64/serde encodings for identifiers or binary values.
 //! - Binary-only helpers; canonicality first.
 
-/// Additional-device admission (existing device admits a new device into the
-/// tree). No SDK flow calls it yet.
-pub mod device_admission;
 pub mod device_tree;
 /// Domain tag constants for BLAKE3 domain-separated hashing
 pub mod domain_tags;

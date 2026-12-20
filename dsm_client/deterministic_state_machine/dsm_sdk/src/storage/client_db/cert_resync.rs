@@ -255,47 +255,6 @@ pub fn relationships_requiring_resync() -> Result<Vec<[u8; 32]>> {
         .collect())
 }
 
-/// Outcome of the tagged-hash-cut preflight. Total, so a caller cannot read it
-/// as a bare bool and proceed on an ambiguous answer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CutPreflight {
-    /// Nothing outstanding: no relationship owes a resync and no unacked spool
-    /// row exists. Safe to upgrade.
-    Clear,
-    /// Relationships are mid-resync. Their in-flight restart statements were
-    /// derived under the pre-cut digest and cannot be reproduced after it.
-    OutstandingResyncs(usize),
-}
-
-impl CutPreflight {
-    /// Only `Clear` permits the upgrade.
-    pub fn may_upgrade(&self) -> bool {
-        matches!(self, CutPreflight::Clear)
-    }
-}
-
-/// Deployment preflight for the canonical tagged-hash cut — executable, not
-/// prose. See `docs/adr/0001-impact-table.md`.
-///
-/// Covers B3: a resync already in flight cannot be completed across the cut,
-/// because the digest moves and the two sides would derive different restart
-/// statements. The B5/B6 message ids need no drain: the node's spool keeps
-/// every entry and deduplicates none (storage spec §8), and the recipient's
-/// replay check is keyed by what it decodes.
-///
-/// **This check is only meaningful while producers are disabled.** Run it as
-/// step 3 of the documented sequence — disable producers and retries, let
-/// deliveries settle, THEN call this, and keep producers disabled through the
-/// upgrade. Called with traffic live it samples a moving target.
-pub fn tagged_hash_cut_preflight() -> Result<CutPreflight> {
-    let outstanding = relationships_requiring_resync()?;
-    if !outstanding.is_empty() {
-        return Ok(CutPreflight::OutstandingResyncs(outstanding.len()));
-    }
-
-    Ok(CutPreflight::Clear)
-}
-
 /// True while any relationship owes a resync (REQUIRED or PENDING). Keeps the
 /// poller alive so the recovery actually runs.
 pub fn has_outstanding_cert_resync() -> Result<bool> {
@@ -968,15 +927,20 @@ mod tests {
     fn pending_obligation_blocks_resync() {
         init();
         // Stash a pending local head to simulate an in-flight spend.
-        crate::storage::client_db::cert_chain::stash_pending_local_head(
-            &REL,
-            &[0x01u8; 32],
-            &[0xAAu8; 8],
-            &[0x55u8; 128],
-            &WRAP,
-            false,
-        )
-        .unwrap();
+        {
+            let binding = crate::storage::client_db::get_connection().unwrap();
+            let conn = binding.lock().expect("lock");
+            crate::storage::client_db::cert_chain::stash_pending_local_head_with_conn(
+                &conn,
+                &REL,
+                &[0x01u8; 32],
+                &[0xAAu8; 8],
+                &[0x55u8; 128],
+                &WRAP,
+                false,
+            )
+            .unwrap();
+        }
 
         mark_cert_resync_required(&REL).unwrap();
         assert!(
@@ -1196,7 +1160,11 @@ mod tests {
             token_id: "ERA".into(),
             status: crate::storage::client_db::PROPOSAL_PROPOSED.into(),
         };
-        crate::storage::client_db::insert_sender_proposal(&proposal).unwrap();
+        {
+            let binding = crate::storage::client_db::get_connection().unwrap();
+            let conn = binding.lock().expect("lock");
+            crate::storage::client_db::insert_sender_proposal_with_conn(&conn, &proposal).unwrap();
+        }
         assert!(
             relationship_had_prior_step(&REL).unwrap(),
             "we sent before — head loss here IS a resync case"

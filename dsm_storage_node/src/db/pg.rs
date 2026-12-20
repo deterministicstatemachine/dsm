@@ -216,15 +216,8 @@ pub async fn register_incarnation(pool: &Pool) -> Result<[u8; 32]> {
 ///
 /// 5: each device's one backup slot (DSM Amendment A40; owner, 2026-11-23:
 /// "There only should be one backup per phone, per device"), in the tables
-/// [`BACKUP_SLOT_DDL`] adds. A database at 4 is the one version brought up in
-/// place, by adding those two tables and nothing else, so the cells it holds,
-/// the board-bound accounts' among them, stay exactly as they are (owner,
-/// 2026-11-23, of the backup table: "in each node's existing database. Yes,
-/// that's what you're doing"). Every other version is refused as before.
+/// [`BACKUP_SLOT_DDL`] adds. A database at 4 is refused and reprovisioned.
 pub const SCHEMA_VERSION: i32 = 5;
-
-/// The one version a node brings up to [`SCHEMA_VERSION`] in place.
-const UPGRADED_IN_PLACE: i32 = 4;
 
 /// The DDL of [`SCHEMA_VERSION`] before its backup slots, run once, on an
 /// empty database, with [`BACKUP_SLOT_DDL`], in one transaction with the
@@ -521,11 +514,9 @@ async fn init_db_serialized(client: &mut deadpool_postgres::Object) -> Result<()
             .map(|r| r.get(0));
         match held {
             Some(v) if v == SCHEMA_VERSION => {}
-            Some(UPGRADED_IN_PLACE) => return upgrade_in_place(client).await,
             Some(v) => bail!(
                 "the storage database is at schema version {v}; this build serves exactly \
-                 {SCHEMA_VERSION} and brings up only {UPGRADED_IN_PLACE} in place — \
-                 reprovision the database"
+                 {SCHEMA_VERSION} and migrates none — reprovision the database"
             ),
             None => bail!(
                 "the storage database's schema_version table holds no version row — \
@@ -534,28 +525,6 @@ async fn init_db_serialized(client: &mut deadpool_postgres::Object) -> Result<()
         }
     }
     verify_schema_layout(client).await
-}
-
-/// Bring a database at [`UPGRADED_IN_PLACE`] up to [`SCHEMA_VERSION`] in one
-/// transaction: add the backup slot tables, stamp the version, and commit only
-/// once the whole layout is exactly [`SCHEMA_VERSION`]'s. Nothing it already
-/// holds is touched; a layout that is not exactly the older version's plus
-/// these tables is refused, and nothing is committed.
-async fn upgrade_in_place(client: &mut deadpool_postgres::Object) -> Result<()> {
-    let tx = client.transaction().await?;
-    tx.batch_execute(BACKUP_SLOT_DDL).await?;
-    tx.execute(
-        "UPDATE schema_version SET version = $1 WHERE only_row = 1",
-        &[&SCHEMA_VERSION],
-    )
-    .await?;
-    verify_schema_layout(&tx).await?;
-    tx.commit().await?;
-    log::info!(
-        "storage database brought up from schema version {UPGRADED_IN_PLACE} to \
-         {SCHEMA_VERSION} in place: the backup slot tables added, nothing else touched"
-    );
-    Ok(())
 }
 
 /// The database's tables, columns and indexes are exactly those of

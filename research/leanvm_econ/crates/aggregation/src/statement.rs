@@ -65,7 +65,7 @@ pub(super) fn statement_header(version: GuestVersion) -> usize {
     8 + claims::VAULT_SLOTS * VAULT_CELLS
         + match version {
             GuestVersion::V1 => 0,
-            GuestVersion::V2 | GuestVersion::V3 => ECON_CELLS,
+            GuestVersion::V2 => ECON_CELLS,
         }
 }
 
@@ -186,20 +186,11 @@ pub(super) fn statement_digest(
         claim_list_digest(claims.lean_sphincs.iter().map(lean_sphincs_claim_cells)),
         hash_to_scalars(&verifier::da::digest(claims.da_commitment)),
     ];
-    // The second and third programs: the other program's seed and the claim on its bytecode, after the deferred cells.
-    let cross: Vec<F128> = match &defer.cross {
-        #[cfg(not(feature = "econ-unify"))]
-        Some(x) => fs_seed(super::cross::other(version)).into_iter().chain(x.cells()).collect(),
-        #[cfg(feature = "econ-unify")]
-        Some(_) => unreachable!("no cross claim under econ-unify"),
-        None => vec![],
-    };
     cell_hash(
         header
             .into_iter()
             .flatten()
             .chain(slot_cells(version, &claims.vaults, economic))
-            .chain(defer.cells())
-            .chain(cross),
+            .chain(defer.cells()),
     )
 }

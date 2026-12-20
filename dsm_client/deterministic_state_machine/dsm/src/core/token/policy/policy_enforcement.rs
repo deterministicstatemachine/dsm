@@ -96,15 +96,6 @@ impl EnforcementContext {
         self.data.insert(key.to_string(), value);
         self
     }
-
-    /// The operation's amount, derived by the SDK from the operation itself:
-    /// `amount_u64`, exactly 8 bytes little-endian.
-    pub fn amount_witness(&self) -> Option<u64> {
-        let bytes = self.data.get("amount_u64")?;
-        <[u8; 8]>::try_from(bytes.as_slice())
-            .ok()
-            .map(u64::from_le_bytes)
-    }
 }
 
 /// The enforcer's view of a parsed policy blob.

@@ -685,7 +685,22 @@ mod tests {
         crate::economic_fixtures::use_test_storage_dir();
         crate::storage::client_db::reset_database_for_tests();
         crate::storage::client_db::init_database().expect("init db");
-        db::ensure_recovery_tables().expect("the recovery tables");
+    }
+
+    fn stage_recovered_chain_tips(tips: &[RecoveredChainTip]) {
+        let binding = crate::storage::client_db::get_connection().expect("conn");
+        let conn = binding.lock().expect("lock");
+        for tip in tips {
+            conn.execute(
+                "INSERT INTO recovered_chain_tips(device_id, height, head_hash) VALUES (?1, ?2, ?3)",
+                rusqlite::params![
+                    tip.device_id.as_slice(),
+                    tip.height as i64,
+                    tip.head_hash.as_slice()
+                ],
+            )
+            .expect("staged");
+        }
     }
 
     fn short(id: &[u8; 32]) -> String {
@@ -733,7 +748,7 @@ mod tests {
             height: 4,
             head_hash: [0x70; 32],
         };
-        db::store_recovered_chain_tips(std::slice::from_ref(&tip)).expect("staged");
+        stage_recovered_chain_tips(std::slice::from_ref(&tip));
         db::store_tombstone_hash(&[0x7B; 32]).expect("staged");
         db::set_recovery_state(RecoveryState::Polling).expect("the phase");
 
@@ -777,7 +792,7 @@ mod tests {
                 head_hash: [0x71; 32],
             },
         ];
-        db::store_recovered_chain_tips(&tips).expect("staged");
+        stage_recovered_chain_tips(&tips);
         db::init_recovery_sync_status(&[held, lost]).expect("the gate");
         db::mark_counterparty_synced(&held).expect("acknowledged");
         db::mark_counterparty_synced(&lost).expect("acknowledged");

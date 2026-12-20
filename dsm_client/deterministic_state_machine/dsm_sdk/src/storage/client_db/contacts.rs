@@ -459,56 +459,6 @@ pub fn get_observed_remote_chain_tip(device_id: &[u8]) -> Result<Option<[u8; 32]
     Ok(get_observed_remote_tip_record(device_id)?.map(|record| record.tip))
 }
 
-/// Clear any observed-only remote chain-tip claim for a contact.
-pub fn clear_observed_remote_chain_tip(device_id: &[u8]) -> Result<()> {
-    if device_id.len() != 32 {
-        return Err(anyhow!("Invalid device_id length"));
-    }
-
-    let binding = get_connection()?;
-    let conn = binding.lock().unwrap_or_else(|poisoned| {
-        log::warn!("DB lock poisoned, recovering");
-        poisoned.into_inner()
-    });
-
-    conn.execute(
-        "UPDATE contacts
-            SET observed_remote_chain_tip = NULL,
-                observed_remote_tip_source = NULL
-          WHERE device_id = ?1",
-        params![device_id],
-    )?;
-    Ok(())
-}
-
-pub fn clear_observed_remote_chain_tip_if_matches(
-    device_id: &[u8],
-    observed_chain_tip: &[u8],
-) -> Result<bool> {
-    if device_id.len() != 32 {
-        return Err(anyhow!("Invalid device_id length"));
-    }
-    if observed_chain_tip.len() != 32 {
-        return Err(anyhow!("Invalid observed_chain_tip length"));
-    }
-
-    let binding = get_connection()?;
-    let conn = binding.lock().unwrap_or_else(|poisoned| {
-        log::warn!("DB lock poisoned, recovering");
-        poisoned.into_inner()
-    });
-
-    let rows = conn.execute(
-        "UPDATE contacts
-            SET observed_remote_chain_tip = NULL,
-                observed_remote_tip_source = NULL
-          WHERE device_id = ?1
-            AND observed_remote_chain_tip = ?2",
-        params![device_id, observed_chain_tip],
-    )?;
-    Ok(rows > 0)
-}
-
 /// Restore a finalized bilateral chain tip only when storage is empty, zero, or already equal.
 ///
 /// This is the only valid non-CAS restore path. It never overwrites a different
@@ -749,35 +699,6 @@ fn read_contact_tip(device_id: &[u8], column: &str) -> Result<Option<[u8; 32]>> 
 /// contact has that device id.
 pub fn get_contact_chain_tip(device_id: &[u8]) -> Result<Option<[u8; 32]>> {
     read_contact_tip(device_id, "chain_tip")
-}
-
-/// Persist the caller's own bilateral chain tip for a relationship with `device_id`.
-/// Keyed by the counterparty's device_id — "my chain tip for my relationship with device X."
-pub fn update_local_bilateral_chain_tip(device_id: &[u8], tip: &[u8]) -> Result<()> {
-    if device_id.len() != 32 {
-        return Err(anyhow!("Invalid device_id length"));
-    }
-    if tip.len() != 32 {
-        return Err(anyhow!("Invalid tip length"));
-    }
-
-    let binding = get_connection()?;
-    let conn = binding.lock().unwrap_or_else(|poisoned| {
-        log::warn!("DB lock poisoned, recovering");
-        poisoned.into_inner()
-    });
-
-    conn.execute(
-        "UPDATE contacts SET local_bilateral_chain_tip = ?1 WHERE device_id = ?2",
-        params![tip, device_id],
-    )?;
-
-    info!(
-        "[client_db] Updated local bilateral chain tip: {:02x}{:02x}{:02x}{:02x}...",
-        tip[0], tip[1], tip[2], tip[3]
-    );
-
-    Ok(())
 }
 
 /// This device's own tip for its relationship with `device_id`

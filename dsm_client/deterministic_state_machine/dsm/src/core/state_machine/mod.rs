@@ -14,7 +14,7 @@ pub use utils::constant_time_eq;
 
 /// Core state machine — Per-Device SMT head (§2.2).
 ///
-/// All transitions route through `advance_relationship`, which uses
+/// All transitions route through `prepare_advance_relationship`, which uses
 /// `DeviceState::advance()`; `device_state` IS the canonical head.
 #[derive(Clone, Debug)]
 pub struct StateMachine {
@@ -161,30 +161,6 @@ impl StateMachine {
     pub fn commit_advance(&mut self, outcome: &crate::types::device_state::AdvanceOutcome) {
         self.device_state = Some(outcome.new_device_state.clone());
     }
-
-    /// Advance a specific relationship chain on the device.
-    ///
-    /// Convenience wrapper that runs `prepare_advance_relationship` followed
-    /// by `commit_advance` with no persistence step in between. Callers that
-    /// need fail-closed persistence should use the prepare/commit primitives
-    /// directly so they can persist between the two phases.
-    pub fn advance_relationship(
-        &mut self,
-        rel_key: [u8; 32],
-        counterparty_devid: [u8; 32],
-        operation: Operation,
-        deltas: &[crate::types::device_state::BalanceDelta],
-    ) -> Result<crate::types::device_state::AdvanceOutcome, DsmError> {
-        let outcome = self.prepare_advance_relationship(
-            rel_key,
-            counterparty_devid,
-            operation,
-            deltas,
-            None, // offline_spend — ordinary (online) transition, no allocation draw
-        )?;
-        self.commit_advance(&outcome);
-        Ok(outcome)
-    }
 }
 
 impl Default for StateMachine {
@@ -238,77 +214,5 @@ mod state_machine_tests {
             "current_state must reflect the canonical head's balance"
         );
         assert_eq!(cs.hash, head.root(), "hash is the canonical SMT root");
-    }
-    /// A device head over a real SPHINCS+ key, at a genesis root derived from
-    /// the key — what `DeviceState::advance` runs on in production.
-    fn test_head() -> crate::types::device_state::RealizedHead {
-        let (pk, _sk) = crate::crypto::sphincs::generate_sphincs_keypair().expect("keypair");
-        let device_id = crate::crypto::blake3::domain_hash_bytes(
-            crate::common::domain_tags::TAG_DEVICE_ID,
-            &pk,
-        );
-        let genesis = crate::crypto::blake3::domain_hash_bytes(
-            crate::common::domain_tags::TAG_DEVICE_ID,
-            &device_id,
-        );
-        crate::types::device_state::DeviceState::genesis_head(genesis, device_id, pk)
-    }
-
-    /// A step that moves no value and is a transition: a vault's creation
-    /// (a zero-effect step is refused, MR-DSM-0201).
-    fn vault_record(vault_id: &[u8]) -> Operation {
-        Operation::DlvCreate {
-            vault_id: vault_id.to_vec(),
-            creator_public_key: vec![],
-            parameters_hash: vec![],
-            fulfillment_condition: vec![],
-            intended_recipient: None,
-            signature: vec![],
-            mode: crate::types::operations::TransactionMode::Bilateral,
-        }
-    }
-
-    #[test]
-    fn test_first_post_genesis_transition_is_allowed() -> Result<(), DsmError> {
-        let head = test_head();
-        let device_id = head.devid();
-        // SMT-advance mechanics test: a non-balance op carries no deltas. The
-        // conservation guard requires balance-bearing deltas to match the op;
-        // balance-bearing advances are covered by the device_state guard tests.
-        let op = vault_record(b"test.post-genesis");
-
-        let mut state_machine = StateMachine::new();
-        state_machine.set_device_head(head);
-
-        let dev_id = device_id;
-        let rel_key = crate::core::bilateral_transaction_manager::compute_smt_key(&dev_id, &dev_id);
-        let outcome = state_machine.advance_relationship(rel_key, dev_id, op, &[])?;
-        assert_ne!(outcome.child_r_a, [0u8; 32]);
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_state_machine_advance_relationship() -> Result<(), DsmError> {
-        let mut machine = StateMachine::new();
-        let head = test_head();
-        let dev_id = head.devid();
-        machine.set_device_head(head);
-
-        // SMT-advance mechanics test: non-balance op, no deltas (see conservation guard).
-        let op = vault_record(b"test.advance");
-
-        let rel_key = crate::core::bilateral_transaction_manager::compute_smt_key(&dev_id, &dev_id);
-        let outcome = machine.advance_relationship(rel_key, dev_id, op, &[])?;
-
-        // Verify the SMT root advanced
-        assert_ne!(outcome.parent_r_a, outcome.child_r_a);
-        // Verify the device state was updated
-        assert_eq!(
-            machine.device_head().map(|d| d.root()),
-            Some(outcome.child_r_a)
-        );
-
-        Ok(())
     }
 }

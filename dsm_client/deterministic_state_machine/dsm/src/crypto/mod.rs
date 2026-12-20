@@ -107,7 +107,7 @@ pub use aead::{aes_decrypt, aes_encrypt};
 pub use sphincs::SphincsKeyPair;
 
 // High-level signing API (preferred)
-pub use signatures::{sign_message, verify_signature, SignatureKeyPair};
+pub use signatures::{sign_message, SignatureKeyPair};
 
 // ===== Convenience wrappers =====
 
@@ -128,56 +128,11 @@ pub fn hash_data(data: &[u8]) -> Vec<u8> {
     blake3::domain_hash(TAG_HASH_DATA, data).as_bytes().to_vec()
 }
 
-/// Hash multiple byte slices into a single 32-byte digest.
-///
-/// Uses the domain tag `"DSM/hash-multiple\0"`. All parts are fed into
-/// the hasher in order, producing a single BLAKE3 digest.
-///
-/// # Returns
-///
-/// A 32-byte BLAKE3 digest as `Vec<u8>`.
-pub fn hash_multiple(parts: &[&[u8]]) -> Vec<u8> {
-    let mut hasher = blake3::dsm_domain_hasher(crate::common::domain_tags::TAG_DSM_HASH_MULTIPLE);
-    for part in parts {
-        hasher.update(part);
-    }
-    hasher.finalize().as_bytes().to_vec()
-}
-
 // ===== Nonce generation =====
-// Notes:
-// - AES-GCM requires a 96-bit (12-byte) nonce. Use `generate_gcm_nonce`.
-// - If you truly need a 32-byte nonce for some protocol, use `generate_nonce_32`.
-
-/// Generate a random 12-byte nonce suitable for AES-GCM.
-pub fn generate_gcm_nonce() -> Vec<u8> {
-    // Use our RNG module to avoid accidental thread_rng usage.
-    crate::crypto::rng::random_bytes(12)
-}
 
 /// Generate a random 32-byte nonce (only for protocols that require 256-bit nonces).
 pub fn generate_nonce_32() -> Vec<u8> {
     crate::crypto::rng::random_bytes(32)
-}
-
-/// Generate a deterministic 12-byte nonce for state-machine operations (domain separated).
-pub fn generate_deterministic_gcm_nonce(context: &[u8], counter: u64) -> Vec<u8> {
-    let mut hasher =
-        blake3::dsm_domain_hasher(crate::common::domain_tags::TAG_DSM_DETERMINISTIC_NONCE_GCM);
-    hasher.update(context);
-    hasher.update(&counter.to_le_bytes());
-    let hash = hasher.finalize();
-    hash.as_bytes()[..12].to_vec()
-}
-
-/// Generate a deterministic 32-byte nonce (only for protocols that require 256-bit nonces).
-pub fn generate_deterministic_nonce_32(context: &[u8], counter: u64) -> Vec<u8> {
-    let mut hasher =
-        blake3::dsm_domain_hasher(crate::common::domain_tags::TAG_DSM_DETERMINISTIC_NONCE_32);
-    hasher.update(context);
-    hasher.update(&counter.to_le_bytes());
-    let hash = hasher.finalize();
-    hash.as_bytes()[..32].to_vec()
 }
 
 #[cfg(test)]

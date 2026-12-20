@@ -41,8 +41,6 @@ mod cells;
 mod child;
 mod claim_pool;
 mod coverage;
-pub mod cross;
-pub mod conditional;
 mod deferred;
 pub mod authority;
 pub mod endpoint;
@@ -58,17 +56,6 @@ pub mod reserve;
 pub mod signers_cache;
 mod statement;
 pub mod successor;
-pub mod sofi;
-#[cfg(test)]
-mod conditional_tests;
-#[cfg(test)]
-mod sofi_carry_tests;
-#[cfg(test)]
-mod sofi_ladder_tests;
-#[cfg(test)]
-mod sofi_trader_tests;
-#[cfg(test)]
-mod sofi_size;
 #[cfg(test)]
 mod tests;
 

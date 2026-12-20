@@ -7772,8 +7772,16 @@ async fn records_tombstone_of(device: &TestDevice, tombstoned: &[u8; 32]) -> boo
         .await;
     assert!(r.success, "{:?}", r.error_message);
     device.enter();
-    crate::storage::client_db::recovery::is_device_tombstoned(tombstoned)
-        .expect("the tombstone record")
+    let binding = crate::storage::client_db::get_connection().expect("conn");
+    let conn = binding.lock().expect("lock");
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM tombstoned_devices WHERE device_id = ?1",
+            rusqlite::params![tombstoned.as_slice()],
+            |row| row.get(0),
+        )
+        .expect("the tombstone record");
+    count > 0
 }
 
 /// SA-117. A tombstone is signed under the recovery authority K_A, and a

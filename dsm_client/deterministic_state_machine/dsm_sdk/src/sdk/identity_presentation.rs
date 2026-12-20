@@ -43,7 +43,7 @@ use dsm::core::identity::authority_resolver::{
 use dsm::core::identity::genesis_v2::derive_atta;
 use dsm::core::identity::genesis_v3::derive_genesis_v3_self_attested;
 use dsm::crypto::sphincs::sphincs_sign;
-use dsm::dlv::vault_state_anchor_v3::{sign_vault_state_anchor_v3, SignedVaultStateAnchorV3};
+use dsm::dlv::vault_state_anchor_v3::SignedVaultStateAnchorV3;
 use dsm::types::error::DsmError;
 
 use crate::generated;
@@ -131,105 +131,6 @@ pub fn derive_own_authority_context(
         devid: genesis.devid,
         ak_public: genesis.ak_public.clone(),
         position: t0.digest(),
-    })
-}
-
-/// Build the owner's `AnchorPresentationV3` for one state commitment.
-///
-/// `expected_g` is the stored genesis id — the identity this device actually
-/// holds. The re-derivation must land exactly there; a mismatch means the
-/// inputs describe some OTHER identity (wrong network id, wrong index, or a
-/// pre-v3 genesis) and publishing would be an equivocation, so it refuses.
-pub fn build_own_anchor_presentation(
-    wallet_seed: &[u8],
-    inputs: OwnerIdentityInputs<'_>,
-    expected_g: &[u8; 32],
-    c_n: &[u8; 32],
-) -> Result<generated::AnchorPresentationV3, DsmError> {
-    let aph = dsm::core::identity::genesis_v2::genesis_authority_policy_hash();
-    let genesis = derive_genesis_v3_self_attested(
-        wallet_seed,
-        inputs.network_id,
-        inputs.wallet_index,
-        inputs.device_slot,
-        inputs.genesis_version,
-        &aph,
-    )?;
-    if genesis.g != *expected_g {
-        return Err(DsmError::verification(
-            "anchor presentation: re-derived G does not match this device's stored genesis id \
-             — the inputs describe a different identity (fail closed)",
-        ));
-    }
-
-    let params = dsm::ccb::GenesisParamsV3::new(
-        genesis.genesis_nonce,
-        inputs.network_id,
-        inputs.genesis_version,
-        sigalg::SPHINCS_PLUS_SPX256F,
-        &genesis.grk_public,
-    )
-    .map_err(|e| DsmError::invalid_parameter(format!("anchor presentation: params: {e}")))?;
-
-    // Beta authority chain: D_0 sentinel-activated under the GRK, T_0
-    // establishing the single-device tree under the delegated key.
-    let d0 = RootProgressionDelegation {
-        genesis_id: genesis.g,
-        role: role::DEVICE_TREE_ROOT_PROGRESSION,
-        role_version: role::BETA_ROLE_VERSION,
-        delegated_alg_id: sigalg::SPHINCS_PLUS_SPX256F,
-        delegated_pk: genesis.ak_public.clone(),
-        delegation_number: 0,
-        parent_delegation_digest: delegation_genesis_sentinel(),
-        activation_transition_digest: transition_genesis_sentinel(),
-    };
-    let d0_signing = d0
-        .signing_digest()
-        .map_err(|e| DsmError::invalid_parameter(format!("anchor presentation: D_0: {e}")))?;
-    let d0_sig = sphincs_sign(&genesis.grk_secret, &d0_signing)?;
-    let d0_digest = d0
-        .digest()
-        .map_err(|e| DsmError::invalid_parameter(format!("anchor presentation: D_0: {e}")))?;
-
-    let tree = DeviceTree::single(genesis.devid);
-    let t0 = DeviceTreeRootTransition {
-        genesis_id: genesis.g,
-        predecessor_transition_digest: transition_genesis_sentinel(),
-        new_root: tree.root(),
-        version_number: 0,
-        delegation_digest: d0_digest,
-    };
-    let t0_sig = sphincs_sign(&genesis.ak_secret, &t0.signing_digest())?;
-
-    let proof = tree.proof(&genesis.devid).ok_or_else(|| {
-        DsmError::verification(
-            "anchor presentation: single-device tree has no proof for its own leaf",
-        )
-    })?;
-    let atta = derive_atta(wallet_seed, &genesis.g, inputs.device_slot);
-
-    let anchor = sign_vault_state_anchor_v3(c_n, &genesis.ak_secret, &genesis.ak_public)?;
-
-    Ok(generated::AnchorPresentationV3 {
-        state_commitment: c_n.to_vec(),
-        candidate_public_key: anchor.candidate_public_key,
-        anchor_signature: anchor.signature,
-        genesis_params_ccb: params.encode().map_err(|e| {
-            DsmError::invalid_parameter(format!("anchor presentation: params: {e}"))
-        })?,
-        delegations: vec![generated::SignedAuthorityObjectV1 {
-            ccb: d0.encode().map_err(|e| {
-                DsmError::invalid_parameter(format!("anchor presentation: D_0: {e}"))
-            })?,
-            signature: d0_sig,
-        }],
-        transitions: vec![generated::SignedAuthorityObjectV1 {
-            ccb: t0.encode(),
-            signature: t0_sig,
-        }],
-        inclusion_proof: proof.to_bytes(),
-        ak_public_key: genesis.ak_public.clone(),
-        atta: atta.to_vec(),
     })
 }
 

@@ -20,12 +20,6 @@ pub use system::*;
 #[cfg(test)]
 #[cfg(test)]
 pub(super) const TAGS: &[TaggedHashDomain<'static>] = &[
-    // additional-device enrolment: the GATE half signed by the
-    // existing authorized device, and the NEW-DEVICE self-attestation.
-    // Both are production signing-payload domains and both were absent
-    // from this registry, so every domain-tag test was blind to them.
-    TAG_DSM_ADD_DEVICE_ADMISSION,
-    TAG_DSM_ADD_DEVICE_SELF_ATTEST,
     TAG_DSM_CONTACT_GENESIS,
     TAG_DSM_DEVICE,
     TAG_DSM_DEVICE_ENTROPY,

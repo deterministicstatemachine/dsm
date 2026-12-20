@@ -1247,12 +1247,10 @@ async fn published_statement(owner: &TestDevice, position: u64) -> [u8; 32] {
 /// genesis only through A's carry of its creation at `p_create`. Each genesis holds that carry's step statement `T`,
 /// taken from the carry Core verified and bound to the creation, never from what this process keeps in memory: the
 /// in-memory list of accepted carries is emptied before each acceptance, and flooded with more than 64 other carries
-/// before B trades on the market vault. Kept with the genesis, T comes back with it in a later operation; W naming
-/// another T for a leg is refused by name.
+/// before B trades on the market vault. Kept with the genesis, T comes back with it in a later operation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_peer_accepts_a_market_vault_and_an_escrow_vault_through_their_owners_carries() {
-    use dsm::economic::payer_carry::{bind_leg_creations, owner_statements, CarryRefusal, ConditionalWitness};
     let p = Pair::boot(500, 200).await;
     let r = referee(&p).await;
     let tkn = create_token(&p.a, "TKN", 10_000).await;
@@ -1283,18 +1281,6 @@ async fn a_peer_accepts_a_market_vault_and_an_escrow_vault_through_their_owners_
         assert_eq!(accepted_genesis(&p.b, &vault).owner_statement(), Some(&t), "the kept genesis's T");
         statements.push((genesis, t));
     }
-
-    // W per leg: the T each genesis holds binds; another T for a leg is refused at that leg.
-    let pinned = dsm::economic::register::resolve_root_register_profile(NETWORK)
-        .expect("the network's register")
-        .storage_set_id;
-    let held = owner_statements(&[&statements[0].0, &statements[1].0]).expect("each leg's T");
-    assert_eq!(held, vec![statements[0].1, statements[1].1]);
-    let w = |creations| ConditionalWitness { pinned_set: pinned, creations };
-    assert_eq!(bind_leg_creations(&w([held[0], held[1]]), &held), Ok(()));
-    let forged = published_statement(&p.a, 1).await;
-    assert_eq!(bind_leg_creations(&w([forged, held[1]]), &held), Err(CarryRefusal::OtherCreation { leg: 0 }));
-    assert_eq!(bind_leg_creations(&w([held[0], forged]), &held), Err(CarryRefusal::OtherCreation { leg: 1 }));
 
     // More than 64 other carries accepted since: B's trade on the market vault (its setup first, then the swap) is
     // realized all the same.

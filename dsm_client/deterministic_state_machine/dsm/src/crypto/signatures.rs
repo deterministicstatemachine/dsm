@@ -12,7 +12,7 @@
 //!     - struct SignatureKeyPair { public_key, secret_key, params }
 //!     - type Signature = `Vec<u8>`
 //!     - free fns: sign_message, sign_message_with_params,
-//!                 verify_message, verify_message_with_params, verify_signature
+//!                 verify_message, verify_message_with_params
 //!
 //! Internally delegates to:
 //!   sphincs::{generate_keypair, generate_keypair_from_seed, sign, verify}
@@ -167,7 +167,7 @@ impl SignatureKeyPair {
         signature: &[u8],
         public_key: &[u8],
     ) -> Result<bool, DsmError> {
-        super::verify_signature(public_key, message, signature)
+        verify_message(public_key, message, signature)
     }
 }
 
@@ -219,21 +219,6 @@ pub fn verify_message_with_params(
         ));
     }
     sphincs::verify(params, public_key, message, signature)
-}
-
-/// Alias retained for convenience in call sites that say `verify_signature(...)`.
-pub fn verify_signature(
-    public_key: &[u8],
-    message: &[u8],
-    signature: &[u8],
-) -> Result<bool, DsmError> {
-    verify_message(public_key, message, signature)
-}
-
-/// Back-compat helper used across modules: verify a raw message/signature with a raw public key.
-/// Order of arguments mirrors historical call sites.
-pub fn verify_raw(message: &[u8], signature: &[u8], public_key: &[u8]) -> Result<bool, DsmError> {
-    verify_signature(public_key, message, signature)
 }
 
 #[cfg(test)]
