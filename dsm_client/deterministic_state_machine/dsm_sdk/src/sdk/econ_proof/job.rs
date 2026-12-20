@@ -473,6 +473,9 @@ fn own_carry_record(job: &Job, record: Vec<u8>) -> store::Owed {
     }
 }
 
+/// The kind a resolved SoFi position's conditional carry (the third program's) is kept as.
+pub const KIND_CONDITIONAL: &str = "conditional";
+
 /// What a job came to: a row for the position, or let go with no verdict (its position not admitted in time, or a new
 /// fleet), so that a later admission of the position makes its job again.
 pub enum Outcome {
@@ -563,6 +566,21 @@ pub fn single_root(position: u64) -> Result<(D32, D32), String> {
     }
 }
 
+/// The root this device's register holds at `position`: a single-root position's, or the root a resolved SoFi
+/// position selected (the root a step after it extends). An unresolved SoFi position selected none.
+pub fn root_at(position: u64) -> Result<D32, String> {
+    match crate::storage::client_db::economic_lineage::get_admitted_at(position)
+        .map_err(|e| format!("the admitted position {position}: {e}"))?
+    {
+        Some(AdmittedEconomicPosition::SingleRoot { economic_root, .. }) => Ok(economic_root),
+        Some(AdmittedEconomicPosition::ResolvedSofi { selected_root, .. }) => Ok(selected_root),
+        Some(AdmittedEconomicPosition::UnresolvedSofi { .. }) => {
+            Err(format!("position {position} is a SoFi position that selected no root: nothing extends it"))
+        }
+        None => Err(format!("this device admitted nothing at {position}")),
+    }
+}
+
 /// The position's objects from what this device admitted there: its frozen claim, the claim it admitted, the roots.
 pub fn own_admitted(position: u64) -> Result<Own, String> {
     let (_, claim) = crate::storage::client_db::economic_lineage::get_frozen_root_claim(position)
@@ -575,7 +593,7 @@ pub fn own_admitted(position: u64) -> Result<Own, String> {
     }
     let root_prev = match position.checked_sub(1) {
         Some(0) | None => econ_vault_step::econ::empty_root(),
-        Some(prev) => single_root(prev)?.0,
+        Some(prev) => root_at(prev)?,
     };
     own_frozen(position, claim, root, root_prev)
 }
@@ -678,14 +696,19 @@ fn parent_carry(job: &Job) -> Result<Option<Node>, String> {
     if prev == 0 {
         return Ok(None);
     }
-    let Some(bytes) = store::at(&job.store, |s| s.carry_at(prev))? else {
+    let Some((kind, bytes)) = store::at(&job.store, |s| s.carry_of(prev))? else {
         let row = match store::at(&job.store, |s| s.last_row(prev))? {
             Some((role, verdict, reason)) => format!("its row: {role} {verdict} {reason}"),
             None => "no row: no job worked on it on this device".into(),
         };
         return Err(format!("no carry at the parent position {prev} ({row}): every later carry rests on it"));
     };
-    engine::decode_node(&bytes).map(Some)
+    // A resolved SoFi position's carry is the third program's: the step after it takes it as its conditional parent,
+    // which the second program verifies inside its recursion.
+    match kind.as_str() {
+        KIND_CONDITIONAL => super::conditional::decode_v3_node(&bytes).map(Some),
+        _ => engine::decode_node(&bytes).map(Some),
+    }
 }
 
 fn history_for(job: &Job) -> Result<Vec<D32>, String> {
@@ -700,8 +723,12 @@ fn history_for(job: &Job) -> Result<Vec<D32>, String> {
 /// Keeps this device's checked carry at the job's position and the history witness for the next.
 fn keep(job: &Job, kind: &str, carry: &Node, witness: &[D32], s: &econ_aggregation::EconomicStatement) -> Result<u64, String> {
     let node = engine::encode_node(carry)?;
-    let next = history::next(witness, &history::entry_of(s))?;
-    store::at(&job.store, |st| st.put_carry(job.position, kind, &node, &history::to_bytes(&next)))?;
+    let entry = history::entry_of(s);
+    let next = history::next(witness, &entry)?;
+    store::at(&job.store, |st| {
+        st.put_entry(job.position, &history::entry_bytes(&entry))?;
+        st.put_carry(job.position, kind, &node, &history::to_bytes(&next))
+    })?;
     Ok(node.len() as u64)
 }
 

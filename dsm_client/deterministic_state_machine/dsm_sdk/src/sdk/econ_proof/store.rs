@@ -112,6 +112,9 @@ impl Store {
              CREATE TABLE IF NOT EXISTS econ_history(
                  position INTEGER PRIMARY KEY,
                  siblings BLOB NOT NULL);
+             CREATE TABLE IF NOT EXISTS econ_entry(
+                 position INTEGER PRIMARY KEY,
+                 entry BLOB NOT NULL);
              CREATE TABLE IF NOT EXISTS econ_job(
                  position INTEGER PRIMARY KEY,
                  verdict TEXT NOT NULL);
@@ -162,6 +165,39 @@ impl Store {
             .query_row("SELECT node FROM econ_carry WHERE position = ?1", params![i64_of(position)?], |r| r.get(0))
             .optional()
             .map_err(sql)
+    }
+
+    /// This device's carry at `position` with the kind it was kept as, if it made one.
+    pub fn carry_of(&self, position: u64) -> Result<Option<(String, Vec<u8>)>, String> {
+        super::meter::own_read(position, "econ_proof::store::carry_of");
+        self.conn
+            .query_row("SELECT kind, node FROM econ_carry WHERE position = ?1", params![i64_of(position)?], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()
+            .map_err(sql)
+    }
+
+    /// Keeps the history entry this device's carry at `position` states (every one is kept: a conditional carry's
+    /// setups are read under the trader's history, each at its own leaf).
+    pub fn put_entry(&mut self, position: u64, entry: &[u8]) -> Result<(), String> {
+        self.conn
+            .execute("INSERT OR REPLACE INTO econ_entry(position, entry) VALUES(?1, ?2)", params![i64_of(position)?, entry])
+            .map(|_| ())
+            .map_err(sql)
+    }
+
+    /// The history entries kept at positions 1 ..= `last`, in order; an error names the first position missing.
+    pub fn entries_through(&self, last: u64) -> Result<Vec<Vec<u8>>, String> {
+        (1..=last)
+            .map(|p| {
+                self.conn
+                    .query_row("SELECT entry FROM econ_entry WHERE position = ?1", params![i64_of(p)?], |r| r.get(0))
+                    .optional()
+                    .map_err(sql)?
+                    .ok_or(format!("no history entry kept at position {p}"))
+            })
+            .collect()
     }
 
     /// The history witness for this device's merge at `position`.

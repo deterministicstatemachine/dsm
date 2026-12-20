@@ -118,6 +118,27 @@ pub async fn candidates(set: &StorageSet, locator: &D32) -> Result<Found<Node>, 
     Ok(found)
 }
 
+/// The conditional carry records under `locator` (DSM's record of a resolved SoFi position's carry), each with W's
+/// preimage; only those whose carry names the register and position the locator is computed from.
+pub async fn conditional_candidates(
+    set: &StorageSet,
+    locator: &D32,
+) -> Result<Found<(Node, super::conditional::Witness, Vec<u8>)>, DsmError> {
+    let (all, read, passed_over) = read_under(set, NS_LOCATOR, locator).await?;
+    let mut found = Found { records: Vec::new(), read, passed_over };
+    for bytes in all {
+        let size = bytes.len();
+        match super::conditional::decode_record(&bytes) {
+            Ok((carry, w)) if carry.0.economic.is_some_and(|s| locator_of(&s) == *locator) => {
+                found.records.push(((carry, w, bytes), size))
+            }
+            Ok(_) => found.passed_over.push("a conditional carry of another register or position".into()),
+            Err(why) => found.passed_over.push(format!("not a conditional carry record: {why}")),
+        }
+    }
+    Ok(found)
+}
+
 /// The debit objects records under `locator`.
 pub async fn objects_candidates(set: &StorageSet, locator: &D32) -> Result<Found<DebitObjects>, DsmError> {
     let (all, read, passed_over) = read_under(set, NS_OBJECTS_LOCATOR, locator).await?;
