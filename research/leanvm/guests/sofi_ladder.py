@@ -64,6 +64,10 @@ LD_TKS = LD_TKS_PLACEHOLDER
 LD_TST = LD_TST_PLACEHOLDER
 LD_TMS = LD_TMS_PLACEHOLDER
 LD_TVS = LD_TVS_PLACEHOLDER
+# Mark 44: F_refusal's key; the refusals-owed tag (F_cell's fold) and its zero byte, zero-padded to whole cells.
+LD_KRF0 = LD_KRF0_PLACEHOLDER
+LD_KRF1 = LD_KRF1_PLACEHOLDER
+LD_TOW = LD_TOW_PLACEHOLDER
 # ======================================================================== sofi ladder: functions
 
 
@@ -924,19 +928,21 @@ def ld_bal(kb, cv, ncg, c, u):
 
 def ld_cell(kb, cv, ncg, c, u):
     # F_cell (mark 42; 14 cells: 1 key, 3 the set's id, 5 the namespace's BLAKE3, 7 the key, 9 the seed, 11 the value
-    # id, 13 the refusals owed): none owed, the namespace the kind's; its element (the value id zeros for a tied kind,
-    # the fulfillment cell's or the verdict cell's) and, for a tied kind, the tie of its value id are divided out of the
-    # cells owed (returned: 1 / ((z + element) (z + tie))).
+    # id, 13 the refusals owed): the refusals owed are the refusals taken since the last cell (state cells 35-36, F_cell's
+    # fold; zero for none), each of this cell's kind (state cell 37 zero or g^kind); the namespace the kind's; its
+    # element (the value id zeros for a tied kind, the fulfillment cell's or the verdict cell's) and, for a tied kind, the
+    # tie of its value id are divided out of the cells owed (returned: 1 / ((z + element) (z + tie))).
     fc = HeapBuf(16)
     x = hint_witness("ld_fact")
     cf = ca_child(cv, ncg, x, 42)
     hint_witness(fc[1:15], "ld_fce")
     ca_open(kb, cf, fc, 14, LD_KCE0, LD_KCE1)
-    assert fc[GEN ** 13] == 0
-    assert fc[GEN ** 14] == 0
+    assert fc[GEN ** 13] == c[GEN ** 35]
+    assert fc[GEN ** 14] == c[GEN ** 36]
     z = c[GEN ** 6]
     al = c[GEN ** 7]
     kd = hint_witness("ld_cek")
+    assert c[GEN ** 37] * (c[GEN ** 37] + kd) == 0
     vs = StackBuf(3)
     if kd == 1:
         assert fc[GEN ** 5] == LD_NS[0]
@@ -983,6 +989,60 @@ def ld_cell(kb, cv, ncg, c, u):
     return 1 / (ce * vs[2])
 
 
+def ld_ns(kd, n0, n1):
+    # The namespace (n0, n1) is the kind g^kd's, one of the six.
+    if kd == 1:
+        assert n0 == LD_NS[0]
+        assert n1 == LD_NS[1]
+    elif kd == GEN:
+        assert n0 == LD_NS[2]
+        assert n1 == LD_NS[3]
+    elif kd == GEN ** 2:
+        assert n0 == LD_NS[4]
+        assert n1 == LD_NS[5]
+    elif kd == GEN ** 3:
+        assert n0 == LD_NS[6]
+        assert n1 == LD_NS[7]
+    elif kd == GEN ** 4:
+        assert n0 == LD_NS[8]
+        assert n1 == LD_NS[9]
+    else:
+        assert kd == GEN ** 5
+        assert n0 == LD_NS[10]
+        assert n1 == LD_NS[11]
+    return
+
+
+def ld_refusal(kb, cv, ncg, c, u):
+    # F_refusal (mark 44; 6 cells: 1 key, 3 the namespace's BLAKE3, 5 the value's entry id): a value Core's recognizer
+    # refuses at a cell of the kind g^kind (hinted, its namespace), every refusal since the last cell of that kind (state
+    # cell 37 zero or g^kind). Returns the refusals taken after it, F_cell's fold H(refused-owed || 0 || before || id)
+    # (state cells 35-36), and g^kind. It gives piece 4 nothing and the cells owed nothing.
+    fr = HeapBuf(8)
+    x = hint_witness("ld_fact")
+    cf = ca_child(cv, ncg, x, 44)
+    hint_witness(fr[1:7], "ld_frf")
+    ca_open(kb, cf, fr, 6, LD_KRF0, LD_KRF1)
+    kd = hint_witness("ld_rfk")
+    ld_ns(kd, fr[GEN ** 3], fr[GEN ** 4])
+    assert c[GEN ** 37] * (c[GEN ** 37] + kd) == 0
+    b = HeapBuf(9)
+    b[1] = 0
+    for i in unroll(0, 3):
+        b[GEN ** (1 + i)] = LD_TOW[i]
+    b[GEN ** 4] = c[GEN ** 35]
+    b[GEN ** 5] = c[GEN ** 36]
+    b[GEN ** 6] = fr[GEN ** 5]
+    b[GEN ** 7] = fr[GEN ** 6]
+    b[GEN ** 8] = 0
+    o0, o1 = ld_th(kb, b, 3, 45, 64)
+    for i in unroll(0, 5):
+        u[GEN ** i] = 1
+    u[GEN ** 5] = 0
+    u[GEN ** 6] = 0
+    return o0, o1, kd
+
+
 def ld_ingest(cv, ncg, own):
     kb = HeapBuf(SS_SW)
     u = HeapBuf(7)
@@ -1024,12 +1084,22 @@ def ld_ingest(cv, ncg, own):
     assert icl * icl == icl
     assert icl * (irv + iws + iob + ite + itp + iera + ibal) == 0
     assert icl * (ice + ivd) == 0
-    assert irv + iws + iob + ite + itp + iera + ibal + ice + ivd + icl == 1
+    irf = hint_witness("ld_irf")
+    assert irf * irf == irf
+    assert irf * (irv + iws + iob + ite + itp + iera + ibal) == 0
+    assert irf * (ice + ivd + icl) == 0
+    assert irv + iws + iob + ite + itp + iera + ibal + ice + ivd + icl + irf == 1
     # What the fact multiplies in: 0 acc, 1 objects required, 2 supplied, 3 F_bal's list, 4 facts taken; 5 F_rv
     # taken, 6 F_bal taken.
     # dv: what the cells owed (cell 23) are multiplied by: 1 / ((z + its element) (z + tie)) for F_cell, a tie for
     # F_verdict and F_claim, else 1.
+    # rf: the refusals taken after this node (state cells 35-36) and their kind (37): kept, cleared by a cell, folded
+    # by a refusal.
     dv = StackBuf(1)
+    rf = StackBuf(3)
+    rf[0] = c[GEN ** 35]
+    rf[1] = c[GEN ** 36]
+    rf[2] = c[GEN ** 37]
     if irv == 1:
         ld_rv(kb, cv, ncg, c, u)
         dv[0] = 1
@@ -1055,8 +1125,17 @@ def ld_ingest(cv, ncg, own):
         dv[0] = ld_verdict(kb, cv, ncg, c, u)
     elif icl == 1:
         dv[0] = ld_claim(kb, cv, ncg, c, u)
+    elif irf == 1:
+        r0, r1, r2 = ld_refusal(kb, cv, ncg, c, u)
+        rf[0] = r0
+        rf[1] = r1
+        rf[2] = r2
+        dv[0] = 1
     else:
         dv[0] = ld_cell(kb, cv, ncg, c, u)
+        rf[0] = 0
+        rf[1] = 0
+        rf[2] = 0
     own[GEN ** 0] = 41
     own[GEN ** 1] = 0
     for i in unroll(2, 8):
@@ -1076,8 +1155,11 @@ def ld_ingest(cv, ncg, own):
     for i in unroll(24, 32):
         own[GEN ** i] = c[GEN ** i]
     own[GEN ** 32] = c[GEN ** 32] + ivd
-    for i in unroll(33, EC_CELLS):
-        own[GEN ** i] = c[GEN ** i]
+    own[GEN ** 33] = c[GEN ** 33]
+    own[GEN ** 34] = c[GEN ** 34]
+    own[GEN ** 35] = rf[0]
+    own[GEN ** 36] = rf[1]
+    own[GEN ** 37] = rf[2]
     return
 
 

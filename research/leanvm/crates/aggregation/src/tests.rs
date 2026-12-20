@@ -557,12 +557,19 @@ fn the_economic_program_is_pinned() {
 /// stream in `guests/sofi_claim.py`, 43 cells), the carry opening its 43 cells. 365,687 instructions (371,666 compiled
 /// for 2^19). Was 3dcb9e09b1a5f332d9ada95453672bec6b617ba709fb0782bb9a23c42c21a9c7 on feat/sofi-proofs (e704758a on
 /// feat/sofi-verdict, 435a4935 on feat/sofi-cell-before).
+///
+/// Re-pinned for the refusal reader (mark 44, `sp_rf`, `guests/sofi_refusal.py`; `sp_m = ... + 60 sp_rf`, at most one
+/// piece): a value's refusal at a cell kind, its leading bytes no head the kind's recognizer reads on, read in segments
+/// to F_refusal (the kind's namespace, the value's entry id); and the ladder's refusal arm (`ld_refusal`, flag `ld_irf`,
+/// 10): F_refusal's id folded into state cells 35-36 as F_cell folds its refusals owed, its kind in cell 37; `ld_cell`
+/// requires F_cell's refusals owed to equal that fold, of its kind, and clears both. 366,651 instructions (372,630
+/// compiled for 2^19). Was 09d1f97acdb9227047302cb072fab24b16d9b23932615e871a8187ac878f4fc3.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "09d1f97acdb9227047302cb072fab24b16d9b23932615e871a8187ac878f4fc3";
+const THIRD_PROGRAM_IV: &str = "429c846e343ddfd7865584afaa14f78097dc2cd15c8509937462641260a284fe";
 
 const SECOND_PROGRAM_IV: &str = "e2991da8a2b620f20de3ec323c0fd5651f3295f9795c94fa3c80b70c4eedfddf";
 

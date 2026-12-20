@@ -25,7 +25,7 @@
 //! the namespace in F_cell's form, so the ladder compares both with the same constant.
 use crate::econ::Refused;
 use crate::fact;
-use crate::program::cells;
+use crate::program::{cells, gp};
 use primitives::field::F128;
 use crate::reference::{D32, h};
 use crate::sofi_ladder_program::CELL_NAMESPACES;
@@ -99,4 +99,201 @@ pub fn owed_values(r: &crate::sofi_cell_program::Reading) -> Result<Vec<Vec<u8>>
     let seats = sc::route(&r.seed, &r.counters)?;
     let leader = r.members.get(seats[0]).ok_or(Refused("the set is not five members"))?.0.as_slice();
     Ok(r.leader.before.iter().filter_map(|e| sc::leader_copy_value(&r.namespace, &r.key, leader, e).map(<[u8]>::to_vec)).collect())
+}
+
+// ── the program (`guests/sofi_refusal.py`) ──────────────────────────────────────────────────────────────────────
+
+pub use crate::successor_seg_program::Streams;
+pub const SOURCE: &str = include_str!("../../../guests/sofi_refusal.py");
+/// `DSM/economic-proof/sofi-refusal-stream/state/v1`: the key of a state's digest between two segments.
+pub const TAG_STATE: &[u8] = b"DSM/economic-proof/sofi-refusal-stream/state/v1";
+/// M's offset of the value: the cell-entry tag and its zero byte.
+pub const M_OFF: u64 = crate::econ::TAG_CELL_ENTRY.len() as u64 + 1;
+/// The value bytes a segment's stream takes at most (the planner's rule).
+pub const SEGMENT_BYTES: u64 = 16_384;
+
+const CONSTANTS: &str = "# ======================================================================== sofi refusal: constants";
+const FUNCTIONS: &str = "# ======================================================================== sofi refusal: functions";
+
+fn cell_list(c: &[F128]) -> String {
+    format!("[{}]", c.iter().map(|c| crate::program::literal(*c)).collect::<Vec<_>>().join(", "))
+}
+
+fn cell_bytes(c: &F128) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    b[..8].copy_from_slice(&c.c0.to_le_bytes());
+    b[8..].copy_from_slice(&c.c1.to_le_bytes());
+    b
+}
+
+/// The program's constants and functions for another program to take in.
+pub fn parts() -> (String, String) {
+    let (_, own) = SOURCE.split_once(CONSTANTS).expect("this program's constants");
+    let (consts, defs) = own.split_once(FUNCTIONS).expect("this program's functions");
+    (format!("{CONSTANTS}{consts}"), format!("{FUNCTIONS}{defs}"))
+}
+
+/// The program's own placeholders.
+pub fn placeholders() -> std::collections::BTreeMap<String, String> {
+    use crate::successor_seg_program::stream_cells;
+    use crate::successor_stream::Hash;
+    let pair = |name: &str, v: &D32| {
+        let [a, b] = cells(v);
+        [(format!("{name}0_PLACEHOLDER"), crate::program::literal(a)), (format!("{name}1_PLACEHOLDER"), crate::program::literal(b))]
+    };
+    let mut out = std::collections::BTreeMap::new();
+    out.insert("RF_I0_PLACEHOLDER".to_string(), cell_list(&stream_cells(&Hash::tagged(crate::econ::TAG_CELL_ENTRY))));
+    out.extend(pair("RF_STATE", &h(TAG_STATE, &[])));
+    out.extend(pair("RF_START", &Image::start().digest()));
+    out.extend(pair("RF_KFACT", &h(TAG_FACT, &[])));
+    out.insert(
+        "RF_NS_PLACEHOLDER".to_string(),
+        cell_list(&CELL_NAMESPACES.iter().flat_map(|n| cells(blake3::hash(n).as_bytes())).collect::<Vec<_>>()),
+    );
+    out
+}
+
+/// The source of a program of this file's functions with `main`, and its placeholders: the escrow-terms program's
+/// source with this file's constants and functions after its own.
+pub fn source_with(main: &str) -> (String, std::collections::BTreeMap<String, String>) {
+    let (base, mut map) = crate::sofi_terms_program::source_with(main);
+    let (consts, defs) = parts();
+    let main_at = base.find("\ndef main():").expect("the main");
+    let fn_at = base.find("# ======================================================================== spx256f: functions").expect("the functions");
+    let source = format!("{}\n{consts}\n{}\n{defs}\n{}", &base[..fn_at], &base[fn_at..main_at], &base[main_at..]);
+    map.extend(placeholders());
+    (source, map)
+}
+
+pub fn program_with(main: &str) -> isa::Program {
+    let (source, map) = source_with(main);
+    let ast = zkdsl_compiler::parse_with_replacements(&source, &map).expect("the SoFi refusal program parses");
+    isa::Program::from(zkdsl_compiler::compile(&ast))
+}
+
+/// The state between two segments (RF_*): the value offset the id stream has taken to, the stream, the value's
+/// length, its kind.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Image {
+    pub p: u64,
+    pub id: crate::successor_stream::Hash,
+    pub len: u64,
+    pub kind: u8,
+}
+
+impl Image {
+    /// The state a run's first segment starts from (its digest is the run's start constant).
+    pub fn start() -> Self {
+        Image { p: 0, id: crate::successor_stream::Hash::tagged(crate::econ::TAG_CELL_ENTRY), len: 0, kind: 0 }
+    }
+
+    /// The state's cells (RF_*), the stream pointer as zero.
+    pub fn cells(&self) -> Vec<F128> {
+        vec![gp(M_OFF + self.p), F128::new(0, 0), gp(M_OFF + self.len), gp(u64::from(self.kind))]
+    }
+
+    /// The state's digest, as `rf_digest` hashes it.
+    pub fn digest(&self) -> D32 {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&h(TAG_STATE, &[]));
+        for c in self.cells() {
+            hasher.update(&cell_bytes(&c));
+        }
+        for c in crate::successor_seg_program::stream_cells(&self.id) {
+            hasher.update(&cell_bytes(&c));
+        }
+        *hasher.finalize().as_bytes()
+    }
+}
+
+/// A refusal's read in segments: each takes at most [`SEGMENT_BYTES`] of the value; the last ends at its end.
+#[derive(Clone, Debug)]
+pub struct Plan {
+    pub kind: u8,
+    /// The value offsets each segment ends at (the last: the value's length).
+    pub ends: Vec<u64>,
+}
+
+impl Plan {
+    /// The planner's plan of `value` at a cell of `kind` (one segment for a value of at most [`SEGMENT_BYTES`]).
+    pub fn planned(kind: u8, value: &[u8]) -> Plan {
+        let len = value.len() as u64;
+        let mut ends: Vec<u64> = (1..).map(|k| k * SEGMENT_BYTES).take_while(|e| *e < len).collect();
+        ends.push(len);
+        Plan { kind, ends }
+    }
+
+    /// The state segment `k` starts from (`value` read to its start).
+    pub fn from(&self, value: &[u8], k: usize) -> Image {
+        let p = if k == 0 { 0 } else { self.ends[k - 1] };
+        let mut s = Image { p, len: value.len() as u64, kind: self.kind, ..Image::start() };
+        s.id.absorb(&value[..p as usize]);
+        s
+    }
+
+    /// The digests segment `k` starts from and ends at: the start constant for the first, a state's digest between
+    /// two segments, the fact for the last.
+    pub fn digests(&self, value: &[u8], k: usize, fact: &D32) -> (D32, D32) {
+        let from = if k == 0 { Image::start().digest() } else { self.from(value, k).digest() };
+        let to = if k + 1 == self.ends.len() { *fact } else { self.from(value, k + 1).digest() };
+        (from, to)
+    }
+
+    /// The hints of segment `k`, as `rf_segment` pops them. `d` is the first value byte not a head's (0 or 1), for
+    /// a value of two bytes or more; a forging prover may give any.
+    pub fn hints(&self, value: &[u8], k: usize, d: Option<u64>, w: &mut crate::successor_seg_program::Streams) {
+        use crate::successor_seg_program::{byte_cells, stream_cells};
+        let (first, last) = (k == 0, k + 1 == self.ends.len());
+        let one = |v: F128| vec![v];
+        let bit = |x: bool| F128::new(u64::from(x), 0);
+        let from = self.from(value, k);
+        let to = self.ends[k];
+        let mut m = crate::econ::TAG_CELL_ENTRY.to_vec();
+        m.push(0);
+        m.extend_from_slice(value);
+        let c0 = (M_OFF + from.p) / 16 - 1;
+        let c1 = (M_OFF + to + 128) / 16 + 2;
+        let nch = (c1 - c0).div_ceil(16);
+        let mut src = vec![F128::new(0, 0); (16 * nch) as usize];
+        let lo = (16 * c0) as usize;
+        if lo < m.len() {
+            let hi = m.len().min(lo + 16 * src.len());
+            for (c, v) in byte_cells(&m[lo..hi]).into_iter().enumerate() {
+                src[c] = v;
+            }
+        }
+        w.push("rf_first", one(bit(first)));
+        w.push("rf_last", one(bit(last)));
+        w.push("rf_c0", one(gp(c0)));
+        w.push("rf_nch", one(gp(nch)));
+        for sixteen in src.chunks(16) {
+            w.push("rf_src", sixteen.to_vec());
+        }
+        if first {
+            w.push("rf_lh", one(gp(value.len() as u64 / 2048)));
+            w.push("rf_ll", one(gp(value.len() as u64 % 2048)));
+            w.push("rf_gk", one(gp(u64::from(self.kind))));
+            if value.len() >= 2 {
+                let honest = HEADS[usize::from(self.kind)].iter().all(|h| h.len() == 1 || h[0] != value[0]);
+                w.push("rf_d", one(F128::new(d.unwrap_or(u64::from(!honest)), 0)));
+            }
+        } else {
+            w.push("rf_s0", from.cells());
+            w.push("rf_sw", stream_cells(&from.id));
+        }
+        if !last {
+            let rest = value.len() as u64 - to;
+            w.push("rf_dx", one(gp(to - from.p)));
+            w.push("rf_ra", one(gp(rest / 2048)));
+            w.push("rf_rb", one(gp(rest % 2048)));
+        }
+    }
+}
+
+/// A segment's statement cells: 44, 0, the digest it starts from, the digest it ends at or, the last, the fact,
+/// first, last.
+pub fn statement_cells(first: bool, last: bool, from: &D32, to: &D32) -> [F128; 8] {
+    let bit = |x: bool| F128::new(u64::from(x), 0);
+    let ([i0, i1], [o0, o1]) = (cells(from), cells(to));
+    [F128::new(MARK, 0), F128::new(0, 0), i0, i1, o0, o1, bit(first), bit(last)]
 }

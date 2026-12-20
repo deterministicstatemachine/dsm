@@ -85,3 +85,144 @@ fn cells_core_reads_are_headed_and_busy_copies_refused() {
     }
     eprintln!("RF {n} cells: Core's values headed, every busy leader's refused copy stated refused");
 }
+
+// ── the program (`guests/sofi_refusal.py`) ──────────────────────────────────────────────────────────────────────
+
+const SEG_MAIN: &str = r#"
+def main():
+    w = HeapBuf(8)
+    o = HeapBuf(8)
+    hint_witness(w[0:8], "t_io")
+    o[1] = 44
+    fi, la, i0, i1, o0, o1 = rf_segment()
+    o[GEN] = 0
+    o[GEN ** 2] = i0
+    o[GEN ** 3] = i1
+    o[GEN ** 4] = o0
+    o[GEN ** 5] = o1
+    o[GEN ** 6] = fi
+    o[GEN ** 7] = la
+    for i in unroll(0, 8):
+        assert o[GEN ** i] == w[GEN ** i]
+    return
+"#;
+
+fn seg_program() -> &'static isa::Program {
+    static P: std::sync::OnceLock<isa::Program> = std::sync::OnceLock::new();
+    P.get_or_init(|| rf::program_with(SEG_MAIN))
+}
+
+#[derive(Debug)]
+enum NoRun {
+    Constraint(String),
+    Other(String),
+}
+
+fn run_segment(value: &[u8], plan: &rf::Plan, k: usize, d: Option<u64>, io: [primitives::field::F128; 8]) -> Result<(usize, usize), NoRun> {
+    let mut w = rf::Streams::default();
+    plan.hints(value, k, d, &mut w);
+    let mut w = w.into_entries();
+    w.insert("t_io".to_string(), vec![io.to_vec()]);
+    let witness: Vec<(String, Vec<Vec<primitives::field::F128>>)> = w.into_iter().collect();
+    let run = lean_vm_core::cpu::execute(seg_program(), &witness, [primitives::field::F128::new(0, 0); 2]).map_err(|e| match e.fault {
+        lean_vm_core::cpu::Fault::Witness(_) => NoRun::Other(format!("{e}")),
+        _ => NoRun::Constraint(format!("{e}")),
+    })?;
+    if !run.unconstrained_reads.is_empty() {
+        return Err(NoRun::Other(format!("{} cells read before anything wrote them", run.unconstrained_reads.len())));
+    }
+    Ok((run.cycles, run.mem_used))
+}
+
+/// Every segment of `value`'s plan at `kind`, the last stating `fact`: the worst cycles and memory, or the first
+/// segment that does not run.
+fn run_plan(kind: u8, value: &[u8], fact: &[u8; 32], d: Option<u64>) -> Result<(usize, usize, usize), (usize, NoRun)> {
+    let plan = rf::Plan::planned(kind, value);
+    let (mut cy, mut mem) = (0, 0);
+    for k in 0..plan.ends.len() {
+        let (from, to) = plan.digests(value, k, fact);
+        let io = rf::statement_cells(k == 0, k + 1 == plan.ends.len(), &from, &to);
+        let (c, m) = run_segment(value, &plan, k, d, io).map_err(|n| (k, n))?;
+        cy = cy.max(c);
+        mem = mem.max(m);
+    }
+    Ok((plan.ends.len(), cy, mem))
+}
+
+fn forged(kind: u8, value: &[u8]) -> rf::Refusal {
+    rf::Refusal { kind, value_id: vault_step::fact::entry_digest(value) }
+}
+
+#[test]
+fn refusals_prove_and_forged_refusals_do_not() {
+    // Every value the reference states refused runs to its F_refusal: the cell vectors' refused copy at each kind, the
+    // empty value, one byte, a value past three segments, Core's largest.
+    let mut big = vec![0x44u8; 3 * rf::SEGMENT_BYTES as usize + 77];
+    big[1] = 0x5C;
+    let maxv = vec![0xFFu8; vault_step::sofi_cell_program::MAX_VALUE_LEN];
+    for kind in 0u8..6 {
+        let values: Vec<(&str, Vec<u8>)> = vec![
+            ("tail", TAIL.to_vec()),
+            ("empty", vec![]),
+            ("one", vec![0x00]),
+            ("00 5D", vec![0x00, 0x5D, 1, 2, 3]),
+            ("big", big.clone()),
+        ];
+        for (name, v) in values {
+            let r = rf::refused(kind, &v).expect("stated refused");
+            let (n, cy, mem) = run_plan(kind, &v, &r.fact(), None).unwrap_or_else(|(k, e)| panic!("kind {kind} {name}: segment {k}: {e:?}"));
+            eprintln!("RFG kind {kind} {name:6} {} bytes: {n} segments, worst {cy} cycles, memory {mem}", v.len());
+        }
+    }
+    let r = rf::refused(5, &maxv).expect("stated refused");
+    let (n, cy, mem) = run_plan(5, &maxv, &r.fact(), None).expect("Core's largest value runs");
+    eprintln!("RFG kind 5 max    {} bytes: {n} segments, worst {cy} cycles, memory {mem}", maxv.len());
+
+    // A forged refusal of a value its kind's head begins (Core's honest values, the bare heads): refused by a
+    // constraint, whichever byte the prover names.
+    for b in CELLS {
+        let f = vector_fields(b).expect("a cell vector");
+        let row = f.keys().find_map(|k| k.strip_suffix("_cells")).expect("a row");
+        let n = u32::from_be_bytes(f[format!("{row}_cells").as_str()].try_into().expect("a count"));
+        for c in 0..n {
+            let honest = sc::vector_reading(&f, &format!("{row}_c{c}"), "honest").expect("an honest reading");
+            let kind = ld::cell_kind(&honest.namespace).expect("a kind");
+            if honest.value.len() > 2 * rf::SEGMENT_BYTES as usize {
+                continue;
+            }
+            for d in [0, 1] {
+                match run_plan(kind, &honest.value, &forged(kind, &honest.value).fact(), Some(d)) {
+                    Err((0, NoRun::Constraint(_))) => {}
+                    other => panic!("{row}_c{c}: a forged refusal of Core's value (d {d}): {other:?}"),
+                }
+            }
+        }
+    }
+    for kind in 0u8..6 {
+        for head in rf::HEADS[usize::from(kind)] {
+            let mut v = head.to_vec();
+            v.extend_from_slice(TAIL);
+            for d in [0, 1] {
+                match run_plan(kind, &v, &forged(kind, &v).fact(), Some(d)) {
+                    Err((0, NoRun::Constraint(_))) => {}
+                    other => panic!("kind {kind} head {head:02x?} (d {d}): {other:?}"),
+                }
+            }
+        }
+    }
+    // The root's one byte 0A.
+    match run_plan(1, &[0x0A], &forged(1, &[0x0A]).fact(), None) {
+        Err((0, NoRun::Constraint(_))) => {}
+        other => panic!("the root's 0A: {other:?}"),
+    }
+    // A refusal stated at another kind or over another id than the bytes read: refused at the statement.
+    let r = rf::refused(0, TAIL).expect("refused");
+    match run_plan(0, TAIL, &rf::Refusal { kind: 1, ..r.clone() }.fact(), None) {
+        Err((0, NoRun::Constraint(_))) => {}
+        other => panic!("another kind's fact: {other:?}"),
+    }
+    match run_plan(0, TAIL, &rf::Refusal { value_id: [7; 32], ..r }.fact(), None) {
+        Err((0, NoRun::Constraint(_))) => {}
+        other => panic!("another id's fact: {other:?}"),
+    }
+}

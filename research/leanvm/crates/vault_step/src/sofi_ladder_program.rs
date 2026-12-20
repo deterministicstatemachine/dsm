@@ -127,8 +127,10 @@ pub fn placeholders() -> BTreeMap<String, String> {
     out.extend(pair("LD_ERA", &era()));
     out.extend(pair("LD_EMPTY", blake3::hash(&[]).as_bytes()));
     out.extend(pair("LD_KCE", &h(sc::TAG_FACT, &[])));
+    out.extend(pair("LD_KRF", &h(rf::TAG_FACT, &[])));
     let list = |cs: Vec<F128>| format!("[{}]", cs.into_iter().map(literal).collect::<Vec<_>>().join(", "));
     out.insert("LD_NS_PLACEHOLDER".to_string(), list(CELL_NAMESPACES.iter().flat_map(|n| cells(blake3::hash(n).as_bytes())).collect()));
+    out.insert("LD_TOW_PLACEHOLDER".to_string(), list(tag_cells(sc::TAG_OWED)));
     for (name, tag) in [
         ("LD_TRK", TAG_ROOT_KEY),
         ("LD_TPS", TAG_POSITION_SEED),
