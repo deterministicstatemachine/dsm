@@ -79,6 +79,9 @@ pub struct Job {
     pub own: Result<Own, String>,
     /// For a credit of a peer's debit: what Core kept of the payer when it accepted the debit.
     pub payer: Option<Result<PayerHeld, String>>,
+    /// For a resolved SoFi position: what its conditional carry is proven from, captured when Core admitted it, or
+    /// why it is left unproven.
+    pub resolved: Option<super::resolved::Made>,
     pub epoch: u64,
 }
 
@@ -734,6 +737,17 @@ fn keep(job: &Job, kind: &str, carry: &Node, witness: &[D32], s: &econ_aggregati
 
 fn prove(job: &Job) -> Outcome {
     let position = job.position;
+    if let Some(made) = &job.resolved {
+        return match made {
+            super::resolved::Made::Capture(c) => conditional(job, c),
+            super::resolved::Made::Unproven(why) => Outcome::Row(uncovered(position, why.to_string())),
+            super::resolved::Made::Failed(why) => {
+                let mut row = MetricsRow::new("conditional", position);
+                row.reason = format!("the resolved position's objects: {why}");
+                Outcome::Row(row)
+            }
+        };
+    }
     let own = match &job.own {
         Ok(own) => own,
         Err(why) => {
@@ -983,6 +997,142 @@ fn sofi(job: &Job, own: &Own) -> Outcome {
     })();
     row.stages = rec.stages;
     settle(row, outcome)
+}
+
+// ── A resolved SoFi position ────────────────────────────────────────────────
+
+/// A resolved SoFi position's conditional carry: proven by the third program from what was captured at its admission,
+/// this device's carry at P, its history entries through P and its authority at P, and each leg's owner's creation
+/// step fields; discharged through its ladder to a carry owing nothing, verified by Core as a receiver verifies it,
+/// kept as [`KIND_CONDITIONAL`] and published under locator(G, D, q). The position was admitted before the job was
+/// made, so nothing waits on its admission.
+fn conditional(job: &Job, c: &super::resolved::Capture) -> Outcome {
+    let position = job.position;
+    let mut row = MetricsRow::new("conditional", position);
+    let mut rec = Recorder::new(format!("conditional position={position}"));
+    let outcome = (|| -> Result<(), Stop> {
+        let p = c.precommit_position;
+        if p.checked_add(1) != Some(position) {
+            return Err(format!("P's position {p} is not the one before {position}").into());
+        }
+        let parent = parent_carry(job)?.ok_or("a conditional position at the register's first position")?;
+        let history = store::at(&job.store, |s| s.entries_through(p))?
+            .iter()
+            .map(|b| history::entry_from(b))
+            .collect::<Result<Vec<_>, _>>()?;
+        let at_p = own_admitted(p)?;
+        let manifest = econ_vault_step::econ::manifest(&at_p.manifest).map_err(|e| format!("P's manifest: {e:?}"))?;
+        let authority = super::conditional::authority_of(&at_p.authority, &job.genesis, &job.device, &manifest.authority_position)?;
+        let legs = c.legs.iter().map(|l| leg_of(job, l)).collect::<Result<Vec<_>, String>>()?;
+        let inputs = super::conditional::ConditionalInputs {
+            claim: c.claim.clone(),
+            exercise: c.exercise.clone(),
+            pinned: c.pinned,
+            history,
+            authority,
+            parent,
+            legs,
+            ladder: c.ladder.clone(),
+            realized: c.realized,
+        };
+        let witness = history_for(job)?;
+        let (carry, w) = super::conditional::prove_conditional(&inputs, &mut rec)?;
+        let record = super::conditional::encode_record(&carry, &w)?;
+        let checked = check_conditional(job, &carry, &record, &c.claim);
+        row.own_carry_verified = Some(Check::of(&checked));
+        let s = checked?;
+        row.carry_bytes = keep(job, KIND_CONDITIONAL, &carry, &witness, &s)?;
+        row.bundle_bytes = record.len() as u64;
+        row.reason = publish_kept(job, vec![own_carry_record(job, record)]);
+        Ok(())
+    })();
+    row.stages = rec.stages;
+    settle(row, outcome)
+}
+
+/// The conditional carry checked as a receiver checks it (Core's `verified_conditional_carry`), and against what this
+/// device admitted at q: the root its resolution selected, and the claim it registered at `K_root(q)`.
+fn check_conditional(job: &Job, carry: &Node, record: &[u8], claim: &[u8]) -> Result<econ_aggregation::EconomicStatement, String> {
+    let (s, _) = dsm::economic::payer_carry::verified_conditional_carry(record, &job.genesis, &job.device, job.position)
+        .map_err(|e| format!("Core refuses the conditional carry: {e:?}"))?;
+    let selected = root_at(job.position)?;
+    if s.root != selected {
+        return Err(format!("the conditional carry at {} is not at the root the resolution selected", job.position));
+    }
+    let own = engine::statement(carry).ok_or("the conditional carry states nothing")?;
+    if own.claim != dsm::storage_cell::entry_digest(claim) {
+        return Err("the conditional carry names another claim than the one registered at K_root(q)".into());
+    }
+    Ok(own)
+}
+
+/// A leg of P with its vault's creation: the owner's creation step fields, read by the addresses the owner's carry and
+/// manifest name, as Core's `step_objects` reads them, and held to the `T` the accepted genesis keeps.
+fn leg_of(job: &Job, l: &super::resolved::LegCapture) -> Result<super::conditional::Leg, String> {
+    let (creation_head, creation_rest) = owner_creation(job, l)?;
+    Ok(super::conditional::Leg {
+        setup: l.setup.clone(),
+        setup_position: l.setup_position,
+        setup_claim: l.setup_claim.clone(),
+        closure: l.closure,
+        creation_head,
+        creation_rest,
+        computed: l.computed.clone(),
+    })
+}
+
+/// The owner's creation step at `p_create`: the operation's head and T's other fields. The manifest's address is the
+/// one the owner's carry states, from the carry Core accepted the genesis through when this process holds it, else from
+/// the carries under the owner's locator; whichever gives the kept T.
+fn owner_creation(job: &Job, l: &super::resolved::LegCapture) -> Result<(Vec<u8>, [D32; 10]), String> {
+    let (g, d, p) = (l.owner_genesis, l.owner_device, l.create_position);
+    let mut manifests: Vec<D32> = Vec::new();
+    if let Some(record) = crate::sdk::payer_carries::accepted(&g, &d, p) {
+        let (carry, _) = bind::decode_carry(&record)?;
+        manifests.extend(engine::statement(&carry).map(|s| s.manifest));
+    }
+    if manifests.is_empty() {
+        let found = job
+            .runtime
+            .block_on(transport::candidates(&job.set, &transport::locator(&g, &d, p)))
+            .map_err(|e| format!("the owner's carries at {p}: {e}"))?;
+        manifests.extend(found.records.iter().filter_map(|(n, _)| engine::statement(n).map(|s| s.manifest)));
+    }
+    manifests.dedup();
+    let mut reasons = Vec::new();
+    for m in &manifests {
+        match creation_at(job, l, m) {
+            Ok(found) => return Ok(found),
+            Err(why) => reasons.push(why),
+        }
+    }
+    Err(format!("the owner's creation at {p} is not found (vault {:02x?}): {}", &l.vault_id[..4], reasons.join("; ")))
+}
+
+fn creation_at(job: &Job, l: &super::resolved::LegCapture, manifest_addr: &D32) -> Result<(Vec<u8>, [D32; 10]), String> {
+    use econ_vault_step as vs;
+    let fetch = |ns: dsm::crypto::domain::TaggedHashDomain<'static>, addr: &D32, what: &str| -> Result<Vec<u8>, String> {
+        job.runtime
+            .block_on(crate::sdk::storage_io::fetch_immutable(&job.set, ns, addr))
+            .map_err(|e| format!("the owner's {what}: {e}"))?
+            .ok_or(format!("no member holds the owner's {what}"))
+    };
+    let m = vs::econ::manifest(&fetch(tags::TAG_DSM_ECONOMIC_ADMISSION_MANIFEST, manifest_addr, "manifest")?)
+        .map_err(|e| format!("the owner's manifest: {e:?}"))?;
+    let w = vs::econ::sofi_witness(&fetch(tags::TAG_DSM_ECONOMIC_TRANSITION_WITNESS_OBJ, &m.witness_addr, "witness")?)
+        .map_err(|e| format!("the owner's witness: {e:?}"))?;
+    let evidence = fetch(tags::TAG_DSM_ECONOMIC_SUCCESSOR_EVIDENCE, &m.successor_addr, "successor evidence")?;
+    let sc = vs::successor_stream::read(&evidence).map_err(|e| format!("the owner's successor evidence: {e:?}"))?;
+    let vs::successor_stream::Operation::Sofi { span, .. } = sc.operation else {
+        return Err("the owner's step is not a SoFi step".into());
+    };
+    let head = evidence.get(span.0..span.1).ok_or("the operation's head is outside the evidence")?.to_vec();
+    let signed = vs::successor_stream::signed(&sc, &l.owner_genesis, &l.owner_device);
+    let rest = [w.root_prev, w.root, m.addr, sc.operation_digest, sc.c_dsm_plus, signed, m.successor_addr, m.authority_position, m.authority_addr, m.witness_addr];
+    if vs::sofi_carry_program::Creation::of_head(&head, rest).statement() != l.statement {
+        return Err("the creation these objects give is not the T the genesis keeps".into());
+    }
+    Ok((head, rest))
 }
 
 // ── A faucet claim ──────────────────────────────────────────────────────────
