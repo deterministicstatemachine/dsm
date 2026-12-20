@@ -342,6 +342,33 @@ fn sofi(worst: &mut Worst, f: &Fields, row: &str, parent: &Proven, mut history: 
     (k, history)
 }
 
+/// A debit (a transfer or a burn) of the token proven from the register's carry before it to its carry owing nothing.
+fn debit(worst: &mut Worst, f: &Fields, row: &str, parent: &Proven, mut history: vault_step::history::Fixed) -> (Proven, vault_step::history::Fixed) {
+    let i = inputs(f, row);
+    let step = econ::debit_step(&i).unwrap_or_else(|e| panic!("{row}: the step reference: {}", e.0));
+    let at = i.position_prev + 1;
+    let node = EconomicStep { step: EconomicStepKind::Debit(step.clone()), position_prev: i.position_prev, root_prev: i.root_prev };
+    let s = step_node(worst, &format!("{row}: the debit step"), Some(parent), &node);
+    let owed = efp::Owed::of(&step);
+    let carry = merge(worst, &format!("{row}: the merge"), s, i.claim, owed, &history, at);
+    let c = carry.0.economic.expect("the carry");
+    history.append(&entry_of(&c));
+    let (key, signed) = (step.owed[3].key, step.owed[3].message);
+    let fact = stream::successor_fact(i.successor, &i.genesis, &i.device, &key).expect("Core's debit");
+    let succ_proof = successor_fact(worst, &format!("{row}: the debit's successor"), i.successor, key, signed, Of::Debit);
+    let slot_owes = owed_of(&c, &i, &[fact]);
+    let all = if slot_owes.len() == 1 {
+        assert_eq!(slot_owes, [fact], "{row}: the owed fact");
+        succ_proof
+    } else {
+        owed_proven(worst, row, &i, &slot_owes, vec![(fact, succ_proof, false)])
+    };
+    let k = work(worst, &format!("{row}: the discharge"), &[carry, all], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 }), None);
+    let sk = k.0.economic.expect("the carry");
+    assert_eq!((sk.kind, sk.position, sk.root, sk.owed), (EconomicKind::Carry, at, step.witness.root, [0; 32]), "{row}: the carry");
+    (k, history)
+}
+
 fn summary(worst: &Worst, what: &str, t: std::time::Instant) {
     eprintln!(
         "TOKEN {what}: {} proofs, worst {} committed words at the bound, margin {}, {} ms proving, {} ms in all",
@@ -358,6 +385,12 @@ fn summary(worst: &Worst, what: &str, t: std::time::Instant) {
 /// releases in the reserve's order. `then`: rows each proven from the last carry (alternative steps at the same
 /// position). Answers every row's carry.
 pub fn carried_in(f: &Fields, releases: &[&str], rows: &[&str], then: &[&str]) -> Vec<(String, Proven)> {
+    carried_with(f, releases, rows, then, &[])
+}
+
+/// [`carried_in`], with debits (`debit` rows) and credits (`credit` rows) too: a credit's source is its payer's carry at
+/// the debit (its row `{row}_payer`), looked up in `payers` (the carries of registers carried before).
+pub fn carried_with(f: &Fields, releases: &[&str], rows: &[&str], then: &[&str], payers: &[(String, Proven)]) -> Vec<(String, Proven)> {
     StableProver::init();
     let f = f.clone();
     let t = std::time::Instant::now();
@@ -375,6 +408,12 @@ pub fn carried_in(f: &Fields, releases: &[&str], rows: &[&str], then: &[&str]) -
         let (next, history) = match kind.as_str() {
             "create" => creation(&mut w, &f, row, carry, history),
             "vault" | "escrow" | "setup" => sofi(&mut w, &f, row, carry, history),
+            "debit" => debit(&mut w, &f, row, carry, history),
+            "credit" => {
+                let payer = std::str::from_utf8(field(&f, row, "payer")).expect("a payer row");
+                let source = &payers.iter().find(|(r, _)| r == payer).unwrap_or_else(|| panic!("{row}: {payer}'s carry")).1;
+                credit(&mut w, &f, row, carry, history, source)
+            }
             other => panic!("{row}: a {other} row"),
         };
         let k = next.0.economic.expect("the carry");
@@ -397,3 +436,85 @@ pub fn carried_in(f: &Fields, releases: &[&str], rows: &[&str], then: &[&str]) -
     out
 }
 
+/// A credit's program inputs from its row: the register before it, its own evidence, manifest and witness, and the
+/// payer's debit (its row `{row}_payer`), whose register before the debit holds the payer's terms.
+fn credit_inputs<'a>(f: &Fields, row: &str, payer_inputs: &StepInputs<'a>, payer: &'a econ::DebitStep<'a>) -> vault_step::econ_program::CreditInputs<'a> {
+    let i = inputs(f, row);
+    let (manifest, acceptance_addr) = econ::faucet_manifest(i.manifest).expect("the credit's manifest");
+    let witness = econ::credit_witness(i.witness).expect("the credit's witness");
+    let (embedded_parent, c_dsm_plus) = econ::successor_pair(i.successor).expect("the credit's evidence");
+    let (authority, _) = econ::authority(i.authority, &i.genesis, &i.device, &manifest.authority_position).expect("the credit's authority");
+    vault_step::econ_program::CreditInputs {
+        genesis: i.genesis,
+        device: i.device,
+        storage_set_id: i.storage_set_id,
+        position_prev: i.position_prev,
+        root_prev: i.root_prev,
+        c_dsm_plus,
+        embedded_parent,
+        manifest,
+        acceptance_addr,
+        witness,
+        amount: payer.successor.amount,
+        payer,
+        payer_position_prev: payer_inputs.position_prev,
+        payer_root_prev: payer_inputs.root_prev,
+        authority,
+    }
+}
+
+/// A credit (of any token) proven from the register's carry before it to its carry owing nothing: the step, the
+/// merge, the facts it owes (the authority's unless inherited, the credit's own successor fact, and the source: the
+/// payer's carry at its debit, owing nothing, taken by a facts node), the discharge.
+fn credit(
+    worst: &mut Worst,
+    f: &Fields,
+    row: &str,
+    parent: &Proven,
+    mut history: vault_step::history::Fixed,
+    source: &Proven,
+) -> (Proven, vault_step::history::Fixed) {
+    let i = inputs(f, row);
+    let payer_row = std::str::from_utf8(field(f, row, "payer")).expect("a payer row");
+    let pi = inputs(f, payer_row);
+    let payer = econ::debit_step(&pi).unwrap_or_else(|e| panic!("{row}: the payer's debit {payer_row}: {}", e.0));
+    let c = credit_inputs(f, row, &pi, &payer);
+    let at = i.position_prev + 1;
+    let node = EconomicStep { step: EconomicStepKind::Credit(c.clone()), position_prev: i.position_prev, root_prev: i.root_prev };
+    let s = step_node(worst, &format!("{row}: the credit step"), Some(parent), &node);
+    let owed = efp::Owed::of_credit(&c).unwrap_or_else(|e| panic!("{row}: the credit's owed values: {}", e.0));
+    let carry = merge(worst, &format!("{row}: the merge"), s, i.claim, owed, &history, at);
+    let k = carry.0.economic.expect("the carry");
+    history.append(&entry_of(&k));
+    let (key, signed) = (c.authority.key, vault_step::econ_program::credit_sign_digest(&c));
+    let fc = stream::credit_successor_fact(i.successor, &i.genesis, &i.device, &key).expect("Core's credit");
+    let own = successor_fact(worst, &format!("{row}: the credit's own successor"), i.successor, key, signed, Of::Credit);
+    let ps = source.0.economic.expect("the payer's carry");
+    assert_eq!((ps.kind, ps.position, ps.owed), (EconomicKind::Carry, pi.position_prev + 1, [0; 32]), "{row}: the source is the payer's carry at its debit");
+    let src = vault_step::credit_facts::source(&ps.network, &ps.genesis, &ps.device, ps.position, &ps.anchors);
+    let with_source = work(
+        worst,
+        &format!("{row}: facts (its successor, {payer_row}'s carry as the source)"),
+        &[own, source.clone()],
+        EconomicWork::Facts(&EconomicFacts { kids: vec![(0, vec![fc])], source: Some(1), ..leaf_of() }),
+        None,
+    );
+    let slot_owes = owed_of(&k, &i, &[fc, src]);
+    let all = if slot_owes.len() == 2 {
+        with_source
+    } else {
+        let authority = aggregation::authority::leaf_of::<StableProver>(&i).unwrap_or_else(|e| panic!("{row}: the authority leaf: {e}"));
+        work(
+            worst,
+            &format!("{row}: facts (the authority's, then the rest)"),
+            &[authority, with_source],
+            EconomicWork::Facts(&EconomicFacts { kids: vec![(0, vec![slot_owes[0]]), (1, vec![fc, src])], ..leaf_of() }),
+            None,
+        )
+    };
+    assert_eq!(all.0.economic.expect("a list").network, vault_step::facts::list(&slot_owes), "{row}: the facts proven are the owed list");
+    let kd = work(worst, &format!("{row}: the discharge"), &[carry, all], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 }), None);
+    let sk = kd.0.economic.expect("the carry");
+    assert_eq!((sk.kind, sk.position, sk.root, sk.owed), (EconomicKind::Carry, at, c.witness.root, [0; 32]), "{row}: the carry");
+    (kd, history)
+}

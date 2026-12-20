@@ -424,3 +424,161 @@ mod cross {
         );
     }
 }
+
+/// The routes' trader with a register the economic engine proves (`reserve_vectors/vectors/sofi_route_trader.bin`): O
+/// from its faucet claim through its two creations, its two vaults and its transfer to T (`o6`); T from its faucet
+/// claim through its credit of `o6` (O's carry at the debit its source), and its two setups (`t3`, `t4`), each to a
+/// carry owing nothing. The routes by T (`sofi_route_keyed_trader.bin`, Core-realized) read their setups under T's
+/// real history and authority; the first leg's values node verifies T's carry at P's position (t4's, a V2 carry) as
+/// the trader's parent child, the chain carries its position and block digest (that carry's
+/// `sofi_carry_program::trader_parent_digest`, cells 15-16 of the last statement node). Refused by constraint: T's
+/// carry hinted as a proof of the third program. Open: the carry itself over T's parent, which its reference refuses
+/// by name (V2 names the network two ways: its carry's network is the pinned set, its authority fact's the network's
+/// name digest; the carry holds both to one value).
+#[test]
+#[cfg(not(feature = "econ-unify"))]
+fn a_route_by_a_trader_with_a_proven_register_proves_its_carry_over_its_parent() {
+    use aggregation::cross::with_forged_child_x;
+    use aggregation::sofi::with_trader_parent;
+    use aggregation::AggregateError;
+    StableProver::init();
+    let o = vector_fields(include_bytes!("../../../../reserve_vectors/vectors/sofi_route_trader.bin")).expect("the trader's vector");
+    let o_rows = ["o1", "o2", "o3", "o4", "o5", "o6"];
+    let t_rows = ["t1", "t2", "t3", "t4"];
+    assert_eq!(std::str::from_utf8(o["rows"]).unwrap(), [&o_rows[..], &t_rows[..]].concat().join(","));
+    let oc = register::carried_with(&o, &["o1"], &o_rows, &[], &[]);
+    let tc = register::carried_with(&o, &["o1", "t1"], &t_rows, &[], &oc);
+    let carries: std::collections::BTreeMap<String, Proven> = oc.iter().chain(tc.iter()).cloned().collect();
+    let k4 = carries["t4"].clone();
+    let s4 = k4.0.economic.expect("T's carry at 4");
+    assert_eq!((s4.kind, s4.position, s4.owed), (EconomicKind::Carry, 4, [0; 32]), "T's carry at P's position owes nothing");
+    // T's history entries and authority fact, as its carries state them.
+    let entries: Vec<Entry> = t_rows
+        .iter()
+        .map(|r| {
+            let c = carries[*r].0.economic.expect("a carry");
+            Entry { network: c.network, genesis: c.genesis, device: c.device, position: c.position, claim: c.claim, root: c.root }
+        })
+        .collect();
+    let i4 = register::inputs(&o, "t4");
+    let position: D32 = register::field(&o, "t4", "authority_position").try_into().expect("32");
+    let (a, _) = vault_step::econ::authority(i4.authority, &i4.genesis, &i4.device, &position).expect("T's authority");
+    let authority = Authority {
+        addr: a.addr,
+        genesis: i4.genesis,
+        device: i4.device,
+        position,
+        network: vault_step::facts::network(&a.network),
+        key: a.key,
+        root_key: a.root_key,
+        delegated_key: a.delegated_key,
+        dd: a.delegation_sign_digest,
+        td: a.transition_sign_digest,
+    };
+    assert_eq!(Some(authority.fact()), vault_step::econ_final_program::authority_fact_of(i4.authority), "T's authority fact");
+    // V2's carry states the pinned storage set as its network; its authority fact names the network by name
+    // (`facts::network(facts::NETWORK)`). The carry's reference and guest hold the authority fact's network to the
+    // setups' trader network, which the parent check holds to the parent's network: one value for two.
+    assert_eq!(&s4.network[..], o["storage_set_id"], "V2's carry names the pinned set as its network");
+    assert_eq!(authority.network, vault_step::facts::network(vault_step::facts::NETWORK), "the authority fact names the network");
+    assert_ne!(s4.network, authority.network);
+    let real_parent = RealParent { network: s4.network, entries, authority };
+    // Each leg's T, from O's real creation step and O's carry after it.
+    let real = |row: &str, head: &[u8]| -> ca::Creation {
+        let i = register::inputs(&o, row);
+        let step = vault_step::econ::sofi_step(&i).unwrap_or_else(|e| panic!("{row}: the step: {}", e.0));
+        let (m, sc) = (&step.manifest, &step.successor);
+        let rest = [i.root_prev, step.witness.root, m.addr, sc.operation_digest, sc.c_dsm_plus, step.sign_digest, m.successor_addr, m.authority_position, m.authority_addr, m.witness_addr];
+        let cr = ca::Creation::of_head(head, rest);
+        let k = carries[row].0.economic.expect("the owner's carry");
+        assert_eq!((k.kind, k.owed), (EconomicKind::Carry, [0; 32]), "{row}");
+        assert_eq!(k.anchors, cr.statement(), "{row}: T is the anchors of the owner's carry after the creation");
+        cr
+    };
+    // The parent's cells as a child states them (`statement::econ_cells`), for its block's digest.
+    let digits = |v: u64| (0..16).fold(primitives::field::F128::new(0, 0), |acc, k| {
+        acc + primitives::field::F128::from(u128::from((v >> (4 * k)) & 15)) * primitives::field::F128::from(primitives::field::g_pow(4 * k))
+    });
+    let econ_cells = |e: &aggregation::EconomicStatement| -> Vec<primitives::field::F128> {
+        [primitives::field::F128::from(u128::from(e.kind.mark())), digits(e.position)]
+            .into_iter()
+            .chain(e.digests().into_iter().flat_map(vault_step::program::cells))
+            .collect()
+    };
+    let want_pd = vault_step::program::cells(&ca::trader_parent_digest(&econ_cells(&s4)));
+    let f = vector_fields(include_bytes!("../../../../reserve_vectors/vectors/sofi_route_keyed_trader.bin")).expect("the routes vector");
+    assert_eq!(std::str::from_utf8(f["rows"]).unwrap(), "k_route,k_route_closure");
+    let pinned: D32 = o["storage_set_id"].try_into().expect("32");
+    for name in ["k_route", "k_route_closure"] {
+        assert_eq!(String::from_utf8_lossy(f[format!("{name}_verdict").as_str()]), "realized", "{name}: Core's verdict");
+        let (cr, xr, sr, parent, [claim_run, exercise_run, setups_run], worst_runs) = runs_with(&f, name, Some(&real_parent));
+        eprintln!("CA {name:16} runs: worst {worst_runs} committed words at the bound, margin {}", GATE - worst_runs);
+        assert_eq!(parent.history, s4.history, "{name}: the setups are read under T's real history at P's position");
+        assert_eq!(cr.precommit_position, 4, "{name}: P at T's position 4");
+        let creations = (0..cr.legs.len())
+            .map(|i| real(std::str::from_utf8(f[format!("{name}_creation_row{i}").as_str()]).unwrap(), f[format!("{name}_creation_head{i}").as_str()]))
+            .collect();
+        let vs = ca::Vaults { pinned, creations };
+        let fw = CarryFactsWork { claim: &cr, exercise: &xr, children: [0, 1] };
+        let (fclaims, fproof, fs) = aggregate_sofi_work::<StableProver>(&[claim_run, exercise_run], SofiWork::CarryFacts(&fw))
+            .unwrap_or_else(|err| panic!("{name}: the carry's facts: {err}"));
+        assert!(fs.total_committed < GATE);
+        eprintln!("CA {name:16} facts: committed={} memory={} margin={}", fs.total_committed, fs.memory_used, GATE - fs.total_committed);
+        // The first leg's values node with T's carry at 4 as the parent child, then the rest of the chain.
+        let chain_over = |parent_carry: &Proven| -> Proven {
+            let ps = parent_carry.0.economic.expect("a carry");
+            with_trader_parent(1, ps, || {
+                let w = aggregation::sofi::CarryChainWork { setups: &sr, vaults: &vs, leg: 0, child: 0 };
+                let t = std::time::Instant::now();
+                let (c, p, st) = aggregate_sofi_work::<StableProver>(&[setups_run.clone(), parent_carry.clone()], SofiWork::CarryValues(&w))
+                    .unwrap_or_else(|e| panic!("{name}: values 0 over the parent: {e}"));
+                assert!(p.verify_sofi(&c), "{name}: values 0 with a V2 child verifies");
+                // Two children: its memory is the carry's order (over 2^19, under 2^20, as measured at the merge);
+                // its words are held 1.5M under 2^24.
+                eprintln!(
+                    "CA {name:16} values 0+P : memory={} (under 2^20 by {}) committed={} margin={} prove_ms={}",
+                    st.memory_used,
+                    (1usize << 20) - st.memory_used,
+                    st.total_committed,
+                    GATE - st.total_committed,
+                    t.elapsed().as_millis()
+                );
+                assert!(st.memory_used < 1 << 20 && st.total_committed <= GATE - 1_500_000, "{name}: values 0 over the parent");
+                let mut at = (c, p);
+                for leg in 0..vs.creations.len() {
+                    for statement in [false, true] {
+                        if leg == 0 && !statement {
+                            continue;
+                        }
+                        let (p, st, ms) = chain_node(&sr, &vs, leg, statement, at).unwrap_or_else(|e| panic!("{name}: leg {leg}: {e}"));
+                        assert!(p.1.verify_sofi(&p.0));
+                        chain_gate(name, &format!("{} {leg}", if statement { "statement" } else { "values" }), &st, ms);
+                        at = p;
+                    }
+                }
+                at
+            })
+        };
+        let end = chain_over(&k4);
+        let ec = econ_cells(&end.0.economic.expect("the chain's end"));
+        assert_eq!((ec[1], ec[15], ec[16]), (digits(4), want_pd[0], want_pd[1]), "{name}: the chain states T's carry at 4: its position and its block's digest");
+        // Open (not built): the carry over T's real parent. Its reference refuses it by name: the authority fact's
+        // network (the network's name digest) is not the setups' network (V2's, the pinned set); closing it is a
+        // V3 change (the authority's network held to the named network, the setups' to the pinned set).
+        assert_eq!(
+            ca::check(&cr, &xr, &sr, &vs, &parent, true).err(),
+            Some("the authority fact is not of F's key for this register"),
+            "{name}: the carry's reference over T's real parent"
+        );
+        let _ = (&fclaims, &fproof, &end);
+        let refused = |what: &str, out: Result<(aggregation::EconomicClaims, aggregation::AggregateProof, isa::Stats), AggregateError>| {
+            assert_eq!(out.err(), Some(AggregateError::ProvingFailed), "{name}: {what}: refused by the program's constraints");
+            eprintln!("CA {name:16} refused by constraint: {what}");
+        };
+        let w = aggregation::sofi::CarryChainWork { setups: &sr, vaults: &vs, leg: 0, child: 0 };
+        refused(
+            "T's carry (V2) hinted as a proof of this program",
+            with_forged_child_x(1, false, || with_trader_parent(1, s4, || aggregate_sofi_work::<StableProver>(&[setups_run.clone(), k4.clone()], SofiWork::CarryValues(&w)))),
+        );
+    }
+}

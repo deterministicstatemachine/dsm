@@ -73,6 +73,21 @@ fn f_signature(claim: &[u8]) -> &[u8] {
 /// validation makes under it, and the parent named by its fields: that history, leaf q's siblings and an authority
 /// fact of F's key for this register.
 pub fn fetch(f: &Fields, name: &str, closure: bool) -> (Trader, Vec<LegFetch>, Parent) {
+    fetch_with(f, name, closure, None)
+}
+
+/// A trader whose register the economic engine proved: its network as its carries state it, the history entries of
+/// its carries at positions 1 ..= p (in order), and its authority fact's fields.
+#[allow(dead_code)]
+pub struct RealParent {
+    pub network: D32,
+    pub entries: Vec<Entry>,
+    pub authority: Authority,
+}
+
+/// [`fetch`], over the real register `real` when given: its network, its history and its authority, in the fixture's
+/// place.
+pub fn fetch_with(f: &Fields, name: &str, closure: bool, real: Option<&RealParent>) -> (Trader, Vec<LegFetch>, Parent) {
     let g = |k: String| f[format!("{name}_{k}").as_str()];
     let c = cp::resolve(g("claim".into())).expect("the row's claim is one Core accepts");
     let n = u32::from_be_bytes(g("legs".into()).try_into().expect("a u32")) as usize;
@@ -88,10 +103,18 @@ pub fn fetch(f: &Fields, name: &str, closure: bool) -> (Trader, Vec<LegFetch>, P
     };
     let mut t = Fixed::default();
     for q in 1..=c.precommit_position {
-        t.append(&entry(q));
+        match real {
+            Some(r) => {
+                let e = r.entries[(q - 1) as usize].clone();
+                assert_eq!((e.position, e.genesis, e.device), (q, c.genesis, c.device), "the real register's entry at {q}");
+                t.append(&e);
+            }
+            None => t.append(&entry(q)),
+        }
     }
+    let network = real.map_or(NETWORK, |r| r.network);
     let [z, al] = cells(&c.fulfillment_id);
-    let p = Trader { network: NETWORK, genesis: c.genesis, device: c.device, position: c.precommit_position, key: c.key, history: t.root(), z, al };
+    let p = Trader { network, genesis: c.genesis, device: c.device, position: c.precommit_position, key: c.key, history: t.root(), z, al };
     let legs = c
         .legs
         .iter()
@@ -105,7 +128,9 @@ pub fn fetch(f: &Fields, name: &str, closure: bool) -> (Trader, Vec<LegFetch>, P
             closure,
         })
         .collect();
-    let authority = Authority {
+    let authority = if let Some(r) = real {
+        r.authority.clone()
+    } else { Authority {
         addr: [0xA1; 32],
         genesis: c.genesis,
         device: c.device,
@@ -116,7 +141,7 @@ pub fn fetch(f: &Fields, name: &str, closure: bool) -> (Trader, Vec<LegFetch>, P
         delegated_key: [0xA4; 64],
         dd: [0xA5; 32],
         td: [0xA6; 32],
-    };
+    } };
     let parent = Parent { history: t.root(), siblings: t.siblings(c.position), authority };
     (p, legs, parent)
 }
@@ -219,6 +244,11 @@ pub fn vaults(c: &cp::Resolved) -> ca::Vaults {
 
 /// The three whole runs of a row, each proof checked under 2^24 at the bound; the worst words.
 pub fn runs(f: &Fields, name: &str) -> (cp::Resolved, xp::Resolved, sp::Resolved, Parent, [Proven; 3], usize) {
+    runs_with(f, name, None)
+}
+
+/// [`runs`], the setups fetched under the real register `real` when given ([`fetch_with`]).
+pub fn runs_with(f: &Fields, name: &str, real: Option<&RealParent>) -> (cp::Resolved, xp::Resolved, sp::Resolved, Parent, [Proven; 3], usize) {
     let claim = f[format!("{name}_claim").as_str()];
     let e = f[format!("{name}_exercise").as_str()];
     let mut worst = 0;
@@ -249,7 +279,7 @@ pub fn runs(f: &Fields, name: &str) -> (cp::Resolved, xp::Resolved, sp::Resolved
     }
     // The rows whose setups are fetched under their references (the closure carries none): m_route, k_route and the
     // release routes (`sofi_release_keyed.bin`, rows `r_…`; `sofi_release_signed.bin`, rows `s_…`).
-    let (p, legs, parent) = fetch(f, name, !(matches!(name, "m_route" | "k_route") || name.starts_with("r_") || name.starts_with("s_")));
+    let (p, legs, parent) = fetch_with(f, name, !(matches!(name, "m_route" | "k_route") || name.starts_with("r_") || name.starts_with("s_")), real);
     let (sr, splan, so) = aggregation::sofi::setups::<StableProver>(&p, &legs).unwrap_or_else(|err| panic!("{name}: the setups: {err}"));
     for (k, (s, ms)) in so.stats.iter().enumerate() {
         let part = so.parts[k];
