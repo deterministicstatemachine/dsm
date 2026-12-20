@@ -752,6 +752,7 @@ fn ladder_forged_head(w: &ld::Head<'_>) -> ld::State {
         genesis: w.claim.genesis,
         device: w.claim.device,
         verdict: w.carry.verdict,
+        vtaken: false,
     }
 }
 
@@ -765,6 +766,7 @@ fn ingest_kind(i: &ld::Ingest) -> Option<EconomicKind> {
         ld::Ingest::Tp { .. } => EconomicKind::SofiTokenPolicySegment,
         ld::Ingest::Era { .. } => return None,
         ld::Ingest::Bal { .. } => EconomicKind::SofiBalancesSegment,
+        ld::Ingest::Verdict(_) => EconomicKind::SofiVerdictSegment,
     })
 }
 

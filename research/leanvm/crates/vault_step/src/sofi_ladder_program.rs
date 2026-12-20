@@ -32,6 +32,7 @@ use crate::sofi_object_program as obj;
 use crate::sofi_rv_program as rv;
 use crate::sofi_terms_program as tp;
 use crate::sofi_tpol_program as tq;
+use crate::sofi_verdict_program as vd;
 use crate::sofi_val_program::{self as vp, horner};
 use crate::sofi_ws_program as ws;
 use primitives::field::F128;
@@ -126,6 +127,15 @@ pub fn verdict_digest(f: &tp::Resolved) -> D32 {
     let fc = f.fact_cells();
     let mut v = cells(&h(TAG_VERDICT, &[])).to_vec();
     v.extend_from_slice(&fc[8..15]);
+    plain(&v)
+}
+
+/// The same digest from F_verdict's cells 4-10 (K_verdict, the outcome's four cells and g^len): what the verdict arm
+/// (`ld_verdict`) holds to the carry's Dv.
+pub fn verdict_digest_of_verdict(f: &vd::Resolved) -> D32 {
+    let fc = f.fact_cells();
+    let mut v = cells(&h(TAG_VERDICT, &[])).to_vec();
+    v.extend_from_slice(&fc[4..11]);
     plain(&v)
 }
 
@@ -306,6 +316,8 @@ pub struct State {
     pub device: D32,
     /// The carry's Dv (cells 30-31).
     pub verdict: D32,
+    /// Whether F_verdict was taken (cell 32; taken twice is not taken).
+    pub vtaken: bool,
 }
 
 impl State {
@@ -320,6 +332,7 @@ impl State {
         for d in [&self.balances, &self.genesis, &self.device, &self.verdict] {
             v.extend(cells(d));
         }
+        v.push(int(u64::from(self.vtaken)));
         v.resize(36, zero());
         v
     }
@@ -420,6 +433,7 @@ pub fn head(w: &Head<'_>) -> Result<State, Refused> {
         genesis: c.genesis,
         device: c.device,
         verdict: k.verdict,
+        vtaken: false,
     })
 }
 
@@ -439,6 +453,8 @@ pub enum Ingest {
     Era { vault: D32 },
     /// F_bal and the facts it took, in order.
     Bal { f: bl::Resolved, list: Vec<D32> },
+    /// A signed escrow leg's verdict (F_verdict, mark 43).
+    Verdict(vd::Resolved),
 }
 
 /// Every comparison an ingest node makes, in the guest's order, and the state after it.
@@ -497,6 +513,11 @@ pub fn apply(s: &State, i: &Ingest) -> Result<State, Refused> {
             }
         }
         Ingest::Tp { .. } | Ingest::Era { .. } => {}
+        Ingest::Verdict(f) => {
+            if verdict_digest_of_verdict(f) != s.verdict {
+                return Err("the carry's verdict digest (Dv) is not the verdict's K_verdict and outcome");
+            }
+        }
         Ingest::Bal { f, list } => {
             if f.genesis != s.genesis || f.device != s.device || f.items != s.balances || s.bal {
                 return Err("F_bal is not of P's trader over the exercise's balances");
@@ -572,6 +593,7 @@ pub fn apply_unchecked(s: &State, i: &Ingest) -> State {
             n.r_bal = list.iter().fold(one(), |p, d| p * (z + bal_element(al, d)));
             n.bal = true;
         }
+        Ingest::Verdict(_) => n.vtaken = !s.vtaken,
     }
     n
 }
@@ -592,6 +614,12 @@ pub fn discharge(k: &ca::Carry, s: &State) -> Result<ca::Carry, Refused> {
     }
     if !s.rv || !s.bal {
         return Err("F_rv and F_bal are taken");
+    }
+    if s.verdict != k.verdict {
+        return Err("the ladder is another carry's");
+    }
+    if s.verdict != [0; 32] && !s.vtaken {
+        return Err("a signed escrow leg's verdict is taken once");
     }
     let mut out = k.clone();
     out.owed = if s.az { [0; 32] } else { kal(&k.owed) };
@@ -672,6 +700,7 @@ fn arm(i: &Ingest) -> usize {
         Ingest::Tp { .. } => 4,
         Ingest::Era { .. } => 5,
         Ingest::Bal { .. } => 6,
+        Ingest::Verdict(_) => 7,
     }
 }
 
@@ -685,6 +714,7 @@ pub fn fact_of(i: &Ingest) -> Option<D32> {
         Ingest::Tp { f, .. } => f.fact(),
         Ingest::Era { .. } => return None,
         Ingest::Bal { f, .. } => f.fact(),
+        Ingest::Verdict(f) => f.fact(),
     })
 }
 
@@ -698,15 +728,16 @@ pub fn fact_mark(i: &Ingest) -> Option<u64> {
         Ingest::Tp { .. } => 27,
         Ingest::Era { .. } => return None,
         Ingest::Bal { .. } => bl::MARK,
+        Ingest::Verdict(_) => vd::MARK,
     })
 }
 
 /// An ingest node's hints (`ld_ingest`), the children's indices (the ladder state, the fact's run) given.
 pub fn ingest_hints(i: &Ingest, prev: F128, fact: Option<F128>) -> Vec<(String, Vec<F128>)> {
-    let mut bits = vec![zero(); 7];
+    let mut bits = vec![zero(); 8];
     bits[arm(i)] = one();
     let mut out: Vec<(String, Vec<F128>)> =
-        ["ld_irv", "ld_iws", "ld_iob", "ld_ite", "ld_itp", "ld_iera", "ld_ibal"].iter().zip(bits).map(|(n, b)| (n.to_string(), vec![b])).collect();
+        ["ld_irv", "ld_iws", "ld_iob", "ld_ite", "ld_itp", "ld_iera", "ld_ibal", "ld_ivd"].iter().zip(bits).map(|(n, b)| (n.to_string(), vec![b])).collect();
     out.push(("ld_prev".to_string(), vec![prev]));
     if let Some(x) = fact {
         out.push(("ld_fact".to_string(), vec![x]));
@@ -753,6 +784,7 @@ pub fn ingest_hints(i: &Ingest, prev: F128, fact: Option<F128>) -> Vec<(String, 
             out.push(("ld_bl".to_string(), l));
             out.push(("ld_bm".to_string(), (0..BMAX).map(|j| int(u64::from(j < list.len()))).collect()));
         }
+        Ingest::Verdict(f) => out.push(("ld_fvd".to_string(), f.fact_cells())),
     }
     out
 }

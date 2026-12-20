@@ -19,7 +19,8 @@
 # The state (mark 41): 2 owed, 4 the anchor, 6 z, 7 al, 8 acc, 9 F_val's FP_ev, 10 g^branch, 11 F_val's outcome
 # element, 12 P_0, 13 P_1, 14 g^cores, 15 objects required, 16 supplied, 17 F_bal's list, 18 facts taken, 19 F_rv
 # taken, 20 F_bal taken, 21 every attempt zero, 22 g^legs, 24 the balances digest, 26 G, 28 DevID, 30 the carry's Dv
-# (its cells 36-37, held to signed terms taken); zeros at 23, 32-37.
+# (its cells 36-37, held to signed terms taken), 32 the verdict taken (F_verdict held to Dv, `ld_verdict`); zeros at
+# 23, 33-37. The discharge requires the verdict taken whenever Dv is not zero (a signed escrow leg).
 # ======================================================================== sofi ladder: constants
 LD_KANC0 = LD_KANC0_PLACEHOLDER
 LD_KANC1 = LD_KANC1_PLACEHOLDER
@@ -527,6 +528,32 @@ def ld_terms(kb, cv, ncg, c, u):
     return
 
 
+def ld_verdict(kb, cv, ncg, c, u):
+    # A signed escrow leg's verdict (F_verdict's whole run, mark 43: its signatures verified, Core's verdict_authority
+    # by constraint): its K_verdict and outcome are the carry's Dv's (state cells 30-31), so its table is the signed
+    # terms' (tau derives K_verdict) and its outcome the release's. It gives piece 4 no element.
+    fv = HeapBuf(13)
+    vb = HeapBuf(11)
+    x = hint_witness("ld_fact")
+    cf = ca_child(cv, ncg, x, 43)
+    hint_witness(fv[1:12], "ld_fvd")
+    ca_open(kb, cf, fv, 11, VD_KFACT0, VD_KFACT1)
+    vb[1] = 0
+    vb[GEN] = LD_KVER0
+    vb[GEN ** 2] = LD_KVER1
+    for i in unroll(0, 7):
+        vb[GEN ** (3 + i)] = fv[GEN ** (5 + i)]
+    vb[GEN ** 10] = 0
+    v0, v1 = ss_hash(kb, vb, GEN ** (16 * 9))
+    assert v0 == c[GEN ** 30]
+    assert v1 == c[GEN ** 31]
+    for i in unroll(0, 5):
+        u[GEN ** i] = 1
+    u[GEN ** 5] = 0
+    u[GEN ** 6] = 0
+    return
+
+
 def ld_tp(kb, cv, ncg, c, u):
     # A token's policy (F_tp, 5 cells: 1 key, 3 the commit, 5 g^transferable): piece 4's token element (18, the
     # vault, the token, g^0 permitted or g^2 not transferable).
@@ -673,7 +700,10 @@ def ld_ingest(cv, ncg, own):
     ibal = hint_witness("ld_ibal")
     assert ibal * ibal == ibal
     assert ibal * (irv + iws + iob + ite + itp + iera) == 0
-    assert irv + iws + iob + ite + itp + iera + ibal == 1
+    ivd = hint_witness("ld_ivd")
+    assert ivd * ivd == ivd
+    assert ivd * (irv + iws + iob + ite + itp + iera + ibal) == 0
+    assert irv + iws + iob + ite + itp + iera + ibal + ivd == 1
     # What the fact multiplies in: 0 acc, 1 objects required, 2 supplied, 3 F_bal's list, 4 facts taken; 5 F_rv
     # taken, 6 F_bal taken.
     if irv == 1:
@@ -688,6 +718,8 @@ def ld_ingest(cv, ncg, own):
         ld_tp(kb, cv, ncg, c, u)
     elif iera == 1:
         ld_era(c, u)
+    elif ivd == 1:
+        ld_verdict(kb, cv, ncg, c, u)
     else:
         ld_bal(kb, cv, ncg, c, u)
     own[GEN ** 0] = 41
@@ -703,7 +735,10 @@ def ld_ingest(cv, ncg, own):
     own[GEN ** 18] = c[GEN ** 18] * u[GEN ** 4]
     own[GEN ** 19] = c[GEN ** 19] + u[GEN ** 5]
     own[GEN ** 20] = c[GEN ** 20] + u[GEN ** 6]
-    for i in unroll(21, EC_CELLS):
+    for i in unroll(21, 32):
+        own[GEN ** i] = c[GEN ** i]
+    own[GEN ** 32] = c[GEN ** 32] + ivd
+    for i in unroll(33, EC_CELLS):
         own[GEN ** i] = c[GEN ** i]
     return
 
@@ -732,6 +767,11 @@ def ld_disch(cv, ncg, own):
     assert l[GEN ** 17] == l[GEN ** 18]
     assert l[GEN ** 19] == 1
     assert l[GEN ** 20] == 1
+    # A signed escrow leg (Dv not zero): its verdict taken, once.
+    assert l[GEN ** 30] == k[GEN ** 36]
+    assert l[GEN ** 31] == k[GEN ** 37]
+    assert (l[GEN ** 32] + 1) * l[GEN ** 30] == 0
+    assert (l[GEN ** 32] + 1) * l[GEN ** 31] == 0
     ow = StackBuf(2)
     if l[GEN ** 21] == 1:
         ow[0] = 0

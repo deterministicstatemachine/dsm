@@ -527,12 +527,16 @@ fn the_economic_program_is_pinned() {
 /// segment holding its bytes, Core's `verdict_authority` by constraint. `sp_m = ... + 56 sp_rv + 59 sp_vd`, at most one
 /// piece. 351,518 instructions (357,497 compiled for 2^19). Was
 /// 4f2304848c3f25d5c0c5f7fa1110306f9cbcf5e99932768a51c0f8ab1b1358d7.
+///
+/// Re-pinned for the ladder's verdict arm (`ld_verdict`, flag `ld_ivd`): F_verdict's K_verdict and outcome are the
+/// carry's Dv, state cell 32 the verdict taken; the discharge requires it whenever Dv is not zero. 351,638 instructions
+/// (357,617 compiled for 2^19). Was 150462d2dd418cc2d12208e3e0fbfb48de9ee11d2e260cdffbf3bbf28b58f09e.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "150462d2dd418cc2d12208e3e0fbfb48de9ee11d2e260cdffbf3bbf28b58f09e";
+const THIRD_PROGRAM_IV: &str = "e704758a5f1d30e6bc1907ca9ab66e47aaccfd1d1e39f54b6fb025f827933240";
 
 const SECOND_PROGRAM_IV: &str = "e2991da8a2b620f20de3ec323c0fd5651f3295f9795c94fa3c80b70c4eedfddf";
 
