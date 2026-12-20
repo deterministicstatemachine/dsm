@@ -861,7 +861,8 @@ fn ladder_ingest_hints(
         (None, None, None) => true,
         _ => false,
     };
-    if !fact_ok {
+    // A forging prover hands any child (a test sees the guest refuse it).
+    if !fact_ok && !unchecked_now() {
         return Err(AggregateError::InvalidInput("a ladder ingest node's second child is its fact's whole run"));
     }
     slot_flags(push, [false; 7], [false, true, false]);

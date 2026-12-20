@@ -562,14 +562,14 @@ fn the_economic_program_is_pinned() {
 /// piece): a value's refusal at a cell kind, its leading bytes no head the kind's recognizer reads on, read in segments
 /// to F_refusal (the kind's namespace, the value's entry id); and the ladder's refusal arm (`ld_refusal`, flag `ld_irf`,
 /// 10): F_refusal's id folded into state cells 35-36 as F_cell folds its refusals owed, its kind in cell 37; `ld_cell`
-/// requires F_cell's refusals owed to equal that fold, of its kind, and clears both. 366,651 instructions (372,630
+/// requires F_cell's refusals owed to equal that fold, of its kind, and clears both. 366,664 instructions (372,643
 /// compiled for 2^19). Was 09d1f97acdb9227047302cb072fab24b16d9b23932615e871a8187ac878f4fc3.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "429c846e343ddfd7865584afaa14f78097dc2cd15c8509937462641260a284fe";
+const THIRD_PROGRAM_IV: &str = "712e485cecb46896909302c6c195c7377ff54c56701ff8812ea9a71afda11429";
 
 const SECOND_PROGRAM_IV: &str = "e2991da8a2b620f20de3ec323c0fd5651f3295f9795c94fa3c80b70c4eedfddf";
 

@@ -25,11 +25,19 @@
 //! envelope, `Ingest::Claim`; F_verdict's verdict, `Ingest::Verdict`) multiplies `(z + tie)` into the cells owed and
 //! the cell's ingest divides `(z + tie)` of its value id out, so the discharge holds the two ids equal.
 //!
+//! Refusals (mark 44): a cell whose leader holds earlier position-0 copies owes their values refused (F_cell's
+//! refusals owed, folded in arrival order). Each is discharged by F_refusal of that value at the cell's kind
+//! (`Ingest::Refusal`, the refusal reader: its leading bytes are no head the kind's recognizer reads on), taken just
+//! before the cell: the refusals taken fold into state cells 35-36 as F_cell folds them, their kind in cell 37, and the
+//! cell's ingest requires its refusals owed to be exactly those, of its kind, then clears them. A refusal never counts
+//! as a cell's value: the cell's own F_cell still binds the value Core accepts.
+//!
 //! The ladder state (mark 41, cells after mark and cell 1): 2 owed, 4 the anchor (the carry's, by which the
 //! discharge finds it), 6 z, 7 al, 8 acc, 9 F_val's FP_ev, 10 g^branch, 11 F_val's outcome element, 12 P_0, 13 P_1,
 //! 14 g^cores, 15 objects required, 16 supplied, 17 F_bal's facts (its list), 18 facts supplied, 19 F_rv taken, 20
 //! F_bal taken, 21 every attempt zero, 22 g^legs, 23 the cells owed, 24 the balances digest, 26 G, 28 DevID, 30 the
-//! carry's Dv, 32 the verdict taken, 33 the carry's claim (its cell-entry id, K_root's value); zeros from 35.
+//! carry's Dv, 32 the verdict taken, 33 the carry's claim (its cell-entry id, K_root's value), 35 the refusals taken
+//! since the last cell, 37 their kind.
 use crate::program::{cells, gp, literal};
 use crate::reference::{D32, h};
 use crate::sofi_bal_program as bl;

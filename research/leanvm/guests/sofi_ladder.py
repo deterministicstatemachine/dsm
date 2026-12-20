@@ -1093,13 +1093,9 @@ def ld_ingest(cv, ncg, own):
     # taken, 6 F_bal taken.
     # dv: what the cells owed (cell 23) are multiplied by: 1 / ((z + its element) (z + tie)) for F_cell, a tie for
     # F_verdict and F_claim, else 1.
-    # rf: the refusals taken after this node (state cells 35-36) and their kind (37): kept, cleared by a cell, folded
-    # by a refusal.
+    # rq: a refusal's fold and kind (written by the refusal arm only).
     dv = StackBuf(1)
-    rf = StackBuf(3)
-    rf[0] = c[GEN ** 35]
-    rf[1] = c[GEN ** 36]
-    rf[2] = c[GEN ** 37]
+    rq = StackBuf(3)
     if irv == 1:
         ld_rv(kb, cv, ncg, c, u)
         dv[0] = 1
@@ -1127,15 +1123,12 @@ def ld_ingest(cv, ncg, own):
         dv[0] = ld_claim(kb, cv, ncg, c, u)
     elif irf == 1:
         r0, r1, r2 = ld_refusal(kb, cv, ncg, c, u)
-        rf[0] = r0
-        rf[1] = r1
-        rf[2] = r2
+        rq[0] = r0
+        rq[1] = r1
+        rq[2] = r2
         dv[0] = 1
     else:
         dv[0] = ld_cell(kb, cv, ncg, c, u)
-        rf[0] = 0
-        rf[1] = 0
-        rf[2] = 0
     own[GEN ** 0] = 41
     own[GEN ** 1] = 0
     for i in unroll(2, 8):
@@ -1157,9 +1150,20 @@ def ld_ingest(cv, ncg, own):
     own[GEN ** 32] = c[GEN ** 32] + ivd
     own[GEN ** 33] = c[GEN ** 33]
     own[GEN ** 34] = c[GEN ** 34]
-    own[GEN ** 35] = rf[0]
-    own[GEN ** 36] = rf[1]
-    own[GEN ** 37] = rf[2]
+    # The refusals taken after this node (state cells 35-36) and their kind (37): folded by a refusal, cleared by a
+    # cell, else kept.
+    if irf == 1:
+        own[GEN ** 35] = rq[0]
+        own[GEN ** 36] = rq[1]
+        own[GEN ** 37] = rq[2]
+    elif ice == 1:
+        own[GEN ** 35] = 0
+        own[GEN ** 36] = 0
+        own[GEN ** 37] = 0
+    else:
+        own[GEN ** 35] = c[GEN ** 35]
+        own[GEN ** 36] = c[GEN ** 36]
+        own[GEN ** 37] = c[GEN ** 37]
     return
 
 
