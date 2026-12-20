@@ -37,7 +37,7 @@ pub struct Store {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Owed {
     pub position: u64,
-    /// [`OWED_CARRY`] or [`OWED_OBJECTS`].
+    /// [`OWED_CARRY`], [`OWED_WITNESS`] or [`OWED_OBJECTS`].
     pub what: String,
     pub locator: [u8; 32],
     pub record: Vec<u8>,
@@ -45,6 +45,8 @@ pub struct Owed {
 
 /// An owed carry record, published under the carry locator.
 pub const OWED_CARRY: &str = "carry";
+/// An owed history witness record (the siblings of the next position), published under the witness locator.
+pub const OWED_WITNESS: &str = "witness";
 /// An owed debit objects record, published under the objects locator.
 pub const OWED_OBJECTS: &str = "objects";
 
@@ -205,17 +207,19 @@ impl Store {
     }
 
     /// Keeps this device's carry at `position` and the history witness for `position + 1`, and lets go of carries
-    /// and witnesses no later merge reads.
-    /// `path` is the nodes on `position`'s path once its leaf is written: every kept setup's siblings are brought up
-    /// to date with it; `setup` (a setup step's own siblings) is kept from here on.
+    /// and witnesses no later merge or setup reads.
+    /// `path` is the nodes on `position`'s path once its leaf is written (none after a restore, which keeps no setup): every kept setup's siblings are brought up
+    /// to date with it; `setup` (the leaf a setup step names, the position before it, with its siblings already brought up
+    /// to date with `position`) is kept from here on. The witness this position's merge used is kept beside the next
+    /// one, for a setup at the next position to name this one.
     pub fn put_carry(
         &mut self,
         position: u64,
         kind: &str,
         node: &[u8],
         next_history: &[u8],
-        path: &[[u8; 32]],
-        setup: Option<&[u8]>,
+        path: Option<&[[u8; 32]]>,
+        setup: Option<(u64, &[u8])>,
     ) -> Result<(), String> {
         let tx = self.conn.transaction().map_err(sql)?;
         let kept: Vec<(i64, Vec<u8>)> = {
@@ -223,20 +227,21 @@ impl Store {
             let rows = stmt.query_map(params![i64_of(position)?], |r| Ok((r.get(0)?, r.get(1)?))).map_err(sql)?;
             rows.collect::<Result<_, _>>().map_err(sql)?
         };
-        for (at, bytes) in kept {
-            let at_u = u64::try_from(at).map_err(|e| format!("a kept setup's position {at}: {e}"))?;
-            let mut siblings = super::history::from_bytes(&bytes)?;
+        for (at, bytes) in &kept {
+            let path = path.ok_or(format!("no path of position {position} to bring the {} kept setups up to date with", kept.len()))?;
+            let at_u = u64::try_from(*at).map_err(|e| format!("a kept setup's position {at}: {e}"))?;
+            let mut siblings = super::history::from_bytes(bytes)?;
             super::history::track(&mut siblings, at_u, position, path);
             tx.execute(
                 "UPDATE econ_setup SET siblings = ?2 WHERE position = ?1",
-                params![at, super::history::to_bytes(&siblings)],
+                params![*at, super::history::to_bytes(&siblings)],
             )
             .map_err(sql)?;
         }
-        if let Some(own) = setup {
+        if let Some((at, own)) = setup {
             tx.execute(
                 "INSERT OR REPLACE INTO econ_setup(position, siblings) VALUES(?1, ?2)",
-                params![i64_of(position)?, own],
+                params![i64_of(at)?, own],
             )
             .map_err(sql)?;
         }
@@ -252,7 +257,7 @@ impl Store {
         .map_err(sql)?;
         let keep_from = i64_of(position.saturating_sub(CARRIES_KEPT - 1))?;
         tx.execute("DELETE FROM econ_carry WHERE position < ?1", params![keep_from]).map_err(sql)?;
-        tx.execute("DELETE FROM econ_history WHERE position < ?1", params![i64_of(position + 1)?]).map_err(sql)?;
+        tx.execute("DELETE FROM econ_history WHERE position < ?1", params![i64_of(position)?]).map_err(sql)?;
         tx.commit().map_err(sql)
     }
 

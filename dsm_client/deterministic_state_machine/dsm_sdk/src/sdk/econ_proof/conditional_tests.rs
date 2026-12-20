@@ -132,12 +132,13 @@ fn creation_rest(f: &Fields, r: &str) -> [D32; 10] {
     [i.root_prev, step.witness.root, m.addr, sc.operation_digest, sc.c_dsm_plus, step.sign_digest, m.successor_addr, m.authority_position, m.authority_addr, m.witness_addr]
 }
 
-/// What T's device keeps as it writes t1..t7, as the job keeps it: the witness for its next merge, and each setup's
-/// siblings from the setup on, brought up to date with every later position written (`history::track`). Checked here
+/// What T's device keeps as it writes t1..t7, as the job keeps it: the witness for its next merge, and the siblings of
+/// the leaf each setup names (the position before it) from the setup on, brought up to date with every later position written (`history::track`). Checked here
 /// against T's whole history tree, built for the test alone.
 fn kept_siblings(carries: &BTreeMap<String, Node>, o: &Fields) -> (Vec<D32>, BTreeMap<u64, Vec<D32>>) {
     let t = ["t1", "t2", "t3", "t4", "t5", "t6", "t7"];
     let mut witness = history::first();
+    let mut before = history::first();
     let mut kept: BTreeMap<u64, Vec<D32>> = BTreeMap::new();
     let mut whole = vs::history::Fixed::default();
     for r in t {
@@ -146,9 +147,14 @@ fn kept_siblings(carries: &BTreeMap<String, Node>, o: &Fields) -> (Vec<D32>, BTr
         for (at, siblings) in kept.iter_mut() {
             history::track(siblings, *at, entry.position, &path);
         }
+        // A setup names the position before it: that leaf's siblings, from the witness its own merge used.
         if field(o, r, "kind") == b"setup" {
-            kept.insert(entry.position, witness.clone());
+            let named = entry.position - 1;
+            let mut siblings = before.clone();
+            history::track(&mut siblings, named, entry.position, &path);
+            kept.insert(named, siblings);
         }
+        before = witness.clone();
         witness = history::next(&witness, &entry).expect("the next witness");
         whole.append(&entry);
     }

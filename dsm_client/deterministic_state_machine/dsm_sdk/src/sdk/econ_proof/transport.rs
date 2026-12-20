@@ -39,6 +39,19 @@ pub const NS_RESERVE_BUNDLE: TaggedHashDomain<'static> = TaggedHashDomain::from_
 pub const NS_RESERVE_LOCATOR: TaggedHashDomain<'static> =
     TaggedHashDomain::from_static(b"DSM/economic-proof/reserve-locator/v1");
 
+/// The history witness record's object namespace: the siblings of leaf `q + 1` under a device's history at `q`,
+/// published beside its carry at `q`, so a restore reads its head alone. A reader takes them only if they fold to the
+/// history the head carry states.
+pub const NS_WITNESS: TaggedHashDomain<'static> = TaggedHashDomain::from_static(b"DSM/economic-proof/history-witness/v1");
+/// The index namespace a history witness record's address is appended under.
+pub const NS_WITNESS_LOCATOR: TaggedHashDomain<'static> =
+    TaggedHashDomain::from_static(b"DSM/economic-proof/history-witness-locator/v1");
+
+/// The locator of the history witness a device publishes with its carry at `position`.
+pub fn witness_locator(genesis: &D32, device: &D32, position: u64) -> D32 {
+    locator_in(NS_WITNESS_LOCATOR, genesis, device, position)
+}
+
 /// The locator of the objects of the payer's debit at `position`.
 pub fn objects_locator(genesis: &D32, device: &D32, position: u64) -> D32 {
     locator_in(NS_OBJECTS_LOCATOR, genesis, device, position)
@@ -54,6 +67,11 @@ pub struct Published {
 /// Put the carry record at every member and append its address under the payer's locator.
 pub async fn publish(set: &StorageSet, locator: &D32, record: &[u8]) -> Result<Published, DsmError> {
     publish_under(set, NS_BUNDLE, NS_LOCATOR, locator, record).await
+}
+
+/// Put a history witness record at every member and append its address under its witness locator.
+pub async fn publish_witness(set: &StorageSet, locator: &D32, record: &[u8]) -> Result<Published, DsmError> {
+    publish_under(set, NS_WITNESS, NS_WITNESS_LOCATOR, locator, record).await
 }
 
 /// Put the debit objects record at every member and append its address under the payer's objects locator.
@@ -94,6 +112,20 @@ pub struct Found<T> {
     pub read: usize,
     /// Why each other candidate was passed over.
     pub passed_over: Vec<String>,
+}
+
+/// The history witnesses under `locator`: every candidate that decodes as one, in index order. Which of them folds to
+/// the head carry's history is the reader's check.
+pub async fn witness_candidates(set: &StorageSet, locator: &D32) -> Result<Found<Vec<D32>>, DsmError> {
+    let (all, read, passed_over) = read_under(set, NS_WITNESS_LOCATOR, locator).await?;
+    let mut found = Found { records: Vec::new(), read, passed_over };
+    for bytes in all {
+        match super::history::from_bytes(&bytes) {
+            Ok(siblings) => found.records.push((siblings, bytes.len())),
+            Err(why) => found.passed_over.push(format!("not a history witness: {why}")),
+        }
+    }
+    Ok(found)
 }
 
 /// The carries under `locator`.

@@ -609,18 +609,19 @@ fn carried_statement(n: &Node) -> econ_aggregation::EconomicStatement {
 }
 
 #[test]
-fn the_store_keeps_the_latest_carries_and_one_witness() {
+fn the_store_keeps_the_latest_carries_and_the_last_two_witnesses() {
     let dir = tempfile::tempdir().expect("a directory");
     let mut store = super::store::Store::open(dir.path()).expect("the store");
     let witness = history::to_bytes(&history::first());
     for q in 1..=5u64 {
-        store.put_carry(q, "debit", &[q as u8; 4], &witness, &history::first(), None).expect("kept");
+        store.put_carry(q, "debit", &[q as u8; 4], &witness, None, None).expect("kept");
     }
     assert_eq!(store.carry_at(5).expect("read"), Some(vec![5; 4]));
     assert_eq!(store.carry_at(4).expect("read"), Some(vec![4; 4]));
     assert_eq!(store.carry_at(3).expect("read"), None);
     assert_eq!(store.history_for(6).expect("read"), Some(witness));
-    assert_eq!(store.history_for(5).expect("read"), None);
+    assert_eq!(store.history_for(5).expect("read"), Some(history::to_bytes(&history::first())));
+    assert_eq!(store.history_for(4).expect("read"), None);
     let mut row = super::store::MetricsRow::new("payee", 7);
     row.reason = "the payer's carry is missing".into();
     store.record(&row).expect("recorded");

@@ -410,6 +410,7 @@ async fn publish_record(set: &crate::sdk::storage_set::StorageSet, owed: &store:
     let published = match owed.what.as_str() {
         store::OWED_CARRY => transport::publish(set, &owed.locator, &owed.record).await,
         store::OWED_OBJECTS => transport::publish_objects(set, &owed.locator, &owed.record).await,
+        store::OWED_WITNESS => transport::publish_witness(set, &owed.locator, &owed.record).await,
         other => return Err(format!("a record of unknown kind {other} at position {}", owed.position)),
     }
     .map_err(|e| format!("publishing the {} at position {}: {e}", owed.what, owed.position))?;
@@ -464,16 +465,28 @@ fn publish_kept(job: &Job, records: Vec<store::Owed>) -> String {
     }
 }
 
-/// This device's carry record at the job's position, owed under its own locator until a member takes it: the debit's
+/// This device's carry record at the job's position, owed under its own locator until a member takes it (the debit's
 /// for its payee, a credit's for its payer's check of the release, and each the device's own to recover after a
-/// restore.
-fn own_carry_record(job: &Job, record: Vec<u8>) -> store::Owed {
-    store::Owed {
-        position: job.position,
-        what: store::OWED_CARRY.to_string(),
-        locator: transport::locator(&job.genesis, &job.device, job.position),
-        record,
-    }
+/// restore), and the history witness for the next position kept with it, owed under the witness locator: a restore
+/// takes the head carry and that witness, folded to the carry's history, and reads no earlier position.
+fn own_records(job: &Job, record: Vec<u8>) -> Result<Vec<store::Owed>, String> {
+    let next = job.position.checked_add(1).ok_or("a position past every position")?;
+    let witness = store::at(&job.store, |s| s.history_for(next))?
+        .ok_or(format!("no history witness kept for position {next}"))?;
+    Ok(vec![
+        store::Owed {
+            position: job.position,
+            what: store::OWED_CARRY.to_string(),
+            locator: transport::locator(&job.genesis, &job.device, job.position),
+            record,
+        },
+        store::Owed {
+            position: job.position,
+            what: store::OWED_WITNESS.to_string(),
+            locator: transport::witness_locator(&job.genesis, &job.device, job.position),
+            record: witness,
+        },
+    ])
 }
 
 /// The kind a resolved SoFi position's conditional carry (the third program's) is kept as.
@@ -729,9 +742,9 @@ fn keep(job: &Job, kind: &str, carry: &Node, witness: &[D32], s: &econ_aggregati
     keep_with(job, kind, carry, witness, s, None)
 }
 
-/// [`keep`] for a SoFi step, its successor evidence given: a setup's own siblings are kept from here on, and the
-/// conditional carry that later reads the setup takes them, under the history at its P, without reading any earlier
-/// position's entry.
+/// [`keep`] for a SoFi step, its successor evidence given: for a setup, the siblings of the leaf it names are kept from
+/// here on, and the conditional carry that later reads the setup takes them, under the history at its P, without
+/// reading any earlier position's entry.
 fn keep_with(
     job: &Job,
     kind: &str,
@@ -744,8 +757,23 @@ fn keep_with(
     let entry = history::entry_of(s);
     let next = history::next(witness, &entry)?;
     let path = history::path(witness, &entry)?;
-    let own = sofi_successor.filter(|e| is_setup(e)).map(|_| history::to_bytes(witness));
-    store::at(&job.store, |st| st.put_carry(job.position, kind, &node, &history::to_bytes(&next), &path, own.as_deref()))?;
+    // A setup names the position before it (Core: the body's position is the predecessor's), whose claim is the
+    // setup's claim reference: that leaf's siblings, from the witness its own merge used, brought up to date with this
+    // position's path.
+    let own = match sofi_successor.filter(|e| is_setup(e)) {
+        Some(_) => {
+            let named = job.position.checked_sub(1).ok_or("a setup at the register's first position")?;
+            let bytes = store::at(&job.store, |st| st.history_for(named))?
+                .ok_or(format!("no history witness kept for position {named}, the one the setup names"))?;
+            let mut siblings = history::from_bytes(&bytes)?;
+            history::track(&mut siblings, named, job.position, &path);
+            Some((named, history::to_bytes(&siblings)))
+        }
+        None => None,
+    };
+    store::at(&job.store, |st| {
+        st.put_carry(job.position, kind, &node, &history::to_bytes(&next), Some(&path), own.as_ref().map(|(at, b)| (*at, b.as_slice())))
+    })?;
     Ok(node.len() as u64)
 }
 
@@ -857,7 +885,9 @@ fn debit(job: &Job, own: &Own) -> Outcome {
         // proves its credit from both.
         let objects_at = transport::objects_locator(&job.genesis, &job.device, position);
         let objects = store::Owed { position, what: store::OWED_OBJECTS.to_string(), locator: objects_at, record: objects };
-        row.reason = publish_kept(job, vec![own_carry_record(job, record), objects]);
+        let mut records = own_records(job, record)?;
+        records.push(objects);
+        row.reason = publish_kept(job, records);
         Ok(())
     })();
     row.stages = rec.stages;
@@ -957,7 +987,7 @@ fn credit(job: &Job, own: &Own, payer_genesis: D32, payer_device: D32, payer_pos
         row.carry_bytes = keep(job, "credit", &carry, &witness, &s)?;
         // Published under this device's own locator: the payer checks the release of its payment through it.
         let record = bind::encode_carry(&carry)?;
-        row.reason = publish_kept(job, vec![own_carry_record(job, record)]);
+        row.reason = publish_kept(job, own_records(job, record)?);
         Ok(())
     })();
     row.stages = rec.stages;
@@ -988,7 +1018,7 @@ fn creation(job: &Job, own: &Own) -> Outcome {
         let s = own_check(&carry, &native_own(job, own), "creator", &mut row)?;
         row.carry_bytes = keep(job, "creation", &carry, &witness, &s)?;
         let record = bind::encode_carry(&carry)?;
-        row.reason = publish_kept(job, vec![own_carry_record(job, record)]);
+        row.reason = publish_kept(job, own_records(job, record)?);
         Ok(())
     })();
     row.stages = rec.stages;
@@ -1014,7 +1044,7 @@ fn sofi(job: &Job, own: &Own) -> Outcome {
         let s = own_check(&carry, &native_own(job, own), "sofi", &mut row)?;
         row.carry_bytes = keep_with(job, "sofi", &carry, &witness, &s, Some(&own.successor))?;
         let record = bind::encode_carry(&carry)?;
-        row.reason = publish_kept(job, vec![own_carry_record(job, record)]);
+        row.reason = publish_kept(job, own_records(job, record)?);
         Ok(())
     })();
     row.stages = rec.stages;
@@ -1064,7 +1094,7 @@ fn conditional(job: &Job, c: &super::resolved::Capture) -> Outcome {
         let read: Vec<u64> = c.legs.iter().map(|l| l.setup_position).collect();
         store::at(&job.store, |st| st.release_setups(&read))?;
         row.bundle_bytes = record.len() as u64;
-        row.reason = publish_kept(job, vec![own_carry_record(job, record)]);
+        row.reason = publish_kept(job, own_records(job, record)?);
         Ok(())
     })();
     row.stages = rec.stages;
@@ -1232,7 +1262,7 @@ fn faucet(job: &Job, own: &Own, src: &CreditSourceNativeReserveRelease) -> Outco
         let s = own_check(&carry, &native_own(job, own), "faucet", &mut row)?;
         row.carry_bytes = keep(job, "faucet", &carry, &witness, &s)?;
         let record = bind::encode_carry(&carry)?;
-        row.reason = publish_kept(job, vec![own_carry_record(job, record)]);
+        row.reason = publish_kept(job, own_records(job, record)?);
         Ok(())
     })();
     row.stages = rec.stages;

@@ -8,14 +8,10 @@
 //!   with the economic engine, owes nothing and states this device's genesis, device and register set, the head's root,
 //!   and the entry digest of the claim the register holds at the head (read from the register itself, by the claim
 //!   reference the restore's replay admitted).
-//! - The history witness for the next position: the 32 siblings of the next leaf in the register's fixed history tree.
-//!   They follow from every position's entry (its position, claim and root), so each earlier position's entry is taken
-//!   from the statement of the carry published under its locator whose root is the one the replay admitted there, and
-//!   the siblings rebuilt from them are kept only when they fold, with the next leaf empty, to the history root the
-//!   verified head carry states. That fold authenticates every entry read; an entry a carry did not publish cannot be
-//!   rebuilt, and the recovery says which position is missing. Every step kind the prover carries publishes its carry
-//!   under the device's own locator (a debit or a burn with its objects, a credit, a faucet claim at any position, a
-//!   token creation), so the entries of all of them are read the same way, and the head may be any of them.
+//! - The history witness for the next position: the 32 siblings of the next leaf in the register's fixed history tree,
+//!   which the device published with its head carry under its witness locator. They are kept only when they fold, with
+//!   the next leaf empty, to the history root the verified head carry states; that fold authenticates them. No earlier
+//!   position's carry or entry is read.
 //!
 //! Nothing here accepts anything: acceptance stays Core's, through carries, and a recovered carry is only the parent the
 //! device's next carry is proven from.
@@ -76,18 +72,6 @@ fn position_of(a: &AdmittedEconomicPosition) -> u64 {
     }
 }
 
-/// The root a position of the replayed register installed: a single-root position's, or the root a resolved SoFi
-/// position selected. An unresolved position selected none.
-fn root_of(a: &AdmittedEconomicPosition) -> Result<D32, String> {
-    match a {
-        AdmittedEconomicPosition::SingleRoot { economic_root, .. } => Ok(*economic_root),
-        AdmittedEconomicPosition::ResolvedSofi { selected_root, .. } => Ok(*selected_root),
-        AdmittedEconomicPosition::UnresolvedSofi { economic_position, .. } => {
-            Err(format!("position {economic_position} is a SoFi position that selected no root"))
-        }
-    }
-}
-
 /// The carries under this device's locator at `position` that verify as carries owing nothing of its register at that
 /// position with the root the replay admitted there, in index order. Cheap checks only: the proof is verified once,
 /// for the head (`recover`), and the fold authenticates every other entry.
@@ -140,25 +124,6 @@ fn conditional_published_at(
         .collect())
 }
 
-/// The statement of the carry published at `a`'s position whose root is the one the replay admitted there: a
-/// single-root position's carry, or a resolved SoFi position's conditional carry.
-fn published_statement(
-    set: &crate::sdk::storage_set::StorageSet,
-    runtime: &tokio::runtime::Handle,
-    genesis: &D32,
-    device: &D32,
-    a: &AdmittedEconomicPosition,
-) -> Result<Option<econ_aggregation::EconomicStatement>, String> {
-    let p = position_of(a);
-    let root = root_of(a)?;
-    Ok(match a {
-        AdmittedEconomicPosition::ResolvedSofi { .. } => {
-            conditional_published_at(set, runtime, genesis, device, p, &root)?.first().and_then(|(n, _)| engine::statement(n))
-        }
-        _ => published_at(set, runtime, genesis, device, p, &root)?.first().and_then(engine::statement),
-    })
-}
-
 /// The entry digest of the single-root claim the register holds at `position` of this device whose envelope digest
 /// is `claim_ref` (what the restore's replay admitted there).
 fn claim_entry_at(
@@ -205,26 +170,12 @@ pub fn recover(
             return Err(format!("the replay admitted position {} where {expected} was due", position_of(a)));
         }
     }
-    // The history witness for the head, folded from every earlier position's entry in its published carry (a resolved
-    // SoFi position's, its conditional carry).
-    let next_position = position_of(head).checked_add(1).ok_or("a position past every position")?;
-    let mut witness = history::first();
-    for a in &admitted[..admitted.len() - 1] {
-        let p = position_of(a);
-        let s = published_statement(set, runtime, &genesis, &device, a)?.ok_or(format!(
-            "no carry of position {p} with the root the register holds there is published under this device's \
-             locator: the history witness for position {} needs every position's entry, and position {p}'s is not \
-             on the storage nodes",
-            next_position
-        ))?;
-        witness = history::next(&witness, &history::entry_of(&s))?;
-    }
     let (q, root, claim_ref) = match head {
         AdmittedEconomicPosition::SingleRoot { economic_position, economic_root, claim_ref } => {
             (*economic_position, *economic_root, *claim_ref)
         }
         AdmittedEconomicPosition::ResolvedSofi { economic_position, selected_root, .. } => {
-            return recover_conditional_head(set, runtime, files, (genesis, device), *economic_position, selected_root, &witness)
+            return recover_conditional_head(set, runtime, files, (genesis, device), *economic_position, selected_root)
         }
         AdmittedEconomicPosition::UnresolvedSofi { economic_position, .. } => {
             return Err(format!("the head position {economic_position} is a SoFi position that has not resolved"))
@@ -250,21 +201,16 @@ pub fn recover(
                 continue;
             }
         };
-        let entry = history::entry_of(&s);
-        let next = history::next(&witness, &entry)?;
-        let path = history::path(&witness, &entry)?;
-        let n = q.checked_add(1).ok_or("a position past every position")?;
-        if econ_vault_step::history::fold(econ_vault_step::history::empty(0), n, &next) != s.history {
-            reasons.push(format!(
-                "the history rebuilt from the published carries of positions 1 to {} does not fold to the head \
-                 carry's",
-                q - 1
-            ));
-            continue;
-        }
+        let next = match head_witness(set, runtime, &genesis, &device, q, &s.history) {
+            Ok(w) => w,
+            Err(why) => {
+                reasons.push(why);
+                continue;
+            }
+        };
         let bytes = engine::encode_node(&node)?;
-        store::at(files, |st| st.put_carry(q, "recovered", &bytes, &history::to_bytes(&next), &path, None))?;
-        log::info!("[econ-proof] recovered the carry at position {q} and the history witness for {n} after the restore");
+        store::at(files, |st| st.put_carry(q, "recovered", &bytes, &history::to_bytes(&next), None, None))?;
+        log::info!("[econ-proof] recovered the carry at position {q} and the history witness for {} after the restore", q + 1);
         return Ok(Some(Recovered { head: q }));
     }
     Err(if reasons.is_empty() {
@@ -272,6 +218,31 @@ pub fn recover(
     } else {
         format!("no published carry of the head position {q} is this device's: {}", reasons.join("; "))
     })
+}
+
+/// The history witness the device published with its carry at `q` (the siblings of leaf `q + 1`), the first under its
+/// witness locator that folds, with that leaf empty, to `history`, the history the verified head carry states.
+fn head_witness(
+    set: &crate::sdk::storage_set::StorageSet,
+    runtime: &tokio::runtime::Handle,
+    genesis: &D32,
+    device: &D32,
+    q: u64,
+    history: &D32,
+) -> Result<Vec<D32>, String> {
+    let n = q.checked_add(1).ok_or("a position past every position")?;
+    let found = runtime
+        .block_on(transport::witness_candidates(set, &transport::witness_locator(genesis, device, q)))
+        .map_err(|e| format!("reading this device's witness locator at position {q}: {e}"))?;
+    found
+        .records
+        .into_iter()
+        .map(|(w, _)| w)
+        .find(|w| econ_vault_step::history::fold(econ_vault_step::history::empty(0), n, w) == *history)
+        .ok_or(format!(
+            "no history witness published with the carry at position {q} folds to its history ({} read)",
+            found.read
+        ))
 }
 
 /// The head is a resolved SoFi position: its conditional carry published under this device's locator, verified as
@@ -286,7 +257,6 @@ fn recover_conditional_head(
     (genesis, device): (D32, D32),
     q: u64,
     root: &D32,
-    witness: &[D32],
 ) -> Result<Option<Recovered>, String> {
     let mut reasons = Vec::new();
     for (node, record) in conditional_published_at(set, runtime, &genesis, &device, q, root)? {
@@ -299,17 +269,16 @@ fn recover_conditional_head(
             reasons.push("a conditional carry of another register set".into());
             continue;
         }
-        let entry = history::entry_of(&s);
-        let next = history::next(witness, &entry)?;
-        let path = history::path(witness, &entry)?;
-        let n = q.checked_add(1).ok_or("a position past every position")?;
-        if econ_vault_step::history::fold(econ_vault_step::history::empty(0), n, &next) != s.history {
-            reasons.push(format!("the history rebuilt from the published carries of positions 1 to {} does not fold to the head's", q - 1));
-            continue;
-        }
+        let next = match head_witness(set, runtime, &genesis, &device, q, &s.history) {
+            Ok(w) => w,
+            Err(why) => {
+                reasons.push(why);
+                continue;
+            }
+        };
         let bytes = engine::encode_node(&node)?;
-        store::at(files, |st| st.put_carry(q, super::job::KIND_CONDITIONAL, &bytes, &history::to_bytes(&next), &path, None))?;
-        log::info!("[econ-proof] recovered the conditional carry at position {q} and the history witness for {n} after the restore");
+        store::at(files, |st| st.put_carry(q, super::job::KIND_CONDITIONAL, &bytes, &history::to_bytes(&next), None, None))?;
+        log::info!("[econ-proof] recovered the conditional carry at position {q} and the history witness for {} after the restore", q + 1);
         return Ok(Some(Recovered { head: q }));
     }
     Err(if reasons.is_empty() {
