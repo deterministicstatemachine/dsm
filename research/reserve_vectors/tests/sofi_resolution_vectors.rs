@@ -5771,3 +5771,78 @@ fn sofi_cell_route_layer_with_cores_reading() -> Result<(), String> {
     let captured = cells::route_layer(&cell, &keep, &value, cycle_one_parent_digest()?)?;
     kept_vector("sofi_cell_route_layer.bin", &cells_vector(&[("route_layer".to_string(), vec![captured])])?)
 }
+
+/// Copies at the signed verdict cell that Core's reader passes over for a deep refusal, one per reason
+/// `verdict_authority` and `verdict_occupying` give (escrow.rs 152-227): each a value whose head is the verdict's own
+/// (00 64), written at o6's K_verdict leader before `s_a_win`'s verdict (`vectors/sofi_release_signed.bin`), and Core's
+/// `verdict_resolution` over that evidence holds `s_a_win`'s verdict Final with `passed_over` exactly that one reason:
+/// - `does_not_decode`: `s_a_win`'s verdict bytes and one byte more (`DoesNotDecode`);
+/// - `not_this_cell`: `s_a_win`'s verdict with Y's first byte flipped (`NotThisCell`);
+/// - `outcome_not_in_table`: a verdict on `c-win`, no label of o6's table, by 0xE1 over m(c-win) (`OutcomeNotInTable`);
+/// - `not_the_outcomes_signers`: `s_wrong_signer`'s verdict, `a-win` by 0xE3 (`NotTheOutcomesSigners`);
+/// - `signature`: a verdict on `a-win` by 0xE1 signed over m(b-win) (`Signature`).
+/// Kept as `vectors/sofi_verdict_passed_over.bin` in the cell vectors' layout (rows named for the reasons, readings
+/// `honest` and `deep`), with each row's `{row}_refused` (the copy's value) and `{row}_passed_over` (Core's reason).
+#[test]
+fn sofi_verdict_passed_over_with_cores_reading() -> Result<(), String> {
+    use dsm::sofi::escrow::{assemble_verdict, sign_statement, verdict_cell_of, verdict_occupying, verdict_resolution, VerdictCell, VerdictRefusal};
+    use dsm::sofi::wire::{EscrowKind, EscrowVerdict};
+    let kept = std::fs::read(format!("{}/vectors/sofi_route_owner_signed.bin", env!("CARGO_MANIFEST_DIR"))).map_err(why("the owner's vector"))?;
+    let o = fields_of(&kept)?;
+    let terms = o.get("o6_terms").cloned().ok_or("the owner's vector has no o6_terms")?;
+    let EscrowKind::Signed(terms) = EscrowKind::decode(&terms).map_err(why("o6's terms"))? else {
+        return Err("o6 holds no signed terms".into());
+    };
+    let k = verdict_cell_of(&terms);
+    let cell = VerdictCell::new(&k, &members()?, &set_id()?).map_err(why("the verdict cell"))?;
+    let (e1, sk1) = verdict_party(0xE1)?;
+    let (e3, sk3) = verdict_party(0xE3)?;
+    let y = *terms.external_commitment();
+        let held = assemble_verdict(y, terms.outcome_table(), b"a-win", vec![sign_statement(&e1, &sk1, &k, b"a-win").map_err(why("a signature"))?]).map_err(why("the verdict"))?.encode();
+    let mut long = held.clone();
+    long.push(0);
+    let mut y2 = y;
+    y2[0] ^= 1;
+    let other_cell = EscrowVerdict::new(y2, terms.outcome_table(), b"a-win", vec![sign_statement(&e1, &sk1, &k, b"a-win").map_err(why("a signature"))?]).map_err(why("a verdict"))?.encode();
+    let not_in_table = EscrowVerdict::new(y, terms.outcome_table(), b"c-win", vec![sign_statement(&e1, &sk1, &k, b"c-win").map_err(why("a signature"))?]).map_err(why("a verdict"))?.encode();
+    let wrong_signer = EscrowVerdict::new(y, terms.outcome_table(), b"a-win", vec![sign_statement(&e3, &sk3, &k, b"a-win").map_err(why("a signature"))?]).map_err(why("a verdict"))?.encode();
+    let bad_signature = EscrowVerdict::new(y, terms.outcome_table(), b"a-win", vec![sign_statement(&e1, &sk1, &k, b"b-win").map_err(why("a signature"))?]).map_err(why("a verdict"))?.encode();
+    let rows: [(&str, Vec<u8>, fn(&VerdictRefusal) -> bool); 5] = [
+        ("does_not_decode", long, |r| matches!(r, VerdictRefusal::DoesNotDecode(_))),
+        ("not_this_cell", other_cell, |r| matches!(r, VerdictRefusal::NotThisCell)),
+        ("outcome_not_in_table", not_in_table, |r| matches!(r, VerdictRefusal::OutcomeNotInTable)),
+        ("not_the_outcomes_signers", wrong_signer, |r| matches!(r, VerdictRefusal::NotTheOutcomesSigners)),
+        ("signature", bad_signature, |r| matches!(r, VerdictRefusal::Signature(_))),
+    ];
+    let mut captured = Vec::new();
+    let mut extra = Vec::new();
+    for (name, refused, reason) in rows {
+        if refused.get(..2) != Some(&[0x00, 0x64][..]) {
+            return Err(format!("{name}: the copy's head is not the verdict's"));
+        }
+        let why_not = verdict_occupying(&refused, &k).err().ok_or_else(|| format!("{name}: Core accepts the copy"))?;
+        if !reason(&why_not) {
+            return Err(format!("{name}: Core refuses it otherwise ({why_not:?})"));
+        }
+        let seen = std::cell::RefCell::new(None);
+        let check = |ev: &CellEvidence| -> Result<(), String> {
+            let read = verdict_resolution(&cell, ev).map_err(|m| format!("Core's verdict reading is missing {m:?}"))?;
+            if read.verdict().map(EscrowVerdict::encode) != Some(held.clone()) || read.passed_over().len() != 1 || !reason(&read.passed_over()[0]) {
+                return Err(format!("Core reads the cell otherwise: passed over {:?}", read.passed_over()));
+            }
+            *seen.borrow_mut() = Some(format!("{:?}", read.passed_over()[0]));
+            Ok(())
+        };
+        let c = cells::before_leader(cell.routed(), &cell.keeps(), &held, cycle_one_parent_digest()?, "deep", vec![leader_copy(cell.routed(), &refused).encode()], Some(&check))?;
+        let passed = seen.into_inner().ok_or("no reading checked")?;
+        eprintln!("VP {name:26} passed over: {passed}");
+        extra.push((format!("{name}_refused"), refused));
+        extra.push((format!("{name}_passed_over"), passed.into_bytes()));
+        captured.push((name.to_string(), vec![c]));
+    }
+    let mut out = cells_vector(&captured)?;
+    for (n, b) in &extra {
+        put(&mut out, n, b);
+    }
+    kept_vector("sofi_verdict_passed_over.bin", &out)
+}

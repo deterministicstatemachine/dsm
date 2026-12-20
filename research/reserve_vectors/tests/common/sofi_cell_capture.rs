@@ -105,7 +105,14 @@ fn bytes_of(cell: &RoutedCell, value: &[u8], logs: &[Vec<Entry>]) -> Result<Vec<
     Ok(out)
 }
 
+/// What a producer checks of Core's own reader over a reading's evidence (a kind's resolution and its `passed_over`).
+pub type Check<'a> = &'a dyn Fn(&CellEvidence) -> Result<(), String>;
+
 fn read(cell: &RoutedCell, keep: &dyn Fn(&RouteEntry) -> bool, value: &[u8], variant: &'static str, logs: Vec<Vec<Entry>>, commit: &dyn Fn(usize, &[Vec<u8>]) -> Result<(CommittedAt, Option<CommittedAt>), String>) -> Result<Reading, String> {
+    read_checked(cell, keep, value, variant, logs, commit, None)
+}
+
+fn read_checked(cell: &RoutedCell, keep: &dyn Fn(&RouteEntry) -> bool, value: &[u8], variant: &'static str, logs: Vec<Vec<Entry>>, commit: &dyn Fn(usize, &[Vec<u8>]) -> Result<(CommittedAt, Option<CommittedAt>), String>, check: Option<Check<'_>>) -> Result<Reading, String> {
     let bytes = bytes_of(cell, value, &logs)?;
     let mut committed = Vec::new();
     let mut leader_seen = Vec::new();
@@ -114,13 +121,19 @@ fn read(cell: &RoutedCell, keep: &dyn Fn(&RouteEntry) -> bool, value: &[u8], var
         committed.push(c);
         leader_seen.push(seen);
     }
+    // A checked reading keeps every entry in each seat's held log, so Core's reader meets each copy itself and records
+    // why it passes one over (a keeper folding with `keep` drops them before the reader: passed over all the same).
+    let all = |_: &RouteEntry| true;
     let ev = CellEvidence {
         seats: bytes
             .iter()
             .zip(committed.iter().cloned().zip(leader_seen.iter().cloned()))
-            .map(|(log, (c, seen))| SeatEvidence { values: Some(HeldLog::of(cell, log, keep)), committed: Some(c), leader_seen: seen })
+            .map(|(log, (c, seen))| SeatEvidence { values: Some(HeldLog::of(cell, log, if check.is_some() { &all } else { keep })), committed: Some(c), leader_seen: seen })
             .collect(),
     };
+    if let Some(check) = check {
+        check(&ev).map_err(|m| format!("{variant}: {m}"))?;
+    }
     let recognize = |bytes: &[u8]| keep(&leader_copy(cell, bytes)).then(|| (entry_digest(bytes), ()));
     let reading = evaluate(cell, &ev, recognize).map_err(|m| format!("{variant}: Core's reading is missing {m:?}"))?;
     let (state, id) = match reading {
@@ -212,13 +225,6 @@ pub fn route_layer(cell: &RoutedCell, keep: &dyn Fn(&RouteEntry) -> bool, value:
     let route = cell.route();
     let seats = route.seats().to_vec();
     let leader = leader_copy(cell, value);
-    if !keep(&leader) {
-        return Err("the cell's recognizer refuses the leader's copy".into());
-    }
-    let lead = closed(&seats[0], ns, key, &[leader.encode()], 1, None, zero)?;
-    let honest = read(cell, keep, value, "honest", vec![vec![Entry::Copy]; ROUTE_LEN], &|position, log| {
-        Ok((closed(&seats[position], ns, key, log, 1, None, zero)?, (position > 0).then(|| lead.clone())))
-    })?;
     let all = |_: &RouteEntry| true;
     let record = dsm::route_chain::leader_copy_record(cell, value, &HeldLog::of(cell, &[leader.encode()], &all)).ok_or("no leader record")?;
     let later = leader.after_leader(1, ChainSlot::Link(record), route).ok_or("no route position 1")?;
@@ -238,24 +244,42 @@ pub fn route_layer(cell: &RoutedCell, keep: &dyn Fn(&RouteEntry) -> bool, value:
             return Err(format!("{what}: the cell's recognizer reads it otherwise"));
         }
     }
-    let leader_log = vec![Entry::Raw(later.encode()), Entry::Raw(other_seat.encode()), Entry::Raw(longer_seat.encode()), Entry::Copy];
+    before_leader(cell, keep, value, zero, "route", vec![later.encode(), other_seat.encode(), longer_seat.encode()], None)
+}
+
+/// `value` written at `cell` (`honest`), and a reading `variant` in which the leader holds `before` (raw entries, in
+/// arrival order) before its copy. Every seat commits once at cycle 1, each later seat seeing the leader's ByteCommit;
+/// `check` sees the evidence of `variant`. Core reads the cell Final at the value through both readings.
+pub fn before_leader(cell: &RoutedCell, keep: &dyn Fn(&RouteEntry) -> bool, value: &[u8], zero: D32, variant: &'static str, before: Vec<Vec<u8>>, check: Option<Check<'_>>) -> Result<Captured, String> {
+    let (ns, key) = (cell.namespace(), cell.key());
+    let seats = cell.route().seats().to_vec();
+    let leader = leader_copy(cell, value);
+    if !keep(&leader) {
+        return Err("the cell's recognizer refuses the leader's copy".into());
+    }
+    let lead = closed(&seats[0], ns, key, &[leader.encode()], 1, None, zero)?;
+    let honest = read(cell, keep, value, "honest", vec![vec![Entry::Copy]; ROUTE_LEN], &|position, log| {
+        Ok((closed(&seats[position], ns, key, log, 1, None, zero)?, (position > 0).then(|| lead.clone())))
+    })?;
+    let mut leader_log: Vec<Entry> = before.into_iter().map(Entry::Raw).collect();
+    leader_log.push(Entry::Copy);
     let mut logs = vec![leader_log];
     for _ in 1..ROUTE_LEN {
         logs.push(vec![Entry::Copy]);
     }
     let leader_bytes = bytes_of(cell, value, &logs)?.remove(0);
     let lead1 = closed(&seats[0], ns, key, &leader_bytes, 1, None, zero)?;
-    let routed = read(cell, keep, value, "route", logs, &|position, log| {
+    let busy = read_checked(cell, keep, value, variant, logs, &|position, log| {
         if position == 0 {
             return Ok((lead1.clone(), None));
         }
         Ok((closed(&seats[position], ns, key, log, 1, None, zero)?, Some(lead1.clone())))
-    })?;
+    }, check)?;
     let id = Some(entry_digest(value));
-    if (honest.state, routed.state) != ("final", "final") || honest.id != id || routed.id != id {
-        return Err(format!("Core reads the route-layer cell {} / {}", honest.state, routed.state));
+    if (honest.state, busy.state) != ("final", "final") || honest.id != id || busy.id != id {
+        return Err(format!("Core reads the cell {} / {}", honest.state, busy.state));
     }
-    Ok(Captured { namespace: ns.to_vec(), key: *key, seed: *cell.seed(), value: value.to_vec(), readings: vec![honest, routed] })
+    Ok(Captured { namespace: ns.to_vec(), key: *key, seed: *cell.seed(), value: value.to_vec(), readings: vec![honest, busy] })
 }
 
 fn commit_bytes(out: &mut Vec<u8>, c: &ByteCommit) {
