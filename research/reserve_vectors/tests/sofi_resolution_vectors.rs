@@ -783,8 +783,33 @@ fn closed(seat: &[u8], namespace: &[u8], key: &D32, log: &[Vec<u8>]) -> Result<C
     })
 }
 
+// Every cell a captured row's verdict reads, with Core's readings of it (`vectors/sofi_cell_*.bin`).
+#[path = "common/sofi_cell_capture.rs"]
+mod cells;
+
+/// A captured row set's cells and their values as a vector's bytes.
+fn cells_vector(rows: &[(String, Vec<cells::Captured>)]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut values = BTreeMap::new();
+    let mut siblings = BTreeMap::new();
+    let names: Vec<&str> = rows.iter().map(|(n, _)| n.as_str()).collect();
+    put(&mut out, "rows", names.join(",").as_bytes());
+    let mut ids: Vec<Vec<u8>> = members()?.entries().iter().map(|e| e.member_id().to_vec()).collect();
+    ids.sort();
+    for (i, id) in ids.iter().enumerate() {
+        put(&mut out, &format!("member{i}"), id);
+    }
+    put(&mut out, "set_id", &set_id()?);
+    for (row, c) in rows {
+        cells::put_row(&mut |n, b| put(&mut out, n, b), &mut values, &mut siblings, row, c);
+    }
+    cells::put_values(&mut |n, b| put(&mut out, n, b), &values, &siblings);
+    Ok(out)
+}
+
 /// The evidence of `value` written at `cell` and copied along its whole route, every seat committed: final.
 fn written(cell: &RoutedCell, keep: &dyn Fn(&RouteEntry) -> bool, value: &[u8]) -> Result<CellEvidence, String> {
+    cells::capture(cell, keep, value, cycle_one_parent_digest()?)?;
     let route = cell.route();
     let leader = leader_copy(cell, value);
     let leader_log = vec![leader.encode()];
@@ -1969,6 +1994,7 @@ fn sofi_routes_keyed_trader_with_cores_verdicts() -> Result<(), String> {
     let (t, tg, real) = real_trader(&o, &["t1", "t2", "t3", "t4"], &["o4", "o5"])?;
     let mut out = Vec::new();
     let mut names = Vec::new();
+    let mut captured = Vec::new();
     for (name, kind) in [("k_route", RouteKind::Honest), ("k_route_closure", RouteKind::ClosureSetups)] {
         let r = route_of(&t, tg, 1_000, kind, &owner, Some(&real))?;
         let mut extra = Vec::new();
@@ -1980,13 +2006,16 @@ fn sofi_routes_keyed_trader_with_cores_verdicts() -> Result<(), String> {
             extra.push((format!("creation_row{i}"), row.as_bytes().to_vec()));
             extra.push((format!("creation_head{i}"), get(&format!("{row}_head"))?));
         }
+        cells::start();
         route_row(&mut out, name, &r, kind, "realized", &extra, None)?;
+        captured.push((name.to_string(), cells::take()));
         names.push(name);
     }
     let mut all = Vec::new();
     put(&mut all, "rows", names.join(",").as_bytes());
     all.extend_from_slice(&out);
-    kept_vector("sofi_route_keyed_trader.bin", &all)
+    kept_vector("sofi_route_keyed_trader.bin", &all)?;
+    kept_vector("sofi_cell_keyed_trader.bin", &cells_vector(&captured)?)
 }
 
 /// Register T of `vectors/sofi_route_trader.bin` (seed 0xA6) as the routes builder takes it from a vector holding its
@@ -2130,11 +2159,14 @@ fn sofi_routes_keyed_trader_u_with_cores_verdicts() -> Result<(), String> {
         extra.push((format!("creation_head{i}"), get(&format!("{row}_head"))?));
     }
     let mut out = Vec::new();
+    cells::start();
     route_row(&mut out, name, &r, RouteKind::Honest, "realized", &extra, None)?;
+    let captured = vec![(name.to_string(), cells::take())];
     let mut all = Vec::new();
     put(&mut all, "rows", name.as_bytes());
     all.extend_from_slice(&out);
     kept_vector("sofi_route_keyed_trader_u.bin", &all)?;
+    kept_vector("sofi_cell_keyed_trader_u.bin", &cells_vector(&captured)?)?;
     let keyed = fields_of(&all)?;
     let mut ladder = Vec::new();
     ladder_put(&mut ladder, name, &r, &keyed)?;
@@ -2999,6 +3031,7 @@ fn release_route_of(t: &Trader, tg: D32, owner: &ReleaseVault, outcome: &[u8], r
 /// keeping only what `keep` keeps: a value the cell's recognizer does not take is in every seat's log, and the reading
 /// counts nothing of it.
 fn written_read(cell: &RoutedCell, keep: &dyn Fn(&RouteEntry) -> bool, value: &[u8]) -> Result<CellEvidence, String> {
+    cells::capture(cell, keep, value, cycle_one_parent_digest()?)?;
     let all = |_: &RouteEntry| true;
     let route = cell.route();
     let leader = leader_copy(cell, value);
@@ -4844,6 +4877,7 @@ fn sofi_release_trader_routes_with_cores_verdicts() -> Result<(), String> {
     let mut names = Vec::new();
     let mut tail = Vec::new();
     let mut routes = Vec::new();
+    let mut captured = Vec::new();
     let check_vault = |name: &str, r: &Route, head: &[u8], vault_row: &str| -> Result<(), String> {
         let v = &r.vaults[0];
         if v.vault_id != d32(&format!("{vault_row}_vault_id"))? || v.genesis_root != d32(&format!("{vault_row}_genesis_root"))? || head != get(&format!("{vault_row}_head"))? {
@@ -4863,6 +4897,7 @@ fn sofi_release_trader_routes_with_cores_verdicts() -> Result<(), String> {
     ] {
         let (r, head) = release_route_of(&t, tg, &escrow_vault(&o, vault_row)?, label, Some(&real))?;
         check_vault(name, &r, &head, vault_row)?;
+        cells::start();
         if r.closure.len() != 2 {
             return Err(format!("{name}: the closure does not name T's pre-balance"));
         }
@@ -4887,6 +4922,7 @@ fn sofi_release_trader_routes_with_cores_verdicts() -> Result<(), String> {
             extra.push(("match_row".to_string(), m.as_bytes().to_vec()));
         }
         route_row(&mut out, name, &r, RouteKind::Honest, if realized { "realized" } else { "invalid: FactsIncomplete(StorageNotFinal)" }, &extra, Some(&read))?;
+        captured.push((name.to_string(), cells::take()));
         names.push(name);
         if realized {
             routes.push((name, r));
@@ -4922,6 +4958,7 @@ fn sofi_release_trader_routes_with_cores_verdicts() -> Result<(), String> {
     for (name, label, seed, realized) in [("s_a_win", &b"a-win"[..], 0xE1u8, true), ("s_b_win", b"b-win", 0xE2, true), ("s_wrong_signer", b"a-win", 0xE3, false)] {
         let (r, head) = release_route_of(&t, tg, &o8, label, Some(&real))?;
         check_vault(name, &r, &head, "o8")?;
+        cells::start();
         let (signer, sk) = verdict_party(seed)?;
         let signature = sign_statement(&signer, &sk, &k, label).map_err(why("a signature"))?;
         let verdict = if realized {
@@ -4943,6 +4980,7 @@ fn sofi_release_trader_routes_with_cores_verdicts() -> Result<(), String> {
             ("verdict_occupying".to_string(), occupying.into_bytes()),
         ];
         route_row(&mut out, name, &r, RouteKind::Honest, if realized { "realized" } else { "invalid: FactsIncomplete(StorageNotFinal)" }, &extra, Some(&read))?;
+        captured.push((name.to_string(), cells::take()));
         names.push(name);
         if realized {
             routes.push((name, r));
@@ -4955,6 +4993,7 @@ fn sofi_release_trader_routes_with_cores_verdicts() -> Result<(), String> {
     all.extend_from_slice(&tail);
     let kept_routes = fields_of(&all)?;
     kept_vector("sofi_release_trader.bin", &all)?;
+    kept_vector("sofi_cell_release_trader.bin", &cells_vector(&captured)?)?;
 
     // The ladder's inputs: k_route and k_route_closure by T (rebuilt as sofi_routes_keyed_trader_with_cores_verdicts
     // builds them, over sofi_route_trader.bin), then the realized releases.
