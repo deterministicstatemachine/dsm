@@ -164,12 +164,6 @@ pub fn recover(
     let Some(head) = admitted.last() else {
         return Ok(None);
     };
-    for (i, a) in admitted.iter().enumerate() {
-        let expected = u64::try_from(i + 1).map_err(|e| format!("a position past every position: {e}"))?;
-        if position_of(a) != expected {
-            return Err(format!("the replay admitted position {} where {expected} was due", position_of(a)));
-        }
-    }
     let (q, root, claim_ref) = match head {
         AdmittedEconomicPosition::SingleRoot { economic_position, economic_root, claim_ref } => {
             (*economic_position, *economic_root, *claim_ref)

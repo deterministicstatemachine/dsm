@@ -133,6 +133,46 @@ fn the_history_witness_follows_from_the_last_merge_alone() {
     history::from_bytes(&bytes[1..]).expect_err("a witness cut short");
 }
 
+/// A setup's kept siblings, as the job keeps them: taken at the leaf the setup names (the position before it) from the
+/// witness that leaf's merge used, then brought up to date with every later position's path. Setups at positions
+/// far apart, next to each other, and across subtree boundaries, with every kind of position between them; each
+/// kept set equals the whole tree's siblings of its leaf after every write.
+#[test]
+fn a_setups_siblings_follow_every_later_write_wherever_it_stands() {
+    let setups = [2u64, 3, 9, 16, 17, 33, 64, 65, 100, 129, 255, 256, 257, 300];
+    let mut tree = vs::history::Fixed::default();
+    let mut witness = history::first();
+    let mut before = history::first();
+    let mut kept: BTreeMap<u64, Vec<D32>> = BTreeMap::new();
+    for q in 1..=320u64 {
+        let byte = (q % 251) as u8;
+        let entry = vs::history::Entry {
+            network: [1; 32],
+            genesis: [2; 32],
+            device: [3; 32],
+            position: q,
+            claim: [byte; 32],
+            root: [byte.wrapping_add(7); 32],
+        };
+        let path = history::path(&witness, &entry).expect("the path");
+        for (at, siblings) in kept.iter_mut() {
+            history::track(siblings, *at, q, &path);
+        }
+        if setups.contains(&q) {
+            let mut siblings = before.clone();
+            history::track(&mut siblings, q - 1, q, &path);
+            kept.insert(q - 1, siblings);
+        }
+        before = witness.clone();
+        witness = history::next(&witness, &entry).expect("the next witness");
+        tree.append(&entry);
+        for (at, siblings) in &kept {
+            assert_eq!(siblings, &tree.siblings(*at), "the setup leaf {at}'s siblings after position {q}");
+        }
+    }
+    assert_eq!(kept.len(), setups.len());
+}
+
 // ── Carries from Core's vector ──────────────────────────────────────────────
 
 fn fields() -> BTreeMap<&'static str, &'static [u8]> {
