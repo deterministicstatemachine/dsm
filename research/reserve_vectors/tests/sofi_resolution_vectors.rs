@@ -4925,3 +4925,567 @@ fn sofi_release_trader_routes_with_cores_verdicts() -> Result<(), String> {
     l.extend_from_slice(&ladder);
     kept_vector("sofi_ladder_trader.bin", &l)
 }
+
+// ── T's step after a resolved position (`vectors/sofi_after_resolved.bin`) ──
+
+/// T's next step after a resolved SoFi position, built and accepted by Core (`vectors/sofi_after_resolved.bin`, the
+/// layout of `sofi_range_vectors.rs`' vectors: `network`, `storage_set_id`, `rows`, then each row's fields).
+///
+/// For each position Core realizes by the routes' trader T over its real register, `k_route` (P at T's position 4,
+/// `sofi_route_keyed_trader.bin`), `r_a_wins` (P at 7, computed release over o7) and `s_a_win` (P at 7, signed release
+/// over o8), T resolves its own position q = P + 1 by Core's own resolution (`lineage::advance_own_replayed` over the
+/// facts `facts::establish` builds from the reads, as the releases producer's verdicts are reached), takes the leaves
+/// the resolution installs (`ResolvedAdvance::installed_leaves` over its tree at P, replayed from its steps'
+/// witnesses), and pays O 1,000 of O's token below ERA (the token T credited at t2) at q + 1 with Core's producer
+/// (`build_write_set`, `CreditSourceFacts::None`): row `{name}_pay`, kind `debit`.
+///
+/// Core checks each payment as a receiver checks a payer (`validate_peer_step`), from the state it kept at P (T's claim
+/// and root there, as `sofi_route_trader*.bin`'s producer had Core accept them): the walk reads the conditional claim at
+/// K_root(q) routed from T's root at P and resolves it through `Resolver`, a `ConditionalPositionResolver` that is
+/// Core's own verdict over that position's public objects (`facts::establish`, then `lineage::advance_peer_resolved`,
+/// the claim at K_root(q) held equal to the one P and F derive), then validates the payment one hop from the root q
+/// selected. The state Core kept at q then validates the payment again with no resolver at all (`NoResolution`).
+///
+/// Each row: `kind`, `verdict` (`accepted`), the step's fields (`genesis`, `device`, `position_prev`, `root_prev`,
+/// `authority`, `authority_position`, `ak`, `claim`, `manifest`, `witness`, `successor`, `root`), `policy` and
+/// `policy_commit` (the token paid), `payee` (O's genesis and device), `resolved_from` (the resolution row), `q_claim`
+/// (what K_root(q) holds), `q_claim_id` (C_q's reference, the claim Core accepted at q), `kept_position`, `kept_root`,
+/// and `verdict_unresolved`: Core's refusal of the same payment from the state kept at P when q is not resolved.
+mod after_resolved {
+    use super::*;
+    use dsm::economic::peer_lineage::{
+        validate_peer_step, ConditionalPositionResolver, KeptPeerState, KeptPeerStates, OfflineRecords, PeerEvidenceFetcher,
+        PeerOfflineAccount,
+    };
+    use dsm::economic::provenance::{PeerLineageFailure, ReserveReleaseWin};
+    use dsm::economic::register::RootCell;
+    use dsm::sofi::lineage::{advance_own_replayed, ResolvedAdvance};
+    use dsm::sofi::wire::SofiResolutionClaim;
+
+    /// The amount T pays O after each resolved position.
+    const PAID: u64 = 1_000;
+
+    /// A position Core realizes by T: its route, the exercise its leg's key holds, the claim at K_root(q), the cells its
+    /// release reads, and T's register up to P.
+    struct Case {
+        name: &'static str,
+        route: Route,
+        x: Vec<u8>,
+        claim: Vec<u8>,
+        cells: Option<EscrowCellRead>,
+        /// T's rows up to P in the vector `book`.
+        t_rows: &'static [&'static str],
+        book: BTreeMap<String, Vec<u8>>,
+    }
+
+    impl Route {
+        /// The facts Core establishes at q over the exercise `x` held at every leg's key and `(F, claim)` final at the
+        /// position's two cells, the parent as the walk kept it (`Route::verdict`'s reads).
+        fn established(&self, x: &[u8], claim: &[u8], release_cells: Option<&EscrowCellRead>, parent: &ParentClaimRef) -> Result<Established, String> {
+            let members = members()?;
+            let set = set_id()?;
+            let cells = PositionCells::new(&self.genesis, self.precommit.device_id(), self.fulfillment.position(), self.precommit.void_root(), &members, &set)
+                .map_err(why("the position's cells"))?;
+            let ful = written(cells.fulfillment(), &cells.keeps_fulfillment(), &self.f_envelope()?)?;
+            let root = written(cells.root().routed(), &cells.root().keeps(), claim)?;
+            let registration = fulfillment_registered(&cells, &ful, &root).map_err(why("the registration"))?;
+            let mut reads = Vec::new();
+            for (leg, attempt) in self.precommit.legs().iter().zip(self.fulfillment.attempts()) {
+                let cell = AttemptCell::new(&leg.vault_id, &leg.parent_root, attempt.attempt, &members, &set).map_err(why("an attempt cell"))?;
+                let held = written(cell.routed(), &cell.keeps(), x)?;
+                let r = attempt_resolution(&cell, &held).map_err(why("an attempt cell"))?;
+                if r.exercise().is_none() {
+                    return Err("an attempt cell holds no exercise of this key".into());
+                }
+                reads.push(r);
+            }
+            let exercise = recognize_exercise(x).ok_or("the position's own exercise is not recognized")?;
+            let chains: Vec<VaultChain> = self.vaults.iter().map(|v| VaultChain::from_genesis(&v.accepted)).collect();
+            let legs: Vec<LegReads<'_>> =
+                reads.iter().zip(&chains).map(|(cell, chain)| LegReads { cell, chain: Some(chain), walk: None, parent_state: None }).collect();
+            let conformance = self.conformance_evidence();
+            let at_parent = TraderAtParent::Held(ResolvedParent {
+                economic_position: self.precommit.position(),
+                selected_root: *self.precommit.void_root(),
+                named: *parent,
+            });
+            let facts = establish(&ExerciseReads {
+                exercise: &exercise,
+                registration: &registration,
+                conformance: &conformance,
+                evidence: &self.evidence,
+                parent: Some(at_parent),
+                legs: &legs,
+                verdict: release_cells,
+            })
+            .map_err(why("not established"))?;
+            Ok(Established::Facts(Box::new(facts)))
+        }
+    }
+
+    /// Resolves T's conditional positions for a check of T's lineage: Core's own verdict over each position's public
+    /// objects, for the position whose P and F derive the claim the walk holds at K_root(q).
+    struct Resolver<'a>(Vec<&'a Case>);
+
+    impl Resolver<'_> {
+        fn case(&self, held: &SofiResolutionClaim) -> Result<&Case, PeerLineageFailure> {
+            self.0
+                .iter()
+                .copied()
+                .find(|c| derive::resolution_claim(&c.route.precommit, &c.route.fulfillment) == *held)
+                .ok_or_else(|| PeerLineageFailure::Incomplete("no position whose P and F derive the claim held".into()))
+        }
+
+        fn facts(&self, c: &Case, parent: &ParentClaimRef) -> Result<Established, PeerLineageFailure> {
+            c.route.established(&c.x, &c.claim, c.cells.as_ref(), parent).map_err(PeerLineageFailure::Incomplete)
+        }
+    }
+
+    impl ConditionalPositionResolver for Resolver<'_> {
+        fn resolve(
+            &self,
+            previous: &ValidatedEconomicRoot,
+            parent: &ParentClaimRef,
+            held: &SofiResolutionClaim,
+        ) -> Result<(ValidatedEconomicRoot, AcceptedClaim), PeerLineageFailure> {
+            let c = self.case(held)?;
+            let a = advance_peer_resolved(previous, &c.route.precommit, &c.route.fulfillment, parent, &self.facts(c, parent)?)
+                .map_err(|e| PeerLineageFailure::Invalid(format!("{e:?}")))?;
+            Ok((a.root, a.claim))
+        }
+
+        fn replay(
+            &self,
+            previous: &ValidatedEconomicRoot,
+            parent: &ParentClaimRef,
+            held: &SofiResolutionClaim,
+        ) -> Result<ResolvedAdvance, PeerLineageFailure> {
+            let c = self.case(held)?;
+            advance_own_replayed(previous, &c.route.precommit, &c.route.fulfillment, parent, &self.facts(c, parent)?)
+                .map_err(|e| PeerLineageFailure::Invalid(format!("{e:?}")))
+        }
+    }
+
+    /// No conditional position is resolved: a check from a state kept at q needs none.
+    struct NoResolution;
+
+    impl ConditionalPositionResolver for NoResolution {
+        fn resolve(&self, _: &ValidatedEconomicRoot, _: &ParentClaimRef, _: &SofiResolutionClaim) -> Result<(ValidatedEconomicRoot, AcceptedClaim), PeerLineageFailure> {
+            Err(PeerLineageFailure::Incomplete("no conditional position is resolved here".into()))
+        }
+
+        fn replay(&self, _: &ValidatedEconomicRoot, _: &ParentClaimRef, _: &SofiResolutionClaim) -> Result<ResolvedAdvance, PeerLineageFailure> {
+            Err(PeerLineageFailure::Incomplete("no conditional position is resolved here".into()))
+        }
+    }
+
+    /// What a receiver's check reads: the claims written to T's root cells and the objects published. Bytes only.
+    #[derive(Default)]
+    struct World {
+        objects: BTreeMap<D32, Vec<u8>>,
+        cells: Vec<(RootCell, Vec<u8>)>,
+        policies: BTreeMap<D32, Vec<u8>>,
+    }
+
+    fn incomplete(why: impl Into<String>) -> PeerLineageFailure {
+        PeerLineageFailure::Incomplete(why.into())
+    }
+
+    impl PeerEvidenceFetcher for World {
+        fn register_key_values(&self, _: &D32, _: &D32, position: u64) -> Result<Vec<Vec<u8>>, PeerLineageFailure> {
+            Err(incomplete(format!("this store answers routed cell reads only, not a key read at {position}")))
+        }
+
+        fn register_cell(&self, cell: &RootCell) -> Result<CellEvidence, PeerLineageFailure> {
+            let (_, claim) = self.cells.iter().find(|(held, _)| held == cell).ok_or_else(|| incomplete("no claim was written to that root cell"))?;
+            written(cell.routed(), &cell.keeps(), claim).map_err(incomplete)
+        }
+
+        fn origin_cell(&self, _: &dsm::offline_origin::OriginCell) -> Result<CellEvidence, PeerLineageFailure> {
+            Err(incomplete("no such cell in this store"))
+        }
+
+        fn native_reserve_release(&self, _: &D32, generation: u64) -> Result<ReserveReleaseWin, PeerLineageFailure> {
+            Err(incomplete(format!("no release of generation {generation} in this store")))
+        }
+
+        fn root_register_candidate_set(&self, network_id: &[u8]) -> Result<StorageSetMembers, PeerLineageFailure> {
+            if network_id != NETWORK {
+                return Err(incomplete("no register set for that network"));
+            }
+            members().map_err(incomplete)
+        }
+
+        fn immutable(&self, _: dsm::crypto::domain::TaggedHashDomain<'static>, addr: &D32) -> Result<Vec<u8>, PeerLineageFailure> {
+            self.objects.get(addr).cloned().ok_or_else(|| incomplete("no object at that address"))
+        }
+
+        fn held_ek_step(&self, _: &D32, _: &D32) -> Result<Option<Vec<u8>>, PeerLineageFailure> {
+            Ok(None)
+        }
+
+        fn anchored_policy_bytes(&self, policy_commit: &D32) -> Result<Vec<u8>, PeerLineageFailure> {
+            self.policies.get(policy_commit).cloned().ok_or_else(|| incomplete("no policy anchored under that commit"))
+        }
+    }
+
+    /// The receiver's kept states.
+    struct Kept(Vec<KeptPeerState>);
+
+    impl OfflineRecords for Kept {
+        fn offline_account_below(&self, _: &D32, _: &D32, _: &D32, _: u64) -> Result<Option<PeerOfflineAccount>, PeerLineageFailure> {
+            Ok(None)
+        }
+    }
+
+    impl KeptPeerStates for Kept {
+        fn kept_below(&self, genesis: &D32, device_id: &D32, position: u64) -> Result<Option<KeptPeerState>, PeerLineageFailure> {
+            Ok(self.0.iter().filter(|k| k.genesis() == genesis && k.device_id() == device_id && k.economic_position() < position).max_by_key(|k| k.economic_position()).copied())
+        }
+    }
+
+    /// T's leaf cache at its last row of `t_rows` (key, value, the state's bytes), replayed from the rows' witnesses.
+    fn leaf_rows(f: &BTreeMap<String, Vec<u8>>, t_rows: &[&str], tg: &D32, dev: &D32) -> Result<Vec<dsm::economic::lineage::LeafRow>, String> {
+        let mut cache: BTreeMap<D32, (D32, Vec<u8>)> = BTreeMap::new();
+        for row in t_rows {
+            let w = dsm::economic::decode::decode_transition_witness(f.get(&format!("{row}_witness")).ok_or("a witness")?).map_err(why("a witness"))?;
+            for m in &w.mutations {
+                let state = m.post_state.as_ref().or(m.pre_state.as_ref()).ok_or("a mutation of nothing")?;
+                let key = state.leaf_key(tg, dev);
+                match &m.post_state {
+                    Some(post) => {
+                        cache.insert(key, (post.leaf_value().map_err(why("a leaf value"))?, post.encode().map_err(why("a leaf's bytes"))?));
+                    }
+                    None => {
+                        cache.remove(&key);
+                    }
+                }
+            }
+        }
+        Ok(cache.into_iter().map(|(k, (v, b))| (k, v, b)).collect())
+    }
+
+    fn d32_of(f: &BTreeMap<String, Vec<u8>>, k: &str) -> Result<D32, String> {
+        f.get(k).ok_or_else(|| format!("no {k}"))?.as_slice().try_into().map_err(|_| format!("{k} is not 32 bytes"))
+    }
+
+    /// The three positions Core realizes by T, rebuilt as their producers build them.
+    fn cases() -> Result<Vec<Case>, String> {
+        use dsm::sofi::computed::{match_resolution, start_resolution, ComputedCellRead, ComputedCells};
+        use dsm::sofi::escrow::{assemble_verdict, sign_statement, verdict_cell_of, verdict_resolution, VerdictCell};
+        use dsm::sofi::wire::EscrowKind;
+        let (members, set) = (members()?, set_id()?);
+        let mut out = Vec::new();
+
+        // k_route by T over o4, o5 (`sofi_release_trader_routes_with_cores_verdicts`' ladder rows, rebuilt).
+        let ot = kept_fields(include_bytes!("../vectors/sofi_route_trader.bin"))?;
+        let gt = |k: &str| ot.get(k).cloned().ok_or_else(|| format!("the trader's vector has no {k}"));
+        let era = dsm::core::token::token_state_manager::era_policy_commit();
+        let mut tokens = vec![(era, Vec::new())];
+        for k in 0..2 {
+            let b = gt(&format!("token_policy{k}"))?;
+            tokens.push((domain_hash_bytes(TAG_DSM_POLICY, &b), b));
+        }
+        tokens.sort();
+        let position = |row: &str| -> Result<u64, String> { Ok(u64::from_be_bytes(gt(&format!("{row}_position_prev"))?.try_into().map_err(|_| "a position")?) + 1) };
+        let reserves = |row: &str| -> Result<(u64, u64), String> {
+            let preimage = VaultGenesisPreimage::decode(&gt(&format!("{row}_genesis_preimage"))?).map_err(why("a genesis preimage"))?;
+            Ok((preimage.state.reserve_a, preimage.state.reserve_b))
+        };
+        let owner = RouteOwner {
+            genesis: d32_of(&ot, "o4_genesis")?,
+            device: d32_of(&ot, "o4_device")?,
+            create: [position("o4")?, position("o5")?],
+            tokens,
+            reserves: [reserves("o4")?, reserves("o5")?],
+        };
+        const K_ROWS: &[&str] = &["t1", "t2", "t3", "t4"];
+        let (tk, tgk, real_k) = real_trader(&ot, K_ROWS, &["o4", "o5"])?;
+        let r = route_of(&tk, tgk, 1_000, RouteKind::Honest, &owner, Some(&real_k))?;
+        let x = r.exercise()?.encode();
+        let claim = r.claim()?;
+        out.push(Case { name: "k_route", route: r, x, claim, cells: None, t_rows: K_ROWS, book: ot.clone() });
+
+        // The releases over o7 (computed) and o8 (signed), P at T's position 7.
+        let o = kept_fields(include_bytes!("../vectors/sofi_route_trader_escrow.bin"))?;
+        const R_ROWS: &[&str] = &["t1", "t2", "t3", "t4", "t5", "t6", "t7"];
+        let (t, tg, real) = real_trader(&o, R_ROWS, &["o7", "o8", "o9"])?;
+        let duel = kept_fields(include_bytes!("../vectors/sofi_duel.bin"))?;
+        let start = kept_fields(include_bytes!("../vectors/sofi_duel_start.bin"))?;
+        let occupant = |row: &str| -> Result<Vec<u8>, String> {
+            duel.get(&format!("{row}_bytes")).or_else(|| start.get(&format!("{row}_bytes"))).cloned().ok_or(format!("no duel row {row}"))
+        };
+        let registry = dsm_sdk::sdk::outcome_programs::registry();
+        let (r, _) = release_route_of(&t, tg, &escrow_vault(&o, "o7")?, b"a-wins", Some(&real))?;
+        let terms = r.vaults[0].accepted.computed().cloned().ok_or("a computed vault")?;
+        let cc = ComputedCells::new(&terms, &members, &set).map_err(why("the computed cells"))?;
+        let start_read = start_resolution(&cc, &written_read(cc.start_routed(), &cc.keeps_start(), &occupant("s_base")?)?).map_err(why("the start cell"))?;
+        let match_read = match_resolution(&cc, &written_read(cc.match_routed(), &cc.keeps_match(registry), &occupant("e_equiv_b")?)?, registry).map_err(why("the match cell"))?;
+        let read = EscrowCellRead::Computed(ComputedCellRead::of(start_read, Some(match_read)).map_err(why("the computed cells' read"))?);
+        let x = r.exercise()?.encode();
+        let claim = r.claim()?;
+        out.push(Case { name: "r_a_wins", route: r, x, claim, cells: Some(read), t_rows: R_ROWS, book: o.clone() });
+
+        let o8 = escrow_vault(&o, "o8")?;
+        let EscrowKind::Signed(sterms) = EscrowKind::decode(&o8.terms).map_err(why("o8's terms"))? else {
+            return Err("o8 holds no signed terms".into());
+        };
+        let k = verdict_cell_of(&sterms);
+        let vcell = VerdictCell::new(&k, &members, &set).map_err(why("the verdict cell"))?;
+        let (r, _) = release_route_of(&t, tg, &o8, b"a-win", Some(&real))?;
+        let (signer, sk) = verdict_party(0xE1)?;
+        let signature = sign_statement(&signer, &sk, &k, b"a-win").map_err(why("a signature"))?;
+        let verdict = assemble_verdict(*sterms.external_commitment(), sterms.outcome_table(), b"a-win", vec![signature]).map_err(why("the verdict"))?;
+        let read = EscrowCellRead::Signed(verdict_resolution(&vcell, &written_read(vcell.routed(), &vcell.keeps(), &verdict.encode())?).map_err(why("the verdict cell"))?);
+        let x = r.exercise()?.encode();
+        let claim = r.claim()?;
+        out.push(Case { name: "s_a_win", route: r, x, claim, cells: Some(read), t_rows: R_ROWS, book: o });
+        Ok(out)
+    }
+
+    /// The position each case's producer recorded: its exercise and claim byte for byte, its verdict `realized`.
+    fn held_to_its_producer(c: &Case) -> Result<(), String> {
+        let kept = match c.name {
+            "k_route" => kept_fields(include_bytes!("../vectors/sofi_ladder_trader.bin"))?,
+            _ => kept_fields(include_bytes!("../vectors/sofi_release_trader.bin"))?,
+        };
+        if c.name != "k_route" {
+            if kept.get(&format!("{}_exercise", c.name)) != Some(&c.x) || kept.get(&format!("{}_claim", c.name)) != Some(&c.claim) {
+                return Err(format!("{}: not the position sofi_release_trader.bin holds", c.name));
+            }
+            if kept.get(&format!("{}_verdict", c.name)).map(Vec::as_slice) != Some(&b"realized"[..]) {
+                return Err(format!("{}: not realized", c.name));
+            }
+        }
+        let (verdict, _) = c.route.verdict(&c.x, &c.claim, c.cells.as_ref())?;
+        if verdict != "realized" {
+            return Err(format!("{}: Core's verdict {verdict}", c.name));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn t_pays_after_its_resolved_position_and_core_accepts_it() -> Result<(), String> {
+        use dsm::core::bilateral_transaction_manager::compute_smt_key;
+        use dsm::economic::admission::{dsm_economic_operation_id, dsm_operation_digest};
+        use dsm::economic::authority_evidence::authority_evidence_addr;
+        use dsm::economic::claim::{AdmissionSubstrate, EconomicAdmissionManifest};
+        use dsm::economic::successor_evidence::{sign_dsm_successor_evidence, successor_evidence_addr};
+        use dsm::economic::witness::EconomicTransitionWitness;
+        use dsm::economic::write_set::{build_write_set, CreditSourceFacts, EconomicPreState};
+        use dsm::common::domain_tags::TAG_DSM_ECONOMIC_TRANSITION_WITNESS_OBJ;
+        use dsm::storage_object::immutable_inner;
+        use dsm::types::device_state::relationship_chain_tip_v2;
+        use dsm::types::operations::{TransactionMode, TransferTerms};
+        use dsm::types::token_types::Balance;
+        let cases = cases()?;
+        let set = set_id()?;
+        let members = members()?;
+        let era = dsm::core::token::token_state_manager::era_policy_commit();
+        let mut out = Vec::new();
+        let mut names = Vec::new();
+        for c in &cases {
+            held_to_its_producer(c)?;
+            let f = &c.book;
+            let get = |k: &str| f.get(k).cloned().ok_or_else(|| format!("the trader's vector has no {k}"));
+            let last = *c.t_rows.last().ok_or("no row of T")?;
+            let (tg, dev) = (d32_of(f, &format!("{last}_genesis"))?, d32_of(f, &format!("{last}_device"))?);
+            let p = c.route.precommit.position();
+            let root_p = d32_of(f, &format!("{last}_root"))?;
+            let claim_p = get(&format!("{last}_claim"))?;
+            if u64::from_be_bytes(get(&format!("{last}_position_prev"))?.try_into().map_err(|_| "a position")?) + 1 != p || *c.route.precommit.void_root() != root_p {
+                return Err(format!("{}: P is not at T's last row", c.name));
+            }
+            let named = ParentClaimRef::SingleRoot { claim_ref: derive::claim_ref(&claim_p) };
+            if *c.route.precommit.parent_claim_ref() != named {
+                return Err(format!("{}: P does not name T's claim at P", c.name));
+            }
+            let q = p + 1;
+
+            // T resolves its own position by Core's resolution and takes the leaves it installs.
+            let previous = ValidatedEconomicRoot::rehydrate_from_admitted_store(AdmittedEconomicPosition::SingleRoot {
+                economic_position: p,
+                economic_root: root_p,
+                claim_ref: derive::claim_ref(&claim_p),
+            })
+            .map_err(why("T's root at P"))?;
+            let est = c.route.established(&c.x, &c.claim, c.cells.as_ref(), &named)?;
+            let own = advance_own_replayed(&previous, &c.route.precommit, &c.route.fulfillment, &named, &est).map_err(why("T's own resolution"))?;
+            if own.resolution != Resolution::Realized || own.root.economic_root() != *c.route.precommit.realize_root() || own.root.economic_position() != q {
+                return Err(format!("{}: T's resolution is not the realized root at q", c.name));
+            }
+            let rows = own.installed_leaves(leaf_rows(f, c.t_rows, &tg, &dev)?).map_err(why("the leaves q installs"))?;
+            let mut tree = EconomicSmt::new();
+            let mut balances = BTreeMap::new();
+            for (key, value, ccb) in rows.rows() {
+                tree.insert(*key, *value);
+                if let EconomicLeafState::Balance(b) = dsm::economic::decode::decode_leaf_state(ccb).map_err(why("a leaf state"))? {
+                    balances.insert(b.policy_commit, b.amount);
+                }
+            }
+            let root_q = own.root.economic_root();
+            if tree.root() != root_q {
+                return Err(format!("{}: the installed leaves are not q's root", c.name));
+            }
+
+            // T pays O 1,000 of O's token below ERA at q + 1.
+            let ot = kept_fields(include_bytes!("../vectors/sofi_route_trader.bin"))?;
+            let below = (0..2)
+                .map(|k| ot.get(&format!("token_policy{k}")).cloned().ok_or("a token policy"))
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .find(|b| domain_hash_bytes(TAG_DSM_POLICY, b) < era)
+                .ok_or("no token below ERA")?;
+            let below_commit = domain_hash_bytes(TAG_DSM_POLICY, &below);
+            if balances.get(&below_commit).copied().unwrap_or(0) < PAID {
+                return Err(format!("{}: T holds too little of the token below ERA after q", c.name));
+            }
+            let (og, odev) = (d32_of(f, "o4_genesis")?, d32_of(f, "o4_device")?);
+            let wallet_seed = [0xA6u8; 64];
+            let genesis = dsm::core::identity::genesis_v3::derive_genesis_v3_self_attested(
+                &wallet_seed,
+                NETWORK,
+                0,
+                0,
+                3,
+                &dsm::core::identity::genesis_v2::genesis_authority_policy_hash(),
+            )
+            .map_err(why("T's genesis"))?;
+            let att = dsm::core::identity::genesis_v2::derive_atta(&wallet_seed, &genesis.g, 0);
+            if genesis.g != tg || genesis.devid != dev || genesis.ak_public != get(&format!("{last}_ak"))? {
+                return Err("T's identity is not its rows'".into());
+            }
+            let unsigned = Operation::Transfer {
+                to_device_id: odev.to_vec(),
+                to_genesis: og,
+                amount: Balance::amount(PAID),
+                policy_commit: below_commit,
+                token_policy: below.clone(),
+                terms_commitment: TransferTerms {
+                    token_id: b"R".to_vec(),
+                    nonce: vec![q as u8; 32],
+                    mode: TransactionMode::Unilateral,
+                    memo: String::new(),
+                    salt: vec![0x5B; 32],
+                }
+                .commitment(),
+                signature: Vec::new(),
+                authority_policy: None,
+            };
+            let canonical = unsigned.to_bytes();
+            let signed = Operation::decode_and_bind_signed(&canonical, &sphincs_sign(&genesis.ak_secret, &canonical).map_err(why("T signs"))?, &genesis.ak_public)
+                .map_err(why("the transfer's signature binds"))?;
+            let op_bytes = signed.to_bytes();
+            let (rel_key, embedded_parent, entropy) = (compute_smt_key(&dev, &odev), [0xBA; 32], vec![0xB9; 32]);
+            let successor = sign_dsm_successor_evidence(&rel_key, &embedded_parent, &odev, &op_bytes, &entropy, None, &tg, &dev, &genesis.ak_secret)
+                .map_err(|e| format!("Core signs no successor evidence: {e}"))?;
+            let c_plus = relationship_chain_tip_v2(&rel_key, &embedded_parent, &odev, &op_bytes, &entropy, None);
+            let operation_id = dsm_economic_operation_id(&tg, &dev, &c_plus);
+            let built = build_write_set(&signed, &tg, &dev, &operation_id, &EconomicPreState::new(&balances, q + 1), &mut tree, &CreditSourceFacts::None)
+                .map_err(|e| format!("Core's producer builds no write set: {e:?}"))?;
+            if built.pre_root != root_q {
+                return Err(format!("{}: the payment does not start at q's root", c.name));
+            }
+            let witness = EconomicTransitionWitness::new(built.pre_root, built.post_root, operation_id, dsm_operation_digest(&op_bytes), built.mutations, built.credit_sources)
+                .map_err(why("the witness"))?;
+            let witness_bytes = witness.encode().map_err(why("the witness"))?;
+            let witness_addr = immutable_inner(TAG_DSM_ECONOMIC_TRANSITION_WITNESS_OBJ, &witness_bytes);
+            let authority = get(&format!("{last}_authority"))?;
+            let authority_position = d32_of(f, &format!("{last}_authority_position"))?;
+            let authority_addr = authority_evidence_addr(&authority);
+            let successor_addr = successor_evidence_addr(&successor);
+            let manifest = EconomicAdmissionManifest::new(
+                authority_position,
+                witness_addr,
+                authority_addr,
+                AdmissionSubstrate::DsmSuccessor { evidence_addr: successor_addr },
+                witness.derived_provenance_index(),
+            )
+            .map_err(why("the manifest"))?;
+            let manifest_bytes = manifest.encode().map_err(why("the manifest"))?;
+            let manifest_addr = manifest.addr().map_err(why("the manifest's address"))?;
+            let body = EconomicRootClaimBody::new(tg, dev, q + 1, built.post_root, manifest_addr, set, SIG_ALG, &genesis.ak_public, att).map_err(why("the claim body"))?;
+            let claim = sign_economic_root_claim(&body, &genesis.ak_secret).map_err(why("the claim"))?;
+
+            // Core's check from the state the receiver kept at P: q resolved by Core's verdict, then the payment.
+            let mut world = World::default();
+            world.objects.insert(witness_addr, witness_bytes.clone());
+            world.objects.insert(manifest_addr, manifest_bytes.clone());
+            world.objects.insert(authority_addr, authority.clone());
+            world.objects.insert(successor_addr, successor.clone());
+            world.policies.insert(below_commit, below.clone());
+            world.cells.push((RootCell::new(&tg, &dev, q, &root_p, &members, &set).map_err(why("K_root(q)"))?, c.claim.clone()));
+            world.cells.push((RootCell::new(&tg, &dev, q + 1, &root_q, &members, &set).map_err(why("K_root(q + 1)"))?, claim.clone()));
+            let kept = Kept(vec![KeptPeerState::rehydrate_kept(tg, dev, p, root_p, named)]);
+            let resolver = Resolver(vec![c]);
+            let checked = validate_peer_step(&world, NETWORK, &tg, &dev, q + 1, &kept, &resolver).map_err(|e| format!("{}: Core refuses T's payment after q: {e}", c.name))?;
+            let validated = checked.answer().validated_root();
+            if validated.economic_position() != q + 1 || validated.economic_root() != built.post_root {
+                return Err(format!("{}: Core validated another root", c.name));
+            }
+            let at_q = checked.kept_states().iter().find(|k| k.economic_position() == q).copied().ok_or("Core kept no state at q")?;
+            let q_ref = derive::claim_ref(&derive::resolution_claim(&c.route.precommit, &c.route.fulfillment).encode());
+            if *at_q.economic_root() != root_q || *at_q.accepted() != (ParentClaimRef::Conditional { fulfillment_id: derive::fulfillment_id(&c.route.fulfillment) }) {
+                return Err(format!("{}: the state Core kept at q is not the resolution's ({:?})", c.name, at_q.accepted()));
+            }
+            // Without a resolution of q, Core does not take the payment from the state kept at P.
+            let unresolved = match validate_peer_step(&world, NETWORK, &tg, &dev, q + 1, &kept, &NoResolution) {
+                Ok(_) => return Err(format!("{}: Core took the payment with q unresolved", c.name)),
+                Err(e) => format!("refused: {e}"),
+            };
+            if unresolved != format!("refused: peer lineage incomplete: at position {q}: no conditional position is resolved here") {
+                return Err(format!("{}: Core's refusal with q unresolved: {unresolved}", c.name));
+            }
+            // From the state kept at q, the payment is one hop: no resolver is asked.
+            let again = validate_peer_step(&world, NETWORK, &tg, &dev, q + 1, &Kept(vec![at_q]), &NoResolution)
+                .map_err(|e| format!("{}: Core refuses the payment from its state kept at q: {e}", c.name))?;
+            if again.answer().validated_root().economic_root() != built.post_root {
+                return Err(format!("{}: Core validated another root from q", c.name));
+            }
+            println!("{}_pay: q {q} realized (root {}), payment at {} accepted from the state kept at P and at q", c.name, hex(&root_q), q + 1);
+
+            let row = format!("{}_pay", c.name);
+            let u64b = |v: u64| v.to_be_bytes().to_vec();
+            let mut payee = og.to_vec();
+            payee.extend_from_slice(&odev);
+            for (k, v) in [
+                ("kind", b"debit".to_vec()),
+                ("verdict", b"accepted".to_vec()),
+                ("genesis", tg.to_vec()),
+                ("device", dev.to_vec()),
+                ("position_prev", u64b(q)),
+                ("root_prev", root_q.to_vec()),
+                ("authority", authority),
+                ("authority_position", authority_position.to_vec()),
+                ("ak", genesis.ak_public.clone()),
+                ("claim", claim),
+                ("manifest", manifest_bytes),
+                ("witness", witness_bytes),
+                ("successor", successor),
+                ("root", built.post_root.to_vec()),
+                ("policy", below),
+                ("policy_commit", below_commit.to_vec()),
+                ("payee", payee),
+                ("resolved_from", c.name.as_bytes().to_vec()),
+                ("q_claim", c.claim.clone()),
+                ("q_claim_id", q_ref.to_vec()),
+                ("kept_position", u64b(p)),
+                ("kept_root", root_p.to_vec()),
+                ("verdict_unresolved", unresolved.into_bytes()),
+            ] {
+                put(&mut out, &format!("{row}_{k}"), &v);
+            }
+            names.push(row);
+        }
+        let mut all = Vec::new();
+        put(&mut all, "network", NETWORK);
+        put(&mut all, "storage_set_id", &set);
+        put(&mut all, "rows", names.join(",").as_bytes());
+        all.extend_from_slice(&out);
+        kept_vector("sofi_after_resolved.bin", &all)
+    }
+
+    fn hex(d: &D32) -> String {
+        d.iter().take(4).map(|b| format!("{b:02x}")).collect()
+    }
+}
