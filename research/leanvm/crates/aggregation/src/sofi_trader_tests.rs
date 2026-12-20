@@ -772,3 +772,150 @@ fn every_row_by_a_trader_with_a_proven_register_proves_its_carry_over_its_parent
         t0.elapsed().as_secs()
     );
 }
+
+/// The second trader U (`sofi_route_trader_u.bin`): O's rows of `sofi_route_trader_escrow.bin`, then O's transfer to U
+/// (o11), and U from its faucet claim through its credit of o11 and its setups with O's market vaults (u3, u4).
+const TRADER_U: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_route_trader_u.bin");
+/// U's k_route over o4, o5, P at U's position 4, Core-realized at q 5 (`sofi_route_keyed_trader_u.bin`).
+const KEYED_TRADER_U: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_route_keyed_trader_u.bin");
+const U_ROWS: [&str; 4] = ["u1", "u2", "u3", "u4"];
+
+/// The guest's source line and fault the prover gave for the last node this thread failed to prove: the line's text
+/// (of the second program's source) and the fault's two words (`had`, `new`) when it is a write-once conflict.
+fn refusing_constraint() -> (String, Option<(String, String)>) {
+    let why = crate::node::take_last_proving_error().expect("the prover's words for the refused node");
+    let at = why.rfind("(line ").unwrap_or_else(|| panic!("no source line in {why:?}"));
+    let n: usize = why[at + 6..].split(')').next().and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("no line number in {why:?}"));
+    let line = crate::guest::guest_source(crate::GuestVersion::V2).lines().nth(n - 1).expect("the line").trim().to_string();
+    let words = why.split_once("had ").and_then(|(_, r)| r.split_once(", new ")).map(|(had, r)| (had.to_string(), r.split_whitespace().next().unwrap_or("").to_string()));
+    (line, words)
+}
+
+/// A word as the prover's fault prints it (`lean_vm_core` `word`): its limbs, most significant first.
+fn word_of(w: primitives::field::F128) -> String {
+    format!("{:x}:{:x}", w.c1, w.c0)
+}
+
+/// T's payment after its resolved k_route (`sofi_after_resolved.bin`'s `k_route_pay`, Core-accepted at 6, proven over
+/// T's own discharged carry by the test above) with ANOTHER register's discharged conditional carry forced as its
+/// conditional parent: the second trader U's, at the same position q 5, of the same k_route shape over the same vaults
+/// o4, o5. O and U proven by V2 (O o1..o11, U u1..u4, U's credit sourced by O's carry at o11); U's k_route carry proven
+/// by V3 over U's carry at 4 as the trader's parent, and the ladder discharges it to owing nothing (mark 18). The step
+/// is refused by the step's own comparison of its parent's cells with its own: the parent's genesis (cells 4, 5) is not
+/// the step's (`ec_prev[GEN ** i] == own_econ[GEN ** i]`, the second program's economic slot). Kind, position, network
+/// and owed all agree, so no earlier comparison refuses it.
+#[test]
+fn t_s_payment_over_another_registers_discharged_conditional_carry_is_refused_by_constraint() {
+    StableProver::init();
+    let t0 = std::time::Instant::now();
+    let fu = vector_fields(TRADER_U).expect("U's vector");
+    let pinned: D32 = fu["storage_set_id"].try_into().expect("32");
+    assert_eq!(pinned, pinned_set(), "the network's pinned set");
+    assert_eq!(
+        std::str::from_utf8(fu["rows"]).unwrap(),
+        ["o1", "o2", "o3", "o4", "o5", "o6", "t1", "t2", "t3", "t4", "o7", "o8", "o9", "o10", "t5", "t6", "t7", "o11", "u1", "u2", "u3", "u4"].join(",")
+    );
+    let o_rows: Vec<&str> = O_ROWS.iter().copied().chain(["o11"]).collect();
+    let oc = register::carried_with(&fu, &["o1"], &o_rows, &[], &[]);
+    let uc = register::carried_with(&fu, &["o1", "t1", "u1"], &U_ROWS, &[], &oc);
+    let carries: std::collections::BTreeMap<String, Proven> = oc.iter().chain(uc.iter()).cloned().collect();
+    for row in o_rows.iter().chain(U_ROWS.iter()) {
+        let k = carries[*row].0.economic.expect("a carry");
+        assert_eq!((k.kind, k.owed), (crate::EconomicKind::Carry, [0; 32]), "{row}: a carry owing nothing");
+    }
+    let mut tally = Tally::default();
+
+    // U's k_route: the runs over U's real history and authority, the chain with U's carry at 4 as the parent child, the
+    // carry, the ladder.
+    let fk = vector_fields(KEYED_TRADER_U).expect("U's keyed route vector");
+    assert_eq!(std::str::from_utf8(fk["rows"]).unwrap(), "k_route");
+    let name = "k_route";
+    let g = |k: &str| fk[format!("{name}_{k}").as_str()];
+    assert_eq!(g("verdict"), b"realized", "U's k_route: Core's verdict");
+    let parent_carry = carries["u4"].clone();
+    let ps = parent_carry.0.economic.expect("U's carry");
+    let rp = real_parent_of(&fu, &carries, &U_ROWS);
+    let (cr, xr, sr, parent, [claim_run, exercise_run, setups_run], worst) = runs_with(&fk, name, Some(&rp));
+    tally.worst = tally.worst.max(worst);
+    eprintln!("TR U {name:14} runs: worst {worst} committed words at the bound, margin {}", GATE - worst);
+    assert_eq!(parent.history, ps.history, "U's k_route: the setups are read under U's real history at P's position");
+    assert_eq!(cr.precommit_position, 4, "U's k_route: P at U's position 4");
+    let creations: Vec<ca::Creation> =
+        (0..cr.legs.len()).map(|i| real_creation(&fu, &carries, std::str::from_utf8(g(&format!("creation_row{i}"))).unwrap(), g(&format!("creation_head{i}")))).collect();
+    let vs = ca::Vaults { pinned, creations };
+    let r = lr::row_trader_u(name);
+    let dv = r.terms_verdict();
+    let end = with_trader_parent(1, ps, || -> Result<Proven, AggregateError> {
+        let w = aggregation::sofi::CarryChainWork { setups: &sr, vaults: &vs, leg: 0, child: 0 };
+        let (mut at, s, ms) = node(vec![setups_run.clone(), parent_carry.clone()], SofiWork::CarryValues(&w), false)?;
+        tally.add("U k_route", "values 0+P", &s, ms);
+        pair_gate("U k_route", "values 0+P", &s);
+        for leg in 0..vs.creations.len() {
+            for statement in [false, true] {
+                if leg == 0 && !statement {
+                    continue;
+                }
+                let what = format!("{} {leg}", if statement { "statement" } else { "values" });
+                let (p, s, ms) = chain_node(&sr, &vs, leg, statement, at)?;
+                chain_gate("U k_route", &what, &s, ms);
+                tally.add("U k_route", &what, &s, ms);
+                at = p;
+            }
+        }
+        Ok(at)
+    })
+    .unwrap_or_else(|e| panic!("U's k_route: the chain: {e}"));
+    let fw = CarryFactsWork { claim: &cr, exercise: &xr, children: [0, 1] };
+    let (facts, s, ms) = node(vec![claim_run, exercise_run], SofiWork::CarryFacts(&fw), false).expect("the carry's facts");
+    tally.add("U k_route", "carry's facts", &s, ms);
+    let mut want = ca::check(&cr, &xr, &sr, &vs, &parent, true).unwrap_or_else(|why| panic!("U's k_route: the carry's reference over U's real parent: {why}"));
+    want.verdict = dv;
+    assert_eq!((want.network, want.anchors, want.authority, want.root_prev), (ps.network, ps.history, ps.authority, ps.root), "U's k_route: the carry names U's carry");
+    let work = CarryWork { claim: &cr, exercise: &xr, setups: &sr, vaults: &vs, parent: &parent, realized: true, children: [0, 1] };
+    let (kp, s, ms) = with_trader_parent(1, ps, || with_signed_verdict(dv, || node(vec![facts, end], SofiWork::Carry(&work), false)))
+        .unwrap_or_else(|e| panic!("U's k_route: the carry over U's real parent: {e}"));
+    tally.add("U k_route", "carry", &s, ms);
+    pair_gate("U k_route", "carry", &s);
+    let st = kp.0.economic.expect("the carry's statement");
+    assert_eq!(st, carry_statement(&want), "U's k_route: the carry states the reference's carry");
+    assert_eq!(st.witness, ca::creations_digest(&vs), "U's k_route: W names O's real T");
+    assert_ne!(st.owed, [0; 32], "U's k_route: the ladder's facts are owed");
+    assert_eq!((r.claim.claim_id, r.exercise.exercise_id), (cr.claim_id, xr.exercise_id), "U's k_route: the ladder's row is the carry's");
+    let (_, _, discharged) = ladder("U k_route", &r, &want, &kp, &mut tally);
+    let d = discharged.0.economic.expect("U's discharged carry");
+    assert_eq!((d.kind, d.position, d.owed), (crate::EconomicKind::SofiCarry, 5, [0; 32]), "U's carry at q 5, owing nothing");
+    assert_eq!(discharged.1.program, crate::GuestVersion::V3, "a proof of the third program");
+
+    // T's payment at 6 over U's discharged carry, forced as its conditional parent.
+    let fa = vector_fields(AFTER).expect("sofi_after_resolved.bin");
+    let row = "k_route_pay";
+    assert_eq!(register::field(&fa, row, "verdict"), b"accepted", "{row}: Core accepts the payment");
+    assert_eq!(register::field(&fa, row, "resolved_from"), b"k_route", "{row}");
+    let i = register::inputs(&fa, row);
+    assert_eq!(i.position_prev, d.position, "{row}: the payment is at q + 1 of U's carry's q");
+    assert_eq!(i.storage_set_id, d.network, "{row}: the same network");
+    assert_ne!(i.genesis, d.genesis, "{row}: another register");
+    assert_ne!(i.device, d.device, "{row}: another device");
+    assert_ne!(i.root_prev, d.root, "{row}: another root");
+    let _ = crate::node::take_last_proving_error();
+    let out = forced_step(&fa, row, std::slice::from_ref(&discharged));
+    assert_eq!(out.err(), Some(AggregateError::ProvingFailed), "{row} over U's discharged carry");
+    let (line, words) = refusing_constraint();
+    assert_eq!(line, "assert ec_prev[GEN ** i] == own_econ[GEN ** i]", "{row}: the constraint that refuses it");
+    let (u_g, t_g) = (word_of(vault_step::program::cells(&d.genesis)[0]), word_of(vault_step::program::cells(&i.genesis)[0]));
+    let (had, new) = words.expect("a write-once conflict");
+    let mut pair = [had, new];
+    pair.sort();
+    let mut want_pair = [u_g, t_g];
+    want_pair.sort();
+    assert_eq!(pair, want_pair, "{row}: refused at the parent's genesis (cell 4: U's) against the step's (T's)");
+    eprintln!("TR {row:16} over U's discharged conditional carry at q 5: refused by `{line}` at cell 4 (the genesis: U's against T's)");
+    eprintln!(
+        "TR {} proofs beside O's and U's registers, worst {} (at the bound for signing proofs), under 2^24 by {}; proving {} s, {} s in all",
+        tally.proofs,
+        tally.worst,
+        GATE.saturating_sub(tally.worst),
+        tally.ms / 1000,
+        t0.elapsed().as_secs()
+    );
+}

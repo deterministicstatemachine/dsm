@@ -1551,6 +1551,8 @@ fn aggregate_node<P: Prover>(
             tracing::debug!(%error, "proving failed");
             #[cfg(test)]
             eprintln!("NODE proving failed: {}", &error.to_string()[..error.to_string().len().min(200)]);
+            #[cfg(test)]
+            LAST_PROVING_ERROR.with(|e| *e.borrow_mut() = Some(error.to_string()));
             AggregateError::ProvingFailed
         })?;
     let proof = AggregateProof {
@@ -1589,4 +1591,17 @@ fn whole_read_fits(evidence: &[u8], plan: &vault_step::successor_seg_program::Pl
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test hook: the prover's words for the last node this thread failed to prove (the fault, its pc and its function
+    /// and source line in the guest), so a refusal can be held to the constraint that refused it.
+    static LAST_PROVING_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Test hook: takes the prover's words for the last node this thread failed to prove.
+#[cfg(test)]
+pub(crate) fn take_last_proving_error() -> Option<String> {
+    LAST_PROVING_ERROR.with(|e| e.borrow_mut().take())
 }

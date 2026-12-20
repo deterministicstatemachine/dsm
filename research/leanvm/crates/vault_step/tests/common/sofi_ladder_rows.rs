@@ -29,6 +29,12 @@ const LADDER_TRADER: &[u8] = include_bytes!("../../../../../reserve_vectors/vect
 const KEYED_TRADER: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_route_keyed_trader.bin");
 const RELEASES_TRADER: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_release_trader.bin");
 const OWNER_TRADER_ESCROW: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_route_trader_escrow.bin");
+#[allow(dead_code)]
+const LADDER_TRADER_U: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_ladder_trader_u.bin");
+#[allow(dead_code)]
+const KEYED_TRADER_U: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_route_keyed_trader_u.bin");
+#[allow(dead_code)]
+const OWNER_TRADER_U: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_route_trader_u.bin");
 
 /// Where a row's ladder inputs, its route and its escrow vault's terms are kept.
 struct Files {
@@ -132,6 +138,13 @@ pub fn row(name: &str) -> Row {
 pub fn row_trader(name: &str) -> Row {
     let release = name.starts_with("r_") || name.starts_with("s_");
     row_in(name, &Files { ladder: LADDER_TRADER, routes: if release { RELEASES_TRADER } else { KEYED_TRADER }, owner: OWNER_TRADER_ESCROW })
+}
+
+/// The row `name` by the second trader U over its real register (`sofi_ladder_trader_u.bin`): `k_route` of
+/// `sofi_route_keyed_trader_u.bin`, over O's market vaults of `sofi_route_trader_u.bin`.
+#[allow(dead_code)]
+pub fn row_trader_u(name: &str) -> Row {
+    row_in(name, &Files { ladder: LADDER_TRADER_U, routes: KEYED_TRADER_U, owner: OWNER_TRADER_U })
 }
 
 fn row_in(name: &str, files: &Files) -> Row {
