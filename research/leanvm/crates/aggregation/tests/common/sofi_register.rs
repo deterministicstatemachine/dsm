@@ -146,6 +146,20 @@ fn step_node(worst: &mut Worst, what: &str, parent: Option<&Proven>, step: &Econ
             r[t] = down(r[t]);
             line += &format!(" t{t}_down={}", base as i64 - committed_of(stats.memory_used, r) as i64);
         }
+        // Each table's headroom to the next bin (rows until its committed size grows) and the words one row past it
+        // would cost; the memory's the same; the BLAKE3 table at each of its piece bounds past 4,096.
+        let up = |n: usize| n.next_power_of_two() + 1;
+        line += &format!(" mem_room={} mem_up={}", stats.memory_used.next_power_of_two() - stats.memory_used, committed_of(up(stats.memory_used), stats.table_heights) as i64 - base as i64);
+        for t in 0..7 {
+            let mut r = stats.table_heights;
+            r[t] = up(r[t]);
+            line += &format!(" t{t}_room={} t{t}_up={}", r[t] - 1 - stats.table_heights[t], committed_of(stats.memory_used, r) as i64 - base as i64);
+        }
+        for b in [4096, 4097, 5120, 5121, 6144, 6145] {
+            let mut r = stats.table_heights;
+            r[6] = b;
+            line += &format!(" blake3@{b}={}", committed_of(stats.memory_used, r));
+        }
         eprintln!("{line}");
     }
     (claims, proof)
