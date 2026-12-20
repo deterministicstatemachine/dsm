@@ -297,23 +297,6 @@ pub struct RoundPair {
 }
 
 impl RoundPair {
-    /// No sums yet: what a pass adds its runs' to.
-    pub const ZERO: RoundPair = RoundPair {
-        first: (F128::ZERO, F128::ZERO),
-        second: [[F128::ZERO; 3]; 2],
-    };
-
-    /// This pass's sums plus `weight` times `other`'s: every sum is linear in the terms it adds up.
-    pub fn add_scaled(&mut self, other: &RoundPair, weight: F128) {
-        self.first.0 += weight * other.first.0;
-        self.first.1 += weight * other.first.1;
-        for (mine, theirs) in self.second.iter_mut().zip(&other.second) {
-            for (m, t) in mine.iter_mut().zip(theirs) {
-                *m += weight * *t;
-            }
-        }
-    }
-
     /// Round `t + 1`'s `(G(1), G(inf))`, once round `t`'s challenge `rho` is known.
     pub fn second(&self, rho: F128) -> (F128, F128) {
         let [one, inf] = self
@@ -404,7 +387,7 @@ fn bit_round_pair_kernel<const CHUNKS: usize>(
     // A quad covers 2^6 skip bits times its 4 * 2^t bound rows.
     let quad_log = (32 * CHUNKS).trailing_zeros() as usize;
     let (quad_in_block_mask, live_quads) = padding_pairs(padding, quad_log - 1);
-    let live = |quad: usize| (quad & quad_in_block_mask) < live_quads && !padding.unit_is_dead(quad, quad_log);
+    let live = |quad: usize| (quad & quad_in_block_mask) < live_quads;
 
     let sums = parallel::map_reduce(
         eq_hi.len(),
@@ -475,7 +458,7 @@ fn bit_round_store_kernel<const CHUNKS: usize>(
     // A position covers 2^6 skip bits times its 2^t bound rows.
     let position_log = (8 * CHUNKS).trailing_zeros() as usize;
     let (pair_in_block_mask, live_pairs) = padding_pairs(padding, position_log);
-    let live = |pair: usize| (pair & pair_in_block_mask) < live_pairs && !padding.unit_is_dead(pair, position_log + 1);
+    let live = |pair: usize| (pair & pair_in_block_mask) < live_pairs;
 
     // SAFETY (x3): every slot is written below, padding included.
     let mut out: [Vec<F128>; 3] = std::array::from_fn(|_| unsafe { crate::compat::uninit_vec(n_pos) });
@@ -503,16 +486,7 @@ fn bit_round_store_kernel<const CHUNKS: usize>(
                     }
                     continue;
                 }
-                let mut f = FoldedBlock::new(fold, rows, 2 * pair_first, o_len);
-                // A block can reach past the live blocks once a block of the witness is fewer than 64 positions:
-                // its pairs there fold to zero, as a block wholly there does. Padding pairs already fold to zero.
-                if !(pair_first..pair_first + n).all(live) {
-                    for i in (0..n).filter(|&i| !live(pair_first + i)) {
-                        for t in [&mut f.a, &mut f.b, &mut f.c] {
-                            t[2 * i..2 * i + 2].fill(F128::ZERO);
-                        }
-                    }
-                }
+                let f = FoldedBlock::new(fold, rows, 2 * pair_first, o_len);
 
                 // Four pairs per step: every product is one lane of a quad.
                 let mut i = 0;
@@ -1167,7 +1141,10 @@ mod tests {
                 }
             }
             let packed_bits = [pack_bits(&a), pack_bits(&b), pack_bits(&c)];
-            let padding = PaddingSpec::blocks(k_log, useful);
+            let padding = PaddingSpec {
+                k_log,
+                useful_bits_per_block: useful,
+            };
             let lagrange = lagrange_weights_naive(K_SKIP, rng.ext());
             let r_rest = rng.ext_vec(m - K_SKIP);
             let rho = rng.ext_vec(4);

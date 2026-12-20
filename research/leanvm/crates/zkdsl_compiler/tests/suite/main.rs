@@ -3,7 +3,6 @@
 mod common;
 
 mod assert_ne;
-mod const_base;
 mod const_placeholder;
 mod determinism;
 mod disassemble;
@@ -23,5 +22,4 @@ mod stack_bits;
 mod stack_buf;
 mod statements;
 mod transcript_helpers;
-mod unreachable;
 mod vm_proofs;

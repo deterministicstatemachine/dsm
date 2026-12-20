@@ -1,8 +1,7 @@
 //! Research build: the SoFi ladder (mark 41, `guests/sofi_ladder.py`) over a fixture trader's rows. Since the trader's
 //! parent is mandatory, these rows (their trader G [0x11; 32] has no register the economic engine proves) have no
 //! carry and so no ladder; the ladder end to end, with the refusals below, runs over T's real routes and parent in
-//! `sofi_trader_tests`. Formerly: for each row Core realizes over a keyed owner's vaults (`reserve_vectors/vectors/sofi_route_keyed.bin`: k_route, k_route_closure; and
-//! `sofi_release_keyed.bin`: r_a_wins, r_b_wins, r_void, r_b_wins_x), the carry (mark 18) proves as `tests/sofi_carry.rs`
+//! `sofi_trader_tests`. Formerly: for each row Core realizes over a keyed owner's vaults (`reserve_vectors/vectors/sofi_route_keyed.bin`: k_route, k_route_closure), the carry (mark 18) proves as `tests/sofi_carry.rs`
 //! and `sofi_carry_tests` prove it, its anchor at cells 14-15; then the ladder: its head over the carry and F_val's
 //! whole run, one ingest node for each fact (F_rv, each core's F_ws, each policy object and pre-balance's F_obj, each
 //! token's F_tp or ERA's verdict, F_bal; each over the state before it and the fact's whole run), and the discharge over
@@ -31,10 +30,6 @@ use lr::Src;
 use vault_step::sofi_ladder_program::{self as ld, Ingest};
 
 const KEYED: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_route_keyed.bin");
-const RELEASE_KEYED: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_release_keyed.bin");
-const OWNER_COMPUTED: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_route_owner_computed.bin");
-const DUEL: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_duel.bin");
-const DUEL_START: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_duel_start.bin");
 
 fn unchecked<T>(f: impl FnOnce() -> Result<T, AggregateError>) -> Result<T, AggregateError> {
     CARRY_UNCHECKED.set(true);
@@ -80,72 +75,21 @@ fn node(kids: Vec<Proven>, work: SofiWork<'_>, forged: bool) -> Result<(Proven, 
     Ok(((claims, proof), st, t.elapsed().as_millis()))
 }
 
-/// The row's carry, proven: the three runs, the carry's facts node, the legs' creations chain (through the computed
-/// leg's consumer for a release) and the carry.
 /// A fixture trader's realized row (its trader G [0x11; 32] has no register the economic engine proves): the runs, the
 /// chain (measured with T's carry at 4 as the first values node's parent child, which it must verify) and the carry's
 /// facts prove; the carry, comparing that parent child with the fixture trader's parent, is refused by a constraint
 /// (hints forged). No carry, so no ladder: the same rows by T prove their carries and discharge in `sofi_trader_tests`.
 fn no_carry(name: &str, tally: &mut Tally, pk: &Proven) {
     let ps = pk.0.economic.expect("T's carry");
-    let release = name.starts_with("r_");
-    let f = vector_fields(if release { RELEASE_KEYED } else { KEYED }).expect("the routes vector");
+    let f = vector_fields(KEYED).expect("the routes vector");
     assert_eq!(String::from_utf8_lossy(f[format!("{name}_verdict").as_str()]), "realized", "{name}: Core's verdict");
     let (cr, xr, sr, parent, [claim_run, exercise_run, setups_run], worst) = runs(&f, name);
     tally.worst = tally.worst.max(worst);
-    let mut creations: Vec<ca::Creation> = (0..cr.legs.len())
+    let creations: Vec<ca::Creation> = (0..cr.legs.len())
         .map(|i| ca::Creation::of_head(f[format!("{name}_creation_head{i}").as_str()], creation_rest(&cr.legs[i].vault_id)))
         .collect();
-    let end = if release {
-        let o = vector_fields(OWNER_COMPUTED).expect("the owner's vector");
-        let g = |k: &str| f[format!("{name}_{k}").as_str()];
-        let vault_row = std::str::from_utf8(g("creation_row0")).unwrap();
-        let label: &'static [u8] = match g("label") {
-            b"a-wins" => ca::LABEL_A,
-            b"b-wins" => ca::LABEL_B,
-            b"void" => ca::LABEL_VOID,
-            other => panic!("{name}: label {other:?}"),
-        };
-        let duel = vector_fields(DUEL).expect("sofi_duel.bin");
-        let start = vector_fields(DUEL_START).expect("sofi_duel_start.bin");
-        let occupant = |row: &str| -> &'static [u8] {
-            duel.get(format!("{row}_bytes").as_str()).or_else(|| start.get(format!("{row}_bytes").as_str())).copied().expect("a duel row")
-        };
-        let duel_run = |row: &str| {
-            let (r, _, p) = crate::sofi::duel::<StableProver>(occupant(row)).expect("the duel piece proves the occupant");
-            (r, p.run().clone())
-        };
-        let (sres, srun) = duel_run(std::str::from_utf8(g("start_row")).unwrap());
-        let mt = f.get(format!("{name}_match_row").as_str()).map(|m| std::str::from_utf8(m).unwrap());
-        let mres = mt.map(duel_run);
-        let m = vault_step::sofi_terms_program::read_bytes(o[format!("{vault_row}_terms").as_str()]);
-        let (tres, _, tp) = crate::sofi::terms::<StableProver>(&m, label).expect("the terms piece proves");
-        let consumer = ca::Consumer { start: sres, matched: mres.as_ref().map(|m| m.0.clone()), terms: tres };
-        creations[0].consumer = Some(consumer.clone());
-        let vs = ca::Vaults { pinned: pinned_set(), creations: creations.clone() };
-        let mut kids = vec![srun];
-        kids.extend(mres.map(|m| m.1));
-        let pw = crate::sofi::DuelPairWork { consumer: &consumer, children: (0, mt.map(|_| 1)) };
-        let (pair, s, ms) = node(kids, SofiWork::DuelPair(&pw), false).expect("the duel pair");
-        tally.add(name, "duel pair", &s, ms);
-        let cw = crate::sofi::ConsumerWork { consumer: &consumer, children: [0, 1] };
-        let (cons, s, ms) = node(vec![pair, tp.run().clone()], SofiWork::Consumer(&cw), false).expect("the consumer");
-        tally.add(name, "consumer", &s, ms);
-        crate::sofi::with_trader_parent(1, ps, || {
-            let (values, s, ms) = values_over(name, &sr, &vs, setups_run, pk).expect("values 0 over the parent child");
-            tally.add(name, "values 0", &s, ms);
-            let bw = crate::sofi::CarryBindWork { setups: &sr, vaults: &vs, leg: 0, children: [0, 1] };
-            let (bind, s, ms) = node(vec![values, cons], SofiWork::CarryBind(&bw), false).expect("the binding");
-            tally.add(name, "binding", &s, ms);
-            let (stmt, s, ms) = chain_node(&sr, &vs, 0, true, bind).expect("statement 0");
-            tally.add(name, "statement 0", &s, ms);
-            stmt
-        })
-    } else {
-        let vs = ca::Vaults { pinned: pinned_set(), creations: creations.clone() };
-        chain_over(name, &sr, &vs, setups_run, pk)
-    };
     let vs = ca::Vaults { pinned: pinned_set(), creations };
+    let end = chain_over(name, &sr, &vs, setups_run, pk);
     let fw = CarryFactsWork { claim: &cr, exercise: &xr, children: [0, 1] };
     let (facts, s, ms) = node(vec![claim_run, exercise_run], SofiWork::CarryFacts(&fw), false).expect("the carry's facts");
     tally.add(name, "carry's facts", &s, ms);
@@ -184,6 +128,10 @@ fn fact_run(name: &str, fid: &D32, i: &Ingest, src: &Src, tally: &mut Tally) -> 
             let (r, _, p) = crate::sofi::terms::<StableProver>(m, q).expect("F_terms");
             (r.fact(), p)
         }
+        Src::Verdict(b, cell) => {
+            let (r, _, p) = crate::sofi::verdict::<StableProver>(b, cell).expect("F_verdict");
+            (r.fact(), p)
+        }
         Src::Era => return None,
     };
     assert_eq!(Some(got), fact, "{name}: the piece's fact is the reference's");
@@ -214,7 +162,7 @@ fn a_fixture_traders_realized_rows_have_no_carry_and_no_ladder() {
         no.push(*name);
     }
     if only.is_none() {
-        assert_eq!(no, ["k_route", "k_route_closure", "r_a_wins", "r_b_wins", "r_void", "r_b_wins_x"]);
+        assert_eq!(no, ["k_route", "k_route_closure"]);
     }
     eprintln!(
         "LD {} proofs, worst {} (at the bound for signing proofs), under 2^24 by {}; proving {} s, {} s in all",
@@ -277,7 +225,7 @@ fn a_fixture_traders_signed_releases_have_no_carry() {
         let k = carries[row].0.economic.expect("the owner's carry");
         assert_eq!((k.kind, k.owed), (crate::EconomicKind::Carry, [0; 32]), "{row}: a carry owing nothing");
         assert_eq!(k.anchors, cr.statement(), "{row}: T is the anchors of the owner's carry after the creation");
-        assert!(!cr.computed(), "{row}: a signed escrow vault");
+        assert_eq!(cr.class(), Some(ca::CLASS_SIGNED), "{row}: a signed escrow vault");
         assert_eq!(ca::check_creation(&cr, &pinned_set()), Ok(()), "{row}");
         cr
     };

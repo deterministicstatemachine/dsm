@@ -8,17 +8,18 @@
 //! hop) is named by its root (C_q's void root), its history root and its authority fact, which acceptance compares
 //! with the parent carry it checks beside this one. A carry exists only for a position Core resolves Realized or Void
 //! (`sofi::resolution::effect_of`: Invalid installs nothing), so conformance and the validation's setup checks must
-//! both be Valid. Which of Realized and Void, and the facts that decide it (each leg's attempt cell final on E for
-//! Realized, the lost fact for Void, the rest of validation: policy objects, escrow terms, computed escrow), are the
-//! ladder's: the carry owes them in `owed`, never zero, and acceptance takes no carry owing anything.
+//! both be Valid. Which of Realized and Void, and the facts that decide it (the signed verdict, the rest of
+//! validation: policy objects, escrow terms), are the ladder's: the carry owes them in `owed`, never zero, and
+//! acceptance takes no carry owing anything.
 //!
 //! Each leg's vault is bound to its creation (S1b, `vault_creation_interface.md` sections 2 and 2a) in the legs'
 //! creations chain, one child a node, sized for Core's worst case (ROUTE_MAX_LEGS escrow legs): leg j's values node
 //! (mark 32, [`values_cells`]) opens the values digest `X` with its preimage, the head's own fields, and checks the
 //! genesis state generation zero, active and pinned to the network's set (what Core's genesis acceptance checks and the
-//! creation step does not) and an escrow's class ([`check_creation`]); leg j's statement node (mark 33,
+//! creation step does not) and an escrow's class signed ([`check_creation`]); leg j's statement node (mark 33,
 //! [`statement_cells`]) opens the creation step's statement `T` (the anchors of the owner's carry after the creation)
-//! over it. A computed escrow leg owes its consumer (S1c) and has no statement node until one clears it. The carry
+//! over it. A computed escrow leg has no carry: which branch its release takes is its outcome program's to decide, and
+//! no program's rules are proven here. The carry
 //! takes the chain's end, holds each leg's vault to `X`'s, and states `W` = the plain BLAKE3 of its key, the pinned set
 //! and each leg's `T` (zeros for an absent second leg) as its witness: acceptance holds each `T` to the anchors of an
 //! owner carry it verifies and the pinned set to the network's.
@@ -30,10 +31,8 @@ use crate::history::{self, Entry, FixedWitness};
 use crate::program::{cells, literal};
 use crate::reference::{D32, h};
 use crate::sofi_claim_program as claim;
-use crate::sofi_duel_program as dp;
 use crate::sofi_exercise_program as exercise;
 use crate::sofi_setups_program as setups;
-use crate::sofi_terms_program as tp;
 use crate::spx::PK_BYTES;
 use primitives::field::F128;
 use std::collections::BTreeMap;
@@ -89,12 +88,6 @@ pub fn placeholders() -> BTreeMap<String, String> {
     out.extend(pair("CA_XM", &tag(TAG_SOFI_VALUES[1])));
     out.extend(pair("CA_XE", &tag(TAG_SOFI_VALUES[2])));
     out.extend(pair("CA_TS", &tag(TAG_SOFI_STATEMENT)));
-    let mut kst = [0u8; 32];
-    kst[..dp::TAG_START.len()].copy_from_slice(dp::TAG_START);
-    out.extend(pair("CA_KST", &kst));
-    for (name, l) in [("CA_LAW", LABEL_A), ("CA_LBW", LABEL_B), ("CA_LVD", LABEL_VOID)] {
-        out.insert(format!("{name}_PLACEHOLDER"), literal(byte_cell(&l[..l.len().min(16)])));
-    }
     out
 }
 
@@ -165,8 +158,6 @@ pub struct Creation {
     /// T's fields other than G, D, the position and X, in T's order: root_prev, root, manifest, od, C, signed,
     /// successor_addr, authority_position, authority_addr, witness_addr.
     pub rest: [D32; 10],
-    /// A computed escrow vault's consumer (S1c), without which its leg is not done.
-    pub consumer: Option<Consumer>,
 }
 
 fn byte_cell(b: &[u8]) -> F128 {
@@ -187,7 +178,7 @@ impl Creation {
         } else {
             [at(9, 72), at(319, 80), at(407, 32), &[0u8; 32], at(81, 230), at(403, 4), at(439, 32), &v.leaf, &v.aux].concat()
         };
-        Self { market, body, rest, consumer: None }
+        Self { market, body, rest }
     }
 
     fn at(&self, from: usize, n: usize) -> &[u8] {
@@ -304,11 +295,6 @@ impl Creation {
         (!self.market).then(|| self.at(446, 4).try_into().expect("4"))
     }
 
-    /// Whether this is a computed escrow vault (its consumer, S1c, is owed before its leg is done).
-    pub fn computed(&self) -> bool {
-        self.class() == Some(CLASS_COMPUTED)
-    }
-
     /// An escrow's external commitment Y (zeros for a market vault).
     pub fn commitment(&self) -> D32 {
         if self.market { [0; 32] } else { self.d32(450) }
@@ -322,7 +308,7 @@ impl Creation {
 
 /// The comparisons a leg's values node (mark 32) makes of its creation: X laid out as the creation step lays it, the
 /// genesis state generation zero, active and pinned to the network's set (Core's genesis acceptance; the creation step
-/// does not check these), an escrow's class signed or computed.
+/// does not check these), an escrow's class signed (a computed escrow leg has no carry).
 pub fn check_creation(cr: &Creation, pinned: &D32) -> Result<(), Refused> {
     if !cr.laid_out() {
         return Err("X is not laid out as a creation's values");
@@ -337,13 +323,14 @@ pub fn check_creation(cr: &Creation, pinned: &D32) -> Result<(), Refused> {
         return Err("the vault's genesis is not pinned to the network's set (Core: NotThePinnedSet)");
     }
     match cr.class() {
-        None | Some(CLASS_SIGNED) | Some(CLASS_COMPUTED) => Ok(()),
+        None | Some(CLASS_SIGNED) => Ok(()),
+        Some(CLASS_COMPUTED) => Err("a computed escrow leg has no carry: its branch is its outcome program's to decide"),
         Some(_) => Err("an escrow's class is neither signed nor computed terms"),
     }
 }
 
 /// The comparisons the carry makes between P's legs and their vaults' creations (with the chain's: each creation
-/// checked, no computed escrow's consumer left owed).
+/// checked).
 pub fn check_vaults(c: &claim::Resolved, v: &Vaults) -> Result<(), Refused> {
     if c.legs.is_empty() || c.legs.len() > ROUTE_MAX_LEGS {
         return Err("more legs than a route runs (Core: ROUTE_MAX_LEGS)");
@@ -353,9 +340,6 @@ pub fn check_vaults(c: &claim::Resolved, v: &Vaults) -> Result<(), Refused> {
     }
     for (leg, cr) in c.legs.iter().zip(&v.creations) {
         check_creation(cr, &v.pinned)?;
-        if cr.computed() {
-            check_bind(cr)?;
-        }
         if cr.vault_id() != leg.vault_id {
             return Err("a leg's vault is not its creation's");
         }
@@ -363,13 +347,11 @@ pub fn check_vaults(c: &claim::Resolved, v: &Vaults) -> Result<(), Refused> {
     Ok(())
 }
 
-/// The legs' creations chain's cells (marks 32, 33 and 34) after their mark and cell 1 (zero), from cell 2: the setups'
+/// The legs' creations chain's cells (marks 32 and 33) after their mark and cell 1 (zero), from cell 2: the setups'
 /// fact, g^(legs done), the pinned set, the legs' vaults (the first `values` legs'), the done legs' T, then for a values
-/// node its leg's pending values (whether its consumer is owed, X, X's G, D and p, an escrow's class, Y and terms
-/// address), cells 28-31 z and al (F's identity's cells, `za`) and the link products of the computed legs done
-/// ([`links`]), and for a values node the other two slots at 32-35; zeros after. A binding node (`bind`) states its
-/// values node's cells with the consumer cleared and its leg's links in the products.
-fn chain_cells(fact: &D32, za: [F128; 2], v: &Vaults, done: usize, values: usize, pending: Option<&Creation>, bind: bool) -> Vec<F128> {
+/// node its leg's pending values (cell 15 zero, X, X's G, D and p, an escrow's class, Y and terms address, cells 28-31
+/// zero, the other two slots at 32-35); zeros after.
+fn chain_cells(fact: &D32, v: &Vaults, done: usize, values: usize, pending: Option<&Creation>) -> Vec<F128> {
     let z = F128::new(0, 0);
     let mut out = cells(fact).to_vec();
     out.push(crate::program::gp(done as u64));
@@ -381,64 +363,33 @@ fn chain_cells(fact: &D32, za: [F128; 2], v: &Vaults, done: usize, values: usize
         out.extend(cells(&if j < done { v.creations[j].statement() } else { [0; 32] }));
     }
     if let Some(cr) = pending {
-        out.push(F128::new(u64::from(cr.computed() && !bind), 0));
+        out.push(z);
         out.extend(cells(&cr.values()));
         let (x, y) = cr.cells();
         out.extend_from_slice(&x[..5]);
         out.extend_from_slice(&y[10..13]);
         out.extend_from_slice(&y[..2]);
-    }
-    out.resize(26, z);
-    out.extend(za);
-    let upto = if bind { values } else { done };
-    let (p1, p2) = links(za, &v.creations[..upto]);
-    out.extend([p1, p2]);
-    if let Some(cr) = pending {
-        let (_, y) = cr.cells();
+        out.resize(30, z);
         out.extend_from_slice(&y[2..6]);
     }
-    // Dc, the computed leg's F_terms digest: a statement node's at 32-33, a values or binding node's at 36-37 (a
-    // values node's the legs' before it, a binding's its own leg's).
-    let dc = dc_upto(v, if bind || pending.is_none() { upto.max(done) } else { done });
-    if pending.is_none() {
-        out.resize(30, z);
-    } else {
-        out.resize(34, z);
-    }
-    out.extend(cells(&dc));
     out.resize(36, z);
     out
 }
 
-/// Dc over the first `upto` legs: the F_terms digest of the computed leg among them whose consumer is held, zeros
-/// when there is none.
-pub fn dc_upto(v: &Vaults, upto: usize) -> D32 {
-    v.creations[..upto.min(v.creations.len())]
-        .iter()
-        .find_map(|cr| if cr.computed() { cr.consumer.as_ref().map(|c| c.terms.fact()) } else { None })
-        .unwrap_or([0; 32])
-}
-
 /// What leg `j`'s values node (mark 32, `ca_xnode`) states: the chain with legs before `j` done and leg `j`'s values
 /// pending.
-pub fn values_cells(fact: &D32, za: [F128; 2], v: &Vaults, j: usize) -> Vec<F128> {
-    chain_cells(fact, za, v, j, j + 1, Some(&v.creations[j]), false)
-}
-
-/// What a computed leg `j`'s binding node (mark 34, `ca_bind`) states: its values node's cells, the consumer no longer
-/// owed and the leg's links multiplied in.
-pub fn bind_cells(fact: &D32, za: [F128; 2], v: &Vaults, j: usize) -> Vec<F128> {
-    chain_cells(fact, za, v, j, j + 1, Some(&v.creations[j]), true)
+pub fn values_cells(fact: &D32, v: &Vaults, j: usize) -> Vec<F128> {
+    chain_cells(fact, v, j, j + 1, Some(&v.creations[j]))
 }
 
 /// What leg `j`'s statement node (mark 33, `ca_tnode`) states: the chain with legs `0 ..= j` done.
-pub fn statement_cells(fact: &D32, za: [F128; 2], v: &Vaults, j: usize) -> Vec<F128> {
-    chain_cells(fact, za, v, j + 1, j + 1, None, false)
+pub fn statement_cells(fact: &D32, v: &Vaults, j: usize) -> Vec<F128> {
+    chain_cells(fact, v, j + 1, j + 1, None)
 }
 
 /// Leg `j`'s values node's hints (`ca_xnode`), its child's index given (the setups' whole run for the first leg,
-/// leg `j - 1`'s statement node after); the first leg's names z and al.
-pub fn values_hints(v: &Vaults, za: [F128; 2], j: usize, child: F128) -> Vec<(String, Vec<F128>)> {
+/// leg `j - 1`'s statement node after).
+pub fn values_hints(v: &Vaults, j: usize, child: F128) -> Vec<(String, Vec<F128>)> {
     let cr = &v.creations[j];
     let (x, y) = cr.cells();
     let mut out = vec![
@@ -446,209 +397,16 @@ pub fn values_hints(v: &Vaults, za: [F128; 2], j: usize, child: F128) -> Vec<(St
         ("ca_vk".to_string(), vec![F128::new(u64::from(cr.market), 0)]),
         ("ca_vx".to_string(), x),
         ("ca_vy".to_string(), y),
-        ("ca_vcomp".to_string(), vec![F128::new(u64::from(cr.computed()), 0)]),
     ];
     if j == 0 {
         out.push(("ca_pin".to_string(), cells(&v.pinned).to_vec()));
-        out.push(("ca_zal".to_string(), za.to_vec()));
     }
     out
 }
 
-/// Leg `j`'s statement node's hints (`ca_tnode`), its child's index (leg `j`'s values node, or its binding node for a
-/// computed leg) given.
+/// Leg `j`'s statement node's hints (`ca_tnode`), its child's index (leg `j`'s values node) given.
 pub fn statement_hints(v: &Vaults, j: usize, child: F128) -> Vec<(String, Vec<F128>)> {
     vec![("ca_tprev".to_string(), vec![child]), ("ca_vt".to_string(), v.creations[j].rest.iter().flat_map(cells).collect())]
-}
-
-// ── S1c: a computed escrow leg's consumer ───────────────────────────────────────────────────────────────────────
-
-/// wildstate-duel's labels (no draw), as Core's `standing_for` compares them with a release's outcome.
-pub const LABEL_A: &[u8] = b"a-wins";
-pub const LABEL_B: &[u8] = b"b-wins";
-pub const LABEL_VOID: &[u8] = b"void";
-
-/// The outcome element's tag (S1c), outside piece 4's tags 1-21.
-pub const TAG_OUTCOME_ELEMENT: u64 = 64;
-
-/// A computed escrow leg's consumer: the facts its three nodes open (F_duel at the start cell, at the match cell after
-/// a Start, F_terms of the vault's terms queried at the label they decide).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Consumer {
-    pub start: dp::Resolved,
-    pub matched: Option<dp::Resolved>,
-    pub terms: tp::Resolved,
-}
-
-/// The label a release against the vault is released along, from the duel facts as Core's
-/// `ComputedCellRead::standing_for` decides it: a Withdraw at the start cell is `void`; a Start lets the match cell's
-/// occupant decide (`a-wins` or `b-wins`), both naming one K_match; a match-cell fact counts for nothing without a
-/// Start (`MatchReadBeforeStart`). Whether each is final at its cell is not here (the cells' readings).
-pub fn pair_label(start: &dp::Resolved, matched: Option<&dp::Resolved>) -> Result<&'static [u8], Refused> {
-    match (start.kind, matched) {
-        (dp::Kind::Withdraw, None) => Ok(LABEL_VOID),
-        (dp::Kind::Withdraw, Some(_)) => Err("a Withdraw settles the vault: no match fact beside it"),
-        (dp::Kind::Start, None) => Err("a Start settles nothing by itself: the match cell decides"),
-        (dp::Kind::Start, Some(m)) => {
-            if !matches!(m.kind, dp::Kind::Transcript | dp::Kind::Equivocation) {
-                return Err("the match cell's fact is not a match result");
-            }
-            if m.match_cell != start.match_cell {
-                return Err("the match cell's fact names another match than the Start (Core: NotThisMatch)");
-            }
-            Ok(if m.winner == 0 { LABEL_A } else { LABEL_B })
-        }
-        (dp::Kind::Transcript | dp::Kind::Equivocation, _) => {
-            Err("no match fact counts without a Start (Core: MatchReadBeforeStart)")
-        }
-    }
-}
-
-fn label_cells(l: &[u8]) -> Vec<F128> {
-    let mut b = [0u8; 64];
-    b[..l.len()].copy_from_slice(l);
-    let mut out: Vec<F128> = b.chunks(16).map(byte_cell).collect();
-    out.push(crate::program::gp(l.len() as u64));
-    out
-}
-
-/// The duel pair's cells (mark 35) after its mark and cell 1: K_match, K_start, the start's and the match's cell-entry
-/// ids (zeros after a Withdraw), the label (four cells, g^len); zeros after.
-pub fn duel_pair_cells(start: &dp::Resolved, matched: Option<&dp::Resolved>, label: &[u8]) -> Vec<F128> {
-    let mut out = cells(&start.match_cell).to_vec();
-    out.extend(cells(&dp::start_cell(&start.match_cell)));
-    out.extend(cells(&start.entry_id));
-    out.extend(cells(&matched.map_or([0; 32], |m| m.entry_id)));
-    out.extend(label_cells(label));
-    out.resize(36, F128::new(0, 0));
-    out
-}
-
-/// Every comparison the consumer's two nodes make (the duel pair, then the consumer over F_terms), and the label.
-pub fn check_consumer(c: &Consumer) -> Result<&'static [u8], Refused> {
-    let label = pair_label(&c.start, c.matched.as_ref())?;
-    let t = &c.terms;
-    if !t.decodes || !t.computed {
-        return Err("the vault's terms are not computed escrow terms that decode");
-    }
-    if t.k_verdict != c.start.match_cell {
-        return Err("the duel facts name another match than the vault's terms (Core: NotThisCell)");
-    }
-    if t.query != label {
-        return Err("the terms are not queried at the label the duel facts decide");
-    }
-    if t.recipient.is_none() {
-        return Err("the label has no branch in the terms (Core: OutcomeHasNoBranch)");
-    }
-    Ok(label)
-}
-
-/// The consumer's cells (mark 36) after its mark and cell 1: the terms' address, the token, the duel pair's K_match,
-/// K_start and entry ids, its label, the branch's recipient G and DevID; zeros after.
-pub fn consumer_cells(c: &Consumer, label: &[u8]) -> Vec<F128> {
-    let pair = duel_pair_cells(&c.start, c.matched.as_ref(), label);
-    let mut out = cells(&c.terms.address).to_vec();
-    out.extend(cells(&c.terms.token));
-    out.extend_from_slice(&pair[..8]);
-    out.extend_from_slice(&pair[8..13]);
-    let (g, d) = c.terms.recipient.unwrap_or(([0; 32], [0; 32]));
-    out.extend(cells(&g));
-    out.extend(cells(&d));
-    out.extend(cells(&c.terms.fact()));
-    out.resize(36, F128::new(0, 0));
-    out
-}
-
-/// The binding's comparisons (mark 34): the leg's vault a computed escrow vault, the terms' address its genesis
-/// state's three slots, and its consumer's.
-pub fn check_bind(cr: &Creation) -> Result<&'static [u8], Refused> {
-    if !cr.computed() {
-        return Err("a consumer bound to a leg that is no computed escrow vault");
-    }
-    let c = cr.consumer.as_ref().ok_or("a computed escrow leg without its consumer")?;
-    let label = check_consumer(c)?;
-    let (_, y) = cr.cells();
-    for k in 0..3 {
-        if d32_of(y[2 * k], y[2 * k + 1]) != c.terms.address {
-            return Err("the terms read are not the ones the vault's slots name (Core: NonVerifyingObject)");
-        }
-    }
-    Ok(label)
-}
-
-fn horner(al: F128, c: &[F128]) -> F128 {
-    c.iter().rev().fold(F128::new(0, 0), |acc, &x| acc * al + x)
-}
-
-/// Piece 4's terms element of a computed leg's vault (`sofi_val_program::Ev::elements`, tag 17): the vault, g^1, the
-/// token, the cell (K_match), 0, found, the recipient's G and DevID.
-pub fn terms_element(al: F128, vault: &D32, c: &Consumer) -> F128 {
-    let mut e = vec![F128::new(17, 0)];
-    e.extend(cells(vault));
-    e.push(crate::program::gp(1));
-    e.extend(cells(&c.terms.token));
-    e.extend(cells(&c.terms.k_verdict));
-    e.push(F128::new(0, 0));
-    e.push(F128::new(u64::from(c.terms.recipient.is_some()), 0));
-    let (g, d) = c.terms.recipient.unwrap_or(([0; 32], [0; 32]));
-    e.extend(cells(&g));
-    e.extend(cells(&d));
-    horner(al, &e)
-}
-
-/// The outcome element (tag 64): the vault, the label (four cells, g^len), K_start, the start's and the match's
-/// cell-entry ids: what the ladder holds to the release's vault and outcome and to the cells' readings.
-pub fn outcome_element(al: F128, vault: &D32, c: &Consumer, label: &[u8]) -> F128 {
-    let mut e = vec![F128::new(TAG_OUTCOME_ELEMENT, 0)];
-    e.extend(cells(vault));
-    let pair = duel_pair_cells(&c.start, c.matched.as_ref(), label);
-    e.extend_from_slice(&pair[8..13]);
-    e.extend_from_slice(&pair[2..8]);
-    horner(al, &e)
-}
-
-/// The chain's link products over `za` = (z, al): the product of (z + terms element) and of (z + outcome element) over
-/// the computed legs among `done` whose consumer checks (1, 1 when there is none).
-pub fn links(za: [F128; 2], done: &[Creation]) -> (F128, F128) {
-    let [z, al] = za;
-    let (mut p1, mut p2) = (F128::new(1, 0), F128::new(1, 0));
-    for cr in done {
-        if let (true, Some(c)) = (cr.computed(), &cr.consumer) {
-            let label = pair_label(&c.start, c.matched.as_ref()).unwrap_or(LABEL_VOID);
-            p1 = p1 * (z + terms_element(al, &cr.vault_id(), c));
-            p2 = p2 * (z + outcome_element(al, &cr.vault_id(), c, label));
-        }
-    }
-    (p1, p2)
-}
-
-/// The duel pair's hints (`ca_dpair`): the start's run's index and, after a Start, the match's.
-pub fn duel_pair_hints(c: &Consumer, children: (F128, Option<F128>)) -> Vec<(String, Vec<F128>)> {
-    let wd = c.start.kind == dp::Kind::Withdraw;
-    let mut out = vec![
-        ("ca_dwd".to_string(), vec![F128::new(u64::from(wd), 0)]),
-        ("ca_dstart".to_string(), vec![children.0]),
-        ("ca_fds".to_string(), c.start.fact_cells()),
-    ];
-    if let (Some(m), Some(ix)) = (&c.matched, children.1) {
-        out.push(("ca_dmatch".to_string(), vec![ix]));
-        out.push(("ca_fdm".to_string(), m.fact_cells()));
-    }
-    out
-}
-
-/// The consumer's hints (`ca_cons`): the duel pair's index and the terms' run's.
-pub fn consumer_hints(c: &Consumer, children: [F128; 2]) -> Vec<(String, Vec<F128>)> {
-    vec![
-        ("ca_cpair".to_string(), vec![children[0]]),
-        ("ca_cterms".to_string(), vec![children[1]]),
-        ("ca_fterms".to_string(), c.terms.fact_cells()),
-    ]
-}
-
-/// The binding's hints (`ca_bind`): the leg's values node's index and its consumer's.
-pub fn bind_hints(children: [F128; 2]) -> Vec<(String, Vec<F128>)> {
-    vec![("ca_bvalues".to_string(), vec![children[0]]), ("ca_bcons".to_string(), vec![children[1]])]
 }
 
 /// P's legs' items as the carry opens them (`ca_legs`): each leg's vault id, parent root and setup reference, zeros for
@@ -683,12 +441,8 @@ pub struct Carry {
     pub anchors: D32,
     pub manifest: D32,
     pub authority: D32,
-    /// The chain's link products (S1c, [`links`]) as cells 26 and 27.
-    pub links: D32,
-    /// The ladder's anchor (cells 14-15, `sofi_ladder_program::anchor`) and the Dc it holds (the computed leg's
-    /// F_terms digest, zeros without one).
+    /// The ladder's anchor (cells 14-15, `sofi_ladder_program::anchor`).
     pub anchor: D32,
-    pub dc: D32,
     pub claim: D32,
     pub owed: D32,
     pub history: D32,
@@ -696,6 +450,11 @@ pub struct Carry {
     /// `sofi_ladder_program::verdict_digest`): what the chain's statement node states for a signed leg, zeros
     /// otherwise. The ladder holds it to the signed terms it takes.
     pub verdict: D32,
+}
+
+/// Cells 26 and 27 of every carry: one and one (no computed escrow leg is carried), as the statement's `parent` digest.
+pub fn ones() -> D32 {
+    d32_of(F128::new(1, 0), F128::new(1, 0))
 }
 
 fn cell_bytes(c: &F128) -> [u8; 16] {
@@ -778,6 +537,10 @@ pub fn pair_cells(c: &claim::Resolved, x: &exercise::Resolved) -> Vec<F128> {
     }
     debug_assert_eq!(v.len(), 36);
     v
+}
+
+fn horner(al: F128, c: &[F128]) -> F128 {
+    c.iter().rev().fold(F128::new(0, 0), |acc, &x| acc * al + x)
 }
 
 /// F_val's FP_op less P's legs' elements (tag 2): `(z + E1) FP_op(exercise) (z + 11 + al b)`, with E1 piece 4's tag 1
@@ -882,12 +645,7 @@ pub fn statement(
         anchors: parent.history,
         manifest: c.fulfillment_id,
         authority: parent.authority.fact(),
-        links: {
-            let (p1, p2) = links(cells(&c.fulfillment_id), &vaults.creations);
-            d32_of(p1, p2)
-        },
-        anchor: crate::sofi_ladder_program::anchor(c, x, &dc_upto(vaults, vaults.creations.len())),
-        dc: dc_upto(vaults, vaults.creations.len()),
+        anchor: crate::sofi_ladder_program::anchor(c, x),
         claim: c.claim_id,
         owed: owed(realized, c, x),
         history,

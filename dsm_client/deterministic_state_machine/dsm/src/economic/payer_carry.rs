@@ -67,11 +67,15 @@ pub const ECON_ENGINE_TAG: &[u8] = b"leanvm-e1";
 pub const ECON_PROGRAM_IV: &str = "e2991da8a2b620f20de3ec323c0fd5651f3295f9795c94fa3c80b70c4eedfddf";
 /// The third program (SoFi conditional positions: the conditional carry,
 /// mark 18, and the ladder that discharges it) under the economic engine:
-/// the Fiat-Shamir digest of its bytecode, as vendored from feat/sofi-proofs
-/// 53ace6dc6 (the trader's parent mandatory). The second program verifies a
-/// proof of this one as a step's conditional parent and recomputes its
-/// bytecode claim against this program, so the two pins move together.
-pub const SOFI_PROGRAM_IV: &str = "4f2304848c3f25d5c0c5f7fa1110306f9cbcf5e99932768a51c0f8ab1b1358d7";
+/// the Fiat-Shamir digest of its bytecode. Re-pinned from 4f230484... to the
+/// program stripped to what DSM needs (feat/sofi-proofs 8d106f546, vendored
+/// at 7dff6ad47): no cell reader, refusals or duel; the ladder's branch is
+/// Core's rule over the kept facts, a signed leg's verdict on the release's
+/// outcome Realized and on another Void; a computed escrow leg has no carry.
+/// The second program verifies a proof of this one as a step's conditional
+/// parent and recomputes its bytecode claim against this program, so the two
+/// pins move together.
+pub const SOFI_PROGRAM_IV: &str = "ca4b912961f29b070bba9e2bcce3761d2eacc3b4bf76f4d46d7d4cbda9c7e09c";
 
 /// Why a payer's carry is refused. Each is a refusal: the step is not
 /// accepted through that carry, and nothing accepts it without one.

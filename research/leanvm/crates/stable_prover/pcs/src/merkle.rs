@@ -8,11 +8,6 @@ use primitives::hash::{OUT_LEN, RATE, STATE_LANES, hash_many, hash_many_from_sta
 /// Nodes a task hashes at a time.
 const CHUNK: usize = 1 << 10;
 
-/// The levels a tree does not keep once built: the leaf digests and the three levels above them, 15/16 of its
-/// memory. An opening hashes them again from the committer's rows of the groups its paths start in: the 16 leaves of
-/// each such group and the 15 pairs over them, the groups across the pool.
-const DROPPED: usize = 4;
-
 /// Hashes rows into leaf digests, a leaf being `zeros(leaf_words - row_words) ‖ row`.
 ///
 /// The leaves' whole blocks of leading zeros are one sponge state, absorbed once for every leaf.
@@ -48,12 +43,9 @@ impl LeafHasher {
     }
 }
 
-/// A Merkle tree: its levels from level `dropped` up, the root last. The levels below (the leaf digests first) are
-/// hashed again where a path needs them ([`DROPPED`]): a path's siblings there lie in its own group of
-/// `2^dropped` leaves.
+/// A Merkle tree with every level kept, the leaf digests first and the root last.
 pub(crate) struct MerkleTree {
     levels: Vec<Vec<Hash>>,
-    dropped: usize,
 }
 
 impl MerkleTree {
@@ -69,83 +61,23 @@ impl MerkleTree {
             });
             levels.push(parents);
         }
-        let dropped = DROPPED.min(levels.len() - 1);
-        levels.drain(..dropped);
-        Self { levels, dropped }
+        Self { levels }
     }
 
     pub(crate) fn root(&self) -> Hash {
         self.levels[self.levels.len() - 1][0]
     }
 
-    /// The leaves the tree is over.
-    pub(crate) fn num_leaves(&self) -> usize {
-        self.levels[0].len() << self.dropped
-    }
-
-    /// The leaves of a group, the unit an opening reads rows in: `2^dropped`.
-    pub(crate) fn group_len(&self) -> usize {
-        1 << self.dropped
-    }
-
-    /// The levels below the kept ones over a group: the digests of its `rows` (`row_words` words each, as `hasher`
-    /// digested them), then each level of pairs, `dropped` levels in all.
-    fn group(&self, rows: &[F64], row_words: usize, hasher: &LeafHasher) -> Vec<Vec<Hash>> {
-        let n = self.group_len();
-        let mut leaves = vec![[0u8; OUT_LEN]; n];
-        hasher.hash(&rows[..n * row_words], &mut leaves);
-        let mut levels = vec![leaves];
-        while levels.len() < self.dropped {
-            let children = &levels[levels.len() - 1];
-            let mut parents = vec![[0u8; OUT_LEN]; children.len() / 2];
-            hash_many(children.as_flattened(), 2 * OUT_LEN, parents.as_flattened_mut());
-            levels.push(parents);
-        }
-        levels
-    }
-
-    /// The paths of `positions` over `rows` (`row_words` words each, the rows `hasher` digested into the leaves),
-    /// each row padded to `leaf_words`.
-    #[cfg(test)]
-    pub(crate) fn open(
+    /// The paths of `positions`, with `row(q)` the row at `q`, padded to `leaf_words`.
+    pub(crate) fn open<'a>(
         &self,
         positions: &[usize],
-        rows: &[F64],
-        row_words: usize,
         leaf_words: usize,
-        hasher: &LeafHasher,
+        row: impl Fn(usize) -> &'a [F64],
     ) -> Vec<MerklePath> {
-        assert_eq!(rows.len(), self.num_leaves() * row_words, "a row a leaf");
-        let n = self.group_len() * row_words;
-        self.open_groups(positions, |g| &rows[g * n..][..n], row_words, leaf_words, hasher)
-    }
-
-    /// [`Self::open`] with only the rows of the groups the paths start in: `group_rows(g)` is group `g`'s
-    /// [`Self::group_len`] rows, the leaves `g 2^dropped..(g + 1) 2^dropped`.
-    pub(crate) fn open_groups<'a>(
-        &self,
-        positions: &[usize],
-        group_rows: impl Fn(usize) -> &'a [F64] + Sync,
-        row_words: usize,
-        leaf_words: usize,
-        hasher: &LeafHasher,
-    ) -> Vec<MerklePath> {
-        let d = self.dropped;
-        // The groups the paths start in, each hashed once.
-        let mut groups: Vec<usize> = if d == 0 { Vec::new() } else { positions.iter().map(|&q| q >> d).collect() };
-        groups.sort_unstable();
-        groups.dedup();
-        let below = parallel::map_collect(groups.len(), |g| self.group(group_rows(groups[g]), row_words, hasher));
-        let node = |level: usize, i: usize| {
-            if level >= d {
-                return self.levels[level - d][i];
-            }
-            // A sibling below the kept levels is in the group of the path it is on.
-            let g = groups.binary_search(&(i >> (d - level))).expect("a path's group was hashed");
-            below[g][level][i & ((1 << (d - level)) - 1)]
-        };
-        let row = |q: usize| group_rows(q >> d)[(q & ((1 << d) - 1)) * row_words..][..row_words].iter().map(|word| word.0);
-        fiat_shamir::merkle::open(self.num_leaves(), positions, leaf_words, node, row)
+        let node = |level: usize, i: usize| self.levels[level][i];
+        let row = |q| row(q).iter().map(|word| word.0);
+        fiat_shamir::merkle::open(self.levels[0].len(), positions, leaf_words, node, row)
     }
 }
 
@@ -180,31 +112,16 @@ mod tests {
                 })
                 .collect();
             let mut leaves = vec![[0u8; OUT_LEN]; num_leaves];
-            let hasher = LeafHasher::new(row_words, leaf_words);
-            hasher.hash(&rows, &mut leaves);
+            LeafHasher::new(row_words, leaf_words).hash(&rows, &mut leaves);
             let tree = MerkleTree::from_leaves(leaves);
             let context = format!("num_leaves={num_leaves} row_words={row_words} leaf_words={leaf_words}");
-            let height = num_leaves.ilog2() as usize;
-            assert_eq!(tree.dropped, DROPPED.min(height), "{context}");
-            assert_eq!(tree.levels.len() + tree.dropped, height + 1, "{context}");
-            assert_eq!(tree.num_leaves(), num_leaves, "{context}");
-            // The kept levels are the reference's from `dropped` up; every group's dropped levels hash again to its
-            // nodes there.
-            let n = tree.group_len() * row_words;
-            let groups: Vec<_> = (0..num_leaves >> tree.dropped).map(|g| tree.group(&rows[g * n..][..n], row_words, &hasher)).collect();
-            for l in 0..=height {
-                if l < tree.dropped {
-                    let width = 1 << (tree.dropped - l);
-                    for (g, group) in groups.iter().enumerate() {
-                        assert_eq!(group[l], level[g * width..][..width], "level {l} group {g}, {context}");
-                    }
-                } else {
-                    assert_eq!(tree.levels[l - tree.dropped], level, "{context}");
-                }
+            assert_eq!(tree.levels.len(), num_leaves.ilog2() as usize + 1, "{context}");
+            for got in &tree.levels {
+                assert_eq!(*got, level, "{context}");
                 level = level.as_chunks::<2>().0.iter().map(|[a, b]| hash_pair(a, b)).collect();
             }
             let positions = [0, num_leaves / 3, num_leaves - 1, 0];
-            for path in tree.open(&positions, &rows, row_words, leaf_words, &hasher) {
+            for path in tree.open(&positions, leaf_words, row) {
                 let image: Vec<u8> = path.leaf.iter().flat_map(|w| w.0.to_le_bytes()).collect();
                 let mut node = hash(&image);
                 for (level, sibling) in path.siblings.iter().enumerate() {

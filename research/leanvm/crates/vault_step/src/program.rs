@@ -17,11 +17,11 @@ pub fn cells(v: &D32) -> [F128; 2] {
     [cell(&v[..16]), cell(&v[16..])]
 }
 
-pub(crate) fn literal(c: F128) -> String {
+fn literal(c: F128) -> String {
     (u128::from(c.c0) | u128::from(c.c1) << 64).to_string()
 }
 
-pub(crate) fn byte_list(b: &[u8]) -> String {
+fn byte_list(b: &[u8]) -> String {
     format!("[{}]", b.iter().map(u8::to_string).collect::<Vec<_>>().join(", "))
 }
 
@@ -78,12 +78,12 @@ pub fn program() -> Program {
     Program::from(zkdsl_compiler::compile(&ast))
 }
 
-pub fn gp(e: u64) -> F128 {
+fn gp(e: u64) -> F128 {
     F128::from(g_pow(e as usize))
 }
 
 /// The `n` base-16 digits of `v`, least significant first, as g-powers.
-pub(crate) fn digits_u128(v: u128, n: usize) -> Vec<F128> {
+fn digits_u128(v: u128, n: usize) -> Vec<F128> {
     (0..n).map(|k| gp(((v >> (4 * k)) & 15) as u64)).collect()
 }
 

@@ -77,7 +77,7 @@ pub use claims::{
     VAULT_SLOTS, VaultChain,
 };
 pub use error::AggregateError;
-pub use guest::{guest_of, unified_guest};
+pub use guest::{guest_of, unified_guest, unified_guest_iv};
 pub use node::{EconomicAuthoritySegment, EconomicDischarge, EconomicFacts, EconomicMerge, EconomicReleaseSegment, EconomicReserveStep, EconomicStep, EconomicStepKind, EconomicSuccessorSegment, EconomicWork, SuccessorRun, aggregate_economic_work, VaultStep, aggregate, aggregate_economic, aggregate_economic_merge, aggregate_with_vault};
 pub use proof::AggregateProof;
 

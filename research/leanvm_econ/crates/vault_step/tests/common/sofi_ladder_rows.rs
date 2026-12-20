@@ -4,7 +4,6 @@
 #[allow(unused_imports)]
 use primitives::field::F128;
 use vault_step::econ::vector_fields;
-use vault_step::program::cells;
 use vault_step::reference::D32;
 use vault_step::sofi_bal_program as bl;
 use vault_step::sofi_carry_program as ca;
@@ -15,13 +14,12 @@ use vault_step::sofi_object_program as obj;
 use vault_step::sofi_rv_program as rv;
 use vault_step::sofi_terms_program as tp;
 use vault_step::sofi_tpol_program as tq;
+use vault_step::sofi_verdict_program as vd;
 use vault_step::sofi_val_program::{self as vp, Terms};
 use vault_step::sofi_ws_program as ws;
 
 const LADDER: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_ladder.bin");
 const KEYED: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_route_keyed.bin");
-const RELEASES: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_release_keyed.bin");
-const OWNER_COMPUTED: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_route_owner_computed.bin");
 const LADDER_SIGNED: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_ladder_signed.bin");
 const RELEASES_SIGNED: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_release_signed.bin");
 const OWNER_SIGNED: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_route_owner_signed.bin");
@@ -29,6 +27,15 @@ const LADDER_TRADER: &[u8] = include_bytes!("../../../../../reserve_vectors/vect
 const KEYED_TRADER: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_route_keyed_trader.bin");
 const RELEASES_TRADER: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_release_trader.bin");
 const OWNER_TRADER_ESCROW: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_route_trader_escrow.bin");
+#[allow(dead_code)]
+const LADDER_TRADER_U: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_ladder_trader_u.bin");
+#[allow(dead_code)]
+const KEYED_TRADER_U: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_route_keyed_trader_u.bin");
+/// Releases by T that Core resolves Void and the signed rows' ladder inputs (`sofi_void_trader.bin`).
+#[allow(dead_code)]
+const VOID_TRADER: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_void_trader.bin");
+#[allow(dead_code)]
+const OWNER_TRADER_U: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_route_trader_u.bin");
 
 /// Where a row's ladder inputs, its route and its escrow vault's terms are kept.
 struct Files {
@@ -50,6 +57,8 @@ pub enum Src {
     Bal(bl::Input),
     /// Signed escrow terms: the terms read's bytes (`tp::read_bytes`) and the query (the release's outcome).
     Terms(Vec<u8>, Vec<u8>),
+    /// A signed escrow leg's verdict: its bytes and its verdict cell.
+    Verdict(Vec<u8>, D32),
 }
 
 /// One row's facts as the pieces' references state them, in the order the ladder takes them, and what each is proven
@@ -61,7 +70,6 @@ pub struct Row {
     pub op: vp::Op,
     pub ev: vp::Ev,
     pub val: vp::Resolved,
-    pub dc_terms: Option<tp::Resolved>,
     pub ingests: Vec<(Ingest, Src)>,
 }
 
@@ -79,29 +87,28 @@ impl Row {
 }
 
 pub fn carry_of(r: &Row) -> ca::Carry {
+    carry_branch(r, true)
+}
+
+/// The row's carry stating `realized` (C_q's realize root) or Void (its void root), its owed digest naming the branch.
+pub fn carry_branch(r: &Row, realized: bool) -> ca::Carry {
     let (c, x) = (&r.claim, &r.exercise);
-    let [z, al] = cells(&c.fulfillment_id);
-    let one = F128::new(1, 0);
-    let dc = r.dc_terms.as_ref().map_or([0; 32], tp::Resolved::fact);
-    let p1 = r.dc_terms.as_ref().map_or(one, |t| z + ld::escrow_element(al, &c.legs[0].vault_id, t));
     ca::Carry {
         position: c.position,
         network: [0; 32],
         genesis: c.genesis,
         device: c.device,
         root_prev: c.void_root,
-        root: c.realize_root,
+        root: if realized { c.realize_root } else { c.void_root },
         claim_prev: c.parent_digest,
         operation: x.exercise_id,
         witness: [0; 32],
         anchors: [0; 32],
         manifest: c.fulfillment_id,
         authority: [0; 32],
-        links: ca::d32_of(p1, one),
-        anchor: ld::anchor(c, x, &dc),
-        dc,
+        anchor: ld::anchor(c, x),
         claim: c.claim_id,
-        owed: ca::owed(true, c, x),
+        owed: ca::owed(realized, c, x),
         verdict: r.terms_verdict(),
         history: [0; 32],
     }
@@ -110,33 +117,39 @@ pub fn carry_of(r: &Row) -> ca::Carry {
 pub fn row(name: &str) -> Row {
     // `s_…`: the releases over O's signed escrow vault o6 (`sofi_release_signed.bin`, `sofi_ladder_signed.bin`).
     let signed = name.starts_with("s_");
-    let release = name.starts_with("r_");
     let files = Files {
         ladder: if signed { LADDER_SIGNED } else { LADDER },
-        routes: if signed {
-            RELEASES_SIGNED
-        } else if release {
-            RELEASES
-        } else {
-            KEYED
-        },
-        owner: if signed { OWNER_SIGNED } else { OWNER_COMPUTED },
+        routes: if signed { RELEASES_SIGNED } else { KEYED },
+        owner: OWNER_SIGNED,
     };
     row_in(name, &files)
 }
 
 /// The row `name` by the routes' trader T over its real register (`sofi_ladder_trader.bin`): `k_route` and
-/// `k_route_closure` of `sofi_route_keyed_trader.bin`, the releases (`r_…`, `s_…`) of `sofi_release_trader.bin` over
+/// `k_route_closure` of `sofi_route_keyed_trader.bin`, the signed releases (`s_…`) of `sofi_release_trader.bin` over
 /// O's escrow vaults of `sofi_route_trader_escrow.bin`.
 #[allow(dead_code)]
 pub fn row_trader(name: &str) -> Row {
-    let release = name.starts_with("r_") || name.starts_with("s_");
+    let release = name.starts_with("s_");
     row_in(name, &Files { ladder: LADDER_TRADER, routes: if release { RELEASES_TRADER } else { KEYED_TRADER }, owner: OWNER_TRADER_ESCROW })
+}
+
+/// The row `name` by T that Core resolves Void (`sofi_void_trader.bin`): `s_a_win_void` (o8's verdict cell holding
+/// the verdict on another outcome).
+#[allow(dead_code)]
+pub fn row_void(name: &str) -> Row {
+    row_in(name, &Files { ladder: VOID_TRADER, routes: VOID_TRADER, owner: OWNER_TRADER_ESCROW })
+}
+
+/// The row `name` by the second trader U over its real register (`sofi_ladder_trader_u.bin`): `k_route` of
+/// `sofi_route_keyed_trader_u.bin`, over O's market vaults of `sofi_route_trader_u.bin`.
+#[allow(dead_code)]
+pub fn row_trader_u(name: &str) -> Row {
+    row_in(name, &Files { ladder: LADDER_TRADER_U, routes: KEYED_TRADER_U, owner: OWNER_TRADER_U })
 }
 
 fn row_in(name: &str, files: &Files) -> Row {
     let signed = name.starts_with("s_");
-    let release = name.starts_with("r_");
     let l = vector_fields(files.ladder).expect("the ladder vector");
     let routes = vector_fields(files.routes).expect("the route vector");
     let g = |k: &str| l[format!("{name}_{k}").as_str()];
@@ -209,16 +222,6 @@ fn row_in(name: &str, files: &Files) -> Row {
             }
         }
     }
-    // The computed leg's terms (Dc).
-    let dc_terms = release.then(|| {
-        let o = vector_fields(files.owner).expect("the owner's vector");
-        let label = match &op.body {
-            vp::Body::Release { outcome, .. } => outcome.clone(),
-            _ => unreachable!(),
-        };
-        let vault_row = std::str::from_utf8(routes[format!("{name}_creation_row0").as_str()]).expect("the vault's row");
-        tp::resolve(&tp::read_bytes(o[format!("{vault_row}_terms").as_str()]), &label).expect("the terms read")
-    });
     // The signed leg's terms (F_terms, taken by an ingest node and by F_bal).
     let signed_terms = signed.then(|| {
         let o = vector_fields(files.owner).expect("the owner's vector");
@@ -229,30 +232,37 @@ fn row_in(name: &str, files: &Files) -> Row {
         let vault_row = std::str::from_utf8(routes[format!("{name}_creation_row0").as_str()]).expect("the vault's row");
         let m = tp::read_bytes(o[format!("{vault_row}_terms").as_str()]);
         let f = tp::resolve(&m, &label).expect("the terms read");
-        ingests.push((Ingest::Terms { f: f.clone(), vault, bal: true }, Src::Terms(m, label)));
+        ingests.push((Ingest::Terms { f: f.clone(), vault, bal: true }, Src::Terms(m, label.clone())));
+        // The release's verdict at the vault's verdict cell (Core's verdict_occupying), its signatures verified.
+        let bytes = routes[format!("{name}_verdict_bytes").as_str()].to_vec();
+        let cell: D32 = routes[format!("{vault_row}_verdict_cell").as_str()].try_into().expect("32");
+        let v = vd::resolve(&bytes, &cell).expect("Core's verdict authorizes the release");
+        // On the release's outcome (`VerdictStanding::Final`), or on another (`Lost`): then held to Dv through the
+        // release's outcome as F_terms holds it (its cells 10-14).
+        let i = if v.outcome == label { Ingest::Verdict(v) } else { Ingest::VerdictLost { f: v, release: f.fact_cells()[10..15].to_vec() } };
+        ingests.push((i, Src::Verdict(bytes, cell)));
         f
     });
     // F_bal.
     let pe = xp::preimage_bytes(e).expect("P(E)");
     let items = xp::balance_items_of(pe).expect("the items");
-    let escrow = dc_terms.clone().or(signed_terms);
-    let input = bl::Input::from_items(claim.genesis, claim.device, &items, market_fact, escrow, pres).expect("the items");
+    let input = bl::Input::from_items(claim.genesis, claim.device, &items, market_fact, signed_terms, pres).expect("the items");
     let (_, list) = bl::rule(&input).expect("F_bal");
     let f = bl::Resolved::new(&input).expect("F_bal");
     ingests.push((Ingest::Bal { f, list }, Src::Bal(input)));
-    Row { claim, exercise, op, ev, val, dc_terms, ingests }
+    Row { claim, exercise, op, ev, val, ingests }
 }
 
 pub fn run(r: &Row, carry: &ca::Carry) -> Result<ca::Carry, &'static str> {
-    let mut s = ld::head(&ld::Head { carry, claim: &r.claim, exercise: &r.exercise, val: &r.val, dc_terms: r.dc_terms.as_ref() })?;
+    let mut s = ld::head(&ld::Head { carry, claim: &r.claim, exercise: &r.exercise, val: &r.val })?;
     for (i, _) in &r.ingests {
         s = ld::apply(&s, i)?;
     }
     ld::discharge(carry, &s)
 }
 
-/// The six rows Core realizes whose ladders discharge their carries.
-pub const LADDER_ROWS: [&str; 6] = ["k_route", "k_route_closure", "r_a_wins", "r_b_wins", "r_void", "r_b_wins_x"];
+/// The market rows Core realizes whose ladders discharge their carries.
+pub const LADDER_ROWS: [&str; 2] = ["k_route", "k_route_closure"];
 
 /// The two rows Core realizes over O's signed escrow vault o6 (`sofi_release_signed.bin`), each discharged through the
 /// ladder's signed terms arm.
@@ -261,4 +271,9 @@ pub const SIGNED_ROWS: [&str; 2] = ["s_a_win", "s_b_win"];
 /// The rows Core realizes by the routes' trader T over its real register (`sofi_ladder_trader.bin`), each discharged
 /// through the ladder.
 #[allow(dead_code)]
-pub const TRADER_ROWS: [&str; 8] = ["k_route", "k_route_closure", "r_a_wins", "r_b_wins", "r_void", "r_b_wins_x", "s_a_win", "s_b_win"];
+pub const TRADER_ROWS: [&str; 4] = ["k_route", "k_route_closure", "s_a_win", "s_b_win"];
+
+/// The rows by T Core resolves Void whose ladders discharge their Void carries (`sofi_void_trader.bin`): a signed
+/// release's verdict lost.
+#[allow(dead_code)]
+pub const VOID_ROWS: [&str; 1] = ["s_a_win_void"];

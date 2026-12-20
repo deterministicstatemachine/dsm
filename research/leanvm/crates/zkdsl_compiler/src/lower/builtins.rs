@@ -79,10 +79,8 @@ impl FnLower<'_> {
     /// `out` and the optional `x`, `y`, `w` are two-cell `StackBuf` runs (a cell's two limbs are four little-endian
     /// 32-bit words), the message block `a ‖ b`; `md` is a cell, the chunk counter in its low limb and
     /// `block_len | flags << 32` in its high one. The block compressed is the message XOR `x` at bytes 25..57, the
-    /// first 7 bytes of `y` at 57..64 and the last 25 of `w` at 0..25 (each zero when omitted). That is shift 7 of
-    /// the general placement: the 64 bytes of `w ‖ x ‖ y` from byte `s`, `s` in `0..16`, where `md`'s block length
-    /// carries `(s XOR 7) << 8` (bits that are not part of the length hashed). A statement: it writes the new
-    /// chaining value into `out`, and a pre-written `out` asserts it (write-once).
+    /// first 7 bytes of `y` at 57..64 and the last 25 of `w` at 0..25 (each zero when omitted). A statement: it writes
+    /// the new chaining value into `out`, and a pre-written `out` asserts it (write-once).
     fn lower_blake3(&mut self, args: &[Expr]) {
         let kwargs = self.keccak_kwargs(args, "blake3", &["a", "b", "cv", "md", "out"], &["x", "y", "w"]);
         let mut run = |e: &Expr, what: &str| match self.try_cell_run(e) {

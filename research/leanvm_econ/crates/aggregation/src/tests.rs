@@ -521,12 +521,96 @@ fn the_economic_program_is_pinned() {
 /// parent the chain states to its own fields (`pc_on == 1`), so a carry without its trader's parent, or with another
 /// register's carry, is refused by constraint. 348,853 instructions (354,832 compiled for 2^19). Was
 /// fd4fc6152cbf3a0fc10d6d4207fa6576746002de3e6aa1138ebbbf6a6d36598a.
+///
+/// Re-pinned for the SoFi cell reader (mark 42, `sp_ce`, `guests/sofi_cell.py`): a cell's Final reading in segments,
+/// the route at counters M gives, the value into the entry id's and the copies' streams, the leader's link and two
+/// later links with their openings, ending with F_cell. `sp_m` adds `58 sp_ce` (42), at most one piece. 359,395
+/// instructions (365,374 compiled for 2^19). Was 4f2304848c3f25d5c0c5f7fa1110306f9cbcf5e99932768a51c0f8ab1b1358d7.
+///
+/// Re-pinned for the ladder's cells (`Ingest::Cell`, arm `ld_ice`; state cell 23 the cells owed): the head names every
+/// cell Core relies on for the position (K_ful(q), K_root(q), each leg's attempt cell, the computed leg's start and match
+/// cells through E64, the signed leg's verdict cell through Dv) as elements of the pinned set, key, seed and value id;
+/// each F_cell ingested divides its element out; the discharge requires none owed. 360,481 instructions (366,460
+/// compiled for 2^19). Was 0a508882140e00ace5fbdcabad8c45d0e1fd78f5a19099929cc94cf4f83b8b52.
+///
+/// Re-pinned for the verdict reader (mark 43, `sp_vd`, `guests/sofi_verdict.py`): an escrow verdict at its verdict
+/// cell read in segments to F_verdict (its entry id, K_verdict, the outcome), each SPX256f signature verified in the
+/// segment holding its bytes, Core's `verdict_authority` by constraint. `sp_m = ... + 56 sp_rv + 59 sp_vd`, at most one
+/// piece. 351,518 instructions (357,497 compiled for 2^19). Was
+/// 4f2304848c3f25d5c0c5f7fa1110306f9cbcf5e99932768a51c0f8ab1b1358d7.
+///
+/// Re-pinned for the ladder's verdict arm (`ld_verdict`, flag `ld_ivd`): F_verdict's K_verdict and outcome are the
+/// carry's Dv, state cell 32 the verdict taken; the discharge requires it whenever Dv is not zero. 351,638 instructions
+/// (357,617 compiled for 2^19). Was 150462d2dd418cc2d12208e3e0fbfb48de9ee11d2e260cdffbf3bbf28b58f09e.
+///
+/// Re-pinned for the SoFi cell reader's before-entry arm (mark 42, `guests/sofi_cell.py`): every entry the leader
+/// holds before its copy read in full, its entry digest in a stream of its own (segmented), the leader's running hash
+/// folded over them, each with its proof of no copy (too short, prefix, tail, field byte, no varint fits) or, for a
+/// copy, its value's id owed refused (F_cell's refusals owed). 361,476 instructions (367,455 compiled for 2^19). Was
+/// 0a508882140e00ace5fbdcabad8c45d0e1fd78f5a19099929cc94cf4f83b8b52.
+///
+/// Re-pinned once after merging the verdict reader (feat/sofi-verdict) and the before-entry arm (feat/sofi-cell-before)
+/// and closing the ladder's two value-id slots: `sp_vd` excluded with `sp_ce` (`sp_m` 42 or 43); the ladder's arms
+/// `ld_ice` (7), `ld_ivd` (8), `ld_icl` (9, F_claim, mark 16: the carry's claim, state cells 33-34); F_verdict's and
+/// F_claim's ingests multiply a tie `(z + horner(al, [54 or 55, the entry id]))` into the cells owed, the verdict or
+/// fulfillment cell's ingest divides the tie of its value id out; F_claim states F's envelope's cell-entry id (a sixth
+/// stream in `guests/sofi_claim.py`, 43 cells), the carry opening its 43 cells. 365,687 instructions (371,666 compiled
+/// for 2^19). Was 3dcb9e09b1a5f332d9ada95453672bec6b617ba709fb0782bb9a23c42c21a9c7 on feat/sofi-proofs (e704758a on
+/// feat/sofi-verdict, 435a4935 on feat/sofi-cell-before).
+///
+/// Re-pinned for the ladder's branch by Core's rule (`resolve_position`): the head opens the carry's owed digest to the
+/// branch it states (state cell 35), `ld_verdict`'s lost arm (`ld_vlost`: the verdict's K_verdict with the release's
+/// outcome is Dv, its outcome another) sets state cell 36, and the discharge holds Realized to no verdict lost and Void
+/// to one. 365,777 instructions (371,756 compiled for 2^19). Was
+/// 09d1f97acdb9227047302cb072fab24b16d9b23932615e871a8187ac878f4fc3.
+///
+/// Re-pinned for a computed leg's verdict lost (Core's `ComputedCellRead::standing_for`): the consumer (mark 36) no
+/// longer holds the terms' query to the duel's label; the ladder's head reads the label E64 holds (`ld_clab`) and sets
+/// state cell 37 when it is not Dc's query (`ld_clost`), and the discharge holds Realized to neither verdict lost and
+/// Void to one. 365,829 instructions (371,808 compiled for 2^19). Was
+/// c667a50d245c0158b0de43350dda1a584d2578d69031f3c6e7d0dbef6382f323.
+///
+/// Re-pinned for the refusal reader (mark 44, `sp_rf`, `guests/sofi_refusal.py`; `sp_m = ... + 60 sp_rf`, at most one
+/// piece): a value's refusal at a cell kind, its leading bytes no head the kind's recognizer reads on, read in segments
+/// to F_refusal (the kind's namespace, the value's entry id); and the ladder's refusal arm (`ld_refusal`, flag `ld_irf`,
+/// 10): F_refusal's id folded into state cells 35-36 as F_cell folds its refusals owed, its kind in cell 37; `ld_cell`
+/// requires F_cell's refusals owed to equal that fold, of its kind, and clears both. 366,664 instructions (372,643
+/// compiled for 2^19). Was 09d1f97acdb9227047302cb072fab24b16d9b23932615e871a8187ac878f4fc3 (on
+/// feat/sofi-refusals).
+///
+/// Re-pinned with the refusal reader taken out (no mark 44, no `sp_rf`): the cell reader folds each refused copy's
+/// value's head cell (its first bytes, at most two, and their count) beside its id into F_cell's refusals owed, the
+/// value read once; `ld_refusal` takes one owed copy with no child, its id and head cell hinted, `rf_refused`
+/// (`guests/sofi_refusal.py`) holding the head to no head of the kind's, folded as F_cell folds. 366,205 instructions
+/// (372,184 compiled for 2^19). Was 712e485cecb46896909302c6c195c7377ff54c56701ff8812ea9a71afda11429.
+///
+/// Re-pinned for the merge of feat/sofi-refusals (4b398dc20) over the branch by Core's rule: the economic statement's
+/// 38 cells are V2's too, so the ladder state gets no new cell; cell 35 packs the branch bit, g * the computed verdict
+/// lost bit, g^2 * the signed verdict lost bit and g^8 * the refusals' kind (`ld_flags`, hint `ld_flg`, held by every
+/// node reading it), and the refusals taken move to cells 36-37. 366,417 instructions (372,396 compiled for 2^19). Was
+/// 098d020fad18b2a477efe0899426dc543c262d86d97bd33036f2e80c80017a1c (76b981ed on feat/sofi-refusals).
+///
+/// Re-pinned for the cell reader's refused-copy head (mark 42, `guests/sofi_cell.py`): a copy's value's head cell is
+/// read at the entry's start, where the value begins, into a new state cell CE_HD (the state 61 cells), and the
+/// refusals owed fold that cell. Before, it was read where the value-id stream resumed, which past a segment boundary
+/// is the segment's start: a refused copy longer than a segment failed to prove (any Core verdict, about 50 KB), and a
+/// prover choosing segment ends could state a copy's head as later bytes of its value. 366,440 instructions (372,419
+/// compiled for 2^19). Was b23486c89896de845ea79f0304ef51d23ccfa43d3aea73b17b0a0b8f63a38c4d.
+///
+/// Re-pinned with the program stripped to what DSM needs (owner, 2026-12-20): the cell reader (mark 42, `Ingest::Cell`,
+/// the cells owed, the before-entry arm), the refusals and the duel (mark 24, with the consumer, marks 34-36) are taken
+/// out. Finality is Core's live read when the step is made, and later steps inherit it; unsigned storage evidence in a
+/// proof only showed prover-chosen bytes agreeing with each other. The ladder decides the branch by Core's
+/// `resolve_position` from the kept facts: a signed leg's verdict (mark 43) on the release's outcome is Realized, on
+/// another Void, taken once; a computed escrow leg has no carry (its branch is its outcome program's to decide), so the
+/// carry's cells 26-27 are one and one. F_claim is back to 41 cells, the anchor 24. 333,094 instructions (339,073
+/// compiled for 2^19). Was 05461970ef6b009a974906cd1c369d34cb033b67fd7597b4ee2b06bd9f9a0e5c.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "4f2304848c3f25d5c0c5f7fa1110306f9cbcf5e99932768a51c0f8ab1b1358d7";
+const THIRD_PROGRAM_IV: &str = "ca4b912961f29b070bba9e2bcce3761d2eacc3b4bf76f4d46d7d4cbda9c7e09c";
 
 const SECOND_PROGRAM_IV: &str = "e2991da8a2b620f20de3ec323c0fd5651f3295f9795c94fa3c80b70c4eedfddf";
 

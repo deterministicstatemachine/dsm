@@ -5,6 +5,10 @@
 #
 #   scripts/vendor_leanvm_econ.sh <source worktree> <commit>
 #
+# - <commit> holds the research tree in its research/leanvm (verifier TAG leanvm-e1). This repository's own
+#   research/leanvm is beta's vault engine (leanvm-b3) and is never the source. The research tree was last whole in
+#   research/leanvm at 7dff6ad47 on feat/mandatory-proof-acceptance (the merges of feat/sofi-proofs and the branches
+#   after it, before research/leanvm was set back to beta's vault engine); this copy was vendored from there.
 # - Takes the committed tree of <commit> (git archive: nothing uncommitted, nothing built) and copies only the crates
 #   the economic aggregation API needs (the aggregation crate's dependency closure, plus `allocator`, which two of
 #   them name as a dev-dependency), the guests the programs are compiled from, and the workspace manifest.
@@ -16,7 +20,7 @@
 #   names, semver-incompatible versions). The SDK names them under renamed keys (econ_aggregation, ...).
 # - Writes research/leanvm_econ/VENDORED_FROM with the source branch and commit.
 # - Refuses to run over uncommitted changes in research/leanvm_econ, and checks afterwards that research/leanvm is as
-#   origin/main has it and that Core names no crate of this copy but its verifier side.
+#   committed and is beta's vault engine (leanvm-b3), and that Core names no crate of this copy but its verifier side.
 # - Re-vendoring is mechanical: the program IV the copy computes is pinned in two places, Core's
 #   dsm/src/economic/payer_carry.rs and the SDK's sdk/econ_proof/engine.rs (ECON_PROGRAM_IV); a copy whose program
 #   changed fails Core's `the_economic_engine_is_pinned_apart_from_the_vault_engine` and the SDK's
@@ -28,10 +32,10 @@ VECTORS=(economic_credit_repeated.bin)
 # The faucet reserve's lineage vector, the token vector (token creations, transfers, credits and burns) and the SoFi
 # step vector (setups, market and escrow vault creations, for Core's binding of their carries), the routes' trader's
 # ladder and release vectors and its payment after a resolved position (for Core's binding of conditional carries and
-# of the payment over one), the routes' owner and trader registers, the keyed trader's routes and the computed escrow's
-# duel and start cells (for the SDK's proofs of a resolved position's conditional carry), each with Core's verdicts,
-# written outside Core by research/reserve_vectors.
-RESERVE_VECTORS=(reserve_lineage.bin token_range.bin sofi_range.bin sofi_after_resolved.bin sofi_ladder_trader.bin sofi_release_trader.bin sofi_route_trader_escrow.bin sofi_route_keyed_trader.bin sofi_duel.bin sofi_duel_start.bin)
+# of the payment over one), the routes' trader's register and the releases Core resolves Void (for the SDK's proofs of a
+# resolved position's conditional carry, Realized and Void), each with Core's verdicts, written outside Core by
+# research/reserve_vectors.
+RESERVE_VECTORS=(reserve_lineage.bin token_range.bin sofi_range.bin sofi_after_resolved.bin sofi_ladder_trader.bin sofi_release_trader.bin sofi_route_trader_escrow.bin sofi_void_trader.bin)
 CRATES=(
     aggregation
     allocator
@@ -132,8 +136,13 @@ also: guests/, the workspace manifest (members trimmed, version $ECON_VERSION), 
 script: scripts/vendor_leanvm_econ.sh
 EOF
 
-if [ -n "$(git -C "$repo" diff origin/main -- research/leanvm)" ]; then
-    echo "research/leanvm differs from origin/main" >&2
+if ! grep -q 'pub const TAG: &\[u8\] = b"leanvm-e1"' "$dst/crates/verifier/src/layout.rs"; then
+    echo "the source's research/leanvm at $full is not the economic engine (leanvm-e1)" >&2
+    exit 1
+fi
+if [ -n "$(git -C "$repo" status --porcelain -- research/leanvm)" ] \
+    || ! grep -q 'pub const TAG: &\[u8\] = b"leanvm-b3"' "$repo/research/leanvm/crates/verifier/src/layout.rs"; then
+    echo "research/leanvm is not beta's vault engine (leanvm-b3) as committed" >&2
     exit 1
 fi
 core_manifest="$repo/dsm_client/deterministic_state_machine/dsm/Cargo.toml"

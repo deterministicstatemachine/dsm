@@ -1,18 +1,16 @@
 //! The SoFi ladder (`guests/sofi_ladder.py`, mark 41, research build): what discharges a conditional carry (mark 18)
 //! to owing nothing. The carry names, in its anchor (cells 14-15), the cells the ladder needs that the carry's own
 //! statement does not hold: P* (F_val's FP_op less P's legs' elements), g^legs and P's legs' items, the exercise's DLV
-//! folds, trader balances and cores' products, the computed leg's F_terms digest Dc (zeros without one) and F's
-//! attempts' digest.
+//! folds, trader balances and cores' products, and F's attempts' digest.
 //!
 //! Three kinds of node of the third program, each verifying two children and reading no bytes of its own:
 //! - the head ([`head`]): the carry and F_val's whole run. It opens the anchor and F_val, holds F_val's identity to
 //!   F's, F_val valid, and F_val's FP_op to P* times each leg's element (tag 2); it opens the DLV folds (every core's
-//!   relationships g^0 or g^1, every core folding: piece 4's fold element (21, vault, g^0) per core), the cores'
-//!   products (P_j per core) and Dc (F_terms opened: computed terms that decode, its query the release's outcome); it
-//!   opens F's attempts over P's legs' vaults and says whether every attempt is zero.
-//! - an ingest node ([`apply`]): the ladder state and one fact's whole run (F_rv, F_ws, F_obj, F_terms, F_tp, F_bal),
-//!   or ERA's token verdict (no fact). Each multiplies piece 4's evidence elements the fact supplies into `acc`, and
-//!   the objects and fact digests it requires or supplies into four products the discharge holds equal.
+//!   relationships g^0 or g^1, every core folding: piece 4's fold element (21, vault, g^0) per core) and the cores'
+//!   products (P_j per core); it opens F's attempts over P's legs' vaults and says whether every attempt is zero.
+//! - an ingest node ([`apply`]): the ladder state and one fact's whole run (F_rv, F_ws, F_obj, F_terms, F_tp, F_bal,
+//!   F_verdict), or ERA's token verdict (no fact). Each multiplies piece 4's evidence elements the fact supplies into
+//!   `acc`, and the objects and fact digests it requires or supplies into four products the discharge holds equal.
 //! - the discharge ([`discharge`]): the carry and the ladder's last state. `acc` is F_val's FP_ev, the objects
 //!   required are the objects supplied, the facts F_bal took are facts the ladder took, F_rv and F_bal were taken.
 //!   It states the carry with owed zero when every attempt is zero, else owed `H(KAL || owed)` (AttemptLive, never
@@ -21,7 +19,18 @@
 //! The ladder state (mark 41, cells after mark and cell 1): 2 owed, 4 the anchor (the carry's, by which the
 //! discharge finds it), 6 z, 7 al, 8 acc, 9 F_val's FP_ev, 10 g^branch, 11 F_val's outcome element, 12 P_0, 13 P_1,
 //! 14 g^cores, 15 objects required, 16 supplied, 17 F_bal's facts (its list), 18 facts supplied, 19 F_rv taken, 20
-//! F_bal taken, 21 every attempt zero, 22 g^legs, 24 the balances digest, 26 G, 28 DevID; zeros at 23 and from 30.
+//! F_bal taken, 21 every attempt zero, 22 g^legs, 24 the balances digest, 26 G, 28 DevID, 30 the carry's Dv, 32 the
+//! verdict taken (once), 35 the branch the carry states (1 Realized: C_q's realize root; 0 Void: its void root), 36 the
+//! verdict taken is lost; 23, 33, 34 and 37 zero.
+//!
+//! The branch (Core's `resolve_position`, dsm/src/sofi/resolution.rs 603-637): the head opens the carry's owed digest
+//! (`sofi_carry_program::owed`) to the branch it states. Both branches need every static fact (rungs 1, 2 and 4:
+//! the parent's root, F_val Valid, F_rv Valid). A signed Release's verdict decides between them (`VerdictStanding`,
+//! escrow.rs 410-423): on the release's outcome (`Ingest::Verdict`, Dv's) it permits the consumption (rung 3,
+//! `consumed_route` 503-517: Realized); on another outcome (`Ingest::VerdictLost`) it is lost (rung 5: Void). The
+//! discharge holds the stated branch to it: Realized with no verdict lost, Void with one. The cells' finality is not
+//! read here: Core reads it live once when the step is made, and later steps inherit it. A computed escrow leg has no
+//! carry (`sofi_carry_program::check_creation`): its branch is its outcome program's to decide.
 use crate::program::{cells, gp, literal};
 use crate::reference::{D32, h};
 use crate::sofi_bal_program as bl;
@@ -32,6 +41,7 @@ use crate::sofi_object_program as obj;
 use crate::sofi_rv_program as rv;
 use crate::sofi_terms_program as tp;
 use crate::sofi_tpol_program as tq;
+use crate::sofi_verdict_program as vd;
 use crate::sofi_val_program::{self as vp, horner};
 use crate::sofi_ws_program as ws;
 use primitives::field::F128;
@@ -129,30 +139,33 @@ pub fn verdict_digest(f: &tp::Resolved) -> D32 {
     plain(&v)
 }
 
-// ── the anchor (the carry's cells 14-15) ─────────────────────────────────────────────────────────────────────────
-
-/// The computed leg's F_terms digest (Dc): the terms fact of the one computed escrow leg among `v`'s creations whose
-/// consumer is held, zeros when there is none.
-pub fn dc(v: &ca::Vaults) -> D32 {
-    ca::dc_upto(v, v.creations.len())
+/// The same digest from F_verdict's cells 4-10 (K_verdict, the outcome's four cells and g^len): what the verdict arm
+/// (`ld_verdict`) holds to the carry's Dv.
+pub fn verdict_digest_of_verdict(f: &vd::Resolved) -> D32 {
+    let fc = f.fact_cells();
+    let mut v = cells(&h(TAG_VERDICT, &[])).to_vec();
+    v.extend_from_slice(&fc[4..11]);
+    plain(&v)
 }
 
-/// The anchor's 26 cells: its key, P*, g^legs, P's legs' items (zeros for an absent second leg), the exercise's DLV
-/// folds, trader balances and cores' products, Dc, F's attempts' digest.
-pub fn anchor_cells(c: &claim::Resolved, x: &exercise::Resolved, dc: &D32) -> Vec<F128> {
+// ── the anchor (the carry's cells 14-15) ─────────────────────────────────────────────────────────────────────────
+
+/// The anchor's 24 cells: its key, P*, g^legs, P's legs' items (zeros for an absent second leg), the exercise's DLV
+/// folds, trader balances and cores' products, F's attempts' digest.
+pub fn anchor_cells(c: &claim::Resolved, x: &exercise::Resolved) -> Vec<F128> {
     let mut v = cells(&h(TAG_ANCHOR, &[])).to_vec();
     v.push(ca::partial_fp_op(c, x));
     v.push(gp(c.legs.len() as u64));
     v.extend(ca::legs_cells(c));
-    for d in [&x.dlv_folds, &x.balances, &x.core_products, dc, &c.attempts_digest] {
+    for d in [&x.dlv_folds, &x.balances, &x.core_products, &c.attempts_digest] {
         v.extend(cells(d));
     }
-    debug_assert_eq!(v.len(), 26);
+    debug_assert_eq!(v.len(), 24);
     v
 }
 
-pub fn anchor(c: &claim::Resolved, x: &exercise::Resolved, dc: &D32) -> D32 {
-    plain(&anchor_cells(c, x, dc))
+pub fn anchor(c: &claim::Resolved, x: &exercise::Resolved) -> D32 {
+    plain(&anchor_cells(c, x))
 }
 
 // ── elements ─────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -306,33 +319,40 @@ pub struct State {
     pub device: D32,
     /// The carry's Dv (cells 30-31).
     pub verdict: D32,
+    /// Whether F_verdict was taken (cell 32; once).
+    pub vtaken: bool,
+    /// The branch the carry states, opened from its owed digest (true Realized, false Void); cell 35.
+    pub realized: bool,
+    /// The verdict taken is on another outcome than the release's (`VerdictStanding::Lost`); cell 36.
+    pub lost: bool,
 }
 
 impl State {
     /// The 36 cells after the mark and cell 1.
     pub fn cells(&self) -> Vec<F128> {
+        let bit = |b: bool| int(u64::from(b));
         let mut v = cells(&self.owed).to_vec();
         v.extend(cells(&self.anchor));
         v.extend([self.z, self.al, self.acc, self.fp_ev, self.gbranch, self.outcome]);
         v.extend(self.products);
         v.extend([self.gcores, self.r_obj, self.s_obj, self.r_bal, self.s_bal]);
-        v.extend([int(u64::from(self.rv)), int(u64::from(self.bal)), int(u64::from(self.az)), self.glegs, zero()]);
+        v.extend([bit(self.rv), bit(self.bal), bit(self.az), self.glegs, zero()]);
         for d in [&self.balances, &self.genesis, &self.device, &self.verdict] {
             v.extend(cells(d));
         }
-        v.resize(36, zero());
+        v.extend([bit(self.vtaken), zero(), zero(), bit(self.realized), bit(self.lost), zero()]);
+        debug_assert_eq!(v.len(), 36);
         v
     }
 }
 
-/// What the head takes: the carry's statement, the claim and the exercise it was made of, F_val, the exercise's DLV
-/// folds, the computed leg's F_terms (with Dc), and the carry's link products (its cells 26-27).
+/// What the head takes: the carry's statement, the claim and the exercise it was made of, F_val and the exercise's
+/// DLV folds.
 pub struct Head<'a> {
     pub carry: &'a ca::Carry,
     pub claim: &'a claim::Resolved,
     pub exercise: &'a exercise::Resolved,
     pub val: &'a vp::Resolved,
-    pub dc_terms: Option<&'a tp::Resolved>,
 }
 
 /// The DLV folds' items in cells: per core the vault, pre-root, post root, relationships' cell, fold cell.
@@ -351,7 +371,7 @@ pub fn head(w: &Head<'_>) -> Result<State, Refused> {
     let (c, x, v) = (w.claim, w.exercise, w.val);
     let k = w.carry;
     let [z, al] = cells(&k.manifest);
-    if k.anchor != anchor(c, x, &k.dc) {
+    if k.anchor != anchor(c, x) {
         return Err("the anchor is not the carry's");
     }
     if v.z != z || v.al != al {
@@ -368,7 +388,7 @@ pub fn head(w: &Head<'_>) -> Result<State, Refused> {
     if n == 0 || n > 2 {
         return Err("one or two DLV cores");
     }
-    let mut acc = cells(&k.links)[0];
+    let mut acc = one();
     for f in &x.folds {
         if f.relationships > 1 {
             return Err("a core's relationship entry fails (Core: RelationshipIdentityMismatch or RelationshipBaseMismatch)");
@@ -385,18 +405,7 @@ pub fn head(w: &Head<'_>) -> Result<State, Refused> {
     if attempts_digest(c, &leg_attempts(c)?) != c.attempts_digest {
         return Err("F's attempts are not over P's legs (Core: conformance item 4)");
     }
-    let (mut s_obj, mut s_bal) = (one(), one());
-    if k.dc != [0; 32] {
-        let t = w.dc_terms.ok_or("Dc names an F_terms not held")?;
-        if t.fact() != k.dc || !t.decodes || !t.computed {
-            return Err("Dc is not computed terms that decode");
-        }
-        if v.branch != 2 || query_element(al, t) != v.outcome_element {
-            return Err("the release's outcome is not the computed terms' query");
-        }
-        s_obj = z + esc_element(al, &t.address, &c.legs[0].vault_id);
-        s_bal = z + bal_element(al, &k.dc);
-    }
+    let realized = branch_of(k, c, x)?;
     Ok(State {
         owed: k.owed,
         anchor: k.anchor,
@@ -409,9 +418,9 @@ pub fn head(w: &Head<'_>) -> Result<State, Refused> {
         products: [pc[1], pc.get(3).copied().unwrap_or(zero())],
         gcores: gp(n as u64),
         r_obj: one(),
-        s_obj,
+        s_obj: one(),
         r_bal: one(),
-        s_bal,
+        s_bal: one(),
         rv: false,
         bal: false,
         az: c.attempts.iter().all(|a| a.1 == 0),
@@ -420,7 +429,26 @@ pub fn head(w: &Head<'_>) -> Result<State, Refused> {
         genesis: c.genesis,
         device: c.device,
         verdict: k.verdict,
+        vtaken: false,
+        realized,
+        lost: false,
     })
+}
+
+/// The branch the carry states, opened from its owed digest: `owed(true, ..)` Realized, `owed(false, ..)` Void.
+pub fn branch_of(k: &ca::Carry, c: &claim::Resolved, x: &exercise::Resolved) -> Result<bool, Refused> {
+    if k.owed == ca::owed(true, c, x) {
+        Ok(true)
+    } else if k.owed == ca::owed(false, c, x) {
+        Ok(false)
+    } else {
+        Err("the carry's owed digest is not of this position")
+    }
+}
+
+/// The five cells of an outcome as Dv and F_verdict hold it: the label zero-padded to 64 bytes (four cells) and g^len.
+pub fn outcome_cells(f: &vd::Resolved) -> Vec<F128> {
+    f.fact_cells()[6..11].to_vec()
 }
 
 /// One fact the ladder takes after the head.
@@ -439,6 +467,11 @@ pub enum Ingest {
     Era { vault: D32 },
     /// F_bal and the facts it took, in order.
     Bal { f: bl::Resolved, list: Vec<D32> },
+    /// A signed escrow leg's verdict (F_verdict, mark 43) on the release's outcome (Dv's).
+    Verdict(vd::Resolved),
+    /// A signed escrow leg's verdict on another outcome (`VerdictStanding::Lost`): its K_verdict with `release` (the
+    /// release's outcome, four cells and g^len, as F_terms holds it) is Dv, and its outcome is not `release`.
+    VerdictLost { f: vd::Resolved, release: Vec<F128> },
 }
 
 /// Every comparison an ingest node makes, in the guest's order, and the state after it.
@@ -497,6 +530,25 @@ pub fn apply(s: &State, i: &Ingest) -> Result<State, Refused> {
             }
         }
         Ingest::Tp { .. } | Ingest::Era { .. } => {}
+        Ingest::Verdict(_) | Ingest::VerdictLost { .. } if s.vtaken => {
+            return Err("a signed escrow leg's verdict is taken once");
+        }
+        Ingest::Verdict(f) => {
+            if verdict_digest_of_verdict(f) != s.verdict {
+                return Err("the carry's verdict digest (Dv) is not the verdict's K_verdict and outcome");
+            }
+        }
+        Ingest::VerdictLost { f, release } => {
+            let mut v = cells(&h(TAG_VERDICT, &[])).to_vec();
+            v.extend_from_slice(&f.fact_cells()[4..6]);
+            v.extend_from_slice(release);
+            if release.len() != 5 || plain(&v) != s.verdict {
+                return Err("the carry's verdict digest (Dv) is not the verdict's K_verdict and the release's outcome");
+            }
+            if horner(al, &outcome_cells(f)) == horner(al, release) {
+                return Err("a verdict lost on the release's own outcome");
+            }
+        }
         Ingest::Bal { f, list } => {
             if f.genesis != s.genesis || f.device != s.device || f.items != s.balances || s.bal {
                 return Err("F_bal is not of P's trader over the exercise's balances");
@@ -572,6 +624,11 @@ pub fn apply_unchecked(s: &State, i: &Ingest) -> State {
             n.r_bal = list.iter().fold(one(), |p, d| p * (z + bal_element(al, d)));
             n.bal = true;
         }
+        Ingest::Verdict(_) => n.vtaken = !s.vtaken,
+        Ingest::VerdictLost { .. } => {
+            n.vtaken = !s.vtaken;
+            n.lost = !s.lost;
+        }
     }
     n
 }
@@ -592,6 +649,19 @@ pub fn discharge(k: &ca::Carry, s: &State) -> Result<ca::Carry, Refused> {
     }
     if !s.rv || !s.bal {
         return Err("F_rv and F_bal are taken");
+    }
+    if s.verdict != k.verdict {
+        return Err("the ladder is another carry's");
+    }
+    if s.verdict != [0; 32] && !s.vtaken {
+        return Err("a signed escrow leg's verdict is taken once");
+    }
+    // The branch, by Core's rule: Realized (rung 3) never with a verdict lost; Void (rung 5) only with one.
+    if s.realized && s.lost {
+        return Err("a carry stating Realized over a verdict lost (Core: Void, rung 5)");
+    }
+    if !s.realized && !s.lost {
+        return Err("a carry stating Void with nothing lost (Core: Realized at rung 3, or no position)");
     }
     let mut out = k.clone();
     out.owed = if s.az { [0; 32] } else { kal(&k.owed) };
@@ -647,22 +717,23 @@ pub fn head_hints(w: &Head<'_>, children: [F128; 2]) -> Vec<(String, Vec<F128>)>
         ("ld_carry".to_string(), vec![children[0]]),
         ("ld_val".to_string(), vec![children[1]]),
         ("ld_fval".to_string(), w.val.fact_cells()),
-        ("ld_anchor".to_string(), anchor_cells(c, x, &w.carry.dc)),
+        ("ld_anchor".to_string(), anchor_cells(c, x)),
         ("ld_nc".to_string(), vec![gp(x.folds.len() as u64)]),
         ("ld_folds".to_string(), folds),
         ("ld_prod".to_string(), prods),
-        ("ld_dcb".to_string(), vec![int(u64::from(w.carry.dc != [0; 32]))]),
     ];
-    if let Some(t) = w.dc_terms.filter(|_| w.carry.dc != [0; 32]) {
-        out.push(("ld_dterms".to_string(), t.fact_cells()));
-    }
     out.push(("ld_att".to_string(), att));
     out.push(("ld_aswap".to_string(), vec![int(u64::from(attempts_swapped(c)))]));
     out.push(("ld_az".to_string(), vec![int(u64::from(c.attempts.iter().all(|a| a.1 == 0)))]));
+    // The owed digest's preimage past its key: the branch (as the carry's owed names it), E and P's legs' digest.
+    let mut ow = vec![int(u64::from(branch_of(w.carry, c, x).unwrap_or(true)))];
+    ow.extend(cells(&c.external_commitment));
+    ow.extend(cells(&c.legs_digest));
+    out.push(("ld_owed".to_string(), ow));
     out
 }
 
-/// The arm bits, in the guest's order: rv, ws, obj, terms, tp, era, bal.
+/// The arm bits, in the guest's order: rv, ws, obj, terms, tp, era, bal, verdict.
 fn arm(i: &Ingest) -> usize {
     match i {
         Ingest::Rv(_) => 0,
@@ -672,6 +743,7 @@ fn arm(i: &Ingest) -> usize {
         Ingest::Tp { .. } => 4,
         Ingest::Era { .. } => 5,
         Ingest::Bal { .. } => 6,
+        Ingest::Verdict(_) | Ingest::VerdictLost { .. } => 7,
     }
 }
 
@@ -685,6 +757,7 @@ pub fn fact_of(i: &Ingest) -> Option<D32> {
         Ingest::Tp { f, .. } => f.fact(),
         Ingest::Era { .. } => return None,
         Ingest::Bal { f, .. } => f.fact(),
+        Ingest::Verdict(f) | Ingest::VerdictLost { f, .. } => f.fact(),
     })
 }
 
@@ -698,15 +771,16 @@ pub fn fact_mark(i: &Ingest) -> Option<u64> {
         Ingest::Tp { .. } => 27,
         Ingest::Era { .. } => return None,
         Ingest::Bal { .. } => bl::MARK,
+        Ingest::Verdict(_) | Ingest::VerdictLost { .. } => vd::MARK,
     })
 }
 
 /// An ingest node's hints (`ld_ingest`), the children's indices (the ladder state, the fact's run) given.
 pub fn ingest_hints(i: &Ingest, prev: F128, fact: Option<F128>) -> Vec<(String, Vec<F128>)> {
-    let mut bits = vec![zero(); 7];
+    let mut bits = vec![zero(); 8];
     bits[arm(i)] = one();
     let mut out: Vec<(String, Vec<F128>)> =
-        ["ld_irv", "ld_iws", "ld_iob", "ld_ite", "ld_itp", "ld_iera", "ld_ibal"].iter().zip(bits).map(|(n, b)| (n.to_string(), vec![b])).collect();
+        ["ld_irv", "ld_iws", "ld_iob", "ld_ite", "ld_itp", "ld_iera", "ld_ibal", "ld_ivd"].iter().zip(bits).map(|(n, b)| (n.to_string(), vec![b])).collect();
     out.push(("ld_prev".to_string(), vec![prev]));
     if let Some(x) = fact {
         out.push(("ld_fact".to_string(), vec![x]));
@@ -753,11 +827,20 @@ pub fn ingest_hints(i: &Ingest, prev: F128, fact: Option<F128>) -> Vec<(String, 
             out.push(("ld_bl".to_string(), l));
             out.push(("ld_bm".to_string(), (0..BMAX).map(|j| int(u64::from(j < list.len()))).collect()));
         }
+        Ingest::Verdict(f) => {
+            out.push(("ld_fvd".to_string(), f.fact_cells()));
+            out.push(("ld_vlost".to_string(), vec![zero()]));
+        }
+        Ingest::VerdictLost { f, release } => {
+            out.push(("ld_fvd".to_string(), f.fact_cells()));
+            out.push(("ld_vlost".to_string(), vec![one()]));
+            out.push(("ld_vro".to_string(), release.clone()));
+        }
     }
     out
 }
 
-/// The discharge's hints (`ld_disch`), the children's indices (the carry, the ladder's last state) given.
+/// The discharge's hints (`ld_disch`), the children's indices (the carry, the ladder's last state's node) given.
 pub fn discharge_hints(children: [F128; 2]) -> Vec<(String, Vec<F128>)> {
     vec![("ld_dcarry".to_string(), vec![children[0]]), ("ld_dlad".to_string(), vec![children[1]])]
 }

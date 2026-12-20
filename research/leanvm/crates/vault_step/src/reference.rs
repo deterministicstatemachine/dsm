@@ -410,7 +410,7 @@ pub fn default_node(height: usize) -> D32 {
 }
 
 /// One fold entry: `batch_fold::FoldEntry`, its path leaf-to-root (`path[0]` the deepest sibling).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct FoldEntry {
     pub key: D32,
     pub pre: Option<D32>,
@@ -438,9 +438,7 @@ fn fold_single(entry: &FoldEntry, depth: usize) -> (D32, D32) {
     (pre, post)
 }
 
-/// `batch_fold`'s fold of `entries` (all agreeing on their first `depth` bits) below `depth`: the subtree's pre and post
-/// nodes.
-pub fn subtree(depth: usize, entries: &[&FoldEntry]) -> Result<(D32, D32), &'static str> {
+fn subtree(depth: usize, entries: &[&FoldEntry]) -> Result<(D32, D32), &'static str> {
     if entries.len() == 1 {
         return Ok(fold_single(entries[0], depth));
     }

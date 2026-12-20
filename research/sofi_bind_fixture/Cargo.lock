@@ -57,7 +57,7 @@ dependencies = [
 
 [[package]]
 name = "fiat_shamir_prover"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "keccak256",
  "tracing",
@@ -72,7 +72,7 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "flock"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "fiat_shamir_prover",
  "flock_parallel",
@@ -84,7 +84,7 @@ dependencies = [
 
 [[package]]
 name = "flock_parallel"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "libc",
 ]
@@ -103,14 +103,14 @@ dependencies = [
 
 [[package]]
 name = "isa"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "verifier",
 ]
 
 [[package]]
 name = "keccak256"
-version = "0.1.0"
+version = "0.4.0"
 
 [[package]]
 name = "libc"
@@ -209,7 +209,7 @@ dependencies = [
 
 [[package]]
 name = "stable_keccak_gkr"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "fiat_shamir_prover",
  "stable_parallel",
@@ -221,7 +221,7 @@ dependencies = [
 
 [[package]]
 name = "stable_lean_vm_core"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "fiat_shamir_prover",
  "flock",
@@ -236,11 +236,11 @@ dependencies = [
 
 [[package]]
 name = "stable_parallel"
-version = "0.1.0"
+version = "0.4.0"
 
 [[package]]
 name = "stable_pcs"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "fiat_shamir_prover",
  "stable_parallel",
@@ -251,7 +251,7 @@ dependencies = [
 
 [[package]]
 name = "stable_primitives"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "fiat_shamir_prover",
  "isa",
@@ -317,7 +317,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "vault_step"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "isa",
@@ -330,7 +330,7 @@ dependencies = [
 
 [[package]]
 name = "verifier"
-version = "0.1.0"
+version = "0.4.0"
 
 [[package]]
 name = "wasip2"
@@ -369,7 +369,7 @@ dependencies = [
 
 [[package]]
 name = "zkdsl_compiler"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "isa",
  "keccak256",

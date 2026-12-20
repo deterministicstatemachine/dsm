@@ -151,27 +151,4 @@ mod tests {
             assert_eq!(bytecode.evaluate(&point), multilinear_eval(&words, &point));
         }
     }
-
-    /// Research build: this engine's version is `leanvm-e1`, nine bytes as every version before it, and the IV it
-    /// gives a program is not the IV the vault engine (`leanvm-b3`) or the research build before it (`leanvm-b4`)
-    /// gives the same words: a verifier holding either of those IVs starts every transcript elsewhere.
-    #[test]
-    fn the_engine_has_its_own_version_and_iv() {
-        assert_eq!(TAG, b"leanvm-e1");
-        let n = 1usize;
-        let mut stacked_bytecode = vec![0u64; n << BUS_BITS];
-        stacked_bytecode[3 * n..4 * n].fill(1 << OP_XOR);
-        stacked_bytecode[4 * n..7 * n].copy_from_slice(&[0x9E37_79B9_7F4A_7C15, 0xD1B5_4A32_D192_ED03, 7]);
-        let bytecode = Bytecode::new(&stacked_bytecode).expect("a program");
-        let iv_under = |tag: &[u8]| {
-            let preimage: Vec<u8> =
-                tag.iter().copied().chain(stacked_bytecode.iter().flat_map(|word| word.to_le_bytes())).collect();
-            keccak_hash(&preimage).0
-        };
-        assert_eq!(bytecode.fiat_shamir_iv(), iv_under(b"leanvm-e1"));
-        for other in [&b"leanvm-b3"[..], b"leanvm-b4"] {
-            assert_eq!(other.len(), TAG.len());
-            assert_ne!(bytecode.fiat_shamir_iv(), iv_under(other));
-        }
-    }
 }

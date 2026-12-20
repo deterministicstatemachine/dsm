@@ -238,9 +238,6 @@ cfg_select! {
     all(target_arch = "x86_64", target_feature = "avx2") => {
         type Backend = x86::Avx2;
     }
-    all(target_arch = "aarch64", not(target_feature = "sha3")) => {
-        type Backend = arm::Hybrid;
-    }
     target_arch = "aarch64" => {
         type Backend = arm::Neon;
     }
@@ -347,9 +344,6 @@ fn word(inputs: &[u8], len: usize, at: usize, n: usize) -> Backend {
 cfg_select! {
     all(target_arch = "x86_64", target_feature = "avx512f") => {
         use x86::{absorb, digests};
-    }
-    all(target_arch = "aarch64", not(target_feature = "sha3")) => {
-        use arm::{hybrid_absorb as absorb, hybrid_digests as digests};
     }
     target_arch = "aarch64" => {
         use arm::{absorb, digests};
@@ -655,72 +649,6 @@ mod arm {
         fn theta_d(c_prev: Self, c_next: Self) -> Self {
             // SAFETY: the cfg enables sha3.
             Self(unsafe { vrax1q_u64(c_prev.0, c_next.0) })
-        }
-    }
-
-    /// Three states: two in a NEON register and one in a general register. Without the SHA3 extension (the Cortex-A76
-    /// and A55), the vector pipes and the integer pipes then work at once, each on its own states, in one instruction
-    /// stream: the scalar state's rotations fold into `EOR`'s and `BIC`'s rotated operand.
-    #[cfg(not(target_feature = "sha3"))]
-    #[derive(Clone, Copy)]
-    pub(super) struct Hybrid(Neon, u64);
-
-    #[cfg(not(target_feature = "sha3"))]
-    impl Lane for Hybrid {
-        const WIDTH: usize = 3;
-
-        #[inline(always)]
-        fn load(src: &[u64]) -> Self {
-            Self(Neon::load(&src[..2]), src[2])
-        }
-        #[inline(always)]
-        fn store(self, dst: &mut [u64]) {
-            self.0.store(&mut dst[..2]);
-            dst[2] = self.1;
-        }
-        #[inline(always)]
-        fn splat(x: u64) -> Self {
-            Self(Neon::splat(x), x)
-        }
-        #[inline(always)]
-        fn xor(self, o: Self) -> Self {
-            Self(self.0.xor(o.0), self.1 ^ o.1)
-        }
-        #[inline(always)]
-        fn rotl<const N: i32>(self) -> Self {
-            Self(self.0.rotl::<N>(), self.1.rotate_left(N as u32))
-        }
-        #[inline(always)]
-        fn chi(a: Self, b: Self, c: Self) -> Self {
-            Self(Neon::chi(a.0, b.0, c.0), a.1 ^ (!b.1 & c.1))
-        }
-    }
-
-    /// The generic `absorb` on three inputs: the first two as [`absorb`] reads them, the third word by word.
-    #[cfg(not(target_feature = "sha3"))]
-    #[inline(always)]
-    pub(super) fn hybrid_absorb(st: &mut [Hybrid; STATE_LANES], inputs: &[u8], len: usize, at: usize, words: usize) {
-        assert!(words <= RATE_LANES && at + 8 * words <= len);
-        let mut v: [Neon; STATE_LANES] = core::array::from_fn(|i| st[i].0);
-        absorb(&mut v, &inputs[..2 * len], len, at, words);
-        let c = &inputs[2 * len + at..][..8 * words];
-        for (w, lane) in st[..words].iter_mut().enumerate() {
-            lane.1 ^= u64::from_le_bytes(*c[8 * w..].first_chunk().unwrap());
-        }
-        for (lane, x) in st.iter_mut().zip(v) {
-            lane.0 = x;
-        }
-    }
-
-    /// The generic `digests` on three inputs.
-    #[cfg(not(target_feature = "sha3"))]
-    #[inline(always)]
-    pub(super) fn hybrid_digests(st: &[Hybrid; STATE_LANES], out: &mut [u8; 3 * OUT_LEN]) {
-        let v: [Neon; STATE_LANES] = core::array::from_fn(|i| st[i].0);
-        let (two, third) = out.split_at_mut(2 * OUT_LEN);
-        digests(&v, two.try_into().unwrap());
-        for (w, bytes) in third.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-            *bytes = st[w].1.to_le_bytes();
         }
     }
 

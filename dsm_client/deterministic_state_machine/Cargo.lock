@@ -1527,7 +1527,6 @@ name = "fiat_shamir_prover"
 version = "0.1.0"
 dependencies = [
  "keccak256 0.1.0",
- "tracing",
  "verifier 0.1.0",
 ]
 

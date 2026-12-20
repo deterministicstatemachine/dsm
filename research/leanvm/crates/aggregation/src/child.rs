@@ -103,8 +103,6 @@ pub(super) fn gen_verify(
         ("zc_tau_max", vec![count(rounds)]),
         // Every table's log height, which the guest certifies against its row count.
         ("table_logs", taus.iter().map(|&t| count(t)).collect()),
-        // The log heights of the BLAKE3 table's two committed pieces, which the guest certifies against its rows.
-        ("blake3_pieces", layout.blake3.iter().map(|&log| count(log)).collect()),
         ("col_group_order", col_group_order(kbc, &column_offsets)),
         ("block_group_order", block_group_order(kbc, &sides)),
     ];

@@ -16,7 +16,5 @@ verifier.workspace = true
 zkdsl_compiler.workspace = true
 
 [dev-dependencies]
-# Core decodes a transfer request with prost; the reference's decode is tested against it.
-prost = "0.14"
 # The scheme DSM's devices sign with: the reference in src/spx.rs and the program are tested against it.
 dsm-sphincs = { path = "../../../../crates/dsm-sphincs" }

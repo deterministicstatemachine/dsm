@@ -257,9 +257,8 @@ pub(super) const EC_COND_CHILD: &str = "                if ec_cond == 1:
 /// the chain carries them to its end; the carry holds them to its own (`ca_pcheck`).
 ///
 /// The parent's position rides cell 1 of every chain node; its block (network, G, DevID, root, authority fact,
-/// history) rides as one digest (`sofi_carry_program::trader_parent_digest`) at cells 13-14 of a values or binding node
-/// and 15-16 of a statement node: cells no chain node uses otherwise (the chain's other cells are full since S1c and
-/// the ladder's Dc).
+/// history) rides as one digest (`sofi_carry_program::trader_parent_digest`) at cells 13-14 of a values node and 15-16
+/// of a statement node: cells no chain node uses otherwise.
 pub(super) fn third_patches(source: String) -> String {
     let p: Vec<(&str, String)> = vec![
         ("CA_KCRE1 = CA_KCRE1_PLACEHOLDER\n", "CA_KCRE1 = CA_KCRE1_PLACEHOLDER\nCA_KPAR0 = CA_KPAR0_PLACEHOLDER\nCA_KPAR1 = CA_KPAR1_PLACEHOLDER\n".into()),
@@ -294,11 +293,6 @@ pub(super) fn third_patches(source: String) -> String {
         (
             "    for i in unroll(15, 17):\n        own[GEN ** i] = 0\n    own[GEN ** 17] = dv[0]\n",
             "    own[GEN ** 15] = c[GEN ** 13]\n    own[GEN ** 16] = c[GEN ** 14]\n    own[GEN ** 17] = dv[0]\n".into(),
-        ),
-        // binding node: carries the position on (cells 13-14 it copies already).
-        (
-            "    own[GEN ** 0] = 34\n    own[GEN ** 1] = 0\n",
-            "    own[GEN ** 0] = 34\n    own[GEN ** 1] = c[GEN ** 1]\n".into(),
         ),
         // the carry: the trader's parent, as the chain's end states it.
         (

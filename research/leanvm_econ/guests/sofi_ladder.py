@@ -3,15 +3,15 @@
 #
 # The carry names in its anchor (cells 14-15) what the ladder needs beyond its own statement: P* (F_val's FP_op less
 # P's legs' elements, with the exercise's parent bit), g^legs and P's legs' items, the exercise's DLV folds, trader
-# balances and cores' products, Dc (the computed leg's F_terms digest, zeros without one) and F's attempts' digest.
+# balances and cores' products, and F's attempts' digest.
 # - The head (`ld_head`): the carry and F_val's whole run. F_val's identity F's, F_val valid, FP_op(F_val) = P* times
 #   each leg's element (tag 2); the DLV folds opened (each core's relationships g^0 or g^1 and the core folding:
-#   piece 4's fold element (21, vault, g^0)); the cores' products opened (P_j); Dc opened (computed terms that
-#   decode, the release's outcome their query); F's attempts opened over P's legs' vaults, and whether each is zero.
+#   piece 4's fold element (21, vault, g^0)); the cores' products opened (P_j); F's attempts opened over P's legs'
+#   vaults, and whether each is zero.
 # - An ingest node (`ld_ingest`): the ladder's state and one fact's whole run (F_rv, F_ws, F_obj, F_terms, F_tp,
-#   F_bal) or ERA's token verdict (no fact). Each multiplies the evidence elements the fact gives piece 4 into acc,
-#   and what it requires or supplies into four products: policy objects and escrow terms addresses required (by a
-#   vault's side, F_ws) and supplied (by F_obj, F_terms, Dc); facts F_bal took (its list) and facts taken.
+#   F_bal, F_verdict) or ERA's token verdict (no fact). Each multiplies the evidence elements the fact gives piece 4
+#   into acc, and what it requires or supplies into four products: policy objects and escrow terms addresses required
+#   (by a vault's side, F_ws) and supplied (by F_obj, F_terms); facts F_bal took (its list) and facts taken.
 # - The discharge (`ld_disch`): the carry and the ladder's last state, the anchor the carry's; acc = F_val's FP_ev,
 #   required = supplied twice over, F_rv and F_bal taken. It states the carry with owed zero when every attempt is
 #   zero, else owed H(KAL || owed) (AttemptLive: never zero).
@@ -19,7 +19,16 @@
 # The state (mark 41): 2 owed, 4 the anchor, 6 z, 7 al, 8 acc, 9 F_val's FP_ev, 10 g^branch, 11 F_val's outcome
 # element, 12 P_0, 13 P_1, 14 g^cores, 15 objects required, 16 supplied, 17 F_bal's list, 18 facts taken, 19 F_rv
 # taken, 20 F_bal taken, 21 every attempt zero, 22 g^legs, 24 the balances digest, 26 G, 28 DevID, 30 the carry's Dv
-# (its cells 36-37, held to signed terms taken); zeros at 23, 32-37.
+# (its cells 36-37, held to signed terms taken), 32 the verdict taken (F_verdict held to Dv, `ld_verdict`, once), 35 the
+# branch the carry states (1 Realized, its root C_q's realize root; 0 Void, its void root), 36 a verdict lost taken;
+# 23, 33, 34 and 37 zero. The discharge requires the verdict taken whenever Dv is not zero (a signed escrow leg).
+#
+# The branch, by Core's rule (`resolve_position`, dsm/src/sofi/resolution.rs 603-637), never the prover's: the head opens
+# the carry's owed digest (sofi_carry.py's `ow`) to the branch it states. Both branches take every static fact (rungs
+# 1, 2, 4). A signed Release's verdict decides (`standing_for`, escrow.rs 410-423): on the release's outcome (Dv's) it
+# permits the consumption (rung 3, Realized); on another outcome, `ld_verdict`'s lost arm, it is lost (rung 5, Void).
+# The discharge: Realized with no verdict lost, Void with one. The cells' finality is Core's live reading when the step
+# is made (later steps inherit it), so no cell is read here.
 # ======================================================================== sofi ladder: constants
 LD_KANC0 = LD_KANC0_PLACEHOLDER
 LD_KANC1 = LD_KANC1_PLACEHOLDER
@@ -41,17 +50,13 @@ LD_POW2 = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192]
 def ld_head(cv, ncg, own):
     kb = HeapBuf(SS_SW)
     fv = HeapBuf(12)
-    an = HeapBuf(28)
+    an = HeapBuf(26)
     e0 = HeapBuf(9)
     e1 = HeapBuf(9)
     fl = HeapBuf(18)
     pr = HeapBuf(6)
     ea = HeapBuf(5)
     eb = HeapBuf(5)
-    ft = HeapBuf(22)
-    qb = HeapBuf(6)
-    es = HeapBuf(6)
-    bb = HeapBuf(4)
     at = HeapBuf(8)
     for i in unroll(0, SS_SW):
         kb[GEN ** (SK_E0 + i)] = SS_E0[i]
@@ -70,14 +75,14 @@ def ld_head(cv, ncg, own):
     assert fv[GEN ** 3] == z
     assert fv[GEN ** 4] == al
     assert fv[GEN ** 5] == 1
-    # The anchor's 26 cells: 1 key, 3 P*, 4 g^legs, 5-16 the legs' items, 17 folds, 19 balances, 21 products, 23 Dc,
-    # 25 attempts.
-    hint_witness(an[1:27], "ld_anchor")
+    # The anchor's 24 cells: 1 key, 3 P*, 4 g^legs, 5-16 the legs' items, 17 folds, 19 balances, 21 products, 23
+    # attempts.
+    hint_witness(an[1:25], "ld_anchor")
     an[1] = 0
-    an[GEN ** 27] = 0
+    an[GEN ** 25] = 0
     assert an[GEN] == LD_KANC0
     assert an[GEN ** 2] == LD_KANC1
-    a0, a1 = ss_hash(kb, an, GEN ** (16 * 26))
+    a0, a1 = ss_hash(kb, an, GEN ** (16 * 24))
     assert a0 == k[GEN ** 14]
     assert a1 == k[GEN ** 15]
     # L1: F_val's operation is P's and P(E)'s.
@@ -152,45 +157,6 @@ def ld_head(cv, ncg, own):
     assert fd[1] == an[GEN ** 18]
     assert fd[2] == an[GEN ** 21]
     assert fd[3] == an[GEN ** 22]
-    # L5: Dc, the computed leg's F_terms (its 20 cells: 1 key, 3 address, 5 decodes, 6 g^(decodes + computed), 7
-    # token, 9 K_match, 11 the query, 15 g^len, 16 found, 17 recipient): computed terms that decode, queried at the
-    # release's outcome. It supplies the leg's terms address and is a fact F_bal may take.
-    dcb = hint_witness("ld_dcb")
-    assert dcb * dcb == dcb
-    so = StackBuf(2)
-    if dcb == 1:
-        hint_witness(ft[1:21], "ld_dterms")
-        ft[1] = 0
-        ft[GEN ** 21] = 0
-        assert ft[GEN] == TE_KFACT0
-        assert ft[GEN ** 2] == TE_KFACT1
-        t0, t1 = ss_hash(kb, ft, GEN ** (16 * 20))
-        assert t0 == an[GEN ** 23]
-        assert t1 == an[GEN ** 24]
-        assert ft[GEN ** 5] == 1
-        assert ft[GEN ** 6] == GEN ** 2
-        assert fv[GEN ** 10] == GEN ** 2
-        for i in unroll(0, 5):
-            qb[GEN ** i] = ft[GEN ** (11 + i)]
-        qb[GEN ** 5] = 0
-        assert ca_horner(al, qb, 5) == fv[GEN ** 9]
-        es[1] = 51
-        es[GEN] = ft[GEN ** 3]
-        es[GEN ** 2] = ft[GEN ** 4]
-        es[GEN ** 3] = an[GEN ** 5]
-        es[GEN ** 4] = an[GEN ** 6]
-        es[GEN ** 5] = 0
-        so[0] = z + ca_horner(al, es, 5)
-        bb[1] = 52
-        bb[GEN] = an[GEN ** 23]
-        bb[GEN ** 2] = an[GEN ** 24]
-        bb[GEN ** 3] = 0
-        so[1] = z + ca_horner(al, bb, 3)
-    else:
-        assert an[GEN ** 23] == 0
-        assert an[GEN ** 24] == 0
-        so[0] = 1
-        so[1] = 1
     # L8: F's attempts (each leg's vault, u64be attempt), ascending by vault as F's list is, over P's legs' vaults
     # (they cover the legs exactly: conformance item 4), and whether each is zero.
     av = StackBuf(2)
@@ -226,13 +192,36 @@ def ld_head(cv, ncg, own):
         dw = ss_final(s4)
         ad[0] = dw[0]
         ad[1] = dw[1]
-    assert ad[0] == an[GEN ** 25]
-    assert ad[1] == an[GEN ** 26]
+    assert ad[0] == an[GEN ** 23]
+    assert ad[1] == an[GEN ** 24]
     az = hint_witness("ld_az")
     assert az * az == az
     if az == 1:
         assert av[0] == 0
         assert av[1] == 0
+    # The branch the carry states: its owed digest (key, branch, E, the exercise's id, F's attempts' digest, P's legs'
+    # digest; sofi_carry_program::owed) opened, E and the legs' digest hinted.
+    ow = HeapBuf(13)
+    oh = StackBuf(5)
+    hint_witness(oh, "ld_owed")
+    rl = oh[0]
+    assert rl * rl == rl
+    ow[1] = 0
+    ow[GEN] = CA_KOWED0
+    ow[GEN ** 2] = CA_KOWED1
+    ow[GEN ** 3] = rl
+    ow[GEN ** 4] = oh[1]
+    ow[GEN ** 5] = oh[2]
+    ow[GEN ** 6] = k[GEN ** 16]
+    ow[GEN ** 7] = k[GEN ** 17]
+    ow[GEN ** 8] = an[GEN ** 23]
+    ow[GEN ** 9] = an[GEN ** 24]
+    ow[GEN ** 10] = oh[3]
+    ow[GEN ** 11] = oh[4]
+    ow[GEN ** 12] = 0
+    w0, w1 = ss_hash(kb, ow, GEN ** (16 * 11))
+    assert w0 == k[GEN ** 32]
+    assert w1 == k[GEN ** 33]
     own[GEN ** 0] = 41
     own[GEN ** 1] = 0
     own[GEN ** 2] = k[GEN ** 32]
@@ -241,7 +230,7 @@ def ld_head(cv, ncg, own):
     own[GEN ** 5] = k[GEN ** 15]
     own[GEN ** 6] = z
     own[GEN ** 7] = al
-    own[GEN ** 8] = k[GEN ** 26] * fd[4]
+    own[GEN ** 8] = fd[4]
     own[GEN ** 9] = fv[GEN ** 8]
     own[GEN ** 10] = fv[GEN ** 10]
     own[GEN ** 11] = fv[GEN ** 9]
@@ -249,9 +238,9 @@ def ld_head(cv, ncg, own):
     own[GEN ** 13] = pr[GEN ** 4]
     own[GEN ** 14] = nc
     own[GEN ** 15] = 1
-    own[GEN ** 16] = so[0]
+    own[GEN ** 16] = 1
     own[GEN ** 17] = 1
-    own[GEN ** 18] = so[1]
+    own[GEN ** 18] = 1
     own[GEN ** 19] = 0
     own[GEN ** 20] = 0
     own[GEN ** 21] = az
@@ -263,8 +252,12 @@ def ld_head(cv, ncg, own):
         own[GEN ** (26 + i)] = k[GEN ** (4 + i)]
     own[GEN ** 30] = k[GEN ** 36]
     own[GEN ** 31] = k[GEN ** 37]
-    for i in unroll(32, EC_CELLS):
-        own[GEN ** i] = 0
+    own[GEN ** 32] = 0
+    own[GEN ** 33] = 0
+    own[GEN ** 34] = 0
+    own[GEN ** 35] = rl
+    own[GEN ** 36] = 0
+    own[GEN ** 37] = 0
     return
 
 
@@ -463,7 +456,7 @@ def ld_obj(kb, cv, ncg, c, u):
 
 
 def ld_terms(kb, cv, ncg, c, u):
-    # Signed escrow terms that decode (F_terms, 20 cells as the head's Dc), of a release, queried at its outcome:
+    # Signed escrow terms that decode (F_terms, 20 cells), of a release, queried at its outcome:
     # piece 4's terms element (17, the vault, g^1, the token, K_verdict, 0, found, the recipient), and the vault's
     # terms address supplied.
     ft = HeapBuf(22)
@@ -522,6 +515,48 @@ def ld_terms(kb, cv, ncg, c, u):
         u[GEN ** 4] = 1
     u[GEN] = 1
     u[GEN ** 3] = 1
+    u[GEN ** 5] = 0
+    u[GEN ** 6] = 0
+    return
+
+
+def ld_verdict(kb, cv, ncg, c, u, lv):
+    # A signed escrow leg's verdict (F_verdict's whole run, mark 43: its signatures verified, Core's verdict_authority
+    # by constraint), taken once. lv = 0: its K_verdict and outcome are the carry's Dv's (state cells 30-31), so its
+    # table is the signed terms' (tau derives K_verdict) and its outcome the release's (`VerdictStanding::Final`).
+    # lv = 1, lost: its K_verdict with the release's outcome (hinted: four cells and g^len) is Dv, and its outcome is not
+    # the release's (the outcomes' Horner forms differ: `VerdictStanding::Lost`, escrow.rs 413-414). It gives piece 4 no
+    # element.
+    fv = HeapBuf(13)
+    vb = HeapBuf(11)
+    db = HeapBuf(6)
+    ro = StackBuf(5)
+    assert c[GEN ** 32] == 0
+    x = hint_witness("ld_fact")
+    cf = ca_child(cv, ncg, x, 43)
+    hint_witness(fv[1:12], "ld_fvd")
+    ca_open(kb, cf, fv, 11, VD_KFACT0, VD_KFACT1)
+    vb[1] = 0
+    vb[GEN] = LD_KVER0
+    vb[GEN ** 2] = LD_KVER1
+    vb[GEN ** 3] = fv[GEN ** 5]
+    vb[GEN ** 4] = fv[GEN ** 6]
+    if lv == 0:
+        for i in unroll(0, 5):
+            vb[GEN ** (5 + i)] = fv[GEN ** (7 + i)]
+    else:
+        hint_witness(ro, "ld_vro")
+        for i in unroll(0, 5):
+            vb[GEN ** (5 + i)] = ro[i]
+            db[GEN ** i] = fv[GEN ** (7 + i)] + ro[i]
+        db[GEN ** 5] = 0
+        assert ca_horner(c[GEN ** 7], db, 5) != 0
+    vb[GEN ** 10] = 0
+    v0, v1 = ss_hash(kb, vb, GEN ** (16 * 9))
+    assert v0 == c[GEN ** 30]
+    assert v1 == c[GEN ** 31]
+    for i in unroll(0, 5):
+        u[GEN ** i] = 1
     u[GEN ** 5] = 0
     u[GEN ** 6] = 0
     return
@@ -673,7 +708,18 @@ def ld_ingest(cv, ncg, own):
     ibal = hint_witness("ld_ibal")
     assert ibal * ibal == ibal
     assert ibal * (irv + iws + iob + ite + itp + iera) == 0
-    assert irv + iws + iob + ite + itp + iera + ibal == 1
+    ivd = hint_witness("ld_ivd")
+    assert ivd * ivd == ivd
+    assert ivd * (irv + iws + iob + ite + itp + iera + ibal) == 0
+    assert irv + iws + iob + ite + itp + iera + ibal + ivd == 1
+    # A verdict's arm only: whether it is lost (another outcome than the release's), into cell 36.
+    lw = StackBuf(1)
+    if ivd == 1:
+        lv = hint_witness("ld_vlost")
+        assert lv * lv == lv
+        lw[0] = lv
+    else:
+        lw[0] = 0
     # What the fact multiplies in: 0 acc, 1 objects required, 2 supplied, 3 F_bal's list, 4 facts taken; 5 F_rv
     # taken, 6 F_bal taken.
     if irv == 1:
@@ -688,8 +734,10 @@ def ld_ingest(cv, ncg, own):
         ld_tp(kb, cv, ncg, c, u)
     elif iera == 1:
         ld_era(c, u)
-    else:
+    elif ibal == 1:
         ld_bal(kb, cv, ncg, c, u)
+    else:
+        ld_verdict(kb, cv, ncg, c, u, lw[0])
     own[GEN ** 0] = 41
     own[GEN ** 1] = 0
     for i in unroll(2, 8):
@@ -703,8 +751,13 @@ def ld_ingest(cv, ncg, own):
     own[GEN ** 18] = c[GEN ** 18] * u[GEN ** 4]
     own[GEN ** 19] = c[GEN ** 19] + u[GEN ** 5]
     own[GEN ** 20] = c[GEN ** 20] + u[GEN ** 6]
-    for i in unroll(21, EC_CELLS):
+    for i in unroll(21, 32):
         own[GEN ** i] = c[GEN ** i]
+    own[GEN ** 32] = c[GEN ** 32] + ivd
+    for i in unroll(33, 36):
+        own[GEN ** i] = c[GEN ** i]
+    own[GEN ** 36] = c[GEN ** 36] + lw[0]
+    own[GEN ** 37] = c[GEN ** 37]
     return
 
 
@@ -732,6 +785,17 @@ def ld_disch(cv, ncg, own):
     assert l[GEN ** 17] == l[GEN ** 18]
     assert l[GEN ** 19] == 1
     assert l[GEN ** 20] == 1
+    # A signed escrow leg (Dv not zero): its verdict taken, once.
+    assert l[GEN ** 30] == k[GEN ** 36]
+    assert l[GEN ** 31] == k[GEN ** 37]
+    assert (l[GEN ** 32] + 1) * l[GEN ** 30] == 0
+    assert (l[GEN ** 32] + 1) * l[GEN ** 31] == 0
+    # The branch, by Core's rule: Realized (rung 3) with no verdict lost; Void (rung 5), its own path, with one lost.
+    if l[GEN ** 35] == 1:
+        assert l[GEN ** 36] == 0
+    else:
+        assert l[GEN ** 35] == 0
+        assert l[GEN ** 36] == 1
     ow = StackBuf(2)
     if l[GEN ** 21] == 1:
         ow[0] = 0

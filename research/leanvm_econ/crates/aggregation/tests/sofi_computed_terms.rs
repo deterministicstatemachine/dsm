@@ -5,14 +5,14 @@
 //! computed kind) to F_terms, the run's statement. The reader's rule over the fact (`terms_rule`) gives Core's verdict
 //! on every row: the token, `K_match` and the branch a release's outcome names (`a-wins`, `b-wins`, `void`, or none),
 //! `EscrowTermsDoNotDecode`, `TermsAreNotAMarket`, or no verdict where Core has none. Row `c_duel`'s proven `K_match`
-//! is the match cell of `sofi_duel.bin`'s row `v00`, the cell a duel fact (mark 24) names. Each proof is held under
+//! is the match cell of `sofi_duel.bin`'s row `v00`, Core's. Each proof is held under
 //! 2^24 committed words (no signature in it).
 //!
 //! `SC_ROWS=a,b` proves only those rows.
 use isa::Prover;
 use lean_vm_core::StableProver;
 use vault_step::econ::vector_fields;
-use vault_step::sofi_terms_program::{self as tp, read_bytes, terms_rule};
+use vault_step::sofi_terms_program::{read_bytes, terms_rule};
 
 const VECTOR: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_computed_terms.bin");
 const DUEL: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_duel.bin");
@@ -62,8 +62,7 @@ fn every_computed_terms_row_proves_to_cores_verdict() {
                 assert_eq!(r.computed, r.decodes, "{name}: a decoding row is computed terms");
                 if name == "c_duel" {
                     let row = std::str::from_utf8(f["c_duel_row"]).expect("a row name");
-                    let duel_fact = vault_step::sofi_duel_program::resolve(duel[format!("{row}_bytes").as_str()]).expect("a duel fact");
-                    assert_eq!(r.k_verdict, duel_fact.match_cell, "the proven K_match is the duel fact's");
+                    assert_eq!(r.k_verdict.as_slice(), duel[format!("{row}_cell").as_str()], "the proven K_match is the duel row's cell");
                     assert_eq!(r.k_verdict.as_slice(), f["c_duel_match"], "Core's K_match");
                 }
                 Some(r)

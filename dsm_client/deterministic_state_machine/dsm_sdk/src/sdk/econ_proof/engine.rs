@@ -42,10 +42,10 @@ pub const ECON_ENGINE_TAG: &[u8] = b"leanvm-e1";
 /// proves a faucet claim at any position, transfers, credits and burns of any token, token creation with its anchored
 /// policy, and the single-root SoFi steps (a setup, a market vault creation, an escrow vault creation).
 pub const ECON_PROGRAM_IV: &str = "e2991da8a2b620f20de3ec323c0fd5651f3295f9795c94fa3c80b70c4eedfddf";
-/// The third program (SoFi conditional carries and their ladder) under the economic engine, vendored from
-/// feat/sofi-proofs 53ace6dc6; the second program verifies its proofs as a step's conditional parent. Core pins the
-/// same digest (payer_carry.rs SOFI_PROGRAM_IV).
-pub const SOFI_PROGRAM_IV: &str = "4f2304848c3f25d5c0c5f7fa1110306f9cbcf5e99932768a51c0f8ab1b1358d7";
+/// The third program (SoFi conditional carries and their ladder) under the economic engine, stripped to what DSM
+/// needs (feat/sofi-proofs 8d106f546, vendored at 7dff6ad47; was 4f230484...); the second program verifies its proofs
+/// as a step's conditional parent. Core pins the same digest (payer_carry.rs SOFI_PROGRAM_IV).
+pub const SOFI_PROGRAM_IV: &str = "ca4b912961f29b070bba9e2bcce3761d2eacc3b4bf76f4d46d7d4cbda9c7e09c";
 /// Beta's vault engine: the crates Core links (research/leanvm), unchanged.
 pub const VAULT_ENGINE_TAG: &[u8] = b"leanvm-b3";
 /// Beta's vault program (the first program) under the vault engine.

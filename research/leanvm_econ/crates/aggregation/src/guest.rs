@@ -183,15 +183,14 @@ fn third_source(second: &str) -> String {
 }
 
 /// The SoFi slot with the conditional carry (mark 18, `sp_ca`), its facts node (mark 19, `sp_cp`) and the legs'
-/// creations chain (a leg's values, mark 32, `sp_cx`; its statement, mark 33, `sp_ct`; a computed leg's binding, mark
-/// 34, `sp_cb`, over its duel pair, mark 35, `sp_cd`, and consumer, mark 36, `sp_cc`; `guests/sofi_carry.py`), the
+/// creations chain (a leg's values, mark 32, `sp_cx`; its statement, mark 33, `sp_ct`; `guests/sofi_carry.py`), the
 /// ladder (mark 41: its head `sp_lh`, an ingest node `sp_li`, the discharge `sp_ld`; `guests/sofi_ladder.py`) beside
 /// the segment pieces: none reads bytes or states a range; every other node of the slot is [`SOFI_SLOT`]'s, unchanged.
 fn sofi_slot() -> String {
     let head = "    # ---- the SoFi slot ----\n    own_econ = own_vault * GEN ** EC_OFF\n    sx_tab_fill0(tabs)\n    sx_tab_fill123(tabs)\n";
     let rest = SOFI_SLOT.strip_prefix(head).expect("the SoFi slot's head");
     let mut out = format!(
-        "{head}    sp_ca = hint_witness(\"sp_ca\")\n    assert sp_ca * sp_ca == sp_ca\n    sp_cp = hint_witness(\"sp_cp\")\n    assert sp_cp * sp_cp == sp_cp\n    assert sp_ca * sp_cp == 0\n    sp_cx = hint_witness(\"sp_cx\")\n    assert sp_cx * sp_cx == sp_cx\n    assert sp_cx * (sp_ca + sp_cp) == 0\n    sp_ct = hint_witness(\"sp_ct\")\n    assert sp_ct * sp_ct == sp_ct\n    assert sp_ct * (sp_ca + sp_cp + sp_cx) == 0\n    sp_cb = hint_witness(\"sp_cb\")\n    assert sp_cb * sp_cb == sp_cb\n    assert sp_cb * (sp_ca + sp_cp + sp_cx + sp_ct) == 0\n    sp_cd = hint_witness(\"sp_cd\")\n    assert sp_cd * sp_cd == sp_cd\n    assert sp_cd * (sp_ca + sp_cp + sp_cx + sp_ct + sp_cb) == 0\n    sp_cc = hint_witness(\"sp_cc\")\n    assert sp_cc * sp_cc == sp_cc\n    assert sp_cc * (sp_ca + sp_cp + sp_cx + sp_ct + sp_cb + sp_cd) == 0\n    sp_lh = hint_witness(\"sp_lh\")\n    assert sp_lh * sp_lh == sp_lh\n    assert sp_lh * (sp_ca + sp_cp + sp_cx + sp_ct + sp_cb + sp_cd + sp_cc) == 0\n    sp_li = hint_witness(\"sp_li\")\n    assert sp_li * sp_li == sp_li\n    assert sp_li * (sp_ca + sp_cp + sp_cx + sp_ct + sp_cb + sp_cd + sp_cc + sp_lh) == 0\n    sp_ld = hint_witness(\"sp_ld\")\n    assert sp_ld * sp_ld == sp_ld\n    assert sp_ld * (sp_ca + sp_cp + sp_cx + sp_ct + sp_cb + sp_cd + sp_cc + sp_lh + sp_li) == 0\n    if sp_ca == 1:\n        ca_carry(child_vaults, n_children_g, own_econ)\n    elif sp_cp == 1:\n        ca_pair(child_vaults, n_children_g, own_econ)\n    elif sp_cx == 1:\n        ca_xnode(child_vaults, n_children_g, own_econ)\n    elif sp_ct == 1:\n        ca_tnode(child_vaults, n_children_g, own_econ)\n    elif sp_cb == 1:\n        ca_bind(child_vaults, n_children_g, own_econ)\n    elif sp_cd == 1:\n        ca_dpair(child_vaults, n_children_g, own_econ)\n    elif sp_cc == 1:\n        ca_cons(child_vaults, n_children_g, own_econ)\n    elif sp_lh == 1:\n        ld_head(child_vaults, n_children_g, own_econ)\n    elif sp_li == 1:\n        ld_ingest(child_vaults, n_children_g, own_econ)\n    elif sp_ld == 1:\n        ld_disch(child_vaults, n_children_g, own_econ)\n    else:\n"
+        "{head}    sp_ca = hint_witness(\"sp_ca\")\n    assert sp_ca * sp_ca == sp_ca\n    sp_cp = hint_witness(\"sp_cp\")\n    assert sp_cp * sp_cp == sp_cp\n    assert sp_ca * sp_cp == 0\n    sp_cx = hint_witness(\"sp_cx\")\n    assert sp_cx * sp_cx == sp_cx\n    assert sp_cx * (sp_ca + sp_cp) == 0\n    sp_ct = hint_witness(\"sp_ct\")\n    assert sp_ct * sp_ct == sp_ct\n    assert sp_ct * (sp_ca + sp_cp + sp_cx) == 0\n    sp_lh = hint_witness(\"sp_lh\")\n    assert sp_lh * sp_lh == sp_lh\n    assert sp_lh * (sp_ca + sp_cp + sp_cx + sp_ct) == 0\n    sp_li = hint_witness(\"sp_li\")\n    assert sp_li * sp_li == sp_li\n    assert sp_li * (sp_ca + sp_cp + sp_cx + sp_ct + sp_lh) == 0\n    sp_ld = hint_witness(\"sp_ld\")\n    assert sp_ld * sp_ld == sp_ld\n    assert sp_ld * (sp_ca + sp_cp + sp_cx + sp_ct + sp_lh + sp_li) == 0\n    if sp_ca == 1:\n        ca_carry(child_vaults, n_children_g, own_econ)\n    elif sp_cp == 1:\n        ca_pair(child_vaults, n_children_g, own_econ)\n    elif sp_cx == 1:\n        ca_xnode(child_vaults, n_children_g, own_econ)\n    elif sp_ct == 1:\n        ca_tnode(child_vaults, n_children_g, own_econ)\n    elif sp_lh == 1:\n        ld_head(child_vaults, n_children_g, own_econ)\n    elif sp_li == 1:\n        ld_ingest(child_vaults, n_children_g, own_econ)\n    elif sp_ld == 1:\n        ld_disch(child_vaults, n_children_g, own_econ)\n    else:\n"
     );
     for line in rest.lines() {
         if line.is_empty() {
@@ -210,10 +209,10 @@ fn sofi_parts() -> Vec<(String, String)> {
         vault_step::sofi_fold_program::parts(),
         vault_step::sofi_exercise_program::parts(),
         vault_step::sofi_setups_program::parts(),
-        vault_step::sofi_duel_program::parts(),
         vault_step::sofi_object_program::parts(),
         vault_step::sofi_carry_program::parts(),
         vault_step::sofi_terms_program::parts(),
+        vault_step::sofi_verdict_program::parts(),
         vault_step::sofi_tpol_program::parts(),
         vault_step::sofi_bal_program::parts(),
         vault_step::sofi_val_program::parts(),
@@ -229,10 +228,10 @@ pub(super) fn sofi_placeholders() -> std::collections::BTreeMap<String, String> 
     map.extend(vault_step::sofi_fold_program::placeholders());
     map.extend(vault_step::sofi_exercise_program::placeholders());
     map.extend(vault_step::sofi_setups_program::placeholders());
-    map.extend(vault_step::sofi_duel_program::placeholders());
     map.extend(vault_step::sofi_object_program::placeholders());
     map.extend(vault_step::sofi_carry_program::placeholders());
     map.extend(vault_step::sofi_terms_program::placeholders());
+    map.extend(vault_step::sofi_verdict_program::placeholders());
     map.extend(vault_step::sofi_tpol_program::placeholders());
     map.extend(vault_step::sofi_bal_program::placeholders());
     map.extend(vault_step::sofi_val_program::placeholders());
@@ -282,53 +281,57 @@ const SOFI_SLOT: &str = r#"    # ---- the SoFi slot ----
     sp_su = hint_witness("sp_su")
     assert sp_su * sp_su == sp_su
     assert sp_su * (sp_fold + sp_ex) == 0
-    sp_du = hint_witness("sp_du")
-    assert sp_du * sp_du == sp_du
-    assert sp_du * (sp_fold + sp_ex) == 0
-    assert sp_du * sp_su == 0
     sp_ob = hint_witness("sp_ob")
     assert sp_ob * sp_ob == sp_ob
     assert sp_ob * (sp_fold + sp_ex) == 0
-    assert sp_ob * (sp_su + sp_du) == 0
+    assert sp_ob * sp_su == 0
     sp_te = hint_witness("sp_te")
     assert sp_te * sp_te == sp_te
     assert sp_te * (sp_fold + sp_ex) == 0
-    assert sp_te * (sp_su + sp_du) == 0
+    assert sp_te * sp_su == 0
     assert sp_te * sp_ob == 0
     sp_tp = hint_witness("sp_tp")
     assert sp_tp * sp_tp == sp_tp
     assert sp_tp * (sp_fold + sp_ex) == 0
-    assert sp_tp * (sp_su + sp_du) == 0
+    assert sp_tp * sp_su == 0
     assert sp_tp * (sp_ob + sp_te) == 0
     sp_bl = hint_witness("sp_bl")
     assert sp_bl * sp_bl == sp_bl
     assert sp_bl * (sp_fold + sp_ex) == 0
-    assert sp_bl * (sp_su + sp_du) == 0
+    assert sp_bl * sp_su == 0
     assert sp_bl * (sp_ob + sp_te + sp_tp) == 0
     sp_va = hint_witness("sp_va")
     assert sp_va * sp_va == sp_va
     assert sp_va * (sp_fold + sp_ex) == 0
-    assert sp_va * (sp_su + sp_du) == 0
+    assert sp_va * sp_su == 0
     assert sp_va * (sp_ob + sp_te) == 0
     assert sp_va * (sp_tp + sp_bl) == 0
     sp_ws = hint_witness("sp_ws")
     assert sp_ws * sp_ws == sp_ws
     assert sp_ws * (sp_fold + sp_ex) == 0
-    assert sp_ws * (sp_su + sp_du) == 0
+    assert sp_ws * sp_su == 0
     assert sp_ws * (sp_ob + sp_te) == 0
     assert sp_ws * (sp_tp + sp_bl) == 0
     assert sp_ws * sp_va == 0
     sp_rv = hint_witness("sp_rv")
     assert sp_rv * sp_rv == sp_rv
     assert sp_rv * (sp_fold + sp_ex) == 0
-    assert sp_rv * (sp_su + sp_du) == 0
+    assert sp_rv * sp_su == 0
     assert sp_rv * (sp_ob + sp_te) == 0
     assert sp_rv * (sp_tp + sp_bl) == 0
     assert sp_rv * (sp_va + sp_ws) == 0
-    # 16 + sp_fold + 4 sp_ex + 5 sp_su + 8 sp_du + 9 sp_ob + 10 sp_te + 11 sp_tp + 13 sp_bl + 14 sp_va + 15 sp_ws +
-    # 56 sp_rv: 16, 17, 20, 21, 24, 25, 26, 27, 29, 30, 31 or 40 (the field's sums of 010000 with 000001, 000100,
-    # 000101, 001000, 001001, 001010, 001011, 001101, 001110, 001111 or 111000).
-    sp_m = 16 + sp_fold + 4 * sp_ex + 5 * sp_su + 8 * sp_du + 9 * sp_ob + 10 * sp_te + 11 * sp_tp + 13 * sp_bl + 14 * sp_va + 15 * sp_ws + 56 * sp_rv
+    sp_vd = hint_witness("sp_vd")
+    assert sp_vd * sp_vd == sp_vd
+    assert sp_vd * (sp_fold + sp_ex) == 0
+    assert sp_vd * sp_su == 0
+    assert sp_vd * (sp_ob + sp_te) == 0
+    assert sp_vd * (sp_tp + sp_bl) == 0
+    assert sp_vd * (sp_va + sp_ws) == 0
+    assert sp_vd * sp_rv == 0
+    # 16 + sp_fold + 4 sp_ex + 5 sp_su + 9 sp_ob + 10 sp_te + 11 sp_tp + 13 sp_bl + 14 sp_va + 15 sp_ws + 56 sp_rv +
+    # 59 sp_vd: 16, 17, 20, 21, 25, 26, 27, 29, 30, 31, 40 or 43 (the field's sums of 010000 with 000001, 000100,
+    # 000101, 001001, 001010, 001011, 001101, 001110, 001111, 111000 or 111011).
+    sp_m = 16 + sp_fold + 4 * sp_ex + 5 * sp_su + 9 * sp_ob + 10 * sp_te + 11 * sp_tp + 13 * sp_bl + 14 * sp_va + 15 * sp_ws + 56 * sp_rv + 59 * sp_vd
     sp_j = hint_witness("sp_join")
     own_econ[GEN ** 0] = sp_m
     own_econ[GEN ** 1] = 0
@@ -354,7 +357,15 @@ const SOFI_SLOT: &str = r#"    # ---- the SoFi slot ----
         own_econ[GEN ** 7] = sp_cb[GEN ** 7]
     else:
         sp_o = StackBuf(6)
-        if sp_rv == 1:
+        if sp_vd == 1:
+            vd_f, vd_l, vd_i0, vd_i1, vd_o0, vd_o1 = vd_segment()
+            sp_o[0] = vd_f
+            sp_o[1] = vd_l
+            sp_o[2] = vd_i0
+            sp_o[3] = vd_i1
+            sp_o[4] = vd_o0
+            sp_o[5] = vd_o1
+        elif sp_rv == 1:
             rv_f, rv_l, rv_i0, rv_i1, rv_o0, rv_o1 = rv_segment()
             sp_o[0] = rv_f
             sp_o[1] = rv_l
@@ -418,14 +429,6 @@ const SOFI_SLOT: &str = r#"    # ---- the SoFi slot ----
             sp_o[3] = su_i1
             sp_o[4] = su_o0
             sp_o[5] = su_o1
-        elif sp_du == 1:
-            dq_f, dq_l, dq_i0, dq_i1, dq_o0, dq_o1 = dq_segment()
-            sp_o[0] = dq_f
-            sp_o[1] = dq_l
-            sp_o[2] = dq_i0
-            sp_o[3] = dq_i1
-            sp_o[4] = dq_o0
-            sp_o[5] = dq_o1
         elif sp_ex == 1:
             ex_f, ex_l, ex_i0, ex_i1, ex_o0, ex_o1 = ex_segment()
             sp_o[0] = ex_f
@@ -986,12 +989,13 @@ pub fn unified_guest() -> &'static Program {
     guest_of(GuestVersion::V1)
 }
 
+static FIRST: OnceLock<Program> = OnceLock::new();
+static SECOND: OnceLock<Program> = OnceLock::new();
+static THIRD: OnceLock<Program> = OnceLock::new();
+
 /// The program of `version`, compiled as [`unified_guest`] is: each is its own fixed point, and a proof of one
 /// verifies no proof of the other.
 pub fn guest_of(version: GuestVersion) -> &'static Program {
-    static FIRST: OnceLock<Program> = OnceLock::new();
-    static SECOND: OnceLock<Program> = OnceLock::new();
-    static THIRD: OnceLock<Program> = OnceLock::new();
     let guest = match version {
         GuestVersion::V1 => &FIRST,
         GuestVersion::V2 => &SECOND,
@@ -1002,19 +1006,30 @@ pub fn guest_of(version: GuestVersion) -> &'static Program {
         let _ = &THIRD;
         return guest_of(GuestVersion::V2);
     }
-    guest.get_or_init(|| {
-        // A guess at the guest's own size: right, it compiles once; wrong, one more round.
-        let mut guess = 20;
-        for _ in 0..8 {
-            let guest = compile_guest(version, guess);
-            let actual = guest.prog.len().trailing_zeros() as usize;
-            if actual == guess {
-                return Program::from(guest);
-            }
-            guess = actual;
+    guest.get_or_init(|| compile_program(version))
+}
+
+/// The first program's Fiat-Shamir IV, for a caller that checks it and keeps nothing: the program already held if a
+/// proof compiled it, else compiled here and dropped, the same bytes [`unified_guest`] holds.
+pub fn unified_guest_iv() -> [u8; 32] {
+    match FIRST.get() {
+        Some(held) => held.bytecode().fiat_shamir_iv(),
+        None => compile_program(GuestVersion::V1).bytecode().fiat_shamir_iv(),
+    }
+}
+
+fn compile_program(version: GuestVersion) -> Program {
+    // A guess at the guest's own size: right, it compiles once; wrong, one more round.
+    let mut guess = 20;
+    for _ in 0..8 {
+        let guest = compile_guest(version, guess);
+        let actual = guest.prog.len().trailing_zeros() as usize;
+        if actual == guess {
+            return Program::from(guest);
         }
-        panic!("the aggregation bytecode's self-referential compile did not converge");
-    })
+        guess = actual;
+    }
+    panic!("the aggregation bytecode's self-referential compile did not converge");
 }
 
 /// The guest's Fiat-Shamir IV as the two words a statement carries it in.

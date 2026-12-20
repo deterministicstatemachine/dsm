@@ -878,7 +878,6 @@ fn process_one_x_hi(
     n_lo_and_inner: usize,
     within_outer_mask: usize,
     b_med_counts: &[u8],
-    dead_from: usize,
     a_packed: &[u8],
     b_packed: &[u8],
     c_packed: &[u8],
@@ -893,10 +892,6 @@ fn process_one_x_hi(
 
     for x_outer_lo in 0..big_lo_size {
         let x_outer = x_outer_lo | (x_hi << n_lo);
-        // The windows of the blocks the padding leaves out.
-        if x_outer >= dead_from {
-            break;
-        }
         let within_hash_outer = x_outer & within_outer_mask;
         let n_b_med = b_med_counts[within_hash_outer] as usize;
         if n_b_med == 0 {
@@ -1018,13 +1013,6 @@ pub fn round1_shift_reduce_extract_c_packed_padded(
     let eq_hi = &eq.hi;
 
     let (within_outer_mask, b_med_counts) = build_b_med_counts(padding);
-    // The first window of the first block left out: a block is `within_outer_mask + 1` windows.
-    let dead_from = if padding.live_blocks == usize::MAX {
-        usize::MAX
-    } else {
-        assert!(padding.k_log >= K_SKIP + N_INNER, "blocks are left out whole windows at a time");
-        padding.live_blocks << (padding.k_log - K_SKIP - N_INNER)
-    };
 
     // One `WorkerState` per worker (it carries multi-KB scratch), folded over the
     // `x_hi` values that worker claims and combined at the end.
@@ -1039,7 +1027,6 @@ pub fn round1_shift_reduce_extract_c_packed_padded(
                 n_lo_and_inner,
                 within_outer_mask,
                 &b_med_counts,
-                dead_from,
                 a_packed,
                 b_packed,
                 c_packed,
@@ -1305,7 +1292,10 @@ mod tests {
             let dense = PaddingSpec::dense(m);
             let (dense_ab, dense_c) =
                 round1_shift_reduce_extract_c_packed_padded(&a_p, &b_p, &c_p, m, K_SKIP, &r, &table, &dense);
-            let padding = PaddingSpec::blocks(k_log, useful_bits);
+            let padding = PaddingSpec {
+                k_log,
+                useful_bits_per_block: useful_bits,
+            };
             let (padded_ab, padded_c) =
                 round1_shift_reduce_extract_c_packed_padded(&a_p, &b_p, &c_p, m, K_SKIP, &r, &table, &padding);
 

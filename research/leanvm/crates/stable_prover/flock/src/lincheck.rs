@@ -699,7 +699,7 @@ fn partial_fold_packed_z_gfni(
 /// for the given (m, k_log). Threads `useful_bits` through so the kernel
 /// can skip blocks past the useful region of each block (byte-identical to
 /// the dense path on honestly-padded witnesses).
-pub(crate) fn partial_fold_packed_z_best(
+fn partial_fold_packed_z_best(
     z_packed: &[u8],
     m: usize,
     k_log: usize,
@@ -1000,26 +1000,6 @@ pub fn prove_padded_capture_s_hat_v(
     x_ab: &QuirkyPoint,
     ps: &mut ProverState,
 ) -> LincheckClaim {
-    let n_log = m - k_log;
-    let mut fold_z =
-        |eq_x_outer: &[F128]| partial_fold_packed_z_best(z_packed, k_log + n_log.max(3), k_log, useful_bits, eq_x_outer);
-    prove_padded_folding_z(m, k_log, k_skip, useful_bits, circuit, x_ab, &mut fold_z, ps)
-}
-
-/// [`prove_padded_capture_s_hat_v`] with `fold_z` folding `z`'s stripe at the outer half: `fold_z(eq)` is
-/// `sum_i eq[i] z_i`, `z_i` instance `i`'s length-`k` bit vector, `eq` padded to eight instances. The only read of
-/// `z`, so a caller may build `z` there, a run of instances at a time.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn prove_padded_folding_z(
-    m: usize,
-    k_log: usize,
-    k_skip: usize,
-    useful_bits: usize,
-    circuit: &dyn LincheckCircuit,
-    x_ab: &QuirkyPoint,
-    fold_z: &mut dyn FnMut(&[F128]) -> Vec<F128>,
-    ps: &mut ProverState,
-) -> LincheckClaim {
     let k = 1usize << k_log;
     let n_log = m - k_log;
     assert!(m >= k_log);
@@ -1064,7 +1044,7 @@ pub(crate) fn prove_padded_folding_z(
     let mut z_vec = tracing::info_span!("Partial fold").in_scope(|| {
         let mut eq_x_outer = build_eq(&x_ab.x_outer);
         eq_x_outer.resize(eq_x_outer.len().max(8), F128::ZERO);
-        fold_z(&eq_x_outer)
+        partial_fold_packed_z_best(z_packed, k_log + n_log.max(3), k_log, useful_bits, &eq_x_outer)
     });
 
     let span = tracing::info_span!("Sumcheck").entered();

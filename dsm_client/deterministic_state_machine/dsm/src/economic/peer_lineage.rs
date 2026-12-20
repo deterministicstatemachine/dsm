@@ -4861,7 +4861,7 @@ mod tests {
         assert_eq!(sofi_program_iv(), SOFI_PROGRAM_IV);
         assert_eq!(
             SOFI_PROGRAM_IV,
-            "4f2304848c3f25d5c0c5f7fa1110306f9cbcf5e99932768a51c0f8ab1b1358d7"
+            "ca4b912961f29b070bba9e2bcce3761d2eacc3b4bf76f4d46d7d4cbda9c7e09c"
         );
         assert_eq!(econ_program_iv(), ECON_PROGRAM_IV);
         assert_ne!(SOFI_PROGRAM_IV, ECON_PROGRAM_IV);

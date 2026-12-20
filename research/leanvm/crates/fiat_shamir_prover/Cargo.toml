@@ -11,4 +11,3 @@ workspace = true
 [dependencies]
 verifier.workspace = true
 keccak256.workspace = true
-tracing.workspace = true

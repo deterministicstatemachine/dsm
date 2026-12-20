@@ -10,8 +10,8 @@ description = "Research: the values Core's binding of a SoFi conditional carry i
 [workspace]
 
 [dependencies]
-vault_step = { path = "../leanvm/crates/vault_step" }
-primitives = { package = "stable_primitives", path = "../leanvm/crates/stable_prover/primitives" }
+vault_step = { path = "../leanvm_econ/crates/vault_step" }
+primitives = { package = "stable_primitives", path = "../leanvm_econ/crates/stable_prover/primitives" }
 blake3 = { version = "1.8.7", default-features = false, features = ["pure"] }
 
 [profile.dev]
