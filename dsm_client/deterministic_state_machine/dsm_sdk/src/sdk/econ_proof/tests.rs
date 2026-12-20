@@ -38,6 +38,10 @@ fn the_two_engines_are_pinned_apart() {
     // computes it: the digest main's build gives.
     assert_eq!(engine::vault_program_iv(), engine::VAULT_PROGRAM_IV);
     assert_eq!(engine::econ_program_iv(), engine::ECON_PROGRAM_IV);
+    // The third program (SoFi conditional carries), pinned beside the second and the same digest Core pins.
+    assert_eq!(engine::sofi_program_iv(), engine::SOFI_PROGRAM_IV);
+    assert_eq!(engine::SOFI_PROGRAM_IV, dsm::economic::payer_carry::SOFI_PROGRAM_IV);
+    assert_ne!(engine::SOFI_PROGRAM_IV, engine::ECON_PROGRAM_IV);
     // The economic engine's own first program is not beta's vault program: e1 changed it, so a vault proof Core
     // makes is never a proof of either of the economic engine's programs.
     let e1_v1 = engine::hex(&econ_aggregation::guest_of(GuestVersion::V1).bytecode().fiat_shamir_iv());

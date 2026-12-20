@@ -42,6 +42,10 @@ pub const ECON_ENGINE_TAG: &[u8] = b"leanvm-e1";
 /// proves a faucet claim at any position, transfers, credits and burns of any token, token creation with its anchored
 /// policy, and the single-root SoFi steps (a setup, a market vault creation, an escrow vault creation).
 pub const ECON_PROGRAM_IV: &str = "e2991da8a2b620f20de3ec323c0fd5651f3295f9795c94fa3c80b70c4eedfddf";
+/// The third program (SoFi conditional carries and their ladder) under the economic engine, vendored from
+/// feat/sofi-proofs 53ace6dc6; the second program verifies its proofs as a step's conditional parent. Core pins the
+/// same digest (payer_carry.rs SOFI_PROGRAM_IV).
+pub const SOFI_PROGRAM_IV: &str = "4f2304848c3f25d5c0c5f7fa1110306f9cbcf5e99932768a51c0f8ab1b1358d7";
 /// Beta's vault engine: the crates Core links (research/leanvm), unchanged.
 pub const VAULT_ENGINE_TAG: &[u8] = b"leanvm-b3";
 /// Beta's vault program (the first program) under the vault engine.
@@ -54,6 +58,11 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 /// The economic program's IV as this build computes it (compiling the program the first time).
 pub fn econ_program_iv() -> String {
     hex(&econ_aggregation::guest_of(GuestVersion::V2).bytecode().fiat_shamir_iv())
+}
+
+/// The third program's IV as this build computes it (compiling the program the first time).
+pub fn sofi_program_iv() -> String {
+    hex(&econ_aggregation::guest_of(GuestVersion::V3).bytecode().fiat_shamir_iv())
 }
 
 /// Beta's vault program's IV as the vault engine this build links computes it. The program is compiled for the check
@@ -73,6 +82,10 @@ pub fn engines_pinned() -> Result<(), String> {
     let econ = econ_program_iv();
     if econ != ECON_PROGRAM_IV {
         return Err(format!("the economic program's IV is {econ}, not the pinned {ECON_PROGRAM_IV}"));
+    }
+    let sofi = sofi_program_iv();
+    if sofi != SOFI_PROGRAM_IV {
+        return Err(format!("the third program's IV is {sofi}, not the pinned {SOFI_PROGRAM_IV}"));
     }
     let vault = vault_program_iv();
     if vault != VAULT_PROGRAM_IV {

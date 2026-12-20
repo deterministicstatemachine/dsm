@@ -43,6 +43,8 @@ CA_KOWED0 = CA_KOWED0_PLACEHOLDER
 CA_KOWED1 = CA_KOWED1_PLACEHOLDER
 CA_KAUTH0 = CA_KAUTH0_PLACEHOLDER
 CA_KAUTH1 = CA_KAUTH1_PLACEHOLDER
+CA_NET0 = CA_NET0_PLACEHOLDER
+CA_NET1 = CA_NET1_PLACEHOLDER
 # P's parent reference's first four bytes as a cell: 00 3E 00 01 (a single-root claim), 00 3F 00 01 (conditional).
 CA_PREF_SINGLE = 16793088
 CA_PREF_COND = 16793344
@@ -553,8 +555,17 @@ def ca_carry(cv, ncg, own):
     # Realized or Void only: neither conformance nor the validation's setup checks Invalid.
     assert fs[GEN ** 19] == 0
     assert fs[GEN ** 20] == 0
+    # The setups' network (the register's history's, its claims' set) is the chain's pinned set, the set every leg's
+    # vault state is pinned to: Core's claim binds the canonical set of the committed network (economic/claim.rs
+    # `root_register_storage_set_id` 177, 234; economic/peer_lineage.rs 1244), the position's cells are under the
+    # register's pinned set (sofi/registration.rs `PositionCells::new`, `committed_set_id` 109-132), and a leg's vault
+    # state is pinned to P's set (sofi/validation.rs 2534, 2678, 2804).
+    assert fs[GEN ** 3] == ch[GEN ** 5]
+    assert fs[GEN ** 4] == ch[GEN ** 6]
     # The trader's parent, named by its fields: its history root (the one the setups' claims were read under) and its
-    # authority fact, opened: the key it proves is F's, for this register on this network.
+    # authority fact, opened: the key it proves is F's, for this register, on the network the build is for, named by
+    # its name's digest (Core's authority evidence names the network by name, `AuthorityFacts::network_id`; the
+    # register's history names it by its pinned set, the setups' network).
     hp = StackBuf(2)
     hint_witness(hp, "ca_history")
     assert hp[0] == fs[GEN ** 14]
@@ -568,8 +579,8 @@ def ca_carry(cv, ncg, own):
     for i in unroll(0, 4):
         assert fa[GEN ** (5 + i)] == cp[GEN ** (4 + i)]
         assert fa[GEN ** (13 + i)] == cp[GEN ** (22 + i)]
-    assert fa[GEN ** 11] == fs[GEN ** 3]
-    assert fa[GEN ** 12] == fs[GEN ** 4]
+    assert fa[GEN ** 11] == CA_NET0
+    assert fa[GEN ** 12] == CA_NET1
     au0, au1 = ss_hash(kb, fa, GEN ** (16 * 28))
     # The root after: C_q's realize root or its void root, as the prover says; the ladder's facts that decide which
     # are owed.

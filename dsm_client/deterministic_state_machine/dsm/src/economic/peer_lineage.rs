@@ -386,8 +386,7 @@ impl KeptPeerState {
             authority: carry.authority,
             claim: ParentCarriedClaim::SingleRoot { claim_ref },
         })
-    }
-}
+    }}
 
 /// The heads of its peers this receiver accepted and kept.
 pub trait KeptPeerStates {
@@ -443,6 +442,29 @@ pub trait ConditionalPositionResolver {
         parent: &ParentClaimRef,
         held: &SofiResolutionClaim,
     ) -> Result<(ValidatedEconomicRoot, AcceptedClaim), PeerLineageFailure>;
+
+    /// [`Self::resolve`], with what native resolution read of the position
+    /// handed back beside its answer, as data: the same reads and the same
+    /// answer (`sofi::resolve::Verifier::peer_position_read`). A conditional
+    /// carry of the position is bound to these readings
+    /// (`payer_carry::bind_to_conditional`). A resolver that hands back none
+    /// answers `None`, and no conditional carry binds through it.
+    fn resolve_read(
+        &self,
+        previous: &ValidatedEconomicRoot,
+        parent: &ParentClaimRef,
+        held: &SofiResolutionClaim,
+    ) -> Result<
+        (
+            ValidatedEconomicRoot,
+            AcceptedClaim,
+            Option<crate::sofi::resolve::PositionReading>,
+        ),
+        PeerLineageFailure,
+    > {
+        let (root, claim) = self.resolve(previous, parent, held)?;
+        Ok((root, claim, None))
+    }
 
     /// The same position of a wallet's OWN lineage, replayed by that wallet
     /// restored from its phrase (DSM Amendment A40): what [`Self::resolve`]
@@ -1176,6 +1198,18 @@ impl Verifier<'_> {
         position: u64,
         previous: &ValidatedEconomicRoot,
     ) -> Result<RegisteredEconomicClaim, PeerLineageFailure> {
+        Ok(self.final_claim_read(genesis, device_id, position, previous)?.0)
+    }
+
+    /// [`Self::final_claim`], with the exact bytes the cell holds: the same
+    /// read.
+    fn final_claim_read(
+        &self,
+        genesis: &[u8; 32],
+        device_id: &[u8; 32],
+        position: u64,
+        previous: &ValidatedEconomicRoot,
+    ) -> Result<(RegisteredEconomicClaim, Vec<u8>), PeerLineageFailure> {
         let cell = RootCell::new(
             genesis,
             device_id,
@@ -1189,9 +1223,10 @@ impl Verifier<'_> {
         match read_root_cell(&cell, &evidence) {
             Ok(CellReading::Held {
                 object,
+                value,
                 state: ChainState::Final,
                 ..
-            }) => Ok(object),
+            }) => Ok((object, value)),
             Ok(CellReading::Held {
                 state: ChainState::LeaderHeld | ChainState::Preserved,
                 ..
@@ -2003,6 +2038,36 @@ impl Verifier<'_> {
         let mut refusals = Vec::new();
         for record in candidates {
             self.count(|c| c.carries_checked += 1);
+            if record.starts_with(payer_carry::CONDITIONAL_CARRY_RECORD_MAGIC) {
+                if let StepRole::Source = role {
+                    // A credit's source is an online transfer, never a
+                    // conditional position (`ConditionalAt::Invalid`).
+                    return Err(invalid(format!(
+                        "position {position}: the credit's source is a conditional SoFi position"
+                    )));
+                }
+                match self.carried_conditional(kept, genesis, device_id, position, &record, kept_head.as_ref())? {
+                    Ok(()) => {
+                        // Accepted through its conditional carry: a
+                        // conditional position has no transition of its own
+                        // to answer with, as native resolution answers at an
+                        // offered conditional position (the peer is
+                        // mid-route); the payment after it is accepted
+                        // through its own carry, whose recursion verifies
+                        // this one as its conditional parent.
+                        return Err(PeerLineageFailure::Unresolved(format!(
+                            "peer {}/{} at position {position}: a conditional SoFi position, \
+                             accepted through its conditional carry, has no transition",
+                            encode_base32_crockford(genesis),
+                            encode_base32_crockford(device_id)
+                        )));
+                    }
+                    Err(refusal) => {
+                        refusals.push(refusal);
+                        continue;
+                    }
+                }
+            }
             let carried = match payer_carry::verified_carry(&record, genesis, device_id, position)
                 .and_then(|carried| continues_kept(&carried, kept_head.as_ref()).map(|()| carried))
             {
@@ -2024,7 +2089,8 @@ impl Verifier<'_> {
                 RegisteredEconomicClaim::SingleRoot(claim) => claim,
                 RegisteredEconomicClaim::ConditionalSofi(_) => {
                     refusals.push(CarryRefusal::NotACoveredDebit(format!(
-                        "position {position} holds a conditional SoFi claim"
+                        "position {position} holds a conditional SoFi claim: its carry is a \
+                         conditional carry"
                     )));
                     continue;
                 }
@@ -2159,6 +2225,203 @@ impl Verifier<'_> {
             1 => refusals.remove(0),
             _ => CarryRefusal::NoneBinds(refusals),
         }))
+    }
+
+    /// A conditional SoFi position `q` of `(genesis, device_id)` taken
+    /// through its conditional carry (the third program's mark 18; DSM
+    /// Amendment A47), from `record`, published under the payer's locator at
+    /// `q`:
+    ///
+    /// 1. the record is verified as a conditional carry owing nothing, of the
+    ///    payer at `q`, under the pinned third program, and held to the head
+    ///    this receiver kept (at `q` its root after, at `q - 1` its root
+    ///    before);
+    /// 2. the trader's parent carry at `q - 1` is one this check accepted, or
+    ///    the head kept there with its carry; nothing is read for it, and with
+    ///    neither the carry is refused;
+    /// 3. the claim final at `K_root(q)`, routed from the carry's root
+    ///    before, must be a conditional claim, named by the cell-entry id of
+    ///    the exact bytes the cell holds;
+    /// 4. the position is resolved natively from the parent's root and claim,
+    ///    exactly as Amendment A14 states it (`ConditionalPositionResolver`,
+    ///    the SoFi walk included and unchanged), and its readings handed back
+    ///    as data; a failure of native resolution keeps its own class;
+    /// 5. the carry is bound to those readings and to the parent carry
+    ///    (`payer_carry::bind_to_conditional`).
+    ///
+    /// Then the head at `q` is kept: the root the resolution selected, the
+    /// fulfillment its claim names, and the carry's history root and
+    /// authority fact, for the carry one position on. The outer `Err` is a
+    /// failure of a read or of native resolution; the inner one a refusal of
+    /// this record.
+    fn carried_conditional(
+        &self,
+        kept: &dyn KeptPeerStates,
+        genesis: &[u8; 32],
+        device_id: &[u8; 32],
+        q: u64,
+        record: &[u8],
+        kept_head: Option<&KeptPeerState>,
+    ) -> Result<Result<(), crate::economic::payer_carry::CarryRefusal>, PeerLineageFailure> {
+        use crate::economic::payer_carry::{
+            self, CarryRefusal, ComputedLegReading, ConditionalReading, SignedLegReading,
+        };
+        let (s, witness) = match payer_carry::verified_conditional_carry(record, genesis, device_id, q) {
+            Ok(verified) => verified,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if let Some(head) = kept_head {
+            let held = if head.economic_position == q {
+                head.economic_root == s.root
+            } else if head.economic_position.checked_add(1) == Some(q) {
+                head.economic_root == s.root_prev
+            } else {
+                head.economic_position < q
+            };
+            if (head.genesis, head.device_id) != (*genesis, *device_id) || !held {
+                return Ok(Err(CarryRefusal::NotTheKeptHead(format!(
+                    "the conditional carry at {q} does not continue the head kept at {}",
+                    head.economic_position
+                ))));
+            }
+        }
+
+        // The trader's parent carry at q - 1: accepted in this check, or kept
+        // with its carry. Nothing is read for it.
+        let Some(p) = q.checked_sub(1).filter(|p| *p > 0) else {
+            return Ok(Err(CarryRefusal::ParentNotCarried(format!(
+                "a conditional position at {q} follows the activation root"
+            ))));
+        };
+        let accepted_here = self
+            .accepted_carries
+            .borrow()
+            .iter()
+            .rev()
+            .find(|c| (c.genesis, c.device, c.position) == (*genesis, *device_id, p))
+            .cloned();
+        let (parent, parent_accepted) = match accepted_here {
+            Some(carry) => match carry.parent_carry() {
+                Ok(parent) => (
+                    parent,
+                    ParentClaimRef::SingleRoot {
+                        claim_ref: crate::sofi::derive::claim_ref(&carry.claim),
+                    },
+                ),
+                Err(refusal) => return Ok(Err(refusal)),
+            },
+            None => match self.kept_head(kept, genesis, device_id, p)? {
+                Some(head) if head.economic_position == p => match head.parent_carry() {
+                    Some(parent) => (parent, head.accepted),
+                    None => {
+                        return Ok(Err(CarryRefusal::ParentNotCarried(format!(
+                            "the head kept at {p} was kept without its carry"
+                        ))))
+                    }
+                },
+                _ => {
+                    return Ok(Err(CarryRefusal::ParentNotCarried(format!(
+                        "no carry at {p} was accepted in this check or kept"
+                    ))))
+                }
+            },
+        };
+        if parent.root != s.root_prev {
+            return Ok(Err(CarryRefusal::OtherParentRoot));
+        }
+
+        // The claim final at K_root(q), routed from the root before.
+        self.count(|c| c.routed_reads += 1);
+        let parent_root = authenticated_root(p, parent.root);
+        let (held, bytes) = match self.final_claim_read(genesis, device_id, q, &parent_root)? {
+            (RegisteredEconomicClaim::ConditionalSofi(held), bytes) => (held, bytes),
+            (RegisteredEconomicClaim::SingleRoot(_), _) => {
+                return Ok(Err(CarryRefusal::NotAConditionalPosition))
+            }
+        };
+
+        // Native resolution, A14 one hop, with its readings handed back.
+        let (root, accepted, reading) = self
+            .conditional
+            .resolve_read(&parent_root, &parent_accepted, &held)
+            .map_err(|failure| at_position(q, failure))?;
+        if root.economic_position() != q
+            || accepted.economic_position() != q
+            || accepted.genesis() != *genesis
+            || accepted.device_id() != *device_id
+        {
+            return Err(invalid(format!(
+                "position {q}: the conditional resolution answered for another coordinate"
+            )));
+        }
+        let Some(reading) = reading else {
+            return Ok(Err(CarryRefusal::NoConditionalReading(format!(
+                "position {q}: the resolver hands back no readings"
+            ))));
+        };
+        let computed = match reading
+            .release
+            .iter()
+            .filter_map(ComputedLegReading::of_release)
+            .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(computed) => computed,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let mut creations = Vec::with_capacity(reading.creations.len());
+        for (leg, t) in reading.creations.iter().enumerate() {
+            match t {
+                Some(t) => creations.push(*t),
+                None => return Ok(Err(CarryRefusal::OtherCreation { leg: leg as u8 })),
+            }
+        }
+        let n = ConditionalReading {
+            genesis: *genesis,
+            device: *device_id,
+            position: q,
+            held: &held,
+            claim_entry: crate::storage_cell::entry_digest(&bytes),
+            selected_root: root.economic_root(),
+            exercise_entry: reading.exercise_entry,
+            named_parent: reading.parent,
+            computed: &computed,
+            signed: reading.release.as_ref().and_then(SignedLegReading::of_release),
+            pinned_set: self.register.profile.storage_set_id,
+            creations: &creations,
+        };
+        if let Err(refusal) = payer_carry::bind_to_conditional(&s, &n, &parent, &witness) {
+            return Ok(Err(refusal));
+        }
+
+        let accepted = ParentClaimRef::Conditional {
+            fulfillment_id: held.fulfillment_id,
+        };
+        if let Some(head) = kept_head.filter(|head| head.economic_position == q) {
+            if head.accepted != accepted {
+                return Ok(Err(CarryRefusal::NotTheKeptHead(format!(
+                    "position {q} accepted another claim than the one kept there"
+                ))));
+            }
+        }
+        self.prove(
+            genesis,
+            device_id,
+            q,
+            &ChainPoint {
+                root,
+                accepted: Some(accepted),
+            },
+        );
+        self.keep_carry(
+            genesis,
+            device_id,
+            q,
+            KeptCarry {
+                history: s.history,
+                authority: s.authority,
+            },
+        );
+        Ok(Ok(()))
     }
 
     /// The head of `(genesis, device_id)` this receiver kept at the highest
@@ -4474,6 +4737,30 @@ mod tests {
         );
     }
 
+    /// The third program (SoFi conditional carries) is pinned beside the
+    /// second, and apart from it and from the economic engine's first.
+    #[test]
+    fn the_third_program_is_pinned_beside_the_second() {
+        use crate::economic::payer_carry::{
+            econ_program_iv, sofi_engine_pinned, sofi_program_iv, ECON_PROGRAM_IV, SOFI_PROGRAM_IV,
+        };
+        sofi_engine_pinned().expect("the pinned third program");
+        assert_eq!(sofi_program_iv(), SOFI_PROGRAM_IV);
+        assert_eq!(
+            SOFI_PROGRAM_IV,
+            "4f2304848c3f25d5c0c5f7fa1110306f9cbcf5e99932768a51c0f8ab1b1358d7"
+        );
+        assert_eq!(econ_program_iv(), ECON_PROGRAM_IV);
+        assert_ne!(SOFI_PROGRAM_IV, ECON_PROGRAM_IV);
+        let first: String = econ_aggregation::guest_of(econ_aggregation::GuestVersion::V1)
+            .bytecode()
+            .fiat_shamir_iv()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(first, "7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa1ac798b4f21b38d6");
+    }
+
     /// What a carry states, for the kept-head checks.
     fn carried(position: u64, root_prev: [u8; 32], root: [u8; 32]) -> crate::economic::payer_carry::CarriedState {
         crate::economic::payer_carry::CarriedState {
@@ -4501,6 +4788,129 @@ mod tests {
                 claim_ref: [0xC0; 32],
             },
         )
+    }
+
+    /// A payment after a resolved SoFi position continues the conditional
+    /// head kept at q as a payment continues a single-root head: its root
+    /// before is the root q selected; another root, a head kept past it, or
+    /// another register's head is refused (`sofi_after_resolved.bin`: T's
+    /// payments, from the state Core kept at q and at P).
+    #[test]
+    fn a_payment_after_a_resolved_position_continues_the_conditional_head_kept() {
+        use crate::economic::payer_carry::CarryRefusal;
+        let f = econ_vault_step::econ::vector_fields(include_bytes!(
+            "../../../../../research/leanvm_econ/vectors/sofi_after_resolved.bin"
+        ))
+        .expect("Core's vector");
+        let d32 = |b: &[u8]| -> [u8; 32] { b.try_into().expect("32 bytes") };
+        let at = |b: &[u8]| u64::from_be_bytes(b.try_into().expect("a position"));
+        for row in ["k_route_pay", "r_a_wins_pay", "s_a_win_pay"] {
+            let get = |k: &str| f[format!("{row}_{k}").as_str()];
+            let (g, d) = (d32(get("genesis")), d32(get("device")));
+            let q = at(get("position_prev"));
+            let root_q = d32(get("root_prev"));
+            let mut carried = carried(q + 1, root_q, d32(get("root")));
+            carried.genesis = g;
+            carried.device = d;
+            let head = |position, root| {
+                KeptPeerState::rehydrate_kept(
+                    g,
+                    d,
+                    position,
+                    root,
+                    ParentClaimRef::Conditional {
+                        fulfillment_id: [0xF0; 32],
+                    },
+                )
+            };
+            let at_p = KeptPeerState::rehydrate_kept(
+                g,
+                d,
+                at(get("kept_position")),
+                d32(get("kept_root")),
+                ParentClaimRef::SingleRoot {
+                    claim_ref: [0xC0; 32],
+                },
+            );
+            assert_eq!(at(get("kept_position")) + 1, q, "{row}: P is one before q");
+            let got = [
+                continues_kept(&carried, Some(&head(q, root_q))),
+                continues_kept(&carried, Some(&at_p)),
+                continues_kept(&carried, None),
+            ];
+            assert_eq!(got, [Ok(()), Ok(()), Ok(())], "{row}");
+            assert_eq!(
+                continues_kept(&carried, Some(&head(q, [0xEE; 32]))),
+                Err(CarryRefusal::NotTheKeptHead(format!(
+                    "the root before position {} is not the one kept at {q}",
+                    q + 1
+                ))),
+                "{row}"
+            );
+            assert_eq!(
+                continues_kept(&carried, Some(&head(q + 2, root_q))),
+                Err(CarryRefusal::NotTheKeptHead(format!(
+                    "the head kept at {} is past the carry's position {}",
+                    q + 2,
+                    q + 1
+                ))),
+                "{row}"
+            );
+            let other = KeptPeerState::rehydrate_kept(
+                [0x77; 32],
+                d,
+                q,
+                root_q,
+                ParentClaimRef::Conditional {
+                    fulfillment_id: [0xF0; 32],
+                },
+            );
+            assert_eq!(
+                continues_kept(&carried, Some(&other)),
+                Err(CarryRefusal::NotTheKeptHead(
+                    "the kept head is of another register".into()
+                )),
+                "{row}"
+            );
+        }
+    }
+
+    /// A resolver that hands back no readings of a position (the trait's
+    /// default) answers none, so no conditional carry binds through it.
+    #[test]
+    fn a_resolver_without_readings_hands_back_none() {
+        struct Plain;
+        impl ConditionalPositionResolver for Plain {
+            fn resolve(
+                &self,
+                _previous: &ValidatedEconomicRoot,
+                _parent: &ParentClaimRef,
+                _held: &SofiResolutionClaim,
+            ) -> Result<(ValidatedEconomicRoot, AcceptedClaim), PeerLineageFailure> {
+                Ok((
+                    ValidatedEconomicRoot::from_resolved_sofi_position(5, [0x05; 32]),
+                    AcceptedClaim::from_resolved_sofi_position(PEER_G, peer_d(), 5, [0xC5; 32]),
+                ))
+            }
+            fn replay(
+                &self,
+                _previous: &ValidatedEconomicRoot,
+                _parent: &ParentClaimRef,
+                _held: &SofiResolutionClaim,
+            ) -> Result<crate::sofi::lineage::ResolvedAdvance, PeerLineageFailure> {
+                Err(PeerLineageFailure::Unresolved("not decided".into()))
+            }
+        }
+        let previous = authenticated_root(4, [0x04; 32]);
+        let parent = ParentClaimRef::SingleRoot {
+            claim_ref: [0xC0; 32],
+        };
+        let (root, claim, reading) = Plain
+            .resolve_read(&previous, &parent, &conditional_claim(5))
+            .expect("the resolver's own answer");
+        assert_eq!((root.economic_position(), root.economic_root()), (5, [0x05; 32]));
+        assert_eq!(claim.economic_position(), 5);
+        assert_eq!(reading, None);
     }
 
     /// A carry is held to the head this receiver kept of the payer: at the

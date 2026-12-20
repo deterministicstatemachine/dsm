@@ -501,12 +501,32 @@ fn the_economic_program_is_pinned() {
 /// ladder's head at state cells 30-31, and the signed terms ingest (`ld_terms`) holds it to the K_verdict and query it
 /// takes. 348,853 instructions (354,832 compiled for 2^19). Was
 /// c49b92408eacc1bb0f2c95649f589e3a63f6cf653367a0ebb5f60f65d1ff6275.
+///
+/// Re-pinned for the authority fact's network: the carry holds it to the named network's digest
+/// (`facts::network(facts::NETWORK)`, constants `CA_NET`), as V2's `authority_fact_of` and Core's authority evidence
+/// name it (`AuthorityFacts::network_id`, the network's name, held to the network verified and mapped to its pinned
+/// set in `peer_lineage`), no longer to the setups' network (the register's pinned set, the network V2's carry
+/// states). 348,857 instructions (354,836 compiled for 2^19). Was
+/// a84fa07d8eb2d687946f58e845074cd18e6e88c41b209d807f01d6f9afe939ea.
+///
+/// Re-pinned for the setups' network: the carry holds it (the register's history's network, its claims' set) to the
+/// chain's pinned set, the set every leg's vault state is pinned to, as Core ties them (the claim binds the canonical
+/// set of the committed network, economic/claim.rs `root_register_storage_set_id` 177, 234, economic/peer_lineage.rs
+/// 1244; the position's cells under the register's pinned set, sofi/registration.rs 109-132; a leg's vault state
+/// pinned to P's set, sofi/validation.rs 2534, 2678, 2804). 348,857 instructions (354,836 compiled for 2^19): the two
+/// equalities cost no instruction. Was 909c8a3395c788cdf3fc87735602e42ffcf8cb3f68bfe6b03166b5280eaca2a6.
+///
+/// Re-pinned for the trader's parent made mandatory (`cross.rs` `XN_PARENT`, `CA_PCHECK`): the first leg's values
+/// node always verifies the trader's parent carry as a second child (`pq_on == 1`), and the carry always holds the
+/// parent the chain states to its own fields (`pc_on == 1`), so a carry without its trader's parent, or with another
+/// register's carry, is refused by constraint. 348,853 instructions (354,832 compiled for 2^19). Was
+/// fd4fc6152cbf3a0fc10d6d4207fa6576746002de3e6aa1138ebbbf6a6d36598a.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "a84fa07d8eb2d687946f58e845074cd18e6e88c41b209d807f01d6f9afe939ea";
+const THIRD_PROGRAM_IV: &str = "4f2304848c3f25d5c0c5f7fa1110306f9cbcf5e99932768a51c0f8ab1b1358d7";
 
 const SECOND_PROGRAM_IV: &str = "e2991da8a2b620f20de3ec323c0fd5651f3295f9795c94fa3c80b70c4eedfddf";
 

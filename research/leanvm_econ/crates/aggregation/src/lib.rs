@@ -66,6 +66,8 @@ mod sofi_carry_tests;
 #[cfg(test)]
 mod sofi_ladder_tests;
 #[cfg(test)]
+mod sofi_trader_tests;
+#[cfg(test)]
 mod sofi_size;
 #[cfg(test)]
 mod tests;

@@ -65,6 +65,13 @@ pub const ECON_ENGINE_TAG: &[u8] = b"leanvm-e1";
 /// (a setup, a market vault creation, an escrow vault creation), so that every
 /// single-root step kind a payer's lineage holds has a carry.
 pub const ECON_PROGRAM_IV: &str = "e2991da8a2b620f20de3ec323c0fd5651f3295f9795c94fa3c80b70c4eedfddf";
+/// The third program (SoFi conditional positions: the conditional carry,
+/// mark 18, and the ladder that discharges it) under the economic engine:
+/// the Fiat-Shamir digest of its bytecode, as vendored from feat/sofi-proofs
+/// 53ace6dc6 (the trader's parent mandatory). The second program verifies a
+/// proof of this one as a step's conditional parent and recomputes its
+/// bytecode claim against this program, so the two pins move together.
+pub const SOFI_PROGRAM_IV: &str = "4f2304848c3f25d5c0c5f7fa1110306f9cbcf5e99932768a51c0f8ab1b1358d7";
 
 /// Why a payer's carry is refused. Each is a refusal: the step is not
 /// accepted through that carry, and nothing accepts it without one.
@@ -181,6 +188,15 @@ pub enum CarryRefusal {
     /// W's creation step statement for this leg of P is not the one the
     /// owner's verified carry names (or P has no such leg).
     OtherCreation { leg: u8 },
+    /// The position holds a single-root claim where a conditional carry was
+    /// offered for it.
+    NotAConditionalPosition,
+    /// No carry this receiver accepted or kept stands for the trader's parent
+    /// at `q - 1` (nothing is read for it).
+    ParentNotCarried(String),
+    /// Native resolution handed back no readings of the position to bind the
+    /// conditional carry to.
+    NoConditionalReading(String),
 }
 
 impl core::fmt::Display for CarryRefusal {
@@ -297,6 +313,18 @@ impl core::fmt::Display for CarryRefusal {
                 f,
                 "W's creation for leg {leg} is not the one the owner's verified carry names"
             ),
+            Self::NotAConditionalPosition => write!(
+                f,
+                "a conditional carry offered for a position holding a single-root claim"
+            ),
+            Self::ParentNotCarried(why) => write!(
+                f,
+                "no accepted or kept carry stands for the trader's parent: {why}"
+            ),
+            Self::NoConditionalReading(why) => write!(
+                f,
+                "native resolution handed back no readings to bind the conditional carry to: {why}"
+            ),
             Self::NoneBinds(each) => {
                 write!(f, "no carry under the payer's locator binds:")?;
                 for refusal in each {
@@ -320,6 +348,34 @@ pub fn econ_program_iv() -> String {
     hex(&econ_aggregation::guest_of(GuestVersion::V2)
         .bytecode()
         .fiat_shamir_iv())
+}
+
+/// The third program's digest as this build computes it (compiling the
+/// program the first time).
+pub fn sofi_program_iv() -> String {
+    hex(&econ_aggregation::guest_of(GuestVersion::V3)
+        .bytecode()
+        .fiat_shamir_iv())
+}
+
+/// Whether this build's third program is the pinned one (and its engine and
+/// second program, [`engine_pinned`]), checked once per process: no
+/// conditional carry is verified otherwise.
+pub fn sofi_engine_pinned() -> Result<(), CarryRefusal> {
+    engine_pinned()?;
+    static PINNED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    PINNED
+        .get_or_init(|| {
+            let iv = sofi_program_iv();
+            if iv != SOFI_PROGRAM_IV {
+                return Err(format!(
+                    "the third program's digest is {iv}, not the pinned {SOFI_PROGRAM_IV}"
+                ));
+            }
+            Ok(())
+        })
+        .clone()
+        .map_err(CarryRefusal::EngineNotPinned)
 }
 
 /// Whether this build's economic engine and program are the pinned ones,
@@ -1410,6 +1466,122 @@ pub fn bind_to_conditional(
     Ok(())
 }
 
+/// A conditional carry record's leading bytes: what it is and its layout's
+/// version. The conditional carry (the third program's claims and proof)
+/// follows, length-prefixed, then W's preimage, length-prefixed: the pinned
+/// set and each leg's `T` (zeros for an absent second leg), 96 bytes.
+pub const CONDITIONAL_CARRY_RECORD_MAGIC: &[u8] = b"DSM/economic-proof/conditional-carry-record/v1";
+
+/// A conditional carry record's carry and W's preimage, decoded, not
+/// verified.
+pub fn decode_conditional_carry_record(
+    bytes: &[u8],
+) -> Result<(EconomicClaims, AggregateProof, ConditionalWitness), CarryRefusal> {
+    let refused = |why: &str| CarryRefusal::NotACarryRecord(why.to_string());
+    let mut rest = bytes
+        .strip_prefix(CONDITIONAL_CARRY_RECORD_MAGIC)
+        .ok_or_else(|| refused("its leading bytes are not a conditional carry record's"))?;
+    let mut node = take(&mut rest).ok_or_else(|| refused("the record is cut short"))?;
+    let witness = take(&mut rest).ok_or_else(|| refused("the record's W is cut short"))?;
+    if !rest.is_empty() {
+        return Err(refused("the record has bytes past its W"));
+    }
+    if witness.len() != 32 * (1 + CONDITIONAL_MAX_LEGS) {
+        return Err(refused("the record's W is not a pinned set and two creations"));
+    }
+    let claims = take(&mut node).ok_or_else(|| refused("the carry's claims are cut short"))?;
+    let proof = take(&mut node).ok_or_else(|| refused("the carry's proof is cut short"))?;
+    if !node.is_empty() {
+        return Err(refused("the carry has bytes past its proof"));
+    }
+    let claims = EconomicClaims::from_bytes(claims)
+        .ok_or_else(|| refused("the carry's claims do not decode"))?;
+    let proof = AggregateProof::from_bytes_of(GuestVersion::V3, proof)
+        .ok_or_else(|| refused("the carry's proof does not decode"))?;
+    let d = |at: usize| -> D32 {
+        let mut out = D32::default();
+        out.copy_from_slice(&witness[at..at + 32]);
+        out
+    };
+    Ok((
+        claims,
+        proof,
+        ConditionalWitness {
+            pinned_set: d(0),
+            creations: [d(32), d(64)],
+        },
+    ))
+}
+
+/// A conditional carry record verified as a conditional carry (the third
+/// program's mark 18) owing nothing, of `(genesis, device)` at `position`,
+/// under the pinned engine and third program: what it states, and W's
+/// preimage it carries. The cheap checks come first; the proof is verified
+/// last. Binding it to the position is [`bind_to_conditional`]'s.
+pub fn verified_conditional_carry(
+    record: &[u8],
+    genesis: &D32,
+    device: &D32,
+    position: u64,
+) -> Result<(ConditionalCarryStatement, ConditionalWitness), CarryRefusal> {
+    sofi_engine_pinned()?;
+    let (claims, proof, witness) = decode_conditional_carry_record(record)?;
+    let s = claims
+        .economic
+        .ok_or_else(|| CarryRefusal::NotAConditionalCarry("it states no economic statement".into()))?;
+    if s.kind != EconomicKind::SofiCarry {
+        return Err(CarryRefusal::NotAConditionalCarry(format!("it states a {:?}", s.kind)));
+    }
+    if !all_zero(&s.owed) {
+        return Err(CarryRefusal::OwesFacts);
+    }
+    if s.genesis != *genesis {
+        return Err(CarryRefusal::OtherRegister);
+    }
+    if s.device != *device {
+        return Err(CarryRefusal::OtherDevice);
+    }
+    if s.position != position {
+        return Err(CarryRefusal::OtherPosition {
+            carry: s.position,
+            debit: position,
+        });
+    }
+    if !proof.verify_sofi(&claims) {
+        return Err(CarryRefusal::DoesNotVerify);
+    }
+    Ok((ConditionalCarryStatement::of(&s), witness))
+}
+
+impl ConditionalCarryStatement {
+    /// The statement the third program writes in the economic slot, field for
+    /// field (its kind as its mark).
+    pub fn of(s: &econ_aggregation::EconomicStatement) -> Self {
+        Self {
+            mark: s.kind.mark(),
+            network: s.network,
+            genesis: s.genesis,
+            device: s.device,
+            position: s.position,
+            root_prev: s.root_prev,
+            root: s.root,
+            claim_prev: s.claim_prev,
+            proof_prev: s.proof_prev,
+            operation: s.operation,
+            witness: s.witness,
+            anchors: s.anchors,
+            manifest: s.manifest,
+            authority: s.authority,
+            parent: s.parent,
+            proof: s.proof,
+            claim: s.claim,
+            owed: s.owed,
+            history: s.history,
+            keys: s.keys,
+        }
+    }
+}
+
 /// A carry a receiver accepted a payer's step through: what it keeps of it,
 /// so that a later proof of its own (a credit's) can name it, and a later
 /// conditional carry of the payer one position on can be bound to it.
@@ -2436,5 +2608,256 @@ mod sofi_step_tests {
             Err(CarryRefusal::OtherCreation { leg: 1 })
         );
         assert_eq!(bind_leg_creations(&w([t1, D32::default()]), &[]), Err(CarryRefusal::OtherCreation { leg: 0 }));
+    }
+}
+
+#[cfg(test)]
+mod after_resolved_tests {
+    //! The trader's payment after a resolved SoFi position, bound to the
+    //! carry it is accepted through (`sofi_after_resolved.bin`, vendored with
+    //! the economic engine from research/reserve_vectors at feat/sofi-proofs
+    //! 53ace6dc6): the routes' trader T pays O 1,000 of O's token at q + 1
+    //! after k_route (q 5), r_a_wins and s_a_win (q 8), each payment built by
+    //! Core's producer and accepted by Core from the state kept at P with q
+    //! resolved natively, and again from the state kept at q. The carry is a
+    //! second-program carry whose parent is the discharged conditional carry
+    //! at q (the second program verifies it inside its recursion, research
+    //! build `sofi_trader_tests::pay_after`): it names q's claim as the
+    //! conditional carry names it, by the cell-entry id of the 0x007A bytes
+    //! K_root(q) holds, and its root before is the root q selected.
+    use super::*;
+    use std::collections::BTreeMap;
+
+    const VECTOR: &[u8] =
+        include_bytes!("../../../../../research/leanvm_econ/vectors/sofi_after_resolved.bin");
+    const ROWS: [&str; 3] = ["k_route_pay", "r_a_wins_pay", "s_a_win_pay"];
+
+    type Fields = BTreeMap<&'static str, &'static [u8]>;
+
+    fn fields() -> Fields {
+        vs::econ::vector_fields(VECTOR).expect("Core's vector")
+    }
+
+    fn field(f: &Fields, row: &str, name: &str) -> &'static [u8] {
+        match f.get(format!("{row}_{name}").as_str()) {
+            Some(value) => value,
+            None => panic!("no {row}_{name}"),
+        }
+    }
+
+    fn d32(bytes: &[u8]) -> D32 {
+        bytes.try_into().expect("32 bytes")
+    }
+
+    fn u64_of(bytes: &[u8]) -> u64 {
+        u64::from_be_bytes(bytes.try_into().expect("a position"))
+    }
+
+    fn objects(f: &Fields, row: &str) -> DebitObjects<'static> {
+        DebitObjects {
+            network: f["network"],
+            claim: field(f, row, "claim"),
+            manifest: field(f, row, "manifest"),
+            witness: field(f, row, "witness"),
+            successor: field(f, row, "successor"),
+            authority: field(f, row, "authority"),
+        }
+    }
+
+    /// What the honest carry of the payment states: T's register at q + 1,
+    /// the root q selected before it and the payment's root after, q's claim
+    /// as the conditional parent names it (the cell-entry id of the bytes
+    /// K_root(q) holds), the payment's claim, and the credit terms its own
+    /// objects give.
+    fn carried(f: &Fields, row: &str) -> CarriedState {
+        let d = objects(f, row);
+        let (genesis, device) = (d32(field(f, row, "genesis")), d32(field(f, row, "device")));
+        let root_prev = d32(field(f, row, "root_prev"));
+        let q = u64_of(field(f, row, "position_prev"));
+        let inputs = vs::econ::StepInputs {
+            network: d.network,
+            storage_set_id: d32(f["storage_set_id"]),
+            genesis,
+            device,
+            position_prev: q,
+            root_prev,
+            claim: d.claim,
+            manifest: d.manifest,
+            witness: d.witness,
+            successor: d.successor,
+            authority: d.authority,
+        };
+        let step = match vs::econ::debit_step_unsigned(&inputs) {
+            Ok(step) => step,
+            Err(e) => panic!("{row}: Core's step: {e:?}"),
+        };
+        CarriedState {
+            register_set: d32(f["storage_set_id"]),
+            genesis,
+            device,
+            position: q + 1,
+            root_prev,
+            root: d32(field(f, row, "root")),
+            claim_prev: crate::storage_cell::entry_digest(field(f, row, "q_claim")),
+            claim: crate::storage_cell::entry_digest(d.claim),
+            terms: vs::econ_program::credit_terms(&step, q, &root_prev),
+            history: [0x0F; 32],
+            authority: [0x10; 32],
+        }
+    }
+
+    /// Each payment Core accepted after a resolved position binds the carry
+    /// that states it.
+    #[test]
+    fn a_payment_after_a_resolved_position_binds_its_carry() {
+        let f = fields();
+        assert_eq!(f["rows"], ROWS.join(",").as_bytes());
+        for row in ROWS {
+            assert_eq!(field(&f, row, "kind"), b"debit", "{row}");
+            assert_eq!(field(&f, row, "verdict"), b"accepted", "{row}");
+            assert_eq!(bind_to_debit(&carried(&f, row), &objects(&f, row)), Ok(()), "{row}");
+        }
+    }
+
+    /// A carry differing from the payment in any field it is bound to is
+    /// refused by that field's name.
+    #[test]
+    fn a_payment_carry_differing_in_each_bound_field_is_refused_by_name() {
+        let f = fields();
+        for row in ROWS {
+            let honest = carried(&f, row);
+            let other = [0xEE; 32];
+            let with = |change: &dyn Fn(&mut CarriedState)| {
+                let mut c = honest.clone();
+                change(&mut c);
+                bind_to_debit(&c, &objects(&f, row))
+            };
+            let got = vec![
+                with(&|c| c.claim = other),
+                with(&|c| c.genesis = other),
+                with(&|c| c.device = other),
+                with(&|c| c.position += 1),
+                with(&|c| c.register_set = other),
+                with(&|c| c.root_prev = other),
+                with(&|c| c.root = other),
+                with(&|c| c.terms = other),
+            ];
+            let want = vec![
+                Err(CarryRefusal::OtherClaim),
+                Err(CarryRefusal::OtherClaim),
+                Err(CarryRefusal::OtherClaim),
+                Err(CarryRefusal::OtherClaim),
+                Err(CarryRefusal::OtherRegisterSet),
+                Err(CarryRefusal::OtherRootBefore),
+                Err(CarryRefusal::OtherRoot),
+                Err(CarryRefusal::OtherSourceFact),
+            ];
+            assert_eq!(got, want, "{row}");
+            // Another payment's objects under this payment's carry.
+            let next = ROWS[(ROWS.iter().position(|r| *r == row).expect("a row") + 1) % ROWS.len()];
+            assert_eq!(
+                bind_to_debit(&honest, &objects(&f, next)),
+                Err(CarryRefusal::OtherClaim),
+                "{row} carry, {next} objects"
+            );
+        }
+    }
+
+    /// How q's claim is named on each side. The conditional carry, and the
+    /// payment's carry after it, name it by the cell-entry id of the exact
+    /// 0x007A bytes K_root(q) holds (the third program's
+    /// `sofi_claim_program::resolve`, `h(cell-entry || 0 || bytes)`, Core's
+    /// `storage_cell::entry_digest`); Core accepts at q the claim `C_q =
+    /// derive::resolution_claim(P, F)` decoded from those bytes, keeps it as
+    /// `ParentClaimRef::Conditional { fulfillment_id }`, recognizes it at the
+    /// cell by `entry_digest(CCB(C_q))` and references it by
+    /// `claim_ref(CCB(C_q))`. The three digests are of two byte strings (the
+    /// authorized pair F ‖ P, and the derived C_q), so none is computed from
+    /// another, nor from the fulfillment id alone: they are tied only through
+    /// the bytes at K_root(q).
+    #[test]
+    fn q_is_named_by_the_entry_id_of_the_bytes_at_its_root_cell() {
+        use crate::economic::claim_envelope::{
+            decode_registered_economic_claim, RegisteredEconomicClaim,
+        };
+        let f = fields();
+        for row in ROWS {
+            let bytes = field(&f, row, "q_claim");
+            let carried = carried(&f, row);
+            assert_eq!(
+                carried.claim_prev,
+                vs::reference::h(vs::econ::TAG_CELL_ENTRY, &[bytes]),
+                "{row}: the third program's claim id is Core's cell-entry id"
+            );
+            let RegisteredEconomicClaim::ConditionalSofi(c_q) =
+                decode_registered_economic_claim(bytes).expect("Core decodes q's claim")
+            else {
+                panic!("{row}: q holds no conditional claim");
+            };
+            let q = u64_of(field(&f, row, "position_prev"));
+            assert_eq!((c_q.genesis, c_q.device_id, c_q.position), (carried.genesis, carried.device, q));
+            assert_eq!(c_q.realize_root, carried.root_prev, "{row}: q realized");
+            let derived = c_q.encode();
+            assert_eq!(
+                crate::sofi::derive::claim_ref(&derived),
+                d32(field(&f, row, "q_claim_id")),
+                "{row}: the claim Core accepted at q"
+            );
+            let identity = crate::storage_cell::entry_digest(&derived);
+            assert_ne!(identity, carried.claim_prev, "{row}");
+            assert_ne!(crate::sofi::derive::claim_ref(&derived), carried.claim_prev, "{row}");
+            assert_ne!(c_q.fulfillment_id, carried.claim_prev, "{row}");
+        }
+    }
+
+    /// A conditional carry record is refused by name when its bytes are not
+    /// one: another record's magic, cut short, bytes past its W, a W that is
+    /// not a pinned set and two creations, claims that do not decode.
+    #[test]
+    fn bytes_that_are_no_conditional_carry_record_are_refused_by_name() {
+        let field = |b: &[u8]| {
+            let mut out = (b.len() as u32).to_be_bytes().to_vec();
+            out.extend_from_slice(b);
+            out
+        };
+        let record = |node: &[u8], w: &[u8], tail: &[u8]| {
+            let mut r = CONDITIONAL_CARRY_RECORD_MAGIC.to_vec();
+            r.extend(field(node));
+            r.extend(field(w));
+            r.extend_from_slice(tail);
+            r
+        };
+        let mut node = field(b"claims");
+        node.extend(field(b"proof"));
+        let refused = |why: &str| Err(CarryRefusal::NotACarryRecord(why.into()));
+        let mut v2 = CARRY_RECORD_MAGIC.to_vec();
+        v2.extend(field(&node));
+        let got = [
+            decode_conditional_carry_record(&v2).map(|_| ()),
+            decode_conditional_carry_record(CONDITIONAL_CARRY_RECORD_MAGIC).map(|_| ()),
+            decode_conditional_carry_record(&record(&node, &[0; 96], b"x")).map(|_| ()),
+            decode_conditional_carry_record(&record(&node, &[0; 64], b"")).map(|_| ()),
+            decode_conditional_carry_record(&record(&node, &[0; 96], b"")).map(|_| ()),
+        ];
+        assert_eq!(
+            got,
+            [
+                refused("its leading bytes are not a conditional carry record's"),
+                refused("the record is cut short"),
+                refused("the record has bytes past its W"),
+                refused("the record's W is not a pinned set and two creations"),
+                refused("the carry's claims do not decode"),
+            ]
+        );
+        // A second-program carry record offered as a conditional one, and the
+        // other way round, is refused by its magic.
+        assert_eq!(
+            verified_conditional_carry(&v2, &[1; 32], &[2; 32], 5).map(|_| ()),
+            refused("its leading bytes are not a conditional carry record's")
+        );
+        assert_eq!(
+            verified_carry(&record(&node, &[0; 96], b""), &[1; 32], &[2; 32], 5).map(|_| ()),
+            refused("its leading bytes are not a carry record's")
+        );
     }
 }

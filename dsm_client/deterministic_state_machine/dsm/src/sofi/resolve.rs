@@ -3508,6 +3508,25 @@ impl<R: SofiReads + ?Sized> crate::economic::peer_lineage::ConditionalPositionRe
         Ok((advanced.root, advanced.claim))
     }
 
+    fn resolve_read(
+        &self,
+        previous: &crate::economic::lineage::ValidatedEconomicRoot,
+        parent: &ParentClaimRef,
+        held: &SofiResolutionClaim,
+    ) -> Result<
+        (
+            crate::economic::lineage::ValidatedEconomicRoot,
+            AcceptedClaim,
+            Option<PositionReading>,
+        ),
+        PeerLineageFailure,
+    > {
+        let (advanced, reading) = self
+            .after(previous, parent)
+            .peer_position_read(previous, parent, held)?;
+        Ok((advanced.root, advanced.claim, Some(reading)))
+    }
+
     fn replay(
         &self,
         previous: &crate::economic::lineage::ValidatedEconomicRoot,
@@ -3755,11 +3774,30 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
                     Unresolved(format!("position {q}: the facts: {why:?}"))
                 }
             })?;
+        // Each leg's vault's creation as the owner's verified carry names it:
+        // the statement the genesis this verifier accepted for the leg holds,
+        // from the geneses it already accepted building the chains above
+        // (nothing is read for it); none for a leg whose genesis it holds
+        // without one.
+        let creations = {
+            let memo = self.accepted.lock().map_err(|e| {
+                Incomplete(format!("position {q}: the accepted geneses: {e}"))
+            })?;
+            precommit
+                .legs()
+                .iter()
+                .map(|leg| {
+                    accepted_for(&*memo, &leg.vault_id)
+                        .and_then(|genesis| genesis.owner_statement().copied())
+                })
+                .collect()
+        };
         Ok(PositionFacts {
             reading: PositionReading {
                 exercise_entry,
                 parent: *precommit.parent_claim_ref(),
                 release,
+                creations,
             },
             precommit,
             fulfillment: fulfillment.body,
@@ -3794,6 +3832,11 @@ pub struct PositionReading {
     pub parent: ParentClaimRef,
     /// For a Release, what its vault's cells read.
     pub release: Option<ReleaseReading>,
+    /// Per leg of `P`, in `P`'s order, the step statement `T` of the leg's
+    /// vault's creation the genesis resolution stood on holds (the anchors of
+    /// the owner's carry Core accepted the creation through); none for a leg
+    /// whose genesis holds none.
+    pub creations: Vec<Option<D32>>,
 }
 
 /// What a Release's cells read when native resolution stood on them: the

@@ -1,8 +1,8 @@
 source: research/leanvm
 branch: feat/sofi-proofs
-commit: 31bdcd2768a0c3d474c6af5b23d10dbe69ceeece
+commit: 53ace6dc63cb52093993ccf841b6438d57f74721
 version: 0.4.0
 crates: aggregation allocator bench_harness claims fiat_shamir_prover isa keccak256 lean_da lean_sphincs lean_xmss stable_prover/flock stable_prover/flock_parallel stable_prover/keccak_gkr stable_prover/lean_vm_core stable_prover/parallel stable_prover/pcs stable_prover/primitives vault_step verifier zkdsl_compiler
-vectors: economic_credit_repeated.bin (from dsm_client/deterministic_state_machine/dsm/tests/vectors at that commit), reserve_lineage.bin token_range.bin sofi_range.bin (from research/reserve_vectors/vectors at that commit)
+vectors: economic_credit_repeated.bin (from dsm_client/deterministic_state_machine/dsm/tests/vectors at that commit), reserve_lineage.bin token_range.bin sofi_range.bin sofi_after_resolved.bin sofi_ladder_trader.bin sofi_release_trader.bin (from research/reserve_vectors/vectors at that commit)
 also: guests/, the workspace manifest (members trimmed, version 0.4.0), the two licence files
 script: scripts/vendor_leanvm_econ.sh (its steps, copying over the earlier copy: no file of the earlier copy is absent from this commit)
