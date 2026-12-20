@@ -28,8 +28,10 @@ VECTORS=(economic_credit_repeated.bin)
 # The faucet reserve's lineage vector, the token vector (token creations, transfers, credits and burns) and the SoFi
 # step vector (setups, market and escrow vault creations, for Core's binding of their carries), the routes' trader's
 # ladder and release vectors and its payment after a resolved position (for Core's binding of conditional carries and
-# of the payment over one), each with Core's verdicts, written outside Core by research/reserve_vectors.
-RESERVE_VECTORS=(reserve_lineage.bin token_range.bin sofi_range.bin sofi_after_resolved.bin sofi_ladder_trader.bin sofi_release_trader.bin)
+# of the payment over one), the routes' owner and trader registers, the keyed trader's routes and the computed escrow's
+# duel and start cells (for the SDK's proofs of a resolved position's conditional carry), each with Core's verdicts,
+# written outside Core by research/reserve_vectors.
+RESERVE_VECTORS=(reserve_lineage.bin token_range.bin sofi_range.bin sofi_after_resolved.bin sofi_ladder_trader.bin sofi_release_trader.bin sofi_route_trader_escrow.bin sofi_route_keyed_trader.bin sofi_duel.bin sofi_duel_start.bin)
 CRATES=(
     aggregation
     allocator
