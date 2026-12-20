@@ -605,7 +605,7 @@ pub const M_OFF: u64 = 16;
 /// The tag of the refusals owed: `o_(k+1) = H(tag || 0 || o_k || id_k || head_k)` ([`owed_next`]), `o_0` zero.
 pub const TAG_OWED: &[u8] = b"DSM/economic-proof/sofi-cell/refused-owed/v2";
 /// The state's cells (`CE_STW`).
-pub const STATE_CELLS: usize = 60;
+pub const STATE_CELLS: usize = 61;
 /// The most value bytes one segment reads (two streams take each).
 pub const SEGMENT_BYTES: u64 = 16_384;
 /// What an earlier entry's start or end costs a segment, in value bytes.
@@ -1157,6 +1157,8 @@ impl Image {
             out[58] = gp(e.class as u64);
             if matches!(e.class, Class::Copy | Class::Empty) {
                 out[59] = z;
+                // CE_HD: the copy's value's head cell, read at the entry's start where the value begins.
+                out[60] = Owed::of(&c.m[e.from as usize..e.ev as usize]).head_cell();
             }
         }
         out

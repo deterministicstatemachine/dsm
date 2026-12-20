@@ -589,12 +589,19 @@ fn the_economic_program_is_pinned() {
 /// lost bit, g^2 * the signed verdict lost bit and g^8 * the refusals' kind (`ld_flags`, hint `ld_flg`, held by every
 /// node reading it), and the refusals taken move to cells 36-37. 366,417 instructions (372,396 compiled for 2^19). Was
 /// 098d020fad18b2a477efe0899426dc543c262d86d97bd33036f2e80c80017a1c (76b981ed on feat/sofi-refusals).
+///
+/// Re-pinned for the cell reader's refused-copy head (mark 42, `guests/sofi_cell.py`): a copy's value's head cell is
+/// read at the entry's start, where the value begins, into a new state cell CE_HD (the state 61 cells), and the
+/// refusals owed fold that cell. Before, it was read where the value-id stream resumed, which past a segment boundary
+/// is the segment's start: a refused copy longer than a segment failed to prove (any Core verdict, about 50 KB), and a
+/// prover choosing segment ends could state a copy's head as later bytes of its value. 366,440 instructions (372,419
+/// compiled for 2^19). Was b23486c89896de845ea79f0304ef51d23ccfa43d3aea73b17b0a0b8f63a38c4d.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "b23486c89896de845ea79f0304ef51d23ccfa43d3aea73b17b0a0b8f63a38c4d";
+const THIRD_PROGRAM_IV: &str = "05461970ef6b009a974906cd1c369d34cb033b67fd7597b4ee2b06bd9f9a0e5c";
 
 const SECOND_PROGRAM_IV: &str = "e2991da8a2b620f20de3ec323c0fd5651f3295f9795c94fa3c80b70c4eedfddf";
 

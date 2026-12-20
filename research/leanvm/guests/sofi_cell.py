@@ -86,7 +86,10 @@ CE_EE = 56
 CE_EV = 57
 CE_EC = 58
 CE_NI = 59
-CE_STW = 60
+# A copy's value's head cell (its first bytes, at most two, and their count), read at the entry's start where the value
+# begins: the value-id stream's start (CE_IF) moves to each segment's start, so the head is never read there.
+CE_HD = 60
+CE_STW = 61
 # What the next step reads (g^code).
 CT_HEAD = 0
 CT_VAL = 1
@@ -594,6 +597,7 @@ def ce_head(src, kb, s, t):
     t[GEN ** CE_EV] = 1
     t[GEN ** CE_EC] = 1
     t[GEN ** CE_NI] = 1
+    t[GEN ** CE_HD] = 0
     return 1
 
 
@@ -679,7 +683,7 @@ def ce_owe(kb, o0, o1, d0, d1, hd):
 
 def ce_ohead(src, fr, ev):
     # The head cell of the value from byte fr to ev (fr = ev for none): its first bytes' patterns (at most two), their
-    # count at byte 2.
+    # count at byte 2. Read at a copy's start (ce_bstart), where fr is the value's first byte.
     gl = ev / fr
     hc = StackBuf(1)
     if gl == 1:
@@ -717,6 +721,7 @@ def ce_bnext(kb, s, t, d0, d1, o0, o1, xe):
     t[GEN ** CE_EV] = 1
     t[GEN ** CE_EC] = 1
     t[GEN ** CE_NI] = 1
+    t[GEN ** CE_HD] = 0
     ce_keep(s, t, CE_EX, CE_STW)
     return 1
 
@@ -747,7 +752,7 @@ def ce_bstart(src, kb, s, t):
         ss_le(ght, gn)
         sh = ss_run(kb * GEN ** XC_EN, src, x0, gh)
         hf = ss_final(sh)
-        o = StackBuf(4)
+        o = StackBuf(5)
         if gc == GEN ** 5:
             assert hf[0] == s[GEN ** CE_HF]
             assert hf[1] == s[GEN ** (CE_HF + 1)]
@@ -770,6 +775,7 @@ def ce_bstart(src, kb, s, t):
             o[1] = x1 * GEN * gk
             o[2] = 0
             o[3] = kb * GEN ** XC_EN
+            o[4] = ce_ohead(src, o[1], o[1] * gv)
         elif gc == GEN ** 6:
             assert gn == ght
             assert hf[0] == s[GEN ** CE_HF]
@@ -778,6 +784,7 @@ def ce_bstart(src, kb, s, t):
             o[1] = x1
             o[2] = 0
             o[3] = kb * GEN ** XC_EN
+            o[4] = 0
         else:
             if gc == GEN:
                 ce_ne2(hf[0], hf[1], s[GEN ** CE_HF], s[GEN ** (CE_HF + 1)])
@@ -799,6 +806,7 @@ def ce_bstart(src, kb, s, t):
             o[1] = x1
             o[2] = 1
             o[3] = kb * GEN ** XC_E0
+            o[4] = 0
         t[1] = o[1]
         t[GEN ** CE_AT] = GEN ** CT_BEF
         t[GEN ** CE_IF] = o[1]
@@ -815,6 +823,7 @@ def ce_bstart(src, kb, s, t):
         t[GEN ** CE_EV] = xe / gt
         t[GEN ** CE_EC] = gc
         t[GEN ** CE_NI] = o[2]
+        t[GEN ** CE_HD] = o[4]
         ce_keep(s, t, CE_EX, CE_STW)
     return 1
 
@@ -852,8 +861,7 @@ def ce_bbody(src, kb, s, t):
             assert a1 == s[GEN ** (CE_TD + 1)]
             vi = ss_final(ss_flush(s[GEN ** CE_ID], src, fr, ev))
             ce_ne2(vi[0], vi[1], s[GEN ** CE_VID], s[GEN ** (CE_VID + 1)])
-            hd = ce_ohead(src, fr, ev)
-            o0, o1 = ce_owe(kb, s[GEN ** CE_OW], s[GEN ** (CE_OW + 1)], vi[0], vi[1], hd)
+            o0, o1 = ce_owe(kb, s[GEN ** CE_OW], s[GEN ** (CE_OW + 1)], vi[0], vi[1], s[GEN ** CE_HD])
             ow[0] = o0
             ow[1] = o1
         ce_bnext(kb, s, t, de[0], de[1], ow[0], ow[1], xe)

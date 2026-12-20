@@ -316,3 +316,100 @@ fn copies_off_the_route_are_non_copies_owing_nothing() {
     let (cycles, mem) = run_plan(&plan).unwrap_or_else(|e| panic!("route layer: {e}"));
     eprintln!("CE route layer segments={} cycles={cycles} mem={mem}", plan.segments.len());
 }
+
+/// Copies Core's signed verdict reader passes over for a deep refusal, one per reason (`vectors/sofi_verdict_passed_over.bin`,
+/// Core's `passed_over` recorded per row: DoesNotDecode, NotThisCell, OutcomeNotInTable, NotTheOutcomesSigners,
+/// Signature), each written at o6's K_verdict leader before `s_a_win`'s verdict. The cell reader reads each as Core does
+/// up to the value: the copy is owed refused (its id and its head 00 64) and the cell is Final at `s_a_win`'s verdict,
+/// the honest reading's F_cell but for the owed copy. The head-only refusal (`sofi_refusal_program::refused_head`)
+/// cannot discharge any of them, since 00 64 is the verdict's own head: until the deep refusal is built, a carry over
+/// such a cell does not discharge (the liveness limit recorded with the refusal statements), never more than Core
+/// accepts.
+#[test]
+fn verdict_copies_core_passes_over_deeply_are_owed_and_not_head_refused() {
+    let f = vector_fields(include_bytes!("../../../../reserve_vectors/vectors/sofi_verdict_passed_over.bin")).expect("the vector's fields");
+    let reasons = [
+        ("does_not_decode", "DoesNotDecode(TrailingBytes { extra: 1 })"),
+        ("not_this_cell", "NotThisCell"),
+        ("outcome_not_in_table", "OutcomeNotInTable"),
+        ("not_the_outcomes_signers", "NotTheOutcomesSigners"),
+        ("signature", "Signature(DoesNotVerify { what: \"EscrowVerdict\" })"),
+    ];
+    assert_eq!(std::str::from_utf8(f["rows"]).expect("rows"), reasons.map(|r| r.0).join(","));
+    for (row, reason) in reasons {
+        assert_eq!(std::str::from_utf8(f[format!("{row}_passed_over").as_str()]).expect("a reason"), reason, "{row}: Core's reason");
+        let cell = format!("{row}_c0");
+        let honest = reading(&vector_reading(&f, &cell, "honest").expect("honest")).expect("the reference reads it Final");
+        let r = vector_reading(&f, &cell, "deep").expect("the deep reading");
+        let fin = reading(&r).expect("the reference reads it Final");
+        let refused = f[format!("{row}_refused").as_str()];
+        assert_eq!(fin.refused_owed, vec![sc::Owed::of(refused)], "{row}: the passed-over copy is owed refused");
+        assert_eq!(sc::Finality { refused_owed: vec![], ..fin.clone() }, honest, "{row}: the honest reading's F_cell but for the owed copy");
+        let kind = vault_step::sofi_ladder_program::cell_kind(&r.namespace).expect("the verdict cell's kind");
+        assert!(vault_step::sofi_refusal_program::refused_head(kind, &fin.refused_owed[0].head).is_err(), "{row}: 00 64 is the verdict's own head");
+        let plan = Plan::planned(&r).expect("the program reads it");
+        assert_eq!(plan.classes(), vec![Class::Copy], "{row}");
+        assert_eq!(plan.fact(), fact_of(&fin), "{row}");
+        let (cycles, mem) = run_plan(&plan).unwrap_or_else(|e| panic!("{row}: {e}"));
+        eprintln!("CE verdict passed over {row:26} segments={} cycles={cycles} mem={mem}", plan.segments.len());
+    }
+}
+
+/// A refused copy whose value spans a segment boundary, its bytes not uniform: the head the refusals owed fold is the
+/// value's first bytes, read at the entry's start (state cell CE_HD), never where the value-id stream resumes in a
+/// later segment. Over o6's verdict cell (Core's reading) with copies of `not_this_cell`'s refused verdict cut to
+/// lengths across the boundary, and of mixed content (its first 1,000 bytes then 0x5a, and the reverse); each
+/// proves to the reference's F_cell. Before the fix the head was read at the segment's resumption point, so these
+/// failed, and a prover choosing where a segment ends could have stated a recognized copy's head as any later bytes
+/// of its value.
+#[test]
+fn a_refused_copy_across_segments_owes_its_own_head() {
+    let f = vector_fields(include_bytes!("../../../../reserve_vectors/vectors/sofi_verdict_passed_over.bin")).expect("the vector's fields");
+    let r = vector_reading(&f, "not_this_cell_c0", "deep").expect("the deep reading");
+    let id = leader_id(&r);
+    let refused = f["not_this_cell_refused"].to_vec();
+    let mut cases: Vec<(String, Vec<u8>)> = [8_000usize, 14_000, 16_000, 30_000, 50_000].iter().map(|&n| (format!("refused[..{n}]"), refused[..n].to_vec())).collect();
+    let mut a = vec![0x5au8; 16_000];
+    a[..1000].copy_from_slice(&refused[..1000]);
+    cases.push(("its head then 0x5a".into(), a));
+    let mut a = refused[..16_000].to_vec();
+    a[..1000].fill(0x5a);
+    cases.push(("0x5a then its bytes".into(), a));
+    let mut spanning = 0;
+    for (what, v) in cases {
+        let x = with_before(&r, vec![sc::copy_bytes(&r.namespace, &r.key, &v, &id, 0, None)]);
+        let fin = reading(&x).expect("the reference reads it Final");
+        assert_eq!(fin.refused_owed, vec![sc::Owed::of(&v)], "{what}: owed with its own head");
+        let plan = Plan::planned(&x).expect("the program reads it");
+        assert_eq!(plan.fact(), fact_of(&fin), "{what}");
+        if plan.segments.iter().any(|g| g.from.cells(Some(&plan.cell))[60] != F128::new(0, 0)) {
+            spanning += 1;
+        }
+        run_plan(&plan).unwrap_or_else(|e| panic!("{what}: {e}"));
+    }
+    assert!(spanning >= 6, "the copies span a segment boundary");
+}
+
+/// The head a segment resumes with is the one the segment before it ended with: a segment starting inside a refused
+/// copy, its start state's head cell hinted otherwise (the bytes at the resumption point), states another digest than
+/// the previous segment's end, so the read does not chain (the guest refuses the planned statement).
+#[test]
+fn a_head_hinted_at_resumption_is_refused_by_constraint() {
+    let f = vector_fields(include_bytes!("../../../../reserve_vectors/vectors/sofi_verdict_passed_over.bin")).expect("the vector's fields");
+    let r = vector_reading(&f, "not_this_cell_c0", "deep").expect("the deep reading");
+    let id = leader_id(&r);
+    let mut v = vec![0x5au8; 16_000];
+    v[..1000].copy_from_slice(&f["not_this_cell_refused"][..1000]);
+    let x = with_before(&r, vec![sc::copy_bytes(&r.namespace, &r.key, &v, &id, 0, None)]);
+    let plan = Plan::planned(&x).expect("the program reads it");
+    let k = plan.segments.iter().position(|g| g.from.cells(Some(&plan.cell))[60] != F128::new(0, 0)).expect("a segment resuming inside the copy");
+    assert_eq!(plan.segments[k].from.cells(Some(&plan.cell))[60], sc::Owed::of(&v).head_cell());
+    let mut w = Streams::default();
+    plan.hints(k, &mut w);
+    let mut w = w.into_entries();
+    w.get_mut("ce_s0").expect("a start state")[0][60] = sc::Owed::of(&[0x5a, 0x5a]).head_cell();
+    let (from, to) = plan.digests(k);
+    w.insert("t_io".to_string(), vec![statement(false, k + 1 == plan.segments.len(), &from, &to).to_vec()]);
+    let witness: Vec<(String, Vec<Vec<F128>>)> = w.into_iter().collect();
+    assert!(lean_vm_core::cpu::execute(program(), &witness, [F128::new(0, 0); 2]).is_err(), "a forged head at resumption chains");
+}

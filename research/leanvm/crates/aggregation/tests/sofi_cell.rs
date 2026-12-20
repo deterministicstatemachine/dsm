@@ -108,3 +108,32 @@ fn copies_off_the_route_prove_to_the_honest_f_cell() {
     }
     assert_eq!(facts[0], facts[1], "the route reading's F_cell is the honest one's");
 }
+
+/// Copies Core's signed verdict reader passes over for a deep refusal (`vectors/sofi_verdict_passed_over.bin`, one per
+/// reason, Core's `passed_over` recorded), each about 50 KB and so read across segments: proven through V3 to F_cell
+/// with the copy owed refused under its own head (00 64), the cell Final at `s_a_win`'s verdict.
+#[test]
+fn verdict_copies_core_passes_over_prove_owed() {
+    StableProver::init();
+    let f = vector_fields(include_bytes!("../../../../reserve_vectors/vectors/sofi_verdict_passed_over.bin")).expect("the vector's fields");
+    let rows = ["does_not_decode", "not_this_cell", "outcome_not_in_table", "not_the_outcomes_signers", "signature"];
+    assert_eq!(std::str::from_utf8(f["rows"]).expect("rows"), rows.join(","));
+    for row in rows {
+        let r = vector_reading(&f, &format!("{row}_c0"), "deep").expect("the deep reading");
+        let started = std::time::Instant::now();
+        let (fin, plan, out) = aggregation::sofi::cell::<StableProver>(&r).unwrap_or_else(|e| panic!("{row}: {e}"));
+        let ms = started.elapsed().as_millis();
+        for (claims, proof) in &out.proofs {
+            assert!(proof.verify_sofi(claims), "{row} verifies");
+        }
+        let worst = out.stats.iter().map(|(s, _)| s.total_committed).max().unwrap_or(0);
+        assert!(worst + MARGIN <= GATE, "{row}: {worst} committed words");
+        let run = out.run().0.economic.expect("a run's statement");
+        assert_eq!(run.genesis, plan.fact(), "{row}: the run states F_cell");
+        assert_eq!(run.genesis, fact_of(&fin), "{row}: F_cell is the reference's");
+        let refused = f[format!("{row}_refused").as_str()];
+        assert_eq!(fin.refused_owed, vec![vault_step::sofi_cell_program::Owed::of(refused)], "{row}: owed under its own head");
+        assert_eq!(&fin.refused_owed[0].head, &[0x00, 0x64], "{row}");
+        eprintln!("CE verdict passed over {row:26} proofs={} worst={worst} margin={} ms={ms}", out.proofs.len(), GATE - worst);
+    }
+}
