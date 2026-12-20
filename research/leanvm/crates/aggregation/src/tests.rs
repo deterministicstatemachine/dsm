@@ -521,12 +521,18 @@ fn the_economic_program_is_pinned() {
 /// parent the chain states to its own fields (`pc_on == 1`), so a carry without its trader's parent, or with another
 /// register's carry, is refused by constraint. 348,853 instructions (354,832 compiled for 2^19). Was
 /// fd4fc6152cbf3a0fc10d6d4207fa6576746002de3e6aa1138ebbbf6a6d36598a.
+///
+/// Re-pinned for the verdict reader (mark 43, `sp_vd`, `guests/sofi_verdict.py`): an escrow verdict at its verdict
+/// cell read in segments to F_verdict (its entry id, K_verdict, the outcome), each SPX256f signature verified in the
+/// segment holding its bytes, Core's `verdict_authority` by constraint. `sp_m = ... + 56 sp_rv + 59 sp_vd`, at most one
+/// piece. 351,518 instructions (357,497 compiled for 2^19). Was
+/// 4f2304848c3f25d5c0c5f7fa1110306f9cbcf5e99932768a51c0f8ab1b1358d7.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "4f2304848c3f25d5c0c5f7fa1110306f9cbcf5e99932768a51c0f8ab1b1358d7";
+const THIRD_PROGRAM_IV: &str = "150462d2dd418cc2d12208e3e0fbfb48de9ee11d2e260cdffbf3bbf28b58f09e";
 
 const SECOND_PROGRAM_IV: &str = "e2991da8a2b620f20de3ec323c0fd5651f3295f9795c94fa3c80b70c4eedfddf";
 

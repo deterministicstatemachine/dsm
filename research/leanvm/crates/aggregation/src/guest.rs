@@ -214,6 +214,7 @@ fn sofi_parts() -> Vec<(String, String)> {
         vault_step::sofi_object_program::parts(),
         vault_step::sofi_carry_program::parts(),
         vault_step::sofi_terms_program::parts(),
+        vault_step::sofi_verdict_program::parts(),
         vault_step::sofi_tpol_program::parts(),
         vault_step::sofi_bal_program::parts(),
         vault_step::sofi_val_program::parts(),
@@ -233,6 +234,7 @@ pub(super) fn sofi_placeholders() -> std::collections::BTreeMap<String, String> 
     map.extend(vault_step::sofi_object_program::placeholders());
     map.extend(vault_step::sofi_carry_program::placeholders());
     map.extend(vault_step::sofi_terms_program::placeholders());
+    map.extend(vault_step::sofi_verdict_program::placeholders());
     map.extend(vault_step::sofi_tpol_program::placeholders());
     map.extend(vault_step::sofi_bal_program::placeholders());
     map.extend(vault_step::sofi_val_program::placeholders());
@@ -325,10 +327,18 @@ const SOFI_SLOT: &str = r#"    # ---- the SoFi slot ----
     assert sp_rv * (sp_ob + sp_te) == 0
     assert sp_rv * (sp_tp + sp_bl) == 0
     assert sp_rv * (sp_va + sp_ws) == 0
+    sp_vd = hint_witness("sp_vd")
+    assert sp_vd * sp_vd == sp_vd
+    assert sp_vd * (sp_fold + sp_ex) == 0
+    assert sp_vd * (sp_su + sp_du) == 0
+    assert sp_vd * (sp_ob + sp_te) == 0
+    assert sp_vd * (sp_tp + sp_bl) == 0
+    assert sp_vd * (sp_va + sp_ws) == 0
+    assert sp_vd * sp_rv == 0
     # 16 + sp_fold + 4 sp_ex + 5 sp_su + 8 sp_du + 9 sp_ob + 10 sp_te + 11 sp_tp + 13 sp_bl + 14 sp_va + 15 sp_ws +
-    # 56 sp_rv: 16, 17, 20, 21, 24, 25, 26, 27, 29, 30, 31 or 40 (the field's sums of 010000 with 000001, 000100,
-    # 000101, 001000, 001001, 001010, 001011, 001101, 001110, 001111 or 111000).
-    sp_m = 16 + sp_fold + 4 * sp_ex + 5 * sp_su + 8 * sp_du + 9 * sp_ob + 10 * sp_te + 11 * sp_tp + 13 * sp_bl + 14 * sp_va + 15 * sp_ws + 56 * sp_rv
+    # 56 sp_rv + 59 sp_vd: 16, 17, 20, 21, 24, 25, 26, 27, 29, 30, 31, 40 or 43 (the field's sums of 010000 with
+    # 000001, 000100, 000101, 001000, 001001, 001010, 001011, 001101, 001110, 001111, 111000 or 111011).
+    sp_m = 16 + sp_fold + 4 * sp_ex + 5 * sp_su + 8 * sp_du + 9 * sp_ob + 10 * sp_te + 11 * sp_tp + 13 * sp_bl + 14 * sp_va + 15 * sp_ws + 56 * sp_rv + 59 * sp_vd
     sp_j = hint_witness("sp_join")
     own_econ[GEN ** 0] = sp_m
     own_econ[GEN ** 1] = 0
@@ -354,7 +364,15 @@ const SOFI_SLOT: &str = r#"    # ---- the SoFi slot ----
         own_econ[GEN ** 7] = sp_cb[GEN ** 7]
     else:
         sp_o = StackBuf(6)
-        if sp_rv == 1:
+        if sp_vd == 1:
+            vd_f, vd_l, vd_i0, vd_i1, vd_o0, vd_o1 = vd_segment()
+            sp_o[0] = vd_f
+            sp_o[1] = vd_l
+            sp_o[2] = vd_i0
+            sp_o[3] = vd_i1
+            sp_o[4] = vd_o0
+            sp_o[5] = vd_o1
+        elif sp_rv == 1:
             rv_f, rv_l, rv_i0, rv_i1, rv_o0, rv_o1 = rv_segment()
             sp_o[0] = rv_f
             sp_o[1] = rv_l

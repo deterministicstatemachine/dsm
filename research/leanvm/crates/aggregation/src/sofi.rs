@@ -21,6 +21,7 @@ use vault_step::sofi_fold_program as fp;
 use vault_step::sofi_object_program as op;
 use vault_step::sofi_setups_program as sp;
 use vault_step::sofi_terms_program as tp;
+use vault_step::sofi_verdict_program as vd;
 use vault_step::sofi_tpol_program as tq;
 use vault_step::sofi_val_program as vp;
 use vault_step::sofi_ws_program as wp;
@@ -189,6 +190,18 @@ pub struct TermsSegment<'a> {
     pub child: Option<usize>,
 }
 
+/// A segment of an escrow verdict's read at its verdict cell (mark 43), as [`ClaimSegment`]: a signature's segment,
+/// after the first, stands alone and is joined to the run before it.
+pub struct VerdictSegment<'a> {
+    /// The verdict's bytes.
+    pub bytes: &'a [u8],
+    pub plan: &'a vd::Plan,
+    pub index: usize,
+    /// F_verdict, what the last segment states (`vd::Resolved::fact`).
+    pub fact: D32,
+    pub child: Option<usize>,
+}
+
 /// A segment of a token's policy's read by its commit (mark 27), as [`ClaimSegment`].
 pub struct TokenPolicySegment<'a> {
     /// The policy's bytes.
@@ -249,6 +262,7 @@ pub enum SofiWork<'a> {
     Val(&'a ValSegment<'a>),
     Ws(&'a WsSegment<'a>),
     Rv(&'a RvSegment<'a>),
+    Verdict(&'a VerdictSegment<'a>),
     /// A computed leg's binding (mark 34), reading nothing of its own.
     CarryBind(&'a CarryBindWork<'a>),
     /// A computed escrow's duel pair (mark 35), reading nothing of its own.
@@ -285,6 +299,7 @@ impl SofiWork<'_> {
             Self::Val(_) => EconomicKind::SofiValSegment,
             Self::Ws(_) => EconomicKind::SofiWsSegment,
             Self::Rv(_) => EconomicKind::SofiRvSegment,
+            Self::Verdict(_) => EconomicKind::SofiVerdictSegment,
             Self::CarryBind(_) => EconomicKind::SofiCarryBind,
             Self::DuelPair(_) => EconomicKind::SofiDuelPair,
             Self::Consumer(_) => EconomicKind::SofiConsumer,
@@ -397,6 +412,7 @@ pub(crate) fn hints(
             | EconomicKind::SofiValSegment
             | EconomicKind::SofiWsSegment
             | EconomicKind::SofiRvSegment
+            | EconomicKind::SofiVerdictSegment
     ) {
         return Err(AggregateError::InvalidInput("a SoFi join names a SoFi piece"));
     }
@@ -411,6 +427,7 @@ pub(crate) fn hints(
     push("sp_va", vec![bit(kind == EconomicKind::SofiValSegment)]);
     push("sp_ws", vec![bit(kind == EconomicKind::SofiWsSegment)]);
     push("sp_rv", vec![bit(kind == EconomicKind::SofiRvSegment)]);
+    push("sp_vd", vec![bit(kind == EconomicKind::SofiVerdictSegment)]);
     let side = |i: usize| {
         child_economic
             .get(i)
@@ -488,6 +505,14 @@ pub(crate) fn hints(
                 return Err(AggregateError::InvalidInput("a segment the plan does not have"));
             }
             seg.plan.hints(seg.m, seg.index, &mut w);
+            let (from, to) = seg.plan.digests(seg.index, &seg.fact);
+            (seg.index, seg.plan.segments.len(), seg.child, from, to)
+        }
+        SofiWork::Verdict(seg) => {
+            if seg.index >= seg.plan.segments.len() {
+                return Err(AggregateError::InvalidInput("a segment the plan does not have"));
+            }
+            seg.plan.hints(seg.bytes, seg.index, &mut w);
             let (from, to) = seg.plan.digests(seg.index, &seg.fact);
             (seg.index, seg.plan.segments.len(), seg.child, from, to)
         }
@@ -1355,6 +1380,48 @@ pub fn terms<P: Prover>(m: &[u8], query: &[u8]) -> Result<(tp::Resolved, tp::Pla
         run = Some(node::<P>(&mut out, Part::Extends(index), kids, SofiWork::Terms(&seg))?);
     }
     Ok((resolved, plan, out))
+}
+
+/// The run of an escrow verdict's segments at the cell `cell`, each proof `P`'s, cut where the planner says: each
+/// signature's segment, after the first, stands alone and is joined to the run before it. A verdict Core refuses
+/// (`vd::resolve`: `verdict_occupying`'s refusals) is refused here before anything is proven; the program refuses it
+/// too ([`verdict_claimed`]).
+pub fn verdict<P: Prover>(bytes: &[u8], cell: &D32) -> Result<(vd::Resolved, vd::Plan, Proofs), AggregateError> {
+    let resolved = vd::resolve(bytes, cell).map_err(AggregateError::InvalidInput)?;
+    let (plan, out) = verdict_claimed::<P>(bytes, &resolved.outcome, resolved.fact())?;
+    Ok((resolved, plan, out))
+}
+
+/// The run a prover claims of `bytes` as a verdict on `outcome` stating `fact`, the reference's verdict not asked:
+/// what a prover forging a verdict's read hints, for a test to see the program refuse it.
+pub fn verdict_claimed<P: Prover>(bytes: &[u8], outcome: &[u8], fact: D32) -> Result<(vd::Plan, Proofs), AggregateError> {
+    let plan = vd::Plan::planned(bytes, outcome);
+    let mut out = Proofs { parts: vec![], proofs: vec![], fact, stats: vec![] };
+    let mut run: Option<Proven> = None;
+    for index in 0..plan.segments.len() {
+        let signs = plan.signs(index);
+        run = Some(match run.take() {
+            None => {
+                let seg = VerdictSegment { bytes, plan: &plan, index, fact, child: None };
+                node::<P>(&mut out, Part::Extends(index), vec![], SofiWork::Verdict(&seg))?
+            }
+            Some(before) if signs => {
+                let seg = VerdictSegment { bytes, plan: &plan, index, fact, child: None };
+                let alone = node::<P>(&mut out, Part::Alone(index), vec![], SofiWork::Verdict(&seg))?;
+                node::<P>(
+                    &mut out,
+                    Part::Join(index),
+                    vec![before, alone],
+                    SofiWork::Join { kind: EconomicKind::SofiVerdictSegment, left: 0, right: 1 },
+                )?
+            }
+            Some(before) => {
+                let seg = VerdictSegment { bytes, plan: &plan, index, fact, child: Some(0) };
+                node::<P>(&mut out, Part::Extends(index), vec![before], SofiWork::Verdict(&seg))?
+            }
+        });
+    }
+    Ok((plan, out))
 }
 
 /// The run of a token's policy's segments over its bytes `policy`, each proof `P`'s and over the run before it, cut
