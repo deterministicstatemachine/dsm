@@ -1,0 +1,12 @@
+name = "core_acceptance"
+version = "0.1.0"
+defaultTargets = ["CoreAcceptance"]
+
+# Lean core only: no Mathlib, so the build takes seconds.
+[leanOptions]
+warningAsError = true
+autoImplicit = false
+relaxedAutoImplicit = false
+
+[[lean_lib]]
+name = "CoreAcceptance"
