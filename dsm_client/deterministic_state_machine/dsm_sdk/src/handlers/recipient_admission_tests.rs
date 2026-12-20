@@ -806,6 +806,7 @@ async fn a_carry_publish_that_fails_is_published_again_until_taken() {
         10,
         "B accepted the payment once A's carry was taken"
     );
+}
 
 /// The credit vector the step proof's credit arm is pinned to
 /// (`research/leanvm`): A pays B through the production route, then a
