@@ -269,3 +269,60 @@ fn each_signed_release_discharges_through_the_terms_arm() {
         eprintln!("LD {name:16} {} facts after the head: owes nothing; o10's terms, the other query, the other verdict, none and two refused", r.ingests.len());
     }
 }
+
+/// Void by Core's rule (`resolve_position`, dsm/src/sofi/resolution.rs 603-637) over T's real register
+/// (`sofi_void_trader.bin`): the branch the carry states is opened from its owed digest and held to the facts.
+/// - `s_a_win_void` (o8's verdict cell final on `b-win`, the release `a-win`: `VerdictStanding::Lost`, rung 5): its Void
+///   carry (the void root) discharges owing nothing; a carry stating Realized over the same facts is refused.
+/// - every row Core realizes: a carry stating Void over its facts is refused (nothing lost).
+/// - the lost verdict taken as a verdict on the release's outcome, and a verdict on the release's outcome taken as
+///   lost: refused at the verdict's ingest.
+/// - `s_a_win_key_lost` (the attempt key final on `s_b_win`'s exercise, rung 5 by a reserved key lost): no carry on
+///   either branch (the attempt cell is not this exercise's; the ladder has no arm reading another operation's
+///   exercise at the key).
+/// - `r_a_wins_match_lost`, `r_a_wins_withdrawn` (computed, verdict lost): Core's Void, kept; their carries are not
+///   built (the consumer holds the release's outcome to the duel's label).
+#[test]
+fn void_rows_discharge_by_cores_rule_and_the_wrong_branch_does_not() {
+    let fv = vector_fields(VOID_TRADER).expect("the Void vector");
+    assert_eq!(std::str::from_utf8(fv["rows"]).unwrap(), "s_a_win_void,s_a_win_key_lost,r_a_wins_match_lost,r_a_wins_withdrawn");
+    for row in ["s_a_win_void", "s_a_win_key_lost", "r_a_wins_match_lost", "r_a_wins_withdrawn"] {
+        assert_eq!(fv[format!("{row}_verdict").as_str()], b"void", "{row}: Core's verdict");
+    }
+    let realize_lost = "a carry stating Realized over a verdict lost (Core: Void, rung 5)";
+    let void_nothing = "a carry stating Void with nothing lost (Core: Realized at rung 3, or no position)";
+    for name in VOID_ROWS {
+        let r = row_void(name);
+        let kv = carry_branch(&r, false);
+        assert_eq!(kv.network, pinned(), "{name}: the pinned set");
+        let out = run(&r, &kv).unwrap_or_else(|why| panic!("{name}: the Void carry: {why}"));
+        assert_eq!((out.owed, out.root, out.root_prev), ([0; 32], r.claim.void_root, r.claim.void_root), "{name}: Void owes nothing at the void root");
+        assert_eq!(run(&r, &carry_branch(&r, true)).err(), Some(realize_lost), "{name}: Realized over Void's facts");
+        // The lost verdict taken as one on the release's outcome.
+        let vi = r.ingests.iter().position(|(i, _)| matches!(i, Ingest::VerdictLost { .. })).expect("the lost verdict");
+        let Ingest::VerdictLost { f, .. } = r.ingests[vi].0.clone() else { unreachable!() };
+        let mut rf = r.clone();
+        rf.ingests[vi].0 = Ingest::Verdict(f);
+        assert_eq!(run(&rf, &kv).err(), Some("the carry's verdict digest (Dv) is not the verdict's K_verdict and outcome"), "{name}: the lost verdict as Final");
+        eprintln!("LD {name:16} Void: owes nothing at the void root; Realized over its facts refused; its verdict as Final refused");
+    }
+    for name in TRADER_ROWS {
+        let r = row_trader(name);
+        assert_eq!(run(&r, &carry_branch(&r, false)).err(), Some(void_nothing), "{name}: Void over Realized facts");
+        if let Some(vi) = r.ingests.iter().position(|(i, _)| matches!(i, Ingest::Verdict(_))) {
+            let Ingest::Verdict(f) = r.ingests[vi].0.clone() else { unreachable!() };
+            let ti = r.ingests.iter().position(|(i, _)| matches!(i, Ingest::Terms { .. })).expect("the terms");
+            let Ingest::Terms { f: t, .. } = &r.ingests[ti].0 else { unreachable!() };
+            let mut rl = r.clone();
+            rl.ingests[vi].0 = Ingest::VerdictLost { f, release: t.fact_cells()[10..15].to_vec() };
+            assert_eq!(run(&rl, &carry_branch(&r, false)).err(), Some("a verdict lost on the release's own outcome"), "{name}: its verdict as lost");
+        }
+    }
+    let u = row_trader_u("k_route");
+    assert_eq!(run(&u, &carry_branch(&u, false)).err(), Some(void_nothing), "U k_route: Void over Realized facts");
+    let kl = row_void("s_a_win_key_lost");
+    for realized in [true, false] {
+        assert_eq!(run(&kl, &carry_branch(&kl, realized)).err(), Some(CELLS), "s_a_win_key_lost: realized {realized}");
+    }
+    eprintln!("LD Void over every Realized row refused; s_a_win_key_lost: no carry either way");
+}

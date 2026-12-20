@@ -43,6 +43,11 @@ const CELLS_TRADER: &[u8] = include_bytes!("../../../../../reserve_vectors/vecto
 const CELLS_RELEASE_TRADER: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_cell_release_trader.bin");
 #[allow(dead_code)]
 const CELLS_TRADER_U: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_cell_keyed_trader_u.bin");
+/// Releases by T that Core resolves Void, their cells and the signed rows' ladder inputs (`sofi_void_trader.bin`).
+#[allow(dead_code)]
+const VOID_TRADER: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_void_trader.bin");
+#[allow(dead_code)]
+const CELLS_VOID_TRADER: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_cell_void_trader.bin");
 #[allow(dead_code)]
 const OWNER_TRADER_U: &[u8] = include_bytes!("../../../../../reserve_vectors/vectors/sofi_route_trader_u.bin");
 
@@ -114,6 +119,11 @@ impl Row {
 }
 
 pub fn carry_of(r: &Row) -> ca::Carry {
+    carry_branch(r, true)
+}
+
+/// The row's carry stating `realized` (C_q's realize root) or Void (its void root), its owed digest naming the branch.
+pub fn carry_branch(r: &Row, realized: bool) -> ca::Carry {
     let (c, x) = (&r.claim, &r.exercise);
     let [z, al] = cells(&c.fulfillment_id);
     let one = F128::new(1, 0);
@@ -130,7 +140,7 @@ pub fn carry_of(r: &Row) -> ca::Carry {
         genesis: c.genesis,
         device: c.device,
         root_prev: c.void_root,
-        root: c.realize_root,
+        root: if realized { c.realize_root } else { c.void_root },
         claim_prev: c.parent_digest,
         operation: x.exercise_id,
         witness: [0; 32],
@@ -141,7 +151,7 @@ pub fn carry_of(r: &Row) -> ca::Carry {
         anchor: ld::anchor(c, x, &dc),
         dc,
         claim: c.claim_id,
-        owed: ca::owed(true, c, x),
+        owed: ca::owed(realized, c, x),
         verdict: r.terms_verdict(),
         history: [0; 32],
     }
@@ -181,6 +191,13 @@ pub fn row_trader(name: &str) -> Row {
             cells: Some(if release { CELLS_RELEASE_TRADER } else { CELLS_TRADER }),
         },
     )
+}
+
+/// The row `name` by T that Core resolves Void (`sofi_void_trader.bin`): `s_a_win_void` (o8's verdict cell holding
+/// the verdict on another outcome), `s_a_win_key_lost` (the attempt key holding another exercise).
+#[allow(dead_code)]
+pub fn row_void(name: &str) -> Row {
+    row_in(name, &Files { ladder: VOID_TRADER, routes: VOID_TRADER, owner: OWNER_TRADER_ESCROW, cells: Some(CELLS_VOID_TRADER) })
 }
 
 /// The row `name` by the second trader U over its real register (`sofi_ladder_trader_u.bin`): `k_route` of
@@ -285,12 +302,15 @@ fn row_in(name: &str, files: &Files) -> Row {
         let vault_row = std::str::from_utf8(routes[format!("{name}_creation_row0").as_str()]).expect("the vault's row");
         let m = tp::read_bytes(o[format!("{vault_row}_terms").as_str()]);
         let f = tp::resolve(&m, &label).expect("the terms read");
-        ingests.push((Ingest::Terms { f: f.clone(), vault, bal: true }, Src::Terms(m, label)));
+        ingests.push((Ingest::Terms { f: f.clone(), vault, bal: true }, Src::Terms(m, label.clone())));
         // The release's verdict at the vault's verdict cell (Core's verdict_occupying), its signatures verified.
         let bytes = routes[format!("{name}_verdict_bytes").as_str()].to_vec();
         let cell: D32 = routes[format!("{vault_row}_verdict_cell").as_str()].try_into().expect("32");
         let v = vd::resolve(&bytes, &cell).expect("Core's verdict authorizes the release");
-        ingests.push((Ingest::Verdict(v), Src::Verdict(bytes, cell)));
+        // On the release's outcome (`VerdictStanding::Final`), or on another (`Lost`): then held to Dv through the
+        // release's outcome as F_terms holds it (its cells 10-14).
+        let i = if v.outcome == label { Ingest::Verdict(v) } else { Ingest::VerdictLost { f: v, release: f.fact_cells()[10..15].to_vec() } };
+        ingests.push((i, Src::Verdict(bytes, cell)));
         f
     });
     // F_claim, for F's envelope's entry id (the fulfillment cell's value).
@@ -372,3 +392,8 @@ pub const SIGNED_ROWS: [&str; 2] = ["s_a_win", "s_b_win"];
 /// through the ladder.
 #[allow(dead_code)]
 pub const TRADER_ROWS: [&str; 8] = ["k_route", "k_route_closure", "r_a_wins", "r_b_wins", "r_void", "r_b_wins_x", "s_a_win", "s_b_win"];
+
+/// The rows by T Core resolves Void whose ladders discharge their Void carries (`sofi_void_trader.bin`): a release's
+/// verdict lost.
+#[allow(dead_code)]
+pub const VOID_ROWS: [&str; 1] = ["s_a_win_void"];

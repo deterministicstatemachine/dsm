@@ -794,6 +794,8 @@ fn ladder_forged_head(w: &ld::Head<'_>) -> ld::State {
         cells: ld::required_cells(w).map_or(one, |n| n.iter().fold(one, |p, c| p * (z + ld::cell_element(al, &w.carry.network, c)))),
         vtaken: false,
         claim: w.carry.claim,
+        realized: ld::branch_of(w.carry, w.claim, w.exercise).unwrap_or(true),
+        lost: false,
     }
 }
 
@@ -808,7 +810,7 @@ fn ingest_kind(i: &ld::Ingest) -> Option<EconomicKind> {
         ld::Ingest::Era { .. } => return None,
         ld::Ingest::Bal { .. } => EconomicKind::SofiBalancesSegment,
         ld::Ingest::Cell(_) => EconomicKind::SofiCellSegment,
-        ld::Ingest::Verdict(_) => EconomicKind::SofiVerdictSegment,
+        ld::Ingest::Verdict(_) | ld::Ingest::VerdictLost { .. } => EconomicKind::SofiVerdictSegment,
         ld::Ingest::Claim(_) => EconomicKind::SofiClaimSegment,
     })
 }

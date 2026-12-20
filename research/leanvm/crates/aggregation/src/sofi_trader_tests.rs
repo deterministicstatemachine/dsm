@@ -1190,3 +1190,154 @@ fn t_s_payment_over_another_registers_discharged_conditional_carry_is_refused_by
         t0.elapsed().as_secs()
     );
 }
+
+/// Releases by T Core resolves Void (`sofi_void_trader.bin`).
+const VOID: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_void_trader.bin");
+
+/// The ladder over the carry `kp` (the reference's `k`) whose discharge the reference refuses: head, every ingest and
+/// every cell taken honestly (each fact's and cell's run proven, or `runs` reused), the discharge forged and refused by
+/// a constraint in `ld_disch`. Returns the reference's refusal.
+fn ladder_refused(name: &str, r: &lr::Row, k: &ca::Carry, kp: &Proven, runs: Option<(&[Option<Proven>], &[Proven])>, what: &str, tally: &mut Tally) -> &'static str {
+    let fid = r.claim.fulfillment_id;
+    let (vres, vp) = crate::sofi::val::<StableProver>(&r.op, &r.ev, &fid).expect("F_val");
+    assert_eq!(vres, r.val, "{name}: F_val is the reference's");
+    let head = LadderHeadWork { carry: k, claim: &r.claim, exercise: &r.exercise, val: &r.val, dc_terms: r.dc_terms.as_ref(), needs: &r.needs, children: [0, 1] };
+    let (mut at, s, ms) = node(vec![kp.clone(), vp.run().clone()], SofiWork::LadderHead(&head), false).unwrap_or_else(|e| panic!("{name}: the head: {e}"));
+    tally.add(name, "head", &s, ms);
+    let mut state = ld::head(&ld::Head { carry: k, claim: &r.claim, exercise: &r.exercise, val: &r.val, dc_terms: r.dc_terms.as_ref(), needs: &r.needs }).expect("the head");
+    let (fruns, cruns): (Vec<Option<Proven>>, Vec<Proven>) = match runs {
+        Some((f, c)) => (f.to_vec(), c.to_vec()),
+        None => (r.ingests.iter().map(|(i, src)| fact_run(name, &fid, i, src, tally)).collect(), cell_runs(name, r, tally)),
+    };
+    let all: Vec<(Ingest, Option<Proven>)> =
+        r.ingests.iter().map(|(i, _)| i.clone()).zip(fruns).chain(r.cell_ingests().into_iter().zip(cruns.into_iter().map(Some))).collect();
+    for (j, (i, run)) in all.into_iter().enumerate() {
+        let (p, s, ms) = ingest(&state, at, &i, run, false).unwrap_or_else(|e| panic!("{name}: ingest {j}: {e}"));
+        tally.add(name, &format!("ingest {j}"), &s, ms);
+        state = ld::apply(&state, &i).expect("the reference takes it");
+        at = p;
+    }
+    let why = ld::discharge(k, &state).expect_err("the reference refuses the discharge");
+    let _ = crate::node::take_last_proving_error();
+    let dw = LadderDischargeWork { carry: k, state: &state, children: [0, 1] };
+    let out = node(vec![kp.clone(), at], SofiWork::LadderDischarge(&dw), true);
+    assert!(matches!(out, Err(AggregateError::ProvingFailed)), "{name}: {what}: {:?}", out.err());
+    let fault = crate::node::take_last_proving_error().expect("the prover's words");
+    assert!(fault.contains("in ld_disch"), "{name}: {what}: refused in ld_disch: {fault}");
+    eprintln!("TR {name:16} refused by constraint (ld_disch): {what}");
+    why
+}
+
+/// Void by Core's rule over T's real register and parent (`sofi_void_trader.bin`; Core's `resolve_position`,
+/// dsm/src/sofi/resolution.rs 603-637). The three rows share s_a_win's route (P at T's position 7, a-win over o8), so one
+/// set of runs, one chain and one facts node serve them; the carry node states the branch (Realized: C_q's realize
+/// root, owed `owed(true, ..)`; Void: its void root, `owed(false, ..)`).
+/// - `s_a_win_void` (o8's verdict cell final on `b-win`: `VerdictStanding::Lost`, rung 5): its Void carry discharges
+///   owing nothing at the void root. Refused by constraint: a carry stating Realized over the same facts (ld_disch),
+///   and the lost verdict taken as a verdict on the release's outcome (ld_verdict).
+/// - `s_a_win` (Core realizes it): a carry stating Void over its facts (ld_disch: nothing lost).
+/// - `s_a_win_key_lost` (the attempt key final on `s_b_win`'s exercise: a reserved key lost, rung 5): its Void carry is
+///   not discharged (ld_disch: the attempt cell is not this exercise's; no arm reads another operation's exercise).
+#[test]
+fn void_rows_by_a_trader_with_a_proven_register_discharge_by_cores_rule() {
+    StableProver::init();
+    let t0 = std::time::Instant::now();
+    let o = vector_fields(TRADER).expect("the trader's vector");
+    let fv = vector_fields(VOID).expect("the Void vector");
+    let fr = vector_fields(RELEASE_TRADER).expect("the release routes vector");
+    for row in ["s_a_win_void", "s_a_win_key_lost", "r_a_wins_match_lost", "r_a_wins_withdrawn"] {
+        assert_eq!(fv[format!("{row}_verdict").as_str()], b"void", "{row}: Core's verdict");
+    }
+    assert_eq!(fr["s_a_win_verdict"], b"realized", "s_a_win: Core's verdict");
+    for row in ["s_a_win_void", "s_a_win_key_lost"] {
+        for k in ["claim", "exercise", "setup0", "creation_row0", "creation_head0"] {
+            assert_eq!(fv[format!("{row}_{k}").as_str()], fr[format!("s_a_win_{k}").as_str()], "{row}: s_a_win's {k}");
+        }
+    }
+    let pinned: D32 = o["storage_set_id"].try_into().expect("32");
+    let carries = registers(&o);
+    let mut tally = Tally::default();
+    let mut refused: Vec<&'static str> = vec![];
+    let name = "s_a_win_void";
+    let ps = carries["t7"].0.economic.expect("T's carry");
+    let rp = real_parent(&o, &carries, "t7");
+    let (cr, xr, sr, parent, [claim_run, exercise_run, setups_run], worst) = runs_with(&fv, name, Some(&rp));
+    tally.worst = tally.worst.max(worst);
+    let creations = vec![real_creation(&o, &carries, "o8", fv["s_a_win_void_creation_head0"])];
+    let vs = ca::Vaults { pinned, creations };
+    let rv = lr::row_void(name);
+    let rs = lr::row_trader("s_a_win");
+    let rk = lr::row_void("s_a_win_key_lost");
+    let dv = rv.terms_verdict();
+    assert_eq!((dv, rs.terms_verdict(), rk.terms_verdict()), (dv, dv, dv), "one Dv: the release's");
+    let end = with_trader_parent(1, ps, || {
+        with_signed_verdict(dv, || -> Result<Proven, AggregateError> {
+            let w = aggregation::sofi::CarryChainWork { setups: &sr, vaults: &vs, leg: 0, child: 0 };
+            let (at, s, ms) = node(vec![setups_run.clone(), carries["t7"].clone()], SofiWork::CarryValues(&w), false)?;
+            tally.add(name, "values 0+P", &s, ms);
+            let (p, s, ms) = chain_node(&sr, &vs, 0, true, at)?;
+            tally.add(name, "statement 0", &s, ms);
+            Ok(p)
+        })
+    })
+    .unwrap_or_else(|e| panic!("the chain: {e}"));
+    let fw = CarryFactsWork { claim: &cr, exercise: &xr, children: [0, 1] };
+    let (facts, s, ms) = node(vec![claim_run, exercise_run], SofiWork::CarryFacts(&fw), false).expect("the carry's facts");
+    tally.add(name, "carry's facts", &s, ms);
+    // The carry stating each branch.
+    let carry = |realized: bool, tally: &mut Tally| -> (ca::Carry, Proven) {
+        let mut want = ca::check(&cr, &xr, &sr, &vs, &parent, realized).unwrap_or_else(|why| panic!("the carry's reference: {why}"));
+        want.verdict = dv;
+        let work = CarryWork { claim: &cr, exercise: &xr, setups: &sr, vaults: &vs, parent: &parent, realized, children: [0, 1] };
+        let (kp, s, ms) = with_trader_parent(1, ps, || with_signed_verdict(dv, || node(vec![facts.clone(), end.clone()], SofiWork::Carry(&work), false)))
+            .unwrap_or_else(|e| panic!("the carry (realized {realized}): {e}"));
+        tally.add(name, if realized { "carry (Realized)" } else { "carry (Void)" }, &s, ms);
+        assert_eq!(kp.0.economic, Some(carry_statement(&want)), "the carry states the reference's (realized {realized})");
+        assert_eq!(want.root, if realized { cr.realize_root } else { cr.void_root }, "the root after (realized {realized})");
+        assert_ne!(want.owed, [0; 32]);
+        (want, kp)
+    };
+    let (kv, kpv) = carry(false, &mut tally);
+    let (kr, kpr) = carry(true, &mut tally);
+    // s_a_win_void: Void owes nothing at the void root.
+    let (states, fact_runs, discharged, cruns) = ladder(name, &rv, &kv, &kpv, &mut tally);
+    let d = discharged.0.economic.expect("the discharged carry");
+    assert_eq!((d.owed, d.root, d.position), ([0; 32], cr.void_root, cr.position), "{name}: Void, owing nothing, at the void root");
+    eprintln!("TR {name:16} Void carry discharged owing nothing at the void root");
+    // Realized over Void's facts.
+    refused.push(ladder_refused(name, &rv, &kr, &kpr, Some((&fact_runs, &cruns)), "a carry stating Realized over a verdict lost", &mut tally));
+    // The lost verdict taken as a verdict on the release's outcome.
+    let vi = rv.ingests.iter().position(|(i, _)| matches!(i, Ingest::VerdictLost { .. })).expect("the lost verdict");
+    let Ingest::VerdictLost { f: lostf, .. } = rv.ingests[vi].0.clone() else { unreachable!() };
+    let bad = Ingest::Verdict(lostf);
+    let (s_v, p_v) = states[vi].clone();
+    let why = ld::apply(&s_v, &bad).expect_err("the lost verdict is not Dv's");
+    let _ = crate::node::take_last_proving_error();
+    let out = ingest(&s_v, p_v, &bad, fact_runs[vi].clone(), true);
+    assert!(matches!(out, Err(AggregateError::ProvingFailed)), "{name}: the lost verdict as Final: {:?}", out.err());
+    let fault = crate::node::take_last_proving_error().expect("the prover's words");
+    assert!(fault.contains("in ld_verdict"), "{name}: the lost verdict as Final refused in ld_verdict: {fault}");
+    eprintln!("TR {name:16} refused by constraint (ld_verdict): the lost verdict taken as one on the release's outcome");
+    refused.push(why);
+    // Void over s_a_win's facts (Core: Realized).
+    refused.push(ladder_refused("s_a_win", &rs, &kv, &kpv, None, "a carry stating Void over Realized facts", &mut tally));
+    // s_a_win_key_lost: no carry on its own branch.
+    refused.push(ladder_refused("s_a_win_key_lost", &rk, &kv, &kpv, None, "a Void carry over a key lost (the attempt cell holds another exercise)", &mut tally));
+    assert_eq!(
+        refused,
+        [
+            "a carry stating Realized over a verdict lost (Core: Void, rung 5)",
+            "the carry's verdict digest (Dv) is not the verdict's K_verdict and outcome",
+            "a carry stating Void with nothing lost (Core: Realized at rung 3, or no position)",
+            CELLS,
+        ]
+    );
+    eprintln!(
+        "TR void: {} proofs, worst {} committed words (margin {}), proving {} ms, {} ms in all",
+        tally.proofs,
+        tally.worst,
+        GATE - tally.worst,
+        tally.ms,
+        t0.elapsed().as_millis()
+    );
+}

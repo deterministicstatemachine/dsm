@@ -29,7 +29,16 @@
 //! discharge finds it), 6 z, 7 al, 8 acc, 9 F_val's FP_ev, 10 g^branch, 11 F_val's outcome element, 12 P_0, 13 P_1,
 //! 14 g^cores, 15 objects required, 16 supplied, 17 F_bal's facts (its list), 18 facts supplied, 19 F_rv taken, 20
 //! F_bal taken, 21 every attempt zero, 22 g^legs, 23 the cells owed, 24 the balances digest, 26 G, 28 DevID, 30 the
-//! carry's Dv, 32 the verdict taken, 33 the carry's claim (its cell-entry id, K_root's value); zeros from 35.
+//! carry's Dv, 32 the verdict taken, 33 the carry's claim (its cell-entry id, K_root's value), 35 the branch the carry
+//! states (1 Realized: C_q's realize root; 0 Void: its void root), 36 a verdict lost taken; zero at 37.
+//!
+//! The branch (Core's `resolve_position`, dsm/src/sofi/resolution.rs 603-637): the head opens the carry's owed digest
+//! (`sofi_carry_program::owed`) to the branch it states. Both branches need every static fact (rungs 1, 2 and 4:
+//! the parent's root, F_val Valid, F_rv Valid) and every cell the head names final, the attempt cells on this
+//! exercise (rung 0's registration; rung 5's `storage_resolved`, `facts.rs` 520-521). A Release's verdict decides
+//! between them (`VerdictStanding`, escrow.rs 410-423): on the release's outcome (`Ingest::Verdict`, Dv's) it permits
+//! the consumption (rung 3, `consumed_route` 503-517: Realized); on another outcome (`Ingest::VerdictLost`) it is lost
+//! (rung 5: Void). The discharge holds the stated branch to it: Realized with no verdict lost, Void with one.
 use crate::program::{cells, gp, literal};
 use crate::reference::{D32, h};
 use crate::sofi_bal_program as bl;
@@ -357,6 +366,11 @@ pub struct State {
     pub vtaken: bool,
     /// The carry's claim's cell-entry id (cells 33-34, the carry's 30-31): F_claim's ingest is this claim's.
     pub claim: D32,
+    /// Cell 35: the branch the carry states, opened from its owed digest (true Realized, false Void).
+    pub realized: bool,
+    /// Cell 36: a verdict on another outcome than the release's was taken (`VerdictStanding::Lost`; taken twice is
+    /// not taken).
+    pub lost: bool,
 }
 
 impl State {
@@ -373,6 +387,7 @@ impl State {
         }
         v.push(int(u64::from(self.vtaken)));
         v.extend(cells(&self.claim));
+        v.extend([int(u64::from(self.realized)), int(u64::from(self.lost))]);
         v.resize(36, zero());
         v
     }
@@ -453,6 +468,7 @@ pub fn head(w: &Head<'_>) -> Result<State, Refused> {
         s_bal = z + bal_element(al, &k.dc);
     }
     let owed_cells = required_cells(w)?.iter().fold(one(), |p, n| p * (z + cell_element(al, &k.network, n)));
+    let realized = branch_of(k, c, x)?;
     Ok(State {
         owed: k.owed,
         anchor: k.anchor,
@@ -479,7 +495,25 @@ pub fn head(w: &Head<'_>) -> Result<State, Refused> {
         cells: owed_cells,
         vtaken: false,
         claim: k.claim,
+        realized,
+        lost: false,
     })
+}
+
+/// The branch the carry states, opened from its owed digest: `owed(true, ..)` Realized, `owed(false, ..)` Void.
+pub fn branch_of(k: &ca::Carry, c: &claim::Resolved, x: &exercise::Resolved) -> Result<bool, Refused> {
+    if k.owed == ca::owed(true, c, x) {
+        Ok(true)
+    } else if k.owed == ca::owed(false, c, x) {
+        Ok(false)
+    } else {
+        Err("the carry's owed digest is not of this position")
+    }
+}
+
+/// The five cells of an outcome as Dv and F_verdict hold it: the label zero-padded to 64 bytes (four cells) and g^len.
+pub fn outcome_cells(f: &vd::Resolved) -> Vec<F128> {
+    f.fact_cells()[6..11].to_vec()
 }
 
 /// One fact the ladder takes after the head.
@@ -500,8 +534,11 @@ pub enum Ingest {
     Bal { f: bl::Resolved, list: Vec<D32> },
     /// F_cell (mark 42): a cell the position relies on, read Final.
     Cell(sc::Finality),
-    /// A signed escrow leg's verdict (F_verdict, mark 43).
+    /// A signed escrow leg's verdict (F_verdict, mark 43) on the release's outcome (Dv's).
     Verdict(vd::Resolved),
+    /// A signed escrow leg's verdict on another outcome (`VerdictStanding::Lost`): its K_verdict with `release` (the
+    /// release's outcome, four cells and g^len, as F_terms holds it) is Dv, and its outcome is not `release`.
+    VerdictLost { f: vd::Resolved, release: Vec<F128> },
     /// The carry's claim (F_claim, mark 16), for F's envelope's entry id (the fulfillment cell's value).
     Claim(claim::Resolved),
 }
@@ -573,6 +610,17 @@ pub fn apply(s: &State, i: &Ingest) -> Result<State, Refused> {
         Ingest::Verdict(f) => {
             if verdict_digest_of_verdict(f) != s.verdict {
                 return Err("the carry's verdict digest (Dv) is not the verdict's K_verdict and outcome");
+            }
+        }
+        Ingest::VerdictLost { f, release } => {
+            let mut v = cells(&h(TAG_VERDICT, &[])).to_vec();
+            v.extend_from_slice(&f.fact_cells()[4..6]);
+            v.extend_from_slice(release);
+            if release.len() != 5 || plain(&v) != s.verdict {
+                return Err("the carry's verdict digest (Dv) is not the verdict's K_verdict and the release's outcome");
+            }
+            if horner(al, &outcome_cells(f)) == horner(al, release) {
+                return Err("a verdict lost on the release's own outcome");
             }
         }
         Ingest::Claim(f) => {
@@ -667,6 +715,11 @@ pub fn apply_unchecked(s: &State, i: &Ingest) -> State {
             n.vtaken = !s.vtaken;
             n.cells = s.cells * (z + tie_element(al, TAG_TIE_VERDICT, &f.entry_id));
         }
+        Ingest::VerdictLost { f, .. } => {
+            n.vtaken = !s.vtaken;
+            n.lost = !s.lost;
+            n.cells = s.cells * (z + tie_element(al, TAG_TIE_VERDICT, &f.entry_id));
+        }
         Ingest::Claim(f) => n.cells = s.cells * (z + tie_element(al, TAG_TIE_FULFILLMENT, &f.envelope_id)),
     }
     n
@@ -697,6 +750,13 @@ pub fn discharge(k: &ca::Carry, s: &State) -> Result<ca::Carry, Refused> {
     }
     if s.cells != one() {
         return Err("the cells the position relies on are not those proven final (F_cell)");
+    }
+    // The branch, by Core's rule: Realized (rung 3) never with a verdict lost; Void (rung 5) only with one.
+    if s.realized && s.lost {
+        return Err("a carry stating Realized over a verdict lost (Core: Void, rung 5)");
+    }
+    if !s.realized && !s.lost {
+        return Err("a carry stating Void with nothing lost (Core: Realized at rung 3, or no position)");
     }
     let mut out = k.clone();
     out.owed = if s.az { [0; 32] } else { kal(&k.owed) };
@@ -969,6 +1029,11 @@ pub fn head_hints(w: &Head<'_>, children: [F128; 2]) -> Vec<(String, Vec<F128>)>
     out.push(("ld_att".to_string(), att));
     out.push(("ld_aswap".to_string(), vec![int(u64::from(attempts_swapped(c)))]));
     out.push(("ld_az".to_string(), vec![int(u64::from(c.attempts.iter().all(|a| a.1 == 0)))]));
+    // The owed digest's preimage past its key: the branch (as the carry's owed names it), E and P's legs' digest.
+    let mut ow = vec![int(u64::from(branch_of(w.carry, c, x).unwrap_or(true)))];
+    ow.extend(cells(&c.external_commitment));
+    ow.extend(cells(&c.legs_digest));
+    out.push(("ld_owed".to_string(), ow));
     out.extend(cells_hints(w));
     out
 }
@@ -984,7 +1049,7 @@ fn arm(i: &Ingest) -> usize {
         Ingest::Era { .. } => 5,
         Ingest::Bal { .. } => 6,
         Ingest::Cell(_) => 7,
-        Ingest::Verdict(_) => 8,
+        Ingest::Verdict(_) | Ingest::VerdictLost { .. } => 8,
         Ingest::Claim(_) => 9,
     }
 }
@@ -1000,7 +1065,7 @@ pub fn fact_of(i: &Ingest) -> Option<D32> {
         Ingest::Era { .. } => return None,
         Ingest::Bal { f, .. } => f.fact(),
         Ingest::Cell(f) => cell_fact(f),
-        Ingest::Verdict(f) => f.fact(),
+        Ingest::Verdict(f) | Ingest::VerdictLost { f, .. } => f.fact(),
         Ingest::Claim(f) => f.fact(),
     })
 }
@@ -1016,7 +1081,7 @@ pub fn fact_mark(i: &Ingest) -> Option<u64> {
         Ingest::Era { .. } => return None,
         Ingest::Bal { .. } => bl::MARK,
         Ingest::Cell(_) => 42,
-        Ingest::Verdict(_) => vd::MARK,
+        Ingest::Verdict(_) | Ingest::VerdictLost { .. } => vd::MARK,
         Ingest::Claim(_) => 16,
     })
 }
@@ -1077,7 +1142,15 @@ pub fn ingest_hints(i: &Ingest, prev: F128, fact: Option<F128>) -> Vec<(String, 
             out.push(("ld_fce".to_string(), cell_fact_cells(f)));
             out.push(("ld_cek".to_string(), vec![gp(u64::from(cell_kind(&f.namespace).unwrap_or(0)))]));
         }
-        Ingest::Verdict(f) => out.push(("ld_fvd".to_string(), f.fact_cells())),
+        Ingest::Verdict(f) => {
+            out.push(("ld_fvd".to_string(), f.fact_cells()));
+            out.push(("ld_vlost".to_string(), vec![zero()]));
+        }
+        Ingest::VerdictLost { f, release } => {
+            out.push(("ld_fvd".to_string(), f.fact_cells()));
+            out.push(("ld_vlost".to_string(), vec![one()]));
+            out.push(("ld_vro".to_string(), release.clone()));
+        }
         Ingest::Claim(f) => out.push(("ld_fcl".to_string(), f.fact_cells())),
     }
     out

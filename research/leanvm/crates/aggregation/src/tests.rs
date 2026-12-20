@@ -557,12 +557,18 @@ fn the_economic_program_is_pinned() {
 /// stream in `guests/sofi_claim.py`, 43 cells), the carry opening its 43 cells. 365,687 instructions (371,666 compiled
 /// for 2^19). Was 3dcb9e09b1a5f332d9ada95453672bec6b617ba709fb0782bb9a23c42c21a9c7 on feat/sofi-proofs (e704758a on
 /// feat/sofi-verdict, 435a4935 on feat/sofi-cell-before).
+///
+/// Re-pinned for the ladder's branch by Core's rule (`resolve_position`): the head opens the carry's owed digest to the
+/// branch it states (state cell 35), `ld_verdict`'s lost arm (`ld_vlost`: the verdict's K_verdict with the release's
+/// outcome is Dv, its outcome another) sets state cell 36, and the discharge holds Realized to no verdict lost and Void
+/// to one. 365,777 instructions (371,756 compiled for 2^19). Was
+/// 09d1f97acdb9227047302cb072fab24b16d9b23932615e871a8187ac878f4fc3.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "09d1f97acdb9227047302cb072fab24b16d9b23932615e871a8187ac878f4fc3";
+const THIRD_PROGRAM_IV: &str = "c667a50d245c0158b0de43350dda1a584d2578d69031f3c6e7d0dbef6382f323";
 
 const SECOND_PROGRAM_IV: &str = "e2991da8a2b620f20de3ec323c0fd5651f3295f9795c94fa3c80b70c4eedfddf";
 
