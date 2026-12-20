@@ -5754,3 +5754,20 @@ mod after_resolved {
         d.iter().take(4).map(|b| format!("{b:02x}")).collect()
     }
 }
+
+/// The route layer (`route_chain.rs` 1131-1136, 390-400) over the pinned beta set: a verdict cell (`K_verdict`'s
+/// namespace, a key and seed of the vector's own) holding a value, with the leader's earlier entries of that value at
+/// position 1, seated at seat 1 and seated at a longer member id (`sofi_cell_capture::route_layer`). The recognizer is
+/// Core's route rule (`recognized_copies`) over a value recognizer that knows the one value: the reading is about the
+/// route, not the value. Kept as `vectors/sofi_cell_route_layer.bin` in the cell vectors' layout, row `route_layer`.
+#[test]
+fn sofi_cell_route_layer_with_cores_reading() -> Result<(), String> {
+    use dsm::common::domain_tags::TAG_DSM_ESCROW_VERDICT_CELL;
+    let key = domain_hash_bytes(TAG_DSM_POLICY, b"DSM/cell-vector/route-layer/key");
+    let seed = domain_hash_bytes(TAG_DSM_POLICY, b"DSM/cell-vector/route-layer/seed");
+    let cell = RoutedCell::new(TAG_DSM_ESCROW_VERDICT_CELL.source_bytes(), key, &seed, &members()?, &set_id()?).map_err(|e| format!("the cell: {e:?}"))?;
+    let value = b"DSM/cell-vector/route-layer/value".to_vec();
+    let keep = dsm::route_chain::recognized_copies(&cell, |v: &[u8]| v == value.as_slice());
+    let captured = cells::route_layer(&cell, &keep, &value, cycle_one_parent_digest()?)?;
+    kept_vector("sofi_cell_route_layer.bin", &cells_vector(&[("route_layer".to_string(), vec![captured])])?)
+}

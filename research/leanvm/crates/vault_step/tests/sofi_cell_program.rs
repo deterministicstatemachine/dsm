@@ -294,3 +294,25 @@ fn forged_reads_are_refused_by_constraint() {
     x.later[0].leader_seen = x.later[0].committed.clone();
     refused(&x);
 }
+
+/// The route layer (Core's `is_cell_copy_at`, `route_chain.rs` 1131-1136, and `RouteEntry::fits`, 390-400), outside
+/// admission at every kind: Core-built entries of the cell's own namespace, key and value at the leader before its
+/// copy, which Core's reader passes over for the route alone (`vectors/sofi_cell_route_layer.bin`, Core reads the cell
+/// Final at the value through them): the value's copy at position 1, its position-0 copy seated at route seat 1, and
+/// its position-0 copy seated at a longer member id. The cell reader's non-copy classes cover each (its tail is not
+/// the leader's), so none is owed refused and the reading is the honest one's.
+#[test]
+fn copies_off_the_route_are_non_copies_owing_nothing() {
+    let f = vector_fields(include_bytes!("../../../../reserve_vectors/vectors/sofi_cell_route_layer.bin")).expect("the vector's fields");
+    let honest = reading(&vector_reading(&f, "route_layer_c0", "honest").expect("the honest reading")).expect("the reference reads it Final");
+    let r = vector_reading(&f, "route_layer_c0", "route").expect("the route reading");
+    assert_eq!(r.leader.before.len(), 3, "the leader holds the three entries off the route before its copy");
+    let fin = reading(&r).expect("the reference reads it Final");
+    assert!(fin.refused_owed.is_empty(), "nothing off the route is owed refused");
+    assert_eq!(fin, honest, "the route reading is the honest one's");
+    let plan = Plan::planned(&r).expect("the program reads it");
+    assert_eq!(plan.classes(), vec![Class::Tail, Class::Tail, Class::Tail]);
+    assert_eq!(plan.fact(), fact_of(&fin));
+    let (cycles, mem) = run_plan(&plan).unwrap_or_else(|e| panic!("route layer: {e}"));
+    eprintln!("CE route layer segments={} cycles={cycles} mem={mem}", plan.segments.len());
+}

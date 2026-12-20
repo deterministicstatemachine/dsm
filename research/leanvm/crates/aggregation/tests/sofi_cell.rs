@@ -77,3 +77,34 @@ fn every_honest_cell_proves_to_f_cell() {
     }
     eprintln!("CE cells={cells} worst={worst_all} margin={} memory={mem_all}", GATE - worst_all);
 }
+
+/// The route layer (`route_chain.rs` 1131-1136, 390-400; `vectors/sofi_cell_route_layer.bin`): Core-built copies of
+/// the cell's value before the leader's copy that Core passes over for the route alone (position 1, seated at seat 1,
+/// seated at a longer id) are the cell reader's non-copies: proven through V3 to F_cell owing nothing, the honest
+/// reading's F_cell.
+#[test]
+fn copies_off_the_route_prove_to_the_honest_f_cell() {
+    StableProver::init();
+    let f = vector_fields(include_bytes!("../../../../reserve_vectors/vectors/sofi_cell_route_layer.bin")).expect("the vector's fields");
+    let mut facts = Vec::new();
+    for variant in ["honest", "route"] {
+        let r = vector_reading(&f, "route_layer_c0", variant).expect("a reading");
+        let started = std::time::Instant::now();
+        let (fin, plan, out) = aggregation::sofi::cell::<StableProver>(&r).unwrap_or_else(|e| panic!("{variant}: {e}"));
+        let ms = started.elapsed().as_millis();
+        for (claims, proof) in &out.proofs {
+            assert!(proof.verify_sofi(claims), "{variant} verifies");
+        }
+        let worst = out.stats.iter().map(|(s, _)| s.total_committed).max().unwrap_or(0);
+        assert!(worst + MARGIN <= GATE, "{variant}: {worst} committed words");
+        let run = out.run().0.economic.expect("a run's statement");
+        assert_eq!((run.device[0], run.device[16]), (1, 1), "{variant}: the run is the whole read");
+        assert_eq!(run.genesis, plan.fact(), "{variant}: the run states F_cell");
+        assert_eq!(run.genesis, fact_of(&fin), "{variant}: F_cell is the reference's");
+        assert!(fin.refused_owed.is_empty(), "{variant}: nothing owed refused");
+        assert_eq!(f["route_layer_c0_value_id"], fin.value_id.as_slice(), "{variant}: Core's id");
+        eprintln!("CE route layer {variant:6} proofs={} worst={worst} margin={} ms={ms}", out.proofs.len(), GATE - worst);
+        facts.push(run.genesis);
+    }
+    assert_eq!(facts[0], facts[1], "the route reading's F_cell is the honest one's");
+}

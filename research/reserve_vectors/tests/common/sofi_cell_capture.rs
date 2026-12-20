@@ -200,6 +200,64 @@ pub fn capture(cell: &RoutedCell, keep: &dyn Fn(&RouteEntry) -> bool, value: &[u
     Ok(())
 }
 
+/// The route layer (`route_chain.rs` 1131-1136 `is_cell_copy_at`, 390-400 `fits`), outside admission: `value` written at
+/// `cell` (`honest`), and a reading `route` in which the leader holds, before its copy, three well-formed route entries
+/// of the same namespace, key and value that Core's reader passes over for the route alone: the value's copy at
+/// position 1 (carrying the honest leader record), its position-0 copy seated at route seat 1, and its position-0 copy
+/// seated at a member id one byte longer than the leader's. Every seat commits once at cycle 1, each later seat seeing
+/// the leader's ByteCommit. Each entry is checked as Core decodes it; the cell's own recognizer (`keep`) refuses both
+/// seated copies and keeps the position-1 copy only as seat 1's (the leader read takes position 0 alone); Core reads the cell Final at the value through both readings.
+pub fn route_layer(cell: &RoutedCell, keep: &dyn Fn(&RouteEntry) -> bool, value: &[u8], zero: D32) -> Result<Captured, String> {
+    let (ns, key) = (cell.namespace(), cell.key());
+    let route = cell.route();
+    let seats = route.seats().to_vec();
+    let leader = leader_copy(cell, value);
+    if !keep(&leader) {
+        return Err("the cell's recognizer refuses the leader's copy".into());
+    }
+    let lead = closed(&seats[0], ns, key, &[leader.encode()], 1, None, zero)?;
+    let honest = read(cell, keep, value, "honest", vec![vec![Entry::Copy]; ROUTE_LEN], &|position, log| {
+        Ok((closed(&seats[position], ns, key, log, 1, None, zero)?, (position > 0).then(|| lead.clone())))
+    })?;
+    let all = |_: &RouteEntry| true;
+    let record = dsm::route_chain::leader_copy_record(cell, value, &HeldLog::of(cell, &[leader.encode()], &all)).ok_or("no leader record")?;
+    let later = leader.after_leader(1, ChainSlot::Link(record), route).ok_or("no route position 1")?;
+    let other_seat = RouteEntry { seat: seats[1].clone(), ..leader.clone() };
+    let mut longer = seats[0].clone();
+    longer.push(0);
+    let longer_seat = RouteEntry { seat: longer, ..leader.clone() };
+    for (what, e, position, fits) in [("position 1", &later, 1, true), ("seat 1", &other_seat, 0, false), ("a longer seat", &longer_seat, 0, false)] {
+        let d = RouteEntry::decode(&e.encode()).ok_or_else(|| format!("{what}: Core does not decode the entry"))?;
+        if d != *e || d.namespace != ns || d.key != *key || d.value != value || d.position != position || d.fits(route) != fits {
+            return Err(format!("{what}: not the entry the route layer passes over"));
+        }
+        // Core's leader read takes position-0 copies only (`first_at_leader` over `log.copies(cell, 0)`); the
+        // position-1 copy is the cell's copy for seat 1 (`keep` holds it there), never a leader copy. The others are
+        // not the cell's copy at any position.
+        if keep(e) != (position != 0) {
+            return Err(format!("{what}: the cell's recognizer reads it otherwise"));
+        }
+    }
+    let leader_log = vec![Entry::Raw(later.encode()), Entry::Raw(other_seat.encode()), Entry::Raw(longer_seat.encode()), Entry::Copy];
+    let mut logs = vec![leader_log];
+    for _ in 1..ROUTE_LEN {
+        logs.push(vec![Entry::Copy]);
+    }
+    let leader_bytes = bytes_of(cell, value, &logs)?.remove(0);
+    let lead1 = closed(&seats[0], ns, key, &leader_bytes, 1, None, zero)?;
+    let routed = read(cell, keep, value, "route", logs, &|position, log| {
+        if position == 0 {
+            return Ok((lead1.clone(), None));
+        }
+        Ok((closed(&seats[position], ns, key, log, 1, None, zero)?, Some(lead1.clone())))
+    })?;
+    let id = Some(entry_digest(value));
+    if (honest.state, routed.state) != ("final", "final") || honest.id != id || routed.id != id {
+        return Err(format!("Core reads the route-layer cell {} / {}", honest.state, routed.state));
+    }
+    Ok(Captured { namespace: ns.to_vec(), key: *key, seed: *cell.seed(), value: value.to_vec(), readings: vec![honest, routed] })
+}
+
 fn commit_bytes(out: &mut Vec<u8>, c: &ByteCommit) {
     out.extend_from_slice(&(c.member_id.len() as u16).to_be_bytes());
     out.extend_from_slice(&c.member_id);
