@@ -6,9 +6,12 @@
 #
 # M (cell 0 zero, the read from byte 16):
 #   head      nsl (1 byte, 1..128), the namespace, the key (32), the seed (32), the four draws' counters (one byte
-#             each, i = 4, 3, 2, 1), L (u32 big-endian, 1..MAX_VALUE_LEN), the pinned set's body as its id hashes it
-#             (class, schema, count, then each member's u32 length, id and incarnation)
+#             each, i = 4, 3, 2, 1), L (u32 big-endian, 1..MAX_VALUE_LEN), B (u16, the leader's entries before its
+#             copy), the pinned set's body as its id hashes it (class, schema, count, then each member's u32 length,
+#             id and incarnation)
 #   value     the L bytes of the value holding the cell
+#   before xB each entry the leader holds before its copy, in arrival order: its proof's class (1 byte), its length n
+#             (u32), its n bytes
 #   leader    the leader's id; the count (u16) and digests of the leader's entries after its copy; three openings
 #             (its own ByteCommit's, then each later seat's view of the leader's)
 #   later x2  the route position (1 byte), the seat's id, the leader's id, the namespace; the count and digests of
@@ -22,11 +25,29 @@
 # twice as Core hashes it: as the cell's entry id, entry_digest(value), and inside every copy, entry_digest(route
 # entry), the copies sharing their bytes up to the value's end and hashed once there.
 #
-# This build reads a leader that holds no entry before its copy (the honest leader); a leader with earlier entries has
-# no proof here (a delay, never weaker: the reference states their refusals owed). F_cell's refusals owed are zero.
+# The leader's entries before its copy (the before-entry arm). Each is given in full and hashed once, into its entry
+# digest (a stream of its own, segmented like the value), and the leader's running hash is folded over the digests,
+# so the leader's record is at index B + 1 with the running hash after them. The one form a position-0 copy of this
+# cell at its leader takes (sofi_cell_program::leader_copy_value) is head || [0x1a varint(l) v] || tail, head =
+# 0a varint(nsl) namespace 12 20 key (H bytes), tail = 22 varint(l0) the leader's id (T bytes), l in 1..MAX_VALUE_LEN
+# (or no value field at all, l = 0). Each entry carries the class of its proof:
+#   0  too short: n < H + T
+#   1  the prefix stream state differs: the entry digest's stream after the entry's first H bytes has another digest
+#      than after head's (n >= H + T)
+#   2  the tail differs: BLAKE3 of the entry's last T bytes is not BLAKE3 of tail (n >= H + T)
+#   3  body[0] != 0x1a, body[0] the entry's byte H (n > H + T)
+#   4  no canonical varint of 1..3 bytes fits: for each m, either l = n - H - T - 1 - m is below 1 or above
+#      MAX_VALUE_LEN, or the canonical varint of l is not the m bytes after body[0] (in length, or in its bytes)
+#   5  a copy: the prefix and the tail are head's and tail's (their digests equal), body[0] = 0x1a, the m bytes after
+#      it the canonical varint of l = n - H - T - 1 - m, l in 1..MAX_VALUE_LEN; v's entry digest (a second stream, over
+#      v's bytes alone) is not the value's id, and is owed refused
+#   6  a copy with no value field: n = H + T, the prefix and the tail are head's and tail's; entry_digest of no bytes
+#      is not the value's id, and is owed refused
+# Refusals owed: o_0 = 32 zero bytes, o_(k+1) = H(DSM/economic-proof/sofi-cell/refused-owed/v1 || 0 || o_k || id_k),
+# over the refused copies in arrival order: each id must be refused by the value's own reader (the ladder).
 #
-# F_cell: H(KFACT, the set's id, H(namespace), key, seed, entry_digest(value), refusals owed (zero)): the cell is
-# Final at those.
+# F_cell: H(KFACT, the set's id, H(namespace), key, seed, entry_digest(value), refusals owed): the cell is Final at
+# those.
 # ======================================================================== sofi cell: constants
 CE_P = 0
 CE_AT = 1
@@ -47,32 +68,52 @@ CE_PERM = 23
 CE_MD = 28
 CE_ML = 38
 CE_LP = 43
-CE_STW = 44
+# The before-entry arm's cells: the digest of the entry stream after head, the digest of tail, g^H; the entry
+# stream (a pointer, hashed as its cells); the leader's running hash after the entries read; the refusals owed;
+# g^(entries left), g^(entries read); in an entry: g^(its end), g^(where its tail starts), g^class, and 1 when the
+# value-id stream takes no bytes (0 for a copy); 1, 1, 1, 1 between entries.
+CE_HF = 44
+CE_TD = 46
+CE_HL = 48
+CE_EX = 49
+CE_RH = 50
+CE_OW = 52
+CE_BL = 54
+CE_BD = 55
+CE_EE = 56
+CE_EV = 57
+CE_EC = 58
+CE_NI = 59
+CE_STW = 60
 # What the next step reads (g^code).
 CT_HEAD = 0
 CT_VAL = 1
-CT_LEAD = 2
-CT_LATER = 3
-CT_LATER2 = 4
-CT_DONE = 5
+CT_BEF = 2
+CT_LEAD = 3
+CT_LATER = 4
+CT_LATER2 = 5
+CT_DONE = 6
 CE_M_OFF = 16
 CE_MAXV = 1114112
 # The constants block: a plain BLAKE3's stream, then the streams after the tags of the entry digest, the running
-# hash's start, the leaf key, the ByteCommit and the storage set, each after its zero byte; zero cells.
+# hash's start, the leaf key, the ByteCommit, the storage set and the refusals owed, each after its zero byte; zero
+# cells.
 XC_E0 = 0
 XC_EN = 48
 XC_RI = 96
 XC_LKS = 144
 XC_CM = 192
 XC_SET = 240
-XC_Z = 288
-CE_KB = 296
-CE_DW = 2 + CE_STW + 2 * SS_SW
+XC_OW = 288
+XC_Z = 336
+CE_KB = 344
+CE_DW = 2 + CE_STW + 3 * SS_SW
 CE_EN0 = CE_EN0_PLACEHOLDER
 CE_RI0 = CE_RI0_PLACEHOLDER
 CE_LKS0 = CE_LKS0_PLACEHOLDER
 CE_CM0 = CE_CM0_PLACEHOLDER
 CE_SET0 = CE_SET0_PLACEHOLDER
+CE_OW0 = CE_OW0_PLACEHOLDER
 CE_TAG_FY = CE_TAG_FY_PLACEHOLDER
 CE_STATE0 = CE_STATE0_PLACEHOLDER
 CE_STATE1 = CE_STATE1_PLACEHOLDER
@@ -93,6 +134,7 @@ def ce_consts():
         kb[GEN ** (XC_LKS + i)] = CE_LKS0[i]
         kb[GEN ** (XC_CM + i)] = CE_CM0[i]
         kb[GEN ** (XC_SET + i)] = CE_SET0[i]
+        kb[GEN ** (XC_OW + i)] = CE_OW0[i]
     for i in unroll(0, 8):
         kb[GEN ** (XC_Z + i)] = 0
     return kb
@@ -157,6 +199,13 @@ def ce_plain(kb, src, x, gn):
     # BLAKE3 of the n bytes from byte x of src.
     d = ss_final(ss_run(kb * GEN ** XC_E0, src, x, gn))
     return d[0], d[1]
+
+
+@inline
+def ce_p8(x):
+    y = x * x
+    y = y * y
+    return y * y
 
 
 @inline
@@ -447,11 +496,15 @@ def ce_head(src, kb, s, t):
     gL = so_u32(wc, 4)
     assert gL != 1
     ss_le(gL, GEN ** CE_MAXV)
-    # The copies' prefix and the entry id's start.
-    st = ce_hdr(kb * GEN ** XC_EN, 10, gnl)
+    gB = ce_u16(wc, 8)
+    # The copies' prefix and the entry id's start; head's digest (the entry stream after head, H bytes).
+    cn, kn = ce_vint(gnl)
+    st = ce_runc(kb * GEN ** XC_EN, 10 + cn * GEN ** 8, kn * GEN)
     st = ss_run(st, src, pns, gnl)
     st = ce_runc(st, 18 + 32 * GEN ** 8, GEN ** 2)
     st = ss_run(st, src, pk, GEN ** 32)
+    hf = ss_final(st)
+    gh = GEN ** 35 * kn * gnl
     st = ce_hdr(st, 26, gL)
     # The cell's namespace id, running hash start and leaf key.
     n0, n1 = ce_plain(kb, src, pns, gnl)
@@ -474,7 +527,7 @@ def ce_head(src, kb, s, t):
     j1 = ce_draw(sb, 1, wc[3])
     p4 = ce_swap(p3, 1, j1)
     # The pinned set: five members, each id below 128 bytes, and the id of the body.
-    pb = pk * GEN ** 72
+    pb = pk * GEN ** 74
     q = HeapBuf(6)
     q[1] = pb * GEN ** 8
     for m in unroll(0, 5):
@@ -490,6 +543,13 @@ def ce_head(src, kb, s, t):
         q[GEN ** (m + 1)] = qm * GEN ** 36 * gml
     pv = q[GEN ** 5]
     sd = ss_final(ss_run(kb * GEN ** XC_SET, src, pb, pv / pb))
+    # tail's digest: BLAKE3(22 || l0 || the leader's id), the leader the member at route position 0.
+    m0 = p4[1]
+    lt = ce_table(t, CE_ML, 5, 1, 0)
+    gl0 = lt[m0]
+    q0 = q[m0]
+    tst = ce_runc(kb * GEN ** XC_E0, 34 + TAB[gl0] * GEN ** 8, GEN ** 2)
+    td = ss_final(ss_run(tst, src, q0 * GEN ** 4, gl0))
     t[1] = pv
     t[GEN ** CE_AT] = GEN ** CT_VAL
     t[GEN ** CE_END] = pv * gL
@@ -516,6 +576,22 @@ def ce_head(src, kb, s, t):
     for k in unroll(0, 5):
         t[GEN ** (CE_PERM + k)] = p4[GEN ** k]
     t[GEN ** CE_LP] = 0
+    t[GEN ** CE_HF] = hf[0]
+    t[GEN ** (CE_HF + 1)] = hf[1]
+    t[GEN ** CE_TD] = td[0]
+    t[GEN ** (CE_TD + 1)] = td[1]
+    t[GEN ** CE_HL] = gh
+    t[GEN ** CE_EX] = kb * GEN ** XC_E0
+    t[GEN ** CE_RH] = hi[0]
+    t[GEN ** (CE_RH + 1)] = hi[1]
+    t[GEN ** CE_OW] = 0
+    t[GEN ** (CE_OW + 1)] = 0
+    t[GEN ** CE_BL] = gB
+    t[GEN ** CE_BD] = 1
+    t[GEN ** CE_EE] = 1
+    t[GEN ** CE_EV] = 1
+    t[GEN ** CE_EC] = 1
+    t[GEN ** CE_NI] = 1
     return 1
 
 
@@ -533,7 +609,10 @@ def ce_val(src, kb, s, t):
         sid = ss_flush(s[GEN ** CE_ID], src, fr, end)
         scp = ss_flush(s[GEN ** CE_CD], src, fr, end)
         vd = ss_final(sid)
-        t[GEN ** CE_AT] = GEN ** CT_LEAD
+        if s[GEN ** CE_BL] == 1:
+            t[GEN ** CE_AT] = GEN ** CT_LEAD
+        else:
+            t[GEN ** CE_AT] = GEN ** CT_BEF
         t[GEN ** CE_IF] = 1
         t[GEN ** CE_ID] = kb * GEN ** XC_E0
         t[GEN ** CE_CD] = scp
@@ -551,29 +630,248 @@ def ce_val(src, kb, s, t):
     return 1
 
 
+def ce_ne2(a0, a1, b0, b1):
+    # (a0, a1) != (b0, b1): the prover names the cell they differ at (sel) and gives the difference's inverse there.
+    sel = hint_witness("ce_sel")
+    assert sel * sel == sel
+    ce_nonzero((a0 + b0) * (sel + 1) + (a1 + b1) * sel)
+    return 1
+
+
+def ce_nofit(e1, e2, e3, gb, m: Const):
+    # No canonical varint of m bytes fits after body[0] (e1, e2, e3: the patterns of the three bytes after it; gb =
+    # g^B, B = n - H - T the body's length): l = B - 1 - m is below 1 (r 0), above MAX_VALUE_LEN (r 1), or the
+    # canonical varint of l (l < 2^21) is not the m bytes e1 .. em: another length (sel 0) or other bytes (sel 1;
+    # when the lengths differ too, l's varint is not those bytes either way).
+    r = hint_witness("ce_r4")
+    assert log(r) < 3
+    if r == 1:
+        ss_le(gb, GEN ** (1 + m))
+    elif r == GEN:
+        ss_le(GEN ** (CE_MAXV + 2 + m), gb)
+    else:
+        c, gk = ce_vint(gb / GEN ** (1 + m))
+        sel = hint_witness("ce_sel")
+        assert sel * sel == sel
+        if const(m == 1):
+            ce_nonzero((gk + GEN) * (sel + 1) + (c + e1) * sel)
+        if const(m == 2):
+            ce_nonzero((gk + GEN ** 2) * (sel + 1) + (c + e1 + e2 * GEN ** 8) * sel)
+        if const(m == 3):
+            ce_nonzero((gk + GEN ** 3) * (sel + 1) + (c + e1 + e2 * GEN ** 8 + e3 * GEN ** 16) * sel)
+    return 1
+
+
+def ce_owe(kb, o0, o1, d0, d1):
+    # The refusals owed after one more: H(refused-owed tag || 0 || o || d).
+    st = ce_run32(kb * GEN ** XC_OW, o0, o1)
+    st = ce_run32(st, d0, d1)
+    d = ss_final(st)
+    return d[0], d[1]
+
+
+def ce_bnext(kb, s, t, d0, d1, o0, o1, xe):
+    # An earlier entry read to its end at xe (entry digest d, refusals owed o after it): the leader's running hash
+    # folded over d, one entry more read; the leader's link next when none is left.
+    r0, r1 = ce_run(s[GEN ** CE_RH], s[GEN ** (CE_RH + 1)], d0, d1)
+    bl = s[GEN ** CE_BL] / GEN
+    t[1] = xe
+    if bl == 1:
+        t[GEN ** CE_AT] = GEN ** CT_LEAD
+    else:
+        t[GEN ** CE_AT] = GEN ** CT_BEF
+    t[GEN ** CE_IF] = 1
+    t[GEN ** CE_ID] = kb * GEN ** XC_E0
+    t[GEN ** CE_CD] = s[GEN ** CE_CD]
+    t[GEN ** CE_EX] = kb * GEN ** XC_E0
+    t[GEN ** CE_RH] = r0
+    t[GEN ** (CE_RH + 1)] = r1
+    t[GEN ** CE_OW] = o0
+    t[GEN ** (CE_OW + 1)] = o1
+    t[GEN ** CE_BL] = bl
+    t[GEN ** CE_BD] = s[GEN ** CE_BD] * GEN
+    t[GEN ** CE_EE] = 1
+    t[GEN ** CE_EV] = 1
+    t[GEN ** CE_EC] = 1
+    t[GEN ** CE_NI] = 1
+    ce_keep(s, t, CE_EX, CE_STW)
+    return 1
+
+
+def ce_bstart(src, kb, s, t):
+    # An earlier entry at the leader from its start: its class and length n; the class's proof from the bytes it
+    # needs at the start; the entry stream after its first H bytes (H + 1 + m for a copy), the value-id stream started
+    # for a copy. A class-0 entry (shorter than H + T) is read whole here.
+    p = s[1]
+    assert s[GEN ** CE_AT] == GEN ** CT_BEF
+    assert s[GEN ** CE_EE] == 1
+    w = as_at(src, p)
+    gc = w[0]
+    assert log(gc) < 7
+    gn = so_u32(w, 1)
+    x0 = p * GEN ** 5
+    xe = x0 * gn
+    gh = s[GEN ** CE_HL]
+    lt = ce_table(s, CE_ML, 5, 1, 0)
+    gt = lt[s[GEN ** CE_PERM]] * GEN ** 2
+    ght = gh * gt
+    x1 = x0 * gh
+    if gc == 1:
+        ss_le(gn * GEN, ght)
+        de = ss_final(ss_flush(kb * GEN ** XC_EN, src, x0, xe))
+        ce_bnext(kb, s, t, de[0], de[1], s[GEN ** CE_OW], s[GEN ** (CE_OW + 1)], xe)
+    else:
+        ss_le(ght, gn)
+        sh = ss_run(kb * GEN ** XC_EN, src, x0, gh)
+        hf = ss_final(sh)
+        o = StackBuf(4)
+        if gc == GEN ** 5:
+            assert hf[0] == s[GEN ** CE_HF]
+            assert hf[1] == s[GEN ** (CE_HF + 1)]
+            w5 = as_at(src, x1)
+            assert w5[0] == GEN ** 26
+            gv = hint_witness("ce_lv")
+            c, gk = ce_vint(gv)
+            assert gv != 1
+            ss_le(gv, GEN ** CE_MAXV)
+            assert gv * gk * GEN * ght == gn
+            bm = StackBuf(1)
+            if gk == GEN:
+                bm[0] = w5[17]
+            elif gk == GEN ** 2:
+                bm[0] = w5[17] + w5[18] * GEN ** 8
+            else:
+                bm[0] = w5[17] + w5[18] * GEN ** 8 + w5[19] * GEN ** 16
+            assert c == bm[0]
+            o[0] = ss_run(sh, src, x1, gk * GEN)
+            o[1] = x1 * GEN * gk
+            o[2] = 0
+            o[3] = kb * GEN ** XC_EN
+        elif gc == GEN ** 6:
+            assert gn == ght
+            assert hf[0] == s[GEN ** CE_HF]
+            assert hf[1] == s[GEN ** (CE_HF + 1)]
+            o[0] = sh
+            o[1] = x1
+            o[2] = 0
+            o[3] = kb * GEN ** XC_EN
+        else:
+            if gc == GEN:
+                ce_ne2(hf[0], hf[1], s[GEN ** CE_HF], s[GEN ** (CE_HF + 1)])
+            elif gc == GEN ** 3:
+                ss_le(ght * GEN, gn)
+                w3 = as_at(src, x1)
+                ce_nonzero(w3[0] + GEN ** 26)
+            elif gc == GEN ** 4:
+                ss_le(ght * GEN, gn)
+                w4 = as_at(src, x1)
+                gb = gn / ght
+                ce_nofit(w4[17], w4[18], w4[19], gb, 1)
+                ce_nofit(w4[17], w4[18], w4[19], gb, 2)
+                ce_nofit(w4[17], w4[18], w4[19], gb, 3)
+            else:
+                # The tail's proof is at the entry's end.
+                assert gc == GEN ** 2
+            o[0] = sh
+            o[1] = x1
+            o[2] = 1
+            o[3] = kb * GEN ** XC_E0
+        t[1] = o[1]
+        t[GEN ** CE_AT] = GEN ** CT_BEF
+        t[GEN ** CE_IF] = o[1]
+        t[GEN ** CE_ID] = o[3]
+        t[GEN ** CE_CD] = s[GEN ** CE_CD]
+        t[GEN ** CE_EX] = o[0]
+        t[GEN ** CE_RH] = s[GEN ** CE_RH]
+        t[GEN ** (CE_RH + 1)] = s[GEN ** (CE_RH + 1)]
+        t[GEN ** CE_OW] = s[GEN ** CE_OW]
+        t[GEN ** (CE_OW + 1)] = s[GEN ** (CE_OW + 1)]
+        t[GEN ** CE_BL] = s[GEN ** CE_BL]
+        t[GEN ** CE_BD] = s[GEN ** CE_BD]
+        t[GEN ** CE_EE] = xe
+        t[GEN ** CE_EV] = xe / gt
+        t[GEN ** CE_EC] = gc
+        t[GEN ** CE_NI] = o[2]
+        ce_keep(s, t, CE_EX, CE_STW)
+    return 1
+
+
+def ce_bbody(src, kb, s, t):
+    # An earlier entry's bytes up to the prover's q (the entry stream, and a copy's value-id stream, take them
+    # lazily); at the tail's start, the tail (T bytes) into the entry stream, the entry's digest, the class's proof
+    # from its tail (2: the tail differs; 5, 6: the tail is tail's, the value's id is not the cell's value's and is
+    # owed refused), the leader's running hash folded over the digest.
+    p = s[1]
+    assert s[GEN ** CE_AT] == GEN ** CT_BEF
+    xe = s[GEN ** CE_EE]
+    assert xe != 1
+    ev = s[GEN ** CE_EV]
+    q = hint_witness("ce_q")
+    ss_le(q, ev)
+    if q == ev:
+        fr = s[GEN ** CE_IF]
+        gt = xe / ev
+        sx = ss_flush(s[GEN ** CE_EX], src, fr, ev)
+        de = ss_final(ss_run(sx, src, ev, gt))
+        gc = s[GEN ** CE_EC]
+        ow = StackBuf(2)
+        if gc == GEN ** 2:
+            u0, u1 = ce_plain(kb, src, ev, gt)
+            ce_ne2(u0, u1, s[GEN ** CE_TD], s[GEN ** (CE_TD + 1)])
+            ow[0] = s[GEN ** CE_OW]
+            ow[1] = s[GEN ** (CE_OW + 1)]
+        elif s[GEN ** CE_NI] == 1:
+            ow[0] = s[GEN ** CE_OW]
+            ow[1] = s[GEN ** (CE_OW + 1)]
+        else:
+            a0, a1 = ce_plain(kb, src, ev, gt)
+            assert a0 == s[GEN ** CE_TD]
+            assert a1 == s[GEN ** (CE_TD + 1)]
+            vi = ss_final(ss_flush(s[GEN ** CE_ID], src, fr, ev))
+            ce_ne2(vi[0], vi[1], s[GEN ** CE_VID], s[GEN ** (CE_VID + 1)])
+            o0, o1 = ce_owe(kb, s[GEN ** CE_OW], s[GEN ** (CE_OW + 1)], vi[0], vi[1])
+            ow[0] = o0
+            ow[1] = o1
+        ce_bnext(kb, s, t, de[0], de[1], ow[0], ow[1], xe)
+    else:
+        ss_le(p * GEN, q)
+        t[1] = q
+        t[GEN ** CE_AT] = GEN ** CT_BEF
+        t[GEN ** CE_IF] = s[GEN ** CE_IF]
+        t[GEN ** CE_ID] = s[GEN ** CE_ID]
+        t[GEN ** CE_CD] = s[GEN ** CE_CD]
+        ce_keep(s, t, 0, 0)
+    return 1
+
+
 def ce_lead_log(src, kb, s, gn, q, gml, p, d0, d1):
-    # The leader's log from its copy (digest d): the record (index 1), the n digests after it from byte q + 2, the
-    # three openings after them. Returns the record's running hash and where the next read begins.
+    # The leader's log from its copy (digest d): the B entries before it read (the running hash after them, g^B),
+    # the record (index B + 1), the n digests after it from byte q + 2, the three openings after them, each at an
+    # index from B + 1 to B + 1 + n. Returns the record's running hash and where the next read begins.
     gn2 = gn * gn
     hb = HeapBuf(gn2 * GEN ** 4)
-    hb[1] = s[GEN ** CE_H0]
-    hb[GEN] = s[GEN ** (CE_H0 + 1)]
+    hb[1] = s[GEN ** CE_RH]
+    hb[GEN] = s[GEN ** (CE_RH + 1)]
     r0, r1 = ce_run(hb[1], hb[GEN], d0, d1)
     hb[GEN ** 2] = r0
     hb[GEN ** 3] = r1
     ce_chain(src, q * GEN ** 2, gn, hb * GEN ** 2)
     kh = ce_bits(s)
+    bd = s[GEN ** CE_BD]
+    hbo = hb / (bd * bd)
+    lo = bd * GEN
+    hi = gn * lo
     x = q * GEN ** 2 * ce_p32(gn)
-    x1 = ce_open(kb, src, x, kh, gml, p, hb, GEN, gn * GEN)
-    x2 = ce_open(kb, src, x1, kh, gml, p, hb, GEN, gn * GEN)
-    x3 = ce_open(kb, src, x2, kh, gml, p, hb, GEN, gn * GEN)
+    x1 = ce_open(kb, src, x, kh, gml, p, hbo, lo, hi)
+    x2 = ce_open(kb, src, x1, kh, gml, p, hbo, lo, hi)
+    x3 = ce_open(kb, src, x2, kh, gml, p, hbo, lo, hi)
     return r0, r1, x3
 
 
 def ce_lead(src, kb, s, t):
-    # The leader's copy: the shared prefix's stream, then its seat field; the leader's record (index 1, as the
-    # leader holds nothing before its copy); its entries after the copy by their digests; its own ByteCommit's
-    # opening and each later seat's view of the leader's, each at an index from 1 to the last entry given.
+    # The leader's copy: the shared prefix's stream, then its seat field; the leader's record (index B + 1, after
+    # the B entries the before-entry arm read); its entries after the copy by their digests; its own ByteCommit's
+    # opening and each later seat's view of the leader's, each at an index from B + 1 to the last entry given.
     p = s[1]
     assert s[GEN ** CE_AT] == GEN ** CT_LEAD
     g0 = s[GEN ** CE_PERM]
@@ -645,9 +943,11 @@ def ce_later(src, kb, s, t):
     assert n0 == s[GEN ** CE_NS]
     assert n1 == s[GEN ** (CE_NS + 1)]
     # The copy: [22 len] seat, [28 position], [32 len] slot = [0a len] record, the record
-    # [0a len] leader [12 len] namespace [1a 20] key [20 01] [2a 20] running hash.
+    # [0a len] leader [12 len] namespace [1a 20] key [20 varint(B + 1)] [2a 20] running hash.
     c1, k1 = ce_vint(gnl)
-    grec = GEN ** 73 * gl0 * k1 * gnl
+    ci, ki = ce_vint(s[GEN ** CE_BD] * GEN)
+    ki8 = ce_p8(ki)
+    grec = GEN ** 72 * gl0 * k1 * gnl * ki
     st = ce_runc(s[GEN ** CE_CD], 34 + TAB[gml] * GEN ** 8, GEN ** 2)
     st = ss_run(st, src, ps, gml)
     st = ce_runc(st, 40 + TAB[gp] * GEN ** 8, GEN ** 2)
@@ -660,7 +960,7 @@ def ce_later(src, kb, s, t):
     st = ss_run(st, src, pn, gnl)
     st = ce_runc(st, 26 + 32 * GEN ** 8, GEN ** 2)
     st = ce_run32(st, s[GEN ** CE_KEY], s[GEN ** (CE_KEY + 1)])
-    st = ce_runc(st, 32 + GEN ** 8 + 42 * GEN ** 16 + 32 * GEN ** 24, GEN ** 4)
+    st = ce_runc(st, 32 + ci * GEN ** 8 + (42 + 32 * GEN ** 8) * GEN ** 8 * ki8, GEN ** 3 * ki)
     st = ce_run32(st, s[GEN ** CE_LRH], s[GEN ** (CE_LRH + 1)])
     dc = ss_final(st)
     # The seat's log: before, the copy, after.
@@ -691,12 +991,16 @@ def ce_steps(src, kb, sts, n):
         s = sts * i32 * i32
         t = s * GEN ** 64
         op = hint_witness("ce_op")
-        assert log(op) < 4
+        assert log(op) < 6
         if op == 1:
             ce_head(src, kb, s, t)
         elif op == GEN:
             ce_val(src, kb, s, t)
         elif op == GEN ** 2:
+            ce_bstart(src, kb, s, t)
+        elif op == GEN ** 3:
+            ce_bbody(src, kb, s, t)
+        elif op == GEN ** 4:
             ce_lead(src, kb, s, t)
         else:
             ce_later(src, kb, s, t)
@@ -704,7 +1008,8 @@ def ce_steps(src, kb, sts, n):
 
 
 def ce_digest(kb, s):
-    # The digest of the state s: its cells (the stream pointers as zero), the entry id's stream, the copies' stream.
+    # The digest of the state s: its cells (the stream pointers as zero), the entry id's stream, the copies' stream,
+    # the earlier entry's stream.
     b = HeapBuf(CE_DW + 2)
     b[1] = 0
     b[GEN] = CE_STATE0
@@ -714,15 +1019,20 @@ def ce_digest(kb, s):
             b[GEN ** (3 + i)] = 0
         elif const(i == CE_CD):
             b[GEN ** (3 + i)] = 0
+        elif const(i == CE_EX):
+            b[GEN ** (3 + i)] = 0
         else:
             b[GEN ** (3 + i)] = s[GEN ** i]
     si = s[GEN ** CE_ID]
     sc = s[GEN ** CE_CD]
+    sx = s[GEN ** CE_EX]
     bi = b * GEN ** (3 + CE_STW)
     bc = bi * GEN ** SS_SW
+    bx = bc * GEN ** SS_SW
     for xi in mul_range(1, GEN ** SS_SW):
         bi[xi] = si[xi]
         bc[xi] = sc[xi]
+        bx[xi] = sx[xi]
     b[GEN ** (CE_DW + 1)] = 0
     d0, d1 = ss_hash(kb, b, GEN ** (16 * CE_DW))
     return d0, d1
@@ -754,6 +1064,7 @@ def ce_segment():
     raw = HeapBuf(CE_STW)
     swi = HeapBuf(SS_SW)
     swc = HeapBuf(SS_SW)
+    swx = HeapBuf(SS_SW)
     fs = HeapBuf(CE_STW)
     fb = HeapBuf(16)
     io = StackBuf(2)
@@ -780,6 +1091,8 @@ def ce_segment():
                 sts[GEN ** i] = kb * GEN ** XC_E0
             elif const(i == CE_CD):
                 sts[GEN ** i] = kb * GEN ** XC_E0
+            elif const(i == CE_EX):
+                sts[GEN ** i] = kb * GEN ** XC_E0
             else:
                 sts[GEN ** i] = 0
         io[0] = CE_START0
@@ -788,11 +1101,14 @@ def ce_segment():
         hint_witness(raw[0:CE_STW], "ce_s0")
         hint_witness(swi[0:SS_SW], "ce_si")
         hint_witness(swc[0:SS_SW], "ce_sc")
+        hint_witness(swx[0:SS_SW], "ce_sx")
         for i in unroll(0, CE_STW):
             if const(i == CE_ID):
                 sts[GEN ** i] = swi
             elif const(i == CE_CD):
                 sts[GEN ** i] = swc
+            elif const(i == CE_EX):
+                sts[GEN ** i] = swx
             else:
                 sts[GEN ** i] = raw[GEN ** i]
         d0, d1 = ce_digest(kb, sts)
@@ -804,7 +1120,7 @@ def ce_segment():
     x1 = f[1]
     assert x1 != p0
     if la == 1:
-        # F_cell: the set's id, the namespace's, key, seed, the value's entry id, no refusal owed.
+        # F_cell: the set's id, the namespace's, key, seed, the value's entry id, the refusals owed.
         assert f[GEN ** CE_AT] == GEN ** CT_DONE
         fb[1] = 0
         fb[GEN] = CE_KFACT0
@@ -815,25 +1131,39 @@ def ce_segment():
             fb[GEN ** (7 + i)] = f[GEN ** (CE_KEY + i)]
             fb[GEN ** (9 + i)] = f[GEN ** (CE_SEED + i)]
             fb[GEN ** (11 + i)] = f[GEN ** (CE_VID + i)]
-            fb[GEN ** (13 + i)] = 0
+            fb[GEN ** (13 + i)] = f[GEN ** (CE_OW + i)]
         fb[GEN ** 15] = 0
         e0, e1 = ss_hash(kb, fb, GEN ** (16 * 14))
         oo[0] = e0
         oo[1] = e1
     else:
-        # The streams, while they take bytes, take them to the segment's end, and from there in the next.
+        # The streams, while they take bytes, take them to the segment's end, and from there in the next: in the
+        # value, the entry id's and the copies'; in an earlier entry, its entry stream and, for a copy, its value-id
+        # stream.
         fr = f[GEN ** CE_IF]
         if fr == 1:
             fs[GEN ** CE_IF] = 1
             fs[GEN ** CE_ID] = f[GEN ** CE_ID]
             fs[GEN ** CE_CD] = f[GEN ** CE_CD]
-        else:
+            fs[GEN ** CE_EX] = f[GEN ** CE_EX]
+        elif f[GEN ** CE_AT] == GEN ** CT_VAL:
             fs[GEN ** CE_IF] = x1
             fs[GEN ** CE_ID] = ss_flush(f[GEN ** CE_ID], src, fr, x1)
             fs[GEN ** CE_CD] = ss_flush(f[GEN ** CE_CD], src, fr, x1)
-        for i in unroll(0, CE_STW):
+            fs[GEN ** CE_EX] = f[GEN ** CE_EX]
+        else:
+            fs[GEN ** CE_IF] = x1
+            fs[GEN ** CE_CD] = f[GEN ** CE_CD]
+            fs[GEN ** CE_EX] = ss_flush(f[GEN ** CE_EX], src, fr, x1)
+            if f[GEN ** CE_NI] == 1:
+                fs[GEN ** CE_ID] = f[GEN ** CE_ID]
+            else:
+                fs[GEN ** CE_ID] = ss_flush(f[GEN ** CE_ID], src, fr, x1)
+        for i in unroll(0, CE_EX):
             if const(((i + 256 - CE_IF) // 256) * (1 - (i + 256 - CE_CD - 1) // 256) == 0):
                 fs[GEN ** i] = f[GEN ** i]
+        for i in unroll(CE_EX + 1, CE_STW):
+            fs[GEN ** i] = f[GEN ** i]
         o0, o1 = ce_digest(kb, fs)
         oo[0] = o0
         oo[1] = o1

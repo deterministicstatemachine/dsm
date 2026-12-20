@@ -482,8 +482,8 @@ pub fn vector_reading(fields: &std::collections::BTreeMap<&str, &[u8]>, cell: &s
 
 // ── the program (`guests/sofi_cell.py`) ─────────────────────────────────────────────────────────────────────────
 //
-// The program reads a leader that holds no entry before its copy: a reading whose leader holds earlier entries has no
-// proof here ([`read_bytes`] is `None`), a delay, never a weaker reading (the reference states their refusals owed).
+// The program reads every entry the leader holds before its copy in full (the before-entry arm): each with the class
+// of its proof that it is no position-0 copy of the cell, or a copy whose value's id is owed refused ([`Class`]).
 
 use crate::program::{cell, cells, gp, literal};
 pub use crate::successor_seg_program::Streams;
@@ -505,10 +505,14 @@ const TAG_LEAF_KEY: &[u8] = b"DSM/storage/cell-leaf-key/v1";
 const TAG_COMMIT: &[u8] = b"DSM/storage/bytecommit/v1";
 /// The read's first byte in M (cell 0 zero).
 pub const M_OFF: u64 = 16;
+/// The tag of the refusals owed: `o_(k+1) = H(tag || 0 || o_k || id_k)`, `o_0` zero.
+pub const TAG_OWED: &[u8] = b"DSM/economic-proof/sofi-cell/refused-owed/v1";
 /// The state's cells (`CE_STW`).
-pub const STATE_CELLS: usize = 44;
+pub const STATE_CELLS: usize = 60;
 /// The most value bytes one segment reads (two streams take each).
 pub const SEGMENT_BYTES: u64 = 16_384;
+/// What an earlier entry's start or end costs a segment, in value bytes.
+const ENTRY_LOAD: u64 = 2_048;
 
 fn cell_list(c: &[F128]) -> String {
     format!("[{}]", c.iter().map(|c| literal(*c)).collect::<Vec<_>>().join(", "))
@@ -543,6 +547,7 @@ pub fn placeholders() -> BTreeMap<String, String> {
         ("CE_LKS0", TAG_LEAF_KEY),
         ("CE_CM0", TAG_COMMIT),
         ("CE_SET0", crate::econ_final::TAG_STORAGE_SET),
+        ("CE_OW0", TAG_OWED),
     ] {
         out.insert(format!("{name}_PLACEHOLDER"), cell_list(&stream_cells(&Hash::tagged(tag))));
     }
@@ -587,10 +592,163 @@ pub fn program_with(main: &str) -> isa::Program {
 pub mod at {
     pub const HEAD: u8 = 0;
     pub const VAL: u8 = 1;
-    pub const LEAD: u8 = 2;
-    pub const LATER: u8 = 3;
-    pub const LATER2: u8 = 4;
-    pub const DONE: u8 = 5;
+    pub const BEF: u8 = 2;
+    pub const LEAD: u8 = 3;
+    pub const LATER: u8 = 4;
+    pub const LATER2: u8 = 5;
+    pub const DONE: u8 = 6;
+}
+
+/// The refusals owed over `ids` in order: zero for none, else `H(TAG_OWED || 0 || previous || id)` folded.
+pub fn owed_digest(ids: &[D32]) -> D32 {
+    ids.iter().fold([0; 32], |o, id| h(TAG_OWED, &[&o, id]))
+}
+
+/// F_cell's digest of a reading: BLAKE3 of the fact's key, the set's id, the namespace's BLAKE3, key, seed, the
+/// value's entry id, and the refusals owed ([`owed_digest`]).
+pub fn fact_of(f: &Finality) -> D32 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&h(TAG_FACT, &[]));
+    for d in [&f.set_id, blake3::hash(&f.namespace).as_bytes(), &f.key, &f.seed, &f.value_id, &owed_digest(&f.refused_owed)] {
+        hasher.update(d);
+    }
+    *hasher.finalize().as_bytes()
+}
+
+/// The proof an earlier entry at the leader carries (its class byte in M): that it is no position-0 copy of the cell
+/// at its leader, or that it is one whose value's id is owed refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    /// Shorter than head and tail together.
+    Short = 0,
+    /// The entry stream's digest after its first H bytes is not head's.
+    Prefix = 1,
+    /// BLAKE3 of its last T bytes is not tail's.
+    Tail = 2,
+    /// Its byte H is not 0x1a.
+    Field = 3,
+    /// No canonical varint of 1..3 bytes of a length in 1..MAX_VALUE_LEN follows the 0x1a.
+    Varint = 4,
+    /// A copy carrying a value: its id owed refused.
+    Copy = 5,
+    /// A copy with no value field: the id of no bytes owed refused.
+    Empty = 6,
+}
+
+/// An earlier entry as M holds it and the hints its two steps pop.
+#[derive(Clone, Debug)]
+struct Entry {
+    class: Class,
+    x0: u64,
+    xe: u64,
+    ev: u64,
+    /// Where the entry's lazily taken bytes begin.
+    from: u64,
+    start: Vec<(&'static str, Vec<F128>)>,
+    end: Vec<(&'static str, Vec<F128>)>,
+}
+
+fn inv0(x: F128) -> F128 {
+    if x.is_zero() { x } else { x.inv() }
+}
+
+/// `ce_ne2`'s hints: the cell the digests differ at and the difference's inverse there (zero when they agree, so the
+/// constraint refuses).
+fn ne2(out: &mut Vec<(&'static str, Vec<F128>)>, a: &D32, b: &D32) {
+    let ([a0, a1], [b0, b1]) = (cells(a), cells(b));
+    let (sel, d) = if a0 != b0 { (0, a0 + b0) } else { (1, a1 + b1) };
+    out.push(("ce_sel", vec![F128::new(sel, 0)]));
+    out.push(("ce_inv", vec![inv0(d)]));
+}
+
+/// The cell of up to three bytes as the program builds it from their patterns.
+fn pattern_cell(bytes: &[u8]) -> F128 {
+    bytes.iter().enumerate().fold(F128::new(0, 0), |acc, (k, &b)| acc + F128::new(u64::from(b), 0) * gp(8 * k as u64))
+}
+
+/// The class of `e`'s proof an honest prover gives: a copy's own class, else the first of Short, Prefix, Tail, Field,
+/// Varint that holds of it.
+fn honest_class(e: &[u8], head: &[u8], tail: &[u8], seat: &[u8], ns: &[u8], key: &D32) -> Class {
+    let (hl, tl, n) = (head.len(), tail.len(), e.len());
+    match leader_copy_value(ns, key, seat, e) {
+        Some([]) => Class::Empty,
+        Some(_) => Class::Copy,
+        None if n < hl + tl => Class::Short,
+        None if &e[..hl] != head => Class::Prefix,
+        None if &e[n - tl..] != tail => Class::Tail,
+        // n > hl + tl here: an entry of exactly head and tail is the empty copy.
+        None if e[hl] != 0x1a => Class::Field,
+        None => Class::Varint,
+    }
+}
+
+/// The hints of `e`'s two steps for a proof of `class` (the honest values; where the claim is false, the inverse of
+/// zero is given as zero, so a constraint refuses it), and where its lazily taken bytes begin, from the entry's start.
+/// `None` for a copy's class over bytes of no copy.
+type Hints = Vec<(&'static str, Vec<F128>)>;
+fn class_hints(class: Class, e: &[u8], head: &[u8], tail: &[u8], seat: &[u8], ns: &[u8], key: &D32, vid: &D32) -> Option<(Hints, Hints, usize)> {
+    let (hl, tl, n) = (head.len(), tail.len(), e.len());
+    let (mut start, mut end) = (vec![], vec![]);
+    let lazy = match class {
+        Class::Short => 0,
+        Class::Prefix => {
+            let mut s = Hash::tagged(TAG_ENTRY);
+            s.absorb(&e[..hl.min(n)]);
+            let mut t = Hash::tagged(TAG_ENTRY);
+            t.absorb(head);
+            ne2(&mut start, &s.finalize(), &t.finalize());
+            hl
+        }
+        Class::Tail => {
+            ne2(&mut end, blake3::hash(&e[n.saturating_sub(tl)..]).as_bytes(), blake3::hash(tail).as_bytes());
+            hl
+        }
+        Class::Field => {
+            start.push(("ce_inv", vec![inv0(gp(u64::from(*e.get(hl)?)) + gp(0x1a))]));
+            hl
+        }
+        Class::Varint => {
+            let b = n as i64 - (hl + tl) as i64;
+            for m in 1..=3i64 {
+                let l = b - 1 - m;
+                if l <= 0 {
+                    start.push(("ce_r4", vec![gp(0)]));
+                } else if l > MAX_VALUE_LEN as i64 {
+                    start.push(("ce_r4", vec![gp(1)]));
+                } else {
+                    start.push(("ce_r4", vec![gp(2)]));
+                    start.push(("ce_vi", vint_hint(l as u64)));
+                    let canon = varint_bytes(l as u64);
+                    let (k, mu) = (canon.len() as u64, m as u64);
+                    if k != mu {
+                        start.push(("ce_sel", vec![F128::new(0, 0)]));
+                        start.push(("ce_inv", vec![inv0(gp(k) + gp(mu))]));
+                    } else {
+                        let bm = pattern_cell(e.get(hl + 1..hl + 1 + m as usize)?);
+                        start.push(("ce_sel", vec![F128::new(1, 0)]));
+                        start.push(("ce_inv", vec![inv0(pattern_cell(&canon) + bm)]));
+                    }
+                }
+            }
+            hl
+        }
+        Class::Copy | Class::Empty => {
+            let v = leader_copy_value(ns, key, seat, e)?;
+            if v.is_empty() != (class == Class::Empty) {
+                return None;
+            }
+            ne2(&mut end, &fact::entry_digest(v), vid);
+            if v.is_empty() {
+                hl
+            } else {
+                let m = varint_bytes(v.len() as u64).len();
+                start.push(("ce_lv", vec![gp(v.len() as u64)]));
+                start.push(("ce_vi", vint_hint(v.len() as u64)));
+                hl + 1 + m
+            }
+        }
+    };
+    Some((start, end, lazy))
 }
 
 fn varint_bytes(v: u64) -> Vec<u8> {
@@ -651,16 +809,33 @@ pub struct Cell {
     value: Vec<u8>,
     sums: Vec<(u64, u64, u8)>,
     siblings: Vec<Vec<D32>>,
+    /// head's digest in the entry stream, tail's plain digest, H.
+    hf: D32,
+    td: D32,
+    hl: u64,
+    entries: Vec<Entry>,
+    /// The leader's running hash and the refusals owed after each earlier entry (index 0: before any).
+    rh: Vec<D32>,
+    ow: Vec<D32>,
 }
 
 fn u16_len(n: usize) -> Option<[u8; 2]> {
     Some(u16::try_from(n).ok()?.to_be_bytes())
 }
 
-/// M for `r` (with its zero cell first), or `None` when the program reads no such reading: a leader with entries before
-/// its copy, a member id of 128 bytes or more, a counter of 256 or more, more than 65,535 digests in a list.
+/// M for `r` (with its zero cell first), or `None` when the program reads no such reading: a member id of 128 bytes or
+/// more, a counter of 256 or more, more than 65,535 digests in a list or entries before the leader's copy, M of 2^21
+/// bytes or more.
 pub fn read_bytes(r: &Reading) -> Option<Cell> {
-    if !r.leader.before.is_empty() || r.counters.iter().any(|&c| c >= 256) || r.members.len() != ROUTE_LEN {
+    read_bytes_as(r, None)
+}
+
+/// M for `r` with the earlier entries' classes given (`None`: an honest prover's), their hints for those classes.
+pub fn read_bytes_as(r: &Reading, classes: Option<&[Class]>) -> Option<Cell> {
+    if classes.is_some_and(|c| c.len() != r.leader.before.len()) {
+        return None;
+    }
+    if r.counters.iter().any(|&c| c >= 256) || r.members.len() != ROUTE_LEN {
         return None;
     }
     if r.members.iter().any(|(id, _)| id.is_empty() || id.len() >= 128) || r.namespace.is_empty() || r.namespace.len() > 128 {
@@ -684,6 +859,7 @@ pub fn read_bytes(r: &Reading) -> Option<Cell> {
     m.extend_from_slice(&r.seed);
     m.extend(r.counters.iter().map(|&c| c as u8));
     m.extend_from_slice(&(r.value.len() as u32).to_be_bytes());
+    m.extend_from_slice(&u16_len(r.leader.before.len())?);
     let pb = m.len();
     m.extend_from_slice(&0x0002u16.to_be_bytes());
     m.extend_from_slice(&3u16.to_be_bytes());
@@ -696,6 +872,31 @@ pub fn read_bytes(r: &Reading) -> Option<Cell> {
     let set = h(crate::econ_final::TAG_STORAGE_SET, &[&m[pb..]]);
     let pv = m.len() as u64;
     m.extend_from_slice(&r.value);
+    // The leader's entries before its copy, each with its proof's class.
+    let mut head = Vec::new();
+    field_bytes(&mut head, 1, ns);
+    field_bytes(&mut head, 2, key);
+    let mut tail = Vec::new();
+    field_bytes(&mut tail, 4, seat(0));
+    let vid = fact::entry_digest(&r.value);
+    let (mut entries, mut rh, mut ow) = (vec![], vec![fact::running_hash_init(ns, key)], vec![[0u8; 32]]);
+    for (k, e) in r.leader.before.iter().enumerate() {
+        let class = classes.map_or_else(|| honest_class(e, &head, &tail, seat(0), ns, key), |c| c[k]);
+        let (start, end, lazy) = class_hints(class, e, &head, &tail, seat(0), ns, key, &vid)?;
+        m.push(class as u8);
+        m.extend_from_slice(&u32::try_from(e.len()).ok()?.to_be_bytes());
+        let x0 = m.len() as u64;
+        m.extend_from_slice(e);
+        let xe = m.len() as u64;
+        let ev = if class == Class::Short { xe } else { xe.checked_sub(tail.len() as u64).filter(|&v| v >= x0 + lazy as u64)? };
+        entries.push(Entry { class, x0, xe, ev, from: x0 + lazy as u64, start, end });
+        rh.push(fact::running_hash_next(rh.last()?, &fact::entry_digest(e)));
+        let o = *ow.last()?;
+        ow.push(match (class, leader_copy_value(ns, key, seat(0), e)) {
+            (Class::Copy | Class::Empty, Some(v)) => h(TAG_OWED, &[&o, &fact::entry_digest(v)]),
+            _ => o,
+        });
+    }
     m.extend_from_slice(seat(0));
     m.extend_from_slice(&u16_len(r.leader.after.len())?);
     for d in &r.leader.after {
@@ -726,7 +927,7 @@ pub fn read_bytes(r: &Reading) -> Option<Cell> {
         siblings.push(l.committed.siblings.clone());
     }
     let end = m.len() as u64;
-    if siblings.iter().any(|s| s.len() != fact::DEPTH) {
+    if siblings.iter().any(|s| s.len() != fact::DEPTH) || end + 512 >= 1 << 21 {
         return None;
     }
     let mut prefix = Hash::tagged(TAG_ENTRY);
@@ -739,7 +940,9 @@ pub fn read_bytes(r: &Reading) -> Option<Cell> {
     prefix.absorb(&varint_bytes(r.value.len() as u64));
     let leader_copy = copy_bytes(ns, key, &r.value, seat(0), 0, None);
     let h0 = fact::running_hash_init(ns, key);
-    let lrh = fact::running_hash_next(&h0, &fact::entry_digest(&leader_copy));
+    let lrh = fact::running_hash_next(rh.last()?, &fact::entry_digest(&leader_copy));
+    let mut hs = Hash::tagged(TAG_ENTRY);
+    hs.absorb(&head);
     let sums = (0..4)
         .map(|k| {
             let i = 4 - k as u32;
@@ -770,6 +973,12 @@ pub fn read_bytes(r: &Reading) -> Option<Cell> {
         value: r.value.clone(),
         sums,
         siblings,
+        hf: hs.finalize(),
+        td: *blake3::hash(&tail).as_bytes(),
+        hl: head.len() as u64,
+        entries,
+        rh,
+        ow,
     })
 }
 
@@ -780,11 +989,16 @@ pub struct Image {
     pub at: u8,
     id: Hash,
     copy: Hash,
+    /// An earlier entry's stream.
+    ex: Hash,
+    /// The earlier entries read, and whether the next is begun.
+    bd: usize,
+    inside: bool,
 }
 
 impl Image {
     pub fn start() -> Self {
-        Image { p: M_OFF, at: at::HEAD, id: Hash::default(), copy: Hash::default() }
+        Image { p: M_OFF, at: at::HEAD, id: Hash::default(), copy: Hash::default(), ex: Hash::default(), bd: 0, inside: false }
     }
 
     /// The state's cells (`CE_*`), the stream pointers as zero.
@@ -797,28 +1011,28 @@ impl Image {
         out[3] = gp(0);
         let Some(c) = c.filter(|_| self.at != at::HEAD) else { return out };
         out[2] = gp(c.pv + c.len);
-        if self.at == at::VAL {
+        if self.at == at::VAL || (self.at == at::BEF && self.inside) {
             out[3] = gp(self.p);
         }
-        let mut put = |k: usize, d: &D32| {
+        let put = |out: &mut Vec<F128>, k: usize, d: &D32| {
             let [a, b] = cells(d);
             out[k] = a;
             out[k + 1] = b;
         };
-        put(6, &c.ns_id);
-        put(8, &c.key);
-        put(10, &c.seed);
-        put(12, &c.set);
-        put(14, &c.lk);
-        put(16, &c.h0);
+        put(&mut out, 6, &c.ns_id);
+        put(&mut out, 8, &c.key);
+        put(&mut out, 10, &c.seed);
+        put(&mut out, 12, &c.set);
+        put(&mut out, 14, &c.lk);
+        put(&mut out, 16, &c.h0);
         if self.at > at::VAL {
-            put(18, &c.vid);
+            put(&mut out, 18, &c.vid);
         }
         if self.at > at::LEAD {
-            put(20, &c.lrh);
+            put(&mut out, 20, &c.lrh);
         }
         for (m, d) in c.md.iter().enumerate() {
-            put(28 + 2 * m, d);
+            put(&mut out, 28 + 2 * m, d);
         }
         out[22] = gp(c.nsl);
         for k in 0..ROUTE_LEN {
@@ -829,6 +1043,24 @@ impl Image {
             out[43] = gp(c.positions[0] as u64);
         } else if self.at == at::DONE {
             out[43] = gp(c.positions[1] as u64);
+        }
+        put(&mut out, 44, &c.hf);
+        put(&mut out, 46, &c.td);
+        out[48] = gp(c.hl);
+        put(&mut out, 50, &c.rh[self.bd]);
+        put(&mut out, 52, &c.ow[self.bd]);
+        out[54] = gp((c.entries.len() - self.bd) as u64);
+        out[55] = gp(self.bd as u64);
+        let one = gp(0);
+        out[56..60].copy_from_slice(&[one; 4]);
+        if self.inside {
+            let e = &c.entries[self.bd];
+            out[56] = gp(e.xe);
+            out[57] = gp(e.ev);
+            out[58] = gp(e.class as u64);
+            if matches!(e.class, Class::Copy | Class::Empty) {
+                out[59] = z;
+            }
         }
         out
     }
@@ -849,7 +1081,7 @@ impl Image {
         for x in self.cells(c) {
             hasher.update(&bytes(&x));
         }
-        for x in stream_cells(&self.id).iter().chain(stream_cells(&self.copy).iter()) {
+        for x in stream_cells(&self.id).iter().chain(stream_cells(&self.copy).iter()).chain(stream_cells(&self.ex).iter()) {
             hasher.update(&bytes(x));
         }
         *hasher.finalize().as_bytes()
@@ -890,9 +1122,39 @@ impl Image {
                 self.p = q;
                 if q == end {
                     self.id = Hash::default();
-                    self.at = at::LEAD;
+                    self.at = if c.entries.is_empty() { at::LEAD } else { at::BEF };
                 }
                 1
+            }
+            at::BEF if !self.inside => {
+                let e = &c.entries[self.bd];
+                out.extend(e.start.iter().cloned());
+                if e.class == Class::Short {
+                    self.next_entry(c);
+                } else {
+                    self.ex = Hash::tagged(TAG_ENTRY);
+                    self.ex.absorb(&c.m[e.x0 as usize..e.from as usize]);
+                    self.id = if matches!(e.class, Class::Copy | Class::Empty) { Hash::tagged(TAG_ENTRY) } else { Hash::default() };
+                    self.p = e.from;
+                    self.inside = true;
+                }
+                2
+            }
+            at::BEF => {
+                let e = &c.entries[self.bd];
+                let q = e.ev.min(limit.max(self.p + 1));
+                out.push(("ce_q", vec![gp(q)]));
+                let bytes = &c.m[self.p as usize..q as usize];
+                self.ex.absorb(bytes);
+                if matches!(e.class, Class::Copy | Class::Empty) {
+                    self.id.absorb(bytes);
+                }
+                self.p = q;
+                if q == e.ev {
+                    out.extend(e.end.iter().cloned());
+                    self.next_entry(c);
+                }
+                3
             }
             at::LEAD => {
                 for s in &c.siblings[..3] {
@@ -902,14 +1164,16 @@ impl Image {
                 }
                 self.p = c.later_at[0];
                 self.at = at::LATER;
-                2
+                4
             }
             _ => {
                 let k = usize::from(self.at - at::LATER);
                 let l0 = c.ml[c.perm[0]];
                 let k1 = varint_bytes(c.nsl).len() as u64;
-                let rec = 73 + l0 + k1 + c.nsl;
+                let index = c.entries.len() as u64 + 1;
+                let rec = 72 + l0 + k1 + c.nsl + varint_bytes(index).len() as u64;
                 out.push(("ce_vi", vint_hint(c.nsl)));
+                out.push(("ce_vi", vint_hint(index)));
                 out.push(("ce_vi", vint_hint(rec)));
                 out.push(("ce_vi", vint_hint(rec + 1 + varint_bytes(rec).len() as u64)));
                 for x in &c.siblings[3 + k] {
@@ -917,7 +1181,7 @@ impl Image {
                 }
                 self.p = if k == 0 { c.later_at[1] } else { c.end };
                 self.at += 1;
-                3
+                5
             }
         };
         if let Some(w) = w {
@@ -927,6 +1191,16 @@ impl Image {
             }
         }
         Some(self.p)
+    }
+
+    /// An earlier entry read to its end: the next, or the leader's link.
+    fn next_entry(&mut self, c: &Cell) {
+        self.p = c.entries[self.bd].xe;
+        self.bd += 1;
+        self.inside = false;
+        self.ex = Hash::default();
+        self.id = Hash::default();
+        self.at = if self.bd == c.entries.len() { at::LEAD } else { at::BEF };
     }
 }
 
@@ -953,17 +1227,20 @@ impl Plan {
             let from = s.clone();
             let mut steps = Vec::new();
             match s.at {
-                at::HEAD | at::VAL => {
+                at::HEAD | at::VAL | at::BEF => {
                     let mut load = 0;
                     loop {
                         let p = s.p;
-                        let was = s.at;
-                        let to = s.step(&cell, p + (budget - load).max(1), None).expect("a step");
+                        let (was, inside) = (s.at, s.inside);
+                        let to = s.step(&cell, p + budget.saturating_sub(load).max(1), None).expect("a step");
                         steps.push(to);
-                        if was == at::VAL {
+                        if was == at::VAL || was == at::BEF {
                             load += to - p;
                         }
-                        if s.at != at::VAL || load >= budget {
+                        if was == at::BEF && (!inside || !s.inside) {
+                            load += ENTRY_LOAD;
+                        }
+                        if !(s.at == at::VAL || s.at == at::BEF) || load >= budget {
                             break;
                         }
                     }
@@ -983,13 +1260,23 @@ impl Plan {
         Some(Plan::new(read_bytes(r)?, SEGMENT_BYTES))
     }
 
+    /// The plan of `r` with its earlier entries' proofs of `classes` (a prover's claim, true or not).
+    pub fn planned_as(r: &Reading, classes: &[Class]) -> Option<Plan> {
+        Some(Plan::new(read_bytes_as(r, Some(classes))?, SEGMENT_BYTES))
+    }
+
+    /// The classes of the earlier entries' proofs, in arrival order.
+    pub fn classes(&self) -> Vec<Class> {
+        self.cell.entries.iter().map(|e| e.class).collect()
+    }
+
     /// F_cell's digest: BLAKE3 of the fact's key, the set's id, the namespace's, key, seed, the value's entry id, and
-    /// 32 zero bytes (no refusal owed).
+    /// the refusals owed (zero for none), as [`fact_of`] states it of the reference's reading.
     pub fn fact(&self) -> D32 {
         let c = &self.cell;
         let mut hasher = blake3::Hasher::new();
         hasher.update(&h(TAG_FACT, &[]));
-        for d in [&c.set, &c.ns_id, &c.key, &c.seed, &c.vid, &[0u8; 32]] {
+        for d in [&c.set, &c.ns_id, &c.key, &c.seed, &c.vid, c.ow.last().expect("the refusals owed")] {
             hasher.update(d);
         }
         *hasher.finalize().as_bytes()
@@ -1033,6 +1320,7 @@ impl Plan {
             w.push("ce_s0", seg.from.cells(Some(c)));
             w.push("ce_si", stream_cells(&seg.from.id));
             w.push("ce_sc", stream_cells(&seg.from.copy));
+            w.push("ce_sx", stream_cells(&seg.from.ex));
         }
         let mut s = seg.from.clone();
         for &to in &seg.steps {

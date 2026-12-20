@@ -1548,8 +1548,9 @@ pub fn rv<P: Prover>(input: &rp::RvIn, fid: &D32) -> Result<(rp::Resolved, Proof
 
 /// The run of a cell's Final reading's segments (mark 42) over the reads a prover holds (`cep::Reading`), each proof
 /// `P`'s and over the run before it, cut where the planner says, the last stating F_cell. Reads the reference does not
-/// read Final are refused here before anything is proven; so are reads the program does not read (a leader holding
-/// entries before its copy: a delay, never a weaker reading).
+/// read Final are refused here before anything is proven. A leader holding entries before its copy is read too (the
+/// before-entry arm): each earlier entry's proof of no copy, and a refused earlier copy's value id in F_cell's refusals
+/// owed.
 pub fn cell<P: Prover>(r: &cep::Reading) -> Result<(cep::Finality, cep::Plan, Proofs), AggregateError> {
     let fin = cep::reading(r).map_err(|e| AggregateError::InvalidInput(e.0))?;
     let (plan, out) = cell_planned::<P>(r)?;
