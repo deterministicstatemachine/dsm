@@ -2242,6 +2242,25 @@ const ROUTE_TRADER_HELD: u64 = 50_000;
 /// from its state after `t4`.
 #[test]
 fn sofi_route_trader_with_cores_verdicts() -> Result<(), String> {
+    let (book, _o, _t, tokens, _claim) = route_trader_book()?;
+    for line in &book.summary {
+        println!("{line}");
+    }
+    let mut out = Vec::new();
+    put(&mut out, "network", NETWORK)?;
+    put(&mut out, "storage_set_id", &canonical_set_id()?)?;
+    put(&mut out, "rows", book.names.join(",").as_bytes())?;
+    for (k, tk) in tokens.iter().enumerate() {
+        put(&mut out, &format!("token_policy{k}"), &tk.policy)?;
+    }
+    out.extend(book.out);
+    println!("sofi_route_trader.bin: {} bytes, {} rows", out.len(), book.names.len());
+    kept_vector("sofi_route_trader.bin", &out)
+}
+
+/// The rows of `sofi_route_trader.bin` built with Core's producer: the book, O after `o6`, T after `t4`, O's two
+/// tokens in creation order, and the claim T's register holds at `t4`.
+fn route_trader_book() -> Result<(Book, Trader, Trader, Vec<Token>, Vec<u8>), String> {
     use dsm::core::bilateral_transaction_manager::compute_smt_key;
     use dsm::economic::peer_acceptance::acceptance_evidence_addr;
     use dsm::types::device_state::{BalanceDelta, BalanceDirection, DeviceState};
@@ -2385,8 +2404,119 @@ fn sofi_route_trader_with_cores_verdicts() -> Result<(), String> {
         claim = step.claim.clone();
     }
     let _ = t1;
+    Ok((book, o, t, tokens, claim))
+}
+
+// ── The routes' trader T as the recipient of O's escrow vaults (`vectors/sofi_route_trader_escrow.bin`) ──
+
+/// The base game's Y and table (`sofi_duel_start.bin` `s_base`: class 00 6B 00 02, Y, the 268-byte table, the kind).
+fn base_game() -> Result<([u8; 32], dsm::sofi::wire::ComputedTable), String> {
+    use dsm::sofi::wire::ComputedTable;
+    let start = fields_of(include_bytes!("../vectors/sofi_duel_start.bin"))?;
+    let s_base = start.get("s_base_bytes").ok_or("sofi_duel_start.bin has no s_base")?;
+    let d32 = |b: &[u8]| -> Result<[u8; 32], String> { b.try_into().map_err(why("32 bytes")) };
+    let table = &s_base[36..304];
+    let table = ComputedTable::new(
+        d32(&table[0..32])?,
+        d32(&table[32..64])?,
+        EscrowSigner::new(u16::from_be_bytes([table[64], table[65]]), &table[70..134]).map_err(why("signer a"))?,
+        EscrowSigner::new(u16::from_be_bytes([table[134], table[135]]), &table[140..204]).map_err(why("signer b"))?,
+        d32(&table[204..236])?,
+        d32(&table[236..268])?,
+    )
+    .map_err(why("the base game's table"))?;
+    Ok((d32(&s_base[4..36])?, table))
+}
+
+/// The routes' trader T as the recipient of O's escrow vaults (`vectors/sofi_route_trader_escrow.bin`,
+/// `sofi_route_trader.bin`'s layout): that vector's rows `o1`..`o6`, `t1`..`t4` exactly as it holds them (checked
+/// byte for byte), then O's escrow vaults, every branch paying T (its genesis and DevID), each funded in ERA from what
+/// O holds after its two vaults (3,000):
+/// - `o7`: computed terms (class 00 67 00 02) at the base game's Y and table (`sofi_duel_start.bin` `s_base`, so its
+///   start and match cells are the duel vectors'), wildstate-duel's three labels, 1,000 ERA;
+/// - `o8`: signed terms (class 00 63 00 01), Y = [0x5B; 32], `a-win` decided by signer 0xE1, `b-win` by 0xE2, 1,000 ERA;
+/// - `o9`: computed terms at the Y whose match cell `sofi_duel.bin`'s `x_cell` names (d(0x59, 999)), 500 ERA: no duel
+///   occupant holds its cells;
+/// - `o10`: signed terms as o8's but `a-win` decided by 0xE3 (another vault's terms, another K_verdict), 500 ERA.
+/// Then T's relationships with `o7`, `o8` and `o9` (`t5`, `t6`, `t7`), each setup naming the claim T's register holds
+/// before it (T continues from `t4`; its register has one step at each position). Core accepts every step. Escrow
+/// rows also have `vault_id`, `genesis_root`, `head`, `genesis_preimage` and `terms`; setup rows `vault_id`,
+/// `setup_body` and `setup_signature`. The release producer (`sofi_resolution_vectors.rs`,
+/// `sofi_release_trader_routes_with_cores_verdicts`) releases o7, o8 and o9 to T over T's real register.
+#[test]
+fn sofi_route_trader_escrow_with_cores_verdicts() -> Result<(), String> {
+    use dsm::sofi::wire::{ComputedBranch, ComputedEscrowTerms, EscrowBranch, EscrowOutcome};
+    let (mut book, mut o, mut t, tokens, mut claim) = route_trader_book()?;
+    let kept = std::fs::read(format!("{}/vectors/sofi_route_trader.bin", env!("CARGO_MANIFEST_DIR"))).map_err(why("sofi_route_trader.bin"))?;
+    if !kept.ends_with(&book.out) {
+        return Err("o1..o6, t1..t4 are not sofi_route_trader.bin's rows".into());
+    }
+    let (rg, rd) = (t.id.genesis, t.id.devid);
+    let (y, table) = base_game()?;
+    let mut y_x = [0x59u8; 32];
+    y_x[28..].copy_from_slice(&999u32.to_be_bytes());
+    let computed = |y: [u8; 32]| -> Result<Vec<u8>, String> {
+        let branches = [&b"a-wins"[..], b"b-wins", b"void"].into_iter().map(|l| ComputedBranch::new(l, rg, rd)).collect();
+        Ok(ComputedEscrowTerms::new(era(), y, table.clone(), branches).map_err(why("computed terms"))?.encode())
+    };
+    let signed = |a_signer: u8| -> Result<Vec<u8>, String> {
+        let mut branches = Vec::new();
+        for (label, seed) in [(&b"a-win"[..], a_signer), (b"b-win", 0xE2)] {
+            let outcome = EscrowOutcome::new(label, vec![verdict_signer(seed)?]).map_err(why("an outcome"))?;
+            branches.push(EscrowBranch::new(outcome, rg, rd));
+        }
+        Ok(EscrowTerms::new(era(), [0x5B; 32], branches).map_err(why("signed terms"))?.encode())
+    };
+    for (row, terms, stake) in [("o7", computed(y)?, 1_000u64), ("o8", signed(0xE1)?, 1_000), ("o9", computed(y_x)?, 500), ("o10", signed(0xE3)?, 500)] {
+        let addr = terms_address_of(&terms);
+        let g = Genesis::of(&o.id, o.position + 1, [addr; 3], (stake, 0))?;
+        let unsigned = escrow_create(&g.preimage, &g.creation(), &terms, Vec::new())?;
+        let op = o.id.signs(&unsigned)?;
+        let step = o.admit_op(&mut book.world, &op, CreditSourceFacts::None, &Substrate::plain())?;
+        let preimage = g.preimage.encode().map_err(why("the genesis preimage"))?;
+        book.accepted(
+            row,
+            "escrow",
+            &o.id,
+            &step,
+            &[
+                ("vault_id", &g.vault_id),
+                ("genesis_root", &g.root),
+                ("head", &unsigned.to_bytes()),
+                ("genesis_preimage", &preimage),
+                ("terms", &terms),
+            ],
+        )?;
+    }
+    let fields = fields_of(&book.out)?;
+    for (row, vault_row) in [("t5", "o7"), ("t6", "o8"), ("t7", "o9")] {
+        let vault_id: [u8; 32] = fields
+            .get(&format!("{vault_row}_vault_id"))
+            .ok_or("an escrow vault")?
+            .as_slice()
+            .try_into()
+            .map_err(why("a vault id"))?;
+        let setup = t.setup(&vault_id, &claim)?;
+        let op = t.setup_op(&setup.body, &setup.body)?;
+        let Operation::SofiSetup { signature, .. } = &op else {
+            return Err("a setup that is not one".into());
+        };
+        let signature = signature.clone();
+        let step = t.admit_op(&mut book.world, &op, CreditSourceFacts::None, &Substrate::plain())?;
+        book.accepted(
+            row,
+            "setup",
+            &t.id,
+            &step,
+            &[("vault_id", &vault_id), ("setup_body", &setup.body.encode()), ("setup_signature", &signature)],
+        )?;
+        claim = step.claim.clone();
+    }
     for line in &book.summary {
         println!("{line}");
+    }
+    if !book.mismatches.is_empty() {
+        return Err(book.mismatches.join("\n"));
     }
     let mut out = Vec::new();
     put(&mut out, "network", NETWORK)?;
@@ -2396,6 +2526,6 @@ fn sofi_route_trader_with_cores_verdicts() -> Result<(), String> {
         put(&mut out, &format!("token_policy{k}"), &tk.policy)?;
     }
     out.extend(book.out);
-    println!("sofi_route_trader.bin: {} bytes, {} rows", out.len(), book.names.len());
-    kept_vector("sofi_route_trader.bin", &out)
+    println!("sofi_route_trader_escrow.bin: {} bytes, {} rows", out.len(), book.names.len());
+    kept_vector("sofi_route_trader_escrow.bin", &out)
 }
