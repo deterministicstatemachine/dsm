@@ -1455,7 +1455,9 @@ mod conditional_tests {
     //! ids from the exact bytes Core read at the start and match cells, and the
     //! link products as the carry states them, and a signed leg's verdict
     //! digest Dv (research/sofi_bind_fixture at feat/sofi-proofs 2db0fa37b,
-    //! over 53442d8a2's vectors and ladder reference). The vaults' terms are
+    //! over 53442d8a2's vectors and ladder reference; the parent's history and
+    //! authority regenerated at 27901a766, where V3's authority network is
+    //! Core's named network). The vaults' terms are
     //! O's o6 terms objects, decoded here by Core.
     use super::*;
     use crate::sofi::wire::{ComputedEscrowTerms, EscrowKind, ParentClaimRef, SofiResolutionClaim};
@@ -1517,8 +1519,8 @@ mod conditional_tests {
             selected: "87528e8f58a5e46bea64d417a1b2d0bc5dd72c02f6f2e399f116e230e60e84c0",
             exercise: "58ecdd680b8d8e65725f97f60892dafa74d2ac74f0475a40dd44a61d9db190e7",
             parent_digest: "f36849c43ec3cb03ecc1c24f01ca46d1769091060055628574ac411b69c59b28",
-            parent_history: "dc6d0bafddc57532d6b618e5611743b2ca1f205a2494ab2bfe9c7dff6bce4b92",
-            parent_authority: "4aca61926cb7ceab21f5bc9f58f3c537f15042498b6d0cc665907ed2db5e91b8",
+            parent_history: "9f128f123a4e7f28b2d36e35c37383b78cd1fc32853c5207a0af982e1d04c683",
+            parent_authority: "ed32c77b240ae1aa9181e476029bf4af593ecf5170f4bd1d590656b945eb0bb8",
             vault: "3d79eb013a90186ac8747c0d7b0515bd4f37ecd8e6ab0df908633713bfa91d45",
             creation: "7e822b3e3871506c4dd20a0caffd90d84f6407dfe631ad004d4c03f2c8913cbf",
             witness: "67d8d71ac8cfe615ce3e77d8b0d50d7375e3d2f8436a9f13f5056968598e1768",
@@ -1546,8 +1548,8 @@ mod conditional_tests {
             selected: "2fb781b490b3ce5e32837d6b6ed7849d6c13a773e43c6bd2d46daef14946bae1",
             exercise: "10722d47c8dc7b0e3004d4305285612d1a2e631f3cd39753db90c3d4f34c390c",
             parent_digest: "f36849c43ec3cb03ecc1c24f01ca46d1769091060055628574ac411b69c59b28",
-            parent_history: "dc6d0bafddc57532d6b618e5611743b2ca1f205a2494ab2bfe9c7dff6bce4b92",
-            parent_authority: "4aca61926cb7ceab21f5bc9f58f3c537f15042498b6d0cc665907ed2db5e91b8",
+            parent_history: "9f128f123a4e7f28b2d36e35c37383b78cd1fc32853c5207a0af982e1d04c683",
+            parent_authority: "ed32c77b240ae1aa9181e476029bf4af593ecf5170f4bd1d590656b945eb0bb8",
             vault: "3d79eb013a90186ac8747c0d7b0515bd4f37ecd8e6ab0df908633713bfa91d45",
             creation: "7e822b3e3871506c4dd20a0caffd90d84f6407dfe631ad004d4c03f2c8913cbf",
             witness: "67d8d71ac8cfe615ce3e77d8b0d50d7375e3d2f8436a9f13f5056968598e1768",
@@ -1575,8 +1577,8 @@ mod conditional_tests {
             selected: "31bccec60dafd46b2f528baab330e13f9dfdd6cdaa22b1d89b98a42d1bdc20bd",
             exercise: "742ab6fcb1a510df734693c355f65f35001133e519be73c4f1fc1f046ebea8ec",
             parent_digest: "f36849c43ec3cb03ecc1c24f01ca46d1769091060055628574ac411b69c59b28",
-            parent_history: "dc6d0bafddc57532d6b618e5611743b2ca1f205a2494ab2bfe9c7dff6bce4b92",
-            parent_authority: "4aca61926cb7ceab21f5bc9f58f3c537f15042498b6d0cc665907ed2db5e91b8",
+            parent_history: "9f128f123a4e7f28b2d36e35c37383b78cd1fc32853c5207a0af982e1d04c683",
+            parent_authority: "ed32c77b240ae1aa9181e476029bf4af593ecf5170f4bd1d590656b945eb0bb8",
             vault: "3d79eb013a90186ac8747c0d7b0515bd4f37ecd8e6ab0df908633713bfa91d45",
             creation: "7e822b3e3871506c4dd20a0caffd90d84f6407dfe631ad004d4c03f2c8913cbf",
             witness: "67d8d71ac8cfe615ce3e77d8b0d50d7375e3d2f8436a9f13f5056968598e1768",
@@ -1604,8 +1606,8 @@ mod conditional_tests {
             selected: "2fb781b490b3ce5e32837d6b6ed7849d6c13a773e43c6bd2d46daef14946bae1",
             exercise: "10722d47c8dc7b0e3004d4305285612d1a2e631f3cd39753db90c3d4f34c390c",
             parent_digest: "f36849c43ec3cb03ecc1c24f01ca46d1769091060055628574ac411b69c59b28",
-            parent_history: "dc6d0bafddc57532d6b618e5611743b2ca1f205a2494ab2bfe9c7dff6bce4b92",
-            parent_authority: "4aca61926cb7ceab21f5bc9f58f3c537f15042498b6d0cc665907ed2db5e91b8",
+            parent_history: "9f128f123a4e7f28b2d36e35c37383b78cd1fc32853c5207a0af982e1d04c683",
+            parent_authority: "ed32c77b240ae1aa9181e476029bf4af593ecf5170f4bd1d590656b945eb0bb8",
             vault: "3d79eb013a90186ac8747c0d7b0515bd4f37ecd8e6ab0df908633713bfa91d45",
             creation: "7e822b3e3871506c4dd20a0caffd90d84f6407dfe631ad004d4c03f2c8913cbf",
             witness: "67d8d71ac8cfe615ce3e77d8b0d50d7375e3d2f8436a9f13f5056968598e1768",
@@ -1633,8 +1635,8 @@ mod conditional_tests {
             selected: "556f3e3b1313af79a304f0c822fe095aaea192686ac1c15341559582d8b8103d",
             exercise: "a47bcf3edd3ff7b4d60d9e66d9b5e76ade7723b9c409a825fe3e6b238f7c82c6",
             parent_digest: "f36849c43ec3cb03ecc1c24f01ca46d1769091060055628574ac411b69c59b28",
-            parent_history: "dc6d0bafddc57532d6b618e5611743b2ca1f205a2494ab2bfe9c7dff6bce4b92",
-            parent_authority: "4aca61926cb7ceab21f5bc9f58f3c537f15042498b6d0cc665907ed2db5e91b8",
+            parent_history: "9f128f123a4e7f28b2d36e35c37383b78cd1fc32853c5207a0af982e1d04c683",
+            parent_authority: "ed32c77b240ae1aa9181e476029bf4af593ecf5170f4bd1d590656b945eb0bb8",
             vault: "3d79eb013a90186ac8747c0d7b0515bd4f37ecd8e6ab0df908633713bfa91d45",
             creation: "17a5f8eb6a93ff32c453497f90abe8db359e243f7bcd16c50bf1d8b40e5a9cec",
             witness: "27a96708af82c7cc58cc4f48b64427b34bdc6f3fbf4355e840806f2ad4e29952",
@@ -1657,8 +1659,8 @@ mod conditional_tests {
             selected: "bbd138f1b0b163acec831eaedd333e888c8636b8bbb46e46f79f1c7941341039",
             exercise: "31be088fe092ec5355b93f3a3e09170dd527f27366aaea6fcda8a0e16b4ce71b",
             parent_digest: "f36849c43ec3cb03ecc1c24f01ca46d1769091060055628574ac411b69c59b28",
-            parent_history: "dc6d0bafddc57532d6b618e5611743b2ca1f205a2494ab2bfe9c7dff6bce4b92",
-            parent_authority: "4aca61926cb7ceab21f5bc9f58f3c537f15042498b6d0cc665907ed2db5e91b8",
+            parent_history: "9f128f123a4e7f28b2d36e35c37383b78cd1fc32853c5207a0af982e1d04c683",
+            parent_authority: "ed32c77b240ae1aa9181e476029bf4af593ecf5170f4bd1d590656b945eb0bb8",
             vault: "3d79eb013a90186ac8747c0d7b0515bd4f37ecd8e6ab0df908633713bfa91d45",
             creation: "17a5f8eb6a93ff32c453497f90abe8db359e243f7bcd16c50bf1d8b40e5a9cec",
             witness: "27a96708af82c7cc58cc4f48b64427b34bdc6f3fbf4355e840806f2ad4e29952",
@@ -1681,8 +1683,8 @@ mod conditional_tests {
             selected: "b6fdea93cdd8cc68071f7321d09048ab72e326e64ca68606d447b6351fd2c48c",
             exercise: "208877c8ce31100334897207e250270ecdbd73a6e7f4572ac545020a255ebf22",
             parent_digest: "2e492296e19677e0f722ebe0fc4b36e59121ee7c75c3eba172f43dc2efbfd6fc",
-            parent_history: "4ae551503859f5ccb2a0f0a2b072f7f9973570ce416142c05f3190d2812f6446",
-            parent_authority: "4aca61926cb7ceab21f5bc9f58f3c537f15042498b6d0cc665907ed2db5e91b8",
+            parent_history: "daae5f721d8b0e13e57263d46d48a088ac5bb612c5cddbc0cffb6191c521b61b",
+            parent_authority: "ed32c77b240ae1aa9181e476029bf4af593ecf5170f4bd1d590656b945eb0bb8",
             vault: "e9e1d875bf1b9a9b1af6abd4ba7da5c323c854397900985ae4ef49aead99f3ed",
             creation: "2470f421915397b728df922b2f0808fa6d7287910542dee65bbb1f203d859904",
             witness: "fec0b280ea9cb4a6202452c4cd5227085fb2fd23bb1924e4e7b05ffaa5a8ad0c",
