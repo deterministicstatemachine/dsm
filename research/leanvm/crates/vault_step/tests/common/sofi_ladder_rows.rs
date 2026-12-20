@@ -16,6 +16,7 @@ use vault_step::sofi_object_program as obj;
 use vault_step::sofi_rv_program as rv;
 use vault_step::sofi_terms_program as tp;
 use vault_step::sofi_tpol_program as tq;
+use vault_step::sofi_verdict_program as vd;
 use vault_step::sofi_val_program::{self as vp, Terms};
 use vault_step::sofi_ws_program as ws;
 
@@ -67,6 +68,8 @@ pub enum Src {
     Bal(bl::Input),
     /// Signed escrow terms: the terms read's bytes (`tp::read_bytes`) and the query (the release's outcome).
     Terms(Vec<u8>, Vec<u8>),
+    /// A signed escrow leg's verdict: its bytes and its verdict cell.
+    Verdict(Vec<u8>, D32),
 }
 
 /// One row's facts as the pieces' references state them, in the order the ladder takes them, and what each is proven
@@ -278,6 +281,11 @@ fn row_in(name: &str, files: &Files) -> Row {
         let m = tp::read_bytes(o[format!("{vault_row}_terms").as_str()]);
         let f = tp::resolve(&m, &label).expect("the terms read");
         ingests.push((Ingest::Terms { f: f.clone(), vault, bal: true }, Src::Terms(m, label)));
+        // The release's verdict at the vault's verdict cell (Core's verdict_occupying), its signatures verified.
+        let bytes = routes[format!("{name}_verdict_bytes").as_str()].to_vec();
+        let cell: D32 = routes[format!("{vault_row}_verdict_cell").as_str()].try_into().expect("32");
+        let v = vd::resolve(&bytes, &cell).expect("Core's verdict authorizes the release");
+        ingests.push((Ingest::Verdict(v), Src::Verdict(bytes, cell)));
         f
     });
     // F_bal.

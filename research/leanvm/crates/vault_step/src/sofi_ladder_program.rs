@@ -39,6 +39,7 @@ use crate::sofi_object_program as obj;
 use crate::sofi_rv_program as rv;
 use crate::sofi_terms_program as tp;
 use crate::sofi_tpol_program as tq;
+use crate::sofi_verdict_program as vd;
 use crate::sofi_val_program::{self as vp, horner};
 use crate::sofi_ws_program as ws;
 use primitives::field::F128;
@@ -158,6 +159,15 @@ pub fn verdict_digest(f: &tp::Resolved) -> D32 {
     let fc = f.fact_cells();
     let mut v = cells(&h(TAG_VERDICT, &[])).to_vec();
     v.extend_from_slice(&fc[8..15]);
+    plain(&v)
+}
+
+/// The same digest from F_verdict's cells 4-10 (K_verdict, the outcome's four cells and g^len): what the verdict arm
+/// (`ld_verdict`) holds to the carry's Dv.
+pub fn verdict_digest_of_verdict(f: &vd::Resolved) -> D32 {
+    let fc = f.fact_cells();
+    let mut v = cells(&h(TAG_VERDICT, &[])).to_vec();
+    v.extend_from_slice(&fc[4..11]);
     plain(&v)
 }
 
@@ -341,6 +351,8 @@ pub struct State {
     /// Cell 23: the cells still owed, the product of `(z + cell_element)` over the cells the head requires, divided by
     /// each cell an F_cell proves final (mark 42, `Ingest::Cell`); the discharge requires it to be one.
     pub cells: F128,
+    /// Whether F_verdict was taken (cell 32; taken twice is not taken).
+    pub vtaken: bool,
 }
 
 impl State {
@@ -355,6 +367,7 @@ impl State {
         for d in [&self.balances, &self.genesis, &self.device, &self.verdict] {
             v.extend(cells(d));
         }
+        v.push(int(u64::from(self.vtaken)));
         v.resize(36, zero());
         v
     }
@@ -459,6 +472,7 @@ pub fn head(w: &Head<'_>) -> Result<State, Refused> {
         device: c.device,
         verdict: k.verdict,
         cells: owed_cells,
+        vtaken: false,
     })
 }
 
@@ -480,6 +494,8 @@ pub enum Ingest {
     Bal { f: bl::Resolved, list: Vec<D32> },
     /// F_cell (mark 42): a cell the position relies on, read Final.
     Cell(sc::Finality),
+    /// A signed escrow leg's verdict (F_verdict, mark 43).
+    Verdict(vd::Resolved),
 }
 
 /// Every comparison an ingest node makes, in the guest's order, and the state after it.
@@ -544,6 +560,11 @@ pub fn apply(s: &State, i: &Ingest) -> Result<State, Refused> {
             }
             if cell_kind(&f.namespace).is_none() {
                 return Err("F_cell is of no cell kind the ladder reads");
+            }
+        }
+        Ingest::Verdict(f) => {
+            if verdict_digest_of_verdict(f) != s.verdict {
+                return Err("the carry's verdict digest (Dv) is not the verdict's K_verdict and outcome");
             }
         }
         Ingest::Bal { f, list } => {
@@ -627,6 +648,7 @@ pub fn apply_unchecked(s: &State, i: &Ingest) -> State {
             let need = Need { kind, key: f.key, seed: f.seed, value: (!SLOT_KINDS.contains(&kind)).then_some(f.value_id) };
             n.cells = s.cells * (z + cell_element(al, &f.set_id, &need)).inv();
         }
+        Ingest::Verdict(_) => n.vtaken = !s.vtaken,
     }
     n
 }
@@ -650,6 +672,12 @@ pub fn discharge(k: &ca::Carry, s: &State) -> Result<ca::Carry, Refused> {
     }
     if s.cells != one() {
         return Err("the cells the position relies on are not those proven final (F_cell)");
+    }
+    if s.verdict != k.verdict {
+        return Err("the ladder is another carry's");
+    }
+    if s.verdict != [0; 32] && !s.vtaken {
+        return Err("a signed escrow leg's verdict is taken once");
     }
     let mut out = k.clone();
     out.owed = if s.az { [0; 32] } else { kal(&k.owed) };
@@ -905,7 +933,7 @@ pub fn head_hints(w: &Head<'_>, children: [F128; 2]) -> Vec<(String, Vec<F128>)>
     out
 }
 
-/// The arm bits, in the guest's order: rv, ws, obj, terms, tp, era, bal.
+/// The arm bits, in the guest's order: rv, ws, obj, terms, tp, era, bal, cell, verdict.
 fn arm(i: &Ingest) -> usize {
     match i {
         Ingest::Rv(_) => 0,
@@ -916,6 +944,7 @@ fn arm(i: &Ingest) -> usize {
         Ingest::Era { .. } => 5,
         Ingest::Bal { .. } => 6,
         Ingest::Cell(_) => 7,
+        Ingest::Verdict(_) => 8,
     }
 }
 
@@ -930,6 +959,7 @@ pub fn fact_of(i: &Ingest) -> Option<D32> {
         Ingest::Era { .. } => return None,
         Ingest::Bal { f, .. } => f.fact(),
         Ingest::Cell(f) => cell_fact(f),
+        Ingest::Verdict(f) => f.fact(),
     })
 }
 
@@ -944,15 +974,16 @@ pub fn fact_mark(i: &Ingest) -> Option<u64> {
         Ingest::Era { .. } => return None,
         Ingest::Bal { .. } => bl::MARK,
         Ingest::Cell(_) => 42,
+        Ingest::Verdict(_) => vd::MARK,
     })
 }
 
 /// An ingest node's hints (`ld_ingest`), the children's indices (the ladder state, the fact's run) given.
 pub fn ingest_hints(i: &Ingest, prev: F128, fact: Option<F128>) -> Vec<(String, Vec<F128>)> {
-    let mut bits = vec![zero(); 8];
+    let mut bits = vec![zero(); 9];
     bits[arm(i)] = one();
     let mut out: Vec<(String, Vec<F128>)> =
-        ["ld_irv", "ld_iws", "ld_iob", "ld_ite", "ld_itp", "ld_iera", "ld_ibal", "ld_ice"].iter().zip(bits).map(|(n, b)| (n.to_string(), vec![b])).collect();
+        ["ld_irv", "ld_iws", "ld_iob", "ld_ite", "ld_itp", "ld_iera", "ld_ibal", "ld_ice", "ld_ivd"].iter().zip(bits).map(|(n, b)| (n.to_string(), vec![b])).collect();
     out.push(("ld_prev".to_string(), vec![prev]));
     if let Some(x) = fact {
         out.push(("ld_fact".to_string(), vec![x]));
@@ -1003,6 +1034,7 @@ pub fn ingest_hints(i: &Ingest, prev: F128, fact: Option<F128>) -> Vec<(String, 
             out.push(("ld_fce".to_string(), cell_fact_cells(f)));
             out.push(("ld_cek".to_string(), vec![gp(u64::from(cell_kind(&f.namespace).unwrap_or(0)))]));
         }
+        Ingest::Verdict(f) => out.push(("ld_fvd".to_string(), f.fact_cells())),
     }
     out
 }

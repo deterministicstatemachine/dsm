@@ -220,6 +220,10 @@ pub enum EconomicKind {
     /// Research build, the third program: a range of a cell's Final reading (`guests/sofi_cell.py`): the route, the
     /// value, the leader's link and two later links, as `AuthoritySegment`, ending with F_cell.
     SofiCellSegment,
+    /// Research build, the third program: a range of an escrow verdict's read at its verdict cell
+    /// (`guests/sofi_verdict.py`), each SPX256f signature in the segment holding its bytes, as `AuthoritySegment`,
+    /// ending with F_verdict.
+    SofiVerdictSegment,
     /// Research build, the third program: a SoFi ladder state (`guests/sofi_ladder.py`): the facts a conditional
     /// carry's ladder took so far, from its head (the carry and F_val) through each ingest node; reading nothing.
     SofiLadder,
@@ -259,6 +263,7 @@ impl EconomicKind {
             Self::SofiValSegment => 30,
             Self::SofiWsSegment => 31,
             Self::SofiRvSegment => 40,
+            Self::SofiVerdictSegment => 43,
             Self::SofiLadder => 41,
             Self::SofiCellSegment => 42,
         }
@@ -292,6 +297,7 @@ impl EconomicKind {
             30 => Some(Self::SofiValSegment),
             31 => Some(Self::SofiWsSegment),
             40 => Some(Self::SofiRvSegment),
+            43 => Some(Self::SofiVerdictSegment),
             41 => Some(Self::SofiLadder),
             42 => Some(Self::SofiCellSegment),
             _ => None,

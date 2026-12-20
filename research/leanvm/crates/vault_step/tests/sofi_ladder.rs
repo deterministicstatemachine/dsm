@@ -198,6 +198,25 @@ fn each_signed_release_discharges_through_the_terms_arm() {
         let mut ro = r.clone();
         ro.ingests[ti].0 = Ingest::Terms { f: tp::resolve(&tp::read_bytes(o["o8_terms"]), other).expect("o8's terms"), vault, bal: true };
         assert_eq!(run(&ro, &k).err(), Some("the release's outcome is not the terms' query"), "{name}: the other outcome");
-        eprintln!("LD {name:16} {} facts after the head: owes nothing; o10's terms and the other query refused", r.ingests.len());
+        // The verdict left out, or taken twice: a signed escrow leg's carry is not discharged.
+        let vi = r.ingests.iter().position(|(i, _)| matches!(i, Ingest::Verdict(_))).expect("the verdict's ingest");
+        let taken = "a signed escrow leg's verdict is taken once";
+        let mut rn = r.clone();
+        rn.ingests.remove(vi);
+        assert_eq!(run(&rn, &k).err(), Some(taken), "{name}: the verdict left out");
+        let mut r2 = r.clone();
+        r2.ingests.push(r.ingests[vi].clone());
+        assert_eq!(run(&r2, &k).err(), Some(taken), "{name}: the verdict taken twice");
+        // The other release's verdict (the other outcome): its K_verdict and outcome are not the carry's Dv.
+        let (Ingest::Verdict(v), Src::Verdict(..)) = r.ingests[vi].clone() else { unreachable!() };
+        let other_name = if name == "s_a_win" { "s_b_win" } else { "s_a_win" };
+        let (Ingest::Verdict(vo), _) = row_trader(other_name).ingests[vi].clone() else { unreachable!() };
+        assert_eq!(vo.k_verdict, v.k_verdict, "{name}: one vault's verdict cell");
+        assert_ne!(vo.outcome, v.outcome, "{name}: the other outcome");
+        let mut rv = r.clone();
+        rv.ingests[vi].0 = Ingest::Verdict(vo);
+        let dvv = "the carry's verdict digest (Dv) is not the verdict's K_verdict and outcome";
+        assert_eq!(run(&rv, &k).err(), Some(dvv), "{name}: the other release's verdict");
+        eprintln!("LD {name:16} {} facts after the head: owes nothing; o10's terms, the other query, the other verdict, none and two refused", r.ingests.len());
     }
 }

@@ -184,6 +184,10 @@ fn fact_run(name: &str, fid: &D32, i: &Ingest, src: &Src, tally: &mut Tally) -> 
             let (r, _, p) = crate::sofi::terms::<StableProver>(m, q).expect("F_terms");
             (r.fact(), p)
         }
+        Src::Verdict(b, cell) => {
+            let (r, _, p) = crate::sofi::verdict::<StableProver>(b, cell).expect("F_verdict");
+            (r.fact(), p)
+        }
         Src::Era => return None,
     };
     assert_eq!(Some(got), fact, "{name}: the piece's fact is the reference's");

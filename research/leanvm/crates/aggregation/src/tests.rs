@@ -532,6 +532,15 @@ fn the_economic_program_is_pinned() {
 /// cells through E64, the signed leg's verdict cell through Dv) as elements of the pinned set, key, seed and value id;
 /// each F_cell ingested divides its element out; the discharge requires none owed. 360,481 instructions (366,460
 /// compiled for 2^19). Was 0a508882140e00ace5fbdcabad8c45d0e1fd78f5a19099929cc94cf4f83b8b52.
+/// Re-pinned for the verdict reader (mark 43, `sp_vd`, `guests/sofi_verdict.py`): an escrow verdict at its verdict
+/// cell read in segments to F_verdict (its entry id, K_verdict, the outcome), each SPX256f signature verified in the
+/// segment holding its bytes, Core's `verdict_authority` by constraint. `sp_m = ... + 56 sp_rv + 59 sp_vd`, at most one
+/// piece. 351,518 instructions (357,497 compiled for 2^19). Was
+/// 4f2304848c3f25d5c0c5f7fa1110306f9cbcf5e99932768a51c0f8ab1b1358d7.
+///
+/// Re-pinned for the ladder's verdict arm (`ld_verdict`, flag `ld_ivd`): F_verdict's K_verdict and outcome are the
+/// carry's Dv, state cell 32 the verdict taken; the discharge requires it whenever Dv is not zero. 351,638 instructions
+/// (357,617 compiled for 2^19). Was 150462d2dd418cc2d12208e3e0fbfb48de9ee11d2e260cdffbf3bbf28b58f09e.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);

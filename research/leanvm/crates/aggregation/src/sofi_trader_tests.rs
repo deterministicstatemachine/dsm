@@ -195,6 +195,10 @@ fn fact_run(name: &str, fid: &D32, i: &Ingest, src: &Src, tally: &mut Tally) -> 
             let (r, _, p) = crate::sofi::terms::<StableProver>(m, q).expect("F_terms");
             (r.fact(), p)
         }
+        Src::Verdict(b, cell) => {
+            let (r, _, p) = crate::sofi::verdict::<StableProver>(b, cell).expect("F_verdict");
+            (r.fact(), p)
+        }
         Src::Era => return None,
     };
     assert_eq!(Some(got), fact, "{name}: the piece's fact is the reference's");
@@ -836,6 +840,38 @@ fn every_row_by_a_trader_with_a_proven_register_proves_its_carry_over_its_parent
         let out = ingest(&s_t, p_t, &bad, run_o, true);
         assert!(matches!(out, Err(AggregateError::ProvingFailed)), "{name}: the other outcome's query: {:?}", out.err());
         refused.push(why);
+        // The signed leg's verdict (F_verdict, mark 43, its signatures verified in its run): the other release's
+        // verdict at o8's cell (the same K_verdict, the other outcome) refused at its ingest (ld_verdict's Dv check);
+        // the verdict left out, the ladder's last state refused at the discharge (ld_disch: Dv not zero, not taken).
+        let vi = r.ingests.iter().position(|(i, _)| matches!(i, Ingest::Verdict(_))).expect("the verdict's ingest");
+        let other_name = if name == "s_a_win" { "s_b_win" } else { "s_a_win" };
+        let ro = lr::row_trader(other_name);
+        let (bad, bsrc) = ro.ingests.iter().find(|(i, _)| matches!(i, Ingest::Verdict(_))).cloned().expect("the other verdict");
+        let (Ingest::Verdict(vb), Ingest::Verdict(vg)) = (&bad, &r.ingests[vi].0) else { unreachable!() };
+        assert_eq!((vb.k_verdict, vb.outcome != vg.outcome), (vg.k_verdict, true), "{name}: o8's cell, the other outcome");
+        let run_v = fact_run(name, &fid, &bad, &bsrc, &mut tally);
+        let (s_v, p_v) = states[vi].clone();
+        let why = ld::apply(&s_v, &bad).expect_err("the other release's verdict");
+        let out = ingest(&s_v, p_v, &bad, run_v, true);
+        assert!(matches!(out, Err(AggregateError::ProvingFailed)), "{name}: the other release's verdict: {:?}", out.err());
+        let fault = crate::node::take_last_proving_error().expect("the prover's words");
+        assert!(fault.contains("in ld_verdict"), "{name}: the other release's verdict refused in ld_verdict: {fault}");
+        refused.push(why);
+        let mut s_n = states[vi].clone();
+        for (j, (i, _)) in r.ingests.iter().enumerate().skip(vi + 1) {
+            let (p, _, _) = ingest(&s_n.0, s_n.1, i, fact_runs[j].clone(), false).unwrap_or_else(|e| panic!("{name}: without the verdict, ingest {j}: {e}"));
+            s_n = (ld::apply(&s_n.0, i).expect("the reference"), p);
+        }
+        let honest_cells: Vec<(Ingest, Proven)> = r.cell_ingests().into_iter().zip(cruns.iter().cloned()).collect();
+        let s_n = with_cells(name, &s_n, &honest_cells);
+        let why = ld::discharge(&k, &s_n.0).expect_err("the verdict left out");
+        let dw = LadderDischargeWork { carry: &k, state: &s_n.0, children: [0, 1] };
+        let out = node(vec![kp.clone(), s_n.1], SofiWork::LadderDischarge(&dw), true);
+        assert!(matches!(out, Err(AggregateError::ProvingFailed)), "{name}: the verdict left out: {:?}", out.err());
+        let fault = crate::node::take_last_proving_error().expect("the prover's words");
+        assert!(fault.contains("in ld_disch"), "{name}: the verdict left out refused in ld_disch: {fault}");
+        refused.push(why);
+        eprintln!("TR {name:16} the signed verdict's refusals by constraint: the other release's verdict (ld_verdict), none (ld_disch)");
     }
     if PAY_ROWS.iter().all(|r| paid.contains_key(r)) {
         assert_eq!(
@@ -878,9 +914,13 @@ fn every_row_by_a_trader_with_a_proven_register_proves_its_carry_over_its_parent
                 "the carry's verdict digest (Dv) is not the signed terms' K_verdict and query",
                 "the carry's verdict digest (Dv) is not the signed terms' K_verdict and query",
                 "the release's outcome is not the terms' query",
+                "the carry's verdict digest (Dv) is not the verdict's K_verdict and outcome",
+                "a signed escrow leg's verdict is taken once",
                 "the carry's verdict digest (Dv) is not the signed terms' K_verdict and query",
                 "the carry's verdict digest (Dv) is not the signed terms' K_verdict and query",
                 "the release's outcome is not the terms' query",
+                "the carry's verdict digest (Dv) is not the verdict's K_verdict and outcome",
+                "a signed escrow leg's verdict is taken once",
             ]
         );
     }
