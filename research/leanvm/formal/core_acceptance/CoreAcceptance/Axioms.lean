@@ -1,12 +1,11 @@
 import CoreAcceptance.Theorems
 
-/-! Each main theorem's axioms. Hashes and signatures are ideal by construction (`Model`), so no
-cryptographic axiom appears; anything beyond Lean's own `propext`, `Quot.sound`, `Classical.choice`
-would be listed here. -/
+/-! Each main theorem's axioms. Primitives are ideal by construction (`Model`), so no cryptographic
+axiom appears; anything beyond Lean's own `propext`, `Quot.sound`, `Classical.choice` would. -/
 
-#print axioms CoreAcceptance.fresh_receiver_without_parent_proof_accepts_invalid
-#print axioms CoreAcceptance.opening_not_step_proved
-#print axioms CoreAcceptance.gap_is_exactly_parent_validity
-#print axioms CoreAcceptance.carry_gives_valid
-#print axioms CoreAcceptance.payment_refused_with_parent_proof
-#print axioms CoreAcceptance.honest_chain_is_carried
+#print axioms CoreAcceptance.core_alone_accepts_invalid
+#print axioms CoreAcceptance.opening_is_no_core_step
+#print axioms CoreAcceptance.gap_is_predecessor_validity
+#print axioms CoreAcceptance.with_parent_accepts_only_valid
+#print axioms CoreAcceptance.counterexample_refused_with_parent
+#print axioms CoreAcceptance.honest_world_accepted

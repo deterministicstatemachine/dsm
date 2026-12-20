@@ -4887,6 +4887,27 @@ mod tests {
         }
     }
 
+    /// Source correspondence for `research/leanvm/formal/core_acceptance`
+    /// (`NativeChecks`, `rootPrev`): a receiver that kept nothing of the
+    /// payer takes the predecessor root a verified carry states. Past
+    /// position 1, `carried_parent` checks nothing of it natively and
+    /// `continues_kept` holds; at position 1 it must be the activation root.
+    /// Its validity is what the carry's recursion supplies, and only that.
+    #[test]
+    fn with_nothing_kept_the_predecessor_root_is_the_carrys() {
+        let stated = [0xEE; 32];
+        let past_one = carried(5, stated, [0xAB; 32]);
+        assert_eq!(continues_kept(&past_one, None), Ok(()));
+        let parent = carried_parent(&past_one).expect("a parent point");
+        assert_eq!(parent.root.economic_position(), 4);
+        assert_eq!(parent.root.economic_root(), stated);
+        let at_one = carried(1, stated, [0xAB; 32]);
+        assert_eq!(
+            carried_parent(&at_one).map(|_| ()),
+            Err(crate::economic::payer_carry::CarryRefusal::OtherRootBefore)
+        );
+    }
+
     fn kept_head(position: u64, root: [u8; 32]) -> KeptPeerState {
         KeptPeerState::rehydrate_kept(
             PEER_G,
