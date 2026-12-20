@@ -479,3 +479,573 @@ pub fn vector_reading(fields: &std::collections::BTreeMap<&str, &[u8]>, cell: &s
         later: [a, b],
     })
 }
+
+// ── the program (`guests/sofi_cell.py`) ─────────────────────────────────────────────────────────────────────────
+//
+// The program reads a leader that holds no entry before its copy: a reading whose leader holds earlier entries has no
+// proof here ([`read_bytes`] is `None`), a delay, never a weaker reading (the reference states their refusals owed).
+
+use crate::program::{cell, cells, gp, literal};
+pub use crate::successor_seg_program::Streams;
+use crate::successor_seg_program::{byte_cells, stream_cells};
+use crate::successor_stream::Hash;
+use primitives::field::F128;
+use std::collections::BTreeMap;
+
+pub const SOURCE: &str = include_str!("../../../guests/sofi_cell.py");
+const CONSTANTS: &str = "# ======================================================================== sofi cell: constants";
+const FUNCTIONS: &str = "# ======================================================================== sofi cell: functions";
+/// The tag of a state's digest.
+pub const TAG_STATE: &[u8] = b"DSM/economic-proof/sofi-cell-stream/state/v1";
+/// The fact's key: `H(tag || 0)`.
+pub const TAG_FACT: &[u8] = b"DSM/economic-proof/sofi-cell/v1";
+const TAG_ENTRY: &[u8] = b"DSM/storage/cell-entry/v1";
+const TAG_RUN_INIT: &[u8] = b"DSM/storage/cell-run-init/v1";
+const TAG_LEAF_KEY: &[u8] = b"DSM/storage/cell-leaf-key/v1";
+const TAG_COMMIT: &[u8] = b"DSM/storage/bytecommit/v1";
+/// The read's first byte in M (cell 0 zero).
+pub const M_OFF: u64 = 16;
+/// The state's cells (`CE_STW`).
+pub const STATE_CELLS: usize = 44;
+/// The most value bytes one segment reads (two streams take each).
+pub const SEGMENT_BYTES: u64 = 16_384;
+
+fn cell_list(c: &[F128]) -> String {
+    format!("[{}]", c.iter().map(|c| literal(*c)).collect::<Vec<_>>().join(", "))
+}
+
+fn part(bytes: &[u8]) -> F128 {
+    let mut padded = [0u8; 16];
+    padded[..bytes.len()].copy_from_slice(bytes);
+    cell(&padded)
+}
+
+/// The program's constants and functions for another program to take in.
+pub fn parts() -> (String, String) {
+    let (_, own) = SOURCE.split_once(CONSTANTS).expect("this program's constants");
+    let (consts, defs) = own.split_once(FUNCTIONS).expect("this program's functions");
+    (format!("{CONSTANTS}{consts}"), format!("{FUNCTIONS}{defs}"))
+}
+
+/// The program's own placeholders.
+pub fn placeholders() -> BTreeMap<String, String> {
+    let pair = |name: &str, v: &D32| {
+        let [a, b] = cells(v);
+        [(format!("{name}0_PLACEHOLDER"), literal(a)), (format!("{name}1_PLACEHOLDER"), literal(b))]
+    };
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
+    out.extend(pair("CE_STATE", &h(TAG_STATE, &[])));
+    out.extend(pair("CE_START", &Image::start().digest()));
+    out.extend(pair("CE_KFACT", &h(TAG_FACT, &[])));
+    for (name, tag) in [
+        ("CE_EN0", TAG_ENTRY),
+        ("CE_RI0", TAG_RUN_INIT),
+        ("CE_LKS0", TAG_LEAF_KEY),
+        ("CE_CM0", TAG_COMMIT),
+        ("CE_SET0", crate::econ_final::TAG_STORAGE_SET),
+    ] {
+        out.insert(format!("{name}_PLACEHOLDER"), cell_list(&stream_cells(&Hash::tagged(tag))));
+    }
+    let fy: Vec<String> = TAG_FY_PRF.iter().chain([&0u8]).map(|b| b.to_string()).collect();
+    out.insert("CE_TAG_FY_PLACEHOLDER".to_string(), format!("[{}]", fy.join(", ")));
+    out
+}
+
+/// The source of a program of this file's functions with `main`, and its placeholders: the policy-object reader's
+/// source with the fact opening's tree functions and this file's constants and functions after its own.
+pub fn source_with(main: &str) -> (String, BTreeMap<String, String>) {
+    let (base, mut map) = crate::sofi_object_program::source_with(main);
+    let (fo_consts, fo_defs) = {
+        let functions = "# ======================================================================== fact opening: functions";
+        let fmain = "# ======================================================================== fact opening: main";
+        let (c, rest) = fact::SOURCE.split_once(functions).expect("the fact opening's functions");
+        let (d, _) = rest.split_once(fmain).expect("the fact opening's main");
+        let shared = ["from snark_lib", "Y_TOWER =", "TWO_32 =", "B3_IV0 =", "B3_IV1 =", "TAB ="];
+        let c: String = c.lines().filter(|l| !shared.iter().any(|x| l.starts_with(x))).map(|l| format!("{l}\n")).collect();
+        let d = if base.contains("def fo_level(") { String::new() } else { format!("{functions}{d}") };
+        let c = if base.contains("FO_SMT_NODE_C0 =") { String::new() } else { c };
+        (c, d)
+    };
+    let (consts, defs) = parts();
+    let main_at = base.find("\ndef main():").expect("the main");
+    let fn_at = base.find("# ======================================================================== spx256f: functions").expect("the functions");
+    let source = format!("{}\n{fo_consts}\n{consts}\n{}\n{fo_defs}\n{defs}\n{}", &base[..fn_at], &base[fn_at..main_at], &base[main_at..]);
+    for (k, v) in fact::placeholders(b"DSM/cell-reader/none", 10) {
+        map.entry(k).or_insert(v);
+    }
+    map.extend(placeholders());
+    (source, map)
+}
+
+pub fn program_with(main: &str) -> isa::Program {
+    let (source, map) = source_with(main);
+    let ast = zkdsl_compiler::parse_with_replacements(&source, &map).expect("the SoFi cell program parses");
+    isa::Program::from(zkdsl_compiler::compile(&ast))
+}
+
+/// What the next step reads (`CT_*`).
+pub mod at {
+    pub const HEAD: u8 = 0;
+    pub const VAL: u8 = 1;
+    pub const LEAD: u8 = 2;
+    pub const LATER: u8 = 3;
+    pub const LATER2: u8 = 4;
+    pub const DONE: u8 = 5;
+}
+
+fn varint_bytes(v: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    varint(&mut out, v);
+    out
+}
+
+fn vint_hint(l: u64) -> Vec<F128> {
+    vec![gp(l & 127), gp((l >> 7) & 127), gp((l >> 14) & 127)]
+}
+
+fn sibling(s: &D32) -> Vec<F128> {
+    vec![part(&s[..3]), part(&s[3..19]), part(&s[19..27]), part(&s[27..])]
+}
+
+fn opening_bytes(o: &Opening) -> Option<Vec<u8>> {
+    let mut out = u32::try_from(o.index).ok()?.to_be_bytes().to_vec();
+    let rec = |c: &Commit, out: &mut Vec<u8>| {
+        out.extend_from_slice(&c.cycle_index.to_be_bytes());
+        out.extend_from_slice(&c.smt_root);
+        out.extend_from_slice(&c.bytes_used.to_be_bytes());
+        out.extend_from_slice(&c.parent_digest);
+    };
+    rec(&o.commit, &mut out);
+    match &o.parent {
+        None => out.push(0),
+        Some(p) => {
+            out.push(1);
+            rec(p, &mut out);
+        }
+    }
+    Some(out)
+}
+
+/// What the program reads of one cell: M and the values the steps derive.
+#[derive(Clone, Debug)]
+pub struct Cell {
+    pub m: Vec<u8>,
+    pv: u64,
+    len: u64,
+    later_at: [u64; 2],
+    end: u64,
+    nsl: u64,
+    ns_id: D32,
+    key: D32,
+    seed: D32,
+    set: D32,
+    lk: D32,
+    h0: D32,
+    vid: D32,
+    lrh: D32,
+    perm: [usize; ROUTE_LEN],
+    md: Vec<D32>,
+    ml: Vec<u64>,
+    positions: [usize; 2],
+    prefix: Hash,
+    value: Vec<u8>,
+    sums: Vec<(u64, u64, u8)>,
+    siblings: Vec<Vec<D32>>,
+}
+
+fn u16_len(n: usize) -> Option<[u8; 2]> {
+    Some(u16::try_from(n).ok()?.to_be_bytes())
+}
+
+/// M for `r` (with its zero cell first), or `None` when the program reads no such reading: a leader with entries before
+/// its copy, a member id of 128 bytes or more, a counter of 256 or more, more than 65,535 digests in a list.
+pub fn read_bytes(r: &Reading) -> Option<Cell> {
+    if !r.leader.before.is_empty() || r.counters.iter().any(|&c| c >= 256) || r.members.len() != ROUTE_LEN {
+        return None;
+    }
+    if r.members.iter().any(|(id, _)| id.is_empty() || id.len() >= 128) || r.namespace.is_empty() || r.namespace.len() > 128 {
+        return None;
+    }
+    if r.value.is_empty() || r.value.len() > MAX_VALUE_LEN {
+        return None;
+    }
+    // The route at the counters given, unchecked: the program checks the draws.
+    let mut perm = [0, 1, 2, 3, 4];
+    for (k, i) in (1..ROUTE_LEN as u32).rev().enumerate() {
+        let range = u64::from(i) + 1;
+        perm.swap(i as usize, (prf_word(&r.seed, i, r.counters[k]) % range) as usize);
+    }
+    let (ns, key) = (r.namespace.as_slice(), &r.key);
+    let seat = |p: usize| r.members[perm[p]].0.as_slice();
+    let mut m = vec![0u8; M_OFF as usize];
+    m.push(ns.len() as u8);
+    m.extend_from_slice(ns);
+    m.extend_from_slice(key);
+    m.extend_from_slice(&r.seed);
+    m.extend(r.counters.iter().map(|&c| c as u8));
+    m.extend_from_slice(&(r.value.len() as u32).to_be_bytes());
+    let pb = m.len();
+    m.extend_from_slice(&0x0002u16.to_be_bytes());
+    m.extend_from_slice(&3u16.to_be_bytes());
+    m.extend_from_slice(&(ROUTE_LEN as u32).to_be_bytes());
+    for (id, inc) in &r.members {
+        m.extend_from_slice(&(id.len() as u32).to_be_bytes());
+        m.extend_from_slice(id);
+        m.extend_from_slice(inc);
+    }
+    let set = h(crate::econ_final::TAG_STORAGE_SET, &[&m[pb..]]);
+    let pv = m.len() as u64;
+    m.extend_from_slice(&r.value);
+    m.extend_from_slice(seat(0));
+    m.extend_from_slice(&u16_len(r.leader.after.len())?);
+    for d in &r.leader.after {
+        m.extend_from_slice(d);
+    }
+    let mut siblings = vec![r.leader.committed.siblings.clone()];
+    m.extend(opening_bytes(&r.leader.committed)?);
+    for l in &r.later {
+        m.extend(opening_bytes(&l.leader_seen)?);
+        siblings.push(l.leader_seen.siblings.clone());
+    }
+    let mut later_at = [0; 2];
+    for (k, l) in r.later.iter().enumerate() {
+        later_at[k] = m.len() as u64;
+        m.push(l.position as u8);
+        m.extend_from_slice(seat(l.position));
+        m.extend_from_slice(seat(0));
+        m.extend_from_slice(ns);
+        m.extend_from_slice(&u16_len(l.before.len())?);
+        for d in &l.before {
+            m.extend_from_slice(d);
+        }
+        m.extend_from_slice(&u16_len(l.after.len())?);
+        for d in &l.after {
+            m.extend_from_slice(d);
+        }
+        m.extend(opening_bytes(&l.committed)?);
+        siblings.push(l.committed.siblings.clone());
+    }
+    let end = m.len() as u64;
+    if siblings.iter().any(|s| s.len() != fact::DEPTH) {
+        return None;
+    }
+    let mut prefix = Hash::tagged(TAG_ENTRY);
+    prefix.absorb(&[0x0a]);
+    prefix.absorb(&varint_bytes(ns.len() as u64));
+    prefix.absorb(ns);
+    prefix.absorb(&[0x12, 0x20]);
+    prefix.absorb(key);
+    prefix.absorb(&[0x1a]);
+    prefix.absorb(&varint_bytes(r.value.len() as u64));
+    let leader_copy = copy_bytes(ns, key, &r.value, seat(0), 0, None);
+    let h0 = fact::running_hash_init(ns, key);
+    let lrh = fact::running_hash_next(&h0, &fact::entry_digest(&leader_copy));
+    let sums = (0..4)
+        .map(|k| {
+            let i = 4 - k as u32;
+            let out = h(TAG_FY_PRF, &[&r.seed, &i.to_be_bytes(), &r.counters[k].to_be_bytes()]);
+            (out[..8].iter().map(|&b| u64::from(b)).sum::<u64>(), u64::from(out[7]), 0u8)
+        })
+        .collect();
+    Some(Cell {
+        m,
+        pv,
+        len: r.value.len() as u64,
+        later_at,
+        end,
+        nsl: ns.len() as u64,
+        ns_id: *blake3::hash(ns).as_bytes(),
+        key: *key,
+        seed: r.seed,
+        set,
+        lk: fact::leaf_key(ns, key),
+        h0,
+        vid: fact::entry_digest(&r.value),
+        lrh,
+        perm,
+        md: r.members.iter().map(|(id, _)| *blake3::hash(id).as_bytes()).collect(),
+        ml: r.members.iter().map(|(id, _)| id.len() as u64).collect(),
+        positions: [r.later[0].position, r.later[1].position],
+        prefix,
+        value: r.value.clone(),
+        sums,
+        siblings,
+    })
+}
+
+/// The state between two steps; at a segment's end the streams have taken every value byte to the position.
+#[derive(Clone, Debug)]
+pub struct Image {
+    pub p: u64,
+    pub at: u8,
+    id: Hash,
+    copy: Hash,
+}
+
+impl Image {
+    pub fn start() -> Self {
+        Image { p: M_OFF, at: at::HEAD, id: Hash::default(), copy: Hash::default() }
+    }
+
+    /// The state's cells (`CE_*`), the stream pointers as zero.
+    pub fn cells(&self, c: Option<&Cell>) -> Vec<F128> {
+        let z = F128::new(0, 0);
+        let mut out = vec![z; STATE_CELLS];
+        out[0] = gp(self.p);
+        out[1] = gp(u64::from(self.at));
+        out[2] = gp(0);
+        out[3] = gp(0);
+        let Some(c) = c.filter(|_| self.at != at::HEAD) else { return out };
+        out[2] = gp(c.pv + c.len);
+        if self.at == at::VAL {
+            out[3] = gp(self.p);
+        }
+        let mut put = |k: usize, d: &D32| {
+            let [a, b] = cells(d);
+            out[k] = a;
+            out[k + 1] = b;
+        };
+        put(6, &c.ns_id);
+        put(8, &c.key);
+        put(10, &c.seed);
+        put(12, &c.set);
+        put(14, &c.lk);
+        put(16, &c.h0);
+        if self.at > at::VAL {
+            put(18, &c.vid);
+        }
+        if self.at > at::LEAD {
+            put(20, &c.lrh);
+        }
+        for (m, d) in c.md.iter().enumerate() {
+            put(28 + 2 * m, d);
+        }
+        out[22] = gp(c.nsl);
+        for k in 0..ROUTE_LEN {
+            out[23 + k] = gp(c.perm[k] as u64);
+            out[38 + k] = gp(c.ml[k]);
+        }
+        if self.at == at::LATER2 {
+            out[43] = gp(c.positions[0] as u64);
+        } else if self.at == at::DONE {
+            out[43] = gp(c.positions[1] as u64);
+        }
+        out
+    }
+
+    pub fn digest(&self) -> D32 {
+        self.digest_of(None)
+    }
+
+    fn digest_of(&self, c: Option<&Cell>) -> D32 {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&h(TAG_STATE, &[]));
+        let bytes = |x: &F128| {
+            let mut b = [0u8; 16];
+            b[..8].copy_from_slice(&x.c0.to_le_bytes());
+            b[8..].copy_from_slice(&x.c1.to_le_bytes());
+            b
+        };
+        for x in self.cells(c) {
+            hasher.update(&bytes(&x));
+        }
+        for x in stream_cells(&self.id).iter().chain(stream_cells(&self.copy).iter()) {
+            hasher.update(&bytes(x));
+        }
+        *hasher.finalize().as_bytes()
+    }
+
+    /// The program's next step over the cell, a value step taking bytes up to `limit` at most; `None` at the end.
+    fn step(&mut self, c: &Cell, limit: u64, w: Option<&mut Streams>) -> Option<u64> {
+        let mut out: Vec<(&str, Vec<F128>)> = Vec::new();
+        let op = match self.at {
+            at::DONE => return None,
+            at::HEAD => {
+                out.push(("ce_vi", vint_hint(c.nsl)));
+                out.push(("ce_vi", vint_hint(c.len)));
+                for (k, &(sum, last, _)) in c.sums.iter().enumerate() {
+                    let range = 5 - k as u64;
+                    let (j, t) = match range {
+                        5 | 3 => (sum % range, sum / range),
+                        _ => (last % range, last / range),
+                    };
+                    out.push(("ce_jt", vec![gp(j), gp(t)]));
+                    if range == 5 || range == 3 {
+                        out.push(("ce_inv", vec![(gp(sum) + gp(0)).inv()]));
+                    }
+                }
+                self.p = c.pv;
+                self.at = at::VAL;
+                self.id = Hash::tagged(TAG_ENTRY);
+                self.copy = c.prefix.clone();
+                0
+            }
+            at::VAL => {
+                let end = c.pv + c.len;
+                let q = end.min(limit.max(self.p + 1));
+                out.push(("ce_q", vec![gp(q)]));
+                let bytes = &c.value[(self.p - c.pv) as usize..(q - c.pv) as usize];
+                self.id.absorb(bytes);
+                self.copy.absorb(bytes);
+                self.p = q;
+                if q == end {
+                    self.id = Hash::default();
+                    self.at = at::LEAD;
+                }
+                1
+            }
+            at::LEAD => {
+                for s in &c.siblings[..3] {
+                    for x in s {
+                        out.push(("fo_sibling", sibling(x)));
+                    }
+                }
+                self.p = c.later_at[0];
+                self.at = at::LATER;
+                2
+            }
+            _ => {
+                let k = usize::from(self.at - at::LATER);
+                let l0 = c.ml[c.perm[0]];
+                let k1 = varint_bytes(c.nsl).len() as u64;
+                let rec = 73 + l0 + k1 + c.nsl;
+                out.push(("ce_vi", vint_hint(c.nsl)));
+                out.push(("ce_vi", vint_hint(rec)));
+                out.push(("ce_vi", vint_hint(rec + 1 + varint_bytes(rec).len() as u64)));
+                for x in &c.siblings[3 + k] {
+                    out.push(("fo_sibling", sibling(x)));
+                }
+                self.p = if k == 0 { c.later_at[1] } else { c.end };
+                self.at += 1;
+                3
+            }
+        };
+        if let Some(w) = w {
+            w.push("ce_op", vec![gp(op)]);
+            for (name, entry) in out {
+                w.push(name, entry);
+            }
+        }
+        Some(self.p)
+    }
+}
+
+/// One segment of a plan: the state it starts from, its steps (each the position it ends at), the state after them.
+#[derive(Clone, Debug)]
+pub struct Segment {
+    pub from: Image,
+    pub steps: Vec<u64>,
+    pub to: Image,
+}
+
+/// The cell's read in segments: the head and value bytes, the leader's link alone, the two later links together.
+#[derive(Clone, Debug)]
+pub struct Plan {
+    pub cell: Cell,
+    pub segments: Vec<Segment>,
+}
+
+impl Plan {
+    pub fn new(cell: Cell, budget: u64) -> Plan {
+        let mut s = Image::start();
+        let mut segments = Vec::new();
+        while s.at != at::DONE {
+            let from = s.clone();
+            let mut steps = Vec::new();
+            match s.at {
+                at::HEAD | at::VAL => {
+                    let mut load = 0;
+                    loop {
+                        let p = s.p;
+                        let was = s.at;
+                        let to = s.step(&cell, p + (budget - load).max(1), None).expect("a step");
+                        steps.push(to);
+                        if was == at::VAL {
+                            load += to - p;
+                        }
+                        if s.at != at::VAL || load >= budget {
+                            break;
+                        }
+                    }
+                }
+                at::LEAD => steps.push(s.step(&cell, 0, None).expect("the leader's step")),
+                _ => {
+                    steps.push(s.step(&cell, 0, None).expect("a later step"));
+                    steps.push(s.step(&cell, 0, None).expect("a later step"));
+                }
+            }
+            segments.push(Segment { from, steps, to: s.clone() });
+        }
+        Plan { cell, segments }
+    }
+
+    pub fn planned(r: &Reading) -> Option<Plan> {
+        Some(Plan::new(read_bytes(r)?, SEGMENT_BYTES))
+    }
+
+    /// F_cell's digest: BLAKE3 of the fact's key, the set's id, the namespace's, key, seed, the value's entry id, and
+    /// 32 zero bytes (no refusal owed).
+    pub fn fact(&self) -> D32 {
+        let c = &self.cell;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&h(TAG_FACT, &[]));
+        for d in [&c.set, &c.ns_id, &c.key, &c.seed, &c.vid, &[0u8; 32]] {
+            hasher.update(d);
+        }
+        *hasher.finalize().as_bytes()
+    }
+
+    /// The digests segment `k` starts from and ends at.
+    pub fn digests(&self, k: usize) -> (D32, D32) {
+        let seg = &self.segments[k];
+        let from = if k == 0 { Image::start().digest() } else { seg.from.digest_of(Some(&self.cell)) };
+        let to = if k + 1 == self.segments.len() { self.fact() } else { seg.to.digest_of(Some(&self.cell)) };
+        (from, to)
+    }
+
+    /// The hints of segment `k`, as `ce_segment` pops them.
+    pub fn hints(&self, k: usize, w: &mut Streams) {
+        let seg = &self.segments[k];
+        let c = &self.cell;
+        let (first, last) = (k == 0, k + 1 == self.segments.len());
+        let one = |v: F128| vec![v];
+        let bit = |x: bool| F128::new(u64::from(x), 0);
+        let c0 = seg.from.p / 16 - 1;
+        let c1 = (seg.to.p + 128) / 16 + 2;
+        let nch = (c1 - c0).div_ceil(16);
+        let mut src = vec![F128::new(0, 0); (16 * nch) as usize];
+        let lo = (16 * c0) as usize;
+        if lo < c.m.len() {
+            let hi = c.m.len().min(lo + 16 * src.len());
+            for (i, v) in byte_cells(&c.m[lo..hi]).into_iter().enumerate() {
+                src[i] = v;
+            }
+        }
+        w.push("ce_first", one(bit(first)));
+        w.push("ce_last", one(bit(last)));
+        w.push("ce_c0", one(gp(c0)));
+        w.push("ce_nch", one(gp(nch)));
+        w.push("ce_steps", one(gp(seg.steps.len() as u64)));
+        for sixteen in src.chunks(16) {
+            w.push("ce_src", sixteen.to_vec());
+        }
+        if !first {
+            w.push("ce_s0", seg.from.cells(Some(c)));
+            w.push("ce_si", stream_cells(&seg.from.id));
+            w.push("ce_sc", stream_cells(&seg.from.copy));
+        }
+        let mut s = seg.from.clone();
+        for &to in &seg.steps {
+            let taken = s.step(c, to, Some(w)).expect("the plan's step");
+            assert_eq!(taken, to);
+        }
+    }
+}
+
+/// A segment's statement cells: 42, 0, the digest it starts from, the digest it ends at or, the last, F_cell, first,
+/// last.
+pub fn statement(first: bool, last: bool, from: &D32, to: &D32) -> [F128; 8] {
+    let bit = |x: bool| F128::new(u64::from(x), 0);
+    let ([i0, i1], [o0, o1]) = (cells(from), cells(to));
+    [F128::new(42, 0), F128::new(0, 0), i0, i1, o0, o1, bit(first), bit(last)]
+}
