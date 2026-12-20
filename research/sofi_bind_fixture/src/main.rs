@@ -38,8 +38,12 @@ use vault_step::sofi_terms_program as tp;
 
 type Fields = BTreeMap<String, Vec<u8>>;
 
-/// The network V3's carry tests name (aggregation `sofi_carry_rows.rs`).
-const NETWORK: D32 = [0x4E; 32];
+/// The network an authority fact names, as V3's carry tests name it (aggregation `sofi_carry_rows.rs`): the network's
+/// name digest, V2's `authority_fact_of` and Core's `AuthorityFacts::network_id`. The history names the network by the
+/// pinned set (Core's claim body, `root_register_storage_set_id`).
+fn authority_network() -> D32 {
+    vault_step::facts::network(vault_step::facts::NETWORK)
+}
 
 fn fields(b: &[u8]) -> Fields {
     econ::vector_fields(b)
@@ -97,7 +101,7 @@ fn real_creation(o: &Fields, row: &str, head: &[u8]) -> ca::Creation {
 
 /// The parent's history root and authority fact as V3's carry tests build them (`sofi_carry_rows::fetch`): the
 /// history of positions 1 ..= p, the setups' claims at their positions and another claim elsewhere.
-fn parent_of(f: &Fields, name: &str, c: &claim::Resolved) -> (D32, D32) {
+fn parent_of(f: &Fields, name: &str, c: &claim::Resolved, pinned: &D32) -> (D32, D32) {
     let n = f.get(&format!("{name}_legs")).map_or(0, |b| u32::from_be_bytes(b[..].try_into().expect("4")) as usize);
     let held: Vec<(u64, Vec<u8>)> = (0..n)
         .filter_map(|i| {
@@ -110,7 +114,7 @@ fn parent_of(f: &Fields, name: &str, c: &claim::Resolved) -> (D32, D32) {
             Some((_, b)) => (h(TAG_CELL_ENTRY, &[b]), econ::claim(b).expect("a claim").0.root),
             None => (h(b"another claim", &[&q.to_be_bytes()]), [q as u8; 32]),
         };
-        Entry { network: NETWORK, genesis: c.genesis, device: c.device, position: q, claim: cid, root }
+        Entry { network: *pinned, genesis: c.genesis, device: c.device, position: q, claim: cid, root }
     };
     let mut t = Fixed::default();
     for q in 1..=c.precommit_position {
@@ -121,7 +125,7 @@ fn parent_of(f: &Fields, name: &str, c: &claim::Resolved) -> (D32, D32) {
         genesis: c.genesis,
         device: c.device,
         position: [0xA2; 32],
-        network: NETWORK,
+        network: authority_network(),
         key: c.key,
         root_key: [0xA3; 64],
         delegated_key: [0xA4; 64],
@@ -185,7 +189,7 @@ fn main() {
             .iter()
             .find(|o| h(TAG_ROOT_CLAIM_ENVELOPE, &[o]) == cr.parent_digest)
             .unwrap_or_else(|| panic!("{name}: the parent claim P names is in the closure"));
-        let (history, authority) = parent_of(f, name, &cr);
+        let (history, authority) = parent_of(f, name, &cr, &pinned);
         // The legs, W and the links.
         let vault = d32(f.get(&format!("{name}_vault0")).or_else(|| f.get(&format!("{name}_vault_id"))).expect("the leg's vault"));
         let (creation, leg) = if name.starts_with("r_") {

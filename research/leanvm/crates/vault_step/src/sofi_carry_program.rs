@@ -78,6 +78,7 @@ pub fn placeholders() -> BTreeMap<String, String> {
     let mut out: BTreeMap<String, String> = BTreeMap::new();
     out.extend(pair("CA_KOWED", &h(TAG_OWED, &[])));
     out.extend(pair("CA_KAUTH", &h(TAG_AUTHORITY, &[])));
+    out.extend(pair("CA_NET", &crate::facts::network(crate::facts::NETWORK)));
     out.extend(pair("CA_KCRE", &h(TAG_CREATIONS, &[])));
     out.extend(pair("CA_KPAR", &h(TAG_TRADER_PARENT, &[])));
     let tag = |t: &[u8]| {
@@ -836,7 +837,11 @@ pub fn check(
         return Err("the parent's history is not the one the setups were read under");
     }
     let a = &parent.authority;
-    if a.genesis != c.genesis || a.device != c.device || a.key != c.key || a.network != p.network {
+    if a.genesis != c.genesis
+        || a.device != c.device
+        || a.key != c.key
+        || a.network != crate::facts::network(crate::facts::NETWORK)
+    {
         return Err("the authority fact is not of F's key for this register");
     }
     if history::fold([0u8; 32], c.position, &parent.siblings) != parent.history {

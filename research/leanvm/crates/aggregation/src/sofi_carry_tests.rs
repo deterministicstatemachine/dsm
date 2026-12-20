@@ -86,6 +86,14 @@ fn a_carry_the_reference_refuses_is_refused_by_the_program() {
     assert!(matches!(carry(&cr, &xr, &sr, &other, [pair.clone(), vn.clone()]), Err(AggregateError::ProvingFailed)));
     refused.push("the authority fact is not of F's key for this register");
 
+    // An authority fact naming the network by the register's pinned set (the setups' network) rather than by its name:
+    // Core's authority evidence names the network by name (`AuthorityFacts::network_id`, held to the network verified).
+    let mut other = parent.clone();
+    other.authority.network = sr.trader.network;
+    assert_eq!(ca::check(&cr, &xr, &sr, &vs, &other, true), Err("the authority fact is not of F's key for this register"));
+    assert!(matches!(carry(&cr, &xr, &sr, &other, [pair.clone(), vn.clone()]), Err(AggregateError::ProvingFailed)));
+    refused.push("the authority fact is not of F's key for this register");
+
     // Leaf q already written under the parent's history (the siblings of another position).
     let mut other = parent.clone();
     other.siblings[0] = [0x55; 32];
@@ -135,6 +143,7 @@ fn a_carry_the_reference_refuses_is_refused_by_the_program() {
             "an Invalid position has no carry",
             "the setups are not the ones P's legs name",
             "the parent's history is not the one the setups were read under",
+            "the authority fact is not of F's key for this register",
             "the authority fact is not of F's key for this register",
             "leaf q is not empty under the parent's history",
             "the vault's genesis is not generation zero (Core: NotGenerationZero)",

@@ -21,7 +21,12 @@ const MEMORY_GATE: usize = (1 << 19) - (1 << 19) / 10;
 const WORDS_GATE: usize = GATE - 1_500_000;
 const STEP_BOUND: u32 = 16_830;
 const GATE: usize = 1 << 24;
-const NETWORK: D32 = [0x4E; 32];
+/// The network an authority fact names (Core's authority evidence, `AuthorityFacts::network_id`: the network's name,
+/// `register::BETA_NETWORK_ID`), as V2's `authority_fact_of` names it: `facts::network(facts::NETWORK)`. A register's
+/// history and the setups name the network by its pinned set (Core's claim body, `root_register_storage_set_id`).
+fn authority_network() -> D32 {
+    vault_step::facts::network(vault_step::facts::NETWORK)
+}
 
 type Fields = std::collections::BTreeMap<&'static str, &'static [u8]>;
 
@@ -94,12 +99,13 @@ pub fn fetch_with(f: &Fields, name: &str, closure: bool, real: Option<&RealParen
     let held: Vec<(u64, Vec<u8>)> = (0..n)
         .map(|i| (u64::from_be_bytes(g(format!("setup_pos{i}")).try_into().expect("a u64")), g(format!("setup_claim{i}")).to_vec()))
         .collect();
+    let pinned = pinned_set();
     let entry = |q: u64| -> Entry {
         let (cid, root) = match held.iter().find(|(p, _)| *p == q) {
             Some((_, b)) => (h(vault_step::econ::TAG_CELL_ENTRY, &[b]), vault_step::econ::claim(b).expect("a claim").0.root),
             None => (h(b"another claim", &[&q.to_be_bytes()]), [q as u8; 32]),
         };
-        Entry { network: NETWORK, genesis: c.genesis, device: c.device, position: q, claim: cid, root }
+        Entry { network: pinned, genesis: c.genesis, device: c.device, position: q, claim: cid, root }
     };
     let mut t = Fixed::default();
     for q in 1..=c.precommit_position {
@@ -112,7 +118,7 @@ pub fn fetch_with(f: &Fields, name: &str, closure: bool, real: Option<&RealParen
             None => t.append(&entry(q)),
         }
     }
-    let network = real.map_or(NETWORK, |r| r.network);
+    let network = real.map_or(pinned, |r| r.network);
     let [z, al] = cells(&c.fulfillment_id);
     let p = Trader { network, genesis: c.genesis, device: c.device, position: c.precommit_position, key: c.key, history: t.root(), z, al };
     let legs = c
@@ -135,7 +141,7 @@ pub fn fetch_with(f: &Fields, name: &str, closure: bool, real: Option<&RealParen
         genesis: c.genesis,
         device: c.device,
         position: [0xA2; 32],
-        network: NETWORK,
+        network: authority_network(),
         key: c.key,
         root_key: [0xA3; 64],
         delegated_key: [0xA4; 64],

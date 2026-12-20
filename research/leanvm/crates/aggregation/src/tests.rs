@@ -501,12 +501,19 @@ fn the_economic_program_is_pinned() {
 /// ladder's head at state cells 30-31, and the signed terms ingest (`ld_terms`) holds it to the K_verdict and query it
 /// takes. 348,853 instructions (354,832 compiled for 2^19). Was
 /// c49b92408eacc1bb0f2c95649f589e3a63f6cf653367a0ebb5f60f65d1ff6275.
+///
+/// Re-pinned for the authority fact's network: the carry holds it to the named network's digest
+/// (`facts::network(facts::NETWORK)`, constants `CA_NET`), as V2's `authority_fact_of` and Core's authority evidence
+/// name it (`AuthorityFacts::network_id`, the network's name, held to the network verified and mapped to its pinned
+/// set in `peer_lineage`), no longer to the setups' network (the register's pinned set, the network V2's carry
+/// states). 348,857 instructions (354,836 compiled for 2^19). Was
+/// a84fa07d8eb2d687946f58e845074cd18e6e88c41b209d807f01d6f9afe939ea.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "a84fa07d8eb2d687946f58e845074cd18e6e88c41b209d807f01d6f9afe939ea";
+const THIRD_PROGRAM_IV: &str = "909c8a3395c788cdf3fc87735602e42ffcf8cb3f68bfe6b03166b5280eaca2a6";
 
 const SECOND_PROGRAM_IV: &str = "e2991da8a2b620f20de3ec323c0fd5651f3295f9795c94fa3c80b70c4eedfddf";
 

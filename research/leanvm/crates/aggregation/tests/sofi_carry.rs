@@ -431,14 +431,15 @@ mod cross {
 /// carry owing nothing. The routes by T (`sofi_route_keyed_trader.bin`, Core-realized) read their setups under T's
 /// real history and authority; the first leg's values node verifies T's carry at P's position (t4's, a V2 carry) as
 /// the trader's parent child, the chain carries its position and block digest (that carry's
-/// `sofi_carry_program::trader_parent_digest`, cells 15-16 of the last statement node). Refused by constraint: T's
-/// carry hinted as a proof of the third program. Open: the carry itself over T's parent, which its reference refuses
-/// by name (V2 names the network two ways: its carry's network is the pinned set, its authority fact's the network's
-/// name digest; the carry holds both to one value).
+/// `sofi_carry_program::trader_parent_digest`, cells 15-16 of the last statement node), and the carry proves over it:
+/// the setups' network is the pinned set (V2's carry's, Core's claim body's `root_register_storage_set_id`), the
+/// authority fact names the network by its name's digest (V2's `authority_fact_of`, Core's
+/// `AuthorityFacts::network_id`). Refused by constraint: T's carry hinted as a proof of the third program, the carry's
+/// parent check hinted off, and O's carry at o6 in T's place.
 #[test]
 #[cfg(not(feature = "econ-unify"))]
 fn a_route_by_a_trader_with_a_proven_register_proves_its_carry_over_its_parent() {
-    use aggregation::cross::with_forged_child_x;
+    use aggregation::cross::{with_forged_child_x, with_pcheck_forged_off};
     use aggregation::sofi::with_trader_parent;
     use aggregation::AggregateError;
     StableProver::init();
@@ -477,8 +478,8 @@ fn a_route_by_a_trader_with_a_proven_register_proves_its_carry_over_its_parent()
     };
     assert_eq!(Some(authority.fact()), vault_step::econ_final_program::authority_fact_of(i4.authority), "T's authority fact");
     // V2's carry states the pinned storage set as its network; its authority fact names the network by name
-    // (`facts::network(facts::NETWORK)`). The carry's reference and guest hold the authority fact's network to the
-    // setups' trader network, which the parent check holds to the parent's network: one value for two.
+    // (`facts::network(facts::NETWORK)`), as Core does: the setups' network is the pinned set, which the parent check
+    // holds to the parent's, and the authority fact's network is the named network's digest.
     assert_eq!(&s4.network[..], o["storage_set_id"], "V2's carry names the pinned set as its network");
     assert_eq!(authority.network, vault_step::facts::network(vault_step::facts::NETWORK), "the authority fact names the network");
     assert_ne!(s4.network, authority.network);
@@ -562,15 +563,28 @@ fn a_route_by_a_trader_with_a_proven_register_proves_its_carry_over_its_parent()
         let end = chain_over(&k4);
         let ec = econ_cells(&end.0.economic.expect("the chain's end"));
         assert_eq!((ec[1], ec[15], ec[16]), (digits(4), want_pd[0], want_pd[1]), "{name}: the chain states T's carry at 4: its position and its block's digest");
-        // Open (not built): the carry over T's real parent. Its reference refuses it by name: the authority fact's
-        // network (the network's name digest) is not the setups' network (V2's, the pinned set); closing it is a
-        // V3 change (the authority's network held to the named network, the setups' to the pinned set).
-        assert_eq!(
-            ca::check(&cr, &xr, &sr, &vs, &parent, true).err(),
-            Some("the authority fact is not of F's key for this register"),
-            "{name}: the carry's reference over T's real parent"
+        // The carry over T's real parent: the setups read under T's history on the pinned set (V2's carry's network),
+        // the authority fact naming the network by its name (V2's `authority_fact_of`, Core's authority evidence).
+        let c = ca::check(&cr, &xr, &sr, &vs, &parent, true).unwrap_or_else(|why| panic!("{name}: the carry's reference over T's real parent: {why}"));
+        assert_eq!((c.network, c.anchors, c.authority, c.root_prev), (s4.network, s4.history, s4.authority, s4.root), "{name}: the carry names T's carry at 4");
+        let work = CarryWork { claim: &cr, exercise: &xr, setups: &sr, vaults: &vs, parent: &parent, realized: true, children: [0, 1] };
+        let pair = [(fclaims.clone(), fproof.clone()), end.clone()];
+        let t = std::time::Instant::now();
+        let (cc, cpf, cs) = with_trader_parent(1, s4, || aggregate_sofi_work::<StableProver>(&pair, SofiWork::Carry(&work)))
+            .unwrap_or_else(|e| panic!("{name}: the carry over T's real parent: {e}"));
+        assert!(cpf.verify_sofi(&cc), "{name}: the carry over T's real parent verifies");
+        let st = cc.economic.expect("the carry's statement");
+        assert_eq!((st.kind, st.position, st.network, st.authority), (EconomicKind::SofiCarry, cr.position, s4.network, s4.authority), "{name}");
+        // Two children: the 2^20 memory bin; words 1.5M under 2^24.
+        eprintln!(
+            "CA {name:16} carry over T's parent: memory={} (under 2^20 by {}) committed={} margin={} prove_ms={}",
+            cs.memory_used,
+            (1usize << 20) - cs.memory_used,
+            cs.total_committed,
+            GATE - cs.total_committed,
+            t.elapsed().as_millis()
         );
-        let _ = (&fclaims, &fproof, &end);
+        assert!(cs.memory_used <= 1 << 20 && cs.total_committed <= GATE - 1_500_000, "{name}: the carry over T's parent");
         let refused = |what: &str, out: Result<(aggregation::EconomicClaims, aggregation::AggregateProof, isa::Stats), AggregateError>| {
             assert_eq!(out.err(), Some(AggregateError::ProvingFailed), "{name}: {what}: refused by the program's constraints");
             eprintln!("CA {name:16} refused by constraint: {what}");
@@ -579,6 +593,21 @@ fn a_route_by_a_trader_with_a_proven_register_proves_its_carry_over_its_parent()
         refused(
             "T's carry (V2) hinted as a proof of this program",
             with_forged_child_x(1, false, || with_trader_parent(1, s4, || aggregate_sofi_work::<StableProver>(&[setups_run.clone(), k4.clone()], SofiWork::CarryValues(&w)))),
+        );
+        refused(
+            "the carry's parent check hinted off while its chain states T's carry at 4",
+            with_pcheck_forged_off(|| with_trader_parent(1, s4, || aggregate_sofi_work::<StableProver>(&pair, SofiWork::Carry(&work)))),
+        );
+        // O's carry at o6 (owing nothing, of another register) in T's place: the chain verifies it and states it; the
+        // carry, holding the stated parent to its own fields, refuses it.
+        let o6 = carries["o6"].clone();
+        let o6s = o6.0.economic.expect("O's carry at o6");
+        assert_eq!((o6s.kind, o6s.owed), (EconomicKind::Carry, [0; 32]), "O's carry at o6 owes nothing");
+        let wrong_end = chain_over(&o6);
+        let wrong = [(fclaims.clone(), fproof.clone()), wrong_end];
+        refused(
+            "O's carry at o6 held as T's parent",
+            with_trader_parent(1, o6s, || aggregate_sofi_work::<StableProver>(&wrong, SofiWork::Carry(&work))),
         );
     }
 }
