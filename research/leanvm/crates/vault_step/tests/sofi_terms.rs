@@ -143,24 +143,22 @@ fn sofi_computed_terms_reference_gives_cores_verdict_on_every_row() {
     }
 }
 
-/// The computed terms' `K_match` is the match cell a duel fact names (mark 24): row `c_duel` carries the `Y` and the
-/// table of `sofi_duel.bin`'s row `v00`, and the reference's `K_match` is that row's cell, Core's, and the duel
-/// program's `match_cell` of the match's own bytes.
+/// The computed terms' `K_match` is Core's match cell: row `c_duel` carries the `Y` and the table of `sofi_duel.bin`'s
+/// row `v00`, and the reference's `K_match` is that row's cell and Core's.
 #[test]
-fn sofi_computed_terms_k_match_is_the_duel_facts_match_cell() {
+fn sofi_computed_terms_k_match_is_cores_match_cell() {
     let f = vector_fields(COMPUTED).expect("the vector's fields");
     let duel = vector_fields(DUEL).expect("the duel vector's fields");
     let row = rows_of(COMPUTED).into_iter().find(|r| r.name == "c_duel").expect("the row");
     let terms = resolve(row.m.as_ref().expect("bytes"), &row.query).expect("a fact");
     assert!(terms.decodes && terms.computed);
     let duel_row = std::str::from_utf8(f["c_duel_row"]).expect("a row name");
-    let fact = vault_step::sofi_duel_program::resolve(duel[format!("{duel_row}_bytes").as_str()]).expect("a duel fact");
+    let cell = duel[format!("{duel_row}_cell").as_str()];
     assert_eq!(terms.k_verdict.as_slice(), f["c_duel_match"], "Core's K_match");
-    assert_eq!(terms.k_verdict.as_slice(), duel[format!("{duel_row}_cell").as_str()], "the duel row's cell");
-    assert_eq!(terms.k_verdict, fact.match_cell, "the duel fact's K_match");
+    assert_eq!(terms.k_verdict.as_slice(), cell, "the duel row's cell");
     let others: Vec<_> = rows_of(COMPUTED).into_iter().filter(|r| r.name == "c_a").collect();
     let other = resolve(others[0].m.as_ref().expect("bytes"), &others[0].query).expect("a fact");
-    assert_ne!(other.k_verdict, fact.match_cell, "another match's terms name another cell");
+    assert_ne!(other.k_verdict.as_slice(), cell, "another match's terms name another cell");
 }
 
 #[test]

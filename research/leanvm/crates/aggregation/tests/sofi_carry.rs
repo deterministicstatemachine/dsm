@@ -69,8 +69,7 @@ fn a_fixture_traders_route_has_no_carry() {
 /// up to the 1 MiB cap), so the escrow legs are the chain's largest work. The first values node verifies the trader's
 /// parent carry (always: without one it is refused, so this fixture route has no carry), a two-child node held in the
 /// 2^20 memory bin and 1.5M words under 2^24; every other node is held at least about 10% under 2^19 memory cells and
-/// 1.5M words under 2^24, and reported. A computed leg's values node proves, owing its consumer, and its statement node
-/// is refused until a consumer clears it.
+/// 1.5M words under 2^24, and reported. A computed leg has no carry: its values node is refused, first leg or second.
 #[test]
 #[cfg(not(feature = "econ-unify"))]
 fn the_legs_creations_chain_at_cores_worst_case() {
@@ -83,7 +82,8 @@ fn the_legs_creations_chain_at_cores_worst_case() {
         assert_eq!(verdict, "accepted", "{row}");
         c
     });
-    assert!(!s0.market && !s0.computed() && c0.computed() && c1.computed());
+    assert!(!s0.market && s0.class() == Some(ca::CLASS_SIGNED));
+    assert_eq!((c0.class(), c1.class()), (Some(ca::CLASS_COMPUTED), Some(ca::CLASS_COMPUTED)));
     // The first values node must verify a trader's parent carry: without one it is refused, so m_route (a fixture
     // trader) has no chain and no carry. For the measurement, T's carry at 4 (`sofi_route_trader.bin`, proven here)
     // is the parent child: the chain's nodes do not compare it to the setups' trader (the carry does, and would refuse
@@ -99,19 +99,16 @@ fn the_legs_creations_chain_at_cores_worst_case() {
     // Two escrow legs of signed terms: the whole chain.
     let end = chain_over("worst signed", &sr, &signed, setups_run.clone(), &k4);
     assert_eq!(end.0.economic.map(|e| e.kind), Some(EconomicKind::SofiCarryStatement));
-    // Computed legs: each values node, first (with the parent child) and second (over the first leg's statement
-    // node), proves and owes its consumer; the statement node over it is refused.
+    // Computed legs: no carry. Each values node, first (with the parent child) and second (over the first leg's
+    // statement node), is refused.
+    let computed = aggregation::AggregateError::InvalidInput("a computed escrow leg has no carry: its branch is its outcome program's to decide");
     with_trader_parent(1, s4, || {
         let v = ca::Vaults { pinned: pinned_set(), creations: vec![c0.clone(), s1.clone()] };
-        let (x, _, _) = values_over("worst computed", &sr, &v, setups_run.clone(), &k4).expect("values 0 of a computed leg");
-        assert!(chain_node(&sr, &v, 0, true, x).is_err(), "worst computed: no statement node while the consumer is owed");
+        assert_eq!(values_over("worst computed", &sr, &v, setups_run.clone(), &k4).err(), Some(computed.clone()), "values 0 of a computed leg");
         let v = ca::Vaults { pinned: pinned_set(), creations: vec![s0.clone(), c1.clone()] };
         let (x, _, _) = values_over("worst computed", &sr, &v, setups_run.clone(), &k4).expect("leg 0's values");
         let at = chain_node(&sr, &v, 0, true, x).expect("leg 0's statement").0;
-        let (x, st, ms) = chain_node(&sr, &v, 1, false, at).unwrap_or_else(|err| panic!("worst computed values 1: {err}"));
-        assert!(x.1.verify_sofi(&x.0));
-        chain_gate("worst computed", "values 1", &st, ms);
-        assert!(chain_node(&sr, &v, 1, true, x).is_err(), "worst computed: no statement node while the consumer is owed");
+        assert_eq!(chain_node(&sr, &v, 1, false, at).err(), Some(computed.clone()), "values 1 of a computed leg");
     });
 }
 

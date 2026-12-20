@@ -994,7 +994,6 @@ dependencies = [
  "stable_lean_vm_core",
  "stable_primitives",
  "verifier",
- "wildstate-duel",
  "zkdsl_compiler",
 ]
 
@@ -1009,13 +1008,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b67efb37e106e55ce722a510d6b5f9c17f083e5fc79afc2badeb12cc313d9487"
 dependencies = [
  "wit-bindgen",
-]
-
-[[package]]
-name = "wildstate-duel"
-version = "0.1.0"
-dependencies = [
- "blake3",
 ]
 
 [[package]]

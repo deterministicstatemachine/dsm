@@ -596,12 +596,21 @@ fn the_economic_program_is_pinned() {
 /// is the segment's start: a refused copy longer than a segment failed to prove (any Core verdict, about 50 KB), and a
 /// prover choosing segment ends could state a copy's head as later bytes of its value. 366,440 instructions (372,419
 /// compiled for 2^19). Was b23486c89896de845ea79f0304ef51d23ccfa43d3aea73b17b0a0b8f63a38c4d.
+///
+/// Re-pinned with the program stripped to what DSM needs (owner, 2026-12-20): the cell reader (mark 42, `Ingest::Cell`,
+/// the cells owed, the before-entry arm), the refusals and the duel (mark 24, with the consumer, marks 34-36) are taken
+/// out. Finality is Core's live read when the step is made, and later steps inherit it; unsigned storage evidence in a
+/// proof only showed prover-chosen bytes agreeing with each other. The ladder decides the branch by Core's
+/// `resolve_position` from the kept facts: a signed leg's verdict (mark 43) on the release's outcome is Realized, on
+/// another Void, taken once; a computed escrow leg has no carry (its branch is its outcome program's to decide), so the
+/// carry's cells 26-27 are one and one. F_claim is back to 41 cells, the anchor 24. 333,094 instructions (339,073
+/// compiled for 2^19). Was 05461970ef6b009a974906cd1c369d34cb033b67fd7597b4ee2b06bd9f9a0e5c.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "05461970ef6b009a974906cd1c369d34cb033b67fd7597b4ee2b06bd9f9a0e5c";
+const THIRD_PROGRAM_IV: &str = "ca4b912961f29b070bba9e2bcce3761d2eacc3b4bf76f4d46d7d4cbda9c7e09c";
 
 const SECOND_PROGRAM_IV: &str = "e2991da8a2b620f20de3ec323c0fd5651f3295f9795c94fa3c80b70c4eedfddf";
 

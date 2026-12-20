@@ -783,34 +783,8 @@ fn closed(seat: &[u8], namespace: &[u8], key: &D32, log: &[Vec<u8>]) -> Result<C
     })
 }
 
-// Every cell a captured row's verdict reads, with Core's readings of it (`vectors/sofi_cell_*.bin`).
-#[path = "common/sofi_cell_capture.rs"]
-mod cells;
-
-/// A captured row set's cells and their values as a vector's bytes.
-fn cells_vector(rows: &[(String, Vec<cells::Captured>)]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    let mut values = BTreeMap::new();
-    let mut siblings = BTreeMap::new();
-    let names: Vec<&str> = rows.iter().map(|(n, _)| n.as_str()).collect();
-    put(&mut out, "rows", names.join(",").as_bytes());
-    let mut ids: Vec<(Vec<u8>, D32)> = members()?.entries().iter().map(|e| (e.member_id().to_vec(), e.register_incarnation_id())).collect();
-    ids.sort();
-    for (i, (id, incarnation)) in ids.iter().enumerate() {
-        put(&mut out, &format!("member{i}"), id);
-        put(&mut out, &format!("incarnation{i}"), incarnation);
-    }
-    put(&mut out, "set_id", &set_id()?);
-    for (row, c) in rows {
-        cells::put_row(&mut |n, b| put(&mut out, n, b), &mut values, &mut siblings, row, c);
-    }
-    cells::put_values(&mut |n, b| put(&mut out, n, b), &values, &siblings);
-    Ok(out)
-}
-
 /// The evidence of `value` written at `cell` and copied along its whole route, every seat committed: final.
 fn written(cell: &RoutedCell, keep: &dyn Fn(&RouteEntry) -> bool, value: &[u8]) -> Result<CellEvidence, String> {
-    cells::capture(cell, keep, value, cycle_one_parent_digest()?)?;
     let route = cell.route();
     let leader = leader_copy(cell, value);
     let leader_log = vec![leader.encode()];
@@ -2018,7 +1992,6 @@ fn sofi_routes_keyed_trader_with_cores_verdicts() -> Result<(), String> {
     let (t, tg, real) = real_trader(&o, &["t1", "t2", "t3", "t4"], &["o4", "o5"])?;
     let mut out = Vec::new();
     let mut names = Vec::new();
-    let mut captured = Vec::new();
     for (name, kind) in [("k_route", RouteKind::Honest), ("k_route_closure", RouteKind::ClosureSetups)] {
         let r = route_of(&t, tg, 1_000, kind, &owner, Some(&real))?;
         let mut extra = Vec::new();
@@ -2030,16 +2003,13 @@ fn sofi_routes_keyed_trader_with_cores_verdicts() -> Result<(), String> {
             extra.push((format!("creation_row{i}"), row.as_bytes().to_vec()));
             extra.push((format!("creation_head{i}"), get(&format!("{row}_head"))?));
         }
-        cells::start();
         route_row(&mut out, name, &r, kind, "realized", &extra, None)?;
-        captured.push((name.to_string(), cells::take()));
         names.push(name);
     }
     let mut all = Vec::new();
     put(&mut all, "rows", names.join(",").as_bytes());
     all.extend_from_slice(&out);
-    kept_vector("sofi_route_keyed_trader.bin", &all)?;
-    kept_vector("sofi_cell_keyed_trader.bin", &cells_vector(&captured)?)
+    kept_vector("sofi_route_keyed_trader.bin", &all)
 }
 
 /// Register T of `vectors/sofi_route_trader.bin` (seed 0xA6) as the routes builder takes it from a vector holding its
@@ -2183,14 +2153,11 @@ fn sofi_routes_keyed_trader_u_with_cores_verdicts() -> Result<(), String> {
         extra.push((format!("creation_head{i}"), get(&format!("{row}_head"))?));
     }
     let mut out = Vec::new();
-    cells::start();
     route_row(&mut out, name, &r, RouteKind::Honest, "realized", &extra, None)?;
-    let captured = vec![(name.to_string(), cells::take())];
     let mut all = Vec::new();
     put(&mut all, "rows", name.as_bytes());
     all.extend_from_slice(&out);
     kept_vector("sofi_route_keyed_trader_u.bin", &all)?;
-    kept_vector("sofi_cell_keyed_trader_u.bin", &cells_vector(&captured)?)?;
     let keyed = fields_of(&all)?;
     let mut ladder = Vec::new();
     ladder_put(&mut ladder, name, &r, &keyed)?;
@@ -3055,7 +3022,6 @@ fn release_route_of(t: &Trader, tg: D32, owner: &ReleaseVault, outcome: &[u8], r
 /// keeping only what `keep` keeps: a value the cell's recognizer does not take is in every seat's log, and the reading
 /// counts nothing of it.
 fn written_read(cell: &RoutedCell, keep: &dyn Fn(&RouteEntry) -> bool, value: &[u8]) -> Result<CellEvidence, String> {
-    cells::capture(cell, keep, value, cycle_one_parent_digest()?)?;
     let all = |_: &RouteEntry| true;
     let route = cell.route();
     let leader = leader_copy(cell, value);
@@ -4901,7 +4867,6 @@ fn sofi_release_trader_routes_with_cores_verdicts() -> Result<(), String> {
     let mut names = Vec::new();
     let mut tail = Vec::new();
     let mut routes = Vec::new();
-    let mut captured = Vec::new();
     let check_vault = |name: &str, r: &Route, head: &[u8], vault_row: &str| -> Result<(), String> {
         let v = &r.vaults[0];
         if v.vault_id != d32(&format!("{vault_row}_vault_id"))? || v.genesis_root != d32(&format!("{vault_row}_genesis_root"))? || head != get(&format!("{vault_row}_head"))? {
@@ -4921,7 +4886,6 @@ fn sofi_release_trader_routes_with_cores_verdicts() -> Result<(), String> {
     ] {
         let (r, head) = release_route_of(&t, tg, &escrow_vault(&o, vault_row)?, label, Some(&real))?;
         check_vault(name, &r, &head, vault_row)?;
-        cells::start();
         if r.closure.len() != 2 {
             return Err(format!("{name}: the closure does not name T's pre-balance"));
         }
@@ -4946,7 +4910,6 @@ fn sofi_release_trader_routes_with_cores_verdicts() -> Result<(), String> {
             extra.push(("match_row".to_string(), m.as_bytes().to_vec()));
         }
         route_row(&mut out, name, &r, RouteKind::Honest, if realized { "realized" } else { "invalid: FactsIncomplete(StorageNotFinal)" }, &extra, Some(&read))?;
-        captured.push((name.to_string(), cells::take()));
         names.push(name);
         if realized {
             routes.push((name, r));
@@ -4982,7 +4945,6 @@ fn sofi_release_trader_routes_with_cores_verdicts() -> Result<(), String> {
     for (name, label, seed, realized) in [("s_a_win", &b"a-win"[..], 0xE1u8, true), ("s_b_win", b"b-win", 0xE2, true), ("s_wrong_signer", b"a-win", 0xE3, false)] {
         let (r, head) = release_route_of(&t, tg, &o8, label, Some(&real))?;
         check_vault(name, &r, &head, "o8")?;
-        cells::start();
         let (signer, sk) = verdict_party(seed)?;
         let signature = sign_statement(&signer, &sk, &k, label).map_err(why("a signature"))?;
         let verdict = if realized {
@@ -5004,7 +4966,6 @@ fn sofi_release_trader_routes_with_cores_verdicts() -> Result<(), String> {
             ("verdict_occupying".to_string(), occupying.into_bytes()),
         ];
         route_row(&mut out, name, &r, RouteKind::Honest, if realized { "realized" } else { "invalid: FactsIncomplete(StorageNotFinal)" }, &extra, Some(&read))?;
-        captured.push((name.to_string(), cells::take()));
         names.push(name);
         if realized {
             routes.push((name, r));
@@ -5017,7 +4978,6 @@ fn sofi_release_trader_routes_with_cores_verdicts() -> Result<(), String> {
     all.extend_from_slice(&tail);
     let kept_routes = fields_of(&all)?;
     kept_vector("sofi_release_trader.bin", &all)?;
-    kept_vector("sofi_cell_release_trader.bin", &cells_vector(&captured)?)?;
 
     // The ladder's inputs: k_route and k_route_closure by T (rebuilt as sofi_routes_keyed_trader_with_cores_verdicts
     // builds them, over sofi_route_trader.bin), then the realized releases.
@@ -5066,7 +5026,7 @@ fn sofi_release_trader_routes_with_cores_verdicts() -> Result<(), String> {
 // ── Void over T's real register (`vectors/sofi_void_trader.bin`) ──
 
 /// Releases onto register T that Core resolves Void (`vectors/sofi_void_trader.bin`, the layout of
-/// `sofi_release_trader.bin`; their cells in `vectors/sofi_cell_void_trader.bin`). Each is a release of
+/// `sofi_release_trader.bin`). Each is a release of
 /// `sofi_release_trader_routes_with_cores_verdicts` (P at T's position 7, the same route, exercise and claim), every
 /// position cell final, with one thing lost, so `resolve_position` passes rungs 0-4 and stops at rung 5
 /// (`storage_resolved` and a reserved key or a release's verdict lost):
@@ -5099,7 +5059,7 @@ fn sofi_void_trader_routes_with_cores_verdicts() -> Result<(), String> {
     let released = kept_fields(include_bytes!("../vectors/sofi_release_trader.bin"))?;
     let registry = dsm_sdk::sdk::outcome_programs::registry();
     let (members, set) = (members()?, set_id()?);
-    let (mut out, mut names, mut tail, mut captured, mut ladder_rows) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut out, mut names, mut tail, mut ladder_rows) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     // The signed releases over o8.
     let o8 = escrow_vault(&o, "o8")?;
     let EscrowKind::Signed(terms) = EscrowKind::decode(&o8.terms).map_err(why("o8's terms"))? else {
@@ -5117,7 +5077,6 @@ fn sofi_void_trader_routes_with_cores_verdicts() -> Result<(), String> {
         if released.get("s_a_win_exercise") != Some(&r.exercise()?.encode()) || released.get("s_a_win_claim") != Some(&r.claim()?) {
             return Err(format!("{name}: the route is not s_a_win's"));
         }
-        cells::start();
         let (signer, sk) = verdict_party(held_seed)?;
         let signature = sign_statement(&signer, &sk, &k, held_label).map_err(why("a signature"))?;
         let verdict = assemble_verdict(*terms.external_commitment(), terms.outcome_table(), held_label, vec![signature]).map_err(why("the verdict"))?;
@@ -5138,7 +5097,6 @@ fn sofi_void_trader_routes_with_cores_verdicts() -> Result<(), String> {
             extra.push(("held_exercise_of".to_string(), b"s_b_win".to_vec()));
         }
         route_row_held(&mut out, name, &r, RouteKind::Honest, "void", &extra, Some(&read), key_lost.then_some(&b_win_x[..]))?;
-        captured.push((name.to_string(), cells::take()));
         names.push(name);
         ladder_rows.push((name, r));
     }
@@ -5150,7 +5108,6 @@ fn sofi_void_trader_routes_with_cores_verdicts() -> Result<(), String> {
         if released.get("r_a_wins_exercise") != Some(&r.exercise()?.encode()) {
             return Err(format!("{name}: the route is not r_a_wins'"));
         }
-        cells::start();
         let terms = r.vaults[0].accepted.computed().cloned().ok_or("a computed vault")?;
         let cc = ComputedCells::new(&terms, &members, &set).map_err(why("the computed cells"))?;
         let start_read = start_resolution(&cc, &written_read(cc.start_routed(), &cc.keeps_start(), &occupant(st)?)?).map_err(why("the start cell"))?;
@@ -5169,7 +5126,6 @@ fn sofi_void_trader_routes_with_cores_verdicts() -> Result<(), String> {
             extra.push(("match_row".to_string(), m.as_bytes().to_vec()));
         }
         route_row(&mut out, name, &r, RouteKind::Honest, "void", &extra, Some(&read))?;
-        captured.push((name.to_string(), cells::take()));
         names.push(name);
     }
     put(&mut tail, "o7_match", released.get("o7_match").ok_or("o7's K_match")?);
@@ -5187,8 +5143,7 @@ fn sofi_void_trader_routes_with_cores_verdicts() -> Result<(), String> {
         ladder_put(&mut l, name, r, &kept_routes)?;
     }
     all.extend_from_slice(&l);
-    kept_vector("sofi_void_trader.bin", &all)?;
-    kept_vector("sofi_cell_void_trader.bin", &cells_vector(&captured)?)
+    kept_vector("sofi_void_trader.bin", &all)
 }
 
 // ── T's step after a resolved position (`vectors/sofi_after_resolved.bin`) ──
@@ -5753,96 +5708,4 @@ mod after_resolved {
     fn hex(d: &D32) -> String {
         d.iter().take(4).map(|b| format!("{b:02x}")).collect()
     }
-}
-
-/// The route layer (`route_chain.rs` 1131-1136, 390-400) over the pinned beta set: a verdict cell (`K_verdict`'s
-/// namespace, a key and seed of the vector's own) holding a value, with the leader's earlier entries of that value at
-/// position 1, seated at seat 1 and seated at a longer member id (`sofi_cell_capture::route_layer`). The recognizer is
-/// Core's route rule (`recognized_copies`) over a value recognizer that knows the one value: the reading is about the
-/// route, not the value. Kept as `vectors/sofi_cell_route_layer.bin` in the cell vectors' layout, row `route_layer`.
-#[test]
-fn sofi_cell_route_layer_with_cores_reading() -> Result<(), String> {
-    use dsm::common::domain_tags::TAG_DSM_ESCROW_VERDICT_CELL;
-    let key = domain_hash_bytes(TAG_DSM_POLICY, b"DSM/cell-vector/route-layer/key");
-    let seed = domain_hash_bytes(TAG_DSM_POLICY, b"DSM/cell-vector/route-layer/seed");
-    let cell = RoutedCell::new(TAG_DSM_ESCROW_VERDICT_CELL.source_bytes(), key, &seed, &members()?, &set_id()?).map_err(|e| format!("the cell: {e:?}"))?;
-    let value = b"DSM/cell-vector/route-layer/value".to_vec();
-    let keep = dsm::route_chain::recognized_copies(&cell, |v: &[u8]| v == value.as_slice());
-    let captured = cells::route_layer(&cell, &keep, &value, cycle_one_parent_digest()?)?;
-    kept_vector("sofi_cell_route_layer.bin", &cells_vector(&[("route_layer".to_string(), vec![captured])])?)
-}
-
-/// Copies at the signed verdict cell that Core's reader passes over for a deep refusal, one per reason
-/// `verdict_authority` and `verdict_occupying` give (escrow.rs 152-227): each a value whose head is the verdict's own
-/// (00 64), written at o6's K_verdict leader before `s_a_win`'s verdict (`vectors/sofi_release_signed.bin`), and Core's
-/// `verdict_resolution` over that evidence holds `s_a_win`'s verdict Final with `passed_over` exactly that one reason:
-/// - `does_not_decode`: `s_a_win`'s verdict bytes and one byte more (`DoesNotDecode`);
-/// - `not_this_cell`: `s_a_win`'s verdict with Y's first byte flipped (`NotThisCell`);
-/// - `outcome_not_in_table`: a verdict on `c-win`, no label of o6's table, by 0xE1 over m(c-win) (`OutcomeNotInTable`);
-/// - `not_the_outcomes_signers`: `s_wrong_signer`'s verdict, `a-win` by 0xE3 (`NotTheOutcomesSigners`);
-/// - `signature`: a verdict on `a-win` by 0xE1 signed over m(b-win) (`Signature`).
-/// Kept as `vectors/sofi_verdict_passed_over.bin` in the cell vectors' layout (rows named for the reasons, readings
-/// `honest` and `deep`), with each row's `{row}_refused` (the copy's value) and `{row}_passed_over` (Core's reason).
-#[test]
-fn sofi_verdict_passed_over_with_cores_reading() -> Result<(), String> {
-    use dsm::sofi::escrow::{assemble_verdict, sign_statement, verdict_cell_of, verdict_occupying, verdict_resolution, VerdictCell, VerdictRefusal};
-    use dsm::sofi::wire::{EscrowKind, EscrowVerdict};
-    let kept = std::fs::read(format!("{}/vectors/sofi_route_owner_signed.bin", env!("CARGO_MANIFEST_DIR"))).map_err(why("the owner's vector"))?;
-    let o = fields_of(&kept)?;
-    let terms = o.get("o6_terms").cloned().ok_or("the owner's vector has no o6_terms")?;
-    let EscrowKind::Signed(terms) = EscrowKind::decode(&terms).map_err(why("o6's terms"))? else {
-        return Err("o6 holds no signed terms".into());
-    };
-    let k = verdict_cell_of(&terms);
-    let cell = VerdictCell::new(&k, &members()?, &set_id()?).map_err(why("the verdict cell"))?;
-    let (e1, sk1) = verdict_party(0xE1)?;
-    let (e3, sk3) = verdict_party(0xE3)?;
-    let y = *terms.external_commitment();
-        let held = assemble_verdict(y, terms.outcome_table(), b"a-win", vec![sign_statement(&e1, &sk1, &k, b"a-win").map_err(why("a signature"))?]).map_err(why("the verdict"))?.encode();
-    let mut long = held.clone();
-    long.push(0);
-    let mut y2 = y;
-    y2[0] ^= 1;
-    let other_cell = EscrowVerdict::new(y2, terms.outcome_table(), b"a-win", vec![sign_statement(&e1, &sk1, &k, b"a-win").map_err(why("a signature"))?]).map_err(why("a verdict"))?.encode();
-    let not_in_table = EscrowVerdict::new(y, terms.outcome_table(), b"c-win", vec![sign_statement(&e1, &sk1, &k, b"c-win").map_err(why("a signature"))?]).map_err(why("a verdict"))?.encode();
-    let wrong_signer = EscrowVerdict::new(y, terms.outcome_table(), b"a-win", vec![sign_statement(&e3, &sk3, &k, b"a-win").map_err(why("a signature"))?]).map_err(why("a verdict"))?.encode();
-    let bad_signature = EscrowVerdict::new(y, terms.outcome_table(), b"a-win", vec![sign_statement(&e1, &sk1, &k, b"b-win").map_err(why("a signature"))?]).map_err(why("a verdict"))?.encode();
-    let rows: [(&str, Vec<u8>, fn(&VerdictRefusal) -> bool); 5] = [
-        ("does_not_decode", long, |r| matches!(r, VerdictRefusal::DoesNotDecode(_))),
-        ("not_this_cell", other_cell, |r| matches!(r, VerdictRefusal::NotThisCell)),
-        ("outcome_not_in_table", not_in_table, |r| matches!(r, VerdictRefusal::OutcomeNotInTable)),
-        ("not_the_outcomes_signers", wrong_signer, |r| matches!(r, VerdictRefusal::NotTheOutcomesSigners)),
-        ("signature", bad_signature, |r| matches!(r, VerdictRefusal::Signature(_))),
-    ];
-    let mut captured = Vec::new();
-    let mut extra = Vec::new();
-    for (name, refused, reason) in rows {
-        if refused.get(..2) != Some(&[0x00, 0x64][..]) {
-            return Err(format!("{name}: the copy's head is not the verdict's"));
-        }
-        let why_not = verdict_occupying(&refused, &k).err().ok_or_else(|| format!("{name}: Core accepts the copy"))?;
-        if !reason(&why_not) {
-            return Err(format!("{name}: Core refuses it otherwise ({why_not:?})"));
-        }
-        let seen = std::cell::RefCell::new(None);
-        let check = |ev: &CellEvidence| -> Result<(), String> {
-            let read = verdict_resolution(&cell, ev).map_err(|m| format!("Core's verdict reading is missing {m:?}"))?;
-            if read.verdict().map(EscrowVerdict::encode) != Some(held.clone()) || read.passed_over().len() != 1 || !reason(&read.passed_over()[0]) {
-                return Err(format!("Core reads the cell otherwise: passed over {:?}", read.passed_over()));
-            }
-            *seen.borrow_mut() = Some(format!("{:?}", read.passed_over()[0]));
-            Ok(())
-        };
-        let c = cells::before_leader(cell.routed(), &cell.keeps(), &held, cycle_one_parent_digest()?, "deep", vec![leader_copy(cell.routed(), &refused).encode()], Some(&check))?;
-        let passed = seen.into_inner().ok_or("no reading checked")?;
-        eprintln!("VP {name:26} passed over: {passed}");
-        extra.push((format!("{name}_refused"), refused));
-        extra.push((format!("{name}_passed_over"), passed.into_bytes()));
-        captured.push((name.to_string(), vec![c]));
-    }
-    let mut out = cells_vector(&captured)?;
-    for (n, b) in &extra {
-        put(&mut out, n, b);
-    }
-    kept_vector("sofi_verdict_passed_over.bin", &out)
 }

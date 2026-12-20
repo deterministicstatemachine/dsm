@@ -16,21 +16,19 @@
 #            realize root, the void root, the set id, 00 02, 64, the key
 # The algorithm is SPX256f's (0x0002, Core's sigalg::public_key_len knows no other), so both keys are 64 bytes.
 #
-# Six lazy streams run over the bytes (each a pointer to where its bytes not yet taken begin, 1 when it takes none,
+# Five lazy streams run over the bytes (each a pointer to where its bytes not yet taken begin, 1 when it takes none,
 # and its state): the claim's cell-entry id H(DSM/storage/cell-entry/v1 || 0 || claim) over the whole claim, F's
 # identity H(fulfillment-id/v1 || 0 || F) and F's signing digest m_F = H(fulfillment-sign/v1 || 0 || F) over F's
-# body, P's identity H(trader-precommit-id/v1 || 0 || P) over P's body, a plain BLAKE3 over the current list (F's
-# policy fulfillment set, F's attempts, P's legs), whose digest is stated for the pieces that read the lists, and F's
-# envelope's cell-entry id H(DSM/storage/cell-entry/v1 || 0 || F's signed envelope) over the claim's bytes 8 .. 8 + lenF
-# (what the fulfillment cell K_ful(q) holds; the ladder ties it to that cell's value id). F's signature is verified in
-# the step that holds its bytes, and the claim's id and the envelope's take those bytes from the cells the check
+# body, P's identity H(trader-precommit-id/v1 || 0 || P) over P's body, and a plain BLAKE3 over the current list (F's
+# policy fulfillment set, F's attempts, P's legs), whose digest is stated for the pieces that read the lists. F's
+# signature is verified in the step that holds its bytes, and the claim's id takes those bytes from the cells the check
 # wrote. What authorize checks: P names no other precommit id than F's; the two keys equal (and the algorithms, both
 # SPX256f); H(DSM/devid || F.key || F.AttA) is P's DevID; F's signature under its key over m_F.
 
 # ======================================================================== sofi claim: constants
-# The state between two steps, SC_STW cells: the position, what the next step reads, the list's items left, the first
-# five streams (each where its bytes not yet taken begin, and its state), the list's previous key, the three ends (F's
-# envelope, F's body, P's body), then what the arms write, then F's envelope's stream and its id.
+# The state between two steps, SC_STW cells: the position, what the next step reads, the list's items left, the five
+# streams (each where its bytes not yet taken begin, and its state), the list's previous key, the three ends (F's
+# envelope, F's body, P's body), then what the arms write.
 SC_P = 0
 SC_AT = 1
 SC_RUN = 2
@@ -69,10 +67,7 @@ SC_R0 = 58
 SC_REAL = 60
 SC_VOID = 62
 SC_SET = 64
-SC_EF = 66
-SC_ED = 67
-SC_ENV = 68
-SC_STW = 70
+SC_STW = 66
 # What the next step reads (g^code).
 ST_HEAD = 0
 ST_SET = 1
@@ -107,7 +102,7 @@ SC_FID0 = SC_FID0_PLACEHOLDER
 SC_MF0 = SC_MF0_PLACEHOLDER
 SC_PID0 = SC_PID0_PLACEHOLDER
 SC_DEV0 = SC_DEV0_PLACEHOLDER
-SC_DW = 2 + SC_STW + 6 * SS_SW
+SC_DW = 2 + SC_STW + 5 * SS_SW
 SC_STATE0 = SC_STATE0_PLACEHOLDER
 SC_STATE1 = SC_STATE1_PLACEHOLDER
 SC_START0 = SC_START0_PLACEHOLDER
@@ -363,28 +358,20 @@ def sc_ftail(src, kb, s, t):
 
 
 def sc_fsig(src, kb, s, t):
-    # F's signature, by F's key over m_F, verified where its bytes are: the claim's id and F's envelope's take the
-    # bytes before it from the claim's cells and its bytes from the cells the check wrote. F's envelope ends with it,
-    # where its length said: its id ends.
+    # F's signature, by F's key over m_F, verified where its bytes are: the claim's id takes the bytes before it from
+    # the claim's cells and its bytes from the cells the check wrote. F's envelope ends with it, where its length said.
     p = s[1]
     assert s[GEN ** SC_AT] == GEN ** ST_FSIG
     i1 = ss_flush(s[GEN ** SC_ID], src, s[GEN ** SC_IF], p)
-    e1 = ss_flush(s[GEN ** SC_ED], src, s[GEN ** SC_EF], p)
     so = bs_sigbuf()
     sx_verify(s[GEN ** SC_KEY], s[GEN ** (SC_KEY + 1)], s[GEN ** (SC_KEY + 2)], s[GEN ** (SC_KEY + 3)], s[GEN ** SC_MFD], s[GEN ** (SC_MFD + 1)], so / GEN)
     i2 = ss_run(i1, so / GEN ** 4, GEN ** 64, GEN ** SC_SIG)
-    e2 = ss_run(e1, so / GEN ** 4, GEN ** 64, GEN ** SC_SIG)
-    ev = ss_final(e2)
     p2 = p * GEN ** SC_SIG
     assert p2 == s[GEN ** SC_FE]
     sc_ctl(t, p2, GEN ** ST_PHEAD, 1)
     t[GEN ** SC_IF] = p2
     t[GEN ** SC_ID] = i2
-    t[GEN ** SC_EF] = 1
-    t[GEN ** SC_ED] = e2
-    t[GEN ** SC_ENV] = ev[0]
-    t[GEN ** (SC_ENV + 1)] = ev[1]
-    sc_keep(s, t, SC_IF, SC_ID + 1, SC_EF, SC_ENV + 2, 0, 0)
+    sc_keep(s, t, SC_IF, SC_ID + 1, 0, 0, 0, 0)
     return 1
 
 
@@ -548,7 +535,7 @@ def sc_consts():
 
 
 def sc_digest(kb, s):
-    # The digest of the state s: its cells (the six stream pointers as zero) and the six streams' cells.
+    # The digest of the state s: its cells (the five stream pointers as zero) and the five streams' cells.
     b = HeapBuf(SC_DW + 2)
     b[1] = 0
     b[GEN] = SC_STATE0
@@ -564,8 +551,6 @@ def sc_digest(kb, s):
             b[GEN ** (3 + i)] = 0
         elif const(i == SC_LD):
             b[GEN ** (3 + i)] = 0
-        elif const(i == SC_ED):
-            b[GEN ** (3 + i)] = 0
         else:
             b[GEN ** (3 + i)] = s[GEN ** i]
     for k in unroll(0, 5):
@@ -573,10 +558,6 @@ def sc_digest(kb, s):
         bk = b * GEN ** (3 + SC_STW + k * SS_SW)
         for xi in mul_range(1, GEN ** SS_SW):
             bk[xi] = sk[xi]
-    se = s[GEN ** SC_ED]
-    be = b * GEN ** (3 + SC_STW + 5 * SS_SW)
-    for xi in mul_range(1, GEN ** SS_SW):
-        be[xi] = se[xi]
     b[GEN ** (SC_DW + 1)] = 0
     d0, d1 = ss_hash(kb, b, GEN ** (16 * SC_DW))
     return d0, d1
@@ -608,7 +589,7 @@ def sc_segment():
     n128 = n64 * n64
     sts = HeapBuf(n128 * GEN ** 128)
     raw = HeapBuf(SC_STW)
-    sw = HeapBuf(6 * SS_SW)
+    sw = HeapBuf(5 * SS_SW)
     fs = HeapBuf(SC_STW)
     om = HeapBuf(7)
     fb = HeapBuf(64)
@@ -650,17 +631,13 @@ def sc_segment():
                 sts[GEN ** i] = 1
             elif const(i == SC_LD):
                 sts[GEN ** i] = kb * GEN ** CK_E0
-            elif const(i == SC_EF):
-                sts[GEN ** i] = GEN ** (SC_M_OFF + 8)
-            elif const(i == SC_ED):
-                sts[GEN ** i] = kb * GEN ** CK_ID0
             else:
                 sts[GEN ** i] = 0
         io[0] = SC_START0
         io[1] = SC_START1
     else:
         hint_witness(raw[0:SC_STW], "sc_s0")
-        hint_witness(sw[0 : 6 * SS_SW], "sc_sw")
+        hint_witness(sw[0 : 5 * SS_SW], "sc_sw")
         for i in unroll(0, SC_STW):
             if const(i == SC_ID):
                 sts[GEN ** i] = sw
@@ -672,8 +649,6 @@ def sc_segment():
                 sts[GEN ** i] = sw * GEN ** (3 * SS_SW)
             elif const(i == SC_LD):
                 sts[GEN ** i] = sw * GEN ** (4 * SS_SW)
-            elif const(i == SC_ED):
-                sts[GEN ** i] = sw * GEN ** (5 * SS_SW)
             else:
                 sts[GEN ** i] = raw[GEN ** i]
         d0, d1 = sc_digest(kb, sts)
@@ -701,8 +676,7 @@ def sc_segment():
         # F_claim's cells after the claim's id and q (C_q's fields, then what the other pieces read): G, DevID,
         # F's identity, the realize and void roots, P's position, the parent's kind and digest, E, the legs' digest,
         # F's set's and attempts' digests, the set id, the first leg's vault id and parent root, P's identity, the
-        # key, F's AttA, F's envelope's cell-entry id: 43 cells after the zero cell
-        # (sofi_claim_program::Resolved::fact_cells).
+        # key, F's AttA: 41 cells after the zero cell (sofi_claim_program::Resolved::fact_cells).
         for i in unroll(0, 4):
             fb[GEN ** (6 + i)] = f[GEN ** (SC_G + i)]
         fb[GEN ** 10] = f[GEN ** SC_FID]
@@ -723,10 +697,8 @@ def sc_segment():
             fb[GEN ** (36 + i)] = f[GEN ** (SC_KEY + i)]
         fb[GEN ** 40] = f[GEN ** SC_ATT]
         fb[GEN ** 41] = f[GEN ** (SC_ATT + 1)]
-        fb[GEN ** 42] = f[GEN ** SC_ENV]
-        fb[GEN ** 43] = f[GEN ** (SC_ENV + 1)]
-        fb[GEN ** 44] = 0
-        e0, e1 = ss_hash(kb, fb, GEN ** (16 * 43))
+        fb[GEN ** 42] = 0
+        e0, e1 = ss_hash(kb, fb, GEN ** (16 * 41))
         oo[0] = e0
         oo[1] = e1
     else:
@@ -741,17 +713,8 @@ def sc_segment():
                 nf = ss_flush(st, src, fr, x1)
                 fs[GEN ** (SC_IF + 2 * k)] = x1
                 fs[GEN ** (SC_ID + 2 * k)] = nf
-        fre = f[GEN ** SC_EF]
-        ste = f[GEN ** SC_ED]
-        if fre == 1:
-            fs[GEN ** SC_EF] = 1
-            fs[GEN ** SC_ED] = ste
-        else:
-            nfe = ss_flush(ste, src, fre, x1)
-            fs[GEN ** SC_EF] = x1
-            fs[GEN ** SC_ED] = nfe
         for i in unroll(0, SC_STW):
-            if const(((i + 256 - SC_IF) // 256) * (1 - (i + 256 - SC_PV) // 256) + ((i + 256 - SC_EF) // 256) * (1 - (i + 256 - SC_ENV) // 256) == 0):
+            if const(((i + 256 - SC_IF) // 256) * (1 - (i + 256 - SC_PV) // 256) == 0):
                 fs[GEN ** i] = f[GEN ** i]
         o0, o1 = sc_digest(kb, fs)
         oo[0] = o0
