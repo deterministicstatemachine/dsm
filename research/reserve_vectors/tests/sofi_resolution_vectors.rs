@@ -794,10 +794,11 @@ fn cells_vector(rows: &[(String, Vec<cells::Captured>)]) -> Result<Vec<u8>, Stri
     let mut siblings = BTreeMap::new();
     let names: Vec<&str> = rows.iter().map(|(n, _)| n.as_str()).collect();
     put(&mut out, "rows", names.join(",").as_bytes());
-    let mut ids: Vec<Vec<u8>> = members()?.entries().iter().map(|e| e.member_id().to_vec()).collect();
+    let mut ids: Vec<(Vec<u8>, D32)> = members()?.entries().iter().map(|e| (e.member_id().to_vec(), e.register_incarnation_id())).collect();
     ids.sort();
-    for (i, id) in ids.iter().enumerate() {
+    for (i, (id, incarnation)) in ids.iter().enumerate() {
         put(&mut out, &format!("member{i}"), id);
+        put(&mut out, &format!("incarnation{i}"), incarnation);
     }
     put(&mut out, "set_id", &set_id()?);
     for (row, c) in rows {
