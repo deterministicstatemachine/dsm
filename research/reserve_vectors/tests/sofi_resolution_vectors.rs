@@ -1996,6 +1996,11 @@ fn sofi_routes_keyed_trader_with_cores_verdicts() -> Result<(), String> {
 /// `vault_rows` (in that order: the envelope, its body's position, the claim T holds there and that claim's root), P's
 /// position (the last row's) and its claim there.
 fn real_trader(o: &BTreeMap<String, Vec<u8>>, t_rows: &[&str], vault_rows: &[&str]) -> Result<(Trader, D32, RealTrader), String> {
+    real_trader_seeded(o, 0xA6, t_rows, vault_rows)
+}
+
+/// [`real_trader`] for the register of seed `seed` (T's 0xA6, U's 0xA7 of `vectors/sofi_route_trader_u.bin`).
+fn real_trader_seeded(o: &BTreeMap<String, Vec<u8>>, seed: u8, t_rows: &[&str], vault_rows: &[&str]) -> Result<(Trader, D32, RealTrader), String> {
     use dsm::core::identity::genesis_v2::{derive_atta, genesis_authority_policy_hash};
     use dsm::core::identity::genesis_v3::derive_genesis_v3_self_attested;
     let get = |k: &str| o.get(k).cloned().ok_or_else(|| format!("the trader's vector has no {k}"));
@@ -2003,7 +2008,7 @@ fn real_trader(o: &BTreeMap<String, Vec<u8>>, t_rows: &[&str], vault_rows: &[&st
     let position = |row: &str| -> Result<u64, String> {
         Ok(u64::from_be_bytes(get(&format!("{row}_position_prev"))?.try_into().map_err(|_| "a position")?) + 1)
     };
-    let wallet_seed = [0xA6u8; 64];
+    let wallet_seed = [seed; 64];
     let genesis = derive_genesis_v3_self_attested(&wallet_seed, NETWORK, 0, 0, 3, &genesis_authority_policy_hash()).map_err(why("T's genesis"))?;
     let t = Trader { pk: genesis.ak_public.clone(), sk: genesis.ak_secret.clone(), att: derive_atta(&wallet_seed, &genesis.g, 0), device: genesis.devid };
     let tg = genesis.g;
@@ -2069,6 +2074,75 @@ fn real_trader(o: &BTreeMap<String, Vec<u8>>, t_rows: &[&str], vault_rows: &[&st
         balances: balances.into_iter().collect(),
     };
     Ok((t, tg, real))
+}
+
+/// The routes over a keyed owner's vaults by the second trader U (`vectors/sofi_route_keyed_trader_u.bin`, the routes
+/// vector's layout, one row `k_route`): `sofi_routes_keyed_trader_with_cores_verdicts`' `k_route` by register U of
+/// `vectors/sofi_route_trader_u.bin` (seed 0xA7) instead of T: U's genesis, device and key; each leg's setup the one
+/// U's register holds (`u3` with `o4`'s vault, `u4` with `o5`'s), at its body's position over the claim U holds there;
+/// U° over U's tree after `u4` (its ERA from the faucet, the 50,000 of O's token below ERA it credited from `o11`, its
+/// two relationships, each replayed from the steps' witnesses); P at U's position 4 over `u4`'s claim, so U's position
+/// is at q 5, T's `k_route`'s. Core-realized. Each leg also names its vault's creation row and head. Then
+/// `vectors/sofi_ladder_trader_u.bin`: the ladder's inputs for it (`ladder_put`, the exercise held to the kept row's).
+#[test]
+fn sofi_routes_keyed_trader_u_with_cores_verdicts() -> Result<(), String> {
+    let kept = std::fs::read(format!("{}/vectors/sofi_route_trader_u.bin", env!("CARGO_MANIFEST_DIR"))).map_err(why("U's vector"))?;
+    let o = fields_of(&kept)?;
+    let get = |k: &str| o.get(k).cloned().ok_or_else(|| format!("U's vector has no {k}"));
+    let d32 = |k: &str| -> Result<D32, String> { get(k)?.try_into().map_err(|_| format!("{k} is not 32 bytes")) };
+    let era = dsm::core::token::token_state_manager::era_policy_commit();
+    let mut tokens = vec![(era, Vec::new())];
+    for k in 0..2 {
+        let b = get(&format!("token_policy{k}"))?;
+        tokens.push((domain_hash_bytes(TAG_DSM_POLICY, &b), b));
+    }
+    tokens.sort();
+    if tokens[1].0 != era || !tokens.windows(2).all(|w| w[0].0 < w[1].0) {
+        return Err("ERA is not between the owner's tokens".into());
+    }
+    let position = |row: &str| -> Result<u64, String> {
+        Ok(u64::from_be_bytes(get(&format!("{row}_position_prev"))?.try_into().map_err(|_| "a position")?) + 1)
+    };
+    let reserves = |row: &str| -> Result<(u64, u64), String> {
+        let preimage = VaultGenesisPreimage::decode(&get(&format!("{row}_genesis_preimage"))?).map_err(why("a genesis preimage"))?;
+        Ok((preimage.state.reserve_a, preimage.state.reserve_b))
+    };
+    let owner = RouteOwner {
+        genesis: d32("o4_genesis")?,
+        device: d32("o4_device")?,
+        create: [position("o4")?, position("o5")?],
+        tokens,
+        reserves: [reserves("o4")?, reserves("o5")?],
+    };
+    let (u, ug, real) = real_trader_seeded(&o, 0xA7, &["u1", "u2", "u3", "u4"], &["o4", "o5"])?;
+    if real.p_pos != 4 {
+        return Err(format!("P at U's position {}, not 4", real.p_pos));
+    }
+    let name = "k_route";
+    let r = route_of(&u, ug, 1_000, RouteKind::Honest, &owner, Some(&real))?;
+    let mut extra = Vec::new();
+    for (i, v) in r.vaults.iter().enumerate() {
+        let row = ["o4", "o5"].into_iter().find(|row| d32(&format!("{row}_vault_id")).ok() == Some(v.vault_id)).ok_or("a leg's vault the owner did not create")?;
+        if d32(&format!("{row}_genesis_root"))? != v.genesis_root {
+            return Err(format!("{row}: another genesis root"));
+        }
+        extra.push((format!("creation_row{i}"), row.as_bytes().to_vec()));
+        extra.push((format!("creation_head{i}"), get(&format!("{row}_head"))?));
+    }
+    let mut out = Vec::new();
+    route_row(&mut out, name, &r, RouteKind::Honest, "realized", &extra, None)?;
+    let mut all = Vec::new();
+    put(&mut all, "rows", name.as_bytes());
+    all.extend_from_slice(&out);
+    kept_vector("sofi_route_keyed_trader_u.bin", &all)?;
+    let keyed = fields_of(&all)?;
+    let mut ladder = Vec::new();
+    ladder_put(&mut ladder, name, &r, &keyed)?;
+    let mut l = Vec::new();
+    put(&mut l, "rows", name.as_bytes());
+    put(&mut l, "era", &era);
+    l.extend_from_slice(&ladder);
+    kept_vector("sofi_ladder_trader_u.bin", &l)
 }
 
 // ── AttemptLive: pending the owner's decision (`vectors/sofi_attempt_live.bin`) ──
