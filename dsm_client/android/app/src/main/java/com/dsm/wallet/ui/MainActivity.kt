@@ -24,6 +24,7 @@ import android.view.View
 import android.view.WindowManager
 import android.webkit.ConsoleMessage
 import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -107,6 +108,8 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var qrLockRoundTripState = QrLockRoundTripState()
     @Volatile private var walletRefreshHint = 0L
     @Volatile private var isAppForeground = true
+    /** The page whose renderer was ended while the wallet was not on screen: a new one is made when it next is. */
+    @Volatile private var lostPage: WebView? = null
     @Volatile private var batteryCharging = false
     @Volatile private var batteryLevelPercent = 100
     // Bluetooth enable prompt launcher
@@ -938,6 +941,12 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (lostPage != null) {
+            // Its renderer was ended while the wallet was not on screen: a new page, now that it is.
+            lostPage = null
+            recreate()
+            return
+        }
         activeInstance = WeakReference(this)
         isAppForeground = true
         publishSessionState("resume")
@@ -1718,6 +1727,32 @@ class MainActivity : AppCompatActivity() {
                 // APK assets are served by WebViewAssetLoader; everything else
                 // returns null so WebView handles it normally.
                 return assetLoader.shouldInterceptRequest(uri)
+            }
+
+            // Android may end the page's renderer process to free memory while the
+            // wallet is not on screen. Left unhandled, WebView then ends this whole
+            // process, and with it the listener that answers connected apps: the
+            // system's own record on two Galaxy A16s (2026-12-09) is the renderer
+            // ended for low memory and the wallet signalled a second later, after
+            // which no request was answered until a person opened the app. Only the
+            // page is lost. It is taken down here, and the SDK, the session and the
+            // listener in this process carry on. The activity is made again with a
+            // new page at once when the wallet is on screen, and otherwise when it
+            // next is: an activity made again in the background would put its
+            // permission prompts over whatever app the person is using.
+            override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                Log.w(tag, "The page's renderer is gone (crashed=${detail?.didCrash()}, on screen=$isAppForeground)")
+                try {
+                    if (view != null) {
+                        (view.parent as? android.view.ViewGroup)?.removeView(view)
+                        view.destroy()
+                    }
+                } catch (t: Throwable) {
+                    Log.w(tag, "The page without a renderer could not be taken down", t)
+                }
+                val standing = !isFinishing && !isDestroyed
+                if (standing && isAppForeground) recreate() else if (standing) lostPage = view
+                return true
             }
 
             // Every navigation goes through WebNavigationPolicy (pre-audit item 13):
