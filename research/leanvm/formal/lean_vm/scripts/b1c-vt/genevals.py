@@ -1,11 +1,21 @@
-# usage: python3 -I genevals.py  — rewrites the data of Tables/Vt/EvalsT.lean (verify_tables' 153
-# table evaluations: `fs_next` at the cursor, copied into `col_evals`; the
+# usage: python3 -I genevals.py  — rewrites the data of Tables/Vt/EvalsT.lean (verify_tables'
+# N_COL_EVALS table evaluations: `fs_next` at the cursor, copied into `col_evals`; the
 # permutations between them) from vt_ir.txt (dump.py).
+# Their numbers follow the guest's loop over the column evaluations: one evaluation per
+# `pos` in 0 .. N_COL_EVALS - 1 (the tables' TABLE_COL_BASE runs, consecutive), and a permutation
+# before each `pos % 4 == 0, pos != 0`, (N_COL_EVALS - 1) // 4 of them.
 import os, sys, re
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from symev import IR, VT_LEAN
 from vtanchor import CUR, EQP
-N_EV, N_PERM = 153, 38
+CONSTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'LeanVM', 'Guest', 'Data', 'Consts.lean')
+N_EV = int(re.search(r'^def const_N_COL_EVALS : Nat := (\d+)$', open(CONSTS).read(), re.M).group(1))
+N_PERM = (N_EV - 1) // 4
+def _arr(name):
+    m = re.search(r'^def arr_%s : List \(Nat × Nat\) :=\n\s*\[(.*?)\]$' % name, open(CONSTS).read(), re.M | re.S)
+    return [int(a) for a, _ in re.findall(r'\((\d+), (\d+)\)', m.group(1))]
+_base, _cols = _arr('TABLE_COL_BASE'), _arr('N_TABLE_COLS')
+assert _base == [sum(_cols[:t]) for t in range(len(_cols))] and sum(_cols) == N_EV, (_base, _cols, N_EV)
 def main():
     ev = []; perm = []
     for p in sorted(IR):

@@ -543,6 +543,8 @@ def opOfOff : OffsetInstruction → Op
   | .jump c d f => .jump c d f
   | .keccak m0 m1 m2 m3 tail b8 cap out inOdd outOdd outCells =>
     .keccak (keccakIns m0 m1 m2 m3 tail b8 cap).toArray out inOdd outOdd outCells.cellCount
+  | .blake3 m0 m1 m2 m3 cv out md x y w =>
+    .blake3 (blake3Ins m0 m1 m2 m3 cv md x y w).toArray out
 
 /-- The jump table's cells, written before `main` starts. -/
 def jtRng (E : Env) : Rng := ⟨.one, .num E.jtLo, .num E.jtHi, 1, 0⟩

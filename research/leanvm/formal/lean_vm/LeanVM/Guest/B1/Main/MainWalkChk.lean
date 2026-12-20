@@ -90,7 +90,7 @@ theorem mLeaf_calls : mLeaf.filterMap Main.Stmt.callS = [] := by decide +kernel
 
 set_option maxRecDepth 100000 in
 theorem mAgg_calls : mAgg.filterMap Main.Stmt.callS =
-    [(none, "aggregate_claims", [.n (val% «main» "meta[6]"), .n (val% «main» "child_pi"), .n (val% «main» "child_fresh"), .n (val% «main» "child_carried"), .n (val% «main» "defer_stmt"), .n (val% «main» "s63.e.s0#1")], [])] := by decide +kernel
+    [(none, "aggregate_claims", [.n (val% «main» "meta[6]"), .n (val% «main» "child_pi"), .n (val% «main» "child_fresh"), .n (val% «main» "child_carried"), .n (val% «main» "defer_stmt"), .n (val% «main» "s67.e.s0#1")], [])] := by decide +kernel
 
 set_option maxRecDepth 100000 in
 theorem mPost_calls : mPost.filterMap Main.Stmt.callS =

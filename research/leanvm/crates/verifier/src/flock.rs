@@ -7,7 +7,7 @@
 use crate::blake3::{G_LANES, IV, SIGMA};
 use crate::field::{E, ONE, Scaled, ZERO};
 use crate::layout::{BLAKE3_CONSTANT_COLUMN, BLAKE3_R1CS_LOG_SIZE, FLOCK_K_SKIP, FLOCK_NUM_LINCHECK_ROUNDS, K_BITS};
-use crate::multilinear::{dot, eq_eval, eq_kernel, multilinear_eval};
+use crate::multilinear::{dot, eq_eval, eq_kernel, multilinear_eval, padding_weight};
 use crate::transcript::{Transcript, grinding_bits, sumcheck};
 use crate::{VerifierError, require};
 
@@ -146,13 +146,23 @@ impl FlockClaims {
 }
 
 /// Lincheck at the quirky point (z_skip, chi): its 64 slices s, claims at [`FlockClaims::point`].
-fn verify_flock_lincheck(zc: ZerocheckResult, transcript: &mut Transcript) -> Result<FlockClaims, VerifierError> {
+///
+/// The constant wire is 1 in the first `instances` instances and 0 in the rest, which are padding: its claim is the
+/// extension of `[t < instances]` at the zerocheck's instance coordinates. An instance whose constant wire is 1 is
+/// a compression; one whose constant wire is 0 states nothing, and no row of the table past the announced ones reads
+/// it.
+fn verify_flock_lincheck(
+    zc: ZerocheckResult,
+    instances: u64,
+    transcript: &mut Transcript,
+) -> Result<FlockClaims, VerifierError> {
     // Batches the two matrix identities, the c claim and the constant-position claim: four terms, degree 3 in alpha.
     transcript.grind_check(grinding_bits(3))?;
     let alpha = transcript.sample();
 
     // The 8 rounds that bind the high column coordinates, leaving 64 unfolded.
-    let claim = zc.v_a + alpha * zc.v_b + alpha.pow(2) * zc.v_c + alpha.pow(3);
+    let live = ONE + padding_weight(&zc.chi[FLOCK_NUM_LINCHECK_ROUNDS..], instances);
+    let claim = zc.v_a + alpha * zc.v_b + alpha.pow(2) * zc.v_c + alpha.pow(3) * live;
     let (round_challenges, r_lc) = sumcheck(transcript, claim, 3, &[None; FLOCK_NUM_LINCHECK_ROUNDS])?;
 
     // The residual, then the terminal identity: pin term and c term included.
@@ -310,16 +320,23 @@ fn rotate_right(word: Word, amount: usize) -> Word {
     std::array::from_fn(|bit| word[(bit + amount) & 31])
 }
 
-/// The bit of X, Y, W (counted from X's first) the circuit places at block bit `bit`: `X` at bytes 25..57, the first 7
-/// bytes of `Y` at 57..64, the last 25 of `W` at 0..25. The 25-byte prefix is a 24-byte DSM tag and its NUL, so a tree
-/// node `tag ‖ 0 ‖ L ‖ R` takes `L` and `R` in their natural limbs.
-pub fn relocation_source(bit: usize) -> Option<usize> {
-    let (p, k) = (bit / 8, bit % 8);
-    match p {
-        0..25 => Some(512 + 8 * (p + 7) + k),
-        25..57 => Some(8 * (p - 25) + k),
-        57..64 => Some(256 + 8 * (p - 57) + k),
-        _ => None,
+/// The shift. The bytes the circuit places into the block are 64 consecutive bytes of `S = W ‖ X ‖ Y`, from byte `s`
+/// of it, `s` in `0..16`. `s = 7` puts `W`'s last 25 bytes at 0..25, `X` at 25..57 and `Y`'s first 7 at 57..64: the
+/// 25-byte prefix is a 24-byte DSM tag and its NUL, so a tree node `tag ‖ 0 ‖ L ‖ R` takes `L` and `R` in their
+/// natural limbs. Bits 8..12 of the block-length word hold `s XOR 7`, and are not part of the length hashed.
+pub const SHIFT_SELECTOR_BITS: usize = 4;
+pub const SHIFT_DEFAULT: usize = 7;
+/// The stages in order: (the bit of `s` that turns it on, the bytes it moves, the bytes it outputs).
+pub const SHIFT_STAGES: [(usize, usize, usize); 4] = [(3, 8, 71), (2, 4, 67), (1, 2, 65), (0, 1, 64)];
+/// The bytes of `S` the first stage reads.
+pub const SHIFT_SOURCE_BYTES: usize = 79;
+
+/// The bit of X, Y, W (counted from X's first) that is bit `k` of byte `q` of `S = W ‖ X ‖ Y`.
+pub fn shift_source(q: usize, k: usize) -> usize {
+    match q {
+        0..32 => 512 + 8 * q + k,
+        32..64 => 8 * (q - 32) + k,
+        _ => 256 + 8 * (q - 64) + k,
     }
 }
 
@@ -334,8 +351,10 @@ pub fn blake3_row_values(column_weights: &[E]) -> (Vec<E>, Vec<E>) {
     let last_node_flag = 1248;
     let gates_base = 1280;
     let gate_stride = 184;
-    // X, Y, W: three 32-byte inputs the circuit places into the block (`relocation_source`).
+    // X, Y, W: three 32-byte inputs the circuit places into the block, shifted (`shift_source`).
     let x_base = gates_base + gate_stride * SIGMA.len() * G_LANES.len();
+    let shift_base = x_base + 768;
+    let selector_base = final_flag + 8;
     let mut rows = RowValues {
         column_weights,
         left_values: vec![ZERO; size],
@@ -363,14 +382,41 @@ pub fn blake3_row_values(column_weights: &[E]) -> (Vec<E>, Vec<E>) {
     {
         state[12 + word] = rows.slots(base);
     }
+    // The block-length word's selector bits are not part of the length hashed.
+    for bit in 0..SHIFT_SELECTOR_BITS {
+        state[14][8 + bit] = ZERO;
+    }
 
-    // The effective message words: the slots, XOR the placed X/Y/W bits.
+    // The shift: stage row `base + 8i + k` has A = the stage's bit of s (its selector slot, XOR the constant where
+    // the default shift has the bit) and B = byte i XOR byte i + step, bit k; the stage's output is byte i XOR the
+    // row's slot.
+    let mut placed: Vec<[E; 8]> = (0..SHIFT_SOURCE_BYTES)
+        .map(|q| std::array::from_fn(|k| column_weights[x_base + shift_source(q, k)]))
+        .collect();
+    let mut stage_base = shift_base;
+    for (selector_bit, step, outputs) in SHIFT_STAGES {
+        let mut selector = column_weights[selector_base + selector_bit];
+        if SHIFT_DEFAULT >> selector_bit & 1 == 1 {
+            selector += column_weights[constant];
+        }
+        placed = (0..outputs)
+            .map(|i| {
+                std::array::from_fn(|k| {
+                    let row = stage_base + 8 * i + k;
+                    rows.left_values[row] = selector;
+                    rows.right_values[row] = placed[i][k] + placed[i + step][k];
+                    placed[i][k] + column_weights[row]
+                })
+            })
+            .collect();
+        stage_base += 8 * outputs;
+    }
+    // The effective message words: the slots, XOR the placed bytes.
     let message: [Word; 16] = std::array::from_fn(|i| {
         let mut word = rows.slots(message_base + 32 * i);
         for (j, bit) in word.iter_mut().enumerate() {
-            if let Some(source) = relocation_source(32 * i + j) {
-                *bit += column_weights[x_base + source];
-            }
+            let n = 32 * i + j;
+            *bit += placed[n / 8][n % 8];
         }
         word
     });
@@ -410,9 +456,11 @@ pub fn blake3_row_values(column_weights: &[E]) -> (Vec<E>, Vec<E>) {
 
 /// The reduction in protocol order: zerocheck, then lincheck. What it leaves is the
 /// point and the 64 claims s\[i\] = z(i, point), i < 64, for ring switching to bind.
-pub fn verify_flock(log_n: usize, transcript: &mut Transcript) -> Result<FlockClaims, VerifierError> {
+///
+/// `instances` of the `2^(log_n - 14)` are compressions, the first ones; the rest are padding, all zero.
+pub fn verify_flock(log_n: usize, instances: u64, transcript: &mut Transcript) -> Result<FlockClaims, VerifierError> {
     let zc = verify_flock_zerocheck(log_n, transcript)?;
-    verify_flock_lincheck(zc, transcript)
+    verify_flock_lincheck(zc, instances, transcript)
 }
 
 #[cfg(test)]

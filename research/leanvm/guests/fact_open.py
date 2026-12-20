@@ -54,14 +54,19 @@ FO_MD_1_END = (1 + 10 * TWO_32) * Y_TOWER
 FO_MD_45_ONLY = (45 + 11 * TWO_32) * Y_TOWER
 
 
+# T_0, the window table, in main's frame from its first local cell (g^2): T_0[g^w] = w as a bit pattern, w < 4096 (a
+# byte or a 12-bit window, by its range check). A lookup TAB[w] is one DEREF from the window itself. The program that
+# takes these functions in fills the cells before any lookup (fo_tab_fill here, sx_tab_fill0 in the node).
+TAB = GEN ** 2
+
 # ======================================================================== fact opening: functions
 
-def fo_table():
-    # T[g^w] = w as a bit pattern, w < 4096: a byte or a 12-bit window, by its range check.
-    t = HeapBuf(4096)
+@inline
+def fo_tab_fill(t):
+    # T_0 into the StackBuf t (main's `tabs`).
     for w in unroll(0, 4096):
-        t[GEN ** w] = w
-    return t
+        t[w] = w
+    return
 
 
 @inline
@@ -92,7 +97,7 @@ def fo_bits128(v):
 
 # ------------------------------------------------------------------ messages hashed byte by byte
 
-def fo_put32(tab, m, at: Const, c0, c1):
+def fo_put32(m, at: Const, c0, c1):
     # The 32 bytes of the value (c0, c1) at byte `at` of the message m: each byte hinted in the exponent and below
     # 256, the patterns rebuilding both cells.
     d = StackBuf(32)
@@ -106,8 +111,8 @@ def fo_put32(tab, m, at: Const, c0, c1):
             dh = d[16 * c + 8 + k]
             assert log(dl) < 256
             assert log(dh) < 256
-            pl = tab[dl]
-            ph = tab[dh]
+            pl = TAB[dl]
+            ph = TAB[dh]
             m[GEN ** (at + 16 * c + k)] = pl
             m[GEN ** (at + 16 * c + 8 + k)] = ph
             lo = lo + pl * GEN ** (8 * k)
@@ -119,7 +124,7 @@ def fo_put32(tab, m, at: Const, c0, c1):
     return
 
 
-def fo_put_bytes(tab, m, at: Const, v, n: Const):
+def fo_put_bytes(m, at: Const, v, n: Const):
     # The n <= 16 bytes of the cell v, which holds no others, at byte `at` of the message m.
     d = StackBuf(16)
     hint_windows_exponent(d, v, 0, 8, n, 0)
@@ -128,7 +133,7 @@ def fo_put_bytes(tab, m, at: Const, v, n: Const):
     for k in unroll(0, n):
         dk = d[k]
         assert log(dk) < 256
-        pk = tab[dk]
+        pk = TAB[dk]
         m[GEN ** (at + k)] = pk
         if const(k // 8 == 0):
             lo = lo + pk * GEN ** (8 * k)
@@ -172,7 +177,7 @@ def fo_hash(m, n: Const):
 # ------------------------------------------------------------------ the member's tree
 
 @inline
-def fo_split(tab, d0, d1):
+def fo_split(d0, d1):
     # The 32 bytes (d0, d1) as they fall after a 13-byte prefix: their first 3 bytes, their next 16 as a whole cell,
     # and their last 13. Each of the four limbs is split at its third byte: six windows a limb, hinted in the
     # exponent and range-checked, the pieces rebuilding both cells.
@@ -200,8 +205,8 @@ def fo_split(tab, d0, d1):
         assert log(w3) < 4096
         assert log(w4) < 4096
         assert log(w5) < 16
-        lows[j] = tab[w0] + tab[w1] * GEN ** 12
-        highs[j] = tab[w2] + tab[w3] * GEN ** 12 + tab[w4] * GEN ** 24 + tab[w5] * GEN ** 36
+        lows[j] = TAB[w0] + TAB[w1] * GEN ** 12
+        highs[j] = TAB[w2] + TAB[w3] * GEN ** 12 + TAB[w4] * GEN ** 24 + TAB[w5] * GEN ** 36
     assert lows[0] + highs[0] * GEN ** 24 + Y_TOWER * (lows[1] + highs[1] * GEN ** 24) == d0
     assert lows[2] + highs[2] * GEN ** 24 + Y_TOWER * (lows[3] + highs[3] * GEN ** 24) == d1
     b = highs[0] + lows[1] * GEN ** 40 + Y_TOWER * (highs[1] + lows[2] * GEN ** 40)
@@ -209,12 +214,12 @@ def fo_split(tab, d0, d1):
     return lows[0], b, c
 
 
-def fo_level(tab, d0, d1, bit):
+def fo_level(d0, d1, bit):
     # One level: Node(L, R) = BLAKE3("DSM/smt-node" || 0 || L || R), the digest so far on the left when `bit` is 0,
     # else the sibling. The sibling comes in its three pieces, its last 13 bytes as a low limb and a 5-byte high one:
     # the pieces that share a cell with the other child or with the padding are range-checked, the 16-byte middle
     # is a whole cell and needs none.
-    a, b, c = fo_split(tab, d0, d1)
+    a, b, c = fo_split(d0, d1)
     s = StackBuf(4)
     hint_witness(s, "fo_sibling")
     sw = StackBuf(6)
@@ -233,8 +238,8 @@ def fo_level(tab, d0, d1, bit):
     assert log(v3) < 4096
     assert log(v4) < 4096
     assert log(v5) < 16
-    assert tab[v0] + tab[v1] * GEN ** 12 == s[0]
-    assert tab[v2] + tab[v3] * GEN ** 12 + tab[v4] * GEN ** 24 + tab[v5] * GEN ** 36 == s[3]
+    assert TAB[v0] + TAB[v1] * GEN ** 12 == s[0]
+    assert TAB[v2] + TAB[v3] * GEN ** 12 + TAB[v4] * GEN ** 24 + TAB[v5] * GEN ** 36 == s[3]
     assert_in_k(s[2], s[2])
     sc = s[2] + Y_TOWER * s[3]
     ta = bit * (a + s[0])
@@ -257,7 +262,7 @@ def fo_level(tab, d0, d1, bit):
 
 # ------------------------------------------------------------------ the opening
 
-def fo_open(tab):
+def fo_open():
     iv = [B3_IV0, B3_IV1]
     zz = [0, 0]
 
@@ -276,7 +281,7 @@ def fo_open(tab):
     assert log(h1) < 4096
     assert log(h2) < 4096
     assert log(h3) < 4096
-    assert tab[h0] + tab[h1] * GEN ** 12 + tab[h2] * GEN ** 24 + tab[h3] * GEN ** 36 == eh[0]
+    assert TAB[h0] + TAB[h1] * GEN ** 12 + TAB[h2] * GEN ** 24 + TAB[h3] * GEN ** 36 == eh[0]
     f = [FO_ENTRY_C0, FO_ENTRY_C1 + eh[0] * FO_AT10]
     cv = StackBuf(2)
     blake3(f, e[0:2], iv, FO_MD_64_START, cv)
@@ -328,11 +333,11 @@ def fo_open(tab):
         mk[GEN ** k] = FO_TAG_LEAF_KEY[k]
     for k in unroll(0, len(FO_NS)):
         mk[GEN ** (len(FO_TAG_LEAF_KEY) + k)] = FO_NS[k]
-    fo_put32(tab, mk, len(FO_TAG_LEAF_KEY) + len(FO_NS), kc[0], kc[1])
+    fo_put32(mk, len(FO_TAG_LEAF_KEY) + len(FO_NS), kc[0], kc[1])
     lk0, lk1 = fo_hash(mk, len(FO_TAG_LEAF_KEY) + len(FO_NS) + 32)
 
     # Leaf(v) = BLAKE3("DSM/smt-leaf" || 0 || v): one block of 45 bytes.
-    la, lb, lc = fo_split(tab, lv[0], lv[1])
+    la, lb, lc = fo_split(lv[0], lv[1])
     sl = [FO_SMT_LEAF_C0 + la * FO_AT13, lb, lc, 0]
     n0 = StackBuf(2)
     blake3(sl[0:2], sl[2:4], iv, FO_MD_45_ONLY, n0)
@@ -343,9 +348,9 @@ def fo_open(tab):
     a0 = n0[0]
     a1 = n0[1]
     for j in unroll(0, 128):
-        a0, a1 = fo_level(tab, a0, a1, kb1[8 * (15 - j // 8) + j % 8])
+        a0, a1 = fo_level(a0, a1, kb1[8 * (15 - j // 8) + j % 8])
     for j in unroll(0, 128):
-        a0, a1 = fo_level(tab, a0, a1, kb0[8 * (15 - j // 8) + j % 8])
+        a0, a1 = fo_level(a0, a1, kb0[8 * (15 - j // 8) + j % 8])
 
     # The ByteCommit's digest: the tag, the member id's length and bytes, the cycle, the root, the bytes used, the
     # parent's digest. The integers are big-endian; the member id, the cycle and the bytes used come as cells whose
@@ -357,13 +362,13 @@ def fo_open(tab):
     mc[GEN ** (len(FO_TAG_COMMIT) + 1)] = FO_MEMBER_LEN
     cf = StackBuf(3)
     hint_witness(cf, "fo_commit")
-    fo_put_bytes(tab, mc, len(FO_TAG_COMMIT) + 2, cf[0], FO_MEMBER_LEN)
-    fo_put_bytes(tab, mc, len(FO_TAG_COMMIT) + 2 + FO_MEMBER_LEN, cf[1], 8)
-    fo_put32(tab, mc, len(FO_TAG_COMMIT) + 10 + FO_MEMBER_LEN, a0, a1)
-    fo_put_bytes(tab, mc, len(FO_TAG_COMMIT) + 42 + FO_MEMBER_LEN, cf[2], 8)
+    fo_put_bytes(mc, len(FO_TAG_COMMIT) + 2, cf[0], FO_MEMBER_LEN)
+    fo_put_bytes(mc, len(FO_TAG_COMMIT) + 2 + FO_MEMBER_LEN, cf[1], 8)
+    fo_put32(mc, len(FO_TAG_COMMIT) + 10 + FO_MEMBER_LEN, a0, a1)
+    fo_put_bytes(mc, len(FO_TAG_COMMIT) + 42 + FO_MEMBER_LEN, cf[2], 8)
     pd = StackBuf(2)
     hint_witness(pd, "fo_parent")
-    fo_put32(tab, mc, len(FO_TAG_COMMIT) + 50 + FO_MEMBER_LEN, pd[0], pd[1])
+    fo_put32(mc, len(FO_TAG_COMMIT) + 50 + FO_MEMBER_LEN, pd[0], pd[1])
     x0, x1 = fo_hash(mc, len(FO_TAG_COMMIT) + 82 + FO_MEMBER_LEN)
 
     # The statement: the ByteCommit's digest, the cell's place, the entry's digest, the index.
@@ -380,8 +385,10 @@ def fo_open(tab):
 # ======================================================================== fact opening: main
 
 def main():
-    tab = fo_table()
-    s0, s1 = fo_open(tab)
+    tabs = StackBuf(4096)
+    assert addr(tabs) == TAB
+    fo_tab_fill(tabs)
+    s0, s1 = fo_open()
     p = GEN ** 0
     p[1] = s0
     p[GEN] = s1

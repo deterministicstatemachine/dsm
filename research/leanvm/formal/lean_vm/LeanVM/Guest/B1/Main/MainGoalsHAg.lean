@@ -64,15 +64,15 @@ theorem hkids_words {bytecode : List K} (hbl : bytecode.length = 2 ^ bytecodeVar
     rwa [loadHolds_mul_gen_pow] at this
 
 set_option maxRecDepth 100000 in
-/-- `tabs = g_squares · g^236`'s word. -/
-theorem word_winTab : word 133823759239872512 0 = gen ^ winTabAt := by
-  show _ = gen ^ 236
+/-- `tabs = g_squares · g^239`'s word. -/
+theorem word_winTab : word 1070590073918980096 0 = gen ^ winTabAt := by
+  show _ = gen ^ 239
   rw [word_eOfNat, gen_pow_eq_ofK, eOfNat, ← gpowK_eq (by unfold u128Bound; omega)]
   congr 1
 
 /-- **`main`'s words hold the bit windows at `tabs`**, the exponent table's window section. -/
 theorem hLmain_winTabs {rd : Reader} (hM : B1.Main.MemL rd (hLmain fs fp seed s w)) :
-    WinTabs rd ((hm fs fp seed s w).et * word 133823759239872512 0) := by
+    WinTabs rd ((hm fs fp seed s w).et * word 1070590073918980096 0) := by
   have hq : (etB fs (mK0 (hData seed s w) fs fp), expTabAllWords) ∈ hLmain fs fp seed s w :=
     List.mem_append_right _ (by simp [etL])
   rw [word_winTab]

@@ -20,16 +20,16 @@ open LeanVM.Guest.B1.Fwd
 @[expose] public section
 
 /-- `statement_digest`'s body, as its template. -/
-def sdBody : List Stmt := sdAtoms.map Stmt.atom ++ [.ret [.n (val% «statement_digest» "s12#0"), .n (val% «statement_digest» "s12#0[1]")]]
+def sdBody : List Stmt := sdAtoms.map Stmt.atom ++ [.ret [.n (val% «statement_digest» "s13#0"), .n (val% «statement_digest» "s13#0[1]")]]
 
 set_option maxRecDepth 100000 in
-theorem sd_chk : chk 9 sdBody = some 117 := by decide +kernel
+theorem sd_chk : chk 10 sdBody = some 350 := by decide +kernel
 
 set_option maxRecDepth 100000 in
-theorem sd_stores : storesOf 9 sdBody = [] := by decide +kernel
+theorem sd_stores : storesOf 10 sdBody = [] := by decide +kernel
 
 set_option maxRecDepth 100000 in
-theorem sd_needs : sdAtoms.filter needsSide = sdLoads := by decide +kernel
+theorem sd_needs : sdAtoms.filter needsSide = sdLoadsV ++ sdLoads := by decide +kernel
 
 end
 end LeanVM.Guest.B1.Digest

@@ -82,8 +82,8 @@ class Cnt:
         import checker
         self.g, self.fam = g, fam
         S = g.closure(roots(g, fam))
-        self.certs = [checker.gen(g.fns, g.omega_cnt(k), only=S)[1] for k in range(6)]
-        self.om = [g.omega_cnt(k) for k in range(6)]
+        self.certs = [checker.gen(g.fns, g.omega_cnt(k), only=S)[1] for k in range(len(g.C))]
+        self.om = [g.omega_cnt(k) for k in range(len(g.C))]
         self._fs = g.fs_words()
         self._ratio = {}
 
@@ -103,7 +103,7 @@ class Cnt:
             g = self.g
             fsN = lambda j: g.main_frame if j == 1 else max(2, g.fsz[j])
             J = sorted(g.by[n] for n in g.closure([r]))
-            self._ratio[r] = [max(-(-1000 * g.pm[j + 1][k] // fsN(j + 1)) for j in J) for k in range(6)]
+            self._ratio[r] = [max(-(-1000 * g.pm[j + 1][k] // fsN(j + 1)) for j in J) for k in range(len(g.C))]
         return self._ratio[r]
 
     def weight(self, k, n):

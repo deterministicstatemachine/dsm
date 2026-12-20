@@ -16,6 +16,7 @@ The scripts run under `python3 -I`, so they load this module by its path.
 import resource
 import struct
 import subprocess
+import sys
 from pathlib import Path
 
 
@@ -169,8 +170,12 @@ def parse_wire(data: bytes) -> tuple:
 
 
 def limit(gigabytes: int, unlimited_stack: bool = False):
-    """A `preexec_fn`: the address space capped at `gigabytes`, the stack unlimited if asked."""
+    """A `preexec_fn`: the address space capped at `gigabytes`, the stack unlimited if asked. Neither on macOS, whose
+    kernel refuses both (`check-all.sh`'s `capped` skips the cap there too): the child runs under the limits it
+    inherits."""
     def apply():
+        if sys.platform == "darwin":
+            return
         cap = gigabytes << 30
         resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
         if unlimited_stack:

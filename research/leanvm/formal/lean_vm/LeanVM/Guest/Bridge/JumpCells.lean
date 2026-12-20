@@ -71,56 +71,63 @@ theorem arms_ofData {od : ℕ} {a : ℕ × ℕ}
     (od, a) ∈ armsOf p :=
   getF_trieOf h
 
-theorem siteAt_ofData {q : ℕ} {args rets : List V} {s : Site}
-    (h : (AlignCtx.ofData locs extra entry main p pows jt ents halt len).siteAt q args rets = some s) :
-    s ∈ p.sites ∧ s.q = q ∧ s.args = args.map (·.idx) ∧ s.rets = rets.map (·.idx) := by
-  unfold AlignCtx.siteAt at h
-  split at h
-  · rename_i s' hs'
-    have hm := getF_trieOf hs'
-    obtain ⟨s'', hs'', he⟩ := List.mem_map.mp hm
-    simp only [Prod.mk.injEq] at he
-    obtain ⟨hq, rfl⟩ := he
-    cases hb : (s''.args == args.map (·.idx) && s''.rets == rets.map (·.idx)) <;>
-      simp only [hb, Bool.cond_true, Bool.cond_false] at h
-    · cases h
-    cases h
-    simp only [Bool.and_eq_true, beq_iff_eq] at hb
-    exact ⟨hs'', hq, hb.1, hb.2⟩
-  · cases h
+theorem siteAt_ofData {q : ℕ} {f : String} {args rets : List V} {s : Site}
+    (h : (AlignCtx.ofData locs extra entry main p pows jt ents halt len).siteAt q f args rets = some s) :
+    s ∈ p.sites ∧ s.q = q ∧ s.args = args.map (·.idx) ∧ s.rets = rets.map (·.idx) ∧
+      (s.f.isEmpty || s.f == f) = true := by
+  obtain ⟨hs, ha, hr, hf⟩ := AlignCtx.siteAt_some_iff.mp h
+  obtain ⟨s'', hs'', he⟩ := List.mem_map.mp (getF_trieOf hs)
+  simp only [Prod.mk.injEq] at he
+  obtain ⟨hq, rfl⟩ := he
+  exact ⟨hs'', hq, ha, hr, hf⟩
 
 end Ctx
 
 /-! ## Sites, kids and instances -/
 
+/-- Two sites one key names have one argument and return list, and callees not told apart. -/
+theorem keys_overlap {s s' : Site} {f : String} {a r : List ℕ} (h : s.keys f a r = true)
+    (h' : s'.keys f a r = true) :
+    (s'.args == s.args && s'.rets == s.rets && (s'.f.isEmpty || s.f.isEmpty || s'.f == s.f)) = true := by
+  simp only [Site.keys, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at h h' ⊢
+  obtain ⟨⟨hf, ha⟩, hr⟩ := h
+  obtain ⟨⟨hf', ha'⟩, hr'⟩ := h'
+  refine ⟨⟨ha'.trans ha.symm, hr'.trans hr.symm⟩, ?_⟩
+  rcases hf' with hf' | hf'
+  · exact .inl (.inl hf')
+  rcases hf with hf | hf
+  · exact .inl (.inr hf)
+  · exact .inr (hf'.trans hf.symm)
+
 theorem sitesUniq_eq : ∀ {ss : List Site}, sitesUniq ss = true → ∀ {s s' : Site}, s ∈ ss → s' ∈ ss →
-    s.args = s'.args → s.rets = s'.rets → s = s'
-  | [], _, _, _, hs, _, _, _ => absurd hs List.not_mem_nil
-  | a :: ss, h, s, s', hs, hs', ha, hr => by
-    simp only [sitesUniq, Bool.and_eq_true, List.all_eq_true, Bool.not_eq_true', Bool.and_eq_false_iff,
-      beq_eq_false_iff_ne] at h
+    ∀ {f : String} {a r : List ℕ}, s.keys f a r = true → s'.keys f a r = true → s = s'
+  | [], _, _, _, hs, _, _, _, _, _, _ => absurd hs List.not_mem_nil
+  | a :: ss, h, s, s', hs, hs', _, _, _, hk, hk' => by
+    simp only [sitesUniq, Bool.and_eq_true, List.all_eq_true, Bool.not_eq_true'] at h
     obtain ⟨h1, h2⟩ := h
     rcases List.mem_cons.mp hs with e1 | m1 <;> rcases List.mem_cons.mp hs' with e2 | m2
     · rw [e1, e2]
     · subst e1
-      rcases h1 s' m2 with h | h
-      · exact absurd ha.symm h
-      · exact absurd hr.symm h
+      have h3 := h1 s' m2
+      rw [keys_overlap hk hk'] at h3
+      cases h3
     · subst e2
-      rcases h1 s m1 with h | h
-      · exact absurd ha h
-      · exact absurd hr h
-    · exact sitesUniq_eq h2 m1 m2 ha hr
+      have h3 := h1 s m1
+      rw [keys_overlap hk' hk] at h3
+      cases h3
+    · exact sitesUniq_eq h2 m1 m2 hk hk'
 
 theorem siteOf_eq {j : ℕ} {c : Call} {s : Site} (hu : sitesUniq (plumbOf j).sites = true) (hs : s ∈ (plumbOf j).sites)
-    (ha : s.args = c.args.map (·.idx)) (hr : s.rets = c.rets.map (·.idx)) : siteOf j c = some s := by
+    (ha : s.args = c.args.map (·.idx)) (hr : s.rets = c.rets.map (·.idx)) (hf : (s.f.isEmpty || s.f == c.f) = true) :
+    siteOf j c = some s := by
+  have hk : s.keys c.f (c.args.map (·.idx)) (c.rets.map (·.idx)) = true := by
+    rw [Site.keys, hf, ha, hr, beq_self_eq_true, beq_self_eq_true]
+    rfl
   unfold siteOf
-  obtain ⟨s', hs'⟩ : ∃ s', (plumbOf j).sites.find? (fun s ↦ s.args == c.args.map (·.idx) &&
-      s.rets == c.rets.map (·.idx)) = some s' :=
-    Option.isSome_iff_exists.mp (List.find?_isSome.mpr ⟨s, hs, by simp [ha, hr]⟩)
-  have hp := List.find?_some hs'
-  simp only [Bool.and_eq_true, beq_iff_eq] at hp
-  rw [hs', sitesUniq_eq hu (List.mem_of_find?_eq_some hs') hs (hp.1.trans ha.symm) (hp.2.trans hr.symm)]
+  obtain ⟨s', hs'⟩ : ∃ s', (plumbOf j).sites.find? (fun s ↦ s.keys c.f (c.args.map (·.idx))
+      (c.rets.map (·.idx))) = some s' :=
+    Option.isSome_iff_exists.mp (List.find?_isSome.mpr ⟨s, hs, hk⟩)
+  rw [hs', sitesUniq_eq hu (List.mem_of_find?_eq_some hs') hs (List.find?_some hs') hk]
 
 theorem kidsValid_get {P : Core.Program} {rv : Reader} {σ : Val} : ∀ {cs : List Memory.Call} {ks : List Tree} {i : ℕ}
     {c : Memory.Call}, Tree.KidsValid P rv σ cs ks → cs[i]? = some c → ∃ k, ks[i]? = some k ∧ k.name = c.f ∧

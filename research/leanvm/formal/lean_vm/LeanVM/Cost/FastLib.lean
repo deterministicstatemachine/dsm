@@ -36,6 +36,7 @@ instance : MachineEncoding ReplayFast := ⟨fun τ ↦ .constructor 0 [encodeVal
 cost_enc LeanVM.Protocol.Compile.Sponge
 cost_enc LeanVM.Protocol.Compile.VerifierProgramState
 cost_enc LeanVM.Protocol.Verifier.Placement
+cost_enc LeanVM.Protocol.Verifier.Piece
 cost_enc LeanVM.Protocol.Verifier.Form
 cost_enc LeanVM.Protocol.Verifier.BusBlock
 cost_enc LeanVM.Protocol.Verifier.Layout
@@ -113,13 +114,13 @@ theorem keccakOutputColumnsLit : keccakOutputColumns = (List.range 25).map (107 
 cost_rewrite keccakOutputColumnsLit
 
 open LeanVM.Protocol.Verifier in
-theorem columnKappasLit (logMemory logBytecode : ℕ) (tableLogHeights : List ℕ) :
-    columnKappas logMemory logBytecode tableLogHeights =
+theorem columnKappasLit (logMemory logBytecode : ℕ) (tableLogHeights : List ℕ) (blake3 : ℕ × ℕ) :
+    columnKappas logMemory logBytecode tableLogHeights blake3 =
       [logMemory, logMemory, logMemory, logBytecode,
-          tableLogHeights.getD opKeccak 0 + qkeccakSlotBits,
-          tableLogHeights.getD opBlake3 0 + qflockSlotBits] ++
-        [(13, 0), (13, 1), (7, 2), (14, 3), (14, 4), (92, 5), (58, 6)].flatMap fun p ↦
-          List.replicate p.1 (tableLogHeights.getD p.2 0) := rfl
+          tableLogHeights.getD opKeccak 0 + qkeccakSlotBits, blake3.1 + qflockSlotBits] ++
+        ([(13, 0), (13, 1), (7, 2), (14, 3), (14, 4), (92, 5), (58, 6)].flatMap fun p ↦
+          List.replicate p.1 (if p.2 = 6 then blake3.1 else tableLogHeights.getD p.2 0)) ++
+        [blake3.2 + qflockSlotBits] ++ List.replicate 58 blake3.2 := rfl
 
 cost_rewrite columnKappasLit
 

@@ -109,10 +109,29 @@ pub struct ColumnClaim {
 }
 
 impl ColumnClaim {
-    /// `None` for a column nothing commits, whose claim never reaches the stack.
+    /// `None` for a column nothing commits, whose claim never reaches the stack. The column's extension at the point
+    /// is the sum over its pieces of the piece's own extension, at the point's low coordinates, weighted by where
+    /// the piece starts ([`crate::layout::Piece::above`]): one claim on the stack, a term per piece.
     pub fn on_stack(&self, layout: &Layout) -> Option<StackClaim<'static>> {
-        let point = layout.placements[self.column]?.stack_point(&self.point, layout.stack_log);
-        Some((Box::new(move |x| eq_eval(&point, x)), self.value))
+        let pieces = &layout.pieces[self.column];
+        if pieces.is_empty() {
+            return None;
+        }
+        // The point spans the column: a piece's own coordinates, and one more for a column in two pieces. No claim is
+        // on q_flock itself, whose pieces start at an instance, not at a row ([`crate::layout::Piece`]).
+        assert_eq!(self.point.len(), pieces[0].placement.variables + pieces.len() - 1, "a claim's point spans its column");
+        assert_ne!(self.column, crate::layout::QFLOCK, "q_flock's claim is the ring-switched one");
+        let terms: Vec<(E, Vec<E>)> = pieces
+            .iter()
+            .map(|piece| {
+                let low = &self.point[..piece.placement.variables];
+                (piece.above(&self.point), piece.placement.stack_point(low, layout.stack_log))
+            })
+            .collect();
+        Some((
+            Box::new(move |x| E::sum(terms.iter().map(|(above, point)| *above * eq_eval(point, x)))),
+            self.value,
+        ))
     }
 }
 

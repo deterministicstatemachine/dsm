@@ -23,7 +23,7 @@ Here the same steps are plain state-passing functions in `Option`:
   sponge and the stream (`readPure_carry`, `readSizesPure_carry`).
 
 The lighter layout: the extractor reads of the layout only `logMemory`, `logBytecode`,
-`placements`, `stackLog` and `tableLogHeights`. `buildLayoutLite` computes only these (no bus
+`pieces`, `stackLog` and `tableLogHeights`. `buildLayoutLite` computes only these (no bus
 blocks, no forms, no bytecode copy), and is `buildLayout` followed by `layoutLite`
 (`buildLayoutLite_eq`); `afterRootLite` is `afterRoot` with its layout so cut
 (`afterRootLite_eq`).
@@ -304,13 +304,13 @@ theorem announced_of_afterRoot {bytecode : List K} {π : Proof} {layout : Layout
 structure LayoutLite where
   logMemory : ℕ
   logBytecode : ℕ
-  placements : List (Option Placement)
+  pieces : List (List Piece)
   stackLog : ℕ
   tableLogHeights : List ℕ
 
 /-- A layout's fields the extractor reads. -/
 @[expose] def layoutLite (layout : Layout) : LayoutLite :=
-  ⟨layout.logMemory, layout.logBytecode, layout.placements, layout.stackLog,
+  ⟨layout.logMemory, layout.logBytecode, layout.pieces, layout.stackLog,
     layout.tableLogHeights⟩
 
 /-- `buildLayout`, only the fields the extractor reads: no bus blocks, no copy of the bytecode. -/
@@ -325,7 +325,8 @@ structure LayoutLite where
       let logBytecode := logLength - busBits
       let tableLogHeights := List.zipWith (fun rows floor ↦ max (log2Ceil rows) floor) tableRows
         tableLogFloors
-      let placed := placementsOf (columnKappas logMemory logBytecode tableLogHeights)
+      let blake3 := blake3Pieces (tableRows.getD opBlake3 0) (tableLogHeights.getD opBlake3 0)
+      let placed := piecesOf (columnKappas logMemory logBytecode tableLogHeights blake3) blake3.1
       some ⟨logMemory, logBytecode, placed.1, placed.2, tableLogHeights⟩
     else none
 

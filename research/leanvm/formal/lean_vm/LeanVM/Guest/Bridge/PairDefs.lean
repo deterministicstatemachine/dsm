@@ -90,12 +90,20 @@ def hintOnlyOk (extra : List (ℕ × ℕ)) (n : ℕ) (v : V) : Bool :=
   | some c => Nat.ble 2 c && Nat.blt c n
   | none => false
 
-/-- A buffer from offset `0`, of length in `(0, 2^30)`, its pointer at its certificate cell or a
-hint-only one, allocated and written whole on the spine `sp`. -/
+/-- A static allocation atom of `p` whose size covers `[0, e)`. -/
+def allocFits (p : V) (e : ℕ) : Atom → Bool
+  | .hint (.alloc d sz) => d == p && Nat.ble e sz
+  | _ => false
+
+/-- A buffer of length in `(0, 2^30)`, its end below `2^30`, its pointer at its certificate cell or
+a hint-only one, allocated and written by a heap hint on the spine `sp`; from offset `0`, or from an
+offset with a static allocation of the pointer on the spine covering the write (`value_nibbles`
+writes `HeapBuf(64)` at `[0, 32)` and `[32, 64)`). -/
 def bufOk (extra : List (ℕ × ℕ)) (locs : List ℕ) (n : ℕ) (sp : List Atom) (b : V × ℕ × ℕ) : Bool :=
-  Nat.beq b.2.1 0 && Nat.blt 0 b.2.2 && Nat.blt b.2.2 (2 ^ 30) &&
+  Nat.blt 0 b.2.2 && Nat.blt (b.2.1 + b.2.2) (2 ^ 30) &&
     (cellOk extra locs n b.1 || (extra.lookup b.1.idx).isSome) &&
-    sp.any (fun a ↦ allocOf a == some b.1) && sp.any (fun a ↦ atomHeapDest? a == some b)
+    sp.any (fun a ↦ allocOf a == some b.1) && sp.any (fun a ↦ atomHeapDest? a == some b) &&
+    (Nat.beq b.2.1 0 || sp.any (allocFits b.1 (b.2.1 + b.2.2)))
 
 /-- **A computed hint atom's cells and buffer.** -/
 def pairAtomOk (extra : List (ℕ × ℕ)) (locs : List ℕ) (n : ℕ) (sp : List Atom) : Atom → Bool

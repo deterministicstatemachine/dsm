@@ -82,6 +82,7 @@ theorem atomsPops_eq_hintsOf (σ : Val) : ∀ ss : List Stmt,
   | .atom (.const ..) :: ss | .atom (.add ..) :: ss | .atom (.mul ..) :: ss | .atom (.copy ..) :: ss
   | .atom (.load ..) :: ss | .atom (.assertEq ..) :: ss | .atom (.assertNe ..) :: ss
   | .atom (.rangeCheck ..) :: ss | .atom (.assertInK ..) :: ss | .atom (.keccak ..) :: ss
+  | .atom (.blake3 ..) :: ss
   | .atom (.frameAddr ..) :: ss | .atom (.touch ..) :: ss
   | .ite .. :: ss | .match_ .. :: ss | .call .. :: ss | .callIf .. :: ss | .dispatch .. :: ss
   | .ret _ :: ss => by

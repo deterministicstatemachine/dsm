@@ -45,9 +45,11 @@ theorem padRate_eq (ws : List E) : padToRate ws = ws ++ List.replicate (zerosToW
 
 theorem length_words {bytecode : List K} {c : ChildClaims} (hc : ChildHasBytecodeShape bytecode c) :
     c.words.length = childWordCount (Nat.log2 bytecode.length) := by
-  obtain ⟨h1, h2⟩ := hc
+  obtain ⟨h1, h2, h3, h4, h5, h6⟩ := hc
   simp only [DeferredBytecodeClaim.HasBytecodeShape] at h2
-  simp [ChildClaims.words, DeferredBytecodeClaim.cells, childWordCount, h1, h2]
+  simp only [ChildClaims.words, DeferredBytecodeClaim.cells, FreshFlockClaim.cells,
+    DeferredMatrixClaim.cells, List.length_append, List.length_cons, List.length_nil,
+    childWordCount, freshFlockCellCount, matrixClaimCellCount, h1, h2, h3, h4, h5, h6]
   omega
 
 /-- A child of the bytecode's shapes has `childWordCount` words, then the padding. -/
@@ -61,29 +63,78 @@ theorem length_childCells {bytecode : List K} {c : ChildClaims} (hc : ChildHasBy
       childWordCount (Nat.log2 bytecode.length) + zerosToWholeRate (childWordCount (Nat.log2 bytecode.length)) := by
   rw [childCells_eq hc, List.length_append, length_words hc, List.length_replicate]
 
+theorem drop_append_add {l₁ l₂ : List E} {n : ℕ} (h : l₁.length = n) (k : ℕ) :
+    (l₁ ++ l₂).drop (n + k) = l₂.drop k := by
+  subst h
+  rw [List.drop_append]
+  simp
+
+theorem getD_append_add {l₁ l₂ : List E} {n : ℕ} (h : l₁.length = n) (k : ℕ) (d : E) :
+    (l₁ ++ l₂).getD (n + k) d = l₂.getD k d := by
+  subst h
+  simp [List.getD_eq_getElem?_getD, List.getElem?_append_right]
+
+theorem getD_append_len {l₁ l₂ : List E} {n : ℕ} (h : l₁.length = n) (d : E) :
+    (l₁ ++ l₂).getD n d = l₂.getD 0 d := by
+  simpa using getD_append_add h 0 d
+
+theorem take_self_of_length {l : List E} {n : ℕ} (h : l.length = n) : l.take n = l :=
+  List.take_of_length_le (le_of_eq h)
+
+/-- A child of the bytecode's shapes is read back off its words, whatever follows them. -/
+theorem parseChild_words_append {bytecode : List K} {c : ChildClaims}
+    (hc : ChildHasBytecodeShape bytecode c) (rest : List E) :
+    parseChild (Nat.log2 bytecode.length) (c.words ++ rest) = some c := by
+  obtain ⟨pi, ⟨bp, bv⟩, ⟨m, al, z, zchi, rs, sl⟩, ⟨bp', bv'⟩, ⟨mp, a, b⟩⟩ := c
+  obtain ⟨h1, h2, h3, h4, h5, h6⟩ := hc
+  simp only [DeferredBytecodeClaim.HasBytecodeShape] at h1 h2 h3 h4 h5 h6
+  generalize Nat.log2 bytecode.length = nB at *
+  have hw : ChildClaims.words ⟨pi, ⟨bp, bv⟩, ⟨m, al, z, zchi, rs, sl⟩, ⟨bp', bv'⟩, ⟨mp, a, b⟩⟩ ++
+      rest = [(digestHalves pi).1, (digestHalves pi).2] ++ (bp ++ ([bv] ++
+        (([m, al, z] ++ (zchi ++ (rs ++ sl))) ++ (bp' ++ ([bv'] ++ ((mp ++ [a, b]) ++ rest)))))) := by
+    simp [ChildClaims.words, DeferredBytecodeClaim.cells, FreshFlockClaim.cells,
+      DeferredMatrixClaim.cells]
+  have lF : ([m, al, z] ++ (zchi ++ (rs ++ sl))).length = freshFlockCellCount := by
+    simp only [List.length_append, List.length_cons, List.length_nil, h3, h4, h5,
+      freshFlockCellCount]
+    omega
+  have lM : (mp ++ [a, b]).length = matrixClaimCellCount := by
+    simp only [List.length_append, List.length_cons, List.length_nil, h6, matrixClaimCellCount]
+  have l2 : ([(digestHalves pi).1, (digestHalves pi).2] : List E).length = 2 := rfl
+  have l1 : ([bv] : List E).length = 1 := rfl
+  have l1' : ([bv'] : List E).length = 1 := rfl
+  have l3 : ([m, al, z] : List E).length = 3 := rfl
+  have g0 : ∀ (x y : E) (l : List E), ([x, y] ++ l).getD 0 0 = x := fun _ _ _ ↦ rfl
+  have g1 : ∀ (x y : E) (l : List E), ([x, y] ++ l).getD 1 0 = y := fun _ _ _ ↦ rfl
+  have g0' : ∀ (x : E) (l : List E), ([x] ++ l).getD 0 0 = x := fun _ _ ↦ rfl
+  have f0 : ∀ (x y w : E) (l : List E), (([x, y, w] ++ l).take freshFlockCellCount).getD 0 0 =
+      ([x, y, w] ++ l).getD 0 0 := fun x y w l ↦ by
+    simp [List.getD_eq_getElem?_getD, freshFlockCellCount]
+  have e0 : ∀ (x y w : E) (l : List E), ([x, y, w] ++ l).getD 0 0 = x := fun _ _ _ _ ↦ rfl
+  have e1 : ∀ (x y w : E) (l : List E), ([x, y, w] ++ l).getD 1 0 = y := fun _ _ _ _ ↦ rfl
+  have e2 : ∀ (x y w : E) (l : List E), ([x, y, w] ++ l).getD 2 0 = w := fun _ _ _ _ ↦ rfl
+  have m1 : ([a, b] : List E).getD 1 0 = b := rfl
+  have h6' : mp.length = blake3R1csLogSize + blake3R1csLogSize := by rw [h6, two_mul]
+  rw [hw]
+  simp only [parseChild, parseFreshFlock, parseMatrixClaim, List.drop_left' l2, g0, g1,
+    Prod.mk.eta, digestOfScalars_digestScalars, List.take_left' h1, getD_append_len h1, g0',
+    drop_append_add h1, List.drop_left' l1, List.take_left' lF, List.drop_left' lF,
+    List.take_left' h2, getD_append_len h2, drop_append_add h2, List.drop_left' l1',
+    List.take_left' lM, List.take_left' h6', getD_append_len h6', getD_append_add h6', m1,
+    e0, e1, e2, List.drop_left' l3, List.take_left' h3, List.drop_left' h3, List.take_left' h4,
+    two_mul, drop_append_add h3, List.drop_left' h4, take_self_of_length h5]
+  rfl
+
 /-- A child of the bytecode's shapes is read back off its words. -/
 theorem parseChild_words {bytecode : List K} {c : ChildClaims} (hc : ChildHasBytecodeShape bytecode c) :
     parseChild (Nat.log2 bytecode.length) c.words = some c := by
-  obtain ⟨pi, ⟨bp, bv⟩, ⟨bp', bv'⟩⟩ := c
-  obtain ⟨h1, h2⟩ := hc
-  simp only [DeferredBytecodeClaim.HasBytecodeShape] at h1 h2
-  generalize Nat.log2 bytecode.length = nB at *
-  subst h1
-  simp [parseChild, ChildClaims.words, DeferredBytecodeClaim.cells,
-    digestOfScalars_digestScalars, List.getD_eq_getElem?_getD, List.drop_append, h2, List.drop_eq_nil_of_le]
+  simpa using parseChild_words_append hc []
 
 /-- The padded words are read back off. -/
 theorem parseChild_childCells {bytecode : List K} {c : ChildClaims} (hc : ChildHasBytecodeShape bytecode c) :
     parseChild (Nat.log2 bytecode.length) (childCells c) = some c := by
-  rw [← parseChild_words hc, childCells_eq hc]
-  obtain ⟨pi, ⟨bp, bv⟩, ⟨bp', bv'⟩⟩ := c
-  obtain ⟨h1, h2⟩ := hc
-  simp only [DeferredBytecodeClaim.HasBytecodeShape] at h1 h2
-  generalize Nat.log2 bytecode.length = nB at *
-  subst h1
-  simp [parseChild, ChildClaims.words, DeferredBytecodeClaim.cells,
-    List.getD_eq_getElem?_getD, List.drop_append, h2,
-    List.drop_eq_nil_of_le]
+  rw [childCells_eq hc]
+  exact parseChild_words_append hc _
 
 theorem drop_childCells {bytecode : List K} {c : ChildClaims} (hc : ChildHasBytecodeShape bytecode c) :
     (childCells c).drop (childWordCount (Nat.log2 bytecode.length)) =
@@ -366,21 +417,31 @@ theorem runD_bind_of_runsTo {α β : Type} {p : VerifierProgram α} {f : α → 
   show runD (p.bind f) _ = _
   rw [runD_bind, hp]
 
+/-- Research build: the matrix batch's nonce is sent: its proof of work is of nonzero bits. -/
+theorem matrixGrindNonceCells_eq (h : BatchingHints) :
+    matrixGrindNonceCells h = [h.matrixGrindNonce] := by
+  simp only [matrixGrindNonceCells, show matrixLambdaGrindBits ≠ 0 by decide, ite_false]
+
 /-- **The program is the batching**: with Keccak-256 and Keccak-f[1600], from the batching's
-seed, on the stream of fewer than `M` children of the bytecode's shapes and rounds of its size,
-the program accepts exactly where `batch` defers a claim that holds of `bytecode`. -/
+seed, on the stream of fewer than `M` children of the bytecode's shapes and rounds of its size
+(research build: and the matrix batch's `2 · blake3R1csLogSize` rounds), the program accepts
+exactly where `batch` defers a claim whose bytecode part holds of `bytecode`. -/
 theorem runProof_batchAny {M : ℕ} (hM : M ≤ 2 ^ 64 - 1) {bytecode : List K}
     {cs : List ChildClaims} {h : BatchingHints} (hn : cs.length < M)
     (hs : ∀ c ∈ cs, ChildHasBytecodeShape bytecode c)
-    (hr : h.sumcheckMessages.length = Nat.log2 bytecode.length) :
+    (hr : h.sumcheckMessages.length = Nat.log2 bytecode.length)
+    (hrm : h.matrixMessages.length = 2 * blake3R1csLogSize) :
     Id.run (runProofWithHash keccak256 keccakF1600 (boundedBatchingProgram M bytecode) batchSeed
         ⟨batchingStream cs h, []⟩) = true ↔
-      ∃ d, batch cs h = some d ∧ d.HoldsWithShape bytecode := by
+      ∃ d, batch cs h = some d ∧ DeferredBytecodeClaim.HoldsWithShape bytecode d.toBytecodeClaim := by
   have hstream : batchingStream cs h = childCountCells cs.length ++ (cs.flatMap childCells ++
       (h.lambdaGrindNonce :: (h.sumcheckMessages.flatMap (fun g ↦ [g.1, g.2]) ++
-        [h.finalBytecodeValue]))) := by
-    simp only [batchingStream, cellsBeforeChallenge, lambdaGrindNonceCells_eq, sumcheckRoundCells_eq,
-      List.append_assoc, List.cons_append, List.nil_append]
+        (h.matrixGrindNonce :: (h.matrixMessages.flatMap (fun g ↦ [g.1, g.2]) ++
+          ([h.finalBytecodeValue] ++ ([h.finalMatrixValues.1] ++ ([h.finalMatrixValues.2] ++
+            ([] : List E))))))))) := by
+    simp only [batchingStream, cellsBeforeChallenge, lambdaGrindNonceCells_eq,
+      matrixGrindNonceCells_eq, sumcheckRoundCells_eq, List.append_assoc, List.cons_append,
+      List.nil_append, List.append_nil]
   show (match runD (boundedBatchingProgram M bytecode) ⟨⟨batchSeed, [], none⟩, batchingStream cs h, [], []⟩ with
       | some (true, s) => s.stream.isEmpty && s.openings.isEmpty
       | _ => false) = true ↔ _
@@ -395,10 +456,24 @@ theorem runProof_batchAny {M : ℕ} (hM : M ≤ 2 ^ 64 - 1) {bytecode : List K}
     rw [← List.nil_append (List.flatMap _ _ ++ _),
       runD_bind_of_runsTo (runsTo_sampleE _),
       runD_bind_of_runsTo (runsTo_roundsProg h.sumcheckMessages _ (sq_ground _) hr),
-      ← List.append_nil [h.finalBytecodeValue],
-      runD_bind_of_runsTo (runsTo_readE (rsRun_ground _ _ (sq_ground _)) _), runD_require_true]
+      runD_grind_bind (by decide) _ (rsRun_ground _ _ (sq_ground _))]
     simp only [lambdasB, claimB, spB, sqL]
-    split_ifs <;> simp_all
+    unfold matTail
+    by_cases hq : powOk matrixLambdaGrindBits (powStep keccakF1600 (rsRun h.sumcheckMessages
+      (batchedClaim cs (lambdaPowers (sq (powB cs h).2).1 cs.length)) (sq (powB cs h).2).2).2
+        h.matrixGrindNonce).1
+    · simp only [hq, ↓reduceIte]
+      rw [← List.nil_append (List.flatMap _ _ ++ _),
+        runD_bind_of_runsTo (runsTo_sampleE _),
+        runD_bind_of_runsTo (runsTo_roundsProg h.matrixMessages _ (sq_ground _) hrm),
+        runD_bind_of_runsTo (runsTo_readE (rsRun_ground _ _ (sq_ground _)) _),
+        runD_bind_of_runsTo (runsTo_readE ((obs_ground _ _).trans (rsRun_ground _ _ (sq_ground _))) _),
+        runD_bind_of_runsTo (runsTo_readE ((obs_ground _ _).trans ((obs_ground _ _).trans
+          (rsRun_ground _ _ (sq_ground _)))) _),
+        runD_require_true]
+      split_ifs <;> simp_all
+    · simp only [hq, Bool.false_eq_true, ↓reduceIte, reduceCtorEq, false_and, exists_false,
+        ite_self]
   · simp only [hp, Bool.false_eq_true, ↓reduceIte, reduceCtorEq, false_and, exists_false]
 
 end

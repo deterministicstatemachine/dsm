@@ -152,8 +152,8 @@ inductive LeanIsaInstruction
       (outCells : KeccakOutputCells)
   /-- One BLAKE3 compression (`Op::Blake3`, `crates/isa/src/lib.rs`): the thirteen cells
   `[o_m₀], …, [o_m₃]` (the message block), `[o_cv]`, `[g · o_cv]` (the chaining value), `[o_md]` (the
-  metadata), `[o_x]`, `[g · o_x]`, `[o_y]`, `[g · o_y]`, `[o_w]`, `[g · o_w]` (the three placed
-  inputs), read in that order, compress to the new chaining value, which the two cells `[o_out]`,
+  metadata), `[o_x]`, `[g · o_x]`, `[o_y]`, `[g · o_y]`, `[o_w]`, `[g · o_w]` (the three inputs
+  of the shifted read), read in that order, compress to the new chaining value, which the two cells `[o_out]`,
   `[g · o_out]` hold (`Blake3CellsRelation`). The operands are in bytecode order. -/
   | blake3 (om : Fin 4 → K) (ocv oout omd ox oy ow : K)
   deriving DecidableEq
@@ -266,12 +266,15 @@ def readFirstCells (read : K → Option E) (fp : K) (offset : Fin 13 → K) (cou
 
 One BLAKE3 compression, as the research build's `BLAKE3` instruction applies it (`Op::Blake3`,
 `crates/isa/src/lib.rs`; `compression` and `output`, `crates/lean_vm_core/src/blake3flock.rs`;
-`effective_message`, `reloc_source` and `blake2s_compress`, `crates/flock/src/hash.rs`). A cell
-holds four little-endian 32-bit words: limb `0`'s low and high halves, then limb `1`'s. The block
-compressed is the four message cells' sixteen words XOR three 32-byte inputs `X`, `Y`, `W` placed
-at the byte offsets a 25-byte prefix leaves: `X` at bytes `25..57`, the first `7` bytes of `Y` at
-`57..64`, the last `25` of `W` at `0..25`. The metadata cell holds the chunk counter in limb `0`,
-and the block length, then the flags, as limb `1`'s two 32-bit words. -/
+`compress`, `effective_message`, `shift_of`, `hashed_len` and `blake2s_compress`,
+`crates/flock/src/hash.rs`). A cell holds four little-endian 32-bit words: limb `0`'s low and high
+halves, then limb `1`'s. The metadata cell holds the chunk counter in limb `0`, and the
+block-length word, then the flags, as limb `1`'s two 32-bit words. The block compressed is the four
+message cells' sixteen words XOR `64` consecutive bytes of `S = W ‖ X ‖ Y` (three 32-byte inputs),
+from byte `s` of it, `s` in `0..16` (the shifted read). Bits `8..12` of the block-length word hold
+`s XOR 7` and are not part of the length hashed, so a length under `256` has `s = 7`, the placement
+a 25-byte prefix leaves: `X` at bytes `25..57`, the first `7` bytes of `Y` at `57..64`, the last
+`25` of `W` at `0..25`. -/
 
 namespace Blake3
 
@@ -332,21 +335,34 @@ def cellWords (v : E) : List UInt32 :=
   [(v.limb 0).lane.toUInt32, ((v.limb 0).lane >>> 32).toUInt32,
     (v.limb 1).lane.toUInt32, ((v.limb 1).lane >>> 32).toUInt32]
 
-/-- The byte of `X ‖ Y ‖ W` (`xyw`, 96 bytes) placed at block byte `p`: `W`'s byte `p + 7` below
-`25`, `X`'s byte `p − 25` below `57`, `Y`'s byte `p − 57` below `64` (`reloc_source`, by bytes:
-it maps block bit `8p + k` to source bit `8p' + k`). -/
-def placedByte (xyw : List UInt8) (p : ℕ) : UInt8 :=
-  if p < 25 then xyw.getD (64 + (p + 7)) 0
-  else if p < 57 then xyw.getD (p - 25) 0
-  else if p < 64 then xyw.getD (32 + (p - 57)) 0
-  else 0
+/-- `SHIFT_SEL_BITS` (`hash.rs`): the selector bits of the block-length word, its bits `8..12`. -/
+def shiftSelectorBits : ℕ := 4
 
-/-- The block a compression hashes: the message words XOR the placed `X`, `Y`, `W` bytes
-(`effective_message`). -/
-def effectiveMessage (m xyw : List UInt32) : Array UInt32 :=
+/-- `SHIFT_DEFAULT` (`hash.rs`): the shift a zero selector means. -/
+def shiftDefault : ℕ := 7
+
+/-- `shift_of(f0)` (`hash.rs`): the shift a block-length word selects, its bits `8..12` XOR
+`shiftDefault`. -/
+def shiftOf (blockLen : UInt32) : ℕ :=
+  ((blockLen.toNat >>> 8) % 2 ^ shiftSelectorBits) ^^^ shiftDefault
+
+/-- `hashed_len(f0)` (`hash.rs`): the block length a compression hashes, the word without its
+selector bits. -/
+def hashedLen (blockLen : UInt32) : UInt32 :=
+  blockLen &&& ~~~(((2 ^ shiftSelectorBits - 1 : ℕ).toUInt32) <<< 8)
+
+/-- `shift_bytes(xyw)` (`hash.rs`): the 96 bytes of `S = W ‖ X ‖ Y`, from the bytes of
+`X ‖ Y ‖ W` (`xyw`, 96 bytes). -/
+def shiftBytes (xyw : List UInt8) : List UInt8 :=
+  (xyw.drop 64).take 32 ++ xyw.take 32 ++ (xyw.drop 32).take 32
+
+/-- The block a compression hashes: the message words XOR the `64` bytes of `S = W ‖ X ‖ Y` from
+byte `shiftOf blockLen` on (`effective_message`). -/
+def effectiveMessage (m : List UInt32) (blockLen : UInt32) (xyw : List UInt32) : Array UInt32 :=
   let mb := wordBytes m
-  let xb := wordBytes xyw
-  blockWords ((List.range 64).map fun p ↦ mb.getD p 0 ^^^ placedByte xb p)
+  let s := shiftBytes (wordBytes xyw)
+  let shift := shiftOf blockLen
+  blockWords ((List.range 64).map fun p ↦ mb.getD p 0 ^^^ s.getD (p + shift) 0)
 
 /-- The words of the cells `lo ≤ c < hi` of thirteen, in order. -/
 def cellRangeWords (cells : Fin 13 → E) (lo hi : ℕ) : List UInt32 :=
@@ -354,12 +370,15 @@ def cellRangeWords (cells : Fin 13 → E) (lo hi : ℕ) : List UInt32 :=
 
 /-- The new chaining value of the compression the thirteen input cells describe, in the order
 `Blake3InputCellOffset` reads them: message cells `0..4`, chaining value `4..6`, metadata `6`, `X`
-`7..9`, `Y` `9..11`, `W` `11..13` (`compression`, then `output`, `blake3flock.rs`). -/
+`7..9`, `Y` `9..11`, `W` `11..13` (`compression`, then `output`, `blake3flock.rs`; `compress`,
+`hash.rs`): the block is shifted as the block-length word selects (`effectiveMessage`), and the
+length hashed is that word without its selector bits (`hashedLen`). -/
 def compressCells (input : Fin 13 → E) : Array UInt32 :=
   let md := input 6
+  let blockLen := (md.limb 1).lane.toUInt32
   compress (cellRangeWords input 4 6).toArray
-    (effectiveMessage (cellRangeWords input 0 4) (cellRangeWords input 7 13))
-    (md.limb 0).lane ((md.limb 1).lane.toUInt32) (((md.limb 1).lane >>> 32).toUInt32)
+    (effectiveMessage (cellRangeWords input 0 4) blockLen (cellRangeWords input 7 13))
+    (md.limb 0).lane (hashedLen blockLen) (((md.limb 1).lane >>> 32).toUInt32)
 
 /-- Cell `k < 2` of a chaining value of eight words: words `4k..4k+4`, limb `0` the first two
 (`output`, `blake3flock.rs`). -/

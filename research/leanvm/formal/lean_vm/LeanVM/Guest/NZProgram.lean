@@ -210,9 +210,13 @@ def verifyExecutionNZ (bytecodeValue : List K → List E → E → VerifierProgr
   let claims := claims ++ publicClaims
   let (outputs, keccakPoint, keccakSlices) ← keccakPhase layout evaluations
   let claims := claims ++ outputs
-  let (ringTarget, ringWeight) ← ringSwitch keccakPoint keccakSlices
+  let (flockPoint, flockSlices) ← flockPhase layout
+  let rings ← ringSwitch [(keccakPoint, keccakSlices), (flockPoint, flockSlices)]
   verifyStackedOpeningNZ layout.stackLog logInverseRate
-    (ringSwitchClaim layout ringTarget ringWeight :: claims.filterMap (·.onStack layout) ++ [ood])
+    (List.zipWith (fun (region, slotBits) (target, weight) ↦
+          ringSwitchClaim layout region slotBits target weight)
+        [(qkeccak, qkeccakSlotBits), (qflock, qflockSlotBits)] rings ++
+      claims.filterMap (·.onStack layout) ++ [ood])
 
 /-- `deferringVerifierProgram` whose stacked opening refuses a zero fold, tail or level batching
 challenge. -/

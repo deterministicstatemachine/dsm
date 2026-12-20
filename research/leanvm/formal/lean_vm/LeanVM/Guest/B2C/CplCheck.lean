@@ -87,6 +87,8 @@ structure Cnt where
   j : ℕ
   /-- `KECCAK`s. -/
   kc : ℕ
+  /-- `BLAKE3`s. -/
+  bl : ℕ
 
 /-- The count of an opcode. -/
 def Cnt.get (c : Cnt) : Opcode → ℕ
@@ -96,12 +98,13 @@ def Cnt.get (c : Cnt) : Opcode → ℕ
   | .deref => c.d
   | .jump => c.j
   | .keccak => c.kc
+  | .blake3 => c.bl
 
 /-- `k c`, its counts evaluated first. -/
 def Cnt.seq {β : Type} (c : Cnt) (k : Cnt → β) : β :=
   match c with
-  | ⟨x, m, s, d, j, kc⟩ => natSeq x fun x ↦ natSeq m fun m ↦ natSeq s fun s ↦ natSeq d fun d ↦
-      natSeq j fun j ↦ natSeq kc fun kc ↦ k ⟨x, m, s, d, j, kc⟩
+  | ⟨x, m, s, d, j, kc, bl⟩ => natSeq x fun x ↦ natSeq m fun m ↦ natSeq s fun s ↦ natSeq d fun d ↦
+      natSeq j fun j ↦ natSeq kc fun kc ↦ natSeq bl fun bl ↦ k ⟨x, m, s, d, j, kc, bl⟩
 
 theorem Cnt.seq_eq {β : Type} (c : Cnt) (k : Cnt → β) : c.seq k = k c := by
   cases c
@@ -115,6 +118,7 @@ def Cnt.bump (c : Cnt) : OffsetInstruction → Cnt
   | .deref .. => { c with d := c.d + 1 }
   | .jump .. => { c with j := c.j + 1 }
   | .keccak .. => { c with kc := c.kc + 1 }
+  | .blake3 .. => { c with bl := c.bl + 1 }
 
 /-- One more `JUMP`. -/
 def Cnt.bumpJ (c : Cnt) : Cnt := { c with j := c.j + 1 }
@@ -122,18 +126,19 @@ def Cnt.bumpJ (c : Cnt) : Cnt := { c with j := c.j + 1 }
 /-- The larger counts. -/
 def Cnt.max (c c' : Cnt) : Cnt :=
   ⟨Nat.max c.x c'.x, Nat.max c.m c'.m, Nat.max c.s c'.s, Nat.max c.d c'.d, Nat.max c.j c'.j,
-    Nat.max c.kc c'.kc⟩
+    Nat.max c.kc c'.kc, Nat.max c.bl c'.bl⟩
 
 /-- Every count at most the other's. -/
 def Cnt.le (c c' : Cnt) : Bool :=
   Nat.ble c.x c'.x && Nat.ble c.m c'.m && Nat.ble c.s c'.s && Nat.ble c.d c'.d && Nat.ble c.j c'.j &&
-    Nat.ble c.kc c'.kc
+    Nat.ble c.kc c'.kc && Nat.ble c.bl c'.bl
 
 /-- Counts from a list in `Opcode`'s order. -/
-def Cnt.ofList (l : List ℕ) : Cnt := ⟨listElementOrDefault l 0 0, listElementOrDefault l 1 0, listElementOrDefault l 2 0, listElementOrDefault l 3 0, listElementOrDefault l 4 0, listElementOrDefault l 5 0⟩
+def Cnt.ofList (l : List ℕ) : Cnt := ⟨listElementOrDefault l 0 0, listElementOrDefault l 1 0, listElementOrDefault l 2 0, listElementOrDefault l 3 0, listElementOrDefault l 4 0, listElementOrDefault l 5 0,
+  listElementOrDefault l 6 0⟩
 
 /-- No instructions. -/
-def Cnt.zero : Cnt := ⟨0, 0, 0, 0, 0, 0⟩
+def Cnt.zero : Cnt := ⟨0, 0, 0, 0, 0, 0, 0⟩
 
 /-! ## Facts on the frame
 
@@ -151,6 +156,7 @@ def keysC : LAtom → List ℕ
   | .range x y _ _ _ => [x, y]
   | .inK a b => [a, b]
   | .keccak _ outs _ _ => outs.take 1
+  | .blake3 _ outs => outs.take 1
   | .addr p _ => [p]
   | .none => []
 
@@ -165,6 +171,7 @@ def cellsC : LAtom → List ℕ
   | .range x y t1 t2 k => [x, y, t1, t2, k]
   | .inK a b => [a, b]
   | .keccak ins outs _ _ => ins ++ outs
+  | .blake3 ins outs => ins ++ outs
   | .addr p run => p :: run.take 1
   | .none => []
 
@@ -185,6 +192,7 @@ def locC (L : CLoc) : Core.Atom → LAtom
   | .rangeCheck x y t1 t2 k => .range (L.cell x) (L.cell y) (L.cell t1) (L.cell t2) (L.cell k)
   | .assertInK a b => .inK (L.cell a) (L.cell b)
   | .keccak ins outs inOdd outOdd => .keccak (ins.map L.cell) (outs.map L.cell) inOdd outOdd
+  | .blake3 ins outs => .blake3 (ins.map L.cell) (outs.map L.cell)
   | .frameAddr p (r :: rs) => .addr (L.cell p) ((r :: rs).map L.cell)
   | .frameAddr _ [] => .none
   | .hint _ => .none
@@ -447,6 +455,10 @@ noncomputable def justI (pc : ℕ) : OffsetInstruction → Bool
       | .keccak ins outs iO oO => ins == keccakIns m0 m1 m2 m3 tail b8 cap &&
           outs == keccakOuts out oC.cellCount && iO == inOdd && oO == outOdd
       | _ => false
+  | .blake3 m0 m1 m2 m3 cv out md ox oy ow =>
+    (lookC st.book out).any fun a ↦ match a with
+      | .blake3 ins outs => ins == blake3Ins m0 m1 m2 m3 cv md ox oy ow && outs == keccakOuts out 2
+      | _ => false
   | .jump .. => false
 
 /-- Pass items, each justified and counted, up to the next branch or the end. -/
@@ -573,14 +585,14 @@ def armCnt (key : Option (List Cnt)) (se : CW) (c : Cnt) : Cnt :=
 atoms walked, or calls returned from, in the enclosing blocks. -/
 def selOk (st : CW) (v : V) : Bool := Nat.blt v.idx X.nargs || bitK X.nv v.idx || bitK st.nm v.idx
 
-/-- The call site of a call with these argument and return values (`siteOf`). -/
-def siteC (args rets : List V) : Option Site :=
-  X.sites.find? fun s ↦ s.args == args.map (·.idx) && s.rets == rets.map (·.idx)
+/-- The call site of a call of `f` with these argument and return values (`siteOf`). -/
+def siteC (f : String) (args rets : List V) : Option Site :=
+  X.sites.find? fun s ↦ s.keys f (args.map (·.idx)) (rets.map (·.idx))
 
 /-- The call site is the code's: its callee frame pointer cell, return pc and dispatch target
 cell. -/
-def siteOk (args rets : List V) (q r t : ℕ) : Bool :=
-  match siteC X args rets with
+def siteOk (f : String) (args rets : List V) (q r t : ℕ) : Bool :=
+  match siteC X f args rets with
   | some s => Nat.beq s.q q && Nat.beq s.r r && Nat.beq s.tgt t
   | none => false
 
@@ -752,7 +764,7 @@ noncomputable def cw : List Core.Stmt → CW → RC
       | some (_, sg) =>
         bif f == sg.name && Nat.beq args.length sg.nargs &&
             Nat.beq rets.length sg.nret && Nat.ble X.entry r &&
-            st.seg.exit.succ == [r - X.entry] && siteOk X args rets q r 0 && !bitK st.uq q &&
+            st.seg.exit.succ == [r - X.entry] && siteOk X f args rets q r 0 && !bitK st.uq q &&
             inFrame X.fs (q :: (args ++ rets).map X.loc.cell) && !(f == X.name) then
           match afterC X st q r (setK st.uq q) (callFC X args (sg.env.map (·.1)) r) args
               rets with
@@ -768,7 +780,8 @@ noncomputable def cw : List Core.Stmt → CW → RC
       | some (o1, base) =>
         bif Nat.beq o1 (X.loc.cell v) && v.path.isEmpty && Nat.beq v.tag 0 && selOk X st v &&
             tcOk X base args.length rets.length 0 fs &&
-            Nat.ble X.entry r && st.seg.exit.succ == [r - X.entry] && siteOk X args rets q r t &&
+            Nat.ble X.entry r && st.seg.exit.succ == [r - X.entry] &&
+            fs.all (fun g ↦ siteOk X g args rets q r t) &&
             !bitK st.uq q && !bitK st.uq t && !Nat.beq q t &&
             inFrame X.fs (t :: q :: o1 :: (args ++ rets).map X.loc.cell) &&
             fs.all (fun g ↦ !(g == X.name)) then
@@ -789,7 +802,7 @@ noncomputable def cw : List Core.Stmt → CW → RC
           | some (_, sg) =>
             bif f == sg.name && Nat.beq args.length sg.nargs &&
                 Nat.beq sg.nret 0 && Nat.ble X.entry r && x.succ == [r - X.entry] &&
-                siteOk X args [] q r 0 && !bitK st.uq q && inFrame X.fs [q] && !(f == X.name) then
+                siteOk X f args [] q r 0 && !bitK st.uq q && inFrame X.fs [q] && !(f == X.name) then
               match brAtC X { st with fr := (q, callFC X args (sg.env.map (·.1)) r) :: st.fr } with
               | .ok (st', _, od, of, _) =>
                 bif cellK X st' od && cellK X st' of then
@@ -812,7 +825,7 @@ noncomputable def cw : List Core.Stmt → CW → RC
           match ss with
           | [.ret []] =>
             bif Nat.beq e X.entry && f == X.name && Nat.beq S X.fs && Nat.beq args.length X.nargs &&
-                Nat.beq X.nret 0 && !X.main && (siteC X args []).isNone then
+                Nat.beq X.nret 0 && !X.main && (siteC X f args []).isNone then
               match brAtC X { st with nx := (argFC X.loc 2 args ++ [(0, .hdr 0), (1, .hdr 1)] ++
                   X.self.map (fun o ↦ (o, FC.self))) } with
               | .ok (st', _, od, of, _) =>

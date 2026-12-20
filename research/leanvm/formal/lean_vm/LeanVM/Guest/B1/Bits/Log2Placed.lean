@@ -21,7 +21,7 @@ import LeanVM.Guest.Data.ValNames.«log2_ceil_in_the_exponent__L»
 # `assert_small_g_power` and `log2_ceil_in_the_exponent`, placed
 
 * `asg_completeAtB`: `assert_small_g_power` is a leaf: on `g^e`, `e < 2^36`, and the exponent
-  table (`log2Lin sqE`, the `236` words of `exponent_tables`) it returns, within its frame. Its
+  table (`log2Lin sqE`, the `239` words of `exponent_tables`) it returns, within its frame. Its
   range checks read the memory below `2^4` (`asg_rc_low`), its shares the table (`asg_shares`).
 * `lce_completeAtB`: `log2_ceil_in_the_exponent` at the floor `fl` hints the `34` bits of `N` into
   a run of its frame (read by no instruction), range checks `L` and `L - fl` below `34` (the memory
@@ -83,7 +83,7 @@ variable {fs : String → ℕ} {cert : String → V → ℕ}
 /-- The exponent table at `sqE` (`ExpTables`, as words). -/
 def log2Lin (sqE : ℕ) : Main.Layout := [(sqE, expTableWords)]
 
-theorem length_expTableWords : expTableWords.length = 236 := by
+theorem length_expTableWords : expTableWords.length = 239 := by
   simp [expTableWords, length_etWordsN]
 
 theorem memL_single {rd : Reader} {b : ℕ} {w : List E} (h : MemL rd [(b, w)]) :
@@ -102,7 +102,7 @@ theorem limb_ofK_gpow_gen_off (b n off : ℕ) :
   simp only [Fin.isValue, Fin.val_zero, ↓reduceIte]
   rw [gpow_add', gpow_add']
 
-theorem regionL_log2Lin {sqE i : ℕ} (h1 : sqE ≤ i) (h2 : i < sqE + 236) :
+theorem regionL_log2Lin {sqE i : ℕ} (h1 : sqE ≤ i) (h2 : i < sqE + 239) :
     RegionL (log2Lin sqE) i :=
   ⟨_, List.mem_singleton_self _, h1, by rw [length_expTableWords]; exact h2⟩
 

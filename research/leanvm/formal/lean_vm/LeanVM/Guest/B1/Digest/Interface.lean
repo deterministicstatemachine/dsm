@@ -72,21 +72,27 @@ abbrev ginvW : E := word 9223372036854775821 0
 
 /-! ## `statement_digest` (TRIAGE #86) -/
 
-/-- `DEFER_STMT_CELLS`: the cells of a statement's deferred claim, `BYTECODE_VARS = 23`
-coordinates and the value. -/
-abbrev deferStmtCells : ℕ := 24
+/-- `DEFER_STMT_CELLS`: the cells of a statement's deferred claims, the bytecode's
+(`BYTECODE_VARS = 23` coordinates and the value) and, research build, the matrices'
+(`MATRIX_VARS = 28` coordinates, `A0`'s and `B0`'s values). -/
+abbrev deferStmtCells : ℕ := guest_const% DEFER_STMT_CELLS
+
+/-- `VS_ALL`: the vault cells of a statement (research build). -/
+abbrev vaultStmtCells : ℕ := guest_const% VS_ALL
 
 /-- The bytes `statement_digest` hashes: the header cells (the seed, the two claim lists' digests,
-the DA digest), then the deferred cells, two limbs each. -/
+the DA digest), then the vault and deferred cells, two limbs each. -/
 def stmtBytes (hdr defer : List E) : List UInt8 := cellsBytes hdr ++ defer.flatMap E.toBytes
 
-/-- **`statement_digest(seed_0, seed_1, xd_0, xd_1, sd_0, sd_1, da_0, da_1, defer)`**: the 24
-deferred cells at `defer`; the function returns the two cells of the Keccak-256 digest of the
-header cells and the deferred cells. -/
+/-- **`statement_digest(seed_0, seed_1, xd_0, xd_1, sd_0, sd_1, da_0, da_1, defer, vault)`**: the
+`VS_ALL` vault cells at `vault` and the `DEFER_STMT_CELLS` deferred cells at `defer`; the function
+returns the two cells of the Keccak-256 digest of the header cells, the vault cells and the
+deferred cells. -/
 def MeaningStatementDigest (rd : Reader) : List E → List E → Prop
-  | [s0, s1, x0, x1, y0, y1, a0, a1, dp], rets => ∃ cells : List E,
+  | [s0, s1, x0, x1, y0, y1, a0, a1, dp, vp], rets => ∃ vault cells : List E,
+      vault.length = vaultStmtCells ∧ ReadsAt rd vp vault ∧
       cells.length = deferStmtCells ∧ ReadsAt rd dp cells ∧
-      rets = digestCells (keccak256 (stmtBytes [s0, s1, x0, x1, y0, y1, a0, a1] cells))
+      rets = digestCells (keccak256 (stmtBytes [s0, s1, x0, x1, y0, y1, a0, a1] (vault ++ cells)))
   | _, _ => False
 
 /-- `statement_digest`'s core IR gives its meaning. -/

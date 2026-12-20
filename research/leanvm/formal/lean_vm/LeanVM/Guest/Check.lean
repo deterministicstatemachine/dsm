@@ -155,6 +155,7 @@ def keys : Exec.Atom → List ℕ
   | .instr _ (.deref _ _ o3 .cell) => [o3]
   | .instr _ (.deref o1 _ _ .fp) => [o1]
   | .instr _ (.keccak _ _ _ _ _ _ _ out _ _ _) => [out]
+  | .instr _ (.blake3 _ _ _ _ _ out _ _ _ _) => [out]
   | .jump _ od _ => [od]
   | .copy d s => [d, s]
   | .eq a b => [a, b]
@@ -291,6 +292,17 @@ noncomputable def keccakOk (ins outs : List ℕ) (inOdd outOdd : Bool) : Bool :=
           outs == keccakOuts out oC.cellCount
     | _ => false
 
+/-- A `BLAKE3` reading the cells `ins` and writing the cells `outs` (research build): found under
+its first written cell, its read cells `blake3Ins` of its offsets and its two written cells
+`keccakOuts out 2`. -/
+noncomputable def blake3Ok (ins outs : List ℕ) : Bool :=
+  match outs with
+  | [] => false
+  | o :: _ => (look B o).any fun x ↦ match x with
+    | .instr _ (.blake3 m0 m1 m2 m3 cv out md x y w) =>
+        out == o && ins == blake3Ins m0 m1 m2 m3 cv md x y w && outs == keccakOuts out 2
+    | _ => false
+
 /-- `fp[x]` holds the frame pointer through a hinted cell: `DEREF *(fp[h]) = fp` and
 `DEREF *(fp[h]) = fp[x]`. -/
 noncomputable def bounceOk (x : ℕ) : Bool :=
@@ -356,6 +368,7 @@ noncomputable def atomOk (loc : Trie ℕ) : Core.Atom → Bool
       rangeOk B (cellOf loc x) (cellOf loc y) (cellOf loc t1) (cellOf loc t2) (cellOf loc k)
   | .assertInK a b => inKOk B (cellOf loc a) (cellOf loc b)
   | .keccak ins outs inOdd outOdd => keccakOk B (cellsOf loc ins) (cellsOf loc outs) inOdd outOdd
+  | .blake3 ins outs => blake3Ok B (cellsOf loc ins) (cellsOf loc outs)
   | .frameAddr p run => addrOk F B ψ loc (cellOf loc p) run
   | .hint _ => true
   | .touch t p => loadOk B (cellOf loc t) (cellOf loc p) 0
@@ -379,6 +392,7 @@ inductive LAtom where
   | range (x y t1 t2 k : ℕ)
   | inK (a b : ℕ)
   | keccak (ins outs : List ℕ) (inOdd outOdd : Bool)
+  | blake3 (ins outs : List ℕ)
   | addr (p : ℕ) (run : List ℕ)
   | none
 
@@ -395,6 +409,7 @@ noncomputable def locate (loc : Trie ℕ) : Core.Atom → LAtom
       .range (cellOf loc x) (cellOf loc y) (cellOf loc t1) (cellOf loc t2) (cellOf loc k)
   | .assertInK a b => .inK (cellOf loc a) (cellOf loc b)
   | .keccak ins outs inOdd outOdd => .keccak (cellsOf loc ins) (cellsOf loc outs) inOdd outOdd
+  | .blake3 ins outs => .blake3 (cellsOf loc ins) (cellsOf loc outs)
   | .frameAddr p run => .addr (cellOf loc p) (cellsOf loc run)
   | .hint _ => .none
   | .touch t p => .load (cellOf loc t) (cellOf loc p) 0
@@ -424,6 +439,7 @@ def LAtom.seq {β : Type} (a : LAtom) (k : LAtom → β) : β :=
   | .inK a b => natSeq a fun a ↦ natSeq b fun b ↦ k (.inK a b)
   | .keccak ins outs inOdd outOdd =>
       natsSeq ins fun ins ↦ natsSeq outs fun outs ↦ k (.keccak ins outs inOdd outOdd)
+  | .blake3 ins outs => natsSeq ins fun ins ↦ natsSeq outs fun outs ↦ k (.blake3 ins outs)
   | .addr p run => natSeq p fun p ↦ natsSeq run fun run ↦ k (.addr p run)
   | .none => k .none
 
@@ -458,6 +474,7 @@ noncomputable def atomOkL : LAtom → Bool
   | .range x y t1 t2 k => rangeOk B x y t1 t2 k
   | .inK a b => inKOk B a b
   | .keccak ins outs inOdd outOdd => keccakOk B ins outs inOdd outOdd
+  | .blake3 ins outs => blake3Ok B ins outs
   | .addr p run => addrOkC F B ψ p run
   | .none => true
 
@@ -1362,6 +1379,7 @@ def atomVals : Core.Atom → List Core.V
   | .assertNe x i q => [x, i, q]
   | .rangeCheck x y t1 t2 k => [x, y, t1, t2, k]
   | .keccak ins outs _ _ => ins ++ outs
+  | .blake3 ins outs => ins ++ outs
   | .frameAddr q run => q :: run
   | .hint _ => []
   | .touch t q => [t, q]

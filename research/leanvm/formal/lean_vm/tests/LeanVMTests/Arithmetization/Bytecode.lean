@@ -50,14 +50,16 @@ def keccakI : LeanIsaInstruction := .keccak ![addressOfIndex 6, addressOfIndex 7
 #guard derefMode? 0 1 = some .fp
 #guard derefMode? 1 1 = none
 
--- The six codes are the words `1, 2, 4, 8, 16, 32`; `0x40` and `0` are no opcode.
+-- The seven codes are the words `1, 2, 4, 8, 16, 32, 64` (`BLAKE3` is `0x40`, research build);
+-- `0x80` and `0` are no opcode.
 #guard opcode? 0x01 = some .xor
 #guard opcode? (K.ofBits 0x02) = some .mulNative
 #guard opcode? (K.ofBits 0x04) = some .setConstant
 #guard opcode? (K.ofBits 0x08) = some .deref
 #guard opcode? (K.ofBits 0x10) = some .jump
 #guard opcode? (K.ofBits 0x20) = some .keccak
-#guard opcode? (K.ofBits 0x40) = none
+#guard opcode? (K.ofBits 0x40) = some .blake3
+#guard opcode? (K.ofBits 0x80) = none
 #guard opcode? 0 = none
 
 /-! ## Slots 3 to 15 (specification §8.1) -/
@@ -128,7 +130,7 @@ example : derefPcI ≠ derefFpI := fun h ↦ by cases h
 #guard decode #v[Opcode.deref.busCode, addressOfIndex 4, 1, addressOfIndex 5, g, 0, 0, 0, 0, 0,
     0, 0, 0] = none
 -- An unknown opcode is not an instruction.
-#guard decode #v[addressOfIndex 6, addressOfIndex 2, addressOfIndex 3, addressOfIndex 4, 0, 0, 0, 0,
+#guard decode #v[addressOfIndex 7, addressOfIndex 2, addressOfIndex 3, addressOfIndex 4, 0, 0, 0, 0,
     0, 0, 0, 0, 0] = none
 #guard decode #v[0, addressOfIndex 2, addressOfIndex 3, addressOfIndex 4, 0, 0, 0, 0, 0, 0,
     0, 0, 0] = none

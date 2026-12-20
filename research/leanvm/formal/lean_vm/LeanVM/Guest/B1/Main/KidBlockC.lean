@@ -23,7 +23,9 @@ import LeanVM.Guest.Data.ValNames.«main_loop4»
 # A child's block, completely
 
 `l5W`: the oracle of the block's hints and calls' returns (the counts `g^ex`, `g^es`, the two
-claim lists' digests, the statement's digest). `l5_core`: on a memory defined below `2^κ`
+claim lists' digests, the statement's digest); research build: the child's 54 deferred cells at
+`child_carried · x^54`, its 32 vault cells at `child_vaults · x^32`, its fresh claims at
+`child_fresh · x^107`. `l5_core`: on a memory defined below `2^κ`
 holding `written[x]`, the child's DA digest's two cells at `da_digests·x²`, the statement's
 digest at `child_pi_table·x²` and `written[x·g]`, the counts below its size (`assert_gpow`), every
 atom of the block holds on `l5σ`, with
@@ -43,9 +45,9 @@ open LeanVM.Guest.B1 (LowDef)
 
 /-- The oracle of `main_loop4`'s block. -/
 def l5W (ex es : ℕ) (cx0 cx1 cs0 cs1 p0 p1 : E) (j : ℕ) : E :=
-  if j = 18 then gen ^ ex else if j = 19 then gen ^ es else if j = 23 then cx0
-  else if j = 24 then cx1 else if j = 26 then cs0 else if j = 27 then cs1
-  else if j = 38 then p0 else if j = 39 then p1
+  if j = 19 then gen ^ ex else if j = 20 then gen ^ es else if j = 24 then cx0
+  else if j = 25 then cx1 else if j = 27 then cs0 else if j = 28 then cs1
+  else if j = 48 then p0 else if j = 49 then p1
   else 0
 
 /-- `main_loop4`'s body. -/
@@ -70,18 +72,19 @@ structure L5Vals (rd : Reader) (σ : Val) (args : List E) (c ex es : ℕ)
   v31 : σ (.n (val% «main_loop4» "cs_0~2")) = base * gen ^ ex
   v32 : σ (.n (val% «main_loop4» "cs_0")) = cs0
   v33 : σ (.n (val% «main_loop4» "cs_1")) = cs1
-  v39 : σ (.n (val% «main_loop4» "carried")) = args.getD 9 0 * gen ^ (24 * c)
+  v39 : σ (.n (val% «main_loop4» "carried")) = args.getD 9 0 * gen ^ (54 * c)
   v41 : σ (.n (val% «main_loop4» "child_da")) = args.getD 10 0 * (gen ^ c * gen ^ c)
+  vv : σ (.n (val% «main_loop4» "child_vault")) = args.getD 11 0 * gen ^ (32 * c)
   v42 : σ (.n (val% «main_loop4» "pi_0~2")) = d0
   v43 : σ (.n (val% «main_loop4» "pi_0~3")) = d1
   v44 : σ (.n (val% «main_loop4» "pi_0")) = p0
   v45 : σ (.n (val% «main_loop4» "pi_1")) = p1
-  v47 : σ (.n (val% «main_loop4» "s16#0")) = args.getD 13 0 * (gen ^ c * gen ^ c)
-  v48 : σ (.n (val% «main_loop4» "s17#0")) = args.getD 13 0 * (gen ^ c * gen ^ c)
-  v54 : σ (.n (val% «main_loop4» "s18#5")) = args.getD 15 0 * gen ^ (24 * c)
-  v56 : σ (.n (val% «main_loop4» "s19#1")) = args.getD 2 0 * gen ^ c
-  v59 : σ (.n (val% «main_loop4» "s21#2")) = gen ^ (c + 1) + args.getD 1 0
-  v61 : σ (.n (val% «main_loop4» "s21#4")) = gen ^ (c + 1)
+  v47 : σ (.n (val% «main_loop4» "s18#0")) = args.getD 14 0 * (gen ^ c * gen ^ c)
+  v48 : σ (.n (val% «main_loop4» "s19#0")) = args.getD 14 0 * (gen ^ c * gen ^ c)
+  v54 : σ (.n (val% «main_loop4» "s20#10")) = args.getD 16 0 * gen ^ (107 * c)
+  v56 : σ (.n (val% «main_loop4» "s21#1")) = args.getD 2 0 * gen ^ c
+  v59 : σ (.n (val% «main_loop4» "s23#2")) = gen ^ (c + 1) + args.getD 1 0
+  v61 : σ (.n (val% «main_loop4» "s23#4")) = gen ^ (c + 1)
 
 theorem low_load {κ : ℕ} {rd : Reader} (hlow : LowDef κ rd) {e : ℕ} (he : e < 2 ^ κ) :
     LoadHolds rd (gen ^ e) 0 (rdAt rd (gen ^ e) 0) := by
@@ -94,7 +97,7 @@ theorem low_load {κ : ℕ} {rd : Reader} (hlow : LowDef κ rd) {e : ℕ} (he : 
 set_option maxRecDepth 20000 in
 /-- **A child's block holds** on its honest valuation. -/
 theorem l5_core {κ : ℕ} {rd : Reader} (hlow : LowDef κ rd) {c : ℕ}
-    {N written lxt cover lxs lst spc lss carried dadig s0 s1 cpi gsq cfresh : E}
+    {N written lxt cover lxs lst spc lss carried dadig vaults s0 s1 cpi gsq cfresh : E}
     {ex es : ℕ} {base cx0 cx1 cs0 cs1 d0 d1 p0 p1 : E}
     (hex : ex < 2 ^ κ) (hes : es < 2 ^ κ)
     (hbase : LoadHolds rd (written * gen ^ c) 0 base)
@@ -104,20 +107,20 @@ theorem l5_core {κ : ℕ} {rd : Reader} (hlow : LowDef κ rd) {c : ℕ}
     (hpi1 : LoadHolds rd (cpi * (gen ^ c * gen ^ c)) 1 p1)
     (hnext : LoadHolds rd (written * gen ^ c) 1 (base * (gen ^ ex * gen ^ es))) :
     L5Vals rd (l5σ rd [gen ^ c, N, written, lxt, cover, lxs, lst, spc, lss, carried, dadig,
-        s0, s1, cpi, gsq, cfresh] (l5W ex es cx0 cx1 cs0 cs1 p0 p1))
+        vaults, s0, s1, cpi, gsq, cfresh] (l5W ex es cx0 cx1 cs0 cs1 p0 p1))
       [gen ^ c, N, written, lxt, cover, lxs, lst, spc, lss, carried, dadig,
-        s0, s1, cpi, gsq, cfresh] c ex es base cx0 cx1 cs0 cs1 d0 d1 p0 p1 := by
+        vaults, s0, s1, cpi, gsq, cfresh] c ex es base cx0 cx1 cs0 cs1 d0 d1 p0 p1 := by
   have hok := l5c_ok
   unfold l5COk at hok
   simp only [Bool.and_eq_true, Option.isSome_iff_exists, decide_eq_true_eq, List.all_eq_true,
     Bool.or_eq_true, Bool.not_eq_true'] at hok
   obtain ⟨⟨⟨⟨c', hchk⟩, hst⟩, hneeds⟩, hcalls⟩ := hok
   set args : List E := [gen ^ c, N, written, lxt, cover, lxs, lst, spc, lss, carried, dadig,
-    s0, s1, cpi, gsq, cfresh] with hargs
+    vaults, s0, s1, cpi, gsq, cfresh] with hargs
   set w := l5W ex es cx0 cx1 cs0 cs1 p0 p1 with hw
   set σ := l5σ rd args w with hσ
   obtain ⟨-, -, hgs⟩ := ev_spec rd w l5Body args hchk
-  rw [show args.length = 16 from rfl, show l5Body = l5Pre ++ [l5Tail, .ret []] from rfl, hst] at hgs
+  rw [show args.length = 17 from rfl, show l5Body = l5Pre ++ [l5Tail, .ret []] from rfl, hst] at hgs
   have hg : ∀ a ∈ atomsIn l5Pre, Good rd l5S w σ a := fun a ha =>
     hgs (.atom a) (List.mem_append_left _ (Da.atom_mem_of_atomsIn ha))
   have par : ∀ i < (val% «main_loop4» "base~0"), σ (.n i) = args.getD i 0 := fun i hi =>
@@ -130,11 +133,11 @@ theorem l5_core {κ : ℕ} {rd : Reader} (hlow : LowDef κ rd) {c : ℕ}
   have e0 : σ (.n (val% «main_loop4» "xc")) = gen ^ c := par 0 (by omega)
   have p2 : σ (.n (val% «main_loop4» "written")) = written := par 2 (by omega)
   have p10 : σ (.n (val% «main_loop4» "da_digests")) = dadig := par 10 (by omega)
-  have p13 : σ (.n (val% «main_loop4» "child_pi")) = cpi := par 13 (by omega)
+  have p14 : σ (.n (val% «main_loop4» "child_pi")) = cpi := par 14 (by omega)
   have mul' : ∀ {d x y : ℕ}, x < d → y < d → decide (Atom.mul (.n d) (.n x) (.n y) ∈ atomsIn l5Pre) = true →
       σ (.n d) = σ (.n x) * σ (.n y) := fun hx hy h => good_mul hx hy (hmem _ h)
   have v16 : σ (.n (val% «main_loop4» "base~0")) = written * gen ^ c := by
-    rw [mul' (d := 16) (x := 2) (y := 0) (by omega) (by omega) (by decide +kernel), p2, e0]
+    rw [mul' (d := 17) (x := 2) (y := 0) (by omega) (by omega) (by decide +kernel), p2, e0]
   have hS17 : Atom.load (.n (val% «main_loop4» "base")) (.n (val% «main_loop4» "base~0")) 0 ∉ l5S := by decide
   have v17 : σ (.n (val% «main_loop4» "base")) = base := by
     rw [good_load hS17 (hmem _ (by decide +kernel)), v16, rdAt_of_load hbase]
@@ -142,7 +145,7 @@ theorem l5_core {κ : ℕ} {rd : Reader} (hlow : LowDef κ rd) {c : ℕ}
   have v18 : σ (.n (val% «main_loop4» "child_meta[0]")) = gen ^ ex := hmeta (.n (val% «main_loop4» "child_meta[0]")) (by simp)
   have v19 : σ (.n (val% «main_loop4» "child_meta[1]")) = gen ^ es := hmeta (.n (val% «main_loop4» "child_meta[1]")) (by simp)
   have v28 : σ (.n (val% «main_loop4» "nsub_g")) = gen ^ ex * gen ^ es := by
-    rw [mul' (d := 22) (x := 18) (y := 19) (by omega) (by omega) (by decide +kernel), v18, v19]
+    rw [mul' (d := 23) (x := 19) (y := 20) (by omega) (by omega) (by decide +kernel), v18, v19]
   have hcall : ∀ s ∈ l5Calls, GoodS rd l5S w σ s := by
     intro s hs
     obtain ⟨t, ht, he⟩ := List.any_eq_true.mp (hcalls s hs)
@@ -158,35 +161,51 @@ theorem l5_core {κ : ℕ} {rd : Reader} (hlow : LowDef κ rd) {c : ℕ}
   have v44 : σ (.n (val% «main_loop4» "pi_0")) = p0 := hsd.1
   have v45 : σ (.n (val% «main_loop4» "pi_1")) = p1 := hsd.2
   have v31 : σ (.n (val% «main_loop4» "cs_0~2")) = base * gen ^ ex := by
-    rw [mul' (d := 25) (x := 17) (y := 18) (by omega) (by omega) (by decide +kernel), v17, v18]
-  have v34 := mul' (d := 28) (x := 0) (y := 0) (by omega) (by omega) (by decide +kernel)
-  have v35 := mul' (d := 29) (x := 28) (y := 0) (by omega) (by omega) (by decide +kernel)
-  have v36 := mul' (d := 30) (x := 29) (y := 29) (by omega) (by omega) (by decide +kernel)
-  have v37 := mul' (d := 31) (x := 30) (y := 30) (by omega) (by omega) (by decide +kernel)
-  have v38 := mul' (d := 32) (x := 31) (y := 31) (by omega) (by omega) (by decide +kernel)
-  have v39' := mul' (d := 33) (x := 9) (y := 32) (by omega) (by omega) (by decide +kernel)
-  have v40 := mul' (d := 34) (x := 0) (y := 0) (by omega) (by omega) (by decide +kernel)
-  have v41' := mul' (d := 35) (x := 10) (y := 34) (by omega) (by omega) (by decide +kernel)
-  have v46 := mul' (d := 40) (x := 0) (y := 0) (by omega) (by omega) (by decide +kernel)
-  have v47' := mul' (d := 41) (x := 13) (y := 40) (by omega) (by omega) (by decide +kernel)
-  have v48' := mul' (d := 42) (x := 13) (y := 40) (by omega) (by omega) (by decide +kernel)
-  have v49 := mul' (d := 43) (x := 0) (y := 0) (by omega) (by omega) (by decide +kernel)
-  have v50 := mul' (d := 44) (x := 43) (y := 0) (by omega) (by omega) (by decide +kernel)
-  have v51 := mul' (d := 45) (x := 44) (y := 44) (by omega) (by omega) (by decide +kernel)
-  have v52 := mul' (d := 46) (x := 45) (y := 45) (by omega) (by omega) (by decide +kernel)
-  have v53 := mul' (d := 47) (x := 46) (y := 46) (by omega) (by omega) (by decide +kernel)
-  have v54' := mul' (d := 48) (x := 15) (y := 47) (by omega) (by omega) (by decide +kernel)
-  have v55 := mul' (d := 49) (x := 17) (y := 22) (by omega) (by omega) (by decide +kernel)
-  have v56' := mul' (d := 50) (x := 2) (y := 0) (by omega) (by omega) (by decide +kernel)
-  have v58 := mul' (d := 52) (x := 0) (y := 51) (by omega) (by omega) (by decide +kernel)
-  have v61' := mul' (d := 55) (x := 0) (y := 54) (by omega) (by omega) (by decide +kernel)
-  have v57 : σ (.n (val% «main_loop4» "s21#0")) = word 2 0 := gconst (k := 37) (by decide)
-  have v60 : σ (.n (val% «main_loop4» "s21#3")) = word 2 0 := gconst (k := 40) (by decide)
-  have v59 : σ (.n (val% «main_loop4» "s21#2")) = σ (.n (val% «main_loop4» "s21#1")) + σ (.n (val% «main_loop4» "bound")) := hmem (.add (.n (val% «main_loop4» "s21#2")) (.n (val% «main_loop4» "s21#1")) (.n (val% «main_loop4» "bound"))) (by decide +kernel)
-  have h24 : σ (.n (val% «main_loop4» "carried~4")) = gen ^ (24 * c) := by
-    rw [v38, v37, v36, v35, v34, e0, mul_comm 24 c, pow_mul]; ring
-  have h53 : σ (.n (val% «main_loop4» "s18#4")) = gen ^ (24 * c) := by
-    rw [v53, v52, v51, v50, v49, e0, mul_comm 24 c, pow_mul]; ring
+    rw [mul' (d := 26) (x := 18) (y := 19) (by omega) (by omega) (by decide +kernel), v17, v18]
+  have c0 := mul' (d := 29) (x := 0) (y := 0) (by omega) (by omega) (by decide +kernel)
+  have c1 := mul' (d := 30) (x := 29) (y := 0) (by omega) (by omega) (by decide +kernel)
+  have c2 := mul' (d := 31) (x := 30) (y := 30) (by omega) (by omega) (by decide +kernel)
+  have c3 := mul' (d := 32) (x := 31) (y := 31) (by omega) (by omega) (by decide +kernel)
+  have c4 := mul' (d := 33) (x := 32) (y := 0) (by omega) (by omega) (by decide +kernel)
+  have c5 := mul' (d := 34) (x := 33) (y := 33) (by omega) (by omega) (by decide +kernel)
+  have c6 := mul' (d := 35) (x := 34) (y := 0) (by omega) (by omega) (by decide +kernel)
+  have c7 := mul' (d := 36) (x := 35) (y := 35) (by omega) (by omega) (by decide +kernel)
+  have v39' := mul' (d := 37) (x := 9) (y := 36) (by omega) (by omega) (by decide +kernel)
+  have v40 := mul' (d := 38) (x := 0) (y := 0) (by omega) (by omega) (by decide +kernel)
+  have v41' := mul' (d := 39) (x := 10) (y := 38) (by omega) (by omega) (by decide +kernel)
+  have a0 := mul' (d := 40) (x := 0) (y := 0) (by omega) (by omega) (by decide +kernel)
+  have a1 := mul' (d := 41) (x := 40) (y := 40) (by omega) (by omega) (by decide +kernel)
+  have a2 := mul' (d := 42) (x := 41) (y := 41) (by omega) (by omega) (by decide +kernel)
+  have a3 := mul' (d := 43) (x := 42) (y := 42) (by omega) (by omega) (by decide +kernel)
+  have a4 := mul' (d := 44) (x := 43) (y := 43) (by omega) (by omega) (by decide +kernel)
+  have vv' := mul' (d := 45) (x := 11) (y := 44) (by omega) (by omega) (by decide +kernel)
+  have v46 := mul' (d := 50) (x := 0) (y := 0) (by omega) (by omega) (by decide +kernel)
+  have v47' := mul' (d := 51) (x := 14) (y := 50) (by omega) (by omega) (by decide +kernel)
+  have v48' := mul' (d := 52) (x := 14) (y := 50) (by omega) (by omega) (by decide +kernel)
+  have f0 := mul' (d := 53) (x := 0) (y := 0) (by omega) (by omega) (by decide +kernel)
+  have f1 := mul' (d := 54) (x := 53) (y := 0) (by omega) (by omega) (by decide +kernel)
+  have f2 := mul' (d := 55) (x := 54) (y := 54) (by omega) (by omega) (by decide +kernel)
+  have f3 := mul' (d := 56) (x := 55) (y := 55) (by omega) (by omega) (by decide +kernel)
+  have f4 := mul' (d := 57) (x := 56) (y := 0) (by omega) (by omega) (by decide +kernel)
+  have f5 := mul' (d := 58) (x := 57) (y := 57) (by omega) (by omega) (by decide +kernel)
+  have f6 := mul' (d := 59) (x := 58) (y := 58) (by omega) (by omega) (by decide +kernel)
+  have f7 := mul' (d := 60) (x := 59) (y := 0) (by omega) (by omega) (by decide +kernel)
+  have f8 := mul' (d := 61) (x := 60) (y := 60) (by omega) (by omega) (by decide +kernel)
+  have f9 := mul' (d := 62) (x := 61) (y := 0) (by omega) (by omega) (by decide +kernel)
+  have v54' := mul' (d := 63) (x := 16) (y := 62) (by omega) (by omega) (by decide +kernel)
+  have v55 := mul' (d := 64) (x := 18) (y := 23) (by omega) (by omega) (by decide +kernel)
+  have v56' := mul' (d := 65) (x := 2) (y := 0) (by omega) (by omega) (by decide +kernel)
+  have v58 := mul' (d := 67) (x := 0) (y := 66) (by omega) (by omega) (by decide +kernel)
+  have v61' := mul' (d := 70) (x := 0) (y := 69) (by omega) (by omega) (by decide +kernel)
+  have v57 : σ (.n (val% «main_loop4» "s23#0")) = word 2 0 := gconst (k := 52) (by decide)
+  have v60 : σ (.n (val% «main_loop4» "s23#3")) = word 2 0 := gconst (k := 55) (by decide)
+  have v59 : σ (.n (val% «main_loop4» "s23#2")) = σ (.n (val% «main_loop4» "s23#1")) + σ (.n (val% «main_loop4» "bound")) := hmem (.add (.n (val% «main_loop4» "s23#2")) (.n (val% «main_loop4» "s23#1")) (.n (val% «main_loop4» "bound"))) (by decide +kernel)
+  have h54 : σ (.n (val% «main_loop4» "carried~7")) = gen ^ (54 * c) := by
+    rw [c7, c6, c5, c4, c3, c2, c1, c0, e0, mul_comm 54 c, pow_mul]; ring
+  have h32 : σ (.n (val% «main_loop4» "child_vault~4")) = gen ^ (32 * c) := by
+    rw [a4, a3, a2, a1, a0, e0, mul_comm 32 c, pow_mul]; ring
+  have h107 : σ (.n (val% «main_loop4» "s20#9")) = gen ^ (107 * c) := by
+    rw [f9, f8, f7, f6, f5, f4, f3, f2, f1, f0, e0, mul_comm 107 c, pow_mul]; ring
   have v41 : σ (.n (val% «main_loop4» "child_da")) = dadig * (gen ^ c * gen ^ c) := by rw [v41', v40, p10, e0]
   have hS42 : Atom.load (.n (val% «main_loop4» "pi_0~2")) (.n (val% «main_loop4» "child_da")) 0 ∉ l5S := by decide
   have hS43 : Atom.load (.n (val% «main_loop4» "pi_0~3")) (.n (val% «main_loop4» "child_da")) 1 ∉ l5S := by decide
@@ -214,17 +233,18 @@ theorem l5_core {κ : ℕ} {rd : Reader} (hlow : LowDef κ rd) {c : ℕ}
         exact touch_holds_of (hg _ ha) (by rw [v19]; exact low_load hlow hes)
     · simp only [l5S, List.mem_cons, List.not_mem_nil, or_false] at haS
       rcases haS with rfl | rfl | rfl
-      · show LoadHolds rd (σ (.n (val% «main_loop4» "s16#0"))) 0 (σ (.n (val% «main_loop4» "pi_0")))
-        rw [v47', v46, e0, p13, v44]; exact hpi0
-      · show LoadHolds rd (σ (.n (val% «main_loop4» "s17#0"))) 1 (σ (.n (val% «main_loop4» "pi_1")))
-        rw [v48', v46, e0, p13, v45]; exact hpi1
-      · show LoadHolds rd (σ (.n (val% «main_loop4» "s19#1"))) 1 (σ (.n (val% «main_loop4» "s19#0")))
+      · show LoadHolds rd (σ (.n (val% «main_loop4» "s18#0"))) 0 (σ (.n (val% «main_loop4» "pi_0")))
+        rw [v47', v46, e0, p14, v44]; exact hpi0
+      · show LoadHolds rd (σ (.n (val% «main_loop4» "s19#0"))) 1 (σ (.n (val% «main_loop4» "pi_1")))
+        rw [v48', v46, e0, p14, v45]; exact hpi1
+      · show LoadHolds rd (σ (.n (val% «main_loop4» "s21#1"))) 1 (σ (.n (val% «main_loop4» "s21#0")))
         rw [v56', v55, p2, e0, v17, v28]; exact hnext
-  refine ⟨hat, par, v16, v17, v18, v19, v28, v29, v30, v31, v32, v33, ?_, v41, v42, v43,
-    v44, v45, by rw [v47', v46, e0, p13]; rfl, by rw [v48', v46, e0, p13]; rfl, ?_,
+  refine ⟨hat, par, v16, v17, v18, v19, v28, v29, v30, v31, v32, v33, ?_, v41, ?_, v42, v43,
+    v44, v45, by rw [v47', v46, e0, p14]; rfl, by rw [v48', v46, e0, p14]; rfl, ?_,
     by rw [v56', e0, p2]; rfl, ?_, ?_⟩
-  · rw [v39', h24, par 9 (by omega)]
-  · rw [v54', h53, par 15 (by omega)]
+  · rw [v39', h54, par 9 (by omega)]
+  · rw [vv', h32, par 11 (by omega)]
+  · rw [v54', h107, par 16 (by omega)]
   · rw [v59, v58, v57, e0, word_gen, gen_pow_mul_gen, par 1 (by omega)]
   · rw [v61', v60, e0, word_gen, gen_pow_mul_gen]
 

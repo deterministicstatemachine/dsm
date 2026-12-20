@@ -127,7 +127,7 @@ theorem MainGoalsRR.withExact {SK : String → ℕ} {p : MainPredsR} {b : MainBs
       CompleteAtDTBR fs cert 20 "aggregate_claims" (hLmain fs fp seed s w)
         [gen ^ (hm fs fp seed s w).nc, (hm fs fp seed s w).a394, (hm fs fp seed s w).a400,
           (hm fs fp seed s w).a406, (hm fs fp seed s w).a417,
-            (hm fs fp seed s w).et * word 133823759239872512 0] (Returns []) p.withExact.Pa b.Ba) :
+            (hm fs fp seed s w).et * word 1070590073918980096 0] (Returns []) p.withExact.Pa b.Ba) :
     MainGoalsRR fs cert fp seed s w SK p.withExact b where
   clx := h.clx.andEvery (everyAll_exact claim_list_digest_exactFree).everyOn
   cls := h.cls.andEvery (everyAll_exact claim_list_digest_exactFree).everyOn

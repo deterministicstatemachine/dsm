@@ -88,11 +88,11 @@ theorem decode_binds_sub (hwalk : WalkKnown)
     (hv : B1.Main.SubSoundW bytecode piOf)
     {input : PublicInput} {t : Execution guestProgram} (hvt : ValidExecution guestProgram input t) {iv : Digest}
     {s₀ : NodeStatement} (hs₀ : s₀.deferredClaim.HasBytecodeShape bytecode)
-    (hpub : publicInputDigest input = statementDigest iv s₀) :
+    (hw₀ : s₀.VaultsWellFormed) (hpub : publicInputDigest input = statementDigest iv s₀) :
     ((decodeV piOf t.memory).seed = iv ∧ (decodeV piOf t.memory).statement = s₀) ∨
       HasCollision (collisionCandidates (decodeV piOf t.memory).seed
         (decodeV piOf t.memory).statement iv s₀) :=
-  decode_binds_V (b2SoundL_of vsDimsKnown_proved vsKnown_proved hwalk) hv hvt hs₀ hpub
+  decode_binds_V (b2SoundL_of vsDimsKnown_proved vsKnown_proved hwalk) hv hvt hs₀ hw₀ hpub
 
 end
 end LeanVM.Guest.End

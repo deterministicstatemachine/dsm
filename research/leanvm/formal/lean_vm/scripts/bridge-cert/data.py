@@ -219,7 +219,7 @@ def _word(e):
 def core_atom(e, env):
     """An atom as `Core.Atom`, values by number: `('const', x, word)`, `('add'|'mul', x, a, b)`, `('copy', x, a)`,
     `('load', p, o, w)`, `('assertEq', a, b)`, `('assertNe', a, b, c)`, `('rangeCheck', ...)`, `('assertInK', a, b)`,
-    `('keccak', ins, outs, b, b)`, `('frameAddr', x, xs)`, `('hint', core_hint)`, `('touch', p, o)`."""
+    `('keccak', ins, outs, b, b)`, `('blake3', ins, outs)`, `('frameAddr', x, xs)`, `('hint', core_hint)`, `('touch', p, o)`."""
     h, a = head(e)
     k = h[1:]
     if k == 'const':
@@ -240,6 +240,8 @@ def core_atom(e, env):
         return ('assertInK', val(a[0]), val(a[1]))
     if k == 'keccak':
         return ('keccak', vals(a[0], env), vals(a[1], env), _bool(a[2]), _bool(a[3]))
+    if k == 'blake3':
+        return ('blake3', vals(a[0], env), vals(a[1], env))
     if k == 'frameAddr':
         return ('frameAddr', val(a[0]), vals(a[1], env))
     if k == 'hint':
@@ -453,7 +455,7 @@ def bundles():
                 plumb |= set(int(x) for x in re.findall(r'\((\d+), \(\.', st.group(1)))
             si = re.search(r'^  sites := (.*)$', pt, re.M)
             if si:
-                for m in re.finditer(r'⟨\[[^\]]*\], \[[^\]]*\], (\d+), (\d+), (\d+)⟩', si.group(1)):
+                for m in re.finditer(r'⟨"[^"]*", \[[^\]]*\], \[[^\]]*\], (\d+), (\d+), (\d+)⟩', si.group(1)):
                     plumb |= {int(m.group(1)), int(m.group(3))}
             ar = re.search(r'^  arms := (.*)$', pt, re.M)
             if ar:

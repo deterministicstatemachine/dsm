@@ -194,7 +194,7 @@ theorem blake3RowsValid_witnessOf (h : (leanIsaInstance prog s).aux q) :
     rw [getElem?_pos _ _ (by rw [Array.size_ofFn]; exact hi), Array.getElem_ofFn,
       Option.getD_some]
     exact column_limb prog s q ⟨opIdx 6, ⟨i, hi⟩⟩ ⟨rfl, h1, h2⟩ x'
-  have hH := h.2 (flockRegion prog s) rfl x'
+  have hH := h.2 (flockRegion prog s) rfl x' x.isLt
   have hin : (blake3RowAt (witnessOf prog s q)
       (Array.ofFn ((leanIsaInstance prog s).row q (opIdx 6) x'))).inCells =
       (flockRegion prog s).inputs C x' := by

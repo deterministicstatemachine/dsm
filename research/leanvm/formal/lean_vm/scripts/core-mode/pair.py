@@ -88,9 +88,9 @@ def pair(F, body, A, locs, extra, pows, jt, ents, reads, cuts=()):
             raise Fail(f'backward target at {i}')
         return t - entry
 
-    def site(q, args, rets):
+    def site(q, fs, args, rets):
         s = F['sites'].get(q)
-        return s if s is not None and s[0] == args and s[1] == rets else None
+        return s if s is not None and AL.site_keys(s, fs, args, rets) else None
 
     def compiles(c, h):
         n = data.need(c, h)
@@ -125,7 +125,7 @@ def pair(F, body, A, locs, extra, pows, jt, ents, reads, cuts=()):
                 return None, []
             return None, [(fwd(i, jt.get(a[1] + j)), nL(AL.enter(z, j))) for j in range(len(s[2]))]
         if s[0] == 'call':
-            si = site(of, s[2], s[3])
+            si = site(of, [s[1]], s[2], s[3])
             if si is None or t is None or by_ent.get(t) != s[1]:
                 raise Fail(f'call at {i}')
             return None, [(fwd(i, si[3]), nL(AL.nxt(z)))]
@@ -138,12 +138,12 @@ def pair(F, body, A, locs, extra, pows, jt, ents, reads, cuts=()):
                 if two != [('ret', [])] or more:
                     raise Fail(f'tail at {i}')
                 return ca, []
-            si = site(of, s[3], [])
+            si = site(of, [s[2]], s[3], [])
             if si is None or si[3] != entry + i + 1:
                 raise Fail(f'callIf site at {i}')
             return ca, []
         if s[0] == 'dispatch':
-            si = site(of, s[3], s[4])
+            si = site(of, [''], s[3], s[4])
             if si is None or si[4] != od or od == 0:
                 raise Fail(f'dispatch at {i}')
             return None, [(fwd(i, si[3]), nL(AL.nxt(z)))]

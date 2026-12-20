@@ -46,7 +46,7 @@ theorem pair_callAny {X : AlignCtx} {O S : Exec.Trie Unit} {body : List Stmt}
     (hnr : ¬ (od = 0 ∧ of = 1)) (hsf : X.selfAt of = false)
     (hnx : ∀ t f, X.pcAt od = some t → X.entOk t f = true → X.nextAt of = false)
     (hd : ∀ s, getF X.sites of = some s → s.tgt ≠ od) :
-    ∃ f args rets s t o pos', X.siteAt of args rets = some s ∧ X.pcAt od = some t ∧ X.entOk t f = true ∧
+    ∃ f args rets s t o pos', X.siteAt of f args rets = some s ∧ X.pcAt od = some t ∧ X.entOk t f = true ∧
       X.fwdOff i s.r = some o ∧ pairAt (PairCtx.ofH X H O S) body code d o = some pos' ∧
       ∃ as : List Atom, List.Forall₂ (Pairs X) (as.filter flowAtom)
         (((d.2.2.lookup (X.entry + i)).getD []).filter isaFlowHint) ∧
@@ -123,7 +123,7 @@ theorem pair_callAny {X : AlignCtx} {O S : Exec.Trie Unit} {body : List Stmt}
       exact Or.inr ⟨a, ha.1, ha.2, by simp [ha.1], hwa⟩
   | callIf c f args =>
     obtain ⟨hloc, t, ca, ht, he, hca, rfl, hcase⟩ := headH_callIf hh hcur
-    obtain ⟨s, hsite, hsr⟩ : ∃ s, X.siteAt of args [] = some s ∧ s.r = X.entry + i + 1 := by
+    obtain ⟨s, hsite, hsr⟩ : ∃ s, X.siteAt of f args [] = some s ∧ s.r = X.entry + i + 1 := by
       rcases hcase with ⟨h, -⟩ | ⟨-, h⟩
       · rw [hX, hnx t f ht he] at h; cases h
       · exact h
@@ -172,7 +172,7 @@ theorem pair_dispatch {X : AlignCtx} {O S : Exec.Trie Unit} {body : List Stmt}
     (hat : pairAt (PairCtx.ofH X H O S) body code d i = some pos) {oc od of : ℕ}
     (hci : code[i]? = some (.jump oc od of)) (hz : X.zeroAt oc = false) (hf : fwdJ X i oc od of = false)
     (hnr : ¬ (od = 0 ∧ of = 1)) (hsf : X.selfAt of = false) (hpc : X.pcAt od = none) :
-    ∃ x fs args rets s o pos', Stmt.dispatch x fs args rets ∈ stmtsOf body ∧ X.siteAt of args rets = some s ∧
+    ∃ x fs args rets s o pos', Stmt.dispatch x fs args rets ∈ stmtsOf body ∧ X.siteAt of "" args rets = some s ∧
       s.tgt = od ∧ X.fwdOff i s.r = some o ∧ pairAt (PairCtx.ofH X H O S) body code d o = some pos' ∧
       ∃ as : List Atom, List.Forall₂ (Pairs X) (as.filter flowAtom)
         (((d.2.2.lookup (X.entry + i)).getD []).filter isaFlowHint) ∧

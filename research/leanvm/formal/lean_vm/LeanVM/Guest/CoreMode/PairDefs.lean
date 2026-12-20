@@ -137,7 +137,7 @@ noncomputable def headStepH (P : PairCtx) (i oc od of : ℕ) (tabs : List (ℕ �
       | none => none
     else none
   | .call f args rets :: ss =>
-    match P.X.siteAt of args rets, P.X.pcAt od, P.nL (z.next ss) with
+    match P.X.siteAt of f args rets, P.X.pcAt od, P.nL (z.next ss) with
     | some s, some t, some c =>
       bif P.X.nzAt oc && P.X.entOk t f then (P.X.fwdOff i s.r).map fun o ↦ (none, [(o, c)]) else none
     | _, _, _ => none
@@ -148,14 +148,14 @@ noncomputable def headStepH (P : PairCtx) (i oc od of : ℕ) (tabs : List (ℕ �
         bif P.X.entOk t f then
           bif P.X.nextAt of then
             bif retNil ca.pos then some (some ca, []) else none
-          else match P.X.siteAt of args [] with
+          else match P.X.siteAt of f args [] with
             | some s => bif Nat.beq s.r (P.X.entry + i + 1) then some (some ca, []) else none
             | none => none
         else none
       | _, _ => none
     else none
   | .dispatch _ _ args rets :: ss =>
-    match P.X.siteAt of args rets, P.nL (z.next ss) with
+    match P.X.siteAt of "" args rets, P.nL (z.next ss) with
     | some s, some c =>
       bif P.X.nzAt oc && Nat.beq s.tgt od && !Nat.beq od 0 then (P.X.fwdOff i s.r).map fun o ↦ (none, [(o, c)])
       else none

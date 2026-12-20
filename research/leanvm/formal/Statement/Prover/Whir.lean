@@ -62,28 +62,29 @@ def ringPhi (f g : List E) (value : E) : E :=
 
 /-- A claim on the stack, as the opening receives it. -/
 inductive ClaimDesc where
-  /-- A ring-switching claim on the region `region` (`qkeccak`, `qflock`): its target, the
-  reduction's point and the map's challenges `f`, `g`. -/
-  | ring (layout : Layout) (region : ℕ) (target : E) (point f g : List E)
+  /-- A ring-switching claim on the region `region` (`qkeccak`, `qflock`), of `slotBits` slot
+  coordinates: its target, the reduction's point and the map's challenges `f`, `g`. -/
+  | ring (layout : Layout) (region slotBits : ℕ) (target : E) (point f g : List E)
   /-- A column claim. -/
   | column (layout : Layout) (claim : ColumnClaim)
   /-- The stack commitment's out-of-domain claim: the stack's multilinear at `z` is `value`. -/
   | ood (z : List E) (value : E)
 
 /-- **The stack claim a description stands for**: the ring-switching claim with the weight
-`ringWeight point · (ringCoefficients f g)`, the column claim on the stack, or the out-of-domain
+`ringWeight point · (ringCoefficients f g)`, the column claim on the stack (`ColumnClaim.onStack`;
+the zero weight for a column nothing commits, which the prover never opens), or the out-of-domain
 claim. -/
 def ClaimDesc.denote : ClaimDesc → StackClaim
-  | .ring layout region target point f g =>
-    ringSwitchClaim layout region target fun rPrime ↦
+  | .ring layout region slotBits target point f g =>
+    ringSwitchClaim layout region slotBits target fun rPrime ↦
       ringWeight point rPrime (ringCoefficients f g)
-  | .column layout c =>
-    (fun x ↦ eqEval ((layout.placement c.column).stackPoint c.point layout.stackLog) x, c.value)
+  | .column layout c => (c.onStack layout).getD (fun _ ↦ 0, c.value)
   | .ood z value => (fun x ↦ eqEval z x, value)
 
-/-- The ring-switching claim of ring switching's result on the region `region`. -/
-def RingOut.claim (r : RingOut) (layout : Layout) (region : ℕ) : ClaimDesc :=
-  .ring layout region r.target r.point r.f r.g
+/-- The ring-switching claim of ring switching's result on the region `region`, of `slotBits` slot
+coordinates. -/
+def RingOut.claim (r : RingOut) (layout : Layout) (region slotBits : ℕ) : ClaimDesc :=
+  .ring layout region slotBits r.target r.point r.f r.g
 
 /-! ## Tables -/
 
@@ -132,22 +133,40 @@ def addFull (μ : ℕ) (w : List E → E) (s : E) (acc : Array E) : Array E :=
   Array.ofFn (n := acc.size) fun y ↦ acc.getD y.val 0 + s * w (cubePoint μ y.val)
 
 /-- Add `s` times a claim's weight on the cube of `2^μ` positions, in the stack's order: a column
-claim's equality kernel on its block, a ring claim's `Φ ∘ eq` on its region's block, the
-out-of-domain claim's equality kernel on the whole stack. -/
+claim's equality kernel on each of its pieces' blocks, at the point's low coordinates and scaled by
+where the piece starts (`Piece.above`); a ring claim's `Φ ∘ eq` on each of its region's pieces'
+blocks, a piece's cell `i` reading the region's table at its instance (the piece's base and `i`'s
+low bits) and slot (`i`'s high bits); the out-of-domain claim's equality kernel on the whole
+stack. -/
 def addClaim (μ : ℕ) (acc : Array E) (s : E) (d : ClaimDesc) : Array E :=
   match d with
   | .column layout c =>
-    let pl := layout.placement c.column
-    if c.point.length = pl.variableCount ∧ pl.variableCount ≤ μ ∧ layout.stackLog = μ then
-      let vals := eqTable c.point
-      addSlice (blockOff μ pl.variableCount pl.index) vals s vals.size acc
+    let pieces := layout.pieces.getD c.column []
+    if !pieces.isEmpty ∧ layout.stackLog = μ ∧ pieces.all (fun piece ↦
+        decide (piece.placement.variableCount ≤ c.point.length ∧
+          piece.placement.variableCount ≤ μ)) then
+      pieces.foldl (fun acc piece ↦
+        let v := piece.placement.variableCount
+        let vals := eqTable (c.point.take v)
+        addSlice (blockOff μ v piece.placement.index) vals (s * piece.above c.point) vals.size acc)
+        acc
     else addFull μ d.denote.1 s acc
-  | .ring layout region _ point f g =>
-    let pl := layout.placement region
-    if point.length = pl.variableCount ∧ pl.variableCount ≤ μ ∧ f.length = ringMapWidth ∧
-        g.length = ringMapWidth then
-      let vals := (eqTable point).map (ringPhi f g)
-      addSlice (blockOff μ pl.variableCount pl.index) vals s vals.size acc
+  | .ring layout region slotBits _ point f g =>
+    let pieces := layout.pieces.getD region []
+    let instanceBits :=
+      (pieces.headD default).placement.variableCount - slotBits + pieces.length - 1
+    if !pieces.isEmpty ∧ point.length = instanceBits + slotBits ∧ f.length = ringMapWidth ∧
+        g.length = ringMapWidth ∧ pieces.all (fun piece ↦
+          decide (slotBits ≤ piece.placement.variableCount ∧ piece.placement.variableCount ≤ μ ∧
+            piece.placement.variableCount - slotBits ≤ instanceBits)) then
+      let whole := (eqTable point).map (ringPhi f g)
+      pieces.foldl (fun acc piece ↦
+        let v := piece.placement.variableCount
+        let low := v - slotBits
+        let above := (piece.base >>> low) % 2 ^ (instanceBits - low)
+        let vals : Array E := Array.ofFn (n := 2 ^ v) fun i ↦
+          whole.getD (i.val % 2 ^ low + above * 2 ^ low + (i.val / 2 ^ low) * 2 ^ instanceBits) 0
+        addSlice (blockOff μ v piece.placement.index) vals s vals.size acc) acc
     else addFull μ d.denote.1 s acc
   | .ood z _ =>
     if z.length = μ then

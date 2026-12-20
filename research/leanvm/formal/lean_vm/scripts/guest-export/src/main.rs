@@ -21,6 +21,14 @@ fn main() {
         guest.fn_ranges.len(),
         t.elapsed()
     );
+    // The program exported is the one the Rust pins.
+    let iv = lean_export::guest_iv();
+    assert_eq!(
+        iv,
+        lean_export::FIRST_PROGRAM_IV,
+        "the exported guest is not the first program `aggregation`'s tests pin (FIRST_PROGRAM_IV)"
+    );
+    eprintln!("guest: Fiat-Shamir IV {iv}, the pinned first program's (FIRST_PROGRAM_IV)");
     let files = lean_export::all_files();
 
     let data = root.join(lean_export::bytecode::DATA);

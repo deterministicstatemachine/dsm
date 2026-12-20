@@ -408,38 +408,58 @@ def blockGroupOrder (layout : Layout) : Entry :=
     (acc.1 ++ (runHeads ((blockOrder side.1).map (groups.getD · 0))).map count,
       acc.2 + (runHeads groups).length)) ([], 0)).1
 
-/-- The committed columns: every global column but the `KECCAK` value lanes. -/
-def committedColumns (layout : Layout) : List ℕ :=
-  (List.range layout.placements.length).filter fun c ↦
-    (keccakSlot c).isNone ∧ c ∉ keccakOutputColumns
+/-- The committed blocks of the stack (the `Some`s of `col_kappa_sources`,
+`crates/stable_prover/lean_vm_core/src/cpu/layout.rs`): every global column but those `q_keccak`
+carries, the `KECCAK` output lanes and the `BLAKE3` value limbs, which are `q_flock`'s words; then
+the second pieces of those of them that have one, `q_flock`'s and the `BLAKE3` columns', numbered
+after the columns (`stackedBlocks`, `secondPiece`). -/
+def committedColumns (layout : Layout) : List ℕ := stackedBlocks layout.pieces.length
 
-/-- A global column's kappa source, as a key (`col_kappa_sources`, `layout.rs`): the
-memory's two columns and `MFCNT` `(1, 0)`, `BFCNT` `(0, log_bytecode)`, `QKECCAK` its own, a
-table's columns their table. -/
-def colKey (c : ℕ) : ℕ :=
-  if c < 3 then 0 else if c < 5 then c - 2 else 3 + (globalColumnBases.filter (· ≤ c)).length
+/-- A committed block's kappa source, as a key (`col_kappa_sources`, `layout.rs`): the memory's two
+columns and `MFCNT` `0`, `BFCNT` `1`, `QKECCAK` `2`, `QFLOCK` `3`, a table's columns their table;
+then, past the `columns` columns, `QFLOCK`'s second piece and the `BLAKE3` columns' second
+pieces, a source each. -/
+def colKey (columns c : ℕ) : ℕ :=
+  if c < 3 then 0 else if c < 5 then c - 2
+  else if c < columns then 3 + (globalColumnBases.filter (· ≤ c)).length
+  else if c = columns then 4 + tables.length
+  else 5 + tables.length
 
-/-- The committed columns' groups in stack order, each as `g` to its index, once per group,
-whose columns are consecutive (`col_group_order`, `aggregation/child.rs`): a group is a
-maximal run of committed columns, in their order, of one kappa source. -/
+/-- Where a committed block sits in the stack (`placements[block].offset`, `layout.rs`): a
+column's first piece, or the second piece of the column whose second block it is. -/
+def blockOffset (layout : Layout) (block : ℕ) : ℕ :=
+  let columns := layout.pieces.length
+  if block < columns then ((layout.pieces.getD block []).headD default).placement.index
+  else
+    match (List.range columns).find? fun c ↦ secondPiece c columns = some block with
+    | some c => ((layout.pieces.getD c []).getD 1 default).placement.index
+    | none => 0
+
+/-- The committed blocks' groups in stack order, each as `g` to its index, once per group,
+whose blocks are consecutive (`col_group_order`, `aggregation/child.rs`): a group is a
+maximal run of committed blocks, in their order, of one kappa source. -/
 def colGroupOrder (layout : Layout) : Entry :=
   let columns := committedColumns layout
-  let groups := runGroups 0 none (columns.map colKey)
-  let offset := fun i ↦ (layout.placement (columns.getD i 0)).index
+  let groups := runGroups 0 none (columns.map (colKey layout.pieces.length))
+  let offset := fun i ↦ blockOffset layout (columns.getD i 0)
   (runHeads (((List.range columns.length).mergeSort fun i j ↦ offset i ≤ offset j).map
     (groups.getD · 0))).map count
 
 /-- A child's hints (`gen_verify`, `aggregation/child.rs`): its proof stream, padded; the Merkle
-caps; the tables' log heights; the two layout orders; and every query's leaf and path. -/
+caps; the tables' log heights; the log heights of the `BLAKE3` table's two committed pieces; the
+two layout orders; and every query's leaf and path. -/
 def childHints (bytecode : List K) (seed : Digest) (c : Child) : List (String × Entry) :=
   match announcedLayoutAndRate bytecode c.proof.stream with
   | none => []
   | some (layout, _) =>
     let queries := merkleHints true (childQueries bytecode seed c) c.proof.openings
     let rounds := layout.tableLogHeights.foldl max 0
+    let pieces := blake3Pieces (layout.tableRows.getD opBlake3 0)
+      (layout.tableLogHeights.getD opBlake3 0)
     [("stream", c.proof.stream ++ List.replicate (childStreamCap - c.proof.stream.length) 0),
       ("zc_tau_max", [count rounds]),
       ("table_logs", layout.tableLogHeights.map count),
+      ("blake3_pieces", [count pieces.1, count pieces.2]),
       ("col_group_order", colGroupOrder layout), ("block_group_order", blockGroupOrder layout)] ++
       queries
 
@@ -470,7 +490,30 @@ its end. The statement's `Prover.batchPushes` at the deployed constants: the pro
 nonzero bits and a round's of zero (`Batch.lambdaGrindNonceCells_eq`, `Batch.sumcheckRoundCells_eq`). -/
 def batchPushes (h : BatchingHints) : List (String × Entry) :=
   [("bc_sumcheck_msgs", h.lambdaGrindNonce :: h.sumcheckMessages.flatMap fun r ↦ [r.1, r.2]),
-    ("bc_star_hint", [h.finalBytecodeValue])]
+    ("bc_star_hint", [h.finalBytecodeValue]),
+    ("mat_sumcheck_msgs", Guest.Batch.matrixGrindNonceCells h ++
+      h.matrixMessages.flatMap fun r ↦ [r.1, r.2]),
+    ("mat_stars_hint", [h.finalMatrixValues.1, h.finalMatrixValues.2])]
+
+/-- Research build: the chain a step extends: the first child, and the first slot of its statement,
+whose chain is the step's vault's and ends at the root the step starts from (`aggregate_with_vault`,
+`node.rs`). -/
+def extendedChain (children : List Child) (step : Vault.StepWitness) : Option (ℕ × ℕ) :=
+  children.zipIdx.findSome? fun (c, child) ↦
+    (c.statement.vaults.findIdx? fun chain ↦
+      chain.vaultId == step.vaultId && chain.rLast == step.rPrev).map fun slot ↦ (child, slot)
+
+/-- Research build: the vault steps' pushes, after the DA digest's pick (`vs_on`, then each step's
+hints, `vs_chained` and, when it extends a child's chain, `vs_extends`; `aggregate_with_vault`,
+`node.rs`). -/
+def vaultPushes (w : NodeWitness) : List (String × Entry) :=
+  ("vs_on", (List.range Vault.vaultSlots).map fun slot ↦ Vault.bitCell (decide (slot < w.vault.length))) ::
+    w.vault.flatMap fun step ↦
+      Vault.stepPushes step ++
+        match extendedChain w.children step with
+        | none => [("vs_chained", [Vault.bitCell false])]
+        | some (child, slot) =>
+          [("vs_chained", [Vault.bitCell true]), ("vs_extends", [count child, count slot])]
 
 /-- The DA digest the node publishes, as the slot of `da_digests` it picks (`da_pick`,
 `aggregation/node.rs`): its own (`n`, the children's count) when it checks a matrix or
@@ -479,7 +522,9 @@ def daPick (s : NodeStatement) (w : NodeWitness) : ℕ :=
   if w.daMatrix.isSome || s.claims.daDigest == zeroDigest then w.children.length
   else (w.children.findIdx? fun c ↦ c.statement.claims.daDigest == s.claims.daDigest).getD w.children.length
 
-/-- **Every push of an honest run**, in the order `aggregate` makes them. -/
+/-- **Every push of an honest run**, in the order `aggregate` makes them; research build: each
+child's matrix claim, Flock matrix part and vault chains, a leaf's matrix values, and the vault
+steps' pushes. -/
 def honestPushes (bytecode : List K) (seed : Digest) (s : NodeStatement) (w : NodeWitness) :
     List (String × Entry) :=
   let rawX := w.xmssSignatures
@@ -502,11 +547,16 @@ def honestPushes (bytecode : List K) (seed : Digest) (s : NodeStatement) (w : No
   ((w.children.zip xr.childSlots).zip sr.childSlots).flatMap (fun ((c, xs), ss) ↦
     ("child_meta", [count c.statement.claims.xmss.length, count c.statement.claims.sphincs.length]) ::
       slots xs ++ slots ss ++
-      [("child_defer", c.statement.deferredClaim.cells), ("child_da", digestCells c.statement.claims.daDigest)] ++
+      [("child_defer", c.statement.deferredClaim.cells ++ c.statement.matrixClaim.cells),
+        ("flock_matrix", [c.flockMatrix]), ("child_da", digestCells c.statement.claims.daDigest),
+        ("child_vault", Vault.vaultCells c.statement.vaults)] ++
       childHints bytecode seed c) ++
-  (if w.children = [] then [("leaf_defer", [s.deferredClaim.bytecodeValue])] else batchPushes w.batchingHints) ++
+  (if w.children = [] then
+      [("leaf_defer", [s.deferredClaim.bytecodeValue, s.matrixClaim.a, s.matrixClaim.b])]
+    else batchPushes w.batchingHints) ++
   (w.daMatrix.map (fun c ↦ daHints c.1 c.2)).getD [] ++
-  [("da_pick", [count (daPick s w)])]
+  [("da_pick", [count (daPick s w)])] ++
+  vaultPushes w
 
 /-- **The honest streams**: `honestPushes`, by stream. -/
 def honestStreams (bytecode : List K) (seed : Digest) (s : NodeStatement) (w : NodeWitness) :

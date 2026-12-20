@@ -185,29 +185,29 @@ fn export(
 
     let mut out = Out(format!("leanvm-guest-diff 6\ncase {name}"));
     out.tag("seed");
-    let seed = fs_seed();
+    let seed = fs_seed(VERSION);
     out.bytes(&cell_bytes(seed));
     out.tag("log_memory");
     out.n(node.proof.stream[0].c0 as usize);
     out.tag("public_input");
-    let defer = DeferredClaim::recompute(node.bytecode_point.clone(), node.matrix_point.clone());
-    out.es(&statement_digest(&claims, &defer));
+    let defer = DeferredClaim::recompute(VERSION, node.bytecode_point.clone(), node.matrix_point.clone());
+    out.es(&statement_digest(VERSION, &claims, None, &defer));
     out.tag("statement");
     out.statement(&claims, &defer);
 
     out.tag("children");
     out.n(children.len());
-    let bytecode = unified_guest().bytecode();
+    let bytecode = guest_of(VERSION).bytecode();
     for (child_claims, child) in &children {
         out.tag("child");
-        let defer = DeferredClaim::recompute(child.bytecode_point.clone(), child.matrix_point.clone());
+        let defer = DeferredClaim::recompute(VERSION, child.bytecode_point.clone(), child.matrix_point.clone());
         out.statement(child_claims, &defer);
-        let pi = statement_digest(child_claims, &defer);
+        let pi = statement_digest(VERSION, child_claims, None, &defer);
         let scalar = child.proof.clone();
         let summary =
             verifier::replay_unchecked(bytecode, &public_input_bytes(&pi), &scalar).expect("the child replays");
         // The fresh claim's value, which the caller evaluates (`aggregate` off its batch's sums).
-        let fresh_value = from_scalar(unified_guest().bytecode().evaluate(&summary.bytecode_point).unwrap());
+        let fresh_value = from_scalar(guest_of(VERSION).bytecode().evaluate(&summary.bytecode_point).unwrap());
         gen_verify(kbc(), &child.proof, &summary).expect("the child fits");
         out.tag("fresh");
         let point: Vec<F128> = summary.bytecode_point.iter().copied().map(from_scalar).collect();
@@ -296,7 +296,7 @@ fn export(
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(dir.join(format!("{name}.txt")), out.0).unwrap();
     if let Some(exec_dir) = std::env::var_os("LEANVM_GUEST_EXEC") {
-        let public_input = statement_digest(&claims, &defer);
+        let public_input = statement_digest(VERSION, &claims, None, &defer);
         export_execution(&std::path::Path::new(&exec_dir).join(name), &streams, public_input);
     }
     (claims, node)
@@ -306,7 +306,7 @@ fn export(
 /// the guest's bytecode, the public input, the advice (the installed streams) and the Rust interpreter's
 /// execution.
 fn export_execution(dir: &std::path::Path, streams: &[(String, Vec<Vec<F128>>)], public_input: [F128; 2]) {
-    let program = unified_guest();
+    let program = guest_of(VERSION);
     let exec = lean_vm_core::cpu::execute(program, streams, public_input).expect("the node executes");
     std::fs::create_dir_all(dir).unwrap();
     let table: Vec<u8> = program.stacked_bytecode().iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -330,7 +330,7 @@ const LOG_INV_RATE: usize = lean_vm_core::pcs::TEST_LOG_INV_RATE;
 
 /// The guest's log size.
 fn kbc() -> usize {
-    unified_guest().prog.len().trailing_zeros() as usize
+    guest_of(VERSION).prog.len().trailing_zeros() as usize
 }
 
 fn blob(seed: u64) -> Vec<lean_da::Blob> {

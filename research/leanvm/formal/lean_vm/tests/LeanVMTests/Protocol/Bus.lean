@@ -119,7 +119,7 @@ abbrev busToy : M3Instance where
   padRow := fun _ _ ↦ 0
   boundary := [constBlock .push, countPull, constBlock .pull]
   μ := 2
-  layout := layout
+  layout := layout.toPLayout
   nLines := 0
   publicLines := fun _ ↦ #v[]
   derived := fun _ ↦ none

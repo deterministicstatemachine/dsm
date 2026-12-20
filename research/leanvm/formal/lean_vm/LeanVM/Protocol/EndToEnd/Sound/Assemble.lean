@@ -462,7 +462,8 @@ theorem ringSwitch_shape (claims : List (List E × List E)) :
 def RingOk (layout : Verifier.Layout) (rings : List (E × (List E → E))) : Prop :=
   rings.length = 2 ∧ ∀ c ∈ ringStackClaims layout rings, IsMultilinearFn layout.stackLog c.1
 
-theorem ringOk_of_shape (layout : Verifier.Layout) {claims : List (List E × List E)}
+theorem ringOk_of_shape (layout : Verifier.Layout) (hfit : RingPiecesFit layout)
+    {claims : List (List E × List E)}
     (hc : claims.length = 2) {y : List (E × (List E → E))} (h : RingShape claims y) :
     RingOk layout y := by
   have hy : y.length = 2 := h.1.trans hc
@@ -477,8 +478,8 @@ theorem ringOk_of_shape (layout : Verifier.Layout) {claims : List (List E × Lis
     simp only [ringStackClaims, List.zipWith_cons_cons, List.zipWith_nil_right, List.mem_cons,
       List.not_mem_nil, or_false] at hc
     rcases hc with rfl | rfl
-    · exact isMultilinearFn_ringSwitchClaim _ _ _ _ _
-    · exact isMultilinearFn_ringSwitchClaim _ _ _ _ _
+    · exact isMultilinearFn_ringSwitchClaim _ _ _ _ _ _ hfit.1
+    · exact isMultilinearFn_ringSwitchClaim _ _ _ _ _ _ hfit.2
 
 /-- Every ring claim of two holding is `RingClaims` on the two regions. -/
 theorem ringClaims_of_holds {layout : Verifier.Layout} {rings : List (E × (List E → E))}
@@ -638,7 +639,9 @@ noncomputable def ringPart (hadm : Whir.Admissible (μs prog s) ρ) (W : Word) (
           (by have := hr.2.2.2.2; simp only [maxStackedClaims] at this ⊢; omega))).congr
         (by rw [ringClaims_ringPt r hr.2.1 hr.2.2.2.1]))
       (RingOk (verifierLayout prog s))
-      (fun l y hl ↦ ringOk_of_shape _ rfl (ringSwitch_shape _ l y hl)))
+      (fun l y hl ↦ ringOk_of_shape _
+        (ringPiecesFit_of_pieces _ s.logMem prog.logSize (tableLogs s) (refBlake3 s) rfl) rfl
+        (ringSwitch_shape _ l y hl)))
       (WordShape O prog s ρ W) (fun h₀ l hl hJ ↦
         ⟨keep_commits (moves_ringSwitch _) (fun cs ↦ firstWordC cs = some W) h₀ l hl hJ.1,
           keep_commits (moves_ringSwitch _) (O.ShapeOK₀ (μs prog s) ρ) h₀ l hl hJ.2⟩)

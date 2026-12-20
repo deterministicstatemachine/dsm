@@ -141,7 +141,8 @@ noncomputable def hintNoHeap (h : Hint) : Bool :=
 noncomputable def atomNoHeap (a : Atom) : Bool :=
   Atom.rec (fun _ _ => true) (fun _ _ _ => true) (fun _ _ _ => true) (fun _ _ => true)
     (fun _ _ _ => true) (fun _ _ => true) (fun _ _ _ => true) (fun _ _ _ _ _ => true)
-    (fun _ _ => true) (fun _ _ _ _ => true) (fun _ _ => true) (fun h => hintNoHeap h) (fun _ _ => true) a
+    (fun _ _ => true) (fun _ _ _ _ => true) (fun _ _ => true) (fun _ _ => true) (fun h => hintNoHeap h)
+    (fun _ _ => true) a
 
 /-- **A statement without heap hints whose callees pass `p`**, by the recursors. -/
 noncomputable def quickS (p : String → Bool) (s : Stmt) : Bool :=

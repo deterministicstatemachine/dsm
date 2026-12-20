@@ -105,6 +105,13 @@ structure NodeStatement where
   without a vault step, at most `Vault.vaultSlots` (`AggregateClaims::vaults`). -/
   vaults : List Vault.VaultChain
 
+/-- **The statement's vault chains are the Rust's**: at most `Vault.vaultSlots` of them, as the
+outer verifier checks before it hashes anything (`is_sorted`'s `vaults.len() <= VAULT_SLOTS`,
+`crates/aggregation/src/proof.rs`; `AggregateClaims::from_bytes`, `crates/claims/src/lib.rs`,
+decodes no more), each of the Rust's type (`Vault.VaultChain.WellFormed`). -/
+def NodeStatement.VaultsWellFormed (statement : NodeStatement) : Prop :=
+  statement.vaults.length ≤ Vault.vaultSlots ∧ ∀ v ∈ statement.vaults, v.WellFormed
+
 /-! ## The statement's digest
 
 Each digest is Keccak-256 of its preimage; the preimages are also the inputs of the candidate
@@ -299,19 +306,38 @@ def ChildrenProven (bytecode : List K) (seed : Digest) (witness : NodeWitness) :
     verifyDeferred bytecode seed (statementDigest seed child.statement) child.freshClaim
       child.proof = true
 
-/-- **The deferred claim batches the children's**: without children, the bytecode at the zero
-point; with children, the batching program (`Batch.nodeBatchingProgram`), over Keccak-f[1600],
-accepts the stream of the children's claims (each child's public input, fresh claim and deferred
-claim) and the hints, with the statement's deferred claim as its outcome. Either way the deferred
-claim has the bytecode's shape: the zero point's, or the sumcheck's `log₂ |bytecode|` challenges. -/
+/-- **The deferred claims batch the children's**: without children, the bytecode at the zero
+point and (research build) the matrices at the zero point (`DeferredClaim::leaf`,
+`crates/aggregation/src/deferred.rs`; `main`'s leaf branch, `lean_ethereum.py`: their values the
+outer verifier's to check); with children, the batching program (`Batch.nodeBatchingProgram`), over
+Keccak-f[1600], accepts the stream of the children's claims (each child's public input, fresh
+claims and deferred claims) and the hints, with the statement's deferred claims as its outcome.
+A child's fresh Flock claim is the Flock claims of its verification (`deferredFlockClaims`, the
+deferring verifier's run on its proof) with the matrix part the node takes as advice
+(`Child.flockMatrix`), as the Rust's node builds it (`FreshFlockClaim::of(&summary.flock)`,
+`crates/aggregation/src/node.rs`); its carried matrix claim is its statement's. The hints hold the
+bytecode sumcheck's `log₂ |bytecode|` rounds and the matrix batch's `2 BLAKE3_R1CS_LOG_SIZE`, the
+counts the guest program reads them in (`aggregate_claims`' `bc_sumcheck_msgs` and
+`mat_sumcheck_msgs`, popped as two entries of those fixed lengths, `lean_ethereum.py`): the stream
+alone fixes only their total. Either way the deferred claim has the bytecode's shape: the zero
+point's, or the sumcheck's `log₂ |bytecode|` challenges. -/
 def DeferredClaimBatched (bytecode : List K) (seed : Digest) (statement : NodeStatement)
     (witness : NodeWitness) : Prop :=
-  if witness.children = [] then statement.deferredClaim.HasZeroPoint bytecode
+  if witness.children = [] then
+    statement.deferredClaim.HasZeroPoint bytecode ∧
+      statement.matrixClaim.point = List.replicate (2 * blake3R1csLogSize) 0
   else
     let children : List ChildClaims := witness.children.map fun child ↦
-      ⟨statementDigest seed child.statement, child.freshClaim, child.statement.deferredClaim⟩
+      ⟨statementDigest seed child.statement, child.freshClaim,
+        FreshFlockClaim.ofFlockClaims
+          ((deferredFlockClaims bytecode seed (statementDigest seed child.statement)
+            child.freshClaim child.proof).getD default) child.flockMatrix,
+        child.statement.deferredClaim, child.statement.matrixClaim⟩
+    witness.batchingHints.sumcheckMessages.length = Nat.log2 bytecode.length ∧
+    witness.batchingHints.matrixMessages.length = 2 * blake3R1csLogSize ∧
     Guest.Batch.runBatching (m := Id) keccakF1600
-      (Guest.Batch.nodeBatchingProgram (· = statement.deferredClaim) bytecode children)
+      (Guest.Batch.nodeBatchingProgram (· = ⟨statement.deferredClaim, statement.matrixClaim⟩)
+        bytecode children)
       ⟨Guest.Batch.batchingStream children witness.batchingHints, []⟩ = true
 
 end
@@ -328,12 +354,14 @@ structure SeedStatementAndWitness where
   witness : NodeWitness
 
 /-- **The decoding explains the public input `input`**: its seed and statement have the input's
-digest (the statement is the one the input commits to), and its witness holds that statement's
-claims (`NodeRelation`). `GuestKnowledgeSoundness` (below) says this of what the decoder
-program outputs on every valid execution. -/
+digest (the statement is the one the input commits to), the statement's vault chains are the
+Rust's (`NodeStatement.VaultsWellFormed`: a statement the Rust's claims can be), and its witness
+holds that statement's claims (`NodeRelation`). `GuestKnowledgeSoundness` (below) says this of
+what the decoder program outputs on every valid execution. -/
 def ExplainsPublicInput (guest : LeanIsaProgram) (input : PublicInput)
     (decoding : SeedStatementAndWitness) : Prop :=
   statementDigest decoding.seed decoding.statement = publicInputDigest input ∧
+    decoding.statement.VaultsWellFormed ∧
     NodeRelation (bytecodeWords guest) decoding.seed decoding.statement decoding.witness
 
 /-- **The candidate collisions** of two statements' digests: the pairs of inputs of the three
@@ -353,14 +381,18 @@ def HasCollision (pairs : List (List UInt8 × List UInt8)) : Prop :=
   ∃ p ∈ pairs, p.1 ≠ p.2 ∧ keccak256 p.1 = keccak256 p.2
 
 /-- **The statement's digest binds the seed and the statement**: two statements whose deferred
-claims have the shape of one bytecode and whose digests (under two seeds) are equal are the same
-statement under the same seed, or one of the candidate pairs is a Keccak-256 collision. The shape
-fixes the length of the deferred claim's point, which the digest does not record. Proved by
+claims have the shape of one bytecode, whose vault chains are the Rust's (`VaultsWellFormed`), and
+whose digests (under two seeds) are equal are the same statement under the same seed, or one of the
+candidate pairs is a Keccak-256 collision. The shape fixes the length of the deferred claim's
+point, which the digest does not record; the vault chains enter only through their cells
+(`Vault.vaultCells`: the first `Vault.vaultSlots` chains, each 32-byte field's first 32 bytes, the
+generation's low 16 hexadecimal digits), which record all of a chain of the Rust's type. Proved by
 `LeanVM.Guest.Binding.digest_binds`. -/
 def StatementDigestBinds : Prop :=
   ∀ (bytecode : List K) (seed seed' : Digest) (statement statement' : NodeStatement),
     statement.deferredClaim.HasBytecodeShape bytecode →
     statement'.deferredClaim.HasBytecodeShape bytecode →
+    statement.VaultsWellFormed → statement'.VaultsWellFormed →
     statementDigest seed statement = statementDigest seed' statement' →
     (seed = seed' ∧ statement = statement') ∨
       HasCollision (collisionCandidates seed statement seed' statement')
@@ -436,19 +468,56 @@ instance : MachineEncoding Da.MatrixWitness :=
 instance : MachineEncoding NodeClaims :=
   ⟨fun c ↦ .constructor 0 [encodeValue c.xmss, encodeValue c.sphincs, encodeValue c.daDigest]⟩
 
+/-- A byte: its number. -/
+instance : MachineEncoding UInt8 := ⟨fun x ↦ .nat x.toNat⟩
+
+instance : MachineEncoding DeferredMatrixClaim :=
+  ⟨fun c ↦ .constructor 0 [encodeValue c.point, encodeValue c.a, encodeValue c.b]⟩
+
+instance : MachineEncoding Vault.VaultChain :=
+  ⟨fun v ↦ .constructor 0 [encodeValue v.vaultId, encodeValue v.rFirst, encodeValue v.rLast,
+    encodeValue v.generation, encodeValue v.externalCommitment, encodeValue v.attemptKey,
+    encodeValue v.opDigest, encodeValue v.parent]⟩
+
+instance : MachineEncoding Vault.StateLeaf :=
+  ⟨fun l ↦ .constructor 0 [encodeValue l.ownerGenesis, encodeValue l.ownerDeviceId,
+    encodeValue l.createPosition, encodeValue l.releasePolicy, encodeValue l.storageSetId,
+    encodeValue l.generation, encodeValue l.reserveA, encodeValue l.reserveB]⟩
+
+/-- A step's kind: a constructor of tag `0`, `1`, `2` for a swap, a close, a release (its three
+fields). -/
+instance : MachineEncoding Vault.Kind where
+  encodeValue
+    | .swap => .constructor 0 []
+    | .close => .constructor 1 []
+    | .release terms verdictCell outcome =>
+      .constructor 2 [encodeValue terms, encodeValue verdictCell, encodeValue outcome]
+
+instance : MachineEncoding Vault.StepWitness :=
+  ⟨fun w ↦ .constructor 0 [encodeValue w.vaultId, encodeValue w.state, encodeValue w.tokenA,
+    encodeValue w.tokenB, encodeValue w.feeBps, encodeValue w.inIsA, encodeValue w.amountIn,
+    encodeValue w.amountOut, encodeValue w.kind, encodeValue w.traderGenesis,
+    encodeValue w.traderDeviceId, encodeValue w.relationshipBase,
+    encodeValue w.relationshipPresent, encodeValue w.externalCommitment, encodeValue w.attempt,
+    encodeValue w.statePath, encodeValue w.relationshipPath, encodeValue w.rPrev]⟩
+
 instance : MachineEncoding NodeStatement :=
-  ⟨fun s ↦ .constructor 0 [encodeValue s.claims, encodeValue s.deferredClaim]⟩
+  ⟨fun s ↦ .constructor 0 [encodeValue s.claims, encodeValue s.deferredClaim,
+    encodeValue s.matrixClaim, encodeValue s.vaults]⟩
 
 instance : MachineEncoding Child :=
-  ⟨fun c ↦ .constructor 0 [encodeValue c.statement, encodeValue c.freshClaim, encodeValue c.proof]⟩
+  ⟨fun c ↦ .constructor 0 [encodeValue c.statement, encodeValue c.freshClaim,
+    encodeValue c.flockMatrix, encodeValue c.proof]⟩
 
 instance : MachineEncoding BatchingHints :=
   ⟨fun h ↦ .constructor 0 [encodeValue h.lambdaGrindNonce, encodeValue h.sumcheckMessages,
-    encodeValue h.finalBytecodeValue]⟩
+    encodeValue h.finalBytecodeValue, encodeValue h.matrixGrindNonce, encodeValue h.matrixMessages,
+    encodeValue h.finalMatrixValues]⟩
 
 instance : MachineEncoding NodeWitness :=
   ⟨fun w ↦ .constructor 0 [encodeValue w.children, encodeValue w.xmssSignatures,
-    encodeValue w.sphincsSignatures, encodeValue w.daMatrix, encodeValue w.batchingHints]⟩
+    encodeValue w.sphincsSignatures, encodeValue w.daMatrix, encodeValue w.batchingHints,
+    encodeValue w.vault]⟩
 
 instance : MachineEncoding SeedStatementAndWitness :=
   ⟨fun decoding ↦ .constructor 0 [encodeValue decoding.seed, encodeValue decoding.statement,

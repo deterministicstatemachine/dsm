@@ -5,7 +5,7 @@
 extern crate stable_lean_vm_core as lean_vm_core;
 
 use isa::Program;
-use lean_vm_core::cpu::{ExecError, ProveError, prove, verify};
+use lean_vm_core::cpu::{ExecError, ProveError, prove, prove_padding_compressions, prove_padding_wires, verify};
 use primitives::field::F128;
 use std::collections::BTreeMap;
 use verifier::blake3::{IV, compress, limb};
@@ -225,9 +225,122 @@ fn two_block_chunk_chains_as_blake3() {
     prove_and_verify(&p, digest_cells(&h), 2);
 }
 
+/// The cells of `W ‖ X ‖ Y` (six, `w` first) holding the bytes 0..64 from byte `s`, other bytes around them.
+fn shifted_source(s: usize) -> [F128; 6] {
+    let mut src = [0xA5u8; 96];
+    for (p, byte) in src[s..s + 64].iter_mut().enumerate() {
+        *byte = p as u8;
+    }
+    std::array::from_fn(|c| {
+        let w: Vec<u32> =
+            src[16 * c..16 * c + 16].chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        cell(&w)
+    })
+}
+
+/// One compression of a zero message with `w`, `x`, `y` placed at the shift `MD` selects; the program asserts the
+/// digest by writing it to the public input.
+fn shifted_program(s: usize, selector: usize) -> Program {
+    let source = r#"
+from snark_lib import *
+
+def main():
+    z = StackBuf(2)
+    iv = StackBuf(2)
+    out = StackBuf(2)
+    x = StackBuf(2)
+    y = StackBuf(2)
+    w = StackBuf(2)
+    z[0] = 0
+    z[1] = 0
+    iv[0] = CV0
+    iv[1] = CV1
+    w[0] = S0
+    w[1] = S1
+    x[0] = S2
+    x[1] = S3
+    y[0] = S4
+    y[1] = S5
+    blake3(z, z, iv, MD, out, x=x, y=y, w=w)
+    public = GEN ** 0
+    public[1] = out[0]
+    public[GEN] = out[1]
+    return
+"#;
+    let iv = digest_cells(&IV);
+    let src = shifted_source(s);
+    let flags = CHUNK_START | CHUNK_END | ROOT;
+    program(
+        source,
+        &[
+            ("CV0", iv[0]),
+            ("CV1", iv[1]),
+            ("S0", src[0]),
+            ("S1", src[1]),
+            ("S2", src[2]),
+            ("S3", src[3]),
+            ("S4", src[4]),
+            ("S5", src[5]),
+            ("MD", md(0, 64 | ((selector ^ 7) as u32) << 8, flags)),
+        ],
+    )
+}
+
+/// Every shift, proved and checked: the 64 bytes of `w ‖ x ‖ y` from byte `s` are the bytes 0..64, so the digest is
+/// `blake3(0..64)` at every one. The same cells under any other shift are no run of that digest, and an honest proof
+/// under one shift is no proof of the program with another.
+#[test]
+fn every_shift_hashes_the_bytes_it_selects() {
+    let seq: Vec<u8> = (0u8..64).collect();
+    let public = digest_cells(&compress(&IV, &words(&seq), 0, 64, CHUNK_START | CHUNK_END | ROOT));
+    let mut proofs = Vec::new();
+    for s in 0..16 {
+        let p = shifted_program(s, s);
+        let (proof, _) = prove_and_verify(&p, public, 1);
+        proofs.push((p, proof));
+        for other in (0..16).filter(|&o| o != s) {
+            match prove(&shifted_program(s, other), &[], public, 1) {
+                Err(ProveError::Execution(ExecError { .. })) => {}
+                result => panic!("bytes at shift {s} read at shift {other}: {:?}", result.map(|_| ())),
+            }
+        }
+    }
+    // The shift is the program's: a proof made at one shift does not verify against the program of another, whose
+    // metadata differs only in the selector.
+    for s in [0usize, 7, 15] {
+        let other = shifted_program(s, (s + 1) % 16);
+        assert!(verify(&other, &public, &proofs[s].1).is_err(), "shift {s}'s proof accepted for another shift");
+    }
+}
+
 /// `n` chained one-block hashes, padded to a power of two of Flock instances; every tampered stream position tried is
 /// refused, in Flock's part of the proof and around it.
 fn chain(n: usize, tamper: bool) {
+    let (p, public) = chain_program(n);
+    let (proof, summary) = prove_and_verify(&p, public, n);
+    if tamper {
+        let flock = summary.flock_scalars.clone();
+        let positions = [
+            flock.start,
+            flock.start + 70,
+            (flock.start + flock.end) / 2,
+            flock.end - 1,
+            flock.start - 1,
+            flock.end,
+        ];
+        for at in positions {
+            let mut bad = proof.clone();
+            bad.stream[at] = verifier::E::new(bad.stream[at].c0 ^ 1, bad.stream[at].c1);
+            assert!(
+                verify(&p, &public, &bad).is_err(),
+                "stream position {at} tampered ({flock:?})"
+            );
+        }
+    }
+}
+
+/// The program of `n` chained one-block hashes, and its public input: the last digest.
+fn chain_program(n: usize) -> (Program, [F128; 2]) {
     let flags = CHUNK_START | CHUNK_END | ROOT;
     let x0: [u32; 8] = std::array::from_fn(|i| 0x0101_0101u32.wrapping_mul(i as u32 + 1));
     let mut x = x0;
@@ -251,27 +364,89 @@ fn chain(n: usize, tamper: bool) {
     .map(|(k, v)| (k.to_string(), v))
     .collect();
     let ast = parse_with_replacements(CHAIN, &replacements).expect("parse zkDSL program");
-    let p = Program::from(compile(&ast));
-    let public = digest_cells(&x);
-    let (proof, summary) = prove_and_verify(&p, public, n);
-    if tamper {
-        let flock = summary.flock_scalars.clone();
-        let positions = [
-            flock.start,
-            flock.start + 70,
-            (flock.start + flock.end) / 2,
-            flock.end - 1,
-            flock.start - 1,
-            flock.end,
-        ];
-        for at in positions {
-            let mut bad = proof.clone();
-            bad.stream[at] = verifier::E::new(bad.stream[at].c0 ^ 1, bad.stream[at].c1);
-            assert!(
-                verify(&p, &public, &bad).is_err(),
-                "stream position {at} tampered ({flock:?})"
-            );
+    (Program::from(compile(&ast)), digest_cells(&x))
+}
+
+/// The table's two committed pieces at every size the second takes, with the rows at each edge of it: one row, a
+/// table at its least height, the last row a second piece holds and the first it does not, and a full table.
+#[test]
+fn every_second_piece_proves() {
+    for n in [1usize, 4, 5, 6, 7, 8, 17, 20, 21, 24, 25, 32, 33, 40, 41, 48, 49, 64] {
+        let height = n.next_power_of_two().trailing_zeros().max(3) as usize;
+        let [first, second] = verifier::layout::blake3_pieces(n as u64, height);
+        assert!(n <= (1 << first) + (1 << second));
+        chain(n, false);
+    }
+}
+
+/// The verifier's layout of a table of 300 rows: every `BLAKE3` column and q_flock in two pieces that tile the rows
+/// from row 0, 256 then 64, a value limb's pieces being its slot of q_flock's; every other column in one piece.
+#[test]
+fn a_blake3_column_sits_in_two_pieces() {
+    use verifier::layout::{
+        BLAKE3_COLUMNS, GLOBAL_COLUMN_BASES, N_TABLES, OP_BLAKE3, QFLOCK, QFLOCK_SLOT_BITS, build_layout, qflock_slot,
+    };
+    let (p, _) = chain_program(1);
+    let mut rows = [1u64; N_TABLES];
+    rows[OP_BLAKE3] = 300;
+    let bytecode = p.bytecode();
+    let layout = build_layout(bytecode, 10, &rows).expect("a layout");
+    let (first, second) = (8, 6);
+    let base = GLOBAL_COLUMN_BASES[OP_BLAKE3];
+    let blake3 = |column: usize| column == QFLOCK || (base..base + BLAKE3_COLUMNS.len()).contains(&column);
+    for (column, pieces) in layout.pieces.iter().enumerate() {
+        if !blake3(column) {
+            assert!(pieces.len() <= 1 && pieces.iter().all(|piece| piece.base == 0));
+            continue;
         }
+        let slots = if column == QFLOCK { QFLOCK_SLOT_BITS } else { 0 };
+        assert_eq!(pieces.len(), 2);
+        assert_eq!((pieces[0].base, pieces[1].base), (0, 1 << first));
+        assert_eq!(pieces[0].placement.variables, first + slots);
+        assert_eq!(pieces[1].placement.variables, second + slots);
+        if let Some(slot) = qflock_slot(column) {
+            for (piece, carrier) in pieces.iter().zip(&layout.pieces[QFLOCK]) {
+                let offset = carrier.placement.index + ((slot as u64) << piece.placement.variables);
+                assert_eq!(piece.placement.index, offset);
+            }
+        }
+    }
+    // The stack is what the pieces take: 320 rows of the table, not 512.
+    let mut full = rows;
+    full[OP_BLAKE3] = 512;
+    let words = |rows: &[u64]| {
+        let layout = build_layout(bytecode, 10, rows).expect("a layout");
+        let blocks = layout.pieces.iter().enumerate().filter(|(column, _)| qflock_slot(*column).is_none());
+        blocks.flat_map(|(_, pieces)| pieces).map(|piece| 1u64 << piece.placement.variables).sum::<u64>()
+    };
+    let width = (BLAKE3_COLUMNS.len() - verifier::layout::BLAKE3_SLOTS.len() + (1 << QFLOCK_SLOT_BITS)) as u64;
+    assert_eq!(words(&full) - words(&rows), width * (512 - 320));
+}
+
+/// A prover whose padding instances are compressions, constant wire 1, and whose bus is forged to match them, is
+/// refused wherever a padding instance is committed, and by Flock's lincheck: the verifier's claim on the constant
+/// wire is that of the announced rows alone. Where the rows fill the table there is no padding instance to forge,
+/// and the proof is the honest one.
+#[test]
+fn a_compression_in_a_padding_instance_is_refused() {
+    for (n, forged) in [(300, true), (4, true), (5, true), (6, true), (7, true), (8, false), (17, true), (20, true), (64, false)] {
+        let (p, public) = chain_program(n);
+        let (proof, _) = prove_padding_compressions(&p, &[], public, 1).expect("the malicious prover proves");
+        let refusal = verify(&p, &public, &proof).err();
+        assert_eq!(refusal, forged.then_some(verifier::VerifierError::FlockLincheckTerminal), "{n} rows");
+    }
+}
+
+/// The same prover, its padding instances' constant wire left zero as the verifier's claim on it has it: the
+/// instances are not zero, which no instance with a zero constant wire may be, and the verifier refuses the proof
+/// wherever a padding instance is committed.
+#[test]
+fn a_padding_instance_with_no_constant_wire_is_refused_unless_zero() {
+    for (n, forged) in [(300, true), (4, true), (5, true), (7, true), (8, false), (17, true), (20, true), (64, false)] {
+        let (p, public) = chain_program(n);
+        let (proof, _) = prove_padding_wires(&p, &[], public, 1).expect("the malicious prover proves");
+        let refusal = verify(&p, &public, &proof).err();
+        assert_eq!(refusal, forged.then_some(verifier::VerifierError::FlockLincheckTerminal), "{n} rows");
     }
 }
 

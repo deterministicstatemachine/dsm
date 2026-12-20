@@ -108,7 +108,7 @@ theorem headH_ret {vs : List V} {ss : List Stmt} (h : headStepH P i oc od of tab
 /-- A call site: the callee's entry the destination, the rest at the site's return pc. -/
 theorem headH_call {f : String} {args rets : List V} {ss : List Stmt} (h : headStepH P i oc od of tabs zs = some r)
     (hz : zs.cur = .call f args rets :: ss) :
-    P.X.nzAt oc = true ∧ ∃ s t c o, P.X.siteAt of args rets = some s ∧ P.X.pcAt od = some t ∧ P.X.entOk t f = true ∧
+    P.X.nzAt oc = true ∧ ∃ s t c o, P.X.siteAt of f args rets = some s ∧ P.X.pcAt od = some t ∧ P.X.entOk t f = true ∧
       P.nL (zs.next ss) = some c ∧ P.X.fwdOff i s.r = some o ∧ r = (none, [(o, c)]) := by
   simp only [headStepH, hz] at h
   split at h
@@ -126,7 +126,7 @@ theorem headH_callIf {c : V} {f : String} {args : List V} {ss : List Stmt} (h : 
     (hz : zs.cur = .callIf c f args :: ss) :
     P.X.locAt c.idx = oc ∧ ∃ t ca, P.X.pcAt od = some t ∧ P.X.entOk t f = true ∧ P.nL (zs.next ss) = some ca ∧
       r = (some ca, []) ∧ ((P.X.nextAt of = true ∧ retNil ca.pos = true) ∨
-        (P.X.nextAt of = false ∧ ∃ s, P.X.siteAt of args [] = some s ∧ s.r = P.X.entry + i + 1)) := by
+        (P.X.nextAt of = false ∧ ∃ s, P.X.siteAt of f args [] = some s ∧ s.r = P.X.entry + i + 1)) := by
   simp only [headStepH, hz] at h
   cases hb : Nat.beq (P.X.locAt c.idx) oc <;> simp only [hb, Bool.cond_true, Bool.cond_false] at h
   · cases h
@@ -153,7 +153,7 @@ theorem headH_callIf {c : V} {f : String} {args : List V} {ss : List Stmt} (h : 
 return pc. -/
 theorem headH_dispatch {x : V} {fs : List String} {args rets : List V} {ss : List Stmt}
     (h : headStepH P i oc od of tabs zs = some r) (hz : zs.cur = .dispatch x fs args rets :: ss) :
-    P.X.nzAt oc = true ∧ od ≠ 0 ∧ ∃ s c o, P.X.siteAt of args rets = some s ∧ s.tgt = od ∧
+    P.X.nzAt oc = true ∧ od ≠ 0 ∧ ∃ s c o, P.X.siteAt of "" args rets = some s ∧ s.tgt = od ∧
       P.nL (zs.next ss) = some c ∧ P.X.fwdOff i s.r = some o ∧ r = (none, [(o, c)]) := by
   simp only [headStepH, hz] at h
   split at h

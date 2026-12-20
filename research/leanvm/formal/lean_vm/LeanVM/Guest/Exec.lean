@@ -533,6 +533,7 @@ theorem nonJump_holds (hκ : κ ≤ 32) (hp : F.pows.Ok) {pc : ℕ} {st : St} {i
     · intro x hx
       simp at hx
   | keccak => exact ⟨fun x hx ↦ by simp [nonJump] at hx, hst.1, hst.2.1⟩
+  | blake3 => exact ⟨fun x hx ↦ by simp [nonJump] at hx, hst.1, hst.2.1⟩
   | jump => exact absurd hh id
 
 theorem St.Holds.push {st : St} (hst : St.Holds L fp st) {env : Trie Sym}

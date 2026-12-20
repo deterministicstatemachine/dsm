@@ -254,7 +254,14 @@ execution is
 $3\cdot 2^{\kappa} + 2^{\ell} + 13h_{\mathrm{xor}} + 13h_{\mathrm{mul}} + 7h_{\mathrm{set}} +
 14h_{\mathrm{deref}} + 14h_{\mathrm{jump}} + 28k + 2^6 k$, where $2^\kappa$ is the memory size,
 $2^\ell$ the bytecode size, $h_{op}$ the least power of two at least the number of executed
-instructions of opcode $op$, and $k$ the same for \texttt{KECCAK}, at least $2^9$.
+instructions of opcode $op$, and $k$ the same for \texttt{KECCAK}, at least $2^9$. In this
+research build, which has a \texttt{BLAKE3} instruction, the committed size has one more term,
+$(28 + 2^8)\,(2^{p_0} + 2^{p_1})$: the \texttt{BLAKE3} table's columns and its Flock witness are
+committed in two pieces of $2^{p_0}$ and $2^{p_1}$ rows (\lean{blake3Pieces};
+\texttt{blake3\_pieces}, \texttt{crates/verifier/src/layout.rs}), where, for $n$ executed
+\texttt{BLAKE3} instructions and $2^h$ the least power of two at least $n$, at least $2^3$,
+$p_0 = h - 1$ and $p_1 = h - 1 - j$, with $j = 0$ if $n = 2^h$ and otherwise the largest $j \le 2$
+with $n < 2^{p_0} + 2^{p_1}$.
 
 \paragraph{The proof on the wire.} The end statements are about the structured proof. On the wire
 a proof travels as bytes, its one encoding (\lean{crates/verifier/src/wire.rs}), each phase's
@@ -451,7 +458,7 @@ slots of $16$ words of $\mathbb{F} = \mathrm{GF}(2^{64})$, so $2^{23}$ words
 (\lean{bytecode_length}, in \lean{lean_vm}). Below, $H$ is Keccak-256 and
 $\mathbb{E} = \mathbb{F}[y]/(y^2+xy+1)$, the field of $2^{128}$ elements. Its \emph{deployed seed}
 \[
-iv_G = \mathrm{IV}(B) = H(\mathit{TAG} \,\|\, \bar B), \qquad \mathit{TAG} = \texttt{leanvm-v1}
+iv_G = \mathrm{IV}(B) = H(\mathit{TAG} \,\|\, \bar B), \qquad \mathit{TAG} = \texttt{leanvm-e1}
 \]
 (\lean{deployedSeed}, \lean{fiatShamirIvWith}, \texttt{crates/verifier/src/layout.rs},
 \texttt{bytecode.rs}), the hash of the proof system's $9$-byte version tag and the bytecode's
@@ -480,15 +487,20 @@ satisfies $\widehat{B}(\zeta) = v$ (\lean{DeferredBytecodeClaim.HoldsWithShape})
 \paragraph{The statement's digest} under a seed $\sigma$ (\lean{statementDigest},
 \texttt{crates/aggregation/src/statement.rs}) is
 \[
-\mathrm{dig}_\sigma(s) = H\big(\sigma \,\|\, H(\enc(\Cx)) \,\|\, H(\enc(\Cs)) \,\|\, \mathit{da} \,\|\, \enc(c)\big),
+\mathrm{dig}_\sigma(s) = H\big(\sigma \,\|\, H(\enc(\Cx)) \,\|\, H(\enc(\Cs)) \,\|\, \mathit{da} \,\|\, \enc(\mathit{vc}) \,\|\, \enc(c) \,\|\, \enc(m)\big),
 \]
 where $\enc(\Cx)$ concatenates, per claim, the key's bytes, a leanXMSS key's root ($16$ bytes)
 then its parameter ($16$), and the message ($32$); $\enc(\Cs)$ likewise, a leanSPHINCS key's bytes
 being $\mathrm{PK.seed}$ then $\mathrm{PK.root}$ (\lean{claimListDigest},
 \texttt{crates/aggregation/src/statement.rs}); and $\enc(c)$ is the $16$-byte encodings of
-$z_1, \dots, z_{23}, v$. The lists' lengths are bound by Keccak's padding;
+$z_1, \dots, z_{23}, v$; in the research build, $\mathit{vc}$ is the vault chains' $32$ cells
+(\lean{Vault.vaultCells}: the first two chains, each $32$-byte field's first $32$ bytes and the
+generation's low $16$ hexadecimal digits, a marker $1$, zeros for an empty slot) and $m$ the
+deferred matrix claim's point and two values. The lists' lengths are bound by Keccak's padding;
 the deferred claim's encoding carries no length, so deferred claims are told apart only at one
-shape. The guest program's public input is this $32$-byte digest.
+shape. The vault cells record all of a statement whose vault chains are the Rust's
+(\lean{NodeStatement.VaultsWellFormed}: at most two, as the outer verifier checks before it hashes
+them, \texttt{is\_sorted}; each $32$-byte field of $32$ bytes, the generation below $2^{64}$). The guest program's public input is this $32$-byte digest.
 
 The seed $\sigma$ is the Fiat-Shamir IV with which $G$ verifies its children's proofs, meant to be
 proofs of $G$ itself (the deferring verifier reads $G$'s bytecode only through its length, so it
@@ -498,11 +510,12 @@ $\sigma = iv_G$.
 
 \paragraph{A witness} $w$ (\lean{NodeWitness}) consists of
 \begin{itemize}
-\item a list of \emph{children}, each a statement $s_i$, a proof $p_i$, and a \emph{fresh} claim
-$f_i = (\zeta_i, v_i)$ on the bytecode, the evaluation the child's proof leaves to be checked;
+\item a list of \emph{children}, each a statement $s_i$, a proof $p_i$, a \emph{fresh} claim
+$f_i = (\zeta_i, v_i)$ on the bytecode, the evaluation the child's proof leaves to be checked, and
+(research build) the matrix part of its Flock lincheck, which the node takes as advice and defers;
 \item the \emph{raw signatures}, leanXMSS and leanSPHINCS, each with the claim it signs;
 \item optionally, one LeanDA matrix the node checks directly, with the DA claim it opens;
-\item the \emph{batching hints}: a proof of work's nonce, the round messages of one sumcheck, and a final value.
+\item the \emph{batching hints}: a proof of work's nonce, the round messages of one sumcheck, and a final value; in the research build also the matrix batch's nonce, its sumcheck's round messages, and two final values.
 \end{itemize}
 
 \subsection{What one node establishes}
@@ -524,15 +537,31 @@ reaches, it does not evaluate $\widehat{B}$ there but requires that point and va
 $f_i$ (\lean{claimedBytecodeValue}). It runs on the real Keccak-256 and Keccak-f[1600], the ones the guest program
 computes.
 \item The deferred claim batches the children's (\lean{DeferredClaimBatched}). With no children, its
-point is all-zero (its value is left to the outer verifier); otherwise $\mathrm{batch}\big(
-(\mathrm{dig}_\sigma(s_i), f_i, c_i)_i, \text{hints}\big) = c$ (\lean{nodeBatchingProgram} run by
-\lean{runBatching}; \lean{batch} in \lean{lean_vm}), with $c_i$ the deferred claim of $s_i$. The
+point is all-zero (its value is left to the outer verifier), and so is the deferred matrix claim's;
+otherwise $\mathrm{batch}\big(
+(\mathrm{dig}_\sigma(s_i), f_i, \phi_i, c_i, m_i)_i, \text{hints}\big) = (c, m)$ (\lean{nodeBatchingProgram} run by
+\lean{runBatching}; \lean{batch} in \lean{lean_vm}), with $c_i$ and $m_i$ the deferred claims of
+$s_i$ and, in the research build, $\phi_i$ the child's fresh Flock claim (\lean{FreshFlockClaim}):
+the claims Flock's reduction leaves in the deferring verifier's run on $p_i$
+(\lean{deferredFlockClaims}) with the advice as its matrix part. The
 batching is a Fiat-Shamir transcript on Keccak-f[1600], seeded from the hash of the label
 \texttt{leanvm/recursion-aggregation/v1}: it absorbs the number of children, then each child's
 digest and two claims; checks a proof of work of \lean{batchLambdaGrindBits} bits, $\mathrm{grinding\_bits}(2 \cdot 16 - 1) = 2$ for at most \lean{maxRecursions} $= 16$ children (the hints carry its nonce only when it is of nonzero bits, \lean{lambdaGrindNonceCells}), and squeezes one challenge $\lambda \in \mathbb{E}$, whose powers batch the
 claims (\lean{lambdaPowers}); and runs one degree-$2$ sumcheck, whose rounds grind $\mathrm{grinding\_bits}(2) = 0$ bits and so send no nonce (\lean{sumcheckRoundCells}), reducing
 $\sum_i (\lambda^{2i} v_i + \lambda^{2i+1} v'_i)$, with $v_i$
 the value of $f_i$ and $v'_i$ that of $c_i$, to one claim on $\widehat{B}$ at a new point.
+In the research build the matrix batch follows (\texttt{matrix\_batch},
+\texttt{crates/aggregation/src/deferred.rs}): a proof of work of \lean{matrixLambdaGrindBits} bits,
+$\mathrm{grinding\_bits}(3 \cdot 16 - 1) = 3$, one challenge $\lambda_m$, and one degree-$2$
+sumcheck over the $2 \cdot 14$ variables of Flock's matrices $A_0, B_0$, rows first, reducing
+$\sum_i \lambda_m^{3i}(\phi_i.\mathrm{matrix} + \lambda_m a_i + \lambda_m^2 b_i)$, with $(a_i, b_i)$
+the values of $m_i$, to $A_0$'s and $B_0$'s values $a, b$ at one point, against each claim's weights
+there (\lean{matrixBatchedWeights}: a fresh claim's $U(r_{\mathrm{row}})W(r_{\mathrm{col}})$, with
+coefficients $1$ and its $\alpha$, a carried one's $\mathrm{eq}$). The final values are hints the
+Rust and $G$ do not absorb; the program reads them after the last challenge, where their absorption
+changes nothing it samples. The hints hold the bytecode sumcheck's $23$ rounds and the matrix
+batch's $2 \cdot 14$, the counts in which $G$ reads them (two entries of fixed lengths,
+\texttt{bc\_sumcheck\_msgs} and \texttt{mat\_sumcheck\_msgs}); the stream alone fixes only their total.
 Either way $s$'s deferred claim has the bytecode's shape: its point has $23$ coordinates
 (\lean{DeferredBytecodeClaim.HasBytecodeShape}), the zero point's or the sumcheck's challenges.
 \end{enumerate}
@@ -565,11 +594,13 @@ and a probability.
 every valid execution $t$ of $G$ on any public input $x$, the decoder program $D$ outputs, within
 its budget, a seed $\sigma'$, a statement $s'$ and a witness $w'$ with
 \[
-\mathrm{dig}_{\sigma'}(s') = x \qquad\text{and}\qquad \mathrm{NodeRel}(B, \sigma', s', w').
+\mathrm{dig}_{\sigma'}(s') = x, \qquad s' \text{ well-formed}, \qquad\text{and}\qquad \mathrm{NodeRel}(B, \sigma', s', w'),
 \]
+$s'$ well-formed meaning its vault chains are the Rust's (\lean{NodeStatement.VaultsWellFormed}).
 \item \textbf{The digest binds} (\lean{StatementDigestBinds}). Let $(\sigma, s)$ and $(\sigma_0, s_0)$
-be seeds and statements whose deferred claims have the bytecode's shape. If
-$\mathrm{dig}_\sigma(s) = \mathrm{dig}_{\sigma_0}(s_0)$, then $(\sigma, s) = (\sigma_0, s_0)$, or
+be seeds and statements whose deferred claims have the bytecode's shape and whose vault chains
+are the Rust's (\lean{NodeStatement.VaultsWellFormed}). If
+$\mathrm{dig}_\sigma(s) = \mathrm{dig}_{\sigma_0}(s_0)$, then $\sigma = \sigma_0$ and $s = s_0$, or
 Keccak-256 collides on one of three pairs of inputs (\lean{collisionCandidates}): those of the
 outer hash, of $H(\enc(\Cx))$ and of $H(\enc(\Cs))$. The DA digest enters the outer input as it
 is, so it needs no pair of its own.
@@ -585,7 +616,8 @@ $\mathrm{NodeRel}(B, \sigma', s', w')$ (\lean{lean_vm} proves this for its
 with $(\sigma_0, s_0) = (iv_G, s)$ then gives \lean{AggregateSound} (from the fields alone,
 \lean{LeanVM.corollaries_of_theorems}, \lean{lean_vm}): except with probability $\varepsilon(Q)$, if
 the verifier accepts a proof of $G$ on $\mathrm{dig}_{iv_G}(s)$, for any $s$ whose deferred claim
-holds (\lean{DeferredBytecodeClaim.HoldsWithShape}, as the outer verifier checks), the extracted execution $t$
+holds (\lean{DeferredBytecodeClaim.HoldsWithShape}, as the outer verifier checks) and whose vault
+chains are the Rust's (\lean{NodeStatement.VaultsWellFormed}, as it checks too), the extracted execution $t$
 \emph{explains} $s$
 (\lean{ExplainsStatement}):
 \begin{itemize}
@@ -595,6 +627,46 @@ three pairs.
 \end{itemize}
 For one execution and \lean{lean_vm}'s decoder \lean{decode}, steps 2 and 3 together are
 \lean{decode_binds} (\lean{lean_vm}).
+
+\lean{RootChecked} (research build, a definition only, in \lean{Corollaries.lean}) is the root's event
+with both recomputes the outer verifier does (\texttt{DeferredClaim::recompute} in
+\texttt{crates/aggregation/src/proof.rs}): the proof accepted on $\mathrm{dig}_{iv_G}(s)$, the vault
+chains the Rust's, the bytecode claim holding (\lean{DeferredBytecodeClaim.HoldsWithShape}) and the
+matrix claim holding (\lean{DeferredMatrixClaim.Holds}). \lean{AggregateSound}'s event takes the
+first only, and is unchanged; no end statement uses \lean{RootChecked} yet.
+
+Also in \lean{Corollaries.lean}, research build, definitions only, for a cross-level theorem in a
+relativized model (route R): the guest's execution semantics over a permutation $p$ in place of
+Keccak-f[1600] (\lean{executeWithP}, \lean{runP}, \lean{ValidExecutionP}: every instruction as
+before, \texttt{KECCAK}'s output $p$ of its input; at $p$ = Keccak-f[1600] these are today's
+semantics, proved equal in \lean{lean_vm}, \lean{validExecutionP_keccakF1600}); validity as far as
+the lazily sampled $\pi$ is recorded (\lean{ValidExecutionLogged}); the ideal and the deployed
+cross-level experiments; an assumption \lean{KeccakInstantiation}, \emph{never proved}, that the
+deployed experiment's failure probability exceeds the ideal one's by at most $\delta$ for adversaries
+of bounded size (no $\delta$ is claimed, and no standard falsifiable assumption on Keccak is known to
+imply it for recursive Fiat-Shamir); and three open drafts, \lean{ExtractionWellFounded} (extracted
+children rank strictly below their parents outside a guessed permutation value, \lean{GuessedLink}:
+a fresh draw of the permutation landing on a sponge's capacity or on a digest carried as data, or
+eight challenges of a parent's bytecode point already at their fixed positions in block $5$ of its
+statement digest's sponge before they are drawn, \lean{StatementPointGuessed}; a node's rank is its
+statement digest's last query, so the order needs only the parent's batching and digest sponges,
+neither the child's transcript nor the parent's trace commitment; the point term,
+$Q'^9\cdot 2^{-1034}$, leaves \lean{crossLevelBound} below $2^{-32}$ for $Q'\le 2^{91}$ and below
+$1$ for $Q'\le 2^{114}$),
+\lean{CrossLevelSoundIdeal} (bound \lean{crossLevelBound}, no assumption) and
+\lean{CrossLevelSoundKeccak} (bound plus $\delta$, under \lean{KeccakInstantiation}). Their event
+explains every extracted node over $p$: the node relation over $p$ (\lean{NodeRelationP}, every hash
+it reads, the signature verifiers', the DA digest and commitment, the children's digests, the
+deferring verifier and the batching's sponge, over $p$), the seed over $p$ (\lean{deployedSeedP}),
+and the digest over $p$ (\lean{statementDigestP}, its claim lists' digests over $p$ too); and its
+root check is over $p$ (\lean{RootCheckedP}, the outer verifier's recompute of the digest Keccak-256
+over $\pi$ in the ideal model, the deployed Keccak-256 at $p$ = Keccak-f[1600]). Each is today's
+definition at $p$ = Keccak-f[1600], proved in \lean{lean_vm} (\lean{nodeRelationP_keccakF1600},
+\lean{explainsStatementP_keccakF1600}, \lean{rootCheckedP_keccakF1600}). Outside the deployed event,
+the root's decoding explains the root's statement as \lean{AggregateSound} asks
+(\lean{explainsStatement_of_crossLevelExplained_keccak}); the two are probabilities in different
+experiments, so neither implies the other, and \lean{AggregateSound} stays. None is an end
+statement, and none is proved.
 
 Two Keccaks meet here. The verifier of step 1 runs on $\pi$: Keccak-256 is the sponge over $\pi$,
 Keccak-f is $\pi$, and its transcript starts from the IV computed over $\pi$, while the digest's
@@ -671,8 +743,8 @@ unfolds to.
 
 \paragraph{The batching on its own} (\lean{BatchingSound}). The batching of \lean{NodeRelation}'s fourth
 condition is also proved sound as a verifier in its own right, in the RPM: Keccak-256 is the sponge
-over $\pi$, Keccak-f is $\pi$, and it accepts when the sumcheck closes and the claim it outputs
-holds of $\widehat{B}$ (\lean{runBatching} of \lean{boundedBatchingProgram}). Fix a bytecode $B$ of power-of-two
+over $\pi$, Keccak-f is $\pi$, and it accepts when its sumchecks close (in the research build the
+matrix batch's too) and the bytecode claim it outputs holds of $\widehat{B}$ (\lean{runBatching} of \lean{boundedBatchingProgram}). Fix a bytecode $B$ of power-of-two
 length and $M \le 2^{64}-1$. An adversary making $Q_A$ queries to $\pi$ and $\pi^{-1}$ outputs a
 proof. The probability that the batching accepts it while its proof stream begins with fewer than
 $M$ children of the bytecode's shape, one of whose claims (fresh or carried) is false
@@ -682,7 +754,9 @@ $M$ children of the bytecode's shape, one of whose claims (fresh or carried) is 
 \quad\text{for } Q_A \le 2^{128},\ Q_V \le 2^{96},
 \]
 where $Q_V$ (\lean{batchingQueryBound}) is the batching's own query bound for $M$ children (about
-$2^{68}$ for $G$'s bytecode at $M = 2^{64}-1$; \lean{batch_sound_holds}, \lean{lean_vm}). The factor $\max(2M-3, 8)\cdot 2^{-130}$ bounds each query's chance at a challenge. A sumcheck round's challenge is bad at at most $2$ values, $2/|E| = 8\cdot 2^{-130}$. The single challenge $\lambda$ weighs the gaps (claimed minus true value) of the $2n$ claims of $n < M$ children by its powers: they form a polynomial in $\lambda$ of degree at most $2n-1 \le 2M-3$, nonzero when a claim is false, which vanishes at at most $2M-3$ values; and a query reaches $\lambda$ only by passing the proof of work of $2$ bits before it (\lean{batchLambdaGrindBits}), with probability $2^{-2}$. For $G$'s $16$ children, $M = 17$: $31\cdot 2^{-130} \approx 2^{-125.05}$ per query.
+$2^{69.4}$ for $G$'s bytecode at $M = 2^{64}-1$, a child being $163$ words in the research build; \lean{batch_sound_holds}, \lean{lean_vm}). The factor $\max(2M-3, 8)\cdot 2^{-130}$ bounds each query's chance at a challenge. A sumcheck round's challenge is bad at at most $2$ values, $2/|E| = 8\cdot 2^{-130}$. The single challenge $\lambda$ weighs the gaps (claimed minus true value) of the $2n$ claims of $n < M$ children by its powers: they form a polynomial in $\lambda$ of degree at most $2n-1 \le 2M-3$, nonzero when a claim is false, which vanishes at at most $2M-3$ values; and a query reaches $\lambda$ only by passing the proof of work of $2$ bits before it (\lean{batchLambdaGrindBits}), with probability $2^{-2}$. For $G$'s $16$ children, $M = 17$: $31\cdot 2^{-130} \approx 2^{-125.05}$ per query.
+
+\paragraph{The matrix batch} (\lean{BatchingMatrixSound}). In the research build the batching also combines the children's claims on Flock's BLAKE3 matrices $A_0$, $B_0$: each child's fresh Flock claim, whose matrix part the guest program takes as advice (\lean{FreshFlockClaim.Holds}: the part is its bilinear form $\sum_{r,c}(A_0+\alpha B_0)[r][c]\,U(r)W(c)$), and its statement's matrix claim (\lean{DeferredMatrixClaim.Holds}: its values are $A_0$'s and $B_0$'s multilinear extensions at its point, \lean{matrixValues}, as the outer verifier recomputes them). \lean{BatchingMatrixSound} states the matrix batch's soundness as \lean{BatchingSound} states the bytecode's, for \lean{matrixCheckedBatchingProgram} (the deferred matrix claim checked) and the event \lean{SomeChildMatrixClaimFalse}, at most $(Q_A+Q_V+1)\cdot\max(3M-4,16)\cdot 2^{-131} + 5\,(Q_A+Q_V)^2\cdot 2^{-256}$: each of the $28$ rounds is bad at at most $2$ values, $16\cdot 2^{-131}$, and $\lambda_m$ weighs the $3n$ claims' gaps by its powers, a polynomial of degree at most $3M-4$, behind a proof of work of $3$ bits (\lean{matrixLambdaGrindBits}). \lean{BatchingSoundWithMatrix} is the two together. Both are proved: \lean{BatchingMatrixSound} by \lean{batching_matrix_sound_holds} (\texttt{lean\_vm/LeanVM/Guest/Batch/MatrixRpm.lean}), from the matrix batch in the RPM (\lean{mat_rpm}) as \lean{batch_sound_holds} is from \lean{batch_rpm}; \lean{BatchingSoundWithMatrix} by the two theorems together. \lean{FlockMatrixAdviceTie} is proved (in \texttt{lean\_vm}, \texttt{LeanVM.Node.flockMatrixAdviceTie\_holds}): the fresh Flock claim with the advice holds exactly when the advice is the matrix part the statement's verifier computes inline (\lean{flockMatrixTerm}); with \lean{BatchingMatrixSound} it ties the guest program's advice to the verifier's term.
 
 \subsection{What the soundness theorems do not give}\label{sec:notgive}
 

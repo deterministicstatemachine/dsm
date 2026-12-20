@@ -103,7 +103,7 @@ abbrev twoTab : M3Instance where
   padRow := fun _ _ ↦ 0
   boundary := []
   μ := 3
-  layout := layout
+  layout := layout.toPLayout
   nLines := 0
   publicLines := fun _ ↦ #v[]
   derived := fun _ ↦ none
@@ -349,7 +349,7 @@ abbrev withGroup : M3Instance where
   padRow := fun _ _ ↦ 0
   boundary := []
   μ := 4
-  layout := (groupBlocks.layout groupBlocks_total).comap (fun c ↦ c.1) fun _ ↦ rfl
+  layout := Layout.toPLayout ((groupBlocks.layout groupBlocks_total).comap (fun c ↦ c.1) fun _ ↦ rfl)
   nLines := 0
   publicLines := fun _ ↦ #v[]
   derived := fun _ ↦ none
@@ -462,10 +462,11 @@ theorem final_unchecked_no_security {I : M3Instance}
 line, no Flock region. -/
 theorem side_twoTab (x : Data twoTab) (q : Column 3) (hx : x.1.2.columns = #v[]) :
     side twoTab ((x, oracles q), ()) := by
-  refine ⟨fun c hc ↦ ?_, fun l hl ↦ ?_, fun r hr ↦ ?_⟩
+  refine ⟨fun c hc ↦ ?_, fun l hl ↦ ?_, fun r hr ↦ ?_, fun r hr ↦ ?_⟩
   · rw [hx] at hc
     exact absurd hc List.not_mem_nil
   · simp at hl
+  · simp at hr
   · simp at hr
 
 /-- On the two-table instance: a running claim off by one at the end of the rounds leaves the

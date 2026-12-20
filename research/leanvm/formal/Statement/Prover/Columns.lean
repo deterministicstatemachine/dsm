@@ -9,7 +9,8 @@ public import Statement.Prover.Flock
 From the rows of a run (`rowsOf`, `Witness.lean`) and the verifier's layout of its sizes
 (`buildLayout`): every column of the instance as an array, by the verifier's global column number
 (`colsOf`), the `KECCAK` states computed once per row for `QKECCAK` and the output lanes, Flock's
-instances once per `BLAKE3` row for `QFLOCK`; and the stack, each column written at its placement.
+instances once per `BLAKE3` row for `QFLOCK`; and the stack, each column written piece by piece at
+its placement.
 `witness?` puts them together.
 -/
 
@@ -71,17 +72,11 @@ def tableIndexOf (c : ℕ) : ℕ :=
 /-- The number of global columns: the framework's, then every table's. -/
 def columnCount : ℕ := globalColumnCount + tableWidths.sum
 
-/-- A `BLAKE3` value limb's column at the height `2^h`: its rows' cells, the padding instance's
-word past them (`Table::padding`, `blake3_padding_word`, `layout.rs`). -/
-def blake3ValueColumn (R : Array (Array K)) (h i slot : ℕ) : Array K :=
-  Array.ofFn (n := 2 ^ h) fun x ↦
-    if x.val < R.size then cellAt R x.val i else K.ofBits (blake3PaddingWord slot)
-
 /-- The column of global number `c`: the memory's two limbs and finalize counts `0 … 2`, `BYTECODE_FINAL_COUNTERS`
 `3`, `QKECCAK` `4`, `QFLOCK` `5` (Flock's `instances`' words), then column `c - base` of the opcode
 table `c` falls in, the `KECCAK` output lanes (its columns `40 … 64`) derived from the
-twelve-round states `mids`, through the twenty-four-round states `outs`, and a `BLAKE3` value
-limb padded with the padding instance's word. -/
+twelve-round states `mids`, through the twenty-four-round states `outs`. A `BLAKE3` column, a
+value limb too, is zero past the table's rows (`Table.padding`). -/
 def columnAt {κ : ℕ} (img : MemoryImage κ) (acc : Rows) (logs : List ℕ)
     (mids outs : Array KeccakState) (instances : Array Flock.Instance) (c : ℕ) : Array K :=
   if c = 0 then Array.ofFn (n := 2 ^ κ) fun x ↦ (img x).limb 0
@@ -95,10 +90,6 @@ def columnAt {κ : ℕ} (img : MemoryImage κ) (acc : Rows) (logs : List ℕ)
     let i := c - globalColumnBases.getD j 0
     if j = 5 ∧ 40 ≤ i ∧ i < 65 then
       Array.ofFn (n := 2 ^ logs.getD 5 0) fun x ↦ laneK (outs.getD x.val zeroState) (i - 40)
-    else if j = 6 then
-      match blake3Slot (blake3Columns.getD i "") with
-      | some slot => blake3ValueColumn (acc.tabs.getD 6 #[]) (logs.getD 6 0) i slot
-      | none => tableColumn (acc.tabs.getD j #[]) (logs.getD j 0) i
     else tableColumn (acc.tabs.getD j #[]) (logs.getD j 0) i
 
 /-- **Every column of the instance**, by its global column number (`columnCount`, `217` of them);
@@ -111,15 +102,28 @@ def colsOf {κ : ℕ} (img : MemoryImage κ) (acc : Rows) (logs : List ℕ)
 
 /-! ## The stack -/
 
-/-- **The stack**: every placed column written from its placement's index on, over `2 ^ stackLog`
-zeros (`Placement.stack_point`'s cells); a column with a `q_keccak` slot writes again cells of
-`QKECCAK`, one with a `q_flock` slot cells of `QFLOCK`. -/
+/-- Cell `i` of a column's committed piece (`Piece`, `layout.rs`): row `base + i` of the column.
+`QFLOCK`'s pieces are slot-major over their own instances, the piece's `2^(κ - 8)` from instance
+`base` on: cell `i` is word `⌊i / 2^(κ - 8)⌋` of instance `base + i mod 2^(κ - 8)`, which the
+column, slot-major over the table's `2^tableLog` instances, holds at `slot·2^tableLog + instance`
+(`place`, `blake3flock.rs`). -/
+def pieceCell (column tableLog : ℕ) (col : Array K) (piece : Piece) (i : ℕ) : K :=
+  if column = qflock then
+    let instances := 2 ^ (piece.placement.variableCount - qflockSlotBits)
+    col.getD (i / instances * 2 ^ tableLog + piece.base + i % instances) 0
+  else col.getD (piece.base + i) 0
+
+/-- **The stack**: every piece of every column written from its placement's index on, over
+`2 ^ stackLog` zeros (`Placement.stack_point`'s cells); a column with a `q_keccak` slot writes
+again cells of `QKECCAK`, one with a `q_flock` slot cells of `QFLOCK`'s piece. A `BLAKE3` column
+and `QFLOCK` are written in their two pieces (`blake3Pieces`); their rows past the second piece,
+padding rows, are not in the stack. -/
 def stackArray (layout : Layout) (cols : Array (Array K)) : Array K :=
-  (layout.placements.zip cols.toList).foldl (init := Array.replicate (2 ^ layout.stackLog) 0)
-    fun stack (placement?, col) ↦ match placement? with
-      | some placement =>
-        Nat.fold col.size (fun i _ stack ↦ stack.set! (placement.index + i) col[i]) stack
-      | none => stack
+  let tableLog := layout.tableLogHeights.getD opBlake3 0
+  ((layout.pieces.zip cols.toList).zipIdx).foldl (init := Array.replicate (2 ^ layout.stackLog) 0)
+    fun stack ((pieces, col), column) ↦ pieces.foldl (fun stack piece ↦
+      Nat.fold (2 ^ piece.placement.variableCount) (fun i _ stack ↦
+        stack.set! (piece.placement.index + i) (pieceCell column tableLog col piece i)) stack) stack
 
 /-! ## The witness -/
 
@@ -134,7 +138,7 @@ structure Witness where
   cols : Array (Array K)
   /-- The stack, `2 ^ layout.stackLog` cells. -/
   stack : Array K
-  /-- Flock's instances, the `BLAKE3` rows' then the padding instance's. -/
+  /-- Flock's instances, the `BLAKE3` rows' then the padding instance, zero. -/
   flock : Array Flock.Instance
 
 /-- The prover's data of the rows `acc` of a run on the memory `img`, at the layout `layout`. -/

@@ -360,7 +360,7 @@ theorem loop_of_nextAt {f : String} {j : ℕ} (hj : B2C.idxOf f = some j) {off o
 /-- **A loop helper's call through a call site is not its last.** -/
 theorem notLast_of_site {f : String} {j : ℕ} (hj : B2C.idxOf f = some j) {σ : Val} {es : List Ev} {vs : List V}
     (hw : walk σ (coreOf j).body = .ret es vs) (hl : coreProgram.loop f = true) {i : ℕ} {c : Call}
-    (hc : (calls es)[i]? = some c) {q : ℕ} {s : B2C.Site} (hs : (alignA f).X.siteAt q c.args c.rets = some s) :
+    (hc : (calls es)[i]? = some c) {q : ℕ} {s : B2C.Site} (hs : (alignA f).X.siteAt q c.f c.args c.rets = some s) :
     i + 1 < (calls es).length := by
   obtain ⟨i0, rfl, hi0, -, hfind, hcore, -, -, h1, h2⟩ := B2C.fn_of_idx hj
   have hd := JumpCells.jcData_all _ h1 (by have : nFns = fn_count% := rfl; omega)
@@ -370,7 +370,7 @@ theorem notLast_of_site {f : String} {j : ℕ} (hj : B2C.idxOf f = some j) {σ :
   have hl' : (coreOf (i0 + 1)).loop = true := by rw [hcore, ← Program.loop_of_find? hfind]; exact hl
   simp only [hl', Bool.not_true, Bool.false_or, Bool.and_eq_true] at hloop
   rw [alignA_of hj] at hs
-  obtain ⟨hsm, -, hsa, hsr⟩ := siteAt_ofData hs
+  obtain ⟨hsm, -, hsa, hsr, -⟩ := siteAt_ofData hs
   have hlt := (List.getElem?_eq_some_iff.mp hc).1
   by_contra hge
   exact loop_last hloop.2 hw hc (by omega) s hsm ⟨hsa, hsr⟩

@@ -30,38 +30,44 @@ example (prog : LeanIsaProgram) (input : PublicInput) (κ : ℕ)
 /-- The adaptor's completeness. -/
 example (prog : LeanIsaProgram) (input : PublicInput) (κ : ℕ)
     (w : EnsembleWitness (leanIsaEnsemble prog κ))
-    (s : Sizes) (h : SatisfiedBy prog input w) (hs : Sizes.ofWitness w = some s) :
+    (s : Sizes) (hF : Flock.FlockWalk) (h : SatisfiedBy prog input w)
+    (hs : Sizes.ofWitness w = some s) :
     M3Holds (leanIsaInstance prog s) input (stackOf prog s w) :=
-  m3Holds_stackOf h hs
+  m3Holds_stackOf hF h hs
 
 /-- With honest padding. -/
 example (prog : LeanIsaProgram) (input : PublicInput) (κ : ℕ)
     (w : EnsembleWitness (leanIsaEnsemble prog κ))
-    (s : Sizes) (h : SatisfiedBy prog input w) (hs : Sizes.ofWitness w = some s) :
+    (s : Sizes) (hF : Flock.FlockWalk) (h : SatisfiedBy prog input w)
+    (hs : Sizes.ofWitness w = some s) :
     M3Honest (leanIsaInstance prog s) input (stackOf prog s w) :=
-  m3Honest_stackOf h hs
+  m3Honest_stackOf hF h hs
 
 /-- The round trip: completeness, then soundness on admissible sizes. -/
 example (prog : LeanIsaProgram) (input : PublicInput) (κ : ℕ)
     (w : EnsembleWitness (leanIsaEnsemble prog κ))
-    (s : Sizes) (h : SatisfiedBy prog input w) (hs : Sizes.ofWitness w = some s)
+    (s : Sizes) (hF : Flock.FlockWalk) (h : SatisfiedBy prog input w)
+    (hs : Sizes.ofWitness w = some s)
     (hadm : s.Admissible prog) :
     SatisfiedBy prog input (witnessOf prog s (stackOf prog s w)) :=
-  satisfiedBy_witnessOf prog s _ hadm (m3Holds_stackOf h hs)
+  satisfiedBy_witnessOf prog s _ hadm (m3Holds_stackOf hF h hs)
 
 /-- The witness read back has the witness's public input and image. -/
 example (prog : LeanIsaProgram) (input : PublicInput) (κ : ℕ)
     (w : EnsembleWitness (leanIsaEnsemble prog κ))
-    (s : Sizes) (h : SatisfiedBy prog input w) (hs : Sizes.ofWitness w = some s) :
+    (s : Sizes) (hF : Flock.FlockWalk) (h : SatisfiedBy prog input w)
+    (hs : Sizes.ofWitness w = some s) :
     (witnessOf prog s (stackOf prog s w)).publicInput = w.publicInput ∧
       imageOf (witnessOf prog s (stackOf prog s w)).data = imageOf w.data :=
-  ⟨(witnessOf_stackOf h hs).2.2.2.1, (witnessOf_stackOf h hs).2.2.2.2⟩
+  ⟨(witnessOf_stackOf hF h hs).2.2.2.1, (witnessOf_stackOf hF h hs).2.2.2.2⟩
 
-/-- The leanISA instance's relation is inhabited: the constraint statement's fixture stacks. -/
-example : ∃ s q, M3Honest (leanIsaInstance LeanVMTests.Arithmetization.Statement.walkProg s)
-    LeanVMTests.Arithmetization.Statement.mulInput q :=
+/-- The leanISA instance's relation is inhabited, when the Flock walk is honest (`FlockWalk`, open):
+the constraint statement's fixture stacks. -/
+example (hF : Flock.FlockWalk) :
+    ∃ s q, M3Honest (leanIsaInstance LeanVMTests.Arithmetization.Statement.walkProg s)
+      LeanVMTests.Arithmetization.Statement.mulInput q :=
   let ⟨s, hs⟩ := sizes_of_satisfiedBy LeanVMTests.Arithmetization.Statement.walk_satisfiedBy
-  ⟨s, _, m3Honest_stackOf LeanVMTests.Arithmetization.Statement.walk_satisfiedBy hs⟩
+  ⟨s, _, m3Honest_stackOf hF LeanVMTests.Arithmetization.Statement.walk_satisfiedBy hs⟩
 
 /-- The bus phase's conditions and the degree bound, at every size. -/
 example (prog : LeanIsaProgram) (s : Sizes) :

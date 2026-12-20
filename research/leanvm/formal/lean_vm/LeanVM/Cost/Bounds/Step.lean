@@ -7,7 +7,7 @@ public import LeanVM.Cost.Bounds.FastPath
 
 The price of one step of the halting loop (`stepVec.c135`): the code table's lookup, the
 instruction (`executeWithShared.c137`, `executeWith` as compiled), its memory reads, each a binary
-search in the memory table (`gLogTable.c193`, `findLane.c194`), and Keccak-f for `KECCAK`.
+search in the memory table (`gLogTable.c225`, `findLane.c226`), and Keccak-f for `KECCAK`.
 
 * **`keccakRound_cost`**: one Keccak round (`keccakRoundShared.c158`) at most `13955`;
   **`keccakF_cost`**: Keccak-f[1600], `24` rounds, at most `335259` (≈ `2^18.35`);
@@ -174,24 +174,24 @@ theorem WordTable.getD_fst {t : Array (ℕ × ℕ)} (ht : WordTable t) (i : ℕ)
       simp [Array.getD_eq_getD_getElem?, Array.getElem?_eq_none (by omega : t.size ≤ i)]
     rw [this]; norm_num
 
-/-- **The binary search** (`findLane.c194`) over `[lo, hi)`: `36` per halving, `28` at most at
+/-- **The binary search** (`findLane.c226`) over `[lo, hi)`: `36` per halving, `28` at most at
 the end. -/
-theorem findLane_cost (hP : Includes P Auto.LeanVM.Extraction.Fast.findLane.c194.costDeps)
+theorem findLane_cost (hP : Includes P Auto.LeanVM.Extraction.Fast.findLane.c226.costDeps)
     (t : Array (ℕ × ℕ)) (ht : WordTable t) (key : ℕ) (hkey : key < 2 ^ 64) (lo hi : ℕ)
     (hlo : lo ≤ hi) (hhi : hi ≤ t.size) :
-    machineCost P Auto.LeanVM.Extraction.Fast.findLane.c194.costIdx [encodeValue t, encodeValue key, encodeValue lo, encodeValue hi] ≤
+    machineCost P Auto.LeanVM.Extraction.Fast.findLane.c226.costIdx [encodeValue t, encodeValue key, encodeValue lo, encodeValue hi] ≤
       28 + 36 * (Nat.log2 (hi - lo) + 1) := by
   have hs := ht.1
   have := le_of_halving (fun x : ℕ × ℕ ↦ x.1 ≤ x.2 ∧ x.2 ≤ t.size) (fun x ↦ x.2 - x.1)
-    (fun x ↦ machineCost P Auto.LeanVM.Extraction.Fast.findLane.c194.costIdx
+    (fun x ↦ machineCost P Auto.LeanVM.Extraction.Fast.findLane.c226.costIdx
       [encodeValue t, encodeValue key, encodeValue x.1, encodeValue x.2]) 36 28
     (fun x hx h0 ↦ by
-      rw [Auto.LeanVM.Extraction.Fast.findLane.c194.costEq P hP, limbs_of_lt (by omega : x.1 < 2 ^ 64),
+      rw [Auto.LeanVM.Extraction.Fast.findLane.c226.costEq P hP, limbs_of_lt (by omega : x.1 < 2 ^ 64),
         limbs_of_lt (by omega : x.2 < 2 ^ 64)]
       simp only [show ¬ x.1 < x.2 by omega, ↓reduceDIte]
       omega)
     (fun x hx hpos ↦ by
-      rw [Auto.LeanVM.Extraction.Fast.findLane.c194.costEq P hP, limbs_of_lt (by omega : x.1 < 2 ^ 64),
+      rw [Auto.LeanVM.Extraction.Fast.findLane.c226.costEq P hP, limbs_of_lt (by omega : x.1 < 2 ^ 64),
         limbs_of_lt (by omega : x.2 < 2 ^ 64), limbs_of_lt (by omega : x.1 + x.2 < 2 ^ 64),
         limbs_of_lt (ht.getD_fst _), limbs_of_lt hkey,
         limbs_of_lt (by omega : (x.1 + x.2) / 2 < 2 ^ 64),
@@ -815,12 +815,12 @@ end Execute
 section Step
 open Auto.LeanVM.Extraction.Fast
 
-/-- **An address lookup** (`gLogTable.c193`): a binary search over the table, at most
+/-- **An address lookup** (`gLogTable.c225`): a binary search over the table, at most
 `81 + 36·log₂|t|`. -/
-theorem gLogTable_cost (hP : Includes P gLogTable.c193.costDeps) (t : Array (ℕ × ℕ)) (ht : WordTable t)
+theorem gLogTable_cost (hP : Includes P gLogTable.c225.costDeps) (t : Array (ℕ × ℕ)) (ht : WordTable t)
     (κ : ℕ) (hκ : κ < 64) (a : K) :
-    machineCost P gLogTable.c193.costIdx [encodeValue t, encodeValue κ, encodeValue a] ≤ 81 + 36 * Nat.log2 t.size := by
-  rw [gLogTable.c193.costEq P hP]
+    machineCost P gLogTable.c225.costIdx [encodeValue t, encodeValue κ, encodeValue a] ≤ 81 + 36 * Nat.log2 t.size := by
+  rw [gLogTable.c225.costEq P hP]
   have hkey : a.lane.toNat < 2 ^ 64 := UInt64.toNat_lt _
   have := findLane_cost P (by includes) t ht _ hkey 0 t.size (by omega) le_rfl
   rw [Nat.sub_zero] at this
@@ -846,7 +846,7 @@ theorem memRead_cost (hP : Includes P stepVec.c135.lam0.lam0.costDeps) (memT : A
     (gLogTable memT κ a) (fun i _ ↦ by
       simp only [appCost_fn, List.cons_append, List.nil_append, List.length_cons, List.length_nil]
       rw [stepVec.c135.lam0.lam0.lam0.costEq P (by includes), limbs_shift hκ,
-        limbs_of_lt (by omega : κ < 2 ^ 64), Auto.Vector.get.c192.costEq P (by includes)]
+        limbs_of_lt (by omega : κ < 2 ^ 64), Auto.Vector.get.c224.costEq P (by includes)]
       omega)
   omega
 

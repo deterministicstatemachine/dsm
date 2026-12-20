@@ -8,7 +8,11 @@
 
 module
 
-public import LeanVM.Protocol.LeanVMRpm
+public import LeanVM.Protocol.Rpm.OnBytes
+public import LeanVM.Protocol.Rpm.RomRelabel
+public import LeanVM.Protocol.Rpm.Coins
+public import LeanVM.Protocol.Errors
+public import LeanVM.Protocol.ToVCVio.Rom.Potential
 public import LeanVM.Protocol.WithHash
 
 @[expose] public section

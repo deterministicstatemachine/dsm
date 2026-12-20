@@ -93,12 +93,12 @@ structure VsFront (bytecode : List K) (C : CallRel) (rd : Reader) (σ : Val) : T
   hO : RunsTo (readOod (Tables.layoutOf bytecode logMem rowsN).stackLog)
     ⟨[σ (.n (val% «verify_sub» "nxt[8]@2")), σ (.n (val% «verify_sub» "nxt[9]@2")), σ (.n (val% «verify_sub» "nxt[10]@2")), σ (.n (val% «verify_sub» "nxt[11]@2")), σ (.n (val% «verify_sub» "nxt[12]@2"))],
       [(σ (.n (val% «verify_sub» "x@9")), dsObserve), (σ (.n (val% «verify_sub» "x@10")), dsObserve)]⟩
-    [σ (.n (val% «verify_sub» "s38.i0:fs_grind_squeeze.s0.e.s0.e.s0#0")), v] (fun x ↦ eqEval z x, v)
+    [σ (.n (val% «verify_sub» "s39.i0:fs_grind_squeeze.s0.e.s0.e.s0#0")), v] (fun x ↦ eqEval z x, v)
     ⟨[σ (.n (val% «verify_sub» "fs0@1")), σ (.n (val% «verify_sub» "fs1@1")), σ (.n (val% «verify_sub» "fs2@1")), σ (.n (val% «verify_sub» "fs3@1")), σ (.n (val% «verify_sub» "fs4@1"))], [(v, dsObserve)]⟩
   hzL : z.length = (Tables.layoutOf bytecode logMem rowsN).stackLog
   hz : ReadsAt rd (σ (.n (val% «verify_sub» "ood_z"))) z
   hv : ReadsAt rd (σ (.n (val% «verify_sub» "ood_value"))) [v]
-  hn283 : LoadHolds rd (σ (.n (val% «verify_sub» "stream"))) 10 (σ (.n (val% «verify_sub» "s38.i0:fs_grind_squeeze.s0.e.s0.e.s0#0")))
+  hn283 : LoadHolds rd (σ (.n (val% «verify_sub» "stream"))) 10 (σ (.n (val% «verify_sub» "s39.i0:fs_grind_squeeze.s0.e.s0.e.s0#0")))
   h312 : σ (.n (val% «verify_sub» "word0~9")) = σ (.n (val% «verify_sub» "stream")) * gen ^ 11
   hv312 : LoadHolds rd (σ (.n (val% «verify_sub» "word0~9"))) 0 v
   hnn : LoadHolds rd (σ (.n (val% «verify_sub» "word0~9"))) 1 nn

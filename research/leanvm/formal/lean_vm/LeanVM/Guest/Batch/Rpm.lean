@@ -11,6 +11,7 @@ module
 
 public import LeanVM.Guest.Batch.Rom
 public import LeanVM.Protocol.Rpm.Generic
+public import LeanVM.Protocol.ErrorBounds
 public import Common.Linear
 public import LeanVM.Protocol.WithHash
 public import LeanVM.Guest.ExperimentBridge

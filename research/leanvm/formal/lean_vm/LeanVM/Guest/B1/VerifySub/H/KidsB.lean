@@ -45,7 +45,7 @@ variable {fs : String → ℕ} {cert : String → V → ℕ}
 /-- **The exponent tables hold the window table.** -/
 theorem winTabs_vsExp {rd : Reader} {sqE : ℕ} (h : Main.MemL rd (vsExpLin sqE)) :
     WinTabs rd (ptr sqE * gen ^ winTabAt) := by
-  have hr : ∀ o < 2284, LoadHolds rd (ptr sqE) o (expTabWord o) := by
+  have hr : ∀ o < 2287, LoadHolds rd (ptr sqE) o (expTabWord o) := by
     intro o ho
     have := h _ List.mem_cons_self o (by rw [length_expTabAllWords]; exact ho)
     simpa [expTabAllWords] using this

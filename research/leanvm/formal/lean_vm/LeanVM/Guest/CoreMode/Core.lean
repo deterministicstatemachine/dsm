@@ -195,13 +195,13 @@ structure HonB (img : MemoryImage κ) (Cf : CFun) (fp : ℕ) (σ : Val) : Prop w
     Rd img fp (2 + Cf.fn.params.length + k) = some (σ vs[k])
   /-- A call's callee frame, at its site's cell: its header, its arguments and its returns. -/
   kid : ∀ es vs, walk σ Cf.fn.body = .ret es vs → ∀ (i : ℕ) (c : Call) q (s : B2C.Site), (calls es)[i]? = some c →
-    c.taken = true → Cf.X.siteAt q c.args c.rets = some s → ∃ kfp, Rd img fp q = some (ofK (g ^ kfp)) ∧
+    c.taken = true → Cf.X.siteAt q c.f c.args c.rets = some s → ∃ kfp, Rd img fp q = some (ofK (g ^ kfp)) ∧
       Rd img kfp 0 = some (ofK (g ^ s.r)) ∧ Rd img kfp 1 = some (ofK (g ^ fp)) ∧
       (∀ k (hk : k < c.args.length), Rd img kfp (2 + k) = some (σ c.args[k])) ∧
       ∀ k (hk : k < c.rets.length), Rd img kfp (2 + c.args.length + k) = some (σ c.rets[k])
   /-- A dispatch's target cell: the callee's entry, by the entries its context names. -/
   tgt : ∀ es vs, walk σ Cf.fn.body = .ret es vs → ∀ (i : ℕ) (c : Call) q (s : B2C.Site), (calls es)[i]? = some c →
-    c.taken = true → Cf.X.siteAt q c.args c.rets = some s → s.tgt ≠ 0 → ∀ t, Cf.X.entOk t c.f = true →
+    c.taken = true → Cf.X.siteAt q c.f c.args c.rets = some s → s.tgt ≠ 0 → ∀ t, Cf.X.entOk t c.f = true →
     Rd img fp s.tgt = some (ofK (g ^ t))
   /-- What its jumps read. -/
   jc : JumpF img Cf.X Cf.fn.body fp σ
@@ -1082,13 +1082,13 @@ noncomputable def callsB (Cf : CFun) : Bool :=
     | .call g args _ => callChkM Cf g args
     | .callIf _ g args => callChkM Cf g args
     | .dispatch _ fs args rets => fs.all (callChkM Cf · args) &&
-        Cf.dsp.all fun p ↦ (Cf.X.siteAt p.1 args rets).isNone || p.2 == fs
+        Cf.dsp.all fun p ↦ (Cf.X.siteAt p.1 "" args rets).isNone || p.2 == fs
     | _ => true
 
 /-- **A dispatch checked as `callsB` does**: its callees by `callChkM`, the ones `dsp` lists at its sites. -/
 noncomputable def dspB (Cf : CFun) : Stmt → Bool
   | .dispatch _ fs args rets => fs.all (callChkM Cf · args) &&
-      Cf.dsp.all fun p ↦ (Cf.X.siteAt p.1 args rets).isNone || p.2 == fs
+      Cf.dsp.all fun p ↦ (Cf.X.siteAt p.1 "" args rets).isNone || p.2 == fs
   | _ => true
 
 theorem dspB_of_callsB {Cf : CFun} (h : callsB Cf = true) : (stmtsOf Cf.fn.body).all (dspB Cf) = true :=

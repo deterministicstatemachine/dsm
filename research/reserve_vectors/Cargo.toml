@@ -1,0 +1,23 @@
+[package]
+name = "reserve_vectors"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Research: the faucet reserve's lineage, each row built with DSM Core's public API and given Core's verdict"
+
+# Its own workspace: it reads Core through Core's public API and writes nothing under Core.
+[workspace]
+
+[dependencies]
+dsm = { path = "../../dsm_client/deterministic_state_machine/dsm" }
+
+[dev-dependencies]
+prost = "0.14"
+# The production outcome-program registry (sofi_duel_vectors): Core's verdict on a match cell is Core's
+# match_occupant under the registry every SDK verifier runs.
+dsm_sdk = { path = "../../dsm_client/deterministic_state_machine/dsm_sdk" }
+wildstate-duel = { path = "../../crates/wildstate-duel" }
+
+[profile.release]
+overflow-checks = true

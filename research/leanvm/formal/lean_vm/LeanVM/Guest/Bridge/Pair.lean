@@ -233,15 +233,18 @@ theorem allocDsts_of_mem {es : List Ev} {a : Atom} {p : V} (ha : Ev.atom a ∈ e
   | _ => simp [allocOf] at hp
 
 /-- **What the data check gives of a computed hint on a path**: its frame values at their
-certificate cells in the frame or at hint-only cells in it, its buffer from offset `0`, of length in `(0, 2^30)`, its pointer at
-its certificate cell or a hint-only cell, allocated on the path and written whole by a heap hint on
-it. -/
+certificate cells in the frame or at hint-only cells in it, its buffer of length in `(0, 2^30)`, its
+end below `2^30`, from offset `0` or inside a static allocation of its pointer on the path, its
+pointer at its certificate cell or a hint-only cell, allocated on the path and written by a heap
+hint on it. -/
 theorem pairChk_sound {extra : List (ℕ × ℕ)} {locs : List ℕ} {n : ℕ} {body : List Stmt}
     (hc : pairChk extra locs n body = true) {es : List Ev} {vs : List V} (hw : walk σ body = .ret es vs)
     {h : Core.Hint} (hh : Ev.atom (.hint h) ∈ es) (hcomp : compHint h = true) :
     (∀ v ∈ hintFrame h, (extra.lookup v.idx = none ∧ v.idx < 2 ^ 30 ∧ 2 ≤ locs.getD v.idx 0 ∧ locs.getD v.idx 0 < n) ∨
       ∃ c, extra.lookup v.idx = some c ∧ 2 ≤ c ∧ c < n) ∧
-    ∀ p off len, hintBuf h = some (p, off, len) → off = 0 ∧ 0 < len ∧ len < 2 ^ 30 ∧
+    ∀ p off len, hintBuf h = some (p, off, len) →
+      (off = 0 ∨ ∃ sz, Ev.atom (.hint (.alloc p sz)) ∈ es ∧ off + len ≤ sz) ∧
+      0 < len ∧ off + len < 2 ^ 30 ∧
       ((extra.lookup p.idx = none ∧ p.idx < 2 ^ 30 ∧ 2 ≤ locs.getD p.idx 0 ∧ locs.getD p.idx 0 < n) ∨
         (extra.lookup p.idx).isSome) ∧
       p ∈ allocDsts es ∧ ∃ a, Ev.atom a ∈ es ∧ atomHeapDest? a = some (p, off, len) := by
@@ -263,9 +266,17 @@ theorem pairChk_sound {extra : List (ℕ × ℕ)} {locs : List ℕ} {n : ℕ} {b
   rw [hb] at h2
   simp only [bufOk, Bool.and_eq_true, Nat.beq_eq, Nat.blt_eq, Bool.or_eq_true, List.any_eq_true,
     beq_iff_eq] at h2
-  obtain ⟨⟨⟨⟨⟨h0, hl1⟩, hl2⟩, hcl⟩, ⟨a1, ha1, hal⟩⟩, ⟨a2, ha2, had⟩⟩ := h2
-  exact ⟨h0, hl1, hl2, hcl.imp (hcell p) id,
+  obtain ⟨⟨⟨⟨⟨hl1, hl2⟩, hcl⟩, ⟨a1, ha1, hal⟩⟩, ⟨a2, ha2, had⟩⟩, hfit⟩ := h2
+  refine ⟨?_, hl1, hl2, hcl.imp (hcell p) id,
     allocDsts_of_mem (spine_on_path body hw a1 ha1) hal, a2, spine_on_path body hw a2 ha2, had⟩
+  rcases hfit with h0 | ⟨a3, ha3, hf⟩
+  · exact Or.inl h0
+  · refine Or.inr ?_
+    match a3, hf with
+    | .hint (.alloc d sz), hf =>
+      simp only [allocFits, Bool.and_eq_true, beq_iff_eq, Nat.ble_eq] at hf
+      obtain ⟨rfl, hle⟩ := hf
+      exact ⟨sz, spine_on_path body hw _ ha3, hle⟩
 
 end
 

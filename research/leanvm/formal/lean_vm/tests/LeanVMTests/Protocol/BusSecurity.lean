@@ -72,7 +72,7 @@ abbrev padInst (fl : List (Side × Vector (CMvPolynomial 2 K) 16))
   padRow := fun _ _ ↦ 0
   boundary := []
   μ := 2
-  layout := layout
+  layout := layout.toPLayout
   nLines := 0
   publicLines := fun _ ↦ #v[]
   derived := fun _ ↦ none

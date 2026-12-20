@@ -43,7 +43,7 @@ noncomputable def krClosedAt (J : List ℕ) (C : ℕ → List ℕ) (i : ℕ) : B
 
 /-- Function `i` within the ratios `A op / 1000`. -/
 noncomputable def krRatioAt (A : Opcode → ℕ) (i : ℕ) : Bool :=
-  [Opcode.xor, .mulNative, .setConstant, .deref, .jump, .keccak].all fun op =>
+  [Opcode.xor, .mulNative, .setConstant, .deref, .jump, .keccak, .blake3].all fun op =>
     Nat.ble (1000 * (plumbOf (i + 1)).pmax.getD (opIdx op) 0) (A op * fsN (i + 1))
 
 theorem kr_all_append {p : ℕ → Bool} {l1 l2 : List ℕ} (h1 : l1.all p = true) (h2 : l2.all p = true) :

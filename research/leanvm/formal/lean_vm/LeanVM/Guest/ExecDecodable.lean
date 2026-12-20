@@ -127,6 +127,13 @@ theorem decodable_of_offSmall {ins : OffsetInstruction} (h : offSmall ins = true
     refine isOff_of (h.1 _ ?_)
     rw [keccakIns]
     exact List.mem_map.mpr ⟨c.val, List.mem_range.mpr c.isLt, rfl⟩
+  | blake3 m0 m1 m2 m3 cv out md x y w =>
+    simp only [offSmall, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
+    refine ⟨fun c ↦ ?_, isOff_of h.2⟩
+    rw [blake3InOffset_gpow]
+    refine isOff_of (h.1 _ ?_)
+    rw [blake3Ins]
+    exact List.mem_map.mpr ⟨c.val, List.mem_range.mpr c.isLt, rfl⟩
 
 /-- **Every instruction of the guest program decodes.** -/
 theorem guest_decodable : ∀ i, Decodable (guestProgram.instructions i) := fun i ↦

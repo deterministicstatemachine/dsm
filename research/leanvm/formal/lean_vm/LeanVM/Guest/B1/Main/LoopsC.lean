@@ -230,7 +230,9 @@ structure CalleesWC (bytecode : List K) (C : CallRel) (rd : Reader) (bb0 : E)
   agg : ∀ ncg cpi cfresh ccarried dst tabs, C "aggregate_claims"
     [ncg, cpi, cfresh, ccarried, dst, tabs] [] → WinTabs rd tabs → ∀ m, 1 ≤ m → m ≤ 16 →
       ncg = gen ^ m →
-      ∃ out : DeferredBytecodeClaim, out.bytecodePoint.length = bytecodeVars ∧ ReadsAt rd dst out.cells ∧
+      ∃ out : DeferredClaim, out.bytecodePoint.length = bytecodeVars ∧
+        out.matrix.point.length = 2 * blake3R1csLogSize ∧
+        ReadsAt rd dst (DeferredBytecodeClaim.cells out.toBytecodeClaim ++ out.matrix.cells) ∧
         ∀ cs : List ChildClaims, cs.length = m →
           (∀ c (hc : c < cs.length), ChildWordsAt rd cpi cfresh ccarried c cs[c]) →
           batch cs (wA [ncg, cpi, cfresh, ccarried, dst, tabs]) = some out
@@ -346,8 +348,10 @@ theorem l4_stepC {rd : Reader} {C : CallRel} (hC : Unfolds rd C) (hm : MemOk rd)
 /-- **Child `x`'s facts**: its base `written[x]`, its counts `g^ex`, `g^es`, its two rebuilt claim
 lists' digests (the leanXMSS list in the region `cover` below `lxs`, the leanSPHINCS list in the
 region `spc` below `lss`), its DA digest's cells at `da_digests · x^2`, its statement's digest at
-`child_pi · x^2`, its proof's check (in `C`), and `written[x · g] = base · g^(ex + es)`. -/
-def KidStepC (C : CallRel) (rd : Reader) (written lxt cover lxs lst spc lss carried dadig s0 s1
+`child_pi · x^2` (over its carried claims at `carried · x^54` and its vault cells at
+`child_vaults · x^32`), its proof's check (in `C`, its fresh claims at `child_fresh · x^107`), and
+`written[x · g] = base · g^(ex + es)`. -/
+def KidStepC (C : CallRel) (rd : Reader) (written lxt cover lxs lst spc lss carried dadig cvault s0 s1
     cpi gsq cfresh x : E) : Prop :=
   ∃ (base cx0 cx1 cs0 cs1 d0 d1 p0 p1 : E) (ex es : ℕ),
     LoadHolds rd (written * x) 0 base ∧ ex < 2 ^ 32 ∧ es < 2 ^ 32 ∧
@@ -355,38 +359,38 @@ def KidStepC (C : CallRel) (rd : Reader) (written lxt cover lxs lst spc lss carr
     coreProgram.Rel rd "child_claim_list_digest" [lst, spc, base * gen ^ ex, lss, gen ^ es]
       [cs0, cs1] ∧
     LoadHolds rd (dadig * x ^ 2) 0 d0 ∧ LoadHolds rd (dadig * x ^ 2) 1 d1 ∧
-    coreProgram.Rel rd "statement_digest" [s0, s1, cx0, cx1, cs0, cs1, d0, d1, carried * x ^ 24]
-      [p0, p1] ∧
+    coreProgram.Rel rd "statement_digest"
+      [s0, s1, cx0, cx1, cs0, cs1, d0, d1, carried * x ^ 54, cvault * x ^ 32] [p0, p1] ∧
     LoadHolds rd (cpi * x ^ 2) 0 p0 ∧ LoadHolds rd (cpi * x ^ 2) 1 p1 ∧
-    C "verify_sub" [p0, p1, s0, s1, gsq, cfresh * x ^ 24] [] ∧
+    C "verify_sub" [p0, p1, s0, s1, gsq, cfresh * x ^ 107] [] ∧
     LoadHolds rd (written * x) 1 (base * (gen ^ ex * gen ^ es))
 
 theorem l5_stepC {rd : Reader} {C : CallRel} (hC : Unfolds rd C)
     (hle : CallRel.Le C (coreProgram.Rel rd)) (hm : MemOk rd) {x : E} {ps : List E}
     (h : C name% «main_loop4» (x :: ps) []) :
-    (∀ N written lxt cover lxs lst spc lss carried dadig s0 s1 cpi gsq cfresh,
-      ps = [N, written, lxt, cover, lxs, lst, spc, lss, carried, dadig, s0, s1, cpi, gsq,
+    (∀ N written lxt cover lxs lst spc lss carried dadig cvault s0 s1 cpi gsq cfresh,
+      ps = [N, written, lxt, cover, lxs, lst, spc, lss, carried, dadig, cvault, s0, s1, cpi, gsq,
         cfresh] →
-      KidStepC C rd written lxt cover lxs lst spc lss carried dadig s0 s1 cpi gsq cfresh x) ∧
+      KidStepC C rd written lxt cover lxs lst spc lss carried dadig cvault s0 s1 cpi gsq cfresh x) ∧
       (x * gen + ps.headD 0 ≠ 0 → C name% «main_loop4» (x * gen :: ps) []) := by
   have hf := find_of_idx l5_idx
   have hok := l5_ok
   simp only [l5Ok, Bool.and_eq_true, decide_eq_true_eq] at hok
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hshape, hlen⟩, hm16⟩, hl17⟩, hg18⟩, hg19⟩, hm28⟩, hcx⟩,
-    hm31⟩, hcs⟩, hm39⟩, hm41⟩, hl42⟩, hl43⟩, hsd⟩, hm47⟩, hl44⟩, hm48⟩, hl45⟩, hm54⟩, hvs⟩,
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hshape, hlen⟩, hm16⟩, hl17⟩, hg18⟩, hg19⟩, hm28⟩, hcx⟩,
+    hm31⟩, hcs⟩, hm39⟩, hm41⟩, hmv⟩, hl42⟩, hl43⟩, hsd⟩, hm47⟩, hl44⟩, hm48⟩, hl45⟩, hm54⟩, hvs⟩,
     hm55⟩, hm56⟩, hl55⟩ := hok
   obtain ⟨σ, hx, hps, hall, hnext⟩ := loop_stepC hC hf hshape h
-  refine ⟨fun N written lxt cover lxs lst spc lss carried dadig s0 s1 cpi gsq cfresh hN
+  refine ⟨fun N written lxt cover lxs lst spc lss carried dadig cvault s0 s1 cpi gsq cfresh hN
     => ?_, hnext⟩
   have hat := atoms_of_flat hall
-  have hpar : (coreProgram.getD idx% «main_loop4» default).params = (List.range 16).map V.n := by
+  have hpar : (coreProgram.getD idx% «main_loop4» default).params = (List.range 17).map V.n := by
     have hs := hshape
     simp only [loopShapeF, Bool.and_eq_true, decide_eq_true_eq] at hs
     rw [hs.1.2, hlen]
   rw [hpar, hN] at hps
   simp only [List.range_succ, List.range_zero, List.nil_append, List.map_cons,
     List.map_nil, List.cons_append, List.tail_cons, List.cons.injEq, and_true] at hps
-  obtain ⟨-, hwr, hlxt, hcov, hlxs, hlst, hspc, hlss, hcar, hdad, hs0, hs1, hcpi, hgsq,
+  obtain ⟨-, hwr, hlxt, hcov, hlxs, hlst, hspc, hlss, hcar, hdad, hcv, hs0, hs1, hcpi, hgsq,
     hcf⟩ := hps
   obtain ⟨ex, hex, hnx⟩ := load_gpow hm (touch_sound hg18 hat)
   obtain ⟨es, hes, hns⟩ := load_gpow hm (touch_sound hg19 hat)
@@ -402,7 +406,7 @@ theorem l5_stepC {rd : Reader} {C : CallRel} (hC : Unfolds rd C)
   · have := load_sound hl42 hat; rwa [monoIs_sound hm41 hat, hdad, hx] at this
   · have := load_sound hl43 hat; rwa [monoIs_sound hm41 hat, hdad, hx] at this
   · have := hle _ _ _ (call_of_flat hall hsd)
-    simpa [monoIs_sound hm39 hat, hs0, hs1, hcar, hx] using this
+    simpa [monoIs_sound hm39 hat, monoIs_sound hmv hat, hs0, hs1, hcar, hcv, hx] using this
   · have := load_sound hl44 hat; rwa [monoIs_sound hm47 hat, hcpi, hx] at this
   · have := load_sound hl45 hat; rwa [monoIs_sound hm48 hat, hcpi, hx] at this
   · have := call_of_flat hall hvs

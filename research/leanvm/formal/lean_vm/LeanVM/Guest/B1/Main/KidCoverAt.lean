@@ -48,18 +48,20 @@ theorem statement_completeAt {κ : ℕ} {Lin : Layout} {args rets : List E}
   completeAt_of_rel_pureD sd_pure (List.mem_singleton_self _)
     (fun rd hm => statement_digest_complete rd args rets (h rd hm)) κ
 
-/-- **A statement's digest from its parts**: the header cells' bytes and the 24 deferred cells. -/
+/-- **A statement's digest from its parts**: the header cells' bytes, then the vault cells and the
+two deferred claims' cells (research build). -/
 theorem statementDigest_of_parts {seed : Digest} {s : NodeStatement}
     {s0 s1 x0 x1 y0 y1 d0 d1 : E} {defer : List E} (hseed : digestBytes seed = cellsBytes [s0, s1])
     (hx : digestBytes (claimListDigest xmssPublicKeyBytes s.claims.xmss) = cellsBytes [x0, x1])
     (hs : digestBytes (claimListDigest Sphincs.PublicKey.toBytes s.claims.sphincs) = cellsBytes [y0, y1])
     (hda : digestBytes s.claims.daDigest = cellsBytes [d0, d1])
-    (hdef : s.deferredClaim.cells = defer) :
+    (hdef : Vault.vaultCells s.vaults ++ (s.deferredClaim.cells ++ s.matrixClaim.cells) = defer) :
     statementDigest seed s = keccak256 (stmtBytes [s0, s1, x0, x1, y0, y1, d0, d1] defer) := by
   unfold statementDigest statementPreimage stmtBytes
-  rw [hseed, hx, hs, hda, hdef,
+  rw [hseed, hx, hs, hda, ← hdef,
     show cellsBytes [s0, s1, x0, x1, y0, y1, d0, d1] = cellsBytes [s0, s1] ++ cellsBytes [x0, x1] ++
       cellsBytes [y0, y1] ++ cellsBytes [d0, d1] by simp [cellsBytes]]
+  simp only [List.flatMap_append, List.append_assoc]
 
 end
 end LeanVM.Guest.B1.Main

@@ -70,10 +70,10 @@ open scoped ENNReal NNReal
 
 /-! ## The program -/
 
-/-- The point of the public claims, `(r, 0, …, 0)` on the memory's variables
+/-- The point of the public claims, `(r, 0, …, 0)` on the memory's `logMemory` variables
 (`lib.rs`). -/
 def pubPoint (layout : Verifier.Layout) (r : E) : List E :=
-  r :: List.replicate ((layout.placement memory0).variableCount - 1) 0
+  r :: List.replicate (layout.logMemory - 1) 0
 
 /-- The program's value of memory limb `ℓ` at the challenge: the line through limb `ℓ` of the
 digest's two halves, `multilinear_eval([first.c_ℓ, second.c_ℓ], [r])` (`lib.rs`). -/

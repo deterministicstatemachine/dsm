@@ -14,6 +14,21 @@ pub use verifier::layout::QKECCAK;
 
 /// Every column, the shared ones then each table's, at [`GLOBAL_COLUMN_BASES`].
 pub(crate) const N_COLUMNS: usize = GLOBAL_COLUMN_BASES[tables::N_TABLES - 1] + TABLE_WIDTHS[tables::N_TABLES - 1];
+/// Every block of the stack: a column's, then the second pieces' ([`second_piece`]), `q_flock`'s and each `BLAKE3`
+/// column's.
+pub(crate) const N_BLOCKS: usize = N_COLUMNS + 1 + TABLE_WIDTHS[verifier::layout::OP_BLAKE3];
+
+/// The block holding the second piece of `q_flock` or of a `BLAKE3` column: the `BLAKE3` table is committed in two
+/// pieces (`verifier::layout::blake3_pieces`).
+pub fn second_piece(col: usize) -> Option<usize> {
+    verifier::layout::second_piece(col, N_COLUMNS)
+}
+
+/// Whether `col` is a column of the `BLAKE3` table.
+fn blake3_column(col: usize) -> bool {
+    let base = GLOBAL_COLUMN_BASES[verifier::layout::OP_BLAKE3];
+    (base..base + TABLE_WIDTHS[verifier::layout::OP_BLAKE3]).contains(&col)
+}
 
 /// A KECCAK column that `q_keccak` carries. Both kinds are virtual, with no placement of their own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,9 +77,12 @@ pub struct Layout {
     pub pull: Vec<Block>,
     /// Count channel: read-count columns whose product must be nonzero (§sec:memchan).
     pub count: Vec<Block>,
-    /// Per-column placement (offset + n_vars) in the stacked witness; from the
-    /// columns' log-sizes alone, so reconstructable by the verifier.
+    /// Per-block placement (offset + n_vars) in the stacked witness, a column's then the second pieces'
+    /// ([`second_piece`]); from the blocks' log-sizes alone, so reconstructable by the verifier.
     pub placements: Vec<witness::Placement>,
+    /// The log sizes of the `BLAKE3` table's two committed pieces: its first `2^blake3[0]` rows, then the next
+    /// `2^blake3[1]`. The rows past them are padding rows, zero and not committed.
+    pub blake3: [usize; 2],
     /// The stacked witness's shape: its announced `2^mu` size, plus how many lane
     /// blocks of it the prover actually commits (see [`witness::StackShape`]).
     pub shape: witness::StackShape,
@@ -89,8 +107,9 @@ impl Layout {
 /// announce it).
 pub(crate) struct Witness {
     pub(crate) q: Vec<F64>,
-    /// The KECCAK output lanes' values as `(global column index, values)`. They carry
-    /// data for the bus but are not committed, so they are not in `q`.
+    /// The KECCAK output lanes' values as `(global column index, values)`: they carry data for the bus but are not
+    /// committed, so they are not in `q`. And every `BLAKE3` column's, whole: `q` holds it in two pieces, and its
+    /// value limbs slot-major in `q_flock`'s.
     pub(crate) virt: Vec<(usize, Vec<F64>)>,
     pub(crate) layout: Layout,
     /// What the Keccak reduction needs beside `q`, which holds the states it rebuilds its witness from.
@@ -106,17 +125,13 @@ impl Witness {
     pub(crate) fn columns(&self) -> Vec<&[F64]> {
         let q_keccak = self.layout.placements[QKECCAK].offset;
         let steps = 1 << self.layout.taus[verifier::layout::OP_KECCAK];
-        let q_flock = self.layout.placements[QFLOCK].offset;
-        let instances = 1 << self.layout.taus[verifier::layout::OP_BLAKE3];
-        let mut cols: Vec<&[F64]> = self
-            .layout
-            .placements
+        let mut cols: Vec<&[F64]> = self.layout.placements[..N_COLUMNS]
             .iter()
             .enumerate()
-            .map(|(i, p)| match (keccak_value(i), verifier::layout::qflock_slot(i)) {
-                (Some(KeccakLane::Slot(slot)), _) => &self.q[q_keccak + slot * steps..][..steps],
-                (_, Some(slot)) => &self.q[q_flock + slot * instances..][..instances],
-                _ if p.is_virtual() => &[][..],
+            .map(|(i, p)| match keccak_value(i) {
+                Some(KeccakLane::Slot(slot)) => &self.q[q_keccak + slot * steps..][..steps],
+                // A BLAKE3 column's whole buffer replaces this below.
+                _ if p.is_virtual() || blake3_column(i) => &[][..],
                 _ => &self.q[p.offset..][..1 << p.n_vars],
             })
             .collect();
@@ -132,7 +147,12 @@ impl Witness {
 /// `kappa = value(source) + adj`: source 0 is the constant 0 (the bytecode's count column takes
 /// `adj = log_bytecode`), source 1 is `log_mem`, and source `2 + t` is `tau_t`. `None` marks a virtual column, never
 /// committed. `col_kappas` is derived from this, so the two cannot drift apart.
+///
+/// The `BLAKE3` table is committed in two pieces: source `2 + N_TABLES` is its first piece's log height, `tau - 1`,
+/// and source `3 + N_TABLES` its second's (`verifier::layout::blake3_pieces`). The second pieces' blocks follow the
+/// columns', in [`second_piece`]'s order.
 pub fn col_kappa_sources(log_bytecode: usize) -> Vec<Option<(usize, usize)>> {
+    let pieces = [2 + tables::N_TABLES, 3 + tables::N_TABLES];
     let mut k = vec![Some((0usize, 0usize)); N_COLUMNS];
     k[MEMORY_0] = Some((1, 0));
     k[MEMORY_1] = Some((1, 0));
@@ -140,17 +160,25 @@ pub fn col_kappa_sources(log_bytecode: usize) -> Vec<Option<(usize, usize)>> {
     k[BYTECODE_FINAL_COUNTERS] = Some((0, log_bytecode));
     // `q_keccak` is `2^(SLOT_LOG + n_steps_log)` words, and the KECCAK table is `2^n_steps_log` rows.
     k[QKECCAK] = Some((2 + verifier::layout::OP_KECCAK, crate::keccak::SLOT_LOG));
-    // `q_flock` is `2^(8 + tau)` words for `2^tau` instances, the BLAKE3 table's height.
-    k[QFLOCK] = Some((2 + verifier::layout::OP_BLAKE3, verifier::layout::QFLOCK_SLOT_BITS));
+    // `q_flock` is `2^8` words an instance, a row of the BLAKE3 table: a piece of it for each of the table's.
+    k[QFLOCK] = Some((pieces[0], verifier::layout::QFLOCK_SLOT_BITS));
     for t in 0..tables::N_TABLES {
         let base = GLOBAL_COLUMN_BASES[t];
-        k[base..base + TABLE_WIDTHS[t]].fill(Some((2 + t, 0)));
+        let source = if t == verifier::layout::OP_BLAKE3 { pieces[0] } else { 2 + t };
+        k[base..base + TABLE_WIDTHS[t]].fill(Some((source, 0)));
     }
     // The columns `q_keccak` carries are virtual: it holds the input lanes and the KECCAK columns riding its spare
     // slots, whose claims route to those slots (`slot_claim`), and the output lanes are the reduction's to prove.
     for (col, k) in k.iter_mut().enumerate() {
         if keccak_value(col).is_some() || verifier::layout::qflock_slot(col).is_some() {
             *k = None;
+        }
+    }
+    // A second piece where the column has a block: its first piece's, at the second's height.
+    k.resize(N_BLOCKS, None);
+    for col in 0..N_COLUMNS {
+        if let (Some(second), Some((_, adj))) = (second_piece(col), k[col]) {
+            k[second] = Some((pieces[1], adj));
         }
     }
     k
@@ -176,9 +204,15 @@ pub fn block_kappa_sources(log_bytecode: usize) -> Vec<(usize, usize)> {
 
 /// Each column's log size (`kappa`): [`col_kappa_sources`] at the announced sizes, `None` for a virtual column.
 /// Depends only on the public sizes, so the verifier can reconstruct the placements.
-fn col_kappas(log_mem: usize, log_bytecode: usize, taus: [usize; tables::N_TABLES]) -> Vec<Option<usize>> {
+fn col_kappas(
+    log_mem: usize,
+    log_bytecode: usize,
+    taus: [usize; tables::N_TABLES],
+    blake3: [usize; 2],
+) -> Vec<Option<usize>> {
     let mut values = vec![0usize, log_mem];
     values.extend(taus);
+    values.extend(blake3);
     col_kappa_sources(log_bytecode)
         .iter()
         .map(|s| s.map(|(source, adj)| values[source] + adj))
@@ -259,12 +293,15 @@ pub fn layout_of(log_bytecode: usize, log_mem: usize, rows: [usize; tables::N_TA
         count_blocks.extend(table.count_columns().map(|c| table_block(vec![Col(c)])));
     }
 
-    let (placements, shape) = witness::placements_of(&col_kappas(log_mem, log_bytecode, taus));
+    let blake3 = verifier::layout::OP_BLAKE3;
+    let blake3 = verifier::layout::blake3_pieces(rows[blake3] as u64, taus[blake3]);
+    let (placements, shape) = witness::placements_of(&col_kappas(log_mem, log_bytecode, taus, blake3));
     Layout {
         push,
         pull,
         count: count_blocks,
         placements,
+        blake3,
         shape,
         taus,
         rows,
@@ -293,10 +330,23 @@ pub(crate) fn build(program: &Program, exec: &Execution, l: Layout) -> Witness {
     let mut windows = witness::split_stack(&mut q, &l.placements);
     // An output lane is in neither the stack nor `q_keccak`, but the bus reads it: it has a buffer of its own.
     let steps = 1 << l.taus[verifier::layout::OP_KECCAK];
+    // A BLAKE3 column is filled whole in a buffer of its own, which the bus and the table sumcheck read: the stack
+    // holds its two pieces, written from the buffer once it is full.
+    let instances = 1 << l.taus[verifier::layout::OP_BLAKE3];
     let mut virt: Vec<(usize, Vec<F64>)> = (0..N_COLUMNS)
-        .filter(|&i| matches!(keccak_value(i), Some(KeccakLane::Output(_))))
-        .map(|i| (i, vec![F64::ZERO; steps]))
+        .filter_map(|i| match keccak_value(i) {
+            Some(KeccakLane::Output(_)) => Some((i, vec![F64::ZERO; steps])),
+            _ if blake3_column(i) => Some((i, parallel::filled(instances, F64::ZERO))),
+            _ => None,
+        })
         .collect();
+    let mut pieces: Vec<(usize, [&mut [F64]; 2])> = (0..N_COLUMNS)
+        .filter_map(|i| {
+            let second = second_piece(i)?;
+            Some((i, [i, second].map(|block| std::mem::take(&mut windows[block]))))
+        })
+        .collect();
+    windows.truncate(N_COLUMNS);
     for (i, buf) in virt.iter_mut() {
         windows[*i] = buf;
     }
@@ -361,8 +411,22 @@ pub(crate) fn build(program: &Program, exec: &Execution, l: Layout) -> Witness {
             let cells = CELLS.map(|(operand, step)| exec.mem.word((row.fp + offsets[operand] + step) as usize));
             compression(&cells)
         });
-        crate::blake3flock::place(&blocks, windows[QFLOCK])
+        let base = GLOBAL_COLUMN_BASES[verifier::layout::OP_BLAKE3];
+        let (q_flock, columns) = pieces.split_first_mut().expect("q_flock's pieces lead");
+        assert_eq!(q_flock.0, QFLOCK);
+        let limbs: Vec<(usize, &mut [F64])> = (windows[base..].iter_mut().enumerate())
+            .filter_map(|(local, window)| Some((verifier::layout::qflock_slot(base + local)?, &mut **window)))
+            .collect();
+        let reduction = crate::blake3flock::place(blocks, &mut q_flock.1, limbs);
+        // The table's own columns: each piece is its rows of the column.
+        for (i, [first, second]) in columns {
+            let (column, half) = (&windows[*i], first.len());
+            first.copy_from_slice(&column[..half]);
+            second.copy_from_slice(&column[half..half + second.len()]);
+        }
+        reduction
     });
+    drop(pieces);
     drop(windows);
     Witness {
         q,

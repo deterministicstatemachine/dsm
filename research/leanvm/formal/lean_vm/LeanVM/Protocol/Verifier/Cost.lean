@@ -417,7 +417,9 @@ theorem layoutBounds_of_buildLayout {bytecode : List K} {logMemory : ℕ} {table
     obtain ⟨-, -, hm, hall, hb, hlen⟩ := hc
     set hts := List.zipWith (fun rows floor ↦ max (log2Ceil rows) floor) tableRows tableLogFloors
     rcases hbb : busBlocks hts tableRows with ⟨push, pull, count⟩
-    rcases hpl : placementsOf (columnKappas logMemory (logLength - busBits) hts) with ⟨pl, sl⟩
+    rcases hpl : piecesOf (columnKappas logMemory (logLength - busBits) hts
+        (blake3Pieces (tableRows.getD opBlake3 0) (hts.getD opBlake3 0)))
+        (blake3Pieces (tableRows.getD opBlake3 0) (hts.getD opBlake3 0)).1 with ⟨pl, sl⟩
     simp only [hbb, hpl, Option.some.injEq] at h
     subst h
     have hlen6 : tableRows.length = 7 := by simpa [tables] using hlen
@@ -757,8 +759,8 @@ theorem costs_verifyFlockZerocheck (logN : ℕ) (hN : logN ≤ 44) :
   all_goals simp only [flockZerocheckCost, kBits, roundCost] at *; omega
 
 /-- **Flock's lincheck.** -/
-theorem costs_verifyFlockLincheck (zc : FlockZerocheck) :
-    VerifierProgram.Costs height (verifyFlockLincheck zc) flockLincheckCost fun _ ↦ True := by
+theorem costs_verifyFlockLincheck (zc : FlockZerocheck) (instances : ℕ) :
+    VerifierProgram.Costs height (verifyFlockLincheck zc instances) flockLincheckCost fun _ ↦ True := by
   unfold verifyFlockLincheck
   refine VerifierProgram.Costs.seq (VerifierProgram.Costs.grindP _) (fun _ _ ↦ ?_)
     (by unfold flockLincheckCost; omega)
@@ -779,7 +781,7 @@ theorem costs_flockPhase {layout : Layout} (hl : LayoutBounds layout) :
   have hh := height_getD_le hl opBlake3
   refine VerifierProgram.Costs.seq (a := flockCost) (VerifierProgram.Costs.seq
     (costs_verifyFlockZerocheck _ (by unfold blake3R1csLogSize; omega)) (fun zc _ ↦
-      costs_verifyFlockLincheck zc) (by unfold flockCost; omega)) (fun _ _ ↦ trivial) le_rfl
+      costs_verifyFlockLincheck zc _) (by unfold flockCost; omega)) (fun _ _ ↦ trivial) le_rfl
 
 /-- **Ring switching**: a proof of work and sixteen challenges. -/
 theorem costs_ringSwitch (claims : List (List E × List E)) :

@@ -68,6 +68,10 @@ def chkA (c : Nat) : Atom → Option Nat
       if ins.length == 13 && (outs.length == 1 || outs.length == 2 || outs.length == 13) &&
           ins.all (oldB c) && runB c outs then some (c + outs.length)
       else none
+  | .blake3 ins outs =>
+      if ins.length == 13 && outs.length == 2 && ins.all (oldB c) && runB c outs then
+        some (c + outs.length)
+      else none
   | .frameAddr p run => if isN c p && run.all (oldB (c + 1)) then some (c + 1) else none
   | .touch t p => if oldB c p && isN c t then some (c + 1) else none
   | .hint (.limbs v ds) =>
@@ -127,6 +131,9 @@ noncomputable def rdAt (rd : Reader) (p : E) (k : Nat) : E := (rd (p.limb 0 * ad
 def kecOut (ws : List E) (inOdd outOdd : Bool) (c : Nat) : E :=
   if h : c < 13 then cellsOfState (keccakF1600 (stateOfCells (cells13 ws) inOdd)) outOdd ⟨c, h⟩ else 0
 
+/-- The outputs of a `BLAKE3` of the words `ws`: the new chaining value's cells. -/
+def blkOut (ws : List E) (c : Nat) : E := Blake3.chainCell (Blake3.compressCells (cells13 ws)) c
+
 /-- Limb `j` of a word, in `K`. -/
 def limbAt (x : E) (j : Nat) : E := if h : j < 2 then ofK (x.limb ⟨j, h⟩) else 0
 
@@ -149,6 +156,7 @@ noncomputable def newA (rd : Reader) (w : Nat → E) (l : List E) (a : Atom) : L
       if isN c y then [σ k * (σ x)⁻¹, rdAt rd (σ x) 0, rdAt rd (σ k * (σ x)⁻¹) 0]
       else [rdAt rd (σ x) 0, rdAt rd (σ y) 0, σ x * σ y]
   | .keccak ins outs i o => (List.range outs.length).map (kecOut (ins.map σ) i o)
+  | .blake3 ins outs => (List.range outs.length).map (blkOut (ins.map σ))
   | .frameAddr _ _ => [w c]
   | .touch _ p => [rdAt rd (σ p) 0]
   | .hint (.limbs v ds) => (List.range ds.length).map (limbAt (σ v))
@@ -190,6 +198,8 @@ def Good (rd : Reader) (S : List Atom) (w : Nat → E) (σ : Val) : Atom → Pro
       (outs.length = 1 ∨ outs.length = 2 ∨ outs.length = 13) ∧
       ∀ (c : Fin 13) (hc : c.val < outs.length), σ outs[c.val] =
         cellsOfState (keccakF1600 (stateOfCells (cells13 (ins.map σ)) i)) o c
+  | .blake3 ins outs => ins.length = 13 ∧ outs.length = 2 ∧
+      ∀ (c : Nat) (hc : c < outs.length), σ outs[c] = blkOut (ins.map σ) c
   | .frameAddr p _ => σ p = w p.idx
   | .touch t p => σ t = rdAt rd (σ p) 0
   | .hint (.limbs v ds) => ∀ j (h : j < ds.length), σ ds[j] = limbAt (σ v) j
@@ -274,6 +284,13 @@ theorem holds_of_good {rd : Reader} {S : List Atom} {w : Nat → E} {σ : Val} {
     · exact keccak_holds_of (oc := .one) h1 h2 hk h3
     · exact keccak_holds_of (oc := .two) h1 h2 hk h3
     · exact keccak_holds_of (oc := .all) h1 h2 hk h3
+  | blake3 ins outs =>
+    obtain ⟨h1, h2, h3⟩ := hg
+    refine ⟨h1, h2, ?_, ?_⟩
+    · rw [cells13, List.getD_eq_getElem _ _ (by simp [h2]), List.getElem_map]
+      exact h3 0 (by omega)
+    · rw [cells13, List.getD_eq_getElem _ _ (by simp [h2]), List.getElem_map]
+      exact h3 1 (by omega)
   | frameAddr p run => exact hs
   | hint h => trivial
   | touch t p => exact load_of_rdAt hg hs.1 hs.2
@@ -385,6 +402,13 @@ theorem good_congr {rd : Reader} {S : List Atom} {w : Nat → E} {σ σ' : Val} 
       forall_eq] at h he ⊢
     rwa [← he.1, ← he.2.1, ← he.2.2.1, ← he.2.2.2.1, ← he.2.2.2.2]
   | keccak ins outs i o =>
+    simp only [Good] at h ⊢
+    have e1 : ins.map σ = ins.map σ' :=
+      List.map_congr_left fun v hv => he v (by simp [Atom.vals, hv])
+    refine ⟨h.1, h.2.1, fun c hc => ?_⟩
+    rw [← e1, ← he _ (by simp [Atom.vals, List.getElem_mem])]
+    exact h.2.2 c hc
+  | blake3 ins outs =>
     simp only [Good] at h ⊢
     have e1 : ins.map σ = ins.map σ' :=
       List.map_congr_left fun v hv => he v (by simp [Atom.vals, hv])
@@ -702,6 +726,27 @@ theorem stepA {a : Atom} {c' : Nat} (h : chkA l.length a = some c') :
       · refine ⟨hl, by rcases ho with (h | h) | h <;> simp [h], fun c hc => ?_⟩
         rw [hins, runB_spec hout c hc, ofArgs_new, hn]
         simp [kecOut, c.isLt, hc]
+    · exact absurd h (by simp)
+  | blake3 ins outs =>
+    simp only [chkA] at h
+    split at h
+    · rename_i hc
+      cases h
+      simp only [Bool.and_eq_true, beq_iff_eq] at hc
+      obtain ⟨⟨⟨hl, ho⟩, hin⟩, hout⟩ := hc
+      have hn : newA rd w l (.blake3 ins outs) =
+          (List.range outs.length).map (blkOut (ins.map σ₀)) := by
+        simp [newA]
+      have hins : ins.map (B1.Val.ofArgs (l ++ newA rd w l (.blake3 ins outs))) = ins.map σ₀ :=
+        List.map_congr_left fun v hv => old_eq l (all_old hin v hv)
+      refine ⟨by simp [hn], fun v hv => ?_, ?_⟩
+      · simp only [Atom.vals, List.mem_append] at hv
+        rcases hv with hv | hv
+        · have := (oldB_spec (all_old hin v hv)).2; omega
+        · have := (runB_mem hout hv).2.2; omega
+      · refine ⟨hl, ho, fun c hc => ?_⟩
+        rw [hins, runB_spec hout c hc, ofArgs_new, hn]
+        simp [hc]
     · exact absurd h (by simp)
   | frameAddr p run =>
     simp only [chkA] at h

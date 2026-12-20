@@ -104,8 +104,10 @@ impl<F: Scalar, S: Search> ProverState<F, S> {
     /// Proof-of-work grind of `bits` before the next challenge, which divides that verifier message's
     /// round-by-round error by `2^bits` (the prover must redo the work to re-roll it). Binds the nonce and
     /// transmits it on the stream as raw transport (already bound, so NOT re-absorbed). A grind of zero bits
-    /// is nothing: no nonce, no permutation.
+    /// is nothing: no nonce, no permutation. The search is a span of its own, `Grind`: its length is luck of the
+    /// transcript, which a profile tells apart from the prover's work.
     pub fn grind(&mut self, bits: u32) {
+        let _span = (bits > 0).then(|| tracing::info_span!("Grind", bits).entered());
         if let Some(nonce) = self.fs.grind::<S>(bits) {
             self.stream.push(verifier::E::new(nonce, 0));
         }
@@ -114,6 +116,7 @@ impl<F: Scalar, S: Search> ProverState<F, S> {
     /// [`Self::grind`] of `bits > 0`, then [`Self::sample`], stepping past passing nonces whose challenge is not
     /// `usable`: a verifier accepts any passing nonce.
     pub fn grind_sample(&mut self, bits: u32, usable: impl Fn(F) -> bool) -> F {
+        let _span = tracing::info_span!("Grind", bits).entered();
         let mut from = 0;
         loop {
             let mut fs = self.fs.clone();

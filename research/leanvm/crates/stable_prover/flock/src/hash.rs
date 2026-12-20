@@ -155,7 +155,43 @@ pub const GS_BASE: usize = LAST_NODE_BASE + WORD_BITS; // 1280
 pub const X_BASE: usize = GS_BASE + N_G * G_STRIDE; // 11,584
 pub const Y_BASE: usize = X_BASE + SLOT_BITS;
 pub const W_BASE: usize = Y_BASE + SLOT_BITS;
-pub const USEFUL_BITS: usize = W_BASE + SLOT_BITS; // 12,352
+/// The shift's rows. The bytes the circuit places are 64 consecutive bytes of `S = W ‖ X ‖ Y`, from byte `s` of it,
+/// `s` in `0..16`: `s = 7` is the placement above (`W`'s last 25 bytes, `X`, `Y`'s first 7). `s` is read from the
+/// compression's own inputs: bits 8..12 of the block-length word hold `s XOR 7`, so a block length under 256 keeps
+/// `s = 7`, and those four bits are selector only, not part of the length the compression hashes. Four stages move
+/// the bytes by 8, 4, 2 and 1 where the stage's bit of `s` is set; a stage's row per output bit is the product
+/// `bit of s · (byte i XOR byte i + step)`, and its output is byte `i` XOR that product.
+pub const SHIFT_BASE: usize = W_BASE + SLOT_BITS; // 12,352
+/// Where the four selector bits sit: bits 8..12 of the block-length word.
+pub const SHIFT_SEL_BASE: usize = FINAL_BASE + 8;
+pub const SHIFT_SEL_BITS: usize = 4;
+/// The shift a zero selector means.
+pub const SHIFT_DEFAULT: usize = 7;
+/// The stages in order: (the bit of `s` that turns it on, the bytes it moves, the bytes it outputs). A stage reads
+/// `output + step` bytes, so the first reads 79 bytes of `S` and the last outputs the block's 64.
+pub const SHIFT_STAGES: [(usize, usize, usize); 4] = [(3, 8, 71), (2, 4, 67), (1, 2, 65), (0, 1, 64)];
+/// The bytes of `S` the first stage reads.
+pub const SHIFT_SRC_BYTES: usize = 79;
+pub const SHIFT_ROWS: usize = 8 * (71 + 67 + 65 + 64); // 2,136
+pub const USEFUL_BITS: usize = SHIFT_BASE + SHIFT_ROWS; // 14,488
+
+const _: () = {
+    // Each stage outputs what the next reads, and the last outputs the block.
+    let mut need = SHIFT_SRC_BYTES;
+    let mut rows = 0;
+    let mut j = 0;
+    while j < SHIFT_STAGES.len() {
+        let (_, step, out) = SHIFT_STAGES[j];
+        assert!(out + step == need);
+        need = out;
+        rows += 8 * out;
+        j += 1;
+    }
+    assert!(need == 64 && rows == SHIFT_ROWS);
+    // The largest shift reads no byte past the 79 the first stage takes.
+    assert!((1 << SHIFT_SEL_BITS) - 1 + 64 == SHIFT_SRC_BYTES);
+    assert!(SHIFT_SEL_BASE + SHIFT_SEL_BITS <= FINAL_BASE + WORD_BITS);
+};
 
 const _: () = assert!(USEFUL_BITS <= K, "BLAKE2s does not fit the 2^K_LOG block");
 
@@ -233,32 +269,73 @@ pub fn blake2s_compress(h: &[u32; 8], m: &[u32; 16], t: u64, f0: u32, f1: u32) -
 }
 
 /// One compression input: `(h, m, t, f0, f1, xyw)`, `xyw` the words of `X`, `Y`, `W` ([`X_BASE`]); the block hashed is
-/// [`effective_message`].
+/// [`effective_message`], and the block length hashed is [`hashed_len`] of `f0`.
 pub type Compression = ([u32; 8], [u32; 16], u64, u32, u32, [u32; 24]);
 
-/// The z position of the `X`/`Y`/`W` bit the circuit places at block bit `bit`, if any.
-pub fn reloc_source(bit: usize) -> Option<usize> {
-    let (p, k) = (bit / 8, bit % 8);
-    match p {
-        0..25 => Some(W_BASE + 8 * (p + 7) + k),
-        25..57 => Some(X_BASE + 8 * (p - 25) + k),
-        57..64 => Some(Y_BASE + 8 * (p - 57) + k),
-        _ => None,
+/// The z position of bit `k` of byte `q` of `S = W ‖ X ‖ Y`.
+pub fn shift_source(q: usize, k: usize) -> usize {
+    debug_assert!(q < 96 && k < 8);
+    match q {
+        0..32 => W_BASE + 8 * q + k,
+        32..64 => X_BASE + 8 * (q - 32) + k,
+        _ => Y_BASE + 8 * (q - 64) + k,
     }
 }
 
-/// The block a compression hashes: the message slots XOR the placed `X`, `Y`, `W` bytes.
-pub fn effective_message(m: &[u32; 16], xyw: &[u32; 24]) -> [u32; 16] {
-    let mut out = *m;
-    for bit in 0..512 {
-        if let Some(src) = reloc_source(bit) {
-            let s = src - X_BASE;
-            if (xyw[s / 32] >> (s % 32)) & 1 == 1 {
-                out[bit / 32] ^= 1 << (bit % 32);
-            }
+/// Where the witness's last run of equal blocks begins, for the zerocheck to sum that run from one block: a hash
+/// witness is padded to a power of two with zero blocks. `usize::MAX` if the last block is not
+/// repeated. `A·z` and `B·z` of equal blocks are equal, so `z` decides.
+fn repeated_tail(z_packed: &[u64]) -> usize {
+    let words = K / 64;
+    let n = z_packed.len() / words;
+    let last = &z_packed[(n - 1) * words..];
+    let mut first = n - 1;
+    while first > 0 && z_packed[(first - 1) * words..first * words] == *last {
+        first -= 1;
+    }
+    if first + 1 < n { first } else { usize::MAX }
+}
+
+/// The shift a block-length word selects: its bits 8..12, XOR [`SHIFT_DEFAULT`].
+pub fn shift_of(f0: u32) -> usize {
+    ((f0 >> 8) as usize & ((1 << SHIFT_SEL_BITS) - 1)) ^ SHIFT_DEFAULT
+}
+
+/// The block length a compression hashes: the word without its selector bits.
+pub fn hashed_len(f0: u32) -> u32 {
+    f0 & !(((1 << SHIFT_SEL_BITS) - 1) << 8)
+}
+
+/// The bytes of `S = W ‖ X ‖ Y`, from `xyw`'s words (`X`, `Y`, `W`, each little-endian).
+fn shift_bytes(xyw: &[u32; 24]) -> [u8; 96] {
+    let word_bytes = |words: &[u32], out: &mut [u8]| {
+        for (i, w) in words.iter().enumerate() {
+            out[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
         }
+    };
+    let mut s = [0u8; 96];
+    word_bytes(&xyw[16..24], &mut s[0..32]);
+    word_bytes(&xyw[0..8], &mut s[32..64]);
+    word_bytes(&xyw[8..16], &mut s[64..96]);
+    s
+}
+
+/// The block a compression hashes: the message slots XOR the 64 bytes of `S = W ‖ X ‖ Y` from byte
+/// [`shift_of`]`(f0)`.
+pub fn effective_message(m: &[u32; 16], f0: u32, xyw: &[u32; 24]) -> [u32; 16] {
+    let s = shift_bytes(xyw);
+    let shift = shift_of(f0);
+    let mut out = *m;
+    for p in 0..64 {
+        out[p / 4] ^= (s[p + shift] as u32) << (8 * (p % 4));
     }
     out
+}
+
+/// The new chaining value of a [`Compression`]: what the circuit's `out` slots hold.
+pub fn compress(c: &Compression) -> [u32; 8] {
+    let (h, m, t, f0, f1, xyw) = c;
+    blake2s_compress(h, &effective_message(m, *f0, xyw), *t, hashed_len(*f0), *f1)
 }
 
 /// BLAKE3's initial chaining value, its IV (the key words of an unkeyed hash).
@@ -279,12 +356,6 @@ pub fn pinned_compression(m: [u32; 16]) -> Compression {
     (param_iv(), m, PINNED_T, PINNED_F0, PINNED_F1, [0; 24])
 }
 
-/// The padding instance: `blake3(0^64)`. Fills unused trailing slots so every
-/// batched block is a valid instance with constant wire 1, as the lincheck
-/// const-wire pin requires.
-pub fn padding_block() -> Compression {
-    pinned_compression([0u32; 16])
-}
 
 /// Minimum `n_blocks_log` needed to prove `n_blocks` compressions.
 pub fn min_n_blocks_log(n_blocks: usize) -> usize {
@@ -297,6 +368,93 @@ pub fn min_n_blocks_log(n_blocks: usize) -> usize {
 // over matrices that are never materialized. The row assignment these walks
 // encode is specified in doc/leanvm, Annex C "Evaluating the matrices".
 // ---------------------------------------------------------------------------
+
+/// One byte's wire values, bit `k` the F128 combination `⟨lin_func_k, w⟩`.
+type WireByte = [F128; 8];
+
+/// The first row of each shift stage.
+const fn shift_stage_base(stage: usize) -> usize {
+    let mut base = SHIFT_BASE;
+    let mut j = 0;
+    while j < stage {
+        base += 8 * SHIFT_STAGES[j].2;
+        j += 1;
+    }
+    base
+}
+
+/// A stage's selector wire: its bit of `s`, the slot XOR the constant wire where [`SHIFT_DEFAULT`] has the bit.
+/// Returns the slot and whether the constant wire is added.
+const fn shift_selector(bit: usize) -> (usize, bool) {
+    (SHIFT_SEL_BASE + bit, (SHIFT_DEFAULT >> bit) & 1 == 1)
+}
+
+/// Walk the shift: report every stage's product rows to `sink` and return the 64 placed bytes' wires.
+///
+///   stage row base+8i+k:  A = sel,  B = in[i][k] ⊕ in[i+step][k]
+///   out[i][k]           = in[i][k] ⊕ w[base+8i+k]
+fn walk_shift(sink: &mut crate::gf2::RowValues, w: &[F128]) -> Vec<WireByte> {
+    let mut cur: Vec<WireByte> =
+        (0..SHIFT_SRC_BYTES).map(|q| std::array::from_fn(|k| w[shift_source(q, k)])).collect();
+    for (stage, &(bit, step, out)) in SHIFT_STAGES.iter().enumerate() {
+        let base = shift_stage_base(stage);
+        let (slot, with_const) = shift_selector(bit);
+        let sel = if with_const { w[slot] + w[Z_CONST_POS] } else { w[slot] };
+        cur = (0..out)
+            .map(|i| {
+                std::array::from_fn(|k| {
+                    let row = base + 8 * i + k;
+                    sink.product(row, sel, cur[i][k] + cur[i + step][k]);
+                    cur[i][k] + w[row]
+                })
+            })
+            .collect();
+    }
+    cur
+}
+
+/// Transpose of [`walk_shift`], whose rows it mirrors exactly. `adj` is the adjoint of the 64 placed bytes; deposits
+/// the marginal entries of the stage rows' slots, the selector slots and the bytes of `S` into `m`, and returns the
+/// adjoint of the constant wire.
+///
+/// A stage's output bit reads its input bit and its row's slot. Its row reads the selector on the A side, and its
+/// input bits `i` and `i + step` on the B side. The stages are undone last to first, so an input's adjoint is
+/// complete before the stage that produced it is transposed.
+fn back_shift(m: &mut [F128], u: &[F128], adj: Vec<WireByte>, side: MatrixSide) -> F128 {
+    let mut const_adj = F128::ZERO;
+    let mut adj_out = adj;
+    for (stage, &(bit, step, out)) in SHIFT_STAGES.iter().enumerate().rev() {
+        debug_assert_eq!(adj_out.len(), out);
+        let base = shift_stage_base(stage);
+        let mut adj_in = vec![[F128::ZERO; 8]; out + step];
+        let mut sel_adj = F128::ZERO;
+        for i in 0..out {
+            for k in 0..8 {
+                let row = base + 8 * i + k;
+                let o = adj_out[i][k];
+                m[row] += o;
+                adj_in[i][k] += o;
+                let (pa, pb) = side.split(u[row]);
+                sel_adj += pa;
+                adj_in[i][k] += pb;
+                adj_in[i + step][k] += pb;
+            }
+        }
+        let (slot, with_const) = shift_selector(bit);
+        m[slot] += sel_adj;
+        if with_const {
+            const_adj += sel_adj;
+        }
+        adj_out = adj_in;
+    }
+    debug_assert_eq!(adj_out.len(), SHIFT_SRC_BYTES);
+    for (q, byte) in adj_out.iter().enumerate() {
+        for k in 0..8 {
+            m[shift_source(q, k)] += byte[k];
+        }
+    }
+    const_adj
+}
 
 /// One forward pass of the circuit against column weights `w`, storing every row's operand pair.
 fn forward_walk(sink: &mut crate::gf2::RowValues, w: &[F128]) {
@@ -312,13 +470,13 @@ fn forward_walk(sink: &mut crate::gf2::RowValues, w: &[F128]) {
             sink.bconst(s, w[s]);
         }
     }
-    // The effective message words: the slots, XOR the placed X/Y/W bits.
+    // The effective message words: the slots, XOR the shifted bytes of W ‖ X ‖ Y.
+    let placed = walk_shift(sink, w);
     let msg: [WireWord; 16] = std::array::from_fn(|i| {
         let mut word = wire_from_slot_base(w, m_bit(i, 0));
         for (j, bit) in word.iter_mut().enumerate() {
-            if let Some(src) = reloc_source(WORD_BITS * i + j) {
-                *bit += w[src];
-            }
+            let n = WORD_BITS * i + j;
+            *bit += placed[n / 8][n % 8];
         }
         word
     });
@@ -335,6 +493,10 @@ fn forward_walk(sink: &mut crate::gf2::RowValues, w: &[F128]) {
         .enumerate()
     {
         state[12 + i] = wire_from_slot_base(w, base);
+    }
+    // The block-length word's selector bits are not part of the length hashed.
+    for b in 0..SHIFT_SEL_BITS {
+        state[14][SHIFT_SEL_BASE - FINAL_BASE + b] = F128::ZERO;
     }
 
     for r in 0..N_ROUNDS {
@@ -419,13 +581,14 @@ fn marginal_walk_side(side: MatrixSide, u: &[F128]) -> Vec<F128> {
             u_bconst += b;
         }
     }
-    // A message word's adjoint lands on its slot and on the X/Y/W bit placed there.
-    let add_msg = |m: &mut Vec<F128>, word: usize, adj: &WireWord| {
+    // A message word's adjoint lands on its slot and on the placed byte's bit there, whose adjoints the shift's
+    // transpose takes once the rounds are done.
+    let mut placed_adj = vec![[F128::ZERO; 8]; 64];
+    let mut add_msg = |m: &mut Vec<F128>, word: usize, adj: &WireWord| {
         for i in 0..WORD_BITS {
             m[m_bit(word, i)] += adj[i];
-            if let Some(src) = reloc_source(WORD_BITS * word + i) {
-                m[src] += adj[i];
-            }
+            let n = WORD_BITS * word + i;
+            placed_adj[n / 8][n % 8] += adj[i];
         }
     };
 
@@ -509,9 +672,14 @@ fn marginal_walk_side(side: MatrixSide, u: &[F128]) -> Vec<F128> {
         .enumerate()
     {
         for b in 0..WORD_BITS {
-            m[base + b] += adj[12 + i][b];
+            // The block-length word's selector bits are not in the state.
+            let selector = base == FINAL_BASE && (8..8 + SHIFT_SEL_BITS).contains(&b);
+            if !selector {
+                m[base + b] += adj[12 + i][b];
+            }
         }
     }
+    const_adj += back_shift(&mut m, u, placed_adj, side);
 
     // The constant row itself plus the B-side constant shared by every non-product row.
     m[Z_CONST_POS] += const_adj + u[Z_CONST_POS] + u_bconst;
@@ -608,9 +776,30 @@ fn build_block_witness_ab_packed_into(
     for (j, &word) in xyw.iter().enumerate() {
         write_lin_word_ab_packed(X_BASE + WORD_BITS * j, word, z, a, b);
     }
-    let m = &effective_message(m, xyw);
+    // The shift's rows: a = the stage's bit of s on every row, b = byte i XOR byte i + step, z = their product.
+    let mut cur = shift_bytes(xyw).to_vec();
+    let shift = shift_of(f0);
+    for (stage, &(bit, step, out)) in SHIFT_STAGES.iter().enumerate() {
+        let base = shift_stage_base(stage);
+        let on = (shift >> bit) & 1 == 1;
+        for i in 0..out {
+            let diff = cur[i] ^ cur[i + step];
+            let pos = base + 8 * i;
+            let (word, sh) = (pos >> 6, pos & 63);
+            b[word] |= (diff as u64) << sh;
+            if on {
+                a[word] |= 0xFF << sh;
+                z[word] |= (diff as u64) << sh;
+                cur[i] = cur[i + step];
+            }
+        }
+        cur.truncate(out);
+    }
+    let plain = m;
+    let m = &effective_message(m, f0, xyw);
+    debug_assert!((0..64).all(|p| ((m[p / 4] ^ plain[p / 4]) >> (8 * (p % 4))) as u8 == cur[p]));
 
-    let mut v = initial_state(h, t, f0, f1);
+    let mut v = initial_state(h, t, hashed_len(f0), f1);
     for r in 0..N_ROUNDS {
         for g_in_round in 0..N_G_PER_ROUND {
             let g = r * N_G_PER_ROUND + g_in_round;
@@ -679,16 +868,188 @@ pub fn generate_witness_with_ab_packed_and_lincheck(
     blocks: &[Compression],
     n_blocks_log: usize,
 ) -> (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u8>) {
-    let padding = padding_block();
     drive_witness_packed_and_lincheck(
         blocks,
-        Some(&padding),
+        None,
         n_blocks_log,
         K_LOG,
         |&(ref h, ref m, t, f0, f1, ref xyw), z, a, b| {
             build_block_witness_ab_packed_into(h, m, t, f0, f1, xyw, z, a, b)
         },
     )
+}
+
+/// [`generate_witness_with_ab_packed_and_lincheck`] without the lincheck stripe, which
+/// [`Blake2sSetup::prove_reduction_owned`] builds from `z` when the lincheck's turn comes.
+pub fn generate_witness_with_ab_packed(blocks: &[Compression], n_blocks_log: usize) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
+    let (z, a, b, _) = crate::witness::drive_witness_packed(
+        blocks,
+        None,
+        n_blocks_log,
+        K_LOG,
+        crate::witness::Tables::Zab,
+        |&(ref h, ref m, t, f0, f1, ref xyw), z, a, b| build_block_witness_ab_packed_into(h, m, t, f0, f1, xyw, z, a, b),
+    );
+    (z, a, b)
+}
+
+/// The packed `z` alone, as [`generate_witness_with_ab_packed_and_lincheck`] builds it: what a commitment to the
+/// witness reads.
+pub fn generate_witness_packed(blocks: &[Compression], n_blocks_log: usize) -> Vec<u64> {
+    crate::witness::drive_witness_packed(
+        blocks,
+        None,
+        n_blocks_log,
+        K_LOG,
+        crate::witness::Tables::Z,
+        |&(ref h, ref m, t, f0, f1, ref xyw), z, a, b| build_block_witness_ab_packed_into(h, m, t, f0, f1, xyw, z, a, b),
+    )
+    .0
+}
+
+/// `log_2` of the blocks of a run of [`StreamedWitness`]: 8 MiB of each table, few runs for the pool to take turns
+/// between and a peak under the commitment's.
+const RUN_LOG: usize = 12;
+
+/// An instance's packed words in one table, edited before anything reads them: see [`StreamedWitness::new`].
+pub type Edit<'a> = &'a (dyn Fn(usize, &mut [u64]) + Sync);
+
+/// The packed witness of `blocks`, `2^n_blocks_log` instances, the ones past the blocks zero, built where it is read,
+/// a run of [`RUN_LOG`] blocks at a time: the whole witness, `z`, `A·z` and `B·z` (three times the committed
+/// `q_flock`), is never held. A run is the same function of the same blocks as [`generate_witness_with_ab_packed`]'s
+/// words there, so whatever reads it reads the same bits.
+pub struct StreamedWitness<'a> {
+    blocks: &'a [Compression],
+    n_blocks_log: usize,
+    edit: Option<Edit<'a>>,
+}
+
+impl<'a> StreamedWitness<'a> {
+    /// `edit(instance, words)`, a research build's, edits each block's words in each table it builds.
+    pub fn new(blocks: &'a [Compression], n_blocks_log: usize, edit: Option<Edit<'a>>) -> Self {
+        assert!(blocks.len() <= 1 << n_blocks_log, "the instances hold the blocks");
+        Self {
+            blocks,
+            n_blocks_log,
+            edit,
+        }
+    }
+
+    /// `log_2` of the blocks of a run.
+    pub fn run_log(&self) -> usize {
+        RUN_LOG.min(self.n_blocks_log)
+    }
+
+    /// The `2^log` instances from `first`: `z` into `z` and, with `ab`, `A·z` and `B·z` into it, `K / 64` words an
+    /// instance.
+    pub fn fill(&self, first: usize, log: usize, z: &mut [u64], ab: Option<(&mut [u64], &mut [u64])>) {
+        let blocks = &self.blocks[first.min(self.blocks.len())..(first + (1 << log)).min(self.blocks.len())];
+        let mut ab = ab;
+        crate::witness::drive_witness_packed_into(
+            blocks,
+            log,
+            K_LOG,
+            z,
+            ab.as_mut().map(|(a, b)| (&mut **a, &mut **b)),
+            |&(ref h, ref m, t, f0, f1, ref xyw), z, a, b| build_block_witness_ab_packed_into(h, m, t, f0, f1, xyw, z, a, b),
+        );
+        if let Some(edit) = self.edit {
+            let words = K / 64;
+            for i in 0..blocks.len() {
+                edit(first + i, &mut z[i * words..][..words]);
+                if let Some((a, b)) = ab.as_mut() {
+                    edit(first + i, &mut a[i * words..][..words]);
+                    edit(first + i, &mut b[i * words..][..words]);
+                }
+            }
+        }
+    }
+
+    /// The last instance's `(z, A·z, B·z)`.
+    fn last(&self) -> [Vec<u64>; 3] {
+        let mut t: [Vec<u64>; 3] = std::array::from_fn(|_| vec![0u64; K / 64]);
+        let [z, a, b] = &mut t;
+        self.fill((1 << self.n_blocks_log) - 1, 0, z, Some((a, b)));
+        t
+    }
+
+    /// [`repeated_tail`] of the witness, its instances read backwards a run at a time from the last, as far as they
+    /// equal it.
+    fn repeated_tail(&self) -> usize {
+        let (words, n) = (K / 64, 1usize << self.n_blocks_log);
+        let [last, _, _] = self.last();
+        // The instances past the blocks are zero, and the last is one of them, or a block.
+        let mut first = if self.blocks.len() < n { self.blocks.len() } else { n - 1 };
+        let mut z = Vec::new();
+        'runs: while first > 0 {
+            // Instance `first - 1` and the ones before it in its run, or that one instance on its own first: the
+            // run of equal instances most often ends right there.
+            let log = if z.is_empty() { 0 } else { self.run_log() };
+            let start = (first - 1) >> log << log;
+            z.resize(words << log, 0);
+            self.fill(start, log, &mut z, None);
+            for i in (start..first).rev() {
+                if z[(i - start) * words..][..words] != *last {
+                    break 'runs;
+                }
+                first = i;
+            }
+        }
+        if first + 1 < n { first } else { usize::MAX }
+    }
+
+    /// `sum_i eq[i] z_i` over the instances, `z_i` the instance's `K` bits: the lincheck's fold of `z`, from each
+    /// run's stripe, its runs past the blocks being zero.
+    fn fold_z(&self, eq: &[F128]) -> Vec<F128> {
+        let (n_log, run_log) = (self.n_blocks_log, self.run_log());
+        let mut z = vec![0u64; (K / 64) << run_log];
+        if run_log == n_log || run_log < 3 {
+            // One run, the witness's stripe, as the held witness's lincheck folds it.
+            self.fill(0, n_log, &mut z, None);
+            let stripe = crate::witness::lincheck_stripe(&z, n_log, K_LOG);
+            return crate::lincheck::partial_fold_packed_z_best(&stripe, K_LOG + n_log.max(3), K_LOG, USEFUL_BITS, eq);
+        }
+        let mut sum = vec![F128::ZERO; K];
+        for start in (0..self.blocks.len()).step_by(1 << run_log) {
+            self.fill(start, run_log, &mut z, None);
+            let stripe = crate::witness::lincheck_stripe(&z, run_log, K_LOG);
+            let run = crate::lincheck::partial_fold_packed_z_best(
+                &stripe,
+                K_LOG + run_log,
+                K_LOG,
+                USEFUL_BITS,
+                &eq[start..start + (1 << run_log)],
+            );
+            sum.iter_mut().zip(run).for_each(|(s, r)| *s += r);
+        }
+        sum
+    }
+}
+
+/// [`StreamedWitness`]'s runs as the zerocheck reads them, built into buffers kept from one run to the next.
+struct WitnessRuns<'w, 'a> {
+    witness: &'w StreamedWitness<'a>,
+    tables: [Vec<u64>; 3],
+}
+
+impl crate::zerocheck::BitRuns for WitnessRuns<'_, '_> {
+    fn run_log(&self) -> usize {
+        self.witness.run_log()
+    }
+
+    fn read(&mut self, i: usize, read: &mut dyn FnMut(crate::zerocheck::multilinear::PackedWitness<'_>)) {
+        let log = self.run_log();
+        let [z, a, b] = &mut self.tables;
+        for t in [&mut *z, &mut *a, &mut *b] {
+            t.resize((K / 64) << log, 0);
+        }
+        self.witness.fill(i << log, log, z, Some((a, b)));
+        read(crate::zerocheck::multilinear::PackedWitness {
+            a: packed_bytes(a),
+            b: packed_bytes(b),
+            c: packed_bytes(z),
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -763,6 +1124,8 @@ pub fn ring_switch_open(n_blocks: usize, offset: usize, reduced: &SliceClaim) ->
     RingSwitchOpen {
         offset,
         points: vec![reduced.suffix_point.clone()],
+        scale: F128::ONE,
+        term: false,
     }
 }
 
@@ -824,6 +1187,85 @@ impl Blake2sSetup {
         self.prove_lincheck(stage, z_packed_lincheck, ps)
     }
 
+    /// [`Self::prove_reduction_precomputed`] on a witness it owns, the same transcript and claim, holding less at
+    /// its peak: `A·z` and `B·z` are freed once the zerocheck has read the packed bits for the last time (its tables
+    /// are stored then, and their rounds follow), and the lincheck stripe is built from `z` only after the
+    /// zerocheck, `z` freed with it.
+    pub fn prove_reduction_owned(
+        &self,
+        z_packed: Vec<u64>,
+        a_packed_words: Vec<u64>,
+        b_packed_words: Vec<u64>,
+        ps: &mut primitives::transcript::ProverState,
+    ) -> SliceClaim {
+        let span = tracing::info_span!("Zerocheck").entered();
+        let packed_len = 1usize << (self.m() - 6);
+        assert_eq!(z_packed.len(), packed_len, "wrong packed witness length");
+        assert_eq!(a_packed_words.len(), packed_len, "wrong packed A·z length");
+        assert_eq!(b_packed_words.len(), packed_len, "wrong packed B·z length");
+        let padding = crate::zerocheck::PaddingSpec::blocks(K_LOG, USEFUL_BITS).with_live_blocks(repeated_tail(&z_packed));
+        let bits = crate::zerocheck::prove_bit_rounds(
+            packed_bytes(&a_packed_words),
+            packed_bytes(&b_packed_words),
+            packed_bytes(&z_packed), // C = I, so c == z
+            self.m(),
+            &padding,
+            ps,
+        );
+        drop((a_packed_words, b_packed_words));
+        let zc_claim = crate::zerocheck::prove_table_rounds(bits, ps);
+        let stage = ZerocheckStage {
+            x_ab: x_ab_of(&zc_claim, K_LOG - K_SKIP),
+        };
+        drop(span);
+        let stripe = tracing::info_span!("Lincheck stripe")
+            .in_scope(|| crate::witness::lincheck_stripe(&z_packed, self.n_blocks_log, K_LOG));
+        drop(z_packed);
+        self.prove_lincheck(stage, &stripe, ps)
+    }
+
+    /// [`Self::prove_reduction_owned`] on a witness built where it is read ([`StreamedWitness`]): the same
+    /// transcript and claim, the witness never held. Every pass of the zerocheck over the packed bits, and the
+    /// lincheck's fold of `z`, builds its runs again from the blocks.
+    pub fn prove_reduction_streamed(
+        &self,
+        witness: &StreamedWitness<'_>,
+        ps: &mut primitives::transcript::ProverState,
+    ) -> SliceClaim {
+        assert_eq!(witness.n_blocks_log, self.n_blocks_log, "the witness's instances");
+        let span = tracing::info_span!("Zerocheck").entered();
+        let padding = crate::zerocheck::PaddingSpec::blocks(K_LOG, USEFUL_BITS).with_live_blocks(witness.repeated_tail());
+        let [z, a, b] = witness.last();
+        let last = crate::zerocheck::multilinear::PackedWitness {
+            a: packed_bytes(&a),
+            b: packed_bytes(&b),
+            c: packed_bytes(&z),
+        };
+        let mut runs = WitnessRuns {
+            witness,
+            tables: Default::default(),
+        };
+        let bits = crate::zerocheck::prove_bit_rounds_in_runs(&mut runs, last, self.m(), &padding, ps);
+        drop(runs);
+        let zc_claim = crate::zerocheck::prove_table_rounds(bits, ps);
+        let stage = ZerocheckStage {
+            x_ab: x_ab_of(&zc_claim, K_LOG - K_SKIP),
+        };
+        drop(span);
+        let _span = tracing::info_span!("Lincheck").entered();
+        let lc_claim = crate::lincheck::prove_padded_folding_z(
+            self.m(),
+            K_LOG,
+            K_SKIP,
+            USEFUL_BITS,
+            &WalkLincheckCircuit,
+            &stage.x_ab,
+            &mut |eq| witness.fold_z(eq),
+            ps,
+        );
+        reduction_claim(&lc_claim, &stage.x_ab.x_outer)
+    }
+
     /// **Flock reduction, first stage (prover): the zerocheck.** Reduces
     /// `a·b ⊕ c = 0` over the cube to evaluation claims on `(â, b̂, ĉ)`, all
     /// three at one point.
@@ -847,10 +1289,7 @@ impl Blake2sSetup {
         // count and commitment root before any challenge, so the statement is
         // already fully transcript-bound.
 
-        let padding = crate::zerocheck::PaddingSpec {
-            k_log: K_LOG,
-            useful_bits_per_block: USEFUL_BITS,
-        };
+        let padding = crate::zerocheck::PaddingSpec::blocks(K_LOG, USEFUL_BITS).with_live_blocks(repeated_tail(z_packed));
         let zc_claim = crate::zerocheck::prove_packed_padded(
             packed_bytes(a_packed_words),
             packed_bytes(b_packed_words),
@@ -950,6 +1389,8 @@ mod tests {
         claim(COUNTER_LO_BASE, 4 * WORD_BITS);
         claim(GS_BASE, N_G * G_STRIDE);
         claim(X_BASE, 3 * SLOT_BITS);
+        claim(SHIFT_BASE, SHIFT_ROWS);
+        assert_eq!(expected.iter().filter(|&&e| e).count(), USEFUL_BITS - (MSG_BASE - Z_CONST_POS - 1));
         for s in 0..K {
             // A row is empty exactly when it sums nothing; at a random `w` a
             // non-empty row is nonzero but for a `2^-192` accident.
@@ -970,7 +1411,7 @@ mod tests {
         let xyw: [u32; 24] = std::array::from_fn(|_| rng.next_u32());
         let blocks = vec![(h, m, 0x1234_5678_9ABC_DEF0u64, u32::MAX, 0u32, xyw)];
         let z = generate_witness(&blocks, 3);
-        let expected = blake2s_compress(&h, &effective_message(&m, &xyw), 0x1234_5678_9ABC_DEF0, u32::MAX, 0);
+        let expected = compress(&blocks[0]);
         for w in 0..8 {
             let got = (0..WORD_BITS).fold(0u32, |acc, b| acc | ((z[out_bit(w, b)] as u32) << b));
             assert_eq!(got, expected[w], "out[{w}] mismatch");
@@ -996,7 +1437,20 @@ mod tests {
                 })
                 .collect();
             let n_blocks_log = min_n_blocks_log(n_blocks);
-            let (z_packed, _, _, z_lincheck) = generate_witness_with_ab_packed_and_lincheck(&blocks, n_blocks_log);
+            let (z_packed, a_packed, b_packed, z_lincheck) =
+                generate_witness_with_ab_packed_and_lincheck(&blocks, n_blocks_log);
+            // The stripe built afterwards from z, and the witness built without one, are the same tables.
+            assert_eq!(
+                crate::witness::lincheck_stripe(&z_packed, n_blocks_log, K_LOG),
+                z_lincheck,
+                "{n_blocks} compressions: the stripe from z"
+            );
+            assert_eq!(
+                generate_witness_with_ab_packed(&blocks, n_blocks_log),
+                (z_packed.clone(), a_packed, b_packed),
+                "{n_blocks} compressions: the witness without its stripe"
+            );
+            assert_eq!(generate_witness_packed(&blocks, n_blocks_log), z_packed, "{n_blocks} compressions: z alone");
             let z = unpack_bits(&z_packed, K << n_blocks_log);
             assert!(
                 satisfies(&z, n_blocks_log),
@@ -1011,16 +1465,156 @@ mod tests {
         }
     }
 
-    /// The all-zero witness must not satisfy the system: the constant-wire pin
-    /// is what rules it out, and it is the reason padding slots carry a real
-    /// compression.
+    /// The words of a block-length word that selects shift `s` with length `len`.
+    fn len_word(len: u32, s: usize) -> u32 {
+        len | ((s ^ SHIFT_DEFAULT) as u32) << 8
+    }
+
+    /// Every shift: the block hashed is the message XOR the 64 bytes of `W ‖ X ‖ Y` from byte `s`, computed here
+    /// byte by byte without [`effective_message`]; the length hashed is the word without its selector; the witness
+    /// satisfies the R1CS and its `out` slots hold that compression.
     #[test]
-    fn const_pin_all_zero_rejected() {
+    fn every_shift_places_its_bytes() {
+        let mut rng = Rng::new(0x5417F7);
+        for s in 0..1usize << SHIFT_SEL_BITS {
+            let h: [u32; 8] = std::array::from_fn(|_| rng.next_u32());
+            let m: [u32; 16] = std::array::from_fn(|_| rng.next_u32());
+            let xyw: [u32; 24] = std::array::from_fn(|_| rng.next_u32());
+            let f0 = len_word(64, s);
+            assert_eq!((shift_of(f0), hashed_len(f0)), (s, 64));
+            let le = |ws: &[u32]| ws.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+            let src = [le(&xyw[16..24]), le(&xyw[0..8]), le(&xyw[8..16])].concat();
+            let plain = le(&m);
+            let block: Vec<u8> = (0..64).map(|p| plain[p] ^ src[p + s]).collect();
+            let words: [u32; 16] =
+                std::array::from_fn(|i| u32::from_le_bytes(block[4 * i..4 * i + 4].try_into().expect("4 bytes")));
+            let expected = blake2s_compress(&h, &words, 7, 64, 3);
+            let c: Compression = (h, m, 7, f0, 3, xyw);
+            assert_eq!(compress(&c), expected, "shift {s}");
+            let z = generate_witness(&[c], 0);
+            assert!(satisfies(&z, 0), "shift {s}: the witness fails the R1CS");
+            for w in 0..8 {
+                let got = (0..WORD_BITS).fold(0u32, |acc, b| acc | ((z[out_bit(w, b)] as u32) << b));
+                assert_eq!(got, expected[w], "shift {s}: out[{w}]");
+            }
+        }
+        // A zero selector is the placement a block length under 256 always had.
+        assert_eq!(shift_of(64), SHIFT_DEFAULT);
+    }
+
+    /// The shift's rows have one solution: from the free inputs alone, each stage's slots are the products of
+    /// wires already fixed, so recomputing them stage by stage from a witness with those slots cleared gives the
+    /// witness back; and a witness with any one shift slot flipped, or with its selector changed and nothing
+    /// else, fails the R1CS.
+    #[test]
+    fn shift_rows_are_determined() {
+        let mut rng = Rng::new(0xD37E2);
+        let bit = |b: bool| if b { F128::ONE } else { F128::ZERO };
+        for s in [0usize, 5, 7, 10, 15] {
+            let c: Compression = (
+                std::array::from_fn(|_| rng.next_u32()),
+                std::array::from_fn(|_| rng.next_u32()),
+                0,
+                len_word(64, s),
+                11,
+                std::array::from_fn(|_| rng.next_u32()),
+            );
+            let z = generate_witness(&[c], 0);
+            let mut partial: Vec<F128> = z.iter().map(|&b| bit(b)).collect();
+            for slot in &mut partial[SHIFT_BASE..SHIFT_BASE + SHIFT_ROWS] {
+                *slot = F128::ZERO;
+            }
+            for stage in 0..SHIFT_STAGES.len() {
+                let (a, b) = row_values_walk(&partial);
+                let (base, rows) = (shift_stage_base(stage), 8 * SHIFT_STAGES[stage].2);
+                for k in base..base + rows {
+                    partial[k] = a[k] * b[k];
+                }
+            }
+            let rebuilt: Vec<bool> = partial.iter().map(|&v| v == F128::ONE).collect();
+            assert!(partial.iter().all(|&v| v == F128::ONE || v == F128::ZERO));
+            assert_eq!(rebuilt, z, "shift {s}: the stages' slots are not a function of the inputs");
+
+            for _ in 0..64 {
+                let mut bad = z.clone();
+                let k = SHIFT_BASE + (rng.next_u32() as usize) % SHIFT_ROWS;
+                bad[k] = !bad[k];
+                assert!(!satisfies(&bad, 0), "shift {s}: slot {k} flipped and still accepted");
+            }
+            for b in 0..SHIFT_SEL_BITS {
+                let mut bad = z.clone();
+                bad[SHIFT_SEL_BASE + b] = !bad[SHIFT_SEL_BASE + b];
+                assert!(!satisfies(&bad, 0), "shift {s}: selector bit {b} flipped and still accepted");
+            }
+        }
+    }
+
+    /// The backward walk is the forward walk's transpose on both matrices: `⟨u, D w⟩ = ⟨Dᵀ u, w⟩` at random `u`, `w`.
+    #[test]
+    fn marginal_walk_is_the_transpose() {
+        let mut rng = Rng::new(0x7A2A5);
+        for _ in 0..4 {
+            let u: Vec<F128> = (0..K).map(|_| F128::new(rng.next_u64(), rng.next_u64())).collect();
+            let w: Vec<F128> = (0..K).map(|_| F128::new(rng.next_u64(), rng.next_u64())).collect();
+            let (va, vb) = bilinear_walk_pair(&u, &w);
+            let (ma, mb) = marginal_walk_pair(&u);
+            let dot = |m: &[F128]| m.iter().zip(&w).fold(F128::ZERO, |acc, (&x, &y)| acc + x * y);
+            assert_eq!(dot(&ma), va, "A");
+            assert_eq!(dot(&mb), vb, "B");
+        }
+    }
+
+    /// An instance whose constant wire is zero is zero, so a padding slot, whose constant wire the verifier's claim
+    /// fixes at zero, holds nothing a prover chose. `C = I`: a row's wire is the product of its two sums, so it is
+    /// zero once either sum reads zero wires alone. From the constant wire the rule reaches every wire: the free
+    /// inputs (`B` is the constant wire), then each carry and shifted byte from the ones before it, then the result.
+    /// A sum is read at random weights on the wires not yet known zero, so it vanishes only if it reads none of
+    /// them, but for a chance of `2^-128` a sum.
+    #[test]
+    fn an_instance_whose_constant_wire_is_zero_is_zero() {
+        // The wires the rule leaves free, and its passes, from the constant wire at zero or from nothing.
+        let free = |constant_is_zero: bool| {
+            let mut rng = Rng::new(0x2E80);
+            let mut zero = vec![false; K];
+            zero[Z_CONST_POS] = constant_is_zero;
+            for pass in 0.. {
+                let w: Vec<F128> = zero
+                    .iter()
+                    .map(|&z| if z { F128::ZERO } else { F128::new(rng.next_u64() | 1, rng.next_u64()) })
+                    .collect();
+                let (a, b) = row_values_walk(&w);
+                let found: Vec<usize> =
+                    (0..K).filter(|&k| !zero[k] && (a[k] == F128::ZERO || b[k] == F128::ZERO)).collect();
+                if found.is_empty() {
+                    return (zero.iter().filter(|&&z| !z).count(), pass);
+                }
+                found.into_iter().for_each(|k| zero[k] = true);
+            }
+            unreachable!()
+        };
+        let (left, passes) = free(true);
+        assert_eq!(left, 0, "wires the constant wire does not fix at zero");
+        assert!(passes > 32, "a carry is fixed after the one before it: {passes} passes");
+        // Without it the rule fixes only the rows nothing constrains and two rows one of whose sums is empty (1709
+        // and 1893, in the first round's third and fourth G).
+        assert_eq!(free(false), (USEFUL_BITS - (MSG_BASE - Z_CONST_POS - 1) - 2, 1));
+    }
+
+    /// The all-zero block satisfies the homogeneous rows, and is what a padding slot holds: the constant-wire pin
+    /// tells the two kinds of slot apart, 1 in a compression's block and 0 in a padding slot's, so the verifier's
+    /// claim on the constant column is the extension of `[slot < compressions]`.
+    #[test]
+    fn the_constant_wire_marks_the_compressions() {
         use crate::lincheck::LincheckCircuit;
         assert_eq!(WalkLincheckCircuit.const_pin_col(), Z_CONST_POS);
         let z_zero = vec![false; K << 3];
         assert!(satisfies(&z_zero, 3), "homogeneous rows accept zero without the pin");
-        let z = generate_witness(&[padding_block()], 3);
-        assert!(z[Z_CONST_POS], "the pinned constant wire must be 1 in every block");
+        let blocks = [pinned_compression([0u32; 16]), pinned_compression([7u32; 16]), pinned_compression([9u32; 16])];
+        let z = generate_witness(&blocks, 3);
+        for slot in 0..8 {
+            assert_eq!(z[slot * K + Z_CONST_POS], slot < blocks.len(), "slot {slot}'s constant wire");
+            assert!(slot < blocks.len() || z[slot * K..(slot + 1) * K].iter().all(|bit| !bit), "a padding slot is zero");
+        }
+        assert!(satisfies(&z, 3));
     }
 }

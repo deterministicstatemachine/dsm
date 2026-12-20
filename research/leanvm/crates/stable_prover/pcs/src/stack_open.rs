@@ -26,24 +26,47 @@ use verifier::{BATCH_GRINDING_BITS, INITIAL_FOLDING_FACTOR, MAX_STACKED_CLAIMS, 
 
 mod basis;
 
-pub(crate) use basis::{LOW_VARS, Terms};
+pub(crate) use basis::{LOW_VARS, Live, Terms};
 
-/// A point claim on the stack: `eq(low_point, .)` on the aligned slice `[offset, offset + 2^|low_point|)`; `offset`
-/// must be a multiple of `2^|low_point|`.
+/// A point claim on the stack: `scale * eq(low_point, .)` on the aligned slice `[offset, offset + 2^|low_point|)`;
+/// `offset` must be a multiple of `2^|low_point|`.
+///
+/// A column committed in pieces has a claim of several terms, one per piece, `scale` the weight of the piece in the
+/// column's extension: a `term` is a further term of the claim before it, and shares its batching power.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StackClaim {
     pub offset: usize,
     pub low_point: Vec<F128>,
+    pub scale: F128,
+    pub term: bool,
+}
+
+impl StackClaim {
+    /// The claim of one term: `eq(low_point, .)` on the slice at `offset`.
+    pub fn at(offset: usize, low_point: Vec<F128>) -> Self {
+        StackClaim {
+            offset,
+            low_point,
+            scale: F128::ONE,
+            term: false,
+        }
+    }
 }
 
 /// The ring-switched claims, all on the slice `q_keccak = stack[offset..offset + 2^qkeccak_vars]`, `offset` a multiple
 /// of its length: per claim, the point of its 64 bit slices, which has `qkeccak_vars` coordinates. The caller sends
 /// and checks the slices itself (the Keccak reduction checks them against its last claim), so the opening only binds
 /// them to the commitment.
+///
+/// A region committed in pieces has one `RingSwitchOpen` per piece: the weight on a piece is `Phi(scale * eq(point,
+/// .))`, `scale` the weight of the piece in the region's extension, and a `term` holds further terms of the claims of
+/// the one before it, point for point, sharing their batching powers.
 #[derive(Clone, Debug)]
 pub struct RingSwitchOpen {
     pub offset: usize,
     pub points: Vec<Vec<F128>>,
+    pub scale: F128,
+    pub term: bool,
 }
 
 impl RingSwitchOpen {
@@ -78,15 +101,15 @@ pub fn commit(ps: &mut ProverState, stack: &[F64], log_n: usize, log_inv_rate: u
         prover_data,
         log_n,
         log_inv_rate,
-        ood: StackClaim { offset: 0, low_point },
+        ood: StackClaim::at(0, low_point),
     }
 }
 
 /// Open the committed stack at every point claim, then the OOD sample's, and every ring-switched claim, in one WHIR
 /// opening.
 ///
-/// `stack` is the committed message, as given to [`commit`]; the opening frees it once level 0's rounds no longer read
-/// it.
+/// `stack` is the committed message, as given to [`commit`]; the opening frees it once level 0's queries have read
+/// their rows from it (the commitment keeps no codeword of it).
 pub fn open(
     ps: &mut ProverState,
     committed: Committed,
@@ -117,44 +140,69 @@ pub fn open(
             "every ring claim spans its region"
         );
     }
-    let n_rings: usize = rings.iter().map(|ring| ring.points.len()).sum();
-    for StackClaim { offset, low_point } in &point_claims {
+    // A term takes no power of its own: it shares that of the claim it continues.
+    let mut n_rings = 0;
+    let mut ring_powers: Vec<usize> = Vec::new();
+    for (r, ring) in rings.iter().enumerate() {
+        if ring.term {
+            assert!(
+                r > 0 && rings[r - 1].points.len() == ring.points.len(),
+                "a term continues the ring claims before it"
+            );
+            let first = ring_powers.len() - ring.points.len();
+            ring_powers.extend_from_within(first..);
+        } else {
+            ring_powers.extend(n_rings..n_rings + ring.points.len());
+            n_rings += ring.points.len();
+        }
+    }
+    for StackClaim { offset, low_point, .. } in &point_claims {
         assert!(
             offset + (1 << low_point.len()) <= 1 << log_n,
             "every claim lies inside the stack"
         );
     }
-    assert!(n_rings + point_claims.len() <= MAX_STACKED_CLAIMS);
+    assert!(!point_claims[0].term, "a term continues a claim");
+    let n_points = point_claims.iter().filter(|claim| !claim.term).count();
+    assert!(n_rings + n_points <= MAX_STACKED_CLAIMS);
     // One grind covers the map's challenges and lambda: one verifier message.
     ps.grind(BATCH_GRINDING_BITS);
     let phi = ring_switch::coordinate_weights(&std::array::from_fn(|_| ps.sample()));
-    let lambdas = powers(ps.sample(), n_rings + point_claims.len());
-    let (ring_lambdas, point_lambdas) = lambdas.split_at(n_rings);
-    // The ring claims in region order, then claim order within a region: the verifier's order.
-    let ring_points: Vec<(usize, &Vec<F128>)> = rings
+    let lambdas = powers(ps.sample(), n_rings + n_points);
+    let (ring_lambdas, point_powers) = lambdas.split_at(n_rings);
+    let mut next_power = 0;
+    let point_lambdas: Vec<F128> = point_claims
         .iter()
-        .flat_map(|ring| ring.points.iter().map(move |point| (ring.offset, point)))
+        .map(|claim| {
+            next_power += usize::from(!claim.term);
+            point_powers[next_power - 1] * claim.scale
+        })
         .collect();
-    let ring_offsets: Vec<usize> = ring_points.iter().map(|&(offset, _)| offset).collect();
+    // The ring claims in region order, then claim order within a region: the verifier's order.
+    let ring_points: Vec<(&RingSwitchOpen, &Vec<F128>)> = rings
+        .iter()
+        .flat_map(|ring| ring.points.iter().map(move |point| (ring, point)))
+        .collect();
+    let ring_offsets: Vec<usize> = ring_points.iter().map(|&(ring, _)| ring.offset).collect();
     let weights: Vec<RingWeight> = ring_points
         .iter()
-        .zip(ring_lambdas)
-        .map(|(&(_, point), &lambda)| RingWeight {
-            phi: phi.map(|w| lambda * w),
+        .zip(&ring_powers)
+        .map(|(&(ring, point), &power)| RingWeight {
+            phi: phi.map(|w| ring_lambdas[power] * w),
             point: point.clone(),
+            scale: ring.scale,
         })
         .collect();
 
     let lane_vars = log_n - INITIAL_FOLDING_FACTOR;
     let (terms, a) = tracing::info_span!("Basis")
-        .in_scope(|| basis::initial_basis(log_n, lane_vars, &point_claims, point_lambdas, &ring_offsets, &weights));
+        .in_scope(|| basis::initial_basis(log_n, lane_vars, &point_claims, &point_lambdas, &ring_offsets, &weights));
     whir::open(ps, &config, LaneRounds::new(stack, terms, a), prover_data);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ring_switch::RingFold;
     use crate::whir::{Dense, FoldChallenges, FoldRounds};
     use primitives::test_rng::Rng;
 
@@ -165,7 +213,7 @@ mod tests {
         let (log_n, lane_vars) = (16, 10);
         let stack: Vec<F64> = (0..13 << lane_vars).map(|_| F64(rng.next_u64())).collect();
         let mut ps = ProverState::new([1; 4], [2; 4]);
-        let StackClaim { offset, low_point } = commit(&mut ps, &stack, log_n, 1).ood;
+        let StackClaim { offset, low_point, .. } = commit(&mut ps, &stack, log_n, 1).ood;
         assert_eq!((offset, low_point.len()), (0, log_n));
         let naive: F128 = stack
             .iter()
@@ -215,6 +263,7 @@ mod tests {
                     .map(|_| RingWeight {
                         phi: std::array::from_fn(|_| rng.ext()),
                         point: rng.ext_vec(qkeccak_vars),
+                        scale: rng.ext(),
                     })
                     .collect();
                 let last_lane = (lanes_count - 1) * lane_block;
@@ -244,20 +293,21 @@ mod tests {
                 shapes.push((0, lane_vars + LANE_ROUNDS, None));
                 let claims: Vec<_> = shapes
                     .into_iter()
-                    .map(|(offset, vars, point)| StackClaim {
-                        offset,
-                        low_point: point.unwrap_or_else(|| rng.ext_vec(vars)),
-                    })
+                    .map(|(offset, vars, point)| StackClaim::at(offset, point.unwrap_or_else(|| rng.ext_vec(vars))))
                     .collect();
                 let lambdas = rng.ext_vec(claims.len());
 
                 // Oracle: the dense weight written out naively, one eq entry at a time.
                 let mut dense = vec![F128::ZERO; lane_block << LANE_ROUNDS];
+                // A ring's scale is inside its map.
                 for ring in &rings {
-                    RingFold::new(ring.phi, &ring.point).add_chunk(0, &mut dense[offset..offset + qkeccak_len]);
+                    let eq = primitives::multilinear::eq_table_serial(&ring.point);
+                    for (weight, &e) in dense[offset..offset + qkeccak_len].iter_mut().zip(&eq) {
+                        *weight += ring.apply(ring.scale * e);
+                    }
                 }
                 for (claim, &lambda) in claims.iter().zip(&lambdas) {
-                    let StackClaim { offset, low_point } = claim;
+                    let StackClaim { offset, low_point, .. } = claim;
                     for j in 0..1usize << low_point.len() {
                         let w = low_point.iter().enumerate().fold(lambda, |w, (i, &p_i)| {
                             w * if (j >> i) & 1 == 1 { p_i } else { F128::ONE + p_i }
@@ -299,7 +349,7 @@ mod tests {
                     reference.fold(&ch);
                     lanes.fold(&ch);
                 }
-                let (p, w) = lanes.finish();
+                let (p, w, _) = lanes.finish();
                 assert_eq!(p, reference.f, "{context}, lane");
                 assert_eq!(w, reference.w, "{context}, weight");
             }

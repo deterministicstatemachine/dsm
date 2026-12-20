@@ -55,11 +55,11 @@ inductive StepOff (P : Core.Program) (Is : List Inst) {κ : ℕ} (img : MemoryIm
       (A e.I.t.name).code[off]? = some (.jump oc od of) → (calls (e.pre ++ e.es))[e.nc]? = some c →
       e.I.t.kids[e.nc]? = some (.phantom f σ') →
       ((A e.I.t.name).X.nextAt of = true ∧ (calls (e.pre ++ e.es)).length = e.nc + 1 ∨
-        ∃ s, (A e.I.t.name).X.siteAt of c.args c.rets = some s) →
+        ∃ s, (A e.I.t.name).X.siteAt of c.f c.args c.rets = some s) →
       StepOff P Is img A e off st (entOf A e.I.t.name + off + 1) e.I.fp (e' :: st)
   | push {e' : Ent} {J : Inst} {fn : Fn} {oc od of : ℕ} {c : Call} {s : B2C.Site} : e'.I = e.I → e'.nc = e.nc + 1 →
       (A e.I.t.name).code[off]? = some (.jump oc od of) → (calls (e.pre ++ e.es))[e.nc]? = some c →
-      (A e.I.t.name).X.siteAt of c.args c.rets = some s → entOf A e.I.t.name + off < s.r →
+      (A e.I.t.name).X.siteAt of c.f c.args c.rets = some s → entOf A e.I.t.name + off < s.r →
       AtPc (entOf A) (alOf A) e' s.r → J ∈ Is →
       e.I.t.kids[e.nc]? = some J.t → e.I.kidFps[e.nc]? = some J.fp → P.find? J.t.name = some fn →
       memOf img (J.fp + 0) = ofK (addressOfIndex s.r) →
@@ -386,7 +386,7 @@ theorem stepRule_off (hP : ProgAl prog P A)
     have hcalls : calls e'.es = ⟨fs[i], args, rets, true⟩ :: calls es' := by rw [hes']; rfl
     obtain ⟨J, hJ, fn, hk, hkf, hfJ, hname⟩ := hE'.callee_named hIs hcalls rfl
     obtain ⟨kfp, hkfp, hq, hk0, hk1, htg⟩ := hc.site _ vs0 hw0 e'.nc _ of s
-      (by rw [← hfull]; exact calls_at hcalls) rfl hs
+      (by rw [← hfull]; exact calls_at hcalls) rfl (AlignCtx.siteAt_dsp hs)
     rw [← hI, hkf] at hkfp
     obtain rfl := Option.some.inj hkfp
     have hm'' : Move P rd Is (D, e' :: st) (D, Ent.enter P J fn :: e'.adv (z.next ss).pos 1 :: st) :=
@@ -403,7 +403,7 @@ theorem stepRule_off (hP : ProgAl prog P A)
     · rw [memOf_of hk0]
       congr 2
       omega
-    · exact .push hI hnc'' hins (hcalls_e hcalls) hs ho2 (by rw [show s.r = X.entry + o by omega]; exact ha'') hJ
+    · exact .push hI hnc'' hins (hcalls_e hcalls) (AlignCtx.siteAt_dsp hs) ho2 (by rw [show s.r = X.entry + o by omega]; exact ha'') hJ
         (by rw [← hI, ← hnc]; exact hk) (by rw [← hI, ← hnc]; exact hkf) hfJ (memOf_of hk0)
   | ret vs' =>
     obtain ⟨rfl, hnz, hm0⟩ := ret_step hr hzc hz0 hfw

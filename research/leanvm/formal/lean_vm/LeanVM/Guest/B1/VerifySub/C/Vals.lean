@@ -291,22 +291,22 @@ the root's words and permuted (`vsOodSt`), `grind_check`'s cell, the point's cap
 challenge, `tabs`, and the value's pointer `stream·g^11`. -/
 theorem vs_ood (hl : args.length = 6) {ws : List E}
     (hws : ∀ k < 11, LoadHolds rd (w 25) k (ws.getD k 0)) :
-    ς (.n (val% «verify_sub» "s38.i0:fs_grind_squeeze.s0.e.s0.e.s0#0")) = ws.getD 10 0 ∧
+    ς (.n (val% «verify_sub» "s39.i0:fs_grind_squeeze.s0.e.s0.e.s0#0")) = ws.getD 10 0 ∧
       ς (.n (val% «verify_sub» "nxt[1]@3")) = cellsOfState (vsOodSt rd w args (ws.getD 10 0)) false 1 ∧
       [ς (.n (val% «verify_sub» "nxt[8]@3")), ς (.n (val% «verify_sub» "nxt[9]@3")), ς (.n (val% «verify_sub» "nxt[10]@3")), ς (.n (val% «verify_sub» "nxt[11]@3")), ς (.n (val% «verify_sub» "nxt[12]@3"))] =
         capOf (vsOodSt rd w args (ws.getD 10 0)) ∧
       ς (.n (val% «verify_sub» "nxt[0]@3")) = challengeOf (vsOodSt rd w args (ws.getD 10 0)) ∧
-      ς (.n (val% «verify_sub» "s38.i0:fs_grind_squeeze.s0.e.s0.e.s1#1")) = ς (.n (val% «verify_sub» "g_squares")) * gen ^ winTabAt ∧ ς (.n (val% «verify_sub» "word0~9")) = w 25 * gen ^ 11 := by
+      ς (.n (val% «verify_sub» "s39.i0:fs_grind_squeeze.s0.e.s0.e.s1#1")) = ς (.n (val% «verify_sub» "g_squares")) * gen ^ winTabAt ∧ ς (.n (val% «verify_sub» "word0~9")) = w 25 * gen ^ 11 := by
   have hG := vsOodT_good (rd := rd) (w := w) hl
   have W8 := vs_word (rd := rd) (w := w) hl (k := 8) (by omega) (hws 8 (by omega))
   have W9 := vs_word (rd := rd) (w := w) hl (k := 9) (by omega) (hws 9 (by omega))
-  have hn : ∀ s ∈ fsNonceT (.n (val% «verify_sub» "stream")) 10 (val% «verify_sub» "s38.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"), GoodS rd vsSL w ς s := fun s hs ↦ hG s (by
+  have hn : ∀ s ∈ fsNonceT (.n (val% «verify_sub» "stream")) 10 (val% «verify_sub» "s39.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"), GoodS rd vsSL w ς s := fun s hs ↦ hG s (by
     rw [vsOodT]; exact List.mem_append_left _ (List.mem_append_left _
       (List.mem_append_left _ (List.mem_append_left _ hs))))
-  have e283 : ς (.n (val% «verify_sub» "s38.i0:fs_grind_squeeze.s0.e.s0.e.s0#0")) = ws.getD 10 0 :=
+  have e283 : ς (.n (val% «verify_sub» "s39.i0:fs_grind_squeeze.s0.e.s0.e.s0#0")) = ws.getD 10 0 :=
     vsg_read (hn _ List.mem_cons_self) (by decide +kernel)
       (by rw [vs_w hl (by decide)]; exact hws 10 (by omega))
-  have hp : FsPackOk ς (.n (val% «verify_sub» "s38.i0:fs_grind_squeeze.s0.e.s0.e.s0#0")) 284 dsPowNonce :=
+  have hp : FsPackOk ς (.n (val% «verify_sub» "s39.i0:fs_grind_squeeze.s0.e.s0.e.s0#0")) 284 dsPowNonce :=
     vsg_fsPack fun s hs ↦ hn s (List.mem_cons_of_mem _ hs)
   have h286 : ς (.n (val% «verify_sub» "rate[6]@3")) = 0 := by
     rw [← word_zero]; exact vsg_const (hG _ (by simp [vsOodT, zero2T]))
@@ -316,7 +316,7 @@ theorem vs_ood (hl : args.length = 6) {ws : List E}
   have hc := vs_oodPerm (by simpa [vsWv] using W8.2) (by simpa [vsWv] using W9.2) hp h286 h287 hk
   rw [e283] at hc
   obtain ⟨c0, c1, ccap⟩ := vs_ood_cells hc
-  have h302 : ς (.n (val% «verify_sub» "s38.i0:fs_grind_squeeze.s0.e.s0.e.s1#1")) = ς (.n (val% «verify_sub» "g_squares")) * gen ^ winTabAt := vsg_tabs (c := 301) (by decide) fun s hs ↦ hG s (by
+  have h302 : ς (.n (val% «verify_sub» "s39.i0:fs_grind_squeeze.s0.e.s0.e.s1#1")) = ς (.n (val% «verify_sub» "g_squares")) * gen ^ winTabAt := vsg_tabs (c := 301) (by decide) fun s hs ↦ hG s (by
     rw [vsOodT]; exact List.mem_append_left _ (List.mem_append_right _ hs))
   have h311 : ς (.n (val% «verify_sub» "word0~8")) = word 2048 0 := vsg_const (hG _ (by simp [vsOodT, vsConst]))
   have h312 : ς (.n (val% «verify_sub» "word0~9")) = ς (.n (val% «verify_sub» "stream")) * ς (.n (val% «verify_sub» "word0~8")) :=

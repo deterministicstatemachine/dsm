@@ -174,8 +174,9 @@ def tracedExecution (total : ℕ) (bytecode : List K) (publicInput : Digest) : T
   let rings ← exec total (ringSwitch [(keccakPoint, keccakSlices), (flockPoint, flockSlices)])
   mark total "whir"
   exec total (verifyStackedOpening layout.stackLog logInverseRate
-    (List.zipWith (fun region (target, weight) ↦ ringSwitchClaim layout region target weight)
-        [qkeccak, qflock] rings ++
+    (List.zipWith (fun (region, slotBits) (target, weight) ↦
+          ringSwitchClaim layout region slotBits target weight)
+        [(qkeccak, qkeccakSlotBits), (qflock, qflockSlotBits)] rings ++
       claims.filterMap (·.onStack layout) ++ [ood]))
 
 /-- The JSON of the log: phases as `[name, offset]`, roots as offsets, nonces as `[offset, bits]`. -/

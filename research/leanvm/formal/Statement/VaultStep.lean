@@ -107,6 +107,13 @@ structure VaultChain where
   opDigest : List UInt8
   parent : List UInt8
 
+/-- **A chain of the Rust's type** (`VaultChain`, `crates/claims/src/lib.rs`): each byte field a
+`[u8; 32]`, the generation a `u64`. The cells (`chainCells`) record exactly these. -/
+def VaultChain.WellFormed (v : VaultChain) : Prop :=
+  v.vaultId.length = 32 ∧ v.rFirst.length = 32 ∧ v.rLast.length = 32 ∧ v.generation < 2 ^ 64 ∧
+    v.externalCommitment.length = 32 ∧ v.attemptKey.length = 32 ∧ v.opDigest.length = 32 ∧
+    v.parent.length = 32
+
 /-- The vault chains one statement carries, and the vault steps one node proves: a route's legs
 (`VAULT_SLOTS`, `crates/claims/src/lib.rs`). -/
 def vaultSlots : ℕ := 2

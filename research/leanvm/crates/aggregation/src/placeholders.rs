@@ -8,14 +8,16 @@ use super::child::{
 use super::claim_pool::{ClaimSite, claim_pool, coord_difference, coord_kind, coord_scale, push_coord_terms};
 use super::deferred::{BATCH_LAM_GRIND_BITS, RECURSION_AGG_LABEL};
 use super::hints::{DIGIT_GROUP, LX_DIGIT_GROUP, LX_WINDOW};
-use super::statement::{BIG_GROUPS, CLAIM_GROUP, STATEMENT_HEADER};
+use super::statement::{BIG_GROUPS, CLAIM_GROUP, statement_header};
 use super::{MAX_LOG_INV_RATE, MIN_LOG_INV_RATE};
+use claims::GuestVersion;
 use fiat_shamir_prover::merkle::hash_to_scalars;
 use fiat_shamir_prover::{FiatShamirState, RATE_SCALARS, grinding_bits};
 use lean_da::{CELLS_PER_ROW, DA_MAX_ROWS, LOG_BLOB_SYMBOLS, LOG_CELL_SYMBOLS, LOG_CODEWORD_SYMBOLS};
 use lean_vm_core::constraints::xi_offsets;
 use lean_vm_core::cpu::{
-    KeccakLane, QKECCAK, block_kappa_sources, col_kappa_sources, keccak_value, layout_of, n_xi_powers, to_scalar,
+    KeccakLane, QKECCAK, block_kappa_sources, col_kappa_sources, keccak_value, layout_of, n_xi_powers, second_piece,
+    to_scalar,
     xi_form_base,
 };
 use lean_vm_core::gkr::{ROUND_GRIND, y_grind};
@@ -192,13 +194,13 @@ fn poly_factors(mut p: u64) -> Vec<u64> {
 
 /// The recursion program's placeholder map depends on table structure and bytecode
 /// size, so one compiled guest serves every proof layout.
-pub(super) fn placeholder_map(kbc: usize) -> BTreeMap<String, String> {
+pub(super) fn placeholder_map(version: GuestVersion, kbc: usize) -> BTreeMap<String, String> {
     // Only block and coordinate structure is used here; stand-in sizes let us derive it before the guest's
     // bytecode exists.
     let layout = layout_of(kbc, 20, [1 << 10; N_TABLES]);
     let sides = [layout.push, layout.pull, layout.count];
     let mut ph = Placeholders::default();
-    constants(&mut ph);
+    constants(&mut ph, version);
     let (pool, coord_claims) = claim_pool(&sides, kbc);
     bus_placeholders(&mut ph, &sides, kbc, &coord_claims);
     claim_placeholders(&mut ph, &pool, kbc);
@@ -210,21 +212,50 @@ pub(super) fn placeholder_map(kbc: usize) -> BTreeMap<String, String> {
     assert!(bus_grinding_bits(bus_min_mu) > 0 && bus_min_mu > 2);
     ph.set("BUS_MIN_MU", bus_min_mu);
     field_placeholders(&mut ph);
-    opening_placeholders(&mut ph, kbc);
-    bytecode_placeholders(&mut ph, &sides, kbc);
+    opening_placeholders(&mut ph, kbc, max_log_inv_rate(version));
+    bytecode_placeholders(&mut ph, &sides, kbc, version);
     da_placeholders(&mut ph);
     signature_placeholders(&mut ph);
     let mut map = ph.0;
     for (k, v) in vault_step::program::placeholders() {
         map.entry(k).or_insert(v);
     }
+    if version != GuestVersion::V1 {
+        for (k, v) in vault_step::econ_program::es_placeholders() {
+            map.entry(k).or_insert(v);
+        }
+        for (k, v) in vault_step::econ_final_program::placeholders() {
+            map.entry(k).or_insert(v);
+        }
+        for (k, v) in vault_step::econ_create_program::placeholders() {
+            map.entry(k).or_insert(v);
+        }
+        for (k, v) in vault_step::econ_sofi_program::placeholders() {
+            map.entry(k).or_insert(v);
+        }
+    }
+    if version == GuestVersion::V3 || (cfg!(feature = "econ-unify") && version == GuestVersion::V2) {
+        for (k, v) in super::guest::sofi_placeholders() {
+            map.entry(k).or_insert(v);
+        }
+    }
     map
+}
+
+/// The highest rate a node of `version` proves at, and the highest its recursive verifier takes a child at: the
+/// first program's every rate; the second's the least alone, the rate every economic node is proven at, so its
+/// verifier holds the opening tables of that rate only and refuses a child of any other.
+pub(crate) fn max_log_inv_rate(version: GuestVersion) -> usize {
+    match version {
+        GuestVersion::V1 => MAX_LOG_INV_RATE,
+        GuestVersion::V2 | GuestVersion::V3 => MIN_LOG_INV_RATE,
+    }
 }
 
 /// The placeholders that do not depend on the bytecode: copies of the protocol's, the schemes' and this crate's
 /// constants, and the grinds, each `grinding_bits` of its challenge's numerator as the prover takes it (zero bits is
 /// no nonce).
-fn constants(ph: &mut Placeholders) {
+fn constants(ph: &mut Placeholders, version: GuestVersion) {
     use lean_sphincs::internals as sp;
     use lean_xmss::internals as lx;
     use verifier::N_BUS_TREES;
@@ -335,9 +366,9 @@ fn constants(ph: &mut Placeholders) {
         // The stacked opening and the statement.
         ("N_COLUMN_LOGS", &(verifier::MAX_STACKED_LOG + 1)),
         ("PCS_MIN_MU", &verifier::MIN_STACKED_LOG),
-        ("LIG_N_RATES", &(MAX_LOG_INV_RATE - MIN_LOG_INV_RATE + 1)),
+        ("LIG_N_RATES", &(max_log_inv_rate(version) - MIN_LOG_INV_RATE + 1)),
         ("LOG2_BYTECODE_COLS", &BUS_BITS),
-        ("STMT_HEADER", &STATEMENT_HEADER),
+        ("STMT_HEADER", &statement_header(version)),
         // LeanDA (`doc/leanvm` §sec:leanda).
         ("LOG_BLOB_SYMBOLS", &LOG_BLOB_SYMBOLS),
         ("LOG_CELL_SYMBOLS", &LOG_CELL_SYMBOLS),
@@ -535,6 +566,29 @@ fn claim_placeholders(ph: &mut Placeholders, pool: &[ClaimSite], kbc: usize) {
     assert!(stacked <= verifier::MAX_STACKED_CLAIMS, "too many stacked claims");
     ph.set("QKECCAK_COMMITTED_COL", qkeccak);
     ph.set("QFLOCK_COMMITTED_COL", qflock);
+    // The BLAKE3 table's second piece: q_flock's, and each claim's column's, for a claim on a column of the table.
+    // The guest's `padding_weight` reads the second piece's size off three bits of the rows.
+    const _: () = assert!(verifier::layout::BLAKE3_PIECE_STEPS == 2);
+    let second = |column: usize| second_piece(column).map(compact_col);
+    ph.set("BLAKE3_PIECE_SIZES", verifier::layout::BLAKE3_PIECE_STEPS + 1);
+    ph.set("QFLOCK_SECOND_COL", second(verifier::layout::QFLOCK).expect("q_flock has two pieces"));
+    ph.set("NO_SECOND_COL", compact.len());
+    // The guest sizes q_flock's pieces by the pieces' own kappa sources, with the slots' bits.
+    let committed: Vec<(usize, usize)> = col_kappa_sources(kbc).into_iter().flatten().collect();
+    let slots = verifier::layout::QFLOCK_SLOT_BITS;
+    assert_eq!(committed[qflock], (verifier::layout::N_TABLES + 2, slots));
+    assert_eq!(committed[second(verifier::layout::QFLOCK).expect("q_flock has two pieces")], (verifier::layout::N_TABLES + 3, slots));
+    ph.list(
+        "CLAIM_SECOND_COL",
+        pool.iter().map(|site| match *site {
+            ClaimSite::TableColumn { column, .. } => match verifier::layout::qflock_slot(column) {
+                Some(_) => second(verifier::layout::QFLOCK),
+                None => second(column),
+            },
+            _ => None,
+        })
+        .map(|second| second.unwrap_or(compact.len())),
+    );
 }
 
 /// The Keccak reduction's RMFE projection and embedding as straight-line programs, and its iota and linear layer, as
@@ -710,12 +764,12 @@ impl OpeningShape {
 
 /// The stacked opening's candidate tables, one per committed size and rate: every size the native verifier accepts of
 /// an execution of the guest's bytecode, `min_execution_stacked_log(kbc)..=MAX_STACKED_LOG`.
-fn opening_placeholders(ph: &mut Placeholders, kbc: usize) {
+fn opening_placeholders(ph: &mut Placeholders, kbc: usize, max_rate: usize) {
     let (minm, maxm) = (verifier::min_execution_stacked_log(kbc), verifier::MAX_STACKED_LOG);
     let n_log_sizes = maxm - minm + 1;
     // The guest's rate selector is `g^rate / g`.
     const _: () = assert!(MIN_LOG_INV_RATE == 1);
-    let cands: Vec<OpeningShape> = (MIN_LOG_INV_RATE..=MAX_LOG_INV_RATE)
+    let cands: Vec<OpeningShape> = (MIN_LOG_INV_RATE..=max_rate)
         .flat_map(|r| (minm..=maxm).map(move |m| OpeningShape::new(m, r)))
         .collect();
     let maxlev = cands.iter().map(OpeningShape::levels).max().unwrap();
@@ -837,7 +891,7 @@ fn opening_placeholders(ph: &mut Placeholders, kbc: usize) {
 }
 
 /// The stacked bytecode's claim, the batch's seed, and the statement's layout.
-fn bytecode_placeholders(ph: &mut Placeholders, sides: &[Vec<Block>; 3], kbc: usize) {
+fn bytecode_placeholders(ph: &mut Placeholders, sides: &[Vec<Block>; 3], kbc: usize, version: GuestVersion) {
     ph.set("BYTECODE_LOG", kbc);
     // The stacked bytecode: an encoding column per side for each two public coordinates, aligned with the bus
     // tuple, so their slots span the fingerprint's own bits. The defer region is
@@ -858,7 +912,17 @@ fn bytecode_placeholders(ph: &mut Placeholders, sides: &[Vec<Block>; 3], kbc: us
     }
     // A child's words: its statement's two, its fresh claims, and its carried claims' cells (the bytecode's, then the
     // matrix point and its two values).
-    let child_words = 2 + defer_size + kbc + BUS_BITS + 1 + super::deferred::MATRIX_VARS + 2;
+    #[cfg_attr(feature = "econ-unify", allow(unused_mut))]
+    let mut child_words = 2 + defer_size + kbc + BUS_BITS + 1 + super::deferred::MATRIX_VARS + 2;
+    // In the second and third programs (`cross.rs`): the other bytecode claim (point, value) and whether the child is
+    // of the other program.
+    #[cfg(not(feature = "econ-unify"))]
+    if super::cross::on(version) {
+        child_words += kbc + BUS_BITS + 1 + 1;
+        ph.set("XP_CROSS_MARK", super::cross::cross_mark(version));
+    }
+    #[cfg(feature = "econ-unify")]
+    let _ = version;
     ph.set(
         "AGG_CHILD_PAD",
         child_words.next_multiple_of(RATE_SCALARS) - child_words,

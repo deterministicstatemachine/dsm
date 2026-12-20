@@ -333,6 +333,10 @@ structure WSt where
   /-- The top-level chained `match`es, entered from the previous one's arms: the statement and
   the arms' offsets. -/
   entered : Array (ℕ × List ℕ) := #[]
+  /-- The last atom took a fact just ahead over a passed one that fit as well (`find`). -/
+  ambiguous : Bool := false
+  /-- Take the passed fact in that case (the atom walked again, the one after it having failed). -/
+  preferShared : Bool := false
 
 structure WCtx where
   segs : Std.HashMap ℕ GSeg
@@ -418,7 +422,12 @@ def find (p : Pos) (facts : Array Exec.Atom)
       q := q'
       fs := fs'
       n := n + 1
-      if let some r ← pred fs.back! then return (q, fs, fs.back!, r)
+      if let some r ← pred fs.back! then
+        if shared.isNone then return (q, fs, fs.back!, r)
+        unless st.preferShared do
+          modify fun st => { st with ambiguous := true }
+          return (q, fs, fs.back!, r)
+        break
   if let some (ft, r, k) := shared then
     use k
     return (p, facts, ft, r)
@@ -539,6 +548,14 @@ def atom (a : Core.Atom) (p : Pos) (facts : Array Exec.Atom) : WM (Pos × Array 
             (outs.map vi).zip (keccakOuts out oC.cellCount))
         else return none
       | _ => return none
+  | .blake3 ins outs =>
+    go p facts fun ft => match ft with
+      | .instr _ (.blake3 m0 m1 m2 m3 cv out md x y w) =>
+        if ins.length == 13 && outs.length == 2 then
+          unify ((ins.map vi).zip (blake3Ins m0 m1 m2 m3 cv md x y w) ++
+            (outs.map vi).zip (keccakOuts out 2))
+        else return none
+      | _ => return none
   | .frameAddr q run =>
     modify fun st => { st with fa := st.fa.push (vi q, run.map vi) }
     return (p, facts)
@@ -602,6 +619,10 @@ partial def block (ss : List Core.Stmt) (p : Pos) (facts : Array Exec.Atom) (top
   -- the arms of the chained `match` the previous one's arms jump into, with the facts passed
   -- at the chain's first dispatch (`Check.chainL` walks every arm of a chain from its book)
   let mut chainIn : Option (List ℕ × Array Exec.Atom) := none
+  -- the atom before, if it took a fact just ahead over a passed one that fit as well: the state,
+  -- position, facts and loads it started from, walked again taking the passed one if the next
+  -- atom finds no fact
+  let mut prevAmb : Option (WSt × Pos × Array Exec.Atom × Option (ℕ × ℕ × ℕ) × Core.Atom) := none
   for (s, idx) in ss.zipIdx do
     if let some (succ, _) := chainIn then
       match s with
@@ -613,15 +634,29 @@ partial def block (ss : List Core.Stmt) (p : Pos) (facts : Array Exec.Atom) (top
     -- statement after it still starts after the returned words' loads
     match s with
     | .atom _ => pure ()
-    | _ => loads := none
+    | _ => loads := none; prevAmb := none
     match s with
     | .atom a =>
+      let loads0 := loads
+      modify fun st => { st with ambiguous := false }
+      let st0 ← get
       let (p', f') ← try atom a p facts
-        catch e =>
+        catch e => do
           let st ← get
           let known := (Core.Atom.vals a).map fun v => (v.idx, st.loc.get? v.idx, st.pend.get? v.idx)
-          throw s!"{e}, the atom `{Interp.showAtom a}` (statement {idx}; cells {known})"
+          let msg := s!"{e}, the atom `{Interp.showAtom a}` (statement {idx}; cells {known})"
+          match prevAmb with
+          | none => throw msg
+          | some (stP, pP, fP, lP, aP) =>
+            set { stP with preferShared := true }
+            let (p1, f1) ← try atom aP pP fP catch _ => throw msg
+            modify fun st => { st with preferShared := false, ambiguous := false }
+            let l1 := if p1 != pP then none else lP
+            if top then
+              modify fun st => { st with marks := st.marks.push (idx, p1, f1.size, l1), curTop := idx }
+            try atom a p1 f1 catch _ => throw msg
       if p' != p then loads := none
+      prevAmb := if (← get).ambiguous then some (st0, p, facts, loads0, a) else none
       p := p'
       facts := f'
     | .ite c z n =>
@@ -1064,6 +1099,7 @@ def keysG : Exec.Atom → List ℕ
   | .instr _ (.deref _ _ o3 .cell) => [o3]
   | .instr _ (.deref o1 _ _ .fp) => [o1]
   | .instr _ (.keccak _ _ _ _ _ _ _ out _ _ _) => [out]
+  | .instr _ (.blake3 _ _ _ _ _ out _ _ _ _) => [out]
   | .jump _ od _ => [od]
   | .copy d s => [d, s]
   | .eq a b => [a, b]
@@ -1092,6 +1128,7 @@ def instrText : OffsetInstruction → String
   | .keccak a b c d t b8 cp o i j n =>
     let n := match n with | .one => "one" | .two => "two" | .all => "all"
     s!"(.keccak {a} {b} {c} {d} {t} {b8} {cp} {o} {i} {j} .{n})"
+  | .blake3 a b c d cv o md x y w => s!"(.blake3 {a} {b} {c} {d} {cv} {o} {md} {x} {y} {w})"
 
 def atomText : Exec.Atom → String
   | .instr pc i => s!"(.instr {pc} {instrText i})"
@@ -1339,6 +1376,8 @@ def offTop : OffsetInstruction → ℕ
   | .deref o1 _ o3 _ => max o1 o3
   | .keccak m0 m1 m2 m3 tail b8 cap out _ _ oC =>
     max ((keccakIns m0 m1 m2 m3 tail b8 cap).foldl max 0) (out + oC.cellCount - 1)
+  | .blake3 m0 m1 m2 m3 cv out md x y w =>
+    max ((blake3Ins m0 m1 m2 m3 cv md x y w).foldl max 0) (out + 1)
 
 structure CertOut where
   name : String
@@ -1535,6 +1574,7 @@ def atomSig (cell : Core.V → ℕ) : Core.Atom → String × List ℕ × String
   | .rangeCheck x y t1 t2 k => ("range", [cell x, cell y, cell t1, cell t2, cell k], "")
   | .assertInK a b => ("inK", [cell a, cell b], "")
   | .keccak ins outs inOdd outOdd => ("keccak", (ins ++ outs).map cell, s!"{inOdd}{outOdd}")
+  | .blake3 ins outs => ("blake3", (ins ++ outs).map cell, "")
   | .frameAddr p run => ("addr", (p :: run).map cell, "")
   | .hint h => ("hint", (Core.Hint.vals h).map cell, "")
   | .touch t p => ("touch", [cell t, cell p], "")
@@ -1622,21 +1662,22 @@ structure St where
   next : List (ℕ × FC) := []
   passed : Array OffsetInstruction := #[]
   /-- The instructions passed on this path, per opcode. -/
-  cnt : List ℕ := [0, 0, 0, 0, 0, 0]
+  cnt : List ℕ := [0, 0, 0, 0, 0, 0, 0]
   /-- The callee frame pointer and dispatch target cells set up on this path, a bit set. -/
   uq : ℕ := 0
   /-- A chained `match`'s arm ended in the next `match`'s table jump: through target cell `t`,
   read through selector cell `o` from the table at `b`, into the arms `succ`. -/
   chainEnd : Option (ℕ × ℕ × ℕ × List ℕ) := none
 
-/-- What the walk finds: failures, the call sites `(args, rets, q, r, target)` and the table
-jumps `(selector, target, base)`. -/
+/-- What the walk finds: failures, the call sites `(callee, args, rets, q, r, target)` (the callee
+`""` for a fused dispatch, whose callee is the table's) and the table jumps
+`(selector, target, base)`. -/
 structure Out where
   fails : Array String := #[]
-  sites : Array (List ℕ × List ℕ × ℕ × ℕ × Option ℕ) := #[]
+  sites : Array (String × List ℕ × List ℕ × ℕ × ℕ × Option ℕ) := #[]
   arms : Array (ℕ × ℕ × ℕ) := #[]
   /-- The most instructions of each opcode a path to a return passes. -/
-  best : List ℕ := [0, 0, 0, 0, 0, 0]
+  best : List ℕ := [0, 0, 0, 0, 0, 0, 0]
   /-- Before each top-level statement: its index, the position, the counts and set-up cells
   there, and whether the walk stands at a segment's start (`1`: after a statement a part may
   follow, `2`: after another, `0`: not at a start). -/
@@ -1662,6 +1703,7 @@ def opIdx : OffsetInstruction → ℕ
   | .deref .. => 3
   | .jump .. => 4
   | .keccak .. => 5
+  | .blake3 .. => 6
 
 def bump (l : List ℕ) (i : ℕ) : List ℕ := l.mapIdx fun k x => if k == i then x + 1 else x
 
@@ -1875,6 +1917,12 @@ def justify (c : Ctx) (st : St) (pc : ℕ) (ins : OffsetInstruction) : Bool :=
           outs.map (cell ·.idx) == keccakOuts out oC.cellCount &&
           iO == inOdd && oO == outOdd
       | _ => false
+  | .blake3 m0 m1 m2 m3 cv out md x y w =>
+    (bookAt st out).any fun a => match a with
+      | .blake3 ins outs =>
+        ins.map (cell ·.idx) == blake3Ins m0 m1 m2 m3 cv md x y w &&
+          outs.map (cell ·.idx) == keccakOuts out 2
+      | _ => false
   | .jump .. => false
 
 def passItem (st : St) (it : GItem) : M St := do
@@ -2082,12 +2130,12 @@ partial def block (ss : List Core.Stmt) (p : Pos) (st : St) (top : Bool := false
         let rs ← (arms.zip succ).mapM fun (a, t) => do
           let s ← getSeg t
           envCheck st1 s
-          block a (t, 0) (if keyed then { st1 with cnt := [0, 0, 0, 0, 0, 0] } else st1)
+          block a (t, 0) (if keyed then { st1 with cnt := [0, 0, 0, 0, 0, 0, 0] } else st1)
             (chainSel := nextSel.map (c.cell ·.idx))
         let ends := rs.filterMap id
         if keyed then
           modify fun o => { o with armCosts := o.armCosts.push (xv.idx, rs.map fun r =>
-            (r.map (·.2.cnt)).getD [0, 0, 0, 0, 0, 0]) }
+            (r.map (·.2.cnt)).getD [0, 0, 0, 0, 0, 0, 0]) }
         let chs := ends.filterMap (·.2.chainEnd)
         if !chs.isEmpty then
           -- chained: every arm ends in the next `match`'s table jump, through one selector
@@ -2114,6 +2162,10 @@ partial def block (ss : List Core.Stmt) (p : Pos) (st : St) (top : Bool := false
           p := (J, 0); st := st2; moved := false
         | none => return none
       | .call _ args rets | .dispatch _ _ args rets =>
+        -- the site's callee: the call's, or `""` for a dispatch (`B2C.Site.keys`)
+        let fk : String := match s with
+          | .call g _ _ => g
+          | _ => ""
         let s0 ← getSeg p.1
         let x := s0.exit
         let .call pt q r := x.kind | throw (s!"call kind at {p}")
@@ -2126,7 +2178,7 @@ partial def block (ss : List Core.Stmt) (p : Pos) (st : St) (top : Bool := false
         let tg : Option ℕ := match pt with
           | .cell t => some t
           | _ => none
-        modify fun o => { o with sites := o.sites.push (args.map (·.idx), rets.map (·.idx), q, r, tg) }
+        modify fun o => { o with sites := o.sites.push (fk, args.map (·.idx), rets.map (·.idx), q, r, tg) }
         let uq := st.uq ||| (1 <<< q) ||| (match pt with
           | .cell t => 1 <<< t
           | _ => 0)
@@ -2145,7 +2197,7 @@ partial def block (ss : List Core.Stmt) (p : Pos) (st : St) (top : Bool := false
         envCheck st2 sr
         let fcs' := fcs ++ rets.zipIdx.map fun (v, k) => (2 + args.length + k, FC.val (c.cell v.idx))
         p := (rr, 0); st := { st2 with frames := st2.frames.insert q fcs' }; moved := !rets.isEmpty
-      | .callIf cv _ args =>
+      | .callIf cv fk args =>
         let (q, oc, od, of, x) ← peekBranch p
         unless oc == c.cell cv.idx do fail s!"callIf cond cell {oc}"
         match x.kind with
@@ -2153,7 +2205,7 @@ partial def block (ss : List Core.Stmt) (p : Pos) (st : St) (top : Bool := false
           let fcs := (args.zipIdx.map fun (a, k) => (2 + k, FC.val (c.cell a.idx))) ++
             (c.envOf e).map (·, FC.self) ++ [(1, FC.fp), (0, FC.pc r)]
           if st.frames.contains fq then fail s!"frame cell {fq} reused"
-          modify fun o => { o with sites := o.sites.push (args.map (·.idx), [], fq, r, none) }
+          modify fun o => { o with sites := o.sites.push (fk, args.map (·.idx), [], fq, r, none) }
           -- the setup is before the branch: re-pass with the frame known
           let (_, st2, _) ← toEnd p { st with frames := st.frames.insert fq fcs }
           let st2 := { st2 with cnt := bump st2.cnt 4 }
@@ -2570,14 +2622,18 @@ def plumbOfFn (T : Tables) (fns : Array CompiledFunction) (selfByEntry : Std.Has
   let st0 : Cpl.St := cf.params.foldl (fun st v => Cpl.nameV cell st v.idx) st00
   let (_, out) ← ((Cpl.block cf.body (0, 0) st0 (top := true)).run ctx).run {}
   unless out.fails.isEmpty do throw s!"completeness ({out.fails.size} fails): {out.fails.toList.take 12}"
-  -- one site per key, its cells apart from the values and the fixed cells, and from each other
-  let mut byKey : Std.HashMap (List ℕ × List ℕ) (ℕ × ℕ × Option ℕ) := {}
+  -- one site per key `(callee, args, rets)`, its cells apart from the values and the fixed cells,
+  -- and from each other; a dispatch's site (callee `""`, which `B2C.Site.keys` takes for any
+  -- callee) shares its values with no other site
+  let mut byKey : Std.HashMap (String × List ℕ × List ℕ) (ℕ × ℕ × Option ℕ) := {}
   let mut used : Std.HashSet ℕ := {}
-  for (a, r, q, rp, tg) in out.sites do
-    match byKey.get? (a, r) with
-    | some x => if x != (q, rp, tg) then throw s!"{f.name}: site {a} {r} ambiguous"
+  for (g, a, r, q, rp, tg) in out.sites do
+    match byKey.get? (g, a, r) with
+    | some x => if x != (q, rp, tg) then throw s!"{f.name}: site {g} {a} {r} ambiguous"
     | none =>
-      byKey := byKey.insert (a, r) (q, rp, tg)
+      if byKey.toList.any fun ((g', a', r'), _) => a' == a && r' == r && (g == "" || g' == "") then
+        throw s!"{f.name}: dispatch site {a} {r} shared"
+      byKey := byKey.insert (g, a, r) (q, rp, tg)
       for c in q :: tg.toList do
         if vcells.contains c || plumb.contains c || used.contains c then
           throw s!"{f.name}: site cell {c} not apart"
@@ -2596,8 +2652,8 @@ def plumbOfFn (T : Tables) (fns : Array CompiledFunction) (selfByEntry : Std.Has
     | .k (k0, k1) => s!"(.k {k0} {k1})"
     | .fpg e => s!"(.fpg {e})"
   let stat := (plumb.toList.mergeSort (·.1 ≤ ·.1)).map fun (o, pc) => s!"({o}, {pcText pc})"
-  let sites := (byKey.toList.mergeSort (fun a b => a.2.2.1 ≤ b.2.2.1)).map fun ((a, r), (q, rp, tg)) =>
-    s!"⟨{listText (a.map toString)}, {listText (r.map toString)}, {q}, {rp}, {tg.getD 0}⟩"
+  let sites := (byKey.toList.mergeSort (fun a b => a.2.2.1 ≤ b.2.2.1)).map fun ((g, a, r), (q, rp, tg)) =>
+    s!"⟨{repr g}, {listText (a.map toString)}, {listText (r.map toString)}, {q}, {rp}, {tg.getD 0}⟩"
   let atoms := allAtoms cf.body
   let tmps := atoms.flatMap fun
     | .rangeCheck _ _ t1 t2 _ => [t1, t2]
@@ -3517,7 +3573,7 @@ def partsOf (j : ℕ) (f : CompiledFunction) (F : GFacts) (cf : Core.Fn) (segs :
   let body := cf.body.toArray
   let bad := forbidden body cf.params.length
   let nw := starts.size
-  let zero : List ℕ := [0, 0, 0, 0, 0, 0]
+  let zero : List ℕ := [0, 0, 0, 0, 0, 0, 0]
   let mut wins : Array (List (List ℕ)) := #[]
   let mut costs : Array (List ℕ) := #[]
   for w in [0:nw] do
@@ -3678,8 +3734,8 @@ def armsFile (P : List Core.Fn) (rows : List (Array (ℕ × List (List ℕ)))) :
   if armed.length > 1 then throw s!"more than one function counts arms separately: {armed}"
   let armFn := armed.headD 0
   let armMax := match armed with
-    | [j] => (List.range 6).map fun k => armMaxW (rows.getD j #[]) k ((P.getD (j - 1) default).body)
-    | _ => List.replicate 6 0
+    | [j] => (List.range 7).map fun k => armMaxW (rows.getD j #[]) k ((P.getD (j - 1) default).body)
+    | _ => List.replicate 7 0
   return armsText rows armFn armMax
 
 /-- The decide modules `B2C/Cplw/C*.lean` of the functions `fps` whose checks stay out of the packs

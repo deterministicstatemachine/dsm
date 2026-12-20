@@ -92,7 +92,7 @@ theorem mainGoalAgTBRE (SB SK : String → ℕ)
       CompleteAtDTBR fs cert 20 "aggregate_claims" (hLmain fs fp seed s w)
         [gen ^ (hm fs fp seed s w).nc, (hm fs fp seed s w).a394, (hm fs fp seed s w).a400,
           (hm fs fp seed s w).a406, (hm fs fp seed s w).a417,
-          (hm fs fp seed s w).et * word 133823759239872512 0] (Returns [])
+          (hm fs fp seed s w).et * word 1070590073918980096 0] (Returns [])
         (fun rd t => (aggHonest (hm fs fp seed s w).nc t ∧
           t.pops coreProgram rd = Hints.batchPushes w.batchingHints) ∧ t.Every (ExactAt coreProgram rd))
         (aggB fs SB SK (hm fs fp seed s w).nc) := by
@@ -101,11 +101,10 @@ theorem mainGoalAgTBRE (SB SK : String → ℕ)
   have hne : w.children ≠ [] := fun h => hnc' (by rw [h, List.length_nil])
   have hb := (nodeRel_iff.mp hrel).2.2.2.2
   simp only [hne, ↓reduceIte] at hb
+  replace hb := hb.2
   have hlog : Nat.log2 bytecode.length = bytecodeVars := by rw [hbl, Nat.log2_two_pow]
   have hrl : w.batchingHints.sumcheckMessages.length = 23 := by
-    have hpt : s.deferredClaim.bytecodePoint.length = 23 := by rw [hrel.hasBytecodeShape, hlog]
-    rw [(batch_out hb).1, aggOut, aggRun, bsRun_len] at hpt
-    exact hpt
+    rw [(hrel.rounds hne).1, hlog]; rfl
   have hdst := mem_hLmain fs fp seed s w (i := 9) (by omega)
   simp only [hOwn, List.getD_cons_succ, List.getD_cons_zero] at hdst
   have := aggregate_claims_completeAtTBRE fs cert SB SK hGr h25 h26 h27 hbs
@@ -133,7 +132,7 @@ theorem mainGoalAgTBR (SB SK : String → ℕ)
       CompleteAtDTBR fs cert 20 "aggregate_claims" (hLmain fs fp seed s w)
         [gen ^ (hm fs fp seed s w).nc, (hm fs fp seed s w).a394, (hm fs fp seed s w).a400,
           (hm fs fp seed s w).a406, (hm fs fp seed s w).a417,
-          (hm fs fp seed s w).et * word 133823759239872512 0] (Returns [])
+          (hm fs fp seed s w).et * word 1070590073918980096 0] (Returns [])
         (fun rd t => aggHonest (hm fs fp seed s w).nc t ∧ t.pops coreProgram rd = Hints.batchPushes w.batchingHints)
         (aggB fs SB SK (hm fs fp seed s w).nc) := fun h0 =>
   (mainGoalAgTBRE fs cert fp SB SK hGr h25 h26 h27 hbs hbl hrel hl h0).mono le_rfl fun _ _ h => h.1
@@ -145,7 +144,7 @@ theorem mainGoalsRR_ag (hbl : bytecode.length = 2 ^ 23) (hn : NodeRelation bytec
     CompleteAtDTBR fs cert 20 "aggregate_claims" (hLmain fs fp seed s w)
       [gen ^ (hm fs fp seed s w).nc, (hm fs fp seed s w).a394, (hm fs fp seed s w).a400,
         (hm fs fp seed s w).a406, (hm fs fp seed s w).a417,
-          (hm fs fp seed s w).et * word 133823759239872512 0] (Returns [])
+          (hm fs fp seed s w).et * word 1070590073918980096 0] (Returns [])
       (mainPredsHP fs SB SK Bv Pvs s w q).Pa (mainBsH fs SB SK Bv s w).Ba := fun h0 =>
   (mainGoalAgTBR fs cert fp SB SK hS.gr hS.l25 hS.l26 hS.l27 hS.bs hbl hn hl h0).with_total.mono le_rfl
     fun rd _ h => ⟨⟨h.1.1, h.2⟩, h.1.2.trans (hq rd).symm⟩
@@ -157,7 +156,7 @@ theorem mainGoalsRR_agE (hbl : bytecode.length = 2 ^ 23) (hn : NodeRelation byte
     CompleteAtDTBR fs cert 20 "aggregate_claims" (hLmain fs fp seed s w)
       [gen ^ (hm fs fp seed s w).nc, (hm fs fp seed s w).a394, (hm fs fp seed s w).a400,
         (hm fs fp seed s w).a406, (hm fs fp seed s w).a417,
-          (hm fs fp seed s w).et * word 133823759239872512 0] (Returns [])
+          (hm fs fp seed s w).et * word 1070590073918980096 0] (Returns [])
       (fun rd t => (mainPredsHP fs SB SK Bv Pvs s w q).Pa rd t ∧ t.Every (ExactAt coreProgram rd))
       (mainBsH fs SB SK Bv s w).Ba := fun h0 =>
   (mainGoalAgTBRE fs cert fp SB SK hS.gr hS.l25 hS.l26 hS.l27 hS.bs hbl hn hl h0).with_total.mono le_rfl

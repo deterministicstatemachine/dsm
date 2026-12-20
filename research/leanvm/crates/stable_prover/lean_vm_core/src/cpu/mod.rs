@@ -173,10 +173,70 @@ pub fn prove_forging(
     Ok((proof, stats, forged))
 }
 
+/// Research build: a malicious prover of an honest run, whose padding instances of Flock are compressions wherever
+/// the committed pieces of `q_flock` have room for one, their constant wire 1, in place of zeros. It forges the bus
+/// to match ([`crate::leaf`]'s `forged_padding`): the verifier's bus takes a padding row for the table's padding
+/// row, so the leaves of those rows are what its totals imply of the rows' own columns, and the bus passes. What
+/// must refuse the proof, whenever a padding instance is committed, is Flock's lincheck: its claim on the constant
+/// wire is that of the announced rows alone.
+pub fn prove_padding_compressions(
+    program: &Program,
+    witness: &[(String, Vec<Vec<F128>>)],
+    public_input: [F128; 2],
+    log_inv_rate: usize,
+) -> Result<(Proof, Stats), ProveError> {
+    prove_forged_padding(program, witness, public_input, log_inv_rate, false)
+}
+
+/// Research build: [`prove_padding_compressions`]'s prover, but for the constant wire of its padding instances,
+/// which it leaves zero in `q_flock` and in `A·z` and `B·z`: the verifier's claim on the constant wire holds, and the
+/// instances are not zero. The verifier must refuse it: an instance whose constant wire is zero is zero
+/// (`flock::hash`'s `an_instance_whose_constant_wire_is_zero_is_zero`), so these do not satisfy Flock's rows.
+pub fn prove_padding_wires(
+    program: &Program,
+    witness: &[(String, Vec<Vec<F128>>)],
+    public_input: [F128; 2],
+    log_inv_rate: usize,
+) -> Result<(Proof, Stats), ProveError> {
+    prove_forged_padding(program, witness, public_input, log_inv_rate, true)
+}
+
+fn prove_forged_padding(
+    program: &Program,
+    witness: &[(String, Vec<Vec<F128>>)],
+    public_input: [F128; 2],
+    log_inv_rate: usize,
+    unpinned: bool,
+) -> Result<(Proof, Stats), ProveError> {
+    let exec = execute(program, witness, public_input).map_err(ProveError::Execution)?;
+    FORGING.set(true);
+    PADDING_COMPRESSIONS.set(true);
+    PADDING_UNPINNED.set(unpinned);
+    let proved = prove_execution(program, exec, public_input, log_inv_rate);
+    PADDING_UNPINNED.set(false);
+    PADDING_COMPRESSIONS.set(false);
+    FORGING.set(false);
+    proved
+}
+
 thread_local! {
     /// Research build: set while [`prove_forging`] proves, so the prover's own consistency checks let the forged run
     /// through to the verifier.
     static FORGING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Research build: set while [`prove_padding_compressions`] proves.
+    static PADDING_COMPRESSIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Research build: set while [`prove_padding_wires`] proves.
+    static PADDING_UNPINNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Research build: whether this thread's prover leaves the constant wire of its forged padding instances zero.
+pub(crate) fn padding_unpinned() -> bool {
+    PADDING_UNPINNED.get()
+}
+
+/// Research build: whether this thread's prover fills Flock's padding instances with compressions.
+pub(crate) fn padding_compressions() -> bool {
+    PADDING_COMPRESSIONS.get()
 }
 
 /// Research build: whether this thread is proving a malicious prover's run.
@@ -225,7 +285,9 @@ fn prove_execution(
         let l = &w.layout;
         let cols = w.columns();
         let bus = crate::stage!("Prove bus", || {
-            leaf::prove_balance([&l.push, &l.pull, &l.count], &cols, program.stacked_bytecode(), &mut ps)
+            let slots = |pc: usize| program.bytecode_slots(pc);
+            let public = leaf::BytecodeRows { rows: program.prog.len(), slots: &slots };
+            leaf::prove_balance([&l.push, &l.pull, &l.count], &cols, public, &mut ps)
         });
         let table_claims = crate::stage!("Prove constraints", || {
             ps.grind(fiat_shamir::grinding_bits(n_xi_powers() as u128 - 1));
@@ -254,14 +316,16 @@ fn prove_execution(
     slots.extend(outputs);
     // BLAKE3 validity, by Flock's reduction over q_flock: its 64 slices' claim joins the one opening, ring-switched
     // with the same map as q_keccak's.
-    let flock_offset = w.layout.placements[QFLOCK].offset;
-    let flock_ring = crate::stage!("Flock reduction", || w.flock_reduction.prove(&mut ps, flock_offset));
+    let flock_pieces = [QFLOCK, layout::second_piece(QFLOCK).expect("q_flock has two pieces")];
+    let flock_pieces = [0, 1].map(|p| (w.layout.placements[flock_pieces[p]].offset, w.layout.blake3[p]));
+    let [flock_first, flock_second] =
+        crate::stage!("Flock reduction", || w.flock_reduction.prove(&mut ps, flock_pieces));
     crate::stage!("PCS open", || pcs::open(
         &mut ps,
         committed,
         w.q,
         &slots,
-        &[ring, flock_ring]
+        &[ring, flock_first, flock_second]
     ));
     Ok((ps.into_proof(), stats))
 }
@@ -288,7 +352,7 @@ fn finish_claims(
     let pi = pi_point(r_pi, l);
     let pi = [MEMORY_0, MEMORY_1].map(|col| (col, pi.clone()));
     (bus.chain(tables).chain(pi))
-        .map(|(col, point)| slot_claim(l, col, point))
+        .flat_map(|(col, point)| slot_claim(l, col, point))
         .collect()
 }
 
@@ -333,16 +397,32 @@ pub fn verify(
 /// The columns `q_keccak` carries are virtual: they have no committed placement. A claim
 /// `col(r) = v` on one, at the instance point `r`, is the claim on its slot's `2^|r|` words of
 /// `q_keccak`, which folds into the one opening like every other point claim.
-fn slot_claim(l: &Layout, col: usize, point: Vec<F128>) -> pcs::StackClaim {
-    let offset = match (keccak_value(col), verifier::layout::qflock_slot(col)) {
-        (Some(KeccakLane::Slot(slot)), _) => l.placements[QKECCAK].offset + (slot << point.len()),
-        (_, Some(slot)) => l.placements[QFLOCK].offset + (slot << point.len()),
-        _ => l.placements[col].offset,
-    };
-    pcs::StackClaim {
-        offset,
-        low_point: point,
+///
+/// A `BLAKE3` column is committed in two pieces, its first `2^h0` rows and the `2^h1` after them, the rest being zero:
+/// its extension at `r` is `eq(r[h0..], 0) first(r[..h0]) + eq(r[h1..], 2^h0 >> h1) second(r[..h1])`, so the claim has
+/// a term per piece, the second sharing the first's batching power. A value limb's pieces are its slot of `q_flock`'s.
+fn slot_claim(l: &Layout, col: usize, point: Vec<F128>) -> Vec<pcs::StackClaim> {
+    if let Some(KeccakLane::Slot(slot)) = keccak_value(col) {
+        return vec![pcs::StackClaim::at(l.placements[QKECCAK].offset + (slot << point.len()), point)];
     }
+    let (carrier, slot) = verifier::layout::qflock_slot(col).map_or((col, 0), |slot| (QFLOCK, slot));
+    let Some(second) = layout::second_piece(carrier) else {
+        return vec![pcs::StackClaim::at(l.placements[col].offset, point)];
+    };
+    let starts = [0, 1usize << l.blake3[0]];
+    [carrier, second]
+        .into_iter()
+        .enumerate()
+        .map(|(p, block)| {
+            let log = l.blake3[p];
+            pcs::StackClaim {
+                offset: l.placements[block].offset + (slot << log),
+                low_point: point[..log].to_vec(),
+                scale: primitives::multilinear::eq_table_serial(&point[log..])[starts[p] >> log],
+                term: p == 1,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]

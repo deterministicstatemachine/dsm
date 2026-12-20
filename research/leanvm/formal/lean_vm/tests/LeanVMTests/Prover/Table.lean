@@ -7,7 +7,8 @@ Six tables of log-heights `2, 1, 0, 3, 2, 1` (so three rounds), pseudo-random co
 and degree-two forms. The round messages are consistent (each round's values at `0` and `1` sum to
 the previous round's value at its challenge), the first round's sum is the summand summed over the
 cube, the last round's value at its challenge is the terminal value the verifier computes from the
-final evaluations, and the evaluations sent are the `153` columns'.
+final evaluations, and the evaluations sent are the `211` columns': the six tables' `153` and the
+`BLAKE3` table's `58` (research build), which has no column here and evaluates to zero.
 -/
 
 namespace LeanVMTests.Prover.Table
@@ -79,7 +80,7 @@ def terminal : E :=
 #guard polyEval (round (st 1)) 0 + polyEval (round (st 1)) 1 == polyEval (round (st 0)) (chal 0)
 #guard polyEval (round (st 2)) 0 + polyEval (round (st 2)) 1 == polyEval (round (st 1)) (chal 1)
 #guard polyEval (round (st 2)) (chal 2) == terminal
-#guard (tableEvals (st 3)).length == 153
+#guard (tableEvals (st 3)).length == 211
 #guard (st 3).free == 0
 
 end LeanVMTests.Prover.Table

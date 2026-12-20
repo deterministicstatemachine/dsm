@@ -44,6 +44,12 @@ def stArgs : Stmt → List V
   | .call _ args _ | .callIf _ _ args | .dispatch _ _ args _ => args
   | _ => []
 
+/-- A call statement's callees: a call's or a loop entry's, a dispatch's table. -/
+def stCallees : Stmt → List String
+  | .call f _ _ | .callIf _ f _ => [f]
+  | .dispatch _ fs _ _ => fs
+  | _ => []
+
 /-- A call statement's returns. -/
 def stRets : Stmt → List V
   | .call _ _ rets | .dispatch _ _ _ rets => rets
@@ -139,11 +145,23 @@ def spEqPtr (sp : List Atom) (p q : V) : Bool :=
       | _ => false
     | _ => false
 
-/-- `x` and `y` one word on `sp`: the same value, or loads at one offset through equal pointers (`spEqPtr`). -/
+/-- `w` and `w'` set to one constant word by atoms of `sp`. -/
+def spSameWord (sp : List Atom) (w w' : V) : Bool :=
+  match spWord sp w, spWord sp w' with
+  | some c, some c' => c == c'
+  | _, _ => false
+
+/-- `x` and `y` one word on `sp`: the same value, loads at one offset through equal pointers (`spEqPtr`),
+or products of one value by two values set to one constant word (`spSameWord`, as a loop's end recomputed
+for its guard). -/
 def spEq (sp : List Atom) (x y : V) : Bool :=
-  x == y || sp.any fun
+  x == y || sp.any (fun
     | .load x' p o => x' == x && sp.any fun
       | .load y' q o' => y' == y && o == o' && spEqPtr sp p q
+      | _ => false
+    | _ => false) || sp.any fun
+    | .mul x' u w => x' == x && sp.any fun
+      | .mul y' u' w' => y' == y && u == u' && spSameWord sp w w'
       | _ => false
     | _ => false
 
@@ -190,7 +208,8 @@ noncomputable def frChk (X : AlignCtx) (n : ℕ) (cs : List ℕ) (ps : List V) (
     (d : ℕ × ℕ × List (ℕ × List Prover.Exec.Hint)) : Bool :=
   (frames X d).isEmpty || (cs.all (fun c ↦ Nat.ble 1 c && Nat.blt c nFns) &&
     callsSpL (fun sp nm st ↦ (frames X d).all fun q ↦ match allocPtr q.2 with
-      | some p => (X.siteAt p (stArgs st) (stRets st)).isNone || frFits X n ps sp nm (calTbl cs) q.2 st
+      | some p => (stCallees st).all (fun f ↦ (X.siteAt p f (stArgs st) (stRets st)).isNone) ||
+        frFits X n ps sp nm (calTbl cs) q.2 st
       | none => true) body (spine body) (spineNamed body))
 
 end

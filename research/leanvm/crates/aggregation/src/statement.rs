@@ -4,6 +4,7 @@ use super::cells::{cell_bytes, count, pack_16_bytes};
 use super::deferred::DeferredClaim;
 use super::guest::fs_seed;
 use super::{AggregateClaims, LeanSphincsClaim, LeanXmssClaim};
+use claims::{EconomicStatement, GuestVersion};
 use fiat_shamir_prover::merkle::hash_to_scalars;
 use primitives::field::F128;
 
@@ -60,7 +61,13 @@ pub(super) fn lean_sphincs_claim_cells((pk, message): &LeanSphincsClaim) -> [F12
 /// Fed to the guest as `STMT_HEADER`, which pins where its deferred cells start;
 /// the header cells themselves are written out again there, and only the
 /// end-to-end statement check holds the two spellings together.
-pub(super) const STATEMENT_HEADER: usize = 8 + claims::VAULT_SLOTS * VAULT_CELLS;
+pub(super) fn statement_header(version: GuestVersion) -> usize {
+    8 + claims::VAULT_SLOTS * VAULT_CELLS
+        + match version {
+            GuestVersion::V1 => 0,
+            GuestVersion::V2 | GuestVersion::V3 => ECON_CELLS,
+        }
+}
 
 /// Research build: one vault chain's cells in the statement header. The header carries [`claims::VAULT_SLOTS`] of
 /// them after the DA digest, a slot for each step the node proves, in the steps' order, the slots past the last
@@ -80,12 +87,47 @@ pub(super) fn vault_cells(vaults: &[claims::VaultChain]) -> Vec<F128> {
     cells
 }
 
+/// Research build: the economic statement's cells in the second program's statement header, after the vault slots;
+/// zeros for none. The kind's mark (2 a step, 3 a carry; a vault chain's is 1), the position (one cell,
+/// `vault_step.py`'s `int_limb` of its digits), then two cells each (a value's little-endian limbs) for the eighteen
+/// digests in [`claims::EconomicStatement::digests`]' order.
+pub(super) const ECON_CELLS: usize = 2 + 18 * 2;
+
+pub(super) fn econ_cells(e: &EconomicStatement) -> Vec<F128> {
+    use vault_step::program::cells;
+    [F128::from(u128::from(e.kind.mark())), digits_cell(e.position)]
+        .into_iter()
+        .chain(e.digests().into_iter().flat_map(cells))
+        .collect()
+}
+
+/// Every chain slot's cells of a statement of `version`, in the statement's order: the vault slots, then, in the
+/// second program, the economic slot. What a node is hinted of each child (`child_vault`) and hashes of itself.
+pub(super) fn slot_cells(
+    version: GuestVersion,
+    vaults: &[claims::VaultChain],
+    economic: Option<&EconomicStatement>,
+) -> Vec<F128> {
+    let mut cells = vault_cells(vaults);
+    if version != GuestVersion::V1 {
+        let at = cells.len();
+        cells.extend(economic.map(econ_cells).unwrap_or_default());
+        cells.resize(at + ECON_CELLS, F128::from(0u128));
+    }
+    cells
+}
+
+/// A `u64` as the one cell `vault_step.py`'s `int_limb` makes of its sixteen hex digits.
+fn digits_cell(value: u64) -> F128 {
+    (0..16).fold(F128::from(0u128), |acc, k| {
+        let digit = (value >> (4 * k)) & 15;
+        acc + F128::from(u128::from(digit)) * F128::from(primitives::field::g_pow(4 * k))
+    })
+}
+
 fn chain_cells(v: &claims::VaultChain) -> Vec<F128> {
     use vault_step::program::cells;
-    let generation = (0..16).fold(F128::from(0u128), |acc, k| {
-        let digit = (v.generation >> (4 * k)) & 15;
-        acc + F128::from(u128::from(digit)) * F128::from(primitives::field::g_pow(4 * k))
-    });
+    let generation = digits_cell(v.generation);
     [
         cells(&v.vault_id),
         cells(&v.r_first),
@@ -129,18 +171,35 @@ fn cell_hash(cells: impl IntoIterator<Item = F128>) -> [F128; 2] {
 /// preimage from every other use of the hash here. The header cells, then the
 /// deferred cells, each hashed as its two lanes. Each claim list's digest binds its
 /// own length through the hash's padding, so the pair binds both lists whole.
-pub(super) fn statement_digest(claims: &AggregateClaims, defer: &DeferredClaim) -> [F128; 2] {
+///
+/// `economic` is the second program's economic statement; the first program's statement has no cells for one, and
+/// one given with it is not stated (`proof::fits` refuses it before anything is hashed).
+pub(super) fn statement_digest(
+    version: GuestVersion,
+    claims: &AggregateClaims,
+    economic: Option<&EconomicStatement>,
+    defer: &DeferredClaim,
+) -> [F128; 2] {
     let header: [[F128; 2]; 4] = [
-        fs_seed(),
+        fs_seed(version),
         claim_list_digest(claims.lean_xmss.iter().map(lean_xmss_claim_cells)),
         claim_list_digest(claims.lean_sphincs.iter().map(lean_sphincs_claim_cells)),
         hash_to_scalars(&verifier::da::digest(claims.da_commitment)),
     ];
+    // The second and third programs: the other program's seed and the claim on its bytecode, after the deferred cells.
+    let cross: Vec<F128> = match &defer.cross {
+        #[cfg(not(feature = "econ-unify"))]
+        Some(x) => fs_seed(super::cross::other(version)).into_iter().chain(x.cells()).collect(),
+        #[cfg(feature = "econ-unify")]
+        Some(_) => unreachable!("no cross claim under econ-unify"),
+        None => vec![],
+    };
     cell_hash(
         header
             .into_iter()
             .flatten()
-            .chain(vault_cells(&claims.vaults))
-            .chain(defer.cells()),
+            .chain(slot_cells(version, &claims.vaults, economic))
+            .chain(defer.cells())
+            .chain(cross),
     )
 }

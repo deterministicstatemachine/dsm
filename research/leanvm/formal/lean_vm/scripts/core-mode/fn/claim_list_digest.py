@@ -39,7 +39,7 @@ def count_parts(g, OPS):
     C, lst, names, opdef, opdefl = vscount.cnt(g, 'V'), vscount.lst, vscount.names, vscount.opdef, vscount.opdefl
     big, group = fnrules.guest_const('CLAIM_BIG'), fnrules.guest_const('CLAIM_GROUP')
     LP = _lp()
-    for k in range(6):
+    for k in range(len(OPS)):
         om, oc, ls, lp, cl = _cl(C, k)
         A, S = cl_aff(C, k)
         assert all(om + (0 if n == 0 else ls + oc + n // big * lp[0] + n % big // group * lp[1] + cl) <= A + S * n

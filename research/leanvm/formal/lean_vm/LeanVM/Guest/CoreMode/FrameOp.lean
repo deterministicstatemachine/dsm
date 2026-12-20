@@ -251,6 +251,11 @@ theorem stepF_val {O S : Exec.Trie Unit} {i pc fp : ℕ} {A A' : FSt} {ins : Off
     split_ifs at h
     cases h
     exact fval_addOuts hv out _
+  | blake3 m0 m1 m2 m3 cv out md x y w =>
+    simp only [stepF] at h
+    split_ifs at h
+    cases h
+    exact fval_addOuts hv out _
   | jump => simp [stepF] at h
 
 theorem fval_addCopies {fp : ℕ} : ∀ {A : FSt} {fs : List Exec.Atom}, FVal img fp A →
@@ -316,6 +321,13 @@ theorem stepF_wr {C : Prover.Exec.Ctx} {O S : Exec.Trie Unit} {i : ℕ} {s s' : 
     split_ifs at h
     cases h
     obtain ⟨hle, hf, hp, hk⟩ := Mode.keccak_writes hs e
+    refine ⟨fwr_addOuts (hw.mono hle hf) _ fun j hj ↦ ?_, hf, hp, hle⟩
+    rw [hf]; exact hk j hj
+  | blake3 m0 m1 m2 m3 cv out md x y w =>
+    simp only [stepF] at h
+    split_ifs at h
+    cases h
+    obtain ⟨hle, hf, hp, hk⟩ := Mode.blake3_writes hs e
     refine ⟨fwr_addOuts (hw.mono hle hf) _ fun j hj ↦ ?_, hf, hp, hle⟩
     rw [hf]; exact hk j hj
   | xor a b c =>
@@ -403,6 +415,12 @@ theorem stepF_reads (hκ : κ ≤ 28) {O S : Exec.Trie Unit} {i pc : ℕ} {s : P
     split_ifs at h with hall
     intro j hj
     have hj' : j ∈ keccakIns m0 m1 m2 m3 tail b8 cap := by simpa using hj
+    exact hW j (List.all_eq_true.mp hall j hj')
+  | blake3 m0 m1 m2 m3 cv out md x y w =>
+    simp only [stepF] at h
+    split_ifs at h with hall
+    intro j hj
+    have hj' : j ∈ blake3Ins m0 m1 m2 m3 cv md x y w := by simpa using hj
     exact hW j (List.all_eq_true.mp hall j hj')
   | mul a b c =>
     obtain ⟨sa, sb, sc⟩ := hsm a b c rfl

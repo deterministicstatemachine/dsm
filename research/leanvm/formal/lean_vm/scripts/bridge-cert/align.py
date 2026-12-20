@@ -62,10 +62,12 @@ def functions():
                     stat[int(m.group(1))] = (m.group(2), int(m.group(3)), int(m.group(4) or 0))
             si = re.search(r'^  sites := (.*)$', pt, re.M)
             if si:
-                for m in re.finditer(r'⟨\[([^\]]*)\], \[([^\]]*)\], (\d+), (\d+), (\d+)⟩', si.group(1)):
+                # `B2C.Site`: its callee (`""` for a dispatch's), arguments, returns, `q`, return pc, `tgt`;
+                # kept as `(args, rets, q, r, tgt, callee)`
+                for m in re.finditer(r'⟨"([^"]*)", \[([^\]]*)\], \[([^\]]*)\], (\d+), (\d+), (\d+)⟩', si.group(1)):
                     nums = lambda s: [int(x) for x in s.split(',') if x.strip()]
-                    sites.append((nums(m.group(1)), nums(m.group(2)), int(m.group(3)), int(m.group(4)),
-                                  int(m.group(5))))
+                    sites.append((nums(m.group(2)), nums(m.group(3)), int(m.group(4)), int(m.group(5)),
+                                  int(m.group(6)), m.group(1)))
             ar = re.search(r'^  arms := (.*)$', pt, re.M)
             if ar:
                 arms = [tuple(int(x) for x in m.groups()) for m in re.finditer(r'\((\d+), (\d+), (\d+)\)', ar.group(1))]
@@ -168,6 +170,12 @@ class Fail(Exception):
     pass
 
 
+def site_keys(s, fs, args, rets):
+    """`B2C.Site.keys` of site `s` for each callee in `fs`: its callee is that callee or `""` (a dispatch's),
+    and its arguments and returns are these."""
+    return all(s[5] in ('', f) for f in fs) and s[0] == args and s[1] == rets
+
+
 def align(F, body, A, locs, plumb_cells, pows, jt, ents, cuts=()):
     """The alignment pass: the hint-only cells and the pass's state at each offset of `cuts`
     (`(i, hints consumed, cursor falling in, arrivals pending)`), or `Fail`."""
@@ -191,9 +199,10 @@ def align(F, body, A, locs, plumb_cells, pows, jt, ents, cuts=()):
     for n, e in sorted(ents.items()):
         by_ent[e] = n
 
-    def site(q, args, rets):
+    def site(q, fs, args, rets):
+        # `B2C.Site.keys` for each callee in `fs`: the site's callee is it, or `""` (a dispatch's)
         s = F['sites'].get(q)
-        return s if s is not None and s[0] == args and s[1] == rets else None
+        return s if s is not None and site_keys(s, fs, args, rets) else None
 
     def compiles(c, h):
         n = data.need(c, h)
@@ -235,7 +244,7 @@ def align(F, body, A, locs, plumb_cells, pows, jt, ents, cuts=()):
                 return None, []
             return None, [(fwd(i, jt.get(a[1] + j)), norm(enter(z, j))) for j in range(len(s[2]))]
         if s[0] == 'call':
-            si = site(of, s[2], s[3])
+            si = site(of, [s[1]], s[2], s[3])
             if si is None or t is None or by_ent.get(t) != s[1]:
                 raise Fail(f'call at {i}')
             return None, [(fwd(i, si[3]), norm(nxt(z)))]
@@ -248,12 +257,12 @@ def align(F, body, A, locs, plumb_cells, pows, jt, ents, cuts=()):
                 if two != [('ret', [])] or more:
                     raise Fail(f'tail at {i}')
                 return ca, []
-            si = site(of, s[3], [])
+            si = site(of, [s[2]], s[3], [])
             if si is None or si[3] != entry + i + 1:
                 raise Fail(f'callIf site at {i}')
             return ca, []
         if s[0] == 'dispatch':
-            si = site(of, s[3], s[4])
+            si = site(of, [''], s[3], s[4])
             if si is None or si[4] != od or od == 0:
                 raise Fail(f'dispatch at {i}')
             return None, [(fwd(i, si[3]), norm(nxt(z)))]

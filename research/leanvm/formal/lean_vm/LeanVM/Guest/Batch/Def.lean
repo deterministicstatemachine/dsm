@@ -61,13 +61,16 @@ def batchSeed : KeccakState := keccakF1600 (seedInput (keccak256 batchingLabel) 
 input and claims, each group padded to a whole rate; after a proof of work of
 `batchLambdaGrindBits` bits on the hinted nonce, it squeezes one challenge `λ`, whose powers
 `λ^(2i)`, `λ^(2i+1)` are child `i`'s coefficients (`lambdaPowers`), and one sumcheck reduces every
-child's two claims on the bytecode to one point. The claim deferred there, if the sumcheck
-closes. -/
-def batch (children : List ChildClaims) (h : BatchingHints) : Option DeferredBytecodeClaim :=
+child's two claims on the bytecode to one point. Research build: then the matrix batch
+(`matrix_batch`, `crates/aggregation/src/deferred.rs`), after a proof of work of
+`matrixLambdaGrindBits` bits on its hinted nonce, one challenge `λ_m` and one sumcheck over Flock's
+matrices' variables, rows first; the bytecode's final value, a hint, is not absorbed. The claims
+deferred there, if both sumchecks close. -/
+def batch (children : List ChildClaims) (h : BatchingHints) : Option DeferredClaim :=
   go.run' ⟨batchSeed, [], none⟩
 where
   /-- The transcript. -/
-  go : Chain (Option DeferredBytecodeClaim) := do
+  go : Chain (Option DeferredClaim) := do
     for x in padToRate [gpow children.length] do observe x
     for c in children do
       for x in padToRate c.words do observe x
@@ -76,7 +79,17 @@ where
       let lambdas := Guest.Batch.lambdaPowers lam children.length
       let (r, final) ← batchRounds (Guest.Batch.batchedClaim children lambdas) h.sumcheckMessages
       if final = h.finalBytecodeValue * Guest.Batch.batchedBytecodeWeight children lambdas r then
-        return some ⟨r, h.finalBytecodeValue⟩
+        if ← grind Guest.Batch.matrixLambdaGrindBits h.matrixGrindNonce then
+          let lamM ← sample
+          let (rm, finalM) ← batchRounds (Guest.Batch.matrixBatchedClaim children lamM)
+            h.matrixMessages
+          let w := Guest.Batch.matrixBatchedWeights children lamM
+            (rm.take blake3R1csLogSize) (rm.drop blake3R1csLogSize)
+          if finalM = h.finalMatrixValues.1 * w.1 + h.finalMatrixValues.2 * w.2 then
+            return some
+              ⟨⟨r, h.finalBytecodeValue⟩, ⟨rm, h.finalMatrixValues.1, h.finalMatrixValues.2⟩⟩
+          else return none
+        else return none
       else return none
     else return none
 

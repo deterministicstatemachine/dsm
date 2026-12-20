@@ -12,12 +12,33 @@
 use crate::constraints::Form;
 use crate::gkr::{self, Ones};
 use pcs::sumcheck::product_sumcheck;
-use primitives::cast_slice;
 use primitives::field::{Acc8, F64, F64x8, F128, F128x8, g_pow, mul_by_g};
 use primitives::multilinear::eq_eval;
 use primitives::transcript::ProverState;
 use verifier::N_BUS_TREES;
 use verifier::layout::{BUS_BITS, GLOBAL_COLUMN_BASES, TABLE_WIDTHS};
+
+/// The stacked bytecode, an instruction at a time: `(rows, slots)`, `slots(pc)[s]` its column `s` at row `pc < rows`
+/// ([`isa::Program::bytecode_slots`]). Read so, the table is never held whole.
+#[derive(Clone, Copy)]
+pub(crate) struct BytecodeRows<'a> {
+    pub(crate) rows: usize,
+    pub(crate) slots: &'a (dyn Fn(usize) -> [u64; 1 << BUS_BITS] + Sync),
+}
+
+impl BytecodeRows<'_> {
+    /// The tuples of rows `z..z + 8`, zero past the table.
+    #[inline(always)]
+    fn eight(&self, z: usize) -> [[u64; 1 << BUS_BITS]; 8] {
+        std::array::from_fn(|p| if z + p < self.rows { (self.slots)(z + p) } else { [0; 1 << BUS_BITS] })
+    }
+
+    /// Slot `s` of eight rows' tuples, as lanes.
+    #[inline(always)]
+    fn lanes(tuples: &[[u64; 1 << BUS_BITS]; 8], s: usize) -> F64x8 {
+        F64x8::from_array(&std::array::from_fn(|p| F64(tuples[p][s])))
+    }
+}
 
 /// One tuple coordinate as a function of the block's row `z`.
 #[derive(Clone, Debug)]
@@ -34,7 +55,7 @@ pub enum Coord {
     /// The index column `g^z` (§sec:idxcol), free via the factored MLE.
     Index,
     /// Column `s` of the stacked bytecode (§sec:e2e-bc, [`isa::Program::stacked_bytecode`]): public, not committed,
-    /// both parties form its MLE.
+    /// both parties form its MLE. The prover reads it an instruction at a time ([`BytecodeRows`]).
     Public(usize),
     /// A sum of `Const`/`Col`/`GCol`/`Prod` terms: a value a row derives from its columns (an `XOR`/`MUL` result, a
     /// `DEREF` store, a `JUMP` successor) without committing it. Only a table's blocks carry one, or a `Prod`: the
@@ -130,13 +151,9 @@ struct Tree<'a> {
 pub(crate) fn prove_balance(
     blocks: [&[Block]; N_BUS_TREES],
     cols: &[&[F64]],
-    stacked_bytecode: &[u64],
+    public: BytecodeRows<'_>,
     ps: &mut ProverState,
 ) -> BusProof {
-    // The columns [`Coord::Public`] names.
-    let public: Vec<&[F64]> = cast_slice(stacked_bytecode)
-        .chunks_exact(stacked_bytecode.len() >> BUS_BITS)
-        .collect();
     let mut layouts = blocks.map(layout);
     let mu = layouts[0].mu;
     assert_eq!(
@@ -167,11 +184,15 @@ pub(crate) fn prove_balance(
         beta: fingerprints[s].1,
     });
 
-    let leaves = crate::stage!("Bus leaves", || trees
-        .each_ref()
-        .map(|tree| build_leaves(tree, cols, &public)));
+    // The leaves are computed where the GKR reads them, never held whole ([`gkr::Source`]).
+    let leaves = trees.each_ref().map(|tree| TreeLeaves::new(tree, cols, public));
+    let fills = leaves.each_ref().map(|leaves| move |start: usize, out: &mut [F128]| leaves.fill(start, out));
+    let sources = std::array::from_fn(|s| gkr::Source::Computed {
+        len: leaves[s].len,
+        fill: &fills[s],
+    });
     let ones = trees.each_ref().map(padding_runs);
-    let (zeta, _) = crate::stage!("Bus GKR", || gkr::prove_products(leaves, ones, ps));
+    let (zeta, _) = crate::stage!("Bus GKR", || gkr::prove_products(sources, ones, ps));
 
     let mut claims = Vec::new();
     let mut forms = std::array::from_fn(|_| TABLE_WIDTHS.map(Form::new).to_vec());
@@ -179,7 +200,7 @@ pub(crate) fn prove_balance(
         for (tree, forms) in trees.iter().zip(&mut forms) {
             decompose(tree, cols, &zeta, forms, &mut claims, ps);
         }
-        prove_bytecode_share(blocks[0], &public, &zeta, &alpha, ps);
+        prove_bytecode_share(blocks[0], public, &zeta, &alpha, ps);
     });
     BusProof {
         claims,
@@ -190,11 +211,12 @@ pub(crate) fn prove_balance(
 
 /// A non-constant coordinate's term of a leaf, which is its coefficient times this. `GCol` folds its `g^k` into the
 /// coefficient.
-enum Term<'a> {
+enum Term {
     Col(usize),
     Prod(usize, usize),
     Index,
-    Public(&'a [F64]),
+    /// A slot of the stacked bytecode.
+    Public(usize),
 }
 
 /// One block's leaves, `constant + Σ_terms w·term(z)` on its first `rows` rows and the identity past them.
@@ -203,28 +225,51 @@ struct Formula<'a> {
     size: usize,
     rows: usize,
     constant: F128,
-    terms: Vec<(Term<'a>, F128x8)>,
+    terms: Vec<(Term, F128x8)>,
+    /// The bytecode, for a block that reads it.
+    public: Option<BytecodeRows<'a>>,
+    /// Research build ([`forged_padding`]): the padding rows' leaves are what the verifier's totals imply of the
+    /// rows' own columns, not the identity: this plus the row's terms, `1 + fingerprint(row) + fingerprint(padding
+    /// row)`.
+    forged: Option<F128>,
+}
+
+/// Research build: whether `block`'s padding rows are forged, as [`crate::cpu::prove_padding_compressions`]'s
+/// prover forges the `BLAKE3` table's. The verifier takes a padding row's leaf for `1`, and takes the table's form
+/// over every row, less the padding rows' share at the padding row's tuple: so a padding row that holds another
+/// tuple leaves the bus balanced with the leaf `1 + fingerprint(row) + fingerprint(padding row)`, which this prover
+/// writes. With the bus passed, what refuses the run is the check on what the rows hold: Flock's.
+fn forged_padding(block: &Block) -> bool {
+    block.owner == Some(verifier::layout::OP_BLAKE3) && crate::cpu::padding_compressions()
 }
 
 impl<'a> Formula<'a> {
-    fn new(block: &'a Block, offset: usize, alpha: &[F128], beta: F128, public: &[&'a [F64]]) -> Self {
+    fn new(block: &Block, offset: usize, alpha: &[F128], beta: F128, public: BytecodeRows<'a>) -> Self {
         let mut constant = beta;
         let mut terms = Vec::with_capacity(block.coords.len());
         for (c, &w) in block.coords.iter().zip(alpha) {
-            Self::add(c, w, public, &mut terms, &mut constant);
+            Self::add(c, w, &mut terms, &mut constant);
         }
+        let reads = terms.iter().any(|(t, _)| matches!(t, Term::Public(_)));
         Self {
             offset,
             size: 1 << block.kappa,
             rows: block.rows,
             constant,
             terms: terms.into_iter().map(|(t, w)| (t, F128x8::splat(w))).collect(),
+            public: reads.then_some(public),
+            forged: forged_padding(block).then(|| {
+                assert!(!reads, "a forged block reads columns alone");
+                // Both fingerprints' constants, and the padding row's tuple.
+                let padding = block.padding.iter().zip(alpha).fold(beta, |sum, (&v, &w)| sum + w.mul_base(v));
+                F128::ONE + constant + padding
+            }),
         }
     }
 
     /// Add coordinate `c` at weight `w`. A [`Coord::Sum`]'s terms share its weight, and the products of one pair in
     /// a sum (a gated count's) one term.
-    fn add(c: &'a Coord, w: F128, public: &[&'a [F64]], terms: &mut Vec<(Term<'a>, F128)>, constant: &mut F128) {
+    fn add(c: &Coord, w: F128, terms: &mut Vec<(Term, F128)>, constant: &mut F128) {
         match c {
             Coord::Const(v) => *constant += w.mul_base(*v),
             Coord::Col(i) => terms.push((Term::Col(*i), w)),
@@ -237,10 +282,10 @@ impl<'a> Formula<'a> {
                 }
             }
             Coord::Index => terms.push((Term::Index, w)),
-            Coord::Public(s) => terms.push((Term::Public(public[*s]), w)),
+            Coord::Public(s) => terms.push((Term::Public(*s), w)),
             Coord::Sum(cs) => {
                 for c in cs {
-                    Self::add(c, w, public, terms, constant);
+                    Self::add(c, w, terms, constant);
                 }
             }
         }
@@ -249,21 +294,47 @@ impl<'a> Formula<'a> {
     /// The leaves of rows `z..z + 8`, each a sum of products reduced once.
     #[inline(always)]
     fn leaves(&self, cols: &[&[F64]], z: usize) -> [F128; 8] {
+        if let Some(forged) = self.forged {
+            return self.forged_leaves(cols, z, forged);
+        }
         if z >= self.rows {
             return [F128::ONE; 8];
         }
         let n = self.rows - z;
         let load = |values: &[F64]| crate::load_k(values, z, n);
+        // The eight rows' bytecode tuples, read once for all the block's slots; zero past its rows, as `load` is.
+        let tuples = self.public.map(|p| BytecodeRows { rows: p.rows.min(self.rows), ..p }.eight(z));
         let sum = self.terms.iter().fold(Acc8::ZERO, |acc, (term, w)| {
             acc + w.mul_base_unreduced(match *term {
                 Term::Col(i) => load(cols[i]),
                 Term::Prod(i, j) => load(cols[i]) * load(cols[j]),
                 Term::Index => F64x8::splat(F64(isa::g_pow(z as u32))) * F64x8::from_array(&G_POWERS),
-                Term::Public(vals) => load(vals),
+                Term::Public(s) => BytecodeRows::lanes(tuples.as_ref().expect("a block reading the bytecode"), s),
             })
         });
         let mut leaves = (sum.reduce() + F128x8::splat(self.constant)).to_array();
         leaves[n.min(8)..].fill(F128::ONE);
+        leaves
+    }
+}
+
+impl Formula<'_> {
+    /// Research build: [`Formula::leaves`] of a block whose padding rows are forged ([`forged_padding`]): a row past
+    /// the block's `rows` holds `forged` plus its own terms, where the honest leaf is `1`.
+    fn forged_leaves(&self, cols: &[&[F64]], z: usize, forged: F128) -> [F128; 8] {
+        let n = self.size - z;
+        let load = |values: &[F64]| crate::load_k(values, z, n);
+        let sum = self.terms.iter().fold(Acc8::ZERO, |acc, (term, w)| {
+            acc + w.mul_base_unreduced(match *term {
+                Term::Col(i) => load(cols[i]),
+                Term::Prod(i, j) => load(cols[i]) * load(cols[j]),
+                Term::Index | Term::Public(_) => unreachable!("a forged block reads columns alone"),
+            })
+        });
+        let mut leaves = sum.reduce().to_array();
+        for (i, leaf) in leaves.iter_mut().enumerate() {
+            *leaf += if z + i < self.rows { self.constant } else { forged };
+        }
         leaves
     }
 }
@@ -279,40 +350,62 @@ const G_POWERS: [F64; 8] = {
     powers
 };
 
-/// A tree's leaves, every block's rows at its offset, up to the last block: the identity past them is left out.
-/// Each leaf is written once, eight at a time.
-fn build_leaves(tree: &Tree, cols: &[&[F64]], public: &[&[F64]]) -> Vec<F128> {
-    let mut formulas: Vec<Formula> = (tree.blocks.iter().zip(&tree.layout.offsets))
-        .map(|(block, &offset)| Formula::new(block, offset, tree.alpha, tree.beta, public))
-        .collect();
-    formulas.sort_unstable_by_key(|f| f.offset);
-    if formulas.is_empty() {
-        return vec![F128::ONE];
+/// A tree's leaves, every block's rows at its offset, up to the last block: the identity past them is left out. Read
+/// in runs ([`TreeLeaves::fill`]), each a function of the columns, never held.
+struct TreeLeaves<'a> {
+    formulas: Vec<Formula<'a>>,
+    cols: &'a [&'a [F64]],
+    len: usize,
+}
+
+impl<'a> TreeLeaves<'a> {
+    fn new(tree: &Tree, cols: &'a [&'a [F64]], public: BytecodeRows<'a>) -> Self {
+        let mut formulas: Vec<Formula> = (tree.blocks.iter().zip(&tree.layout.offsets))
+            .map(|(block, &offset)| Formula::new(block, offset, tree.alpha, tree.beta, public))
+            .collect();
+        formulas.sort_unstable_by_key(|f| f.offset);
+        // The blocks tile the leaves from zero, largest first ([`verifier::stack_offsets`]); a tree of no blocks has
+        // the one leaf `1`.
+        let len = formulas.iter().map(|f| f.size).sum::<usize>().max(1);
+        Self { formulas, cols, len }
     }
-    // The blocks tile the leaves from zero, largest first ([`verifier::stack_offsets`]).
-    let len = formulas.iter().map(|f| f.size).sum::<usize>();
-    let at = |i: usize| &formulas[formulas.partition_point(|f| f.offset <= i) - 1];
-    let mut leaves = parallel::map_collect(len.div_ceil(8), |k| {
-        let f = at(8 * k);
-        if f.size >= 8 {
-            // Aligned at its size, the block holds all eight.
-            return f.leaves(cols, 8 * k - f.offset);
+
+    /// The leaves from `start`, a multiple of eight, over `out`, eight at a time, the identity past the last block.
+    fn fill(&self, start: usize, out: &mut [F128]) {
+        let (formulas, cols, len) = (&self.formulas, self.cols, self.len);
+        let at = |i: usize| &formulas[formulas.partition_point(|f| f.offset <= i) - 1];
+        // The block of the last eight, which the next eight are most often in.
+        let mut block: Option<&Formula> = None;
+        for (i, eight) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            let z = start + 8 * i;
+            if z >= len || formulas.is_empty() {
+                *eight = [F128::ONE; 8];
+                continue;
+            }
+            let f = match block {
+                Some(f) if z < f.offset + f.size => f,
+                _ => at(z),
+            };
+            block = Some(f);
+            *eight = if f.size >= 8 {
+                // Aligned at its size, the block holds all eight.
+                f.leaves(cols, z - f.offset)
+            } else {
+                // The blocks of fewer than eight rows, which come last: a leaf at a time.
+                std::array::from_fn(|i| match z + i {
+                    z if z < len => at(z).leaves(cols, z - at(z).offset)[0],
+                    _ => F128::ONE,
+                })
+            };
         }
-        // The blocks of fewer than eight rows, which come last: a leaf at a time.
-        std::array::from_fn(|i| match 8 * k + i {
-            z if z < len => at(z).leaves(cols, z - at(z).offset)[0],
-            _ => F128::ONE,
-        })
-    })
-    .into_flattened();
-    leaves.truncate(len);
-    leaves
+    }
 }
 
 /// The leaves of a tree's padding rows, which hold the identity, as sorted runs.
 fn padding_runs(tree: &Tree) -> Ones {
     let mut runs: Ones = (tree.blocks.iter().zip(&tree.layout.offsets))
-        .filter(|(block, _)| block.rows < 1 << block.kappa)
+        // Research build: a forged block's padding rows do not hold the identity.
+        .filter(|(block, _)| block.rows < 1 << block.kappa && !forged_padding(block))
         .map(|(block, &offset)| offset + block.rows..offset + (1 << block.kappa))
         .collect();
     runs.sort_unstable_by_key(|run| run.start);
@@ -390,25 +483,52 @@ fn known_claim(claims: &[ColumnClaim], col: usize, point: &[F128]) -> bool {
     claims.iter().any(|c| c.col == col && c.point == point)
 }
 
-/// A block's public columns, in coordinate order.
-fn public_columns<'a>(block: &Block, public: &[&'a [F64]]) -> impl Iterator<Item = &'a [F64]> {
+/// A block's bytecode slots, in coordinate order.
+fn public_slots(block: &Block) -> impl Iterator<Item = usize> + '_ {
     block.coords.iter().filter_map(|c| match c {
-        Coord::Public(s) => Some(public[*s]),
+        Coord::Public(s) => Some(*s),
         _ => None,
     })
+}
+
+/// `Σ_z eq(point, z)·P_s(z)` for each slot `s` of `slots`, `P_s` column `s` of the stacked bytecode, zero past its
+/// rows: [`crate::eq::eq_sums`] over the bytecode's columns, each row's tuple read once.
+fn public_eq_sums(point: &[F128], public: BytecodeRows<'_>, slots: &[usize]) -> Vec<F128> {
+    let crate::eq::SplitEq { lo, hi, .. } = crate::eq::SplitEq::new(point);
+    let lo_bits = lo.len().trailing_zeros() as usize;
+    let row = |h: usize| -> Vec<F128> {
+        let z0 = h << lo_bits;
+        let mut acc = vec![Acc8::ZERO; slots.len()];
+        for v in 0..lo.len().div_ceil(8) {
+            let i = 8 * v;
+            let weights = crate::load_e(&lo, i, lo.len() - i);
+            let tuples = public.eight(z0 + i);
+            for (acc, &s) in acc.iter_mut().zip(slots) {
+                *acc = *acc + weights.mul_base_unreduced(BytecodeRows::lanes(&tuples, s));
+            }
+        }
+        acc.into_iter().map(|a| hi[h] * a.sum()).collect()
+    };
+    let add = |a: Vec<F128>, b: Vec<F128>| a.iter().zip(b).map(|(&a, b)| a + b).collect();
+    let zero = || vec![F128::ZERO; slots.len()];
+    if hi.len() * lo.len() < 8 * crate::SERIAL_BELOW {
+        (0..hi.len()).map(row).fold(zero(), add)
+    } else {
+        parallel::map_reduce(hi.len(), zero, row, add)
+    }
 }
 
 /// The program's share of a bytecode leaf, `S = Σ_x α_x·P(ζ_lo, x)` over the slots `x` of the stacked bytecode `P`
 /// (§sec:e2e-bc), reduced to one evaluation of `P`. The stream: `S`, a sumcheck of [`BUS_BITS`] degree-two rounds
 /// over `x`, the low bit bound first, ending at `r⃗`, then `P(ζ_lo, r⃗)`, whose product with `α̃(r⃗)` the verifier
 /// checks against the last round.
-fn prove_bytecode_share(push: &[Block], public: &[&[F64]], zeta: &[F128], alpha: &[F128], ps: &mut ProverState) {
+fn prove_bytecode_share(push: &[Block], public: BytecodeRows<'_>, zeta: &[F128], alpha: &[F128], ps: &mut ProverState) {
     let block = (push.iter())
-        .find(|block| public_columns(block, public).next().is_some())
+        .find(|block| public_slots(block).next().is_some())
         .expect("the push side seeds the bytecode");
     let zeta_lo = &zeta[..block.kappa];
-    let columns: Vec<(&[F64], Option<&[F64]>)> = public_columns(block, public).map(|c| (c, None)).collect();
-    let mut evals = crate::eq::eq_sums(zeta_lo, &columns).into_iter();
+    let slots: Vec<usize> = public_slots(block).collect();
+    let mut evals = public_eq_sums(zeta_lo, public, &slots).into_iter();
     let slots: Vec<F128> = (0..1 << BUS_BITS)
         .map(|x| match block.coords.get(x) {
             Some(Coord::Public(_)) => evals.next().unwrap(),
@@ -463,6 +583,8 @@ mod tests {
         let cols: Vec<&[F64]> = columns.iter().map(Vec::as_slice).collect();
         let bytecode: Vec<F64> = (0..1 << 11).map(|_| F64(rng.next_u64())).collect();
         let public = [bytecode.as_slice()];
+        let slots = |pc: usize| std::array::from_fn(|s| if s == 0 { bytecode[pc].0 } else { 0 });
+        let source = BytecodeRows { rows: bytecode.len(), slots: &slots };
         let block = |kappa: usize, rows: usize, coords: Vec<Coord>| Block {
             kappa,
             rows,
@@ -502,7 +624,12 @@ mod tests {
                 alpha: &alpha,
                 beta,
             };
-            assert_eq!(build_leaves(&tree, &cols, &public), naive_leaves(&tree, &cols, &public));
+            let col_refs: Vec<&[F64]> = cols.to_vec();
+            let leaves = TreeLeaves::new(&tree, &col_refs, source);
+            let mut built = vec![F128::ONE; leaves.len.next_multiple_of(8)];
+            leaves.fill(0, &mut built);
+            built.truncate(leaves.len);
+            assert_eq!(built, naive_leaves(&tree, &cols, &public));
         }
     }
 }

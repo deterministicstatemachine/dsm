@@ -35,8 +35,10 @@ impl Openings {
         let ring = RingSwitchOpen {
             offset,
             points: vec![self.inputs],
+            scale: F128::ONE,
+            term: false,
         };
-        let outputs = self.outputs.map(|low_point| StackClaim { offset, low_point });
+        let outputs = self.outputs.map(|low_point| StackClaim::at(offset, low_point));
         (ring, outputs)
     }
 }

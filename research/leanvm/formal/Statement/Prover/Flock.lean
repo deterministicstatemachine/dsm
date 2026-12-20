@@ -8,10 +8,10 @@ public import Statement.Prover.Mle
 
 The prover of `flockPhase` (`verify_flock`, `crates/verifier/src/flock.rs`): every `BLAKE3`
 instance's witness of `2^14` bits, then the zerocheck and the lincheck. The Rust prover is
-`flock`'s (`generate_witness_with_ab_packed_and_lincheck`, `Blake2sSetup::prove_reduction_precomputed`,
+`flock`'s (`generate_witness_with_ab_packed`, `Blake2sSetup::prove_reduction_owned`,
 `crates/stable_prover/flock`, through `crates/lean_vm_core/src/blake3flock.rs`); this one is a
 plain reference prover over arrays, computing the same messages, which are fixed by the
-protocol.
+protocol. The instances past the table's rows are padding: all zero, their constant wire too.
 
 The circuit is walked by one generic forward walk (`walk`), the shape of the verifier's
 `blake3RowValues`, over a monad and a type of wire values: over bits it computes an instance's
@@ -103,8 +103,9 @@ def xBase : ℕ := 1280 + 184 * 56
 
 /-- **The walk of the circuit** (`blake3_row_values`'s, `flock.rs`): the identity rows of the
 chaining value, the message, the metadata and `X`, `Y`, `W`; the state from the chaining value,
-the IV and the metadata; the effective message; the seven rounds of eight `G`s; the output rows;
-the constant row. -/
+the IV and the metadata, the block-length word's selector bits left out; the shift's stages
+(`flockShiftStages`), each row set before its slot is read; the effective message; the seven
+rounds of eight `G`s; the output rows; the constant row. -/
 def walk : m Unit := do
   let one ← W.col blake3ConstantColumn
   for (base, length) in [(0, 256), (640, 512), (1152, 128), (xBase, 768)] do
@@ -118,14 +119,37 @@ def walk : m Unit := do
     state := state.push (literal W one (iv.getD word 0).toNat)
   for base in [1152, 1184, 1216, 1248] do
     state := state.push (← slots W base)
+  -- the block-length word's selector bits are not part of the length hashed
+  state := state.modify 14 fun word ↦ Array.ofFn (n := 32) fun bit ↦
+    if 8 ≤ bit.val ∧ bit.val < 8 + flockShiftSelectorBits then W.zero else word.getD bit.val W.zero
+  let mut placed : Array (Array α) := #[]
+  for q in List.range flockShiftSourceBytes do
+    let mut byte : Array α := #[]
+    for k in List.range 8 do
+      byte := byte.push (← W.col (xBase + flockShiftSource q k))
+    placed := placed.push byte
+  let mut stageBase := xBase + 768
+  for (selectorBit, step, outputs) in flockShiftStages do
+    let slot ← W.col (1216 + 8 + selectorBit)
+    let selector ← if (flockShiftDefault >>> selectorBit) % 2 = 1 then W.add slot one else pure slot
+    let mut next : Array (Array α) := #[]
+    for i in List.range outputs do
+      let mut byte : Array α := #[]
+      for k in List.range 8 do
+        let row := stageBase + 8 * i + k
+        let here := (placed.getD i #[]).getD k W.zero
+        W.setRow row selector (← W.add here ((placed.getD (i + step) #[]).getD k W.zero))
+        byte := byte.push (← W.add here (← W.col row))
+      next := next.push byte
+    placed := next
+    stageBase := stageBase + 8 * outputs
   let mut message : Array (Array α) := #[]
   for i in List.range 16 do
     let mut word : Array α := #[]
     for j in List.range 32 do
       let slot ← W.col (640 + 32 * i + j)
-      match flockRelocationSource (32 * i + j) with
-      | some source => word := word.push (← W.add slot (← W.col (xBase + source)))
-      | none => word := word.push slot
+      let bit := 32 * i + j
+      word := word.push (← W.add slot ((placed.getD (bit / 8) #[]).getD (bit % 8) W.zero))
     message := message.push word
   for (sigma, round) in blake3Sigma.zipIdx do
     for (lanes, gateIndex) in blake3GLanes.zipIdx do
@@ -185,9 +209,9 @@ def setBits (bits : Array Bool) (base n value : ℕ) : Array Bool :=
   (List.range n).foldl (fun bits k ↦ bits.set! (base + k) ((value >>> k) % 2 = 1)) bits
 
 /-- **An instance's witness** of the compression of `cv` (8 words), the message `msg` (16 words),
-the counter, the block length and the flags, and `X ‖ Y ‖ W` (24 words): the inputs placed (the
-chaining value at bit `0`, the constant at `512`, the message at `640`, the metadata at `1152`,
-`X ‖ Y ‖ W` at `xBase`), then the walk. -/
+the counter, the block-length word (its selector bits with it) and the flags, and `X ‖ Y ‖ W`
+(24 words): the inputs placed (the chaining value at bit `0`, the constant at `512`, the message
+at `640`, the metadata at `1152`, `X ‖ Y ‖ W` at `xBase`), then the walk. -/
 def instanceOf (cv msg : List ℕ) (counter blockLen flags : ℕ) (xyw : List ℕ) : Instance :=
   let bits := Array.replicate (2 ^ blake3R1csLogSize) false
   let bits := cv.zipIdx.foldl (fun bits (w, k) ↦ setBits bits (32 * k) 32 w) bits
@@ -218,21 +242,21 @@ def instanceOfRow (row : ℕ → K) : Instance :=
   instanceOf (cells ["cv0", "cv1"]) (cells ["m0", "m1", "m2", "m3"]) (kToNat (row (c "md_lo")))
     (mdHi % 2 ^ 32) (mdHi / 2 ^ 32) (cells ["x0", "x1", "y0", "y1", "w0", "w1"])
 
-/-- **The padding instance** (`blake3_padding_word`): `blake3(0^64)` as one block, the IV, a zero
-message, chunk `0`, `64` bytes, `CHUNK_START | CHUNK_END | ROOT`, zero `X`, `Y`, `W`. -/
+/-- **The padding instance** (`place`, `blake3flock.rs`): all zero, its constant wire too, which
+is how Flock's verifier tells it from a compression. -/
 def paddingInstance : Instance :=
-  instanceOf (Semantics.Blake3.iv.toList.map (·.toNat)) (List.replicate 16 0) 0 64 (1 ||| 2 ||| 8)
-    (List.replicate 24 0)
+  ⟨Array.replicate 256 0, Array.replicate 256 0, Array.replicate 256 0⟩
 
 /-- Every instance of a `BLAKE3` table of `rows` rows at the height `2^h`: the rows', then the
-padding instance. -/
+padding instance, zero. -/
 def instancesOf (rows : Array (Array K)) (h : ℕ) : Array Instance :=
   Array.ofFn (n := 2 ^ h) fun j ↦
     if j.val < rows.size then instanceOfRow fun i ↦ (rows.getD j.val #[]).getD i 0
     else paddingInstance
 
-/-- **`q_flock`**: word `s` of instance `j` at `s·2^h + j`, slot-major (`place`,
-`blake3flock.rs`). -/
+/-- **`q_flock`**, whole: word `s` of instance `j` at `s·2^h + j`, slot-major. The stack holds it
+in two pieces, each slot-major over its own instances (`place`, `blake3flock.rs`; `stackArray`,
+`Columns.lean`). -/
 def qflockColumn (instances : Array Instance) (h : ℕ) : Array K :=
   Array.ofFn (n := 2 ^ (h + qflockSlotBits)) fun i ↦
     K.ofLane ((instances.getD (i.val % 2 ^ h) default).z.getD (i.val / 2 ^ h) 0)
