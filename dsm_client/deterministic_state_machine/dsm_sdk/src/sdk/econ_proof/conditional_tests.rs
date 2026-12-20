@@ -132,11 +132,41 @@ fn creation_rest(f: &Fields, r: &str) -> [D32; 10] {
     [i.root_prev, step.witness.root, m.addr, sc.operation_digest, sc.c_dsm_plus, step.sign_digest, m.successor_addr, m.authority_position, m.authority_addr, m.witness_addr]
 }
 
+/// What T's device keeps as it writes t1..t7, as the job keeps it: the witness for its next merge, and each setup's
+/// siblings from the setup on, brought up to date with every later position written (`history::track`). Checked here
+/// against T's whole history tree, built for the test alone.
+fn kept_siblings(carries: &BTreeMap<String, Node>, o: &Fields) -> (Vec<D32>, BTreeMap<u64, Vec<D32>>) {
+    let t = ["t1", "t2", "t3", "t4", "t5", "t6", "t7"];
+    let mut witness = history::first();
+    let mut kept: BTreeMap<u64, Vec<D32>> = BTreeMap::new();
+    let mut whole = vs::history::Fixed::default();
+    for r in t {
+        let entry = history::entry_of(&statement(&carries[r]));
+        let path = history::path(&witness, &entry).expect("the path");
+        for (at, siblings) in kept.iter_mut() {
+            history::track(siblings, *at, entry.position, &path);
+        }
+        if field(o, r, "kind") == b"setup" {
+            kept.insert(entry.position, witness.clone());
+        }
+        witness = history::next(&witness, &entry).expect("the next witness");
+        whole.append(&entry);
+    }
+    assert!(!kept.is_empty(), "T keeps its setups");
+    assert_eq!(whole.root(), statement(&carries["t7"]).history, "the carry at P states T's history");
+    for (at, siblings) in &kept {
+        assert_eq!(siblings, &whole.siblings(*at), "the kept siblings of the setup at {at} are its siblings at P");
+    }
+    assert_eq!(witness, whole.siblings(8), "the witness for q is leaf q's siblings at P");
+    (witness, kept)
+}
+
 /// A signed release's inputs as T holds them (`name` of `routes`, its ladder objects in `ladder`): the claim at
-/// K_root(q), the exercise, each leg's setup and creation, T's history through P from its own carries, its authority
+/// K_root(q), the exercise, each leg's setup and creation, the siblings T's device kept (no earlier entry read), its authority
 /// at P and its carry there, the ladder's objects, o8's terms and the verdict holding o8's verdict cell.
 fn signed_inputs(carries: &BTreeMap<String, Node>, name: &str, fr: &Fields, fl: &Fields) -> ConditionalInputs {
     let o = fields(TRADER);
+    let (parent_siblings, kept) = kept_siblings(carries, &o);
     let legs = u32::from_be_bytes(field(fr, name, "legs").try_into().expect("a u32")) as usize;
     let legs = (0..legs)
         .map(|i| {
@@ -145,14 +175,13 @@ fn signed_inputs(carries: &BTreeMap<String, Node>, name: &str, fr: &Fields, fl: 
                 setup: field(fr, name, &format!("setup{i}")).to_vec(),
                 setup_position: u64_of(field(fr, name, &format!("setup_pos{i}"))),
                 setup_claim: field(fr, name, &format!("setup_claim{i}")).to_vec(),
+                setup_siblings: kept[&u64_of(field(fr, name, &format!("setup_pos{i}")))].clone(),
                 closure: name.starts_with("k_route_closure"),
                 creation_head: field(fr, name, &format!("creation_head{i}")).to_vec(),
                 creation_rest: creation_rest(&o, &vault_row),
             }
         })
         .collect();
-    let t = ["t1", "t2", "t3", "t4", "t5", "t6", "t7"];
-    let history = t.iter().map(|r| history::entry_of(&statement(&carries[*r]))).collect();
     let t7 = row(&o, "t7");
     let authority =
         conditional::authority_of(&t7.authority, &t7.genesis, &t7.device, &d32(field(&o, "t7", "authority_position"))).expect("T's authority");
@@ -161,7 +190,7 @@ fn signed_inputs(carries: &BTreeMap<String, Node>, name: &str, fr: &Fields, fl: 
         claim: field(fr, name, "claim").to_vec(),
         exercise: field(fr, name, "exercise").to_vec(),
         pinned: d32(o["storage_set_id"]),
-        history,
+        parent_siblings,
         authority,
         parent: carries["t7"].clone(),
         legs,
@@ -215,6 +244,9 @@ fn a_resolved_position_is_carried_and_the_payment_after_it_extends_its_carry() {
         rec.stages.len(),
         record.len()
     );
+    for st in &rec.stages {
+        eprintln!("CONDITIONAL proof: {:<34} cycles {:>9} words {:>9}", st.stage, st.cycles, st.committed_words);
+    }
     assert!(record.len() <= cap, "the record fits under the node's cap");
     let (decoded, w) = conditional::decode_record(&record).expect("the record decodes");
     assert_eq!((statement(&decoded), w), (d, witness), "the record decodes to the carry and W");

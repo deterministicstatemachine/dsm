@@ -27,7 +27,6 @@ use econ_aggregation::sofi::{
 use econ_aggregation::{AggregateProof, EconomicClaims, EconomicKind, GuestVersion};
 use econ_prover::StableProver;
 use econ_vault_step as vs;
-use vs::history::{Entry, Fixed};
 use vs::sofi_bal_program as bl;
 use vs::sofi_carry_program::{self as ca, Authority, Parent};
 use vs::sofi_claim_program as cp;
@@ -59,6 +58,8 @@ pub struct Leg {
     /// The trader's position the setup was accepted at, and the claim registered there, exact bytes.
     pub setup_position: u64,
     pub setup_claim: Vec<u8>,
+    /// The setup's siblings under the trader's history at P, kept by its device from the setup on.
+    pub setup_siblings: Vec<D32>,
     /// Whether the setup is fetched from F's closure (no reference read).
     pub closure: bool,
     /// The vault's creating operation's head (its bytes from the tag), as its genesis holds it.
@@ -102,8 +103,9 @@ pub struct ConditionalInputs {
     pub exercise: Vec<u8>,
     /// The register set the network pins.
     pub pinned: D32,
-    /// The trader's history entries at positions 1 ..= P, from its own carries there.
-    pub history: Vec<Entry>,
+    /// The siblings of leaf q under the trader's history at P (leaf q empty): the witness its device keeps for q's
+    /// merge. The history itself is the one the carry at P states.
+    pub parent_siblings: Vec<D32>,
     /// The trader's authority fact's fields at P.
     pub authority: Authority,
     /// The trader's carry at P (the second program's), the parent the first leg's values node verifies.
@@ -371,20 +373,15 @@ fn fact_run(rec: &mut Recorder, fid: &D32, i: &Ingest, src: &Src) -> Result<Opti
     Ok(Some(run))
 }
 
-/// The trader's history over 1 ..= P and the fetch the setups are read under (the research build's
-/// `sofi_carry_rows::fetch_with`, over the trader's real register).
+/// The trader's history at P and the fetch the setups are read under (the research build's
+/// `sofi_carry_rows::fetch_with`, over the trader's real register): the history root the carry at P states, the
+/// siblings of leaf q under it, and each setup's siblings, as the device kept them. No earlier position's entry is read.
 fn fetch(c: &ConditionalInputs, claim: &cp::Resolved) -> Result<(Trader, Vec<LegFetch>, Parent), String> {
-    if c.history.len() as u64 != claim.precommit_position {
-        return Err(format!("the trader's history holds {} entries, not P's position {}", c.history.len(), claim.precommit_position));
+    let ps = c.parent.0.economic.ok_or("the trader's carry at P states nothing")?;
+    if vs::history::fold(vs::history::empty(0), claim.position, &c.parent_siblings) != ps.history {
+        return Err("the siblings given for leaf q do not fold to the history the carry at P states".into());
     }
-    let mut t = Fixed::default();
-    for (k, e) in c.history.iter().enumerate() {
-        if (e.position, e.genesis, e.device) != (k as u64 + 1, claim.genesis, claim.device) {
-            return Err(format!("the trader's history entry {} is not its register's", k + 1));
-        }
-        t.append(e);
-    }
-    let network = c.parent.0.economic.ok_or("the trader's carry at P states nothing")?.network;
+    let network = ps.network;
     let [z, al] = vs::program::cells(&claim.fulfillment_id);
     let trader = Trader {
         network,
@@ -392,7 +389,7 @@ fn fetch(c: &ConditionalInputs, claim: &cp::Resolved) -> Result<(Trader, Vec<Leg
         device: claim.device,
         position: claim.precommit_position,
         key: claim.key,
-        history: t.root(),
+        history: ps.history,
         z,
         al,
     };
@@ -408,11 +405,11 @@ fn fetch(c: &ConditionalInputs, claim: &cp::Resolved) -> Result<(Trader, Vec<Leg
             parent_root: l.parent_root,
             setup: given.setup.clone(),
             claim: Some(given.setup_claim.clone()),
-            siblings: t.siblings(given.setup_position),
+            siblings: given.setup_siblings.clone(),
             closure: given.closure,
         })
         .collect();
-    let parent = Parent { history: t.root(), siblings: t.siblings(claim.position), authority: c.authority.clone() };
+    let parent = Parent { history: ps.history, siblings: c.parent_siblings.clone(), authority: c.authority.clone() };
     Ok((trader, legs, parent))
 }
 
@@ -454,10 +451,6 @@ pub fn prove_conditional(c: &ConditionalInputs, rec: &mut Recorder) -> Result<(N
         Ok(p)
     })?;
     let sr = sr.ok_or("the setups")?;
-    if parent.history != ps.history {
-        return Err("the setups are not read under the trader's history at P".into());
-    }
-
     // The legs' creations, each T the owner's creation step's.
     let creations: Vec<ca::Creation> = c.legs.iter().map(|l| ca::Creation::of_head(&l.creation_head, l.creation_rest)).collect();
     for cr in &creations {

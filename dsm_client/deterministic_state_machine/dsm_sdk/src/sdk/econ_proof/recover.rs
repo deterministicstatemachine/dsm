@@ -205,8 +205,8 @@ pub fn recover(
             return Err(format!("the replay admitted position {} where {expected} was due", position_of(a)));
         }
     }
-    // Every earlier position's entry, from its published carry (a resolved SoFi position's, its conditional carry);
-    // each entry is kept, as every carry the device makes keeps it.
+    // The history witness for the head, folded from every earlier position's entry in its published carry (a resolved
+    // SoFi position's, its conditional carry).
     let next_position = position_of(head).checked_add(1).ok_or("a position past every position")?;
     let mut witness = history::first();
     for a in &admitted[..admitted.len() - 1] {
@@ -217,9 +217,7 @@ pub fn recover(
              on the storage nodes",
             next_position
         ))?;
-        let entry = history::entry_of(&s);
-        store::at(files, |st| st.put_entry(p, &history::entry_bytes(&entry)))?;
-        witness = history::next(&witness, &entry)?;
+        witness = history::next(&witness, &history::entry_of(&s))?;
     }
     let (q, root, claim_ref) = match head {
         AdmittedEconomicPosition::SingleRoot { economic_position, economic_root, claim_ref } => {
@@ -252,7 +250,9 @@ pub fn recover(
                 continue;
             }
         };
-        let next = history::next(&witness, &history::entry_of(&s))?;
+        let entry = history::entry_of(&s);
+        let next = history::next(&witness, &entry)?;
+        let path = history::path(&witness, &entry)?;
         let n = q.checked_add(1).ok_or("a position past every position")?;
         if econ_vault_step::history::fold(econ_vault_step::history::empty(0), n, &next) != s.history {
             reasons.push(format!(
@@ -263,10 +263,7 @@ pub fn recover(
             continue;
         }
         let bytes = engine::encode_node(&node)?;
-        store::at(files, |st| {
-            st.put_entry(q, &history::entry_bytes(&history::entry_of(&s)))?;
-            st.put_carry(q, "recovered", &bytes, &history::to_bytes(&next))
-        })?;
+        store::at(files, |st| st.put_carry(q, "recovered", &bytes, &history::to_bytes(&next), &path, None))?;
         log::info!("[econ-proof] recovered the carry at position {q} and the history witness for {n} after the restore");
         return Ok(Some(Recovered { head: q }));
     }
@@ -304,16 +301,14 @@ fn recover_conditional_head(
         }
         let entry = history::entry_of(&s);
         let next = history::next(witness, &entry)?;
+        let path = history::path(witness, &entry)?;
         let n = q.checked_add(1).ok_or("a position past every position")?;
         if econ_vault_step::history::fold(econ_vault_step::history::empty(0), n, &next) != s.history {
             reasons.push(format!("the history rebuilt from the published carries of positions 1 to {} does not fold to the head's", q - 1));
             continue;
         }
         let bytes = engine::encode_node(&node)?;
-        store::at(files, |st| {
-            st.put_entry(q, &history::entry_bytes(&entry))?;
-            st.put_carry(q, super::job::KIND_CONDITIONAL, &bytes, &history::to_bytes(&next))
-        })?;
+        store::at(files, |st| st.put_carry(q, super::job::KIND_CONDITIONAL, &bytes, &history::to_bytes(&next), &path, None))?;
         log::info!("[econ-proof] recovered the conditional carry at position {q} and the history witness for {n} after the restore");
         return Ok(Some(Recovered { head: q }));
     }

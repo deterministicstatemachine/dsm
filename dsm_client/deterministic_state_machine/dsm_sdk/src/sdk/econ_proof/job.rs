@@ -723,16 +723,38 @@ fn history_for(job: &Job) -> Result<Vec<D32>, String> {
     history::from_bytes(&bytes)
 }
 
-/// Keeps this device's checked carry at the job's position and the history witness for the next.
+/// Keeps this device's checked carry at the job's position and the history witness for the next, bringing every kept
+/// setup's siblings up to date with the position written.
 fn keep(job: &Job, kind: &str, carry: &Node, witness: &[D32], s: &econ_aggregation::EconomicStatement) -> Result<u64, String> {
+    keep_with(job, kind, carry, witness, s, None)
+}
+
+/// [`keep`] for a SoFi step, its successor evidence given: a setup's own siblings are kept from here on, and the
+/// conditional carry that later reads the setup takes them, under the history at its P, without reading any earlier
+/// position's entry.
+fn keep_with(
+    job: &Job,
+    kind: &str,
+    carry: &Node,
+    witness: &[D32],
+    s: &econ_aggregation::EconomicStatement,
+    sofi_successor: Option<&[u8]>,
+) -> Result<u64, String> {
     let node = engine::encode_node(carry)?;
     let entry = history::entry_of(s);
     let next = history::next(witness, &entry)?;
-    store::at(&job.store, |st| {
-        st.put_entry(job.position, &history::entry_bytes(&entry))?;
-        st.put_carry(job.position, kind, &node, &history::to_bytes(&next))
-    })?;
+    let path = history::path(witness, &entry)?;
+    let own = sofi_successor.filter(|e| is_setup(e)).map(|_| history::to_bytes(witness));
+    store::at(&job.store, |st| st.put_carry(job.position, kind, &node, &history::to_bytes(&next), &path, own.as_deref()))?;
     Ok(node.len() as u64)
+}
+
+/// Whether a SoFi step's successor evidence carries a setup (not a vault creation).
+fn is_setup(successor: &[u8]) -> bool {
+    matches!(
+        econ_vault_step::successor_stream::read(successor).map(|r| r.operation),
+        Ok(econ_vault_step::successor_stream::Operation::Sofi { semantic, .. }) if semantic.kind == econ_vault_step::econ::SofiKind::Setup
+    )
 }
 
 fn prove(job: &Job) -> Outcome {
@@ -990,7 +1012,7 @@ fn sofi(job: &Job, own: &Own) -> Outcome {
         // Nothing of the position is kept before it is admitted, as it was proven.
         wait_admitted(job, own)?;
         let s = own_check(&carry, &native_own(job, own), "sofi", &mut row)?;
-        row.carry_bytes = keep(job, "sofi", &carry, &witness, &s)?;
+        row.carry_bytes = keep_with(job, "sofi", &carry, &witness, &s, Some(&own.successor))?;
         let record = bind::encode_carry(&carry)?;
         row.reason = publish_kept(job, vec![own_carry_record(job, record)]);
         Ok(())
@@ -1002,8 +1024,8 @@ fn sofi(job: &Job, own: &Own) -> Outcome {
 // ── A resolved SoFi position ────────────────────────────────────────────────
 
 /// A resolved SoFi position's conditional carry: proven by the third program from what was captured at its admission,
-/// this device's carry at P, its history entries through P and its authority at P, and each leg's owner's creation
-/// step fields; discharged through its ladder to a carry owing nothing, verified by Core as a receiver verifies it,
+/// this device's carry at P, the witness it keeps for q, the siblings it kept for each leg's setup, its authority at P
+/// and each leg's owner's creation step fields; discharged through its ladder to a carry owing nothing, verified by Core as a receiver verifies it,
 /// kept as [`KIND_CONDITIONAL`] and published under locator(G, D, q). The position was admitted before the job was
 /// made, so nothing waits on its admission.
 fn conditional(job: &Job, c: &super::resolved::Capture) -> Outcome {
@@ -1016,10 +1038,8 @@ fn conditional(job: &Job, c: &super::resolved::Capture) -> Outcome {
             return Err(format!("P's position {p} is not the one before {position}").into());
         }
         let parent = parent_carry(job)?.ok_or("a conditional position at the register's first position")?;
-        let history = store::at(&job.store, |s| s.entries_through(p))?
-            .iter()
-            .map(|b| history::entry_from(b))
-            .collect::<Result<Vec<_>, _>>()?;
+        // The siblings of q under the history at P (leaf q empty): the witness kept for q's merge.
+        let witness = history_for(job)?;
         let at_p = own_admitted(p)?;
         let manifest = econ_vault_step::econ::manifest(&at_p.manifest).map_err(|e| format!("P's manifest: {e:?}"))?;
         let authority = super::conditional::authority_of(&at_p.authority, &job.genesis, &job.device, &manifest.authority_position)?;
@@ -1028,20 +1048,21 @@ fn conditional(job: &Job, c: &super::resolved::Capture) -> Outcome {
             claim: c.claim.clone(),
             exercise: c.exercise.clone(),
             pinned: c.pinned,
-            history,
+            parent_siblings: witness.clone(),
             authority,
             parent,
             legs,
             ladder: c.ladder.clone(),
             realized: c.realized,
         };
-        let witness = history_for(job)?;
         let (carry, w) = super::conditional::prove_conditional(&inputs, &mut rec)?;
         let record = super::conditional::encode_record(&carry, &w)?;
         let checked = check_conditional(job, &carry, &record, &c.claim);
         row.own_carry_verified = Some(Check::of(&checked));
         let s = checked?;
         row.carry_bytes = keep(job, KIND_CONDITIONAL, &carry, &witness, &s)?;
+        let read: Vec<u64> = c.legs.iter().map(|l| l.setup_position).collect();
+        store::at(&job.store, |st| st.release_setups(&read))?;
         row.bundle_bytes = record.len() as u64;
         row.reason = publish_kept(job, vec![own_carry_record(job, record)]);
         Ok(())
@@ -1074,10 +1095,18 @@ fn leg_of(job: &Job, l: &super::resolved::LegCapture) -> Result<super::condition
         setup: l.setup.clone(),
         setup_position: l.setup_position,
         setup_claim: l.setup_claim.clone(),
+        setup_siblings: setup_siblings(job, l.setup_position)?,
         closure: l.closure,
         creation_head,
         creation_rest,
     })
+}
+
+/// The siblings this device kept for its setup at `position`, brought up to date with every position written since.
+fn setup_siblings(job: &Job, position: u64) -> Result<Vec<D32>, String> {
+    let bytes = store::at(&job.store, |s| s.setup_siblings(position))?
+        .ok_or(format!("no siblings are kept for the setup at position {position}: this device did not prove that setup"))?;
+    history::from_bytes(&bytes)
 }
 
 /// The owner's creation step at `p_create`: the operation's head and T's other fields. The manifest's address is the

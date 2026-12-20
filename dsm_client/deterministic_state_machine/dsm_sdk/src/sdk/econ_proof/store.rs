@@ -112,9 +112,9 @@ impl Store {
              CREATE TABLE IF NOT EXISTS econ_history(
                  position INTEGER PRIMARY KEY,
                  siblings BLOB NOT NULL);
-             CREATE TABLE IF NOT EXISTS econ_entry(
+             CREATE TABLE IF NOT EXISTS econ_setup(
                  position INTEGER PRIMARY KEY,
-                 entry BLOB NOT NULL);
+                 siblings BLOB NOT NULL);
              CREATE TABLE IF NOT EXISTS econ_job(
                  position INTEGER PRIMARY KEY,
                  verdict TEXT NOT NULL);
@@ -178,26 +178,21 @@ impl Store {
             .map_err(sql)
     }
 
-    /// Keeps the history entry this device's carry at `position` states (every one is kept: a conditional carry's
-    /// setups are read under the trader's history, each at its own leaf).
-    pub fn put_entry(&mut self, position: u64, entry: &[u8]) -> Result<(), String> {
+    /// The siblings kept for this device's setup at `position`, under the history of its last written position
+    /// ([`Store::put_carry`] brings them up to date as each later position is written).
+    pub fn setup_siblings(&self, position: u64) -> Result<Option<Vec<u8>>, String> {
         self.conn
-            .execute("INSERT OR REPLACE INTO econ_entry(position, entry) VALUES(?1, ?2)", params![i64_of(position)?, entry])
-            .map(|_| ())
+            .query_row("SELECT siblings FROM econ_setup WHERE position = ?1", params![i64_of(position)?], |r| r.get(0))
+            .optional()
             .map_err(sql)
     }
 
-    /// The history entries kept at positions 1 ..= `last`, in order; an error names the first position missing.
-    pub fn entries_through(&self, last: u64) -> Result<Vec<Vec<u8>>, String> {
-        (1..=last)
-            .map(|p| {
-                self.conn
-                    .query_row("SELECT entry FROM econ_entry WHERE position = ?1", params![i64_of(p)?], |r| r.get(0))
-                    .optional()
-                    .map_err(sql)?
-                    .ok_or(format!("no history entry kept at position {p}"))
-            })
-            .collect()
+    /// Lets go of the siblings kept for setups a conditional carry has read.
+    pub fn release_setups(&mut self, positions: &[u64]) -> Result<(), String> {
+        for p in positions {
+            self.conn.execute("DELETE FROM econ_setup WHERE position = ?1", params![i64_of(*p)?]).map_err(sql)?;
+        }
+        Ok(())
     }
 
     /// The history witness for this device's merge at `position`.
@@ -211,8 +206,40 @@ impl Store {
 
     /// Keeps this device's carry at `position` and the history witness for `position + 1`, and lets go of carries
     /// and witnesses no later merge reads.
-    pub fn put_carry(&mut self, position: u64, kind: &str, node: &[u8], next_history: &[u8]) -> Result<(), String> {
+    /// `path` is the nodes on `position`'s path once its leaf is written: every kept setup's siblings are brought up
+    /// to date with it; `setup` (a setup step's own siblings) is kept from here on.
+    pub fn put_carry(
+        &mut self,
+        position: u64,
+        kind: &str,
+        node: &[u8],
+        next_history: &[u8],
+        path: &[[u8; 32]],
+        setup: Option<&[u8]>,
+    ) -> Result<(), String> {
         let tx = self.conn.transaction().map_err(sql)?;
+        let kept: Vec<(i64, Vec<u8>)> = {
+            let mut stmt = tx.prepare("SELECT position, siblings FROM econ_setup WHERE position < ?1").map_err(sql)?;
+            let rows = stmt.query_map(params![i64_of(position)?], |r| Ok((r.get(0)?, r.get(1)?))).map_err(sql)?;
+            rows.collect::<Result<_, _>>().map_err(sql)?
+        };
+        for (at, bytes) in kept {
+            let at_u = u64::try_from(at).map_err(|e| format!("a kept setup's position {at}: {e}"))?;
+            let mut siblings = super::history::from_bytes(&bytes)?;
+            super::history::track(&mut siblings, at_u, position, path);
+            tx.execute(
+                "UPDATE econ_setup SET siblings = ?2 WHERE position = ?1",
+                params![at, super::history::to_bytes(&siblings)],
+            )
+            .map_err(sql)?;
+        }
+        if let Some(own) = setup {
+            tx.execute(
+                "INSERT OR REPLACE INTO econ_setup(position, siblings) VALUES(?1, ?2)",
+                params![i64_of(position)?, own],
+            )
+            .map_err(sql)?;
+        }
         tx.execute(
             "INSERT OR REPLACE INTO econ_carry(position, kind, node) VALUES(?1, ?2, ?3)",
             params![i64_of(position)?, kind, node],
