@@ -1283,4 +1283,60 @@ mod admitted_row_tests {
             Some((4, [0x20; 32], [0x24; 32]))
         );
     }
+
+    /// A conditional head Core handed back with an `Unresolved` verdict (the
+    /// position bound through its conditional carry; `NoTransition::kept`) is
+    /// recorded as `resolve_peer` records it and reads back whole: the root
+    /// its resolution selected, `Conditional { fulfillment_id }`, and the
+    /// conditional carry's history and authority. It is the head the peer's
+    /// next step is held to, above the single-root head kept before it.
+    #[test]
+    #[serial_test::serial]
+    fn a_bound_conditional_head_is_kept_with_its_carry_and_read_back() {
+        use dsm::economic::peer_lineage::{KeptCarry, KeptPeerState};
+        use dsm::sofi::wire::ParentClaimRef;
+        crate::economic_fixtures::use_test_storage_dir();
+        crate::storage::client_db::reset_database_for_tests();
+        crate::storage::client_db::init_database().expect("init db");
+        let (g, d, q) = ([0x61; 32], [0x62; 32], 6);
+        let before = KeptPeerState::rehydrate_kept(
+            g,
+            d,
+            q - 1,
+            [0x05; 32],
+            ParentClaimRef::SingleRoot {
+                claim_ref: [0xC5; 32],
+            },
+        )
+        .with_kept_carry(KeptCarry {
+            history: [0x15; 32],
+            authority: [0x25; 32],
+        });
+        let carry = KeptCarry {
+            history: [0x20; 32],
+            authority: [0x24; 32],
+        };
+        let bound = KeptPeerState::rehydrate_kept(
+            g,
+            d,
+            q,
+            [0x06; 32],
+            ParentClaimRef::Conditional {
+                fulfillment_id: [0xF6; 32],
+            },
+        )
+        .with_kept_carry(carry);
+        record_validated(&[], &[], &[before]).expect("record the head at q - 1");
+        record_validated(&[], &[], &[bound]).expect("record the bound conditional head");
+        let read = kept_state_below(&g, &d, q + 1).expect("read").expect("a head kept");
+        assert_eq!(read, bound);
+        assert_eq!(read.kept_carry(), Some(&carry));
+        assert_eq!(
+            read.accepted(),
+            &ParentClaimRef::Conditional {
+                fulfillment_id: [0xF6; 32]
+            }
+        );
+        assert_eq!(kept_state_below(&g, &d, q).expect("read"), Some(before));
+    }
 }

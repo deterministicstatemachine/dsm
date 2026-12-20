@@ -548,6 +548,47 @@ impl<T> Checked<T> {
     }
 }
 
+/// [`validate_peer_step`]'s answer when it accepts no transition: the
+/// verdict, and what the check left to keep. Only an offered conditional SoFi
+/// position bound through its conditional carry leaves anything: the verdict
+/// stays `Unresolved` (a conditional position has no transition), and the
+/// head at that position, with the carry it was bound through, is handed back
+/// for the receiver to keep, so the peer's next step is held to it. Every
+/// other verdict keeps nothing.
+#[derive(Debug)]
+pub struct NoTransition {
+    failure: PeerLineageFailure,
+    kept: Option<Checked<()>>,
+}
+
+impl NoTransition {
+    pub fn failure(&self) -> &PeerLineageFailure {
+        &self.failure
+    }
+
+    /// What the check left to keep: the bound conditional head, or nothing.
+    pub fn kept(&self) -> Option<&Checked<()>> {
+        self.kept.as_ref()
+    }
+
+    pub fn into_failure(self) -> PeerLineageFailure {
+        self.failure
+    }
+
+    pub fn into_parts(self) -> (PeerLineageFailure, Option<Checked<()>>) {
+        (self.failure, self.kept)
+    }
+}
+
+impl From<PeerLineageFailure> for NoTransition {
+    fn from(failure: PeerLineageFailure) -> Self {
+        Self {
+            failure,
+            kept: None,
+        }
+    }
+}
+
 /// A peer's step at `target_position`, accepted through the peer's carry (DSM
 /// Amendment A47, owner 2026-12-14): a carry published for that position,
 /// verified under the pinned economic engine, owing nothing, of the peer's
@@ -559,7 +600,9 @@ impl<T> Checked<T> {
 /// terms. No position before the target is read. A missing carry, or one that
 /// does not verify or bind, is [`PeerLineageFailure::CarryRefused`]: nothing
 /// accepts the step without one. A step the carry does not cover (anything but
-/// a transfer debit) is refused the same way.
+/// a transfer debit) is refused the same way. An offered conditional SoFi
+/// position bound through its conditional carry is `Unresolved`, with the
+/// head it bound handed back to keep ([`NoTransition::kept`]).
 pub fn validate_peer_step(
     fetcher: &dyn PeerEvidenceFetcher,
     expected_network_id: &[u8],
@@ -568,16 +611,17 @@ pub fn validate_peer_step(
     target_position: u64,
     records: &dyn ReceiverRecords,
     conditional: &dyn ConditionalPositionResolver,
-) -> Result<Checked<ValidatedPeerTransition>, PeerLineageFailure> {
+) -> Result<Checked<ValidatedPeerTransition>, NoTransition> {
     if target_position == 0 {
         return Err(invalid(
             "position 0 is the activation root; it has no transition to validate",
-        ));
+        )
+        .into());
     }
     let verifier =
         Verifier::new(fetcher, expected_network_id, records, conditional)?.keeping(records);
-    let answer = verifier.step_at(peer_genesis, peer_devid, target_position, StepRole::Offered)?;
-    Ok(verifier.checked(answer))
+    let step = verifier.step_at(peer_genesis, peer_devid, target_position, StepRole::Offered);
+    verifier.offered_answer(peer_genesis, peer_devid, target_position, step)
 }
 
 /// Why a replay of a wallet's own register stopped.
@@ -1158,6 +1202,51 @@ impl Verifier<'_> {
                 .collect(),
             accepted_carries: self.accepted_carries.into_inner(),
         }
+    }
+
+    /// The answer at an offered `position`: the validated transition with
+    /// what the check left to record, or the verdict. An `Unresolved` verdict
+    /// at a conditional position this check bound through its conditional
+    /// carry hands back that head, with its carry, and nothing else; every
+    /// other verdict keeps nothing.
+    fn offered_answer(
+        self,
+        genesis: &[u8; 32],
+        device_id: &[u8; 32],
+        position: u64,
+        step: Result<ValidatedPeerTransition, PeerLineageFailure>,
+    ) -> Result<Checked<ValidatedPeerTransition>, NoTransition> {
+        let failure = match step {
+            Ok(answer) => return Ok(self.checked(answer)),
+            Err(failure) => failure,
+        };
+        if !matches!(failure, PeerLineageFailure::Unresolved(_)) {
+            return Err(failure.into());
+        }
+        let bound = self
+            .proved
+            .borrow()
+            .get(&(*genesis, *device_id))
+            .and_then(|states| states.get(&position))
+            .copied()
+            .filter(|state| {
+                matches!(state.accepted, ParentClaimRef::Conditional { .. })
+                    && state.carry.is_some()
+            });
+        let Some(head) = bound else {
+            return Err(failure.into());
+        };
+        Err(NoTransition {
+            failure,
+            kept: Some(Checked {
+                answer: (),
+                cost: self.cost.get(),
+                offline_accounts: Vec::new(),
+                ek_steps: Vec::new(),
+                kept_states: vec![head],
+                accepted_carries: Vec::new(),
+            }),
+        })
     }
 
     /// The key of the EK step at `addr` in `signer`'s chain, when this verifier
@@ -2403,6 +2492,32 @@ impl Verifier<'_> {
                 ))));
             }
         }
+        self.keep_bound_conditional(
+            genesis,
+            device_id,
+            q,
+            root,
+            accepted,
+            KeptCarry {
+                history: s.history,
+                authority: s.authority,
+            },
+        );
+        Ok(Ok(()))
+    }
+
+    /// Keep the head at a conditional position `q` bound through its
+    /// conditional carry: the root its resolution selected, the claim it
+    /// accepted, and the carry's history root and authority fact.
+    fn keep_bound_conditional(
+        &self,
+        genesis: &[u8; 32],
+        device_id: &[u8; 32],
+        q: u64,
+        root: ValidatedEconomicRoot,
+        accepted: ParentClaimRef,
+        carry: KeptCarry,
+    ) {
         self.prove(
             genesis,
             device_id,
@@ -2412,16 +2527,7 @@ impl Verifier<'_> {
                 accepted: Some(accepted),
             },
         );
-        self.keep_carry(
-            genesis,
-            device_id,
-            q,
-            KeptCarry {
-                history: s.history,
-                authority: s.authority,
-            },
-        );
-        Ok(Ok(()))
+        self.keep_carry(genesis, device_id, q, carry);
     }
 
     /// The head of `(genesis, device_id)` this receiver kept at the highest
@@ -3514,6 +3620,7 @@ mod tests {
             },
             &NoResolution,
         )
+        .map_err(NoTransition::into_failure)
         .expect_err("a conditional position cannot produce a validated transition");
         assert_eq!(
             err,
@@ -3841,6 +3948,7 @@ mod tests {
             &NoneRecorded,
             &NoResolution,
         )
+        .map_err(NoTransition::into_failure)
         .expect_err("no validated transition");
         assert!(
             matches!(err, PeerLineageFailure::CarryRefused(_)),
@@ -4569,7 +4677,8 @@ mod tests {
                     position,
                     &NoneRecorded,
                     &NoResolution,
-                ),
+                )
+        .map_err(NoTransition::into_failure),
                 Some(at) => validate_peer_step(
                     &fetcher,
                     NETWORK,
@@ -4581,7 +4690,8 @@ mod tests {
                         root: [0x41; 32],
                     },
                     &NoResolution,
-                ),
+                )
+        .map_err(NoTransition::into_failure),
             };
             assert_eq!(
                 outcome.expect_err("no carry is published"),
@@ -4615,7 +4725,8 @@ mod tests {
             position,
             &NoneRecorded,
             &NoResolution,
-        );
+        )
+        .map_err(NoTransition::into_failure);
         match outcome {
             Err(PeerLineageFailure::CarryRefused(CarryRefusal::NoneBinds(each))) => {
                 assert_eq!(each.len(), 2, "{each:?}");
@@ -4674,7 +4785,8 @@ mod tests {
             position,
             &NoneRecorded,
             &NoResolution,
-        ) {
+        )
+        .map_err(NoTransition::into_failure) {
             Err(PeerLineageFailure::CarryRefused(
                 CarryRefusal::NotACarryRecord(_) | CarryRefusal::NotACarry(_),
             )) => {}
@@ -4717,6 +4829,7 @@ mod tests {
                 &NoneRecorded,
                 &NoResolution,
             )
+        .map_err(NoTransition::into_failure)
             .expect_err("the vault proof does not verify as a carry"),
             PeerLineageFailure::CarryRefused(no_carry_proof)
         );
@@ -4873,6 +4986,195 @@ mod tests {
                 "{row}"
             );
         }
+    }
+
+    /// A CONDITIONAL HEAD BOUND THROUGH ITS CARRY IS HANDED BACK TO KEEP: at
+    /// an offered conditional position whose conditional carry bound, the
+    /// verdict stays `Unresolved` (a conditional position has no transition)
+    /// and the head the binding kept, with its carry, is handed back, and
+    /// nothing else of the check. Any other verdict, or a head that is not
+    /// that conditional head at that position, hands back nothing.
+    ///
+    /// `verified_conditional_carry` verifies a V3 proof, which Core cannot
+    /// make, so this starts from the binding's own keep
+    /// (`keep_bound_conditional`, what `carried_conditional` calls once
+    /// `bind_to_conditional` passes) and runs `validate_peer_step`'s answer
+    /// from there. The head is the ladder's r_a_wins at q 6 as Core resolved
+    /// it (payer_carry `conditional_tests`: trader, fulfillment, selected
+    /// root); the carry's history and authority are the test's own.
+    /// MUTATION CONTROL: the answer dropping the bound head on `Unresolved`,
+    /// changing the verdict, or handing back a head for another verdict or
+    /// position, turns this red.
+    #[test]
+    fn a_conditional_head_bound_through_its_carry_is_handed_back_to_keep() {
+        let h = |hex: &str| -> [u8; 32] {
+            let v: Vec<u8> = (0..32)
+                .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("hex"))
+                .collect();
+            v.try_into().expect("32 bytes")
+        };
+        let g = h("1111111111111111111111111111111111111111111111111111111111111111");
+        let d = h("96e4fcf3a93cf1b147a31212819465e48ea48b937cad4768e1377a7109d21780");
+        let q = 6;
+        let fulfillment_id = h("7d319f8193d09baa1a707d559e0e4c00b1acf664886a17ddd14345a8afcdb910");
+        let selected = h("87528e8f58a5e46bea64d417a1b2d0bc5dd72c02f6f2e399f116e230e60e84c0");
+        let carry = KeptCarry {
+            history: [0x20; 32],
+            authority: [0x24; 32],
+        };
+        let accepted = ParentClaimRef::Conditional { fulfillment_id };
+        let records = KeptAt {
+            position: q - 1,
+            root: [0x05; 32],
+        };
+        let fetcher = CellsAt::new(Vec::new());
+        let unresolved = || {
+            PeerLineageFailure::Unresolved(format!(
+                "peer at position {q}: a conditional SoFi position has no transition"
+            ))
+        };
+        let bound = || {
+            let verifier = Verifier::new(&fetcher, NETWORK, &records, &NoResolution)
+                .expect("the register")
+                .keeping(&records);
+            verifier.keep_bound_conditional(
+                &g,
+                &d,
+                q,
+                ValidatedEconomicRoot::from_resolved_sofi_position(q, selected),
+                accepted,
+                carry,
+            );
+            verifier
+        };
+
+        let none = bound()
+            .offered_answer(&g, &d, q, Err(unresolved()))
+            .expect_err("a conditional position has no transition");
+        assert_eq!(none.failure(), &unresolved(), "the verdict is unchanged");
+        let kept = none.kept().expect("the bound head is handed back");
+        assert_eq!(
+            kept.kept_states(),
+            &[KeptPeerState::rehydrate_kept(g, d, q, selected, accepted).with_kept_carry(carry)]
+        );
+        assert!(kept.accepted_carries().is_empty());
+        assert!(kept.ek_steps().is_empty());
+        assert!(kept.offline_accounts().is_empty());
+        let (failure, kept) = none.into_parts();
+        assert_eq!(failure, unresolved());
+        assert_eq!(kept.map(|k| k.kept_states().len()), Some(1));
+
+        // Every other verdict, with the same head kept in the check, keeps
+        // nothing.
+        for failure in [
+            PeerLineageFailure::CarryRefused(crate::economic::payer_carry::CarryRefusal::Missing),
+            PeerLineageFailure::Incomplete("a read".into()),
+            PeerLineageFailure::Invalid("a forgery".into()),
+            PeerLineageFailure::Quarantined("quarantined".into()),
+        ] {
+            let none = bound()
+                .offered_answer(&g, &d, q, Err(failure.clone()))
+                .expect_err("no transition");
+            assert_eq!(none.failure(), &failure);
+            assert!(none.kept().is_none(), "{failure:?} keeps nothing");
+        }
+        // Unresolved at another position, or of another peer, keeps nothing.
+        for (g2, d2, at) in [(g, d, q + 1), (g, d, q - 1), ([0x77; 32], d, q), (g, [0x78; 32], q)] {
+            let none = bound()
+                .offered_answer(&g2, &d2, at, Err(unresolved()))
+                .expect_err("no transition");
+            assert!(none.kept().is_none(), "{at}");
+        }
+        // Unresolved with no conditional head bound in the check, with a
+        // single-root head at q, or with the conditional head kept without
+        // its carry, keeps nothing.
+        let plain = || {
+            Verifier::new(&fetcher, NETWORK, &records, &NoResolution)
+                .expect("the register")
+                .keeping(&records)
+        };
+        let unbound = plain();
+        assert!(unbound
+            .offered_answer(&g, &d, q, Err(unresolved()))
+            .expect_err("no transition")
+            .kept()
+            .is_none());
+        let single = plain();
+        single.keep_bound_conditional(
+            &g,
+            &d,
+            q,
+            ValidatedEconomicRoot::from_resolved_sofi_position(q, selected),
+            ParentClaimRef::SingleRoot {
+                claim_ref: [0xC6; 32],
+            },
+            carry,
+        );
+        assert!(single
+            .offered_answer(&g, &d, q, Err(unresolved()))
+            .expect_err("no transition")
+            .kept()
+            .is_none());
+        let carryless = plain();
+        carryless.prove(
+            &g,
+            &d,
+            q,
+            &ChainPoint {
+                root: ValidatedEconomicRoot::from_resolved_sofi_position(q, selected),
+                accepted: Some(accepted),
+            },
+        );
+        assert!(carryless
+            .offered_answer(&g, &d, q, Err(unresolved()))
+            .expect_err("no transition")
+            .kept()
+            .is_none());
+    }
+
+    /// A REFUSED CONDITIONAL CARRY KEEPS NOTHING: an offered conditional
+    /// position whose conditional carry records are each refused is refused
+    /// by name, end to end through `validate_peer_step`, and the check hands
+    /// back no head; nothing of the register is read.
+    #[test]
+    fn a_refused_conditional_carry_keeps_nothing() {
+        use crate::economic::payer_carry::{CarryRefusal, CONDITIONAL_CARRY_RECORD_MAGIC};
+        let q = 6;
+        let field = |b: &[u8]| {
+            let mut out = (b.len() as u32).to_be_bytes().to_vec();
+            out.extend_from_slice(b);
+            out
+        };
+        let mut node = field(b"claims");
+        node.extend(field(b"proof"));
+        let mut undecodable = CONDITIONAL_CARRY_RECORD_MAGIC.to_vec();
+        undecodable.extend(field(&node));
+        undecodable.extend(field(&[0; 96]));
+        let cut_short = CONDITIONAL_CARRY_RECORD_MAGIC.to_vec();
+        let fetcher = CellsAt::new(vec![(q, vec![peer_c_q(conditional_claim(q))])])
+            .publishing(vec![cut_short, undecodable]);
+        let none = validate_peer_step(
+            &fetcher,
+            NETWORK,
+            &PEER_G,
+            &peer_d(),
+            q,
+            &KeptAt {
+                position: q - 1,
+                root: [0x05; 32],
+            },
+            &NoResolution,
+        )
+        .expect_err("no conditional carry binds");
+        assert_eq!(
+            none.failure(),
+            &PeerLineageFailure::CarryRefused(CarryRefusal::NoneBinds(vec![
+                CarryRefusal::NotACarryRecord("the record is cut short".into()),
+                CarryRefusal::NotACarryRecord("the carry's claims do not decode".into()),
+            ]))
+        );
+        assert!(none.kept().is_none(), "a refused binding keeps nothing");
+        assert!(fetcher.cells_read.borrow().is_empty(), "a root cell was read");
     }
 
     /// A resolver that hands back no readings of a position (the trait's

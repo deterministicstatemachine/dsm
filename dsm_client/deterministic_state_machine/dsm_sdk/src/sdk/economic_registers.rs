@@ -552,7 +552,7 @@ pub(crate) fn resolve_peer<F: PeerEvidenceFetcher>(
     peer_economic_position: u64,
     conditional: &dyn ConditionalPositionResolver,
 ) -> Result<ValidatedPeerTransition, PeerLineageFailure> {
-    let checked = validate_peer_step(
+    let checked = match validate_peer_step(
         fetcher,
         expected_network_id,
         peer_genesis,
@@ -560,7 +560,18 @@ pub(crate) fn resolve_peer<F: PeerEvidenceFetcher>(
         peer_economic_position,
         &StoredOfflineRecords,
         conditional,
-    )?;
+    ) {
+        Ok(checked) => checked,
+        Err(none) => {
+            // A conditional position bound through its conditional carry has
+            // no transition, and its head is kept as any other.
+            let (failure, kept) = none.into_parts();
+            if let Some(kept) = kept {
+                record_established("conditional head", peer_devid, peer_economic_position, kept)?;
+            }
+            return Err(failure);
+        }
+    };
     record_established("step", peer_devid, peer_economic_position, checked)
 }
 
