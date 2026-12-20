@@ -32,17 +32,17 @@ use crate::sdk::storage_set::{as_ccb_members, canonical_set};
 use crate::test_support::two_device::{Pair, TestDevice};
 
 /// One match both players locked a stake against.
-struct Match {
-    era: [u8; 32],
-    stake: u64,
-    verdict_cell: [u8; 32],
-    a_vault: [u8; 32],
-    b_vault: [u8; 32],
+pub(super) struct Match {
+    pub(super) era: [u8; 32],
+    pub(super) stake: u64,
+    pub(super) verdict_cell: [u8; 32],
+    pub(super) a_vault: [u8; 32],
+    pub(super) b_vault: [u8; 32],
 }
 
 /// The referee: a third device on the pair's nodes. It holds nothing; it
 /// signs and adjudicates.
-async fn referee(p: &Pair) -> TestDevice {
+pub(super) async fn referee(p: &Pair) -> TestDevice {
     let mut r = TestDevice::create("R", 0x0C);
     r.boot(&p.fleet).await;
     r
@@ -142,7 +142,7 @@ fn d32(bytes: &[u8]) -> [u8; 32] {
 
 /// A locks 25 ERA for the match `external`, then B locks 25 ERA against A's
 /// vault.
-async fn open_match(p: &Pair, r: &TestDevice, external: &[u8]) -> Match {
+pub(super) async fn open_match(p: &Pair, r: &TestDevice, external: &[u8]) -> Match {
     let (pa, pb, pr) = (party(&p.a).await, party(&p.b).await, party(r).await);
     let stake = whole_era(25);
     let a = created(&lock(&p.a, external, stake, branches(&pa, &pb, &pr, &pa), None).await);
@@ -188,7 +188,7 @@ fn verdict_of(r: &AppResult, route: &str) -> generated::EscrowVerdictResponse {
     }
 }
 
-async fn adjudicate(d: &TestDevice, vault_id: &[u8; 32], outcome: &[u8]) -> AppResult {
+pub(super) async fn adjudicate(d: &TestDevice, vault_id: &[u8; 32], outcome: &[u8]) -> AppResult {
     invoke(d, "escrow.adjudicate", outcome_request(vault_id, outcome)).await
 }
 

@@ -5,13 +5,14 @@
 //! live objects (the third program, discharged through its ladder) and publishes it under locator(G, D, q); A, holding
 //! B's step at P, takes q only through that carry and keeps the conditional head it binds; B pays A from q, its debit
 //! proven over the conditional carry as its parent, and A accepts the payment. A restored B recovers its conditional
-//! head from the published carry and pays from it.
+//! head from the published carry and pays from it. A signed escrow position that resolves Void (its verdict cell holds
+//! the verdict on another outcome) is carried the same way, at its void root.
 
 use dsm::economic::provenance::PeerLineageFailure;
 use dsm::economic::provenance::ProvenanceResolver;
 use serial_test::serial;
 
-use super::node_e2e_tests::{admitted_position, open_market, realized_trade};
+use super::node_e2e_tests::{admitted_position, args, invoke, open_market, position_of, realized_trade};
 use super::restore_from_phrase_tests::{back_up, restore};
 use crate::economic_fixtures::{foreign_walk, test_mnemonic, NETWORK};
 use crate::sdk::econ_proof::{job, store, transport};
@@ -195,4 +196,83 @@ async fn a_restored_trader_recovers_its_conditional_head_from_the_published_carr
     assert_eq!(p.a.era_balance(), a_before + 5, "A accepted the restored B's payment through its carry");
     let (role, verdict, reason, ..) = row_at(&restored, q + 1);
     assert_eq!((role.as_str(), verdict.as_str()), ("payer", "PASS"), "the payment over the recovered carry: {reason}");
+}
+
+/// A and B lock a stake each against one match, and the referee's verdict is on a-wins. B releases its own vault on
+/// b-wins (past its producer's check): Core resolves the position Void, the verdict lost. B's prover proves its
+/// conditional carry at the void root and publishes it; A, holding B's step at P, takes q only through that carry and
+/// keeps the head it binds; B pays A from q, and A accepts the payment.
+/// MUTATION CONTROL: with capture leaving every Void unproven (`resolved::capture`), B keeps no carry at q, its
+/// payment's job fails on the missing parent, nothing is published at q, and A takes neither: red.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_signed_escrow_position_resolved_void_is_carried_and_the_peer_accepts_it_and_the_payment_after_it() {
+    use super::escrow_e2e_tests::{adjudicate, open_match, referee};
+    use crate::sdk::sofi_flow::PositionState;
+    let p = Pair::boot(100, 100).await;
+    let r = referee(&p).await;
+    let m = open_match(&p, &r, b"match v: A v B, 25 ERA each, referee R").await;
+    let decided = adjudicate(&r, &m.a_vault, b"a-wins").await;
+    assert!(decided.success, "the referee's verdict: {:?}", decided.error_message);
+    carries_settled().await;
+
+    p.b.enter();
+    let set = canonical_set(NETWORK).expect("the pinned set");
+    let built = crate::sdk::escrow_flow::exercise_release(&p.b.router().core_sdk, &set, &m.b_vault, b"b-wins".to_vec())
+        .await
+        .expect("B's release on b-wins is a well-formed position");
+    let q = built.position;
+    let state = match built.state {
+        PositionState::RetriesExhausted => {
+            let resolved = invoke(&p.b, "sofi.resolve", args(&dsm::types::proto::SofiResolveRequest {})).await;
+            let (position, state) = position_of(&resolved, "sofi.resolve");
+            assert_eq!(position, q);
+            state
+        }
+        PositionState::Realized => dsm::types::proto::SofiPositionState::Realized as i32,
+        PositionState::Void => dsm::types::proto::SofiPositionState::Void as i32,
+        PositionState::Invalid => dsm::types::proto::SofiPositionState::Invalid as i32,
+    };
+    assert_eq!(state, dsm::types::proto::SofiPositionState::Void as i32, "the verdict is on another outcome: Void");
+    let proving = std::time::Instant::now();
+    carries_settled().await;
+    let settled_ms = proving.elapsed().as_millis();
+    assert_eq!(admitted_position(&p.b), q, "B's head is the resolved position");
+
+    // B's own conditional carry at the void root, kept and published.
+    let (role, verdict, reason, proofs, peak_kb, carry_bytes, record_bytes) = row_at(&p.b, q);
+    eprintln!(
+        "CONDITIONAL JOB (void) position {q}: {role} {verdict} ({reason}); {proofs} proofs, peak RSS {peak_kb:?} KiB, \
+         carry {carry_bytes} bytes, record {record_bytes} bytes, settled {settled_ms} ms after the release answered"
+    );
+    assert_eq!((role.as_str(), verdict.as_str()), ("conditional", "PASS"), "B's conditional job: {reason}");
+    assert_eq!(kept_kind(&p.b, q).as_deref(), Some(job::KIND_CONDITIONAL));
+    let (selected, fulfillment) = resolved_at(&p.b, q);
+    assert_eq!(published_conditional(&p.b, q).await, vec![selected], "one record, at the void root");
+
+    // A takes B's step at P, then q only through B's conditional carry.
+    p.a.enter();
+    foreign_walk(p.b.genesis, p.b.device_id, q - 1).await;
+    match peer_check(&p.a, &p.b, q).await {
+        Err(PeerLineageFailure::Unresolved(why)) => eprintln!("A's check of B at {q}: no transition ({why})"),
+        other => panic!("a conditional position has no transition, only its kept head: {other:?}"),
+    }
+    p.a.enter();
+    let kept = crate::storage::client_db::economic_lineage::kept_state_below(&p.b.genesis, &p.b.device_id, q + 1)
+        .expect("A's kept states read")
+        .expect("A keeps a state of B");
+    assert_eq!(
+        (kept.economic_position(), *kept.economic_root(), kept.accepted().clone()),
+        (q, selected, dsm::sofi::wire::ParentClaimRef::Conditional { fulfillment_id: fulfillment }),
+        "A keeps B's head at q as its conditional carry binds it"
+    );
+
+    // B pays A from q; A accepts the payment.
+    let a_before = p.a.era_balance();
+    let paid = p.b.send(&p.a, 5).await;
+    assert!(paid.success, "B pays A: {:?}", paid.error_message);
+    p.a.sync().await;
+    assert_eq!(p.a.era_balance(), a_before + 5, "A accepted B's payment through B's carry");
+    let (role, verdict, reason, ..) = row_at(&p.b, q + 1);
+    assert_eq!((role.as_str(), verdict.as_str()), ("payer", "PASS"), "B's payment over its conditional carry: {reason}");
 }
