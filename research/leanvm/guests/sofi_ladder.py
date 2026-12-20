@@ -18,8 +18,18 @@
 #
 # The state (mark 41): 2 owed, 4 the anchor, 6 z, 7 al, 8 acc, 9 F_val's FP_ev, 10 g^branch, 11 F_val's outcome
 # element, 12 P_0, 13 P_1, 14 g^cores, 15 objects required, 16 supplied, 17 F_bal's list, 18 facts taken, 19 F_rv
-# taken, 20 F_bal taken, 21 every attempt zero, 22 g^legs, 24 the balances digest, 26 G, 28 DevID, 30 the carry's Dv
-# (its cells 36-37, held to signed terms taken); zeros at 23, 32-37.
+# taken, 20 F_bal taken, 21 every attempt zero, 22 g^legs, 23 the cells owed, 24 the balances digest, 26 G, 28 DevID,
+# 30 the carry's Dv (its cells 36-37, held to signed terms taken); zeros at 32-37.
+#
+# Cells (mark 42's F_cell, `Ingest::Cell`): the head names every cell Core relies on for the position, each as its
+# element (53, g^kind, the pinned set's id (the carry's cells 2-3), key, seed, value id) into the cells owed (cell 23):
+# K_ful(q) and K_root(q) of the trader (G, DevID, q) at the seed from the root before (cells 8-9), K_root holding the
+# claim's cell-entry id (cell 30); each leg's attempt cell K^(a) at its storage seed, holding the exercise (cell 16);
+# for the computed leg the start cell (K_start from Dc's K_match) and, unless it was withdrawn, the match cell, their
+# ids E64's (the carry's cell 27); for the signed leg the verdict cell (K_verdict, Dv's). The fulfillment cell's and the
+# verdict cell's value ids are slots (zeros in the element): the verdict's lands with mark 43's verdict reader, the
+# fulfillment's needs F_claim to state F's envelope's entry id. An ingest of F_cell (no refusal owed, a namespace of
+# the six kinds') divides its element out; the discharge requires the cells owed to be one.
 # ======================================================================== sofi ladder: constants
 LD_KANC0 = LD_KANC0_PLACEHOLDER
 LD_KANC1 = LD_KANC1_PLACEHOLDER
@@ -35,7 +45,217 @@ LD_EMPTY1 = LD_EMPTY1_PLACEHOLDER
 LD_BMAX = 65
 # The integers 2^i, i < 14 (a fee's bits).
 LD_POW2 = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192]
+# Mark 42: F_cell's key; each kind's namespace's plain BLAKE3 (fulfillment, root, attempt, start, match, verdict: two
+# cells each); the key and seed tags, each with its zero byte, zero-padded to whole cells.
+LD_KCE0 = LD_KCE0_PLACEHOLDER
+LD_KCE1 = LD_KCE1_PLACEHOLDER
+LD_NS = LD_NS_PLACEHOLDER
+LD_TRK = LD_TRK_PLACEHOLDER
+LD_TPS = LD_TPS_PLACEHOLDER
+LD_TFK = LD_TFK_PLACEHOLDER
+LD_TSC = LD_TSC_PLACEHOLDER
+LD_TSA = LD_TSA_PLACEHOLDER
+LD_TSS = LD_TSS_PLACEHOLDER
+LD_TKS = LD_TKS_PLACEHOLDER
+LD_TST = LD_TST_PLACEHOLDER
+LD_TMS = LD_TMS_PLACEHOLDER
+LD_TVS = LD_TVS_PLACEHOLDER
 # ======================================================================== sofi ladder: functions
+
+
+def ld_th(kb, b, nt: Const, tl: Const, dl: Const):
+    # BLAKE3(tag || 0 || data): b[1..1 + nt] the tag and its zero byte (tl bytes, zero-padded), the data's dl bytes from
+    # cell 1 + nt (b[0] zero, a written cell after the data's last).
+    st = kb * GEN ** SK_E0
+    s1 = ss_run(st, b, GEN ** 16, GEN ** tl)
+    s2 = ss_run(s1, b, GEN ** (16 * (1 + nt)), GEN ** dl)
+    dg = ss_final(s2)
+    return dg[0], dg[1]
+
+
+def ld_cel(z, al, kd, s0, s1, k0, k1, e0, e1, v0, v1):
+    # (z + a cell's element): 53, g^kind, the set's id, the key, the seed, the value id.
+    e = HeapBuf(11)
+    e[1] = 53
+    e[GEN] = kd
+    e[GEN ** 2] = s0
+    e[GEN ** 3] = s1
+    e[GEN ** 4] = k0
+    e[GEN ** 5] = k1
+    e[GEN ** 6] = e0
+    e[GEN ** 7] = e1
+    e[GEN ** 8] = v0
+    e[GEN ** 9] = v1
+    e[GEN ** 10] = 0
+    return z + ca_horner(al, e, 10)
+
+
+def ld_att_cell(kb, z, al, k, an, j: Const, a, ab):
+    # Leg j's attempt cell: K^(a) of its vault at its parent root (a = 0: K^(0)), the storage seed, the exercise.
+    b = HeapBuf(8)
+    b2 = HeapBuf(7)
+    b3 = HeapBuf(8)
+    b[1] = 0
+    b[GEN] = LD_TSC[0]
+    b[GEN ** 2] = LD_TSC[1]
+    for i in unroll(0, 4):
+        b[GEN ** (3 + i)] = an[GEN ** (5 + 6 * j + i)]
+    b[GEN ** 7] = 0
+    c0, c1 = ld_th(kb, b, 2, 22, 64)
+    ky = StackBuf(2)
+    if a == 0:
+        ky[0] = c0
+        ky[1] = c1
+    else:
+        b2[1] = 0
+        b2[GEN] = LD_TSA[0]
+        b2[GEN ** 2] = LD_TSA[1]
+        b2[GEN ** 3] = c0
+        b2[GEN ** 4] = c1
+        b2[GEN ** 5] = ab
+        b2[GEN ** 6] = 0
+        d0, d1 = ld_th(kb, b2, 2, 25, 40)
+        ky[0] = d0
+        ky[1] = d1
+    b3[1] = 0
+    b3[GEN] = LD_TSS[0]
+    b3[GEN ** 2] = LD_TSS[1]
+    for i in unroll(0, 4):
+        b3[GEN ** (3 + i)] = an[GEN ** (5 + 6 * j + i)]
+    b3[GEN ** 7] = 0
+    s0, s1 = ld_th(kb, b3, 2, 25, 64)
+    return ld_cel(z, al, GEN ** 2, k[GEN ** 2], k[GEN ** 3], ky[0], ky[1], s0, s1, k[GEN ** 16], k[GEN ** 17])
+
+
+def ld_cells(kb, k, an, a0, a1, ea2, eb2, dcb, ft, z, al):
+    # The cells owed: every cell Core relies on for the position, as its element.
+    br = HeapBuf(10)
+    bf = HeapBuf(9)
+    bs = HeapBuf(11)
+    di = HeapBuf(4)
+    bk = HeapBuf(6)
+    eo = HeapBuf(15)
+    bt = HeapBuf(7)
+    bm = HeapBuf(7)
+    vb = HeapBuf(11)
+    bv = HeapBuf(6)
+    qb = ca_be8(k[GEN ** 1])
+    # K_root(q) = H(root-register-key || G || DevID || u64be(q)).
+    br[1] = 0
+    for i in unroll(0, 3):
+        br[GEN ** (1 + i)] = LD_TRK[i]
+    for i in unroll(0, 4):
+        br[GEN ** (4 + i)] = k[GEN ** (4 + i)]
+    br[GEN ** 8] = qb
+    br[GEN ** 9] = 0
+    r0, r1 = ld_th(kb, br, 3, 41, 72)
+    # K_ful(q) = H(fulfillment || G || DevID || u64be(q)).
+    bf[1] = 0
+    bf[GEN] = LD_TFK[0]
+    bf[GEN ** 2] = LD_TFK[1]
+    for i in unroll(0, 4):
+        bf[GEN ** (3 + i)] = k[GEN ** (4 + i)]
+    bf[GEN ** 7] = qb
+    bf[GEN ** 8] = 0
+    f0, f1 = ld_th(kb, bf, 2, 24, 72)
+    # s(q) = H(position-seed || G || DevID || u64be(q) || R_p), R_p the root before (cells 8-9).
+    bs[1] = 0
+    bs[GEN] = LD_TPS[0]
+    bs[GEN ** 2] = LD_TPS[1]
+    for i in unroll(0, 4):
+        bs[GEN ** (3 + i)] = k[GEN ** (4 + i)]
+    bs[GEN ** 7] = qb
+    bs[GEN ** 8] = k[GEN ** 8]
+    bs[GEN ** 9] = k[GEN ** 9]
+    bs[GEN ** 10] = 0
+    st = kb * GEN ** SK_E0
+    t1 = ss_run(st, bs, GEN ** 16, GEN ** 30)
+    t2 = ss_run(t1, bs, GEN ** 48, GEN ** 72)
+    t3 = ss_run(t2, bs, GEN ** 128, GEN ** 32)
+    sq = ss_final(t3)
+    set0 = k[GEN ** 2]
+    set1 = k[GEN ** 3]
+    cr = ld_cel(z, al, 1, set0, set1, f0, f1, sq[0], sq[1], 0, 0)
+    cr = cr * ld_cel(z, al, GEN, set0, set1, r0, r1, sq[0], sq[1], k[GEN ** 30], k[GEN ** 31])
+    cr = cr * ld_att_cell(kb, z, al, k, an, 0, a0, ea2)
+    cl = StackBuf(3)
+    if an[GEN ** 4] == GEN ** 2:
+        cl[0] = cr * ld_att_cell(kb, z, al, k, an, 1, a1, eb2)
+    else:
+        cl[0] = cr
+    # The computed leg: K_start = H(computed-start || K_match), the start and match ids E64's (the carry's cell 27);
+    # no match cell after a Withdraw (its id zero).
+    if dcb == 1:
+        hint_witness(di[0:4], "ld_cdid")
+        wd = hint_witness("ld_cwd")
+        assert wd * wd == wd
+        bk[1] = 0
+        bk[GEN] = LD_TKS[0]
+        bk[GEN ** 2] = LD_TKS[1]
+        bk[GEN ** 3] = ft[GEN ** 9]
+        bk[GEN ** 4] = ft[GEN ** 10]
+        bk[GEN ** 5] = 0
+        ks0, ks1 = ld_th(kb, bk, 2, 29, 32)
+        eo[1] = 64
+        eo[GEN] = an[GEN ** 5]
+        eo[GEN ** 2] = an[GEN ** 6]
+        for i in unroll(0, 5):
+            eo[GEN ** (3 + i)] = ft[GEN ** (11 + i)]
+        eo[GEN ** 8] = ks0
+        eo[GEN ** 9] = ks1
+        for i in unroll(0, 4):
+            eo[GEN ** (10 + i)] = di[GEN ** i]
+        eo[GEN ** 14] = 0
+        assert k[GEN ** 27] == z + ca_horner(al, eo, 14)
+        bt[1] = 0
+        for i in unroll(0, 3):
+            bt[GEN ** (1 + i)] = LD_TST[i]
+        bt[GEN ** 4] = ks0
+        bt[GEN ** 5] = ks1
+        bt[GEN ** 6] = 0
+        ss0, ss1 = ld_th(kb, bt, 3, 34, 32)
+        cs = cl[0] * ld_cel(z, al, GEN ** 3, set0, set1, ks0, ks1, ss0, ss1, di[1], di[GEN])
+        if wd == 1:
+            assert di[GEN ** 2] == 0
+            assert di[GEN ** 3] == 0
+            cl[1] = cs
+        else:
+            bm[1] = 0
+            for i in unroll(0, 3):
+                bm[GEN ** (1 + i)] = LD_TMS[i]
+            bm[GEN ** 4] = ft[GEN ** 9]
+            bm[GEN ** 5] = ft[GEN ** 10]
+            bm[GEN ** 6] = 0
+            sm0, sm1 = ld_th(kb, bm, 3, 34, 32)
+            cl[1] = cs * ld_cel(z, al, GEN ** 4, set0, set1, ft[GEN ** 9], ft[GEN ** 10], sm0, sm1, di[GEN ** 2], di[GEN ** 3])
+    else:
+        assert k[GEN ** 27] == 1
+        cl[1] = cl[0]
+    # The signed leg: the verdict cell K_verdict, Dv's (the carry's cells 36-37); its value id a slot (mark 43).
+    sg = hint_witness("ld_csg")
+    assert sg * sg == sg
+    if sg == 1:
+        vb[1] = 0
+        vb[GEN] = LD_KVER0
+        vb[GEN ** 2] = LD_KVER1
+        hint_witness(vb[3:10], "ld_cver")
+        vb[GEN ** 10] = 0
+        v0, v1 = ss_hash(kb, vb, GEN ** (16 * 9))
+        assert v0 == k[GEN ** 36]
+        assert v1 == k[GEN ** 37]
+        bv[1] = 0
+        bv[GEN] = LD_TVS[0]
+        bv[GEN ** 2] = LD_TVS[1]
+        bv[GEN ** 3] = vb[GEN ** 3]
+        bv[GEN ** 4] = vb[GEN ** 4]
+        bv[GEN ** 5] = 0
+        sv0, sv1 = ld_th(kb, bv, 2, 27, 32)
+        cl[2] = cl[1] * ld_cel(z, al, GEN ** 5, set0, set1, vb[GEN ** 3], vb[GEN ** 4], sv0, sv1, 0, 0)
+    else:
+        assert k[GEN ** 36] == 0
+        assert k[GEN ** 37] == 0
+        cl[2] = cl[1]
+    return cl[2]
 
 
 def ld_head(cv, ncg, own):
@@ -233,6 +453,7 @@ def ld_head(cv, ncg, own):
     if az == 1:
         assert av[0] == 0
         assert av[1] == 0
+    cwd = ld_cells(kb, k, an, av[0], av[1], ea2, eb2, dcb, ft, z, al)
     own[GEN ** 0] = 41
     own[GEN ** 1] = 0
     own[GEN ** 2] = k[GEN ** 32]
@@ -256,7 +477,7 @@ def ld_head(cv, ncg, own):
     own[GEN ** 20] = 0
     own[GEN ** 21] = az
     own[GEN ** 22] = an[GEN ** 4]
-    own[GEN ** 23] = 0
+    own[GEN ** 23] = cwd
     own[GEN ** 24] = an[GEN ** 19]
     own[GEN ** 25] = an[GEN ** 20]
     for i in unroll(0, 4):
@@ -643,6 +864,60 @@ def ld_bal(kb, cv, ncg, c, u):
     return
 
 
+def ld_cell(kb, cv, ncg, c, u):
+    # F_cell (mark 42; 14 cells: 1 key, 3 the set's id, 5 the namespace's BLAKE3, 7 the key, 9 the seed, 11 the value
+    # id, 13 the refusals owed): none owed, the namespace the kind's; its element (the value id zeros for a slot kind)
+    # is divided out of the cells owed (returned: 1 / (z + element)).
+    fc = HeapBuf(16)
+    x = hint_witness("ld_fact")
+    cf = ca_child(cv, ncg, x, 42)
+    hint_witness(fc[1:15], "ld_fce")
+    ca_open(kb, cf, fc, 14, LD_KCE0, LD_KCE1)
+    assert fc[GEN ** 13] == 0
+    assert fc[GEN ** 14] == 0
+    z = c[GEN ** 6]
+    al = c[GEN ** 7]
+    kd = hint_witness("ld_cek")
+    vs = StackBuf(2)
+    if kd == 1:
+        assert fc[GEN ** 5] == LD_NS[0]
+        assert fc[GEN ** 6] == LD_NS[1]
+        vs[0] = 0
+        vs[1] = 0
+    elif kd == GEN:
+        assert fc[GEN ** 5] == LD_NS[2]
+        assert fc[GEN ** 6] == LD_NS[3]
+        vs[0] = fc[GEN ** 11]
+        vs[1] = fc[GEN ** 12]
+    elif kd == GEN ** 2:
+        assert fc[GEN ** 5] == LD_NS[4]
+        assert fc[GEN ** 6] == LD_NS[5]
+        vs[0] = fc[GEN ** 11]
+        vs[1] = fc[GEN ** 12]
+    elif kd == GEN ** 3:
+        assert fc[GEN ** 5] == LD_NS[6]
+        assert fc[GEN ** 6] == LD_NS[7]
+        vs[0] = fc[GEN ** 11]
+        vs[1] = fc[GEN ** 12]
+    elif kd == GEN ** 4:
+        assert fc[GEN ** 5] == LD_NS[8]
+        assert fc[GEN ** 6] == LD_NS[9]
+        vs[0] = fc[GEN ** 11]
+        vs[1] = fc[GEN ** 12]
+    else:
+        assert kd == GEN ** 5
+        assert fc[GEN ** 5] == LD_NS[10]
+        assert fc[GEN ** 6] == LD_NS[11]
+        vs[0] = 0
+        vs[1] = 0
+    ce = ld_cel(z, al, kd, fc[GEN ** 3], fc[GEN ** 4], fc[GEN ** 7], fc[GEN ** 8], fc[GEN ** 9], fc[GEN ** 10], vs[0], vs[1])
+    for i in unroll(0, 5):
+        u[GEN ** i] = 1
+    u[GEN ** 5] = 0
+    u[GEN ** 6] = 0
+    return 1 / ce
+
+
 def ld_ingest(cv, ncg, own):
     kb = HeapBuf(SS_SW)
     u = HeapBuf(7)
@@ -673,23 +948,37 @@ def ld_ingest(cv, ncg, own):
     ibal = hint_witness("ld_ibal")
     assert ibal * ibal == ibal
     assert ibal * (irv + iws + iob + ite + itp + iera) == 0
-    assert irv + iws + iob + ite + itp + iera + ibal == 1
+    ice = hint_witness("ld_ice")
+    assert ice * ice == ice
+    assert ice * (irv + iws + iob + ite + itp + iera + ibal) == 0
+    assert irv + iws + iob + ite + itp + iera + ibal + ice == 1
     # What the fact multiplies in: 0 acc, 1 objects required, 2 supplied, 3 F_bal's list, 4 facts taken; 5 F_rv
     # taken, 6 F_bal taken.
+    # dv: what the cells owed (cell 23) are multiplied by: 1 / (z + its element) for F_cell, else 1.
+    dv = StackBuf(1)
     if irv == 1:
         ld_rv(kb, cv, ncg, c, u)
+        dv[0] = 1
     elif iws == 1:
         ld_ws(kb, cv, ncg, c, u)
+        dv[0] = 1
     elif iob == 1:
         ld_obj(kb, cv, ncg, c, u)
+        dv[0] = 1
     elif ite == 1:
         ld_terms(kb, cv, ncg, c, u)
+        dv[0] = 1
     elif itp == 1:
         ld_tp(kb, cv, ncg, c, u)
+        dv[0] = 1
     elif iera == 1:
         ld_era(c, u)
-    else:
+        dv[0] = 1
+    elif ibal == 1:
         ld_bal(kb, cv, ncg, c, u)
+        dv[0] = 1
+    else:
+        dv[0] = ld_cell(kb, cv, ncg, c, u)
     own[GEN ** 0] = 41
     own[GEN ** 1] = 0
     for i in unroll(2, 8):
@@ -703,7 +992,10 @@ def ld_ingest(cv, ncg, own):
     own[GEN ** 18] = c[GEN ** 18] * u[GEN ** 4]
     own[GEN ** 19] = c[GEN ** 19] + u[GEN ** 5]
     own[GEN ** 20] = c[GEN ** 20] + u[GEN ** 6]
-    for i in unroll(21, EC_CELLS):
+    own[GEN ** 21] = c[GEN ** 21]
+    own[GEN ** 22] = c[GEN ** 22]
+    own[GEN ** 23] = c[GEN ** 23] * dv[0]
+    for i in unroll(24, EC_CELLS):
         own[GEN ** i] = c[GEN ** i]
     return
 
@@ -732,6 +1024,7 @@ def ld_disch(cv, ncg, own):
     assert l[GEN ** 17] == l[GEN ** 18]
     assert l[GEN ** 19] == 1
     assert l[GEN ** 20] == 1
+    assert l[GEN ** 23] == 1
     ow = StackBuf(2)
     if l[GEN ** 21] == 1:
         ow[0] = 0

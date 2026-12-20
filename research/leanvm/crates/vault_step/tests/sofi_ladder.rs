@@ -1,62 +1,181 @@
-//! The SoFi ladder's reference (`sofi_ladder_program`) over the Core-built ladder rows (`sofi_ladder.bin`): for each of
-//! k_route, k_route_closure and the four realized releases, the facts the pieces state (F_val, F_rv, each F_ws, each
-//! F_obj, F_tp or ERA per token, F_bal, and the computed leg's F_terms through Dc) discharge the carry to owing
-//! nothing; the same facts under an exercise whose parent bit is clear, or with an attempt above zero, do not.
+//! The SoFi ladder's reference (`sofi_ladder_program`) over the Core-built ladder rows by the routes' trader T over its
+//! real register (`sofi_ladder_trader.bin`) and the second trader U (`sofi_ladder_trader_u.bin`), whose positions'
+//! cells Core kept (`sofi_cell_*.bin`): for each realized row, the facts the pieces state (F_val, F_rv, each F_ws, each
+//! F_obj, F_tp or ERA per token, the signed leg's F_terms, F_bal, the computed leg's F_terms through Dc) and every
+//! cell the position relies on, read Final (F_cell, mark 42), discharge the carry to owing nothing; the same facts
+//! under an exercise whose parent bit is clear, or with a fact or a cell left out, do not; an attempt above zero needs
+//! its own attempt cell and leaves AttemptLive owed. A fixture trader's rows keep no cells: their carries never
+//! discharge.
 include!("common/sofi_ladder_rows.rs");
 
+use vault_step::sofi_cell_program::Finality;
+
+const CELLS: &str = "the cells the position relies on are not those proven final (F_cell)";
+
+/// The pinned set of the network T's and U's registers are on.
+fn pinned() -> D32 {
+    vector_fields(OWNER_TRADER_ESCROW).expect("T's vector")["storage_set_id"].try_into().expect("32")
+}
+
+/// The row's run with its cells replaced by `cells`.
+fn run_cells(r: &Row, carry: &ca::Carry, cells: &[Finality]) -> Result<ca::Carry, &'static str> {
+    let mut s = ld::head(&ld::Head { carry, claim: &r.claim, exercise: &r.exercise, val: &r.val, dc_terms: r.dc_terms.as_ref(), needs: &r.needs })?;
+    for (i, _) in &r.ingests {
+        s = ld::apply(&s, i)?;
+    }
+    for f in cells {
+        s = ld::apply(&s, &Ingest::Cell(f.clone()))?;
+    }
+    ld::discharge(carry, &s)
+}
+
+fn finals(r: &Row) -> Vec<Finality> {
+    r.cells.iter().map(|(f, _)| f.clone()).collect()
+}
+
+fn rows() -> Vec<(String, Row)> {
+    let mut out: Vec<(String, Row)> = TRADER_ROWS.iter().map(|n| (n.to_string(), row_trader(n))).collect();
+    out.push(("U k_route".to_string(), row_trader_u("k_route")));
+    out
+}
 
 #[test]
-fn every_ladder_row_discharges_its_carry_to_owing_nothing() {
-    for name in LADDER_ROWS {
-        let r = row(name);
+fn every_trader_row_discharges_through_its_cells() {
+    let lt = vector_fields(LADDER_TRADER).expect("the ladder vector");
+    for (name, r) in rows() {
         let k = carry_of(&r);
+        assert_eq!(k.network, pinned(), "{name}: every cell is routed over the network's pinned set");
+        let need = ld::required_cells(&ld::Head { carry: &k, claim: &r.claim, exercise: &r.exercise, val: &r.val, dc_terms: r.dc_terms.as_ref(), needs: &r.needs })
+            .expect("the cells");
+        assert_eq!(need.len(), r.cells.len(), "{name}: every cell Core read is required, and no other");
+        for (f, _) in &r.cells {
+            let kind = ld::cell_kind(&f.namespace).expect("a kind");
+            let value = (!ld::SLOT_KINDS.contains(&kind)).then_some(f.value_id);
+            assert!(need.contains(&ld::Need { kind, key: f.key, seed: f.seed, value }), "{name}: {} is required", String::from_utf8_lossy(&f.namespace));
+        }
         let out = run(&r, &k).unwrap_or_else(|why| panic!("{name}: {why}"));
         assert_eq!(out.owed, [0; 32], "{name}: owes nothing");
-        eprintln!("LD {name:16} {} facts after the head: owes nothing", r.ingests.len());
+        let cs = finals(&r);
+        eprintln!("LD {name:16} {} facts and {} cells after the head: owes nothing", r.ingests.len(), cs.len());
 
-        // Every attempt above zero: owed H(KAL || owed), never zero.
-        let mut r1 = row(name);
-        r1.claim.attempts[0].1 = 1;
+        // A cell left out.
+        for drop in 0..cs.len() {
+            let mut c = cs.clone();
+            c.remove(drop);
+            assert_eq!(run_cells(&r, &k, &c).err(), Some(CELLS), "{name}: cell {drop} left out");
+        }
+        // A cell of another key, of another set, of another seed; another claim at K_root.
+        let mut c = cs.clone();
+        c[1].key[0] ^= 1;
+        assert_eq!(run_cells(&r, &k, &c).err(), Some(CELLS), "{name}: another key");
+        let mut c = cs.clone();
+        c[0].set_id[0] ^= 1;
+        assert_eq!(run_cells(&r, &k, &c).err(), Some(CELLS), "{name}: another set");
+        let mut c = cs.clone();
+        c[0].seed[0] ^= 1;
+        assert_eq!(run_cells(&r, &k, &c).err(), Some(CELLS), "{name}: another seed");
+        let ri = cs.iter().position(|f| ld::cell_kind(&f.namespace) == Some(ld::CELL_ROOT)).expect("the root cell");
+        let mut c = cs.clone();
+        c[ri].value_id[0] ^= 1;
+        assert_eq!(run_cells(&r, &k, &c).err(), Some(CELLS), "{name}: another claim at K_root");
+        // Another namespace: the root cell's reading stated as the fulfillment cell's.
+        let mut c = cs.clone();
+        c[ri].namespace = ld::CELL_NAMESPACES[ld::CELL_FULFILLMENT as usize].to_vec();
+        assert_eq!(run_cells(&r, &k, &c).err(), Some(CELLS), "{name}: another namespace");
+        // A namespace of no kind, a refusal owed.
+        let mut c = cs.clone();
+        c[ri].namespace = b"DSM/sofi/no-such-cell/v1".to_vec();
+        assert_eq!(run_cells(&r, &k, &c).err(), Some("F_cell is of no cell kind the ladder reads"), "{name}");
+        let mut c = cs.clone();
+        c[ri].refused_owed.push([9; 32]);
+        assert_eq!(run_cells(&r, &k, &c).err(), Some("F_cell owes refusals"), "{name}");
+        // A cell taken twice.
+        let mut c = cs.clone();
+        c.push(cs[0].clone());
+        assert_eq!(run_cells(&r, &k, &c).err(), Some(CELLS), "{name}: a cell twice");
+
+        // An attempt above zero: the leg's attempt cell is K^(1); with a reading of it the carry owes AttemptLive's
+        // H(KAL || owed), never zero; with K^(0)'s reading, no discharge.
+        let mut r1 = r.clone();
+        r1.claim.attempts.iter_mut().find(|a| a.0 == r.claim.legs[0].vault_id).expect("leg 0's attempt").1 = 1;
         let att = ld::leg_attempts(&r1.claim).expect("each leg's attempt");
         r1.claim.attempts_digest = ld::attempts_digest(&r1.claim, &att);
         let k1 = carry_of(&r1);
-        let o1 = run(&r1, &k1).expect("the ladder runs").owed;
+        assert_eq!(run(&r1, &k1).err(), Some(CELLS), "{name}: K^(0)'s reading for an attempt at 1");
+        let l0 = &r.claim.legs[0];
+        let mut c1 = cs.clone();
+        let ai = c1.iter().position(|f| f.key == ld::attempt_key(&l0.vault_id, &l0.parent_root, 0)).expect("leg 0's attempt cell");
+        c1[ai].key = ld::attempt_key(&l0.vault_id, &l0.parent_root, 1);
+        let o1 = run_cells(&r1, &k1, &c1).expect("the ladder runs").owed;
         assert_eq!(o1, ld::kal(&k1.owed), "{name}: AttemptLive");
         assert_ne!(o1, [0; 32], "{name}: AttemptLive");
         // F's attempts digest not over P's legs: no head.
-        let mut r4 = row(name);
+        let mut r4 = r.clone();
         r4.claim.attempts_digest[0] ^= 1;
         assert_eq!(run(&r4, &carry_of(&r4)).err(), Some("F's attempts are not over P's legs (Core: conformance item 4)"), "{name}");
         // The exercise's parent bit clear (Core: ParentReferenceNotInClosure): F_val's FP_op is no longer P*'s.
-        let mut r2 = row(name);
+        let mut r2 = r.clone();
         r2.exercise.parent_in_closure = false;
         let k2 = carry_of(&r2);
         assert_eq!(run(&r2, &k2).err(), Some("F_val's operation is not P's and P(E)'s (FP_op)"), "{name}: bit 0");
-        // ... and F_val made with the member bit clear is not Valid.
-        let op = vp::op_of(vector_fields(LADDER).unwrap()[format!("{name}_in").as_str()], false).unwrap();
-        let ev = vp::ev_of(vector_fields(LADDER).unwrap()[format!("{name}_ev").as_str()]).unwrap();
-        r2.val = vp::walk(&op, &ev, &r2.claim.fulfillment_id, None).1;
-        assert_eq!(r2.val.outcome, vp::Outcome::Invalid(5), "{name}: ParentReferenceNotInClosure");
-        assert_eq!(run(&r2, &k2).err(), Some("F_val is not Valid"), "{name}: bit 0, F_val's own");
-        // A fact left out, or one taken twice: no discharge.
+        // ... and F_val made with the member bit clear is not Valid (T's rows only: U's ladder vector is its own).
+        if !name.starts_with('U') {
+            let op = vp::op_of(lt[format!("{name}_in").as_str()], false).unwrap();
+            let ev = vp::ev_of(lt[format!("{name}_ev").as_str()]).unwrap();
+            r2.val = vp::walk(&op, &ev, &r2.claim.fulfillment_id, None).1;
+            assert_eq!(r2.val.outcome, vp::Outcome::Invalid(5), "{name}: ParentReferenceNotInClosure");
+            assert_eq!(run(&r2, &k2).err(), Some("F_val is not Valid"), "{name}: bit 0, F_val's own");
+        }
+        // A fact left out: no discharge.
         for drop in 0..r.ingests.len() {
-            let mut r3 = row(name);
+            let mut r3 = r.clone();
             r3.ingests.remove(drop);
             assert!(run(&r3, &k).is_err(), "{name}: fact {drop} left out");
         }
     }
 }
 
-/// The signed escrow leg (`sofi_release_signed.bin`, `sofi_ladder_signed.bin`): each release Core realizes over O's
-/// signed escrow vault o6 discharges its carry through the signed terms arm (F_terms of o6's terms queried at the
-/// release's outcome, taken by F_bal); o7's terms in their place (a-win decided by 0xE3, not 0xE1: another address
-/// and K_verdict) are refused at their ingest, their K_verdict not the carry's Dv; a carry stating o7's Dv has o6's
-/// terms refused there; and o6's terms queried at the other outcome are refused at their ingest.
+/// The computed leg's cells: after a Withdraw (r_void) the match cell is not required, and a match cell taken there
+/// (r_a_wins', the same vault's match cell) is refused; a head over other start or match ids than E64's is refused.
+#[test]
+fn the_computed_legs_start_and_match_cells() {
+    let rv = row_trader("r_void");
+    let ra = row_trader("r_a_wins");
+    let kv = carry_of(&rv);
+    assert_eq!(rv.needs.duel.map(|d| d.1), Some(None), "r_void: a Withdraw, no match id");
+    let m = ra.cells.iter().find(|(f, _)| ld::cell_kind(&f.namespace) == Some(ld::CELL_MATCH)).expect("r_a_wins' match cell").0.clone();
+    let mut c = finals(&rv);
+    assert!(run_cells(&rv, &kv, &c).is_ok());
+    c.push(m);
+    assert_eq!(run_cells(&rv, &kv, &c).err(), Some(CELLS), "r_void: a match cell after a Withdraw");
+    let ka = carry_of(&ra);
+    let mut rx = ra.clone();
+    rx.needs.duel = rx.needs.duel.map(|(s, m)| ([s[0] ^ 1; 32], m));
+    assert_eq!(run(&rx, &ka).err(), Some("the start and match cells are not the carry's (E64)"));
+    let mut ry = ra.clone();
+    ry.needs.duel = ry.needs.duel.map(|(s, _)| (s, None));
+    assert_eq!(run(&ry, &ka).err(), Some("the start and match cells are not the carry's (E64)"));
+}
+
+/// A fixture trader's rows keep no cells: the facts alone do not discharge their carries.
+#[test]
+fn a_fixture_traders_rows_never_discharge() {
+    for name in LADDER_ROWS.iter().chain(SIGNED_ROWS.iter()) {
+        let r = row(name);
+        assert!(r.cells.is_empty());
+        assert_eq!(run(&r, &carry_of(&r)).err(), Some(CELLS), "{name}");
+    }
+}
+
+/// The signed escrow leg by T (`sofi_release_trader.bin` over o8): o10's terms in place of o8's are refused at their
+/// ingest (their K_verdict not the carry's Dv); a carry stating o10's Dv has no head while the verdict cell named is
+/// o8's, and with o10's named o8's terms are refused at their ingest; o8's terms queried at the other outcome are
+/// refused at their ingest.
 #[test]
 fn each_signed_release_discharges_through_the_terms_arm() {
-    let o = vector_fields(OWNER_SIGNED).expect("the owner's vector");
-    for name in SIGNED_ROWS {
-        let r = row(name);
+    let o = vector_fields(OWNER_TRADER_ESCROW).expect("the owner's vector");
+    for name in ["s_a_win", "s_b_win"] {
+        let r = row_trader(name);
         assert!(r.dc_terms.is_none(), "{name}: no computed leg");
         let k = carry_of(&r);
         assert_eq!(k.dc, [0; 32], "{name}");
@@ -64,18 +183,21 @@ fn each_signed_release_discharges_through_the_terms_arm() {
         assert_eq!(out.owed, [0; 32], "{name}: owes nothing");
         let ti = r.ingests.iter().position(|(i, _)| matches!(i, Ingest::Terms { .. })).expect("the terms' ingest");
         let (Ingest::Terms { vault, .. }, Src::Terms(_, label)) = r.ingests[ti].clone() else { unreachable!() };
-        let mut r7 = r.clone();
-        let f7 = tp::resolve(&tp::read_bytes(o["o7_terms"]), &label).expect("o7's terms");
+        let f10 = tp::resolve(&tp::read_bytes(o["o10_terms"]), &label).expect("o10's terms");
         assert_ne!(k.verdict, [0; 32], "{name}: the carry's Dv");
-        let k7 = vault_step::sofi_carry_program::Carry { verdict: vault_step::sofi_ladder_program::verdict_digest(&f7), ..k.clone() };
-        r7.ingests[ti].0 = Ingest::Terms { f: f7, vault, bal: true };
         let dv = "the carry's verdict digest (Dv) is not the signed terms' K_verdict and query";
-        assert_eq!(run(&r7, &k).err(), Some(dv), "{name}: o7's terms");
-        assert_eq!(run(&r, &k7).err(), Some(dv), "{name}: a carry stating o7's Dv");
+        let mut r10 = r.clone();
+        r10.ingests[ti].0 = Ingest::Terms { f: f10.clone(), vault, bal: true };
+        assert_eq!(run(&r10, &k).err(), Some(dv), "{name}: o10's terms");
+        let k10 = vault_step::sofi_carry_program::Carry { verdict: vault_step::sofi_ladder_program::verdict_digest(&f10), ..k.clone() };
+        assert_eq!(run(&r, &k10).err(), Some("the verdict cell is not the carry's (Dv)"), "{name}: a carry stating o10's Dv");
+        let mut rh = r.clone();
+        rh.needs.signed = Some(f10.clone());
+        assert_eq!(run(&rh, &k10).err(), Some(dv), "{name}: a carry stating o10's Dv, o8's terms");
         let other: &[u8] = if label.as_slice() == b"a-win" { b"b-win" } else { b"a-win" };
         let mut ro = r.clone();
-        ro.ingests[ti].0 = Ingest::Terms { f: tp::resolve(&tp::read_bytes(o["o6_terms"]), other).expect("o6's terms"), vault, bal: true };
+        ro.ingests[ti].0 = Ingest::Terms { f: tp::resolve(&tp::read_bytes(o["o8_terms"]), other).expect("o8's terms"), vault, bal: true };
         assert_eq!(run(&ro, &k).err(), Some("the release's outcome is not the terms' query"), "{name}: the other outcome");
-        eprintln!("LD {name:16} {} facts after the head: owes nothing; o7's terms and the other query refused", r.ingests.len());
+        eprintln!("LD {name:16} {} facts after the head: owes nothing; o10's terms and the other query refused", r.ingests.len());
     }
 }

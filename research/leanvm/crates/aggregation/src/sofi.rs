@@ -149,6 +149,8 @@ pub struct LadderHeadWork<'a> {
     pub exercise: &'a xp::Resolved,
     pub val: &'a vp::Resolved,
     pub dc_terms: Option<&'a tp::Resolved>,
+    /// What names the cells the position relies on beyond these (`ld::Needs`).
+    pub needs: &'a ld::Needs,
     /// The children's indices: the carry, F_val's whole run.
     pub children: [usize; 2],
 }
@@ -603,6 +605,23 @@ pub(crate) fn hints(
 
 #[cfg(test)]
 thread_local! {
+    /// The cell kind the next F_cell ingests this thread hints claim, whatever F_cell's namespace: what a prover that
+    /// forges an F_cell's kind hints, for a test to see the guest refuse it.
+    pub(crate) static CELL_KIND_CLAIMED: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn cell_kind_claimed() -> Option<u8> {
+    CELL_KIND_CLAIMED.get()
+}
+
+#[cfg(not(test))]
+fn cell_kind_claimed() -> Option<u8> {
+    None
+}
+
+#[cfg(test)]
+thread_local! {
     /// The next carry this thread hints skips the reference's comparisons: what a prover that forges a carry hints, for
     /// a test to see the guest refuse it.
     pub(crate) static CARRY_UNCHECKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -700,7 +719,7 @@ fn ladder_head_hints(
     child_economic: &[Option<EconomicStatement>],
     push: &mut dyn FnMut(&str, Vec<F128>),
 ) -> Result<EconomicStatement, AggregateError> {
-    let head = ld::Head { carry: w.carry, claim: w.claim, exercise: w.exercise, val: w.val, dc_terms: w.dc_terms };
+    let head = ld::Head { carry: w.carry, claim: w.claim, exercise: w.exercise, val: w.val, dc_terms: w.dc_terms, needs: w.needs };
     let state = match ld::head(&head) {
         Ok(s) => s,
         Err(why) if !unchecked_now() => return Err(AggregateError::InvalidInput(why)),
@@ -747,6 +766,7 @@ fn ladder_forged_head(w: &ld::Head<'_>) -> ld::State {
         genesis: w.claim.genesis,
         device: w.claim.device,
         verdict: w.carry.verdict,
+        cells: ld::required_cells(w).map_or(one, |n| n.iter().fold(one, |p, c| p * (z + ld::cell_element(al, &w.carry.network, c)))),
     }
 }
 
@@ -760,6 +780,7 @@ fn ingest_kind(i: &ld::Ingest) -> Option<EconomicKind> {
         ld::Ingest::Tp { .. } => EconomicKind::SofiTokenPolicySegment,
         ld::Ingest::Era { .. } => return None,
         ld::Ingest::Bal { .. } => EconomicKind::SofiBalancesSegment,
+        ld::Ingest::Cell(_) => EconomicKind::SofiCellSegment,
     })
 }
 
@@ -788,7 +809,10 @@ fn ladder_ingest_hints(
     }
     slot_flags(push, [false; 7], [false, true, false]);
     let ix = crate::cells::count(w.children.0);
-    for (name, v) in ld::ingest_hints(w.ingest, ix, w.children.1.map(crate::cells::count)) {
+    for (name, mut v) in ld::ingest_hints(w.ingest, ix, w.children.1.map(crate::cells::count)) {
+        if let (true, Some(kind)) = (name == "ld_cek", cell_kind_claimed()) {
+            v = vec![vault_step::program::gp(u64::from(kind))];
+        }
         push(&name, v);
     }
     Ok(ladder_statement(&next))
@@ -1459,6 +1483,17 @@ pub fn rv<P: Prover>(input: &rp::RvIn, fid: &D32) -> Result<(rp::Resolved, Proof
 /// entries before its copy: a delay, never a weaker reading).
 pub fn cell<P: Prover>(r: &cep::Reading) -> Result<(cep::Finality, cep::Plan, Proofs), AggregateError> {
     let fin = cep::reading(r).map_err(|e| AggregateError::InvalidInput(e.0))?;
+    let (plan, out) = cell_planned::<P>(r)?;
+    Ok((fin, plan, out))
+}
+
+/// A prover's claimed read of a cell, the reference's reading not checked first (the program's own constraints decide
+/// it): for a test to see the cell program refuse a read Core does not read Final.
+pub fn cell_claimed<P: Prover>(r: &cep::Reading) -> Result<(cep::Plan, Proofs), AggregateError> {
+    cell_planned::<P>(r)
+}
+
+fn cell_planned<P: Prover>(r: &cep::Reading) -> Result<(cep::Plan, Proofs), AggregateError> {
     let plan = cep::Plan::planned(r).ok_or(AggregateError::InvalidInput("a read the cell program does not read"))?;
     let fact = plan.fact();
     let mut out = Proofs { parts: vec![], proofs: vec![], fact, stats: vec![] };
@@ -1469,5 +1504,5 @@ pub fn cell<P: Prover>(r: &cep::Reading) -> Result<(cep::Finality, cep::Plan, Pr
         let kids = run.take().into_iter().collect();
         run = Some(node::<P>(&mut out, Part::Extends(index), kids, SofiWork::Cell(&seg))?);
     }
-    Ok((fin, plan, out))
+    Ok((plan, out))
 }

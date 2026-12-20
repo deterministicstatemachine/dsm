@@ -18,14 +18,21 @@
 //!   It states the carry with owed zero when every attempt is zero, else owed `H(KAL || owed)` (AttemptLive, never
 //!   zero).
 //!
+//! Cells (mark 42): the head also names every cell Core relies on for the position ([`required_cells`]) and starts
+//! the cells owed (state cell 23) at the product of their elements; an ingest node taking F_cell's whole run
+//! (`Ingest::Cell`) divides its element out; the discharge requires none owed. The fulfillment cell's and the verdict
+//! cell's value ids are slots ([`SLOT_KINDS`]).
+//!
 //! The ladder state (mark 41, cells after mark and cell 1): 2 owed, 4 the anchor (the carry's, by which the
 //! discharge finds it), 6 z, 7 al, 8 acc, 9 F_val's FP_ev, 10 g^branch, 11 F_val's outcome element, 12 P_0, 13 P_1,
 //! 14 g^cores, 15 objects required, 16 supplied, 17 F_bal's facts (its list), 18 facts supplied, 19 F_rv taken, 20
-//! F_bal taken, 21 every attempt zero, 22 g^legs, 24 the balances digest, 26 G, 28 DevID; zeros at 23 and from 30.
+//! F_bal taken, 21 every attempt zero, 22 g^legs, 23 the cells owed, 24 the balances digest, 26 G, 28 DevID, 30 the
+//! carry's Dv; zeros from 32.
 use crate::program::{cells, gp, literal};
 use crate::reference::{D32, h};
 use crate::sofi_bal_program as bl;
 use crate::sofi_carry_program as ca;
+use crate::sofi_cell_program as sc;
 use crate::sofi_claim_program as claim;
 use crate::sofi_exercise_program as exercise;
 use crate::sofi_object_program as obj;
@@ -115,7 +122,32 @@ pub fn placeholders() -> BTreeMap<String, String> {
     out.extend(pair("LD_KKAL", &h(TAG_KAL, &[])));
     out.extend(pair("LD_ERA", &era()));
     out.extend(pair("LD_EMPTY", blake3::hash(&[]).as_bytes()));
+    out.extend(pair("LD_KCE", &h(sc::TAG_FACT, &[])));
+    let list = |cs: Vec<F128>| format!("[{}]", cs.into_iter().map(literal).collect::<Vec<_>>().join(", "));
+    out.insert("LD_NS_PLACEHOLDER".to_string(), list(CELL_NAMESPACES.iter().flat_map(|n| cells(blake3::hash(n).as_bytes())).collect()));
+    for (name, tag) in [
+        ("LD_TRK", TAG_ROOT_KEY),
+        ("LD_TPS", TAG_POSITION_SEED),
+        ("LD_TFK", TAG_FUL_KEY),
+        ("LD_TSC", crate::reference::TAG_SUCC_CELL_V2),
+        ("LD_TSA", TAG_SUCC_ATTEMPT),
+        ("LD_TSS", TAG_STORAGE_SEED),
+        ("LD_TKS", crate::sofi_duel_program::TAG_START),
+        ("LD_TST", TAG_START_SEED),
+        ("LD_TMS", TAG_MATCH_SEED),
+        ("LD_TVS", TAG_VERDICT_SEED),
+    ] {
+        out.insert(format!("{name}_PLACEHOLDER"), list(tag_cells(tag)));
+    }
     out
+}
+
+/// A tag and its zero byte, zero-padded to whole cells, as the guest's `ld_th` takes it.
+pub fn tag_cells(tag: &[u8]) -> Vec<F128> {
+    let mut b = tag.to_vec();
+    b.push(0);
+    b.resize(b.len().div_ceil(16) * 16, 0);
+    b.chunks(16).map(crate::program::cell).collect()
 }
 
 /// Dv, a signed escrow leg's verdict digest (the carry's cells 36-37): the plain BLAKE3 of nine 16-byte cells, the
@@ -306,6 +338,9 @@ pub struct State {
     pub device: D32,
     /// The carry's Dv (cells 30-31).
     pub verdict: D32,
+    /// Cell 23: the cells still owed, the product of `(z + cell_element)` over the cells the head requires, divided by
+    /// each cell an F_cell proves final (mark 42, `Ingest::Cell`); the discharge requires it to be one.
+    pub cells: F128,
 }
 
 impl State {
@@ -316,7 +351,7 @@ impl State {
         v.extend([self.z, self.al, self.acc, self.fp_ev, self.gbranch, self.outcome]);
         v.extend(self.products);
         v.extend([self.gcores, self.r_obj, self.s_obj, self.r_bal, self.s_bal]);
-        v.extend([int(u64::from(self.rv)), int(u64::from(self.bal)), int(u64::from(self.az)), self.glegs, zero()]);
+        v.extend([int(u64::from(self.rv)), int(u64::from(self.bal)), int(u64::from(self.az)), self.glegs, self.cells]);
         for d in [&self.balances, &self.genesis, &self.device, &self.verdict] {
             v.extend(cells(d));
         }
@@ -333,6 +368,8 @@ pub struct Head<'a> {
     pub exercise: &'a exercise::Resolved,
     pub val: &'a vp::Resolved,
     pub dc_terms: Option<&'a tp::Resolved>,
+    /// What the head needs beyond these to name the cells the position relies on.
+    pub needs: &'a Needs,
 }
 
 /// The DLV folds' items in cells: per core the vault, pre-root, post root, relationships' cell, fold cell.
@@ -397,6 +434,7 @@ pub fn head(w: &Head<'_>) -> Result<State, Refused> {
         s_obj = z + esc_element(al, &t.address, &c.legs[0].vault_id);
         s_bal = z + bal_element(al, &k.dc);
     }
+    let owed_cells = required_cells(w)?.iter().fold(one(), |p, n| p * (z + cell_element(al, &k.network, n)));
     Ok(State {
         owed: k.owed,
         anchor: k.anchor,
@@ -420,6 +458,7 @@ pub fn head(w: &Head<'_>) -> Result<State, Refused> {
         genesis: c.genesis,
         device: c.device,
         verdict: k.verdict,
+        cells: owed_cells,
     })
 }
 
@@ -439,6 +478,8 @@ pub enum Ingest {
     Era { vault: D32 },
     /// F_bal and the facts it took, in order.
     Bal { f: bl::Resolved, list: Vec<D32> },
+    /// F_cell (mark 42): a cell the position relies on, read Final.
+    Cell(sc::Finality),
 }
 
 /// Every comparison an ingest node makes, in the guest's order, and the state after it.
@@ -497,6 +538,14 @@ pub fn apply(s: &State, i: &Ingest) -> Result<State, Refused> {
             }
         }
         Ingest::Tp { .. } | Ingest::Era { .. } => {}
+        Ingest::Cell(f) => {
+            if !f.refused_owed.is_empty() {
+                return Err("F_cell owes refusals");
+            }
+            if cell_kind(&f.namespace).is_none() {
+                return Err("F_cell is of no cell kind the ladder reads");
+            }
+        }
         Ingest::Bal { f, list } => {
             if f.genesis != s.genesis || f.device != s.device || f.items != s.balances || s.bal {
                 return Err("F_bal is not of P's trader over the exercise's balances");
@@ -572,6 +621,12 @@ pub fn apply_unchecked(s: &State, i: &Ingest) -> State {
             n.r_bal = list.iter().fold(one(), |p, d| p * (z + bal_element(al, d)));
             n.bal = true;
         }
+        Ingest::Cell(f) => {
+            // A namespace of no kind: the guest has no arm for it (the reference refuses it in `apply`).
+            let kind = cell_kind(&f.namespace).unwrap_or(0);
+            let need = Need { kind, key: f.key, seed: f.seed, value: (!SLOT_KINDS.contains(&kind)).then_some(f.value_id) };
+            n.cells = s.cells * (z + cell_element(al, &f.set_id, &need)).inv();
+        }
     }
     n
 }
@@ -592,6 +647,9 @@ pub fn discharge(k: &ca::Carry, s: &State) -> Result<ca::Carry, Refused> {
     }
     if !s.rv || !s.bal {
         return Err("F_rv and F_bal are taken");
+    }
+    if s.cells != one() {
+        return Err("the cells the position relies on are not those proven final (F_cell)");
     }
     let mut out = k.clone();
     out.owed = if s.az { [0; 32] } else { kal(&k.owed) };
@@ -632,6 +690,190 @@ pub fn kal(owed: &D32) -> D32 {
     plain(&cs)
 }
 
+// ── the cells the position relies on (mark 42's F_cell, `Ingest::Cell`) ─────────────────────────────────────────
+
+/// The cell kinds, by index: the fulfillment cell `K_ful(q)`, the root cell `K_root(q)`, a leg's attempt cell, the
+/// computed escrow's start and match cells, the signed escrow's verdict cell. Each is the namespace Core routes it in.
+pub const CELL_NAMESPACES: [&[u8]; 6] = [
+    b"DSM/sofi/fulfillment/v1",
+    b"DSM/trader-economic-root-register-key/v1",
+    b"DSM/sofi/succ-cell/v2",
+    b"DSM/escrow/computed-start/v1",
+    b"DSM/escrow/computed-match/v1",
+    b"DSM/escrow/verdict-cell/v1",
+];
+pub const CELL_FULFILLMENT: u8 = 0;
+pub const CELL_ROOT: u8 = 1;
+pub const CELL_ATTEMPT: u8 = 2;
+pub const CELL_START: u8 = 3;
+pub const CELL_MATCH: u8 = 4;
+pub const CELL_VERDICT: u8 = 5;
+/// The kinds whose value id the ladder does not bind yet: their element carries zeros in its place (a named slot).
+/// - the verdict cell: the verdict reader (mark 43, feat/sofi-verdict) states the verdict's entry id; binding it to
+///   the cell's value id lands with that merge;
+/// - the fulfillment cell: its value is F's envelope, which F_claim holds inside the root claim's bytes but does not
+///   state the entry id of; binding it needs F_claim (mark 16) to state `entry_digest(F's envelope)`.
+/// The cell is required all the same: its key, seed and set are bound, and its finality is proven.
+pub const SLOT_KINDS: [u8; 2] = [CELL_FULFILLMENT, CELL_VERDICT];
+/// A cell's element's tag, outside piece 4's and the ladder's other tags.
+pub const TAG_CELL: u64 = 53;
+
+pub const TAG_ROOT_KEY: &[u8] = b"DSM/trader-economic-root-register-key/v1";
+pub const TAG_POSITION_SEED: &[u8] = b"DSM/economic/position-seed/v1";
+pub const TAG_FUL_KEY: &[u8] = b"DSM/sofi/fulfillment/v1";
+pub const TAG_SUCC_ATTEMPT: &[u8] = b"DSM/sofi/succ-attempt/v1";
+pub const TAG_STORAGE_SEED: &[u8] = b"DSM/sofi/storage-seed/v4";
+pub const TAG_START_SEED: &[u8] = b"DSM/escrow/computed-start-seed/v1";
+pub const TAG_MATCH_SEED: &[u8] = b"DSM/escrow/computed-match-seed/v1";
+pub const TAG_VERDICT_SEED: &[u8] = b"DSM/escrow/verdict-seed/v1";
+
+/// The kind of a cell by its namespace.
+pub fn cell_kind(namespace: &[u8]) -> Option<u8> {
+    CELL_NAMESPACES.iter().position(|n| *n == namespace).map(|k| k as u8)
+}
+
+/// `K_root(q) = H(root-register-key ‖ G ‖ DevID ‖ u64be(q))` (Core's `economic_root_register_key`).
+pub fn root_key(g: &D32, d: &D32, q: u64) -> D32 {
+    h(TAG_ROOT_KEY, &[g, d, &q.to_be_bytes()])
+}
+
+/// `K_ful(q) = H(fulfillment ‖ G ‖ DevID ‖ u64be(q))` (Core's `fulfillment_register_key`).
+pub fn ful_key(g: &D32, d: &D32, q: u64) -> D32 {
+    h(TAG_FUL_KEY, &[g, d, &q.to_be_bytes()])
+}
+
+/// `s(q) = H(position-seed ‖ G ‖ DevID ‖ u64be(q) ‖ R_p)`: both position cells' seed (Core's `position_seed`).
+pub fn position_seed(g: &D32, d: &D32, q: u64, root_prev: &D32) -> D32 {
+    h(TAG_POSITION_SEED, &[g, d, &q.to_be_bytes(), root_prev])
+}
+
+/// `K^(a)` of a leg's vault at its parent root (Core's `successor_attempt_key`).
+pub fn attempt_key(vault: &D32, parent_root: &D32, attempt: u64) -> D32 {
+    let base = h(crate::reference::TAG_SUCC_CELL_V2, &[vault, parent_root]);
+    if attempt == 0 { base } else { h(TAG_SUCC_ATTEMPT, &[&base, &attempt.to_be_bytes()]) }
+}
+
+/// `s_{v,n} = H(storage-seed/v4 ‖ v ‖ R_n)`: an attempt cell's seed (Core's `storage_seed`).
+pub fn storage_seed(vault: &D32, parent_root: &D32) -> D32 {
+    h(TAG_STORAGE_SEED, &[vault, parent_root])
+}
+
+/// One cell the ladder requires: its kind, key, seed and the value id it must hold (`None` for a slot kind).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Need {
+    pub kind: u8,
+    pub key: D32,
+    pub seed: D32,
+    pub value: Option<D32>,
+}
+
+/// What the head takes beyond the carry, the claim, the exercise, F_val and Dc to name the cells: the computed leg's
+/// start and match cells' entry ids (the match's `None` after a Withdraw), which the carry's E64 (cell 27) holds; the
+/// signed leg's terms, whose K_verdict and query the carry's Dv (cells 36-37) holds.
+#[derive(Clone, Debug, Default)]
+pub struct Needs {
+    pub duel: Option<(D32, Option<D32>)>,
+    pub signed: Option<tp::Resolved>,
+}
+
+/// The cell element (tag 53): g^kind, the pinned set's id, the key, the seed, the value id (zeros for a slot kind).
+pub fn cell_element(al: F128, set: &D32, n: &Need) -> F128 {
+    let mut e = vec![int(TAG_CELL), gp(u64::from(n.kind))];
+    for d in [set, &n.key, &n.seed, &n.value.unwrap_or([0; 32])] {
+        e.extend(cells(d));
+    }
+    horner(al, &e)
+}
+
+/// F_cell's 14 cells as `Plan::fact` hashes them: its key, the set's id, the namespace's plain BLAKE3, the key, the
+/// seed, the value's entry id, the refusals owed (zeros: none).
+pub fn cell_fact_cells(f: &sc::Finality) -> Vec<F128> {
+    let mut v = cells(&h(sc::TAG_FACT, &[])).to_vec();
+    for d in [&f.set_id, blake3::hash(&f.namespace).as_bytes(), &f.key, &f.seed, &f.value_id, &[0u8; 32]] {
+        v.extend(cells(d));
+    }
+    v
+}
+
+pub fn cell_fact(f: &sc::Finality) -> D32 {
+    plain(&cell_fact_cells(f))
+}
+
+/// The computed leg's outcome element (E64, the carry's cell 27 factor): the vault, the label (as the terms' query
+/// cells), K_start, the start's and match's entry ids.
+pub fn e64(al: F128, vault: &D32, t: &tp::Resolved, start: &D32, matched: &D32) -> F128 {
+    let mut e = vec![int(ca::TAG_OUTCOME_ELEMENT)];
+    e.extend(cells(vault));
+    e.extend_from_slice(&t.fact_cells()[10..15]);
+    for d in [&crate::sofi_duel_program::start_cell(&t.k_verdict), start, matched] {
+        e.extend(cells(d));
+    }
+    horner(al, &e)
+}
+
+/// Every cell Core relies on for the position, with each comparison the head makes to name them, in the guest's
+/// order: K_ful(q) and K_root(q) of the trader at q routed from the root before (the root cell holding the claim's
+/// cell-entry id, cell 30); each leg's attempt cell at its attempt (holding the exercise, cell 16); for the computed
+/// leg the start cell (K_start from the terms' K_match) and, after a Start, the match cell, their ids E64's (cell 27);
+/// for the signed leg the verdict cell (K_verdict, Dv's).
+pub fn required_cells(w: &Head<'_>) -> Result<Vec<Need>, Refused> {
+    let (k, c) = (w.carry, w.claim);
+    let [_, al] = cells(&k.manifest);
+    let z = cells(&k.manifest)[0];
+    let (g, d, q) = (&k.genesis, &k.device, k.position);
+    let s = position_seed(g, d, q, &k.root_prev);
+    let mut out = vec![
+        Need { kind: CELL_FULFILLMENT, key: ful_key(g, d, q), seed: s, value: None },
+        Need { kind: CELL_ROOT, key: root_key(g, d, q), seed: s, value: Some(k.claim) },
+    ];
+    let att = leg_attempts(c)?;
+    for (l, a) in c.legs.iter().zip(att) {
+        out.push(Need { kind: CELL_ATTEMPT, key: attempt_key(&l.vault_id, &l.parent_root, a), seed: storage_seed(&l.vault_id, &l.parent_root), value: Some(k.operation) });
+    }
+    let p2 = cells(&k.links)[1];
+    if k.dc != [0; 32] {
+        let t = w.dc_terms.ok_or("Dc names an F_terms not held")?;
+        let (start, matched) = w.needs.duel.ok_or("a computed leg names its start and match cells")?;
+        if p2 != z + e64(al, &c.legs[0].vault_id, t, &start, &matched.unwrap_or([0; 32])) {
+            return Err("the start and match cells are not the carry's (E64)");
+        }
+        let ks = crate::sofi_duel_program::start_cell(&t.k_verdict);
+        out.push(Need { kind: CELL_START, key: ks, seed: h(TAG_START_SEED, &[&ks]), value: Some(start) });
+        if let Some(m) = matched {
+            out.push(Need { kind: CELL_MATCH, key: t.k_verdict, seed: h(TAG_MATCH_SEED, &[&t.k_verdict]), value: Some(m) });
+        }
+    } else if p2 != one() {
+        return Err("a computed leg's E64 without Dc");
+    }
+    if k.verdict != [0; 32] {
+        let t = w.needs.signed.as_ref().ok_or("a signed leg names its verdict cell")?;
+        if verdict_digest(t) != k.verdict {
+            return Err("the verdict cell is not the carry's (Dv)");
+        }
+        out.push(Need { kind: CELL_VERDICT, key: t.k_verdict, seed: h(TAG_VERDICT_SEED, &[&t.k_verdict]), value: None });
+    }
+    Ok(out)
+}
+
+/// The head's hints for the cells (`ld_head`): the computed leg's start and match ids and whether it was withdrawn;
+/// the signed leg's K_verdict, query cells and g^len.
+pub fn cells_hints(w: &Head<'_>) -> Vec<(String, Vec<F128>)> {
+    let mut out = vec![];
+    if w.carry.dc != [0; 32] {
+        let (s, m) = w.needs.duel.unwrap_or(([0; 32], None));
+        let mut v = cells(&s).to_vec();
+        v.extend(cells(&m.unwrap_or([0; 32])));
+        out.push(("ld_cdid".to_string(), v));
+        out.push(("ld_cwd".to_string(), vec![int(u64::from(m.is_none()))]));
+    }
+    let sg = w.carry.verdict != [0; 32];
+    out.push(("ld_csg".to_string(), vec![int(u64::from(sg))]));
+    if let (true, Some(t)) = (sg, w.needs.signed.as_ref()) {
+        out.push(("ld_cver".to_string(), t.fact_cells()[8..15].to_vec()));
+    }
+    out
+}
+
 // ── hints ────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 /// The head's hints (`ld_head`), the children's indices (the carry, F_val's run) given.
@@ -659,6 +901,7 @@ pub fn head_hints(w: &Head<'_>, children: [F128; 2]) -> Vec<(String, Vec<F128>)>
     out.push(("ld_att".to_string(), att));
     out.push(("ld_aswap".to_string(), vec![int(u64::from(attempts_swapped(c)))]));
     out.push(("ld_az".to_string(), vec![int(u64::from(c.attempts.iter().all(|a| a.1 == 0)))]));
+    out.extend(cells_hints(w));
     out
 }
 
@@ -672,6 +915,7 @@ fn arm(i: &Ingest) -> usize {
         Ingest::Tp { .. } => 4,
         Ingest::Era { .. } => 5,
         Ingest::Bal { .. } => 6,
+        Ingest::Cell(_) => 7,
     }
 }
 
@@ -685,6 +929,7 @@ pub fn fact_of(i: &Ingest) -> Option<D32> {
         Ingest::Tp { f, .. } => f.fact(),
         Ingest::Era { .. } => return None,
         Ingest::Bal { f, .. } => f.fact(),
+        Ingest::Cell(f) => cell_fact(f),
     })
 }
 
@@ -698,15 +943,16 @@ pub fn fact_mark(i: &Ingest) -> Option<u64> {
         Ingest::Tp { .. } => 27,
         Ingest::Era { .. } => return None,
         Ingest::Bal { .. } => bl::MARK,
+        Ingest::Cell(_) => 42,
     })
 }
 
 /// An ingest node's hints (`ld_ingest`), the children's indices (the ladder state, the fact's run) given.
 pub fn ingest_hints(i: &Ingest, prev: F128, fact: Option<F128>) -> Vec<(String, Vec<F128>)> {
-    let mut bits = vec![zero(); 7];
+    let mut bits = vec![zero(); 8];
     bits[arm(i)] = one();
     let mut out: Vec<(String, Vec<F128>)> =
-        ["ld_irv", "ld_iws", "ld_iob", "ld_ite", "ld_itp", "ld_iera", "ld_ibal"].iter().zip(bits).map(|(n, b)| (n.to_string(), vec![b])).collect();
+        ["ld_irv", "ld_iws", "ld_iob", "ld_ite", "ld_itp", "ld_iera", "ld_ibal", "ld_ice"].iter().zip(bits).map(|(n, b)| (n.to_string(), vec![b])).collect();
     out.push(("ld_prev".to_string(), vec![prev]));
     if let Some(x) = fact {
         out.push(("ld_fact".to_string(), vec![x]));
@@ -752,6 +998,10 @@ pub fn ingest_hints(i: &Ingest, prev: F128, fact: Option<F128>) -> Vec<(String, 
             l.resize(2 * BMAX, zero());
             out.push(("ld_bl".to_string(), l));
             out.push(("ld_bm".to_string(), (0..BMAX).map(|j| int(u64::from(j < list.len()))).collect()));
+        }
+        Ingest::Cell(f) => {
+            out.push(("ld_fce".to_string(), cell_fact_cells(f)));
+            out.push(("ld_cek".to_string(), vec![gp(u64::from(cell_kind(&f.namespace).unwrap_or(0)))]));
         }
     }
     out

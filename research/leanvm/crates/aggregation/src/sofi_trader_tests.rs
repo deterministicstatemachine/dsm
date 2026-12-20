@@ -53,8 +53,10 @@ const RELEASE_TRADER: &[u8] = include_bytes!("../../../../reserve_vectors/vector
 const DUEL: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_duel.bin");
 const DUEL_START: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_duel_start.bin");
 /// T's payment after each resolved position, Core-built and Core-accepted (`sofi_after_resolved.bin`).
+const CELLS_RELEASE_TRADER: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_cell_release_trader.bin");
 const AFTER: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_after_resolved.bin");
 /// The rows whose resolved position T pays after.
+const CELLS: &str = "the cells the position relies on are not those proven final (F_cell)";
 const PAY_ROWS: [&str; 3] = ["k_route", "r_a_wins", "s_a_win"];
 
 const O_ROWS: [&str; 10] = ["o1", "o2", "o3", "o4", "o5", "o6", "o7", "o8", "o9", "o10"];
@@ -207,17 +209,33 @@ fn ingest(state: &ld::State, at: Proven, i: &Ingest, run: Option<Proven>, forged
     node(kids, SofiWork::LadderIngest(&w), forged)
 }
 
-/// The ladder over the carry `kp` (the reference's `k`): head, every ingest, discharge; the carry owing nothing.
-/// Returns the states after the head and after each ingest, with their nodes, and the facts' runs.
-fn ladder(name: &str, r: &lr::Row, k: &ca::Carry, kp: &Proven, tally: &mut Tally) -> (Vec<(ld::State, Proven)>, Vec<Option<Proven>>, Proven) {
+/// Each cell's whole run, proven by the cell reader (mark 42) from its honest reading, its F_cell checked against
+/// the reference's.
+fn cell_runs(name: &str, r: &lr::Row, tally: &mut Tally) -> Vec<Proven> {
+    r.cells
+        .iter()
+        .map(|(f, reading)| {
+            let (fin, plan, p) = crate::sofi::cell::<StableProver>(reading).unwrap_or_else(|e| panic!("{name}: a cell: {e}"));
+            assert_eq!(&fin, f, "{name}: the cell reader's F_cell is the reference's");
+            assert_eq!(plan.fact(), ld::cell_fact(f), "{name}: F_cell's digest");
+            tally.runs(name, "run F_cell", &p);
+            p.run().clone()
+        })
+        .collect()
+}
+
+/// The ladder over the carry `kp` (the reference's `k`): head, every ingest, every cell, discharge; the carry owing
+/// nothing. Returns the states after the head and after each ingest and cell, with their nodes, the facts' runs and
+/// the cells' runs.
+fn ladder(name: &str, r: &lr::Row, k: &ca::Carry, kp: &Proven, tally: &mut Tally) -> (Vec<(ld::State, Proven)>, Vec<Option<Proven>>, Proven, Vec<Proven>) {
     let fid = r.claim.fulfillment_id;
     let (vres, vp) = crate::sofi::val::<StableProver>(&r.op, &r.ev, &fid).expect("F_val");
     assert_eq!(vres, r.val, "{name}: F_val is the reference's");
     tally.runs(name, "run F_val", &vp);
-    let head = LadderHeadWork { carry: k, claim: &r.claim, exercise: &r.exercise, val: &r.val, dc_terms: r.dc_terms.as_ref(), children: [0, 1] };
+    let head = LadderHeadWork { carry: k, claim: &r.claim, exercise: &r.exercise, val: &r.val, dc_terms: r.dc_terms.as_ref(), needs: &r.needs, children: [0, 1] };
     let (mut at, s, ms) = node(vec![kp.clone(), vp.run().clone()], SofiWork::LadderHead(&head), false).unwrap_or_else(|e| panic!("{name}: the head: {e}"));
     tally.add(name, "head", &s, ms);
-    let mut state = ld::head(&ld::Head { carry: k, claim: &r.claim, exercise: &r.exercise, val: &r.val, dc_terms: r.dc_terms.as_ref() }).expect("the head");
+    let mut state = ld::head(&ld::Head { carry: k, claim: &r.claim, exercise: &r.exercise, val: &r.val, dc_terms: r.dc_terms.as_ref(), needs: &r.needs }).expect("the head");
     assert_eq!(at.0.economic, Some(ladder_statement(&state)), "{name}: the head's state");
     let mut states = vec![(state.clone(), at.clone())];
     let mut runs = vec![];
@@ -231,6 +249,15 @@ fn ladder(name: &str, r: &lr::Row, k: &ca::Carry, kp: &Proven, tally: &mut Tally
         at = p;
         states.push((state.clone(), at.clone()));
     }
+    let cruns = cell_runs(name, r, tally);
+    for (j, (i, run)) in r.cell_ingests().iter().zip(&cruns).enumerate() {
+        let (p, s, ms) = ingest(&state, at, i, Some(run.clone()), false).unwrap_or_else(|e| panic!("{name}: cell {j}: {e}"));
+        tally.add(name, &format!("cell {j}"), &s, ms);
+        state = ld::apply(&state, i).expect("the reference");
+        assert_eq!(p.0.economic, Some(ladder_statement(&state)), "{name}: cell {j}'s state");
+        at = p;
+        states.push((state.clone(), at.clone()));
+    }
     let dw = LadderDischargeWork { carry: k, state: &state, children: [0, 1] };
     let (out, s, ms) = node(vec![kp.clone(), at.clone()], SofiWork::LadderDischarge(&dw), false).unwrap_or_else(|e| panic!("{name}: the discharge: {e}"));
     tally.add(name, "discharge", &s, ms);
@@ -239,8 +266,30 @@ fn ladder(name: &str, r: &lr::Row, k: &ca::Carry, kp: &Proven, tally: &mut Tally
     want.owed = [0; 32];
     assert_eq!(st, want, "{name}: the carry, owing nothing");
     assert_eq!(st.kind, crate::EconomicKind::SofiCarry);
-    eprintln!("TR {name:16} the carry over T's real parent owes nothing ({} facts after the head)", r.ingests.len());
-    (states, runs, out)
+    eprintln!("TR {name:16} the carry over T's real parent owes nothing ({} facts and {} cells after the head)", r.ingests.len(), cruns.len());
+    (states, runs, out, cruns)
+}
+
+/// A discharge over `state` (its node `at`) whose hints the prover forges: refused by a constraint.
+fn forged_discharge(name: &str, k: &ca::Carry, kp: &Proven, state: &ld::State, at: Proven, what: &str) -> &'static str {
+    let why = ld::discharge(k, state).expect_err("the reference refuses it");
+    let dw = LadderDischargeWork { carry: k, state, children: [0, 1] };
+    let out = node(vec![kp.clone(), at], SofiWork::LadderDischarge(&dw), true);
+    assert!(matches!(out, Err(AggregateError::ProvingFailed)), "{name}: {what}: {:?}", out.err());
+    eprintln!("TR {name:16} refused by constraint: {what}");
+    why
+}
+
+/// The ladder's state after the head and the facts (`states[n]`, n facts), then `cells` (each with its run) taken by
+/// honest ingests: the last state and its node.
+fn with_cells(name: &str, from: &(ld::State, Proven), cells: &[(Ingest, Proven)]) -> (ld::State, Proven) {
+    let (mut s, mut at) = from.clone();
+    for (j, (i, run)) in cells.iter().enumerate() {
+        let (p, _, _) = ingest(&s, at, i, Some(run.clone()), false).unwrap_or_else(|e| panic!("{name}: cell {j}: {e}"));
+        s = ld::apply(&s, i).expect("the reference takes the cell");
+        at = p;
+    }
+    (s, at)
 }
 
 /// The step of the second program for `f`'s row `row` (a debit or a SoFi step) over `kids`, the child at 0 forced as
@@ -528,7 +577,7 @@ fn every_row_by_a_trader_with_a_proven_register_proves_its_carry_over_its_parent
         let r = r.expect("a realized row's ladder inputs");
         assert_eq!((r.claim.claim_id, r.exercise.exercise_id), (cr.claim_id, xr.exercise_id), "{name}: the ladder's row is the carry's");
         let k = want;
-        let (states, fact_runs, discharged) = ladder(name, &r, &k, &kp, &mut tally);
+        let (states, fact_runs, discharged, cruns) = ladder(name, &r, &k, &kp, &mut tally);
         if PAY_ROWS.contains(&name) {
             let pay = pay_after(name, &carries, &kp, &discharged, &states.last().expect("a state").1, &mut pay_refused);
             paid.insert(name, (discharged.clone(), pay));
@@ -618,9 +667,9 @@ fn every_row_by_a_trader_with_a_proven_register_proves_its_carry_over_its_parent
             let op0 = vault_step::sofi_val_program::op_of(f[format!("{name}_in").as_str()], false).expect("the operation");
             let (v0, vp0) = crate::sofi::val::<StableProver>(&op0, &r.ev, &fid).expect("F_val of the bit clear");
             assert_eq!(v0.outcome, vault_step::sofi_val_program::Outcome::Invalid(5), "{name}: ParentReferenceNotInClosure");
-            let h0 = ld::Head { carry: &k, claim: &r.claim, exercise: &r.exercise, val: &v0, dc_terms: r.dc_terms.as_ref() };
+            let h0 = ld::Head { carry: &k, claim: &r.claim, exercise: &r.exercise, val: &v0, dc_terms: r.dc_terms.as_ref(), needs: &r.needs };
             let why = ld::head(&h0).expect_err("the reference refuses it");
-            let w0 = LadderHeadWork { carry: &k, claim: &r.claim, exercise: &r.exercise, val: &v0, dc_terms: r.dc_terms.as_ref(), children: [0, 1] };
+            let w0 = LadderHeadWork { carry: &k, claim: &r.claim, exercise: &r.exercise, val: &v0, dc_terms: r.dc_terms.as_ref(), needs: &r.needs, children: [0, 1] };
             let out = node(vec![kp.clone(), vp0.run().clone()], SofiWork::LadderHead(&w0), true);
             assert!(matches!(out, Err(AggregateError::ProvingFailed)), "{name}: a head over F_val Invalid: {:?}", out.err());
             refused.push(why);
@@ -643,7 +692,7 @@ fn every_row_by_a_trader_with_a_proven_register_proves_its_carry_over_its_parent
             assert!(matches!(out, Err(AggregateError::ProvingFailed)), "{name}: core 1: {:?}", out.err());
             refused.push(why);
             // A discharge with F_bal left out (the state before it), and with the F_ws left out.
-            let (s_nobal, p_nobal) = states[states.len() - 2].clone();
+            let (s_nobal, p_nobal) = states[r.ingests.len() - 1].clone();
             let why = ld::discharge(&k, &s_nobal).expect_err("F_bal left out");
             let dw = LadderDischargeWork { carry: &k, state: &s_nobal, children: [0, 1] };
             let out = node(vec![kp.clone(), p_nobal], SofiWork::LadderDischarge(&dw), true);
@@ -660,6 +709,70 @@ fn every_row_by_a_trader_with_a_proven_register_proves_its_carry_over_its_parent
             assert!(matches!(out, Err(AggregateError::ProvingFailed)), "{name}: the F_ws left out: {:?}", out.err());
             refused.push(why);
             eprintln!("TR {name:16} the ladder's refusals by constraint over T's real route");
+        }
+        if name == "r_a_wins" || name == "r_void" {
+            // The cells' refusals over T's real route, each by a constraint (hints forged), every cell's run proven by
+            // the cell reader from a reading it reads.
+            let n = r.ingests.len();
+            let base = states[n].clone();
+            let honest: Vec<(Ingest, Proven)> = r.cell_ingests().into_iter().zip(cruns.iter().cloned()).collect();
+            let fc = vector_fields(CELLS_RELEASE_TRADER).expect("the release cells");
+            let prove = |reading: &vault_step::sofi_cell_program::Reading, tally: &mut Tally| -> (Ingest, Proven) {
+                let (fin, _, p) = crate::sofi::cell::<StableProver>(reading).expect("the cell reader reads it");
+                tally.runs(name, "run F_cell (refusals)", &p);
+                (Ingest::Cell(fin), p.run().clone())
+            };
+            let read = |cell: &str| vault_step::sofi_cell_program::vector_reading(&fc, cell, "honest").expect("an honest reading");
+            let kind_at = |kind: u8| honest.iter().position(|(i, _)| matches!(i, Ingest::Cell(f) if ld::cell_kind(&f.namespace) == Some(kind))).expect("the kind's cell");
+            let si = kind_at(ld::CELL_START);
+            if name == "r_a_wins" {
+                // A cell left out (the last).
+                let (st, at) = with_cells(name, &base, &honest[..honest.len() - 1]);
+                refused.push(forged_discharge(name, &k, &kp, &st, at, "a cell left out"));
+                // A cell of another key: r_x_cell's start cell (vault o9's, storage final, its value refused by the
+                // recognizer) in place of the start cell.
+                let mut cs = honest.clone();
+                cs[si] = prove(&read("r_x_cell_c0"), &mut tally);
+                let (st, at) = with_cells(name, &base, &cs);
+                refused.push(forged_discharge(name, &k, &kp, &st, at, "r_x_cell's start cell (another key) in place of the start cell"));
+                // Another value at the start cell's key: r_r_cell's (the recognizer refuses it: NotThisCell).
+                let mut cs = honest.clone();
+                cs[si] = prove(&read("r_r_cell_c0"), &mut tally);
+                let (st, at) = with_cells(name, &base, &cs);
+                refused.push(forged_discharge(name, &k, &kp, &st, at, "r_r_cell's start cell (another value) in place of the start cell"));
+                // Another set: the start cell read over a set whose fifth member is of another incarnation.
+                let mut x = read("r_a_wins_c0");
+                x.members[4].1[0] ^= 1;
+                let mut cs = honest.clone();
+                cs[si] = prove(&x, &mut tally);
+                let Ingest::Cell(f) = &cs[si].0 else { unreachable!() };
+                assert_ne!(f.set_id, k.network, "{name}: another set");
+                let (st, at) = with_cells(name, &base, &cs);
+                refused.push(forged_discharge(name, &k, &kp, &st, at, "the start cell read over another set"));
+                // Another namespace: the root cell's F_cell ingested as the fulfillment cell's kind.
+                let ri = kind_at(ld::CELL_ROOT);
+                let (st, at) = with_cells(name, &base, &honest[..ri]);
+                crate::sofi::CELL_KIND_CLAIMED.set(Some(ld::CELL_FULFILLMENT));
+                let out = ingest(&st, at, &honest[ri].0, Some(honest[ri].1.clone()), true);
+                crate::sofi::CELL_KIND_CLAIMED.set(None);
+                assert!(matches!(out, Err(AggregateError::ProvingFailed)), "{name}: another namespace: {:?}", out.err());
+                eprintln!("TR {name:16} refused by constraint: the root cell's F_cell taken as the fulfillment cell's");
+                refused.push("F_cell's namespace is not its kind's");
+            } else {
+                // After a Withdraw no match cell: r_a_wins' match cell (the same vault's) taken beside r_void's cells.
+                let mut cs = honest.clone();
+                cs.push(prove(&read("r_a_wins_c1"), &mut tally));
+                let (st, at) = with_cells(name, &base, &cs);
+                refused.push(forged_discharge(name, &k, &kp, &st, at, "a match cell taken after a Withdraw"));
+                // A Preserved reading (hand-built): one later seat holds the copy, the second later link the first's.
+                let mut x = read("r_void_c0");
+                x.later[1] = x.later[0].clone();
+                let why = vault_step::sofi_cell_program::reading(&x).expect_err("Core reads it Preserved").0;
+                let out = crate::sofi::cell_claimed::<StableProver>(&x);
+                assert!(matches!(out, Err(AggregateError::ProvingFailed)), "{name}: a Preserved reading: {:?}", out.err().map(|e| e.to_string()));
+                eprintln!("TR {name:16} refused by constraint: a Preserved reading of the start cell ({why})");
+                refused.push(why);
+            }
         }
         if !signed {
             continue;
@@ -700,9 +813,10 @@ fn every_row_by_a_trader_with_a_proven_register_proves_its_carry_over_its_parent
         assert_eq!(kp10.0.economic.map(|e| e.keys), Some(dv10), "{name}: the carry states o10's Dv");
         let (vres, vp) = crate::sofi::val::<StableProver>(&r.op, &r.ev, &fid).expect("F_val");
         assert_eq!(vres, r.val);
-        let h10 = LadderHeadWork { carry: &k10, claim: &r.claim, exercise: &r.exercise, val: &r.val, dc_terms: None, children: [0, 1] };
+        let needs10 = ld::Needs { duel: None, signed: Some(f10.clone()) };
+        let h10 = LadderHeadWork { carry: &k10, claim: &r.claim, exercise: &r.exercise, val: &r.val, dc_terms: None, needs: &needs10, children: [0, 1] };
         let (mut at10, _, _) = node(vec![kp10.clone(), vp.run().clone()], SofiWork::LadderHead(&h10), false).unwrap_or_else(|e| panic!("{name}: the head over o10's Dv: {e}"));
-        let mut s10 = ld::head(&ld::Head { carry: &k10, claim: &r.claim, exercise: &r.exercise, val: &r.val, dc_terms: None }).expect("the head");
+        let mut s10 = ld::head(&ld::Head { carry: &k10, claim: &r.claim, exercise: &r.exercise, val: &r.val, dc_terms: None, needs: &needs10 }).expect("the head");
         for (j, (i, _)) in r.ingests.iter().enumerate().take(ti) {
             let (p, _, _) = ingest(&s10, at10, i, fact_runs[j].clone(), false).unwrap_or_else(|e| panic!("{name}: over o10's Dv, ingest {j}: {e}"));
             s10 = ld::apply(&s10, i).expect("the reference");
@@ -745,12 +859,19 @@ fn every_row_by_a_trader_with_a_proven_register_proves_its_carry_over_its_parent
                 "the setups' network is not the chain's pinned set",
                 "a carry without the trader's parent carry",
                 "another register's carry as the trader's parent",
+                CELLS,
+                CELLS,
+                CELLS,
+                CELLS,
+                "F_cell's namespace is not its kind's",
                 "F_val is not Valid",
                 "F_rv is not Valid with item 6 for F",
                 "F_bal is not of P's trader over the exercise's balances",
                 "no such core",
                 "F_bal's facts are not facts the ladder took",
                 "the facts taken are not F_val's evidence (FP_ev)",
+                CELLS,
+                "the later links are not at two later route positions",
                 "the duel facts name another match than the vault's terms (Core: NotThisCell)",
                 "the match cell's fact names another match than the Start (Core: NotThisMatch)",
                 "the duel facts name another match than the vault's terms (Core: NotThisCell)",
@@ -881,7 +1002,7 @@ fn t_s_payment_over_another_registers_discharged_conditional_carry_is_refused_by
     assert_eq!(st.witness, ca::creations_digest(&vs), "U's k_route: W names O's real T");
     assert_ne!(st.owed, [0; 32], "U's k_route: the ladder's facts are owed");
     assert_eq!((r.claim.claim_id, r.exercise.exercise_id), (cr.claim_id, xr.exercise_id), "U's k_route: the ladder's row is the carry's");
-    let (_, _, discharged) = ladder("U k_route", &r, &want, &kp, &mut tally);
+    let (_, _, discharged, _) = ladder("U k_route", &r, &want, &kp, &mut tally);
     let d = discharged.0.economic.expect("U's discharged carry");
     assert_eq!((d.kind, d.position, d.owed), (crate::EconomicKind::SofiCarry, 5, [0; 32]), "U's carry at q 5, owing nothing");
     assert_eq!(discharged.1.program, crate::GuestVersion::V3, "a proof of the third program");

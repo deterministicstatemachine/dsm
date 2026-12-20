@@ -526,12 +526,18 @@ fn the_economic_program_is_pinned() {
 /// the route at counters M gives, the value into the entry id's and the copies' streams, the leader's link and two
 /// later links with their openings, ending with F_cell. `sp_m` adds `58 sp_ce` (42), at most one piece. 359,395
 /// instructions (365,374 compiled for 2^19). Was 4f2304848c3f25d5c0c5f7fa1110306f9cbcf5e99932768a51c0f8ab1b1358d7.
+///
+/// Re-pinned for the ladder's cells (`Ingest::Cell`, arm `ld_ice`; state cell 23 the cells owed): the head names every
+/// cell Core relies on for the position (K_ful(q), K_root(q), each leg's attempt cell, the computed leg's start and match
+/// cells through E64, the signed leg's verdict cell through Dv) as elements of the pinned set, key, seed and value id;
+/// each F_cell ingested divides its element out; the discharge requires none owed. 360,481 instructions (366,460
+/// compiled for 2^19). Was 0a508882140e00ace5fbdcabad8c45d0e1fd78f5a19099929cc94cf4f83b8b52.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "0a508882140e00ace5fbdcabad8c45d0e1fd78f5a19099929cc94cf4f83b8b52";
+const THIRD_PROGRAM_IV: &str = "3dcb9e09b1a5f332d9ada95453672bec6b617ba709fb0782bb9a23c42c21a9c7";
 
 const SECOND_PROGRAM_IV: &str = "e2991da8a2b620f20de3ec323c0fd5651f3295f9795c94fa3c80b70c4eedfddf";
 
