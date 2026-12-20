@@ -173,6 +173,10 @@ pub struct PeerTransitionFacts {
     /// The claim `advance_validated` accepted at this position: what a
     /// setup of this peer names by `claim_ref` (SoFi Amendment S9).
     accepted_claim: AcceptedClaim,
+    /// The step statement (anchors) of the peer's carry the step was
+    /// accepted through (DSM Amendment A47), set by the step check that
+    /// verified and bound that carry; `None` for a step accepted otherwise.
+    carry_statement: Option<[u8; 32]>,
 }
 
 impl ValidatedPeerTransition {
@@ -204,7 +208,27 @@ impl ValidatedPeerTransition {
             substrate,
             admission_manifest_addr,
             accepted_claim,
+            carry_statement: None,
         })
+    }
+
+    /// This transition as accepted through the peer's carry whose step
+    /// statement (anchors) is `statement`. **Only `peer_lineage`'s carried
+    /// step check calls this**, with the carry it has just verified and
+    /// bound to this very step.
+    pub(crate) fn accepted_through_carry(mut self, statement: [u8; 32]) -> Self {
+        match &mut self {
+            Self::SingleRoot(f) | Self::ResolvedSofi(f) => f.carry_statement = Some(statement),
+        }
+        self
+    }
+
+    /// The step statement of the carry the step check accepted this step
+    /// through: for a vault owner's creation, the `T` a conditional carry's
+    /// witness names for the vault's leg. `None` when the step was not
+    /// accepted through a carry.
+    pub fn carry_statement(&self) -> Option<&[u8; 32]> {
+        self.facts().carry_statement.as_ref()
     }
 
     /// PRIVATE on purpose: handing out `&PeerTransitionFacts` would let a

@@ -1977,7 +1977,8 @@ impl Verifier<'_> {
     /// and position, then to the head this receiver kept of the peer; the
     /// claim final at the cell routed from the root before it the carry proves
     /// is the one it names; the carry is bound to that exact step (a debit's,
-    /// a burn's or a token creation's before the step is validated; a
+    /// a burn's, a token creation's or a single-root SoFi step's, a setup or
+    /// a vault creation, before the step is validated; a
     /// credit's after, to the payer's debit its validation accepted through
     /// the payer's carry; a faucet claim's after, to the release its
     /// validation established final); and the step is validated natively from
@@ -2036,15 +2037,16 @@ impl Verifier<'_> {
                 }
                 Err(other) => return Err(other),
             };
-            // A debit's, a burn's and a creation's carry is bound before its
-            // step is validated: each statement is its own objects'. A
+            // A debit's, a burn's, a creation's and a single-root SoFi
+            // step's carry is bound before its step is validated: each
+            // statement is its own objects'. A
             // credit's is bound once its step is: its source, the payer's
             // debit, is accepted through the payer's own carry as the step
             // validates, and the credit statement the carry gives names that
             // debit. A faucet claim's is bound once its step is: its
             // validation establishes the release final, and the faucet
             // statement the carry gives names that release.
-            let kind = match carried_kind(&objects.witness) {
+            let kind = match carried_kind(&objects.witness, &objects.successor) {
                 Ok(kind) => kind,
                 Err(refusal) => {
                     refusals.push(refusal);
@@ -2060,6 +2062,11 @@ impl Verifier<'_> {
                     &carried,
                     &objects.as_objects(self.expected_network_id),
                 ),
+                CarriedKind::Sofi => payer_carry::bind_to_sofi_step(
+                    &carried,
+                    &objects.as_objects(self.expected_network_id),
+                )
+                .map(|_| ()),
                 CarriedKind::Credit(_) | CarriedKind::Faucet { .. } => Ok(()),
             };
             if let Err(refusal) = before {
@@ -2146,7 +2153,7 @@ impl Verifier<'_> {
                     .borrow_mut()
                     .insert((*genesis, *device_id, position), (objects, carried.root_prev));
             }
-            return Ok(step);
+            return Ok(step.accepted_through_carry(carried.terms));
         }
         Err(PeerLineageFailure::CarryRefused(match refusals.len() {
             1 => refusals.remove(0),
@@ -2733,18 +2740,28 @@ enum CarriedKind {
     Faucet { reserve_id: [u8; 32], generation: u64 },
     /// A token creation, its supply funded by its genesis release.
     Creation,
+    /// A single-root SoFi step: a setup, a market vault creation or an
+    /// escrow vault creation (no credit source; its successor evidence
+    /// carries the SoFi operation).
+    Sofi,
 }
 
-/// What a carried step is, from its witness. Any other step (more than one
-/// credit source, an offline boundary's debit) is not one a carry covers.
+/// What a carried step is, from its witness, and for a step with no credit
+/// source from its successor evidence's operation (a SoFi setup or vault
+/// creation, else a debit or a burn). Any other step (more than one credit
+/// source, an offline boundary's debit) is not one a carry covers.
 fn carried_kind(
     witness: &[u8],
+    successor: &[u8],
 ) -> Result<CarriedKind, crate::economic::payer_carry::CarryRefusal> {
     use crate::economic::payer_carry::CarryRefusal;
     use crate::economic::credit::CreditSource;
     let decoded = crate::economic::decode::decode_transition_witness(witness)
         .map_err(|e| CarryRefusal::NotACoveredDebit(format!("the witness: {e}")))?;
     match decoded.credit_sources.as_slice() {
+        [] if crate::economic::payer_carry::carries_sofi_operation(successor) => {
+            Ok(CarriedKind::Sofi)
+        }
         [] => Ok(CarriedKind::Debit),
         [CreditSource::ValidatedPeerDebit(src)] => Ok(CarriedKind::Credit((
             src.peer_genesis,
@@ -4417,10 +4434,14 @@ mod tests {
             }),
         };
         let forged = carry_record(&forged.to_bytes(), &proof);
+        // The economic program's proofs (feat/sofi-proofs 31bdcd276) carry
+        // the point of their cross claim on the third program's bytecode, so
+        // the vault engine's proof does not even decode as one.
+        let no_carry_proof = CarryRefusal::NotACarryRecord("the carry's proof does not decode".into());
         assert_eq!(
             crate::economic::payer_carry::verified_carry(&forged, &PEER_G, &peer_d(), position)
                 .expect_err("the vault proof is taken as no carry"),
-            CarryRefusal::DoesNotVerify
+            no_carry_proof
         );
         let fetcher = routed_claim(position, [0x41; 32]).publishing(vec![forged]);
         assert_eq!(
@@ -4434,7 +4455,7 @@ mod tests {
                 &NoResolution,
             )
             .expect_err("the vault proof does not verify as a carry"),
-            PeerLineageFailure::CarryRefused(CarryRefusal::DoesNotVerify)
+            PeerLineageFailure::CarryRefused(no_carry_proof)
         );
         assert!(fetcher.cells_read.borrow().is_empty(), "a root cell was read");
     }

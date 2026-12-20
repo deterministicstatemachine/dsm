@@ -38,9 +38,10 @@ pub type Node = (EconomicClaims, AggregateProof);
 /// The economic engine's version: its own, apart from beta's vault engine.
 pub const ECON_ENGINE_TAG: &[u8] = b"leanvm-e1";
 /// The economic program (the second program, the narrowed carry's) under the economic engine. Re-pinned from
-/// 37f44486... to the program vendored from feat/reserve-lineage-carry 0e41dedca: it proves a faucet claim at any
-/// position, transfers, credits and burns of any token, and token creation with its anchored policy.
-pub const ECON_PROGRAM_IV: &str = "cec73ac17f80872987c7b8b58e727d4ded36681634f9c8b0cafdb4f0002d5890";
+/// cec73ac1... (feat/reserve-lineage-carry 0e41dedca) to the program vendored from feat/sofi-proofs 31bdcd276: it
+/// proves a faucet claim at any position, transfers, credits and burns of any token, token creation with its anchored
+/// policy, and the single-root SoFi steps (a setup, a market vault creation, an escrow vault creation).
+pub const ECON_PROGRAM_IV: &str = "e2991da8a2b620f20de3ec323c0fd5651f3295f9795c94fa3c80b70c4eedfddf";
 /// Beta's vault engine: the crates Core links (research/leanvm), unchanged.
 pub const VAULT_ENGINE_TAG: &[u8] = b"leanvm-b3";
 /// Beta's vault program (the first program) under the vault engine.
@@ -462,6 +463,30 @@ pub fn prove_create(raw: &RawStep, policy: &[u8], parent: Option<&Node>, history
         Ok(Many::of(run.clone(), &stats, &proofs))
     })?;
     let all = owed_proven(rec, &i, &rest, vec![(fcs, succ, Part::Proof), (fpol, pol, Part::Run)])?;
+    discharge(rec, carry, all)
+}
+
+// ── A single-root SoFi step ─────────────────────────────────────────────────
+
+/// The trader's carry of its single-root SoFi step at `raw.position_prev + 1` (a setup, a market vault creation or an
+/// escrow vault creation), from its parent carry and its history witness: the SoFi step, merge, the facts it owes
+/// (the authority's unless inherited, the step's successor fact: the evidence read as Core reads it, the device's
+/// signature verified in the proof holding its bytes, the digest of the operation's head the step statement names),
+/// discharge.
+pub fn prove_sofi(raw: &RawStep, parent: Option<&Node>, history: &[D32], rec: &mut Recorder) -> Result<Node, String> {
+    let i = raw.inputs()?;
+    let st = vs::econ::sofi_step(&i).map_err(refused("Core's SoFi step"))?;
+    let step = EconomicStep { step: EconomicStepKind::Sofi(st.clone(), i.witness), position_prev: i.position_prev, root_prev: i.root_prev };
+    let kids: Vec<Node> = parent.into_iter().cloned().collect();
+    let stepped = rec.stage("sofi step", || step_node(&kids, &step))?;
+    let owed = vs::econ_final_program::Owed::of_sofi(&st);
+    let rest = rest_owed(&stepped, &owed, i.claim)?;
+    let merge = EconomicMerge { claim: i.claim.to_vec(), owed, history: history.to_vec() };
+    let carry = rec.stage("sofi merge", || work(std::slice::from_ref(&stepped), EconomicWork::Merge(&merge)))?;
+    let (key, signed) = (st.owed[3].key, st.owed[3].message);
+    let fact = vs::successor_stream::sofi_successor_fact(i.successor, &i.genesis, &i.device, &key).ok_or("Core's SoFi evidence")?;
+    let succ = successor_leaf(rec, "sofi successor leaf", i.successor, key, signed, Of::Debit)?;
+    let all = owed_proven(rec, &i, &rest, vec![(fact, succ, Part::Proof)])?;
     discharge(rec, carry, all)
 }
 

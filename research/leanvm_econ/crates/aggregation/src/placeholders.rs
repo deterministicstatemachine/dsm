@@ -213,14 +213,14 @@ pub(super) fn placeholder_map(version: GuestVersion, kbc: usize) -> BTreeMap<Str
     ph.set("BUS_MIN_MU", bus_min_mu);
     field_placeholders(&mut ph);
     opening_placeholders(&mut ph, kbc, max_log_inv_rate(version));
-    bytecode_placeholders(&mut ph, &sides, kbc);
+    bytecode_placeholders(&mut ph, &sides, kbc, version);
     da_placeholders(&mut ph);
     signature_placeholders(&mut ph);
     let mut map = ph.0;
     for (k, v) in vault_step::program::placeholders() {
         map.entry(k).or_insert(v);
     }
-    if version == GuestVersion::V2 {
+    if version != GuestVersion::V1 {
         for (k, v) in vault_step::econ_program::es_placeholders() {
             map.entry(k).or_insert(v);
         }
@@ -228,6 +228,14 @@ pub(super) fn placeholder_map(version: GuestVersion, kbc: usize) -> BTreeMap<Str
             map.entry(k).or_insert(v);
         }
         for (k, v) in vault_step::econ_create_program::placeholders() {
+            map.entry(k).or_insert(v);
+        }
+        for (k, v) in vault_step::econ_sofi_program::placeholders() {
+            map.entry(k).or_insert(v);
+        }
+    }
+    if version == GuestVersion::V3 || (cfg!(feature = "econ-unify") && version == GuestVersion::V2) {
+        for (k, v) in super::guest::sofi_placeholders() {
             map.entry(k).or_insert(v);
         }
     }
@@ -240,7 +248,7 @@ pub(super) fn placeholder_map(version: GuestVersion, kbc: usize) -> BTreeMap<Str
 pub(crate) fn max_log_inv_rate(version: GuestVersion) -> usize {
     match version {
         GuestVersion::V1 => MAX_LOG_INV_RATE,
-        GuestVersion::V2 => MIN_LOG_INV_RATE,
+        GuestVersion::V2 | GuestVersion::V3 => MIN_LOG_INV_RATE,
     }
 }
 
@@ -883,7 +891,7 @@ fn opening_placeholders(ph: &mut Placeholders, kbc: usize, max_rate: usize) {
 }
 
 /// The stacked bytecode's claim, the batch's seed, and the statement's layout.
-fn bytecode_placeholders(ph: &mut Placeholders, sides: &[Vec<Block>; 3], kbc: usize) {
+fn bytecode_placeholders(ph: &mut Placeholders, sides: &[Vec<Block>; 3], kbc: usize, version: GuestVersion) {
     ph.set("BYTECODE_LOG", kbc);
     // The stacked bytecode: an encoding column per side for each two public coordinates, aligned with the bus
     // tuple, so their slots span the fingerprint's own bits. The defer region is
@@ -904,7 +912,17 @@ fn bytecode_placeholders(ph: &mut Placeholders, sides: &[Vec<Block>; 3], kbc: us
     }
     // A child's words: its statement's two, its fresh claims, and its carried claims' cells (the bytecode's, then the
     // matrix point and its two values).
-    let child_words = 2 + defer_size + kbc + BUS_BITS + 1 + super::deferred::MATRIX_VARS + 2;
+    #[cfg_attr(feature = "econ-unify", allow(unused_mut))]
+    let mut child_words = 2 + defer_size + kbc + BUS_BITS + 1 + super::deferred::MATRIX_VARS + 2;
+    // In the second and third programs (`cross.rs`): the other bytecode claim (point, value) and whether the child is
+    // of the other program.
+    #[cfg(not(feature = "econ-unify"))]
+    if super::cross::on(version) {
+        child_words += kbc + BUS_BITS + 1 + 1;
+        ph.set("XP_CROSS_MARK", super::cross::cross_mark(version));
+    }
+    #[cfg(feature = "econ-unify")]
+    let _ = version;
     ph.set(
         "AGG_CHILD_PAD",
         child_words.next_multiple_of(RATE_SCALARS) - child_words,

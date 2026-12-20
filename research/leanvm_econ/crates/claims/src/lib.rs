@@ -55,11 +55,14 @@ pub struct VaultChain {
 /// Research build: which program a proof is of. A proof verifies against a statement that leads with its program's
 /// digest, so a proof of one program is no proof of the other, and a node verifies children of its own program only.
 ///
-/// `V1` is the program of every vault proof made so far. `V2` adds one economic statement to a statement.
+/// `V1` is the program of every vault proof made so far. `V2` adds one economic statement to a statement. `V3`
+/// (research build) states SoFi conditional positions in the same economic slot: a statement of V2's layout, its own
+/// program and pin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GuestVersion {
     V1,
     V2,
+    V3,
 }
 
 /// Research build: what a proof of the second program states of one position of a device's economic register
@@ -145,6 +148,78 @@ pub enum EconomicKind {
     /// at or, ending the release, the release fact, `device` byte 0 whether it starts the release and byte 16 whether
     /// it ends it.
     ReleaseSegment,
+    /// Research build, the third program: a range of the `0x007A` claim's read at a conditional position's root cell
+    /// (`guests/sofi_claim.py`), as `AuthoritySegment`, ending with F_claim.
+    SofiClaimSegment,
+    /// Research build, the third program: a range of the trader fold's read over `CCB(T°)` (`guests/sofi_fold.py`),
+    /// as `AuthoritySegment`, ending with the fold's fact.
+    SofiFoldSegment,
+    /// Research build, the third program: a range of the exercise reader's read at a conditional position's first
+    /// leg's attempt cell (`guests/sofi_exercise.py`), as `AuthoritySegment`, ending with the exercise's fact.
+    SofiExerciseSegment,
+    /// Research build, the third program: a range of the setups a conditional position's validation fetches, one leg
+    /// a segment (`guests/sofi_setups.py`), as `AuthoritySegment`, ending with the setups' fact.
+    SofiSetupsSegment,
+    /// Research build, the third program: a range of the computed-escrow match cell's read (`guests/sofi_duel.py`),
+    /// as `AuthoritySegment`, ending with F_duel.
+    SofiDuelSegment,
+    /// Research build, the third program: a range of a policy object's read by its content address
+    /// (`guests/sofi_object.py`), as `AuthoritySegment`, ending with F_obj.
+    SofiObjectSegment,
+    /// Research build, the third program: the SoFi conditional carry at a conditional position q
+    /// (`guests/sofi_carry.py`, `vault_step::sofi_carry_program`): `position` q, `network`, `genesis`, `device`,
+    /// `root_prev` the parent's root (C_q's void root), `root` the root after, `claim_prev` P's parent digest,
+    /// `operation` the exercise's cell-entry id, `anchors` the parent's history root, `manifest` F's identity,
+    /// `authority` the authority fact, `claim` the 0x007A claim's cell-entry id, `owed` the ladder's facts (never zero
+    /// yet), `history` the history root with q's leaf; `witness`, `parent`, `proof` and `keys` zero (`keys` reserved).
+    SofiCarry,
+    /// Research build, the third program: the carry's facts (`ca_pair`, `vault_step::sofi_carry_program::pair_cells`):
+    /// F_claim and the exercise at the first leg's attempt cell, each opened once and compared, the cells the carry
+    /// reads stated as they are (`position` q, the digests in order the claim's id, G, DevID, F's identity, the
+    /// realize and void roots, P's parent digest, E, the legs' and attempts' digests, the key's two halves, the
+    /// exercise's id, then p with the closure setups' fingerprint, and g^(parent conditional) with zero).
+    SofiCarryFacts,
+    /// Research build, the third program: a leg's vault's values in the conditional carry's legs' creations chain
+    /// (`ca_xnode`, `vault_step::sofi_carry_program::values_cells`): X opened from the head's fields, the genesis state
+    /// checked, the chain carried (the setups' fact, legs done, pinned set, legs' vaults, done legs' T) and the leg's
+    /// values pending (S1b).
+    SofiCarryValues,
+    /// Research build, the third program: a leg's creation statement T in the legs' creations chain (`ca_tnode`,
+    /// `vault_step::sofi_carry_program::statement_cells`), from the leg's values node; the leg done.
+    SofiCarryStatement,
+    /// Research build, the third program (S1c): a computed escrow leg's binding (`ca_bind`,
+    /// `vault_step::sofi_carry_program::bind_cells`): its values node with its consumer owed and its consumer, the
+    /// terms' address the three slots; the values node's cells with the consumer cleared and the link products
+    /// multiplied.
+    SofiCarryBind,
+    /// Research build, the third program (S1c): a computed escrow's duel pair (`ca_dpair`,
+    /// `vault_step::sofi_carry_program::pair_label`): the start cell's F_duel and, after a Start, the match cell's;
+    /// K_match, K_start, both cell-entry ids and the label Core's `standing_for` releases along.
+    SofiDuelPair,
+    /// Research build, the third program (S1c): a computed escrow's consumer (`ca_cons`,
+    /// `vault_step::sofi_carry_program::consumer_cells`): the duel pair and F_terms queried at its label.
+    SofiConsumer,
+    /// Research build, the third program: a range of an escrow vault's terms' read by their content address
+    /// (`guests/sofi_terms.py`), as `AuthoritySegment`, ending with F_terms.
+    SofiTermsSegment,
+    /// Research build, the third program: a range of a token's policy's read by its commit (`guests/sofi_tpol.py`),
+    /// as `AuthoritySegment`, ending with F_tp.
+    SofiTokenPolicySegment,
+    /// Research build, the third program: the trader balances (`guests/sofi_bal.py`), one segment ending with F_bal.
+    SofiBalancesSegment,
+    /// Research build, the third program: SoFi validation of a swap, a close or a release over the operation's values
+    /// and the evidence's facts, in one segment (`guests/sofi_val.py`), as `AuthoritySegment`, ending with F_val.
+    SofiValSegment,
+    /// Research build, the third program: the vault side of SoFi validation, one DLV core's post state and write set
+    /// over the hinted elements, in one segment (`guests/sofi_ws.py`), as `AuthoritySegment`, ending with F_ws.
+    SofiWsSegment,
+    /// Research build, the third program: SoFi route validation, Core's binary `route_validation` and conformance item
+    /// 6 over the facts other proofs state, in one segment (`guests/sofi_rv.py`), as `AuthoritySegment`, ending with
+    /// F_rv.
+    SofiRvSegment,
+    /// Research build, the third program: a SoFi ladder state (`guests/sofi_ladder.py`): the facts a conditional
+    /// carry's ladder took so far, from its head (the carry and F_val) through each ingest node; reading nothing.
+    SofiLadder,
 }
 
 impl EconomicKind {
@@ -162,6 +237,26 @@ impl EconomicKind {
             Self::Reserve => 8,
             Self::AuthoritySegment => 10,
             Self::ReleaseSegment => 11,
+            Self::SofiClaimSegment => 16,
+            Self::SofiFoldSegment => 17,
+            Self::SofiExerciseSegment => 20,
+            Self::SofiSetupsSegment => 21,
+            Self::SofiDuelSegment => 24,
+            Self::SofiObjectSegment => 25,
+            Self::SofiCarry => 18,
+            Self::SofiCarryFacts => 19,
+            Self::SofiCarryValues => 32,
+            Self::SofiCarryStatement => 33,
+            Self::SofiCarryBind => 34,
+            Self::SofiDuelPair => 35,
+            Self::SofiConsumer => 36,
+            Self::SofiTermsSegment => 26,
+            Self::SofiTokenPolicySegment => 27,
+            Self::SofiBalancesSegment => 29,
+            Self::SofiValSegment => 30,
+            Self::SofiWsSegment => 31,
+            Self::SofiRvSegment => 40,
+            Self::SofiLadder => 41,
         }
     }
 
@@ -174,6 +269,26 @@ impl EconomicKind {
             8 => Some(Self::Reserve),
             10 => Some(Self::AuthoritySegment),
             11 => Some(Self::ReleaseSegment),
+            16 => Some(Self::SofiClaimSegment),
+            17 => Some(Self::SofiFoldSegment),
+            20 => Some(Self::SofiExerciseSegment),
+            21 => Some(Self::SofiSetupsSegment),
+            24 => Some(Self::SofiDuelSegment),
+            25 => Some(Self::SofiObjectSegment),
+            18 => Some(Self::SofiCarry),
+            19 => Some(Self::SofiCarryFacts),
+            32 => Some(Self::SofiCarryValues),
+            33 => Some(Self::SofiCarryStatement),
+            34 => Some(Self::SofiCarryBind),
+            35 => Some(Self::SofiDuelPair),
+            36 => Some(Self::SofiConsumer),
+            26 => Some(Self::SofiTermsSegment),
+            27 => Some(Self::SofiTokenPolicySegment),
+            29 => Some(Self::SofiBalancesSegment),
+            30 => Some(Self::SofiValSegment),
+            31 => Some(Self::SofiWsSegment),
+            40 => Some(Self::SofiRvSegment),
+            41 => Some(Self::SofiLadder),
             _ => None,
         }
     }

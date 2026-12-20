@@ -726,13 +726,29 @@ pub type AcceptedGeneses =
 
 /// The owner's transition at its creation position as acceptance validated
 /// it, and the step statement `T` of the owner's carry it was accepted
-/// through (the verified carry's anchors, `payer_carry::CarriedState::terms`),
-/// when the reads hold that carry: what a conditional carry's witness W names
-/// for a leg on the vault. `None` is no verdict: nothing is read to fill it.
+/// through (the verified carry's anchors, `payer_carry::CarriedState::terms`,
+/// which the transition holds: `ValidatedPeerTransition::carry_statement`):
+/// what a conditional carry's witness W names for a leg on the vault.
 #[derive(Debug, Clone)]
 pub struct VaultOwner {
     pub transition: ValidatedPeerTransition,
-    pub statement: Option<D32>,
+    pub statement: D32,
+}
+
+impl VaultOwner {
+    /// The owner's step as acceptance validated it, with the statement of
+    /// the carry the same check accepted it through. A step accepted through
+    /// no carry has none: refused as a missing carry (DSM Amendment A47),
+    /// never taken without its `T`.
+    pub fn of(transition: ValidatedPeerTransition) -> Result<Self, PeerLineageFailure> {
+        let statement = *transition.carry_statement().ok_or(PeerLineageFailure::CarryRefused(
+            crate::economic::payer_carry::CarryRefusal::Missing,
+        ))?;
+        Ok(Self {
+            transition,
+            statement,
+        })
+    }
 }
 
 /// What a device keeps of a vault genesis it accepted (SoFi Amendment S43):

@@ -724,12 +724,9 @@ impl SofiReads for LiveSofiReads<'_> {
         device_id: &D32,
         position: u64,
     ) -> Result<dsm::sofi::resolve::VaultOwner, PeerLineageFailure> {
-        let transition = self.peer_step(genesis, device_id, position)?;
-        // T: the anchors of the owner's carry Core accepted that step through, as this process kept it when the
-        // step was checked. Nothing is read for it.
-        let statement = crate::sdk::payer_carries::accepted_carry(genesis, device_id, position)
-            .map(|carry| carry.carried.terms);
-        Ok(dsm::sofi::resolve::VaultOwner { transition, statement })
+        // T: the anchors of the owner's carry Core verified and bound to that very step when it accepted it, which
+        // the accepted transition holds. Nothing is read for it, and nothing this process happens to keep is asked.
+        dsm::sofi::resolve::VaultOwner::of(self.peer_step(genesis, device_id, position)?)
     }
 
     fn kept_genesis(

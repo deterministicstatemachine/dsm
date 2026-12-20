@@ -65,7 +65,7 @@ pub(super) fn statement_header(version: GuestVersion) -> usize {
     8 + claims::VAULT_SLOTS * VAULT_CELLS
         + match version {
             GuestVersion::V1 => 0,
-            GuestVersion::V2 => ECON_CELLS,
+            GuestVersion::V2 | GuestVersion::V3 => ECON_CELLS,
         }
 }
 
@@ -93,7 +93,7 @@ pub(super) fn vault_cells(vaults: &[claims::VaultChain]) -> Vec<F128> {
 /// digests in [`claims::EconomicStatement::digests`]' order.
 pub(super) const ECON_CELLS: usize = 2 + 18 * 2;
 
-fn econ_cells(e: &EconomicStatement) -> Vec<F128> {
+pub(super) fn econ_cells(e: &EconomicStatement) -> Vec<F128> {
     use vault_step::program::cells;
     [F128::from(u128::from(e.kind.mark())), digits_cell(e.position)]
         .into_iter()
@@ -109,7 +109,7 @@ pub(super) fn slot_cells(
     economic: Option<&EconomicStatement>,
 ) -> Vec<F128> {
     let mut cells = vault_cells(vaults);
-    if version == GuestVersion::V2 {
+    if version != GuestVersion::V1 {
         let at = cells.len();
         cells.extend(economic.map(econ_cells).unwrap_or_default());
         cells.resize(at + ECON_CELLS, F128::from(0u128));
@@ -186,11 +186,20 @@ pub(super) fn statement_digest(
         claim_list_digest(claims.lean_sphincs.iter().map(lean_sphincs_claim_cells)),
         hash_to_scalars(&verifier::da::digest(claims.da_commitment)),
     ];
+    // The second and third programs: the other program's seed and the claim on its bytecode, after the deferred cells.
+    let cross: Vec<F128> = match &defer.cross {
+        #[cfg(not(feature = "econ-unify"))]
+        Some(x) => fs_seed(super::cross::other(version)).into_iter().chain(x.cells()).collect(),
+        #[cfg(feature = "econ-unify")]
+        Some(_) => unreachable!("no cross claim under econ-unify"),
+        None => vec![],
+    };
     cell_hash(
         header
             .into_iter()
             .flatten()
             .chain(slot_cells(version, &claims.vaults, economic))
-            .chain(defer.cells()),
+            .chain(defer.cells())
+            .chain(cross),
     )
 }

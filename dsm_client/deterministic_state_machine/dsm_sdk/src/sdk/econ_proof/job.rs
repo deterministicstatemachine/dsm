@@ -720,6 +720,7 @@ fn prove(job: &Job) -> Outcome {
         return Outcome::Row(uncovered(position, format!("a position with {} credit sources", sources.len())));
     }
     match sources.first().cloned() {
+        None if dsm::economic::payer_carry::carries_sofi_operation(&own.successor) => sofi(job, own),
         None => match own_debit(job, own) {
             Ok(()) => debit(job, own),
             Err(why) => Outcome::Row(uncovered(position, format!("no credit source and not a debit or a burn ({why})"))),
@@ -923,6 +924,32 @@ fn creation(job: &Job, own: &Own) -> Outcome {
         wait_admitted(job, own)?;
         let s = own_check(&carry, &native_own(job, own), "creator", &mut row)?;
         row.carry_bytes = keep(job, "creation", &carry, &witness, &s)?;
+        let record = bind::encode_carry(&carry)?;
+        row.reason = publish_kept(job, vec![own_carry_record(job, record)]);
+        Ok(())
+    })();
+    row.stages = rec.stages;
+    settle(row, outcome)
+}
+
+// ── A single-root SoFi step ─────────────────────────────────────────────────
+
+/// A setup, a market vault creation or an escrow vault creation: proven from this device's parent carry, checked
+/// against the native post-state once admitted, kept, and published under its locator, where a counterparty (a
+/// trader reading the vault's genesis) accepts the step through it.
+fn sofi(job: &Job, own: &Own) -> Outcome {
+    let position = job.position;
+    let mut row = MetricsRow::new("sofi", position);
+    let mut rec = Recorder::new(format!("sofi position={position}"));
+    let outcome = (|| -> Result<(), Stop> {
+        let parent = parent_carry(job)?;
+        let witness = history_for(job)?;
+        let raw = raw_step(job, own);
+        let carry = engine::prove_sofi(&raw, parent.as_ref(), &witness, &mut rec)?;
+        // Nothing of the position is kept before it is admitted, as it was proven.
+        wait_admitted(job, own)?;
+        let s = own_check(&carry, &native_own(job, own), "sofi", &mut row)?;
+        row.carry_bytes = keep(job, "sofi", &carry, &witness, &s)?;
         let record = bind::encode_carry(&carry)?;
         row.reason = publish_kept(job, vec![own_carry_record(job, record)]);
         Ok(())

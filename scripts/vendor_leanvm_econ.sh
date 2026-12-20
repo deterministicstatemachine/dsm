@@ -25,9 +25,10 @@ set -euo pipefail
 
 ECON_VERSION="0.4.0"
 VECTORS=(economic_credit_repeated.bin)
-# The faucet reserve's lineage vector and the token vector (token creations, transfers, credits and burns), each with
-# Core's verdicts, written outside Core by research/reserve_vectors.
-RESERVE_VECTORS=(reserve_lineage.bin token_range.bin)
+# The faucet reserve's lineage vector, the token vector (token creations, transfers, credits and burns) and the SoFi
+# step vector (setups, market and escrow vault creations, for Core's binding of their carries), each with Core's
+# verdicts, written outside Core by research/reserve_vectors.
+RESERVE_VECTORS=(reserve_lineage.bin token_range.bin sofi_range.bin)
 CRATES=(
     aggregation
     allocator

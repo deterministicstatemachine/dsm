@@ -74,9 +74,12 @@ pub fn kept(vault_id: &D32) -> Result<Option<KeptGenesis>> {
             position: u64::try_from(position).map_err(|e| anyhow!("the creation position: {e}"))?,
             operation: Operation::from_bytes(&operation)
                 .map_err(|e| anyhow!("the owner's creation operation: {e}"))?,
-            statement: owner_statement
-                .map(|t| digest32(t, "the owner carry's statement"))
-                .transpose()?,
+            // Kept in the same transaction as the genesis: a genesis without it is this store contradicting
+            // itself, refused, never taken without its T.
+            statement: digest32(
+                owner_statement.ok_or_else(|| anyhow!("the genesis is kept without its owner carry's statement"))?,
+                "the owner carry's statement",
+            )?,
         },
         token_policies,
     }))
@@ -105,13 +108,11 @@ pub fn keep(vault_id: &D32, kept: &KeptGenesis) -> Result<()> {
             kept.owner.operation.to_bytes(),
         ],
     )?;
-    if let Some(statement) = &kept.owner.statement {
-        tx.execute(
-            "INSERT INTO sofi_vault_genesis_statement (vault_id, owner_statement) \
-             VALUES (?1, ?2) ON CONFLICT(vault_id) DO NOTHING",
-            params![vault_id.as_slice(), statement.as_slice()],
-        )?;
-    }
+    tx.execute(
+        "INSERT INTO sofi_vault_genesis_statement (vault_id, owner_statement) \
+         VALUES (?1, ?2) ON CONFLICT(vault_id) DO NOTHING",
+        params![vault_id.as_slice(), kept.owner.statement.as_slice()],
+    )?;
     for (commit, policy) in &kept.token_policies {
         tx.execute(
             "INSERT INTO sofi_vault_genesis_policy (vault_id, policy_commit, policy) \

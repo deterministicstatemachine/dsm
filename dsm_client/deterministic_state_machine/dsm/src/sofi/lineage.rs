@@ -896,17 +896,19 @@ impl AcceptedVaultGenesis {
 
     /// The step statement `T` of the owner's carry at `p_create` that the
     /// owner's creation was accepted through (its anchors): what a
-    /// conditional carry's witness W names for this vault's leg. `None` when
-    /// the reads that accepted the creation did not hold it, or the genesis
-    /// was kept without it.
+    /// conditional carry's witness W names for this vault's leg. Every
+    /// genesis the SoFi verifier accepts holds it (`Verifier::vault_genesis`:
+    /// from the carry Core verified at `p_create`, or kept with the genesis);
+    /// `None` for an acceptance not joined to its owner's carry, which
+    /// `payer_carry::owner_statements` refuses at its leg.
     pub fn owner_statement(&self) -> Option<&D32> {
         self.owner_statement.as_ref()
     }
 
     /// This acceptance with the owner carry's statement `T` it was accepted
     /// beside. Data only: nothing it establishes changes.
-    pub fn with_owner_statement(mut self, statement: Option<D32>) -> Self {
-        self.owner_statement = statement;
+    pub fn with_owner_statement(mut self, statement: D32) -> Self {
+        self.owner_statement = Some(statement);
         self
     }
 }
@@ -1036,9 +1038,10 @@ pub struct KeptOwnerCreation {
     pub position: u64,
     pub operation: crate::types::operations::Operation,
     /// The step statement `T` of the owner's carry at `position` the
-    /// creation was accepted through, when the acceptance held it
-    /// ([`AcceptedVaultGenesis::owner_statement`]).
-    pub statement: Option<D32>,
+    /// creation was accepted through: the anchors of the carry Core verified
+    /// when it accepted the step ([`AcceptedVaultGenesis::owner_statement`]),
+    /// kept with the genesis.
+    pub statement: D32,
 }
 
 /// The owner's validated transition, as far as acceptance reads it.
@@ -2676,7 +2679,7 @@ pub(crate) mod genesis_acceptance {
 
     /// A creation as the owner signed it, with what a verifier fetched.
     pub(crate) struct Creation {
-        preimage_bytes: Vec<u8>,
+        pub(crate) preimage_bytes: Vec<u8>,
         operation: Operation,
         token_policies: BTreeMap<D32, Vec<u8>>,
     }
@@ -2835,26 +2838,18 @@ pub(crate) mod genesis_acceptance {
             device_id: dev(),
             position: P_CREATE,
             operation: c.operation.clone(),
-            statement: None,
+            statement: [0x7A; 32],
         };
         let accepted = kept_genesis_accepted(NETWORK, &c.preimage_bytes, &kept, &c.token_policies)
             .expect("the kept genesis re-accepts");
+        // The owner carry's statement T kept with the creation comes back
+        // with the acceptance, and decides nothing else of it.
+        assert_eq!(accepted.owner_statement(), Some(&[0x7A; 32]));
         assert_eq!(
             accepted,
-            accept(&c).unwrap(),
+            accept(&c).unwrap().with_owner_statement([0x7A; 32]),
             "the same acceptance as the walk's"
         );
-        // The owner carry's statement T kept with the creation comes back
-        // with the acceptance, and decides nothing of it.
-        let with_t = KeptOwnerCreation {
-            statement: Some([0x7A; 32]),
-            ..kept.clone()
-        };
-        let accepted_with_t =
-            kept_genesis_accepted(NETWORK, &c.preimage_bytes, &with_t, &c.token_policies)
-                .expect("the kept genesis re-accepts with its T");
-        assert_eq!(accepted_with_t.owner_statement(), Some(&[0x7A; 32]));
-        assert_eq!(accepted_with_t.with_owner_statement(None), accepted);
 
         let mut changed = VaultGenesisPreimage::decode(&c.preimage_bytes).unwrap();
         changed.state.reserve_a += 1;

@@ -174,7 +174,16 @@ pub mod arm {
     pub const SYMBOL_LEN: u64 = 36;
     pub const DEC_META: u64 = 37;
     pub const HIT: u64 = 38;
-    pub const COUNT: u64 = 39;
+    /// Research build: a SoFi operation's tag (a setup's, a market vault creation's, an escrow vault creation's);
+    /// its head, by kind; signed escrow terms' branch count; one branch; computed escrow terms' rest.
+    pub const SOFI: u64 = 39;
+    pub const SOFI_SETUP: u64 = 40;
+    pub const SOFI_VAULT: u64 = 41;
+    pub const SOFI_ESCROW: u64 = 42;
+    pub const SOFI_BRANCHES: u64 = 43;
+    pub const SOFI_BRANCH: u64 = 44;
+    pub const SOFI_COMPUTED: u64 = 45;
+    pub const COUNT: u64 = 46;
 
     /// Whether the arm takes a piece of a run (its hint is the piece's bytes).
     pub fn is_piece(a: u64) -> bool {
@@ -215,6 +224,10 @@ fn at_code(at: At) -> u8 {
         At::Fee => 24,
         At::SymbolLen => 25,
         At::DecMeta => 26,
+        At::SofiHead => 28,
+        At::SofiBranches => 29,
+        At::SofiBranch => 30,
+        At::SofiComputed => 31,
     }
 }
 
@@ -245,6 +258,29 @@ const AT_SYMBOL_LEN: u8 = 25;
 const AT_DEC_META: u8 = 26;
 /// Research build: an anchored policy read to its end (`guests/succ_seg.py`, SA_PDONE).
 const AT_P_DONE: u8 = 27;
+const AT_SOFI_HEAD: u8 = 28;
+const AT_SOFI_BRANCHES: u8 = 29;
+const AT_SOFI_BRANCH: u8 = 30;
+const AT_SOFI_COMPUTED: u8 = 31;
+
+/// Research build: a SoFi operation's head, from its tag: a setup's (the tag, the body's length and its 242 bytes),
+/// a market vault creation's (the tag, the preimage, the record, the market policy and the two funded commits, each
+/// behind its length, and the funding policies' count), an escrow vault creation's (the tag, the preimage and the
+/// record behind their lengths, the terms' length and their first 68 bytes: class, schema, token, external
+/// commitment).
+pub const SOFI_SETUP_HEAD: u64 = 247;
+pub const SOFI_VAULT_HEAD: u64 = 551;
+pub const SOFI_ESCROW_HEAD: u64 = 471;
+/// Research build: the bytes the head's step hashes beyond the address stream (`econ::sofi_values`, and of a
+/// creation `econ::sofi_head_checks`): a setup's setup id, h0, leaf value and values digest; a creation's vault id,
+/// state leaf value, record leaf value and values digest, and a market vault's policy's two digests.
+pub const SOFI_SETUP_DERIVED: u64 = 104 + 32 + 68 + 296;
+pub const SOFI_VAULT_DERIVED: u64 = 72 + 230 + 84 + 510 + 72 + 32;
+pub const SOFI_ESCROW_DERIVED: u64 = 72 + 230 + 84 + 546;
+/// Where the genesis state's market slot lies in a creation's head (the escrow's terms' address must be it).
+pub const SOFI_SLOT_AT: u64 = 157;
+/// Computed escrow terms after their first 68 bytes: the table's rest, the branch count and three fixed branches.
+pub const SOFI_COMPUTED_REST: u64 = 492;
 
 const RUN_NONE: u8 = 0;
 const RUN_OP_SIG: u8 = 2;
@@ -324,6 +360,9 @@ pub struct Image {
     pub online_checked: bool,
     pub reserve_id: D32,
     pub generation: u64,
+    /// Research build: a market vault creation's funding policies (`guests/succ_seg.py`, SQ_ONL): 1 while the first
+    /// of two is read, 2 while the second is; 0 otherwise.
+    pub phase: u8,
     pub parse: crate::successor_stream::Parse,
     pub addr: Hash,
     pub tip: Hash,
@@ -372,8 +411,33 @@ impl Image {
         Self::of(&State::start())
     }
 
-    /// The reference's state, as the program holds it.
+    /// The reference's state, as the program holds it. Research build: of a SoFi operation, what the program keeps in
+    /// cells the operation's kind leaves free: the head's digest (`to_device`), escrow terms' slot (`to_genesis`),
+    /// branch count (`parse.chars`), last label (`parse.prints`, `parse.key_len`) and end (`parse.end`).
     pub fn of(s: &State) -> Self {
+        let mut image = Self::of_read(s);
+        if crate::econ::is_sofi(s.got.kind) && s.got.sofi.is_some() {
+            image.to_device = s.got.sofi_values.x;
+            if matches!(s.at, At::SofiBranches | At::SofiBranch | At::SofiComputed) {
+                image.to_genesis = s.got.terms_slot;
+                image.parse.end = s.got.terms_end;
+                image.parse.chars = u64::from(s.got.branches_left);
+                let mut padded = [0u8; 64];
+                let n = s.got.last_label.len().min(64);
+                padded[..n].copy_from_slice(&s.got.last_label[..n]);
+                for c in 0..4 {
+                    image.parse.prints[c] = cell(&padded[16 * c..16 * c + 16]);
+                }
+                image.parse.key_len = n as u64;
+                if let Some(sofi) = &s.got.sofi {
+                    image.policy_commit = sofi.token_a;
+                }
+            }
+        }
+        image
+    }
+
+    fn of_read(s: &State) -> Self {
         Image {
             p: s.p,
             at: at_code(s.at),
@@ -392,6 +456,7 @@ impl Image {
             online_checked: s.got.online_checked,
             reserve_id: s.got.reserve_id,
             generation: s.got.generation,
+            phase: 0,
             parse: s.parse.clone(),
             addr: s.addr.clone(),
             tip: s.tip.clone(),
@@ -407,8 +472,12 @@ impl Image {
         let run = self.at == AT_RUN;
         let in_op = (AT_OP_TAG..=AT_GENERATION).contains(&self.at)
             || (AT_TOKEN_ID_LEN..=AT_DEC_META).contains(&self.at)
+            || (AT_SOFI_HEAD..=AT_SOFI_COMPUTED).contains(&self.at)
             || (run && run_in_op(self.run_kind));
-        let in_policy = (AT_P_HEAD..=AT_P_ALLOW).contains(&self.at) || (run && run_in_policy(self.run_kind));
+        // Escrow terms are taken by the policy's stream, tagged as their address's inner digest.
+        let in_policy = (AT_P_HEAD..=AT_P_ALLOW).contains(&self.at)
+            || (AT_SOFI_BRANCHES..=AT_SOFI_COMPUTED).contains(&self.at)
+            || (run && run_in_policy(self.run_kind));
         if self.policy_mode() {
             // An anchored policy's bytes are taken by the policy's digest alone.
             return [false, false, in_policy];
@@ -473,7 +542,7 @@ impl Image {
         out.extend(cells(&self.to_genesis));
         out.push(be(self.amount));
         out.extend(cells(&self.policy_commit));
-        out.push(F128::new(u64::from(self.online_checked), 0));
+        out.push(F128::new(u64::from(self.online_checked) | u64::from(self.phase), 0));
         out.extend(cells(&self.reserve_id));
         out.push(be(self.generation));
         let q = &self.parse;
@@ -557,6 +626,10 @@ impl Image {
                     AT_P_DONE
                 } else if self.kind == OP_BURN {
                     AT_MSG_LEN
+                } else if crate::econ::is_sofi(self.kind) && self.phase == 1 {
+                    // Research build: a market vault creation's second funded token's policy follows.
+                    self.phase = 2;
+                    AT_POLICY_LEN
                 } else {
                     AT_SIG_LEN
                 }
@@ -565,6 +638,32 @@ impl Image {
         };
         self.run = 0;
         self.run_kind = RUN_NONE;
+    }
+
+    /// Research build: a creation's funding policies' count, the funded commits that carry a policy in order: the
+    /// first's policy next (its commit the policy commit, the second's waiting, flagged), or the signature field.
+    fn funding(&mut self, funded: &[D32]) {
+        let policied = crate::econ::carried_policy_commits(funded);
+        match policied.as_slice() {
+            [] => self.at = AT_SIG_LEN,
+            [first, rest @ ..] => {
+                self.policy_commit = *first;
+                if let [second] = rest {
+                    self.reserve_id = *second;
+                    self.phase = 1;
+                }
+                self.at = AT_POLICY_LEN;
+            }
+        }
+    }
+
+    /// Research build: escrow terms read to their end; the funding policies' count after them (the terms' token's
+    /// policy, unless pre-rooted). What the terms' read kept stays (the funding policy's read, if any, clears it).
+    fn terms_done(&mut self, e: &[u8]) {
+        self.op_take(e, 4, false);
+        self.parse.chars = 0;
+        let token = self.policy_commit;
+        self.funding(&[token]);
     }
 
     /// A text of `n` bytes of kind `k` begins: the automaton from U0, no character counted.
@@ -667,6 +766,11 @@ impl Image {
                         self.kind = OP_CREATE_TOKEN;
                         self.at = AT_TOKEN_ID_LEN;
                         arm::CREATE
+                    }
+                    t if crate::econ::is_sofi(t) => {
+                        self.kind = t;
+                        self.at = AT_SOFI_HEAD;
+                        arm::SOFI
                     }
                     _ => {
                         self.kind = OP_TRANSFER;
@@ -842,6 +946,68 @@ impl Image {
                 }
                 arm::DEC_META
             }
+            AT_SOFI_HEAD => {
+                let at = from - 1;
+                let arm = match self.kind {
+                    crate::econ::OP_SOFI_SETUP => {
+                        self.op_take(e, SOFI_SETUP_HEAD - 1, false);
+                        self.at = AT_SIG_LEN;
+                        arm::SOFI_SETUP
+                    }
+                    crate::econ::OP_SOFI_VAULT_CREATE => {
+                        let b = self.op_take(e, SOFI_VAULT_HEAD - 1, false);
+                        let fa = d32(&b[478..510]);
+                        let fb = d32(&b[514..546]);
+                        self.funding(&[fa, fb]);
+                        arm::SOFI_VAULT
+                    }
+                    _ => {
+                        let b = self.op_take(e, 402, false);
+                        let n = u64::from(u32::from_le_bytes([b[398], b[399], b[400], b[401]]));
+                        self.parse.end = self.p + n;
+                        self.to_genesis = d32(&b[(SOFI_SLOT_AT - 1) as usize..(SOFI_SLOT_AT + 31) as usize]);
+                        self.policy = Hash::tagged(crate::econ::NS_ESCROW_TERMS);
+                        let t = self.op_take(e, 68, true);
+                        self.policy_commit = d32(&t[4..36]);
+                        self.at = if t[..4] == [0, 0x63, 0, 1] { AT_SOFI_BRANCHES } else { AT_SOFI_COMPUTED };
+                        arm::SOFI_ESCROW
+                    }
+                };
+                self.to_device = crate::econ::sofi_values(&span(e, at, self.p - at)).x;
+                arm
+            }
+            AT_SOFI_BRANCHES => {
+                let b = self.op_take(e, 4, true);
+                self.parse.chars = u64::from(u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+                self.parse.prints = crate::successor_stream::Parse::default().prints;
+                self.parse.key_len = 0;
+                self.at = AT_SOFI_BRANCH;
+                arm::SOFI_BRANCHES
+            }
+            AT_SOFI_BRANCH => {
+                let l = u64::from(u32::from_be_bytes(span(e, from, 4).try_into().expect("four bytes")));
+                let label = self.op_take(e, 4 + l, true)[4..].to_vec();
+                // The label as the program keeps it: its bytes in four cells, zero past its end, and its length.
+                let mut padded = [0u8; 64];
+                let n = label.len().min(64);
+                padded[..n].copy_from_slice(&label[..n]);
+                for c in 0..4 {
+                    self.parse.prints[c] = cell(&padded[16 * c..16 * c + 16]);
+                }
+                self.parse.key_len = n as u64;
+                let signers = u64::from(u32::from_be_bytes(span(e, self.p, 4).try_into().expect("four bytes")));
+                self.op_take(e, 4 + 70 * signers + 64, true);
+                self.parse.chars = self.parse.chars.wrapping_sub(1);
+                if self.parse.chars == 0 {
+                    self.terms_done(e);
+                }
+                arm::SOFI_BRANCH
+            }
+            AT_SOFI_COMPUTED => {
+                self.op_take(e, SOFI_COMPUTED_REST, true);
+                self.terms_done(e);
+                arm::SOFI_COMPUTED
+            }
             AT_RUN if self.policy_mode() && self.run_kind == RUN_IDS && !self.found() && self.at_creator(e) => {
                 // The creator's device in the allowlist (`ss_hit`): one id, the run going on as a piece's.
                 self.p = from + 32;
@@ -1003,6 +1169,39 @@ fn placeholders(slots: usize) -> Vec<(String, String)> {
     out.extend(pair("SS_KCREATE", &h(crate::facts::TAG_CREATE_SUCCESSOR, &[])));
     out.extend(pair("SS_KPOL", &h(crate::facts::TAG_POLICY_FACT, &[])));
     out.extend(pair("SS_PSTART", &policy_start_digest()));
+    // Research build: SoFi (escrow terms' inner digest and address streams, the fact's tag, the pre-rooted commits).
+    out.push(("SS_ESC0_PLACEHOLDER".to_string(), stream(Some(crate::econ::NS_ESCROW_TERMS))));
+    let mut adt = Hash::tagged(crate::econ::TAG_STORAGE_OBJECT);
+    adt.absorb(crate::econ::NS_ESCROW_TERMS);
+    out.push(("SS_ADT0_PLACEHOLDER".to_string(), cell_list(&short_stream(&adt, slots))));
+    out.extend(pair("SS_KSOFI", &h(crate::facts::TAG_SOFI_SUCCESSOR, &[])));
+    // Research build: the streams of the digests a SoFi head's step computes (econ::sofi_values, sofi_head_checks).
+    let after = |tag: &[u8], more: &[&[u8]]| {
+        let mut x = Hash::tagged(tag);
+        for m in more {
+            x.absorb(m);
+        }
+        cell_list(&short_stream(&x, slots))
+    };
+    use crate::econ as e;
+    let rel_env = [crate::econ::CLASS_TRADER_RELATIONSHIP.to_be_bytes(), 1u16.to_be_bytes()].concat();
+    for (name, tag, more) in [
+        ("SS_VID0", e::TAG_SOFI_VAULT_ID, vec![]),
+        ("SS_VLS0", e::TAG_SOFI_VAULT_LEAF_STATE, vec![]),
+        ("SS_LST0", e::TAG_LEAF_STATE, vec![]),
+        ("SS_MKT0", e::NS_MARKET_POLICY, vec![]),
+        ("SS_MADT0", e::TAG_STORAGE_OBJECT, vec![e::NS_MARKET_POLICY]),
+        ("SS_SID0", e::TAG_SOFI_SETUP_ID, vec![]),
+        ("SS_RG0", e::TAG_SOFI_REL_GENESIS, vec![]),
+        ("SS_RLS0", e::TAG_LEAF_STATE, vec![&rel_env[..]]),
+        ("SS_XS0", e::TAG_SOFI_VALUES[0], vec![]),
+        ("SS_XV0", e::TAG_SOFI_VALUES[1], vec![]),
+        ("SS_XE0", e::TAG_SOFI_VALUES[2], vec![]),
+    ] {
+        out.push((format!("{name}_PLACEHOLDER"), after(tag, &more)));
+    }
+    out.extend(pair("SS_PRE0", &crate::econ::PRE_ROOTED[0]));
+    out.extend(pair("SS_PRE1", &crate::econ::PRE_ROOTED[1]));
     out
 }
 
@@ -1094,7 +1293,7 @@ impl Plan {
 /// | the whole evidence, no child | 651,148 (1.6 budgets) | 15,136,768 |
 /// | the first segment, no child | 1,440,000 | 13,907,968 |
 /// | a middle segment over the run before it | 600,000 | 14,966,784 |
-/// | the last segment over the run before it | 60,000 | 16,171,008 |
+/// | the last segment over the run before it | 50,116 | 14,598,144 |
 ///
 /// The first and the middle were measured with the long run the carried policy, the operation's signature field
 /// and the entropy in turn; the middle and the last over a child whose tables were padded to 16 million words.
@@ -1111,7 +1310,16 @@ pub struct Budget {
 }
 
 /// The planner's budgets.
-pub const BUDGET: Budget = Budget { single: 400_000, first: 1_440_000, middle: 600_000, last: 60_000 };
+///
+/// The last budget was 60,000 until 2026-12-14: at it the facts node of `token_range.bin`'s d4 and g3 (a transfer at
+/// the store's cap, the last segment's run before the signature field an allowlist's ids or a signer key) used
+/// 525,759 words of memory, just over 2^19, and was 16,171,008 committed words at the signature bound, a margin of
+/// 606,208. 50,116 is the signature field and 256 bytes hashed before it (the least [`planned_cuts`] takes), so the
+/// up to 9,884 more bytes of keys or ids the last segment hashed at 60,000 go into the segment before it (a
+/// middle segment, within its own budget). The cut moves; nothing read or checked changes. At 50,116 d4's and g3's
+/// facts nodes are 14,598,144 committed words at the bound (margin 2,179,072), memory 517,392 and 518,039 words,
+/// under 2^19 (`aggregation` tests `token_range`, `token_create`).
+pub const BUDGET: Budget = Budget { single: 400_000, first: 1_440_000, middle: 600_000, last: 50_116 };
 
 /// The device's signature field as the address takes it: its key, its length, its 49,856 bytes.
 const SIGNATURE_FIELD_BYTES: u64 = 4 + SIG_BYTES;
@@ -1134,6 +1342,11 @@ fn weight(before: &Image, after: &Image, step: &Step) -> u64 {
     let parsed = match step.arm {
         arm::TEXT => PARSE_WEIGHT * step.take,
         arm::KEY => KEY_WEIGHT * step.take,
+        // Research build: a SoFi head's derived digests; a branch's label and signers compared.
+        arm::SOFI_SETUP => SOFI_SETUP_DERIVED,
+        arm::SOFI_VAULT => SOFI_VAULT_DERIVED,
+        arm::SOFI_ESCROW => SOFI_ESCROW_DERIVED,
+        arm::SOFI_BRANCH => PARSE_WEIGHT * 64,
         _ => 0,
     };
     hashed_between(before, after) + parsed
@@ -1346,6 +1559,85 @@ pub struct Signer<'a> {
     pub credit: bool,
 }
 
+fn bit(x: bool) -> F128 {
+    F128::new(u64::from(x), 0)
+}
+
+/// Research build: `ss_lt`'s hint for byte strings `a` < `b` (each zero past its length, 64 bytes): 1 exactly before
+/// the first place they differ.
+fn lt_hint(a: &[u8; 64], b: &[u8; 64]) -> Vec<F128> {
+    let first = (0..64).find(|&k| a[k] != b[k]).unwrap_or(64);
+    (0..64).map(|k| bit(k < first)).collect()
+}
+
+/// Research build: the hints a SoFi escrow step takes beyond its arm, from the state `s` before it: of a signed
+/// branch its label's mask (`ss_mask`), the label's comparison with the last branch's and each signer's with the one
+/// before it (`ss_lt`); of computed terms a byte where the two keys differ (`ss_ne`).
+/// Research build: whether the commit `c` is pre-rooted (`ss_pre`): the answer, which one, and for each of the two an
+/// inverse of a non-zero difference of a cell when `c` is not it.
+fn pre_hint(c: &D32) -> Vec<F128> {
+    let [c0, c1] = cells(c);
+    let zero = F128::new(0, 0);
+    let ne = |q: &D32| -> [F128; 2] {
+        let [q0, q1] = cells(q);
+        if c0 != q0 {
+            [(c0 + q0).inv(), zero]
+        } else if c1 != q1 {
+            [zero, (c1 + q1).inv()]
+        } else {
+            [zero, zero]
+        }
+    };
+    let which = crate::econ::PRE_ROOTED.iter().position(|x| x == c);
+    let [u0, u1] = ne(&crate::econ::PRE_ROOTED[0]);
+    let [v0, v1] = ne(&crate::econ::PRE_ROOTED[1]);
+    vec![bit(which.is_some()), bit(which == Some(1)), u0, u1, v0, v1]
+}
+
+fn sofi_hints(e: &[u8], s: &Image, a: u64, w: &mut Streams) {
+    // The pre-rooted checks: a market vault's two funded commits; an escrow's terms' token where its terms end (the
+    // last signed branch, or the computed terms).
+    if a == arm::SOFI_VAULT {
+        let mut funded = [[0u8; 64]; 2];
+        for (k, at) in [478, 514].into_iter().enumerate() {
+            let c: D32 = span(e, s.p + at, 32).try_into().expect("a commit");
+            w.push("ss_pre", pre_hint(&c));
+            funded[k][..32].copy_from_slice(&c);
+        }
+        // The funded pair strictly ordered.
+        w.push("ss_lt", lt_hint(&funded[0], &funded[1]));
+    }
+    if a == arm::SOFI_COMPUTED || (a == arm::SOFI_BRANCH && s.parse.chars == 1) {
+        w.push("ss_pre", pre_hint(&s.policy_commit));
+    }
+    let pad = |b: &[u8]| {
+        let mut out = [0u8; 64];
+        out[..b.len().min(64)].copy_from_slice(&b[..b.len().min(64)]);
+        out
+    };
+    let be = |at: u64| u64::from(u32::from_be_bytes(span(e, at, 4).try_into().expect("four bytes")));
+    if a == arm::SOFI_BRANCH {
+        let l = be(s.p).min(64);
+        let label = pad(&span(e, s.p + 4, l));
+        w.push("ss_mask", (0..64).map(|k| bit(k < l)).collect());
+        let mut last = [0u8; 64];
+        for c in 0..4 {
+            last[16 * c..16 * c + 16].copy_from_slice(&cell_bytes(&s.parse.prints[c]));
+        }
+        w.push("ss_lt", lt_hint(&last, &label));
+        let x = s.p + 4 + l;
+        let n = be(x).clamp(1, 4);
+        let keys: Vec<[u8; 64]> = (0..n).map(|j| pad(&span(e, x + 4 + 70 * j + 6, 64))).collect();
+        for j in 1..keys.len() {
+            w.push("ss_lt", lt_hint(&keys[j - 1], &keys[j]));
+        }
+    } else if a == arm::SOFI_COMPUTED {
+        let ka = span(e, s.p + 70, 64);
+        let kb = span(e, s.p + 140, 64);
+        w.push("ss_ne", (0..64).map(|k| bit(ka[k] != kb[k])).collect());
+    }
+}
+
 /// The fact a last segment states of the evidence `e` when its run completes, `to` the state its steps end in
 /// (the plan's last segment's): of a faucet claim `facts::faucet_successor`, of a transfer `facts::successor` or,
 /// for a credit, `facts::credit_successor`. Nothing is checked here: this is what the program would state, so that
@@ -1359,7 +1651,10 @@ pub fn stated_fact(e: &[u8], to: &Image, signer: &Signer) -> D32 {
     }
     let read = span(e, 0, to.p + 4 + SIG_BYTES);
     let addr = h(TAG_SUCCESSOR_EVIDENCE, &[&read]);
-    if to.kind == OP_CREATE_TOKEN {
+    if crate::econ::is_sofi(to.kind) {
+        // Research build: what the read states of a SoFi operation for the step (`to_device`, `econ::sofi_values`).
+        crate::facts::sofi_successor(&addr, &to.c_dsm_plus, &to.operation_digest, signer.key, signer.signed, &to.to_device)
+    } else if to.kind == OP_CREATE_TOKEN {
         crate::facts::create_successor(
             &addr,
             &to.c_dsm_plus,
@@ -1448,7 +1743,6 @@ pub fn statement(first: bool, last: bool, from: &D32, to: &D32) -> [F128; 8] {
 /// key and length where the segment's steps end.
 pub fn segment_hints(e: &[u8], seg: &Segment, first: bool, last: bool, signer: &Signer, w: &mut Streams) {
     let one = |v: F128| vec![v];
-    let bit = |x: bool| F128::new(u64::from(x), 0);
     // M's cells from the cell before the segment's first byte's (a range's first cell may begin before it) to past
     // the last byte a step or the signature field's head reads, in sixteens.
     let mut m = TAG_SUCCESSOR_EVIDENCE.to_vec();
@@ -1490,11 +1784,16 @@ pub fn segment_hints(e: &[u8], seg: &Segment, first: bool, last: bool, signer: &
         w.push("ss_s2", s2);
         w.push("ss_s3", s3);
     }
+    let mut img = seg.from.clone();
     for step in &seg.steps {
         w.push("ss_op", one(gp(step.arm)));
         if arm::is_piece(step.arm) {
             w.push("ss_take", one(gp(step.take)));
         }
+        // Research build: a SoFi escrow's comparisons (`ss_lt`, `ss_mask`, `ss_ne`), from the state before the step.
+        sofi_hints(e, &img, step.arm, w);
+        let until = if arm::is_piece(step.arm) { Some(img.p + step.take) } else { None };
+        img.step(e, until);
     }
     if last && !seg.from.policy_mode() {
         let mut signer_cells = byte_cells(signer.key);

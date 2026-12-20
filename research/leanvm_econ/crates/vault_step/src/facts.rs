@@ -20,6 +20,7 @@ pub const TAG_RESERVE_CLAIM_FACT: &[u8] = b"DSM/economic-proof/fact/reserve-clai
 pub const TAG_CREDIT_SUCCESSOR: &[u8] = b"DSM/economic-proof/fact/credit-successor/v1";
 /// Research build: a creation's successor fact, and the anchored policy's fact a creation owes.
 pub const TAG_CREATE_SUCCESSOR: &[u8] = b"DSM/economic-proof/fact/create-successor/v1";
+pub const TAG_SOFI_SUCCESSOR: &[u8] = b"DSM/economic-proof/fact/sofi-successor/v1";
 pub const TAG_POLICY_FACT: &[u8] = b"DSM/economic-proof/fact/anchored-policy/v1";
 pub const TAG_NETWORK: &[u8] = b"DSM/economic-proof/network/v1";
 /// The network the merge is built for (Core's vectors'): an authority fact names it by `network(NETWORK)`.
@@ -164,6 +165,16 @@ pub fn create_successor(addr: &D32, c: &D32, od: &D32, key: &[u8; PK_BYTES], sig
     let mut a = [0u8; 32];
     a[..8].copy_from_slice(&supply.to_be_bytes());
     b3(&[&h(TAG_CREATE_SUCCESSOR, &[]), addr, c, od, key, signed, policy_commit, &a])
+}
+
+/// Research build: the successor evidence at `addr` carries the relationship commitment `c` its fields hash to, and
+/// an operation of digest `od` that is a SoFi setup, market vault creation or escrow vault creation whose head meets
+/// every rule whose bytes it holds (`econ::sofi_head_checks`) and states `values` (`econ::sofi_values`: the head's
+/// owner, position, vault, root, amounts and tokens as they lie, its digest, the record's leaf value and the state
+/// leaf value or h0), its funding policies those of the funded commits, each parsing and transferable, an escrow's
+/// terms strict and at its slots' address; the device's signature in it, by `key` over `signed`, verifies.
+pub fn sofi_successor(addr: &D32, c: &D32, od: &D32, key: &[u8; PK_BYTES], signed: &D32, values: &D32) -> D32 {
+    b3(&[&h(TAG_SOFI_SUCCESSOR, &[]), addr, c, od, key, signed, values])
 }
 
 /// Research build: the anchored policy at the commit `policy_commit` (bytes that hash to it under `DSM/policy`) parses

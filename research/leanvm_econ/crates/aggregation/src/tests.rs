@@ -195,13 +195,320 @@ const FIRST_PROGRAM_IV: &str = "7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa
 /// CreateToken (tag 20, the protocol's fee, its strings UTF-8) and, in its policy mode, the anchored policy alone
 /// (re-hashed to the token, parsed, releasing all its supply at creation, naming the creator, admitting its device,
 /// its supply), where no step, merge or segment took a creation: every earlier proof of the second program is
-/// unverifiable under it.
+/// unverifiable under it. Changed again by SoFi setups, market vault creations and escrow vault creations (Core's
+/// `semantic_write_set` SofiSetup, SofiVaultCreate and EscrowVaultCreate arms): the step takes a SoFi step (`es_sofi`,
+/// `guests/econ_sofi.py`: the operation's head laid out again from the values it checks, a creation's vault and
+/// genesis root derived, a market vault's policy at the address its state names with its pair ordered, the funded
+/// balances debited by exactly their amounts, the record inserted from absent, the mutations in key order, no credit
+/// source) and states the SoFi statement naming the head's digest; the merge owes for it the SoFi successor fact
+/// (`ef_sofi`); the successor segment reads the three operations (tags 34, 35 and 38: the head's lengths and digest,
+/// a market vault's funding policies, each transferable, an escrow's terms decoded strictly, at the address its three
+/// slots name, and its token's policy), where no step, merge or segment took one: every earlier proof of the second
+/// program is unverifiable under it. Changed again so that no byte of a SoFi operation is hashed twice: the
+/// successor read, the one proof holding the head's bytes, checks every rule they hold (`econ::sofi_head_checks`:
+/// envelopes, the state's owner and position, status, reserves, vault id, a market vault's policy and pair, an
+/// escrow's three slots, which nothing required equal before) and computes the Core digests over them (the state and
+/// record leaf values, a setup's h0), and states one values digest X (`econ::sofi_values`) where it stated the head's
+/// digest; the step no longer lays the head out or hashes it, and builds X from the values it checks
+/// (`econ::sofi_step_values`); the merge owes X where it owed the head's digest. Changed again to drop the head's
+/// digest from X: a second digest over the head's bytes in the read is still those bytes hashed twice, the address
+/// stream being the one hash over them; X carries instead, as the head's own byte runs, the fields the program that
+/// later reads the vault needs (the genesis state, an escrow's terms' class and external commitment, a setup's claim
+/// reference and key). Was 9e7375520cf08d3d07a917c11c306bc80bd668df1ac4aeabb35318a08d3100bb (feat/reserve-lineage-carry
+/// 5c6e9f4d8, merged into feat/sofi-carry).
+///
+/// Changed for S2 on feat/sofi-carry (`conditional.rs`): a step's parent may be a conditional carry of the third
+/// program (mark 18, owing nothing), which this program does not verify: it rebuilds the parent's statement digest
+/// under the third program's seed (a constant of this program, so this IV now follows the third program's), over the
+/// parent's cells and its proof's deferred cells, hinted, and names it as the step's parent; the parent's cells are
+/// compared as a carry child's are. Acceptance verifies the named proof beside the step
+/// (`conditional::names_conditional_parent`). 469,554 instructions.
+///
+/// Re-pinned for the third program's seed after the merge of feat/sofi-proofs up to 904097d12 (signed and computed
+/// escrow terms, mark 26); this program's source otherwise unchanged, 469,554 instructions. Was
+/// e992a14841a37e315f250299337817fce7881f4449867d5e4212482d3307dbe6.
+///
+/// Re-pinned for the third program's seed after S1b (each leg's vault bound to its creation, mark 32); this program's
+/// source unchanged, 469,554 instructions. Was 2525805f800ba2173ad1c8a56e4e89120d92da523e2f844f3ba2befcabc4f06d.
+///
+/// Re-pinned for the third program's seed after the legs' creations chain (mark 32 split into marks 32 and 33); this
+/// program's source unchanged, 469,554 instructions. Was
+/// 5aa8f8555e23fb36acc135f3acfc08adc53d043965b46489bbda9b87c81bc346.
+///
+/// Re-pinned for the merge of two changes:
+/// - each carried policy's parse beginning afresh in the successor read (`guests/succ_seg.py` `ss_len`, the policy's
+///   length: the parse's cells as `successor_stream::Parse::default`, no signer key's fingerprint kept). Core parses
+///   each carried policy on its own (`write_set.rs` `funded_tokens_permitted`, `parse_token_policy` per policy;
+///   `token_policy.rs` `creator_and_signers`, a key distinct within its own signer set), so a market vault creation
+///   whose two funding policies name one key (one owner's two tokens) is Core-valid and had no proof: the
+///   fingerprints were kept across both policies and `ss_key` refused the second. A key twice within one policy is
+///   still refused at the key's end. 469,532 instructions (was 469,554);
+/// - the third program's seed after S1c (the computed escrow consumer, marks 34-36), a constant of this program.
+/// Was 7ecd2a63cb979ad689bbd9a22e29993b85dea81bdea900ef23e5bbcf4ab38036 (S1c's seed, old successor read) and
+/// 0109cb2d9e39606efae2875b0b4b415de0ea8731dd380c2e364cc3090ccf1a33 (new successor read, the seed before S1c).
+///
+/// Re-pinned for the third program's seed after the merge of feat/sofi-carry (d6b24550d) into feat/sofi-proofs
+/// (9778b8cea); this program's source unchanged, 469,532 instructions. Was
+/// a5a640e82b5b3dc8d8359c0c1f65f4e021bbc62649eef4da3a52e0d4075af1b3 (and, on feat/sofi-proofs,
+/// 4b78e77f03b8a77b07a11acc6696c357222e273dbc731cb3ea12911d6818e3c7).
+///
+/// Re-pinned for the third program's seed after F_val states the release's outcome element and g^branch and F_ws the
+/// state's slots and the market (the ladder's facts); this program's source unchanged. Was
+/// 8c29dadb38434a13890b32f7ce44b827eb994b3f697202dce915677302f4f149.
+///
+/// Re-pinned for the third program's seed after the carry's facts node states the ladder's partial FP_op, the DLV
+/// folds, balances and cores' products (mark 19 cells 31-37); this program's source unchanged. Was
+/// df15b722ffbf3eb539250796894c88eb0f0975af86a76f1ffaaf41dcc8f02233.
+///
+/// Re-pinned for the third program's seed after the ladder (mark 41) and the carry's anchor; this program's source
+/// unchanged, 469,532 instructions. Was 528b84ad2d0b517a05434c99dd583fc715636dde771440a6e805eab65d75929e.
+///
+/// Changed so that this program verifies a child of the third inside the recursion (`cross.rs`), closing the S2 gap
+/// in which a conditional parent was named and never verified: each statement carries, after its deferred cells, the
+/// third program's seed and a second deferred claim, on the third program's bytecode. A node is hinted which
+/// children are of the third program (`child_x`); their fresh and own claims are batched in that second claim, and
+/// this program's children's second claims in it too, while the third program's children's claims on this program's
+/// bytecode join the node's own batch. The root recomputes both claims against both pinned programs. A step's
+/// conditional parent (mark 18) is such a child, compared as a carry child is. The third program's seed is a hint
+/// the root fixes, not a constant here, so this IV no longer follows the third program's. 470,238 instructions
+/// (476,217 as the payment benchmark compiles it, from 475,548). Was
+/// cf466f626268ae2c4453cd11b7a82787842a83592e8191efa7a8ba0a402680a4.
+///
+/// Re-pinned for the merge of feat/econ-cross-measure (81c45f56b) into feat/sofi-proofs (9f44353bf): this program
+/// verifies a conditional parent (mark 18) of the third as a child, with sofi-proofs' successor read. 470,216
+/// instructions. Was 88e690a96269fbf1a84469aa9a4aa2b984d2d15f6dc686b6ccf24faf0120c86a on feat/sofi-proofs and
+/// 6438ab106fda884bac154d91a25e07b09a60b6807c48a16ea562e3a55f9a1c4f on feat/econ-cross-measure.
 #[test]
 fn the_economic_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V2), SECOND_PROGRAM_IV);
 }
 
-const SECOND_PROGRAM_IV: &str = "cec73ac17f80872987c7b8b58e727d4ded36681634f9c8b0cafdb4f0002d5890";
+/// Research build: the third program, SoFi conditional positions (design (b)), under this engine: pinned as the first
+/// and second are, so a change to it is said as such. Built from the second program's node and statement (the same
+/// layout: the economic slot after the vault slots), with no vault step and the SoFi slot in place of the economic
+/// slot: the `0x007A` claim at a conditional position's root cell read in segments (`guests/sofi_claim.py`, mark 16,
+/// F's signature verified in the segment holding its bytes), the trader fold over `CCB(T°)` (`guests/sofi_fold.py`,
+/// mark 17) and the exercise at the first leg's attempt cell read in segments (`guests/sofi_exercise.py`, mark 20, F's
+/// signature in the exercise verified in the segment holding its bytes). A proof of it verifies under neither other
+/// program, and neither other program's proof verifies under it.
+///
+/// Re-pinned for the exercise reader (mark 20, the slot's piece named by `sp_fold` and `sp_ex`), and for three changes
+/// that keep what the claim and fold pieces check and only shrink their code, so the program's self-referential compile
+/// settles at 2^18 (260,102 instructions): `as_at` called once per piece instead of inlined in every arm, the state
+/// digests' stream cells copied in loops, and the claim's sorted-order check looping over the equal bytes instead of
+/// one specialised copy per first differing byte. Was 865c6932ae326dff86e508bbd2c0a178e96f222fa7343ead0ff2fc72f33f4509.
+///
+/// Re-pinned for the exercise reader's P(E) and closure objects: the settlement preimage decoded and E recomputed from
+/// it, the trader fold run on T° inside P(E) (T° hashed once), the canonical legs and shadows the witnesses', the
+/// witnesses' ids F's set and each closure object (a content address's, a single-root claim's) its reference's, by
+/// fingerprints, P's parent reference stated. The compile settles at 2^19 (264,817 instructions). Was
+/// 002a5811538a4a2f96b17bef336a5b41157a631ec0a63a0a8de6d03edc521a52.
+///
+/// Re-pinned for the remaining closure objects: a setup's (its rho over its body, its signature verified in its own
+/// segment) and a conditional claim's (its cell-entry id and the reference's fields stated, the carry naming the
+/// claim's own reading). 265,943 instructions at 2^19. Was
+/// 3b9dca976aca37438dd32a1ccbd008c2d7bf2273290110b4a34b03757485aea3.
+///
+/// Re-pinned for the setups the validation fetches (mark 21, `guests/sofi_setups.py`): one leg a segment, the setup's
+/// signature verified under its own key, conformance item 7's and validation's setup checks, and the claim at the
+/// setup's position read against the carry's history root. 268,421 instructions at 2^19. Was
+/// 247beea662368e29de52ff4037469b6f00a3a78a9cbbe7f0c3abbd3f2f3298c7.
+///
+/// Re-pinned for the setups' exact recognition: the whole envelope in the proof (every rule of `recognize_setup` and
+/// `SofiSetupBody::decode`), its cell-entry id over it once (the signature's bytes from the cells the check wrote)
+/// stated for acceptance, and history witnesses of 64 levels from 2^32. 270,503 instructions at 2^19. Was
+/// 5e1a300b5024af5473af5d225eb2fd31549266df605bfde9059bda384b3c163c.
+///
+/// Re-pinned for the closure setups' fingerprint: the exercise, the one reader of a setup its closure carries, states
+/// the product of (z + its element over rho, G, DevID, its position, its vault, its claim reference and its key), z
+/// F's identity's; the setups fetch takes such a setup's fields from the bytes it holds without verifying or hashing
+/// it again and states the same product over those legs, for the carry to compare. 270,861 instructions at 2^19. Was
+/// 942de6c1bf29f64eaf7ff6d69604a7552c9a19dfbfc90285560dddf505e02e2d.
+///
+/// Re-pinned for a setup at a resolved SoFi position: the 0x007A claim its K_root holds read in segments after the
+/// leg's (the claim program's steps and lazy streams over a variable source buffer, F''s signature not verified
+/// again, the claim's membership in the history at its end) and C_q's reference derived from it as Core derives it.
+/// 272,378 instructions at 2^19. Was 2ab7edf7ca16696e7b25cba82ef675545293c313a00889f00b8910803cc4745b.
+///
+/// On feat/sofi-duel, from the same 247beea6... base:
+///
+/// Re-pinned for computed escrow (`guests/sofi_duel.py`, mark 24, the slot's piece named by `sp_du`): the match
+/// cell's occupant read in segments, `wildstate-duel` v1 played in the proof, each signature verified in the segment
+/// holding its bytes, F_duel stated. 282,172 instructions at 2^19. Was
+/// 247beea662368e29de52ff4037469b6f00a3a78a9cbbe7f0c3abbd3f2f3298c7.
+///
+/// Re-pinned for the start cell's `0x006B MatchStart` (a Start's two readies and reveals, a Withdraw's signature,
+/// each signature in its own segment; F_duel's kind 2 or 3) and for the equivocation proof reading no program (Core's
+/// `equivocation_authority` reads none; the program pin is the transcript's alone). 283,781 instructions at 2^19.
+/// Was f91561c8345f346a110e58818bd02bf930b3b8f5aff40ea7eb27d2f12361759e.
+///
+/// Re-pinned for the merge of feat/sofi-duel (9e3da4d9d) into feat/sofi-proofs: the slot holds both the setups
+/// (mark 21, `sp_su`) and computed escrow (mark 24, `sp_du`), `sp_m = 16 + sp_fold + 4 sp_ex + 5 sp_su + 8 sp_du`,
+/// at most one of them. 290,217 instructions at 2^19. Was 6238f65cc27e200f3c667056ca1fa4ee3b5606cb177b663facd5372c06d0bb64
+/// (feat/sofi-proofs) and bb7a15013bde19dc6cde2ecf5d375468cafcd1ab4b7f50aa5f8f9e6440134975 (feat/sofi-duel).
+///
+/// Re-pinned for the closure matching rule Core's code gives (a closure may carry a setup no leg names, and two legs
+/// may name one setup): each closure setup's factor in the exercise's fingerprint is raised to the prover's m, twelve
+/// bits, which the honest prover gives as the number of P's legs naming it. 290,302 instructions at 2^19. Was
+/// 920f8ada1f058e820e6863a573ec8aa517cfcf519006a1806ac75818269067c5.
+///
+/// Re-pinned for a policy object by its content address (mark 25, `sp_ob`, `guests/sofi_object.py`): the market, fee
+/// and release objects SoFi validation reads, each read to F_obj (class, address, decodes, content).
+/// `sp_m = 16 + sp_fold + 4 sp_ex + 5 sp_su + 8 sp_du + 9 sp_ob`, at most one piece. 292,699 instructions at 2^19.
+/// Was b4bb24fd8b9ebb93806502656e34684f854375e41766bde6c6e0470e621cfb3d.
+///
+/// On feat/sofi-carry, after the merge of feat/reserve-lineage-carry (5c6e9f4d8, which left this program as it was):
+///
+/// Re-pinned for the conditional carry (S1, `guests/sofi_carry.py`): the carry's facts node (mark 19, `sp_cp`), F_claim
+/// and the exercise each opened once and compared (F, P, E, the legs, the records at F's attempts, P's parent
+/// reference, T° at q with C_q's void root, the fold's root C_q's realize root), and the carry (mark 18, `sp_ca`)
+/// over it and the setups' run (P's trader, key and legs, the closure setups' fingerprints with z and al F's identity,
+/// both Invalid bits clear, the parent's history and authority fact named, F's key the authority's, q's history leaf
+/// written, the ladder's facts owed). 292,570 instructions (298,564 compiled for 2^19). Was
+/// 4c1c7ca5c3e4e196d1005fab24978cd8ddf42cbd7e8b6760afbb496232311f1e.
+///
+/// From feat/sofi-proofs (merged up to 904097d12):
+///
+/// Re-pinned for an escrow vault's signed terms by their content address (mark 26, `sp_te`, `guests/sofi_terms.py`):
+/// each read to F_terms (address, decodes, token, K_verdict, the queried outcome's branch and recipient), every
+/// refusal of Core's decoder named by the prover and checked. `sp_m = ... + 9 sp_ob + 10 sp_te`, at most one piece.
+/// 300,228 instructions compiled for 2^19. Was 4c1c7ca5c3e4e196d1005fab24978cd8ddf42cbd7e8b6760afbb496232311f1e.
+///
+/// Re-pinned for computed escrow terms (0x0067) as the terms program's second kind (mark 26, kind g^2): the 560-byte
+/// layout's fixed bytes, distinct session keys, tau_c over the 268-byte table and K_match in K_verdict's cells, the
+/// query one of a-wins, b-wins, void or none; a decode refused by one named rule. 301,979 instructions compiled for
+/// 2^19. Was 683baf18af0d0abd529bcdb21ab48d5dafccddebbca8e0e5f5b3fe64c3dfa7f3.
+///
+/// The merge of the two (feat/sofi-carry and feat/sofi-proofs at 904097d12): the carry nodes and the terms piece
+/// together. 301,850 instructions (307,844 compiled for 2^19). Was
+/// 269983555dfe9fec07cfbe533ff382d20d1edc8c48805b6a5675abb18afc824a on feat/sofi-carry and
+/// 6e5317143692fd13dca6ded6dd1bf47ccc0b4d887e1a480a645631a59a61a77a on feat/sofi-proofs.
+///
+/// Re-pinned for S1b (`guests/sofi_carry.py`): the setups and legs' vaults node (mark 32, `sp_cv`, `ca_vnode`) takes
+/// the setups' run in the carry's place, opens P's legs' items to the setups' legs digest, and for each leg opens the
+/// creation step's statement T and the values digest X inside it (the head's own fields), the leg's vault X's, the
+/// genesis state generation zero, active and pinned to the set named; it states W (its key, the set, each leg's T),
+/// which the carry names as its witness. 302,929 instructions (308,923 compiled for 2^19). Was
+/// b448e05fdec24d1060dfcd7c165ad46a1516a1b69c200f4ba281df0c8bb14119.
+///
+/// Re-pinned for the legs' creations chain, sized for Core's worst case (ROUTE_MAX_LEGS escrow legs): mark 32 split so
+/// that every node verifies one child and stays about 20% under 2^19 memory cells. Each leg's values node (mark 32,
+/// `sp_cx`, `ca_xnode`: X opened from the head's fields, the genesis state generation zero, active and pinned, an
+/// escrow's class signed or computed, a computed leg owing its consumer; its child the setups' whole run or the leg
+/// before's statement node) and statement node (mark 33, `sp_ct`, `ca_tnode`: T over the leg's X, G, D and p, refused
+/// while a consumer is owed); the carry takes the chain's end, opens the setups' fact and P's legs, holds each leg's
+/// vault to the chain's and states W. 302,795 instructions (308,789 compiled for 2^19). Was
+/// f1794ee213ae9a4163ef1002a288429944443efea1aeb37083df5cb1c82ec595.
+///
+/// Re-pinned for S1c, the computed escrow consumer: a computed leg's duel pair (mark 35, `sp_cd`, `ca_dpair`: the
+/// start cell's F_duel and, after a Start, the match cell's; Core's `standing_for` label; K_start computed), consumer
+/// (mark 36, `sp_cc`, `ca_cons`: F_terms computed, K_match and label the pair's, the branch found) and binding (mark 34,
+/// `sp_cb`, `ca_bind`: the values node owing its consumer, class 00 67 00 02, the terms' address the three slots; cell
+/// 15 cleared, the link products multiplied); the statement node takes a values or binding node; the chain carries z,
+/// al and the link products at cells 28-31 (the values node the other slots at 32-35) and the carry checks z, al
+/// against F's identity and states the products at cells 26-27. 303,556 instructions (309,550 compiled for 2^19). Was
+/// fddf6183e136d7afe6eb1a4ba8d8a2333f80b7cb65eb406ed858550f83e0aee9.
+///
+/// Re-pinned for a token's policy by its commit (mark 27, `sp_tp`, `guests/sofi_tpol.py`): the successor read's own
+/// policy arms over the policy alone, the commit under `TAG_DSM_POLICY` and the transferable flag stated (F_tp).
+/// 318,321 instructions at 2^19. Was 6e5317143692fd13dca6ded6dd1bf47ccc0b4d887e1a480a645631a59a61a77a.
+///
+/// Re-pinned for a trader pre-balance as class g^3 of the object program (mark 25, `guests/sofi_object.py`): 108 bytes,
+/// 00 61 00 01, the amount not zero, addressed under DSM/sofi/trader-pre-balance-object/v1; F_obj's content its genesis,
+/// device, commit and amount. 318,606 instructions at 2^19. Was
+/// 992dbf05069f7d2e8f7dcba32851730dc3dc206f7e8162fc3463e63d9a120642.
+///
+/// Re-pinned for each DLV core's fold inside the exercise (SoFi validation piece 6, `ex_dleaf`, `ex_dfold`): Core's
+/// `dlv_fold_entries` with the leaves `vault_leaves_from_core` gives and `fold_core`, each core's (vault id, pre-root,
+/// root after, relationship checks, fold) an item of a value stream whose digest the fact states. 319,893
+/// instructions at 2^19. Was dab042197a0f13825ae050ead0dc2537953b49f82692371f58cb43d8e8c43c8a.
+///
+/// Re-pinned for the trader balances (SoFi piece 7, mark 29, `sp_bl`, `guests/sofi_bal.py`): Core's `trader_posts`
+/// over the items the exercise now streams in EX_RL (its digest F_ex's 43rd cell, in SF_P and SF_AT after `ex_vn`),
+/// with the market policy, escrow terms and pre-balance facts, F_bal stated. 322,283 instructions at 2^19. Was
+/// 0deb4f02ed68c96ea24289ccb88d8a7a4be48a96561b49bcd68ac54f74528b59.
+///
+/// Re-pinned for the exercise's operation (pieces 4 and 5) and P's parent reference: FP_op over P(E)'s elements of
+/// piece 4's `Op::elements`, tags 3 to 9 (B's head, hops, a swap's core references, T°'s head and entries, the cores,
+/// the named pre-balances); each DLV core's product (its hop, its own and its entries' elements, piece 5's) an item of
+/// a value stream; whether P's parent reference is in the closure (non-membership by the closure's strict order). F_ex
+/// 47 cells. 324,763 instructions at 2^19. Was dd7b65524183e3aad7f459bc1e01c5577c40e7dd4752132ae80e17a9bc073b4d.
+///
+/// Re-pinned for T° that does not fold: the exercise states T°'s fold in EX_DO (`ex_sfe`, as a DLV core's) instead of
+/// asserting it, FP_op's tag-6 folds cell 0 and the realize root zero when an entry's own path folds its pre leaf to
+/// another root (Core's `CoreDoesNotFold`). 325,115 instructions at 2^19. Was
+/// 088a9162ba457dd02232e91dbdd2109b6273f0720e4eb995d4e5d2495dcedfd9.
+///
+/// Re-pinned for SoFi validation of a swap, a close and a release (mark 30, `sp_va`, `guests/sofi_val.py`): one
+/// segment stating F_val (F's identity, Core's verdict and first reason, FP_op, FP_ev) over the hinted values and
+/// facts, Core's checks in Core's order. `sp_m = ... + 10 sp_te + 14 sp_va`, at most one piece. 307,370 instructions
+/// compiled for 2^19. Was 683baf18af0d0abd529bcdb21ab48d5dafccddebbca8e0e5f5b3fe64c3dfa7f3.
+///
+/// Re-pinned for the vault side of SoFi validation (mark 31, `sp_ws`, `guests/sofi_ws.py`): one segment stating F_ws
+/// (F's identity, B's branch, FP_op, FP_ev, the vault and its side's code) over one DLV core's hinted elements, the
+/// price in digits and the state key and leaf values hashed. `sp_m = ... + 14 sp_va + 15 sp_ws`, at most one piece.
+/// 316,394 instructions compiled for 2^19. Was 7ef21e032417c5313d4e454ce5c209af8c926ca333b400cf3f43a8255322c80c.
+///
+/// Re-pinned for SoFi route validation (mark 40, `sp_rv`, `guests/sofi_rv.py`): one segment stating F_rv (F's
+/// identity, Core's `route_validation` verdict, conformance item 6, item 5's cell at zero, FP_in) over the facts taken
+/// (F_val's, the setups' and the closure's membership). `sp_m = ... + 15 sp_ws + 56 sp_rv`, at most one piece.
+/// 316,615 instructions compiled for 2^19. Was 52a63a4b57ab011897f0d48b9be9dd81687213252f58e7abc65e51b675a9449e.
+///
+/// Re-pinned for the merge of SoFi validation (marks 30, 31 and 40) with T° that does not fold (`sp_m = ... + 11 sp_tp +
+/// 13 sp_bl + 14 sp_va + 15 sp_ws + 56 sp_rv`, at most one piece) and for piece 4 taking the exercise's parent bit
+/// (`va_m`): Core's `ParentReferenceNotInClosure` noted after `VoidRootIsNotThePreRoot` and before the core
+/// references, the bit FP_op's element of tag 11, and route validation's tag 3 that bit. 341,527 instructions at 2^19.
+/// Was 813345093284e4764156a2d497a0c7e612d857595a90f883fb2d7815dd604528 (and, on feat/sofi-val2,
+/// 407a3d4d0906d27941581b6f1f49a1efec353f2adb90dd68033e7bf8333414ef).
+///
+/// Re-pinned for the merge of feat/sofi-carry (d6b24550d: the carry, marks 18 and 19, the legs' creations chain, marks
+/// 32 and 33, and the computed escrow consumer, marks 34 to 36) into feat/sofi-proofs (9778b8cea): both slots' pieces
+/// beside each other, and the carry's facts node opening the exercise's 47 cells (was 39). 343,677 instructions
+/// (349,671 compiled for 2^19). Was 962b6aea9416726b65f5322d9fb3b9b9dab504daae37bd62db91b72e99ad447d on
+/// feat/sofi-proofs and 62807131868cb4e56cd30acb79482477864856444edfc961ccd194ee4e660933 on feat/sofi-carry.
+///
+/// Re-pinned for the ladder's facts: F_val's 10 cells (the release's outcome element, g^branch) and F_ws's 21 (the
+/// state's three slots, a swap's market). 343,725 instructions
+/// (349,719 compiled for 2^19). Was 1b273dfb5e2ae1407ea9f4d2c38db907b71dd942fba9fc3a53e47de85e6db8cc.
+///
+/// Re-pinned for the carry's facts node (mark 19) stating, for the ladder, F_val's FP_op less P's legs' elements and
+/// the exercise's DLV folds, balances and cores' products at cells 31-37. 343,779 instructions (349,773 compiled for
+/// 2^19). Was e7254aeb038237e1106019b79c512030390a8571c4f59f1bbc4df1b9030b7da9.
+///
+/// Re-pinned for the ladder (mark 41, `guests/sofi_ladder.py`: its head, ingest node and discharge), the carry's
+/// anchor at cells 14-15, the facts node's P* with the exercise's parent bit (cell 47), and the legs' creations chain
+/// carrying Dc (the computed leg's F_terms digest). 347,955 instructions (353,949 compiled for 2^19). Was
+/// 31396e79155e442e234f395cff34cb7bffcc0d2d8483cab0e4c712cd0c9a67ff.
+///
+/// Changed so that this program and the second verify each other's children inside the recursion (`cross.rs`): each
+/// statement carries the second program's seed and a second deferred claim, on the second program's bytecode, which
+/// the root recomputes against the pinned second program. The first leg's values node may verify the trader's parent
+/// carry as a second child (a carry of the second program, mark 3, or a conditional carry of this one, mark 18,
+/// owing nothing) and states its position, network, G, DevID, root, authority fact and history; the chain carries
+/// them to its end, and the carry holds them to its claim's parent position, register, void root, authority fact and
+/// history whenever the chain states a parent. 303,646 instructions (309,625 compiled for 2^19). Was
+/// fddf6183e136d7afe6eb1a4ba8d8a2333f80b7cb65eb406ed858550f83e0aee9.
+///
+/// Re-pinned for the merge of feat/econ-cross-measure (81c45f56b) into feat/sofi-proofs (9f44353bf): the cross
+/// verification with the ladder and pieces 4, 5 and 8. The chain's cells being full since S1c and Dc, the trader's
+/// parent rides it as its position (cell 1) and one digest of its block (`sofi_carry_program::trader_parent_digest`:
+/// cells 13-14 of a values or binding node, 15-16 of a statement node), which the carry recomputes from its own fields.
+/// 348,815 instructions (354,794 compiled for 2^19). Was afa4a024c87b4f397a4277f44dc4c6d9b3798d79d512ee2471a1383b729ea1fe
+/// on feat/sofi-proofs and 4899a305c4901ddce1a5965b7db2b30b9022885c237d09c604451f0e99b7cf6c on feat/econ-cross-measure.
+///
+/// Re-pinned for Dv, a signed escrow leg's verdict digest (`sofi_ladder_program::verdict_digest`): the leg's statement
+/// node states it at cells 17-18 (the prover's for a signed leg, zeros for any other), the carry at 36-37 (`keys`), the
+/// ladder's head at state cells 30-31, and the signed terms ingest (`ld_terms`) holds it to the K_verdict and query it
+/// takes. 348,853 instructions (354,832 compiled for 2^19). Was
+/// c49b92408eacc1bb0f2c95649f589e3a63f6cf653367a0ebb5f60f65d1ff6275.
+#[test]
+fn the_sofi_program_is_pinned() {
+    assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
+}
+
+const THIRD_PROGRAM_IV: &str = "a84fa07d8eb2d687946f58e845074cd18e6e88c41b209d807f01d6f9afe939ea";
+
+const SECOND_PROGRAM_IV: &str = "e2991da8a2b620f20de3ec323c0fd5651f3295f9795c94fa3c80b70c4eedfddf";
 
 /// Beta's vault program as the vault engine (`leanvm-b3`, main) computes its IV, measured on main's build.
 const BETA_VAULT_ENGINE_FIRST_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";
@@ -217,12 +524,14 @@ const EARLIER_RESEARCH_FIRST_PROGRAM_IV: &str = "7a92f6c0f0c6ef30ed4c73cd6d93d3a
 #[test]
 fn the_economic_engine_is_its_own_version() {
     assert_eq!(verifier::TAG, b"leanvm-e1");
-    for v in [GuestVersion::V1, GuestVersion::V2] {
+    for v in [GuestVersion::V1, GuestVersion::V2, GuestVersion::V3] {
         for other in [BETA_VAULT_ENGINE_FIRST_PROGRAM_IV, EARLIER_RESEARCH_FIRST_PROGRAM_IV] {
             assert_ne!(hex_iv(v), other, "{v:?} under this engine has an IV another engine's verifier holds");
         }
     }
     assert_ne!(hex_iv(GuestVersion::V1), hex_iv(GuestVersion::V2), "the two programs are one");
+    assert_ne!(hex_iv(GuestVersion::V1), hex_iv(GuestVersion::V3), "the first and third programs are one");
+    assert_ne!(hex_iv(GuestVersion::V2), hex_iv(GuestVersion::V3), "the second and third programs are one");
 }
 
 fn hex_iv(version: GuestVersion) -> String {
@@ -1868,7 +2177,55 @@ fn a_successor_leaf_proves_cores_evidence() {
     changed("another relationship key", 2);
     changed("another entropy", 50_177 + 5);
     changed("another token policy", 106 + 169 + 3);
-    changed("an operation that is not a transfer", 106);
+    // The transfer's tag 39 made 37, a tag no arm of the read takes: the read goes on as a transfer's and the
+    // transfer arm's tag check (guests/succ_seg.py:1083, `assert w[16] == 39`) refuses it. 39 ^ 1 is 38, an escrow
+    // vault creation's tag, which the SoFi arm takes since a711ff959; that read is not this check's.
+    let mut e = evidence.clone();
+    e[106] ^= 2;
+    assert_eq!(e[106], 37);
+    assert_eq!(node(e).err(), Some(AggregateError::ProvingFailed), "an operation that is not a transfer");
+}
+
+/// Research build: a transfer's operation tag (byte 106 of Core's successor evidence, 39) forged to a SoFi operation's
+/// (34 a setup, 35 a market vault creation, 38 an escrow vault creation), read in segments. The hints are a forging
+/// prover's: the planner follows the bytes, so the read takes the SoFi tag arm (`ss_optag` k 4, which takes 34, 35
+/// and 38) and then the SoFi head arm of that kind (`ss_sofi`). The head's first check is its length behind the tag,
+/// `ss_b4(src, p, 242, 0, 0, 0)` (guests/succ_seg.py:2176, a setup's body) or `ss_b4(src, p, 50, 1, 0, 0)` (2209, a
+/// market vault creation's preimage; 2298, an escrow vault creation's), whose first assertion `assert w[16] == b0`
+/// (succ_seg.py:1932) refuses: the transfer's bytes there are its recipient device's length, 32. The segment holding
+/// the tag does not prove; the honest evidence's does. The executor names it: a write-once conflict in `ss_b4`, the
+/// constant 0xf2 (242) or 0x32 (50) against the evidence's 0x20 (32).
+#[test]
+fn a_transfer_whose_tag_is_forged_to_a_sofi_tag_is_refused_in_segments() {
+    use vault_step::successor_seg_program as sp;
+    StableProver::init();
+    let fields = vault_step::econ::vector_fields(ECONOMIC_VECTOR).expect("the vector");
+    let [a, _] = vault_step::econ::vector_steps(&fields).expect("two steps");
+    let debit = vault_step::econ::debit_step(&a).expect("Core's step at 2");
+    let (key, signed) = (debit.owed[3].key, debit.owed[3].message);
+    let evidence = a.successor.to_vec();
+    assert_eq!(evidence[106], 39, "a transfer's tag");
+    // The bytes the SoFi head arm's first check reads: the recipient device's length, not a SoFi head's.
+    assert_eq!(evidence[107..111], [32, 0, 0, 0], "the transfer's recipient device's length");
+    let cuts = [20_000u64, 40_000];
+    let segment0 = |e: &[u8]| {
+        let plan = sp::Plan::new(e, &cuts);
+        assert!(plan.segments[0].to.p > 111, "segment 0 holds the tag and the head's length");
+        let seg = EconomicSuccessorSegment { evidence: e, plan: &plan, index: 0, key, signed, credit: false, child: None };
+        aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::SuccessorSegment(&seg)).map(|(claims, proof, _)| (claims, proof))
+    };
+    let (claims, proof) = segment0(&evidence).expect("the honest transfer's segment 0");
+    assert!(proof.verify_economic(&claims), "the honest segment verifies");
+    for (tag, check) in [
+        (34u8, "ss_b4(src, p, 242, 0, 0, 0) at succ_seg.py:2176: assert w[16] == b0 (succ_seg.py:1932), 32 is not 242"),
+        (35, "ss_b4(src, p, 50, 1, 0, 0) at succ_seg.py:2209: assert w[16] == b0 (succ_seg.py:1932), 32 is not 50"),
+        (38, "ss_b4(src, p, 50, 1, 0, 0) at succ_seg.py:2298: assert w[16] == b0 (succ_seg.py:1932), 32 is not 50"),
+    ] {
+        let mut e = evidence.clone();
+        e[106] = tag;
+        assert_eq!(segment0(&e).err(), Some(AggregateError::ProvingFailed), "tag {tag}: refused by {check}");
+        eprintln!("SUCCESSOR transfer tag forged to {tag}: segment 0 refused by {check}");
+    }
 }
 
 const ONLINE_CHECKED_VECTOR: &[u8] = include_bytes!(
@@ -2650,9 +3007,14 @@ fn a_credit_successor_leaf_states_the_fact_the_credit_owes() {
 
 #[test]
 fn the_node_program_size() {
-    for v in [GuestVersion::V1, GuestVersion::V2] {
+    for v in [GuestVersion::V1, GuestVersion::V2, GuestVersion::V3] {
         let c = crate::guest::compile_guest(v, 20);
         eprintln!("{v:?}: {} instructions (padded {})", c.code_len(), c.prog.len());
+    }
+    // The third program at each size its own compile may assume (its bytecode's log size is baked into it).
+    for kbc in [18, 19] {
+        let c = crate::guest::compile_guest(GuestVersion::V3, kbc);
+        eprintln!("V3 compiled for 2^{kbc}: {} instructions (padded {})", c.code_len(), c.prog.len());
     }
 }
 
@@ -2944,14 +3306,14 @@ fn successor_segments_bind_to_the_run_before_them_and_to_nothing_else() {
 // the source) and the discharge. Each attack below is refused by a named check of the programs, through the node
 // that proves and verifies every proof.
 
-const REPEATED_VECTOR: &[u8] =
+pub(super) const REPEATED_VECTOR: &[u8] =
     include_bytes!("../../../../../dsm_client/deterministic_state_machine/dsm/tests/vectors/economic_credit_repeated.bin");
 
-type ENode = (EconomicClaims, AggregateProof);
-type EMade = Result<(EconomicClaims, AggregateProof, isa::Stats), AggregateError>;
+pub(super) type ENode = (EconomicClaims, AggregateProof);
+pub(super) type EMade = Result<(EconomicClaims, AggregateProof, isa::Stats), AggregateError>;
 
 /// The node's proof made and verified.
-fn e_made(what: &str, out: EMade) -> ENode {
+pub(super) fn e_made(what: &str, out: EMade) -> ENode {
     let (claims, proof, stats) = out.unwrap_or_else(|e| panic!("{what}: {e:?}"));
     assert!(proof.verify_economic(&claims), "{what} verifies");
     eprintln!("NARROW {what}: cycles={}", stats.cycles);
@@ -2959,13 +3321,13 @@ fn e_made(what: &str, out: EMade) -> ENode {
 }
 
 /// The node refuses: its program's run fails a check, so no proof is made.
-fn e_refused(what: &str, out: EMade) {
+pub(super) fn e_refused(what: &str, out: EMade) {
     assert_eq!(out.err(), Some(AggregateError::ProvingFailed), "{what}");
     eprintln!("NARROW refused: {what}");
 }
 
 /// The node refuses once `forge` edits the hints an honest prover gives.
-fn e_forged(what: &str, forge: impl FnOnce(&mut Hints) + 'static, run: impl FnOnce() -> EMade) {
+pub(super) fn e_forged(what: &str, forge: impl FnOnce(&mut Hints) + 'static, run: impl FnOnce() -> EMade) {
     FORGE.with(|f| *f.borrow_mut() = Some(Box::new(forge)));
     e_refused(what, run());
 }
@@ -2974,7 +3336,7 @@ fn e_work(kids: &[ENode], w: EconomicWork<'_>) -> EMade {
     aggregate_economic_work::<StableProver>(kids, 1, w)
 }
 
-fn e_step(kids: &[ENode], step: &EconomicStep<'_>) -> EMade {
+pub(super) fn e_step(kids: &[ENode], step: &EconomicStep<'_>) -> EMade {
     aggregate_economic::<StableProver>(kids, vec![], vec![], None, OutputClaims::All, 1, &[], Some(step))
 }
 
@@ -2988,7 +3350,7 @@ fn e_entry(n: &ENode) -> vault_step::history::Entry {
 }
 
 /// A register's faucet claim at 1 proven to its carry K_1, owing nothing.
-fn e_faucet(first: &vault_step::econ::StepInputs<'_>, release: &[u8]) -> ENode {
+pub(super) fn e_faucet(first: &vault_step::econ::StepInputs<'_>, release: &[u8]) -> ENode {
     let faucet = vault_step::econ::faucet_step(first, release).expect("Core's faucet claim");
     let step = EconomicStep { step: EconomicStepKind::Faucet(faucet.clone()), position_prev: 0, root_prev: first.root_prev };
     let s1 = e_made("faucet step", e_step(&[], &step));
@@ -3511,4 +3873,133 @@ fn a_payer_carry_on_another_network_is_no_source() {
     let theirs = vault_step::credit_facts::source(&other, &k2.genesis, &k2.device, k2.position, &k2.anchors);
     let on_b = vault_step::credit_facts::source(&b.network, &k2.genesis, &k2.device, k2.position, &k2.anchors);
     assert_ne!(theirs, on_b, "the network is in the source fact");
+}
+
+/// Measurement, not a check (econ-unify): the plain payment set, timed per proof. A's debit from K_1 (step, merge,
+/// successor leaf, discharge: K_2), then B's first credit with K_2 as the source (step, merge, authority leaf, credit
+/// successor leaf, facts, fold, discharge: B's K_1). K_1 is made once, untimed. `PAY_REPS` rounds (default 5); each
+/// proof's median, the set's median, each proof's committed words and memory cells, and the process's peak resident
+/// set where the OS reports it in-process (Linux/Android `VmHWM`; on the Mac run under `/usr/bin/time -l`). Run with
+/// and without `--features econ-unify` to compare today's V2 with the unified program.
+#[test]
+#[ignore = "benchmark"]
+fn payment_bench() {
+    use vault_step::econ_program::{REPEATED_PAYMENTS, Side, credit_sign_digest, vector_credit, vector_debit, vector_faucet};
+    StableProver::init();
+    let reps: usize = std::env::var("PAY_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+    let kbc = crate::guest::guest_of(GuestVersion::V2).prog.len().trailing_zeros();
+    let code = crate::guest::compile_guest(GuestVersion::V2, kbc as usize).code_len();
+    println!("PAY program: unified={} instructions={code} bin=2^{kbc}", cfg!(feature = "econ-unify"));
+    let f = vault_step::econ::vector_fields(REPEATED_VECTOR).expect("the repeated vector");
+    let pay = REPEATED_PAYMENTS[0];
+    let (first, release) = vector_faucet(&f, Side::A).expect("A's faucet claim");
+    let a1 = e_faucet(&first, release);
+    let mut hist = vault_step::history::Fixed::default();
+    hist.append(&e_entry(&a1));
+    let ai = vector_debit(&f, Side::A, 2).expect("A's debit inputs");
+    let d = vault_step::econ::debit_step(&ai).expect("A's debit");
+    let c = vector_credit(&f, &pay, &d).expect("B's credit inputs");
+    let object = |ns: &str, addr: &[u8; 32]| vault_step::econ_program::credit_vector_object(&f, ns, addr).expect("an object Core read").to_vec();
+    let b_auth = object("DSM/economic-authority-evidence/v1", &c.manifest.authority_addr);
+    let b_succ = object("DSM/economic-dsm-successor-evidence/v1", &c.manifest.successor_addr);
+    let fa_b = vault_step::econ_final_program::authority_fact_of(&b_auth).expect("B's authority");
+    let fc = vault_step::econ_final_program::credit_successor_fact_unchecked(&b_succ, &c.authority.key, &credit_sign_digest(&c));
+    let mut times: std::collections::BTreeMap<&'static str, Vec<f64>> = Default::default();
+    let mut stats: std::collections::BTreeMap<&'static str, (usize, usize, usize)> = Default::default();
+    let mut totals = vec![];
+    let mut order: Vec<&'static str> = vec![];
+    for _ in 0..reps {
+        let mut total = 0.0;
+        let mut run = |name: &'static str, f: &mut dyn FnMut() -> EMade| -> ENode {
+            let t = std::time::Instant::now();
+            let (claims, proof, s) = f().unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            total += ms;
+            times.entry(name).or_default().push(ms);
+            stats.insert(name, (s.total_committed, s.memory_used, s.cycles));
+            if !order.contains(&name) {
+                order.push(name);
+            }
+            (claims, proof)
+        };
+        let es = EconomicStep { step: EconomicStepKind::Debit(d.clone()), position_prev: ai.position_prev, root_prev: ai.root_prev };
+        let step = run("A debit step", &mut || e_step(std::slice::from_ref(&a1), &es));
+        let owed = vault_step::econ_final_program::Owed::of(&d);
+        let merge = run("A debit merge", &mut || {
+            e_work(std::slice::from_ref(&step), EconomicWork::Merge(&EconomicMerge { claim: ai.claim.to_vec(), owed: owed.clone(), history: hist.siblings(2) }))
+        });
+        let s2 = &d.owed[3];
+        let leaf = run("A successor leaf", &mut || {
+            e_work(&[], EconomicWork::Facts(&EconomicFacts { successor: Some((ai.successor.to_vec(), s2.key, s2.message)), ..e_facts(vec![]) }))
+        });
+        let k2 = run("A discharge (K_2)", &mut || e_work(&[merge.clone(), leaf.clone()], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })));
+        let bes = EconomicStep { step: EconomicStepKind::Credit(c.clone()), position_prev: 0, root_prev: c.root_prev };
+        let b_step = run("B credit step", &mut || e_step(&[], &bes));
+        let bowed = vault_step::econ_final_program::Owed::of_credit(&c).expect("the credit's owed values");
+        let b_merge = run("B credit merge", &mut || {
+            e_work(
+                std::slice::from_ref(&b_step),
+                EconomicWork::Merge(&EconomicMerge { claim: f["b_claim_1"].to_vec(), owed: bowed.clone(), history: vault_step::history::Fixed::default().siblings(1) }),
+            )
+        });
+        let b_leaf = run("B authority leaf", &mut || {
+            let n = crate::authority::leaf_at::<StableProver>(&b_auth, &c.manifest.authority_position).expect("B's authority leaf");
+            Ok((n.0, n.1, isa::Stats::default()))
+        });
+        let b_csucc = run("B credit successor leaf", &mut || {
+            e_work(&[], EconomicWork::Facts(&EconomicFacts { credit_successor: Some((b_succ.clone(), c.authority.key, credit_sign_digest(&c))), ..e_facts(vec![]) }))
+        });
+        let b_facts = run("B facts (source K_2)", &mut || {
+            e_work(&[b_csucc.clone(), k2.clone()], EconomicWork::Facts(&EconomicFacts { source: Some(1), ..e_facts(vec![(0, vec![fc])]) }))
+        });
+        let k = k2.0.economic.expect("K_2");
+        let src = vault_step::credit_facts::source(&k.network, &k.genesis, &k.device, k.position, &k.anchors);
+        let b_fold = run("B fold", &mut || e_work(&[b_leaf.clone(), b_facts.clone()], EconomicWork::Facts(&e_facts(vec![(0, vec![fa_b]), (1, vec![fc, src])]))));
+        let b1 = run("B discharge (K_1)", &mut || e_work(&[b_merge.clone(), b_fold.clone()], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })));
+        assert_eq!(b1.0.economic.expect("B's K_1").owed, [0; 32]);
+        totals.push(total);
+    }
+    let median = |v: &mut Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    for name in &order {
+        let (w, m, cy) = stats[name];
+        let mut v = times[name].clone();
+        println!("PAY {name:28} median_ms={:9.1} committed={w:>9} memory={m:>8} cycles={cy:>8}", median(&mut v));
+    }
+    let hwm = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| s.lines().find(|l| l.starts_with("VmHWM:")).map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")))
+        .unwrap_or_default();
+    let all: Vec<String> = totals.iter().map(|t| format!("{t:.0}")).collect();
+    println!("PAY set median_ms={:.1} rounds=[{}] {hwm}", median(&mut totals), all.join(","));
+}
+
+/// Measurement only (econ-unify): in the unified program a step's conditional parent is a recursion child of the one
+/// bytecode (`ec_cextends`), read from the cells the node verified it against. A's debit at 2 proves over its parent
+/// carry K_1 (mark 3); told that K_1 is its conditional parent, the program reads the child's mark and refuses it (a
+/// carry is not a conditional carry). No real conditional carry owes nothing until the ladder exists, so no honest
+/// step over one is proven here.
+#[cfg(feature = "econ-unify")]
+#[test]
+fn unified_conditional_parent_is_a_verified_child() {
+    use vault_step::econ_program::{Side, vector_debit, vector_faucet};
+    StableProver::init();
+    let f = vault_step::econ::vector_fields(REPEATED_VECTOR).expect("the repeated vector");
+    let (first, release) = vector_faucet(&f, Side::A).expect("A's faucet claim");
+    let a1 = e_faucet(&first, release);
+    let ai = vector_debit(&f, Side::A, 2).expect("A's debit inputs");
+    let d = vault_step::econ::debit_step(&ai).expect("A's debit");
+    let es = EconomicStep { step: EconomicStepKind::Debit(d.clone()), position_prev: ai.position_prev, root_prev: ai.root_prev };
+    let ok = e_made("A debit step (unified)", e_step(std::slice::from_ref(&a1), &es));
+    assert!(ok.1.verify_economic(&ok.0));
+    e_forged(
+        "K_1 (mark 3) read as the step's conditional parent (mark 18)",
+        |hints: &mut Hints| {
+            *hints.entry_mut("ec_cond", 0) = vec![F128::ONE];
+            hints.push("ec_cextends", vec![F128::ONE]);
+        },
+        || e_step(std::slice::from_ref(&a1), &es),
+    );
 }
