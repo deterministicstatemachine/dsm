@@ -832,6 +832,11 @@ pub fn check(
     if s.conformance_invalid || s.validation_invalid {
         return Err("an Invalid position has no carry");
     }
+    // Core: the claim binds the canonical set of the committed network (economic/claim.rs 177, 234;
+    // economic/peer_lineage.rs 1244), and a leg's vault state is pinned to P's set (sofi/validation.rs 2804).
+    if p.network != vaults.pinned {
+        return Err("the setups' network is not the chain's pinned set");
+    }
     check_vaults(c, vaults)?;
     if parent.history != p.history {
         return Err("the parent's history is not the one the setups were read under");

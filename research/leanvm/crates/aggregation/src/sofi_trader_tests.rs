@@ -419,6 +419,37 @@ fn every_row_by_a_trader_with_a_proven_register_proves_its_carry_over_its_parent
         assert_eq!((r.claim.claim_id, r.exercise.exercise_id), (cr.claim_id, xr.exercise_id), "{name}: the ladder's row is the carry's");
         let k = want;
         let (states, fact_runs, _) = ladder(name, &r, &k, &kp, &mut tally);
+        if name == "k_route" {
+            // The setups' network held to the chain's pinned set: each leg's vault head pinned to another set X (the
+            // chain's own constraints take it: every vault is pinned to the set the chain names, X), over T's real
+            // setups (on the pinned set) and its parent. The carry is refused by a constraint (`fs[3..4] == ch[5..6]`,
+            // guests/sofi_carry.py), the hints forged.
+            let x_set = [0x5E; 32];
+            let mut moved = vs.creations.clone();
+            for c in &mut moved {
+                c.body[388..420].copy_from_slice(&x_set);
+            }
+            let vx = ca::Vaults { pinned: x_set, creations: moved };
+            let why = ca::check(&cr, &xr, &sr, &vx, &parent, true).expect_err("the reference refuses another set");
+            let endx = with_trader_parent(1, ps, || -> Result<Proven, AggregateError> {
+                let (mut at, _, _) = values0(&vx, false)?;
+                for leg in 0..vx.creations.len() {
+                    for statement in [false, true] {
+                        if leg == 0 && !statement {
+                            continue;
+                        }
+                        at = chain_node(&sr, &vx, leg, statement, at)?.0;
+                    }
+                }
+                Ok(at)
+            })
+            .unwrap_or_else(|e| panic!("{name}: the chain over vaults pinned to another set: {e}"));
+            let workx = CarryWork { claim: &cr, exercise: &xr, setups: &sr, vaults: &vx, parent: &parent, realized: true, children: [0, 1] };
+            let out = with_trader_parent(1, ps, || node(vec![facts_kept.clone(), endx], SofiWork::Carry(&workx), true));
+            assert!(matches!(out, Err(AggregateError::ProvingFailed)), "{name}: vaults pinned to another set: {:?}", out.err());
+            eprintln!("TR {name:16} refused by constraint: the setups' network is not the chain's pinned set");
+            refused.push(why);
+        }
         if !signed {
             continue;
         }
@@ -485,6 +516,7 @@ fn every_row_by_a_trader_with_a_proven_register_proves_its_carry_over_its_parent
         assert_eq!(
             refused,
             [
+                "the setups' network is not the chain's pinned set",
                 "the duel facts name another match than the vault's terms (Core: NotThisCell)",
                 "the match cell's fact names another match than the Start (Core: NotThisMatch)",
                 "the duel facts name another match than the vault's terms (Core: NotThisCell)",

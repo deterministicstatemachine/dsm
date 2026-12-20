@@ -508,12 +508,19 @@ fn the_economic_program_is_pinned() {
 /// set in `peer_lineage`), no longer to the setups' network (the register's pinned set, the network V2's carry
 /// states). 348,857 instructions (354,836 compiled for 2^19). Was
 /// a84fa07d8eb2d687946f58e845074cd18e6e88c41b209d807f01d6f9afe939ea.
+///
+/// Re-pinned for the setups' network: the carry holds it (the register's history's network, its claims' set) to the
+/// chain's pinned set, the set every leg's vault state is pinned to, as Core ties them (the claim binds the canonical
+/// set of the committed network, economic/claim.rs `root_register_storage_set_id` 177, 234, economic/peer_lineage.rs
+/// 1244; the position's cells under the register's pinned set, sofi/registration.rs 109-132; a leg's vault state
+/// pinned to P's set, sofi/validation.rs 2534, 2678, 2804). 348,857 instructions (354,836 compiled for 2^19): the two
+/// equalities cost no instruction. Was 909c8a3395c788cdf3fc87735602e42ffcf8cb3f68bfe6b03166b5280eaca2a6.
 #[test]
 fn the_sofi_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V3), THIRD_PROGRAM_IV);
 }
 
-const THIRD_PROGRAM_IV: &str = "909c8a3395c788cdf3fc87735602e42ffcf8cb3f68bfe6b03166b5280eaca2a6";
+const THIRD_PROGRAM_IV: &str = "fd4fc6152cbf3a0fc10d6d4207fa6576746002de3e6aa1138ebbbf6a6d36598a";
 
 const SECOND_PROGRAM_IV: &str = "e2991da8a2b620f20de3ec323c0fd5651f3295f9795c94fa3c80b70c4eedfddf";
 
