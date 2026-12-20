@@ -944,9 +944,6 @@ struct LegsRead {
     /// cell (SoFi Amendment S21) or the start and match cells (Amendment
     /// S22).
     verdict: Option<EscrowCellRead>,
-    /// For a Release against an accepted computed escrow vault, the terms
-    /// its accepted genesis commits, which `verdict` was read under.
-    computed_terms: Option<super::wire::ComputedEscrowTerms>,
 }
 
 impl LegsRead {
@@ -1353,18 +1350,6 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
         vault_id: &D32,
         verdict_cell: &D32,
     ) -> Result<Result<EscrowCellRead, NotEstablished>, VerifierFailure> {
-        Ok(self
-            .release_cells(vault_id, verdict_cell)?
-            .map(|(read, _)| read))
-    }
-
-    /// [`Self::read_release_cells`], with the computed terms the read stood
-    /// on handed back beside it: the same reads, in the same order.
-    fn release_cells(
-        &self,
-        vault_id: &D32,
-        verdict_cell: &D32,
-    ) -> Result<Result<ReleaseCells, NotEstablished>, VerifierFailure> {
         let computed = match self.vault_genesis(vault_id) {
             Ok(VaultGenesis::Accepted(accepted)) => accepted.computed().cloned(),
             Ok(
@@ -1377,13 +1362,13 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
         };
         Ok(match computed {
             Some(terms) => match UnboundCell::of(&terms, verdict_cell) {
-                Some(unbound) => Ok((EscrowCellRead::Unbound(unbound), Some(terms))),
+                Some(unbound) => Ok(EscrowCellRead::Unbound(unbound)),
                 None => self
                     .read_computed_cells(&terms)?
-                    .map(|read| (EscrowCellRead::Computed(read), Some(terms))),
+                    .map(EscrowCellRead::Computed),
             },
             None => match self.read_verdict_cell(verdict_cell)? {
-                Ok(read) => Ok((EscrowCellRead::Signed(read), None)),
+                Ok(read) => Ok(EscrowCellRead::Signed(read)),
                 Err(missing) => Err(NotEstablished::VerdictCell {
                     verdict_cell: *verdict_cell,
                     missing,
@@ -3301,16 +3286,16 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
         // A Release stands on the cell its vault's kind binds it to (SoFi
         // Amendments S21, S22): the verdict cell, or the start and match
         // cells. Nothing is read for any other operation.
-        let (verdict, computed_terms) = match exercise.preimage().settlement() {
+        let verdict = match exercise.preimage().settlement() {
             SettlementBody::Release {
                 vault_id,
                 verdict_cell,
                 ..
-            } => match self.release_cells(vault_id, verdict_cell)? {
-                Ok((read, terms)) => (Some(read), terms),
+            } => match self.read_release_cells(vault_id, verdict_cell)? {
+                Ok(read) => Some(read),
                 Err(why) => return Ok(Err(why)),
             },
-            SettlementBody::Swap { .. } | SettlementBody::Close { .. } => (None, None),
+            SettlementBody::Swap { .. } | SettlementBody::Close { .. } => None,
         };
         Ok(Ok(LegsRead {
             registration,
@@ -3318,7 +3303,6 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
             walks,
             parent_states,
             verdict,
-            computed_terms,
         }))
     }
 
@@ -3806,10 +3790,6 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
     }
 }
 
-/// A Release's cell read, and the computed terms it was read under (none for
-/// a signed escrow vault's verdict cell).
-type ReleaseCells = (EscrowCellRead, Option<super::wire::ComputedEscrowTerms>);
-
 /// What [`Verifier::position_facts`] establishes of one position.
 struct PositionFacts {
     precommit: TraderPrecommitBody,
@@ -3840,19 +3820,23 @@ pub struct PositionReading {
 }
 
 /// What a Release's cells read when native resolution stood on them: the
-/// release's vault and outcome, the read of the cell its vault's kind binds
-/// it to (the verdict cell, or the start and match cells), and for a
-/// computed escrow vault the terms its accepted genesis commits, which the
-/// cells were read under.
+/// release's vault and outcome, and the read of the cell its vault's kind
+/// binds it to (the verdict cell, or the start and match cells).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseReading {
     pub vault_id: D32,
     pub outcome: Vec<u8>,
     pub read: EscrowCellRead,
-    pub computed_terms: Option<super::wire::ComputedEscrowTerms>,
 }
 
 impl ReleaseReading {
+    /// The release's vault is a computed escrow vault: its cells are the
+    /// start and match cells, or a release naming another cell than its
+    /// `K_match` is unbound.
+    pub fn is_computed_escrow(&self) -> bool {
+        matches!(self.read, EscrowCellRead::Computed(..) | EscrowCellRead::Unbound(..))
+    }
+
     /// A Release's reading out of `read`, the reads its facts stood on; none
     /// for a swap or a close.
     fn of(settlement: &SettlementBody, read: LegsRead) -> Option<Self> {
@@ -3866,7 +3850,6 @@ impl ReleaseReading {
                 vault_id: *vault_id,
                 outcome: outcome.clone(),
                 read: cells,
-                computed_terms: read.computed_terms,
             }),
             _ => None,
         }

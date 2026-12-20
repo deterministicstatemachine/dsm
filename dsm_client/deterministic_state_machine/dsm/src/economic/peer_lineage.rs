@@ -2353,7 +2353,7 @@ impl Verifier<'_> {
         kept_head: Option<&KeptPeerState>,
     ) -> Result<Result<(), crate::economic::payer_carry::CarryRefusal>, PeerLineageFailure> {
         use crate::economic::payer_carry::{
-            self, CarryRefusal, ComputedLegReading, ConditionalReading, SignedLegReading,
+            self, CarryRefusal, ConditionalReading, SignedLegReading,
         };
         let (s, witness) = match payer_carry::verified_conditional_carry(record, genesis, device_id, q) {
             Ok(verified) => verified,
@@ -2448,15 +2448,11 @@ impl Verifier<'_> {
                 "position {q}: the resolver hands back no readings"
             ))));
         };
-        let computed = match reading
+        let computed_escrow = reading
             .release
-            .iter()
-            .filter_map(ComputedLegReading::of_release)
-            .collect::<Result<Vec<_>, _>>()
-        {
-            Ok(computed) => computed,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
+            .as_ref()
+            .filter(|release| release.is_computed_escrow())
+            .map(|release| release.vault_id);
         let mut creations = Vec::with_capacity(reading.creations.len());
         for (leg, t) in reading.creations.iter().enumerate() {
             match t {
@@ -2473,7 +2469,7 @@ impl Verifier<'_> {
             selected_root: root.economic_root(),
             exercise_entry: reading.exercise_entry,
             named_parent: reading.parent,
-            computed: &computed,
+            computed_escrow,
             signed: reading.release.as_ref().and_then(SignedLegReading::of_release),
             pinned_set: self.register.profile.storage_set_id,
             creations: &creations,
@@ -4999,7 +4995,7 @@ mod tests {
     /// make, so this starts from the binding's own keep
     /// (`keep_bound_conditional`, what `carried_conditional` calls once
     /// `bind_to_conditional` passes) and runs `validate_peer_step`'s answer
-    /// from there. The head is the ladder's r_a_wins at q 6 as Core resolved
+    /// from there. The head is the ladder's s_a_win at q 6 as Core resolved
     /// it (payer_carry `conditional_tests`: trader, fulfillment, selected
     /// root); the carry's history and authority are the test's own.
     /// MUTATION CONTROL: the answer dropping the bound head on `Unresolved`,
@@ -5016,8 +5012,8 @@ mod tests {
         let g = h("1111111111111111111111111111111111111111111111111111111111111111");
         let d = h("96e4fcf3a93cf1b147a31212819465e48ea48b937cad4768e1377a7109d21780");
         let q = 6;
-        let fulfillment_id = h("7d319f8193d09baa1a707d559e0e4c00b1acf664886a17ddd14345a8afcdb910");
-        let selected = h("87528e8f58a5e46bea64d417a1b2d0bc5dd72c02f6f2e399f116e230e60e84c0");
+        let fulfillment_id = h("f858da692a3534ccff61606eca200400370b2bddb59896bb1f963b6fbdc98f2b");
+        let selected = h("556f3e3b1313af79a304f0c822fe095aaea192686ac1c15341559582d8b8103d");
         let carry = KeptCarry {
             history: [0x20; 32],
             authority: [0x24; 32],

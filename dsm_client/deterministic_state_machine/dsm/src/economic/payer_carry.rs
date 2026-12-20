@@ -148,14 +148,11 @@ pub enum CarryRefusal {
     /// The conditional carry names another fulfillment than the one `C_q`
     /// names, the claim Core read at `K_root(q)`.
     OtherFulfillment,
-    /// The conditional carry's computed legs' cells (each leg's vault, label,
-    /// `K_start` and the start and match cells' entry ids) are not the ones
-    /// Core read at those cells when it resolved the position.
-    OtherComputedCells,
-    /// The conditional carry's computed legs' terms elements (each leg's
-    /// vault, token, `K_match` and the outcome's recipient) are not the ones
-    /// Core read in the vaults' terms when it resolved the position.
-    OtherComputedTerms,
+    /// Core's native resolution of the position read a computed escrow leg.
+    /// A computed escrow position has no conditional carry: its branch is its
+    /// outcome program's to decide, and no carry proves an outcome program's
+    /// rule. Under mandatory acceptance it is refused, with no other path.
+    ComputedEscrowNotCarried { vault: D32 },
     /// The conditional carry's verdict digest Dv (cells 36-37) is not the one
     /// Core's reading of the signed escrow leg gives: its `K_verdict` and the
     /// outcome the release queries.
@@ -262,13 +259,12 @@ impl core::fmt::Display for CarryRefusal {
                 "the conditional carry names another fulfillment than the claim at the position's \
                  root cell"
             ),
-            Self::OtherComputedCells => write!(
+            Self::ComputedEscrowNotCarried { vault } => write!(
                 f,
-                "the conditional carry's computed legs' cells are not the ones Core read at them"
-            ),
-            Self::OtherComputedTerms => write!(
-                f,
-                "the conditional carry's computed legs' terms are not the ones Core read"
+                "the position releases computed escrow vault {}, and a computed escrow position \
+                 has no conditional carry: its branch is its outcome program's to decide, which no \
+                 carry proves",
+                crate::utils::text_id::encode_base32_crockford(vault)
             ),
             Self::OtherSignedVerdict => write!(
                 f,
@@ -910,15 +906,7 @@ pub fn bind_to_credit(
 /// (`guests/sofi_carry.py`).
 pub const SOFI_CARRY_MARK: u8 = 18;
 
-/// The tag of a computed escrow leg's terms element (piece 4's tag 17), as
-/// the conditional carry folds it into its first link product.
-const TAG_TERMS_ELEMENT: u8 = 17;
-
-/// The tag of a computed escrow leg's outcome element (E64), as the
-/// conditional carry folds it into its second link product.
-const TAG_OUTCOME_ELEMENT: u8 = 64;
-
-/// The most bytes a computed escrow label takes in the outcome element: four
+/// The most bytes an outcome label takes in the verdict digest Dv: four
 /// cells.
 const OUTCOME_LABEL_MAX: usize = 64;
 
@@ -965,10 +953,9 @@ pub struct ConditionalCarryStatement {
     pub manifest: D32,
     /// Cell 24: the parent's authority fact.
     pub authority: D32,
-    /// The legs' creations chain's link products, cells 26 and 27: the
-    /// product of `(z + terms element)` over the computed legs, then the
-    /// product of `(z + outcome element)` (E64), `(z, al)` F's identity's
-    /// two cells.
+    /// Cells 26 and 27: one and one. The third program carries no computed
+    /// escrow leg (its creation check refuses the computed class), so it
+    /// states no link product here.
     pub parent: D32,
     pub proof: D32,
     /// Cell 30: the cell-entry id of the claim at `K_root(G, DevID, q)`.
@@ -979,92 +966,6 @@ pub struct ConditionalCarryStatement {
     /// Cells 36-37: Dv, a signed escrow leg's verdict digest
     /// ([`SignedLegReading::verdict_digest`]); zero without a signed leg.
     pub keys: D32,
-}
-
-/// One computed escrow leg as Core's native resolution read it when it
-/// resolved the position (`read_release_cells` -> `read_computed_cells`):
-/// the leg's vault, the release's outcome, what the vault's terms give for
-/// it, and what Core read at the vault's start and match cells.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ComputedLegReading<'a> {
-    pub vault: D32,
-    /// The label the release is released along.
-    pub outcome: &'a [u8],
-    /// The token the vault's terms hold.
-    pub token: D32,
-    /// `K_match`, the match cell the vault's terms derive.
-    pub match_key: D32,
-    /// The identity (genesis, device) the terms' branch labelled `outcome`
-    /// pays; none when the terms have no such branch.
-    pub recipient: Option<(D32, D32)>,
-    /// `K_start`, the start cell's key.
-    pub start_key: D32,
-    /// The cell-entry id of the bytes Core read at the start cell.
-    pub start_entry: D32,
-    /// The cell-entry id of the occupant's bytes Core read at the match cell;
-    /// none when the match cell was not read (after a Withdraw), which E64
-    /// states as two zero cells.
-    pub match_entry: Option<D32>,
-}
-
-impl<'a> ComputedLegReading<'a> {
-    /// The leg as `read`, read under the vault's computed `terms`, reads it:
-    /// the terms' token, `K_match` and the outcome's recipient, the start
-    /// cell's key and the entry ids of the exact bytes the read holds at
-    /// each cell. A read of another match cell than the terms', a start cell
-    /// holding nothing, or a match cell read and holding nothing, is no
-    /// reading a release was resolved on: refused.
-    pub fn of(
-        vault: D32,
-        outcome: &'a [u8],
-        terms: &crate::sofi::wire::ComputedEscrowTerms,
-        read: &crate::sofi::computed::ComputedCellRead,
-    ) -> Result<Self, CarryRefusal> {
-        let match_key = crate::sofi::computed::match_cell_of(terms);
-        if read.key() != match_key {
-            return Err(CarryRefusal::OtherComputedCells);
-        }
-        let start = read.start().value().ok_or(CarryRefusal::OtherComputedCells)?;
-        let match_entry = match read.matched() {
-            None => None,
-            Some(matched) => Some(crate::storage_cell::entry_digest(
-                matched.value().ok_or(CarryRefusal::OtherComputedCells)?,
-            )),
-        };
-        Ok(Self {
-            vault,
-            outcome,
-            token: *terms.token(),
-            match_key,
-            recipient: terms
-                .branch(outcome)
-                .map(|b| (*b.recipient_genesis(), *b.recipient_device_id())),
-            start_key: *read.start().key(),
-            start_entry: crate::storage_cell::entry_digest(start),
-            match_entry,
-        })
-    }
-
-    /// The computed leg of the release native resolution read (none when the
-    /// release's vault is no computed escrow vault): its cells as
-    /// [`Self::of`] reads them.
-    pub fn of_release(
-        release: &'a crate::sofi::resolve::ReleaseReading,
-    ) -> Option<Result<Self, CarryRefusal>> {
-        match (&release.read, &release.computed_terms) {
-            (crate::sofi::escrow::EscrowCellRead::Computed(read), Some(terms)) => {
-                Some(Self::of(release.vault_id, &release.outcome, terms, read))
-            }
-            (crate::sofi::escrow::EscrowCellRead::Computed(..), None) => {
-                Some(Err(CarryRefusal::OtherComputedCells))
-            }
-            (
-                crate::sofi::escrow::EscrowCellRead::Signed(..)
-                | crate::sofi::escrow::EscrowCellRead::Unbound(..),
-                _,
-            ) => None,
-        }
-    }
 }
 
 /// A signed escrow leg as Core's native resolution read it when it resolved
@@ -1122,9 +1023,9 @@ impl<'a> SignedLegReading<'a> {
 /// which the conditional carry is bound to: the payer's coordinate, `C_q`
 /// as Core read it at `K_root(q)` with that claim's cell-entry id, the root
 /// the resolution selected, the exercise it stood on, the parent `P` names,
-/// each computed escrow leg's cells as it read them, the network's pinned
-/// set, and each leg's vault's creation as the owner's verified carry names
-/// it.
+/// whether it read a computed escrow leg, the signed escrow leg it read, the
+/// network's pinned set, and each leg's vault's creation as the owner's
+/// verified carry names it.
 pub struct ConditionalReading<'a> {
     pub genesis: D32,
     pub device: D32,
@@ -1138,7 +1039,9 @@ pub struct ConditionalReading<'a> {
     pub exercise_entry: Option<D32>,
     /// The parent `P` names, as Core decoded it (`PositionReading::parent`).
     pub named_parent: crate::sofi::wire::ParentClaimRef,
-    pub computed: &'a [ComputedLegReading<'a>],
+    /// The release's vault, when Core's resolution read it as a computed
+    /// escrow vault: such a position has no conditional carry.
+    pub computed_escrow: Option<D32>,
     /// The signed escrow leg Core read, if the position has one
     /// ([`SignedLegReading::of_release`]).
     pub signed: Option<SignedLegReading<'a>>,
@@ -1210,73 +1113,6 @@ impl ConditionalWitness {
     }
 }
 
-/// The two link products as cells 26 and 27 state them (one each with no
-/// computed leg), from Core's own readings, as their 32 bytes. Each computed
-/// leg's terms element and outcome element (E64) are folded as the third
-/// program folds them (`sofi_carry_program::terms_element`,
-/// `outcome_element`): Horner in `al`; the terms element over its tag, the
-/// leg's vault, g^1, the token, `K_match`, 0, whether the outcome has a
-/// branch, and its recipient's genesis and device (zeros without one); E64
-/// over its tag, the vault, the label (four cells and g^len), `K_start`, and
-/// the start's and the match's entry ids. `(z, al)` are F's identity's two
-/// cells. A label longer than four cells is stated by no carry: refused.
-fn computed_link_products(
-    fulfillment_id: &D32,
-    computed: &[ComputedLegReading<'_>],
-) -> Result<D32, CarryRefusal> {
-    use vs::program::{cell, cells, gp};
-    let (z, al) = (cell(&fulfillment_id[..16]), cell(&fulfillment_id[16..]));
-    let small = |v: u8| {
-        let mut b = [0u8; 16];
-        b[0] = v;
-        cell(&b)
-    };
-    let horner = |e: &[_]| e.iter().rev().fold(small(0), |acc, &x| acc * al + x);
-    let (mut terms_product, mut outcome_product) = (small(1), small(1));
-    for leg in computed {
-        if leg.outcome.len() > OUTCOME_LABEL_MAX {
-            return Err(CarryRefusal::OtherComputedCells);
-        }
-        let mut t = vec![small(TAG_TERMS_ELEMENT)];
-        t.extend(cells(&leg.vault));
-        t.push(gp(1));
-        t.extend(cells(&leg.token));
-        t.extend(cells(&leg.match_key));
-        t.push(small(0));
-        t.push(small(u8::from(leg.recipient.is_some())));
-        match &leg.recipient {
-            Some((genesis, device)) => {
-                t.extend(cells(genesis));
-                t.extend(cells(device));
-            }
-            None => t.extend([small(0); 4]),
-        }
-        terms_product *= z + horner(&t);
-
-        let mut e = vec![small(TAG_OUTCOME_ELEMENT)];
-        e.extend(cells(&leg.vault));
-        let mut label = [0u8; OUTCOME_LABEL_MAX];
-        label[..leg.outcome.len()].copy_from_slice(leg.outcome);
-        e.extend(label.chunks(16).map(cell));
-        e.push(gp(leg.outcome.len() as u64));
-        e.extend(cells(&leg.start_key));
-        e.extend(cells(&leg.start_entry));
-        match &leg.match_entry {
-            Some(entry) => e.extend(cells(entry)),
-            // The match cell unread after a Withdraw: E64 states two zero
-            // cells there.
-            None => e.extend([small(0), small(0)]),
-        }
-        outcome_product *= z + horner(&e);
-    }
-    let mut out = D32::default();
-    for (at, product) in [(0, terms_product), (16, outcome_product)] {
-        out[at..at + 8].copy_from_slice(&product.c0.to_le_bytes());
-        out[at + 8..at + 16].copy_from_slice(&product.c1.to_le_bytes());
-    }
-    Ok(out)
-}
-
 /// W's creation step statement per leg held to the ones Core holds for P's
 /// legs, in P's order (`held`: each leg's vault's owner statement `T`, from
 /// [`owner_statements`]), zeros after the last. P names one leg or two: no
@@ -1343,10 +1179,9 @@ pub fn owner_statements(
 ///   states;
 /// - W (cell 18) the digest of `witness`, whose pinned set is the network's
 ///   and whose `T` per leg are the creations' Core holds, zeros after;
-/// - its link products (cells 26 and 27) the ones Core's readings of each
-///   computed leg give: the terms' token, `K_match` and the outcome's
-///   recipient; `K_start`, the entry ids of the bytes Core read at the start
-///   and match cells, the vault and the release's outcome;
+/// - no computed escrow leg in Core's reading: a computed escrow position has
+///   no conditional carry (its branch is its outcome program's to decide),
+///   refused by that name;
 /// - its verdict digest Dv (cells 36-37) the one Core's reading of a signed
 ///   leg gives (`K_verdict` and the queried outcome), zero without one.
 ///
@@ -1445,13 +1280,9 @@ pub fn bind_to_conditional(
     }
     bind_leg_creations(witness, n.creations)?;
 
-    // The computed legs' link products.
-    let products = computed_link_products(&held.fulfillment_id, n.computed)?;
-    if s.parent[..16] != products[..16] {
-        return Err(CarryRefusal::OtherComputedTerms);
-    }
-    if s.parent[16..] != products[16..] {
-        return Err(CarryRefusal::OtherComputedCells);
+    // A computed escrow position has no conditional carry.
+    if let Some(vault) = n.computed_escrow {
+        return Err(CarryRefusal::ComputedEscrowNotCarried { vault });
     }
 
     // Dv: the signed leg's verdict digest, zero without a signed leg.
@@ -1615,9 +1446,7 @@ impl AcceptedCarry {
 mod conditional_tests {
     //! The conditional carry's binding over Core-built SoFi positions
     //! (`research/reserve_vectors/vectors` on feat/sofi-proofs 9f44353bf):
-    //! the ladder's computed escrow releases (`sofi_release_keyed.bin`:
-    //! r_a_wins, r_b_wins, r_void, r_b_wins_x over keyed owner O's computed
-    //! escrow vault o6), its signed escrow releases (`sofi_release_signed.bin`:
+    //! the ladder's signed escrow releases (`sofi_release_signed.bin`:
     //! s_a_win, s_b_win over O's signed escrow vault o6), each Realized, and a
     //! swap Core resolves Void (`sofi_resolution.bin`: s_void). Each row's
     //! values are regenerated by `research/sofi_bind_fixture` from the
@@ -1627,16 +1456,16 @@ mod conditional_tests {
     //! the parent claim in the exercise's closure), the parent's history and
     //! authority as V3's carry tests build them, each leg's T from the owner's
     //! real creation step (O's o6; s_void's vault has no creation in the
-    //! vectors, and its T is a value of the test's own), W, the occupants' entry
-    //! ids from the exact bytes Core read at the start and match cells, and the
-    //! link products as the carry states them, and a signed leg's verdict
-    //! digest Dv (research/sofi_bind_fixture at feat/sofi-proofs 2db0fa37b,
+    //! vectors, and its T is a value of the test's own), W, cells 26-27 as the
+    //! carry states them (one and one), and a signed leg's verdict digest Dv (research/sofi_bind_fixture at feat/sofi-proofs 2db0fa37b,
     //! over 53442d8a2's vectors and ladder reference; the parent's history and
     //! authority regenerated at 27901a766, where V3's authority network is
-    //! Core's named network). The vaults' terms are
-    //! O's o6 terms objects, decoded here by Core.
+    //! Core's named network; the computed rows dropped at 8d106f546, where a
+    //! computed escrow leg has no carry). The signed terms are O's o6 terms
+    //! object, decoded here by Core. A computed escrow position is refused by
+    //! name.
     use super::*;
-    use crate::sofi::wire::{ComputedEscrowTerms, EscrowKind, ParentClaimRef, SofiResolutionClaim};
+    use crate::sofi::wire::{EscrowKind, ParentClaimRef, SofiResolutionClaim};
 
     struct Row {
         name: &'static str,
@@ -1660,16 +1489,6 @@ mod conditional_tests {
     }
 
     enum Leg {
-        Computed {
-            label: &'static [u8],
-            token: &'static str,
-            k_match: &'static str,
-            k_start: &'static str,
-            start_entry: &'static str,
-            match_entry: &'static str,
-            recipient_genesis: &'static str,
-            recipient_device: &'static str,
-        },
         Signed {
             label: &'static [u8],
             k_verdict: &'static str,
@@ -1680,125 +1499,8 @@ mod conditional_tests {
     }
 
     const PINNED: &str = "00c1e1b2c782b9de862f2626c1facdc1d88d3f3b9a99f9e987169a6bdd07629c";
-    const O6_COMPUTED_TERMS: &str = "00670002ad60139b1f3299ae31b6c57d1efe626b3e7166ca4dcdde4310ba6509ffda766059595959595959595959595959595959595959595959595959595959000003e8a7a9543303678e6944654c16a3b20aad13039a850ddf63662a9cbe35d75f7fb2d5fe49c377bd4f85c56e7bc4bfd666f26b6882698e2d19a2e92d8ffd7c036dfd00020000004078f64c05dd973238409cc049902c7080e61617f9affd072e5163942e570d126ffe795631e2ffe8ed4bd0d0bc139cae70f94c3e7af2f789923b7d88321a9437330002000000409ef07c65a6047639c989070955ee16c089b0d971fe3d5e2e0c12aded67d28633c10de0ce5944c1185e54d34db08fe5d0feeaac3efb47b1e1fff5d6d7e42bdefcfb7b6403b4236b03049287e80f4c24e61a20418edf9695ce722d06441b105db2942fce59a43b18b2c47be971d336c61f795bd613d81f9e12b9b06270c6f48faf0000000300000006612d77696e73111111111111111111111111111111111111111111111111111111111111111196e4fcf3a93cf1b147a31212819465e48ea48b937cad4768e1377a7109d2178000000006622d77696e73111111111111111111111111111111111111111111111111111111111111111196e4fcf3a93cf1b147a31212819465e48ea48b937cad4768e1377a7109d2178000000004766f6964111111111111111111111111111111111111111111111111111111111111111196e4fcf3a93cf1b147a31212819465e48ea48b937cad4768e1377a7109d21780";
     const O6_SIGNED_TERMS: &str = "00630001ad60139b1f3299ae31b6c57d1efe626b3e7166ca4dcdde4310ba6509ffda76605b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b0000000200000005612d77696e0000000100020000004049207078e27b5c3be68b8a4b6feea2bf4e9d29665901983a10078b38b21a11f95550389b7629408ca33aadfa6595b070bb2b9d1d02039543f1b7d11d3b7b75ff111111111111111111111111111111111111111111111111111111111111111196e4fcf3a93cf1b147a31212819465e48ea48b937cad4768e1377a7109d2178000000005622d77696e000000010002000000409a34cb81c9da37a77d0e17d2b9aca99fd5489826a286f5de424f39b2bcf828ead15e9c130574ace925cddfceead09e30d66546bad407d7b6b6e960b60592e45c111111111111111111111111111111111111111111111111111111111111111196e4fcf3a93cf1b147a31212819465e48ea48b937cad4768e1377a7109d21780";
-    const ROWS: [Row; 7] = [
-        Row {
-            name: "r_a_wins",
-            genesis: "1111111111111111111111111111111111111111111111111111111111111111",
-            device: "96e4fcf3a93cf1b147a31212819465e48ea48b937cad4768e1377a7109d21780",
-            position: 6,
-            fulfillment: "7d319f8193d09baa1a707d559e0e4c00b1acf664886a17ddd14345a8afcdb910",
-            realize: "87528e8f58a5e46bea64d417a1b2d0bc5dd72c02f6f2e399f116e230e60e84c0",
-            void: "8e0b7831f693f55629b14b2463c82442c4f11bdc7364a10fff5920bb6e899070",
-            claim: "1739743e04d3029da5da0dbf80e086b54e4384c8d5376c742ec401f6bef3454e",
-            selected: "87528e8f58a5e46bea64d417a1b2d0bc5dd72c02f6f2e399f116e230e60e84c0",
-            exercise: "58ecdd680b8d8e65725f97f60892dafa74d2ac74f0475a40dd44a61d9db190e7",
-            parent_digest: "f36849c43ec3cb03ecc1c24f01ca46d1769091060055628574ac411b69c59b28",
-            parent_history: "9f128f123a4e7f28b2d36e35c37383b78cd1fc32853c5207a0af982e1d04c683",
-            parent_authority: "ed32c77b240ae1aa9181e476029bf4af593ecf5170f4bd1d590656b945eb0bb8",
-            vault: "3d79eb013a90186ac8747c0d7b0515bd4f37ecd8e6ab0df908633713bfa91d45",
-            creation: "7e822b3e3871506c4dd20a0caffd90d84f6407dfe631ad004d4c03f2c8913cbf",
-            witness: "67d8d71ac8cfe615ce3e77d8b0d50d7375e3d2f8436a9f13f5056968598e1768",
-            links: "a81400613eab7f56f72360c6b6809a37a751e41dc423a96af20e4192a2b8f20c",
-            leg: Leg::Computed {
-                label: b"a-wins",
-                token: "ad60139b1f3299ae31b6c57d1efe626b3e7166ca4dcdde4310ba6509ffda7660",
-                k_match: "d9ac56bb871f07b30e5f01a2e2a81b061b0827f4170d675af29e5a6d400ac651",
-                k_start: "843238863ebb254c7dd03c7f1888c45818271ead506f1c4e01ae5cc96b675f26",
-                start_entry: "e9bb6cc8264cddcc5fe06d912fb5257a8b6b599e27385af8cf355b288e6158ca",
-                match_entry: "b20b43a6070a23581595c5d13ba96806ee353d29f071019e414963349b987c9c",
-                recipient_genesis: "1111111111111111111111111111111111111111111111111111111111111111",
-                recipient_device: "96e4fcf3a93cf1b147a31212819465e48ea48b937cad4768e1377a7109d21780",
-            },
-        },
-        Row {
-            name: "r_b_wins",
-            genesis: "1111111111111111111111111111111111111111111111111111111111111111",
-            device: "96e4fcf3a93cf1b147a31212819465e48ea48b937cad4768e1377a7109d21780",
-            position: 6,
-            fulfillment: "672ca280d9966e767b30d81353b76e5c2590f332a18df7a2b8627f6ad14792c4",
-            realize: "2fb781b490b3ce5e32837d6b6ed7849d6c13a773e43c6bd2d46daef14946bae1",
-            void: "8e0b7831f693f55629b14b2463c82442c4f11bdc7364a10fff5920bb6e899070",
-            claim: "c6003d372b3bdc20d30d1b11206520f7c5dd260af9ea4fb9c947554da19098d9",
-            selected: "2fb781b490b3ce5e32837d6b6ed7849d6c13a773e43c6bd2d46daef14946bae1",
-            exercise: "10722d47c8dc7b0e3004d4305285612d1a2e631f3cd39753db90c3d4f34c390c",
-            parent_digest: "f36849c43ec3cb03ecc1c24f01ca46d1769091060055628574ac411b69c59b28",
-            parent_history: "9f128f123a4e7f28b2d36e35c37383b78cd1fc32853c5207a0af982e1d04c683",
-            parent_authority: "ed32c77b240ae1aa9181e476029bf4af593ecf5170f4bd1d590656b945eb0bb8",
-            vault: "3d79eb013a90186ac8747c0d7b0515bd4f37ecd8e6ab0df908633713bfa91d45",
-            creation: "7e822b3e3871506c4dd20a0caffd90d84f6407dfe631ad004d4c03f2c8913cbf",
-            witness: "67d8d71ac8cfe615ce3e77d8b0d50d7375e3d2f8436a9f13f5056968598e1768",
-            links: "5f12983fba02966d54f546ebc71a2897846556146937ff7bfd06a485ea62d0d0",
-            leg: Leg::Computed {
-                label: b"b-wins",
-                token: "ad60139b1f3299ae31b6c57d1efe626b3e7166ca4dcdde4310ba6509ffda7660",
-                k_match: "d9ac56bb871f07b30e5f01a2e2a81b061b0827f4170d675af29e5a6d400ac651",
-                k_start: "843238863ebb254c7dd03c7f1888c45818271ead506f1c4e01ae5cc96b675f26",
-                start_entry: "e9bb6cc8264cddcc5fe06d912fb5257a8b6b599e27385af8cf355b288e6158ca",
-                match_entry: "a24854f9980396572165b9531aaeea6e3da67e86626bc1e4141185b83fa412a1",
-                recipient_genesis: "1111111111111111111111111111111111111111111111111111111111111111",
-                recipient_device: "96e4fcf3a93cf1b147a31212819465e48ea48b937cad4768e1377a7109d21780",
-            },
-        },
-        Row {
-            name: "r_void",
-            genesis: "1111111111111111111111111111111111111111111111111111111111111111",
-            device: "96e4fcf3a93cf1b147a31212819465e48ea48b937cad4768e1377a7109d21780",
-            position: 6,
-            fulfillment: "cf18809e38ab550c68b3618c1d89f93b0d6dc7ebbb7ead0721974d13423ade16",
-            realize: "31bccec60dafd46b2f528baab330e13f9dfdd6cdaa22b1d89b98a42d1bdc20bd",
-            void: "8e0b7831f693f55629b14b2463c82442c4f11bdc7364a10fff5920bb6e899070",
-            claim: "2e29e799a3c400d2e768893080f8a343bc197797634c6c1836b7e9fed893d018",
-            selected: "31bccec60dafd46b2f528baab330e13f9dfdd6cdaa22b1d89b98a42d1bdc20bd",
-            exercise: "742ab6fcb1a510df734693c355f65f35001133e519be73c4f1fc1f046ebea8ec",
-            parent_digest: "f36849c43ec3cb03ecc1c24f01ca46d1769091060055628574ac411b69c59b28",
-            parent_history: "9f128f123a4e7f28b2d36e35c37383b78cd1fc32853c5207a0af982e1d04c683",
-            parent_authority: "ed32c77b240ae1aa9181e476029bf4af593ecf5170f4bd1d590656b945eb0bb8",
-            vault: "3d79eb013a90186ac8747c0d7b0515bd4f37ecd8e6ab0df908633713bfa91d45",
-            creation: "7e822b3e3871506c4dd20a0caffd90d84f6407dfe631ad004d4c03f2c8913cbf",
-            witness: "67d8d71ac8cfe615ce3e77d8b0d50d7375e3d2f8436a9f13f5056968598e1768",
-            links: "3220a6799d8ac5613635b0e8e7af08e45aacf61c8c37e3f927cbc1944d187537",
-            leg: Leg::Computed {
-                label: b"void",
-                token: "ad60139b1f3299ae31b6c57d1efe626b3e7166ca4dcdde4310ba6509ffda7660",
-                k_match: "d9ac56bb871f07b30e5f01a2e2a81b061b0827f4170d675af29e5a6d400ac651",
-                k_start: "843238863ebb254c7dd03c7f1888c45818271ead506f1c4e01ae5cc96b675f26",
-                start_entry: "db64c58200d4fe8d16ef608e229fae9d78bef3c33fd25842ea7e43f3c602feaa",
-                match_entry: "0000000000000000000000000000000000000000000000000000000000000000",
-                recipient_genesis: "1111111111111111111111111111111111111111111111111111111111111111",
-                recipient_device: "96e4fcf3a93cf1b147a31212819465e48ea48b937cad4768e1377a7109d21780",
-            },
-        },
-        Row {
-            name: "r_b_wins_x",
-            genesis: "1111111111111111111111111111111111111111111111111111111111111111",
-            device: "96e4fcf3a93cf1b147a31212819465e48ea48b937cad4768e1377a7109d21780",
-            position: 6,
-            fulfillment: "672ca280d9966e767b30d81353b76e5c2590f332a18df7a2b8627f6ad14792c4",
-            realize: "2fb781b490b3ce5e32837d6b6ed7849d6c13a773e43c6bd2d46daef14946bae1",
-            void: "8e0b7831f693f55629b14b2463c82442c4f11bdc7364a10fff5920bb6e899070",
-            claim: "c6003d372b3bdc20d30d1b11206520f7c5dd260af9ea4fb9c947554da19098d9",
-            selected: "2fb781b490b3ce5e32837d6b6ed7849d6c13a773e43c6bd2d46daef14946bae1",
-            exercise: "10722d47c8dc7b0e3004d4305285612d1a2e631f3cd39753db90c3d4f34c390c",
-            parent_digest: "f36849c43ec3cb03ecc1c24f01ca46d1769091060055628574ac411b69c59b28",
-            parent_history: "9f128f123a4e7f28b2d36e35c37383b78cd1fc32853c5207a0af982e1d04c683",
-            parent_authority: "ed32c77b240ae1aa9181e476029bf4af593ecf5170f4bd1d590656b945eb0bb8",
-            vault: "3d79eb013a90186ac8747c0d7b0515bd4f37ecd8e6ab0df908633713bfa91d45",
-            creation: "7e822b3e3871506c4dd20a0caffd90d84f6407dfe631ad004d4c03f2c8913cbf",
-            witness: "67d8d71ac8cfe615ce3e77d8b0d50d7375e3d2f8436a9f13f5056968598e1768",
-            links: "5f12983fba02966d54f546ebc71a2897be10d68aeb690398e13e019c74156a23",
-            leg: Leg::Computed {
-                label: b"b-wins",
-                token: "ad60139b1f3299ae31b6c57d1efe626b3e7166ca4dcdde4310ba6509ffda7660",
-                k_match: "d9ac56bb871f07b30e5f01a2e2a81b061b0827f4170d675af29e5a6d400ac651",
-                k_start: "843238863ebb254c7dd03c7f1888c45818271ead506f1c4e01ae5cc96b675f26",
-                start_entry: "e9bb6cc8264cddcc5fe06d912fb5257a8b6b599e27385af8cf355b288e6158ca",
-                match_entry: "343644a445d847924b6c082f4549bc532ae9d3ba91a7b0efee8a0a7b0c541666",
-                recipient_genesis: "1111111111111111111111111111111111111111111111111111111111111111",
-                recipient_device: "96e4fcf3a93cf1b147a31212819465e48ea48b937cad4768e1377a7109d21780",
-            },
-        },
+    const ROWS: [Row; 3] = [
         Row {
             name: "s_a_win",
             genesis: "1111111111111111111111111111111111111111111111111111111111111111",
@@ -1879,41 +1581,6 @@ mod conditional_tests {
             .collect()
     }
 
-    /// O's computed escrow vault o6's terms, as Core decodes them.
-    fn computed_terms() -> ComputedEscrowTerms {
-        ComputedEscrowTerms::decode(&bytes(O6_COMPUTED_TERMS)).expect("o6's computed terms")
-    }
-
-    /// The row's computed leg as Core reads it: the token, `K_match` and the
-    /// outcome's recipient from o6's terms, `K_start` from `K_match`, the
-    /// entry ids of the bytes Core read at the start and match cells (none at
-    /// the match cell after a Withdraw, the vector's zeros).
-    fn computed_leg(r: &Row) -> Option<ComputedLegReading<'static>> {
-        let Leg::Computed {
-            label,
-            start_entry,
-            match_entry,
-            ..
-        } = r.leg
-        else {
-            return None;
-        };
-        let terms = computed_terms();
-        let match_key = crate::sofi::computed::match_cell_of(&terms);
-        Some(ComputedLegReading {
-            vault: d32(r.vault),
-            outcome: label,
-            token: *terms.token(),
-            match_key,
-            recipient: terms
-                .branch(label)
-                .map(|b| (*b.recipient_genesis(), *b.recipient_device_id())),
-            start_key: crate::sofi::computed::start_cell_key(&match_key),
-            start_entry: d32(start_entry),
-            match_entry: (match_entry.bytes().any(|c| c != b'0')).then(|| d32(match_entry)),
-        })
-    }
-
     /// The row's signed leg as Core reads it: the verdict cell's key and the
     /// outcome the release queries.
     fn signed_leg(r: &Row) -> Option<SignedLegReading<'static>> {
@@ -1931,7 +1598,7 @@ mod conditional_tests {
     fn stated_verdict(r: &Row) -> D32 {
         match r.leg {
             Leg::Signed { verdict_digest, .. } => d32(verdict_digest),
-            Leg::Computed { .. } | Leg::Swap => D32::default(),
+            Leg::Swap => D32::default(),
         }
     }
 
@@ -1948,7 +1615,7 @@ mod conditional_tests {
         selected: D32,
         exercise: Option<D32>,
         named: ParentClaimRef,
-        legs: Vec<ComputedLegReading<'static>>,
+        computed_escrow: Option<D32>,
         signed: Option<SignedLegReading<'static>>,
         pinned: D32,
         creations: Vec<D32>,
@@ -1997,7 +1664,7 @@ mod conditional_tests {
                 named: ParentClaimRef::SingleRoot {
                     claim_ref: d32(r.parent_digest),
                 },
-                legs: computed_leg(r).into_iter().collect(),
+                computed_escrow: None,
                 signed: signed_leg(r),
                 pinned: d32(PINNED),
                 creations: vec![d32(r.creation)],
@@ -2029,7 +1696,7 @@ mod conditional_tests {
                     selected_root: self.selected,
                     exercise_entry: self.exercise,
                     named_parent: self.named,
-                    computed: &self.legs,
+                    computed_escrow: self.computed_escrow,
                     signed: self.signed,
                     pinned_set: self.pinned,
                     creations: &self.creations,
@@ -2040,31 +1707,12 @@ mod conditional_tests {
         }
     }
 
-    /// Core reads o6's terms as the carry states them: the computed leg's
-    /// token, `K_match` and recipients, and the signed terms' `K_verdict`.
+    /// Core reads o6's signed terms as the carry states them: `K_verdict`
+    /// and Dv.
     #[test]
     fn cores_reading_of_the_vaults_terms_is_what_the_carry_states() {
         for r in &ROWS {
             match r.leg {
-                Leg::Computed {
-                    token,
-                    k_match,
-                    k_start,
-                    recipient_genesis,
-                    recipient_device,
-                    ..
-                } => {
-                    let leg = computed_leg(r).expect("a computed leg");
-                    assert_eq!(leg.token, d32(token), "{}", r.name);
-                    assert_eq!(leg.match_key, d32(k_match), "{}", r.name);
-                    assert_eq!(leg.start_key, d32(k_start), "{}: Core's K_start", r.name);
-                    assert_eq!(
-                        leg.recipient,
-                        Some((d32(recipient_genesis), d32(recipient_device))),
-                        "{}",
-                        r.name
-                    );
-                }
                 Leg::Signed {
                     label,
                     k_verdict,
@@ -2093,8 +1741,7 @@ mod conditional_tests {
             }
         }
         // The readings' digests are Core's: its cell-entry id is the function
-        // the third program states the claim, the exercise and the occupants
-        // with.
+        // the third program states the claim and the exercise with.
         assert_eq!(
             crate::storage_cell::entry_digest(b"occupant"),
             vs::reference::h(vs::econ::TAG_CELL_ENTRY, &[b"occupant"])
@@ -2102,8 +1749,7 @@ mod conditional_tests {
     }
 
     /// An honest conditional carry binds to Core's readings of every row:
-    /// the four computed releases, the two signed releases (no computed leg,
-    /// link products one and one) and the swap Core resolves Void.
+    /// the two signed releases and the swap Core resolves Void.
     #[test]
     fn a_conditional_carry_binds_to_cores_readings_of_each_position() {
         for r in &ROWS {
@@ -2136,7 +1782,7 @@ mod conditional_tests {
     #[test]
     fn a_conditional_carry_differing_in_each_bound_field_is_refused_by_name() {
         let other = [0xEE; 32];
-        let a_computed_leg = computed_leg(&ROWS[0]).expect("r_a_wins' computed leg");
+        let a_signed_leg = signed_leg(ROWS.iter().find(|r| r.name == "s_a_win").expect("s_a_win"));
         for r in &ROWS {
             let honest = Case::of(r);
             let p = r.position;
@@ -2169,8 +1815,6 @@ mod conditional_tests {
                 (with(&|c| c.s.authority = other), CarryRefusal::OtherParentAuthority),
                 (with(&|c| c.s.claim_prev = other), CarryRefusal::OtherParentReference),
                 (with(&|c| c.s.witness = other), CarryRefusal::OtherWitness),
-                (with(&|c| c.s.parent[0] ^= 1), CarryRefusal::OtherComputedTerms),
-                (with(&|c| c.s.parent[16] ^= 1), CarryRefusal::OtherComputedCells),
                 // C_q, its claim and the root Core selected.
                 (with(&|c| c.held.position += 1), CarryRefusal::OtherClaim),
                 (with(&|c| c.held.genesis = other), CarryRefusal::OtherClaim),
@@ -2240,52 +1884,12 @@ mod conditional_tests {
                     CarryRefusal::OtherCreation { leg: 2 },
                 ),
             ];
-            if computed_leg(r).is_some() {
-                // Core read other values in the computed leg's terms or at
-                // its cells.
-                let leg = |f: &dyn Fn(&mut ComputedLegReading<'static>)| {
-                    with(&|c| f(&mut c.legs[0]))
-                };
-                cases.extend([
-                    (leg(&|l| l.token = other), CarryRefusal::OtherComputedTerms),
-                    (leg(&|l| l.match_key = other), CarryRefusal::OtherComputedTerms),
-                    (leg(&|l| l.recipient = None), CarryRefusal::OtherComputedTerms),
-                    (leg(&|l| l.recipient = Some((other, other))), CarryRefusal::OtherComputedTerms),
-                    (leg(&|l| l.vault = other), CarryRefusal::OtherComputedTerms),
-                    (leg(&|l| l.start_key = other), CarryRefusal::OtherComputedCells),
-                    (leg(&|l| l.start_entry = other), CarryRefusal::OtherComputedCells),
-                    (leg(&|l| l.match_entry = Some(other)), CarryRefusal::OtherComputedCells),
-                    // The match cell unread where the carry states an
-                    // occupant, or read where it states none.
-                    (
-                        leg(&|l| {
-                            l.match_entry = match l.match_entry {
-                                Some(_) => None,
-                                None => Some(l.start_entry),
-                            }
-                        }),
-                        CarryRefusal::OtherComputedCells,
-                    ),
-                    (
-                        leg(&|l| {
-                            l.outcome = if l.outcome == b"void" { &b"a-wins"[..] } else { &b"void"[..] }
-                        }),
-                        CarryRefusal::OtherComputedCells,
-                    ),
-                    // Core read no computed leg, or the same one twice.
-                    (with(&|c| c.legs.clear()), CarryRefusal::OtherComputedTerms),
-                    (
-                        with(&|c| c.legs.push(c.legs[0].clone())),
-                        CarryRefusal::OtherComputedTerms,
-                    ),
-                ]);
-            } else {
-                // Core read a computed leg where the carry states none.
-                cases.push((
-                    with(&|c| c.legs.push(a_computed_leg.clone())),
-                    CarryRefusal::OtherComputedTerms,
-                ));
-            }
+            // Core read a computed escrow leg: a computed escrow position has
+            // no conditional carry.
+            cases.push((
+                with(&|c| c.computed_escrow = Some(d32(r.vault))),
+                CarryRefusal::ComputedEscrowNotCarried { vault: d32(r.vault) },
+            ));
             if signed_leg(r).is_some() {
                 // Dv other than Core's reading of the signed leg gives: the
                 // carry's, the verdict cell Core read, or the outcome the
@@ -2307,12 +1911,12 @@ mod conditional_tests {
                     (with(&|c| c.signed = None), CarryRefusal::VerdictWithoutSignedLeg),
                 ]);
             } else {
-                // A computed leg or none: Dv stated is refused, and so is a
-                // signed leg Core read where the carry states zero.
+                // No signed leg: Dv stated is refused, and so is a signed leg
+                // Core read where the carry states zero.
                 cases.extend([
                     (with(&|c| c.s.keys = other), CarryRefusal::VerdictWithoutSignedLeg),
                     (
-                        with(&|c| c.signed = signed_leg(&ROWS[4])),
+                        with(&|c| c.signed = a_signed_leg),
                         CarryRefusal::OtherSignedVerdict,
                     ),
                 ]);
