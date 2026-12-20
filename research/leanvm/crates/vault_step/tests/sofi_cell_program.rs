@@ -91,8 +91,8 @@ fn cells(f: &std::collections::BTreeMap<&str, &[u8]>) -> Vec<String> {
     out
 }
 
-fn refused_value() -> [u8; 32] {
-    fact::entry_digest(b"DSM/cell-vector/refused-value")
+fn refused_value() -> vault_step::sofi_cell_program::Owed {
+    vault_step::sofi_cell_program::Owed::of(b"DSM/cell-vector/refused-value")
 }
 
 #[test]
@@ -190,11 +190,17 @@ fn every_class_of_earlier_entry_proves() {
             vec![Class::Copy, Class::Empty, Class::Copy],
             vec![&big, b"", b"refused"],
         ),
+        // Copies of one byte, of two, of one again (the head cell's three counts with Empty above).
+        (
+            vec![sc::copy_bytes(&ns, &key, b"r", &id, 0, None), sc::copy_bytes(&ns, &key, &[0x00, 0x5D], &id, 0, None), sc::copy_bytes(&ns, &key, &[0x0A], &id, 0, None)],
+            vec![Class::Copy, Class::Copy, Class::Copy],
+            vec![b"r", &[0x00, 0x5D], &[0x0A]],
+        ),
     ];
     for (before, classes, owed) in cases {
         let x = with_before(&r, before);
         let fin = reading(&x).expect("the reference reads it Final");
-        assert_eq!(fin.refused_owed, owed.iter().map(|v| fact::entry_digest(v)).collect::<Vec<_>>(), "{classes:?}: the refusals owed");
+        assert_eq!(fin.refused_owed, owed.iter().map(|v| sc::Owed::of(v)).collect::<Vec<_>>(), "{classes:?}: the refusals owed");
         let plan = Plan::planned(&x).expect("the program reads it");
         assert_eq!(plan.classes(), classes);
         assert_eq!(plan.fact(), fact_of(&fin));

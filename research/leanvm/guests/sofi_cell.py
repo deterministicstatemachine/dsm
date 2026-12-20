@@ -43,8 +43,10 @@
 #      v's bytes alone) is not the value's id, and is owed refused
 #   6  a copy with no value field: n = H + T, the prefix and the tail are head's and tail's; entry_digest of no bytes
 #      is not the value's id, and is owed refused
-# Refusals owed: o_0 = 32 zero bytes, o_(k+1) = H(DSM/economic-proof/sofi-cell/refused-owed/v1 || 0 || o_k || id_k),
-# over the refused copies in arrival order: each id must be refused by the value's own reader (the ladder).
+# Refusals owed: o_0 = 32 zero bytes, o_(k+1) = H(DSM/economic-proof/sofi-cell/refused-owed/v2 || 0 || o_k || id_k ||
+# head_k), over the refused copies in arrival order, head_k the copy's value's leading bytes (at most two) as 16
+# bytes: the bytes, zero past them, their count at byte 2, zeros. The value's bytes are read here once, for its id and
+# its head; the ladder's refusal ingest checks each head is one the cell kind's recognizer refuses.
 #
 # F_cell: H(KFACT, the set's id, H(namespace), key, seed, entry_digest(value), refusals owed): the cell is Final at
 # those.
@@ -662,12 +664,33 @@ def ce_nofit(e1, e2, e3, gb, m: Const):
     return 1
 
 
-def ce_owe(kb, o0, o1, d0, d1):
-    # The refusals owed after one more: H(refused-owed tag || 0 || o || d).
+def ce_owe(kb, o0, o1, d0, d1, hd):
+    # The refusals owed after one more: H(refused-owed tag || 0 || o || d || hd), hd the copy's head cell.
     st = ce_run32(kb * GEN ** XC_OW, o0, o1)
     st = ce_run32(st, d0, d1)
+    b = HeapBuf(3)
+    b[1] = 0
+    b[GEN] = hd
+    b[GEN ** 2] = 0
+    st = ss_run(st, b, GEN ** 16, GEN ** 16)
     d = ss_final(st)
     return d[0], d[1]
+
+
+def ce_ohead(src, fr, ev):
+    # The head cell of the value from byte fr to ev (fr = ev for none): its first bytes' patterns (at most two), their
+    # count at byte 2.
+    gl = ev / fr
+    hc = StackBuf(1)
+    if gl == 1:
+        hc[0] = 0
+    else:
+        w = as_at(src, fr)
+        if gl == GEN:
+            hc[0] = w[16] + TAB[GEN] * GEN ** 16
+        else:
+            hc[0] = w[16] + w[17] * GEN ** 8 + TAB[GEN ** 2] * GEN ** 16
+    return hc[0]
 
 
 def ce_bnext(kb, s, t, d0, d1, o0, o1, xe):
@@ -829,7 +852,8 @@ def ce_bbody(src, kb, s, t):
             assert a1 == s[GEN ** (CE_TD + 1)]
             vi = ss_final(ss_flush(s[GEN ** CE_ID], src, fr, ev))
             ce_ne2(vi[0], vi[1], s[GEN ** CE_VID], s[GEN ** (CE_VID + 1)])
-            o0, o1 = ce_owe(kb, s[GEN ** CE_OW], s[GEN ** (CE_OW + 1)], vi[0], vi[1])
+            hd = ce_ohead(src, fr, ev)
+            o0, o1 = ce_owe(kb, s[GEN ** CE_OW], s[GEN ** (CE_OW + 1)], vi[0], vi[1], hd)
             ow[0] = o0
             ow[1] = o1
         ce_bnext(kb, s, t, de[0], de[1], ow[0], ow[1], xe)

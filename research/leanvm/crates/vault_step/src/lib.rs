@@ -27,6 +27,7 @@ pub mod sofi_object_program;
 pub mod sofi_terms_program;
 pub mod sofi_verdict_program;
 pub mod sofi_cell_program;
+pub mod sofi_refusal_program;
 pub mod sofi_tpol_program;
 pub mod sofi_val_program;
 pub mod sofi_ws_program;

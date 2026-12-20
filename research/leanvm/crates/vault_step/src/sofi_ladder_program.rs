@@ -25,13 +25,28 @@
 //! envelope, `Ingest::Claim`; F_verdict's verdict, `Ingest::Verdict`) multiplies `(z + tie)` into the cells owed and
 //! the cell's ingest divides `(z + tie)` of its value id out, so the discharge holds the two ids equal.
 //!
+//! Refusals: a cell whose leader holds earlier position-0 copies owes their values refused (F_cell's refusals owed,
+//! each copy's value's entry id and leading bytes folded in arrival order, the value read once, by the cell reader).
+//! Each is discharged by a refusal ingest of no child (`Ingest::Refusal`, `ld_refusal`) taken just before the cell:
+//! the copy's id and head cell, the head no head of the cell kind's (`sofi_refusal_program`, `rf_refused`), folded into
+//! state cells 36-37 as F_cell folds them, their kind in cell 35's g^8 term; the cell's ingest requires its refusals owed to be
+//! exactly those, of its kind, then clears them. A refusal never counts as a cell's value: the cell's own F_cell still
+//! binds the value Core accepts.
+//!
 //! The ladder state (mark 41, cells after mark and cell 1): 2 owed, 4 the anchor (the carry's, by which the
 //! discharge finds it), 6 z, 7 al, 8 acc, 9 F_val's FP_ev, 10 g^branch, 11 F_val's outcome element, 12 P_0, 13 P_1,
 //! 14 g^cores, 15 objects required, 16 supplied, 17 F_bal's facts (its list), 18 facts supplied, 19 F_rv taken, 20
 //! F_bal taken, 21 every attempt zero, 22 g^legs, 23 the cells owed, 24 the balances digest, 26 G, 28 DevID, 30 the
-//! carry's Dv, 32 the verdict taken, 33 the carry's claim (its cell-entry id, K_root's value), 35 the branch the carry
-//! states (1 Realized: C_q's realize root; 0 Void: its void root), 36 a verdict lost taken, 37 the computed leg's verdict
-//! lost (its duel's label not the release's outcome).
+//! carry's Dv, 32 the verdict taken, 33 the carry's claim (its cell-entry id, K_root's value), 35 the flags (packed:
+//! the branch the carry states + g * the computed leg's verdict lost + g^2 * a verdict lost taken + g^8 * the refusals'
+//! kind; see [`State::flags`]), 36 the refusals taken since the last cell.
+//!
+//! Cell 35 packs four values the state has no cell of its own for (the economic statement's 38 cells are shared with
+//! V2): the branch bit (1 Realized: C_q's realize root; 0 Void: its void root), the computed leg's verdict lost bit
+//! (its duel's label not the release's outcome), the signed verdict lost bit, and g^kind of the refusals taken (zero
+//! for none). 1, g, g^2 and g^8..g^13 are distinct powers of a generator of the field, so independent over GF(2): every
+//! node that reads the cell hints the four (`ld_flg`) and holds them to it, the bits bits and the kind zero or the one
+//! its node names.
 //!
 //! The branch (Core's `resolve_position`, dsm/src/sofi/resolution.rs 603-637): the head opens the carry's owed digest
 //! (`sofi_carry_program::owed`) to the branch it states. Both branches need every static fact (rungs 1, 2 and 4:
@@ -42,7 +57,7 @@
 //! (rung 5: Void). A computed leg's verdict is its duel's label (`ComputedCellRead::standing_for`, computed.rs
 //! 1035-1064: a Withdraw settles `void`, a Start lets the match cell's occupant decide), which the carry's E64 holds
 //! (the consumer, mark 36, states it beside the terms queried at the release's outcome): the head reads it, and it is
-//! lost when it is not the release's outcome (state cell 37). The discharge holds the stated branch to them: Realized
+//! lost when it is not the release's outcome (cell 35's g term). The discharge holds the stated branch to them: Realized
 //! with no verdict lost, Void with one.
 use crate::program::{cells, gp, literal};
 use crate::reference::{D32, h};
@@ -50,6 +65,7 @@ use crate::sofi_bal_program as bl;
 use crate::sofi_carry_program as ca;
 use crate::sofi_cell_program as sc;
 use crate::sofi_claim_program as claim;
+use crate::sofi_refusal_program as rf;
 use crate::sofi_exercise_program as exercise;
 use crate::sofi_object_program as obj;
 use crate::sofi_rv_program as rv;
@@ -142,6 +158,7 @@ pub fn placeholders() -> BTreeMap<String, String> {
     out.extend(pair("LD_KCE", &h(sc::TAG_FACT, &[])));
     let list = |cs: Vec<F128>| format!("[{}]", cs.into_iter().map(literal).collect::<Vec<_>>().join(", "));
     out.insert("LD_NS_PLACEHOLDER".to_string(), list(CELL_NAMESPACES.iter().flat_map(|n| cells(blake3::hash(n).as_bytes())).collect()));
+    out.insert("LD_TOW_PLACEHOLDER".to_string(), list(tag_cells(sc::TAG_OWED)));
     for (name, tag) in [
         ("LD_TRK", TAG_ROOT_KEY),
         ("LD_TPS", TAG_POSITION_SEED),
@@ -371,14 +388,20 @@ pub struct State {
     pub vtaken: bool,
     /// The carry's claim's cell-entry id (cells 33-34, the carry's 30-31): F_claim's ingest is this claim's.
     pub claim: D32,
-    /// Cell 35: the branch the carry states, opened from its owed digest (true Realized, false Void).
+    /// The branch the carry states, opened from its owed digest (true Realized, false Void); cell 35's 1 term.
     pub realized: bool,
-    /// Cell 36: a verdict on another outcome than the release's was taken (`VerdictStanding::Lost`; taken twice is
-    /// not taken).
+    /// A verdict on another outcome than the release's was taken (`VerdictStanding::Lost`; taken twice is not
+    /// taken); cell 35's g^2 term.
     pub lost: bool,
-    /// Cell 37: the computed leg's duel decides another label than the release's outcome (`VerdictStanding::Lost`,
-    /// computed.rs 1035-1064), read by the head from the carry's E64.
+    /// The computed leg's duel decides another label than the release's outcome (`VerdictStanding::Lost`,
+    /// computed.rs 1035-1064), read by the head from the carry's E64; cell 35's g term.
     pub clost: bool,
+    /// Cells 36-37: the refusals taken since the last cell, folded in arrival order as F_cell folds the refusals it
+    /// owes (`sofi_cell_program::owed_digest`); zero for none. The next cell's ingest owes exactly these.
+    pub refusals: D32,
+    /// g^kind of the refusals taken (zero for none): every refusal the next cell takes is of its kind; cell 35's g^8
+    /// term.
+    pub rkind: F128,
 }
 
 impl State {
@@ -395,9 +418,21 @@ impl State {
         }
         v.push(int(u64::from(self.vtaken)));
         v.extend(cells(&self.claim));
-        v.extend([int(u64::from(self.realized)), int(u64::from(self.lost)), int(u64::from(self.clost))]);
+        v.push(self.flags());
+        v.extend(cells(&self.refusals));
         debug_assert_eq!(v.len(), 36);
         v
+    }
+
+    /// Cell 35: realized + g clost + g^2 lost + g^8 rkind.
+    pub fn flags(&self) -> F128 {
+        int(u64::from(self.realized)) + gp(1) * int(u64::from(self.clost)) + gp(2) * int(u64::from(self.lost)) + gp(8) * self.rkind
+    }
+
+    /// The hint `ld_flg` a node reading cell 35 takes: realized, clost, lost, and 1 when a refusal's kind is held.
+    pub fn flag_hint(&self) -> Vec<F128> {
+        let bit = |b: bool| int(u64::from(b));
+        vec![bit(self.realized), bit(self.clost), bit(self.lost), bit(self.rkind != zero())]
     }
 }
 
@@ -512,6 +547,8 @@ pub fn head(w: &Head<'_>) -> Result<State, Refused> {
         realized,
         lost: false,
         clost,
+        refusals: [0; 32],
+        rkind: zero(),
     })
 }
 
@@ -568,6 +605,9 @@ pub enum Ingest {
     VerdictLost { f: vd::Resolved, release: Vec<F128> },
     /// The carry's claim (F_claim, mark 16), for F's envelope's entry id (the fulfillment cell's value).
     Claim(claim::Resolved),
+    /// A refused copy the next cell's leader holds before its link (one of F_cell's refusals owed: its value's id and
+    /// head), its head no head of the cell kind's; no fact, no child.
+    Refusal(rf::Refusal),
 }
 
 /// Every comparison an ingest node makes, in the guest's order, and the state after it.
@@ -627,11 +667,20 @@ pub fn apply(s: &State, i: &Ingest) -> Result<State, Refused> {
         }
         Ingest::Tp { .. } | Ingest::Era { .. } => {}
         Ingest::Cell(f) => {
-            if !f.refused_owed.is_empty() {
+            let Some(kind) = cell_kind(&f.namespace) else {
+                return Err("F_cell is of no cell kind the ladder reads");
+            };
+            if sc::owed_digest(&f.refused_owed) != s.refusals {
                 return Err("F_cell owes refusals");
             }
-            if cell_kind(&f.namespace).is_none() {
-                return Err("F_cell is of no cell kind the ladder reads");
+            if s.rkind != zero() && s.rkind != gp(u64::from(kind)) {
+                return Err("a refusal taken is of another cell kind");
+            }
+        }
+        Ingest::Refusal(f) => {
+            rf::refused_head(f.kind, &f.owed.head).map_err(|e| e.0)?;
+            if s.rkind != zero() && s.rkind != gp(u64::from(f.kind)) {
+                return Err("a refusal taken is of another cell kind");
             }
         }
         Ingest::Verdict(f) => {
@@ -737,6 +786,12 @@ pub fn apply_unchecked(s: &State, i: &Ingest) -> State {
             let need = Need { kind, key: f.key, seed: f.seed, value: tag.is_none().then_some(f.value_id) };
             let tie = tag.map_or(one(), |t| z + tie_element(al, t, &f.value_id));
             n.cells = s.cells * ((z + cell_element(al, &f.set_id, &need)) * tie).inv();
+            n.refusals = [0; 32];
+            n.rkind = zero();
+        }
+        Ingest::Refusal(f) => {
+            n.refusals = sc::owed_next(&s.refusals, &f.owed);
+            n.rkind = gp(u64::from(f.kind));
         }
         Ingest::Verdict(f) => {
             n.vtaken = !s.vtaken;
@@ -1076,7 +1131,7 @@ pub fn head_hints(w: &Head<'_>, children: [F128; 2]) -> Vec<(String, Vec<F128>)>
     out
 }
 
-/// The arm bits, in the guest's order: rv, ws, obj, terms, tp, era, bal, cell, verdict, claim.
+/// The arm bits, in the guest's order: rv, ws, obj, terms, tp, era, bal, cell, verdict, claim, refusal.
 fn arm(i: &Ingest) -> usize {
     match i {
         Ingest::Rv(_) => 0,
@@ -1089,6 +1144,7 @@ fn arm(i: &Ingest) -> usize {
         Ingest::Cell(_) => 7,
         Ingest::Verdict(_) | Ingest::VerdictLost { .. } => 8,
         Ingest::Claim(_) => 9,
+        Ingest::Refusal(_) => 10,
     }
 }
 
@@ -1105,6 +1161,7 @@ pub fn fact_of(i: &Ingest) -> Option<D32> {
         Ingest::Cell(f) => cell_fact(f),
         Ingest::Verdict(f) | Ingest::VerdictLost { f, .. } => f.fact(),
         Ingest::Claim(f) => f.fact(),
+        Ingest::Refusal(_) => return None,
     })
 }
 
@@ -1121,16 +1178,20 @@ pub fn fact_mark(i: &Ingest) -> Option<u64> {
         Ingest::Cell(_) => 42,
         Ingest::Verdict(_) | Ingest::VerdictLost { .. } => vd::MARK,
         Ingest::Claim(_) => 16,
+        Ingest::Refusal(_) => return None,
     })
 }
 
 /// An ingest node's hints (`ld_ingest`), the children's indices (the ladder state, the fact's run) given.
-pub fn ingest_hints(i: &Ingest, prev: F128, fact: Option<F128>) -> Vec<(String, Vec<F128>)> {
-    let mut bits = vec![zero(); 10];
+pub fn ingest_hints(i: &Ingest, s: &State, prev: F128, fact: Option<F128>) -> Vec<(String, Vec<F128>)> {
+    let mut bits = vec![zero(); 11];
     bits[arm(i)] = one();
     let mut out: Vec<(String, Vec<F128>)> =
-        ["ld_irv", "ld_iws", "ld_iob", "ld_ite", "ld_itp", "ld_iera", "ld_ibal", "ld_ice", "ld_ivd", "ld_icl"].iter().zip(bits).map(|(n, b)| (n.to_string(), vec![b])).collect();
+        ["ld_irv", "ld_iws", "ld_iob", "ld_ite", "ld_itp", "ld_iera", "ld_ibal", "ld_ice", "ld_ivd", "ld_icl", "ld_irf"].iter().zip(bits).map(|(n, b)| (n.to_string(), vec![b])).collect();
     out.push(("ld_prev".to_string(), vec![prev]));
+    if matches!(i, Ingest::Cell(_) | Ingest::Refusal(_)) {
+        out.push(("ld_flg".to_string(), s.flag_hint()));
+    }
     if let Some(x) = fact {
         out.push(("ld_fact".to_string(), vec![x]));
     }
@@ -1190,13 +1251,28 @@ pub fn ingest_hints(i: &Ingest, prev: F128, fact: Option<F128>) -> Vec<(String, 
             out.push(("ld_vro".to_string(), release.clone()));
         }
         Ingest::Claim(f) => out.push(("ld_fcl".to_string(), f.fact_cells())),
+        Ingest::Refusal(f) => {
+            out.push(("ld_rfk".to_string(), vec![gp(u64::from(f.kind))]));
+            let mut rd = cells(&f.owed.id).to_vec();
+            rd.push(f.owed.head_cell());
+            out.push(("ld_rid".to_string(), rd));
+            if f.owed.head.len() == 2 {
+                out.push(("ld_rfd".to_string(), vec![int(rf::named_byte(&f.owed.head))]));
+            }
+        }
     }
     out
 }
 
-/// The discharge's hints (`ld_disch`), the children's indices (the carry, the ladder's last state) given.
-pub fn discharge_hints(children: [F128; 2]) -> Vec<(String, Vec<F128>)> {
-    vec![("ld_dcarry".to_string(), vec![children[0]]), ("ld_dlad".to_string(), vec![children[1]])]
+/// The discharge's hints (`ld_disch`), the ladder's last state and the children's indices (the carry, that state's
+/// node) given.
+pub fn discharge_hints(s: &State, children: [F128; 2]) -> Vec<(String, Vec<F128>)> {
+    vec![
+        ("ld_dcarry".to_string(), vec![children[0]]),
+        ("ld_dlad".to_string(), vec![children[1]]),
+        ("ld_flg".to_string(), s.flag_hint()),
+        ("ld_drk".to_string(), vec![if s.rkind == zero() { one() } else { s.rkind }]),
+    ]
 }
 
 /// The bytes of a pre-balance or policy object's read (`obj::read_bytes`) from the ladder vector's `objs` list:

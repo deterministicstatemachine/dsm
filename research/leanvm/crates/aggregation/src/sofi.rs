@@ -640,6 +640,23 @@ fn cell_kind_claimed() -> Option<u8> {
     CELL_KIND_CLAIMED.get()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The byte of a two-byte head the next refusal ingests this thread hint name (`ld_rfd`), whatever the honest
+    /// prover names: for a test to see the guest refuse a head of its kind's whichever byte is named.
+    pub(crate) static REFUSAL_BYTE_NAMED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn refusal_byte_named() -> Option<u64> {
+    REFUSAL_BYTE_NAMED.get()
+}
+
+#[cfg(not(test))]
+fn refusal_byte_named() -> Option<u64> {
+    None
+}
+
 #[cfg(not(test))]
 fn cell_kind_claimed() -> Option<u8> {
     None
@@ -797,6 +814,8 @@ fn ladder_forged_head(w: &ld::Head<'_>) -> ld::State {
         realized: ld::branch_of(w.carry, w.claim, w.exercise).unwrap_or(true),
         lost: false,
         clost: w.needs.claim_lost.unwrap_or_else(|| ld::computed_lost(w).unwrap_or(false)),
+        refusals: [0; 32],
+        rkind: F128::new(0, 0),
     }
 }
 
@@ -813,6 +832,7 @@ fn ingest_kind(i: &ld::Ingest) -> Option<EconomicKind> {
         ld::Ingest::Cell(_) => EconomicKind::SofiCellSegment,
         ld::Ingest::Verdict(_) | ld::Ingest::VerdictLost { .. } => EconomicKind::SofiVerdictSegment,
         ld::Ingest::Claim(_) => EconomicKind::SofiClaimSegment,
+        ld::Ingest::Refusal(_) => return None,
     })
 }
 
@@ -841,9 +861,12 @@ fn ladder_ingest_hints(
     }
     slot_flags(push, [false; 7], [false, true, false]);
     let ix = crate::cells::count(w.children.0);
-    for (name, mut v) in ld::ingest_hints(w.ingest, ix, w.children.1.map(crate::cells::count)) {
+    for (name, mut v) in ld::ingest_hints(w.ingest, w.state, ix, w.children.1.map(crate::cells::count)) {
         if let (true, Some(kind)) = (name == "ld_cek", cell_kind_claimed()) {
             v = vec![vault_step::program::gp(u64::from(kind))];
+        }
+        if let (true, Some(d)) = (name == "ld_rfd", refusal_byte_named()) {
+            v = vec![F128::new(d, 0)];
         }
         push(&name, v);
     }
@@ -868,7 +891,7 @@ fn ladder_discharge_hints(
         return Err(AggregateError::InvalidInput("a discharge's children are the carry and the ladder's last state"));
     }
     slot_flags(push, [false; 7], [false, false, true]);
-    for (name, v) in ld::discharge_hints(w.children.map(crate::cells::count)) {
+    for (name, v) in ld::discharge_hints(w.state, w.children.map(crate::cells::count)) {
         push(&name, v);
     }
     Ok(carry_statement(&out))

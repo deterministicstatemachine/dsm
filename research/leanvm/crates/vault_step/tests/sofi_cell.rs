@@ -56,8 +56,8 @@ fn proof_records(b: &[u8]) -> BTreeMap<usize, (u64, [u8; 32])> {
     out
 }
 
-fn refused_value() -> [u8; 32] {
-    fact::entry_digest(b"DSM/cell-vector/refused-value")
+fn refused_value() -> vault_step::sofi_cell_program::Owed {
+    vault_step::sofi_cell_program::Owed::of(b"DSM/cell-vector/refused-value")
 }
 
 #[test]

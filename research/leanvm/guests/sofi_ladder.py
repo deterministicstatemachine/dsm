@@ -20,9 +20,10 @@
 # element, 12 P_0, 13 P_1, 14 g^cores, 15 objects required, 16 supplied, 17 F_bal's list, 18 facts taken, 19 F_rv
 # taken, 20 F_bal taken, 21 every attempt zero, 22 g^legs, 23 the cells owed, 24 the balances digest, 26 G, 28 DevID,
 # 30 the carry's Dv (its cells 36-37, held to signed terms taken), 32 the verdict taken (F_verdict held to Dv,
-# `ld_verdict`), 33 the carry's claim (its cells 30-31, K_root's value), 35 the branch the carry states (1 Realized, its
-# root C_q's realize root; 0 Void, its void root), 36 a verdict lost taken, 37 the computed leg's verdict lost (its
-# duel's label, E64's, not the release's outcome). The discharge requires the verdict taken whenever Dv is not zero (a
+# `ld_verdict`), 33 the carry's claim (its cells 30-31, K_root's value), 35 the flags (`ld_flags`: the branch the carry
+# states, 1 Realized, its root C_q's realize root, 0 Void, its void root; + g * the computed leg's verdict lost, its
+# duel's label, E64's, not the release's outcome; + g^2 * a verdict lost taken; + g^8 * the refusals' kind), 36 the
+# refusals taken since the last cell. The discharge requires the verdict taken whenever Dv is not zero (a
 # signed escrow leg).
 #
 # The branch, by Core's rule (`resolve_position`, dsm/src/sofi/resolution.rs 603-637), never the prover's: the head opens
@@ -77,6 +78,8 @@ LD_TKS = LD_TKS_PLACEHOLDER
 LD_TST = LD_TST_PLACEHOLDER
 LD_TMS = LD_TMS_PLACEHOLDER
 LD_TVS = LD_TVS_PLACEHOLDER
+# The refusals-owed tag (F_cell's fold) and its zero byte, zero-padded to whole cells.
+LD_TOW = LD_TOW_PLACEHOLDER
 # ======================================================================== sofi ladder: functions
 
 
@@ -549,9 +552,9 @@ def ld_head(cv, ncg, own):
     own[GEN ** 32] = 0
     own[GEN ** 33] = k[GEN ** 30]
     own[GEN ** 34] = k[GEN ** 31]
-    own[GEN ** 35] = rl
+    own[GEN ** 35] = rl + GEN * clz
     own[GEN ** 36] = 0
-    own[GEN ** 37] = clz
+    own[GEN ** 37] = 0
     return
 
 
@@ -991,21 +994,37 @@ def ld_bal(kb, cv, ncg, c, u):
     return
 
 
+def ld_flags(v, kd):
+    # Cell 35 packs four values (the economic statement's cells are shared with V2): the branch bit (1 Realized),
+    # g * the computed leg's verdict lost bit, g^2 * the signed verdict lost bit, g^8 * g^kind of the refusals taken
+    # (zero for none). Hinted (ld_flg: the three bits and whether a kind is held) and held to v, the kind zero or kd
+    # (kd = g^k, k < 6, from the caller). 1, g, g^2, g^8..g^13 are distinct powers of a generator, independent over
+    # GF(2), so the four are v's.
+    fl = HeapBuf(4)
+    hint_witness(fl[0:4], "ld_flg")
+    for i in unroll(0, 4):
+        assert fl[GEN ** i] * fl[GEN ** i] == fl[GEN ** i]
+    assert v == fl[1] + GEN * fl[GEN] + GEN ** 2 * fl[GEN ** 2] + GEN ** 8 * kd * fl[GEN ** 3]
+    return fl[1], fl[GEN], fl[GEN ** 2], fl[GEN ** 3]
+
+
 def ld_cell(kb, cv, ncg, c, u):
     # F_cell (mark 42; 14 cells: 1 key, 3 the set's id, 5 the namespace's BLAKE3, 7 the key, 9 the seed, 11 the value
-    # id, 13 the refusals owed): none owed, the namespace the kind's; its element (the value id zeros for a tied kind,
-    # the fulfillment cell's or the verdict cell's) and, for a tied kind, the tie of its value id are divided out of the
-    # cells owed (returned: 1 / ((z + element) (z + tie))).
+    # id, 13 the refusals owed): the refusals owed are the refusals taken since the last cell (state cells 36-37, F_cell's
+    # fold; zero for none), each of this cell's kind (cell 35's g^8 term zero or g^kind); the namespace the kind's; its
+    # element (the value id zeros for a tied kind, the fulfillment cell's or the verdict cell's) and, for a tied kind, the
+    # tie of its value id are divided out of the cells owed (returned: 1 / ((z + element) (z + tie)), and what clears cell 35's kind term).
     fc = HeapBuf(16)
     x = hint_witness("ld_fact")
     cf = ca_child(cv, ncg, x, 42)
     hint_witness(fc[1:15], "ld_fce")
     ca_open(kb, cf, fc, 14, LD_KCE0, LD_KCE1)
-    assert fc[GEN ** 13] == 0
-    assert fc[GEN ** 14] == 0
+    assert fc[GEN ** 13] == c[GEN ** 36]
+    assert fc[GEN ** 14] == c[GEN ** 37]
     z = c[GEN ** 6]
     al = c[GEN ** 7]
     kd = hint_witness("ld_cek")
+    fr, fcl, flo, fb = ld_flags(c[GEN ** 35], kd)
     vs = StackBuf(3)
     if kd == 1:
         assert fc[GEN ** 5] == LD_NS[0]
@@ -1049,7 +1068,37 @@ def ld_cell(kb, cv, ncg, c, u):
         u[GEN ** i] = 1
     u[GEN ** 5] = 0
     u[GEN ** 6] = 0
-    return 1 / (ce * vs[2])
+    return 1 / (ce * vs[2]), fb * kd
+
+
+def ld_refusal(kb, c, u):
+    # One refused copy F_cell owes (no child): its value's entry id and head cell (hinted), the head no head of the
+    # kind g^kind's (hinted; rf_refused), every refusal since the last cell of that kind (cell 35's g^8 term zero or
+    # g^kind). Returns the refusals taken after it, F_cell's fold H(refused-owed || 0 || before || id || head) (state
+    # cells 36-37), and what sets cell 35's g^8 term to g^kind; the cell's ingest holds them to F_cell's. It gives piece 4 nothing and the cells owed
+    # nothing.
+    kd = hint_witness("ld_rfk")
+    assert log(kd) < 6
+    fr, fcl, flo, fb = ld_flags(c[GEN ** 35], kd)
+    rd = HeapBuf(3)
+    hint_witness(rd[0:3], "ld_rid")
+    rf_refused(kd, rd[GEN ** 2])
+    b = HeapBuf(10)
+    b[1] = 0
+    for i in unroll(0, 3):
+        b[GEN ** (1 + i)] = LD_TOW[i]
+    b[GEN ** 4] = c[GEN ** 36]
+    b[GEN ** 5] = c[GEN ** 37]
+    b[GEN ** 6] = rd[1]
+    b[GEN ** 7] = rd[GEN]
+    b[GEN ** 8] = rd[GEN ** 2]
+    b[GEN ** 9] = 0
+    o0, o1 = ld_th(kb, b, 3, 45, 80)
+    for i in unroll(0, 5):
+        u[GEN ** i] = 1
+    u[GEN ** 5] = 0
+    u[GEN ** 6] = 0
+    return o0, o1, (fb + 1) * kd
 
 
 def ld_ingest(cv, ncg, own):
@@ -1093,8 +1142,12 @@ def ld_ingest(cv, ncg, own):
     assert icl * icl == icl
     assert icl * (irv + iws + iob + ite + itp + iera + ibal) == 0
     assert icl * (ice + ivd) == 0
-    assert irv + iws + iob + ite + itp + iera + ibal + ice + ivd + icl == 1
-    # A verdict's arm only: whether it is lost (another outcome than the release's), into state cell 36.
+    irf = hint_witness("ld_irf")
+    assert irf * irf == irf
+    assert irf * (irv + iws + iob + ite + itp + iera + ibal) == 0
+    assert irf * (ice + ivd + icl) == 0
+    assert irv + iws + iob + ite + itp + iera + ibal + ice + ivd + icl + irf == 1
+    # A verdict's arm only: whether it is lost (another outcome than the release's), into cell 35's g^2 term.
     lw = StackBuf(1)
     if ivd == 1:
         lv = hint_witness("ld_vlost")
@@ -1106,7 +1159,9 @@ def ld_ingest(cv, ncg, own):
     # taken, 6 F_bal taken.
     # dv: what the cells owed (cell 23) are multiplied by: 1 / ((z + its element) (z + tie)) for F_cell, a tie for
     # F_verdict and F_claim, else 1.
+    # rq: a refusal's fold (the refusal arm only) and what it or a cell adds to cell 35's g^8 term.
     dv = StackBuf(1)
+    rq = StackBuf(3)
     if irv == 1:
         ld_rv(kb, cv, ncg, c, u)
         dv[0] = 1
@@ -1132,8 +1187,16 @@ def ld_ingest(cv, ncg, own):
         dv[0] = ld_verdict(kb, cv, ncg, c, u, lw[0])
     elif icl == 1:
         dv[0] = ld_claim(kb, cv, ncg, c, u)
+    elif irf == 1:
+        r0, r1, r2 = ld_refusal(kb, c, u)
+        rq[0] = r0
+        rq[1] = r1
+        rq[2] = r2
+        dv[0] = 1
     else:
-        dv[0] = ld_cell(kb, cv, ncg, c, u)
+        d0, d1 = ld_cell(kb, cv, ncg, c, u)
+        dv[0] = d0
+        rq[2] = d1
     own[GEN ** 0] = 41
     own[GEN ** 1] = 0
     for i in unroll(2, 8):
@@ -1153,11 +1216,23 @@ def ld_ingest(cv, ncg, own):
     for i in unroll(24, 32):
         own[GEN ** i] = c[GEN ** i]
     own[GEN ** 32] = c[GEN ** 32] + ivd
-    for i in unroll(33, 36):
+    for i in unroll(33, 35):
         own[GEN ** i] = c[GEN ** i]
-    own[GEN ** 36] = c[GEN ** 36] + lw[0]
-    for i in unroll(37, EC_CELLS):
-        own[GEN ** i] = c[GEN ** i]
+    # Cell 35 (the flags, see ld_flags): a verdict lost XORs its g^2 term; a refusal sets its g^8 term to its kind, a
+    # cell clears it. The refusals taken after this node (state cells 36-37): folded by a refusal, cleared by a cell,
+    # else kept.
+    if irf == 1:
+        own[GEN ** 35] = c[GEN ** 35] + GEN ** 8 * rq[2]
+        own[GEN ** 36] = rq[0]
+        own[GEN ** 37] = rq[1]
+    elif ice == 1:
+        own[GEN ** 35] = c[GEN ** 35] + GEN ** 8 * rq[2]
+        own[GEN ** 36] = 0
+        own[GEN ** 37] = 0
+    else:
+        own[GEN ** 35] = c[GEN ** 35] + GEN ** 2 * lw[0]
+        own[GEN ** 36] = c[GEN ** 36]
+        own[GEN ** 37] = c[GEN ** 37]
     return
 
 
@@ -1193,12 +1268,15 @@ def ld_disch(cv, ncg, own):
     assert (l[GEN ** 32] + 1) * l[GEN ** 31] == 0
     # The branch, by Core's rule: Realized (rung 3) with no verdict lost, signed (36) or computed (37); Void (rung 5),
     # its own path, with one lost.
-    if l[GEN ** 35] == 1:
-        assert l[GEN ** 36] == 0
-        assert l[GEN ** 37] == 0
+    dk = hint_witness("ld_drk")
+    assert log(dk) < 6
+    fr, fcl, flo, fb = ld_flags(l[GEN ** 35], dk)
+    if fr == 1:
+        assert flo == 0
+        assert fcl == 0
     else:
-        assert l[GEN ** 35] == 0
-        assert (l[GEN ** 36] + 1) * (l[GEN ** 37] + 1) == 0
+        assert fr == 0
+        assert (flo + 1) * (fcl + 1) == 0
     ow = StackBuf(2)
     if l[GEN ** 21] == 1:
         ow[0] = 0

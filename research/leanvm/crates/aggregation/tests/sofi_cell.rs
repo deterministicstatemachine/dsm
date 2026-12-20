@@ -3,13 +3,12 @@
 //! the run's statement. The cell reader verifies no signature, so its words are the same at Core's 16,830-step signature
 //! bound: each proof is held at least 1,500,000 words under 2^24 committed words. A busy leader holds three entries
 //! before its copy, read in full by the before-entry arm: the busy reading's F_cell is the honest one's with the
-//! refused copy's value id owed.
+//! refused copy owed (its value's id and head).
 //!
 //! `CE_CELLS=file:cell,..` proves only those cells.
 use isa::Prover;
 use lean_vm_core::StableProver;
 use vault_step::econ::vector_fields;
-use vault_step::fact;
 use vault_step::sofi_cell_program::{fact_of, vector_reading};
 
 const VECTORS: [(&str, &[u8]); 3] = [
@@ -60,7 +59,7 @@ fn every_honest_cell_proves_to_f_cell() {
                         assert!(fin.refused_owed.is_empty(), "{name}: no refusal owed");
                         honest = Some(fin);
                     } else {
-                        let owed = vec![fact::entry_digest(b"DSM/cell-vector/refused-value")];
+                        let owed = vec![vault_step::sofi_cell_program::Owed::of(b"DSM/cell-vector/refused-value")];
                         assert_eq!(fin.refused_owed, owed, "{name}: the busy leader's refused copy is owed");
                         let h = honest.take().expect("the honest reading first");
                         assert_eq!(vault_step::sofi_cell_program::Finality { refused_owed: vec![], ..fin }, h, "{name}: the honest reading's F_cell");

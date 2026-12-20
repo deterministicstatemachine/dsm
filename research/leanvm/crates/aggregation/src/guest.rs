@@ -222,6 +222,7 @@ fn sofi_parts() -> Vec<(String, String)> {
         vault_step::sofi_rv_program::parts(),
         vault_step::sofi_ladder_program::parts(),
         vault_step::sofi_cell_program::parts(),
+        vault_step::sofi_refusal_program::parts(),
     ]
 }
 
