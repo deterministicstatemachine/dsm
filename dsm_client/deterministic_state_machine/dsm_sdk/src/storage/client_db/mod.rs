@@ -616,14 +616,6 @@ fn create_schema(conn: &Connection) -> Result<()> {
             policy        BLOB NOT NULL,
             PRIMARY KEY (vault_id, policy_commit)
         ) WITHOUT ROWID;
-        -- Still 49, additively: the step statement T of the owner's carry the
-        -- kept genesis's creation was accepted through, when acceptance held
-        -- it (a conditional carry's witness names it per leg). A genesis kept
-        -- without a row here was kept without it.
-        CREATE TABLE IF NOT EXISTS sofi_vault_genesis_statement(
-            vault_id        BLOB PRIMARY KEY CHECK (length(vault_id) = 32),
-            owner_statement BLOB NOT NULL CHECK (length(owner_statement) = 32)
-        ) WITHOUT ROWID;
         -- SoFi Amendment S44: the last entry this device put at a cell's
         -- leader alone (a vault's header cell), with the arrival index and
         -- running hash the leader answered for it. A later read of the

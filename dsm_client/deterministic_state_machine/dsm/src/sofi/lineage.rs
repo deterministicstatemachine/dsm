@@ -819,7 +819,6 @@ pub struct AcceptedVaultGenesis {
     preimage: VaultGenesisPreimage,
     genesis_root: D32,
     terms: GenesisTerms,
-    owner_statement: Option<D32>,
 }
 
 impl AcceptedVaultGenesis {
@@ -837,7 +836,6 @@ impl AcceptedVaultGenesis {
             preimage,
             genesis_root,
             terms: GenesisTerms::Market(market),
-            owner_statement: None,
         }
     }
 
@@ -882,24 +880,6 @@ impl AcceptedVaultGenesis {
             GenesisTerms::Computed(terms) => Some(terms),
             GenesisTerms::Market(..) | GenesisTerms::Escrow(..) => None,
         }
-    }
-
-    /// The step statement `T` of the owner's carry at `p_create` that the
-    /// owner's creation was accepted through (its anchors): what a
-    /// conditional carry's witness W names for this vault's leg. Every
-    /// genesis the SoFi verifier accepts holds it (`Verifier::vault_genesis`:
-    /// from the carry Core verified at `p_create`, or kept with the genesis);
-    /// `None` for an acceptance not joined to its owner's carry, which
-    /// `payer_carry::owner_statements` refuses at its leg.
-    pub fn owner_statement(&self) -> Option<&D32> {
-        self.owner_statement.as_ref()
-    }
-
-    /// This acceptance with the owner carry's statement `T` it was accepted
-    /// beside. Data only: nothing it establishes changes.
-    pub fn with_owner_statement(mut self, statement: D32) -> Self {
-        self.owner_statement = Some(statement);
-        self
     }
 }
 
@@ -1016,7 +996,6 @@ pub fn kept_genesis_accepted(
         },
         token_policies,
     )
-    .map(|accepted| accepted.with_owner_statement(owner.statement))
 }
 
 /// The owner's creation a device kept from the walk that validated it: the
@@ -1027,11 +1006,6 @@ pub struct KeptOwnerCreation {
     pub device_id: D32,
     pub position: u64,
     pub operation: crate::types::operations::Operation,
-    /// The step statement `T` of the owner's carry at `position` the
-    /// creation was accepted through: the anchors of the carry Core verified
-    /// when it accepted the step ([`AcceptedVaultGenesis::owner_statement`]),
-    /// kept with the genesis.
-    pub statement: D32,
 }
 
 /// The owner's validated transition, as far as acceptance reads it.
@@ -1161,7 +1135,6 @@ fn creation_accepted(
         preimage,
         genesis_root,
         terms,
-        owner_statement: None,
     })
 }
 
@@ -1413,7 +1386,7 @@ mod tests {
             )
             .unwrap()
         };
-        let previous = ValidatedEconomicRoot::from_resolved_sofi_position(
+        let previous = ValidatedEconomicRoot::resolved_at_for_test(
             base.position(),
             *base.void_root(),
             held_entry,
@@ -2829,16 +2802,12 @@ pub(crate) mod genesis_acceptance {
             device_id: dev(),
             position: P_CREATE,
             operation: c.operation.clone(),
-            statement: [0x7A; 32],
         };
         let accepted = kept_genesis_accepted(NETWORK, &c.preimage_bytes, &kept, &c.token_policies)
             .expect("the kept genesis re-accepts");
-        // The owner carry's statement T kept with the creation comes back
-        // with the acceptance, and decides nothing else of it.
-        assert_eq!(accepted.owner_statement(), Some(&[0x7A; 32]));
         assert_eq!(
             accepted,
-            accept(&c).unwrap().with_owner_statement([0x7A; 32]),
+            accept(&c).unwrap(),
             "the same acceptance as the walk's"
         );
 

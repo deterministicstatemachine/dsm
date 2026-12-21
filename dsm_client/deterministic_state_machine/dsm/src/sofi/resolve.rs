@@ -725,31 +725,22 @@ pub type AcceptedGeneses =
     std::sync::Arc<std::sync::Mutex<BTreeMap<(D32, D32), AcceptedVaultGenesis>>>;
 
 /// The owner's transition at its creation position as acceptance validated
-/// it, and the step statement `T` of the owner's carry it was accepted
-/// through (the verified carry's anchors, `payer_carry::CarriedState::terms`,
-/// which the transition holds: `ValidatedPeerTransition::carry_statement`):
-/// what a conditional carry's witness W names for a leg on the vault.
+/// it, through the owner's carry there (DSM Amendment A47).
 #[derive(Debug, Clone)]
 pub struct VaultOwner {
     pub transition: ValidatedPeerTransition,
-    pub statement: D32,
 }
 
 impl VaultOwner {
-    /// The owner's step as acceptance validated it, with the statement of
-    /// the carry the same check accepted it through. A step accepted through
-    /// no carry has none: refused as a missing carry (DSM Amendment A47),
-    /// never taken without its `T`.
+    /// The owner's step as acceptance validated it. A step accepted through
+    /// no carry is refused as a missing carry (DSM Amendment A47).
     pub fn of(transition: ValidatedPeerTransition) -> Result<Self, PeerLineageFailure> {
-        let statement = *transition
-            .carry_statement()
-            .ok_or(PeerLineageFailure::CarryRefused(
+        if transition.carry_statement().is_none() {
+            return Err(PeerLineageFailure::CarryRefused(
                 crate::economic::payer_carry::CarryRefusal::Missing,
-            ))?;
-        Ok(Self {
-            transition,
-            statement,
-        })
+            ));
+        }
+        Ok(Self { transition })
     }
 }
 
@@ -2308,10 +2299,7 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
         let Some((first, ..)) = candidates.first() else {
             return not_published();
         };
-        let VaultOwner {
-            transition: owner,
-            statement,
-        } = match self.reads.vault_owner(
+        let VaultOwner { transition: owner } = match self.reads.vault_owner(
             &first.owner_genesis,
             &first.owner_device_id,
             first.create_position,
@@ -2336,7 +2324,6 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
         for (.., bytes) in &candidates {
             match self.accept_with_policies(bytes, &owner)? {
                 Ok((accepted, token_policies)) => {
-                    let accepted = accepted.with_owner_statement(statement);
                     if let Some(operation) = owner.verified_operation() {
                         self.reads.keep_genesis(
                             vault_id,
@@ -2347,7 +2334,6 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
                                     device_id: *owner.peer_devid(),
                                     position: owner.validated_root().economic_position(),
                                     operation: operation.clone(),
-                                    statement,
                                 },
                                 token_policies,
                             },

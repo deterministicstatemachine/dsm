@@ -95,6 +95,7 @@ known_rehydrate_callers=(
   "$core/dsm_sdk/src/sdk/economic_admission_flow.rs"    # the validated predecessor of a pending admission
   "$core/dsm_sdk/src/sdk/sofi_advance.rs"               # the pending SoFi position's validated predecessor
   "$core/dsm_sdk/src/sdk/sofi_reads.rs"                 # accepted_claim_at: the accepted claim at a setup's position, answered to the verifier
+  "$core/dsm_sdk/src/sdk/head_rows.rs"                  # seal_head: this device's own admitted head, its rows checked against it before they are sealed (DSM Amendment A50)
 )
 rehydrate_callers=$(grep -rl 'rehydrate_from_admitted_store' "$core/dsm/src" "$core/dsm_sdk/src" dsm_storage_node/src 2>/dev/null \
   | grep -v '_tests\.rs$' | grep -v '/test_support/' | sort)
