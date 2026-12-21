@@ -302,12 +302,16 @@ const FIRST_PROGRAM_IV: &str = "7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa
 /// Re-pinned for the merge refusing a debit outside a payment (`ef_carry_of` with pay 0 asserts a faucet claim, a
 /// credit, a creation or a SoFi step) and the debit arm's non-inherited branch gone (pay 1 asserts inheritance).
 /// 470,300 instructions (compiled for 2^20). Was 522769522667b4830e63200c19009b3e310425ffa2c3969b782e67631c208f15.
+///
+/// Re-pinned for a payment's carried token policy read as a run of hashed bytes (`ss_len` with ns 1, `SR_PAID`), not
+/// parsed: whether the token may move is Core's own check (`moved_token_policy`), and the policy commit stays bound
+/// as the operation's 32 bytes. 470,995 instructions (compiled for 2^20). Was 09cb6a52a05ae91a199991d2fac652325e1879622c809004fb508d65c4dd915f.
 #[test]
 fn the_economic_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V2), SECOND_PROGRAM_IV);
 }
 
-const SECOND_PROGRAM_IV: &str = "09cb6a52a05ae91a199991d2fac652325e1879622c809004fb508d65c4dd915f";
+const SECOND_PROGRAM_IV: &str = "9cdc201b5dc674f5df3d4ae05f638c90ec05d71aba47ca803d4294f699195964";
 
 /// Beta's vault program as the vault engine (`leanvm-b3`, main) computes its IV, measured on main's build.
 const BETA_VAULT_ENGINE_FIRST_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";

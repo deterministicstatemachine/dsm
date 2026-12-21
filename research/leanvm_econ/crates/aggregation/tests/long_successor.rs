@@ -258,6 +258,8 @@ fn core_accepts_a_debit_at_the_store_cap_and_the_payment_refuses_it() {
         Some(AggregateError::InvalidInput(aggregation::PAYMENT_PAST_ONE_SEGMENT)),
         "the debit at the cap"
     );
+    let sp = vault_step::successor_seg_program::hashed(i.successor, &vault_step::successor_seg_program::Plan::payment(i.successor))[0];
+    eprintln!("LONG debit at the cap: {sp} bytes hashed (one segment holds {})", vault_step::successor_seg_program::BUDGET.single);
 }
 
 /// The faucet claim at the store's cap: Core accepts the claim at position 1 whose entropy fills its evidence to

@@ -297,6 +297,9 @@ const RUN_IDS: u8 = 12;
 const RUN_NAME: u8 = 13;
 const RUN_SYMBOL: u8 = 14;
 const RUN_META: u8 = 15;
+/// Research build: a payment's carried policy (`guests/succ_seg.py`, SR_PAID): a run the decode does not read, in
+/// its payment's one proof alone.
+const RUN_PAID_POLICY: u8 = 16;
 
 /// Research build: the operation kind an anchored policy's read holds (`guests/succ_seg.py`, SS_KPOLICY): no
 /// operation's tag.
@@ -325,7 +328,7 @@ fn run_code(run: Run) -> u8 {
 
 /// A run's bytes are the operation's.
 fn run_in_op(k: u8) -> bool {
-    k == RUN_OP_SIG || (RUN_TOKEN_ID..=RUN_META).contains(&k)
+    k == RUN_OP_SIG || (RUN_TOKEN_ID..=RUN_META).contains(&k) || k == RUN_PAID_POLICY
 }
 
 /// A run's bytes are the carried policy's.
@@ -368,6 +371,10 @@ pub struct Image {
     pub tip: Hash,
     pub od: Hash,
     pub policy: Hash,
+    /// Research build: the read of a payment's one proof (`ss_segment_of(1)`): its carried policy is a run of bytes
+    /// the decode does not read ([`Plan::payment`]). Not a cell of the state: a payment's read is one segment, and
+    /// hands no state on.
+    pub pay: bool,
 }
 
 /// One step of a plan: its arm, and of a piece of a run its bytes (0 otherwise).
@@ -462,6 +469,7 @@ impl Image {
             tip: s.tip.clone(),
             od: s.od.clone(),
             policy: s.policy.clone(),
+            pay: false,
         }
     }
 
@@ -606,6 +614,9 @@ impl Image {
             RUN_NAME => AT_SYMBOL_LEN,
             RUN_SYMBOL => AT_DEC_META,
             RUN_META => AT_SIG_LEN,
+            RUN_PAID_POLICY => {
+                if self.kind == OP_BURN { AT_MSG_LEN } else { AT_SIG_LEN }
+            }
             RUN_MESSAGE => {
                 self.operation_digest = self.od.finalize();
                 AT_EVIDENCE
@@ -821,6 +832,11 @@ impl Image {
                 let b = self.op_take(e, 4, false);
                 let n = u64::from(b[0]) | u64::from(b[1]) << 8 | u64::from(b[2]) << 16;
                 match self.at {
+                    AT_POLICY_LEN if self.pay => {
+                        // A payment's carried policy: hashed with the evidence, not parsed (Core checks it).
+                        self.begin(RUN_PAID_POLICY, n);
+                        arm::POLICY_LEN
+                    }
                     AT_POLICY_LEN => {
                         self.policy = Hash::tagged(TAG_POLICY);
                         self.parse = crate::successor_stream::Parse { end: self.p + n, ..Default::default() };
@@ -1236,6 +1252,12 @@ impl Plan {
     /// is dropped. The last segment is the plan's last.
     pub fn new(e: &[u8], cuts: &[u64]) -> Plan {
         Self::from_start(Image::start(), e, cuts)
+    }
+
+    /// Research build: the read of a payment's successor evidence `e` in its one proof (`ec_payment`, one segment): its
+    /// carried policy a run of bytes the decode does not read.
+    pub fn payment(e: &[u8]) -> Plan {
+        Self::from_start(Image { pay: true, ..Image::start() }, e, &[])
     }
 
     /// Research build: the read of the anchored policy `e` that must re-hash to `commit`, cut at `cuts` as

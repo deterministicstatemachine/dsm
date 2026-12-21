@@ -1326,8 +1326,9 @@ fn aggregate_node<P: Prover>(
         hints.push("ss_sig", sig_cells(p.claim)?);
         let s = &d.owed[3];
         let signer = sp::Signer { key: &s.key, signed: &s.message, credit: false };
-        // The evidence, read in one segment: no more than the planner's one-segment budget.
-        let plan = sp::Plan::new(p.successor, &[]);
+        // The evidence, read in one segment: no more than the planner's one-segment budget. Its carried policy is
+        // hashed with the evidence and not parsed: whether the token may move is Core's own check.
+        let plan = sp::Plan::payment(p.successor);
         if sp::hashed(p.successor, &plan)[0] > sp::BUDGET.single {
             return Err(AggregateError::InvalidInput(PAYMENT_PAST_ONE_SEGMENT));
         }
@@ -1531,10 +1532,11 @@ pub(super) fn b3_cells(words: &[u32; 8]) -> [F128; 2] {
 pub const PAYMENT_AUTHORITY_NOT_INHERITED: &str =
     "a debit whose authority its parent carry does not hold: the payment proof reads no authority evidence";
 /// The payment proof's refusal, before proving, of successor evidence hashing more than its one segment holds
-/// (`successor_seg_program::BUDGET.single`, the planner's budget for the whole evidence in one proof): a token's
-/// carried policy, an operation or entropy past it. The proof reads one segment.
+/// (`successor_seg_program::BUDGET.single`, the planner's budget for the whole evidence in one proof, weighed by
+/// `successor_seg_program::Plan::payment`): its bytes as the digests hash them, the carried token policy among them
+/// (hashed, not parsed: whether the token may move is Core's own check). The proof reads one segment.
 pub const PAYMENT_PAST_ONE_SEGMENT: &str =
-    "successor evidence hashing more than the payment proof's one segment holds (a carried token policy or other bytes past it)";
+    "successor evidence hashing more than the payment proof's one segment holds";
 
 /// Research build: successor evidence read whole in one proof hashes no more than one proof's budget
 /// (`successor_seg_program::BUDGET.single`, measured under 2^24 committed words at Core's signature bound). Longer

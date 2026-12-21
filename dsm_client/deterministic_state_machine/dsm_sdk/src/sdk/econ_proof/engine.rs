@@ -46,8 +46,9 @@ pub const ECON_ENGINE_TAG: &[u8] = b"leanvm-e1";
 /// then from 559f564a... for a payment's one proof ([`prove_payment`]); then from 4c45500a... (through 602d6e39...) for
 /// the step node taking no debit: a debit or a burn is that one proof alone, its evidence read in one segment, its
 /// authority inherited; then from 307af8f1... for the step routine with no debit arm (a credit or a faucet claim);
-/// then from 522769... for the merge refusing a debit outside a payment.
-pub const ECON_PROGRAM_IV: &str = "09cb6a52a05ae91a199991d2fac652325e1879622c809004fb508d65c4dd915f";
+/// then from 522769... for the merge refusing a debit outside a payment; then from 09cb6a52... for a payment's carried
+/// token policy read as hashed bytes, not parsed (Core checks whether the token may move).
+pub const ECON_PROGRAM_IV: &str = "9cdc201b5dc674f5df3d4ae05f638c90ec05d71aba47ca803d4294f699195964";
 /// Beta's vault engine: the crates Core links (research/leanvm), unchanged.
 pub const VAULT_ENGINE_TAG: &[u8] = b"leanvm-b3";
 /// Beta's vault program (the first program) under the vault engine.

@@ -155,6 +155,8 @@ SR_IDS = 12
 SR_NAME = 13
 SR_SYM = 14
 SR_META = 15
+# Research build (ec_payment alone): a payment's carried policy, a run of bytes the decode does not read.
+SR_PAID = 16
 # Research build: the operation kind the policy mode holds (no operation's tag: a creation's is 20).
 SS_KPOLICY = 255
 # The arms of a step (successor_seg_program.rs, arm): 0..7 an evidence field (1..7); 7, 8, 9 the operation's tag (a
@@ -1184,11 +1186,16 @@ def ss_amount(src, kb, s, t):
     return 1
 
 
-def ss_len(src, kb, s, t, k: Const):
+def ss_len(src, kb, s, t, k: Const, ns):
     # The four length bytes (little-endian) of the carried policy (k 0), of the operation's own signature field
     # (k 1), of a burn's or a creation's token id (k 2) or of a burn's message (k 3): a length within the operation. The policy is not
     # empty (parse_token_policy takes no empty policy) and its parse begins; a run of the others' bytes begins, or,
     # empty, has ended.
+    #
+    # Research build: in a payment's one proof (ns 1, ec_payment) the carried policy is not parsed: whether the token
+    # may move is Core's own check (moved_token_policy), and the claim's signature covers the operation. Its bytes
+    # are a run the decode does not read (SR_PAID), hashed with the rest of the evidence (its address, the tip, the
+    # operation digest) and by nothing else; the policy commit the operation carries stays bound as its 32 bytes.
     p = s[1]
     ope = s[GEN ** SQ_OPE]
     last = s[GEN ** SQ_LAST]
@@ -1209,21 +1216,37 @@ def ss_len(src, kb, s, t, k: Const):
     n = w[0] * ss_p256(w[1] * y)
     ss_le(p2 * n, ope)
     if const(k == 0):
-        # The policy's digest begins; the operation digest goes on taking the bytes. Its parse begins afresh
-        # (successor_stream.rs, Parse::default): each policy is parsed on its own (parse_token_policy, its signer
-        # keys distinct within its own signer set, creator_and_signers), so the keys' fingerprints are this policy's
-        # alone. A market vault creation's second funding policy may name a key its first names (one owner's two
-        # tokens); a key twice within one policy is still refused at the key's end (ss_key).
-        assert n != 1
-        ss_ctl(t, p2, GEN ** SA_PHEAD, last, ope, 1, 1)
-        ss_strs(t, s[GEN ** SQ_TIPF], s[GEN ** SQ_ODF], p2, s[GEN ** SQ_TIP], s[GEN ** SQ_OD], kb * GEN ** SK_POL0)
-        t[GEN ** SQ_PEND] = p2 * n
-        for i in unroll(SQ_FLG, SQ_ACC):
-            t[GEN ** i] = 1
-        t[GEN ** SQ_ACC] = 0
-        for i in unroll(0, 16):
-            t[GEN ** (SQ_FP + i)] = 0
-        ss_keep(s, t, SQ_PEND, SS_STW, 0, 0)
+        if ns == 1:
+            # A transfer's or a burn's: its signature field's length, or a burn's message's, follows the run.
+            kd = s[GEN ** SQ_KIND]
+            assert (kd + 39) * (kd + 5) == 0
+            if n == 1:
+                nx = StackBuf(1)
+                if kd == 5:
+                    nx[0] = GEN ** SA_MSGLEN
+                else:
+                    nx[0] = GEN ** SA_SIGLEN
+                ss_ctl(t, p2, nx[0], last, ope, 1, 1)
+            else:
+                ss_ctl(t, p2, GEN ** SA_RUN, last, ope, n, GEN ** SR_PAID)
+            ss_same(s, t)
+            ss_keep(s, t, 0, 0, 0, 0)
+        else:
+            # The policy's digest begins; the operation digest goes on taking the bytes. Its parse begins afresh
+            # (successor_stream.rs, Parse::default): each policy is parsed on its own (parse_token_policy, its signer
+            # keys distinct within its own signer set, creator_and_signers), so the keys' fingerprints are this policy's
+            # alone. A market vault creation's second funding policy may name a key its first names (one owner's two
+            # tokens); a key twice within one policy is still refused at the key's end (ss_key).
+            assert n != 1
+            ss_ctl(t, p2, GEN ** SA_PHEAD, last, ope, 1, 1)
+            ss_strs(t, s[GEN ** SQ_TIPF], s[GEN ** SQ_ODF], p2, s[GEN ** SQ_TIP], s[GEN ** SQ_OD], kb * GEN ** SK_POL0)
+            t[GEN ** SQ_PEND] = p2 * n
+            for i in unroll(SQ_FLG, SQ_ACC):
+                t[GEN ** i] = 1
+            t[GEN ** SQ_ACC] = 0
+            for i in unroll(0, 16):
+                t[GEN ** (SQ_FP + i)] = 0
+            ss_keep(s, t, SQ_PEND, SS_STW, 0, 0)
     if const(k == 1):
         if n == 1:
             ss_ctl(t, p2, GEN ** SA_OPEND, last, ope, 1, 1)
@@ -1363,7 +1386,15 @@ def ss_piece(src, kb, s, t):
                     else:
                         c[0] = GEN ** SA_PC
                 else:
-                    c[0] = 1
+                    if rk == GEN ** SR_PAID:
+                        # A payment's carried policy: a burn's message's length follows, a transfer's signature
+                        # field's.
+                        if s[GEN ** SQ_KIND] == 5:
+                            c[0] = GEN ** SA_MSGLEN
+                        else:
+                            c[0] = GEN ** SA_SIGLEN
+                    else:
+                        c[0] = 1
     else:
         c[0] = GEN ** SA_RUN
         c[1] = rk
@@ -2506,7 +2537,7 @@ def ss_scomp(src, kb, s, t):
     return 1
 
 
-def ss_steps(src, kb, sts, n):
+def ss_steps(src, kb, sts, n, ns):
     # n steps from the state at sts, each writing the next SS_STW cells on.
     for ig in mul_range(1, n):
         i2 = ig * ig
@@ -2518,7 +2549,7 @@ def ss_steps(src, kb, sts, n):
         t = s * GEN ** SS_STW
         op = hint_witness("ss_op")
         assert log(op) < SS_NARMS
-        done = match(log(op), range(0, 7), lambda k: ss_ef(src, kb, s, t, k), range(7, 10), lambda k: ss_optag(src, kb, s, t, k - 7), range(10, 15), lambda k: ss_f32(src, kb, s, t, k - 10), range(15, 19), lambda k: ss_len(src, kb, s, t, k - 15), range(19, 21), lambda k: ss_opend(src, kb, s, t, k - 19), range(21, 22), lambda k: ss_amount(src, kb, s, t), range(22, 23), lambda k: ss_gen(src, kb, s, t), range(23, 24), lambda k: ss_piece(src, kb, s, t), range(24, 25), lambda k: ss_text(src, kb, s, t), range(25, 26), lambda k: ss_key(src, kb, s, t), range(26, 27), lambda k: ss_phead(src, kb, s, t), range(27, 28), lambda k: ss_prule(src, kb, s, t), range(28, 29), lambda k: ss_pkey(src, kb, s, t), range(29, 33), lambda k: ss_ptext(src, kb, s, t, k - 29), range(33, 34), lambda k: ss_pallow(src, kb, s, t), range(34, 35), lambda k: ss_optag(src, kb, s, t, 3), range(35, 36), lambda k: ss_fee(src, kb, s, t), range(36, 37), lambda k: ss_symlen(src, kb, s, t), range(37, 38), lambda k: ss_decmeta(src, kb, s, t), range(38, 39), lambda k: ss_hit(src, kb, s, t), range(39, 40), lambda k: ss_optag(src, kb, s, t, 4), range(40, 43), lambda k: ss_sofi(src, kb, s, t, k - 40), range(43, 44), lambda k: ss_sbr(src, kb, s, t), range(44, 45), lambda k: ss_sbranch(src, kb, s, t), range(45, 46), lambda k: ss_scomp(src, kb, s, t))
+        done = match(log(op), range(0, 7), lambda k: ss_ef(src, kb, s, t, k), range(7, 10), lambda k: ss_optag(src, kb, s, t, k - 7), range(10, 15), lambda k: ss_f32(src, kb, s, t, k - 10), range(15, 19), lambda k: ss_len(src, kb, s, t, k - 15, ns), range(19, 21), lambda k: ss_opend(src, kb, s, t, k - 19), range(21, 22), lambda k: ss_amount(src, kb, s, t), range(22, 23), lambda k: ss_gen(src, kb, s, t), range(23, 24), lambda k: ss_piece(src, kb, s, t), range(24, 25), lambda k: ss_text(src, kb, s, t), range(25, 26), lambda k: ss_key(src, kb, s, t), range(26, 27), lambda k: ss_phead(src, kb, s, t), range(27, 28), lambda k: ss_prule(src, kb, s, t), range(28, 29), lambda k: ss_pkey(src, kb, s, t), range(29, 33), lambda k: ss_ptext(src, kb, s, t, k - 29), range(33, 34), lambda k: ss_pallow(src, kb, s, t), range(34, 35), lambda k: ss_optag(src, kb, s, t, 3), range(35, 36), lambda k: ss_fee(src, kb, s, t), range(36, 37), lambda k: ss_symlen(src, kb, s, t), range(37, 38), lambda k: ss_decmeta(src, kb, s, t), range(38, 39), lambda k: ss_hit(src, kb, s, t), range(39, 40), lambda k: ss_optag(src, kb, s, t, 4), range(40, 43), lambda k: ss_sofi(src, kb, s, t, k - 40), range(43, 44), lambda k: ss_sbr(src, kb, s, t), range(44, 45), lambda k: ss_sbranch(src, kb, s, t), range(45, 46), lambda k: ss_scomp(src, kb, s, t))
     return 1
 
 
@@ -2922,7 +2953,7 @@ def ss_segment_of(ns):
         io[2] = sa
     ad0 = io[2]
     p0 = sts[1]
-    done = ss_steps(src, kb, sts, n)
+    done = ss_steps(src, kb, sts, n, ns)
     f = sts * nst
     # Research build: an anchored policy's read (its kind SS_KPOLICY, from ss_pstart alone) is hashed by the
     # policy's digest only, not into an address, and ends in its fact.

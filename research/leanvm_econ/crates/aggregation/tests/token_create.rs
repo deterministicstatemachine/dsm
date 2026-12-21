@@ -437,7 +437,12 @@ fn carried_then(rows: &[&str], payers: &[(String, Proven)], refused: Option<&str
             "{row}: {} bytes of successor evidence",
             i.successor.len()
         );
-        eprintln!("TOKEN {row}: the payment refuses its {} bytes of successor evidence", i.successor.len());
+        let sp = vault_step::successor_seg_program::hashed(i.successor, &vault_step::successor_seg_program::Plan::payment(i.successor))[0];
+        eprintln!(
+            "TOKEN {row}: the payment refuses its {} bytes of successor evidence, {sp} bytes hashed (one segment holds {})",
+            i.successor.len(),
+            vault_step::successor_seg_program::BUDGET.single
+        );
     }
     out
 }
