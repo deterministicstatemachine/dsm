@@ -2438,7 +2438,7 @@ fn register_vector_with(last: u64, policy_2: Option<dsm::types::operations::Auth
 
 /// A longer register is the pinned vector and more: its first bytes are the pinned vector's. With
 /// `DSM_REGISTER_POSITIONS=n` set, the register through position `n` is written beside the build's other test output,
-/// for the research benchmark (research/leanvm, `measure_econ`); it is never kept in the tree.
+/// for the research benchmark; it is never kept in the tree.
 #[test]
 fn a_longer_register_extends_the_pinned_vector() {
     let pinned = debit_step_vector();

@@ -74,18 +74,17 @@ pub struct VaultStep {
     pub r_prev: [u8; 32],
 }
 
-/// Research build: one step of a device's economic register for the second program's economic slot, a payer's
-/// transfer as `vault_step::econ::debit_step` accepts it, with the state it starts from.
+/// Research build: one step of a device's economic register for the second program's economic slot, with the state
+/// it starts from. A debit or a burn is no step: its one proof is [`EconomicPayment`].
 pub struct EconomicStep<'a> {
     pub step: EconomicStepKind<'a>,
     pub position_prev: u64,
     pub root_prev: [u8; 32],
 }
 
-/// The kinds of step the program proves: a transfer the device pays, (research build) a faucet claim at any
-/// position, or a credit of a peer's debit.
+/// The kinds of step the program proves: (research build) a faucet claim at any position, a credit of a peer's
+/// debit, a token creation, or a SoFi step.
 pub enum EconomicStepKind<'a> {
-    Debit(vault_step::econ::DebitStep<'a>),
     Faucet(vault_step::econ::FaucetStep<'a>),
     Credit(vault_step::econ_program::CreditInputs<'a>),
     /// Research build: a token creation (`vault_step::econ::create_step_unsigned`), with its witness's bytes, which
@@ -99,7 +98,6 @@ pub enum EconomicStepKind<'a> {
 impl EconomicStepKind<'_> {
     fn network(&self) -> [u8; 32] {
         match self {
-            Self::Debit(s) => s.claim.storage_set_id,
             Self::Faucet(s) => s.claim.storage_set_id,
             Self::Credit(c) => c.storage_set_id,
             Self::Create(s, _) => s.claim.storage_set_id,
@@ -108,7 +106,6 @@ impl EconomicStepKind<'_> {
     }
     fn genesis(&self) -> [u8; 32] {
         match self {
-            Self::Debit(s) => s.claim.genesis,
             Self::Faucet(s) => s.claim.genesis,
             Self::Credit(c) => c.genesis,
             Self::Create(s, _) => s.claim.genesis,
@@ -117,7 +114,6 @@ impl EconomicStepKind<'_> {
     }
     fn device(&self) -> [u8; 32] {
         match self {
-            Self::Debit(s) => s.claim.device,
             Self::Faucet(s) => s.claim.device,
             Self::Credit(c) => c.device,
             Self::Create(s, _) => s.claim.device,
@@ -126,7 +122,6 @@ impl EconomicStepKind<'_> {
     }
     fn manifest(&self) -> &vault_step::econ::Manifest {
         match self {
-            Self::Debit(s) => &s.manifest,
             Self::Faucet(s) => &s.manifest,
             Self::Credit(c) => &c.manifest,
             Self::Create(s, _) => &s.manifest,
@@ -135,7 +130,6 @@ impl EconomicStepKind<'_> {
     }
     fn root(&self) -> [u8; 32] {
         match self {
-            Self::Debit(s) => s.witness.root,
             Self::Faucet(s) => s.witness.root,
             Self::Credit(c) => c.witness.root,
             Self::Create(s, _) => s.witness.root,
@@ -144,7 +138,6 @@ impl EconomicStepKind<'_> {
     }
     fn operation_digest(&self) -> [u8; 32] {
         match self {
-            Self::Debit(s) => s.successor.operation_digest,
             Self::Faucet(s) => s.successor.operation_digest,
             Self::Credit(c) => c.witness.operation_digest,
             Self::Create(s, _) => s.successor.operation_digest,
@@ -293,11 +286,12 @@ pub struct EconomicReserveStep {
 }
 
 /// Research build: a debit's or a burn's one proof (`guest.rs`, `ec_payment`), the only proof of one: its step, its
-/// merge, its successor evidence's read (any length Core admits, every segment in the one trace) and, unless the
-/// step inherits its authority from its parent carry, its authority evidence's read (every segment, each walked
-/// object's signature verified), the facts the merge owes closed, in one node over its parent carry, which must be
-/// among the children. The node states the carry owing nothing. The device's own two signatures (the claim's and the
-/// successor evidence's) are not verified in it: the receiver verifies both natively in Core.
+/// merge, its successor evidence's read in one segment and the one fact the merge owes closed, in one node over its
+/// parent carry, which must be among the children and whose authority the step inherits. The node states the carry
+/// owing nothing. The device's own two signatures (the claim's and the successor evidence's) are not verified in it:
+/// the receiver verifies both natively in Core. A debit not inheriting its parent carry's authority
+/// ([`PAYMENT_AUTHORITY_NOT_INHERITED`]), or whose evidence one segment does not hold ([`PAYMENT_PAST_ONE_SEGMENT`]),
+/// is refused.
 pub struct EconomicPayment<'a> {
     /// The debit Core accepted (`vault_step::econ::debit_step`).
     pub step: vault_step::econ::DebitStep<'a>,
@@ -309,10 +303,8 @@ pub struct EconomicPayment<'a> {
     pub owed: vault_step::econ_final_program::Owed,
     /// The siblings of the step's position in the register's history before, as [`EconomicMerge::history`].
     pub history: Vec<[u8; 32]>,
-    /// The successor evidence's exact bytes, read whole in the node.
+    /// The successor evidence's exact bytes, read in one segment in the node.
     pub successor: &'a [u8],
-    /// The authority evidence's exact bytes, read whole in the node when the step does not inherit its authority.
-    pub authority: &'a [u8],
 }
 
 /// Research build: the second program's economic work other than a step.
@@ -1248,11 +1240,11 @@ fn aggregate_node<P: Prover>(
         let stated = rv::reserve_step_unchecked(parent.as_ref().map(|(c, d)| (c, d)), &rs.release, &rs.authority, &rs.history);
         economic = Some(crate::reserve::statement(&stated));
     }
-    // Research build: a debit's or a burn's one proof. The step's streams (as `es_step` runs `es_debit`, without its two
-    // kind flags, which `ec_payment` does not pop), the parent carry the step extends (as for a step), the merge's
-    // streams over the step's statement (without the claim's signature check: its cells), then the successor
-    // evidence's read whole (without its signature check: its cells). What the node states: the carry the merge makes,
-    // owing nothing, its proof the step's statement digest.
+    // Research build: a debit's or a burn's one proof. The step's streams (`es_debit`'s, without the two kind flags
+    // `econ_hints` writes for the standalone step program, which `ec_payment` does not pop), the parent carry the step
+    // extends (as for a step), the merge's streams over the step's statement (without the claim's signature check: its
+    // cells), then the successor evidence's read in one segment (without its signature check: its cells). What the
+    // node states: the carry the merge makes, owing nothing, its proof the step's statement digest.
     if let Some(EconomicWork::Payment(p)) = economic_work {
         use vault_step::econ_final_program as ef;
         use vault_step::successor_seg_program as sp;
@@ -1326,35 +1318,25 @@ fn aggregate_node<P: Prover>(
         let step_digest = ef::slot_digest(&slot);
         let (decoded, _) = vault_step::econ::claim(p.claim)
             .map_err(|_| AggregateError::InvalidInput("the claim does not decode"))?;
+        // The step inherits its authority from its parent carry: the proof reads no authority evidence.
+        if parent.is_some() && !ef::inherits(&slot, &p.owed, &decoded) {
+            return Err(AggregateError::InvalidInput(PAYMENT_AUTHORITY_NOT_INHERITED));
+        }
         push_all(&mut hints, ef::witness(p.claim, &slot, &step_digest, &p.owed, &p.history), &|n| {
             n == "ef_step" || n == "ef_step_digest" || n.starts_with("sx_")
         });
         hints.push("ss_sig", sig_cells(p.claim)?);
-        // The successor evidence: read as one segment when its steps fit one (`ss_segment_of` takes fewer than 64),
-        // else in the planner's segments, in order, chained in the one trace; the signature's cells for the last.
         let s = &d.owed[3];
         let signer = sp::Signer { key: &s.key, signed: &s.message, credit: false };
-        let whole = sp::Plan::new(p.successor, &[]);
-        let plan = if whole.segments.iter().all(|g| g.steps.len() < SEGMENT_STEPS) {
-            whole
-        } else {
-            sp::Plan::new(p.successor, &sp::planned_cuts(p.successor, &sp::BUDGET))
-        };
-        hints.push("ec_succ_more", vec![count(plan.segments.len() - 1)]);
-        let mut w = sp::Streams::default();
-        for k in 0..plan.segments.len() {
-            plan.hints(p.successor, k, &signer, &mut w);
+        // The evidence, read in one segment: no more than the planner's one-segment budget.
+        let plan = sp::Plan::new(p.successor, &[]);
+        if sp::hashed(p.successor, &plan)[0] > sp::BUDGET.single {
+            return Err(AggregateError::InvalidInput(PAYMENT_PAST_ONE_SEGMENT));
         }
+        let mut w = sp::Streams::default();
+        plan.hints(p.successor, 0, &signer, &mut w);
         push_all(&mut hints, w.into_entries().into_iter().collect(), &|n| n.starts_with("sx_"));
         hints.push("ss_sig", sig_cells(p.successor)?);
-        // The authority evidence, unless the step inherits its authority from its parent carry.
-        if !ef::inherits(&slot, &p.owed, &decoded) {
-            for (name, entries) in payment_authority_hints(p.authority, &d.claim.genesis, &d.claim.device, &d.manifest.authority_position)? {
-                for entry in entries {
-                    hints.push(&name, entry);
-                }
-            }
-        }
         economic = Some(EconomicStatement {
             kind: EconomicKind::Carry,
             anchors: step.owed,
@@ -1415,10 +1397,6 @@ fn aggregate_node<P: Prover>(
     }) = economic_step
     {
         let (streams, statement) = match step {
-            EconomicStepKind::Debit(d) => (
-                vault_step::econ_program::econ_hints(d, *position_prev, root_prev).0,
-                vault_step::econ_program::debit_statement(d, *position_prev, root_prev),
-            ),
             EconomicStepKind::Faucet(f) => (vault_step::econ_program::faucet_hints(f).0, vault_step::econ_program::faucet_statement(f)),
             EconomicStepKind::Credit(c) => (vault_step::econ_program::credit_hints(c).0, vault_step::econ_program::credit_statement(c)),
             EconomicStepKind::Create(s, witness) => (
@@ -1550,30 +1528,15 @@ pub(super) fn b3_cells(words: &[u32; 8]) -> [F128; 2] {
     [F128::new(limb(0), limb(1)), F128::new(limb(2), limb(3))]
 }
 
-/// The steps one segment of successor evidence's read takes at most, less one (`ss_segment_of`: `log(n) < 64`).
-const SEGMENT_STEPS: usize = 64;
-
-/// Research build: the hints of a payment's read of its authority evidence (`ec_authority_read`): the segment count,
-/// then every segment of the planner's read in order, each walked object's signature's streams with it. The walk is
-/// Core's resolver's (`authority_seg_program::resolve`): evidence Core refuses has none.
-pub(crate) fn payment_authority_hints(
-    evidence: &[u8],
-    genesis: &[u8; 32],
-    device: &[u8; 32],
-    position: &[u8; 32],
-) -> Result<Vec<(String, Vec<Vec<F128>>)>, AggregateError> {
-    use vault_step::authority_seg_program as ap;
-    let r = ap::resolve(evidence, genesis, device, position).map_err(AggregateError::InvalidInput)?;
-    let cuts = ap::planned_cuts(evidence, &r.walk, &ap::BUDGET);
-    let plan = ap::Plan::new(evidence, &r.walk, &cuts);
-    let mut w = ap::Streams::default();
-    for k in 0..plan.segments.len() {
-        plan.hints(evidence, k, &mut w);
-    }
-    let mut out = vec![("ec_auth_more".to_string(), vec![vec![count(plan.segments.len() - 1)]])];
-    out.extend(w.into_entries());
-    Ok(out)
-}
+/// The payment proof's refusal, before proving, of a debit whose authority its parent carry does not hold: the proof
+/// reads no authority evidence.
+pub const PAYMENT_AUTHORITY_NOT_INHERITED: &str =
+    "a debit whose authority its parent carry does not hold: the payment proof reads no authority evidence";
+/// The payment proof's refusal, before proving, of successor evidence hashing more than its one segment holds
+/// (`successor_seg_program::BUDGET.single`, the planner's budget for the whole evidence in one proof): a token's
+/// carried policy, an operation or entropy past it. The proof reads one segment.
+pub const PAYMENT_PAST_ONE_SEGMENT: &str =
+    "successor evidence hashing more than the payment proof's one segment holds (a carried token policy or other bytes past it)";
 
 /// Research build: successor evidence read whole in one proof hashes no more than one proof's budget
 /// (`successor_seg_program::BUDGET.single`, measured under 2^24 committed words at Core's signature bound). Longer

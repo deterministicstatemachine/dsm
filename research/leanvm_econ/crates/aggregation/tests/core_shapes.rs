@@ -33,7 +33,7 @@
 
 use aggregation::{
     AggregateError, AggregateProof, EconomicClaims, EconomicDischarge, EconomicFacts, EconomicKind, EconomicMerge,
-    EconomicStep, EconomicStepKind, EconomicSuccessorSegment, EconomicWork, OutputClaims, SuccessorRun,
+    EconomicPayment, EconomicStep, EconomicStepKind, EconomicSuccessorSegment, EconomicWork, OutputClaims, SuccessorRun,
     aggregate_economic, aggregate_economic_work,
 };
 use isa::Prover;
@@ -496,14 +496,6 @@ fn work(children: &[Proven], w: EconomicWork<'_>) -> Result<Proven, AggregateErr
     Ok((claims, proof))
 }
 
-/// A node that must prove.
-fn must_prove(what: &str, node: Result<Proven, AggregateError>) -> Proven {
-    match node {
-        Ok(node) => node,
-        Err(e) => panic!("{what}: {e}"),
-    }
-}
-
 fn entry_of(c: &aggregation::EconomicStatement) -> vault_step::history::Entry {
     vault_step::history::Entry {
         network: c.network,
@@ -676,36 +668,22 @@ fn thirds(evidence: &[u8]) -> Vec<u64> {
     held_to_last(evidence, &[field / 3, 2 * field / 3])
 }
 
-/// SHAPES 2, 3 and 4, every variant, through the whole route of a step: Core's step at position 2 proven extending
-/// the register's carry K_1; the merge of the claim registered for it; the facts it owes, which with the authority
-/// inherited are the successor evidence's fact alone, proven by the leaf that reads the evidence as Core does; and
-/// the discharge, whose carry K_2 owes nothing at the root Core's witness names. The carry of each owes exactly the
-/// fact of its own evidence: the fact of the plain debit's evidence, another evidence of the same register and
-/// position, does not discharge it. Then the same evidence read as a chain of three segments, whose facts node
-/// (either kind) discharges the same carry to the same K_2.
+/// SHAPES 2, 3 and 4, every variant, in a payment's one proof (`EconomicWork::Payment`): Core's step at position 2
+/// extending the register's carry K_1, its claim, its successor evidence read in one segment, to the carry K_2 owing
+/// nothing at the root Core's witness names; or, for evidence one segment does not hold, the payment's refusal. The
+/// carry owes exactly the fact of its own evidence: the plain debit's evidence, another evidence of the same register
+/// and position, in its place does not prove.
 #[test]
-fn core_accepts_and_the_guest_proves_shapes_2_3_and_4_through_step_merge_facts_and_discharge() {
+fn core_accepts_and_the_guest_proves_shapes_2_3_and_4_in_one_proof() {
     let (k1, history, root_1) = register_at_1();
     let plain = fields(PLAIN);
-    let p = step(&plain, "plain");
-    let other = work(
-        &[],
-        EconomicWork::Facts(&EconomicFacts {
-            successor: Some((
-                p.inputs.successor.to_vec(),
-                p.key,
-                signed_in(p.inputs.successor, &p.inputs.genesis, &p.inputs.device, &p.key),
-            )),
-            ..leaf_of()
-        }),
-    )
-    .expect("the plain debit's leaf");
+    let other = step(&plain, "plain").inputs.successor;
     let shapes: [(&'static [u8], &[&str]); 3] = [
         (OPERATION_SIGNATURE, &["empty", "seven", "zeros"]),
         (ENTROPY, &["none", "short", "long"]),
         (ENCAPSULATED, &["small", "kem"]),
     ];
-    let mut proven = Vec::new();
+    let mut outcomes = Vec::new();
     for (vector, variants) in shapes {
         let f = fields(vector);
         for variant in variants {
@@ -716,73 +694,52 @@ fn core_accepts_and_the_guest_proves_shapes_2_3_and_4_through_step_merge_facts_a
                 Ok(debit) => debit,
                 Err(e) => panic!("{variant}: the step reference: {}", e.0),
             };
-            let step2 = EconomicStep {
-                step: EconomicStepKind::Debit(debit.clone()),
+            assert_eq!((debit.owed[3].key, debit.owed[3].message), (s.key, signed_in(i.successor, &i.genesis, &i.device, &s.key)));
+            let root = debit.witness.root;
+            let payment = |successor: &'static [u8]| EconomicPayment {
+                step: debit.clone(),
                 position_prev: 1,
                 root_prev: i.root_prev,
-            };
-            let step2 = aggregate_economic::<StableProver>(
-                std::slice::from_ref(&k1),
-                vec![],
-                vec![],
-                None,
-                OutputClaims::All,
-                1,
-                &[],
-                Some(&step2),
-            )
-            .map(|(claims, proof, _)| (claims, proof));
-            let step2 = must_prove(&format!("{variant}: the step"), step2);
-            assert!(step2.1.verify_economic(&step2.0), "{variant}: the step verifies");
-            let merge = EconomicMerge {
-                claim: i.claim.to_vec(),
+                claim: i.claim,
                 owed: efp::Owed::of(&debit),
                 history: history.siblings(2),
+                successor,
             };
-            let carry = must_prove(&format!("{variant}: the merge"), work(&[step2], EconomicWork::Merge(&merge)));
-            let c2 = carry.0.economic.expect("the carry");
-            let key = debit.owed[3].key;
-            let signed = debit.owed[3].message;
-            assert_eq!((key, signed), (s.key, signed_in(i.successor, &i.genesis, &i.device, &s.key)));
-            let fact = stream::successor_fact(i.successor, &i.genesis, &i.device, &key).expect("Core accepts the evidence");
-            assert_eq!(c2.owed, vault_step::facts::list(&[fact]), "{variant}: the carry owes the evidence's fact alone");
-            let facts = must_prove(
-                &format!("{variant}: the facts"),
-                work(&[], EconomicWork::Facts(&EconomicFacts { successor: Some((i.successor.to_vec(), key, signed)), ..leaf_of() })),
-            );
-            assert_eq!(facts.0.economic.expect("a list").network, c2.owed, "{variant}: the facts proven are the owed list");
-            assert_eq!(
-                work(&[carry.clone(), other.clone()], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })).err(),
-                Some(AggregateError::ProvingFailed),
-                "{variant}: another evidence's fact discharged the carry"
-            );
-            let k2 = must_prove(
-                &format!("{variant}: the discharge"),
-                work(&[carry.clone(), facts], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })),
-            );
-            let s2 = k2.0.economic.expect("K_2");
-            assert_eq!(
-                (s2.kind, s2.position, s2.root, s2.owed),
-                (EconomicKind::Carry, 2, debit.witness.root, [0; 32]),
-                "{variant}: K_2"
-            );
-            // The same evidence read in three proofs: the facts node over the run, and the one that reads the last
-            // segment itself, each state the owed list and each discharges the carry to the same K_2.
-            let chained = chain(variant, i.successor, &thirds(i.successor), key, signed, false);
-            assert_eq!(chained.segments, 3, "{variant}");
-            assert_eq!(chained.lists(), [Ok(c2.owed), Ok(c2.owed)], "{variant}: the chain's facts are the owed list");
-            for facts in [chained.over_run, chained.with_last] {
-                let k = must_prove(
-                    &format!("{variant}: the discharge by the chain's facts"),
-                    work(&[carry.clone(), facts.expect("proven")], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })),
-                );
-                let s = k.0.economic.expect("K_2");
-                assert_eq!((s.kind, s.position, s.root, s.owed, s.claim), (s2.kind, s2.position, s2.root, s2.owed, s2.claim), "{variant}: K_2 by the chain");
-            }
-            proven.push(*variant);
+            let outcome = match work(std::slice::from_ref(&k1), EconomicWork::Payment(&payment(i.successor))) {
+                Ok(k2) => {
+                    let s2 = k2.0.economic.expect("K_2");
+                    assert_eq!((s2.kind, s2.position, s2.root, s2.owed), (EconomicKind::Carry, 2, root, [0; 32]), "{variant}: K_2");
+                    assert_eq!(
+                        work(std::slice::from_ref(&k1), EconomicWork::Payment(&payment(other))).err(),
+                        Some(AggregateError::ProvingFailed),
+                        "{variant}: another evidence's fact in its place"
+                    );
+                    "one proof".to_string()
+                }
+                Err(AggregateError::InvalidInput(why)) => format!("refused: {why}"),
+                Err(e) => panic!("{variant}: {e:?}"),
+            };
+            outcomes.push((*variant, outcome));
         }
     }
-    assert_eq!(proven, ["empty", "seven", "zeros", "none", "short", "long", "small", "kem"]);
+    for (variant, outcome) in &outcomes {
+        eprintln!("SHAPE {variant}: {outcome}");
+    }
+    let past = format!("refused: {}", aggregation::PAYMENT_PAST_ONE_SEGMENT);
+    let one = "one proof".to_string();
+    assert_eq!(
+        outcomes,
+        [
+            ("empty", one.clone()),
+            ("seven", one.clone()),
+            ("zeros", one.clone()),
+            ("none", one.clone()),
+            ("short", one.clone()),
+            ("long", past.clone()),
+            ("small", one.clone()),
+            ("kem", one),
+        ]
+    );
 }
 
 // ── Shape 6 ─────────────────────────────────────────────────────────────────
@@ -1090,8 +1047,8 @@ fn no_mutated_evidence_core_refuses_has_a_proof_of_a_fact_at_its_address() {
 /// proof's budget, and is proven whole by the leaf above, so its chains here are the cut ones.
 ///
 /// This is the chain's level and no further, as for the leaf: the vector holds raw evidences with Core's verdict,
-/// not steps, so no claim's carry owes these facts and there is no step, merge or discharge to prove of them. The
-/// chain through a step, its merge and its discharge is proven of shapes 2, 3 and 4 above.
+/// not steps, so no claim's carry owes these facts and there is no payment to prove of them. A payment's one proof
+/// reads its evidence in one segment (shapes 2, 3 and 4 above).
 #[test]
 fn the_guest_proves_the_fact_of_every_mutated_evidence_core_accepts_as_a_chain() {
     let m = mutations();

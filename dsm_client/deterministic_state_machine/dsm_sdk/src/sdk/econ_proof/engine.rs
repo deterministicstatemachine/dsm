@@ -7,13 +7,14 @@
 //! authority also proves its authority leaf and folds the two lists); the faucet reserve's lineage carry RC_n (release
 //! read in segments and its leaf, reserve step, the entry's authority leaf, reserve discharge) and a faucet claim's
 //! carry at any position discharged against it (step, merge, the authority and faucet successor leaves, the facts node
-//! proving F_res from RC_n, discharge). Every read Core stores at any length (successor evidence, authority evidence,
-//! a release, a policy) is cut where the research build's planner cuts it, each signature verified in the proof
-//! holding its bytes. The stages are the research build's (`measure_payments`, `token_create`, `reserve_carry`), from
+//! proving F_res from RC_n, discharge). Every read of those Core stores at any length (successor evidence, authority
+//! evidence, a release, a policy) is cut where the research build's planner cuts it, each signature verified in the
+//! proof holding its bytes. The stages are the research build's (`measure_payments`, `token_create`, `reserve_carry`), from
 //! the exact objects Core produced and accepted, which the caller supplies.
 //!
-//! A debit or a burn is one proof ([`prove_payment`]): its step, merge, successor read and the facts it owes closed in
-//! one trace, the device's own two signatures left to the receiver's native check in Core.
+//! A debit or a burn is one proof ([`prove_payment`]): its step, merge, successor read in one segment and the fact it
+//! owes closed in one trace, its authority inherited, the device's own two signatures left to the receiver's native
+//! check in Core.
 //!
 //! Both engines are pinned here: the economic engine's version and program, and beta's vault engine's (the crates
 //! Core links), so a build that carries anything else refuses to prove.
@@ -42,9 +43,10 @@ pub type Node = (EconomicClaims, AggregateProof);
 pub const ECON_ENGINE_TAG: &[u8] = b"leanvm-e1";
 /// The economic program (the second program, the narrowed carry's) under the economic engine. Re-pinned from
 /// a244922e... for the schema-3 claim (field 10, `parent_claim_ref`), which the merge checks is the step's claim before;
-/// then from 559f564a... for a payment's one proof ([`prove_payment`]), and from 4c45500a... for every debit or burn in
-/// it (evidence of any length, the authority read when not inherited).
-pub const ECON_PROGRAM_IV: &str = "602d6e39f963361f577f3fb1f070129f98159a89e3187fb9af523e2e8b966930";
+/// then from 559f564a... for a payment's one proof ([`prove_payment`]); then from 4c45500a... (through 602d6e39...) for
+/// the step node taking no debit: a debit or a burn is that one proof alone, its evidence read in one segment, its
+/// authority inherited.
+pub const ECON_PROGRAM_IV: &str = "307af8f1867cd77d6b8aa88703e6daae3bca1abb66a6cd7ba5f48e0bd4b7e599";
 /// Beta's vault engine: the crates Core links (research/leanvm), unchanged.
 pub const VAULT_ENGINE_TAG: &[u8] = b"leanvm-b3";
 /// Beta's vault program (the first program) under the vault engine.
@@ -421,10 +423,11 @@ fn discharge(rec: &mut Recorder, carry: Node, all: Node) -> Result<Node, String>
 
 /// The payer's carry of its debit at `raw.position_prev + 1` (a transfer of any token, or a burn), from its parent
 /// carry and its history witness, in one proof (`EconomicWork::Payment`): the step, the merge, the successor evidence
-/// read and the facts the merge owes closed, in one trace, owing nothing (its proof cell names the step's statement
-/// digest, there being no step proof). Every debit or burn Core accepts is this one proof; there is no other path.
-/// The device's own two signatures (the claim's and the successor evidence's) are not verified in it: the receiver
-/// verifies both natively in Core.
+/// read in one segment and the fact the merge owes closed, in one trace, the authority inherited from the parent carry,
+/// owing nothing (its proof cell names the step's statement digest, there being no step proof). There is no other
+/// path: a debit not inheriting its authority, or whose successor evidence one segment does not hold (a carried token
+/// policy or other bytes past it), is refused with the engine's reason. The device's own two signatures (the claim's
+/// and the successor evidence's) are not verified in it: the receiver verifies both natively in Core.
 pub fn prove_payment(raw: &RawStep, parent: &Node, history: &[D32], rec: &mut Recorder) -> Result<Node, String> {
     let i = raw.inputs()?;
     let d = vs::econ::debit_step(&i).map_err(refused("Core's debit"))?;
@@ -438,7 +441,6 @@ pub fn prove_payment(raw: &RawStep, parent: &Node, history: &[D32], rec: &mut Re
         owed,
         history: history.to_vec(),
         successor: i.successor,
-        authority: i.authority,
     };
     rec.stage(&format!("{what} payment"), || work(std::slice::from_ref(parent), EconomicWork::Payment(&payment)))
 }

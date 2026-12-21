@@ -62,9 +62,10 @@ pub const ECON_ENGINE_TAG: &[u8] = b"leanvm-e1";
 /// schema-3 claim (field 10, `parent_claim_ref`), which the merge checks is
 /// the step's claim before; then from 559f564a... for a payment's one proof
 /// (step, merge, successor read and discharge in one trace); then from
-/// 4c45500a... for every debit or burn in that one proof, at any evidence
-/// length Core admits and with a non-inherited authority read in the trace.
-pub const ECON_PROGRAM_IV: &str = "602d6e39f963361f577f3fb1f070129f98159a89e3187fb9af523e2e8b966930";
+/// 4c45500a... (through 602d6e39...) for the step node taking no debit: a
+/// debit or a burn is that one proof alone, its successor evidence read in
+/// one segment, its authority inherited from its parent carry.
+pub const ECON_PROGRAM_IV: &str = "307af8f1867cd77d6b8aa88703e6daae3bca1abb66a6cd7ba5f48e0bd4b7e599";
 /// Why a payer's carry is refused. Each is a refusal: the step is not
 /// accepted through that carry, and nothing accepts it without one.
 #[derive(Debug, Clone, PartialEq, Eq)]

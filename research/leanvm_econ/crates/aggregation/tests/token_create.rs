@@ -19,12 +19,16 @@
 //! - `register_a_…`: a1 faucet, a2 creation (Core's SHAPE 9 policy shape), a3 transfer, a4 burn of the token, a5 a6
 //!   transfer and burn of the native token.
 //! - `register_g_…`: the owed facts of g2 (a key-heavy policy, 998,369 bytes) and g4 (a policy at the cap), at the
-//!   planner's key weight; and g carried from its faucet claim (generation 7, over F's generation 6) through g2, g3
-//!   (a send at the store's cap) and g4.
+//!   planner's key weight; and g carried from its faucet claim (generation 7, over F's generation 6) through g2, its
+//!   send at the store's cap (g3) refused by the payment.
 //! - `register_b_…`: b carried through its credits of a's debits (b2 of the created token, b3 of the native one),
 //!   a's carry at each debit the source fact.
-//! - `registers_c_d_and_e_…`: c (197,923-byte policy, created and sent), d (policies at the cap and 998,369 bytes,
-//!   created, the second sent at the cap), e (two small creations in a row).
+//! - `registers_c_d_and_e_…`: c (197,923-byte policy, created; its send refused by the payment), d (policies at the
+//!   cap and 998,369 bytes, created; the send of the second at the cap refused by the payment), e (two small creations
+//!   in a row).
+//!
+//! A debit (a transfer or a burn) is one proof (`EconomicWork::Payment`), its successor evidence read in one segment:
+//! a send whose evidence carries a policy one segment does not hold is refused before proving.
 //! - Refused creations: no proof (`no_refused_creation_has_a_proof`).
 
 use aggregation::successor::{self as succ, Of};
@@ -337,46 +341,34 @@ fn creation(worst: &mut Worst, f: &Fields, row: &str, parent: &Proven, mut histo
     (k, history)
 }
 
-/// A debit (a transfer or a burn) of the token proven from the register's carry before it to its carry owing nothing.
-/// A debit or a burn in its one proof (`EconomicWork::Payment`) over the carry before it: every segment of its
-/// successor evidence's read (a token's carried policy among it) in the one trace, held to no gate; its words, cells
-/// and time printed (`PAYMENT` line).
-fn debit(worst: &mut Worst, f: &Fields, row: &str, parent: &Proven, mut history: vault_step::history::Fixed) -> (Proven, vault_step::history::Fixed) {
+/// A debit (a transfer or a burn) of the token's register in its one proof (`EconomicWork::Payment`) over the carry
+/// before it, or the payment's refusal before proving.
+fn payment<'a>(f: &Fields, row: &str, history: &vault_step::history::Fixed) -> (EconomicPayment<'a>, u64) {
     let i = inputs(f, row);
     let step = econ::debit_step(&i).unwrap_or_else(|e| panic!("{row}: the step reference: {}", e.0));
     let at = i.position_prev + 1;
     let payment = EconomicPayment {
-        step: step.clone(),
+        owed: efp::Owed::of(&step),
+        step,
         position_prev: i.position_prev,
         root_prev: i.root_prev,
         claim: i.claim,
-        owed: efp::Owed::of(&step),
         history: history.siblings(at),
         successor: i.successor,
-        authority: i.authority,
     };
-    let t = std::time::Instant::now();
-    let (claims, proof, s) = aggregate_economic_work::<StableProver>(std::slice::from_ref(parent), 1, EconomicWork::Payment(&payment))
-        .expect("the payment");
-    let ms = t.elapsed().as_millis();
-    assert!(proof.verify_economic(&claims), "{row}: the proof verifies");
-    eprintln!(
-        "PAYMENT {row}: evidence {} bytes, committed={} (2^{:.2}) memory={} (padded 2^{}) cycles={} rows={:?} prove_ms={ms} proof_bytes={}",
-        i.successor.len(),
-        s.total_committed,
-        (s.total_committed as f64).log2(),
-        s.memory_used,
-        s.memory_used.next_power_of_two().trailing_zeros(),
-        s.cycles,
-        s.table_heights,
-        proof.to_bytes().len()
-    );
-    worst.1 += 1;
-    worst.2 += ms;
-    let sk = claims.economic.expect("the carry");
-    assert_eq!((sk.kind, sk.position, sk.root, sk.owed), (EconomicKind::Carry, at, step.witness.root, [0; 32]), "{row}: the carry");
+    (payment, at)
+}
+
+/// A debit (a transfer or a burn) of the token proven from the register's carry before it to its carry owing nothing,
+/// in its one proof.
+fn debit(worst: &mut Worst, f: &Fields, row: &str, parent: &Proven, mut history: vault_step::history::Fixed) -> (Proven, vault_step::history::Fixed) {
+    let (p, at) = payment(f, row, &history);
+    let root = p.step.witness.root;
+    let k = work(worst, &format!("{row}: the payment"), std::slice::from_ref(parent), EconomicWork::Payment(&p), None);
+    let sk = k.0.economic.expect("the carry");
+    assert_eq!((sk.kind, sk.position, sk.root, sk.owed), (EconomicKind::Carry, at, root, [0; 32]), "{row}: the carry");
     history.append(&entry_of(&sk));
-    ((claims, proof), history)
+    (k, history)
 }
 
 fn summary(worst: &Worst, what: &str, t: std::time::Instant) {
@@ -395,6 +387,12 @@ fn summary(worst: &Worst, what: &str, t: std::time::Instant) {
 /// carry's. A credit's source is its payer's carry at the debit, looked up in `payers` (the carries of registers
 /// carried before). Answers every row's carry owing nothing.
 fn carried(rows: &[&str], payers: &[(String, Proven)]) -> Vec<(String, Proven)> {
+    carried_then(rows, payers, None)
+}
+
+/// [`carried`], then the debit `refused` over the last carry: refused by the payment before proving, its evidence
+/// hashing more than the payment's one segment holds.
+fn carried_then(rows: &[&str], payers: &[(String, Proven)], refused: Option<&str>) -> Vec<(String, Proven)> {
     StableProver::init();
     let f = fields();
     let t = std::time::Instant::now();
@@ -429,6 +427,18 @@ fn carried(rows: &[&str], payers: &[(String, Proven)]) -> Vec<(String, Proven)> 
         out.push((row.to_string(), carry.clone()));
     }
     summary(&all, &format!("register {}", &rows[0][..rows[0].len() - 1]), t);
+    if let Some(row) = refused {
+        let i = inputs(&f, row);
+        assert_eq!(i.root_prev, root, "{row} extends the carry before it");
+        let (p, _) = payment(&f, row, &history);
+        assert_eq!(
+            aggregate_economic_work::<StableProver>(std::slice::from_ref(&carry), 1, EconomicWork::Payment(&p)).err(),
+            Some(aggregation::AggregateError::InvalidInput(aggregation::PAYMENT_PAST_ONE_SEGMENT)),
+            "{row}: {} bytes of successor evidence",
+            i.successor.len()
+        );
+        eprintln!("TOKEN {row}: the payment refuses its {} bytes of successor evidence", i.successor.len());
+    }
     out
 }
 
@@ -568,23 +578,24 @@ fn register_g_creations_owed_facts_prove() {
 }
 
 /// Register `g`, carried from its faucet claim (the reserve's generation 7, extending F's generation 6): g2 creates a
-/// key-heavy token (998,369 policy bytes, sixteen signer keys), g3 sends 10 of it at the store's cap (successor
-/// evidence of exactly 1,048,576 bytes carrying that policy), g4 creates a token whose anchored policy is at the cap.
+/// key-heavy token (998,369 policy bytes, sixteen signer keys). g3 sends 10 of it at the store's cap (successor
+/// evidence of exactly 1,048,576 bytes carrying that policy): the payment's one segment does not hold it, and the
+/// payment refuses it. g4 (a creation over g3) is not carried; its owed facts are `register_g_creations_owed_facts_prove`.
 #[test]
-fn register_g_is_carried_through_its_key_heavy_creations_and_a_send_at_the_cap() {
-    register(&["g1", "g2", "g3", "g4"]);
+fn register_g_is_carried_through_its_key_heavy_creation_and_the_payment_refuses_its_send_at_the_cap() {
+    carried_then(&["g1", "g2"], &[], Some("g3"));
 }
 
-/// Registers `c`, `d` and `e` (`TOKEN_REGISTERS`, default all three): a 197,923-byte policy created and sent (c); a
-/// policy at the cap created, a second token of 998,369 bytes created and sent at the cap (d); two small creations in
-/// a row (e).
+/// Registers `c`, `d` and `e` (`TOKEN_REGISTERS`, default all three): a 197,923-byte policy created, its send (c3,
+/// carrying the policy) refused by the payment; a policy at the cap created, a second token of 998,369 bytes created,
+/// its send at the cap (d4) refused by the payment (d); two small creations in a row (e).
 #[test]
 fn registers_c_d_and_e_are_carried_through_their_creations() {
     let which = std::env::var("TOKEN_REGISTERS").unwrap_or_else(|_| "c,d,e".to_string());
     for r in which.split(',') {
         match r {
-            "c" => register(&["c1", "c2", "c3"]),
-            "d" => register(&["d1", "d2", "d3", "d4"]),
+            "c" => drop(carried_then(&["c1", "c2"], &[], Some("c3"))),
+            "d" => drop(carried_then(&["d1", "d2", "d3"], &[], Some("d4"))),
             "e" => register(&["e1", "e2", "e3"]),
             other => panic!("no register {other}"),
         }

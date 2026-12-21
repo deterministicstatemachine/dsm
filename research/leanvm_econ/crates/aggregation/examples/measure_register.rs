@@ -8,15 +8,14 @@
 //!   `k{last}.node` (a parent carry), `step{q}.in` (only position q's own step) and `cells{q}.in` (only position
 //!   q's cell) for q = 2 and last + 1.
 //! - `faucet <register> [threads]`: position 1, the faucet claim, every proof of it timed.
-//! - `extend <dir> <q> <stage> [threads]`: the payer's work at position q from the parent carry `k{q−1}.node`:
-//!   stage `step`, `merge`, `facts` or `discharge`, each in a process of its own so its peak memory is its own.
-//!   Writes `k{q}.node`.
+//! - `payment <dir> <q> [threads]`: the payer's work at position q from the parent carry `k{q−1}.node`: the one
+//!   proof (`EconomicWork::Payment`), in a process of its own so its peak memory is its own. Writes `k{q}.node`.
 //! - `accept <dir> <q> [runs]`: the receiver's check of the head `k{q}.node`: `endpoint::accept_head` against the
 //!   reads of position q's cell, nothing else.
 use aggregation::endpoint::accept_head;
 use aggregation::{
-    AggregateProof, EconomicClaims, EconomicDischarge, EconomicFacts, EconomicKind, EconomicMerge, EconomicStep,
-    EconomicStepKind, EconomicWork, GuestVersion, OutputClaims, aggregate_economic, aggregate_economic_work,
+    AggregateProof, EconomicClaims, EconomicDischarge, EconomicFacts, EconomicKind, EconomicMerge, EconomicPayment,
+    EconomicStep, EconomicStepKind, EconomicWork, GuestVersion, OutputClaims, aggregate_economic, aggregate_economic_work,
 };
 use isa::Prover;
 use lean_vm_core::StableProver;
@@ -256,19 +255,20 @@ fn timed(what: &str, make: impl FnOnce() -> Made) -> Node {
     (claims, proof)
 }
 
-fn step_node(parent: &Node, i: &StepInputs<'_>) -> Result<(EconomicClaims, AggregateProof, isa::Stats), aggregation::AggregateError> {
-    let step = EconomicStep {
-        step: EconomicStepKind::Debit(debit_step(i).expect("Core's step")),
+/// The transfer at q in its one proof over the parent carry, with the history witness at q.
+fn payment_node(parent: &Node, i: &StepInputs<'_>, history: &[[u8; 32]]) -> Result<(EconomicClaims, AggregateProof, isa::Stats), aggregation::AggregateError> {
+    let d = debit_step(i).expect("Core's step");
+    let owed = Owed::of(&d);
+    let payment = EconomicPayment {
+        step: d,
         position_prev: i.position_prev,
         root_prev: i.root_prev,
+        claim: i.claim,
+        owed,
+        history: history.to_vec(),
+        successor: i.successor,
     };
-    aggregate_economic::<StableProver>(std::slice::from_ref(parent), vec![], vec![], None, OutputClaims::All, 1, &[], Some(&step))
-}
-
-fn merge_node(step: &Node, i: &StepInputs<'_>, history: &[[u8; 32]]) -> Result<(EconomicClaims, AggregateProof, isa::Stats), aggregation::AggregateError> {
-    let owed = Owed::of(&debit_step(i).expect("Core's step"));
-    let merge = EconomicMerge { claim: i.claim.to_vec(), owed, history: history.to_vec() };
-    aggregate_economic_work::<StableProver>(std::slice::from_ref(step), 1, EconomicWork::Merge(&merge))
+    aggregate_economic_work::<StableProver>(std::slice::from_ref(parent), 1, EconomicWork::Payment(&payment))
 }
 
 /// The history entry a carry's statement names: its register, position, claim and root after.
@@ -291,22 +291,6 @@ fn load_history(path: &str) -> Vec<[u8; 32]> {
 /// The facts node with no work in it.
 fn no_facts() -> EconomicFacts {
     EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: None, faucet_successor: None, release_run: None, source: None, successor_run: None, reserve: None }
-}
-
-/// A transfer's facts when its authority is inherited, [F_succ], in one proof: the successor leaf, which verifies the
-/// device's signature (S2) in the evidence. The claim's (S1) is the merge's.
-fn successor_facts(i: &StepInputs<'_>) -> EconomicFacts {
-    let debit = debit_step(i).expect("Core's step");
-    let s2 = &debit.owed[3];
-    EconomicFacts { successor: Some((i.successor.to_vec(), s2.key, s2.message)), ..no_facts() }
-}
-
-fn facts_node(i: &StepInputs<'_>) -> Result<(EconomicClaims, AggregateProof, isa::Stats), aggregation::AggregateError> {
-    aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&successor_facts(i)))
-}
-
-fn discharge_node(carry: &Node, facts: &Node) -> Result<(EconomicClaims, AggregateProof, isa::Stats), aggregation::AggregateError> {
-    aggregate_economic_work::<StableProver>(&[carry.clone(), facts.clone()], 1, EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 }))
 }
 
 /// The authority leaf as the SDK proves it (`aggregation::authority::leaf`).
@@ -389,7 +373,6 @@ fn threads(arg: Option<&String>) {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let usage = "measure_register chain <register> <cells> <last> <dir> | faucet <register> [threads] | \
-                 extend <dir> <q> <step|merge|discharge> [threads] | facts <dir> <q> [threads] | profile <dir> <q> [threads] | \
                  payment <dir> <q> [threads] | accept <dir> <q> [runs]";
     match args.first().map(String::as_str) {
         Some("chain") => {
@@ -413,11 +396,7 @@ fn main() {
             let t = Instant::now();
             for q in 2..=last {
                 let i = vector_step_at(&fields, q).expect("the step");
-                let step = step_node(&head, &i).unwrap_or_else(|e| panic!("step {q}: {e:?}"));
-                let step = (step.0, step.1);
-                let carry = merge_node(&step, &i, &hist.siblings(q)).unwrap_or_else(|e| panic!("merge {q}: {e:?}"));
-                let facts = facts_node(&i).unwrap_or_else(|e| panic!("facts {q}: {e:?}"));
-                let k = discharge_node(&(carry.0, carry.1), &(facts.0, facts.1)).unwrap_or_else(|e| panic!("discharge {q}: {e:?}"));
+                let k = payment_node(&head, &i, &hist.siblings(q)).unwrap_or_else(|e| panic!("payment {q}: {e:?}"));
                 head = (k.0, k.1);
                 let s = head.0.economic.expect("K_q");
                 assert_eq!((s.kind, s.position, s.owed), (EconomicKind::Carry, q, [0; 32]), "K_{q}");
@@ -442,95 +421,23 @@ fn main() {
             let bytes = read(register);
             faucet(&vector_fields(&bytes).expect("the register"));
         }
-        Some("extend") => {
-            let [_, dir, q, stage, rest @ ..] = &args[..] else { panic!("{usage}") };
+        Some("payment") => {
+            // A payer's work at position q in its one proof, the program compiled once before it: `payment <dir> <q>
+            // [threads]`. It waits for the claim's bytes, not for the claim to be Final.
+            let [_, dir, q, rest @ ..] = &args[..] else { panic!("{usage}") };
             threads(rest.first());
             let q: u64 = q.parse().expect("q");
             let step_bytes = read(&format!("{dir}/step{q}.in"));
             let step_fields = vector_fields(&step_bytes).expect("the step");
             let i = load_step(&step_fields);
             assert_eq!(i.position_prev, q - 1, "the step file is position q's");
-            let node = |name: String| load_node(&format!("{dir}/{name}.node"));
-            let made = match stage.as_str() {
-                "step" => {
-                    let parent = node(format!("k{}", q - 1));
-                    timed(&format!("step {q}"), || step_node(&parent, &i))
-                }
-                "merge" => {
-                    let step = node(format!("s{q}"));
-                    let history = load_history(&format!("{dir}/hist{q}.in"));
-                    timed(&format!("merge {q}"), || merge_node(&step, &i, &history))
-                }
-                "discharge" => {
-                    let (carry, facts) = (node(format!("c{q}")), node(format!("f{q}")));
-                    timed(&format!("discharge {q}"), || discharge_node(&carry, &facts))
-                }
-                _ => panic!("{usage}"),
-            };
-            println!("{stage} {q}: peak_mb={:.0}", peak_mb());
-            let name = match stage.as_str() {
-                "step" => format!("s{q}"),
-                "merge" => format!("c{q}"),
-                _ => format!("k{q}"),
-            };
-            save_node(&format!("{dir}/{name}.node"), &made);
-        }
-        Some("profile") => {
-            // A transfer's facts node (the successor leaf, S2 verified in it) alone: `profile <dir> <q> [threads]`.
-            let [_, dir, q, rest @ ..] = &args[..] else { panic!("{usage}") };
-            threads(rest.first());
-            let q: u64 = q.parse().expect("q");
-            let step_bytes = read(&format!("{dir}/step{q}.in"));
-            let step_fields = vector_fields(&step_bytes).expect("the step");
-            let i = load_step(&step_fields);
-            let t = Instant::now();
-            let (claims, proof, stats) = facts_node(&i).expect("proves");
-            let prove = t.elapsed();
-            assert!(proof.verify_economic(&claims), "verifies");
-            println!(
-                "profile successor: cycles={} prove_ms={:.0} rows={:?} committed={} memory_used={} proof_bytes={} peak_mb={:.0}",
-                stats.cycles,
-                prove.as_secs_f64() * 1e3,
-                stats.table_heights,
-                stats.total_committed,
-                stats.memory_used,
-                proof.to_bytes().len(),
-                peak_mb()
-            );
-        }
-        Some("facts") => {
-            // A transfer's facts, [F_succ], to f{q} for the discharge: `facts <dir> <q> [threads]`.
-            let [_, dir, q, rest @ ..] = &args[..] else { panic!("{usage}") };
-            threads(rest.first());
-            let q: u64 = q.parse().expect("q");
-            let step_bytes = read(&format!("{dir}/step{q}.in"));
-            let step_fields = vector_fields(&step_bytes).expect("the step");
-            let i = load_step(&step_fields);
-            let made = timed(&format!("facts {q}"), || facts_node(&i));
-            println!("facts {q}: peak_mb={:.0}", peak_mb());
-            save_node(&format!("{dir}/f{q}.node"), &made);
-        }
-        Some("payment") => {
-            // A payer's whole work at position q in one process, the program compiled once before it: `payment <dir>
-            // <q> [threads]`. None of it waits for the claim to be Final, only for its bytes: the step and the facts
-            // need the payer's own evidence, the merge the claim it registers, the discharge the two before it. So the
-            // payer can run all of it while the claim is being registered.
-            let [_, dir, q, rest @ ..] = &args[..] else { panic!("{usage}") };
-            threads(rest.first());
-            let q: u64 = q.parse().expect("q");
-            let step_bytes = read(&format!("{dir}/step{q}.in"));
-            let step_fields = vector_fields(&step_bytes).expect("the step");
-            let i = load_step(&step_fields);
             let parent = load_node(&format!("{dir}/k{}.node", q - 1));
-            let t = Instant::now();
-            let step = timed(&format!("payment {q} step"), || step_node(&parent, &i));
-            let fs = timed(&format!("payment {q} facts"), || facts_node(&i));
             let history = load_history(&format!("{dir}/hist{q}.in"));
-            let carry = timed(&format!("payment {q} merge"), || merge_node(&step, &i, &history));
-            let head = timed(&format!("payment {q} discharge"), || discharge_node(&carry, &fs));
+            let t = Instant::now();
+            let head = timed(&format!("payment {q}"), || payment_node(&parent, &i, &history));
             let s = head.0.economic.expect("K_q");
             assert_eq!((s.kind, s.position, s.owed), (EconomicKind::Carry, q, [0; 32]), "K_q owes nothing");
-            println!("payment {q}: four proofs in {:.0} ms, peak_mb={:.0}", t.elapsed().as_secs_f64() * 1e3, peak_mb());
+            println!("payment {q}: one proof in {:.0} ms, peak_mb={:.0}", t.elapsed().as_secs_f64() * 1e3, peak_mb());
             println!(
                 "payment {q}: kernel {}; heap peak {:.0} MiB",
                 kernel_rss(),

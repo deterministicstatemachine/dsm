@@ -36,7 +36,7 @@
 //! Each proof's time excludes the program's compile, done once per process before any timer.
 use aggregation::{
     AggregateError, AggregateProof, EconomicClaims, EconomicDischarge, EconomicFacts, EconomicKind, EconomicMerge,
-    EconomicStep, EconomicStepKind, EconomicSuccessorSegment, EconomicWork,
+    EconomicPayment, EconomicStep, EconomicStepKind, EconomicSuccessorSegment, EconomicWork,
     GuestVersion, OutputClaims, SuccessorRun, aggregate_economic, aggregate_economic_work,
 };
 use isa::Prover;
@@ -44,7 +44,7 @@ use lean_vm_core::StableProver;
 use std::collections::BTreeMap;
 use std::time::Instant;
 use vault_step::econ::{StepInputs, debit_step, vector_fields};
-use vault_step::econ_final_program::{Owed, owed_facts, slot_of};
+use vault_step::econ_final_program::Owed;
 use vault_step::econ_program::{
     CreditInputs, Payment, REPEATED_PAYMENTS, Side, credit_sign_digest, vector_credit, vector_debit, vector_faucet,
 };
@@ -433,15 +433,6 @@ fn facts(kids: Vec<(usize, Vec<D32>)>) -> EconomicFacts {
     EconomicFacts { kids, authority: None, successor: None, credit_successor: None, faucet_successor: None, release_run: None, source: None, successor_run: None, reserve: None }
 }
 
-/// The facts a merge leaves owed after the list its step started (the authority's unless inherited, then the
-/// successor's, and a credit's source), for the step `step` and the claim `claim`.
-fn rest_owed(step: &Node, owed: &Owed, claim: &[u8]) -> Vec<D32> {
-    let s = step.0.economic.expect("a step");
-    let slot = slot_of(EconomicKind::Step.mark(), s.position, s.digests());
-    let (fin, _) = vault_step::econ::claim(claim).expect("the claim");
-    owed_facts(&slot, owed, &fin)
-}
-
 // ── Position 1, the faucet claim ─────────────────────────────────────────────
 
 fn faucet(f: &BTreeMap<&str, &[u8]>, side: Side) -> Node {
@@ -495,28 +486,17 @@ fn reserve_carry(s: &str, parent: Option<&Node>, envelope: &[u8], siblings: &[D3
 fn debit(i: &StepInputs<'_>, side: Side, parent: &Node, history: &[D32]) -> Node {
     let s = format!("{}{}", name(side), i.position_prev + 1);
     let d = debit_step(i).expect("Core's debit");
-    let step = EconomicStep { step: EconomicStepKind::Debit(d.clone()), position_prev: i.position_prev, root_prev: i.root_prev };
-    let step_node = timed(&format!("{s} debit step"), || {
-        aggregate_economic::<StableProver>(std::slice::from_ref(parent), vec![], vec![], None, OutputClaims::All, 1, &[], Some(&step))
-    });
     let owed = Owed::of(&d);
-    let rest = rest_owed(&step_node, &owed, i.claim);
-    let carry = timed(&format!("{s} debit merge"), || {
-        work(std::slice::from_ref(&step_node), EconomicWork::Merge(&EconomicMerge { claim: i.claim.to_vec(), owed, history: history.to_vec() }))
-    });
-    let s2 = &d.owed[3];
-    let fs = vault_step::econ_final_program::successor_fact_unchecked(i.successor, &s2.key, &s2.message);
-    let succ = timed(&format!("{s} successor leaf"), || successor_proofs(i.successor, s2.key, s2.message, aggregation::successor::Of::Debit));
-    let all = if rest.len() == 2 {
-        let fa = vault_step::econ_final_program::authority_fact_of(i.authority).expect("Core's authority");
-        assert_eq!(rest, vec![fa, fs], "{s}: the facts the merge owes");
-        let auth = authority_leaf(&format!("{s} authority leaf"), i.authority, &aggregation::authority::position_of(i.manifest).expect("the manifest"));
-        timed(&format!("{s} facts"), || work(&[auth, succ], EconomicWork::Facts(&facts(vec![(0, vec![fa]), (1, vec![fs])]))))
-    } else {
-        assert_eq!(rest, vec![fs], "{s}: the facts the merge owes");
-        succ
+    let payment = EconomicPayment {
+        step: d,
+        position_prev: i.position_prev,
+        root_prev: i.root_prev,
+        claim: i.claim,
+        owed,
+        history: history.to_vec(),
+        successor: i.successor,
     };
-    timed(&format!("{s} discharge"), || work(&[carry, all], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })))
+    timed(&format!("{s} payment"), || work(std::slice::from_ref(parent), EconomicWork::Payment(&payment)))
 }
 
 // ── A credit, stage by stage ─────────────────────────────────────────────────

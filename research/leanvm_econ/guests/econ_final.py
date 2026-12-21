@@ -275,7 +275,7 @@ def ef_subtree(ch, base: Const, k: Const):
 
 def ef_carry(step, sd0, sd1, carry):
     # The merge's carry (ef_carry_of, pay 0): the claim's signature verified, the carry owing what stays owed.
-    ow0, ow1, ih = ef_carry_of(step, sd0, sd1, carry, 0)
+    ow0, ow1 = ef_carry_of(step, sd0, sd1, carry, 0)
     return
 
 
@@ -283,11 +283,10 @@ def ef_carry_of(step, sd0, sd1, carry, pay):
     # The window tables are read at TAB (spx256f.py), T_0 the plain one.
     #
     # Research build: with pay (ec_payment alone; every other caller passes the constant 0) the step is a debit or a
-    # burn merged in the same trace as its step; the claim's signature S1 is hinted to the cells its check would
-    # write and not verified (the claim id still hashes those exact bytes); the carry is written owing nothing, and
-    # the list it would owe is returned for ec_payment to close in its own trace: the successor evidence's fact, after
-    # the authority evidence's unless inherited. Returned in every mode: the list of the facts the carry owes
-    # otherwise, and whether the step inherits its authority.
+    # burn merged in the same trace as its step, with its authority inherited; the claim's signature S1 is hinted to
+    # the cells its check would write and not verified (the claim id still hashes those exact bytes); the carry is
+    # written owing nothing, and the list it would owe is returned for ec_payment to discharge in its own trace
+    # against the successor evidence's fact. Returned in every mode: the list of the facts the carry owes otherwise.
     cm = HeapBuf(EF_PREFIX)
     dm = HeapBuf(128)
     km = HeapBuf(128)
@@ -446,11 +445,12 @@ def ef_carry_of(step, sd0, sd1, carry, pay):
     inh = hint_witness("ef_inherit")
     assert inh * inh == inh
     if pay == 1:
-        # A payment's one proof: a debit or a burn (the debit arm below).
+        # A payment's one proof: a debit or a burn (the debit arm below), its authority inherited from its parent.
         assert kind == 0
         assert credit == 0
         assert cre == 0
         assert sofi == 0
+        assert inh == 1
     if kind == 1:
         # A faucet claim's statement (es_faucet).
         for k in unroll(0, 33):
@@ -856,7 +856,7 @@ def ef_carry_of(step, sd0, sd1, carry, pay):
     # ---- cells 36-37: unused (zero) since the carry no longer holds EK keys.
     carry[GEN ** 36] = 0
     carry[GEN ** 37] = 0
-    return ow0, ow1, inh
+    return ow0, ow1
 
 
 # ======================================================================== facts

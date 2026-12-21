@@ -2,8 +2,8 @@
 // sofi_range.bin's layout proven through the economic node, each from its carry before it to a carry owing nothing.
 use aggregation::successor::{self as succ, Of};
 use aggregation::{
-    AggregateProof, EconomicClaims, EconomicDischarge, EconomicFacts, EconomicKind, EconomicMerge, EconomicStep,
-    EconomicStepKind, EconomicWork, OutputClaims, SuccessorRun, aggregate_economic, aggregate_economic_work,
+    AggregateProof, EconomicClaims, EconomicDischarge, EconomicFacts, EconomicKind, EconomicMerge, EconomicPayment,
+    EconomicStep, EconomicStepKind, EconomicWork, OutputClaims, SuccessorRun, aggregate_economic, aggregate_economic_work,
 };
 use isa::{Prover, Stats};
 use lean_vm_core::StableProver;
@@ -356,30 +356,26 @@ fn sofi(worst: &mut Worst, f: &Fields, row: &str, parent: &Proven, mut history: 
     (k, history)
 }
 
-/// A debit (a transfer or a burn) of the token proven from the register's carry before it to its carry owing nothing.
+/// A debit (a transfer or a burn) of the token proven from the register's carry before it to its carry owing nothing,
+/// in its one proof.
 fn debit(worst: &mut Worst, f: &Fields, row: &str, parent: &Proven, mut history: vault_step::history::Fixed) -> (Proven, vault_step::history::Fixed) {
     let i = inputs(f, row);
     let step = econ::debit_step(&i).unwrap_or_else(|e| panic!("{row}: the step reference: {}", e.0));
     let at = i.position_prev + 1;
-    let node = EconomicStep { step: EconomicStepKind::Debit(step.clone()), position_prev: i.position_prev, root_prev: i.root_prev };
-    let s = step_node(worst, &format!("{row}: the debit step"), Some(parent), &node);
-    let owed = efp::Owed::of(&step);
-    let carry = merge(worst, &format!("{row}: the merge"), s, i.claim, owed, &history, at);
-    let c = carry.0.economic.expect("the carry");
-    history.append(&entry_of(&c));
-    let (key, signed) = (step.owed[3].key, step.owed[3].message);
-    let fact = stream::successor_fact(i.successor, &i.genesis, &i.device, &key).expect("Core's debit");
-    let succ_proof = successor_fact(worst, &format!("{row}: the debit's successor"), i.successor, key, signed, Of::Debit);
-    let slot_owes = owed_of(&c, &i, &[fact]);
-    let all = if slot_owes.len() == 1 {
-        assert_eq!(slot_owes, [fact], "{row}: the owed fact");
-        succ_proof
-    } else {
-        owed_proven(worst, row, &i, &slot_owes, vec![(fact, succ_proof, false)])
+    let root = step.witness.root;
+    let payment = EconomicPayment {
+        owed: efp::Owed::of(&step),
+        step,
+        position_prev: i.position_prev,
+        root_prev: i.root_prev,
+        claim: i.claim,
+        history: history.siblings(at),
+        successor: i.successor,
     };
-    let k = work(worst, &format!("{row}: the discharge"), &[carry, all], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 }), None);
+    let k = work(worst, &format!("{row}: the payment"), std::slice::from_ref(parent), EconomicWork::Payment(&payment), None);
     let sk = k.0.economic.expect("the carry");
-    assert_eq!((sk.kind, sk.position, sk.root, sk.owed), (EconomicKind::Carry, at, step.witness.root, [0; 32]), "{row}: the carry");
+    assert_eq!((sk.kind, sk.position, sk.root, sk.owed), (EconomicKind::Carry, at, root, [0; 32]), "{row}: the carry");
+    history.append(&entry_of(&sk));
     (k, history)
 }
 
