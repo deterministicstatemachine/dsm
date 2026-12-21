@@ -115,7 +115,9 @@ fn walk_refused<T>(what: &str, failure: PeerLineageFailure) -> Result<T, CertRes
         PeerLineageFailure::Invalid(e) | PeerLineageFailure::Quarantined(e) => Err(
             CertResyncRefusal::NotRecognized(DsmError::invalid_operation(format!("{what}: {e}"))),
         ),
-        PeerLineageFailure::Incomplete(e) | PeerLineageFailure::Unresolved(e) => {
+        PeerLineageFailure::Incomplete(e)
+        | PeerLineageFailure::NotFinal(e)
+        | PeerLineageFailure::Unresolved(e) => {
             failed(format!("{what}: {e}"))
         }
         PeerLineageFailure::CarryRefused(r) => failed(format!("{what}: {r}")),

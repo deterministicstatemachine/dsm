@@ -79,8 +79,12 @@ pub const ECON_ENGINE_TAG: &[u8] = b"leanvm-e1";
 /// its whole chunks' chaining values, so evidence of every length the store
 /// holds is one proof; then from 7ce55110... for the proof programs no
 /// transition runs removed (the successor and release reads one segment
-/// each, no carried policy's parse).
-pub const ECON_PROGRAM_IV: &str = "6031763766a9134f16716fd54beab1487a6d2a9b2e308e52b25e5451ac2da79d";
+/// each, no carried policy's parse); then from 60317637... for a resolved
+/// SoFi position's one proof over its parent carry (`C_q` hashed to the
+/// claim entry, P naming the parent, Void the parent's root, Realized P's
+/// realize root, for a swap of any number of legs, a close and a release);
+/// its settlement, verdicts, F's signature and the vault side are Core's.
+pub const ECON_PROGRAM_IV: &str = "82188860f3ac1e0c529a598bd0874cdfc22256599f03dd5633ef9985f9730a71";
 /// Why a payer's carry is refused. Each is a refusal: the step is not
 /// accepted through that carry, and nothing accepts it without one.
 #[derive(Debug, Clone, PartialEq, Eq)]

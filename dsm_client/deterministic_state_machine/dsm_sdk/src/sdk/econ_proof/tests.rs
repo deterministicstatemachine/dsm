@@ -20,6 +20,7 @@ const VECTOR: &[u8] = include_bytes!("../../../../../../research/leanvm_econ/vec
 const RESERVE_VECTOR: &[u8] = include_bytes!("../../../../../../research/leanvm_econ/vectors/reserve_lineage.bin");
 const TOKEN_VECTOR: &[u8] = include_bytes!("../../../../../../research/leanvm_econ/vectors/token_range.bin");
 const SOFI_VECTOR: &[u8] = include_bytes!("../../../../../../research/leanvm_econ/vectors/sofi_range.bin");
+const RESOLVED_VECTOR: &[u8] = include_bytes!("../../../../../../research/leanvm_econ/vectors/sofi_resolved.bin");
 
 const NS_MANIFEST: &str = "DSM/economic-admission-manifest/v1";
 const NS_WITNESS: &str = "DSM/economic-transition-witness/v1";
@@ -1087,5 +1088,105 @@ fn core_accepts_each_sofi_step_only_through_its_own_bound_carry() {
         assert_eq!(with(&|x| x.root = [0x5A; 32]), Err(CarryRefusal::OtherRoot));
         assert_eq!(with(&|x| x.root_prev = [0x5A; 32]), Err(CarryRefusal::OtherRootBefore));
         assert_eq!(with(&|x| x.terms = [0x5A; 32]), Err(CarryRefusal::OtherStepStatement));
+    }
+}
+
+/// Resolved SoFi positions (Core's `derive_resolved`), each carried in its one proof over the register's carry before
+/// it ([`engine::prove_resolved`]), then a payment over the last of them: register B of the SoFi vector (b1 its faucet
+/// claim from RC_2, b2 and b3 setups), then `sofi_resolved.bin`'s r1 (a realized swap over b3's single-root claim), r2
+/// (a realized swap over r1's conditional claim), r3 (a void position over r2's), d7 (a payment of 100 T over r3's
+/// carry, its claim naming r3's `C_q`), r4 (a realized escrow release over d7's single-root claim) and m1 (a realized
+/// route of two legs over r4's conditional claim). Each resolved carry is this device's native post-state
+/// (`check_own_carry`: the root and claim entry Core admitted), and the payment's carry is the one Core accepts
+/// (`verified_carry`, `bind_to_debit`). Refused: r2 over b3's carry (not its parent), r1 read as void (a carry of the
+/// parent's root where Core installed the realize root), r1 under another `C_q`.
+#[test]
+fn a_resolved_sofi_position_is_one_proof_and_the_register_goes_on_from_it() {
+    use dsm::economic::payer_carry::{bind_to_debit, verified_carry};
+    engine::init().expect("the engines");
+    let f = vs::econ::vector_fields(SOFI_VECTOR).expect("the SoFi step vector");
+    let rf = vs::econ::vector_fields(RESOLVED_VECTOR).expect("the resolved vector");
+    let field = |row: &str, name: &str| -> &'static [u8] { rf[format!("{row}_{name}").as_str()] };
+    let d = |row: &str, name: &str| -> D32 { field(row, name).try_into().expect("32 bytes") };
+    let resolved = |row: &str| engine::RawResolved {
+        held: field(row, "held").to_vec(),
+        parent_envelope: rf.get(format!("{row}_parent").as_str()).map(|b| b.to_vec()),
+        realized: field(row, "outcome") == b"realized",
+    };
+    let next = |w: &[D32], k: &Node| history::next(w, &history::entry_of(&carried_statement(k))).expect("the next witness");
+
+    // Register B up to b3: RC_1 and RC_2, b1 from RC_2, then the two setups.
+    let mut rec = Recorder::new("register b".into());
+    let rc1 = engine::extend_reserve(None, f["a1_release"], &history::first(), &mut rec).expect("RC_1");
+    let s2 = history::next(&history::first(), &engine::reserve_carry_of(&rc1).expect("RC_1").entry()).expect("leaf 2");
+    let rc2 = engine::extend_reserve(Some(&rc1), f["b1_release"], &s2, &mut rec).expect("RC_2");
+    let b = ["b1", "b2", "b3"].map(|r| token_row(&f, r));
+    let b1 = engine::prove_faucet(&b[0], f["b1_release"], &rc2, None, &history::first(), &mut rec).expect("b1");
+    let mut witness = next(&history::first(), &b1);
+    let b2 = engine::prove_sofi(&b[1], Some(&b1), &witness, &mut rec).expect("b2");
+    witness = next(&witness, &b2);
+    let b3 = engine::prove_sofi(&b[2], Some(&b2), &witness, &mut rec).expect("b3");
+    witness = next(&witness, &b3);
+    let (g, dev, set_id) = (b[0].genesis, b[0].device, set_id(&b[2]));
+    let native = |row: &str| NativeOwn {
+        set_id,
+        genesis: g,
+        device: dev,
+        position: u64::from_be_bytes(field(row, "position_prev").try_into().expect("8 bytes")) + 1,
+        root: d(row, "root"),
+        claim_entry: d(row, "claim_entry"),
+    };
+
+    // Refused before any proof is made: r2 over a carry that is not its parent.
+    let proven = rec.stages.len();
+    let why = engine::prove_resolved(&resolved("r2"), &b3, &witness, &mut rec).expect_err("r2 over b3");
+    assert!(why.contains(econ_aggregation::PARENT_MISSING), "{why}");
+    assert_eq!(rec.stages.len(), proven, "nothing was proven for a refused position");
+
+    // r1 read as void: a proof of the parent's root, which is not the root Core installed.
+    let mut void = resolved("r1");
+    void.realized = !void.realized;
+    if let Ok(k) = engine::prove_resolved(&void, &b3, &witness, &mut rec) {
+        let why = bind::check_own_carry(&k, &native("r1")).expect_err("r1 read as void");
+        assert!(why.contains("root"), "{why}");
+    }
+    // r1 under another C_q (its first byte changed): no carry of the claim Core holds there.
+    let mut other = resolved("r1");
+    other.held[0] ^= 1;
+    if let Ok(k) = engine::prove_resolved(&other, &b3, &witness, &mut rec) {
+        let why = bind::check_own_carry(&k, &native("r1")).expect_err("r1 under another C_q");
+        assert!(why.contains("claim"), "{why}");
+    }
+
+    // r1, r2, r3, each one proof over the carry before it, each this device's native post-state; then d7, the payment
+    // over r3's carry, the carry Core accepts for it; then r4 and m1 over it.
+    let mut parent = b3;
+    for row in ["r1", "r2", "r3", "d7", "r4", "m1"] {
+        if row == "d7" {
+            let d7 = token_row(&rf, "d7");
+            assert_eq!(d7.root_prev, d("r3", "root"), "d7 spends the void position's root");
+            let pay = engine::prove_payment(&d7, &parent, &witness, &mut Recorder::new("payer position=7".into()))
+                .expect("the payment's carry over the resolved positions");
+            let c = verified_carry(&record_of(&pay), &g, &dev, 7).expect("Core verifies the payment's carry");
+            assert_eq!((c.root_prev, c.root), (d7.root_prev, d("d7", "root")));
+            bind_to_debit(&c, &debit_objects(&d7)).expect("Core binds it to the payment it accepts");
+            witness = next(&witness, &pay);
+            parent = pay;
+            continue;
+        }
+        let mut rec = Recorder::new(format!("resolved {row}"));
+        let k = engine::prove_resolved(&resolved(row), &parent, &witness, &mut rec).expect("the resolved position's carry");
+        let names: Vec<&str> = rec.stages.iter().map(|s| s.stage.as_str()).collect();
+        assert_eq!(names, ["resolved"], "{row} is one proof");
+        // A discharged carry (it owes nothing) of the root and claim entry Core admitted.
+        bind::check_own_carry(&k, &native(row)).expect("the carry is the native post-state");
+        eprintln!(
+            "RESOLVED {row} ({}): words {} peak {:?} KiB",
+            std::str::from_utf8(field(row, "settlement_kind")).expect("words"),
+            rec.stages[0].committed_words,
+            rec.stages[0].peak_rss_kb
+        );
+        witness = next(&witness, &k);
+        parent = k;
     }
 }

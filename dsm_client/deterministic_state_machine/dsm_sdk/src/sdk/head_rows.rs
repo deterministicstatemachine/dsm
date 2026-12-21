@@ -303,7 +303,7 @@ pub(crate) async fn restore_head(
     }
     #[cfg(feature = "econ-proof")]
     {
-        let Some((head, root, claim_ref, carry)) = head_step(set, network_id.to_vec(), genesis, device, top).await?
+        let Some((head, root, admitted, carry)) = head_step(set, network_id.to_vec(), genesis, device, top).await?
         else {
             return Ok(None);
         };
@@ -322,15 +322,7 @@ pub(crate) async fn restore_head(
                 }
             };
             match root.admitted_tree(&rows) {
-                Ok(tree) => {
-                    let admitted = AdmittedEconomicPosition::SingleRoot {
-                        economic_position: head,
-                        economic_root: root.economic_root(),
-                        claim_ref,
-                        claim_entry: root.claim_entry(),
-                    };
-                    return Ok(Some(RestoredHead { admitted, tree, rows, carry }));
-                }
+                Ok(tree) => return Ok(Some(RestoredHead { admitted, tree, rows, carry })),
                 Err(e) => reasons.push(format!("rows that do not recompute the head's root: {e}")),
             }
         }
@@ -347,8 +339,9 @@ pub(crate) async fn restore_head(
 /// head's carry verified and bound to them. `None` when no position is final.
 ///
 /// Final positions are a prefix of the register: a claim is final only at the cell routed from its parent's root.
-/// A position whose claim Core finds not final (`Incomplete`) is past the head; that is what the head is, not a
-/// step back. Any other failure (invalid, quarantined, or a SoFi position not resolved yet) refuses the restore.
+/// A position Core's reads establish holds no final claim (`NotFinal`) is past the head; that is what the head is,
+/// not a step back. Reads that do not decide it (`Incomplete`: a seat that did not answer, a read that did not
+/// finish) and any other failure (invalid, quarantined, or a SoFi position not resolved yet) refuse the restore.
 /// The top held position, then the one below it, are tried first: a register holds at most one position past its
 /// head.
 #[cfg(feature = "econ-proof")]
@@ -358,7 +351,7 @@ async fn head_step(
     genesis: D32,
     device: D32,
     top: u64,
-) -> Result<Option<(u64, ValidatedEconomicRoot, D32, crate::sdk::econ_proof::recover::HeadCarry)>, String> {
+) -> Result<Option<(u64, ValidatedEconomicRoot, AdmittedEconomicPosition, crate::sdk::econ_proof::recover::HeadCarry)>, String> {
     let set = set.clone();
     let runtime = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
@@ -366,7 +359,13 @@ async fn head_step(
             match crate::sdk::economic_registers::own_root_at(&set, &runtime, &network_id, &genesis, &device, position)
             {
                 Ok(accepted) => Ok(Some(accepted)),
-                Err(PeerLineageFailure::Incomplete(_)) => Ok(None),
+                // Past the head only where the reads establish no claim is final at `position`; reads that do
+                // not decide it refuse the restore, which never installs a head below one it could not rule out.
+                Err(PeerLineageFailure::NotFinal(_)) => Ok(None),
+                Err(PeerLineageFailure::Incomplete(why)) => Err(format!(
+                    "the register at {position}: the storage nodes' reads do not decide whether a claim is final \
+                     there: {why}; try again shortly"
+                )),
                 Err(PeerLineageFailure::Unresolved(why)) => Err(format!(
                     "the register at {position} is a SoFi position not resolved yet: {why}; try again shortly"
                 )),
@@ -386,16 +385,66 @@ async fn head_step(
                 None => high = mid,
             }
         }
+        // `top` bounds the head only from the members that answered (`top_held`); the position past it was
+        // never read. It must be established not final too, or the head found could be below a final claim.
+        // It is read at its cell, routed from the head's own root: a key no member reported holding decides
+        // nothing about finality.
+        if high == top + 1 {
+            if let Some((root, _)) = at_low.as_ref() {
+                match crate::sdk::economic_registers::own_cell_after(
+                    &set, &runtime, &network_id, &genesis, &device, high, root,
+                ) {
+                    Err(PeerLineageFailure::NotFinal(_)) => {}
+                    Ok(_) => {
+                        return Err(format!(
+                            "the register holds a final claim at {high}, past the highest position its members \
+                             answered for; try again shortly"
+                        ))
+                    }
+                    Err(why) => {
+                        return Err(format!(
+                            "the register at {high}: the storage nodes' reads do not decide whether a claim is \
+                             final there: {why}; try again shortly"
+                        ))
+                    }
+                }
+            }
+        }
         let Some((root, accepted)) = at_low else {
             return Ok(None);
         };
         let head = low;
-        let claim_ref = match accepted {
-            ParentClaimRef::SingleRoot { claim_ref } => claim_ref,
-            ParentClaimRef::Conditional { .. } => {
-                return Err(format!(
-                    "the register's head at {head} is a resolved SoFi position, which no carry proves yet"
-                ))
+        let admitted = match accepted {
+            ParentClaimRef::SingleRoot { claim_ref } => AdmittedEconomicPosition::SingleRoot {
+                economic_position: head,
+                economic_root: root.economic_root(),
+                claim_ref,
+                claim_entry: root.claim_entry(),
+            },
+            // A resolved SoFi position: Core accepted the `C_q` held under the entry `claim_entry` there. Its claim
+            // reference is `C_q`'s own (`derive::claim_ref` of the resolution claim F and P derive), from the value
+            // the register holds under that entry, recognized by Core.
+            ParentClaimRef::Conditional { fulfillment_id, claim_entry } => {
+                let held = runtime
+                    .block_on(crate::sdk::economic_registers::register_key_values(&set, &genesis, &device, head))
+                    .map_err(|e| format!("the register's claim at its head {head}: {e}; try again shortly"))?;
+                let c_q = held
+                    .iter()
+                    .filter_map(|bytes| dsm::route_chain::RouteEntry::decode(bytes))
+                    .find(|entry| dsm::storage_cell::entry_digest(&entry.value) == claim_entry)
+                    .ok_or(format!("no member holds the claim Core accepted at the head {head}; try again shortly"))?;
+                let authorized = dsm::sofi::signature::authorized_resolution_claim(&c_q.value)
+                    .map_err(|e| format!("the claim at the head {head}: {e:?}"))?;
+                if dsm::sofi::derive::fulfillment_id(&authorized.fulfillment.body) != fulfillment_id {
+                    return Err(format!("the claim at the head {head} names another fulfillment than Core accepted"));
+                }
+                AdmittedEconomicPosition::ResolvedSofi {
+                    economic_position: head,
+                    selected_root: root.economic_root(),
+                    fulfillment_id,
+                    claim_ref: dsm::sofi::derive::claim_ref(&authorized.claim.encode()),
+                    claim_entry,
+                }
             }
         };
         let carry = crate::sdk::econ_proof::recover::head_carry(
@@ -407,7 +456,7 @@ async fn head_step(
             root.economic_root(),
             root.claim_entry(),
         )?;
-        Ok(Some((head, root, claim_ref, carry)))
+        Ok(Some((head, root, admitted, carry)))
     })
     .await
     .map_err(|e| format!("the head's check did not finish: {e}"))?

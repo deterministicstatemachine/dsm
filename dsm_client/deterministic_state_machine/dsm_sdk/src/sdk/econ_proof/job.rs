@@ -79,7 +79,59 @@ pub struct Job {
     pub own: Result<Own, String>,
     /// For a credit of a peer's debit: what Core kept of the payer when it accepted the debit.
     pub payer: Option<Result<PayerHeld, String>>,
+    /// For a resolved SoFi position: what its one proof reads, captured when Core admitted it.
+    pub resolved: Option<ResolvedOwn>,
     pub epoch: u64,
+}
+
+/// A resolved SoFi position of this device as Core admitted it: what its proof reads, and the root and claim entry
+/// Core admitted there.
+pub struct ResolvedOwn {
+    pub raw: engine::RawResolved,
+    pub root: D32,
+    pub claim_entry: D32,
+}
+
+/// A resolved SoFi position's proof inputs from what this device's store kept when Core admitted it: the root and the
+/// claim entry admitted at `position`, `C_q` recorded with that admission (F under its one signature, and P, as
+/// `K_root(q)` holds it), and the parent's exact claim envelope when the parent is a single-root position. The outcome
+/// is the one Core selected: Realized when the admitted root is P's realize root, else Void (P's void root, the
+/// parent's).
+pub fn own_resolved(position: u64) -> Result<ResolvedOwn, String> {
+    use crate::storage::client_db::economic_lineage;
+    let (root, claim_entry) = match economic_lineage::get_admitted_at(position)
+        .map_err(|e| format!("the admitted position {position}: {e}"))?
+    {
+        Some(AdmittedEconomicPosition::ResolvedSofi { selected_root, claim_entry, .. }) => (selected_root, claim_entry),
+        Some(_) => return Err(format!("position {position} is not a resolved SoFi position")),
+        None => return Err(format!("this device admitted nothing at {position}")),
+    };
+    let held = economic_lineage::get_resolved_claim(position)
+        .map_err(|e| format!("the resolved claim at {position}: {e}"))?
+        .ok_or(format!("no resolved claim recorded at {position}"))?;
+    if dsm::storage_cell::entry_digest(&held) != claim_entry {
+        return Err(format!("the resolved claim at {position} is not the one admitted there"));
+    }
+    let decoded = dsm::sofi::wire::AuthorizedSofiResolutionClaim::decode(&held).map_err(|e| format!("C_q at {position}: {e:?}"))?;
+    let precommit = dsm::sofi::wire::TraderPrecommitBody::decode(decoded.precommit()).map_err(|e| format!("P at {position}: {e:?}"))?;
+    let parent = position.checked_sub(1).ok_or("a resolved position at 0")?;
+    let parent_envelope = match economic_lineage::get_admitted_at(parent)
+        .map_err(|e| format!("the admitted position {parent}: {e}"))?
+    {
+        Some(AdmittedEconomicPosition::SingleRoot { .. }) => Some(
+            economic_lineage::get_frozen_root_claim(parent)
+                .map_err(|e| format!("the parent's frozen claim: {e}"))?
+                .ok_or(format!("no frozen claim at the parent position {parent}"))?
+                .1,
+        ),
+        Some(AdmittedEconomicPosition::ResolvedSofi { .. }) => None,
+        Some(AdmittedEconomicPosition::UnresolvedSofi { .. }) => {
+            return Err(format!("the parent position {parent} is unresolved"))
+        }
+        None => return Err(format!("this device admitted nothing at the parent position {parent}")),
+    };
+    let realized = *precommit.realize_root() == root;
+    Ok(ResolvedOwn { raw: engine::RawResolved { held, parent_envelope, realized }, root, claim_entry })
 }
 
 /// What Core kept of a payer whose debit this device accepted: the payer's root and accepted claim at the debit, and
@@ -741,6 +793,9 @@ fn keep(job: &Job, kind: &str, carry: &Node, witness: &[D32], s: &econ_aggregati
 
 fn prove(job: &Job) -> Outcome {
     let position = job.position;
+    if let Some(r) = &job.resolved {
+        return resolved(job, r);
+    }
     let own = match &job.own {
         Ok(own) => own,
         Err(why) => {
@@ -992,6 +1047,52 @@ fn sofi(job: &Job, own: &Own) -> Outcome {
     })();
     row.stages = rec.stages;
     settle(row, outcome)
+}
+
+// ── A resolved SoFi position ────────────────────────────────────────────────
+
+/// A resolved SoFi position: proven from this device's parent carry in one proof, checked against the root and claim
+/// entry Core admitted, kept, and published under its locator, where the next step of the register extends it.
+fn resolved(job: &Job, r: &ResolvedOwn) -> Outcome {
+    let position = job.position;
+    let mut row = MetricsRow::new("resolved", position);
+    let mut rec = Recorder::new(format!("resolved position={position}"));
+    let outcome = (|| -> Result<(), Stop> {
+        let parent = parent_carry(job)?.ok_or("a resolved SoFi position at the register's first position")?;
+        let witness = history_for(job)?;
+        let carry = engine::prove_resolved(&r.raw, &parent, &witness, &mut rec)?;
+        resolved_admitted(position, r)?;
+        let native = NativeOwn {
+            set_id: job.set.id(),
+            genesis: job.genesis,
+            device: job.device,
+            position,
+            root: r.root,
+            claim_entry: r.claim_entry,
+        };
+        let s = own_check(&carry, &native, "resolved", &mut row)?;
+        row.carry_bytes = keep(job, "resolved", &carry, &witness, &s)?;
+        let record = bind::encode_carry(&carry)?;
+        row.reason = publish_kept(job, own_records(job, record)?);
+        Ok(())
+    })();
+    row.stages = rec.stages;
+    settle(row, outcome)
+}
+
+/// The position is admitted as the resolved position the job proved: the root and claim entry Core installed.
+fn resolved_admitted(position: u64, r: &ResolvedOwn) -> Result<(), String> {
+    match crate::storage::client_db::economic_lineage::get_admitted_at(position)
+        .map_err(|e| format!("the admitted position {position}: {e}"))?
+    {
+        Some(AdmittedEconomicPosition::ResolvedSofi { selected_root, claim_entry, .. })
+            if (selected_root, claim_entry) == (r.root, r.claim_entry) =>
+        {
+            Ok(())
+        }
+        Some(_) => Err(format!("position {position} was admitted with another claim or root than the one proven")),
+        None => Err(format!("this device admitted nothing at {position}")),
+    }
 }
 
 // ── A faucet claim ──────────────────────────────────────────────────────────

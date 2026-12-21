@@ -956,6 +956,15 @@ fn create_schema(conn: &Connection) -> Result<()> {
             claim_entry       BLOB
         );
 
+        -- A resolved SoFi position's claim C_q (F in its signed envelope, and
+        -- P) as K_root(q) holds it, written in the transaction that admits the
+        -- position: what the position's one proof reads
+        -- (`econ_proof::job::own_resolved`), after a restart too.
+        CREATE TABLE IF NOT EXISTS economic_resolved_claim(
+            economic_position INTEGER PRIMARY KEY,
+            held              BLOB NOT NULL
+        );
+
         -- v8: producer-side R_econ leaves (strategy A). A CACHE, never an
         -- authority: on load its recomputed root MUST equal economic_admitted_v2
         -- root, else it is discarded and rebuilt by replaying admitted

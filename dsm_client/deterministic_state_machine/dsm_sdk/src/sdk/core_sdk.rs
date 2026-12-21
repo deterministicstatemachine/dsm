@@ -437,7 +437,9 @@ impl CoreSDK {
     /// holds — all in the one admission transaction, so the head and the
     /// admitted root cannot disagree about what this device holds. The vault
     /// heads are the advance's own, so a head and the position
-    /// that chose it cannot disagree either.
+    /// that chose it cannot disagree either. `held`, the claim C_q the
+    /// position's root cell holds, is recorded in the same transaction: what
+    /// the position's one proof reads.
     pub(crate) fn admit_resolved_sofi_position(
         &self,
         advanced: &dsm::sofi::lineage::ResolvedAdvance,
@@ -445,7 +447,13 @@ impl CoreSDK {
         operation_digest: &[u8; 32],
         leaves: &dsm::sofi::lineage::InstalledLeaves,
         storage_set_id: &[u8; 32],
+        held: &[u8],
     ) -> Result<(), DsmError> {
+        if dsm::storage_cell::entry_digest(held) != advanced.root.claim_entry() {
+            return Err(DsmError::invalid_operation(
+                "admit: the resolved claim is not the claim Core accepted at the position",
+            ));
+        }
         let admitted = dsm::economic::lineage::AdmittedEconomicPosition::ResolvedSofi {
             economic_position: advanced.root.economic_position(),
             selected_root: advanced.root.economic_root(),
@@ -462,7 +470,7 @@ impl CoreSDK {
             storage_set_id,
             &[],
             advanced.vault_generations(),
-            Some(&advanced.balances),
+            Some((&advanced.balances, held)),
         )
     }
 
@@ -479,7 +487,8 @@ impl CoreSDK {
         storage_set_id: &[u8; 32],
         post_admit_artifacts: &[(String, Vec<u8>, &'static str)],
         vault_heads: &[dsm::sofi::validation::VaultPostState],
-        resolved: Option<&dsm::sofi::lineage::ResolvedBalances>,
+        // A resolved SoFi position: the balances its root holds, and its claim C_q.
+        resolved: Option<(&dsm::sofi::lineage::ResolvedBalances, &[u8])>,
     ) -> Result<(), DsmError> {
         use crate::storage::client_db::{get_connection, update_bcr_device_head_with_conn};
         let economic_position = admitted.economic_position();
@@ -568,7 +577,7 @@ impl CoreSDK {
             None => head,
         };
         let unfenced = match resolved {
-            Some(balances) => base.with_resolved_position(balances)?,
+            Some((balances, _)) => base.with_resolved_position(balances)?,
             None => base,
         }
         .with_pending_economic_admission(None);
@@ -637,6 +646,17 @@ impl CoreSDK {
                 tx, admitted, leaves,
             )
             .map_err(|e| DsmError::storage(format!("admit record: {e}"), None::<std::io::Error>))?;
+            // A resolved position's claim, which its one proof reads, lands with its admission.
+            if let Some((_, held)) = resolved {
+                crate::storage::client_db::economic_lineage::record_resolved_claim_with_conn(
+                    tx,
+                    economic_position,
+                    held,
+                )
+                .map_err(|e| {
+                    DsmError::storage(format!("admit resolved claim: {e}"), None::<std::io::Error>)
+                })?;
+            }
             // The record follows what Core's advance selected (MR-DSM-0331):
             // a contradicting record is replaced, and named.
             for post in vault_heads {

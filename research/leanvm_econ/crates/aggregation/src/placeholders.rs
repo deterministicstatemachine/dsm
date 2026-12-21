@@ -233,6 +233,9 @@ pub(super) fn placeholder_map(version: GuestVersion, kbc: usize) -> BTreeMap<Str
         for (k, v) in vault_step::econ_sofi_program::placeholders() {
             map.entry(k).or_insert(v);
         }
+        for (k, v) in vault_step::econ_resolved_program::placeholders() {
+            map.entry(k).or_insert(v);
+        }
     }
     map
 }

@@ -42,18 +42,21 @@ fn second_source(first: &str) -> String {
     // Research build: the SoFi step program (guests/econ_sofi.py), after the creation program, whose functions it
     // calls.
     let (sofi_consts, sofi_defs) = vault_step::econ_sofi_program::parts();
+    // Research build: the resolved SoFi position program (guests/econ_resolved.py), after the SoFi program, whose
+    // functions it calls.
+    let (resolved_consts, resolved_defs) = vault_step::econ_resolved_program::parts();
     let patches = [
         (
             "VS_ALL = VS_SLOTS * VS_CELLS\n".to_string(),
             format!("EC_CELLS = {ECON_CELLS}\nEC_OFF = VS_SLOTS * VS_CELLS\nVS_ALL = EC_OFF + EC_CELLS\n{econ_consts}"),
         ),
         // The merge's constants after the vault program's, whose `TWO_32` they use.
-        ("TWO_32 = 4294967296\n".to_string(), format!("TWO_32 = 4294967296\n{merge_consts}\n{create_consts}\n{sofi_consts}")),
+        ("TWO_32 = 4294967296\n".to_string(), format!("TWO_32 = 4294967296\n{merge_consts}\n{create_consts}\n{sofi_consts}\n{resolved_consts}")),
         // Main's first cells hold the window tables (TAB), which the economic slot fills where a node reads them.
         (
             "\ndef main():".to_string(),
             format!(
-                "{econ_defs}\n{merge_defs}\n{create_defs}\n{sofi_defs}\n{TRANSITION_DEFS}\n\ndef main():\n    tabs = StackBuf(TAB_CELLS)\n    assert addr(tabs) == TAB"
+                "{econ_defs}\n{merge_defs}\n{create_defs}\n{sofi_defs}\n{resolved_defs}\n{TRANSITION_DEFS}\n{RESOLVED_DEFS}\n\ndef main():\n    tabs = StackBuf(TAB_CELLS)\n    assert addr(tabs) == TAB"
             ),
         ),
         (
@@ -193,9 +196,12 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
     ec_pay = hint_witness("ec_pay")
     assert ec_pay * ec_pay == ec_pay
     assert ec_rstep * ec_pay == 0
+    ec_resolve = hint_witness("ec_resolve")
+    assert ec_resolve * ec_resolve == ec_resolve
+    assert (ec_rstep + ec_pay) * ec_resolve == 0
     # The window tables (TAB), filled where a node reads them: T_0, the SPX constants and T_1..T_3. The flags are
     # exclusive, so their sum is one or zero.
-    ec_tab = ec_rstep + ec_pay
+    ec_tab = ec_rstep + ec_pay + ec_resolve
     if ec_tab == 1:
         sx_tab_fill0(tabs)
         sx_tab_fill123(tabs)
@@ -205,8 +211,11 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
         if ec_rstep == 1:
             rs_step(child_vaults, n_children_g, child_pi, own_econ, VS_ALL, EC_OFF)
         else:
-            for i in unroll(0, EC_CELLS):
-                own_econ[GEN ** i] = 0
+            if ec_resolve == 1:
+                ec_resolved(child_vaults, n_children_g, child_pi, own_econ, VS_ALL, EC_OFF)
+            else:
+                for i in unroll(0, EC_CELLS):
+                    own_econ[GEN ** i] = 0
 "#;
 
 /// Research build: a transition's one proof (`EconomicWork::Transition`), the only proof of one. In one trace:
@@ -345,6 +354,21 @@ def ec_transition(cv, ncg, cpi, own, stride: Const, off: Const):
         lt[1] = m1
     assert lt[0] == o0
     assert lt[1] == o1
+    return
+"#;
+
+/// Research build: a resolved SoFi position's one proof (`EconomicWork::Resolved`): the position at q over its parent
+/// carry at p among the children (mark 3, owing nothing), `rv_resolved` (guests/econ_resolved.py) stating the carry at
+/// q, its parent the statement digest this node rebuilt for that child. What Core establishes when the position is
+/// current is not read: F's signature, the verdicts and route facts selecting the outcome, the vault side, finality.
+const RESOLVED_DEFS: &str = r#"
+def ec_resolved(cv, ncg, cpi, own, stride: Const, off: Const):
+    xc = hint_witness("ec_extends")
+    assert ncg != 1
+    assert log(xc) < log(ncg)
+    pv = cv * xc ** stride * GEN ** off
+    pi = xc * xc
+    rv_resolved(pv, cpi[pi], cpi[pi * GEN], own)
     return
 "#;
 

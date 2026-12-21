@@ -332,12 +332,23 @@ const FIRST_PROGRAM_IV: &str = "7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa
 /// mode, no carried policy's parse and no UTF-8 automaton), the reserve step's release read one segment
 /// (`rr_read`). 420,654 instructions (compiled for 2^20). Was
 /// 7ce551108bb7865548ad5c80e4895c76424e0e00b55e55c6a0b63d5ed004961b.
+///
+/// Re-pinned for a resolved SoFi position's one proof (`ec_resolve`, `rv_resolved`): over its parent carry, `C_q`
+/// hashed to the claim entry the carry states, F naming P at q, P naming the parent's register, position, root and
+/// claim, Void installing the parent's root and Realized P's realize root, the same for a swap of any number of legs,
+/// a close and a release. No settlement (`T°`, `B°`, `E`), no verdict, no F or P signature, no vault side, no setup and
+/// no finality in it: Core's, when the position is current. Pinned on its own branch as
+/// 750e7611f9fc10a31569b06c47f759979ddbe8694be95932710834476349589f.
+///
+/// Re-pinned for the two merged: the resolved position's proof beside the one-segment reads. 422,038 instructions
+/// (compiled for 2^20). Was
+/// 6031763766a9134f16716fd54beab1487a6d2a9b2e308e52b25e5451ac2da79d.
 #[test]
 fn the_economic_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V2), SECOND_PROGRAM_IV);
 }
 
-const SECOND_PROGRAM_IV: &str = "6031763766a9134f16716fd54beab1487a6d2a9b2e308e52b25e5451ac2da79d";
+const SECOND_PROGRAM_IV: &str = "82188860f3ac1e0c529a598bd0874cdfc22256599f03dd5633ef9985f9730a71";
 
 /// Beta's vault program as the vault engine (`leanvm-b3`, main) computes its IV, measured on main's build.
 const BETA_VAULT_ENGINE_FIRST_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";

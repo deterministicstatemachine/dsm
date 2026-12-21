@@ -60,6 +60,10 @@ theorem no_source_nothing_held {G : Genesis} {D : DevId} {p : Nat} {s : State}
       obtain ⟨hst, hle, _⟩ := step
       have := ih a; omega
     case unload => exact step.2.1.elim
+    case sofiVoid => rw [step]; exact ih
+    case sofiSwap => exact step.2.2.2.2.1.elim
+    case sofiClose => exact step.2.2.1.elim
+    case sofiRelease => exact step.2.1.elim
 
 /-! ## The construction, for any opening state -/
 

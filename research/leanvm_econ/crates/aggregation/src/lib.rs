@@ -62,7 +62,7 @@ pub use claims::{
 };
 pub use error::AggregateError;
 pub use guest::{guest_of, unified_guest, unified_guest_iv};
-pub use node::{AUTHORITY_NOT_INHERITED, PARENT_MISSING, SOURCE_MISSING, EconomicReserveStep, EconomicStepKind, EconomicTransition, EconomicWork, aggregate_economic_work, VaultStep, aggregate, aggregate_economic, aggregate_with_vault};
+pub use node::{AUTHORITY_NOT_INHERITED, PARENT_MISSING, SOURCE_MISSING, RESOLVED_REFUSED, EconomicResolved, EconomicReserveStep, EconomicStepKind, EconomicTransition, EconomicWork, aggregate_economic_work, VaultStep, aggregate, aggregate_economic, aggregate_with_vault};
 pub use proof::AggregateProof;
 
 /// The maximum number of child proofs one [`aggregate`] call can take.

@@ -21,7 +21,6 @@ use crate::sdk::app_state::AppState;
 use crate::sdk::sofi_exercise::attempt_cell;
 use crate::sdk::sofi_reads::VerifierContext;
 use crate::sdk::storage_set::canonical_set;
-use crate::storage::client_db::sofi_vault_head;
 use crate::test_support::two_device::{Pair, TestDevice};
 
 /// `d`'s one-hop trade of `amount_in` ERA for TKN in the market.
@@ -40,14 +39,6 @@ fn holdings(d: &TestDevice, m: &Market) -> (u64, u64) {
     (balance(d, &m.era), balance(d, &m.tkn))
 }
 
-/// The vault's head as `d` recorded it.
-fn vault_head(d: &TestDevice, m: &Market) -> sofi_vault_head::VaultHead {
-    d.enter();
-    sofi_vault_head::head(&m.vault_id)
-        .expect("the vault head reads")
-        .expect("the vault's head is recorded")
-}
-
 /// B trades in A's market and the position realizes: B's register holds, at
 /// that position, only the root the resolution selected. B backs up and its
 /// phone is lost. Restored from its words, B comes back at that position with
@@ -55,10 +46,9 @@ fn vault_head(d: &TestDevice, m: &Market) -> sofi_vault_head::VaultHead {
 /// root holds, and trades again from there: the next position realizes on top
 /// of the restored one.
 ///
-/// Under DSM Amendment A49 the restore takes a head only through its carry:
-/// until a carry proves a resolved SoFi position, a head there refuses the
-/// restore, and this goes red. It is not rerun until every transition kind is
-/// converted (owner's rule, 2026-12-21).
+/// Under DSM Amendment A49 the restore takes the head through its carry: the
+/// resolved position's own carry, proven in its one proof over the carry
+/// before it and published by the lost device.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_wallet_restored_after_a_realized_trade_holds_both_tokens_and_trades_on() {
@@ -86,9 +76,10 @@ async fn a_wallet_restored_after_a_realized_trade_holds_both_tokens_and_trades_o
 }
 
 /// The same trade with no backup on the nodes: the register alone brings B
-/// back at the realized position with both tokens, and the vault's state the
-/// position selected is recorded as B's lost device recorded it. B adds the
-/// token again, as a wallet with no backup must, and trades on.
+/// back at the realized position with both tokens (DSM Amendment A49: this
+/// device's own economic head, through its carry; a vault's head is the
+/// vault's, not restored here). B adds the token again, as a wallet with no
+/// backup must, and trades on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_realized_trade_comes_back_from_the_register_alone() {
@@ -96,7 +87,6 @@ async fn a_realized_trade_comes_back_from_the_register_alone() {
     let m = open_market(&p).await;
     let q = realized_through(&p.b, "sofi.trade", trade(&p.b, &m, 10)).await;
     let held = holdings(&p.b, &m);
-    let recorded = vault_head(&p.b, &m);
 
     let mut restored = p.b.on_a_new_device("B-restored");
     let answer = restore(&test_mnemonic(p.b.seed)).await;
@@ -105,11 +95,6 @@ async fn a_realized_trade_comes_back_from_the_register_alone() {
     assert_eq!(admitted_position(&restored), q);
     assert_eq!(holdings(&restored, &m), held, "both tokens, exactly");
     head_agrees_with_admitted_root(&restored, &[m.era, m.tkn]);
-    assert_eq!(
-        vault_head(&restored, &m),
-        recorded,
-        "the vault's state the position selected"
-    );
 
     adopt(&restored, &m.tkn).await;
     let next = realized_through(&restored, "sofi.trade", trade(&restored, &m, 10)).await;
@@ -170,6 +155,8 @@ async fn a_restore_waits_for_an_open_position_and_then_takes_its_result() {
         "sofi.resolve",
     );
     assert_eq!(resolved, (q, generated::SofiPositionState::Realized as i32));
+    // Its carry proven and published, as the lost phone made it before it was lost.
+    crate::test_support::two_device::carries_settled().await;
     let held = holdings(&p.b, &m);
 
     // The same new device, its app opened again over what the refused attempt
@@ -185,4 +172,45 @@ async fn a_restore_waits_for_an_open_position_and_then_takes_its_result() {
     assert_eq!(admitted_position(&restored), q);
     assert_eq!(holdings(&restored, &m), held);
     head_agrees_with_admitted_root(&restored, &[m.era, m.tkn]);
+}
+
+/// A resolved position's carry after a restart: B's process stops right after
+/// Core admits a realized trade, before its prover made the position's carry,
+/// and every job it held in memory is gone. The app opened again proves that
+/// position's one proof from what the admission recorded in B's store (its
+/// claim C_q, the root and claim entry admitted, the parent's frozen claim),
+/// with no read of the network and no retry; B's next trade lands on it.
+#[cfg(feature = "econ-proof")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_resolved_positions_carry_is_proven_from_its_store_after_a_restart() {
+    use crate::sdk::econ_proof::{job, store};
+    let p = Pair::boot(500, 200).await;
+    let m = open_market(&p).await;
+    // The first trade sets up the relationship; its positions are carried as they land.
+    realized_through(&p.b, "sofi.trade", trade(&p.b, &m, 10)).await;
+
+    // The second trade's resolved position is admitted, and no carry is made for it.
+    p.b.makes_no_carries();
+    let q = realized_through(&p.b, "sofi.trade", trade(&p.b, &m, 10)).await;
+    p.b.enter();
+    let carry_at = |q: u64| {
+        let files = store::Files::of_this_device().expect("B's store");
+        store::at(&files, |s| s.carry_at(q)).expect("B's store reads")
+    };
+    assert_eq!(carry_at(q), None, "no carry was made at the resolved position {q}");
+
+    // The process stops: every job, queue and admission held in memory is let go.
+    job::abandon_all();
+
+    // The app opened again: the resolved position's job, from B's store alone.
+    p.b.enter();
+    crate::sdk::econ_proof::resolved(&p.b.router().core_sdk, q);
+    crate::test_support::two_device::carries_settled().await;
+    p.b.enter();
+    assert!(carry_at(q).is_some(), "the resolved position {q} is carried");
+
+    let next = realized_through(&p.b, "sofi.trade", trade(&p.b, &m, 10)).await;
+    assert_eq!(next, q + 1, "the next trade lands on the carried position");
+    head_agrees_with_admitted_root(&p.b, &[m.era, m.tkn]);
 }
