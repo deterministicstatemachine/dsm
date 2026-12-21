@@ -923,7 +923,7 @@ pub(super) async fn adopt(d: &TestDevice, token: &[u8; 32]) {
 /// `d` sets up with `vault_id` ahead of what it does next, with the
 /// production `set_up_with` a trade runs first (SoFi Amendment S16): a test
 /// that needs the setup's position behind it, not inside its first trade.
-async fn set_up(d: &TestDevice, vault_id: &[u8; 32]) {
+pub(super) async fn set_up(d: &TestDevice, vault_id: &[u8; 32]) {
     d.enter();
     let set = canonical_set(NETWORK).expect("the pinned set");
     crate::sdk::sofi_flow::set_up_with(

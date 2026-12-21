@@ -1312,7 +1312,12 @@ where
 /// do not decide whether it is final.
 pub fn unread_after_leader(cell: &RoutedCell, ev: &CellEvidence) -> usize {
     (1..cell.route.seats().len())
-        .filter(|&position| matches!(ev.seats.get(position).map(|seat| seat.values.as_ref()), None | Some(None)))
+        .filter(|&position| {
+            matches!(
+                ev.seats.get(position).map(|seat| seat.values.as_ref()),
+                None | Some(None)
+            )
+        })
         .count()
 }
 
@@ -1777,13 +1782,29 @@ mod tests {
     fn the_unread_seats_are_those_with_no_answer() {
         let cell = fixtures::Cell::new(b"ns", [0x11; 32], [0x22; 32]);
         let mut ev = cell.evidence();
-        assert_eq!(unread_after_leader(&cell.routed(), &ev), 0, "every seat answered");
+        assert_eq!(
+            unread_after_leader(&cell.routed(), &ev),
+            0,
+            "every seat answered"
+        );
         ev.seats[2].values = None;
-        assert_eq!(unread_after_leader(&cell.routed(), &ev), 1, "one seat with no log");
+        assert_eq!(
+            unread_after_leader(&cell.routed(), &ev),
+            1,
+            "one seat with no log"
+        );
         ev.seats.truncate(ROUTE_LEN - 1);
-        assert_eq!(unread_after_leader(&cell.routed(), &ev), 2, "and one seat absent from the evidence");
+        assert_eq!(
+            unread_after_leader(&cell.routed(), &ev),
+            2,
+            "and one seat absent from the evidence"
+        );
         ev.seats[0].values = None;
-        assert_eq!(unread_after_leader(&cell.routed(), &ev), 2, "the leader is not counted");
+        assert_eq!(
+            unread_after_leader(&cell.routed(), &ev),
+            2,
+            "the leader is not counted"
+        );
     }
 
     fn set(ids: &[&str]) -> StorageSetMembers {

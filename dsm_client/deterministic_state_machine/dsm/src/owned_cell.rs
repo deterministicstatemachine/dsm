@@ -728,7 +728,14 @@ mod tests {
         let key = economic_root_register_key(&genesis, &trader.devid, 1);
         let claim_with = |root: [u8; 32]| {
             let body = EconomicRootClaimBody::new(
-                genesis, trader.devid, 1, root, [0x0F; 32], [0x5E; 32], ALG, &trader.pk,
+                genesis,
+                trader.devid,
+                1,
+                root,
+                [0x0F; 32],
+                [0x5E; 32],
+                ALG,
+                &trader.pk,
                 trader.att_a,
                 crate::economic::lineage::activation_parent(),
             )

@@ -282,10 +282,11 @@ pub(crate) async fn handle_restore_from_phrase(args: &[u8]) -> AppResult {
     }
     // 4. Its last online balance: its register's head, validated one hop, its carry verified and its published
     //    leaves taken only when they recompute the head's root (DSM Amendment A49). Nothing before the head is read.
-    let restored = match crate::sdk::head_rows::restore_head(&set, network_id.as_bytes(), g, devid).await {
-        Ok(restored) => restored,
-        Err(e) => return rolled_back_error(format!("{ROUTE}: this wallet's register: {e}")),
-    };
+    let restored =
+        match crate::sdk::head_rows::restore_head(&set, network_id.as_bytes(), g, devid).await {
+            Ok(restored) => restored,
+            Err(e) => return rolled_back_error(format!("{ROUTE}: this wallet's register: {e}")),
+        };
     let reached = restored.as_ref().map(|h| h.admitted.economic_position());
 
     // 5. Its contacts: the backup its device keeps in its one slot on the nodes (DSM Amendment

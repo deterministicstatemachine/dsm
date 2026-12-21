@@ -22,7 +22,7 @@ use econ_aggregation::EconomicKind;
 use super::bind::{self, NativeOwn};
 use super::engine::{self, Node, D32};
 use super::store::{self, MetricsRow, Verdict};
-use super::{history, transport};
+use super::{history, job, transport};
 
 /// The head carry a restore verified, with the witness for the next position: what [`keep`] writes to the prover's
 /// store once the restore installed the wallet.
@@ -44,7 +44,10 @@ fn published_at(
     root: &D32,
 ) -> Result<Vec<Node>, String> {
     let found = runtime
-        .block_on(transport::candidates(set, &transport::locator(genesis, device, position)))
+        .block_on(transport::candidates(
+            set,
+            &transport::locator(genesis, device, position),
+        ))
         .map_err(|e| format!("reading this device's locator at position {position}: {e}"))?;
     let owes_nothing = |owed: &D32| owed.iter().all(|b| *b == 0);
     Ok(found
@@ -52,8 +55,9 @@ fn published_at(
         .into_iter()
         .map(|(node, _)| node)
         .filter(|node| {
-            engine::statement(node)
-                .is_some_and(|s| s.kind == EconomicKind::Carry && owes_nothing(&s.owed) && s.root == *root)
+            engine::statement(node).is_some_and(|s| {
+                s.kind == EconomicKind::Carry && owes_nothing(&s.owed) && s.root == *root
+            })
         })
         .collect())
 }
@@ -61,7 +65,8 @@ fn published_at(
 /// The carry this device published at its register's head `head` (`root`, the root Core's one-hop check accepted
 /// there, and `claim_entry`, the entry digest of the claim it accepted), verified with the economic engine and bound
 /// to that head, with the history witness for the next position, which must fold to the history the carry states.
-/// Refused, with every candidate's reason, when no published carry is the head's.
+/// `None` when no published carry and witness are the head's (each candidate's reason logged); `Err` when the
+/// locator could not be read.
 pub fn head_carry(
     set: &crate::sdk::storage_set::StorageSet,
     runtime: &tokio::runtime::Handle,
@@ -70,9 +75,16 @@ pub fn head_carry(
     head: u64,
     root: D32,
     claim_entry: D32,
-) -> Result<HeadCarry, String> {
+) -> Result<Option<HeadCarry>, String> {
     engine::init()?;
-    let native = NativeOwn { set_id: set.id(), genesis, device, position: head, root, claim_entry };
+    let native = NativeOwn {
+        set_id: set.id(),
+        genesis,
+        device,
+        position: head,
+        root,
+        claim_entry,
+    };
     let mut reasons = Vec::new();
     for node in published_at(set, runtime, &genesis, &device, head, &root)? {
         let s = match bind::check_own_carry(&node, &native) {
@@ -89,20 +101,161 @@ pub fn head_carry(
                 continue;
             }
         };
-        return Ok(HeadCarry { head, node: engine::encode_node(&node)?, next_history: history::to_bytes(&next) });
+        return Ok(Some(HeadCarry {
+            head,
+            node: engine::encode_node(&node)?,
+            next_history: history::to_bytes(&next),
+        }));
     }
-    Err(if reasons.is_empty() {
-        format!("no carry of the head position {head} with the register's root is published under this device's locator")
-    } else {
-        format!("no published carry of the head position {head} is this device's: {}", reasons.join("; "))
-    })
+    log::info!(
+        "[econ-proof] no published carry of position {head} is this device's{}",
+        if reasons.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", reasons.join("; "))
+        }
+    );
+    Ok(None)
+}
+
+/// A head whose claim is final and whose carry was never published, carried one step from its parent's: what the
+/// one proof of the head reads besides the head's own objects.
+pub struct Step<'a> {
+    pub set: &'a crate::sdk::storage_set::StorageSet,
+    pub runtime: &'a tokio::runtime::Handle,
+    pub network_id: &'a [u8],
+    pub genesis: D32,
+    pub device: D32,
+    pub head: u64,
+    /// The root and claim entry Core's one-hop check accepted at the head.
+    pub root: D32,
+    pub claim_entry: D32,
+    /// The parent's published carry, verified and bound to the parent ([`head_carry`]); none at the register's first
+    /// position.
+    pub parent: Option<&'a HeadCarry>,
+}
+
+impl Step<'_> {
+    /// The job proving the head: the parent's carry and the witness for the head kept in this device's store first, as
+    /// any job's parent is, then the head proven once, its admission established by Core's one-hop check.
+    fn job(
+        &self,
+        own: Result<job::Own, String>,
+        resolved: Option<job::ResolvedOwn>,
+    ) -> Result<job::Job, String> {
+        if let Some(parent) = self.parent {
+            if parent.head + 1 != self.head {
+                return Err(format!(
+                    "the carry at {} is not the parent of the head {}",
+                    parent.head, self.head
+                ));
+            }
+            keep(parent)?;
+        }
+        let payer = job::payer_held(&own);
+        Ok(job::Job {
+            position: self.head,
+            genesis: self.genesis,
+            device: self.device,
+            runtime: self.runtime.clone(),
+            store: store::Files::of_this_device()?,
+            network: self.network_id.to_vec(),
+            set: self.set.clone(),
+            own,
+            payer,
+            resolved,
+            epoch: job::epoch(),
+            admission: job::Admission::Established,
+        })
+    }
+
+    /// The head's carry once its job passed: what the store kept of it, with the history witness for the next position.
+    fn proven(&self, job: &job::Job) -> Result<HeadCarry, String> {
+        job::prove_established(job)?;
+        let files = store::Files::of_this_device()?;
+        let (_, node) =
+            store::at(&files, |s| s.carry_of(self.head))?.ok_or("the proven carry was not kept")?;
+        let next_history = store::at(&files, |s| s.history_for(self.head + 1))?
+            .ok_or("no history witness was kept")?;
+        log::info!(
+            "[econ-proof] the head {}'s carry proven one step from its parent's and published",
+            self.head
+        );
+        Ok(HeadCarry {
+            head: self.head,
+            node,
+            next_history,
+        })
+    }
+}
+
+/// A single-root head's carry, proven once from the parent's and `own`, the head's objects as the claim Core accepted
+/// names them. A credit's source is the payer's step Core accepts through the payer's published carry, which the
+/// credit's proof extends.
+pub fn carry_single_root(step: &Step<'_>, own: job::Own) -> Result<HeadCarry, String> {
+    if let [dsm::economic::credit::CreditSource::ValidatedPeerDebit(src)] =
+        own.witness().credit_sources.as_slice()
+    {
+        let live = crate::sdk::economic_registers::LiveRegisterResolver {
+            set: step.set,
+            runtime: step.runtime.clone(),
+            expected_network_id: step.network_id.to_vec(),
+            checkpoint: crate::sdk::native_reserve::Checkpoint::Sealed,
+        };
+        let sofi = crate::sdk::sofi_reads::VerifierContext::new(step.set, None, None)
+            .map_err(|e| format!("SoFi reads: {e}"))?;
+        crate::sdk::economic_registers::resolve_peer(
+            &live,
+            step.network_id,
+            &src.peer_genesis,
+            &src.peer_devid,
+            src.peer_economic_position,
+            &sofi.peer_position_resolver(),
+        )
+        .map_err(|e| {
+            format!(
+                "the credit's source, the payer's step at {}: {e}",
+                src.peer_economic_position
+            )
+        })?;
+    }
+    let job = step.job(Ok(own), None)?;
+    step.proven(&job)
+}
+
+/// A resolved SoFi head's carry, proven once from the parent's, from `held`, the claim `C_q` the register holds under
+/// the entry Core accepted there, and the parent's exact claim envelope when the parent is a single-root position. The
+/// outcome is the one Core's check selected: Realized when the accepted root is P's realize root, else Void.
+pub fn carry_resolved(
+    step: &Step<'_>,
+    held: Vec<u8>,
+    parent_envelope: Option<Vec<u8>>,
+) -> Result<HeadCarry, String> {
+    let decoded = dsm::sofi::wire::AuthorizedSofiResolutionClaim::decode(&held)
+        .map_err(|e| format!("C_q: {e:?}"))?;
+    let precommit = dsm::sofi::wire::TraderPrecommitBody::decode(decoded.precommit())
+        .map_err(|e| format!("P: {e:?}"))?;
+    let realized = *precommit.realize_root() == step.root;
+    let resolved = job::ResolvedOwn {
+        raw: engine::RawResolved {
+            held,
+            parent_envelope,
+            realized,
+        },
+        root: step.root,
+        claim_entry: step.claim_entry,
+    };
+    let job = step.job(Err("a resolved SoFi position".into()), Some(resolved))?;
+    step.proven(&job)
 }
 
 /// Keeps `carry`, which [`head_carry`] verified, in this device's prover store as the parent its next carry is proven
 /// from, and records the restore's row.
 pub fn keep(carry: &HeadCarry) -> Result<(), String> {
     let files = store::Files::of_this_device()?;
-    store::at(&files, |st| st.put_carry(carry.head, "recovered", &carry.node, &carry.next_history))?;
+    store::at(&files, |st| {
+        st.put_carry(carry.head, "recovered", &carry.node, &carry.next_history)
+    })?;
     let mut row = MetricsRow::new("restore", carry.head);
     row.verdict = Verdict::Pass;
     store::at(&files, |s| s.record(&row))?;
@@ -126,7 +279,10 @@ fn head_witness(
 ) -> Result<Vec<D32>, String> {
     let n = q.checked_add(1).ok_or("a position past every position")?;
     let found = runtime
-        .block_on(transport::witness_candidates(set, &transport::witness_locator(genesis, device, q)))
+        .block_on(transport::witness_candidates(
+            set,
+            &transport::witness_locator(genesis, device, q),
+        ))
         .map_err(|e| format!("reading this device's witness locator at position {q}: {e}"))?;
     found
         .records

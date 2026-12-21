@@ -504,3 +504,160 @@ async fn a_backup_carries_each_contacts_latest_step_not_every_payment() {
     );
     assert_eq!(restored.era_balance(), a_before + era(4) - era(7));
 }
+
+/// A WALLET LOST AFTER ITS HEAD WAS FINAL, BEFORE THE HEAD'S CARRY AND ROWS WENT
+/// OUT, IS RESTORED AT ITS HEAD IN ONE PROOF. A pays B and nothing of the
+/// payment's carry, witness or rows reaches the nodes (its wallet proves none),
+/// then A's phone is lost. Core finds A's claim final at the head; its parent's
+/// carry and rows were published before that claim was submitted
+/// (`econ_proof::gate`), so the restore proves the head's carry once from the
+/// parent's and the head's own objects, fills the head's rows from the parent's
+/// with the payment's mutations, and publishes both. B then takes the payment
+/// through the carry the restore published, and the restored A's next claim
+/// lands on the head.
+/// MUTATION CONTROL: without the one step (`head_rows::HeadStep`), the restore
+/// finds no carry of the head and refuses: red.
+#[cfg(feature = "econ-proof")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn a_wallet_lost_before_its_heads_carry_went_out_is_restored_at_its_head_in_one_proof() {
+    let pair = Pair::boot(100, 0).await;
+    pair.a.makes_no_carries();
+    let paid = pair.a.send(&pair.b, era(50)).await;
+    assert!(paid.success, "A pays B: {:?}", paid.error_message);
+    pair.a.enter();
+    let head = admitted_position();
+    assert_eq!(head, 2, "A's faucet claim and its debit");
+    let set = crate::sdk::storage_set::canonical_set(economic_fixtures::NETWORK).expect("the set");
+    let published = crate::sdk::econ_proof::transport::candidates(
+        &set,
+        &crate::sdk::econ_proof::transport::locator(&pair.a.genesis, &pair.a.device_id, head),
+    )
+    .await
+    .expect("the locator reads");
+    assert_eq!(published.records.len(), 0, "no carry of the head went out");
+
+    let mut restored = pair.a.on_a_new_device("A-restored");
+    crate::sdk::econ_proof::job::abandon_all();
+    let answer = restore(&economic_fixtures::test_mnemonic(pair.a.seed)).await;
+    assert!(answer.success, "the restore: {:?}", answer.error_message);
+    restored.start(&pair.fleet);
+    assert_eq!(
+        restored.era_balance(),
+        era(50),
+        "the head's balance, from rows filled one step"
+    );
+    restored.enter();
+    assert_eq!(admitted_position(), head, "the register's head");
+    assert_eq!(
+        carry_verdict(head).as_deref(),
+        Some("PASS"),
+        "the head's one proof"
+    );
+
+    pair.b.sync().await;
+    restored.sync().await;
+    pair.b.sync().await;
+    assert_eq!(
+        pair.b.era_balance(),
+        era(50),
+        "B took the payment through the carry the restore published"
+    );
+    // Its next claim, a faucet claim, passes the gate on the head's records.
+    restored.fund_admitted(100).await;
+    assert_eq!(restored.era_balance(), era(150));
+    restored.enter();
+    assert_eq!(
+        admitted_position(),
+        head + 1,
+        "the next claim lands on the head"
+    );
+}
+
+/// A HEAD WHOSE PARENT'S CARRY WAS NEVER PUBLISHED IS REFUSED, NAMING IT. A's
+/// wallet proves no carry for a payment and the faucet claim after it, so the head's parent was
+/// submitted on, against the publication rule. Lost and restored, A's head is
+/// final with no carry of the head or its parent: the restore refuses, naming
+/// both positions, and installs nothing. One step only: nothing further back is
+/// read.
+/// MUTATION CONTROL: proving the head from anything but its parent's published
+/// carry (a walk further back) would restore it: red.
+#[cfg(feature = "econ-proof")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn a_head_whose_parents_carry_is_not_published_is_refused_with_its_reason() {
+    let pair = Pair::boot(100, 0).await;
+    pair.a.makes_no_carries();
+    let paid = pair.a.send(&pair.b, era(20)).await;
+    assert!(paid.success, "A pays B: {:?}", paid.error_message);
+    pair.a.fund_admitted(100).await;
+    pair.a.enter();
+    assert_eq!(admitted_position(), 3);
+    let _restored = pair.a.on_a_new_device("A-restored");
+    crate::sdk::econ_proof::job::abandon_all();
+    let answer = restore(&economic_fixtures::test_mnemonic(pair.a.seed)).await;
+    assert!(
+        !answer.success,
+        "a head with no parent carry is not restored"
+    );
+    let why = answer.error_message.expect("the refusal names its reason");
+    assert!(
+        why.contains("the head 3's carry is not published, nor is its parent 2's"),
+        "{why}"
+    );
+}
+
+/// NO CLAIM IS SUBMITTED BEFORE ITS PARENT'S RECORDS ARE READ BACK. With A's
+/// head's carry, witness and rows published, the gate before A's next claim
+/// reads them back and passes (its time is printed). A then pays with no carry
+/// made, and the gate before the claim after it makes the head's one job from
+/// the store; while the nodes take nothing it holds the claim, naming what it
+/// waits for, and once they take the records it passes, and the claim lands.
+/// MUTATION CONTROL: without the gate's read back, the held call passes: red.
+#[cfg(feature = "econ-proof")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn the_gate_holds_a_claim_until_its_parents_records_are_read_back() {
+    use crate::sdk::econ_proof::{gate, job};
+    let pair = Pair::boot(100, 0).await;
+    pair.a.enter();
+    let set = crate::sdk::storage_set::canonical_set(economic_fixtures::NETWORK).expect("the set");
+    let core = &pair.a.router().core_sdk;
+    let started = std::time::Instant::now();
+    gate::parent_published(core, &set, 2)
+        .await
+        .expect("the head's records are read back");
+    println!(
+        "[gate] read back position 1's carry, witness and rows: {:?}",
+        started.elapsed()
+    );
+
+    pair.a.makes_no_carries();
+    let paid = pair.a.send(&pair.b, era(50)).await;
+    assert!(paid.success, "A pays B: {:?}", paid.error_message);
+    pair.a.enter();
+    assert_eq!(admitted_position(), 2);
+    job::abandon_all();
+    job::fail_publishes(1_000);
+    let held = gate::parent_published(core, &set, 3)
+        .await
+        .expect_err("the gate holds the claim at 3");
+    assert!(held.contains("waits for its parent's records"), "{held}");
+    assert_eq!(
+        carry_verdict(2).as_deref(),
+        Some("PASS"),
+        "the head's one job ran from the store"
+    );
+    job::fail_publishes(0);
+    let started = std::time::Instant::now();
+    gate::parent_published(core, &set, 3)
+        .await
+        .expect("published and read back");
+    println!(
+        "[gate] published and read back position 2's records: {:?}",
+        started.elapsed()
+    );
+    pair.a.fund_admitted(100).await;
+    pair.a.enter();
+    assert_eq!(admitted_position(), 3, "the claim at 3 lands");
+}

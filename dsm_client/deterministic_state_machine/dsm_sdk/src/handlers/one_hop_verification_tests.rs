@@ -312,7 +312,6 @@ fn admitted_position(device: &TestDevice) -> u64 {
         .0
 }
 
-
 /// NO CARRY, NO PAYMENT, NO WALK (DSM Amendment A47). A pays C, then pays B,
 /// and no carry of A's is published (C cannot take A's payment in either, so
 /// A's relationship with C waits). B does not take the payment in, keeps no
@@ -337,11 +336,18 @@ async fn a_payment_without_its_carry_is_not_accepted_and_nothing_of_the_payer_is
     let with_c_at = admitted_position(&p.a);
     let c_had = c.era_balance();
     c.sync().await;
-    assert_eq!(c.era_balance(), c_had, "C took in no payment without a carry");
+    assert_eq!(
+        c.era_balance(),
+        c_had,
+        "C took in no payment without a carry"
+    );
     let sent = p.a.send(&p.b, 10).await;
     assert!(sent.success, "{:?}", sent.error_message);
     let paid_at = admitted_position(&p.a);
-    assert!(with_c_at < paid_at, "A's payment to B follows its step for C");
+    assert!(
+        with_c_at < paid_at,
+        "A's payment to B follows its step for C"
+    );
 
     use crate::sdk::payer_carries::carry_reads;
     // Every carry of A's that B read is this payment's, and B read it.
@@ -363,7 +369,11 @@ async fn a_payment_without_its_carry_is_not_accepted_and_nothing_of_the_payer_is
         p.b.sync().await;
         let asked = crate::sdk::economic_registers::asked_cells::take();
         let carries = carry_reads::take();
-        assert_eq!(p.b.era_balance(), 0, "sync {attempt}: B took in no payment without a carry");
+        assert_eq!(
+            p.b.era_balance(),
+            0,
+            "sync {attempt}: B took in no payment without a carry"
+        );
         assert_eq!(
             read_of(&asked, &p.a, paid_at + 1),
             Vec::<u64>::new(),
@@ -410,10 +420,16 @@ async fn bytes_appended_under_the_payers_locator_accept_nothing() {
     let mut cut_short = dsm::economic::payer_carry::CARRY_RECORD_MAGIC.to_vec();
     cut_short.extend_from_slice(&[0, 0, 0, 9, 1, 2, 3]);
     for junk in [b"no carry at all".to_vec(), cut_short] {
-        assert!(client.put_immutable(NS_BUNDLE, &junk).await > 0, "a member took the bytes");
+        assert!(
+            client.put_immutable(NS_BUNDLE, &junk).await > 0,
+            "a member took the bytes"
+        );
         let address = dsm::storage_object::immutable_addr(NS_BUNDLE, &junk);
         assert!(
-            client.append_index(NS_LOCATOR.source_bytes(), &at, &address).await > 0,
+            client
+                .append_index(NS_LOCATOR.source_bytes(), &at, &address)
+                .await
+                > 0,
             "a member indexed the bytes under A's locator"
         );
     }
@@ -424,7 +440,8 @@ async fn bytes_appended_under_the_payers_locator_accept_nothing() {
         Err(PeerLineageFailure::CarryRefused(CarryRefusal::NoneBinds(each))) => {
             assert_eq!(each.len(), 2, "{each:?}");
             assert!(
-                each.iter().all(|r| matches!(r, CarryRefusal::NotACarryRecord(_))),
+                each.iter()
+                    .all(|r| matches!(r, CarryRefusal::NotACarryRecord(_))),
                 "{each:?}"
             );
         }
@@ -733,8 +750,15 @@ async fn a_second_claim_off_the_chain(payer: &TestDevice, paid_at: u64) {
         &crate::sdk::signing_authority::current_secret_key().expect("the payer's AK secret"),
     )
     .expect("the payer signs it");
-    let cell = root_cell(&set, NETWORK, &payer.genesis, &payer.device_id, paid_at, &two_back)
-        .expect("the cell routed from the root two back");
+    let cell = root_cell(
+        &set,
+        NETWORK,
+        &payer.genesis,
+        &payer.device_id,
+        paid_at,
+        &two_back,
+    )
+    .expect("the cell routed from the root two back");
     register_economic_root(&set, &cell, &claim)
         .await
         .expect("the claim is written along its route");
@@ -799,7 +823,11 @@ async fn a_second_claim_off_the_proved_chain_is_never_read() {
     // B takes the payment in and A the acceptance, so A can pay again.
     let credited = p.b.sync().await;
     assert!(credited.success, "{:?}", credited.errors);
-    assert_eq!(p.b.era_balance(), 10, "B took A's payment in through its carry");
+    assert_eq!(
+        p.b.era_balance(),
+        10,
+        "B took A's payment in through its carry"
+    );
     let finalized = p.a.sync().await;
     assert!(finalized.success, "{:?}", finalized.errors);
     let released = p.b.sync().await;

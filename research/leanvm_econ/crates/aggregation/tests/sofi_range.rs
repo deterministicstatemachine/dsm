@@ -21,6 +21,9 @@
 
 include!("common/sofi_register.rs");
 
+use vault_step::spx::PK_BYTES;
+use vault_step::successor_stream as stream;
+
 const TOKENS: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_range.bin");
 /// The faucet releases of the vector's registers in the reserve's order (generations 1 and 2).
 const RELEASES: [&str; 2] = ["a1", "b1"];
@@ -38,7 +41,10 @@ fn carried(rows: &[&str], then: &[&str]) -> Vec<(String, Proven)> {
 
 #[test]
 fn register_a_is_carried_through_its_vault_creations_and_setup() {
-    carried(&["a1", "a2", "a3", "a4", "a5", "a6", "a7"], &["x_setup_sig", "x_vault_sig"]);
+    carried(
+        &["a1", "a2", "a3", "a4", "a5", "a6", "a7"],
+        &["x_setup_sig", "x_vault_sig"],
+    );
 }
 
 #[test]
@@ -53,21 +59,47 @@ fn register_b_is_carried_through_its_setups() {
 #[test]
 fn register_s_is_carried_through_a_vault_of_one_owners_two_tokens() {
     let f = econ::vector_fields(SHARED).expect("a vector of named fields");
-    let rows: Vec<&str> = std::str::from_utf8(f["rows"]).expect("row names").split(',').collect();
+    let rows: Vec<&str> = std::str::from_utf8(f["rows"])
+        .expect("row names")
+        .split(',')
+        .collect();
     assert_eq!(rows, ["s1", "s2", "s3", "r_shared_dup", "s4"]);
     for row in ["s1", "s2", "s3", "s4"] {
         assert_eq!(field(&f, row, "verdict"), b"accepted", "{row}");
     }
     let dup = "r_shared_dup";
     let verdict = std::str::from_utf8(field(&f, dup, "verdict")).expect("words");
-    assert!(verdict.starts_with("refused: ") && verdict.contains("names a signer twice"), "{dup}: {verdict}");
+    assert!(
+        verdict.starts_with("refused: ") && verdict.contains("names a signer twice"),
+        "{dup}: {verdict}"
+    );
     let i = inputs(&f, dup);
-    assert!(econ::sofi_step(&i).is_err(), "{dup}: the reference accepts a step Core refused");
-    assert!(stream::read(i.successor).is_err(), "{dup}: the reference reads its successor");
+    assert!(
+        econ::sofi_step(&i).is_err(),
+        "{dup}: the reference accepts a step Core refused"
+    );
+    assert!(
+        stream::read(i.successor).is_err(),
+        "{dup}: the reference reads its successor"
+    );
     eprintln!("TOKEN {dup}: refused by Core ({verdict}): its policy, Core's native check");
     let carries = carried_in(&f, &["s1"], &["s1", "s2", "s3", "s4"], &[]);
-    let k = carries.last().expect("s4's carry").1 .0.economic.expect("the carry");
-    assert_eq!((k.kind, k.position, k.root, k.owed), (EconomicKind::Carry, 4, d32(field(&f, "s4", "root")), [0; 32]));
+    let k = carries
+        .last()
+        .expect("s4's carry")
+        .1
+        .0
+        .economic
+        .expect("the carry");
+    assert_eq!(
+        (k.kind, k.position, k.root, k.owed),
+        (
+            EconomicKind::Carry,
+            4,
+            d32(field(&f, "s4", "root")),
+            [0; 32]
+        )
+    );
 }
 
 /// Every SoFi step Core refused, and the predicate that refuses it. The reference (`econ::sofi_step`, Core's)
@@ -78,11 +110,20 @@ fn register_s_is_carried_through_a_vault_of_one_owners_two_tokens() {
 #[test]
 fn no_refused_sofi_step_has_a_proof() {
     let f = fields();
-    let rows: Vec<&str> = std::str::from_utf8(f["rows"]).expect("row names").split(',').collect();
+    let rows: Vec<&str> = std::str::from_utf8(f["rows"])
+        .expect("row names")
+        .split(',')
+        .collect();
     let mut seen = Vec::new();
-    for row in rows.into_iter().filter(|r| matches!(field(&f, r, "kind"), b"vault" | b"escrow" | b"setup") && field(&f, r, "verdict") != b"accepted") {
+    for row in rows.into_iter().filter(|r| {
+        matches!(field(&f, r, "kind"), b"vault" | b"escrow" | b"setup")
+            && field(&f, r, "verdict") != b"accepted"
+    }) {
         let i = inputs(&f, row);
-        assert!(econ::sofi_step(&i).is_err(), "{row}: the reference accepts a step Core refused");
+        assert!(
+            econ::sofi_step(&i).is_err(),
+            "{row}: the reference accepts a step Core refused"
+        );
         let key: [u8; PK_BYTES] = econ::claim(i.claim).expect("Core's claim").0.key;
         let step = match econ::sofi_step_decoded(&i) {
             Ok(step) => step,
@@ -92,11 +133,20 @@ fn no_refused_sofi_step_has_a_proof() {
                 continue;
             }
         };
-        let (w, public) = vault_step::econ_sofi_program::sofi_hints(&step, i.position_prev, &i.root_prev, i.witness);
+        let (w, public) = vault_step::econ_sofi_program::sofi_hints(
+            &step,
+            i.position_prev,
+            &i.root_prev,
+            i.witness,
+        );
         let program = vault_step::econ_sofi_program::program();
-        let runs = lean_vm_core::cpu::execute(&program, &w, public).is_ok_and(|r| r.unconstrained_reads.is_empty());
+        let runs = lean_vm_core::cpu::execute(&program, &w, public)
+            .is_ok_and(|r| r.unconstrained_reads.is_empty());
         if !runs {
-            assert!(econ::sofi_step_unsigned(&i).is_err(), "{row}: the program refuses a step the reference accepts");
+            assert!(
+                econ::sofi_step_unsigned(&i).is_err(),
+                "{row}: the program refuses a step the reference accepts"
+            );
             eprintln!("TOKEN {row}: the step program refuses it");
             seen.push(format!("{row}: step program"));
             continue;
@@ -113,8 +163,13 @@ fn no_refused_sofi_step_has_a_proof() {
             )
         });
         let read = stream::sofi_successor_fact(i.successor, &i.genesis, &i.device, &key);
-        assert!(read.is_none() || owed.is_none() || read != owed, "{row}: the read's fact is the owed one");
-        eprintln!("TOKEN {row}: the step program states it; its successor's fact is not the owed one");
+        assert!(
+            read.is_none() || owed.is_none() || read != owed,
+            "{row}: the read's fact is the owed one"
+        );
+        eprintln!(
+            "TOKEN {row}: the step program states it; its successor's fact is not the owed one"
+        );
         seen.push(format!("{row}: successor another fact than the owed one"));
     }
     eprintln!("TOKEN refused SoFi steps: {seen:#?}");

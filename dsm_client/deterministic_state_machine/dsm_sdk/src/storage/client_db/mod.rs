@@ -2946,7 +2946,12 @@ mod tests {
         conn.execute(
             "INSERT INTO pending_online_outbox (counterparty_device_id, message_id, parent_tip, \
              next_tip) VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![device_id.as_slice(), message_id, parent.as_slice(), next.as_slice()],
+            rusqlite::params![
+                device_id.as_slice(),
+                message_id,
+                parent.as_slice(),
+                next.as_slice()
+            ],
         )
         .expect("insert gate");
     }

@@ -305,10 +305,16 @@ fn cells_vector(debit: &[u8], positions: &[u64]) -> Result<Vec<u8>, String> {
         let debit_prefix = prefix_of(position);
         let parent_root = match position {
             1 => activation,
-            q => digest32(field(&debit, &format!("{}root", prefix_of(q - 1)))?, "the root before")?,
+            q => digest32(
+                field(&debit, &format!("{}root", prefix_of(q - 1)))?,
+                "the root before",
+            )?,
         };
         if position == 2 {
-            assert_eq!(parent_root, digest32(field(&debit, "root_prev")?, "root_prev")?);
+            assert_eq!(
+                parent_root,
+                digest32(field(&debit, "root_prev")?, "root_prev")?
+            );
         }
         let claim = field(&debit, &format!("{debit_prefix}claim"))?;
         let root = digest32(field(&debit, &format!("{debit_prefix}root"))?, "root")?;
@@ -394,11 +400,17 @@ fn a_cell_is_written_alone_as_beside_others() -> Result<(), String> {
         assert_eq!(field(&all, name)?, bytes.as_slice(), "{name}");
     }
     if let Ok(n) = std::env::var("DSM_REGISTER_POSITIONS") {
-        let n: u64 = n.parse().map_err(|e| format!("DSM_REGISTER_POSITIONS: {e}"))?;
+        let n: u64 = n
+            .parse()
+            .map_err(|e| format!("DSM_REGISTER_POSITIONS: {e}"))?;
         let register = format!("{}/economic_register_{n}.bin", env!("CARGO_TARGET_TMPDIR"));
         let bytes = std::fs::read(&register).map_err(|e| format!("{register}: {e}"))?;
-        let path = format!("{}/economic_register_{n}_cells.bin", env!("CARGO_TARGET_TMPDIR"));
-        std::fs::write(&path, cells_vector(&bytes, &[2, n])?).map_err(|e| format!("{path}: {e}"))?;
+        let path = format!(
+            "{}/economic_register_{n}_cells.bin",
+            env!("CARGO_TARGET_TMPDIR")
+        );
+        std::fs::write(&path, cells_vector(&bytes, &[2, n])?)
+            .map_err(|e| format!("{path}: {e}"))?;
         eprintln!("the cells of positions 2 and {n} are in {path}");
     }
     Ok(())

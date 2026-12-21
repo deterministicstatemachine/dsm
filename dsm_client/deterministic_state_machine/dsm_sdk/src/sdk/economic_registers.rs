@@ -478,7 +478,10 @@ impl OfflineRecords for StoredOfflineRecords {
 /// for each credit's source, one hop back for a conditional claim.
 fn log_cost(what: &str, devid: &[u8; 32], position: u64, cost: &StepCost) {
     #[cfg(feature = "econ-proof")]
-    crate::sdk::econ_proof::meter::peer_check(u64::from(cost.register_probes), u64::from(cost.routed_reads));
+    crate::sdk::econ_proof::meter::peer_check(
+        u64::from(cost.register_probes),
+        u64::from(cost.routed_reads),
+    );
     log::info!(
         "[A47] {what} of {} at position {position}: carries_checked={} register_probes={} \
          routed_reads={} source_steps={} conditional_hops={}",
@@ -533,7 +536,7 @@ pub(crate) fn resolve_peer<F: PeerEvidenceFetcher>(
     peer_economic_position: u64,
     conditional: &dyn ConditionalPositionResolver,
 ) -> Result<ValidatedPeerTransition, PeerLineageFailure> {
-    let checked = match validate_peer_step(
+    let checked = validate_peer_step(
         fetcher,
         expected_network_id,
         peer_genesis,
@@ -541,10 +544,7 @@ pub(crate) fn resolve_peer<F: PeerEvidenceFetcher>(
         peer_economic_position,
         &StoredOfflineRecords,
         conditional,
-    ) {
-        Ok(checked) => checked,
-        Err(failure) => return Err(failure),
-    };
+    )?;
     record_established("step", peer_devid, peer_economic_position, checked)
 }
 
@@ -580,8 +580,8 @@ pub(crate) fn own_root_at(
     )
 }
 
-/// Whether a claim of this device is final at `position`, read at its root cell routed from `previous`, the root
-/// accepted at the position before (`dsm::economic::peer_lineage::peer_cell_after`): `Ok` with the claim when one is,
+/// Whether a claim of this device is final one position past `previous`, read at its root cell routed from
+/// `previous`, the root accepted there (`dsm::economic::peer_lineage::peer_cell_after`): `Ok` with the claim when one is,
 /// `NotFinal` when the reads establish none is, `Incomplete` when they do not decide it.
 pub(crate) fn own_cell_after(
     set: &StorageSet,
@@ -589,7 +589,6 @@ pub(crate) fn own_cell_after(
     network_id: &[u8],
     genesis: &[u8; 32],
     device_id: &[u8; 32],
-    position: u64,
     previous: &ValidatedEconomicRoot,
 ) -> Result<RegisteredEconomicClaim, PeerLineageFailure> {
     let live = LiveRegisterResolver {
@@ -605,7 +604,6 @@ pub(crate) fn own_cell_after(
         network_id,
         genesis,
         device_id,
-        position,
         previous,
         &StoredOfflineRecords,
         &sofi.peer_position_resolver(),

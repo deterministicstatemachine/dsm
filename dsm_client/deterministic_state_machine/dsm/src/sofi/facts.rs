@@ -467,8 +467,9 @@ fn held_claim_entry(exercise: &RecognizedExercise) -> Result<D32, NotEstablished
     }
     .object_bytes()
     .map_err(not_held)?;
-    let held = super::wire::AuthorizedSofiResolutionClaim::new(f_bytes, exercise.precommit().encode())
-        .map_err(not_held)?;
+    let held =
+        super::wire::AuthorizedSofiResolutionClaim::new(f_bytes, exercise.precommit().encode())
+            .map_err(not_held)?;
     Ok(crate::storage_cell::entry_digest(&held.encode()))
 }
 

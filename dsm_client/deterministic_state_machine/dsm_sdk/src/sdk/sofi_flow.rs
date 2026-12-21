@@ -302,7 +302,14 @@ pub async fn create_vault(
         &[intent.token_a_policy_commit, intent.token_b_policy_commit],
     )
     .await?;
-    create_vault_carrying(core, set, intent, funding_policies).await
+    let created = create_vault_carrying(core, set, intent, funding_policies).await?;
+    // The vault is open once anyone can verify it: a reader accepts its owner's creation position only through that
+    // position's carry (DSM Amendment A47), so the creation returns once the carry is published and read back, by the
+    // same check the next claim makes (DSM Amendment A50).
+    crate::sdk::econ_proof::gate::parent_published(core, set, created.position + 1)
+        .await
+        .map_err(|why| storage("the vault's creation carry", why))?;
+    Ok(created)
 }
 
 /// [`create_vault`] carrying `funding_policies` as the funded tokens'
@@ -2057,8 +2064,12 @@ async fn admitted_setup(
             crate::sdk::head_rows::OwnPosition::Head(_) => None,
             crate::sdk::head_rows::OwnPosition::NotAdmitted => None,
             crate::sdk::head_rows::OwnPosition::BeforeHead => {
-                match crate::sdk::economic_registers::own_root_one_hop(*genesis, *device_id, admitted_at)
-                    .await
+                match crate::sdk::economic_registers::own_root_one_hop(
+                    *genesis,
+                    *device_id,
+                    admitted_at,
+                )
+                .await
                 {
                     Ok((root, dsm::sofi::wire::ParentClaimRef::SingleRoot { .. })) => {
                         Some(root.economic_root())

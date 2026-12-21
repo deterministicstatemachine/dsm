@@ -21,7 +21,9 @@ use crate::storage::client_db::token_registry;
 use crate::test_support::one_device::Device;
 use crate::test_support::two_device::{Pair, TestDevice};
 
-fn insert_token(row: &crate::storage::client_db::token_registry::TokenRegistryRow) -> anyhow::Result<()> {
+fn insert_token(
+    row: &crate::storage::client_db::token_registry::TokenRegistryRow,
+) -> anyhow::Result<()> {
     let binding = crate::storage::client_db::get_connection()?;
     let conn = binding.lock().expect("lock");
     crate::storage::client_db::token_registry::insert_token_with_conn(&conn, row)

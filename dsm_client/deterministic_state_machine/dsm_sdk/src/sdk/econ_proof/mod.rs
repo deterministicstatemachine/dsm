@@ -31,6 +31,7 @@
 
 pub mod bind;
 pub mod engine;
+pub mod gate;
 pub mod history;
 pub mod job;
 pub mod memory;
@@ -77,6 +78,7 @@ pub(crate) fn admitted(core: &crate::sdk::core_sdk::CoreSDK, position: u64) {
     let Some(files) = files_or_log(position) else {
         return;
     };
+    owe_rows(&files, position);
     job::signal_admitted(&files, position, job::single_root(position));
     if job::is_queued(&files, position) {
         return;
@@ -102,7 +104,14 @@ pub(crate) fn admitted(core: &crate::sdk::core_sdk::CoreSDK, position: u64) {
             return;
         }
     };
-    make_job(core, files, network, set, position, job::own_admitted(position));
+    make_job(
+        core,
+        files,
+        network,
+        set,
+        position,
+        job::own_admitted(position),
+    );
 }
 
 /// Core resolved and admitted the SoFi position `position` of this device (`advance_resolved`, then
@@ -115,6 +124,7 @@ pub(crate) fn resolved(core: &crate::sdk::core_sdk::CoreSDK, position: u64) {
     let Some(files) = files_or_log(position) else {
         return;
     };
+    owe_rows(&files, position);
     if let Some(why) = no_job_because(&files, position) {
         log::info!("[econ-proof] position {position}: {why}");
         return;
@@ -122,7 +132,9 @@ pub(crate) fn resolved(core: &crate::sdk::core_sdk::CoreSDK, position: u64) {
     let resolved = match job::own_resolved(position) {
         Ok(resolved) => resolved,
         Err(why) => {
-            log::error!("[econ-proof] the resolved position {position} ({why}): no carry is proven for it");
+            log::error!(
+                "[econ-proof] the resolved position {position} ({why}): no carry is proven for it"
+            );
             return;
         }
     };
@@ -140,7 +152,127 @@ pub(crate) fn resolved(core: &crate::sdk::core_sdk::CoreSDK, position: u64) {
             return;
         }
     };
-    make_job_of(core, files, network, set, position, Err("a resolved SoFi position".into()), Some(resolved));
+    make_job_of(
+        core,
+        files,
+        network,
+        set,
+        position,
+        Err("a resolved SoFi position".into()),
+        Some(resolved),
+    );
+}
+
+/// The head rows at `position`, which this device just admitted, sealed and owed to the storage nodes in its store:
+/// its carry's job publishes them with the carry, and no claim at `position + 1` is submitted before they are read
+/// back ([`gate`]). Sealed now, in the device's own context, while `position` is its head.
+fn owe_rows(files: &store::Files, position: u64) {
+    let owed = crate::sdk::head_rows::seal_head(position)
+        .and_then(|sealed| crate::sdk::head_rows::encode_sealed(&sealed).map_err(|e| e.to_string()))
+        .and_then(|record| {
+            let (genesis, device) = own_ids()?;
+            let at = crate::sdk::head_rows::locator(&genesis, &device, position);
+            store::at(files, |s| s.owe(position, store::OWED_ROWS, &at, &record))
+        });
+    match owed {
+        Ok(()) => log::info!("[econ-proof] the head rows at position {position} are owed"),
+        Err(why) => log::error!("[econ-proof] the head rows at position {position} were not sealed ({why}): the next claim seals them"),
+    }
+}
+
+/// This device's `(genesis, device id)`, from the app's state.
+fn own_ids() -> Result<(engine::D32, engine::D32), String> {
+    let id = |bytes: Option<Vec<u8>>, what: &str| -> Result<engine::D32, String> {
+        let bytes = bytes.ok_or(format!("no {what} yet"))?;
+        engine::D32::try_from(bytes.as_slice()).map_err(|e| format!("the {what}: {e}"))
+    };
+    Ok((
+        id(
+            crate::sdk::app_state::AppState::get_genesis_hash(),
+            "genesis",
+        )?,
+        id(
+            crate::sdk::app_state::AppState::get_device_id(),
+            "device id",
+        )?,
+    ))
+}
+
+/// The one job for `position`, this device's head, made from its store when none ran for it in this store (a process
+/// that stopped between the admission and the job, or before the job ended): as [`admitted`] or [`resolved`] make it.
+/// A position whose job ran already has its verdict, and none is made again.
+pub(crate) fn resume_at(core: &crate::sdk::core_sdk::CoreSDK, position: u64) {
+    let Some(files) = files_or_log(position) else {
+        return;
+    };
+    if let Some(why) = no_job_because(&files, position) {
+        log::info!("[econ-proof] position {position}: {why}");
+        return;
+    }
+    match crate::storage::client_db::economic_lineage::get_admitted_at(position) {
+        Ok(Some(dsm::economic::lineage::AdmittedEconomicPosition::SingleRoot { .. })) => {
+            admitted(core, position)
+        }
+        Ok(Some(dsm::economic::lineage::AdmittedEconomicPosition::ResolvedSofi { .. })) => {
+            resolved(core, position)
+        }
+        Ok(Some(dsm::economic::lineage::AdmittedEconomicPosition::UnresolvedSofi { .. })) => {
+            log::info!(
+                "[econ-proof] position {position} is not resolved yet: no carry is proven for it"
+            )
+        }
+        Ok(None) => log::info!("[econ-proof] this device admitted nothing at {position}"),
+        Err(e) => log::error!(
+            "[econ-proof] the admitted position {position} ({e}): no carry is proven for it"
+        ),
+    }
+}
+
+/// At start, and on each sync: the admitted head's job, when the store holds no carry of it and no job ran for it
+/// ([`resume_at`]). One job per position, never a retry.
+pub(crate) fn resume_head(core: &crate::sdk::core_sdk::CoreSDK) {
+    let head = match crate::storage::client_db::economic_lineage::get_admitted() {
+        Ok(Some(head)) => head.economic_position(),
+        Ok(None) => return,
+        Err(e) => {
+            log::error!("[econ-proof] the admitted head ({e}): no job is resumed");
+            return;
+        }
+    };
+    if head == 0 {
+        return;
+    }
+    let Some(files) = files_or_log(head) else {
+        return;
+    };
+    match store::at(&files, |s| s.carry_of(head)) {
+        Ok(Some(_)) => {}
+        Ok(None) => match successor_step_at(head) {
+            Ok(Some(())) => resume_at(core, head),
+            Ok(None) => log::info!(
+                "[econ-proof] the head {head} is an offline boundary, which no carry covers"
+            ),
+            Err(why) => log::error!("[econ-proof] the head {head}: {why}"),
+        },
+        Err(why) => log::error!("[econ-proof] the store, at the head {head}: {why}"),
+    }
+}
+
+/// Whether `position` of this device is a step a carry is proven of (a successor step, or a resolved SoFi position):
+/// `Some` when it is, `None` for an offline boundary, which no carry covers.
+pub(crate) fn successor_step_at(position: u64) -> Result<Option<()>, String> {
+    use crate::storage::client_db::economic_lineage;
+    match economic_lineage::get_admitted_at(position)
+        .map_err(|e| format!("the admitted position {position}: {e}"))?
+    {
+        Some(dsm::economic::lineage::AdmittedEconomicPosition::SingleRoot { .. }) => {}
+        Some(_) => return Ok(Some(())),
+        None => return Err(format!("this device admitted nothing at {position}")),
+    }
+    let (_, claim) = economic_lineage::get_frozen_root_claim(position)
+        .map_err(|e| format!("the frozen claim at {position}: {e}"))?
+        .ok_or(format!("no frozen claim at {position}"))?;
+    job::successor_claim(position, &claim)
 }
 
 /// This device's store, or why there is none (logged).
@@ -148,7 +280,9 @@ fn files_or_log(position: u64) -> Option<store::Files> {
     match store::Files::of_this_device() {
         Ok(files) => Some(files),
         Err(why) => {
-            log::error!("[econ-proof] the store, at position {position}: {why}; no carry is proven for it");
+            log::error!(
+                "[econ-proof] the store, at position {position}: {why}; no carry is proven for it"
+            );
             None
         }
     }
@@ -163,7 +297,9 @@ fn no_job_because(files: &store::Files, position: u64) -> Option<String> {
     match store::at(files, |s| s.job_verdict(position)) {
         Ok(Some(verdict)) => Some(format!("worked on already ({verdict})")),
         Ok(None) => None,
-        Err(why) => Some(format!("the store cannot be read ({why}); no carry is proven for it")),
+        Err(why) => Some(format!(
+            "the store cannot be read ({why}); no carry is proven for it"
+        )),
     }
 }
 
@@ -190,7 +326,9 @@ fn make_job_of(
     resolved: Option<job::ResolvedOwn>,
 ) {
     let Some(head) = core.device_head() else {
-        log::error!("[econ-proof] no device head at position {position}: no carry is proven for it");
+        log::error!(
+            "[econ-proof] no device head at position {position}: no carry is proven for it"
+        );
         return;
     };
     #[cfg(test)]
@@ -218,6 +356,7 @@ fn make_job_of(
         payer,
         resolved,
         epoch: job::epoch(),
+        admission: job::Admission::Awaited,
     };
     if let Err(why) = job::enqueue(job) {
         log::error!("[econ-proof] position {position} was not queued: {why}");

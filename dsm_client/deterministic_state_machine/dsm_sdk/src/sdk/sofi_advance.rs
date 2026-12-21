@@ -574,7 +574,9 @@ async fn own_root_before(
         },
         crate::sdk::head_rows::OwnPosition::NotAdmitted => None,
         crate::sdk::head_rows::OwnPosition::BeforeHead => {
-            match crate::sdk::economic_registers::own_root_one_hop(*genesis, *device_id, before).await {
+            match crate::sdk::economic_registers::own_root_one_hop(*genesis, *device_id, before)
+                .await
+            {
                 Ok((root, _)) => Some(root.economic_root()),
                 Err(dsm::economic::provenance::PeerLineageFailure::Unresolved(_)) => None,
                 Err(e) => return Err(storage("the register at the position before", e)),
@@ -682,6 +684,7 @@ pub async fn complete_pending_fulfillment(
     accepted: &AcceptedGeneses,
 ) -> Result<Completion, DsmError> {
     let (position, fulfillment_id, standing) = pending_fenced(core)?;
+    parent_published(core, set, position).await?;
     let not_taken = |why: NotTaken| Ok(Completion::NotTaken { position, why });
     let (fulfillment, precommit, preimage) = match pending_objects(set, &fulfillment_id).await? {
         Ok(objects) => objects,
@@ -729,6 +732,7 @@ pub(crate) async fn complete_fulfillment(
     proofs: Option<LegProofs>,
 ) -> Result<Completion, DsmError> {
     let (position, fulfillment_id, standing) = pending_fenced(core)?;
+    parent_published(core, set, position).await?;
     if derive::fulfillment_id(request.fulfillment) != fulfillment_id {
         return Err(refuse(
             "the fulfillment in hand is not the pending position's",
@@ -745,6 +749,19 @@ pub(crate) async fn complete_fulfillment(
         fulfillment_id,
     )
     .await
+}
+
+/// No claim at `q` is submitted before the carry, the history witness and the
+/// head rows at `q - 1` are published and read back (`econ_proof::gate`):
+/// `K_root(q)` takes `C_q` at the install, the trade's claim.
+async fn parent_published(core: &CoreSDK, set: &StorageSet, position: u64) -> Result<(), DsmError> {
+    #[cfg(feature = "econ-proof")]
+    crate::sdk::econ_proof::gate::parent_published(core, set, position)
+        .await
+        .map_err(|why| storage("the parent's carry", why))?;
+    #[cfg(not(feature = "econ-proof"))]
+    log::debug!("[sofi advance] no prover in this build: position {position} of {:?} on set {:?} is not gated", core.device_head().map(|h| h.devid()), set.id());
+    Ok(())
 }
 
 /// The pending position, its fulfillment and this device's standing as its

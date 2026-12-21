@@ -254,7 +254,9 @@ mod tests {
     use super::*;
     use crate::storage::client_db::reset_database_for_tests;
 
-    fn insert_token(row: &crate::storage::client_db::token_registry::TokenRegistryRow) -> anyhow::Result<()> {
+    fn insert_token(
+        row: &crate::storage::client_db::token_registry::TokenRegistryRow,
+    ) -> anyhow::Result<()> {
         let binding = crate::storage::client_db::get_connection()?;
         let conn = binding.lock().expect("lock");
         crate::storage::client_db::token_registry::insert_token_with_conn(&conn, row)

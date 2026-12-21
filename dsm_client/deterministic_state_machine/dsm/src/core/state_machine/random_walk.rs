@@ -13,7 +13,7 @@
 /// helper and used `state.hash[0] as u64` reads that broke after §4.3
 /// state_number deletion. The canonical primitives — generate_seed and
 /// generate_positions — remain and are demonstrated by the unit tests.)
-
+//
 // Implementation of random walk verification algorithms as described in the whitepaper
 pub mod algorithms {
     use crate::types::error::DsmError;

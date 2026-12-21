@@ -78,8 +78,8 @@ use dsm::economic::native_reserve::{
 };
 use dsm::economic::peer_acceptance::acceptance_evidence_addr;
 use dsm::economic::peer_lineage::{
-    peer_root_at, ConditionalPositionResolver, OfflineRecords,
-    PeerEvidenceFetcher, PeerOfflineAccount,
+    peer_root_at, ConditionalPositionResolver, OfflineRecords, PeerEvidenceFetcher,
+    PeerOfflineAccount,
 };
 use dsm::economic::provenance::{PeerLineageFailure, ReserveReleaseWin};
 use dsm::economic::register::{pinned_root_register_members, resolve_root_register_profile, RootCell};
@@ -427,7 +427,9 @@ impl PeerEvidenceFetcher for World {
             .cells
             .iter()
             .filter(|(cell, _)| {
-                cell.genesis() == genesis && cell.device_id() == device_id && cell.economic_position() == position
+                cell.genesis() == genesis
+                    && cell.device_id() == device_id
+                    && cell.economic_position() == position
             })
             .map(|(cell, claim)| {
                 let routed = cell.routed();
@@ -449,7 +451,9 @@ impl PeerEvidenceFetcher for World {
         position: u64,
     ) -> Result<Vec<Vec<u8>>, PeerLineageFailure> {
         // Core's one-hop check of a step (`peer_root_at`) reads no carry; this store publishes none.
-        Err(incomplete(format!("no carry is published in this store, at position {position}")))
+        Err(incomplete(format!(
+            "no carry is published in this store, at position {position}"
+        )))
     }
 
     fn register_cell(&self, cell: &RootCell) -> Result<CellEvidence, PeerLineageFailure> {
@@ -1054,9 +1058,8 @@ fn kept_vector(name: &str, bytes: &[u8]) -> Result<(), String> {
 /// Core accepts it, as it accepts the debit vector's position 2.
 #[test]
 fn core_accepts_the_plain_debit_this_harness_builds() -> Result<(), String> {
-    let (world, trader, step) = debit_at_two(0x72, &Substrate::plain(), |t| {
-        t.id.signs(&era_debit())
-    })?;
+    let (world, trader, step) =
+        debit_at_two(0x72, &Substrate::plain(), |t| t.id.signs(&era_debit()))?;
     assert_eq!(step.successor.len(), SUCCESSOR_BYTES);
     assert_eq!(trader.id.authority.len(), AUTHORITY_BYTES);
     assert_eq!(core_verdict(&world, &trader.id, 2, &step.root), "accepted");
@@ -1104,10 +1107,9 @@ fn core_accepts_a_transfer_whose_own_signature_field_is_not_a_signature() -> Res
         ("zeros", vec![0; SPX_SIGNATURE_BYTES]),
     ];
     for (variant, field) in fields {
-        let (world, trader, step) =
-            debit_at_two(0x72, &Substrate::plain(), |_| {
-                transfer_with(&era_debit(), field.clone(), None)
-            })?;
+        let (world, trader, step) = debit_at_two(0x72, &Substrate::plain(), |_| {
+            transfer_with(&era_debit(), field.clone(), None)
+        })?;
         assert_eq!(
             core_verdict(&world, &trader.id, 2, &step.root),
             "accepted",
@@ -1135,9 +1137,7 @@ fn core_accepts_entropy_of_another_length() -> Result<(), String> {
             entropy,
             ..Substrate::plain()
         };
-        let (world, trader, step) = debit_at_two(0x72, &substrate, |t| {
-            t.id.signs(&era_debit())
-        })?;
+        let (world, trader, step) = debit_at_two(0x72, &substrate, |t| t.id.signs(&era_debit()))?;
         assert_eq!(
             core_verdict(&world, &trader.id, 2, &step.root),
             "accepted",
@@ -1160,9 +1160,7 @@ fn core_accepts_an_encapsulated_part() -> Result<(), String> {
             encapsulated: Some(encapsulated),
             ..Substrate::plain()
         };
-        let (world, trader, step) = debit_at_two(0x72, &substrate, |t| {
-            t.id.signs(&era_debit())
-        })?;
+        let (world, trader, step) = debit_at_two(0x72, &substrate, |t| t.id.signs(&era_debit()))?;
         assert_eq!(
             core_verdict(&world, &trader.id, 2, &step.root),
             "accepted",

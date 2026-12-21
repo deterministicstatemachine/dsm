@@ -24,23 +24,23 @@ pub mod app_cell_flow;
 pub mod authored_objects;
 /// Computed escrow vaults (SoFi §19.10): an outcome a pinned program decides.
 pub mod computed_flow;
-pub mod economic_admission_flow;
-pub mod economic_registers;
 /// The narrowed economic proof through the payment flow (test wallet benchmark, feature `econ-proof`).
 #[cfg(feature = "econ-proof")]
 pub mod econ_proof;
+pub mod economic_admission_flow;
+pub mod economic_registers;
 /// Escrow vaults (SoFi §19.9): stakes released by a canonical verdict.
 pub mod escrow_flow;
 pub mod faucet_claim_flow;
+pub mod head_rows;
 pub mod native_reserve;
 pub mod origin_cell_flow; // offline origin cells (DSM Amendment A39)
-pub mod payer_carries; // a payer's carries, read before its step is accepted (DSM Amendment A47)
 pub mod outcome_programs;
+pub mod payer_carries; // a payer's carries, read before its step is accepted (DSM Amendment A47)
 pub mod payment_finalization; // an admitted payment installed once (DSM Amendment A45)
 pub mod runtime_config;
 pub mod sdk_context;
-pub mod wallet_backup_flow; // a wallet's sealed backups (DSM Amendment A40)
-pub mod head_rows; // a wallet's head leaves, sealed beside its carry, and the restore from them (DSM Amendment A49)
+pub mod wallet_backup_flow; // a wallet's sealed backups (DSM Amendment A40) // a wallet's head leaves, sealed beside its carry, and the restore from them (DSM Amendment A49)
 
 // Re-export SdkContext for convenient access
 pub use sdk_context::SdkContext;

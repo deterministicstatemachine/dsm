@@ -23,7 +23,10 @@ pub fn first() -> Vec<D32> {
 /// that wrote it) and its entry.
 pub fn next(before: &[D32], entry: &Entry) -> Result<Vec<D32>, String> {
     if before.len() != DEPTH {
-        return Err(format!("a history witness of {} siblings, not {DEPTH}", before.len()));
+        return Err(format!(
+            "a history witness of {} siblings, not {DEPTH}",
+            before.len()
+        ));
     }
     let q = entry.position;
     let n = q.checked_add(1).ok_or("a position past every position")?;
@@ -47,14 +50,21 @@ pub fn next(before: &[D32], entry: &Entry) -> Result<Vec<D32>, String> {
 /// The nodes on `entry.position`'s path, from its leaf up, with its leaf written, from its siblings `before`.
 pub fn path(before: &[D32], entry: &Entry) -> Result<Vec<D32>, String> {
     if before.len() != DEPTH {
-        return Err(format!("a history witness of {} siblings, not {DEPTH}", before.len()));
+        return Err(format!(
+            "a history witness of {} siblings, not {DEPTH}",
+            before.len()
+        ));
     }
     let q = entry.position;
     let mut path = Vec::with_capacity(DEPTH);
     let mut cur = leaf(entry);
     for (l, s) in before.iter().enumerate() {
         path.push(cur);
-        cur = if (q >> l).is_multiple_of(2) { node(&cur, s) } else { node(s, &cur) };
+        cur = if (q >> l).is_multiple_of(2) {
+            node(&cur, s)
+        } else {
+            node(s, &cur)
+        };
     }
     Ok(path)
 }
@@ -78,16 +88,30 @@ pub fn to_bytes(siblings: &[D32]) -> Vec<u8> {
 
 pub fn from_bytes(bytes: &[u8]) -> Result<Vec<D32>, String> {
     if bytes.len() != 32 * DEPTH {
-        return Err(format!("a history witness of {} bytes, not {}", bytes.len(), 32 * DEPTH));
+        return Err(format!(
+            "a history witness of {} bytes, not {}",
+            bytes.len(),
+            32 * DEPTH
+        ));
     }
     let (siblings, rest) = bytes.as_chunks::<32>();
     if !rest.is_empty() {
-        return Err(format!("a history witness with {} bytes past its last sibling", rest.len()));
+        return Err(format!(
+            "a history witness with {} bytes past its last sibling",
+            rest.len()
+        ));
     }
     Ok(siblings.to_vec())
 }
 
 /// The entry a carry's statement names.
 pub fn entry_of(s: &econ_aggregation::EconomicStatement) -> Entry {
-    Entry { network: s.network, genesis: s.genesis, device: s.device, position: s.position, claim: s.claim, root: s.root }
+    Entry {
+        network: s.network,
+        genesis: s.genesis,
+        device: s.device,
+        position: s.position,
+        claim: s.claim,
+        root: s.root,
+    }
 }

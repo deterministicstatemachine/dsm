@@ -2502,6 +2502,9 @@ impl AppRouterImpl {
         if request.push_pending {
             self.push_owed(&mut report, &storage_endpoints, &device_id_b32, path)
                 .await;
+            // The head's carry job, when the process stopped before one ran for it.
+            #[cfg(feature = "econ-proof")]
+            crate::sdk::econ_proof::resume_head(&self.core_sdk);
         }
         if let Some(why) = report.inbox_incomplete.take() {
             return Err(report.stop(why));

@@ -1785,6 +1785,19 @@ async fn finish_locked(
             coords.post_economic_root,
             validated.economic_root(),
         );
+        // No claim at `q` is submitted before the carry, the history witness and the head rows at `q - 1` are
+        // published and read back (`econ_proof::gate`): a restore of a head lost before its own went out stands on
+        // them. A claim registered already was submitted already.
+        if pending.state < EconomicAdmissionState::Registered {
+            crate::sdk::econ_proof::gate::parent_published(core, set, pending.economic_position)
+                .await
+                .map_err(|why| {
+                    storage_err(
+                        "the parent's carry",
+                        format!("{why} — the admission stays held for resume"),
+                    )
+                })?;
+        }
     }
     // The claim goes along the root cell's route, leader first. The route's
     // seed takes the root this device validated at `q - 1`, so nothing about
@@ -2272,7 +2285,9 @@ pub(crate) struct RecipientAdmissionPrereqs {
 }
 
 /// How a refusal of the sender's lineage refuses the transfer.
-fn sender_lineage_refusal(e: dsm::economic::provenance::PeerLineageFailure) -> PrevalidationRefusal {
+fn sender_lineage_refusal(
+    e: dsm::economic::provenance::PeerLineageFailure,
+) -> PrevalidationRefusal {
     use dsm::economic::provenance::PeerLineageFailure;
     match e {
         PeerLineageFailure::Invalid(m) => {

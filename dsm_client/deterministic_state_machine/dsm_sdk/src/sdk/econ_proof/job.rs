@@ -82,6 +82,27 @@ pub struct Job {
     /// For a resolved SoFi position: what its one proof reads, captured when Core admitted it.
     pub resolved: Option<ResolvedOwn>,
     pub epoch: u64,
+    /// How the position's admission is known to the job.
+    pub admission: Admission,
+}
+
+/// How a job knows its position was admitted with the claim and root it proves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admission {
+    /// This device is admitting it: the job keeps and publishes nothing until Core admits it ([`signal_admitted`]),
+    /// and reads what others publish as often as the schedule allows.
+    Awaited,
+    /// A restore: Core's one-hop check established the claim and root final at the position before the job was made,
+    /// and the carry is bound to exactly them. Nothing is waited on, and each record is read once.
+    Established,
+}
+
+/// How many times a job reads a record it waits on: `scheduled` while its admission is awaited, once in a restore.
+fn reads_at_most(job: &Job, scheduled: u64) -> u64 {
+    match job.admission {
+        Admission::Awaited => scheduled,
+        Admission::Established => 1,
+    }
 }
 
 /// A resolved SoFi position of this device as Core admitted it: what its proof reads, and the root and claim entry
@@ -102,18 +123,30 @@ pub fn own_resolved(position: u64) -> Result<ResolvedOwn, String> {
     let (root, claim_entry) = match economic_lineage::get_admitted_at(position)
         .map_err(|e| format!("the admitted position {position}: {e}"))?
     {
-        Some(AdmittedEconomicPosition::ResolvedSofi { selected_root, claim_entry, .. }) => (selected_root, claim_entry),
-        Some(_) => return Err(format!("position {position} is not a resolved SoFi position")),
+        Some(AdmittedEconomicPosition::ResolvedSofi {
+            selected_root,
+            claim_entry,
+            ..
+        }) => (selected_root, claim_entry),
+        Some(_) => {
+            return Err(format!(
+                "position {position} is not a resolved SoFi position"
+            ))
+        }
         None => return Err(format!("this device admitted nothing at {position}")),
     };
     let held = economic_lineage::get_resolved_claim(position)
         .map_err(|e| format!("the resolved claim at {position}: {e}"))?
         .ok_or(format!("no resolved claim recorded at {position}"))?;
     if dsm::storage_cell::entry_digest(&held) != claim_entry {
-        return Err(format!("the resolved claim at {position} is not the one admitted there"));
+        return Err(format!(
+            "the resolved claim at {position} is not the one admitted there"
+        ));
     }
-    let decoded = dsm::sofi::wire::AuthorizedSofiResolutionClaim::decode(&held).map_err(|e| format!("C_q at {position}: {e:?}"))?;
-    let precommit = dsm::sofi::wire::TraderPrecommitBody::decode(decoded.precommit()).map_err(|e| format!("P at {position}: {e:?}"))?;
+    let decoded = dsm::sofi::wire::AuthorizedSofiResolutionClaim::decode(&held)
+        .map_err(|e| format!("C_q at {position}: {e:?}"))?;
+    let precommit = dsm::sofi::wire::TraderPrecommitBody::decode(decoded.precommit())
+        .map_err(|e| format!("P at {position}: {e:?}"))?;
     let parent = position.checked_sub(1).ok_or("a resolved position at 0")?;
     let parent_envelope = match economic_lineage::get_admitted_at(parent)
         .map_err(|e| format!("the admitted position {parent}: {e}"))?
@@ -128,10 +161,22 @@ pub fn own_resolved(position: u64) -> Result<ResolvedOwn, String> {
         Some(AdmittedEconomicPosition::UnresolvedSofi { .. }) => {
             return Err(format!("the parent position {parent} is unresolved"))
         }
-        None => return Err(format!("this device admitted nothing at the parent position {parent}")),
+        None => {
+            return Err(format!(
+                "this device admitted nothing at the parent position {parent}"
+            ))
+        }
     };
     let realized = *precommit.realize_root() == root;
-    Ok(ResolvedOwn { raw: engine::RawResolved { held, parent_envelope, realized }, root, claim_entry })
+    Ok(ResolvedOwn {
+        raw: engine::RawResolved {
+            held,
+            parent_envelope,
+            realized,
+        },
+        root,
+        claim_entry,
+    })
 }
 
 /// What Core kept of a payer whose debit this device accepted: the payer's root and accepted claim at the debit, and
@@ -153,8 +198,11 @@ static QUEUES: Mutex<BTreeMap<PathBuf, mpsc::Sender<Job>>> = Mutex::new(BTreeMap
 /// Every position queued or being worked on, by store: a resumed admission that finishes again is not queued twice.
 static QUEUED: Mutex<BTreeSet<(PathBuf, u64)>> = Mutex::new(BTreeSet::new());
 /// Admitted positions, with the root and claim each was admitted with, for the job waiting on it.
-static ADMITTED: Mutex<BTreeMap<(PathBuf, u64), Result<(D32, D32), String>>> = Mutex::new(BTreeMap::new());
+static ADMITTED: Mutex<BTreeMap<(PathBuf, u64), Result<(D32, D32), String>>> =
+    Mutex::new(BTreeMap::new());
 static ADMITTED_NOTICE: Condvar = Condvar::new();
+/// Notified each time a job ends, for whoever waits on a position to be no longer queued ([`wait_unqueued`]).
+static FINISHED_NOTICE: Condvar = Condvar::new();
 /// Jobs queued and not waiting on their admission, of the current epoch.
 static RUNNABLE: AtomicU64 = AtomicU64::new(0);
 /// Jobs of an earlier epoch are let go unworked (a test process pointing at a new fleet).
@@ -235,6 +283,20 @@ fn finished(job: &Job) {
     if current(job) {
         RUNNABLE.fetch_sub(1, Ordering::SeqCst);
     }
+    FINISHED_NOTICE.notify_all();
+}
+
+/// Waits until `position` of the device whose store is `files` is neither queued nor being worked on. Every job ends:
+/// each wait inside one is bounded ([`ADMISSION_WAITS`], [`FETCH_ATTEMPTS`], [`RESERVE_READ_ATTEMPTS`]).
+pub fn wait_unqueued(files: &store::Files, position: u64) {
+    let key = (files.db.clone(), position);
+    let mut queued = held(&QUEUED);
+    while queued.contains(&key) {
+        queued = match FINISHED_NOTICE.wait(queued) {
+            Ok(queued) => queued,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+    }
 }
 
 /// Every job of the current epoch is done or waiting on its admission, and every record a job kept is taken by the
@@ -283,7 +345,9 @@ pub fn withhold(device: D32) {
 /// Whether the test device `device` makes no carries.
 #[cfg(test)]
 pub fn withheld(device: &D32) -> Option<&'static str> {
-    held(&WITHHELD).contains(device).then_some("this test device makes no carries")
+    held(&WITHHELD)
+        .contains(device)
+        .then_some("this test device makes no carries")
 }
 
 /// A test process points the SDK at a new fleet: every job of the old one is let go (a job proving finishes its proof
@@ -299,6 +363,7 @@ pub fn abandon_all() {
     *held(&FAILING_PUBLISHES) = 0;
     RUNNABLE.store(0, Ordering::SeqCst);
     ADMITTED_NOTICE.notify_all();
+    FINISHED_NOTICE.notify_all();
 }
 
 fn run_queue(receive: mpsc::Receiver<Job>) {
@@ -346,7 +411,9 @@ fn run_queue(receive: mpsc::Receiver<Job>) {
         crate::host::post_event(PROOF_BUSY_TOPIC, &[0]);
         // The job's freed heap goes back to the system now, not at the next proof.
         if let Err(why) = super::memory::release_free() {
-            log::info!("[econ-proof] after position {position} the free pages were not released: {why}");
+            log::info!(
+                "[econ-proof] after position {position} the free pages were not released: {why}"
+            );
         }
         native_since = meter::snapshot();
         match outcome {
@@ -440,29 +507,57 @@ impl Retry {
             return None;
         }
         self.misses = self.misses.saturating_add(1);
-        log::info!("[econ-proof] {} records still owed after retry {}: {}", still.len(), self.misses, still.join("; "));
+        log::info!(
+            "[econ-proof] {} records still owed after retry {}: {}",
+            still.len(),
+            self.misses,
+            still.join("; ")
+        );
         Some(self)
     }
 }
 
 /// One record put to the members and its address appended under its locator: taken when at least one member took
 /// both.
-async fn publish_record(set: &crate::sdk::storage_set::StorageSet, owed: &store::Owed) -> Result<(), String> {
+async fn publish_record(
+    set: &crate::sdk::storage_set::StorageSet,
+    owed: &store::Owed,
+) -> Result<(), String> {
     #[cfg(test)]
     {
         let mut failing = held(&FAILING_PUBLISHES);
         if *failing > 0 {
             *failing -= 1;
-            return Err(format!("the {} at position {} was not published (a test's unreachable fleet)", owed.what, owed.position));
+            return Err(format!(
+                "the {} at position {} was not published (a test's unreachable fleet)",
+                owed.what, owed.position
+            ));
         }
     }
     let published = match owed.what.as_str() {
         store::OWED_CARRY => transport::publish(set, &owed.locator, &owed.record).await,
         store::OWED_OBJECTS => transport::publish_objects(set, &owed.locator, &owed.record).await,
         store::OWED_WITNESS => transport::publish_witness(set, &owed.locator, &owed.record).await,
-        other => return Err(format!("a record of unknown kind {other} at position {}", owed.position)),
+        store::OWED_ROWS => {
+            let sealed = crate::sdk::head_rows::decode_sealed(&owed.record)
+                .map_err(|e| format!("the owed rows at position {}: {e}", owed.position))?;
+            return crate::sdk::head_rows::publish(set, &owed.locator, &sealed)
+                .await
+                .map_err(|e| format!("publishing the rows at position {}: {e}", owed.position));
+        }
+        other => {
+            return Err(format!(
+                "a record of unknown kind {other} at position {}",
+                owed.position
+            ))
+        }
     }
-    .map_err(|e| format!("publishing the {} at position {}: {e}", owed.what, owed.position))?;
+    .map_err(|e| {
+        format!(
+            "publishing the {} at position {}: {e}",
+            owed.what, owed.position
+        )
+    })?;
     log::info!(
         "[econ-proof] published position={} what={} bytes={} members_took_object={} members_took_index={}",
         owed.position,
@@ -472,7 +567,10 @@ async fn publish_record(set: &crate::sdk::storage_set::StorageSet, owed: &store:
         published.took_index
     );
     if published.took_object == 0 || published.took_index == 0 {
-        return Err(format!("no member took the {} at position {} or its index entry", owed.what, owed.position));
+        return Err(format!(
+            "no member took the {} at position {} or its index entry",
+            owed.what, owed.position
+        ));
     }
     Ok(())
 }
@@ -485,18 +583,33 @@ fn publish_each(
     files: &store::Files,
     records: &[store::Owed],
 ) -> Vec<String> {
-    let results = runtime.block_on(futures::future::join_all(records.iter().map(|owed| publish_record(set, owed))));
+    runtime.block_on(publish_once(set, files, records))
+}
+
+/// [`publish_each`], from async code: each of `records` published once, at once.
+pub async fn publish_once(
+    set: &crate::sdk::storage_set::StorageSet,
+    files: &store::Files,
+    records: &[store::Owed],
+) -> Vec<String> {
+    let results =
+        futures::future::join_all(records.iter().map(|owed| publish_record(set, owed))).await;
     let mut still = Vec::new();
     for (owed, result) in records.iter().zip(results) {
         let kept = match result {
             Ok(()) => store::at(files, |s| s.paid(owed.position, &owed.what)),
             Err(why) => {
                 still.push(why);
-                store::at(files, |s| s.owe(owed.position, &owed.what, &owed.locator, &owed.record))
+                store::at(files, |s| {
+                    s.owe(owed.position, &owed.what, &owed.locator, &owed.record)
+                })
             }
         };
         if let Err(why) = kept {
-            still.push(format!("the store did not record the {} at position {}: {why}", owed.what, owed.position));
+            still.push(format!(
+                "the store did not record the {} at position {}: {why}",
+                owed.what, owed.position
+            ));
         }
     }
     still
@@ -519,30 +632,38 @@ fn publish_kept(job: &Job, records: Vec<store::Owed>) -> String {
 /// restore), and the history witness for the next position kept with it, owed under the witness locator: a restore
 /// takes the head carry and that witness, folded to the carry's history, and reads no earlier position.
 fn own_records(job: &Job, record: Vec<u8>) -> Result<Vec<store::Owed>, String> {
-    let next = job.position.checked_add(1).ok_or("a position past every position")?;
+    let next = job
+        .position
+        .checked_add(1)
+        .ok_or("a position past every position")?;
     let witness = store::at(&job.store, |s| s.history_for(next))?
         .ok_or(format!("no history witness kept for position {next}"))?;
-    Ok(vec![
-        store::Owed {
-            position: job.position,
-            what: store::OWED_CARRY.to_string(),
-            locator: transport::locator(&job.genesis, &job.device, job.position),
-            record,
-        },
-        store::Owed {
-            position: job.position,
-            what: store::OWED_WITNESS.to_string(),
-            locator: transport::witness_locator(&job.genesis, &job.device, job.position),
-            record: witness,
-        },
-    ])
+    // The head's sealed rows, owed when Core admitted the position, go out with its carry.
+    let rows = store::at(&job.store, |s| s.owed())?
+        .into_iter()
+        .filter(|owed| owed.position == job.position && owed.what == store::OWED_ROWS);
+    Ok(rows
+        .chain([
+            store::Owed {
+                position: job.position,
+                what: store::OWED_CARRY.to_string(),
+                locator: transport::locator(&job.genesis, &job.device, job.position),
+                record,
+            },
+            store::Owed {
+                position: job.position,
+                what: store::OWED_WITNESS.to_string(),
+                locator: transport::witness_locator(&job.genesis, &job.device, job.position),
+                record: witness,
+            },
+        ])
+        .collect())
 }
-
 
 /// What a job came to: a row for the position, or let go with no verdict (its position not admitted in time, or a new
 /// fleet), so that a later admission of the position makes its job again.
 pub enum Outcome {
-    Row(MetricsRow),
+    Row(Box<MetricsRow>),
     LetGo(String),
 }
 
@@ -574,7 +695,7 @@ fn run(job: &Job, ready: &Result<(), String>, native_since: &meter::Snapshot) ->
         Err(why) => {
             let mut row = MetricsRow::new("unknown", job.position);
             row.reason = format!("the engines are not the pinned ones: {why}");
-            Outcome::Row(row)
+            Outcome::Row(Box::new(row))
         }
     };
     drop(scope);
@@ -608,9 +729,18 @@ impl Own {
     fn claim_ref(&self) -> D32 {
         dsm::economic::claim_envelope::economic_root_claim_envelope_digest(&self.claim)
     }
+
+    /// The position's transition witness, as its manifest names it.
+    pub fn witness(&self) -> &dsm::economic::witness::EconomicTransitionWitness {
+        &self.witness_decoded
+    }
 }
 
-fn artifact(namespace: dsm::crypto::domain::TaggedHashDomain<'static>, inner: &D32, what: &str) -> Result<Vec<u8>, String> {
+fn artifact(
+    namespace: dsm::crypto::domain::TaggedHashDomain<'static>,
+    inner: &D32,
+    what: &str,
+) -> Result<Vec<u8>, String> {
     let key = crate::sdk::economic_registers::immutable_object_key_for_inner(namespace, inner);
     crate::storage::client_db::frozen_publication_artifact::get_artifact(&key)
         .map_err(|e| format!("{what}: {e}"))?
@@ -618,13 +748,38 @@ fn artifact(namespace: dsm::crypto::domain::TaggedHashDomain<'static>, inner: &D
         .ok_or(format!("{what} is not frozen on this device"))
 }
 
+/// Whether the claim this device froze at `position` (`claim`) registers a successor step, by the substrate its frozen
+/// manifest names: `Some` for a successor step, `None` for an offline boundary.
+pub fn successor_claim(position: u64, claim: &[u8]) -> Result<Option<()>, String> {
+    let (decoded, _) = econ_vault_step::econ::claim(claim)
+        .map_err(|e| format!("the claim at {position}: {e:?}"))?;
+    let manifest = artifact(
+        tags::TAG_DSM_ECONOMIC_ADMISSION_MANIFEST,
+        &decoded.manifest_addr,
+        "the manifest",
+    )?;
+    match dsm::economic::decode::decode_admission_manifest(&manifest)
+        .map_err(|e| format!("the manifest at {position}: {e:?}"))?
+        .substrate
+    {
+        dsm::economic::claim::AdmissionSubstrate::DsmSuccessor { .. } => Ok(Some(())),
+        dsm::economic::claim::AdmissionSubstrate::OfflineBoundary { .. } => Ok(None),
+    }
+}
+
 /// The root and claim reference this device admitted at `position`.
 pub fn single_root(position: u64) -> Result<(D32, D32), String> {
     match crate::storage::client_db::economic_lineage::get_admitted_at(position)
         .map_err(|e| format!("the admitted position {position}: {e}"))?
     {
-        Some(AdmittedEconomicPosition::SingleRoot { economic_root, claim_ref, .. }) => Ok((economic_root, claim_ref)),
-        Some(_) => Err(format!("position {position} is a conditional position, which the carry does not cover")),
+        Some(AdmittedEconomicPosition::SingleRoot {
+            economic_root,
+            claim_ref,
+            ..
+        }) => Ok((economic_root, claim_ref)),
+        Some(_) => Err(format!(
+            "position {position} is a conditional position, which the carry does not cover"
+        )),
         None => Err(format!("this device admitted nothing at {position}")),
     }
 }
@@ -637,9 +792,9 @@ pub fn root_at(position: u64) -> Result<D32, String> {
     {
         Some(AdmittedEconomicPosition::SingleRoot { economic_root, .. }) => Ok(economic_root),
         Some(AdmittedEconomicPosition::ResolvedSofi { selected_root, .. }) => Ok(selected_root),
-        Some(AdmittedEconomicPosition::UnresolvedSofi { .. }) => {
-            Err(format!("position {position} is a SoFi position that selected no root: nothing extends it"))
-        }
+        Some(AdmittedEconomicPosition::UnresolvedSofi { .. }) => Err(format!(
+            "position {position} is a SoFi position that selected no root: nothing extends it"
+        )),
         None => Err(format!("this device admitted nothing at {position}")),
     }
 }
@@ -652,7 +807,9 @@ pub fn own_admitted(position: u64) -> Result<Own, String> {
     let claim_ref = dsm::economic::claim_envelope::economic_root_claim_envelope_digest(&claim);
     let (root, admitted_ref) = single_root(position)?;
     if admitted_ref != claim_ref {
-        return Err(format!("the frozen claim at {position} is not the one admitted there"));
+        return Err(format!(
+            "the frozen claim at {position} is not the one admitted there"
+        ));
     }
     let root_prev = match position.checked_sub(1) {
         Some(0) | None => econ_vault_step::econ::empty_root(),
@@ -664,33 +821,101 @@ pub fn own_admitted(position: u64) -> Result<Own, String> {
 /// The position's objects from its frozen claim (`claim`, the exact bytes it registers), the root it installs and
 /// the root before it: what Core validated, before the position is admitted.
 pub fn own_frozen(position: u64, claim: Vec<u8>, root: D32, root_prev: D32) -> Result<Own, String> {
-    let (decoded, _) = econ_vault_step::econ::claim(&claim).map_err(|e| format!("the claim at {position}: {e:?}"))?;
-    let manifest = artifact(tags::TAG_DSM_ECONOMIC_ADMISSION_MANIFEST, &decoded.manifest_addr, "the manifest")?;
+    own_from(position, claim, root, root_prev, artifact, |commit| {
+        crate::storage::client_db::token_registry::load_policy_verified(commit)
+            .map_err(|e| format!("the token policy store at {position}: {e}"))
+    })
+}
+
+/// The position's objects from the claim Core accepted there (`claim`, the exact bytes the register holds), each
+/// object read from the storage nodes by the address the claim and its manifest name, bytes that re-hash to it: what
+/// a restore proves a head's carry from. A token creation's policy is read the same way, by its commit, when proven.
+pub fn own_fetched(
+    set: &crate::sdk::storage_set::StorageSet,
+    runtime: &tokio::runtime::Handle,
+    position: u64,
+    claim: Vec<u8>,
+    root: D32,
+    root_prev: D32,
+) -> Result<Own, String> {
+    let fetch =
+        |namespace: dsm::crypto::domain::TaggedHashDomain<'static>, inner: &D32, what: &str| {
+            runtime
+                .block_on(crate::sdk::storage_io::fetch_immutable(
+                    set, namespace, inner,
+                ))
+                .map_err(|e| format!("{what}: {e}"))?
+                .ok_or(format!("{what}: no member holds it"))
+        };
+    own_from(position, claim, root, root_prev, fetch, |_| Ok(None))
+}
+
+fn own_from(
+    position: u64,
+    claim: Vec<u8>,
+    root: D32,
+    root_prev: D32,
+    artifact: impl Fn(
+        dsm::crypto::domain::TaggedHashDomain<'static>,
+        &D32,
+        &str,
+    ) -> Result<Vec<u8>, String>,
+    policy_held: impl Fn(&D32) -> Result<Option<Vec<u8>>, String>,
+) -> Result<Own, String> {
+    let (decoded, _) = econ_vault_step::econ::claim(&claim)
+        .map_err(|e| format!("the claim at {position}: {e:?}"))?;
+    let manifest = artifact(
+        tags::TAG_DSM_ECONOMIC_ADMISSION_MANIFEST,
+        &decoded.manifest_addr,
+        "the manifest",
+    )?;
     let manifest_decoded = dsm::economic::decode::decode_admission_manifest(&manifest)
         .map_err(|e| format!("the manifest at {position}: {e:?}"))?;
-    let witness = artifact(tags::TAG_DSM_ECONOMIC_TRANSITION_WITNESS_OBJ, &manifest_decoded.transition_witness_addr, "the witness")?;
-    let witness_decoded =
-        dsm::economic::decode::decode_transition_witness(&witness).map_err(|e| format!("the witness at {position}: {e:?}"))?;
+    let witness = artifact(
+        tags::TAG_DSM_ECONOMIC_TRANSITION_WITNESS_OBJ,
+        &manifest_decoded.transition_witness_addr,
+        "the witness",
+    )?;
+    let witness_decoded = dsm::economic::decode::decode_transition_witness(&witness)
+        .map_err(|e| format!("the witness at {position}: {e:?}"))?;
     let successor_addr = match manifest_decoded.substrate {
         dsm::economic::claim::AdmissionSubstrate::DsmSuccessor { evidence_addr } => evidence_addr,
         dsm::economic::claim::AdmissionSubstrate::OfflineBoundary { .. } => {
-            return Err(format!("position {position} is not a successor step, which the carry does not cover"))
+            return Err(format!(
+                "position {position} is not a successor step, which the carry does not cover"
+            ))
         }
     };
-    let successor = artifact(tags::TAG_DSM_ECONOMIC_SUCCESSOR_EVIDENCE, &successor_addr, "the successor evidence")?;
-    let authority = artifact(tags::TAG_DSM_ECONOMIC_AUTHORITY_EVIDENCE, &manifest_decoded.authority_evidence_addr, "the authority evidence")?;
+    let successor = artifact(
+        tags::TAG_DSM_ECONOMIC_SUCCESSOR_EVIDENCE,
+        &successor_addr,
+        "the successor evidence",
+    )?;
+    let authority = artifact(
+        tags::TAG_DSM_ECONOMIC_AUTHORITY_EVIDENCE,
+        &manifest_decoded.authority_evidence_addr,
+        "the authority evidence",
+    )?;
     let created = match witness_decoded.credit_sources.as_slice() {
         [CreditSource::GenesisRelease(_)] => {
             let commit = econ_vault_step::econ::create_witness(&witness)
                 .map_err(|e| format!("the creation's witness at {position}: {e:?}"))?
                 .policy_commit;
-            let held = crate::storage::client_db::token_registry::load_policy_verified(&commit)
-                .map_err(|e| format!("the token policy store at {position}: {e}"))?;
-            Some((commit, held))
+            Some((commit, policy_held(&commit)?))
         }
         _ => None,
     };
-    Ok(Own { claim, manifest, witness, witness_decoded, successor, authority, root, root_prev, created })
+    Ok(Own {
+        claim,
+        manifest,
+        witness,
+        witness_decoded,
+        successor,
+        authority,
+        root,
+        root_prev,
+        created,
+    })
 }
 
 /// For a credit of a peer's debit, the payer's carry Core accepted the debit through in this process; None for any
@@ -699,10 +924,12 @@ pub fn payer_held(own: &Result<Own, String>) -> Option<Result<PayerHeld, String>
     let Ok(own) = own else {
         return None;
     };
-    let [CreditSource::ValidatedPeerDebit(src)] = own.witness_decoded.credit_sources.as_slice() else {
+    let [CreditSource::ValidatedPeerDebit(src)] = own.witness_decoded.credit_sources.as_slice()
+    else {
         return None;
     };
-    let (genesis, device, position) = (src.peer_genesis, src.peer_devid, src.peer_economic_position);
+    let (genesis, device, position) =
+        (src.peer_genesis, src.peer_devid, src.peer_economic_position);
     Some(
         crate::sdk::payer_carries::accepted_carry(&genesis, &device, position)
             .map(|accepted| PayerHeld {
@@ -720,6 +947,9 @@ pub fn payer_held(own: &Result<Own, String>) -> Option<Result<PayerHeld, String>
 /// Waits until the job's position is admitted, and checks it was admitted with the claim and root the job proved.
 /// Let go when it is not admitted in time or the fleet changed: no verdict is recorded for it.
 fn wait_admitted(job: &Job, own: &Own) -> Result<(), Stop> {
+    if job.admission == Admission::Established {
+        return Ok(());
+    }
     let key = (job.store.db.clone(), job.position);
     let mut admitted = held(&ADMITTED);
     let mut parked = 0u64;
@@ -760,7 +990,10 @@ fn wait_admitted(job: &Job, own: &Own) -> Result<(), Stop> {
 }
 
 fn parent_carry(job: &Job) -> Result<Option<Node>, String> {
-    let prev = job.position.checked_sub(1).ok_or("position 0 has no step")?;
+    let prev = job
+        .position
+        .checked_sub(1)
+        .ok_or("position 0 has no step")?;
     if prev == 0 {
         return Ok(None);
     }
@@ -769,7 +1002,9 @@ fn parent_carry(job: &Job) -> Result<Option<Node>, String> {
             Some((role, verdict, reason)) => format!("its row: {role} {verdict} {reason}"),
             None => "no row: no job worked on it on this device".into(),
         };
-        return Err(format!("no carry at the parent position {prev} ({row}): every later carry rests on it"));
+        return Err(format!(
+            "no carry at the parent position {prev} ({row}): every later carry rests on it"
+        ));
     };
     engine::decode_node(&bytes).map(Some)
 }
@@ -784,10 +1019,18 @@ fn history_for(job: &Job) -> Result<Vec<D32>, String> {
 }
 
 /// Keeps this device's checked carry at the job's position and the history witness for the next.
-fn keep(job: &Job, kind: &str, carry: &Node, witness: &[D32], s: &econ_aggregation::EconomicStatement) -> Result<u64, String> {
+fn keep(
+    job: &Job,
+    kind: &str,
+    carry: &Node,
+    witness: &[D32],
+    s: &econ_aggregation::EconomicStatement,
+) -> Result<u64, String> {
     let node = engine::encode_node(carry)?;
     let next = history::next(witness, &history::entry_of(s))?;
-    store::at(&job.store, |st| st.put_carry(job.position, kind, &node, &history::to_bytes(&next)))?;
+    store::at(&job.store, |st| {
+        st.put_carry(job.position, kind, &node, &history::to_bytes(&next))
+    })?;
     Ok(node.len() as u64)
 }
 
@@ -801,23 +1044,60 @@ fn prove(job: &Job) -> Outcome {
         Err(why) => {
             let mut row = MetricsRow::new("unknown", position);
             row.reason = why.clone();
-            return Outcome::Row(row);
+            return Outcome::Row(Box::new(row));
         }
     };
     let sources = &own.witness_decoded.credit_sources;
     if sources.len() > 1 {
-        return Outcome::Row(uncovered(position, format!("a position with {} credit sources", sources.len())));
+        return Outcome::Row(Box::new(uncovered(
+            position,
+            format!("a position with {} credit sources", sources.len()),
+        )));
     }
     match sources.first().cloned() {
-        None if dsm::economic::payer_carry::carries_sofi_operation(&own.successor) => sofi(job, own),
+        None if dsm::economic::payer_carry::carries_sofi_operation(&own.successor) => {
+            sofi(job, own)
+        }
         None => match own_debit(job, own) {
             Ok(()) => debit(job, own),
-            Err(why) => Outcome::Row(uncovered(position, format!("no credit source and not a debit or a burn ({why})"))),
+            Err(why) => Outcome::Row(Box::new(uncovered(
+                position,
+                format!("no credit source and not a debit or a burn ({why})"),
+            ))),
         },
-        Some(CreditSource::ValidatedPeerDebit(src)) => credit(job, own, src.peer_genesis, src.peer_devid, src.peer_economic_position),
+        Some(CreditSource::ValidatedPeerDebit(src)) => credit(
+            job,
+            own,
+            src.peer_genesis,
+            src.peer_devid,
+            src.peer_economic_position,
+        ),
         Some(CreditSource::NativeReserveRelease(src)) => faucet(job, own, &src),
         Some(CreditSource::GenesisRelease(_)) => creation(job, own),
-        Some(other) => Outcome::Row(uncovered(position, format!("a credit source of class {:#06x}", other.class()))),
+        Some(other) => Outcome::Row(Box::new(uncovered(
+            position,
+            format!("a credit source of class {:#06x}", other.class()),
+        ))),
+    }
+}
+
+/// Proves the job's carry now, on the calling thread, keeps and publishes it, and records its row: a restore's one
+/// step ([`Admission::Established`]). Its verdict, or why it was let go.
+pub fn prove_established(job: &Job) -> Result<(), String> {
+    match prove(job) {
+        Outcome::Row(row) => {
+            store::at(&job.store, |s| s.record(&row))?;
+            match row.verdict {
+                Verdict::Pass => Ok(()),
+                Verdict::Fail => Err(format!(
+                    "the carry at position {}: {} {}",
+                    job.position,
+                    row.verdict.as_str(),
+                    row.reason
+                )),
+            }
+        }
+        Outcome::LetGo(why) => Err(format!("the carry at position {}: {why}", job.position)),
     }
 }
 
@@ -834,7 +1114,9 @@ fn uncovered(position: u64, what: String) -> MetricsRow {
 /// signatures).
 fn own_debit(job: &Job, own: &Own) -> Result<(), String> {
     let raw = raw_step(job, own);
-    econ_vault_step::econ::debit_step_unsigned(&raw.inputs()?).map(|_| ()).map_err(|e| format!("Core's debit: {e:?}"))
+    econ_vault_step::econ::debit_step_unsigned(&raw.inputs()?)
+        .map(|_| ())
+        .map_err(|e| format!("Core's debit: {e:?}"))
 }
 
 fn raw_step(job: &Job, own: &Own) -> RawStep {
@@ -882,7 +1164,12 @@ fn debit(job: &Job, own: &Own) -> Outcome {
         // The carry and the debit's objects go out together: the payee accepts the debit through the carry and
         // proves its credit from both.
         let objects_at = transport::objects_locator(&job.genesis, &job.device, position);
-        let objects = store::Owed { position, what: store::OWED_OBJECTS.to_string(), locator: objects_at, record: objects };
+        let objects = store::Owed {
+            position,
+            what: store::OWED_OBJECTS.to_string(),
+            locator: objects_at,
+            record: objects,
+        };
         let mut records = own_records(job, record)?;
         records.push(objects);
         row.reason = publish_kept(job, records);
@@ -892,7 +1179,13 @@ fn debit(job: &Job, own: &Own) -> Outcome {
     settle(row, outcome)
 }
 
-fn credit(job: &Job, own: &Own, payer_genesis: D32, payer_device: D32, payer_position: u64) -> Outcome {
+fn credit(
+    job: &Job,
+    own: &Own,
+    payer_genesis: D32,
+    payer_device: D32,
+    payer_position: u64,
+) -> Outcome {
     let position = job.position;
     let mut row = MetricsRow::new("payee", position);
     row.peer_device = Some(payer_device);
@@ -907,8 +1200,12 @@ fn credit(job: &Job, own: &Own, payer_genesis: D32, payer_device: D32, payer_pos
             Some(Err(why)) => return Err(Stop::Fail(why.clone())),
             None => return Err("the state Core kept of the payer was not captured".into()),
         };
-        if (held.genesis, held.device, held.position) != (payer_genesis, payer_device, payer_position) {
-            return Err("the payer state captured is of another debit than the credit's source".into());
+        if (held.genesis, held.device, held.position)
+            != (payer_genesis, payer_device, payer_position)
+        {
+            return Err(
+                "the payer state captured is of another debit than the credit's source".into(),
+            );
         }
         let native = NativeDebit {
             network: job.network.clone(),
@@ -920,23 +1217,33 @@ fn credit(job: &Job, own: &Own, payer_genesis: D32, payer_device: D32, payer_pos
             claim_ref: held.claim_ref,
         };
         let objects_at = transport::objects_locator(&payer_genesis, &payer_device, payer_position);
-        log::info!("[econ-proof] fetch-start payee position={position} payer_position={payer_position}");
+        log::info!(
+            "[econ-proof] fetch-start payee position={position} payer_position={payer_position}"
+        );
         let (payer_debit, objects_len) = fetch_bound(
             job,
             &mut row,
-            || job.runtime.block_on(transport::objects_candidates(&job.set, &objects_at)),
+            || {
+                job.runtime
+                    .block_on(transport::objects_candidates(&job.set, &objects_at))
+            },
             |objects, row| {
                 log::info!("[econ-proof] check-start payee position={position} payer-objects");
                 let checked = bind::check_payer_objects(objects, &native);
                 log::info!("[econ-proof] check-end payee position={position} payer-objects");
                 if let Err(why) = &checked {
-                    log::info!("[econ-proof] payee position={position} payer objects refused: {why}");
+                    log::info!(
+                        "[econ-proof] payee position={position} payer objects refused: {why}"
+                    );
                     row.payer_carry_verified = Some(Check::Refused);
                 }
                 checked
             },
         )?;
-        log::info!("[econ-proof] fetch-end payee position={position} attempts={}", row.fetch_attempts);
+        log::info!(
+            "[econ-proof] fetch-end payee position={position} attempts={}",
+            row.fetch_attempts
+        );
         let raw = RawCredit {
             genesis: job.genesis,
             device: job.device,
@@ -957,14 +1264,19 @@ fn credit(job: &Job, own: &Own, payer_genesis: D32, payer_device: D32, payer_pos
                 let (carry, _) = bind::decode_carry(record)?;
                 row.payer_carry_verified = Some(Check::Held);
                 carry_len = record.len();
-                log::info!("[econ-proof] payee position={position} extends the carry Core accepted");
+                log::info!(
+                    "[econ-proof] payee position={position} extends the carry Core accepted"
+                );
                 return Ok(carry);
             }
             log::info!("[econ-proof] carry-wait-start payee position={position}");
             let (carry, len) = fetch_bound(
                 job,
                 &mut row,
-                || job.runtime.block_on(transport::candidates(&job.set, &locator)),
+                || {
+                    job.runtime
+                        .block_on(transport::candidates(&job.set, &locator))
+                },
                 |carry, row| {
                     log::info!("[econ-proof] check-start payee position={position} payer-carry");
                     let checked = bind::check_payer_carry(carry, &native, &payer_debit);
@@ -973,11 +1285,21 @@ fn credit(job: &Job, own: &Own, payer_genesis: D32, payer_device: D32, payer_pos
                     checked.map(|()| carry.clone())
                 },
             )?;
-            log::info!("[econ-proof] carry-wait-end payee position={position} attempts={}", row.fetch_attempts);
+            log::info!(
+                "[econ-proof] carry-wait-end payee position={position} attempts={}",
+                row.fetch_attempts
+            );
             carry_len = len;
             Ok(carry)
         };
-        let carry = engine::prove_credit(&raw, &payer_debit, payer_carry, parent.as_ref(), &witness, &mut rec)?;
+        let carry = engine::prove_credit(
+            &raw,
+            &payer_debit,
+            payer_carry,
+            parent.as_ref(),
+            &witness,
+            &mut rec,
+        )?;
         row.bundle_bytes = (objects_len + carry_len) as u64;
         // Nothing of the position is kept before it is admitted, as it was proven.
         wait_admitted(job, own)?;
@@ -999,15 +1321,22 @@ fn creation(job: &Job, own: &Own) -> Outcome {
     let mut row = MetricsRow::new("creator", position);
     let mut rec = Recorder::new(format!("creator position={position}"));
     let outcome = (|| -> Result<(), Stop> {
-        let (commit, held) = own.created.as_ref().ok_or("the creation's token was not captured")?;
+        let (commit, held) = own
+            .created
+            .as_ref()
+            .ok_or("the creation's token was not captured")?;
         let parent = parent_carry(job)?;
         let witness = history_for(job)?;
         // The anchored policy: as this device adopted it, else read by its commit from the storage nodes. Either way
         // the creation's proof re-hashes it to the commit and parses it as Core does.
         let policy = match held {
             Some(bytes) => bytes.clone(),
-            None => crate::sdk::economic_registers::anchored_policy_bytes(&job.set, commit, &job.runtime)
-                .map_err(|e| format!("the token's anchored policy: {e:?}"))?,
+            None => crate::sdk::economic_registers::anchored_policy_bytes(
+                &job.set,
+                commit,
+                &job.runtime,
+            )
+            .map_err(|e| format!("the token's anchored policy: {e:?}"))?,
         };
         let raw = raw_step(job, own);
         let carry = engine::prove_create(&raw, &policy, parent.as_ref(), &witness, &mut rec)?;
@@ -1058,10 +1387,13 @@ fn resolved(job: &Job, r: &ResolvedOwn) -> Outcome {
     let mut row = MetricsRow::new("resolved", position);
     let mut rec = Recorder::new(format!("resolved position={position}"));
     let outcome = (|| -> Result<(), Stop> {
-        let parent = parent_carry(job)?.ok_or("a resolved SoFi position at the register's first position")?;
+        let parent = parent_carry(job)?
+            .ok_or("a resolved SoFi position at the register's first position")?;
         let witness = history_for(job)?;
         let carry = engine::prove_resolved(&r.raw, &parent, &witness, &mut rec)?;
-        resolved_admitted(position, r)?;
+        if job.admission == Admission::Awaited {
+            resolved_admitted(position, r)?;
+        }
         let native = NativeOwn {
             set_id: job.set.id(),
             genesis: job.genesis,
@@ -1085,12 +1417,14 @@ fn resolved_admitted(position: u64, r: &ResolvedOwn) -> Result<(), String> {
     match crate::storage::client_db::economic_lineage::get_admitted_at(position)
         .map_err(|e| format!("the admitted position {position}: {e}"))?
     {
-        Some(AdmittedEconomicPosition::ResolvedSofi { selected_root, claim_entry, .. })
-            if (selected_root, claim_entry) == (r.root, r.claim_entry) =>
-        {
-            Ok(())
-        }
-        Some(_) => Err(format!("position {position} was admitted with another claim or root than the one proven")),
+        Some(AdmittedEconomicPosition::ResolvedSofi {
+            selected_root,
+            claim_entry,
+            ..
+        }) if (selected_root, claim_entry) == (r.root, r.claim_entry) => Ok(()),
+        Some(_) => Err(format!(
+            "position {position} was admitted with another claim or root than the one proven"
+        )),
         None => Err(format!("this device admitted nothing at {position}")),
     }
 }
@@ -1105,7 +1439,8 @@ fn faucet(job: &Job, own: &Own, src: &CreditSourceNativeReserveRelease) -> Outco
         let (network, set_id, set) = (&job.network, job.set.id(), &job.set);
         let g = src.generation;
         let top = g.checked_sub(1).ok_or("a release at generation 0")?;
-        let r0 = crate::sdk::native_reserve::genesis_state(network).map_err(|e| format!("R_0: {e}"))?;
+        let r0 =
+            crate::sdk::native_reserve::genesis_state(network).map_err(|e| format!("R_0: {e}"))?;
         if r0.storage_set_id() != &set_id {
             return Err("R_0 commits another register set than the wallet's".into());
         }
@@ -1120,19 +1455,32 @@ fn faucet(job: &Job, own: &Own, src: &CreditSourceNativeReserveRelease) -> Outco
         // Forward only: each next release as Core reads it final at its parent's successor cell.
         let mut release_g = Vec::new();
         for n in from.saturating_add(1)..=g {
-            let state = r0.at_generation(n - 1, step).map_err(|e| format!("R_{}: {e}", n - 1))?;
+            let state = r0
+                .at_generation(n - 1, step)
+                .map_err(|e| format!("R_{}: {e}", n - 1))?;
             let (release, child) = final_successor(job, set, &state, n - 1)?;
             let envelope = release.envelope_bytes;
-            if n == g && dsm::economic::native_reserve::release_evidence_addr(&envelope) != src.release_evidence_addr {
-                return Err(format!("the release final at generation {g} is not the one this claim names").into());
+            if n == g
+                && dsm::economic::native_reserve::release_evidence_addr(&envelope)
+                    != src.release_evidence_addr
+            {
+                return Err(format!(
+                    "the release final at generation {g} is not the one this claim names"
+                )
+                .into());
             }
             let rc = engine::extend_reserve(parent.as_ref(), &envelope, &siblings, &mut rec)?;
             let c = engine::reserve_carry_of(&rc)?;
             if (c.generation, c.root, c.step) != (n, child.root(), *child.predecessor()) {
-                return Err(format!("RC_{n} is not the reserve state Core read at generation {n}").into());
+                return Err(
+                    format!("RC_{n} is not the reserve state Core read at generation {n}").into(),
+                );
             }
             let next = history::next(&siblings, &c.entry())?;
-            let bundle = transport::encode_reserve_bundle(&transport::ReserveBundle { carry: rc.clone(), siblings: next.clone() })?;
+            let bundle = transport::encode_reserve_bundle(&transport::ReserveBundle {
+                carry: rc.clone(),
+                siblings: next.clone(),
+            })?;
             let published = job
                 .runtime
                 .block_on(transport::publish_reserve(set, &set_id, n, &bundle))
@@ -1158,7 +1506,14 @@ fn faucet(job: &Job, own: &Own, src: &CreditSourceNativeReserveRelease) -> Outco
         let own_parent = parent_carry(job)?;
         let witness = history_for(job)?;
         let raw = raw_step(job, own);
-        let carry = engine::prove_faucet(&raw, &release_g, &reserve, own_parent.as_ref(), &witness, &mut rec)?;
+        let carry = engine::prove_faucet(
+            &raw,
+            &release_g,
+            &reserve,
+            own_parent.as_ref(),
+            &witness,
+            &mut rec,
+        )?;
         // Nothing of the position is kept before it is admitted, as it was proven.
         wait_admitted(job, own)?;
         let s = own_check(&carry, &native_own(job, own), "faucet", &mut row)?;
@@ -1175,20 +1530,34 @@ fn faucet(job: &Job, own: &Own, src: &CreditSourceNativeReserveRelease) -> Outco
 /// address (the child's predecessor step).
 fn reserve_cell(read: &SuccessorRead) -> ReserveCell {
     match read {
-        SuccessorRead::Final { child, .. } => ReserveCell::Final { child_root: child.root(), release_addr: *child.predecessor() },
-        SuccessorRead::LeaderHeld { child, .. } => {
-            ReserveCell::LeaderHeld { child_root: child.root(), release_addr: *child.predecessor() }
-        }
+        SuccessorRead::Final { child, .. } => ReserveCell::Final {
+            child_root: child.root(),
+            release_addr: *child.predecessor(),
+        },
+        SuccessorRead::LeaderHeld { child, .. } => ReserveCell::LeaderHeld {
+            child_root: child.root(),
+            release_addr: *child.predecessor(),
+        },
         SuccessorRead::Open => ReserveCell::Open,
         SuccessorRead::Unavailable(_) => ReserveCell::Unavailable,
     }
 }
 
-fn read_cell(job: &Job, set: &crate::sdk::storage_set::StorageSet, state: &NativeReserveState) -> ReserveCell {
-    match job.runtime.block_on(crate::sdk::native_reserve::read_successor(set, state)) {
+fn read_cell(
+    job: &Job,
+    set: &crate::sdk::storage_set::StorageSet,
+    state: &NativeReserveState,
+) -> ReserveCell {
+    match job
+        .runtime
+        .block_on(crate::sdk::native_reserve::read_successor(set, state))
+    {
         Ok(read) => reserve_cell(&read),
         Err(e) => {
-            log::info!("[econ-proof] reserve cell of generation {} unread: {e}", state.generation());
+            log::info!(
+                "[econ-proof] reserve cell of generation {} unread: {e}",
+                state.generation()
+            );
             ReserveCell::Unavailable
         }
     }
@@ -1203,22 +1572,34 @@ fn final_successor(
     generation: u64,
 ) -> Result<(VerifiedRelease, NativeReserveState), String> {
     let mut last = String::new();
-    for attempt in 1..=RESERVE_READ_ATTEMPTS {
+    let attempts = reads_at_most(job, RESERVE_READ_ATTEMPTS);
+    for attempt in 1..=attempts {
         if !current(job) {
             return Err("the SDK points at another fleet".into());
         }
-        match job.runtime.block_on(crate::sdk::native_reserve::read_successor(set, state)) {
+        match job
+            .runtime
+            .block_on(crate::sdk::native_reserve::read_successor(set, state))
+        {
             Ok(SuccessorRead::Final { release, child }) => return Ok((*release, child)),
-            Ok(SuccessorRead::Open) => return Err(format!("R_{generation}'s successor cell is open: no release succeeds it")),
-            Ok(SuccessorRead::LeaderHeld { .. }) => last = "held at the leader, not final yet".into(),
+            Ok(SuccessorRead::Open) => {
+                return Err(format!(
+                    "R_{generation}'s successor cell is open: no release succeeds it"
+                ))
+            }
+            Ok(SuccessorRead::LeaderHeld { .. }) => {
+                last = "held at the leader, not final yet".into()
+            }
             Ok(SuccessorRead::Unavailable(missing)) => last = format!("unavailable ({missing:?})"),
             Err(e) => last = format!("unread ({e})"),
         }
-        if attempt < RESERVE_READ_ATTEMPTS {
+        if attempt < attempts {
             std::thread::sleep(FETCH_SPACING);
         }
     }
-    Err(format!("R_{generation}'s successor cell after {RESERVE_READ_ATTEMPTS} reads: {last}"))
+    Err(format!(
+        "R_{generation}'s successor cell after {attempts} reads: {last}"
+    ))
 }
 
 /// The newest reserve carry published at a generation from `top` down (at most [`RESERVE_CATCH_UP_AT_MOST`] of them)
@@ -1240,7 +1621,10 @@ fn reserve_base(
     let mut reasons: Vec<String> = Vec::new();
     for generation in (lowest..=top).rev() {
         row.fetch_attempts += 1;
-        let found = match job.runtime.block_on(transport::reserve_candidates(set, set_id, generation)) {
+        let found = match job
+            .runtime
+            .block_on(transport::reserve_candidates(set, set_id, generation))
+        {
             Ok(found) => found,
             Err(e) => {
                 reasons.push(format!("generation {generation}: reading the locator: {e}"));
@@ -1248,7 +1632,12 @@ fn reserve_base(
             }
         };
         row.candidates_read += found.read as u64;
-        reasons.extend(found.passed_over.into_iter().map(|why| format!("generation {generation}: {why}")));
+        reasons.extend(
+            found
+                .passed_over
+                .into_iter()
+                .map(|why| format!("generation {generation}: {why}")),
+        );
         for b in found.bundles {
             match authenticate_reserve(job, set, set_id, r0, &b.carry) {
                 Ok(c) => return Ok(Some((b.carry, c, b.siblings))),
@@ -1263,7 +1652,11 @@ fn reserve_base(
     reasons.dedup();
     Err(format!(
         "no reserve carry to extend at generations {lowest}..={top}{}",
-        if reasons.is_empty() { String::new() } else { format!(": {}", reasons.join("; ")) }
+        if reasons.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", reasons.join("; "))
+        }
     ))
 }
 
@@ -1279,10 +1672,15 @@ fn authenticate_reserve(
 ) -> Result<econ_vault_step::reserve::Carry, String> {
     let c = engine::reserve_carry_of(carry)?;
     let cells = reserve_cells_to_read(&c).ok_or("a reserve carry at generation 0")?;
-    let parent = r0.at_generation(cells.parent.0, cells.parent.1).map_err(|e| format!("R_{}: {e}", cells.parent.0))?;
-    let head = r0.at_generation(cells.head.0, cells.head.1).map_err(|e| format!("R_{}: {e}", cells.head.0))?;
+    let parent = r0
+        .at_generation(cells.parent.0, cells.parent.1)
+        .map_err(|e| format!("R_{}: {e}", cells.parent.0))?;
+    let head = r0
+        .at_generation(cells.head.0, cells.head.1)
+        .map_err(|e| format!("R_{}: {e}", cells.head.0))?;
     let mut last = String::new();
-    for attempt in 1..=RESERVE_READ_ATTEMPTS {
+    let attempts = reads_at_most(job, RESERVE_READ_ATTEMPTS);
+    for attempt in 1..=attempts {
         if !current(job) {
             return Err("the SDK points at another fleet".into());
         }
@@ -1296,11 +1694,11 @@ fn authenticate_reserve(
             Ok(ReserveHead::Unavailable) => last = "a cell is unavailable".into(),
             Err(refused) => return Err(format!("refused as the reserve's state: {refused:?}")),
         }
-        if attempt < RESERVE_READ_ATTEMPTS {
+        if attempt < attempts {
             std::thread::sleep(FETCH_SPACING);
         }
     }
-    Err(format!("its cells after {RESERVE_READ_ATTEMPTS} reads: {last}"))
+    Err(format!("its cells after {attempts} reads: {last}"))
 }
 
 /// This device's carry checked against its native post-state (the proof verified, then bound), with the check's
@@ -1311,9 +1709,15 @@ fn own_check(
     role: &str,
     row: &mut MetricsRow,
 ) -> Result<econ_aggregation::EconomicStatement, String> {
-    log::info!("[econ-proof] check-start {role} position={} own-carry", native.position);
+    log::info!(
+        "[econ-proof] check-start {role} position={} own-carry",
+        native.position
+    );
     let checked = bind::check_own_carry(carry, native);
-    log::info!("[econ-proof] check-end {role} position={} own-carry", native.position);
+    log::info!(
+        "[econ-proof] check-end {role} position={} own-carry",
+        native.position
+    );
     row.own_carry_verified = Some(Check::of(&checked));
     checked
 }
@@ -1327,7 +1731,7 @@ fn settle(mut row: MetricsRow, outcome: Result<(), Stop>) -> Outcome {
         }
         Err(Stop::LetGo(why)) => return Outcome::LetGo(why),
     }
-    Outcome::Row(row)
+    Outcome::Row(Box::new(row))
 }
 
 /// The first record under a locator that binds (`bind`), with its size, read up to `FETCH_ATTEMPTS` times (`read`).
@@ -1339,7 +1743,8 @@ fn fetch_bound<T, R>(
     mut bind: impl FnMut(&T, &mut MetricsRow) -> Result<R, String>,
 ) -> Result<(R, usize), String> {
     let mut reasons: Vec<String> = Vec::new();
-    for attempt in 1..=FETCH_ATTEMPTS {
+    let attempts = reads_at_most(job, FETCH_ATTEMPTS);
+    for attempt in 1..=attempts {
         if !current(job) {
             return Err("the SDK points at another fleet".into());
         }
@@ -1357,14 +1762,17 @@ fn fetch_bound<T, R>(
             }
             Err(e) => reasons.push(format!("reading the locator: {e}")),
         }
-        if attempt < FETCH_ATTEMPTS {
+        if attempt < attempts {
             std::thread::sleep(FETCH_SPACING);
         }
     }
     reasons.dedup();
     Err(if reasons.is_empty() {
-        format!("the payer's record is missing: nothing under its locator after {FETCH_ATTEMPTS} reads")
+        format!("the payer's record is missing: nothing under its locator after {attempts} reads")
     } else {
-        format!("no bound payer record after {FETCH_ATTEMPTS} reads: {}", reasons.join("; "))
+        format!(
+            "no bound payer record after {attempts} reads: {}",
+            reasons.join("; ")
+        )
     })
 }

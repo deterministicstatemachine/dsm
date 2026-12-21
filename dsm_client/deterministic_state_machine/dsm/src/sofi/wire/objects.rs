@@ -236,7 +236,10 @@ pub enum ParentClaimRef {
     /// root cell holds, `F` under its one signature and the `P` it names, by
     /// that value's storage-cell entry digest (schema 2, DSM Amendment A48).
     /// A body id alone does not name `F`'s signature.
-    Conditional { fulfillment_id: D32, claim_entry: D32 },
+    Conditional {
+        fulfillment_id: D32,
+        claim_entry: D32,
+    },
 }
 
 impl ParentClaimRef {

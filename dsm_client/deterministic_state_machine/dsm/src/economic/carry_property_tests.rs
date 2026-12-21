@@ -168,8 +168,9 @@ fn step(position: u64, pre: [u8; 32], post: [u8; 32]) -> Step {
     .expect("a claim body");
     let claim = crate::economic::claim_envelope::sign_economic_root_claim(&body, &d.sk)
         .expect("the payer signs its claim");
-    let verified_claim = crate::economic::claim_envelope::decode_and_verify_economic_root_claim(&claim)
-        .expect("the claim verifies");
+    let verified_claim =
+        crate::economic::claim_envelope::decode_and_verify_economic_root_claim(&claim)
+            .expect("the claim verifies");
     Step {
         registered: RegisteredEconomicRoot::from_verified_single_root(&verified_claim),
         manifest,
@@ -252,6 +253,8 @@ fn a_claim_repeating_the_paying_step_at_the_next_position_is_never_accepted() {
             (root_2, root_1),
             "the repeated step starts from the root before the payment, not from the paying root"
         ),
-        other => panic!("the paying step repeated at the next position is never accepted: {other:?}"),
+        other => {
+            panic!("the paying step repeated at the next position is never accepted: {other:?}")
+        }
     }
 }

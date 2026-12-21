@@ -16,9 +16,11 @@ use crate::sdk::storage_node_sdk::{IndexRead, SetClient};
 use crate::sdk::storage_set::StorageSet;
 
 /// The carry record's object namespace.
-pub const NS_BUNDLE: TaggedHashDomain<'static> = TaggedHashDomain::from_static(b"DSM/economic-proof/carry-record/v2");
+pub const NS_BUNDLE: TaggedHashDomain<'static> =
+    TaggedHashDomain::from_static(b"DSM/economic-proof/carry-record/v2");
 /// The index namespace the carry record's address is appended under.
-pub const NS_LOCATOR: TaggedHashDomain<'static> = TaggedHashDomain::from_static(b"DSM/economic-proof/carry-locator/v2");
+pub const NS_LOCATOR: TaggedHashDomain<'static> =
+    TaggedHashDomain::from_static(b"DSM/economic-proof/carry-locator/v2");
 
 /// Candidates read under one locator, at most.
 pub const CANDIDATES_AT_MOST: usize = 8;
@@ -29,7 +31,12 @@ pub fn locator(genesis: &[u8; 32], device: &[u8; 32], position: u64) -> [u8; 32]
 }
 
 /// The locator of `(genesis, device, position)` in the index namespace `ns`.
-pub fn locator_in(ns: TaggedHashDomain<'static>, genesis: &[u8; 32], device: &[u8; 32], position: u64) -> [u8; 32] {
+pub fn locator_in(
+    ns: TaggedHashDomain<'static>,
+    genesis: &[u8; 32],
+    device: &[u8; 32],
+    position: u64,
+) -> [u8; 32] {
     let mut h = dsm::crypto::blake3::dsm_domain_hasher(ns);
     h.update(genesis);
     h.update(device);
@@ -46,28 +53,44 @@ pub struct Read {
 }
 
 /// The candidates under `locator` in the index namespace `index`.
-pub async fn read_under(set: &StorageSet, index: TaggedHashDomain<'static>, locator: &[u8; 32]) -> Result<Read, DsmError> {
+pub async fn read_under(
+    set: &StorageSet,
+    index: TaggedHashDomain<'static>,
+    locator: &[u8; 32],
+) -> Result<Read, DsmError> {
     let client = SetClient::new(set)?;
-    let reads = client.read_index_after(index.source_bytes(), locator, &[], CANDIDATES_AT_MOST).await;
-    let merged: Vec<Option<dsm::sofi::storage::MemberIndex>> =
-        reads.iter().map(|read| read.as_ref().map(IndexRead::member_index)).collect();
+    let reads = client
+        .read_index_after(index.source_bytes(), locator, &[], CANDIDATES_AT_MOST)
+        .await;
+    let merged: Vec<Option<dsm::sofi::storage::MemberIndex>> = reads
+        .iter()
+        .map(|read| read.as_ref().map(IndexRead::member_index))
+        .collect();
     let addrs = match dsm::sofi::storage::merge_index_reads(&merged) {
         dsm::sofi::storage::IndexCandidates::Candidates { addrs, .. } => addrs,
         dsm::sofi::storage::IndexCandidates::Unavailable => {
-            return Err(DsmError::storage("no member answered the locator's index", None::<std::io::Error>))
+            return Err(DsmError::storage(
+                "no member answered the locator's index",
+                None::<std::io::Error>,
+            ))
         }
     };
     let mut candidates = Vec::new();
     let mut passed_over = Vec::new();
     for addr in addrs.iter().take(CANDIDATES_AT_MOST) {
         match dsm::sofi::storage::judge(addr, &client.get_immutable(addr).await) {
-            dsm::sofi::storage::Candidate::Stored(bytes) | dsm::sofi::storage::Candidate::Seen(bytes) => {
-                candidates.push(bytes)
+            dsm::sofi::storage::Candidate::Stored(bytes)
+            | dsm::sofi::storage::Candidate::Seen(bytes) => candidates.push(bytes),
+            dsm::sofi::storage::Candidate::Unestablished => {
+                passed_over.push("no member served its bytes".into())
             }
-            dsm::sofi::storage::Candidate::Unestablished => passed_over.push("no member served its bytes".into()),
         }
     }
-    Ok(Read { candidates, read: addrs.len().min(CANDIDATES_AT_MOST), passed_over })
+    Ok(Read {
+        candidates,
+        read: addrs.len().min(CANDIDATES_AT_MOST),
+        passed_over,
+    })
 }
 
 /// The carry records published for the payer's debit at `position`, unjudged.
@@ -79,40 +102,18 @@ pub async fn payer_carries(
 ) -> Result<Vec<Vec<u8>>, DsmError> {
     #[cfg(test)]
     carry_reads::note(genesis, device, position);
-    Ok(read_under(set, NS_LOCATOR, &locator(genesis, device, position)).await?.candidates)
-}
-
-/// Every payer carry this process read, by the payer's genesis, device and debit position: the one object of a payer's
-/// a receiver reads before it reads anything else of the payer. Observation for tests.
-#[cfg(test)]
-pub(crate) mod carry_reads {
-    use std::sync::Mutex;
-
-    type Coordinates = ([u8; 32], [u8; 32], u64);
-
-    static READ: Mutex<Vec<Coordinates>> = Mutex::new(Vec::new());
-
-    fn read() -> std::sync::MutexGuard<'static, Vec<Coordinates>> {
-        match READ.lock() {
-            Ok(read) => read,
-            Err(poisoned) => poisoned.into_inner(),
-        }
-    }
-
-    pub(crate) fn note(genesis: &[u8; 32], device: &[u8; 32], position: u64) {
-        read().push((*genesis, *device, position));
-    }
-
-    /// The carry reads since the last take, in order, and forget them.
-    pub(crate) fn take() -> Vec<Coordinates> {
-        std::mem::take(&mut *read())
-    }
+    Ok(
+        read_under(set, NS_LOCATOR, &locator(genesis, device, position))
+            .await?
+            .candidates,
+    )
 }
 
 /// The carries Core accepted, kept for the step they covered so the payee's own credit proof extends the very carry
 /// Core accepted (`econ_proof`) and never verifies those bytes again. In memory only: a carry kept here decides
 /// nothing; acceptance is Core's, from the carry it was given.
-static ACCEPTED: std::sync::Mutex<Vec<dsm::economic::payer_carry::AcceptedCarry>> = std::sync::Mutex::new(Vec::new());
+static ACCEPTED: std::sync::Mutex<Vec<dsm::economic::payer_carry::AcceptedCarry>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// Carries kept at most: the payments a payee has yet to prove its credit for.
 const ACCEPTED_KEPT: usize = 64;
@@ -127,7 +128,9 @@ pub fn keep_accepted(accepted: &[dsm::economic::payer_carry::AcceptedCarry]) {
         Err(poisoned) => poisoned.into_inner(),
     };
     for carry in accepted {
-        kept.retain(|k| (k.genesis, k.device, k.position) != (carry.genesis, carry.device, carry.position));
+        kept.retain(|k| {
+            (k.genesis, k.device, k.position) != (carry.genesis, carry.device, carry.position)
+        });
         kept.push(carry.clone());
     }
     let over = kept.len().saturating_sub(ACCEPTED_KEPT);
@@ -159,5 +162,35 @@ pub fn accepted_carry(
         Ok(kept) => kept,
         Err(poisoned) => poisoned.into_inner(),
     };
-    kept.iter().rev().find(|k| (&k.genesis, &k.device, k.position) == (genesis, device, position)).cloned()
+    kept.iter()
+        .rev()
+        .find(|k| (&k.genesis, &k.device, k.position) == (genesis, device, position))
+        .cloned()
+}
+
+/// Every payer carry this process read, by the payer's genesis, device and debit position: the one object of a payer's
+/// a receiver reads before it reads anything else of the payer. Observation for tests.
+#[cfg(test)]
+pub(crate) mod carry_reads {
+    use std::sync::Mutex;
+
+    type Coordinates = ([u8; 32], [u8; 32], u64);
+
+    static READ: Mutex<Vec<Coordinates>> = Mutex::new(Vec::new());
+
+    fn read() -> std::sync::MutexGuard<'static, Vec<Coordinates>> {
+        match READ.lock() {
+            Ok(read) => read,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    pub(crate) fn note(genesis: &[u8; 32], device: &[u8; 32], position: u64) {
+        read().push((*genesis, *device, position));
+    }
+
+    /// The carry reads since the last take, in order, and forget them.
+    pub(crate) fn take() -> Vec<Coordinates> {
+        std::mem::take(&mut *read())
+    }
 }

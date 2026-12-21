@@ -80,8 +80,8 @@ use dsm::economic::native_reserve::{
     ReleaseSource, ReserveLineage, ERA_FAUCET_PAYOUT,
 };
 use dsm::economic::peer_lineage::{
-    peer_root_at, ConditionalPositionResolver, OfflineRecords,
-    PeerEvidenceFetcher, PeerOfflineAccount,
+    peer_root_at, ConditionalPositionResolver, OfflineRecords, PeerEvidenceFetcher,
+    PeerOfflineAccount,
 };
 use dsm::economic::provenance::{PeerLineageFailure, ReserveReleaseWin};
 use dsm::economic::register::{pinned_root_register_members, resolve_root_register_profile, RootCell};
@@ -403,7 +403,9 @@ impl PeerEvidenceFetcher for World {
             .cells
             .iter()
             .filter(|(cell, _)| {
-                cell.genesis() == genesis && cell.device_id() == device_id && cell.economic_position() == position
+                cell.genesis() == genesis
+                    && cell.device_id() == device_id
+                    && cell.economic_position() == position
             })
             .map(|(cell, claim)| {
                 let routed = cell.routed();
@@ -425,7 +427,9 @@ impl PeerEvidenceFetcher for World {
         position: u64,
     ) -> Result<Vec<Vec<u8>>, PeerLineageFailure> {
         // Core's one-hop check of a step (`peer_root_at`) reads no carry; this store publishes none.
-        Err(incomplete(format!("no carry is published in this store, at position {position}")))
+        Err(incomplete(format!(
+            "no carry is published in this store, at position {position}"
+        )))
     }
 
     fn register_cell(&self, cell: &RootCell) -> Result<CellEvidence, PeerLineageFailure> {

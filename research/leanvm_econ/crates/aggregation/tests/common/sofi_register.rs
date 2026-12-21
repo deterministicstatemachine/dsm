@@ -7,8 +7,6 @@ use isa::{Prover, Stats};
 use lean_vm_core::StableProver;
 use vault_step::econ::{self, StepInputs};
 use vault_step::econ_final_program as efp;
-use vault_step::spx::PK_BYTES;
-use vault_step::successor_stream as stream;
 
 type D32 = [u8; 32];
 type Fields = std::collections::BTreeMap<&'static str, &'static [u8]>;

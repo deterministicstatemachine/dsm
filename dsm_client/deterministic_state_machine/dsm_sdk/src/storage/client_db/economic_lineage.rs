@@ -56,7 +56,10 @@ pub fn discard_frozen_root_claim_with_conn(
 /// The frozen root-claim envelope for one position, exact bytes.
 pub fn get_frozen_root_claim(economic_position: u64) -> Result<Option<([u8; 32], Vec<u8>)>> {
     #[cfg(feature = "econ-proof")]
-    crate::sdk::econ_proof::meter::own_read(economic_position, "economic_lineage::get_frozen_root_claim");
+    crate::sdk::econ_proof::meter::own_read(
+        economic_position,
+        "economic_lineage::get_frozen_root_claim",
+    );
     let binding = get_connection()?;
     let conn = binding.lock().unwrap_or_else(|p| p.into_inner());
     let row = conn
@@ -446,7 +449,16 @@ pub fn record_admitted_with_conn(
              void_root = excluded.void_root,
              claim_ref = excluded.claim_ref,
              claim_entry = excluded.claim_entry",
-        params![position, kind, root, fulfillment, realize, void, claim_ref, claim_entry],
+        params![
+            position,
+            kind,
+            root,
+            fulfillment,
+            realize,
+            void,
+            claim_ref,
+            claim_entry
+        ],
     )?;
     record_admitted_history_with_conn(tx, admitted)?;
     tx.execute("DELETE FROM economic_leaf_cache", [])?;
@@ -466,7 +478,11 @@ pub fn record_admitted_with_conn(
 /// one hop when it is asked for, never written at restore.
 /// A resolved SoFi position's claim `C_q` (`held`, the exact bytes `K_root(q)` holds), recorded in the transaction
 /// that admits the position at `economic_position`.
-pub fn record_resolved_claim_with_conn(tx: &Transaction<'_>, economic_position: u64, held: &[u8]) -> Result<()> {
+pub fn record_resolved_claim_with_conn(
+    tx: &Transaction<'_>,
+    economic_position: u64,
+    held: &[u8],
+) -> Result<()> {
     let position =
         i64::try_from(economic_position).map_err(|e| anyhow!("position overflow: {e}"))?;
     tx.execute(
@@ -510,7 +526,16 @@ fn record_admitted_history_with_conn(
              void_root = excluded.void_root,
              claim_ref = excluded.claim_ref,
              claim_entry = excluded.claim_entry",
-        params![position, kind, root, fulfillment, realize, void, claim_ref, claim_entry],
+        params![
+            position,
+            kind,
+            root,
+            fulfillment,
+            realize,
+            void,
+            claim_ref,
+            claim_entry
+        ],
     )?;
     Ok(())
 }
@@ -586,7 +611,16 @@ fn admitted_row(admitted: &AdmittedEconomicPosition) -> Result<AdmittedColumns<'
             None,
         ),
     };
-    Ok((position, kind, root, fulfillment, realize, void, claim_ref, claim_entry))
+    Ok((
+        position,
+        kind,
+        root,
+        fulfillment,
+        realize,
+        void,
+        claim_ref,
+        claim_entry,
+    ))
 }
 
 /// Load the cached leaves: `(leaf_key, leaf_value, state CCB bytes)`.
@@ -1136,5 +1170,4 @@ mod admitted_row_tests {
         );
         assert_eq!(held_ek_step(&other, &addr).expect("read"), None);
     }
-
 }

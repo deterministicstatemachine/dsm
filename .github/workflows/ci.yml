@@ -964,7 +964,7 @@ jobs:
         # them on a device yet.
         working-directory: dsm_client/deterministic_state_machine
         run: |
-          DSM_PROTO_ROOT="$GITHUB_WORKSPACE/proto" cargo ndk -t arm64-v8a --platform 23 \
+          DSM_PROTO_ROOT="$GITHUB_WORKSPACE/proto" cargo ndk -t arm64-v8a --platform 26 \
             test --no-run --release --locked --package dsm_sdk --features=jni,bluetooth --lib
 
       - name: Cache Gradle caches

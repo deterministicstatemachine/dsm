@@ -84,7 +84,8 @@ pub const ECON_ENGINE_TAG: &[u8] = b"leanvm-e1";
 /// claim entry, P naming the parent, Void the parent's root, Realized P's
 /// realize root, for a swap of any number of legs, a close and a release);
 /// its settlement, verdicts, F's signature and the vault side are Core's.
-pub const ECON_PROGRAM_IV: &str = "82188860f3ac1e0c529a598bd0874cdfc22256599f03dd5633ef9985f9730a71";
+pub const ECON_PROGRAM_IV: &str =
+    "82188860f3ac1e0c529a598bd0874cdfc22256599f03dd5633ef9985f9730a71";
 /// Why a payer's carry is refused. Each is a refusal: the step is not
 /// accepted through that carry, and nothing accepts it without one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,7 +157,9 @@ impl core::fmt::Display for CarryRefusal {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Missing => write!(f, "no carry is published for the payer's position"),
-            Self::EngineNotPinned(why) => write!(f, "the economic engine is not the pinned one: {why}"),
+            Self::EngineNotPinned(why) => {
+                write!(f, "the economic engine is not the pinned one: {why}")
+            }
             Self::NotACarryRecord(why) => write!(f, "not a carry record: {why}"),
             Self::NotACarry(what) => write!(f, "the proof is not a carry: {what}"),
             Self::OwesFacts => write!(f, "the carry still owes facts"),
@@ -173,23 +176,35 @@ impl core::fmt::Display for CarryRefusal {
             Self::OtherRootBefore => write!(f, "the carry's root before is not the debit's"),
             Self::OtherRoot => write!(f, "the carry's root is not the debit's"),
             Self::NotACoveredDebit(why) => {
-                write!(f, "the step is not a transfer debit or a burn the carry covers: {why}")
+                write!(
+                    f,
+                    "the step is not a transfer debit or a burn the carry covers: {why}"
+                )
             }
             Self::NotACoveredCreation(why) => {
-                write!(f, "the step is not a token creation the carry covers: {why}")
+                write!(
+                    f,
+                    "the step is not a token creation the carry covers: {why}"
+                )
             }
             Self::NotACoveredFaucet(why) => {
                 write!(f, "the step is not a faucet claim the carry covers: {why}")
             }
             Self::NotACoveredSofiStep(why) => {
-                write!(f, "the step is not a single-root SoFi step the carry covers: {why}")
+                write!(
+                    f,
+                    "the step is not a single-root SoFi step the carry covers: {why}"
+                )
             }
             Self::OtherStepStatement => write!(
                 f,
                 "the carry's step statement is not the one the step's own objects give"
             ),
             Self::OtherSourceFact => {
-                write!(f, "the carry's source fact is not the one the debit's terms give")
+                write!(
+                    f,
+                    "the carry's source fact is not the one the debit's terms give"
+                )
             }
             Self::NotACoveredCredit(why) => {
                 write!(f, "the step is not a peer credit the carry covers: {why}")
@@ -203,7 +218,10 @@ impl core::fmt::Display for CarryRefusal {
                 "the carry's credit statement is not the one the credit and the payer's debit give"
             ),
             Self::NotTheProvedHead(why) => {
-                write!(f, "the carry does not continue the state this check proved of the payer: {why}")
+                write!(
+                    f,
+                    "the carry does not continue the state this check proved of the payer: {why}"
+                )
             }
             Self::NoneBinds(each) => {
                 write!(f, "no carry under the payer's locator binds:")?;
@@ -440,8 +458,15 @@ pub fn bind_to_debit(c: &CarriedState, d: &DebitObjects<'_>) -> Result<(), Carry
         return Ok(());
     }
     let terms = vs::econ_program::credit_terms(&step, position_prev, &c.root_prev);
-    let given = vs::credit_facts::source(&c.register_set, &c.genesis, &c.device, c.position, &c.terms);
-    let owed = vs::credit_facts::source(&claim.storage_set_id, &c.genesis, &c.device, c.position, &terms);
+    let given =
+        vs::credit_facts::source(&c.register_set, &c.genesis, &c.device, c.position, &c.terms);
+    let owed = vs::credit_facts::source(
+        &claim.storage_set_id,
+        &c.genesis,
+        &c.device,
+        c.position,
+        &terms,
+    );
     if given != owed {
         return Err(CarryRefusal::OtherSourceFact);
     }
@@ -462,7 +487,8 @@ fn bound_claim(
     }
     let (decoded, _) =
         vs::econ::claim(claim).map_err(|e| not_covered(format!("the claim: {e:?}")))?;
-    if decoded.genesis != c.genesis || decoded.device != c.device || decoded.position != c.position {
+    if decoded.genesis != c.genesis || decoded.device != c.device || decoded.position != c.position
+    {
         return Err(CarryRefusal::OtherClaim);
     }
     if decoded.storage_set_id != c.register_set {
@@ -677,15 +703,23 @@ pub fn bind_to_credit(
         vs::econ::faucet_manifest(d.manifest).map_err(|e| not_credit("the manifest", e))?;
     let (embedded_parent, c_dsm_plus) =
         vs::econ::successor_pair(d.successor).map_err(|e| not_credit("the successor", e))?;
-    let (authority, _) =
-        vs::econ::authority(d.authority, &c.genesis, &c.device, &manifest.authority_position)
-            .map_err(|e| not_credit("the authority evidence", e))?;
+    let (authority, _) = vs::econ::authority(
+        d.authority,
+        &c.genesis,
+        &c.device,
+        &manifest.authority_position,
+    )
+    .map_err(|e| not_credit("the authority evidence", e))?;
     // The payer's debit, as this check bound the payer's carry to it.
     let (payer_claim, _) =
         vs::econ::claim(payer.claim).map_err(|e| not_credit("the payer's claim", e))?;
     let src = &witness.source;
     if (src.peer_genesis, src.peer_devid, src.peer_position)
-        != (payer_claim.genesis, payer_claim.device, payer_claim.position)
+        != (
+            payer_claim.genesis,
+            payer_claim.device,
+            payer_claim.position,
+        )
     {
         return Err(CarryRefusal::OtherSource);
     }
@@ -769,7 +803,8 @@ mod sofi_step_tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    const VECTOR: &[u8] = include_bytes!("../../../../../research/leanvm_econ/vectors/sofi_range.bin");
+    const VECTOR: &[u8] =
+        include_bytes!("../../../../../research/leanvm_econ/vectors/sofi_range.bin");
 
     type Fields = BTreeMap<&'static str, &'static [u8]>;
 
@@ -800,7 +835,11 @@ mod sofi_step_tests {
     }
 
     fn position_prev(f: &Fields, row: &str) -> u64 {
-        u64::from_be_bytes(field(f, row, "position_prev").try_into().expect("a position"))
+        u64::from_be_bytes(
+            field(f, row, "position_prev")
+                .try_into()
+                .expect("a position"),
+        )
     }
 
     /// What the honest carry of `row` states: the step's register, position
@@ -860,12 +899,26 @@ mod sofi_step_tests {
     fn each_sofi_step_binds_its_own_carry() {
         let f = fields();
         for (row, kind) in ACCEPTED {
-            assert_eq!(field(&f, row, "verdict"), b"accepted", "{row}: Core accepted it");
-            assert_eq!(bind_to_sofi_step(&carried(&f, row), &objects(&f, row)), Ok(kind), "{row}");
-            assert!(carries_sofi_operation(field(&f, row, "successor")), "{row}: a SoFi operation");
+            assert_eq!(
+                field(&f, row, "verdict"),
+                b"accepted",
+                "{row}: Core accepted it"
+            );
+            assert_eq!(
+                bind_to_sofi_step(&carried(&f, row), &objects(&f, row)),
+                Ok(kind),
+                "{row}"
+            );
+            assert!(
+                carries_sofi_operation(field(&f, row, "successor")),
+                "{row}: a SoFi operation"
+            );
         }
         for row in ["a1", "a2", "a7", "b1"] {
-            assert!(!carries_sofi_operation(field(&f, row, "successor")), "{row}: no SoFi operation");
+            assert!(
+                !carries_sofi_operation(field(&f, row, "successor")),
+                "{row}: no SoFi operation"
+            );
         }
     }
 
@@ -884,14 +937,46 @@ mod sofi_step_tests {
                 bind_to_sofi_step(&c, &d)
             };
             let cases: Vec<(&str, Result<vs::econ::SofiKind, CarryRefusal>, CarryRefusal)> = vec![
-                ("claim", with(&|c| c.claim = other), CarryRefusal::OtherClaim),
-                ("genesis", with(&|c| c.genesis = other), CarryRefusal::OtherClaim),
-                ("device", with(&|c| c.device = other), CarryRefusal::OtherClaim),
-                ("position", with(&|c| c.position += 1), CarryRefusal::OtherClaim),
-                ("register set", with(&|c| c.register_set = other), CarryRefusal::OtherRegisterSet),
-                ("root after", with(&|c| c.root = other), CarryRefusal::OtherRoot),
-                ("root before", with(&|c| c.root_prev = other), CarryRefusal::OtherRootBefore),
-                ("statement", with(&|c| c.terms = other), CarryRefusal::OtherStepStatement),
+                (
+                    "claim",
+                    with(&|c| c.claim = other),
+                    CarryRefusal::OtherClaim,
+                ),
+                (
+                    "genesis",
+                    with(&|c| c.genesis = other),
+                    CarryRefusal::OtherClaim,
+                ),
+                (
+                    "device",
+                    with(&|c| c.device = other),
+                    CarryRefusal::OtherClaim,
+                ),
+                (
+                    "position",
+                    with(&|c| c.position += 1),
+                    CarryRefusal::OtherClaim,
+                ),
+                (
+                    "register set",
+                    with(&|c| c.register_set = other),
+                    CarryRefusal::OtherRegisterSet,
+                ),
+                (
+                    "root after",
+                    with(&|c| c.root = other),
+                    CarryRefusal::OtherRoot,
+                ),
+                (
+                    "root before",
+                    with(&|c| c.root_prev = other),
+                    CarryRefusal::OtherRootBefore,
+                ),
+                (
+                    "statement",
+                    with(&|c| c.terms = other),
+                    CarryRefusal::OtherStepStatement,
+                ),
             ];
             for (what, got, refusal) in cases {
                 assert_eq!(got, Err(refusal), "{row}: another {what}");
@@ -906,8 +991,14 @@ mod sofi_step_tests {
     fn a_sofi_carry_offered_for_another_step_is_refused_by_name() {
         let f = fields();
         let a3 = carried(&f, "a3");
-        assert_eq!(bind_to_sofi_step(&a3, &objects(&f, "a4")), Err(CarryRefusal::OtherClaim));
-        assert_eq!(bind_to_sofi_step(&carried(&f, "a6"), &objects(&f, "b2")), Err(CarryRefusal::OtherClaim));
+        assert_eq!(
+            bind_to_sofi_step(&a3, &objects(&f, "a4")),
+            Err(CarryRefusal::OtherClaim)
+        );
+        assert_eq!(
+            bind_to_sofi_step(&carried(&f, "a6"), &objects(&f, "b2")),
+            Err(CarryRefusal::OtherClaim)
+        );
         // A step of another kind under a carry naming its own claim.
         for row in ["a2", "b1"] {
             let d = objects(&f, row);
@@ -921,7 +1012,9 @@ mod sofi_step_tests {
                 ..a3.clone()
             };
             match bind_to_sofi_step(&c, &d) {
-                Err(CarryRefusal::NotACoveredSofiStep(why)) => assert!(why.contains("witness"), "{row}: {why}"),
+                Err(CarryRefusal::NotACoveredSofiStep(why)) => {
+                    assert!(why.contains("witness"), "{row}: {why}")
+                }
                 other => panic!("{row}: {other:?}"),
             }
         }
@@ -929,7 +1022,10 @@ mod sofi_step_tests {
         // carry's.
         let mut d = objects(&f, "a3");
         d.witness = field(&f, "a4", "witness");
-        assert_eq!(bind_to_sofi_step(&a3, &d), Err(CarryRefusal::OtherRootBefore));
+        assert_eq!(
+            bind_to_sofi_step(&a3, &d),
+            Err(CarryRefusal::OtherRootBefore)
+        );
     }
 
     /// Every step Core refused has no binding carry: the step's own decoding
@@ -937,10 +1033,17 @@ mod sofi_step_tests {
     #[test]
     fn no_sofi_step_core_refused_binds_a_carry() {
         let f = fields();
-        let rows: Vec<&str> = std::str::from_utf8(f["rows"]).expect("row names").split(',').collect();
+        let rows: Vec<&str> = std::str::from_utf8(f["rows"])
+            .expect("row names")
+            .split(',')
+            .collect();
         let mut refused = Vec::new();
         for row in rows.into_iter().filter(|r| r.starts_with("r_")) {
-            assert_ne!(field(&f, row, "verdict"), b"accepted", "{row}: Core refused it");
+            assert_ne!(
+                field(&f, row, "verdict"),
+                b"accepted",
+                "{row}: Core refused it"
+            );
             let d = objects(&f, row);
             let c = CarriedState {
                 register_set: d32(f["storage_set_id"]),
@@ -987,5 +1090,4 @@ mod sofi_step_tests {
         .collect();
         assert_eq!(names, expected, "each step Core refused, refused by name");
     }
-
 }

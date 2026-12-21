@@ -56,9 +56,9 @@ use super::facts::{
     LegReads, NotEstablished, ResolvedParent, TraderAtParent,
 };
 use super::lineage::{
-    advance_peer_resolved, AdvanceError, PeerResolvedAdvance,
-    genesis_accepted, kept_genesis_accepted, AcceptedVaultGenesis,
-    KeptOwnerCreation, GenesisInvalid, GenesisMissing, GenesisRefusal,
+    advance_peer_resolved, AdvanceError, PeerResolvedAdvance, genesis_accepted,
+    kept_genesis_accepted, AcceptedVaultGenesis, KeptOwnerCreation, GenesisInvalid, GenesisMissing,
+    GenesisRefusal,
 };
 use super::publication::{recognize_setup, Signed};
 use super::registration::{
@@ -741,9 +741,11 @@ impl VaultOwner {
     /// no carry has none: refused as a missing carry (DSM Amendment A47),
     /// never taken without its `T`.
     pub fn of(transition: ValidatedPeerTransition) -> Result<Self, PeerLineageFailure> {
-        let statement = *transition.carry_statement().ok_or(PeerLineageFailure::CarryRefused(
-            crate::economic::payer_carry::CarryRefusal::Missing,
-        ))?;
+        let statement = *transition
+            .carry_statement()
+            .ok_or(PeerLineageFailure::CarryRefused(
+                crate::economic::payer_carry::CarryRefusal::Missing,
+            ))?;
         Ok(Self {
             transition,
             statement,

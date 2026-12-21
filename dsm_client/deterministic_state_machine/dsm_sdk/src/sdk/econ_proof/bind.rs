@@ -42,16 +42,27 @@ pub struct Bundle {
 pub fn encode_objects(debit: &RawStep) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(OBJECTS_MAGIC.len() + debit.claim.len() + 300_000);
     out.extend_from_slice(OBJECTS_MAGIC);
-    for field in [&debit.claim, &debit.manifest, &debit.witness, &debit.successor, &debit.authority] {
+    for field in [
+        &debit.claim,
+        &debit.manifest,
+        &debit.witness,
+        &debit.successor,
+        &debit.authority,
+    ] {
         engine::put(&mut out, field)?;
     }
     Ok(out)
 }
 
 pub fn decode_objects(bytes: &[u8]) -> Result<DebitObjects, String> {
-    let mut rest = bytes.strip_prefix(OBJECTS_MAGIC).ok_or("not a debit objects record")?;
-    let mut field =
-        |what: &str| engine::take(&mut rest).map(<[u8]>::to_vec).ok_or(format!("the objects record's {what} is cut short"));
+    let mut rest = bytes
+        .strip_prefix(OBJECTS_MAGIC)
+        .ok_or("not a debit objects record")?;
+    let mut field = |what: &str| {
+        engine::take(&mut rest)
+            .map(<[u8]>::to_vec)
+            .ok_or(format!("the objects record's {what} is cut short"))
+    };
     let claim = field("claim")?;
     let manifest = field("manifest")?;
     let witness = field("witness")?;
@@ -60,7 +71,13 @@ pub fn decode_objects(bytes: &[u8]) -> Result<DebitObjects, String> {
     if !rest.is_empty() {
         return Err("the objects record has bytes past its last field".into());
     }
-    Ok(DebitObjects { claim, manifest, witness, successor, authority })
+    Ok(DebitObjects {
+        claim,
+        manifest,
+        witness,
+        successor,
+        authority,
+    })
 }
 
 pub fn encode_carry(carry: &Node) -> Result<Vec<u8>, String> {
@@ -73,7 +90,9 @@ pub fn encode_carry(carry: &Node) -> Result<Vec<u8>, String> {
 
 /// A carry record's carry, with its encoded size.
 pub fn decode_carry(bytes: &[u8]) -> Result<(Node, usize), String> {
-    let mut rest = bytes.strip_prefix(CARRY_MAGIC).ok_or("not a carry record")?;
+    let mut rest = bytes
+        .strip_prefix(CARRY_MAGIC)
+        .ok_or("not a carry record")?;
     let node = engine::take(&mut rest).ok_or("the carry record is cut short")?;
     if !rest.is_empty() {
         return Err("the carry record has bytes past its carry".into());
@@ -146,7 +165,11 @@ pub fn check_payer_objects(o: &DebitObjects, n: &NativeDebit) -> Result<RawStep,
         return Err("the bundle's claim is not the claim Core accepted".into());
     }
     let (claim, _) = vs::econ::claim(&o.claim).map_err(|e| format!("the bundle's claim: {e:?}"))?;
-    if claim.genesis != n.genesis || claim.device != n.device || claim.position != n.position || claim.root != n.root {
+    if claim.genesis != n.genesis
+        || claim.device != n.device
+        || claim.position != n.position
+        || claim.root != n.root
+    {
         return Err("the accepted claim names another position".into());
     }
     let inner = dsm::storage_object::immutable_inner;
@@ -156,15 +179,21 @@ pub fn check_payer_objects(o: &DebitObjects, n: &NativeDebit) -> Result<RawStep,
     }
     let manifest = dsm::economic::decode::decode_admission_manifest(&o.manifest)
         .map_err(|e| format!("the bundle's manifest: {e:?}"))?;
-    if inner(tags::TAG_DSM_ECONOMIC_TRANSITION_WITNESS_OBJ, &o.witness) != manifest.transition_witness_addr {
+    if inner(tags::TAG_DSM_ECONOMIC_TRANSITION_WITNESS_OBJ, &o.witness)
+        != manifest.transition_witness_addr
+    {
         return Err("the bundle's witness is not the manifest's".into());
     }
-    if inner(tags::TAG_DSM_ECONOMIC_AUTHORITY_EVIDENCE, &o.authority) != manifest.authority_evidence_addr {
+    if inner(tags::TAG_DSM_ECONOMIC_AUTHORITY_EVIDENCE, &o.authority)
+        != manifest.authority_evidence_addr
+    {
         return Err("the bundle's authority evidence is not the manifest's".into());
     }
     match manifest.substrate {
         dsm::economic::claim::AdmissionSubstrate::DsmSuccessor { evidence_addr } => {
-            if dsm::economic::successor_evidence::successor_evidence_addr(&o.successor) != evidence_addr {
+            if dsm::economic::successor_evidence::successor_evidence_addr(&o.successor)
+                != evidence_addr
+            {
                 return Err("the bundle's successor evidence is not the manifest's".into());
             }
         }
@@ -197,7 +226,8 @@ pub fn check_payer_objects(o: &DebitObjects, n: &NativeDebit) -> Result<RawStep,
 /// the source fact recomputed from that debit's terms.
 pub fn check_payer_carry(carry: &Node, n: &NativeDebit, debit: &RawStep) -> Result<(), String> {
     let s = discharged_carry(carry, "the payer's")?;
-    same("genesis", &s.genesis, &n.genesis).map_err(|e| format!("{e}: a carry of another register"))?;
+    same("genesis", &s.genesis, &n.genesis)
+        .map_err(|e| format!("{e}: a carry of another register"))?;
     same("device", &s.device, &n.device).map_err(|e| format!("{e}: a carry of another device"))?;
     if s.position != n.position {
         return Err(format!(
@@ -208,7 +238,11 @@ pub fn check_payer_carry(carry: &Node, n: &NativeDebit, debit: &RawStep) -> Resu
     same("root", &s.root, &n.root)?;
     same("register set", &s.network, &n.set_id)?;
     // The carry names its claim by the digest a register member recognizes it by, `storage_cell::entry_digest`.
-    same("claim", &s.claim, &dsm::storage_cell::entry_digest(&debit.claim))?;
+    same(
+        "claim",
+        &s.claim,
+        &dsm::storage_cell::entry_digest(&debit.claim),
+    )?;
     same("root before", &s.root_prev, &debit.root_prev)?;
 
     // The source fact, recomputed from the debit's own terms.
@@ -241,7 +275,10 @@ pub fn check_own_carry(node: &Node, n: &NativeOwn) -> Result<EconomicStatement, 
     same("genesis", &s.genesis, &n.genesis)?;
     same("device", &s.device, &n.device)?;
     if s.position != n.position {
-        return Err(format!("the carry is of position {}, not the admitted {}", s.position, n.position));
+        return Err(format!(
+            "the carry is of position {}, not the admitted {}",
+            s.position, n.position
+        ));
     }
     same("root", &s.root, &n.root)?;
     same("claim", &s.claim, &n.claim_entry)?;

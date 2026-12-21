@@ -62,7 +62,9 @@ fn decay_time(value: i32) -> Result<(), String> {
     }
     #[cfg(not(target_os = "android"))]
     {
-        Err(format!("only bionic's allocator takes a decay time ({value})"))
+        Err(format!(
+            "only bionic's allocator takes a decay time ({value})"
+        ))
     }
 }
 
@@ -70,7 +72,8 @@ fn decay_time(value: i32) -> Result<(), String> {
 pub fn reset_peak() -> Result<(), String> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        std::fs::write("/proc/self/clear_refs", b"5").map_err(|e| format!("/proc/self/clear_refs: {e}"))
+        std::fs::write("/proc/self/clear_refs", b"5")
+            .map_err(|e| format!("/proc/self/clear_refs: {e}"))
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
@@ -93,7 +96,8 @@ pub fn current_rss_kb() -> Result<u64, String> {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn status_kb(key: &str) -> Result<u64, String> {
-    let status = std::fs::read_to_string("/proc/self/status").map_err(|e| format!("/proc/self/status: {e}"))?;
+    let status = std::fs::read_to_string("/proc/self/status")
+        .map_err(|e| format!("/proc/self/status: {e}"))?;
     let line = status
         .lines()
         .find(|l| l.starts_with(key))

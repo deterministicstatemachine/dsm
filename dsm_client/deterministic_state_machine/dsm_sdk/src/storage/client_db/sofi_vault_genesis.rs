@@ -77,7 +77,9 @@ pub fn kept(vault_id: &D32) -> Result<Option<KeptGenesis>> {
             // Kept in the same transaction as the genesis: a genesis without it is this store contradicting
             // itself, refused, never taken without its T.
             statement: digest32(
-                owner_statement.ok_or_else(|| anyhow!("the genesis is kept without its owner carry's statement"))?,
+                owner_statement.ok_or_else(|| {
+                    anyhow!("the genesis is kept without its owner carry's statement")
+                })?,
                 "the owner carry's statement",
             )?,
         },

@@ -603,7 +603,15 @@ fn registered_naming_parent(
     manifest_addr: [u8; 32],
     parent: [u8; 32],
 ) -> RegisteredEconomicRoot {
-    registered_for_trader(g(), trader(), atta(), position, post_root, manifest_addr, parent)
+    registered_for_trader(
+        g(),
+        trader(),
+        atta(),
+        position,
+        post_root,
+        manifest_addr,
+        parent,
+    )
 }
 
 /// A registered root of the trader `(genesis, derive_devid(pk, att_a))`,
@@ -882,7 +890,10 @@ fn a_claim_naming_another_parent_is_refused() {
     let accepted = accepted_for(&fx.op);
     let addr = manifest.addr().expect("addressable");
     let another_claim = registered_naming(1, [0x5B; 32], [0x5C; 32]).claim_entry();
-    for (why, named) in [("an arbitrary digest", [0x5A; 32]), ("another real claim", another_claim)] {
+    for (why, named) in [
+        ("an arbitrary digest", [0x5A; 32]),
+        ("another real claim", another_claim),
+    ] {
         let registered = registered_naming_parent(1, fx.post_root, addr, named);
         assert_eq!(registered.parent_claim_ref(), named);
         match run(&fx, &registered, &manifest, &fx.witness, &accepted) {
@@ -890,7 +901,11 @@ fn a_claim_naming_another_parent_is_refused() {
                 predecessor,
                 named: refused,
             }) => {
-                assert_eq!(predecessor, dsm::economic::lineage::activation_parent(), "{why}");
+                assert_eq!(
+                    predecessor,
+                    dsm::economic::lineage::activation_parent(),
+                    "{why}"
+                );
                 assert_eq!(refused, named, "{why}");
             }
             other => panic!("a claim naming {why} as its parent must be refused, got {other:?}"),
@@ -2083,7 +2098,10 @@ fn register_vector(last: u64) -> Vec<u8> {
 }
 
 /// As [`register_vector`], the transfer at position 2 declaring `policy_2`.
-fn register_vector_with(last: u64, policy_2: Option<dsm::types::operations::AuthorityPolicy>) -> Vec<u8> {
+fn register_vector_with(
+    last: u64,
+    policy_2: Option<dsm::types::operations::AuthorityPolicy>,
+) -> Vec<u8> {
     use dsm::common::domain_tags::TAG_DSM_ECONOMIC_TRANSITION_WITNESS_OBJ;
     use dsm::core::identity::directory::DirectoryEntry;
     use dsm::economic::admission::{dsm_economic_operation_id, dsm_operation_digest};
@@ -2095,7 +2113,6 @@ fn register_vector_with(last: u64, policy_2: Option<dsm::types::operations::Auth
     use dsm::economic::successor_evidence::substrate_signing_digest;
     use dsm::storage_object::immutable_inner;
 
-    const SENT: u64 = 0x0A0B;
     let (pk, sk) = trader().clone();
     let era = dsm::core::token::token_state_manager::era_policy_commit();
 
@@ -2116,8 +2133,10 @@ fn register_vector_with(last: u64, policy_2: Option<dsm::types::operations::Auth
     let first_successor = successor_evidence(&fx.op, &ENTROPY);
     let first_c_plus = c_dsm_plus(&fx.op);
     let first_witness_bytes = fx.witness.encode().expect("encodable");
-    let first_witness_addr =
-        immutable_inner(TAG_DSM_ECONOMIC_TRANSITION_WITNESS_OBJ, &first_witness_bytes);
+    let first_witness_addr = immutable_inner(
+        TAG_DSM_ECONOMIC_TRANSITION_WITNESS_OBJ,
+        &first_witness_bytes,
+    );
     let first_manifest = EconomicAdmissionManifest::new(
         authority_position,
         first_witness_addr,
@@ -2170,8 +2189,9 @@ fn register_vector_with(last: u64, policy_2: Option<dsm::types::operations::Auth
     assert_eq!(first.root.economic_root(), fx.post_root);
     assert_eq!(first.funded.len(), 1);
     // The reserve the release succeeds, and the state it installs.
-    let mut reserve = dsm::economic::native_reserve::ReserveLineage::from_genesis(&reserve_genesis())
-        .expect("R_0");
+    let mut reserve =
+        dsm::economic::native_reserve::ReserveLineage::from_genesis(&reserve_genesis())
+            .expect("R_0");
     let reserve_root = reserve
         .establish(&fx.envelope)
         .expect("generation 1 succeeds R_0")
@@ -2205,18 +2225,27 @@ fn register_vector_with(last: u64, policy_2: Option<dsm::types::operations::Auth
         put("release", &fx.envelope);
         put("root", &fx.post_root);
         put("claim_ref", &first_registered.claim_ref());
-        put("claim_entry_digest", &dsm::storage_cell::entry_digest(&first_claim));
+        put(
+            "claim_entry_digest",
+            &dsm::storage_cell::entry_digest(&first_claim),
+        );
         put(
             "claim_sign_digest",
             &first_body.signing_digest().expect("signable"),
         );
-        put("manifest_addr", &first_manifest.addr().expect("addressable"));
+        put(
+            "manifest_addr",
+            &first_manifest.addr().expect("addressable"),
+        );
         put("witness_addr", &first_witness_addr);
         put("successor_addr", &successor_evidence_addr(&first_successor));
         put("operation", &fx.op.to_bytes());
         put("operation_digest", &dsm_operation_digest(&fx.op.to_bytes()));
         put("c_dsm_plus", &first_c_plus);
-        put("operation_id", &dsm_economic_operation_id(&g(), dev(), &first_c_plus));
+        put(
+            "operation_id",
+            &dsm_economic_operation_id(&g(), dev(), &first_c_plus),
+        );
         put(
             "substrate_sign_digest",
             &substrate_signing_digest(
@@ -2239,10 +2268,18 @@ fn register_vector_with(last: u64, policy_2: Option<dsm::types::operations::Auth
     let mut previous = first.root;
     let mut balance = ERA_FAUCET_PAYOUT;
     // The second step's fields carry the prefix `next_`.
-    let mut steps: Vec<(u64, String, u64, u8, Vec<u8>)> =
-        vec![(2, String::new(), 0x0A0B, 0x33, vec![7; 32]), (3, "next_".to_string(), 0x0105, 0x44, vec![8; 32])];
+    let mut steps: Vec<(u64, String, u64, u8, Vec<u8>)> = vec![
+        (2, String::new(), 0x0A0B, 0x33, vec![7; 32]),
+        (3, "next_".to_string(), 0x0105, 0x44, vec![8; 32]),
+    ];
     for q in 4..=last {
-        steps.push((q, format!("p{q}_"), 1, 0x44, [[0x4E; 24].as_slice(), &q.to_be_bytes()].concat()));
+        steps.push((
+            q,
+            format!("p{q}_"),
+            1,
+            0x44,
+            [[0x4E; 24].as_slice(), &q.to_be_bytes()].concat(),
+        ));
     }
     steps.truncate(usize::try_from(last.saturating_sub(1)).expect("a position count"));
     for (position, prefix, sent, to, nonce) in steps {
@@ -2261,7 +2298,11 @@ fn register_vector_with(last: u64, policy_2: Option<dsm::types::operations::Auth
             }
             .commitment(),
             signature: Vec::new(),
-            authority_policy: if position == 2 { policy_2.clone() } else { None },
+            authority_policy: if position == 2 {
+                policy_2.clone()
+            } else {
+                None
+            },
         };
         let canonical = unsigned.to_bytes();
         let op = Operation::decode_and_bind_signed(
@@ -2443,7 +2484,11 @@ fn register_vector_with(last: u64, policy_2: Option<dsm::types::operations::Auth
 fn a_longer_register_extends_the_pinned_vector() {
     let pinned = debit_step_vector();
     let longer = register_vector(5);
-    assert_eq!(&longer[..pinned.len()], pinned.as_slice(), "positions 1 to 3 as pinned");
+    assert_eq!(
+        &longer[..pinned.len()],
+        pinned.as_slice(),
+        "positions 1 to 3 as pinned"
+    );
     assert!(longer.len() > pinned.len(), "positions 4 and 5 follow");
     if let Ok(n) = std::env::var("DSM_REGISTER_POSITIONS") {
         let n: u64 = n.parse().expect("DSM_REGISTER_POSITIONS is a position");
@@ -2463,7 +2508,8 @@ fn an_online_checked_transfer_debit_is_the_vector_the_step_proof_is_pinned_to() 
         while at < v.len() {
             let n = usize::from(v[at]);
             let name = String::from_utf8(v[at + 1..at + 1 + n].to_vec()).expect("a name");
-            let len = u32::from_be_bytes(v[at + 1 + n..at + 5 + n].try_into().expect("four bytes")) as usize;
+            let len = u32::from_be_bytes(v[at + 1 + n..at + 5 + n].try_into().expect("four bytes"))
+                as usize;
             out.push((name, v[at + 5 + n..at + 5 + n + len].to_vec()));
             at += 5 + n + len;
         }
@@ -2471,17 +2517,40 @@ fn an_online_checked_transfer_debit_is_the_vector_the_step_proof_is_pinned_to() 
     };
     let pinned = fields(&debit_step_vector());
     let online = fields(&made);
-    let first = |f: &[(String, Vec<u8>)]| f.iter().filter(|(n, _)| n.starts_with("first_")).cloned().collect::<Vec<_>>();
-    assert_eq!(first(&online), first(&pinned), "the faucet claim at 1 as pinned");
-    let cleared = &online.iter().find(|(n, _)| n == "cleared_operation_digest").expect("the step at 2").1;
-    let pinned_cleared = &pinned.iter().find(|(n, _)| n == "cleared_operation_digest").expect("the step at 2").1;
-    assert_ne!(cleared, pinned_cleared, "the policy's tail is in the cleared operation");
+    let first = |f: &[(String, Vec<u8>)]| {
+        f.iter()
+            .filter(|(n, _)| n.starts_with("first_"))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        first(&online),
+        first(&pinned),
+        "the faucet claim at 1 as pinned"
+    );
+    let cleared = &online
+        .iter()
+        .find(|(n, _)| n == "cleared_operation_digest")
+        .expect("the step at 2")
+        .1;
+    let pinned_cleared = &pinned
+        .iter()
+        .find(|(n, _)| n == "cleared_operation_digest")
+        .expect("the step at 2")
+        .1;
+    assert_ne!(
+        cleared, pinned_cleared,
+        "the policy's tail is in the cleared operation"
+    );
     let found = match std::fs::read(ONLINE_CHECKED_VECTOR) {
         Ok(kept) if kept == made => return,
         Ok(kept) => format!("holds {} other bytes", kept.len()),
         Err(e) => format!("cannot be read ({e})"),
     };
-    let fresh = concat!(env!("CARGO_TARGET_TMPDIR"), "/economic_debit_online_checked.bin");
+    let fresh = concat!(
+        env!("CARGO_TARGET_TMPDIR"),
+        "/economic_debit_online_checked.bin"
+    );
     std::fs::write(fresh, &made).expect("the build's test directory is writable");
     panic!(
         "tests/vectors/economic_debit_online_checked.bin {found}: an encoding or a derivation moved. This build's {} \

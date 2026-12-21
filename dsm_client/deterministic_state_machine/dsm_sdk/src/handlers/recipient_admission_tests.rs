@@ -821,9 +821,9 @@ async fn a_credit_vector_is_what_cores_check_of_the_credit_reads() {
             .unwrap()
             .expect("the position is admitted")
         {
-            dsm::economic::lineage::AdmittedEconomicPosition::SingleRoot { economic_root, .. } => {
-                economic_root
-            }
+            dsm::economic::lineage::AdmittedEconomicPosition::SingleRoot {
+                economic_root, ..
+            } => economic_root,
             other => panic!("a transfer's position is single-root: {other:?}"),
         };
         (envelope, root)
@@ -847,8 +847,8 @@ async fn a_credit_vector_is_what_cores_check_of_the_credit_reads() {
             checkpoint: crate::sdk::native_reserve::Checkpoint::Sealed,
         };
         let recorder = crate::sdk::economic_registers::RecordingResolver::new(&live);
-        let sofi = crate::sdk::sofi_reads::VerifierContext::new(&set, None, None)
-            .expect("SoFi reads");
+        let sofi =
+            crate::sdk::sofi_reads::VerifierContext::new(&set, None, None).expect("SoFi reads");
         let validated = recorder
             .validated_peer_step(&b_genesis, &b_device, 1, &sofi.peer_position_resolver())
             .expect("Core's check accepts B's credit");
@@ -857,9 +857,16 @@ async fn a_credit_vector_is_what_cores_check_of_the_credit_reads() {
     .await
     .expect("join");
     let witness = validated.witness();
-    assert_eq!(witness.mutations.len(), 2, "the consumed source and the balance");
+    assert_eq!(
+        witness.mutations.len(),
+        2,
+        "the consumed source and the balance"
+    );
     assert_eq!(witness.credit_sources.len(), 1, "one source");
-    assert_eq!(&witness.post_economic_root, &b_root_1, "the root B admitted");
+    assert_eq!(
+        &witness.post_economic_root, &b_root_1,
+        "the root B admitted"
+    );
 
     // The EK steps the acceptance bundle names as each side's predecessor,
     // and every step before them back to the relationship's first (its prior
@@ -881,7 +888,9 @@ async fn a_credit_vector_is_what_cores_check_of_the_credit_reads() {
             .expect("canonical set");
         for prior in [bundle.a_prior_step_addr, bundle.b_prior_step_addr] {
             let mut cursor: Option<[u8; 32]> = prior.map(|p| {
-                p.as_slice().try_into().expect("a prior step address is 32 bytes")
+                p.as_slice()
+                    .try_into()
+                    .expect("a prior step address is 32 bytes")
             });
             while let Some(addr) = cursor {
                 let bytes = crate::sdk::storage_io::fetch_immutable(
@@ -900,7 +909,9 @@ async fn a_credit_vector_is_what_cores_check_of_the_credit_reads() {
                 let step = dsm::types::proto::EkCertStepV1::decode(bytes.as_slice())
                     .expect("the EK step decodes");
                 cursor = step.prior_step_addr.as_ref().map(|p| {
-                    p.as_slice().try_into().expect("a prior step address is 32 bytes")
+                    p.as_slice()
+                        .try_into()
+                        .expect("a prior step address is 32 bytes")
                 });
                 recorded.push((dsm::common::domain_tags::TAG_DSM_EK_CERT_STEP, addr, bytes));
             }
@@ -911,7 +922,11 @@ async fn a_credit_vector_is_what_cores_check_of_the_credit_reads() {
     let mut put = |name: &str, bytes: &[u8]| {
         out.push(u8::try_from(name.len()).expect("a short name"));
         out.extend_from_slice(name.as_bytes());
-        out.extend_from_slice(&u32::try_from(bytes.len()).expect("a field under 4 GiB").to_be_bytes());
+        out.extend_from_slice(
+            &u32::try_from(bytes.len())
+                .expect("a field under 4 GiB")
+                .to_be_bytes(),
+        );
         out.extend_from_slice(bytes);
     };
     put("network", crate::economic_fixtures::NETWORK);
@@ -935,7 +950,11 @@ async fn a_credit_vector_is_what_cores_check_of_the_credit_reads() {
     std::fs::create_dir_all(dir).expect("the vector's directory");
     let path = format!("{dir}/economic_credit.bin");
     std::fs::write(&path, &out).expect("the vector written");
-    eprintln!("credit vector: {} objects, {} bytes at {path}", recorded.len(), out.len());
+    eprintln!(
+        "credit vector: {} objects, {} bytes at {path}",
+        recorded.len(),
+        out.len()
+    );
 }
 
 /// Repeated payments both ways, as the production route makes them: A pays B
@@ -956,17 +975,33 @@ async fn a_repeated_payments_vector_is_what_cores_checks_of_the_credits_read() {
     let rounds = [pay("a", 10), pay("b", 4), pay("a", 3), pay("b", 2)];
     let a_start = p.a.era_balance();
     for (from, amount) in rounds {
-        let (payer, payee) = if from == "a" { (&p.a, &p.b) } else { (&p.b, &p.a) };
+        let (payer, payee) = if from == "a" {
+            (&p.a, &p.b)
+        } else {
+            (&p.b, &p.a)
+        };
         let sent = payer.send(payee, amount).await;
-        assert!(sent.success, "{from} pays {amount}: {:?}", sent.error_message);
+        assert!(
+            sent.success,
+            "{from} pays {amount}: {:?}",
+            sent.error_message
+        );
         let synced = payee.sync().await;
         assert!(synced.success, "{:?}", synced.errors);
         // The payer finalizes on the payee's release, so the payee may pay back.
         let finalized = payer.sync().await;
         assert!(finalized.success, "{:?}", finalized.errors);
     }
-    assert_eq!(p.a.era_balance(), a_start - 10 + 4 - 3 + 2, "A's balance after the four payments");
-    assert_eq!(p.b.era_balance(), 10 - 4 + 3 - 2, "B's balance after the four payments");
+    assert_eq!(
+        p.a.era_balance(),
+        a_start - 10 + 4 - 3 + 2,
+        "A's balance after the four payments"
+    );
+    assert_eq!(
+        p.b.era_balance(),
+        10 - 4 + 3 - 2,
+        "B's balance after the four payments"
+    );
 
     let claim_at = |d: &TestDevice, q: u64| {
         d.enter();
@@ -977,9 +1012,9 @@ async fn a_repeated_payments_vector_is_what_cores_checks_of_the_credits_read() {
             .unwrap()
             .expect("the position is admitted")
         {
-            dsm::economic::lineage::AdmittedEconomicPosition::SingleRoot { economic_root, .. } => {
-                economic_root
-            }
+            dsm::economic::lineage::AdmittedEconomicPosition::SingleRoot {
+                economic_root, ..
+            } => economic_root,
             other => panic!("a transfer's position is single-root: {other:?}"),
         };
         (envelope, root)
@@ -998,9 +1033,18 @@ async fn a_repeated_payments_vector_is_what_cores_checks_of_the_credits_read() {
     let b_claims: Vec<_> = (1..=4).map(|q| claim_at(&p.b, q)).collect();
 
     // Each credit, checked by the payer side's device as Core checks it.
-    let mut recorded: Vec<(dsm::crypto::domain::TaggedHashDomain<'static>, [u8; 32], Vec<u8>)> = Vec::new();
+    let mut recorded: Vec<(
+        dsm::crypto::domain::TaggedHashDomain<'static>,
+        [u8; 32],
+        Vec<u8>,
+    )> = Vec::new();
     let mut first_read = Vec::new();
-    let credits = [(&p.a, &p.b, 1u64), (&p.b, &p.a, 3), (&p.a, &p.b, 3), (&p.b, &p.a, 5)];
+    let credits = [
+        (&p.a, &p.b, 1u64),
+        (&p.b, &p.a, 3),
+        (&p.a, &p.b, 3),
+        (&p.b, &p.a, 5),
+    ];
     for (verifier, payee, q) in credits {
         verifier.enter();
         let (genesis, device) = (payee.genesis, payee.device_id);
@@ -1015,8 +1059,8 @@ async fn a_repeated_payments_vector_is_what_cores_checks_of_the_credits_read() {
                 checkpoint: crate::sdk::native_reserve::Checkpoint::Sealed,
             };
             let recorder = crate::sdk::economic_registers::RecordingResolver::new(&live);
-            let sofi = crate::sdk::sofi_reads::VerifierContext::new(&set, None, None)
-                .expect("SoFi reads");
+            let sofi =
+                crate::sdk::sofi_reads::VerifierContext::new(&set, None, None).expect("SoFi reads");
             let validated = recorder
                 .validated_peer_step(&genesis, &device, q, &sofi.peer_position_resolver())
                 .expect("Core's check accepts the credit");
@@ -1025,7 +1069,11 @@ async fn a_repeated_payments_vector_is_what_cores_checks_of_the_credits_read() {
         .await
         .expect("join");
         let witness = validated.witness();
-        assert_eq!(witness.mutations.len(), 2, "the consumed source and the balance");
+        assert_eq!(
+            witness.mutations.len(),
+            2,
+            "the consumed source and the balance"
+        );
         assert_eq!(witness.credit_sources.len(), 1, "one source");
         if first_read.is_empty() {
             first_read = read.clone();
@@ -1053,7 +1101,10 @@ async fn a_repeated_payments_vector_is_what_cores_checks_of_the_credits_read() {
         for bundle in &bundles {
             for prior in [&bundle.a_prior_step_addr, &bundle.b_prior_step_addr] {
                 let Some(prior) = prior else { continue };
-                let addr: [u8; 32] = prior.as_slice().try_into().expect("a prior step address is 32 bytes");
+                let addr: [u8; 32] = prior
+                    .as_slice()
+                    .try_into()
+                    .expect("a prior step address is 32 bytes");
                 let bytes = crate::sdk::storage_io::fetch_immutable(
                     &set,
                     dsm::common::domain_tags::TAG_DSM_EK_CERT_STEP,
@@ -1064,7 +1115,10 @@ async fn a_repeated_payments_vector_is_what_cores_checks_of_the_credits_read() {
                 .expect("a member holds the EK step");
                 let step = dsm::types::proto::EkCertStepV1::decode(bytes.as_slice())
                     .expect("the EK step decodes");
-                assert!(step.prior_step_addr.is_none(), "the first credit's predecessors are ESTABLISH steps");
+                assert!(
+                    step.prior_step_addr.is_none(),
+                    "the first credit's predecessors are ESTABLISH steps"
+                );
                 establish.push((dsm::common::domain_tags::TAG_DSM_EK_CERT_STEP, addr, bytes));
             }
         }
@@ -1093,28 +1147,55 @@ async fn a_repeated_payments_vector_is_what_cores_checks_of_the_credits_read() {
                     .await
                     .expect("the faucet object fetch");
                 let Some(bytes) = held else {
-                    panic!("no member holds the faucet object under {:?}", String::from_utf8_lossy(ns.source_bytes()));
+                    panic!(
+                        "no member holds the faucet object under {:?}",
+                        String::from_utf8_lossy(ns.source_bytes())
+                    );
                 };
                 (ns, addr, bytes)
             }
         };
-        let claim = match dsm::economic::claim_envelope::decode_registered_economic_claim(&a_claims[0].0)
-            .expect("A's first claim decodes")
-        {
-            dsm::economic::claim_envelope::RegisteredEconomicClaim::SingleRoot(c) => c,
-            other => panic!("A's faucet claim is single-root: {other:?}"),
-        };
-        let manifest = fetch(t::TAG_DSM_ECONOMIC_ADMISSION_MANIFEST, claim.body().admission_manifest_addr).await;
-        let m = dsm::economic::decode::decode_admission_manifest(&manifest.2).expect("the manifest decodes");
+        let claim =
+            match dsm::economic::claim_envelope::decode_registered_economic_claim(&a_claims[0].0)
+                .expect("A's first claim decodes")
+            {
+                dsm::economic::claim_envelope::RegisteredEconomicClaim::SingleRoot(c) => c,
+                other => panic!("A's faucet claim is single-root: {other:?}"),
+            };
+        let manifest = fetch(
+            t::TAG_DSM_ECONOMIC_ADMISSION_MANIFEST,
+            claim.body().admission_manifest_addr,
+        )
+        .await;
+        let m = dsm::economic::decode::decode_admission_manifest(&manifest.2)
+            .expect("the manifest decodes");
         let successor = match m.substrate {
-            dsm::economic::claim::AdmissionSubstrate::DsmSuccessor { evidence_addr } => evidence_addr,
+            dsm::economic::claim::AdmissionSubstrate::DsmSuccessor { evidence_addr } => {
+                evidence_addr
+            }
             other => panic!("A's faucet claim rests on a DSM successor: {other:?}"),
         };
-        assert_eq!(m.provenance_evidence_addrs().len(), 1, "the faucet claim is funded by one reserve release");
+        assert_eq!(
+            m.provenance_evidence_addrs().len(),
+            1,
+            "the faucet claim is funded by one reserve release"
+        );
         let release = m.provenance_evidence_addrs()[0];
         recorded.push(manifest);
-        recorded.push(fetch(t::TAG_DSM_ECONOMIC_TRANSITION_WITNESS_OBJ, m.transition_witness_addr).await);
-        recorded.push(fetch(t::TAG_DSM_ECONOMIC_AUTHORITY_EVIDENCE, m.authority_evidence_addr).await);
+        recorded.push(
+            fetch(
+                t::TAG_DSM_ECONOMIC_TRANSITION_WITNESS_OBJ,
+                m.transition_witness_addr,
+            )
+            .await,
+        );
+        recorded.push(
+            fetch(
+                t::TAG_DSM_ECONOMIC_AUTHORITY_EVIDENCE,
+                m.authority_evidence_addr,
+            )
+            .await,
+        );
         recorded.push(fetch(t::TAG_DSM_ECONOMIC_SUCCESSOR_EVIDENCE, successor).await);
         // The release is named by its full address (`release_evidence_addr`), the address the faucet flow stored
         // its exact bytes at, not by an inner identity.
@@ -1139,7 +1220,11 @@ async fn a_repeated_payments_vector_is_what_cores_checks_of_the_credits_read() {
     let mut put = |name: &str, bytes: &[u8]| {
         out.push(u8::try_from(name.len()).expect("a short name"));
         out.extend_from_slice(name.as_bytes());
-        out.extend_from_slice(&u32::try_from(bytes.len()).expect("a field under 4 GiB").to_be_bytes());
+        out.extend_from_slice(
+            &u32::try_from(bytes.len())
+                .expect("a field under 4 GiB")
+                .to_be_bytes(),
+        );
         out.extend_from_slice(bytes);
     };
     put("network", crate::economic_fixtures::NETWORK);
@@ -1165,5 +1250,9 @@ async fn a_repeated_payments_vector_is_what_cores_checks_of_the_credits_read() {
     std::fs::create_dir_all(dir).expect("the vector's directory");
     let path = format!("{dir}/economic_credit_repeated.bin");
     std::fs::write(&path, &out).expect("the vector written");
-    eprintln!("repeated credit vector: {} objects, {} bytes at {path}", recorded.len(), out.len());
+    eprintln!(
+        "repeated credit vector: {} objects, {} bytes at {path}",
+        recorded.len(),
+        out.len()
+    );
 }

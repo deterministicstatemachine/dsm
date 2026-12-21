@@ -37,7 +37,7 @@ pub struct Store {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Owed {
     pub position: u64,
-    /// [`OWED_CARRY`], [`OWED_WITNESS`] or [`OWED_OBJECTS`].
+    /// [`OWED_CARRY`], [`OWED_WITNESS`], [`OWED_OBJECTS`] or [`OWED_ROWS`].
     pub what: String,
     pub locator: [u8; 32],
     pub record: Vec<u8>,
@@ -49,6 +49,9 @@ pub const OWED_CARRY: &str = "carry";
 pub const OWED_WITNESS: &str = "witness";
 /// An owed debit objects record, published under the objects locator.
 pub const OWED_OBJECTS: &str = "objects";
+/// Owed head rows (`crate::sdk::head_rows::Sealed`, as `encode_sealed` records it), published under the head rows
+/// locator: every part, then the manifest naming them.
+pub const OWED_ROWS: &str = "rows";
 
 /// A device's store files: its database and its TSV.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -60,8 +63,10 @@ pub struct Files {
 impl Files {
     /// The store of the device whose database is open: beside that database.
     pub fn of_this_device() -> Result<Self, String> {
-        let db = crate::storage::client_db::device_file_path(DB_FILE).map_err(|e| format!("the store's file: {e}"))?;
-        let tsv = crate::storage::client_db::device_file_path(TSV_FILE).map_err(|e| format!("the TSV's file: {e}"))?;
+        let db = crate::storage::client_db::device_file_path(DB_FILE)
+            .map_err(|e| format!("the store's file: {e}"))?;
+        let tsv = crate::storage::client_db::device_file_path(TSV_FILE)
+            .map_err(|e| format!("the TSV's file: {e}"))?;
         Ok(Files { db, tsv })
     }
 }
@@ -154,14 +159,21 @@ impl Store {
                  native_register_probes INTEGER NOT NULL);",
         )
         .map_err(sql)?;
-        Ok(Store { conn, tsv: tsv.to_path_buf() })
+        Ok(Store {
+            conn,
+            tsv: tsv.to_path_buf(),
+        })
     }
 
     /// This device's carry at `position`, if it made one.
     pub fn carry_at(&self, position: u64) -> Result<Option<Vec<u8>>, String> {
         super::meter::own_read(position, "econ_proof::store::carry_at");
         self.conn
-            .query_row("SELECT node FROM econ_carry WHERE position = ?1", params![i64_of(position)?], |r| r.get(0))
+            .query_row(
+                "SELECT node FROM econ_carry WHERE position = ?1",
+                params![i64_of(position)?],
+                |r| r.get(0),
+            )
             .optional()
             .map_err(sql)
     }
@@ -170,9 +182,11 @@ impl Store {
     pub fn carry_of(&self, position: u64) -> Result<Option<(String, Vec<u8>)>, String> {
         super::meter::own_read(position, "econ_proof::store::carry_of");
         self.conn
-            .query_row("SELECT kind, node FROM econ_carry WHERE position = ?1", params![i64_of(position)?], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+            .query_row(
+                "SELECT kind, node FROM econ_carry WHERE position = ?1",
+                params![i64_of(position)?],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .optional()
             .map_err(sql)
     }
@@ -181,14 +195,24 @@ impl Store {
     pub fn history_for(&self, position: u64) -> Result<Option<Vec<u8>>, String> {
         super::meter::own_read(position, "econ_proof::store::history_for");
         self.conn
-            .query_row("SELECT siblings FROM econ_history WHERE position = ?1", params![i64_of(position)?], |r| r.get(0))
+            .query_row(
+                "SELECT siblings FROM econ_history WHERE position = ?1",
+                params![i64_of(position)?],
+                |r| r.get(0),
+            )
             .optional()
             .map_err(sql)
     }
 
     /// Keeps this device's carry at `position` and the history witness for `position + 1`, and lets go of carries
     /// and witnesses no later merge reads.
-    pub fn put_carry(&mut self, position: u64, kind: &str, node: &[u8], next_history: &[u8]) -> Result<(), String> {
+    pub fn put_carry(
+        &mut self,
+        position: u64,
+        kind: &str,
+        node: &[u8],
+        next_history: &[u8],
+    ) -> Result<(), String> {
         let tx = self.conn.transaction().map_err(sql)?;
         tx.execute(
             "INSERT OR REPLACE INTO econ_carry(position, kind, node) VALUES(?1, ?2, ?3)",
@@ -201,14 +225,28 @@ impl Store {
         )
         .map_err(sql)?;
         let keep_from = i64_of(position.saturating_sub(CARRIES_KEPT - 1))?;
-        tx.execute("DELETE FROM econ_carry WHERE position < ?1", params![keep_from]).map_err(sql)?;
-        tx.execute("DELETE FROM econ_history WHERE position < ?1", params![i64_of(position)?]).map_err(sql)?;
+        tx.execute(
+            "DELETE FROM econ_carry WHERE position < ?1",
+            params![keep_from],
+        )
+        .map_err(sql)?;
+        tx.execute(
+            "DELETE FROM econ_history WHERE position < ?1",
+            params![i64_of(position)?],
+        )
+        .map_err(sql)?;
         tx.commit().map_err(sql)
     }
 
     /// A record kept at `position` that no member took yet (`what` names it: the carry, or the debit's objects), owed
     /// to the storage nodes under `locator`.
-    pub fn owe(&mut self, position: u64, what: &str, locator: &[u8; 32], record: &[u8]) -> Result<(), String> {
+    pub fn owe(
+        &mut self,
+        position: u64,
+        what: &str,
+        locator: &[u8; 32],
+        record: &[u8],
+    ) -> Result<(), String> {
         self.conn
             .execute(
                 "INSERT OR REPLACE INTO econ_owed(position, what, locator, record) VALUES(?1, ?2, ?3, ?4)",
@@ -220,18 +258,31 @@ impl Store {
 
     /// Every record owed to the storage nodes, oldest position first: `(position, what, locator, record)`.
     pub fn owed(&self) -> Result<Vec<Owed>, String> {
-        let mut stmt =
-            self.conn.prepare("SELECT position, what, locator, record FROM econ_owed ORDER BY position, what").map_err(sql)?;
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT position, what, locator, record FROM econ_owed ORDER BY position, what",
+            )
+            .map_err(sql)?;
         let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, Vec<u8>>(3)?)))
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                ))
+            })
             .map_err(sql)?;
         let mut owed = Vec::new();
         for row in rows {
             let (position, what, locator, record) = row.map_err(sql)?;
             owed.push(Owed {
-                position: u64::try_from(position).map_err(|e| format!("an owed record's position {position}: {e}"))?,
+                position: u64::try_from(position)
+                    .map_err(|e| format!("an owed record's position {position}: {e}"))?,
                 what,
-                locator: <[u8; 32]>::try_from(locator.as_slice()).map_err(|e| format!("an owed record's locator: {e}"))?,
+                locator: <[u8; 32]>::try_from(locator.as_slice())
+                    .map_err(|e| format!("an owed record's locator: {e}"))?,
                 record,
             });
         }
@@ -241,7 +292,10 @@ impl Store {
     /// The record owed at `position` (`what`) was taken: it is owed no longer.
     pub fn paid(&mut self, position: u64, what: &str) -> Result<(), String> {
         self.conn
-            .execute("DELETE FROM econ_owed WHERE position = ?1 AND what = ?2", params![i64_of(position)?, what])
+            .execute(
+                "DELETE FROM econ_owed WHERE position = ?1 AND what = ?2",
+                params![i64_of(position)?, what],
+            )
             .map(|_| ())
             .map_err(sql)
     }
@@ -249,7 +303,11 @@ impl Store {
     /// Whether a job ran for `position` already, and what it came to.
     pub fn job_verdict(&self, position: u64) -> Result<Option<String>, String> {
         self.conn
-            .query_row("SELECT verdict FROM econ_job WHERE position = ?1", params![i64_of(position)?], |r| r.get(0))
+            .query_row(
+                "SELECT verdict FROM econ_job WHERE position = ?1",
+                params![i64_of(position)?],
+                |r| r.get(0),
+            )
             .optional()
             .map_err(sql)
     }
@@ -337,7 +395,8 @@ impl Store {
         }
         text.push_str(&row.tsv_line(seq).join("\t"));
         text.push('\n');
-        file.write_all(text.as_bytes()).map_err(|e| format!("{}: {e}", self.tsv.display()))
+        file.write_all(text.as_bytes())
+            .map_err(|e| format!("{}: {e}", self.tsv.display()))
     }
 }
 
@@ -351,8 +410,10 @@ fn stages_text(stages: &[StageRecord]) -> String {
                 s.cycles,
                 s.committed_words,
                 s.proof_bytes,
-                s.peak_rss_kb.map_or("unread".to_string(), |kb| kb.to_string()),
-                s.start_rss_kb.map_or("unread".to_string(), |kb| kb.to_string())
+                s.peak_rss_kb
+                    .map_or("unread".to_string(), |kb| kb.to_string()),
+                s.start_rss_kb
+                    .map_or("unread".to_string(), |kb| kb.to_string())
             )
         })
         .collect::<Vec<_>>()
@@ -486,7 +547,9 @@ impl MetricsRow {
             seq.to_string(),
             self.role.to_string(),
             self.position.to_string(),
-            self.peer_device.map_or(String::new(), |d| crate::util::text_id::encode_base32_crockford(&d)),
+            self.peer_device.map_or(String::new(), |d| {
+                crate::util::text_id::encode_base32_crockford(&d)
+            }),
             opt(self.peer_position),
             self.verdict.as_str().to_string(),
             clean(&self.reason),
@@ -500,13 +563,23 @@ impl MetricsRow {
             self.fetch_attempts.to_string(),
             self.candidates_read.to_string(),
             self.reads.node_text(ReadPath::Proof),
-            self.reads.local_count(ReadPath::Proof, Age::CurrentOrParent).to_string(),
-            self.reads.local_count(ReadPath::Proof, Age::Older).to_string(),
-            self.reads.local_count(ReadPath::Proof, Age::ByAddress).to_string(),
+            self.reads
+                .local_count(ReadPath::Proof, Age::CurrentOrParent)
+                .to_string(),
+            self.reads
+                .local_count(ReadPath::Proof, Age::Older)
+                .to_string(),
+            self.reads
+                .local_count(ReadPath::Proof, Age::ByAddress)
+                .to_string(),
             self.reads.older_text(ReadPath::Proof),
             self.native.node_text(ReadPath::Native),
-            self.native.local_count(ReadPath::Native, Age::CurrentOrParent).to_string(),
-            self.native.local_count(ReadPath::Native, Age::Older).to_string(),
+            self.native
+                .local_count(ReadPath::Native, Age::CurrentOrParent)
+                .to_string(),
+            self.native
+                .local_count(ReadPath::Native, Age::Older)
+                .to_string(),
             self.native.older_text(ReadPath::Native),
             self.native.routed_reads.to_string(),
         ]

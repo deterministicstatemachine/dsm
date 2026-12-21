@@ -122,7 +122,10 @@ impl Reads {
     /// register but the paying position: the bound a payee is held to.
     fn only_the_paying_step(&self, payer: &TestDevice, paid_at: u64, through: u64, when: &str) {
         let carries = self.carries_of(payer);
-        assert!(!carries.is_empty(), "{when}: the carry of the payment was read");
+        assert!(
+            !carries.is_empty(),
+            "{when}: the carry of the payment was read"
+        );
         assert!(
             carries.iter().all(|q| *q == paid_at),
             "{when}: no carry of the payer's but the one at {paid_at}: {carries:?}"
@@ -137,7 +140,11 @@ impl Reads {
     /// Nothing of `device` was read: no carry, no register position up to
     /// `through`.
     fn nothing_of(&self, device: &TestDevice, through: u64, when: &str) {
-        assert_eq!(self.carries_of(device), Vec::<u64>::new(), "{when}: a carry was read");
+        assert_eq!(
+            self.carries_of(device),
+            Vec::<u64>::new(),
+            "{when}: a carry was read"
+        );
         assert_eq!(
             self.read_of(device, through),
             Vec::<u64>::new(),
@@ -204,7 +211,10 @@ async fn a_payer_who_paid_others_is_accepted_through_its_carry_reading_one_posit
     let sent = p.a.send(&p.b, 1).await;
     assert!(sent.success, "{:?}", sent.error_message);
     let paid_at = admitted_position(&p.a);
-    assert!(paid_at > 4, "A's faucet claim and three steps for C precede it");
+    assert!(
+        paid_at > 4,
+        "A's faucet claim and three steps for C precede it"
+    );
     let first = accept(&p.b).await;
     assert_eq!(p.b.era_balance(), 1, "B took A's payment in");
     first.only_the_paying_step(&p.a, paid_at, paid_at + 1, "B, holding nothing of A");
@@ -222,12 +232,25 @@ async fn a_payer_who_paid_others_is_accepted_through_its_carry_reading_one_posit
     let sent = p.a.send(&p.b, 1).await;
     assert!(sent.success, "{:?}", sent.error_message);
     let paid_again = admitted_position(&p.a);
-    assert!(paid_again > paid_at + 3, "three steps for C between A's payments to B");
+    assert!(
+        paid_again > paid_at + 3,
+        "three steps for C between A's payments to B"
+    );
     let second = accept(&p.b).await;
     assert_eq!(p.b.era_balance(), 2, "B took A's second payment in");
-    second.only_the_paying_step(&p.a, paid_again, paid_again + 1, "B, holding A's older head");
+    second.only_the_paying_step(
+        &p.a,
+        paid_again,
+        paid_again + 1,
+        "B, holding A's older head",
+    );
     second.nothing_of(&c, c_head + 1, "B's second acceptance, of C");
-    let cost = |r: &Reads, at: u64| r.positions_of(&p.a, at + 1).last().expect("the paying position").1;
+    let cost = |r: &Reads, at: u64| {
+        r.positions_of(&p.a, at + 1)
+            .last()
+            .expect("the paying position")
+            .1
+    };
     assert_eq!(
         cost(&second, paid_again),
         cost(&first, paid_at),
@@ -262,7 +285,10 @@ async fn a_credits_source_is_checked_through_carries() {
     let sent = p.a.send(&p.b, 20).await;
     assert!(sent.success, "{:?}", sent.error_message);
     let a_paid_at = admitted_position(&p.a);
-    assert!(a_credited_at < a_paid_at, "A's credit precedes its payment to B");
+    assert!(
+        a_credited_at < a_paid_at,
+        "A's credit precedes its payment to B"
+    );
 
     let accepted = accept(&p.b).await;
     assert_eq!(p.b.era_balance(), 20, "B took A's payment in");

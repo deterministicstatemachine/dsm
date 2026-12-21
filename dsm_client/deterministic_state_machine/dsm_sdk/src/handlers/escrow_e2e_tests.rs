@@ -1213,11 +1213,18 @@ async fn an_escrow_past_the_sdk_check_is_refused_by_core_and_moves_nothing() {
 }
 
 /// `vault_id`'s genesis as `d` accepts it, with a verifier that holds nothing of this process.
-fn accepted_genesis(d: &TestDevice, vault_id: &[u8; 32]) -> dsm::sofi::lineage::AcceptedVaultGenesis {
+fn accepted_genesis(
+    d: &TestDevice,
+    vault_id: &[u8; 32],
+) -> dsm::sofi::lineage::AcceptedVaultGenesis {
     d.enter();
     let set = canonical_set(NETWORK).expect("the pinned set");
     let ctx = VerifierContext::new(&set, None, None).expect("a verifier");
-    match ctx.verifier().vault_genesis(vault_id).expect("the genesis read") {
+    match ctx
+        .verifier()
+        .vault_genesis(vault_id)
+        .expect("the genesis read")
+    {
         VaultGenesis::Accepted(genesis) => *genesis,
         other => panic!("the vault's genesis is not accepted: {other:?}"),
     }
@@ -1226,19 +1233,29 @@ fn accepted_genesis(d: &TestDevice, vault_id: &[u8; 32]) -> dsm::sofi::lineage::
 /// The step statement of the carry `owner` published for its step at `position`, verified as Core verifies it.
 async fn published_statement(owner: &TestDevice, position: u64) -> [u8; 32] {
     let set = canonical_set(NETWORK).expect("the pinned set");
-    let records = crate::sdk::payer_carries::payer_carries(&set, &owner.genesis, &owner.device_id, position)
-        .await
-        .expect("the owner's carries read");
+    let records =
+        crate::sdk::payer_carries::payer_carries(&set, &owner.genesis, &owner.device_id, position)
+            .await
+            .expect("the owner's carries read");
     let mut statements: Vec<[u8; 32]> = Vec::new();
     let mut refused = Vec::new();
     for r in &records {
-        match dsm::economic::payer_carry::verified_carry(r, &owner.genesis, &owner.device_id, position) {
+        match dsm::economic::payer_carry::verified_carry(
+            r,
+            &owner.genesis,
+            &owner.device_id,
+            position,
+        ) {
             Ok(c) => statements.push(c.terms),
             Err(why) => refused.push(why),
         }
     }
     statements.dedup();
-    assert_eq!(statements.len(), 1, "one carry of the owner's step at {position}; refused: {refused:?}");
+    assert_eq!(
+        statements.len(),
+        1,
+        "one carry of the owner's step at {position}; refused: {refused:?}"
+    );
     statements[0]
 }
 
@@ -1254,10 +1271,23 @@ async fn a_peer_accepts_a_market_vault_and_an_escrow_vault_through_their_owners_
     let p = Pair::boot(500, 200).await;
     let r = referee(&p).await;
     let tkn = create_token(&p.a, "TKN", 10_000).await;
-    let m = Market { vault_id: create_vault(&p.a, (era(), 100), (tkn, 1_000)).await, era: era(), tkn };
+    let m = Market {
+        vault_id: create_vault(&p.a, (era(), 100), (tkn, 1_000)).await,
+        era: era(),
+        tkn,
+    };
     adopt(&p.b, &tkn).await;
     let (pa, pb, pr) = (party(&p.a).await, party(&p.b).await, party(&r).await);
-    let escrow = created(&lock(&p.a, b"carried-match", whole_era(25), branches(&pa, &pb, &pr, &pa), None).await);
+    let escrow = created(
+        &lock(
+            &p.a,
+            b"carried-match",
+            whole_era(25),
+            branches(&pa, &pb, &pr, &pa),
+            None,
+        )
+        .await,
+    );
     let escrow_vault = d32(&escrow.vault_id);
     // A's prover publishes its carries of both creations; nothing of A is accepted before.
     crate::test_support::two_device::carries_settled().await;
@@ -1267,10 +1297,20 @@ async fn a_peer_accepts_a_market_vault_and_an_escrow_vault_through_their_owners_
         crate::sdk::payer_carries::forget_accepted();
         let genesis = accepted_genesis(&p.b, &vault);
         let state = genesis.state();
-        assert_eq!((state.owner_genesis, state.owner_device_id), (p.a.genesis, p.a.device_id), "A owns it");
+        assert_eq!(
+            (state.owner_genesis, state.owner_device_id),
+            (p.a.genesis, p.a.device_id),
+            "A owns it"
+        );
         let p_create = state.create_position;
-        let t = *genesis.owner_statement().expect("the genesis holds the owner's T");
-        assert_eq!(t, published_statement(&p.a, p_create).await, "T is the anchors of A's carry at {p_create}");
+        let t = *genesis
+            .owner_statement()
+            .expect("the genesis holds the owner's T");
+        assert_eq!(
+            t,
+            published_statement(&p.a, p_create).await,
+            "T is the anchors of A's carry at {p_create}"
+        );
         // Kept with the genesis: a later operation, holding nothing in memory, stands on the same T.
         crate::sdk::payer_carries::forget_accepted();
         p.b.enter();
@@ -1278,7 +1318,11 @@ async fn a_peer_accepts_a_market_vault_and_an_escrow_vault_through_their_owners_
             .expect("the kept genesis reads")
             .expect("B kept the genesis");
         assert_eq!(kept.owner.statement, t, "the kept T");
-        assert_eq!(accepted_genesis(&p.b, &vault).owner_statement(), Some(&t), "the kept genesis's T");
+        assert_eq!(
+            accepted_genesis(&p.b, &vault).owner_statement(),
+            Some(&t),
+            "the kept genesis's T"
+        );
         statements.push((genesis, t));
     }
 
@@ -1295,8 +1339,9 @@ async fn a_peer_accepts_a_market_vault_and_an_escrow_vault_through_their_owners_
             .expect("A's carries read")
     };
     let record = records.first().expect("A's carry at p_create").clone();
-    let carried = dsm::economic::payer_carry::verified_carry(&record, &p.a.genesis, &p.a.device_id, p_create)
-        .expect("A's carry verifies");
+    let carried =
+        dsm::economic::payer_carry::verified_carry(&record, &p.a.genesis, &p.a.device_id, p_create)
+            .expect("A's carry verifies");
     let others: Vec<dsm::economic::payer_carry::AcceptedCarry> = (0..65u64)
         .map(|k| dsm::economic::payer_carry::AcceptedCarry {
             genesis: [0x5A; 32],
@@ -1308,6 +1353,8 @@ async fn a_peer_accepts_a_market_vault_and_an_escrow_vault_through_their_owners_
         })
         .collect();
     crate::sdk::payer_carries::keep_accepted(&others);
-    assert!(crate::sdk::payer_carries::accepted_carry(&p.a.genesis, &p.a.device_id, p_create).is_none());
+    assert!(
+        crate::sdk::payer_carries::accepted_carry(&p.a.genesis, &p.a.device_id, p_create).is_none()
+    );
     realized_trade(&p, &m, 10).await;
 }

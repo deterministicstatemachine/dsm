@@ -55,8 +55,20 @@ pub enum Age {
 const AGES: usize = 3;
 
 static NODE: [[AtomicU64; KINDS]; 2] = [
-    [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
-    [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+    [
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ],
+    [
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ],
 ];
 static LOCAL: [[AtomicU64; AGES]; 2] = [
     [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
@@ -74,7 +86,8 @@ static DB_HEAD: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 /// The site an own read is counted under when the admitted head could not be read: older, and visible as such.
 const HEAD_UNREAD: &str = "meter::native_head: the admitted head could not be read";
 /// Each older read's site, per path.
-static OLDER_SITES: Mutex<[BTreeMap<&'static str, u64>; 2]> = Mutex::new([BTreeMap::new(), BTreeMap::new()]);
+static OLDER_SITES: Mutex<[BTreeMap<&'static str, u64>; 2]> =
+    Mutex::new([BTreeMap::new(), BTreeMap::new()]);
 
 /// The path the calling thread's reads belong to now.
 pub fn path() -> Path {
@@ -116,7 +129,8 @@ fn native_head() -> Result<u64, String> {
     let db = match DB_HEAD.get() {
         Some(head) => *head,
         None => {
-            let admitted = crate::storage::client_db::economic_lineage::get_admitted().map_err(|e| e.to_string())?;
+            let admitted = crate::storage::client_db::economic_lineage::get_admitted()
+                .map_err(|e| e.to_string())?;
             *DB_HEAD.get_or_init(|| admitted.map_or(0, |a| a.economic_position()))
         }
     };
@@ -131,7 +145,10 @@ pub fn node_request(what: &str) {
         NodeKind::Index
     } else if what.contains("/api/v2/cell") || what.contains("/api/v2/bytecommit") {
         NodeKind::Cell
-    } else if what.contains("/api/v2/b0x") || what.contains("(inbox)") || what.contains("(doorbell)") {
+    } else if what.contains("/api/v2/b0x")
+        || what.contains("(inbox)")
+        || what.contains("(doorbell)")
+    {
         NodeKind::Inbox
     } else {
         NodeKind::Other
@@ -147,7 +164,10 @@ pub fn node_request(what: &str) {
 ///   older.
 pub fn own_read(position: u64, site: &'static str) {
     match path() {
-        Path::Proof => positioned(position.saturating_add(1) >= JOB_POSITION.with(Cell::get), site),
+        Path::Proof => positioned(
+            position.saturating_add(1) >= JOB_POSITION.with(Cell::get),
+            site,
+        ),
         Path::Native => match native_head() {
             Ok(head) => positioned(position >= head, site),
             Err(e) => {

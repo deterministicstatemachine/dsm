@@ -827,8 +827,10 @@ impl SofiReads for LiveSofiReads<'_> {
                 .map_err(|e| PeerLineageFailure::Incomplete(format!("the admitted head: {e}")))?
             {
                 crate::sdk::head_rows::OwnPosition::Head(admitted) => {
-                    return AcceptedClaim::rehydrate_from_admitted_store(*genesis, *device_id, admitted)
-                        .map_err(|unresolved| PeerLineageFailure::Unresolved(unresolved.to_string()));
+                    return AcceptedClaim::rehydrate_from_admitted_store(
+                        *genesis, *device_id, admitted,
+                    )
+                    .map_err(|unresolved| PeerLineageFailure::Unresolved(unresolved.to_string()));
                 }
                 crate::sdk::head_rows::OwnPosition::NotAdmitted => {
                     return Err(PeerLineageFailure::Incomplete(format!(
