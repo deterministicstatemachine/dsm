@@ -26,7 +26,7 @@ use vault_step::program::gp;
 use vault_step::reference::D32;
 use vault_step::spx::PK_BYTES;
 use vault_step::successor_seg_program::{
-    BUDGET, Budget, hashed, planned_cuts,
+    BUDGET, Budget, compressed, hashed, planned_cuts,
     Image, Plan, Segment, Signer, Step, Streams, arm, program_with, segment_hints, start_digest, statement,
 };
 use vault_step::successor_stream::{self as stream, Operation, Run, SLOTS, State, cuts, read};
@@ -129,11 +129,11 @@ const PAYMENT_STATEMENT: &str = "    fi, la, i0, i1, o0, o1 = ss_segment_of(1)\n
 
 /// The payment's read of `e` as `aggregation`'s node hints it: the one segment of `Plan::transition`, the signature
 /// check's streams left out, the device's signature hinted as its cells (`ss_sig`). `None` when the node refuses the
-/// evidence before proving: one segment does not hold it (`PAYMENT_PAST_ONE_SEGMENT`), or it is shorter than a
-/// signature.
+/// evidence before proving: it is shorter than a signature. Every length the store holds is one segment: the runs no
+/// step reads enter the digests as their chunks' chaining values (`ss_skip`).
 fn payment_entries(e: &[u8], signer: &Signer) -> Option<Entries> {
     let plan = Plan::transition(e);
-    if hashed(e, &plan)[0] > BUDGET.single || e.len() < stream::SIG_BYTES as usize {
+    if e.len() < stream::SIG_BYTES as usize {
         return None;
     }
     let mut w = Streams::default();
@@ -1349,26 +1349,35 @@ fn a_transfers_form_is_named_in_its_fact() {
 
 // ── the payment's read ──────────────────────────────────────────────────────────────────────────────────────────
 
-/// Every accepted evidence of a debit that one segment holds, in the payment's read: it states the debit's fact, the
-/// reference's (and today's, where today's functions state one). Evidence one segment does not hold is the
-/// payment's refusal before proving.
+/// Every accepted evidence of a debit, in the payment's read: it states the debit's fact, the reference's (and
+/// today's, where today's functions state one). Every one is read in the one segment, `signature_200000` (an
+/// operation's own signature field of 200,000 bytes) too: no step reads that field, so its whole chunks enter the
+/// digests as their chaining values (`ss_skip`).
 #[test]
 fn every_debits_evidence_in_the_payments_read() {
     let (native, _) = all_accepted();
-    let (mut read_paid, mut past) = (0usize, Vec::new());
+    let (mut read_paid, mut before) = (0usize, Vec::new());
     for a in native.iter().filter(|a| a.form == Form::Debit) {
         match run_payment(a) {
             Some(Ok(cost)) => {
                 read_paid += 1;
-                println!("{:60} {:7} bytes: the payment's read {} cycles", a.e.name, a.e.bytes.len(), cost.cycles);
+                let plan = Plan::transition(a.e.bytes);
+                println!(
+                    "{:60} {:7} bytes: the payment's read {} cycles, {} bytes hashed, {} compressed",
+                    a.e.name,
+                    a.e.bytes.len(),
+                    cost.cycles,
+                    hashed(a.e.bytes, &plan)[0],
+                    compressed(a.e.bytes, &plan)[0]
+                );
             }
             Some(Err(why)) => panic!("{}: the payment's read: {}", a.e.name, &why[..why.len().min(400)]),
-            None => past.push(a.e.name.clone()),
+            None => before.push(a.e.name.clone()),
         }
     }
-    println!("{read_paid} debits' evidence in the payment's read; past one segment: {past:?}");
-    assert!(read_paid >= 25, "{read_paid}");
-    assert_eq!(past, ["signature_200000"]);
+    println!("{read_paid} debits' evidence in the payment's read; refused before proving: {before:?}");
+    assert!(read_paid >= 26, "{read_paid}");
+    assert!(before.is_empty(), "refused before proving: {before:?}");
 }
 
 /// Every evidence Core refused, in the payment's read (whole, one segment), or refused before proving (evidence

@@ -545,3 +545,174 @@ fn the_cost_of_a_block_and_of_a_chunk() {
         cy as f64 / 779.0
     );
 }
+
+// ── a run no step reads (ss_skip) ─────────────────────────────────────────────────────────────────────────────
+
+type Entries = std::collections::BTreeMap<String, Vec<Vec<F128>>>;
+
+/// The first main with the run taken by `ss_skip`: the range's whole chunks (after its first chunk boundary, before
+/// its last byte) enter as the hinted chaining values of aligned subtrees.
+fn main_skip() -> String {
+    let main = MAIN.replace("ns = ss_run(st, src, q[1], q[2])", "ns = ss_skip(st, src, q[1], q[2])");
+    assert_ne!(main, MAIN);
+    main
+}
+
+fn program_skip() -> &'static isa::Program {
+    static P: OnceLock<isa::Program> = OnceLock::new();
+    P.get_or_init(|| program_with(&main_skip(), 11))
+}
+
+/// The honest prover's skip hints (`successor_seg_program::skip_hints`) for the stream after `taken` over `run`.
+fn skip_entries(taken: &[u8], run: &[u8]) -> Entries {
+    let mut before = Stream::<11>::default();
+    before.absorb(taken);
+    let mut w = Streams::default();
+    vault_step::successor_seg_program::skip_hints(&before, run, &mut w);
+    w.into_entries()
+}
+
+/// The skip from the stream after `taken` over `[x, x + len)` of `src`, its hints the honest prover's changed by
+/// `forge`, asserting the reference's state and BLAKE3's digest of the unchanged bytes `want_src`.
+fn skip_of(taken: &[u8], src: &[u8], want_src: &[u8], x: usize, len: usize, forge: &dyn Fn(&mut Entries)) -> Result<Cost, String> {
+    let mut before = Stream::<11>::default();
+    before.absorb(taken);
+    let mut want = before.clone();
+    want.absorb(&want_src[x..x + len]);
+    let digest = *blake3::hash(&[taken, &want_src[x..x + len]].concat()).as_bytes();
+    assert_eq!(want.finalize(), digest, "the reference's digest is BLAKE3's");
+    let mut w = Streams::default();
+    w.push("t_st", stream_cells(&before));
+    w.push("t_want", stream_cells(&want));
+    let fours = source(&mut w, src);
+    w.push("t_q", vec![gp(fours), gp(x as u64), gp(len as u64)]);
+    w.push("t_digest", vault_step::program::cells(&digest).to_vec());
+    let mut entries = w.into_entries();
+    entries.extend(skip_entries(taken, &want_src[x..x + len]));
+    forge(&mut entries);
+    let witness: Vec<(String, Vec<Vec<F128>>)> = entries.into_iter().collect();
+    let e = execute(program_skip(), &witness, [F128::new(0, 0); 2]).map_err(|e| format!("{e:?}"))?;
+    if !e.unconstrained_reads.is_empty() {
+        return Err(format!("{} cells read before anything wrote them", e.unconstrained_reads.len()));
+    }
+    Ok(Cost { cycles: e.cycles, rows: e.rows() })
+}
+
+fn skip_with(taken: &[u8], src: &[u8], x: usize, len: usize, forge: &dyn Fn(&mut Entries)) -> Result<Cost, String> {
+    skip_of(taken, src, src, x, len, forge)
+}
+
+/// The skip gives ss_run's state and BLAKE3's digest at every phase of the stream and offset of the range, for
+/// lengths around the chunk boundaries where it begins and stops skipping, and over the longest message a successor
+/// stream hashes (1,048,576 bytes after the address's 39-byte prefix), where it compresses a few blocks of what the
+/// run compresses.
+#[test]
+fn a_skip_gives_the_runs_state() {
+    let src = bytes(14_000, 0x6a09_e667_bb67_ae85);
+    let mut runs = 0;
+    for r in [1usize, 16, 39, 63, 64] {
+        for blocks in [0usize, 7, 15] {
+            for chunks in [0usize, 1, 2, 3, 5] {
+                let before = taken(r, blocks, chunks, 131 + (r + 100 * blocks + 10_000 * chunks) as u64);
+                let to_chunk = 64 * (16 - blocks) - r;
+                let mut lengths = vec![1, 64, to_chunk, to_chunk + 1, to_chunk + 1024, to_chunk + 1025, to_chunk + 1026];
+                for k in [2usize, 3, 4, 7, 8, 9] {
+                    lengths.extend([to_chunk + 1024 * k, to_chunk + 1024 * k + 1, to_chunk + 1024 * k + 700]);
+                }
+                lengths.retain(|&l| l >= 1 && 48 + 16 + l <= src.len());
+                lengths.sort_unstable();
+                lengths.dedup();
+                for &len in &lengths {
+                    for off in [0usize, 7, 15] {
+                        let x = 48 + off;
+                        must(
+                            &format!("skip: {r} waiting, {blocks} blocks, {chunks} chunks, offset {off}, {len} bytes"),
+                            skip_with(&before, &src, x, len, &|_| {}),
+                        );
+                        runs += 1;
+                    }
+                }
+            }
+        }
+    }
+    println!("{runs} skips, each ss_run's state and BLAKE3's digest");
+    assert!(runs > 2_000, "{runs}");
+    const LEN: usize = 1 << 20;
+    let long = bytes(LEN + 64, 0x1f83_d9ab_5be0_cd19);
+    for (prefix, x) in [(39usize, 39usize), (39, 16), (1, 31), (64, 25)] {
+        let before = bytes(prefix, 5 + prefix as u64);
+        let skip = must(&format!("the long skip after {prefix}"), skip_with(&before, &long, x, LEN, &|_| {}));
+        let run = must(&format!("the long run after {prefix}"), run::<11>(&before, &long, x, LEN));
+        println!(
+            "1,048,576 bytes after {prefix}: skipped {} cycles, {} BLAKE3 rows; run {} cycles, {} BLAKE3 rows",
+            skip.cycles, skip.rows[6], run.cycles, run.rows[6]
+        );
+        assert!(skip.rows[6] * 100 < run.rows[6], "the skip compresses the chunks at the range's ends only");
+    }
+}
+
+/// A forged skip is refused: a hinted chaining value changed, q one more or one less, a subtree moved to a level
+/// its counter is not aligned to, a flag that is not a bit. Each gives another state than the run's, or fails a
+/// check. A byte changed under a skipped chunk is read by nothing, but the honest hints are of the real bytes, so a
+/// prover holding other bytes there states the real bytes' state or none.
+#[test]
+fn a_forged_skip_is_refused() {
+    let src = bytes(14_000, 0x510e_527f_9b05_688c);
+    let before = taken(39, 0, 1, 7);
+    let (x, len) = (53usize, 11_000usize);
+    must("the honest skip", skip_with(&before, &src, x, len, &|_| {}));
+    let one = F128::new(1, 0);
+    let honest = skip_entries(&before, &src[x..x + len]);
+    let flags = honest["ss_skf"][0].clone();
+    let mut st = Stream::<11>::default();
+    st.absorb(&before);
+    let q = vault_step::successor_stream::skipped(st.n, len as u64).1;
+    assert!(q >= 8, "a skip of several subtrees: {q} chunks");
+    // Each hinted value changed: the state's slots, or the chunks after them, are another stream's.
+    for (j, f) in flags.iter().enumerate() {
+        if *f == one {
+            let changed = move |w: &mut Entries| {
+                let c = &mut w.get_mut("ss_skh").expect("the values")[0][2 * j];
+                *c = *c + one;
+            };
+            assert!(skip_with(&before, &src, x, len, &changed).is_err(), "subtree {j}'s value changed");
+        }
+    }
+    // q one more (the last byte would be in no compressed chunk), one less or two more (the chunks do not add up).
+    for q2 in [q + 1, q - 1, q + 2] {
+        let set = move |w: &mut Entries| w.insert("ss_skq".to_string(), vec![vec![gp(q2)]]).map_or((), drop);
+        assert!(skip_with(&before, &src, x, len, &set).is_err(), "q = {q2}, not {q}");
+    }
+    // A flag moved to a neighbouring level, or a flag of 2 rather than a bit.
+    for j in 0..flags.len() {
+        if flags[j] != one {
+            continue;
+        }
+        for k in [j + 1, j.wrapping_sub(1)] {
+            if k < flags.len() && flags[k] != one {
+                let mut moved = flags.clone();
+                moved[j] = F128::new(0, 0);
+                moved[k] = one;
+                let set = move |w: &mut Entries| w.insert("ss_skf".to_string(), vec![moved.clone()]).map_or((), drop);
+                assert!(skip_with(&before, &src, x, len, &set).is_err(), "flag {j} moved to {k}");
+            }
+        }
+    }
+    let two = |w: &mut Entries| w.get_mut("ss_skf").expect("the flags")[0][0] = F128::new(2, 0);
+    assert!(skip_with(&before, &src, x, len, &two).is_err(), "a flag of 2");
+    // No chunk skipped is ss_run, and the same state: q = 0 and no further hints.
+    let plain = |w: &mut Entries| {
+        w.insert("ss_skq".to_string(), vec![vec![gp(0)]]);
+        w.remove("ss_skf");
+        w.remove("ss_skh");
+    };
+    must("no chunk skipped", skip_with(&before, &src, x, len, &plain));
+    // Other bytes under a skipped chunk, with the hints of the real ones: the real bytes' state (nothing reads them).
+    let mut under = src.clone();
+    under[x + len / 2] ^= 1;
+    must("other bytes under a skipped chunk, the real bytes' hints", skip_of(&before, &under, &src, x, len, &|_| {}));
+    // A changed byte in the last chunk, which is compressed: not the real bytes' state.
+    let mut end = src.clone();
+    end[x + len - 1] ^= 1;
+    assert!(skip_of(&before, &end, &src, x, len, &|_| {}).is_err(), "a changed byte in the last chunk");
+}

@@ -155,6 +155,61 @@ impl<const S: usize> Stream<S> {
     }
 }
 
+/// The chaining value of the whole chunks `bytes` (1,024 times a power of two of them), the first of which is chunk
+/// `first` of its message: the node of BLAKE3's tree over them, never the root. `first` is a multiple of their count
+/// (an aligned subtree), which is what makes them one node.
+pub fn subtree_cv(bytes: &[u8], first: u64) -> [u32; 8] {
+    let chunks = bytes.len() / 1024;
+    assert!(bytes.len() % 1024 == 0 && chunks.is_power_of_two(), "a subtree of whole chunks");
+    assert!(first % chunks as u64 == 0, "an aligned subtree");
+    if chunks == 1 {
+        let mut cv = IV;
+        for (b, block) in bytes.chunks(64).enumerate() {
+            let flags = if b == 0 { CHUNK_START } else { 0 } | if b == 15 { CHUNK_END } else { 0 };
+            cv = compress(&cv, block.try_into().expect("a 64-byte block"), first, 64, flags);
+        }
+        cv
+    } else {
+        let half = bytes.len() / 2;
+        let right = first + (chunks / 2) as u64;
+        parent(&subtree_cv(&bytes[..half], first), &subtree_cv(&bytes[half..], right), false)
+    }
+}
+
+/// What a stream that has absorbed `n` bytes (one at least) skips of `len` more that no step reads
+/// (`guests/succ_seg.py`, ss_skip): the bytes `d` to its current chunk's end, and the whole chunks `q` after them that
+/// end before the last of the `len` bytes. `q` is 0 when no whole chunk fits, and then nothing is skipped.
+pub fn skipped(n: u64, len: u64) -> (u64, u64) {
+    let d = (1024 - n % 1024) % 1024;
+    let q = if len > d { (len - d - 1) / 1024 } else { 0 };
+    (d, q)
+}
+
+/// The aligned subtrees [`skipped`]'s `q` chunks enter a stream as (`guests/succ_seg.py`, ss_skip's hints), the chunks
+/// from `c0`: at each of `slots` levels rising, a subtree of 2^l chunks where the counter's bit l is set and it fits,
+/// then at each level falling, one where it fits. Answers, for each of the 2 `slots` places, its level if a subtree
+/// enters there.
+pub fn subtrees(c0: u64, q: u64, slots: usize) -> Vec<Option<usize>> {
+    let end = c0 + q;
+    let mut c = c0;
+    let mut out = vec![None; 2 * slots];
+    for l in 0..slots {
+        if c >> l & 1 == 1 && c + (1 << l) <= end {
+            out[l] = Some(l);
+            c += 1 << l;
+        }
+    }
+    for j in 0..slots {
+        let l = slots - 1 - j;
+        if c + (1 << l) <= end {
+            out[slots + j] = Some(l);
+            c += 1 << l;
+        }
+    }
+    assert_eq!(c, end, "the subtrees hold the chunks skipped");
+    out
+}
+
 /// Subtree slots of a successor stream: the address hashes a 39-byte prefix and at most 1,048,576 bytes of evidence,
 /// 1,025 chunks, so 1,024 completed chunks are pushed and bit 10 of their count is used.
 pub const SLOTS: usize = 11;

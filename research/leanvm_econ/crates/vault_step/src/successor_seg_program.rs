@@ -1042,8 +1042,11 @@ impl Image {
             }
             _ => {
                 let k = self.run_kind;
+                // Research build: a transition's one proof reads no text (`ss_piece`, ns 1): each is a run of bytes
+                // the decode does not read. A signer key never comes up there (no policy is parsed).
+                let bytewise = run_bytewise(k) && !self.pay;
                 take = self.run.min(end - from);
-                if run_bytewise(k) {
+                if bytewise {
                     take = take.min(MAX_BYTEWISE_PIECE);
                 }
                 if let Some(u) = until {
@@ -1068,7 +1071,7 @@ impl Image {
                 if k == RUN_KEY {
                     let r = crate::successor_stream::challenge(&self.policy_commit);
                     self.parse.acc = crate::successor_stream::key_sum(self.parse.acc, r, &b);
-                } else if run_bytewise(k) {
+                } else if bytewise {
                     for &x in &b {
                         self.parse.dfa = crate::successor_stream::utf8::next(self.parse.dfa, x);
                         if k == RUN_TICKER && !(0x80..=0xBF).contains(&x) {
@@ -1083,7 +1086,7 @@ impl Image {
                 }
                 if k == RUN_KEY {
                     arm::KEY
-                } else if run_bytewise(k) {
+                } else if bytewise {
                     arm::TEXT
                 } else {
                     arm::RUN
@@ -1381,6 +1384,17 @@ fn weight(before: &Image, after: &Image, step: &Step) -> u64 {
     hashed_between(before, after) + parsed
 }
 
+/// The bytes of a piece of `take` bytes from the state `s` that the streams taking it skip (`guests/succ_seg.py`,
+/// ss_skip): its whole chunks, which enter each stream as chaining values and are compressed by none.
+fn skipped_bytes(s: &Image, take: u64) -> u64 {
+    let [tip, od, policy] = s.taking();
+    [(tip, &s.tip), (od, &s.od), (policy, &s.policy), (!s.policy_mode(), &s.addr)]
+        .into_iter()
+        .filter(|(taking, _)| *taking)
+        .map(|(_, h)| 1024 * crate::successor_stream::skipped(h.n, take).1)
+        .sum()
+}
+
 /// The bytes the four digests take between two states of one read, `after` reached from `before` by one step. A
 /// digest begun by the step (the operation digest and the policy digest each begin inside the operation) counts from
 /// its beginning.
@@ -1400,6 +1414,18 @@ fn hashed_between(before: &Image, after: &Image) -> u64 {
 /// The bytes hashed by each segment of `plan` over the evidence `e` ([`Budget`]'s measure); the last segment's
 /// with the device's signature field, which the address takes there.
 pub fn hashed(e: &[u8], plan: &Plan) -> Vec<u64> {
+    measured(e, plan, false)
+}
+
+/// The bytes each segment of `plan` over the evidence `e` compresses: [`hashed`]'s, less the whole chunks of each
+/// piece of a run that its streams skip (`guests/succ_seg.py`, ss_skip: they enter as chaining values) and, in a
+/// payment's one proof, the device's signature's (`ss_end`, ns 1). [`Budget`] is measured in [`hashed`]'s bytes,
+/// which a cut does not change; a cut inside a run adds the chunks at its two new ends to what is compressed.
+pub fn compressed(e: &[u8], plan: &Plan) -> Vec<u64> {
+    measured(e, plan, true)
+}
+
+fn measured(e: &[u8], plan: &Plan, skip: bool) -> Vec<u64> {
     let last = plan.segments.len() - 1;
     plan.segments
         .iter()
@@ -1413,9 +1439,19 @@ pub fn hashed(e: &[u8], plan: &Plan) -> Vec<u64> {
                 if s.step(e, until).is_none() {
                     break;
                 }
-                sum += weight(&before, &s, step);
+                let skipped = if skip && step.arm == arm::RUN { skipped_bytes(&before, step.take) } else { 0 };
+                sum += weight(&before, &s, step) - skipped;
             }
-            if k == last && !seg.from.policy_mode() { sum + SIGNATURE_FIELD_BYTES } else { sum }
+            if k == last && !seg.from.policy_mode() {
+                let skipped = if skip && seg.from.pay {
+                    1024 * crate::successor_stream::skipped(s.addr.n + 4, SIG_BYTES).1
+                } else {
+                    0
+                };
+                sum + SIGNATURE_FIELD_BYTES - skipped
+            } else {
+                sum
+            }
         })
         .collect()
 }
@@ -1760,6 +1796,47 @@ impl Plan {
     }
 }
 
+/// The hints of one stream's skip (`guests/succ_seg.py`, ss_skip) over `run`, bytes no step reads that the stream `s`
+/// takes next: how many whole chunks enter as chaining values (g^q, 1 for none) and, when some do, at which of the
+/// stream's levels a subtree enters and its value (zero where none).
+pub fn skip_hints(s: &Hash, run: &[u8], w: &mut Streams) {
+    use crate::successor_stream::{SLOTS, skipped, subtree_cv, subtrees};
+    let (d, q) = skipped(s.n, run.len() as u64);
+    w.push("ss_skq", vec![gp(q)]);
+    if q == 0 {
+        return;
+    }
+    let c0 = (s.n + d) / 1024;
+    let zero = F128::new(0, 0);
+    let mut flags = vec![zero; 2 * SLOTS];
+    let mut values = vec![zero; 4 * SLOTS];
+    let mut c = c0;
+    for (j, place) in subtrees(c0, q, SLOTS).into_iter().enumerate() {
+        if let Some(l) = place {
+            let from = (d + 1024 * (c - c0)) as usize;
+            let cv = subtree_cv(&run[from..from + (1024usize << l)], c);
+            flags[j] = F128::new(1, 0);
+            values[2 * j..2 * j + 2].copy_from_slice(&cells(&cv_bytes(&cv)));
+            c += 1 << l;
+        }
+    }
+    w.push("ss_skf", flags);
+    w.push("ss_skh", values);
+}
+
+/// The skips of one piece of a run (`guests/succ_seg.py`, ss_piece) from the state `s` before it, its `take` bytes
+/// from the position: each stream taking them, in the program's order (the tip, the operation digest, the policy
+/// digest, the address), skips them from its state at the position.
+fn piece_hints(e: &[u8], s: &Image, take: u64, w: &mut Streams) {
+    let run = span(e, s.p, take);
+    let [tip, od, policy] = s.taking();
+    for (taking, stream) in [(tip, &s.tip), (od, &s.od), (policy, &s.policy), (!s.policy_mode(), &s.addr)] {
+        if taking {
+            skip_hints(stream, &run, w);
+        }
+    }
+}
+
 /// A segment's statement cells (`ss_statement`): 7, 0, the digest it starts from, the digest it ends at or, the
 /// last, the fact, first, last.
 pub fn statement(first: bool, last: bool, from: &D32, to: &D32) -> [F128; 8] {
@@ -1820,6 +1897,9 @@ pub fn segment_hints(e: &[u8], seg: &Segment, first: bool, last: bool, signer: &
         if arm::is_piece(step.arm) {
             w.push("ss_take", one(gp(step.take)));
         }
+        if step.arm == arm::RUN {
+            piece_hints(e, &img, step.take, w);
+        }
         // Research build: a SoFi escrow's comparisons (`ss_lt`, `ss_mask`, `ss_ne`), from the state before the step.
         sofi_hints(e, &img, step.arm, w);
         let until = if arm::is_piece(step.arm) { Some(img.p + step.take) } else { None };
@@ -1831,6 +1911,13 @@ pub fn segment_hints(e: &[u8], seg: &Segment, first: bool, last: bool, signer: &
         w.push("ss_signer", signer_cells);
         w.push("ss_credit", one(bit(signer.credit)));
         let sig = span(e, seg.to.p + 4, SIG_BYTES);
+        if seg.from.pay {
+            // A payment's one proof (`ss_end`, ns 1): the signature is hinted and the address skips its whole
+            // chunks, from its state after the bytes before the signature.
+            let mut addr = seg.to.addr.clone();
+            addr.absorb(&span(e, seg.to.p, 4));
+            skip_hints(&addr, &sig, w);
+        }
         for (name, entries) in crate::spx::hints(signer.key, signer.signed, &sig).0 {
             if matches!(name.as_str(), "sx_r" | "sx_fors_sk" | "sx_kids" | "sx_wots") {
                 for entry in entries {
